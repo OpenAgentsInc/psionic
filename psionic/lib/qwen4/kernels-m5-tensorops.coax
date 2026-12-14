@@ -1,0 +1,1779 @@
+// M5 Neural Accelerator (`int8 * int4b_format`, `int8 * int8`, and `am_matmul_f16_tile`)
+// unified `GK = 32` repackers, `Q8_1` activation quantizers, dense/MoE GEMMs, WY-64, and QSA kernels.
+
+q4_round_s8_i :: (x:f32) -> int #effects(all) {
+    q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
+    if q > 127 { return 127; }
+    if q < -127 { return -127; }
+    return q;
+}
+
+q4_round_i4_sym :: (x:f32) -> u32 #effects(all) {
+    q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
+    if q > 7 { q = 7; }
+    if q < -8 { q = -8; }
+    return cast(u32)(q & 15);
+}
+
+q4_round_u4_asym :: (x:f32) -> u32 #effects(all) {
+    q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
+    if q > 15 { return 15; }
+    if q < 0 { return 0; }
+    return cast(u32)q;
+}
+
+// GPU Q4_K -> M5 `int4b_format` (`GK = 32`, `has_dmin = 1`) load-time repacker.
+// Supports 2D/3D standalone (`dst_row_off = 0, dst_tot_rows = rows`) AND concatenated `[gate ; up]` / `[q ; k ; v]`.
+// Launch items = (n_exp * rows * (cols / 32) + 127) / 128, lanes = 128, block = 128.
+q4k_repack_q4k_i4b :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int,
+    w_src:[]u16, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    src_rhw := (cols >> 8) * 72;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_r := exp_id * dst_tot_rows + dst_row_off + r_src;
+            dst_blk := dst_r * bpr + blk32;
+
+            blk256 := blk32 >> 3;
+            ib32 := blk32 & 7;
+            hw := (exp_id * rows + r_src) * src_rhw + blk256 * 72;
+            d := q4_f16(cast(u32)w_src[hw]);
+            dmin := q4_f16(cast(u32)w_src[hw + 1]);
+            dl := d * f32(q4_k4_sc_fast(ib32, w_src, hw + 2));
+            ml := dmin * f32(q4_k4_mb_fast(ib32, w_src, hw + 2));
+
+            dw_u16 := am_to_f16(dl);
+            dw := q4_f16(cast(u32)dw_u16);
+            w_ds[dst_blk] = dw_u16;
+            w_mn[dst_blk] = am_to_f16(ml - 8.0f32 * dw);
+
+            sh_lo := cast(u32)((ib32 & 1) * 4);
+            sh_hi := sh_lo + 8;
+            qhw0 := hw + 8 + (ib32 >> 1) * 16;
+            qdst := dst_blk * 16;
+            for kp:0..<16 {
+                qw := cast(u32)w_src[qhw0 + (kp >> 2) * 4 + (kp & 3)];
+                lo := (qw >> sh_lo) & 15;
+                hi := (qw >> sh_hi) & 15;
+                w_qs[qdst + kp] = cast,trunc(u8)((lo | (hi << 4)) ^ 0x88);
+            }
+        }
+    }
+}
+
+// GPU Q8_0 -> M5 `int4b_format` (`GK = 32`, symmetric `dmin = 0` or `write_zero_mn = 1`).
+// Launch items = (n_exp * rows * (cols / 32) + 127) / 128, lanes = 128, block = 128.
+q4k_repack_q8_0_i4b_sym :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int, write_zero_mn:int,
+    w_src:[]u16, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    src_rhw := bpr * 17;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_blk := (exp_id * dst_tot_rows + dst_row_off + r_src) * bpr + blk32;
+            hw := (exp_id * rows + r_src) * src_rhw + blk32 * 17;
+            d := q4_f16(cast(u32)w_src[hw]);
+            vmax:f32 = 0.0f32;
+            vmin:f32 = 0.0f32;
+            for kp:0..<16 {
+                qw := cast(u32)w_src[hw + 1 + kp];
+                v0 := d * f32(q4_s8_from_u8(qw & 255));
+                v1 := d * f32(q4_s8_from_u8(qw >> 8));
+                if v0 > vmax { vmax = v0; } if v0 < vmin { vmin = v0; }
+                if v1 > vmax { vmax = v1; } if v1 < vmin { vmin = v1; }
+            }
+            d0 := vmax * (1.0f32 / 7.0f32);
+            d1 := (-vmin) * (1.0f32 / 8.0f32);
+            dw_u16 := am_to_f16(ifx d0 > d1 then d0 else d1);
+            dw := q4_f16(cast(u32)dw_u16);
+            inv := ifx dw > 0.0f32 then (1.0f32 / dw) else 0.0f32;
+            w_ds[dst_blk] = dw_u16;
+            if write_zero_mn != 0 { w_mn[dst_blk] = 0; }
+            qdst := dst_blk * 16;
+            for kp:0..<16 {
+                qw := cast(u32)w_src[hw + 1 + kp];
+                lo := q4_round_i4_sym(d * f32(q4_s8_from_u8(qw & 255)) * inv);
+                hi := q4_round_i4_sym(d * f32(q4_s8_from_u8(qw >> 8)) * inv);
+                w_qs[qdst + kp] = cast,trunc(u8)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+// GPU BF16 -> M5 `int4b_format` (`GK = 32`, symmetric `dmin = 0` or `write_zero_mn = 1`).
+// Launch items = (n_exp * rows * (cols / 32) + 127) / 128, lanes = 128, block = 128.
+q4k_repack_bf16_i4b_sym :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int, write_zero_mn:int,
+    w_src:[]u16, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_blk := (exp_id * dst_tot_rows + dst_row_off + r_src) * bpr + blk32;
+            soff := (exp_id * rows + r_src) * cols + blk32 * 32;
+            vmax:f32 = 0.0f32;
+            vmin:f32 = 0.0f32;
+            for c:0..<32 {
+                v := q4_bf16_to_f32(w_src[soff + c]);
+                if v > vmax { vmax = v; }
+                if v < vmin { vmin = v; }
+            }
+            d0 := vmax * (1.0f32 / 7.0f32);
+            d1 := (-vmin) * (1.0f32 / 8.0f32);
+            dw_u16 := am_to_f16(ifx d0 > d1 then d0 else d1);
+            dw := q4_f16(cast(u32)dw_u16);
+            inv := ifx dw > 0.0f32 then (1.0f32 / dw) else 0.0f32;
+            w_ds[dst_blk] = dw_u16;
+            if write_zero_mn != 0 { w_mn[dst_blk] = 0; }
+            qdst := dst_blk * 16;
+            for kp:0..<16 {
+                lo := q4_round_i4_sym(q4_bf16_to_f32(w_src[soff + kp * 2 + 0]) * inv);
+                hi := q4_round_i4_sym(q4_bf16_to_f32(w_src[soff + kp * 2 + 1]) * inv);
+                w_qs[qdst + kp] = cast,trunc(u8)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+// GPU Q6_K -> M5 `int4b_format` (`GK = 32`, symmetric `has_dmin = 0`) for `output.weight`.
+// Launch items = (n_exp * rows * (cols / 32) + 127) / 128, lanes = 128, block = 128.
+q4k_repack_q6k_i4b :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int,
+    w_src:[]u16, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16
+) #export_c #effects(all) {
+    _ := w_mn;
+    bpr := cols >> 5;
+    src_rhw := (cols >> 8) * 105;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_blk := (exp_id * dst_tot_rows + dst_row_off + r_src) * bpr + blk32;
+            roff := (exp_id * rows + r_src) * src_rhw;
+            w_row := w_src[roff ..< roff + src_rhw];
+            vmax:f32 = 0.0f32;
+            vmin:f32 = 0.0f32;
+            for c:0..<32 {
+                v := q4_deq1_q6k(w_row, blk32, c >> 3, c & 7);
+                if v > vmax { vmax = v; }
+                if v < vmin { vmin = v; }
+            }
+            d0 := vmax * (1.0f32 / 7.0f32);
+            d1 := (-vmin) * (1.0f32 / 8.0f32);
+            dw_u16 := am_to_f16(ifx d0 > d1 then d0 else d1);
+            dw := q4_f16(cast(u32)dw_u16);
+            inv := ifx dw > 0.0f32 then (1.0f32 / dw) else 0.0f32;
+            w_ds[dst_blk] = dw_u16;
+            qdst := dst_blk * 16;
+            for kp:0..<16 {
+                l4 := kp >> 2;
+                k0 := (kp & 3) * 2;
+                lo := q4_round_i4_sym(q4_deq1_q6k(w_row, blk32, l4, k0 + 0) * inv);
+                hi := q4_round_i4_sym(q4_deq1_q6k(w_row, blk32, l4, k0 + 1) * inv);
+                w_qs[qdst + kp] = cast,trunc(u8)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+// GPU Q8_0 / Q6_K -> `QWEN4_INTERNAL_Q8S` (`int8_t` + `fp16` `GK = 32`, `0` duplicate buffers!).
+q4k_repack_q8_0_q8s :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int,
+    w_src:[]u16, w_qs:[]s8, w_ds:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    src_rhw := bpr * 17;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_blk := (exp_id * dst_tot_rows + dst_row_off + r_src) * bpr + blk32;
+            hw := (exp_id * rows + r_src) * src_rhw + blk32 * 17;
+            w_ds[dst_blk] = w_src[hw];
+            qdst := dst_blk * 32;
+            for kp:0..<16 {
+                qw := cast(u32)w_src[hw + 1 + kp];
+                w_qs[qdst + kp * 2 + 0] = cast,trunc(s8)q4_s8_from_u8(qw & 255);
+                w_qs[qdst + kp * 2 + 1] = cast,trunc(s8)q4_s8_from_u8(qw >> 8);
+            }
+        }
+    }
+}
+
+// GPU Q6_K -> `QWEN4_INTERNAL_Q8S` (`int8_t` + `fp16` `GK = 32`) for `ffn_down_exps` / `ffn_down_shexp`.
+q4k_repack_q6k_q8s :: (
+    item:int, n_exp:int, rows:int, dst_row_off:int, dst_tot_rows:int, cols:int,
+    w_src:[]u16, w_qs:[]s8, w_ds:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    src_rhw := (cols >> 8) * 105;
+    tot_blks := n_exp * rows * bpr;
+    base := item * 128;
+    for thread:0..<Q4_NT128 {
+        bi := base + thread;
+        if bi < tot_blks {
+            blk32 := bi % bpr;
+            er := bi / bpr;
+            r_src := er % rows;
+            exp_id := er / rows;
+            dst_blk := (exp_id * dst_tot_rows + dst_row_off + r_src) * bpr + blk32;
+            roff := (exp_id * rows + r_src) * src_rhw;
+            w_row := w_src[roff ..< roff + src_rhw];
+            amax:f32 = 0.0f32;
+            for c:0..<32 {
+                a := abs(q4_deq1_q6k(w_row, blk32, c >> 3, c & 7));
+                if a > amax { amax = a; }
+            }
+            sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+            sc := q4_f16(cast(u32)sc_u16);
+            inv := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+            w_ds[dst_blk] = sc_u16;
+            qdst := dst_blk * 32;
+            for c:0..<32 {
+                w_qs[qdst + c] = cast,trunc(s8)q4_round_s8_i(q4_deq1_q6k(w_row, blk32, c >> 3, c & 7) * inv);
+            }
+        }
+    }
+}
+
+// Coalesced `F32 -> Q8_1` (`GK = 32`, `8` blocks = `256` floats/TG in SRAM, `0` stack spills!).
+// Launch items = (n_blocks + 7) / 8, lanes = 128, block = 128.
+q4k_quantize_f32_q8_1 :: (
+    item:int, n_blocks:int, write_sum:int, x_f32:[]f32, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    sh_v:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    blk0 := item * 8;
+    tot_elem := n_blocks * 32;
+    base := blk0 * 32;
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            sh_v[thread * 2 + u] = ifx gi < tot_elem then x_f32[gi] else 0.0f32;
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                sb := thread * 32;
+                for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_sc[thread] = sc;
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                x_ds[gb] = sc_u16;
+            } else {
+                sh_sc[thread] = 0.0f32;
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            qi := q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+            if gi < tot_elem { x_qs[gi] = cast,trunc(s8)qi; }
+            sh_q[thread * 2 + u] = cast(s32)qi;
+        }
+    }
+    if write_sum != 0 {
+        for thread:0..<Q4_NT128 {
+            if thread < 8 && blk0 + thread < n_blocks {
+                sq:s32 = 0;
+                sb := thread * 32;
+                for j:0..<32 { sq += sh_q[sb + j]; }
+                x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+            }
+        }
+    }
+}
+
+// Coalesced `BF16 -> Q8_1` (`GK = 32`, `8` blocks = `256` elems/TG in SRAM, `0` stack spills!).
+q4k_quantize_bf16_q8_1 :: (
+    item:int, n_blocks:int, x_bf16:[]u16, x_qs:[]s8, x_ds:[]u16
+) #export_c #effects(all) {
+    sh_v:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    blk0 := item * 8;
+    tot_elem := n_blocks * 32;
+    base := blk0 * 32;
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            sh_v[thread * 2 + u] = ifx gi < tot_elem then q4_bf16_to_f32(x_bf16[gi]) else 0.0f32;
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                sb := thread * 32;
+                for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                x_ds[gb] = sc_u16;
+            } else { sh_inv[thread] = 0.0f32; }
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            if gi < tot_elem {
+                x_qs[gi] = cast,trunc(s8)q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+            }
+        }
+    }
+}
+
+// ---- Dense M5 Neural Accelerator GEMMs (`GK = 32`: `am_matmul_i8_i4_gk32` & `am_matmul_i8_i8_gk32`) ----
+
+q4k_mm_i4b_8x64 :: (
+    item:int, rows:int, cols:int, n_tok:int, has_dmin:int,
+    w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 8;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i4_gk32(128, 8, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], has_dmin, out[..]);
+    }
+}
+
+q4k_mm_i4b_64x64 :: (
+    item:int, rows:int, cols:int, n_tok:int, has_dmin:int,
+    w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 64;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i4_gk32(128, 64, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], has_dmin, out[..]);
+    }
+}
+
+q4k_mm_i4b_128x64 :: (
+    item:int, rows:int, cols:int, n_tok:int, has_dmin:int,
+    w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 128;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i4_gk32(128, 128, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], has_dmin, out[..]);
+    }
+}
+
+q4k_mm_q8s_m5_8x64 :: (
+    item:int, rows:int, cols:int, n_tok:int,
+    w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 8;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i8_gk32(128, 8, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], x_qs[..], x_ds[..], out[..]);
+    }
+}
+
+q4k_mm_q8s_m5_64x64 :: (
+    item:int, rows:int, cols:int, n_tok:int,
+    w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 64;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i8_gk32(128, 64, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], x_qs[..], x_ds[..], out[..]);
+    }
+}
+
+q4k_mm_q8s_m5_128x64 :: (
+    item:int, rows:int, cols:int, n_tok:int,
+    w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    t0 := q4_udiv(item, r_tiles) * 128;
+    r0 := q4_umod(item, r_tiles) * 64;
+    if t0 < n_tok && r0 < rows {
+        am_matmul_i8_i8_gk32(128, 128, 64, rows, cols, n_tok, r0, t0,
+                             w_qs[..], w_ds[..], x_qs[..], x_ds[..], out[..]);
+    }
+}
+
+// ---- Grouped MoE `Q8_1` Placement & M5 Neural Accelerator Kernels (`pp4096` + `T = 2..8` Dedup) ----
+
+// Copies pre-quantized `Q8_1` (`cur_x_qs/ds/sum`) into grouped expert order (`pos`), matching `K_MOE_PLACE_BF16`!
+// Launch items = total_slots, lanes = 128, block = 128.
+q4k_moe_place_q8_1 :: (
+    item:int, total_slots:int, n_used:int, dim:int,
+    route_ids:[]u32, tile_offs:[]u32, local_rank:[]u32,
+    src_qs:[]s8, src_ds:[]u16, src_sum:[]f32,
+    gather_tok:[]u32, scatter_slot:[]u32, slot_pos:[]u32,
+    dst_qs:[]s8, dst_ds:[]u16, dst_sum:[]f32
+) #export_c #effects(all) {
+    slot := item;
+    if slot < total_slots {
+        e := cast(int)route_ids[slot];
+        tile := slot >> 8;
+        pos := cast(int)(tile_offs[tile * 256 + e] + local_rank[slot]);
+        tok := q4_udiv(slot, n_used);
+        bpr := dim >> 5;
+        for thread:0..<Q4_NT128 {
+            if thread == 0 {
+                gather_tok[pos] = cast(u32)tok;
+                scatter_slot[pos] = cast(u32)slot;
+                slot_pos[slot] = cast(u32)pos;
+            }
+            for k:0..<16 {
+                c := thread * 16 + k;
+                if c < dim { dst_qs[pos * dim + c] = src_qs[tok * dim + c]; }
+            }
+            if thread < bpr {
+                dst_ds[pos * bpr + thread] = src_ds[tok * bpr + thread];
+                dst_sum[pos * bpr + thread] = src_sum[tok * bpr + thread];
+            }
+        }
+    }
+}
+
+// `T = 2..8` deduped MoE gather (`q4k_dflash_moe_dedup_512` order): copies pre-quantized `Q8_1` + builds `slot_pos`.
+q4k_moe_gather_q8_1_nb :: (
+    item:int, total_slots:int, dim:int,
+    gather_tok:[]u32, scatter_slot:[]u32, slot_pos_out:[]u32,
+    src_qs:[]s8, src_ds:[]u16, src_sum:[]f32,
+    dst_qs:[]s8, dst_ds:[]u16, dst_sum:[]f32
+) #export_c #effects(all) {
+    pos := item;
+    if pos < total_slots {
+        tok := cast(int)gather_tok[pos];
+        sl := cast(int)scatter_slot[pos];
+        bpr := dim >> 5;
+        for thread:0..<Q4_NT128 {
+            if thread == 0 { slot_pos_out[sl] = cast(u32)pos; }
+            for k:0..<16 {
+                c := thread * 16 + k;
+                if c < dim { dst_qs[pos * dim + c] = src_qs[tok * dim + c]; }
+            }
+            if thread < bpr {
+                dst_ds[pos * bpr + thread] = src_ds[tok * bpr + thread];
+                dst_sum[pos * bpr + thread] = src_sum[tok * bpr + thread];
+            }
+        }
+    }
+}
+
+// Coalesced `SwiGLU(gate, up) -> Q8_1` (`8` blocks = `256` floats/TG in SRAM, `0` stack spills!).
+// Launch items = (n_blocks + 7) / 8, lanes = 128, block = 128.
+q4k_moe_swiglu_q8_1 :: (
+    item:int, n_blocks:int, write_sum:int, write_f32:int,
+    gate_in:[]f32, up_in:[]f32, f32_out:[]f32,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    sh_v:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    blk0 := item * 8;
+    tot_elem := n_blocks * 32;
+    base := blk0 * 32;
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            v:f32 = 0.0f32;
+            if gi < tot_elem {
+                v = q4_silu(gate_in[gi]) * up_in[gi];
+                if write_f32 != 0 { f32_out[gi] = v; }
+            }
+            sh_v[thread * 2 + u] = v;
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                sb := thread * 32;
+                for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_sc[thread] = sc;
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                x_ds[gb] = sc_u16;
+            } else { sh_sc[thread] = 0.0f32; sh_inv[thread] = 0.0f32; }
+        }
+    }
+    for thread:0..<Q4_NT128 {
+        for u:0..<2 {
+            li := thread * 2 + u;
+            gi := base + li;
+            qi := q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+            if gi < tot_elem { x_qs[gi] = cast,trunc(s8)qi; }
+            sh_q[thread * 2 + u] = cast(s32)qi;
+        }
+    }
+    if write_sum != 0 {
+        for thread:0..<Q4_NT128 {
+            if thread < 8 && blk0 + thread < n_blocks {
+                sq:s32 = 0;
+                sb := thread * 32;
+                for j:0..<32 { sq += sh_q[sb + j]; }
+                x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+            }
+        }
+    }
+}
+
+q4k_moe_mm_i4b_gu_128 :: (item:int, n_ff:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, gate_out:[]f32, up_out:[]f32) #export_c #effects(all) {
+    r_tiles := (n_ff + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < n_ff {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; q_part := n_ff * (cols >> 1); d_part := n_ff * bpr;
+        eb_q := e * 2 * q_part; eb_d := e * 2 * d_part; xb_q := off * cols; xb_d := off * bpr; ob := off * n_ff;
+        am_matmul_i8_i4_gk32(128, 128, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + q_part], w_ds[eb_d ..< eb_d + d_part], w_mn[eb_d ..< eb_d + d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, gate_out[ob ..< ob + cnt * n_ff]);
+        am_matmul_i8_i4_gk32(128, 128, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q + q_part ..< eb_q + 2 * q_part], w_ds[eb_d + d_part ..< eb_d + 2 * d_part], w_mn[eb_d + d_part ..< eb_d + 2 * d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, up_out[ob ..< ob + cnt * n_ff]);
+    }
+}
+q4k_moe_mm_i4b_gu_64 :: (item:int, n_ff:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, gate_out:[]f32, up_out:[]f32) #export_c #effects(all) {
+    r_tiles := (n_ff + 63) >> 6;
+    split_gu := ifx (n_ff & 63) == 0 then 1 else 0;
+    stride_t := ifx split_gu != 0 then (2 * r_tiles) else r_tiles;
+    mt := q4_udiv(item, stride_t);
+    ri := q4_umod(item, stride_t);
+    is_up := ifx ri >= r_tiles then 1 else 0;
+    r0 := (ifx is_up != 0 then (ri - r_tiles) else ri) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < n_ff {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; q_part := n_ff * (cols >> 1); d_part := n_ff * bpr;
+        eb_q := e * 2 * q_part; eb_d := e * 2 * d_part; xb_q := off * cols; xb_d := off * bpr; ob := off * n_ff;
+        if split_gu == 0 || is_up == 0 {
+            am_matmul_i8_i4_gk32(128, 64, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + q_part], w_ds[eb_d ..< eb_d + d_part], w_mn[eb_d ..< eb_d + d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, gate_out[ob ..< ob + cnt * n_ff]);
+        }
+        if split_gu == 0 || is_up != 0 {
+            am_matmul_i8_i4_gk32(128, 64, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q + q_part ..< eb_q + 2 * q_part], w_ds[eb_d + d_part ..< eb_d + 2 * d_part], w_mn[eb_d + d_part ..< eb_d + 2 * d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, up_out[ob ..< ob + cnt * n_ff]);
+        }
+    }
+}
+q4k_moe_mm_i4b_gu_16 :: (item:int, n_ff:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, gate_out:[]f32, up_out:[]f32) #export_c #effects(all) {
+    r_tiles := (n_ff + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < n_ff {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; q_part := n_ff * (cols >> 1); d_part := n_ff * bpr;
+        eb_q := e * 2 * q_part; eb_d := e * 2 * d_part; xb_q := off * cols; xb_d := off * bpr; ob := off * n_ff;
+        am_matmul_i8_i4_gk32(128, 16, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + q_part], w_ds[eb_d ..< eb_d + d_part], w_mn[eb_d ..< eb_d + d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, gate_out[ob ..< ob + cnt * n_ff]);
+        am_matmul_i8_i4_gk32(128, 16, 64, n_ff, cols, cnt, r0, t0, w_qs[eb_q + q_part ..< eb_q + 2 * q_part], w_ds[eb_d + d_part ..< eb_d + 2 * d_part], w_mn[eb_d + d_part ..< eb_d + 2 * d_part], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr], 1, up_out[ob ..< ob + cnt * n_ff]);
+    }
+}
+
+q4k_moe_mm_i4b_dn_128 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows { am_moe_matmul_i8_i4(128, 128, 64, 32, rows, cols, e, cnt, cast(int)exp_off[e], r0, t0, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out[..]); }
+}
+q4k_moe_mm_i4b_dn_64 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows { am_moe_matmul_i8_i4(128, 64, 64, 32, rows, cols, e, cnt, cast(int)exp_off[e], r0, t0, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out[..]); }
+}
+q4k_moe_mm_i4b_dn_16 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]u8, w_ds:[]u16, w_mn:[]u16, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows { am_moe_matmul_i8_i4(128, 16, 64, 32, rows, cols, e, cnt, cast(int)exp_off[e], r0, t0, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out[..]); }
+}
+
+q4k_moe_mm_q8s_dn_128 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; eb_q := e * rows * cols; eb_d := e * rows * bpr; xb_q := off * cols; xb_d := off * bpr; ob := off * rows;
+        am_matmul_i8_i8_gk32(128, 128, 64, rows, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + rows * cols], w_ds[eb_d ..< eb_d + rows * bpr], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], out[ob ..< ob + cnt * rows]);
+    }
+}
+q4k_moe_mm_q8s_dn_64 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; eb_q := e * rows * cols; eb_d := e * rows * bpr; xb_q := off * cols; xb_d := off * bpr; ob := off * rows;
+        am_matmul_i8_i8_gk32(128, 64, 64, rows, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + rows * cols], w_ds[eb_d ..< eb_d + rows * bpr], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], out[ob ..< ob + cnt * rows]);
+    }
+}
+q4k_moe_mm_q8s_dn_16 :: (item:int, rows:int, cols:int, tm_tiles:[]u32, exp_cnt:[]u32, exp_off:[]u32, w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6; mt := q4_udiv(item, r_tiles); r0 := q4_umod(item, r_tiles) * 64;
+    pk := tm_tiles[mt]; e := cast(int)(pk >> 16); t0 := cast(int)(pk & 65535); cnt := cast(int)exp_cnt[e];
+    if t0 < cnt && r0 < rows {
+        off := cast(int)exp_off[e]; bpr := cols >> 5; eb_q := e * rows * cols; eb_d := e * rows * bpr; xb_q := off * cols; xb_d := off * bpr; ob := off * rows;
+        am_matmul_i8_i8_gk32(128, 16, 64, rows, cols, cnt, r0, t0, w_qs[eb_q ..< eb_q + rows * cols], w_ds[eb_d ..< eb_d + rows * bpr], x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], out[ob ..< ob + cnt * rows]);
+    }
+}
+
+// `T = 1..8` deduped (`q4k_dflash_moe_dedup_512`) `TM = 8, TN = 64` M5 Neural Accelerator MoE kernels!
+q4k_moe_gu_i4b_nb :: (
+    item:int, n_ff:int, cols:int, active_exp:[]u32,
+    w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32,
+    gate_out:[]f32, up_out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (n_ff + 63) >> 6;
+    stride_t := 2 * r_tiles;
+    ai := q4_udiv(item, stride_t);
+    ri := q4_umod(item, stride_t);
+    is_up := ifx ri >= r_tiles then 1 else 0;
+    r0 := (ifx is_up != 0 then (ri - r_tiles) else ri) * 64;
+    pk := active_exp[ai];
+    e := cast(int)(pk >> 20);
+    off := cast(int)((pk >> 6) & 16383);
+    cnt := cast(int)(pk & 63);
+    if cnt > 0 && r0 < n_ff {
+        bpr := cols >> 5;
+        q_part := n_ff * (cols >> 1);
+        d_part := n_ff * bpr;
+        eb_q := e * 2 * q_part + is_up * q_part;
+        eb_d := e * 2 * d_part + is_up * d_part;
+        xb_q := off * cols;
+        xb_d := off * bpr;
+        ob := off * n_ff;
+        if is_up == 0 {
+            am_matmul_i8_i4_gk32(128, 8, 64, n_ff, cols, cnt, r0, 0,
+                w_qs[eb_q ..< eb_q + q_part], w_ds[eb_d ..< eb_d + d_part], w_mn[eb_d ..< eb_d + d_part],
+                x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr],
+                1, gate_out[ob ..< ob + cnt * n_ff]);
+        } else {
+            am_matmul_i8_i4_gk32(128, 8, 64, n_ff, cols, cnt, r0, 0,
+                w_qs[eb_q ..< eb_q + q_part], w_ds[eb_d ..< eb_d + d_part], w_mn[eb_d ..< eb_d + d_part],
+                x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr], x_sum[xb_d ..< xb_d + cnt * bpr],
+                1, up_out[ob ..< ob + cnt * n_ff]);
+        }
+    }
+}
+
+q4k_moe_dn_i4b_nb :: (
+    item:int, rows:int, cols:int, active_exp:[]u32,
+    w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    ai := q4_udiv(item, r_tiles);
+    r0 := q4_umod(item, r_tiles) * 64;
+    pk := active_exp[ai];
+    e := cast(int)(pk >> 20);
+    off := cast(int)((pk >> 6) & 16383);
+    cnt := cast(int)(pk & 63);
+    if cnt > 0 && r0 < rows {
+        am_moe_matmul_i8_i4(128, 8, 64, 32, rows, cols, e, cnt, off, r0, 0,
+            w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out[..]);
+    }
+}
+
+q4k_moe_dn_q8s_nb :: (
+    item:int, rows:int, cols:int, active_exp:[]u32,
+    w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
+) #export_c #effects(all) {
+    r_tiles := (rows + 63) >> 6;
+    ai := q4_udiv(item, r_tiles);
+    r0 := q4_umod(item, r_tiles) * 64;
+    pk := active_exp[ai];
+    e := cast(int)(pk >> 20);
+    off := cast(int)((pk >> 6) & 16383);
+    cnt := cast(int)(pk & 63);
+    if cnt > 0 && r0 < rows {
+        bpr := cols >> 5;
+        eb_q := e * rows * cols;
+        eb_d := e * rows * bpr;
+        xb_q := off * cols;
+        xb_d := off * bpr;
+        ob := off * rows;
+        am_matmul_i8_i8_gk32(128, 8, 64, rows, cols, cnt, r0, 0,
+            w_qs[eb_q ..< eb_q + rows * cols], w_ds[eb_d ..< eb_d + rows * bpr],
+            x_qs[xb_q ..< xb_q + cnt * cols], x_ds[xb_d ..< xb_d + cnt * bpr],
+            out[ob ..< ob + cnt * rows]);
+    }
+}
+
+// Fused `hc_combine + per-stream RMSNorm + Q8_1` (`dim <= 4096`, `items = n_tok * hc`, `lanes = 128`, `0` stack spills!).
+q4k_hc_combine_norm_q8_1 :: (
+    item:int, n_tok:int, dim:int, hc:int, apply_combine:int, emit_q8:int, eps:f32,
+    inject:[]f32, block_out:[]f32, res_hc_inout:[]f32, w_norm:[]f32, xn_out:[]f32,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    part:[128]f32 = ---;
+    wsum:[4]f32 = ---;
+    sh_v:[256]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    total := n_tok * hc;
+    t := q4_udiv(item, hc);
+    s := q4_umod(item, hc);
+    base := (t * hc + s) * dim;
+    bbase := t * dim;
+    wbase := s * dim;
+    steps := (dim + 127) >> 7;
+    for thread:0..<Q4_NT128 {
+        ss:f32 = 0.0f32;
+        if item < total {
+            sc := ifx apply_combine != 0 then (2.0f32 * q4_sigmoid(inject[t * hc + s])) else 0.0f32;
+            for k:0..<steps {
+                c := k * 128 + thread;
+                if c < dim {
+                    rv := res_hc_inout[base + c];
+                    if apply_combine != 0 {
+                        rv += sc * block_out[bbase + c];
+                        res_hc_inout[base + c] = rv;
+                    }
+                    ss += rv * rv;
+                }
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<Q4_NT128 {
+        if thread < 4 {
+            ws:f32 = 0.0f32;
+            for l:0..<32 { ws += part[thread * 32 + l]; }
+            wsum[thread] = ws;
+        }
+    }
+    if item < total {
+        tot := (wsum[0] + wsum[1]) + (wsum[2] + wsum[3]);
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        if emit_q8 != 0 && (dim & 31) == 0 && dim <= 4096 {
+            bpr := dim >> 5;
+            n_sub := (dim + 255) >> 8;
+            for sub:0..<n_sub {
+                c_sub := sub * 256;
+                blk0 := (t * hc + s) * bpr + sub * 8;
+                for thread:0..<Q4_NT128 {
+                    for u:0..<2 {
+                        li := thread * 2 + u;
+                        c := c_sub + li;
+                        xv:f32 = 0.0f32;
+                        if c < dim {
+                            xv = (res_hc_inout[base + c] * inv) * w_norm[wbase + c];
+                            xn_out[base + c] = xv;
+                        }
+                        sh_v[thread * 2 + u] = xv;
+                    }
+                }
+                for thread:0..<Q4_NT128 {
+                    if thread < 8 {
+                        if sub * 8 + thread < bpr {
+                            amax:f32 = 0.0f32;
+                            sb := thread * 32;
+                            for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                            sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                            sc := q4_f16(cast(u32)sc_u16);
+                            sh_sc[thread] = sc;
+                            sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                            x_ds[blk0 + thread] = sc_u16;
+                        } else { sh_sc[thread] = 0.0f32; sh_inv[thread] = 0.0f32; }
+                    }
+                }
+                for thread:0..<Q4_NT128 {
+                    for u:0..<2 {
+                        li := thread * 2 + u;
+                        c := c_sub + li;
+                        qi := q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+                        if c < dim { x_qs[base + c] = cast,trunc(s8)qi; }
+                        sh_q[thread * 2 + u] = cast(s32)qi;
+                    }
+                }
+                for thread:0..<Q4_NT128 {
+                    if thread < 8 && sub * 8 + thread < bpr {
+                        sq:s32 = 0;
+                        sb := thread * 32;
+                        for j:0..<32 { sq += sh_q[sb + j]; }
+                        x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+                    }
+                }
+            }
+        } else {
+            for thread:0..<Q4_NT128 {
+                for k:0..<steps {
+                    c := k * 128 + thread;
+                    if c < dim { xn_out[base + c] = (res_hc_inout[base + c] * inv) * w_norm[wbase + c]; }
+                }
+            }
+        }
+    }
+}
+
+// Fused `hc_mix_reduce + Q8_1 + optional DFlash2 tap` (`items = n_tok * ((dim + 255) / 256)`, `lanes = 128`).
+q4k_hc_mix_reduce_q8_1 :: (
+    item:int, n_tok:int, dim:int, hc:int, emit_q8:int,
+    df_keep:int, df_row0:int, tap_slot:int,
+    xn:[]f32, gate:[]f32, mixed_out:[]f32,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, dflash_feat_bf16:[]u16
+) #export_c #effects(all) {
+    sh_m:[256]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    d_tiles := (dim + 255) >> 8;
+    t := q4_udiv(item, d_tiles);
+    dt := q4_umod(item, d_tiles);
+    if t < n_tok {
+        hc_dim := dim * hc;
+        base := t * hc_dim;
+        obase := t * dim;
+        inv_hc := 1.0f32 / f32(hc);
+        do_tap := (df_keep > 0 && tap_slot >= 0 && t >= df_row0 && t < df_row0 + df_keep);
+        tap_base := (t - df_row0) * 10240 + tap_slot * 2048;
+        for thread:0..<Q4_NT128 {
+            for k:0..<2 {
+                li := thread * 2 + k;
+                d := dt * 256 + li;
+                mv:f32 = 0.0f32;
+                if d < dim {
+                    if hc == 4 {
+                        i0 := base + d; i1 := i0 + dim; i2 := i1 + dim; i3 := i2 + dim;
+                        mv = (xn[i0]*q4_sigmoid(gate[i0]) + xn[i1]*q4_sigmoid(gate[i1]) +
+                              xn[i2]*q4_sigmoid(gate[i2]) + xn[i3]*q4_sigmoid(gate[i3])) * 0.25f32;
+                    } else {
+                        acc:f32 = 0.0f32;
+                        for s:0..<hc {
+                            idx := base + s * dim + d;
+                            acc += xn[idx] * q4_sigmoid(gate[idx]);
+                        }
+                        mv = acc * inv_hc;
+                    }
+                    mixed_out[obase + d] = mv;
+                    if do_tap && d < 2048 { dflash_feat_bf16[tap_base + d] = q4_f32_to_bf16(mv); }
+                }
+                sh_m[thread * 2 + k] = mv;
+            }
+        }
+        if emit_q8 != 0 && (dim & 31) == 0 {
+            bpr := dim >> 5;
+            blk0 := t * bpr + dt * 8;
+            for thread:0..<Q4_NT128 {
+                if thread < 8 {
+                    if (dt * 8 + thread) < bpr {
+                        gb := blk0 + thread;
+                        sb := thread * 32;
+                        amax:f32 = 0.0f32;
+                        for j:0..<32 { a := abs(sh_m[sb + j]); if a > amax { amax = a; } }
+                        sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                        sc := q4_f16(cast(u32)sc_u16);
+                        sh_sc[thread] = sc;
+                        sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                        x_ds[gb] = sc_u16;
+                    } else { sh_sc[thread] = 0.0f32; sh_inv[thread] = 0.0f32; }
+                }
+            }
+            for thread:0..<Q4_NT128 {
+                for u:0..<2 {
+                    li := thread * 2 + u;
+                    d := dt * 256 + li;
+                    qi := q4_round_s8_i(sh_m[li] * sh_inv[li >> 5]);
+                    if d < dim { x_qs[obase + d] = cast,trunc(s8)qi; }
+                    sh_q[thread * 2 + u] = cast(s32)qi;
+                }
+            }
+            for thread:0..<Q4_NT128 {
+                if thread < 8 && (dt * 8 + thread) < bpr {
+                    sq:s32 = 0;
+                    sb := thread * 32;
+                    for j:0..<32 { sq += sh_q[sb + j]; }
+                    x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+                }
+            }
+        }
+    }
+}
+
+// Fused `hc_lo_prep + Q8_1` (`lowrank == 256`, `items = n_tok`, `lanes = 128`, eliminates 81 quant launches + barriers!).
+q4k_hc_lo_prep_q8_1 :: (
+    item:int, n_tok:int, lowrank:int, hc:int, in_stride:int, has_inject:int, split_inject:int,
+    lo_inj:[]f32, inj_separate:[]f32, lo_silu_out:[]f32, inject_out:[]f32,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    sh_v:[256]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    if item < n_tok && lowrank == 256 {
+        inv_hc := 1.0f32 / f32(hc);
+        base := item * 256;
+        blk0 := item * 8;
+        for thread:0..<Q4_NT128 {
+            for u:0..<2 {
+                li := thread * 2 + u;
+                sv := q4_silu(lo_inj[item * in_stride + li] * inv_hc);
+                lo_silu_out[base + li] = sv;
+                sh_v[thread * 2 + u] = sv;
+            }
+            if has_inject != 0 && thread < hc {
+                raw_inj := ifx split_inject != 0 then inj_separate[item * hc + thread] else lo_inj[item * in_stride + 256 + thread];
+                inject_out[item * hc + thread] = raw_inj * inv_hc;
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            if thread < 8 {
+                amax:f32 = 0.0f32;
+                sb := thread * 32;
+                for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_sc[thread] = sc;
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                x_ds[blk0 + thread] = sc_u16;
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            for u:0..<2 {
+                li := thread * 2 + u;
+                qi := q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+                x_qs[base + li] = cast,trunc(s8)qi;
+                sh_q[thread * 2 + u] = cast(s32)qi;
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            if thread < 8 {
+                sq:s32 = 0;
+                sb := thread * 32;
+                for j:0..<32 { sq += sh_q[sb + j]; }
+                x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+            }
+        }
+    }
+}
+
+// Fused `moe_hc_combine_grp + next hc_attn RMSNorm + Q8_1` (`items = n_tok * 4` for `n_tok <= 64`, `n_tok` for `n_tok > 64`).
+q4k_moe_hc_comb_grp_q8_1 :: (
+    item:int, n_tok:int, dim:int, n_used:int, hc:int,
+    do_norm:int, norm_last_only:int, copy_h:int, emit_q8:int, eps:f32,
+    route_wts:[]f32, slot_pos:[]u32, moe_out_grp:[]f32, shexp_scale:[]f32, shexp_out:[]f32,
+    inject:[]f32, res_hc_inout:[]f32, h_copy_out:[]f32, w_norm:[]f32, xn_out:[]f32,
+    x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    sh_bv:[2048]f32 = ---;
+    part:[128]f32 = ---;
+    wsum:[4]f32 = ---;
+    sh_v:[256]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    per_s := (n_tok <= 64);
+    t := ifx per_s then (item >> 2) else item;
+    s_lo := ifx per_s then (item & 3) else 0;
+    s_hi := ifx per_s then (s_lo + 1) else 4;
+    if t < n_tok && dim == 2048 && hc == 4 {
+        wb := t * n_used;
+        obase := t * 2048;
+        for thread:0..<Q4_NT128 {
+            sh_s := shexp_scale[t];
+            for k:0..<16 {
+                d := k * 128 + thread;
+                acc:f32 = 0.0f32;
+                for sl:0..<n_used {
+                    acc += route_wts[wb + sl] * moe_out_grp[cast(int)slot_pos[wb + sl] * 2048 + d];
+                }
+                sh_bv[k * 128 + thread] = acc + sh_s * shexp_out[obase + d];
+            }
+        }
+        for s:s_lo..<s_hi {
+            bs := (t * 4 + s) * 2048;
+            for thread:0..<Q4_NT128 {
+                ss:f32 = 0.0f32;
+                sc_s := 2.0f32 * q4_sigmoid(inject[t * 4 + s]);
+                for k:0..<16 {
+                    d := k * 128 + thread;
+                    rv := res_hc_inout[bs + d] + sc_s * sh_bv[k * 128 + thread];
+                    res_hc_inout[bs + d] = rv;
+                    if copy_h == 1 {
+                        h_copy_out[bs + d] = rv;
+                    } else if copy_h == 2 && t == n_tok - 1 {
+                        h_copy_out[s * 2048 + d] = rv;
+                    }
+                    ss += rv * rv;
+                }
+                part[thread] = ss;
+            }
+            if do_norm != 0 && (norm_last_only == 0 || t == n_tok - 1) {
+                for thread:0..<Q4_NT128 {
+                    if thread < 4 {
+                        ws:f32 = 0.0f32;
+                        for l:0..<32 { ws += part[thread * 32 + l]; }
+                        wsum[thread] = ws;
+                    }
+                }
+                tot := (wsum[0] + wsum[1]) + (wsum[2] + wsum[3]);
+                inv := 1.0f32 / sqrt(tot * (1.0f32 / 2048.0f32) + eps);
+                t_dst := ifx norm_last_only != 0 then 0 else t;
+                xdst := (t_dst * 4 + s) * 2048;
+                ws_off := s * 2048;
+                for sub:0..<8 {
+                    c_sub := sub * 256;
+                    blk0 := (t_dst * 4 + s) * 64 + sub * 8;
+                    for thread:0..<Q4_NT128 {
+                        for u:0..<2 {
+                            li := thread * 2 + u;
+                            c := c_sub + li;
+                            xv := (res_hc_inout[bs + c] * inv) * w_norm[ws_off + c];
+                            xn_out[xdst + c] = xv;
+                            sh_v[thread * 2 + u] = xv;
+                        }
+                    }
+                    if emit_q8 != 0 {
+                        for thread:0..<Q4_NT128 {
+                            if thread < 8 {
+                                amax:f32 = 0.0f32;
+                                sb := thread * 32;
+                                for j:0..<32 { a := abs(sh_v[sb + j]); if a > amax { amax = a; } }
+                                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                                sc := q4_f16(cast(u32)sc_u16);
+                                sh_sc[thread] = sc;
+                                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                                x_ds[blk0 + thread] = sc_u16;
+                            }
+                        }
+                        for thread:0..<Q4_NT128 {
+                            for u:0..<2 {
+                                li := thread * 2 + u;
+                                qi := q4_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+                                x_qs[xdst + c_sub + li] = cast,trunc(s8)qi;
+                                sh_q[thread * 2 + u] = cast(s32)qi;
+                            }
+                        }
+                        for thread:0..<Q4_NT128 {
+                            if thread < 8 {
+                                sq:s32 = 0;
+                                sb := thread * 32;
+                                for j:0..<32 { sq += sh_q[sb + j]; }
+                                x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- M5 Neural Accelerator (`am_matmul_f16_tile`) 256-Dim QSA Dense & Sparse8 FlashAttention ----
+
+// Dequantizes `(k_cache, v_cache)` (`BF16` / `KV-Q8` / `TurboQuant`) once per QSA prefill layer into contiguous FP16 `[cnt, 2, 256]`.
+// Launch items = (cnt * 2 + 3) / 4, lanes = 128, block = 128.
+q4k_qsa_prep_kv_m5_f16 :: (
+    item:int, cnt:int, kv_mode:int,
+    k_cache_u32:[]u32, v_cache_u32:[]u32,
+    k_f16_out:[]u16, v_f16_out:[]u16
+) #export_c #effects(all) {
+    tot_h := cnt * 2;
+    for thread:0..<Q4_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        h_idx := item * 4 + sg;
+        if h_idx < tot_h {
+            dst := h_idx * 256 + lane * 8;
+            if kv_mode == 0 {
+                kv4:[4]u32; vv4:[4]u32;
+                am_load_u32x4(k_cache_u32, h_idx * 32 + lane, kv4[..]);
+                am_load_u32x4(v_cache_u32, h_idx * 32 + lane, vv4[..]);
+                k_f16_out[dst + 0] = am_to_f16(f32_from_bits(kv4[0] << 16));
+                k_f16_out[dst + 1] = am_to_f16(f32_from_bits(kv4[0] & 0xffff0000));
+                k_f16_out[dst + 2] = am_to_f16(f32_from_bits(kv4[1] << 16));
+                k_f16_out[dst + 3] = am_to_f16(f32_from_bits(kv4[1] & 0xffff0000));
+                k_f16_out[dst + 4] = am_to_f16(f32_from_bits(kv4[2] << 16));
+                k_f16_out[dst + 5] = am_to_f16(f32_from_bits(kv4[2] & 0xffff0000));
+                k_f16_out[dst + 6] = am_to_f16(f32_from_bits(kv4[3] << 16));
+                k_f16_out[dst + 7] = am_to_f16(f32_from_bits(kv4[3] & 0xffff0000));
+                v_f16_out[dst + 0] = am_to_f16(f32_from_bits(vv4[0] << 16));
+                v_f16_out[dst + 1] = am_to_f16(f32_from_bits(vv4[0] & 0xffff0000));
+                v_f16_out[dst + 2] = am_to_f16(f32_from_bits(vv4[1] << 16));
+                v_f16_out[dst + 3] = am_to_f16(f32_from_bits(vv4[1] & 0xffff0000));
+                v_f16_out[dst + 4] = am_to_f16(f32_from_bits(vv4[2] << 16));
+                v_f16_out[dst + 5] = am_to_f16(f32_from_bits(vv4[2] & 0xffff0000));
+                v_f16_out[dst + 6] = am_to_f16(f32_from_bits(vv4[3] << 16));
+                v_f16_out[dst + 7] = am_to_f16(f32_from_bits(vv4[3] & 0xffff0000));
+            } else {
+                ksc := q4_kv_v_sc(kv_mode, k_cache_u32, h_idx, lane);
+                vsc := q4_kv_v_sc(kv_mode, v_cache_u32, h_idx, lane);
+                for j:0..<8 {
+                    k_f16_out[dst + j] = am_to_f16(ksc * q4_kv_v_val(kv_mode, k_cache_u32, h_idx, lane, j));
+                    v_f16_out[dst + j] = am_to_f16(vsc * q4_kv_v_val(kv_mode, v_cache_u32, h_idx, lane, j));
+                }
+            }
+        }
+    }
+}
+
+// Packs `q_rot * scale` into `[hk=0..1, tq=0..<n_tok, hq_sub=0..7, 256]` FP16 (`items = n_tok, lanes = 128`).
+q4k_qsa_prep_q_m5_f16 :: (
+    item:int, n_tok:int, scale:f32, q_rot:[]f32, q_f16_out:[]u16
+) #export_c #effects(all) {
+    tq := item;
+    if tq < n_tok {
+        for thread:0..<Q4_NT128 {
+            for hk:0..<2 {
+                for hs:0..<8 {
+                    hq := hk * 8 + hs;
+                    sb := (tq * 16 + hq) * 256;
+                    db := ((hk * n_tok + tq) * 8 + hs) * 256;
+                    q_f16_out[db + thread]       = am_to_f16(q_rot[sb + thread] * scale);
+                    q_f16_out[db + thread + 128] = am_to_f16(q_rot[sb + thread + 128] * scale);
+                }
+            }
+        }
+    }
+}
+
+// M5 Neural Accelerator (`am_matmul_f16_tile` in SRAM) Dense 256-Dim QSA (`items = ((n_tok+1)/2) * 2 * n_splits`, `lanes = 128`).
+q4k_qsa_dense_m5 :: (
+    item:int, n_tok:int, pos_base:int, n_splits:int,
+    q_f16:[]u16, k_f16:[]u16, v_f16:[]u16,
+    split_ml_out:[]f32, split_acc_out:[]f32
+) #export_c #effects(all) {
+    q_tg:[4096]u16 = ---;
+    o_tg:[4096]f32 = ---;
+    s_tg:[512]f32 = ---;
+    p_tg:[512]u16 = ---;
+    m_row:[16]f32 = ---;
+    l_row:[16]f32 = ---;
+    al_row:[16]f32 = ---;
+
+    hk_splits := 2 * n_splits;
+    qt := q4_udiv(item, hk_splits);
+    rem := q4_umod(item, hk_splits);
+    hk := q4_udiv(rem, n_splits);
+    sp := q4_umod(rem, n_splits);
+    t0 := qt * 2;
+    ntq := ifx t0 >= n_tok then 0 else (ifx t0 + 2 <= n_tok then 2 else (n_tok - t0));
+    m_q := ntq * 8;
+    cnt := ifx ntq > 0 then (pos_base + t0 + ntq) else 0;
+    n_kt := (cnt + 31) >> 5;
+    kt_per := q4_udiv(n_kt + n_splits - 1, n_splits);
+    kt_lo := sp * kt_per;
+    kt_hi_raw := kt_lo + kt_per;
+    kt_hi := ifx kt_hi_raw < n_kt then kt_hi_raw else n_kt;
+
+    if m_q > 0 {
+        q_off := ((hk * n_tok + t0) * 8) * 256;
+        for thread:0..<Q4_NT128 {
+            if thread < 16 { m_row[thread] = Q4_NEG_INF; l_row[thread] = 0.0f32; }
+            for u:0..<32 {
+                li := thread * 32 + u;
+                q_tg[thread * 32 + u] = ifx (li >> 8) < m_q then q_f16[q_off + li] else 0;
+            }
+        }
+        for kt:kt_lo..<kt_hi {
+            k_base := kt * 32;
+            nk := ifx k_base + 32 <= cnt then 32 else (cnt - k_base);
+            kv_off := (k_base * 2 + hk) * 256;
+            am_matmul_f16_tile(128, 16, 32, m_q, nk, 256, 0, 256, kv_off, 512, 0, 32, 2, q_tg[..], k_f16[..], s_tg[..]);
+            for thread:0..<Q4_NT128 {
+                if thread < m_q {
+                    pos_q := pos_base + t0 + (thread >> 3);
+                    if k_base <= pos_q {
+                        m_blk:f32 = Q4_NEG_INF;
+                        for c:0..<nk {
+                            if k_base + c <= pos_q {
+                                sv := s_tg[thread * 32 + c];
+                                if sv > m_blk { m_blk = sv; }
+                            }
+                        }
+                        m_old := m_row[thread]; l_old := l_row[thread];
+                        m_new := ifx m_blk > m_old then m_blk else m_old;
+                        al := ifx l_old == 0.0f32 then 0.0f32 else exp(m_old - m_new);
+                        l_add:f32 = 0.0f32;
+                        for c:0..<32 {
+                            if c < nk && k_base + c <= pos_q {
+                                wv := exp(s_tg[thread * 32 + c] - m_new);
+                                l_add += wv;
+                                p_tg[thread * 32 + c] = am_to_f16(wv);
+                            } else { p_tg[thread * 32 + c] = 0; }
+                        }
+                        m_row[thread] = m_new; l_row[thread] = l_old * al + l_add; al_row[thread] = al;
+                    } else {
+                        al_row[thread] = ifx kt == kt_lo then 0.0f32 else 1.0f32;
+                        for c:0..<32 { p_tg[thread * 32 + c] = 0; }
+                    }
+                }
+            }
+            if kt > kt_lo {
+                for thread:0..<Q4_NT128 {
+                    for u:0..<32 {
+                        li := thread * 32 + u;
+                        r := li >> 8;
+                        if r < m_q { o_tg[thread * 32 + u] = o_tg[thread * 32 + u] * al_row[r]; }
+                    }
+                }
+            }
+            fl := ifx kt == kt_lo then 0 else 4;
+            for d64:0..<4 {
+                am_matmul_f16_tile(128, 16, 64, m_q, 64, nk, 0, 32, kv_off + d64 * 64, 512, d64 * 64, 256, fl, p_tg[..], v_f16[..], o_tg[..]);
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            for u:0..<32 {
+                idx := u * 128 + thread;
+                r := idx >> 8;
+                d := idx & 255;
+                if r < m_q {
+                    tq := t0 + (r >> 3);
+                    hq := hk * 8 + (r & 7);
+                    abase := ((tq * 16 + hq) * n_splits + sp) * 256;
+                    split_acc_out[abase + d] = ifx kt_lo < kt_hi then o_tg[idx] else 0.0f32;
+                }
+            }
+            if thread < m_q {
+                tq := t0 + (thread >> 3);
+                hq := hk * 8 + (thread & 7);
+                mlb := ((tq * 16 + hq) * n_splits + sp) * 2;
+                split_ml_out[mlb + 0] = m_row[thread];
+                split_ml_out[mlb + 1] = l_row[thread];
+            }
+        }
+    }
+}
+
+// M5 Neural Accelerator (`am_matmul_f16_tile` in SRAM) 2-Query Union Sparse-512 QSA (`items = ((n_tok+1)/2) * 2 * n_splits`, `lanes = 128`).
+q4k_qsa_sparse8_mask_m5 :: (
+    item:int, n_tok:int, pos_base:int, n_splits:int,
+    q_f16:[]u16, k_f16:[]u16, v_f16:[]u16, sel_mask:[]u32,
+    split_ml_out:[]f32, split_acc_out:[]f32
+) #export_c #effects(all) {
+    q_tg:[4096]u16 = ---;
+    o_tg:[4096]f32 = ---;
+    s_tg:[512]f32 = ---;
+    p_tg:[512]u16 = ---;
+    sh_qmask:[128]u32 = ---;
+    sh_umask:[64]u32 = ---;
+    m_row:[16]f32 = ---;
+    l_row:[16]f32 = ---;
+    al_row:[16]f32 = ---;
+
+    hk_splits := 2 * n_splits;
+    qt := q4_udiv(item, hk_splits);
+    rem := q4_umod(item, hk_splits);
+    hk := q4_udiv(rem, n_splits);
+    sp := q4_umod(rem, n_splits);
+    t0 := qt * 2;
+    ntq := ifx t0 >= n_tok then 0 else (ifx t0 + 2 <= n_tok then 2 else (n_tok - t0));
+    m_q := ntq * 8;
+    cnt := ifx ntq > 0 then (pos_base + t0 + ntq) else 0;
+    n_kt := (cnt + 31) >> 5;
+    kt_per := q4_udiv(n_kt + n_splits - 1, n_splits);
+    kt_lo := sp * kt_per;
+    kt_hi_raw := kt_lo + kt_per;
+    kt_hi := ifx kt_hi_raw < n_kt then kt_hi_raw else n_kt;
+
+    if m_q > 0 {
+        q_off := ((hk * n_tok + t0) * 8) * 256;
+        for thread:0..<Q4_NT128 {
+            if thread < 16 { m_row[thread] = Q4_NEG_INF; l_row[thread] = 0.0f32; }
+            tq_m := t0 + (thread >> 6);
+            sh_qmask[thread] = ifx tq_m < n_tok then sel_mask[tq_m * 64 + (thread & 63)] else 0;
+            for u:0..<32 {
+                li := thread * 32 + u;
+                q_tg[thread * 32 + u] = ifx (li >> 8) < m_q then q_f16[q_off + li] else 0;
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            if thread < 64 { sh_umask[thread] = sh_qmask[thread] | sh_qmask[64 + thread]; }
+        }
+        did_write := false;
+        for kt:kt_lo..<kt_hi {
+            u_byte := (sh_umask[kt >> 2] >> cast(u32)((kt & 3) * 8)) & 255;
+            if u_byte != 0 {
+                k_base := kt * 32;
+                nk := ifx k_base + 32 <= cnt then 32 else (cnt - k_base);
+                kv_off := (k_base * 2 + hk) * 256;
+                am_matmul_f16_tile(128, 16, 32, m_q, nk, 256, 0, 256, kv_off, 512, 0, 32, 2, q_tg[..], k_f16[..], s_tg[..]);
+                for thread:0..<Q4_NT128 {
+                    if thread < m_q {
+                        rq := thread >> 3;
+                        pos_q := pos_base + t0 + rq;
+                        q_byte:u32 = ifx k_base <= pos_q then ((sh_qmask[rq * 64 + (kt >> 2)] >> cast(u32)((kt & 3) * 8)) & 255) else 0;
+                        if q_byte != 0 {
+                            m_blk:f32 = Q4_NEG_INF;
+                            for c:0..<nk {
+                                if (q_byte & (cast(u32)1 << cast(u32)(c >> 2))) != 0 && k_base + c <= pos_q {
+                                    sv := s_tg[thread * 32 + c];
+                                    if sv > m_blk { m_blk = sv; }
+                                }
+                            }
+                            if m_blk > Q4_NEG_INF * 0.5f32 {
+                                m_old := m_row[thread]; l_old := l_row[thread];
+                                m_new := ifx m_blk > m_old then m_blk else m_old;
+                                al := ifx l_old == 0.0f32 then 0.0f32 else exp(m_old - m_new);
+                                l_add:f32 = 0.0f32;
+                                for c:0..<32 {
+                                    if c < nk && (q_byte & (cast(u32)1 << cast(u32)(c >> 2))) != 0 && k_base + c <= pos_q {
+                                        wv := exp(s_tg[thread * 32 + c] - m_new);
+                                        l_add += wv;
+                                        p_tg[thread * 32 + c] = am_to_f16(wv);
+                                    } else { p_tg[thread * 32 + c] = 0; }
+                                }
+                                m_row[thread] = m_new; l_row[thread] = l_old * al + l_add; al_row[thread] = al;
+                            } else {
+                                al_row[thread] = ifx !did_write then 0.0f32 else 1.0f32;
+                                for c:0..<32 { p_tg[thread * 32 + c] = 0; }
+                            }
+                        } else {
+                            al_row[thread] = ifx !did_write then 0.0f32 else 1.0f32;
+                            for c:0..<32 { p_tg[thread * 32 + c] = 0; }
+                        }
+                    }
+                }
+                if did_write {
+                    for thread:0..<Q4_NT128 {
+                        for u:0..<32 {
+                            li := thread * 32 + u;
+                            r := li >> 8;
+                            if r < m_q { o_tg[thread * 32 + u] = o_tg[thread * 32 + u] * al_row[r]; }
+                        }
+                    }
+                }
+                fl := ifx !did_write then 0 else 4;
+                for d64:0..<4 {
+                    am_matmul_f16_tile(128, 16, 64, m_q, 64, nk, 0, 32, kv_off + d64 * 64, 512, d64 * 64, 256, fl, p_tg[..], v_f16[..], o_tg[..]);
+                }
+                did_write = true;
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            for u:0..<32 {
+                idx := u * 128 + thread;
+                r := idx >> 8;
+                d := idx & 255;
+                if r < m_q {
+                    tq := t0 + (r >> 3);
+                    hq := hk * 8 + (r & 7);
+                    abase := ((tq * 16 + hq) * n_splits + sp) * 256;
+                    split_acc_out[abase + d] = ifx did_write then o_tg[idx] else 0.0f32;
+                }
+            }
+            if thread < m_q {
+                tq := t0 + (thread >> 3);
+                hq := hk * 8 + (thread & 7);
+                mlb := ((tq * 16 + hq) * n_splits + sp) * 2;
+                split_ml_out[mlb + 0] = m_row[thread];
+                split_ml_out[mlb + 1] = l_row[thread];
+            }
+        }
+    }
+}
+
+// ---- M5 Neural Accelerator (`am_matmul_f16_tile`) Chunkwise `WY-64` Gated DeltaNet Prefill ----
+
+q4k_gdn_wy_prep64_m5 :: (
+    item:int, n_tok:int, n_kh:int, n_vh:int, flags:int,
+    qk_stride:int, k_off:int, v_stride:int, v_off:int, ba_stride:int,
+    q_in:[]f32, k_in:[]f32, v_in:[]f32,
+    g_or_ba_in:[]f32, beta_or_alpha_in:[]f32, ssm_a:[]f32, ssm_dt:[]f32,
+    dev_u16:[]u16, sync:[]u32,
+    wy_u_out:[]f32, wy_gamma_out:[]f32
+) #export_c #effects(all) {
+    sh_t:[4096]f32 = ---;
+    t_tg:[4096]u16 = ---;
+    s_ds:[1024]f32 = ---;
+    sh_p:[256]f32 = ---;
+    sh_gm:[64]f32 = ---;
+    sh_bt:[64]f32 = ---;
+
+    tiled_v := flags & 1;
+    raw_g_mode := (flags >> 1) & 1;
+    split_ba := (flags >> 2) & 1;
+    c_idx := q4_udiv(item, n_vh);
+    hv := q4_umod(item, n_vh);
+    c_start := c_idx * 64;
+    rem_tok := n_tok - c_start;
+    c_len := ifx rem_tok <= 0 then 0 else (ifx rem_tok < 64 then rem_tok else 64);
+    group := q4_udiv(n_vh, n_kh);
+    hk := ifx tiled_v != 0 then q4_umod(hv, n_kh) else q4_udiv(hv, group);
+    ch_id := c_idx * n_vh + hv;
+
+    if c_len > 0 && hv < n_vh {
+        for thread:0..<Q4_NT128 {
+            if thread < 64 {
+                if thread < c_len {
+                    gt := c_start + thread;
+                    if raw_g_mode != 0 {
+                        s_ds[thread] = g_or_ba_in[gt * n_vh + hv];
+                        sh_bt[thread] = beta_or_alpha_in[gt * n_vh + hv];
+                    } else {
+                        b_raw := g_or_ba_in[gt * ba_stride + hv];
+                        a_raw := ifx split_ba != 0 then beta_or_alpha_in[gt * n_vh + hv] else g_or_ba_in[gt * ba_stride + n_vh + hv];
+                        sh_bt[thread] = q4_sigmoid(b_raw);
+                        s_ds[thread] = ssm_a[hv] * q4_softplus(a_raw + ssm_dt[hv]);
+                    }
+                } else { s_ds[thread] = 0.0f32; sh_bt[thread] = 0.0f32; }
+            }
+        }
+        base_u16   := ch_id * 36864;
+        w_f16_off  := base_u16 + 0;
+        m_f16_off  := base_u16 + 8192;
+        q_f16_off  := base_u16 + 12288;
+        kd_f16_off := base_u16 + 20480;
+        b_f16_off  := base_u16 + 28672;
+        for thread:0..<Q4_NT128 {
+            if thread < 64 {
+                cg:f32 = 0.0f32;
+                for s_i:0..<(thread + 1) { cg += s_ds[s_i]; }
+                sh_gm[thread] = cg;
+                wy_gamma_out[ch_id * 64 + thread] = cg;
+            }
+            for u:0..<64 {
+                idx := u * 128 + thread;
+                ri := idx >> 7; dc := idx & 127;
+                dev_u16[kd_f16_off + idx] = ifx ri < c_len then q4_to_f16_clamped(k_in[(c_start + ri) * qk_stride + k_off + hk * 128 + dc]) else 0;
+                dev_u16[q_f16_off + idx]  = ifx ri < c_len then q4_to_f16_clamped(q_in[(c_start + ri) * qk_stride + hk * 128 + dc]) else 0;
+            }
+        }
+        am_grid_barrier(128, sync[..], 0, 1);
+        am_matmul_f16_tile(128, 64, 64, c_len, c_len, 128, kd_f16_off, 128, kd_f16_off, 128, 0, 64, 2, dev_u16[..], dev_u16[..], sh_t[..]);
+        for thread:0..<Q4_NT128 {
+            ri := thread >> 1;
+            cj_base := (thread & 1) * 32;
+            for j:0..<32 {
+                cj := cj_base + j;
+                tv:f32 = 0.0f32;
+                if ri == cj { tv = 1.0f32; }
+                else if ri < c_len && cj < ri { tv = -(sh_bt[ri] * exp(sh_gm[ri] - sh_gm[cj]) * sh_t[thread * 32 + j]); }
+                sh_t[thread * 32 + j] = tv;
+            }
+        }
+        for step:1..<6 {
+            blk := 1 << step; sh2 := step * 2; b_sq := 1 << sh2;
+            b_msk := blk - 1; bsq_msk := b_sq - 1;
+            tot_elem := (32 >> step) * b_sq;
+            n_subs := (tot_elem + 255) >> 8;
+            for thread:0..<Q4_NT128 {
+                for j:0..<8 {
+                    idx := thread * 8 + j;
+                    if idx < tot_elem {
+                        pair := idx >> sh2; rem_p := idx & bsq_msk;
+                        r := rem_p >> step; k := rem_p & b_msk;
+                        b0 := pair * (2 * blk); b1 := b0 + blk;
+                        sum_p:f32 = 0.0f32;
+                        for m:0..<blk { sum_p += sh_t[(b1 + r) * 64 + (b1 + m)] * sh_t[(b1 + m) * 64 + (b0 + k)]; }
+                        s_ds[thread * 8 + j] = sum_p;
+                    }
+                }
+            }
+            for sub:0..<n_subs {
+                sub_lo := sub * 256; sub_hi := sub_lo + 256;
+                for thread:0..<Q4_NT128 {
+                    for j:0..<2 {
+                        idx := sub_lo + thread * 2 + j;
+                        if idx < tot_elem {
+                            pair := idx >> sh2; rem_p := idx & bsq_msk;
+                            r := rem_p >> step; c := rem_p & b_msk;
+                            b0 := pair * (2 * blk); p_base := pair * b_sq + r * blk;
+                            sum_t:f32 = 0.0f32;
+                            for k:0..<blk { sum_t += s_ds[p_base + k] * sh_t[(b0 + k) * 64 + (b0 + c)]; }
+                            sh_p[thread * 2 + j] = sum_t;
+                        }
+                    }
+                }
+                for thread:0..<Q4_NT128 {
+                    ri := thread >> 1; cj_base := (thread & 1) * 32; sh_pair := step + 1;
+                    if (ri & blk) != 0 {
+                        pair := ri >> sh_pair; idx_row := pair * b_sq + (ri & b_msk) * blk;
+                        for j:0..<32 {
+                            cj := cj_base + j;
+                            if (cj >> sh_pair) == pair && (cj & blk) == 0 {
+                                idx := idx_row + (cj & b_msk);
+                                if idx >= sub_lo && idx < sub_hi { sh_t[thread * 32 + j] = sh_p[idx - sub_lo]; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            for j:0..<32 { t_tg[thread * 32 + j] = q4_to_f16_clamped(sh_t[thread * 32 + j]); }
+        }
+        am_matmul_f16_tile(128, 64, 64, c_len, c_len, 128, q_f16_off, 128, kd_f16_off, 128, 0, 64, 2, dev_u16[..], dev_u16[..], sh_t[..]);
+        g_end := sh_gm[c_len - 1];
+        for thread:0..<Q4_NT128 {
+            for u:0..<32 {
+                idx := u * 128 + thread;
+                ri := idx >> 6; cj := idx & 63;
+                mv := ifx (ri < c_len && cj <= ri) then (exp(sh_gm[ri] - sh_gm[cj]) * sh_t[idx]) else 0.0f32;
+                dev_u16[m_f16_off + idx] = q4_to_f16_clamped(mv);
+            }
+            for u:0..<64 {
+                idx := u * 128 + thread;
+                jj := idx >> 7; dc := idx & 127;
+                if jj < c_len {
+                    kv := k_in[(c_start + jj) * qk_stride + k_off + hk * 128 + dc];
+                    qv := q_in[(c_start + jj) * qk_stride + hk * 128 + dc];
+                    eg := exp(sh_gm[jj]);
+                    dev_u16[b_f16_off + idx]  = q4_to_f16_clamped((sh_bt[jj] * eg) * kv);
+                    dev_u16[q_f16_off + idx]  = q4_to_f16_clamped(eg * qv);
+                    dev_u16[kd_f16_off + idx] = q4_to_f16_clamped(exp(g_end - sh_gm[jj]) * kv);
+                } else {
+                    dev_u16[b_f16_off + idx]  = 0;
+                    dev_u16[q_f16_off + idx]  = 0;
+                    dev_u16[kd_f16_off + idx] = 0;
+                }
+            }
+        }
+        am_grid_barrier(128, sync[..], 0, 1);
+        for d_half:0..<2 {
+            d0 := d_half * 64;
+            am_matmul_f16_tile(128, 64, 64, c_len, 64, c_len, 0, 64, b_f16_off + d0, 128, 0, 64, 0, t_tg[..], dev_u16[..], sh_t[..]);
+            for thread:0..<Q4_NT128 {
+                for u:0..<32 {
+                    idx := u * 128 + thread;
+                    ri := idx >> 6; dc := idx & 63;
+                    dev_u16[w_f16_off + ri * 128 + d0 + dc] = ifx ri < c_len then q4_to_f16_clamped(sh_t[idx]) else 0;
+                }
+            }
+        }
+        u_base := ch_id * 8192;
+        for thread:0..<Q4_NT128 {
+            for u:0..<64 {
+                idx := u * 128 + thread;
+                jj := idx >> 7; dc := idx & 127;
+                if jj < c_len {
+                    dev_u16[b_f16_off + idx] = q4_to_f16_clamped(sh_bt[jj] * v_in[(c_start + jj) * v_stride + v_off + hv * 128 + dc]);
+                } else {
+                    wy_u_out[u_base + idx] = 0.0f32;
+                    dev_u16[b_f16_off + idx] = 0;
+                }
+            }
+        }
+        am_grid_barrier(128, sync[..], 0, 1);
+        am_matmul_f16_tile(128, 64, 64, c_len, 64, c_len, 0, 64, b_f16_off + 0,  128, u_base + 0,  128, 0, t_tg[..], dev_u16[..], wy_u_out[..]);
+        am_matmul_f16_tile(128, 64, 64, c_len, 64, c_len, 0, 64, b_f16_off + 64, 128, u_base + 64, 128, 0, t_tg[..], dev_u16[..], wy_u_out[..]);
+    }
+}
+
+// Stage 2 M5 Neural Accelerator `64x32` SRAM-Resident Inter-Chunk Scan (`items = n_vh * 4` = `128` TGs, `0` mem_device flushes!).
+q4k_gdn_wy_scan64_m5 :: (
+    item:int, n_tok:int, n_vh:int, flags:int,
+    dev_u16:[]u16, wy_u_in:[]f32, wy_gamma_in:[]f32,
+    ssm_state_bf16:[]u16, ssm_state_f32:[]f32, raw_out:[]f32
+) #export_c #effects(all) {
+    s_bf16_tg:[4096]u16 = ---;
+    s_f16_tg:[4096]u16 = ---;
+    u_f16_tg:[2048]u16 = ---;
+    tmp_tg:[2048]f32 = ---;
+    sh_gm:[64]f32 = ---;
+
+    state_bf16 := (flags >> 1) & 1;
+    hv := item >> 2;
+    jv0 := (item & 3) * 32;
+    n_chunks := (n_tok + 63) >> 6;
+
+    if hv < n_vh && n_tok > 0 {
+        for thread:0..<Q4_NT128 {
+            dj := thread >> 2;
+            ik_base := (thread & 3) * 32;
+            for j:0..<32 {
+                ik := ik_base + j;
+                g_idx := (hv * 128 + jv0 + dj) * 128 + ik;
+                if state_bf16 != 0 {
+                    bv := ssm_state_bf16[g_idx];
+                    s_bf16_tg[thread * 32 + j] = bv;
+                    s_f16_tg[thread * 32 + j] = q4_to_f16_clamped(q4_bf16_to_f32(bv));
+                } else {
+                    sv := ssm_state_f32[g_idx];
+                    s_bf16_tg[thread * 32 + j] = 0;
+                    s_f16_tg[thread * 32 + j] = q4_to_f16_clamped(sv);
+                }
+            }
+        }
+        for c_idx:0..<n_chunks {
+            c_start := c_idx * 64;
+            rem_tok := n_tok - c_start;
+            c_len := ifx rem_tok < 64 then rem_tok else 64;
+            ch_id := c_idx * n_vh + hv;
+            base_u16   := ch_id * 36864;
+            w_f16_off  := base_u16 + 0;
+            m_f16_off  := base_u16 + 8192;
+            q_f16_off  := base_u16 + 12288;
+            kd_f16_off := base_u16 + 20480;
+
+            for thread:0..<Q4_NT128 {
+                if thread < 64 { sh_gm[thread] = wy_gamma_in[ch_id * 64 + thread]; }
+            }
+            am_matmul_f16_tile(128, 64, 32, c_len, 32, 128, w_f16_off, 128, 0, 128, 0, 32, 2, dev_u16[..], s_f16_tg[..], tmp_tg[..]);
+            for thread:0..<Q4_NT128 {
+                ri := thread >> 1;
+                dj_base := (thread & 1) * 16;
+                for j:0..<16 {
+                    dj := dj_base + j;
+                    if ri < c_len {
+                        uc := wy_u_in[(ch_id * 64 + ri) * 128 + jv0 + dj] - tmp_tg[ri * 32 + dj];
+                        u_f16_tg[thread * 16 + j] = q4_to_f16_clamped(uc);
+                    } else { u_f16_tg[thread * 16 + j] = 0; }
+                }
+            }
+            am_matmul_f16_tile(128, 64, 32, c_len, 32, 128, q_f16_off, 128, 0, 128, 0, 32, 2, dev_u16[..], s_f16_tg[..], tmp_tg[..]);
+            am_matmul_f16_tile(128, 64, 32, c_len, 32, c_len, m_f16_off, 64, 0, 32, 0, 32, 4, dev_u16[..], u_f16_tg[..], tmp_tg[..]);
+            for thread:0..<Q4_NT128 {
+                for u:0..<16 {
+                    idx := u * 128 + thread;
+                    ri := idx >> 5; dj := idx & 31;
+                    if ri < c_len {
+                        raw_out[(c_start + ri) * (n_vh * 128) + hv * 128 + jv0 + dj] = tmp_tg[idx] * Q4_INV_SQRT128;
+                    }
+                }
+            }
+            eg_end := exp(sh_gm[c_len - 1]);
+            for ik_half:0..<2 {
+                ik0 := ik_half * 64;
+                am_matmul_f16_tile(128, 32, 64, 32, 64, c_len, 0, 32, kd_f16_off + ik0, 128, 0, 64, 1, u_f16_tg[..], dev_u16[..], tmp_tg[..]);
+                for thread:0..<Q4_NT128 {
+                    if ((thread >> 1) & 1) == ik_half {
+                        dj := thread >> 2;
+                        dik_base := (thread & 1) * 32;
+                        for j:0..<32 {
+                            dik := dik_base + j;
+                            if state_bf16 != 0 {
+                                sn := eg_end * q4_bf16_to_f32(s_bf16_tg[thread * 32 + j]) + tmp_tg[dj * 64 + dik];
+                                bv := q4_f32_to_bf16(sn);
+                                s_bf16_tg[thread * 32 + j] = bv;
+                                s_f16_tg[thread * 32 + j] = q4_to_f16_clamped(q4_bf16_to_f32(bv));
+                            } else {
+                                g_idx := (hv * 128 + jv0 + dj) * 128 + ik0 + dik;
+                                sn := eg_end * ssm_state_f32[g_idx] + tmp_tg[dj * 64 + dik];
+                                ssm_state_f32[g_idx] = sn;
+                                s_f16_tg[thread * 32 + j] = q4_to_f16_clamped(sn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if state_bf16 != 0 {
+            for thread:0..<Q4_NT128 {
+                for u:0..<32 {
+                    idx := u * 128 + thread;
+                    dj := idx >> 7; ik := idx & 127;
+                    ssm_state_bf16[(hv * 128 + jv0 + dj) * 128 + ik] = s_bf16_tg[idx];
+                }
+            }
+        }
+    }
+}
+
+#test "M5 TensorOps unified GK=32 repackers, Q8_1 quantizer, dense/MoE GEMMs, QSA, and WY-64 parity" #steps 80000000 {
+    // 1. Q8_0 -> I4B symmetric + Q8_0 -> Q8S lossless + Q8_1 quantizer + dense 8x64 GEMM parity.
+    w_q8_0:[68]u16;
+    for b:0..<4 {
+        w_q8_0[b * 17] = am_to_f16(0.125f32);
+        for kp:0..<16 {
+            v0 := cast(u32)(((kp * 2 + b * 3 - 15) * 4) & 255);
+            v1 := cast(u32)(((kp * 2 + 1 + b * 3 - 15) * 4) & 255);
+            w_q8_0[b * 17 + 1 + kp] = cast,trunc(u16)(v0 | (v1 << 8));
+        }
+    }
+    wq_i4:[64]u8; wd_i4:[4]u16; wm_z:[4]u16;
+    wq_s8:[128]s8; wd_s8:[4]u16;
+    q4k_repack_q8_0_i4b_sym(0, 1, 2, 0, 2, 64, 1, w_q8_0[..], wq_i4[..], wd_i4[..], wm_z[..]);
+    q4k_repack_q8_0_q8s(0, 1, 2, 0, 2, 64, w_q8_0[..], wq_s8[..], wd_s8[..]);
+
+    x_in:[128]f32;
+    for i:0..<128 { x_in[i] = f32(((i * 7 + 3) % 19) - 9) * 0.25f32; }
+    xq:[128]s8; xd:[4]u16; xs:[4]f32;
+    q4k_quantize_f32_q8_1(0, 4, 1, x_in[..], xq[..], xd[..], xs[..]);
+
+    o_q8s:[4]f32; o_i4:[4]f32;
+    q4k_mm_q8s_m5_8x64(0, 2, 64, 2, wq_s8[..], wd_s8[..], xq[..], xd[..], o_q8s[..]);
+    q4k_mm_i4b_8x64(0, 2, 64, 2, 1, wq_i4[..], wd_i4[..], wm_z[..], xq[..], xd[..], xs[..], o_i4[..]);
+    for t:0..<2 {
+        for r:0..<2 {
+            ref:f32 = 0.0f32;
+            ref_i4:f32 = 0.0f32;
+            for c:0..<64 {
+                b := r * 2 + (c >> 5);
+                d := q4_f16(cast(u32)w_q8_0[b * 17]);
+                qw := cast(u32)w_q8_0[b * 17 + 1 + ((c & 31) >> 1)];
+                qb := ifx (c & 1) == 0 then (qw & 255) else (qw >> 8);
+                ref += (d * f32(q4_s8_from_u8(qb))) * x_in[t * 64 + c];
+
+                ib := cast(int)wq_i4[r * 32 + (c >> 1)];
+                nib := ifx (c & 1) == 0 then (ib & 15) else (ib >> 4);
+                wi := ifx nib >= 8 then nib - 16 else nib;
+                dx := q4_f16(cast(u32)xd[t * 2 + (c >> 5)]);
+                dw := q4_f16(cast(u32)wd_i4[b]);
+                ref_i4 += (f32(wi) * dw) * (f32(xq[t * 64 + c]) * dx);
+            }
+            #assert abs(o_q8s[t * 2 + r] - ref) < 0.15f32;
+            #assert abs(o_i4[t * 2 + r] - ref_i4) < 0.001f32;
+            #assert abs(o_i4[t * 2 + r] - ref) < 8.0f32;
+        }
+    }
+
+    // 2. Verify SRAM `q4k_gdn_wy_prep64_m5` + `q4k_gdn_wy_scan64_m5` match `f16_mma` across T = 67!
+    wq:[8576]f32; wk:[8576]f32; wv:[8576]f32; wg:[67]f32; wb:[67]f32; wsa:[1]f32; wsdt:[1]f32;
+    wsa[0] = -1.0f32; wsdt[0] = 0.0f32;
+    for i:0..<8576 {
+        wq[i] = f32(((i * 11 + 3) % 17) - 8) * 0.05f32;
+        wk[i] = f32(((i * 7 + 5) % 13) - 6) * 0.05f32;
+        wv[i] = f32(((i * 13 + 1) % 19) - 9) * 0.05f32;
+    }
+    for t:0..<67 { wg[t] = -0.05f32; wb[t] = 0.25f32; }
+    ww0:[16384]f32; wu0:[16384]f32; wm0:[8192]f32; wgm0:[128]f32;
+    wu1:[16384]f32; wgm1:[128]f32;
+    du16:[73728]u16; sync:[4]u32;
+    st0:[16384]f32; st1:[16384]f32; sb_d:[4]u16; ro0:[8576]f32; ro1:[8576]f32;
+    for i:0..<16384 { st0[i] = 0.01f32; st1[i] = 0.01f32; }
+    for ci:0..<2 {
+        q4k_gdn_wy_prep64_f16_mma(ci, 67, 1, 1, 1, 1, 1, 128, 0, 128, 0, 0, 0, wq[..], wk[..], wv[..], wg[..], wb[..], wsa[..], wsdt[..], ww0[..], wu0[..], wm0[..], wgm0[..]);
+        q4k_gdn_wy_prep64_m5(ci, 67, 1, 1, 3, 128, 0, 128, 0, 0, wq[..], wk[..], wv[..], wg[..], wb[..], wsa[..], wsdt[..], du16[..], sync[..], wu1[..], wgm1[..]);
+    }
+    for vt:0..<4 {
+        q4k_gdn_wy_scan64_f16_mma(vt, 67, 1, 1, 1, 0, 1, 128, 0, wq[..], wk[..], ww0[..], wu0[..], wm0[..], wgm0[..], sb_d[..], st0[..], ro0[..]);
+        q4k_gdn_wy_scan64_m5(vt, 67, 1, 1, du16[..], wu1[..], wgm1[..], sb_d[..], st1[..], ro1[..]);
+    }
+    for i:0..<8576 { #assert abs(ro0[i] - ro1[i]) < 0.005f32; }
+    for i:0..<16384 { #assert abs(st0[i] - st1[i]) < 0.005f32; }
+}

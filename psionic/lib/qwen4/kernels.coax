@@ -3229,12 +3229,17 @@ q4k_qsa_gqa_reduce :: (
             }
         }
         if emit_q8 != 0 {
+            tot_blks := n_tok * 128;
             for thread:0..<Q4_NT256 {
                 if thread < 64 {
                     b8 := thread >> 3;
                     sub := thread & 7;
                     sb := b8 * 32 + sub * 4;
-                    q4_emit_q8_1_lane8(sub, item * 8 + b8, wht_b[sb + 0], wht_b[sb + 1], wht_b[sb + 2], wht_b[sb + 3], attn_qs, attn_dm);
+                    if emit_q8 == 2 {
+                        q4_emit_m5_q8_1_lane8(sub, item * 8 + b8, tot_blks, wht_b[sb + 0], wht_b[sb + 1], wht_b[sb + 2], wht_b[sb + 3], attn_qs, attn_dm);
+                    } else {
+                        q4_emit_q8_1_lane8(sub, item * 8 + b8, wht_b[sb + 0], wht_b[sb + 1], wht_b[sb + 2], wht_b[sb + 3], attn_qs, attn_dm);
+                    }
                 }
             }
         }
@@ -8273,7 +8278,7 @@ q4k_gdn_step_fused :: (
     rank1_mode := (flags >> 2) & 1;
     save_conv_ring := (flags >> 3) & 1;
     has_tree := (flags >> 4) & 1;
-    emit_q8 := (flags >> 5) & 1;
+    emit_q8 := (flags >> 5) & 3;
     hv := item;
     hk := hv & 15;
     nb_b := ifx n_tok <= 1 then 1 else (ifx n_tok <= 8 then n_tok else 8);
@@ -8528,7 +8533,11 @@ q4k_gdn_step_fused :: (
             gated_out[base + 2] = go2;
             gated_out[base + 3] = go3;
             if emit_q8 != 0 {
-                q4_emit_q8_1_lane8(lane & 7, t * 128 + hv * 4 + (lane >> 3), go0, go1, go2, go3, gated_qs, gated_dm);
+                if emit_q8 == 2 {
+                    q4_emit_m5_q8_1_lane8(lane & 7, t * 128 + hv * 4 + (lane >> 3), nb_b * 128, go0, go1, go2, go3, gated_qs, gated_dm);
+                } else {
+                    q4_emit_q8_1_lane8(lane & 7, t * 128 + hv * 4 + (lane >> 3), go0, go1, go2, go3, gated_qs, gated_dm);
+                }
             }
         }
     }
@@ -12163,6 +12172,33 @@ q4_emit_q8_1_lane8 :: (sub:int, blk:int, v0:f32, v1:f32, v2:f32, v3:f32, qs_out:
     sq += am_simd_xor_s32(sq, 1);
     if sub == 0 {
         dm_out[blk] = d16 | ((cast,trunc(u32)sq & 0xffff) << 16);
+    }
+}
+
+q4_emit_m5_q8_1_lane8 :: (sub:int, blk:int, tot_blks:int, v0:f32, v1:f32, v2:f32, v3:f32, qs_out:[]u32, dm_out:[]u32) #effects(all) {
+    a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+    m := ifx a0 > a1 then a0 else a1;
+    if a2 > m { m = a2; }
+    if a3 > m { m = a3; }
+    m4 := am_simd_xor_f32(m, 4); if m4 > m { m = m4; }
+    m2 := am_simd_xor_f32(m, 2); if m2 > m { m = m2; }
+    m1 := am_simd_xor_f32(m, 1); if m1 > m { m = m1; }
+    sc_u16 := am_to_f16(m * (1.0f32 / 127.0f32));
+    sc := q4_f16(cast(u32)sc_u16);
+    inv_d := ifx sc > 0.0f32 then 1.0f32 / sc else 0.0f32;
+    qw := q4_pack_s8x4_f32(v0, v1, v2, v3, inv_d);
+    qs_out[blk * 8 + sub] = qw;
+    sq := am_dot_s8x4(qw, 0x01010101, 0);
+    sq += am_simd_xor_s32(sq, 4);
+    sq += am_simd_xor_s32(sq, 2);
+    sq += am_simd_xor_s32(sq, 1);
+    d_pair := cast(u32)sc_u16;
+    d_other := cast,trunc(u32)am_simd_xor_s32(cast(s32)d_pair, 8) & 0xffff;
+    if sub == 0 {
+        if (blk & 1) == 0 {
+            dm_out[blk >> 1] = d_pair | (d_other << 16);
+        }
+        dm_out[(dm_out.count - tot_blks) + blk] = f32_bits(sc * f32(sq));
     }
 }
 
@@ -19119,3 +19155,6 @@ q4k_qsa_dense_f16_mma :: (
         #assert (dst[i] >> 16) == cast(u32)am_to_f16(src[i * 2 + 1] * 0.25f32);
     }
 }
+
+#load "kernels-m5-tensorops.coax";
+#load "kernels-m5-decode.coax";

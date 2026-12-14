@@ -807,9 +807,9 @@ static int test_session_icb_wy_and_leak(const char *gguf_path, const char *kerne
         if (d > max_pf_diff) max_pf_diff = d;
     }
     free(lg_wy);
-    printf("[PASS] Session 1 WY-64 prefill (T=64) vs sequential: max_logit_diff=%.3e argmax=(%d==%d)\n",
+    printf("[PASS] Session 1 WY-64 prefill (T=64, BF16 state) vs sequential: max_logit_diff=%.3e argmax=(%d==%d)\n",
            (double)max_pf_diff, arg_wy, arg_seq);
-    CHECK(max_pf_diff <= 2.0e-3f);
+    CHECK(max_pf_diff <= 5.0e-2f);
     CHECK(arg_wy == arg_seq);
 
     /* 3B. Verify Single-ICB T=1 Megagraph capture + replay bit-exactness vs Metal 4 Single-Pass Encoder */
@@ -1210,9 +1210,49 @@ static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const ch
     printf("[PASS] Session 3B Selective Q8_0->Q4S4 (L0) + Q8S4 (L1) + T=8 M4 Verify: 8/8 exact greedy parity\n");
 
     qwen4_session_close(s_sel);
-    unsetenv("QWEN4_DVOCAB");
     unsetenv("QWEN4_Q8_TRUNK_Q4");
     unsetenv("QWEN4_PROTECT_Q8_LAYERS");
+
+    /* Session 3C: M5 am_matmul_f16_tile QSA FlashAttention (T=64) + TM=128 Dense GEMM (T=128) vs reference QSA */
+    Qwen4SessionOpts opts128;
+    memset(&opts128, 0, sizeof(opts128));
+    opts128.gguf_path = gguf_path;
+    opts128.kernel_path = kernel_path;
+    opts128.max_ctx = 128;
+    opts128.prefix_vram_mb = -1;
+    opts128.prefix_ram_mb = -1;
+    opts128.no_dflash = 1;
+    Qwen4Session *s_qsa = NULL;
+    CHECK(qwen4_session_open(&opts128, &s_qsa, err, sizeof(err)) == 0 && s_qsa != NULL);
+    CHECK(qwen4_allocated_bytes(s_qsa) <= 512LL * 1024LL * 1024LL);
+    int32_t pf128[128];
+    for (int i = 0; i < 128; i++) pf128[i] = 35 + (i * 11) % 180;
+    CHECK(qwen4_prefill(s_qsa, pf128, 64, 1) == 0);
+    int Vq = qwen4_session_vocab_size(s_qsa), arg_m5q = -1, arg_rfq = -1;
+    CHECK(qwen4_peek_argmax(s_qsa, &arg_m5q) == 1);
+    float *lg_m5q = (float *)malloc((size_t)Vq * sizeof(float));
+    CHECK(lg_m5q != NULL);
+    memcpy(lg_m5q, qwen4_logits(s_qsa), (size_t)Vq * sizeof(float));
+    qwen4_session_reset(s_qsa);
+    setenv("QWEN4_NO_M5_QSA", "1", 1);
+    CHECK(qwen4_prefill(s_qsa, pf128, 64, 1) == 0);
+    unsetenv("QWEN4_NO_M5_QSA");
+    CHECK(qwen4_peek_argmax(s_qsa, &arg_rfq) == 1);
+    const float *lg_rfq = qwen4_logits(s_qsa);
+    float max_qsa_d = 0.0f;
+    for (int i = 0; i < Vq; i++) {
+        float d = fabsf(lg_m5q[i] - lg_rfq[i]);
+        if (d > max_qsa_d) max_qsa_d = d;
+    }
+    free(lg_m5q);
+    qwen4_session_reset(s_qsa);
+    CHECK(qwen4_prefill(s_qsa, pf128, 128, 1) == 0);
+    qwen4_session_close(s_qsa);
+    printf("[PASS] Session 3C M5 am_matmul_f16_tile QSA (T=64) + TM=128 GEMM (T=128): max_logit_diff=%.3e argmax=(%d==%d)\n",
+           (double)max_qsa_d, arg_m5q, arg_rfq);
+    CHECK(max_qsa_d <= 5.0e-3f && arg_m5q == arg_rfq);
+
+    unsetenv("QWEN4_DVOCAB");
     return 0;
 }
 

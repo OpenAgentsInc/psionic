@@ -41,7 +41,9 @@
 #define QWEN4_TOPK_BLOCKS    64
 #define QWEN4_TOPK_K         64
 #define QWEN4_PEN_CAP        4096
+#define QWEN4_INTERNAL_I4B   0x7004u
 #define QWEN4_INTERNAL_Q8S   0x7008u
+#define QWEN4_M5_MAX_GRPS    24
 #define QWEN4_MAX_WRAPS      1024
 #define QWEN4_MAX_TMP_WRAPS  512
 #define QWEN4_KV_PAGE_TOKENS 32768
@@ -88,11 +90,30 @@ typedef struct {
     PmBuffer q8s4_buf;
     int64_t  q8s4_byte_off;
     int64_t  q8s4_nbytes;
+    PmBuffer mn_buf;
+    int64_t  mn_byte_off;
+    int64_t  mn_nbytes;
+    int64_t  m5_blk_off;
+    int64_t  m5_mn_blk_off;
+    int      m5_grp;
+    int      m5_has_dmin;
+    int      m5_was_q8_trunk;
     uint32_t type;
     int      rows;
     int      cols;
     int      present;
 } Q4GpuWeight;
+
+typedef struct {
+    PmBuffer i4b_qs;
+    PmBuffer i4b_ds;
+    PmBuffer i4b_mn;
+    PmBuffer q8s_qs;
+    PmBuffer q8s_ds;
+    int64_t  i4b_blks;
+    int64_t  i4b_mn_blks;
+    int64_t  q8s_blks;
+} Q4M5Arena;
 
 typedef struct {
     int64_t f32_off; /* byte offset inside s->f32_weights_buf */
@@ -160,9 +181,11 @@ typedef struct {
     Q4GpuWeight ffn_gate_inp_merged; /* [257, 2048] BF16 lossless merged expert + shexp_gate */
     Q4GpuWeight ffn_gate_exps;
     Q4GpuWeight ffn_up_exps;
+    Q4GpuWeight ffn_gu_exps_m5;
     Q4GpuWeight ffn_down_exps;
     Q4GpuWeight ffn_gate_shexp;
     Q4GpuWeight ffn_up_shexp;
+    Q4GpuWeight ffn_gu_shexp_m5;
     Q4GpuWeight ffn_down_shexp;
     Q4F32Vec    ffn_gate_inp_shexp;
 
@@ -449,6 +472,47 @@ enum {
     K_QSA_SPARSE8_MASK_MMA,
     K_SCALE_F32_F16_U32,
     K_QSA_DENSE_F16_MMA,
+    K_M5_REPACK_Q4K_I4B,
+    K_M5_REPACK_Q8_I4B_SYM,
+    K_M5_REPACK_BF16_I4B_SYM,
+    K_M5_REPACK_Q6K_I4B,
+    K_M5_REPACK_Q8_Q8S,
+    K_M5_REPACK_Q6K_Q8S,
+    K_M5_QUANT_F32_Q8_1,
+    K_M5_QUANT_BF16_Q8_1,
+    K_M5_MM_I4B_8,
+    K_M5_MM_I4B_64,
+    K_M5_MM_I4B_128,
+    K_M5_MM_Q8S_8,
+    K_M5_MM_Q8S_64,
+    K_M5_MM_Q8S_128,
+    K_M5_MOE_PLACE_Q8_1,
+    K_M5_MOE_GATHER_Q8_1_NB,
+    K_M5_MOE_SWIGLU_Q8_1,
+    K_M5_MOE_MM_I4B_GU_128,
+    K_M5_MOE_MM_I4B_GU_64,
+    K_M5_MOE_MM_I4B_GU_16,
+    K_M5_MOE_MM_I4B_DN_128,
+    K_M5_MOE_MM_I4B_DN_64,
+    K_M5_MOE_MM_I4B_DN_16,
+    K_M5_MOE_MM_Q8S_DN_128,
+    K_M5_MOE_MM_Q8S_DN_64,
+    K_M5_MOE_MM_Q8S_DN_16,
+    K_M5_MOE_GU_I4B_NB,
+    K_M5_MOE_DN_I4B_NB,
+    K_M5_MOE_DN_Q8S_NB,
+    K_M5_HC_COMB_NORM_Q8_1,
+    K_M5_HC_MIX_RED_Q8_1,
+    K_M5_HC_LO_PREP_Q8_1,
+    K_M5_MOE_HC_COMB_GRP_Q8_1,
+    K_M5_QSA_PREP_KV_F16,
+    K_M5_QSA_PREP_Q_F16,
+    K_M5_QSA_DENSE,
+    K_M5_QSA_SPARSE8_MASK,
+    K_M5_GDN_WY_PREP64,
+    K_M5_GDN_WY_SCAN64,
+    K_M5_HC_FIRST_1,
+    K_M5_POST_GDN_CHAIN_1,
     K_COUNT
 };
 
@@ -647,7 +711,48 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_qsa_build_mask",
     "q4k_qsa_sparse8_mask_mma",
     "q4k_scale_f32_to_f16_u32",
-    "q4k_qsa_dense_f16_mma"
+    "q4k_qsa_dense_f16_mma",
+    "q4k_repack_q4k_i4b",
+    "q4k_repack_q8_0_i4b_sym",
+    "q4k_repack_bf16_i4b_sym",
+    "q4k_repack_q6k_i4b",
+    "q4k_repack_q8_0_q8s",
+    "q4k_repack_q6k_q8s",
+    "q4k_quantize_f32_q8_1",
+    "q4k_quantize_bf16_q8_1",
+    "q4k_mm_i4b_8x64",
+    "q4k_mm_i4b_64x64",
+    "q4k_mm_i4b_128x64",
+    "q4k_mm_q8s_m5_8x64",
+    "q4k_mm_q8s_m5_64x64",
+    "q4k_mm_q8s_m5_128x64",
+    "q4k_moe_place_q8_1",
+    "q4k_moe_gather_q8_1_nb",
+    "q4k_moe_swiglu_q8_1",
+    "q4k_moe_mm_i4b_gu_128",
+    "q4k_moe_mm_i4b_gu_64",
+    "q4k_moe_mm_i4b_gu_16",
+    "q4k_moe_mm_i4b_dn_128",
+    "q4k_moe_mm_i4b_dn_64",
+    "q4k_moe_mm_i4b_dn_16",
+    "q4k_moe_mm_q8s_dn_128",
+    "q4k_moe_mm_q8s_dn_64",
+    "q4k_moe_mm_q8s_dn_16",
+    "q4k_moe_gu_i4b_nb",
+    "q4k_moe_dn_i4b_nb",
+    "q4k_moe_dn_q8s_nb",
+    "q4k_hc_combine_norm_q8_1",
+    "q4k_hc_mix_reduce_q8_1",
+    "q4k_hc_lo_prep_q8_1",
+    "q4k_moe_hc_comb_grp_q8_1",
+    "q4k_qsa_prep_kv_m5_f16",
+    "q4k_qsa_prep_q_m5_f16",
+    "q4k_qsa_dense_m5",
+    "q4k_qsa_sparse8_mask_m5",
+    "q4k_gdn_wy_prep64_m5",
+    "q4k_gdn_wy_scan64_m5",
+    "q4k_m5_hc_first_1",
+    "q4k_m5_post_and_gdn_chain_1"
 };
 
 typedef struct {
@@ -724,6 +829,26 @@ struct Qwen4Session {
     PmBuffer          q8s4_arenas[8];     /* Planar Q8S4 slabs for --protect-edited Q8_0 dense weights */
     int               n_q8_arenas;
     PmBuffer          dvocab_q8s4_buf;    /* Planar Q8S4 40,960-row SLC-resident draft LM head */
+    int               m5_mode;            /* 1 on Apple GPU family >= 10 (M5 Neural Accelerators) */
+    int               m5_decode_tgs;      /* Co-resident TGs for q4k_m5_post_and_gdn_chain_1 */
+    int               m5_chain_ready;     /* 1 when 40-layer superblock chain metadata is valid */
+    int               n_m5_grps;
+    Q4M5Arena         m5_grps[QWEN4_M5_MAX_GRPS];
+    int               m5_grp_post[QWEN4_MAX_LAYERS];
+    int               m5_grp_hc_attn[QWEN4_MAX_LAYERS];
+    int               m5_grp_output_hc;
+    PmBuffer          m5_ro_dummy_buf;    /* 64B read-only dummy slab for 0-len M5 views */
+    PmBuffer          m5_meta_buf;        /* [QWEN4_MAX_LAYERS * 32] u32 superblock metadata */
+    PmBuffer          m5_act_buf;         /* 40 KB T=1 Q8_1 activation slab (qs + ds + sum) */
+    PmBuffer          m5_scr_f32_buf;     /* 256 KB T=1 f32 scratch slab */
+    PmBuffer          m5_scr_u32_buf;     /* 256 B am_grid_barrier + route_ids scratch */
+    int               cur_x_m5_q8_ntok;
+    int               hc_xn_m5_q8_ntok;
+    int64_t           hc_xn_m5_norm_off;
+    PmBuffer          m5_reg2_src_buf;
+    int               m5_reg2_ntok;
+    int               m5_reg2_cols;
+    int64_t           hc_xn_m5_res_off;
     PmBuffer          moe_dedup_buf;      /* [280] u32 scratch for 512-bit simd_ballot MoE dedup */
     PmBuffer          tree_masks_buf;     /* [8] u32 QSA tree ancestor masks */
     PmBuffer          parent_slots_buf;   /* [16] u32 tree parent slot indices */
@@ -1143,6 +1268,10 @@ static char *read_text_file(const char *path, size_t *out_len, char *err, size_t
 /* ---- PmArg constructors ---- */
 static inline PmArg arg_i(int64_t v)  { PmArg a = { PM_ARG_INT, v, 0.0, NULL, 0, 0 }; return a; }
 static inline PmArg arg_f(float v)    { PmArg a = { PM_ARG_F32, 0, (double)v, NULL, 0, 0 }; return a; }
+static inline PmArg arg_v8(PmBuffer b, int64_t byte_off, int64_t elems) {
+    PmArg a = { PM_ARG_VIEW, 0, 0.0, b, byte_off, elems };
+    return a;
+}
 static inline PmArg arg_v16(PmBuffer b, int64_t byte_off, int64_t elems) {
     PmArg a = { PM_ARG_VIEW, 0, 0.0, b, byte_off, elems };
     return a;
@@ -1871,9 +2000,18 @@ static _Thread_local Q4IcbRec *tls_icb_rec = NULL;
 
 static int q4_icb_track_buf(Qwen4Session *s, int slot, PmBuffer pmb, void *mtl_buf) {
     if (!mtl_buf) return 0;
-    int is_ro = 0;
-    for (int wi = 0; wi < s->n_wraps; wi++) {
+    int is_ro = (pmb == s->f32_weights_buf || pmb == s->grids_buf ||
+                 pmb == s->m5_ro_dummy_buf || pmb == s->m5_meta_buf);
+    for (int wi = 0; !is_ro && wi < s->n_wraps; wi++) {
         if (s->wraps[wi].buf == pmb) { is_ro = 1; break; }
+    }
+    for (int gi = 0; !is_ro && gi < s->n_m5_grps; gi++) {
+        const Q4M5Arena *ga = &s->m5_grps[gi];
+        if (pmb == ga->i4b_qs || pmb == ga->i4b_ds || pmb == ga->i4b_mn ||
+            pmb == ga->q8s_qs || pmb == ga->q8s_ds) {
+            is_ro = 1;
+            break;
+        }
     }
     if (is_ro) {
         int n = s->icb_n_ro[slot];
@@ -2191,6 +2329,50 @@ static inline int m4_hc_q8s4_lim(const Qwen4Session *s) {
     return 8;
 }
 
+static inline void m5_scr_q8_region(const Qwen4Session *s, int reg, int64_t *qs_off, int64_t *ds_off, int64_t *sum_off) {
+    const int64_t B = (int64_t)s->prefill_chunk;
+    if (reg == 0) { *qs_off = 0;          *ds_off = B * 2048LL;  *sum_off = B * 2176LL;  }
+    else if (reg == 1) { *qs_off = B * 2560LL; *ds_off = B * 10752LL; *sum_off = B * 11264LL; }
+    else               { *qs_off = B * 12288LL;*ds_off = B * 28672LL; *sum_off = B * 29696LL; }
+}
+
+static PmStatus encode_m5_quant_x(Qwen4Session *s, PmBatch b, PmBuffer x_buf, int64_t x_off,
+                                  int n_tok, int cols, int need_sum,
+                                  int64_t *out_qs_off, int64_t *out_ds_off, int64_t *out_sum_off) {
+    const int64_t x_cnt = (int64_t)n_tok * cols;
+    const int64_t n_blks = x_cnt / 32;
+    int reg = 2, ready = 0;
+    if (x_buf == s->cur_x_buf && x_off == 0 && cols <= 2048) {
+        reg = 0;
+        ready = (s->cur_x_q8_ntok == n_tok && s->cur_x_q8_is_16 == 2);
+    } else if (x_buf == s->hc_xn_buf && x_off == 0 && cols <= 8192) {
+        reg = 1;
+        ready = (s->x_bf16_src_buf == s->hc_xn_buf && s->cur_x_bf16_ntok == n_tok);
+    } else if (x_off == 0 && s->m5_reg2_src_buf == x_buf && s->m5_reg2_ntok == n_tok && s->m5_reg2_cols == cols) {
+        reg = 2;
+        ready = 1;
+        s->m5_reg2_src_buf = NULL;
+    }
+    m5_scr_q8_region(s, reg, out_qs_off, out_ds_off, out_sum_off);
+    if (!ready) {
+        int write_sum = (reg <= 1) ? 1 : (need_sum ? 1 : 0);
+        if (reg == 2) { pm_barrier(b); s->m5_reg2_src_buf = NULL; }
+        PmArg aq[6] = {
+            arg_i(n_blks), arg_i(write_sum),
+            arg_v32(x_buf, x_off, x_cnt),
+            arg_v8(s->x_bf16_scr, *out_qs_off, x_cnt),
+            arg_v16(s->x_bf16_scr, *out_ds_off, n_blks),
+            write_sum ? arg_v32(s->x_bf16_scr, *out_sum_off, n_blks) : arg_v32(s->m5_ro_dummy_buf, 0, 4)
+        };
+        PmStatus st = q4_launch(s, b, s->kernels[K_M5_QUANT_F32_Q8_1], (n_blks + 7) / 8, 128, 128, aq, 6);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        if (reg == 0) { s->cur_x_q8_ntok = n_tok; s->cur_x_q8_is_16 = 2; }
+        else if (reg == 1) { s->x_bf16_src_buf = s->hc_xn_buf; s->cur_x_bf16_ntok = n_tok; }
+    }
+    return PM_OK;
+}
+
 static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
                                   PmBuffer x_buf, int64_t x_off,
                                   PmBuffer y_buf, int64_t y_off,
@@ -2201,6 +2383,43 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
     const int64_t w_u16 = w->nbytes / 2;
     const int64_t x_cnt = (int64_t)n_tok * (int64_t)cols;
     const int64_t y_cnt = (int64_t)n_tok * (int64_t)rows;
+
+    if (s->m5_mode && add == 0 && (cols & 31) == 0 && x_cnt <= (int64_t)s->prefill_chunk * 16384LL &&
+        (w->type == QWEN4_INTERNAL_I4B || w->type == QWEN4_INTERNAL_Q8S)) {
+        int64_t x_qs_off = 0, x_ds_off = 0, x_sum_off = 0;
+        int need_sum = (w->type == QWEN4_INTERNAL_I4B && w->m5_has_dmin) ? 1 : 0;
+        PmStatus qst = encode_m5_quant_x(s, b, x_buf, x_off, n_tok, cols, need_sum, &x_qs_off, &x_ds_off, &x_sum_off);
+        if (qst != PM_OK) return qst;
+        int use_64  = (n_tok >= 16) ? 1 : 0;
+        int r_tiles = (rows + 63) / 64;
+        int t_tiles = use_64 ? ((n_tok + 63) / 64) : ((n_tok + 7) / 8);
+        int64_t x_blks = x_cnt / 32;
+        if (w->type == QWEN4_INTERNAL_I4B) {
+            int ki = use_64 ? K_M5_MM_I4B_64 : K_M5_MM_I4B_8;
+            PmArg am[11] = {
+                arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(w->m5_has_dmin),
+                arg_v8(w->buf, w->byte_off, w->nbytes),
+                arg_v16(w->ds_buf, w->ds_byte_off, w->ds_nbytes / 2),
+                w->m5_has_dmin ? arg_v16(w->mn_buf, w->mn_byte_off, w->mn_nbytes / 2) : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+                arg_v8(s->x_bf16_scr, x_qs_off, x_cnt),
+                arg_v16(s->x_bf16_scr, x_ds_off, x_blks),
+                w->m5_has_dmin ? arg_v32(s->x_bf16_scr, x_sum_off, x_blks) : arg_v32(s->m5_ro_dummy_buf, 0, 4),
+                arg_v32(y_buf, y_off, y_cnt)
+            };
+            return q4_launch(s, b, s->kernels[ki], (int64_t)t_tiles * r_tiles, 128, 128, am, 11);
+        } else {
+            int ki = use_64 ? K_M5_MM_Q8S_64 : K_M5_MM_Q8S_8;
+            PmArg am[8] = {
+                arg_i(rows), arg_i(cols), arg_i(n_tok),
+                arg_v8(w->buf, w->byte_off, w->nbytes),
+                arg_v16(w->ds_buf, w->ds_byte_off, w->ds_nbytes / 2),
+                arg_v8(s->x_bf16_scr, x_qs_off, x_cnt),
+                arg_v16(s->x_bf16_scr, x_ds_off, x_blks),
+                arg_v32(y_buf, y_off, y_cnt)
+            };
+            return q4_launch(s, b, s->kernels[ki], (int64_t)t_tiles * r_tiles, 128, 128, am, 8);
+        }
+    }
     const int has_q4s4 = (w->q4s4_buf != NULL && (w->q4s4_byte_off & 15) == 0 && (cols & 255) == 0);
     const int has_q6s4 = (w->q6s4_buf != NULL && (w->q6s4_byte_off & 15) == 0 && (cols & 255) == 0);
     const int m4_vmm = (m4_verify_mm_tok(s, n_tok) && rows >= 1024);
@@ -2232,6 +2451,7 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
                 pm_barrier(b);
                 s->x_bf16_src_buf = can_cache ? x_buf : NULL;
                 s->cur_x_bf16_ntok = can_cache ? n_tok : 0;
+                s->cur_x_q8_ntok = 0;
             }
             const char *tm256_env = getenv("QWEN4_MM_TM256");
             const int allow_256 = (tm256_env && atoi(tm256_env) != 0);
@@ -2270,6 +2490,7 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
             pm_barrier(b);
             s->x_bf16_src_buf = can_cache ? x_buf : NULL;
             s->cur_x_bf16_ntok = can_cache ? n_tok : 0;
+            s->cur_x_q8_ntok = 0;
         }
         const char *tm256_env = getenv("QWEN4_MM_TM256");
         const int allow_256 = (tm256_env && atoi(tm256_env) != 0);
@@ -2668,23 +2889,45 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
 
     if (!norm_already_done) {
         const int64_t xn_cnt = (int64_t)n_tok * hc_dim;
-        const int emit_bf16 = (pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) && xn_cnt <= (int64_t)s->prefill_chunk * 16384) ? 1 : 0;
-        PmArg a_norm[12] = {
-            arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(apply_prev_combine), arg_i(emit_bf16), arg_f(eps),
-            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
-            arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
-            arg_v32(res_hc_buf, res_hc_off, xn_cnt),
-            arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
-            arg_v32(s->hc_xn_buf, 0, xn_cnt),
-            arg_v16(emit_bf16 ? s->x_bf16_scr : s->dummy_buf, 0, emit_bf16 ? xn_cnt : 4)
-        };
-        st = q4_launch(s, b, s->kernels[K_HC_COMB_NORM], (int64_t)n_tok * hc, 256, 256, a_norm, 12);
-        if (st != PM_OK) return st;
-        pm_barrier(b);
-        if (emit_bf16) { s->x_bf16_src_buf = s->hc_xn_buf; s->cur_x_bf16_ntok = n_tok; }
+        if (s->m5_mode && hc == 4 && dim <= 2048 && (dim & 31) == 0 && xn_cnt <= (int64_t)s->prefill_chunk * 8192LL) {
+            int64_t qs_o = 0, ds_o = 0, sm_o = 0;
+            m5_scr_q8_region(s, 1, &qs_o, &ds_o, &sm_o);
+            int64_t nb = xn_cnt / 32;
+            PmArg anm[14] = {
+                arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(apply_prev_combine), arg_i(1), arg_f(eps),
+                arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
+                arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
+                arg_v32(s->hc_xn_buf, 0, xn_cnt),
+                arg_v8(s->x_bf16_scr, qs_o, xn_cnt),
+                arg_v16(s->x_bf16_scr, ds_o, nb),
+                arg_v32(s->x_bf16_scr, sm_o, nb)
+            };
+            st = q4_launch(s, b, s->kernels[K_M5_HC_COMB_NORM_Q8_1], (int64_t)n_tok * hc, 128, 128, anm, 14);
+            if (st != PM_OK) return st;
+            pm_barrier(b);
+            s->x_bf16_src_buf = s->hc_xn_buf;
+            s->cur_x_bf16_ntok = n_tok;
+        } else {
+            const int emit_bf16 = (!s->m5_mode && pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) && xn_cnt <= (int64_t)s->prefill_chunk * 16384) ? 1 : 0;
+            PmArg a_norm[12] = {
+                arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(apply_prev_combine), arg_i(emit_bf16), arg_f(eps),
+                arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
+                arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
+                arg_v32(s->hc_xn_buf, 0, xn_cnt),
+                arg_v16(emit_bf16 ? s->x_bf16_scr : s->dummy_buf, 0, emit_bf16 ? xn_cnt : 4)
+            };
+            st = q4_launch(s, b, s->kernels[K_HC_COMB_NORM], (int64_t)n_tok * hc, 256, 256, a_norm, 12);
+            if (st != PM_OK) return st;
+            pm_barrier(b);
+            if (emit_bf16) { s->x_bf16_src_buf = s->hc_xn_buf; s->cur_x_bf16_ntok = n_tok; }
+        }
     }
 
-    int fast_q8s_pair = (hc_no_lora && n_tok <= hc_mv_lim && lowrank == 256 && hc == 4 &&
+    int fast_q8s_pair = (!s->m5_mode && hc_no_lora && n_tok <= hc_mv_lim && lowrank == 256 && hc == 4 &&
                          w_dn_q8 && w_dn_q8->present && w_dn_q8->type == QWEN4_INTERNAL_Q8S &&
                          !(has_inject && (!w_down_inject || !w_down_inject->present)) &&
                          w_up && w_up->present && w_up->type == QWEN4_INTERNAL_Q8S);
@@ -2738,7 +2981,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     }
     pm_barrier(b);
 
-    if (!has_active_metal_2d_lora(s, w_up) && n_tok <= hc_mv_lim && lowrank == 256 && hc == 4 && w_up && w_up->present) {
+    if (!s->m5_mode && !has_active_metal_2d_lora(s, w_up) && n_tok <= hc_mv_lim && lowrank == 256 && hc == 4 && w_up && w_up->present) {
         if (w_up->type == QWEN4_INTERNAL_Q8S) {
             const int emit_q8 = (!skip_q8 && mixed_out == s->cur_x_buf && mixed_off == 0) ? 1 : 0;
             const int64_t q8_blks = (int64_t)n_tok * (dim / 32);
@@ -2776,23 +3019,66 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
         }
     }
 
-    PmArg a_lo[10] = {
-        arg_i(n_tok), arg_i(lowrank), arg_i(hc), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
-        arg_v32(s->hc_lo_inj_buf, 0, (int64_t)n_tok * in_stride),
-        arg_v32(s->hc_inj_sep_buf, 0, (int64_t)n_tok * hc),
-        arg_v32(s->hc_lo_buf, 0, (int64_t)n_tok * lowrank),
-        arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc)
-    };
-    st = q4_launch(s, b, s->kernels[K_HC_LO], n_tok, 256, 256, a_lo, 10);
-    if (st != PM_OK) return st;
-    pm_barrier(b);
+    if (s->m5_mode && lowrank == 256 && (int64_t)n_tok * 256 <= (int64_t)s->prefill_chunk * 16384LL) {
+        int64_t q2_qs = 0, q2_ds = 0, q2_sm = 0;
+        m5_scr_q8_region(s, 2, &q2_qs, &q2_ds, &q2_sm);
+        int64_t lo_cnt = (int64_t)n_tok * 256, lo_blks = (int64_t)n_tok * 8;
+        PmArg alo[13] = {
+            arg_i(n_tok), arg_i(256), arg_i(hc), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
+            arg_v32(s->hc_lo_inj_buf, 0, (int64_t)n_tok * in_stride),
+            arg_v32(s->hc_inj_sep_buf, 0, (int64_t)n_tok * hc),
+            arg_v32(s->hc_lo_buf, 0, lo_cnt),
+            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+            arg_v8(s->x_bf16_scr, q2_qs, lo_cnt),
+            arg_v16(s->x_bf16_scr, q2_ds, lo_blks),
+            arg_v32(s->x_bf16_scr, q2_sm, lo_blks)
+        };
+        st = q4_launch(s, b, s->kernels[K_M5_HC_LO_PREP_Q8_1], n_tok, 128, 128, alo, 13);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        s->m5_reg2_src_buf = s->hc_lo_buf;
+        s->m5_reg2_ntok = n_tok;
+        s->m5_reg2_cols = 256;
+    } else {
+        PmArg a_lo[10] = {
+            arg_i(n_tok), arg_i(lowrank), arg_i(hc), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
+            arg_v32(s->hc_lo_inj_buf, 0, (int64_t)n_tok * in_stride),
+            arg_v32(s->hc_inj_sep_buf, 0, (int64_t)n_tok * hc),
+            arg_v32(s->hc_lo_buf, 0, (int64_t)n_tok * lowrank),
+            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc)
+        };
+        st = q4_launch(s, b, s->kernels[K_HC_LO], n_tok, 256, 256, a_lo, 10);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+    }
 
     st = encode_linear(s, b, w_up, s->hc_lo_buf, 0, s->hc_gate_buf, 0, n_tok, 0);
     if (st != PM_OK) return st;
     pm_barrier(b);
 
     const int64_t mx_cnt = (int64_t)n_tok * dim;
-    const int emit_mx_bf16 = (pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) && mixed_out == s->cur_x_buf && mixed_off == 0 &&
+    if (s->m5_mode && (dim & 31) == 0 && dim <= 2048 && mx_cnt <= (int64_t)s->prefill_chunk * 2048LL) {
+        const int emit_q8 = (!skip_q8 && mixed_out == s->cur_x_buf && mixed_off == 0) ? 1 : 0;
+        int64_t qs_o = 0, ds_o = 0, sm_o = 0;
+        m5_scr_q8_region(s, 0, &qs_o, &ds_o, &sm_o);
+        int64_t nb = mx_cnt / 32;
+        PmArg amx[14] = {
+            arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(emit_q8), arg_i(0), arg_i(0), arg_i(-1),
+            arg_v32(s->hc_xn_buf, 0, (int64_t)n_tok * hc_dim),
+            arg_v32(s->hc_gate_buf, 0, (int64_t)n_tok * hc_dim),
+            arg_v32(mixed_out, mixed_off, mx_cnt),
+            emit_q8 ? arg_v8(s->x_bf16_scr, qs_o, mx_cnt) : arg_v8(s->m5_ro_dummy_buf, 0, 4),
+            emit_q8 ? arg_v16(s->x_bf16_scr, ds_o, nb)    : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+            emit_q8 ? arg_v32(s->x_bf16_scr, sm_o, nb)    : arg_v32(s->m5_ro_dummy_buf, 0, 4),
+            arg_v16(s->dummy_buf, 0, 4)
+        };
+        st = q4_launch(s, b, s->kernels[K_M5_HC_MIX_RED_Q8_1], (int64_t)n_tok * ((dim + 255) / 256), 128, 128, amx, 14);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        if (emit_q8) { s->cur_x_q8_ntok = n_tok; s->cur_x_q8_is_16 = 2; }
+        return PM_OK;
+    }
+    const int emit_mx_bf16 = (!s->m5_mode && pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) && mixed_out == s->cur_x_buf && mixed_off == 0 &&
                               mx_cnt <= (int64_t)s->prefill_chunk * 16384) ? 1 : 0;
     PmArg a_mix[8] = {
         arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(emit_mx_bf16),
@@ -3056,6 +3342,62 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     int64_t  sp_ml_cnt  = (int64_t)(n_tok <= 16 ? 16 : n_tok) * 16 * n_splits * 2;
     int64_t  sp_acc_cnt = (int64_t)(n_tok <= 16 ? 16 : n_tok) * 16 * n_splits * 256;
     float kq_scale = 1.0f / sqrtf((float)hp->key_length);
+    const int64_t qsa_cnt = (int64_t)(pos_base + n_tok);
+    const int64_t qsa_kv_pad = (qsa_cnt * 1024LL + 255LL) & ~255LL;
+    const int64_t qsa_m5_bytes = 2LL * qsa_kv_pad;
+    const int use_m5_qsa = (s->m5_mode && !getenv("QWEN4_NO_M5_QSA") && !use_tm && n_tok >= 64 &&
+                            n_head == 16 && n_head_kv == 2 && hp->key_length == 256 &&
+                            (all_dense || (use_sp8 && use_sel_mask)) &&
+                            s->hc_xn_buf != NULL && s->moe_slot_out != NULL &&
+                            qsa_m5_bytes <= (int64_t)s->prefill_chunk * 65536LL) ? 1 : 0;
+    if (use_m5_qsa) {
+        const int64_t off_kf = 0, off_vf = qsa_kv_pad;
+        if (s->x_bf16_src_buf == s->hc_xn_buf) s->cur_x_bf16_ntok = 0;
+        PmArg akv[6] = {
+            arg_i(qsa_cnt), arg_i(s->kv_mode),
+            arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2), arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
+            arg_v16(s->moe_slot_out, off_kf, qsa_cnt * 512), arg_v16(s->moe_slot_out, off_vf, qsa_cnt * 512)
+        };
+        st = pm_launch(b, s->kernels[K_M5_QSA_PREP_KV_F16], (qsa_cnt * 2 + 3) / 4, 128, 128, akv, 6);
+        if (st == PM_OK && (all_dense || sparse_start > 0)) {
+            int dn_q = all_dense ? n_tok : sparse_start;
+            PmArg aqd[4] = { arg_i(dn_q), arg_f(kq_scale), arg_v32(s->attn_q_rot, 0, (int64_t)dn_q * 4096), arg_v16(s->hc_xn_buf, 0, (int64_t)dn_q * 4096) };
+            st = pm_launch(b, s->kernels[K_M5_QSA_PREP_Q_F16], dn_q, 128, 128, aqd, 4);
+        }
+        if (st == PM_OK && !all_dense && sparse_n > 0) {
+            PmArg aqs[4] = { arg_i(sparse_n), arg_f(kq_scale), arg_v32(s->attn_q_rot, (int64_t)sparse_start * 16384LL, (int64_t)sparse_n * 4096), arg_v16(s->hc_xn_buf, (int64_t)sparse_start * 8192LL, (int64_t)sparse_n * 4096) };
+            st = pm_launch(b, s->kernels[K_M5_QSA_PREP_Q_F16], sparse_n, 128, 128, aqs, 4);
+        }
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        if (all_dense || sparse_start > 0) {
+            int dn_q = all_dense ? n_tok : sparse_start;
+            int64_t it_d = (int64_t)((dn_q + 1) / 2) * 2 * n_splits;
+            PmArg adm[8] = {
+                arg_i(dn_q), arg_i(pos_base), arg_i(n_splits),
+                arg_v16(s->hc_xn_buf, 0, (int64_t)dn_q * 4096),
+                arg_v16(s->moe_slot_out, off_kf, qsa_cnt * 512), arg_v16(s->moe_slot_out, off_vf, qsa_cnt * 512),
+                arg_v32(sp_ml_buf, 0, (int64_t)dn_q * 16 * n_splits * 2), arg_v32(sp_acc_buf, 0, (int64_t)dn_q * 16 * n_splits * 256)
+            };
+            st = pm_launch(b, s->kernels[K_M5_QSA_DENSE], it_d, 128, 128, adm, 8);
+            if (st != PM_OK) return st;
+        }
+        if (!all_dense && sparse_n > 0) {
+            int64_t it_s = (int64_t)((sparse_n + 1) / 2) * 2 * n_splits;
+            PmArg asm8[9] = {
+                arg_i(sparse_n), arg_i(pos_base + sparse_start), arg_i(n_splits),
+                arg_v16(s->hc_xn_buf, (int64_t)sparse_start * 8192LL, (int64_t)sparse_n * 4096),
+                arg_v16(s->moe_slot_out, off_kf, qsa_cnt * 512), arg_v16(s->moe_slot_out, off_vf, qsa_cnt * 512),
+                arg_v32(s->moe_swiglu_grp, 0, (int64_t)sparse_n * 64),
+                arg_v32(sp_ml_buf, (int64_t)sparse_start * 16 * n_splits * 8, (int64_t)sparse_n * 16 * n_splits * 2),
+                arg_v32(sp_acc_buf, (int64_t)sparse_start * 16 * n_splits * 1024, (int64_t)sparse_n * 16 * n_splits * 256)
+            };
+            st = pm_launch(b, s->kernels[K_M5_QSA_SPARSE8_MASK], it_s, 128, 128, asm8, 9);
+            if (st != PM_OK) return st;
+        }
+        pm_barrier(b);
+        goto qsa_post_gqa;
+    }
     const int use_q_f16 = (!use_tm && n_tok > 16 && (all_dense || use_sp8) && s->hc_xn_buf != NULL) ? 1 : 0;
     if (use_q_f16) {
         int64_t q_pairs = (int64_t)n_tok * 2048;
@@ -3179,27 +3521,33 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     }
     if (st != PM_OK) return st;
     pm_barrier(b);
+qsa_post_gqa:
 
     s->attn_q8_ntok = 0;
     s->gdn_q8_ntok = 0;
     const int hc_q8s4_lim = m4_hc_q8s4_lim(s);
     if (n_splits > 1) {
-        const int emit_q8 = (n_tok <= hc_q8s4_lim &&
-                             (L->attn_output.q4s4_buf != NULL || L->attn_output.q8s4_buf != NULL)) ? 1 : 0;
+        const int m5_q8 = (s->m5_mode && (int64_t)n_tok * 4096LL <= (int64_t)s->prefill_chunk * 16384LL &&
+                           (L->attn_output.type == QWEN4_INTERNAL_I4B || L->attn_output.type == QWEN4_INTERNAL_Q8S)) ? 1 : 0;
+        const int emit_q8 = m5_q8 ? 2 : ((n_tok <= hc_q8s4_lim &&
+                             (L->attn_output.q4s4_buf != NULL || L->attn_output.q8s4_buf != NULL)) ? 1 : 0);
         const int64_t q8_blks = (int64_t)n_tok * 128;
+        int64_t q2_qs = 0, q2_ds = 0, q2_sm = 0;
+        if (m5_q8) m5_scr_q8_region(s, 2, &q2_qs, &q2_ds, &q2_sm);
         PmArg a_red[11] = {
             arg_i(n_tok), arg_i(n_splits), arg_i(qg_stride), arg_i(s->kv_mode), arg_i(emit_q8),
             arg_v32(sp_ml_buf, 0, (int64_t)n_tok * 16 * n_splits * 2),
             arg_v32(sp_acc_buf, 0, (int64_t)n_tok * 16 * n_splits * 256),
             arg_v32(s->qkv_gate_buf, 0, (int64_t)n_tok * qg_stride),
             arg_v32(s->attn_cur_buf, 0, (int64_t)n_tok * 4096),
-            arg_v32(emit_q8 ? s->attn_q8_qs : s->dummy_buf, 0, emit_q8 ? (q8_blks * 8) : 4),
-            arg_v32(emit_q8 ? s->attn_q8_dm : s->dummy_buf, 0, emit_q8 ? q8_blks : 4)
+            m5_q8 ? arg_v32(s->x_bf16_scr, q2_qs, q8_blks * 8) : (emit_q8 ? arg_v32(s->attn_q8_qs, 0, q8_blks * 8) : arg_v32(s->dummy_buf, 0, 4)),
+            m5_q8 ? arg_v32(s->x_bf16_scr, q2_ds, (q2_sm - q2_ds) / 4 + q8_blks) : (emit_q8 ? arg_v32(s->attn_q8_dm, 0, q8_blks) : arg_v32(s->dummy_buf, 0, 4))
         };
         st = q4_launch(s, b, s->kernels[K_QSA_RED], (int64_t)n_tok * 16, 256, 256, a_red, 11);
         if (st != PM_OK) return st;
         pm_barrier(b);
-        if (emit_q8) s->attn_q8_ntok = n_tok;
+        if (m5_q8) { s->m5_reg2_src_buf = s->attn_cur_buf; s->m5_reg2_ntok = n_tok; s->m5_reg2_cols = 4096; }
+        else if (emit_q8) s->attn_q8_ntok = n_tok;
     }
 
     if (!has_active_metal_2d_lora(s, &L->attn_output) &&
@@ -3358,11 +3706,15 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         const int spec_on = (s->gdn_rank1_log[0] != NULL) ? 1 : 0;
         const int rank1_mode = (save_ring && spec_on) ? 1 : 0;
         const int use_tree = (s->trunk_has_tree && s->parent_slots_buf && s->tree_masks_buf) ? 1 : 0;
-        const int emit_q8 = (n_tok <= hc_q8s4_lim &&
-                             (L->ssm_out.q4s4_buf != NULL || L->ssm_out.q8s4_buf != NULL)) ? 1 : 0;
+        const int m5_q8 = (s->m5_mode && (int64_t)n_tok * 4096LL <= (int64_t)s->prefill_chunk * 16384LL &&
+                           (L->ssm_out.type == QWEN4_INTERNAL_I4B || L->ssm_out.type == QWEN4_INTERNAL_Q8S)) ? 1 : 0;
+        const int emit_q8 = m5_q8 ? 2 : ((n_tok <= hc_q8s4_lim &&
+                             (L->ssm_out.q4s4_buf != NULL || L->ssm_out.q8s4_buf != NULL)) ? 1 : 0);
         const int64_t q8_blks = (int64_t)n_tok * 128;
+        int64_t q2_qs = 0, q2_ds = 0, q2_sm = 0;
+        if (m5_q8) m5_scr_q8_region(s, 2, &q2_qs, &q2_ds, &q2_sm);
         const int gdn_flags = (s->gdn_bf16 & 3) | ((rank1_mode & 1) << 2) |
-                              ((save_ring ? 1 : 0) << 3) | ((use_tree & 1) << 4) | ((emit_q8 & 1) << 5);
+                              ((save_ring ? 1 : 0) << 3) | ((use_tree & 1) << 4) | ((emit_q8 & 3) << 5);
         PmBuffer r1_in  = (fold_a > 0 && spec_on) ? s->gdn_rank1_log[s->gdn_rank1_parity]     : s->dummy_buf;
         PmBuffer r1_out = (rank1_mode != 0)       ? s->gdn_rank1_log[s->gdn_rank1_parity ^ 1] : s->dummy_buf;
         PmArg a_fused[29] = {
@@ -3386,13 +3738,14 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             arg_v32(r1_in,  (fold_a > 0 && spec_on) ? r1_off : 0, (fold_a > 0 && spec_on) ? r1_elems : 4),
             arg_v32(r1_out, (rank1_mode != 0)            ? r1_off : 0, (rank1_mode != 0)            ? r1_elems : 4),
             arg_v32(s->gdn_gated, 0, (int64_t)n_tok * 4096),
-            arg_v32(emit_q8 ? s->gdn_q8_qs : s->dummy_buf, 0, emit_q8 ? (q8_blks * 8) : 4),
-            arg_v32(emit_q8 ? s->gdn_q8_dm : s->dummy_buf, 0, emit_q8 ? q8_blks : 4)
+            m5_q8 ? arg_v32(s->x_bf16_scr, q2_qs, q8_blks * 8) : (emit_q8 ? arg_v32(s->gdn_q8_qs, 0, q8_blks * 8) : arg_v32(s->dummy_buf, 0, 4)),
+            m5_q8 ? arg_v32(s->x_bf16_scr, q2_ds, (q2_sm - q2_ds) / 4 + q8_blks) : (emit_q8 ? arg_v32(s->gdn_q8_dm, 0, q8_blks) : arg_v32(s->dummy_buf, 0, 4))
         };
         st = pm_launch(b, s->kernels[K_GDN_STEP_FUSED], 32, 256, 256, a_fused, 29);
         if (st != PM_OK) return st;
         pm_barrier(b);
-        if (emit_q8) s->gdn_q8_ntok = n_tok;
+        if (m5_q8) { s->m5_reg2_src_buf = s->gdn_gated; s->m5_reg2_ntok = n_tok; s->m5_reg2_cols = 4096; }
+        else if (emit_q8) s->gdn_q8_ntok = n_tok;
 
         if (!has_active_metal_2d_lora(s, &L->ssm_out) &&
             !has_active_metal_2d_lora(s, &L->hc_ffn_down_inject) &&
@@ -3516,6 +3869,35 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             const int64_t wy_g_off = (wy_w_cnt + wy_u_cnt + wy_m_cnt) * 4;
 
             const int wy_f16 = (s->gdn_bf16 && n_tok >= 128 && !getenv("QWEN4_WY_F32")) ? 1 : 0;
+            const int64_t z_rsv = L->attn_qkv_gate.present ? 0 : ((int64_t)n_tok * 16384LL);
+            const int64_t p_u16 = (int64_t)n_chunks * 32LL * 36864LL;
+            if (s->m5_mode && wy_f16 && !getenv("QWEN4_NO_M5_WY") &&
+                z_rsv + p_u16 * 2LL <= (int64_t)s->prefill_chunk * 65536LL) {
+                PmArg awp[20] = {
+                    arg_i(n_tok), arg_i(16), arg_i(32), arg_i(1 | ((split_ba & 1) << 2)),
+                    arg_i(4096), arg_i(2048), arg_i(8192), arg_i(4096), arg_i(ba_stride),
+                    arg_v32(s->gdn_qk_l2, 0, (int64_t)n_tok * 4096), arg_v32(s->gdn_qk_l2, 0, (int64_t)n_tok * 4096),
+                    arg_v32(s->gdn_conv_out, 0, (int64_t)n_tok * 8192),
+                    arg_v32(s->ba_buf, 0, (int64_t)n_tok * ba_stride), arg_v32(s->alpha_sep_buf, 0, (int64_t)n_tok * 32),
+                    arg_v32(s->f32_weights_buf, L->ssm_a.f32_off, 32), arg_v32(s->f32_weights_buf, L->ssm_dt.f32_off, 32),
+                    arg_v16(s->moe_slot_out, z_rsv, p_u16), arg_v32(s->m5_scr_u32_buf, 32, 4),
+                    arg_v32(s->moe_x_grp, wy_u_off, wy_u_cnt), arg_v32(s->moe_x_grp, wy_g_off, wy_g_cnt)
+                };
+                st = pm_launch(b, s->kernels[K_M5_GDN_WY_PREP64], (int64_t)n_chunks * 32, 128, 128, awp, 20);
+                if (st != PM_OK) return st;
+                pm_barrier(b);
+                PmArg aws[9] = {
+                    arg_i(n_tok), arg_i(32), arg_i(1 | ((s->gdn_bf16 ? 1 : 0) << 1)),
+                    arg_v16(s->moe_slot_out, z_rsv, p_u16),
+                    arg_v32(s->moe_x_grp, wy_u_off, wy_u_cnt), arg_v32(s->moe_x_grp, wy_g_off, wy_g_cnt),
+                    arg_v16(s->gdn_bf16 ? s->gdn_ssm_buf : s->dummy_buf, s->gdn_bf16 ? state_off : 0, s->gdn_bf16 ? state_elems : 4),
+                    arg_v32(s->gdn_bf16 ? s->dummy_buf : s->gdn_ssm_buf, s->gdn_bf16 ? 0 : state_off, s->gdn_bf16 ? 4 : state_elems),
+                    arg_v32(s->gdn_raw_out, 0, (int64_t)n_tok * 4096)
+                };
+                st = pm_launch(b, s->kernels[K_M5_GDN_WY_SCAN64], 128, 128, 128, aws, 9);
+                if (st != PM_OK) return st;
+                pm_barrier(b);
+            } else {
             PmArg a_wyp[23] = {
                 arg_i(n_tok), arg_i(16), arg_i(32), arg_i(1), arg_i(0), arg_i(wy_f16),
                 arg_i(4096), arg_i(2048), arg_i(8192), arg_i(4096), arg_i(ba_stride), arg_i(split_ba),
@@ -3553,6 +3935,7 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
                            128, 128, 128, a_wys, 17);
             if (st != PM_OK) return st;
             pm_barrier(b);
+            }
         } else {
             PmArg a_rf[9] = {
                 arg_i(n_tok), arg_i(1), arg_i(s->gdn_bf16),
@@ -3726,6 +4109,350 @@ static PmStatus encode_moe_lora_3d(Qwen4Session *s, PmBatch b, const Q4MetalLora
     return PM_OK;
 }
 
+static PmStatus encode_copy_f32(Qwen4Session *s, PmBatch b,
+                                PmBuffer src, int64_t src_off,
+                                PmBuffer dst, int64_t dst_off, int64_t n_elems);
+
+static PmStatus encode_m5_moe_combine_tail(Qwen4Session *s, PmBatch b, int n_tok, int dim, int n_used, int hc,
+                                           PmBuffer slot_pos_buf, int64_t slot_pos_off,
+                                           PmBuffer res_hc_buf, int64_t res_hc_off,
+                                           const Q4F32Vec *opt_next_norm, int norm_last_only,
+                                           int copy_h_mode, PmBuffer opt_h_copy, int64_t opt_h_copy_off) {
+    const int total_slots = n_tok * n_used;
+    if (dim == 2048 && hc == 4) {
+        const int do_norm = (opt_next_norm && opt_next_norm->present) ? 1 : 0;
+        const int emit_q8 = do_norm ? 1 : 0;
+        const int n_out = norm_last_only ? 1 : n_tok;
+        const int64_t hc_dim = 8192;
+        const int64_t xn_cnt = (int64_t)n_tok * hc_dim;
+        const int64_t copy_cnt = (copy_h_mode == 1) ? xn_cnt : hc_dim;
+        int64_t qs_o = 0, ds_o = 0, sm_o = 0;
+        m5_scr_q8_region(s, 1, &qs_o, &ds_o, &sm_o);
+        PmArg acb[22] = {
+            arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(hc),
+            arg_i(do_norm), arg_i(norm_last_only), arg_i(copy_h_mode), arg_i(emit_q8), arg_f(s->gguf.hp.rms_eps),
+            arg_v32(s->route_wts, 0, total_slots),
+            arg_v32(slot_pos_buf, slot_pos_off, total_slots),
+            arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim),
+            arg_v32(s->shexp_scale, 0, n_tok),
+            arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim),
+            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+            arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+            arg_v32((copy_h_mode != 0 && opt_h_copy) ? opt_h_copy : s->dummy_buf,
+                    (copy_h_mode != 0 && opt_h_copy) ? opt_h_copy_off : 0,
+                    (copy_h_mode != 0 && opt_h_copy) ? copy_cnt : 4),
+            arg_v32(s->f32_weights_buf, do_norm ? opt_next_norm->f32_off : 0, do_norm ? hc_dim : 4),
+            arg_v32(s->hc_xn_buf, 0, (int64_t)n_out * hc_dim),
+            emit_q8 ? arg_v8(s->x_bf16_scr, qs_o, (int64_t)n_out * hc_dim) : arg_v8(s->m5_ro_dummy_buf, 0, 4),
+            emit_q8 ? arg_v16(s->x_bf16_scr, ds_o, (int64_t)n_out * 256)   : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+            emit_q8 ? arg_v32(s->x_bf16_scr, sm_o, (int64_t)n_out * 256)   : arg_v32(s->m5_ro_dummy_buf, 0, 4)
+        };
+        int64_t comb_items = (n_tok <= 64) ? ((int64_t)n_tok * 4) : (int64_t)n_tok;
+        PmStatus st = q4_launch(s, b, s->kernels[K_M5_MOE_HC_COMB_GRP_Q8_1], comb_items, 128, 128, acb, 22);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        if (emit_q8) { s->x_bf16_src_buf = s->hc_xn_buf; s->cur_x_bf16_ntok = n_out; }
+        return PM_OK;
+    }
+    PmArg a_cg[11] = {
+        arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(hc),
+        arg_v32(s->route_wts, 0, total_slots), arg_v32(slot_pos_buf, slot_pos_off, total_slots),
+        arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim), arg_v32(s->shexp_scale, 0, n_tok),
+        arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim), arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+        arg_v32(res_hc_buf, res_hc_off, (int64_t)n_tok * dim * hc)
+    };
+    PmStatus st = q4_launch(s, b, s->kernels[K_MOE_HC_COMB_GRP], (int64_t)n_tok * ((dim + 255) / 256), 256, 256, a_cg, 11);
+    if (st == PM_OK) pm_barrier(b);
+    if (st == PM_OK && copy_h_mode != 0 && opt_h_copy) {
+        int64_t hc_dim = (int64_t)dim * hc;
+        st = encode_copy_f32(s, b, res_hc_buf, res_hc_off + (copy_h_mode == 2 ? (int64_t)(n_tok - 1) * hc_dim * 4 : 0),
+                             opt_h_copy, opt_h_copy_off, (copy_h_mode == 1) ? ((int64_t)n_tok * hc_dim) : hc_dim);
+    }
+    return st;
+}
+
+static PmStatus encode_m5_moe_nb(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L,
+                                 int n_tok, int dim, int hc, int n_used, int n_ff_exp, int n_ff_sh, float scale,
+                                 int sh_gu_has_lora, PmBuffer res_hc_buf, int64_t res_hc_off,
+                                 const Q4F32Vec *opt_next_norm, int norm_last_only,
+                                 int copy_h_mode, PmBuffer opt_h_copy, int64_t opt_h_copy_off) {
+    const int total_slots = n_tok * n_used, sh_tot = n_tok * n_ff_sh;
+    const int gu_rt = (n_ff_exp + 63) / 64, dn_rt = (dim + 63) / 64;
+    const int64_t B = (int64_t)s->prefill_chunk;
+    const int64_t mx_qs = 0, mx_ds = B * 16384LL, mx_sm = B * 17408LL, mx_sp = B * 19456LL;
+    const int64_t sw_qs = B * 20480LL, sw_ds = B * 24576LL, sw_sm = B * 24832LL;
+    int64_t cx_qs = 0, cx_ds = 0, cx_sm = 0;
+    PmStatus st = encode_m5_quant_x(s, b, s->cur_x_buf, 0, n_tok, dim, 1, &cx_qs, &cx_ds, &cx_sm);
+    if (st != PM_OK) return st;
+
+    st = encode_linear(s, b, &L->ffn_gate_inp_merged, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0);
+    if (st != PM_OK) return st;
+    int sh_cat = (n_tok == 1 && !sh_gu_has_lora && L->ffn_gu_shexp_m5.present && n_ff_sh <= 512);
+    if (sh_cat) {
+        st = encode_linear(s, b, &L->ffn_gu_shexp_m5, s->cur_x_buf, 0, s->shexp_gate, 0, 1, 0);
+    } else {
+        st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
+        if (st == PM_OK) st = encode_linear(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    if (n_tok == 1) {
+        PmArg ar1[8] = {
+            arg_f(scale), arg_v32(s->router_logits, 0, 257), arg_v32(s->route_ids, 0, 8),
+            arg_v32(s->route_wts, 0, 8), arg_v32(s->shexp_scale, 0, 1),
+            arg_v32(s->gather_tok, 0, 8), arg_v32(s->scatter_slot, 0, 8), arg_v32(s->active_exp, 0, 8)
+        };
+        st = q4_launch(s, b, s->kernels[K_MOE_ROUTE_1], 1, 32, 32, ar1, 8);
+    } else {
+        PmArg add[22] = {
+            arg_i(n_tok), arg_i(n_used), arg_i(256), arg_i(257), arg_i(8),
+            arg_i(2 * gu_rt), arg_i(dn_rt), arg_i(1), arg_f(scale),
+            arg_v32(s->router_logits, 0, (int64_t)n_tok * 257), arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->route_wts, 0, total_slots), arg_v32(s->shexp_scale, 0, n_tok),
+            arg_v32(s->moe_dedup_buf, 0, 16), arg_v32(s->moe_dedup_buf, 64, 64),
+            arg_v32(s->moe_dedup_buf, 320, 65), arg_v32(s->moe_dedup_buf, 592, 64), arg_v32(s->moe_dedup_buf, 848, 64),
+            arg_v32(s->gather_tok, 0, total_slots), arg_v32(s->scatter_slot, 0, total_slots),
+            arg_v32(s->active_exp, 0, 512), arg_v32(s->indirect_buf, 0, 12)
+        };
+        st = pm_launch(b, s->kernels[K_DF_MOE_DEDUP_512], 1, 256, 256, add, 22);
+    }
+    if (st != PM_OK) return st;
+    int sh_fast_dn = (!has_active_metal_2d_lora(s, &L->ffn_down_shexp) && (n_ff_sh & 31) == 0 &&
+                      (L->ffn_down_shexp.type == QWEN4_INTERNAL_I4B || L->ffn_down_shexp.type == QWEN4_INTERNAL_Q8S));
+    int64_t q2_qs = 0, q2_ds = 0, q2_sm = 0;
+    m5_scr_q8_region(s, 2, &q2_qs, &q2_ds, &q2_sm);
+    if (sh_fast_dn) {
+        int64_t sh_blks = sh_tot / 32;
+        PmArg asw[9] = {
+            arg_i(sh_blks), arg_i(L->ffn_down_shexp.type == QWEN4_INTERNAL_I4B ? L->ffn_down_shexp.m5_has_dmin : 0), arg_i(0),
+            arg_v32(s->shexp_gate, 0, sh_tot),
+            sh_cat ? arg_v32(s->shexp_gate, (int64_t)n_ff_sh * 4, sh_tot) : arg_v32(s->shexp_up, 0, sh_tot),
+            arg_v32(s->dummy_buf, 0, 4),
+            arg_v8(s->x_bf16_scr, q2_qs, sh_tot), arg_v16(s->x_bf16_scr, q2_ds, sh_blks), arg_v32(s->x_bf16_scr, q2_sm, sh_blks)
+        };
+        st = q4_launch(s, b, s->kernels[K_M5_MOE_SWIGLU_Q8_1], (sh_blks + 7) / 8, 128, 128, asw, 9);
+    } else {
+        PmArg asw[4] = {
+            arg_i(sh_tot), arg_v32(s->shexp_gate, 0, sh_tot),
+            sh_cat ? arg_v32(s->shexp_gate, (int64_t)n_ff_sh * 4, sh_tot) : arg_v32(s->shexp_up, 0, sh_tot),
+            arg_v32(s->shexp_swiglu, 0, sh_tot)
+        };
+        st = q4_launch(s, b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, asw, 4);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    int64_t x_bpr = dim / 32, m_blks = ((int64_t)total_slots * n_ff_exp) / 32;
+    PmArg agn[11] = {
+        arg_i(total_slots), arg_i(dim), arg_v32(s->gather_tok, 0, total_slots),
+        arg_v32(s->scatter_slot, 0, total_slots), arg_v32(s->moe_x_grp, mx_sp, total_slots),
+        arg_v8(s->x_bf16_scr, cx_qs, (int64_t)n_tok * dim), arg_v16(s->x_bf16_scr, cx_ds, (int64_t)n_tok * x_bpr),
+        arg_v32(s->x_bf16_scr, cx_sm, (int64_t)n_tok * x_bpr),
+        arg_v8(s->moe_x_grp, mx_qs, (int64_t)total_slots * dim), arg_v16(s->moe_x_grp, mx_ds, (int64_t)total_slots * x_bpr),
+        arg_v32(s->moe_x_grp, mx_sm, (int64_t)total_slots * x_bpr)
+    };
+    st = q4_launch(s, b, s->kernels[K_M5_MOE_GATHER_Q8_1_NB], total_slots, 128, 128, agn, 11);
+    if (st != PM_OK) return st;
+    if (sh_fast_dn) {
+        const Q4GpuWeight *wd = &L->ffn_down_shexp;
+        int r_t = (wd->rows + 63) / 64, sh_blks = sh_tot / 32;
+        if (wd->type == QWEN4_INTERNAL_I4B) {
+            PmArg am[11] = {
+                arg_i(wd->rows), arg_i(wd->cols), arg_i(n_tok), arg_i(wd->m5_has_dmin),
+                arg_v8(wd->buf, wd->byte_off, wd->nbytes), arg_v16(wd->ds_buf, wd->ds_byte_off, wd->ds_nbytes / 2),
+                wd->m5_has_dmin ? arg_v16(wd->mn_buf, wd->mn_byte_off, wd->mn_nbytes / 2) : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+                arg_v8(s->x_bf16_scr, q2_qs, sh_tot), arg_v16(s->x_bf16_scr, q2_ds, sh_blks),
+                wd->m5_has_dmin ? arg_v32(s->x_bf16_scr, q2_sm, sh_blks) : arg_v32(s->m5_ro_dummy_buf, 0, 4),
+                arg_v32(s->shexp_out, 0, (int64_t)n_tok * wd->rows)
+            };
+            st = q4_launch(s, b, s->kernels[K_M5_MM_I4B_8], r_t, 128, 128, am, 11);
+        } else {
+            PmArg am[8] = {
+                arg_i(wd->rows), arg_i(wd->cols), arg_i(n_tok),
+                arg_v8(wd->buf, wd->byte_off, wd->nbytes), arg_v16(wd->ds_buf, wd->ds_byte_off, wd->ds_nbytes / 2),
+                arg_v8(s->x_bf16_scr, q2_qs, sh_tot), arg_v16(s->x_bf16_scr, q2_ds, sh_blks),
+                arg_v32(s->shexp_out, 0, (int64_t)n_tok * wd->rows)
+            };
+            st = q4_launch(s, b, s->kernels[K_M5_MM_Q8S_8], r_t, 128, 128, am, 8);
+        }
+    } else {
+        st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    const Q4GpuWeight *wgu = &L->ffn_gu_exps_m5, *wdn = &L->ffn_down_exps;
+    PmArg agu[11] = {
+        arg_i(n_ff_exp), arg_i(dim), arg_v32(s->active_exp, 0, n_tok == 1 ? 8 : 512),
+        arg_v8(wgu->buf, wgu->byte_off, wgu->nbytes), arg_v16(wgu->ds_buf, wgu->ds_byte_off, wgu->ds_nbytes / 2),
+        arg_v16(wgu->mn_buf, wgu->mn_byte_off, wgu->mn_nbytes / 2),
+        arg_v8(s->moe_x_grp, mx_qs, (int64_t)total_slots * dim), arg_v16(s->moe_x_grp, mx_ds, (int64_t)total_slots * x_bpr),
+        arg_v32(s->moe_x_grp, mx_sm, (int64_t)total_slots * x_bpr),
+        arg_v32(s->moe_gate_grp, 0, (int64_t)total_slots * n_ff_exp), arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * n_ff_exp)
+    };
+    st = (n_tok == 1) ? q4_launch(s, b, s->kernels[K_M5_MOE_GU_I4B_NB], 16 * gu_rt, 128, 128, agu, 11)
+                      : pm_launch_indirect(b, s->kernels[K_M5_MOE_GU_I4B_NB], 2 * total_slots * gu_rt, s->indirect_buf, 0, 128, agu, 11);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    PmArg amsw[9] = {
+        arg_i(m_blks), arg_i(wdn->type == QWEN4_INTERNAL_I4B ? 1 : 0), arg_i(0),
+        arg_v32(s->moe_gate_grp, 0, (int64_t)total_slots * n_ff_exp), arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * n_ff_exp),
+        arg_v32(s->dummy_buf, 0, 4),
+        arg_v8(s->moe_x_grp, sw_qs, (int64_t)total_slots * n_ff_exp), arg_v16(s->moe_x_grp, sw_ds, m_blks), arg_v32(s->moe_x_grp, sw_sm, m_blks)
+    };
+    st = q4_launch(s, b, s->kernels[K_M5_MOE_SWIGLU_Q8_1], (m_blks + 7) / 8, 128, 128, amsw, 9);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    if (wdn->type == QWEN4_INTERNAL_I4B) {
+        PmArg adn[10] = {
+            arg_i(dim), arg_i(n_ff_exp), arg_v32(s->active_exp, 0, n_tok == 1 ? 8 : 512),
+            arg_v8(wdn->buf, wdn->byte_off, wdn->nbytes), arg_v16(wdn->ds_buf, wdn->ds_byte_off, wdn->ds_nbytes / 2),
+            arg_v16(wdn->mn_buf, wdn->mn_byte_off, wdn->mn_nbytes / 2),
+            arg_v8(s->moe_x_grp, sw_qs, (int64_t)total_slots * n_ff_exp), arg_v16(s->moe_x_grp, sw_ds, m_blks),
+            arg_v32(s->moe_x_grp, sw_sm, m_blks), arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
+        };
+        st = (n_tok == 1) ? q4_launch(s, b, s->kernels[K_M5_MOE_DN_I4B_NB], 8 * dn_rt, 128, 128, adn, 10)
+                          : pm_launch_indirect(b, s->kernels[K_M5_MOE_DN_I4B_NB], total_slots * dn_rt, s->indirect_buf, 12, 128, adn, 10);
+    } else {
+        PmArg adn[8] = {
+            arg_i(dim), arg_i(n_ff_exp), arg_v32(s->active_exp, 0, n_tok == 1 ? 8 : 512),
+            arg_v8(wdn->buf, wdn->byte_off, wdn->nbytes), arg_v16(wdn->ds_buf, wdn->ds_byte_off, wdn->ds_nbytes / 2),
+            arg_v8(s->moe_x_grp, sw_qs, (int64_t)total_slots * n_ff_exp), arg_v16(s->moe_x_grp, sw_ds, m_blks),
+            arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
+        };
+        st = (n_tok == 1) ? q4_launch(s, b, s->kernels[K_M5_MOE_DN_Q8S_NB], 8 * dn_rt, 128, 128, adn, 8)
+                          : pm_launch_indirect(b, s->kernels[K_M5_MOE_DN_Q8S_NB], total_slots * dn_rt, s->indirect_buf, 12, 128, adn, 8);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return encode_m5_moe_combine_tail(s, b, n_tok, dim, n_used, hc, s->moe_x_grp, mx_sp,
+                                      res_hc_buf, res_hc_off, opt_next_norm, norm_last_only,
+                                      copy_h_mode, opt_h_copy, opt_h_copy_off);
+}
+
+static PmStatus encode_m5_moe_batch(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L,
+                                    int n_tok, int dim, int hc, int n_used, int n_ff_exp, int n_ff_sh, float scale,
+                                    const Q4MetalLoraBind *b_gate, const Q4MetalLoraBind *b_up, const Q4MetalLoraBind *b_down,
+                                    PmBuffer res_hc_buf, int64_t res_hc_off,
+                                    const Q4F32Vec *opt_next_norm, int norm_last_only,
+                                    int copy_h_mode, PmBuffer opt_h_copy, int64_t opt_h_copy_off) {
+    const int total_slots = n_tok * n_used, sh_tot = n_tok * n_ff_sh;
+    const int64_t B = (int64_t)s->prefill_chunk, x_bpr = dim / 32;
+    const int64_t mx_qs = 0, mx_ds = B * 16384LL, mx_sm = B * 17408LL;
+    const int64_t sw_qs = B * 20480LL, sw_ds = B * 24576LL, sw_sm = B * 24832LL;
+    const int n_hist_tiles = (total_slots + 255) / 256;
+    const int64_t off_lrank = 32768LL * 4LL, off_tm16 = 65536LL * 4LL, off_tm32 = 69632LL * 4LL, off_spos = 71680LL * 4LL, off_tm128 = 104448LL * 4LL;
+    int64_t cx_qs = 0, cx_ds = 0, cx_sm = 0;
+    PmStatus st = encode_m5_quant_x(s, b, s->cur_x_buf, 0, n_tok, dim, 1, &cx_qs, &cx_ds, &cx_sm);
+    if (st != PM_OK) return st;
+
+    const Q4GpuWeight *w_rt256 = L->ffn_gate_inp_bf16.present ? &L->ffn_gate_inp_bf16 : &L->ffn_gate_inp;
+    st = encode_linear(s, b, w_rt256, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0);
+    if (st == PM_OK) st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
+    if (st == PM_OK) st = encode_linear(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    PmArg a_rt[10] = {
+        arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_f(scale),
+        arg_v32(s->router_logits, 0, (int64_t)n_tok * 256), arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+        arg_v32(s->f32_weights_buf, L->ffn_gate_inp_shexp.f32_off, dim),
+        arg_v32(s->route_ids, 0, total_slots), arg_v32(s->route_wts, 0, total_slots), arg_v32(s->shexp_scale, 0, n_tok)
+    };
+    st = pm_launch(b, s->kernels[K_MOE_ROUTE], n_tok, 256, 256, a_rt, 10);
+    if (st == PM_OK) {
+        PmArg a_sw[4] = { arg_i(sh_tot), arg_v32(s->shexp_gate, 0, sh_tot), arg_v32(s->shexp_up, 0, sh_tot), arg_v32(s->shexp_swiglu, 0, sh_tot) };
+        st = pm_launch(b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, a_sw, 4);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    PmArg a_hist[4] = { arg_i(total_slots), arg_v32(s->route_ids, 0, total_slots), arg_v32(s->moe_hist_buf, 0, n_hist_tiles * 256), arg_v32(s->moe_hist_buf, off_lrank, total_slots) };
+    st = pm_launch(b, s->kernels[K_MOE_HIST], n_hist_tiles, 256, 256, a_hist, 4);
+    if (st == PM_OK) st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    PmArg a_scan[11] = {
+        arg_i(n_hist_tiles), arg_i(n_ff_exp), arg_i(dim), arg_v32(s->moe_hist_buf, 0, n_hist_tiles * 256),
+        arg_v32(s->exp_cnt, 0, 256), arg_v32(s->exp_off, 0, 256), arg_v32(s->moe_hist_buf, off_tm16, 4096),
+        arg_v32(s->moe_hist_buf, off_tm32, 2048), arg_v32(s->mma_tiles, 0, 1024), arg_v32(s->moe_hist_buf, off_tm128, 1024), arg_v32(s->indirect_buf, 0, 30)
+    };
+    st = pm_launch(b, s->kernels[K_MOE_SCAN_4096], 1, 256, 256, a_scan, 11);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    PmArg a_pl[15] = {
+        arg_i(total_slots), arg_i(n_used), arg_i(dim),
+        arg_v32(s->route_ids, 0, total_slots), arg_v32(s->moe_hist_buf, 0, n_hist_tiles * 256), arg_v32(s->moe_hist_buf, off_lrank, total_slots),
+        arg_v8(s->x_bf16_scr, cx_qs, (int64_t)n_tok * dim), arg_v16(s->x_bf16_scr, cx_ds, (int64_t)n_tok * x_bpr), arg_v32(s->x_bf16_scr, cx_sm, (int64_t)n_tok * x_bpr),
+        arg_v32(s->gather_tok, 0, total_slots), arg_v32(s->scatter_slot, 0, total_slots), arg_v32(s->moe_hist_buf, off_spos, total_slots),
+        arg_v8(s->moe_x_grp, mx_qs, (int64_t)total_slots * dim), arg_v16(s->moe_x_grp, mx_ds, (int64_t)total_slots * x_bpr), arg_v32(s->moe_x_grp, mx_sm, (int64_t)total_slots * x_bpr)
+    };
+    st = pm_launch(b, s->kernels[K_M5_MOE_PLACE_Q8_1], total_slots, 128, 128, a_pl, 15);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    const int use_64 = (n_tok >= 384) ? 1 : 0;
+    const int split_gu64 = (use_64 && (n_ff_exp & 63) == 0) ? 1 : 0;
+    PmBuffer tmt_buf = use_64 ? s->mma_tiles : s->moe_hist_buf;
+    int64_t off_tmt = use_64 ? 0 : off_tm16, cnt_tmt = use_64 ? 1024 : 4096;
+    int64_t ind_gu = use_64 ? (split_gu64 ? 24 : 72) : 0, ind_dn = use_64 ? 84 : 12;
+    int max_tm = 256 + (use_64 ? ((total_slots + 63) / 64) : ((total_slots + 15) / 16));
+    int gu_rt_b = ((n_ff_exp + 63) / 64) * (split_gu64 ? 2 : 1);
+    const Q4GpuWeight *wgu = &L->ffn_gu_exps_m5, *wdn = &L->ffn_down_exps;
+    int64_t hid_elems = (int64_t)total_slots * n_ff_exp, m_blks = hid_elems / 32;
+    PmArg agu[13] = {
+        arg_i(n_ff_exp), arg_i(dim), arg_v32(tmt_buf, off_tmt, cnt_tmt), arg_v32(s->exp_cnt, 0, 256), arg_v32(s->exp_off, 0, 256),
+        arg_v8(wgu->buf, wgu->byte_off, wgu->nbytes), arg_v16(wgu->ds_buf, wgu->ds_byte_off, wgu->ds_nbytes / 2), arg_v16(wgu->mn_buf, wgu->mn_byte_off, wgu->mn_nbytes / 2),
+        arg_v8(s->moe_x_grp, mx_qs, (int64_t)total_slots * dim), arg_v16(s->moe_x_grp, mx_ds, (int64_t)total_slots * x_bpr), arg_v32(s->moe_x_grp, mx_sm, (int64_t)total_slots * x_bpr),
+        arg_v32(s->moe_gate_grp, 0, hid_elems), arg_v32(s->moe_swiglu_grp, 0, hid_elems)
+    };
+    st = pm_launch_indirect(b, s->kernels[use_64 ? K_M5_MOE_MM_I4B_GU_64 : K_M5_MOE_MM_I4B_GU_16], max_tm * gu_rt_b, s->indirect_buf, ind_gu, 128, agu, 13);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    if (b_gate && (st = encode_moe_lora_3d(s, b, b_gate, total_slots, 1, 0, s->cur_x_buf, (int64_t)n_tok * dim, s->moe_gate_grp, hid_elems)) != PM_OK) return st;
+    if (b_up   && (st = encode_moe_lora_3d(s, b, b_up,   total_slots, 1, 0, s->cur_x_buf, (int64_t)n_tok * dim, s->moe_swiglu_grp, hid_elems)) != PM_OK) return st;
+
+    PmArg amsw[9] = {
+        arg_i(m_blks), arg_i(wdn->type == QWEN4_INTERNAL_I4B ? 1 : 0), arg_i(b_down != NULL ? 1 : 0),
+        arg_v32(s->moe_gate_grp, 0, hid_elems), arg_v32(s->moe_swiglu_grp, 0, hid_elems),
+        b_down ? arg_v32(s->moe_swiglu_grp, 0, hid_elems) : arg_v32(s->dummy_buf, 0, 4),
+        arg_v8(s->moe_x_grp, sw_qs, hid_elems), arg_v16(s->moe_x_grp, sw_ds, m_blks), arg_v32(s->moe_x_grp, sw_sm, m_blks)
+    };
+    st = pm_launch(b, s->kernels[K_M5_MOE_SWIGLU_Q8_1], (m_blks + 7) / 8, 128, 128, amsw, 9);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    if (wdn->type == QWEN4_INTERNAL_I4B) {
+        PmArg adn[12] = {
+            arg_i(dim), arg_i(n_ff_exp), arg_v32(tmt_buf, off_tmt, cnt_tmt), arg_v32(s->exp_cnt, 0, 256), arg_v32(s->exp_off, 0, 256),
+            arg_v8(wdn->buf, wdn->byte_off, wdn->nbytes), arg_v16(wdn->ds_buf, wdn->ds_byte_off, wdn->ds_nbytes / 2), arg_v16(wdn->mn_buf, wdn->mn_byte_off, wdn->mn_nbytes / 2),
+            arg_v8(s->moe_x_grp, sw_qs, hid_elems), arg_v16(s->moe_x_grp, sw_ds, m_blks), arg_v32(s->moe_x_grp, sw_sm, m_blks),
+            arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
+        };
+        st = pm_launch_indirect(b, s->kernels[use_64 ? K_M5_MOE_MM_I4B_DN_64 : K_M5_MOE_MM_I4B_DN_16], max_tm * ((dim + 63) / 64), s->indirect_buf, ind_dn, 128, adn, 12);
+    } else {
+        PmArg adn[10] = {
+            arg_i(dim), arg_i(n_ff_exp), arg_v32(tmt_buf, off_tmt, cnt_tmt), arg_v32(s->exp_cnt, 0, 256), arg_v32(s->exp_off, 0, 256),
+            arg_v8(wdn->buf, wdn->byte_off, wdn->nbytes), arg_v16(wdn->ds_buf, wdn->ds_byte_off, wdn->ds_nbytes / 2),
+            arg_v8(s->moe_x_grp, sw_qs, hid_elems), arg_v16(s->moe_x_grp, sw_ds, m_blks),
+            arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
+        };
+        st = pm_launch_indirect(b, s->kernels[use_64 ? K_M5_MOE_MM_Q8S_DN_64 : K_M5_MOE_MM_Q8S_DN_16], max_tm * ((dim + 63) / 64), s->indirect_buf, ind_dn, 128, adn, 10);
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    if (b_down && (st = encode_moe_lora_3d(s, b, b_down, total_slots, 0, 0, s->moe_swiglu_grp, hid_elems, s->moe_slot_out, (int64_t)total_slots * dim)) != PM_OK) return st;
+    return encode_m5_moe_combine_tail(s, b, n_tok, dim, n_used, hc, s->moe_hist_buf, off_spos,
+                                      res_hc_buf, res_hc_off, opt_next_norm, norm_last_only,
+                                      copy_h_mode, opt_h_copy, opt_h_copy_off);
+}
+
 static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int il, int n_tok,
                                  PmBuffer res_hc_buf, int64_t res_hc_off,
                                  const Q4F32Vec *opt_next_norm, int norm_last_only,
@@ -3750,6 +4477,19 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
                             has_metal_lora_2d(s, &L->ffn_gate_inp_bf16);
     const int sh_gu_has_lora = has_metal_lora_2d(s, &L->ffn_gate_shexp) ||
                                has_metal_lora_2d(s, &L->ffn_up_shexp);
+    if (s->m5_mode && (dim & 31) == 0 && dim <= 2048 && (n_ff_exp & 31) == 0 && n_ff_exp <= 512 &&
+        n_used == 8 && total_slots <= 32768 && L->ffn_gu_exps_m5.present &&
+        L->ffn_gu_exps_m5.type == QWEN4_INTERNAL_I4B &&
+        (L->ffn_down_exps.type == QWEN4_INTERNAL_I4B || L->ffn_down_exps.type == QWEN4_INTERNAL_Q8S)) {
+        if (!has_moe_lora && !rt_has_lora && n_tok <= 8 && hp->n_expert == 256 && L->ffn_gate_inp_merged.present) {
+            return encode_m5_moe_nb(s, b, L, n_tok, dim, hc, n_used, n_ff_exp, n_ff_sh, scale, sh_gu_has_lora,
+                                    res_hc_buf, res_hc_off, opt_next_norm, norm_last_only, copy_h_mode, opt_h_copy, opt_h_copy_off);
+        }
+        if (hp->n_expert == 256) {
+            return encode_m5_moe_batch(s, b, L, n_tok, dim, hc, n_used, n_ff_exp, n_ff_sh, scale, b_gate, b_up, b_down,
+                                       res_hc_buf, res_hc_off, opt_next_norm, norm_last_only, copy_h_mode, opt_h_copy, opt_h_copy_off);
+        }
+    }
     const int moe_mv_lim = (m4_verify_mm_tok(s, n_tok) && n_tok >= s->use_m4_moe_mm_min) ? (s->use_m4_moe_mm_min - 1)
                          : (m4_batch_mm_on(s) ? 4 : 8);
     int moe_gu_q4s4 = (L->ffn_gate_exps.q4s4_buf != NULL && L->ffn_up_exps.q4s4_buf != NULL &&
@@ -3798,7 +4538,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int x_q8_16 = s->cur_x_q8_is_16 ? 1 : 0;
     const int64_t x_dm_cnt = x_q8_16 ? ((int64_t)n_tok * (dim / 16)) : ((int64_t)n_tok * (dim / 32));
 
-    if (!fuse_shexp_gu && pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) &&
+    if (!s->m5_mode && !fuse_shexp_gu && pm_is_m4() && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) &&
         (s->x_bf16_src_buf != s->cur_x_buf || s->cur_x_bf16_ntok != n_tok) &&
         (int64_t)n_tok * dim <= (int64_t)s->prefill_chunk * 16384) {
         int64_t xc = (int64_t)n_tok * dim;
@@ -4393,7 +5133,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
                 const int do_norm = (opt_next_norm && opt_next_norm->present) ? 1 : 0;
                 const int64_t hc_dim = (int64_t)dim * hc;
                 const int64_t xn_cnt = (int64_t)n_tok * hc_dim;
-                const int emit_bf16 = (pm_is_m4() && do_norm && !norm_last_only && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) &&
+                const int emit_bf16 = (!s->m5_mode && pm_is_m4() && do_norm && !norm_last_only && (n_tok > 8 || m4_verify_mm_tok(s, n_tok)) &&
                                        xn_cnt <= (int64_t)s->prefill_chunk * 16384) ? 1 : 0;
                 const int64_t copy_cnt = (copy_h_mode == 1) ? xn_cnt : hc_dim;
                 PmArg a_cgn[20] = {
@@ -4939,6 +5679,30 @@ static PmStatus encode_df_mm_q8s(Qwen4Session *s, PmBatch b, int rows, int cols,
                                  PmBuffer qs_buf, int64_t blk_off, PmBuffer ds_buf,
                                  PmBuffer x_bf16_buf, int64_t x_byte_off,
                                  PmBuffer out_buf, int64_t out_byte_off) {
+    if (s->m5_mode && (cols & 31) == 0 && (int64_t)n_tok * cols <= (int64_t)s->prefill_chunk * 16384LL) {
+        int64_t x_cnt = (int64_t)n_tok * cols, x_blks = x_cnt / 32, w_blks = (int64_t)rows * (cols / 32);
+        int64_t qs_o = 0, ds_o = 0, sm_o = 0;
+        m5_scr_q8_region(s, 2, &qs_o, &ds_o, &sm_o);
+        pm_barrier(b);
+        PmArg aq[4] = {
+            arg_i(x_blks), arg_v16(x_bf16_buf, x_byte_off, x_cnt),
+            arg_v8(s->x_bf16_scr, qs_o, x_cnt), arg_v16(s->x_bf16_scr, ds_o, x_blks)
+        };
+        PmStatus st = pm_launch(b, s->kernels[K_M5_QUANT_BF16_Q8_1], (x_blks + 7) / 8, 128, 128, aq, 4);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        int use_64  = (n_tok >= 16) ? 1 : 0;
+        int r_tiles = (rows + 63) / 64;
+        int t_tiles = use_64 ? ((n_tok + 63) / 64) : ((n_tok + 7) / 8);
+        int ki = use_64 ? K_M5_MM_Q8S_64 : K_M5_MM_Q8S_8;
+        PmArg am[8] = {
+            arg_i(rows), arg_i(cols), arg_i(n_tok),
+            arg_v8(qs_buf, blk_off * 32, w_blks * 32), arg_v16(ds_buf, blk_off * 2, w_blks),
+            arg_v8(s->x_bf16_scr, qs_o, x_cnt), arg_v16(s->x_bf16_scr, ds_o, x_blks),
+            arg_v32(out_buf, out_byte_off, (int64_t)n_tok * rows)
+        };
+        return pm_launch(b, s->kernels[ki], (int64_t)t_tiles * r_tiles, 128, 128, am, 8);
+    }
     const int r_tiles = (rows + 63) / 64;
     const int use_64  = (n_tok >= 32) ? 1 : 0;
     const int t_tiles = use_64 ? ((n_tok + 63) / 64) : ((n_tok + 15) / 16);
@@ -5236,6 +6000,204 @@ static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, float t
     }
     if (out_draft_sec) *out_draft_sec = gs;
     return 0;
+}
+
+static PmStatus encode_m5_mm_act_1(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w, PmBuffer y_buf, int64_t y_off) {
+    if (!w->present) return PM_ARGUMENT;
+    int r_tiles = (w->rows + 63) / 64;
+    if (w->cols == 2048 && w->type == QWEN4_INTERNAL_I4B) {
+        PmArg am[11] = {
+            arg_i(w->rows), arg_i(2048), arg_i(1), arg_i(w->m5_has_dmin),
+            arg_v8(w->buf, w->byte_off, w->nbytes), arg_v16(w->ds_buf, w->ds_byte_off, w->ds_nbytes / 2),
+            w->m5_has_dmin ? arg_v16(w->mn_buf, w->mn_byte_off, w->mn_nbytes / 2) : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+            arg_v8(s->m5_act_buf, 0, 2048), arg_v16(s->m5_act_buf, 24576, 64),
+            w->m5_has_dmin ? arg_v32(s->m5_act_buf, 28672, 64) : arg_v32(s->m5_ro_dummy_buf, 0, 4),
+            arg_v32(y_buf, y_off, w->rows)
+        };
+        return pm_launch(b, s->kernels[K_M5_MM_I4B_8], r_tiles, 128, 128, am, 11);
+    }
+    if (w->cols == 2048 && w->type == QWEN4_INTERNAL_Q8S) {
+        PmArg am[8] = {
+            arg_i(w->rows), arg_i(2048), arg_i(1),
+            arg_v8(w->buf, w->byte_off, w->nbytes), arg_v16(w->ds_buf, w->ds_byte_off, w->ds_nbytes / 2),
+            arg_v8(s->m5_act_buf, 0, 2048), arg_v16(s->m5_act_buf, 24576, 64),
+            arg_v32(y_buf, y_off, w->rows)
+        };
+        return pm_launch(b, s->kernels[K_M5_MM_Q8S_8], r_tiles, 128, 128, am, 8);
+    }
+    s->cur_x_q8_ntok = 0;
+    return encode_linear(s, b, w, s->cur_x_buf, 0, y_buf, y_off, 1, 0);
+}
+
+static PmStatus encode_m5_hc_first_1_launch(Qwen4Session *s, PmBatch b, int il, int df_dst_eff) {
+    const Q4LayerGpu *L = &s->layers[il];
+    const Q4M5Arena *ga = &s->m5_grps[s->m5_grp_hc_attn[il]];
+    int hc_q8s = (L->hc_attn_down_inject.type == QWEN4_INTERNAL_Q8S) ? 1 : 0;
+    int tap_sl = (df_dst_eff >= 0 && s->dflash_tap_slot[il] >= 0) ? s->dflash_tap_slot[il] : 7;
+    int cfg0 = s->m5_decode_tgs | (hc_q8s << 10) | (1 << 11) | ((tap_sl & 7) << 13) | ((df_dst_eff + 1) << 16);
+    PmArg ah[20] = {
+        arg_i(cfg0), arg_i(L->hc_attn_norm.f32_off >> 2),
+        arg_i(L->hc_attn_down_inject.m5_blk_off), arg_i(L->hc_attn_up.m5_blk_off), arg_f(s->gguf.hp.rms_eps),
+        arg_v8(ga->i4b_qs, 0, ga->i4b_blks > 0 ? ga->i4b_blks * 16 : 16),
+        arg_v16(ga->i4b_ds, 0, ga->i4b_blks > 0 ? ga->i4b_blks : 8),
+        arg_v16(ga->i4b_mn, 0, ga->i4b_mn_blks > 0 ? ga->i4b_mn_blks : 8),
+        arg_v8(ga->q8s_qs, 0, ga->q8s_blks > 0 ? ga->q8s_blks * 32 : 32),
+        arg_v16(ga->q8s_ds, 0, ga->q8s_blks > 0 ? ga->q8s_blks : 8),
+        arg_v32(s->f32_weights_buf, 0, s->f32_weights_bytes / 4),
+        arg_v32(s->res_hc_buf, 0, 8192), arg_v32(s->hc_inj_buf, 0, 4), arg_v32(s->cur_x_buf, 0, 2048),
+        (df_dst_eff >= 0) ? arg_v16(s->dflash_feat_buf, 0, (int64_t)(df_dst_eff + 1) * 10240LL) : arg_v16(s->dummy_buf, 0, 8),
+        arg_v8(s->m5_act_buf, 0, 24576), arg_v16(s->m5_act_buf, 24576, 768), arg_v32(s->m5_act_buf, 28672, 768),
+        arg_v32(s->m5_scr_f32_buf, 0, 65536), arg_v32(s->m5_scr_u32_buf, 0, 64)
+    };
+    PmStatus st = pm_launch(b, s->kernels[K_M5_HC_FIRST_1], s->m5_decode_tgs, 128, 128, ah, 20);
+    if (st == PM_OK) pm_barrier(b);
+    return st;
+}
+
+static PmStatus encode_m5_qsa_attn_1(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int pos_base) {
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    Q4QsaSlot *qs = &s->qsa[L->qsa_slot];
+    const int n_head = (int)hp->n_head, n_head_kv = (int)hp->n_head_kv;
+    const int s1 = (int)hp->rope_sections[1], s2 = (int)hp->rope_sections[2];
+    const float theta = hp->rope_freq_base, eps = hp->rms_eps, kq_scale = 1.0f / sqrtf((float)hp->key_length);
+    const int use_qk = L->attn_qk_merged.present ? 1 : 0, use_ikq = L->indexer_kq_merged.present ? 1 : 0;
+    const int qg_stride = use_qk ? (n_head * 512 + n_head_kv * 256) : (n_head * 512), ikq_stride = use_ikq ? 640 : 512;
+    PmStatus st;
+    if (use_qk) {
+        st = encode_m5_mm_act_1(s, b, &L->attn_qk_merged, s->qkv_gate_buf, 0);
+    } else {
+        st = encode_m5_mm_act_1(s, b, &L->attn_q, s->qkv_gate_buf, 0);
+        if (st == PM_OK) st = encode_m5_mm_act_1(s, b, &L->attn_k, s->attn_k_buf, 0);
+    }
+    if (st == PM_OK) st = encode_m5_mm_act_1(s, b, &L->attn_v, s->attn_v_buf, 0);
+    if (st == PM_OK) {
+        if (use_ikq) st = encode_m5_mm_act_1(s, b, &L->indexer_kq_merged, s->idx_q_raw, 0);
+        else {
+            st = encode_m5_mm_act_1(s, b, &L->indexer_k_proj, s->idx_k_raw, 0);
+            if (st == PM_OK) st = encode_m5_mm_act_1(s, b, &L->indexer_q_proj, s->idx_q_raw, 0);
+        }
+    }
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    int64_t kv_cap_u16 = (int64_t)s->kv_cap_ctx * n_head_kv * (int64_t)q4_kv_head_u16(s->kv_mode);
+    int64_t kp_cnt = (int64_t)s->kv_cap_blocks * 128;
+    PmArg ap[28] = {
+        arg_i(1), arg_i(pos_base), arg_i(n_head), arg_i(n_head_kv),
+        arg_i(qg_stride), arg_i(use_qk), arg_i(ikq_stride), arg_i(use_ikq), arg_i(s->kv_mode),
+        arg_i(s1), arg_i(s2), arg_f(theta), arg_f(eps),
+        arg_v32(s->qkv_gate_buf, 0, qg_stride),
+        arg_v32(use_qk ? s->dummy_buf : s->attn_k_buf, 0, use_qk ? 4 : (n_head_kv * 256)),
+        arg_v32(s->attn_v_buf, 0, n_head_kv * 256),
+        arg_v32(s->f32_weights_buf, L->attn_q_norm.f32_off, 256), arg_v32(s->f32_weights_buf, L->attn_k_norm.f32_off, 256),
+        arg_v32(use_ikq ? s->dummy_buf : s->idx_k_raw, 0, use_ikq ? 4 : 128), arg_v32(s->idx_q_raw, 0, ikq_stride),
+        arg_v32(s->f32_weights_buf, L->indexer_q_norm.f32_off, 128), arg_v32(s->mrope_buf, 0, 3),
+        arg_v32(s->attn_q_rot, 0, n_head * 256), arg_v16(qs->k_cache_bf16, 0, kv_cap_u16), arg_v16(qs->v_cache_bf16, 0, kv_cap_u16),
+        arg_v32(qs->k_raw_ring, 0, 4096 * 128), arg_v32(qs->pos_ring, 0, 4096 * 3), arg_v32(s->idx_q_rot, 0, 512)
+    };
+    st = (s->kv_mode <= 1) ? pm_launch(b, s->kernels[K_QSA_PREP_BF16], n_head + 2 * n_head_kv + 8, 32, 32, ap, 28)
+                           : pm_launch(b, s->kernels[K_QSA_PREP_FUSED], (n_head + 2 * n_head_kv + 11) / 4, 128, 128, ap, 28);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    int b_start = pos_base / 4, b_end = (pos_base + 1) / 4;
+    if (L->qsa_slot < s->n_qsa_trunk && s->qsa_repool_nb > 0) {
+        if (s->qsa_repool_b0 < b_start) b_start = s->qsa_repool_b0;
+        if (s->qsa_repool_b0 + s->qsa_repool_nb > b_end) b_end = s->qsa_repool_b0 + s->qsa_repool_nb;
+    }
+    int all_dense = (s->disable_qsa || b_end <= 512) ? 1 : 0;
+    if (b_end > b_start) {
+        PmArg apl[12] = {
+            arg_i(b_start), arg_i(b_end - b_start), arg_i(s1), arg_i(s2), arg_i(s->kpool_fp16), arg_f(theta), arg_f(eps),
+            arg_v32(qs->k_raw_ring, 0, 4096 * 128), arg_v32(qs->pos_ring, 0, 4096 * 3), arg_v32(s->f32_weights_buf, L->indexer_k_norm.f32_off, 128),
+            arg_v32(s->kpool_fp16 ? s->dummy_buf : qs->k_pool_f32, 0, s->kpool_fp16 ? 4 : kp_cnt),
+            arg_v16(s->kpool_fp16 ? qs->k_pool_f32 : s->dummy_buf, 0, s->kpool_fp16 ? kp_cnt : 4)
+        };
+        st = pm_launch(b, s->kernels[K_QSA_POOL], b_end - b_start, 128, 128, apl, 12);
+        if (st != PM_OK) return st;
+        if (!all_dense) pm_barrier(b);
+    }
+    if (!all_dense) {
+        int max_cb = (pos_base + 1) / 4;
+        if (!s->disable_qsa && max_cb > 512) {
+            int b_tiles = (max_cb + 31) / 32;
+            PmArg asc[9] = {
+                arg_i(1), arg_i(pos_base), arg_i(b_tiles), arg_i(s->kv_cap_blocks), arg_i(s->kpool_fp16),
+                arg_v32(s->idx_q_rot, 0, 512),
+                arg_v32(s->kpool_fp16 ? s->dummy_buf : qs->k_pool_f32, 0, s->kpool_fp16 ? 4 : kp_cnt),
+                arg_v16(s->kpool_fp16 ? qs->k_pool_f32 : s->dummy_buf, 0, s->kpool_fp16 ? kp_cnt : 4),
+                arg_v32(s->qsa_scores_buf, 0, s->kv_cap_blocks)
+            };
+            st = pm_launch(b, s->kernels[K_QSA_SCORE], b_tiles, 128, 128, asc, 9);
+            if (st != PM_OK) return st;
+            pm_barrier(b);
+        }
+        PmArg atk[8] = {
+            arg_i(1), arg_i(pos_base), arg_i(s->disable_qsa), arg_i(s->kv_cap_blocks), arg_i(QWEN4_SEL_STRIDE),
+            arg_v32(s->qsa_scores_buf, 0, s->kv_cap_blocks), arg_v32(s->qsa_sel_idx, 0, QWEN4_SEL_STRIDE), arg_v32(s->qsa_sel_cnt, 0, 1)
+        };
+        st = pm_launch(b, s->kernels[K_QSA_TOPK], 1, 256, 256, atk, 8);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+    }
+    int n_splits = ((pos_base + 1) <= 256) ? 1 : QWEN4_GQA_SPLITS;
+    PmArg agqa[19] = {
+        arg_i(1), arg_i(pos_base), arg_i(s->disable_qsa), arg_i(n_splits), arg_i(QWEN4_SEL_STRIDE),
+        arg_i(qg_stride), arg_i(0), arg_i(s->kv_mode), arg_f(kq_scale),
+        arg_v32(s->attn_q_rot, 0, 4096), arg_v32(s->qkv_gate_buf, 0, qg_stride),
+        arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2), arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
+        arg_v32(s->qsa_sel_idx, 0, QWEN4_SEL_STRIDE), arg_v32(s->qsa_sel_cnt, 0, 1), arg_v32(s->dummy_buf, 0, 4),
+        arg_v32(s->qsa_split_ml, 0, 16 * n_splits * 2), arg_v32(s->qsa_split_acc, 0, 16 * n_splits * 256),
+        arg_v32(s->attn_cur_buf, 0, 4096)
+    };
+    st = pm_launch(b, s->kernels[K_QSA_GQA], 2 * n_splits, 256, 256, agqa, 19);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    if (n_splits > 1) {
+        PmArg ared[11] = {
+            arg_i(1), arg_i(n_splits), arg_i(qg_stride), arg_i(s->kv_mode), arg_i(0),
+            arg_v32(s->qsa_split_ml, 0, 16 * n_splits * 2), arg_v32(s->qsa_split_acc, 0, 16 * n_splits * 256),
+            arg_v32(s->qkv_gate_buf, 0, qg_stride), arg_v32(s->attn_cur_buf, 0, 4096),
+            arg_v32(s->dummy_buf, 0, 4), arg_v32(s->dummy_buf, 0, 4)
+        };
+        st = pm_launch(b, s->kernels[K_QSA_RED], 16, 256, 256, ared, 11);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+    }
+    return PM_OK;
+}
+
+static PmStatus encode_m5_chain_1_launch(Qwen4Session *s, PmBatch b, int grp, int pre_post_il,
+                                         int gdn_start, int gdn_end, int fold_a, int df_dst_eff) {
+    const Q4M5Arena *ga = &s->m5_grps[grp];
+    const float scale = s->gguf.hp.has_expert_weights_scale ? s->gguf.hp.expert_weights_scale : 1.0f;
+    const int cfg0 = s->m5_decode_tgs | ((fold_a & 31) << 10) | ((df_dst_eff + 1) << 16);
+    const int cfg1 = ((pre_post_il + 1) & 255) | ((gdn_start & 255) << 8) | ((gdn_end & 255) << 16);
+    const int spec_on = (fold_a > 0 && s->gdn_rank1_log[0] != NULL && s->n_gdn > 0) ? 1 : 0;
+    PmArg ac[27] = {
+        arg_i(cfg0), arg_i(cfg1), arg_f(s->gguf.hp.rms_eps), arg_f(scale),
+        arg_v32(s->m5_meta_buf, 0, QWEN4_MAX_LAYERS * 32),
+        arg_v8(ga->i4b_qs, 0, ga->i4b_blks > 0 ? ga->i4b_blks * 16 : 16),
+        arg_v16(ga->i4b_ds, 0, ga->i4b_blks > 0 ? ga->i4b_blks : 8),
+        arg_v16(ga->i4b_mn, 0, ga->i4b_mn_blks > 0 ? ga->i4b_mn_blks : 8),
+        arg_v8(ga->q8s_qs, 0, ga->q8s_blks > 0 ? ga->q8s_blks * 32 : 32),
+        arg_v16(ga->q8s_ds, 0, ga->q8s_blks > 0 ? ga->q8s_blks : 8),
+        arg_v32(s->f32_weights_buf, 0, s->f32_weights_bytes / 4),
+        arg_v32(s->attn_cur_buf, 0, 4096),
+        s->n_gdn > 0 ? arg_v32(s->gdn_conv_buf, 0, (int64_t)s->n_gdn * 24576) : arg_v32(s->dummy_buf, 0, 4),
+        s->n_gdn > 0 ? arg_v32(s->gdn_conv_alt, 0, (int64_t)s->n_gdn * 24576) : arg_v32(s->dummy_buf, 0, 4),
+        (s->n_gdn > 0 && s->gdn_bf16)  ? arg_v32(s->gdn_ssm_buf, 0, (int64_t)s->n_gdn * 262144) : arg_v32(s->dummy_buf, 0, 4),
+        (s->n_gdn > 0 && !s->gdn_bf16) ? arg_v32(s->gdn_ssm_buf, 0, (int64_t)s->n_gdn * 524288) : arg_v32(s->dummy_buf, 0, 4),
+        spec_on ? arg_v32(s->gdn_rank1_log[s->gdn_rank1_parity], 0, (int64_t)s->n_gdn * 65792) : arg_v32(s->dummy_buf, 0, 4),
+        arg_v32(s->res_hc_buf, 0, 8192), arg_v32(s->hc_inj_buf, 0, 4), arg_v32(s->cur_x_buf, 0, 2048),
+        s->trunk_h_batch ? arg_v32(s->trunk_h_batch, 0, 8192) : arg_v32(s->dummy_buf, 0, 4),
+        (df_dst_eff >= 0) ? arg_v16(s->dflash_feat_buf, 0, (int64_t)(df_dst_eff + 1) * 10240LL) : arg_v16(s->dummy_buf, 0, 8),
+        arg_v8(s->m5_act_buf, 0, 24576), arg_v16(s->m5_act_buf, 24576, 768), arg_v32(s->m5_act_buf, 28672, 768),
+        arg_v32(s->m5_scr_f32_buf, 0, 65536), arg_v32(s->m5_scr_u32_buf, 0, 64)
+    };
+    PmStatus st = pm_launch(b, s->kernels[K_M5_POST_GDN_CHAIN_1], s->m5_decode_tgs, 128, 128, ac, 27);
+    if (st == PM_OK) pm_barrier(b);
+    return st;
 }
 
 /* ---- 40-Layer Trunk Chunk Execution (Single-ICB T=1 & Single-Pass T=1..8 Megagraph) ---- */
@@ -5569,7 +6531,7 @@ static int run_trunk_chunk(Qwen4Session *s,
                 arg_v32(s->res_hc_buf, 0, hc_dim)
             };
             rst = pm_launch(b_rec, s->kernels[K_EMBED_HC], 1, 256, 256, a_emb_r, 12);
-            if (rst == PM_OK && has_ple && (dim & 255) == 0) {
+            if (rst == PM_OK && !s->m5_mode && has_ple && (dim & 255) == 0) {
                 rst = encode_quantize_q8_1(s, b_rec, s->ple_emb_buf, 0, dim, s->ple_q8_qs, s->ple_q8_dm);
                 if (rst == PM_OK) s->ple_q8_ntok = 1;
             }
@@ -5689,7 +6651,7 @@ static int run_trunk_chunk(Qwen4Session *s,
             arg_v32(s->res_hc_buf, 0, (int64_t)n_tok * hc_dim)
         };
         st = pm_launch(b, s->kernels[K_EMBED_HC], n_tok, 256, 256, a_emb, 12);
-        if (st == PM_OK && has_ple && n_tok <= 8 && (dim & 255) == 0) {
+        if (st == PM_OK && !s->m5_mode && has_ple && n_tok <= 8 && (dim & 255) == 0) {
             st = encode_quantize_q8_1(s, b, s->ple_emb_buf, 0, (int64_t)n_tok * dim, s->ple_q8_qs, s->ple_q8_dm);
             if (st == PM_OK) s->ple_q8_ntok = n_tok;
         }
@@ -5698,6 +6660,46 @@ static int run_trunk_chunk(Qwen4Session *s,
 
     int head_xn_ready = 0;
     int copied_h_batch = 0;
+    int m5_output_hc_done = 0;
+    const int can_m5_fast_1 = (s->m5_mode && s->m5_chain_ready && !async_ple && n_tok == 1 && !save_verify_ring &&
+                               start_il == 0 && s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
+                               !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0);
+    if (st == PM_OK && can_m5_fast_1) {
+        const int n_layer = (int)hp->n_layer;
+        const int df_dst_eff = (s->dflash_ready && df_keep > 0) ? df_dst_row : -1;
+        const int fold_a = (s->gdn_rank1_log[0] != NULL) ? s->gdn_pend_fold_a : 0;
+        int il = 0;
+        while (il < n_layer && st == PM_OK) {
+            if (s->layers[il].is_ple) {
+                st = encode_ple_subblock(s, b, &s->layers[il], 1, 0, s->res_hc_buf);
+                if (st != PM_OK) break;
+            }
+            st = encode_m5_hc_first_1_launch(s, b, il, df_dst_eff);
+            if (st != PM_OK) break;
+            int pre_post_il = -1;
+            for (;;) {
+                if (!s->layers[il].is_recurrent) {
+                    st = encode_m5_qsa_attn_1(s, b, &s->layers[il], pos_base);
+                    if (st != PM_OK) break;
+                    pre_post_il = il++;
+                }
+                int g_cur = (pre_post_il >= 0) ? s->m5_grp_post[pre_post_il] : s->m5_grp_post[il];
+                int gdn_start = il;
+                while (il < n_layer && s->layers[il].is_recurrent &&
+                       (il == gdn_start || !s->layers[il].is_ple) && s->m5_grp_post[il] == g_cur) {
+                    il++;
+                }
+                st = encode_m5_chain_1_launch(s, b, g_cur, pre_post_il, gdn_start, il, fold_a, df_dst_eff);
+                if (st != PM_OK || il >= n_layer || s->layers[il].is_ple) break;
+                pre_post_il = -1;
+            }
+        }
+        if (st == PM_OK) {
+            copied_h_batch = (s->trunk_h_batch != NULL) ? 1 : 0;
+            m5_output_hc_done = 1;
+        }
+        goto m5_after_trunk_loop;
+    }
     for (int il = start_il; il < (int)hp->n_layer && st == PM_OK; il++) {
         const Q4LayerGpu *L = &s->layers[il];
         const int is_last_il = (il + 1 == (int)hp->n_layer);
@@ -5761,6 +6763,7 @@ static int run_trunk_chunk(Qwen4Session *s,
             copied_h_batch = (copy_mode != 0) ? 1 : 0;
         }
     }
+m5_after_trunk_loop:
 
     if (st == PM_OK && capture_h_batch && !copied_h_batch) {
         st = encode_copy_f32(s, b, s->res_hc_buf, 0, s->trunk_h_batch, 0, (int64_t)n_tok * hc_dim);
@@ -5780,11 +6783,15 @@ static int run_trunk_chunk(Qwen4Session *s,
         int lg_tok = (logits_mode == 1) ? 1 : n_tok;
         int64_t h_off = (logits_mode == 1) ? ((int64_t)(n_tok - 1) * hc_dim * 4) : 0;
         PmBuffer dst_lg = (logits_mode == 1) ? s->logits_buf : s->verify_logits;
-        st = encode_hc_mix(s, b, lg_tok, s->res_hc_buf, h_off,
-                           &s->w_output_hc_norm, NULL, &s->w_output_hc_down, NULL, &s->w_output_hc_up,
-                           0, 0, head_xn_ready, s->cur_x_buf, 0);
-        if (st == PM_OK) {
-            st = encode_linear(s, b, &s->w_output, s->cur_x_buf, 0, dst_lg, 0, lg_tok, 0);
+        if (m5_output_hc_done && lg_tok == 1) {
+            st = encode_m5_mm_act_1(s, b, &s->w_output, dst_lg, 0);
+        } else {
+            st = encode_hc_mix(s, b, lg_tok, s->res_hc_buf, h_off,
+                               &s->w_output_hc_norm, NULL, &s->w_output_hc_down, NULL, &s->w_output_hc_up,
+                               0, 0, head_xn_ready, s->cur_x_buf, 0);
+            if (st == PM_OK) {
+                st = encode_linear(s, b, &s->w_output, s->cur_x_buf, 0, dst_lg, 0, lg_tok, 0);
+            }
         }
         if (st == PM_OK && logits_mode == 1) {
             pm_barrier(b);
@@ -6074,6 +7081,526 @@ static void clear_tmp_buf_if_repacked(const Qwen4Session *s, Q4GpuWeight *w) {
     }
 }
 
+typedef struct {
+    Q4GpuWeight *dst;
+    Q4GpuWeight  src0;
+    Q4GpuWeight  src1;
+    int          grp;
+    int          kind0;
+    int          kind1;
+    int          n_exp;
+    int          rows0;
+    int          tot_rows;
+    int          cols;
+    int          has_mn;
+    int          was_q8_trunk;
+    int64_t      blk_off;
+    int64_t      mn_blk_off;
+    int64_t      n_blks;
+} M5RepackJob;
+
+static int m5_classify_weight(const Q4GpuWeight *w, int is_moe, int keep_q8, int q4_on, int q6_on,
+                              int q6_moe_on, int q4_out_q6k, int is_output, int hc_i4b, int is_hc) {
+    if (!w || !w->present || !w->buf || w->rows <= 0 || w->cols <= 0 || (w->cols & 31) != 0) return -1;
+    if (is_hc) {
+        if (w->type != QWEN4_GGML_BF16) return -1;
+        if (hc_i4b && (w->byte_off & 1) == 0) return 2;
+        if ((w->byte_off & 3) == 0 && (w->nbytes & 3) == 0) return 6;
+        return -1;
+    }
+    if (w->type == QWEN4_GGML_Q4_K && q4_on && (w->cols & 255) == 0 && (w->byte_off & 1) == 0) return 0;
+    if (w->type == QWEN4_GGML_Q8_0 && !is_moe && (w->byte_off & 1) == 0) {
+        return (keep_q8 || !q4_on) ? 4 : 1;
+    }
+    if (w->type == QWEN4_GGML_Q6_K && (w->cols & 255) == 0 && (w->byte_off & 1) == 0) {
+        if (is_output && q4_out_q6k) return 3;
+        if (is_moe ? q6_moe_on : q6_on) return 5;
+    }
+    return -1;
+}
+
+static void m5_push_single(M5RepackJob *jobs, int *n_jobs, int max_jobs, Q4M5Arena *grps,
+                           int grp, Q4GpuWeight *w, int kind, int n_exp, int force_mn, int was_q8_trunk) {
+    if (kind < 0 || *n_jobs >= max_jobs || grp < 0 || grp >= QWEN4_M5_MAX_GRPS) return;
+    int is_i4 = (kind <= 3);
+    int has_mn = is_i4 ? ((kind == 0 || force_mn) ? 1 : 0) : 0;
+    int64_t n_blks = (int64_t)n_exp * (int64_t)w->rows * (w->cols / 32);
+    M5RepackJob *jb = &jobs[(*n_jobs)++];
+    memset(jb, 0, sizeof(*jb));
+    jb->dst = w;
+    jb->src0 = *w;
+    jb->grp = grp;
+    jb->kind0 = kind;
+    jb->kind1 = -1;
+    jb->n_exp = n_exp;
+    jb->rows0 = w->rows;
+    jb->tot_rows = w->rows;
+    jb->cols = w->cols;
+    jb->has_mn = has_mn;
+    jb->was_q8_trunk = was_q8_trunk;
+    jb->n_blks = n_blks;
+    if (is_i4) {
+        jb->blk_off = grps[grp].i4b_blks;
+        grps[grp].i4b_blks += n_blks;
+        if (has_mn) {
+            jb->mn_blk_off = grps[grp].i4b_mn_blks;
+            grps[grp].i4b_mn_blks += n_blks;
+        }
+    } else {
+        jb->blk_off = grps[grp].q8s_blks;
+        grps[grp].q8s_blks += n_blks;
+    }
+}
+
+static void m5_push_pair_i4b(M5RepackJob *jobs, int *n_jobs, int max_jobs, Q4M5Arena *grps,
+                             int grp, Q4GpuWeight *dst_w, const Q4GpuWeight *w0, const Q4GpuWeight *w1,
+                             int kind0, int kind1, int n_exp) {
+    if (kind0 < 0 || kind0 > 3 || kind1 < 0 || kind1 > 3 || *n_jobs >= max_jobs) return;
+    int64_t n_blks = (int64_t)n_exp * (int64_t)(2 * w0->rows) * (w0->cols / 32);
+    M5RepackJob *jb = &jobs[(*n_jobs)++];
+    memset(jb, 0, sizeof(*jb));
+    jb->dst = dst_w;
+    jb->src0 = *w0;
+    jb->src1 = *w1;
+    jb->grp = grp;
+    jb->kind0 = kind0;
+    jb->kind1 = kind1;
+    jb->n_exp = n_exp;
+    jb->rows0 = w0->rows;
+    jb->tot_rows = 2 * w0->rows;
+    jb->cols = w0->cols;
+    jb->has_mn = 1;
+    jb->n_blks = n_blks;
+    jb->blk_off = grps[grp].i4b_blks;
+    jb->mn_blk_off = grps[grp].i4b_mn_blks;
+    grps[grp].i4b_blks += n_blks;
+    grps[grp].i4b_mn_blks += n_blks;
+}
+
+static PmStatus m5_launch_repack_src(Qwen4Session *s, PmBatch b, const Q4M5Arena *ga,
+                                     const M5RepackJob *jb, const Q4GpuWeight *src,
+                                     int kind, int dst_row_off) {
+    int64_t sub_blks = (int64_t)jb->n_exp * (int64_t)jb->rows0 * (jb->cols / 32);
+    int64_t tgs = (sub_blks + 127) / 128;
+    if (kind == 6) {
+        PmArg a6[4] = {
+            arg_i(sub_blks),
+            arg_v32(src->buf, src->byte_off, src->nbytes / 4),
+            arg_v32(ga->q8s_qs, jb->blk_off * 32, sub_blks * 8),
+            arg_v16(ga->q8s_ds, jb->blk_off * 2, sub_blks)
+        };
+        return pm_launch(b, s->kernels[K_QUANT_BF16_Q8S], sub_blks, 32, 128, a6, 4);
+    }
+    if (kind == 4 || kind == 5) {
+        PmArg a8[8] = {
+            arg_i(jb->n_exp), arg_i(jb->rows0), arg_i(dst_row_off), arg_i(jb->tot_rows), arg_i(jb->cols),
+            arg_v16(src->buf, src->byte_off, src->nbytes / 2),
+            arg_v8(ga->q8s_qs, jb->blk_off * 32, jb->n_blks * 32),
+            arg_v16(ga->q8s_ds, jb->blk_off * 2, jb->n_blks)
+        };
+        return pm_launch(b, s->kernels[kind == 4 ? K_M5_REPACK_Q8_Q8S : K_M5_REPACK_Q6K_Q8S], tgs, 128, 128, a8, 8);
+    }
+    if (kind == 1 || kind == 2) {
+        PmArg as[10] = {
+            arg_i(jb->n_exp), arg_i(jb->rows0), arg_i(dst_row_off), arg_i(jb->tot_rows), arg_i(jb->cols), arg_i(jb->has_mn),
+            arg_v16(src->buf, src->byte_off, src->nbytes / 2),
+            arg_v8(ga->i4b_qs, jb->blk_off * 16, jb->n_blks * 16),
+            arg_v16(ga->i4b_ds, jb->blk_off * 2, jb->n_blks),
+            jb->has_mn ? arg_v16(ga->i4b_mn, jb->mn_blk_off * 2, jb->n_blks) : arg_v16(s->m5_ro_dummy_buf, 0, 4)
+        };
+        return pm_launch(b, s->kernels[kind == 1 ? K_M5_REPACK_Q8_I4B_SYM : K_M5_REPACK_BF16_I4B_SYM], tgs, 128, 128, as, 10);
+    }
+    PmArg a4[9] = {
+        arg_i(jb->n_exp), arg_i(jb->rows0), arg_i(dst_row_off), arg_i(jb->tot_rows), arg_i(jb->cols),
+        arg_v16(src->buf, src->byte_off, src->nbytes / 2),
+        arg_v8(ga->i4b_qs, jb->blk_off * 16, jb->n_blks * 16),
+        arg_v16(ga->i4b_ds, jb->blk_off * 2, jb->n_blks),
+        jb->has_mn ? arg_v16(ga->i4b_mn, jb->mn_blk_off * 2, jb->n_blks) : arg_v16(s->m5_ro_dummy_buf, 0, 4)
+    };
+    return pm_launch(b, s->kernels[kind == 0 ? K_M5_REPACK_Q4K_I4B : K_M5_REPACK_Q6K_I4B], tgs, 128, 128, a4, 9);
+}
+
+static int init_m5_turbo_weights(Qwen4Session *s, uint64_t *io_turbo_bytes, int hc_q8_on,
+                                 int q8_on, int n_q8_trunk_layers, char *err, size_t err_bytes) {
+    const int n_all = (int)s->gguf.hp.n_layer_all;
+    const int n_layer = (int)s->gguf.hp.n_layer;
+    const int dim = (int)s->gguf.hp.n_embd;
+    const int n_exp = (int)s->gguf.hp.n_expert;
+    const char *q4_env = getenv("QWEN4_Q4S4");
+    const int q4_on = (!q4_env || atoi(q4_env) != 0);
+    const char *q6_env = getenv("QWEN4_Q6S4");
+    const int q6_on = (!q6_env || atoi(q6_env) != 0);
+    const char *q6m_env = getenv("QWEN4_Q6S4_MOE");
+    const int q6_moe_on = q6_on && (!q6m_env || atoi(q6m_env) != 0);
+    const int q4_out_q6k = (q4_on && !getenv("QWEN4_KEEP_OUTPUT_Q6"));
+    const int hc_i4b = (getenv("QWEN4_M5_HC_I4B") && atoi(getenv("QWEN4_M5_HC_I4B")) != 0) ? 1 : 0;
+
+    if (pm_alloc(64u, &s->m5_ro_dummy_buf) != PM_OK ||
+        pm_alloc(QWEN4_MAX_LAYERS * 32u * sizeof(uint32_t), &s->m5_meta_buf) != PM_OK ||
+        pm_alloc(65536u, &s->m5_act_buf) != PM_OK ||
+        pm_alloc(65536u * sizeof(float), &s->m5_scr_f32_buf) != PM_OK ||
+        pm_alloc(256u, &s->m5_scr_u32_buf) != PM_OK) {
+        set_err_str(err, err_bytes, "pm_alloc M5 control/scratch buffers failed");
+        return -1;
+    }
+    pm_mark_readonly(s->m5_ro_dummy_buf);
+    *io_turbo_bytes += 64u + QWEN4_MAX_LAYERS * 128u + 65536u + 262144u + 256u;
+
+    int cur_g = 0, cur_cnt = 0;
+    for (int il = 0; il < n_layer; il++) {
+        if (il > 0 && (!s->layers[il].is_recurrent || s->layers[il].is_ple || cur_cnt >= 4)) {
+            cur_g++;
+            cur_cnt = 0;
+        }
+        s->m5_grp_post[il] = cur_g;
+        cur_cnt++;
+    }
+    for (int il = 0; il < n_layer; il++) {
+        s->m5_grp_hc_attn[il] = (il == 0 || s->layers[il].is_ple) ? s->m5_grp_post[il] : s->m5_grp_post[il - 1];
+    }
+    s->m5_grp_output_hc = (n_layer > 0) ? s->m5_grp_post[n_layer - 1] : 0;
+    int g_stand = (n_layer > 0) ? (cur_g + 1) : 0;
+
+    M5RepackJob *jobs = (M5RepackJob *)calloc(1024u, sizeof(M5RepackJob));
+    if (!jobs) { set_err_str(err, err_bytes, "M5RepackJob alloc failed"); return -1; }
+    int nj = 0;
+    #define ADD1(grp_, wp_, moe_, keep_, is_out_, is_hc_, fmn_, trk_) do { \
+        int _kd = m5_classify_weight((wp_), (moe_), (keep_), q4_on, q6_on, q6_moe_on, q4_out_q6k, (is_out_), hc_i4b, (is_hc_)); \
+        int _wt = ((trk_) && (wp_)->type == QWEN4_GGML_Q8_0 && _kd >= 0) ? ((_kd <= 3) ? 1 : 2) : 0; \
+        m5_push_single(jobs, &nj, 1024, s->m5_grps, (grp_), (wp_), _kd, (moe_) ? n_exp : 1, (fmn_), _wt); \
+    } while (0)
+    #define BUMP_STAND() do { \
+        if (g_stand + 1 < QWEN4_M5_MAX_GRPS && \
+            (s->m5_grps[g_stand].i4b_blks * 16LL > (1400LL << 20) || s->m5_grps[g_stand].q8s_blks * 32LL > (1400LL << 20))) g_stand++; \
+    } while (0)
+
+    ADD1(g_stand, &s->w_output, 0, 1, 1, 0, 0, 0);
+    BUMP_STAND();
+    if (hc_q8_on) {
+        ADD1(s->m5_grp_output_hc, &s->w_output_hc_down, 0, 1, 0, 1, 0, 0);
+        ADD1(s->m5_grp_output_hc, &s->w_output_hc_up,   0, 1, 0, 1, 0, 0);
+    }
+    for (int il = 0; il < n_all; il++) {
+        Q4LayerGpu *L = &s->layers[il];
+        const int is_trunk = (il < n_layer);
+        const int keep_q8 = (!is_trunk) || q4_trunk_q8_keep_lossless(s, il, n_q8_trunk_layers);
+        const int gp = is_trunk ? s->m5_grp_post[il] : g_stand;
+        const int gh = is_trunk ? s->m5_grp_hc_attn[il] : g_stand;
+        if (hc_q8_on) {
+            ADD1(gh, &L->hc_attn_down_inject, 0, 1, 0, 1, 0, 0);
+            ADD1(gh, &L->hc_attn_down,        0, 1, 0, 1, 0, 0);
+            ADD1(gh, &L->hc_attn_up,          0, 1, 0, 1, 0, 0);
+            ADD1(gp, &L->hc_ffn_down_inject,  0, 1, 0, 1, 0, 0);
+            ADD1(gp, &L->hc_ffn_down,         0, 1, 0, 1, 0, 0);
+            ADD1(gp, &L->hc_ffn_up,           0, 1, 0, 1, 0, 0);
+            ADD1(g_stand, &L->nextn_hc_head_down, 0, 1, 0, 1, 0, 0);
+            ADD1(g_stand, &L->nextn_hc_head_up,   0, 1, 0, 1, 0, 0);
+            if (L->ffn_gate_inp_merged.present && L->ffn_gate_inp_merged.type == QWEN4_GGML_BF16 &&
+                (L->ffn_gate_inp_merged.byte_off & 3) == 0 && (L->ffn_gate_inp_merged.nbytes & 3) == 0)
+                m5_push_single(jobs, &nj, 1024, s->m5_grps, gp, &L->ffn_gate_inp_merged, 6, 1, 0, 0);
+            if (L->ssm_beta_alpha.present && L->ssm_beta_alpha.type == QWEN4_GGML_BF16 &&
+                (L->ssm_beta_alpha.byte_off & 3) == 0 && (L->ssm_beta_alpha.nbytes & 3) == 0)
+                m5_push_single(jobs, &nj, 1024, s->m5_grps, gp, &L->ssm_beta_alpha, 6, 1, 0, 0);
+            if (L->indexer_kq_merged.present && L->indexer_kq_merged.type == QWEN4_GGML_BF16 &&
+                (L->indexer_kq_merged.byte_off & 3) == 0 && (L->indexer_kq_merged.nbytes & 3) == 0)
+                m5_push_single(jobs, &nj, 1024, s->m5_grps, g_stand, &L->indexer_kq_merged, 6, 1, 0, 0);
+        }
+        if (q8_on || L->attn_qkv_gate.type != QWEN4_GGML_Q8_0) ADD1(gp, &L->attn_qkv_gate, 0, keep_q8, 0, 0, 0, is_trunk);
+        if (q8_on || L->attn_qkv.type != QWEN4_GGML_Q8_0)      ADD1(gp, &L->attn_qkv,      0, keep_q8, 0, 0, 0, is_trunk);
+        if (q8_on || L->attn_gate.type != QWEN4_GGML_Q8_0)     ADD1(gp, &L->attn_gate,     0, keep_q8, 0, 0, 0, is_trunk);
+        if (L->ssm_beta_alpha.present && L->ssm_beta_alpha.type == QWEN4_GGML_Q8_0 && q8_on)
+            ADD1(gp, &L->ssm_beta_alpha, 0, 1, 0, 0, 0, 0);
+        if (q8_on || L->ssm_out.type != QWEN4_GGML_Q8_0)       ADD1(gp, &L->ssm_out,       0, keep_q8, 0, 0, 0, is_trunk);
+        if (L->attn_qk_merged.present) {
+            if (q8_on || L->attn_qk_merged.type != QWEN4_GGML_Q8_0) ADD1(g_stand, &L->attn_qk_merged, 0, keep_q8, 0, 0, 0, is_trunk);
+        } else {
+            if (q8_on || L->attn_q.type != QWEN4_GGML_Q8_0) ADD1(g_stand, &L->attn_q, 0, keep_q8, 0, 0, 0, is_trunk);
+            if (q8_on || L->attn_k.type != QWEN4_GGML_Q8_0) ADD1(g_stand, &L->attn_k, 0, keep_q8, 0, 0, 0, is_trunk);
+        }
+        if (q8_on || L->attn_v.type != QWEN4_GGML_Q8_0)      ADD1(g_stand, &L->attn_v,      0, keep_q8, 0, 0, 0, is_trunk);
+        if (q8_on || L->attn_output.type != QWEN4_GGML_Q8_0) ADD1(gp,      &L->attn_output, 0, keep_q8, 0, 0, 0, is_trunk);
+        if (q8_on || L->ple_key.type != QWEN4_GGML_Q8_0)     ADD1(g_stand, &L->ple_key,     0, 1,       0, 0, 0, 0);
+        if (q8_on || L->ple_value.type != QWEN4_GGML_Q8_0)   ADD1(g_stand, &L->ple_value,   0, 1,       0, 0, 0, 0);
+        if (q8_on || L->nextn_eh_proj.type != QWEN4_GGML_Q8_0) ADD1(g_stand, &L->nextn_eh_proj, 0, 1,   0, 0, 0, 0);
+
+        int k_sg = m5_classify_weight(&L->ffn_gate_shexp, 0, 1, q4_on, q6_on, q6_moe_on, 0, 0, 0, 0);
+        int k_su = m5_classify_weight(&L->ffn_up_shexp,   0, 1, q4_on, q6_on, q6_moe_on, 0, 0, 0, 0);
+        if (k_sg >= 0 && k_sg <= 3 && k_su == k_sg && L->ffn_gate_shexp.rows == L->ffn_up_shexp.rows && L->ffn_gate_shexp.cols == L->ffn_up_shexp.cols) {
+            L->ffn_gu_shexp_m5.rows = 2 * L->ffn_gate_shexp.rows;
+            L->ffn_gu_shexp_m5.cols = L->ffn_gate_shexp.cols;
+            L->ffn_gu_shexp_m5.present = 1;
+            m5_push_pair_i4b(jobs, &nj, 1024, s->m5_grps, gp, &L->ffn_gu_shexp_m5, &L->ffn_gate_shexp, &L->ffn_up_shexp, k_sg, k_su, 1);
+        } else {
+            if (q8_on || L->ffn_gate_shexp.type != QWEN4_GGML_Q8_0) ADD1(gp, &L->ffn_gate_shexp, 0, 1, 0, 0, 1, 0);
+            if (q8_on || L->ffn_up_shexp.type != QWEN4_GGML_Q8_0)   ADD1(gp, &L->ffn_up_shexp,   0, 1, 0, 0, 1, 0);
+        }
+        if (q8_on || L->ffn_down_shexp.type != QWEN4_GGML_Q8_0) ADD1(gp, &L->ffn_down_shexp, 0, 1, 0, 0, 1, 0);
+
+        int k_eg = m5_classify_weight(&L->ffn_gate_exps, 1, 1, q4_on, q6_on, q6_moe_on, 0, 0, 0, 0);
+        int k_eu = m5_classify_weight(&L->ffn_up_exps,   1, 1, q4_on, q6_on, q6_moe_on, 0, 0, 0, 0);
+        if (n_exp > 0 && k_eg >= 0 && k_eg <= 3 && k_eu == k_eg && L->ffn_gate_exps.rows == L->ffn_up_exps.rows && L->ffn_gate_exps.cols == L->ffn_up_exps.cols) {
+            L->ffn_gu_exps_m5.rows = 2 * L->ffn_gate_exps.rows;
+            L->ffn_gu_exps_m5.cols = L->ffn_gate_exps.cols;
+            L->ffn_gu_exps_m5.present = 1;
+            m5_push_pair_i4b(jobs, &nj, 1024, s->m5_grps, gp, &L->ffn_gu_exps_m5, &L->ffn_gate_exps, &L->ffn_up_exps, k_eg, k_eu, n_exp);
+        }
+        ADD1(gp, &L->ffn_down_exps, 1, 1, 0, 0, 1, 0);
+        BUMP_STAND();
+    }
+    #undef ADD1
+    #undef BUMP_STAND
+    s->n_m5_grps = g_stand + 1;
+
+    for (int g = 0; g < s->n_m5_grps; g++) {
+        Q4M5Arena *ga = &s->m5_grps[g];
+        if (ga->i4b_blks > 0) {
+            size_t qb = (size_t)ga->i4b_blks * 16u, db = (size_t)ga->i4b_blks * 2u;
+            if (pm_alloc_unset(qb, &ga->i4b_qs) != PM_OK || pm_alloc_unset(db, &ga->i4b_ds) != PM_OK) {
+                free(jobs); set_err_str(err, err_bytes, "pm_alloc M5 i4b arena %d failed", g); return -1;
+            }
+            *io_turbo_bytes += qb + db;
+        }
+        if (ga->i4b_mn_blks > 0) {
+            size_t mb = (size_t)ga->i4b_mn_blks * 2u;
+            if (pm_alloc_unset(mb, &ga->i4b_mn) != PM_OK) {
+                free(jobs); set_err_str(err, err_bytes, "pm_alloc M5 i4b_mn arena %d failed", g); return -1;
+            }
+            *io_turbo_bytes += mb;
+        }
+        if (ga->q8s_blks > 0) {
+            size_t qb = (size_t)ga->q8s_blks * 32u, db = (size_t)ga->q8s_blks * 2u;
+            if (pm_alloc_unset(qb, &ga->q8s_qs) != PM_OK || pm_alloc_unset(db, &ga->q8s_ds) != PM_OK) {
+                free(jobs); set_err_str(err, err_bytes, "pm_alloc M5 q8s arena %d failed", g); return -1;
+            }
+            *io_turbo_bytes += qb + db;
+        }
+    }
+
+    pm_commit_residency();
+    double gs = 0.0;
+    if (s->mtp_dvocab_ready) {
+        PmBatch dvb = NULL;
+        if (pm_begin(&dvb) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "pm_begin M5 dvocab failed"); return -1; }
+        PmStatus dst = PM_OK;
+        int bpr = dim / 32;
+        for (int r0 = 0; r0 < QWEN4_DVOCAB_SIZE && dst == PM_OK; r0 += 16384) {
+            int nr = (r0 + 16384 <= QWEN4_DVOCAB_SIZE) ? 16384 : (QWEN4_DVOCAB_SIZE - r0);
+            int64_t items = (int64_t)nr * bpr;
+            if (s->w_output.type == QWEN4_GGML_Q6_K) {
+                PmArg args[6] = {
+                    arg_i(nr), arg_i(dim), arg_v32(s->dvocab_ids_buf, (int64_t)r0 * 4, nr),
+                    arg_v16(s->w_output.buf, s->w_output.byte_off, s->w_output.nbytes / 2),
+                    arg_v32(s->mtp_dvocab_qs_buf, (int64_t)r0 * bpr * 32, items * 8),
+                    arg_v16(s->mtp_dvocab_ds_buf, (int64_t)r0 * bpr * 2, items)
+                };
+                dst = pm_launch(dvb, s->kernels[K_QUANT_Q6K_ROWS_Q8S], items, 32, 128, args, 6);
+            } else {
+                PmArg args[8] = {
+                    arg_i(nr), arg_i(dim), arg_i(s->w_output.type), arg_v32(s->dvocab_ids_buf, (int64_t)r0 * 4, nr),
+                    arg_v16(s->w_output.buf, s->w_output.byte_off, s->w_output.nbytes / 2),
+                    arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
+                    arg_v32(s->mtp_dvocab_qs_buf, (int64_t)r0 * bpr * 32, items * 8),
+                    arg_v16(s->mtp_dvocab_ds_buf, (int64_t)r0 * bpr * 2, items)
+                };
+                dst = pm_launch(dvb, s->kernels[K_QUANT_ANY_ROWS_Q8S], items, 32, 128, args, 8);
+            }
+        }
+        if (dst != PM_OK || pm_wait(dvb, &gs) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "M5 dvocab repack failed: %s", pm_log()); return -1; }
+        pm_mark_readonly(s->mtp_dvocab_qs_buf);
+        pm_mark_readonly(s->mtp_dvocab_ds_buf);
+        int64_t dv_blks = (int64_t)QWEN4_DVOCAB_SIZE * (dim / 32);
+        s->w_mtp_dvocab.buf = s->mtp_dvocab_qs_buf; s->w_mtp_dvocab.byte_off = 0; s->w_mtp_dvocab.nbytes = dv_blks * 32;
+        s->w_mtp_dvocab.ds_buf = s->mtp_dvocab_ds_buf; s->w_mtp_dvocab.ds_byte_off = 0; s->w_mtp_dvocab.ds_nbytes = dv_blks * 2;
+        s->w_mtp_dvocab.type = QWEN4_INTERNAL_Q8S; s->w_mtp_dvocab.rows = QWEN4_DVOCAB_SIZE; s->w_mtp_dvocab.cols = dim; s->w_mtp_dvocab.present = 1;
+    }
+
+    for (int j0 = 0; j0 < nj; j0 += 32) {
+        PmBatch rb = NULL;
+        if (pm_begin(&rb) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "pm_begin M5 repack failed"); return -1; }
+        PmStatus rst = PM_OK;
+        int j_end = (j0 + 32 <= nj) ? (j0 + 32) : nj;
+        for (int ji = j0; ji < j_end && rst == PM_OK; ji++) {
+            const M5RepackJob *jb = &jobs[ji];
+            const Q4M5Arena *ga = &s->m5_grps[jb->grp];
+            rst = m5_launch_repack_src(s, rb, ga, jb, &jb->src0, jb->kind0, 0);
+            if (rst == PM_OK && jb->kind1 >= 0) {
+                rst = m5_launch_repack_src(s, rb, ga, jb, &jb->src1, jb->kind1, jb->rows0);
+            }
+        }
+        if (rst != PM_OK || pm_wait(rb, &gs) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "M5 GPU weight repack failed: %s", pm_log()); return -1; }
+    }
+
+    for (int ji = 0; ji < nj; ji++) {
+        const M5RepackJob *jb = &jobs[ji];
+        const Q4M5Arena *ga = &s->m5_grps[jb->grp];
+        Q4GpuWeight *w = jb->dst;
+        w->m5_grp = jb->grp;
+        w->m5_blk_off = jb->blk_off;
+        w->m5_mn_blk_off = jb->mn_blk_off;
+        w->m5_has_dmin = jb->has_mn;
+        w->m5_was_q8_trunk = jb->was_q8_trunk;
+        if (jb->kind0 <= 3) {
+            w->buf = ga->i4b_qs; w->byte_off = jb->blk_off * 16; w->nbytes = jb->n_blks * 16;
+            w->ds_buf = ga->i4b_ds; w->ds_byte_off = jb->blk_off * 2; w->ds_nbytes = jb->n_blks * 2;
+            w->mn_buf = jb->has_mn ? ga->i4b_mn : NULL;
+            w->mn_byte_off = jb->has_mn ? (jb->mn_blk_off * 2) : 0;
+            w->mn_nbytes = jb->has_mn ? (jb->n_blks * 2) : 0;
+            w->type = QWEN4_INTERNAL_I4B;
+        } else {
+            w->buf = ga->q8s_qs; w->byte_off = jb->blk_off * 32; w->nbytes = jb->n_blks * 32;
+            w->ds_buf = ga->q8s_ds; w->ds_byte_off = jb->blk_off * 2; w->ds_nbytes = jb->n_blks * 2;
+            w->mn_buf = NULL; w->mn_byte_off = 0; w->mn_nbytes = 0;
+            w->type = QWEN4_INTERNAL_Q8S;
+        }
+    }
+    free(jobs);
+
+    int qk_all_m5 = (s->qsa_qk_buf != NULL), ikq_all_m5 = (s->qsa_ikq_buf != NULL), rt_all_m5 = (s->router_bf16_buf != NULL);
+    for (int il = 0; il < n_all; il++) {
+        Q4LayerGpu *L = &s->layers[il];
+        if (L->ffn_gu_exps_m5.present) {
+            L->ffn_gate_exps.buf = NULL;
+            L->ffn_up_exps.buf = NULL;
+        }
+        if (L->ffn_gu_shexp_m5.present && L->ffn_gu_shexp_m5.type == QWEN4_INTERNAL_I4B) {
+            int r0 = L->ffn_gate_shexp.rows, bpr = L->ffn_gu_shexp_m5.cols / 32;
+            int64_t hb = (int64_t)r0 * bpr;
+            L->ffn_gate_shexp = L->ffn_gu_shexp_m5;
+            L->ffn_gate_shexp.rows = r0; L->ffn_gate_shexp.nbytes = hb * 16; L->ffn_gate_shexp.ds_nbytes = hb * 2; L->ffn_gate_shexp.mn_nbytes = hb * 2;
+            L->ffn_up_shexp = L->ffn_gate_shexp;
+            L->ffn_up_shexp.byte_off += hb * 16; L->ffn_up_shexp.ds_byte_off += hb * 2; L->ffn_up_shexp.mn_byte_off += hb * 2;
+            L->ffn_up_shexp.m5_blk_off += hb; L->ffn_up_shexp.m5_mn_blk_off += hb;
+        }
+        if (L->attn_qk_merged.present) {
+            if (L->attn_qk_merged.type == QWEN4_INTERNAL_I4B || L->attn_qk_merged.type == QWEN4_INTERNAL_Q8S) {
+                int qs_bpb = (L->attn_qk_merged.type == QWEN4_INTERNAL_I4B) ? 16 : 32;
+                int64_t qb = 8192LL * (dim / 32), kb = 512LL * (dim / 32);
+                L->attn_q = L->attn_qk_merged; L->attn_q.rows = 8192;
+                L->attn_q.nbytes = qb * qs_bpb; L->attn_q.ds_nbytes = qb * 2;
+                if (L->attn_q.mn_buf) L->attn_q.mn_nbytes = qb * 2;
+                L->attn_k = L->attn_qk_merged; L->attn_k.rows = 512;
+                L->attn_k.byte_off += qb * qs_bpb; L->attn_k.nbytes = kb * qs_bpb;
+                L->attn_k.ds_byte_off += qb * 2; L->attn_k.ds_nbytes = kb * 2;
+                L->attn_k.m5_blk_off += qb;
+                if (L->attn_k.mn_buf) { L->attn_k.mn_byte_off += qb * 2; L->attn_k.mn_nbytes = kb * 2; L->attn_k.m5_mn_blk_off += qb; }
+            } else { qk_all_m5 = 0; }
+        }
+        if (L->indexer_kq_merged.present) {
+            if (L->indexer_kq_merged.type == QWEN4_INTERNAL_Q8S) {
+                int64_t kb = 128LL * (dim / 32), qb = 512LL * (dim / 32);
+                L->indexer_k_proj = L->indexer_kq_merged; L->indexer_k_proj.rows = 128;
+                L->indexer_k_proj.nbytes = kb * 32; L->indexer_k_proj.ds_nbytes = kb * 2;
+                L->indexer_q_proj = L->indexer_kq_merged; L->indexer_q_proj.rows = 512;
+                L->indexer_q_proj.byte_off += kb * 32; L->indexer_q_proj.nbytes = qb * 32;
+                L->indexer_q_proj.ds_byte_off += kb * 2; L->indexer_q_proj.ds_nbytes = qb * 2;
+                L->indexer_q_proj.m5_blk_off += kb;
+            } else { ikq_all_m5 = 0; }
+        }
+        if (L->ffn_gate_inp_merged.present) {
+            if (L->ffn_gate_inp_merged.type == QWEN4_INTERNAL_Q8S) {
+                int64_t rb = 256LL * (dim / 32);
+                L->ffn_gate_inp = L->ffn_gate_inp_merged; L->ffn_gate_inp.rows = 256;
+                L->ffn_gate_inp.nbytes = rb * 32; L->ffn_gate_inp.ds_nbytes = rb * 2;
+                L->ffn_gate_inp_bf16 = L->ffn_gate_inp;
+            } else { rt_all_m5 = 0; }
+        }
+    }
+    if (qk_all_m5 && s->qsa_qk_buf)     { pm_free(s->qsa_qk_buf);     s->qsa_qk_buf = NULL; }
+    if (ikq_all_m5 && s->qsa_ikq_buf)   { pm_free(s->qsa_ikq_buf);    s->qsa_ikq_buf = NULL; }
+    if (rt_all_m5 && s->router_bf16_buf){ pm_free(s->router_bf16_buf); s->router_bf16_buf = NULL; }
+
+    for (int g = 0; g < s->n_m5_grps; g++) {
+        Q4M5Arena *ga = &s->m5_grps[g];
+        if (ga->i4b_qs) pm_mark_readonly(ga->i4b_qs); else ga->i4b_qs = s->m5_ro_dummy_buf;
+        if (ga->i4b_ds) pm_mark_readonly(ga->i4b_ds); else ga->i4b_ds = s->m5_ro_dummy_buf;
+        if (ga->i4b_mn) pm_mark_readonly(ga->i4b_mn); else ga->i4b_mn = s->m5_ro_dummy_buf;
+        if (ga->q8s_qs) pm_mark_readonly(ga->q8s_qs); else ga->q8s_qs = s->m5_ro_dummy_buf;
+        if (ga->q8s_ds) pm_mark_readonly(ga->q8s_ds); else ga->q8s_ds = s->m5_ro_dummy_buf;
+    }
+
+    int chain_ok = (n_layer > 0 && dim == 2048 && s->gguf.hp.hc_count == 4 && s->gguf.hp.hc_lowrank == 256 &&
+                    n_exp == 256 && s->gguf.hp.n_ff_exp == 512 && s->gguf.hp.n_ff_shexp == 512 &&
+                    s->gguf.hp.n_expert_used == 8 && s->w_output_hc_norm.present &&
+                    s->w_output_hc_down.present && s->w_output_hc_up.present &&
+                    (s->w_output_hc_down.type == QWEN4_INTERNAL_Q8S || s->w_output_hc_down.type == QWEN4_INTERNAL_I4B) &&
+                    s->w_output_hc_up.type == s->w_output_hc_down.type);
+    uint32_t *meta = (uint32_t *)pm_contents(s->m5_meta_buf);
+    memset(meta, 0, QWEN4_MAX_LAYERS * 32u * sizeof(uint32_t));
+    for (int il = 0; chain_ok && il < n_layer; il++) {
+        const Q4LayerGpu *L = &s->layers[il];
+        const Q4GpuWeight *sub_w = L->is_recurrent ? &L->ssm_out : &L->attn_output;
+        const int is_last = (il + 1 == n_layer);
+        const int do_next = is_last ? 1 : (!s->layers[il + 1].is_ple ? 1 : 0);
+        const Q4GpuWeight *nx_dn = is_last ? &s->w_output_hc_down : &s->layers[il + 1].hc_attn_down_inject;
+        const Q4GpuWeight *nx_up = is_last ? &s->w_output_hc_up   : &s->layers[il + 1].hc_attn_up;
+        const Q4F32Vec    *nx_nm = is_last ? &s->w_output_hc_norm : &s->layers[il + 1].hc_attn_norm;
+        if (!L->hc_attn_norm.present || !L->hc_attn_down_inject.present || !L->hc_attn_up.present ||
+            (L->hc_attn_down_inject.type != QWEN4_INTERNAL_Q8S && L->hc_attn_down_inject.type != QWEN4_INTERNAL_I4B) ||
+            L->hc_attn_up.type != L->hc_attn_down_inject.type ||
+            !L->hc_ffn_norm.present || !L->hc_ffn_down_inject.present || !L->hc_ffn_up.present ||
+            (L->hc_ffn_down_inject.type != QWEN4_INTERNAL_Q8S && L->hc_ffn_down_inject.type != QWEN4_INTERNAL_I4B) ||
+            L->hc_ffn_up.type != L->hc_ffn_down_inject.type || !sub_w->present ||
+            (sub_w->type != QWEN4_INTERNAL_I4B && sub_w->type != QWEN4_INTERNAL_Q8S) ||
+            !L->ffn_gate_inp_merged.present || L->ffn_gate_inp_merged.type != QWEN4_INTERNAL_Q8S ||
+            !L->ffn_gu_shexp_m5.present || L->ffn_gu_shexp_m5.type != QWEN4_INTERNAL_I4B ||
+            (L->ffn_down_shexp.type != QWEN4_INTERNAL_I4B && L->ffn_down_shexp.type != QWEN4_INTERNAL_Q8S) ||
+            !L->ffn_gu_exps_m5.present || L->ffn_gu_exps_m5.type != QWEN4_INTERNAL_I4B ||
+            (L->ffn_down_exps.type != QWEN4_INTERNAL_I4B && L->ffn_down_exps.type != QWEN4_INTERNAL_Q8S) ||
+            (L->is_recurrent && (!L->attn_qkv_gate.present || L->attn_qkv_gate.rows != 12288 ||
+             (L->attn_qkv_gate.type != QWEN4_INTERNAL_I4B && L->attn_qkv_gate.type != QWEN4_INTERNAL_Q8S) ||
+             !L->ssm_beta_alpha.present || L->ssm_beta_alpha.type != QWEN4_INTERNAL_Q8S)) ||
+            (do_next && (!nx_nm->present || !nx_dn->present || !nx_up->present || nx_up->type != nx_dn->type))) {
+            chain_ok = 0; break;
+        }
+        uint32_t fl = (uint32_t)(L->is_recurrent ? 1u : 0u) |
+                      ((L->attn_qkv_gate.type == QWEN4_INTERNAL_Q8S ? 1u : 0u) << 1) |
+                      ((sub_w->type == QWEN4_INTERNAL_Q8S ? 1u : 0u) << 2) |
+                      ((L->ffn_down_exps.type == QWEN4_INTERNAL_Q8S ? 1u : 0u) << 3) |
+                      ((L->ffn_down_shexp.type == QWEN4_INTERNAL_Q8S ? 1u : 0u) << 4) |
+                      ((L->hc_ffn_down_inject.type == QWEN4_INTERNAL_Q8S ? 1u : 0u) << 5) |
+                      ((uint32_t)do_next << 6) | ((uint32_t)do_next << 7) |
+                      ((is_last ? 1u : 0u) << 8) |
+                      (((uint32_t)s->gdn_bf16 & 3u) << 10) |
+                      (((!is_last && do_next) ? 1u : 0u) << 12) |
+                      (((nx_dn->type == QWEN4_INTERNAL_Q8S) ? 1u : 0u) << 13);
+        uint32_t *m = meta + il * 32;
+        m[0] = fl;
+        m[1] = (uint32_t)(L->gdn_slot >= 0 ? L->gdn_slot : 0);
+        m[2] = (!is_last && s->dflash_tap_slot[il + 1] >= 0) ? (uint32_t)s->dflash_tap_slot[il + 1] : 99u;
+        m[3] = (uint32_t)L->attn_qkv_gate.m5_blk_off;
+        m[4] = L->attn_qkv_gate.m5_has_dmin ? (uint32_t)L->attn_qkv_gate.m5_mn_blk_off : 0xffffffffu;
+        m[5] = (uint32_t)L->ssm_beta_alpha.m5_blk_off;
+        m[6] = (uint32_t)(L->ssm_conv1d.f32_off >> 2);
+        m[7] = (uint32_t)(L->ssm_a.f32_off >> 2);
+        m[8] = (uint32_t)(L->ssm_dt.f32_off >> 2);
+        m[9] = (uint32_t)(L->ssm_norm.f32_off >> 2);
+        m[10] = (uint32_t)sub_w->m5_blk_off;
+        m[11] = sub_w->m5_has_dmin ? (uint32_t)sub_w->m5_mn_blk_off : 0xffffffffu;
+        m[12] = (uint32_t)(L->hc_ffn_norm.f32_off >> 2);
+        m[13] = (uint32_t)L->hc_ffn_down_inject.m5_blk_off;
+        m[14] = (uint32_t)L->hc_ffn_up.m5_blk_off;
+        m[15] = (uint32_t)L->ffn_gate_inp_merged.m5_blk_off;
+        m[16] = (uint32_t)L->ffn_gu_shexp_m5.m5_blk_off;
+        m[17] = (uint32_t)L->ffn_gu_shexp_m5.m5_mn_blk_off;
+        m[18] = (uint32_t)L->ffn_down_shexp.m5_blk_off;
+        m[19] = (uint32_t)L->ffn_down_shexp.m5_mn_blk_off;
+        m[20] = (uint32_t)L->ffn_gu_exps_m5.m5_blk_off;
+        m[21] = (uint32_t)L->ffn_gu_exps_m5.m5_mn_blk_off;
+        m[22] = (uint32_t)L->ffn_down_exps.m5_blk_off;
+        m[23] = (uint32_t)L->ffn_down_exps.m5_mn_blk_off;
+        m[24] = (uint32_t)(nx_nm->f32_off >> 2);
+        m[25] = (uint32_t)nx_dn->m5_blk_off;
+        m[26] = (uint32_t)nx_up->m5_blk_off;
+    }
+    pm_mark_readonly(s->m5_meta_buf);
+    const char *tgs_env = getenv("QWEN4_M5_TGS");
+    int def_tgs = (s->dev_info.working_set_bytes >= (36ULL << 30)) ? 80 : 8;
+    s->m5_decode_tgs = (tgs_env && atoi(tgs_env) > 0) ? atoi(tgs_env) : def_tgs;
+    if (s->m5_decode_tgs > 256) s->m5_decode_tgs = 256;
+    s->m5_chain_ready = (chain_ok && !getenv("QWEN4_NO_M5_CHAIN")) ? 1 : 0;
+    return 0;
+}
+
 static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *err, size_t err_bytes) {
     uint64_t turbo_bytes = 0;
     const int n_all = (int)s->gguf.hp.n_layer_all;
@@ -6243,9 +7770,10 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
     /* 2. GPU BF16 -> Q8S Hyper-Connection Quantization (`QWEN4_HC_Q8=0` opts out to exact BF16) */
     const char *hc_env = getenv("QWEN4_HC_Q8");
     int hc_q8_on = (!hc_env || atoi(hc_env) != 0);
+    s->m5_mode = (can_repack_s4 && s->dev_info.apple_family >= 10 && !getenv("QWEN4_NO_M5")) ? 1 : 0;
     Q4GpuWeight *hc_list[768];
     int n_hc = 0, n_hc_only = 0;
-    if (hc_q8_on) {
+    if (hc_q8_on && !s->m5_mode) {
         push_hc_weight_if_bf16(&s->w_output_hc_down, hc_list, &n_hc, 768);
         push_hc_weight_if_bf16(&s->w_output_hc_up, hc_list, &n_hc, 768);
         for (int il = 0; il < n_all; il++) {
@@ -6372,6 +7900,19 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
             (L->attn_output.present && L->attn_output.type == QWEN4_GGML_Q8_0)) {
             n_q8_trunk_layers++;
         }
+    }
+
+    if (s->m5_mode) {
+        if (init_m5_turbo_weights(s, &turbo_bytes, hc_q8_on, q8_on, n_q8_trunk_layers, err, err_bytes) != 0) {
+            return -1;
+        }
+        if (!s->qsa_qk_buf && turbo_bytes >= qk_tot_b) turbo_bytes -= qk_tot_b;
+        if (!s->qsa_ikq_buf && turbo_bytes >= ikq_tot_b) turbo_bytes -= ikq_tot_b;
+        if (!s->router_bf16_buf && n_rt > 0) {
+            size_t rtb = (size_t)n_rt * (((257u * 2048u * sizeof(uint16_t)) + 15u) & ~(size_t)15u);
+            if (turbo_bytes >= rtb) turbo_bytes -= rtb;
+        }
+        goto m5_evict_tmp;
     }
 
     if (q8_on) {
@@ -6951,6 +8492,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
         if (turbo_bytes >= qk_tot_b) turbo_bytes -= qk_tot_b;
     }
 
+m5_evict_tmp:
     /* Evict temporary raw GGUF Metal wraps (`w_output`, `hc_*`, `Q4_K`/`Q6_K` trunk/shexp/MoE/NextN)
        and release non-shared mmap pages back to macOS (`vram_mib` stays ~20.2-20.6 GiB!) */
     clear_tmp_buf_if_repacked(s, &s->w_output);
@@ -7005,7 +8547,13 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
         for (int wi = 0; wi < 6; wi++) {
             const Q4GpuWeight *w = ws[wi];
             if (!w || !w->present) continue;
-            if (w->q4s4_buf != NULL) {
+            if (w->type == QWEN4_INTERNAL_I4B) {
+                s->trunk_q4s4_cnt++;
+                s->trunk_active_bytes += w->nbytes + w->ds_nbytes + w->mn_nbytes;
+            } else if (w->m5_was_q8_trunk == 2 && w->type == QWEN4_INTERNAL_Q8S) {
+                s->trunk_q8s4_cnt++;
+                s->trunk_active_bytes += w->nbytes + w->ds_nbytes;
+            } else if (w->q4s4_buf != NULL) {
                 s->trunk_q4s4_cnt++;
                 s->trunk_active_bytes += w->q4s4_nbytes;
             } else if (w->q8s4_buf != NULL) {
@@ -7486,6 +9034,13 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         return -1;
     }
 
+    {
+        const char *gdn_bf16_e = getenv("QWEN4_GDN_BF16");
+        const char *gdn_f32_e  = getenv("QWEN4_GDN_F32");
+        if (gdn_bf16_e)      s->gdn_bf16 = (atoi(gdn_bf16_e) != 0) ? 1 : 0;
+        else if (gdn_f32_e)  s->gdn_bf16 = (atoi(gdn_f32_e) != 0) ? 0 : 1;
+        else                 s->gdn_bf16 = (s->dev_info.working_set_bytes >= (24ULL << 30)) ? 1 : 0;
+    }
     emit_startup_status("Preparing GPU weights…", "Packing Q8S Hyper-Connections & 40.9K draft head");
     uint64_t turbo_gpu_bytes = 0, df_w_bytes = 0, df_rec_bytes = 0, df_scr_bytes = 0;
     if (init_turbo_weights(s, &turbo_gpu_bytes, err, err_bytes) != 0 ||
@@ -7555,11 +9110,13 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     {
         size_t r1_bytes = (size_t)(s->n_gdn > 0 ? s->n_gdn : 1) * 8u * 32u * 257u * sizeof(float);
         size_t c_ring_b = (gdn_conv_bytes > 0 ? gdn_conv_bytes : 64u) * QWEN4_MTP_RING_SLOTS;
+        size_t p_ring_b = (s->gguf.hp.n_ple > 0) ? (ple_conv_bytes * QWEN4_MTP_RING_SLOTS) : 64u;
+        size_t th_rows  = s->mtp_ready ? ((size_t)s->prefill_chunk > 16u ? (size_t)s->prefill_chunk : 16u) : 1u;
         if (pm_alloc_unset(r1_bytes, &s->gdn_rank1_log[0]) != PM_OK ||
             pm_alloc_unset(r1_bytes, &s->gdn_rank1_log[1]) != PM_OK ||
             pm_alloc_unset(c_ring_b, &s->gdn_conv_ring) != PM_OK ||
-            pm_alloc_unset(ple_conv_bytes * QWEN4_MTP_RING_SLOTS, &s->ple_conv_ring) != PM_OK ||
-            pm_alloc_unset((size_t)s->prefill_chunk * 8192u * sizeof(float), &s->trunk_h_batch) != PM_OK ||
+            pm_alloc_unset(p_ring_b, &s->ple_conv_ring) != PM_OK ||
+            pm_alloc_unset(th_rows * 8192u * sizeof(float), &s->trunk_h_batch) != PM_OK ||
             (s->mtp_ready && (pm_alloc(8192u * sizeof(float), &s->mtp_h_nextn) != PM_OK ||
                               pm_alloc_unset((size_t)QWEN4_MTP_PEND_CAP * 8192u * sizeof(float), &s->mtp_pend_h_buf) != PM_OK))) {
             set_err_str(err, err_bytes, "speculation verify ring allocation failed");
@@ -7567,8 +9124,8 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
             return -1;
         }
         rec_total_bytes += 2ULL * r1_bytes + (uint64_t)c_ring_b +
-                           (uint64_t)ple_conv_bytes * QWEN4_MTP_RING_SLOTS +
-                           (uint64_t)s->prefill_chunk * 8192u * 4u;
+                           (uint64_t)p_ring_b +
+                           (uint64_t)th_rows * 8192u * 4u;
         if (s->mtp_ready) {
             rec_total_bytes += 8192u * 4u + (uint64_t)QWEN4_MTP_PEND_CAP * 8192u * 4u;
         }
@@ -7618,9 +9175,9 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     ALLOC_SCR(s->cur_x_buf, B * 2048u * 4u);
     ALLOC_SCR(s->block_out_buf, B * 2048u * 4u);
 
-    ALLOC_SCR(s->ple_emb_buf, B * 2048u * 4u);
+    ALLOC_SCR(s->ple_emb_buf, s->gguf.hp.n_ple > 0 ? (B * 2048u * 4u) : 64u);
     ALLOC_SCR(s->ple_k_raw_buf, 64u);
-    ALLOC_SCR(s->ple_val_buf, B * 2048u * 4u);
+    ALLOC_SCR(s->ple_val_buf, s->gguf.hp.n_ple > 0 ? (B * 2048u * 4u) : 64u);
     ALLOC_SCR(s->ple_gated_buf, 64u);
     ALLOC_SCR(s->ple_norm_buf, 64u);
 
@@ -7639,22 +9196,23 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->attn_q_rot  = s->gdn_qk_l2;
     s->attn_cur_buf = s->gdn_gated;
 
-    ALLOC_SCR(s->attn_k_buf, B * 512u * 4u);
-    ALLOC_SCR(s->attn_v_buf, B * 512u * 4u);
-    ALLOC_SCR(s->idx_k_raw, B * 128u * 4u);
-    ALLOC_SCR(s->idx_q_raw, B * 640u * 4u);
-    ALLOC_SCR(s->idx_q_rot, B * 512u * 4u);
+    const int has_qsa_scr = (s->n_qsa_all > 0) ? 1 : 0;
+    ALLOC_SCR(s->attn_k_buf, has_qsa_scr ? (B * 512u * 4u) : 64u);
+    ALLOC_SCR(s->attn_v_buf, has_qsa_scr ? (B * 512u * 4u) : 64u);
+    ALLOC_SCR(s->idx_k_raw,  has_qsa_scr ? (B * 128u * 4u) : 64u);
+    ALLOC_SCR(s->idx_q_raw,  has_qsa_scr ? (B * 640u * 4u) : 64u);
+    ALLOC_SCR(s->idx_q_rot,  has_qsa_scr ? (B * 512u * 4u) : 64u);
     ALLOC_SCR(s->tree_masks_buf, 16u * 4u);
     ALLOC_SCR(s->parent_slots_buf, 16u * 4u);
     ALLOC_SCR(s->draft_state_buf, 8u * 4u);
     ALLOC_SCR(s->draft_out_buf, 32u * 4u);
     ALLOC_SCR(s->draft_ind_tmpl_buf, 32u * 4u);
     ALLOC_SCR(s->draft_ind_buf, 32u * 4u * 4u);
-    ALLOC_SCR(s->qsa_scores_buf, (size_t)QWEN4_SCORE_BATCH * (size_t)s->kv_cap_blocks * 4u);
-    ALLOC_SCR(s->qsa_sel_idx, B * QWEN4_SEL_STRIDE * 4u);
-    ALLOC_SCR(s->qsa_sel_cnt, B * 4u);
-    ALLOC_SCR(s->qsa_split_ml, 16u * 16u * QWEN4_GQA_SPLITS * 2u * 4u);
-    ALLOC_SCR(s->qsa_split_acc, 16u * 16u * QWEN4_GQA_SPLITS * 256u * 4u);
+    ALLOC_SCR(s->qsa_scores_buf, has_qsa_scr ? ((size_t)QWEN4_SCORE_BATCH * (size_t)s->kv_cap_blocks * 4u) : 64u);
+    ALLOC_SCR(s->qsa_sel_idx, has_qsa_scr ? (B * QWEN4_SEL_STRIDE * 4u) : 64u);
+    ALLOC_SCR(s->qsa_sel_cnt, has_qsa_scr ? (B * 4u) : 64u);
+    ALLOC_SCR(s->qsa_split_ml,  has_qsa_scr ? (16u * 16u * QWEN4_GQA_SPLITS * 2u * 4u)   : 64u);
+    ALLOC_SCR(s->qsa_split_acc, has_qsa_scr ? (16u * 16u * QWEN4_GQA_SPLITS * 256u * 4u) : 64u);
 
     ALLOC_SCR(s->router_logits, B * 257u * 4u);
     ALLOC_SCR(s->route_ids, B * 8u * 4u);
@@ -7679,25 +9237,27 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     ALLOC_SCR(s->shexp_out, B * 2048u * 4u);
 
     ALLOC_SCR(s->x_bf16_scr, B * 16384u * 2u);
-    ALLOC_SCR(s->cur_x_qs,   8u * 64u * 8u * 4u);
-    ALLOC_SCR(s->cur_x_dm,   8u * 128u * 4u);
-    ALLOC_SCR(s->gdn_q8_qs,  8u * 128u * 8u * 4u);
-    ALLOC_SCR(s->gdn_q8_dm,  8u * 128u * 4u);
-    ALLOC_SCR(s->attn_q8_qs, 8u * 128u * 8u * 4u);
-    ALLOC_SCR(s->attn_q8_dm, 8u * 128u * 4u);
-    ALLOC_SCR(s->shexp_q8_qs, 8u * 64u * 8u * 4u);
-    ALLOC_SCR(s->shexp_q8_dm, 8u * 64u * 4u);
-    ALLOC_SCR(s->moe_q8_qs,  64u * 64u * 8u * 4u);
-    ALLOC_SCR(s->moe_q8_dm,  64u * 64u * 4u);
-    ALLOC_SCR(s->ple_q8_qs,  8u * 64u * 8u * 4u);
-    ALLOC_SCR(s->ple_q8_dm,  8u * 64u * 4u);
-    ALLOC_SCR(s->hc_u_buf,   8u * 8192u * 4u);
-    ALLOC_SCR(s->hc_u_qs,    8u * 256u * 8u * 4u);
-    ALLOC_SCR(s->hc_u_dm,    8u * 512u * 4u);
-    ALLOC_SCR(s->hc_ss_part, 8u * 512u * 4u);
-    ALLOC_SCR(s->hc_inv_rms, 8u * 4u * 4u);
-    ALLOC_SCR(s->tmp_q8_qs,  8u * 512u * 8u * 4u);
-    ALLOC_SCR(s->tmp_q8_dm,  8u * 512u * 4u);
+    if (!s->m5_mode) {
+        ALLOC_SCR(s->cur_x_qs,   8u * 64u * 8u * 4u);
+        ALLOC_SCR(s->cur_x_dm,   8u * 128u * 4u);
+        ALLOC_SCR(s->gdn_q8_qs,  8u * 128u * 8u * 4u);
+        ALLOC_SCR(s->gdn_q8_dm,  8u * 128u * 4u);
+        ALLOC_SCR(s->attn_q8_qs, 8u * 128u * 8u * 4u);
+        ALLOC_SCR(s->attn_q8_dm, 8u * 128u * 4u);
+        ALLOC_SCR(s->shexp_q8_qs, 8u * 64u * 8u * 4u);
+        ALLOC_SCR(s->shexp_q8_dm, 8u * 64u * 4u);
+        ALLOC_SCR(s->moe_q8_qs,  64u * 64u * 8u * 4u);
+        ALLOC_SCR(s->moe_q8_dm,  64u * 64u * 4u);
+        ALLOC_SCR(s->ple_q8_qs,  8u * 64u * 8u * 4u);
+        ALLOC_SCR(s->ple_q8_dm,  8u * 64u * 4u);
+        ALLOC_SCR(s->hc_u_buf,   8u * 8192u * 4u);
+        ALLOC_SCR(s->hc_u_qs,    8u * 256u * 8u * 4u);
+        ALLOC_SCR(s->hc_u_dm,    8u * 512u * 4u);
+        ALLOC_SCR(s->hc_ss_part, 8u * 512u * 4u);
+        ALLOC_SCR(s->hc_inv_rms, 8u * 4u * 4u);
+        ALLOC_SCR(s->tmp_q8_qs,  8u * 512u * 8u * 4u);
+        ALLOC_SCR(s->tmp_q8_dm,  8u * 512u * 4u);
+    }
     ALLOC_SCR(s->mtp_eh_cat, 64u);
     ALLOC_SCR(s->logits_buf, V * 4u);
     ALLOC_SCR(s->verify_logits, QWEN4_MTP_RING_SLOTS * V * 4u);
@@ -7884,6 +9444,21 @@ void qwen4_session_close(Qwen4Session *s) {
         FREE_BUF(s->q8s4_arenas[i]);
     }
     FREE_BUF(s->dvocab_q8s4_buf);
+    #define FREE_M5_BUF(b) do { if ((b) && (b) != s->m5_ro_dummy_buf) { pm_free(b); } (b) = NULL; } while (0)
+    for (int i = 0; i < s->n_m5_grps; i++) {
+        FREE_M5_BUF(s->m5_grps[i].i4b_qs);
+        FREE_M5_BUF(s->m5_grps[i].i4b_ds);
+        FREE_M5_BUF(s->m5_grps[i].i4b_mn);
+        FREE_M5_BUF(s->m5_grps[i].q8s_qs);
+        FREE_M5_BUF(s->m5_grps[i].q8s_ds);
+    }
+    #undef FREE_M5_BUF
+    s->n_m5_grps = 0;
+    FREE_BUF(s->m5_ro_dummy_buf);
+    FREE_BUF(s->m5_meta_buf);
+    FREE_BUF(s->m5_act_buf);
+    FREE_BUF(s->m5_scr_f32_buf);
+    FREE_BUF(s->m5_scr_u32_buf);
     FREE_BUF(s->moe_dedup_buf);
     FREE_BUF(s->tree_masks_buf);
     FREE_BUF(s->parent_slots_buf);
@@ -7930,6 +9505,7 @@ void qwen4_session_close(Qwen4Session *s) {
     for (int i = 0; i < s->n_wraps; i++) FREE_BUF(s->wraps[i].buf);
     for (int i = 0; i < s->n_tmp_wraps; i++) FREE_BUF(s->tmp_wraps[i].buf);
     #undef FREE_BUF
+    pm_commit_residency();
 
     for (int i = 0; i < K_COUNT; i++) if (s->kernels[i]) pm_kernel_free(s->kernels[i]);
     if (s->module) pm_unload(s->module);

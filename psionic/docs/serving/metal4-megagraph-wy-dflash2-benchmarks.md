@@ -161,3 +161,42 @@ Inspecting the actual tensor types inside `Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf`
    - Empirical ablation (`QWEN4_Q8_TRUNK_Q4=2`: all `90` trunk matrices `Q4S4`) confirmed `Q4S4` warp-dot (`q4k_proj16_q4s4_q8`) is ALU-limited vs `Q8S4` (`q4k_proj16_q8s4_q8`), making `T = 8` verify `+13 ms` slower (`54.28 ms` vs `41.26 ms`) and `T = 1` flat (`80.52 tok/s`).
 3. **Agent Q Coding Loop (`96.97 – 117.06 tok/s`, `100%` greedy parity vs `350 tok/s` target):**
    - At `T = 8` verify (`~41.3 ms` bit-exact `Q8_1`, `~35.9 ms` opt-in `BF16` Metal 4 `matmul2d`), `350 tok/s` at `tau = 5.2 – 6.2` requires `T = 8` verify `<= 14.8 – 17.7 ms` across `~5.4 GB` of active weights (`~48` unique routed experts/layer × `40` layers = `~3.8 GB` MoE + `~1.6 GB` trunk/HC/LM head -> `~310–365 GB/s` sustained plus `~1.8 ms` DFlash2 draft). Reaching `350+ tok/s` requires either a smaller active-expert count / draft-tree expert cap (which changes target distribution unless exact rejection-verified) or next-generation Metal 4 `int4` native hardware tensor-op instructions eliminating `Q4S4` dequant ALU.
+
+
+---
+
+## 6. M5 Neural Accelerator (`int8 × int4b_format` / `int8 × int8` / SRAM `am_matmul_f16_tile`) & Co-Resident `T = 1` Mega-Kernel Pass (`2026-12-14`)
+
+### 6.1 Implemented Architecture (`coax` `17b4e71`, `kernels-m5-tensorops.coax`, `kernels-m5-decode.coax`, `qwen4-metal.c`)
+
+1. **Unified Zero-Duplicate M5 Weight Layout (`alloc = 25.58 GiB <= 26 GiB`, `RSS = 1.57 GiB`):**
+   - Repacks `Q4_K` experts + `58` outer unedited trunk/HC matrices into contiguous `GK = 32` `int4b_format` (`s->m5_i4b_qs_buf/ds_buf/mn_buf`) and keeps the `32` surgical `--protect-edited L11..L24` matrices + `dvocab` + `DFlash2` in `GK = 32` `int8_t` `Q8S` (`trunk_bytes = 898.25 MiB`), sharing one physical weight copy across `pp4096` (`TM = 64`), `T = 8` verify (`TM = 8`), and `T = 1` decode (`TM = 8` stride-`0` broadcast).
+   - `coax` `35793d0` + `17b4e71` upgraded `coax_am_sub_i8_{i4,i8}` with 1-way `SUB_M = 64` `GK = 32` (`52.3 TOPS`), static `extents<GK, SUB_M>` + `extents<GK, 64>` with stride-`0` `nt == 1` broadcast (`680.8 GB/s` `i8×i4`, `859.3 GB/s` `i8×i8`, `378.9 GB/s` cold `M = 1`), `dextents` edge tiles (`nr < 64`), and Threadgroup SRAM slice support in `am_matmul_{f16,bf16}_tile`.
+2. **Threadgroup SRAM `am_matmul_f16_tile` QSA & `WY-64` GDN Prefill (`0` `am_grid_barrier` L1 Flushes):**
+   - `q4k_qsa_dense_m5` & `q4k_qsa_sparse8_mask_m5` keep `q_tg`, `s_tg`, `p_tg`, and `o_tg` (`28 KiB`) 100% in Threadgroup SRAM (`8 MiB` total device scratch vs `160 MiB`, synthetic `<= 503.22 MiB <= 512 MiB`).
+   - `q4k_gdn_wy_prep64_m5` + `q4k_gdn_wy_scan64_m5` keep `s_bf16_tg`, `s_f16_tg`, `u_f16_tg`, and `tmp_tg` (`28.25 KiB`) in SRAM across `128` independent TGs, cutting `30`-layer `WY-64` `scan64` from `231.1 ms` down to **`77.28 ms`** (`3.0x` faster).
+   - Eliminated `vals:[32]f32` stack spills across all `Q8_1` quantizers/norms, split `gate`/`up` across `2 × r_tiles` TGs in `q4k_moe_mm_i4b_gu_64` and `q4k_moe_gu_i4b_nb`, cached `sh_bv:[2048]f32` in `q4k_moe_hc_comb_grp_q8_1` for `n_tok > 64`, and fused `emit_q8 == 2` into `q4k_gdn_step_fused`, `q4k_qsa_gqa_reduce`, and `q4k_hc_lo_prep_q8_1` (`121 -> 2` standalone quantize launches in `T = 8`).
+3. **Co-Resident `T = 1` Super-Block Mega-Kernels (`q4k_m5_hc_first_1` + `q4k_m5_post_and_gdn_chain_1`, `92 <= 165` Dispatches):**
+   - Fuses `(Attention Output + HC-FFN + 256-Expert Router Top-8 + Shared/Routed MoE + HC Combine + Next-Layer HC-Attn + consecutive GDN blocks)` into `12` co-resident super-block launches (`def_tgs = 80`), collapsing `PM_PASS_PROF=1` `T = 1` dispatches from **`563 -> 92` (`-83.7%`)** with **`128/128` (`100%`)** exact greedy parity and **`200/200` (`100%`)** Agent Q `AST + DFlash2 B = 8` parity.
+
+### 6.2 Measured 35B Apple M5 Max Results (`Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf`, `Battery Power` 100% + `AC Power` `PM_PASS_PROF=1`)
+
+- **Coax & Sanitizers:** `coax test psionic/lib/qwen4/kernels.coax` -> **`45/45 passed`**; `MTL_DEBUG_LAYER=1 qwen4_metal_rc09_test` -> **`0` Metal validation errors** (`490.75 / 413.80 / 303.44 / 376.09 MiB <= 512 MiB`, `leak = 0 B`); `ASan/UBSan` -> **`0` errors** (`503.22 MiB <= 512 MiB`, `leak = 0 B`).
+
+| Live 35B Metric (`Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf`) | Box-1 Baseline (`§5`) | M5 TensorOps Measured (`§6`, Battery 100% / AC Prof) | RC-09 Target (`#1256`/`#1257`/`#1252`) | Status |
+|---|---:|---:|---:|---|
+| **`PM_PASS_PROF=1` `T = 1` Dispatch Count** | `563` passes | **`92` passes** (`12` `post_and_gdn_chain_1` + `10` QSA + `1` LM head) | `<= 165` passes | **MET (`-83.7%`)** |
+| **Cold `pp4096` (`prefill_chunk = 4096`)** | `2,419.64 tok/s` (AC) / `1,628.05` (Batt) | **`2,797.03 – 2,830.12 tok/s`** (`1,447.3 – 1,464.4 ms`, Batt) | `>= 5,000 tok/s` (`<= 819 ms`) | **OPEN (`+74%` vs Batt, `+17%` vs AC)** |
+| **Warm `pp4096` (`prefill_chunk = 4096`)** | `2,536.72 tok/s` (AC) / `1,693.94` (Batt) | **`2,855.19 – 2,872.14 tok/s`** (Batt) / **`2,919.36 tok/s`** (`1,403.0 ms` AC GPU) | `>= 5,000 tok/s` (`<= 819 ms`) | **OPEN (`exact = 1`)** |
+| **Default-On `T = 8` Whole-40-Layer Verify (`0` env flags)** | `41.26 ms` (AC) / `48.99 ms` (Batt) | **`30.552 ms/verify`** (`sum_pass = 29.794 ms`, `exact_parity = 1`, Batt) | `<= 15.0 ms` | **OPEN (`1.60x` faster vs Batt)** |
+| **DFlash2 `B = 8` 5-Layer Draft (`PM_PASS_PROF=1`)** | `~2.6 ms` | **`1.810 ms` `sum_pass`** (`2.482 ms` cmd GPU, `109` passes) | — | **`1.44x` faster** |
+| **Agent Q `AST N-gram + DFlash2 B = 8` (`200` tokens)** | `99.44 tok/s` (Batt) / `117.06` (AC) | **`203.05 tok/s`** (`980.03 ms`, `steps = 31`, `tau = 6.419`, **`200/200` parity**, Batt) | `>= 350 tok/s`, `200/200` parity | **Parity MET (`200/200`); `2.04x` faster (OPEN on `350`)** |
+| **Unspeculated `T = 1` Co-Resident (`def_tgs = 80`, `92` passes)** | `43.94 – 47.92 tok/s` (unchained M5) | **`58.49 – 60.15 tok/s`** (`16.63 – 17.10 ms/tok`, **`128/128` parity**, Batt) | `>= 160 tok/s`, `128/128` parity | **Parity & `<= 165` MET; OPEN on `160 tok/s`** |
+| **Live HTTP `:19801` `psionic-qwen4-serve` Tool-Call E2E** | `HTTP 200` | **`HTTP 200` in `1,125.9 ms`**, `fn = write_budget_ts`, `55` completion toks | `HTTP 200` structured tool call | **MET** |
+| **`100`-Turn 35B Lifecycle Leak & Footprint** | `0 B` leak, `1.88 GiB` RSS | **`0 B` leak** (`27,462,516,736 B`), `alloc = 25.58 GiB`, **`1.57 GiB` RSS** | `0 B` leak, `<= 26 GB` RSS | **MET** |
+
+### 6.3 `PM_PASS_PROF=1` Kernel Breakdown & Remaining Physical Roofline Gap (`#1256`, `#1257`, `#1252`)
+
+- **Warm `pp4096` (`sum_pass = 1,446.6 ms` Batt / `1,394.4 ms` AC):** `q4k_moe_mm_i4b_gu_64` (`227.9 ms` AC), `q4k_mm_i4b_64x64` (`194.0 ms`), `q4k_mm_q8s_m5_64x64` (`156.1 ms`), `q4k_qsa_sparse8_mask_m5` (`159.1 ms`, `28 KiB` SRAM `1` TG/core), `q4k_gdn_wy_prep64_m5` (`121.0 ms`), `q4k_gdn_wy_scan64_m5` (`77.3 ms`), `q4k_moe_hc_comb_grp_q8_1` (`65.7 ms`), `q4k_qsa_dense_m5` (`52.0 ms`), `q4k_moe_mm_{i4b,q8s}_dn_64` (`90.4 ms`), `hc_mix/combine` (`96.2 ms`). Hitting `<= 819 ms` (`5,000 tok/s`) requires `GK = 128` (`83.4 TOPS` vs `52.3 TOPS` `GK = 32`) plus half-SRAM `16 KiB` QSA (`2` TGs/core).
+- **Default-On `T = 8` Verify (`sum_pass = 29.79 ms`):** `q4k_mm_q8s_m5_8x64` (`9.02 ms`, `294` launches on protected `L11..L24` + `dvocab`), `q4k_mm_i4b_8x64` (`4.23 ms`, `161` launches), `q4k_moe_gu_i4b_nb` (`3.65 ms`), `q4k_moe_hc_comb_grp_q8_1` (`2.38 ms`), `q4k_gdn_step_fused` (`1.96 ms`), `q4k_moe_dn_{q8s,i4b}_nb` (`2.19 ms`), `q4k_dflash_moe_dedup_512` (`1.29 ms`), plus `1,021` dispatch gaps (`~6.8 ms` AC). Collapsing `T = 8` into a persistent multi-layer verify chain + `int4` `dvocab`/trunk is required to approach `15.0 ms` and `350 tok/s` (`203.05 tok/s` achieved at `100%` `200/200` parity).
+- **Co-Resident `T = 1` (`sum_pass = 17.32 ms`, `92` passes):** `q4k_m5_post_and_gdn_chain_1` (`14.31 ms` across `12` super-blocks, including `480` `am_grid_barrier` device-scope `seq_cst` SLC flushes + `TM = 8` `matmul2d` over `~2.30 GB` active weights), `q4k_mm_i4b_8x64` (`0.97 ms`), `q4k_qsa_sparse_gqa` (`0.83 ms`), `q4k_mm_q8s_m5_8x64` (`0.54 ms`). Replacing device-scope `seq_cst` barriers with `acq_rel` + per-tile consumer flags and `16`-lane coalesced `sdot` is the remaining path toward `<= 6.25 ms` (`160 tok/s`).
