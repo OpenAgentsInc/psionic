@@ -2603,8 +2603,8 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             a_u16v(s->x_act_sc, 0, 3 * (stack / 32)),
         };
         PcStatus st = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np * nq, 256, margs, 18, s->stream, 1)
-            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np * nq, 256, margs, 18, s->stream);
+            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np * nq, 768, margs, 18, s->stream, 1)
+            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np * nq, 768, margs, 18, s->stream);
         if (st != PC_OK) return host_fail(s, "ink_tc_mix_rmsn_q8_1(attn)");
         attn_norm_done = 1;
         attn_act_is_q8 = 1;
@@ -2665,8 +2665,8 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 a_u32v(s->x_bf16, 0, 3 * (stack / 4)), a_u16v(s->x_act_sc, 0, 3 * (stack / 32)),
             };
             PcStatus st = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_rmsn_q8_1, (same ? 1 : 3) * np, 256, rargs, 14, s->stream, 1)
-                : pc_launch_groups(s->k_tc_rmsn_q8_1, (same ? 1 : 3) * np, 256, rargs, 14, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_rmsn_q8_1, (same ? 1 : 3) * np, 768, rargs, 14, s->stream, 1)
+                : pc_launch_groups(s->k_tc_rmsn_q8_1, (same ? 1 : 3) * np, 768, rargs, 14, s->stream);
             if (st != PC_OK) return host_fail(s, "ink_tc_rmsn_q8_1(attn)");
             attn_act_is_q8 = 1;
         } else if (use_mma && (d % 2) == 0) {
@@ -2739,10 +2739,10 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 a_f32v(s->proj, 0, (int64_t)s->proj_floats),
             };
             PcStatus pst;
-            if (np >= s->s8mma_min_np && s->k_tc_q8_proj_s8mma_nb16) {
+            if (s->k_tc_q8_proj_s8mma_nb16) {
                 pst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_q8_proj_s8mma_nb16, rtiles * ((np + 15) / 16), 64, pargs, 10, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_q8_proj_s8mma_nb16, rtiles * ((np + 15) / 16), 64, pargs, 10, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_q8_proj_s8mma_nb16, rtiles * ((np + 15) / 16), 128, pargs, 10, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_q8_proj_s8mma_nb16, rtiles * ((np + 15) / 16), 128, pargs, 10, s->stream);
                 if (pst != PC_OK) return host_fail(s, "ink_tc_q8_proj_s8mma_nb16");
             } else {
                 pst = s->use_sm120_pdl
@@ -3345,8 +3345,12 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                np <= 256 && (n_q % 32) == 0 && d <= 4096) {
         int64_t blocks = n_q / 32, lrows = (int64_t)(wo->nbytes / (uint64_t)(blocks * 34));
         int64_t rtiles = (d + 31) / 32;
-        int use_o_s8mma = (np >= s->s8mma_min_np && s->k_tc_q8_gemm_s8mma_nb16 != NULL);
-        int64_t sk = (!use_o_s8mma && np <= 32 && blocks >= 16 && (size_t)(8 * np * d) <= s->mv_part_floats) ? 8 : 1;
+        int use_o_s8mma = (s->k_tc_q8_gemm_s8mma_nb16 != NULL);
+        int64_t sk = (np <= 32 && blocks >= 16)
+            ? (use_o_s8mma
+                ? (((size_t)(6 * np * d) <= s->mv_part_floats) ? 6 : 1)
+                : (((size_t)(8 * np * d) <= s->mv_part_floats) ? 8 : 1))
+            : 1;
         PcBuffer dev = tensor_dev(s, wo);
         PcArg o_out_arg = (sk > 1) ? a_f32v(s->mv_part, 0, sk * np * d) : a_f32v(s->o_raw, 0, nd);
         PcArg oargs[10] = {
@@ -3356,17 +3360,11 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             o_out_arg,
         };
         PcStatus ost;
-        if (use_o_s8mma && sk == 1) {
-            PcArg oargs9[9] = {
-                a_int(d), a_int(lrows), a_int(n_q), a_int(np),
-                a_view(dev, 0, lrows * blocks * 8), a_view(dev, lrows * blocks * 32, lrows * blocks),
-                a_u32v(s->x_bf16, 0, np * (n_q / 4)), a_u16v(s->x_act_sc, 0, np * blocks),
-                o_out_arg,
-            };
+        if (use_o_s8mma) {
             int64_t rtiles64 = (d + 63) / 64;
             ost = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, oargs9, 9, s->stream, 1)
-                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, oargs9, 9, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * sk * ((np + 15) / 16), 128, oargs, 10, s->stream, 1)
+                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * sk * ((np + 15) / 16), 128, oargs, 10, s->stream);
             if (ost != PC_OK) return host_fail(s, "ink_tc_q8_gemm_s8mma_nb16(O)");
         } else {
             ost = s->use_sm120_pdl
@@ -3665,8 +3663,8 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             a_u16v(s->x_act_sc, 0, np * (d / 32)),
         };
         PcStatus st = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np, 256, margs, 18, s->stream, 1)
-            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np, 256, margs, 18, s->stream);
+            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np, 768, margs, 18, s->stream, 1)
+            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np, 768, margs, 18, s->stream);
         if (st != PC_OK) return host_fail(s, "ink_tc_mix_rmsn_q8_1(ffn)");
         s->ffn_act_prequant = 2;
         ffn_norm_done = 1;
@@ -3720,8 +3718,8 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 a_u32v(s->x_bf16, 0, np * (d / 4)), a_u16v(s->x_act_sc, 0, np * (d / 32)),
             };
             PcStatus st = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_rmsn_q8_1, np, 256, rargs, 14, s->stream, 1)
-                : pc_launch_groups(s->k_tc_rmsn_q8_1, np, 256, rargs, 14, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_rmsn_q8_1, np, 768, rargs, 14, s->stream, 1)
+                : pc_launch_groups(s->k_tc_rmsn_q8_1, np, 768, rargs, 14, s->stream);
             if (st != PC_OK) return host_fail(s, "ink_tc_rmsn_q8_1(ffn)");
             s->ffn_act_prequant = 2;
         } else if (moe_use_mma && (d % 2) == 0) {
@@ -5108,8 +5106,8 @@ static int enqueue_dspark_draft_body(InkSession *s, int count) {
         if (qst != PC_OK) return host_fail(s, "ink_tc_bf16_to_q8_1(dspark)");
         if (count >= 1 && s->k_tc_q8_gemm_s8mma_nb16) {
             int64_t rtiles64 = (nv + 63) / 64;
-            PcArg gargs9[9] = {
-                a_int(nv), a_int(lrows), a_int(d_dim), a_int(count),
+            PcArg gargs[10] = {
+                a_int(nv), a_int(lrows), a_int(d_dim), a_int(count), a_int(1),
                 a_view(s->output_dev, 0, lrows * blocks * 8),
                 a_view(s->output_dev, lrows * blocks * 32, lrows * blocks),
                 a_u32v(s->x_bf16, 0, (int64_t)count * (d_dim / 4)),
@@ -5117,8 +5115,8 @@ static int enqueue_dspark_draft_body(InkSession *s, int count) {
                 a_f32v(d->base_logits, 0, (int64_t)count * nv),
             };
             PcStatus gst = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs9, 9, s->stream, 1)
-                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs9, 9, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs, 10, s->stream, 1)
+                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs, 10, s->stream);
             if (gst != PC_OK) return host_fail(s, "ink_tc_q8_gemm_s8mma_nb16(dspark)");
         } else {
             PcArg gargs[10] = {
@@ -7080,13 +7078,13 @@ static int dispatch_output_logits(InkSession *s, int64_t np, int n_blocks) {
             a_u16v(s->x_act_sc, 0, blocks),
         };
         PcStatus st1 = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, 1, 256, margs, 18, s->stream, 1)
-            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, 1, 256, margs, 18, s->stream);
+            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, 1, 768, margs, 18, s->stream, 1)
+            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, 1, 768, margs, 18, s->stream);
         if (st1 != PC_OK) return host_fail(s, "ink_tc_mix_rmsn_q8_1(out1)");
         if (s->k_tc_q8_gemm_s8mma_nb16) {
             int64_t rtiles64 = (nv + 63) / 64;
-            PcArg gargs9[9] = {
-                a_int(nv), a_int(lrows), a_int(d), a_int(1),
+            PcArg gargs[10] = {
+                a_int(nv), a_int(lrows), a_int(d), a_int(1), a_int(1),
                 a_view(s->output_dev, 0, lrows * blocks * 8),
                 a_view(s->output_dev, lrows * blocks * 32, lrows * blocks),
                 a_u32v(s->x_bf16, 0, d / 4),
@@ -7094,8 +7092,8 @@ static int dispatch_output_logits(InkSession *s, int64_t np, int n_blocks) {
                 a_f32v(s->logits, 0, nv),
             };
             PcStatus st2 = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs9, 9, s->stream, 1)
-                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs9, 9, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs, 10, s->stream, 1)
+                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64, 128, gargs, 10, s->stream);
             if (st2 != PC_OK) return host_fail(s, "ink_tc_q8_gemm_s8mma_nb16(out1)");
         } else {
             PcArg gargs[10] = {
@@ -7250,13 +7248,13 @@ static int dispatch_spec_logits(InkSession *s, int64_t np, int n_blocks) {
             a_u16v(s->x_act_sc, 0, np * blocks),
         };
         PcStatus st1 = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np, 256, margs, 18, s->stream, 1)
-            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np, 256, margs, 18, s->stream);
+            ? ps_cuda_launch_groups_pdl(s->k_tc_mix_rmsn_q8_1, np, 768, margs, 18, s->stream, 1)
+            : pc_launch_groups(s->k_tc_mix_rmsn_q8_1, np, 768, margs, 18, s->stream);
         if (st1 != PC_OK) return host_fail(s, "ink_tc_mix_rmsn_q8_1(out_spec)");
         if (np >= 1 && s->k_tc_q8_gemm_s8mma_nb16) {
             int64_t rtiles64 = (nv + 63) / 64;
-            PcArg gargs9[9] = {
-                a_int(nv), a_int(lrows), a_int(d), a_int(np),
+            PcArg gargs[10] = {
+                a_int(nv), a_int(lrows), a_int(d), a_int(np), a_int(1),
                 a_view(s->output_dev, 0, lrows * blocks * 8),
                 a_view(s->output_dev, lrows * blocks * 32, lrows * blocks),
                 a_u32v(s->x_bf16, 0, np * (d / 4)),
@@ -7264,8 +7262,8 @@ static int dispatch_spec_logits(InkSession *s, int64_t np, int n_blocks) {
                 a_f32v(s->spec_logits, 0, np * nv),
             };
             PcStatus st2 = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, gargs9, 9, s->stream, 1)
-                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, gargs9, 9, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, gargs, 10, s->stream, 1)
+                : pc_launch_groups(s->k_tc_q8_gemm_s8mma_nb16, rtiles64 * ((np + 15) / 16), 128, gargs, 10, s->stream);
             if (st2 != PC_OK) return host_fail(s, "ink_tc_q8_gemm_s8mma_nb16(out_spec)");
         } else {
             PcArg gargs[10] = {
