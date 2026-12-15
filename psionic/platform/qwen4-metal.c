@@ -5884,9 +5884,11 @@ static int flush_dflash_pending(Qwen4Session *s) {
     return 0;
 }
 
-static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, float temp,
+static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token,
+                                  const int32_t *clamp_toks, int n_clamp, float temp,
                                   const float u_draws_7[7], double *out_draft_sec) {
     dflash_note_tokens(s, &anchor_token, 1);
+    if (clamp_toks && n_clamp > 0) dflash_note_tokens(s, clamp_toks, n_clamp);
     dflash_sync_supplement_gpu(s);
 
     int32_t *ctrl = (int32_t *)pm_contents(s->dflash_ctrl_buf);
@@ -5900,6 +5902,10 @@ static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, float t
     ctrl[5] = s->dflash_pend_pos;
     ctrl[6] = s->dflash_pend_n;
     ctrl[7] = s->dflash_is_causal;
+    ctrl[8] = anchor_token;
+    for (int j = 0; j < 7; j++) {
+        ctrl[9 + j] = (clamp_toks && j < n_clamp) ? clamp_toks[j] : -1;
+    }
     memcpy(pm_contents(s->dflash_udraw_buf), u_draws_7, 7u * sizeof(float));
 
     PmBatch b = NULL;
@@ -5917,7 +5923,7 @@ static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, float t
     if (st == PM_OK) {
         PmArg ae[9] = {
             arg_i(s->w_tok_embd.type), arg_f(s->dflash_eps),
-            arg_v32(s->dflash_ctrl_buf, 0, 8),
+            arg_v32(s->dflash_ctrl_buf, 0, 16),
             arg_v16(s->w_tok_embd.buf, s->w_tok_embd.byte_off, s->w_tok_embd.nbytes / 2),
             arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
             arg_v16(s->dflash_bf16_buf, DF_BF16_MASK_OFF * 2, 2048),
@@ -8810,7 +8816,7 @@ static int init_dflash_gpu_weights(Qwen4Session *s, uint64_t *out_w_bytes, uint6
         pm_alloc(512u * 64u * 32u, &s->dflash_supp_qs_buf) != PM_OK ||
         pm_alloc(512u * 64u * 2u, &s->dflash_supp_ds_buf) != PM_OK ||
         pm_alloc(512u * sizeof(int32_t), &s->dflash_supp_ids_buf) != PM_OK ||
-        pm_alloc(8u * sizeof(int32_t), &s->dflash_ctrl_buf) != PM_OK ||
+        pm_alloc(16u * sizeof(int32_t), &s->dflash_ctrl_buf) != PM_OK ||
         pm_alloc(8u * sizeof(float), &s->dflash_udraw_buf) != PM_OK) {
         set_err_str(err, err_bytes, "pm_alloc DFlash2 weight/ring buffers failed");
         return -1;
@@ -13090,7 +13096,7 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
     verify_batch[0] = current_token;
 
     /* 1. External Scaffold/AST -> #authority 3-Tier N-gram (`q4_ngram_propose`) -> PromptLookup -> WorkspaceDrafter -> DFlash2 B=8 */
-    int K = 0, used_lookup = 0, lookup_win = 0, has_sel_dist = 0;
+    int K = 0, used_lookup = 0, lookup_win = 0, has_sel_dist = 0, force_prefix = 0, ext_hit_stop = 0;
     int32_t l_out[8] = {0};
     coax_t_Q4PromptLookupProposal lprop;
     memset(&lprop, 0, sizeof(lprop));
@@ -13101,9 +13107,12 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
             int32_t ct = ext_draft[j];
             if (ct < 0 || ct >= V) break;
             draft_toks[K++] = ct;
-            if (qwen4_tokenizer_is_stop(&s->tok, ct)) break;
+            if (qwen4_tokenizer_is_stop(&s->tok, ct)) { ext_hit_stop = 1; break; }
         }
-        if (K > 0) used_lookup = ext_is_scaffold ? 3 : 4;
+        if (K > 0) {
+            used_lookup = ext_is_scaffold ? 3 : 4;
+            if (ext_is_scaffold == 2) force_prefix = K;
+        }
     }
     if (K <= 0 && s->suffix_enabled && s->suffix_cooldown == 0) {
         int ng_n = 0;
@@ -13139,26 +13148,28 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
     }
 
     double draft_sec = 0.0;
-    if (K <= 0) {
-        if (!allow_gpu_dflash) {
+    if (K <= 0 || (allow_gpu_dflash && force_prefix > 0 && K < K_max && !ext_hit_stop)) {
+        if (K <= 0 && !allow_gpu_dflash) {
             if (qwen4_step(s, current_token, 1) != 0) return -1;
             *out_bonus_token = qwen4_sample(s, sample_params, rng_state);
             return 0;
         }
-        if (s->suffix_cooldown > 0) s->suffix_cooldown--;
+        if (K <= 0 && s->suffix_cooldown > 0) s->suffix_cooldown--;
+        const int n_clamp = K;
         float u_draws[7];
         for (int j = 0; j < 7; j++) {
             float u = (float)rand_u01(rp);
             if (u >= 1.0f) u = 0.99999994f;
             u_draws[j] = u;
         }
-        if (run_dflash_draft_block(s, current_token, (greedy && !has_pen) ? 0.0f : temp, u_draws, &draft_sec) != 0) {
+        if (run_dflash_draft_block(s, current_token, (n_clamp > 0) ? draft_toks : NULL, n_clamp,
+                                   (greedy && !has_pen) ? 0.0f : temp, u_draws, &draft_sec) != 0) {
             return -1;
         }
         (void)q4_spec_ctrl_record_draft(vsc, draft_sec);
         const int32_t *gpu_d = (const int32_t *)pm_contents(s->dflash_drafts_buf);
         K = K_max;
-        if (greedy && !has_pen && K_max > 1) {
+        if (n_clamp == 0 && greedy && !has_pen && K_max > 1) {
             const char *gm_env = getenv("QWEN4_DFLASH_GAMMA");
             double gamma = (gm_env && gm_env[0]) ? atof(gm_env) : 0.0;
             if (gamma > 0.0) {
@@ -13166,7 +13177,7 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
                 K = (int)q4_dflash_marginal_k(K_max, vconf, gamma);
             }
         }
-        for (int j = 0; j < K; j++) draft_toks[j] = gpu_d[j];
+        for (int j = n_clamp; j < K; j++) draft_toks[j] = gpu_d[j];
         has_sel_dist = 1;
     }
 
@@ -13213,6 +13224,9 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
                                                     sample_params, verify_batch, j + 1, s->sample_idx);
             }
         }
+        if (force_prefix > 0) {
+            for (int j = 0; j < force_prefix && j < K; j++) targ32[j] = draft_toks[j];
+        }
         coax_v_s32 v_targ = { targ32, K + 1 };
         vres = q4_dflash_verify_greedy(K, V, v_draft, v_targ);
     } else {
@@ -13244,8 +13258,28 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
         double u_acc[7] = {0};
         for (int j = 0; j < K; j++) u_acc[j] = rand_u01(rp);
         double u_smp = rand_u01(rp);
-        coax_v_s32 vd_ids   = { (int32_t *)pm_contents(s->dflash_dist_ids_buf), has_sel_dist ? (K * 16) : 0 };
-        coax_v_f32 vd_probs = { (float *)pm_contents(s->dflash_dist_probs_buf), has_sel_dist ? (K * 16) : 0 };
+        int32_t *d_ids_ptr = (int32_t *)pm_contents(s->dflash_dist_ids_buf);
+        float *d_pr_ptr = (float *)pm_contents(s->dflash_dist_probs_buf);
+        if (force_prefix > 0) {
+            for (int j = 0; j < force_prefix && j < K; j++) {
+                float *pt = s->mtp_p_target + (size_t)j * (size_t)V;
+                if (s->mtp_targ_nz_cnt[j] >= 0) {
+                    for (int z = 0; z < s->mtp_targ_nz_cnt[j]; z++) pt[s->mtp_targ_nz_idx[j][z]] = 0.0f;
+                    s->mtp_targ_nz_cnt[j] = 1;
+                    s->mtp_targ_nz_idx[j][0] = draft_toks[j];
+                } else {
+                    memset(pt, 0, (size_t)V * sizeof(float));
+                }
+                pt[draft_toks[j]] = 1.0f;
+                if (has_sel_dist) {
+                    d_ids_ptr[j * 16] = draft_toks[j];
+                    d_pr_ptr[j * 16] = 1.0f;
+                    for (int c = 1; c < 16; c++) { d_ids_ptr[j * 16 + c] = 0; d_pr_ptr[j * 16 + c] = 0.0f; }
+                }
+            }
+        }
+        coax_v_s32 vd_ids   = { d_ids_ptr, has_sel_dist ? (K * 16) : 0 };
+        coax_v_f32 vd_probs = { d_pr_ptr, has_sel_dist ? (K * 16) : 0 };
         coax_v_f32 vp_targ  = { s->mtp_p_target, (int64_t)(K + 1) * V };
         coax_v_f64 vu_acc   = { u_acc, K };
         vres = q4_dflash_verify_stochastic(K, 16, V, v_draft, has_sel_dist ? 1 : 0,

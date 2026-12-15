@@ -7617,8 +7617,12 @@ static void handle_inference(ServerState *sv, int fd,
         }
 
         /* Zero-Entropy Constrained Jump-Forward (psionic#1262):
-           When grammar automaton has branching factor == 1 in content phase, batch `[cur_tok, inj_ids...]`
-           through ONE `qwen4_prefill` pass, skipping autoregressive GPU decode steps! */
+           - When 1 <= n_jf <= 6 and DFlash2 is active, fuse jf_ids directly into DFlash2 B=8
+             via `ext_is_scaffold = 2` (clamping jf_ids into df_in[1..m] while DFlash2 predicts
+             slots m+1..7 in the EXACT SAME GPU pass!).
+           - When n_jf >= 7 (or DFlash2 unavailable), batch-prefill via `q4_exec_prefill`. */
+        int32_t jf_hybrid_ids[8];
+        int jf_hybrid_n = 0;
         if (cd_ctx.mode != Q4_CD_OFF && cd_ctx.jump_en && sp.phase == 2 && forced_head >= forced_len) {
             int32_t jf_ids[64];
             int max_jf = max_tok - n_gen;
@@ -7626,7 +7630,17 @@ static void handle_inference(ServerState *sv, int fd,
             int rem_ctx = sess_max_ctx - qwen4_session_pos(sv->sess) - 2;
             if (rem_ctx < max_jf) max_jf = rem_ctx;
             int n_jf = (max_jf > 0) ? q4_cd_plan_jump_forward(&cd_ctx, tok, jf_ids, max_jf) : 0;
-            if (n_jf > 0) {
+            int jf_has_stop = 0;
+            for (int k = 0; k < n_jf; k++) {
+                if (qwen4_tokenizer_is_stop(tok, jf_ids[k])) { jf_has_stop = 1; break; }
+            }
+            if (n_jf >= 1 && n_jf <= 6 && !jf_has_stop &&
+                use_mtp && !cur_is_forced && tool_choice_satisfied && sv->drafter_mode != 4 &&
+                qwen4_session_dflash_ready(sv->sess) && draft_k >= n_jf + 1 &&
+                n_gen + n_jf < max_tok) {
+                memcpy(jf_hybrid_ids, jf_ids, (size_t)n_jf * sizeof(int32_t));
+                jf_hybrid_n = n_jf;
+            } else if (n_jf > 0) {
                 int32_t batch[65];
                 batch[0] = cur_tok;
                 int batch_n = 1;
@@ -7776,13 +7790,21 @@ static void handle_inference(ServerState *sv, int fd,
             gq.mtp_draft_ms      = 0.55;
             coax_t_ScGpuDecision gdec = sc_gpu_select(gpol, gq);
 
-            if (gdec.status == COAX_ScStatus_ok && gdec.drafter != COAX_ScGpuDrafter_off && gdec.k > 0) {
-                int dk_use = (int)gdec.k;
+            if (jf_hybrid_n > 0 || (gdec.status == COAX_ScStatus_ok && gdec.drafter != COAX_ScGpuDrafter_off && gdec.k > 0)) {
+                int dk_use = (jf_hybrid_n > 0) ? draft_k : (int)gdec.k;
                 if (dk_use > 8) dk_use = 8;
                 const int32_t *ext_p = NULL;
                 int ext_n = 0;
+                int ext_scaf = 0;
                 int call_mode = sv->drafter_mode;
-                if (gdec.drafter == COAX_ScGpuDrafter_ngram_ast && ng_k > 0) {
+                if (jf_hybrid_n > 0) {
+                    ext_p = jf_hybrid_ids;
+                    ext_n = jf_hybrid_n;
+                    ext_scaf = 2; /* Deterministic grammar jump-forward clamped into DFlash2 B=8! */
+                    call_mode = 2;
+                    cd_ctx.jump_bursts++;
+                    cd_ctx.jump_tokens += jf_hybrid_n;
+                } else if (gdec.drafter == COAX_ScGpuDrafter_ngram_ast && ng_k > 0) {
                     ext_p = ng_cand;
                     ext_n = (ng_k < dk_use) ? ng_k : dk_use;
                     call_mode = 3;
@@ -7794,13 +7816,13 @@ static void handle_inference(ServerState *sv, int fd,
                 int32_t acc[16];
                 int32_t bonus = 0;
                 int drafted_k = dk_use;
-                int used_dr = (int)gdec.drafter;
+                int used_dr = (jf_hybrid_n > 0) ? 1 : (int)gdec.drafter;
                 Q4CdSpecCbCtx cd_cb = { &cd_ctx, (int)sp.phase, 0 };
                 Qwen4ExecCloseCheckFn cb_fn = (cd_ctx.mode != Q4_CD_OFF) ? q4_cd_exec_close_cb : NULL;
                 void *cb_ctx = (cd_ctx.mode != Q4_CD_OFF) ? (void *)&cd_cb : NULL;
                 cd_ctx.decode_steps++;
                 int na = qwen4_step_mtp_ext(sv->sess, cur_tok, dk_use, call_mode,
-                                            ext_p, ext_n, 0, cb_fn, cb_ctx,
+                                            ext_p, ext_n, ext_scaf, cb_fn, cb_ctx,
                                             &sp_cfg, active_rng, acc, &bonus, &drafted_k, &used_dr);
                 if (na < 0) break;
                 if (cd_cb.trunc_hit) cd_ctx.dflash_truncs++;

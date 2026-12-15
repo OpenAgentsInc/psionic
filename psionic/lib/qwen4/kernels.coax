@@ -15743,14 +15743,14 @@ q4k_df_embed_block :: (
 ) #export_c #effects(all) {
     part:[256]f32 = ---;
     rsum:[16]f32 = ---;
-    anchor := cast(int)ctrl[0];
+    slot_tok := ifx item == 0 then cast(int)ctrl[0] else ifx item < 8 then cast(int)ctrl[8 + item] else -1;
     rhw := q4_row_hw(qtype, 2048);
-    rb := anchor * rhw;
+    rb := (ifx slot_tok >= 0 then slot_tok else 0) * rhw;
     base := item * 2048;
     for thread:0..<Q4_NT256 {
         ss:f32 = 0.0f32;
         if item < 8 {
-            if item == 0 && rhw > 0 {
+            if slot_tok >= 0 && rhw > 0 {
                 w_row := w_embd[rb ..< rb + rhw];
                 blk := thread >> 2;
                 l4 := thread & 3;

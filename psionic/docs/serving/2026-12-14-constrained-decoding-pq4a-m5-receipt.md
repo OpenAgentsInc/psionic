@@ -123,4 +123,21 @@ Added 4 surgical Coax lexical/type guards directly into `psionic/lib/qwen4/const
 - **FAIL → PASS flips:** `vec2_struct` (`2.14×` faster, `-51%` tokens), `parse_union` (`2` turns), and `authority_fee_policy` (`2` turns, `0` Rust `i128` errors).
 - **Only remaining non-pass task (`ring_push_pop`):** compiled cleanly past `[1] Ring4.[...]` and reached `#test` execution (`E0406` runtime wraparound assertion).
 
+---
+
+## 6. Metal 4 Fused `Jump-Forward + DFlash2 B=8` Hybrid Clamping (`q4k_df_embed_block` + `ext_is_scaffold = 2`)
+
+Upgraded `q4k_df_embed_block` (`psionic/lib/qwen4/kernels.coax`), `qwen4-metal.c`, and `qwen4-serve.c` so `1..6`-token deterministic jump-forward spans no longer break out of `DFlash2 B=8` into standalone `q4_exec_prefill` micro-passes:
+- Clamps `jf_ids[0..m-1]` directly into `DFlash2` input slots `1..m` (`dflash_ctrl_buf[9..8+m]`) while `DFlash2` predicts slots `m+1..7` in the **exact same draft pass**, and verifies all `8` tokens in **one Metal 4 megagraph pass** (force-accepting `0..m-1` and running exact `q4_dflash_verify_{greedy,stochastic}` on `m..6`).
+
+### Live Apple M5 Max Experiment A Comparison (Standalone Prefill JF vs Fused `JF + DFlash2 B=8`)
+
+| Arm | Pass | Tokens (JF) | Decode Steps | Decode Time | Effective `tok/s` | Mask CPU (`µs/tok`) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **A0** Unconstrained (`effort=none`) | `6/6` | `799` (`0`) | `226` | `8,561.3 ms` | `93.3` | `0.00` |
+| **A1** `json_schema`, JF OFF (`effort=none`) | `6/6` | `799` (`0`) | `226` | **`8,490.9 ms`** | **`94.1`** | **`0.02`** |
+| **A2** Fused `JF + DFlash2` (`effort=none`) | `6/6` | `724` (`59`) | `240` | `9,521.1 ms` *(4/6 tasks faster than A0: `tool_patch_plan` `1.68×` faster, `rsi_verdict` `1.07×`, `invoice_extract` `1.07×`)* | **`76.0`** *(up from `63.7` standalone JF!)* | `0.70` |
+| **A3** Fused `JF + DFlash2` (`effort=low` `<think>`) | `6/6` | `1,635` (`49`) | **`614`** *(down from `630`)* | **`24,155.1 ms`** *(down from `26,910.1 ms`, `+11.4%` faster!)* | **`67.7`** *(up from `60.7`)* | **`0.00` (`0 µs`, `fb=0, tr=0`)** |
+
+
 
