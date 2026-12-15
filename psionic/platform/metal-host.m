@@ -857,7 +857,7 @@ static PmStatus begin_impl(PmBatch *batch, MTLDispatchType dtype, int slot) {
         if (penv && penv[0] != '0') {
             int seq = ++prof_batch_seq;
             int target = getenv("PM_PASS_PROF_STEP") ? atoi(getenv("PM_PASS_PROF_STEP")) : 10;
-            if (seq == target) pmode = atoi(penv);
+            if ((target < 0 && seq >= -target) || seq == target) pmode = atoi(penv);
         }
         if (!shared_errors) {
             shared_errors = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
