@@ -738,6 +738,8 @@ typedef struct {
     _Atomic uint32_t       tail;
     _Atomic int            eof_flag;
     _Atomic int            err_flag;
+    _Atomic int            consumer_sleeping;
+    _Atomic int            producer_sleeping;
     pthread_mutex_t        wake_mu;
     pthread_cond_t         wake_cv;
     pthread_t              th;
@@ -783,10 +785,12 @@ static void *q4_async_sse_thread_main(void *arg) {
         if (t == h) {
             if (atomic_load_explicit(&w->eof_flag, memory_order_acquire)) break;
             pthread_mutex_lock(&w->wake_mu);
-            h = atomic_load_explicit(&w->head, memory_order_acquire);
-            if (t == h && !atomic_load_explicit(&w->eof_flag, memory_order_acquire)) {
+            atomic_store_explicit(&w->consumer_sleeping, 1, memory_order_seq_cst);
+            h = atomic_load_explicit(&w->head, memory_order_seq_cst);
+            if (t == h && !atomic_load_explicit(&w->eof_flag, memory_order_seq_cst)) {
                 pthread_cond_wait(&w->wake_cv, &w->wake_mu);
             }
+            atomic_store_explicit(&w->consumer_sleeping, 0, memory_order_relaxed);
             pthread_mutex_unlock(&w->wake_mu);
             continue;
         }
@@ -831,8 +835,12 @@ static void *q4_async_sse_thread_main(void *arg) {
             sl->len      = 0;
             sl->kind     = 0;
         }
-        atomic_store_explicit(&w->tail, t + avail, memory_order_release);
-        pthread_cond_signal(&w->wake_cv);
+        atomic_store_explicit(&w->tail, t + avail, memory_order_seq_cst);
+        if (atomic_load_explicit(&w->producer_sleeping, memory_order_seq_cst)) {
+            pthread_mutex_lock(&w->wake_mu);
+            pthread_cond_signal(&w->wake_cv);
+            pthread_mutex_unlock(&w->wake_mu);
+        }
     }
     return NULL;
 }
@@ -868,13 +876,17 @@ static int q4_async_sse_enqueue_raw(Q4AsyncSseWriter *w, const char *data, size_
     uint32_t t = atomic_load_explicit(&w->tail, memory_order_acquire);
     if (h - t >= Q4_ASYNC_SSE_RING_CAP) {
         pthread_mutex_lock(&w->wake_mu);
-        while (h - atomic_load_explicit(&w->tail, memory_order_acquire) >= Q4_ASYNC_SSE_RING_CAP &&
-               !atomic_load_explicit(&w->err_flag, memory_order_acquire)) {
+        atomic_store_explicit(&w->producer_sleeping, 1, memory_order_seq_cst);
+        while (h - atomic_load_explicit(&w->tail, memory_order_seq_cst) >= Q4_ASYNC_SSE_RING_CAP &&
+               !atomic_load_explicit(&w->err_flag, memory_order_seq_cst)) {
+            if (atomic_load_explicit(&w->consumer_sleeping, memory_order_seq_cst)) {
+                pthread_cond_signal(&w->wake_cv);
+            }
             pthread_cond_wait(&w->wake_cv, &w->wake_mu);
         }
+        atomic_store_explicit(&w->producer_sleeping, 0, memory_order_relaxed);
         pthread_mutex_unlock(&w->wake_mu);
         if (atomic_load_explicit(&w->err_flag, memory_order_acquire)) return -1;
-        t = atomic_load_explicit(&w->tail, memory_order_acquire);
     }
     Q4AsyncSseSlot *sl = &w->slots[h & Q4_ASYNC_SSE_RING_MASK];
     sl->kind = 0;
@@ -887,9 +899,8 @@ static int q4_async_sse_enqueue_raw(Q4AsyncSseWriter *w, const char *data, size_
         if (!sl->heap_buf) return -1;
         memcpy(sl->heap_buf, data, len);
     }
-    int was_empty = (h == t) ? 1 : 0;
-    atomic_store_explicit(&w->head, h + 1u, memory_order_release);
-    if (was_empty) {
+    atomic_store_explicit(&w->head, h + 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&w->consumer_sleeping, memory_order_seq_cst)) {
         pthread_mutex_lock(&w->wake_mu);
         pthread_cond_signal(&w->wake_cv);
         pthread_mutex_unlock(&w->wake_mu);
@@ -909,9 +920,8 @@ PSIONIC_SEC_UNUSED static int q4_async_sse_push_token(int fd, int32_t token_id) 
     sl->token_id = token_id;
     sl->len      = 0;
     sl->heap_buf = NULL;
-    int was_empty = (h == t) ? 1 : 0;
-    atomic_store_explicit(&w->head, h + 1u, memory_order_release);
-    if (was_empty) {
+    atomic_store_explicit(&w->head, h + 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&w->consumer_sleeping, memory_order_seq_cst)) {
         pthread_mutex_lock(&w->wake_mu);
         pthread_cond_signal(&w->wake_cv);
         pthread_mutex_unlock(&w->wake_mu);
@@ -4395,10 +4405,12 @@ static void handle_props(ServerState *sv, int fd) {
     buf_adds(&b, ",\"active_lora_path\":");
     if (lora_path) buf_add_json_str(&b, lora_path, strlen(lora_path));
     else buf_adds(&b, "null");
-    buf_addf(&b, ",\"max_ctx\":%d,\"kv_dtype\":\"%s\",\"mtp_ready\":%s,\"vision_ready\":%s,\"template_sha256\":",
+    buf_addf(&b, ",\"max_ctx\":%d,\"kv_dtype\":\"%s\",\"mtp_ready\":%s,\"dflash_ready\":%s,\"draft_k\":%d,\"vision_ready\":%s,\"template_sha256\":",
              qwen4_session_max_ctx(sv->sess),
              is_cuda ? "f16" : "bf16",
              qwen4_session_mtp_ready(sv->sess) ? "true" : "false",
+             qwen4_session_dflash_ready(sv->sess) ? "true" : "false",
+             sv->default_draft_k,
              qwen4_session_vision_ready(sv->sess) ? "true" : "false");
     if (sv->template_sha256[0]) buf_add_json_str(&b, sv->template_sha256, strlen(sv->template_sha256));
     else buf_adds(&b, "null");
@@ -5575,7 +5587,11 @@ static void q4_batch_worker_step(ServerState *sv) {
         gq.ngram_k           = any_ng ? min_ng_k : 0;
         gq.ngram_unique      = (any_ng && all_ng_unique) ? true : false;
         gq.dflash_loaded     = (can_spec_batch && n_dec == 1 && any_dflash) ? true : false;
-        gq.mtp_loaded        = (can_spec_batch && all_mtp) ? true : false;
+        gq.mtp_loaded        = (can_spec_batch && all_mtp && !gq.dflash_loaded) ? true : false;
+        if (gq.dflash_loaded && !gq.mtp_loaded) {
+            /* No separate MTP fallback: let exact roofline sp_d > 1.0 gate DFlash2 instead of H100's 3.5 MTP-crossover floor. */
+            gpol.tau_dflash_min = 1.6;
+        }
         gq.ema_tau_dflash    = (sv->ema_tau_dflash > 0.0) ? sv->ema_tau_dflash : 4.5;
         gq.ema_accept_mtp    = (sv->ema_accept_mtp > 0.0) ? sv->ema_accept_mtp : 0.72;
         gq.temperature       = max_temp;
@@ -7318,6 +7334,9 @@ static void handle_inference(ServerState *sv, int fd,
     q4_atomic_store_int(&sv->sv_mu_held, 1);
     q4_atomic_store_int(&sv->engine_busy, 1);
     apply_request_tenant_policy_locked(sv, &req_tc, wall_epoch_ms());
+    /* Mirror batched-path EMA recovery so a low-accept prior turn never permanently disables DFlash2/MTP. */
+    if (sv->ema_accept_mtp < 0.55) sv->ema_accept_mtp = 0.65;
+    if (sv->ema_tau_dflash < 3.8)  sv->ema_tau_dflash = 4.2;
 
     uint64_t seq = ++sv->req_seq;
     int64_t created = (int64_t)time(NULL);
@@ -7634,6 +7653,7 @@ static void handle_inference(ServerState *sv, int fd,
                    (qwen4_session_mtp_ready(sv->sess) || qwen4_session_dflash_ready(sv->sess) || sv->drafter_mode == 3) &&
                    !suppress_tool_call && !exec_vm_en);
     int mtp_steps = 0, mtp_accepted_sum = 0;
+    int phase2_ema_refreshed = 0;
     int sess_max_ctx = qwen4_session_max_ctx(sv->sess);
 
     int32_t forced_q[128];
@@ -8016,11 +8036,19 @@ static void handle_inference(ServerState *sv, int fd,
         }
 
         if (step_mtp_ok) {
+            /* One-shot DFlash2 EMA refresh upon entering code/answer phase (phase 2) so low-accept <think> prose never starves code drafting. */
+            if (sp.phase == 2 && !phase2_ema_refreshed) {
+                phase2_ema_refreshed = 1;
+                if (sv->ema_tau_dflash < 4.0) sv->ema_tau_dflash = 4.5;
+            }
             int32_t ng_cand[8];
             int ng_unique = 0;
-            int ng_k = (stepped_ids && n_stepped >= 3)
-                           ? q4_ng_auth_propose_locked(sv, stepped_ids, n_stepped, 6, ng_cand, &ng_unique)
-                           : 0;
+            int ng_k = 0;
+            if (stepped_ids && n_stepped >= 2 && (size_t)(n_stepped + 1) <= step_cap) {
+                /* Include cur_tok at the tail so q4_ngram_propose predicts tokens AFTER cur_tok (avoiding 1-token lag). */
+                stepped_ids[n_stepped] = cur_tok;
+                ng_k = q4_ng_auth_propose_locked(sv, stepped_ids, n_stepped + 1, 6, ng_cand, &ng_unique);
+            }
             coax_t_ScGpuPolicy gpol = sc_gpu_default_policy();
             if (draft_k > 0) {
                 if (draft_k < gpol.max_k_dflash) gpol.max_k_dflash = draft_k;
@@ -8034,7 +8062,11 @@ static void handle_inference(ServerState *sv, int fd,
             gq.ngram_k           = ng_k;
             gq.ngram_unique      = ng_unique ? true : false;
             gq.dflash_loaded     = qwen4_session_dflash_ready(sv->sess) ? true : false;
-            gq.mtp_loaded        = qwen4_session_mtp_ready(sv->sess) ? true : false;
+            gq.mtp_loaded        = (!gq.dflash_loaded && qwen4_session_mtp_ready(sv->sess)) ? true : false;
+            if (gq.dflash_loaded && !gq.mtp_loaded) {
+                /* No separate MTP fallback: let exact roofline sp_d > 1.0 gate DFlash2 instead of H100's 3.5 MTP-crossover floor. */
+                gpol.tau_dflash_min = 1.6;
+            }
             gq.ema_tau_dflash    = (sv->ema_tau_dflash > 0.0) ? sv->ema_tau_dflash : 4.5;
             gq.ema_accept_mtp    = (sv->ema_accept_mtp > 0.0) ? sv->ema_accept_mtp : 0.72;
             gq.temperature       = (double)sp_cfg.temperature;
@@ -10198,6 +10230,9 @@ static void handle_completions(ServerState *sv, int fd,
     q4_atomic_store_int(&sv->sv_mu_held, 1);
     q4_atomic_store_int(&sv->engine_busy, 1);
     apply_request_tenant_policy_locked(sv, &req_tc, wall_epoch_ms());
+    /* Mirror batched-path EMA recovery so a low-accept prior turn never permanently disables DFlash2/MTP. */
+    if (sv->ema_accept_mtp < 0.55) sv->ema_accept_mtp = 0.65;
+    if (sv->ema_tau_dflash < 3.8)  sv->ema_tau_dflash = 4.2;
 
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
     int max_ctx = qwen4_session_max_ctx(sv->sess);

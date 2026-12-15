@@ -2791,7 +2791,9 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
     for (int i = 0; i < s->n_lora_binds; i++) {
         if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 2 && !binds[i].is_zero) {
             s->lora_in_dispatch = 1;
-            pm_barrier(b);
+            /* w_a reads x_buf -> s->lora_r_buf, completely disjoint from w's write to y_buf unless in-place;
+               dispatching w_a concurrently with w avoids a full GPU barrier stall per LoRA projection. */
+            if (x_buf == y_buf) pm_barrier(b);
             st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
             if (st == PM_OK) {
                 pm_barrier(b);
@@ -10584,16 +10586,26 @@ int qwen4_peek_step_signals(const Qwen4Session *s, int32_t close_tok_id, Qwen4St
     }
 
     float m1 = -FLT_MAX, m2 = -FLT_MAX;
-    for (int v = 0; v < V; v++) {
+    int v = 0;
+    for (; v + 3 < V; v += 4) {
+        float l0 = lg[v], l1 = lg[v + 1], l2 = lg[v + 2], l3 = lg[v + 3];
+        if (l0 > m1) { m2 = m1; m1 = l0; } else if (l0 > m2) { m2 = l0; }
+        if (l1 > m1) { m2 = m1; m1 = l1; } else if (l1 > m2) { m2 = l1; }
+        if (l2 > m1) { m2 = m1; m1 = l2; } else if (l2 > m2) { m2 = l2; }
+        if (l3 > m1) { m2 = m1; m1 = l3; } else if (l3 > m2) { m2 = l3; }
+    }
+    for (; v < V; v++) {
         float lv = lg[v];
         if (lv > m1) { m2 = m1; m1 = lv; }
         else if (lv > m2) { m2 = lv; }
     }
     if (m1 <= -1e30f) return -1;
+    const float cut = m1 - 12.0f;
     double sum_e = 0.0, sum_p_logp = 0.0;
-    for (int v = 0; v < V; v++) {
-        float d = lg[v] - m1;
-        if (d > -20.0f) {
+    for (int i = 0; i < V; i++) {
+        float lv = lg[i];
+        if (lv > cut) {
+            float d = lv - m1;
             double e = (double)expf(d);
             sum_e += e;
             sum_p_logp += e * (double)d;
@@ -13886,6 +13898,18 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
     s->pos = P + a + 1;
     s->mrope_pos += a + 1;
     s->logits_valid_at = s->pos;
+    if (v_lg_mode == 4 && s->topk_val && s->topk_idx && s->topk_rsum) {
+        if (a > 0) {
+            memmove(pm_contents(s->topk_val),
+                    (const float *)pm_contents(s->topk_val) + (size_t)a * QWEN4_TOPK_K,
+                    QWEN4_TOPK_K * sizeof(float));
+            memmove(pm_contents(s->topk_idx),
+                    (const uint32_t *)pm_contents(s->topk_idx) + (size_t)a * QWEN4_TOPK_K,
+                    QWEN4_TOPK_K * sizeof(uint32_t));
+            ((float *)pm_contents(s->topk_rsum))[0] = ((const float *)pm_contents(s->topk_rsum))[a];
+        }
+        s->topk_valid_at = s->pos;
+    }
     if (out_accepted_tokens) {
         for (int j = 0; j < a; j++) out_accepted_tokens[j] = draft_toks[j];
     }
@@ -14613,6 +14637,18 @@ int qwen4_step_mtp_ext(Qwen4Session *s,
     }
     s->mrope_pos += a + 1;
     s->logits_valid_at = s->pos;
+    if (v_lg_mode == 4 && s->topk_val && s->topk_idx && s->topk_rsum) {
+        if (term_slot > 0) {
+            memmove(pm_contents(s->topk_val),
+                    (const float *)pm_contents(s->topk_val) + (size_t)term_slot * QWEN4_TOPK_K,
+                    QWEN4_TOPK_K * sizeof(float));
+            memmove(pm_contents(s->topk_idx),
+                    (const uint32_t *)pm_contents(s->topk_idx) + (size_t)term_slot * QWEN4_TOPK_K,
+                    QWEN4_TOPK_K * sizeof(uint32_t));
+            ((float *)pm_contents(s->topk_rsum))[0] = ((const float *)pm_contents(s->topk_rsum))[term_slot];
+        }
+        s->topk_valid_at = s->pos;
+    }
     s->batch_logits_ptr = NULL;
     s->batch_logits_at = -1;
 
@@ -14647,7 +14683,8 @@ int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *
 
     int32_t tok0 = 1;
     if (tok0 >= (int)s->gguf.hp.n_vocab) tok0 = 0;
-    int32_t ext2[2] = { tok0, tok0 };
+    const int cal_k = s->dflash_ready ? 7 : 2;
+    int32_t ext_cal[7] = { tok0, tok0, tok0, tok0, tok0, tok0, tok0 };
     int32_t acc[8];
     int32_t bonus = 0;
     Qwen4SampleParams greedy_sp;
@@ -14656,7 +14693,7 @@ int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *
 
     for (int w = 0; w < 2; w++) {
         if (qwen4_step(s, tok0, 1) != 0) { qwen4_session_reset(s); return -1; }
-        if (qwen4_step_mtp_ext(s, tok0, 2, 3, ext2, 2, 0, NULL, NULL,
+        if (qwen4_step_mtp_ext(s, tok0, cal_k, 3, ext_cal, cal_k, 0, NULL, NULL,
                                &greedy_sp, NULL, acc, &bonus, NULL, NULL) < 0) {
             qwen4_session_reset(s);
             return -1;
@@ -14671,15 +14708,15 @@ int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *
 
     double t1 = q4_now_ms();
     for (int i = 0; i < 2; i++) {
-        if (qwen4_step_mtp_ext(s, tok0, 2, 3, ext2, 2, 0, NULL, NULL,
+        if (qwen4_step_mtp_ext(s, tok0, cal_k, 3, ext_cal, cal_k, 0, NULL, NULL,
                                &greedy_sp, NULL, acc, &bonus, NULL, NULL) < 0) {
             qwen4_session_reset(s);
             return -1;
         }
     }
-    double ver2_ms = (q4_now_ms() - t1) * 0.5;
+    double ver_ms = (q4_now_ms() - t1) * 0.5;
 
-    double gamma_ms = (ver2_ms - base_ms) * 0.5;
+    double gamma_ms = (ver_ms - base_ms) / (double)cal_k;
     if (gamma_ms < 0.0) gamma_ms = 0.0;
     if (base_ms < 0.05) base_ms = 0.05;
 
