@@ -4654,7 +4654,7 @@ tpu_ds41_emit_decode_attn_fn :: (out:[]u8,w:[]TpuMlirWriter,c:TpuDs41Config) #ef
 //   - Verify mode (is_verify): processes S = verify_len tokens at arbitrary %pos, tracking comp_carry & chist -> 8 outputs
 tpu_ds41_emit_batched_attn_fn_impl :: (out:[]u8,w:[]TpuMlirWriter,c:TpuDs41Config,S:int,is_verify:bool) #effects(all) {
     L:=c.n_layers;
-    Hs:=ifx is_verify then 1 else (S/2);
+    Hs:=ifx (S>=2) then (S/2) else 1;
     h:=c.hidden;
     d:=c.head_dim;
     rd:=c.rope_dim;
