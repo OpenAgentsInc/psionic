@@ -71,6 +71,7 @@ Q4CL_NUM_DOTDOT    :: 9;  // saw `<digits>..` -> next byte MUST be `<`
 Q4CL_DIRECTIVE     :: 10; // saw `#` in code -> depth-aware legal Coax directives
 Q4CL_EFFECTS_LIST  :: 11; // inside `#effects(...)` -> closed 9-capability vocabulary
 Q4CL_MEMBER_ACCESS :: 12; // right after `<known_sym>.` -> constrained to valid members / `.count`
+Q4CL_ARR_LIT_OPEN  :: 13; // right after `[N] Type.` -> ONLY `[` is legal (forbids `[N] Type.{`)
 
 // Fence-matching progress inside Q4CM_PROSE
 Q4CF_MID_LINE      :: 0;
@@ -181,6 +182,9 @@ Q4CoaxState :: struct {
     after_for: bool;
     after_effects_dir: bool;   // just finished `#effects` -> `(` enters Q4CL_EFFECTS_LIST
     in_type_arr_len: bool;     // saw `[` in type/literal position -> first digit cannot be `'0'` (E0357)
+    arr_lit_stage: int;        // 0=none, 1=inside [N], 2=closed [N], 3=saw [N] Type (`.` forces `[`)
+    num_base: int;             // 0=dec, 1=leading '0', 2=hex(0x), 3=bin(0b)
+    word_in_type_pos: bool;    // word started right after `:`, `>`, or `(` (type/cast position)
     prev_byte: u8;
     prev_raw: u8;
     op_eq_run: int;
@@ -531,6 +535,19 @@ q4cm_is_foreign_val_kw :: (w: [] const u8, wlen: int) -> bool #effects(all) {
     return false;
 }
 
+// Rust/C primitive integer type names that do not exist in Coax (Coax uses s8..s64, u8..u64, int).
+q4cm_is_foreign_int_type :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    if q4cm_word_eq(w, wlen, "i8")    { return true; }
+    if q4cm_word_eq(w, wlen, "i16")   { return true; }
+    if q4cm_word_eq(w, wlen, "i32")   { return true; }
+    if q4cm_word_eq(w, wlen, "i64")   { return true; }
+    if q4cm_word_eq(w, wlen, "i128")  { return true; }
+    if q4cm_word_eq(w, wlen, "u128")  { return true; }
+    if q4cm_word_eq(w, wlen, "isize") { return true; }
+    if q4cm_word_eq(w, wlen, "usize") { return true; }
+    return false;
+}
+
 q4cm_enter_code :: (st: [] Q4CoaxState) #effects(all) {
     st[0].mode = Q4CM_CODE;
     st[0].lex = Q4CL_NORMAL;
@@ -543,6 +560,9 @@ q4cm_enter_code :: (st: [] Q4CoaxState) #effects(all) {
     st[0].after_for = false;
     st[0].after_effects_dir = false;
     st[0].in_type_arr_len = false;
+    st[0].arr_lit_stage = 0;
+    st[0].num_base = 0;
+    st[0].word_in_type_pos = false;
     st[0].prev_byte = 0;
     st[0].prev_raw = '\n';
     st[0].op_eq_run = 0;
@@ -610,6 +630,16 @@ q4cm_flush_word :: (st: [] Q4CoaxState, next_b: u8) -> bool #effects(all) {
     if next_b != '.' && next_b != '(' && q4cm_is_foreign_val_kw(st[0].word[..], wlen) {
         return false;
     }
+    if st[0].word_in_type_pos && next_b != '.' && q4cm_is_foreign_int_type(st[0].word[..], wlen) {
+        return false; // Rust types `i128`/`i64`/`usize` are invalid in Coax type/cast positions (E0302)
+    }
+
+    // Track `[N] Type.` array literal stage: if we just closed `[N]` and read an element type name, advance to stage 3
+    if st[0].arr_lit_stage == 2 {
+        st[0].arr_lit_stage = 3;
+    } else if st[0].arr_lit_stage == 3 {
+        st[0].arr_lit_stage = 0;
+    }
 
     // --- Tier-3 In-Stream Declaration Harvesting ---
     sy: [1] Q4CoaxSymTab;
@@ -660,6 +690,7 @@ q4cm_flush_word :: (st: [] Q4CoaxState, next_b: u8) -> bool #effects(all) {
     st[0].word_len = 0;
     st[0].word_at_stmt_start = false;
     st[0].word_after_empty_brack = false;
+    st[0].word_in_type_pos = false;
     st[0].after_for = was_for;
     if !was_else { st[0].stmt_start = false; }
     return true;
@@ -837,6 +868,24 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         return false;
     }
 
+    // --- Array literal `[N] Type.[` opener: ONLY `[` is legal after `[N] Type.` (forbids `[N] Type.{`) ---
+    if lex == Q4CL_ARR_LIT_OPEN {
+        if b == '[' {
+            if st[0].depth >= Q4CD_MAX_DEPTH { return false; }
+            st[0].stack[st[0].depth] = ']';
+            st[0].depth += 1;
+            st[0].lex = Q4CL_NORMAL;
+            st[0].arr_lit_stage = 0;
+            st[0].saw_lbrack = true;
+            st[0].after_empty_brack = false;
+            st[0].last_id_len = 0;
+            st[0].prev_byte = '[';
+            st[0].prev_raw = '[';
+            return true;
+        }
+        return false;
+    }
+
     // --- Number dot & range disambiguation (`1.` forbidden; `0..` forces `<`) ---
     if lex == Q4CL_NUM_DOT {
         if q4cm_is_digit(b) {
@@ -949,22 +998,64 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         // Fall through to process delimiter byte `b` in Q4CL_NORMAL!
     }
 
-    // --- Number integer scan ---
+    // --- Number integer scan (enforces exact Coax base rules; bans Rust suffixes like `10000i128` / `10u32`) ---
     if st[0].lex == Q4CL_NUM_INT {
-        if q4cm_is_digit(b) || b == '_' || b == 'x' || b == 'X' || b == 'b' || b == 'B' ||
-           (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == 'e' || b == 'E' {
+        if st[0].num_base == 1 && (b == 'x' || b == 'X') {
+            st[0].num_base = 2;
             st[0].prev_byte = b;
             st[0].prev_raw = b;
             return true;
         }
-        if b == '.' {
-            st[0].lex = Q4CL_NUM_DOT;
-            st[0].prev_byte = '.';
-            st[0].prev_raw = '.';
+        if st[0].num_base == 1 && (b == 'b' || b == 'B') {
+            st[0].num_base = 3;
+            st[0].prev_byte = b;
+            st[0].prev_raw = b;
             return true;
         }
-        st[0].lex = Q4CL_NORMAL;
-        // Fall through to process `b` in Q4CL_NORMAL!
+        if st[0].num_base == 2 {
+            if q4cm_is_digit(b) || b == '_' || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+                st[0].prev_byte = b;
+                st[0].prev_raw = b;
+                return true;
+            }
+            if q4cm_is_alpha(b) { return false; }
+            st[0].lex = Q4CL_NORMAL;
+            st[0].num_base = 0;
+        } else if st[0].num_base == 3 {
+            if b == '0' || b == '1' || b == '_' {
+                st[0].prev_byte = b;
+                st[0].prev_raw = b;
+                return true;
+            }
+            if q4cm_is_ident(b) { return false; }
+            st[0].lex = Q4CL_NORMAL;
+            st[0].num_base = 0;
+        } else {
+            if q4cm_is_digit(b) || b == '_' {
+                st[0].num_base = 0;
+                st[0].prev_byte = b;
+                st[0].prev_raw = b;
+                return true;
+            }
+            if b == '.' {
+                st[0].lex = Q4CL_NUM_DOT;
+                st[0].num_base = 0;
+                st[0].prev_byte = '.';
+                st[0].prev_raw = '.';
+                return true;
+            }
+            if b == 'e' || b == 'E' {
+                st[0].lex = Q4CL_NORMAL;
+                st[0].num_base = 0;
+                st[0].prev_byte = b;
+                st[0].prev_raw = b;
+                return true;
+            }
+            if q4cm_is_alpha(b) { return false; } // Rejects `10000i128`, `10u32`, `5i64`!
+            st[0].lex = Q4CL_NORMAL;
+            st[0].num_base = 0;
+        }
+        // Fall through to process delimiter `b` in Q4CL_NORMAL!
     }
 
     // --- Q4CL_NORMAL ---
@@ -978,14 +1069,14 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         if b == '0' { return false; }
     }
 
-    // Enforce range upper-bound start after `..<` (ban `=`, `'`, `"`, `;`, `{`, `}`, `,`, `)`, `]`)
+    // Enforce strict range upper-bound start after `..<` (ONLY digits, ident start, `-`, or `(`!)
     if st[0].after_range_lt {
         if b == ' ' || b == '\t' {
             st[0].prev_raw = b;
             return true;
         }
         st[0].after_range_lt = false;
-        if b == '=' || b == '\'' || b == '"' || b == ';' || b == '{' || b == '}' || b == ',' || b == ')' || b == ']' {
+        if !(q4cm_is_digit(b) || q4cm_is_alpha(b) || b == '-' || b == '(') {
             return false;
         }
     }
@@ -1017,6 +1108,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         st[0].word_len = 1;
         st[0].word_at_stmt_start = st[0].stmt_start;
         st[0].word_after_empty_brack = st[0].after_empty_brack;
+        st[0].word_in_type_pos = (st[0].prev_byte == ':' || st[0].prev_byte == '>' || st[0].prev_byte == '(' || st[0].prev_byte == ']');
         st[0].at_line_start = false;
         st[0].op_eq_run = 0;
         st[0].op_colon_run = 0;
@@ -1029,6 +1121,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         return true;
     } else if q4cm_is_digit(b) {
         st[0].lex = Q4CL_NUM_INT;
+        st[0].num_base = ifx b == '0' then 1 else 0;
         st[0].at_line_start = false;
         st[0].stmt_start = false;
         st[0].after_empty_brack = false;
@@ -1060,6 +1153,16 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
     }
 
     st[0].at_line_start = false;
+
+    // Array literal `[N] Type.` -> ONLY `[` may follow (bans `[1] Ring4.{ a }`, E0201!)
+    if b == '.' && st[0].arr_lit_stage == 3 {
+        st[0].lex = Q4CL_ARR_LIT_OPEN;
+        st[0].arr_lit_stage = 0;
+        st[0].last_id_len = 0;
+        st[0].prev_byte = '.';
+        st[0].prev_raw = '.';
+        return true;
+    }
 
     // Member access `.` after a known identifier -> enter Q4CL_MEMBER_ACCESS!
     if b == '.' && st[0].last_id_len > 0 && st[0].prev_raw != '.' {
@@ -1228,6 +1331,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
             // Zero-length array type check (`[0]` illegal in type/literal position!)
             if q4cm_is_type_lbrack_prev(st[0].prev_byte) {
                 st[0].in_type_arr_len = true;
+                st[0].arr_lit_stage = 1;
             }
         }
         if b == '{' {
@@ -1255,6 +1359,15 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         if st[0].stack[st[0].depth - 1] != b { return false; }
         st[0].depth -= 1;
         st[0].after_empty_brack = (b == ']' && st[0].saw_lbrack);
+        if b == ']' {
+            if st[0].arr_lit_stage == 1 && !st[0].saw_lbrack {
+                st[0].arr_lit_stage = 2; // closed `[N]` fixed array type -> watch for `Type.[`
+            } else {
+                st[0].arr_lit_stage = 0;
+            }
+        } else {
+            st[0].arr_lit_stage = 0;
+        }
         st[0].saw_lbrack = false;
         st[0].after_effects_dir = false;
         st[0].stmt_start = (b == '}');
@@ -1274,6 +1387,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
         st[0].dh_expect_field = true;
     }
     if b == ';' || b == ',' {
+        st[0].arr_lit_stage = 0;
         if st[0].dh_state == Q4DH_VAR_COLON || st[0].dh_state == Q4DH_VAR_WALRUS {
             st[0].dh_state = Q4DH_NONE;
         }
@@ -1335,6 +1449,14 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
     if st[0].lex == Q4CL_NUM_DOTDOT {
         if q4_coax_step_byte(st, '<') {
             out_bytes[0] = '<';
+            return 1;
+        }
+        return 0;
+    }
+
+    if st[0].lex == Q4CL_ARR_LIT_OPEN {
+        if q4_coax_step_byte(st, '[') {
+            out_bytes[0] = '[';
             return 1;
         }
         return 0;
@@ -1498,8 +1620,20 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     #assert !q4cm_accepts(true, "let x := 5;\n");
     #assert !q4cm_accepts(true, "foo :: () { for (i := 0; i < 10; i += 1) {} }\n");
     #assert !q4cm_accepts(true, "foo :: () { for i: 0..<=10 {} }\n");
+    #assert !q4cm_accepts(true, "foo :: () { for i: 0..<>10 {} }\n");
     #assert !q4cm_accepts(true, "foo :: () { for i: 0..<'1'0 {} }\n");
     #assert !q4cm_accepts(true, "foo :: () -> f64 { return 1. ; }\n");
+
+    // Reject Rust integer suffixes (`10000i128`, `10u32`), Rust int types (`i128`, `usize`), and `[N] Type.{` array literals!
+    #assert !q4cm_accepts(true, "f :: () -> int #pure { return 10000i128; }\n");
+    #assert !q4cm_accepts(true, "f :: () -> int #pure { return 10u32; }\n");
+    #assert !q4cm_accepts(true, "f :: (x: i128) -> int #pure { return 0; }\n");
+    #assert !q4cm_accepts(true, "f :: (x: int) -> int #pure { return cast(i128) x; }\n");
+    #assert q4cm_accepts(true, "f :: () -> u32 #pure { return 0xff_u; }\n") == false;
+    #assert q4cm_accepts(true, "f :: () -> u32 #pure { return 0xdead_beef; }\n");
+    #assert q4cm_accepts(true, "f :: () -> u32 #pure { return 0b1010_0101; }\n");
+    #assert !q4cm_accepts(true, "R :: struct { x: int = 0; }\nf :: () { a := R.{}; arr := [1] R.{ a }; }\n");
+    #assert q4cm_accepts(true, "R :: struct { x: int = 0; }\nf :: () { a := R.{}; arr := [1] R.[ a ]; }\n");
 
     // Prefix-sound depth-aware directive rejection: `#fo` rejected IMMEDIATELY at depth > 0 (no dead-end!)
     st: [1] Q4CoaxState;

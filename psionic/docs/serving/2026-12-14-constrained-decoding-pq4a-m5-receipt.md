@@ -100,3 +100,27 @@ Added Tier-3 semantic/symbol constraints directly into `psionic/lib/qwen4/constr
 | **C0** Unconstrained | `False` | `551` | `7,154.4 ms` (`77.0 tok/s`) | `0` | `0 µs` (`0.00`) | `E0201` |
 | **C1** Tier-3 + `coax_symbols` | **`True` (FIRST-SHOT PASS!)** | `552` | **`6,944.0 ms` (`79.5 tok/s`, faster!)** | **`9`** | **`17 µs` (`0.03`)** | **`[]` (0 errors)** |
 
+---
+
+## 5. Tier-3.5 Upgrade (`..<` Bounds, `[N] Type.[` Array Literals & Banning Rust Int Types/Suffixes)
+
+Added 4 surgical Coax lexical/type guards directly into `psionic/lib/qwen4/constrained-decode.coax`:
+1. Strict `..<` upper-bound start (only `[ \t0-9A-Za-z_(-]` allowed after `..<`, eliminating `..<>` / `..<=` / `..<'1'`).
+2. Fixed-array literal opener `Q4CL_ARR_LIT_OPEN`: after `[N] Type.`, ONLY `[` is legal (banning `[1] Ring4.{ a }` and jump-forwarding `[` in 0 GPU steps).
+3. Exact Coax base-aware integer lexer (`0x` hex, `0b` binary, decimal — banning Rust integer suffixes like `10000i128` / `10u32` while preserving `1.5f32` floats).
+4. Rust primitive integer type ban (`i8`/`i16`/`i32`/`i64`/`i128`/`u128`/`isize`/`usize`) in type/cast positions (`:`, `->`, `cast(`, `]`).
+
+### Full Progression Across All 8 Coax Tasks (`PQ4A` + `DFlash2 B=8`, Apple M5 Max Metal 4)
+
+| Iteration | Turn-1 Pass | 3-Turn Pass | Total Turns | Total Tokens | Total Decode Time | Total Wall Time | Effective `tok/s` | Mask CPU (`µs/tok`) |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **B0** Unconstrained | `1/8` (`12.5%`) | `4/8` (`50.0%`) | `21` | `17,317` | `126.29 s` | `138.34 s` | `137.1` | `0.00` |
+| **B1** Tier-2 Syntax (`6fc53f5e`) | `1/8` (`12.5%`) | `6/8` (`75.0%`) | `17` | `13,211` | `113.78 s` | `128.07 s` | `116.1` | `0.73` |
+| **B2** Tier-3 Symbols (`3ff92111`) | `1/8` (`12.5%`) | `6/8` (`75.0%`) | `17` | `14,421` | `116.29 s` | `127.27 s` | `124.0` | `0.47` |
+| **B3** Tier-3.5 | **`2/8` (`25.0%`, `2×`)** | **`7/8` (`87.5%`, `+37.5 pp`)** | **`15` (`-28.6%`)** | **`12,443` (`-28.1%`)** | **`92.01 s` (`-27.1%`)** | **`99.61 s` (`1.39×` faster)** | **`135.2` (`98.6%` of B0)** | **`0.40` (`5.0 ms` total)** |
+
+- **Turn-1 wins:** `clamp_i64` flipped to **Turn-1 PASS** (`419` tok, `2.68 s` @ `156.2 tok/s` vs `B0`'s 3 turns / `1,126` tok / `6.68 s` = `2.49×` faster, `-62.8%` tokens).
+- **FAIL → PASS flips:** `vec2_struct` (`2.14×` faster, `-51%` tokens), `parse_union` (`2` turns), and `authority_fee_policy` (`2` turns, `0` Rust `i128` errors).
+- **Only remaining non-pass task (`ring_push_pop`):** compiled cleanly past `[1] Ring4.[...]` and reached `#test` execution (`E0406` runtime wraparound assertion).
+
+
