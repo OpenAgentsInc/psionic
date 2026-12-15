@@ -1270,12 +1270,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
     char dtag[96];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v5",
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v6",
                  (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v5",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v6",
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     }
@@ -1363,7 +1363,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char ptag[96];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1402,7 +1402,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
             char sctag[96];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
                      sc_len, (long long)kv_b_main,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                      eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1431,7 +1431,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char sltag[96];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
                  (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
                  eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1468,7 +1468,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[96];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -1491,7 +1491,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[96];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v5",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v6",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1523,7 +1523,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[96];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_v5",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_v6",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag, (int)total_reps,
