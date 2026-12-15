@@ -30,6 +30,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -71,6 +72,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _OPENMP
@@ -1353,12 +1355,18 @@ struct ServeCliConfig {
     int max_ctx = 4096;
     int long_prefill_chunk = -1; /* -1 => auto via #authority tpu_q4_default_long_prefill_chunk (1024 v5e, 2048 v6e) */
     int think_budget = 0;      /* >0: default per-slot <think> token cap before graceful \n</think>\n\n */
+    bool think_budget_wrapup = false; /* Inject Qwen ThinkingBudgetProcessor graceful wrap-up sentence before </think> */
+    bool loop_guard = false;          /* --loop-guard: 256-tok sliding-window 4-gram (>=3x) & 8x tail-run anti-loop penalty */
     int think_budget_low = 0;  /* optional effort-specific caps */
     int think_budget_med = 0;
     int think_budget_high = 0;
     int norm_add_one = -1; /* -1=auto, 0=off, 1=on */
     bool moe_int8 = true;
     std::string weight_quant = "moe-int8"; /* "moe-int8"|"int8"|"moe-int4"|"int4"|"fp8"|"moe-fp8"|"bf16"|"nvfp4" */
+    std::string nvfp4_scales_path;         /* Optional clean-room STEM activation-calibrated NVFP4 scales (Q4NVFP4S) */
+    std::string nvfp4_model_dir;           /* Optional ModelOpt pre-quantized NVFP4 safetensors dir (RadixArk/Qwen4-35B-A3B-NVFP4) */
+    float nvfp4_gptq_scale = 1.00f;        /* Proximal/Ledoit-Wolf shrinkage step in [0, 1] for gate_up_proj GPTQ */
+    float nvfp4_dn_gptq_scale = 0.00f;     /* Proximal/Ledoit-Wolf shrinkage step in [0, 1] for down_proj GPTQ */
     int moe_dense_min_n = 8;   /* RC-07: token-compacted bucketed MoE active for N >= 8 */
     bool tp_attn = true;
     int kv_tile = 512;
@@ -1397,9 +1405,611 @@ struct ServeCliConfig {
     double tpu_hourly_usd = 11.33;
 };
 
+/* Block-16 Actorder Cholesky GPTQ factor builder from clean-room STEM FP64 input Hessian H_in [D * D]:
+   1. Orders 16-column NVFP4 hardware micro-blocks descending by block trace sum_{j=0..15} H[16b+j, 16b+j],
+      and orders the 16 columns within each micro-block descending by H[c, c] -> perm_out[0..D-1].
+      Because perm_out[16*pb .. 16*pb+15] stays strictly inside hardware block b = blk_order[pb],
+      every quantized row remains 100% bit-exact hardware NVFP4 (1 UE4M3 scale per 16 contiguous cols).
+   2. Computes damped FP64 Cholesky H_perm + damp*I = L L^T, H_perm^-1 = L^-T L^-1 = C_low C_low^T,
+      and emits G_perm_out[p * D + k] = -(C_low[k, p] / C_low[p, p]) for k > p (0 for k <= p). */
+static inline bool q4_compute_gptq_actorder_prop_f64(
+    const double *H_in, int D, double damp_rel, int32_t *perm_out, float *G_perm_out
+) {
+    if (!H_in || !perm_out || !G_perm_out || D < 16 || (D % 16) != 0) return false;
+    const int NB = D / 16;
+    std::vector<std::pair<double, int>> blk_scores((size_t)NB);
+    double trace_sum = 0.0;
+    for (int b = 0; b < NB; b++) {
+        double bt = 0.0;
+        for (int j = 0; j < 16; j++) {
+            int c = 16 * b + j;
+            double d = H_in[(size_t)c * (size_t)D + (size_t)c];
+            if (!std::isfinite(d) || d < 0.0) return false;
+            bt += d;
+        }
+        blk_scores[(size_t)b] = { -bt, b };
+        trace_sum += bt;
+    }
+    std::sort(blk_scores.begin(), blk_scores.end());
+    for (int pb = 0; pb < NB; pb++) {
+        int orig_b = blk_scores[(size_t)pb].second;
+        std::pair<double, int> cols16[16];
+        for (int j = 0; j < 16; j++) {
+            int c = 16 * orig_b + j;
+            cols16[j] = { -H_in[(size_t)c * (size_t)D + (size_t)c], c };
+        }
+        std::sort(cols16, cols16 + 16);
+        for (int j = 0; j < 16; j++) perm_out[16 * pb + j] = (int32_t)cols16[j].second;
+    }
+
+    const double mean_diag = (trace_sum > 1e-18) ? (trace_sum / (double)D) : 1.0;
+    const double damp = ((damp_rel > 1e-6) ? damp_rel : 0.01) * mean_diag;
+    std::vector<double> Hp((size_t)D * (size_t)D, 0.0);
+    for (int p1 = 0; p1 < D; p1++) {
+        int c1 = perm_out[p1];
+        for (int p2 = 0; p2 < D; p2++) {
+            int c2 = perm_out[p2];
+            Hp[(size_t)p1 * (size_t)D + (size_t)p2] =
+                0.5 * (H_in[(size_t)c1 * (size_t)D + (size_t)c2] + H_in[(size_t)c2 * (size_t)D + (size_t)c1]);
+        }
+        Hp[(size_t)p1 * (size_t)D + (size_t)p1] += damp;
+    }
+
+    /* 1. Lower-triangular Cholesky: Hp = L * L^T */
+    std::vector<double> L((size_t)D * (size_t)D, 0.0);
+    for (int i = 0; i < D; i++) {
+        const double *Li = L.data() + (size_t)i * (size_t)D;
+        for (int j = 0; j <= i; j++) {
+            const double *Lj = L.data() + (size_t)j * (size_t)D;
+            double s = Hp[(size_t)i * (size_t)D + (size_t)j];
+            for (int k = 0; k < j; k++) s -= Li[k] * Lj[k];
+            if (i == j) {
+                if (!(s > 1e-24)) return false;
+                L[(size_t)i * (size_t)D + (size_t)i] = sqrt(s);
+            } else {
+                L[(size_t)i * (size_t)D + (size_t)j] = s / Lj[j];
+            }
+        }
+    }
+
+    /* 2. Invert lower-triangular L -> Linv (lower-triangular) */
+    std::vector<double> Linv((size_t)D * (size_t)D, 0.0);
+    for (int i = 0; i < D; i++) {
+        double inv_ii = 1.0 / L[(size_t)i * (size_t)D + (size_t)i];
+        Linv[(size_t)i * (size_t)D + (size_t)i] = inv_ii;
+        for (int j = 0; j < i; j++) {
+            double s = 0.0;
+            for (int k = j; k < i; k++) {
+                s += L[(size_t)i * (size_t)D + (size_t)k] * Linv[(size_t)k * (size_t)D + (size_t)j];
+            }
+            Linv[(size_t)i * (size_t)D + (size_t)j] = -s * inv_ii;
+        }
+    }
+    L.clear(); L.shrink_to_fit();
+
+    /* 3. Form Hinv = Linv^T * Linv */
+    std::vector<double> Hinv((size_t)D * (size_t)D, 0.0);
+    for (int i = 0; i < D; i++) {
+        for (int j = i; j < D; j++) {
+            double s = 0.0;
+            for (int k = j; k < D; k++) {
+                s += Linv[(size_t)k * (size_t)D + (size_t)i] * Linv[(size_t)k * (size_t)D + (size_t)j];
+            }
+            Hinv[(size_t)i * (size_t)D + (size_t)j] = s;
+            Hinv[(size_t)j * (size_t)D + (size_t)i] = s;
+        }
+    }
+    Linv.clear(); Linv.shrink_to_fit();
+
+    /* 4. Lower-triangular Cholesky of Hinv: Hinv = Clow * Clow^T (so U = Clow^T has Hinv = U^T * U) */
+    std::vector<double> Clow((size_t)D * (size_t)D, 0.0);
+    for (int i = 0; i < D; i++) {
+        const double *Ci = Clow.data() + (size_t)i * (size_t)D;
+        for (int j = 0; j <= i; j++) {
+            const double *Cj = Clow.data() + (size_t)j * (size_t)D;
+            double s = Hinv[(size_t)i * (size_t)D + (size_t)j];
+            for (int k = 0; k < j; k++) s -= Ci[k] * Cj[k];
+            if (i == j) {
+                if (!(s > 1e-30)) return false;
+                Clow[(size_t)i * (size_t)D + (size_t)i] = sqrt(s);
+            } else {
+                Clow[(size_t)i * (size_t)D + (size_t)j] = s / Cj[j];
+            }
+        }
+    }
+
+    memset(G_perm_out, 0, (size_t)D * (size_t)D * sizeof(float));
+    for (int p = 0; p < D; p++) {
+        double diag_p = Clow[(size_t)p * (size_t)D + (size_t)p];
+        /* Store exact OBQ Schur-complement inverse-Hessian diagonal 1 / Clow[p,p]^2 on diagonal */
+        G_perm_out[(size_t)p * (size_t)D + (size_t)p] = (float)(1.0 / (diag_p * diag_p));
+        for (int k = p + 1; k < D; k++) {
+            G_perm_out[(size_t)p * (size_t)D + (size_t)k] =
+                (float)(-Clow[(size_t)k * (size_t)D + (size_t)p] / diag_p);
+        }
+    }
+    return true;
+}
+
+/* Clean-room STEM activation-calibrated NVFP4 per-channel input, SwiGLU intermediate & GPTQ factors */
+struct Nvfp4StemScales {
+    static constexpr uint64_t MAGIC = 0x51344E5646503453ULL; /* "Q4NVFP4S" */
+    uint32_t version = 1;
+    int32_t n_layers = 0;
+    int32_t n_experts = 0;
+    int32_t d_model = 0;
+    int32_t d_ff = 0;
+    int64_t n_seqs = 0;
+    int64_t n_tokens = 0;
+    float ple_fp8_scale = 0.0f;
+    char corpus_sha256[65] = {0};
+    std::vector<float> in_rms;        /* [n_layers * d_model] */
+    std::vector<float> mid_rms;       /* [n_layers * n_experts * d_ff] */
+    std::vector<int32_t> act_perm;    /* [n_layers * d_model] when version >= 2 */
+    std::vector<float> gptq_g;        /* [n_layers * d_model * d_model] when version >= 2 */
+    std::vector<int16_t> dn_act_perm; /* [n_layers * n_experts * d_ff] when version >= 3 */
+    std::vector<float> dn_schur_wt;   /* [n_layers * n_experts * d_ff] when version >= 3 */
+    std::vector<uint16_t> dn_gptq_ut; /* [n_layers * n_experts * (d_ff*(d_ff-1)/2)] BF16 when version >= 3 */
+
+    size_t dn_ut_per_exp() const {
+        return (d_ff > 1) ? ((size_t)d_ff * (size_t)(d_ff - 1) / 2u) : 0u;
+    }
+
+    bool has_gptq() const {
+        return version >= 2 &&
+               act_perm.size() == (size_t)n_layers * (size_t)d_model &&
+               gptq_g.size() == (size_t)n_layers * (size_t)d_model * (size_t)d_model;
+    }
+
+    bool has_dn_gptq() const {
+        const size_t ne = (size_t)n_layers * (size_t)n_experts;
+        return version >= 3 && has_gptq() &&
+               dn_act_perm.size() == ne * (size_t)d_ff &&
+               dn_schur_wt.size() == ne * (size_t)d_ff &&
+               dn_gptq_ut.size() == ne * dn_ut_per_exp();
+    }
+
+    void unpack_dn_gptq(int il, int e, int32_t *perm_out, float *g_out) const {
+        const int FF = d_ff;
+        const size_t ie = (size_t)il * (size_t)n_experts + (size_t)e;
+        const int16_t *sp = dn_act_perm.data() + ie * (size_t)FF;
+        const float *sw = dn_schur_wt.data() + ie * (size_t)FF;
+        const uint16_t *sut = dn_gptq_ut.data() + ie * dn_ut_per_exp();
+        for (int p = 0; p < FF; p++) perm_out[p] = (int32_t)sp[p];
+        memset(g_out, 0, (size_t)FF * (size_t)FF * sizeof(float));
+        size_t u = 0;
+        for (int p = 0; p < FF; p++) {
+            g_out[(size_t)p * (size_t)FF + (size_t)p] = sw[p];
+            for (int k = p + 1; k < FF; k++) {
+                g_out[(size_t)p * (size_t)FF + (size_t)k] = q4_bf16_to_f32(sut[u++]);
+            }
+        }
+    }
+
+    bool valid_for(int L, int E, int D, int FF) const {
+        if (!(n_layers == L && n_experts == E && d_model == D && d_ff == FF &&
+              in_rms.size() == (size_t)L * (size_t)D &&
+              mid_rms.size() == (size_t)L * (size_t)E * (size_t)FF)) {
+            return false;
+        }
+        if (version >= 2 && !has_gptq()) return false;
+        if (version >= 3 && !has_dn_gptq()) return false;
+        return true;
+    }
+
+    bool save(const std::string &path) const {
+        if (n_layers <= 0 || n_experts <= 0 || d_model <= 0 || d_ff <= 0) return false;
+        if (!valid_for(n_layers, n_experts, d_model, d_ff)) return false;
+        std::string tmp = path + ".tmp";
+        FILE *f = fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        const uint64_t magic = MAGIC;
+        bool ok = (fwrite(&magic, 8, 1, f) == 1 &&
+                   fwrite(&version, 4, 1, f) == 1 &&
+                   fwrite(&n_layers, 4, 1, f) == 1 &&
+                   fwrite(&n_experts, 4, 1, f) == 1 &&
+                   fwrite(&d_model, 4, 1, f) == 1 &&
+                   fwrite(&d_ff, 4, 1, f) == 1 &&
+                   fwrite(&n_seqs, 8, 1, f) == 1 &&
+                   fwrite(&n_tokens, 8, 1, f) == 1 &&
+                   fwrite(&ple_fp8_scale, 4, 1, f) == 1 &&
+                   fwrite(corpus_sha256, 1, 64, f) == 64 &&
+                   fwrite(in_rms.data(), 4, in_rms.size(), f) == in_rms.size() &&
+                   fwrite(mid_rms.data(), 4, mid_rms.size(), f) == mid_rms.size());
+        if (ok && version >= 2) {
+            ok = (fwrite(act_perm.data(), 4, act_perm.size(), f) == act_perm.size() &&
+                  fwrite(gptq_g.data(), 4, gptq_g.size(), f) == gptq_g.size());
+        }
+        if (ok && version >= 3) {
+            ok = (fwrite(dn_act_perm.data(), 2, dn_act_perm.size(), f) == dn_act_perm.size() &&
+                  fwrite(dn_schur_wt.data(), 4, dn_schur_wt.size(), f) == dn_schur_wt.size() &&
+                  fwrite(dn_gptq_ut.data(), 2, dn_gptq_ut.size(), f) == dn_gptq_ut.size());
+        }
+        fflush(f);
+        fclose(f);
+        if (!ok) { (void)unlink(tmp.c_str()); return false; }
+        return rename(tmp.c_str(), path.c_str()) == 0;
+    }
+
+    bool load(const std::string &path) {
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint64_t magic = 0;
+        uint32_t ver = 0;
+        int32_t L = 0, E = 0, D = 0, FF = 0;
+        int64_t ns = 0, nt = 0;
+        float ps = 0.0f;
+        char csha[65] = {0};
+        bool ok = (fread(&magic, 8, 1, f) == 1 && magic == MAGIC &&
+                   fread(&ver, 4, 1, f) == 1 && (ver >= 1 && ver <= 3) &&
+                   fread(&L, 4, 1, f) == 1 && L > 0 && L <= 128 &&
+                   fread(&E, 4, 1, f) == 1 && E > 0 && E <= 1024 &&
+                   fread(&D, 4, 1, f) == 1 && D > 0 && D <= 16384 &&
+                   fread(&FF, 4, 1, f) == 1 && FF > 0 && FF <= 16384 &&
+                   fread(&ns, 8, 1, f) == 1 &&
+                   fread(&nt, 8, 1, f) == 1 &&
+                   fread(&ps, 4, 1, f) == 1 &&
+                   fread(csha, 1, 64, f) == 64);
+        if (!ok) { fclose(f); return false; }
+        std::vector<float> ir((size_t)L * (size_t)D);
+        std::vector<float> mr((size_t)L * (size_t)E * (size_t)FF);
+        ok = (fread(ir.data(), 4, ir.size(), f) == ir.size() &&
+              fread(mr.data(), 4, mr.size(), f) == mr.size());
+        std::vector<int32_t> ap;
+        std::vector<float> gg;
+        if (ok && ver >= 2) {
+            ap.resize((size_t)L * (size_t)D);
+            gg.resize((size_t)L * (size_t)D * (size_t)D);
+            ok = (fread(ap.data(), 4, ap.size(), f) == ap.size() &&
+                  fread(gg.data(), 4, gg.size(), f) == gg.size());
+        }
+        std::vector<int16_t> dap;
+        std::vector<float> dsw;
+        std::vector<uint16_t> dut;
+        if (ok && ver >= 3) {
+            const size_t ne = (size_t)L * (size_t)E;
+            const size_t ut_len = (FF > 1) ? ((size_t)FF * (size_t)(FF - 1) / 2u) : 0u;
+            dap.resize(ne * (size_t)FF);
+            dsw.resize(ne * (size_t)FF);
+            dut.resize(ne * ut_len);
+            ok = (fread(dap.data(), 2, dap.size(), f) == dap.size() &&
+                  fread(dsw.data(), 4, dsw.size(), f) == dsw.size() &&
+                  fread(dut.data(), 2, dut.size(), f) == dut.size());
+        }
+        fclose(f);
+        if (!ok) return false;
+        for (float v : ir) if (!std::isfinite(v) || v < 0.0f) return false;
+        for (float v : mr) if (!std::isfinite(v) || v < 0.0f) return false;
+        if (ver >= 2) {
+            for (int il = 0; il < L; il++) {
+                std::vector<uint8_t> seen((size_t)D, 0);
+                for (int d = 0; d < D; d++) {
+                    int32_t idx_c = ap[(size_t)il * (size_t)D + (size_t)d];
+                    if (idx_c < 0 || idx_c >= D || seen[(size_t)idx_c]) return false;
+                    seen[(size_t)idx_c] = 1;
+                }
+            }
+            for (float g : gg) if (!std::isfinite(g)) return false;
+        }
+        if (ver >= 3) {
+            const size_t ne = (size_t)L * (size_t)E;
+            for (size_t ie = 0; ie < ne; ie++) {
+                std::vector<uint8_t> seen((size_t)FF, 0);
+                for (int f_i = 0; f_i < FF; f_i++) {
+                    int32_t idx_c = (int32_t)dap[ie * (size_t)FF + (size_t)f_i];
+                    if (idx_c < 0 || idx_c >= FF || seen[(size_t)idx_c]) return false;
+                    seen[(size_t)idx_c] = 1;
+                }
+            }
+            for (float w : dsw) if (!std::isfinite(w) || w < 0.0f) return false;
+        }
+        version = ver; n_layers = L; n_experts = E; d_model = D; d_ff = FF;
+        n_seqs = ns; n_tokens = nt; ple_fp8_scale = (std::isfinite(ps) && ps > 0.0f) ? ps : 0.0f;
+        memcpy(corpus_sha256, csha, 64); corpus_sha256[64] = '\0';
+        in_rms.swap(ir);
+        mid_rms.swap(mr);
+        act_perm.swap(ap);
+        gptq_g.swap(gg);
+        dn_act_perm.swap(dap);
+        dn_schur_wt.swap(dsw);
+        dn_gptq_ut.swap(dut);
+        return true;
+    }
+};
+
+/* Exact ModelOpt 0.48 NVFP4 Safetensors Expert Loader (RadixArk/Qwen4-35B-A3B-NVFP4):
+   Directly mmaps packed E2M1 U8 weights + F8_E4M3FN/16 block scales + F32 weight_scale_2
+   (plus layers.1.ple.ple_embedding.ngram_embedding.weight_scale) and unpacks into BF16. */
+struct ModelOptNvfp4ProjRef {
+    const uint8_t *w_u8 = nullptr;
+    const uint8_t *sc_e4m3 = nullptr;
+    float ws2 = 0.0f;
+    bool has_w = false;
+    bool has_sc = false;
+    bool has_ws2 = false;
+};
+
+struct ModelOptNvfp4Experts {
+    struct ShardMmap {
+        int fd = -1;
+        size_t file_size = 0;
+        const uint8_t *base = nullptr;
+    };
+
+    int n_layers = 0;
+    int n_experts = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    float ple_fp8_scale = 0.0f;
+    float f8_e4m3fn_lut[256];
+    std::vector<ShardMmap> shards;
+    std::vector<ModelOptNvfp4ProjRef> refs; /* [n_layers * n_experts * 3] (0=gate, 1=up, 2=down) */
+
+    ModelOptNvfp4Experts() {
+        for (uint32_t b = 0; b < 256u; b++) {
+            uint32_t s = (b >> 7) & 1u;
+            uint32_t e = (b >> 3) & 0xFu;
+            uint32_t m = b & 0x7u;
+            float val = 0.0f;
+            if (e == 0u) val = ldexpf((float)m, -9);
+            else if (e == 15u && m == 7u) val = 0.0f;
+            else val = ldexpf((float)(8u + m), (int)e - 10);
+            f8_e4m3fn_lut[b] = s ? -val : val;
+        }
+    }
+
+    void close() {
+        for (ShardMmap &sh : shards) {
+            if (sh.base && sh.base != MAP_FAILED) munmap((void *)sh.base, sh.file_size);
+            if (sh.fd >= 0) ::close(sh.fd);
+        }
+        shards.clear();
+        refs.clear();
+        n_layers = n_experts = n_embd = n_ff = 0;
+        ple_fp8_scale = 0.0f;
+    }
+
+    ~ModelOptNvfp4Experts() { close(); }
+
+    void unpack_matrix_bf16(const ModelOptNvfp4ProjRef &pr, uint16_t *dst_bf16, int rows, int cols) const {
+        static const float e2m1_lut[16] = {
+             0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        const int n_blk = cols / 16;
+        const int row_bytes = cols / 2;
+        const float ws2 = pr.ws2;
+        for (int r = 0; r < rows; r++) {
+            const uint8_t *wr = pr.w_u8 + (size_t)r * (size_t)row_bytes;
+            const uint8_t *sr = pr.sc_e4m3 + (size_t)r * (size_t)n_blk;
+            uint16_t *dr = dst_bf16 + (size_t)r * (size_t)cols;
+            for (int b = 0; b < n_blk; b++) {
+                float eff = f8_e4m3fn_lut[sr[b]] * ws2;
+                const uint8_t *wb = wr + b * 8;
+                uint16_t *db = dr + b * 16;
+                for (int k = 0; k < 8; k++) {
+                    uint8_t byte = wb[k];
+                    db[2 * k]     = q4_f32_to_bf16(e2m1_lut[byte & 0xFu] * eff);
+                    db[2 * k + 1] = q4_f32_to_bf16(e2m1_lut[(byte >> 4) & 0xFu] * eff);
+                }
+            }
+        }
+    }
+
+    void unpack_expert_pair_bf16(int il, int e, uint16_t *d_gu, uint16_t *d_dn, int FF, int D) const {
+        const size_t base = ((size_t)il * (size_t)n_experts + (size_t)e) * 3u;
+        unpack_matrix_bf16(refs[base + 0u], d_gu, FF, D);
+        unpack_matrix_bf16(refs[base + 1u], d_gu + (size_t)FF * (size_t)D, FF, D);
+        unpack_matrix_bf16(refs[base + 2u], d_dn, D, FF);
+    }
+
+    bool parse_shard_file(const std::string &st_path, std::string &err) {
+        int fd = ::open(st_path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open ModelOpt safetensors: " + st_path; return false; }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 16) {
+            ::close(fd);
+            err = "invalid ModelOpt safetensors: " + st_path;
+            return false;
+        }
+        size_t fsz = (size_t)st.st_size;
+        const uint8_t *mb = (const uint8_t *)mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mb == MAP_FAILED) {
+            ::close(fd);
+            err = "mmap failed on: " + st_path;
+            return false;
+        }
+        ShardMmap sm; sm.fd = fd; sm.file_size = fsz; sm.base = mb;
+        shards.push_back(sm);
+
+        uint64_t hlen = 0;
+        memcpy(&hlen, mb, 8);
+        if (hlen == 0 || 8u + hlen > fsz) {
+            err = "corrupt safetensors header in: " + st_path;
+            return false;
+        }
+        const uint8_t *data_base = mb + 8u + hlen;
+        const char *hdr = (const char *)(mb + 8u);
+        const size_t hsz = (size_t)hlen;
+
+        size_t pos = 0;
+        auto skip_ws = [&]() { while (pos < hsz && (unsigned char)hdr[pos] <= ' ') pos++; };
+        auto parse_str = [&](std::string &out) -> bool {
+            skip_ws();
+            if (pos >= hsz || hdr[pos] != '"') return false;
+            pos++;
+            out.clear();
+            while (pos < hsz && hdr[pos] != '"') {
+                if (hdr[pos] == '\\' && pos + 1 < hsz) pos++;
+                out.push_back(hdr[pos++]);
+            }
+            if (pos >= hsz) return false;
+            pos++;
+            return true;
+        };
+        auto skip_obj_and_extract_offsets = [&](uint64_t &off0, uint64_t &off1, bool &got_offs) -> bool {
+            got_offs = false;
+            skip_ws();
+            if (pos >= hsz || hdr[pos] != '{') return false;
+            size_t obj_start = pos;
+            int depth = 1; pos++;
+            bool in_s = false;
+            while (pos < hsz && depth > 0) {
+                char c = hdr[pos++];
+                if (in_s) { if (c == '\\' && pos < hsz) pos++; else if (c == '"') in_s = false; }
+                else { if (c == '"') in_s = true; else if (c == '{') depth++; else if (c == '}') depth--; }
+            }
+            if (depth != 0) return false;
+            size_t obj_end = pos;
+            const char *needle = "\"data_offsets\"";
+            const size_t nlen = strlen(needle);
+            const char *found = nullptr;
+            if (obj_end - obj_start >= nlen) {
+                const char *end_s = hdr + obj_end - nlen;
+                for (const char *q = hdr + obj_start; q <= end_s; q++) {
+                    if (q[0] == '"' && memcmp(q, needle, nlen) == 0) { found = q; break; }
+                }
+            }
+            if (found) {
+                const char *p = found + strlen(needle);
+                const char *endp = hdr + obj_end;
+                while (p < endp && *p != '[') p++;
+                if (p < endp && *p == '[') {
+                    p++;
+                    char *ep1 = nullptr, *ep2 = nullptr;
+                    unsigned long long a = strtoull(p, &ep1, 10);
+                    if (ep1 && ep1 > p) {
+                        p = ep1;
+                        while (p < endp && (*p == ',' || (unsigned char)*p <= ' ')) p++;
+                        unsigned long long b = strtoull(p, &ep2, 10);
+                        if (ep2 && ep2 > p) { off0 = (uint64_t)a; off1 = (uint64_t)b; got_offs = true; }
+                    }
+                }
+            }
+            return true;
+        };
+
+        skip_ws();
+        if (pos >= hsz || hdr[pos] != '{') { err = "header not JSON object: " + st_path; return false; }
+        pos++;
+        std::string key;
+        while (pos < hsz) {
+            skip_ws();
+            if (pos < hsz && hdr[pos] == '}') break;
+            if (!parse_str(key)) { err = "bad key in: " + st_path; return false; }
+            skip_ws();
+            if (pos >= hsz || hdr[pos] != ':') { err = "expected ':' in: " + st_path; return false; }
+            pos++;
+            uint64_t off0 = 0, off1 = 0;
+            bool got_offs = false;
+            if (!skip_obj_and_extract_offsets(off0, off1, got_offs)) {
+                err = "malformed tensor entry in: " + st_path;
+                return false;
+            }
+            skip_ws();
+            if (pos < hsz && hdr[pos] == ',') pos++;
+            if (!got_offs || off1 < off0 || 8u + hlen + off1 > fsz) continue;
+
+            const char *ks = key.c_str();
+            if (strncmp(ks, "model.language_model.", 21) == 0) ks += 21;
+            else if (strncmp(ks, "model.", 6) == 0) ks += 6;
+
+            if (strcmp(ks, "layers.1.ple.ple_embedding.ngram_embedding.weight_scale") == 0) {
+                if (off1 - off0 == 4u) {
+                    float sv = 0.0f;
+                    memcpy(&sv, data_base + off0, 4);
+                    if (std::isfinite(sv) && sv > 0.0f) ple_fp8_scale = sv;
+                }
+                continue;
+            }
+            if (strncmp(ks, "layers.", 7) != 0) continue;
+            char *ep = nullptr;
+            long il = strtol(ks + 7, &ep, 10);
+            if (!ep || il < 0 || il >= n_layers || strncmp(ep, ".mlp.experts.", 13) != 0) continue;
+            const char *es = ep + 13;
+            long e = strtol(es, &ep, 10);
+            if (!ep || e < 0 || e >= n_experts || *ep != '.') continue;
+            const char *ps = ep + 1;
+            int pidx = -1, exp_r = 0, exp_c = 0;
+            if (strncmp(ps, "gate_proj.", 10) == 0) { pidx = 0; ps += 10; exp_r = n_ff; exp_c = n_embd; }
+            else if (strncmp(ps, "up_proj.", 8) == 0) { pidx = 1; ps += 8; exp_r = n_ff; exp_c = n_embd; }
+            else if (strncmp(ps, "down_proj.", 10) == 0) { pidx = 2; ps += 10; exp_r = n_embd; exp_c = n_ff; }
+            else continue;
+
+            ModelOptNvfp4ProjRef &pr = refs[((size_t)il * (size_t)n_experts + (size_t)e) * 3u + (size_t)pidx];
+            uint64_t blen = off1 - off0;
+            if (strcmp(ps, "weight") == 0) {
+                if (blen != (uint64_t)exp_r * (uint64_t)(exp_c / 2)) {
+                    err = "unexpected weight byte size for " + key; return false;
+                }
+                pr.w_u8 = data_base + off0; pr.has_w = true;
+            } else if (strcmp(ps, "weight_scale") == 0) {
+                if (blen != (uint64_t)exp_r * (uint64_t)(exp_c / 16)) {
+                    err = "unexpected weight_scale byte size for " + key; return false;
+                }
+                pr.sc_e4m3 = data_base + off0; pr.has_sc = true;
+            } else if (strcmp(ps, "weight_scale_2") == 0) {
+                if (blen != 4u) { err = "unexpected weight_scale_2 size for " + key; return false; }
+                float sv = 0.0f;
+                memcpy(&sv, data_base + off0, 4);
+                if (!std::isfinite(sv) || sv < 0.0f) { err = "invalid weight_scale_2 for " + key; return false; }
+                pr.ws2 = sv; pr.has_ws2 = true;
+            }
+        }
+        return true;
+    }
+
+    bool load(const std::string &dir_path, int L, int E, int D, int FF, std::string &err) {
+        close();
+        if (L <= 0 || E <= 0 || D <= 0 || FF <= 0 || (D % 16) != 0 || (FF % 16) != 0) {
+            err = "invalid ModelOpt NVFP4 dimensions";
+            return false;
+        }
+        DIR *dp = opendir(dir_path.c_str());
+        if (!dp) { err = "cannot open --nvfp4-model-dir: " + dir_path; return false; }
+        std::vector<std::string> files;
+        struct dirent *de = nullptr;
+        while ((de = readdir(dp)) != nullptr) {
+            std::string fn = de->d_name;
+            if (fn.size() > 12 && fn.substr(fn.size() - 12) == ".safetensors") {
+                files.push_back(dir_path + "/" + fn);
+            }
+        }
+        closedir(dp);
+        std::sort(files.begin(), files.end());
+        if (files.empty()) { err = "no .safetensors shards found in: " + dir_path; return false; }
+
+        n_layers = L; n_experts = E; n_embd = D; n_ff = FF;
+        refs.assign((size_t)L * (size_t)E * 3u, ModelOptNvfp4ProjRef{});
+        for (const std::string &fp : files) {
+            if (!parse_shard_file(fp, err)) { close(); return false; }
+        }
+        for (int il = 0; il < L; il++) {
+            for (int e = 0; e < E; e++) {
+                for (int p = 0; p < 3; p++) {
+                    const ModelOptNvfp4ProjRef &pr = refs[((size_t)il * (size_t)E + (size_t)e) * 3u + (size_t)p];
+                    if (!pr.has_w || !pr.has_sc || !pr.has_ws2) {
+                        char mbuf[256];
+                        snprintf(mbuf, sizeof(mbuf), "missing ModelOpt NVFP4 tensor at layer=%d expert=%d proj=%d", il, e, p);
+                        err = mbuf;
+                        close();
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 struct Qwen4TpuEngine {
     ServeCliConfig cli;
     float e4m3_pos_tab[127];
+    float ple_fp8_scale = 1.0f;
+    bool nvfp4_calibrated = false;
+    bool nvfp4_modelopt_loaded = false;
+    Nvfp4StemScales nvfp4_scales;
+    ModelOptNvfp4Experts modelopt_nvfp4;
 
     void init_e4m3_table() {
         for (int c = 0; c < 127; c++) {
@@ -1709,6 +2319,345 @@ struct Qwen4TpuEngine {
             }
         }
     }
+
+    inline int upper_bound_e4m3_idx(float v) const {
+        if (!(v > 0.0f)) return 0;
+        if (v >= 448.0f) return 126;
+        int lo = 1, hi = 126;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (e4m3_pos_tab[mid] < v) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    inline float qdq_ple_fp8_val(float v) const {
+        const float ps = (ple_fp8_scale > 0.0f) ? ple_fp8_scale : 1.0f;
+        const float q = quant_dequant_e4m3_pos(fabsf(v) / ps) * ps;
+        return copysignf(q, v);
+    }
+
+    /* Activation-weighted ModelOpt 0.48 NVFP4 (E2M1 + optimal MSE UE4M3/16 + FP32 global scale) QDQ,
+       with optional ModelOpt AWQ-Lite per-channel pre_quant_scale s[c] in [2^-6, 2^+6] folded via single
+       FP32->BF16 rounding: q_bf16[r,c] = bf16(NVFP4_QDQ(w[r,c] * s[c]) / s[c]). */
+    double nvfp4_qdq_matrix_calibrated(const float *src, uint16_t *dst, int rows, int cols,
+                                       const float *col_rms, const float *pre_scale = nullptr) const {
+        const size_t n = (size_t)rows * (size_t)cols;
+        float amax = 0.0f;
+        for (int r = 0; r < rows; r++) {
+            const float *sr = src + (size_t)r * (size_t)cols;
+            for (int c = 0; c < cols; c++) {
+                float sc = pre_scale ? pre_scale[c] : 1.0f;
+                float av = fabsf(sr[c] * sc);
+                if (av > amax) amax = av;
+            }
+        }
+        if (!(amax > 0.0f)) {
+            if (dst) memset(dst, 0, n * sizeof(uint16_t));
+            return 0.0;
+        }
+        const float global_scale = amax / (6.0f * 448.0f);
+        const float inv_6g = 1.0f / (6.0f * global_scale);
+        double total_werr = 0.0;
+        for (int r = 0; r < rows; r++) {
+            const float *sr = src + (size_t)r * (size_t)cols;
+            uint16_t *dr = dst ? (dst + (size_t)r * (size_t)cols) : nullptr;
+            for (int c = 0; c < cols; c += 16) {
+                float bmax = 0.0f;
+                float w[16], wt2[16], inv_s[16], orig_wt2[16], orig_w[16];
+                for (int j = 0; j < 16; j++) {
+                    float sc = pre_scale ? pre_scale[c + j] : 1.0f;
+                    orig_w[j] = sr[c + j];
+                    w[j] = orig_w[j] * sc;
+                    inv_s[j] = 1.0f / sc;
+                    float av = fabsf(w[j]);
+                    if (av > bmax) bmax = av;
+                    float cr = (col_rms && col_rms[c + j] > 1e-6f) ? col_rms[c + j] : 1.0f;
+                    orig_wt2[j] = cr * cr;
+                    float r_cr = cr * inv_s[j];
+                    wt2[j] = r_cr * r_cr;
+                }
+                if (!(bmax > 0.0f)) {
+                    if (dr) for (int j = 0; j < 16; j++) dr[c + j] = 0;
+                    continue;
+                }
+                int c_base = upper_bound_e4m3_idx(bmax * inv_6g);
+                int c_lo = std::max(1, c_base - 4);
+                int c_hi = std::min(126, c_base + 10);
+                int best_ci = c_base;
+                double best_err = 1.0e300;
+                for (int ci = c_lo; ci <= c_hi; ci++) {
+                    float eff = e4m3_pos_tab[ci] * global_scale;
+                    if (!(eff > 0.0f)) continue;
+                    float inv_eff = 1.0f / eff;
+                    double err = 0.0;
+                    for (int j = 0; j < 16; j++) {
+                        float ax = fabsf(w[j]) * inv_eff;
+                        float m = (ax <= 0.25f) ? 0.0f :
+                                  (ax <  0.75f) ? 0.5f :
+                                  (ax <= 1.25f) ? 1.0f :
+                                  (ax <  1.75f) ? 1.5f :
+                                  (ax <= 2.50f) ? 2.0f :
+                                  (ax <  3.50f) ? 3.0f :
+                                  (ax <= 5.00f) ? 4.0f : 6.0f;
+                        float qv = copysignf(m * eff, w[j]);
+                        double d = (double)qv - (double)w[j];
+                        err += (double)wt2[j] * d * d;
+                    }
+                    if (err < best_err) { best_err = err; best_ci = ci; }
+                }
+                float eff = e4m3_pos_tab[best_ci] * global_scale;
+                float inv_eff = 1.0f / eff;
+                for (int j = 0; j < 16; j++) {
+                    float ax = fabsf(w[j]) * inv_eff;
+                    float m = (ax <= 0.25f) ? 0.0f :
+                              (ax <  0.75f) ? 0.5f :
+                              (ax <= 1.25f) ? 1.0f :
+                              (ax <  1.75f) ? 1.5f :
+                              (ax <= 2.50f) ? 2.0f :
+                              (ax <  3.50f) ? 3.0f :
+                              (ax <= 5.00f) ? 4.0f : 6.0f;
+                    uint16_t qb = q4_f32_to_bf16(copysignf(m * eff, w[j]) * inv_s[j]);
+                    if (dr) dr[c + j] = qb;
+                    double d_out = (double)q4_bf16_to_f32(qb) - (double)orig_w[j];
+                    total_werr += (double)orig_wt2[j] * d_out * d_out;
+                }
+            }
+        }
+        return total_werr;
+    }
+
+    /* ModelOpt NVFP4_AWQ_LITE_CFG per-matrix alpha search over {0.0, 0.25, 0.50, 0.65, 0.80}
+       with s[c] = clamp((col_rms[c] / gmean)^alpha, 2^-6, 2^+6) per #authority mxfp4.coax. */
+    void nvfp4_qdq_matrix_awq_lite(const float *wf, uint16_t *dst_bf16, int rows, int cols,
+                                   const float *col_rms) const {
+        if (!col_rms || rows <= 0 || cols <= 0) {
+            (void)nvfp4_qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        double log_sum = 0.0;
+        int pos_cnt = 0;
+        for (int c = 0; c < cols; c++) {
+            if (col_rms[c] > 1e-6f) { log_sum += log((double)col_rms[c]); pos_cnt++; }
+        }
+        if (pos_cnt == 0) {
+            (void)nvfp4_qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        const double gmean = exp(log_sum / (double)pos_cnt);
+        const int sample_rows = std::min(rows, 64);
+        const int stride = std::max(1, rows / sample_rows);
+        std::vector<float> sub_w((size_t)sample_rows * (size_t)cols);
+        for (int sr = 0; sr < sample_rows; sr++) {
+            int r = std::min(rows - 1, sr * stride);
+            memcpy(sub_w.data() + (size_t)sr * (size_t)cols,
+                   wf + (size_t)r * (size_t)cols, (size_t)cols * sizeof(float));
+        }
+
+        const float alphas[5] = { 0.0f, 0.25f, 0.50f, 0.65f, 0.80f };
+        float best_alpha = 0.0f;
+        double best_err = nvfp4_qdq_matrix_calibrated(sub_w.data(), nullptr, sample_rows, cols, col_rms, nullptr);
+        std::vector<float> cand_s((size_t)cols, 1.0f);
+        for (int ai = 1; ai < 5; ai++) {
+            float a = alphas[ai];
+            for (int c = 0; c < cols; c++) {
+                double ratio = (col_rms[c] > 1e-6f) ? ((double)col_rms[c] / gmean) : 1.0;
+                float sc = (float)pow(ratio, (double)a);
+                cand_s[(size_t)c] = std::max(0.015625f, std::min(64.0f, sc));
+            }
+            double err = nvfp4_qdq_matrix_calibrated(sub_w.data(), nullptr, sample_rows, cols, col_rms, cand_s.data());
+            if (err < best_err) { best_err = err; best_alpha = a; }
+        }
+
+        if (!(best_alpha > 0.0f)) {
+            (void)nvfp4_qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        for (int c = 0; c < cols; c++) {
+            double ratio = (col_rms[c] > 1e-6f) ? ((double)col_rms[c] / gmean) : 1.0;
+            float sc = (float)pow(ratio, (double)best_alpha);
+            cand_s[(size_t)c] = std::max(0.015625f, std::min(64.0f, sc));
+        }
+        (void)nvfp4_qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, cand_s.data());
+    }
+
+    /* Block-16 Actorder Cholesky GPTQ for hardware NVFP4 (E2M1 + UE4M3/16 + FP32 global_scale):
+       Quantizes 16-column hardware micro-blocks in descending block activation energy order,
+       chooses optimal UE4M3 scale on the exact post-compensation block weights, propagates
+       intra-block rounding error across the 16 columns, and updates remaining blocks via GEMM. */
+    void nvfp4_qdq_matrix_gptq_actorder(
+        const uint16_t *src_bf16, uint16_t *dst_bf16, int rows, int cols,
+        const float *act_rms, const int32_t *perm, const float *G_perm,
+        float gptq_step = 1.0f
+    ) const {
+        if (rows <= 0 || cols <= 0 || (cols % 16) != 0) return;
+        const size_t n = (size_t)rows * (size_t)cols;
+        if (!perm || !G_perm || !(gptq_step > 0.0f)) {
+            std::vector<float> wf(n);
+            for (size_t i = 0; i < n; i++) wf[i] = q4_bf16_to_f32(src_bf16[i]);
+            (void)nvfp4_qdq_matrix_calibrated(wf.data(), dst_bf16, rows, cols, act_rms, nullptr);
+            return;
+        }
+
+        float orig_amax = 0.0f;
+        std::vector<float> Wp(n);
+        for (int r = 0; r < rows; r++) {
+            const uint16_t *sr = src_bf16 + (size_t)r * (size_t)cols;
+            float *wr = Wp.data() + (size_t)r * (size_t)cols;
+            for (int p = 0; p < cols; p++) {
+                float v = q4_bf16_to_f32(sr[perm[p]]);
+                wr[p] = v;
+                float av = fabsf(v);
+                if (av > orig_amax) orig_amax = av;
+            }
+        }
+        if (!(orig_amax > 0.0f)) {
+            memset(dst_bf16, 0, n * sizeof(uint16_t));
+            return;
+        }
+
+        const float global_scale = (2.0f * orig_amax) / (6.0f * 448.0f);
+        const float inv_6g = 1.0f / (6.0f * global_scale);
+        /* Weight UE4M3 block scale search by exact Schur complement diagonal g_diag = ([H_perm^-1]_{p,p})^-1
+           across [c_base - 4 .. c_base + 10] when gptq_step >= 0.999, or marginal act_rms^2 across
+           [c_base - 3 .. c_base + 4] under Ledoit-Wolf shrunk step. */
+        const int c_down = (gptq_step >= 0.999f) ? 4 : 3;
+        const int c_up   = (gptq_step >= 0.999f) ? 10 : 4;
+        std::vector<float> swt_p((size_t)cols, 1.0f);
+        for (int p = 0; p < cols; p++) {
+            float wt_marg = 1.0f;
+            if (act_rms) {
+                float cr = act_rms[perm[p]];
+                wt_marg = (cr > 1e-6f) ? (cr * cr) : 1e-12f;
+            }
+            float g_diag = G_perm[(size_t)p * (size_t)cols + (size_t)p];
+            if (g_diag > 0.0f && std::isfinite(g_diag) && gptq_step >= 0.999f) {
+                swt_p[(size_t)p] = g_diag;
+            } else {
+                swt_p[(size_t)p] = wt_marg;
+            }
+        }
+
+        std::vector<float> Qp(n, 0.0f);
+        std::vector<float> Delta_blk((size_t)rows * 16u, 0.0f);
+
+        for (int p0 = 0; p0 < cols; p0 += 16) {
+            const float *swt_blk = swt_p.data() + (size_t)p0;
+            for (int r = 0; r < rows; r++) {
+                float *wb = Wp.data() + (size_t)r * (size_t)cols + (size_t)p0;
+                float *qb = Qp.data() + (size_t)r * (size_t)cols + (size_t)p0;
+                float *db = Delta_blk.data() + (size_t)r * 16u;
+
+                float bmax = 0.0f;
+                for (int j = 0; j < 16; j++) {
+                    float av = fabsf(wb[j]);
+                    if (av > bmax) bmax = av;
+                }
+                float eff = 0.0f;
+                if (bmax > 0.0f) {
+                    int c_base = upper_bound_e4m3_idx(bmax * inv_6g);
+                    int c_lo = std::max(1, c_base - c_down);
+                    int c_hi = std::min(126, c_base + c_up);
+                    int best_ci = c_base;
+                    double best_err = 1.0e300;
+                    for (int ci = c_lo; ci <= c_hi; ci++) {
+                        float cand_eff = e4m3_pos_tab[ci] * global_scale;
+                        if (!(cand_eff > 0.0f)) continue;
+                        float inv_e = 1.0f / cand_eff;
+                        float w_try[16];
+                        for (int j = 0; j < 16; j++) w_try[j] = wb[j];
+                        double err = 0.0;
+                        for (int j = 0; j < 16; j++) {
+                            float wv = w_try[j];
+                            float ax = fabsf(wv) * inv_e;
+                            float m = (ax <= 0.25f) ? 0.0f :
+                                      (ax <  0.75f) ? 0.5f :
+                                      (ax <= 1.25f) ? 1.0f :
+                                      (ax <  1.75f) ? 1.5f :
+                                      (ax <= 2.50f) ? 2.0f :
+                                      (ax <  3.50f) ? 3.0f :
+                                      (ax <= 5.00f) ? 4.0f : 6.0f;
+                            float qv = copysignf(m * cand_eff, wv);
+                            float delta = wv - qv;
+                            err += (double)swt_blk[j] * (double)delta * (double)delta;
+                            float sdelta = gptq_step * delta;
+                            const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                            for (int j2 = j + 1; j2 < 16; j2++) w_try[j2] += sdelta * gp[j2];
+                        }
+                        if (err < best_err) { best_err = err; best_ci = ci; }
+                    }
+                    eff = e4m3_pos_tab[best_ci] * global_scale;
+                }
+
+                if (!(eff > 0.0f)) {
+                    for (int j = 0; j < 16; j++) {
+                        qb[j] = 0.0f;
+                        float sdelta = gptq_step * wb[j];
+                        db[j] = sdelta;
+                        const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                        for (int j2 = j + 1; j2 < 16; j2++) wb[j2] += sdelta * gp[j2];
+                    }
+                } else {
+                    float inv_eff = 1.0f / eff;
+                    for (int j = 0; j < 16; j++) {
+                        float wv = wb[j];
+                        float ax = fabsf(wv) * inv_eff;
+                        float m = (ax <= 0.25f) ? 0.0f :
+                                  (ax <  0.75f) ? 0.5f :
+                                  (ax <= 1.25f) ? 1.0f :
+                                  (ax <  1.75f) ? 1.5f :
+                                  (ax <= 2.50f) ? 2.0f :
+                                  (ax <  3.50f) ? 3.0f :
+                                  (ax <= 5.00f) ? 4.0f : 6.0f;
+                        float qv = copysignf(m * eff, wv);
+                        qb[j] = qv;
+                        float sdelta = gptq_step * (wv - qv);
+                        db[j] = sdelta;
+                        const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                        for (int j2 = j + 1; j2 < 16; j2++) wb[j2] += sdelta * gp[j2];
+                    }
+                }
+            }
+
+            const int rem = cols - (p0 + 16);
+            if (rem > 0) {
+                for (int r = 0; r < rows; r++) {
+                    float *w_rem = Wp.data() + (size_t)r * (size_t)cols + (size_t)(p0 + 16);
+                    const float *db = Delta_blk.data() + (size_t)r * 16u;
+                    for (int j = 0; j < 16; j++) {
+                        float delta = db[j];
+                        if (delta == 0.0f) continue;
+                        const float *g_rem = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)(p0 + 16);
+                        for (int k = 0; k < rem; k++) {
+                            w_rem[k] += delta * g_rem[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int r = 0; r < rows; r++) {
+            const float *qr = Qp.data() + (size_t)r * (size_t)cols;
+            uint16_t *dr = dst_bf16 + (size_t)r * (size_t)cols;
+            for (int p = 0; p < cols; p++) {
+                dr[perm[p]] = q4_f32_to_bf16(qr[p]);
+            }
+        }
+    }
+
+    void nvfp4_quantize_expert_pair_calibrated(
+        const uint16_t *s_gu, uint16_t *d_gu,
+        const uint16_t *s_dn, uint16_t *d_dn,
+        int FF, int D, const float *in_rms, const float *mid_rms,
+        const int32_t *in_perm = nullptr, const float *in_gptq_g = nullptr,
+        const int32_t *dn_perm = nullptr, const float *dn_gptq_g = nullptr,
+        float gu_step = 1.0f, float dn_step = 1.0f
+    ) const {
+        nvfp4_qdq_matrix_gptq_actorder(s_gu, d_gu, FF, D, in_rms, in_perm, in_gptq_g, gu_step);
+        nvfp4_qdq_matrix_gptq_actorder(s_gu + (size_t)FF * (size_t)D, d_gu + (size_t)FF * (size_t)D, FF, D, in_rms, in_perm, in_gptq_g, gu_step);
+        nvfp4_qdq_matrix_gptq_actorder(s_dn, d_dn, D, FF, mid_rms, dn_perm, dn_gptq_g, dn_step);
+    }
     PtDeviceInfo dinfo{};
     size_t exec_devs = 1;
     PtQwen4Index idx{};
@@ -1738,6 +2687,7 @@ struct Qwen4TpuEngine {
     PtExecutable exe_prefill = nullptr;
     PtExecutable exe_prefill_long = nullptr;
     std::vector<int32_t> think_close_seq;
+    std::vector<int32_t> think_budget_close_seq;
     PtExecutable exe_dec_b1 = nullptr;
     PtExecutable exe_dec_b1_fast = nullptr;
     PtExecutable exe_dec_b4 = nullptr;
@@ -3396,6 +4346,98 @@ struct Qwen4TpuEngine {
             fprintf(stderr, "[q4-serve] ple_bind_host failed: %s\n", ebuf);
             return false;
         }
+        if (cli.weight_quant == "nvfp4") {
+            nvfp4_calibrated = false;
+            nvfp4_modelopt_loaded = false;
+            ple_fp8_scale = 0.0f;
+            if (!cli.nvfp4_model_dir.empty()) {
+                std::string merr;
+                double tm0 = now_sec();
+                if (!modelopt_nvfp4.load(cli.nvfp4_model_dir, 40, (int)mcfg.n_expert, (int)mcfg.n_embd, (int)mcfg.n_ff_exp, merr)) {
+                    fprintf(stderr, "[q4-serve] Failed loading --nvfp4-model-dir (%s): %s\n", cli.nvfp4_model_dir.c_str(), merr.c_str());
+                    return false;
+                }
+                nvfp4_modelopt_loaded = true;
+                nvfp4_calibrated = true;
+                if (modelopt_nvfp4.ple_fp8_scale > 0.0f) ple_fp8_scale = modelopt_nvfp4.ple_fp8_scale;
+                fprintf(stderr, "[q4-serve] Indexed exact ModelOpt NVFP4 shards from %s (%zu shards, ple_fp8_scale=%.10f) in %.2fs\n",
+                        cli.nvfp4_model_dir.c_str(), modelopt_nvfp4.shards.size(), (double)ple_fp8_scale, now_sec() - tm0);
+            }
+            std::string sc_path = nvfp4_modelopt_loaded ? std::string() : cli.nvfp4_scales_path;
+            if (!nvfp4_modelopt_loaded && sc_path.empty() && !cli.cache_dir.empty()) {
+                std::string cand = cli.cache_dir + "/nvfp4_stem_scales.bin";
+                if (access(cand.c_str(), R_OK) == 0) sc_path = cand;
+            }
+            if (!nvfp4_modelopt_loaded && sc_path.empty() && access("/mnt/q4/data/nvfp4_stem_scales.bin", R_OK) == 0) {
+                sc_path = "/mnt/q4/data/nvfp4_stem_scales.bin";
+            }
+            if (!sc_path.empty()) {
+                if (!nvfp4_scales.load(sc_path) ||
+                    !nvfp4_scales.valid_for(40, (int)mcfg.n_expert, (int)mcfg.n_embd, (int)mcfg.n_ff_exp)) {
+                    if (!cli.nvfp4_scales_path.empty()) {
+                        fprintf(stderr, "[q4-serve] Invalid or unreadable --nvfp4-scales file: %s\n", sc_path.c_str());
+                        return false;
+                    }
+                } else {
+                    nvfp4_calibrated = true;
+                    if (nvfp4_scales.ple_fp8_scale > 0.0f) ple_fp8_scale = nvfp4_scales.ple_fp8_scale;
+                    fprintf(stderr, "[q4-serve] Loaded clean-room STEM NVFP4 scales %s (ver=%u, gptq=%s, seqs=%lld, toks=%lld, ple_fp8_scale=%.10f, corpus_sha256=%.16s...)\n",
+                            sc_path.c_str(), (unsigned)nvfp4_scales.version, nvfp4_scales.has_gptq() ? "true" : "false",
+                            (long long)nvfp4_scales.n_seqs, (long long)nvfp4_scales.n_tokens,
+                            (double)ple_fp8_scale, nvfp4_scales.corpus_sha256);
+                }
+            }
+            if (!(ple_fp8_scale > 0.0f)) {
+                std::string ps_cache = cli.cache_dir.empty() ? "" : (cli.cache_dir + "/ple_fp8_scale_v1.bin");
+                if (!ps_cache.empty()) {
+                    FILE *pf = fopen(ps_cache.c_str(), "rb");
+                    if (pf) {
+                        uint64_t mg = 0; float sv = 0.0f;
+                        if (fread(&mg, 8, 1, pf) == 1 && mg == 0x5134504C45465038ULL &&
+                            fread(&sv, 4, 1, pf) == 1 && std::isfinite(sv) && sv > 0.0f) {
+                            ple_fp8_scale = sv;
+                        }
+                        fclose(pf);
+                    }
+                }
+                if (!(ple_fp8_scale > 0.0f)) {
+                    double ts0 = now_sec();
+                    float ple_amax = 0.0f;
+                    const int64_t n_sh = ple_host.ple_shards;
+                    const size_t elems_per_sh = (size_t)ple_host.rows_per_shard * (size_t)ple_host.head_dim;
+                    #pragma omp parallel for reduction(max:ple_amax) schedule(static)
+                    for (int64_t s = 0; s < n_sh; s++) {
+                        const uint8_t *p = ple_host.shard_ptrs[s];
+                        PtQwen4StDtype dt = ple_host.shard_dtypes[s];
+                        float loc_max = 0.0f;
+                        if (p && dt == PT_Q4_ST_BF16) {
+                            const uint16_t *u16 = (const uint16_t *)p;
+                            uint16_t max_u = 0;
+                            for (size_t i = 0; i < elems_per_sh; i++) {
+                                uint16_t mag = (uint16_t)(u16[i] & 0x7FFFu);
+                                if (mag < 0x7F80u && mag > max_u) max_u = mag;
+                            }
+                            loc_max = q4_bf16_to_f32(max_u);
+                        }
+                        if (loc_max > ple_amax) ple_amax = loc_max;
+                    }
+                    ple_fp8_scale = (ple_amax > 0.0f) ? (ple_amax / 448.0f) : 1.0f;
+                    if (!ps_cache.empty() && ple_amax > 0.0f) {
+                        FILE *pf = fopen(ps_cache.c_str(), "wb");
+                        if (pf) {
+                            uint64_t mg = 0x5134504C45465038ULL;
+                            fwrite(&mg, 8, 1, pf);
+                            fwrite(&ple_fp8_scale, 4, 1, pf);
+                            fclose(pf);
+                        }
+                    }
+                    fprintf(stderr, "[q4-serve] Scanned 128-shard PLE amax=%.6f -> ModelOpt ple_fp8_scale=%.10f in %.2fs\n",
+                            ple_amax, ple_fp8_scale, now_sec() - ts0);
+                } else {
+                    fprintf(stderr, "[q4-serve] Loaded cached ModelOpt ple_fp8_scale=%.10f\n", ple_fp8_scale);
+                }
+            }
+        }
         std::string tpath = cli.tokenizer_path.empty() ? (cli.model_dir + "/tiktoken.model") : cli.tokenizer_path;
         if (qwen4_tokenizer_load_tiktoken(&tok, tpath.c_str(), ebuf, sizeof(ebuf)) != QWEN4_OK) {
             fprintf(stderr, "[q4-serve] tokenizer load failed (%s): %s\n", tpath.c_str(), ebuf);
@@ -3409,6 +4451,16 @@ struct Qwen4TpuEngine {
                 think_close_seq.assign(tc_buf, tc_buf + tc_n);
             } else {
                 think_close_seq = { 198, QWEN4_TOK_THINK_CLOSE, 198 };
+            }
+            /* Keep graceful \n</think>\n\n by default, or official Qwen ThinkingBudgetProcessor wrap-up cue when --think-budget-wrapup */
+            think_budget_close_seq = think_close_seq;
+            if (cli.think_budget_wrapup) {
+                const char *twrap = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
+                int32_t tw_buf[64] = {0};
+                size_t tw_n = 0;
+                if (qwen4_tokenize_segment(&tok, twrap, strlen(twrap), 1, tw_buf, 60, &tw_n) == QWEN4_OK && tw_n > 0) {
+                    think_budget_close_seq.assign(tw_buf, tw_buf + tw_n);
+                }
             }
         }
         fprintf(stderr, "[q4-serve] Loaded index (%zu shards, %zu tensors, PLE=%.2f GiB host RAM / 0 B HBM) & 248K tokenizer (think_close_seq=%zu toks) in %.2fs\n",
@@ -4082,6 +5134,18 @@ struct Qwen4TpuEngine {
                 snprintf(nm, sizeof(nm), "%slayers.%d.mlp.shared_expert.down_proj.weight", pfx, il);
                 if (!load_tensor_bf16_into(idx, nm, (size_t)D * SF, shd.data() + (size_t)il * D * SF)) return false;
 
+                if (cli.weight_quant == "nvfp4" && nvfp4_modelopt_loaded) {
+                    #pragma omp parallel for schedule(static)
+                    for (int e = 0; e < E; e++) {
+                        size_t r = (size_t)(e / EL);
+                        size_t le = (size_t)(e % EL);
+                        uint16_t *d_gu = gu_sh_bf16[r].data() + (size_t)il * gu_layer_shard + le * (size_t)(2 * FF) * (size_t)D;
+                        uint16_t *d_dn = dn_sh_bf16[r].data() + (size_t)il * dn_layer_shard + le * (size_t)D * (size_t)FF;
+                        modelopt_nvfp4.unpack_expert_pair_bf16(il, e, d_gu, d_dn, FF, D);
+                    }
+                    continue;
+                }
+
                 const void *gu_ptr = nullptr, *dn_ptr = nullptr;
                 snprintf(nm, sizeof(nm), "%slayers.%d.mlp.experts.gate_up_proj", pfx, il);
                 const PtQwen4TensorEntry *te_gu = pt_qwen4_index_find(&idx, nm, &gu_ptr);
@@ -4160,19 +5224,35 @@ struct Qwen4TpuEngine {
                         pack_moe_fp8_row(src, FF, dst_q, dn_sc_sh[r][(size_t)il * dn_sc_layer_shard + (size_t)row]);
                     }
                 } else if (cli.weight_quant == "nvfp4") {
-                    /* Exact ModelOpt 0.48 per-expert split {gate, up, down}_proj NVFP4 QDQ */
+                    /* Clean-room STEM Block-16 Actorder Cholesky GPTQ + MSE UE4M3/16 NVFP4 QDQ */
+                    const float *lay_in_rms = nvfp4_calibrated ? (nvfp4_scales.in_rms.data() + (size_t)il * (size_t)D) : nullptr;
+                    const float *lay_mid_base = nvfp4_calibrated ? (nvfp4_scales.mid_rms.data() + (size_t)il * (size_t)E * (size_t)FF) : nullptr;
+                    const bool use_gptq = nvfp4_calibrated && nvfp4_scales.has_gptq();
+                    const bool use_dn_gptq = nvfp4_calibrated && nvfp4_scales.has_dn_gptq();
+                    const int32_t *lay_perm = use_gptq ? (nvfp4_scales.act_perm.data() + (size_t)il * (size_t)D) : nullptr;
+                    const float *lay_gptq_g = use_gptq ? (nvfp4_scales.gptq_g.data() + (size_t)il * (size_t)D * (size_t)D) : nullptr;
                     #pragma omp parallel for schedule(static)
                     for (int e = 0; e < E; e++) {
                         size_t r = (size_t)(e / EL);
                         size_t le = (size_t)(e % EL);
                         const uint16_t *s_gu = gu_u16 + (size_t)e * (size_t)(2 * FF) * (size_t)D;
                         uint16_t *d_gu = gu_sh_bf16[r].data() + (size_t)il * gu_layer_shard + le * (size_t)(2 * FF) * (size_t)D;
-                        nvfp4_qdq_matrix(s_gu, d_gu, FF, D);
-                        nvfp4_qdq_matrix(s_gu + (size_t)FF * (size_t)D, d_gu + (size_t)FF * (size_t)D, FF, D);
-
                         const uint16_t *s_dn = dn_u16 + (size_t)e * (size_t)D * (size_t)FF;
                         uint16_t *d_dn = dn_sh_bf16[r].data() + (size_t)il * dn_layer_shard + le * (size_t)D * (size_t)FF;
-                        nvfp4_qdq_matrix(s_dn, d_dn, D, FF);
+                        const float *exp_mid_rms = lay_mid_base ? (lay_mid_base + (size_t)e * (size_t)FF) : nullptr;
+                        std::vector<int32_t> exp_dn_perm;
+                        std::vector<float> exp_dn_g;
+                        if (use_dn_gptq) {
+                            exp_dn_perm.resize((size_t)FF);
+                            exp_dn_g.resize((size_t)FF * (size_t)FF);
+                            nvfp4_scales.unpack_dn_gptq(il, e, exp_dn_perm.data(), exp_dn_g.data());
+                        }
+                        nvfp4_quantize_expert_pair_calibrated(
+                            s_gu, d_gu, s_dn, d_dn, FF, D, lay_in_rms, exp_mid_rms,
+                            lay_perm, lay_gptq_g,
+                            use_dn_gptq ? exp_dn_perm.data() : nullptr,
+                            use_dn_gptq ? exp_dn_g.data() : nullptr,
+                            cli.nvfp4_gptq_scale, cli.nvfp4_dn_gptq_scale);
                     }
                 } else {
                     #pragma omp parallel for schedule(static)
@@ -4252,6 +5332,7 @@ struct Qwen4TpuEngine {
                 for (size_t r = 0; r < exec_devs; r++) { gu_ptrs[r] = gu_sh_bf16[r].data(); dn_ptrs[r] = dn_sh_bf16[r].data(); }
                 if (!upload_sharded_parallel(gu_ptrs.data(), PJRT_Buffer_Type_BF16, dgu, 4, &wt[32])) return false;
                 if (!upload_sharded_parallel(dn_ptrs.data(), PJRT_Buffer_Type_BF16, ddn, 4, &wt[33])) return false;
+                if (nvfp4_modelopt_loaded) modelopt_nvfp4.close();
             }
             if (pt_upload_replicated(exec_devs, shgt.data(), PJRT_Buffer_Type_BF16, dshgt, 3, &wt[34]) != PT_OK) return false;
             if (pt_upload_replicated(exec_devs, shg.data(), PJRT_Buffer_Type_BF16, dshf, 3, &wt[35]) != PT_OK) return false;
@@ -4779,10 +5860,15 @@ struct Qwen4TpuEngine {
             return false;
         }
         memcpy(dst_pd, tmp + (size_t)(n - 1) * pd, pd * sizeof(uint16_t));
-        if (cli.weight_quant == "nvfp4") {
+        /* Per #authority safetensors-bridge.coax Sensitivity Ladder, BF16 ple.* stays bit-exact BF16;
+           only apply scaled FP8 QDQ when source PLE shards on disk are F8_E4M3. */
+        if (cli.weight_quant == "nvfp4" && ple_host.ple_shards > 0 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_BF16 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_F16 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_F32) {
             for (size_t i = 0; i < pd; i++) {
                 float v = q4_bf16_to_f32(dst_pd[i]);
-                dst_pd[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
+                dst_pd[i] = q4_f32_to_bf16(qdq_ple_fp8_val(v));
             }
         }
         return true;
@@ -4806,7 +5892,7 @@ struct Qwen4TpuEngine {
             lead = std::min(pos_start, 2);
             wtok.assign(prompt_ids + (pos_start - lead), prompt_ids + n_tot);
         }
-        if (out_ple.size() < (size_t)count * PD) out_ple.resize((size_t)count * PD);
+        out_ple.resize((size_t)count * PD);
         if (count >= 128) {
             const int ng_ov = (int)std::max<int64_t>(2, ple_host.ngram_size);
             const int n_chunks = 16;
@@ -4857,11 +5943,14 @@ struct Qwen4TpuEngine {
             if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE slice gather failed: %s\n", perr); return false; }
             memcpy(out_ple.data(), tmp.data() + (size_t)lead * PD, (size_t)count * PD * sizeof(uint16_t));
         }
-        if (cli.weight_quant == "nvfp4") {
+        if (cli.weight_quant == "nvfp4" && ple_host.ple_shards > 0 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_BF16 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_F16 &&
+            ple_host.shard_dtypes[0] != PT_Q4_ST_F32) {
             const size_t tot = out_ple.size();
             for (size_t i = 0; i < tot; i++) {
                 float v = q4_bf16_to_f32(out_ple[i]);
-                out_ple[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
+                out_ple[i] = q4_f32_to_bf16(qdq_ple_fp8_val(v));
             }
         }
         return true;
@@ -5688,6 +6777,109 @@ struct Qwen4TpuEngine {
         return ids[cut - 1];
     }
 
+    static int32_t sample_topk_penalized(
+        const int32_t *ids, const float *logits, int K,
+        double temperature, double top_p, int top_k,
+        double presence_penalty, double frequency_penalty,
+        const std::unordered_map<int32_t, int32_t> *gen_counts,
+        uint64_t &rng
+    ) {
+        if ((presence_penalty == 0.0 && frequency_penalty == 0.0) ||
+            gen_counts == nullptr || gen_counts->empty()) {
+            return sample_topk(ids, logits, K, temperature, top_p, top_k, rng);
+        }
+        int cap = (K > 256) ? 256 : K;
+        if (cap <= 0) return 0;
+        struct Cand { float lg; int32_t id; int rank; };
+        Cand cands[256];
+        for (int i = 0; i < cap; i++) {
+            float lg = logits[i];
+            auto it = gen_counts->find(ids[i]);
+            if (it != gen_counts->end() && it->second > 0) {
+                lg -= (float)presence_penalty + (float)it->second * (float)frequency_penalty;
+            }
+            cands[i] = {lg, ids[i], i};
+        }
+        std::sort(cands, cands + cap, [](const Cand &a, const Cand &b) {
+            if (a.lg != b.lg) return a.lg > b.lg;
+            return a.rank < b.rank;
+        });
+        int32_t s_ids[256];
+        float s_lg[256];
+        for (int i = 0; i < cap; i++) {
+            s_ids[i] = cands[i].id;
+            s_lg[i] = cands[i].lg;
+        }
+        return sample_topk(s_ids, s_lg, cap, temperature, top_p, top_k, rng);
+    }
+
+    static void apply_sliding_4gram_loop_guard(
+        const int32_t *full_tokens, int full_len, int prompt_limit,
+        const int32_t *in_ids, const float *in_logits, int K,
+        int32_t *out_ids, float *out_logits
+    ) {
+        int cap = (K > 256) ? 256 : K;
+        for (int i = 0; i < cap; i++) {
+            out_ids[i] = in_ids[i];
+            out_logits[i] = in_logits[i];
+        }
+        int gen_n = full_len - prompt_limit;
+        if (gen_n < 20 || cap <= 0) return;
+
+        const int w0 = std::max(prompt_limit, full_len - 512);
+        const int32_t p1 = full_tokens[full_len - 1];
+
+        /* 1. Single-token tail run >= 24 (never fires on 64-bit hex/binary literals <= 16 digits,
+              immediately breaks runaway " \ \ \ ..." ASCII padding loops) */
+        int tail_run = 1;
+        for (int j = full_len - 2; j >= w0 && full_tokens[j] == p1; j--) tail_run++;
+
+        /* 2. Exact 16-token prefix match (15-tok context + next_tok = 16-gram) >= 3 prior occurrences
+              in the last 512 generated tokens */
+        std::unordered_map<int32_t, int> ng16_hits;
+        if (full_len - w0 >= 16) {
+            const int32_t *ctx15 = full_tokens + (full_len - 15);
+            for (int j = w0; j <= full_len - 16; j++) {
+                bool eq = true;
+                for (int m = 0; m < 15; m++) {
+                    if (full_tokens[j + m] != ctx15[m]) { eq = false; break; }
+                }
+                if (eq) {
+                    ng16_hits[full_tokens[j + 15]] += 1;
+                    j += 15; /* non-overlapping 16-gram occurrences */
+                }
+            }
+        }
+        if (ng16_hits.empty() && tail_run < 24) return;
+
+        struct Cand { float lg; int32_t id; int rank; };
+        Cand cands[256];
+        bool changed = false;
+        for (int i = 0; i < cap; i++) {
+            float lg = in_logits[i];
+            int32_t cid = in_ids[i];
+            auto it = ng16_hits.find(cid);
+            if (it != ng16_hits.end() && it->second >= 3) {
+                lg -= 3.0f * (float)(it->second - 2);
+                changed = true;
+            }
+            if (cid == p1 && tail_run >= 24) {
+                lg -= 3.0f * (float)(tail_run - 23);
+                changed = true;
+            }
+            cands[i] = {lg, cid, i};
+        }
+        if (!changed) return;
+        std::sort(cands, cands + cap, [](const Cand &a, const Cand &b) {
+            if (a.lg != b.lg) return a.lg > b.lg;
+            return a.rank < b.rank;
+        });
+        for (int i = 0; i < cap; i++) {
+            out_ids[i] = cands[i].id;
+            out_logits[i] = cands[i].lg;
+        }
+    }
+
     /* Exact speculative rejection sampling against top-K target logits for greedy draft tokens.
        For greedy (temperature <= 1e-5 || top_k == 1): bit-exact greedy comparison.
        For stochastic sampling: accepts draft d with prob min(1, p_target(d)) and samples from
@@ -6287,6 +7479,8 @@ struct InferRequest {
     double temperature = 0.0;
     double top_p = 0.95;
     int top_k = 64;
+    double presence_penalty = 0.0;
+    double frequency_penalty = 0.0;
     int parse_mode = QWEN4_PARSE_ADAPTIVE;
     std::string tools_json;
     bool stream = false;
@@ -6333,6 +7527,21 @@ struct InferRequest {
     }
 };
 
+static inline bool tpu_q4_should_force_close_think_on_early_stop(
+    bool in_think,
+    bool think_close_forced,
+    bool is_stop_tok,
+    int gen_count,
+    int max_tokens,
+    int pos,
+    int max_ctx,
+    int close_seq_len) {
+    if (!in_think || think_close_forced || !is_stop_tok || close_seq_len <= 0) return false;
+    if (gen_count + close_seq_len >= max_tokens) return false;
+    if (pos + close_seq_len >= max_ctx - 1) return false;
+    return true;
+}
+
 struct ActiveSlot {
     bool busy = false;
     bool in_chunk_prefill = false;
@@ -6342,6 +7551,7 @@ struct ActiveSlot {
     int prefix_save_target = 0;
     bool prefix_saved = false;
     std::vector<int32_t> full_tokens;
+    std::unordered_map<int32_t, int32_t> gen_tok_counts;
     int32_t cur_tok = 0;
     int32_t prev1 = QWEN4_TOK_ENDOFTEXT;
     int32_t prev2 = QWEN4_TOK_ENDOFTEXT;
@@ -6355,7 +7565,7 @@ struct ActiveSlot {
     bool in_think = false;
     int think_tokens = 0;
     bool think_close_forced = false;
-    int32_t forced_q[16] = {0};
+    int32_t forced_q[64] = {0};
     int forced_head = 0;
     int forced_len = 0;
 
@@ -6724,6 +7934,7 @@ struct ServeRuntime {
         s.all_ple.shrink_to_fit();
         s.full_tokens.clear();
         s.full_tokens.shrink_to_fit();
+        s.gen_tok_counts.clear();
         s.mtp_ready = false;
         s.df_ready = false;
         s.df_min_valid_pos = 0;
@@ -6759,10 +7970,10 @@ struct ServeRuntime {
         sl.all_ple.shrink_to_fit();
         sl.req = req;
         sl.full_tokens.assign(req->prompt_ids.begin(), req->prompt_ids.begin() + plen);
+        sl.gen_tok_counts.clear();
         sl.ngram.reset();
         sl.ngram.ingest(sl.full_tokens);
         sl.xml_tail.clear();
-        tpu_append_xml_tail(&eng->tok, sl.xml_tail, tok1);
         sl.mtp_ready = (eng->has_mtp && slot_idx >= 0 && slot_idx < eng->spec_slots && req->cached_tokens < plen - 1);
         sl.df_ready = (eng->has_dflash && slot_idx >= 0 && slot_idx < eng->spec_slots && req->cached_tokens < plen);
         sl.df_min_valid_pos = req->cached_tokens;
@@ -6771,7 +7982,6 @@ struct ServeRuntime {
         sl.pos = plen;
         sl.prev1 = req->prompt_ids[plen - 1];
         sl.prev2 = (plen >= 2) ? req->prompt_ids[plen - 2] : QWEN4_TOK_ENDOFTEXT;
-        sl.cur_tok = tok1;
         sl.gen_count = 1;
         sl.prompt_cursor = plen;
         sl.prompt_limit = plen;
@@ -6780,9 +7990,31 @@ struct ServeRuntime {
         sl.think_close_forced = false;
         sl.forced_head = 0;
         sl.forced_len = 0;
-        if (tok1 == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
-        else if (tok1 == QWEN4_TOK_THINK_OPEN) sl.in_think = true;
-        else if (sl.in_think) sl.think_tokens = 1;
+        if (tok1 == QWEN4_TOK_THINK_CLOSE) {
+            sl.in_think = false;
+        } else if (tok1 == QWEN4_TOK_THINK_OPEN) {
+            sl.in_think = true;
+        } else if (sl.in_think) {
+            int close_n = (int)eng->think_close_seq.size();
+            if (tpu_q4_should_force_close_think_on_early_stop(
+                    sl.in_think, sl.think_close_forced, qwen4_tokenizer_is_stop(&eng->tok, tok1) != 0,
+                    0, req->max_tokens, plen, (int)eng->cfg.max_ctx, close_n)) {
+                sl.think_close_forced = true;
+                for (int32_t ft : eng->think_close_seq) {
+                    if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
+                }
+                if (sl.forced_len >= 2 && sl.prev1 == sl.forced_q[0] && sl.forced_q[1] == QWEN4_TOK_THINK_CLOSE) {
+                    sl.forced_head = 1;
+                }
+                tok1 = sl.forced_q[sl.forced_head++];
+                if (tok1 == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+            } else {
+                sl.think_tokens = 1;
+            }
+        }
+        sl.cur_tok = tok1;
+        sl.gen_tok_counts[tok1] += 1;
+        tpu_append_xml_tail(&eng->tok, sl.xml_tail, tok1);
 
         init_slot_exec_vm(sl, slot_idx, req);
 
@@ -7281,13 +8513,17 @@ struct ServeRuntime {
                     sl.gen_count += (int)n_ret_ids;
 
                     /* Sample next token after </exec_result> and continue seamlessly */
-                    int32_t next_tok = Qwen4TpuEngine::sample_topk(
+                    for (size_t rk = 0; rk < n_ret_ids; rk++) sl.gen_tok_counts[ret_ids[rk]] += 1;
+                    int32_t next_tok = Qwen4TpuEngine::sample_topk_penalized(
                         top_ids.data(), top_logits.data(), K,
-                        sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                        sl.req->temperature, sl.req->top_p, sl.req->top_k,
+                        sl.req->presence_penalty, sl.req->frequency_penalty,
+                        &sl.gen_tok_counts, sl.req->rng);
                     double tnow = now_sec();
                     if (sl.req->last_tok_sec > 0.0) prom.obs_itl_ms((tnow - sl.req->last_tok_sec) * 1000.0);
                     sl.req->last_tok_sec = tnow;
                     sl.cur_tok = next_tok;
+                    sl.gen_tok_counts[next_tok] += 1;
                     sl.gen_count += 1;
                     sl.exec_emitted += 1;
 
@@ -7415,7 +8651,9 @@ struct ServeRuntime {
                             if (total_ready_dec > sl.req->peak_batch) sl.req->peak_batch = total_ready_dec;
                             int rem_c = (int)eng->cfg.max_ctx - 1 - sl.pos;
                             if (rem_c < min_ctx_rem) min_ctx_rem = rem_c;
-                            if (sl.gen_count == 0 || sl.forced_head < sl.forced_len || rem_c < 4) {
+                            if (sl.gen_count == 0 || sl.forced_head < sl.forced_len || rem_c < 4 ||
+                                eng->cli.loop_guard ||
+                                sl.req->presence_penalty != 0.0 || sl.req->frequency_penalty != 0.0) {
                                 all_spec_elig = false;
                             }
                             if (!sl.mtp_ready) all_mtp_ready = false;
@@ -7567,18 +8805,33 @@ struct ServeRuntime {
                                         } else if (tk == QWEN4_TOK_THINK_OPEN) {
                                             sl.in_think = true;
                                         } else if (sl.in_think) {
-                                            if (!sl.think_close_forced && sl.req->think_budget > 0) {
-                                                int close_n = (int)eng->think_close_seq.size();
+                                            if (!sl.think_close_forced) {
+                                                int close_n = (int)std::max(eng->think_close_seq.size(), eng->think_budget_close_seq.size());
                                                 int ctx_rem = (int)eng->cfg.max_ctx - 1 - sl.prompt_limit;
-                                                int eff_b = (int)tpu_q4_effective_think_budget(
-                                                    sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n);
-                                                if (eff_b > 0 && sl.think_tokens >= eff_b) {
+                                                int eff_b = (sl.req->think_budget > 0)
+                                                            ? (int)tpu_q4_effective_think_budget(
+                                                                  sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n)
+                                                            : 0;
+                                                bool hit_budget = (eff_b > 0 && sl.think_tokens >= eff_b);
+                                                bool hit_early_stop = tpu_q4_should_force_close_think_on_early_stop(
+                                                    sl.in_think, sl.think_close_forced,
+                                                    qwen4_tokenizer_is_stop(&eng->tok, tk) != 0,
+                                                    sl.gen_count + i, sl.req->max_tokens,
+                                                    sl.pos + i, (int)eng->cfg.max_ctx, close_n);
+                                                if (hit_budget || hit_early_stop) {
                                                     sl.think_close_forced = true;
-                                                    sl.req->think_budget_triggered = true;
-                                                    total_think_budget_hits.fetch_add(1);
+                                                    const std::vector<int32_t> &cseq =
+                                                        (hit_budget && !eng->think_budget_close_seq.empty() &&
+                                                         sl.gen_count + i + (int)eng->think_budget_close_seq.size() < sl.req->max_tokens &&
+                                                         sl.pos + i + (int)eng->think_budget_close_seq.size() < (int)eng->cfg.max_ctx - 1)
+                                                        ? eng->think_budget_close_seq : eng->think_close_seq;
+                                                    if (hit_budget) {
+                                                        sl.req->think_budget_triggered = true;
+                                                        total_think_budget_hits.fetch_add(1);
+                                                    }
                                                     sl.forced_len = 0;
-                                                    for (int32_t ft : eng->think_close_seq) {
-                                                        if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
+                                                    for (int32_t ft : cseq) {
+                                                        if (sl.forced_len < 64) sl.forced_q[sl.forced_len++] = ft;
                                                     }
                                                     sl.forced_head = 0;
                                                     int32_t prev_t = (i == 0) ? sl.cur_tok : cand[i - 1];
@@ -7790,27 +9043,54 @@ struct ServeRuntime {
                             next_tok = sl.forced_q[sl.forced_head++];
                             if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
                         } else {
-                            next_tok = Qwen4TpuEngine::sample_topk(
-                                top_ids.data() + (size_t)b * K,
-                                top_logits.data() + (size_t)b * K,
-                                K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                            const int32_t *cand_ids = top_ids.data() + (size_t)b * K;
+                            const float *cand_lgs = top_logits.data() + (size_t)b * K;
+                            int32_t lg_ids[256];
+                            float lg_vals[256];
+                            if (eng->cli.loop_guard && !sl.full_tokens.empty()) {
+                                Qwen4TpuEngine::apply_sliding_4gram_loop_guard(
+                                    sl.full_tokens.data(), (int)sl.full_tokens.size(), sl.prompt_limit,
+                                    cand_ids, cand_lgs, K, lg_ids, lg_vals);
+                                cand_ids = lg_ids;
+                                cand_lgs = lg_vals;
+                            }
+                            next_tok = Qwen4TpuEngine::sample_topk_penalized(
+                                cand_ids, cand_lgs,
+                                K, sl.req->temperature, sl.req->top_p, sl.req->top_k,
+                                sl.req->presence_penalty, sl.req->frequency_penalty,
+                                &sl.gen_tok_counts, sl.req->rng);
                             if (next_tok == QWEN4_TOK_THINK_CLOSE) {
                                 sl.in_think = false;
                             } else if (next_tok == QWEN4_TOK_THINK_OPEN) {
                                 sl.in_think = true;
                             } else if (sl.in_think) {
-                                if (!sl.think_close_forced && sl.req->think_budget > 0 && sl.gen_count > 0) {
-                                    int close_n = (int)eng->think_close_seq.size();
+                                if (!sl.think_close_forced) {
+                                    int close_n = (int)std::max(eng->think_close_seq.size(), eng->think_budget_close_seq.size());
                                     int ctx_rem = (int)eng->cfg.max_ctx - 1 - sl.prompt_limit;
-                                    int eff_budget = (int)tpu_q4_effective_think_budget(
-                                        sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n);
-                                    if (eff_budget > 0 && sl.think_tokens >= eff_budget) {
+                                    int eff_budget = (sl.req->think_budget > 0 && sl.gen_count > 0)
+                                                     ? (int)tpu_q4_effective_think_budget(
+                                                           sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n)
+                                                     : 0;
+                                    bool hit_budget = (eff_budget > 0 && sl.think_tokens >= eff_budget);
+                                    bool hit_early_stop = tpu_q4_should_force_close_think_on_early_stop(
+                                        sl.in_think, sl.think_close_forced,
+                                        qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0,
+                                        sl.gen_count, sl.req->max_tokens,
+                                        sl.pos, (int)eng->cfg.max_ctx, close_n);
+                                    if (hit_budget || hit_early_stop) {
                                         sl.think_close_forced = true;
-                                        sl.req->think_budget_triggered = true;
-                                        total_think_budget_hits.fetch_add(1);
+                                        const std::vector<int32_t> &cseq =
+                                            (hit_budget && !eng->think_budget_close_seq.empty() &&
+                                             sl.gen_count + (int)eng->think_budget_close_seq.size() < sl.req->max_tokens &&
+                                             sl.pos + (int)eng->think_budget_close_seq.size() < (int)eng->cfg.max_ctx - 1)
+                                            ? eng->think_budget_close_seq : eng->think_close_seq;
+                                        if (hit_budget) {
+                                            sl.req->think_budget_triggered = true;
+                                            total_think_budget_hits.fetch_add(1);
+                                        }
                                         sl.forced_len = 0;
-                                        for (int32_t ft : eng->think_close_seq) {
-                                            if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
+                                        for (int32_t ft : cseq) {
+                                            if (sl.forced_len < 64) sl.forced_q[sl.forced_len++] = ft;
                                         }
                                         sl.forced_head = 0;
                                         if (sl.forced_len >= 2 && sl.cur_tok == sl.forced_q[0] && sl.forced_q[1] == QWEN4_TOK_THINK_CLOSE) {
@@ -7841,6 +9121,7 @@ struct ServeRuntime {
                         sl.prev2 = sl.prev1;
                         sl.prev1 = sl.cur_tok;
                         sl.cur_tok = next_tok;
+                        sl.gen_tok_counts[next_tok] += 1;
                         sl.pos += 1;
                         sl.gen_count += 1;
                         sl.mtp_pos = sl.pos - 1;
@@ -8963,7 +10244,8 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
             "\"lora_bank_k\":%d,\"lora_bank_rank\":%d,"
             "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
-            "\"weight_quant\":\"%s\",\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
+            "\"weight_quant\":\"%s\",\"nvfp4_calibrated\":%s,\"nvfp4_modelopt\":%s,\"nvfp4_gptq\":%s,\"ple_fp8_scale\":%.10f,"
+            "\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
             "\"long_prefill_chunk\":%d,\"spec_mode\":\"%s\",\"has_dflash\":%s,\"oaci_enabled\":%s,"
             "\"prefix_g1_slots\":%d,\"prefix_g1_used_bytes\":%lld,\"prefix_g2_used_bytes\":%lld,"
             "\"prefix_g1_hits\":%llu,\"prefix_g2_hits\":%llu,\"prefix_misses\":%llu,"
@@ -8980,6 +10262,10 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             rt->eng->exec_devs, rt->eng->dinfo.device_kind,
             (int)rt->eng->cfg.max_slots, (int)rt->eng->cfg.max_ctx,
             rt->eng->cli.weight_quant.c_str(),
+            rt->eng->nvfp4_calibrated ? "true" : "false",
+            rt->eng->nvfp4_modelopt_loaded ? "true" : "false",
+            (rt->eng->nvfp4_calibrated && rt->eng->nvfp4_scales.has_gptq()) ? "true" : "false",
+            (double)rt->eng->ple_fp8_scale,
             rt->eng->cfg.moe_int8 ? "true" : "false",
             rt->eng->cfg.tp_attn ? "true" : "false",
             (int)rt->eng->cfg.kv_tile, rt->eng->cli.think_budget,
@@ -9193,6 +10479,14 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         if (json_find_top_field(body, "top_p", val)) top_p = strtod(val.c_str(), nullptr);
         int top_k = 64;
         if (json_find_top_field(body, "top_k", val)) top_k = atoi(val.c_str());
+        double presence_penalty = 0.0;
+        if (json_find_top_field(body, "presence_penalty", val)) {
+            presence_penalty = std::max(-2.0, std::min(2.0, strtod(val.c_str(), nullptr)));
+        }
+        double frequency_penalty = 0.0;
+        if (json_find_top_field(body, "frequency_penalty", val)) {
+            frequency_penalty = std::max(-2.0, std::min(2.0, strtod(val.c_str(), nullptr)));
+        }
         int req_think_budget = -1;
         if (json_find_top_field(body, "think_budget", val)) req_think_budget = atoi(val.c_str());
         else if (json_find_top_field(body, "thinking_budget_tokens", val)) req_think_budget = atoi(val.c_str());
@@ -9308,6 +10602,8 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         req->temperature = temperature;
         req->top_p = top_p;
         req->top_k = top_k;
+        req->presence_penalty = presence_penalty;
+        req->frequency_penalty = frequency_penalty;
         req->parse_mode = qwen4_parse_mode_for_effort(eff_code) | (tools_json.empty() ? QWEN4_PARSE_NO_TOOLS : 0);
         req->tools_json = tools_json;
         req->stream = stream;
@@ -10226,11 +11522,14 @@ static void print_usage() {
         "  --batched-prefill-max N Max prompt tokens for unified batched step-prefill, 0=off (default: 48)\n"
         "  --max-ctx N            QSA KV cache capacity per slot (default: 4096)\n"
         "  --think-budget N       Default max <think> tokens before graceful \\n</think>\\n\\n, 0=off (default: 0)\n"
+        "  --think-budget-wrapup  Inject Qwen ThinkingBudgetProcessor graceful wrap-up sentence before </think>\n"
         "  --think-budget-low N   Effort=low <think> token cap override (default: 0)\n"
         "  --think-budget-med N   Effort=medium <think> token cap override (default: 0)\n"
         "  --think-budget-high N  Effort=high/xhigh <think> token cap override (default: 0)\n"
         "  --moe-int8 / --no-moe-int8 Symmetric INT8 MoE weights + per-row f32 scales (default: on)\n"
         "  --weight-quant MODE    Weight precision: moe-int8 | int8 | moe-int4 | fp8 | bf16 | nvfp4\n"
+        "  --nvfp4-scales PATH    Clean-room STEM activation-calibrated NVFP4 scales binary (Q4NVFP4S)\n"
+        "  --nvfp4-model-dir DIR  Exact ModelOpt NVFP4 safetensors shard directory (RadixArk/Qwen4-35B-A3B-NVFP4)\n"
         "  --moe-dense-min-n N    Token-compacted bucketed MoE threshold N, 0=off (default: 8)\n"
         "  --tp-attn / --no-tp-attn TP=8 head-sharded GDN + QSA weights & state (default: on)\n"
         "  --kv-tile N            Online-softmax KV tile length, 0=full CTX (default: 512)\n"
@@ -10297,6 +11596,10 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--think-budget") == 0) { const char *v = need("--think-budget", ok); if (!ok) return false; cli.think_budget = atoi(v); }
         else if (strcmp(argv[i], "--think-budget-low") == 0) { const char *v = need("--think-budget-low", ok); if (!ok) return false; cli.think_budget_low = atoi(v); }
         else if (strcmp(argv[i], "--think-budget-med") == 0) { const char *v = need("--think-budget-med", ok); if (!ok) return false; cli.think_budget_med = atoi(v); }
+        else if (strcmp(argv[i], "--think-budget-wrapup") == 0) cli.think_budget_wrapup = true;
+        else if (strcmp(argv[i], "--no-think-budget-wrapup") == 0) cli.think_budget_wrapup = false;
+        else if (strcmp(argv[i], "--loop-guard") == 0) cli.loop_guard = true;
+        else if (strcmp(argv[i], "--no-loop-guard") == 0) cli.loop_guard = false;
         else if (strcmp(argv[i], "--think-budget-high") == 0) { const char *v = need("--think-budget-high", ok); if (!ok) return false; cli.think_budget_high = atoi(v); }
         else if (strcmp(argv[i], "--moe-int8") == 0) { cli.moe_int8 = true; cli.weight_quant = "moe-int8"; }
         else if (strcmp(argv[i], "--no-moe-int8") == 0) { cli.moe_int8 = false; cli.weight_quant = "bf16"; }
@@ -10311,6 +11614,18 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
                 return false;
             }
             cli.moe_int8 = (cli.weight_quant == "moe-int8" || cli.weight_quant == "int8");
+        }
+        else if (strcmp(argv[i], "--nvfp4-scales") == 0) { cli.nvfp4_scales_path = need("--nvfp4-scales", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--nvfp4-model-dir") == 0) { cli.nvfp4_model_dir = need("--nvfp4-model-dir", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--nvfp4-gptq-scale") == 0) {
+            const char *v = need("--nvfp4-gptq-scale", ok); if (!ok) return false;
+            cli.nvfp4_gptq_scale = strtof(v, nullptr);
+            if (!std::isfinite(cli.nvfp4_gptq_scale) || cli.nvfp4_gptq_scale < 0.0f || cli.nvfp4_gptq_scale > 1.0f) return false;
+        }
+        else if (strcmp(argv[i], "--nvfp4-dn-gptq-scale") == 0) {
+            const char *v = need("--nvfp4-dn-gptq-scale", ok); if (!ok) return false;
+            cli.nvfp4_dn_gptq_scale = strtof(v, nullptr);
+            if (!std::isfinite(cli.nvfp4_dn_gptq_scale) || cli.nvfp4_dn_gptq_scale < 0.0f || cli.nvfp4_dn_gptq_scale > 1.0f) return false;
         }
         else if (strcmp(argv[i], "--moe-dense-min-n") == 0) { const char *v = need("--moe-dense-min-n", ok); if (!ok) return false; cli.moe_dense_min_n = atoi(v); }
         else if (strcmp(argv[i], "--tp-attn") == 0) cli.tp_attn = true;

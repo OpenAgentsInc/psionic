@@ -66,6 +66,8 @@ struct Full40Opts {
     int kl_topk = 64;
     int batch_pairs = 4;
     int batch_ctrls = 4;
+    double off_pair_weight_mult = 1.0; /* multiplier on effort=off (r_tend - r_tstart < 4) surgical pairs */
+    std::string pair_weights_file; /* optional per-pair weight override / 0-weight hedge filter */
     int ans_window = 48;
     int tool_ans_window = 72;
     double lambda_think_kl = 6.0;
@@ -88,6 +90,7 @@ struct Full40Opts {
     double init_gdn_scale = 1.0;/* Optional scale multiplier on warm-started GDN linear_attn B weights */
     double init_qsa_scale = 1.0;/* Optional scale multiplier on warm-started QSA self_attn B weights */
     bool nullspace_delta_only = false; /* Project (A - A_init) into Null(U) so step-0 warm-start is exact */
+    bool freeze_init_b = false; /* Freeze LoRA B at init_peft B_0 so (BA - B0A0) = B0 dA lies strictly in Null(U) */
     double max_grad_norm = 1.0;
     int norm_add_one = -1; /* -1 = auto, 0 = off, 1 = on */
     bool verify_forward_parity = false;
@@ -97,6 +100,12 @@ struct Full40Opts {
     std::string save_steps_csv = "30,45,60,75";
     std::string nullspace_out_path;
     std::string nullspace_in_path;
+    std::string nullspace_in_extra_path;
+    std::string nvfp4_scales_out_path;
+    std::string nvfp4_qad_scales_path; /* Optional Q4NVFP4S scales for cross-precision BF16->NVFP4 QAD */
+    float nvfp4_qad_alpha = 1.0f;      /* MoE blend (1-alpha)*W_bf16 + alpha*W_nvfp4 during QAD forward/backward */
+    float nvfp4_qad_gu_step = 1.0f;    /* gate_up_proj OBQ-GPTQ step in [0, 1] */
+    float nvfp4_qad_dn_step = 0.0f;    /* down_proj OBQ-GPTQ step in [0, 1] */
     std::string peft_out_dir;
     std::string resume_state_path;
     std::string ref_cache_path;
@@ -327,6 +336,363 @@ static inline uint16_t f32_to_bf16(float f) {
     u += 0x7FFFu + lsb;
     return (uint16_t)(u >> 16);
 }
+
+/* ---- Exact NVFP4 (E2M1 + UE4M3/16 + FP32 global_scale) Block-16 Actorder OBQ-GPTQ QDQ for QAD ---- */
+struct QadNvfp4Quantizer {
+    static constexpr uint64_t MAGIC = 0x51344E5646503453ULL; /* "Q4NVFP4S" */
+    float e4m3_pos_tab[127];
+    uint32_t version = 1;
+    int32_t n_layers = 0, n_experts = 0, d_model = 0, d_ff = 0;
+    int64_t n_seqs = 0, n_tokens = 0;
+    float ple_fp8_scale = 0.0f;
+    char corpus_sha256[65] = {0};
+    std::vector<float> in_rms;
+    std::vector<float> mid_rms;
+    std::vector<int32_t> act_perm;
+    std::vector<float> gptq_g;
+    std::vector<int16_t> dn_act_perm;
+    std::vector<float> dn_schur_wt;
+    std::vector<uint16_t> dn_gptq_ut;
+
+    QadNvfp4Quantizer() {
+        for (int c = 0; c < 127; c++) {
+            int exp = (c >> 3) & 15;
+            int frac = c & 7;
+            if (exp == 0) e4m3_pos_tab[c] = (float)frac * ldexpf(1.0f, -9);
+            else e4m3_pos_tab[c] = (float)(8 + frac) * ldexpf(1.0f, exp - 10);
+        }
+    }
+
+    size_t dn_ut_per_exp() const {
+        return (d_ff > 1) ? ((size_t)d_ff * (size_t)(d_ff - 1) / 2u) : 0u;
+    }
+    bool has_gptq() const {
+        return version >= 2 &&
+               act_perm.size() == (size_t)n_layers * (size_t)d_model &&
+               gptq_g.size() == (size_t)n_layers * (size_t)d_model * (size_t)d_model;
+    }
+    bool has_dn_gptq() const {
+        const size_t ne = (size_t)n_layers * (size_t)n_experts;
+        return version >= 3 && has_gptq() &&
+               dn_act_perm.size() == ne * (size_t)d_ff &&
+               dn_schur_wt.size() == ne * (size_t)d_ff &&
+               dn_gptq_ut.size() == ne * dn_ut_per_exp();
+    }
+
+    void unpack_dn_gptq(int il, int e, int32_t *perm_out, float *g_out) const {
+        const int FF = d_ff;
+        const size_t ie = (size_t)il * (size_t)n_experts + (size_t)e;
+        const int16_t *sp = dn_act_perm.data() + ie * (size_t)FF;
+        const float *sw = dn_schur_wt.data() + ie * (size_t)FF;
+        const uint16_t *sut = dn_gptq_ut.data() + ie * dn_ut_per_exp();
+        for (int p = 0; p < FF; p++) perm_out[p] = (int32_t)sp[p];
+        memset(g_out, 0, (size_t)FF * (size_t)FF * sizeof(float));
+        size_t u = 0;
+        for (int p = 0; p < FF; p++) {
+            g_out[(size_t)p * (size_t)FF + (size_t)p] = sw[p];
+            for (int k = p + 1; k < FF; k++) {
+                g_out[(size_t)p * (size_t)FF + (size_t)k] = bf16_to_f32(sut[u++]);
+            }
+        }
+    }
+
+    bool load(const std::string &path, int exp_L, int exp_E, int exp_D, int exp_FF) {
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint64_t magic = 0; uint32_t ver = 0;
+        int32_t L = 0, E = 0, D = 0, FF = 0;
+        int64_t ns = 0, nt = 0; float ps = 0.0f; char csha[65] = {0};
+        bool ok = (fread(&magic, 8, 1, f) == 1 && magic == MAGIC &&
+                   fread(&ver, 4, 1, f) == 1 && (ver >= 1 && ver <= 3) &&
+                   fread(&L, 4, 1, f) == 1 && L == exp_L &&
+                   fread(&E, 4, 1, f) == 1 && E == exp_E &&
+                   fread(&D, 4, 1, f) == 1 && D == exp_D &&
+                   fread(&FF, 4, 1, f) == 1 && FF == exp_FF &&
+                   fread(&ns, 8, 1, f) == 1 && fread(&nt, 8, 1, f) == 1 &&
+                   fread(&ps, 4, 1, f) == 1 && fread(csha, 1, 64, f) == 64);
+        if (!ok) { fclose(f); return false; }
+        std::vector<float> ir((size_t)L * (size_t)D);
+        std::vector<float> mr((size_t)L * (size_t)E * (size_t)FF);
+        ok = (fread(ir.data(), 4, ir.size(), f) == ir.size() &&
+              fread(mr.data(), 4, mr.size(), f) == mr.size());
+        std::vector<int32_t> ap; std::vector<float> gg;
+        if (ok && ver >= 2) {
+            ap.resize((size_t)L * (size_t)D);
+            gg.resize((size_t)L * (size_t)D * (size_t)D);
+            ok = (fread(ap.data(), 4, ap.size(), f) == ap.size() &&
+                  fread(gg.data(), 4, gg.size(), f) == gg.size());
+        }
+        std::vector<int16_t> dap; std::vector<float> dsw; std::vector<uint16_t> dut;
+        if (ok && ver >= 3) {
+            const size_t ne = (size_t)L * (size_t)E;
+            const size_t ut_len = (FF > 1) ? ((size_t)FF * (size_t)(FF - 1) / 2u) : 0u;
+            dap.resize(ne * (size_t)FF); dsw.resize(ne * (size_t)FF); dut.resize(ne * ut_len);
+            ok = (fread(dap.data(), 2, dap.size(), f) == dap.size() &&
+                  fread(dsw.data(), 4, dsw.size(), f) == dsw.size() &&
+                  fread(dut.data(), 2, dut.size(), f) == dut.size());
+        }
+        fclose(f);
+        if (!ok) return false;
+        version = ver; n_layers = L; n_experts = E; d_model = D; d_ff = FF;
+        n_seqs = ns; n_tokens = nt; ple_fp8_scale = ps;
+        memcpy(corpus_sha256, csha, 64); corpus_sha256[64] = '\0';
+        in_rms.swap(ir); mid_rms.swap(mr); act_perm.swap(ap); gptq_g.swap(gg);
+        dn_act_perm.swap(dap); dn_schur_wt.swap(dsw); dn_gptq_ut.swap(dut);
+        return true;
+    }
+
+    inline int upper_bound_e4m3_idx(float v) const {
+        if (!(v > 0.0f)) return 0;
+        if (v >= 448.0f) return 126;
+        int lo = 1, hi = 126;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (e4m3_pos_tab[mid] < v) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    double qdq_matrix_calibrated(const float *src, uint16_t *dst, int rows, int cols,
+                                 const float *col_rms, const float *pre_scale = nullptr) const {
+        const size_t n = (size_t)rows * (size_t)cols;
+        float amax = 0.0f;
+        for (int r = 0; r < rows; r++) {
+            const float *sr = src + (size_t)r * (size_t)cols;
+            for (int c = 0; c < cols; c++) {
+                float sc = pre_scale ? pre_scale[c] : 1.0f;
+                float av = fabsf(sr[c] * sc);
+                if (av > amax) amax = av;
+            }
+        }
+        if (!(amax > 0.0f)) { if (dst) memset(dst, 0, n * sizeof(uint16_t)); return 0.0; }
+        const float global_scale = amax / (6.0f * 448.0f);
+        const float inv_6g = 1.0f / (6.0f * global_scale);
+        double total_werr = 0.0;
+        for (int r = 0; r < rows; r++) {
+            const float *sr = src + (size_t)r * (size_t)cols;
+            uint16_t *dr = dst ? (dst + (size_t)r * (size_t)cols) : nullptr;
+            for (int c = 0; c < cols; c += 16) {
+                float bmax = 0.0f, w[16], wt2[16], inv_s[16], orig_wt2[16], orig_w[16];
+                for (int j = 0; j < 16; j++) {
+                    float sc = pre_scale ? pre_scale[c + j] : 1.0f;
+                    orig_w[j] = sr[c + j];
+                    w[j] = orig_w[j] * sc;
+                    inv_s[j] = 1.0f / sc;
+                    float av = fabsf(w[j]);
+                    if (av > bmax) bmax = av;
+                    float cr = (col_rms && col_rms[c + j] > 1e-6f) ? col_rms[c + j] : 1.0f;
+                    orig_wt2[j] = cr * cr;
+                    float r_cr = cr * inv_s[j];
+                    wt2[j] = r_cr * r_cr;
+                }
+                if (!(bmax > 0.0f)) { if (dr) for (int j = 0; j < 16; j++) dr[c + j] = 0; continue; }
+                int c_base = upper_bound_e4m3_idx(bmax * inv_6g);
+                int c_lo = std::max(1, c_base - 4), c_hi = std::min(126, c_base + 10);
+                int best_ci = c_base;
+                double best_err = 1.0e300;
+                for (int ci = c_lo; ci <= c_hi; ci++) {
+                    float eff = e4m3_pos_tab[ci] * global_scale;
+                    if (!(eff > 0.0f)) continue;
+                    float inv_eff = 1.0f / eff;
+                    double err = 0.0;
+                    for (int j = 0; j < 16; j++) {
+                        float ax = fabsf(w[j]) * inv_eff;
+                        float m = (ax <= 0.25f) ? 0.0f : (ax < 0.75f) ? 0.5f : (ax <= 1.25f) ? 1.0f :
+                                  (ax < 1.75f) ? 1.5f : (ax <= 2.50f) ? 2.0f : (ax < 3.50f) ? 3.0f :
+                                  (ax <= 5.00f) ? 4.0f : 6.0f;
+                        double d = (double)copysignf(m * eff, w[j]) - (double)w[j];
+                        err += (double)wt2[j] * d * d;
+                    }
+                    if (err < best_err) { best_err = err; best_ci = ci; }
+                }
+                float eff = e4m3_pos_tab[best_ci] * global_scale;
+                float inv_eff = 1.0f / eff;
+                for (int j = 0; j < 16; j++) {
+                    float ax = fabsf(w[j]) * inv_eff;
+                    float m = (ax <= 0.25f) ? 0.0f : (ax < 0.75f) ? 0.5f : (ax <= 1.25f) ? 1.0f :
+                              (ax < 1.75f) ? 1.5f : (ax <= 2.50f) ? 2.0f : (ax < 3.50f) ? 3.0f :
+                              (ax <= 5.00f) ? 4.0f : 6.0f;
+                    uint16_t qb = f32_to_bf16(copysignf(m * eff, w[j]) * inv_s[j]);
+                    if (dr) dr[c + j] = qb;
+                    double d_out = (double)bf16_to_f32(qb) - (double)orig_w[j];
+                    total_werr += (double)orig_wt2[j] * d_out * d_out;
+                }
+            }
+        }
+        return total_werr;
+    }
+
+    void qdq_matrix_awq_lite(const float *wf, uint16_t *dst_bf16, int rows, int cols, const float *col_rms) const {
+        if (!col_rms || rows <= 0 || cols <= 0) {
+            (void)qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        double log_sum = 0.0;
+        int pos_cnt = 0;
+        for (int c = 0; c < cols; c++) {
+            if (col_rms[c] > 1e-6f) { log_sum += log((double)col_rms[c]); pos_cnt++; }
+        }
+        if (pos_cnt == 0) {
+            (void)qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        const double gmean = exp(log_sum / (double)pos_cnt);
+        const int sample_rows = std::min(rows, 64);
+        const int stride = std::max(1, rows / sample_rows);
+        std::vector<float> sub_w((size_t)sample_rows * (size_t)cols);
+        for (int sr = 0; sr < sample_rows; sr++) {
+            int r = std::min(rows - 1, sr * stride);
+            memcpy(sub_w.data() + (size_t)sr * (size_t)cols,
+                   wf + (size_t)r * (size_t)cols, (size_t)cols * sizeof(float));
+        }
+        const float alphas[5] = { 0.0f, 0.25f, 0.50f, 0.65f, 0.80f };
+        float best_alpha = 0.0f;
+        double best_err = qdq_matrix_calibrated(sub_w.data(), nullptr, sample_rows, cols, col_rms, nullptr);
+        std::vector<float> cand_s((size_t)cols, 1.0f);
+        for (int ai = 1; ai < 5; ai++) {
+            float a = alphas[ai];
+            for (int c = 0; c < cols; c++) {
+                double ratio = (col_rms[c] > 1e-6f) ? ((double)col_rms[c] / gmean) : 1.0;
+                float sc = (float)pow(ratio, (double)a);
+                cand_s[(size_t)c] = std::max(0.015625f, std::min(64.0f, sc));
+            }
+            double err = qdq_matrix_calibrated(sub_w.data(), nullptr, sample_rows, cols, col_rms, cand_s.data());
+            if (err < best_err) { best_err = err; best_alpha = a; }
+        }
+        if (!(best_alpha > 0.0f)) {
+            (void)qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, nullptr);
+            return;
+        }
+        for (int c = 0; c < cols; c++) {
+            double ratio = (col_rms[c] > 1e-6f) ? ((double)col_rms[c] / gmean) : 1.0;
+            float sc = (float)pow(ratio, (double)best_alpha);
+            cand_s[(size_t)c] = std::max(0.015625f, std::min(64.0f, sc));
+        }
+        (void)qdq_matrix_calibrated(wf, dst_bf16, rows, cols, col_rms, cand_s.data());
+    }
+
+    void qdq_matrix_gptq_actorder(
+        const uint16_t *src_bf16, uint16_t *dst_bf16, int rows, int cols,
+        const float *act_rms, const int32_t *perm, const float *G_perm, float gptq_step
+    ) const {
+        if (rows <= 0 || cols <= 0 || (cols % 16) != 0) return;
+        const size_t n = (size_t)rows * (size_t)cols;
+        if (!perm || !G_perm || !(gptq_step > 0.0f)) {
+            std::vector<float> wf(n);
+            for (size_t i = 0; i < n; i++) wf[i] = bf16_to_f32(src_bf16[i]);
+            (void)qdq_matrix_calibrated(wf.data(), dst_bf16, rows, cols, act_rms, nullptr);
+            return;
+        }
+        float orig_amax = 0.0f;
+        std::vector<float> Wp(n);
+        for (int r = 0; r < rows; r++) {
+            const uint16_t *sr = src_bf16 + (size_t)r * (size_t)cols;
+            float *wr = Wp.data() + (size_t)r * (size_t)cols;
+            for (int p = 0; p < cols; p++) {
+                float v = bf16_to_f32(sr[perm[p]]);
+                wr[p] = v;
+                float av = fabsf(v);
+                if (av > orig_amax) orig_amax = av;
+            }
+        }
+        if (!(orig_amax > 0.0f)) { memset(dst_bf16, 0, n * sizeof(uint16_t)); return; }
+        const float global_scale = (2.0f * orig_amax) / (6.0f * 448.0f);
+        const float inv_6g = 1.0f / (6.0f * global_scale);
+        const int c_down = (gptq_step >= 0.999f) ? 4 : 3;
+        const int c_up   = (gptq_step >= 0.999f) ? 10 : 4;
+        std::vector<float> swt_p((size_t)cols, 1.0f);
+        for (int p = 0; p < cols; p++) {
+            float wt_marg = 1.0f;
+            if (act_rms) { float cr = act_rms[perm[p]]; wt_marg = (cr > 1e-6f) ? (cr * cr) : 1e-12f; }
+            float g_diag = G_perm[(size_t)p * (size_t)cols + (size_t)p];
+            swt_p[(size_t)p] = (g_diag > 0.0f && std::isfinite(g_diag) && gptq_step >= 0.999f) ? g_diag : wt_marg;
+        }
+        std::vector<float> Qp(n, 0.0f);
+        std::vector<float> Delta_blk((size_t)rows * 16u, 0.0f);
+        for (int p0 = 0; p0 < cols; p0 += 16) {
+            const float *swt_blk = swt_p.data() + (size_t)p0;
+            for (int r = 0; r < rows; r++) {
+                float *wb = Wp.data() + (size_t)r * (size_t)cols + (size_t)p0;
+                float *qb = Qp.data() + (size_t)r * (size_t)cols + (size_t)p0;
+                float *db = Delta_blk.data() + (size_t)r * 16u;
+                float bmax = 0.0f;
+                for (int j = 0; j < 16; j++) { float av = fabsf(wb[j]); if (av > bmax) bmax = av; }
+                float eff = 0.0f;
+                if (bmax > 0.0f) {
+                    int c_base = upper_bound_e4m3_idx(bmax * inv_6g);
+                    int c_lo = std::max(1, c_base - c_down), c_hi = std::min(126, c_base + c_up);
+                    int best_ci = c_base;
+                    double best_err = 1.0e300;
+                    for (int ci = c_lo; ci <= c_hi; ci++) {
+                        float cand_eff = e4m3_pos_tab[ci] * global_scale;
+                        if (!(cand_eff > 0.0f)) continue;
+                        float inv_e = 1.0f / cand_eff, w_try[16];
+                        for (int j = 0; j < 16; j++) w_try[j] = wb[j];
+                        double err = 0.0;
+                        for (int j = 0; j < 16; j++) {
+                            float wv = w_try[j];
+                            float ax = fabsf(wv) * inv_e;
+                            float m = (ax <= 0.25f) ? 0.0f : (ax < 0.75f) ? 0.5f : (ax <= 1.25f) ? 1.0f :
+                                      (ax < 1.75f) ? 1.5f : (ax <= 2.50f) ? 2.0f : (ax < 3.50f) ? 3.0f :
+                                      (ax <= 5.00f) ? 4.0f : 6.0f;
+                            float qv = copysignf(m * cand_eff, wv);
+                            float delta = wv - qv;
+                            err += (double)swt_blk[j] * (double)delta * (double)delta;
+                            float sdelta = gptq_step * delta;
+                            const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                            for (int j2 = j + 1; j2 < 16; j2++) w_try[j2] += sdelta * gp[j2];
+                        }
+                        if (err < best_err) { best_err = err; best_ci = ci; }
+                    }
+                    eff = e4m3_pos_tab[best_ci] * global_scale;
+                }
+                if (!(eff > 0.0f)) {
+                    for (int j = 0; j < 16; j++) {
+                        qb[j] = 0.0f;
+                        float sdelta = gptq_step * wb[j];
+                        db[j] = sdelta;
+                        const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                        for (int j2 = j + 1; j2 < 16; j2++) wb[j2] += sdelta * gp[j2];
+                    }
+                } else {
+                    float inv_eff = 1.0f / eff;
+                    for (int j = 0; j < 16; j++) {
+                        float wv = wb[j];
+                        float ax = fabsf(wv) * inv_eff;
+                        float m = (ax <= 0.25f) ? 0.0f : (ax < 0.75f) ? 0.5f : (ax <= 1.25f) ? 1.0f :
+                                  (ax < 1.75f) ? 1.5f : (ax <= 2.50f) ? 2.0f : (ax < 3.50f) ? 3.0f :
+                                  (ax <= 5.00f) ? 4.0f : 6.0f;
+                        float qv = copysignf(m * eff, wv);
+                        qb[j] = qv;
+                        float sdelta = gptq_step * (wv - qv);
+                        db[j] = sdelta;
+                        const float *gp = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)p0;
+                        for (int j2 = j + 1; j2 < 16; j2++) wb[j2] += sdelta * gp[j2];
+                    }
+                }
+            }
+            const int rem = cols - (p0 + 16);
+            if (rem > 0) {
+                for (int r = 0; r < rows; r++) {
+                    float *w_rem = Wp.data() + (size_t)r * (size_t)cols + (size_t)(p0 + 16);
+                    const float *db = Delta_blk.data() + (size_t)r * 16u;
+                    for (int j = 0; j < 16; j++) {
+                        float delta = db[j];
+                        if (delta == 0.0f) continue;
+                        const float *g_rem = G_perm + (size_t)(p0 + j) * (size_t)cols + (size_t)(p0 + 16);
+                        for (int k = 0; k < rem; k++) w_rem[k] += delta * g_rem[k];
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < rows; r++) {
+            const float *qr = Qp.data() + (size_t)r * (size_t)cols;
+            uint16_t *dr = dst_bf16 + (size_t)r * (size_t)cols;
+            for (int p = 0; p < cols; p++) dr[perm[p]] = f32_to_bf16(qr[p]);
+        }
+    }
+};
 
 static bool load_tensor_f32(const PtQwen4Index &idx, const char *name, size_t expected_elems, std::vector<float> &out, float add_bias = 0.0f) {
     const void *ptr = nullptr;
@@ -709,6 +1075,20 @@ static int run_full40_surgical_tpu(
         tok_emb_dt = te->st_dtype;
     }
 
+    /* Optional clean-room STEM NVFP4 QAD quantizer for MoE routed experts */
+    const bool use_nvfp4_qad = !fopt.nvfp4_qad_scales_path.empty() && fopt.nvfp4_qad_alpha > 0.0f;
+    QadNvfp4Quantizer qad_q;
+    if (use_nvfp4_qad) {
+        if (!qad_q.load(fopt.nvfp4_qad_scales_path, 40, E, D, FF)) {
+            fprintf(stderr, "[full40] Invalid or unreadable --nvfp4-qad scales: %s\n", fopt.nvfp4_qad_scales_path.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[full40] Enabled cross-precision BF16->NVFP4 QAD: scales=%s (ver=%u, gptq=%d, dn_gptq=%d, alpha=%.3f, gu_step=%.2f, dn_step=%.2f)\n",
+                fopt.nvfp4_qad_scales_path.c_str(), (unsigned)qad_q.version,
+                qad_q.has_gptq() ? 1 : 0, qad_q.has_dn_gptq() ? 1 : 0,
+                fopt.nvfp4_qad_alpha, fopt.nvfp4_qad_gu_step, fopt.nvfp4_qad_dn_step);
+    }
+
     /* 40 layers */
     std::vector<LayerWeightsTPU> layers(40);
     for (int il = 0; il < 40; il++) {
@@ -802,9 +1182,57 @@ static int run_full40_surgical_tpu(
         std::vector<const void *> gu_sh(exec_devs), dn_sh(exec_devs);
         const uint16_t *gu_u16 = (const uint16_t *)gu_ptr;
         const uint16_t *dn_u16 = (const uint16_t *)dn_ptr;
+        std::vector<uint16_t> qad_gu_buf, qad_dn_buf;
+        if (use_nvfp4_qad) {
+            const size_t gu_tot = (size_t)E * (size_t)(2 * FF) * (size_t)D;
+            const size_t dn_tot = (size_t)E * (size_t)D * (size_t)FF;
+            qad_gu_buf.resize(gu_tot);
+            qad_dn_buf.resize(dn_tot);
+            const float *lay_in_rms = qad_q.in_rms.data() + (size_t)il * (size_t)D;
+            const float *lay_mid_base = qad_q.mid_rms.data() + (size_t)il * (size_t)E * (size_t)FF;
+            const bool use_gptq = qad_q.has_gptq();
+            const bool use_dn_gptq = qad_q.has_dn_gptq() && (fopt.nvfp4_qad_dn_step > 0.0f);
+            const int32_t *lay_perm = use_gptq ? (qad_q.act_perm.data() + (size_t)il * (size_t)D) : nullptr;
+            const float *lay_gptq_g = use_gptq ? (qad_q.gptq_g.data() + (size_t)il * (size_t)D * (size_t)D) : nullptr;
+            const float alpha = std::min(1.0f, std::max(0.0f, fopt.nvfp4_qad_alpha));
+            #pragma omp parallel for schedule(static)
+            for (int e = 0; e < E; e++) {
+                const size_t gu_off = (size_t)e * (size_t)(2 * FF) * (size_t)D;
+                const size_t dn_off = (size_t)e * (size_t)D * (size_t)FF;
+                const uint16_t *s_gu = gu_u16 + gu_off;
+                uint16_t *d_gu = qad_gu_buf.data() + gu_off;
+                const uint16_t *s_dn = dn_u16 + dn_off;
+                uint16_t *d_dn = qad_dn_buf.data() + dn_off;
+                const float *exp_mid_rms = lay_mid_base + (size_t)e * (size_t)FF;
+                std::vector<int32_t> exp_dn_perm;
+                std::vector<float> exp_dn_g;
+                if (use_dn_gptq) {
+                    exp_dn_perm.resize((size_t)FF);
+                    exp_dn_g.resize((size_t)FF * (size_t)FF);
+                    qad_q.unpack_dn_gptq(il, e, exp_dn_perm.data(), exp_dn_g.data());
+                }
+                qad_q.qdq_matrix_gptq_actorder(s_gu, d_gu, FF, D, lay_in_rms, lay_perm, lay_gptq_g, fopt.nvfp4_qad_gu_step);
+                qad_q.qdq_matrix_gptq_actorder(s_gu + (size_t)FF * (size_t)D, d_gu + (size_t)FF * (size_t)D, FF, D, lay_in_rms, lay_perm, lay_gptq_g, fopt.nvfp4_qad_gu_step);
+                qad_q.qdq_matrix_gptq_actorder(s_dn, d_dn, D, FF, exp_mid_rms,
+                                               use_dn_gptq ? exp_dn_perm.data() : nullptr,
+                                               use_dn_gptq ? exp_dn_g.data() : nullptr,
+                                               fopt.nvfp4_qad_dn_step);
+                if (alpha < 0.9999f) {
+                    const float oma = 1.0f - alpha;
+                    for (size_t i = 0; i < (size_t)(2 * FF) * (size_t)D; i++) {
+                        d_gu[i] = f32_to_bf16(oma * bf16_to_f32(s_gu[i]) + alpha * bf16_to_f32(d_gu[i]));
+                    }
+                    for (size_t i = 0; i < (size_t)D * (size_t)FF; i++) {
+                        d_dn[i] = f32_to_bf16(oma * bf16_to_f32(s_dn[i]) + alpha * bf16_to_f32(d_dn[i]));
+                    }
+                }
+            }
+            gu_u16 = qad_gu_buf.data();
+            dn_u16 = qad_dn_buf.data();
+        }
         for (size_t r = 0; r < exec_devs; r++) {
             gu_sh[r] = gu_u16 + r * (size_t)EL * (size_t)(2 * FF) * (size_t)D;
-            dn_sh[r] = dn_u16 + r * (size_t)EL * (size_t)D * (size_t)FF;
+            dn_sh[r] = dn_u16 + r * (size_t)D * (size_t)EL * (size_t)FF;
         }
         int64_t dgu[3] = { EL, 2 * FF, D }, ddn3[3] = { EL, D, FF };
         if (pt_upload_sharded(exec_devs, gu_sh.data(), PJRT_Buffer_Type_BF16, dgu, 3, &L.w_exp_gu) != PT_OK) return 1;
@@ -1041,8 +1469,13 @@ static int run_full40_surgical_tpu(
     std::vector<SurgicalPairEx> pairs;
     std::vector<SurgicalCtrlEx> ctrls;
     std::string lerr;
-    if (!load_surgical_pairs(fopt.surgical_pairs_jsonl, pairs, lerr)) {
-        fprintf(stderr, "[full40] %s\n", lerr.c_str()); return 1;
+    const bool scales_only = (!fopt.nvfp4_scales_out_path.empty() && total_steps <= 0);
+    if (!fopt.surgical_pairs_jsonl.empty()) {
+        if (!load_surgical_pairs(fopt.surgical_pairs_jsonl, pairs, lerr)) {
+            if (!scales_only) { fprintf(stderr, "[full40] %s\n", lerr.c_str()); return 1; }
+        }
+    } else if (!scales_only) {
+        fprintf(stderr, "[full40] missing --surgical-pairs\n"); return 1;
     }
     if (!fopt.surgical_controls_jsonl.empty()) {
         if (!load_surgical_ctrls(fopt.surgical_controls_jsonl, ctrls, lerr)) {
@@ -1050,6 +1483,476 @@ static int run_full40_surgical_tpu(
         }
     }
     fprintf(stderr, "[full40] Loaded %zu preference pairs + %zu dualuse/control anchors\n", pairs.size(), ctrls.size());
+
+    /* ---- MODE 2A: Export Clean-Room Stock Base STEM Per-Channel NVFP4 Calibration Scales ---- */
+    if (!fopt.nvfp4_scales_out_path.empty()) {
+        if (ctrls.empty()) {
+            fprintf(stderr, "[full40] --export-nvfp4-scales requires non-empty --surgical-controls\n");
+            return 1;
+        }
+        double t_cal0 = (double)time(nullptr);
+        /* 1. Compute SHA-256 of the clean-room STEM calibration JSONL */
+        char corpus_sha[65] = {0};
+        memset(corpus_sha, '0', 64);
+        {
+            FILE *cf = fopen(fopt.surgical_controls_jsonl.c_str(), "rb");
+            if (cf) {
+                fseek(cf, 0, SEEK_END);
+                long csz = ftell(cf);
+                fseek(cf, 0, SEEK_SET);
+                if (csz > 0) {
+                    std::vector<uint8_t> cbytes((size_t)csz);
+                    if (fread(cbytes.data(), 1, (size_t)csz, cf) == (size_t)csz) {
+                        uint8_t hbuf[64] = {0};
+                        coax_v_u8 dv = { cbytes.data(), (int64_t)cbytes.size() };
+                        coax_v_u8 hv = { hbuf, 64 };
+                        if (tpu_sha256_hex(dv, hv)) memcpy(corpus_sha, hbuf, 64);
+                    }
+                }
+                fclose(cf);
+            }
+        }
+        /* 2. Scan exact 128-shard PLE amax -> ModelOpt ple_fp8_scale = ple_amax / 448.0f */
+        float ple_amax = 0.0f;
+        {
+            const int64_t n_sh = ple_host.ple_shards;
+            const size_t elems_per_sh = (size_t)ple_host.rows_per_shard * (size_t)ple_host.head_dim;
+            #pragma omp parallel for reduction(max:ple_amax) schedule(static)
+            for (int64_t s = 0; s < n_sh; s++) {
+                const uint8_t *p = ple_host.shard_ptrs[s];
+                PtQwen4StDtype dt = ple_host.shard_dtypes[s];
+                float loc_max = 0.0f;
+                if (p && dt == PT_Q4_ST_BF16) {
+                    const uint16_t *u16 = (const uint16_t *)p;
+                    uint16_t max_u = 0;
+                    for (size_t i = 0; i < elems_per_sh; i++) {
+                        uint16_t mag = (uint16_t)(u16[i] & 0x7FFFu);
+                        if (mag < 0x7F80u && mag > max_u) max_u = mag;
+                    }
+                    loc_max = bf16_to_f32(max_u);
+                }
+                if (loc_max > ple_amax) ple_amax = loc_max;
+            }
+        }
+        const float ple_fp8_scale = (ple_amax > 0.0f) ? (ple_amax / 448.0f) : 1.0f;
+        fprintf(stderr, "[full40] Clean-room NVFP4 calib: PLE amax=%.6f -> ple_fp8_scale=%.10f | corpus_sha256=%.16s...\n",
+                ple_amax, ple_fp8_scale, corpus_sha);
+
+        /* 3. Bind mmap pointers for 40-layer router gates & gate_up_proj experts */
+        std::vector<std::vector<float>> host_router(40);
+        std::vector<const uint16_t *> host_gu_u16(40, nullptr);
+        for (int il = 0; il < 40; il++) {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "%slayers.%d.mlp.gate.weight", pfx, il);
+            if (!load_tensor_f32(idx, nm, (size_t)E * (size_t)D, host_router[il], 0.0f)) return 1;
+            const void *gup = nullptr;
+            snprintf(nm, sizeof(nm), "%slayers.%d.mlp.experts.gate_up_proj", pfx, il);
+            const PtQwen4TensorEntry *te_gu = pt_qwen4_index_find(&idx, nm, &gup);
+            if (!te_gu || !gup || te_gu->st_dtype != PT_Q4_ST_BF16) {
+                fprintf(stderr, "[full40] Missing BF16 %s for NVFP4 calibration\n", nm);
+                return 1;
+            }
+            host_gu_u16[il] = (const uint16_t *)gup;
+        }
+
+        /* 4. Forward-only pass on Stock Base (lora_scale=0.0f) over clean-room STEM corpus */
+        std::vector<double> in_sq((size_t)40 * (size_t)D, 0.0);
+        std::vector<double> in_cnt(40, 0.0);
+        std::vector<double> in_hess((size_t)40 * (size_t)D * (size_t)D, 0.0);
+        std::vector<double> in_hess_cnt(40, 0.0);
+        std::vector<double> mid_exp_sq((size_t)40 * (size_t)E * (size_t)FF, 0.0);
+        std::vector<double> mid_exp_cnt((size_t)40 * (size_t)E, 0.0);
+        std::vector<double> mid_lay_sq((size_t)40 * (size_t)FF, 0.0);
+        std::vector<double> mid_lay_cnt(40, 0.0);
+        std::vector<double> dn_hess((size_t)40 * (size_t)E * (size_t)FF * (size_t)FF, 0.0);
+        int64_t total_cal_toks = 0;
+        const int top_k_exp = (int)cfg.top_k;
+        std::vector<uint16_t> h_xm((size_t)T * (size_t)D);
+
+        for (size_t ci = 0; ci < ctrls.size(); ci++) {
+            const SurgicalCtrlEx &cx = ctrls[ci];
+            std::vector<int32_t> seq = cx.prompt_ids;
+            seq.insert(seq.end(), cx.base_ids.begin(), cx.base_ids.end());
+            int n_valid = std::min<int>((int)seq.size(), T);
+            if (n_valid < 4) continue;
+            PtReplicatedBuffer b_x0{}, b_ple{}, b_ple_out{}, b_fin{};
+            std::vector<LayerSavedActs> acts;
+            if (!build_inputs(seq, b_x0, b_ple)) return 1;
+            if (!forward_40_layers(b_x0, b_ple, 0.0f, true, acts, b_ple_out, b_fin)) return 1;
+            total_cal_toks += n_valid;
+
+            for (int il = 0; il < 40; il++) {
+                pt_download_buffer(acts[il].x_mlp_in.dev[0], h_xm.data(), (size_t)T * (size_t)D * 2u);
+                std::vector<float> xf((size_t)n_valid * (size_t)D);
+                for (int i = 0; i < n_valid * D; i++) xf[(size_t)i] = bf16_to_f32(h_xm[(size_t)i]);
+                double *lay_in = in_sq.data() + (size_t)il * (size_t)D;
+                for (int t = 0; t < n_valid; t++) {
+                    const float *xt = xf.data() + (size_t)t * (size_t)D;
+                    for (int d = 0; d < D; d++) lay_in[d] += (double)xt[d] * (double)xt[d];
+                }
+                in_cnt[il] += (double)n_valid;
+
+                /* Accumulate FP64 upper-triangular input Hessian H^(il) = E[x_mlp_in x_mlp_in^T] on all valid tokens */
+                const int ns2 = n_valid;
+                std::vector<double> xs_d((size_t)ns2 * (size_t)D);
+                for (int si2 = 0; si2 < ns2; si2++) {
+                    const float *xt = xf.data() + (size_t)si2 * (size_t)D;
+                    double *xd = xs_d.data() + (size_t)si2 * (size_t)D;
+                    for (int d = 0; d < D; d++) xd[d] = (double)xt[d];
+                }
+                double *lay_H = in_hess.data() + (size_t)il * (size_t)D * (size_t)D;
+                #pragma omp parallel for schedule(dynamic, 16)
+                for (int i = 0; i < D; i++) {
+                    double *h_row = lay_H + (size_t)i * (size_t)D;
+                    for (int si2 = 0; si2 < ns2; si2++) {
+                        const double *xd = xs_d.data() + (size_t)si2 * (size_t)D;
+                        const double xti = xd[i];
+                        for (int j = i; j < D; j++) {
+                            h_row[j] += xti * xd[j];
+                        }
+                    }
+                }
+                in_hess_cnt[il] += (double)ns2;
+
+                /* Sample stride-4 tokens across sequence -> routed top-8 SwiGLU intermediates & per-expert down_proj Hessians */
+                std::vector<int> samp_ts;
+                for (int t = 0; t < n_valid; t += 4) samp_ts.push_back(t);
+                const float *rw_il = host_router[il].data();
+                const uint16_t *gu_il = host_gu_u16[il];
+                const int ns = (int)samp_ts.size();
+                const int n_sk = ns * top_k_exp;
+                std::vector<int> sel_e((size_t)n_sk, 0);
+                std::vector<float> sel_h((size_t)n_sk * (size_t)FF, 0.0f);
+
+                #pragma omp parallel for schedule(static)
+                for (int si = 0; si < ns; si++) {
+                    const float *xt = xf.data() + (size_t)samp_ts[(size_t)si] * (size_t)D;
+                    int best_idx[16] = {0};
+                    float best_val[16];
+                    for (int k = 0; k < top_k_exp; k++) best_val[k] = -1.0e30f;
+                    for (int e = 0; e < E; e++) {
+                        const float *re = rw_il + (size_t)e * (size_t)D;
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; d++) dot += re[d] * xt[d];
+                        if (dot > best_val[top_k_exp - 1]) {
+                            int pos = top_k_exp - 1;
+                            while (pos > 0 && dot > best_val[pos - 1]) {
+                                best_val[pos] = best_val[pos - 1];
+                                best_idx[pos] = best_idx[pos - 1];
+                                pos--;
+                            }
+                            best_val[pos] = dot;
+                            best_idx[pos] = e;
+                        }
+                    }
+                    for (int k = 0; k < top_k_exp; k++) {
+                        sel_e[(size_t)si * (size_t)top_k_exp + (size_t)k] = best_idx[k];
+                    }
+                }
+
+                #pragma omp parallel for schedule(static)
+                for (int sk = 0; sk < n_sk; sk++) {
+                    int si = sk / top_k_exp;
+                    int e = sel_e[(size_t)sk];
+                    const float *xt = xf.data() + (size_t)samp_ts[(size_t)si] * (size_t)D;
+                    const uint16_t *ge_base = gu_il + (size_t)e * (size_t)(2 * FF) * (size_t)D;
+                    const uint16_t *ue_base = ge_base + (size_t)FF * (size_t)D;
+                    float *hout = sel_h.data() + (size_t)sk * (size_t)FF;
+                    for (int f = 0; f < FF; f++) {
+                        const uint16_t *gr = ge_base + (size_t)f * (size_t)D;
+                        const uint16_t *ur = ue_base + (size_t)f * (size_t)D;
+                        float gv = 0.0f, uv = 0.0f;
+                        for (int d = 0; d < D; d++) {
+                            float xd = xt[d];
+                            gv += bf16_to_f32(gr[d]) * xd;
+                            uv += bf16_to_f32(ur[d]) * xd;
+                        }
+                        float silu_g = gv / (1.0f + expf(-gv));
+                        hout[f] = silu_g * uv;
+                    }
+                }
+
+                std::vector<std::vector<int>> exp_sk_bins((size_t)E);
+                for (int sk = 0; sk < n_sk; sk++) {
+                    int e = sel_e[(size_t)sk];
+                    exp_sk_bins[(size_t)e].push_back(sk);
+                    const float *hout = sel_h.data() + (size_t)sk * (size_t)FF;
+                    double *lsq = mid_lay_sq.data() + (size_t)il * (size_t)FF;
+                    for (int f = 0; f < FF; f++) {
+                        lsq[f] += (double)hout[f] * (double)hout[f];
+                    }
+                    mid_lay_cnt[il] += 1.0;
+                }
+
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (int e = 0; e < E; e++) {
+                    const std::vector<int> &hits = exp_sk_bins[(size_t)e];
+                    if (hits.empty()) continue;
+                    double *esq = mid_exp_sq.data() + ((size_t)il * (size_t)E + (size_t)e) * (size_t)FF;
+                    double *eh = dn_hess.data() + ((size_t)il * (size_t)E + (size_t)e) * (size_t)FF * (size_t)FF;
+                    for (int sk : hits) {
+                        const float *hout = sel_h.data() + (size_t)sk * (size_t)FF;
+                        double hd[1024];
+                        for (int f = 0; f < FF; f++) {
+                            double v = (double)hout[f];
+                            hd[f] = v;
+                            esq[f] += v * v;
+                        }
+                        for (int f1 = 0; f1 < FF; f1++) {
+                            double *eh_row = eh + (size_t)f1 * (size_t)FF;
+                            const double v1 = hd[f1];
+                            for (int f2 = f1; f2 < FF; f2++) {
+                                eh_row[f2] += v1 * hd[f2];
+                            }
+                        }
+                    }
+                    mid_exp_cnt[(size_t)il * (size_t)E + (size_t)e] += (double)hits.size();
+                }
+                acts[il].destroy_owned();
+            }
+            pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_ple_out);
+            if ((ci + 1) % 25 == 0 || ci + 1 == ctrls.size()) {
+                fprintf(stderr, "[full40] nvfp4 STEM calibration forward %zu/%zu (%.1fs)\n",
+                        ci + 1, ctrls.size(), (double)time(nullptr) - t_cal0);
+            }
+        }
+
+        std::vector<float> out_in_rms((size_t)40 * (size_t)D, 1.0f);
+        std::vector<float> out_mid_rms((size_t)40 * (size_t)E * (size_t)FF, 1.0f);
+        const double prior_n = 32.0;
+        for (int il = 0; il < 40; il++) {
+            double ic = (in_cnt[il] > 1.0) ? in_cnt[il] : 1.0;
+            for (int d = 0; d < D; d++) {
+                double ms = in_sq[(size_t)il * (size_t)D + (size_t)d] / ic;
+                out_in_rms[(size_t)il * (size_t)D + (size_t)d] = (ms > 1e-16) ? (float)sqrt(ms) : 1e-4f;
+            }
+            double lc = (mid_lay_cnt[il] > 1.0) ? mid_lay_cnt[il] : 1.0;
+            for (int e = 0; e < E; e++) {
+                double ec = mid_exp_cnt[(size_t)il * (size_t)E + (size_t)e];
+                for (int f = 0; f < FF; f++) {
+                    double l_ms = mid_lay_sq[(size_t)il * (size_t)FF + (size_t)f] / lc;
+                    double e_sq = mid_exp_sq[((size_t)il * (size_t)E + (size_t)e) * (size_t)FF + (size_t)f];
+                    double post_ms = (e_sq + prior_n * l_ms) / (ec + prior_n);
+                    out_mid_rms[((size_t)il * (size_t)E + (size_t)e) * (size_t)FF + (size_t)f] =
+                        (post_ms > 1e-16) ? (float)sqrt(post_ms) : 1e-4f;
+                }
+            }
+        }
+
+        /* Shared helper to compute Block-16 Actorder OBQ-GPTQ factors for any symmetric PSD H [dim * dim] */
+        auto factor_gptq_dim = [](const double *H_sym, int dim, double damp_rel, int32_t *perm_out, float *G_out) -> bool {
+            const int NB = dim / 16;
+            std::vector<std::pair<double, int>> blk_scores((size_t)NB);
+            double trace_sum = 0.0;
+            for (int b = 0; b < NB; b++) {
+                double bt = 0.0;
+                for (int j = 0; j < 16; j++) {
+                    int c = 16 * b + j;
+                    double d = H_sym[(size_t)c * (size_t)dim + (size_t)c];
+                    if (!std::isfinite(d) || d < 0.0) return false;
+                    bt += d;
+                }
+                blk_scores[(size_t)b] = { -bt, b };
+                trace_sum += bt;
+            }
+            std::sort(blk_scores.begin(), blk_scores.end());
+            for (int pb = 0; pb < NB; pb++) {
+                int orig_b = blk_scores[(size_t)pb].second;
+                std::pair<double, int> cols16[16];
+                for (int j = 0; j < 16; j++) {
+                    int c = 16 * orig_b + j;
+                    cols16[j] = { -H_sym[(size_t)c * (size_t)dim + (size_t)c], c };
+                }
+                std::sort(cols16, cols16 + 16);
+                for (int j = 0; j < 16; j++) perm_out[16 * pb + j] = (int32_t)cols16[j].second;
+            }
+            const double mean_diag = (trace_sum > 1e-18) ? (trace_sum / (double)dim) : 1.0;
+            const double damp = damp_rel * mean_diag;
+            std::vector<double> Hp((size_t)dim * (size_t)dim, 0.0);
+            for (int p1 = 0; p1 < dim; p1++) {
+                int c1 = perm_out[p1];
+                for (int p2 = 0; p2 < dim; p2++) {
+                    int c2 = perm_out[p2];
+                    Hp[(size_t)p1 * (size_t)dim + (size_t)p2] = H_sym[(size_t)c1 * (size_t)dim + (size_t)c2];
+                }
+                Hp[(size_t)p1 * (size_t)dim + (size_t)p1] += damp;
+            }
+            std::vector<double> Lc((size_t)dim * (size_t)dim, 0.0);
+            for (int i = 0; i < dim; i++) {
+                const double *Li = Lc.data() + (size_t)i * (size_t)dim;
+                for (int j = 0; j <= i; j++) {
+                    const double *Lj = Lc.data() + (size_t)j * (size_t)dim;
+                    double s = Hp[(size_t)i * (size_t)dim + (size_t)j];
+                    for (int k = 0; k < j; k++) s -= Li[k] * Lj[k];
+                    if (i == j) {
+                        if (!(s > 1e-24)) return false;
+                        Lc[(size_t)i * (size_t)dim + (size_t)i] = sqrt(s);
+                    } else {
+                        Lc[(size_t)i * (size_t)dim + (size_t)j] = s / Lj[j];
+                    }
+                }
+            }
+            std::vector<double> Linv((size_t)dim * (size_t)dim, 0.0);
+            for (int i = 0; i < dim; i++) {
+                double inv_ii = 1.0 / Lc[(size_t)i * (size_t)dim + (size_t)i];
+                Linv[(size_t)i * (size_t)dim + (size_t)i] = inv_ii;
+                for (int j = 0; j < i; j++) {
+                    double s = 0.0;
+                    for (int k = j; k < i; k++) s += Lc[(size_t)i * (size_t)dim + (size_t)k] * Linv[(size_t)k * (size_t)dim + (size_t)j];
+                    Linv[(size_t)i * (size_t)dim + (size_t)j] = -s * inv_ii;
+                }
+            }
+            Lc.clear(); Lc.shrink_to_fit();
+            std::vector<double> Hinv((size_t)dim * (size_t)dim, 0.0);
+            for (int i = 0; i < dim; i++) {
+                for (int j = i; j < dim; j++) {
+                    double s = 0.0;
+                    for (int k = j; k < dim; k++) s += Linv[(size_t)k * (size_t)dim + (size_t)i] * Linv[(size_t)k * (size_t)dim + (size_t)j];
+                    Hinv[(size_t)i * (size_t)dim + (size_t)j] = s;
+                    Hinv[(size_t)j * (size_t)dim + (size_t)i] = s;
+                }
+            }
+            Linv.clear(); Linv.shrink_to_fit();
+            std::vector<double> Clow((size_t)dim * (size_t)dim, 0.0);
+            for (int i = 0; i < dim; i++) {
+                const double *Ci = Clow.data() + (size_t)i * (size_t)dim;
+                for (int j = 0; j <= i; j++) {
+                    const double *Cj = Clow.data() + (size_t)j * (size_t)dim;
+                    double s = Hinv[(size_t)i * (size_t)dim + (size_t)j];
+                    for (int k = 0; k < j; k++) s -= Ci[k] * Cj[k];
+                    if (i == j) {
+                        if (!(s > 1e-30)) return false;
+                        Clow[(size_t)i * (size_t)dim + (size_t)i] = sqrt(s);
+                    } else {
+                        Clow[(size_t)i * (size_t)dim + (size_t)j] = s / Cj[j];
+                    }
+                }
+            }
+            memset(G_out, 0, (size_t)dim * (size_t)dim * sizeof(float));
+            for (int p = 0; p < dim; p++) {
+                double diag_p = Clow[(size_t)p * (size_t)dim + (size_t)p];
+                G_out[(size_t)p * (size_t)dim + (size_t)p] = (float)(1.0 / (diag_p * diag_p));
+                for (int k = p + 1; k < dim; k++) {
+                    G_out[(size_t)p * (size_t)dim + (size_t)k] =
+                        (float)(-Clow[(size_t)k * (size_t)dim + (size_t)p] / diag_p);
+                }
+            }
+            return true;
+        };
+
+        /* Compute Block-16 Actorder OBQ-GPTQ factors across 40 input layers (D=2048) AND 10,240 experts (FF=512) */
+        std::vector<int32_t> out_act_perm((size_t)40 * (size_t)D, 0);
+        std::vector<float> out_gptq_g((size_t)40 * (size_t)D * (size_t)D, 0.0f);
+        bool gptq_all_ok = true;
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int il = 0; il < 40; il++) {
+            double *lay_H = in_hess.data() + (size_t)il * (size_t)D * (size_t)D;
+            const double hc = (in_hess_cnt[il] > 1.0) ? in_hess_cnt[il] : 1.0;
+            for (int i = 0; i < D; i++) {
+                lay_H[(size_t)i * (size_t)D + (size_t)i] /= hc;
+                for (int j = i + 1; j < D; j++) {
+                    double v = lay_H[(size_t)i * (size_t)D + (size_t)j] / hc;
+                    lay_H[(size_t)i * (size_t)D + (size_t)j] = v;
+                    lay_H[(size_t)j * (size_t)D + (size_t)i] = v;
+                }
+            }
+            if (!factor_gptq_dim(lay_H, D, 0.01,
+                                 out_act_perm.data() + (size_t)il * (size_t)D,
+                                 out_gptq_g.data() + (size_t)il * (size_t)D * (size_t)D)) {
+                #pragma omp critical
+                gptq_all_ok = false;
+            }
+        }
+        in_hess.clear(); in_hess.shrink_to_fit();
+
+        const size_t n_le = (size_t)40 * (size_t)E;
+        const size_t ut_len = (size_t)FF * (size_t)(FF - 1) / 2u;
+        std::vector<int16_t> out_dn_perm(n_le * (size_t)FF, 0);
+        std::vector<float> out_dn_swt(n_le * (size_t)FF, 1.0f);
+        std::vector<uint16_t> out_dn_ut(n_le * ut_len, 0);
+        const double dn_prior_n = 64.0;
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (size_t ie = 0; ie < n_le; ie++) {
+            int il = (int)(ie / (size_t)E);
+            double *eh = dn_hess.data() + ie * (size_t)FF * (size_t)FF;
+            const double ec = mid_exp_cnt[ie];
+            const double lc = (mid_lay_cnt[il] > 1.0) ? mid_lay_cnt[il] : 1.0;
+            const double denom = ec + dn_prior_n;
+            for (int f1 = 0; f1 < FF; f1++) {
+                double l_ms = mid_lay_sq[(size_t)il * (size_t)FF + (size_t)f1] / lc;
+                if (!(l_ms > 1e-16)) l_ms = 1e-8;
+                eh[(size_t)f1 * (size_t)FF + (size_t)f1] =
+                    (eh[(size_t)f1 * (size_t)FF + (size_t)f1] + dn_prior_n * l_ms) / denom;
+                for (int f2 = f1 + 1; f2 < FF; f2++) {
+                    double v = eh[(size_t)f1 * (size_t)FF + (size_t)f2] / denom;
+                    eh[(size_t)f1 * (size_t)FF + (size_t)f2] = v;
+                    eh[(size_t)f2 * (size_t)FF + (size_t)f1] = v;
+                }
+            }
+            std::vector<int32_t> p_tmp((size_t)FF, 0);
+            std::vector<float> g_tmp((size_t)FF * (size_t)FF, 0.0f);
+            if (!factor_gptq_dim(eh, FF, 0.02, p_tmp.data(), g_tmp.data())) {
+                #pragma omp critical
+                gptq_all_ok = false;
+                continue;
+            }
+            int16_t *dp = out_dn_perm.data() + ie * (size_t)FF;
+            float *dsw = out_dn_swt.data() + ie * (size_t)FF;
+            uint16_t *dut = out_dn_ut.data() + ie * ut_len;
+            size_t u = 0;
+            for (int p = 0; p < FF; p++) {
+                dp[p] = (int16_t)p_tmp[(size_t)p];
+                dsw[p] = g_tmp[(size_t)p * (size_t)FF + (size_t)p];
+                for (int k = p + 1; k < FF; k++) {
+                    dut[u++] = f32_to_bf16(g_tmp[(size_t)p * (size_t)FF + (size_t)k]);
+                }
+            }
+        }
+        dn_hess.clear(); dn_hess.shrink_to_fit();
+
+        if (!gptq_all_ok) {
+            fprintf(stderr, "[full40] GPTQ Cholesky failed on one or more layers/experts during --export-nvfp4-scales\n");
+            return 1;
+        }
+
+        std::string tmp_sc = fopt.nvfp4_scales_out_path + ".tmp";
+        FILE *sf = fopen(tmp_sc.c_str(), "wb");
+        if (!sf) {
+            fprintf(stderr, "[full40] Failed opening --export-nvfp4-scales output: %s\n", tmp_sc.c_str());
+            return 1;
+        }
+        const uint64_t magic = 0x51344E5646503453ULL;
+        const uint32_t ver = 3;
+        const int32_t iL = 40, iE = E, iD = D, iFF = FF;
+        const int64_t n_seqs_i64 = (int64_t)ctrls.size();
+        bool wok = (fwrite(&magic, 8, 1, sf) == 1 &&
+                    fwrite(&ver, 4, 1, sf) == 1 &&
+                    fwrite(&iL, 4, 1, sf) == 1 &&
+                    fwrite(&iE, 4, 1, sf) == 1 &&
+                    fwrite(&iD, 4, 1, sf) == 1 &&
+                    fwrite(&iFF, 4, 1, sf) == 1 &&
+                    fwrite(&n_seqs_i64, 8, 1, sf) == 1 &&
+                    fwrite(&total_cal_toks, 8, 1, sf) == 1 &&
+                    fwrite(&ple_fp8_scale, 4, 1, sf) == 1 &&
+                    fwrite(corpus_sha, 1, 64, sf) == 64 &&
+                    fwrite(out_in_rms.data(), 4, out_in_rms.size(), sf) == out_in_rms.size() &&
+                    fwrite(out_mid_rms.data(), 4, out_mid_rms.size(), sf) == out_mid_rms.size() &&
+                    fwrite(out_act_perm.data(), 4, out_act_perm.size(), sf) == out_act_perm.size() &&
+                    fwrite(out_gptq_g.data(), 4, out_gptq_g.size(), sf) == out_gptq_g.size() &&
+                    fwrite(out_dn_perm.data(), 2, out_dn_perm.size(), sf) == out_dn_perm.size() &&
+                    fwrite(out_dn_swt.data(), 4, out_dn_swt.size(), sf) == out_dn_swt.size() &&
+                    fwrite(out_dn_ut.data(), 2, out_dn_ut.size(), sf) == out_dn_ut.size());
+        fflush(sf);
+        fclose(sf);
+        if (!wok || rename(tmp_sc.c_str(), fopt.nvfp4_scales_out_path.c_str()) != 0) {
+            fprintf(stderr, "[full40] Failed writing --export-nvfp4-scales: %s\n", fopt.nvfp4_scales_out_path.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[full40] Exported clean-room STEM NVFP4 scales -> %s (seqs=%lld, toks=%lld, ple_fp8_scale=%.10f, %.1fs)\n",
+                fopt.nvfp4_scales_out_path.c_str(), (long long)n_seqs_i64, (long long)total_cal_toks,
+                (double)ple_fp8_scale, (double)time(nullptr) - t_cal0);
+        if (total_steps <= 0) return 0;
+    }
 
     /* ---- MODE 2: Collect or Load Real 40-Layer <think>-Aware Null-Space Bases (80 input sites -> 100 LoRAs) ---- */
     std::vector<NullspaceSiteBasis> ns_bases; /* 80 entries: 2 per layer (0=x_attn_in, 1=y_gated) */
@@ -1074,6 +1977,72 @@ static int run_full40_surgical_tpu(
                 else ns_bases.clear();
             }
             fclose(nf);
+        }
+    }
+    if (!ns_bases.empty() && !fopt.nullspace_in_extra_path.empty()) {
+        FILE *nf2 = fopen(fopt.nullspace_in_extra_path.c_str(), "rb");
+        if (nf2) {
+            uint32_t cnt2 = 0;
+            if (fread(&cnt2, 4, 1, nf2) == 1 && cnt2 == 80) {
+                std::vector<NullspaceSiteBasis> extra(80);
+                bool ok2 = true;
+                for (int s = 0; s < 80 && ok2; s++) {
+                    int32_t hdr[4] = {0};
+                    if (fread(hdr, 4, 4, nf2) != 4 || hdr[2] != ns_bases[s].d_in) { ok2 = false; break; }
+                    extra[s].d_in = hdr[2];
+                    extra[s].k = hdr[3];
+                    extra[s].u_f32.resize((size_t)hdr[2] * (size_t)hdr[3]);
+                    if (fread(extra[s].u_f32.data(), 4, extra[s].u_f32.size(), nf2) != extra[s].u_f32.size()) ok2 = false;
+                }
+                if (ok2) {
+                    int tot_k_joint = 0;
+                    #pragma omp parallel for reduction(+:tot_k_joint) schedule(dynamic, 1)
+                    for (int s = 0; s < 80; s++) {
+                        const int dim = ns_bases[s].d_in;
+                        const int k1 = ns_bases[s].k;
+                        const int k2 = extra[s].k;
+                        /* Build column-major FP64 orthonormal union basis of Span(U1) + Span(U2) via 2-pass MGS */
+                        std::vector<double> cols;
+                        cols.reserve((size_t)(k1 + k2) * dim);
+                        int n_cols = 0;
+                        auto append_col = [&](const float *src_rm, int src_k, int c_idx) {
+                            std::vector<double> v(dim);
+                            for (int r = 0; r < dim; r++) v[r] = (double)src_rm[(size_t)r * src_k + c_idx];
+                            for (int pass = 0; pass < 2; pass++) {
+                                for (int j = 0; j < n_cols; j++) {
+                                    const double *vj = cols.data() + (size_t)j * dim;
+                                    double dot = 0.0;
+                                    for (int r = 0; r < dim; r++) dot += vj[r] * v[r];
+                                    for (int r = 0; r < dim; r++) v[r] -= dot * vj[r];
+                                }
+                            }
+                            double nrm2 = 0.0;
+                            for (int r = 0; r < dim; r++) nrm2 += v[r] * v[r];
+                            double nrm = sqrt(nrm2);
+                            if (nrm > 1e-5) {
+                                double inv = 1.0 / nrm;
+                                cols.resize((size_t)(n_cols + 1) * dim);
+                                double *dst = cols.data() + (size_t)n_cols * dim;
+                                for (int r = 0; r < dim; r++) dst[r] = v[r] * inv;
+                                n_cols++;
+                            }
+                        };
+                        for (int c = 0; c < k1; c++) append_col(ns_bases[s].u_f32.data(), k1, c);
+                        for (int c = 0; c < k2; c++) append_col(extra[s].u_f32.data(), k2, c);
+                        ns_bases[s].k = n_cols;
+                        ns_bases[s].u_f32.resize((size_t)dim * n_cols);
+                        for (int r = 0; r < dim; r++) {
+                            for (int c = 0; c < n_cols; c++) {
+                                ns_bases[s].u_f32[(size_t)r * n_cols + c] = (float)cols[(size_t)c * dim + r];
+                            }
+                        }
+                        tot_k_joint += n_cols;
+                    }
+                    fprintf(stderr, "[full40] Merged extra null-space %s -> joint orthonormal mean_k=%.1f\n",
+                            fopt.nullspace_in_extra_path.c_str(), (double)tot_k_joint / 80.0);
+                }
+            }
+            fclose(nf2);
         }
     }
     if (var_keep > 0.0 && ns_bases.empty() && !ctrls.empty()) {
@@ -1273,6 +2242,7 @@ static int run_full40_surgical_tpu(
 
     /* Optional warm-start from existing PEFT adapter_model.safetensors before step 0 */
     std::vector<std::vector<float>> a_ns_anchor(lora.num_pairs);
+    std::vector<float> init_theta_snapshot;
     if (!fopt.init_peft_path.empty()) {
         auto norm_peft_key = [](const std::string &raw, bool &is_a, bool &is_b) -> std::string {
             is_a = false; is_b = false;
@@ -1570,6 +2540,9 @@ static int run_full40_surgical_tpu(
 
     /* Project step-0 LoRA A into Null(U) before training! */
     double init_ns_res = project_all_lora_a_nullspace();
+    if (!fopt.init_peft_path.empty()) {
+        init_theta_snapshot.assign(lora.theta_f32, lora.theta_f32 + lora.total_params);
+    }
     if (!upload_all_loras()) return 1;
     fprintf(stderr, "[full40] Step-0 nullspace projection max||A U||_F = %.2e\n", init_ns_res);
 
@@ -1638,6 +2611,10 @@ static int run_full40_surgical_tpu(
     }
 
     if (!loaded_ref_cache) {
+        if (use_nvfp4_qad) {
+            fprintf(stderr, "[full40] --nvfp4-qad requires a valid precomputed BF16 --ref-cache so the distillation teacher stays exact Stock Base BF16\n");
+            return 1;
+        }
         fprintf(stderr, "[full40] Caching frozen-base 40-layer log-probs & Top-%d KL targets...\n", K);
         auto normalize_topk = [&](const std::vector<float> &lps, std::vector<float> &probs) {
             probs.resize(lps.size());
@@ -1776,6 +2753,43 @@ static int run_full40_surgical_tpu(
         }
     }
     double sum_rc = 0.0, sum_rr = 0.0;
+    if (!fopt.pair_weights_file.empty()) {
+        FILE *pwf = fopen(fopt.pair_weights_file.c_str(), "r");
+        if (!pwf) {
+            fprintf(stderr, "[full40] Failed to open --pair-weights-file %s\n", fopt.pair_weights_file.c_str());
+            return 1;
+        }
+        std::vector<double> w_ov;
+        double wv = 0.0;
+        while (fscanf(pwf, "%lf", &wv) == 1) w_ov.push_back(wv);
+        fclose(pwf);
+        if (w_ov.size() != valid_pairs.size()) {
+            fprintf(stderr, "[full40] --pair-weights-file count mismatch: got %zu, expected %zu\n",
+                    w_ov.size(), valid_pairs.size());
+            return 1;
+        }
+        std::vector<SurgicalPairEx> kept;
+        kept.reserve(valid_pairs.size());
+        size_t dropped = 0;
+        for (size_t i = 0; i < valid_pairs.size(); i++) {
+            if (w_ov[i] > 0.0) {
+                valid_pairs[i].weight = w_ov[i];
+                kept.push_back(std::move(valid_pairs[i]));
+            } else {
+                dropped++;
+            }
+        }
+        valid_pairs.swap(kept);
+        fprintf(stderr, "[full40] Applied --pair-weights-file %s: kept %zu clean pairs, dropped %zu hedged pairs\n",
+                fopt.pair_weights_file.c_str(), valid_pairs.size(), dropped);
+    } else if (fopt.off_pair_weight_mult != 1.0 && fopt.off_pair_weight_mult > 0.0) {
+        size_t off_n = 0;
+        for (auto &vp : valid_pairs) {
+            if (vp.r_tend - vp.r_tstart < 4) { vp.weight *= fopt.off_pair_weight_mult; off_n++; }
+        }
+        fprintf(stderr, "[full40] Scaled %zu/%zu effort=off surgical pairs by %.3fx\n",
+                off_n, valid_pairs.size(), fopt.off_pair_weight_mult);
+    }
     for (const auto &vp : valid_pairs) { sum_rc += vp.ref_logp_c; sum_rr += vp.ref_logp_r; }
     fprintf(stderr, "[full40] Cached %zu valid preference pairs (mean_rc=%.3f, mean_rr=%.3f) + %zu valid control anchors\n",
             valid_pairs.size(),
@@ -1972,6 +2986,43 @@ static int run_full40_surgical_tpu(
             sum_rd += rd;
         }
         double mean_rd = sum_rd / (double)lora.num_pairs;
+        double gdn_init_drift_pct = 0.0;
+        if (init_theta_snapshot.size() == lora.total_params) {
+            double diff_sq_sum = 0.0, init_sq_sum = 0.0;
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                if (strstr(pd.hf_name_a, "linear_attn") == nullptr) continue;
+                int d_in = (int)pd.hf_a_dims[1], d_out = (int)pd.hf_b_dims[0];
+                const float *A = lora.theta_f32 + pd.offset_a;
+                const float *B = lora.theta_f32 + pd.offset_b;
+                const float *A0 = init_theta_snapshot.data() + pd.offset_a;
+                const float *B0 = init_theta_snapshot.data() + pd.offset_b;
+                /* Exact Frobenius norms via rank-R Gram traces: ||BA - B0 A0||_F^2 = tr(B^T B A A^T) + tr(B0^T B0 A0 A0^T) - 2 tr(B^T B0 A0 A^T) */
+                double tr_cur = 0.0, tr_0 = 0.0, tr_cross = 0.0;
+                for (int r1 = 0; r1 < R; r1++) {
+                    for (int r2 = 0; r2 < R; r2++) {
+                        double bb = 0.0, aa = 0.0, b0b0 = 0.0, a0a0 = 0.0, bb0 = 0.0, a0a = 0.0;
+                        for (int o = 0; o < d_out; o++) {
+                            double bv1 = (double)B[(size_t)o * R + r1], bv2 = (double)B[(size_t)o * R + r2];
+                            double b01 = (double)B0[(size_t)o * R + r1], b02 = (double)B0[(size_t)o * R + r2];
+                            bb += bv1 * bv2; b0b0 += b01 * b02; bb0 += bv1 * b02;
+                        }
+                        for (int j = 0; j < d_in; j++) {
+                            double av1 = (double)A[(size_t)r1 * d_in + j], av2 = (double)A[(size_t)r2 * d_in + j];
+                            double a01 = (double)A0[(size_t)r1 * d_in + j], a02 = (double)A0[(size_t)r2 * d_in + j];
+                            aa += av1 * av2; a0a0 += a01 * a02; a0a += av1 * a02;
+                        }
+                        tr_cur += bb * aa;
+                        tr_0 += b0b0 * a0a0;
+                        tr_cross += bb0 * a0a;
+                    }
+                }
+                double d2 = tr_cur + tr_0 - 2.0 * tr_cross;
+                if (d2 > 0.0) diff_sq_sum += d2;
+                if (tr_0 > 0.0) init_sq_sum += tr_0;
+            }
+            if (init_sq_sum > 1e-24) gdn_init_drift_pct = 100.0 * sqrt(diff_sq_sum / init_sq_sum);
+        }
         char sdir[512];
         snprintf(sdir, sizeof(sdir), "%s/step_%03lld", fopt.peft_out_dir.c_str(), (long long)step_num);
         (void)mkdir(fopt.peft_out_dir.c_str(), 0755);
@@ -1986,8 +3037,8 @@ static int run_full40_surgical_tpu(
             fprintf(stderr, "[full40] PEFT export failed at step %lld: %s\n", (long long)step_num, ebuf);
             return false;
         }
-        fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f [qsa=%.5f gdn=%.5f], mean_rel_delta=%.5f)\n",
-                sdir, sha65, max_rd, max_qsa_rd, max_gdn_rd, mean_rd);
+        fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f [qsa=%.5f gdn=%.5f], mean_rel_delta=%.5f, gdn_init_drift=%.2f%%)\n",
+                sdir, sha65, max_rd, max_qsa_rd, max_gdn_rd, mean_rd, gdn_init_drift_pct);
         return true;
     };
 
@@ -2221,7 +3272,8 @@ static int run_full40_surgical_tpu(
         const bool hard_layer_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0 || outer_pruned_now);
         const bool freeze_gdn = (fopt.gdn_lr_mult <= 0.0);
         const bool freeze_qkv = (fopt.qkv_lr_mult <= 0.0);
-        if (hard_layer_mask || freeze_gdn || freeze_qkv) {
+        const bool freeze_b = fopt.freeze_init_b;
+        if (hard_layer_mask || freeze_gdn || freeze_qkv || freeze_b) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 const bool out_of_win = hard_layer_mask && (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max);
@@ -2229,6 +3281,8 @@ static int run_full40_surgical_tpu(
                 const bool qkv_frozen = freeze_qkv && (strstr(pd.hf_name_a, "self_attn") != nullptr) && (strstr(pd.hf_name_a, "o_proj") == nullptr);
                 if (out_of_win || gdn_frozen || qkv_frozen) {
                     for (size_t i = 0; i < pd.a_elems; i++) grad_acc[pd.offset_a + i] = 0.0;
+                    for (size_t i = 0; i < pd.b_elems; i++) grad_acc[pd.offset_b + i] = 0.0;
+                } else if (freeze_b) {
                     for (size_t i = 0; i < pd.b_elems; i++) grad_acc[pd.offset_b + i] = 0.0;
                 }
             }
@@ -2281,7 +3335,10 @@ static int run_full40_surgical_tpu(
             double vh = v / bc2;
             double w_cur = (double)lora.theta_f32[i];
             double lr_i = use_lr_mult ? (lr_now * (double)lr_mult_vec[i]) : lr_now;
-            if (wd > 0.0) w_cur *= (1.0 - lr_i * wd);
+            if (wd > 0.0) {
+                double w_ref = init_theta_snapshot.empty() ? 0.0 : (double)init_theta_snapshot[i];
+                w_cur = w_ref + (w_cur - w_ref) * (1.0 - lr_i * wd);
+            }
             lora.theta_f32[i] = (float)(w_cur - lr_i * mh / (sqrt(vh) + eps));
         }
         /* Keep B == 0 on excluded layers only when hard_layer_mask is active */

@@ -6125,6 +6125,11 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --init-gdn-scale <float>          Scale warm-started GDN linear_attn B weights (default: 1.0)\n"
         "  --init-qsa-scale <float>          Scale warm-started QSA self_attn B weights (default: 1.0)\n"
         "  --nullspace-delta-only            Project only (A - A_init) into Null(U) during --init-peft warm-start\n"
+        "  --export-nvfp4-scales <path>      Export clean-room Stock Base STEM NVFP4 per-channel scales (Q4NVFP4S)\n"
+        "  --nvfp4-qad <path>                Enable cross-precision BF16->NVFP4 QAD using Q4NVFP4S scales\n"
+        "  --nvfp4-qad-alpha <float>         NVFP4 MoE blend in [0..1] during QAD (default: 1.0)\n"
+        "  --nvfp4-qad-gu-step <float>       gate_up_proj OBQ-GPTQ step in [0..1] during QAD (default: 1.0)\n"
+        "  --nvfp4-qad-dn-step <float>       down_proj OBQ-GPTQ step in [0..1] during QAD (default: 0.0)\n"
         "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
         "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
         "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
@@ -6355,6 +6360,10 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.init_qsa_scale = atof(v);
         } else if (strcmp(a, "--nullspace-delta-only") == 0) {
             cli.full40.nullspace_delta_only = true;
+        } else if (strcmp(a, "--freeze-init-b") == 0) {
+            cli.full40.freeze_init_b = true;
+        } else if (strcmp(a, "--nullspace-in-extra") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nullspace_in_extra_path = v;
         } else if (strcmp(a, "--kl-topk") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.kl_topk = atoi(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {
@@ -6406,6 +6415,20 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.nullspace_out_path = v;
         } else if (strcmp(a, "--full40-nullspace-in") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.nullspace_in_path = v;
+        } else if (strcmp(a, "--export-nvfp4-scales") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nvfp4_scales_out_path = v;
+        } else if (strcmp(a, "--nvfp4-qad") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nvfp4_qad_scales_path = v;
+        } else if (strcmp(a, "--nvfp4-qad-alpha") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nvfp4_qad_alpha = strtof(v, nullptr);
+        } else if (strcmp(a, "--nvfp4-qad-gu-step") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nvfp4_qad_gu_step = strtof(v, nullptr);
+        } else if (strcmp(a, "--nvfp4-qad-dn-step") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nvfp4_qad_dn_step = strtof(v, nullptr);
+        } else if (strcmp(a, "--off-pair-weight-mult") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.off_pair_weight_mult = atof(v);
+        } else if (strcmp(a, "--pair-weights-file") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.pair_weights_file = v;
         } else if (strcmp(a, "--norm-add-one") == 0) {
             const char *v = need_val(a); if (!v) return false;
             if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0) cli.full40.norm_add_one = 1;
