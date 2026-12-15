@@ -13,7 +13,7 @@
 #test "qwen4-serve-tpu-coax exports serve StableHLO, PLE, chat-encode, and tool-parse" #steps 120000000 {
     c := tpu_q4_serve_default_cfg();
     #assert tpu_q4_serve_cfg_valid(c);
-    buf: [262144] u8;
+    buf: [524288] u8;
     r := tpu_q4_emit_serve_decode_module(buf[..], c);
     #assert r.status == TpuEmitStatus.ok && r.written > 4096;
 }

@@ -472,8 +472,104 @@ tpu_q4_moe_bucket_eval_ref :: (
     return overflow_passes;
 }
 
+// RC-07 (psionic#1250): Compute 128-aligned chip-pooled chlo.ragged_dot row capacity
+// M_cap = align128(min(N * top_k, ceil(2 * N * top_k / n_replicas))).
+// Absorbs 100% single-hot-expert Zipfian skew in 1 pass (0 overflow passes) while bounding MXU rows.
+tpu_q4_moe_ragged_cap :: (
+    n_tokens: int,
+    top_k: int,
+    n_replicas: int
+) -> int #export_c #effects(all) {
+    if n_tokens < 1 || top_k < 1 || n_replicas < 1 {
+        return 0;
+    }
+    max_pairs := n_tokens * top_k;
+    raw := (2 * max_pairs + n_replicas - 1) / n_replicas; // mutant: equivalent (128*m*n_replicas is even, so 2*max_pairs >= even+1 iff >= even+2 at every 128-boundary)
+    capped := ifx raw > max_pairs then max_pairs else raw; // mutant: equivalent (raw == max_pairs yields max_pairs in both branches)
+    return ((capped + 127) / 128) * 128;
+}
+
+// RC-07 (psionic#1250): #authority reference evaluator for chip-pooled chlo.ragged_dot MoE packing
+// with lossless chunked overflow tail, proving 0-dropped-token equivalence across uniform, Zipfian,
+// and worst-case 100%-all-tokens-to-1-expert routing. Returns overflow passes (>= 0), or -1 on error.
+tpu_q4_moe_ragged_eval_ref :: (
+    n_tokens: int,
+    n_local_exp: int,
+    m_cap: int,
+    pair_exp: [] int,
+    pair_tok: [] int,
+    pair_w: [] f32,
+    tok_vals: [] f32,
+    exp_scales: [] f32,
+    out_acc: [] f32
+) -> int #export_c #effects(all) {
+    if n_tokens < 1 || n_tokens > 256 || n_local_exp < 1 || n_local_exp > 32 ||
+       m_cap < 1 || m_cap > 2048 {
+        return -1;
+    }
+    n_pairs := pair_exp.count;
+    if n_pairs > 2048 || pair_tok.count < n_pairs || pair_w.count < n_pairs ||
+       tok_vals.count < n_tokens || exp_scales.count < n_local_exp || out_acc.count < n_tokens {
+        return -1;
+    }
+    for t: 0..<n_tokens {
+        out_acc[t] = 0.0f32;
+    }
+
+    p_tok: [2048] int;
+    p_w: [2048] f32;
+    cum_start: [32] int;
+    cum_end: [32] int;
+    total_local := 0;
+    for e: 0..<n_local_exp {
+        cum_start[e] = total_local;
+        for i: 0..<n_pairs {
+            if pair_exp[i] == e {
+                tok := pair_tok[i];
+                w := pair_w[i];
+                if tok >= 0 && tok < n_tokens && w > 0.0f32 {
+                    p_tok[total_local] = tok;
+                    p_w[total_local] = w;
+                    total_local += 1;
+                }
+            }
+        }
+        cum_end[e] = total_local;
+    }
+
+    // Primary chlo.ragged_dot pass [0 ..< m_cap]
+    for e: 0..<n_local_exp {
+        s0 := ifx cum_start[e] < m_cap then cum_start[e] else m_cap; // mutant: equivalent (equal values yield m_cap)
+        e0 := ifx cum_end[e] < m_cap then cum_end[e] else m_cap; // mutant: equivalent (equal values yield m_cap)
+        sc := exp_scales[e];
+        for r: s0..<e0 {
+            tok := p_tok[r];
+            out_acc[tok] += p_w[r] * (tok_vals[tok] * sc);
+        }
+    }
+
+    // Lossless chunked chlo.ragged_dot overflow tail while off < total_local
+    overflow_passes := 0;
+    off := m_cap;
+    while off < total_local {
+        overflow_passes += 1;
+        hi := off + m_cap;
+        for e: 0..<n_local_exp {
+            lo_e := ifx cum_start[e] > off then cum_start[e] else off; // mutant: equivalent (equal values yield off)
+            hi_e := ifx cum_end[e] < hi then cum_end[e] else hi; // mutant: equivalent (equal values yield hi)
+            sc := exp_scales[e];
+            for r: lo_e..<hi_e {
+                tok := p_tok[r];
+                out_acc[tok] += p_w[r] * (tok_vals[tok] * sc);
+            }
+        }
+        off = hi;
+    }
+    return overflow_passes;
+}
+
 // RC-08 (psionic#1251): Validate weight quantization mode against Cloud TPU topology & generation.
-// Rejects unsupported formats cleanly (e.g. nvfp4 on any TPU, moe_int4 on v5e/v5p, fp8 on v5e).
+// Rejects unsupported formats cleanly (e.g. nvfp4 on any TPU, fp8 on v5e, or group_size != 128 on moe_int4).
 tpu_q4_weight_quant_admit :: (
     quant: TpuWeightQuant,
     accel: TpuAccelGen,
@@ -493,10 +589,7 @@ tpu_q4_weight_quant_admit :: (
         return true;
     }
     if quant == TpuWeightQuant.moe_int4 {
-        if group_size != 128 {
-            return false;
-        }
-        return accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x;
+        return group_size == 128;
     }
     if quant == TpuWeightQuant.fp8 {
         return accel == TpuAccelGen.v5p || accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x;
@@ -505,22 +598,21 @@ tpu_q4_weight_quant_admit :: (
 }
 
 // RC-08 (psionic#1251): Select default long prefill chunk size when active_decode == 0:
-// 2048 on Trillium v6e / TPU7x (>= 31 GiB/chip), 1024 on v5e / v5p (15.75 GiB/chip), clamped to 64-aligned max_ctx.
+// 4096 across known Cloud TPU v5e / v5p / v6e / TPU7x topologies, clamped to 64-aligned max_ctx.
 tpu_q4_default_long_prefill_chunk :: (
     accel: TpuAccelGen,
     max_ctx: int
 ) -> int #export_c #effects(all) {
-    if max_ctx < 64 {
+    if max_ctx < 64 || accel == TpuAccelGen.unknown {
         return 0;
     }
-    target := ifx accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x then 2048 else 1024;
     aligned_ctx := (max_ctx / 64) * 64;
-    return ifx aligned_ctx < target then aligned_ctx else target; // mutant: equivalent (equal values yield target)
+    return ifx aligned_ctx < 4096 then aligned_ctx else 4096; // mutant: equivalent (equal values yield 4096)
 }
 
-// RC-08 (psionic#1251): Admit chunkwise UT-transform WY GDN prefill scan iff wy_chunk == 64 and N >= 64 is 64-aligned.
+// RC-08 (psionic#1251): Admit chunkwise UT-transform WY GDN prefill scan iff wy_chunk in {64, 128} and N >= wy_chunk is wy_chunk-aligned.
 tpu_q4_wy_chunk_admit :: (prefill_tokens: int, wy_chunk: int) -> bool #export_c #effects(all) {
-    return wy_chunk == 64 && prefill_tokens >= 64 && (prefill_tokens % 64) == 0;
+    return (wy_chunk == 64 || wy_chunk == 128) && prefill_tokens >= wy_chunk && (prefill_tokens % wy_chunk) == 0;
 }
 
 // RC-08 (psionic#1251): Batch-adaptive TPU speculation controller v2 with DFlash2 B=8 (K=7):
@@ -1044,10 +1136,13 @@ tpu_q4_spec_commit_plan_v2 :: (
     #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 2048, 1024, 0);
     #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v6e, 8, 2048, 1024, 128);
 
-    // moe_int4: allowed ONLY on v6e and tpu7x with group_size == 128
-    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5e, 8, 2048, 1024, 128);
-    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5p, 8, 2048, 1024, 128);
+    // moe_int4: native S4 MXU dot_general supported across v5e, v5p, v6e, tpu7x with group_size == 128
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.unknown, 8, 2048, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5e, 8, 2048, 1024, 64);
     #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v6e, 8, 2048, 1024, 64);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v6e, 8, 2048, 1024, 256);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5e, 8, 2048, 1024, 128);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5p, 8, 2048, 1024, 128);
     #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v6e, 8, 2048, 1024, 128);
     #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.tpu7x, 8, 2048, 1024, 128);
 
@@ -1063,23 +1158,28 @@ tpu_q4_spec_commit_plan_v2 :: (
     #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.invalid, TpuAccelGen.v6e, 8, 2048, 1024, 128);
 
     // Default long prefill chunk
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.unknown, 32768) == 0;
     #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 63) == 0;
     #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 64) == 64;
     #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 300) == 256;
-    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 32768) == 1024;
-    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5p, 32768) == 1024;
-    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v6e, 32768) == 2048;
-    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.tpu7x, 32768) == 2048;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 4096) == 4096;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 32768) == 4096;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5p, 32768) == 4096;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v6e, 32768) == 4096;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.tpu7x, 32768) == 4096;
     #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v6e, 1500) == 1472;
 
-    // WY chunk admission
+    // WY chunk admission (supports 64 and 128 native MXU tile)
     #assert !tpu_q4_wy_chunk_admit(32, 64);
     #assert !tpu_q4_wy_chunk_admit(64, 32);
     #assert !tpu_q4_wy_chunk_admit(96, 64);
+    #assert !tpu_q4_wy_chunk_admit(64, 128);
+    #assert !tpu_q4_wy_chunk_admit(192, 128);
     #assert tpu_q4_wy_chunk_admit(64, 64);
+    #assert tpu_q4_wy_chunk_admit(128, 128);
     #assert tpu_q4_wy_chunk_admit(256, 64);
-    #assert tpu_q4_wy_chunk_admit(1024, 64);
-    #assert tpu_q4_wy_chunk_admit(2048, 64);
+    #assert tpu_q4_wy_chunk_admit(1024, 128);
+    #assert tpu_q4_wy_chunk_admit(4096, 128);
 
     // DFlash2 spec controller v2
     #assert tpu_q4_select_spec_mode_v2(0, 900, true, true, true, 8).source == TpuSpecSource.none;
@@ -1132,4 +1232,98 @@ tpu_q4_spec_commit_plan_v2 :: (
     #assert p_v2_ctxeq.accepted_drafts == 7 && p_v2_ctxeq.next_pos == 4095 && !p_v2_ctxeq.truncated_boundary;
     p_v2_fullctx := tpu_q4_spec_commit_plan_v2(4095, 4096, 64, 7, 7, 7, -1);
     #assert p_v2_fullctx.accepted_drafts == 0 && p_v2_fullctx.committed_tokens == 0 && p_v2_fullctx.next_pos == 4095 && p_v2_fullctx.state_commit_idx == 0 && p_v2_fullctx.rollback_needed && p_v2_fullctx.truncated_boundary;
+}
+
+#test "RC-07 tpu_q4_moe_ragged_cap and tpu_q4_moe_ragged_eval_ref prove 0-dropped-token equivalence across uniform and 100% 1-expert routing" {
+    #assert tpu_q4_moe_ragged_cap(0, 8, 8) == 0;
+    #assert tpu_q4_moe_ragged_cap(-200, 8, 8) == 0;
+    #assert tpu_q4_moe_ragged_cap(128, 0, 8) == 0;
+    #assert tpu_q4_moe_ragged_cap(128, -200, 8) == 0;
+    #assert tpu_q4_moe_ragged_cap(128, 8, 0) == 0;
+    #assert tpu_q4_moe_ragged_cap(128, 8, -1) == 0;
+
+    // Exact 128-aligned boundaries, ceiling rounding, and single-replica max_pairs cap
+    #assert tpu_q4_moe_ragged_cap(1, 1, 1) == 128;
+    #assert tpu_q4_moe_ragged_cap(8, 8, 8) == 128;
+    #assert tpu_q4_moe_ragged_cap(64, 8, 8) == 128;
+    #assert tpu_q4_moe_ragged_cap(65, 8, 8) == 256;
+    #assert tpu_q4_moe_ragged_cap(128, 8, 8) == 256;
+    #assert tpu_q4_moe_ragged_cap(256, 8, 8) == 512;
+    #assert tpu_q4_moe_ragged_cap(2048, 8, 8) == 4096;
+    #assert tpu_q4_moe_ragged_cap(32, 8, 1) == 256;   // raw=512 > max_pairs=256 -> capped=256
+    #assert tpu_q4_moe_ragged_cap(192, 1, 3) == 128;  // 2*192=384, (384+2)/3=128 -> 128
+    #assert tpu_q4_moe_ragged_cap(193, 1, 3) == 256;  // 2*193=386, (386+2)/3=129 -> 256
+    #assert tpu_q4_moe_ragged_cap(129, 1, 2) == 256;  // raw=129 -> (129+127)/128*128=256
+
+    // Parameter & slice boundary rejections on tpu_q4_moe_ragged_eval_ref
+    pe_big: [2050] int;
+    pt_big: [2050] int;
+    pw_big: [2050] f32;
+    tv_big: [260] f32;
+    es_big: [36] f32;
+    oa_big: [260] f32;
+    #assert tpu_q4_moe_ragged_eval_ref(0, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(257, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 0, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 33, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 0, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 2049, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<2049], pt_big[0..<2049], pw_big[0..<2049], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<8], pt_big[0..<7], pw_big[0..<8], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<7], tv_big[..], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[0..<7], es_big[..], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[0..<3], oa_big[..]) == -1;
+    #assert tpu_q4_moe_ragged_eval_ref(8, 4, 8, pe_big[0..<8], pt_big[0..<8], pw_big[0..<8], tv_big[..], es_big[..], oa_big[0..<7]) == -1;
+
+    // Max valid bounds N=256, EL=32, M_cap=2048, n_pairs=2048 with empty/non-owned pairs (-1, 32, tok=-1, tok=256, w=0)
+    pe_big[0] = -1; pe_big[1] = 32;
+    pe_big[2] = 0; pt_big[2] = -1; pw_big[2] = 0.5f32;
+    pe_big[3] = 0; pt_big[3] = 256; pw_big[3] = 0.5f32;
+    pe_big[4] = 0; pt_big[4] = 0; pw_big[4] = 0.0f32;
+    oa_big[0] = 77.0f32;
+    #assert tpu_q4_moe_ragged_eval_ref(256, 32, 2048, pe_big[0..<2048], pt_big[0..<2048], pw_big[0..<2048], tv_big[0..<256], es_big[0..<32], oa_big[0..<256]) == 0;
+    #assert oa_big[0] == 0.0f32;
+
+    // Minimal 1x1x1 acceptance + zero-weight pair skip (total_local=1 <= m_cap=1 -> 0 overflow passes)
+    pe1: [2] int; pe1[0] = 0; pe1[1] = 0;
+    pt1: [2] int; pt1[0] = 0; pt1[1] = 0;
+    pw1: [2] f32; pw1[0] = 0.5f32; pw1[1] = 0.0f32;
+    tv1: [1] f32; tv1[0] = 4.0f32;
+    es1: [1] f32; es1[0] = 3.0f32;
+    oa1: [1] f32;
+    #assert tpu_q4_moe_ragged_eval_ref(1, 1, 1, pe1[..], pt1[..], pw1[..], tv1[..], es1[..], oa1[..]) == 0;
+    #assert oa1[0] == 6.0f32;
+
+    // Uniform routing at N=32, EL=8, M_cap=128: 0 overflow passes, max_abs_err <= 1e-4 BF16
+    pe_u: [64] int; pt_u: [64] int; pw_u: [64] f32;
+    tv_u: [32] f32; es_u: [8] f32; oa_u: [32] f32;
+    for e: 0..<8 { es_u[e] = f32(e + 1) * 0.25f32; }
+    for t: 0..<32 {
+        tv_u[t] = f32(t + 1) * 0.125f32;
+        pe_u[2 * t] = t % 8;           pt_u[2 * t] = t;     pw_u[2 * t] = 0.625f32;
+        pe_u[2 * t + 1] = (t + 3) % 8; pt_u[2 * t + 1] = t; pw_u[2 * t + 1] = 0.375f32;
+    }
+    #assert tpu_q4_moe_ragged_eval_ref(32, 8, 128, pe_u[..], pt_u[..], pw_u[..], tv_u[..], es_u[..], oa_u[..]) == 0;
+    for t: 0..<32 {
+        ref_u := 0.625f32 * (tv_u[t] * es_u[t % 8]) + 0.375f32 * (tv_u[t] * es_u[(t + 3) % 8]);
+        du := ifx oa_u[t] >= ref_u then oa_u[t] - ref_u else ref_u - oa_u[t];
+        #assert du <= 1.0e-4f32;
+    }
+
+    // Worst-case 100% all-tokens-to-1-expert routing (all 32 tokens route to expert 0 + secondary experts on same chip)
+    // Case A: M_cap = tpu_q4_moe_ragged_cap(32, 8, 8) = 128 -> absorbs 100% hot expert in 0 overflow passes!
+    for t: 0..<32 {
+        pe_u[2 * t] = 0;               pt_u[2 * t] = t;     pw_u[2 * t] = 0.75f32;
+        pe_u[2 * t + 1] = (t % 7) + 1; pt_u[2 * t + 1] = t; pw_u[2 * t + 1] = 0.25f32;
+    }
+    #assert tpu_q4_moe_ragged_eval_ref(32, 8, 128, pe_u[..], pt_u[..], pw_u[..], tv_u[..], es_u[..], oa_u[..]) == 0;
+    // Case B: Stress tight M_cap = 20 (< 64 local pairs) -> executes 3 lossless overflow passes (20+20+20+4), 0 dropped tokens!
+    oa_tight: [32] f32;
+    #assert tpu_q4_moe_ragged_eval_ref(32, 8, 20, pe_u[..], pt_u[..], pw_u[..], tv_u[..], es_u[..], oa_tight[..]) == 3;
+    for t: 0..<32 {
+        ref_h := 0.75f32 * (tv_u[t] * es_u[0]) + 0.25f32 * (tv_u[t] * es_u[(t % 7) + 1]);
+        d1 := ifx oa_u[t] >= ref_h then oa_u[t] - ref_h else ref_h - oa_u[t];
+        d2 := ifx oa_tight[t] >= ref_h then oa_tight[t] - ref_h else ref_h - oa_tight[t];
+        #assert d1 <= 1.0e-4f32 && d2 <= 1.0e-4f32;
+    }
 }

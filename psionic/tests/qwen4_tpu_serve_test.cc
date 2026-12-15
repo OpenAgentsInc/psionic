@@ -378,18 +378,46 @@ static int test_rc07_token_compacted_moe_and_adversarial_overflow(void) {
         CHECK(fabsf(out_b[(size_t)i] - out_d[(size_t)i]) < 1e-4f,
               "overflow parity mismatch at tok %d: bucket=%g dense=%g", i, out_b[(size_t)i], out_d[(size_t)i]);
     }
+    int64_t rcap = tpu_q4_moe_ragged_cap(N, 8, 8);
+    CHECK(rcap == 2 * N, "expected N=%d ragged_cap=%d, got %lld", N, 2 * N, (long long)rcap);
+    CHECK(tpu_q4_moe_ragged_cap(128, 8, 8) == 256, "expected B=128 ragged_cap=256");
+    std::vector<int64_t> p_exp;
+    std::vector<int64_t> p_tok;
+    std::vector<float> p_w;
+    for (int e = 0; e < EL; e++) {
+        for (int i = 0; i < N; i++) {
+            float w = mw[(size_t)(e * N + i)];
+            if (w > 0.0f) {
+                p_exp.push_back((int64_t)e);
+                p_tok.push_back((int64_t)i);
+                p_w.push_back(w);
+            }
+        }
+    }
+    std::vector<float> out_r((size_t)N, 0.0f);
+    coax_v_s64 c_pe{ p_exp.data(), (int64_t)p_exp.size() };
+    coax_v_s64 c_pt{ p_tok.data(), (int64_t)p_tok.size() };
+    coax_v_f32 c_pw{ p_w.data(), (int64_t)p_w.size() };
+    coax_v_f32 c_or{ out_r.data(), (int64_t)out_r.size() };
+    int64_t rov = tpu_q4_moe_ragged_eval_ref(N, EL, rcap, c_pe, c_pt, c_pw, c_tv, c_es, c_or);
+    CHECK(rov == 0, "expected 0 ragged overflow passes for <= 256 local assignments, got %lld", (long long)rov);
+    for (int i = 0; i < N; i++) {
+        CHECK(fabsf(out_r[(size_t)i] - out_d[(size_t)i]) < 1e-4f,
+              "ragged parity mismatch at tok %d: ragged=%g dense=%g", i, out_r[(size_t)i], out_d[(size_t)i]);
+    }
     return 0;
 }
 
 static int test_rc08_s4_fp8_quant_and_authority_admit(void) {
     /* 1. #authority tpu_q4_weight_quant_admit hardware/precision matrix */
     CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int8, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 128), "v5e admits moe-int8");
-    CHECK(!tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 128), "v5e rejects moe-int4");
+    CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 128), "v5e admits native s4 moe-int4");
+    CHECK(!tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 64), "v5e rejects bad group_size=64");
     CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "v6e admits native s4 moe-int4");
     CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_fp8, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "v6e admits fp8");
     CHECK(!tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_nvfp4, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "TPU rejects CUDA nvfp4");
-    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v5e, 32768) == 1024, "v5e default WY long_T=1024");
-    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v6e, 32768) == 2048, "v6e default WY long_T=2048");
+    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v5e, 32768) == 4096, "v5e default WY long_T=4096");
+    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v6e, 32768) == 4096, "v6e default WY long_T=4096");
 
     /* 2. Native S4 (2-nibble [-7, +7] + group-128 f32 scales) & FP8 E4M3FN row packing accuracy */
     Qwen4TpuEngine eng;
@@ -530,12 +558,27 @@ static int test_rc08_dflash2_wy_mlir_and_ir7_oaci_commit(void) {
     cfg.moe_dense_min_n = 8;
     CHECK(tpu_q4_serve_cfg_valid(cfg), "WY + moe_int4 + DFlash2 config valid");
 
+    CHECK(tpu_q4_serve_prefill_sp_ways(cfg) == 8, "T=1024 TP=8 8-replica prefill enables SP=8");
     coax_t_TpuEmitResult r_pf = tpu_q4_emit_serve_prefill_module(out, cfg);
     CHECK(r_pf.status == COAX_TpuEmitStatus_ok && r_pf.written > 10000, "emit WY T=1024 moe_int4 prefill");
     std::string pf_s((const char *)mlir.data(), (size_t)r_pf.written);
-    CHECK(pf_s.find("i4>") != std::string::npos && pf_s.find("tensor<16x4x64x64xf32>") != std::string::npos,
-          "WY 16x4x64x64 chunk tensor + i4 weights present in StableHLO");
+    CHECK(pf_s.find("i4>") != std::string::npos &&
+          pf_s.find("@q4s_moe_bkt") != std::string::npos &&
+          pf_s.find("%ovlp") != std::string::npos &&
+          pf_s.find("stablehlo.reduce_scatter") != std::string::npos &&
+          pf_s.find("tensor<8x4x128x128xf32>") != std::string::npos,
+          "SP=8 reduce_scatter + WY 8x4x128x128 chunk tensor + @q4s_moe_bkt/%%ovlp + i4 weights present in StableHLO");
     CHECK(check_mlir_func_unique_ssa_defs(pf_s, "prefill_wy_t1024_int4"), "unique SSA in WY T=1024 prefill");
+
+    coax_t_TpuEmitResult r_df_ver8 = tpu_q4_emit_dflash_ctx_kv_ver8_module(out, 8, 4);
+    CHECK(r_df_ver8.status == COAX_TpuEmitStatus_ok && r_df_ver8.written > 1000 &&
+          check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_df_ver8.written), "dflash_ctx_kv_ver8"),
+          "emit pipelined DFlash2 ctx_kv_ver8 module");
+
+    cfg.prefill_chunk = 4096;
+    coax_t_TpuEmitResult r_pf4k = tpu_q4_emit_serve_prefill_module(out, cfg);
+    CHECK(r_pf4k.status == COAX_TpuEmitStatus_ok && check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_pf4k.written), "prefill_wy_t4096_int4"),
+          "unique SSA in WY T=4096 prefill");
 
     cfg.prefill_chunk = 32;
     cfg.moe_int8 = true;
