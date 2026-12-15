@@ -21,4 +21,6 @@
     #assert r_sd.status == TpuEmitStatus.ok && r_sd.written > 512;
     r_fu := tpu_ds41_emit_dspark_followup_module(buf[..], c, 6, "auto");
     #assert r_fu.status == TpuEmitStatus.ok && r_fu.written > 4096;
+    r_vfu := tpu_ds41_emit_verify_and_followup_module(buf[..], c, 8, 1, "auto");
+    #assert r_vfu.status == TpuEmitStatus.ok && r_vfu.written > 4096;
 }

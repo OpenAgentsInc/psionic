@@ -850,6 +850,7 @@ struct Ds41TpuEngine {
     PtExecutable exec_dspark_followup = nullptr;
     PtExecutable exec_dspark_seed = nullptr;
     PtExecutable exec_verify = nullptr;
+    PtExecutable exec_verify_fu = nullptr;
     PtExecutable exec_kv_gate = nullptr;
     PtExecutable exec_ici_gate = nullptr;
 
@@ -910,9 +911,12 @@ struct Ds41TpuEngine {
     Ds41PromMetrics prom;
     std::vector<int32_t> slot_toks[PS_BATCH_MAX_SLOTS];
     std::vector<uint16_t> slot_last_taps[PS_BATCH_MAX_SLOTS];
+    std::vector<uint16_t> slot_win_taps[PS_BATCH_MAX_SLOTS];
+    int slot_win_first_p[PS_BATCH_MAX_SLOTS] = {0};
+    int slot_win_end_p[PS_BATCH_MAX_SLOTS] = {0};
     bool slot_has_draft[PS_BATCH_MAX_SLOTS] = {false};
     int slot_draft_pos[PS_BATCH_MAX_SLOTS] = {0};
-    int32_t slot_draft_ids[PS_BATCH_MAX_SLOTS][6] = {{0}};
+    int32_t slot_draft_ids[PS_BATCH_MAX_SLOTS][8] = {{0}};
     float slot_draft_conf[PS_BATCH_MAX_SLOTS][5] = {{0.0f}};
     int dspark_kv_owner_slot = -1;
     double ewma_one_dec_ms = 34.0;
@@ -1012,6 +1016,7 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     }
     if (eng.exec_ici_gate)    { (void)pt_executable_destroy(eng.exec_ici_gate);    eng.exec_ici_gate = nullptr; }
     if (eng.exec_kv_gate)     { (void)pt_executable_destroy(eng.exec_kv_gate);     eng.exec_kv_gate = nullptr; }
+    if (eng.exec_verify_fu)       { (void)pt_executable_destroy(eng.exec_verify_fu);       eng.exec_verify_fu = nullptr; }
     if (eng.exec_verify)          { (void)pt_executable_destroy(eng.exec_verify);          eng.exec_verify = nullptr; }
     if (eng.exec_dspark_followup) { (void)pt_executable_destroy(eng.exec_dspark_followup); eng.exec_dspark_followup = nullptr; }
     if (eng.exec_dspark_seed)     { (void)pt_executable_destroy(eng.exec_dspark_seed);     eng.exec_dspark_seed = nullptr; }
@@ -1274,7 +1279,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         fflush(stderr);
     }
 
-    std::vector<uint8_t> mlir_buf(8 * 1024 * 1024);
+    std::vector<uint8_t> mlir_buf(12 * 1024 * 1024);
     coax_v_u8 out_v = { mlir_buf.data(), (int64_t)mlir_buf.size() };
     double sec = 0.0, total_compile_s = 0.0;
     bool hit = false;
@@ -1285,13 +1290,13 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
     char dtag[112];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                  (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1381,7 +1386,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char ptag[112];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
@@ -1421,7 +1426,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
             char sctag[112];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                      sc_len, (long long)kv_b_main,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                      eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
@@ -1451,7 +1456,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char sltag[112];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                  (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
                  eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
@@ -1481,15 +1486,15 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         dcfg.dpa_ways = 1;
         int64_t kv_b = tpu_ds41_local_batch(eng.gcfg);
 
-        /* Exact V=6 speculative target verifier (shares 50 backbone weight slots & 4 donated KV buffers) */
+        /* Exact V=8 speculative target verifier (shares 50 backbone weight slots & 4 donated KV buffers) */
         er = tpu_ds41_emit_target_verify_pinned(
-            out_v, eng.gcfg, 6, kv_b,
+            out_v, eng.gcfg, 8, kv_b,
             lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1515,7 +1520,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[112];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v7",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v8",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1534,41 +1539,51 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             fflush(stderr);
         }
 
-        /* Device-pipelined DSpark followup drafter (pinned to dspark_layouts[31..36] for zero-copy MoE sharing!) */
+        /* Single-launch fused V=8 target_verify + unrolled 3-layer DSpark followup (99 args, 7 outs) */
         auto dlay_at = [&](int idx) -> coax_string {
             return ((size_t)idx < n_dlay && dspark_layouts[idx].valid)
                 ? coax_cstr(dspark_layouts[idx].serialized)
                 : coax_cstr("auto");
         };
-        er = tpu_ds41_emit_dspark_followup_pinned(
-            out_v, dcfg, 6,
+        er = tpu_ds41_emit_verify_and_followup_pinned(
+            out_v, eng.gcfg, 8, kv_b,
+            lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
+            lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
+            lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W1_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W1_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dfutag[112];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_fm%d_v7",
-                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
+        char dfutag[120];
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v8",
+                 (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_dspark_followup, &sec, &hit, topo_ptr, topo_n);
+                                    &eng.exec_verify_fu, &sec, &hit, topo_ptr, topo_n);
         if (st != PT_OK) {
             fprintf(stderr, "[psionic-deepseek-tpu] compile %s failed: %s\n", dfutag, pt_log());
             return st;
         }
         total_compile_s += sec;
         if (eng.cfg.node_id == 0) {
-            fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d)\n",
-                    dfutag, sec, hit ? 1 : 0);
+            PtCompiledMemoryStats vfu_mem;
+            memset(&vfu_mem, 0, sizeof(vfu_mem));
+            (void)pt_executable_get_compiled_memory_stats(eng.exec_verify_fu, &vfu_mem);
+            fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, code=%lld B, temp=%lld B)\n",
+                    dfutag, sec, hit ? 1 : 0,
+                    (long long)vfu_mem.generated_code_bytes, (long long)vfu_mem.temp_bytes);
             fflush(stderr);
         }
 
-        /* 3-layer DSpark KV window seeder (seed_n=5, b=1) */
-        er = tpu_ds41_emit_dspark_kv_seed_module(out_v, dcfg, 5);
+        /* 3-layer DSpark full-window KV seeder (seed_n = sliding_window = 128, b=1) */
+        const int64_t seed_cap = std::min<int64_t>(128, dcfg.sliding_window);
+        er = tpu_ds41_emit_dspark_kv_seed_module(out_v, dcfg, seed_cap);
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char sstag[80];
-        snprintf(sstag, sizeof(sstag), "ds41_real_dspark_seed5_bf%d", dcfg.bf16_dense ? 1 : 0);
+        snprintf(sstag, sizeof(sstag), "ds41_real_dspark_seed%lld_bf%d_v8",
+                 (long long)seed_cap, dcfg.bf16_dense ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     sstag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1892,15 +1907,15 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         scc.alpha = 0.20;
         scc.ngram_bypass_conf = 0.96;
         scc.enabled.e[COAX_ScSource_ngram_lookup] = (eng.exec_verify != nullptr);
-        scc.max_k.e[COAX_ScSource_ngram_lookup] = 4;
+        scc.max_k.e[COAX_ScSource_ngram_lookup] = 7;
         scc.init_draft_ms.e[COAX_ScSource_ngram_lookup] = 0.05;
         scc.enabled.e[COAX_ScSource_dspark] = eng.dspark_active;
-        scc.max_k.e[COAX_ScSource_dspark] = 5;
-        scc.init_draft_ms.e[COAX_ScSource_dspark] = 3.0;
-        scc.init_accept = 0.72;
+        scc.max_k.e[COAX_ScSource_dspark] = 7;
+        scc.init_draft_ms.e[COAX_ScSource_dspark] = 1.5;
+        scc.init_accept = 0.75;
         for (int b = 0; b < 6; b++) {
-            scc.init_base_ms.e[b] = 20.0;
-            scc.init_gamma_ms.e[b] = 1.0;
+            scc.init_base_ms.e[b] = 14.0;
+            scc.init_gamma_ms.e[b] = 0.2;
         }
         eng.spec_ctrl = sc_init(scc);
     }
@@ -2693,17 +2708,23 @@ static PtStatus run_real_backbone_call(
 }
 
 static PtStatus run_real_dspark_seed(
-    Ds41TpuEngine &eng, const uint16_t *taps_5_3_h_bf16, int32_t pos_start, int32_t count
+    Ds41TpuEngine &eng, const uint16_t *taps_n_3_h_bf16, int32_t pos_start, int32_t count
 ) {
     if (!eng.dspark_active || !eng.exec_dspark_seed || count <= 0) return PT_OK;
-    if (count > 5) count = 5;
-    const int64_t d_taps[3] = { 5, 3, eng.gcfg.hidden };
+    const int64_t seed_cap = std::min<int64_t>(128, eng.gcfg.sliding_window);
+    if (count > (int32_t)seed_cap) count = (int32_t)seed_cap;
+    const size_t row_u16 = 3u * (size_t)eng.gcfg.hidden;
+    std::vector<uint16_t> pad_taps((size_t)seed_cap * row_u16, 0);
+    if (taps_n_3_h_bf16) {
+        memcpy(pad_taps.data(), taps_n_3_h_bf16, (size_t)count * row_u16 * sizeof(uint16_t));
+    }
+    const int64_t d_taps[3] = { seed_cap, 3, eng.gcfg.hidden };
     const int64_t d_pc[1] = { 2 };
     int32_t pc[2] = { pos_start, count };
     PtReplicatedBuffer b_taps, b_pc;
     memset(&b_taps, 0, sizeof(b_taps));
     memset(&b_pc, 0, sizeof(b_pc));
-    PtStatus st = pt_upload_replicated(eng.n_local, taps_5_3_h_bf16, PJRT_Buffer_Type_BF16, d_taps, 3, &b_taps);
+    PtStatus st = pt_upload_replicated(eng.n_local, pad_taps.data(), PJRT_Buffer_Type_BF16, d_taps, 3, &b_taps);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, pc, PJRT_Buffer_Type_S32, d_pc, 1, &b_pc);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_pc);
@@ -2797,12 +2818,12 @@ static PtStatus run_real_dspark_draft(
 
 static PtStatus run_real_target_verify(
     Ds41TpuEngine &eng, int32_t slot, int32_t pos, int32_t draft_k,
-    const int32_t tok_ids_6[6], const uint16_t *engram_6_2_24_256,
-    int32_t out_greedy_6[6], int32_t *out_n_accept,
-    uint16_t *out_taps_6_3_h_bf16, Ds41TeacherTop128Record *out_teacher_6
+    const int32_t tok_ids_8[8], const uint16_t *engram_8_2_24_256,
+    int32_t out_greedy_8[8], int32_t *out_n_accept,
+    uint16_t *out_taps_8_3_h_bf16, Ds41TeacherTop128Record *out_teacher_8
 ) {
     if (!eng.dspark_active || !eng.exec_verify) return PT_ARGUMENT;
-    const int64_t d_tok[1] = { 6 };
+    const int64_t d_tok[1] = { 8 };
     const int64_t d_spk[1] = { 3 };
     int32_t spk[3] = { slot, pos, draft_k };
     PtReplicatedBuffer b_tok, b_spk, b_eng;
@@ -2810,9 +2831,9 @@ static PtStatus run_real_target_verify(
     memset(&b_spk, 0, sizeof(b_spk));
     memset(&b_eng, 0, sizeof(b_eng));
 
-    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_6, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
+    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_8, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
-    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 6, engram_6_2_24_256, &b_eng);
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_spk);
@@ -2843,25 +2864,25 @@ static PtStatus run_real_target_verify(
         eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 4 : 0,
         nullptr, 0, (int)(++eng.step_counter), nullptr
     );
-    if (st == PT_OK && out_greedy_6) {
-        st = pt_download_buffer(outs_s[0].dev[0], out_greedy_6, 6u * sizeof(int32_t));
+    if (st == PT_OK && out_greedy_8) {
+        st = pt_download_buffer(outs_s[0].dev[0], out_greedy_8, 8u * sizeof(int32_t));
     }
     if (st == PT_OK && out_n_accept) {
         st = pt_download_buffer(outs_s[1].dev[0], out_n_accept, sizeof(int32_t));
     }
-    if (st == PT_OK && out_taps_6_3_h_bf16) {
-        size_t taps_bytes = 6u * 3u * (size_t)eng.gcfg.hidden * sizeof(uint16_t);
-        st = pt_download_buffer(outs_s[8].dev[0], out_taps_6_3_h_bf16, taps_bytes);
+    if (st == PT_OK && out_taps_8_3_h_bf16) {
+        size_t taps_bytes = 8u * 3u * (size_t)eng.gcfg.hidden * sizeof(uint16_t);
+        st = pt_download_buffer(outs_s[8].dev[0], out_taps_8_3_h_bf16, taps_bytes);
     }
-    if (st == PT_OK && out_teacher_6 && eng.cfg.node_id == 0) {
-        std::vector<int32_t> tids(6u * 128u);
-        std::vector<uint16_t> lps(6u * 128u);
+    if (st == PT_OK && out_teacher_8 && eng.cfg.node_id == 0) {
+        std::vector<int32_t> tids(8u * 128u);
+        std::vector<uint16_t> lps(8u * 128u);
         st = pt_download_buffer(outs_s[2].dev[0], tids.data(), tids.size() * sizeof(int32_t));
         if (st == PT_OK) st = pt_download_buffer(outs_s[3].dev[0], lps.data(), lps.size() * sizeof(uint16_t));
         if (st == PT_OK) {
-            for (int v = 0; v < 6; v++) {
-                memcpy(out_teacher_6[v].token_ids, &tids[(size_t)v * 128u], 128u * sizeof(int32_t));
-                memcpy(out_teacher_6[v].logprobs_bf16, &lps[(size_t)v * 128u], 128u * sizeof(uint16_t));
+            for (int v = 0; v < 8; v++) {
+                memcpy(out_teacher_8[v].token_ids, &tids[(size_t)v * 128u], 128u * sizeof(int32_t));
+                memcpy(out_teacher_8[v].logprobs_bf16, &lps[(size_t)v * 128u], 128u * sizeof(uint16_t));
             }
         }
     }
@@ -2878,13 +2899,13 @@ static PtStatus run_real_target_verify(
 
 static PtStatus run_real_target_verify_and_followup(
     Ds41TpuEngine &eng, int32_t slot, int32_t pos, int32_t draft_k,
-    const int32_t tok_ids_6[6], const uint16_t *engram_6_2_24_256,
+    const int32_t tok_ids_8[8], const uint16_t *engram_8_2_24_256,
     bool download_results,
-    int32_t out_greedy_6[6], int32_t *out_n_accept,
+    int32_t out_greedy_8[8], int32_t *out_n_accept,
     int32_t out_next_draft_6[6], float out_next_conf_5[5]
 ) {
-    if (!eng.dspark_active || !eng.exec_verify || !eng.exec_dspark_followup) return PT_ARGUMENT;
-    const int64_t d_tok[1] = { 6 };
+    if (!eng.dspark_active || !eng.exec_verify_fu) return PT_ARGUMENT;
+    const int64_t d_tok[1] = { 8 };
     const int64_t d_spk[1] = { 3 };
     int32_t spk[3] = { slot, pos, draft_k };
     PtReplicatedBuffer b_tok, b_spk, b_eng;
@@ -2892,9 +2913,9 @@ static PtStatus run_real_target_verify_and_followup(
     memset(&b_spk, 0, sizeof(b_spk));
     memset(&b_eng, 0, sizeof(b_eng));
 
-    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_6, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
+    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_8, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
-    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 6, engram_6_2_24_256, &b_eng);
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_spk);
@@ -2902,68 +2923,50 @@ static PtStatus run_real_target_verify_and_followup(
         return st;
     }
 
-    PtReplicatedBuffer *args_v[PT_DS41_DECODE_NUM_ARGS];
-    args_v[0] = &b_tok;
-    args_v[1] = &b_spk;
-    args_v[2] = &b_eng;
-    for (int s = 3; s < PT_DS41_DECODE_NUM_ARGS; s++) args_v[s] = &eng.weights.slots[s];
+    PtReplicatedBuffer *args[99];
+    args[0] = &b_tok;
+    args[1] = &b_spk;
+    args[2] = &b_eng;
+    args[3] = &eng.weights.slots[PT_DS41_ARG_WIN_KV];
+    args[4] = &eng.weights.slots[PT_DS41_ARG_COMP_KV];
+    args[5] = &eng.weights.slots[PT_DS41_ARG_IDX_K];
+    args[6] = &eng.weights.slots[PT_DS41_ARG_COMP_CARRY];
+    args[7] = &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV];
+    for (int s = 7; s < PT_DS41_DECODE_NUM_ARGS; s++) args[s + 1] = &eng.weights.slots[s];
+    int ai = 58;
+    for (int s = 6; s <= 43; s++) args[ai++] = &eng.weights.dspark_slots[s];
+    for (int s = 45; s <= 47; s++) args[ai++] = &eng.weights.dspark_slots[s];
 
-    PtReplicatedBuffer outs_v_s[9];
-    memset(outs_v_s, 0, sizeof(outs_v_s));
-    PtReplicatedBuffer *outs_v[9];
-    for (int o = 0; o < 9; o++) outs_v[o] = &outs_v_s[o];
+    PtReplicatedBuffer outs_s[7];
+    memset(outs_s, 0, sizeof(outs_s));
+    PtReplicatedBuffer *outs[7];
+    for (int o = 0; o < 7; o++) outs[o] = &outs_s[o];
     if (!eng.gcfg.donate_kv) {
-        outs_v[4] = &eng.weights.slots[3];
-        outs_v[5] = &eng.weights.slots[4];
-        outs_v[6] = &eng.weights.slots[5];
-        outs_v[7] = &eng.weights.slots[6];
+        outs[2] = &eng.weights.slots[PT_DS41_ARG_WIN_KV];
+        outs[3] = &eng.weights.slots[PT_DS41_ARG_COMP_KV];
+        outs[4] = &eng.weights.slots[PT_DS41_ARG_IDX_K];
+        outs[5] = &eng.weights.slots[PT_DS41_ARG_COMP_CARRY];
+        outs[6] = &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV];
     }
-    const PtDonationPair dons_v[4] = { {3, 4}, {4, 5}, {5, 6}, {6, 7} };
+    const PtDonationPair dons[5] = { {3, 2}, {4, 3}, {5, 4}, {6, 5}, {7, 6} };
     st = pt_execute_replicated_async(
-        eng.exec_verify, eng.n_local, PT_DS41_DECODE_NUM_ARGS, args_v, 9, outs_v,
-        eng.gcfg.donate_kv ? dons_v : nullptr, eng.gcfg.donate_kv ? 4 : 0,
+        eng.exec_verify_fu, eng.n_local, 99, args, 7, outs,
+        eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 5 : 0,
         nullptr, 0, (int)(++eng.step_counter), nullptr
     );
 
-    PtReplicatedBuffer outs_f_s[3];
-    memset(outs_f_s, 0, sizeof(outs_f_s));
-    if (st == PT_OK) {
-        PtReplicatedBuffer *args_f[49];
-        args_f[0] = &outs_v_s[0]; /* %v_greedy_6 */
-        args_f[1] = &outs_v_s[1]; /* %n_acc_raw  */
-        args_f[2] = &b_spk;       /* %slot_pos_k */
-        args_f[3] = &outs_v_s[8]; /* %vtaps_6    */
-        args_f[4] = &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV];
-        for (int s = 4; s < PT_DS41_DSPARK_NUM_ARGS; s++) args_f[s + 1] = &eng.weights.dspark_slots[s];
-
-        PtReplicatedBuffer *outs_f[3] = {
-            &outs_f_s[0], &outs_f_s[1],
-            eng.gcfg.donate_kv ? &outs_f_s[2] : &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV]
-        };
-        const PtDonationPair don_f = { 4, 2 };
-        st = pt_execute_replicated_async(
-            eng.exec_dspark_followup, eng.n_local, 49, args_f, 3, outs_f,
-            eng.gcfg.donate_kv ? &don_f : nullptr, eng.gcfg.donate_kv ? 1 : 0,
-            nullptr, 0, (int)(++eng.step_counter), nullptr
-        );
-    }
-
     if (st == PT_OK && download_results) {
-        int32_t packed_13[13] = { 0 };
-        st = pt_download_buffer(outs_f_s[0].dev[0], packed_13, sizeof(packed_13));
+        int32_t packed_15[15] = { 0 };
+        st = pt_download_buffer(outs_s[0].dev[0], packed_15, sizeof(packed_15));
         if (st == PT_OK) {
-            if (out_greedy_6) memcpy(out_greedy_6, packed_13, 6u * sizeof(int32_t));
-            if (out_n_accept) *out_n_accept = packed_13[6];
-            if (out_next_draft_6) memcpy(out_next_draft_6, packed_13 + 7, 6u * sizeof(int32_t));
-            if (out_next_conf_5) st = pt_download_buffer(outs_f_s[1].dev[0], out_next_conf_5, 5u * sizeof(float));
+            if (out_greedy_8) memcpy(out_greedy_8, packed_15, 8u * sizeof(int32_t));
+            if (out_n_accept) *out_n_accept = packed_15[8];
+            if (out_next_draft_6) memcpy(out_next_draft_6, packed_15 + 9, 6u * sizeof(int32_t));
+            if (out_next_conf_5) st = pt_download_buffer(outs_s[1].dev[0], out_next_conf_5, 5u * sizeof(float));
         }
     }
 
-    for (int o = 0; o < (eng.gcfg.donate_kv ? 3 : 2); o++) (void)pt_replicated_destroy(&outs_f_s[o]);
-    for (int o = 0; o < 9; o++) {
-        if (!eng.gcfg.donate_kv && o >= 4 && o <= 7) continue;
-        (void)pt_replicated_destroy(&outs_v_s[o]);
-    }
+    for (int o = 0; o < (eng.gcfg.donate_kv ? 7 : 2); o++) (void)pt_replicated_destroy(&outs_s[o]);
     (void)pt_replicated_destroy(&b_eng);
     (void)pt_replicated_destroy(&b_spk);
     (void)pt_replicated_destroy(&b_tok);
@@ -3174,6 +3177,36 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
     return 0;
 }
 
+/* Zero-cost suffix N-gram draft extension: when DSpark proposes 5 high-confidence tokens
+   d_1..d_5, extend d_6..d_7 from exact 4/3/2-gram matches in the prompt + generated prefix.
+   Strictly monotonic: d_1..d_5 are untouched, so n_acc(V=8) >= n_acc(V=6) always holds! */
+static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
+                                           int32_t draft_ids_8[8], int base_k, int max_total_k) {
+    if (!hist || hist_len < 6 || base_k < 5 || max_total_k <= base_k) return base_k;
+    if (max_total_k > 7) max_total_k = 7;
+    int32_t tail[9];
+    int n_pre = std::min(3, hist_len - 1);
+    int tn = 0;
+    for (int i = hist_len - 1 - n_pre; i < hist_len - 1; i++) tail[tn++] = hist[i];
+    for (int d = 0; d <= base_k && tn < 9; d++) tail[tn++] = draft_ids_8[d];
+    const int want_ext = max_total_k - base_k;
+    for (int mlen = 4; mlen >= 2; mlen--) {
+        if (tn < mlen || hist_len <= mlen + 1) continue;
+        const int32_t *pat = &tail[tn - mlen];
+        const int min_i = std::max(0, hist_len - 4096);
+        for (int i = hist_len - mlen - 1; i >= min_i; i--) {
+            if (memcmp(&hist[i], pat, (size_t)mlen * sizeof(int32_t)) == 0) {
+                int avail = std::min(want_ext, hist_len - (i + mlen));
+                if (avail > 0) {
+                    for (int k = 0; k < avail; k++) draft_ids_8[base_k + 1 + k] = hist[i + mlen + k];
+                    return base_k + avail;
+                }
+            }
+        }
+    }
+    return base_k;
+}
+
 static PtStatus generate_real_sequence(
     Ds41TpuEngine &eng, uint64_t req_seq_id, const std::vector<int32_t> &prompt_ids,
     int cached_prefix, int max_new, bool stop_on_eos, DsV41StreamState *sse,
@@ -3218,9 +3251,11 @@ static PtStatus generate_real_sequence(
     std::vector<int32_t> c_toks((size_t)(pchunk > 0 ? pchunk : 1));
     std::vector<Ds41TeacherTop128Record> c_trecs((size_t)(pchunk > 0 ? pchunk : 1));
 
-    /* Track tail taps (up to 5 tokens immediately preceding n_prompt - 1, plus n_prompt - 1) to warm DSpark KV. */
-    std::vector<uint16_t> tail_taps(6u * tap_u16, 0);
-    int tail_start_pos = std::max(start_pos, n_prompt - 6);
+    /* Track full-window tail taps (up to 128 tokens preceding n_prompt - 1, plus n_prompt - 1) to warm 100% of DSpark KV. */
+    const int seed_cap = (int)std::min<int64_t>(128, eng.gcfg.sliding_window);
+    const int tail_cap = seed_cap + 1;
+    std::vector<uint16_t> tail_taps((size_t)tail_cap * tap_u16, 0);
+    int tail_start_pos = std::max(start_pos, n_prompt - tail_cap);
     int tail_filled = 0;
     std::vector<uint16_t> chunk_taps;
     if (use_dspark && pchunk > 0) chunk_taps.resize((size_t)pchunk * tap_u16, 0);
@@ -3240,7 +3275,7 @@ static PtStatus generate_real_sequence(
                     int p = pos + ci;
                     if (p >= tail_start_pos && p < n_prompt) {
                         int slot_i = p - tail_start_pos;
-                        if (slot_i >= 0 && slot_i < 6) {
+                        if (slot_i >= 0 && slot_i < tail_cap) {
                             memcpy(&tail_taps[(size_t)slot_i * tap_u16], &chunk_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
                             if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
                         }
@@ -3259,7 +3294,7 @@ static PtStatus generate_real_sequence(
             if (st != PT_OK) return st;
             if (grab_tap) {
                 int slot_i = pos - tail_start_pos;
-                if (slot_i >= 0 && slot_i < 6) {
+                if (slot_i >= 0 && slot_i < tail_cap) {
                     memcpy(&tail_taps[(size_t)slot_i * tap_u16], last_taps.data(), tap_u16 * 2u);
                     if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
                 }
@@ -3270,7 +3305,7 @@ static PtStatus generate_real_sequence(
     if (use_dspark && tail_filled > 0) {
         memcpy(last_taps.data(), &tail_taps[(size_t)(tail_filled - 1) * tap_u16], tap_u16 * 2u);
         if (tail_filled > 1) {
-            int seed_cnt = std::min(5, tail_filled - 1);
+            int seed_cnt = std::min(seed_cap, tail_filled - 1);
             st = run_real_dspark_seed(eng, tail_taps.data(), tail_start_pos, seed_cnt);
             if (st != PT_OK) return st;
         }
@@ -3313,10 +3348,10 @@ static PtStatus generate_real_sequence(
     bool think_close_forced = false;
     double t_dec0 = now_ms();
     std::vector<uint16_t> step_eng(pair_u16, 0);
-    std::vector<uint16_t> verify_eng(6u * pair_u16, 0);
-    std::vector<uint16_t> verify_taps(6u * tap_u16, 0);
-    Ds41TeacherTop128Record verify_trecs[6];
-    const bool use_pipe_fu = (use_dspark && !want_trec && eng.exec_dspark_followup != nullptr);
+    std::vector<uint16_t> verify_eng(8u * pair_u16, 0);
+    std::vector<uint16_t> verify_taps(8u * tap_u16, 0);
+    Ds41TeacherTop128Record verify_trecs[8];
+    const bool use_pipe_fu = (use_dspark && !want_trec && eng.exec_verify_fu != nullptr);
     bool has_pre_draft = false;
     int pre_draft_pos = -1;
     int32_t pre_draft_ids[6] = { 0 };
@@ -3353,9 +3388,7 @@ static PtStatus generate_real_sequence(
                 if (st != PT_OK) return st;
                 if (use_dspark) {
                     /* Keep DSpark KV synchronized during forced close tokens. */
-                    std::vector<uint16_t> s5(5u * tap_u16, 0);
-                    memcpy(s5.data(), last_taps.data(), tap_u16 * 2u);
-                    st = run_real_dspark_seed(eng, s5.data(), pos, 1);
+                    st = run_real_dspark_seed(eng, last_taps.data(), pos, 1);
                     if (st != PT_OK) return st;
                 }
                 pos += 1;
@@ -3375,19 +3408,23 @@ static PtStatus generate_real_sequence(
         int rem_gen = max_new - generated;
         int max_k_allowed = 0;
         coax_t_ScSource chosen_src = COAX_ScSource_none;
-        int32_t ng_local[5] = { 0 };
+        int32_t ng_local[7] = { 0 };
         double ng_conf = 0.0;
         int ng_k = (use_dspark && !sse_stop && rem_gen >= 2)
-            ? propose_suffix_ngram_local(all_toks, std::min(4, rem_gen - 1), ng_local, &ng_conf)
+            ? propose_suffix_ngram_local(all_toks, std::min(7, rem_gen - 1), ng_local, &ng_conf)
             : 0;
         if (use_dspark && !sse_stop && rem_gen >= 2 &&
-            pos + 6 < (int)eng.gcfg.max_comp_seq && pos + 6 < (int)eng.gcfg.max_seq - 1) {
+            pos + 8 < (int)eng.gcfg.max_comp_seq && pos + 8 < (int)eng.gcfg.max_seq - 1) {
             coax_t_ScDecision dec = sc_choose(eng.spec_ctrl, 1, ng_k, ng_conf);
+            if (dec.status == COAX_ScStatus_ok && dec.source == COAX_ScSource_none && use_pipe_fu) {
+                dec.source = COAX_ScSource_dspark;
+                dec.k = 7;
+            }
             if (dec.status == COAX_ScStatus_ok &&
                 (dec.source == COAX_ScSource_dspark || dec.source == COAX_ScSource_ngram_lookup) &&
                 dec.k >= 1) {
                 chosen_src = dec.source;
-                int cap_k = (dec.source == COAX_ScSource_ngram_lookup) ? ng_k : 5;
+                int cap_k = (dec.source == COAX_ScSource_ngram_lookup) ? ng_k : 7;
                 max_k_allowed = (int)std::min<int64_t>(dec.k, cap_k);
                 if (max_k_allowed > rem_gen - 1) max_k_allowed = rem_gen - 1;
                 if (!think_close_forced && sse && sse->mode == DsV41StreamState::MODE_THINK &&
@@ -3400,44 +3437,44 @@ static PtStatus generate_real_sequence(
 
         if (max_k_allowed >= 1) {
             double t_dr0 = now_ms();
-            int32_t draft_ids[6] = { cur_tok, 0, 0, 0, 0, 0 };
+            int32_t draft_ids[8] = { cur_tok, 0, 0, 0, 0, 0, 0, 0 };
             float draft_conf[5] = { 0 };
             int eff_k = max_k_allowed;
             if (chosen_src == COAX_ScSource_ngram_lookup) {
                 for (int d = 0; d < eff_k; d++) draft_ids[d + 1] = ng_local[d];
                 if (use_pipe_fu && !has_pre_draft && pos >= 1) {
-                    std::vector<uint16_t> s5(5u * tap_u16, 0);
-                    memcpy(s5.data(), last_taps.data(), tap_u16 * 2u);
-                    st = run_real_dspark_seed(eng, s5.data(), pos - 1, 1);
+                    st = run_real_dspark_seed(eng, last_taps.data(), pos - 1, 1);
                     if (st != PT_OK) return st;
                 }
-            } else if (has_pre_draft && pre_draft_pos == pos && pre_draft_ids[0] == cur_tok) {
-                memcpy(draft_ids, pre_draft_ids, sizeof(draft_ids));
-                memcpy(draft_conf, pre_draft_conf, sizeof(draft_conf));
+            } else {
+                int base_k = std::min(5, max_k_allowed);
+                if (has_pre_draft && pre_draft_pos == pos && pre_draft_ids[0] == cur_tok) {
+                    memcpy(draft_ids, pre_draft_ids, sizeof(pre_draft_ids));
+                    memcpy(draft_conf, pre_draft_conf, sizeof(draft_conf));
+                } else {
+                    st = run_real_dspark_draft(eng, cur_tok, pos - 1, last_taps.data(), draft_ids, draft_conf);
+                    if (st != PT_OK) return st;
+                }
+                eff_k = base_k;
                 if (eng.cfg.dspark_conf_threshold > 0.0) {
                     for (int d = 1; d < eff_k; d++) {
                         double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
                         if (p_conf < eng.cfg.dspark_conf_threshold) { eff_k = d; break; }
                     }
                 }
-            } else {
-                st = run_real_dspark_draft(eng, cur_tok, pos - 1, last_taps.data(), draft_ids, draft_conf);
-                if (st != PT_OK) return st;
-                if (eng.cfg.dspark_conf_threshold > 0.0) {
-                    for (int d = 1; d < eff_k; d++) {
-                        double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
-                        if (p_conf < eng.cfg.dspark_conf_threshold) { eff_k = d; break; }
-                    }
+                if (eff_k == 5 && max_k_allowed > 5) {
+                    eff_k = extend_dspark_with_suffix_ngram(
+                        all_toks.data(), (int)all_toks.size(), draft_ids, 5, max_k_allowed);
                 }
             }
             double draft_ms = now_ms() - t_dr0;
             max_k_allowed = eff_k;
 
-            /* Temporarily append drafted tokens for exact 4-gram Host Engram hashing across all 6 slots. */
+            /* Temporarily append drafted tokens for exact 4-gram Host Engram hashing across all 8 slots. */
             size_t saved_len = all_toks.size();
-            for (int d = 1; d < 6; d++) all_toks.push_back(draft_ids[d]);
+            for (int d = 1; d < 8; d++) all_toks.push_back(draft_ids[d]);
             int32_t stop_flg = ((eng.cfg.node_id == 0 || eng.gcfg.engram_ici_sum) && (sse_stop || client_disconnected())) ? 1 : 0;
-            st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, pos, 6, stop_flg, verify_eng.data());
+            st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, pos, 8, stop_flg, verify_eng.data());
             all_toks.resize(saved_len);
             if (st != PT_OK) return st;
             if (stop_flg != 0) {
@@ -3446,7 +3483,7 @@ static PtStatus generate_real_sequence(
             }
 
             double t_vf0 = now_ms();
-            int32_t v_greedy[6] = { 0 };
+            int32_t v_greedy[8] = { 0 };
             int32_t n_acc = 0;
             if (use_pipe_fu) {
                 st = run_real_target_verify_and_followup(
@@ -3494,16 +3531,13 @@ static PtStatus generate_real_sequence(
                 if (chosen_src == COAX_ScSource_ngram_lookup) {
                     /* N-gram bypassed DSpark draft: seed mtp_win_kv for last_taps (pos_old - 1) + accepted tokens! */
                     int total_s = 1 + n_acc;
-                    int seed_n = std::min(5, total_s);
-                    int drop_head = total_s - seed_n;
-                    std::vector<uint16_t> sbuf(5u * tap_u16, 0);
-                    for (int si = 0; si < seed_n; si++) {
-                        int idx = drop_head + si;
-                        const uint16_t *src_t = (idx == 0) ? last_taps.data() : &verify_taps[(size_t)(idx - 1) * tap_u16];
+                    std::vector<uint16_t> sbuf((size_t)total_s * tap_u16, 0);
+                    for (int si = 0; si < total_s; si++) {
+                        const uint16_t *src_t = (si == 0) ? last_taps.data() : &verify_taps[(size_t)(si - 1) * tap_u16];
                         memcpy(&sbuf[(size_t)si * tap_u16], src_t, tap_u16 * 2u);
                     }
-                    if (pos_old - 1 + drop_head >= 0) {
-                        st = run_real_dspark_seed(eng, sbuf.data(), pos_old - 1 + drop_head, seed_n);
+                    if (pos_old - 1 >= 0) {
+                        st = run_real_dspark_seed(eng, sbuf.data(), pos_old - 1, total_s);
                         if (st != PT_OK) return st;
                     }
                 } else if (n_acc > 0) {
@@ -3610,13 +3644,13 @@ static const char *ds41_spec_source_str(PsSpecSource src) {
 static PtStatus ds41_exec_dspark_round(
     Ds41TpuEngine &eng, int sl, int p, int req_draft_k, bool is_ngram, bool pre_draft, bool reset_kv,
     const int32_t *payload_toks, int payload_len,
-    int32_t *out_greedy_6, int *out_n_acc, int *out_eff_draft_k,
+    int32_t *out_greedy_8, int *out_n_acc, int *out_eff_draft_k,
     double *out_draft_ms, double *out_verify_ms
 ) {
     const size_t pair_u16 = 2u * 24u * 256u;
     const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
     const int hist_n = std::min(p, 3);
-    const int min_len = hist_n + 1 + ((is_ngram || pre_draft) ? 5 : 0);
+    const int min_len = hist_n + 1 + ((is_ngram || pre_draft) ? 7 : 0);
     if (sl < 0 || sl >= PS_BATCH_MAX_SLOTS || payload_len < min_len ||
         (!pre_draft && !is_ngram && eng.slot_last_taps[sl].size() != tap_u16)) {
         return PT_ARGUMENT;
@@ -3628,21 +3662,22 @@ static PtStatus ds41_exec_dspark_round(
     }
 
     int32_t cur_tok = payload_toks[hist_n];
-    int32_t draft_ids[6] = { cur_tok, 0, 0, 0, 0, 0 };
+    int32_t draft_ids[8] = { cur_tok, 0, 0, 0, 0, 0, 0, 0 };
     float draft_conf[5] = { 0 };
-    int eff_k = req_draft_k;
+    int eff_k = std::min(7, req_draft_k);
     double t_dr0 = now_ms();
     PtStatus st = PT_OK;
     if (is_ngram || pre_draft) {
-        for (int d = 0; d < 5; d++) draft_ids[d + 1] = payload_toks[hist_n + 1 + d];
-        if (is_ngram && !eng.slot_has_draft[sl] && eng.exec_dspark_followup != nullptr &&
+        for (int d = 0; d < 7; d++) draft_ids[d + 1] = payload_toks[hist_n + 1 + d];
+        if (is_ngram && !eng.slot_has_draft[sl] && eng.exec_verify_fu != nullptr &&
             p >= 1 && eng.slot_last_taps[sl].size() == tap_u16) {
-            std::vector<uint16_t> s5(5u * tap_u16, 0);
-            memcpy(s5.data(), eng.slot_last_taps[sl].data(), tap_u16 * 2u);
-            st = run_real_dspark_seed(eng, s5.data(), p - 1, 1);
+            st = run_real_dspark_seed(eng, eng.slot_last_taps[sl].data(), p - 1, 1);
         }
     } else {
-        st = run_real_dspark_draft(eng, cur_tok, p - 1, eng.slot_last_taps[sl].data(), draft_ids, draft_conf);
+        int32_t d6[6] = { cur_tok, 0, 0, 0, 0, 0 };
+        st = run_real_dspark_draft(eng, cur_tok, p - 1, eng.slot_last_taps[sl].data(), d6, draft_conf);
+        for (int d = 0; d < 6; d++) draft_ids[d] = d6[d];
+        if (eff_k > 5) eff_k = 5;
         if (st == PT_OK && eng.cfg.dspark_conf_threshold > 0.0) {
             for (int d = 1; d < eff_k; d++) {
                 double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
@@ -3653,31 +3688,32 @@ static PtStatus ds41_exec_dspark_round(
     double draft_ms = now_ms() - t_dr0;
     if (st != PT_OK) return st;
 
-    std::vector<int32_t> win_toks((size_t)(hist_n + 6));
+    std::vector<int32_t> win_toks((size_t)(hist_n + 8));
     for (int hi = 0; hi < hist_n; hi++) win_toks[(size_t)hi] = payload_toks[hi];
-    for (int d = 0; d < 6; d++) win_toks[(size_t)(hist_n + d)] = draft_ids[d];
+    for (int d = 0; d < 8; d++) win_toks[(size_t)(hist_n + d)] = draft_ids[d];
 
-    std::vector<uint16_t> veng(6u * pair_u16, 0);
+    std::vector<uint16_t> veng(8u * pair_u16, 0);
     int32_t zstop = 0;
-    st = gather_distributed_engram(eng, eng.coord_seq, 1, win_toks, hist_n, 6, zstop, veng.data());
+    st = gather_distributed_engram(eng, eng.coord_seq, 1, win_toks, hist_n, 8, zstop, veng.data());
     if (st != PT_OK) return st;
 
     double t_vf0 = now_ms();
     int32_t n_acc = 0;
-    if (eng.exec_dspark_followup != nullptr) {
-        const bool want_dl = (out_greedy_6 != nullptr);
+    if (eng.exec_verify_fu != nullptr) {
+        const bool want_dl = (out_greedy_8 != nullptr);
         const bool want_conf = want_dl && (eng.cfg.dspark_conf_threshold > 0.0);
         int32_t next_draft_6[6] = { 0 };
         float next_conf_5[5] = { 0.0f };
         st = run_real_target_verify_and_followup(
             eng, sl, p, eff_k, draft_ids, veng.data(), want_dl,
-            out_greedy_6, want_dl ? &n_acc : nullptr,
+            out_greedy_8, want_dl ? &n_acc : nullptr,
             want_dl ? next_draft_6 : nullptr, want_conf ? next_conf_5 : nullptr);
         double verify_ms = now_ms() - t_vf0;
         if (st != PT_OK) return st;
         if (want_dl) {
             if (n_acc < 0) n_acc = 0;
             if (n_acc > eff_k) n_acc = eff_k;
+            memset(eng.slot_draft_ids[sl], 0, sizeof(eng.slot_draft_ids[sl]));
             memcpy(eng.slot_draft_ids[sl], next_draft_6, sizeof(next_draft_6));
             memcpy(eng.slot_draft_conf[sl], next_conf_5, sizeof(next_conf_5));
             eng.slot_draft_pos[sl] = p + (int)n_acc + 1;
@@ -3692,9 +3728,9 @@ static PtStatus ds41_exec_dspark_round(
         return PT_OK;
     }
 
-    std::vector<uint16_t> vtaps(6u * tap_u16, 0);
+    std::vector<uint16_t> vtaps(8u * tap_u16, 0);
     st = run_real_target_verify(eng, sl, p, eff_k, draft_ids, veng.data(),
-                                out_greedy_6, &n_acc, vtaps.data(), nullptr);
+                                out_greedy_8, &n_acc, vtaps.data(), nullptr);
     double verify_ms = now_ms() - t_vf0;
     if (st != PT_OK) return st;
 
@@ -3702,16 +3738,13 @@ static PtStatus ds41_exec_dspark_round(
     if (n_acc > eff_k) n_acc = eff_k;
     if (is_ngram) {
         int total_s = 1 + n_acc;
-        int seed_n = std::min(5, total_s);
-        int drop_head = total_s - seed_n;
-        std::vector<uint16_t> sbuf(5u * tap_u16, 0);
-        for (int si = 0; si < seed_n; si++) {
-            int idx = drop_head + si;
-            const uint16_t *src_t = (idx == 0) ? eng.slot_last_taps[sl].data() : &vtaps[(size_t)(idx - 1) * tap_u16];
+        std::vector<uint16_t> sbuf((size_t)total_s * tap_u16, 0);
+        for (int si = 0; si < total_s; si++) {
+            const uint16_t *src_t = (si == 0) ? eng.slot_last_taps[sl].data() : &vtaps[(size_t)(si - 1) * tap_u16];
             memcpy(&sbuf[(size_t)si * tap_u16], src_t, tap_u16 * 2u);
         }
-        if (p - 1 + drop_head >= 0) {
-            st = run_real_dspark_seed(eng, sbuf.data(), p - 1 + drop_head, seed_n);
+        if (p - 1 >= 0) {
+            st = run_real_dspark_seed(eng, sbuf.data(), p - 1, total_s);
             if (st != PT_OK) return st;
         }
     } else if (n_acc > 0) {
@@ -3740,9 +3773,17 @@ static PtStatus ds41_exec_slotted_prefill_span(
         (int)span_toks.size() < hist_n + count || !eng.exec_slotted_decode) {
         return PT_ARGUMENT;
     }
-    if (start_p == 0) {
-        eng.slot_last_taps[sl].clear();
-        eng.slot_has_draft[sl] = false;
+    const int win_cap = (int)std::min<int64_t>(128, eng.gcfg.sliding_window);
+    const bool track_win = eng.dspark_active && eng.exec_dspark_seed && win_cap > 0;
+    if (start_p == 0 || eng.slot_win_end_p[sl] != start_p ||
+        eng.slot_win_taps[sl].size() != (size_t)win_cap * tap_u16) {
+        if (start_p == 0) {
+            eng.slot_last_taps[sl].clear();
+            eng.slot_has_draft[sl] = false;
+        }
+        if (track_win) eng.slot_win_taps[sl].assign((size_t)win_cap * tap_u16, 0);
+        eng.slot_win_first_p[sl] = start_p;
+        eng.slot_win_end_p[sl] = start_p;
     }
 
     std::vector<uint16_t> pf_eng((size_t)count * pair_u16, 0);
@@ -3751,11 +3792,9 @@ static PtStatus ds41_exec_slotted_prefill_span(
     if (pst != PT_OK) return pst;
 
     const int pchunk = (eng.exec_prefill && eng.gcfg.dpa_ways == 1) ? eng.cfg.prefill_chunk : 0;
-    const bool want_dspark_tail = emit_last && eng.dspark_active && eng.exec_dspark_seed;
+    const bool want_dspark_tail = emit_last && track_win;
     const int end_p = start_p + count;
-    const int tail_start_p = std::max(start_p, end_p - 6);
-    std::vector<uint16_t> tail_taps(want_dspark_tail ? (6u * tap_u16) : 0u, 0);
-    int tail_filled = 0;
+    const int tail_start_p = std::max(start_p, end_p - (win_cap + 1));
 
     const int max_c = std::max(1, std::max(pchunk, 8));
     std::vector<int32_t> tmp_g((size_t)max_c);
@@ -3782,7 +3821,7 @@ static PtStatus ds41_exec_slotted_prefill_span(
         bool is_final = (cur_p + step_c == end_p);
         bool grab_g = emit_last && is_final && (out_gtok != nullptr);
         bool grab_t = (emit_last && eng.dspark_active && is_final) ||
-                      (want_dspark_tail && (cur_p + step_c > tail_start_p));
+                      (track_win && (cur_p + step_c > tail_start_p));
         pst = run_slotted_backbone_call(
             eng, step_exec, step_c, sl, cur_p,
             &span_toks[(size_t)(hist_n + off)],
@@ -3791,15 +3830,13 @@ static PtStatus ds41_exec_slotted_prefill_span(
             grab_t ? tmp_taps.data() : nullptr,
             /*sync_exec=*/is_final);
         if (pst == PT_OK) {
-            if (want_dspark_tail && grab_t) {
+            if (track_win && grab_t) {
                 for (int ci = 0; ci < step_c; ci++) {
                     int p_ci = cur_p + ci;
                     if (p_ci >= tail_start_p && p_ci < end_p) {
-                        int slot_i = p_ci - tail_start_p;
-                        if (slot_i >= 0 && slot_i < 6) {
-                            memcpy(&tail_taps[(size_t)slot_i * tap_u16], &tmp_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
-                            if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
-                        }
+                        int ring_i = p_ci % win_cap;
+                        memcpy(&eng.slot_win_taps[sl][(size_t)ring_i * tap_u16],
+                               &tmp_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
                     }
                 }
             }
@@ -3812,6 +3849,10 @@ static PtStatus ds41_exec_slotted_prefill_span(
         }
         cur_p += step_c;
     }
+    if (pst == PT_OK && track_win) {
+        if (tail_start_p > eng.slot_win_end_p[sl]) eng.slot_win_first_p[sl] = tail_start_p;
+        eng.slot_win_end_p[sl] = end_p;
+    }
     if (pst == PT_OK && want_dspark_tail) {
         if (eng.dspark_kv_owner_slot >= 0 && eng.dspark_kv_owner_slot < PS_BATCH_MAX_SLOTS &&
             eng.dspark_kv_owner_slot != sl) {
@@ -3820,9 +3861,16 @@ static PtStatus ds41_exec_slotted_prefill_span(
         eng.dspark_kv_owner_slot = sl;
         eng.slot_has_draft[sl] = false;
         pst = pt_deepseek_tpu_reset_dspark_kv(&eng.weights);
-        if (pst == PT_OK && tail_filled > 1) {
-            int seed_cnt = std::min(5, tail_filled - 1);
-            pst = run_real_dspark_seed(eng, tail_taps.data(), tail_start_p, seed_cnt);
+        int seed_start = std::max(eng.slot_win_first_p[sl], (end_p - 1) - win_cap);
+        int seed_cnt = (end_p - 1) - seed_start;
+        if (pst == PT_OK && seed_cnt > 0) {
+            std::vector<uint16_t> lin_taps((size_t)seed_cnt * tap_u16, 0);
+            for (int si = 0; si < seed_cnt; si++) {
+                int ring_i = (seed_start + si) % win_cap;
+                memcpy(&lin_taps[(size_t)si * tap_u16],
+                       &eng.slot_win_taps[sl][(size_t)ring_i * tap_u16], tap_u16 * 2u);
+            }
+            pst = run_real_dspark_seed(eng, lin_taps.data(), seed_start, seed_cnt);
         }
     }
     if (out_one_dec_ms) *out_one_dec_ms = 0.0;
@@ -3854,9 +3902,7 @@ static PtStatus ds41_exec_slotted_one_step(
     double step_ms = now_ms() - t0;
     if (st == PT_OK && eng.dspark_active) {
         if (seed_prev_dspark_tap && !eng.slot_has_draft[sl] && p >= 1 && eng.slot_last_taps[sl].size() == tap_u16) {
-            std::vector<uint16_t> s5(5u * tap_u16, 0);
-            memcpy(s5.data(), eng.slot_last_taps[sl].data(), tap_u16 * 2u);
-            st = run_real_dspark_seed(eng, s5.data(), p - 1, 1);
+            st = run_real_dspark_seed(eng, eng.slot_last_taps[sl].data(), p - 1, 1);
         }
         eng.slot_last_taps[sl] = s_taps;
         eng.slot_has_draft[sl] = false;
@@ -3915,13 +3961,16 @@ static void *ds41_batch_worker_main(void *varg) {
         int32_t ng_drafts[PS_BATCH_SPEC_MAX_K];
         double ng_conf = 0.0;
         int ng_k = (n_items == 1 && plan.items[0].is_decode)
-            ? ps_batch_propose_ngram(eng.batch_sched, plan.items[0].req_id, 4, ng_drafts, &ng_conf)
+            ? ps_batch_propose_ngram(eng.batch_sched, plan.items[0].req_id, 7, ng_drafts, &ng_conf)
             : 0;
         PsSpecChoice sc = ps_batch_spec_choose(eng.batch_sched, n_items, ng_k, ng_conf);
         if (eng.real_weights && eng.dspark_active && eng.gcfg.dpa_ways == 1 &&
             n_items == 1 && plan.items[0].is_decode) {
             if (sc.source == PS_SPEC_NONE) {
-                if ((++eng.spec_none_streak % 8ULL) == 0ULL) {
+                if (eng.exec_verify_fu != nullptr) {
+                    sc.source = PS_SPEC_DSPARK;
+                    sc.k = 7;
+                } else if ((++eng.spec_none_streak % 8ULL) == 0ULL) {
                     sc.source = PS_SPEC_DSPARK;
                     sc.k = 5;
                 }
@@ -3950,8 +3999,8 @@ static void *ds41_batch_worker_main(void *varg) {
                 (sc.source == PS_SPEC_DSPARK || (sc.source == PS_SPEC_NGRAM_LOOKUP && ng_k >= 1)) &&
                 sc.k >= 1 &&
                 (eng.gcfg.fast_argmax_only || ps_batch_is_pure_greedy(eng.batch_sched, plan.items[0].req_id)) &&
-                plan.items[0].pos + 6 < (int)eng.gcfg.max_comp_seq &&
-                plan.items[0].pos + 6 < (int)eng.gcfg.max_seq - 1 &&
+                plan.items[0].pos + 8 < (int)eng.gcfg.max_comp_seq &&
+                plan.items[0].pos + 8 < (int)eng.gcfg.max_seq - 1 &&
                 (plan.items[0].max_tokens - plan.items[0].emitted_so_far) >= 2
             );
 
@@ -3961,7 +4010,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 int p = it.pos;
                 int rem_gen = it.max_tokens - it.emitted_so_far;
                 bool is_ngram = (sc.source == PS_SPEC_NGRAM_LOOKUP);
-                int cap_k = is_ngram ? ng_k : 5;
+                int cap_k = is_ngram ? ng_k : 7;
                 int req_draft_k = std::min(cap_k, std::min(sc.k, rem_gen - 1));
                 if ((int)eng.slot_toks[sl].size() <= p) eng.slot_toks[sl].resize((size_t)p + 1u, it.pending_tok);
                 else eng.slot_toks[sl][(size_t)p] = it.pending_tok;
@@ -3976,22 +4025,32 @@ static void *ds41_batch_worker_main(void *varg) {
                     !is_ngram && !reset_kv && eng.slot_has_draft[sl] &&
                     eng.slot_draft_pos[sl] == p && eng.slot_draft_ids[sl][0] == it.pending_tok
                 );
-                if (use_pre_draft && eng.cfg.dspark_conf_threshold > 0.0) {
-                    for (int d = 1; d < req_draft_k; d++) {
-                        double p_conf = 1.0 / (1.0 + exp(-(double)eng.slot_draft_conf[sl][d]));
-                        if (p_conf < eng.cfg.dspark_conf_threshold) { req_draft_k = d; break; }
+                if (use_pre_draft) {
+                    int eff_pre_k = std::min(5, req_draft_k);
+                    if (eng.cfg.dspark_conf_threshold > 0.0) {
+                        for (int d = 1; d < eff_pre_k; d++) {
+                            double p_conf = 1.0 / (1.0 + exp(-(double)eng.slot_draft_conf[sl][d]));
+                            if (p_conf < eng.cfg.dspark_conf_threshold) { eff_pre_k = d; break; }
+                        }
                     }
+                    if (eff_pre_k == 5 && req_draft_k > 5) {
+                        eff_pre_k = extend_dspark_with_suffix_ngram(
+                            eng.slot_toks[sl].data(), p + 1, eng.slot_draft_ids[sl], 5, req_draft_k);
+                    }
+                    req_draft_k = eff_pre_k;
+                } else if (!is_ngram && req_draft_k > 5) {
+                    req_draft_k = 5;
                 }
 
                 int hist_n = std::min(p, 3);
                 std::vector<int32_t> sp_pay;
-                sp_pay.reserve((size_t)(hist_n + 6));
+                sp_pay.reserve((size_t)(hist_n + 8));
                 for (int hi = hist_n; hi >= 1; hi--) sp_pay.push_back(eng.slot_toks[sl][(size_t)(p - hi)]);
                 sp_pay.push_back(it.pending_tok);
                 if (is_ngram) {
-                    for (int d = 0; d < 5; d++) sp_pay.push_back(d < req_draft_k ? ng_drafts[d] : 0);
+                    for (int d = 0; d < 7; d++) sp_pay.push_back(d < req_draft_k ? ng_drafts[d] : 0);
                 } else if (use_pre_draft) {
-                    for (int d = 0; d < 5; d++) sp_pay.push_back(d < req_draft_k ? eng.slot_draft_ids[sl][d + 1] : 0);
+                    for (int d = 0; d < 7; d++) sp_pay.push_back(d < req_draft_k ? eng.slot_draft_ids[sl][d + 1] : 0);
                 }
 
                 Ds41CoordCmd scmd = {
@@ -4000,7 +4059,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 };
                 std::vector<std::string> no_stops;
                 bool bok = ds41_broadcast_cmd(eng, scmd, sp_pay, no_stops);
-                int32_t v_greedy[6] = { 0 };
+                int32_t v_greedy[8] = { 0 };
                 int n_acc = 0, eff_k = req_draft_k;
                 double draft_ms = 0.0, verify_ms = 0.0;
                 PtStatus st = bok
@@ -4302,12 +4361,12 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
     bcfg.kv_budget_tokens = bcfg.max_slots * (int)eng.gcfg.max_seq;
     bcfg.enable_ngram = true;
     bcfg.enable_dspark = eng.cfg.enable_dspark;
-    bcfg.max_k_ngram = 4;
-    bcfg.max_k_dspark = 5;
-    bcfg.spec_alpha = 0.05;
-    bcfg.draft_ms_dspark = 22.0;
-    bcfg.init_base_ms = 34.0;
-    bcfg.init_gamma_ms = 0.01;
+    bcfg.max_k_ngram = 7;
+    bcfg.max_k_dspark = 7;
+    bcfg.spec_alpha = 0.12;
+    bcfg.draft_ms_dspark = 1.5;
+    bcfg.init_base_ms = 14.0;
+    bcfg.init_gamma_ms = 0.05;
     if (ps_batch_create(&bcfg, &eng.batch_sched) != 0) return false;
     if (pthread_create(&eng.batch_worker_thr, nullptr, ds41_batch_worker_main, &eng) != 0) {
         ps_batch_destroy(eng.batch_sched);
@@ -4976,7 +5035,8 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      max_sl, act_sl, q_depth, q_depth,
                      p95_ttft, p95_ttft,
                      ds41_spec_source_str(sp_src), sp_k, avg_acc,
-                     ldr_ms, lvf_ms, (eng.exec_dspark_followup != nullptr) ? "true" : "false",
+                     ldr_ms, lvf_ms,
+                     (eng.exec_verify_fu != nullptr || eng.exec_dspark_followup != nullptr) ? "true" : "false",
                      (unsigned long long)abrt_tot,
                      (unsigned long long)pfx_forks,
                      (long long)eng.gcfg.routed_experts,

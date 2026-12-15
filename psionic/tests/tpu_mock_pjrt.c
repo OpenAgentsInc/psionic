@@ -60,7 +60,7 @@ struct PJRT_Buffer {
     uint8_t *data;
 };
 
-#define MOCK_MAX_PARAMS 64
+#define MOCK_MAX_PARAMS 128
 
 struct PJRT_Executable {
     char *mlir;

@@ -104,9 +104,9 @@ static int compile_and_check_exec(const std::string &mlir, int num_replicas,
         CHECK(mstats.alias_bytes == 0);
     }
 
-    PtMemoryLayout layouts[64];
+    PtMemoryLayout layouts[128];
     size_t n_layouts = 0;
-    CHECK(pt_executable_get_parameter_layouts(ex, layouts, 64, &n_layouts) == PT_OK);
+    CHECK(pt_executable_get_parameter_layouts(ex, layouts, 128, &n_layouts) == PT_OK);
     CHECK(n_layouts >= expect_min_params);
     if (first_4d_layout_out) {
         memset(first_4d_layout_out, 0, sizeof(*first_4d_layout_out));
@@ -333,6 +333,14 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             CHECK(mlir_fu.find("module @psionic_ds41_dspark_followup") != std::string::npos);
             CHECK(mlir_fu.find("tf.aliasing_output = 2 : i32") != std::string::npos);
             if (compile_and_check_exec(mlir_fu, (int)reps, 49, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rvfu = tpu_ds41_emit_verify_and_followup_module(out_v, d1, 8, 1, lay4_s);
+            CHECK(rvfu.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_vfu((const char *)buf.data(), (size_t)rvfu.written);
+            CHECK(mlir_vfu.find("module @psionic_ds41_verify_and_followup") != std::string::npos);
+            CHECK(mlir_vfu.find("tensor<15xi32>") != std::string::npos);
+            CHECK(mlir_vfu.find("tf.aliasing_output = 6 : i32") != std::string::npos);
+            if (compile_and_check_exec(mlir_vfu, (int)reps, 99, true, nullptr) != 0) return 1;
         }
     }
 
