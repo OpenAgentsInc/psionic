@@ -186,7 +186,7 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             std::string mlir((const char *)buf.data(), (size_t)r.written);
             CHECK(mlir.find("tf.aliasing_output = 1 : i32") != std::string::npos);
             if (test_layers[li] >= 2) {
-                CHECK(mlir.find("tensor<2x640x512xf32>") != std::string::npos); /* 128 + 512 */
+                CHECK(mlir.find("tensor<2x640x512xbf16>") != std::string::npos); /* 128 + 512 */
             }
             if (compile_and_check_exec(mlir, (int)reps, 26, true, nullptr) != 0) return 1;
         }

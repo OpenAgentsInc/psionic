@@ -24,6 +24,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -37,13 +38,47 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <string>
 #include <vector>
 
-/* ---- Monotonic Clock & Float->BF16 Bit Helpers --------------------------- */
+/* ---- Monotonic Clock, Socket Framing & Float->BF16 Bit Helpers ----------- */
+
+static bool ds41_send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool ds41_recv_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
 
 static double now_ms(void) {
     auto tp = std::chrono::steady_clock::now().time_since_epoch();
@@ -548,6 +583,8 @@ static bool ds41_is_metrics_authorized(int fd, const std::string &raw_hdrs,
 
 static bool ds41_is_supported_model_id(const std::string &m) {
     return m.empty() ||
+           m == "openagents/psionic-deepseek-v41-1214" ||
+           m == "psionic-deepseek-v41-1214" ||
            m == "deepseek-v4.1-flash-1214" ||
            m == "deepseek-ai/DeepSeek-V4.1-Flash-1214" ||
            m == "deepseek-v41-flash-1214" ||
@@ -870,6 +907,14 @@ struct Ds41TpuEngine {
     std::vector<int32_t> slot_toks[PS_BATCH_MAX_SLOTS];
     std::vector<uint16_t> slot_last_taps[PS_BATCH_MAX_SLOTS];
     int dspark_kv_owner_slot = -1;
+    int bcast_listen_fd = -1;
+    int bcast_peer_fds[64];
+    int bcast_worker_fd = -1;
+    bool bcast_ready = false;
+
+    Ds41TpuEngine() {
+        for (int i = 0; i < 64; i++) bcast_peer_fds[i] = -1;
+    }
 
     void record_ttft_ms(double ms) {
         if (!(ms >= 0.0)) return;
@@ -919,6 +964,21 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
         }
         ps_batch_destroy(eng.batch_sched);
         eng.batch_sched = nullptr;
+    }
+    eng.bcast_ready = false;
+    if (eng.bcast_worker_fd >= 0) {
+        close(eng.bcast_worker_fd);
+        eng.bcast_worker_fd = -1;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (eng.bcast_peer_fds[i] >= 0) {
+            close(eng.bcast_peer_fds[i]);
+            eng.bcast_peer_fds[i] = -1;
+        }
+    }
+    if (eng.bcast_listen_fd >= 0) {
+        close(eng.bcast_listen_fd);
+        eng.bcast_listen_fd = -1;
     }
     for (int s = 0; s < 2; s++) {
         if (eng.has_eng_slot[s]) {
@@ -1196,12 +1256,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
     char dtag[96];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v2",
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v3",
                  (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v2",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v3",
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     }
@@ -1273,7 +1333,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     };
 
     const int64_t kv_b_main = tpu_ds41_local_batch(eng.gcfg);
-    if ((!dep_mode || (eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1)) &&
+    if ((!dep_mode || eng.gcfg.dpa_ways == 1) &&
         eng.cfg.prefill_chunk >= 2 && (eng.cfg.prefill_chunk % 2) == 0 &&
         eng.cfg.prefill_chunk <= eng.gcfg.sliding_window) {
         er = dep_mode
@@ -1289,7 +1349,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char ptag[96];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v2",
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v3",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1311,7 +1371,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         }
     }
 
-    if (dep_mode && eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1) {
+    if (dep_mode && eng.gcfg.dpa_ways == 1) {
         er = tpu_ds41_emit_slotted_decode_pinned(
             out_v, eng.gcfg, kv_b_main,
             lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
@@ -1319,8 +1379,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char sltag[96];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_f4%d_am%d_v2",
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v3",
                  (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
+                 eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     sltag, (int)total_reps,
@@ -1355,7 +1416,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[96];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v2",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v3",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -1378,7 +1439,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[96];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v2",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v3",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1722,7 +1783,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         memset(&scc, 0, sizeof(scc));
         scc.alpha = 0.20;
         scc.ngram_bypass_conf = 0.96;
-        scc.enabled.e[COAX_ScSource_ngram_lookup] = (eng.exec_verify != nullptr && eng.cfg.num_nodes == 1);
+        scc.enabled.e[COAX_ScSource_ngram_lookup] = (eng.exec_verify != nullptr);
         scc.max_k.e[COAX_ScSource_ngram_lookup] = 4;
         scc.init_draft_ms.e[COAX_ScSource_ngram_lookup] = 0.05;
         scc.enabled.e[COAX_ScSource_dspark] = eng.dspark_active;
@@ -1762,6 +1823,123 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             size_t vlen = 0;
             if (pt_coord_get("ds41_all_ready", 1800000, &val, &vlen) != PT_OK) { free(val); return PT_DEVICE; }
             free(val);
+        }
+
+        /* Establish persistent TCP_NODELAY command fan-out sockets (eliminates per-step socket/pthread/KV overhead). */
+        if (eng.cfg.num_nodes <= 64) {
+            if (eng.cfg.node_id == 0) {
+                int lfd = socket(AF_INET, SOCK_STREAM, 0);
+                int bound_port = -1;
+                int one_opt = 1;
+                if (lfd >= 0) {
+                    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one_opt, sizeof(one_opt));
+#ifdef SO_NOSIGPIPE
+                    setsockopt(lfd, SOL_SOCKET, SO_NOSIGPIPE, &one_opt, sizeof(one_opt));
+#endif
+                    struct sockaddr_in baddr;
+                    memset(&baddr, 0, sizeof(baddr));
+                    baddr.sin_family = AF_INET;
+                    baddr.sin_addr.s_addr = htonl(INADDR_ANY);
+                    baddr.sin_port = htons((uint16_t)(eng.cfg.coord_port + 1));
+                    if (bind(lfd, (struct sockaddr *)&baddr, sizeof(baddr)) != 0) {
+                        baddr.sin_port = 0;
+                        if (bind(lfd, (struct sockaddr *)&baddr, sizeof(baddr)) == 0) {
+                            socklen_t slen = sizeof(baddr);
+                            if (getsockname(lfd, (struct sockaddr *)&baddr, &slen) == 0) {
+                                bound_port = (int)ntohs(baddr.sin_port);
+                            }
+                        }
+                    } else {
+                        bound_port = eng.cfg.coord_port + 1;
+                    }
+                    if (bound_port > 0 && listen(lfd, 64) == 0) {
+                        eng.bcast_listen_fd = lfd;
+                    } else {
+                        bound_port = -1;
+                        close(lfd);
+                    }
+                }
+                int32_t bp_v = (int32_t)bound_port;
+                if (pt_coord_put("ds41_bcast_port", &bp_v, sizeof(bp_v)) == PT_OK && bound_port > 0) {
+                    int connected = 0;
+                    while (connected < eng.cfg.num_nodes - 1) {
+                        struct pollfd pfd = { eng.bcast_listen_fd, POLLIN, 0 };
+                        if (poll(&pfd, 1, 30000) <= 0) break;
+                        int cfd = accept(eng.bcast_listen_fd, nullptr, nullptr);
+                        if (cfd < 0) { if (errno == EINTR) continue; break; }
+                        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one_opt, sizeof(one_opt));
+                        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one_opt, sizeof(one_opt));
+#ifdef SO_NOSIGPIPE
+                        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one_opt, sizeof(one_opt));
+#endif
+                        int32_t peer_nid = -1;
+                        if (ds41_recv_all(cfd, &peer_nid, sizeof(peer_nid)) &&
+                            peer_nid >= 1 && peer_nid < eng.cfg.num_nodes &&
+                            eng.bcast_peer_fds[peer_nid] < 0) {
+                            eng.bcast_peer_fds[peer_nid] = cfd;
+                            connected++;
+                        } else {
+                            close(cfd);
+                            break;
+                        }
+                    }
+                    bool all_ok = (connected == eng.cfg.num_nodes - 1);
+                    uint8_t ack = all_ok ? 1u : 0u;
+                    for (int p = 1; p < eng.cfg.num_nodes; p++) {
+                        if (eng.bcast_peer_fds[p] >= 0) {
+                            if (!ds41_send_all(eng.bcast_peer_fds[p], &ack, 1)) all_ok = false;
+                        }
+                    }
+                    if (all_ok) {
+                        eng.bcast_ready = true;
+                        fprintf(stderr, "[psionic-deepseek-tpu] persistent TCP_NODELAY broadcast ring ready on :%d (%d peers)\n",
+                                bound_port, connected);
+                        fflush(stderr);
+                    } else {
+                        for (int p = 1; p < eng.cfg.num_nodes; p++) {
+                            if (eng.bcast_peer_fds[p] >= 0) {
+                                close(eng.bcast_peer_fds[p]);
+                                eng.bcast_peer_fds[p] = -1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                void *bp_raw = nullptr;
+                size_t bp_len = 0;
+                if (pt_coord_get("ds41_bcast_port", 30000, &bp_raw, &bp_len) == PT_OK &&
+                    bp_raw && bp_len == sizeof(int32_t)) {
+                    int32_t bp_v = 0;
+                    memcpy(&bp_v, bp_raw, sizeof(int32_t));
+                    if (bp_v > 0) {
+                        int wfd = socket(AF_INET, SOCK_STREAM, 0);
+                        if (wfd >= 0) {
+                            int one_opt = 1;
+                            setsockopt(wfd, IPPROTO_TCP, TCP_NODELAY, &one_opt, sizeof(one_opt));
+                            setsockopt(wfd, SOL_SOCKET, SO_KEEPALIVE, &one_opt, sizeof(one_opt));
+#ifdef SO_NOSIGPIPE
+                            setsockopt(wfd, SOL_SOCKET, SO_NOSIGPIPE, &one_opt, sizeof(one_opt));
+#endif
+                            struct sockaddr_in caddr;
+                            memset(&caddr, 0, sizeof(caddr));
+                            caddr.sin_family = AF_INET;
+                            caddr.sin_port = htons((uint16_t)bp_v);
+                            int32_t my_nid = eng.cfg.node_id;
+                            uint8_t ack = 0;
+                            if (inet_pton(AF_INET, eng.cfg.coord_host.c_str(), &caddr.sin_addr) == 1 &&
+                                connect(wfd, (struct sockaddr *)&caddr, sizeof(caddr)) == 0 &&
+                                ds41_send_all(wfd, &my_nid, sizeof(my_nid)) &&
+                                ds41_recv_all(wfd, &ack, 1) && ack == 1u) {
+                                eng.bcast_worker_fd = wfd;
+                                eng.bcast_ready = true;
+                            } else {
+                                close(wfd);
+                            }
+                        }
+                    }
+                }
+                free(bp_raw);
+            }
         }
     } else if (eng.cfg.node_id == 0) {
         fprintf(stderr, "[psionic-deepseek-tpu] ready! (cold_load_to_ready_s=%.2fs, xla_compile_s=%.2fs, dspark=%s)\n",
@@ -2041,10 +2219,12 @@ static PtStatus run_ds41_decode_step(Ds41TpuEngine &eng, const int32_t *ctx_toks
 /* ---- Real-Weight Multi-Host Coordination, Split Engram & Generation ------ */
 
 enum Ds41CoordCmdType {
-    DS41_CMD_GEN         = 1,
-    DS41_CMD_EXIT        = 2,
-    DS41_CMD_BATCH_STEP  = 3,
-    DS41_CMD_DSPARK_STEP = 4
+    DS41_CMD_GEN             = 1,
+    DS41_CMD_EXIT            = 2,
+    DS41_CMD_BATCH_STEP      = 3,
+    DS41_CMD_DSPARK_STEP     = 4,
+    DS41_CMD_SLOTTED_PREFILL = 5,
+    DS41_CMD_SLOTTED_STEP    = 6
 };
 
 struct Ds41CoordCmd {
@@ -2081,6 +2261,64 @@ static bool ds41_broadcast_cmd(Ds41TpuEngine &eng, Ds41CoordCmd &cmd,
                                std::vector<std::string> &stops) {
     if (eng.cfg.num_nodes <= 1) return true;
     uint64_t seq = ++eng.coord_seq;
+
+    if (eng.bcast_ready) {
+        if (eng.cfg.node_id == 0) {
+            std::vector<uint8_t> sbuf;
+            for (size_t i = 0; i < stops.size(); i++) {
+                uint32_t sl = (uint32_t)stops[i].size();
+                size_t off = sbuf.size();
+                sbuf.resize(off + sizeof(uint32_t) + sl);
+                memcpy(sbuf.data() + off, &sl, sizeof(uint32_t));
+                if (sl > 0) memcpy(sbuf.data() + off + sizeof(uint32_t), stops[i].data(), sl);
+            }
+            cmd.n_stops = (int32_t)stops.size();
+            cmd.stops_bytes = (int32_t)sbuf.size();
+            size_t pbytes = (size_t)cmd.n_prompt * sizeof(int32_t);
+            size_t pay_len = sizeof(Ds41CoordCmd) + pbytes + sbuf.size();
+            uint32_t hdr_len = (uint32_t)pay_len;
+            thread_local std::vector<uint8_t> pkt;
+            pkt.resize(sizeof(uint32_t) + pay_len);
+            memcpy(pkt.data(), &hdr_len, sizeof(uint32_t));
+            memcpy(pkt.data() + sizeof(uint32_t), &cmd, sizeof(Ds41CoordCmd));
+            if (pbytes > 0) memcpy(pkt.data() + sizeof(uint32_t) + sizeof(Ds41CoordCmd), prompt_ids.data(), pbytes);
+            if (!sbuf.empty()) memcpy(pkt.data() + sizeof(uint32_t) + sizeof(Ds41CoordCmd) + pbytes, sbuf.data(), sbuf.size());
+            for (int p = 1; p < eng.cfg.num_nodes; p++) {
+                if (eng.bcast_peer_fds[p] < 0 || !ds41_send_all(eng.bcast_peer_fds[p], pkt.data(), pkt.size())) {
+                    return false;
+                }
+            }
+            return true;
+        } else {
+            uint32_t pay_len = 0;
+            if (eng.bcast_worker_fd < 0 || !ds41_recv_all(eng.bcast_worker_fd, &pay_len, sizeof(uint32_t))) {
+                return false;
+            }
+            if (pay_len < sizeof(Ds41CoordCmd) || pay_len > (64u * 1024u * 1024u)) return false;
+            thread_local std::vector<uint8_t> rbuf;
+            rbuf.resize((size_t)pay_len);
+            if (!ds41_recv_all(eng.bcast_worker_fd, rbuf.data(), (size_t)pay_len)) return false;
+            memcpy(&cmd, rbuf.data(), sizeof(Ds41CoordCmd));
+            size_t pbytes = (size_t)cmd.n_prompt * sizeof(int32_t);
+            size_t sbytes = (size_t)(cmd.stops_bytes > 0 ? cmd.stops_bytes : 0);
+            if ((size_t)pay_len < sizeof(Ds41CoordCmd) + pbytes + sbytes) return false;
+            prompt_ids.resize((size_t)cmd.n_prompt);
+            if (pbytes > 0) memcpy(prompt_ids.data(), rbuf.data() + sizeof(Ds41CoordCmd), pbytes);
+            stops.clear();
+            const uint8_t *sp = rbuf.data() + sizeof(Ds41CoordCmd) + pbytes;
+            size_t soff = 0;
+            for (int32_t i = 0; i < cmd.n_stops && soff + sizeof(uint32_t) <= sbytes; i++) {
+                uint32_t sl = 0;
+                memcpy(&sl, sp + soff, sizeof(uint32_t));
+                soff += sizeof(uint32_t);
+                if (soff + sl > sbytes) break;
+                stops.emplace_back((const char *)(sp + soff), (size_t)sl);
+                soff += sl;
+            }
+            return true;
+        }
+    }
+
     char key[64];
     snprintf(key, sizeof(key), "ds41_cmd_%llu", (unsigned long long)seq);
 
@@ -2258,6 +2496,22 @@ static PtStatus gather_distributed_engram(
     return PT_OK;
 }
 
+static PtStatus ds41_upload_engram_arg(
+    Ds41TpuEngine &eng, int seq_b, const uint16_t *engram_b_2_24_256, PtReplicatedBuffer *out_b_eng
+) {
+    const int64_t d_eng[4] = { (int64_t)seq_b, 2, 24, 256 };
+    if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
+        thread_local std::vector<uint16_t> zero_eng;
+        size_t need = (size_t)seq_b * 2u * 24u * 256u;
+        if (zero_eng.size() < need) zero_eng.assign(need, 0);
+        const void *sh_eng[64];
+        sh_eng[0] = engram_b_2_24_256;
+        for (size_t d = 1; d < eng.n_local; d++) sh_eng[d] = zero_eng.data();
+        return pt_upload_sharded(eng.n_local, sh_eng, PJRT_Buffer_Type_BF16, d_eng, 4, out_b_eng);
+    }
+    return pt_upload_replicated(eng.n_local, engram_b_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, out_b_eng);
+}
+
 static PtStatus run_real_backbone_call(
     Ds41TpuEngine &eng, PtExecutable exec, int batch,
     const int32_t *tok_ids, int32_t pos, const uint16_t *engram_b_2_24_256,
@@ -2265,7 +2519,6 @@ static PtStatus run_real_backbone_call(
     uint16_t *out_taps_bf16 = nullptr
 ) {
     const int64_t d_tok[1] = { (int64_t)batch };
-    const int64_t d_eng[4] = { (int64_t)batch, 2, 24, 256 };
     PtReplicatedBuffer b_tok, b_pos, b_eng;
     memset(&b_tok, 0, sizeof(b_tok));
     memset(&b_pos, 0, sizeof(b_pos));
@@ -2273,17 +2526,7 @@ static PtStatus run_real_backbone_call(
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &pos, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos);
-    if (st == PT_OK) {
-        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
-            std::vector<uint16_t> zero_eng((size_t)batch * 2u * 24u * 256u, 0);
-            const void *sh_eng[64];
-            sh_eng[0] = engram_b_2_24_256;
-            for (size_t d = 1; d < eng.n_local; d++) sh_eng[d] = zero_eng.data();
-            st = pt_upload_sharded(eng.n_local, sh_eng, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        } else {
-            st = pt_upload_replicated(eng.n_local, engram_b_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        }
-    }
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, batch, engram_b_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_pos);
@@ -2449,7 +2692,6 @@ static PtStatus run_real_target_verify(
     if (!eng.dspark_active || !eng.exec_verify) return PT_ARGUMENT;
     const int64_t d_tok[1] = { 6 };
     const int64_t d_spk[1] = { 3 };
-    const int64_t d_eng[4] = { 6, 2, 24, 256 };
     int32_t spk[3] = { slot, pos, draft_k };
     PtReplicatedBuffer b_tok, b_spk, b_eng;
     memset(&b_tok, 0, sizeof(b_tok));
@@ -2458,17 +2700,7 @@ static PtStatus run_real_target_verify(
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_6, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
-    if (st == PT_OK) {
-        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
-            std::vector<uint16_t> zero_eng(6u * 2u * 24u * 256u, 0);
-            const void *sh_eng[64];
-            sh_eng[0] = engram_6_2_24_256;
-            for (size_t d = 1; d < eng.n_local; d++) sh_eng[d] = zero_eng.data();
-            st = pt_upload_sharded(eng.n_local, sh_eng, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        } else {
-            st = pt_upload_replicated(eng.n_local, engram_6_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        }
-    }
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 6, engram_6_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_spk);
@@ -2595,7 +2827,6 @@ static PtStatus run_dep_backbone_call(
     uint16_t *out_taps_bf16 = nullptr
 ) {
     const int64_t d_tok[1] = { (int64_t)batch };
-    const int64_t d_eng[4] = { (int64_t)batch, 2, 24, 256 };
     PtReplicatedBuffer b_tok, b_pos, b_eng;
     memset(&b_tok, 0, sizeof(b_tok));
     memset(&b_pos, 0, sizeof(b_pos));
@@ -2603,17 +2834,7 @@ static PtStatus run_dep_backbone_call(
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, pos_vec, PJRT_Buffer_Type_S32, d_tok, 1, &b_pos);
-    if (st == PT_OK) {
-        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
-            std::vector<uint16_t> zero_eng((size_t)batch * 2u * 24u * 256u, 0);
-            const void *sh_eng[64];
-            sh_eng[0] = engram_b_2_24_256;
-            for (size_t d = 1; d < eng.n_local; d++) sh_eng[d] = zero_eng.data();
-            st = pt_upload_sharded(eng.n_local, sh_eng, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        } else {
-            st = pt_upload_replicated(eng.n_local, engram_b_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
-        }
-    }
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, batch, engram_b_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_pos);
@@ -2665,7 +2886,6 @@ static PtStatus run_slotted_backbone_call(
 ) {
     const int64_t d_tok[1] = { (int64_t)seq_b };
     const int64_t d_sp[1]  = { 2 };
-    const int64_t d_eng[4] = { (int64_t)seq_b, 2, 24, 256 };
     int32_t sp[2] = { slot, pos };
     PtReplicatedBuffer b_tok, b_sp, b_eng;
     memset(&b_tok, 0, sizeof(b_tok));
@@ -2674,7 +2894,7 @@ static PtStatus run_slotted_backbone_call(
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, sp, PJRT_Buffer_Type_S32, d_sp, 1, &b_sp);
-    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, engram_b_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
+    if (st == PT_OK) st = ds41_upload_engram_arg(eng, seq_b, engram_b_2_24_256, &b_eng);
     if (st != PT_OK) {
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_sp);
@@ -2937,7 +3157,7 @@ static PtStatus generate_real_sequence(
         coax_t_ScSource chosen_src = COAX_ScSource_none;
         int32_t ng_local[5] = { 0 };
         double ng_conf = 0.0;
-        int ng_k = (use_dspark && eng.cfg.num_nodes == 1 && !sse_stop && rem_gen >= 2)
+        int ng_k = (use_dspark && !sse_stop && rem_gen >= 2)
             ? propose_suffix_ngram_local(all_toks, std::min(4, rem_gen - 1), ng_local, &ng_conf)
             : 0;
         if (use_dspark && !sse_stop && rem_gen >= 2 &&
@@ -2968,7 +3188,7 @@ static PtStatus generate_real_sequence(
             } else {
                 st = run_real_dspark_draft(eng, cur_tok, pos - 1, last_taps.data(), draft_ids, draft_conf);
                 if (st != PT_OK) return st;
-                if (eng.cfg.num_nodes == 1 && eng.cfg.dspark_conf_threshold > 0.0) {
+                if (eng.cfg.dspark_conf_threshold > 0.0) {
                     for (int d = 1; d < eff_k; d++) {
                         double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
                         if (p_conf < eng.cfg.dspark_conf_threshold) { eff_k = d; break; }
@@ -3137,6 +3357,238 @@ static const char *ds41_spec_source_str(PsSpecSource src) {
     }
 }
 
+static PtStatus ds41_exec_dspark_round(
+    Ds41TpuEngine &eng, int sl, int p, int req_draft_k, bool is_ngram, bool reset_kv,
+    const int32_t *payload_toks, int payload_len,
+    int32_t out_greedy_6[6], int *out_n_acc, int *out_eff_draft_k,
+    double *out_draft_ms, double *out_verify_ms
+) {
+    const size_t pair_u16 = 2u * 24u * 256u;
+    const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
+    const int hist_n = std::min(p, 3);
+    const int min_len = hist_n + 1 + (is_ngram ? 5 : 0);
+    if (sl < 0 || sl >= PS_BATCH_MAX_SLOTS || payload_len < min_len ||
+        eng.slot_last_taps[sl].size() != tap_u16) {
+        return PT_ARGUMENT;
+    }
+    if (reset_kv) {
+        PtStatus rst = pt_deepseek_tpu_reset_dspark_kv(&eng.weights);
+        if (rst != PT_OK) return rst;
+    }
+
+    int32_t cur_tok = payload_toks[hist_n];
+    int32_t draft_ids[6] = { cur_tok, 0, 0, 0, 0, 0 };
+    float draft_conf[5] = { 0 };
+    int eff_k = req_draft_k;
+    double t_dr0 = now_ms();
+    PtStatus st = PT_OK;
+    if (is_ngram) {
+        for (int d = 0; d < 5; d++) draft_ids[d + 1] = payload_toks[hist_n + 1 + d];
+    } else {
+        st = run_real_dspark_draft(eng, cur_tok, p - 1, eng.slot_last_taps[sl].data(), draft_ids, draft_conf);
+        if (st == PT_OK && eng.cfg.dspark_conf_threshold > 0.0) {
+            for (int d = 1; d < eff_k; d++) {
+                double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
+                if (p_conf < eng.cfg.dspark_conf_threshold) { eff_k = d; break; }
+            }
+        }
+    }
+    double draft_ms = now_ms() - t_dr0;
+    if (st != PT_OK) return st;
+
+    std::vector<int32_t> win_toks((size_t)(hist_n + 6));
+    for (int hi = 0; hi < hist_n; hi++) win_toks[(size_t)hi] = payload_toks[hi];
+    for (int d = 0; d < 6; d++) win_toks[(size_t)(hist_n + d)] = draft_ids[d];
+
+    std::vector<uint16_t> veng(6u * pair_u16, 0);
+    int32_t zstop = 0;
+    st = gather_distributed_engram(eng, eng.coord_seq, 1, win_toks, hist_n, 6, zstop, veng.data());
+    if (st != PT_OK) return st;
+
+    double t_vf0 = now_ms();
+    int32_t n_acc = 0;
+    std::vector<uint16_t> vtaps(6u * tap_u16, 0);
+    st = run_real_target_verify(eng, sl, p, eff_k, draft_ids, veng.data(),
+                                out_greedy_6, &n_acc, vtaps.data(), nullptr);
+    double verify_ms = now_ms() - t_vf0;
+    if (st != PT_OK) return st;
+
+    if (n_acc < 0) n_acc = 0;
+    if (n_acc > eff_k) n_acc = eff_k;
+    if (is_ngram) {
+        int total_s = 1 + n_acc;
+        int seed_n = std::min(5, total_s);
+        int drop_head = total_s - seed_n;
+        std::vector<uint16_t> sbuf(5u * tap_u16, 0);
+        for (int si = 0; si < seed_n; si++) {
+            int idx = drop_head + si;
+            const uint16_t *src_t = (idx == 0) ? eng.slot_last_taps[sl].data() : &vtaps[(size_t)(idx - 1) * tap_u16];
+            memcpy(&sbuf[(size_t)si * tap_u16], src_t, tap_u16 * 2u);
+        }
+        if (p - 1 + drop_head >= 0) {
+            st = run_real_dspark_seed(eng, sbuf.data(), p - 1 + drop_head, seed_n);
+            if (st != PT_OK) return st;
+        }
+    } else if (n_acc > 0) {
+        st = run_real_dspark_seed(eng, vtaps.data(), p, n_acc);
+        if (st != PT_OK) return st;
+    }
+    eng.slot_last_taps[sl].assign(
+        vtaps.begin() + (ptrdiff_t)((size_t)n_acc * tap_u16),
+        vtaps.begin() + (ptrdiff_t)((size_t)(n_acc + 1) * tap_u16));
+
+    if (out_n_acc) *out_n_acc = (int)n_acc;
+    if (out_eff_draft_k) *out_eff_draft_k = eff_k;
+    if (out_draft_ms) *out_draft_ms = draft_ms;
+    if (out_verify_ms) *out_verify_ms = verify_ms;
+    return PT_OK;
+}
+
+static PtStatus ds41_exec_slotted_prefill_span(
+    Ds41TpuEngine &eng, int sl, int start_p, int count, bool emit_last,
+    const std::vector<int32_t> &span_toks, int32_t *out_gtok, double *out_one_dec_ms
+) {
+    const size_t pair_u16 = 2u * 24u * 256u;
+    const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
+    const int hist_n = std::min(start_p, 3);
+    if (sl < 0 || sl >= PS_BATCH_MAX_SLOTS || start_p < 0 || count < 1 ||
+        (int)span_toks.size() < hist_n + count || !eng.exec_slotted_decode) {
+        return PT_ARGUMENT;
+    }
+    if (start_p == 0) {
+        eng.slot_last_taps[sl].clear();
+    }
+
+    std::vector<uint16_t> pf_eng((size_t)count * pair_u16, 0);
+    int32_t zstop = 0;
+    PtStatus pst = gather_distributed_engram(eng, eng.coord_seq, 1, span_toks, hist_n, count, zstop, pf_eng.data());
+    if (pst != PT_OK) return pst;
+
+    const int pchunk = (eng.exec_prefill && eng.gcfg.dpa_ways == 1) ? eng.cfg.prefill_chunk : 0;
+    const bool want_dspark_tail = emit_last && eng.dspark_active && eng.exec_dspark_seed;
+    const int end_p = start_p + count;
+    const int tail_start_p = std::max(start_p, end_p - 6);
+    std::vector<uint16_t> tail_taps(want_dspark_tail ? (6u * tap_u16) : 0u, 0);
+    int tail_filled = 0;
+
+    std::vector<int32_t> tmp_g((size_t)std::max(1, pchunk));
+    std::vector<uint16_t> tmp_taps((size_t)std::max(1, pchunk) * tap_u16, 0);
+    std::vector<uint16_t> one_tap(eng.dspark_active ? tap_u16 : 0u, 0);
+
+    int cur_p = start_p;
+    double last_one_ms = 0.0;
+    while (pst == PT_OK && cur_p < end_p) {
+        int rem = end_p - cur_p;
+        int off = cur_p - start_p;
+        if (pchunk >= 2 && rem >= pchunk && (cur_p % 2) == 0) {
+            bool is_final = (cur_p + pchunk == end_p);
+            bool grab_g = emit_last && is_final && (out_gtok != nullptr);
+            bool grab_t = (emit_last && eng.dspark_active && is_final) ||
+                          (want_dspark_tail && (cur_p + pchunk > tail_start_p));
+            pst = run_slotted_backbone_call(
+                eng, eng.exec_prefill, pchunk, sl, cur_p,
+                &span_toks[(size_t)(hist_n + off)],
+                &pf_eng[(size_t)off * pair_u16],
+                grab_g ? tmp_g.data() : nullptr,
+                grab_t ? tmp_taps.data() : nullptr);
+            if (pst == PT_OK) {
+                if (want_dspark_tail && grab_t) {
+                    for (int ci = 0; ci < pchunk; ci++) {
+                        int p_ci = cur_p + ci;
+                        if (p_ci >= tail_start_p && p_ci < end_p) {
+                            int slot_i = p_ci - tail_start_p;
+                            if (slot_i >= 0 && slot_i < 6) {
+                                memcpy(&tail_taps[(size_t)slot_i * tap_u16], &tmp_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
+                                if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
+                            }
+                        }
+                    }
+                }
+                if (is_final && emit_last && eng.dspark_active) {
+                    eng.slot_last_taps[sl].assign(
+                        tmp_taps.begin() + (ptrdiff_t)((size_t)(pchunk - 1) * tap_u16),
+                        tmp_taps.begin() + (ptrdiff_t)((size_t)pchunk * tap_u16));
+                }
+                if (grab_g) *out_gtok = tmp_g[(size_t)(pchunk - 1)];
+            }
+            cur_p += pchunk;
+        } else {
+            bool is_final = (cur_p + 1 == end_p);
+            bool grab_g = emit_last && is_final && (out_gtok != nullptr);
+            bool grab_t = (emit_last && eng.dspark_active && is_final) ||
+                          (want_dspark_tail && (cur_p >= tail_start_p));
+            int32_t g1 = 0;
+            double t1 = now_ms();
+            pst = run_slotted_backbone_call(
+                eng, eng.exec_slotted_decode, 1, sl, cur_p,
+                &span_toks[(size_t)(hist_n + off)],
+                &pf_eng[(size_t)off * pair_u16],
+                grab_g ? &g1 : nullptr,
+                grab_t ? one_tap.data() : nullptr);
+            last_one_ms = now_ms() - t1;
+            if (pst == PT_OK) {
+                if (want_dspark_tail && grab_t && cur_p >= tail_start_p && cur_p < end_p) {
+                    int slot_i = cur_p - tail_start_p;
+                    if (slot_i >= 0 && slot_i < 6) {
+                        memcpy(&tail_taps[(size_t)slot_i * tap_u16], one_tap.data(), tap_u16 * 2u);
+                        if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
+                    }
+                }
+                if (is_final && emit_last && eng.dspark_active) {
+                    eng.slot_last_taps[sl] = one_tap;
+                }
+                if (grab_g) *out_gtok = g1;
+            }
+            cur_p += 1;
+        }
+    }
+    if (pst == PT_OK && want_dspark_tail) {
+        pst = pt_deepseek_tpu_reset_dspark_kv(&eng.weights);
+        if (pst == PT_OK && tail_filled > 1) {
+            int seed_cnt = std::min(5, tail_filled - 1);
+            pst = run_real_dspark_seed(eng, tail_taps.data(), tail_start_p, seed_cnt);
+        }
+    }
+    if (out_one_dec_ms) *out_one_dec_ms = last_one_ms;
+    return pst;
+}
+
+static PtStatus ds41_exec_slotted_one_step(
+    Ds41TpuEngine &eng, int sl, int p, bool emit, bool seed_prev_dspark_tap,
+    const std::vector<int32_t> &win_toks, int32_t *out_gtok, double *out_step_ms
+) {
+    const size_t pair_u16 = 2u * 24u * 256u;
+    const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
+    const int hist_n = std::min(p, 3);
+    if (sl < 0 || sl >= PS_BATCH_MAX_SLOTS || p < 0 || (int)win_toks.size() < hist_n + 1 || !eng.exec_slotted_decode) {
+        return PT_ARGUMENT;
+    }
+    int32_t tid = win_toks[(size_t)hist_n];
+    std::vector<uint16_t> s_eng(pair_u16, 0);
+    int32_t zstop = 0;
+    double t0 = now_ms();
+    PtStatus st = gather_distributed_engram(eng, eng.coord_seq, 1, win_toks, hist_n, 1, zstop, s_eng.data());
+    int32_t gtok = 0;
+    std::vector<uint16_t> s_taps(eng.dspark_active ? tap_u16 : 0u, 0);
+    if (st == PT_OK) {
+        st = run_slotted_backbone_call(eng, eng.exec_slotted_decode, 1, sl, p, &tid, s_eng.data(),
+                                       (emit && out_gtok != nullptr) ? &gtok : nullptr,
+                                       eng.dspark_active ? s_taps.data() : nullptr);
+    }
+    double step_ms = now_ms() - t0;
+    if (st == PT_OK && eng.dspark_active) {
+        if (seed_prev_dspark_tap && p >= 1 && eng.slot_last_taps[sl].size() == tap_u16) {
+            std::vector<uint16_t> s5(5u * tap_u16, 0);
+            memcpy(s5.data(), eng.slot_last_taps[sl].data(), tap_u16 * 2u);
+            st = run_real_dspark_seed(eng, s5.data(), p - 1, 1);
+        }
+        eng.slot_last_taps[sl] = s_taps;
+    }
+    if (out_gtok) *out_gtok = gtok;
+    if (out_step_ms) *out_step_ms = step_ms;
+    return st;
+}
+
 static void *ds41_batch_worker_main(void *varg) {
     Ds41TpuEngine &eng = *(Ds41TpuEngine *)varg;
     const int B = eng.real_weights ? (int)eng.gcfg.batch : std::max(1, eng.cfg.max_slots);
@@ -3196,16 +3648,16 @@ static void *ds41_batch_worker_main(void *varg) {
         if (eng.real_weights) {
             const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
             bool can_dep_spec = (
-                eng.dspark_active && eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1 &&
+                eng.dspark_active && eng.gcfg.dpa_ways == 1 &&
                 n_items == 1 && plan.items[0].is_decode &&
-                ((sc.source == PS_SPEC_DSPARK && eng.slot_last_taps[plan.items[0].slot].size() == tap_u16) ||
-                 (sc.source == PS_SPEC_NGRAM_LOOKUP && ng_k >= 1)) &&
+                plan.items[0].slot >= 0 && plan.items[0].slot < B &&
+                eng.slot_last_taps[plan.items[0].slot].size() == tap_u16 &&
+                (sc.source == PS_SPEC_DSPARK || (sc.source == PS_SPEC_NGRAM_LOOKUP && ng_k >= 1)) &&
                 sc.k >= 1 &&
-                ps_batch_is_pure_greedy(eng.batch_sched, plan.items[0].req_id) &&
+                (eng.gcfg.fast_argmax_only || ps_batch_is_pure_greedy(eng.batch_sched, plan.items[0].req_id)) &&
                 plan.items[0].pos + 6 < (int)eng.gcfg.max_comp_seq &&
                 plan.items[0].pos + 6 < (int)eng.gcfg.max_seq - 1 &&
-                (plan.items[0].max_tokens - plan.items[0].emitted_so_far) >= 2 &&
-                plan.items[0].slot >= 0 && plan.items[0].slot < B
+                (plan.items[0].max_tokens - plan.items[0].emitted_so_far) >= 2
             );
 
             if (can_dep_spec) {
@@ -3213,114 +3665,80 @@ static void *ds41_batch_worker_main(void *varg) {
                 int sl = it.slot;
                 int p = it.pos;
                 int rem_gen = it.max_tokens - it.emitted_so_far;
-                int cap_k = (sc.source == PS_SPEC_NGRAM_LOOKUP) ? ng_k : 5;
-                int draft_k = std::min(cap_k, std::min(sc.k, rem_gen - 1));
+                bool is_ngram = (sc.source == PS_SPEC_NGRAM_LOOKUP);
+                int cap_k = is_ngram ? ng_k : 5;
+                int req_draft_k = std::min(cap_k, std::min(sc.k, rem_gen - 1));
                 if ((int)eng.slot_toks[sl].size() <= p) eng.slot_toks[sl].resize((size_t)p + 1u, it.pending_tok);
                 else eng.slot_toks[sl][(size_t)p] = it.pending_tok;
 
-                if (eng.dspark_kv_owner_slot != sl) {
-                    (void)pt_deepseek_tpu_reset_dspark_kv(&eng.weights);
-                    eng.dspark_kv_owner_slot = sl;
+                bool reset_kv = (eng.dspark_kv_owner_slot != sl);
+                eng.dspark_kv_owner_slot = sl;
+
+                int hist_n = std::min(p, 3);
+                std::vector<int32_t> sp_pay;
+                sp_pay.reserve((size_t)(hist_n + 6));
+                for (int hi = hist_n; hi >= 1; hi--) sp_pay.push_back(eng.slot_toks[sl][(size_t)(p - hi)]);
+                sp_pay.push_back(it.pending_tok);
+                if (is_ngram) {
+                    for (int d = 0; d < 5; d++) sp_pay.push_back(d < req_draft_k ? ng_drafts[d] : 0);
                 }
 
-                double t_dr0 = now_ms();
-                int32_t draft_ids[6] = { it.pending_tok, 0, 0, 0, 0, 0 };
-                float draft_conf[5] = { 0 };
-                PtStatus st = PT_OK;
-                if (sc.source == PS_SPEC_NGRAM_LOOKUP) {
-                    for (int d = 0; d < draft_k; d++) draft_ids[d + 1] = ng_drafts[d];
-                } else {
-                    st = run_real_dspark_draft(eng, it.pending_tok, p - 1, eng.slot_last_taps[sl].data(), draft_ids, draft_conf);
-                    if (st == PT_OK && eng.cfg.dspark_conf_threshold > 0.0) {
-                        for (int d = 1; d < draft_k; d++) {
-                            double p_conf = 1.0 / (1.0 + exp(-(double)draft_conf[d]));
-                            if (p_conf < eng.cfg.dspark_conf_threshold) { draft_k = d; break; }
-                        }
-                    }
-                }
-                double draft_ms = now_ms() - t_dr0;
-
+                Ds41CoordCmd scmd = {
+                    DS41_CMD_DSPARK_STEP, p, reset_kv ? 1 : 0, (int32_t)sp_pay.size(),
+                    is_ngram ? 1 : 0, 0, 0, sl, req_draft_k, 0
+                };
+                std::vector<std::string> no_stops;
+                bool bok = ds41_broadcast_cmd(eng, scmd, sp_pay, no_stops);
+                int32_t v_greedy[6] = { 0 };
+                int n_acc = 0, eff_k = req_draft_k;
+                double draft_ms = 0.0, verify_ms = 0.0;
+                PtStatus st = bok
+                    ? ds41_exec_dspark_round(eng, sl, p, req_draft_k, is_ngram, reset_kv,
+                                             sp_pay.data(), (int)sp_pay.size(),
+                                             v_greedy, &n_acc, &eff_k, &draft_ms, &verify_ms)
+                    : PT_DEVICE;
                 if (st == PT_OK) {
-                    std::vector<int32_t> tmp_toks = eng.slot_toks[sl];
-                    tmp_toks.resize((size_t)p + 1u);
-                    for (int d = 1; d < 6; d++) tmp_toks.push_back(draft_ids[d]);
-                    std::vector<uint16_t> veng(6u * pair_u16, 0);
-                    int32_t zstop = 0;
-                    st = gather_distributed_engram(eng, ++eng.coord_seq, 1, tmp_toks, p, 6, zstop, veng.data());
-
-                    double t_vf0 = now_ms();
-                    int32_t v_greedy[6] = { 0 };
-                    int32_t n_acc = 0;
-                    std::vector<uint16_t> vtaps(6u * tap_u16, 0);
-                    if (st == PT_OK) {
-                        st = run_real_target_verify(eng, sl, p, draft_k, draft_ids, veng.data(),
-                                                    v_greedy, &n_acc, vtaps.data(), nullptr);
+                    eng.prom.spec_drafted_total.fetch_add(eff_k, std::memory_order_relaxed);
+                    eng.prom.spec_accepted_total.fetch_add(n_acc, std::memory_order_relaxed);
+                    eng.prom.spec_rounds_dspark.fetch_add(1, std::memory_order_relaxed);
+                    eng.prom.obs_itl_ms((verify_ms + draft_ms) / (double)(n_acc + 1));
+                    ps_batch_spec_observe(eng.batch_sched, 1, sc.source, eff_k, n_acc, verify_ms, draft_ms);
+                    {
+                        uint64_t rds = eng.prom.spec_rounds_dspark.load(std::memory_order_relaxed);
+                        uint64_t acc = eng.prom.spec_accepted_total.load(std::memory_order_relaxed);
+                        pthread_mutex_lock(&eng.telem_mu);
+                        eng.last_spec_source = sc.source;
+                        eng.last_spec_k = eff_k;
+                        eng.last_avg_accept = (rds > 0) ? (1.0 + (double)acc / (double)rds) : 1.0;
+                        pthread_mutex_unlock(&eng.telem_mu);
                     }
-                    double verify_ms = now_ms() - t_vf0;
-                    if (st == PT_OK) {
-                        if (n_acc < 0) n_acc = 0;
-                        if (n_acc > draft_k) n_acc = draft_k;
-                        eng.prom.spec_drafted_total.fetch_add(draft_k, std::memory_order_relaxed);
-                        eng.prom.spec_accepted_total.fetch_add(n_acc, std::memory_order_relaxed);
-                        eng.prom.spec_rounds_dspark.fetch_add(1, std::memory_order_relaxed);
-                        eng.prom.obs_itl_ms((verify_ms + draft_ms) / (double)(n_acc + 1));
-                        ps_batch_spec_observe(eng.batch_sched, 1, sc.source, draft_k, n_acc, verify_ms, draft_ms);
-                        {
-                            uint64_t rds = eng.prom.spec_rounds_dspark.load(std::memory_order_relaxed);
-                            uint64_t acc = eng.prom.spec_accepted_total.load(std::memory_order_relaxed);
-                            pthread_mutex_lock(&eng.telem_mu);
-                            eng.last_spec_source = sc.source;
-                            eng.last_spec_k = draft_k;
-                            eng.last_avg_accept = (rds > 0) ? (1.0 + (double)acc / (double)rds) : 1.0;
-                            pthread_mutex_unlock(&eng.telem_mu);
+                    bool fin = false;
+                    for (int j = 0; j <= n_acc; j++) {
+                        int32_t gtok = v_greedy[j];
+                        if ((int)eng.slot_toks[sl].size() <= p + j + 1) {
+                            eng.slot_toks[sl].resize((size_t)(p + j + 2), gtok);
                         }
-                        if (sc.source == PS_SPEC_NGRAM_LOOKUP && eng.slot_last_taps[sl].size() == tap_u16) {
-                            int total_s = 1 + n_acc;
-                            int seed_n = std::min(5, total_s);
-                            int drop_head = total_s - seed_n;
-                            std::vector<uint16_t> sbuf(5u * tap_u16, 0);
-                            for (int si = 0; si < seed_n; si++) {
-                                int idx = drop_head + si;
-                                const uint16_t *src_t = (idx == 0) ? eng.slot_last_taps[sl].data() : &vtaps[(size_t)(idx - 1) * tap_u16];
-                                memcpy(&sbuf[(size_t)si * tap_u16], src_t, tap_u16 * 2u);
-                            }
-                            if (p - 1 + drop_head >= 0) (void)run_real_dspark_seed(eng, sbuf.data(), p - 1 + drop_head, seed_n);
-                        } else if (n_acc > 0) {
-                            (void)run_real_dspark_seed(eng, vtaps.data(), p, n_acc);
+                        eng.slot_toks[sl][(size_t)(p + j + 1)] = gtok;
+                        (void)ps_batch_publish_token(eng.batch_sched, it.req_id, gtok, j > 0, &fin);
+                        if (fin) {
+                            eng.slot_toks[sl].clear();
+                            eng.slot_last_taps[sl].clear();
+                            if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
+                            break;
                         }
-                        eng.slot_last_taps[sl].assign(
-                            vtaps.begin() + (ptrdiff_t)((size_t)n_acc * tap_u16),
-                            vtaps.begin() + (ptrdiff_t)((size_t)(n_acc + 1) * tap_u16));
-
-                        bool fin = false;
-                        for (int j = 0; j <= n_acc; j++) {
-                            int32_t gtok = v_greedy[j];
-                            if ((int)eng.slot_toks[sl].size() <= p + j + 1) {
-                                eng.slot_toks[sl].resize((size_t)(p + j + 2), gtok);
-                            }
-                            eng.slot_toks[sl][(size_t)(p + j + 1)] = gtok;
-                            (void)ps_batch_publish_token(eng.batch_sched, it.req_id, gtok, j > 0, &fin);
-                            if (fin) {
-                                eng.slot_toks[sl].clear();
-                                eng.slot_last_taps[sl].clear();
-                                if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
-                                break;
-                            }
-                        }
-                        continue;
                     }
-                    eng.slot_toks[sl].clear();
-                    eng.slot_last_taps[sl].clear();
-                    ps_batch_fail_request(eng.batch_sched, it.req_id);
                     continue;
                 }
+                eng.slot_toks[sl].clear();
+                eng.slot_last_taps[sl].clear();
+                if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
+                ps_batch_fail_request(eng.batch_sched, it.req_id);
+                continue;
             }
 
             std::vector<int> eff_pos((size_t)n_items, -1);
             std::vector<bool> item_done((size_t)n_items, false);
             int rem_one = 0;
-            const int pchunk = (eng.exec_prefill && eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1)
-                ? eng.cfg.prefill_chunk : 0;
 
             for (int i = 0; i < n_items; i++) {
                 const PsBatchWorkItem &it = plan.items[i];
@@ -3334,57 +3752,50 @@ static void *ds41_batch_worker_main(void *varg) {
                     if (it.pos == 0 || (int)eng.slot_toks[sl].size() < it.prompt_len) {
                         eng.slot_toks[sl].assign(it.prompt_ptr, it.prompt_ptr + it.prompt_len);
                     }
-                    if (eng.exec_slotted_decode && eng.cfg.num_nodes == 1 && it.count > 1) {
-                        int cur_p = it.pos;
-                        int end_p = it.pos + it.count;
-                        int stop_before = it.emit ? (end_p - 1) : end_p;
-                        std::vector<uint16_t> pf_eng((size_t)it.count * pair_u16, 0);
-                        int32_t zstop = 0;
-                        PtStatus pst = gather_distributed_engram(eng, ++eng.coord_seq, 1, eng.slot_toks[sl], it.pos, it.count, zstop, pf_eng.data());
-                        std::vector<int32_t> tmp_g((size_t)std::max(1, pchunk));
-                        std::vector<uint16_t> tmp_taps((size_t)std::max(1, pchunk) * tap_u16, 0);
-                        while (pst == PT_OK && cur_p < end_p) {
-                            int rem = end_p - cur_p;
-                            if (pchunk >= 2 && rem >= pchunk && (cur_p % 2) == 0) {
-                                bool grab_t = eng.dspark_active && it.emit && (cur_p + pchunk == end_p);
-                                pst = run_slotted_backbone_call(
-                                    eng, eng.exec_prefill, pchunk, sl, cur_p,
-                                    &eng.slot_toks[sl][(size_t)cur_p],
-                                    &pf_eng[(size_t)(cur_p - it.pos) * pair_u16],
-                                    grab_t ? tmp_g.data() : nullptr,
-                                    grab_t ? tmp_taps.data() : nullptr);
-                                if (pst == PT_OK && grab_t) {
-                                    eng.slot_last_taps[sl].assign(
-                                        tmp_taps.begin() + (ptrdiff_t)((size_t)(pchunk - 1) * tap_u16),
-                                        tmp_taps.begin() + (ptrdiff_t)((size_t)pchunk * tap_u16));
-                                    int32_t gtok = tmp_g[(size_t)(pchunk - 1)];
-                                    if ((int)eng.slot_toks[sl].size() <= end_p) eng.slot_toks[sl].resize((size_t)(end_p + 1), gtok);
-                                    else eng.slot_toks[sl][(size_t)end_p] = gtok;
-                                    bool fin = false;
-                                    (void)ps_batch_publish_token(eng.batch_sched, it.req_id, gtok, false, &fin);
-                                    if (fin) { eng.slot_toks[sl].clear(); eng.slot_last_taps[sl].clear(); }
-                                }
-                                cur_p += pchunk;
-                            } else if (cur_p < stop_before) {
-                                pst = run_slotted_backbone_call(
-                                    eng, eng.exec_slotted_decode, 1, sl, cur_p,
-                                    &eng.slot_toks[sl][(size_t)cur_p],
-                                    &pf_eng[(size_t)(cur_p - it.pos) * pair_u16],
-                                    nullptr, nullptr);
-                                cur_p += 1;
-                            } else {
-                                break;
-                            }
-                        }
+                    if (eng.exec_slotted_decode && it.count >= 1) {
+                        int hist_n = std::min(it.pos, 3);
+                        std::vector<int32_t> span_toks;
+                        span_toks.reserve((size_t)(hist_n + it.count));
+                        for (int hi = hist_n; hi >= 1; hi--) span_toks.push_back(eng.slot_toks[sl][(size_t)(it.pos - hi)]);
+                        for (int k = 0; k < it.count; k++) span_toks.push_back(eng.slot_toks[sl][(size_t)(it.pos + k)]);
+
+                        Ds41CoordCmd pfcmd = {
+                            DS41_CMD_SLOTTED_PREFILL, it.pos, it.emit ? 1 : 0, (int32_t)span_toks.size(),
+                            0, 0, 0, sl, it.count, 0
+                        };
+                        std::vector<std::string> no_stops;
+                        bool bok = ds41_broadcast_cmd(eng, pfcmd, span_toks, no_stops);
+                        int32_t gtok = 0;
+                        double one_dec_ms = 0.0;
+                        PtStatus pst = bok
+                            ? ds41_exec_slotted_prefill_span(eng, sl, it.pos, it.count, it.emit,
+                                                             span_toks, it.emit ? &gtok : nullptr, &one_dec_ms)
+                            : PT_DEVICE;
                         if (pst != PT_OK) {
                             eng.slot_toks[sl].clear(); eng.slot_last_taps[sl].clear();
+                            if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
                             ps_batch_fail_request(eng.batch_sched, it.req_id);
                             item_done[(size_t)i] = true;
                             continue;
                         }
-                        if (cur_p >= end_p) { item_done[(size_t)i] = true; continue; }
-                        eff_pos[(size_t)i] = cur_p;
-                        rem_one++;
+                        if (one_dec_ms > 0.0) {
+                            ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, one_dec_ms, 0.0);
+                        }
+                        if (it.emit && eng.dspark_active && eng.exec_dspark_seed) {
+                            eng.dspark_kv_owner_slot = sl;
+                        }
+                        if (it.emit) {
+                            int end_p = it.pos + it.count;
+                            if ((int)eng.slot_toks[sl].size() <= end_p) eng.slot_toks[sl].resize((size_t)(end_p + 1), gtok);
+                            else eng.slot_toks[sl][(size_t)end_p] = gtok;
+                            bool fin = false;
+                            (void)ps_batch_publish_token(eng.batch_sched, it.req_id, gtok, false, &fin);
+                            if (fin) {
+                                eng.slot_toks[sl].clear(); eng.slot_last_taps[sl].clear();
+                                if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
+                            }
+                        }
+                        item_done[(size_t)i] = true;
                         continue;
                     }
                 } else {
@@ -3396,33 +3807,42 @@ static void *ds41_batch_worker_main(void *varg) {
             }
             if (rem_one == 0) continue;
 
-            if (rem_one == 1 && eng.exec_slotted_decode && eng.cfg.num_nodes == 1) {
+            if (rem_one == 1 && eng.exec_slotted_decode) {
                 int idx1 = -1;
                 for (int i = 0; i < n_items; i++) if (!item_done[(size_t)i]) { idx1 = i; break; }
                 const PsBatchWorkItem &it = plan.items[idx1];
                 int sl = it.slot;
                 int p = eff_pos[(size_t)idx1];
                 int32_t tid = it.is_decode ? it.pending_tok : it.prompt_ptr[p];
-                std::vector<uint16_t> s_eng(pair_u16, 0);
-                int32_t zstop = 0;
-                double t0 = now_ms();
-                PtStatus st = gather_distributed_engram(eng, ++eng.coord_seq, 1, eng.slot_toks[sl], p, 1, zstop, s_eng.data());
+                int hist_n = std::min(p, 3);
+                std::vector<int32_t> win_toks;
+                win_toks.reserve((size_t)(hist_n + 1));
+                for (int hi = hist_n; hi >= 1; hi--) win_toks.push_back(eng.slot_toks[sl][(size_t)(p - hi)]);
+                win_toks.push_back(tid);
+
+                bool seed_prev = (eng.dspark_kv_owner_slot == sl && eng.dspark_active && eng.exec_dspark_seed);
+                Ds41CoordCmd s1cmd = {
+                    DS41_CMD_SLOTTED_STEP, p, it.emit ? 1 : 0, (int32_t)win_toks.size(),
+                    0, 0, 0, sl, seed_prev ? 1 : 0, 0
+                };
+                std::vector<std::string> no_stops;
+                bool bok = ds41_broadcast_cmd(eng, s1cmd, win_toks, no_stops);
                 int32_t gtok = 0;
-                std::vector<uint16_t> s_taps(eng.dspark_active ? tap_u16 : 0u, 0);
-                if (st == PT_OK) {
-                    st = run_slotted_backbone_call(eng, eng.exec_slotted_decode, 1, sl, p, &tid, s_eng.data(),
-                                                   it.emit ? &gtok : nullptr,
-                                                   eng.dspark_active ? s_taps.data() : nullptr);
+                double step_ms = 0.0;
+                PtStatus st = bok
+                    ? ds41_exec_slotted_one_step(eng, sl, p, it.emit, seed_prev, win_toks,
+                                                 it.emit ? &gtok : nullptr, &step_ms)
+                    : PT_DEVICE;
+                if (step_ms > 0.0) {
+                    eng.prom.obs_itl_ms(step_ms);
+                    ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
                 }
-                double step_ms = now_ms() - t0;
-                eng.prom.obs_itl_ms(step_ms);
-                ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
                 if (st != PT_OK) {
                     eng.slot_toks[sl].clear(); eng.slot_last_taps[sl].clear();
+                    if (eng.dspark_kv_owner_slot == sl) eng.dspark_kv_owner_slot = -1;
                     ps_batch_fail_request(eng.batch_sched, it.req_id);
                     continue;
                 }
-                if (eng.dspark_active) eng.slot_last_taps[sl] = s_taps;
                 if (it.emit) {
                     if ((int)eng.slot_toks[sl].size() <= p + 1) eng.slot_toks[sl].resize((size_t)(p + 2), gtok);
                     else eng.slot_toks[sl][(size_t)(p + 1)] = gtok;
@@ -3462,6 +3882,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 }
             }
 
+            eng.dspark_kv_owner_slot = -1;
             double t0 = now_ms();
             Ds41CoordCmd bcmd = { DS41_CMD_BATCH_STEP, B, 0, (int32_t)pack.size(), 0, 0, 0, 0, 0, 0 };
             std::vector<std::string> no_stops;
@@ -3469,7 +3890,7 @@ static void *ds41_batch_worker_main(void *varg) {
             PtStatus st = ok ? gather_dep_engram(eng, eng.coord_seq, B, pos_vec, ng_b4, step_eng.data()) : PT_DEVICE;
             int32_t out_greedy[PS_BATCH_MAX_SLOTS] = {0};
             std::vector<uint16_t> dep_taps;
-            if (eng.dspark_active && eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1) {
+            if (eng.dspark_active && eng.gcfg.dpa_ways == 1) {
                 dep_taps.resize((size_t)B * tap_u16, 0);
             }
             if (st == PT_OK) {
@@ -3557,17 +3978,17 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
     bcfg.max_slots = eng.real_weights ? (int)eng.gcfg.batch : std::min(eng.cfg.max_slots, PS_BATCH_MAX_SLOTS);
     const bool slotted_pf = (eng.real_weights && eng.exec_prefill != nullptr &&
                              eng.exec_slotted_decode != nullptr &&
-                             eng.gcfg.dpa_ways == 1 && eng.cfg.num_nodes == 1);
-    bcfg.prefill_chunk = slotted_pf ? std::max(1, eng.cfg.prefill_chunk) : 1;
+                             eng.gcfg.dpa_ways == 1);
+    bcfg.prefill_chunk = slotted_pf ? std::max(1, eng.cfg.prefill_chunk * 8) : 1;
     bcfg.max_step_tokens = std::max(bcfg.max_slots, bcfg.prefill_chunk + bcfg.max_slots);
     bcfg.kv_budget_tokens = bcfg.max_slots * (int)eng.gcfg.max_seq;
     bcfg.enable_ngram = true;
     bcfg.enable_dspark = eng.cfg.enable_dspark;
     bcfg.max_k_ngram = 4;
     bcfg.max_k_dspark = 5;
-    bcfg.draft_ms_dspark = 2.5;
-    bcfg.init_base_ms = 24.0;
-    bcfg.init_gamma_ms = 0.8;
+    bcfg.draft_ms_dspark = 3.0;
+    bcfg.init_base_ms = 30.0;
+    bcfg.init_gamma_ms = 0.6;
     if (ps_batch_create(&bcfg, &eng.batch_sched) != 0) return false;
     if (pthread_create(&eng.batch_worker_thr, nullptr, ds41_batch_worker_main, &eng) != 0) {
         ps_batch_destroy(eng.batch_sched);
@@ -3580,6 +4001,7 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
 
 static int run_worker_loop(Ds41TpuEngine &eng) {
     const size_t pair_u16 = 2u * 24u * 256u;
+    const size_t tap_u16 = 3u * (size_t)eng.gcfg.hidden;
     std::vector<uint16_t> dep_eng;
     while (true) {
         Ds41CoordCmd cmd;
@@ -3588,6 +4010,42 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
         std::vector<std::string> stops;
         if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) return 1;
         if (cmd.cmd_type == DS41_CMD_EXIT) return 0;
+        if (cmd.cmd_type == DS41_CMD_DSPARK_STEP) {
+            int32_t v_greedy[6] = { 0 };
+            PtStatus st = ds41_exec_dspark_round(
+                eng, cmd.cached_prefix, cmd.max_new, cmd.allow_dspark,
+                cmd.is_thinking != 0, cmd.stop_on_eos != 0,
+                prompt_ids.data(), (int)prompt_ids.size(),
+                v_greedy, nullptr, nullptr, nullptr, nullptr);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] worker %d DSpark step failed (%d): %s\n",
+                        eng.cfg.node_id, (int)st, pt_log());
+                return 1;
+            }
+            continue;
+        }
+        if (cmd.cmd_type == DS41_CMD_SLOTTED_PREFILL) {
+            PtStatus st = ds41_exec_slotted_prefill_span(
+                eng, cmd.cached_prefix, cmd.max_new, cmd.allow_dspark,
+                cmd.stop_on_eos != 0, prompt_ids, nullptr, nullptr);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] worker %d slotted prefill failed (%d): %s\n",
+                        eng.cfg.node_id, (int)st, pt_log());
+                return 1;
+            }
+            continue;
+        }
+        if (cmd.cmd_type == DS41_CMD_SLOTTED_STEP) {
+            PtStatus st = ds41_exec_slotted_one_step(
+                eng, cmd.cached_prefix, cmd.max_new, cmd.stop_on_eos != 0,
+                cmd.allow_dspark != 0, prompt_ids, nullptr, nullptr);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] worker %d slotted step failed (%d): %s\n",
+                        eng.cfg.node_id, (int)st, pt_log());
+                return 1;
+            }
+            continue;
+        }
         if (cmd.cmd_type == DS41_CMD_BATCH_STEP) {
             int B = cmd.max_new;
             if (B < 1 || B > PS_BATCH_MAX_SLOTS || prompt_ids.size() < (size_t)B * 6u) return 1;
@@ -3595,12 +4053,28 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
             const int32_t *pos_vec = tok_ids + B;
             const int32_t *ng_b4   = pos_vec + B;
             dep_eng.assign((size_t)B * pair_u16, 0);
+            std::vector<uint16_t> dep_taps;
+            if (eng.dspark_active && eng.gcfg.dpa_ways == 1) {
+                dep_taps.resize((size_t)B * tap_u16, 0);
+            }
             PtStatus st = gather_dep_engram(eng, eng.coord_seq, B, pos_vec, ng_b4, dep_eng.data());
-            if (st == PT_OK) st = run_dep_backbone_call(eng, B, tok_ids, pos_vec, dep_eng.data(), nullptr);
+            if (st == PT_OK) {
+                st = run_dep_backbone_call(eng, B, tok_ids, pos_vec, dep_eng.data(), nullptr,
+                                           dep_taps.empty() ? nullptr : dep_taps.data());
+            }
             if (st != PT_OK) {
                 fprintf(stderr, "[psionic-deepseek-tpu] worker %d DEP batch step failed (%d): %s\n",
                         eng.cfg.node_id, (int)st, pt_log());
                 return 1;
+            }
+            if (!dep_taps.empty()) {
+                for (int b = 0; b < B; b++) {
+                    if (pos_vec[b] >= 0) {
+                        eng.slot_last_taps[b].assign(
+                            dep_taps.begin() + (ptrdiff_t)((size_t)b * tap_u16),
+                            dep_taps.begin() + (ptrdiff_t)((size_t)(b + 1) * tap_u16));
+                    }
+                }
             }
             continue;
         }
@@ -4219,15 +4693,19 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
         if (hreq.method == "GET" && hreq.path == "/v1/models") {
             long ts = (long)time(nullptr);
-            char j[1536];
+            char j[2048];
             snprintf(j, sizeof(j),
                      "{\"object\":\"list\",\"data\":["
+                     "{\"id\":\"openagents/psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                     "{\"id\":\"psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
                      "{\"id\":\"psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
                      "{\"id\":\"openagents/psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
                      "{\"id\":\"deepseek-v4.1-flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
                      "{\"id\":\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
                      "{\"id\":\"deepseek-v4.1-flash-1017\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld}"
                      "]}",
+                     ts, (long long)eng.gcfg.max_seq,
+                     ts, (long long)eng.gcfg.max_seq,
                      ts, (long long)eng.gcfg.max_seq,
                      ts, (long long)eng.gcfg.max_seq,
                      ts, (long long)eng.gcfg.max_seq,
@@ -4415,9 +4893,10 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 }
 
                 std::string formatted_prompt, enc_err;
+                std::vector<std::pair<size_t, size_t> > sp_spans;
                 if (!ds_v41_encode_messages(msgs_vec, tm, formatted_prompt, nullptr,
                                             true, true, eff_v,
-                                            tools_v, nullptr, &enc_err)) {
+                                            tools_v, nullptr, &enc_err, &sp_spans)) {
                     eng.prom.inc_req(1);
                     ds_http_send_json(cfd, 400, "Bad Request",
                                       "{\"error\":{\"message\":" + ds_quote_json_str(enc_err) + "}}");
@@ -4426,7 +4905,10 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 }
 
                 std::vector<int> raw_ids;
-                eng.tok.encode(formatted_prompt, raw_ids, false);
+                if (!eng.tok.encode_with_spans(formatted_prompt, sp_spans, raw_ids, false)) {
+                    raw_ids.clear();
+                    eng.tok.encode(formatted_prompt, raw_ids, false);
+                }
                 if (raw_ids.empty() || (int)raw_ids.size() + 4 >= (int)eng.gcfg.max_seq) {
                     eng.prom.inc_req(1);
                     ds_http_send_json(cfd, 400, "Bad Request",
@@ -4465,7 +4947,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     if (eng.cfg.think_budget > 0) eff_think_budget = eng.cfg.think_budget;
                     else if (max_toks >= 64) eff_think_budget = (max_toks * 85) / 100;
                 }
-                bool req_allow_dspark = eng.dspark_active && (temperature <= 0.0);
+                bool req_allow_dspark = eng.dspark_active && (eng.gcfg.fast_argmax_only || temperature <= 0.0);
 
                 std::vector<std::string> stops;
                 if (const DsJsonVal *stv = root.get("stop")) {
