@@ -277,6 +277,110 @@ static int q4_rc06_parse_safetensors_header(Q4Rc06Index *idx, const uint8_t *bas
     return 0;
 }
 
+#ifndef _WIN32
+typedef struct {
+    char    fname[256];
+    char    psig_name[280];
+    uint8_t sroot[32];
+    void   *map;
+    size_t  map_size;
+    int     rc;
+    char    err_msg[1536];
+} Q4Rc06ShardWorkItem;
+
+typedef struct {
+    const char          *bundle_dir;
+    int                  verify_sig;
+    const uint8_t       *ed_pk;
+    const uint8_t       *pq_pk;
+    int                  n_shards;
+    int                  next_idx;
+    Q4Rc06ShardWorkItem *items;
+} Q4Rc06ShardVerifyPool;
+
+static void *q4_rc06_verify_shard_worker(void *arg) {
+    Q4Rc06ShardVerifyPool *pool = (Q4Rc06ShardVerifyPool *)arg;
+    coax_t_TmTensor   *parsed_t = pool->verify_sig ? (coax_t_TmTensor   *)calloc(4096u, sizeof(coax_t_TmTensor)) : NULL;
+    coax_t_MlDsaWork  *ml_ws    = pool->verify_sig ? (coax_t_MlDsaWork  *)calloc(1u, sizeof(coax_t_MlDsaWork))   : NULL;
+    coax_t_SlhDsaWork *slh_ws   = pool->verify_sig ? (coax_t_SlhDsaWork *)calloc(1u, sizeof(coax_t_SlhDsaWork))  : NULL;
+    uint8_t *pq_pk_local        = pool->verify_sig ? (uint8_t *)malloc(1952u) : NULL;
+    if (pool->verify_sig && pq_pk_local) memcpy(pq_pk_local, pool->pq_pk, 1952u);
+
+    for (;;) {
+        int i = __atomic_fetch_add(&pool->next_idx, 1, __ATOMIC_RELAXED);
+        if (i >= pool->n_shards) break;
+        Q4Rc06ShardWorkItem *it = &pool->items[i];
+        if (pool->verify_sig && (!parsed_t || !ml_ws || !slh_ws || !pq_pk_local)) {
+            snprintf(it->err_msg, sizeof(it->err_msg), "out of host memory allocating .psig verification workspace");
+            it->rc = -1;
+            continue;
+        }
+        if (pool->verify_sig) {
+            char pspath[1400];
+            snprintf(pspath, sizeof(pspath), "%s/%s", pool->bundle_dir, it->psig_name);
+            char *ps_buf = NULL;
+            size_t ps_len = 0;
+            if (q4_rc06_read_small_file(pspath, &ps_buf, &ps_len) != 0) {
+                snprintf(it->err_msg, sizeof(it->err_msg), "missing detached .psig sidecar %s", pspath);
+                it->rc = -1;
+                continue;
+            }
+            uint8_t ed_cp[32];
+            memcpy(ed_cp, pool->ed_pk, 32u);
+            coax_t_TmParsedManifest pm = tm_verify_manifest_ed25519(
+                (coax_v_u8){ (uint8_t *)ps_buf, (int64_t)ps_len },
+                (coax_v_u8){ ed_cp, 32 },
+                (coax_v_t_TmTensor){ parsed_t, 4096 });
+            coax_t_TmStatus pqs = ((uint8_t)pm.status == 0)
+                ? tm_verify_manifest_pq((coax_v_u8){ (uint8_t *)ps_buf, (int64_t)ps_len }, pm, 2u,
+                                        (coax_v_u8){ pq_pk_local, 1952 },
+                                        (coax_v_t_MlDsaWork){ ml_ws, 1 },
+                                        (coax_v_t_SlhDsaWork){ slh_ws, 1 })
+                : pm.status;
+            int root_match = ((uint8_t)pqs == 0 && memcmp(pm.manifest_root.e, it->sroot, 32u) == 0) ? 1 : 0;
+            free(ps_buf);
+            if (!root_match) {
+                snprintf(it->err_msg, sizeof(it->err_msg),
+                         "Ed25519/ML-DSA-65 .psig verification or manifest_root mismatch in %s (status=%u)",
+                         pspath, (unsigned)pqs);
+                it->rc = -1;
+                continue;
+            }
+        }
+        char fpath[1400];
+        snprintf(fpath, sizeof(fpath), "%s/%s", pool->bundle_dir, it->fname);
+        int fd = open(fpath, O_RDONLY);
+        if (fd < 0) {
+            snprintf(it->err_msg, sizeof(it->err_msg), "failed to open shard %s", fpath);
+            it->rc = -1;
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 4096) {
+            close(fd);
+            snprintf(it->err_msg, sizeof(it->err_msg), "invalid shard size on %s", fpath);
+            it->rc = -1;
+            continue;
+        }
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) {
+            snprintf(it->err_msg, sizeof(it->err_msg), "mmap failed on shard %s", fpath);
+            it->rc = -1;
+            continue;
+        }
+        it->map      = map;
+        it->map_size = (size_t)st.st_size;
+        it->rc       = 0;
+    }
+    free(pq_pk_local);
+    free(parsed_t);
+    free(ml_ws);
+    free(slh_ws);
+    return NULL;
+}
+#endif
+
 static int q4_rc06_verify_and_mmap(Qwen4Session *s, const char *bundle_dir, Q4Rc06Index *out_idx,
                                    char *err, size_t err_bytes) {
 #ifdef _WIN32
@@ -380,14 +484,63 @@ static int q4_rc06_verify_and_mmap(Qwen4Session *s, const char *bundle_dir, Q4Rc
     if (!sp) { free(pq_pk_saved); free(mjson); return -1; }
     sp++;
 
-    coax_t_TmTensor   *parsed_t = verify_sig ? (coax_t_TmTensor   *)calloc(4096u, sizeof(coax_t_TmTensor)) : NULL;
-    coax_t_MlDsaWork  *ml_ws    = verify_sig ? (coax_t_MlDsaWork  *)calloc(1u, sizeof(coax_t_MlDsaWork))   : NULL;
-    coax_t_SlhDsaWork *slh_ws   = verify_sig ? (coax_t_SlhDsaWork *)calloc(1u, sizeof(coax_t_SlhDsaWork))  : NULL;
-    if (verify_sig && (!parsed_t || !ml_ws || !slh_ws)) {
-        free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-        q4_set_err(err, err_bytes, "out of host memory allocating .psig verification workspace");
+    Q4Rc06ShardWorkItem *sh_items = (Q4Rc06ShardWorkItem *)calloc((size_t)shard_count, sizeof(Q4Rc06ShardWorkItem));
+    if (!sh_items) {
+        free(pq_pk_saved); free(mjson);
+        q4_set_err(err, err_bytes, "out of host memory for RC-06 shard work items");
         return -1;
     }
+
+    for (int i = 0; i < (int)shard_count; i++) {
+        const char *ob = strchr(sp, '{');
+        const char *oe = ob ? strchr(ob, '}') : NULL;
+        if (!ob || !oe || (size_t)(oe - ob + 1) >= 1024u) {
+            free(sh_items); free(pq_pk_saved); free(mjson);
+            q4_set_err(err, err_bytes, "malformed shard entry %d in bundle-manifest.json", i);
+            return -1;
+        }
+        char entry_buf[1024];
+        size_t elen = (size_t)(oe - ob + 1);
+        memcpy(entry_buf, ob, elen);
+        entry_buf[elen] = '\0';
+        sp = oe + 1;
+
+        char mroot_hex[128] = {0};
+        if (q4_rc06_json_find_str(entry_buf, "file", sh_items[i].fname, sizeof(sh_items[i].fname)) != 0 ||
+            q4_rc06_json_find_str(entry_buf, "manifest_root", mroot_hex, sizeof(mroot_hex)) != 0 ||
+            q4_rc06_json_find_str(entry_buf, "psig", sh_items[i].psig_name, sizeof(sh_items[i].psig_name)) != 0 ||
+            q4_rc06_hex_decode(mroot_hex, 64u, sh_items[i].sroot, 32u) != 0) {
+            free(sh_items); free(pq_pk_saved); free(mjson);
+            q4_set_err(err, err_bytes, "invalid shard metadata at index %d", i);
+            return -1;
+        }
+    }
+    free(mjson);
+
+    Q4Rc06ShardVerifyPool vpool;
+    memset(&vpool, 0, sizeof(vpool));
+    vpool.bundle_dir = bundle_dir;
+    vpool.verify_sig = verify_sig;
+    vpool.ed_pk      = ed_pk_saved;
+    vpool.pq_pk      = pq_pk_saved;
+    vpool.n_shards   = (int)shard_count;
+    vpool.next_idx   = 0;
+    vpool.items      = sh_items;
+
+    int n_vthr = ((int)shard_count < 16) ? (int)shard_count : 16;
+    pthread_t vthrs[16];
+    int spawned = 0;
+    for (int t = 0; t < n_vthr; t++) {
+        if (pthread_create(&vthrs[spawned], NULL, q4_rc06_verify_shard_worker, &vpool) == 0) {
+            spawned++;
+        }
+    }
+    if (spawned == 0) {
+        q4_rc06_verify_shard_worker(&vpool);
+    } else {
+        for (int t = 0; t < spawned; t++) pthread_join(vthrs[t], NULL);
+    }
+    free(pq_pk_saved);
 
     uint8_t sha_st[112];
     memset(sha_st, 0, sizeof(sha_st));
@@ -399,94 +552,26 @@ static int q4_rc06_verify_and_mmap(Qwen4Session *s, const char *bundle_dir, Q4Rc
     (void)tm_sha256_update(sv, (coax_v_u8){ dom_cp, (int64_t)sizeof(k_dom) });
 
     for (int i = 0; i < (int)shard_count; i++) {
-        const char *ob = strchr(sp, '{');
-        const char *oe = ob ? strchr(ob, '}') : NULL;
-        if (!ob || !oe || (size_t)(oe - ob + 1) >= 1024u) {
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-            q4_set_err(err, err_bytes, "malformed shard entry %d in bundle-manifest.json", i);
-            return -1;
-        }
-        char entry_buf[1024];
-        size_t elen = (size_t)(oe - ob + 1);
-        memcpy(entry_buf, ob, elen);
-        entry_buf[elen] = '\0';
-        sp = oe + 1;
-
-        char fname[256] = {0}, mroot_hex[128] = {0}, psig_name[280] = {0};
-        uint8_t sroot[32];
-        if (q4_rc06_json_find_str(entry_buf, "file", fname, sizeof(fname)) != 0 ||
-            q4_rc06_json_find_str(entry_buf, "manifest_root", mroot_hex, sizeof(mroot_hex)) != 0 ||
-            q4_rc06_json_find_str(entry_buf, "psig", psig_name, sizeof(psig_name)) != 0 ||
-            q4_rc06_hex_decode(mroot_hex, 64u, sroot, 32u) != 0) {
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-            q4_set_err(err, err_bytes, "invalid shard metadata at index %d", i);
-            return -1;
-        }
-        if (verify_sig) {
-            char pspath[1400];
-            snprintf(pspath, sizeof(pspath), "%s/%s", bundle_dir, psig_name);
-            char *ps_buf = NULL;
-            size_t ps_len = 0;
-            if (q4_rc06_read_small_file(pspath, &ps_buf, &ps_len) != 0) {
-                free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-                q4_set_err(err, err_bytes, "missing detached .psig sidecar %s", pspath);
-                return -1;
+        if (sh_items[i].rc != 0 || !sh_items[i].map) {
+            for (int j = i; j < (int)shard_count; j++) {
+                if (sh_items[j].map && sh_items[j].map_size > 0) munmap(sh_items[j].map, sh_items[j].map_size);
             }
-            uint8_t ed_cp[32];
-            memcpy(ed_cp, ed_pk_saved, 32u);
-            coax_t_TmParsedManifest pm = tm_verify_manifest_ed25519(
-                (coax_v_u8){ (uint8_t *)ps_buf, (int64_t)ps_len },
-                (coax_v_u8){ ed_cp, 32 },
-                (coax_v_t_TmTensor){ parsed_t, 4096 });
-            coax_t_TmStatus pqs = ((uint8_t)pm.status == 0)
-                ? tm_verify_manifest_pq((coax_v_u8){ (uint8_t *)ps_buf, (int64_t)ps_len }, pm, 2u,
-                                        (coax_v_u8){ pq_pk_saved, 1952 },
-                                        (coax_v_t_MlDsaWork){ ml_ws, 1 },
-                                        (coax_v_t_SlhDsaWork){ slh_ws, 1 })
-                : pm.status;
-            int root_match = ((uint8_t)pqs == 0 && memcmp(pm.manifest_root.e, sroot, 32u) == 0) ? 1 : 0;
-            free(ps_buf);
-            if (!root_match) {
-                free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-                q4_set_err(err, err_bytes, "Ed25519/ML-DSA-65 .psig verification or manifest_root mismatch in %s (status=%u)",
-                           pspath, (unsigned)pqs);
-                return -1;
-            }
-        }
-        (void)tm_sha256_update(sv, (coax_v_u8){ sroot, 32 });
-
-        char fpath[1400];
-        snprintf(fpath, sizeof(fpath), "%s/%s", bundle_dir, fname);
-        int fd = open(fpath, O_RDONLY);
-        if (fd < 0) {
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-            q4_set_err(err, err_bytes, "failed to open shard %s", fpath);
+            q4_set_err(err, err_bytes, "%s", sh_items[i].err_msg[0] ? sh_items[i].err_msg : "shard verification failed");
+            free(sh_items);
             return -1;
         }
-        struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size < 4096) {
-            close(fd);
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-            q4_set_err(err, err_bytes, "invalid shard size on %s", fpath);
-            return -1;
-        }
-        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (map == MAP_FAILED) {
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
-            q4_set_err(err, err_bytes, "mmap failed on shard %s", fpath);
-            return -1;
-        }
-        s->bundle_mmaps[s->n_bundle_mmaps]      = map;
-        s->bundle_mmap_sizes[s->n_bundle_mmaps] = (size_t)st.st_size;
+        s->bundle_mmaps[s->n_bundle_mmaps]      = sh_items[i].map;
+        s->bundle_mmap_sizes[s->n_bundle_mmaps] = sh_items[i].map_size;
         s->n_bundle_mmaps++;
-
-        if (q4_rc06_parse_safetensors_header(out_idx, (const uint8_t *)map, (size_t)st.st_size, err, err_bytes) != 0) {
-            free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
+        (void)tm_sha256_update(sv, (coax_v_u8){ sh_items[i].sroot, 32 });
+    }
+    for (int i = 0; i < (int)shard_count; i++) {
+        if (q4_rc06_parse_safetensors_header(out_idx, (const uint8_t *)sh_items[i].map, sh_items[i].map_size, err, err_bytes) != 0) {
+            free(sh_items);
             return -1;
         }
     }
-    free(parsed_t); free(ml_ws); free(slh_ws); free(pq_pk_saved); free(mjson);
+    free(sh_items);
 
     uint8_t calc_root[32];
     (void)tm_sha256_final(sv, (coax_v_u8){ calc_root, 32 });
@@ -574,6 +659,16 @@ static int q4_rc06_populate_hparams_and_ple(Qwen4Session *s, const char *bundle_
     s->gguf.tok_embd.dims[1] = 248320;
     s->gguf.tok_embd.nbytes  = te_emb->nbytes;
     s->gguf.tok_embd.data    = te_emb->data;
+    const Q4Rc06TensorSlot *te_lm = q4_rc06_find(idx, "lm_head.weight");
+    if (te_lm && te_lm->dtype == Q4_ST_DT_BF16 && te_lm->dims[0] == 248320 && te_lm->dims[1] == 2048) {
+        s->gguf.output.present = 1;
+        s->gguf.output.type    = QWEN4_GGML_BF16;
+        s->gguf.output.ndims   = 2;
+        s->gguf.output.dims[0] = 2048;
+        s->gguf.output.dims[1] = 248320;
+        s->gguf.output.nbytes  = te_lm->nbytes;
+        s->gguf.output.data    = te_lm->data;
+    }
 
     /* Bind 128-shard zero-copy host-mmap PLE table (40.96 GB BF16, 0 B GPU VRAM!) */
     snprintf(nm, sizeof(nm), "%slayers.1.ple.ple_embedding.layer_multipliers", pfx);
@@ -629,26 +724,34 @@ static int q4_rc06_populate_hparams_and_ple(Qwen4Session *s, const char *bundle_
     return 0;
 }
 
-static int q4_ple_gather_bundle_f32(const Qwen4Session *s, const int32_t *row_idxs, size_t n_rows,
-                                    float *dst, char *err, size_t err_bytes) {
+typedef struct {
+    const Qwen4Session *s;
+    const int32_t      *row_idxs;
+    size_t              i0;
+    size_t              i1;
+    float              *dst;
+    int                 bad;
+    int64_t             bad_row;
+} Q4Rc06PleGatherTask;
+
+static void *q4_ple_gather_bundle_worker(void *arg) {
+    Q4Rc06PleGatherTask *tk = (Q4Rc06PleGatherTask *)arg;
+    const Qwen4Session *s = tk->s;
     const int64_t rps = s->bundle_ple_rows_per_shard;
     const int64_t tot = 128LL * rps;
-    if (rps <= 0) {
-        q4_set_err(err, err_bytes, "bundle PLE shards not initialized");
-        return -1;
-    }
-    for (size_t i = 0; i < n_rows; i++) {
-        int64_t r = (int64_t)row_idxs[i];
+    for (size_t i = tk->i0; i < tk->i1; i++) {
+        int64_t r = (int64_t)tk->row_idxs[i];
         if (r < 0 || r >= tot) {
-            q4_set_err(err, err_bytes, "PLE row %lld out of range [0, %lld)", (long long)r, (long long)tot);
-            return -1;
+            tk->bad     = 1;
+            tk->bad_row = r;
+            return NULL;
         }
         int sh = (int)(r / rps);
         int64_t sr = r % rps;
         const uint16_t *src = s->bundle_ple_shards[sh] + (size_t)sr * 128u;
 #if defined(__GNUC__) || defined(__clang__)
-        if (i + 4u < n_rows) {
-            int64_t nr = (int64_t)row_idxs[i + 4u];
+        if (i + 8u < tk->i1) {
+            int64_t nr = (int64_t)tk->row_idxs[i + 8u];
             if (nr >= 0 && nr < tot) {
                 const uint16_t *nsrc = s->bundle_ple_shards[nr / rps] + (size_t)(nr % rps) * 128u;
                 __builtin_prefetch(nsrc, 0, 1);
@@ -656,7 +759,7 @@ static int q4_ple_gather_bundle_f32(const Qwen4Session *s, const int32_t *row_id
             }
         }
 #endif
-        float *out = dst + i * 128u;
+        float *out = tk->dst + i * 128u;
         for (int d = 0; d < 128; d++) {
             uint32_t bits = ((uint32_t)src[d]) << 16;
             float fv = 0.0f;
@@ -664,22 +767,67 @@ static int q4_ple_gather_bundle_f32(const Qwen4Session *s, const int32_t *row_id
             out[d] = fv;
         }
     }
-    return 0;
+    return NULL;
 }
 
-static int q4_rc06_dma_upload(Qwen4Session *s, PcBuffer dst_dev, uint64_t dst_boff,
-                              const void *src_mmap, size_t nbytes,
-                              void *pinned_stage, size_t stage_cap) {
-    const uint8_t *src = (const uint8_t *)src_mmap;
-    size_t off = 0;
-    while (off < nbytes) {
-        size_t take = (nbytes - off > stage_cap) ? stage_cap : (nbytes - off);
-        memcpy(pinned_stage, src + off, take);
-        if (pc_upload(dst_dev + dst_boff + off, pinned_stage, take, s->stream) != PC_OK ||
-            pc_sync_stream(s->stream) != PC_OK) {
-            return -1;
+static int q4_ple_gather_bundle_f32(const Qwen4Session *s, const int32_t *row_idxs, size_t n_rows,
+                                    int parallel, float *dst, char *err, size_t err_bytes) {
+    const int64_t rps = s->bundle_ple_rows_per_shard;
+    const int64_t tot = 128LL * rps;
+    if (rps <= 0) {
+        q4_set_err(err, err_bytes, "bundle PLE shards not initialized");
+        return -1;
+    }
+#ifndef _WIN32
+    if (parallel && n_rows >= 512u) {
+        int n_thr = 8;
+        if ((size_t)n_thr > (n_rows / 128u)) n_thr = (int)(n_rows / 128u);
+        if (n_thr > 1) {
+            Q4Rc06PleGatherTask tasks[8];
+            pthread_t thrs[8];
+            size_t chunk = (n_rows + (size_t)n_thr - 1u) / (size_t)n_thr;
+            int spawned = 0;
+            for (int t = 0; t < n_thr; t++) {
+                size_t i0 = (size_t)t * chunk;
+                size_t i1 = (i0 + chunk < n_rows) ? (i0 + chunk) : n_rows;
+                tasks[t].s        = s;
+                tasks[t].row_idxs = row_idxs;
+                tasks[t].i0       = i0;
+                tasks[t].i1       = i1;
+                tasks[t].dst      = dst;
+                tasks[t].bad      = 0;
+                tasks[t].bad_row  = 0;
+                if (i0 < i1) {
+                    if (t == 0) continue;
+                    if (pthread_create(&thrs[t], NULL, q4_ple_gather_bundle_worker, &tasks[t]) == 0) {
+                        spawned |= (1 << t);
+                    } else {
+                        q4_ple_gather_bundle_worker(&tasks[t]);
+                    }
+                }
+            }
+            q4_ple_gather_bundle_worker(&tasks[0]);
+            for (int t = 1; t < n_thr; t++) {
+                if (spawned & (1 << t)) pthread_join(thrs[t], NULL);
+            }
+            for (int t = 0; t < n_thr; t++) {
+                if (tasks[t].bad) {
+                    q4_set_err(err, err_bytes, "PLE row %lld out of range [0, %lld)",
+                               (long long)tasks[t].bad_row, (long long)tot);
+                    return -1;
+                }
+            }
+            return 0;
         }
-        off += take;
+    }
+#else
+    (void)parallel;
+#endif
+    Q4Rc06PleGatherTask one = { s, row_idxs, 0, n_rows, dst, 0, 0 };
+    q4_ple_gather_bundle_worker(&one);
+    if (one.bad) {
+        q4_set_err(err, err_bytes, "PLE row %lld out of range [0, %lld)", (long long)one.bad_row, (long long)tot);
+        return -1;
     }
     return 0;
 }
@@ -733,14 +881,253 @@ static int q4_rc06_decode_1d_f32(const Q4Rc06Index *idx, const char *name, int64
     return 0;
 }
 
-static int q4_rc06_upload_bf16_2d(Qwen4Session *s, const uint8_t *src_ptr, int64_t rows, int64_t cols,
-                                  void *pinned_stage, size_t stage_cap, uint64_t *io_gpu_b,
-                                  Q4GpuTensor *out_t) {
+typedef struct {
+    PcBuffer slab;
+    size_t   slab_cap;
+    size_t   slab_cur;
+    void    *pinned[2];
+    PcStream st[2];
+    size_t   stage_cap;
+    int      slot;
+} Q4Rc06DmaRing;
+
+static int q4_rc06_slab_alloc(Q4Rc06DmaRing *r, size_t nbytes, PcBuffer *out_dev) {
+    size_t aligned = (nbytes + 255u) & ~(size_t)255u;
+    if (r->slab_cur + aligned > r->slab_cap) return -1;
+    *out_dev = r->slab + r->slab_cur;
+    r->slab_cur += aligned;
+    return 0;
+}
+
+typedef struct {
+    uint8_t       *dst;
+    const uint8_t *src;
+    size_t         len;
+} Q4Rc06MemcpySlice;
+
+static void *q4_rc06_memcpy_worker(void *arg) {
+    Q4Rc06MemcpySlice *sl = (Q4Rc06MemcpySlice *)arg;
+    if (sl->len > 0) memcpy(sl->dst, sl->src, sl->len);
+    return NULL;
+}
+
+static void q4_rc06_fast_memcpy(void *dst_v, const void *src_v, size_t n) {
+    if (n < (16u << 20)) {
+        memcpy(dst_v, src_v, n);
+        return;
+    }
+    uint8_t *dst = (uint8_t *)dst_v;
+    const uint8_t *src = (const uint8_t *)src_v;
+    Q4Rc06MemcpySlice sl[4];
+    pthread_t th[3];
+    size_t part = (n + 3u) & ~(size_t)4095u;
+    part = ((n / 4u) + 4095u) & ~(size_t)4095u;
+    for (int i = 0; i < 4; i++) {
+        size_t o = (size_t)i * part;
+        size_t l = (o >= n) ? 0 : ((i == 3 || o + part > n) ? (n - o) : part);
+        sl[i].dst = dst + o;
+        sl[i].src = src + o;
+        sl[i].len = l;
+    }
+    int spawned[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        if (sl[i + 1].len > 0 && pthread_create(&th[i], NULL, q4_rc06_memcpy_worker, &sl[i + 1]) == 0) {
+            spawned[i] = 1;
+        } else if (sl[i + 1].len > 0) {
+            memcpy(sl[i + 1].dst, sl[i + 1].src, sl[i + 1].len);
+        }
+    }
+    if (sl[0].len > 0) memcpy(sl[0].dst, sl[0].src, sl[0].len);
+    for (int i = 0; i < 3; i++) {
+        if (spawned[i]) pthread_join(th[i], NULL);
+    }
+}
+
+static int q4_rc06_dma_upload(Qwen4Session *s, Q4Rc06DmaRing *r, PcBuffer dst_dev, size_t dst_boff,
+                              const void *src_ptr, size_t nbytes) {
+    (void)s;
+    const uint8_t *src = (const uint8_t *)src_ptr;
+    size_t off = 0;
+    while (off < nbytes) {
+        size_t chunk = (nbytes - off > r->stage_cap) ? r->stage_cap : (nbytes - off);
+        int k = r->slot;
+        r->slot ^= 1;
+        if (pc_sync_stream(r->st[k]) != PC_OK) return -1;
+        q4_rc06_fast_memcpy(r->pinned[k], src + off, chunk);
+        if (pc_upload(dst_dev + dst_boff + off, r->pinned[k], chunk, r->st[k]) != PC_OK) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static inline uint16_t q4_rc06_f32_to_fp16(float x) {
+    uint32_t b = 0;
+    memcpy(&b, &x, sizeof b);
+    uint32_t sign = (b >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((b >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = b & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t sh = (uint32_t)(14 - exp);
+        uint32_t half_m = mant >> sh;
+        uint32_t rem = mant & ((1u << sh) - 1u);
+        uint32_t mid = 1u << (sh - 1u);
+        if (rem > mid || (rem == mid && (half_m & 1u))) half_m++;
+        return (uint16_t)(sign | half_m);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    uint32_t half_m = mant >> 13;
+    uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_m & 1u))) {
+        half_m++;
+        if (half_m >= 0x400u) { half_m = 0; exp++; if (exp >= 31) return (uint16_t)(sign | 0x7c00u); }
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | half_m);
+}
+
+typedef struct {
+    const uint16_t *src;
+    int32_t         rows;
+    int32_t         cols;
+    int32_t         is_hc_up_t;
+    int64_t         blk_off;
+} Q4Rc06Q8sJob;
+
+typedef struct {
+    const Q4Rc06Q8sJob *jobs;
+    int                 n_jobs;
+    volatile int       *next_idx;
+    uint32_t           *qs_out;
+    uint16_t           *ds_out;
+} Q4Rc06Q8sPool;
+
+static void *q4_rc06_q8s_worker(void *arg) {
+    Q4Rc06Q8sPool *p = (Q4Rc06Q8sPool *)arg;
+    const int dim = 2048;
+    for (;;) {
+        int j = __sync_fetch_and_add(p->next_idx, 1);
+        if (j >= p->n_jobs) break;
+        const Q4Rc06Q8sJob *jb = &p->jobs[j];
+        const int bpr = jb->cols >> 5;
+        for (int r = 0; r < jb->rows; r++) {
+            int src_r = jb->is_hc_up_t ? (((r & 3) * dim) + (r >> 2)) : r;
+            const uint16_t *row_u = jb->src + (size_t)src_r * (size_t)jb->cols;
+            for (int cb = 0; cb < bpr; cb++) {
+                const uint16_t *bu = row_u + (size_t)cb * 32u;
+                float vals[32], amax = 0.0f;
+                for (int k = 0; k < 32; k++) {
+                    uint32_t bits = ((uint32_t)bu[k]) << 16;
+                    float v = 0.0f;
+                    memcpy(&v, &bits, sizeof v);
+                    vals[k] = v;
+                    float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+                int64_t ob = jb->blk_off + (int64_t)r * bpr + cb;
+                uint16_t sc_u16 = q4_rc06_f32_to_fp16(amax * (1.0f / 127.0f));
+                p->ds_out[ob] = sc_u16;
+                float sc = q4_host_fp16_to_f32(sc_u16);
+                float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                uint32_t *qo = p->qs_out + ob * 8;
+                for (int sub = 0; sub < 8; sub++) {
+                    uint32_t pk = 0;
+                    for (int e = 0; e < 4; e++) {
+                        float sv = vals[sub * 4 + e] * inv;
+                        int ri = (int)(sv >= 0.0f ? (sv + 0.5f) : (sv - 0.5f));
+                        if (ri > 127) ri = 127; else if (ri < -127) ri = -127;
+                        pk |= ((uint32_t)(ri + 256) & 255u) << (e * 8);
+                    }
+                    qo[sub] = pk;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static inline uint8_t q4_rc06_f32_to_e4m3fn(float x) {
+    uint32_t b = 0; memcpy(&b, &x, sizeof b);
+    uint32_t sign = (b >> 24) & 0x80u, ab = b & 0x7fffffffu;
+    if (ab > 0x7f800000u) return 0x7fu;
+    if (ab >= 0x43e00000u) return (uint8_t)(sign | 0x7eu);
+    int32_t exp = (int32_t)((ab >> 23) & 0xffu) - 120;
+    uint32_t mant = ab & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -3) return (uint8_t)sign;
+        mant |= 0x800000u;
+        uint32_t sh = (uint32_t)(21 - exp), q = mant >> sh, rem = mant & ((1u << sh) - 1u), mid = 1u << (sh - 1u);
+        if (rem > mid || (rem == mid && (q & 1u))) q++;
+        return (uint8_t)(sign | q);
+    }
+    uint32_t q = mant >> 20, rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (q & 1u))) { if (++q >= 8u) { q = 0u; exp++; } }
+    uint32_t code = ((uint32_t)exp << 3) | q;
+    return (uint8_t)(sign | (code >= 0x7eu ? 0x7eu : code));
+}
+
+typedef struct {
+    const uint16_t *src; uint8_t *dst_w; void *dst_s; int n_rt; int is_mxfp8; volatile int *next_rt;
+} Q4Rc06LmQuantPool;
+
+static void *q4_rc06_lm_quant_worker(void *arg) {
+    Q4Rc06LmQuantPool *p = (Q4Rc06LmQuantPool *)arg;
+    for (;;) {
+        int rt = __sync_fetch_and_add(p->next_rt, 1);
+        if (rt >= p->n_rt) break;
+        for (int rl = 0; rl < 64; rl++) {
+            int64_t r = (int64_t)rt * 64 + rl;
+            const uint16_t *row_u = p->src + (size_t)r * 2048u;
+            float vals[2048];
+            for (int c = 0; c < 2048; c++) { uint32_t fb = ((uint32_t)row_u[c]) << 16; memcpy(&vals[c], &fb, 4); }
+            if (p->is_mxfp8) {
+                uint8_t *so = (uint8_t *)p->dst_s + (size_t)r * 64u;
+                for (int cb = 0; cb < 64; cb++) {
+                    float am = 0.0f;
+                    for (int k = 0; k < 32; k++) { float a = fabsf(vals[cb * 32 + k]); if (a > am) am = a; }
+                    uint32_t sb = 0u; float inv = 0.0f;
+                    if (am > 0.0f) {
+                        float rt_f = am * (1.0f / 448.0f); uint32_t rb = 0; memcpy(&rb, &rt_f, 4);
+                        uint32_t e = (rb >> 23) & 255u;
+                        sb = (e == 0u) ? 0u : (((rb & 0x7fffffu) != 0u) ? (e + 1u) : e);
+                        if (sb > 246u) sb = 246u;
+                        uint32_t sc_b = (sb == 0u) ? 0x00400000u : (sb << 23);
+                        float sc = 0.0f; memcpy(&sc, &sc_b, 4); inv = 1.0f / sc;
+                    }
+                    so[cb] = (uint8_t)sb;
+                    for (int u = 0; u < 2; u++) {
+                        int u4c = cb * 2 + u, sw_c4 = (u4c & 3) ^ ((rl >> 1) & 3);
+                        uint8_t *wo = p->dst_w + (((size_t)(rt * 32 + (u4c >> 2)) << 8) | (size_t)(rl << 2) | (size_t)sw_c4) * 16u;
+                        for (int e = 0; e < 16; e++) wo[e] = q4_rc06_f32_to_e4m3fn(vals[u4c * 16 + e] * inv);
+                    }
+                }
+            } else {
+                float *so = (float *)p->dst_s + (size_t)r * 16u;
+                for (int kb = 0; kb < 16; kb++) {
+                    float am = 0.0f;
+                    for (int k = 0; k < 128; k++) { float a = fabsf(vals[kb * 128 + k]); if (a > am) am = a; }
+                    float sc = am * (1.0f / 448.0f), inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    so[kb] = sc;
+                    for (int u = 0; u < 8; u++) {
+                        int u4c = kb * 8 + u, sw_c4 = (u4c & 3) ^ ((rl >> 1) & 3);
+                        uint8_t *wo = p->dst_w + (((size_t)(rt * 32 + (u4c >> 2)) << 8) | (size_t)(rl << 2) | (size_t)sw_c4) * 16u;
+                        for (int e = 0; e < 16; e++) wo[e] = q4_rc06_f32_to_e4m3fn(vals[u4c * 16 + e] * inv);
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static int q4_rc06_upload_bf16_2d(Qwen4Session *s, Q4Rc06DmaRing *ring, const uint8_t *src_ptr,
+                                  int64_t rows, int64_t cols, uint64_t *io_gpu_b, Q4GpuTensor *out_t) {
     memset(out_t, 0, sizeof(*out_t));
     size_t nb = (size_t)rows * (size_t)cols * sizeof(uint16_t);
-    if (pc_alloc(nb, &out_t->dev) != PC_OK) return -1;
-    if (q4_rc06_dma_upload(s, out_t->dev, 0, src_ptr, nb, pinned_stage, stage_cap) != 0) return -1;
+    if (q4_rc06_slab_alloc(ring, nb, &out_t->dev) != 0) return -1;
+    if (q4_rc06_dma_upload(s, ring, out_t->dev, 0, src_ptr, nb) != 0) return -1;
     out_t->present   = 1;
+    out_t->aliased   = 1;
     out_t->qtype     = QWEN4_GGML_BF16;
     out_t->rows      = rows;
     out_t->cols      = cols;
@@ -753,10 +1140,48 @@ static int q4_rc06_upload_bf16_2d(Qwen4Session *s, const uint8_t *src_ptr, int64
     return 0;
 }
 
-static int q4_rc06_upload_quant_linear(Qwen4Session *s, const Q4Rc06Index *idx, const char *name,
-                                       int64_t rows, int64_t cols, int64_t depth,
-                                       const Q4CudaLayer *fold_sh_opt, int is_down_moe,
-                                       void *pinned_stage, size_t stage_cap, uint64_t *io_gpu_b,
+static int q4_rc06_upload_lm_head_swz64(Qwen4Session *s, Q4Rc06DmaRing *ring, const Q4Rc06Index *idx,
+                                        const uint8_t *src_ptr, uint64_t *io_gpu_b, Q4GpuTensor *out_t) {
+    const char *nv_env  = getenv("QWEN4_SM120_NVFP4");
+    const char *fp8_env = getenv("QWEN4_SM90_FP8");
+    int can_mx  = (s->dev_info.major == 12 && !(nv_env && atoi(nv_env) == 0) &&
+                   s->kernels[Q4K_SM120_MXFP8_GEMM_32] && s->kernels[Q4K_SM120_MXFP8_GEMV_SMALL]) ? 1 : 0;
+    int can_fp8 = (s->dev_info.major == 9 && s->dev_info.minor == 0 && !(fp8_env && atoi(fp8_env) == 0) &&
+                   s->kernels[Q4K_SM90_FP8_GEMM_128] && s->kernels[Q4K_SM90_FP8_GEMV_SMALL]) ? 1 : 0;
+    int want_mx  = (idx->is_blackwell_nvfp4 && can_mx) ? 1 : 0;
+    int want_fp8 = (!want_mx && idx->is_hopper_fp8 && can_fp8) ? 1 : 0;
+    if (!want_mx && !want_fp8) return q4_rc06_upload_bf16_2d(s, ring, src_ptr, 248320, 2048, io_gpu_b, out_t);
+    memset(out_t, 0, sizeof(*out_t));
+    size_t w_b = 248320ULL * 2048ULL, s_b = want_mx ? (248320ULL * 64ULL) : (248320ULL * 16ULL * sizeof(float));
+    uint8_t *h_w = (uint8_t *)malloc(w_b);
+    void    *h_s = malloc(s_b);
+    if (!h_w || !h_s) { free(h_w); free(h_s); return -1; }
+    volatile int next_rt = 0;
+    Q4Rc06LmQuantPool pool = { (const uint16_t *)src_ptr, h_w, h_s, 248320 / 64, want_mx, &next_rt };
+#ifndef _WIN32
+    pthread_t lth[16]; int lsp = 0;
+    for (int t = 1; t < 16; t++) if (pthread_create(&lth[t], NULL, q4_rc06_lm_quant_worker, &pool) == 0) lsp |= (1 << t);
+#endif
+    q4_rc06_lm_quant_worker(&pool);
+#ifndef _WIN32
+    for (int t = 1; t < 16; t++) if (lsp & (1 << t)) pthread_join(lth[t], NULL);
+#endif
+    PcBuffer w_dev = 0, s_dev = 0;
+    int rc = (q4_rc06_slab_alloc(ring, w_b, &w_dev) == 0 && q4_rc06_slab_alloc(ring, s_b, &s_dev) == 0 &&
+              q4_rc06_dma_upload(s, ring, w_dev, 0, h_w, w_b) == 0 && q4_rc06_dma_upload(s, ring, s_dev, 0, h_s, s_b) == 0) ? 0 : -1;
+    free(h_s); free(h_w);
+    if (rc != 0) return -1;
+    out_t->present = 1; out_t->aliased = 1; out_t->rows = 248320; out_t->cols = 2048; out_t->depth = 1;
+    out_t->is_swizzle64b = 1; out_t->host_ptr = src_ptr;
+    if (want_mx) { out_t->is_mxfp8 = 1; out_t->mxfp8_dev = w_dev; out_t->mxfp8_scales = s_dev; }
+    else         { out_t->is_fp8   = 1; out_t->fp8_dev   = w_dev; out_t->fp8_scales   = s_dev; }
+    *io_gpu_b += w_b + s_b;
+    return 0;
+}
+
+static int q4_rc06_upload_quant_linear(Qwen4Session *s, Q4Rc06DmaRing *ring, const Q4Rc06Index *idx,
+                                       const char *name, int64_t rows, int64_t cols, int64_t depth,
+                                       const char *fold_lp_opt, int is_down_moe, uint64_t *io_gpu_b,
                                        Q4GpuTensor *out_t, char *err, size_t err_bytes) {
     memset(out_t, 0, sizeof(*out_t));
     const Q4Rc06TensorSlot *tw = q4_rc06_find(idx, name);
@@ -768,8 +1193,7 @@ static int q4_rc06_upload_quant_linear(Qwen4Session *s, const Q4Rc06Index *idx, 
     snprintf(sname,  sizeof(sname),  "%s_scale_inv", name);
     const Q4Rc06TensorSlot *ts_fp8 = q4_rc06_find(idx, sname);
     if (ts_fp8 && tw->dtype == Q4_ST_DT_F8_E4M3) {
-        /* Hopper FP8 E4M3FN SWIZZLE_64B + F32 block-128 scale_inv */
-        int do_fold = (fold_sh_opt != NULL && depth == 256) ? 1 : 0;
+        int do_fold = (fold_lp_opt != NULL && depth == 256) ? 1 : 0;
         int64_t alloc_depth = do_fold ? 257 : depth;
         int64_t tot_rows    = rows * depth;
         int64_t alloc_rows  = rows * alloc_depth;
@@ -781,33 +1205,39 @@ static int q4_rc06_upload_quant_linear(Qwen4Session *s, const Q4Rc06Index *idx, 
             q4_set_err(err, err_bytes, "FP8 byte mismatch on %s (%llu vs %zu)", name, (unsigned long long)tw->nbytes, w_b);
             return -1;
         }
-        if (pc_alloc(aw_b, &out_t->fp8_dev) != PC_OK || pc_alloc(as_b, &out_t->fp8_scales) != PC_OK) return -1;
-        if (q4_rc06_dma_upload(s, out_t->fp8_dev, 0, tw->data, w_b, pinned_stage, stage_cap) != 0 ||
-            q4_rc06_dma_upload(s, out_t->fp8_scales, 0, ts_fp8->data, s_b, pinned_stage, stage_cap) != 0) return -1;
+        if (q4_rc06_slab_alloc(ring, aw_b, &out_t->fp8_dev) != 0 ||
+            q4_rc06_slab_alloc(ring, as_b, &out_t->fp8_scales) != 0) return -1;
+        if (q4_rc06_dma_upload(s, ring, out_t->fp8_dev, 0, tw->data, w_b) != 0 ||
+            q4_rc06_dma_upload(s, ring, out_t->fp8_scales, 0, ts_fp8->data, s_b) != 0) return -1;
         if (do_fold) {
-            /* Copy already-uploaded SWIZZLE_64B shared_expert into virtual Expert #256 (0 repack!) */
+            /* Stream SWIZZLE_64B shared_expert straight from mmap into Expert #256 (0 GPU kernels!) */
+            char sh0[320], sh0s[340], sh1[320], sh1s[340];
             if (is_down_moe) {
-                int64_t sh_u32 = rows * (cols >> 2);
-                int64_t sh_sc  = rows * (cols >> 7);
-                if (q4_copy_dev_u32_span(s, fold_sh_opt->ffn_down_shexp.fp8_dev, 0, out_t->fp8_dev, w_b, sh_u32) != 0 ||
-                    q4_copy_dev_u32_span(s, fold_sh_opt->ffn_down_shexp.fp8_scales, 0, out_t->fp8_scales, s_b, sh_sc) != 0) return -1;
+                snprintf(sh0,  sizeof(sh0),  "%s.mlp.shared_expert.down_proj.weight", fold_lp_opt);
+                snprintf(sh0s, sizeof(sh0s), "%s_scale_inv", sh0);
+                const Q4Rc06TensorSlot *tdw = q4_rc06_find(idx, sh0), *tds = q4_rc06_find(idx, sh0s);
+                size_t dw_b = (size_t)rows * (size_t)cols, ds_b = (size_t)rows * (size_t)(cols >> 7) * sizeof(float);
+                if (!tdw || !tds || tdw->nbytes != dw_b || tds->nbytes != ds_b ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_dev, w_b, tdw->data, dw_b) != 0 ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_scales, s_b, tds->data, ds_b) != 0) return -1;
             } else {
-                int64_t half_r = rows >> 1;
-                int64_t sh_u32 = half_r * (cols >> 2);
-                int64_t sh_sc  = half_r * (cols >> 7);
-                if (q4_copy_dev_u32_span(s, fold_sh_opt->ffn_gate_shexp.fp8_dev, 0, out_t->fp8_dev, w_b, sh_u32) != 0 ||
-                    q4_copy_dev_u32_span(s, fold_sh_opt->ffn_up_shexp.fp8_dev,   0, out_t->fp8_dev, w_b + (size_t)sh_u32 * 4u, sh_u32) != 0 ||
-                    q4_copy_dev_u32_span(s, fold_sh_opt->ffn_gate_shexp.fp8_scales, 0, out_t->fp8_scales, s_b, sh_sc) != 0 ||
-                    q4_copy_dev_u32_span(s, fold_sh_opt->ffn_up_shexp.fp8_scales,   0, out_t->fp8_scales, s_b + (size_t)sh_sc * 4u, sh_sc) != 0) return -1;
+                int64_t hr = rows >> 1;
+                size_t hw_b = (size_t)hr * (size_t)cols, hs_b = (size_t)hr * (size_t)(cols >> 7) * sizeof(float);
+                snprintf(sh0, sizeof(sh0), "%s.mlp.shared_expert.gate_proj.weight", fold_lp_opt); snprintf(sh0s, sizeof(sh0s), "%s_scale_inv", sh0);
+                snprintf(sh1, sizeof(sh1), "%s.mlp.shared_expert.up_proj.weight",   fold_lp_opt); snprintf(sh1s, sizeof(sh1s), "%s_scale_inv", sh1);
+                const Q4Rc06TensorSlot *tgw = q4_rc06_find(idx, sh0), *tgs = q4_rc06_find(idx, sh0s);
+                const Q4Rc06TensorSlot *tuw = q4_rc06_find(idx, sh1), *tus = q4_rc06_find(idx, sh1s);
+                if (!tgw || !tgs || !tuw || !tus || tgw->nbytes != hw_b || tuw->nbytes != hw_b ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_dev,    w_b,        tgw->data, hw_b) != 0 ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_dev,    w_b + hw_b, tuw->data, hw_b) != 0 ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_scales, s_b,        tgs->data, hs_b) != 0 ||
+                    q4_rc06_dma_upload(s, ring, out_t->fp8_scales, s_b + hs_b, tus->data, hs_b) != 0) return -1;
             }
         }
-        out_t->present      = 1;
-        out_t->rows         = rows;
-        out_t->cols         = cols;
-        out_t->depth        = alloc_depth;
-        out_t->is_fp8       = 1;
-        out_t->is_swizzle64b= 1;
-        *io_gpu_b          += aw_b + as_b;
+        out_t->present = 1; out_t->aliased = 1;
+        out_t->rows = rows; out_t->cols = cols; out_t->depth = alloc_depth;
+        out_t->is_fp8 = 1; out_t->is_swizzle64b = 1;
+        *io_gpu_b += aw_b + as_b;
         return 0;
     }
 
@@ -819,67 +1249,45 @@ static int q4_rc06_upload_quant_linear(Qwen4Session *s, const Q4Rc06Index *idx, 
     const Q4Rc06TensorSlot *tpq   = q4_rc06_find(idx, pqname);
 
     if (ts_bw && tw->dtype == Q4_ST_DT_F8_E4M3 && !ts2) {
-        /* Blackwell MXFP8 SWIZZLE_64B + UE8M0 block-32 scale */
         int64_t tot_rows = rows * depth;
-        size_t w_b = (size_t)tot_rows * (size_t)cols;
-        size_t s_b = (size_t)tot_rows * (size_t)(cols >> 5);
-        if (tw->nbytes != w_b || ts_bw->nbytes != s_b) {
-            q4_set_err(err, err_bytes, "MXFP8 byte mismatch on %s", name);
-            return -1;
-        }
-        if (pc_alloc(w_b, &out_t->mxfp8_dev) != PC_OK || pc_alloc(s_b, &out_t->mxfp8_scales) != PC_OK) return -1;
-        if (q4_rc06_dma_upload(s, out_t->mxfp8_dev, 0, tw->data, w_b, pinned_stage, stage_cap) != 0 ||
-            q4_rc06_dma_upload(s, out_t->mxfp8_scales, 0, ts_bw->data, s_b, pinned_stage, stage_cap) != 0) return -1;
-        out_t->present       = 1;
-        out_t->rows          = rows;
-        out_t->cols          = cols;
-        out_t->depth         = depth;
-        out_t->is_mxfp8      = 1;
-        out_t->is_swizzle64b = 1;
-        *io_gpu_b           += w_b + s_b;
+        size_t w_b = (size_t)tot_rows * (size_t)cols, s_b = (size_t)tot_rows * (size_t)(cols >> 5);
+        if (tw->nbytes != w_b || ts_bw->nbytes != s_b) { q4_set_err(err, err_bytes, "MXFP8 byte mismatch on %s", name); return -1; }
+        if (q4_rc06_slab_alloc(ring, w_b, &out_t->mxfp8_dev) != 0 ||
+            q4_rc06_slab_alloc(ring, s_b, &out_t->mxfp8_scales) != 0 ||
+            q4_rc06_dma_upload(s, ring, out_t->mxfp8_dev, 0, tw->data, w_b) != 0 ||
+            q4_rc06_dma_upload(s, ring, out_t->mxfp8_scales, 0, ts_bw->data, s_b) != 0) return -1;
+        out_t->present = 1; out_t->aliased = 1;
+        out_t->rows = rows; out_t->cols = cols; out_t->depth = depth;
+        out_t->is_mxfp8 = 1; out_t->is_swizzle64b = 1;
+        *io_gpu_b += w_b + s_b;
         return 0;
     }
 
     if (ts_bw && ts2 && tw->dtype == Q4_ST_DT_U8) {
-        /* Blackwell STEM-calibrated NVFP4 SWIZZLE_64B + UE4M3 block-16 scale + scale_2 + inv_pqs */
         int64_t tot_rows = rows * depth;
-        size_t w_b = (size_t)tot_rows * (size_t)(cols >> 1);
-        size_t s_b = (size_t)tot_rows * (size_t)(cols >> 4);
+        size_t w_b = (size_t)tot_rows * (size_t)(cols >> 1), s_b = (size_t)tot_rows * (size_t)(cols >> 4);
         if (tw->nbytes != w_b || ts_bw->nbytes != s_b || ts2->nbytes != sizeof(float)) {
-            q4_set_err(err, err_bytes, "NVFP4 byte mismatch on %s", name);
-            return -1;
+            q4_set_err(err, err_bytes, "NVFP4 byte mismatch on %s", name); return -1;
         }
-        if (pc_alloc(w_b, &out_t->nvfp4_dev) != PC_OK || pc_alloc(s_b, &out_t->nvfp4_scales) != PC_OK) return -1;
-        if (q4_rc06_dma_upload(s, out_t->nvfp4_dev, 0, tw->data, w_b, pinned_stage, stage_cap) != 0 ||
-            q4_rc06_dma_upload(s, out_t->nvfp4_scales, 0, ts_bw->data, s_b, pinned_stage, stage_cap) != 0) return -1;
-        float gsc = 1.0f;
-        memcpy(&gsc, ts2->data, sizeof(float));
-        out_t->nvfp4_gscale = gsc;
+        if (q4_rc06_slab_alloc(ring, w_b, &out_t->nvfp4_dev) != 0 ||
+            q4_rc06_slab_alloc(ring, s_b, &out_t->nvfp4_scales) != 0 ||
+            q4_rc06_dma_upload(s, ring, out_t->nvfp4_dev, 0, tw->data, w_b) != 0 ||
+            q4_rc06_dma_upload(s, ring, out_t->nvfp4_scales, 0, ts_bw->data, s_b) != 0) return -1;
+        float gsc = 1.0f; memcpy(&gsc, ts2->data, sizeof(float)); out_t->nvfp4_gscale = gsc;
         if (tpq && tpq->nbytes == (size_t)cols * sizeof(float)) {
-            float *inv_pqs = (float *)malloc((size_t)cols * sizeof(float));
-            if (!inv_pqs) return -1;
+            float inv_pqs[4096];
+            if (cols > 4096) return -1;
             const float *pqs = (const float *)tpq->data;
-            for (int64_t c = 0; c < cols; c++) {
-                float v = pqs[c];
-                inv_pqs[c] = (fabsf(v) > 1e-12f) ? (1.0f / v) : 1.0f;
-            }
+            for (int64_t c = 0; c < cols; c++) inv_pqs[c] = (fabsf(pqs[c]) > 1e-12f) ? (1.0f / pqs[c]) : 1.0f;
             size_t pq_b = (size_t)cols * sizeof(float);
-            if (pc_alloc(pq_b, &out_t->nvfp4_inv_pqs) != PC_OK ||
-                pc_upload(out_t->nvfp4_inv_pqs, inv_pqs, pq_b, s->stream) != PC_OK ||
-                pc_sync_stream(s->stream) != PC_OK) {
-                free(inv_pqs);
-                return -1;
-            }
-            free(inv_pqs);
+            if (q4_rc06_slab_alloc(ring, pq_b, &out_t->nvfp4_inv_pqs) != 0 ||
+                q4_rc06_dma_upload(s, ring, out_t->nvfp4_inv_pqs, 0, inv_pqs, pq_b) != 0) return -1;
             *io_gpu_b += pq_b;
         }
-        out_t->present       = 1;
-        out_t->rows          = rows;
-        out_t->cols          = cols;
-        out_t->depth         = depth;
-        out_t->is_nvfp4      = 1;
-        out_t->is_swizzle64b = 1;
-        *io_gpu_b           += w_b + s_b;
+        out_t->present = 1; out_t->aliased = 1;
+        out_t->rows = rows; out_t->cols = cols; out_t->depth = depth;
+        out_t->is_nvfp4 = 1; out_t->is_swizzle64b = 1;
+        *io_gpu_b += w_b + s_b;
         return 0;
     }
 
@@ -887,9 +1295,66 @@ static int q4_rc06_upload_quant_linear(Qwen4Session *s, const Q4Rc06Index *idx, 
     return -1;
 }
 
-static int q4_rc06_merge_mtp_eh_swz64(Qwen4Session *s, const Q4Rc06Index *idx,
-                                      void *pinned_stage, size_t stage_cap, uint64_t *io_gpu_b,
-                                      Q4GpuTensor *out_t, char *err, size_t err_bytes) {
+static int q4_rc06_upload_concat_swz64(Qwen4Session *s, Q4Rc06DmaRing *ring, const Q4Rc06Index *idx,
+                                       int n_parts, const char *const *names, const int64_t *part_rows,
+                                       int64_t cols, uint64_t *io_gpu_b, Q4GpuTensor *out_merged,
+                                       Q4GpuTensor *const *out_parts, char *err, size_t err_bytes) {
+    memset(out_merged, 0, sizeof(*out_merged));
+    const Q4Rc06TensorSlot *tw[3] = {0}, *ts[3] = {0};
+    int is_fp8 = 0, is_mx = 0;
+    int64_t tot_rows = 0;
+    for (int p = 0; p < n_parts; p++) {
+        if (out_parts && out_parts[p]) memset(out_parts[p], 0, sizeof(*out_parts[p]));
+        if ((part_rows[p] & 63) != 0) return -1;
+        tw[p] = q4_rc06_find(idx, names[p]);
+        if (!tw[p] || tw[p]->dtype != Q4_ST_DT_F8_E4M3) {
+            q4_set_err(err, err_bytes, "missing SWIZZLE_64B F8 part %s", names[p]); return -1;
+        }
+        char sn[256], s2n[256];
+        snprintf(sn, sizeof(sn), "%s_scale_inv", names[p]);
+        const Q4Rc06TensorSlot *sf = q4_rc06_find(idx, sn);
+        if (sf) {
+            ts[p] = sf; is_fp8++;
+        } else {
+            snprintf(sn,  sizeof(sn),  "%s_scale",   names[p]);
+            snprintf(s2n, sizeof(s2n), "%s_scale_2", names[p]);
+            const Q4Rc06TensorSlot *sm = q4_rc06_find(idx, sn);
+            if (!sm || q4_rc06_find(idx, s2n)) { q4_set_err(err, err_bytes, "bad scale on %s", names[p]); return -1; }
+            ts[p] = sm; is_mx++;
+        }
+        tot_rows += part_rows[p];
+    }
+    if (!((is_fp8 == n_parts) ^ (is_mx == n_parts))) return -1;
+    size_t sc_rb = is_fp8 ? ((size_t)(cols >> 7) * sizeof(float)) : (size_t)(cols >> 5);
+    size_t w_b = (size_t)tot_rows * (size_t)cols, s_b = (size_t)tot_rows * sc_rb;
+    PcBuffer w_dev = 0, s_dev = 0;
+    if (q4_rc06_slab_alloc(ring, w_b, &w_dev) != 0 || q4_rc06_slab_alloc(ring, s_b, &s_dev) != 0) return -1;
+    int64_t rcur = 0;
+    for (int p = 0; p < n_parts; p++) {
+        size_t pw_b = (size_t)part_rows[p] * (size_t)cols, ps_b = (size_t)part_rows[p] * sc_rb;
+        if (tw[p]->nbytes != pw_b || ts[p]->nbytes != ps_b ||
+            q4_rc06_dma_upload(s, ring, w_dev, (size_t)rcur * (size_t)cols, tw[p]->data, pw_b) != 0 ||
+            q4_rc06_dma_upload(s, ring, s_dev, (size_t)rcur * sc_rb,        ts[p]->data, ps_b) != 0) return -1;
+        if (out_parts && out_parts[p]) {
+            Q4GpuTensor *pt = out_parts[p];
+            pt->present = 1; pt->aliased = 1; pt->rows = part_rows[p]; pt->cols = cols; pt->depth = 1;
+            pt->is_swizzle64b = 1; pt->is_fp8 = (is_fp8 == n_parts); pt->is_mxfp8 = (is_mx == n_parts);
+            if (pt->is_fp8) { pt->fp8_dev = w_dev + (size_t)rcur * (size_t)cols; pt->fp8_scales = s_dev + (size_t)rcur * sc_rb; }
+            else            { pt->mxfp8_dev = w_dev + (size_t)rcur * (size_t)cols; pt->mxfp8_scales = s_dev + (size_t)rcur * sc_rb; }
+        }
+        rcur += part_rows[p];
+    }
+    out_merged->present = 1; out_merged->aliased = 1; out_merged->rows = tot_rows; out_merged->cols = cols;
+    out_merged->depth = 1; out_merged->is_swizzle64b = 1;
+    out_merged->is_fp8 = (is_fp8 == n_parts); out_merged->is_mxfp8 = (is_mx == n_parts);
+    if (out_merged->is_fp8) { out_merged->fp8_dev = w_dev; out_merged->fp8_scales = s_dev; }
+    else                    { out_merged->mxfp8_dev = w_dev; out_merged->mxfp8_scales = s_dev; }
+    *io_gpu_b += w_b + s_b;
+    return 0;
+}
+
+static int q4_rc06_merge_mtp_eh_swz64(Qwen4Session *s, Q4Rc06DmaRing *ring, const Q4Rc06Index *idx,
+                                      uint64_t *io_gpu_b, Q4GpuTensor *out_t, char *err, size_t err_bytes) {
     memset(out_t, 0, sizeof(*out_t));
     const Q4Rc06TensorSlot *te = q4_rc06_find(idx, "mtp.fc_embedding.weight");
     const Q4Rc06TensorSlot *th = q4_rc06_find(idx, "mtp.fc_hidden.weight");
@@ -900,8 +1365,6 @@ static int q4_rc06_merge_mtp_eh_swz64(Qwen4Session *s, const Q4Rc06Index *idx,
     const size_t w_b = 2048ULL * 4096ULL;
     uint8_t *merged_w = (uint8_t *)malloc(w_b);
     if (!merged_w) return -1;
-    /* In SWIZZLE_64B, each 64-row band of [2048, 2048] is 32 x 4096 B = 131072 B,
-       and [2048, 4096] is simply [band_emb (131072 B), band_hid (131072 B)]! */
     for (int rt = 0; rt < 32; rt++) {
         memcpy(merged_w + (size_t)rt * 262144u,             te->data + (size_t)rt * 131072u, 131072u);
         memcpy(merged_w + (size_t)rt * 262144u + 131072u,   th->data + (size_t)rt * 131072u, 131072u);
@@ -913,26 +1376,20 @@ static int q4_rc06_merge_mtp_eh_swz64(Qwen4Session *s, const Q4Rc06Index *idx,
         size_t s_b = 2048ULL * 32ULL * sizeof(float);
         float *merged_s = (float *)malloc(s_b);
         if (!merged_s) { free(merged_w); return -1; }
-        const float *fe = (const float *)se_fp8->data;
-        const float *fh = (const float *)sh_fp8->data;
+        const float *fe = (const float *)se_fp8->data, *fh = (const float *)sh_fp8->data;
         for (int r = 0; r < 2048; r++) {
             memcpy(merged_s + r * 32,      fe + r * 16, 16u * sizeof(float));
             memcpy(merged_s + r * 32 + 16, fh + r * 16, 16u * sizeof(float));
         }
-        int rc = (pc_alloc(w_b, &out_t->fp8_dev) == PC_OK &&
-                  pc_alloc(s_b, &out_t->fp8_scales) == PC_OK &&
-                  q4_rc06_dma_upload(s, out_t->fp8_dev, 0, merged_w, w_b, pinned_stage, stage_cap) == 0 &&
-                  q4_rc06_dma_upload(s, out_t->fp8_scales, 0, merged_s, s_b, pinned_stage, stage_cap) == 0) ? 0 : -1;
-        free(merged_s);
-        free(merged_w);
+        int rc = (q4_rc06_slab_alloc(ring, w_b, &out_t->fp8_dev) == 0 &&
+                  q4_rc06_slab_alloc(ring, s_b, &out_t->fp8_scales) == 0 &&
+                  q4_rc06_dma_upload(s, ring, out_t->fp8_dev, 0, merged_w, w_b) == 0 &&
+                  q4_rc06_dma_upload(s, ring, out_t->fp8_scales, 0, merged_s, s_b) == 0) ? 0 : -1;
+        free(merged_s); free(merged_w);
         if (rc != 0) return -1;
-        out_t->present       = 1;
-        out_t->rows          = 2048;
-        out_t->cols          = 4096;
-        out_t->depth         = 1;
-        out_t->is_fp8        = 1;
-        out_t->is_swizzle64b = 1;
-        *io_gpu_b           += w_b + s_b;
+        out_t->present = 1; out_t->aliased = 1; out_t->rows = 2048; out_t->cols = 4096; out_t->depth = 1;
+        out_t->is_fp8 = 1; out_t->is_swizzle64b = 1;
+        *io_gpu_b += w_b + s_b;
         return 0;
     }
 
@@ -946,20 +1403,15 @@ static int q4_rc06_merge_mtp_eh_swz64(Qwen4Session *s, const Q4Rc06Index *idx,
             memcpy(merged_s + r * 128,      se_mx->data + r * 64, 64u);
             memcpy(merged_s + r * 128 + 64, sh_mx->data + r * 64, 64u);
         }
-        int rc = (pc_alloc(w_b, &out_t->mxfp8_dev) == PC_OK &&
-                  pc_alloc(s_b, &out_t->mxfp8_scales) == PC_OK &&
-                  q4_rc06_dma_upload(s, out_t->mxfp8_dev, 0, merged_w, w_b, pinned_stage, stage_cap) == 0 &&
-                  q4_rc06_dma_upload(s, out_t->mxfp8_scales, 0, merged_s, s_b, pinned_stage, stage_cap) == 0) ? 0 : -1;
-        free(merged_s);
-        free(merged_w);
+        int rc = (q4_rc06_slab_alloc(ring, w_b, &out_t->mxfp8_dev) == 0 &&
+                  q4_rc06_slab_alloc(ring, s_b, &out_t->mxfp8_scales) == 0 &&
+                  q4_rc06_dma_upload(s, ring, out_t->mxfp8_dev, 0, merged_w, w_b) == 0 &&
+                  q4_rc06_dma_upload(s, ring, out_t->mxfp8_scales, 0, merged_s, s_b) == 0) ? 0 : -1;
+        free(merged_s); free(merged_w);
         if (rc != 0) return -1;
-        out_t->present       = 1;
-        out_t->rows          = 2048;
-        out_t->cols          = 4096;
-        out_t->depth         = 1;
-        out_t->is_mxfp8      = 1;
-        out_t->is_swizzle64b = 1;
-        *io_gpu_b           += w_b + s_b;
+        out_t->present = 1; out_t->aliased = 1; out_t->rows = 2048; out_t->cols = 4096; out_t->depth = 1;
+        out_t->is_mxfp8 = 1; out_t->is_swizzle64b = 1;
+        *io_gpu_b += w_b + s_b;
         return 0;
     }
     free(merged_w);
@@ -1064,37 +1516,78 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
     free(h_arena);
     gpu_b += s->f32_arena_bytes;
 
-    /* 3. Allocate 64 MiB pinned DMA staging buffer for zero-repack H2D streaming */
-    const size_t stage_cap = 64ULL << 20;
-    void *pinned_stage = NULL;
-    if (pc_host_alloc(stage_cap, &pinned_stage) != PC_OK) {
-        q4_set_err(err, err_bytes, "failed allocating 64 MiB pinned DMA stage: %s", pc_log());
+    /* 3. Allocate single contiguous GPU weight slab + 2x64 MiB double-buffered pinned DMA ring */
+    size_t slab_cap = 384ULL << 20;
+    for (uint32_t si = 0; si < Q4_RC06_HASH_CAP; si++) {
+        const Q4Rc06TensorSlot *sl = &idx->slots[si];
+        if (!sl->occupied || sl->ndims < 2) continue;
+        if (strstr(sl->name, "hyper_connection") || strstr(sl->name, ".ple.key_proj") ||
+            strstr(sl->name, ".ple.value_proj")   || strstr(sl->name, "index_qk_proj") ||
+            strstr(sl->name, ".mlp.gate.weight")  || strstr(sl->name, "ple_embedding")) continue;
+        slab_cap += (sl->nbytes + 255u) & ~(size_t)255u;
+    }
+    Q4Rc06DmaRing ring;
+    memset(&ring, 0, sizeof(ring));
+    ring.stage_cap = 64ULL << 20;
+    ring.slab_cap  = slab_cap;
+    if (pc_alloc(slab_cap, &s->d_bundle_slab) != PC_OK ||
+        pc_host_alloc(ring.stage_cap, &ring.pinned[0]) != PC_OK ||
+        pc_host_alloc(ring.stage_cap, &ring.pinned[1]) != PC_OK ||
+        pc_stream(&ring.st[0]) != PC_OK ||
+        pc_stream(&ring.st[1]) != PC_OK) {
+        if (ring.st[0]) pc_destroy_stream(ring.st[0]);
+        if (ring.st[1]) pc_destroy_stream(ring.st[1]);
+        if (ring.pinned[0]) pc_host_free(ring.pinned[0]);
+        if (ring.pinned[1]) pc_host_free(ring.pinned[1]);
+        q4_set_err(err, err_bytes, "failed allocating %.1f GiB bundle slab / DMA ring: %s",
+                   (double)slab_cap / (1024.0 * 1024.0 * 1024.0), pc_log());
         return -1;
     }
+    ring.slab = s->d_bundle_slab;
+    s->bundle_slab_bytes = slab_cap;
 
-    /* 4. Upload root sensitivity-ladder BF16 tensors + pre-swizzled 40,960 dvocab head */
-    const Q4Rc06TensorSlot *t_lm   = q4_rc06_find(idx, "lm_head.weight");
+    Q4Rc06Q8sJob *q8s_jobs = (Q4Rc06Q8sJob *)calloc(1024, sizeof(Q4Rc06Q8sJob));
+    int n_q8s_jobs = 0;
+    int64_t q8s_blk_cur = 0;
+    #define Q4_RC06_CLEANUP_FAIL(...) do { \
+        free(q8s_jobs); \
+        pc_destroy_stream(ring.st[0]); pc_destroy_stream(ring.st[1]); \
+        pc_host_free(ring.pinned[0]); pc_host_free(ring.pinned[1]); \
+        q4_set_err(err, err_bytes, __VA_ARGS__); \
+        return -1; \
+    } while (0)
+    #define Q4_RC06_PUSH_Q8S(src_ptr, r_cnt, c_cnt, up_t, t_ptr) do { \
+        Q4Rc06Q8sJob *_jb = &q8s_jobs[n_q8s_jobs++]; \
+        _jb->src = (const uint16_t *)(src_ptr); _jb->rows = (int32_t)(r_cnt); \
+        _jb->cols = (int32_t)(c_cnt); _jb->is_hc_up_t = (int32_t)(up_t); _jb->blk_off = q8s_blk_cur; \
+        if (t_ptr) { \
+            Q4GpuTensor *_ot = (t_ptr); memset(_ot, 0, sizeof(*_ot)); \
+            _ot->present = 1; _ot->aliased = 1; _ot->rows = (r_cnt); _ot->cols = (c_cnt); \
+            _ot->depth = 1; _ot->is_q8s = (up_t) ? 2 : 1; _ot->q8s_blk_off = q8s_blk_cur; \
+        } \
+        q8s_blk_cur += (int64_t)(r_cnt) * ((int64_t)(c_cnt) >> 5); \
+    } while (0)
+
+    /* 4. Upload root BF16 embeddings/LM head + pre-swizzled 40,960 dvocab head; queue root HC Q8S */
+    const Q4Rc06TensorSlot *t_lm = q4_rc06_find(idx, "lm_head.weight");
     snprintf(nm, sizeof(nm), "%shyper_connection_mixer.input_mix_weight_down.weight", pfx);
     const Q4Rc06TensorSlot *t_ohcd = q4_rc06_find(idx, nm);
     snprintf(nm, sizeof(nm), "%shyper_connection_mixer.input_mix_weight_up.weight", pfx);
     const Q4Rc06TensorSlot *t_ohcu = q4_rc06_find(idx, nm);
-    if (!t_lm || !t_ohcd || !t_ohcu ||
-        q4_rc06_upload_bf16_2d(s, s->gguf.tok_embd.data, 248320, 2048, pinned_stage, stage_cap, &gpu_b, &s->tok_embd) != 0 ||
-        q4_rc06_upload_bf16_2d(s, t_lm->data,   248320, 2048, pinned_stage, stage_cap, &gpu_b, &s->output) != 0 ||
-        q4_rc06_upload_bf16_2d(s, t_ohcd->data, 256,    8192, pinned_stage, stage_cap, &gpu_b, &s->output_hc_down) != 0 ||
-        q4_rc06_upload_bf16_2d(s, t_ohcu->data, 8192,   256,  pinned_stage, stage_cap, &gpu_b, &s->output_hc_up) != 0) {
-        pc_host_free(pinned_stage);
-        q4_set_err(err, err_bytes, "failed uploading root BF16 embeddings/LM head: %s", pc_log());
-        return -1;
+    if (!t_lm || !t_ohcd || !t_ohcu || !q8s_jobs ||
+        q4_rc06_upload_bf16_2d(s, &ring, s->gguf.tok_embd.data, 248320, 2048, &gpu_b, &s->tok_embd) != 0 ||
+        q4_rc06_upload_lm_head_swz64(s, &ring, idx, t_lm->data, &gpu_b, &s->output) != 0) {
+        Q4_RC06_CLEANUP_FAIL("failed uploading root BF16 embeddings/LM head: %s", pc_log());
     }
+    Q4_RC06_PUSH_Q8S(t_ohcd->data, 256,  8192, 0, &s->output_hc_down);
+    Q4_RC06_PUSH_Q8S(t_ohcu->data, 8192, 256,  1, &s->output_hc_up);
 
     const Q4Rc06TensorSlot *t_dv_ids = q4_rc06_find(idx, "lm_head.dvocab_ids");
     const Q4Rc06TensorSlot *t_dv_w   = q4_rc06_find(idx, "lm_head.dvocab_weight");
     if (t_dv_ids && t_dv_w && t_dv_ids->nbytes == (size_t)Q4_DVOCAB_SIZE * sizeof(uint32_t)) {
-        if (q4_rc06_upload_quant_linear(s, idx, "lm_head.dvocab_weight", Q4_DVOCAB_SIZE, 2048, 1,
-                                        NULL, 0, pinned_stage, stage_cap, &gpu_b, &s->dvocab_head, err, err_bytes) != 0) {
-            pc_host_free(pinned_stage);
-            return -1;
+        if (q4_rc06_upload_quant_linear(s, &ring, idx, "lm_head.dvocab_weight", Q4_DVOCAB_SIZE, 2048, 1,
+                                        NULL, 0, &gpu_b, &s->dvocab_head, err, err_bytes) != 0) {
+            Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading dvocab_weight");
         }
         size_t ids_b = (size_t)Q4_DVOCAB_SIZE * sizeof(uint32_t);
         s->h_dvocab_ids = (uint32_t *)malloc(ids_b);
@@ -1102,45 +1595,28 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         s->in_dvocab    = (uint8_t *)calloc(248320u, 1u);
         if (!s->h_dvocab_ids || !s->dvocab_rev || !s->in_dvocab ||
             pc_alloc(ids_b, &s->d_dvocab_ids) != PC_OK ||
-            pc_upload(s->d_dvocab_ids, t_dv_ids->data, ids_b, s->stream) != PC_OK ||
-            pc_sync_stream(s->stream) != PC_OK) {
-            pc_host_free(pinned_stage);
-            q4_set_err(err, err_bytes, "failed uploading lm_head.dvocab_ids");
-            return -1;
+            q4_rc06_dma_upload(s, &ring, s->d_dvocab_ids, 0, t_dv_ids->data, ids_b) != 0) {
+            Q4_RC06_CLEANUP_FAIL("failed uploading lm_head.dvocab_ids");
         }
         gpu_b += ids_b;
         memcpy(s->h_dvocab_ids, t_dv_ids->data, ids_b);
         for (int v = 0; v < 248320; v++) s->dvocab_rev[v] = -1;
         for (int i = 0; i < Q4_DVOCAB_SIZE; i++) {
             uint32_t tid = s->h_dvocab_ids[i];
-            if (tid < 248320u) {
-                s->dvocab_rev[tid] = i;
-                s->in_dvocab[tid]  = 1u;
-            }
+            if (tid < 248320u) { s->dvocab_rev[tid] = i; s->in_dvocab[tid] = 1u; }
         }
         s->mtp_dvocab_ready = 3;
         const char *dv_lm_env = getenv("QWEN4_DVOCAB_LMHEAD");
         s->use_dvocab_lm_head = (!dv_lm_env || atoi(dv_lm_env) != 0) ? 1 : 0;
-        /* Pin 40,960 dvocab weight buffer in L2 cache (128 MB on Blackwell PRO 6000 / 50 MB on H100) */
-        PcBuffer pin_buf = s->dvocab_head.is_nvfp4 ? s->dvocab_head.nvfp4_dev : s->dvocab_head.fp8_dev;
+        PcBuffer pin_buf = s->dvocab_head.is_nvfp4 ? s->dvocab_head.nvfp4_dev
+                         : (s->dvocab_head.is_mxfp8 ? s->dvocab_head.mxfp8_dev : s->dvocab_head.fp8_dev);
         size_t   pin_sz  = s->dvocab_head.is_nvfp4 ? (size_t)(Q4_DVOCAB_SIZE * 1024ULL) : (size_t)(Q4_DVOCAB_SIZE * 2048ULL);
         if (pin_buf && (size_t)s->dev_info.l2_bytes >= (32ULL << 20)) {
             (void)pc_stream_pin_l2(s->stream, pin_buf, pin_sz, 1.0f);
         }
     }
 
-    /* 5. Allocate merged BF16 [257, 2048] router table across all layers (zero GPU repack kernels!) */
-    const size_t rt_layer_b = 257ULL * 2048ULL * sizeof(uint16_t);
-    const size_t rt_total_b = (size_t)n_layers_load * rt_layer_b;
-    if (pc_alloc(rt_total_b, &s->d_router_bf16) != PC_OK) {
-        pc_host_free(pinned_stage);
-        q4_set_err(err, err_bytes, "failed allocating merged BF16 router buffer: %s", pc_log());
-        return -1;
-    }
-    s->router_u32_count = (int64_t)(rt_total_b / 4u);
-    gpu_b += rt_total_b;
-
-    /* 6. Stream all 40 trunk + 1 MTP layers straight into HBM */
+    /* 5. Stream all 40 trunk + 1 MTP layers into slab while queueing Q8S HC/Router/PLE/Indexer jobs */
     for (int il = 0; il < n_layers_load; il++) {
         Q4CudaLayer *L = &s->layers[il];
         int is_mtp = (il == 40) ? 1 : 0;
@@ -1148,7 +1624,6 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         if (!is_mtp) snprintf(lp, sizeof(lp), "%slayers.%d", pfx, il);
         else         snprintf(lp, sizeof(lp), "mtp.layers.0");
 
-        /* HyperConnections (BF16 untouched) */
         const Q4Rc06TensorSlot *ta_dn, *ta_up, *ta_in, *tm_dn, *tm_up, *tm_in;
         snprintf(nm, sizeof(nm), "%s.attn_hyper_connection.input_mix_weight_down.weight", lp); ta_dn = q4_rc06_find(idx, nm);
         snprintf(nm, sizeof(nm), "%s.attn_hyper_connection.input_mix_weight_up.weight",   lp); ta_up = q4_rc06_find(idx, nm);
@@ -1156,138 +1631,167 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         snprintf(nm, sizeof(nm), "%s.mlp_hyper_connection.input_mix_weight_down.weight",  lp); tm_dn = q4_rc06_find(idx, nm);
         snprintf(nm, sizeof(nm), "%s.mlp_hyper_connection.input_mix_weight_up.weight",    lp); tm_up = q4_rc06_find(idx, nm);
         snprintf(nm, sizeof(nm), "%s.mlp_hyper_connection.block_inject_weight.weight",    lp); tm_in = q4_rc06_find(idx, nm);
-        if (!ta_dn || !ta_up || !ta_in || !tm_dn || !tm_up || !tm_in ||
-            q4_rc06_upload_bf16_2d(s, ta_dn->data, 256,  8192, pinned_stage, stage_cap, &gpu_b, &L->hc_attn_down) != 0 ||
-            q4_rc06_upload_bf16_2d(s, ta_up->data, 8192, 256,  pinned_stage, stage_cap, &gpu_b, &L->hc_attn_up) != 0 ||
-            q4_rc06_upload_bf16_2d(s, ta_in->data, 4,    8192, pinned_stage, stage_cap, &gpu_b, &L->hc_attn_inject) != 0 ||
-            q4_rc06_upload_bf16_2d(s, tm_dn->data, 256,  8192, pinned_stage, stage_cap, &gpu_b, &L->hc_ffn_down) != 0 ||
-            q4_rc06_upload_bf16_2d(s, tm_up->data, 8192, 256,  pinned_stage, stage_cap, &gpu_b, &L->hc_ffn_up) != 0 ||
-            q4_rc06_upload_bf16_2d(s, tm_in->data, 4,    8192, pinned_stage, stage_cap, &gpu_b, &L->hc_ffn_inject) != 0) {
-            pc_host_free(pinned_stage);
-            q4_set_err(err, err_bytes, "failed uploading HC BF16 weights on layer %d", il);
-            return -1;
+        if (!ta_dn || !ta_up || !ta_in || !tm_dn || !tm_up || !tm_in) {
+            Q4_RC06_CLEANUP_FAIL("missing HC weights on layer %d", il);
         }
+        int64_t ad_base = q8s_blk_cur;
+        Q4_RC06_PUSH_Q8S(ta_dn->data, 256,  8192, 0, &L->hc_attn_down);
+        Q4_RC06_PUSH_Q8S(ta_in->data, 4,    8192, 0, &L->hc_attn_inject);
+        L->hc_attn_down_inject = L->hc_attn_down;
+        L->hc_attn_down_inject.rows = 260; L->hc_attn_down_inject.q8s_blk_off = ad_base;
+        Q4_RC06_PUSH_Q8S(ta_up->data, 8192, 256,  1, &L->hc_attn_up);
+
+        int64_t md_base = q8s_blk_cur;
+        Q4_RC06_PUSH_Q8S(tm_dn->data, 256,  8192, 0, &L->hc_ffn_down);
+        Q4_RC06_PUSH_Q8S(tm_in->data, 4,    8192, 0, &L->hc_ffn_inject);
+        L->hc_ffn_down_inject = L->hc_ffn_down;
+        L->hc_ffn_down_inject.rows = 260; L->hc_ffn_down_inject.q8s_blk_off = md_base;
+        Q4_RC06_PUSH_Q8S(tm_up->data, 8192, 256,  1, &L->hc_ffn_up);
 
         if (L->is_ple) {
-            snprintf(nm, sizeof(nm), "%s.ple.key_proj.weight", lp);
-            const Q4Rc06TensorSlot *pk = q4_rc06_find(idx, nm);
-            snprintf(nm, sizeof(nm), "%s.ple.value_proj.weight", lp);
-            const Q4Rc06TensorSlot *pv = q4_rc06_find(idx, nm);
-            if (!pk || !pv ||
-                q4_rc06_upload_bf16_2d(s, pk->data, 8192, 2048, pinned_stage, stage_cap, &gpu_b, &L->ple_key) != 0 ||
-                q4_rc06_upload_bf16_2d(s, pv->data, 2048, 2048, pinned_stage, stage_cap, &gpu_b, &L->ple_value) != 0) {
-                pc_host_free(pinned_stage);
-                q4_set_err(err, err_bytes, "failed uploading PLE key/value on layer %d", il);
-                return -1;
-            }
+            snprintf(nm, sizeof(nm), "%s.ple.key_proj.weight", lp);   const Q4Rc06TensorSlot *pk = q4_rc06_find(idx, nm);
+            snprintf(nm, sizeof(nm), "%s.ple.value_proj.weight", lp); const Q4Rc06TensorSlot *pv = q4_rc06_find(idx, nm);
+            if (!pk || !pv) Q4_RC06_CLEANUP_FAIL("missing PLE key/value on layer %d", il);
+            Q4_RC06_PUSH_Q8S(pk->data, 8192, 2048, 0, &L->ple_key);
+            Q4_RC06_PUSH_Q8S(pv->data, 2048, 2048, 0, &L->ple_value);
         }
 
         if (L->is_recurrent) {
-            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_b.weight", lp);
-            const Q4Rc06TensorSlot *tb = q4_rc06_find(idx, nm);
-            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_a.weight", lp);
-            const Q4Rc06TensorSlot *ta = q4_rc06_find(idx, nm);
-            if (!tb || !ta ||
-                q4_rc06_upload_bf16_2d(s, tb->data, 32, 2048, pinned_stage, stage_cap, &gpu_b, &L->ssm_beta) != 0 ||
-                q4_rc06_upload_bf16_2d(s, ta->data, 32, 2048, pinned_stage, stage_cap, &gpu_b, &L->ssm_alpha) != 0) {
-                pc_host_free(pinned_stage);
-                q4_set_err(err, err_bytes, "failed uploading GDN beta/alpha on layer %d", il);
-                return -1;
+            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_b.weight", lp); const Q4Rc06TensorSlot *tb = q4_rc06_find(idx, nm);
+            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_a.weight", lp); const Q4Rc06TensorSlot *ta = q4_rc06_find(idx, nm);
+            if (!tb || !ta) Q4_RC06_CLEANUP_FAIL("missing GDN beta/alpha on layer %d", il);
+            int64_t ba_base = q8s_blk_cur;
+            Q4_RC06_PUSH_Q8S(tb->data, 32, 2048, 0, &L->ssm_beta);
+            Q4_RC06_PUSH_Q8S(ta->data, 32, 2048, 0, &L->ssm_alpha);
+            L->ssm_beta_alpha = L->ssm_beta;
+            L->ssm_beta_alpha.rows = 64;
+            L->ssm_beta_alpha.q8s_blk_off = ba_base;
+
+            char n0[256], n1[256];
+            snprintf(n0, sizeof(n0), "%s.linear_attn.in_proj_qkv.weight", lp);
+            snprintf(n1, sizeof(n1), "%s.linear_attn.in_proj_z.weight",   lp);
+            const char *qg_names[2] = { n0, n1 };
+            const int64_t qg_rows[2] = { 8192, 4096 };
+            Q4GpuTensor *qg_parts[2] = { &L->attn_qkv, &L->attn_gate };
+            if (q4_rc06_upload_concat_swz64(s, &ring, idx, 2, qg_names, qg_rows, 2048, &gpu_b,
+                                            &L->attn_qkv_gate, qg_parts, err, err_bytes) != 0) {
+                Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading GDN qkv_gate");
             }
-            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_qkv.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 8192, 2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_qkv, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
-            snprintf(nm, sizeof(nm), "%s.linear_attn.in_proj_z.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 4096, 2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_gate, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
             snprintf(nm, sizeof(nm), "%s.linear_attn.out_proj.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 2048, 4096, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->ssm_out, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+            if (q4_rc06_upload_quant_linear(s, &ring, idx, nm, 2048, 4096, 1, NULL, 0, &gpu_b, &L->ssm_out, err, err_bytes) != 0) {
+                Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading GDN out_proj");
+            }
         } else {
             snprintf(nm, sizeof(nm), "%s.self_attn.indexer.index_qk_proj.weight", lp);
             const Q4Rc06TensorSlot *tiqk = q4_rc06_find(idx, nm);
-            if (!tiqk || tiqk->nbytes != 640ULL * 2048ULL * 2ULL ||
-                q4_rc06_upload_bf16_2d(s, tiqk->data,                       512, 2048, pinned_stage, stage_cap, &gpu_b, &L->indexer_q_proj) != 0 ||
-                q4_rc06_upload_bf16_2d(s, tiqk->data + 512ULL * 2048ULL * 2, 128, 2048, pinned_stage, stage_cap, &gpu_b, &L->indexer_k_proj) != 0) {
-                pc_host_free(pinned_stage);
-                q4_set_err(err, err_bytes, "failed uploading indexer_qk_proj on layer %d", il);
-                return -1;
+            if (!tiqk || tiqk->nbytes != 640ULL * 2048ULL * 2ULL) Q4_RC06_CLEANUP_FAIL("missing indexer_qk_proj on layer %d", il);
+            Q4_RC06_PUSH_Q8S(tiqk->data,                        512, 2048, 0, &L->indexer_q_proj);
+            Q4_RC06_PUSH_Q8S(tiqk->data + 512ULL * 2048ULL * 2, 128, 2048, 0, &L->indexer_k_proj);
+
+            char nq[256], nk[256], nv[256];
+            snprintf(nq, sizeof(nq), "%s.self_attn.q_proj.weight", lp);
+            snprintf(nk, sizeof(nk), "%s.self_attn.k_proj.weight", lp);
+            snprintf(nv, sizeof(nv), "%s.self_attn.v_proj.weight", lp);
+            const char *qkv_names[3] = { nq, nk, nv };
+            const int64_t qkv_rows[3] = { 8192, 512, 512 };
+            Q4GpuTensor *qkv_parts[3] = { &L->attn_q, &L->attn_k, &L->attn_v };
+            if (q4_rc06_upload_concat_swz64(s, &ring, idx, 3, qkv_names, qkv_rows, 2048, &gpu_b,
+                                            &L->attn_qkv, qkv_parts, err, err_bytes) != 0) {
+                Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading QSA qkv");
             }
-            snprintf(nm, sizeof(nm), "%s.self_attn.q_proj.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 8192, 2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_q, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
-            snprintf(nm, sizeof(nm), "%s.self_attn.k_proj.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 512,  2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_k, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
-            snprintf(nm, sizeof(nm), "%s.self_attn.v_proj.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 512,  2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_v, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
             snprintf(nm, sizeof(nm), "%s.self_attn.o_proj.weight", lp);
-            if (q4_rc06_upload_quant_linear(s, idx, nm, 2048, 4096, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->attn_output, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+            if (q4_rc06_upload_quant_linear(s, &ring, idx, nm, 2048, 4096, 1, NULL, 0, &gpu_b, &L->attn_output, err, err_bytes) != 0) {
+                Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading QSA o_proj");
+            }
         }
 
-        /* Shared expert FIRST (so Hopper FP8 routed MoE upload can fold it into slice 256!) */
-        snprintf(nm, sizeof(nm), "%s.mlp.shared_expert.gate_proj.weight", lp);
-        if (q4_rc06_upload_quant_linear(s, idx, nm, 512,  2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->ffn_gate_shexp, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
-        snprintf(nm, sizeof(nm), "%s.mlp.shared_expert.up_proj.weight", lp);
-        if (q4_rc06_upload_quant_linear(s, idx, nm, 512,  2048, 1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->ffn_up_shexp, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+        char ng[256], nu[256];
+        snprintf(ng, sizeof(ng), "%s.mlp.shared_expert.gate_proj.weight", lp);
+        snprintf(nu, sizeof(nu), "%s.mlp.shared_expert.up_proj.weight",   lp);
+        const char *sh_names[2] = { ng, nu };
+        const int64_t sh_rows[2] = { 512, 512 };
+        Q4GpuTensor *sh_parts[2] = { &L->ffn_gate_shexp, &L->ffn_up_shexp };
+        if (q4_rc06_upload_concat_swz64(s, &ring, idx, 2, sh_names, sh_rows, 2048, &gpu_b,
+                                        &L->ffn_gate_up_shexp, sh_parts, err, err_bytes) != 0) {
+            Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading shared_expert gate_up");
+        }
         snprintf(nm, sizeof(nm), "%s.mlp.shared_expert.down_proj.weight", lp);
-        if (q4_rc06_upload_quant_linear(s, idx, nm, 2048, 512,  1, NULL, 0, pinned_stage, stage_cap, &gpu_b, &L->ffn_down_shexp, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+        if (q4_rc06_upload_quant_linear(s, &ring, idx, nm, 2048, 512, 1, NULL, 0, &gpu_b, &L->ffn_down_shexp, err, err_bytes) != 0) {
+            Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading shared_expert down");
+        }
 
-        /* Merged [257, 2048] BF16 router + shared_expert_gate */
-        snprintf(nm, sizeof(nm), "%s.mlp.gate.weight", lp);
-        const Q4Rc06TensorSlot *trt = q4_rc06_find(idx, nm);
-        snprintf(nm, sizeof(nm), "%s.mlp.shared_expert_gate.weight", lp);
-        const Q4Rc06TensorSlot *tshg = q4_rc06_find(idx, nm);
+        snprintf(nm, sizeof(nm), "%s.mlp.gate.weight", lp);               const Q4Rc06TensorSlot *trt  = q4_rc06_find(idx, nm);
+        snprintf(nm, sizeof(nm), "%s.mlp.shared_expert_gate.weight", lp); const Q4Rc06TensorSlot *tshg = q4_rc06_find(idx, nm);
         if (!trt || !tshg || trt->nbytes != 256ULL * 2048ULL * 2ULL || tshg->nbytes != 2048ULL * 2ULL) {
-            pc_host_free(pinned_stage);
-            q4_set_err(err, err_bytes, "missing router gate on layer %d", il);
-            return -1;
+            Q4_RC06_CLEANUP_FAIL("missing router gate on layer %d", il);
         }
-        memcpy(pinned_stage,                         trt->data,  256ULL * 2048ULL * 2ULL);
-        memcpy((uint8_t *)pinned_stage + 1048576ULL, tshg->data, 2048ULL * 2ULL);
-        uint64_t rt_boff = (uint64_t)il * rt_layer_b;
-        if (pc_upload(s->d_router_bf16 + rt_boff, pinned_stage, rt_layer_b, s->stream) != PC_OK ||
-            pc_sync_stream(s->stream) != PC_OK) {
-            pc_host_free(pinned_stage);
-            q4_set_err(err, err_bytes, "failed uploading router gate on layer %d", il);
-            return -1;
-        }
-        L->ffn_gate_inp.present       = 1;
-        L->ffn_gate_inp.rows          = 256;
-        L->ffn_gate_inp.cols          = 2048;
-        L->ffn_gate_inp_shexp.present = 1;
-        L->ffn_gate_inp_shexp.rows    = 1;
-        L->ffn_gate_inp_shexp.cols    = 2048;
-        L->has_merged_router          = 1;
-        L->has_q8s_router             = 0;
-        L->router_u32_off             = (int64_t)(rt_boff / 4ULL);
-        L->router_rows                = 257;
+        int64_t rt_base = q8s_blk_cur;
+        Q4_RC06_PUSH_Q8S(trt->data,  256, 2048, 0, &L->ffn_gate_inp);
+        Q4_RC06_PUSH_Q8S(tshg->data, 1,   2048, 0, &L->ffn_gate_inp_shexp);
+        L->has_merged_router = 1; L->has_q8s_router = 1; L->router_q8s_blk_off = rt_base; L->router_rows = 257;
 
-        /* Routed 3D MoE experts ([256, 1024, 2048] & [256, 2048, 512], folding shexp as #256 on Hopper FP8!) */
-        const Q4CudaLayer *fold_ptr = idx->is_hopper_fp8 ? L : NULL;
+        const char *fold_lp = idx->is_hopper_fp8 ? lp : NULL;
         snprintf(nm, sizeof(nm), "%s.mlp.experts.gate_up_proj", lp);
-        if (q4_rc06_upload_quant_linear(s, idx, nm, 1024, 2048, 256, fold_ptr, 0, pinned_stage, stage_cap, &gpu_b, &L->ffn_gate_up_exps, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+        if (q4_rc06_upload_quant_linear(s, &ring, idx, nm, 1024, 2048, 256, fold_lp, 0, &gpu_b, &L->ffn_gate_up_exps, err, err_bytes) != 0) {
+            Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading experts gate_up");
+        }
         snprintf(nm, sizeof(nm), "%s.mlp.experts.down_proj", lp);
-        if (q4_rc06_upload_quant_linear(s, idx, nm, 2048, 512,  256, fold_ptr, 1, pinned_stage, stage_cap, &gpu_b, &L->ffn_down_exps, err, err_bytes) != 0) { pc_host_free(pinned_stage); return -1; }
+        if (q4_rc06_upload_quant_linear(s, &ring, idx, nm, 2048, 512, 256, fold_lp, 1, &gpu_b, &L->ffn_down_exps, err, err_bytes) != 0) {
+            Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading experts down");
+        }
 
         if (is_mtp) {
             const Q4Rc06TensorSlot *mh_dn = q4_rc06_find(idx, "mtp.hyper_connection_mixer.input_mix_weight_down.weight");
             const Q4Rc06TensorSlot *mh_up = q4_rc06_find(idx, "mtp.hyper_connection_mixer.input_mix_weight_up.weight");
-            if (!mh_dn || !mh_up ||
-                q4_rc06_upload_bf16_2d(s, mh_dn->data, 256,  8192, pinned_stage, stage_cap, &gpu_b, &L->nextn_hc_head_down) != 0 ||
-                q4_rc06_upload_bf16_2d(s, mh_up->data, 8192, 256,  pinned_stage, stage_cap, &gpu_b, &L->nextn_hc_head_up) != 0 ||
-                q4_rc06_merge_mtp_eh_swz64(s, idx, pinned_stage, stage_cap, &gpu_b, &L->nextn_eh_proj, err, err_bytes) != 0) {
-                pc_host_free(pinned_stage);
-                return -1;
+            if (!mh_dn || !mh_up || q4_rc06_merge_mtp_eh_swz64(s, &ring, idx, &gpu_b, &L->nextn_eh_proj, err, err_bytes) != 0) {
+                Q4_RC06_CLEANUP_FAIL("failed uploading MTP mixer/eh_proj");
             }
+            Q4_RC06_PUSH_Q8S(mh_dn->data, 256,  8192, 0, &L->nextn_hc_head_down);
+            Q4_RC06_PUSH_Q8S(mh_up->data, 8192, 256,  1, &L->nextn_hc_head_up);
         }
     }
 
-    pc_host_free(pinned_stage);
+    /* 6. Pack Q8S HC/Router/PLE/Indexer on 16 CPU threads while slab PCIe DMA drains, then DMA Q8S */
+    size_t qs_b = (size_t)q8s_blk_cur * 32ULL, ds_b = (size_t)q8s_blk_cur * 2ULL;
+    uint32_t *h_qs = (uint32_t *)malloc(qs_b);
+    uint16_t *h_ds = (uint16_t *)malloc(ds_b);
+    if (!h_qs || !h_ds || pc_alloc(qs_b, &s->d_hc_q8s_qs) != PC_OK || pc_alloc(ds_b, &s->d_hc_q8s_ds) != PC_OK) {
+        free(h_qs); free(h_ds);
+        Q4_RC06_CLEANUP_FAIL("failed allocating Q8S HC/Router arena (%zu MiB)", (qs_b + ds_b) >> 20);
+    }
+    volatile int next_job = 0;
+    Q4Rc06Q8sPool pool = { q8s_jobs, n_q8s_jobs, &next_job, h_qs, h_ds };
+#ifndef _WIN32
+    pthread_t qth[16]; int qsp = 0;
+    for (int t = 1; t < 16; t++) {
+        if (pthread_create(&qth[t], NULL, q4_rc06_q8s_worker, &pool) == 0) qsp |= (1 << t);
+    }
+#endif
+    q4_rc06_q8s_worker(&pool);
+#ifndef _WIN32
+    for (int t = 1; t < 16; t++) if (qsp & (1 << t)) pthread_join(qth[t], NULL);
+#endif
+    int dma_rc = (q4_rc06_dma_upload(s, &ring, s->d_hc_q8s_qs, 0, h_qs, qs_b) == 0 &&
+                  q4_rc06_dma_upload(s, &ring, s->d_hc_q8s_ds, 0, h_ds, ds_b) == 0 &&
+                  pc_sync_stream(ring.st[0]) == PC_OK &&
+                  pc_sync_stream(ring.st[1]) == PC_OK &&
+                  pc_sync_stream(s->stream) == PC_OK) ? 0 : -1;
+    free(h_qs); free(h_ds); free(q8s_jobs);
+    pc_destroy_stream(ring.st[0]); pc_destroy_stream(ring.st[1]);
+    pc_host_free(ring.pinned[0]); pc_host_free(ring.pinned[1]);
+    #undef Q4_RC06_PUSH_Q8S
+    #undef Q4_RC06_CLEANUP_FAIL
+    if (dma_rc != 0) { q4_set_err(err, err_bytes, "failed Q8S DMA sync: %s", pc_log()); return -1; }
+    s->hc_q8s_blocks = q8s_blk_cur;
+    gpu_b += qs_b + ds_b;
     if (idx->is_hopper_fp8) s->sm90_fp8_moe_ready = 1;
     if (idx->is_blackwell_nvfp4) s->sm120_nvfp4_moe_ready = 1;
     if (out_gpu_bytes) *out_gpu_bytes = gpu_b;
-    double elapsed_s = (q4_now_ms() - t0_ms) * 1e-3;
     fprintf(stderr,
             "[psionic-qwen4-cuda] RC-06 zero-repack %s Safetensors bundle ready in %.2fs: "
             "%.1f MiB HBM DMA + %.1f GiB zero-copy PLE mmap (0 GPU repack kernels)\n",
             idx->is_blackwell_nvfp4 ? "Blackwell-NVFP4" : "Hopper-FP8",
-            elapsed_s, (double)gpu_b / (1024.0 * 1024.0),
+            (q4_now_ms() - t0_ms) * 1e-3, (double)gpu_b / (1024.0 * 1024.0),
             (double)s->gguf.ple_mmap_bytes / (1024.0 * 1024.0 * 1024.0));
     return 0;
 }
@@ -1302,11 +1806,12 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
      u64[81* 96 .. 91 * 96 - 1]: idx_k_raw[as][j]       (as = 0..9)
      u64[91* 96 ..101 * 96 - 1]: idx_k_pool[as][j]      (as = 0..9)
      u64[101*96 ..102 * 96 - 1]: cell_pos3d[j]
-     s32 at byte_off 102 * 96 * 8:           past_lens[0..95]
-     s32 at byte_off 102 * 96 * 8 + 96 * 4:  dense_flags[0..95] (= 1)
-   Total size: 102 * 96 * 8 + 2 * 96 * 4 = 79,104 bytes (< 78 KiB!). */
+     u64[102*96 ..103 * 96 - 1]: d_logits[j]
+     s32 at byte_off 103 * 96 * 8:           past_lens[0..95]
+     s32 at byte_off 103 * 96 * 8 + 96 * 4:  dense_flags[0..95] (= 1)
+   Total size: 103 * 96 * 8 + 2 * 96 * 4 = 79,872 bytes (< 78 KiB!). */
 #define Q4_RC03_STRIDE     Q4_MAX_BATCH_SLOTS
-#define Q4_RC03_U64_ROWS   102
+#define Q4_RC03_U64_ROWS   103
 #define Q4_RC03_PAST_BOFF  ((uint64_t)(Q4_RC03_U64_ROWS * Q4_RC03_STRIDE) * sizeof(uint64_t))
 #define Q4_RC03_DENSE_BOFF (Q4_RC03_PAST_BOFF + (uint64_t)Q4_RC03_STRIDE * sizeof(int32_t))
 #define Q4_RC03_TOTAL_B    (Q4_RC03_DENSE_BOFF + (uint64_t)Q4_RC03_STRIDE * sizeof(int32_t))
@@ -1335,6 +1840,7 @@ static int q4_rc03_upload_slot_ptrs(Qwen4Session *s, Qwen4Session **slots, int n
             u[(91 + as) * Q4_RC03_STRIDE + j] = (uint64_t)sj->d_idx_k_pool[as];
         }
         u[101 * Q4_RC03_STRIDE + j] = (uint64_t)sj->d_cell_pos3d;
+        u[102 * Q4_RC03_STRIDE + j] = (uint64_t)sj->d_logits;
         p[j] = (int32_t)sj->pos;
         d[j] = 1;
     }
@@ -1384,11 +1890,13 @@ static int q4_rc03_ple_conv_slots(Qwen4Session *s, const Q4CudaLayer *L, int n_s
 
 static int q4_rc03_gdn_slots_off(Qwen4Session *s, const Q4CudaLayer *L, int slot_off, int n_slots,
                                  int64_t qkv_stride, int64_t conv_dim, int64_t ba_stride,
-                                 int64_t alpha_off, int ba_merged) {
+                                 int64_t alpha_off, int ba_merged,
+                                 int fuse_norm_gate, PcBuffer z_buf, int64_t z_stride, int64_t z_off) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     int rs = L->recr_slot;
     int64_t n_kh = hp->ssm_group_count;
     int64_t n_vh = hp->ssm_dt_rank;
+    int64_t val_dim = n_vh * 128LL;
     int64_t n_kh_arg = s->gdn_kv_grouped ? -n_kh : n_kh;
     uint64_t ch_ptrs_boff = (uint64_t)((1  + rs) * Q4_RC03_STRIDE + slot_off) * sizeof(uint64_t);
     uint64_t st_ptrs_boff = (uint64_t)((31 + rs) * Q4_RC03_STRIDE + slot_off) * sizeof(uint64_t);
@@ -1396,7 +1904,7 @@ static int q4_rc03_gdn_slots_off(Qwen4Session *s, const Q4CudaLayer *L, int slot
     uint64_t conv_boff    = (uint64_t)slot_off * (uint64_t)conv_dim * sizeof(float);
     uint64_t ba_boff      = (uint64_t)slot_off * (uint64_t)ba_stride * sizeof(float);
     uint64_t al_boff      = (uint64_t)slot_off * (uint64_t)n_vh * sizeof(float);
-    uint64_t ho_boff      = (uint64_t)slot_off * (uint64_t)(n_vh * 128LL) * sizeof(float);
+    uint64_t ho_boff      = (uint64_t)slot_off * (uint64_t)val_dim * sizeof(float);
 
     PcArg acl[8] = {
         a_int(n_slots), a_int(qkv_stride), a_f32(hp->rms_eps),
@@ -1408,27 +1916,35 @@ static int q4_rc03_gdn_slots_off(Qwen4Session *s, const Q4CudaLayer *L, int slot
     };
     if (q4_call(s, Q4K_GDN_CONV_L2_BATCHED, (int64_t)n_slots * 64LL, 8, acl)) return 1;
 
+    int fast_head = (ba_merged && s->gdn_use_bf16) ? 1 : 0;
+    int do_fuse   = (fast_head && fuse_norm_gate && z_buf != 0 && z_stride >= 4096 &&
+                     hp->ssm_state_size == 128 && fabsf(hp->rms_eps - 1e-6f) < 1e-9f) ? 1 : 0;
+    uint64_t z_view_boff = ((uint64_t)slot_off * (uint64_t)z_stride + (uint64_t)z_off) * sizeof(float);
+    int64_t  z_view_cnt  = (int64_t)(n_slots - 1) * z_stride + val_dim;
     PcArg ast[17] = {
-        a_int(n_slots), a_int(n_kh_arg), a_int(n_vh),
+        a_int(fast_head ? -n_slots : n_slots), a_int(n_kh_arg), a_int(n_vh),
         a_int(conv_dim), a_int(ba_stride), a_int(alpha_off),
-        a_int(ba_merged ? 0 : 1), a_int(s->gdn_use_bf16 ? 1 : 0),
+        a_int(do_fuse ? z_stride : (ba_merged ? 0 : 1)), a_int(s->gdn_use_bf16 ? 1 : 0),
         a_view(s->d_conv_out,   conv_boff,    (int64_t)n_slots * conv_dim),
         a_view(s->d_ba_buf,     ba_boff,      (int64_t)n_slots * ba_stride),
-        a_view(s->d_alpha_buf,  al_boff,      (int64_t)n_slots * n_vh),
+        do_fuse ? a_view(z_buf, z_view_boff,  z_view_cnt) : a_view(s->d_alpha_buf, al_boff, (int64_t)n_slots * n_vh),
         a_view(L->ssm_a,        0,            n_vh),
         a_view(L->ssm_dt_bias,  0,            n_vh),
         a_view(s->d_slot_ptrs,  st_ptrs_boff, n_slots),
         a_view(0,               0,            0),
-        a_view(0,               0,            0),
-        a_view(s->d_gdn_raw_ho, ho_boff,      (int64_t)n_slots * n_vh * 128LL)
+        do_fuse ? a_view(L->ssm_norm, 0, 128) : a_view(0, 0, 0),
+        a_view(do_fuse ? s->d_gdn_out : s->d_gdn_raw_ho, ho_boff, (int64_t)n_slots * val_dim)
     };
-    return q4_call(s, Q4K_GDN_STEP_BATCHED_BF16, (int64_t)n_slots * n_vh * 8LL, 17, ast);
+    return q4_call(s, Q4K_GDN_STEP_BATCHED_BF16,
+                   fast_head ? ((int64_t)n_slots * n_vh) : ((int64_t)n_slots * n_vh * 8LL), 17, ast);
 }
 
 static int q4_rc03_gdn_slots(Qwen4Session *s, const Q4CudaLayer *L, int n_slots,
                              int64_t qkv_stride, int64_t conv_dim, int64_t ba_stride,
-                             int64_t alpha_off, int ba_merged) {
-    return q4_rc03_gdn_slots_off(s, L, 0, n_slots, qkv_stride, conv_dim, ba_stride, alpha_off, ba_merged);
+                             int64_t alpha_off, int ba_merged,
+                             int fuse_norm_gate, PcBuffer z_buf, int64_t z_stride, int64_t z_off) {
+    return q4_rc03_gdn_slots_off(s, L, 0, n_slots, qkv_stride, conv_dim, ba_stride, alpha_off, ba_merged,
+                                 fuse_norm_gate, z_buf, z_stride, z_off);
 }
 
 static int q4_rc03_qsa_slots_off(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session **slots,
@@ -1673,11 +2189,15 @@ static int q4_tbo_attn_scan(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session 
         int64_t qkv_st = qkv_m ? (conv_dim + val_dim) : conv_dim;
         int64_t ba_st  = ba_m  ? (2 * n_vh) : n_vh;
         int64_t al_off = ba_m  ? n_vh : 0;
-        if (q4_rc03_gdn_slots_off(s, L, slot_off, nb, qkv_st, conv_dim, ba_st, al_off, ba_m)) return 1;
-        int64_t total_heads = (int64_t)nb * n_vh;
         PcBuffer z_buf   = qkv_m ? s->d_qkv_buf : s->d_z_buf;
         int64_t z_stride = qkv_m ? (conv_dim + val_dim) : val_dim;
         int64_t z_off    = qkv_m ? conv_dim : 0;
+        int can_fuse_ng  = (ba_m && s->gdn_use_bf16 && z_stride >= 4096 &&
+                            hp->ssm_state_size == 128 && fabsf(hp->rms_eps - 1e-6f) < 1e-9f) ? 1 : 0;
+        if (q4_rc03_gdn_slots_off(s, L, slot_off, nb, qkv_st, conv_dim, ba_st, al_off, ba_m,
+                                  can_fuse_ng, z_buf, z_stride, z_off)) return 1;
+        if (can_fuse_ng) return 0;
+        int64_t total_heads = (int64_t)nb * n_vh;
         uint64_t ho_boff = (uint64_t)slot_off * (uint64_t)val_dim * sizeof(float);
         uint64_t z_boff  = (uint64_t)slot_off * (uint64_t)z_stride * sizeof(float);
         PcArg anorm[12] = {
@@ -1865,13 +2385,23 @@ static int q4_emit_step_slots_tbo(Qwen4Session *s, Qwen4Session **slots, int n_s
                            0, s->d_cur, s->d_hc_inject)) return -1;
 
     if (q4_launch_mm(s, &s->output, s->d_cur, 0, s->d_logits, 0, n_slots, 1.0f, 0)) return -1;
-    for (int j = 1; j < n_slots; j++) {
+    if (n_slots > 1 && (vocab & 3) == 0) {
+        uint64_t lg_boff = (uint64_t)(102 * Q4_RC03_STRIDE) * sizeof(uint64_t);
         PcArg acp[5] = {
-            a_int(vocab), a_int((int64_t)j * vocab), a_int(0),
+            a_int(vocab), a_int(0), a_int(-n_slots),
             a_view(s->d_logits, 0, (int64_t)n_slots * vocab),
-            a_view(slots[j]->d_logits, 0, vocab)
+            a_view(s->d_slot_ptrs, lg_boff, (int64_t)n_slots * 2LL)
         };
-        if (q4_call(s, Q4K_COPY_F32, vocab, 5, acp)) return -1;
+        if (q4_call(s, Q4K_COPY_F32, (int64_t)(n_slots - 1) * (vocab >> 2), 5, acp)) return -1;
+    } else {
+        for (int j = 1; j < n_slots; j++) {
+            PcArg acp[5] = {
+                a_int(vocab), a_int((int64_t)j * vocab), a_int(0),
+                a_view(s->d_logits, 0, (int64_t)n_slots * vocab),
+                a_view(slots[j]->d_logits, 0, vocab)
+            };
+            if (q4_call(s, Q4K_COPY_F32, vocab, 5, acp)) return -1;
+        }
     }
     s->pend_moe_comb.active = 0;
     s->ring_hc_written      = 0;

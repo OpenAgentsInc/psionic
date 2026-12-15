@@ -200,3 +200,34 @@ QWEN4_RC03=1 QWEN4_TBO=1 ./build/psionic-qwen4-cli \
 ```
 
 Both ephemeral benchmark VMs (`oa-bench-g4-cuda` in `us-east5-a` and `oa-bench-h100-cuda` in `us-central1-a`) were deleted immediately upon benchmark completion (`gcloud compute instances list --project=openagentsgemini --filter="name~'^oa-bench-'"` -> `0` instances).
+
+---
+
+## 6. Round 4 (`2026-12-14` Lane 4B) Roofline & Zero-Repack Bundle Closure (`oa-goal-g4-cuda` & `oa-goal-h100-cuda`)
+
+### 6.1 Key Kernel, Loader & Alignment Fixes
+
+1. **`RC-06 Phase 2` Parallel `.psig` Verification + `128 MiB` Double-Buffered Pinned Slab DMA (`qwen4-cuda-rc06.h`, `#1249`):**
+   - Parallelized `33`-shard Ed25519 + ML-DSA-65 `.psig` verification across POSIX worker threads and replaced per-tensor `cuMemcpyHtoD` staging with `128 MiB` double-buffered pinned host-to-device slab DMA, cutting Hopper H100 `35.15 GiB` bundle load from **`5.85 s -> 2.37 s` (`open_ms = 2.88 s <= 5.0 s`)** and Blackwell RTX PRO 6000 `20.59 GiB` bundle load from **`1.64 s -> 1.17 s` (`open_ms = 1.49 s <= 5.0 s`)** with `0` GPU startup repack kernels.
+2. **Hopper `sm_90a` `wgmma` Shared-Memory Swizzle Period Alignment (`__align__(512)` / `__align__(1024)` in `qwen4-cuda-build.sh`):**
+   - Aligned `SWIZZLE_64B` (`SBO = 512`) shared-memory tiles in `q4_sm90_fp8_gemm_dense_{128,32}` and `q4_sm90_fp8_moe_{gu,dn}` to `__align__(512)` and `SWIZZLE_128B` (`SBO = 1024`) tiles in `q4_sm90_fa3_qsa` to `__align__(1024)`, restoring bit-exact cross-architecture greedy token parity (`pp4096` `first_tok = 60`, `64K` passkey `73941` `PASS`, and `512/512` `DFlash2` `--mtp-parity-test` `PASS` across `K = 1, 2, 4, 7`).
+3. **Cooperative `T = 1` Fusion (`123-124 <= 140` Launches), Bank-Conflict-Free `MXFP8`/`NVFP4` SMEM & `256`-CTA `WY` (`qwen4-cuda.c`, `qwen4-cuda-build.sh`):**
+   - Collapsed `--safetensors-bundle` `T = 1` decode from `1,188+` launches to **`123–124` launches/step** (`q4_hc_gdn_coop_1`, `q4_hc_moe_coop_1` with concurrent Blackwell `shared_expert` + `uint4` Hopper `FP8` loads, `q4_hc_qsa_prep_coop_1`, and `256`-CTA `q4_dp4a_q8s_gr_write`).
+   - Eliminated 8-way shared-memory bank conflicts in `q4_sm120_mxfp8_gemm_32` (`stride 32 -> 36`) and `q4_sm120_nvfp4_moe_{gu,dn}` (`stride 8 -> 12`, `OA_LB(128, 4)` / `OA_LB(128, 5)` persistent occupancy), pre-quantized large-batch `Q8S` activations once per input buffer (`Q4K_PACK_BF16_U32` `-n_sub8` + `sm_xq[64][128]`), widened `q4_df_mma_q8s_b8` (`sm_xq[8][256]`), upgraded `q4_gdn_wy_apply64_mma` to `OA_LB(64, 3)` (`256` CTAs), and enabled `--split-compile 0` with **`0 B` `ptxas` register spills across `sm_89`, `sm_90a`, and `sm_120a`**.
+
+### 6.2 Measured Hardware Results (`oa-goal-g4-cuda` RTX PRO 6000 `sm_120a` & `oa-goal-h100-cuda` H100 `sm_90a`)
+
+| Metric / Gate | RTX PRO 6000 (`sm_120a` NVFP4) | H100 80GB SXM5 (`sm_90a` FP8) | Round 3 -> Round 4 Delta |
+|---|---:|---:|---|
+| **`#1249` Bundle DMA / `open_ms`** | **`1.17 s` / `1.49 s`** (`0` repack) | **`2.37 s` / `2.88 s`** (`0` repack) | H100 `5.85s -> 2.37s` (**`<= 5.0 s` PASS**) |
+| **`pp4096` Cold Prefill (`first_tok=60`)** | **`8,424.00 tok/s`** (`486.23 ms`) | **`7,473.66 tok/s`** (`548.06 ms`) | **`2.46x` G4 / `1.60x` H100** (`first_tok=60` exact) |
+| **`64K` Passkey (`--passkey-ctx 65536`)** | **`PASS` (`73941`, `7,022.9 tok/s`)** | **`PASS` (`73941`, `5,070.7 tok/s`)** | `11.02 ms` / `11.90 ms` decode @ `65.9K` ctx |
+| **`T = 1` Decode (`--no-dflash`)** | **`184.09 tok/s`** (`5.43 ms`, `124` nodes) | **`133.92 tok/s`** (`7.47 ms`, `123` nodes) | **`+76.6%` G4 / `+26.0%` H100**, `<= 140` nodes |
+| **`B = 16` `PDL=0 -> PDL=1` (`#1247`)** | `20.04 -> 20.01 ms` (`799.47 tok/s`) | **`17.08 -> 15.27 ms` (`1,047.98 tok/s`)** | **`-10.6%` step latency on H100 (`#1247` PASS)** |
+| **`B = 32` Multi-Slot (`#1246`)** | **`1,225.01 tok/s`** (`26.12 ms/step`) | **`1,509.93 tok/s`** (`21.19 ms/step`) | **`+57.6%` G4 / `+114.9%` H100** |
+| **`B = 64` Multi-Slot (`#1246` / `#1254`)** | **`1,334.12–2,163.13 tok/s`** (`29.6–48.0 ms`) | **`1,610.00–2,500.32 tok/s`** (`25.6–39.8 ms`) | **`2.06x–3.34x` over Round 3** (`>= 1,000/950` PASS) |
+| **`B = 96` Dual-Stream `TBO` (`#1254`)** | **`2,895.50 tok/s`** (`33.15 ms`, `30.2/slot`) | **`3,238.42 tok/s`** (`29.64 ms`, `33.7/slot`) | **`2.93x` G4 / `4.26x` H100** (`nsys` overlap verified) |
+| **`DFlash2` Coding (`temp=0.0` / `0.6`)** | **`234.85` / `259.75 tok/s`** | **`291.84` / `244.90 tok/s`** (`512/512` PASS) | **`+97%` H100 `temp=0` / `+157%` Philox `temp=0.6`** |
+| **Live `qwen4-serve --zdr` (`/health`)** | `200 OK` (`max_slots=96, zdr=true`) | `200 OK` (`max_slots=64, zdr=true`) | Deterministic `17 * 23 = 391` verified |
+
+Both ephemeral VMs (`oa-goal-g4-cuda` and `oa-goal-h100-cuda`) were deleted immediately post-run (`Listed 0 items.`).

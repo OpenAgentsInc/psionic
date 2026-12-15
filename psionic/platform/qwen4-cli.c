@@ -190,10 +190,11 @@ static double cosine_sim(const float *a, const float *b, int n, float *out_max_a
 }
 
 /* Gate 2A: QSA block-selection parity vs #authority q4_qsa_select_cells + dense parity + flat decode scaling */
-static int run_qsa_parity_test(const char *model_path, const char *kernel_path, int max_ctx) {
+static int run_qsa_parity_test(const char *model_path, const char *bundle_dir, const char *kernel_path, int max_ctx) {
     int want_ctx = max_ctx >= 65536 ? max_ctx : 66048;
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.max_ctx = want_ctx;
     opts.disable_qsa = 0;
@@ -322,9 +323,10 @@ static int run_qsa_parity_test(const char *model_path, const char *kernel_path, 
     return 0;
 }
 /* Gate 2B: Live N-token needle-in-a-haystack passkey retrieval (e.g. --passkey-ctx 65536) */
-static int run_passkey_test(const char *model_path, const char *kernel_path, int target_ctx) {
+static int run_passkey_test(const char *model_path, const char *bundle_dir, const char *kernel_path, int target_ctx) {
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.max_ctx = target_ctx + 1024;
     opts.disable_qsa = 0;
@@ -414,10 +416,11 @@ static int run_passkey_test(const char *model_path, const char *kernel_path, int
 }
 
 /* Gate 3: Multi-turn hybrid prefix cache (>2K shared prefix, >95% hit, exact 0 diff vs cold prefill!) */
-static int run_prefix_cache_test(const char *model_path, const char *kernel_path,
+static int run_prefix_cache_test(const char *model_path, const char *bundle_dir, const char *kernel_path,
                                  const char *dflash_dir, int no_dflash) {
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.dflash_dir = dflash_dir;
     opts.no_dflash = no_dflash;
@@ -516,12 +519,13 @@ static int run_prefix_cache_test(const char *model_path, const char *kernel_path
 }
 
 /* Gate 4: MTP bit-exact greedy invariance & speedup across K = 1..3 vs --no-mtp */
-static int run_mtp_parity_test(const char *model_path, const char *mtp_path, const char *kernel_path,
+static int run_mtp_parity_test(const char *model_path, const char *bundle_dir, const char *mtp_path, const char *kernel_path,
                                const char *dflash_dir, int no_dflash,
                                const char *lora_path, float lora_scale, int n_gen) {
     if (n_gen < 128) n_gen = 128;
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.mtp_path = mtp_path;
     opts.kernel_path = kernel_path;
     opts.dflash_dir = dflash_dir;
@@ -643,7 +647,7 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
 }
 
 /* Unified Phase 0/1 JSON benchmark gate (--bench-suite <out.json>) */
-static int run_bench_suite(const char *model_path, const char *mtp_path, const char *kernel_path,
+static int run_bench_suite(const char *model_path, const char *bundle_dir, const char *mtp_path, const char *kernel_path,
                            const char *dflash_dir, int no_dflash,
                            const char *lora_path, float lora_scale,
                            int max_ctx, int draft_k, int no_mtp, int disable_qsa,
@@ -651,6 +655,7 @@ static int run_bench_suite(const char *model_path, const char *mtp_path, const c
     int eff_k = no_mtp ? 0 : (draft_k > 0 ? draft_k : (dflash_dir ? 7 : (mtp_path ? 2 : 0)));
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.mtp_path = no_mtp ? NULL : mtp_path;
     opts.dflash_dir = no_mtp ? NULL : dflash_dir;
@@ -951,7 +956,7 @@ static const char *const k_qz_eval_prompts[64] = {
     "Explain the role of the Jacobian determinant when changing variables in a double integral."
 };
 
-static int run_qz_eval(const char *model_path, const char *kernel_path,
+static int run_qz_eval(const char *model_path, const char *bundle_dir, const char *kernel_path,
                        const char *lora_path, const char *lora_ref_path, float lora_scale,
                        int max_ctx, int disable_qsa, const char *out_json_path) {
     if (!lora_path || !lora_path[0]) {
@@ -960,6 +965,7 @@ static int run_qz_eval(const char *model_path, const char *kernel_path,
     }
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.mtp_path = NULL;
     opts.max_ctx = max_ctx > 0 ? max_ctx : 2048;
@@ -1247,19 +1253,19 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (do_qsa_parity)   return run_qsa_parity_test(model_path, kernel_path, max_ctx);
-    if (passkey_ctx > 0) return run_passkey_test(model_path, kernel_path, passkey_ctx);
-    if (do_prefix_test)  return run_prefix_cache_test(model_path, kernel_path, dflash_dir, no_dflash);
-    if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale, n_predict);
+    if (do_qsa_parity)   return run_qsa_parity_test(model_path, bundle_dir, kernel_path, max_ctx);
+    if (passkey_ctx > 0) return run_passkey_test(model_path, bundle_dir, kernel_path, passkey_ctx);
+    if (do_prefix_test)  return run_prefix_cache_test(model_path, bundle_dir, kernel_path, dflash_dir, no_dflash);
+    if (do_mtp_test)     return run_mtp_parity_test(model_path, bundle_dir, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale, n_predict);
     char resolved_df[1024] = {0};
     int auto_df = (!no_mtp && qwen4_dflash_resolve_dir(model_path, dflash_dir, no_dflash || (mtp_path && mtp_path[0]), resolved_df, sizeof(resolved_df)));
     if (no_mtp) { mtp_path = NULL; dflash_dir = NULL; no_dflash = 1; draft_k = 0; }
     else if (!draft_k_set && auto_df) draft_k = 7;
     else if (!draft_k_set && mtp_path) draft_k = 2;
 
-    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale,
+    if (do_bench_suite)  return run_bench_suite(model_path, bundle_dir, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale,
                                                 max_ctx, draft_k, no_mtp, disable_qsa, bench_suite_out);
-    if (do_qz_eval)      return run_qz_eval(model_path, kernel_path, lora_path, lora_ref_path, lora_scale,
+    if (do_qz_eval)      return run_qz_eval(model_path, bundle_dir, kernel_path, lora_path, lora_ref_path, lora_scale,
                                             max_ctx, disable_qsa, qz_eval_out);
 
     Qwen4SessionOpts opts = {0};

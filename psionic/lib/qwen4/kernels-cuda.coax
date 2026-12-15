@@ -18497,7 +18497,7 @@ q4_hc_moe_coop_1 :: (item:int,n_ctas:int,apply_combine:int,merged_down:int,split
 
     // Stage 4: `router_logits [r_stride]` (`129` CTAs) + `shexp_gu [n_ff_exp]` (`16` CTAs) IN ONE PARALLEL WAVE!
     r_pairs:=(r_stride+1)>>1;
-    sh_tiles:=ifx has_shexp!=0 then (n_ff_exp+31)>>5 else 0;
+    sh_tiles:=ifx has_shexp!=0 && sh_gu_mode<10 then (n_ff_exp+31)>>5 else 0;
     tot_st4:=r_pairs+sh_tiles;
     st4_iters:=(tot_st4+n_ctas-1)/n_ctas;
     for st4_itr:0..<st4_iters {
