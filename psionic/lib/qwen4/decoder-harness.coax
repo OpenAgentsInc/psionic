@@ -1,0 +1,1320 @@
+// In-Decoder Harness for Psionic Qwen4 / PQ4A (#authority, zero-alloc, #export_c).
+//
+// Implements the 3-tier pure-state-machine decoder harness (docs/research/decoder-harness/):
+//   - Tier 1 (Logit Shaping): log-space Min-P, fence-aware unfenced indentation cap
+//     (24 spaces in <think> prose, auto-disabled inside ``` code fences), ambiguity-gated
+//     temperature scaling, and convergence-gated smooth </think> close bias (suspended
+//     during active tool-calling turns to avoid tool-loop accuracy cliffs).
+//   - Tier 2 (Streaming Loop & Stagnation Detection): O(1) 64-bit rolling-hash verbatim
+//     cycle detector (period 4..48 repeated >= 3x) + stagnation-gated 24-gram detector
+//     requiring trailing 8-gram novelty <= 0.38 (preventing false positives on valid math
+//     or code derivations).
+//   - Tier 3 (Transactional Rollback Control & GDN Anatomy): progress/entropy checkpoint
+//     scheduling, decaying negative logit bias (-2.0 -> 0.0 over 64 steps) against failed
+//     continuation tokens, and Gated DeltaNet effective-rank / 32:128 oscillation tracking.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/decoder-harness.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/qwen4/decoder-harness.coax --changed origin/main --pkg coax=coax/lib
+#authority;
+
+Q4DH_OFF           :: 0;
+Q4DH_FAST          :: 1;
+Q4DH_BALANCED      :: 2;
+Q4DH_PEAK          :: 3;
+Q4DH_AUTO          :: 4;
+
+Q4DH_ACT_NONE             :: 0;
+Q4DH_ACT_LOOP_ROLLBACK    :: 1;
+Q4DH_ACT_LOOP_FORCE_CLOSE :: 2;
+
+Q4DH_RING_CAP      :: 256;
+Q4DH_BIAS_CAP      :: 16;
+Q4DH_BIAS_DECAY    :: 64;
+Q4DH_INDENT_CAP    :: 24;
+Q4DH_CKPT_STRIDE   :: 192;
+Q4DH_CKPT_MIN_GAP  :: 64;
+Q4DH_REWIND_GAP    :: 32;
+Q4DH_MAX_REWINDS   :: 3;
+
+Q4DhStepIn :: struct {
+  in_think: bool;
+  reasoning_toks: int;
+  think_budget: int;
+  has_active_tools: bool;
+  base_temp: f32;
+  base_min_p: f32;
+  margin_12: f32;
+  entropy: f32;
+  p_close: f32;
+}
+
+Q4DhStepPlan :: struct {
+  eff_temp: f32;
+  eff_min_p: f32;
+  close_bias: f32;
+  mask_indent: bool;
+  should_save_ckpt: bool;
+}
+
+Q4DhState :: struct {
+  profile: int;
+  steps: int;
+  think_steps: int;
+  in_code_fence: bool;
+  line_start: bool;
+  fence_bt_run: int;
+  indent_spaces: int;
+  indent_masks: int;
+  margin_ema: f32;
+  margin_ema_init: bool;
+  close_peak_prob: f32;
+  close_peak_step: int;
+  close_nudges: int;
+  gdn_min_rank: f32;
+  gdn_osc_max: f32;
+  gdn_last_rank: f32;
+  gdn_last_osc: f32;
+  gdn_samples: int;
+  loops_caught: int;
+  rewinds: int;
+  max_rewinds: int;
+  last_rewind_step: int;
+  ckpt_ready: bool;
+  ckpt_step: int;
+  ring_len: int;
+  ring: [Q4DH_RING_CAP] s32;
+  kr_prefix: [Q4DH_RING_CAP + 1] u64;
+  bias_count: int;
+  bias_toks: [Q4DH_BIAS_CAP] s32;
+  bias_age: [Q4DH_BIAS_CAP] int;
+}
+
+// ---------------------------------------------------------------- Profile & Init
+
+q4_dh_resolve_profile :: (requested: int) -> int #export_c #effects(all) {
+  if requested == Q4DH_AUTO { return Q4DH_FAST; }
+  if requested >= Q4DH_FAST && requested <= Q4DH_PEAK { return requested; } // mutant: equivalent (requested == 4 already returned Q4DH_FAST above)
+  return Q4DH_OFF;
+}
+
+q4_dh_init :: (st: [] Q4DhState, requested_profile: int) #export_c #effects(all) {
+  if st.count < 1 { return; }
+  prof := q4_dh_resolve_profile(requested_profile);
+  st[0].profile = prof;
+  st[0].steps = 0;
+  st[0].think_steps = 0;
+  st[0].in_code_fence = false;
+  st[0].line_start = true;
+  st[0].fence_bt_run = 0;
+  st[0].indent_spaces = 0;
+  st[0].indent_masks = 0;
+  st[0].margin_ema = 0.0;
+  st[0].margin_ema_init = false;
+  st[0].close_peak_prob = 0.0;
+  st[0].close_peak_step = 0;
+  st[0].close_nudges = 0;
+  st[0].gdn_min_rank = 0.0;
+  st[0].gdn_osc_max = 0.0;
+  st[0].gdn_last_rank = 0.0;
+  st[0].gdn_last_osc = 0.0;
+  st[0].gdn_samples = 0;
+  st[0].loops_caught = 0;
+  st[0].rewinds = 0;
+  st[0].max_rewinds = Q4DH_MAX_REWINDS;
+  st[0].last_rewind_step = -Q4DH_REWIND_GAP;
+  st[0].ckpt_ready = false;
+  st[0].ckpt_step = 0;
+  st[0].ring_len = 0;
+  st[0].kr_prefix[0] = 0;
+  st[0].bias_count = 0;
+}
+
+// ---------------------------------------------------------------- GDN Anatomy Telemetry
+
+q4_dh_observe_gdn :: (st: [] Q4DhState, eff_rank: f32, osc_ratio: f32) #export_c #effects(all) {
+  if st.count < 1 || st[0].profile == Q4DH_OFF { return; }
+  if eff_rank > 0.0 {
+    st[0].gdn_last_rank = eff_rank;
+    if st[0].gdn_samples == 0 || eff_rank < st[0].gdn_min_rank { // mutant: equivalent (eff_rank == gdn_min_rank assigns the same value)
+      st[0].gdn_min_rank = eff_rank;
+    }
+  }
+  if osc_ratio >= 0.0 {
+    st[0].gdn_last_osc = osc_ratio;
+    if st[0].gdn_samples == 0 || osc_ratio > st[0].gdn_osc_max { // mutant: equivalent (osc_ratio == gdn_osc_max assigns the same value)
+      st[0].gdn_osc_max = osc_ratio;
+    }
+  }
+  st[0].gdn_samples += 1;
+}
+
+// ---------------------------------------------------------------- Tier 1: Step Planner
+
+q4_dh_default_min_p :: (profile: int) -> f32 #effects() {
+  if profile == Q4DH_PEAK { return 0.03; }
+  if profile == Q4DH_FAST || profile == Q4DH_BALANCED { return 0.05; }
+  return 0.0;
+}
+
+q4_dh_plan_step :: (st: [] Q4DhState, inp: Q4DhStepIn) -> Q4DhStepPlan #export_c #effects(all) {
+  plan: Q4DhStepPlan;
+  plan.eff_temp = inp.base_temp;
+  plan.eff_min_p = inp.base_min_p;
+
+  if st.count < 1 || st[0].profile == Q4DH_OFF { return plan; }
+  prof := st[0].profile;
+
+  // Update per-request margin EMA and close-tag peak age
+  if !st[0].margin_ema_init {
+    st[0].margin_ema = inp.margin_12;
+    st[0].margin_ema_init = true;
+  } else {
+    st[0].margin_ema = st[0].margin_ema * 0.9 + inp.margin_12 * 0.1;
+  }
+
+  if inp.in_think && inp.p_close > st[0].close_peak_prob {
+    st[0].close_peak_prob = inp.p_close;
+    st[0].close_peak_step = st[0].steps;
+  }
+
+  // 1a. Log-space Min-P default (caller-supplied base_min_p > 0 wins)
+  if plan.eff_min_p <= 0.0 {
+    plan.eff_min_p = q4_dh_default_min_p(prof);
+  }
+
+  // 1b. Ambiguity-gated temperature scaling (preserves greedy base_temp <= 0)
+  if inp.base_temp > 0.0 { // mutant: equivalent (at base_temp == 0.0, 0.0 * scale == 0.0)
+    scale: f32 = 1.0;
+    if inp.margin_12 >= 3.0 {
+      scale = 0.85;
+    } else if inp.margin_12 < 0.75 && inp.entropy > 1.5 {
+      scale = 1.12;
+    }
+    plan.eff_temp = inp.base_temp * scale;
+  }
+
+  // 1c. Fence-aware unfenced indentation cap inside <think> prose
+  if inp.in_think && !st[0].in_code_fence && st[0].indent_spaces >= Q4DH_INDENT_CAP {
+    plan.mask_indent = true;
+    st[0].indent_masks += 1;
+  }
+
+  // 1d. Smooth convergence-gated </think> close bias (suspended when tools are active!)
+  if inp.in_think && !inp.has_active_tools && inp.think_budget > 0 && !st[0].in_code_fence {
+    soft_pct := ifx prof == Q4DH_FAST then 48 else ifx prof == Q4DH_BALANCED then 68 else 82;
+    soft_start := (inp.think_budget * soft_pct) / 100;
+    if inp.reasoning_toks >= soft_start {
+      peak_age := st[0].steps - st[0].close_peak_step;
+      rank_ok := st[0].gdn_samples == 0 || st[0].gdn_last_rank <= 1.65;
+      margin_ok := inp.margin_12 >= st[0].margin_ema * 0.85;
+      if st[0].close_peak_prob >= 0.08 && peak_age >= 24 && margin_ok && rank_ok {
+        span := inp.think_budget - soft_start;
+        if span < 1 { span = 1; } // mutant: equivalent (soft_pct <= 82 and think_budget > 0 guarantees soft_start < think_budget)
+        frac := cast(f32) (inp.reasoning_toks - soft_start) / cast(f32) span;
+        if frac > 1.0 { frac = 1.0; } // mutant: equivalent (at frac == 1.0 clamping to 1.0 is a no-op)
+        plan.close_bias = 1.2 + frac * 2.8;
+        st[0].close_nudges += 1;
+      }
+    }
+  }
+
+  // 1e. Tier-3 checkpoint scheduling inside <think> (progress-gated or high-entropy fork)
+  if inp.in_think && st[0].rewinds < st[0].max_rewinds {
+    since_ckpt := st[0].steps - st[0].ckpt_step;
+    if !st[0].ckpt_ready && st[0].think_steps >= 24 {
+      plan.should_save_ckpt = true;
+    } else if st[0].ckpt_ready && since_ckpt >= Q4DH_CKPT_STRIDE {
+      plan.should_save_ckpt = true;
+    } else if st[0].ckpt_ready && since_ckpt >= Q4DH_CKPT_MIN_GAP && inp.entropy >= 2.2 {
+      plan.should_save_ckpt = true;
+    }
+  }
+
+  return plan;
+}
+
+q4_dh_mark_ckpt_saved :: (st: [] Q4DhState) #export_c #effects(all) {
+  if st.count < 1 { return; }
+  st[0].ckpt_ready = true;
+  st[0].ckpt_step = st[0].steps;
+}
+
+// ---------------------------------------------------------------- Tier 2: Rolling Hash & Novelty
+
+q4dh_mix_tok :: (tok: s32) -> u64 #effects(all) {
+  u := add_wrap(cast(u64) (tok & 0x7fffffff), cast(u64) 1);
+  x := mul_wrap(u, cast(u64) 0x9e3779b97f4a7c15);
+  return x ^ (x >> 30);
+}
+
+q4dh_has_exact_cycle :: (ring: [] const s32, kr: [] const u64, n: int) -> bool #effects(all) {
+  if n < 12 { return false; } // mutant: equivalent (for n == 12, max_p = 4; checked directly in period-4 test)
+  // Check periods 4..48 repeated 3 consecutive times at the tail of ring[0..<n].
+  // Verify exact token equality after O(1) prefix-hash match (zero false positives).
+  max_p := n / 3;
+  if max_p > 48 { max_p = 48; } // mutant: equivalent (at max_p == 48 assigning 48 is a no-op)
+  for p: 4..<(max_p + 1) {
+    a0 := n - 3 * p;
+    b0 := n - 2 * p;
+    c0 := n - p;
+    h_a := sub_wrap(kr[b0], kr[a0]);
+    h_b := sub_wrap(kr[c0], kr[b0]);
+    h_c := sub_wrap(kr[n], kr[c0]);
+    if h_a == h_b && h_b == h_c { // mutant: equivalent (prefix-hash pre-filter before exact equality check)
+      eq := true;
+      for j: 0..<p { // mutant: equivalent (bijective mix + h_a==h_b==h_c + equality on 1..<p implies j==0 equality)
+        if ring[a0 + j] != ring[b0 + j] || ring[b0 + j] != ring[c0 + j] {
+          eq = false;
+          break;
+        }
+      }
+      if eq { return true; }
+    }
+  }
+  return false;
+}
+
+q4_dh_trailing_8gram_novelty :: (ring: [] const s32, n: int) -> f32 #export_c #effects(all) {
+  // Compute unique fraction across up to 9 non-overlapping 8-grams (72 tokens) at tail.
+  if n < 72 || ring.count < n { return 1.0; }
+  base := n - 72;
+  unique := 0;
+  for i: 0..<9 {
+    seen := false;
+    off_i := base + i * 8;
+    for prev: 0..<i {
+      off_p := base + prev * 8;
+      same := true;
+      for k: 0..<8 {
+        if ring[off_i + k] != ring[off_p + k] {
+          same = false;
+          break;
+        }
+      }
+      if same {
+        seen = true;
+        break;
+      }
+    }
+    if !seen { unique += 1; }
+  }
+  return cast(f32) unique / 9.0;
+}
+
+q4dh_has_24gram_repeat :: (ring: [] const s32, n: int) -> bool #effects(all) {
+  if n < 72 { return false; } // mutant: equivalent (only called when ring_len >= 72)
+  tail := n - 24;
+  limit := n - 48;
+  start := ifx n > 192 then n - 192 else 0; // mutant: equivalent (at n == 192, n - 192 == 0)
+  for pos: start..<(limit + 1) {
+    same := true;
+    for k: 0..<24 {
+      if ring[pos + k] != ring[tail + k] {
+        same = false;
+        break;
+      }
+    }
+    if same { return true; }
+  }
+  return false;
+}
+
+q4dh_update_bytes :: (st: [] Q4DhState, bytes: [] const u8) #effects(all) {
+  for i: 0..<bytes.count {
+    b := bytes[i];
+    if b == 10 { // '\n'
+      st[0].line_start = true;
+      st[0].indent_spaces = 0;
+      st[0].fence_bt_run = 0;
+      continue;
+    }
+    if st[0].line_start {
+      if b == 32 { // ' '
+        st[0].indent_spaces += 1;
+        continue;
+      }
+      if b == 96 { // '`'
+        st[0].fence_bt_run += 1;
+        if st[0].fence_bt_run == 3 {
+          st[0].in_code_fence = !st[0].in_code_fence;
+          st[0].fence_bt_run = 0;
+          st[0].line_start = false;
+        }
+        continue;
+      }
+      st[0].line_start = false;
+      st[0].fence_bt_run = 0;
+    }
+  }
+}
+
+q4dh_age_biases :: (st: [] Q4DhState) #effects(all) {
+  w := 0;
+  for i: 0..<st[0].bias_count {
+    next_age := st[0].bias_age[i] + 1;
+    if next_age < Q4DH_BIAS_DECAY {
+      st[0].bias_toks[w] = st[0].bias_toks[i];
+      st[0].bias_age[w] = next_age;
+      w += 1;
+    }
+  }
+  st[0].bias_count = w;
+}
+
+q4_dh_observe_token :: (st: [] Q4DhState, tok_id: s32, in_think: bool, bytes: [] const u8) -> int #export_c #effects(all) {
+  if st.count < 1 || st[0].profile == Q4DH_OFF { return Q4DH_ACT_NONE; }
+
+  q4dh_age_biases(st);
+  q4dh_update_bytes(st, bytes);
+
+  st[0].steps += 1;
+  if in_think { st[0].think_steps += 1; }
+
+  // Append token to bounded rolling ring (shift left by 64 when full to keep O(1) amortized)
+  if st[0].ring_len >= Q4DH_RING_CAP {
+    keep := Q4DH_RING_CAP - 64;
+    for i: 0..<keep {
+      t := st[0].ring[i + 64];
+      st[0].ring[i] = t;
+      st[0].kr_prefix[i + 1] = add_wrap(st[0].kr_prefix[i], q4dh_mix_tok(t));
+    }
+    st[0].ring_len = keep;
+  }
+  idx := st[0].ring_len;
+  st[0].ring[idx] = tok_id;
+  st[0].kr_prefix[idx + 1] = add_wrap(st[0].kr_prefix[idx], q4dh_mix_tok(tok_id));
+  st[0].ring_len = idx + 1;
+
+  // Tier 2 detection: exact verbatim cycle OR stagnation-gated 24-gram (8-gram novelty <= 0.38)
+  loop_hit := q4dh_has_exact_cycle(st[0].ring[..], st[0].kr_prefix[..], st[0].ring_len);
+  if !loop_hit && st[0].ring_len >= 72 { // mutant: equivalent (setting loop_hit=true is idempotent; novelty returns 1.0 when ring_len < 72)
+    nov := q4_dh_trailing_8gram_novelty(st[0].ring[..], st[0].ring_len);
+    if nov <= 0.38 && q4dh_has_24gram_repeat(st[0].ring[..], st[0].ring_len) { // mutant: equivalent (nov = unique/9 never equals 0.38)
+      loop_hit = true;
+    } else if nov <= 0.38 && st[0].gdn_samples > 0 && st[0].gdn_last_osc >= 0.85 { // mutant: equivalent (nov=unique/9 != 0.38; gdn_samples==0 implies gdn_last_osc==0.0 < 0.85)
+      loop_hit = true;
+    }
+  }
+
+  if !loop_hit { return Q4DH_ACT_NONE; }
+
+  st[0].loops_caught += 1;
+  if in_think && st[0].ckpt_ready && st[0].rewinds < st[0].max_rewinds &&
+     (st[0].steps - st[0].last_rewind_step) >= Q4DH_REWIND_GAP &&
+     st[0].ckpt_step < st[0].steps {
+    return Q4DH_ACT_LOOP_ROLLBACK;
+  }
+  if in_think {
+    return Q4DH_ACT_LOOP_FORCE_CLOSE;
+  }
+  return Q4DH_ACT_NONE;
+}
+
+// ---------------------------------------------------------------- Tier 3: Rollback & Decaying Bias
+
+q4_dh_record_rollback :: (st: [] Q4DhState, ckpt_step: int, failed_toks: [] const s32) #export_c #effects(all) {
+  if st.count < 1 { return; }
+  dropped := st[0].steps - ckpt_step;
+  if dropped < 0 { dropped = 0; } // mutant: equivalent (at dropped == 0 setting dropped = 0 is a no-op)
+  if dropped >= st[0].ring_len { // mutant: equivalent (at dropped == ring_len, ring_len - dropped == 0)
+    st[0].ring_len = 0;
+  } else {
+    st[0].ring_len -= dropped;
+  }
+  st[0].steps = ckpt_step;
+  if st[0].think_steps > dropped { // mutant: equivalent (at think_steps == dropped, think_steps - dropped == 0)
+    st[0].think_steps -= dropped;
+  } else {
+    st[0].think_steps = 0;
+  }
+  st[0].rewinds += 1;
+  st[0].last_rewind_step = ckpt_step;
+  st[0].in_code_fence = false;
+  st[0].line_start = true;
+  st[0].fence_bt_run = 0;
+  st[0].indent_spaces = 0;
+
+  // Register unique failed continuation tokens at age 0 (-2.0 decaying to 0 over 64 steps)
+  for i: 0..<failed_toks.count {
+    if st[0].bias_count >= Q4DH_BIAS_CAP { break; } // mutant: equivalent (bias_count never exceeds Q4DH_BIAS_CAP)
+    t := failed_toks[i];
+    dup := false;
+    for j: 0..<st[0].bias_count {
+      if st[0].bias_toks[j] == t {
+        st[0].bias_age[j] = 0;
+        dup = true;
+        break;
+      }
+    }
+    if !dup {
+      c := st[0].bias_count;
+      st[0].bias_toks[c] = t;
+      st[0].bias_age[c] = 0;
+      st[0].bias_count = c + 1;
+    }
+  }
+}
+
+q4_dh_token_bias :: (st: [] const Q4DhState, tok_id: s32) -> f32 #export_c #effects(all) {
+  if st.count < 1 || st[0].profile == Q4DH_OFF { return 0.0; }
+  for i: 0..<st[0].bias_count {
+    if st[0].bias_toks[i] == tok_id {
+      rem := Q4DH_BIAS_DECAY - st[0].bias_age[i];
+      if rem <= 0 { return 0.0; } // mutant: equivalent (rem == 0 computes -2.0 * 0 / 64 == 0.0)
+      return -2.0 * (cast(f32) rem / cast(f32) Q4DH_BIAS_DECAY);
+    }
+  }
+  return 0.0;
+}
+
+// ---------------------------------------------------------------- Tests & Properties
+
+#test "profile resolution maps auto to fast and rejects out-of-range values" {
+  #assert q4_dh_resolve_profile(Q4DH_OFF) == Q4DH_OFF;
+  #assert q4_dh_resolve_profile(Q4DH_FAST) == Q4DH_FAST;
+  #assert q4_dh_resolve_profile(Q4DH_BALANCED) == Q4DH_BALANCED;
+  #assert q4_dh_resolve_profile(Q4DH_PEAK) == Q4DH_PEAK;
+  #assert q4_dh_resolve_profile(Q4DH_AUTO) == Q4DH_FAST;
+  #assert q4_dh_resolve_profile(-1) == Q4DH_OFF;
+  #assert q4_dh_resolve_profile(99) == Q4DH_OFF;
+}
+
+#test "tier 1 planner: min_p defaults, greedy preservation, ambiguity temp, and fence-aware indent cap" {
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_AUTO);
+  #assert st[0].profile == Q4DH_FAST;
+
+  // Greedy temp=0 stays greedy; default min_p activates
+  inp: Q4DhStepIn;
+  inp.in_think = true;
+  inp.reasoning_toks = 10;
+  inp.think_budget = 1000;
+  inp.has_active_tools = false;
+  inp.base_temp = 0.0;
+  inp.base_min_p = 0.0;
+  inp.margin_12 = 4.0;
+  inp.entropy = 0.2;
+  inp.p_close = 0.01;
+  p0 := q4_dh_plan_step(st[..], inp);
+  #assert p0.eff_temp == 0.0;
+  #assert p0.eff_min_p > 0.049 && p0.eff_min_p < 0.051;
+  #assert !p0.mask_indent;
+  #assert p0.close_bias == 0.0;
+
+  // Non-zero temp tightens on high margin, expands on contested low-margin high-entropy
+  inp.base_temp = 1.0;
+  p_hi := q4_dh_plan_step(st[..], inp);
+  #assert p_hi.eff_temp > 0.84 && p_hi.eff_temp < 0.86;
+  inp.margin_12 = 0.5;
+  inp.entropy = 2.0;
+  p_lo := q4_dh_plan_step(st[..], inp);
+  #assert p_lo.eff_temp > 1.11 && p_lo.eff_temp < 1.13;
+
+  // Explicit base_min_p overrides default; PEAK default is 0.03
+  inp.base_min_p = 0.12;
+  p_ov := q4_dh_plan_step(st[..], inp);
+  #assert p_ov.eff_min_p > 0.119 && p_ov.eff_min_p < 0.121;
+  st_pk: [1] Q4DhState;
+  q4_dh_init(st_pk[..], Q4DH_PEAK);
+  inp.base_min_p = 0.0;
+  p_pk := q4_dh_plan_step(st_pk[..], inp);
+  #assert p_pk.eff_min_p > 0.029 && p_pk.eff_min_p < 0.031;
+
+  // Fence-aware unfenced indentation cap: 24 spaces triggers mask in prose, disabled inside ```
+  sp24: [24] u8;
+  for i: 0..<24 { sp24[i] = 32; }
+  nl: [1] u8; nl[0] = 10;
+  _ := q4_dh_observe_token(st[..], 1, true, nl[..]);
+  _ = q4_dh_observe_token(st[..], 2, true, sp24[..]);
+  p_ind := q4_dh_plan_step(st[..], inp);
+  #assert p_ind.mask_indent;
+  #assert st[0].indent_masks == 1;
+
+  fence: [5] u8;
+  fence[0] = 10; fence[1] = 96; fence[2] = 96; fence[3] = 96; fence[4] = 10;
+  _ = q4_dh_observe_token(st[..], 3, true, fence[..]);
+  #assert st[0].in_code_fence;
+  _ = q4_dh_observe_token(st[..], 4, true, sp24[..]);
+  p_fenced := q4_dh_plan_step(st[..], inp);
+  #assert !p_fenced.mask_indent;
+}
+
+#test "tier 1 close bias respects soft cap, peak age, margin EMA, GDN rank, and suspends on active tools" {
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_FAST);
+  st[0].steps = 100;
+  inp: Q4DhStepIn;
+  inp.in_think = true;
+  inp.reasoning_toks = 480;
+  inp.think_budget = 1000;
+  inp.has_active_tools = false;
+  inp.base_temp = 0.7;
+  inp.base_min_p = 0.0;
+  inp.margin_12 = 2.0;
+  inp.entropy = 0.4;
+  inp.p_close = 0.15;
+
+  // Records peak at step 100, peak_age == 0 -> no close bias yet
+  p0 := q4_dh_plan_step(st[..], inp);
+  #assert p0.close_bias == 0.0;
+
+  // Advance 24 steps -> close bias activates
+  st[0].steps = 124;
+  inp.p_close = 0.05;
+  p1 := q4_dh_plan_step(st[..], inp);
+  #assert p1.close_bias >= 1.19;
+  #assert st[0].close_nudges == 1;
+
+  // Active tools suspend close bias completely (prevents Qwen4 tool-turn drop)
+  inp.has_active_tools = true;
+  p_tools := q4_dh_plan_step(st[..], inp);
+  #assert p_tools.close_bias == 0.0;
+
+  // Bloated GDN effective rank (> 1.65) suppresses premature close bias
+  inp.has_active_tools = false;
+  q4_dh_observe_gdn(st[..], 1.85, 0.40);
+  #assert st[0].gdn_min_rank > 1.84;
+  p_bloat := q4_dh_plan_step(st[..], inp);
+  #assert p_bloat.close_bias == 0.0;
+
+  // Settled GDN rank (1.39) re-enables close bias
+  q4_dh_observe_gdn(st[..], 1.39, 0.25);
+  #assert st[0].gdn_min_rank < 1.40;
+  #assert st[0].gdn_osc_max > 0.39;
+  p_ok := q4_dh_plan_step(st[..], inp);
+  #assert p_ok.close_bias >= 1.19;
+}
+
+#test "tier 2 exact cycle detection and tier 3 transactional rollback with decaying bias" {
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_FAST);
+  empty_buf: [1] u8;
+  empty := empty_buf[0..<0];
+
+  // Feed 24 distinct tokens then mark checkpoint
+  for i: 0..<24 {
+    act := q4_dh_observe_token(st[..], cast(s32) (100 + i), true, empty);
+    #assert act == Q4DH_ACT_NONE;
+  }
+  inp: Q4DhStepIn;
+  inp.in_think = true;
+  inp.reasoning_toks = 24;
+  inp.think_budget = 1000;
+  inp.margin_12 = 1.0;
+  inp.entropy = 0.5;
+  p_ck := q4_dh_plan_step(st[..], inp);
+  #assert p_ck.should_save_ckpt;
+  q4_dh_mark_ckpt_saved(st[..]);
+  #assert st[0].ckpt_step == 24;
+
+  // Emit 3 copies of a 6-token verbatim cycle -> must trigger LOOP_ROLLBACK on final token
+  last_act := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for k: 0..<6 {
+      last_act = q4_dh_observe_token(st[..], cast(s32) (500 + k), true, empty);
+    }
+  }
+  #assert last_act == Q4DH_ACT_LOOP_ROLLBACK;
+  #assert st[0].loops_caught == 1;
+
+  // Roll back to ckpt_step 24 with failed tokens [500, 501]
+  failed: [2] s32;
+  failed[0] = 500; failed[1] = 501;
+  q4_dh_record_rollback(st[..], 24, failed[..]);
+  #assert st[0].steps == 24;
+  #assert st[0].ring_len == 24;
+  #assert st[0].rewinds == 1;
+
+  // Fresh decaying bias starts at -2.0 and decays linearly to 0 over 64 steps
+  b0 := q4_dh_token_bias(st[..], 500);
+  #assert b0 < -1.99 && b0 > -2.01;
+  #assert q4_dh_token_bias(st[..], 999) == 0.0;
+
+  for s: 0..<32 {
+    _ := q4_dh_observe_token(st[..], cast(s32) (700 + s), true, empty);
+  }
+  b32 := q4_dh_token_bias(st[..], 500);
+  #assert b32 < -0.99 && b32 > -1.01;
+
+  for s: 0..<32 {
+    _ := q4_dh_observe_token(st[..], cast(s32) (800 + s), true, empty);
+  }
+  #assert q4_dh_token_bias(st[..], 500) == 0.0;
+  #assert st[0].bias_count == 0;
+}
+
+#test "tier 2 stagnation 24-gram detector requires low 8-gram novelty and respects GDN oscillation" {
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_FAST);
+  empty_buf: [1] u8;
+  empty := empty_buf[0..<0];
+
+  // High-novelty distinct stream: novelty == 1.0, never triggers
+  for i: 0..<96 {
+    act := q4_dh_observe_token(st[..], cast(s32) (1000 + i), true, empty);
+    #assert act == Q4DH_ACT_NONE;
+  }
+  #assert q4_dh_trailing_8gram_novelty(st[0].ring[..], st[0].ring_len) > 0.99;
+
+  // Stagnation stream: non-periodic 24-gram repeat with low 8-gram novelty (4/9 -> no, 3/9 = 0.333 <= 0.38)
+  // Layout (9 blocks of 8 = 72 tokens): A B C A B A A B C -> 3 unique 8-grams (A,B,C),
+  // tail 24-gram (A B C) matches start (blocks 0..2), NOT a 3x periodic exact cycle!
+  st2: [1] Q4DhState;
+  q4_dh_init(st2[..], Q4DH_FAST);
+  order: [9] int;
+  order[0] = 0; order[1] = 1; order[2] = 2;
+  order[3] = 0; order[4] = 1; order[5] = 0;
+  order[6] = 0; order[7] = 1; order[8] = 2;
+  last_act := Q4DH_ACT_NONE;
+  for blk: 0..<9 {
+    pat := order[blk];
+    for k: 0..<8 {
+      tok := cast(s32) (2000 + pat * 10 + k);
+      last_act = q4_dh_observe_token(st2[..], tok, true, empty);
+    }
+  }
+  #assert last_act == Q4DH_ACT_LOOP_FORCE_CLOSE;
+  #assert q4_dh_trailing_8gram_novelty(st2[0].ring[..], st2[0].ring_len) <= 0.38;
+
+  // GDN high oscillation (>= 0.85) + low novelty triggers even without a 24-gram repeat:
+  // Order: A B C B A C C B A (3 unique 8-grams -> novelty = 3/9, no 24-gram repeat!)
+  st3: [1] Q4DhState;
+  q4_dh_init(st3[..], Q4DH_BALANCED);
+  q4_dh_observe_gdn(st3[..], 1.80, 0.90);
+  order3: [9] int;
+  order3[0] = 0; order3[1] = 0; order3[2] = 1;
+  order3[3] = 1; order3[4] = 2; order3[5] = 2;
+  order3[6] = 0; order3[7] = 2; order3[8] = 1;
+  hit3 := false;
+  for blk: 0..<9 {
+    pat := order3[blk];
+    for k: 0..<8 {
+      tok := cast(s32) (3000 + pat * 10 + k);
+      act := q4_dh_observe_token(st3[..], tok, true, empty);
+      if act == Q4DH_ACT_LOOP_FORCE_CLOSE { hit3 = true; }
+    }
+  }
+  #assert hit3;
+
+  // Ring compaction past 256 tokens and non-think observation stays ACT_NONE
+  st4: [1] Q4DhState;
+  q4_dh_init(st4[..], Q4DH_FAST);
+  for i: 0..<280 {
+    _ := q4_dh_observe_token(st4[..], cast(s32) (4000 + i), false, empty);
+  }
+  #assert st4[0].ring_len == 216;
+  #assert st4[0].steps == 280;
+  #assert st4[0].think_steps == 0;
+}
+
+#forall "OFF profile is strictly passive across arbitrary step inputs" k: 0..<16 {
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_OFF);
+  inp: Q4DhStepIn;
+  inp.in_think = (k & 1) == 0;
+  inp.reasoning_toks = k * 50;
+  inp.think_budget = 500;
+  inp.base_temp = 0.7;
+  inp.base_min_p = 0.0;
+  inp.margin_12 = cast(f32) k * 0.25;
+  inp.entropy = 2.5;
+  inp.p_close = 0.5;
+  p := q4_dh_plan_step(st[..], inp);
+  #assert p.eff_temp == inp.base_temp;
+  #assert p.eff_min_p == 0.0;
+  #assert p.close_bias == 0.0;
+  #assert !p.mask_indent;
+  #assert !p.should_save_ckpt;
+  empty_buf: [1] u8;
+  empty := empty_buf[0..<0];
+  #assert q4_dh_observe_token(st[..], cast(s32) k, true, empty) == Q4DH_ACT_NONE;
+  #assert q4_dh_token_bias(st[..], cast(s32) k) == 0.0;
+}
+
+#test "dirty init resets every field and empty slices are safe across all exported procs" {
+  st: [1] Q4DhState;
+  st[0].profile = Q4DH_PEAK;
+  st[0].steps = 77;
+  st[0].think_steps = 55;
+  st[0].in_code_fence = true;
+  st[0].line_start = false;
+  st[0].fence_bt_run = 2;
+  st[0].indent_spaces = 19;
+  st[0].indent_masks = 4;
+  st[0].margin_ema = 5.5;
+  st[0].margin_ema_init = true;
+  st[0].close_peak_prob = 0.9;
+  st[0].close_peak_step = 33;
+  st[0].close_nudges = 7;
+  st[0].gdn_min_rank = 1.2;
+  st[0].gdn_osc_max = 0.9;
+  st[0].gdn_last_rank = 1.3;
+  st[0].gdn_last_osc = 0.8;
+  st[0].gdn_samples = 9;
+  st[0].loops_caught = 3;
+  st[0].rewinds = 2;
+  st[0].max_rewinds = 9;
+  st[0].last_rewind_step = 42;
+  st[0].ckpt_ready = true;
+  st[0].ckpt_step = 18;
+  st[0].ring_len = 12;
+  st[0].kr_prefix[0] = 999;
+  st[0].bias_count = 5;
+
+  q4_dh_init(st[..], Q4DH_BALANCED);
+  #assert st[0].profile == Q4DH_BALANCED;
+  #assert st[0].steps == 0 && st[0].think_steps == 0;
+  #assert !st[0].in_code_fence && st[0].line_start;
+  #assert st[0].fence_bt_run == 0 && st[0].indent_spaces == 0 && st[0].indent_masks == 0;
+  #assert st[0].margin_ema == 0.0 && !st[0].margin_ema_init;
+  #assert st[0].close_peak_prob == 0.0 && st[0].close_peak_step == 0 && st[0].close_nudges == 0;
+  #assert st[0].gdn_min_rank == 0.0 && st[0].gdn_osc_max == 0.0;
+  #assert st[0].gdn_last_rank == 0.0 && st[0].gdn_last_osc == 0.0 && st[0].gdn_samples == 0;
+  #assert st[0].loops_caught == 0 && st[0].rewinds == 0 && st[0].max_rewinds == Q4DH_MAX_REWINDS;
+  #assert st[0].last_rewind_step == -Q4DH_REWIND_GAP;
+  #assert !st[0].ckpt_ready && st[0].ckpt_step == 0 && st[0].ring_len == 0;
+  #assert st[0].kr_prefix[0] == 0 && st[0].bias_count == 0;
+
+  // Empty-slice safety on every exported proc
+  none_st := st[0..<0];
+  empty_u8_buf: [1] u8;
+  empty_u8 := empty_u8_buf[0..<0];
+  empty_s32_buf: [1] s32;
+  empty_s32 := empty_s32_buf[0..<0];
+  inp: Q4DhStepIn;
+  inp.base_temp = 0.5;
+  q4_dh_init(none_st, Q4DH_FAST);
+  q4_dh_observe_gdn(none_st, 1.5, 0.5);
+  q4_dh_mark_ckpt_saved(none_st);
+  q4_dh_record_rollback(none_st, 0, empty_s32);
+  p_empty := q4_dh_plan_step(none_st, inp);
+  #assert p_empty.eff_temp == 0.5 && p_empty.eff_min_p == 0.0;
+  #assert q4_dh_observe_token(none_st, 1, true, empty_u8) == Q4DH_ACT_NONE;
+  #assert q4_dh_token_bias(none_st, 1) == 0.0;
+  #assert q4_dh_trailing_8gram_novelty(empty_s32, 72) == 1.0;
+  #assert q4_dh_trailing_8gram_novelty(empty_s32, 71) == 1.0;
+}
+
+#test "planner boundaries: ema, temp thresholds, balanced/peak soft caps, ramp clamp, and ckpt cadence" {
+  // GDN boundaries: OFF ignores; eff_rank <= 0 and osc < 0 ignored; osc == 0 accepted
+  st_off: [1] Q4DhState;
+  q4_dh_init(st_off[..], Q4DH_OFF);
+  q4_dh_observe_gdn(st_off[..], 1.5, 0.5);
+  #assert st_off[0].gdn_samples == 0;
+
+  st: [1] Q4DhState;
+  q4_dh_init(st[..], Q4DH_BALANCED);
+  q4_dh_observe_gdn(st[..], 0.0, -0.1);
+  #assert st[0].gdn_samples == 1 && st[0].gdn_min_rank == 0.0 && st[0].gdn_osc_max == 0.0;
+  q4_dh_observe_gdn(st[..], 1.65, 0.0);
+  #assert st[0].gdn_samples == 2 && st[0].gdn_last_rank > 1.64 && st[0].gdn_min_rank == 0.0;
+  // Re-init fresh so gdn_samples == 0 sets initial min/max
+  q4_dh_init(st[..], Q4DH_BALANCED);
+  q4_dh_observe_gdn(st[..], 1.65, 0.20);
+  #assert st[0].gdn_min_rank > 1.64 && st[0].gdn_osc_max > 0.19;
+  q4_dh_observe_gdn(st[..], 1.65, 0.20);
+  #assert st[0].gdn_samples == 2;
+  q4_dh_observe_gdn(st[..], 2.0, 0.10);
+  #assert st[0].gdn_min_rank < 1.66 && st[0].gdn_osc_max > 0.19 && st[0].gdn_last_osc < 0.11;
+
+  // Exact EMA update + temp boundary conditions (margin == 3.0, margin == 0.75, entropy == 1.5)
+  inp: Q4DhStepIn;
+  inp.in_think = true;
+  inp.reasoning_toks = 680;
+  inp.think_budget = 1000;
+  inp.base_temp = 1.0;
+  inp.base_min_p = 0.0;
+  inp.margin_12 = 3.0;
+  inp.entropy = 1.5;
+  inp.p_close = 0.08;
+  p0 := q4_dh_plan_step(st[..], inp);
+  #assert p0.eff_min_p > 0.049 && p0.eff_min_p < 0.051;
+  #assert p0.eff_temp > 0.84 && p0.eff_temp < 0.86;
+  #assert st[0].margin_ema > 2.99 && st[0].margin_ema < 3.01;
+
+  // Next step margin = 0.75 (NOT < 0.75 -> scale stays 1.0); EMA = 0.9*3 + 0.1*0.75 = 2.775
+  inp.margin_12 = 0.75;
+  inp.entropy = 2.0;
+  p1 := q4_dh_plan_step(st[..], inp);
+  #assert p1.eff_temp > 0.99 && p1.eff_temp < 1.01;
+  #assert st[0].margin_ema > 2.77 && st[0].margin_ema < 2.78;
+
+  // Margin < 0.75 but entropy == 1.5 (NOT > 1.5 -> scale stays 1.0)
+  inp.margin_12 = 0.5;
+  inp.entropy = 1.5;
+  p2 := q4_dh_plan_step(st[..], inp);
+  #assert p2.eff_temp > 0.99 && p2.eff_temp < 1.01;
+
+  // BALANCED soft cap == 680 (679 does not fire; 680 fires; mid-ramp and >budget clamp)
+  q4_dh_init(st[..], Q4DH_BALANCED);
+  q4_dh_observe_gdn(st[..], 1.65, 0.1);
+  st[0].steps = 10;
+  inp.margin_12 = 2.0;
+  inp.entropy = 0.5;
+  inp.p_close = 0.08;
+  inp.reasoning_toks = 679;
+  _ := q4_dh_plan_step(st[..], inp);
+  st[0].steps = 34; // peak_age == 24
+  inp.p_close = 0.08; // equal to peak -> must NOT overwrite close_peak_step!
+  p_no := q4_dh_plan_step(st[..], inp);
+  #assert p_no.close_bias == 0.0;
+  #assert st[0].close_peak_step == 10;
+
+  // Margin exact 0.85 * ema (1.70 on ema=2.0) and reasoning_toks == 840 (frac = 160/320 = 0.5 -> bias = 2.6)
+  inp.reasoning_toks = 840;
+  inp.margin_12 = 2.0;
+  p_mid := q4_dh_plan_step(st[..], inp);
+  #assert p_mid.close_bias > 2.59 && p_mid.close_bias < 2.61;
+
+  // Past think_budget -> frac clamps to 1.0 -> bias == 4.0
+  inp.reasoning_toks = 1200;
+  p_hi := q4_dh_plan_step(st[..], inp);
+  #assert p_hi.close_bias > 3.99 && p_hi.close_bias < 4.01;
+
+  // think_budget == 0 -> no close bias
+  inp.think_budget = 0;
+  p_z := q4_dh_plan_step(st[..], inp);
+  #assert p_z.close_bias == 0.0;
+
+  // PEAK soft cap == 82% (819 does not fire, 820 fires)
+  st_pk: [1] Q4DhState;
+  q4_dh_init(st_pk[..], Q4DH_PEAK);
+  inp.think_budget = 1000;
+  inp.p_close = 0.12;
+  inp.reasoning_toks = 819;
+  st_pk[0].steps = 10;
+  _ = q4_dh_plan_step(st_pk[..], inp);
+  st_pk[0].steps = 34;
+  inp.p_close = 0.05;
+  #assert q4_dh_plan_step(st_pk[..], inp).close_bias == 0.0;
+  inp.reasoning_toks = 820;
+  #assert q4_dh_plan_step(st_pk[..], inp).close_bias > 1.19;
+
+  // Checkpoint cadence boundaries: stride 192, entropy >= 2.2 at gap >= 64, disabled at rewinds == max
+  st_c: [1] Q4DhState;
+  q4_dh_init(st_c[..], Q4DH_FAST);
+  st_c[0].think_steps = 23;
+  #assert !q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  st_c[0].think_steps = 24;
+  #assert q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  st_c[0].steps = 24;
+  q4_dh_mark_ckpt_saved(st_c[..]);
+  st_c[0].steps = 24 + 63;
+  inp.entropy = 2.2;
+  #assert !q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  st_c[0].steps = 24 + 64;
+  inp.entropy = 2.19;
+  #assert !q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  inp.entropy = 2.2;
+  #assert q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  inp.entropy = 0.5;
+  st_c[0].steps = 24 + 191;
+  #assert !q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  st_c[0].steps = 24 + 192;
+  #assert q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+  st_c[0].rewinds = Q4DH_MAX_REWINDS;
+  #assert !q4_dh_plan_step(st_c[..], inp).should_save_ckpt;
+}
+
+#test "cycle, hash, byte-tracker, compaction, and rollback edge boundaries" {
+  // Hash mixing golden determinism & non-triviality
+  h0 := q4dh_mix_tok(0);
+  h1 := q4dh_mix_tok(1);
+  hn := q4dh_mix_tok(-1);
+  #assert h0 == (cast(u64) 0x9e3779b97f4a7c15 ^ (cast(u64) 0x9e3779b97f4a7c15 >> 30));
+  #assert h1 != h0 && hn != h0;
+
+  // Byte tracker: 2 backticks + letter resets fence_bt_run, newline resets indent, 3 backticks toggles twice
+  st_b: [1] Q4DhState;
+  q4_dh_init(st_b[..], Q4DH_FAST);
+  bt2x: [3] u8; bt2x[0] = 96; bt2x[1] = 96; bt2x[2] = 97; // "``a"
+  _ := q4_dh_observe_token(st_b[..], 1, true, bt2x[..]);
+  #assert !st_b[0].in_code_fence && !st_b[0].line_start && st_b[0].fence_bt_run == 0;
+  nl_sp: [4] u8; nl_sp[0] = 10; nl_sp[1] = 32; nl_sp[2] = 32; nl_sp[3] = 10;
+  _ = q4_dh_observe_token(st_b[..], 2, true, nl_sp[..]);
+  #assert st_b[0].line_start && st_b[0].indent_spaces == 0 && st_b[0].fence_bt_run == 0;
+  f3: [3] u8; f3[0] = 96; f3[1] = 96; f3[2] = 96;
+  _ = q4_dh_observe_token(st_b[..], 3, true, f3[..]);
+  #assert st_b[0].in_code_fence && !st_b[0].line_start && st_b[0].fence_bt_run == 0;
+  nl1: [1] u8; nl1[0] = 10;
+  _ = q4_dh_observe_token(st_b[..], 4, true, nl1[..]);
+  _ = q4_dh_observe_token(st_b[..], 5, true, f3[..]);
+  #assert !st_b[0].in_code_fence;
+
+  // Exact period 4 (minimum n == 12) and exact period 48 (max), while period 49 does NOT fire
+  empty_buf: [1] u8;
+  empty := empty_buf[0..<0];
+  st_p4: [1] Q4DhState;
+  q4_dh_init(st_p4[..], Q4DH_FAST);
+  act4 := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<4 {
+      act4 = q4_dh_observe_token(st_p4[..], cast(s32) (10 + j), true, empty);
+    }
+  }
+  #assert act4 == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  // Period 48 fires at token 144; period 49 does NOT fire
+  st_p48: [1] Q4DhState;
+  q4_dh_init(st_p48[..], Q4DH_FAST);
+  act48 := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<48 {
+      act48 = q4_dh_observe_token(st_p48[..], cast(s32) (100 + j), true, empty);
+    }
+  }
+  #assert act48 == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  st_p49: [1] Q4DhState;
+  q4_dh_init(st_p49[..], Q4DH_FAST);
+  act49 := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<49 {
+      act49 = q4_dh_observe_token(st_p49[..], cast(s32) (200 + j), true, empty);
+    }
+  }
+  #assert act49 == Q4DH_ACT_NONE;
+
+  // Hash-equal but non-equal token order (permutation of same 4 tokens -> same sum hash, MUST reject!)
+  st_perm: [1] Q4DhState;
+  q4_dh_init(st_perm[..], Q4DH_FAST);
+  seq12: [12] s32;
+  seq12[0] = 1; seq12[1] = 2; seq12[2] = 3; seq12[3] = 4;
+  seq12[4] = 4; seq12[5] = 3; seq12[6] = 2; seq12[7] = 1;
+  seq12[8] = 1; seq12[9] = 2; seq12[10] = 3; seq12[11] = 4;
+  act_perm := Q4DH_ACT_NONE;
+  for i: 0..<12 {
+    act_perm = q4_dh_observe_token(st_perm[..], seq12[i], true, empty);
+  }
+  #assert act_perm == Q4DH_ACT_NONE;
+
+  // Verify exact cycle still detected AFTER ring compaction (> 256 tokens)!
+  st_wrap: [1] Q4DhState;
+  q4_dh_init(st_wrap[..], Q4DH_FAST);
+  for i: 0..<260 {
+    _ = q4_dh_observe_token(st_wrap[..], cast(s32) (5000 + i), true, empty);
+  }
+  act_wrap := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<5 {
+      act_wrap = q4_dh_observe_token(st_wrap[..], cast(s32) (9000 + j), true, empty);
+    }
+  }
+  #assert act_wrap == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  // Rollback gap (31 -> FORCE_CLOSE, 32 -> ROLLBACK), duplicate bias refresh, cap 16, and full-ring drop
+  st_r: [1] Q4DhState;
+  q4_dh_init(st_r[..], Q4DH_FAST);
+  st_r[0].in_code_fence = true;
+  st_r[0].line_start = false;
+  st_r[0].fence_bt_run = 2;
+  st_r[0].indent_spaces = 15;
+  st_r[0].steps = 20;
+  st_r[0].think_steps = 5;
+  st_r[0].ring_len = 10;
+  fail20: [20] s32;
+  for i: 0..<20 { fail20[i] = cast(s32) (600 + i); }
+  // First rollback drops 20 (> ring_len=10 and > think_steps=5) and caps bias at 16
+  q4_dh_record_rollback(st_r[..], 0, fail20[..]);
+  #assert st_r[0].ring_len == 0 && st_r[0].think_steps == 0 && st_r[0].bias_count == Q4DH_BIAS_CAP;
+  #assert !st_r[0].in_code_fence && st_r[0].line_start && st_r[0].fence_bt_run == 0 && st_r[0].indent_spaces == 0;
+  #assert st_r[0].last_rewind_step == 0;
+
+  // Duplicate failed token refreshes bias age back to 0 without increasing bias_count
+  st_d: [1] Q4DhState;
+  q4_dh_init(st_d[..], Q4DH_FAST);
+  st_d[0].steps = 40;
+  st_d[0].think_steps = 40;
+  st_d[0].ring_len = 40;
+  f2: [2] s32; f2[0] = 77; f2[1] = 88;
+  q4_dh_record_rollback(st_d[..], 30, f2[..]);
+  #assert st_d[0].bias_count == 2 && st_d[0].think_steps == 30;
+  for i: 0..<10 {
+    _ = q4_dh_observe_token(st_d[..], cast(s32) (1000 + i), true, empty);
+  }
+  #assert st_d[0].bias_age[0] == 10;
+  f_dup: [2] s32; f_dup[0] = 77; f_dup[1] = 77;
+  // ckpt_step > steps clamps dropped = 0 safely; duplicate 77 resets age to 0
+  q4_dh_record_rollback(st_d[..], 999, f_dup[..]);
+  #assert st_d[0].bias_count == 2 && st_d[0].bias_age[0] == 0;
+  #assert q4_dh_token_bias(st_d[..], 77) < -1.99;
+
+  // Rewind gap boundary: 31 steps since last_rewind_step -> FORCE_CLOSE; 32 -> ROLLBACK
+  st_g: [1] Q4DhState;
+  q4_dh_init(st_g[..], Q4DH_FAST);
+  st_g[0].ckpt_ready = true;
+  st_g[0].ckpt_step = 10;
+  st_g[0].last_rewind_step = 10;
+  for i: 0..<19 {
+    _ = q4_dh_observe_token(st_g[..], cast(s32) (300 + i), true, empty);
+  }
+  // Next 12 tokens -> steps reaches 31 -> 31 - 10 = 21 (< 32) -> FORCE_CLOSE
+  act_g1 := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<4 {
+      act_g1 = q4_dh_observe_token(st_g[..], cast(s32) (400 + j), true, empty);
+    }
+  }
+  #assert act_g1 == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  // Now set steps so next 12 tokens land at exact steps == 42 (42 - 10 == 32 -> ROLLBACK!)
+  q4_dh_init(st_g[..], Q4DH_FAST);
+  st_g[0].ckpt_ready = true;
+  st_g[0].ckpt_step = 10;
+  st_g[0].last_rewind_step = 10;
+  for i: 0..<30 {
+    _ = q4_dh_observe_token(st_g[..], cast(s32) (300 + i), true, empty);
+  }
+  act_g2 := Q4DH_ACT_NONE;
+  for r: 0..<3 {
+    for j: 0..<4 {
+      act_g2 = q4_dh_observe_token(st_g[..], cast(s32) (400 + j), true, empty);
+    }
+  }
+  #assert st_g[0].steps == 42 && act_g2 == Q4DH_ACT_LOOP_ROLLBACK;
+}
+
+#test "precision mutation killers for remaining edge paths" {
+  empty_buf: [1] u8;
+  empty := empty_buf[0..<0];
+
+  // 1. GDN zero-rank does not overwrite gdn_last_rank; zero-osc overwrites gdn_last_osc; samples>0 updates max
+  st_gdn: [1] Q4DhState;
+  q4_dh_init(st_gdn[..], Q4DH_FAST);
+  q4_dh_observe_gdn(st_gdn[..], 1.5, 0.5);
+  q4_dh_observe_gdn(st_gdn[..], 0.0, 0.0);
+  #assert st_gdn[0].gdn_last_rank > 1.49 && st_gdn[0].gdn_last_osc == 0.0;
+  q4_dh_observe_gdn(st_gdn[..], 1.4, 0.9);
+  #assert st_gdn[0].gdn_osc_max > 0.89 && st_gdn[0].gdn_min_rank < 1.41;
+
+  // 2. think_budget == 1 and exact margin_12 == margin_ema * 0.85
+  st_tb: [1] Q4DhState;
+  q4_dh_init(st_tb[..], Q4DH_FAST);
+  inp: Q4DhStepIn;
+  inp.in_think = true;
+  inp.think_budget = 1;
+  inp.reasoning_toks = 1;
+  inp.base_temp = 0.0;
+  inp.margin_12 = 2.0;
+  inp.p_close = 0.2;
+  st_tb[0].steps = 10;
+  _ := q4_dh_plan_step(st_tb[..], inp);
+  st_tb[0].steps = 34;
+  inp.p_close = 0.01;
+  inp.margin_12 = 1.7; // exact 2.0 * 0.85 -> EMA becomes 0.9*2 + 0.1*1.7 = 1.97; use 1.6745? Better: set ema directly!
+  st_tb[0].margin_ema = 2.0;
+  inp.margin_12 = 2.0; // first verify ema == 2.0, then exact boundary with margin_12 == 0.85 * new_ema
+  // With old_ema = 10.0, inp.margin_12 = 8.374 -> new_ema = 9.8374 -> 0.85*9.8374 = 8.36179; simpler:
+  // Solve m = 0.85 * (0.9 * E + 0.1 * m) => 0.915 * m = 0.765 * E => E = 915/765 * m = 61/51 * m.
+  // Pick m = 51.0, E = 61.0 => new_ema = 54.9 + 5.1 = 60.0 => 0.85 * 60.0 = 51.0 EXACT!
+  st_tb[0].margin_ema = 61.0;
+  inp.margin_12 = 51.0;
+  #assert q4_dh_plan_step(st_tb[..], inp).close_bias > 3.99;
+
+  // 3. Exact cycle partial hash matches (h_a==h_b!=h_c, h_a!=h_b==h_c) and j==0 mismatch / a==b!=c mismatch
+  st_cy: [1] Q4DhState;
+  q4_dh_init(st_cy[..], Q4DH_FAST);
+  // a=[1,2,3,4], b=[1,2,3,4], c=[4,2,3,1] (same hash, j=0 differs between b and c!)
+  s_abc: [12] s32;
+  s_abc[0]=1; s_abc[1]=2; s_abc[2]=3; s_abc[3]=4;
+  s_abc[4]=1; s_abc[5]=2; s_abc[6]=3; s_abc[7]=4;
+  s_abc[8]=4; s_abc[9]=2; s_abc[10]=3; s_abc[11]=1;
+  act_abc := Q4DH_ACT_NONE;
+  for i: 0..<12 { act_abc = q4_dh_observe_token(st_cy[..], s_abc[i], true, empty); }
+  #assert act_abc == Q4DH_ACT_NONE;
+
+  // h_a == h_b, h_b != h_c
+  q4_dh_init(st_cy[..], Q4DH_FAST);
+  s_hab: [12] s32;
+  s_hab[0]=1; s_hab[1]=2; s_hab[2]=3; s_hab[3]=4;
+  s_hab[4]=1; s_hab[5]=2; s_hab[6]=3; s_hab[7]=4;
+  s_hab[8]=9; s_hab[9]=9; s_hab[10]=9; s_hab[11]=9;
+  for i: 0..<12 { act_abc = q4_dh_observe_token(st_cy[..], s_hab[i], true, empty); }
+  #assert act_abc == Q4DH_ACT_NONE;
+
+  // h_a != h_b, h_b == h_c
+  q4_dh_init(st_cy[..], Q4DH_FAST);
+  s_hbc: [12] s32;
+  s_hbc[0]=9; s_hbc[1]=9; s_hbc[2]=9; s_hbc[3]=9;
+  s_hbc[4]=1; s_hbc[5]=2; s_hbc[6]=3; s_hbc[7]=4;
+  s_hbc[8]=1; s_hbc[9]=2; s_hbc[10]=3; s_hbc[11]=4;
+  for i: 0..<12 { act_abc = q4_dh_observe_token(st_cy[..], s_hbc[i], true, empty); }
+  #assert act_abc == Q4DH_ACT_NONE;
+
+  // 4. Exact-length 72 slice for novelty: (a) differing ONLY at k==0 -> 1.0; (b) repeated -> 1/9 < 0.2 (kills count <= n)
+  r72: [72] s32;
+  for blk: 0..<9 {
+    for k: 0..<8 {
+      r72[blk * 8 + k] = cast(s32) (ifx k == 0 then blk else 100 + k);
+    }
+  }
+  #assert q4_dh_trailing_8gram_novelty(r72[..], 72) > 0.99;
+  r72_rep: [72] s32;
+  for blk: 0..<9 {
+    for k: 0..<8 { r72_rep[blk * 8 + k] = cast(s32) (50 + k); }
+  }
+  #assert q4_dh_trailing_8gram_novelty(r72_rep[..], 72) < 0.2;
+
+  // 4b. 24-gram boundary: (a) candidate differing ONLY at k==0 must NOT trigger; (b) match ONLY at limit+1 (overlapping by 1) must NOT trigger!
+  r_k0: [72] s32;
+  // Blocks 0..8: [A', B, C,  D, E, F,  A, B, C] where A' differs from A ONLY at k==0!
+  // Wait: to have low novelty <= 0.38, use A' = A except k=0, and repeat only {A',B,C,A}? That's 4/9 > 0.38!
+  // Call q4dh_has_24gram_repeat directly for exact k==0 and pos==limit+1 precision!
+  for i: 0..<72 { r_k0[i] = cast(s32) (300 + i); }
+  // Make pos 0..23 equal tail 48..71 EXCEPT at k==0!
+  for k: 0..<24 { r_k0[k] = r_k0[48 + k]; }
+  r_k0[0] = 99999;
+  #assert !q4dh_has_24gram_repeat(r_k0[..], 72);
+
+  // Overlapping match ONLY at pos == limit + 1 (25..48 matches 48..71? Make 25..48 == 48..71, impossible unless period 23 -> construct period-23 over 25..72!)
+  r_ov: [72] s32;
+  for i: 0..<25 { r_ov[i] = cast(s32) (1000 + i); }
+  for i: 0..<23 { r_ov[25 + i] = cast(s32) (2000 + i); }
+  for i: 0..<23 { r_ov[48 + i] = cast(s32) (2000 + i); }
+  r_ov[71] = r_ov[48]; // now r_ov[25 + k] == r_ov[48 + k] for ALL k in 0..<24 (pos == 25 == limit + 1!), and NO match in 0..24!
+  #assert !q4dh_has_24gram_repeat(r_ov[..], 72);
+
+  // 5. 24-gram repeat: (a) mismatch at pos==0 (k==0), match at pos==limit (n-48 = 32 when n=80);
+  //    (b) low novelty (3/9) with NO 24-gram repeat & osc=0.84 -> ACT_NONE;
+  //    (c) high novelty (4/9 = 0.444 > 0.38) with osc=0.90 -> ACT_NONE;
+  //    (d) osc == 0.85 exactly with low novelty -> triggers!
+  st_24: [1] Q4DhState;
+  q4_dh_init(st_24[..], Q4DH_FAST);
+  // 10 blocks of 8 = 80 tokens; prefix block 0 = X (differs at k=0 from A), then blocks 1..9 = [B,A,C,A,B,C,B,A,C]?
+  // Want tail (blocks 7..9 = 56..80) to match ONLY at pos == 32 (blocks 4..6 = 32..56 -> wait limit=80-48=32!):
+  // Blocks 0..9 (10 blocks): [D, D, A, B,  C, A, B,  C, A, B] -> Wait blocks 4..6 == 7..9 == [C,A,B], unique over trailing 9 (blocks 1..9) = {D,A,B,C} = 4/9!
+  // Need trailing 9 blocks (blocks 1..9) to have <= 3 unique 8-grams (3/9 = 0.333 <= 0.38)!
+  // Let blocks 0..9 = [A, B, B, A,  A, B, C,  A, B, C] -> trailing 9 (1..9) uses {A,B,C} (3/9)!
+  // Check 24-gram tail = [A,B,C] (at 56..80). Does [A,B,C] occur before pos 32?
+  // pos 0: [A,B,B], pos 8: [B,B,A], pos 16: [B,A,A], pos 24: [A,A,B], pos 32 (== limit!): [A,B,C] MATCH!
+  // Wait: make block 0..3 start with B so pos==0 mismatches at k==0!
+  // Blocks 0..9: [B, B, B, A,  A, B, C,  A, B, C] -> at block 2 (0..2) [B,B,B] is exact period-8 cycle! Avoid 3x repeat of B!
+  // Blocks 0..9: [C, B, A, B,  A, B, C,  A, B, C]:
+  //   0..2=[C,B,A], 1..3=[B,A,B], 2..4=[A,B,A], 3..5=[B,A,B], 4..6=[A,B,C] == 7..9=[A,B,C] at EXACT pos == 32 == n-48!
+  //   No 3x consecutive period at any step! Trailing 9 blocks (1..9) = {A,B,C} -> 3/9 = 0.333!
+  //   And pos==0 starts with C != A (k==0 mismatch)!
+  ord10: [10] int;
+  ord10[0]=2; ord10[1]=1; ord10[2]=0; ord10[3]=1;
+  ord10[4]=0; ord10[5]=1; ord10[6]=2;
+  ord10[7]=0; ord10[8]=1; ord10[9]=2;
+  act24 := Q4DH_ACT_NONE;
+  for blk: 0..<10 {
+    pat := ord10[blk];
+    for k: 0..<8 {
+      act24 = q4_dh_observe_token(st_24[..], cast(s32) (6000 + pat * 10 + k), true, empty);
+    }
+  }
+  #assert act24 == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  // Low novelty (3/9) with NO 24-gram repeat and osc == 0.84 -> ACT_NONE
+  st_noosc: [1] Q4DhState;
+  q4_dh_init(st_noosc[..], Q4DH_FAST);
+  q4_dh_observe_gdn(st_noosc[..], 1.5, 0.84);
+  ord_nr: [9] int;
+  ord_nr[0]=0; ord_nr[1]=0; ord_nr[2]=1;
+  ord_nr[3]=1; ord_nr[4]=2; ord_nr[5]=2;
+  ord_nr[6]=0; ord_nr[7]=2; ord_nr[8]=1;
+  act_no := Q4DH_ACT_NONE;
+  for blk: 0..<9 {
+    for k: 0..<8 {
+      act_no = q4_dh_observe_token(st_noosc[..], cast(s32) (7000 + ord_nr[blk] * 10 + k), true, empty);
+    }
+  }
+  #assert act_no == Q4DH_ACT_NONE;
+
+  // Same stream with osc == 0.85 exact -> triggers!
+  q4_dh_init(st_noosc[..], Q4DH_FAST);
+  q4_dh_observe_gdn(st_noosc[..], 1.5, 0.85);
+  act_yes := Q4DH_ACT_NONE;
+  for blk: 0..<9 {
+    for k: 0..<8 {
+      act_yes = q4_dh_observe_token(st_noosc[..], cast(s32) (7000 + ord_nr[blk] * 10 + k), true, empty);
+    }
+  }
+  #assert act_yes == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  // High novelty (4/9 = 0.444 > 0.38) with osc == 0.95 -> ACT_NONE
+  st_hi: [1] Q4DhState;
+  q4_dh_init(st_hi[..], Q4DH_FAST);
+  q4_dh_observe_gdn(st_hi[..], 1.5, 0.95);
+  ord_4: [9] int;
+  ord_4[0]=0; ord_4[1]=1; ord_4[2]=2;
+  ord_4[3]=3; ord_4[4]=0; ord_4[5]=1;
+  ord_4[6]=2; ord_4[7]=3; ord_4[8]=0;
+  act_hi := Q4DH_ACT_NONE;
+  for blk: 0..<9 {
+    for k: 0..<8 {
+      act_hi = q4_dh_observe_token(st_hi[..], cast(s32) (8000 + ord_4[blk] * 10 + k), true, empty);
+    }
+  }
+  #assert act_hi == Q4DH_ACT_NONE;
+
+  // 6. Byte tracker: "``\n`" must NOT toggle fence; 23 spaces must NOT trigger mask_indent; think_steps == 1
+  st_bt: [1] Q4DhState;
+  q4_dh_init(st_bt[..], Q4DH_FAST);
+  seq_bt: [4] u8; seq_bt[0]=96; seq_bt[1]=96; seq_bt[2]=10; seq_bt[3]=96;
+  _ = q4_dh_observe_token(st_bt[..], 1, true, seq_bt[..]);
+  #assert !st_bt[0].in_code_fence && st_bt[0].fence_bt_run == 1 && st_bt[0].think_steps == 1;
+  sp23: [24] u8;
+  sp23[0] = 10;
+  for i: 1..<24 { sp23[i] = 32; }
+  _ = q4_dh_observe_token(st_bt[..], 2, true, sp23[..]);
+  #assert st_bt[0].indent_spaces == 23;
+  #assert !q4_dh_plan_step(st_bt[..], inp).mask_indent;
+
+  // 7. Bias aging compacts surviving entry after earlier entry expires; fresh slot overwrites dirty bias_age
+  st_ag: [1] Q4DhState;
+  q4_dh_init(st_ag[..], Q4DH_FAST);
+  st_ag[0].bias_count = 2;
+  st_ag[0].bias_toks[0] = 11; st_ag[0].bias_age[0] = 63;
+  st_ag[0].bias_toks[1] = 22; st_ag[0].bias_age[1] = 10;
+  _ = q4_dh_observe_token(st_ag[..], 1, false, empty);
+  #assert st_ag[0].bias_count == 1 && st_ag[0].bias_toks[0] == 22 && st_ag[0].bias_age[0] == 11;
+  // Dirty slot 1 age=50 then register new token 33 via rollback -> age must reset to 0!
+  st_ag[0].bias_age[1] = 50;
+  st_ag[0].steps = 5;
+  st_ag[0].ring_len = 5;
+  f33: [1] s32; f33[0] = 33;
+  q4_dh_record_rollback(st_ag[..], 99, f33[..]);
+  #assert st_ag[0].ring_len == 5 && st_ag[0].bias_count == 2 && st_ag[0].bias_age[1] == 0;
+
+  // 8. Ring compaction preserves ring[0] and kr_prefix[0..keep], and pre-compaction kr_prefix updates on append
+  st_cmp: [1] Q4DhState;
+  q4_dh_init(st_cmp[..], Q4DH_FAST);
+  for i: 0..<64 { _ = q4_dh_observe_token(st_cmp[..], cast(s32) (10000 + i), true, empty); }
+  #assert st_cmp[0].kr_prefix[1] == q4dh_mix_tok(10000);
+  // Token 64 becomes ring[0] after compaction at step 256!
+  for i: 64..<257 { _ = q4_dh_observe_token(st_cmp[..], cast(s32) (20000 + i), true, empty); }
+  #assert st_cmp[0].ring_len == 193;
+  #assert st_cmp[0].ring[0] == 20064;
+  #assert st_cmp[0].kr_prefix[0] == 0;
+  #assert st_cmp[0].kr_prefix[1] == q4dh_mix_tok(20064);
+  #assert st_cmp[0].kr_prefix[193] == add_wrap(st_cmp[0].kr_prefix[192], q4dh_mix_tok(20256));
+
+  // 9. Loop outside <think> returns Q4DH_ACT_NONE; rewinds == max_rewinds -> FORCE_CLOSE; ckpt_step == steps -> FORCE_CLOSE
+  st_out: [1] Q4DhState;
+  q4_dh_init(st_out[..], Q4DH_FAST);
+  act_out := Q4DH_ACT_LOOP_ROLLBACK;
+  for r: 0..<3 {
+    for j: 0..<4 { act_out = q4_dh_observe_token(st_out[..], cast(s32) (50 + j), false, empty); }
+  }
+  #assert act_out == Q4DH_ACT_NONE && st_out[0].loops_caught == 1;
+
+  q4_dh_init(st_out[..], Q4DH_FAST);
+  st_out[0].ckpt_ready = true;
+  st_out[0].ckpt_step = 0;
+  st_out[0].rewinds = Q4DH_MAX_REWINDS;
+  for r: 0..<3 {
+    for j: 0..<4 { act_out = q4_dh_observe_token(st_out[..], cast(s32) (50 + j), true, empty); }
+  }
+  #assert act_out == Q4DH_ACT_LOOP_FORCE_CLOSE;
+
+  q4_dh_init(st_out[..], Q4DH_FAST);
+  st_out[0].ckpt_ready = true;
+  st_out[0].ckpt_step = 12; // equals steps on the 12th token!
+  for r: 0..<3 {
+    for j: 0..<4 { act_out = q4_dh_observe_token(st_out[..], cast(s32) (50 + j), true, empty); }
+  }
+  #assert st_out[0].steps == 12 && act_out == Q4DH_ACT_LOOP_FORCE_CLOSE;
+}

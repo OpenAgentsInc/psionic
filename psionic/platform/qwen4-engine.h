@@ -45,7 +45,23 @@ typedef struct {
     float          frequency_penalty;
     const int32_t *recent_tokens;
     int            n_recent_tokens;
+    /* Additive in-decoder harness controls (psionic#1263 / #1264; all zero = stock decoding) */
+    float          min_p;              /* Log-space Min-P floor (0.0 disables) */
+    int32_t        close_bias_tok;     /* Optional token ID receiving close_bias_val (e.g. </think>) */
+    float          close_bias_val;     /* Additive positive logit bias for close_bias_tok */
+    const int32_t *neg_bias_toks;      /* Optional Tier-3 decaying negative bias token IDs */
+    const float   *neg_bias_vals;      /* Negative logit deltas matching neg_bias_toks */
+    int            n_neg_bias;         /* Number of entries in neg_bias_toks/vals */
+    const uint8_t *space_only_mask;    /* Optional [n_vocab] mask of pure-space tokens */
+    int            mask_indent;        /* 1 = suppress tokens where space_only_mask[tid] != 0 */
 } Qwen4SampleParams;
+
+typedef struct {
+    float margin_12;                   /* top1_logit - top2_logit */
+    float entropy;                     /* Truncated top-64 Shannon entropy (nats) */
+    float p_close;                     /* Exact softmax probability of close_tok_id */
+    int   valid;                       /* 1 if signals were populated from live logits */
+} Qwen4StepSignals;
 
 typedef struct {
     int32_t t;
@@ -233,6 +249,14 @@ int  qwen4_step_mtp(Qwen4Session *s,
 const float *qwen4_logits(const Qwen4Session *s);
 int          qwen4_peek_argmax(const Qwen4Session *s, int32_t *out_tok);
 int32_t      qwen4_sample(const Qwen4Session *s, const Qwen4SampleParams *p, uint64_t *rng_state);
+
+/* In-decoder harness zero-sync telemetry & Tier-3 transactional rollback hooks (psionic#1263 / #1264).
+   Backends provide strong definitions; qwen4-serve provides weak no-op fallbacks. */
+int  qwen4_peek_step_signals(const Qwen4Session *s, int32_t close_tok_id, Qwen4StepSignals *out);
+int  qwen4_peek_gdn_anatomy(Qwen4Session *s, int reset_history, float *out_eff_rank, float *out_osc_ratio);
+int  qwen4_harness_ckpt_save(Qwen4Session *s, int slot, int seq_pos);
+int  qwen4_harness_ckpt_restore(Qwen4Session *s, int slot, int *out_seq_pos);
+void qwen4_harness_ckpt_clear(Qwen4Session *s);
 
 /* Runtime inference-only low-rank LoRA overlay (attaches/detaches without reloading base GGUF). */
 int         qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *lora_id,

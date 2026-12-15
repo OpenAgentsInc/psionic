@@ -1184,6 +1184,7 @@ typedef struct {
     uint32_t             *cd_tok_lens;
     uint8_t              *cd_tok_stop;
     uint8_t              *cd_tok_special;
+    uint8_t              *cd_tok_space_only;
     Q4AtomicI64           pool_zdr_zeroings_snap;
     Q4AtomicInt           last_prefill_chunk_toks;
     int                   layer_start;
@@ -1497,6 +1498,33 @@ Q4_WEAK_HOOK void ps_zero_slot_kv_and_act(Qwen4Session *s) {
     if (s) qwen4_session_reset(s);
 }
 #endif /* QWEN4_CUSTOM_TIER_HOOKS */
+
+Q4_WEAK_HOOK int qwen4_peek_step_signals(const Qwen4Session *s, int32_t close_tok_id, Qwen4StepSignals *out) {
+    (void)s; (void)close_tok_id;
+    if (out) memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_peek_gdn_anatomy(Qwen4Session *s, int reset_history, float *out_eff_rank, float *out_osc_ratio) {
+    (void)s; (void)reset_history;
+    if (out_eff_rank) *out_eff_rank = 0.0f;
+    if (out_osc_ratio) *out_osc_ratio = -1.0f;
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_harness_ckpt_save(Qwen4Session *s, int slot, int seq_pos) {
+    (void)s; (void)slot; (void)seq_pos;
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_harness_ckpt_restore(Qwen4Session *s, int slot, int *out_seq_pos) {
+    (void)s; (void)slot; (void)out_seq_pos;
+    return -1;
+}
+
+Q4_WEAK_HOOK void qwen4_harness_ckpt_clear(Qwen4Session *s) {
+    (void)s;
+}
 
 #ifndef QWEN4_CUSTOM_L3_HOOKS
 Q4_WEAK_HOOK void qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv) {
@@ -3138,11 +3166,13 @@ static void q4_cd_init_vocab_cache(ServerState *sv) {
     sv->cd_tok_lens    = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
     sv->cd_tok_stop    = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
     sv->cd_tok_special = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
-    if (!sv->cd_tok_bytes || !sv->cd_tok_lens || !sv->cd_tok_stop || !sv->cd_tok_special) {
+    sv->cd_tok_space_only = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
+    if (!sv->cd_tok_bytes || !sv->cd_tok_lens || !sv->cd_tok_stop || !sv->cd_tok_special || !sv->cd_tok_space_only) {
         free(sv->cd_tok_bytes); sv->cd_tok_bytes = NULL;
         free(sv->cd_tok_lens); sv->cd_tok_lens = NULL;
         free(sv->cd_tok_stop); sv->cd_tok_stop = NULL;
         free(sv->cd_tok_special); sv->cd_tok_special = NULL;
+        free(sv->cd_tok_space_only); sv->cd_tok_space_only = NULL;
         return;
     }
     sv->cd_n_vocab = nv;
@@ -3153,6 +3183,11 @@ static void q4_cd_init_vocab_cache(ServerState *sv) {
         if (qwen4_tokenizer_token_bytes(tok, i, &b, &len) == QWEN4_OK && b && len > 0) {
             sv->cd_tok_bytes[i] = b;
             sv->cd_tok_lens[i]  = (uint32_t)len;
+            uint8_t all_sp = 1u;
+            for (size_t k = 0; k < len; k++) {
+                if (b[k] != ' ') { all_sp = 0u; break; }
+            }
+            sv->cd_tok_space_only[i] = all_sp;
             if (i >= 248044 || (len >= 4 && b[0] == '<' && (b[1] == '|' ||
                 (len == 7 && memcmp(b, "<think>", 7) == 0) ||
                 (len == 8 && memcmp(b, "</think>", 8) == 0) ||
@@ -3164,6 +3199,159 @@ static void q4_cd_init_vocab_cache(ServerState *sv) {
             sv->cd_tok_special[i] = 1u;
         }
     }
+}
+
+/* ---- In-Decoder Harness Server Helpers (psionic#1263 / #1264) ---- */
+
+static int q4_dh_parse_profile(const char *s) {
+    if (!s || !s[0] || strcmp(s, "off") == 0 || strcmp(s, "none") == 0) return 0; /* Q4DH_OFF */
+    if (strcmp(s, "fast") == 0)     return 1; /* Q4DH_FAST */
+    if (strcmp(s, "balanced") == 0) return 2; /* Q4DH_BALANCED */
+    if (strcmp(s, "peak") == 0)     return 3; /* Q4DH_PEAK */
+    if (strcmp(s, "auto") == 0)     return 4; /* Q4DH_AUTO -> resolves to FAST */
+    return 0;
+}
+
+static const char *q4_dh_profile_label(int64_t prof) {
+    if (prof == 1) return "fast";
+    if (prof == 2) return "balanced";
+    if (prof == 3) return "peak";
+    return "off";
+}
+
+typedef struct {
+    coax_t_Q4DhState st;
+    int              active;
+    int              has_ckpt;
+    int              ckpt_n_gen;
+    int              ckpt_reason_toks;
+    size_t           ckpt_reason_len;
+    int64_t          ckpt_dh_step;
+    int              gdn_probe_tick;
+    int32_t          neg_toks[16];
+    float            neg_vals[16];
+} Q4DhReqCtx;
+
+static void q4_dh_req_init(Q4DhReqCtx *ctx, int req_profile) {
+    memset(ctx, 0, sizeof(*ctx));
+    coax_v_t_Q4DhState st_v = { &ctx->st, 1 };
+    q4_dh_init(st_v, (int64_t)req_profile);
+    ctx->active = (ctx->st.profile != 0);
+}
+
+static void q4_dh_prepare_sample(Q4DhReqCtx *ctx, const ServerState *sv, Qwen4Session *sess,
+                                 const Qwen4SampleParams *base_sp, Qwen4SampleParams *out_sp,
+                                 int in_think, int reasoning_toks, int think_budget, int has_tools,
+                                 int stepped_pos, int n_gen, size_t full_reason_len,
+                                 int *out_need_t1) {
+    *out_sp = *base_sp;
+    if (out_need_t1) *out_need_t1 = 0;
+    if (!ctx || !ctx->active) return;
+
+    Qwen4StepSignals sig;
+    if (qwen4_peek_step_signals(sess, QWEN4_TOK_THINK_CLOSE, &sig) != 0 || !sig.valid) {
+        sig.margin_12 = 2.0f;
+        sig.entropy = 0.5f;
+        sig.p_close = 0.0f;
+    }
+
+    coax_t_Q4DhStepIn inp;
+    memset(&inp, 0, sizeof(inp));
+    inp.in_think         = in_think ? true : false;
+    inp.reasoning_toks   = (int64_t)reasoning_toks;
+    inp.think_budget     = (int64_t)think_budget;
+    inp.has_active_tools = has_tools ? true : false;
+    inp.base_temp        = base_sp->temperature;
+    inp.base_min_p       = base_sp->min_p;
+    inp.margin_12        = sig.margin_12;
+    inp.entropy          = sig.entropy;
+    inp.p_close          = sig.p_close;
+
+    coax_v_t_Q4DhState st_v = { &ctx->st, 1 };
+    coax_t_Q4DhStepPlan plan = q4_dh_plan_step(st_v, inp);
+
+    if (plan.should_save_ckpt && stepped_pos == qwen4_session_pos(sess)) {
+        if (qwen4_harness_ckpt_save(sess, 0, stepped_pos) == 0) {
+            q4_dh_mark_ckpt_saved(st_v);
+            ctx->has_ckpt = 1;
+            ctx->ckpt_n_gen = n_gen;
+            ctx->ckpt_reason_toks = reasoning_toks;
+            ctx->ckpt_reason_len = full_reason_len;
+            ctx->ckpt_dh_step = ctx->st.steps;
+        }
+    }
+
+    out_sp->temperature = plan.eff_temp;
+    out_sp->min_p       = plan.eff_min_p;
+    if (plan.close_bias > 0.0f) {
+        out_sp->close_bias_tok = QWEN4_TOK_THINK_CLOSE;
+        out_sp->close_bias_val = plan.close_bias;
+        if (out_need_t1) *out_need_t1 = 1;
+    }
+    if (plan.mask_indent && sv && sv->cd_tok_space_only) {
+        out_sp->space_only_mask = sv->cd_tok_space_only;
+        out_sp->mask_indent = 1;
+        if (out_need_t1) *out_need_t1 = 1;
+    }
+    if (ctx->st.bias_count > 0) {
+        coax_rv_t_Q4DhState st_rv = { &ctx->st, 1 };
+        int nb = 0;
+        for (int i = 0; i < (int)ctx->st.bias_count && i < 16; i++) {
+            int32_t tid = ctx->st.bias_toks.e[i];
+            float bv = q4_dh_token_bias(st_rv, tid);
+            if (bv < 0.0f) {
+                ctx->neg_toks[nb] = tid;
+                ctx->neg_vals[nb] = bv;
+                nb++;
+            }
+        }
+        if (nb > 0) {
+            out_sp->neg_bias_toks = ctx->neg_toks;
+            out_sp->neg_bias_vals = ctx->neg_vals;
+            out_sp->n_neg_bias = nb;
+            if (out_need_t1) *out_need_t1 = 1;
+        }
+    }
+}
+
+static int q4_dh_on_token(Q4DhReqCtx *ctx, const ServerState *sv, Qwen4Session *sess,
+                          int32_t tok_id, int in_think) {
+    if (!ctx || !ctx->active) return 0;
+    const uint8_t *b = NULL;
+    int64_t blen = 0;
+    if (sv && sv->cd_tok_bytes && tok_id >= 0 && tok_id < sv->cd_n_vocab && sv->cd_tok_bytes[tok_id]) {
+        b = sv->cd_tok_bytes[tok_id];
+        blen = (int64_t)sv->cd_tok_lens[tok_id];
+    }
+    coax_v_t_Q4DhState st_v = { &ctx->st, 1 };
+    coax_rv_u8 bv = { b, blen };
+    int act = (int)q4_dh_observe_token(st_v, tok_id, in_think ? true : false, bv);
+    if (in_think) {
+        ctx->gdn_probe_tick++;
+        if (ctx->gdn_probe_tick >= 32) {
+            ctx->gdn_probe_tick = 0;
+            float erank = 0.0f, osc = -1.0f;
+            if (qwen4_peek_gdn_anatomy(sess, 0, &erank, &osc) == 0 && erank > 0.0f) {
+                q4_dh_observe_gdn(st_v, erank, osc);
+            }
+        }
+    }
+    return act;
+}
+
+static void q4_dh_append_json_field(Buf *out, const Q4DhReqCtx *ctx) {
+    if (!out || !ctx || !ctx->active) return;
+    buf_addf(out,
+             ",\"psionic_harness\":{\"profile\":\"%s\",\"steps\":%" PRId64 ","
+             "\"loops_caught\":%" PRId64 ",\"rewinds\":%" PRId64 ","
+             "\"indent_masks\":%" PRId64 ",\"close_nudges\":%" PRId64 ","
+             "\"min_p_active\":true,\"close_peak_prob\":%.4f,\"margin_ema\":%.3f,"
+             "\"gdn_min_rank\":%.3f,\"gdn_osc_max\":%.3f}",
+             q4_dh_profile_label(ctx->st.profile),
+             ctx->st.steps, ctx->st.loops_caught, ctx->st.rewinds,
+             ctx->st.indent_masks, ctx->st.close_nudges,
+             (double)ctx->st.close_peak_prob, (double)ctx->st.margin_ema,
+             (double)ctx->st.gdn_min_rank, (double)ctx->st.gdn_osc_max);
 }
 
 static const char *q4_cd_mode_label(int mode) {
@@ -4219,7 +4407,7 @@ static void handle_props(ServerState *sv, int fd) {
     else buf_adds(&b, "null");
     buf_adds(&b, ",\"thinking_control\":");
     buf_add_json_str(&b, sv->thinking_control, strlen(sv->thinking_control));
-    buf_addf(&b, ",\"max_slots\":%d,\"supports_tools\":%s,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
+    buf_addf(&b, ",\"max_slots\":%d,\"supports_tools\":%s,\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
                  "\"gpu_allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"estimated_device_inf_mb\":%" PRId64 ",\"estimated_host_inf_mb\":%" PRId64 "}",
              sv->max_slots > 0 ? sv->max_slots : 1,
@@ -6869,6 +7057,13 @@ static void handle_inference(ServerState *sv, int fd,
     sp_cfg.top_k = (int)js_get_num(body, end, "top_k", 0.0);
     sp_cfg.presence_penalty = (float)js_get_num(body, end, "presence_penalty", 0.0);
     sp_cfg.frequency_penalty = (float)js_get_num(body, end, "frequency_penalty", 0.0);
+    sp_cfg.min_p = (float)js_get_num(body, end, "min_p", 0.0);
+
+    char *dh_str = js_get_str_alloc(body, end, "decoder_harness");
+    int dh_req_profile = q4_dh_parse_profile(dh_str);
+    free(dh_str);
+    Q4DhReqCtx dh_ctx;
+    q4_dh_req_init(&dh_ctx, dh_req_profile);
 
     int draft_k = (int)js_get_num(body, end, "draft_k", (double)sv->default_draft_k);
     int max_dk = qwen4_session_dflash_ready(sv->sess) ? 7 : 6;
@@ -7075,7 +7270,7 @@ static void handle_inference(ServerState *sv, int fd,
 
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
     if (sv->max_slots > 1 && sv->batch_sched && imgs.count == 0 &&
-        cd_ctx.mode == Q4_CD_OFF &&
+        cd_ctx.mode == Q4_CD_OFF && !dh_ctx.active &&
         tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE &&
         sp_cfg.frequency_penalty == 0.0f) {
         handle_inference_batched(sv, fd, hdr, hdr_len, body, end, is_responses, stream, fail_fast,
@@ -7417,9 +7612,17 @@ static void handle_inference(ServerState *sv, int fd,
 
     sp_cfg.recent_tokens = gen_ids;
     sp_cfg.n_recent_tokens = 0;
+    if (dh_ctx.active) {
+        (void)qwen4_peek_gdn_anatomy(sv->sess, 1, NULL, NULL);
+    }
+    Qwen4SampleParams step_sp = sp_cfg;
+    int dh_need_t1 = 0;
+    q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
+                         sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
+                         n_stepped, n_gen, full_reason.len, &dh_need_t1);
     int32_t cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
-                          ? q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call)
-                          : sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                          ? q4_sample_constrained(&cd_ctx, sv->sess, &step_sp, active_rng, suppress_tool_call)
+                          : sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
     float cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
     uint8_t cur_has_lp = (gen_lps != NULL) ? 1 : 0;
     double ttft_ms = now_ms() - t_req0;
@@ -7550,6 +7753,57 @@ static void handle_inference(ServerState *sv, int fd,
         }
         if (n_gen >= max_tok) break;
         if (q4_sock_disconnected(fd)) { client_aborted = 1; break; }
+
+        /* Tier 2 / Tier 3 in-decoder harness observation on committed token (psionic#1263 / #1264) */
+        if (dh_ctx.active && !cur_is_forced) {
+            int dh_act = q4_dh_on_token(&dh_ctx, sv, sv->sess, cur_tok, phase_before_cur == 1);
+            if (dh_act == 1 && dh_ctx.has_ckpt && phase_before_cur == 1) {
+                /* Tier-3 bit-exact transactional rollback across all 5 subsystems (GDN + QSA + PLE + MTP/DFlash) */
+                int32_t fail_toks[16];
+                int n_fail = 0;
+                for (int fi = dh_ctx.ckpt_n_gen; fi < n_gen && n_fail < 16; fi++) {
+                    fail_toks[n_fail++] = gen_ids[fi];
+                }
+                int rest_pos = 0;
+                if (qwen4_harness_ckpt_restore(sv->sess, 0, &rest_pos) == 0) {
+                    n_stepped = rest_pos;
+                    n_gen = dh_ctx.ckpt_n_gen;
+                    reasoning_toks = dh_ctx.ckpt_reason_toks;
+                    if (full_reason.data && dh_ctx.ckpt_reason_len <= full_reason.len) {
+                        full_reason.len = dh_ctx.ckpt_reason_len;
+                        full_reason.data[full_reason.len] = '\0';
+                    }
+                    coax_v_t_Q4DhState st_v = { &dh_ctx.st, 1 };
+                    coax_rv_s32 ft_rv = { fail_toks, (int64_t)n_fail };
+                    q4_dh_record_rollback(st_v, dh_ctx.ckpt_dh_step, ft_rv);
+                    const char *cue = "\n[Loop detected — taking a different approach.]\n";
+                    size_t n_cue = 0;
+                    if (qwen4_tokenize_segment(tok, cue, strlen(cue), 0, forced_q, 64, &n_cue) == QWEN4_OK && n_cue > 0) {
+                        forced_len = (int)n_cue;
+                        forced_head = 1;
+                        cur_tok = forced_q[0];
+                        cur_is_forced = 1;
+                        cur_lp = 0.0f;
+                        cur_has_lp = 1;
+                        continue;
+                    }
+                }
+            } else if (dh_act == 2 && phase_before_cur == 1 && !think_close_forced) {
+                /* Rollback budget exhausted on looping <think>: close cleanly instead of spinning */
+                think_close_forced = 1;
+                saw_post_think_nl = 1;
+                forced_head = 0;
+                forced_len = 0;
+                if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+                forced_q[forced_len++] = QWEN4_TOK_THINK_CLOSE;
+                if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+                cur_tok = forced_q[forced_head++];
+                cur_is_forced = 1;
+                cur_lp = 0.0f;
+                cur_has_lp = 1;
+                continue;
+            }
+        }
 
         /* OO-06 Native In-Slot Deterministic `exec-vm-v1` `<exec_call>` Interception (psionic#1241):
            When any token closes `</exec_call>`, evaluate under `#authority` fuel/memory/call caps,
@@ -7756,7 +8010,7 @@ static void handle_inference(ServerState *sv, int fd,
         sp_cfg.recent_tokens = gen_ids;
         sp_cfg.n_recent_tokens = n_gen;
 
-        int step_mtp_ok = use_mtp && !cur_is_forced && tool_choice_satisfied && sv->drafter_mode != 4;
+        int step_mtp_ok = use_mtp && !cur_is_forced && !dh_need_t1 && tool_choice_satisfied && sv->drafter_mode != 4;
         if (step_mtp_ok && sp.phase == 1 && think_budget >= 0 && reasoning_toks + draft_k + 1 >= think_budget) {
             step_mtp_ok = 0;
         }
@@ -7835,6 +8089,7 @@ static void handle_inference(ServerState *sv, int fd,
                 mtp_accepted_sum += na;
                 q4_metrics_obs_spec_drafter(sv, used_dr, drafted_k, na, drafted_k);
                 int stop_in_acc = 0;
+                int dh_burst_act = 0;
                 for (int a = 0; a < na && n_gen < max_tok; a++) {
                     if (qwen4_tokenizer_is_stop(tok, acc[a])) { hit_stop = 1; stop_in_acc = 1; break; }
                     gen_ids[n_gen] = acc[a];
@@ -7845,6 +8100,10 @@ static void handle_inference(ServerState *sv, int fd,
                     qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
                     if (cd_ctx.mode != Q4_CD_OFF && ph_a == 2) {
                         (void)q4_cd_advance_token(&cd_ctx, acc[a]);
+                    }
+                    if (dh_ctx.active && dh_burst_act == 0) {
+                        int act_a = q4_dh_on_token(&dh_ctx, sv, sv->sess, acc[a], ph_a == 1);
+                        if (act_a != 0) dh_burst_act = act_a;
                     }
                     record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
                                         &full_reason, &full_content, &full_tools);
@@ -7857,6 +8116,50 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                 }
                 if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
+                if (dh_ctx.active && dh_burst_act == 1 && dh_ctx.has_ckpt && sp.phase == 1) {
+                    int32_t fail_toks[16];
+                    int n_fail = 0;
+                    for (int fi = dh_ctx.ckpt_n_gen; fi < n_gen && n_fail < 16; fi++) {
+                        fail_toks[n_fail++] = gen_ids[fi];
+                    }
+                    int rest_pos = 0;
+                    if (qwen4_harness_ckpt_restore(sv->sess, 0, &rest_pos) == 0) {
+                        n_stepped = rest_pos;
+                        n_gen = dh_ctx.ckpt_n_gen;
+                        reasoning_toks = dh_ctx.ckpt_reason_toks;
+                        if (full_reason.data && dh_ctx.ckpt_reason_len <= full_reason.len) {
+                            full_reason.len = dh_ctx.ckpt_reason_len;
+                            full_reason.data[full_reason.len] = '\0';
+                        }
+                        coax_v_t_Q4DhState st_v = { &dh_ctx.st, 1 };
+                        coax_rv_s32 ft_rv = { fail_toks, (int64_t)n_fail };
+                        q4_dh_record_rollback(st_v, dh_ctx.ckpt_dh_step, ft_rv);
+                        const char *cue = "\n[Loop detected — taking a different approach.]\n";
+                        size_t n_cue = 0;
+                        if (qwen4_tokenize_segment(tok, cue, strlen(cue), 0, forced_q, 64, &n_cue) == QWEN4_OK && n_cue > 0) {
+                            forced_len = (int)n_cue;
+                            forced_head = 1;
+                            cur_tok = forced_q[0];
+                            cur_is_forced = 1;
+                            cur_lp = 0.0f;
+                            cur_has_lp = 1;
+                            continue;
+                        }
+                    }
+                } else if (dh_ctx.active && dh_burst_act == 2 && sp.phase == 1 && !think_close_forced) {
+                    think_close_forced = 1;
+                    saw_post_think_nl = 1;
+                    forced_head = 0;
+                    forced_len = 0;
+                    if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+                    forced_q[forced_len++] = QWEN4_TOK_THINK_CLOSE;
+                    if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+                    cur_tok = forced_q[forced_head++];
+                    cur_is_forced = 1;
+                    cur_lp = 0.0f;
+                    cur_has_lp = 1;
+                    continue;
+                }
                 if (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2) {
                     /* Verify bonus token against grammar; if truncated or invalid, resample directly
                        from verify_logits[na] (already in s->logits_buf) with ZERO extra GPU pass! */
@@ -7868,6 +8171,16 @@ static void handle_inference(ServerState *sv, int fd,
                     } else {
                         cd_ctx.mask_calls++;
                         cd_ctx.fast_hits++;
+                    }
+                }
+                if (dh_ctx.active) {
+                    sp_cfg.recent_tokens = gen_ids;
+                    sp_cfg.n_recent_tokens = n_gen;
+                    q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
+                                         sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
+                                         n_stepped, n_gen, full_reason.len, &dh_need_t1);
+                    if (dh_need_t1 && !(cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)) {
+                        bonus = sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
                     }
                 }
                 cur_tok = bonus;
@@ -7888,9 +8201,12 @@ static void handle_inference(ServerState *sv, int fd,
                 stepped_ids[n_stepped++] = cur_tok;
             }
             sp_cfg.n_recent_tokens = n_gen;
+            q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
+                                 sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
+                                 n_stepped, n_gen, full_reason.len, &dh_need_t1);
             cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
-                          ? q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call)
-                          : sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                          ? q4_sample_constrained(&cd_ctx, sv->sess, &step_sp, active_rng, suppress_tool_call)
+                          : sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
             cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
             cur_has_lp = (gen_lps != NULL) ? 1 : 0;
         }
@@ -8097,6 +8413,7 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
                 buf_addf(&fin, ",\"usage\":%s,\"psionic_metrics\":%s", usage_json.data, metrics_json.data);
+                q4_dh_append_json_field(&fin, &dh_ctx);
                 q4_exec_append_spans_field(&fin, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
                 buf_adds(&fin, "}}");
@@ -8109,6 +8426,7 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_addf(&fin, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                                "\"usage\":%s,\"psionic_metrics\":%s",
                          finish_reason, usage_json.data, metrics_json.data);
+                q4_dh_append_json_field(&fin, &dh_ctx);
                 q4_exec_append_spans_field(&fin, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
                 buf_adds(&fin, "}");
@@ -8143,6 +8461,7 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
                 if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
                 buf_addf(&out, ",\"usage\":%s,\"psionic_metrics\":%s", usage_json.data, metrics_json.data);
+                q4_dh_append_json_field(&out, &dh_ctx);
                 q4_exec_append_spans_field(&out, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
                 buf_adds(&out, "}");
@@ -8166,6 +8485,7 @@ static void handle_inference(ServerState *sv, int fd,
                 }
                 buf_addf(&out, "},\"finish_reason\":\"%s\"}],\"usage\":%s,\"psionic_metrics\":%s",
                          finish_reason, usage_json.data, metrics_json.data);
+                q4_dh_append_json_field(&out, &dh_ctx);
                 q4_exec_append_spans_field(&out, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
                 buf_adds(&out, "}");

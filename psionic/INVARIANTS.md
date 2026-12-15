@@ -1,6 +1,15 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (90 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (91 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## Qwen4 / PQ4A in-decoder harness (`decoder-harness.coax`) enforces zero-extra-pass Tier-1/2/3 control, bit-exact 5-subsystem GDN rollback, and strictly passive `OFF` parity
+
+`psionic/lib/qwen4/decoder-harness.coax` (`#authority`, zero-alloc, `#export_c`, zero surviving non-equivalent mutants) coupled with `psionic/platform/qwen4-{engine.h,metal.c,serve.c}` governs live per-request in-decoder steering for Qwen4-35B-A3B / PQ4A:
+1. **Strictly passive `OFF` parity:** Under `decoder_harness: "off"` (default when omitted), `q4_dh_plan_step` returns unmodified `base_temp`/`base_min_p`, zero `close_bias`, `mask_indent = false`, `should_save_ckpt = false`, and `qwen4-serve.c` omits `"psionic_harness"` while preserving bit-exact stock decoding.
+2. **Tier-1 zero-sync logit shaping:** `qwen4_peek_step_signals` reads `(margin_12, entropy, p_close)` from unified-memory `topk64` + `logits_buf[</think>]` with zero extra forward passes; `qwen4_sample` applies log-space `min_p`, fence-aware unfenced `<think>` indentation capping (`>= 24` spaces, auto-disabled inside ```` ``` ```` fences), ambiguity-gated temperature (preserving greedy `temp == 0`), and convergence-gated `</think>` close bias (strictly suspended while active tool turns are in progress).
+3. **Tier-2 streaming loop detection & Tier-3 transactional 5-subsystem rollback:** `q4_dh_observe_token` detects exact verbatim cycles (period `4..48`, `3×` consecutive via 64-bit rolling prefix hash + exact token check) and stagnation 24-grams (`trailing 8-gram novelty <= 0.38`, optionally fused with sampled GDN `32:128` oscillation `>= 0.85`). On rollback inside `<think>`, `qwen4_harness_ckpt_restore` restores all 5 stateful subsystems (30 GDN `gdn_ssm`/`gdn_conv`, 10 QSA tail rings, blk.1 PLE conv, MTP/DFlash2 ring, and logits/topk64) from host RAM at zero extra GPU VRAM, erases the looping suffix, registers up to 16 failed continuation tokens under a decaying `-2.0 → 0.0` (64-step) negative logit bias, and injects a terse recovery cue via `forced_q`.
+
+Check: `./coax/bin/coax test psionic/lib/qwen4/decoder-harness.coax --pkg coax=coax/lib`, `./coax/bin/coax mutate psionic/lib/qwen4/decoder-harness.coax --changed origin/main --pkg coax=coax/lib` (0 surviving mutants), and `psionic/platform/qwen4-build.sh`.
 
 ## Signed per-tensor GGUF & Safetensors manifests (`psionic-tensor-manifest-v1`) and tensor-level delta sync enforce fail-closed verification before model load
 
