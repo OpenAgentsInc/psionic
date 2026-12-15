@@ -141,3 +141,18 @@ Upgraded `q4k_df_embed_block` (`psionic/lib/qwen4/kernels.coax`), `qwen4-metal.c
 
 
 
+---
+
+## 7. `#authority` Mutation Hardening Receipt (`constrained-decode.coax` & `coax-grammar.coax`)
+
+Promoted `psionic/lib/qwen4/constrained-decode.coax` to `#authority;` across all `48` procedures (`q4_js_jump_forward` + Tier-2 syntactic & Tier-3 symbol/effect Coax automaton + jump-forward helpers) and added the canonical `#authority;` entrypoint module `psionic/lib/qwen4/coax-grammar.coax`.
+
+| Module & Command | Checks Passed | Total Mutants | Killed | Marked Equivalent | Survived |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| `coax test psionic/lib/qwen4/constrained-decode.coax` | `202 / 202` | — | — | — | — |
+| `coax test psionic/lib/qwen4/coax-grammar.coax` | `203 / 203` | — | — | — | — |
+| `coax mutate psionic/lib/qwen4/constrained-decode.coax --root-only` (`--changed 6fc53f5e^`, all `48` procs) | `202 / 202` | **`3,102`** | **`3,053`** | `49` | **`0`** |
+| `coax mutate psionic/lib/qwen4/coax-grammar.coax --root-only` (`--changed origin/main`, all `2` procs) | `203 / 203` | **`17`** | **`17`** | `0` | **`0`** |
+| **Combined `#authority` Total** | **`203 / 203`** | **`3,119`** | **`3,070`** | **`49`** | **`0`** |
+
+- **Metal 4 Host & Kernel Verification (`psionic/platform/qwen4-build.sh`):** Built `psionic/build/psionic-qwen4-serve`, `psionic/build/psionic-qwen4-cli`, and `psionic/build/qwen4-kernels.metal` (`metal4.0` validated) cleanly with zero warnings or errors.

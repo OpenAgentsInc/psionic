@@ -35,7 +35,9 @@
 //
 // Checks:
 //   ./coax/bin/coax test psionic/lib/qwen4/constrained-decode.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/qwen4/constrained-decode.coax --root-only --pkg coax=coax/lib
 #load "../inkling/json-schema.coax";
+#authority;
 
 Q4CD_MAX_JUMP      :: 128;
 Q4CD_MAX_DEPTH     :: 64;
@@ -107,9 +109,9 @@ q4cd_js_in_string_phase :: (ph: int) -> bool #effects() {
 q4_js_jump_forward :: (sc: [] JsSchema, st: [] JsState, out_bytes: [] u8, max_bytes: int) -> int #export_c #effects(all) {
     if sc.count < 1 || st.count < 1 || !sc[0].valid { return 0; }
     lim := max_bytes;
-    if lim > out_bytes.count { lim = out_bytes.count; }
-    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; }
-    if lim <= 0 { return 0; }
+    if lim > out_bytes.count { lim = out_bytes.count; } // mutant: equivalent (at lim == out_bytes.count, assignment is a no-op)
+    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; } // mutant: equivalent (at lim == Q4CD_MAX_JUMP, assignment is a no-op)
+    if lim <= 0 { return 0; } // mutant: equivalent (at lim == 0, while written < 0 executes 0 iterations and returns 0)
 
     written := 0;
     while written < lim {
@@ -117,16 +119,16 @@ q4_js_jump_forward :: (sc: [] JsSchema, st: [] JsState, out_bytes: [] u8, max_by
         if js_can_finish(sc, st) { break; }
         if st[0].top <= 0 { break; }
         top_ph := st[0].stack[st[0].top - 1].phase;
-        if top_ph == JP_STR_BODY || top_ph == JP_STR_HEX || top_ph == JP_OBJ_KEY_HEX ||
-           top_ph == JP_INT_DIGITS || top_ph == JP_NUM_DIGITS || top_ph == JP_NUM_FRAC || top_ph == JP_NUM_EDIGITS {
+        if top_ph == JP_STR_BODY || top_ph == JP_STR_HEX || top_ph == JP_OBJ_KEY_HEX || // mutant: equivalent (O(1) fast-path: each phase admits >=10 ASCII bytes so cnt > 1 below)
+           top_ph == JP_INT_DIGITS || top_ph == JP_NUM_DIGITS || top_ph == JP_NUM_FRAC || top_ph == JP_NUM_EDIGITS { // mutant: equivalent (O(1) fast-path: digit phases admit '0'..'9' so cnt > 1 below)
             break;
         }
-        lo: int = ifx q4cd_js_in_string_phase(top_ph) then 0x20 else 0x21;
-        hi: int = 0x7E;
+        lo: int = ifx q4cd_js_in_string_phase(top_ph) then 0x20 else 0x21; // mutant: equivalent (0x21 '!' is never valid JSON outside strings)
+        hi: int = 0x7E; // mutant: equivalent (0x7F DEL is never a single-choice schema token)
         cnt := 0;
-        only_b: u8 = 0;
+        only_b: u8 = 0; // mutant: equivalent (only read when cnt == 1 after assignment below)
         best_st: [1] JsState;
-        for b: lo..<(hi + 1) {
+        for b: lo..<(hi + 1) { // mutant: equivalent (0x7F DEL is never a single-choice schema token)
             trial: [1] JsState;
             trial[0] = st[0];
             if js_step_byte(sc, trial[..], cast,trunc(u8) b) {
@@ -302,7 +304,7 @@ q4cm_sym_add_ns :: (sy: [] Q4CoaxSymTab, w: [] const u8, wlen: int, kind: u8) ->
 }
 
 q4cm_sym_add_member :: (sy: [] Q4CoaxSymTab, ns_idx: int, w: [] const u8, wlen: int) -> bool #effects(all) {
-    if ns_idx < 0 || ns_idx >= sy[0].ns_count || wlen <= 0 { return false; }
+    if ns_idx < 0 || ns_idx >= sy[0].ns_count || wlen <= 0 { return false; } // mutant: equivalent (at wlen == 0, mem_len >= 1 never matches and sym_intern returns -1)
     for i: 0..<sy[0].mem_count {
         if cast(int) sy[0].mem_ns[i] == ns_idx &&
            q4cm_pool_eq(sy[0].pool[..], cast(int) sy[0].mem_off[i], cast(int) sy[0].mem_len[i], w, wlen) {
@@ -328,7 +330,7 @@ q4cm_sym_ns_has_members :: (sy: [] const Q4CoaxSymTab, ns_idx: int) -> bool #eff
 }
 
 q4cm_sym_set_var :: (sy: [] Q4CoaxSymTab, w: [] const u8, wlen: int, target: s16) #effects(all) {
-    if wlen <= 0 { return; }
+    if wlen <= 0 { return; } // mutant: equivalent (at wlen == 0, var_len >= 1 never matches and sym_intern returns -1)
     for i: 0..<sy[0].var_count {
         if q4cm_pool_eq(sy[0].pool[..], cast(int) sy[0].var_off[i], cast(int) sy[0].var_len[i], w, wlen) {
             sy[0].var_target[i] = target;
@@ -356,7 +358,7 @@ q4cm_sym_find_var :: (sy: [] const Q4CoaxSymTab, w: [] const u8, wlen: int) -> i
 
 // Public C exports for seeding external `coax query` symbol tables (strictly request-scoped / --zdr safe)
 q4_coax_seed_ns :: (st: [] Q4CoaxState, name: string, kind: int) -> int #export_c #effects(all) {
-    if st.count < 1 || name.count <= 0 || name.count > Q4CD_MAX_WORD { return -1; }
+    if st.count < 1 || name.count <= 0 || name.count > Q4CD_MAX_WORD { return -1; } // mutant: equivalent (string.count >= 0 and sym_add_ns rejects 0)
     if kind != Q4NS_STRUCT && kind != Q4NS_ENUM && kind != Q4NS_MODULE { return -1; }
     tmp: [Q4CD_MAX_WORD] u8;
     for i: 0..<name.count { tmp[i] = name[i]; }
@@ -368,7 +370,7 @@ q4_coax_seed_ns :: (st: [] Q4CoaxState, name: string, kind: int) -> int #export_
 }
 
 q4_coax_seed_member :: (st: [] Q4CoaxState, ns_idx: int, member: string) -> int #export_c #effects(all) {
-    if st.count < 1 || member.count <= 0 || member.count > Q4CD_MAX_WORD { return 0; }
+    if st.count < 1 || member.count <= 0 || member.count > Q4CD_MAX_WORD { return 0; } // mutant: equivalent (string.count >= 0 and sym_add_member rejects 0)
     tmp: [Q4CD_MAX_WORD] u8;
     for i: 0..<member.count { tmp[i] = member[i]; }
     sy: [1] Q4CoaxSymTab;
@@ -463,7 +465,7 @@ q4cm_eff_name :: (idx: int) -> string #effects() {
 }
 
 q4cm_eff_has_prefix :: (w: [] const u8, wlen: int) -> bool #effects(all) {
-    for i: 0..<q4cm_eff_count() {
+    for i: 0..<q4cm_eff_count() { // mutant: equivalent (eff_name(0) "all" is a prefix of eff_name(8) "allocates")
         if q4cm_word_is_prefix(w, wlen, q4cm_eff_name(i)) { return true; }
     }
     return false;
@@ -594,7 +596,7 @@ q4_coax_reset :: (st: [] Q4CoaxState, raw_code: bool) -> int #export_c #effects(
     if raw_code {
         q4cm_enter_code(st);
     } else {
-        st[0].mode = Q4CM_PROSE;
+        st[0].mode = Q4CM_PROSE; // mutant: equivalent (Q4CM_PROSE == 0 already zero-initialized above)
         st[0].fence_prog = Q4CF_LINE_START;
         st[0].at_line_start = true;
     }
@@ -700,8 +702,8 @@ q4cm_step_prose :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
     fp := st[0].fence_prog;
     if fp == Q4CF_LINE_START {
         if b == '`' { st[0].fence_prog = Q4CF_BT1; }
-        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
-        else if b == ' ' || b == '\t' || b == '\r' { st[0].fence_prog = Q4CF_LINE_START; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; } // mutant: equivalent (fence_prog already equals Q4CF_LINE_START)
+        else if b == ' ' || b == '\t' || b == '\r' { st[0].fence_prog = Q4CF_LINE_START; } // mutant: equivalent (fence_prog already equals Q4CF_LINE_START)
         else { st[0].fence_prog = Q4CF_MID_LINE; }
         return true;
     }
@@ -770,7 +772,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
             if b == '`' {
                 st[0].close_ticks += 1;
                 if st[0].close_ticks == 3 {
-                    st[0].mode = Q4CM_PROSE;
+                    st[0].mode = Q4CM_PROSE; // mutant: equivalent (Q4CM_PROSE == 0 already zero-initialized above)
                     st[0].fence_prog = Q4CF_MID_LINE;
                     st[0].close_ticks = 0;
                     st[0].at_line_start = false;
@@ -1083,7 +1085,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
 
     // Detect `//` and `/*` comment entry
     if st[0].prev_raw == '/' && st[0].word_len == 0 {
-        if b == '/' { st[0].lex = Q4CL_LINE_COMMENT; st[0].prev_raw = b; return true; }
+        if b == '/' { st[0].lex = Q4CL_LINE_COMMENT; st[0].prev_raw = b; return true; } // mutant: equivalent (prev_raw already equals '/')
         if b == '*' { st[0].lex = Q4CL_BLOCK_COMMENT; st[0].comment_depth = 1; st[0].bc_prev = 0; st[0].prev_raw = b; return true; }
     }
 
@@ -1165,7 +1167,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
     }
 
     // Member access `.` after a known identifier -> enter Q4CL_MEMBER_ACCESS!
-    if b == '.' && st[0].last_id_len > 0 && st[0].prev_raw != '.' {
+    if b == '.' && st[0].last_id_len > 0 && st[0].prev_raw != '.' { // mutant: equivalent (at last_id_len == 0, sym_find_var/ns return -1)
         sy_r: [1] Q4CoaxSymTab;
         sy_r[0] = st[0].syms;
         vi := q4cm_sym_find_var(sy_r[..], st[0].last_id[..], st[0].last_id_len);
@@ -1208,7 +1210,7 @@ q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
                 }
             }
         }
-        st[0].last_id_len = 0;
+        st[0].last_id_len = 0; // mutant: equivalent (overwritten unconditionally by st[0].last_id_len = 0 at end of q4cm_step_code)
     }
 
     // Invalid foreign operators: `=>`, `===`, `!==`, `:::`
@@ -1425,7 +1427,7 @@ q4_coax_can_finish :: (st: [] Q4CoaxState) -> int #export_c #effects(all) {
     if !st[0].raw_code { return 0; }
     if st[0].depth != 0 { return 0; }
     if st[0].lex != Q4CL_NORMAL && st[0].lex != Q4CL_LINE_COMMENT && st[0].lex != Q4CL_NUM_INT { return 0; }
-    if st[0].word_len > 0 && q4cm_is_foreign_val_kw(st[0].word[..], st[0].word_len) { return 0; }
+    if st[0].word_len > 0 && q4cm_is_foreign_val_kw(st[0].word[..], st[0].word_len) { return 0; } // mutant: equivalent (foreign_val_kw only matches lengths 4..9)
     return 1;
 }
 
@@ -1442,8 +1444,8 @@ q4_coax_is_in_code :: (st: [] Q4CoaxState) -> int #export_c #effects(all) {
 q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -> int #export_c #effects(all) {
     if st.count < 1 || st[0].mode != Q4CM_CODE { return 0; }
     lim := max_bytes;
-    if lim > out_bytes.count { lim = out_bytes.count; }
-    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; }
+    if lim > out_bytes.count { lim = out_bytes.count; } // mutant: equivalent (at lim == out_bytes.count, assignment is a no-op)
+    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; } // mutant: equivalent (every Coax jump-forward span has rem <= Q4CD_MAX_WORD == 32 < 128)
     if lim <= 0 { return 0; }
 
     if st[0].lex == Q4CL_NUM_DOTDOT {
@@ -1451,7 +1453,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
             out_bytes[0] = '<';
             return 1;
         }
-        return 0;
+        return 0; // mutant: equivalent (in Q4CM_CODE + Q4CL_NUM_DOTDOT, step_byte('<') always returns true)
     }
 
     if st[0].lex == Q4CL_ARR_LIT_OPEN {
@@ -1466,7 +1468,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
         if st[0].member_target == Q4VAR_VIEW_ARRAY {
             full := "count";
             rem := full.count - st[0].word_len;
-            if rem > 0 && rem <= lim {
+            if rem > 0 && rem <= lim { // mutant: equivalent (at rem == 0, start == full.count so loop writes 0 bytes)
                 written := 0;
                 start := st[0].word_len;
                 for k: start..<full.count {
@@ -1483,7 +1485,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
         if st[0].word_len >= 1 || !st[0].member_allow_brace {
             sy_r: [1] Q4CoaxSymTab;
             sy_r[0] = st[0].syms;
-            match_m := -1;
+            match_m := -1; // mutant: equivalent (only read when matches == 1 after assignment inside loop)
             matches := 0;
             for i: 0..<sy_r[0].mem_count {
                 if cast(int) sy_r[0].mem_ns[i] == st[0].member_target &&
@@ -1493,11 +1495,11 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
                     matches += 1;
                 }
             }
-            if matches == 1 && match_m >= 0 {
+            if matches == 1 && match_m >= 0 { // mutant: equivalent (matches == 1 iff match_m >= 0)
                 moff := cast(int) sy_r[0].mem_off[match_m];
                 mlen := cast(int) sy_r[0].mem_len[match_m];
                 rem := mlen - st[0].word_len;
-                if rem > 0 && rem <= lim {
+                if rem > 0 && rem <= lim { // mutant: equivalent (at rem == 0, start == mlen so loop writes 0 bytes)
                     written := 0;
                     start := st[0].word_len;
                     for k: start..<mlen {
@@ -1514,7 +1516,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
     }
 
     if st[0].lex == Q4CL_EFFECTS_LIST && st[0].word_len >= 2 {
-        match_idx := -1;
+        match_idx := -1; // mutant: equivalent (only read when matches == 1 after assignment inside loop)
         matches := 0;
         for i: 0..<q4cm_eff_count() {
             if q4cm_word_is_prefix(st[0].word[..], st[0].word_len, q4cm_eff_name(i)) {
@@ -1522,10 +1524,10 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
                 matches += 1;
             }
         }
-        if matches == 1 && match_idx >= 0 {
+        if matches == 1 && match_idx >= 0 { // mutant: equivalent (eff_name(0) "all" is a prefix of "allocates", so matches == 1 implies match_idx >= 1)
             full := q4cm_eff_name(match_idx);
             rem := full.count - st[0].word_len;
-            if rem > 0 && rem <= lim {
+            if rem > 0 && rem <= lim { // mutant: equivalent (at rem == 0, start == full.count so loop writes 0 bytes)
                 written := 0;
                 start := st[0].word_len;
                 for k: start..<full.count {
@@ -1541,7 +1543,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
     }
 
     if st[0].lex == Q4CL_DIRECTIVE && st[0].word_len >= 2 {
-        match_idx := -1;
+        match_idx := -1; // mutant: equivalent (only read when matches == 1 after assignment inside loop)
         matches := 0;
         for i: 0..<q4cm_dir_count() {
             if q4cm_dir_allowed_at_depth(i, st[0].depth) &&
@@ -1553,7 +1555,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
         if matches == 1 && match_idx >= 0 {
             full := q4cm_dir_name(match_idx);
             rem := full.count - st[0].word_len;
-            if rem > 0 && rem <= lim {
+            if rem > 0 && rem <= lim { // mutant: equivalent (at rem == 0, start == full.count so loop writes 0 bytes)
                 written := 0;
                 start := st[0].word_len;
                 for k: start..<full.count {
@@ -1573,7 +1575,7 @@ q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -
 
 q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     st: [1] Q4CoaxState;
-    if q4_coax_reset(st[..], raw_code) != 1 { return false; }
+    if q4_coax_reset(st[..], raw_code) != 1 { return false; } // mutant: equivalent (st has length 1 so q4_coax_reset always returns 1)
     if q4_coax_step(st[..], text) != 1 { return false; }
     return q4_coax_can_finish(st[..]) == 1;
 }
@@ -1697,7 +1699,864 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
 
     // 5. #effects(...) capability jump-forward
     #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_is_in_code(st[..]) == 1;
     #assert q4_coax_step(st[..], "f :: () #effects(tr") == 1;
     nef := q4_coax_jump_forward(st[..], buf[..], 64);
     #assert nef == 3 && cast(string) buf[0..<3] == "aps";
+
+    // 6. q4_coax_seed_var_view & q4_coax_is_in_code mode transitions
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_is_in_code(st[..]) == 0;
+    #assert q4_coax_seed_var_view(st[..], "items") == 1;
+    #assert q4_coax_step(st[..], "```coax\n") == 1;
+    #assert q4_coax_is_in_code(st[..]) == 1;
+    #assert q4_coax_step(st[..], "f :: () -> int #effects(all) { return items.") == 1;
+    nv := q4_coax_jump_forward(st[..], buf[..], 64);
+    #assert nv == 5 && cast(string) buf[0..<5] == "count";
+    #assert q4_coax_step(st[..], "; }\n```") == 1;
+    #assert q4_coax_is_in_code(st[..]) == 0;
+}
+
+#test "q4cd_js_in_string_phase & q4_js_jump_forward cover all phases, bounds, escapes, spaces, and caps" {
+    for ph: 0..<30 {
+        want_str := ph == JP_OBJ_KEY || ph == JP_OBJ_KEY_ESC || ph == JP_OBJ_KEY_HEX ||
+                    ph == JP_STR_BODY || ph == JP_STR_ESC || ph == JP_STR_HEX || ph == JP_ENUM_BODY;
+        #assert q4cd_js_in_string_phase(ph) == want_str;
+    }
+
+    sc: [1] JsSchema;
+    st: [1] JsState;
+    buf: [200] u8;
+    // Invalid / empty slice & limit admission guards
+    #assert q4_js_jump_forward(sc[0..<0], st[..], buf[..], 64) == 0;
+    #assert q4_js_jump_forward(sc[..], st[0..<0], buf[..], 64) == 0;
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], 64) == 0;
+
+    #assert ink_js_compile_schema(sc[..], "{\"type\":\"object\",\"properties\":{\"a b~\":{\"type\":\"string\",\"enum\":[\"x y~\"]}},\"required\":[\"a b~\"],\"additionalProperties\":false}") == 1;
+    #assert q4_js_jump_forward(sc[..], st[0..<0], buf[..], 64) == 0;
+    // st[0].top == 0 before reset -> returns 0
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_reset(sc[..], st[..]) == 1;
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], 0) == 0;
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], -5) == 0;
+
+    // out_bytes.count cap smaller than max_bytes (writes exact slice length 4)
+    #assert q4_js_jump_forward(sc[..], st[..], buf[0..<4], 64) == 4;
+    #assert cast(string) buf[0..<4] == "{\"a ";
+    // Remaining deterministic span includes '~' (0x7E) and space (0x20) inside enum!
+    n_rem := q4_js_jump_forward(sc[..], st[..], buf[..], 64);
+    #assert n_rem == 10 && cast(string) buf[0..<10] == "b~\":\"x y~\"" || (n_rem == 11 && cast(string) buf[0..<11] == "b~\":\"x y~\"}");
+
+    // Q4CD_MAX_JUMP (128) cap on >128-byte nested single-path deterministic object
+    long_sc: [1] JsSchema;
+    long_schema := "{\"type\":\"object\",\"properties\":{\"outer_key_0123456789012345678901234567890123456789\":{\"type\":\"object\",\"properties\":{\"inner_key_0123456789012345678901234567890123456789\":{\"type\":\"string\",\"enum\":[\" fixed_enum_val_012345678901234567890123456789\"]}},\"required\":[\"inner_key_0123456789012345678901234567890123456789\"],\"additionalProperties\":false}},\"required\":[\"outer_key_0123456789012345678901234567890123456789\"],\"additionalProperties\":false}";
+    #assert ink_js_compile_schema(long_sc[..], long_schema) == 1;
+    #assert ink_js_reset(long_sc[..], st[..]) == 1;
+    n_cap := q4_js_jump_forward(long_sc[..], st[..], buf[..], 200);
+    #assert n_cap == Q4CD_MAX_JUMP;
+
+    // Open-ended phases (STR_BODY, STR_HEX, OBJ_KEY_HEX, INT_DIGITS, NUM_DIGITS, NUM_FRAC, NUM_EDIGITS) must return 0
+    open_sc: [1] JsSchema;
+    #assert ink_js_compile_schema(open_sc[..], "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\"},\"i\":{\"type\":\"integer\"},\"n\":{\"type\":\"number\"}},\"required\":[\"s\",\"i\",\"n\"]}") == 1;
+    #assert ink_js_reset(open_sc[..], st[..]) == 1;
+    #assert ink_js_step(open_sc[..], st[..], "{\"\\u00") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_reset(open_sc[..], st[..]) == 1;
+    #assert ink_js_step(open_sc[..], st[..], "{\"s\":\"ab") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_step(open_sc[..], st[..], "\\u00") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_step(open_sc[..], st[..], "41\",\"i\":12") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_step(open_sc[..], st[..], ",\"n\":34") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_step(open_sc[..], st[..], ".5") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+    #assert ink_js_step(open_sc[..], st[..], "e2") == 1;
+    #assert q4_js_jump_forward(open_sc[..], st[..], buf[..], 64) == 0;
+}
+
+#test "classifiers, word/pool matchers, and Tier-3 symbol table capacities & deduplication" {
+    // Exact ASCII boundaries for alpha, digit, ident, ws
+    #assert !q4cm_is_alpha('`') && q4cm_is_alpha('a') && q4cm_is_alpha('z') && !q4cm_is_alpha('{');
+    #assert !q4cm_is_alpha('@') && q4cm_is_alpha('A') && q4cm_is_alpha('Z') && !q4cm_is_alpha('[');
+    #assert q4cm_is_alpha('_') && !q4cm_is_alpha('0');
+    #assert !q4cm_is_digit('/') && q4cm_is_digit('0') && q4cm_is_digit('9') && !q4cm_is_digit(':');
+    #assert q4cm_is_ident('a') && q4cm_is_ident('9') && !q4cm_is_ident('-');
+    #assert q4cm_is_ws(' ') && q4cm_is_ws('\t') && q4cm_is_ws('\r') && q4cm_is_ws('\n');
+    #assert !q4cm_is_ws(cast(u8) 8) && !q4cm_is_ws(cast(u8) 11) && !q4cm_is_ws(cast(u8) 12) && !q4cm_is_ws(cast(u8) 14);
+
+    // Word & pool prefix/eq length-overflow and mismatch checks
+    w4 := [4] u8.['a', 'b', 'c', 'd'];
+    #assert !q4cm_word_is_prefix(w4[..], 4, "abc") && q4cm_word_is_prefix(w4[..], 3, "abcd") && !q4cm_word_is_prefix(w4[..], 3, "abx");
+    #assert !q4cm_pool_is_prefix(w4[..], 0, 3, w4[..], 4) && q4cm_pool_is_prefix(w4[..], 0, 4, w4[..], 3) && !q4cm_pool_is_prefix(w4[..], 1, 3, w4[..], 2);
+
+    // q4cm_sym_intern bounds (<=0, 32, 33, exact pool exhaustion 2048 vs 2049)
+    sy: [1] Q4CoaxSymTab;
+    w33b: [33] u8;
+    for k: 0..<33 { w33b[k] = 'a'; }
+    #assert q4cm_sym_intern(sy[..], w33b[..], 0) == -1;
+    #assert q4cm_sym_intern(sy[..], w33b[..], -1) == -1;
+    #assert q4cm_sym_intern(sy[..], w33b[..], 33) == -1;
+    for k: 0..<64 {
+        #assert q4cm_sym_intern(sy[..], w33b[..], 32) == k * 32;
+    }
+    #assert sy[0].pool_used == Q4CD_SYM_POOL;
+    #assert q4cm_sym_intern(sy[..], w33b[..], 1) == -1;
+
+    // Namespace dedup (index 0 & index 1), kind update, pool-full failure, and Q4CD_SYM_MAX_NS (16) cap
+    zero_sy: Q4CoaxSymTab;
+    sy[0] = zero_sy;
+    ba := [1] u8.['A'];
+    bb := [1] u8.['B'];
+    bx := [1] u8.['x'];
+    bm0 := [2] u8.['m', '0'];
+    bzz := [2] u8.['z', 'z'];
+    bv0 := [2] u8.['v', '0'];
+    bv1 := [2] u8.['v', '1'];
+    #assert q4cm_sym_add_ns(sy[..], ba[..], 1, cast(u8) Q4NS_STRUCT) == 0;
+    #assert q4cm_sym_add_ns(sy[..], bb[..], 1, cast(u8) Q4NS_ENUM) == 1;
+    #assert sy[0].ns_off[1] == 1 && sy[0].ns_count == 2;
+    #assert q4cm_sym_add_ns(sy[..], ba[..], 1, cast(u8) Q4NS_MODULE) == 0;
+    #assert sy[0].ns_kind[0] == cast(u8) Q4NS_MODULE && sy[0].ns_count == 2;
+    #assert q4cm_sym_add_ns(sy[..], bb[..], 1, cast(u8) Q4NS_STRUCT) == 1;
+    #assert sy[0].ns_kind[1] == cast(u8) Q4NS_STRUCT && sy[0].ns_count == 2;
+
+    // Member bounds, per-ns isolation, dedup at idx 0 & idx 1, and Q4CD_SYM_MAX_MEM (128) cap
+    #assert !q4cm_sym_ns_has_members(sy[..], 0) && !q4cm_sym_ns_has_members(sy[..], 1);
+    #assert !q4cm_sym_add_member(sy[..], -1, bx[..], 1);
+    #assert !q4cm_sym_add_member(sy[..], 2, bx[..], 1);
+    #assert !q4cm_sym_add_member(sy[..], 0, bx[..], 0);
+    #assert q4cm_sym_add_member(sy[..], 0, bm0[..], 2) && q4cm_sym_ns_has_members(sy[..], 0) && !q4cm_sym_ns_has_members(sy[..], 1);
+    #assert q4cm_sym_add_member(sy[..], 1, bm0[..], 2) && q4cm_sym_ns_has_members(sy[..], 1);
+    #assert sy[0].mem_count == 2;
+    #assert q4cm_sym_add_member(sy[..], 0, bm0[..], 2) && sy[0].mem_count == 2;
+    #assert q4cm_sym_add_member(sy[..], 1, bm0[..], 2) && sy[0].mem_count == 2;
+    #assert q4cm_member_is_exact(sy[..], 1, bm0[..], 2) && !q4cm_member_is_exact(sy[..], 1, bzz[..], 2);
+
+    // Var table: empty guard, update at idx 0 & idx 1, and Q4CD_SYM_MAX_VAR (32) cap
+    q4cm_sym_set_var(sy[..], bx[..], 0, -1);
+    #assert sy[0].var_count == 0;
+    q4cm_sym_set_var(sy[..], bv0[..], 2, -1);
+    q4cm_sym_set_var(sy[..], bv1[..], 2, 1);
+    #assert sy[0].var_count == 2 && sy[0].var_target[0] == -1 && sy[0].var_target[1] == 1;
+    q4cm_sym_set_var(sy[..], bv0[..], 2, 0);
+    q4cm_sym_set_var(sy[..], bv1[..], 2, -1);
+    #assert sy[0].var_count == 2 && sy[0].var_target[0] == 0 && sy[0].var_target[1] == -1;
+}
+
+#test "symbol table max-count & pool-exhaustion limits + public C seed_* admission guards" {
+    sy: [1] Q4CoaxSymTab;
+    // Fill all 16 namespaces
+    for i: 0..<Q4CD_SYM_MAX_NS {
+        nm: [2] u8;
+        nm[0] = 'n';
+        nm[1] = cast,trunc(u8) ('a' + i);
+        #assert q4cm_sym_add_ns(sy[..], nm[..], 2, cast(u8) Q4NS_STRUCT) == i;
+    }
+    bzzz := [3] u8.['z', 'z', 'z'];
+    #assert q4cm_sym_add_ns(sy[..], bzzz[..], 2, cast(u8) Q4NS_STRUCT) == -1;
+
+    // Fill all 128 members across ns 0
+    for m: 0..<Q4CD_SYM_MAX_MEM {
+        mm: [3] u8;
+        mm[0] = 'f';
+        mm[1] = cast,trunc(u8) ('a' + (m / 16));
+        mm[2] = cast,trunc(u8) ('a' + (m % 16));
+        #assert q4cm_sym_add_member(sy[..], 0, mm[..], 3);
+    }
+    #assert !q4cm_sym_add_member(sy[..], 0, bzzz[..], 3);
+
+    // Fill all 32 vars
+    for v: 0..<Q4CD_SYM_MAX_VAR {
+        vv: [3] u8;
+        vv[0] = 'v';
+        vv[1] = cast,trunc(u8) ('a' + (v / 16));
+        vv[2] = cast,trunc(u8) ('a' + (v % 16));
+        q4cm_sym_set_var(sy[..], vv[..], 3, -1);
+    }
+    #assert sy[0].var_count == Q4CD_SYM_MAX_VAR;
+    q4cm_sym_set_var(sy[..], bzzz[..], 3, -1);
+    #assert sy[0].var_count == Q4CD_SYM_MAX_VAR;
+
+    // Pool exhaustion inside add_ns / add_member / set_var
+    full_sy: [1] Q4CoaxSymTab;
+    full_sy[0].pool_used = Q4CD_SYM_POOL;
+    #assert q4cm_sym_add_ns(full_sy[..], bzzz[..], 1, cast(u8) Q4NS_STRUCT) == -1;
+    full_sy[0].pool_used = Q4CD_SYM_POOL - 1;
+    #assert q4cm_sym_add_ns(full_sy[..], bzzz[..], 1, cast(u8) Q4NS_STRUCT) == 0;
+    #assert !q4cm_sym_add_member(full_sy[..], 0, bzzz[..], 1);
+    q4cm_sym_set_var(full_sy[..], bzzz[..], 1, -1);
+    #assert full_sy[0].var_count == 0;
+
+    // Public C seeders: empty st, empty name, 32-char ok, 33-char fail, invalid kind, multi-seed preservation
+    st: [1] Q4CoaxState;
+    #assert q4_coax_reset(st[..], true) == 1;
+    w32 := "abcdefghijklmnopqrstuvwxyz012345";
+    w33 := "abcdefghijklmnopqrstuvwxyz0123456";
+    #assert q4_coax_seed_ns(st[0..<0], "m", Q4NS_MODULE) == -1;
+    #assert q4_coax_seed_ns(st[..], "", Q4NS_MODULE) == -1;
+    #assert q4_coax_seed_ns(st[..], w33, Q4NS_MODULE) == -1;
+    #assert q4_coax_seed_ns(st[..], "m", 0) == -1 && q4_coax_seed_ns(st[..], "m", 4) == -1;
+    #assert q4_coax_seed_ns(st[..], "S", Q4NS_STRUCT) == 0;
+    #assert q4_coax_seed_ns(st[..], "E", Q4NS_ENUM) == 1;
+    #assert q4_coax_seed_ns(st[..], w32, Q4NS_MODULE) == 2;
+
+    #assert q4_coax_seed_member(st[0..<0], 0, "a") == 0;
+    #assert q4_coax_seed_member(st[..], 0, "") == 0;
+    #assert q4_coax_seed_member(st[..], 0, w33) == 0;
+    #assert q4_coax_seed_member(st[..], 99, "a") == 0;
+    #assert q4_coax_seed_member(st[..], 0, w32) == 1;
+
+    #assert q4_coax_seed_var_view(st[0..<0], "xs") == 0;
+    #assert q4_coax_seed_var_view(st[..], "") == 0;
+    #assert q4_coax_seed_var_view(st[..], w33) == 0;
+    #assert q4_coax_seed_var_view(st[..], "xs") == 1;
+    #assert q4_coax_seed_var_view(st[..], w32) == 1;
+    #assert st[0].syms.var_count == 2;
+}
+
+#test "exact 25 Coax directives, depth filter, 9 effects, foreign keywords, and foreign int types" {
+    #assert q4cm_dir_count() == 25;
+    #assert q4cm_dir_name(0) == "assert" && q4cm_dir_name(1) == "authority" && q4cm_dir_name(2) == "counter";
+    #assert q4cm_dir_name(3) == "depth" && q4cm_dir_name(4) == "effects" && q4cm_dir_name(5) == "export";
+    #assert q4cm_dir_name(6) == "export_c" && q4cm_dir_name(7) == "flat" && q4cm_dir_name(8) == "forall";
+    #assert q4cm_dir_name(9) == "foreign" && q4cm_dir_name(10) == "if" && q4cm_dir_name(11) == "import";
+    #assert q4cm_dir_name(12) == "import_proto" && q4cm_dir_name(13) == "inline" && q4cm_dir_name(14) == "load";
+    #assert q4cm_dir_name(15) == "module" && q4cm_dir_name(16) == "persisted" && q4cm_dir_name(17) == "pure";
+    #assert q4cm_dir_name(18) == "run" && q4cm_dir_name(19) == "run_steps" && q4cm_dir_name(20) == "script";
+    #assert q4cm_dir_name(21) == "script_api" && q4cm_dir_name(22) == "steps" && q4cm_dir_name(23) == "test";
+    #assert q4cm_dir_name(24) == "transaction";
+
+    for i: 0..<25 {
+        #assert q4cm_dir_allowed_at_depth(i, 0) && q4cm_dir_allowed_at_depth(i, -1);
+        exp_d1 := (i == 0 || i == 2 || i == 3 || i == 7 || i == 10 || i == 18 || i == 22 || i == 24);
+        #assert q4cm_dir_allowed_at_depth(i, 1) == exp_d1;
+        dn := q4cm_dir_name(i);
+        dnb: [32] u8;
+        for k: 0..<dn.count { dnb[k] = dn[k]; }
+        #assert q4cm_dir_is_exact(dnb[..], dn.count, 0);
+        #assert q4cm_dir_is_exact(dnb[..], dn.count, 1) == exp_d1;
+    }
+    b_zz := [5] u8.['z', 'z', 'z', 'z', 'z'];
+    #assert !q4cm_dir_is_exact(b_zz[..], 5, 0) && !q4cm_dir_has_prefix(b_zz[..], 2, 0);
+
+    #assert q4cm_eff_count() == 9;
+    #assert q4cm_eff_name(0) == "all" && q4cm_eff_name(1) == "reads" && q4cm_eff_name(2) == "writes";
+    #assert q4cm_eff_name(3) == "traps" && q4cm_eff_name(4) == "io" && q4cm_eff_name(5) == "foreign";
+    #assert q4cm_eff_name(6) == "clock" && q4cm_eff_name(7) == "suspends" && q4cm_eff_name(8) == "allocates";
+    for i: 0..<9 {
+        en := q4cm_eff_name(i);
+        enb: [16] u8;
+        for k: 0..<en.count { enb[k] = en[k]; }
+        #assert q4cm_eff_has_prefix(enb[..], 2) && q4cm_eff_is_exact(enb[..], en.count);
+    }
+    b_al := [2] u8.['a', 'l'];
+    #assert !q4cm_eff_has_prefix(b_zz[..], 2) && !q4cm_eff_is_exact(b_al[..], 2);
+
+    // Every foreign statement keyword rejected at statement start (with space and tab)
+    #assert !q4cm_accepts(true, "fn x") && !q4cm_accepts(true, "func x") && !q4cm_accepts(true, "function x");
+    #assert !q4cm_accepts(true, "def x") && !q4cm_accepts(true, "let x") && !q4cm_accepts(true, "var x");
+    #assert !q4cm_accepts(true, "mut x") && !q4cm_accepts(true, "pub x") && !q4cm_accepts(true, "class x");
+    #assert !q4cm_accepts(true, "impl x") && !q4cm_accepts(true, "trait x") && !q4cm_accepts(true, "match x");
+    #assert !q4cm_accepts(true, "elif x") && !q4cm_accepts(true, "elseif x") && !q4cm_accepts(true, "foreach x");
+    #assert !q4cm_accepts(true, "typedef x") && !q4cm_accepts(true, "namespace x") && !q4cm_accepts(true, "using x");
+    #assert !q4cm_accepts(true, "interface\tx") && !q4cm_accepts(true, "const x := 1;") && !q4cm_accepts(true, "const\tx := 1;");
+    #assert !q4cm_accepts(true, "x := mut y;") && !q4cm_accepts(true, "x := mut\ty;") && q4cm_accepts(true, "mut:= 1; _ := mut;\n");
+
+    // Every foreign value keyword rejected as bare value, allowed before `.` and `(`
+    #assert !q4cm_accepts(true, "x := None;") && !q4cm_accepts(true, "x := True;") && !q4cm_accepts(true, "x := False;");
+    #assert !q4cm_accepts(true, "x := nullptr;") && !q4cm_accepts(true, "x := undefined;");
+    #assert !q4cm_accepts(true, "x := None") && !q4cm_accepts(true, "x := nullptr");
+    #assert q4cm_accepts(true, "x := None.v + None();\n");
+
+    // Every foreign int type rejected in `:`, `>`, `(`, `]` type positions, allowed as var or before `.`
+    #assert !q4cm_accepts(true, "f :: (x: i8) {}") && !q4cm_accepts(true, "f :: () -> i16 {}");
+    #assert !q4cm_accepts(true, "f :: () { _ := cast(i32) 1; }") && !q4cm_accepts(true, "f :: (a: [2]i64) {}");
+    #assert !q4cm_accepts(true, "f :: (x: i128) {}") && !q4cm_accepts(true, "f :: (x: u128) {}");
+    #assert !q4cm_accepts(true, "f :: (x: isize) {}") && !q4cm_accepts(true, "f :: (x: usize) {}");
+    #assert q4cm_accepts(true, "f :: () { i32 := 1; x: i32.T; _ := i32; }\n");
+}
+
+#test "q4cm_enter_code resets all dirty fields, q4_coax_reset & q4cm_step_prose cover all fence states" {
+    st: [1] Q4CoaxState;
+    #assert q4_coax_reset(st[0..<0], true) == 0;
+    #assert q4_coax_step_byte(st[0..<0], 'a') == false;
+    #assert q4_coax_step(st[0..<0], "a") == 0;
+    #assert q4_coax_can_finish(st[0..<0]) == 0;
+    #assert q4_coax_is_in_code(st[0..<0]) == 0;
+
+    // Dirty every field in Q4CoaxState then verify q4cm_enter_code resets each one cleanly
+    st[0].mode = Q4CM_PROSE;
+    st[0].lex = Q4CL_STRING;
+    st[0].fence_prog = Q4CF_COAX;
+    st[0].close_ticks = 2;
+    st[0].at_line_start = false;
+    st[0].stmt_start = false;
+    st[0].after_empty_brack = true;
+    st[0].saw_lbrack = true;
+    st[0].after_for = true;
+    st[0].after_effects_dir = true;
+    st[0].in_type_arr_len = true;
+    st[0].arr_lit_stage = 3;
+    st[0].num_base = 2;
+    st[0].word_in_type_pos = true;
+    st[0].prev_byte = ':';
+    st[0].prev_raw = '/';
+    st[0].op_eq_run = 2;
+    st[0].op_colon_run = 2;
+    st[0].op_bang_eq = true;
+    st[0].after_range_lt = true;
+    st[0].comment_depth = 3;
+    st[0].bc_prev = '*';
+    st[0].char_len = 1;
+    st[0].depth = 4;
+    st[0].word_len = 5;
+    st[0].word_at_stmt_start = true;
+    st[0].word_after_empty_brack = true;
+    st[0].last_id_len = 3;
+    st[0].member_target = 1;
+    st[0].member_allow_brace = true;
+    st[0].dh_state = Q4DH_IN_STRUCT;
+    st[0].dh_ns_idx = 2;
+    st[0].dh_expect_field = true;
+    st[0].dh_var_len = 4;
+    st[0].code_blocks_seen = 1;
+    q4cm_enter_code(st[..]);
+    #assert st[0].mode == Q4CM_CODE && st[0].lex == Q4CL_NORMAL && st[0].fence_prog == Q4CF_MID_LINE;
+    #assert st[0].close_ticks == 0 && st[0].at_line_start && st[0].stmt_start;
+    #assert !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_for && !st[0].after_effects_dir;
+    #assert !st[0].in_type_arr_len && st[0].arr_lit_stage == 0 && st[0].num_base == 0 && !st[0].word_in_type_pos;
+    #assert st[0].prev_byte == 0 && st[0].prev_raw == '\n' && st[0].op_eq_run == 0 && st[0].op_colon_run == 0;
+    #assert !st[0].op_bang_eq && !st[0].after_range_lt && st[0].comment_depth == 0 && st[0].bc_prev == 0;
+    #assert st[0].char_len == 0 && st[0].depth == 0 && st[0].word_len == 0;
+    #assert !st[0].word_at_stmt_start && !st[0].word_after_empty_brack && st[0].last_id_len == 0;
+    #assert st[0].member_target == -2 && !st[0].member_allow_brace && st[0].dh_state == Q4DH_NONE;
+    #assert st[0].dh_ns_idx == -1 && !st[0].dh_expect_field && st[0].dh_var_len == 0 && st[0].code_blocks_seen == 2;
+
+    // Verify q4_coax_reset(false) wipes dirty state & sets prose line-start invariants
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert st[0].mode == Q4CM_PROSE && !st[0].raw_code && st[0].fence_prog == Q4CF_LINE_START;
+    #assert st[0].at_line_start && st[0].code_blocks_seen == 0;
+
+    // Exercise every q4cm_step_prose state: whitespace/newline resets, mid-line fallbacks, CRLF, uppercase COAX
+    #assert q4_coax_step(st[..], " \t\r\n`z```coax\n") == 1 && st[0].mode == Q4CM_PROSE;
+    #assert q4_coax_step(st[..], "`\n``z```coax\n``\n```z```coax\n```\n") == 1 && st[0].mode == Q4CM_PROSE;
+    #assert q4_coax_step(st[..], "```cz```coax\n```c\n```coz```coax\n```co\n") == 1 && st[0].mode == Q4CM_PROSE;
+    #assert q4_coax_step(st[..], "```coaz```coax\n```coa\n```coaxz```coax\n") == 1 && st[0].mode == Q4CM_PROSE;
+    #assert q4_coax_step(st[..], "```coax\rz```coax\n```COAX \t\r\n") == 1 && st[0].mode == Q4CM_CODE;
+    // Closing ``` leaves fence_prog = MID_LINE (same-line ```coax\n stays in prose!)
+    #assert q4_coax_step(st[..], "```") == 1 && st[0].mode == Q4CM_PROSE && st[0].fence_prog == Q4CF_MID_LINE;
+    #assert !st[0].at_line_start && st[0].close_ticks == 0;
+    #assert q4_coax_step(st[..], "```coax\n") == 1 && st[0].mode == Q4CM_PROSE;
+    #assert q4_coax_step(st[..], "```coax\n") == 1 && st[0].mode == Q4CM_CODE && st[0].code_blocks_seen == 2;
+}
+
+#test "q4cm_flush_word, comments, strings, chars, numbers, operators, and delimiter transitions" {
+    st: [1] Q4CoaxState;
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4cm_flush_word(st[..], ';');
+
+    // for( vs for (, sizeof( vs sizeof + 1, else keeping stmt_start
+    #assert !q4cm_accepts(true, "f :: () { for(i: 0..<3) {} }");
+    #assert q4cm_accepts(true, "f :: () { for i: 0..<3 {} }\n");
+    #assert !q4cm_accepts(true, "f :: () { _ := sizeof(int); }");
+    #assert q4cm_accepts(true, "f :: () { sizeof := 1; _ := sizeof + 1; }\n");
+    #assert !q4cm_accepts(true, "f :: () { if true {} else fn x }");
+    #assert q4cm_accepts(true, "f :: () { a := 1; _ := a + fn; }\n");
+
+    // Control chars < 0x20 rejected except \t, \n, \r
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert !q4_coax_step_byte(st[..], 0) && !q4_coax_step_byte(st[..], 11) && !q4_coax_step_byte(st[..], 31);
+    #assert q4_coax_step(st[..], "\t\r\n ") == 1;
+
+    // Closing fence edge cases: raw_code backtick, partial ticks, mid-line tick, open-depth tick
+    #assert !q4cm_accepts(true, "`");
+    #assert q4cm_accepts(true, "s := \"`\";\n");
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step(st[..], "```coax\n`x") == 0;
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step(st[..], "```coax\n``x") == 0;
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step(st[..], "```coax\nx := 1; `") == 0;
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step(st[..], "```coax\nf :: () {\n`") == 0;
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step(st[..], "```coax\nab`") == 0;
+
+    // Line & nested block comments (including overlapping /*/*/ and *//* and line-start restoration)
+    #assert !q4cm_accepts(true, "// comment\nfn bad");
+    #assert q4cm_accepts(false, "```coax\n// comment `\n```\n");
+    #assert !q4cm_accepts(true, "/*/*/");
+    #assert q4cm_accepts(true, "/*/* nested */*/\n/* a *//* b */\n");
+    #assert q4cm_accepts(false, "```coax\nx := 1; /* multi\n*/```\n");
+
+    // String & char escapes + invalid escapes/newlines
+    #assert q4cm_accepts(true, "s := \"\\\"\\\\\\n\\r\\t\\0\\x41\\u0041\\'\";\n");
+    #assert !q4cm_accepts(true, "s := \"unterminated\n\";") && !q4cm_accepts(true, "s := \"bad\r\";");
+    #assert !q4cm_accepts(true, "s := \"\\q\";");
+    #assert q4cm_accepts(true, "c1 := 'a'; c2 := '\\''; c3 := '\\\\'; c4 := '\\n'; c5 := '\\r'; c6 := '\\t'; c7 := '\\0'; c8 := '\\\"';\n");
+    #assert !q4cm_accepts(true, "c := '';") && !q4cm_accepts(true, "c := 'ab';") && !q4cm_accepts(true, "c := '\\nab';");
+    #assert !q4cm_accepts(true, "c := '\n';") && !q4cm_accepts(true, "c := '\r';") && !q4cm_accepts(true, "c := '\\q';");
+
+    // Hex, binary, decimal, scientific notation, ranges, and operators
+    #assert q4cm_accepts(true, "a := 0x09af_AF + 0X10 + 0b01_10 + 0B1 + 1_000 + 1e5 + 2E3;\n");
+    #assert !q4cm_accepts(true, "a := 0x1g;") && !q4cm_accepts(true, "a := 0x1G;") && !q4cm_accepts(true, "a := 0x1_;_ := 0b12;");
+    #assert !q4cm_accepts(true, "a := 0x1z;") && !q4cm_accepts(true, "a := 0x1Z;") && !q4cm_accepts(true, "a := 0b1a;");
+    #assert !q4cm_accepts(true, "a := 1x2;") && !q4cm_accepts(true, "a := 1b0;") && !q4cm_accepts(true, "a := 09x;");
+    #assert q4cm_accepts(true, "f :: () { for i: 0..< -1 {} for j: 0..<\t(2) {} }\n");
+    #assert !q4cm_accepts(true, "f :: () { for i: 0..=2 {} }");
+    #assert !q4cm_accepts(true, "a := 1 => 2;") && !q4cm_accepts(true, "a := 1 === 2;") && !q4cm_accepts(true, "a := 1 !== 2;");
+    #assert !q4cm_accepts(true, "a ::: int;") && !q4cm_accepts(true, "a := ~1;") && !q4cm_accepts(true, "a := \\1;");
+    #assert q4cm_accepts(true, "a := (1 == 2) != (3 <= 4); b : int = 1;\n");
+}
+
+#test "declaration harvesting, type-lbrack triggers, depth limits, can_finish, and jump_forward bounds" {
+    // [0] banned after every type-lbrack trigger (`0`, `:`, `=`, `>`, `(`, `,`, `{`, `;`), including spaces/tabs
+    #assert !q4cm_accepts(true, "[0] int.[];") && !q4cm_accepts(true, "[ \t0] int.[];");
+    #assert !q4cm_accepts(true, "f :: () -> [0] u8 {}") && !q4cm_accepts(true, "f :: () { g([0] u8.[]); }");
+    #assert !q4cm_accepts(true, "f :: () { g(1, [0] u8.[]); }") && !q4cm_accepts(true, "f :: () { { [0] u8.[]; } }");
+    #assert !q4cm_accepts(true, "f :: () { x := 1; [0] u8.[]; }");
+    #assert q4cm_accepts(true, "f :: () { a := [2] int.[1, 2]; _ := [2] int + y.x; }\n");
+
+    // Struct/enum/var declaration harvesting + scope reset at depth 0
+    #assert q4cm_accepts(true, "C :: 42;\nS :: struct { f1: int; else: int; }\nE :: enum u8 { e1 = Other; }\np1 :: (s: string, e: E) { w := S.{ f1 = 1 }; _ := s.count + w.f1 + e.anything; }\np2 :: (s: int) { _ := s.other; }\n");
+    #assert !q4cm_accepts(true, "S :: struct { f1: int; }\nf :: (w: S) { _ := w.int; }");
+    #assert !q4cm_accepts(true, "E :: enum u8 { e1 = Other; }\nf :: () { _ := E.Other; }");
+    #assert !q4cm_accepts(true, "E :: enum u8 { e1; }\nf :: () { _ := E.{}; }");
+    #assert !q4cm_accepts(true, "f :: (s: string) { _ := s.; }");
+    #assert q4cm_accepts(true, "f :: () #effects() {}\ng :: () #effects(reads,\twrites , traps) {}\nh :: () #pure {}\n");
+    #assert !q4cm_accepts(true, "f :: () #effects(re) {}") && !q4cm_accepts(true, "f :: () #effects(1) {}");
+    #assert !q4cm_accepts(true, "f :: () #ef {}");
+
+    // Delimiter stack mismatches & Q4CD_MAX_DEPTH (64) limit
+    #assert !q4cm_accepts(true, ")") && !q4cm_accepts(true, "(]") && !q4cm_accepts(true, "[1] int.[1)");
+    st: [1] Q4CoaxState;
+    buf: [200] u8;
+    #assert q4_coax_reset(st[..], true) == 1;
+    for d: 0..<Q4CD_MAX_DEPTH {
+        #assert q4_coax_step_byte(st[..], '(');
+    }
+    #assert !q4_coax_step_byte(st[..], '(');
+    // At max depth 64, Q4CL_ARR_LIT_OPEN cannot push '[' -> step_byte & jump_forward return false/0
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "[1] int.") == 1 && st[0].lex == Q4CL_ARR_LIT_OPEN;
+    st[0].depth = Q4CD_MAX_DEPTH;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert !q4_coax_step_byte(st[..], '[');
+
+    // q4_coax_can_finish across NORMAL, LINE_COMMENT, NUM_INT vs unfinished lex states
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "// ok") == 1 && q4_coax_can_finish(st[..]) == 1;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "123") == 1 && q4_coax_can_finish(st[..]) == 1;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "/* open") == 1 && q4_coax_can_finish(st[..]) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "\"open") == 1 && q4_coax_can_finish(st[..]) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "1.") == 1 && q4_coax_can_finish(st[..]) == 0;
+
+    // q4_coax_jump_forward: ARR_LIT_OPEN, NUM_DOTDOT, Struct.{ vs Struct.f, single-variant Enum., Effects, Directives, and buffer caps
+    #assert q4_coax_jump_forward(st[0..<0], buf[..], 64) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "a := [2] int.") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 0) == 0;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 1 && buf[0] == '[';
+
+    // Struct.{ allowed -> no jump at word_len==0; jumps at word_len==1! Single-member enum jumps at word_len==0!
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "S :: struct { field: int; }\nE :: enum u8 { only; }\nf :: () { _ := S.") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_step(st[..], "f") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 3) == 0; // rem == 4 > lim == 3
+    #assert q4_coax_jump_forward(st[..], buf[..], 4) == 4 && cast(string) buf[0..<4] == "ield";
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0; // rem == 0
+    #assert q4_coax_step(st[..], "; _ := E.") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 4 && cast(string) buf[0..<4] == "only";
+
+    // Effects & Directives jump-forward ("al" matches both "all" & "allocates" -> 0; "re" -> "ads"; rem==0 -> 0)
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(a") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_step(st[..], "l") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0; // ambiguous: "all" vs "allocates"
+    #assert q4_coax_step(st[..], "lo") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 4) == 0; // rem == 5 > lim == 4
+    #assert q4_coax_jump_forward(st[..], buf[..], 5) == 5 && cast(string) buf[0..<5] == "cates";
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0; // rem == 0
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#a") == 1 && q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_step(st[..], "s") == 1 && q4_coax_jump_forward(st[..], buf[..], 64) == 4 && cast(string) buf[0..<4] == "sert";
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#im") == 1 && q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { #fl") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 2 && cast(string) buf[0..<2] == "at";
+}
+
+#test "surgical boundary kills: jump_forward caps/1-byte rem, prose fence states, sym_add_member off==0, and walrus harvesting" {
+    // 1. q4_js_jump_forward: lim == 1 and lim == 129 (exact Q4CD_MAX_JUMP + 1 boundary)
+    sc: [1] JsSchema;
+    st_j: [1] JsState;
+    jbuf: [200] u8;
+    long_schema := "{\"type\":\"object\",\"properties\":{\"outer_key_0123456789012345678901234567890123456789\":{\"type\":\"object\",\"properties\":{\"inner_key_0123456789012345678901234567890123456789\":{\"type\":\"string\",\"enum\":[\" fixed_enum_val_012345678901234567890123456789\"]}},\"required\":[\"inner_key_0123456789012345678901234567890123456789\"],\"additionalProperties\":false}},\"required\":[\"outer_key_0123456789012345678901234567890123456789\"],\"additionalProperties\":false}";
+    #assert ink_js_compile_schema(sc[..], long_schema) == 1;
+    #assert ink_js_reset(sc[..], st_j[..]) == 1;
+    #assert q4_js_jump_forward(sc[..], st_j[..], jbuf[..], 1) == 1 && jbuf[0] == '{';
+    #assert ink_js_reset(sc[..], st_j[..]) == 1;
+    #assert q4_js_jump_forward(sc[..], st_j[..], jbuf[..], 129) == 128;
+
+    // 2. Direct negative wlen, off==0 in add_member, 1-char seed_member & seed_var_view, and direct foreign_stmt_kw("mut")
+    sy: [1] Q4CoaxSymTab;
+    ba := [1] u8.['a'];
+    #assert !q4cm_sym_add_member(sy[..], 0, ba[..], -1);
+    q4cm_sym_set_var(sy[..], ba[..], -1, -1);
+    #assert sy[0].var_count == 0;
+    sy[0].ns_count = 1;
+    sy[0].pool_used = 0;
+    #assert q4cm_sym_add_member(sy[..], 0, ba[..], 1) && sy[0].mem_off[0] == 0;
+    b_mut := [3] u8.['m', 'u', 't'];
+    #assert q4cm_is_foreign_stmt_kw(b_mut[..], 3);
+
+    st: [1] Q4CoaxState;
+    #assert q4_coax_reset(st[..], true) == 1;
+    ns0 := q4_coax_seed_ns(st[..], "M", Q4NS_MODULE);
+    #assert ns0 == 0 && q4_coax_seed_member(st[..], ns0, "x") == 1 && q4_coax_seed_var_view(st[..], "v") == 1;
+
+    // 3. Exact per-byte fence_prog assertions across every Q4CF_* state
+    #assert q4_coax_reset(st[..], false) == 1;
+    #assert q4_coax_step_byte(st[..], ' ') && st[0].fence_prog == Q4CF_LINE_START;
+    #assert q4_coax_step_byte(st[..], '\t') && st[0].fence_prog == Q4CF_LINE_START;
+    #assert q4_coax_step_byte(st[..], '\r') && st[0].fence_prog == Q4CF_LINE_START;
+    #assert q4_coax_step_byte(st[..], '\n') && st[0].fence_prog == Q4CF_LINE_START;
+    #assert q4_coax_step_byte(st[..], cast(u8) 11) && st[0].fence_prog == Q4CF_MID_LINE;
+    #assert q4_coax_step_byte(st[..], 'z') && st[0].fence_prog == Q4CF_MID_LINE;
+    #assert q4_coax_step_byte(st[..], '\n') && st[0].fence_prog == Q4CF_LINE_START;
+    #assert q4_coax_step_byte(st[..], '!') && st[0].fence_prog == Q4CF_MID_LINE;
+    #assert q4_coax_step_byte(st[..], '\n') && st[0].fence_prog == Q4CF_LINE_START;
+    for fp: 2..<8 {
+        st[0].fence_prog = fp;
+        #assert q4_coax_step_byte(st[..], 'z') && st[0].fence_prog == Q4CF_MID_LINE;
+        st[0].fence_prog = fp;
+        #assert q4_coax_step_byte(st[..], cast(u8) 11) && st[0].fence_prog == Q4CF_MID_LINE;
+        st[0].fence_prog = fp;
+        #assert q4_coax_step_byte(st[..], '\n') && st[0].fence_prog == Q4CF_LINE_START;
+    }
+    st[0].fence_prog = Q4CF_COAX;
+    #assert q4_coax_step_byte(st[..], '\r') && st[0].fence_prog == Q4CF_COAX_CR;
+
+    // 4. Walrus struct binding (`w := S.{}` rejects `w.bad`), non-struct `::`, and nested depth inside struct/enum
+    #assert !q4cm_accepts(true, "S :: struct { f1: int; }\nf :: () { w := S.{ f1 = 1 }; _ := w.bad; }");
+    #assert q4cm_accepts(true, "E :: enum u8 { e1; }\nf :: () { w := E.e1; _ := w.anything; }\n");
+    #assert q4cm_accepts(true, "X :: other\n{ inner: int; }\nf :: (v: X) { _ := v.anything; }\n");
+    #assert !q4cm_accepts(true, "S :: struct { f1: [2] int.{ 1, 2 }; }");
+    #assert !q4cm_accepts(true, "S :: struct { a: int = { bad_field := 1; }; }\nf :: (v: S) { _ := v.bad_field; }");
+    #assert !q4cm_accepts(true, "E :: enum u8 { e1 = { bad_mem := 1; }; }\nf :: () { _ := E.bad_mem; }");
+}
+
+#test "direct step_byte rejection checks, comment/escape invariants, and jump_forward rem==1/lim boundaries" {
+    st: [1] Q4CoaxState;
+    buf: [64] u8;
+    w32 := "abcdefghijklmnopqrstuvwxyz012345";
+
+    // Direct immediate `false` assertions (preventing unclosed-lex-state masking in q4cm_accepts)
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "s := \"\\") == 1 && !q4_coax_step_byte(st[..], 'q');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "c := '") == 1 && !q4_coax_step_byte(st[..], '\n');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "c := '") == 1 && !q4_coax_step_byte(st[..], '\'');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "c := '") == 1 && q4_coax_step_byte(st[..], '(');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "c := '\\") == 1 && !q4_coax_step_byte(st[..], 'q');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "[2] int.") == 1 && !q4_coax_step_byte(st[..], '{');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "x := 1.") == 1 && !q4_coax_step_byte(st[..], ' ');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "for i: 0..") == 1 && !q4_coax_step_byte(st[..], '=');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(z") == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(re") == 1 && !q4_coax_step_byte(st[..], ')');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(") == 1;
+    st[0].depth = 0;
+    #assert !q4_coax_step_byte(st[..], ')');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(") == 1;
+    st[0].stack[st[0].depth - 1] = ']';
+    #assert !q4_coax_step_byte(st[..], ')');
+
+    // 32-char vs 33-char caps in EFFECTS_LIST, MEMBER_ACCESS, DIRECTIVE, and Q4CL_NORMAL identifier
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(") == 1;
+    st[0].word_len = Q4CD_MAX_WORD;
+    #assert !q4_coax_step_byte(st[..], 'a');
+    #assert q4_coax_reset(st[..], true) == 1;
+    ns_l := q4_coax_seed_ns(st[..], "L", Q4NS_MODULE);
+    #assert q4_coax_seed_member(st[..], ns_l, w32) == 1;
+    #assert q4_coax_step(st[..], "L.") == 1 && !q4_coax_step_byte(st[..], ';');
+    #assert q4_coax_reset(st[..], true) == 1;
+    ns_l2 := q4_coax_seed_ns(st[..], "L", Q4NS_MODULE);
+    #assert q4_coax_seed_member(st[..], ns_l2, w32) == 1;
+    #assert q4_coax_step(st[..], "L.") == 1 && q4_coax_step(st[..], w32) == 1 && !q4_coax_step_byte(st[..], 'a');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (xs: string) { _ := xs.len") == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (xs: string) { _ := xs.co") == 1 && !q4_coax_step_byte(st[..], ';');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#") == 1;
+    st[0].word_len = Q4CD_MAX_WORD;
+    #assert !q4_coax_step_byte(st[..], 'a');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#ef") == 1 && !q4_coax_step_byte(st[..], ' ');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "for ") == 1 && !q4_coax_step_byte(st[..], '(');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "(") == 1 && !q4_coax_step_byte(st[..], ']');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], w32) == 1 && st[0].word_len == 32;
+    #assert q4_coax_step_byte(st[..], 'z') && st[0].word_len == 32;
+
+    // q4_coax_can_finish & q4_coax_jump_forward exact rem==1, rem==mlen, lim<rem, lim==rem, and NUM_DOTDOT
+    #assert q4_coax_reset(st[..], false) == 1 && q4_coax_step(st[..], "```coax\nx := 1;") == 1 && q4_coax_can_finish(st[..]) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "{") == 1 && q4_coax_can_finish(st[..]) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "None") == 1 && q4_coax_can_finish(st[..]) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_can_finish(st[..]) == 1;
+
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "for i: 0..") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 1) == 1 && buf[0] == '<';
+
+    // VIEW_ARRAY jump-forward: partial "co" (rem==3), lim==2 -> 0, lim==3 -> 3, out_bytes[0..<2] -> 0, "coun" (rem==1) -> 1, "count" (rem==0) -> 0
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (s: string) { _ := s.co") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[0..<2], 64) == 0;
+    #assert q4_coax_jump_forward(st[..], buf[..], 2) == 0;
+    #assert q4_coax_jump_forward(st[..], buf[..], 3) == 3 && cast(string) buf[0..<3] == "unt";
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (s: string) { _ := s.coun") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 1) == 1 && buf[0] == 't';
+
+    // Member/Effect/Directive rem==1 and directive lim<rem / lim==rem
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "E :: enum u8 { ab; }\nf :: () { _ := E.a") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 1) == 1 && buf[0] == 'b';
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(read") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 1) == 1 && buf[0] == 's';
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#as") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 3) == 0;
+    #assert q4_coax_jump_forward(st[..], buf[..], 4) == 4 && cast(string) buf[0..<4] == "sert";
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#tes") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 1) == 1 && buf[0] == 't';
+}
+
+#test "dirty-state flag & prev_raw/prev_byte invariants across every q4cm_step_code branch" {
+    st: [1] Q4CoaxState;
+
+    // 1. Line comment, block comment (nested depth 2->1->0, bc_prev reset, newline at_line_start), string & char escapes
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "//x") == 1 && st[0].lex == Q4CL_LINE_COMMENT && st[0].prev_raw == 'x';
+    #assert q4_coax_step_byte(st[..], '\n') && st[0].lex == Q4CL_NORMAL && st[0].prev_raw == '\n' && st[0].at_line_start && st[0].stmt_start;
+    #assert q4_coax_step(st[..], "/*") == 1 && st[0].lex == Q4CL_BLOCK_COMMENT && st[0].comment_depth == 1 && st[0].bc_prev == 0 && st[0].prev_raw == '*';
+    #assert q4_coax_step(st[..], "/*") == 1 && st[0].comment_depth == 2 && st[0].bc_prev == 0;
+    st[0].at_line_start = false;
+    #assert q4_coax_step_byte(st[..], 'z') && st[0].prev_raw == 'z' && !st[0].at_line_start;
+    #assert q4_coax_step_byte(st[..], '\n') && st[0].at_line_start && st[0].prev_raw == '\n';
+    #assert q4_coax_step(st[..], "*/") == 1 && st[0].comment_depth == 1 && st[0].bc_prev == 0 && st[0].lex == Q4CL_BLOCK_COMMENT;
+    #assert q4_coax_step(st[..], "*/") == 1 && st[0].comment_depth == 0 && st[0].lex == Q4CL_NORMAL && st[0].prev_raw == '/';
+
+    // String & char prev_raw / prev_byte / char_len / dirty-flag resets on entry
+    st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '"') && st[0].lex == Q4CL_STRING && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0 && st[0].prev_byte == '"' && st[0].prev_raw == '"';
+    #assert q4_coax_step_byte(st[..], 'a') && st[0].prev_raw == 'a';
+    #assert q4_coax_step_byte(st[..], '\\') && st[0].lex == Q4CL_STRING_ESC && st[0].prev_raw == '\\';
+    #assert q4_coax_step_byte(st[..], 'n') && st[0].lex == Q4CL_STRING && st[0].prev_raw == 'n';
+    #assert q4_coax_step_byte(st[..], '"') && st[0].lex == Q4CL_NORMAL && st[0].prev_byte == '"' && st[0].prev_raw == '"';
+
+    st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2; st[0].char_len = 5;
+    #assert q4_coax_step_byte(st[..], '\'') && st[0].lex == Q4CL_CHAR && st[0].char_len == 0 && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0 && st[0].prev_byte == '\'' && st[0].prev_raw == '\'';
+    #assert q4_coax_step_byte(st[..], '\\') && st[0].lex == Q4CL_CHAR_ESC && st[0].char_len == 1 && st[0].prev_raw == '\\';
+    #assert q4_coax_step_byte(st[..], 't') && st[0].lex == Q4CL_CHAR && st[0].prev_raw == 't';
+    #assert q4_coax_step_byte(st[..], '\'') && st[0].lex == Q4CL_NORMAL && st[0].char_len == 0 && st[0].prev_byte == '\'' && st[0].prev_raw == '\'';
+
+    // 2. ARR_LIT_OPEN, NUM_DOT, NUM_DOTDOT, EFFECTS_LIST, MEMBER_ACCESS, DIRECTIVE, NUM_INT state transitions
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "[2] int ") == 1 && st[0].arr_lit_stage == 3;
+    st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '.') && st[0].lex == Q4CL_ARR_LIT_OPEN && st[0].arr_lit_stage == 0 && st[0].last_id_len == 0 && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    st[0].after_empty_brack = true; st[0].last_id_len = 2; st[0].arr_lit_stage = 3;
+    #assert q4_coax_step_byte(st[..], '[') && st[0].lex == Q4CL_NORMAL && st[0].arr_lit_stage == 0 && st[0].saw_lbrack && !st[0].after_empty_brack && st[0].last_id_len == 0 && st[0].prev_byte == '[' && st[0].prev_raw == '[';
+    #assert q4_coax_step_byte(st[..], ']') && st[0].after_empty_brack && !st[0].saw_lbrack && st[0].prev_raw == ']';
+
+    // Number bases & transitions (0x, 0b, dec, ., .., <, e)
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].at_line_start = true; st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].after_for = true; st[0].after_effects_dir = true; st[0].op_eq_run = 1; st[0].op_colon_run = 1; st[0].op_bang_eq = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '0') && st[0].lex == Q4CL_NUM_INT && st[0].num_base == 1 && !st[0].at_line_start && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].after_for && !st[0].after_effects_dir && st[0].op_eq_run == 0 && st[0].op_colon_run == 0 && !st[0].op_bang_eq && st[0].last_id_len == 0 && st[0].prev_byte == '0' && st[0].prev_raw == '0';
+    #assert q4_coax_step_byte(st[..], 'x') && st[0].num_base == 2 && st[0].prev_byte == 'x' && st[0].prev_raw == 'x';
+    #assert q4_coax_step_byte(st[..], 'f') && st[0].prev_byte == 'f' && st[0].prev_raw == 'f';
+    #assert q4_coax_step_byte(st[..], '+') && st[0].lex == Q4CL_NORMAL && st[0].num_base == 0;
+    #assert q4_coax_step(st[..], "0b1") == 1 && st[0].num_base == 3 && st[0].prev_byte == '1' && st[0].prev_raw == '1';
+    #assert q4_coax_step_byte(st[..], '+') && st[0].lex == Q4CL_NORMAL && st[0].num_base == 0;
+    #assert q4_coax_step(st[..], "05") == 1 && st[0].num_base == 0 && st[0].prev_byte == '5' && st[0].prev_raw == '5';
+    #assert q4_coax_step_byte(st[..], '.') && st[0].lex == Q4CL_NUM_DOT && st[0].num_base == 0 && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_step_byte(st[..], '2') && st[0].lex == Q4CL_NORMAL && st[0].prev_byte == '2' && st[0].prev_raw == '2';
+    #assert q4_coax_step(st[..], "+0.") == 1 && q4_coax_step_byte(st[..], '.') && st[0].lex == Q4CL_NUM_DOTDOT && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_step_byte(st[..], '<') && st[0].lex == Q4CL_NORMAL && st[0].after_range_lt && st[0].prev_byte == '<' && st[0].prev_raw == '<';
+    #assert q4_coax_step_byte(st[..], ' ') && st[0].after_range_lt && st[0].prev_raw == ' ';
+    #assert q4_coax_step_byte(st[..], '9') && !st[0].after_range_lt && st[0].lex == Q4CL_NUM_INT;
+    #assert q4_coax_step_byte(st[..], 'e') && st[0].lex == Q4CL_NORMAL && st[0].num_base == 0 && st[0].prev_byte == 'e' && st[0].prev_raw == 'e';
+    #assert q4_coax_step(st[..], "1+") == 1 && st[0].num_base == 0;
+}
+
+#test "dirty-state invariants Part 2: ident, ws, member access, directives, effects, '=', ':', and delimiters" {
+    st: [1] Q4CoaxState;
+    #assert q4_coax_reset(st[..], true) == 1;
+
+    // 1. Ident start & ident continuation dirty-flag clearing + flush_word flag resets
+    st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_for = true; st[0].after_effects_dir = true;
+    st[0].op_eq_run = 1; st[0].op_colon_run = 1; st[0].op_bang_eq = true; st[0].at_line_start = true; st[0].prev_byte = ':';
+    #assert q4_coax_step_byte(st[..], 'a') && st[0].word_after_empty_brack && st[0].word_in_type_pos && !st[0].at_line_start && st[0].op_eq_run == 0 && st[0].op_colon_run == 0 && !st[0].op_bang_eq && !st[0].saw_lbrack && !st[0].after_for && !st[0].after_effects_dir && st[0].prev_byte == 'a' && st[0].prev_raw == 'a';
+    st[0].at_line_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true;
+    #assert q4_coax_step_byte(st[..], 'b') && !st[0].at_line_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].prev_byte == 'b' && st[0].prev_raw == 'b';
+    #assert q4_coax_step_byte(st[..], '+') && !st[0].word_at_stmt_start && !st[0].word_after_empty_brack && !st[0].word_in_type_pos && !st[0].stmt_start && !st[0].at_line_start;
+
+    // 2. Whitespace stmt_start on ';', '{', '}', 0 vs '+' and operator-run clearing
+    for k: 0..<5 {
+        st[0].stmt_start = false; st[0].op_eq_run = 1; st[0].op_colon_run = 1; st[0].op_bang_eq = true;
+        pb: u8 = ifx k == 0 then cast(u8) ';' else ifx k == 1 then cast(u8) '{' else ifx k == 2 then cast(u8) '}' else ifx k == 3 then cast(u8) 0 else cast(u8) '+';
+        st[0].prev_byte = pb;
+        #assert q4_coax_step_byte(st[..], '\n') && st[0].stmt_start == (k < 4) && st[0].op_eq_run == 0 && st[0].op_colon_run == 0 && !st[0].op_bang_eq && st[0].prev_raw == '\n';
+    }
+
+    // 3. Directive, Effects list, and Member access (`xs.`, `Enum.`, `Struct.{` vs `Struct.f`, chained `a.b.`)
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].word_len = 2; st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '#') && st[0].lex == Q4CL_DIRECTIVE && st[0].word_len == 0 && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0 && st[0].prev_byte == '#' && st[0].prev_raw == '#';
+    #assert q4_coax_step(st[..], "effects") == 1 && st[0].prev_byte == 's' && st[0].prev_raw == 's';
+    st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '(') && st[0].lex == Q4CL_EFFECTS_LIST && st[0].word_len == 0 && !st[0].after_effects_dir && st[0].last_id_len == 0 && st[0].prev_byte == '(' && st[0].prev_raw == '(';
+    #assert q4_coax_step(st[..], "io") == 1 && st[0].prev_byte == 'o' && st[0].prev_raw == 'o';
+    #assert q4_coax_step_byte(st[..], ',') && st[0].word_len == 0 && st[0].prev_byte == ',' && st[0].prev_raw == ',';
+    #assert q4_coax_step_byte(st[..], ')') && st[0].lex == Q4CL_NORMAL && st[0].prev_byte == ')' && st[0].prev_raw == ')';
+
+    // Member access: empty struct (no members -> doesn't enter MEMBER_ACCESS!), populated Struct/Enum/Var, chained member -> last_id saved!
+    #assert q4_coax_reset(st[..], true) == 1;
+    ns_empty := q4_coax_seed_ns(st[..], "Empty", Q4NS_STRUCT);
+    #assert ns_empty == 0 && q4_coax_step(st[..], "f :: (e: Empty) { _ := Empty.any + e.any; }\n") == 1;
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "A :: struct { b: int; }\nB :: enum u8 { c; }\nf :: (a: A, xs: string) { _ := A.") == 1;
+    #assert st[0].lex == Q4CL_MEMBER_ACCESS && st[0].member_allow_brace && st[0].word_len == 0 && st[0].last_id_len == 0 && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_step_byte(st[..], '{') && st[0].lex == Q4CL_NORMAL && st[0].member_target == -2 && !st[0].member_allow_brace;
+    #assert q4_coax_step(st[..], "}; _ := B.") == 1 && st[0].lex == Q4CL_MEMBER_ACCESS && !st[0].member_allow_brace && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_step(st[..], "c; _ := xs.") == 1 && st[0].lex == Q4CL_MEMBER_ACCESS && !st[0].member_allow_brace && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_step(st[..], "count") == 1 && st[0].prev_byte == 't' && st[0].prev_raw == 't';
+    // When `B` is ALSO a member name of `A`, `a.B.` chains into `B.` via q4cm_save_last_id!
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "B :: enum u8 { only; }\nA :: struct { B: int; }\nf :: (a: A) { _ := a.B.") == 1;
+    #assert st[0].lex == Q4CL_MEMBER_ACCESS && st[0].member_target == 0;
+
+    // 4. '=', ':', '(', '[', '{', ')', ']', '}', ';', ',', '+' dirty-flag clearing
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].op_colon_run = 1; st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], '=') && st[0].op_colon_run == 0 && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0;
+    st[0].op_bang_eq = true;
+    #assert q4_coax_step_byte(st[..], '+') && st[0].op_eq_run == 0 && !st[0].op_bang_eq;
+    st[0].stmt_start = true; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], ':') && st[0].op_colon_run == 1 && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0 && st[0].prev_raw == ':';
+    #assert q4_coax_step_byte(st[..], '+') && st[0].op_colon_run == 0;
+    st[0].after_effects_dir = true; st[0].after_empty_brack = true; st[0].after_for = true; st[0].last_id_len = 2; st[0].in_type_arr_len = true;
+    #assert q4_coax_step_byte(st[..], ' ') && st[0].in_type_arr_len && st[0].prev_raw == ' ';
+    st[0].in_type_arr_len = false;
+    #assert q4_coax_step_byte(st[..], '{') && !st[0].after_effects_dir && !st[0].saw_lbrack && !st[0].after_empty_brack && !st[0].after_for && st[0].stmt_start && st[0].last_id_len == 0 && st[0].prev_raw == '{';
+    st[0].arr_lit_stage = 2; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2; st[0].dh_state = Q4DH_IN_STRUCT; st[0].dh_expect_field = true; st[0].syms.var_count = 2;
+    #assert q4_coax_step_byte(st[..], '}') && !st[0].after_empty_brack && st[0].arr_lit_stage == 0 && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].stmt_start && st[0].last_id_len == 0 && st[0].dh_state == Q4DH_NONE && !st[0].dh_expect_field && st[0].syms.var_count == 0 && st[0].prev_raw == '}';
+    st[0].arr_lit_stage = 2; st[0].dh_state = Q4DH_VAR_COLON; st[0].after_empty_brack = true; st[0].saw_lbrack = true; st[0].after_effects_dir = true; st[0].last_id_len = 2;
+    #assert q4_coax_step_byte(st[..], ',') && st[0].arr_lit_stage == 0 && st[0].dh_state == Q4DH_NONE && !st[0].stmt_start && !st[0].after_empty_brack && !st[0].saw_lbrack && !st[0].after_effects_dir && st[0].last_id_len == 0;
+    st[0].arr_lit_stage = 2; st[0].dh_state = Q4DH_VAR_WALRUS;
+    #assert q4_coax_step_byte(st[..], ';') && st[0].arr_lit_stage == 0 && st[0].dh_state == Q4DH_NONE && st[0].stmt_start;
+}
+
+#test "final edge-case kills: slice [] vs [N], struct else-field, enum colon, walrus array, and normal-word jump_forward" {
+    st: [1] Q4CoaxState;
+    buf: [64] u8;
+
+    // 1. q4cm_flush_word: word_len==0 keeps stmt_start; `for)` allowed; `[2] int x ` resets arr_lit_stage; `a ` clears stmt_start
+    #assert q4_coax_reset(st[..], true) == 1 && st[0].stmt_start;
+    #assert q4cm_flush_word(st[..], ';') && st[0].stmt_start;
+    #assert q4cm_accepts(true, "f :: (for: int) { _ := (for); }\n");
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "[2] int x ") == 1 && st[0].arr_lit_stage == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "a ") == 1 && !st[0].stmt_start;
+
+    // 2. Struct `else` field skip (`WAIT_STRUCT_B` vs `WAIT_ENUM_B`), `ns_kind == Q4NS_ENUM`, `dh_state == Q4DH_NONE`, nested `{}` at depth 2
+    #assert q4cm_accepts(true, "S :: struct { else real_f: int; }\nf :: (s: S) { _ := s.real_f; }\n");
+    #assert !q4cm_accepts(true, "S :: struct { f1: int; { bad_f: int; } }\nf :: (s: S) { _ := s.bad_f; }");
+    #assert !q4cm_accepts(true, "E :: enum u8 { e1; { bad_e; } }\nf :: () { _ := E.bad_e; }");
+    #assert !q4cm_accepts(true, "S :: struct { f1 + bad_f; }\nf :: (s: S) { _ := s.bad_f; }");
+    #assert q4cm_accepts(true, "E :: enum u8 { e1: int; e2; }\nf :: () { _ := E.e2; }\n");
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "E :: enum ") == 1 && st[0].syms.ns_kind[0] == cast(u8) Q4NS_ENUM;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "X :: other ") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (x: int ") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { x := y ") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], ";::") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], ";: :") == 1 && st[0].dh_state == Q4DH_NONE;
+
+    // 3. Walrus array binding (`xs := [2] int.[1, 2]` constrains `xs.` to `.count`!) & `[]` slice vs `[N]` arr_lit_stage
+    #assert !q4cm_accepts(true, "f :: () { xs := [2] int.[1, 2]; _ := xs.len; }");
+    #assert q4cm_accepts(true, "f :: () { xs := [2] int.[1, 2]; _ := xs.count; }\n");
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "x: []") == 1 && st[0].arr_lit_stage == 0;
+    #assert !q4cm_accepts(true, "f :: () { (1); a := [1] int.[1); }");
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "[(") == 1 && !st[0].saw_lbrack;
+    st[0].stmt_start = true;
+    #assert q4_coax_step_byte(st[..], ')') && !st[0].stmt_start;
+
+    // 4. Closing ``` fence_prog reset, string/char/number/directive/member minor field invariants, and Q4CL_NORMAL jump_forward
+    #assert q4_coax_reset(st[..], false) == 1 && q4_coax_step(st[..], "```coax\n") == 1;
+    st[0].fence_prog = Q4CF_LINE_START;
+    #assert q4_coax_step(st[..], "```") == 1 && st[0].fence_prog == Q4CF_MID_LINE;
+
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "\"/\"") == 1 && st[0].prev_raw == '"';
+    #assert q4_coax_step_byte(st[..], '\'') && q4_coax_step_byte(st[..], 'x') && st[0].char_len == 1 && st[0].prev_raw == 'x';
+    #assert q4_coax_step_byte(st[..], '\'') && st[0].prev_byte == '\'';
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].bc_prev = '*';
+    #assert q4_coax_step(st[..], "/*") == 1 && st[0].bc_prev == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && st[0].at_line_start && q4_coax_step_byte(st[..], ';') && !st[0].at_line_start;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "0b") == 1 && st[0].prev_byte == 'b' && st[0].prev_raw == 'b';
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "0.") == 1 && st[0].num_base == 0;
+    st[0].prev_byte = '0'; st[0].prev_raw = '0';
+    #assert q4_coax_step_byte(st[..], '.') && st[0].prev_byte == '.' && st[0].prev_raw == '.';
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "0e") == 1 && st[0].num_base == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "0+") == 1 && st[0].num_base == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () #effects(i") == 1 && !q4_coax_step_byte(st[..], ')');
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#pure ") == 1 && st[0].word_len == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#") == 1 && !st[0].stmt_start;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "S :: struct { f: int; }\ng :: () { _ := S.f;") == 1;
+    #assert st[0].word_len == 0 && st[0].member_target == -2 && !st[0].member_allow_brace;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "S :: struct { f: int; }\ng :: (xs: string) { _ := xs") == 1;
+    st[0].member_allow_brace = true;
+    #assert q4_coax_step_byte(st[..], '.') && !st[0].member_allow_brace && st[0].last_id_len == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "E :: enum u8 { a; }\ng :: () { _ := E") == 1;
+    st[0].member_allow_brace = true;
+    #assert q4_coax_step_byte(st[..], '.') && !st[0].member_allow_brace && st[0].last_id_len == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "unk.") == 1 && st[0].last_id_len == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "E :: enum u8 { a; }\ng :: () { _ := E") == 1;
+    st[0].prev_raw = '/';
+    #assert q4_coax_step_byte(st[..], '.') && st[0].lex == Q4CL_MEMBER_ACCESS;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "as") == 1 && q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "x := None") == 1 && !q4_coax_step_byte(st[..], ';');
+}
+
+#test "remaining state-machine invariants: comment_depth clamp, close-quote prev_byte, stack overwrite, member sizeof(, and dh_state" {
+    st: [1] Q4CoaxState;
+
+    // 1. Block-comment defensive <= 0 clamp, string & char close prev_byte, ARR_LIT_OPEN stack[depth] = ']'
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].lex = Q4CL_BLOCK_COMMENT; st[0].bc_prev = '*'; st[0].comment_depth = 0;
+    #assert q4_coax_step_byte(st[..], '/') && st[0].comment_depth == 0 && st[0].lex == Q4CL_NORMAL;
+    st[0].lex = Q4CL_STRING; st[0].prev_byte = 0;
+    #assert q4_coax_step_byte(st[..], '"') && st[0].prev_byte == '"';
+    st[0].lex = Q4CL_CHAR; st[0].char_len = 1; st[0].prev_byte = 0;
+    #assert q4_coax_step_byte(st[..], '\'') && st[0].prev_byte == '\'';
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "[1] int.") == 1;
+    st[0].stack[st[0].depth] = ')';
+    #assert q4_coax_step(st[..], "[1]") == 1;
+
+    // 2. Member `s.sizeof(` & `s.sizeof ` (verifies L977 word_len = 0 prevents re-flushing as bare `sizeof(`!) and `#pure ` last_id_len == 0
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "S :: struct { sizeof: int; }\ng :: (s: S) { _ := s.sizeof(1); _ := s.sizeof ") == 1 && st[0].last_id_len == 6;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "#pure ") == 1 && st[0].last_id_len == 0;
+
+    // 3. Defensive word_len = 0 resets on `.` (var, enum, struct), `#`, and `#effects(` when word_len < 0
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "S :: struct { f: int; }\nE :: enum u8 { a; }\ng :: (xs: string) { _ := xs ") == 1;
+    st[0].word_len = -1;
+    #assert q4_coax_step_byte(st[..], '.') && st[0].word_len == 0 && q4_coax_step(st[..], "count; _ := E ") == 1;
+    st[0].word_len = -1;
+    #assert q4_coax_step_byte(st[..], '.') && st[0].word_len == 0 && q4_coax_step(st[..], "a; _ := S ") == 1;
+    st[0].word_len = -1;
+    #assert q4_coax_step_byte(st[..], '.') && st[0].word_len == 0 && q4_coax_step(st[..], "{}; ") == 1;
+    #assert q4_coax_reset(st[..], true) == 1;
+    st[0].word_len = -1;
+    #assert q4_coax_step_byte(st[..], '#') && st[0].word_len == 0 && q4_coax_step(st[..], "effects ") == 1;
+    st[0].word_len = -1;
+    #assert q4_coax_step_byte(st[..], '(') && st[0].word_len == 0;
+
+    // 4. Exact dh_state transitions on `:`, `:=`, `: =`, `+ =`, `[` preserving prior syms & clearing dh_state
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "X:") == 1 && st[0].dh_state == Q4DH_DECL_COLON1;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { x :=") == 1 && st[0].dh_state == Q4DH_VAR_WALRUS;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { x : =") == 1 && st[0].dh_state == Q4DH_VAR_COLON;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { a + =") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: () { x :; =") == 1 && st[0].dh_state == Q4DH_NONE;
+    #assert !q4cm_accepts(true, "S :: struct { f1: int; }\nf :: (s: S) { xs := [2] int.[1, 2]; _ := xs.count + s.bad; }");
+    #assert q4_coax_reset(st[..], true) == 1 && q4_coax_step(st[..], "f :: (xs: [") == 1 && st[0].dh_state == Q4DH_NONE;
 }

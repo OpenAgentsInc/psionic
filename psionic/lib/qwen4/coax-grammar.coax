@@ -1,0 +1,49 @@
+// Coax "Code Mode" Grammar & Jump-Forward #authority Module (#1262).
+//
+// Canonical #authority entrypoint exposing the Tier-2 syntactic & Tier-3
+// semantic Coax grammar automaton (`Q4CoaxState`, `q4_coax_reset`,
+// `q4_coax_step`, `q4_coax_can_finish`, `q4_coax_jump_forward`,
+// `q4_coax_seed_*`) and JSON Schema zero-entropy jump-forward
+// (`q4_js_jump_forward`) from `constrained-decode.coax`.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/coax-grammar.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/qwen4/coax-grammar.coax --root-only --pkg coax=coax/lib
+#load "./constrained-decode.coax";
+#authority;
+
+q4_coax_grammar_validate :: (raw_code: bool, text: string) -> bool #effects(all) {
+    st: [1] Q4CoaxState;
+    _ := q4_coax_reset(st[..], raw_code);
+    if q4_coax_step(st[..], text) != 1 { return false; }
+    return q4_coax_can_finish(st[..]) == 1;
+}
+
+q4_coax_grammar_jump_after :: (raw_code: bool, prefix: string, out_bytes: [] u8, max_bytes: int) -> int #effects(all) {
+    if out_bytes.count <= 0 || max_bytes <= 0 { return -1; }
+    st: [1] Q4CoaxState;
+    _ := q4_coax_reset(st[..], raw_code);
+    if q4_coax_step(st[..], prefix) != 1 { return -1; }
+    return q4_coax_jump_forward(st[..], out_bytes, max_bytes);
+}
+
+#test "coax-grammar #authority helpers validate fenced/raw Coax and jump-forward deterministic spans" {
+    #assert q4_coax_grammar_validate(false, "Result:\n```coax\n#authority;\nf :: (xs: [] const int) -> int #effects(reads, traps) {\n    acc := 0;\n    for i: 0..<xs.count { acc += xs[i]; }\n    return acc;\n}\n```\n");
+    #assert !q4_coax_grammar_validate(false, "Result:\n```coax\nf :: () { return 1.; }\n```\n");
+    #assert !q4_coax_grammar_validate(false, "Result:\n```coax\nf :: () { return 1;\n");
+    #assert q4_coax_grammar_validate(true, "f :: () -> int #pure { return 42; }\n");
+    #assert !q4_coax_grammar_validate(true, "fn f() -> i32 { return 42; }\n");
+    #assert !q4_coax_grammar_validate(true, "f :: () -> int #pure { return None");
+
+    buf: [64] u8;
+    b1: [1] u8;
+    #assert q4_coax_grammar_jump_after(true, "f :: () {}", buf[0..<0], 64) == -1;
+    #assert q4_coax_grammar_jump_after(true, "f :: () {}", buf[..], 0) == -1;
+    #assert q4_coax_grammar_jump_after(true, "f :: () {}", buf[..], -2) == -1;
+    #assert q4_coax_grammar_jump_after(true, "fn bad", buf[..], 64) == -1;
+    #assert q4_coax_grammar_jump_after(true, "f :: () { for i: 0..", b1[..], 1) == 1;
+    #assert b1[0] == '<';
+    n := q4_coax_grammar_jump_after(true, "f :: (s: string) -> int #effects(all) { return s.", buf[..], 64);
+    #assert n == 5 && cast(string) buf[0..<5] == "count";
+    #assert q4_coax_grammar_jump_after(false, "plain prose", buf[..], 64) == 0;
+}
