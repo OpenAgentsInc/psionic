@@ -1184,17 +1184,18 @@ PtStatus pt_device_memory_stats(int device_index, int64_t *bytes_in_use, int64_t
     return PT_OK;
 }
 
-PtStatus pt_upload_buffer_with_layout(int device_index, const void *host_data,
-                                      PJRT_Buffer_Type dtype, const int64_t *dims,
-                                      size_t num_dims, const PtMemoryLayout *device_layout,
-                                      PtBuffer *out_buffer) {
+static PtStatus pt_upload_buffer_start_with_layout(int device_index, const void *host_data,
+                                                   PJRT_Buffer_Type dtype, const int64_t *dims,
+                                                   size_t num_dims, const PtMemoryLayout *device_layout,
+                                                   PtBuffer *out_buffer, PtEvent *out_event) {
     if (!g_tpu.ready) return PT_ABSENT;
-    if (!out_buffer || !host_data || (num_dims > 0 && !dims) ||
+    if (!out_buffer || !out_event || !host_data || (num_dims > 0 && !dims) ||
         device_index < 0 || (size_t)device_index >= g_tpu.num_addressable_devices ||
         dtype == PJRT_Buffer_Type_INVALID) {
         return PT_ARGUMENT;
     }
     *out_buffer = NULL;
+    *out_event = NULL;
 
     PJRT_Buffer_MemoryLayout pjrt_layout;
     PJRT_Buffer_MemoryLayout *pjrt_layout_ptr = NULL;
@@ -1222,24 +1223,40 @@ PtStatus pt_upload_buffer_with_layout(int device_index, const void *host_data,
     ba.type = dtype;
     ba.dims = dims;
     ba.num_dims = num_dims;
-    ba.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+    ba.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes;
     ba.device = g_tpu.addressable_devices[device_index];
     ba.device_layout = pjrt_layout_ptr;
 
     PtStatus st = pt_consume_error(g_tpu.api->PJRT_Client_BufferFromHostBuffer(&ba),
                                    "PJRT_Client_BufferFromHostBuffer", PT_DEVICE);
     if (st != PT_OK) return st;
-
-    PtStatus ev_st = pt_await_and_destroy_event(ba.done_with_host_buffer, "BufferFromHostBuffer event");
-    if (ev_st != PT_OK) {
-        if (ba.buffer) (void)pt_buffer_destroy(ba.buffer);
-        return ev_st;
-    }
     if (!ba.buffer) {
+        if (ba.done_with_host_buffer) {
+            (void)pt_await_and_destroy_event(ba.done_with_host_buffer, "BufferFromHostBuffer event");
+        }
         pt_note("PJRT_Client_BufferFromHostBuffer returned NULL buffer");
         return PT_DEVICE;
     }
     *out_buffer = ba.buffer;
+    *out_event = ba.done_with_host_buffer;
+    return PT_OK;
+}
+
+PtStatus pt_upload_buffer_with_layout(int device_index, const void *host_data,
+                                      PJRT_Buffer_Type dtype, const int64_t *dims,
+                                      size_t num_dims, const PtMemoryLayout *device_layout,
+                                      PtBuffer *out_buffer) {
+    PtBuffer buf = NULL;
+    PtEvent ev = NULL;
+    PtStatus st = pt_upload_buffer_start_with_layout(device_index, host_data, dtype, dims, num_dims,
+                                                     device_layout, &buf, &ev);
+    if (st != PT_OK) return st;
+    PtStatus ev_st = pt_await_and_destroy_event(ev, "BufferFromHostBuffer event");
+    if (ev_st != PT_OK) {
+        if (buf) (void)pt_buffer_destroy(buf);
+        return ev_st;
+    }
+    *out_buffer = buf;
     return PT_OK;
 }
 
@@ -1444,12 +1461,30 @@ PtStatus pt_upload_replicated_with_layout(size_t num_devices, const void *host_d
     }
     PtStatus st = pt_replicated_alloc(num_devices, out);
     if (st != PT_OK) return st;
+
+    PtEvent stack_events[16];
+    PtEvent *events = num_devices <= 16 ? stack_events : (PtEvent *)calloc(num_devices, sizeof(PtEvent));
+    if (!events) {
+        (void)pt_replicated_destroy(out);
+        return PT_MEMORY;
+    }
+    if (num_devices <= 16) memset(stack_events, 0, num_devices * sizeof(PtEvent));
+
+    size_t started = 0;
     for (size_t d = 0; d < num_devices; d++) {
-        st = pt_upload_buffer_with_layout((int)d, host_data, dtype, dims, num_dims, device_layout, &out->dev[d]);
-        if (st != PT_OK) {
-            (void)pt_replicated_destroy(out);
-            return st;
-        }
+        st = pt_upload_buffer_start_with_layout((int)d, host_data, dtype, dims, num_dims,
+                                                device_layout, &out->dev[d], &events[d]);
+        if (st != PT_OK) break;
+        started = d + 1;
+    }
+    for (size_t d = 0; d < started; d++) {
+        PtStatus ev_st = pt_await_and_destroy_event(events[d], "BufferFromHostBuffer event");
+        if (st == PT_OK && ev_st != PT_OK) st = ev_st;
+    }
+    if (events != stack_events) free(events);
+    if (st != PT_OK) {
+        (void)pt_replicated_destroy(out);
+        return st;
     }
     return PT_OK;
 }
@@ -1473,12 +1508,30 @@ PtStatus pt_upload_sharded_with_layout(size_t num_devices, const void *const *ho
     }
     PtStatus st = pt_replicated_alloc(num_devices, out);
     if (st != PT_OK) return st;
+
+    PtEvent stack_events[16];
+    PtEvent *events = num_devices <= 16 ? stack_events : (PtEvent *)calloc(num_devices, sizeof(PtEvent));
+    if (!events) {
+        (void)pt_replicated_destroy(out);
+        return PT_MEMORY;
+    }
+    if (num_devices <= 16) memset(stack_events, 0, num_devices * sizeof(PtEvent));
+
+    size_t started = 0;
     for (size_t d = 0; d < num_devices; d++) {
-        st = pt_upload_buffer_with_layout((int)d, host_shards[d], dtype, dims, num_dims, device_layout, &out->dev[d]);
-        if (st != PT_OK) {
-            (void)pt_replicated_destroy(out);
-            return st;
-        }
+        st = pt_upload_buffer_start_with_layout((int)d, host_shards[d], dtype, dims, num_dims,
+                                                device_layout, &out->dev[d], &events[d]);
+        if (st != PT_OK) break;
+        started = d + 1;
+    }
+    for (size_t d = 0; d < started; d++) {
+        PtStatus ev_st = pt_await_and_destroy_event(events[d], "BufferFromHostBuffer event");
+        if (st == PT_OK && ev_st != PT_OK) st = ev_st;
+    }
+    if (events != stack_events) free(events);
+    if (st != PT_OK) {
+        (void)pt_replicated_destroy(out);
+        return st;
     }
     return PT_OK;
 }

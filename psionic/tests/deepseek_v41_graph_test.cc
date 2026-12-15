@@ -296,6 +296,13 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             CHECK(mlir_v.find("%slot_pos_k: tensor<3xi32>") != std::string::npos);
             CHECK(mlir_v.find("tf.aliasing_output = 4 : i32") != std::string::npos);
             if (compile_and_check_exec(mlir_v, (int)reps, 57, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rfu = tpu_ds41_emit_dspark_followup_module(out_v, d1, 6, lay4_s);
+            CHECK(rfu.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_fu((const char *)buf.data(), (size_t)rfu.written);
+            CHECK(mlir_fu.find("module @psionic_ds41_dspark_followup") != std::string::npos);
+            CHECK(mlir_fu.find("tf.aliasing_output = 2 : i32") != std::string::npos);
+            if (compile_and_check_exec(mlir_fu, (int)reps, 49, true, nullptr) != 0) return 1;
         }
     }
 

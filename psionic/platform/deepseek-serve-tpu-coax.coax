@@ -19,4 +19,6 @@
     #assert r_dsp.status == TpuEmitStatus.ok && r_dsp.written > 4096;
     r_sd := tpu_ds41_emit_dspark_kv_seed_module(buf[..], c, 5);
     #assert r_sd.status == TpuEmitStatus.ok && r_sd.written > 512;
+    r_fu := tpu_ds41_emit_dspark_followup_module(buf[..], c, 6, "auto");
+    #assert r_fu.status == TpuEmitStatus.ok && r_fu.written > 4096;
 }
