@@ -8091,9 +8091,20 @@ static void handle_inference(ServerState *sv, int fd,
                     cd_ctx.jump_bursts++;
                     cd_ctx.jump_tokens += jf_hybrid_n;
                 } else if (gdec.drafter == COAX_ScGpuDrafter_ngram_ast && ng_k > 0) {
-                    ext_p = ng_cand;
-                    ext_n = (ng_k < dk_use) ? ng_k : dk_use;
-                    call_mode = 3;
+                    if (gq.dflash_loaded && ng_k < draft_k) {
+                        /* Hybrid N-gram + DFlash2 B=8 clamping: clamp ng_k exact workspace/prompt tokens as
+                           a lossless prefix (ext_scaf=3) and let DFlash2 draft the remaining (draft_k - ng_k)
+                           slots in one full B=8 pass instead of truncating the burst to K=ng_k! */
+                        ext_p = ng_cand;
+                        ext_n = ng_k;
+                        ext_scaf = 3;
+                        dk_use = (draft_k > 7) ? 7 : draft_k;
+                        call_mode = 2;
+                    } else {
+                        ext_p = ng_cand;
+                        ext_n = (ng_k < dk_use) ? ng_k : dk_use;
+                        call_mode = 3;
+                    }
                 } else if (gdec.drafter == COAX_ScGpuDrafter_dflash2) {
                     call_mode = 2;
                 } else if (gdec.drafter == COAX_ScGpuDrafter_mtp) {

@@ -562,6 +562,8 @@ enum {
     K_M5_GEMV_Q8S_1,
     K_M5_HC_UP_MIX_8,
     K_M5_HC_UP_MIX_64,
+    K_LORA_A_BF16,
+    K_LORA_B_BF16,
     K_COUNT
 };
 
@@ -809,7 +811,9 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_m5_gemv_i4b_1",
     "q4k_m5_gemv_q8s_1",
     "q4k_hc_up_mix_m5_8",
-    "q4k_hc_up_mix_m5_64"
+    "q4k_hc_up_mix_m5_64",
+    "q4k_lora_a_bf16",
+    "q4k_lora_b_bf16"
 };
 
 typedef struct {
@@ -2001,6 +2005,7 @@ typedef struct {
     int                out_dim;
     int                rank_pad;
     int                is_zero;
+    int64_t            r_slot_off; /* Disjoint byte offset in s->lora_r_buf for n_tok <= 8 */
 } Q4MetalLoraBind;
 
 static int has_active_metal_2d_lora(const Qwen4Session *s, const Q4GpuWeight *w) {
@@ -2780,10 +2785,42 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
     }
 }
 
-static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
-                              PmBuffer x_buf, int64_t x_off,
-                              PmBuffer y_buf, int64_t y_off,
-                              int n_tok, int add) {
+typedef struct {
+    int bind_idx;
+    PmBuffer y_buf;
+    int64_t y_off;
+} Q4LoraPendingB;
+
+static inline int64_t lora_b_bf16_items(int out_dim, int rank_pad) {
+    return (rank_pad <= 32) ? ((int64_t)(out_dim + 7) / 8) : ((int64_t)(out_dim + 3) / 4);
+}
+
+static PmStatus encode_lora_flush_b(Qwen4Session *s, PmBatch b, int n_tok,
+                                    const Q4LoraPendingB *pend, int n_pend) {
+    if (n_pend <= 0) return PM_OK;
+    const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
+    pm_barrier(b);
+    for (int k = 0; k < n_pend; k++) {
+        const Q4MetalLoraBind *bd = &binds[pend[k].bind_idx];
+        const int64_t r_cnt = (int64_t)n_tok * (int64_t)bd->rank_pad;
+        const int64_t y_cnt = (int64_t)n_tok * (int64_t)bd->out_dim;
+        PmArg ab[6] = {
+            arg_i(bd->out_dim), arg_i(bd->rank_pad), arg_i(n_tok),
+            arg_v32(bd->w_b.buf, bd->w_b.byte_off, bd->w_b.nbytes / 4),
+            arg_v32(s->lora_r_buf, bd->r_slot_off, r_cnt),
+            arg_v32(pend[k].y_buf, pend[k].y_off, y_cnt)
+        };
+        PmStatus st = q4_launch(s, b, s->kernels[K_LORA_B_BF16], lora_b_bf16_items(bd->out_dim, bd->rank_pad), 128, 128, ab, 6);
+        if (st != PM_OK) return st;
+    }
+    return PM_OK;
+}
+
+static PmStatus encode_linear_defer_b(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
+                                      PmBuffer x_buf, int64_t x_off,
+                                      PmBuffer y_buf, int64_t y_off,
+                                      int n_tok, int add,
+                                      Q4LoraPendingB *pend, int *n_pend, int max_pend) {
     PmStatus st = encode_linear_raw(s, b, w, x_buf, x_off, y_buf, y_off, n_tok, add);
     if (st != PM_OK || s->n_lora_binds <= 0 || s->lora_in_dispatch || !s->lora_r_buf) return st;
 
@@ -2791,20 +2828,91 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
     for (int i = 0; i < s->n_lora_binds; i++) {
         if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 2 && !binds[i].is_zero) {
             s->lora_in_dispatch = 1;
-            /* w_a reads x_buf -> s->lora_r_buf, completely disjoint from w's write to y_buf unless in-place;
-               dispatching w_a concurrently with w avoids a full GPU barrier stall per LoRA projection. */
-            if (x_buf == y_buf) pm_barrier(b);
-            st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
-            if (st == PM_OK) {
-                pm_barrier(b);
-                st = encode_linear_raw(s, b, &binds[i].w_b, s->lora_r_buf, 0, y_buf, y_off, n_tok, 1);
-                if (st == PM_OK) pm_barrier(b);
+            const int use_fast_bf16 = (binds[i].w_a.type == QWEN4_GGML_BF16 &&
+                                       binds[i].w_b.type == QWEN4_GGML_BF16 &&
+                                       (binds[i].rank_pad & 3) == 0 &&
+                                       (binds[i].in_dim & 1) == 0 &&
+                                       s->kernels[K_LORA_A_BF16] != NULL &&
+                                       s->kernels[K_LORA_B_BF16] != NULL);
+            if (use_fast_bf16 && n_tok <= 8) {
+                /* Fast single-launch BF16 LoRA A + B using per-bind disjoint r_slot_off:
+                   w_a runs concurrently with base w (no pre-barrier unless in-place).
+                   When caller supplies a pending list (disjoint y_bufs across concurrent projections),
+                   defer K_LORA_B_BF16 so all base + LoRA_A run in Wave 1 with 1 shared barrier! */
+                const int64_t r_off = binds[i].r_slot_off;
+                const int64_t r_cnt = (int64_t)n_tok * (int64_t)binds[i].rank_pad;
+                const int64_t x_cnt = (int64_t)n_tok * (int64_t)binds[i].in_dim;
+                const int64_t y_cnt = (int64_t)n_tok * (int64_t)binds[i].out_dim;
+                if (x_buf == y_buf) pm_barrier(b);
+                PmArg aa[6] = {
+                    arg_i(binds[i].rank_pad), arg_i(binds[i].in_dim), arg_i(n_tok),
+                    arg_v32(binds[i].w_a.buf, binds[i].w_a.byte_off, binds[i].w_a.nbytes / 4),
+                    arg_v32(x_buf, x_off, x_cnt),
+                    arg_v32(s->lora_r_buf, r_off, r_cnt)
+                };
+                st = q4_launch(s, b, s->kernels[K_LORA_A_BF16], (int64_t)(binds[i].rank_pad / 4) * (int64_t)n_tok, 128, 128, aa, 6);
+                if (st == PM_OK) {
+                    if (pend && n_pend && *n_pend < max_pend && x_buf != y_buf) {
+                        pend[*n_pend].bind_idx = i;
+                        pend[*n_pend].y_buf = y_buf;
+                        pend[*n_pend].y_off = y_off;
+                        (*n_pend)++;
+                    } else {
+                        pm_barrier(b);
+                        PmArg ab[6] = {
+                            arg_i(binds[i].out_dim), arg_i(binds[i].rank_pad), arg_i(n_tok),
+                            arg_v32(binds[i].w_b.buf, binds[i].w_b.byte_off, binds[i].w_b.nbytes / 4),
+                            arg_v32(s->lora_r_buf, r_off, r_cnt),
+                            arg_v32(y_buf, y_off, y_cnt)
+                        };
+                        st = q4_launch(s, b, s->kernels[K_LORA_B_BF16], lora_b_bf16_items(binds[i].out_dim, binds[i].rank_pad), 128, 128, ab, 6);
+                    }
+                }
+            } else if (use_fast_bf16) {
+                /* Prefill (n_tok > 8): fast BF16 LoRA A + B without falling back to scalar K_MMA_ANY. */
+                const int64_t r_cnt = (int64_t)n_tok * (int64_t)binds[i].rank_pad;
+                const int64_t x_cnt = (int64_t)n_tok * (int64_t)binds[i].in_dim;
+                const int64_t y_cnt = (int64_t)n_tok * (int64_t)binds[i].out_dim;
+                if (x_buf == y_buf) pm_barrier(b);
+                PmArg aa[6] = {
+                    arg_i(binds[i].rank_pad), arg_i(binds[i].in_dim), arg_i(n_tok),
+                    arg_v32(binds[i].w_a.buf, binds[i].w_a.byte_off, binds[i].w_a.nbytes / 4),
+                    arg_v32(x_buf, x_off, x_cnt),
+                    arg_v32(s->lora_r_buf, 0, r_cnt)
+                };
+                st = pm_launch(b, s->kernels[K_LORA_A_BF16], (int64_t)(binds[i].rank_pad / 4) * (int64_t)n_tok, 128, 128, aa, 6);
+                if (st == PM_OK) {
+                    pm_barrier(b);
+                    PmArg ab[6] = {
+                        arg_i(binds[i].out_dim), arg_i(binds[i].rank_pad), arg_i(n_tok),
+                        arg_v32(binds[i].w_b.buf, binds[i].w_b.byte_off, binds[i].w_b.nbytes / 4),
+                        arg_v32(s->lora_r_buf, 0, r_cnt),
+                        arg_v32(y_buf, y_off, y_cnt)
+                    };
+                    st = pm_launch(b, s->kernels[K_LORA_B_BF16], lora_b_bf16_items(binds[i].out_dim, binds[i].rank_pad), 128, 128, ab, 6);
+                    if (st == PM_OK) pm_barrier(b);
+                }
+            } else {
+                if (x_buf == y_buf) pm_barrier(b);
+                st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
+                if (st == PM_OK) {
+                    pm_barrier(b);
+                    st = encode_linear_raw(s, b, &binds[i].w_b, s->lora_r_buf, 0, y_buf, y_off, n_tok, 1);
+                    if (st == PM_OK) pm_barrier(b);
+                }
             }
             s->lora_in_dispatch = 0;
             break;
         }
     }
     return st;
+}
+
+static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
+                              PmBuffer x_buf, int64_t x_off,
+                              PmBuffer y_buf, int64_t y_off,
+                              int n_tok, int add) {
+    return encode_linear_defer_b(s, b, w, x_buf, x_off, y_buf, y_off, n_tok, add, NULL, NULL, 0);
 }
 
 static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
@@ -3289,26 +3397,30 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int qg_stride = use_qk_merged ? (n_head * 512 + n_head_kv * 256) : (n_head * 512);
     const int ikq_stride = use_ikq_merged ? 640 : 512;
 
+    Q4LoraPendingB lora_pend[6];
+    int n_lora_pend = 0;
     if (use_qk_merged) {
-        st = encode_linear(s, b, &L->attn_qk_merged, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_qk_merged, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
     } else {
-        st = encode_linear(s, b, &L->attn_q, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_q, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
-        st = encode_linear(s, b, &L->attn_k, s->cur_x_buf, 0, s->attn_k_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_k, s->cur_x_buf, 0, s->attn_k_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
     }
-    st = encode_linear(s, b, &L->attn_v, s->cur_x_buf, 0, s->attn_v_buf, 0, n_tok, 0);
+    st = encode_linear_defer_b(s, b, &L->attn_v, s->cur_x_buf, 0, s->attn_v_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
     if (st != PM_OK) return st;
     if (use_ikq_merged) {
-        st = encode_linear(s, b, &L->indexer_kq_merged, s->cur_x_buf, 0, s->idx_q_raw, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->indexer_kq_merged, s->cur_x_buf, 0, s->idx_q_raw, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
     } else {
-        st = encode_linear(s, b, &L->indexer_k_proj, s->cur_x_buf, 0, s->idx_k_raw, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->indexer_k_proj, s->cur_x_buf, 0, s->idx_k_raw, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
-        st = encode_linear(s, b, &L->indexer_q_proj, s->cur_x_buf, 0, s->idx_q_raw, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->indexer_q_proj, s->cur_x_buf, 0, s->idx_q_raw, 0, n_tok, 0, lora_pend, &n_lora_pend, 6);
         if (st != PM_OK) return st;
     }
+    st = encode_lora_flush_b(s, b, n_tok, lora_pend, n_lora_pend);
+    if (st != PM_OK) return st;
     pm_barrier(b);
 
     int64_t kv_cap_u16 = (int64_t)s->kv_cap_ctx * n_head_kv * (int64_t)q4_kv_head_u16(s->kv_mode);
@@ -3782,6 +3894,8 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int64_t r1_off = (int64_t)gs * r1_elems * 4;
     PmStatus st;
 
+    Q4LoraPendingB lora_pend[4];
+    int n_lora_pend = 0;
     int qkv_stride = 8192;
     PmBuffer z_buf = s->moe_slot_out;
     int z_stride = 4096, z_off = 0;
@@ -3790,12 +3904,12 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         z_buf = s->qkv_gate_buf;
         z_stride = 12288;
         z_off = 8192;
-        st = encode_linear(s, b, &L->attn_qkv_gate, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_qkv_gate, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
     } else {
-        st = encode_linear(s, b, &L->attn_qkv, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_qkv, s->cur_x_buf, 0, s->qkv_gate_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
-        st = encode_linear(s, b, &L->attn_gate, s->cur_x_buf, 0, s->moe_slot_out, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->attn_gate, s->cur_x_buf, 0, s->moe_slot_out, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
     }
 
@@ -3803,14 +3917,16 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     if (L->ssm_beta_alpha.present) {
         ba_stride = 64;
         split_ba = 0;
-        st = encode_linear(s, b, &L->ssm_beta_alpha, s->cur_x_buf, 0, s->ba_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->ssm_beta_alpha, s->cur_x_buf, 0, s->ba_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
     } else {
-        st = encode_linear(s, b, &L->ssm_beta, s->cur_x_buf, 0, s->ba_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->ssm_beta, s->cur_x_buf, 0, s->ba_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
-        st = encode_linear(s, b, &L->ssm_alpha, s->cur_x_buf, 0, s->alpha_sep_buf, 0, n_tok, 0);
+        st = encode_linear_defer_b(s, b, &L->ssm_alpha, s->cur_x_buf, 0, s->alpha_sep_buf, 0, n_tok, 0, lora_pend, &n_lora_pend, 4);
         if (st != PM_OK) return st;
     }
+    st = encode_lora_flush_b(s, b, n_tok, lora_pend, n_lora_pend);
+    if (st != PM_OK) return st;
     pm_barrier(b);
 
     s->gdn_q8_ntok = 0;
@@ -4478,14 +4594,17 @@ static PmStatus encode_m5_moe_batch(Qwen4Session *s, PmBatch b, const Q4LayerGpu
                           !has_active_metal_2d_lora(s, &L->ffn_down_shexp) && L->ffn_gu_shexp_m5.present && (n_ff_sh & 31) == 0 &&
                           (L->ffn_down_shexp.type == QWEN4_INTERNAL_I4B || L->ffn_down_shexp.type == QWEN4_INTERNAL_Q8S) &&
                           (int64_t)n_tok * 2 * n_ff_sh <= B * 8LL * n_ff_exp);
-    st = encode_linear(s, b, w_rt256, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0);
+    Q4LoraPendingB lora_pend[3];
+    int n_lora_pend = 0;
+    st = encode_linear_defer_b(s, b, w_rt256, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0, lora_pend, &n_lora_pend, 3);
     if (st == PM_OK) {
-        if (sh_cat_b) st = encode_linear(s, b, &L->ffn_gu_shexp_m5, s->cur_x_buf, 0, s->moe_gate_grp, 0, n_tok, 0);
+        if (sh_cat_b) st = encode_linear_defer_b(s, b, &L->ffn_gu_shexp_m5, s->cur_x_buf, 0, s->moe_gate_grp, 0, n_tok, 0, lora_pend, &n_lora_pend, 3);
         else {
-            st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
-            if (st == PM_OK) st = encode_linear(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0);
+            st = encode_linear_defer_b(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0, lora_pend, &n_lora_pend, 3);
+            if (st == PM_OK) st = encode_linear_defer_b(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0, lora_pend, &n_lora_pend, 3);
         }
     }
+    if (st == PM_OK) st = encode_lora_flush_b(s, b, n_tok, lora_pend, n_lora_pend);
     if (st != PM_OK) return st;
     pm_barrier(b);
 
@@ -13627,7 +13746,7 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
     verify_batch[0] = current_token;
 
     /* 1. External Scaffold/AST -> #authority 3-Tier N-gram (`q4_ngram_propose`) -> PromptLookup -> WorkspaceDrafter -> DFlash2 B=8 */
-    int K = 0, used_lookup = 0, lookup_win = 0, has_sel_dist = 0, force_prefix = 0, ext_hit_stop = 0;
+    int K = 0, used_lookup = 0, lookup_win = 0, has_sel_dist = 0, force_prefix = 0, soft_clamp_df = 0, ext_hit_stop = 0;
     int32_t l_out[8] = {0};
     coax_t_Q4PromptLookupProposal lprop;
     memset(&lprop, 0, sizeof(lprop));
@@ -13641,8 +13760,9 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
             if (qwen4_tokenizer_is_stop(&s->tok, ct)) { ext_hit_stop = 1; break; }
         }
         if (K > 0) {
-            used_lookup = ext_is_scaffold ? 3 : 4;
+            used_lookup = (ext_is_scaffold == 1 || ext_is_scaffold == 2) ? 3 : 4;
             if (ext_is_scaffold == 2) force_prefix = K;
+            else if (ext_is_scaffold == 3) soft_clamp_df = 1;
         }
     }
     if (K <= 0 && s->suffix_enabled && s->suffix_cooldown == 0) {
@@ -13679,7 +13799,8 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
     }
 
     double draft_sec = 0.0;
-    if (K <= 0 || (allow_gpu_dflash && force_prefix > 0 && K < K_max && !ext_hit_stop)) {
+    if (K <= 0 || (allow_gpu_dflash && (force_prefix > 0 || (soft_clamp_df && greedy)) && K < K_max && !ext_hit_stop)) {
+        if (soft_clamp_df && greedy && K > 0) used_lookup = 0; /* Hybrid N-gram prefix clamped into DFlash2 B=8 */
         if (K <= 0 && !allow_gpu_dflash) {
             if (qwen4_step(s, current_token, 1) != 0) return -1;
             *out_bonus_token = qwen4_sample(s, sample_params, rng_state);
@@ -14929,12 +15050,15 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         binds[i].out_dim = p->out_dim;
         binds[i].rank_pad = p->rank_pad;
         size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
-        size_t ab = (n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float) + 255u) & ~(size_t)255u;
-        size_t bb = (n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
+        size_t elem_sz = (p->ndims == 2 && (p->rank_pad & 3) == 0 && (p->in_dim & 1) == 0) ? sizeof(uint16_t) : sizeof(float);
+        size_t ab = (n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * elem_sz + 255u) & ~(size_t)255u;
+        size_t bb = (n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * elem_sz + 255u) & ~(size_t)255u;
         total_w_bytes += ab + bb;
     }
 
-    size_t r_scr_bytes = (size_t)(s->prefill_chunk * 8) * (size_t)ad.max_rank_pad * sizeof(float);
+    size_t decode_slots_bytes = (size_t)ad.n_pairs * 8u * (size_t)ad.max_rank_pad * sizeof(float);
+    size_t prefill_r_bytes = (size_t)(s->prefill_chunk * 8) * (size_t)ad.max_rank_pad * sizeof(float);
+    size_t r_scr_bytes = (decode_slots_bytes > prefill_r_bytes) ? decode_slots_bytes : prefill_r_bytes;
     PmBuffer w_buf = NULL, r_buf = NULL;
     if (pm_alloc(total_w_bytes, &w_buf) != PM_OK || pm_alloc(r_scr_bytes, &r_buf) != PM_OK) {
         if (w_buf) pm_free(w_buf);
@@ -14950,32 +15074,56 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     for (int i = 0; i < ad.n_pairs; i++) {
         const Qwen4LoraPair *p = &ad.pairs[i];
         size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
-        size_t a_raw = n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
-        size_t b_raw = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float);
+        int pack_bf16 = (p->ndims == 2 && (p->rank_pad & 3) == 0 && (p->in_dim & 1) == 0) ? 1 : 0;
+        size_t a_elems = n_exp * (size_t)p->rank_pad * (size_t)p->in_dim;
+        size_t b_elems = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad;
+        size_t a_raw = a_elems * (pack_bf16 ? sizeof(uint16_t) : sizeof(float));
+        size_t b_raw = b_elems * (pack_bf16 ? sizeof(uint16_t) : sizeof(float));
         size_t a_al = (a_raw + 255u) & ~(size_t)255u;
         size_t b_al = (b_raw + 255u) & ~(size_t)255u;
 
-        memcpy(base + cur, p->a_pad, a_raw);
+        binds[i].r_slot_off = (int64_t)((size_t)i * 8u * (size_t)ad.max_rank_pad * sizeof(float));
+
+        if (pack_bf16) {
+            uint16_t *dst_a = (uint16_t *)(base + cur);
+            for (size_t ai = 0; ai < a_elems; ai++) {
+                uint32_t bits;
+                memcpy(&bits, &p->a_pad[ai], sizeof(bits));
+                uint32_t lsb = (bits >> 16) & 1u;
+                dst_a[ai] = (uint16_t)((bits + 0x7fffu + lsb) >> 16);
+            }
+        } else {
+            memcpy(base + cur, p->a_pad, a_raw);
+        }
         binds[i].w_a.buf = w_buf;
         binds[i].w_a.byte_off = (int64_t)cur;
         binds[i].w_a.nbytes = (int64_t)a_raw;
-        binds[i].w_a.type = QWEN4_GGML_F32;
+        binds[i].w_a.type = pack_bf16 ? QWEN4_GGML_BF16 : QWEN4_GGML_F32;
         binds[i].w_a.rows = (int)((int64_t)n_exp * p->rank_pad);
         binds[i].w_a.cols = p->in_dim;
         binds[i].w_a.present = 1;
         cur += a_al;
 
-        size_t b_elems = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad;
         int b_all_zero = 1;
         for (size_t bi = 0; bi < b_elems; bi++) {
             if (p->b_pad[bi] != 0.0f) { b_all_zero = 0; break; }
         }
         binds[i].is_zero = b_all_zero;
-        memcpy(base + cur, p->b_pad, b_raw);
+        if (pack_bf16) {
+            uint16_t *dst_b = (uint16_t *)(base + cur);
+            for (size_t bi = 0; bi < b_elems; bi++) {
+                uint32_t bits;
+                memcpy(&bits, &p->b_pad[bi], sizeof(bits));
+                uint32_t lsb = (bits >> 16) & 1u;
+                dst_b[bi] = (uint16_t)((bits + 0x7fffu + lsb) >> 16);
+            }
+        } else {
+            memcpy(base + cur, p->b_pad, b_raw);
+        }
         binds[i].w_b.buf = w_buf;
         binds[i].w_b.byte_off = (int64_t)cur;
         binds[i].w_b.nbytes = (int64_t)b_raw;
-        binds[i].w_b.type = QWEN4_GGML_F32;
+        binds[i].w_b.type = pack_bf16 ? QWEN4_GGML_BF16 : QWEN4_GGML_F32;
         binds[i].w_b.rows = (int)((int64_t)n_exp * p->out_dim);
         binds[i].w_b.cols = p->rank_pad;
         binds[i].w_b.present = 1;
