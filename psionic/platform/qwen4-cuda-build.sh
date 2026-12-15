@@ -284,10 +284,10 @@ lb256_1 = {
 lb512_2 = {
     "q4_moe_gu_1_iq2_s_dp4a", "q4_hc_up_mix_t_dp4a", "q4_hc_norm_q8_512",
     "q4_quantize_q8_2048",
+    "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_iq2_s_dp4a",
 }
 lb512_1 = {
-    "q4_shexp_gu_q4s4_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
-    "q4_moe_gu_iq2_xs_dp4a",
+    "q4_shexp_gu_q4s4_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
 }
 lb1024_1 = {
     "q4_hc_up_mix_dp4a", "q4_hc_up_mix_t_1",
