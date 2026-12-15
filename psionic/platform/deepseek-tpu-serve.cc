@@ -1270,12 +1270,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
     char dtag[96];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v4",
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v5",
                  (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v4",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v5",
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
     }
@@ -1363,7 +1363,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char ptag[96];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v4",
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1402,7 +1402,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
             char sctag[96];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v4",
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
                      sc_len, (long long)kv_b_main,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                      eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1431,7 +1431,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char sltag[96];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v4",
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
                  (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
                  eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
@@ -1468,7 +1468,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[96];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v4",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v5",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -1491,7 +1491,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[96];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v4",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v5",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1523,7 +1523,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[96];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_v4",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_v5",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag, (int)total_reps,
@@ -2861,18 +2861,15 @@ static PtStatus run_real_target_verify_and_followup(
     const int64_t d_tok[1] = { 6 };
     const int64_t d_spk[1] = { 3 };
     int32_t spk[3] = { slot, pos, draft_k };
-    PtReplicatedBuffer b_tok, b_spk, b_eng, b_pbase;
+    PtReplicatedBuffer b_tok, b_spk, b_eng;
     memset(&b_tok, 0, sizeof(b_tok));
     memset(&b_spk, 0, sizeof(b_spk));
     memset(&b_eng, 0, sizeof(b_eng));
-    memset(&b_pbase, 0, sizeof(b_pbase));
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_6, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
     if (st == PT_OK) st = ds41_upload_engram_arg(eng, 6, engram_6_2_24_256, &b_eng);
-    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &pos, PJRT_Buffer_Type_S32, nullptr, 0, &b_pbase);
     if (st != PT_OK) {
-        (void)pt_replicated_destroy(&b_pbase);
         (void)pt_replicated_destroy(&b_eng);
         (void)pt_replicated_destroy(&b_spk);
         (void)pt_replicated_destroy(&b_tok);
@@ -2908,7 +2905,7 @@ static PtStatus run_real_target_verify_and_followup(
         PtReplicatedBuffer *args_f[49];
         args_f[0] = &outs_v_s[0]; /* %v_greedy_6 */
         args_f[1] = &outs_v_s[1]; /* %n_acc_raw  */
-        args_f[2] = &b_pbase;     /* %pos_base   */
+        args_f[2] = &b_spk;       /* %slot_pos_k */
         args_f[3] = &outs_v_s[8]; /* %vtaps_6    */
         args_f[4] = &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV];
         for (int s = 4; s < PT_DS41_DSPARK_NUM_ARGS; s++) args_f[s + 1] = &eng.weights.dspark_slots[s];
@@ -2926,10 +2923,14 @@ static PtStatus run_real_target_verify_and_followup(
     }
 
     if (st == PT_OK && download_results) {
-        if (out_greedy_6) st = pt_download_buffer(outs_v_s[0].dev[0], out_greedy_6, 6u * sizeof(int32_t));
-        if (st == PT_OK && out_n_accept) st = pt_download_buffer(outs_v_s[1].dev[0], out_n_accept, sizeof(int32_t));
-        if (st == PT_OK && out_next_draft_6) st = pt_download_buffer(outs_f_s[0].dev[0], out_next_draft_6, 6u * sizeof(int32_t));
-        if (st == PT_OK && out_next_conf_5) st = pt_download_buffer(outs_f_s[1].dev[0], out_next_conf_5, 5u * sizeof(float));
+        int32_t packed_13[13] = { 0 };
+        st = pt_download_buffer(outs_f_s[0].dev[0], packed_13, sizeof(packed_13));
+        if (st == PT_OK) {
+            if (out_greedy_6) memcpy(out_greedy_6, packed_13, 6u * sizeof(int32_t));
+            if (out_n_accept) *out_n_accept = packed_13[6];
+            if (out_next_draft_6) memcpy(out_next_draft_6, packed_13 + 7, 6u * sizeof(int32_t));
+            if (out_next_conf_5) st = pt_download_buffer(outs_f_s[1].dev[0], out_next_conf_5, 5u * sizeof(float));
+        }
     }
 
     for (int o = 0; o < (eng.gcfg.donate_kv ? 3 : 2); o++) (void)pt_replicated_destroy(&outs_f_s[o]);
@@ -2937,7 +2938,6 @@ static PtStatus run_real_target_verify_and_followup(
         if (!eng.gcfg.donate_kv && o >= 4 && o <= 7) continue;
         (void)pt_replicated_destroy(&outs_v_s[o]);
     }
-    (void)pt_replicated_destroy(&b_pbase);
     (void)pt_replicated_destroy(&b_eng);
     (void)pt_replicated_destroy(&b_spk);
     (void)pt_replicated_destroy(&b_tok);
