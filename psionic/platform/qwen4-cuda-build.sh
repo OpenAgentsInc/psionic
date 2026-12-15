@@ -220,6 +220,7 @@ lb128 = {
     "q4_qsa_score_blocks_nb16", "q4_hc_up_mix_t_128",
     "q4_dp4a_q8s_gr_write",
     "q4_sgmv_lora_rank32_a", "q4_sgmv_lora_rank32_b",
+    "q4_lora_a_bf16", "q4_lora_b_bf16",
     "q4_fp8_quantize_weights_rows", "q4_fp8_quantize_act_128",
     "q4_mxfp8_quantize_weights_rows", "q4_mxfp8_quantize_act_32",
     "ps_wb_moe_dn_fp8",

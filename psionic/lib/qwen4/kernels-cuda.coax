@@ -20067,3 +20067,196 @@ q4_spec_reject_s2 :: (item:int,k_draft:int,n_vocab:int,inv_temp:f32,seed_lo:int,
         #assert abs(p_emp-p_true)<0.065f32;
     }
 }
+
+// Fast CUDA BF16 LoRA projection A: out[t, r] = sum_k W_a[r, k] * x[t, k]
+// Launch groups = (rank / 4) * nb, threads = 128 (4 warps, 1 rank row per warp, 1 token per item group).
+// Requires (rank & 3) == 0 and (cols & 1) == 0.
+q4_lora_a_bf16 :: (item:int, rank:int, cols:int, nb:int, w_u32:[]u32, x:[]f32, out:[]f32) #export_c #effects(all) {
+    rank_g := rank >> 2;
+    if rank_g <= 0 || nb <= 0 { return; }
+    t := item / rank_g;
+    if t >= nb { return; }
+    r_grp := item - t * rank_g;
+    rw := cols >> 1;
+    x_base := t * cols;
+    for thread:0..<Q4_T128 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        r := r_grp * 4 + warp;
+        if r < rank {
+            w_base := r * rw;
+            acc:f32 = 0.0f32;
+            steps := (rw + 31) >> 5;
+            for st:0..<steps {
+                k := st * 32 + lane;
+                if k < rw {
+                    p := w_u32[w_base + k];
+                    c2 := x_base + (k << 1);
+                    acc += f32_from_bits(p << 16) * x[c2] + f32_from_bits(p & 0xffff0000) * x[c2 + 1];
+                }
+            }
+            acc += cu_shfl_xor_f32(acc, 16);
+            acc += cu_shfl_xor_f32(acc, 8);
+            acc += cu_shfl_xor_f32(acc, 4);
+            acc += cu_shfl_xor_f32(acc, 2);
+            acc += cu_shfl_xor_f32(acc, 1);
+            if lane == 0 {
+                out[t * rank + r] = acc;
+            }
+        }
+    }
+}
+
+// Fast CUDA BF16 LoRA projection B (in-place scaled accumulate):
+//   out[t, row] += scale_out * sum_k W_b[row, k] * r_in[t, k]
+// Launch groups:
+//   - rank <= 32 (rw <= 16): items = (rows + 7) / 8, threads = 128 (2 rows/warp = 8 rows/CTA, 100% warp util)
+//   - rank >  32 (rw >  16): items = (rows + 3) / 4, threads = 128 (1 row/warp = 4 rows/CTA)
+// All nb tokens run in 1 launch keeping BF16 W_b weights resident in registers across tokens.
+// Requires (rank & 1) == 0.
+q4_lora_b_bf16 :: (item:int, rows:int, rank:int, nb:int, scale_out:f32, w_u32:[]u32, r_in:[]f32, out:[]f32) #export_c #effects(all) {
+    rw := rank >> 1;
+    if rw <= 0 || nb <= 0 { return; }
+    if rw <= 16 {
+        for thread:0..<Q4_T128 {
+            warp := thread >> 5;
+            lane := thread & 31;
+            half := lane >> 4;
+            sub := lane & 15;
+            row := item * 8 + warp * 2 + half;
+            in_row := row < rows;
+            w_base := row * rw;
+            p:u32 = ifx in_row && sub < rw then w_u32[w_base + sub] else cast(u32)0;
+            w0 := f32_from_bits(p << 16);
+            w1 := f32_from_bits(p & 0xffff0000);
+            c0 := sub << 1;
+            for t:0..<nb {
+                rv:f32 = ifx in_row && sub < rw then (w0 * r_in[t * rank + c0] + w1 * r_in[t * rank + c0 + 1]) else 0.0f32;
+                rv += cu_shfl_xor_f32(rv, 8);
+                rv += cu_shfl_xor_f32(rv, 4);
+                rv += cu_shfl_xor_f32(rv, 2);
+                rv += cu_shfl_xor_f32(rv, 1);
+                if in_row && sub == 0 {
+                    out[t * rows + row] = out[t * rows + row] + rv * scale_out;
+                }
+            }
+        }
+        return;
+    }
+    for thread:0..<Q4_T128 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        row := item * 4 + warp;
+        if row < rows {
+            w_base := row * rw;
+            if rw <= 32 {
+                p:u32 = ifx lane < rw then w_u32[w_base + lane] else cast(u32)0;
+                w0 := f32_from_bits(p << 16);
+                w1 := f32_from_bits(p & 0xffff0000);
+                c0 := lane << 1;
+                for t:0..<nb {
+                    rv:f32 = ifx lane < rw then (w0 * r_in[t * rank + c0] + w1 * r_in[t * rank + c0 + 1]) else 0.0f32;
+                    rv += cu_shfl_xor_f32(rv, 16);
+                    rv += cu_shfl_xor_f32(rv, 8);
+                    rv += cu_shfl_xor_f32(rv, 4);
+                    rv += cu_shfl_xor_f32(rv, 2);
+                    rv += cu_shfl_xor_f32(rv, 1);
+                    if lane == 0 {
+                        out[t * rows + row] = out[t * rows + row] + rv * scale_out;
+                    }
+                }
+            } else {
+                steps := (rw + 31) >> 5;
+                for t:0..<nb {
+                    r_base := t * rank;
+                    acc:f32 = 0.0f32;
+                    for st:0..<steps {
+                        k := st * 32 + lane;
+                        if k < rw {
+                            p := w_u32[w_base + k];
+                            c2 := r_base + (k << 1);
+                            acc += f32_from_bits(p << 16) * r_in[c2] + f32_from_bits(p & 0xffff0000) * r_in[c2 + 1];
+                        }
+                    }
+                    acc += cu_shfl_xor_f32(acc, 16);
+                    acc += cu_shfl_xor_f32(acc, 8);
+                    acc += cu_shfl_xor_f32(acc, 4);
+                    acc += cu_shfl_xor_f32(acc, 2);
+                    acc += cu_shfl_xor_f32(acc, 1);
+                    if lane == 0 {
+                        out[t * rows + row] = out[t * rows + row] + acc * scale_out;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#test "BF16 LoRA A+B CUDA kernels match exact reference" {
+    // On CPU, cu_shfl_xor_f32 returns identity so 5 butterfly adds yield 32x lane-0 value
+    // and 4 butterfly adds (half-warp rw<=16) yield 16x lane-0 value.
+    // On CUDA hardware both lower to real __shfl_xor_sync across 32/16 lanes.
+    wa_f:[8]f32;
+    wb_f:[32]f32;
+    x_f:[4]f32;
+    for i:0..<8 { wa_f[i] = f32((i % 5) - 2) * 0.25f32; }
+    for o:0..<8 {
+        wb_f[o * 4 + 0] = f32(o + 1) * 0.5f32;
+        wb_f[o * 4 + 1] = f32(3 - o) * 0.25f32;
+        wb_f[o * 4 + 2] = 0.0f32;
+        wb_f[o * 4 + 3] = 0.0f32;
+    }
+    for i:0..<4 { x_f[i] = f32(i + 1) * 0.5f32; }
+    wa_u32:[4]u32;
+    wb_u32:[16]u32;
+    for i:0..<4 {
+        lo := f32_bits(wa_f[i * 2]) >> 16;
+        hi := f32_bits(wa_f[i * 2 + 1]) >> 16;
+        wa_u32[i] = lo | (hi << 16);
+    }
+    for i:0..<16 {
+        lo := f32_bits(wb_f[i * 2]) >> 16;
+        hi := f32_bits(wb_f[i * 2 + 1]) >> 16;
+        wb_u32[i] = lo | (hi << 16);
+    }
+    r_out:[8]f32;
+    q4_lora_a_bf16(0, 4, 2, 2, wa_u32[..], x_f[..], r_out[..]);
+    q4_lora_a_bf16(1, 4, 2, 2, wa_u32[..], x_f[..], r_out[..]);
+    y_out:[16]f32;
+    for i:0..<16 { y_out[i] = 1.0f32; }
+    q4_lora_b_bf16(0, 8, 4, 2, 0.5f32, wb_u32[..], r_out[..], y_out[..]);
+    for t:0..<2 {
+        for r:0..<4 {
+            exp_r := (wa_f[r * 2 + 0] * x_f[t * 2 + 0] + wa_f[r * 2 + 1] * x_f[t * 2 + 1]) * 32.0f32;
+            d_r := r_out[t * 4 + r] - exp_r;
+            #assert d_r > -1e-3f32 && d_r < 1e-3f32;
+        }
+        for o:0..<8 {
+            lane0 := wb_f[o * 4 + 0] * r_out[t * 4 + 0] + wb_f[o * 4 + 1] * r_out[t * 4 + 1];
+            exp_y := 1.0f32 + lane0 * 16.0f32 * 0.5f32;
+            d_y := y_out[t * 8 + o] - exp_y;
+            #assert d_y > -1e-2f32 && d_y < 1e-2f32;
+        }
+    }
+    // Also verify rw = 20 > 16 path (rank=40, 4 rows/CTA)
+    wb40_u32:[80]u32;
+    r40:[40]f32;
+    y40:[4]f32;
+    for i:0..<80 { wb40_u32[i] = cast(u32)0; }
+    for i:0..<40 { r40[i] = 0.0f32; }
+    r40[0] = 2.0f32;
+    r40[1] = -1.0f32;
+    for o:0..<4 {
+        lo := f32_bits(f32(o + 1) * 0.5f32) >> 16;
+        hi := f32_bits(0.25f32) >> 16;
+        wb40_u32[o * 20] = lo | (hi << 16);
+        y40[o] = 0.5f32;
+    }
+    q4_lora_b_bf16(0, 4, 40, 1, 0.25f32, wb40_u32[..], r40[..], y40[..]);
+    for o:0..<4 {
+        lane40 := f32(o + 1) * 0.5f32 * 2.0f32 + 0.25f32 * (-1.0f32);
+        exp40 := 0.5f32 + lane40 * 32.0f32 * 0.25f32;
+        d40 := y40[o] - exp40;
+        #assert d40 > -1e-3f32 && d40 < 1e-3f32;
+    }
+}
