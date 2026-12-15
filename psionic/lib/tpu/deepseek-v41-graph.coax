@@ -8354,8 +8354,8 @@ tpu_ds41_emit_dspark_unr_layers_pfx :: (
         sw1f:=tpu_ds41_ssl3_to_2(out,w,tpu_ds41_pfx_name(nb0[..],pfx,"sh_w1_f8"),dl,DL,mi_sh,h,w_dt);
         sw3f:=tpu_ds41_ssl3_to_2(out,w,tpu_ds41_pfx_name(nb0[..],pfx,"sh_w3_f8"),dl,DL,mi_sh,h,w_dt);
         sw2f:=tpu_ds41_ssl3_to_2(out,w,tpu_ds41_pfx_name(nb0[..],pfx,"sh_w2_f8"),dl,DL,h,mi_sh,w_dt);
-        dss1:[32]u8;dss2:[32]u8;dss3:[32]u8;
-        sw1s_s:=tpu_ds41_pfx_name(nb0[..],pfx,"sh_w1_sc");sw3s_s:=tpu_ds41_pfx_name(nb1[..],pfx,"sh_w3_sc");sw2s_s:=tpu_ds41_pfx_name(nb2[..],pfx,"sh_w2_sc");
+        dss1:[32]u8;dss2:[32]u8;dss3:[32]u8;nb8:[48]u8;
+        sw1s_s:=tpu_ds41_pfx_name(nb8[..],pfx,"sh_w1_sc");sw3s_s:=tpu_ds41_pfx_name(nb1[..],pfx,"sh_w3_sc");sw2s_s:=tpu_ds41_pfx_name(nb2[..],pfx,"sh_w2_sc");
         if !c.bf16_dense {
             sw1s:=tpu_ds41_ssl3_to_2(out,w,sw1s_s,dl,DL,sh_blk,h_blk,"ui8");
             sw3s:=tpu_ds41_ssl3_to_2(out,w,sw3s_s,dl,DL,sh_blk,h_blk,"ui8");
