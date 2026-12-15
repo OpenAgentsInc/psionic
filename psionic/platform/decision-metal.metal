@@ -1,7 +1,8 @@
 // Native Metal compute shaders for NVIDIA-Nemotron-3.5-Decision-8B
 // (Ministral 3 dense GQA Transformer with bidirectional and packed decision
 // attention, YaRN RoPE + split-half rotation + Llama 4 query scaling, SwiGLU,
-// and sparse candidate-only LM head readout).
+// tiled simdgroup_matrix BF16/F32 prefill GEMM, Q8_0/Q4_0 quantized GEMM for
+// 24-36 GB Mac co-residency, and sparse candidate-only LM head readout).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -9,19 +10,34 @@ static inline float nd_bf16_to_f32(uint16_t bits) {
     return as_type<float>(uint(bits) << 16);
 }
 
+// Weight storage formats shared with host:
+//   0 = BF16 (2 B/elem)
+//   1 = F32  (4 B/elem)
+//   2 = Q8_0 (34 B per 32 elems: half scale + 32 int8_t)
+//   3 = Q4_0 (18 B per 32 elems: half scale + 16 packed uint8_t nibbles, signed -8..7)
+struct NdBlockQ8_0 {
+    half d;
+    int8_t qs[32];
+};
+
+struct NdBlockQ4_0 {
+    half d;
+    uint8_t qs[16];
+};
+
 struct NdGemmParams {
     uint T;
     uint N;
     uint K;
     uint add_residual;
-    uint is_f32;
+    uint fmt;
 };
 
 struct NdNormParams {
     uint T;
     uint D;
     float eps;
-    uint is_f32;
+    uint fmt;
 };
 
 struct NdRopeParams {
@@ -50,17 +66,41 @@ struct NdEmbedParams {
     uint T;
     uint D;
     uint vocab;
-    uint is_f32;
+    uint fmt;
 };
 
 struct NdReadoutParams {
     uint total_cands;
     uint D;
     uint vocab;
-    uint is_f32;
+    uint fmt;
 };
 
-// Gather [T, D] from embed_tokens (BF16 or F32) into f32 hidden.
+static inline float nd_read_weight(
+    device const uint16_t *w_bf16,
+    device const float    *w_f32,
+    device const uint8_t  *w_raw,
+    uint fmt,
+    uint row,
+    uint col,
+    uint K
+) {
+    if (fmt == 1) return w_f32[row * K + col];
+    if (fmt == 0) return nd_bf16_to_f32(w_bf16[row * K + col]);
+    uint blk_per_row = K / 32;
+    uint blk = row * blk_per_row + (col >> 5);
+    uint in_blk = col & 31;
+    if (fmt == 2) {
+        device const NdBlockQ8_0 *b = (device const NdBlockQ8_0 *)(w_raw + blk * 34);
+        return float(b->d) * float(b->qs[in_blk]);
+    }
+    device const NdBlockQ4_0 *b = (device const NdBlockQ4_0 *)(w_raw + blk * 18);
+    uint8_t packed = b->qs[in_blk >> 1];
+    int q = (in_blk & 1) ? int(packed >> 4) : int(packed & 0x0f);
+    return float(b->d) * float(q - 8);
+}
+
+// Gather [T, D] from embed_tokens (BF16/F32/Q8_0/Q4_0) into f32 hidden.
 kernel void nd_embed(
     device const uint16_t *embed_bf16 [[buffer(0)]],
     device const float    *embed_f32  [[buffer(1)]],
@@ -78,8 +118,7 @@ kernel void nd_embed(
         out[gid] = 0.0f;
         return;
     }
-    uint idx = uint(tid) * p.D + d;
-    out[gid] = p.is_f32 ? embed_f32[idx] : nd_bf16_to_f32(embed_bf16[idx]);
+    out[gid] = nd_read_weight(embed_bf16, embed_f32, (device const uint8_t *)embed_bf16, p.fmt, uint(tid), d, p.D);
 }
 
 // Per-token RMSNorm: one threadgroup of 256 threads per token t.
@@ -115,13 +154,13 @@ kernel void nd_rmsnorm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = s_sum[0];
     for (uint i = tid; i < p.D; i += tg_size) {
-        float g = p.is_f32 ? gain_f32[i] : nd_bf16_to_f32(gain_bf16[i]);
+        float g = (p.fmt == 1) ? gain_f32[i] : nd_bf16_to_f32(gain_bf16[i]);
         out[base + i] = x[base + i] * inv * g;
     }
 }
 
-// Batched linear projection Y[T, N] = X[T, K] @ W[N, K]^T (+ residual if add_residual).
-// One simdgroup (32 lanes) per output element (t, n).
+// Small-T GEMV / fallback linear projection Y[T, N] = X[T, K] @ W[N, K]^T (+ residual).
+// Supports BF16, F32, Q8_0, and Q4_0 weights. One simdgroup (32 lanes) per (t, n).
 kernel void nd_gemm(
     device const float    *X          [[buffer(0)]],
     device const uint16_t *W_bf16     [[buffer(1)]],
@@ -140,12 +179,10 @@ kernel void nd_gemm(
 
     device const float *x_row = X + t * p.K;
     float acc = 0.0f;
-    if (p.is_f32) {
+    if (p.fmt == 1) {
         device const float *w_row = W_f32 + n * p.K;
-        for (uint k = lane; k < p.K; k += 32) {
-            acc += x_row[k] * w_row[k];
-        }
-    } else {
+        for (uint k = lane; k < p.K; k += 32) acc += x_row[k] * w_row[k];
+    } else if (p.fmt == 0) {
         device const uint16_t *w_row = W_bf16 + n * p.K;
         uint k = lane;
         for (; k + 96 < p.K; k += 128) {
@@ -154,14 +191,119 @@ kernel void nd_gemm(
             acc += x_row[k + 64] * nd_bf16_to_f32(w_row[k + 64]);
             acc += x_row[k + 96] * nd_bf16_to_f32(w_row[k + 96]);
         }
-        for (; k < p.K; k += 32) {
-            acc += x_row[k] * nd_bf16_to_f32(w_row[k]);
+        for (; k < p.K; k += 32) acc += x_row[k] * nd_bf16_to_f32(w_row[k]);
+    } else if (p.fmt == 2) {
+        uint nb = p.K / 32;
+        device const uint8_t *w_raw = (device const uint8_t *)W_bf16 + (n * nb) * 34;
+        for (uint b = 0; b < nb; b++) {
+            device const NdBlockQ8_0 *blk = (device const NdBlockQ8_0 *)(w_raw + b * 34);
+            acc += x_row[b * 32 + lane] * (float(blk->d) * float(blk->qs[lane]));
+        }
+    } else {
+        uint nb = p.K / 32;
+        device const uint8_t *w_raw = (device const uint8_t *)W_bf16 + (n * nb) * 18;
+        for (uint b = 0; b < nb; b++) {
+            device const NdBlockQ4_0 *blk = (device const NdBlockQ4_0 *)(w_raw + b * 18);
+            uint8_t packed = blk->qs[lane >> 1];
+            int q = (lane & 1) ? int(packed >> 4) : int(packed & 0x0f);
+            acc += x_row[b * 32 + lane] * (float(blk->d) * float(q - 8));
         }
     }
     float sum = simd_sum(acc);
     if (lane == 0) {
         uint out_idx = t * p.N + n;
         Y[out_idx] = p.add_residual ? (Y[out_idx] + sum) : sum;
+    }
+}
+
+// Tiled simdgroup_matrix prefill GEMM: Y[T, N] = X[T, K] @ W[N, K]^T (+ residual).
+// Threadgroup tile: BM=32 (tokens), BN=32 (output cols), BK=32 (reduction).
+// 4 simdgroups (128 threads) arranged 2x2; each simdgroup computes a 16x16 subtile
+// using 2x2 8x8 fp32 accumulators over fp16 SRAM tiles (huge bandwidth reduction
+// for T >= 8 packed decision prefills; works for BF16, F32, Q8_0, and Q4_0!).
+kernel void nd_gemm_tiled(
+    device const float    *X          [[buffer(0)]],
+    device const uint16_t *W_bf16     [[buffer(1)]],
+    device const float    *W_f32      [[buffer(2)]],
+    device float          *Y          [[buffer(3)]],
+    constant NdGemmParams &p          [[buffer(4)]],
+    uint2 gid                         [[threadgroup_position_in_grid]],
+    uint2 tid2                        [[thread_position_in_threadgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+
+    uint tid = tid2.x;
+    uint sg_id = tid >> 5;       // 0..3
+    uint sg_row = (sg_id >> 1) * 16;
+    uint sg_col = (sg_id & 1) * 16;
+
+    uint row0 = gid.y * BM;
+    uint col0 = gid.x * BN;
+
+    threadgroup half sX[BM * BK]; // [32, 32] row-major
+    threadgroup half sW[BK * BN]; // [32, 32] stored as [k, n] so sX @ sW = X @ W^T
+    threadgroup float sOut[BM * BN];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    device const uint8_t *w_raw = (device const uint8_t *)W_bf16;
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // Cooperatively load 32x32 = 1024 elements using 128 threads (8 elems/thread).
+        for (uint e = tid; e < BM * BK; e += 128) {
+            uint r = e >> 5;
+            uint c = e & 31;
+            uint gr = row0 + r;
+            uint gc = k0 + c;
+            sX[e] = (gr < p.T && gc < p.K) ? half(X[gr * p.K + gc]) : half(0.0h);
+        }
+        for (uint e = tid; e < BN * BK; e += 128) {
+            uint n_loc = e >> 5;
+            uint k_loc = e & 31;
+            uint gn = col0 + n_loc;
+            uint gk = k0 + k_loc;
+            half wv = half(0.0h);
+            if (gn < p.N && gk < p.K) {
+                wv = half(nd_read_weight(W_bf16, W_f32, w_raw, p.fmt, gn, gk, p.K));
+            }
+            sW[k_loc * BN + n_loc] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, sX + (sg_row + 0) * BK + kk, BK);
+            simdgroup_load(a1, sX + (sg_row + 8) * BK + kk, BK);
+            simdgroup_load(b0, sW + kk * BN + (sg_col + 0), BN);
+            simdgroup_load(b1, sW + kk * BN + (sg_col + 8), BN);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, sOut + (sg_row + 0) * BN + (sg_col + 0), BN);
+    simdgroup_store(acc01, sOut + (sg_row + 0) * BN + (sg_col + 8), BN);
+    simdgroup_store(acc10, sOut + (sg_row + 8) * BN + (sg_col + 0), BN);
+    simdgroup_store(acc11, sOut + (sg_row + 8) * BN + (sg_col + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < BM * BN; e += 128) {
+        uint r = e >> 5;
+        uint c = e & 31;
+        uint gr = row0 + r;
+        uint gc = col0 + c;
+        if (gr < p.T && gc < p.N) {
+            uint idx = gr * p.N + gc;
+            Y[idx] = p.add_residual ? (Y[idx] + sOut[e]) : sOut[e];
+        }
     }
 }
 
@@ -220,7 +362,6 @@ kernel void nd_attn_decision(
     device const float *q_ptr = Q + t * qdim + h * p.head_dim;
     int32_t qs = seg_ids[t];
 
-    // Online softmax across visible keys j in 0..<T.
     float m_i = -INFINITY;
     float l_i = 0.0f;
     float acc[8];
@@ -234,9 +375,7 @@ kernel void nd_attn_decision(
 
         device const float *k_ptr = K + j * kvdim + kvh * p.head_dim;
         float dot = 0.0f;
-        for (uint d = lane; d < p.head_dim; d += 32) {
-            dot += q_ptr[d] * k_ptr[d];
-        }
+        for (uint d = lane; d < p.head_dim; d += 32) dot += q_ptr[d] * k_ptr[d];
         float sc = simd_sum(dot) * p.scale;
         float new_m = max(m_i, sc);
         float alpha = (l_i > 0.0f) ? exp(m_i - new_m) : 0.0f;
@@ -247,9 +386,7 @@ kernel void nd_attn_decision(
         device const float *v_ptr = V + j * kvdim + kvh * p.head_dim;
         for (uint u = 0; u < per_lane; u++) {
             uint d = lane + u * 32;
-            if (d < p.head_dim) {
-                acc[u] = acc[u] * alpha + beta * v_ptr[d];
-            }
+            if (d < p.head_dim) acc[u] = acc[u] * alpha + beta * v_ptr[d];
         }
     }
 
@@ -257,9 +394,7 @@ kernel void nd_attn_decision(
     device float *o_ptr = O + t * qdim + h * p.head_dim;
     for (uint u = 0; u < per_lane; u++) {
         uint d = lane + u * 32;
-        if (d < p.head_dim) {
-            o_ptr[d] = acc[u] * inv_l;
-        }
+        if (d < p.head_dim) o_ptr[d] = acc[u] * inv_l;
     }
 }
 
@@ -296,13 +431,10 @@ kernel void nd_readout_cand(
         return;
     }
     device const float *h = normed_h + uint(row) * p.D;
+    device const uint8_t *w_raw = (device const uint8_t *)lm_head_bf16;
     float acc = 0.0f;
-    if (p.is_f32) {
-        device const float *w = lm_head_f32 + uint(cid) * p.D;
-        for (uint i = lane; i < p.D; i += 32) acc += h[i] * w[i];
-    } else {
-        device const uint16_t *w = lm_head_bf16 + uint(cid) * p.D;
-        for (uint i = lane; i < p.D; i += 32) acc += h[i] * nd_bf16_to_f32(w[i]);
+    for (uint i = lane; i < p.D; i += 32) {
+        acc += h[i] * nd_read_weight(lm_head_bf16, lm_head_f32, w_raw, p.fmt, uint(cid), i, p.D);
     }
     float sum = simd_sum(acc);
     if (lane == 0) out_logits[tg_id] = sum;

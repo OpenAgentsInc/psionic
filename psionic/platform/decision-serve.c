@@ -55,6 +55,51 @@ static inline float bf16_to_f32(uint16_t bits) {
     return f;
 }
 
+static inline uint16_t f32_to_fp16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7bffu); /* clamp to finite max 65504 */
+    uint32_t rounded = mant + 0x1000u;
+    if (rounded & 0x800000u) {
+        rounded = 0;
+        exp++;
+        if (exp >= 31) return (uint16_t)(sign | 0x7bffu);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (rounded >> 13));
+}
+
+static inline float fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3ffu;
+            out = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
 /* ---- Growable String Buffer ---- */
 
 typedef struct { char *data; size_t len, cap; } StrBuf;
@@ -528,33 +573,181 @@ static int tok_encode_piece(const NdTokenizer *t, const char *bytes, size_t n, i
     return written;
 }
 
-/* Split ASCII/UTF-8 text into Tekken-like pre-tokenizer pieces (sanitizing all control tokens). */
+/* UTF-8 decoding & exact HuggingFace Tekken 7-branch pre-tokenizer split
+ * matching tokenizer.json Split regex (sanitizing all control tokens). */
+static size_t utf8_decode_cp(const char *s, size_t len, size_t pos, uint32_t *out_cp) {
+    unsigned char b0 = (unsigned char)s[pos];
+    if (b0 < 0x80) { *out_cp = b0; return 1; }
+    if ((b0 & 0xe0) == 0xc0 && pos + 1 < len) {
+        *out_cp = ((uint32_t)(b0 & 0x1f) << 6) | ((uint32_t)((unsigned char)s[pos + 1] & 0x3f));
+        return 2;
+    }
+    if ((b0 & 0xf0) == 0xe0 && pos + 2 < len) {
+        *out_cp = ((uint32_t)(b0 & 0x0f) << 12) |
+                  ((uint32_t)((unsigned char)s[pos + 1] & 0x3f) << 6) |
+                  ((uint32_t)((unsigned char)s[pos + 2] & 0x3f));
+        return 3;
+    }
+    if ((b0 & 0xf8) == 0xf0 && pos + 3 < len) {
+        *out_cp = ((uint32_t)(b0 & 0x07) << 18) |
+                  ((uint32_t)((unsigned char)s[pos + 1] & 0x3f) << 12) |
+                  ((uint32_t)((unsigned char)s[pos + 2] & 0x3f) << 6) |
+                  ((uint32_t)((unsigned char)s[pos + 3] & 0x3f));
+        return 4;
+    }
+    *out_cp = b0;
+    return 1;
+}
+
+static int cp_is_nl(uint32_t cp) { return cp == '\r' || cp == '\n'; }
+static int cp_is_ws(uint32_t cp) {
+    if (cp < 0x80) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+    return cp == 0x00a0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+           cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000;
+}
+static int cp_is_digit(uint32_t cp) {
+    if (cp < 0x80) return cp >= '0' && cp <= '9';
+    return (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06f0 && cp <= 0x06f9) || (cp >= 0xff10 && cp <= 0xff19);
+}
+static int cp_is_upper_or_other(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'A' && cp <= 'Z';
+    if (cp >= 0x00c0 && cp <= 0x00d6) return 1;
+    if (cp >= 0x00d8 && cp <= 0x00de) return 1;
+    if (cp >= 0x00df && cp <= 0x00ff) return 0; /* lowercase Latin-1 */
+    if (cp_is_ws(cp) || cp_is_digit(cp)) return 0;
+    if ((cp >= 0x00a1 && cp <= 0x00bf) || (cp >= 0x2000 && cp <= 0x206f) ||
+        (cp >= 0x2190 && cp <= 0x27bf) || (cp >= 0x3000 && cp <= 0x303f) ||
+        (cp >= 0x1f000)) return 0;
+    return 1; /* Lm/Lo/M/Lu/Lt */
+}
+static int cp_is_lower_or_other(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'a' && cp <= 'z';
+    if (cp >= 0x00c0 && cp <= 0x00d6) return 0;
+    if (cp >= 0x00d8 && cp <= 0x00de) return 0;
+    if ((cp >= 0x00df && cp <= 0x00f6) || (cp >= 0x00f8 && cp <= 0x00ff)) return 1;
+    if (cp_is_ws(cp) || cp_is_digit(cp)) return 0;
+    if ((cp >= 0x00a1 && cp <= 0x00bf) || (cp >= 0x2000 && cp <= 0x206f) ||
+        (cp >= 0x2190 && cp <= 0x27bf) || (cp >= 0x3000 && cp <= 0x303f) ||
+        (cp >= 0x1f000)) return 0;
+    return 1; /* Lm/Lo/M/Ll */
+}
+static int cp_is_letter(uint32_t cp) {
+    return cp_is_upper_or_other(cp) || cp_is_lower_or_other(cp);
+}
+
+static size_t tekken_next_piece(const char *text, size_t len, size_t start) {
+    uint32_t cp0 = 0;
+    size_t step0 = utf8_decode_cp(text, len, start, &cp0);
+
+    /* Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ */
+    {
+        size_t p = start;
+        if (!cp_is_nl(cp0) && !cp_is_letter(cp0) && !cp_is_digit(cp0)) p += step0;
+        size_t q = p;
+        size_t last_l_end = 0;
+        /* Consume greedy U* while remembering if trailing L+ exists */
+        while (q < len) {
+            uint32_t cp = 0;
+            size_t st = utf8_decode_cp(text, len, q, &cp);
+            if (!cp_is_upper_or_other(cp)) break;
+            if (cp_is_lower_or_other(cp)) last_l_end = q + st;
+            q += st;
+        }
+        size_t l_start = q;
+        while (q < len) {
+            uint32_t cp = 0;
+            size_t st = utf8_decode_cp(text, len, q, &cp);
+            if (!cp_is_lower_or_other(cp)) break;
+            q += st;
+        }
+        if (q > l_start) return q;
+        if (last_l_end > p) return last_l_end;
+    }
+
+    /* Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]* */
+    {
+        size_t p = start;
+        if (!cp_is_nl(cp0) && !cp_is_letter(cp0) && !cp_is_digit(cp0)) p += step0;
+        size_t q = p;
+        while (q < len) {
+            uint32_t cp = 0;
+            size_t st = utf8_decode_cp(text, len, q, &cp);
+            if (!cp_is_upper_or_other(cp)) break;
+            q += st;
+        }
+        if (q > p) {
+            while (q < len) {
+                uint32_t cp = 0;
+                size_t st = utf8_decode_cp(text, len, q, &cp);
+                if (!cp_is_lower_or_other(cp)) break;
+                q += st;
+            }
+            return q;
+        }
+    }
+
+    /* Branch 3: \p{N} */
+    if (cp_is_digit(cp0)) return start + step0;
+
+    /* Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]* */
+    {
+        size_t p = start;
+        if (cp0 == ' ') p += step0;
+        size_t q = p;
+        while (q < len) {
+            uint32_t cp = 0;
+            size_t st = utf8_decode_cp(text, len, q, &cp);
+            if (cp_is_ws(cp) || cp_is_letter(cp) || cp_is_digit(cp)) break;
+            q += st;
+        }
+        if (q > p) {
+            while (q < len && (text[q] == '\r' || text[q] == '\n' || text[q] == '/')) q++;
+            return q;
+        }
+    }
+
+    /* Branch 5: \s*[\r\n]+ */
+    if (cp_is_ws(cp0)) {
+        size_t q = start;
+        size_t last_nl_end = 0;
+        while (q < len) {
+            uint32_t cp = 0;
+            size_t st = utf8_decode_cp(text, len, q, &cp);
+            if (!cp_is_ws(cp)) break;
+            q += st;
+            if (cp_is_nl(cp)) last_nl_end = q;
+        }
+        if (last_nl_end > start) return last_nl_end;
+
+        /* Branch 6: \s+(?!\S) */
+        if (q == len) return q;
+        /* Back off by one whitespace char before non-whitespace if >1 ws chars */
+        size_t prev = start, cur = start;
+        while (cur < q) {
+            uint32_t cp = 0;
+            prev = cur;
+            cur += utf8_decode_cp(text, len, cur, &cp);
+        }
+        if (prev > start) return prev;
+
+        /* Branch 7: \s+ */
+        return q;
+    }
+
+    return start + step0;
+}
+
 static int tok_encode_text(const NdTokenizer *t, const char *text, size_t len, int32_t *out, int cap) {
     int total = 0;
     size_t i = 0;
     while (i < len) {
-        size_t start = i;
-        unsigned char c = (unsigned char)text[i];
-        if (isdigit(c)) {
-            i++; /* Tekken splits digits one-by-one (\p{N}) */
-        } else if (c == '\r' || c == '\n') {
-            while (i < len && (text[i] == '\r' || text[i] == '\n')) i++;
-        } else if (c == ' ' && i + 1 < len && isalpha((unsigned char)text[i + 1])) {
-            i++;
-            while (i < len && isalpha((unsigned char)text[i])) i++;
-        } else if (isalpha(c)) {
-            while (i < len && isalpha((unsigned char)text[i])) i++;
-        } else if (isspace(c)) {
-            while (i < len && isspace((unsigned char)text[i]) && text[i] != '\r' && text[i] != '\n') i++;
-        } else {
-            if (c == ' ') i++;
-            while (i < len && !isspace((unsigned char)text[i]) && !isalnum((unsigned char)text[i])) i++;
-            if (i == start) i++;
-        }
-        int w = tok_encode_piece(t, text + start, i - start, out + total, cap > total ? cap - total : 0);
+        size_t next = tekken_next_piece(text, len, i);
+        if (next <= i) next = i + 1;
+        int w = tok_encode_piece(t, text + i, next - i, out + total, cap > total ? cap - total : 0);
         if (w < 0) return -1;
         total += w;
         if (total > cap) return -1;
+        i = next;
     }
     return total;
 }
@@ -733,6 +926,7 @@ typedef struct {
     char device_name[128];
     coax_t_NdShape shape;
     int is_f32;
+    int linear_fmt; /* 0 = BF16, 1 = F32, 2 = Q8_0, 3 = Q4_0 */
     float rms_eps;
     double rope_theta;
     int orig_max_pos;
@@ -748,6 +942,8 @@ typedef struct {
     const void *final_norm;
     const void *lm_head;
     NdCpuLayer *layers;
+    void **owned_quant_bufs;
+    int n_owned_quant_bufs;
 #if defined(PSIONIC_DECISION_METAL)
     NdMetalEngine *metal;
 #endif
@@ -837,6 +1033,99 @@ static inline float read_w(const void *ptr, size_t idx, int is_f32) {
     return is_f32 ? ((const float *)ptr)[idx] : bf16_to_f32(((const uint16_t *)ptr)[idx]);
 }
 
+static const char *quant_name(int fmt) {
+    if (fmt == 1) return "f32";
+    if (fmt == 2) return "q8_0";
+    if (fmt == 3) return "q4_0";
+    return "bf16";
+}
+
+static void *quantize_matrix(const void *src, int src_is_f32, size_t rows, size_t cols, int target_fmt) {
+    if (cols == 0 || (cols % 32) != 0) return NULL;
+    size_t n_blocks = rows * (cols / 32);
+    if (target_fmt == 2) {
+        uint8_t *dst = (uint8_t *)malloc(n_blocks * 34);
+        if (!dst) return NULL;
+        for (size_t b = 0; b < n_blocks; b++) {
+            size_t base = b * 32;
+            float amax = 0.0f;
+            float vals[32];
+            for (int i = 0; i < 32; i++) {
+                float v = read_w(src, base + (size_t)i, src_is_f32);
+                vals[i] = v;
+                float av = fabsf(v);
+                if (av > amax) amax = av;
+            }
+            float d = amax / 127.0f;
+            uint16_t d16 = f32_to_fp16(d);
+            float d_eff = fp16_to_f32(d16);
+            float inv_d = d_eff != 0.0f ? (1.0f / d_eff) : 0.0f;
+            uint8_t *out = dst + b * 34;
+            memcpy(out, &d16, 2);
+            int8_t *qs = (int8_t *)(out + 2);
+            for (int i = 0; i < 32; i++) {
+                int q = (int)lrintf(vals[i] * inv_d);
+                if (q < -127) q = -127;
+                if (q > 127) q = 127;
+                qs[i] = (int8_t)q;
+            }
+        }
+        return dst;
+    }
+    if (target_fmt == 3) {
+        uint8_t *dst = (uint8_t *)malloc(n_blocks * 18);
+        if (!dst) return NULL;
+        for (size_t b = 0; b < n_blocks; b++) {
+            size_t base = b * 32;
+            float amax = 0.0f;
+            float smax = 0.0f;
+            float vals[32];
+            for (int i = 0; i < 32; i++) {
+                float v = read_w(src, base + (size_t)i, src_is_f32);
+                vals[i] = v;
+                float av = fabsf(v);
+                if (av > amax) { amax = av; smax = v; }
+            }
+            float d = smax / -8.0f;
+            uint16_t d16 = f32_to_fp16(d);
+            float d_eff = fp16_to_f32(d16);
+            float inv_d = d_eff != 0.0f ? (1.0f / d_eff) : 0.0f;
+            uint8_t *out = dst + b * 18;
+            memcpy(out, &d16, 2);
+            uint8_t *qs = out + 2;
+            for (int j = 0; j < 16; j++) {
+                int q0 = (int)floorf(vals[2 * j] * inv_d + 8.5f);
+                int q1 = (int)floorf(vals[2 * j + 1] * inv_d + 8.5f);
+                if (q0 < 0) q0 = 0;
+                if (q0 > 15) q0 = 15;
+                if (q1 < 0) q1 = 0;
+                if (q1 > 15) q1 = 15;
+                qs[j] = (uint8_t)((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+            }
+        }
+        return dst;
+    }
+    return NULL;
+}
+
+static inline float read_w_fmt(const void *ptr, size_t row, size_t col, size_t K, int fmt) {
+    if (fmt == 1) return ((const float *)ptr)[row * K + col];
+    if (fmt == 0) return bf16_to_f32(((const uint16_t *)ptr)[row * K + col]);
+    size_t blk = row * (K / 32) + (col >> 5);
+    size_t in_blk = col & 31;
+    const uint8_t *raw = (const uint8_t *)ptr;
+    if (fmt == 2) {
+        const uint8_t *b = raw + blk * 34;
+        uint16_t d16; memcpy(&d16, b, 2);
+        return fp16_to_f32(d16) * (float)((int8_t)b[2 + in_blk]);
+    }
+    const uint8_t *b = raw + blk * 18;
+    uint16_t d16; memcpy(&d16, b, 2);
+    uint8_t packed = b[2 + (in_blk >> 1)];
+    int q = (in_blk & 1) ? (int)(packed >> 4) : (int)(packed & 0x0f);
+    return fp16_to_f32(d16) * (float)(q - 8);
+}
+
 static void cpu_rmsnorm(const float *x, const void *gain, float *out, int T, int D, float eps, int is_f32) {
     for (int t = 0; t < T; t++) {
         const float *xr = x + (size_t)t * (size_t)D;
@@ -850,14 +1139,13 @@ static void cpu_rmsnorm(const float *x, const void *gain, float *out, int T, int
     }
 }
 
-static void cpu_gemm(const float *X, const void *W, float *Y, int T, int N, int K, int add_res, int is_f32) {
+static void cpu_gemm(const float *X, const void *W, float *Y, int T, int N, int K, int add_res, int fmt) {
     for (int t = 0; t < T; t++) {
         const float *xr = X + (size_t)t * (size_t)K;
         float *yr = Y + (size_t)t * (size_t)N;
         for (int n = 0; n < N; n++) {
             double acc = 0.0;
-            size_t base = (size_t)n * (size_t)K;
-            for (int k = 0; k < K; k++) acc += (double)xr[k] * (double)read_w(W, base + (size_t)k, is_f32);
+            for (int k = 0; k < K; k++) acc += (double)xr[k] * (double)read_w_fmt(W, (size_t)n, (size_t)k, (size_t)K, fmt);
             yr[n] = add_res ? (float)((double)yr[n] + acc) : (float)acc;
         }
     }
@@ -911,9 +1199,9 @@ static int engine_forward_cpu(
     for (int l = 0; l < eng->shape.layers; l++) {
         const NdCpuLayer *ly = &eng->layers[l];
         cpu_rmsnorm(x, ly->attn_norm, norm, T, D, eng->rms_eps, eng->is_f32);
-        cpu_gemm(norm, ly->wq, q, T, QDIM, D, 0, eng->is_f32);
-        cpu_gemm(norm, ly->wk, k, T, KVDIM, D, 0, eng->is_f32);
-        cpu_gemm(norm, ly->wv, v, T, KVDIM, D, 0, eng->is_f32);
+        cpu_gemm(norm, ly->wq, q, T, QDIM, D, 0, eng->linear_fmt);
+        cpu_gemm(norm, ly->wk, k, T, KVDIM, D, 0, eng->linear_fmt);
+        cpu_gemm(norm, ly->wv, v, T, KVDIM, D, 0, eng->linear_fmt);
 
         for (int t = 0; t < T; t++) {
             coax_v_f32 qv = { q + (size_t)t * (size_t)QDIM, QDIM };
@@ -959,17 +1247,17 @@ static int engine_forward_cpu(
                 }
             }
         }
-        cpu_gemm(attn_o, ly->wo, x, T, D, QDIM, 1, eng->is_f32);
+        cpu_gemm(attn_o, ly->wo, x, T, D, QDIM, 1, eng->linear_fmt);
 
         cpu_rmsnorm(x, ly->ffn_norm, norm, T, D, eng->rms_eps, eng->is_f32);
-        cpu_gemm(norm, ly->w1, gate, T, HID, D, 0, eng->is_f32);
-        cpu_gemm(norm, ly->w3, up,   T, HID, D, 0, eng->is_f32);
+        cpu_gemm(norm, ly->w1, gate, T, HID, D, 0, eng->linear_fmt);
+        cpu_gemm(norm, ly->w3, up,   T, HID, D, 0, eng->linear_fmt);
         size_t tot_h = (size_t)T * (size_t)HID;
         for (size_t i = 0; i < tot_h; i++) {
             double g = (double)gate[i];
             gate[i] = (float)((g / (1.0 + exp(-g))) * (double)up[i]);
         }
-        cpu_gemm(gate, ly->w2, x, T, D, HID, 1, eng->is_f32);
+        cpu_gemm(gate, ly->w2, x, T, D, HID, 1, eng->linear_fmt);
     }
 
     cpu_rmsnorm(x, eng->final_norm, norm, T, D, eng->rms_eps, eng->is_f32);
@@ -1018,7 +1306,7 @@ static int engine_forward(
     );
 }
 
-static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_path, int force_cpu, int layout_override) {
+static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_path, int force_cpu, int layout_override, int quant_override) {
     memset(eng, 0, sizeof(*eng));
     snprintf(eng->model_name, sizeof(eng->model_name), "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16");
     snprintf(eng->backend, sizeof(eng->backend), "cpu");
@@ -1050,6 +1338,7 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
     eng->final_norm   = st_find(&eng->st, "model.norm.weight", NULL);
     eng->lm_head      = st_find(&eng->st, "lm_head.weight", NULL);
     eng->is_f32       = is_f32;
+    eng->linear_fmt   = (quant_override >= 2) ? quant_override : (is_f32 ? 1 : 0);
     if (!eng->embed_tokens || !eng->final_norm || !eng->lm_head) {
         fprintf(stderr, "decision-serve: missing core weights (embed_tokens/norm/lm_head)\n");
         return -1;
@@ -1057,6 +1346,15 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
 
     eng->layers = (NdCpuLayer *)calloc((size_t)eng->shape.layers, sizeof(NdCpuLayer));
     if (!eng->layers) return -1;
+    if (eng->linear_fmt >= 2) {
+        if ((eng->shape.width % 32) != 0 || (eng->shape.hidden % 32) != 0 ||
+            ((eng->shape.heads * eng->shape.head_dim) % 32) != 0) {
+            fprintf(stderr, "decision-serve: --quant %s requires dimensions divisible by 32\n", quant_name(eng->linear_fmt));
+            return -1;
+        }
+        eng->owned_quant_bufs = (void **)calloc((size_t)eng->shape.layers * 7, sizeof(void *));
+        if (!eng->owned_quant_bufs) return -1;
+    }
     for (int l = 0; l < eng->shape.layers; l++) {
         char kname[128];
         snprintf(kname, sizeof(kname), "model.layers.%d.input_layernorm.weight", l);
@@ -1082,6 +1380,27 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
             !eng->layers[l].w1 || !eng->layers[l].w2 || !eng->layers[l].w3) {
             fprintf(stderr, "decision-serve: missing tensor(s) in layer %d\n", l);
             return -1;
+        }
+        if (eng->linear_fmt >= 2) {
+            size_t D = (size_t)eng->shape.width;
+            size_t QDIM = (size_t)(eng->shape.heads * eng->shape.head_dim);
+            size_t KVDIM = (size_t)(eng->shape.kv_heads * eng->shape.head_dim);
+            size_t HID = (size_t)eng->shape.hidden;
+            const void *srcs[7] = {
+                eng->layers[l].wq, eng->layers[l].wk, eng->layers[l].wv, eng->layers[l].wo,
+                eng->layers[l].w1, eng->layers[l].w2, eng->layers[l].w3
+            };
+            size_t rdims[7] = { QDIM, KVDIM, KVDIM, D, HID, D, HID };
+            size_t cdims[7] = { D, D, D, QDIM, D, HID, D };
+            void *qptrs[7];
+            for (int k = 0; k < 7; k++) {
+                qptrs[k] = quantize_matrix(srcs[k], eng->is_f32, rdims[k], cdims[k], eng->linear_fmt);
+                if (!qptrs[k]) { fprintf(stderr, "decision-serve: quantize failed layer %d matrix %d\n", l, k); return -1; }
+                eng->owned_quant_bufs[eng->n_owned_quant_bufs++] = qptrs[k];
+            }
+            eng->layers[l].wq = qptrs[0]; eng->layers[l].wk = qptrs[1];
+            eng->layers[l].wv = qptrs[2]; eng->layers[l].wo = qptrs[3];
+            eng->layers[l].w1 = qptrs[4]; eng->layers[l].w2 = qptrs[5]; eng->layers[l].w3 = qptrs[6];
         }
     }
 
@@ -1109,7 +1428,8 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
             NdMetalModelDesc md = {
                 (int)eng->shape.width, (int)eng->shape.layers, (int)eng->shape.heads,
                 (int)eng->shape.kv_heads, (int)eng->shape.head_dim, (int)eng->shape.hidden,
-                (int)eng->shape.vocab, eng->is_f32, eng->rms_eps, eng->orig_max_pos, eng->llama4_beta
+                (int)eng->shape.vocab, eng->is_f32, eng->linear_fmt,
+                eng->rms_eps, eng->orig_max_pos, eng->llama4_beta
             };
             NdMetalLayerPtrs *lp = (NdMetalLayerPtrs *)calloc((size_t)eng->shape.layers, sizeof(NdMetalLayerPtrs));
             for (int l = 0; l < eng->shape.layers; l++) {
@@ -1123,6 +1443,11 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
                 eng->metal = me;
                 snprintf(eng->backend, sizeof(eng->backend), "metal");
                 snprintf(eng->device_name, sizeof(eng->device_name), "%s", nd_metal_device_name(me));
+                /* Metal buffers now own the quantized layer weights; release duplicate host copies. */
+                for (int q = 0; q < eng->n_owned_quant_bufs; q++) free(eng->owned_quant_bufs[q]);
+                free(eng->owned_quant_bufs);
+                eng->owned_quant_bufs = NULL;
+                eng->n_owned_quant_bufs = 0;
             } else {
                 fprintf(stderr, "decision-serve: Metal weight upload failed (%s); falling back to CPU\n", merr);
                 nd_metal_close(me);
@@ -1142,6 +1467,8 @@ static void engine_close(NdEngine *eng) {
 #if defined(PSIONIC_DECISION_METAL)
     if (eng->metal) { nd_metal_close(eng->metal); eng->metal = NULL; }
 #endif
+    for (int q = 0; q < eng->n_owned_quant_bufs; q++) free(eng->owned_quant_bufs[q]);
+    free(eng->owned_quant_bufs);
     free(eng->layers);
     tok_free(&eng->tok);
     st_close(&eng->st);
@@ -1633,7 +1960,7 @@ static void handle_client(NdEngine *eng, int fd) {
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         StrBuf b = {0};
-        sb_addf(&b, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"model\":", eng->backend);
+        sb_addf(&b, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"quant\":\"%s\",\"model\":", eng->backend, quant_name(eng->linear_fmt));
         sb_add_json_str(&b, eng->model_name, strlen(eng->model_name));
         sb_addc(&b, '}');
         send_http(fd, 200, "OK", b.data, b.len);
@@ -1642,7 +1969,7 @@ static void handle_client(NdEngine *eng, int fd) {
         StrBuf b = {0};
         sb_adds(&b, "{\"ok\":true,\"model_id\":");
         sb_add_json_str(&b, eng->model_name, strlen(eng->model_name));
-        sb_addf(&b, ",\"backend\":\"%s\",\"device\":", eng->backend);
+        sb_addf(&b, ",\"backend\":\"%s\",\"quant\":\"%s\",\"device\":", eng->backend, quant_name(eng->linear_fmt));
         sb_add_json_str(&b, eng->device_name, strlen(eng->device_name));
         sb_addf(&b, ",\"default_layout\":\"%s\",\"hidden_size\":%lld,\"layers\":%lld,\"vocab_size\":%lld,\"decision\":true}",
                 layout_name(eng->default_layout), (long long)eng->shape.width,
@@ -1698,6 +2025,7 @@ int main(int argc, char **argv) {
     int port = 8094;
     int force_cpu = 0;
     int layout_override = -1;
+    int quant_override = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -1705,6 +2033,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--cpu") == 0) force_cpu = 1;
+        else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
+            const char *qn = argv[++i];
+            if (strcmp(qn, "bf16") == 0 || strcmp(qn, "auto") == 0) quant_override = -1;
+            else if (strcmp(qn, "q8_0") == 0) quant_override = 2;
+            else if (strcmp(qn, "q4_0") == 0) quant_override = 3;
+            else { fprintf(stderr, "invalid --quant: %s (expected bf16|q8_0|q4_0)\n", qn); return 2; }
+        }
         else if (strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
             const char *ln = argv[++i];
             int64_t l = nd_parse_layout((coax_string){ ln, (int64_t)strlen(ln) });
@@ -1713,7 +2048,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!model_dir) {
-        fprintf(stderr, "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
+        fprintf(stderr, "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--quant bf16|q8_0|q4_0] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
         return 2;
     }
 
@@ -1722,7 +2057,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     NdEngine eng;
-    if (engine_open(&eng, model_dir, shader_path, force_cpu, layout_override) != 0) return 1;
+    if (engine_open(&eng, model_dir, shader_path, force_cpu, layout_override, quant_override) != 0) return 1;
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); engine_close(&eng); return 1; }
@@ -1745,8 +2080,8 @@ int main(int argc, char **argv) {
         close(sfd); engine_close(&eng); return 1;
     }
 
-    fprintf(stderr, "psionic-decision-serve listening on http://%s:%d (%s / %s, layout=%s, layers=%lld, d=%lld)\n",
-            host, port, eng.backend, eng.device_name, layout_name(eng.default_layout),
+    fprintf(stderr, "psionic-decision-serve listening on http://%s:%d (%s / %s, quant=%s, layout=%s, layers=%lld, d=%lld)\n",
+            host, port, eng.backend, eng.device_name, quant_name(eng.linear_fmt), layout_name(eng.default_layout),
             (long long)eng.shape.layers, (long long)eng.shape.width);
     fflush(stderr);
 

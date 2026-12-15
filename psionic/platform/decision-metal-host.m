@@ -7,13 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { uint32_t T, N, K, add_residual, is_f32; } NdGemmParams;
-typedef struct { uint32_t T, D; float eps; uint32_t is_f32; } NdNormParams;
+typedef struct { uint32_t T, N, K, add_residual, fmt; } NdGemmParams;
+typedef struct { uint32_t T, D; float eps; uint32_t fmt; } NdNormParams;
 typedef struct { uint32_t T, heads, head_dim, apply_q_scale, orig_max_pos; float llama4_beta; } NdRopeParams;
 typedef struct { uint32_t T, heads, kv_heads, head_dim, layout; float scale; } NdAttnParams;
 typedef struct { uint32_t total; } NdSwigluParams;
-typedef struct { uint32_t T, D, vocab, is_f32; } NdEmbedParams;
-typedef struct { uint32_t total_cands, D, vocab, is_f32; } NdReadoutParams;
+typedef struct { uint32_t T, D, vocab, fmt; } NdEmbedParams;
+typedef struct { uint32_t total_cands, D, vocab, fmt; } NdReadoutParams;
 
 typedef struct {
     id<MTLBuffer> attn_norm, wq, wk, wv, wo, ffn_norm, w1, w2, w3;
@@ -26,6 +26,7 @@ struct NdMetalEngine {
     id<MTLComputePipelineState> p_embed;
     id<MTLComputePipelineState> p_rmsnorm;
     id<MTLComputePipelineState> p_gemm;
+    id<MTLComputePipelineState> p_gemm_tiled;
     id<MTLComputePipelineState> p_rope;
     id<MTLComputePipelineState> p_attn;
     id<MTLComputePipelineState> p_swiglu;
@@ -95,14 +96,15 @@ NdMetalEngine *nd_metal_open(const char *shader_path, char *err, size_t errcap) 
         eng->lib = lib;
         snprintf(eng->dev_name, sizeof(eng->dev_name), "%s", [[dev name] UTF8String]);
 
-        eng->p_embed   = make_pipe(dev, lib, @"nd_embed", err, errcap);
-        eng->p_rmsnorm = make_pipe(dev, lib, @"nd_rmsnorm", err, errcap);
-        eng->p_gemm    = make_pipe(dev, lib, @"nd_gemm", err, errcap);
-        eng->p_rope    = make_pipe(dev, lib, @"nd_rope_half", err, errcap);
-        eng->p_attn    = make_pipe(dev, lib, @"nd_attn_decision", err, errcap);
-        eng->p_swiglu  = make_pipe(dev, lib, @"nd_swiglu", err, errcap);
-        eng->p_readout = make_pipe(dev, lib, @"nd_readout_cand", err, errcap);
-        if (!eng->p_embed || !eng->p_rmsnorm || !eng->p_gemm || !eng->p_rope ||
+        eng->p_embed      = make_pipe(dev, lib, @"nd_embed", err, errcap);
+        eng->p_rmsnorm    = make_pipe(dev, lib, @"nd_rmsnorm", err, errcap);
+        eng->p_gemm       = make_pipe(dev, lib, @"nd_gemm", err, errcap);
+        eng->p_gemm_tiled = make_pipe(dev, lib, @"nd_gemm_tiled", err, errcap);
+        eng->p_rope       = make_pipe(dev, lib, @"nd_rope_half", err, errcap);
+        eng->p_attn       = make_pipe(dev, lib, @"nd_attn_decision", err, errcap);
+        eng->p_swiglu     = make_pipe(dev, lib, @"nd_swiglu", err, errcap);
+        eng->p_readout    = make_pipe(dev, lib, @"nd_readout_cand", err, errcap);
+        if (!eng->p_embed || !eng->p_rmsnorm || !eng->p_gemm || !eng->p_gemm_tiled || !eng->p_rope ||
             !eng->p_attn || !eng->p_swiglu || !eng->p_readout) {
             nd_metal_close(eng);
             return NULL;
@@ -133,7 +135,7 @@ void nd_metal_close(NdMetalEngine *eng) {
         eng->b_x = nil; eng->b_norm = nil; eng->b_q = nil; eng->b_k = nil;
         eng->b_v = nil; eng->b_attn_o = nil; eng->b_gate = nil; eng->b_up = nil;
         eng->b_rrows = nil; eng->b_cids = nil; eng->b_logits = nil;
-        eng->p_embed = nil; eng->p_rmsnorm = nil; eng->p_gemm = nil; eng->p_rope = nil;
+        eng->p_embed = nil; eng->p_rmsnorm = nil; eng->p_gemm = nil; eng->p_gemm_tiled = nil; eng->p_rope = nil;
         eng->p_attn = nil; eng->p_swiglu = nil; eng->p_readout = nil;
         eng->lib = nil; eng->queue = nil; eng->device = nil;
         free(eng);
@@ -147,6 +149,13 @@ const char *nd_metal_device_name(const NdMetalEngine *eng) {
 static id<MTLBuffer> upload_buf(id<MTLDevice> dev, const void *src, size_t bytes) {
     if (bytes == 0) bytes = 4;
     return [dev newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
+}
+
+static size_t linear_matrix_bytes(size_t rows, size_t cols, int fmt) {
+    if (fmt == 1) return rows * cols * 4;
+    if (fmt == 2) return rows * (cols / 32) * 34; /* Q8_0 */
+    if (fmt == 3) return rows * (cols / 32) * 18; /* Q4_0 */
+    return rows * cols * 2; /* BF16 */
 }
 
 int nd_metal_load_weights(
@@ -164,6 +173,7 @@ int nd_metal_load_weights(
     @autoreleasepool {
         eng->desc = *desc;
         size_t eb = desc->is_f32 ? 4 : 2;
+        int lfmt = desc->linear_fmt;
         size_t d = (size_t)desc->width;
         size_t qdim = (size_t)desc->heads * (size_t)desc->head_dim;
         size_t kvdim = (size_t)desc->kv_heads * (size_t)desc->head_dim;
@@ -182,14 +192,14 @@ int nd_metal_load_weights(
         if (!eng->layers) { set_err(err, errcap, "oom"); return -1; }
         for (int l = 0; l < desc->layers; l++) {
             eng->layers[l].attn_norm = upload_buf(eng->device, layers[l].attn_norm, d * eb);
-            eng->layers[l].wq        = upload_buf(eng->device, layers[l].wq, qdim * d * eb);
-            eng->layers[l].wk        = upload_buf(eng->device, layers[l].wk, kvdim * d * eb);
-            eng->layers[l].wv        = upload_buf(eng->device, layers[l].wv, kvdim * d * eb);
-            eng->layers[l].wo        = upload_buf(eng->device, layers[l].wo, d * qdim * eb);
+            eng->layers[l].wq        = upload_buf(eng->device, layers[l].wq, linear_matrix_bytes(qdim, d, lfmt));
+            eng->layers[l].wk        = upload_buf(eng->device, layers[l].wk, linear_matrix_bytes(kvdim, d, lfmt));
+            eng->layers[l].wv        = upload_buf(eng->device, layers[l].wv, linear_matrix_bytes(kvdim, d, lfmt));
+            eng->layers[l].wo        = upload_buf(eng->device, layers[l].wo, linear_matrix_bytes(d, qdim, lfmt));
             eng->layers[l].ffn_norm  = upload_buf(eng->device, layers[l].ffn_norm, d * eb);
-            eng->layers[l].w1        = upload_buf(eng->device, layers[l].w1, h * d * eb);
-            eng->layers[l].w2        = upload_buf(eng->device, layers[l].w2, d * h * eb);
-            eng->layers[l].w3        = upload_buf(eng->device, layers[l].w3, h * d * eb);
+            eng->layers[l].w1        = upload_buf(eng->device, layers[l].w1, linear_matrix_bytes(h, d, lfmt));
+            eng->layers[l].w2        = upload_buf(eng->device, layers[l].w2, linear_matrix_bytes(d, h, lfmt));
+            eng->layers[l].w3        = upload_buf(eng->device, layers[l].w3, linear_matrix_bytes(h, d, lfmt));
             if (!eng->layers[l].attn_norm || !eng->layers[l].wq || !eng->layers[l].wk ||
                 !eng->layers[l].wv || !eng->layers[l].wo || !eng->layers[l].ffn_norm ||
                 !eng->layers[l].w1 || !eng->layers[l].w2 || !eng->layers[l].w3) {
@@ -243,19 +253,24 @@ static int ensure_scratch(NdMetalEngine *eng, int n_tokens, int total_cands, cha
 }
 
 static void enc_gemm(
-    id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState> pipe_gemv,
+    id<MTLComputePipelineState> pipe_tiled,
     id<MTLBuffer> X, id<MTLBuffer> W, id<MTLBuffer> Y,
-    uint32_t T, uint32_t N, uint32_t K, uint32_t add_res, uint32_t is_f32
+    uint32_t T, uint32_t N, uint32_t K, uint32_t add_res, uint32_t fmt
 ) {
-    NdGemmParams p = { T, N, K, add_res, is_f32 };
-    [enc setComputePipelineState:pipe];
+    NdGemmParams p = { T, N, K, add_res, fmt };
+    int use_tiled = (T >= 8 && N >= 32 && K >= 32);
+    [enc setComputePipelineState:(use_tiled ? pipe_tiled : pipe_gemv)];
     [enc setBuffer:X offset:0 atIndex:0];
     [enc setBuffer:W offset:0 atIndex:1];
     [enc setBuffer:W offset:0 atIndex:2];
     [enc setBuffer:Y offset:0 atIndex:3];
     [enc setBytes:&p length:sizeof(p) atIndex:4];
     MTLSize tg = MTLSizeMake(128, 1, 1); /* 4 simdgroups */
-    MTLSize grid = MTLSizeMake((N + 3) / 4, T, 1);
+    MTLSize grid = use_tiled
+        ? MTLSizeMake((N + 31) / 32, (T + 31) / 32, 1)
+        : MTLSizeMake((N + 3) / 4, T, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
@@ -295,6 +310,7 @@ int nd_metal_forward(
         uint32_t HID = (uint32_t)eng->desc.hidden;
         uint32_t VOC = (uint32_t)eng->desc.vocab;
         uint32_t ISF32 = (uint32_t)eng->desc.is_f32;
+        uint32_t LFMT = (uint32_t)eng->desc.linear_fmt;
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -329,9 +345,9 @@ int nd_metal_forward(
             }
 
             /* Q, K, V projections */
-            enc_gemm(enc, eng->p_gemm, eng->b_norm, ly->wq, eng->b_q, T, QDIM, D, 0, ISF32);
-            enc_gemm(enc, eng->p_gemm, eng->b_norm, ly->wk, eng->b_k, T, KVDIM, D, 0, ISF32);
-            enc_gemm(enc, eng->p_gemm, eng->b_norm, ly->wv, eng->b_v, T, KVDIM, D, 0, ISF32);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_norm, ly->wq, eng->b_q, T, QDIM, D, 0, LFMT);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_norm, ly->wk, eng->b_k, T, KVDIM, D, 0, LFMT);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_norm, ly->wv, eng->b_v, T, KVDIM, D, 0, LFMT);
 
             /* Split-half YaRN RoPE (+ Llama 4 query scaling on Q) */
             {
@@ -365,7 +381,7 @@ int nd_metal_forward(
             }
 
             /* O projection + residual */
-            enc_gemm(enc, eng->p_gemm, eng->b_attn_o, ly->wo, eng->b_x, T, D, QDIM, 1, ISF32);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_attn_o, ly->wo, eng->b_x, T, D, QDIM, 1, LFMT);
 
             /* Post-attention RMSNorm */
             {
@@ -380,8 +396,8 @@ int nd_metal_forward(
             }
 
             /* SwiGLU MLP: gate, up, silu(gate)*up, down + residual */
-            enc_gemm(enc, eng->p_gemm, eng->b_norm, ly->w1, eng->b_gate, T, HID, D, 0, ISF32);
-            enc_gemm(enc, eng->p_gemm, eng->b_norm, ly->w3, eng->b_up,   T, HID, D, 0, ISF32);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_norm, ly->w1, eng->b_gate, T, HID, D, 0, LFMT);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_norm, ly->w3, eng->b_up,   T, HID, D, 0, LFMT);
             {
                 NdSwigluParams sp = { T * HID };
                 [enc setComputePipelineState:eng->p_swiglu];
@@ -391,7 +407,7 @@ int nd_metal_forward(
                 uint32_t tot = T * HID;
                 [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(tot < 256 ? tot : 256, 1, 1)];
             }
-            enc_gemm(enc, eng->p_gemm, eng->b_gate, ly->w2, eng->b_x, T, D, HID, 1, ISF32);
+            enc_gemm(enc, eng->p_gemm, eng->p_gemm_tiled, eng->b_gate, ly->w2, eng->b_x, T, D, HID, 1, LFMT);
         }
 
         /* 3. Final RMSNorm */

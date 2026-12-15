@@ -16,6 +16,7 @@ typedef struct {
     int hidden;
     int vocab;
     int is_f32;
+    int linear_fmt; /* 0 = BF16, 1 = F32, 2 = Q8_0, 3 = Q4_0 */
     float rms_eps;
     int orig_max_pos;
     float llama4_beta;

@@ -28,9 +28,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
 
   echo "[4/4] Linking $out/psionic-decision-serve..."
+  rm -f "$out/psionic-decision-serve"
   "$cc_bin" -O3 -g \
     "$out/obj/decision-serve.o" "$out/obj/decision-metal-host.o" "$out/obj/nemotron-decision.o" \
     -framework Metal -framework Foundation -lm -o "$out/psionic-decision-serve"
+  codesign --force --sign - "$out/psionic-decision-serve" 2>/dev/null || true
 else
   echo "[2/4] Compiling decision-serve.c (Linux CPU/CUDA)..."
   "$cc_bin" "${common[@]}" -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
