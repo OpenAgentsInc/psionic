@@ -3174,6 +3174,48 @@ static const char *q4_cd_mode_label(int mode) {
     return "off";
 }
 
+static void q4_cd_seed_ns_map(coax_t_Q4CoaxState *cx, const char *p, const char *end, int kind) {
+    /* Parses JSON object { "NsName": ["mem1", "mem2", ...], ... } into cx->syms */
+    if (!cx || !p || p >= end) return;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (p >= end || *p != '{') return;
+    p++;
+    coax_v_t_Q4CoaxState cxv = { cx, 1 };
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+        if (p >= end || *p == '}') break;
+        if (*p != '"') break;
+        p++;
+        const char *k0 = p;
+        while (p < end && *p != '"' && *p != '\\') p++;
+        const char *k1 = p;
+        if (p >= end || *p != '"') break;
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end || *p != ':') break;
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end || *p != '[') break;
+        p++;
+        coax_string ns_name = { k0, (int64_t)(k1 - k0) };
+        int64_t ns_idx = q4_coax_seed_ns(cxv, ns_name, kind);
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+            if (p >= end || *p == ']') { if (p < end) p++; break; }
+            if (*p != '"') { while (p < end && *p != ']') p++; if (p < end) p++; break; }
+            p++;
+            const char *m0 = p;
+            while (p < end && *p != '"' && *p != '\\') p++;
+            const char *m1 = p;
+            if (p < end && *p == '"') p++;
+            if (ns_idx >= 0 && m1 > m0) {
+                coax_string mem = { m0, (int64_t)(m1 - m0) };
+                (void)q4_coax_seed_member(cxv, ns_idx, mem);
+            }
+        }
+    }
+}
+
 static int q4_cd_parse_request(const char *body, const char *end,
                                Q4ConstrainedCtx *cd, const ServerState *sv,
                                char *err, size_t err_cap) {
@@ -3240,6 +3282,15 @@ static int q4_cd_parse_request(const char *body, const char *end,
         free(gr_s);
         coax_v_t_Q4CoaxState cxv = { &cd->cx_st, 1 };
         q4_coax_reset(cxv, raw ? true : false);
+        /* Optional request-scoped external coax_symbols (from `coax query`, wiped on q4_cd_free for --zdr) */
+        const char *cs0 = NULL, *cs1 = NULL;
+        if (js_obj_get(body, end, "coax_symbols", &cs0, &cs1) ||
+            js_obj_get(rf0, rf1, "coax_symbols", &cs0, &cs1)) {
+            const char *sub0 = NULL, *sub1 = NULL;
+            if (js_obj_get(cs0, cs1, "structs", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 1);
+            if (js_obj_get(cs0, cs1, "enums",   &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 2);
+            if (js_obj_get(cs0, cs1, "modules", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 3);
+        }
         cd->mode = raw ? Q4_CD_COAX_RAW : Q4_CD_COAX_FENCED;
         return 0;
     }
@@ -3253,6 +3304,7 @@ static void q4_cd_free(Q4ConstrainedCtx *cd) {
     if (!cd) return;
     free(cd->js_sc);
     cd->js_sc = NULL;
+    psionic_secure_zero(&cd->cx_st, sizeof(cd->cx_st));
     cd->mode = Q4_CD_OFF;
 }
 

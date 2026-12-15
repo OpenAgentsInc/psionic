@@ -68,4 +68,35 @@
    - `E0941` (`#pure` vs `#effects(traps)` on arithmetic/overflow — hit on `parse_union`, `authority_fee_policy`, `vec2_struct`)
    - `E0357` (`[0] int.[]` zero-length array — hit on `sum_slice`, `binary_search`)
    - `E0351` (`xs.len` instead of `xs.count` — hit on `binary_search`)
-   - Next iteration (Tier 3): wire `coax query` symbol/member tables and Coax `#effects` / `[N >= 1]` constraints directly into `constrained-decode.coax` to push Turn-1 pass rates up without multi-turn compile retries.
+
+---
+
+## 4. Tier-3 Upgrade & Live Verification (`B2` + Experiment C `coax_symbols`)
+
+Added Tier-3 semantic/symbol constraints directly into `psionic/lib/qwen4/constrained-decode.coax` (`~3 KB` zero-alloc in-stream symbol table + external `coax_symbols` JSON seeding in `qwen4-serve.c` wiped via `psionic_secure_zero` for `--zdr`):
+- **Prefix-sound depth-aware `#directive` filter:** forbids starting `#test`/`#forall`/`#authority`/`#load`/`#module` inside `{ ... }` (`depth > 0`) at the first impossible byte (eliminating mid-directive dead-ends).
+- **Closed 9-entry `#effects(...)` capability vocabulary** (`reads`, `writes`, `traps`, `io`, `foreign`, `clock`, `suspends`, `allocates`, `all`) + jump-forward.
+- **Zero-length array type ban:** blocks `[0]` in type/literal position (eliminating `E0357` while keeping `arr[0]` indexing legal).
+- **In-stream + external symbol table (`Q4CoaxSymTab`):** harvests `struct` fields, `enum` members, and `[]`/`[N]`/`string` variables on the fly (plus optional request-scoped `"coax_symbols"` from `coax query`), constraining `xs.` strictly to `.count` (eliminating `E0351` `.len`/`.length` and jump-forwarding `count`), `Enum.` to valid variants, `v.` to valid struct fields, and `alias.` to valid module exports.
+
+### Experiment B2 — Tier-3 Coax Code Mode vs B0 Unconstrained (`8` Tasks, Exact Same Config)
+
+| Task | B0 Unconstrained (Final / Turns / Tokens / Decode ms / Key Errors) | B2 Tier-3 Coax (Final / Turns / Tokens / Decode ms / Interventions / Errors) |
+| --- | --- | --- |
+| `clamp_i64` | `True` / `3` / `1,126` / `6,683 ms` (`E0201`) | **`True` / `2` / `904` / `6,731 ms`** (`fb=1`, `E0205`) |
+| `sum_slice` | `True` / `2` / `1,013` / `9,457 ms` (`E0357`) | **`True` / `2` / `704` (`-31%`) / `6,892 ms` (`1.37×`)** (`fb=2, tr=1` — **`0` `E0357`!**) |
+| `status_enum_switch` | `True` / `1` / `286` / `1,783 ms` (`-`) | **`True` (T1) / `1` / `286` / `1,822 ms` (`156.9 tok/s`)** (`jf=1`, `-`) |
+| `vec2_struct` | `False` / `3` / `2,813` / `21,327 ms` (`E0205, E0941`) | **`True` (FLIPPED!) / `2` / `1,376` (`-51%`) / `10,089 ms` (`2.11×`)** (`fb=2, tr=2` — **`0` `E0205`!**) |
+| `binary_search` | `True` / `3` / `2,858` / `20,792 ms` (`E0351, E0357`) | **`True` / `2` / `1,830` (`-36%`) / `12,815 ms` (`1.62×`)** (`fb=5, tr=3` — **`0` `E0351`, `0` `E0357`!**) |
+| `ring_push_pop` | `False` / `3` / `4,409` / `28,785 ms` (`E0108..E0406`) | `False` / `3` / `4,378` / `29,819 ms` (`fb=5`) |
+| `parse_union` | `False` / `3` / `1,820` / `13,682 ms` (`E0205, E0941`) | **`True` (FLIPPED!) / `2` / `1,210` (`-34%`) / `10,796 ms` (`1.27×`)** (`fb=1, tr=1` — **`0` `E0205`!**) |
+| `authority_fee_policy` | `False` / `3` / `2,992` / `23,785 ms` (`E0201..E0941`) | `False` / `3` / `3,733` / `37,321 ms` (`fb=4, tr=1`) |
+| **Aggregate (8 tasks)** | **`4/8` (`50%`)** · `21` turns · `17,317` tok · `126.29 s` (`138.34 s` wall) | **`6/8` (`75%`, `+25 pp`)** · **`17` turns (`-19%`)** · **`14,421` tok (`-16.7%`)** · **`116.29 s` (`127.27 s` wall, `-8.0%`)** · `6.83 ms` mask (`0.47 µs/tok`) · `20` interventions, `8` lossless `DFlash2` truncs |
+
+### Experiment C — External `coax_symbols` Module Seeding (`#load "fee_mod.coax" as fm;` + Real `coax test`)
+
+| Arm | Turn-1 `coax test` Pass | Tokens | Decode Time (`tok/s`) | Jump-Forward Tokens | Mask CPU (`µs/tok`) | Compiler Errors |
+| --- | :---: | ---: | ---: | ---: | ---: | --- |
+| **C0** Unconstrained | `False` | `551` | `7,154.4 ms` (`77.0 tok/s`) | `0` | `0 µs` (`0.00`) | `E0201` |
+| **C1** Tier-3 + `coax_symbols` | **`True` (FIRST-SHOT PASS!)** | `552` | **`6,944.0 ms` (`79.5 tok/s`, faster!)** | **`9`** | **`17 µs` (`0.03`)** | **`[]` (0 errors)** |
+
