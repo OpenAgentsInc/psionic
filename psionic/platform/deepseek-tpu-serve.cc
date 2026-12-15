@@ -791,7 +791,7 @@ struct Ds41CliCfg {
     int ep_ways = 1;      /* > 1 => EP / hybrid TPxEP mode (e.g. 64 => 6 experts/chip) */
     bool enable_dspark = true;
     bool dspark_explicit = false;
-    double dspark_conf_threshold = 0.05;
+    double dspark_conf_threshold = 0.0; /* static V=6 TPU target_verify evaluates all 6 positions at constant cost */
     bool legacy_fp4_unpack = false;
     bool donate_kv = true;
     bool use_cache = true;
@@ -843,6 +843,8 @@ struct Ds41TpuEngine {
     PtExecutable exec_decode = nullptr;
     PtExecutable exec_slotted_decode = nullptr;
     PtExecutable exec_prefill = nullptr;
+    PtExecutable exec_prefill_8 = nullptr;
+    PtExecutable exec_prefill_2 = nullptr;
     PtExecutable exec_dspark = nullptr;
     PtExecutable exec_dspark_seed = nullptr;
     PtExecutable exec_verify = nullptr;
@@ -907,6 +909,8 @@ struct Ds41TpuEngine {
     std::vector<int32_t> slot_toks[PS_BATCH_MAX_SLOTS];
     std::vector<uint16_t> slot_last_taps[PS_BATCH_MAX_SLOTS];
     int dspark_kv_owner_slot = -1;
+    double ewma_one_dec_ms = 34.0;
+    uint64_t spec_none_streak = 0;
     int bcast_listen_fd = -1;
     int bcast_peer_fds[64];
     int bcast_worker_fd = -1;
@@ -1003,6 +1007,8 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     if (eng.exec_verify)      { (void)pt_executable_destroy(eng.exec_verify);      eng.exec_verify = nullptr; }
     if (eng.exec_dspark_seed) { (void)pt_executable_destroy(eng.exec_dspark_seed); eng.exec_dspark_seed = nullptr; }
     if (eng.exec_dspark)      { (void)pt_executable_destroy(eng.exec_dspark);      eng.exec_dspark = nullptr; }
+    if (eng.exec_prefill_2)      { (void)pt_executable_destroy(eng.exec_prefill_2);      eng.exec_prefill_2 = nullptr; }
+    if (eng.exec_prefill_8)      { (void)pt_executable_destroy(eng.exec_prefill_8);      eng.exec_prefill_8 = nullptr; }
     if (eng.exec_prefill)        { (void)pt_executable_destroy(eng.exec_prefill);        eng.exec_prefill = nullptr; }
     if (eng.exec_slotted_decode) { (void)pt_executable_destroy(eng.exec_slotted_decode); eng.exec_slotted_decode = nullptr; }
     if (eng.exec_decode)         { (void)pt_executable_destroy(eng.exec_decode);         eng.exec_decode = nullptr; }
@@ -1368,6 +1374,44 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d)\n",
                     ptag, sec, hit ? 1 : 0);
             fflush(stderr);
+        }
+
+        const int sub_chunks[2] = { 8, 2 };
+        PtExecutable *sub_execs[2] = { &eng.exec_prefill_8, &eng.exec_prefill_2 };
+        for (int sci = 0; sci < 2; sci++) {
+            int sc_len = sub_chunks[sci];
+            if (sc_len >= eng.cfg.prefill_chunk || sc_len > eng.gcfg.sliding_window) continue;
+            er = dep_mode
+                ? tpu_ds41_emit_slotted_prefill_pinned(
+                      out_v, eng.gcfg, sc_len, kv_b_main,
+                      lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
+                      lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
+                      lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S))
+                : tpu_ds41_emit_prefill_chunk_pinned(
+                      out_v, eng.gcfg, sc_len,
+                      lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
+                      lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
+                      lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            char sctag[96];
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v3",
+                     sc_len, (long long)kv_b_main,
+                     eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+                     eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        sctag, (int)total_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        sub_execs[sci], &sec, &hit, topo_ptr, topo_n);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] compile prefill_chunk(%d) failed: %s\n", sc_len, pt_log());
+                return st;
+            }
+            total_compile_s += sec;
+            if (eng.cfg.node_id == 0) {
+                fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d)\n",
+                        sctag, sec, hit ? 1 : 0);
+                fflush(stderr);
+            }
         }
     }
 
@@ -2619,7 +2663,7 @@ static PtStatus run_real_dspark_seed(
     memset(&out_s, 0, sizeof(out_s));
     PtReplicatedBuffer *outs[1] = { eng.gcfg.donate_kv ? &out_s : &eng.weights.dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV] };
     const PtDonationPair don = { 2, 0 };
-    st = pt_execute_replicated(
+    st = pt_execute_replicated_async(
         eng.exec_dspark_seed, eng.n_local, 10, args, 1, outs,
         eng.gcfg.donate_kv ? &don : nullptr, eng.gcfg.donate_kv ? 1 : 0,
         nullptr, 0, (int)(++eng.step_counter), nullptr
@@ -2882,7 +2926,7 @@ static PtStatus run_dep_backbone_call(
 static PtStatus run_slotted_backbone_call(
     Ds41TpuEngine &eng, PtExecutable exec, int seq_b, int32_t slot, int32_t pos,
     const int32_t *tok_ids, const uint16_t *engram_b_2_24_256,
-    int32_t *out_greedy, uint16_t *out_taps_bf16 = nullptr
+    int32_t *out_greedy, uint16_t *out_taps_bf16 = nullptr, bool sync_exec = true
 ) {
     const int64_t d_tok[1] = { (int64_t)seq_b };
     const int64_t d_sp[1]  = { 2 };
@@ -2920,11 +2964,19 @@ static PtStatus run_slotted_backbone_call(
     }
 
     const PtDonationPair dons[4] = { {3, 4}, {4, 5}, {5, 6}, {6, 7} };
-    st = pt_execute_replicated(
-        exec, eng.n_local, PT_DS41_DECODE_NUM_ARGS, args, 8, outs,
-        eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 4 : 0,
-        nullptr, 0, (int)(++eng.step_counter), nullptr
-    );
+    if (sync_exec && !out_greedy && !out_taps_bf16) {
+        st = pt_execute_replicated(
+            exec, eng.n_local, PT_DS41_DECODE_NUM_ARGS, args, 8, outs,
+            eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 4 : 0,
+            nullptr, 0, (int)(++eng.step_counter), nullptr
+        );
+    } else {
+        st = pt_execute_replicated_async(
+            exec, eng.n_local, PT_DS41_DECODE_NUM_ARGS, args, 8, outs,
+            eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 4 : 0,
+            nullptr, 0, (int)(++eng.step_counter), nullptr
+        );
+    }
     if (st == PT_OK && out_greedy) {
         st = pt_download_buffer(outs_s[0].dev[0], out_greedy, (size_t)seq_b * sizeof(int32_t));
     }
@@ -3471,76 +3523,60 @@ static PtStatus ds41_exec_slotted_prefill_span(
     std::vector<uint16_t> tail_taps(want_dspark_tail ? (6u * tap_u16) : 0u, 0);
     int tail_filled = 0;
 
-    std::vector<int32_t> tmp_g((size_t)std::max(1, pchunk));
-    std::vector<uint16_t> tmp_taps((size_t)std::max(1, pchunk) * tap_u16, 0);
-    std::vector<uint16_t> one_tap(eng.dspark_active ? tap_u16 : 0u, 0);
+    const int max_c = std::max(1, std::max(pchunk, 8));
+    std::vector<int32_t> tmp_g((size_t)max_c);
+    std::vector<uint16_t> tmp_taps((size_t)max_c * tap_u16, 0);
 
     int cur_p = start_p;
-    double last_one_ms = 0.0;
     while (pst == PT_OK && cur_p < end_p) {
         int rem = end_p - cur_p;
         int off = cur_p - start_p;
-        if (pchunk >= 2 && rem >= pchunk && (cur_p % 2) == 0) {
-            bool is_final = (cur_p + pchunk == end_p);
-            bool grab_g = emit_last && is_final && (out_gtok != nullptr);
-            bool grab_t = (emit_last && eng.dspark_active && is_final) ||
-                          (want_dspark_tail && (cur_p + pchunk > tail_start_p));
-            pst = run_slotted_backbone_call(
-                eng, eng.exec_prefill, pchunk, sl, cur_p,
-                &span_toks[(size_t)(hist_n + off)],
-                &pf_eng[(size_t)off * pair_u16],
-                grab_g ? tmp_g.data() : nullptr,
-                grab_t ? tmp_taps.data() : nullptr);
-            if (pst == PT_OK) {
-                if (want_dspark_tail && grab_t) {
-                    for (int ci = 0; ci < pchunk; ci++) {
-                        int p_ci = cur_p + ci;
-                        if (p_ci >= tail_start_p && p_ci < end_p) {
-                            int slot_i = p_ci - tail_start_p;
-                            if (slot_i >= 0 && slot_i < 6) {
-                                memcpy(&tail_taps[(size_t)slot_i * tap_u16], &tmp_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
-                                if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
-                            }
+        PtExecutable step_exec = eng.exec_slotted_decode;
+        int step_c = 1;
+        if ((cur_p % 2) == 0) {
+            if (pchunk >= 2 && rem >= pchunk && eng.exec_prefill) {
+                step_exec = eng.exec_prefill;
+                step_c = pchunk;
+            } else if (rem >= 8 && eng.exec_prefill_8 && eng.gcfg.dpa_ways == 1) {
+                step_exec = eng.exec_prefill_8;
+                step_c = 8;
+            } else if (rem >= 2 && eng.exec_prefill_2 && eng.gcfg.dpa_ways == 1) {
+                step_exec = eng.exec_prefill_2;
+                step_c = 2;
+            }
+        }
+        bool is_final = (cur_p + step_c == end_p);
+        bool grab_g = emit_last && is_final && (out_gtok != nullptr);
+        bool grab_t = (emit_last && eng.dspark_active && is_final) ||
+                      (want_dspark_tail && (cur_p + step_c > tail_start_p));
+        pst = run_slotted_backbone_call(
+            eng, step_exec, step_c, sl, cur_p,
+            &span_toks[(size_t)(hist_n + off)],
+            &pf_eng[(size_t)off * pair_u16],
+            grab_g ? tmp_g.data() : nullptr,
+            grab_t ? tmp_taps.data() : nullptr,
+            /*sync_exec=*/is_final);
+        if (pst == PT_OK) {
+            if (want_dspark_tail && grab_t) {
+                for (int ci = 0; ci < step_c; ci++) {
+                    int p_ci = cur_p + ci;
+                    if (p_ci >= tail_start_p && p_ci < end_p) {
+                        int slot_i = p_ci - tail_start_p;
+                        if (slot_i >= 0 && slot_i < 6) {
+                            memcpy(&tail_taps[(size_t)slot_i * tap_u16], &tmp_taps[(size_t)ci * tap_u16], tap_u16 * 2u);
+                            if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
                         }
                     }
                 }
-                if (is_final && emit_last && eng.dspark_active) {
-                    eng.slot_last_taps[sl].assign(
-                        tmp_taps.begin() + (ptrdiff_t)((size_t)(pchunk - 1) * tap_u16),
-                        tmp_taps.begin() + (ptrdiff_t)((size_t)pchunk * tap_u16));
-                }
-                if (grab_g) *out_gtok = tmp_g[(size_t)(pchunk - 1)];
             }
-            cur_p += pchunk;
-        } else {
-            bool is_final = (cur_p + 1 == end_p);
-            bool grab_g = emit_last && is_final && (out_gtok != nullptr);
-            bool grab_t = (emit_last && eng.dspark_active && is_final) ||
-                          (want_dspark_tail && (cur_p >= tail_start_p));
-            int32_t g1 = 0;
-            double t1 = now_ms();
-            pst = run_slotted_backbone_call(
-                eng, eng.exec_slotted_decode, 1, sl, cur_p,
-                &span_toks[(size_t)(hist_n + off)],
-                &pf_eng[(size_t)off * pair_u16],
-                grab_g ? &g1 : nullptr,
-                grab_t ? one_tap.data() : nullptr);
-            last_one_ms = now_ms() - t1;
-            if (pst == PT_OK) {
-                if (want_dspark_tail && grab_t && cur_p >= tail_start_p && cur_p < end_p) {
-                    int slot_i = cur_p - tail_start_p;
-                    if (slot_i >= 0 && slot_i < 6) {
-                        memcpy(&tail_taps[(size_t)slot_i * tap_u16], one_tap.data(), tap_u16 * 2u);
-                        if (slot_i + 1 > tail_filled) tail_filled = slot_i + 1;
-                    }
-                }
-                if (is_final && emit_last && eng.dspark_active) {
-                    eng.slot_last_taps[sl] = one_tap;
-                }
-                if (grab_g) *out_gtok = g1;
+            if (is_final && emit_last && eng.dspark_active) {
+                eng.slot_last_taps[sl].assign(
+                    tmp_taps.begin() + (ptrdiff_t)((size_t)(step_c - 1) * tap_u16),
+                    tmp_taps.begin() + (ptrdiff_t)((size_t)step_c * tap_u16));
             }
-            cur_p += 1;
+            if (grab_g) *out_gtok = tmp_g[(size_t)(step_c - 1)];
         }
+        cur_p += step_c;
     }
     if (pst == PT_OK && want_dspark_tail) {
         pst = pt_deepseek_tpu_reset_dspark_kv(&eng.weights);
@@ -3549,7 +3585,7 @@ static PtStatus ds41_exec_slotted_prefill_span(
             pst = run_real_dspark_seed(eng, tail_taps.data(), tail_start_p, seed_cnt);
         }
     }
-    if (out_one_dec_ms) *out_one_dec_ms = last_one_ms;
+    if (out_one_dec_ms) *out_one_dec_ms = 0.0;
     return pst;
 }
 
@@ -3638,6 +3674,17 @@ static void *ds41_batch_worker_main(void *varg) {
             ? ps_batch_propose_ngram(eng.batch_sched, plan.items[0].req_id, 4, ng_drafts, &ng_conf)
             : 0;
         PsSpecChoice sc = ps_batch_spec_choose(eng.batch_sched, n_items, ng_k, ng_conf);
+        if (eng.real_weights && eng.dspark_active && eng.gcfg.dpa_ways == 1 &&
+            n_items == 1 && plan.items[0].is_decode) {
+            if (sc.source == PS_SPEC_NONE) {
+                if ((++eng.spec_none_streak % 8ULL) == 0ULL) {
+                    sc.source = PS_SPEC_DSPARK;
+                    sc.k = 5;
+                }
+            } else {
+                eng.spec_none_streak = 0;
+            }
+        }
         pthread_mutex_lock(&eng.telem_mu);
         eng.active_slots_live = n_items;
         eng.queue_depth_live = plan.n_queued_after;
@@ -3702,7 +3749,9 @@ static void *ds41_batch_worker_main(void *varg) {
                     eng.prom.spec_accepted_total.fetch_add(n_acc, std::memory_order_relaxed);
                     eng.prom.spec_rounds_dspark.fetch_add(1, std::memory_order_relaxed);
                     eng.prom.obs_itl_ms((verify_ms + draft_ms) / (double)(n_acc + 1));
-                    ps_batch_spec_observe(eng.batch_sched, 1, sc.source, eff_k, n_acc, verify_ms, draft_ms);
+                    double base_v_ms = std::max(5.0, eng.ewma_one_dec_ms);
+                    double eff_overhead_ms = draft_ms + std::max(0.0, verify_ms - base_v_ms);
+                    ps_batch_spec_observe(eng.batch_sched, 1, sc.source, eff_k, n_acc, base_v_ms, eff_overhead_ms);
                     {
                         uint64_t rds = eng.prom.spec_rounds_dspark.load(std::memory_order_relaxed);
                         uint64_t acc = eng.prom.spec_accepted_total.load(std::memory_order_relaxed);
@@ -3835,7 +3884,8 @@ static void *ds41_batch_worker_main(void *varg) {
                     : PT_DEVICE;
                 if (step_ms > 0.0) {
                     eng.prom.obs_itl_ms(step_ms);
-                    ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
+                    eng.ewma_one_dec_ms = 0.85 * eng.ewma_one_dec_ms + 0.15 * step_ms;
+                    ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, eng.ewma_one_dec_ms, 0.0);
                 }
                 if (st != PT_OK) {
                     eng.slot_toks[sl].clear(); eng.slot_last_taps[sl].clear();
@@ -3986,9 +4036,10 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
     bcfg.enable_dspark = eng.cfg.enable_dspark;
     bcfg.max_k_ngram = 4;
     bcfg.max_k_dspark = 5;
-    bcfg.draft_ms_dspark = 3.0;
-    bcfg.init_base_ms = 30.0;
-    bcfg.init_gamma_ms = 0.6;
+    bcfg.spec_alpha = 0.05;
+    bcfg.draft_ms_dspark = 22.0;
+    bcfg.init_base_ms = 34.0;
+    bcfg.init_gamma_ms = 0.01;
     if (ps_batch_create(&bcfg, &eng.batch_sched) != 0) return false;
     if (pthread_create(&eng.batch_worker_thr, nullptr, ds41_batch_worker_main, &eng) != 0) {
         ps_batch_destroy(eng.batch_sched);
