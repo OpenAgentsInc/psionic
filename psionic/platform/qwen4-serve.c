@@ -1178,6 +1178,12 @@ typedef struct {
     Q4AtomicI64           slot_zdr_zeroings;
     Q4AtomicI64           g1_used_bytes_snap;
     Q4AtomicI64           g2_used_bytes_snap;
+    /* Pre-decoded vocabulary cache for zero-alloc constrained decoding (psionic#1262) */
+    int                   cd_n_vocab;
+    const uint8_t       **cd_tok_bytes;
+    uint32_t             *cd_tok_lens;
+    uint8_t              *cd_tok_stop;
+    uint8_t              *cd_tok_special;
     Q4AtomicI64           pool_zdr_zeroings_snap;
     Q4AtomicInt           last_prefill_chunk_toks;
     int                   layer_start;
@@ -3093,6 +3099,417 @@ static int32_t sample_filtered_token(Qwen4Session *s, const Qwen4SampleParams *s
         }
     }
     return best_id;
+}
+
+/* ---- Constrained Decoding + Zero-Entropy Jump-Forward + DFlash2 Composition (psionic#1262) ---- */
+
+enum {
+    Q4_CD_OFF         = 0,
+    Q4_CD_JSON_OBJECT = 1,
+    Q4_CD_JSON_SCHEMA = 2,
+    Q4_CD_COAX_FENCED = 3,
+    Q4_CD_COAX_RAW    = 4
+};
+
+typedef struct {
+    int                 mode;
+    int                 jump_en;
+    coax_t_JsSchema    *js_sc;
+    coax_t_JsState      js_st;
+    coax_t_Q4CoaxState  cx_st;
+    const ServerState  *sv;
+    int                 mask_calls;
+    int                 fast_hits;
+    int                 fallback_scans;
+    double              mask_total_us;
+    int                 jump_tokens;
+    int                 jump_bursts;
+    int                 dflash_truncs;
+    int                 dflash_accepted;
+    int                 decode_steps;
+} Q4ConstrainedCtx;
+
+static void q4_cd_init_vocab_cache(ServerState *sv) {
+    if (!sv || !sv->sess) return;
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
+    int nv = qwen4_session_vocab_size(sv->sess);
+    if (!tok || nv <= 0) return;
+    sv->cd_tok_bytes   = (const uint8_t **)calloc((size_t)nv, sizeof(const uint8_t *));
+    sv->cd_tok_lens    = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    sv->cd_tok_stop    = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
+    sv->cd_tok_special = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
+    if (!sv->cd_tok_bytes || !sv->cd_tok_lens || !sv->cd_tok_stop || !sv->cd_tok_special) {
+        free(sv->cd_tok_bytes); sv->cd_tok_bytes = NULL;
+        free(sv->cd_tok_lens); sv->cd_tok_lens = NULL;
+        free(sv->cd_tok_stop); sv->cd_tok_stop = NULL;
+        free(sv->cd_tok_special); sv->cd_tok_special = NULL;
+        return;
+    }
+    sv->cd_n_vocab = nv;
+    for (int i = 0; i < nv; i++) {
+        const uint8_t *b = NULL;
+        size_t len = 0;
+        sv->cd_tok_stop[i] = qwen4_tokenizer_is_stop(tok, i) ? 1u : 0u;
+        if (qwen4_tokenizer_token_bytes(tok, i, &b, &len) == QWEN4_OK && b && len > 0) {
+            sv->cd_tok_bytes[i] = b;
+            sv->cd_tok_lens[i]  = (uint32_t)len;
+            if (i >= 248044 || (len >= 4 && b[0] == '<' && (b[1] == '|' ||
+                (len == 7 && memcmp(b, "<think>", 7) == 0) ||
+                (len == 8 && memcmp(b, "</think>", 8) == 0) ||
+                (len == 11 && memcmp(b, "<tool_call>", 11) == 0) ||
+                (len == 12 && memcmp(b, "</tool_call>", 12) == 0)))) {
+                sv->cd_tok_special[i] = 1u;
+            }
+        } else {
+            sv->cd_tok_special[i] = 1u;
+        }
+    }
+}
+
+static const char *q4_cd_mode_label(int mode) {
+    if (mode == Q4_CD_JSON_OBJECT) return "json_object";
+    if (mode == Q4_CD_JSON_SCHEMA) return "json_schema";
+    if (mode == Q4_CD_COAX_FENCED) return "coax-v1";
+    if (mode == Q4_CD_COAX_RAW)    return "coax-raw";
+    return "off";
+}
+
+static int q4_cd_parse_request(const char *body, const char *end,
+                               Q4ConstrainedCtx *cd, const ServerState *sv,
+                               char *err, size_t err_cap) {
+    memset(cd, 0, sizeof(*cd));
+    cd->sv = sv;
+    cd->jump_en = js_get_bool(body, end, "jump_forward", 1);
+
+    const char *rf0 = NULL, *rf1 = NULL;
+    if (!js_obj_get(body, end, "response_format", &rf0, &rf1)) return 0;
+    char *type_s = js_get_str_alloc(rf0, rf1, "type");
+    if (!type_s || !type_s[0] || strcmp(type_s, "text") == 0) {
+        free(type_s);
+        return 0;
+    }
+
+    if (strcmp(type_s, "json_object") == 0) {
+        free(type_s);
+        cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
+        if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
+        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
+        coax_v_t_JsState  stv = { &cd->js_st, 1 };
+        if (ink_js_init_object(scv) != 1 || ink_js_reset(scv, stv) != 1) {
+            free(cd->js_sc); cd->js_sc = NULL;
+            snprintf(err, err_cap, "failed to init json_object schema");
+            return -1;
+        }
+        cd->mode = Q4_CD_JSON_OBJECT;
+        return 0;
+    }
+
+    if (strcmp(type_s, "json_schema") == 0) {
+        free(type_s);
+        const char *js0 = NULL, *js1 = NULL;
+        const char *sc0 = NULL, *sc1 = NULL;
+        if (js_obj_get(rf0, rf1, "json_schema", &js0, &js1)) {
+            if (!js_obj_get(js0, js1, "schema", &sc0, &sc1)) { sc0 = js0; sc1 = js1; }
+        } else if (!js_obj_get(rf0, rf1, "schema", &sc0, &sc1)) {
+            snprintf(err, err_cap, "response_format json_schema missing schema object");
+            return -1;
+        }
+        cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
+        if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
+        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
+        coax_v_t_JsState  stv = { &cd->js_st, 1 };
+        coax_string c_sc = { sc0, (int64_t)(sc1 - sc0) };
+        if (ink_js_compile_schema(scv, c_sc) != 1 || ink_js_reset(scv, stv) != 1) {
+            free(cd->js_sc); cd->js_sc = NULL;
+            snprintf(err, err_cap, "invalid or unsupported response_format json_schema");
+            return -1;
+        }
+        cd->mode = Q4_CD_JSON_SCHEMA;
+        return 0;
+    }
+
+    if (strcmp(type_s, "grammar") == 0) {
+        free(type_s);
+        char *gr_s = js_get_str_alloc(rf0, rf1, "grammar");
+        int raw = (gr_s && strcmp(gr_s, "coax-raw") == 0) ? 1 : 0;
+        if (!gr_s || (strcmp(gr_s, "coax-v1") != 0 && strcmp(gr_s, "coax-raw") != 0)) {
+            free(gr_s);
+            snprintf(err, err_cap, "unsupported grammar (expected coax-v1 or coax-raw)");
+            return -1;
+        }
+        free(gr_s);
+        coax_v_t_Q4CoaxState cxv = { &cd->cx_st, 1 };
+        q4_coax_reset(cxv, raw ? true : false);
+        cd->mode = raw ? Q4_CD_COAX_RAW : Q4_CD_COAX_FENCED;
+        return 0;
+    }
+
+    free(type_s);
+    snprintf(err, err_cap, "unsupported response_format type");
+    return -1;
+}
+
+static void q4_cd_free(Q4ConstrainedCtx *cd) {
+    if (!cd) return;
+    free(cd->js_sc);
+    cd->js_sc = NULL;
+    cd->mode = Q4_CD_OFF;
+}
+
+static int q4_cd_tok_allowed_state(int mode, const ServerState *sv,
+                                   const coax_t_JsSchema *js_sc, const coax_t_JsState *js_in,
+                                   const coax_t_Q4CoaxState *cx_in, int32_t tok_id,
+                                   coax_t_JsState *js_out, coax_t_Q4CoaxState *cx_out) {
+    if (!sv || tok_id < 0 || tok_id >= sv->cd_n_vocab) return 0;
+    if (sv->cd_tok_stop[tok_id]) {
+        if (mode == Q4_CD_JSON_OBJECT || mode == Q4_CD_JSON_SCHEMA) {
+            coax_t_JsState st_c = *js_in;
+            coax_v_t_JsSchema scv = { (coax_t_JsSchema *)js_sc, 1 };
+            coax_v_t_JsState  stv = { &st_c, 1 };
+            if (ink_js_can_finish(scv, stv) == 1) {
+                if (js_out) *js_out = st_c;
+                return 1;
+            }
+            return 0;
+        }
+        if (mode == Q4_CD_COAX_FENCED || mode == Q4_CD_COAX_RAW) {
+            coax_t_Q4CoaxState st_c = *cx_in;
+            coax_v_t_Q4CoaxState cxv = { &st_c, 1 };
+            if (q4_coax_can_finish(cxv) == 1) {
+                if (cx_out) *cx_out = st_c;
+                return 1;
+            }
+            return 0;
+        }
+        return 1;
+    }
+    if (sv->cd_tok_special[tok_id]) return 0;
+    const uint8_t *b = sv->cd_tok_bytes[tok_id];
+    uint32_t len = sv->cd_tok_lens[tok_id];
+    if (!b || len == 0) return 0;
+    coax_string piece = { (const char *)b, (int64_t)len };
+
+    if (mode == Q4_CD_JSON_OBJECT || mode == Q4_CD_JSON_SCHEMA) {
+        coax_t_JsState next_st = *js_in;
+        coax_v_t_JsSchema scv = { (coax_t_JsSchema *)js_sc, 1 };
+        coax_v_t_JsState  stv = { &next_st, 1 };
+        if (ink_js_step(scv, stv, piece) == 1) {
+            if (js_out) *js_out = next_st;
+            return 1;
+        }
+        return 0;
+    }
+    if (mode == Q4_CD_COAX_FENCED || mode == Q4_CD_COAX_RAW) {
+        coax_t_Q4CoaxState next_st = *cx_in;
+        coax_v_t_Q4CoaxState cxv = { &next_st, 1 };
+        if (q4_coax_step(cxv, piece) == 1) {
+            if (cx_out) *cx_out = next_st;
+            return 1;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static int q4_cd_advance_token(Q4ConstrainedCtx *cd, int32_t tok_id) {
+    if (!cd || cd->mode == Q4_CD_OFF) return 1;
+    coax_t_JsState njs;
+    coax_t_Q4CoaxState ncx;
+    if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, tok_id, &njs, &ncx)) {
+        if (cd->mode == Q4_CD_JSON_OBJECT || cd->mode == Q4_CD_JSON_SCHEMA) cd->js_st = njs;
+        else cd->cx_st = ncx;
+        return 1;
+    }
+    return 0;
+}
+
+static int32_t q4_sample_constrained(Q4ConstrainedCtx *cd, Qwen4Session *s,
+                                     const Qwen4SampleParams *sp_cfg, uint64_t *rng_state,
+                                     int suppress_tool_call) {
+    if (!cd || cd->mode == Q4_CD_OFF || !cd->sv || cd->sv->cd_n_vocab <= 0) {
+        return sample_filtered_token(s, sp_cfg, rng_state, suppress_tool_call);
+    }
+    double t0_us = now_ms() * 1000.0;
+    cd->mask_calls++;
+
+    if (cd->mode == Q4_CD_JSON_OBJECT || cd->mode == Q4_CD_JSON_SCHEMA) {
+        coax_v_t_JsState stv = { &cd->js_st, 1 };
+        if (ink_js_is_done(stv) == 1) {
+            cd->fast_hits++;
+            cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+            return QWEN4_TOK_IM_END;
+        }
+    }
+
+    /* Fast path 1: check unconstrained sample first (< 1 us via GPU topk64!) */
+    int32_t cand = sample_filtered_token(s, sp_cfg, rng_state, suppress_tool_call);
+    coax_t_JsState njs;
+    coax_t_Q4CoaxState ncx;
+    if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, cand, &njs, &ncx)) {
+        cd->fast_hits++;
+        cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+        return cand;
+    }
+
+    /* Exact constrained fallback over unified-memory logits with threshold pruning */
+    cd->fallback_scans++;
+    const float *lg = qwen4_logits(s);
+    int nv = cd->sv->cd_n_vocab;
+    if (!lg || nv <= 0) {
+        cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+        return QWEN4_TOK_IM_END;
+    }
+
+    float temp = sp_cfg ? sp_cfg->temperature : 0.0f;
+    if (temp <= 1e-6f) {
+        int32_t win = -1;
+        float win_v = -1e30f;
+        for (int i = 0; i < nv; i++) {
+            float v = lg[i];
+            if (win >= 0 && v <= win_v) continue;
+            if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, (int32_t)i, NULL, NULL)) {
+                win = (int32_t)i;
+                win_v = v;
+            }
+        }
+        cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+        return (win >= 0) ? win : QWEN4_TOK_IM_END;
+    }
+
+    /* Stochastic constrained top-64 sampling */
+    int32_t ids[64];
+    float   vals[64];
+    int     nt = 0;
+    float   min_v = -1e30f;
+    int     min_idx = 0;
+    for (int i = 0; i < nv; i++) {
+        float v = lg[i];
+        if (nt == 64 && v <= min_v) continue;
+        if (!q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, (int32_t)i, NULL, NULL)) {
+            continue;
+        }
+        if (nt < 64) {
+            ids[nt] = (int32_t)i;
+            vals[nt] = v;
+            if (nt == 0 || v < min_v) { min_v = v; min_idx = nt; }
+            nt++;
+        } else {
+            ids[min_idx] = (int32_t)i;
+            vals[min_idx] = v;
+            min_v = vals[0]; min_idx = 0;
+            for (int j = 1; j < 64; j++) {
+                if (vals[j] < min_v) { min_v = vals[j]; min_idx = j; }
+            }
+        }
+    }
+    if (nt <= 0) {
+        cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+        return QWEN4_TOK_IM_END;
+    }
+    float mx = vals[0];
+    for (int j = 1; j < nt; j++) if (vals[j] > mx) mx = vals[j];
+    double inv_t = 1.0 / (double)temp;
+    double wsum = 0.0;
+    double w[64];
+    for (int j = 0; j < nt; j++) {
+        w[j] = exp(((double)vals[j] - (double)mx) * inv_t);
+        wsum += w[j];
+    }
+    uint64_t r = rng_state ? (*rng_state = *rng_state * 6364136223846793005ULL + 1442695040888963407ULL) : 1ULL;
+    double u = ((double)(r >> 11) * (1.0 / 9007199254740992.0)) * wsum;
+    double acc = 0.0;
+    int32_t pick = ids[nt - 1];
+    for (int j = 0; j < nt; j++) {
+        acc += w[j];
+        if (u < acc) { pick = ids[j]; break; }
+    }
+    cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
+    return pick;
+}
+
+static int q4_cd_plan_jump_forward(Q4ConstrainedCtx *cd, const Qwen4Tokenizer *tok,
+                                   int32_t *out_ids, int max_ids) {
+    if (!cd || cd->mode == Q4_CD_OFF || !cd->jump_en || !tok || max_ids <= 0) return 0;
+    uint8_t jbuf[128];
+    coax_v_u8 vb = { jbuf, 128 };
+    int nb = 0;
+    if (cd->mode == Q4_CD_JSON_OBJECT || cd->mode == Q4_CD_JSON_SCHEMA) {
+        coax_t_JsState trial = cd->js_st;
+        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
+        coax_v_t_JsState  stv = { &trial, 1 };
+        nb = (int)q4_js_jump_forward(scv, stv, vb, 128);
+    } else if (cd->mode == Q4_CD_COAX_FENCED || cd->mode == Q4_CD_COAX_RAW) {
+        coax_t_Q4CoaxState trial = cd->cx_st;
+        coax_v_t_Q4CoaxState cxv = { &trial, 1 };
+        nb = (int)q4_coax_jump_forward(cxv, vb, 128);
+    }
+    if (nb <= 0) return 0;
+
+    int32_t tmp[64];
+    size_t n_tok = 0;
+    int cap = (max_ids < 64) ? max_ids : 64;
+    if (qwen4_tokenize_segment(tok, (const char *)jbuf, (size_t)nb, 0, tmp, (size_t)cap, &n_tok) != QWEN4_OK || n_tok == 0) {
+        return 0;
+    }
+    /* Verify every tokenized piece advances the automaton cleanly without crossing past jbuf */
+    coax_t_JsState tjs = cd->js_st;
+    coax_t_Q4CoaxState tcx = cd->cx_st;
+    int valid_n = 0;
+    for (size_t i = 0; i < n_tok; i++) {
+        coax_t_JsState njs;
+        coax_t_Q4CoaxState ncx;
+        if (!q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &tjs, &tcx, tmp[i], &njs, &ncx)) {
+            break;
+        }
+        tjs = njs;
+        tcx = ncx;
+        out_ids[valid_n++] = tmp[i];
+    }
+    return valid_n;
+}
+
+typedef struct {
+    Q4ConstrainedCtx *cd;
+    int               sp_phase;
+    int               trunc_hit;
+} Q4CdSpecCbCtx;
+
+static int q4_cd_exec_close_cb(void *ctx_ptr, int slot_idx,
+                               const int32_t *draft_toks, int accepted_count,
+                               int32_t bonus_tok) {
+    (void)slot_idx; (void)bonus_tok;
+    Q4CdSpecCbCtx *cb = (Q4CdSpecCbCtx *)ctx_ptr;
+    if (!cb || !cb->cd || cb->cd->mode == Q4_CD_OFF || accepted_count <= 0) return -1;
+
+    /* Phase 1 (<think>): run unconstrained at full DFlash2 speed, stopping right after </think>
+       so the very first content token enters constrained mode cleanly! */
+    if (cb->sp_phase == 1) {
+        for (int j = 0; j < accepted_count; j++) {
+            if (draft_toks[j] == QWEN4_TOK_THINK_CLOSE) {
+                return (j + 1 < accepted_count) ? (j + 1) : -1;
+            }
+        }
+        return -1;
+    }
+
+    /* Phase 2 (content): validate every accepted draft token pre-commit on stack-copied state.
+       If token j violates the grammar, truncate strictly at j so KV/GDN/PLE roll back to j-1
+       and verify_logits[j] lands directly in s->logits_buf for zero-extra-pass resampling! */
+    if (cb->sp_phase == 2) {
+        coax_t_JsState tjs = cb->cd->js_st;
+        coax_t_Q4CoaxState tcx = cb->cd->cx_st;
+        for (int j = 0; j < accepted_count; j++) {
+            coax_t_JsState njs;
+            coax_t_Q4CoaxState ncx;
+            if (!q4_cd_tok_allowed_state(cb->cd->mode, cb->cd->sv, cb->cd->js_sc, &tjs, &tcx, draft_toks[j], &njs, &ncx)) {
+                cb->trunc_hit = 1;
+                return j;
+            }
+            tjs = njs;
+            tcx = ncx;
+        }
+    }
+    return -1;
 }
 
 static float compute_sampled_logprob(const Qwen4Session *s, int32_t tok_id) {
@@ -6467,6 +6884,13 @@ static void handle_inference(ServerState *sv, int fd,
         return;
     }
 
+    Q4ConstrainedCtx cd_ctx;
+    if (q4_cd_parse_request(body, end, &cd_ctx, sv, err, sizeof(err)) != 0) {
+        free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+        send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid response_format");
+        return;
+    }
+
     /* Adaptive "auto" reasoning_effort routing via #authority q4_resolve_auto_effort */
     if (effort_str && strcasecmp(effort_str, "auto") == 0) {
         int auto_eff = (int)q4_resolve_auto_effort(has_tools != 0, messages_have_error_signal(msgs_buf.data) != 0);
@@ -6588,6 +7012,7 @@ static void handle_inference(ServerState *sv, int fd,
     free(effort_str);
     buf_free(&msgs_buf);
     if (prep_rc != 0) {
+        q4_cd_free(&cd_ctx);
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&tools_buf);
@@ -6598,6 +7023,7 @@ static void handle_inference(ServerState *sv, int fd,
 
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
     if (sv->max_slots > 1 && sv->batch_sched && imgs.count == 0 &&
+        cd_ctx.mode == Q4_CD_OFF &&
         tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE &&
         sp_cfg.frequency_penalty == 0.0f) {
         handle_inference_batched(sv, fd, hdr, hdr_len, body, end, is_responses, stream, fail_fast,
@@ -6617,6 +7043,7 @@ static void handle_inference(ServerState *sv, int fd,
 
     if (fail_fast) {
         if (!q4_mutex_trylock(&sv->mu)) {
+            q4_cd_free(&cd_ctx);
             q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
             q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
@@ -6629,6 +7056,7 @@ static void handle_inference(ServerState *sv, int fd,
     } else {
         q4_mutex_lock(&sv->mu);
         if (q4_sock_disconnected(fd)) {
+            q4_cd_free(&cd_ctx);
             q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
             q4_atomic_add_i64(&sv->aborted_requests, 1);
             q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
@@ -6937,7 +7365,9 @@ static void handle_inference(ServerState *sv, int fd,
 
     sp_cfg.recent_tokens = gen_ids;
     sp_cfg.n_recent_tokens = 0;
-    int32_t cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+    int32_t cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
+                          ? q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call)
+                          : sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
     float cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
     uint8_t cur_has_lp = (gen_lps != NULL) ? 1 : 0;
     double ttft_ms = now_ms() - t_req0;
@@ -7053,7 +7483,11 @@ static void handle_inference(ServerState *sv, int fd,
         n_gen++;
 
         Qwen4ParseDelta d = {0};
+        int phase_before_cur = (int)sp.phase;
         qwen4_stream_parser_push_token(&sp, tok, cur_tok, &d, err, sizeof(err));
+        if (cd_ctx.mode != Q4_CD_OFF && phase_before_cur == 2) {
+            (void)q4_cd_advance_token(&cd_ctx, cur_tok);
+        }
         record_parsed_delta(&d, (int)sp.phase, seq, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
         if (stream) {
             int er = is_responses ? emit_resp_sse_delta(fd, req_id, &d, &tool_idx)
@@ -7128,6 +7562,65 @@ static void handle_inference(ServerState *sv, int fd,
             cur_lp = 0.0f;
             cur_has_lp = 1;
             continue;
+        }
+
+        /* Zero-Entropy Constrained Jump-Forward (psionic#1262):
+           When grammar automaton has branching factor == 1 in content phase, batch `[cur_tok, inj_ids...]`
+           through ONE `qwen4_prefill` pass, skipping autoregressive GPU decode steps! */
+        if (cd_ctx.mode != Q4_CD_OFF && cd_ctx.jump_en && sp.phase == 2 && forced_head >= forced_len) {
+            int32_t jf_ids[64];
+            int max_jf = max_tok - n_gen;
+            if (max_jf > 48) max_jf = 48;
+            int rem_ctx = sess_max_ctx - qwen4_session_pos(sv->sess) - 2;
+            if (rem_ctx < max_jf) max_jf = rem_ctx;
+            int n_jf = (max_jf > 0) ? q4_cd_plan_jump_forward(&cd_ctx, tok, jf_ids, max_jf) : 0;
+            if (n_jf > 0) {
+                int32_t batch[65];
+                batch[0] = cur_tok;
+                int batch_n = 1;
+                int jf_stop = 0;
+                cd_ctx.jump_bursts++;
+                for (int k = 0; k < n_jf; k++) {
+                    batch[batch_n++] = jf_ids[k];
+                    if (qwen4_tokenizer_is_stop(tok, jf_ids[k])) {
+                        jf_stop = 1;
+                        hit_stop = 1;
+                        break;
+                    }
+                    if (n_gen >= max_tok) break;
+                    gen_ids[n_gen] = jf_ids[k];
+                    if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 1; }
+                    n_gen++;
+                    cd_ctx.jump_tokens++;
+                    (void)q4_cd_advance_token(&cd_ctx, jf_ids[k]);
+                    Qwen4ParseDelta dj = {0};
+                    qwen4_stream_parser_push_token(&sp, tok, jf_ids[k], &dj, err, sizeof(err));
+                    record_parsed_delta(&dj, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                                        &full_reason, &full_content, &full_tools);
+                    if (stream) {
+                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dj, &tool_idx)
+                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dj, &tool_idx);
+                        if (er < 0) { client_aborted = 1; break; }
+                    } else {
+                        tool_idx += (int)dj.n_calls;
+                    }
+                }
+                if (client_aborted) break;
+                cd_ctx.decode_steps++;
+                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) break;
+                if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
+                    memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
+                    n_stepped += batch_n;
+                }
+                if (jf_stop || n_gen >= max_tok) break;
+                cur_is_forced = 0;
+                sp_cfg.recent_tokens = gen_ids;
+                sp_cfg.n_recent_tokens = n_gen;
+                cur_tok = q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+                cur_has_lp = (gen_lps != NULL) ? 1 : 0;
+                continue;
+            }
         }
 
         /* Deterministic Qwen4 XML tool-call scaffolding skip (#1177 item 3):
@@ -7250,10 +7743,16 @@ static void handle_inference(ServerState *sv, int fd,
                 int32_t bonus = 0;
                 int drafted_k = dk_use;
                 int used_dr = (int)gdec.drafter;
+                Q4CdSpecCbCtx cd_cb = { &cd_ctx, (int)sp.phase, 0 };
+                Qwen4ExecCloseCheckFn cb_fn = (cd_ctx.mode != Q4_CD_OFF) ? q4_cd_exec_close_cb : NULL;
+                void *cb_ctx = (cd_ctx.mode != Q4_CD_OFF) ? (void *)&cd_cb : NULL;
+                cd_ctx.decode_steps++;
                 int na = qwen4_step_mtp_ext(sv->sess, cur_tok, dk_use, call_mode,
-                                            ext_p, ext_n, 0, NULL, NULL,
+                                            ext_p, ext_n, 0, cb_fn, cb_ctx,
                                             &sp_cfg, active_rng, acc, &bonus, &drafted_k, &used_dr);
                 if (na < 0) break;
+                if (cd_cb.trunc_hit) cd_ctx.dflash_truncs++;
+                if (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2) cd_ctx.dflash_accepted += na;
                 if (stepped_ids && (size_t)(n_stepped + 1 + na) <= step_cap) {
                     stepped_ids[n_stepped++] = cur_tok;
                     for (int k = 0; k < na; k++) stepped_ids[n_stepped++] = acc[k];
@@ -7267,8 +7766,12 @@ static void handle_inference(ServerState *sv, int fd,
                     gen_ids[n_gen] = acc[a];
                     if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
                     n_gen++;
+                    int ph_a = (int)sp.phase;
                     Qwen4ParseDelta da = {0};
                     qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
+                    if (cd_ctx.mode != Q4_CD_OFF && ph_a == 2) {
+                        (void)q4_cd_advance_token(&cd_ctx, acc[a]);
+                    }
                     record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
                                         &full_reason, &full_content, &full_tools);
                     if (stream) {
@@ -7280,6 +7783,19 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                 }
                 if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
+                if (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2) {
+                    /* Verify bonus token against grammar; if truncated or invalid, resample directly
+                       from verify_logits[na] (already in s->logits_buf) with ZERO extra GPU pass! */
+                    if (cd_cb.trunc_hit ||
+                        !q4_cd_tok_allowed_state(cd_ctx.mode, sv, cd_ctx.js_sc, &cd_ctx.js_st, &cd_ctx.cx_st, bonus, NULL, NULL)) {
+                        sp_cfg.recent_tokens = gen_ids;
+                        sp_cfg.n_recent_tokens = n_gen;
+                        bonus = q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                    } else {
+                        cd_ctx.mask_calls++;
+                        cd_ctx.fast_hits++;
+                    }
+                }
                 cur_tok = bonus;
                 cur_is_forced = 0;
                 cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
@@ -7292,12 +7808,15 @@ static void handle_inference(ServerState *sv, int fd,
             forced_head = 0;
             forced_len = 0;
             cur_is_forced = 0;
+            cd_ctx.decode_steps++;
             if (q4_exec_step(sv, cur_tok, 1, seq) != 0) break;
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
             sp_cfg.n_recent_tokens = n_gen;
-            cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+            cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
+                          ? q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call)
+                          : sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
             cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
             cur_has_lp = (gen_lps != NULL) ? 1 : 0;
         }
@@ -7484,9 +8003,17 @@ static void handle_inference(ServerState *sv, int fd,
         Buf metrics_json = {0};
         buf_addf(&metrics_json,
                  "{\"ttftMs\":%.2f,\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"decodeTokPerSec\":%.2f,"
-                 "\"mtpActive\":%s,\"draftK\":%d,\"avgAccept\":%.3f,\"xmlSkippedTokens\":%d,\"visionTokens\":%d}",
+                 "\"mtpActive\":%s,\"draftK\":%d,\"avgAccept\":%.3f,\"xmlSkippedTokens\":%d,\"visionTokens\":%d,"
+                 "\"constrainedMode\":\"%s\",\"constrainedMaskUs\":%.1f,\"constrainedMaskCalls\":%d,"
+                 "\"constrainedFastHits\":%d,\"constrainedFallbackScans\":%d,\"jumpForwardTokens\":%d,"
+                 "\"jumpForwardBursts\":%d,\"dflashGrammarTruncs\":%d,\"dflashGrammarAccepted\":%d,"
+                 "\"decodeSteps\":%d}",
                  ttft_ms, prefill_ms, decode_ms, tok_per_s,
-                 use_mtp ? "true" : "false", use_mtp ? draft_k : 0, avg_accept, xml_skipped_toks, pp.n_vis_tokens);
+                 use_mtp ? "true" : "false", use_mtp ? draft_k : 0, avg_accept, xml_skipped_toks, pp.n_vis_tokens,
+                 q4_cd_mode_label(cd_ctx.mode), cd_ctx.mask_total_us, cd_ctx.mask_calls,
+                 cd_ctx.fast_hits, cd_ctx.fallback_scans, cd_ctx.jump_tokens,
+                 cd_ctx.jump_bursts, cd_ctx.dflash_truncs, cd_ctx.dflash_accepted,
+                 cd_ctx.decode_steps);
 
         if (stream) {
             Buf fin = {0};
@@ -7577,6 +8104,7 @@ static void handle_inference(ServerState *sv, int fd,
         buf_free(&metrics_json);
     }
     free(single_ec);
+    q4_cd_free(&cd_ctx);
 
     psionic_secure_zero(&req_tc, sizeof(req_tc));
     qwen4_stream_parser_free(&sp);
@@ -9852,6 +10380,7 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     sv->ng_cap = Q4_NG_AUTH_CAP;
     sv->ng_keys = (uint64_t *)calloc((size_t)(3 * sv->ng_cap), sizeof(uint64_t));
     sv->ng_refs = (uint32_t *)calloc((size_t)(3 * sv->ng_cap), sizeof(uint32_t));
+    q4_cd_init_vocab_cache(sv);
     sv->vision_ready = qwen4_session_vision_ready(sess);
     sv->vision_cache_mb = 512;
     sv->vision_cache_max_bytes = vc_budget_bytes_from_mb(512);

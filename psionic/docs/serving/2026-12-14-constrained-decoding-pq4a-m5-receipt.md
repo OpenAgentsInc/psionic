@@ -1,0 +1,71 @@
+# PQ4A Constrained Decoding + Zero-Entropy Jump-Forward + `DFlash2 B=8` M5 Max Experiment Receipt (`#1262`)
+
+> **Date:** 2026-12-14  
+> **Hardware:** Apple M5 Max (`128 GB` LPDDR5X unified memory, Metal 4)  
+> **Model:** **PQ4A** (`Qwen4-35B-A3B-Q4_K_M.gguf` + `v24_L11_24` surgical LoRA `adapter_model.safetensors` + `DFlash2 B=8` `draft_k = 7`, `--max-slots 1 --drafter dflash2 --ctx-size 16384`)  
+> **Issue:** `OpenAgentsInc/psionic#1262`  
+> **Implementation:** `psionic/lib/qwen4/constrained-decode.coax`, `psionic/platform/qwen4-serve.c`, `psionic/platform/qwen4-build.sh`, `psionic/platform/qwen4-cuda-build.sh`
+
+---
+
+## 1. What Was Built & Verified
+
+1. **Two-Channel Mode Gating (`qwen4-serve.c`):** `<think>...</think>` (`Q4P_PHASE_THINK`) stays **100% unconstrained**. Constraints activate strictly on `Q4P_PHASE_CONTENT` for `response_format: json_schema` / `json_object` and strictly inside ```` ```coax\n ... ``` ```` fences for `response_format: { type: "grammar", grammar: "coax-v1" }` (or raw mode `coax-raw`).
+2. **Speculative `DFlash2 B=8` + Constrained Decoding Composition (`q4_cd_exec_close_cb`):**
+   - Runs `DFlash2 B=8` optimistically inside constrained mode.
+   - Validates accepted `draft_toks[0..a-1]` pre-commit via `exec_close_cb` on stack-copied automaton state; if token `j` violates the grammar, `#authority q4_spec_exec_truncate` commits `0..j-1`, rolls back KV/GDN/PLE cleanly, and exposes `verify_logits[j]` directly in `s->logits_buf` so constrained resampling requires **zero extra GPU forward passes**.
+   - Unconstrained argmax fast-path checks GPU-extracted `topk64` first (`< 1 µs`), falling back to threshold-pruned unified-memory logit scanning only on actual grammar violations.
+3. **Zero-Entropy Jump-Forward (`#authority q4_js_jump_forward`, `q4_coax_jump_forward`):** Whenever the automaton has branching factor `== 1`, advances deterministically and batch-prefills `[cur_tok, inj_ids...]` through ONE `qwen4_prefill` pass.
+4. **Coax "Code Mode" Automaton (`#authority Q4CoaxState`):** Enforces balanced `()`/`[]`/`{}`, Coax string/char/line/nested-block comments, trailing-dot float ban (`1. ` forbidden), half-open range enforcement (`0..` forces `<` and bans `..<=`), foreign-operator bans (`=>`, `===`, `!==`, `:::`), exact 25-entry `#directive` vocabulary with top-level-only enforcement for `#test`/`#forall`/`#authority`/`#load`/`#module`, and foreign statement-keyword bans (`fn`, `let`, `mut`, `var`, `def`, `pub`, `for (`, `sizeof(`).
+
+---
+
+## 2. Experiment A — Strict JSON Schema + `DFlash2 B=8` + Jump-Forward (`6` Tasks, `temperature = 0.0`, `seed = 42`)
+
+### Single-Slot Apples-to-Apples (`--max-slots 1 --drafter dflash2 --draft-k 7`)
+
+| Arm | Strict Schema Pass | Total Tokens | Jump-Forwarded | Decode Steps | Total Decode Time | Total Wall Time | Effective `tok/s` | Total Mask CPU Time (`µs/tok`) | Fallback Scans / `DFlash2` Truncs |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **A0** Unconstrained (`effort=none`) | `6/6` | `799` | `0` (`0.0%`) | `226` | `11,051.9 ms` | `12,489.5 ms` | `72.3` | `0 µs` (`0.00`) | `0` / `0` |
+| **A1** `json_schema`, Jump-Forward OFF (`effort=none`) | `6/6` | `799` | `0` (`0.0%`) | `226` | `10,633.6 ms` | `12,020.5 ms` | **`75.1`** | **`15 µs` (`0.02`)** | `0` / `0` |
+| **A2** `json_schema` + Jump-Forward ON (`effort=none`) | `6/6` | **`587` (`-26.5%`)** | **`62` (`10.6%`)** | **`210`** | **`9,217.2 ms` (`-16.6%`)** | **`10,483.8 ms` (`1.19×` faster)** | `63.7` | `461 µs` (`0.79`) | `2` / `0` |
+| **A3** `json_schema` + Jump-Forward ON (`effort=low` `<think>`) | `6/6` | `1,634` | `72` (`4.4%`) | `630` | `26,910.1 ms` | `28,134.5 ms` | `60.7` | `298 µs` (`0.18`) | `1` / `0` |
+
+*Note on non-speculative / auto-cooldown regime (`--drafter auto` baseline run):* Without forced `DFlash2`, **A2** cut decode time from `18,727.4 ms` (**A0**) to **`12,041.1 ms` (`1.56×` faster, `-35.7%` latency)**, jumping `107/572` tokens (`18.7%`, peaking at `32.8%` on `config_matrix` and `29.2%` on `invoice_extract`).
+
+### Experiment A Takeaways
+- **Constrained decoding + `DFlash2 B=8` adds effectively zero overhead:** **A1** matched **A0** step-for-step (`226` steps, `799` tokens) at `75.1 tok/s` vs `72.3 tok/s` with just `15 µs` total mask CPU time (`0.02 µs/tok`).
+- **Jump-forward delivers real end-to-end wall-clock speedups even on top of `DFlash2 B=8`:** **A2** cut total output tokens by **`26.5%`** (eliminating pretty-print whitespace & deterministically fast-forwarding keys/quotes/colons/enums) and reduced end-to-end wall-clock latency by **`16.1%`** (`1.19×` faster with `DFlash2`, **`1.56×` faster** when unspeculated).
+- **Two-channel `<think>` isolation works cleanly:** **A3** achieved `6/6` strict JSON Schema compliance with unconstrained `<think>` reasoning and `0.18 µs/tok` mask time.
+
+---
+
+## 3. Experiment B — Coax "Code Mode" (`coax-v1`) Graded by Real `./coax/bin/coax test` (`8` Tasks, Up to `3` Turns, `max_tokens = 1536`, `effort = low`)
+
+### Per-Task Comparison (`--max-slots 1 --drafter dflash2 --draft-k 7`)
+
+| Task | B0 Unconstrained (T1 / Final / Turns / Tokens / Decode ms / Errors) | B1 Coax Code Mode (T1 / Final / Turns / Tokens / Decode ms / Mask & Interventions / Errors) |
+| --- | --- | --- |
+| `clamp_i64` | `False` / `True` / `3` / `1,126` / `6,683 ms` (`E0201`) | `False` / **`True` / `2` / `766` (`-32%`) / `5,634 ms`** (`fb=2, tr=1`, `E0201`) |
+| `sum_slice` | `False` / `True` / `2` / `1,013` / `9,457 ms` (`E0357`) | `False` / `True` / `2` / **`895`** / `9,256 ms` (`fb=0`, `E0357`) |
+| `status_enum_switch` | `True` / `True` / `1` / `286` / `1,783 ms` (`-`) | `True` / `True` / `1` / `286` / `2,175 ms` (`fb=0`, `-`) |
+| `vec2_struct` | `False` / `False` / `3` / `2,813` / `21,327 ms` (`E0205, E0941`) | `False` / `False` / `3` / `1,555` / `12,046 ms` (`fb=3, jf=1, tr=1`) |
+| `binary_search` | `False` / `True` / `3` / `2,858` / `20,792 ms` (`E0108..E0357`) | `False` / **`True` / `2` / `1,912` (`-33%`) / `17,095 ms`** (`fb=1`, `E0317, E0351, E0357`) |
+| `ring_push_pop` | `False` / `False` / `3` / `4,409` / `28,785 ms` (`E0108..E0406`) | `False` / `False` / `3` / `4,384` / `35,307 ms` (`fb=0`, `E0108..E0406`) |
+| `parse_union` | `False` / **`False`** / `3` / `1,820` / `13,682 ms` (`E0205, E0941`) | `False` / **`True` (FLIPPED!) / `2` / `1,238` / `13,013 ms`** (`fb=1, tr=1`, `E0941` only!) |
+| `authority_fee_policy` | `False` / **`False`** / `3` / `2,992` / `23,785 ms` (`E0201, E0203, E0205, E0941`) | `False` / **`True` (FLIPPED!) / `2` / `2,175` / `19,252 ms`** (`fb=4, tr=1`, `E0941` only!) |
+
+### Aggregate Summary (`Experiment B`)
+
+| Arm | Turn-1 Pass | 3-Turn Final Pass | Total Turns | Total Tokens | Total Decode Time | Total Wall Time | Effective `tok/s` | Total Mask Time (`µs/tok`) | Interventions (`fb / jf / tr`) |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **B0** Unconstrained | `1/8` (`12.5%`) | `4/8` (`50.0%`) | `21` | `17,317` | `126.29 s` | `138.34 s` | `137.1` | `0 µs` (`0.00`) | `0 / 0 / 0` |
+| **B1** Coax Code Mode (`coax-v1`) | `1/8` (`12.5%`) | **`6/8` (`75.0%`, `+25 pp`)** | **`17` (`-19.0%`)** | **`13,211` (`-23.7%`)** | **`113.78 s` (`-9.9%`)** | **`128.07 s` (`-7.4%`)** | `116.1` | **`9.70 ms` (`0.73`)** | `11 / 1 / 4` |
+
+### Experiment B Takeaways & What to Build Next (Tier 3)
+1. **Level-1/2 Coax syntax constraints delivered immediate, measurable gains:** Flipped `parse_union` and `authority_fee_policy` from `FAIL` → `PASS` (eliminating `E0201`/`E0203`/`E0205` range & nested-`#forall` syntax errors on Turn 1 via `fb=1..4` and lossless `DFlash2` pre-commit truncations), cut `clamp_i64` and `binary_search` from 3 turns → 2 turns, reduced total output tokens by **`23.7%`** (`-4,106` tokens), and cut total wall-clock time while raising pass rate from **`50%` → `75%`**.
+2. **Why Turn-1 stayed `1/8` (proving the exact need for Tier 3 semantic constraints):** Nearly every remaining Turn-1 failure in **B1** was a **Coax type/effect/semantic rule**, not a syntax error:
+   - `E0941` (`#pure` vs `#effects(traps)` on arithmetic/overflow — hit on `parse_union`, `authority_fee_policy`, `vec2_struct`)
+   - `E0357` (`[0] int.[]` zero-length array — hit on `sum_slice`, `binary_search`)
+   - `E0351` (`xs.len` instead of `xs.count` — hit on `binary_search`)
+   - Next iteration (Tier 3): wire `coax query` symbol/member tables and Coax `#effects` / `[N >= 1]` constraints directly into `constrained-decode.coax` to push Turn-1 pass rates up without multi-turn compile retries.

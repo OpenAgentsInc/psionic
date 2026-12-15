@@ -1,0 +1,977 @@
+// Constrained Decoding & Zero-Entropy Jump-Forward for Psionic Qwen4 / PQ4A
+// (OpenAgentsInc/psionic#1262; mirrors psionic/lib/inkling/json-schema.coax).
+//
+// Two composable, zero-alloc byte-level automata exported to C (#export_c):
+//   1. JSON Schema Jump-Forward (`q4_js_jump_forward`) built directly over
+//      `psionic/lib/inkling/json-schema.coax`: whenever branching factor == 1
+//      (zero entropy), advances the automaton and emits the deterministic bytes
+//      so `qwen4-serve.c` can batch-prefill them without autoregressive steps.
+//   2. Mode-Gated Coax "Code Mode" Automaton (`Q4CoaxState`, `q4_coax_step`,
+//      `q4_coax_can_finish`, `q4_coax_jump_forward`):
+//      - Unconstrained during prose (and <think> is never passed here).
+//      - Activates strictly inside ```coax\n ... ``` fences (or raw-code mode).
+//      - Enforces Coax lexical & syntactic invariants from `coax/grammar.ebnf`:
+//        balanced ()/[]/{} stack, string/char escapes, line & nested /* */ block
+//        comments, no trailing-dot floats (`1. ` forbidden; `0..` forces `<` and
+//        forbids `..<=`), no foreign operators (`=>`, `===`, `!==`, `..=`, `:::`),
+//        exact 25-entry Coax `#directive` vocabulary (top-level enforcement for
+//        `#test`/`#forall`/`#authority`/`#load`/`#module`), and foreign-keyword
+//        guards at statement start (`fn `, `let `, `mut `, `var `, `func `, `def `,
+//        `pub `, `class `, `impl `, `trait `, `match `, `elif `, `for (`, `sizeof(`).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/constrained-decode.coax --pkg coax=coax/lib
+#load "../inkling/json-schema.coax";
+
+Q4CD_MAX_JUMP      :: 128;
+Q4CD_MAX_DEPTH     :: 64;
+Q4CD_MAX_WORD      :: 32;
+
+// Coax Code Mode phases
+Q4CM_PROSE         :: 0;
+Q4CM_CODE          :: 1;
+
+// Coax lexical sub-states inside Q4CM_CODE
+Q4CL_NORMAL        :: 0;
+Q4CL_STRING        :: 1;
+Q4CL_STRING_ESC    :: 2;
+Q4CL_CHAR          :: 3;
+Q4CL_CHAR_ESC      :: 4;
+Q4CL_LINE_COMMENT  :: 5;
+Q4CL_BLOCK_COMMENT :: 6;
+Q4CL_NUM_INT       :: 7;
+Q4CL_NUM_DOT       :: 8;  // saw `<digits>.` -> next byte MUST be digit or `.`
+Q4CL_NUM_DOTDOT    :: 9;  // saw `<digits>..` -> next byte MUST be `<`
+Q4CL_DIRECTIVE     :: 10; // saw `#` in code -> matching 25 legal Coax directives
+
+// Fence-matching progress inside Q4CM_PROSE (matching "\n```coax\n" or start-of-stream "```coax\n")
+// 0=not at line start, 1=at line start, 2=` , 3=``, 4=```, 5=```c, 6=```co, 7=```coa, 8=```coax, 9=```coax\r
+Q4CF_MID_LINE      :: 0;
+Q4CF_LINE_START    :: 1;
+Q4CF_BT1           :: 2;
+Q4CF_BT2           :: 3;
+Q4CF_BT3           :: 4;
+Q4CF_C             :: 5;
+Q4CF_CO            :: 6;
+Q4CF_COA           :: 7;
+Q4CF_COAX          :: 8;
+Q4CF_COAX_CR       :: 9;
+
+// ---------------------------------------------------------------- 1. JSON Schema Jump-Forward
+
+q4cd_js_in_string_phase :: (ph: int) -> bool #effects() {
+    return ph == JP_OBJ_KEY || ph == JP_OBJ_KEY_ESC || ph == JP_OBJ_KEY_HEX ||
+           ph == JP_STR_BODY || ph == JP_STR_ESC || ph == JP_STR_HEX ||
+           ph == JP_ENUM_BODY;
+}
+
+// Advances `st` through any zero-entropy deterministic continuation bytes (branching factor == 1).
+// Returns number of forced bytes written to `out_bytes[0..<ret]`.
+// Stops immediately if the schema is done, can legally finish (EOF is a branch), or has != 1 valid byte.
+q4_js_jump_forward :: (sc: [] JsSchema, st: [] JsState, out_bytes: [] u8, max_bytes: int) -> int #export_c #effects(all) {
+    if sc.count < 1 || st.count < 1 || !sc[0].valid { return 0; }
+    lim := max_bytes;
+    if lim > out_bytes.count { lim = out_bytes.count; }
+    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; }
+    if lim <= 0 { return 0; }
+
+    written := 0;
+    while written < lim {
+        if st[0].done { break; }
+        if js_can_finish(sc, st) { break; }
+        if st[0].top <= 0 { break; }
+        top_ph := st[0].stack[st[0].top - 1].phase;
+        // Never probe inside open-ended free string/number bodies where many bytes are valid:
+        if top_ph == JP_STR_BODY || top_ph == JP_STR_HEX || top_ph == JP_OBJ_KEY_HEX ||
+           top_ph == JP_INT_DIGITS || top_ph == JP_NUM_DIGITS || top_ph == JP_NUM_FRAC || top_ph == JP_NUM_EDIGITS {
+            break;
+        }
+        lo: int = ifx q4cd_js_in_string_phase(top_ph) then 0x20 else 0x21;
+        hi: int = 0x7E;
+        cnt := 0;
+        only_b: u8 = 0;
+        best_st: [1] JsState;
+        for b: lo..<(hi + 1) {
+            trial: [1] JsState;
+            trial[0] = st[0];
+            if js_step_byte(sc, trial[..], cast,trunc(u8) b) {
+                cnt += 1;
+                if cnt == 1 {
+                    only_b = cast,trunc(u8) b;
+                    best_st[0] = trial[0];
+                } else {
+                    break;
+                }
+            }
+        }
+        if cnt != 1 { break; }
+        st[0] = best_st[0];
+        out_bytes[written] = only_b;
+        written += 1;
+    }
+    return written;
+}
+
+// ---------------------------------------------------------------- 2. Coax Code Mode Automaton
+
+Q4CoaxState :: struct {
+    mode: int;             // Q4CM_PROSE or Q4CM_CODE
+    raw_code: bool;        // true = entire stream is Coax code (no ```coax fence needed)
+    lex: int;              // Q4CL_* lexical sub-state
+    fence_prog: int;       // Q4CF_* fence opener tracker in prose
+    close_ticks: int;      // consecutive '`' at line start inside Q4CM_CODE (0..3)
+    at_line_start: bool;   // true when only whitespace seen on current line
+    stmt_start: bool;      // true at start of statement / declaration (after start, ';', '{', '}', '\n')
+    after_empty_brack: bool; // true immediately after `[]` so contextual `const` is allowed
+    saw_lbrack: bool;      // true immediately after `[` (ignoring spaces)
+    after_for: bool;       // true immediately after `for` keyword (ignoring spaces) to ban C-style `for (`
+    prev_byte: u8;         // previous non-ws / immediate byte for operator rules
+    prev_raw: u8;          // immediate previous byte
+    op_eq_run: int;        // consecutive '=' count (forbids ===)
+    op_colon_run: int;     // consecutive ':' count (forbids :::)
+    op_bang_eq: bool;      // saw `!=` (forbids !==)
+    after_range_lt: bool;  // saw `..<` (forbids `..<=`)
+    comment_depth: int;    // nested /* ... */ depth
+    bc_prev: u8;           // prev byte inside block comment for /* and */
+    char_len: int;         // bytes consumed inside char literal
+    depth: int;            // delimiter stack depth
+    stack: [Q4CD_MAX_DEPTH] u8; // expected closing byte: ')', ']', '}'
+    word_len: int;         // current identifier / directive length
+    word: [Q4CD_MAX_WORD] u8;
+    word_at_stmt_start: bool;
+    word_after_empty_brack: bool;
+    code_blocks_seen: int;
+}
+
+q4cm_is_alpha :: (b: u8) -> bool #effects() {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+q4cm_is_digit :: (b: u8) -> bool #effects() {
+    return b >= '0' && b <= '9';
+}
+
+q4cm_is_ident :: (b: u8) -> bool #effects() {
+    return q4cm_is_alpha(b) || q4cm_is_digit(b);
+}
+
+q4cm_is_ws :: (b: u8) -> bool #effects() {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+q4cm_word_eq :: (w: [] const u8, wlen: int, lit: string) -> bool #effects(all) {
+    if wlen != lit.count { return false; }
+    for i: 0..<wlen {
+        if w[i] != lit[i] { return false; }
+    }
+    return true;
+}
+
+q4cm_word_is_prefix :: (w: [] const u8, wlen: int, lit: string) -> bool #effects(all) {
+    if wlen > lit.count { return false; }
+    for i: 0..<wlen {
+        if w[i] != lit[i] { return false; }
+    }
+    return true;
+}
+
+// Exact 25 Coax directives from `vendor/coax/coax/grammar.ebnf` (without leading '#').
+q4cm_dir_count :: () -> int #effects() { return 25; }
+
+q4cm_dir_name :: (idx: int) -> string #effects() {
+    if idx == 0  { return "assert"; }
+    if idx == 1  { return "authority"; }
+    if idx == 2  { return "counter"; }
+    if idx == 3  { return "depth"; }
+    if idx == 4  { return "effects"; }
+    if idx == 5  { return "export"; }
+    if idx == 6  { return "export_c"; }
+    if idx == 7  { return "flat"; }
+    if idx == 8  { return "forall"; }
+    if idx == 9  { return "foreign"; }
+    if idx == 10 { return "if"; }
+    if idx == 11 { return "import"; }
+    if idx == 12 { return "import_proto"; }
+    if idx == 13 { return "inline"; }
+    if idx == 14 { return "load"; }
+    if idx == 15 { return "module"; }
+    if idx == 16 { return "persisted"; }
+    if idx == 17 { return "pure"; }
+    if idx == 18 { return "run"; }
+    if idx == 19 { return "run_steps"; }
+    if idx == 20 { return "script"; }
+    if idx == 21 { return "script_api"; }
+    if idx == 22 { return "steps"; }
+    if idx == 23 { return "test"; }
+    return "transaction";
+}
+
+q4cm_dir_has_prefix :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    for i: 0..<q4cm_dir_count() {
+        if q4cm_word_is_prefix(w, wlen, q4cm_dir_name(i)) { return true; }
+    }
+    return false;
+}
+
+q4cm_dir_is_exact :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    for i: 0..<q4cm_dir_count() {
+        if q4cm_word_eq(w, wlen, q4cm_dir_name(i)) { return true; }
+    }
+    return false;
+}
+
+q4cm_dir_top_level_only :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    return q4cm_word_eq(w, wlen, "test") || q4cm_word_eq(w, wlen, "forall") ||
+           q4cm_word_eq(w, wlen, "authority") || q4cm_word_eq(w, wlen, "load") ||
+           q4cm_word_eq(w, wlen, "module") || q4cm_word_eq(w, wlen, "import") ||
+           q4cm_word_eq(w, wlen, "import_proto") || q4cm_word_eq(w, wlen, "export") ||
+           q4cm_word_eq(w, wlen, "run_steps") || q4cm_word_eq(w, wlen, "script") ||
+           q4cm_word_eq(w, wlen, "script_api");
+}
+
+// Foreign-language keywords that are never valid statement/declaration starters in Coax
+// when followed by whitespace (e.g. `fn foo`, `let x`, `mut x`, `def foo`, `pub struct`, `class Foo`).
+q4cm_is_foreign_stmt_kw :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    if q4cm_word_eq(w, wlen, "fn")        { return true; }
+    if q4cm_word_eq(w, wlen, "func")      { return true; }
+    if q4cm_word_eq(w, wlen, "function")  { return true; }
+    if q4cm_word_eq(w, wlen, "def")       { return true; }
+    if q4cm_word_eq(w, wlen, "let")       { return true; }
+    if q4cm_word_eq(w, wlen, "var")       { return true; }
+    if q4cm_word_eq(w, wlen, "mut")       { return true; }
+    if q4cm_word_eq(w, wlen, "pub")       { return true; }
+    if q4cm_word_eq(w, wlen, "class")     { return true; }
+    if q4cm_word_eq(w, wlen, "impl")      { return true; }
+    if q4cm_word_eq(w, wlen, "trait")     { return true; }
+    if q4cm_word_eq(w, wlen, "match")     { return true; }
+    if q4cm_word_eq(w, wlen, "elif")      { return true; }
+    if q4cm_word_eq(w, wlen, "elseif")    { return true; }
+    if q4cm_word_eq(w, wlen, "foreach")   { return true; }
+    if q4cm_word_eq(w, wlen, "typedef")   { return true; }
+    if q4cm_word_eq(w, wlen, "namespace") { return true; }
+    if q4cm_word_eq(w, wlen, "using")     { return true; }
+    if q4cm_word_eq(w, wlen, "interface") { return true; }
+    return false;
+}
+
+// Foreign value keywords (`None`, `True`, `False`, `nullptr`, `undefined`) that never exist in Coax.
+q4cm_is_foreign_val_kw :: (w: [] const u8, wlen: int) -> bool #effects(all) {
+    if q4cm_word_eq(w, wlen, "None")      { return true; }
+    if q4cm_word_eq(w, wlen, "True")      { return true; }
+    if q4cm_word_eq(w, wlen, "False")     { return true; }
+    if q4cm_word_eq(w, wlen, "nullptr")   { return true; }
+    if q4cm_word_eq(w, wlen, "undefined") { return true; }
+    return false;
+}
+
+q4cm_enter_code :: (st: [] Q4CoaxState) #effects(all) {
+    st[0].mode = Q4CM_CODE;
+    st[0].lex = Q4CL_NORMAL;
+    st[0].fence_prog = Q4CF_MID_LINE;
+    st[0].close_ticks = 0;
+    st[0].at_line_start = true;
+    st[0].stmt_start = true;
+    st[0].after_empty_brack = false;
+    st[0].saw_lbrack = false;
+    st[0].after_for = false;
+    st[0].prev_byte = 0;
+    st[0].prev_raw = '\n';
+    st[0].op_eq_run = 0;
+    st[0].op_colon_run = 0;
+    st[0].op_bang_eq = false;
+    st[0].after_range_lt = false;
+    st[0].comment_depth = 0;
+    st[0].bc_prev = 0;
+    st[0].char_len = 0;
+    st[0].depth = 0;
+    st[0].word_len = 0;
+    st[0].word_at_stmt_start = false;
+    st[0].word_after_empty_brack = false;
+    st[0].code_blocks_seen += 1;
+}
+
+q4_coax_reset :: (st: [] Q4CoaxState, raw_code: bool) -> int #export_c #effects(all) {
+    if st.count < 1 { return 0; }
+    zero: Q4CoaxState;
+    st[0] = zero;
+    st[0].raw_code = raw_code;
+    if raw_code {
+        q4cm_enter_code(st);
+    } else {
+        st[0].mode = Q4CM_PROSE;
+        st[0].fence_prog = Q4CF_LINE_START;
+        st[0].at_line_start = true;
+    }
+    return 1;
+}
+
+q4cm_flush_word :: (st: [] Q4CoaxState, next_b: u8) -> bool #effects(all) {
+    if st[0].word_len <= 0 { return true; }
+    wlen := st[0].word_len;
+    // `for (` is C/JS/Java syntax; Coax loops are always `for i: ...`
+    if next_b == '(' && q4cm_word_eq(st[0].word[..], wlen, "for") { return false; }
+    // `sizeof(` is C syntax; Coax uses `size_of(`
+    if next_b == '(' && q4cm_word_eq(st[0].word[..], wlen, "sizeof") { return false; }
+    // Foreign statement starters followed by space/tab (e.g. `fn foo`, `let x`, `mut y`, `const X`)
+    if (next_b == ' ' || next_b == '\t') && st[0].word_at_stmt_start {
+        if q4cm_is_foreign_stmt_kw(st[0].word[..], wlen) { return false; }
+        if q4cm_word_eq(st[0].word[..], wlen, "const") && !st[0].word_after_empty_brack { return false; }
+    }
+    // `mut ` inside parameter/declaration lists (e.g. `let mut`, `fn(mut x)`)
+    if (next_b == ' ' || next_b == '\t') && q4cm_word_eq(st[0].word[..], wlen, "mut") {
+        return false;
+    }
+    // Foreign literal values (`None`, `True`, `False`, `nullptr`, `undefined`) not followed by `.` or `(`
+    if next_b != '.' && next_b != '(' && q4cm_is_foreign_val_kw(st[0].word[..], wlen) {
+        return false;
+    }
+    // `else` leaves stmt_start true for `else if` / `else {`
+    was_else := q4cm_word_eq(st[0].word[..], wlen, "else");
+    was_for := q4cm_word_eq(st[0].word[..], wlen, "for");
+    st[0].word_len = 0;
+    st[0].word_at_stmt_start = false;
+    st[0].word_after_empty_brack = false;
+    st[0].after_for = was_for;
+    if !was_else { st[0].stmt_start = false; }
+    return true;
+}
+
+q4cm_step_prose :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
+    fp := st[0].fence_prog;
+    if fp == Q4CF_LINE_START {
+        if b == '`' { st[0].fence_prog = Q4CF_BT1; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else if b == ' ' || b == '\t' || b == '\r' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_BT1 {
+        if b == '`' { st[0].fence_prog = Q4CF_BT2; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_BT2 {
+        if b == '`' { st[0].fence_prog = Q4CF_BT3; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_BT3 {
+        if b == 'c' || b == 'C' { st[0].fence_prog = Q4CF_C; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_C {
+        if b == 'o' || b == 'O' { st[0].fence_prog = Q4CF_CO; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_CO {
+        if b == 'a' || b == 'A' { st[0].fence_prog = Q4CF_COA; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_COA {
+        if b == 'x' || b == 'X' { st[0].fence_prog = Q4CF_COAX; }
+        else if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+        else { st[0].fence_prog = Q4CF_MID_LINE; }
+        return true;
+    }
+    if fp == Q4CF_COAX {
+        if b == '\n' {
+            q4cm_enter_code(st);
+            return true;
+        }
+        if b == '\r' { st[0].fence_prog = Q4CF_COAX_CR; return true; }
+        if b == ' ' || b == '\t' { return true; }
+        st[0].fence_prog = Q4CF_MID_LINE;
+        return true;
+    }
+    if fp == Q4CF_COAX_CR {
+        if b == '\n' {
+            q4cm_enter_code(st);
+            return true;
+        }
+        st[0].fence_prog = Q4CF_MID_LINE;
+        return true;
+    }
+    // Q4CF_MID_LINE
+    if b == '\n' { st[0].fence_prog = Q4CF_LINE_START; }
+    return true;
+}
+
+q4cm_step_code :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
+    // Reject NUL or raw ASCII control bytes (except \t, \n, \r) inside Coax source
+    if b < 0x20 && b != '\t' && b != '\n' && b != '\r' { return false; }
+
+    // Closing fence ``` inside fenced mode (only legal in Q4CL_NORMAL, at line start, depth == 0)
+    if !st[0].raw_code && st[0].lex == Q4CL_NORMAL {
+        if st[0].close_ticks > 0 {
+            if b == '`' {
+                st[0].close_ticks += 1;
+                if st[0].close_ticks == 3 {
+                    st[0].mode = Q4CM_PROSE;
+                    st[0].fence_prog = Q4CF_MID_LINE;
+                    st[0].close_ticks = 0;
+                    st[0].at_line_start = false;
+                }
+                return true;
+            }
+            return false; // Backtick is not a legal Coax token outside ``` fence close
+        }
+        if b == '`' {
+            if st[0].at_line_start && st[0].depth == 0 && st[0].word_len == 0 {
+                st[0].close_ticks = 1;
+                return true;
+            }
+            return false;
+        }
+    } else if b == '`' && st[0].lex == Q4CL_NORMAL {
+        return false; // Backtick is never valid in raw Coax code
+    }
+
+    lex := st[0].lex;
+
+    // --- Line comment: //... until \n ---
+    if lex == Q4CL_LINE_COMMENT {
+        if b == '\n' {
+            st[0].lex = Q4CL_NORMAL;
+            st[0].at_line_start = true;
+            st[0].stmt_start = true;
+        }
+        st[0].prev_raw = b;
+        return true;
+    }
+
+    // --- Nested block comment: /* ... */ ---
+    if lex == Q4CL_BLOCK_COMMENT {
+        if st[0].bc_prev == '/' && b == '*' {
+            st[0].comment_depth += 1;
+            st[0].bc_prev = 0;
+        } else if st[0].bc_prev == '*' && b == '/' {
+            st[0].comment_depth -= 1;
+            st[0].bc_prev = 0;
+            if st[0].comment_depth <= 0 {
+                st[0].comment_depth = 0;
+                st[0].lex = Q4CL_NORMAL;
+            }
+        } else {
+            st[0].bc_prev = b;
+        }
+        if b == '\n' { st[0].at_line_start = true; }
+        st[0].prev_raw = b;
+        return true;
+    }
+
+    // --- String literal: "..." ---
+    if lex == Q4CL_STRING {
+        if b == '\n' || b == '\r' { return false; }
+        if b == '\\' { st[0].lex = Q4CL_STRING_ESC; st[0].prev_raw = b; return true; }
+        if b == '"' { st[0].lex = Q4CL_NORMAL; st[0].prev_byte = '"'; st[0].prev_raw = b; return true; }
+        st[0].prev_raw = b;
+        return true;
+    }
+    if lex == Q4CL_STRING_ESC {
+        if b == '"' || b == '\\' || b == 'n' || b == 'r' || b == 't' || b == '0' || b == 'x' || b == 'u' || b == '\'' {
+            st[0].lex = Q4CL_STRING;
+            st[0].prev_raw = b;
+            return true;
+        }
+        return false;
+    }
+
+    // --- Char literal: 'a' or '\n' ---
+    if lex == Q4CL_CHAR {
+        if b == '\n' || b == '\r' { return false; }
+        if st[0].char_len == 0 {
+            if b == '\'' { return false; } // empty '' invalid
+            if b == '\\' { st[0].lex = Q4CL_CHAR_ESC; st[0].char_len = 1; st[0].prev_raw = b; return true; }
+            st[0].char_len = 1;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if b == '\'' {
+            st[0].lex = Q4CL_NORMAL;
+            st[0].char_len = 0;
+            st[0].prev_byte = '\'';
+            st[0].prev_raw = b;
+            return true;
+        }
+        return false;
+    }
+    if lex == Q4CL_CHAR_ESC {
+        if b == '\'' || b == '\\' || b == 'n' || b == 'r' || b == 't' || b == '0' || b == '"' {
+            st[0].lex = Q4CL_CHAR;
+            st[0].prev_raw = b;
+            return true;
+        }
+        return false;
+    }
+
+    // --- Number dot & range disambiguation (`1.` forbidden; `0..` forces `<`) ---
+    if lex == Q4CL_NUM_DOT {
+        if q4cm_is_digit(b) {
+            st[0].lex = Q4CL_NORMAL;
+            st[0].prev_byte = b;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if b == '.' {
+            st[0].lex = Q4CL_NUM_DOTDOT;
+            st[0].prev_byte = '.';
+            st[0].prev_raw = '.';
+            return true;
+        }
+        return false; // `1. ` or `1.)` is illegal in Coax
+    }
+    if lex == Q4CL_NUM_DOTDOT {
+        if b == '<' {
+            st[0].lex = Q4CL_NORMAL;
+            st[0].after_range_lt = true;
+            st[0].prev_byte = '<';
+            st[0].prev_raw = '<';
+            return true;
+        }
+        return false; // `0..=` or `0.. ` is illegal in Coax; only `..<` exists!
+    }
+
+    // --- `#directive` matching against exact 25 Coax directives ---
+    if lex == Q4CL_DIRECTIVE {
+        if q4cm_is_ident(b) {
+            if st[0].word_len >= Q4CD_MAX_WORD { return false; }
+            st[0].word[st[0].word_len] = b;
+            st[0].word_len += 1;
+            if !q4cm_dir_has_prefix(st[0].word[..], st[0].word_len) { return false; }
+            if st[0].depth > 0 && q4cm_dir_top_level_only(st[0].word[..], st[0].word_len) {
+                return false; // `#test`, `#forall`, `#authority`, `#load`, etc. are top-level only (E0205)
+            }
+            st[0].prev_byte = b;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if !q4cm_dir_is_exact(st[0].word[..], st[0].word_len) { return false; }
+        if st[0].depth > 0 && q4cm_dir_top_level_only(st[0].word[..], st[0].word_len) { return false; }
+        st[0].word_len = 0;
+        st[0].lex = Q4CL_NORMAL;
+        // Fall through to process delimiter byte `b` in Q4CL_NORMAL!
+    }
+
+    // --- Number integer scan (watches for `.` to enter Q4CL_NUM_DOT) ---
+    if st[0].lex == Q4CL_NUM_INT {
+        if q4cm_is_digit(b) || b == '_' || b == 'x' || b == 'X' || b == 'b' || b == 'B' ||
+           (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == 'e' || b == 'E' {
+            st[0].prev_byte = b;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if b == '.' {
+            st[0].lex = Q4CL_NUM_DOT;
+            st[0].prev_byte = '.';
+            st[0].prev_raw = '.';
+            return true;
+        }
+        st[0].lex = Q4CL_NORMAL;
+        // Fall through to process `b` in Q4CL_NORMAL!
+    }
+
+    // --- Q4CL_NORMAL ---
+    // Detect `//` and `/*` comment entry right after `/`
+    if st[0].prev_raw == '/' && st[0].word_len == 0 {
+        if b == '/' {
+            st[0].lex = Q4CL_LINE_COMMENT;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if b == '*' {
+            st[0].lex = Q4CL_BLOCK_COMMENT;
+            st[0].comment_depth = 1;
+            st[0].bc_prev = 0;
+            st[0].prev_raw = b;
+            return true;
+        }
+    }
+
+    // Identifier continuation or start
+    if st[0].word_len > 0 {
+        if q4cm_is_ident(b) {
+            if st[0].word_len < Q4CD_MAX_WORD {
+                st[0].word[st[0].word_len] = b;
+                st[0].word_len += 1;
+            }
+            st[0].at_line_start = false;
+            st[0].after_empty_brack = false;
+            st[0].saw_lbrack = false;
+            st[0].prev_byte = b;
+            st[0].prev_raw = b;
+            return true;
+        }
+        if !q4cm_flush_word(st, b) { return false; }
+    } else if q4cm_is_alpha(b) {
+        st[0].word[0] = b;
+        st[0].word_len = 1;
+        st[0].word_at_stmt_start = st[0].stmt_start;
+        st[0].word_after_empty_brack = st[0].after_empty_brack;
+        st[0].at_line_start = false;
+        st[0].op_eq_run = 0;
+        st[0].op_colon_run = 0;
+        st[0].op_bang_eq = false;
+        st[0].saw_lbrack = false;
+        st[0].after_for = false;
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    } else if q4cm_is_digit(b) {
+        st[0].lex = Q4CL_NUM_INT;
+        st[0].at_line_start = false;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].after_for = false;
+        st[0].op_eq_run = 0;
+        st[0].op_colon_run = 0;
+        st[0].op_bang_eq = false;
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    }
+
+    // Whitespace
+    if q4cm_is_ws(b) {
+        if b == '\n' {
+            st[0].at_line_start = true;
+            // Newline after `{`, `}`, `;`, or empty line keeps stmt_start true
+            if st[0].prev_byte == ';' || st[0].prev_byte == '{' || st[0].prev_byte == '}' || st[0].prev_byte == 0 {
+                st[0].stmt_start = true;
+            }
+        }
+        st[0].op_eq_run = 0;
+        st[0].op_colon_run = 0;
+        st[0].op_bang_eq = false;
+        st[0].prev_raw = b;
+        return true;
+    }
+
+    st[0].at_line_start = false;
+
+    // Invalid foreign operators: `=>`, `===`, `!==`, `:::`, `..<=`
+    if b == '>' && st[0].prev_raw == '=' { return false; } // `=>` is Rust/JS
+    if b == '=' {
+        if st[0].after_range_lt { return false; } // `..<=` is illegal (ranges are strictly `..<`)
+        if st[0].op_bang_eq { return false; } // `!==`
+        if st[0].op_eq_run >= 2 { return false; } // `===`
+        if st[0].prev_raw == '!' { st[0].op_bang_eq = true; }
+        st[0].op_eq_run += 1;
+        st[0].op_colon_run = 0;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].after_range_lt = false;
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    }
+    st[0].op_eq_run = 0;
+    st[0].op_bang_eq = false;
+    st[0].after_range_lt = false;
+
+    if b == ':' {
+        if st[0].op_colon_run >= 2 { return false; } // `:::`
+        st[0].op_colon_run += 1;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    }
+    st[0].op_colon_run = 0;
+
+    // Reject illegal characters in Coax code outside strings/comments
+    if b == '~' || b == '$' && st[0].depth == 0 && st[0].prev_byte == 0 {
+        if b == '~' { return false; }
+    }
+    if b == '\\' { return false; }
+
+    // `#directive` entry
+    if b == '#' {
+        st[0].lex = Q4CL_DIRECTIVE;
+        st[0].word_len = 0;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].prev_byte = '#';
+        st[0].prev_raw = '#';
+        return true;
+    }
+
+    // String & char literal entry
+    if b == '"' {
+        st[0].lex = Q4CL_STRING;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].prev_byte = '"';
+        st[0].prev_raw = '"';
+        return true;
+    }
+    if b == '\'' {
+        st[0].lex = Q4CL_CHAR;
+        st[0].char_len = 0;
+        st[0].stmt_start = false;
+        st[0].after_empty_brack = false;
+        st[0].saw_lbrack = false;
+        st[0].prev_byte = '\'';
+        st[0].prev_raw = '\'';
+        return true;
+    }
+
+    // Balanced delimiter stack: `(` / `[` / `{`
+    if b == '(' || b == '[' || b == '{' {
+        if b == '(' && st[0].after_for { return false; } // C-style `for (` banned in Coax
+        if st[0].depth >= Q4CD_MAX_DEPTH { return false; }
+        closer: u8 = ifx b == '(' then cast(u8) ')' else ifx b == '[' then cast(u8) ']' else cast(u8) '}';
+        st[0].stack[st[0].depth] = closer;
+        st[0].depth += 1;
+        st[0].saw_lbrack = (b == '[');
+        st[0].after_empty_brack = false;
+        st[0].after_for = false;
+        st[0].stmt_start = (b == '{');
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    }
+    if b == ')' || b == ']' || b == '}' {
+        if st[0].depth <= 0 { return false; }
+        if st[0].stack[st[0].depth - 1] != b { return false; }
+        st[0].depth -= 1;
+        st[0].after_empty_brack = (b == ']' && st[0].saw_lbrack);
+        st[0].saw_lbrack = false;
+        st[0].stmt_start = (b == '}');
+        st[0].prev_byte = b;
+        st[0].prev_raw = b;
+        return true;
+    }
+
+    // `;` resets stmt_start
+    st[0].stmt_start = (b == ';');
+    st[0].after_empty_brack = false;
+    st[0].saw_lbrack = false;
+    st[0].after_for = false;
+    st[0].prev_byte = b;
+    st[0].prev_raw = b;
+    return true;
+}
+
+q4_coax_step_byte :: (st: [] Q4CoaxState, b: u8) -> bool #effects(all) {
+    if st.count < 1 { return false; }
+    if st[0].mode == Q4CM_PROSE {
+        return q4cm_step_prose(st, b);
+    }
+    return q4cm_step_code(st, b);
+}
+
+q4_coax_step :: (st: [] Q4CoaxState, piece: string) -> int #export_c #effects(all) {
+    if st.count < 1 { return 0; }
+    for b: piece {
+        if !q4_coax_step_byte(st, b) { return 0; }
+    }
+    return 1;
+}
+
+q4_coax_can_finish :: (st: [] Q4CoaxState) -> int #export_c #effects(all) {
+    if st.count < 1 { return 0; }
+    if st[0].mode == Q4CM_PROSE { return 1; }
+    if !st[0].raw_code { return 0; } // Must close ```coax fence before EOG
+    if st[0].depth != 0 { return 0; }
+    if st[0].lex != Q4CL_NORMAL && st[0].lex != Q4CL_LINE_COMMENT && st[0].lex != Q4CL_NUM_INT { return 0; }
+    if st[0].word_len > 0 && q4cm_is_foreign_val_kw(st[0].word[..], st[0].word_len) { return 0; }
+    return 1;
+}
+
+q4_coax_is_in_code :: (st: [] Q4CoaxState) -> int #export_c #effects(all) {
+    if st.count < 1 { return 0; }
+    return ifx st[0].mode == Q4CM_CODE then 1 else 0;
+}
+
+// Deterministic Coax jump-forward:
+//   - After `<digits>..` (Q4CL_NUM_DOTDOT) -> emits '<'
+//   - Inside `#directive` (Q4CL_DIRECTIVE) -> when the typed prefix uniquely identifies
+//     exactly ONE of the 25 Coax directives, emits the remaining directive bytes!
+q4_coax_jump_forward :: (st: [] Q4CoaxState, out_bytes: [] u8, max_bytes: int) -> int #export_c #effects(all) {
+    if st.count < 1 || st[0].mode != Q4CM_CODE { return 0; }
+    lim := max_bytes;
+    if lim > out_bytes.count { lim = out_bytes.count; }
+    if lim > Q4CD_MAX_JUMP { lim = Q4CD_MAX_JUMP; }
+    if lim <= 0 { return 0; }
+
+    if st[0].lex == Q4CL_NUM_DOTDOT {
+        if q4_coax_step_byte(st, '<') {
+            out_bytes[0] = '<';
+            return 1;
+        }
+        return 0;
+    }
+
+    if st[0].lex == Q4CL_DIRECTIVE && st[0].word_len >= 2 {
+        match_idx := -1;
+        matches := 0;
+        for i: 0..<q4cm_dir_count() {
+            if q4cm_word_is_prefix(st[0].word[..], st[0].word_len, q4cm_dir_name(i)) {
+                match_idx = i;
+                matches += 1;
+            }
+        }
+        if matches == 1 && match_idx >= 0 {
+            full := q4cm_dir_name(match_idx);
+            rem := full.count - st[0].word_len;
+            if rem > 0 && rem <= lim {
+                written := 0;
+                start := st[0].word_len;
+                for k: start..<full.count {
+                    c := full[k];
+                    if !q4_coax_step_byte(st, c) { break; }
+                    out_bytes[written] = c;
+                    written += 1;
+                }
+                return written;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- checks
+
+q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
+    st: [1] Q4CoaxState;
+    if q4_coax_reset(st[..], raw_code) != 1 { return false; }
+    if q4_coax_step(st[..], text) != 1 { return false; }
+    return q4_coax_can_finish(st[..]) == 1;
+}
+
+#test "q4_js_jump_forward skips deterministic JSON Schema keys, colons, quotes, enums, and literals" {
+    schema := "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"PASS\",\"FAIL\"]},\"score\":{\"type\":\"integer\"}},\"required\":[\"verdict\",\"score\"],\"additionalProperties\":false}";
+    sc: [1] JsSchema;
+    #assert ink_js_compile_schema(sc[..], schema) == 1;
+    st: [1] JsState;
+    #assert ink_js_reset(sc[..], st[..]) == 1;
+
+    buf: [64] u8;
+    // At start of non-nullable required object: `{"` is uniquely forced!
+    n0 := q4_js_jump_forward(sc[..], st[..], buf[..], 64);
+    #assert n0 == 2 && buf[0] == '{' && buf[1] == '"';
+
+    // Model picks 'v' -> `erdict":"` (9 bytes) is uniquely forced!
+    #assert ink_js_step(sc[..], st[..], "v") == 1;
+    n1 := q4_js_jump_forward(sc[..], st[..], buf[..], 64);
+    #assert n1 == 9 && cast(string) buf[0..<9] == "erdict\":\"";
+
+    // Model picks 'P' -> `ASS","score":` (13 bytes) is uniquely forced!
+    #assert ink_js_step(sc[..], st[..], "P") == 1;
+    n2 := q4_js_jump_forward(sc[..], st[..], buf[..], 64);
+    #assert n2 == 13 && cast(string) buf[0..<13] == "ASS\",\"score\":";
+
+    // Model writes integer 42 -> after closing `}` schema is done and jump returns 0
+    #assert ink_js_step(sc[..], st[..], "42}") == 1;
+    #assert ink_js_is_done(st[..]) == 1;
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], 64) == 0;
+
+    // Single-property boolean object: `{"ok":` is forced right from the start!
+    sc1: [1] JsSchema;
+    #assert ink_js_compile_schema(sc1[..], "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}") == 1;
+    #assert ink_js_reset(sc1[..], st[..]) == 1;
+    n3 := q4_js_jump_forward(sc1[..], st[..], buf[..], 64);
+    #assert n3 == 6 && cast(string) buf[0..<6] == "{\"ok\":";
+    // Model picks 't' -> `rue}` (4 bytes) is uniquely forced all the way to done!
+    #assert ink_js_step(sc1[..], st[..], "t") == 1;
+    n4 := q4_js_jump_forward(sc1[..], st[..], buf[..], 64);
+    #assert n4 == 4 && cast(string) buf[0..<4] == "rue}" && ink_js_is_done(st[..]) == 1;
+
+    // Boundary refusals
+    bad_sc: [1] JsSchema;
+    #assert q4_js_jump_forward(bad_sc[..], st[..], buf[..], 64) == 0;
+    #assert q4_js_jump_forward(sc[0..<0], st[..], buf[..], 64) == 0;
+    #assert q4_js_jump_forward(sc[..], st[0..<0], buf[..], 64) == 0;
+    #assert q4_js_jump_forward(sc[..], st[..], buf[..], 0) == 0;
+}
+
+#test "q4_coax_step accepts valid Coax code and rejects foreign syntax, bad directives, unbalanced delimiters, and 1. floats" {
+    // Valid fenced Coax with #authority, struct, enum, switch, nested block comment, 0..<n, [] const, cast, #test
+    good := "Here is the Coax module:\n```coax\n#authority;\n/* outer /* nested */ comment */\nStatus :: enum u8 { ok; bad; }\nPair :: struct { a: int = 0; b: f32 = 1.5f32; }\nsum_range :: (xs: [] const int) -> int #effects(all) {\n    acc := 0;\n    for i: 0..<xs.count {\n        acc += xs[i];\n    }\n    c := '\\n';\n    s := \"hi\\n\";\n    _ := cast(u8) c;\n    return acc;\n}\n#test \"sums\" {\n    arr := [3] int.[1, 2, 3];\n    #assert sum_range(arr[..]) == 6;\n}\n```\nDone!\n";
+    #assert q4cm_accepts(false, good);
+
+    // Unconstrained prose can freely contain Rust/Python/JS words outside ```coax
+    #assert q4cm_accepts(false, "Unlike `fn foo()` or `let mut x = 1;`, Coax uses `foo :: ()`.\n```coax\nfoo :: () -> int { return 1; }\n```\n");
+
+    // Raw code mode accepts valid Coax directly
+    #assert q4cm_accepts(true, "#authority;\nadd :: (a: int, b: int) -> int #pure { return a + b; }\n");
+
+    // Reject foreign keywords inside Coax code
+    #assert !q4cm_accepts(true, "fn add(a: int) -> int { return a; }\n");
+    #assert !q4cm_accepts(true, "let x := 5;\n");
+    #assert !q4cm_accepts(true, "foo :: () { var x := 1; }\n");
+    #assert !q4cm_accepts(true, "foo :: (mut x: int) {}\n");
+    #assert !q4cm_accepts(true, "def foo(): return 1\n");
+    #assert !q4cm_accepts(true, "pub struct Foo {}\n");
+    #assert !q4cm_accepts(true, "foo :: () { for (i := 0; i < 10; i += 1) {} }\n");
+    #assert !q4cm_accepts(true, "foo :: () -> int { return sizeof(int); }\n");
+    #assert !q4cm_accepts(true, "foo :: () -> bool { return True; }\n");
+    #assert !q4cm_accepts(true, "foo :: () { const x := 1; }\n");
+
+    // Contextual `const` after `[]` IS accepted!
+    #assert q4cm_accepts(true, "foo :: (xs: [] const u8) -> int { return xs.count; }\n");
+
+    // Reject foreign operators (`=>`, `===`, `!==`, `..=`, `..<=`, `:::`) and trailing-dot floats (`1. `)
+    #assert !q4cm_accepts(true, "foo :: () { x := 1 => 2; }\n");
+    #assert !q4cm_accepts(true, "foo :: () -> bool { return 1 === 1; }\n");
+    #assert !q4cm_accepts(true, "foo :: () -> bool { return 1 !== 2; }\n");
+    #assert !q4cm_accepts(true, "foo :: () { for i: 0..=10 {} }\n");
+    #assert !q4cm_accepts(true, "foo :: () { for i: 0..<=10 {} }\n");
+    #assert !q4cm_accepts(true, "foo :: () -> f64 { return 1. ; }\n");
+    #assert !q4cm_accepts(true, "X ::: 1;\n");
+
+    // Reject top-level-only directives nested inside blocks (E0205)
+    #assert !q4cm_accepts(true, "#test \"outer\" { #forall x: 0..<5 { #assert x >= 0; } }\n");
+    #assert !q4cm_accepts(true, "foo :: () { #test \"bad\" {} }\n");
+
+    // Reject unknown #directives; accept valid ones
+    #assert !q4cm_accepts(true, "#include \"stdio.h\"\n");
+    #assert !q4cm_accepts(true, "#pragma once\n");
+    #assert q4cm_accepts(true, "#load \"a.coax\";\n#export foo;\nfoo :: () #inline #pure {}\n");
+
+    // Reject unbalanced delimiters or closing fence inside unclosed brace/string
+    #assert !q4cm_accepts(true, "foo :: () { return (1 + 2]; }\n");
+    #assert !q4cm_accepts(true, "foo :: () { return 1;\n");
+    #assert !q4cm_accepts(false, "```coax\nfoo :: () {\n```\n");
+    #assert !q4cm_accepts(false, "```coax\nfoo :: () { return 1; }\n"); // unclosed fence
+    #assert !q4cm_accepts(true, "foo :: () { s := \"bad\n\"; }\n");
+    #assert !q4cm_accepts(true, "foo :: () { c := ''; }\n");
+}
+
+#test "q4_coax_jump_forward completes 0..< and unique #directive prefixes" {
+    st: [1] Q4CoaxState;
+    buf: [64] u8;
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_is_in_code(st[..]) == 1;
+
+    // `#auth` uniquely identifies `#authority` -> jump-forwards `ority` (5 bytes)
+    #assert q4_coax_step(st[..], "#auth") == 1;
+    n1 := q4_coax_jump_forward(st[..], buf[..], 64);
+    #assert n1 == 5 && cast(string) buf[0..<5] == "ority";
+    #assert q4_coax_step(st[..], ";\nf :: () { for i: 0..") == 1;
+
+    // `0..` uniquely forces `<`
+    n2 := q4_coax_jump_forward(st[..], buf[..], 64);
+    #assert n2 == 1 && buf[0] == '<';
+    #assert q4_coax_step(st[..], "10 {} }\n") == 1;
+    #assert q4_coax_can_finish(st[..]) == 1;
+
+    // Ambiguous `#ex` (`#export` vs `#export_c`) does NOT jump-forward
+    #assert q4_coax_reset(st[..], true) == 1;
+    #assert q4_coax_step(st[..], "#ex") == 1;
+    #assert q4_coax_jump_forward(st[..], buf[..], 64) == 0;
+}

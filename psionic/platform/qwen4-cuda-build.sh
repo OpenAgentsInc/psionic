@@ -7899,6 +7899,7 @@ else
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
+#load "$repo/psionic/lib/qwen4/constrained-decode.coax";
 #load "$repo/psionic/lib/qwen4/dflash.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
 #load "$repo/psionic/lib/qwen4/hw-policy.coax";
