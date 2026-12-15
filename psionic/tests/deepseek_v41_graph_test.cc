@@ -1491,6 +1491,40 @@ static int test_streaming_loader_and_single_shard_engram(void) {
         }
     }
     CHECK(pt_deepseek_tpu_weights_destroy(&weights_bf) == PT_OK);
+
+    lopts.fp8_moe = true;
+    PtDeepseekTpuWeights weights_fm;
+    CHECK(pt_deepseek_tpu_stream_load(dir.c_str(), &cfg, &lopts, &weights_fm, err, sizeof(err)) == PT_OK);
+    CHECK(weights_fm.fp8_moe && weights_fm.fp8_moe_ovf == 0);
+    const size_t e_slot = (size_t)(cfg.experts / lopts.ep_ways);
+    std::vector<uint8_t> got_w1_f8((size_t)cfg.n_layers * e_slot * (size_t)cfg.moe_inter * (size_t)cfg.hidden);
+    uint8_t got_w1_sc = 99;
+    CHECK(pt_download_buffer(weights_fm.slots[PT_DS41_ARG_MOE_W1_P].dev[0], got_w1_f8.data(), got_w1_f8.size()) == PT_OK);
+    CHECK(pt_download_buffer(weights_fm.slots[PT_DS41_ARG_MOE_W1_S].dev[0], &got_w1_sc, 1) == PT_OK);
+    CHECK(got_w1_sc == 0);
+    GraphStTensor e0_w1_w = make_gst("layers.0.ffn.experts.0.w1.weight", "I8", {cfg.moe_inter, cfg.hidden / 2}, 1, 50);
+    GraphStTensor e0_w1_s = make_gst("layers.0.ffn.experts.0.w1.scale", "F8_E8M0", {cfg.moe_inter, cfg.hidden / 32}, 1, 50);
+    for (int64_t r = 0; r < cfg.moe_inter; r++) {
+        for (int64_t c = 0; c < cfg.hidden; c++) {
+            uint8_t pb = e0_w1_w.bytes[(size_t)(r * (cfg.hidden / 2) + (c / 2))];
+            uint8_t nib = (c & 1) ? (uint8_t)(pb >> 4) : (uint8_t)(pb & 0x0Fu);
+            uint8_t sc = e0_w1_s.bytes[(size_t)(r * (cfg.hidden / 32) + (c / 32))];
+            float want_f = 0.0f;
+            CHECK(pt_deepseek_fp4e2m1_ue8m0_to_f32(nib, sc, &want_f));
+            uint8_t f8 = got_w1_f8[(size_t)(r * cfg.hidden + c)];
+            uint32_t s_bit = (uint32_t)(f8 >> 7), e_bits = (uint32_t)((f8 >> 2) & 0x1Fu), m_bits = (uint32_t)(f8 & 3u);
+            float got_f = 0.0f;
+            if (e_bits != 0u) {
+                uint32_t u = (s_bit << 31) | ((e_bits + (127u - 15u)) << 23) | (m_bits << 21);
+                memcpy(&got_f, &u, 4);
+            } else if (m_bits != 0u) {
+                got_f = ldexpf((float)m_bits, -16) * (s_bit ? -1.0f : 1.0f);
+            }
+            got_f *= 0.015625f;
+            CHECK(fabsf(got_f - want_f) == 0.0f);
+        }
+    }
+    CHECK(pt_deepseek_tpu_weights_destroy(&weights_fm) == PT_OK);
     (void)unlink(f_bb.c_str());
     (void)unlink(f_ep.c_str());
     (void)unlink((dir + "/model.safetensors.index.json").c_str());

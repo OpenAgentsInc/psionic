@@ -797,6 +797,7 @@ struct Ds41CliCfg {
     bool use_cache = true;
     bool host_order = true;
     bool bf16_dense = true;
+    int fp8_moe = -1; /* -1 => auto (enable lossless 2^6-biased f8E5M2 MoE when HBM fits); 0/1 override */
     bool engram_ici_sum = true;
     int sharded_engram = -1; /* -1 => auto (enabled when num_nodes>=2 & remote or multi-host); 0/1 override */
     int io_threads = 64;
@@ -1236,6 +1237,19 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         }
     }
 
+    if (eng.cfg.fp8_moe >= 0) {
+        eng.gcfg.fp8_moe = (eng.cfg.fp8_moe > 0);
+    } else {
+        const int64_t e_slot = tpu_ds41_experts_per_replica(eng.gcfg);
+        const int64_t mi_slot = (eng.gcfg.ep_ways > 1) ? eng.gcfg.moe_inter : (eng.gcfg.moe_inter / eng.gcfg.tp_ways);
+        const int64_t de_slot = (eng.gcfg.ep_ways > 1) ? (eng.gcfg.dspark_experts / eng.gcfg.ep_ways) : eng.gcfg.dspark_experts;
+        const int64_t main_moe_elems = eng.gcfg.n_layers * e_slot * 3LL * mi_slot * eng.gcfg.hidden;
+        const int64_t dsp_moe_elems = want_dspark ? (eng.gcfg.dspark_layers * de_slot * 3LL * mi_slot * eng.gcfg.hidden) : 0LL;
+        const int64_t fp8_moe_delta = ((main_moe_elems + dsp_moe_elems) * 15LL) / 32LL;
+        const int64_t base_non_scratch = std::max<int64_t>(0LL, eng.hbm_budget.per_device_total_bytes - 2147483648LL);
+        eng.gcfg.fp8_moe = (base_non_scratch + fp8_moe_delta + 1342177280LL <= eng.info.hbm_allocatable_bytes);
+    }
+
     std::vector<int64_t> topo_ids;
     if (eng.cfg.host_order && eng.cfg.num_nodes > 1 && total_reps == (int64_t)total_devs) {
         topo_ids.resize((size_t)total_reps);
@@ -1250,10 +1264,11 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
 
     if (eng.cfg.node_id == 0) {
         fprintf(stderr,
-                "[psionic-deepseek-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%lld ep=%lld prefill_chunk=%d topo=%s hbm=%.2f GiB\n",
+                "[psionic-deepseek-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%lld ep=%lld prefill_chunk=%d fp8_moe=%d topo=%s hbm=%.2f GiB\n",
                 eng.info.api_major, eng.info.api_minor, eng.info.device_kind, eng.info.platform_version,
                 eng.info.num_devices, eng.info.num_addressable_devices,
                 (long long)eng.gcfg.tp_ways, (long long)eng.gcfg.ep_ways, eng.cfg.prefill_chunk,
+                eng.gcfg.fp8_moe ? 1 : 0,
                 topo_n > 0 ? "host_cube" : "default",
                 (double)eng.info.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
         fflush(stderr);
@@ -1268,16 +1283,18 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         ? tpu_ds41_emit_dep_decode_step_module(out_v, eng.gcfg, coax_cstr("auto"))
         : tpu_ds41_emit_decode_step_module(out_v, eng.gcfg, coax_cstr("auto"));
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-    char dtag[96];
+    char dtag[112];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_v6",
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                  (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
-                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                 eng.gcfg.fp8_moe ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_v6",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
-                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                 eng.gcfg.fp8_moe ? 1 : 0);
     }
     PtStatus st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                          dtag, (int)total_reps,
@@ -1290,9 +1307,10 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     total_compile_s += sec;
     (void)pt_executable_get_compiled_memory_stats(eng.exec_decode, &eng.decode_mem);
     if (eng.cfg.node_id == 0) {
-        fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, B=%lld, b_local=%lld, code=%lld B, alias=%lld B)\n",
+        fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, B=%lld, b_local=%lld, code=%lld B, temp=%lld B, alias=%lld B)\n",
                 dtag, sec, hit ? 1 : 0, (long long)eng.gcfg.batch, (long long)tpu_ds41_local_batch(eng.gcfg),
-                (long long)eng.decode_mem.generated_code_bytes, (long long)eng.decode_mem.alias_bytes);
+                (long long)eng.decode_mem.generated_code_bytes, (long long)eng.decode_mem.temp_bytes,
+                (long long)eng.decode_mem.alias_bytes);
         fflush(stderr);
     }
 
@@ -1362,11 +1380,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char ptag[96];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
+        char ptag[112];
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
-                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                 eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     ptag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1401,11 +1420,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-            char sctag[96];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
+            char sctag[112];
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                      sc_len, (long long)kv_b_main,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
-                     eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                     eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                     eng.gcfg.fp8_moe ? 1 : 0);
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         sctag, (int)total_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1430,11 +1450,12 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char sltag[96];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
+        char sltag[112];
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                  (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
                  eng.gcfg.engram_ici_sum ? 1 : 0,
-                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                 eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     sltag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1467,10 +1488,11 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char vtag[96];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_v6",
+        char vtag[112];
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v6_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v7",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
-                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0);
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
+                 eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     vtag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1482,17 +1504,19 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         total_compile_s += sec;
         (void)pt_executable_get_compiled_memory_stats(eng.exec_verify, &eng.verify_mem);
         if (eng.cfg.node_id == 0) {
-            fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d)\n",
-                    vtag, sec, hit ? 1 : 0);
+            fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, code=%lld B, temp=%lld B)\n",
+                    vtag, sec, hit ? 1 : 0,
+                    (long long)eng.verify_mem.generated_code_bytes,
+                    (long long)eng.verify_mem.temp_bytes);
             fflush(stderr);
         }
 
         /* 3-layer DSpark block-5 drafter (b=1) */
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dstag[96];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_v6",
-                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
+        char dstag[112];
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v7",
+                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1522,9 +1546,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dfutag[96];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_v6",
-                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0);
+        char dfutag[112];
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_dspark_followup_v6_b1_bf%d_f4%d_fm%d_v7",
+                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1722,6 +1746,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     lopts.num_dspark_param_layouts = want_dspark ? n_dlay : 0;
     lopts.eng_proj_shard_path = eng.cfg.eng_proj_shard_path.empty() ? nullptr : eng.cfg.eng_proj_shard_path.c_str();
     lopts.bf16_dense = eng.gcfg.bf16_dense;
+    lopts.fp8_moe = eng.gcfg.fp8_moe;
     lopts.node_id = eng.cfg.node_id;
     lopts.num_nodes = eng.cfg.num_nodes;
     lopts.io_threads = (eng_thread_started[0] || eng_thread_started[1])
@@ -1765,9 +1790,10 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     (void)pt_device_memory_stats(0, &hbm_used, &hbm_lim);
     eng.prom.hbm_used_bytes.store(hbm_used, std::memory_order_relaxed);
     eng.prom.hbm_limit_bytes.store(hbm_lim, std::memory_order_relaxed);
-    fprintf(stderr, "[psionic-deepseek-tpu] node %d uploaded %.2f GiB/dev in %.2fs (dspark=%s, HBM live=%.2f / %.2f GiB)\n",
+    fprintf(stderr, "[psionic-deepseek-tpu] node %d uploaded %.2f GiB/dev in %.2fs (dspark=%s, fp8_moe=%d, f8_ovf=%llu, HBM live=%.2f / %.2f GiB)\n",
             eng.cfg.node_id, (double)eng.weights.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
             eng.weights.load_seconds, eng.dspark_active ? "on" : "off",
+            eng.weights.fp8_moe ? 1 : 0, (unsigned long long)eng.weights.fp8_moe_ovf,
             (double)hbm_used / (1024.0 * 1024.0 * 1024.0),
             (double)hbm_lim / (1024.0 * 1024.0 * 1024.0));
     fflush(stderr);
@@ -5641,6 +5667,8 @@ int main(int argc, char **argv) {
         else if (a == "--host-order") cfg.host_order = true;
         else if (a == "--no-bf16-dense") cfg.bf16_dense = false;
         else if (a == "--bf16-dense") cfg.bf16_dense = true;
+        else if (a == "--no-fp8-moe") cfg.fp8_moe = 0;
+        else if (a == "--fp8-moe") cfg.fp8_moe = 1;
         else if (a == "--no-engram-ici-sum") cfg.engram_ici_sum = false;
         else if (a == "--engram-ici-sum") cfg.engram_ici_sum = true;
         else if (a == "--sharded-engram") cfg.sharded_engram = 1;

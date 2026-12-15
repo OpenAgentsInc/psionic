@@ -404,6 +404,7 @@ typedef struct {
     size_t num_dspark_param_layouts;
     const char *eng_proj_shard_path;  /* optional compact safetensors holding engram.{wkv,q_weight,k_weight} */
     bool bf16_dense;                  /* true => lossless CPU F8+UE8M0 -> BF16 upload for dense/shared matmuls */
+    bool fp8_moe;                     /* true => lossless 2^6-biased f8E5M2 upload for routed MoE experts */
     /* IR2 (#1194) disjoint multi-host GCS shard partitioning + TPU ICI collective distribution: */
     int node_id;                      /* 0..num_nodes-1 */
     int num_nodes;                    /* <= 1 => single-host; > 1 => distributed disjoint shard load */
@@ -423,6 +424,8 @@ typedef struct {
     int ep_ways;
     int num_replicas;
     bool bf16_dense;
+    bool fp8_moe;
+    uint64_t fp8_moe_ovf;
     int64_t kv_batch;
     int64_t sliding_window;
     int64_t max_comp_seq;

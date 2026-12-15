@@ -34,6 +34,8 @@ static const float kFp4E2M1Lut[16] = {
 static pthread_once_t g_engram_lut_once = PTHREAD_ONCE_INIT;
 static uint16_t g_f8_ue8m0_bf16[65536];
 static uint8_t g_f8_ue8m0_bad[65536];
+static uint8_t g_fp4_bias6_f8[256][16];
+static uint8_t g_fp4_bias6_ovf[256][16];
 
 static void ds_loader_err(char *buf, size_t cap, const char *fmt, ...) {
     if (!buf || cap == 0) return;
@@ -103,6 +105,22 @@ bool pt_deepseek_fp4e2m1_ue8m0_to_f32(uint8_t nibble, uint8_t ue8m0_scale, float
     return true;
 }
 
+static uint8_t ds_mxfp4_to_f8e5m2_bias6(uint8_t nibble, uint8_t ue8m0_scale, uint8_t *ovf) {
+    static const int8_t de_tab[8] = {0, -1, 0, 0, 1, 1, 2, 2};
+    static const uint8_t m_tab[8] = {0,  0, 0, 2, 0, 2, 0, 2};
+    uint8_t mag = nibble & 7u;
+    if (mag == 0u || ue8m0_scale == 0u) return 0u;
+    uint8_t sign = (uint8_t)((nibble & 8u) << 4);
+    int be = (int)ue8m0_scale - 106 + (int)de_tab[mag];
+    uint8_t m = m_tab[mag];
+    if (be >= 1 && be <= 30) return (uint8_t)(sign | ((uint8_t)be << 2) | m);
+    if (be == 0) return (uint8_t)(sign | (m == 0u ? 2u : 3u));
+    if (be == -1) return (uint8_t)(sign | (m == 0u ? 1u : 2u));
+    if (be < -1) return 0u;
+    if (ovf) *ovf = 1u;
+    return (uint8_t)(sign | (30u << 2) | 3u);
+}
+
 static void init_engram_lut_once(void) {
     for (uint32_t sc = 0; sc < 256u; sc++) {
         for (uint32_t c = 0; c < 256u; c++) {
@@ -115,6 +133,11 @@ static void init_engram_lut_once(void) {
                 g_f8_ue8m0_bf16[idx] = 0u;
                 g_f8_ue8m0_bad[idx] = 1u;
             }
+        }
+        for (uint32_t n = 0; n < 16u; n++) {
+            uint8_t ov = 0u;
+            g_fp4_bias6_f8[sc][n] = ds_mxfp4_to_f8e5m2_bias6((uint8_t)n, (uint8_t)sc, &ov);
+            g_fp4_bias6_ovf[sc][n] = ov;
         }
     }
 }
@@ -3906,6 +3929,134 @@ static PtStatus ds_upload_dspark_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStr
     return st;
 }
 
+typedef struct {
+    const uint8_t *packed;
+    const uint8_t *scales;
+    uint8_t *out_f8;
+    size_t r_begin;
+    size_t r_end;
+    size_t cols;
+    uint64_t ovf;
+} DsFp4ToF8Task;
+
+static void *ds_fp4_to_f8_worker(void *varg) {
+    DsFp4ToF8Task *t = (DsFp4ToF8Task *)varg;
+    const size_t p_stride = t->cols / 2u;
+    const size_t s_stride = t->cols / 32u;
+    uint64_t ovf = 0u;
+    for (size_t r = t->r_begin; r < t->r_end; r++) {
+        const uint8_t *pr = t->packed + r * p_stride;
+        const uint8_t *sr = t->scales + r * s_stride;
+        uint8_t *dr = t->out_f8 + r * t->cols;
+        for (size_t b = 0; b < s_stride; b++) {
+            const uint8_t sc = sr[b];
+            const uint8_t *lut = g_fp4_bias6_f8[sc];
+            const uint8_t *ov = g_fp4_bias6_ovf[sc];
+            const uint8_t *pb = pr + b * 16u;
+            uint8_t *db = dr + b * 32u;
+            for (size_t k = 0; k < 16u; k++) {
+                uint8_t byte = pb[k];
+                uint8_t lo = byte & 0x0Fu;
+                uint8_t hi = (uint8_t)(byte >> 4);
+                db[2u * k + 0u] = lut[lo];
+                db[2u * k + 1u] = lut[hi];
+                ovf += (uint64_t)ov[lo] + (uint64_t)ov[hi];
+            }
+        }
+    }
+    t->ovf = ovf;
+    return NULL;
+}
+
+static uint64_t ds_dequant_fp4_to_f8e5m2_bias6(const uint8_t *packed, const uint8_t *scales,
+                                               size_t total_rows, size_t cols, uint8_t *out_f8) {
+    pthread_once(&g_engram_lut_once, init_engram_lut_once);
+    if (total_rows >= 64u) {
+        size_t n_thr = 8u;
+        pthread_t ths[8];
+        DsFp4ToF8Task tasks[8];
+        size_t started = 0u;
+        for (size_t ti = 0; ti < n_thr; ti++) {
+            size_t r0 = (ti * total_rows) / n_thr;
+            size_t r1 = ((ti + 1u) * total_rows) / n_thr;
+            tasks[ti] = (DsFp4ToF8Task){packed, scales, out_f8, r0, r1, cols, 0u};
+            if (ti + 1u == n_thr) {
+                (void)ds_fp4_to_f8_worker(&tasks[ti]);
+            } else if (pthread_create(&ths[ti], NULL, ds_fp4_to_f8_worker, &tasks[ti]) == 0) {
+                started = ti + 1u;
+            } else {
+                tasks[ti].r_end = total_rows;
+                (void)ds_fp4_to_f8_worker(&tasks[ti]);
+                break;
+            }
+        }
+        uint64_t ovf = tasks[started].ovf;
+        for (size_t ti = 0; ti < started; ti++) {
+            (void)pthread_join(ths[ti], NULL);
+            ovf += tasks[ti].ovf;
+        }
+        return ovf;
+    }
+    DsFp4ToF8Task single = {packed, scales, out_f8, 0u, total_rows, cols, 0u};
+    (void)ds_fp4_to_f8_worker(&single);
+    return single.ovf;
+}
+
+static PtStatus ds_upload_ep_moe_pair(PtDeepseekTpuWeights *w, const DsStreamStage *stg,
+                                      int slot_p, int slot_s,
+                                      uint8_t **p_bufs, uint8_t **s_bufs,
+                                      const int64_t dims_p[4], const int64_t dims_s[4],
+                                      bool is_dspark, const PtDeepseekTpuLoadOptions *opts,
+                                      char *err, size_t err_cap) {
+    PtReplicatedBuffer *dst_slots = is_dspark ? w->dspark_slots : w->slots;
+    const PtMemoryLayout *lays = opts ? (is_dspark ? opts->dspark_param_layouts : opts->param_layouts) : NULL;
+    size_t n_lays = opts ? (is_dspark ? opts->num_dspark_param_layouts : opts->num_param_layouts) : 0u;
+    if (opts && opts->fp8_moe) {
+        int64_t dims_f8[4] = {dims_p[0], dims_p[1], dims_p[2], dims_p[3] * 2};
+        size_t total_rows = (size_t)dims_p[0] * (size_t)dims_p[1] * (size_t)dims_p[2];
+        size_t cols = (size_t)dims_f8[3];
+        size_t nelem = total_rows * cols;
+        uint8_t *f8_bufs[64] = {0};
+        for (size_t d = 0; d < stg->n_local; d++) {
+            f8_bufs[d] = (uint8_t *)malloc(nelem);
+            if (!f8_bufs[d]) {
+                for (size_t j = 0; j < d; j++) free(f8_bufs[j]);
+                return PT_MEMORY;
+            }
+            w->fp8_moe_ovf += ds_dequant_fp4_to_f8e5m2_bias6(p_bufs[d], s_bufs[d], total_rows, cols, f8_bufs[d]);
+            free(p_bufs[d]); p_bufs[d] = NULL;
+            free(s_bufs[d]); s_bufs[d] = NULL;
+        }
+        const PtMemoryLayout *lay_p = ds_opt_layout(lays, n_lays, slot_p);
+        PtStatus st = pt_upload_sharded_with_layout(stg->n_local, (const void *const *)f8_bufs,
+                                                    PJRT_Buffer_Type_F8E5M2, dims_f8, 4, lay_p, &dst_slots[slot_p]);
+        for (size_t d = 0; d < stg->n_local; d++) free(f8_bufs[d]);
+        if (st != PT_OK) {
+            ds_loader_err(err, err_cap, "upload FP8 MoE slot %d failed: %s", slot_p, pt_log());
+            return st;
+        }
+        uint8_t z = 0u;
+        int64_t d1[1] = {1};
+        st = pt_upload_replicated_with_layout(stg->n_local, &z, PJRT_Buffer_Type_U8, d1, 1, NULL, &dst_slots[slot_s]);
+        if (st != PT_OK) {
+            ds_loader_err(err, err_cap, "upload FP8 MoE dummy scale slot %d failed: %s", slot_s, pt_log());
+            return st;
+        }
+        w->bytes_per_device += nelem + 1u;
+        return PT_OK;
+    }
+    if (is_dspark) {
+        PtStatus st = ds_upload_dspark_ep(w, stg, slot_p, p_bufs, dims_p, 4, opts, err, err_cap);
+        if (st == PT_OK) st = ds_upload_dspark_ep(w, stg, slot_s, s_bufs, dims_s, 4, opts, err, err_cap);
+        else for (size_t d = 0; d < stg->n_local; d++) { free(s_bufs[d]); s_bufs[d] = NULL; }
+        return st;
+    }
+    PtStatus st = ds_upload_ep_slot(w, stg, slot_p, p_bufs, dims_p, 4, opts, err, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_slot(w, stg, slot_s, s_bufs, dims_s, 4, opts, err, err_cap);
+    else for (size_t d = 0; d < stg->n_local; d++) { free(s_bufs[d]); s_bufs[d] = NULL; }
+    return st;
+}
+
 static PtStatus ds_upload_dspark_staged_slots(DsStreamStage *stg,
                                               PtDeepseekTpuWeights *out_w,
                                               const PtDeepseekTpuLoadOptions *opts,
@@ -3964,12 +4115,9 @@ static PtStatus ds_upload_dspark_staged_slots(DsStreamStage *stg,
     if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_FFN_NORM_W, stg->d_ffn_norm_w, PJRT_Buffer_Type_F32, d_an, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MOE_GATE_W, stg->d_moe_gate_w, PJRT_Buffer_Type_BF16, d_mgw, 3, 2, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MOE_GATE_B, stg->d_moe_gate_b, PJRT_Buffer_Type_F32, d_mgb, 2, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W1_P, stg->d_moe_w1_p, d_mw1p, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W1_S, stg->d_moe_w1_s, d_mw1s, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W3_P, stg->d_moe_w3_p, d_mw1p, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W3_S, stg->d_moe_w3_s, d_mw1s, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W2_P, stg->d_moe_w2_p, d_mw2p, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W2_S, stg->d_moe_w2_s, d_mw2s, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W1_P, PT_DS41_DSPARK_ARG_MOE_W1_S, stg->d_moe_w1_p, stg->d_moe_w1_s, d_mw1p, d_mw1s, true, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W3_P, PT_DS41_DSPARK_ARG_MOE_W3_S, stg->d_moe_w3_p, stg->d_moe_w3_s, d_mw1p, d_mw1s, true, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W2_P, PT_DS41_DSPARK_ARG_MOE_W2_S, stg->d_moe_w2_p, stg->d_moe_w2_s, d_mw2p, d_mw2s, true, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W1_F8, PT_DS41_DSPARK_ARG_SH_W1_SC, stg->d_sh_w1_f8, stg->d_sh_w1_sc, d_sh1, d_sh1s, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W3_F8, PT_DS41_DSPARK_ARG_SH_W3_SC, stg->d_sh_w3_f8, stg->d_sh_w3_sc, d_sh1, d_sh1s, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W2_F8, PT_DS41_DSPARK_ARG_SH_W2_SC, stg->d_sh_w2_f8, stg->d_sh_w2_sc, d_sh2, d_sh2s, opts, err_buf, err_cap);
@@ -4074,12 +4222,9 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_FFN_NORM_W, stg->ffn_norm_w, PJRT_Buffer_Type_F32, d19, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_MOE_GATE_W, stg->moe_gate_w, PJRT_Buffer_Type_BF16, d41, 3, 2, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_MOE_GATE_B, stg->moe_gate_b, PJRT_Buffer_Type_F32, d42, 2, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W1_P, stg->moe_w1_p, d43, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W1_S, stg->moe_w1_s, d44, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W3_P, stg->moe_w3_p, d43, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W3_S, stg->moe_w3_s, d44, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W2_P, stg->moe_w2_p, d47, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_ep_slot(out_w, stg, PT_DS41_ARG_MOE_W2_S, stg->moe_w2_s, d48, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_ARG_MOE_W1_P, PT_DS41_ARG_MOE_W1_S, stg->moe_w1_p, stg->moe_w1_s, d43, d44, false, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_ARG_MOE_W3_P, PT_DS41_ARG_MOE_W3_S, stg->moe_w3_p, stg->moe_w3_s, d43, d44, false, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_ep_moe_pair(out_w, stg, PT_DS41_ARG_MOE_W2_P, PT_DS41_ARG_MOE_W2_S, stg->moe_w2_p, stg->moe_w2_s, d47, d48, false, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_SH_W1_F8, PT_DS41_ARG_SH_W1_SC, stg->sh_w1_f8, stg->sh_w1_sc, d49, d50, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_SH_W3_F8, PT_DS41_ARG_SH_W3_SC, stg->sh_w3_f8, stg->sh_w3_sc, d49, d50, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_SH_W2_F8, PT_DS41_ARG_SH_W2_SC, stg->sh_w2_f8, stg->sh_w2_sc, d53, d54, opts, err_buf, err_cap);
@@ -6901,6 +7046,8 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
     out_w->ep_ways = ep;
     out_w->num_replicas = reps;
     out_w->bf16_dense = opts->bf16_dense;
+    out_w->fp8_moe = opts->fp8_moe;
+    out_w->fp8_moe_ovf = 0u;
     out_w->kv_batch = opts->kv_batch > 0 ? opts->kv_batch : 1;
     out_w->sliding_window = opts->sliding_window > 0 ? opts->sliding_window : 128;
     out_w->max_comp_seq = opts->max_comp_seq > 0 ? opts->max_comp_seq : 2048;

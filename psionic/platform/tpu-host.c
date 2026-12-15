@@ -1184,6 +1184,35 @@ PtStatus pt_device_memory_stats(int device_index, int64_t *bytes_in_use, int64_t
     return PT_OK;
 }
 
+static size_t pt_host_dtype_elem_bytes(PJRT_Buffer_Type dtype) {
+    switch (dtype) {
+        case PJRT_Buffer_Type_PRED:
+        case PJRT_Buffer_Type_S8:
+        case PJRT_Buffer_Type_U8:
+        case PJRT_Buffer_Type_F8E5M2:
+        case PJRT_Buffer_Type_F8E4M3FN:
+        case PJRT_Buffer_Type_F8E4M3B11FNUZ:
+        case PJRT_Buffer_Type_F8E5M2FNUZ:
+        case PJRT_Buffer_Type_F8E4M3FNUZ:
+        case PJRT_Buffer_Type_S4:
+        case PJRT_Buffer_Type_U4:
+        case PJRT_Buffer_Type_F4E2M1FN: return 1u;
+        case PJRT_Buffer_Type_S16:
+        case PJRT_Buffer_Type_U16:
+        case PJRT_Buffer_Type_F16:
+        case PJRT_Buffer_Type_BF16: return 2u;
+        case PJRT_Buffer_Type_S32:
+        case PJRT_Buffer_Type_U32:
+        case PJRT_Buffer_Type_F32: return 4u;
+        case PJRT_Buffer_Type_S64:
+        case PJRT_Buffer_Type_U64:
+        case PJRT_Buffer_Type_F64:
+        case PJRT_Buffer_Type_C64: return 8u;
+        case PJRT_Buffer_Type_C128: return 16u;
+        default: return 0u;
+    }
+}
+
 static PtStatus pt_upload_buffer_start_with_layout(int device_index, const void *host_data,
                                                    PJRT_Buffer_Type dtype, const int64_t *dims,
                                                    size_t num_dims, const PtMemoryLayout *device_layout,
@@ -1196,6 +1225,12 @@ static PtStatus pt_upload_buffer_start_with_layout(int device_index, const void 
     }
     *out_buffer = NULL;
     *out_event = NULL;
+
+    size_t host_bytes = pt_host_dtype_elem_bytes(dtype);
+    for (size_t i = 0; i < num_dims && host_bytes > 0u; i++) {
+        if (dims[i] <= 0) { host_bytes = 0u; break; }
+        host_bytes *= (size_t)dims[i];
+    }
 
     PJRT_Buffer_MemoryLayout pjrt_layout;
     PJRT_Buffer_MemoryLayout *pjrt_layout_ptr = NULL;
@@ -1223,7 +1258,9 @@ static PtStatus pt_upload_buffer_start_with_layout(int device_index, const void 
     ba.type = dtype;
     ba.dims = dims;
     ba.num_dims = num_dims;
-    ba.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes;
+    ba.host_buffer_semantics = (host_bytes > 0u && host_bytes <= 262144u)
+        ? PJRT_HostBufferSemantics_kImmutableOnlyDuringCall
+        : PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes;
     ba.device = g_tpu.addressable_devices[device_index];
     ba.device_layout = pjrt_layout_ptr;
 
