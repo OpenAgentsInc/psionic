@@ -6708,7 +6708,8 @@ tpu_ds41_emit_backbone_unrolled_impl :: (
             ok1:=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],ok1);tpu_w_str(out,w[..]," = stablehlo.and ");tpu_w_ssa(out,w[..],alive_id);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],ldk);tpu_w_str(out,w[..]," : tensor<i1>\n");
             alive_id=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],alive_id);tpu_w_str(out,w[..]," = stablehlo.and ");tpu_w_ssa(out,w[..],ok1);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],eqg);tpu_w_str(out,w[..]," : tensor<i1>\n");
             na1:=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],na1);tpu_w_str(out,w[..]," = stablehlo.add ");tpu_w_ssa(out,w[..],n_acc_id);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],c1i);tpu_w_str(out,w[..]," : tensor<i32>\n");
-            n_acc_id=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],n_acc_id);tpu_w_str(out,w[..]," = stablehlo.select ");tpu_w_ssa(out,w[..],alive_id);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],na1);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],n_acc_id);tpu_w_str(out,w[..]," : tensor<i1>, tensor<i32>\n");
+            na_nx:=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],na_nx);tpu_w_str(out,w[..]," = stablehlo.select ");tpu_w_ssa(out,w[..],alive_id);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],na1);tpu_w_str(out,w[..],", ");tpu_w_ssa(out,w[..],n_acc_id);tpu_w_str(out,w[..]," : tensor<i1>, tensor<i32>\n");
+            n_acc_id=na_nx;
         }
         win_cur:=tpu_fresh(w[..]);tpu_w_str(out,w[..],"    ");tpu_w_ssa(out,w[..],win_cur);tpu_w_str(out,w[..]," = stablehlo.reshape %win_kv : (");tpu_ds41_w_t4(out,w[..],L,kv_b,W,d,"bf16");tpu_w_str(out,w[..],") -> ");tpu_ds41_w_t4(out,w[..],L,kv_b,W,d,"bf16");tpu_w_str(out,w[..],"\n");
         for si:0..<b {

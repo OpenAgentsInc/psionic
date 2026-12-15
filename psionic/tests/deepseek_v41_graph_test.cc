@@ -9,6 +9,7 @@
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,10 +56,39 @@ static bool mlir_delimiters_balanced(const char *s, size_t n) {
     return !in_quotes && braces == 0 && parens == 0 && angles == 0;
 }
 
+static bool mlir_no_self_ssa_use(const std::string &mlir) {
+    size_t pos = 0;
+    while (pos < mlir.size()) {
+        size_t nl = mlir.find('\n', pos);
+        if (nl == std::string::npos) nl = mlir.size();
+        std::string line = mlir.substr(pos, nl - pos);
+        pos = nl + 1;
+        size_t eq = line.find(" = ");
+        if (eq == std::string::npos) continue;
+        size_t pct = line.find('%');
+        if (pct == std::string::npos || pct >= eq) continue;
+        size_t end_id = pct + 1;
+        while (end_id < eq && (isalnum((unsigned char)line[end_id]) || line[end_id] == '_')) end_id++;
+        std::string lhs = line.substr(pct, end_id - pct);
+        std::string rhs = line.substr(eq + 3);
+        size_t hit = rhs.find(lhs);
+        while (hit != std::string::npos) {
+            size_t after = hit + lhs.size();
+            if (after >= rhs.size() || (!isalnum((unsigned char)rhs[after]) && rhs[after] != '_')) {
+                fprintf(stderr, "Self-SSA use on line: %s\n", line.c_str());
+                return false;
+            }
+            hit = rhs.find(lhs, after);
+        }
+    }
+    return true;
+}
+
 static int compile_and_check_exec(const std::string &mlir, int num_replicas,
                                   size_t expect_min_params, bool expect_alias,
                                   PtMemoryLayout *first_4d_layout_out) {
     CHECK(mlir_delimiters_balanced(mlir.data(), mlir.size()));
+    CHECK(mlir_no_self_ssa_use(mlir));
     PtExecutable ex = nullptr;
     double sec = 0.0;
     CHECK(pt_compile_mlir_pmap(mlir.data(), mlir.size(), num_replicas, &ex, &sec) == PT_OK);
