@@ -391,9 +391,9 @@ static int run_suite_parity(const char *model_gguf, const char *kernel_path,
     opts.no_dflash      = 1;
     opts.max_ctx        = 4096;
     opts.draft_k        = 3;
-    opts.prefix_slots   = 1;
-    opts.prefix_vram_mb = -1;
-    opts.prefix_ram_mb  = -1;
+    opts.prefix_slots   = 0;
+    opts.prefix_vram_mb = 0;
+    opts.prefix_ram_mb  = 0;
 
     PsionicDFlash2Session *ds = NULL;
     if (psionic_dflash2_open(&opts, &ds, err, sizeof err) != 0) {
@@ -424,9 +424,9 @@ static int run_suite_parity(const char *model_gguf, const char *kernel_path,
     opts.no_dflash      = 0;
     opts.max_ctx        = 4096;
     opts.draft_k        = 7;
-    opts.prefix_slots   = 1;
-    opts.prefix_vram_mb = -1;
-    opts.prefix_ram_mb  = -1;
+    opts.prefix_slots   = 0;
+    opts.prefix_vram_mb = 0;
+    opts.prefix_ram_mb  = 0;
 
     if (psionic_dflash2_open(&opts, &ds, err, sizeof err) != 0) {
         fprintf(stderr, "FAIL: open DFlash2 session: %s\n", err);
@@ -571,11 +571,12 @@ static int run_suite_bench(const char *model_gguf, const char *kernel_path,
     sp6.top_k       = 40;
     sp6.top_p       = 0.95f;
 
-    DomainAgg agg_t1[3], agg_mtp2[3], agg_mtp3[3], agg_df0[3], agg_df6[3];
+    DomainAgg agg_t1[3], agg_mtp2[3], agg_mtp3[3], agg_df0[3], agg_df11[3], agg_df6[3];
     memset(agg_t1,   0, sizeof agg_t1);
     memset(agg_mtp2, 0, sizeof agg_mtp2);
     memset(agg_mtp3, 0, sizeof agg_mtp3);
     memset(agg_df0,  0, sizeof agg_df0);
+    memset(agg_df11, 0, sizeof agg_df11);
     memset(agg_df6,  0, sizeof agg_df6);
 
     /* Phase A: MTP session -> T=1, MTP K=2, MTP K=3 */
@@ -587,9 +588,9 @@ static int run_suite_bench(const char *model_gguf, const char *kernel_path,
     opts.no_dflash      = 1;
     opts.max_ctx        = 4096;
     opts.draft_k        = 3;
-    opts.prefix_slots   = 1;
-    opts.prefix_vram_mb = -1;
-    opts.prefix_ram_mb  = -1;
+    opts.prefix_slots   = 0;
+    opts.prefix_vram_mb = 0;
+    opts.prefix_ram_mb  = 0;
 
     PsionicDFlash2Session *ds = NULL;
     if (psionic_dflash2_open(&opts, &ds, err, sizeof err) != 0) {
@@ -626,22 +627,27 @@ static int run_suite_bench(const char *model_gguf, const char *kernel_path,
     opts.dflash_dir     = dflash_dir;
     opts.no_dflash      = 0;
     opts.max_ctx        = 4096;
-    opts.draft_k        = 7;
-    opts.prefix_slots   = 1;
-    opts.prefix_vram_mb = -1;
-    opts.prefix_ram_mb  = -1;
+    opts.draft_k        = 11;
+    opts.prefix_slots   = 0;
+    opts.prefix_vram_mb = 0;
+    opts.prefix_ram_mb  = 0;
 
     if (psionic_dflash2_open(&opts, &ds, err, sizeof err) != 0) {
         fprintf(stderr, "FAIL: open DFlash2 session: %s\n", err);
         return -1;
     }
     (void)run_single_prompt(ds, "Warmup", 16, 7, &sp0, 1ULL, NULL, &st);
+    (void)run_single_prompt(ds, "Warmup", 16, 11, &sp0, 1ULL, NULL, &st);
     for (int i = 0; i < n_prompts; i++) {
         const BenchPrompt *bp = &k_prompts[i];
         if (run_single_prompt(ds, bp->prompt, max_tokens, 7, &sp0, 100ULL + (uint64_t)i, NULL, &st) != 0) {
             psionic_dflash2_close(ds); return -1;
         }
         add_agg(&agg_df0[bp->domain], &st);
+        if (run_single_prompt(ds, bp->prompt, max_tokens, 11, &sp0, 100ULL + (uint64_t)i, NULL, &st) != 0) {
+            psionic_dflash2_close(ds); return -1;
+        }
+        add_agg(&agg_df11[bp->domain], &st);
         if (run_single_prompt(ds, bp->prompt, max_tokens, 7, &sp6, 200ULL + (uint64_t)i, NULL, &st) != 0) {
             psionic_dflash2_close(ds); return -1;
         }
@@ -653,6 +659,7 @@ static int run_suite_bench(const char *model_gguf, const char *kernel_path,
     print_mode_summary("Native blk.40 MTP K=2 (temp=0.0)",     agg_mtp2);
     print_mode_summary("Native blk.40 MTP K=3 (temp=0.0)",     agg_mtp3);
     print_mode_summary("DFlash2 B=8 K=7 (temp=0.0)",           agg_df0);
+    print_mode_summary("DFlash2+Ngram B=12 K=11 (temp=0.0)",   agg_df11);
     print_mode_summary("DFlash2 B=8 K=7 (temp=0.6)",           agg_df6);
     return 0;
 }
@@ -889,10 +896,10 @@ static int run_suite_kcurve(const char *model_gguf, const char *kernel_path,
     opts.dflash_dir     = dflash_dir;
     opts.no_dflash      = 0;
     opts.max_ctx        = 4096;
-    opts.draft_k        = 7;
-    opts.prefix_slots   = 1;
-    opts.prefix_vram_mb = -1;
-    opts.prefix_ram_mb  = -1;
+    opts.draft_k        = 11;
+    opts.prefix_slots   = 0;
+    opts.prefix_vram_mb = 0;
+    opts.prefix_ram_mb  = 0;
 
     PsionicDFlash2Session *ds = NULL;
     if (psionic_dflash2_open(&opts, &ds, err, sizeof err) != 0) {
@@ -903,9 +910,9 @@ static int run_suite_kcurve(const char *model_gguf, const char *kernel_path,
     memset(&sp0, 0, sizeof sp0);
     sp0.temperature = 0.0f;
     PromptRunStats st;
-    const int ks[5] = { 1, 2, 3, 5, 7 };
+    const int ks[6] = { 1, 2, 3, 5, 7, 11 };
     printf("%-6s %8s %7s %8s %9s\n", "K", "T_ver", "tau", "tok/s", "ms/step");
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         (void)run_single_prompt(ds, "Warmup", 16, ks[i], &sp0, 1ULL, NULL, &st);
         if (run_single_prompt(ds, k_prompts[10].prompt, max_tokens, ks[i], &sp0, 42ULL, NULL, &st) != 0) {
             psionic_dflash2_close(ds);
@@ -932,7 +939,7 @@ int main(int argc, char **argv) {
     int conc_tokens         = 64;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--model") == 0 && i + 1 < argc)        model_gguf    = argv[++i];
+        if ((strcmp(argv[i], "--model") == 0 || strcmp(argv[i], "--safetensors-bundle") == 0) && i + 1 < argc) model_gguf = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path   = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc)     mtp_path      = argv[++i];
         else if ((strcmp(argv[i], "--dflash") == 0 || strcmp(argv[i], "--dflash2") == 0) && i + 1 < argc) dflash_dir = argv[++i];

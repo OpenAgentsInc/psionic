@@ -1067,7 +1067,7 @@ static inline uint8_t q4_rc06_f32_to_e4m3fn(float x) {
 }
 
 typedef struct {
-    const uint16_t *src; uint8_t *dst_w; void *dst_s; int n_rt; int is_mxfp8; volatile int *next_rt;
+    const uint16_t *src; const uint32_t *row_ids; uint8_t *dst_w; void *dst_s; int n_rt; int is_mxfp8; volatile int *next_rt;
 } Q4Rc06LmQuantPool;
 
 static void *q4_rc06_lm_quant_worker(void *arg) {
@@ -1077,7 +1077,8 @@ static void *q4_rc06_lm_quant_worker(void *arg) {
         if (rt >= p->n_rt) break;
         for (int rl = 0; rl < 64; rl++) {
             int64_t r = (int64_t)rt * 64 + rl;
-            const uint16_t *row_u = p->src + (size_t)r * 2048u;
+            size_t src_r = p->row_ids ? (size_t)p->row_ids[r] : (size_t)r;
+            const uint16_t *row_u = p->src + src_r * 2048u;
             float vals[2048];
             for (int c = 0; c < 2048; c++) { uint32_t fb = ((uint32_t)row_u[c]) << 16; memcpy(&vals[c], &fb, 4); }
             if (p->is_mxfp8) {
@@ -1157,7 +1158,7 @@ static int q4_rc06_upload_lm_head_swz64(Qwen4Session *s, Q4Rc06DmaRing *ring, co
     void    *h_s = malloc(s_b);
     if (!h_w || !h_s) { free(h_w); free(h_s); return -1; }
     volatile int next_rt = 0;
-    Q4Rc06LmQuantPool pool = { (const uint16_t *)src_ptr, h_w, h_s, 248320 / 64, want_mx, &next_rt };
+    Q4Rc06LmQuantPool pool = { (const uint16_t *)src_ptr, NULL, h_w, h_s, 248320 / 64, want_mx, &next_rt };
 #ifndef _WIN32
     pthread_t lth[16]; int lsp = 0;
     for (int t = 1; t < 16; t++) if (pthread_create(&lth[t], NULL, q4_rc06_lm_quant_worker, &pool) == 0) lsp |= (1 << t);
@@ -1579,14 +1580,45 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         q4_rc06_upload_lm_head_swz64(s, &ring, idx, t_lm->data, &gpu_b, &s->output) != 0) {
         Q4_RC06_CLEANUP_FAIL("failed uploading root BF16 embeddings/LM head: %s", pc_log());
     }
+    s->gguf.output.present = 1;
+    s->gguf.output.type    = QWEN4_GGML_BF16;
+    s->gguf.output.ndims   = 2;
+    s->gguf.output.dims[0] = 2048ULL;
+    s->gguf.output.dims[1] = 248320ULL;
+    s->gguf.output.nbytes  = t_lm->nbytes;
+    s->gguf.output.data    = t_lm->data;
     Q4_RC06_PUSH_Q8S(t_ohcd->data, 256,  8192, 0, &s->output_hc_down);
     Q4_RC06_PUSH_Q8S(t_ohcu->data, 8192, 256,  1, &s->output_hc_up);
 
     const Q4Rc06TensorSlot *t_dv_ids = q4_rc06_find(idx, "lm_head.dvocab_ids");
     const Q4Rc06TensorSlot *t_dv_w   = q4_rc06_find(idx, "lm_head.dvocab_weight");
     if (t_dv_ids && t_dv_w && t_dv_ids->nbytes == (size_t)Q4_DVOCAB_SIZE * sizeof(uint32_t)) {
-        if (q4_rc06_upload_quant_linear(s, &ring, idx, "lm_head.dvocab_weight", Q4_DVOCAB_SIZE, 2048, 1,
-                                        NULL, 0, &gpu_b, &s->dvocab_head, err, err_bytes) != 0) {
+        if (s->output.is_mxfp8 && t_lm && t_lm->nbytes == 248320ULL * 2048ULL * sizeof(uint16_t)) {
+            size_t dw_b = (size_t)Q4_DVOCAB_SIZE * 2048ULL, ds_b = (size_t)Q4_DVOCAB_SIZE * 64ULL;
+            uint8_t *hd_w = (uint8_t *)malloc(dw_b), *hd_s = (uint8_t *)malloc(ds_b);
+            if (!hd_w || !hd_s) { free(hd_w); free(hd_s); Q4_RC06_CLEANUP_FAIL("OOM quantizing MXFP8 dvocab_head"); }
+            volatile int dv_rt = 0;
+            Q4Rc06LmQuantPool dv_pool = { (const uint16_t *)t_lm->data, (const uint32_t *)t_dv_ids->data, hd_w, hd_s, Q4_DVOCAB_SIZE / 64, 1, &dv_rt };
+#ifndef _WIN32
+            pthread_t dth[16]; int dsp = 0;
+            for (int t = 1; t < 16; t++) if (pthread_create(&dth[t], NULL, q4_rc06_lm_quant_worker, &dv_pool) == 0) dsp |= (1 << t);
+#endif
+            q4_rc06_lm_quant_worker(&dv_pool);
+#ifndef _WIN32
+            for (int t = 1; t < 16; t++) if (dsp & (1 << t)) pthread_join(dth[t], NULL);
+#endif
+            PcBuffer dvw_dev = 0, dvs_dev = 0;
+            int drc = (q4_rc06_slab_alloc(&ring, dw_b, &dvw_dev) == 0 && q4_rc06_slab_alloc(&ring, ds_b, &dvs_dev) == 0 &&
+                       q4_rc06_dma_upload(s, &ring, dvw_dev, 0, hd_w, dw_b) == 0 && q4_rc06_dma_upload(s, &ring, dvs_dev, 0, hd_s, ds_b) == 0) ? 0 : -1;
+            free(hd_s); free(hd_w);
+            if (drc != 0) Q4_RC06_CLEANUP_FAIL("failed uploading MXFP8 dvocab_head");
+            memset(&s->dvocab_head, 0, sizeof(s->dvocab_head));
+            s->dvocab_head.present = 1; s->dvocab_head.aliased = 1; s->dvocab_head.rows = Q4_DVOCAB_SIZE; s->dvocab_head.cols = 2048;
+            s->dvocab_head.depth = 1; s->dvocab_head.is_mxfp8 = 1; s->dvocab_head.is_swizzle64b = 1;
+            s->dvocab_head.mxfp8_dev = dvw_dev; s->dvocab_head.mxfp8_scales = dvs_dev;
+            gpu_b += dw_b + ds_b;
+        } else if (q4_rc06_upload_quant_linear(s, &ring, idx, "lm_head.dvocab_weight", Q4_DVOCAB_SIZE, 2048, 1,
+                                               NULL, 0, &gpu_b, &s->dvocab_head, err, err_bytes) != 0) {
             Q4_RC06_CLEANUP_FAIL("%s", err[0] ? err : "failed uploading dvocab_weight");
         }
         size_t ids_b = (size_t)Q4_DVOCAB_SIZE * sizeof(uint32_t);

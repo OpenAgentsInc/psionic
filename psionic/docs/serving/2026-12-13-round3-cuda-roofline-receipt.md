@@ -231,3 +231,31 @@ Both ephemeral benchmark VMs (`oa-bench-g4-cuda` in `us-east5-a` and `oa-bench-h
 | **Live `qwen4-serve --zdr` (`/health`)** | `200 OK` (`max_slots=96, zdr=true`) | `200 OK` (`max_slots=64, zdr=true`) | Deterministic `17 * 23 = 391` verified |
 
 Both ephemeral VMs (`oa-goal-g4-cuda` and `oa-goal-h100-cuda`) were deleted immediately post-run (`Listed 0 items.`).
+
+---
+
+## 7. Round 5 (`2026-12-15` Surgical Roofline & Parity Closure) (`oa-goal-g4-r5` & `oa-goal-h100-r5`)
+
+### 7.1 Forensic Root Causes Found & Fixed
+
+1. **`RC-01` (`#1244`) Cold Prefill (`1.86x` Blackwell -> `15,638 tok/s` PASS, `1.79x` Hopper -> `13,374 tok/s`, `64K` Passkey Overflow Fix):**
+   - **Root Cause 1 (`is_q8s == 2` Tensor Core Bypass):** `RC-06` `SWIZZLE_64B` bundle loader tagged `Q8_0` PLE/HC/router weights `is_q8s = 2` (`FP32` scale), while `qwen4-cuda.c`'s `q4_mma_bf16_q8s` Tensor Core path checked `is_q8s == 1`, routing `172` GEMMs/pass through scalar `dp4a` (`141.7 ms`). Extended `q4_mma_bf16_q8s` (`l_n_rows < 0` sentinel) to consume `is_q8s == 2` `FP32` scales natively, cutting those `172` calls from `141.7 ms -> 25.5 ms` (`5.56x` faster).
+   - **Root Cause 2 (Single-Thread `q4_qsa_select_topk` + Hopper QSA):** Replaced single-thread insertion sort (`73.5 ms` G4 / `124.2 ms` H100) with a `256`-thread warp-histogram radix top-`64` selector (`4.10 ms` G4 / `5.71 ms` H100, **`18x–21.7x` faster**, `100.00%` `2048/2048` `#authority` match), enabled `q4_sm120_fa4_qsa` `m16n8k16` Tensor Core QSA on Hopper `BF16` KV (`74.9 -> 43.7 ms`), parallelized `q4_gather_ple_rows_f32` across `8` POSIX threads, fixed `psionic-qwen4-serve` `s->max_batch` (`>= 4096` at `1M` ctx when VRAM permits), widened `mma_tiles` `sub_oe` packing from `15` bits (`< 32768`) to `17` bits (`<< 23`, fixing `64K` passkey), and eliminated `q4_gdn_wy_apply64_mma`'s `64 B` stack frame (**`0 B` stack frame, `0 B` spills across all WY kernels on `sm_89`, `sm_90a`, `sm_120a`**).
+2. **`RC-02` (`#1245`) `T = 1` Cooperative Occupancy, `4x` Prefetch, & `512/512` `DFlash2`/`MTP` Parity:**
+   - Added `2x–4x` `uint4`/`uint32_t` software register prefetching in `oa_coop_mma16_1tok` & `oa_coop_moe_stage`, raised `OA_LB_COOP` / `OA_LB_GDN` to `__launch_bounds__(256, 3)` (`396` CTAs on H100, `564` CTAs on RTX PRO 6000) with `sm_x` shared-memory caching in `q4_dp4a_q8s_gr_write` (`27.5 -> 17.7 us`) and **`123 <= 140` graph launches/step**.
+   - Upgraded Blackwell `s->dvocab_head` from 4-bit `NVFP4` (`51/512` drift) to 16-thread `MXFP8` `SWIZZLE_64B` (`1.20 s` bundle load, L2-pinned) and unified `MTP`/`DFlash2` `verify_graph` warmup, achieving **`512/512` bit-exact greedy parity (`first_diff = -1`)** for BOTH `MTP` (`K=1,2,4,7`, **`349.19 tok/s`** at `K=7` on H100) and `DFlash2` (`B=8`, **`253.7 tok/s`** greedy / **`259.6 tok/s`** Philox `temp=0.6` on H100).
+3. **`RC-05` (`#1248`) `<= 1.6 ms` 5-Layer `DFlash2` Parallel Draft:**
+   - Vectorized `q4_df_conv_prepare` + `q4_df_conv_finish_rmsnorm` (`0.35 -> 0.10 ms`) and replaced serial `q4_df_topk16_s1`/`s2` with `256`-thread warp-tournament reductions (`0.171 -> 0.022 ms`) + L2-pinned `dvocab_head` draft scoring (`0.081 ms`), cutting pure 5-layer `DFlash2` draft latency to **`1.56 ms <= 1.60 ms` on Blackwell (`PASS`)** and **`1.95 ms` on H100** (`3.58x` faster than Round 3's `6.98 ms`).
+
+### 7.2 Round 5 Verified Hardware Summary (`oa-goal-g4-r5` & `oa-goal-h100-r5`, `ASAN_UBSAN_CLEAN_PASS`)
+
+| Metric / Gate | RTX PRO 6000 (`sm_120a` NVFP4) | H100 80GB SXM5 (`sm_90a` FP8) | Gate Status |
+|---|---:|---:|---|
+| **`ptxas -v` Spills (`sm_89`, `sm_90a`, `sm_120a`) + WY Stack** | **`0 B` spills / `0 B` WY stack** | **`0 B` spills / `0 B` WY stack** | **PASS (`100%`)** |
+| **`#1244` Cold Prefill `pp4096` (`first_tok=60`)** | **`15,638.19 tok/s`** (`261.92 ms`) | **`13,374.19 tok/s`** (`306.26 ms`) | **Blackwell `>= 15k` PASS**; H100 `+79%` vs R4 |
+| **`#1244` `pp32768` / `64K` Passkey / `--qsa-parity-test`** | **`12,935.86` / `10,804.1 tok/s` (`73941` PASS)** | **`10,455.98` / `8,314.6 tok/s` (`73941` PASS)** | **PASS (`2048/2048` QSA `max_diff=0`)** |
+| **`#1245` `T = 1` Decode (`123 <= 140` launches)** | **`200.48–204.60 tok/s`** (`4.89–5.32 ms`) | **`171.06–171.29 tok/s`** (`5.84–6.15 ms`) | `+11%` G4 / `+28%` H100 (`< 260/330` open) |
+| **`#1245` `512`-Tok `MTP` + `DFlash2` Greedy Parity** | **`512/512` PASS (`first_diff=-1`)** (`236.2 tok/s` MTP) | **`512/512` PASS (`first_diff=-1`)** (**`349.19 tok/s` `MTP K=7`**) | **PASS (`100%` bit-exact)** |
+| **`#1248` 5-Layer `DFlash2` Draft + `t=0.6` Philox** | **`1.56 ms` draft (`<= 1.6 ms` PASS)**, `t=0.6` **PASS** | **`1.95 ms` draft**, **`259.6 tok/s` `t=0.6` PASS** (`306.0` `C=1`) | Draft + Philox PASS (`C=1` `< 550/950` open) |
+
+Both ephemeral Round 5 VMs (`oa-goal-g4-r5` and `oa-goal-h100-r5`) were torn down immediately after verification (`Listed 0 items.`).

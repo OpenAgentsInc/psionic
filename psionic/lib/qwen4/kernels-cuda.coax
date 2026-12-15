@@ -9787,7 +9787,7 @@ q4_moe_scan :: (item:int,n_chunks:int,tile_hist_inout:[]u32,active_exp_out:[]u32
             }
             tot:=cnts[thread];
             if tot>0 {
-                e_tag:=cast(u32)thread<<20;
+                e_tag:=cast(u32)thread<<23;
                 full32:=cast(int)(tot>>5);
                 rem:=tot&31;
                 mi:=cast(int)om;
@@ -9916,8 +9916,8 @@ q4_moe_gu_mma :: (item:int,n_embd:int,n_ff_exp:int,merged_gu:int,g_qtype:int,g_r
     r0:=rt*64;
 
     pack:=mma_tiles[act_idx];
-    exp_id:=cast(int)(pack>>20);
-    off:=cast(int)((pack>>6)&16383);
+    exp_id:=cast(int)(pack>>23);
+    off:=cast(int)((pack>>6)&131071);
     ce_raw:=cast(int)(pack&63);
     ce:=ifx ce_raw<=1 then 1 else (ifx ce_raw<=32 then ce_raw else 32);
     has1:=ce>8;
@@ -10140,8 +10140,8 @@ q4_moe_dn_mma :: (item:int,n_embd:int,n_ff_exp:int,d_qtype:int,d_row_bytes:int,d
     r0:=rt*64;
 
     pack:=mma_tiles[act_idx];
-    exp_id:=cast(int)(pack>>20);
-    off:=cast(int)((pack>>6)&16383);
+    exp_id:=cast(int)(pack>>23);
+    off:=cast(int)((pack>>6)&131071);
     ce_raw:=cast(int)(pack&63);
     ce:=ifx ce_raw<=1 then 1 else (ifx ce_raw<=32 then ce_raw else 32);
     has1:=ce>8;
@@ -11065,13 +11065,19 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
     q4_moe_hist(0,80,r_ids[..],thist[..]);
     q4_moe_scan(0,1,thist[..],act_dp[..],act_mma[..],n_act[..]);
     q4_moe_place(0,80,r_ids[..],thist[..],gtok[..],sslot[..]);
-    // Expert 3 has 10 tokens -> `act_mma` (`(3 << 20) | (oe << 6) | 10`), and all active experts run token-invariant MMA!
+    // Expert 3 has 10 tokens -> `act_mma` (`(3 << 23) | (oe << 6) | 10`), and all active experts run token-invariant MMA!
     #assert n_act[1]>=2 && n_act[0]==0;
     found_e3:=0;
     for k:0..<cast(int)n_act[1] {
-        if (act_mma[k]>>20)==3 && (act_mma[k]&63)==10 {found_e3=1;}
+        if (act_mma[k]>>23)==3 && (act_mma[k]&63)==10 {found_e3=1;}
     }
     #assert found_e3==1;
+    // Verify 17-bit `sub_oe` (`up to 131,071 slots = 16,383 tokens`) never overflows into `exp_id`:
+    thist_big:[256]u32;act_mma_big:[2048]u32;
+    for e:0..<256 {thist_big[e]=ifx e==0 then cast(u32)32768 else (ifx e==1 then cast(u32)32 else cast(u32)0);}
+    q4_moe_scan(0,1,thist_big[..],act_dp[..],act_mma_big[..],n_act[..]);
+    #assert n_act[1]==1025;
+    #assert (act_mma_big[1024]>>23)==1 && ((act_mma_big[1024]>>6)&131071)==32768 && (act_mma_big[1024]&63)==32;
 }
 
 #test "Wave 2B 16-way radix q4_qsa_select_topk + q4_qsa_union4 exact tie-break and tail parity" {

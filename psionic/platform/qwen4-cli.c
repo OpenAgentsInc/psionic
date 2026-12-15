@@ -796,7 +796,7 @@ static int run_bench_suite(const char *model_path, const char *bundle_dir, const
             double tm0 = now_ms();
             while (gen < 128) {
                 if (qwen4_tokenizer_is_stop(tok, m_cur)) m_cur = prompts[m][gen % plen[m]];
-                int32_t acc_ids[8] = {0};
+                int32_t acc_ids[16] = {0};
                 int32_t bonus = 0;
                 int a = qwen4_step_mtp(s, m_cur, eff_k, &sp, NULL, acc_ids, &bonus);
                 if (a < 0) break;
