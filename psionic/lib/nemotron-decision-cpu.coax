@@ -1,0 +1,296 @@
+// Checked CPU BF16 reference layer & sparse candidate readout for
+// NVIDIA-Nemotron-3.5-Decision-8B (Ministral 3 dense GQA + bidirectional and
+// packed state_sees_no_questions / state_sees_all_questions attention).
+#load "nemotron-decision.coax";
+#load "qwen-matvec.coax";
+
+ND_CPU_TOKENS_MAX :: 64;
+
+NdLayer :: struct {
+    attention_norm: []u8;
+    wq: []u8;
+    wk: []u8;
+    wv: []u8;
+    wo: []u8;
+    ffn_norm: []u8;
+    w1: []u8;
+    w2: []u8;
+    w3: []u8;
+}
+
+nd_layer_sizes :: (s: NdShape, w: NdLayer) -> bool {
+    q := s.heads * s.head_dim;
+    kv := s.kv_heads * s.head_dim;
+    d := s.width;
+    return w.attention_norm.count == 2 * d && w.ffn_norm.count == 2 * d &&
+        w.wq.count == 2 * q * d && w.wk.count == 2 * kv * d && w.wv.count == 2 * kv * d &&
+        w.wo.count == 2 * d * q && w.w1.count == 2 * s.hidden * d &&
+        w.w3.count == 2 * s.hidden * d && w.w2.count == 2 * d * s.hidden;
+}
+
+nd_norm :: (x: []f32, gain: []u8, out: []f32) -> NdStatus {
+    sq: PsionicAccumulator;
+    for v: x { sq = psionic_ops_accumulate(sq, f64(v) * f64(v)); }
+    inv := 1.0 / sqrt(psionic_ops_total(sq) / f64(x.count) + ND_RMS_EPS);
+    for i: 0..<x.count {
+        bits := qm_bits(QmDtype.bf16, gain, i);
+        if !psionic_tensor_finite_bits(bits) { return NdStatus.number; }
+        out[i] = f32(f64(x[i]) * inv * f64(f32_from_bits(bits)));
+    }
+    return NdStatus.ok;
+}
+
+nd_project :: (w: []u8, rows: int, cols: int, x: []f32, out: []f32, stage: []f32) -> NdStatus {
+    r := qm_project(QmDtype.bf16, rows, cols, w, x, out, stage, false);
+    if r.status != QmStatus.ok { return NdStatus.number; }
+    return NdStatus.ok;
+}
+
+nd_layer_work :: (s: NdShape, count: int) -> int {
+    return count * (s.heads + 2 * s.kv_heads) * s.head_dim;
+}
+
+nd_layer :: (
+    s: NdShape,
+    w: NdLayer,
+    layout: u8,
+    state_len: int,
+    marks: []int,
+    positions: []int,
+    x: []f32,
+    out: []f32,
+    work: []f32
+) -> NdResult {
+    if !nd_shape_valid(s) || !nd_layer_sizes(s, w) || !nd_marks_valid(state_len, marks) {
+        return NdResult.{ status = NdStatus.shape };
+    }
+    if layout > 2 || (layout == cast(u8) NdLayout.own_question && marks.count != 1) {
+        return NdResult.{ status = NdStatus.layout };
+    }
+    count := marks[marks.count - 1];
+    if count > ND_CPU_TOKENS_MAX { return NdResult.{ status = NdStatus.capacity }; }
+    if positions.count < count || x.count < count * s.width || out.count < count * s.width || work.count < nd_layer_work(s, count) {
+        return NdResult.{ status = NdStatus.capacity };
+    }
+    d := s.width;
+    qdim := s.heads * s.head_dim;
+    kvdim := s.kv_heads * s.head_dim;
+    qs := work[0..<count * qdim];
+    ks := work[count * qdim..<count * (qdim + kvdim)];
+    vs := work[count * (qdim + kvdim)..<count * (qdim + 2 * kvdim)];
+    freqs: [128] f64;
+    if nd_rope_frequencies(s.head_dim, freqs[..]) != NdStatus.ok { return NdResult.{ status = NdStatus.shape }; }
+
+    normed: [8192] f32;
+    stage: [32768] f32;
+    for t: 0..<count {
+        if nd_norm(x[t * d..<(t + 1) * d], w.attention_norm, normed[0..<d]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_project(w.wq, qdim, d, normed[0..<d], qs[t * qdim..<(t + 1) * qdim], stage[0..<qdim]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_project(w.wk, kvdim, d, normed[0..<d], ks[t * kvdim..<(t + 1) * kvdim], stage[0..<kvdim]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_project(w.wv, kvdim, d, normed[0..<d], vs[t * kvdim..<(t + 1) * kvdim], stage[0..<kvdim]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_rotate_half(qs[t * qdim..<(t + 1) * qdim], s.heads, s.head_dim, positions[t], freqs[..], true) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.range, cause = t };
+        }
+        if nd_rotate_half(ks[t * kvdim..<(t + 1) * kvdim], s.kv_heads, s.head_dim, positions[t], freqs[..], false) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.range, cause = t };
+        }
+    }
+
+    scale := 1.0 / sqrt(f64(s.head_dim));
+    group := s.heads / s.kv_heads;
+    attn_out: [16384] f32;
+    proj: [8192] f32;
+    gate: [32768] f32;
+    up: [32768] f32;
+    scores: [ND_CPU_TOKENS_MAX] f64;
+    vis: [ND_CPU_TOKENS_MAX] bool;
+
+    for t: 0..<count {
+        for j: 0..<count { vis[j] = nd_attends(layout, state_len, marks, t, j); }
+        for h: 0..<s.heads {
+            kvh := h / group;
+            qbase := t * qdim + h * s.head_dim;
+            max_sc := -1.0e300;
+            for j: 0..<count {
+                if !vis[j] { continue; }
+                kbase := j * kvdim + kvh * s.head_dim;
+                dot: PsionicAccumulator;
+                for i: 0..<s.head_dim {
+                    dot = psionic_ops_accumulate(dot, f64(qs[qbase + i]) * f64(ks[kbase + i]));
+                }
+                sc := psionic_ops_total(dot) * scale;
+                scores[j] = sc;
+                if sc > max_sc { max_sc = sc; }
+            }
+            denom: PsionicAccumulator;
+            for j: 0..<count {
+                if !vis[j] { scores[j] = 0.0; continue; }
+                ew := exp(scores[j] - max_sc);
+                scores[j] = ew;
+                denom = psionic_ops_accumulate(denom, ew);
+            }
+            inv_den := 1.0 / psionic_ops_total(denom);
+            for i: 0..<s.head_dim {
+                acc: PsionicAccumulator;
+                for j: 0..<count {
+                    if !vis[j] { continue; }
+                    vbase := j * kvdim + kvh * s.head_dim;
+                    acc = psionic_ops_accumulate(acc, (scores[j] * inv_den) * f64(vs[vbase + i]));
+                }
+                attn_out[h * s.head_dim + i] = f32(psionic_ops_total(acc));
+            }
+        }
+        if nd_project(w.wo, d, qdim, attn_out[0..<qdim], proj[0..<d], stage[0..<d]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        for i: 0..<d { out[t * d + i] = f32(f64(x[t * d + i]) + f64(proj[i])); }
+
+        if nd_norm(out[t * d..<(t + 1) * d], w.ffn_norm, normed[0..<d]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_project(w.w1, s.hidden, d, normed[0..<d], gate[0..<s.hidden], stage[0..<s.hidden]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        if nd_project(w.w3, s.hidden, d, normed[0..<d], up[0..<s.hidden], stage[0..<s.hidden]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        for i: 0..<s.hidden {
+            g := f64(gate[i]);
+            silu := g / (1.0 + exp(-g));
+            gate[i] = f32(silu * f64(up[i]));
+        }
+        if nd_project(w.w2, d, s.hidden, gate[0..<s.hidden], proj[0..<d], stage[0..<d]) != NdStatus.ok {
+            return NdResult.{ status = NdStatus.number, cause = t };
+        }
+        for i: 0..<d { out[t * d + i] = f32(f64(out[t * d + i]) + f64(proj[i])); }
+    }
+    return NdResult.{ written = count * d };
+}
+
+nd_readout_candidates :: (
+    s: NdShape,
+    lm_head: []u8,
+    final_norm: []u8,
+    h: []f32,
+    cand_ids: []int,
+    out_logits: []f32
+) -> NdResult {
+    d := s.width;
+    if !nd_shape_valid(s) || lm_head.count != 2 * s.vocab * d || final_norm.count != 2 * d || h.count < d {
+        return NdResult.{ status = NdStatus.shape };
+    }
+    if cand_ids.count < 1 || out_logits.count < cand_ids.count {
+        return NdResult.{ status = NdStatus.capacity };
+    }
+    normed: [8192] f32;
+    if nd_norm(h[0..<d], final_norm, normed[0..<d]) != NdStatus.ok {
+        return NdResult.{ status = NdStatus.number };
+    }
+    for c: 0..<cand_ids.count {
+        tid := cand_ids[c];
+        if tid < 0 || tid >= s.vocab { return NdResult.{ status = NdStatus.range, cause = c }; }
+        row := lm_head[2 * tid * d..<2 * (tid + 1) * d];
+        dot: PsionicAccumulator;
+        for i: 0..<d {
+            bits := qm_bits(QmDtype.bf16, row, i);
+            if !psionic_tensor_finite_bits(bits) { return NdResult.{ status = NdStatus.number, cause = c }; }
+            dot = psionic_ops_accumulate(dot, f64(f32_from_bits(bits)) * f64(normed[i]));
+        }
+        out_logits[c] = f32(psionic_ops_total(dot));
+    }
+    return NdResult.{ written = cand_ids.count };
+}
+
+nd_put_bf16 :: (buf: []u8, index: int, val: f32) {
+    bits := f32_bits(val);
+    buf[2 * index] = cast(u8) ((bits >> 16) & 255);
+    buf[2 * index + 1] = cast(u8) ((bits >> 24) & 255);
+}
+
+#test "packed state_sees_no_questions matches independent Python float64 oracle and isolates Q1 from Q2" {
+    s := NdShape.{ width = 4, layers = 1, heads = 2, kv_heads = 1, head_dim = 2, hidden = 4, vocab = 8 };
+    norm_a: [8] u8; norm_f: [8] u8; final_n: [8] u8;
+    wq: [32] u8; wk: [16] u8; wv: [16] u8; wo: [32] u8;
+    w1: [32] u8; w2: [32] u8; w3: [32] u8;
+    lm_head: [64] u8;
+    for i: 0..<4 {
+        nd_put_bf16(norm_a[..], i, 1.0);
+        nd_put_bf16(norm_f[..], i, 1.0);
+        nd_put_bf16(final_n[..], i, 1.0);
+    }
+    for i: 0..<16 {
+        v := f32((i % 5) - 2) * 0.25;
+        nd_put_bf16(wq[..], i, v);
+        nd_put_bf16(wo[..], i, v * 0.5);
+        nd_put_bf16(w1[..], i, v);
+        nd_put_bf16(w2[..], i, v * 0.5);
+        nd_put_bf16(w3[..], i, v + 0.125);
+    }
+    for i: 0..<8 {
+        v := f32((i % 3) - 1) * 0.5;
+        nd_put_bf16(wk[..], i, v);
+        nd_put_bf16(wv[..], i, v + 0.25);
+    }
+    for i: 0..<32 { nd_put_bf16(lm_head[..], i, f32((i % 7) - 3) * 0.25); }
+    layer := NdLayer.{
+        attention_norm = norm_a[..], wq = wq[..], wk = wk[..], wv = wv[..], wo = wo[..],
+        ffn_norm = norm_f[..], w1 = w1[..], w2 = w2[..], w3 = w3[..],
+    };
+
+    marks := [2] int.[4, 6];
+    pos: [6] int;
+    #assert nd_packed_positions(1, 2, marks[..], pos[..]).status == NdStatus.ok;
+    x1 := [24] f32.[
+        1.0, -0.5, 0.25, 0.75,
+        -0.5, 1.0, 0.5, -0.25,
+        0.5, 0.5, -1.0, 0.25,
+        0.25, -0.75, 0.5, 1.0,
+        -1.0, 0.25, 0.75, -0.5,
+        0.75, 0.25, -0.5, -1.0
+    ];
+    x2 := x1;
+    for i: 16..<24 { x2[i] = x2[i] * -3.0 + 2.0; }
+
+    out1: [24] f32; out2: [24] f32; work: [64] f32;
+    #assert nd_layer(s, layer, 1, 2, marks[..], pos[..], x1[..], out1[..], work[..]).status == NdStatus.ok;
+    #assert nd_layer(s, layer, 1, 2, marks[..], pos[..], x2[..], out2[..], work[..]).status == NdStatus.ok;
+
+    // Independent Python float64 oracle values for out1:
+    want_out := [24] f64.[
+        0.7030507, -0.5837591, 0.5807419, 0.8412636,
+        -0.5601721, 0.8535794, 0.4627876, -0.2914151,
+        0.569822, -0.0534729, -1.1765498, 0.5741554,
+        0.2629526, -1.1630991, 0.5277956, 1.2020463,
+        -1.2383122, 0.4185917, 0.9193447, -0.6573502,
+        0.6048153, 0.1434548, -0.6123594, -0.7468811
+    ];
+    for i: 0..<24 { #assert abs(f64(out1[i]) - want_out[i]) < 1e-6; }
+    // Q1 and state are bit-identical when Q2 is perturbed.
+    for i: 0..<16 { #assert out1[i] == out2[i]; }
+    diff_q2 := 0;
+    for i: 16..<24 { if abs(out1[i] - out2[i]) > 1e-4 { diff_q2 += 1; } }
+    #assert diff_q2 > 0;
+
+    // Candidate readout at Q1's readout row (token 3) matches Python oracle.
+    cands := [3] int.[1, 4, 7];
+    l1: [3] f32; l2: [3] f32;
+    #assert nd_readout_candidates(s, lm_head[..], final_n[..], out1[12..<16], cands[..], l1[..]).status == NdStatus.ok;
+    #assert nd_readout_candidates(s, lm_head[..], final_n[..], out2[12..<16], cands[..], l2[..]).status == NdStatus.ok;
+    want_logits := [3] f64.[-1.1519284, 0.752429, 0.2846119];
+    for i: 0..<3 { #assert l1[i] == l2[i] && abs(f64(l1[i]) - want_logits[i]) < 1e-6; }
+
+    // Under state_sees_all_questions, perturbing Q2 DOES move state.
+    #assert nd_layer(s, layer, 2, 2, marks[..], pos[..], x1[..], out1[..], work[..]).status == NdStatus.ok;
+    #assert nd_layer(s, layer, 2, 2, marks[..], pos[..], x2[..], out2[..], work[..]).status == NdStatus.ok;
+    diff_state := 0;
+    for i: 0..<8 { if abs(out1[i] - out2[i]) > 1e-5 { diff_state += 1; } }
+    #assert diff_state > 0;
+}

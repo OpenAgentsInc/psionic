@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Firm reason: 5 (build script for psionic-decision-serve linking #authority nemotron-decision.coax + Metal/CUDA/CPU host).
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+out="${1:-/tmp/psionic-decision-build}"
+coax="${COAX:-$PWD/coax/bin/coax}"
+cc_bin="${CC:-cc}"
+
+mkdir -p "$out/obj"
+
+echo "[1/4] Emitting #authority Coax C library (nemotron-decision.coax)..."
+"$coax" c psionic/lib/nemotron-decision.coax --library --release \
+  --header "$out/nemotron-decision.h" > "$out/nemotron-decision.c"
+
+common=(-std=c11 -O3 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -I"$out" -Ipsionic/platform)
+"$cc_bin" "${common[@]}" -c "$out/nemotron-decision.c" -o "$out/obj/nemotron-decision.o"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "[2/4] Syntax-checking decision-metal.metal with xcrun metal..."
+  xcrun metal -fsyntax-only psionic/platform/decision-metal.metal
+  cp psionic/platform/decision-metal.metal "$out/decision-metal.metal"
+
+  echo "[3/4] Compiling Apple Silicon Metal host + decision-serve.c..."
+  "$cc_bin" -fobjc-arc -mmacosx-version-min=15.0 -O3 -g -Wall -Wextra -Werror \
+    -Ipsionic/platform -c psionic/platform/decision-metal-host.m -o "$out/obj/decision-metal-host.o"
+  "$cc_bin" "${common[@]}" -DPSIONIC_DECISION_METAL \
+    -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
+
+  echo "[4/4] Linking $out/psionic-decision-serve..."
+  "$cc_bin" -O3 -g \
+    "$out/obj/decision-serve.o" "$out/obj/decision-metal-host.o" "$out/obj/nemotron-decision.o" \
+    -framework Metal -framework Foundation -lm -o "$out/psionic-decision-serve"
+else
+  echo "[2/4] Compiling decision-serve.c (Linux CPU/CUDA)..."
+  "$cc_bin" "${common[@]}" -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
+  echo "[3/4] Linking $out/psionic-decision-serve..."
+  "$cc_bin" -O3 -g \
+    "$out/obj/decision-serve.o" "$out/obj/nemotron-decision.o" \
+    -lm -lpthread -o "$out/psionic-decision-serve"
+fi
+
+echo "Built: $out/psionic-decision-serve"

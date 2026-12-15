@@ -1,6 +1,15 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (91 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (92 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## NVIDIA Nemotron 3.5 Decision 8B (`nemotron-decision.coax` + `psionic-decision-serve`) enforces pinned checkpoints, exact packed bidirectional isolation, and Metal/CPU parity
+
+`psionic/lib/nemotron-decision.coax` (`#authority`, `#export_c`, 0 surviving mutants), `psionic/lib/nemotron-decision-cpu.coax`, and `psionic/platform/decision-{serve.c,metal.metal,metal-host.m,cuda-kernels.h,build.sh}` implement native `/v1/systemone` and `/v1/decisions` serving for `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` and `NVFP4`:
+1. **Pinned artifacts & Tekken labels:** `nd_target` pins both immutable revisions (`23d5cfcfa6df559b92b1d4be81c7d980055f829e` BF16 4-shard / 309 tensors / 16,979,143,792 B and `ef1a265d1bb1cf78685ef48cf249a9e3e0b28535` NVFP4 1-shard / 7,090,089,840 B), and `ND_LABEL_IDS` pins all 256 unique single-token Tekken IDs (`1065..60305`) for `choice`/`score` (`2..256` options) and `noul` (`["A","B"]` -> `["false","true"]`).
+2. **Exact Ministral 3 bidirectional & packed math:** YaRN RoPE (`theta=5e6`, `factor=16`, `orig=16384`, `beta_fast=32`, `beta_slow=1`) uses HuggingFace split-half rotation (`nd_rotate_half`) plus Llama 4 query scaling (`1 + 0.1 ln(1 + floor(pos/16384))`). Under `state_sees_no_questions`, each question restarts `position_ids` at `state_len` and attends strictly to `state U own_question` (zero cross-question leakage).
+3. **Sparse readout & GPU parity:** `lm_head` projects only at readout rows (`<SPECIAL_100>`) over active candidate token IDs, and `psionic-decision-serve` matches CPU binary64-accumulated probabilities within `< 1e-4` on Apple Silicon Metal across both `state_sees_own_question` and `state_sees_no_questions` modes.
+
+Check: `./coax/bin/coax test psionic/lib/nemotron-decision.coax --library`, `./coax/bin/coax test psionic/lib/nemotron-decision-cpu.coax --library`, `./coax/bin/coax mutate psionic/lib/nemotron-decision.coax --library` (0 surviving mutants), `psionic/platform/decision-build.sh /tmp/psionic-decision-build`, and `python3 psionic/tests/check_nemotron_decision.py /tmp/psionic-decision-build/psionic-decision-serve`.
 
 ## Qwen4 / PQ4A in-decoder harness (`decoder-harness.coax`) enforces zero-extra-pass Tier-1/2/3 control, bit-exact 5-subsystem GDN rollback, and strictly passive `OFF` parity
 
