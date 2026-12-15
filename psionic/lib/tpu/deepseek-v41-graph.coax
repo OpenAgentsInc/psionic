@@ -1969,7 +1969,7 @@ tpu_ds41_emit_moe_layer_fns_ex :: (
             skeys_k:=tpu_fresh(w);
             tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,skeys_k);tpu_w_str(out,w,":2 = \"stablehlo.sort\"(");
             tpu_w_ssa(out,w,keys_k);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,io_k);tpu_w_str(out,w,") ({\n");
-            tpu_w_str(out,w,"    ^bb0(%k0: tensor<i32>, %k1: tensor<i32>, %v0: tensor<i32>, %v1: tensor<i32>):\n");
+            tpu_w_str(out,w,"    ^bb0(%k0: tensor<i32>, %k1: tensor<i32>, %i0: tensor<i32>, %i1: tensor<i32>):\n");
             tpu_w_str(out,w,"      %lt = \"stablehlo.compare\"(%k0, %k1) {comparison_direction = #stablehlo<comparison_direction LT>, compare_type = #stablehlo<comparison_type SIGNED>} : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
             tpu_w_str(out,w,"      stablehlo.return %lt : tensor<i1>\n");
             tpu_w_str(out,w,"    }) {dimension = 0 : i64, is_stable = false} : (");

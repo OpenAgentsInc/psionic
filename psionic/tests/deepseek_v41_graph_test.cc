@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -84,11 +85,67 @@ static bool mlir_no_self_ssa_use(const std::string &mlir) {
     return true;
 }
 
+static bool mlir_no_enclosing_ssa_shadow(const std::string &mlir) {
+    std::vector<std::set<std::string>> scopes(1);
+    size_t pos = 0;
+    while (pos < mlir.size()) {
+        size_t nl = mlir.find('\n', pos);
+        if (nl == std::string::npos) nl = mlir.size();
+        std::string line = mlir.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (line.find("func.func ") != std::string::npos) {
+            scopes.assign(1, std::set<std::string>());
+        }
+        auto record_def = [&](const std::string &id) -> bool {
+            for (const auto &sc : scopes) {
+                if (sc.count(id)) {
+                    fprintf(stderr, "Duplicate/shadowed SSA '%s' on line: %s\n", id.c_str(), line.c_str());
+                    return false;
+                }
+            }
+            scopes.back().insert(id);
+            return true;
+        };
+        if (line.find("^bb0(") != std::string::npos) {
+            size_t p = line.find("^bb0(") + 5;
+            while (p < line.size() && line[p] != ')') {
+                if (line[p] == '%') {
+                    size_t e = p + 1;
+                    while (e < line.size() && (isalnum((unsigned char)line[e]) || line[e] == '_')) e++;
+                    if (!record_def(line.substr(p, e - p))) return false;
+                    p = e;
+                } else {
+                    p++;
+                }
+            }
+        } else {
+            size_t eq = line.find(" = ");
+            if (eq != std::string::npos) {
+                size_t pct = line.find('%');
+                if (pct != std::string::npos && pct < eq) {
+                    size_t e = pct + 1;
+                    while (e < eq && (isalnum((unsigned char)line[e]) || line[e] == '_')) e++;
+                    if (!record_def(line.substr(pct, e - pct))) return false;
+                }
+            }
+        }
+        bool in_q = false;
+        for (size_t i = 0; i < line.size(); i++) {
+            if (line[i] == '"') { in_q = !in_q; continue; }
+            if (in_q) continue;
+            if (line[i] == '{') scopes.push_back(std::set<std::string>());
+            else if (line[i] == '}' && scopes.size() > 1) scopes.pop_back();
+        }
+    }
+    return true;
+}
+
 static int compile_and_check_exec(const std::string &mlir, int num_replicas,
                                   size_t expect_min_params, bool expect_alias,
                                   PtMemoryLayout *first_4d_layout_out) {
     CHECK(mlir_delimiters_balanced(mlir.data(), mlir.size()));
     CHECK(mlir_no_self_ssa_use(mlir));
+    CHECK(mlir_no_enclosing_ssa_shadow(mlir));
     PtExecutable ex = nullptr;
     double sec = 0.0;
     CHECK(pt_compile_mlir_pmap(mlir.data(), mlir.size(), num_replicas, &ex, &sec) == PT_OK);
@@ -334,13 +391,30 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             CHECK(mlir_fu.find("tf.aliasing_output = 2 : i32") != std::string::npos);
             if (compile_and_check_exec(mlir_fu, (int)reps, 49, true, nullptr) != 0) return 1;
 
-            coax_t_TpuEmitResult rvfu = tpu_ds41_emit_verify_and_followup_module(out_v, d1, 8, 1, lay4_s);
+            coax_t_TpuEmitResult rvfu = tpu_ds41_emit_verify_and_followup_module(out_v, d1, 8, 8, lay4_s);
             CHECK(rvfu.status == COAX_TpuEmitStatus_ok);
             std::string mlir_vfu((const char *)buf.data(), (size_t)rvfu.written);
             CHECK(mlir_vfu.find("module @psionic_ds41_verify_and_followup") != std::string::npos);
             CHECK(mlir_vfu.find("tensor<15xi32>") != std::string::npos);
             CHECK(mlir_vfu.find("tf.aliasing_output = 6 : i32") != std::string::npos);
             if (compile_and_check_exec(mlir_vfu, (int)reps, 99, true, nullptr) != 0) return 1;
+
+            coax_t_TpuDs41Config sdec = d1;
+            sdec.fp8_moe = true;
+            coax_t_TpuEmitResult rsd = tpu_ds41_emit_slotted_decode_pinned(out_v, sdec, 8, lay4_s, lay4_s, lay4_s, lay4_s, lay4_s, lay4_s);
+            CHECK(rsd.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_sd((const char *)buf.data(), (size_t)rsd.written);
+            if (compile_and_check_exec(mlir_sd, (int)reps, 57, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rvfu_fm = tpu_ds41_emit_verify_and_followup_module(out_v, sdec, 8, 8, lay4_s);
+            CHECK(rvfu_fm.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_vfu_fm((const char *)buf.data(), (size_t)rvfu_fm.written);
+            if (compile_and_check_exec(mlir_vfu_fm, (int)reps, 99, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rsd128 = tpu_ds41_emit_dspark_kv_seed_module(out_v, sdec, 128);
+            CHECK(rsd128.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_sd128((const char *)buf.data(), (size_t)rsd128.written);
+            if (compile_and_check_exec(mlir_sd128, (int)reps, 10, true, nullptr) != 0) return 1;
         }
     }
 
