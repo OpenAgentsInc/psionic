@@ -19053,7 +19053,7 @@ int qwen4_debug_qsa_last_q(const Qwen4Session *cs, int qsa_slot, float *out_q_ra
             pc_sync_stream(s->stream) == PC_OK) {
             s->gguf.layers[il_found].indexer_q_norm.present = 1;
             s->gguf.layers[il_found].indexer_q_norm.type    = QWEN4_GGML_F32;
-            s->gguf.layers[il_found].indexer_q_norm.data    = s->debug_iqn_f32;
+            s->gguf.layers[il_found].indexer_q_norm.data    = (const uint8_t *)s->debug_iqn_f32;
         }
     }
     return 0;
