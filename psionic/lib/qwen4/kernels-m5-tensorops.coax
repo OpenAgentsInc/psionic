@@ -1809,19 +1809,18 @@ q4k_gdn_wy_scan64_m5 :: (
                     nr := ifx r0 + 16 <= c_len then 16 else (c_len - r0);
                     am_matmul_f16_tile(128, 16, 32, nr, 32, 128, w_f16_off + r0 * 128, 128, 0, 128, 0, 32, 2, dev_u16[..], s_f16_tg[..], tmp_tg[..]);
                     for thread:0..<Q4_NT128 {
-                        if (thread >> 5) == rh {
-                            ri := thread >> 1;
-                            lr := ri - r0;
-                            dj_b := (thread & 1) * 16;
-                            for j:0..<16 {
-                                u_f16_tg[thread * 16 + j] = ifx lr < nr then q4_to_f16_clamped(wy_u_in[(ch_id * 64 + ri) * 128 + jv0 + dj_b + j] - tmp_tg[lr * 32 + dj_b + j]) else 0;
-                            }
+                        for u:0..<4 {
+                            idx := u * 128 + thread;
+                            lr := idx >> 5;
+                            dj := idx & 31;
+                            ri := r0 + lr;
+                            u_f16_tg[(rh * 4 + u) * 128 + thread] = ifx lr < nr then q4_to_f16_clamped(wy_u_in[(ch_id * 64 + ri) * 128 + jv0 + dj] - tmp_tg[idx]) else 0;
                         }
                     }
                 } else {
                     for thread:0..<Q4_NT128 {
-                        if (thread >> 5) == rh {
-                            for j:0..<16 { u_f16_tg[thread * 16 + j] = 0; }
+                        for u:0..<4 {
+                            u_f16_tg[(rh * 4 + u) * 128 + thread] = 0;
                         }
                     }
                 }
