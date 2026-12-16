@@ -1666,6 +1666,9 @@ static int test_1m_tp_sharded_comp_kv_and_analytic_rope(void) {
     std::string pf_mlir((const char *)buf.data(), (size_t)r.written);
     CHECK(pf_mlir.find("tensor<4x3x131072x512xbf16>") != std::string::npos);
     CHECK(pf_mlir.find("tensor<1x64xf32>") != std::string::npos);
+    CHECK(pf_mlir.find("%comp_sl") == std::string::npos);
+    CHECK(pf_mlir.find("%comp_up") == std::string::npos);
+    CHECK(pf_mlir.find("%skv_init") != std::string::npos);
     if (compile_and_check_exec(pf_mlir, 64, 50, true, nullptr) != 0) return 1;
 
     r = tpu_ds41_emit_slotted_decode_pinned(out_v, cfg, 3, auto_s, auto_s, auto_s, auto_s, auto_s, auto_s);
