@@ -1,7 +1,9 @@
 // Unified Coax C library bundle for DeepSeek-V4.1 DS5 Metal 4, CUDA .ptxb,
-// Maya-S real-shard quantizer, and #authority CPU-vs-GPU parity harness.
+// Maya-S real-shard quantizer, PP=4 TEE pipeline, and #authority CPU-vs-GPU parity harness.
 #run_steps 1000000;
 #load "quant-recipe.coax";
+#load "pipeline-tee.coax";
+#load "flash-split.coax";
 #load "hot-swap.coax";
 #load "sparse-chunk.coax";
 #load "hyper.coax";
@@ -85,4 +87,106 @@ ds_coax_engram_rows24 :: (
         }
     }
     return 0;
+}
+
+// Exports #authority da_flash_links(layer) for C/C++ runtimes (7 ints:
+// [ratio, kv_owner, index_owner, candidate_owner, prod_kv, prod_idx, prod_cand]).
+ds_coax_flash_links :: (layer:int, out:[]s32)->int #export_c #effects(all) {
+    if layer < 0 || layer >= 40 || out.count < 7 { return -1; }
+    k := da_flash_links(layer);
+    out[0] = cast(s32)k.ratio;
+    out[1] = cast(s32)k.kv;
+    out[2] = cast(s32)k.index;
+    out[3] = cast(s32)k.candidate;
+    out[4] = ifx k.produce_kv then 1 else 0;
+    out[5] = ifx k.produce_index then 1 else 0;
+    out[6] = ifx k.produce_candidates then 1 else 0;
+    return 0;
+}
+
+// Exports #authority flash-split.coax boundary layout & message framing for PP=4.
+ds_coax_split_message_words :: (context:int, cut:int)->int #export_c #effects(all) {
+    g := dst_real(context);
+    l := dst_layout(g, cut);
+    if l.count == 0 { return -1; }
+    return l.words;
+}
+
+ds_coax_split_layout_info :: (
+    context:int, cut:int, out_kinds:[]s32, out_sources:[]s32, out_words:[]s32, out_offsets:[]s32
+)->int #export_c #effects(all) {
+    g := dst_real(context);
+    l := dst_layout(g, cut);
+    if l.count == 0 { return -1; }
+    if out_kinds.count < l.count || out_sources.count < l.count ||
+       out_words.count < l.count || out_offsets.count < l.count {
+        return -2;
+    }
+    for i:0..<l.count {
+        p := l.parts[i];
+        out_kinds[i]   = cast(s32)cast(int)p.kind;
+        out_sources[i] = cast(s32)p.source;
+        out_words[i]   = cast(s32)p.words;
+        out_offsets[i] = cast(s32)p.offset;
+    }
+    return l.count;
+}
+
+ds_coax_split_frame :: (context:int, model:u64, cut:int, step:int, wire:[]u32)->int #export_c #effects(all) {
+    return dst_frame(dst_real(context), model, cut, step, wire);
+}
+
+ds_coax_split_seal :: (wire:[]u32)->int #export_c #effects(all) {
+    if wire.count < 9 { return -1; }
+    dst_seal(wire);
+    return 0;
+}
+
+ds_coax_split_check :: (context:int, model:u64, cut:int, step:int, wire:[]u32)->int #export_c #effects(all) {
+    v := dst_check(dst_real(context), DstExpect.{model=model, cut=cut, step=step}, wire);
+    return cast(int)v.refusal;
+}
+
+#test "ds5 bundle exports flash links and PP=4 split frame wrappers" {
+    links:[7]s32;
+    #assert ds_coax_flash_links(-1, links[0..<7]) == -1;
+    #assert ds_coax_flash_links(40, links[0..<7]) == -1;
+    #assert ds_coax_flash_links(0, links[0..<6]) == -1;
+    #assert ds_coax_flash_links(0, links[0..<7]) == 0;
+    #assert links[0] == 0 && links[1] == -1 && links[2] == -1 && links[3] == -1 && links[4] == 0 && links[5] == 0 && links[6] == 0;
+    #assert ds_coax_flash_links(2, links[0..<7]) == 0;
+    #assert links[0] == 2 && links[1] == 2 && links[2] == 2 && links[3] == -1 && links[4] == 1 && links[5] == 1 && links[6] == 0;
+    #assert ds_coax_flash_links(20, links[0..<7]) == 0;
+    #assert links[0] == 1 && links[1] == 20 && links[2] == 20 && links[3] == 20 && links[4] == 1 && links[5] == 1 && links[6] == 1;
+
+    #assert ds_coax_split_message_words(4096, 0) == -1;
+    w := ds_coax_split_message_words(4096, 10);
+    #assert w > 9;
+
+    kinds:[16]s32;
+    sources:[16]s32;
+    words:[16]s32;
+    offsets:[16]s32;
+    #assert ds_coax_split_layout_info(4096, 0, kinds[0..<16], sources[0..<16], words[0..<16], offsets[0..<16]) == -1;
+    #assert ds_coax_split_layout_info(4096, 10, kinds[0..<1], sources[0..<16], words[0..<16], offsets[0..<16]) == -2;
+    #assert ds_coax_split_layout_info(4096, 10, kinds[0..<16], sources[0..<1], words[0..<16], offsets[0..<16]) == -2;
+    #assert ds_coax_split_layout_info(4096, 10, kinds[0..<16], sources[0..<16], words[0..<1], offsets[0..<16]) == -2;
+    #assert ds_coax_split_layout_info(4096, 10, kinds[0..<16], sources[0..<16], words[0..<16], offsets[0..<1]) == -2;
+    cnt := ds_coax_split_layout_info(4096, 10, kinds[0..<16], sources[0..<16], words[0..<16], offsets[0..<16]);
+    #assert cnt > 1 && words[0] > 0 && offsets[0] >= 8;
+    kinds[0] = -99;
+    sources[0] = -99;
+    #assert ds_coax_split_layout_info(4096, 10, kinds[0..<cnt], sources[0..<cnt], words[0..<cnt], offsets[0..<cnt]) == cnt;
+    #assert kinds[0] >= 0 && sources[0] >= 0;
+
+    small:[9]u32;
+    #assert ds_coax_split_seal(small[0..<8]) == -1;
+    #assert ds_coax_split_seal(small[0..<9]) == 0;
+
+    wire:[32768]u32;
+    #assert w <= 32768;
+    #assert ds_coax_split_frame(4096, 12345, 10, 3, wire[0..<w]) == w;
+    #assert ds_coax_split_seal(wire[0..<w]) == 0;
+    #assert ds_coax_split_check(4096, 12345, 10, 3, wire[0..<w]) == 0;
+    #assert ds_coax_split_check(4096, 12345, 10, 4, wire[0..<w]) != 0;
 }

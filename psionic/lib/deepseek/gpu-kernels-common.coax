@@ -91,15 +91,15 @@ dsk_ue8m0 :: (scale:u32) -> f32 #effects(all) {
 
 dsk_fp4_unit :: (code:u32) -> f32 #effects(all) {
     m := code & 7;
-    v:f32 = 0.0f32;
-    if m == 1 { v = 0.5f32; }
-    else if m == 2 { v = 1.0f32; }
-    else if m == 3 { v = 1.5f32; }
-    else if m == 4 { v = 2.0f32; }
-    else if m == 5 { v = 3.0f32; }
-    else if m == 6 { v = 4.0f32; }
-    else if m == 7 { v = 6.0f32; }
-    return ifx (code & 8) != 0 then -v else v;
+    s := (code & 8) << 28;
+    bits := ifx m == 0 then cast(u32)0
+            else (ifx m == 1 then cast(u32)0x3f000000
+            else (((126 + (m >> 1)) << 23) | ((m & 1) << 22)));
+    return f32_from_bits(s | bits);
+}
+
+dsk_resolve_pos :: (pos_arg:int, step_pos_buf:[]s32) -> int #effects(all) {
+    return ifx pos_arg >= 0 then pos_arg else cast(int)step_pos_buf[-1 - pos_arg];
 }
 
 dsk_fp8_unit :: (code:u32) -> f32 #effects(all) {
@@ -192,7 +192,7 @@ dsk_row_bytes :: (qtype:int, cols:int) -> int #effects(all) {
     if qtype == DSK_QT_IQ3_XXS   { return (cols >> 8) * 98; }
     if qtype == DSK_QT_IQ3_S     { return (cols >> 8) * 110; }
     if qtype == DSK_QT_FP4_UE8M0 { return cols >> 1; }
-    if qtype == DSK_QT_FP8_UE8M0 { return cols; }
+    if qtype == DSK_QT_FP8_UE8M0 || qtype == 102 { return cols; }
     return 0;
 }
 
@@ -793,10 +793,11 @@ ds_matvec_any :: (
 // =========================================================================
 ds_rope_kv_stage :: (
     item:int, n_tok:int, pos_base:int, q_heads:int, head_dim:int, rope_dim:int,
-    rope_win_cs:[]f32, q_in:[]f32, kv_in:[]f32, q_rot_bf16:[]u16, stage_data:[]u8, stage_scales:[]u8
+    rope_win_cs:[]f32, q_in:[]f32, kv_in:[]f32, q_rot_bf16:[]u16, stage_data:[]u8, stage_scales:[]u8,
+    step_pos_buf:[]s32
 ) #export_c #effects(all) {
     sh_kv:[512]u16;
-    pos := pos_base + item;
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
     prefix := head_dim - rope_dim;
     total_q := q_heads * head_dim;
     q_steps := (total_q + 255) >> 8;
@@ -875,14 +876,16 @@ ds_rope_kv_stage :: (
 // =========================================================================
 ds_kv_commit_ring :: (
     item:int, n_commit:int, commit_start:int, pos_base:int, head_dim:int, win_cap:int,
-    stage_data:[]u8, stage_scales:[]u8, win_data:[]u8, win_scales:[]u8
+    stage_data:[]u8, stage_scales:[]u8, win_data:[]u8, win_scales:[]u8,
+    step_pos_buf:[]s32
 ) #export_c #effects(all) {
     steps := (head_dim + 255) >> 8;
     n_groups := head_dim >> 5;
+    pbase := dsk_resolve_pos(pos_base, step_pos_buf);
     for thread:0..<DSK_T256 {
         if item < n_commit {
             t := commit_start + item;
-            slot := (pos_base + t) % win_cap;
+            slot := (pbase + t) % win_cap;
             for k:0..<steps {
                 d := k * 256 + thread;
                 if d < head_dim {
@@ -902,7 +905,8 @@ ds_kv_commit_ring :: (
 ds_compressor_pool_chunk :: (
     item:int, n_tok:int, pos_base:int, ratio:int, head_dim:int, rope_dim:int, idx_dim:int, comp_cap:int,
     rope_comp_cs:[]f32, ckv_in:[]f32, gate_in:[]f32, comp_norm_w:[]u16, k_norm_w:[]u16, wk_bf16:[]u16,
-    old_kv:[]f32, old_gate:[]f32, comp_data:[]u8, comp_scales:[]u8, key_data:[]u8, key_scales:[]u8
+    old_kv:[]f32, old_gate:[]f32, comp_data:[]u8, comp_scales:[]u8, key_data:[]u8, key_scales:[]u8,
+    step_pos_buf:[]s32
 ) #export_c #effects(all) {
     sh_raw:[512]u16;
     sh_lat:[512]u16;
@@ -912,7 +916,7 @@ ds_compressor_pool_chunk :: (
     sh_sq:[256]f32;
 
     t := item;
-    pos := pos_base + t;
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + t;
     ready := (t < n_tok) && (ratio == 1 || (pos & 1) == 1);
     first_pos := pos + 1 - ratio;
     row := ifx ratio > 0 then (pos + 1) / ratio - 1 else -1;
@@ -1068,12 +1072,13 @@ ds_compressor_pool_chunk :: (
 
 ds_compressor_save_carry :: (
     item:int, n_tok:int, pos_base:int, ratio:int, head_dim:int,
-    ckv_in:[]f32, gate_in:[]f32, old_kv:[]f32, old_gate:[]f32
+    ckv_in:[]f32, gate_in:[]f32, old_kv:[]f32, old_gate:[]f32,
+    step_pos_buf:[]s32
 ) #export_c #effects(all) {
     _ = item;
     steps := (head_dim + 255) >> 8;
     last_t := n_tok - 1;
-    last_pos := pos_base + last_t;
+    last_pos := dsk_resolve_pos(pos_base, step_pos_buf) + last_t;
     save_even := (n_tok > 0) && (ratio == 2) && ((last_pos & 1) == 0);
     for thread:0..<DSK_T256 {
         if ratio == 2 && n_tok > 0 {
@@ -1095,13 +1100,13 @@ ds_indexer_score :: (
     item:int, n_tok:int, pos_base:int, ratio:int,
     idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
     rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
-    scores_out:[]f32
+    scores_out:[]f32, step_pos_buf:[]s32
 ) #export_c #effects(all) {
     sh_iq:[4096]u16;
     sh_iq_q:[4096]u16;
     sh_iw:[256]u16;
     sh_qsc:[256]u32;
-    pos := pos_base + item;
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
     visible := ifx ratio > 0 then (pos + 1) / ratio else 0;
     prefix := idx_dim - rope_dim;
     total_iq := idx_heads * idx_dim;
@@ -1208,9 +1213,9 @@ ds_indexer_select :: (
     item:int, n_tok:int, pos_base:int, ratio:int, produce_candidates:int, use_candidate_mask:int,
     comp_cap:int, block_size:int, keep_blocks:int, topk:int,
     scores_in:[]f32, cand_mask_inout:[]u8, block_work:[]f32, heap_work:[]s32,
-    picks_out:[]s32, counts_out:[]s32
+    picks_out:[]s32, counts_out:[]s32, step_pos_buf:[]s32
 ) #export_c #effects(all) {
-    pos := pos_base + item;
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
     visible := ifx ratio > 0 then (pos + 1) / ratio else 0;
     for thread:0..<DSK_T32 {
         if item < n_tok && thread == 0 {
@@ -1368,15 +1373,17 @@ ds_indexer_select :: (
 // 15. MLA + `attn_sink` + FP8 Window + FP4 Sparse Compressed KV + Un-RoPE (`items = n_tok * q_heads`, 128 threads)
 // =========================================================================
 ds_mla_sparse_attend_unrot :: (
-    item:int, n_tok:int, pos_base:int, ratio:int, q_heads:int, head_dim:int, rope_dim:int,
+    item:int, n_tok:int, pos_base_arg:int, ratio:int, q_heads:int, head_dim:int, rope_dim:int,
     win_cap:int, max_attend:int, topk_stride:int, rope_win_cs:[]f32,
     q_rot_bf16:[]u16, win_data:[]u8, win_scales:[]u8, stage_data:[]u8, stage_scales:[]u8,
     comp_data:[]u8, comp_scales:[]u8,
-    picks_in:[]s32, counts_in:[]s32, attn_sink:[]f32, scores_work:[]f32, out_f32:[]f32
+    picks_in:[]s32, counts_in:[]s32, attn_sink:[]f32, scores_work:[]f32, out_f32:[]f32,
+    step_pos_buf:[]s32
 ) #export_c #effects(all) {
     sh_q:[512]f32;
     sh_den:[128]f32;
     sh_out:[512]u16;
+    pos_base := dsk_resolve_pos(pos_base_arg, step_pos_buf);
     tok := item / q_heads;
     head := item % q_heads;
     pos := pos_base + tok;
@@ -1606,18 +1613,44 @@ ds_moe_gu_swiglu :: (
             e_so := idx * expert_scale_stride;
             g_bo := e_bo + row * rb;
             u_bo := e_bo + w3_byte_off + row * rb;
-            for st:0..<steps {
-                c8 := st * 32 + lane;
-                if c8 < nc8 {
-                    xo := xb + c8 * 8;
-                    x0 := x_in[xo];   x1 := x_in[xo+1]; x2 := x_in[xo+2]; x3 := x_in[xo+3];
-                    x4 := x_in[xo+4]; x5 := x_in[xo+5]; x6 := x_in[xo+6]; x7 := x_in[xo+7];
-                    if use_vram {
-                        ag += dsk_dot8_any(qtype_gu, vram_w, vram_scales, row, dim, g_bo, e_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
-                        au += dsk_dot8_any(qtype_gu, vram_w, vram_scales, row, dim, u_bo, e_so + w3_scale_off, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
-                    } else {
-                        ag += dsk_dot8_any(qtype_gu, miss_w, miss_scales, row, dim, g_bo, e_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
-                        au += dsk_dot8_any(qtype_gu, miss_w, miss_scales, row, dim, u_bo, e_so + w3_scale_off, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+            if qtype_gu == DSK_QT_FP4_UE8M0 && use_vram {
+                gs_base := e_so + row * (dim >> 5);
+                us_base := e_so + w3_scale_off + row * (dim >> 5);
+                for st:0..<steps {
+                    c8 := st * 32 + lane;
+                    if c8 < nc8 {
+                        col := c8 * 8;
+                        xo := xb + col;
+                        x0 := x_in[xo];   x1 := x_in[xo+1]; x2 := x_in[xo+2]; x3 := x_in[xo+3];
+                        x4 := x_in[xo+4]; x5 := x_in[xo+5]; x6 := x_in[xo+6]; x7 := x_in[xo+7];
+                        gsc := dsk_ue8m0(cast(u32)vram_scales[gs_base + (col >> 5)]);
+                        usc := dsk_ue8m0(cast(u32)vram_scales[us_base + (col >> 5)]);
+                        gpw := dsk_le32(vram_w, g_bo + (col >> 1));
+                        upw := dsk_le32(vram_w, u_bo + (col >> 1));
+                        ag += gsc * (dsk_fp4_unit(gpw & 15)*x0 + dsk_fp4_unit((gpw >> 4) & 15)*x1 +
+                                     dsk_fp4_unit((gpw >> 8) & 15)*x2 + dsk_fp4_unit((gpw >> 12) & 15)*x3 +
+                                     dsk_fp4_unit((gpw >> 16) & 15)*x4 + dsk_fp4_unit((gpw >> 20) & 15)*x5 +
+                                     dsk_fp4_unit((gpw >> 24) & 15)*x6 + dsk_fp4_unit((gpw >> 28) & 15)*x7);
+                        au += usc * (dsk_fp4_unit(upw & 15)*x0 + dsk_fp4_unit((upw >> 4) & 15)*x1 +
+                                     dsk_fp4_unit((upw >> 8) & 15)*x2 + dsk_fp4_unit((upw >> 12) & 15)*x3 +
+                                     dsk_fp4_unit((upw >> 16) & 15)*x4 + dsk_fp4_unit((upw >> 20) & 15)*x5 +
+                                     dsk_fp4_unit((upw >> 24) & 15)*x6 + dsk_fp4_unit((upw >> 28) & 15)*x7);
+                    }
+                }
+            } else {
+                for st:0..<steps {
+                    c8 := st * 32 + lane;
+                    if c8 < nc8 {
+                        xo := xb + c8 * 8;
+                        x0 := x_in[xo];   x1 := x_in[xo+1]; x2 := x_in[xo+2]; x3 := x_in[xo+3];
+                        x4 := x_in[xo+4]; x5 := x_in[xo+5]; x6 := x_in[xo+6]; x7 := x_in[xo+7];
+                        if use_vram {
+                            ag += dsk_dot8_any(qtype_gu, vram_w, vram_scales, row, dim, g_bo, e_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                            au += dsk_dot8_any(qtype_gu, vram_w, vram_scales, row, dim, u_bo, e_so + w3_scale_off, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                        } else {
+                            ag += dsk_dot8_any(qtype_gu, miss_w, miss_scales, row, dim, g_bo, e_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                            au += dsk_dot8_any(qtype_gu, miss_w, miss_scales, row, dim, u_bo, e_so + w3_scale_off, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                        }
                     }
                 }
             }
@@ -1681,16 +1714,35 @@ ds_moe_down_proj :: (
             idx := ifx use_vram then slot else (-1 - slot);
             d_bo := idx * expert_stride_bytes + w2_byte_off + row * rb;
             d_so := idx * expert_scale_stride + w2_scale_off;
-            for st:0..<steps {
-                c8 := st * 32 + lane;
-                if c8 < nc8 {
-                    ao := ab + c8 * 8;
-                    x0 := act_in[ao];   x1 := act_in[ao+1]; x2 := act_in[ao+2]; x3 := act_in[ao+3];
-                    x4 := act_in[ao+4]; x5 := act_in[ao+5]; x6 := act_in[ao+6]; x7 := act_in[ao+7];
-                    if use_vram {
-                        acc += dsk_dot8_any(qtype_dn, vram_w, vram_scales, row, inter, d_bo, d_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
-                    } else {
-                        acc += dsk_dot8_any(qtype_dn, miss_w, miss_scales, row, inter, d_bo, d_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+            if qtype_dn == DSK_QT_FP4_UE8M0 && use_vram {
+                ds_base := d_so + row * (inter >> 5);
+                for st:0..<steps {
+                    c8 := st * 32 + lane;
+                    if c8 < nc8 {
+                        col := c8 * 8;
+                        ao := ab + col;
+                        x0 := act_in[ao];   x1 := act_in[ao+1]; x2 := act_in[ao+2]; x3 := act_in[ao+3];
+                        x4 := act_in[ao+4]; x5 := act_in[ao+5]; x6 := act_in[ao+6]; x7 := act_in[ao+7];
+                        dsc := dsk_ue8m0(cast(u32)vram_scales[ds_base + (col >> 5)]);
+                        dpw := dsk_le32(vram_w, d_bo + (col >> 1));
+                        acc += dsc * (dsk_fp4_unit(dpw & 15)*x0 + dsk_fp4_unit((dpw >> 4) & 15)*x1 +
+                                      dsk_fp4_unit((dpw >> 8) & 15)*x2 + dsk_fp4_unit((dpw >> 12) & 15)*x3 +
+                                      dsk_fp4_unit((dpw >> 16) & 15)*x4 + dsk_fp4_unit((dpw >> 20) & 15)*x5 +
+                                      dsk_fp4_unit((dpw >> 24) & 15)*x6 + dsk_fp4_unit((dpw >> 28) & 15)*x7);
+                    }
+                }
+            } else {
+                for st:0..<steps {
+                    c8 := st * 32 + lane;
+                    if c8 < nc8 {
+                        ao := ab + c8 * 8;
+                        x0 := act_in[ao];   x1 := act_in[ao+1]; x2 := act_in[ao+2]; x3 := act_in[ao+3];
+                        x4 := act_in[ao+4]; x5 := act_in[ao+5]; x6 := act_in[ao+6]; x7 := act_in[ao+7];
+                        if use_vram {
+                            acc += dsk_dot8_any(qtype_dn, vram_w, vram_scales, row, inter, d_bo, d_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                        } else {
+                            acc += dsk_dot8_any(qtype_dn, miss_w, miss_scales, row, inter, d_bo, d_so, c8, grids, x0,x1,x2,x3,x4,x5,x6,x7);
+                        }
                     }
                 }
             }
@@ -1751,6 +1803,1172 @@ ds_clamped_swiglu :: (
             }
             sig := dsk_sigmoid(g);
             act_out[idx] = g * sig * u;
+        }
+    }
+}
+
+
+// =========================================================================
+// 21. 8-Token Register-Tiled Matvec (`items = ((rows + 3) / 4) * ((n_tok + 7) / 8)`, 128 threads)
+//     Reuses decoded weights across up to 8 tokens (V=6 DSpark verify & chunk prefill)
+//     with exact 0-ULP IEEE-754 parity vs `ds_matvec_any`.
+// =========================================================================
+ds_matvec_tile8 :: (
+    item:int, rows:int, cols:int, n_tok:int, qtype:int,
+    w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
+) #export_c #effects(all) {
+    sh_p0:[128]f32; sh_p1:[128]f32; sh_p2:[128]f32; sh_p3:[128]f32;
+    sh_p4:[128]f32; sh_p5:[128]f32; sh_p6:[128]f32; sh_p7:[128]f32;
+    row_groups := (rows + 3) >> 2;
+    tile := item / row_groups;
+    rg := item % row_groups;
+    tb := tile * 8;
+    nt := ifx tb + 8 <= n_tok then 8 else (n_tok - tb);
+    rb := dsk_row_bytes(qtype, cols);
+    nc8 := cols >> 3;
+    steps := (nc8 + 31) >> 5;
+
+    for thread:0..<DSK_T128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        row := rg * 4 + sg;
+        a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+        a4:f32 = 0.0f32; a5:f32 = 0.0f32; a6:f32 = 0.0f32; a7:f32 = 0.0f32;
+        if nt > 0 && row < rows {
+            rbo := row * rb;
+            for st:0..<steps {
+                c8 := st * 32 + lane;
+                if c8 < nc8 {
+                    col := c8 * 8;
+                    if qtype == DSK_QT_FP4_UE8M0 || qtype == DSK_QT_FP8_UE8M0 || qtype == DSK_QT_Q8_0 || qtype == DSK_QT_BF16 {
+                        sc:f32 = 1.0f32;
+                        u0:f32 = 0.0f32; u1:f32 = 0.0f32; u2:f32 = 0.0f32; u3:f32 = 0.0f32;
+                        u4:f32 = 0.0f32; u5:f32 = 0.0f32; u6:f32 = 0.0f32; u7:f32 = 0.0f32;
+                        if qtype == DSK_QT_FP4_UE8M0 {
+                            sc = dsk_ue8m0(cast(u32)scales[row * (cols >> 5) + (col >> 5)]);
+                            pw := dsk_le32(w, rbo + (col >> 1));
+                            u0 = dsk_fp4_unit(pw & 15);         u1 = dsk_fp4_unit((pw >> 4) & 15);
+                            u2 = dsk_fp4_unit((pw >> 8) & 15);  u3 = dsk_fp4_unit((pw >> 12) & 15);
+                            u4 = dsk_fp4_unit((pw >> 16) & 15); u5 = dsk_fp4_unit((pw >> 20) & 15);
+                            u6 = dsk_fp4_unit((pw >> 24) & 15); u7 = dsk_fp4_unit((pw >> 28) & 15);
+                        } else if qtype == DSK_QT_FP8_UE8M0 {
+                            sc = dsk_ue8m0(cast(u32)scales[(row >> 5) * (cols >> 5) + (col >> 5)]);
+                            w0 := dsk_le32(w, rbo + col);
+                            w1 := dsk_le32(w, rbo + col + 4);
+                            u0 = dsk_fp8_unit(w0 & 255);         u1 = dsk_fp8_unit((w0 >> 8) & 255);
+                            u2 = dsk_fp8_unit((w0 >> 16) & 255); u3 = dsk_fp8_unit((w0 >> 24) & 255);
+                            u4 = dsk_fp8_unit(w1 & 255);         u5 = dsk_fp8_unit((w1 >> 8) & 255);
+                            u6 = dsk_fp8_unit((w1 >> 16) & 255); u7 = dsk_fp8_unit((w1 >> 24) & 255);
+                        } else if qtype == DSK_QT_Q8_0 {
+                            blk := c8 >> 2;
+                            sub := c8 & 3;
+                            b := rbo + blk * 34;
+                            sc = dsk_f16_to_f32(dsk_le16(w, b));
+                            q0 := dsk_le32(w, b + 2 + sub * 8);
+                            q1 := dsk_le32(w, b + 6 + sub * 8);
+                            u0 = dsk_s8_val(q0 & 255);         u1 = dsk_s8_val((q0 >> 8) & 255);
+                            u2 = dsk_s8_val((q0 >> 16) & 255); u3 = dsk_s8_val((q0 >> 24) & 255);
+                            u4 = dsk_s8_val(q1 & 255);         u5 = dsk_s8_val((q1 >> 8) & 255);
+                            u6 = dsk_s8_val((q1 >> 16) & 255); u7 = dsk_s8_val((q1 >> 24) & 255);
+                        } else {
+                            hw := (rbo >> 1) + col;
+                            u0 = dsk_bf16_to_f32(w[hw]);   u1 = dsk_bf16_to_f32(w[hw+1]);
+                            u2 = dsk_bf16_to_f32(w[hw+2]); u3 = dsk_bf16_to_f32(w[hw+3]);
+                            u4 = dsk_bf16_to_f32(w[hw+4]); u5 = dsk_bf16_to_f32(w[hw+5]);
+                            u6 = dsk_bf16_to_f32(w[hw+6]); u7 = dsk_bf16_to_f32(w[hw+7]);
+                        }
+                        o0 := tb * cols + col;
+                        a0 += sc * (u0*x[o0] + u1*x[o0+1] + u2*x[o0+2] + u3*x[o0+3] + u4*x[o0+4] + u5*x[o0+5] + u6*x[o0+6] + u7*x[o0+7]);
+                        if nt > 1 { o1 := o0 + cols; a1 += sc * (u0*x[o1] + u1*x[o1+1] + u2*x[o1+2] + u3*x[o1+3] + u4*x[o1+4] + u5*x[o1+5] + u6*x[o1+6] + u7*x[o1+7]); }
+                        if nt > 2 { o2 := o0 + 2*cols; a2 += sc * (u0*x[o2] + u1*x[o2+1] + u2*x[o2+2] + u3*x[o2+3] + u4*x[o2+4] + u5*x[o2+5] + u6*x[o2+6] + u7*x[o2+7]); }
+                        if nt > 3 { o3 := o0 + 3*cols; a3 += sc * (u0*x[o3] + u1*x[o3+1] + u2*x[o3+2] + u3*x[o3+3] + u4*x[o3+4] + u5*x[o3+5] + u6*x[o3+6] + u7*x[o3+7]); }
+                        if nt > 4 { o4 := o0 + 4*cols; a4 += sc * (u0*x[o4] + u1*x[o4+1] + u2*x[o4+2] + u3*x[o4+3] + u4*x[o4+4] + u5*x[o4+5] + u6*x[o4+6] + u7*x[o4+7]); }
+                        if nt > 5 { o5 := o0 + 5*cols; a5 += sc * (u0*x[o5] + u1*x[o5+1] + u2*x[o5+2] + u3*x[o5+3] + u4*x[o5+4] + u5*x[o5+5] + u6*x[o5+6] + u7*x[o5+7]); }
+                        if nt > 6 { o6 := o0 + 6*cols; a6 += sc * (u0*x[o6] + u1*x[o6+1] + u2*x[o6+2] + u3*x[o6+3] + u4*x[o6+4] + u5*x[o6+5] + u6*x[o6+6] + u7*x[o6+7]); }
+                        if nt > 7 { o7 := o0 + 7*cols; a7 += sc * (u0*x[o7] + u1*x[o7+1] + u2*x[o7+2] + u3*x[o7+3] + u4*x[o7+4] + u5*x[o7+5] + u6*x[o7+6] + u7*x[o7+7]); }
+                    }
+                }
+            }
+        }
+        sh_p0[thread] = a0;
+        sh_p1[thread] = a1;
+        sh_p2[thread] = a2;
+        sh_p3[thread] = a3;
+        sh_p4[thread] = a4;
+        sh_p5[thread] = a5;
+        sh_p6[thread] = a6;
+        sh_p7[thread] = a7;
+    }
+
+    for thread:0..<DSK_T128 {
+        if nt > 0 && thread < 32 {
+            tt := thread >> 2;
+            rr := thread & 3;
+            row := rg * 4 + rr;
+            if tt < nt && row < rows {
+                sum:f32 = 0.0f32;
+                base := rr * 32;
+                for l:0..<32 {
+                    if tt == 0      { sum += sh_p0[base + l]; }
+                    else if tt == 1 { sum += sh_p1[base + l]; }
+                    else if tt == 2 { sum += sh_p2[base + l]; }
+                    else if tt == 3 { sum += sh_p3[base + l]; }
+                    else if tt == 4 { sum += sh_p4[base + l]; }
+                    else if tt == 5 { sum += sh_p5[base + l]; }
+                    else if tt == 6 { sum += sh_p6[base + l]; }
+                    else            { sum += sh_p7[base + l]; }
+                }
+                out[(tb + tt) * rows + row] = sum;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 22. V4.1-1214 Grouped `wo_a` (`[o_groups * o_lora, g_dim]` = `[8192, 4096]`,
+//     `items = ((o_groups * o_lora + 3) / 4) * ((n_tok + 7) / 8)`, 128 threads)
+// =========================================================================
+ds_grouped_wo_a :: (
+    item:int, o_groups:int, o_lora:int, g_dim:int, n_tok:int, qtype:int,
+    w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
+) #export_c #effects(all) {
+    sh_p0:[128]f32; sh_p1:[128]f32; sh_p2:[128]f32; sh_p3:[128]f32;
+    sh_p4:[128]f32; sh_p5:[128]f32; sh_p6:[128]f32; sh_p7:[128]f32;
+    rows := o_groups * o_lora;
+    in_stride := o_groups * g_dim;
+    row_groups := (rows + 3) >> 2;
+    tile := item / row_groups;
+    rg := item % row_groups;
+    tb := tile * 8;
+    nt := ifx tb + 8 <= n_tok then 8 else (n_tok - tb);
+    rb := dsk_row_bytes(qtype, g_dim);
+    nc8 := g_dim >> 3;
+    steps := (nc8 + 31) >> 5;
+
+    for thread:0..<DSK_T128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        row := rg * 4 + sg;
+        grp := row / o_lora;
+        a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+        a4:f32 = 0.0f32; a5:f32 = 0.0f32; a6:f32 = 0.0f32; a7:f32 = 0.0f32;
+        if nt > 0 && row < rows {
+            rbo := row * rb;
+            g_off := grp * g_dim;
+            for st:0..<steps {
+                c8 := st * 32 + lane;
+                if c8 < nc8 {
+                    col := c8 * 8;
+                    if qtype == DSK_QT_FP8_UE8M0 || qtype == DSK_QT_Q8_0 || qtype == DSK_QT_BF16 {
+                        sc:f32 = 1.0f32;
+                        u0:f32 = 0.0f32; u1:f32 = 0.0f32; u2:f32 = 0.0f32; u3:f32 = 0.0f32;
+                        u4:f32 = 0.0f32; u5:f32 = 0.0f32; u6:f32 = 0.0f32; u7:f32 = 0.0f32;
+                        if qtype == DSK_QT_FP8_UE8M0 {
+                            sc = dsk_ue8m0(cast(u32)scales[(row >> 5) * (g_dim >> 5) + (col >> 5)]);
+                            w0 := dsk_le32(w, rbo + col);
+                            w1 := dsk_le32(w, rbo + col + 4);
+                            u0 = dsk_fp8_unit(w0 & 255);         u1 = dsk_fp8_unit((w0 >> 8) & 255);
+                            u2 = dsk_fp8_unit((w0 >> 16) & 255); u3 = dsk_fp8_unit((w0 >> 24) & 255);
+                            u4 = dsk_fp8_unit(w1 & 255);         u5 = dsk_fp8_unit((w1 >> 8) & 255);
+                            u6 = dsk_fp8_unit((w1 >> 16) & 255); u7 = dsk_fp8_unit((w1 >> 24) & 255);
+                        } else if qtype == DSK_QT_Q8_0 {
+                            blk := c8 >> 2;
+                            sub := c8 & 3;
+                            b := rbo + blk * 34;
+                            sc = dsk_f16_to_f32(dsk_le16(w, b));
+                            q0 := dsk_le32(w, b + 2 + sub * 8);
+                            q1 := dsk_le32(w, b + 6 + sub * 8);
+                            u0 = dsk_s8_val(q0 & 255);         u1 = dsk_s8_val((q0 >> 8) & 255);
+                            u2 = dsk_s8_val((q0 >> 16) & 255); u3 = dsk_s8_val((q0 >> 24) & 255);
+                            u4 = dsk_s8_val(q1 & 255);         u5 = dsk_s8_val((q1 >> 8) & 255);
+                            u6 = dsk_s8_val((q1 >> 16) & 255); u7 = dsk_s8_val((q1 >> 24) & 255);
+                        } else {
+                            hw := (rbo >> 1) + col;
+                            u0 = dsk_bf16_to_f32(w[hw]);   u1 = dsk_bf16_to_f32(w[hw+1]);
+                            u2 = dsk_bf16_to_f32(w[hw+2]); u3 = dsk_bf16_to_f32(w[hw+3]);
+                            u4 = dsk_bf16_to_f32(w[hw+4]); u5 = dsk_bf16_to_f32(w[hw+5]);
+                            u6 = dsk_bf16_to_f32(w[hw+6]); u7 = dsk_bf16_to_f32(w[hw+7]);
+                        }
+                        o0 := tb * in_stride + g_off + col;
+                        a0 += sc * (u0*x[o0] + u1*x[o0+1] + u2*x[o0+2] + u3*x[o0+3] + u4*x[o0+4] + u5*x[o0+5] + u6*x[o0+6] + u7*x[o0+7]);
+                        if nt > 1 { o1 := o0 + in_stride; a1 += sc * (u0*x[o1] + u1*x[o1+1] + u2*x[o1+2] + u3*x[o1+3] + u4*x[o1+4] + u5*x[o1+5] + u6*x[o1+6] + u7*x[o1+7]); }
+                        if nt > 2 { o2 := o0 + 2*in_stride; a2 += sc * (u0*x[o2] + u1*x[o2+1] + u2*x[o2+2] + u3*x[o2+3] + u4*x[o2+4] + u5*x[o2+5] + u6*x[o2+6] + u7*x[o2+7]); }
+                        if nt > 3 { o3 := o0 + 3*in_stride; a3 += sc * (u0*x[o3] + u1*x[o3+1] + u2*x[o3+2] + u3*x[o3+3] + u4*x[o3+4] + u5*x[o3+5] + u6*x[o3+6] + u7*x[o3+7]); }
+                        if nt > 4 { o4 := o0 + 4*in_stride; a4 += sc * (u0*x[o4] + u1*x[o4+1] + u2*x[o4+2] + u3*x[o4+3] + u4*x[o4+4] + u5*x[o4+5] + u6*x[o4+6] + u7*x[o4+7]); }
+                        if nt > 5 { o5 := o0 + 5*in_stride; a5 += sc * (u0*x[o5] + u1*x[o5+1] + u2*x[o5+2] + u3*x[o5+3] + u4*x[o5+4] + u5*x[o5+5] + u6*x[o5+6] + u7*x[o5+7]); }
+                        if nt > 6 { o6 := o0 + 6*in_stride; a6 += sc * (u0*x[o6] + u1*x[o6+1] + u2*x[o6+2] + u3*x[o6+3] + u4*x[o6+4] + u5*x[o6+5] + u6*x[o6+6] + u7*x[o6+7]); }
+                        if nt > 7 { o7 := o0 + 7*in_stride; a7 += sc * (u0*x[o7] + u1*x[o7+1] + u2*x[o7+2] + u3*x[o7+3] + u4*x[o7+4] + u5*x[o7+5] + u6*x[o7+6] + u7*x[o7+7]); }
+                    }
+                }
+            }
+        }
+        sh_p0[thread] = a0;
+        sh_p1[thread] = a1;
+        sh_p2[thread] = a2;
+        sh_p3[thread] = a3;
+        sh_p4[thread] = a4;
+        sh_p5[thread] = a5;
+        sh_p6[thread] = a6;
+        sh_p7[thread] = a7;
+    }
+
+    for thread:0..<DSK_T128 {
+        if nt > 0 && thread < 32 {
+            tt := thread >> 2;
+            rr := thread & 3;
+            row := rg * 4 + rr;
+            if tt < nt && row < rows {
+                sum:f32 = 0.0f32;
+                base := rr * 32;
+                for l:0..<32 {
+                    if tt == 0      { sum += sh_p0[base + l]; }
+                    else if tt == 1 { sum += sh_p1[base + l]; }
+                    else if tt == 2 { sum += sh_p2[base + l]; }
+                    else if tt == 3 { sum += sh_p3[base + l]; }
+                    else if tt == 4 { sum += sh_p4[base + l]; }
+                    else if tt == 5 { sum += sh_p5[base + l]; }
+                    else if tt == 6 { sum += sh_p6[base + l]; }
+                    else            { sum += sh_p7[base + l]; }
+                }
+                out[(tb + tt) * rows + row] = sum;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 23. Zero-Host-Sync GPU MoE Direct Dispatch (`items = (n_disp + 255) / 256`, 256 threads)
+//     Used when `vram_slots_per_layer == n_experts` (PP=4 Exact FP4 & DSpark MTP).
+// =========================================================================
+ds_moe_direct_dispatch :: (
+    item:int, n_disp:int, top_k:int,
+    rids_in:[]s32, rwts_in:[]f32,
+    disp_tok_out:[]s32, disp_wt_out:[]f32, disp_slot_out:[]s32, tok_map_out:[]s32
+) #export_c #effects(all) {
+    for thread:0..<DSK_T256 {
+        d := item * 256 + thread;
+        if d < n_disp {
+            disp_tok_out[d]  = cast(s32)(d / top_k);
+            disp_wt_out[d]   = rwts_in[d];
+            disp_slot_out[d] = rids_in[d];
+            tok_map_out[d]   = cast(s32)d;
+        }
+    }
+}
+
+// =========================================================================
+// 24. DSpark MTP Target Tap Capture (`items = n_tok`, 256 threads)
+//     Captures `0.25 * sum_{c=0..3} x_hc[tok, c, :]` -> BF16 `taps[tok, tap_slot, :]`
+//     before attention on layers 37, 38, 39.
+// =========================================================================
+ds_capture_dspark_tap :: (
+    item:int, n_tok:int, dim:int, tap_slot:int,
+    x_hc:[]f32, taps_bf16:[]u16
+) #export_c #effects(all) {
+    steps := (dim + 255) >> 8;
+    for thread:0..<DSK_T256 {
+        if item < n_tok {
+            xb := item * 4 * dim;
+            tb := (item * 3 + tap_slot) * dim;
+            for k:0..<steps {
+                j := k * 256 + thread;
+                if j < dim {
+                    mn := 0.25f32 * (x_hc[xb + j] + x_hc[xb + dim + j] + x_hc[xb + 2*dim + j] + x_hc[xb + 3*dim + j]);
+                    taps_bf16[tb + j] = dsk_f32_to_bf16(mn);
+                }
+            }
+        }
+    }
+}
+
+ds_bf16_to_f32_vec :: (
+    item:int, total_elems:int, src_bf16:[]u16, dst_f32:[]f32
+) #export_c #effects(all) {
+    for thread:0..<DSK_T256 {
+        idx := item * 256 + thread;
+        if idx < total_elems {
+            dst_f32[idx] = dsk_bf16_to_f32(src_bf16[idx]);
+        }
+    }
+}
+
+// =========================================================================
+// 25. DSpark MTP 3-Layer Sliding-Window KV Seed & Bidirectional Block-5 Attention
+// =========================================================================
+ds_dspark_kv_seed :: (
+    item:int, seed_n:int, dspark_layers:int, pos_start:int, win_cap:int, head_dim:int, rope_dim:int,
+    rope_win_cs:[]f32, main_kv_in:[]f32, mtp_win_kv:[]u16
+) #export_c #effects(all) {
+    si := item / dspark_layers;
+    li := item % dspark_layers;
+    pos := pos_start + si;
+    prefix := head_dim - rope_dim;
+    cs_base := pos * rope_dim;
+    wslot := pos % win_cap;
+
+    for thread:0..<DSK_T256 {
+        if si < seed_n {
+            ib := (si * dspark_layers + li) * head_dim;
+            ob := (li * win_cap + wslot) * head_dim;
+            for k:0..<2 {
+                d := k * 256 + thread;
+                if d < head_dim {
+                    v:u16 = 0;
+                    if d < prefix {
+                        v = dsk_f32_to_bf16(main_kv_in[ib + d]);
+                    } else {
+                        off := d - prefix;
+                        rp := off >> 1;
+                        even_d := prefix + (rp << 1);
+                        cs := rope_win_cs[cs_base + 2 * rp];
+                        sn := rope_win_cs[cs_base + 2 * rp + 1];
+                        a := main_kv_in[ib + even_d];
+                        b := main_kv_in[ib + even_d + 1];
+                        rot := ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+                        v = dsk_f32_to_bf16(rot);
+                    }
+                    mtp_win_kv[ob + d] = v;
+                }
+            }
+        }
+    }
+}
+
+ds_dspark_prep_qkv :: (
+    item:int, blk:int, li:int, pos_arg:int, win_cap:int, q_heads:int, head_dim:int, rope_dim:int,
+    rope_win_cs:[]f32, main_kv_in:[]f32, q_in:[]f32, dkv_in:[]f32,
+    mtp_win_kv:[]u16, q_rot_f32:[]f32, dkv_rot_bf16:[]u16, step_pos_buf:[]s32
+) #export_c #effects(all) {
+    pos := dsk_resolve_pos(pos_arg, step_pos_buf);
+    prefix := head_dim - rope_dim;
+    total_q := q_heads * head_dim;
+    q_steps := (total_q + 255) >> 8;
+
+    for thread:0..<DSK_T256 {
+        if item == 0 {
+            cs_m := pos * rope_dim;
+            wslot := pos % win_cap;
+            wob := (li * win_cap + wslot) * head_dim;
+            for k:0..<2 {
+                d := k * 256 + thread;
+                if d < head_dim {
+                    mv:u16 = 0;
+                    if d < prefix {
+                        mv = dsk_f32_to_bf16(main_kv_in[d]);
+                    } else {
+                        off := d - prefix;
+                        rp := off >> 1;
+                        even_d := prefix + (rp << 1);
+                        cs := rope_win_cs[cs_m + 2 * rp];
+                        sn := rope_win_cs[cs_m + 2 * rp + 1];
+                        a := main_kv_in[even_d];
+                        b := main_kv_in[even_d + 1];
+                        rot := ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+                        mv = dsk_f32_to_bf16(rot);
+                    }
+                    mtp_win_kv[wob + d] = mv;
+                }
+            }
+        }
+        if item < blk {
+            dpos := pos + 1 + item;
+            cs_d := dpos * rope_dim;
+            qb := item * total_q;
+            for k:0..<q_steps {
+                idx := k * 256 + thread;
+                if idx < total_q {
+                    h := idx / head_dim;
+                    d := idx % head_dim;
+                    hb := qb + h * head_dim;
+                    if d < prefix {
+                        q_rot_f32[hb + d] = q_in[hb + d];
+                    } else {
+                        off := d - prefix;
+                        rp := off >> 1;
+                        even_d := prefix + (rp << 1);
+                        cs := rope_win_cs[cs_d + 2 * rp];
+                        sn := rope_win_cs[cs_d + 2 * rp + 1];
+                        a := q_in[hb + even_d];
+                        b := q_in[hb + even_d + 1];
+                        q_rot_f32[hb + d] = ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+                    }
+                }
+            }
+            kb := item * head_dim;
+            for k:0..<2 {
+                d := k * 256 + thread;
+                if d < head_dim {
+                    if d < prefix {
+                        dkv_rot_bf16[kb + d] = dsk_f32_to_bf16(dkv_in[kb + d]);
+                    } else {
+                        off := d - prefix;
+                        rp := off >> 1;
+                        even_d := prefix + (rp << 1);
+                        cs := rope_win_cs[cs_d + 2 * rp];
+                        sn := rope_win_cs[cs_d + 2 * rp + 1];
+                        a := dkv_in[kb + even_d];
+                        b := dkv_in[kb + even_d + 1];
+                        rot := ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+                        dkv_rot_bf16[kb + d] = dsk_f32_to_bf16(rot);
+                    }
+                }
+            }
+        }
+    }
+}
+
+ds_dspark_attn_step :: (
+    item:int, blk:int, li:int, pos_arg:int, win_cap:int, q_heads:int, head_dim:int, rope_dim:int,
+    rope_win_cs:[]f32, q_rot_f32:[]f32, mtp_win_kv:[]u16, dkv_rot_bf16:[]u16,
+    attn_sink:[]f32, out_f32:[]f32, step_pos_buf:[]s32
+) #export_c #effects(all) {
+    sh_q:[512]f32;
+    sh_scores:[256]f32;
+    sh_mx:[128]f32;
+    sh_den:[128]f32;
+    sh_out:[512]f32;
+    pos := dsk_resolve_pos(pos_arg, step_pos_buf);
+    tok := item / q_heads;
+    head := item % q_heads;
+    tot_k := win_cap + blk;
+    inv_sqrt := 1.0f32 / sqrt(f32(head_dim));
+    win_base := li * win_cap * head_dim;
+
+    for thread:0..<DSK_T128 {
+        qb := (tok * q_heads + head) * head_dim;
+        for k:0..<4 {
+            d := k * 128 + thread;
+            sh_q[k * 128 + thread] = ifx (tok < blk && d < head_dim) then q_rot_f32[qb + d] else 0.0f32;
+        }
+    }
+
+    for thread:0..<DSK_T128 {
+        for k:0..<2 {
+            ki := k * 128 + thread;
+            sc:f32 = -1e30f32;
+            if tok < blk && ki < tot_k {
+                if ki < win_cap {
+                    if ki <= pos {
+                        dot:f32 = 0.0f32;
+                        kb := win_base + ki * head_dim;
+                        for d:0..<head_dim {
+                            dot += sh_q[d] * dsk_bf16_to_f32(mtp_win_kv[kb + d]);
+                        }
+                        sc = dot * inv_sqrt;
+                    }
+                } else {
+                    di := ki - win_cap;
+                    dot:f32 = 0.0f32;
+                    kb := di * head_dim;
+                    for d:0..<head_dim {
+                        dot += sh_q[d] * dsk_bf16_to_f32(dkv_rot_bf16[kb + d]);
+                    }
+                    sc = dot * inv_sqrt;
+                }
+            }
+            sh_scores[k * 128 + thread] = sc;
+        }
+    }
+
+    for thread:0..<DSK_T128 {
+        mx_v:f32 = 0.0f32;
+        den_v:f32 = 1.0f32;
+        if tok < blk && thread == 0 {
+            mx := attn_sink[head];
+            for ki:0..<tot_k {
+                if ki >= win_cap || ki <= pos {
+                    if sh_scores[ki] > mx { mx = sh_scores[ki]; }
+                }
+            }
+            den := exp(attn_sink[head] - mx);
+            for ki:0..<tot_k {
+                if ki >= win_cap || ki <= pos {
+                    den += exp(sh_scores[ki] - mx);
+                }
+            }
+            mx_v = mx;
+            den_v = den;
+        }
+        sh_mx[thread] = mx_v;
+        sh_den[thread] = den_v;
+    }
+
+    for thread:0..<DSK_T128 {
+        mx := sh_mx[0];
+        den := sh_den[0];
+        for k:0..<4 {
+            d := k * 128 + thread;
+            acc:f32 = 0.0f32;
+            if tok < blk && d < head_dim {
+                for ki:0..<tot_k {
+                    if ki >= win_cap || ki <= pos {
+                        wgt := exp(sh_scores[ki] - mx);
+                        kv := ifx ki < win_cap
+                            then dsk_bf16_to_f32(mtp_win_kv[win_base + ki * head_dim + d])
+                            else dsk_bf16_to_f32(dkv_rot_bf16[(ki - win_cap) * head_dim + d]);
+                        acc += wgt * kv;
+                    }
+                }
+                acc = acc / den;
+            }
+            sh_out[k * 128 + thread] = acc;
+        }
+    }
+
+    for thread:0..<DSK_T128 {
+        if tok < blk {
+            prefix := head_dim - rope_dim;
+            ob := (tok * q_heads + head) * head_dim;
+            cs_d := (pos + 1 + tok) * rope_dim;
+            for k:0..<4 {
+                d := k * 128 + thread;
+                if d < head_dim {
+                    if d < prefix {
+                        out_f32[ob + d] = sh_out[d];
+                    } else {
+                        off := d - prefix;
+                        rp := off >> 1;
+                        even_d := prefix + (rp << 1);
+                        cs := rope_win_cs[cs_d + 2 * rp];
+                        sn := -rope_win_cs[cs_d + 2 * rp + 1];
+                        a := sh_out[even_d];
+                        b := sh_out[even_d + 1];
+                        out_f32[ob + d] = ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 26. On-GPU BF16 Row Gather, Markov Bias + Argmax, & Confidence Dot
+// =========================================================================
+ds_embed_bf16_row :: (
+    item:int, n_tok:int, cols:int, tok_ids:[]s32, table_bf16:[]u16, out_f32:[]f32
+) #export_c #effects(all) {
+    steps := (cols + 255) >> 8;
+    for thread:0..<DSK_T256 {
+        if item < n_tok {
+            tid := cast(int)tok_ids[item];
+            rb := tid * cols;
+            ob := item * cols;
+            for k:0..<steps {
+                c := k * 256 + thread;
+                if c < cols {
+                    out_f32[ob + c] = dsk_bf16_to_f32(table_bf16[rb + c]);
+                }
+            }
+        }
+    }
+}
+
+ds_add_argmax_f32 :: (
+    item:int, n_tok:int, vocab:int, has_bias:int,
+    logits_a:[]f32, logits_b:[]f32, out_ids:[]s32
+) #export_c #effects(all) {
+    sh_val:[256]f32;
+    sh_idx:[256]s32;
+    steps := (vocab + 255) >> 8;
+
+    for thread:0..<DSK_T256 {
+        bval:f32 = -1e38f32;
+        bidx:s32 = 0;
+        if item < n_tok {
+            ab := item * vocab;
+            for k:0..<steps {
+                v := k * 256 + thread;
+                if v < vocab {
+                    lv := logits_a[ab + v] + (ifx has_bias != 0 then logits_b[ab + v] else 0.0f32);
+                    if lv > bval || (lv == bval && cast(s32)v < bidx) {
+                        bval = lv;
+                        bidx = cast(s32)v;
+                    }
+                }
+            }
+        }
+        sh_val[thread] = bval;
+        sh_idx[thread] = bidx;
+    }
+
+    for thread:0..<DSK_T256 {
+        if item < n_tok && thread == 0 {
+            mv := sh_val[0];
+            mi := sh_idx[0];
+            for i:1..<256 {
+                if sh_val[i] > mv || (sh_val[i] == mv && sh_idx[i] < mi) {
+                    mv = sh_val[i];
+                    mi = sh_idx[i];
+                }
+            }
+            out_ids[item] = mi;
+        }
+    }
+}
+
+ds_dspark_conf_dot :: (
+    item:int, step_idx:int, dim:int, markov_rank:int,
+    dh_fin:[]f32, memb:[]f32, conf_w_bf16:[]u16, conf_out:[]f32
+) #export_c #effects(all) {
+    sh_sum:[256]f32;
+    tot := dim + markov_rank;
+    steps := (tot + 255) >> 8;
+    _ = item;
+
+    for thread:0..<DSK_T256 {
+        acc:f32 = 0.0f32;
+        hb := step_idx * dim;
+        for k:0..<steps {
+            j := k * 256 + thread;
+            if j < tot {
+                xv := ifx j < dim then dh_fin[hb + j] else memb[j - dim];
+                acc += xv * dsk_bf16_to_f32(conf_w_bf16[j]);
+            }
+        }
+        sh_sum[thread] = acc;
+    }
+
+    for thread:0..<DSK_T256 {
+        if thread == 0 {
+            s:f32 = 0.0f32;
+            for i:0..<256 { s += sh_sum[i]; }
+            conf_out[step_idx] = s;
+        }
+    }
+}
+
+// =========================================================================
+// 27. 100% Coax-Generated GPU Maya-S Superblock Quantizer
+//     (`items = rows * (cols / 256)`, 256 threads)
+//     Converts `FP4_UE8M0` / `FP8_UE8M0` / `BF16` / `F32` -> `Q8_0`, `Q6_K`,
+//     `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, or `IQ3_S` with importance weights.
+// =========================================================================
+dsk_f32_to_f16 :: (x:f32) -> u16 #effects(all) {
+    bits := f32_bits(x);
+    sign := (bits >> 16) & 0x8000;
+    e := (bits >> 23) & 255;
+    m := bits & 0x7fffff;
+    if e == 255 {
+        return cast(u16)(sign | 0x7c00 | (ifx m != 0 then cast(u32)0x200 else cast(u32)0));
+    }
+    if e >= 143 { return cast(u16)(sign | 0x7c00); }
+    if e >= 113 {
+        h := ((e - 112) << 10) | (m >> 13);
+        rest := m & 0x1fff;
+        if rest > 0x1000 || (rest == 0x1000 && (h & 1) != 0) { h += 1; }
+        return cast(u16)(sign | h);
+    }
+    if e < 102 { return cast(u16)sign; }
+    full := m | 0x800000;
+    shift := 126 - e;
+    h := full >> shift;
+    rest := full & ((cast(u32)1 << shift) - 1);
+    half := cast(u32)1 << (shift - 1);
+    if rest > half || (rest == half && (h & 1) != 0) { h += 1; }
+    return cast(u16)(sign | h);
+}
+
+ds_quant_maya_superblock :: (
+    item:int, rows:int, cols:int, src_qtype:int, dst_qtype:int, use_imp:int,
+    src_w:[]u16, src_scales:[]u8, imp:[]f32, grids:[]u32, dst_w:[]u16
+) #export_c #effects(all) {
+    sh_x:[256]f32;
+    sh_w:[256]f32;
+    sh_d:[256]f32;
+    sh_dh:[256]u16;
+    sh_qh:[256]u32;
+    sh_sc:[256]s32;
+    sh_out_qh:[16]u32;
+    sh_out_sc:[16]s32;
+    n_sb := cols >> 8;
+    row := item / n_sb;
+    sb := item % n_sb;
+    col0 := sb * 256;
+    src_rb := dsk_row_bytes(src_qtype, cols);
+    dst_rb := dsk_row_bytes(dst_qtype, cols);
+    dst_sb_bytes := dsk_row_bytes(dst_qtype, 256);
+    dst_hw := (row * dst_rb + sb * dst_sb_bytes) >> 1;
+    n_hw := dst_sb_bytes >> 1;
+
+    // Phase 1: Decode 256 source weights into sh_x[thread] + importance weights sh_w[thread].
+    for thread:0..<DSK_T256 {
+        xv:f32 = 0.0f32;
+        wv:f32 = 1.0f32;
+        if row < rows {
+            col := col0 + thread;
+            rbo := row * src_rb;
+            if src_qtype == DSK_QT_FP4_UE8M0 {
+                sc := dsk_ue8m0(cast(u32)src_scales[row * (cols >> 5) + (col >> 5)]);
+                b := dsk_u8(src_w, rbo + (col >> 1));
+                nib := ifx (col & 1) == 0 then (b & 15) else (b >> 4);
+                xv = dsk_fp4_unit(nib) * sc;
+            } else if src_qtype == DSK_QT_FP8_UE8M0 {
+                sc := dsk_ue8m0(cast(u32)src_scales[(row >> 5) * (cols >> 5) + (col >> 5)]);
+                b := dsk_u8(src_w, rbo + col);
+                xv = dsk_fp8_unit(b) * sc;
+            } else if src_qtype == 102 {
+                sc := dsk_ue8m0(cast(u32)src_scales[row * (cols >> 5) + (col >> 5)]);
+                b := dsk_u8(src_w, rbo + col);
+                xv = dsk_fp8_unit(b) * sc;
+            } else if src_qtype == DSK_QT_BF16 {
+                xv = dsk_bf16_to_f32(src_w[(rbo >> 1) + col]);
+            } else {
+                xv = f32_from_bits(dsk_le32(src_w, rbo + col * 4));
+            }
+            if use_imp != 0 {
+                wv = imp[col] + 1e-12f32;
+            }
+        }
+        sh_x[thread] = xv;
+        sh_w[thread] = wv;
+    }
+
+    // Phase 2: Compute superblock scale (or Q8_0 direct quantization to dst_w).
+    for thread:0..<DSK_T256 {
+        dh_out:u16 = 0;
+        d_out:f32 = 0.0f32;
+        if row < rows {
+            if dst_qtype == DSK_QT_Q8_0 {
+                ib32 := thread >> 5;
+                lane := thread & 31;
+                base := ib32 * 32;
+                amax:f32 = 0.0f32;
+                for j:0..<32 {
+                    av := abs(sh_x[base + j]);
+                    if av > amax { amax = av; }
+                }
+                dh := dsk_f32_to_f16(amax / 127.0f32);
+                dr := dsk_f16_to_f32(cast(u32)dh);
+                inv := ifx dr > 0.0f32 then (1.0f32 / dr) else 0.0f32;
+                q8_hw := dst_hw + ib32 * 17;
+                if lane == 0 {
+                    dst_w[q8_hw] = dh;
+                }
+                if lane < 16 {
+                    v0 := sh_x[base + lane * 2] * inv;
+                    v1 := sh_x[base + lane * 2 + 1] * inv;
+                    q0 := cast(int)floor(v0 + (ifx v0 >= 0.0f32 then 0.5f32 else -0.5f32));
+                    q1 := cast(int)floor(v1 + (ifx v1 >= 0.0f32 then 0.5f32 else -0.5f32));
+                    if q0 < -127 { q0 = -127; } else if q0 > 127 { q0 = 127; }
+                    if q1 < -127 { q1 = -127; } else if q1 > 127 { q1 = 127; }
+                    b0 := cast(u32)(q0 & 255);
+                    b1 := cast(u32)(q1 & 255);
+                    dst_w[q8_hw + 1 + lane] = cast(u16)(b0 | (b1 << 8));
+                }
+            } else {
+                amax:f32 = 0.0f32;
+                for i:0..<256 {
+                    av := abs(sh_x[i]);
+                    if av > amax { amax = av; }
+                }
+                div:f32 = 166.625f32;
+                if dst_qtype == DSK_QT_IQ2_XXS { div = 166.625f32; }
+                else if dst_qtype == DSK_QT_IQ2_S { div = 166.625f32; }
+                else if dst_qtype == DSK_QT_IQ3_XXS { div = 627.75f32; }
+                else if dst_qtype == DSK_QT_IQ3_S { div = 434.0f32; }
+                else if dst_qtype == DSK_QT_Q6_K { div = 32.0f32 * 127.0f32; }
+                dh := ifx amax > 0.0f32 then dsk_f32_to_f16(amax / div) else cast(u16)0;
+                dh_out = dh;
+                d_out = dsk_f16_to_f32(cast(u32)dh);
+                if d_out == 0.0f32 && thread < n_hw {
+                    dst_w[dst_hw + thread] = 0;
+                }
+            }
+        }
+        sh_dh[thread] = dh_out;
+        sh_d[thread] = d_out;
+    }
+
+    // Phase 2b: All 256 threads evaluate (subblock, scale_candidate) pairs in lockstep (32x speedup, 0 second pass).
+    for thread:0..<DSK_T256 {
+        dh0 := sh_dh[0];
+        d := dsk_f16_to_f32(cast(u32)dh0);
+        err_my:f32 = 1e38f32;
+        qh_p:u32 = 0;
+        sc_p:s32 = 0;
+        if row < rows && d > 0.0f32 {
+            if dst_qtype == DSK_QT_IQ2_XXS {
+                ib32 := thread >> 5;
+                sn := (thread >> 1) & 15;
+                h := thread & 1;
+                db := d * (0.5f32 + f32(sn)) * 0.25f32;
+                tot:f32 = 0.0f32;
+                g0:u32 = 0; g1:u32 = 0; k0:u32 = 0; k1:u32 = 0;
+                for p:0..<2 {
+                    sb8 := ib32 * 32 + (h * 2 + p) * 8;
+                    sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
+                    for j:0..<8 {
+                        xv := sh_x[sb8 + j];
+                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        c := sh_w[sb8 + j] * abs(xv);
+                        if c < wc { wc = c; wj_min = j; }
+                    }
+                    if odd { sbits ^= cast(u32)1 << cast(u32)wj_min; }
+                    k7 := sbits & 127;
+                    sm := dsk_ksign(grids, k7);
+                    be:f32 = 1e38f32; bg:u32 = 0;
+                    for g:0..<256 {
+                        lo := grids[DSK_GRID_IQ2XXS + g * 2];
+                        hi := grids[DSK_GRID_IQ2XXS + g * 2 + 1];
+                        err:f32 = 0.0f32;
+                        for j:0..<8 {
+                            gb := ifx j < 4 then ((lo >> cast(u32)(8 * j)) & 255) else ((hi >> cast(u32)(8 * (j - 4))) & 255);
+                            sv := ifx ((sm >> cast(u32)j) & 1) != 0 then -f32(gb) else f32(gb);
+                            df := sh_x[sb8 + j] - db * sv;
+                            err += sh_w[sb8 + j] * df * df;
+                        }
+                        if err < be { be = err; bg = cast(u32)g; }
+                    }
+                    tot += be;
+                    if p == 0 { g0 = bg; k0 = k7; } else { g1 = bg; k1 = k7; }
+                }
+                err_my = tot;
+                qh_p = (g0 & 255) | ((g1 & 255) << 8) | (k0 << 16) | (k1 << 23);
+            } else if dst_qtype == DSK_QT_IQ2_XS {
+                t16 := thread >> 4;
+                sn := thread & 15;
+                b16 := t16 * 16;
+                db := d * (0.5f32 + f32(sn)) * 0.25f32;
+                tot:f32 = 0.0f32; c0:u32 = 0; c1:u32 = 0;
+                for grp:0..<2 {
+                    sb8 := b16 + grp * 8;
+                    sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
+                    for j:0..<8 {
+                        xv := sh_x[sb8 + j];
+                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        c := sh_w[sb8 + j] * abs(xv);
+                        if c < wc { wc = c; wj_min = j; }
+                    }
+                    if odd { sbits ^= cast(u32)1 << cast(u32)wj_min; }
+                    k7 := sbits & 127;
+                    sm := dsk_ksign(grids, k7);
+                    be:f32 = 1e38f32; bg:u32 = 0;
+                    for g:0..<512 {
+                        lo := grids[DSK_GRID_IQ2XS + g * 2];
+                        hi := grids[DSK_GRID_IQ2XS + g * 2 + 1];
+                        err:f32 = 0.0f32;
+                        for j:0..<8 {
+                            gb := ifx j < 4 then ((lo >> cast(u32)(8 * j)) & 255) else ((hi >> cast(u32)(8 * (j - 4))) & 255);
+                            sv := ifx ((sm >> cast(u32)j) & 1) != 0 then -f32(gb) else f32(gb);
+                            df := sh_x[sb8 + j] - db * sv;
+                            err += sh_w[sb8 + j] * df * df;
+                        }
+                        if err < be { be = err; bg = cast(u32)g; }
+                    }
+                    tot += be;
+                    if grp == 0 { c0 = bg | (k7 << 9); } else { c1 = bg | (k7 << 9); }
+                }
+                err_my = tot;
+                qh_p = (c0 & 0xffff) | (c1 << 16);
+            } else if dst_qtype == DSK_QT_IQ2_S {
+                b16 := (thread >> 4) * 16;
+                sn := thread & 15;
+                db := d * (0.5f32 + f32(sn)) * 0.25f32;
+                tot:f32 = 0.0f32; g0:u32 = 0; g1:u32 = 0;
+                for grp:0..<2 {
+                    sb8 := b16 + grp * 8;
+                    be:f32 = 1e38f32; bg:u32 = 0;
+                    for g:0..<1024 {
+                        lo := grids[DSK_GRID_IQ2S + g * 2];
+                        hi := grids[DSK_GRID_IQ2S + g * 2 + 1];
+                        err:f32 = 0.0f32;
+                        for j:0..<8 {
+                            gb := ifx j < 4 then ((lo >> cast(u32)(8 * j)) & 255) else ((hi >> cast(u32)(8 * (j - 4))) & 255);
+                            df := abs(sh_x[sb8 + j]) - db * f32(gb);
+                            err += sh_w[sb8 + j] * df * df;
+                        }
+                        if err < be { be = err; bg = cast(u32)g; }
+                    }
+                    tot += be;
+                    if grp == 0 { g0 = bg; } else { g1 = bg; }
+                }
+                err_my = tot;
+                qh_p = (g0 & 1023) | ((g1 & 1023) << 10);
+            } else if dst_qtype == DSK_QT_IQ3_XXS {
+                ib32 := thread >> 5;
+                sn := (thread >> 1) & 15;
+                h := thread & 1;
+                db := d * (0.5f32 + f32(sn)) * 0.5f32;
+                tot:f32 = 0.0f32; pk4:u32 = 0; k0:u32 = 0; k1:u32 = 0;
+                for p:0..<2 {
+                    sb8 := ib32 * 32 + (h * 2 + p) * 8;
+                    sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
+                    for j:0..<8 {
+                        xv := sh_x[sb8 + j];
+                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        c := sh_w[sb8 + j] * abs(xv);
+                        if c < wc { wc = c; wj_min = j; }
+                    }
+                    if odd { sbits ^= cast(u32)1 << cast(u32)wj_min; }
+                    k7 := sbits & 127;
+                    if p == 0 { k0 = k7; } else { k1 = k7; }
+                    sm := dsk_ksign(grids, k7);
+                    for h4:0..<2 {
+                        be:f32 = 1e38f32; bg:u32 = 0;
+                        for g:0..<256 {
+                            pk := grids[DSK_GRID_IQ3XXS + g];
+                            err:f32 = 0.0f32;
+                            for j:0..<4 {
+                                gb := (pk >> cast(u32)(8 * j)) & 255;
+                                jj := h4 * 4 + j;
+                                sv := ifx ((sm >> cast(u32)jj) & 1) != 0 then -f32(gb) else f32(gb);
+                                df := sh_x[sb8 + jj] - db * sv;
+                                err += sh_w[sb8 + jj] * df * df;
+                            }
+                            if err < be { be = err; bg = cast(u32)g; }
+                        }
+                        tot += be;
+                        pk4 |= (bg & 255) << cast(u32)((p * 2 + h4) * 8);
+                    }
+                }
+                err_my = tot;
+                qh_p = pk4;
+                sc_p = cast(s32)(k0 | (k1 << 7));
+            } else if dst_qtype == DSK_QT_IQ3_S {
+                ib32 := thread >> 5;
+                sn := (thread >> 1) & 15;
+                h := thread & 1;
+                db := d * f32(1 + 2 * sn);
+                tot:f32 = 0.0f32; pk4:u32 = 0; qh4:u32 = 0;
+                for p:0..<4 {
+                    b4 := ib32 * 32 + (h * 4 + p) * 4;
+                    be:f32 = 1e38f32; bg:u32 = 0;
+                    for g:0..<512 {
+                        pk := grids[DSK_GRID_IQ3S + g];
+                        err:f32 = 0.0f32;
+                        for j:0..<4 {
+                            gb := (pk >> cast(u32)(8 * j)) & 255;
+                            df := abs(sh_x[b4 + j]) - db * f32(gb);
+                            err += sh_w[b4 + j] * df * df;
+                        }
+                        if err < be { be = err; bg = cast(u32)g; }
+                    }
+                    tot += be;
+                    pk4 |= (bg & 255) << cast(u32)(p * 8);
+                    if (bg & 256) != 0 { qh4 |= cast(u32)1 << cast(u32)p; }
+                }
+                err_my = tot;
+                qh_p = pk4;
+                sc_p = cast(s32)qh4;
+            }
+        }
+        sh_d[thread] = err_my;
+        sh_qh[thread] = qh_p;
+        sh_sc[thread] = sc_p;
+    }
+
+    // Phase 3: Reduce 16 scale candidates from sh_d and emit main u16 words straight to dst_w.
+    for thread:0..<DSK_T256 {
+        dh := sh_dh[0];
+        d := dsk_f16_to_f32(cast(u32)dh);
+        qh_my:u32 = 0;
+        sc_my:s32 = 0;
+        if row < rows && dst_qtype != DSK_QT_Q8_0 && d > 0.0f32 {
+            if dst_qtype == DSK_QT_Q6_K {
+                if thread < 16 {
+                    is16 := thread;
+                    lmax:f32 = 0.0f32;
+                    for j:0..<16 {
+                        av := abs(sh_x[is16 * 16 + j]);
+                        if av > lmax { lmax = av; }
+                    }
+                    sc_f := lmax / (31.0f32 * d);
+                    sc_i := cast(int)floor(sc_f + 0.5f32);
+                    if sc_i > 127 { sc_i = 127; }
+                    if sc_i < 1 && lmax > 0.0f32 { sc_i = 1; }
+                    sc_my = cast(s32)sc_i;
+                }
+            } else {
+                if thread == 0 {
+                    dst_w[dst_hw] = dh;
+                }
+                if dst_qtype == DSK_QT_IQ2_XXS && thread < 8 {
+                    ib32 := thread;
+                    best_sn:u32 = 0;
+                    best_tot:f32 = 1e38f32;
+                    for sn:0..<16 {
+                        tot := sh_d[ib32 * 32 + sn * 2] + sh_d[ib32 * 32 + sn * 2 + 1];
+                        if tot < best_tot { best_tot = tot; best_sn = cast(u32)sn; }
+                    }
+                    p0 := sh_qh[ib32 * 32 + cast(int)best_sn * 2];
+                    p1 := sh_qh[ib32 * 32 + cast(int)best_sn * 2 + 1];
+                    ks0 := (p0 >> 16) & 127;
+                    ks1 := (p0 >> 23) & 127;
+                    ks2 := (p1 >> 16) & 127;
+                    ks3 := (p1 >> 23) & 127;
+                    aux := (best_sn << 28) | ks0 | (ks1 << 7) | (ks2 << 14) | (ks3 << 21);
+                    hw_o := dst_hw + 1 + ib32 * 4;
+                    dst_w[hw_o + 0] = cast(u16)(p0 & 0xffff);
+                    dst_w[hw_o + 1] = cast(u16)(p1 & 0xffff);
+                    dst_w[hw_o + 2] = cast(u16)(aux & 0xffff);
+                    dst_w[hw_o + 3] = cast(u16)(aux >> 16);
+                } else if dst_qtype == DSK_QT_IQ2_XS && thread < 16 {
+                    t16 := thread;
+                    best_sn:u32 = 0; best_tot:f32 = 1e38f32;
+                    for sn:0..<16 {
+                        tot := sh_d[t16 * 16 + sn];
+                        if tot < best_tot { best_tot = tot; best_sn = cast(u32)sn; }
+                    }
+                    pk := sh_qh[t16 * 16 + cast(int)best_sn];
+                    dst_w[dst_hw + 1 + t16 * 2]     = cast(u16)(pk & 0xffff);
+                    dst_w[dst_hw + 1 + t16 * 2 + 1] = cast(u16)(pk >> 16);
+                    sc_my = cast(s32)best_sn;
+                } else if dst_qtype == DSK_QT_IQ2_S && thread < 8 {
+                    ib32 := thread;
+                    base32 := ib32 * 32;
+                    qh_b:u32 = 0;
+                    sc_b:u32 = 0;
+                    for half16:0..<2 {
+                        b16_idx := ib32 * 2 + half16;
+                        b16 := base32 + half16 * 16;
+                        s0:u32 = 0; s1:u32 = 0;
+                        for grp:0..<2 {
+                            sb8 := b16 + grp * 8;
+                            sb_m:u32 = 0;
+                            for j:0..<8 { if sh_x[sb8 + j] < 0.0f32 { sb_m |= cast(u32)1 << cast(u32)j; } }
+                            if grp == 0 { s0 = sb_m; } else { s1 = sb_m; }
+                        }
+                        best_sn:u32 = 0; best_tot:f32 = 1e38f32;
+                        for sn:0..<16 {
+                            tot := sh_d[b16_idx * 16 + sn];
+                            if tot < best_tot { best_tot = tot; best_sn = cast(u32)sn; }
+                        }
+                        pk := sh_qh[b16_idx * 16 + cast(int)best_sn];
+                        bg0 := pk & 1023;
+                        bg1 := (pk >> 10) & 1023;
+                        dst_w[dst_hw + 1 + ib32 * 2 + half16]  = cast(u16)((bg0 & 255) | ((bg1 & 255) << 8));
+                        dst_w[dst_hw + 17 + ib32 * 2 + half16] = cast(u16)((s0 & 255) | ((s1 & 255) << 8));
+                        qh_b |= ((bg0 >> 8) & 3) << cast(u32)(4 * half16);
+                        qh_b |= ((bg1 >> 8) & 3) << cast(u32)(4 * half16 + 2);
+                        if half16 == 0 { sc_b |= best_sn; } else { sc_b |= best_sn << 4; }
+                    }
+                    qh_my = qh_b;
+                    sc_my = cast(s32)sc_b;
+                } else if dst_qtype == DSK_QT_IQ3_XXS && thread < 8 {
+                    ib32 := thread;
+                    best_sn:u32 = 0; best_tot:f32 = 1e38f32;
+                    for sn:0..<16 {
+                        tot := sh_d[ib32 * 32 + sn * 2] + sh_d[ib32 * 32 + sn * 2 + 1];
+                        if tot < best_tot { best_tot = tot; best_sn = cast(u32)sn; }
+                    }
+                    idx0 := ib32 * 32 + cast(int)best_sn * 2;
+                    pk0 := sh_qh[idx0];
+                    pk1 := sh_qh[idx0 + 1];
+                    ks_lo := cast(u32)sh_sc[idx0] & 0x3fff;
+                    ks_hi := cast(u32)sh_sc[idx0 + 1] & 0x3fff;
+                    dst_w[dst_hw + 1 + ib32 * 4 + 0] = cast(u16)(pk0 & 0xffff);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 1] = cast(u16)(pk0 >> 16);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 2] = cast(u16)(pk1 & 0xffff);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 3] = cast(u16)(pk1 >> 16);
+                    aux := (best_sn << 28) | ks_lo | (ks_hi << 14);
+                    dst_w[dst_hw + 33 + ib32 * 2]     = cast(u16)(aux & 0xffff);
+                    dst_w[dst_hw + 33 + ib32 * 2 + 1] = cast(u16)(aux >> 16);
+                } else if dst_qtype == DSK_QT_IQ3_S && thread < 8 {
+                    ib32 := thread;
+                    base32 := ib32 * 32;
+                    for p2:0..<2 {
+                        s_lo:u32 = 0; s_hi:u32 = 0;
+                        for j:0..<8 {
+                            if sh_x[base32 + (p2 * 2) * 8 + j] < 0.0f32     { s_lo |= cast(u32)1 << cast(u32)j; }
+                            if sh_x[base32 + (p2 * 2 + 1) * 8 + j] < 0.0f32 { s_hi |= cast(u32)1 << cast(u32)j; }
+                        }
+                        dst_w[dst_hw + 37 + ib32 * 2 + p2] = cast(u16)((s_lo & 255) | ((s_hi & 255) << 8));
+                    }
+                    best_sn:u32 = 0; best_tot:f32 = 1e38f32;
+                    for sn:0..<16 {
+                        tot := sh_d[ib32 * 32 + sn * 2] + sh_d[ib32 * 32 + sn * 2 + 1];
+                        if tot < best_tot { best_tot = tot; best_sn = cast(u32)sn; }
+                    }
+                    idx0 := ib32 * 32 + cast(int)best_sn * 2;
+                    pk0 := sh_qh[idx0];
+                    pk1 := sh_qh[idx0 + 1];
+                    qh0 := cast(u32)sh_sc[idx0] & 15;
+                    qh1 := cast(u32)sh_sc[idx0 + 1] & 15;
+                    dst_w[dst_hw + 1 + ib32 * 4 + 0] = cast(u16)(pk0 & 0xffff);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 1] = cast(u16)(pk0 >> 16);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 2] = cast(u16)(pk1 & 0xffff);
+                    dst_w[dst_hw + 1 + ib32 * 4 + 3] = cast(u16)(pk1 >> 16);
+                    qh_my = qh0 | (qh1 << 4);
+                    sc_my = cast(s32)best_sn;
+                }
+            }
+        }
+        if thread < 16 {
+            sh_out_qh[thread] = qh_my;
+            sh_out_sc[thread] = sc_my;
+        }
+    }
+
+    // Phase 4: Store remaining packed scale / qh u16 words (and Q6_K superblock) straight to dst_w.
+    for thread:0..<DSK_T256 {
+        dh := sh_dh[0];
+        d := dsk_f16_to_f32(cast(u32)dh);
+        if row < rows && dst_qtype != DSK_QT_Q8_0 && d > 0.0f32 {
+            if dst_qtype == DSK_QT_Q6_K {
+                if thread < 32 {
+                    n := thread >> 4;
+                    lp := (thread & 15) * 2;
+                    ql_a_pair:u32 = 0;
+                    ql_b_pair:u32 = 0;
+                    qh_pair:u32 = 0;
+                    for b_ofs:0..<2 {
+                        l := lp + b_ofs;
+                        i0 := n * 128 + l;
+                        i1 := i0 + 32;
+                        i2 := i0 + 64;
+                        i3 := i0 + 96;
+                        s0 := d * f32(sh_out_sc[i0 >> 4]);
+                        s1 := d * f32(sh_out_sc[i1 >> 4]);
+                        s2 := d * f32(sh_out_sc[i2 >> 4]);
+                        s3 := d * f32(sh_out_sc[i3 >> 4]);
+                        q0 := ifx s0 > 0.0f32 then cast(int)floor(sh_x[i0] / s0 + 32.5f32) else 32;
+                        q1 := ifx s1 > 0.0f32 then cast(int)floor(sh_x[i1] / s1 + 32.5f32) else 32;
+                        q2 := ifx s2 > 0.0f32 then cast(int)floor(sh_x[i2] / s2 + 32.5f32) else 32;
+                        q3 := ifx s3 > 0.0f32 then cast(int)floor(sh_x[i3] / s3 + 32.5f32) else 32;
+                        if q0 < 0 { q0 = 0; } else if q0 > 63 { q0 = 63; }
+                        if q1 < 0 { q1 = 0; } else if q1 > 63 { q1 = 63; }
+                        if q2 < 0 { q2 = 0; } else if q2 > 63 { q2 = 63; }
+                        if q3 < 0 { q3 = 0; } else if q3 > 63 { q3 = 63; }
+                        qla := cast(u32)((q0 & 15) | ((q2 & 15) << 4));
+                        qlb := cast(u32)((q1 & 15) | ((q3 & 15) << 4));
+                        qhv := cast(u32)(((q0 >> 4) & 3) | (((q1 >> 4) & 3) << 2) | (((q2 >> 4) & 3) << 4) | (((q3 >> 4) & 3) << 6));
+                        ql_a_pair |= qla << cast(u32)(8 * b_ofs);
+                        ql_b_pair |= qlb << cast(u32)(8 * b_ofs);
+                        qh_pair   |= qhv << cast(u32)(8 * b_ofs);
+                    }
+                    dst_w[dst_hw + n * 32 + (thread & 15)]      = cast(u16)ql_a_pair;
+                    dst_w[dst_hw + n * 32 + 16 + (thread & 15)] = cast(u16)ql_b_pair;
+                    dst_w[dst_hw + 64 + thread]                 = cast(u16)qh_pair;
+                }
+                if thread < 8 {
+                    s0 := cast(u32)(cast(int)sh_out_sc[thread * 2] & 255);
+                    s1 := cast(u32)(cast(int)sh_out_sc[thread * 2 + 1] & 255);
+                    dst_w[dst_hw + 96 + thread] = cast(u16)(s0 | (s1 << 8));
+                }
+                if thread == 0 {
+                    dst_w[dst_hw + 104] = dh;
+                }
+            } else if dst_qtype == DSK_QT_IQ2_XS && thread < 4 {
+                b0 := (cast(u32)sh_out_sc[thread * 4] & 15) | ((cast(u32)sh_out_sc[thread * 4 + 1] & 15) << 4);
+                b1 := (cast(u32)sh_out_sc[thread * 4 + 2] & 15) | ((cast(u32)sh_out_sc[thread * 4 + 3] & 15) << 4);
+                dst_w[dst_hw + 33 + thread] = cast(u16)(b0 | (b1 << 8));
+            } else if dst_qtype == DSK_QT_IQ2_S && thread < 4 {
+                qh0 := sh_out_qh[thread * 2] & 255;
+                qh1 := sh_out_qh[thread * 2 + 1] & 255;
+                sc0 := cast(u32)sh_out_sc[thread * 2] & 255;
+                sc1 := cast(u32)sh_out_sc[thread * 2 + 1] & 255;
+                dst_w[dst_hw + 33 + thread] = cast(u16)(qh0 | (qh1 << 8));
+                dst_w[dst_hw + 37 + thread] = cast(u16)(sc0 | (sc1 << 8));
+            } else if dst_qtype == DSK_QT_IQ3_S && thread < 4 {
+                qh0 := sh_out_qh[thread * 2] & 255;
+                qh1 := sh_out_qh[thread * 2 + 1] & 255;
+                dst_w[dst_hw + 33 + thread] = cast(u16)(qh0 | (qh1 << 8));
+                if thread < 2 {
+                    b0 := (cast(u32)sh_out_sc[thread * 4] & 15) | ((cast(u32)sh_out_sc[thread * 4 + 1] & 15) << 4);
+                    b1 := (cast(u32)sh_out_sc[thread * 4 + 2] & 15) | ((cast(u32)sh_out_sc[thread * 4 + 3] & 15) << 4);
+                    dst_w[dst_hw + 53 + thread] = cast(u16)(b0 | (b1 << 8));
+                }
+            }
         }
     }
 }

@@ -1,7 +1,9 @@
 /* Firm reason: 5 (zero-Python C11 CLI wrapping #authority quant-recipe.coax, expert.coax, router.coax, and sparse-math.coax to quantize real DeepSeek-V4.1-Flash-1017 FP4/FP8 tensors into Maya-S and emit a verified signed QzCard receipt) */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "deepseek-ds5-coax.h"
+#include "deepseek-maya-quantize-1214.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -10,11 +12,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef USE_GPU_MAYA_QUANT
 #define DS_QT_Q8_0      8
 #define DS_QT_IQ2_XS    17
 #define DS_QT_IQ3_XXS   18
 #define DS_QT_BF16      30
 #define DS_QT_F32       0
+#endif
 
 static float bits_to_f32(uint32_t u) {
     float x = 0.0f;
@@ -158,7 +162,6 @@ static void quantize_iq3_s_block_fast(const float *x, const double *imp, uint8_t
 
     for (ib32 = 0; ib32 < 8; ib32++) {
         int base32 = ib32 * 32;
-        uint8_t signs4[4] = { 0, 0, 0, 0 };
         double ax32[32], wj32[32];
         for (l = 0; l < 4; l++) {
             uint8_t sb = 0;
@@ -168,7 +171,6 @@ static void quantize_iq3_s_block_fast(const float *x, const double *imp, uint8_t
                 ax32[l * 8 + j] = fabs(xv);
                 wj32[l * 8 + j] = imp[base32 + l * 8 + j] + 1e-12;
             }
-            signs4[l] = sb;
             out[74 + ib32 * 4 + l] = sb;
         }
         int best_sn = 0;
@@ -274,7 +276,7 @@ static void quantize_iq2_xs_block_fast(const float *x, const double *imp, uint8_
 
     for (sb16 = 0; sb16 < 16; sb16++) {
         int base16 = sb16 * 16;
-        int sbits_arr[2], sidx7_arr[2];
+        int sidx7_arr[2];
         double xv_arr[2][8], wj_arr[2][8], sgn_arr[2][8];
 
         for (grp = 0; grp < 2; grp++) {
@@ -291,7 +293,6 @@ static void quantize_iq2_xs_block_fast(const float *x, const double *imp, uint8_
                 wj_arr[grp][j] = wj;
             }
             if (odd_neg) sbits ^= (1 << weak_j);
-            sbits_arr[grp] = sbits;
             sidx7_arr[grp] = sbits & 127;
             for (j = 0; j < 8; j++) sgn_arr[grp][j] = ((sbits >> j) & 1) ? -1.0 : 1.0;
         }
@@ -671,19 +672,42 @@ static void sha256_hex_bytes(const void *data, size_t len, char out_hex[65]) {
 
 int main(int argc, char **argv) {
     const char *slice_path = NULL;
+    const char *model_dir = NULL;
+    const char *out_dir = NULL;
+    const char *kernels_path = NULL;
     const char *out_qzcard = NULL;
     const char *out_artifact = NULL;
+    int calib_streams_arg = 24;
     int i;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--slice") == 0 && i + 1 < argc) slice_path = argv[++i];
+        else if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
+        else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
+        else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernels_path = argv[++i];
+        else if (strcmp(argv[i], "--calib-streams") == 0 && i + 1 < argc) calib_streams_arg = atoi(argv[++i]);
         else if (strcmp(argv[i], "--out-qzcard") == 0 && i + 1 < argc) out_qzcard = argv[++i];
         else if (strcmp(argv[i], "--out-artifact") == 0 && i + 1 < argc) out_artifact = argv[++i];
         else {
-            fprintf(stderr, "Usage: %s --slice <real_v41_slice.bin> --out-qzcard <qzcard.json> [--out-artifact <maya.bin>]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--model-dir <raw-1214> --out-dir <maya-dir> --kernels <.ptxb> | --slice <slice.bin>] --out-qzcard <qzcard.json>\n", argv[0]);
             return 2;
         }
     }
+
+    if (model_dir) {
+#ifdef USE_GPU_MAYA_QUANT
+        if (!out_dir || !kernels_path || !out_qzcard) {
+            fprintf(stderr, "Usage: %s --model-dir <raw-1214> --out-dir <maya-dir> --kernels <.ptxb> --out-qzcard <qzcard.json> [--calib-streams 24]\n", argv[0]);
+            return 2;
+        }
+        return ds_run_full_1214_maya_quantize(model_dir, out_dir, kernels_path, out_qzcard, calib_streams_arg);
+#else
+        (void)out_dir; (void)kernels_path; (void)calib_streams_arg;
+        fprintf(stderr, "Full 48-shard --model-dir Maya-S quantization requires CUDA GPU build (USE_GPU_MAYA_QUANT=1)\n");
+        return 2;
+#endif
+    }
+
     if (!slice_path || !out_qzcard) {
         fprintf(stderr, "Usage: %s --slice <real_v41_slice.bin> --out-qzcard <qzcard.json> [--out-artifact <maya.bin>]\n", argv[0]);
         return 2;

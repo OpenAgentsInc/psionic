@@ -489,6 +489,69 @@ dq_workstation_admit_raw :: (
     return cast(int)dq_workstation_admit(plan,context,dspark_bytes,scratch_bytes,host).status;
 }
 
+// Confidential single-GPU Plane 1 TEE admission for lossy Maya profiles (#14713):
+// enforces lossy Maya profile (refusing exact_fp4_fp8 namespace confusion),
+// NVIDIA CC ON, --zdr enabled, and boot-ephemeral encrypted NVMe for Engram mmap.
+dq_confidential_maya_admit :: (
+    plan:DqQuantPlan,
+    context:int,
+    dspark_bytes:int,
+    scratch_bytes:int,
+    host:DqWorkstationHost,
+    cc_mode_on:bool,
+    zdr_enabled:bool,
+    ephemeral_luks_engram:bool
+)->DqWorkstationAdmit #export_c #effects(all) {
+    res:=DqWorkstationAdmit.{unified_memory=host.unified_memory};
+    if plan.profile==DqProfile.exact_fp4_fp8 {
+        res.status=DqStatus.profile;
+        return res;
+    }
+    if !cc_mode_on || !zdr_enabled || !ephemeral_luks_engram {
+        res.status=DqStatus.namespace_violation;
+        return res;
+    }
+    return dq_workstation_admit(plan,context,dspark_bytes,scratch_bytes,host);
+}
+
+dq_confidential_maya_admit_raw :: (
+    profile_id:int,
+    context:int,
+    dspark_bytes:int,
+    scratch_bytes:int,
+    gpu_bytes:int,
+    ram_bytes:int,
+    ram_reserve_bytes:int,
+    free_disk_bytes:int,
+    cc_mode_on:bool,
+    zdr_enabled:bool,
+    ephemeral_luks_engram:bool,
+    out_vram_slots:[]s32
+)->int #export_c #effects(all) {
+    if profile_id<cast(int)DqProfile.maya_s || profile_id>cast(int)DqProfile.maya_iq3_xxs { // mutant: equivalent // profile_id == 0 (exact_fp4_fp8) also returns DqStatus.profile in dq_confidential_maya_admit
+        return cast(int)DqStatus.profile;
+    }
+    if out_vram_slots.count<2 {
+        return cast(int)DqStatus.capacity;
+    }
+    rows:=DV_MANIFEST;
+    plan:=dq_quant_plan(cast(DqProfile)profile_id,rows[..]);
+    host:=DqWorkstationHost.{
+        unified_memory=false,
+        gpu_bytes=gpu_bytes,
+        max_buffer_bytes=gpu_bytes,
+        working_set_bytes=gpu_bytes,
+        ram_bytes=ram_bytes,
+        ram_reserve_bytes=ram_reserve_bytes,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=free_disk_bytes
+    };
+    ad:=dq_confidential_maya_admit(plan,context,dspark_bytes,scratch_bytes,host,cc_mode_on,zdr_enabled,ephemeral_luks_engram);
+    out_vram_slots[0]=cast(s32)ad.vram_slots_per_layer;
+    out_vram_slots[1]=cast(s32)ad.ram_slots_per_layer;
+    return cast(int)ad.status;
+}
+
 // ---- Importance-weighted imatrix / GPTQ lattice quantizer & QzCard verification.
 
 dq_imatrix_update :: (width:int,batch:int,x:[]f32,hess_diag:[]f64,overlap:bool)->DqStatus #export_c #effects(all) {
@@ -1264,6 +1327,52 @@ dq_gpu_dispatch_plan :: (
     #assert dq_workstation_admit_raw(4,4096,0,67108864,false,96000000000,96000000000,96000000000,206158430208,8589934592,0,500000000000)==cast(int)DqStatus.profile;
     #assert dq_workstation_admit_raw(0,4096,0,67108864,true,549755813888,137438953472,481036337152,549755813888,17179869184,0,400000000000)==cast(int)DqStatus.ok;
     #assert dq_workstation_admit_raw(3,4096,0,67108864,false,96000000000,96000000000,96000000000,206158430208,8589934592,0,500000000000)==cast(int)DqStatus.ok;
+
+    // 6. Confidential single-VM Option A (#14713): g4-standard-48 (96 GB Blackwell + 180 GiB SEV-SNP RAM + 1.2 TB LUKS)
+    //    and a3-highgpu-1g (80 GB H100 + 234 GiB TDX RAM + 750 GiB LUKS) at 131,072 context + DSpark!
+    g4_sev:=DqWorkstationHost.{
+        unified_memory=false,
+        gpu_bytes=102000000000,
+        max_buffer_bytes=102000000000,
+        working_set_bytes=102000000000,
+        ram_bytes=193273528320,
+        ram_reserve_bytes=8589934592,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=1200000000000
+    };
+    ad_g4:=dq_confidential_maya_admit(p_ms,131072,p_ms.draft_bytes,1073741824,g4_sev,true,true,true);
+    #assert ad_g4.status==DqStatus.ok && ad_g4.vram_slots_per_layer>=145 && ad_g4.disk_slots_per_layer==0;
+    #assert ad_g4.vram_slots_per_layer+ad_g4.ram_slots_per_layer==384;
+
+    h100_tdx:=DqWorkstationHost.{
+        unified_memory=false,
+        gpu_bytes=85000000000,
+        max_buffer_bytes=85000000000,
+        working_set_bytes=85000000000,
+        ram_bytes=251255586816,
+        ram_reserve_bytes=8589934592,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=805306368000
+    };
+    ad_h100:=dq_confidential_maya_admit(p_ms,131072,p_ms.draft_bytes,1073741824,h100_tdx,true,true,true);
+    #assert ad_h100.status==DqStatus.ok && ad_h100.vram_slots_per_layer>=105 && ad_h100.disk_slots_per_layer==0;
+    #assert ad_h100.vram_slots_per_layer+ad_h100.ram_slots_per_layer==384;
+
+    // Refusals: exact_fp4_fp8 profile, cc_mode_on=false, zdr_enabled=false, ephemeral_luks_engram=false, and raw C wrapper.
+    #assert dq_confidential_maya_admit(p_ex,4096,0,536870912,g4_sev,true,true,true).status==DqStatus.profile;
+    #assert dq_confidential_maya_admit(p_ms,4096,0,536870912,g4_sev,false,true,true).status==DqStatus.namespace_violation;
+    #assert dq_confidential_maya_admit(p_ms,4096,0,536870912,g4_sev,true,false,true).status==DqStatus.namespace_violation;
+    #assert dq_confidential_maya_admit(p_ms,4096,0,536870912,g4_sev,true,true,false).status==DqStatus.namespace_violation;
+
+    slots_out:[2]s32;
+    #assert dq_confidential_maya_admit_raw(-1,131072,0,1073741824,102000000000,193273528320,8589934592,1200000000000,true,true,true,slots_out[..])==cast(int)DqStatus.profile;
+    #assert dq_confidential_maya_admit_raw(0,131072,0,1073741824,102000000000,193273528320,8589934592,1200000000000,true,true,true,slots_out[..])==cast(int)DqStatus.profile;
+    #assert dq_confidential_maya_admit_raw(4,131072,0,1073741824,102000000000,193273528320,8589934592,1200000000000,true,true,true,slots_out[..])==cast(int)DqStatus.profile;
+    #assert dq_confidential_maya_admit_raw(1,131072,0,1073741824,102000000000,193273528320,8589934592,1200000000000,true,true,true,slots_out[0..<1])==cast(int)DqStatus.capacity;
+    #assert dq_confidential_maya_admit_raw(1,131072,p_ms.draft_bytes,1073741824,102000000000,193273528320,8589934592,DQ_DISK_RESERVE_BYTES,true,true,true,slots_out[..])==cast(int)DqStatus.ok;
+    #assert slots_out[0]==cast(s32)ad_g4.vram_slots_per_layer && slots_out[1]==cast(s32)ad_g4.ram_slots_per_layer;
+    #assert dq_confidential_maya_admit_raw(3,131072,0,1073741824,102000000000,193273528320,8589934592,DQ_DISK_RESERVE_BYTES-1,true,true,true,slots_out[..])==cast(int)DqStatus.disk_limit;
+    #assert dq_confidential_maya_admit_raw(3,131072,0,1073741824,102000000000,193273528320,8589934592,DQ_DISK_RESERVE_BYTES,true,true,true,slots_out[..])==cast(int)DqStatus.ok;
 }
 
 #test "Importance-weighted imatrix & IQ2_XS lattice quantizer beat unweighted error on high-Hessian channels" #steps 300000000 {
