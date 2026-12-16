@@ -3276,9 +3276,9 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
 static int32_t ds41_temp_to_slack_milli(double temp) {
     if (!(temp > 0.0)) return 0;
     double c = temp < 1.0 ? temp : 1.0;
-    int32_t sm = (int32_t)llround(c * 4500.0);
+    int32_t sm = (int32_t)llround(c * 6400.0);
     if (sm < 300) sm = 300;
-    if (sm > 2800) sm = 2800;
+    if (sm > 4200) sm = 4200;
     return sm;
 }
 
