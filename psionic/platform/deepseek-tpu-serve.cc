@@ -3663,7 +3663,7 @@ static const char *ds41_spec_source_str(PsSpecSource src) {
 }
 
 static PtStatus ds41_exec_dspark_round(
-    Ds41TpuEngine &eng, int sl, int p, int req_draft_k, bool is_ngram, bool pre_draft, bool reset_kv,
+    Ds41TpuEngine &eng, int sl, int p, int req_draft_k, bool is_ngram, bool do_ng_seed, bool pre_draft, bool reset_kv,
     const int32_t *payload_toks, int payload_len,
     int32_t *out_greedy_8, int *out_n_acc, int *out_eff_draft_k,
     double *out_draft_ms, double *out_verify_ms
@@ -3692,7 +3692,7 @@ static PtStatus ds41_exec_dspark_round(
     PtStatus st = PT_OK;
     if (is_ngram || pre_draft) {
         for (int d = 0; d < 7; d++) draft_ids[d + 1] = payload_toks[hist_n + 1 + d];
-        if (is_ngram && !eng.slot_has_draft[sl] && eng.exec_verify_fu != nullptr &&
+        if (do_ng_seed && eng.exec_verify_fu != nullptr &&
             p >= 1 && eng.slot_last_taps[sl].size() == tap_u16) {
             st = run_real_dspark_seed(eng, eng.slot_last_taps[sl].data(), p - 1, 1);
         }
@@ -3911,10 +3911,12 @@ static PtStatus ds41_exec_slotted_prefill_span(
             const bool need_conf = need_ids && (eng.cfg.dspark_conf_threshold > 0.0);
             pst = run_real_dspark_draft(eng, first_gtok, end_p - 1, eng.slot_last_taps[sl].data(),
                                         need_ids ? d6 : nullptr, need_conf ? dconf : nullptr);
-            if (pst == PT_OK && need_ids) {
-                memset(eng.slot_draft_ids[sl], 0, sizeof(eng.slot_draft_ids[sl]));
-                memcpy(eng.slot_draft_ids[sl], d6, sizeof(d6));
-                memcpy(eng.slot_draft_conf[sl], dconf, sizeof(dconf));
+            if (pst == PT_OK) {
+                if (need_ids) {
+                    memset(eng.slot_draft_ids[sl], 0, sizeof(eng.slot_draft_ids[sl]));
+                    memcpy(eng.slot_draft_ids[sl], d6, sizeof(d6));
+                    memcpy(eng.slot_draft_conf[sl], dconf, sizeof(dconf));
+                }
                 eng.slot_draft_pos[sl] = end_p;
                 eng.slot_has_draft[sl] = true;
             }
@@ -4114,9 +4116,14 @@ static void *ds41_batch_worker_main(void *varg) {
                     : 0;
                 int32_t packed_req_k = ds41_pack_draft_k_slack(req_draft_k, req_slack_milli);
 
+                bool eff_has_draft = (!reset_kv && eng.slot_has_draft[sl]);
+                bool do_ng_seed = (is_ngram && !eff_has_draft && eng.exec_verify_fu != nullptr &&
+                                   p >= 1 && eng.slot_last_taps[sl].size() == tap_u16);
+                int32_t ng_flags = (is_ngram ? 1 : 0) | (do_ng_seed ? 2 : 0);
+
                 Ds41CoordCmd scmd = {
                     DS41_CMD_DSPARK_STEP, p, reset_kv ? 1 : 0, (int32_t)sp_pay.size(),
-                    is_ngram ? 1 : 0, 0, 0, sl, packed_req_k, use_pre_draft ? 1 : 0
+                    ng_flags, 0, 0, sl, packed_req_k, use_pre_draft ? 1 : 0
                 };
                 std::vector<std::string> no_stops;
                 bool bok = ds41_broadcast_cmd(eng, scmd, sp_pay, no_stops);
@@ -4124,7 +4131,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 int n_acc = 0, eff_k = req_draft_k;
                 double draft_ms = 0.0, verify_ms = 0.0;
                 PtStatus st = bok
-                    ? ds41_exec_dspark_round(eng, sl, p, packed_req_k, is_ngram, use_pre_draft, reset_kv,
+                    ? ds41_exec_dspark_round(eng, sl, p, packed_req_k, is_ngram, do_ng_seed, use_pre_draft, reset_kv,
                                              sp_pay.data(), (int)sp_pay.size(),
                                              v_greedy, &n_acc, &eff_k, &draft_ms, &verify_ms)
                     : PT_DEVICE;
@@ -4321,6 +4328,9 @@ static void *ds41_batch_worker_main(void *varg) {
             }
 
             eng.dspark_kv_owner_slot = -1;
+            for (int b = 0; b < B; b++) {
+                if (pos_vec[b] >= 0) eng.slot_has_draft[b] = false;
+            }
             double t0 = now_ms();
             Ds41CoordCmd bcmd = { DS41_CMD_BATCH_STEP, B, 0, (int32_t)pack.size(), 0, 0, 0, 0, 0, 0 };
             std::vector<std::string> no_stops;
@@ -4452,7 +4462,8 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
         if (cmd.cmd_type == DS41_CMD_DSPARK_STEP) {
             PtStatus st = ds41_exec_dspark_round(
                 eng, cmd.cached_prefix, cmd.max_new, cmd.allow_dspark,
-                cmd.is_thinking != 0, cmd.think_budget != 0, cmd.stop_on_eos != 0,
+                (cmd.is_thinking & 1) != 0, (cmd.is_thinking & 2) != 0,
+                cmd.think_budget != 0, cmd.stop_on_eos != 0,
                 prompt_ids.data(), (int)prompt_ids.size(),
                 nullptr, nullptr, nullptr, nullptr, nullptr);
             if (st != PT_OK) {
@@ -4504,6 +4515,10 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
                 fprintf(stderr, "[psionic-deepseek-tpu] worker %d DEP batch step failed (%d): %s\n",
                         eng.cfg.node_id, (int)st, pt_log());
                 return 1;
+            }
+            eng.dspark_kv_owner_slot = -1;
+            for (int b = 0; b < B; b++) {
+                if (pos_vec[b] >= 0) eng.slot_has_draft[b] = false;
             }
             if (!dep_taps.empty()) {
                 for (int b = 0; b < B; b++) {
