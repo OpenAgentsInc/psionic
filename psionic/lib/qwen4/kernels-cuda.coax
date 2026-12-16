@@ -5742,15 +5742,19 @@ q4_shexp_gu_q4s4_dp4a :: (item:int,rows:int,cols:int,nb:int,quant_q8:int,w_gate:
     sh_gu:[1024]f32 = ---;
     sh_out:[4096]f32 = ---;
     nb_b:=ifx nb<=1 then 1 else (ifx nb<=8 then nb else 8);
+    rtiles:=(rows+31)>>5;
+    tk_id:=item/rtiles;
+    ritem:=item%rtiles;
+    if tk_id>=nb_b {return;}
     bpr:=cols>>5;
     steps:=cols>>8;
-    rt_base:=item*8;
+    rt_base:=ritem*8;
 
     if (steps&1)==0 && steps>=2 {
         st_cnt:=steps>>1;
         rbpr:=rows>>5;
-        for tk:0..<nb_b {
-            xb_base:=tk*bpr;
+        {
+            xb_base:=tk_id*bpr;
             for thread:0..<Q4_T512 {
                 sg:=thread>>5;
                 lane:=thread&31;
@@ -5809,7 +5813,7 @@ q4_shexp_gu_q4s4_dp4a :: (item:int,rows:int,cols:int,nb:int,quant_q8:int,w_gate:
                 if thread<8 {
                     base_gu:=sub*128;
                     r0:=(rt_base+sub)*4;
-                    ob:=tk*rows+r0;
+                    ob:=tk_id*rows+r0;
                     if r0+0<rows {s0:=q4_silu(sh_gu[base_gu+0]+sh_gu[base_gu+64+0])*(sh_gu[base_gu+1]+sh_gu[base_gu+64+1]);swiglu_out[ob+0]=s0;v0=s0;}
                     if r0+1<rows {s1:=q4_silu(sh_gu[base_gu+2]+sh_gu[base_gu+64+2])*(sh_gu[base_gu+3]+sh_gu[base_gu+64+3]);swiglu_out[ob+1]=s1;v1=s1;}
                     if r0+2<rows {s2:=q4_silu(sh_gu[base_gu+4]+sh_gu[base_gu+64+4])*(sh_gu[base_gu+5]+sh_gu[base_gu+64+5]);swiglu_out[ob+2]=s2;v2=s2;}
@@ -5826,15 +5830,15 @@ q4_shexp_gu_q4s4_dp4a :: (item:int,rows:int,cols:int,nb:int,quant_q8:int,w_gate:
                     d16:=q4_f32_to_fp16(m*(1.0f32/127.0f32));
                     inv_d:=ifx m>0.0f32 then 127.0f32/m else 0.0f32;
                     qw:=q4_pack_s8x4_f32(v0,v1,v2,v3,inv_d);
-                    gblk:=tk*rbpr+item;
-                    if thread<8 && item<rbpr {
+                    gblk:=tk_id*rbpr+ritem;
+                    if thread<8 && ritem<rbpr {
                         sh_qs_out[gblk*8+sub]=qw;
                     }
                     sq:=cu_dp4a(qw,0x01010101,0);
                     sq+=cu_shfl_xor_s32(sq,4);
                     sq+=cu_shfl_xor_s32(sq,2);
                     sq+=cu_shfl_xor_s32(sq,1);
-                    if thread==0 && item<rbpr {
+                    if thread==0 && ritem<rbpr {
                         sh_dm_out[gblk]=cast(u32)d16|((cast,trunc(u32)sq&0xffff)<<16);
                     }
                 }
@@ -5842,6 +5846,7 @@ q4_shexp_gu_q4s4_dp4a :: (item:int,rows:int,cols:int,nb:int,quant_q8:int,w_gate:
         }
         return;
     }
+    if tk_id!=0 {return;}
 
     tchunks:=(nb_b+1)>>1;
     for thread:0..<Q4_T512 {

@@ -6914,7 +6914,7 @@ static int q4_launch_shexp_gu(Qwen4Session *s, const Q4GpuTensor *w_gate, const 
                         a_view(qs_v, 0, ob * 8),
                         a_view(dm_v, 0, ob)
                     };
-                    if (q4_call(s, Q4K_SHEXP_GU_Q4S4_DP4A, dp_groups, 11, args)) return 1;
+                    if (q4_call(s, Q4K_SHEXP_GU_Q4S4_DP4A, dp_groups * (int64_t)sub, 11, args)) return 1;
                 } else if (w_gate->qtype == QWEN4_GGML_Q8_0) {
                     PcArg args[12] = {
                         a_int(rows), a_int(cols), a_int(sub), a_int(do_q8), a_int(w_gate->row_bytes),
