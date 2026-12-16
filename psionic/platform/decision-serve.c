@@ -7,8 +7,7 @@
 #include <mach-o/dyld.h>
 #endif
 #if defined(PSIONIC_DECISION_CUDA)
-#include "cuda-host.h"
-#include "decision-cuda-kernels.h"
+#include "decision-cuda-host.h"
 #endif
 
 #include <arpa/inet.h>
@@ -33,7 +32,7 @@
 #include <unistd.h>
 
 #define ND_MAX_SHARDS       16
-#define ND_MAX_TENSORS      1024
+#define ND_MAX_TENSORS      2048
 #define ND_MAX_HTTP_BODY    (4 * 1024 * 1024)
 #define ND_MAX_REQ_Q        512
 #define ND_MAX_Q_OPTS       256
@@ -763,7 +762,7 @@ typedef struct {
 typedef struct {
     char name[128];
     int shard_idx;
-    int is_f32;
+    int dtype; /* 0 = BF16, 1 = F32, 4 = F8_E4M3, 5 = U8 */
     size_t offset;
     size_t nbytes;
 } NdTensorEntry;
@@ -820,7 +819,7 @@ static int st_load_shard(NdSafetensors *st, const char *path) {
             p = j_ws(hdr, (size_t)hlen, p);
             if (p >= (size_t)hlen || hdr[p] != '{') break;
             p++;
-            int is_f32 = 0;
+            int dtype = 0;
             size_t off0 = 0, off1 = 0;
             while (p < (size_t)hlen) {
                 p = j_ws(hdr, (size_t)hlen, p);
@@ -831,7 +830,10 @@ static int st_load_shard(NdSafetensors *st, const char *path) {
                 p++;
                 if (strcmp(fkey.data, "dtype") == 0) {
                     if (j_parse_str(hdr, (size_t)hlen, &p, &dts) != 0) break;
-                    is_f32 = (strcmp(dts.data, "F32") == 0);
+                    if (strcmp(dts.data, "F32") == 0) dtype = 1;
+                    else if (strcmp(dts.data, "F8_E4M3") == 0) dtype = 4;
+                    else if (strcmp(dts.data, "U8") == 0) dtype = 5;
+                    else dtype = 0;
                 } else if (strcmp(fkey.data, "data_offsets") == 0) {
                     p = j_ws(hdr, (size_t)hlen, p);
                     if (p < (size_t)hlen && hdr[p] == '[') {
@@ -855,7 +857,7 @@ static int st_load_shard(NdSafetensors *st, const char *path) {
                 NdTensorEntry *e = &st->tensors[st->n_tensors++];
                 snprintf(e->name, sizeof(e->name), "%s", tname.data);
                 e->shard_idx = sidx;
-                e->is_f32 = is_f32;
+                e->dtype = dtype;
                 e->offset = off0;
                 e->nbytes = off1 >= off0 ? (off1 - off0) : 0;
             }
@@ -903,21 +905,36 @@ static int st_load_dir(NdSafetensors *st, const char *dir) {
     return rc;
 }
 
-static const void *st_find(const NdSafetensors *st, const char *name, int *out_is_f32) {
+static const void *st_find_ex(const NdSafetensors *st, const char *name, int *out_dtype) {
     for (int i = 0; i < st->n_tensors; i++) {
         if (strcmp(st->tensors[i].name, name) == 0) {
             const NdShard *sh = &st->shards[st->tensors[i].shard_idx];
-            if (out_is_f32) *out_is_f32 = st->tensors[i].is_f32;
+            if (out_dtype) *out_dtype = st->tensors[i].dtype;
             return (const uint8_t *)sh->map + sh->data_offset + st->tensors[i].offset;
         }
     }
     return NULL;
 }
 
+static const void *st_find(const NdSafetensors *st, const char *name, int *out_is_f32) {
+    int dt = 0;
+    const void *p = st_find_ex(st, name, &dt);
+    if (out_is_f32) *out_is_f32 = (dt == 1);
+    return p;
+}
+
 /* ---- Model Engine (CPU + Metal + CUDA) ---- */
 
 typedef struct {
-    const void *attn_norm, *wq, *wk, *wv, *wo, *ffn_norm, *w1, *w2, *w3;
+    const void *data;
+    const void *blk_scales; /* NVFP4 F8_E4M3 block-16 scales, else NULL */
+    float scale;            /* FP8 weight_scale or NVFP4 weight_scale_2, else 1.0f */
+    int fmt;                /* 0=BF16, 1=F32, 2=Q8_0, 3=Q4_0, 4=FP8, 5=NVFP4 */
+} NdLinearMat;
+
+typedef struct {
+    const void *attn_norm, *ffn_norm;
+    NdLinearMat wq, wk, wv, wo, w1, w2, w3;
 } NdCpuLayer;
 
 typedef struct {
@@ -926,7 +943,7 @@ typedef struct {
     char device_name[128];
     coax_t_NdShape shape;
     int is_f32;
-    int linear_fmt; /* 0 = BF16, 1 = F32, 2 = Q8_0, 3 = Q4_0 */
+    int linear_fmt; /* 0 = BF16, 1 = F32, 2 = Q8_0, 3 = Q4_0, 4 = FP8, 5 = NVFP4 */
     float rms_eps;
     double rope_theta;
     int orig_max_pos;
@@ -946,6 +963,9 @@ typedef struct {
     int n_owned_quant_bufs;
 #if defined(PSIONIC_DECISION_METAL)
     NdMetalEngine *metal;
+#endif
+#if defined(PSIONIC_DECISION_CUDA)
+    NdCudaEngine *cuda;
 #endif
 } NdEngine;
 
@@ -1037,49 +1057,115 @@ static const char *quant_name(int fmt) {
     if (fmt == 1) return "f32";
     if (fmt == 2) return "q8_0";
     if (fmt == 3) return "q4_0";
+    if (fmt == 4) return "fp8";
+    if (fmt == 5) return "nvfp4";
     return "bf16";
 }
 
-static void *quantize_matrix(const void *src, int src_is_f32, size_t rows, size_t cols, int target_fmt) {
-    if (cols == 0 || (cols % 32) != 0) return NULL;
-    size_t n_blocks = rows * (cols / 32);
-    if (target_fmt == 2) {
-        uint8_t *dst = (uint8_t *)malloc(n_blocks * 34);
-        if (!dst) return NULL;
-        for (size_t b = 0; b < n_blocks; b++) {
-            size_t base = b * 32;
-            float amax = 0.0f;
-            float vals[32];
-            for (int i = 0; i < 32; i++) {
-                float v = read_w(src, base + (size_t)i, src_is_f32);
-                vals[i] = v;
-                float av = fabsf(v);
-                if (av > amax) amax = av;
-            }
-            float d = amax / 127.0f;
-            uint16_t d16 = f32_to_fp16(d);
-            float d_eff = fp16_to_f32(d16);
-            float inv_d = d_eff != 0.0f ? (1.0f / d_eff) : 0.0f;
-            uint8_t *out = dst + b * 34;
-            memcpy(out, &d16, 2);
-            int8_t *qs = (int8_t *)(out + 2);
-            for (int i = 0; i < 32; i++) {
-                int q = (int)lrintf(vals[i] * inv_d);
-                if (q < -127) q = -127;
-                if (q > 127) q = 127;
-                qs[i] = (int8_t)q;
-            }
+static inline float fp8_e4m3_to_f32(uint8_t b) {
+    int s = (b >> 7) & 1;
+    int e = (b >> 3) & 0xf;
+    int m = b & 0x7;
+    float v;
+    if (e == 0) v = ldexpf((float)m, -9);
+    else if (e == 15 && m == 7) v = 0.0f;
+    else v = ldexpf(1.0f + (float)m * 0.125f, e - 7);
+    return s ? -v : v;
+}
+
+static inline uint8_t f32_to_fp8_e4m3(float x) {
+    uint8_t sign = (x < 0.0f) ? 0x80u : 0u;
+    float ax = fabsf(x);
+    if (ax > 448.0f) ax = 448.0f;
+    if (ax == 0.0f) return sign;
+    int best_b = 0;
+    float best_err = ax;
+    /* Exact nearest-value search across 127 positive finite E4M3FN encodings (fast, runs once at load). */
+    int exp_est;
+    frexpf(ax, &exp_est);
+    int e_lo = exp_est + 5;
+    if (e_lo < 0) e_lo = 0;
+    int e_hi = exp_est + 8;
+    if (e_hi > 15) e_hi = 15;
+    for (int e = e_lo; e <= e_hi; e++) {
+        for (int m = 0; m < 8; m++) {
+            if (e == 15 && m == 7) continue;
+            uint8_t cand = (uint8_t)((e << 3) | m);
+            float v = fp8_e4m3_to_f32(cand);
+            float err = fabsf(ax - v);
+            if (err < best_err) { best_err = err; best_b = cand; }
         }
-        return dst;
     }
-    if (target_fmt == 3) {
+    return (uint8_t)(sign | (uint8_t)best_b);
+}
+
+static inline float fp4_e2m1_to_f32(uint8_t nib) {
+    static const float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    return lut[nib & 15u];
+}
+
+static inline uint8_t f32_to_fp4_e2m1(float x) {
+    static const float mag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t best = 0;
+    float best_err = ax;
+    for (uint8_t i = 1; i < 8; i++) {
+        float err = fabsf(ax - mag[i]);
+        if (err < best_err) { best_err = err; best = i; }
+    }
+    return (uint8_t)(sign | best);
+}
+
+static int quantize_linear_mat(
+    const void *src, int src_is_f32, size_t rows, size_t cols, int target_fmt,
+    NdLinearMat *out_mat, void **owned_bufs, int *n_owned
+) {
+    if (cols == 0 || (cols % 32) != 0) return -1;
+    memset(out_mat, 0, sizeof(*out_mat));
+    out_mat->fmt = target_fmt;
+    out_mat->scale = 1.0f;
+
+    if (target_fmt == 2 || target_fmt == 3) {
+        size_t n_blocks = rows * (cols / 32);
+        if (target_fmt == 2) {
+            uint8_t *dst = (uint8_t *)malloc(n_blocks * 34);
+            if (!dst) return -1;
+            for (size_t b = 0; b < n_blocks; b++) {
+                size_t base = b * 32;
+                float amax = 0.0f, vals[32];
+                for (int i = 0; i < 32; i++) {
+                    float v = read_w(src, base + (size_t)i, src_is_f32);
+                    vals[i] = v;
+                    float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+                float d = amax / 127.0f;
+                uint16_t d16 = f32_to_fp16(d);
+                float d_eff = fp16_to_f32(d16);
+                float inv_d = d_eff != 0.0f ? (1.0f / d_eff) : 0.0f;
+                uint8_t *out = dst + b * 34;
+                memcpy(out, &d16, 2);
+                int8_t *qs = (int8_t *)(out + 2);
+                for (int i = 0; i < 32; i++) {
+                    int q = (int)lrintf(vals[i] * inv_d);
+                    if (q < -127) q = -127;
+                    if (q > 127) q = 127;
+                    qs[i] = (int8_t)q;
+                }
+            }
+            out_mat->data = dst;
+            owned_bufs[(*n_owned)++] = dst;
+            return 0;
+        }
         uint8_t *dst = (uint8_t *)malloc(n_blocks * 18);
-        if (!dst) return NULL;
+        if (!dst) return -1;
         for (size_t b = 0; b < n_blocks; b++) {
             size_t base = b * 32;
-            float amax = 0.0f;
-            float smax = 0.0f;
-            float vals[32];
+            float amax = 0.0f, smax = 0.0f, vals[32];
             for (int i = 0; i < 32; i++) {
                 float v = read_w(src, base + (size_t)i, src_is_f32);
                 vals[i] = v;
@@ -1103,17 +1189,88 @@ static void *quantize_matrix(const void *src, int src_is_f32, size_t rows, size_
                 qs[j] = (uint8_t)((q0 & 0x0f) | ((q1 & 0x0f) << 4));
             }
         }
-        return dst;
+        out_mat->data = dst;
+        owned_bufs[(*n_owned)++] = dst;
+        return 0;
     }
-    return NULL;
+    if (target_fmt == 4) {
+        /* FP8 E4M3 per-matrix scaled */
+        size_t total = rows * cols;
+        float amax = 0.0f;
+        for (size_t i = 0; i < total; i++) {
+            float av = fabsf(read_w(src, i, src_is_f32));
+            if (av > amax) amax = av;
+        }
+        float w_scale = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+        float inv_s = 1.0f / w_scale;
+        uint8_t *dst = (uint8_t *)malloc(total);
+        if (!dst) return -1;
+        for (size_t i = 0; i < total; i++) {
+            dst[i] = f32_to_fp8_e4m3(read_w(src, i, src_is_f32) * inv_s);
+        }
+        out_mat->data = dst;
+        out_mat->scale = w_scale;
+        owned_bufs[(*n_owned)++] = dst;
+        return 0;
+    }
+    if (target_fmt == 5) {
+        /* NVFP4: E2M1 packed pairs + E4M3 block-16 scales + global F32 scale */
+        size_t total = rows * cols;
+        float amax = 0.0f;
+        for (size_t i = 0; i < total; i++) {
+            float av = fabsf(read_w(src, i, src_is_f32));
+            if (av > amax) amax = av;
+        }
+        float g_scale = (amax > 0.0f) ? (amax / (6.0f * 448.0f)) : 1.0f;
+        size_t n_blk16 = rows * (cols / 16);
+        uint8_t *packed = (uint8_t *)malloc(total / 2);
+        uint8_t *scales = (uint8_t *)malloc(n_blk16);
+        if (!packed || !scales) { free(packed); free(scales); return -1; }
+        for (size_t b = 0; b < n_blk16; b++) {
+            size_t base = b * 16;
+            float bmax = 0.0f, vals[16];
+            for (int i = 0; i < 16; i++) {
+                float v = read_w(src, base + (size_t)i, src_is_f32);
+                vals[i] = v;
+                float av = fabsf(v);
+                if (av > bmax) bmax = av;
+            }
+            uint8_t sb = f32_to_fp8_e4m3(bmax / (6.0f * g_scale));
+            scales[b] = sb;
+            float eff = fp8_e4m3_to_f32(sb) * g_scale;
+            float inv = (eff > 0.0f) ? (1.0f / eff) : 0.0f;
+            uint8_t *out = packed + b * 8;
+            for (int j = 0; j < 8; j++) {
+                uint8_t n0 = f32_to_fp4_e2m1(vals[2 * j] * inv);
+                uint8_t n1 = f32_to_fp4_e2m1(vals[2 * j + 1] * inv);
+                out[j] = (uint8_t)((n0 & 0x0fu) | ((n1 & 0x0fu) << 4));
+            }
+        }
+        out_mat->data = packed;
+        out_mat->blk_scales = scales;
+        out_mat->scale = g_scale;
+        owned_bufs[(*n_owned)++] = packed;
+        owned_bufs[(*n_owned)++] = scales;
+        return 0;
+    }
+    return -1;
 }
 
-static inline float read_w_fmt(const void *ptr, size_t row, size_t col, size_t K, int fmt) {
-    if (fmt == 1) return ((const float *)ptr)[row * K + col];
-    if (fmt == 0) return bf16_to_f32(((const uint16_t *)ptr)[row * K + col]);
+static inline float read_w_mat(const NdLinearMat *m, size_t row, size_t col, size_t K) {
+    int fmt = m->fmt;
+    if (fmt == 1) return ((const float *)m->data)[row * K + col];
+    if (fmt == 0) return bf16_to_f32(((const uint16_t *)m->data)[row * K + col]);
+    if (fmt == 4) return fp8_e4m3_to_f32(((const uint8_t *)m->data)[row * K + col]) * m->scale;
+    if (fmt == 5) {
+        const uint8_t *wp = (const uint8_t *)m->data + row * (K >> 1);
+        const uint8_t *sp = (const uint8_t *)m->blk_scales + row * (K >> 4);
+        uint8_t pk = wp[col >> 1];
+        uint8_t nib = (col & 1u) ? (uint8_t)(pk >> 4) : (uint8_t)(pk & 0x0fu);
+        return fp4_e2m1_to_f32(nib) * fp8_e4m3_to_f32(sp[col >> 4]) * m->scale;
+    }
     size_t blk = row * (K / 32) + (col >> 5);
     size_t in_blk = col & 31;
-    const uint8_t *raw = (const uint8_t *)ptr;
+    const uint8_t *raw = (const uint8_t *)m->data;
     if (fmt == 2) {
         const uint8_t *b = raw + blk * 34;
         uint16_t d16; memcpy(&d16, b, 2);
@@ -1139,13 +1296,13 @@ static void cpu_rmsnorm(const float *x, const void *gain, float *out, int T, int
     }
 }
 
-static void cpu_gemm(const float *X, const void *W, float *Y, int T, int N, int K, int add_res, int fmt) {
+static void cpu_gemm(const float *X, const NdLinearMat *W, float *Y, int T, int N, int K, int add_res) {
     for (int t = 0; t < T; t++) {
         const float *xr = X + (size_t)t * (size_t)K;
         float *yr = Y + (size_t)t * (size_t)N;
         for (int n = 0; n < N; n++) {
             double acc = 0.0;
-            for (int k = 0; k < K; k++) acc += (double)xr[k] * (double)read_w_fmt(W, (size_t)n, (size_t)k, (size_t)K, fmt);
+            for (int k = 0; k < K; k++) acc += (double)xr[k] * (double)read_w_mat(W, (size_t)n, (size_t)k, (size_t)K);
             yr[n] = add_res ? (float)((double)yr[n] + acc) : (float)acc;
         }
     }
@@ -1199,9 +1356,9 @@ static int engine_forward_cpu(
     for (int l = 0; l < eng->shape.layers; l++) {
         const NdCpuLayer *ly = &eng->layers[l];
         cpu_rmsnorm(x, ly->attn_norm, norm, T, D, eng->rms_eps, eng->is_f32);
-        cpu_gemm(norm, ly->wq, q, T, QDIM, D, 0, eng->linear_fmt);
-        cpu_gemm(norm, ly->wk, k, T, KVDIM, D, 0, eng->linear_fmt);
-        cpu_gemm(norm, ly->wv, v, T, KVDIM, D, 0, eng->linear_fmt);
+        cpu_gemm(norm, &ly->wq, q, T, QDIM, D, 0);
+        cpu_gemm(norm, &ly->wk, k, T, KVDIM, D, 0);
+        cpu_gemm(norm, &ly->wv, v, T, KVDIM, D, 0);
 
         for (int t = 0; t < T; t++) {
             coax_v_f32 qv = { q + (size_t)t * (size_t)QDIM, QDIM };
@@ -1247,17 +1404,17 @@ static int engine_forward_cpu(
                 }
             }
         }
-        cpu_gemm(attn_o, ly->wo, x, T, D, QDIM, 1, eng->linear_fmt);
+        cpu_gemm(attn_o, &ly->wo, x, T, D, QDIM, 1);
 
         cpu_rmsnorm(x, ly->ffn_norm, norm, T, D, eng->rms_eps, eng->is_f32);
-        cpu_gemm(norm, ly->w1, gate, T, HID, D, 0, eng->linear_fmt);
-        cpu_gemm(norm, ly->w3, up,   T, HID, D, 0, eng->linear_fmt);
+        cpu_gemm(norm, &ly->w1, gate, T, HID, D, 0);
+        cpu_gemm(norm, &ly->w3, up,   T, HID, D, 0);
         size_t tot_h = (size_t)T * (size_t)HID;
         for (size_t i = 0; i < tot_h; i++) {
             double g = (double)gate[i];
             gate[i] = (float)((g / (1.0 + exp(-g))) * (double)up[i]);
         }
-        cpu_gemm(gate, ly->w2, x, T, D, HID, 1, eng->linear_fmt);
+        cpu_gemm(gate, &ly->w2, x, T, D, HID, 1);
     }
 
     cpu_rmsnorm(x, eng->final_norm, norm, T, D, eng->rms_eps, eng->is_f32);
@@ -1297,6 +1454,13 @@ static int engine_forward(
             readout_rows, cand_ids, total_cands, out_logits, err, errcap
         );
     }
+#elif defined(PSIONIC_DECISION_CUDA)
+    if (eng->cuda) {
+        return nd_cuda_forward(
+            eng->cuda, token_ids, pos_ids, seg_ids, T, layout,
+            readout_rows, cand_ids, total_cands, out_logits, err, errcap
+        );
+    }
 #else
     (void)err; (void)errcap;
 #endif
@@ -1304,6 +1468,33 @@ static int engine_forward(
         eng, token_ids, pos_ids, seg_ids, T, layout,
         readout_rows, cand_ids, total_cands, out_logits
     );
+}
+
+static int load_layer_mat(
+    const NdSafetensors *st, const char *prefix, NdLinearMat *out
+) {
+    char kname[224];
+    int dt = 0;
+    snprintf(kname, sizeof(kname), "%s.weight", prefix);
+    const void *w = st_find_ex(st, kname, &dt);
+    if (!w) return -1;
+    memset(out, 0, sizeof(*out));
+    out->data = w;
+    out->scale = 1.0f;
+    out->fmt = dt;
+    if (dt == 4) {
+        snprintf(kname, sizeof(kname), "%s.weight_scale", prefix);
+        const float *sp = (const float *)st_find_ex(st, kname, NULL);
+        if (sp) out->scale = *sp;
+    } else if (dt == 5) {
+        snprintf(kname, sizeof(kname), "%s.weight_scale", prefix);
+        out->blk_scales = st_find_ex(st, kname, NULL);
+        if (!out->blk_scales) return -1;
+        snprintf(kname, sizeof(kname), "%s.weight_scale_2", prefix);
+        const float *sp2 = (const float *)st_find_ex(st, kname, NULL);
+        if (sp2) out->scale = *sp2;
+    }
+    return 0;
 }
 
 static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_path, int force_cpu, int layout_override, int quant_override) {
@@ -1328,7 +1519,22 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
         return -1;
     }
 
+#if defined(PSIONIC_DECISION_CUDA)
+    /* Open CUDA primary context before mmapping multi-GB safetensors (required under H100 CC SWIOTLB). */
+    char cuda_init_err[256] = {0};
+    NdCudaEngine *pre_cuda = NULL;
+    if (!force_cpu) {
+        pre_cuda = nd_cuda_open(cuda_init_err, sizeof(cuda_init_err));
+        if (!pre_cuda) {
+            fprintf(stderr, "decision-serve: CUDA init skipped (%s); using CPU\n", cuda_init_err);
+        }
+    }
+#endif
+
     if (st_load_dir(&eng->st, model_dir) != 0) {
+#if defined(PSIONIC_DECISION_CUDA)
+        if (pre_cuda) nd_cuda_close(pre_cuda);
+#endif
         fprintf(stderr, "decision-serve: failed to load safetensors from %s\n", model_dir);
         return -1;
     }
@@ -1346,62 +1552,67 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
 
     eng->layers = (NdCpuLayer *)calloc((size_t)eng->shape.layers, sizeof(NdCpuLayer));
     if (!eng->layers) return -1;
-    if (eng->linear_fmt >= 2) {
+    if (quant_override >= 2) {
         if ((eng->shape.width % 32) != 0 || (eng->shape.hidden % 32) != 0 ||
             ((eng->shape.heads * eng->shape.head_dim) % 32) != 0) {
-            fprintf(stderr, "decision-serve: --quant %s requires dimensions divisible by 32\n", quant_name(eng->linear_fmt));
+            fprintf(stderr, "decision-serve: --quant %s requires dimensions divisible by 32\n", quant_name(quant_override));
             return -1;
         }
-        eng->owned_quant_bufs = (void **)calloc((size_t)eng->shape.layers * 7, sizeof(void *));
+        /* NVFP4 needs 2 buffers/matrix (packed + blk_scales) -> allocate layers * 14 slots. */
+        eng->owned_quant_bufs = (void **)calloc((size_t)eng->shape.layers * 14, sizeof(void *));
         if (!eng->owned_quant_bufs) return -1;
     }
+    int saw_fp8 = 0, saw_nvfp4 = 0;
     for (int l = 0; l < eng->shape.layers; l++) {
-        char kname[128];
+        char kname[160];
         snprintf(kname, sizeof(kname), "model.layers.%d.input_layernorm.weight", l);
         eng->layers[l].attn_norm = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.self_attn.q_proj.weight", l);
-        eng->layers[l].wq = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.self_attn.k_proj.weight", l);
-        eng->layers[l].wk = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.self_attn.v_proj.weight", l);
-        eng->layers[l].wv = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.self_attn.o_proj.weight", l);
-        eng->layers[l].wo = st_find(&eng->st, kname, NULL);
         snprintf(kname, sizeof(kname), "model.layers.%d.post_attention_layernorm.weight", l);
         eng->layers[l].ffn_norm = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.mlp.gate_proj.weight", l);
-        eng->layers[l].w1 = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.mlp.down_proj.weight", l);
-        eng->layers[l].w2 = st_find(&eng->st, kname, NULL);
-        snprintf(kname, sizeof(kname), "model.layers.%d.mlp.up_proj.weight", l);
-        eng->layers[l].w3 = st_find(&eng->st, kname, NULL);
-        if (!eng->layers[l].attn_norm || !eng->layers[l].wq || !eng->layers[l].wk ||
-            !eng->layers[l].wv || !eng->layers[l].wo || !eng->layers[l].ffn_norm ||
-            !eng->layers[l].w1 || !eng->layers[l].w2 || !eng->layers[l].w3) {
-            fprintf(stderr, "decision-serve: missing tensor(s) in layer %d\n", l);
+
+        const char *suffixes[7] = {
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+            "mlp.gate_proj", "mlp.down_proj", "mlp.up_proj"
+        };
+        NdLinearMat *mats[7] = {
+            &eng->layers[l].wq, &eng->layers[l].wk, &eng->layers[l].wv, &eng->layers[l].wo,
+            &eng->layers[l].w1, &eng->layers[l].w2, &eng->layers[l].w3
+        };
+        size_t D = (size_t)eng->shape.width;
+        size_t QDIM = (size_t)(eng->shape.heads * eng->shape.head_dim);
+        size_t KVDIM = (size_t)(eng->shape.kv_heads * eng->shape.head_dim);
+        size_t HID = (size_t)eng->shape.hidden;
+        size_t rdims[7] = { QDIM, KVDIM, KVDIM, D, HID, D, HID };
+        size_t cdims[7] = { D, D, D, QDIM, D, HID, D };
+
+        if (!eng->layers[l].attn_norm || !eng->layers[l].ffn_norm) {
+            fprintf(stderr, "decision-serve: missing norm tensor(s) in layer %d\n", l);
             return -1;
         }
-        if (eng->linear_fmt >= 2) {
-            size_t D = (size_t)eng->shape.width;
-            size_t QDIM = (size_t)(eng->shape.heads * eng->shape.head_dim);
-            size_t KVDIM = (size_t)(eng->shape.kv_heads * eng->shape.head_dim);
-            size_t HID = (size_t)eng->shape.hidden;
-            const void *srcs[7] = {
-                eng->layers[l].wq, eng->layers[l].wk, eng->layers[l].wv, eng->layers[l].wo,
-                eng->layers[l].w1, eng->layers[l].w2, eng->layers[l].w3
-            };
-            size_t rdims[7] = { QDIM, KVDIM, KVDIM, D, HID, D, HID };
-            size_t cdims[7] = { D, D, D, QDIM, D, HID, D };
-            void *qptrs[7];
-            for (int k = 0; k < 7; k++) {
-                qptrs[k] = quantize_matrix(srcs[k], eng->is_f32, rdims[k], cdims[k], eng->linear_fmt);
-                if (!qptrs[k]) { fprintf(stderr, "decision-serve: quantize failed layer %d matrix %d\n", l, k); return -1; }
-                eng->owned_quant_bufs[eng->n_owned_quant_bufs++] = qptrs[k];
+        for (int k = 0; k < 7; k++) {
+            snprintf(kname, sizeof(kname), "model.layers.%d.%s", l, suffixes[k]);
+            if (load_layer_mat(&eng->st, kname, mats[k]) != 0) {
+                fprintf(stderr, "decision-serve: missing tensor %s in layer %d\n", kname, l);
+                return -1;
             }
-            eng->layers[l].wq = qptrs[0]; eng->layers[l].wk = qptrs[1];
-            eng->layers[l].wv = qptrs[2]; eng->layers[l].wo = qptrs[3];
-            eng->layers[l].w1 = qptrs[4]; eng->layers[l].w2 = qptrs[5]; eng->layers[l].w3 = qptrs[6];
+            if (quant_override >= 2 && (mats[k]->fmt == 0 || mats[k]->fmt == 1)) {
+                NdLinearMat qm;
+                if (quantize_linear_mat(mats[k]->data, mats[k]->fmt == 1, rdims[k], cdims[k], quant_override,
+                                        &qm, eng->owned_quant_bufs, &eng->n_owned_quant_bufs) != 0) {
+                    fprintf(stderr, "decision-serve: quantize failed layer %d matrix %d\n", l, k);
+                    return -1;
+                }
+                *mats[k] = qm;
+            }
+            if (mats[k]->fmt == 4) saw_fp8 = 1;
+            if (mats[k]->fmt == 5) saw_nvfp4 = 1;
         }
+    }
+    if (saw_nvfp4) {
+        eng->linear_fmt = 5;
+        snprintf(eng->model_name, sizeof(eng->model_name), "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+    } else if (saw_fp8) {
+        eng->linear_fmt = 4;
     }
 
     coax_v_f64 fview = { eng->rope_freqs, eng->shape.head_dim / 2 };
@@ -1409,7 +1620,7 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
     for (int i = 0; i < eng->shape.head_dim / 2; i++) eng->rope_freqs_f32[i] = (float)eng->rope_freqs[i];
 
 #if defined(PSIONIC_DECISION_METAL)
-    if (!force_cpu) {
+    if (!force_cpu && eng->linear_fmt <= 3) {
         char mpath[1024];
         if (shader_path && shader_path[0]) {
             snprintf(mpath, sizeof(mpath), "%s", shader_path);
@@ -1434,10 +1645,10 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
             NdMetalLayerPtrs *lp = (NdMetalLayerPtrs *)calloc((size_t)eng->shape.layers, sizeof(NdMetalLayerPtrs));
             for (int l = 0; l < eng->shape.layers; l++) {
                 lp[l].attn_norm = eng->layers[l].attn_norm;
-                lp[l].wq = eng->layers[l].wq; lp[l].wk = eng->layers[l].wk;
-                lp[l].wv = eng->layers[l].wv; lp[l].wo = eng->layers[l].wo;
+                lp[l].wq = eng->layers[l].wq.data; lp[l].wk = eng->layers[l].wk.data;
+                lp[l].wv = eng->layers[l].wv.data; lp[l].wo = eng->layers[l].wo.data;
                 lp[l].ffn_norm = eng->layers[l].ffn_norm;
-                lp[l].w1 = eng->layers[l].w1; lp[l].w2 = eng->layers[l].w2; lp[l].w3 = eng->layers[l].w3;
+                lp[l].w1 = eng->layers[l].w1.data; lp[l].w2 = eng->layers[l].w2.data; lp[l].w3 = eng->layers[l].w3.data;
             }
             if (nd_metal_load_weights(me, &md, eng->embed_tokens, lp, eng->final_norm, eng->lm_head, eng->rope_freqs_f32, merr, sizeof(merr)) == 0) {
                 eng->metal = me;
@@ -1457,6 +1668,45 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
             fprintf(stderr, "decision-serve: Metal init skipped (%s); using CPU\n", merr);
         }
     }
+#elif defined(PSIONIC_DECISION_CUDA)
+    (void)shader_path;
+    if (pre_cuda) {
+        char cerr[256] = {0};
+        NdCudaEngine *ce = pre_cuda;
+        {
+            NdCudaModelDesc cd = {
+                (int)eng->shape.width, (int)eng->shape.layers, (int)eng->shape.heads,
+                (int)eng->shape.kv_heads, (int)eng->shape.head_dim, (int)eng->shape.hidden,
+                (int)eng->shape.vocab, eng->is_f32,
+                eng->rms_eps, eng->orig_max_pos, eng->llama4_beta
+            };
+            NdCudaLayerPtrs *lp = (NdCudaLayerPtrs *)calloc((size_t)eng->shape.layers, sizeof(NdCudaLayerPtrs));
+            for (int l = 0; l < eng->shape.layers; l++) {
+                lp[l].attn_norm = eng->layers[l].attn_norm;
+                lp[l].ffn_norm  = eng->layers[l].ffn_norm;
+                lp[l].wq = (NdCudaMatDesc){ eng->layers[l].wq.data, eng->layers[l].wq.blk_scales, eng->layers[l].wq.scale, eng->layers[l].wq.fmt };
+                lp[l].wk = (NdCudaMatDesc){ eng->layers[l].wk.data, eng->layers[l].wk.blk_scales, eng->layers[l].wk.scale, eng->layers[l].wk.fmt };
+                lp[l].wv = (NdCudaMatDesc){ eng->layers[l].wv.data, eng->layers[l].wv.blk_scales, eng->layers[l].wv.scale, eng->layers[l].wv.fmt };
+                lp[l].wo = (NdCudaMatDesc){ eng->layers[l].wo.data, eng->layers[l].wo.blk_scales, eng->layers[l].wo.scale, eng->layers[l].wo.fmt };
+                lp[l].w1 = (NdCudaMatDesc){ eng->layers[l].w1.data, eng->layers[l].w1.blk_scales, eng->layers[l].w1.scale, eng->layers[l].w1.fmt };
+                lp[l].w2 = (NdCudaMatDesc){ eng->layers[l].w2.data, eng->layers[l].w2.blk_scales, eng->layers[l].w2.scale, eng->layers[l].w2.fmt };
+                lp[l].w3 = (NdCudaMatDesc){ eng->layers[l].w3.data, eng->layers[l].w3.blk_scales, eng->layers[l].w3.scale, eng->layers[l].w3.fmt };
+            }
+            if (nd_cuda_load_weights(ce, &cd, eng->embed_tokens, lp, eng->final_norm, eng->lm_head, eng->rope_freqs_f32, cerr, sizeof(cerr)) == 0) {
+                eng->cuda = ce;
+                snprintf(eng->backend, sizeof(eng->backend), "cuda");
+                snprintf(eng->device_name, sizeof(eng->device_name), "%s", nd_cuda_device_name(ce));
+                for (int q = 0; q < eng->n_owned_quant_bufs; q++) free(eng->owned_quant_bufs[q]);
+                free(eng->owned_quant_bufs);
+                eng->owned_quant_bufs = NULL;
+                eng->n_owned_quant_bufs = 0;
+            } else {
+                fprintf(stderr, "decision-serve: CUDA weight upload failed (%s); falling back to CPU\n", cerr);
+                nd_cuda_close(ce);
+            }
+            free(lp);
+        }
+    }
 #else
     (void)shader_path; (void)force_cpu;
 #endif
@@ -1466,6 +1716,9 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
 static void engine_close(NdEngine *eng) {
 #if defined(PSIONIC_DECISION_METAL)
     if (eng->metal) { nd_metal_close(eng->metal); eng->metal = NULL; }
+#endif
+#if defined(PSIONIC_DECISION_CUDA)
+    if (eng->cuda) { nd_cuda_close(eng->cuda); eng->cuda = NULL; }
 #endif
     for (int q = 0; q < eng->n_owned_quant_bufs; q++) free(eng->owned_quant_bufs[q]);
     free(eng->owned_quant_bufs);
@@ -2038,7 +2291,9 @@ int main(int argc, char **argv) {
             if (strcmp(qn, "bf16") == 0 || strcmp(qn, "auto") == 0) quant_override = -1;
             else if (strcmp(qn, "q8_0") == 0) quant_override = 2;
             else if (strcmp(qn, "q4_0") == 0) quant_override = 3;
-            else { fprintf(stderr, "invalid --quant: %s (expected bf16|q8_0|q4_0)\n", qn); return 2; }
+            else if (strcmp(qn, "fp8") == 0) quant_override = 4;
+            else if (strcmp(qn, "nvfp4") == 0) quant_override = 5;
+            else { fprintf(stderr, "invalid --quant: %s (expected bf16|q8_0|q4_0|fp8|nvfp4)\n", qn); return 2; }
         }
         else if (strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
             const char *ln = argv[++i];
@@ -2048,7 +2303,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!model_dir) {
-        fprintf(stderr, "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--quant bf16|q8_0|q4_0] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
+        fprintf(stderr, "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--quant bf16|q8_0|q4_0|fp8|nvfp4] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
         return 2;
     }
 

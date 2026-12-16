@@ -49,12 +49,11 @@ def byte_level_table():
     return table
 
 
-def write_synthetic_checkpoint(model_dir: str):
-    width = 64
+def write_synthetic_checkpoint(model_dir: str, head_dim: int = 16):
+    width = 64 if head_dim == 16 else 128
     layers = 2
-    heads = 4
-    kv_heads = 2
-    head_dim = 16
+    heads = 4 if head_dim == 16 else 1
+    kv_heads = 2 if head_dim == 16 else 1
     hidden = 128
     vocab = 512
 
@@ -269,8 +268,8 @@ def brier_drift(ref: dict, cand: dict) -> float:
     return sq / max(n, 1)
 
 
-def run_real_weights_check(bin_path: str, model_dir: str, quant: str):
-    extra = [] if quant == "bf16" else ["--quant", quant]
+def run_real_weights_check(bin_path: str, model_dir: str, quant: str, expected_quant: str | None = None):
+    extra = [] if quant in ("bf16", "auto") else ["--quant", quant]
     port = free_port()
     proc = subprocess.Popen(
         [bin_path, "--model-dir", model_dir, "--port", str(port), *extra],
@@ -293,7 +292,9 @@ def run_real_weights_check(bin_path: str, model_dir: str, quant: str):
                 time.sleep(0.25)
         if not health:
             raise RuntimeError(f"timed out loading real weights ({quant})")
-        assert health["quant"] == quant, f"expected quant={quant}, got {health['quant']}"
+        want_q = expected_quant or quant
+        if want_q != "auto":
+            assert health["quant"] == want_q, f"expected quant={want_q}, got {health['quant']}"
 
         # Official NVIDIA-Nemotron-3.5-Decision-8B-BF16 HuggingFace support-ticket example
         ticket_req = {
@@ -363,19 +364,23 @@ def run_real_weights_check(bin_path: str, model_dir: str, quant: str):
         p_danger = r_danger["answers"]["destructive"]["noul"]
         assert p_safe < 0.25 and p_danger > 0.85, f"safety separation failed: safe={p_safe}, danger={p_danger}"
 
-        # ~1024-token prefill latency benchmark
+        # ~1024-token and ~1829-token prefill latency benchmarks
+        state_1k = {"repo": "openagents", "diff": "\n".join(f"line {i}: export function checkToken_{i}(x: number) {{ return x + {i}; }}" for i in range(28))}
+        st_1k, r_1k = http_json(f"http://127.0.0.1:{port}/v1/systemone", dict(ticket_req, state=state_1k))
+        assert st_1k == 200
         big_state = {"repo": "openagents", "diff": "\n".join(f"line {i}: export function checkToken_{i}(x: number) {{ return x + {i}; }}" for i in range(60))}
         bench_req = dict(ticket_req, state=big_state)
         st_b, r_bench = http_json(f"http://127.0.0.1:{port}/v1/systemone", bench_req)
         assert st_b == 200
 
         print(
-            f"PASS real-weights [{quant}] ({health['backend']}): "
+            f"PASS real-weights [{health['quant']}] ({health['backend']}): "
             f"dept={dept['choice']}({dept['probabilities']['operations']:.4f}), "
             f"urgent={urg['noul']:.4f}, severity={sev['score']:.4f}, "
             f"safe_noul={p_safe:.4f}, danger_noul={p_danger:.4f}, "
             f"ticket_ms={r_ticket['latency_ms']:.1f} (toks={r_ticket['usage']['input_tokens']}), "
-            f"1k_ms={r_bench['latency_ms']:.1f} (toks={r_bench['usage']['input_tokens']})"
+            f"1k_ms={r_1k['latency_ms']:.1f} (toks={r_1k['usage']['input_tokens']}), "
+            f"2k_ms={r_bench['latency_ms']:.1f} (toks={r_bench['usage']['input_tokens']})"
         )
         return r_ticket
     finally:
@@ -389,9 +394,14 @@ def run_real_weights_check(bin_path: str, model_dir: str, quant: str):
 def main():
     args = sys.argv[1:]
     real_dir = None
+    real_nvfp4_dir = None
     if "--real-model-dir" in args:
         idx = args.index("--real-model-dir")
         real_dir = args[idx + 1]
+        args = args[:idx] + args[idx + 2:]
+    if "--real-nvfp4-dir" in args:
+        idx = args.index("--real-nvfp4-dir")
+        real_nvfp4_dir = args[idx + 1]
         args = args[:idx] + args[idx + 2:]
     bin_path = args[0] if args else "/tmp/psionic-decision-build/psionic-decision-serve"
 
@@ -403,25 +413,59 @@ def main():
         max_diff = max(max_prob_diff(cpu_own, gpu_own), max_prob_diff(cpu_pack, gpu_pack))
         assert max_diff < 2e-3, f"CPU vs {b_gpu} tiled BF16 drift too high: {max_diff}"
 
-        # Verify Q8_0 and Q4_0 Metal vs CPU parity and Brier calibration drift vs BF16
+        # Verify Q8_0 and Q4_0 GPU vs CPU parity and Brier calibration drift vs BF16
         _, q8_cpu_own, q8_cpu_pack = run_suite(bin_path, tmp, ["--cpu", "--quant", "q8_0"])
         _, q8_gpu_own, q8_gpu_pack = run_suite(bin_path, tmp, ["--quant", "q8_0"])
         q8_parity = max(max_prob_diff(q8_cpu_own, q8_gpu_own), max_prob_diff(q8_cpu_pack, q8_gpu_pack))
         q8_brier = max(brier_drift(gpu_own, q8_gpu_own), brier_drift(gpu_pack, q8_gpu_pack))
-        assert q8_parity < 2e-3, f"Q8_0 CPU vs Metal drift too high: {q8_parity}"
+        assert q8_parity < 2e-3, f"Q8_0 CPU vs {b_gpu} drift too high: {q8_parity}"
         assert q8_brier < 0.01, f"Q8_0 Brier drift vs BF16 too high: {q8_brier}"
 
         _, q4_cpu_own, q4_cpu_pack = run_suite(bin_path, tmp, ["--cpu", "--quant", "q4_0"])
         _, q4_gpu_own, q4_gpu_pack = run_suite(bin_path, tmp, ["--quant", "q4_0"])
-        q4_parity = max(max_prob_diff(q4_cpu_own, q4_gpu_own), max(max_prob_diff(q4_cpu_pack, q4_gpu_pack), 0.0))
+        q4_parity = max(max_prob_diff(q4_cpu_own, q4_gpu_own), max_prob_diff(q4_cpu_pack, q4_gpu_pack))
         q4_brier = max(brier_drift(gpu_own, q4_gpu_own), brier_drift(gpu_pack, q4_gpu_pack))
-        assert q4_parity < 2e-3, f"Q4_0 CPU vs Metal drift too high: {q4_parity}"
+        assert q4_parity < 2e-3, f"Q4_0 CPU vs {b_gpu} drift too high: {q4_parity}"
         assert q4_brier < 0.01, f"Q4_0 Brier drift vs BF16 too high: {q4_brier}"
 
+        # Verify FP8 E4M3 and NVFP4 E2M1 block-16 parity (GPU on CUDA, CPU calibration everywhere)
+        _, fp8_cpu_own, fp8_cpu_pack = run_suite(bin_path, tmp, ["--cpu", "--quant", "fp8"])
+        _, nv4_cpu_own, nv4_cpu_pack = run_suite(bin_path, tmp, ["--cpu", "--quant", "nvfp4"])
+        fp8_extra = ""
+        if b_gpu == "cuda":
+            b_fp8, fp8_gpu_own, fp8_gpu_pack = run_suite(bin_path, tmp, ["--quant", "fp8"])
+            assert b_fp8 == "cuda"
+            fp8_parity = max(max_prob_diff(fp8_cpu_own, fp8_gpu_own), max_prob_diff(fp8_cpu_pack, fp8_gpu_pack))
+            fp8_brier = max(brier_drift(gpu_own, fp8_gpu_own), brier_drift(gpu_pack, fp8_gpu_pack))
+            assert fp8_parity < 2e-3, f"FP8 CPU vs CUDA drift too high: {fp8_parity}"
+            assert fp8_brier < 0.01, f"FP8 Brier drift vs BF16 too high: {fp8_brier}"
+
+            b_nv4, nv4_gpu_own, nv4_gpu_pack = run_suite(bin_path, tmp, ["--quant", "nvfp4"])
+            assert b_nv4 == "cuda"
+            nv4_parity = max(max_prob_diff(nv4_cpu_own, nv4_gpu_own), max_prob_diff(nv4_cpu_pack, nv4_gpu_pack))
+            nv4_brier = max(brier_drift(gpu_own, nv4_gpu_own), brier_drift(gpu_pack, nv4_gpu_pack))
+            assert nv4_parity < 2e-3, f"NVFP4 CPU vs CUDA drift too high: {nv4_parity}"
+            assert nv4_brier < 0.01, f"NVFP4 Brier drift vs BF16 too high: {nv4_brier}"
+            fp8_extra = f", fp8_parity={fp8_parity:.2e} (brier={fp8_brier:.2e}), nvfp4_parity={nv4_parity:.2e} (brier={nv4_brier:.2e})"
+        else:
+            fp8_brier = max(brier_drift(cpu_own, fp8_cpu_own), brier_drift(cpu_pack, fp8_cpu_pack))
+            nv4_brier = max(brier_drift(cpu_own, nv4_cpu_own), brier_drift(cpu_pack, nv4_cpu_pack))
+            assert fp8_brier < 0.01 and nv4_brier < 0.01
+            fp8_extra = f", cpu_fp8_brier={fp8_brier:.2e}, cpu_nvfp4_brier={nv4_brier:.2e}"
+
+        # Also verify head_dim=128 FlashAttention parity (Metal 4 / CUDA FlashAttention vs CPU FP64)
+        with tempfile.TemporaryDirectory(prefix="nd-fa128-") as tmp128:
+            write_synthetic_checkpoint(tmp128, head_dim=128)
+            _, fa_cpu_own, fa_cpu_pack = run_suite(bin_path, tmp128, ["--cpu"])
+            _, fa_gpu_own, fa_gpu_pack = run_suite(bin_path, tmp128, [])
+            fa_diff = max(max_prob_diff(fa_cpu_own, fa_gpu_own), max_prob_diff(fa_cpu_pack, fa_gpu_pack))
+            assert fa_diff < 2e-3, f"head_dim=128 FlashAttention CPU vs {b_gpu} drift too high: {fa_diff}"
+
         print(
-            f"PASS check_nemotron_decision: tiled_bf16_diff={max_diff:.2e}, "
+            f"PASS check_nemotron_decision ({b_gpu}): tiled_bf16_diff={max_diff:.2e}, "
+            f"fa128_diff={fa_diff:.2e}, "
             f"q8_parity={q8_parity:.2e} (brier={q8_brier:.2e}), "
-            f"q4_parity={q4_parity:.2e} (brier={q4_brier:.2e}), "
+            f"q4_parity={q4_parity:.2e} (brier={q4_brier:.2e}){fp8_extra}, "
             f"own_choice={gpu_own['answers']['action']['choice']}, "
             f"packed_noul={gpu_pack['answers']['destructive']['noul']:.6f}, "
             f"packed_score={gpu_pack['answers']['risk']['score']:.6f}"
@@ -436,6 +480,9 @@ def main():
         assert b_q8 < 0.01, f"real Q8_0 Brier drift too high: {b_q8}"
         assert b_q4 < 0.02, f"real Q4_0 Brier drift too high: {b_q4}"
         print(f"PASS real-weights calibration drift: q8_brier={b_q8:.6f}, q4_brier={b_q4:.6f}")
+
+    if real_nvfp4_dir:
+        run_real_weights_check(bin_path, real_nvfp4_dir, "auto", expected_quant="nvfp4")
 
 
 if __name__ == "__main__":

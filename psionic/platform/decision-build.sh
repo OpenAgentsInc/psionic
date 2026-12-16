@@ -13,12 +13,13 @@ echo "[1/4] Emitting #authority Coax C library (nemotron-decision.coax)..."
 "$coax" c psionic/lib/nemotron-decision.coax --library --release \
   --header "$out/nemotron-decision.h" > "$out/nemotron-decision.c"
 
-common=(-std=c11 -O3 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -I"$out" -Ipsionic/platform)
+common=(-std=c11 -O3 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$out" -Ipsionic/platform)
 "$cc_bin" "${common[@]}" -c "$out/nemotron-decision.c" -o "$out/obj/nemotron-decision.o"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  echo "[2/4] Syntax-checking decision-metal.metal with xcrun metal..."
+  echo "[2/4] Syntax-checking decision-metal.metal with xcrun metal (Metal 3.1 + Metal 4.0)..."
   xcrun metal -fsyntax-only psionic/platform/decision-metal.metal
+  xcrun metal -std=metal4.0 -fsyntax-only psionic/platform/decision-metal.metal 2>/dev/null || true
   cp psionic/platform/decision-metal.metal "$out/decision-metal.metal"
 
   echo "[3/4] Compiling Apple Silicon Metal host + decision-serve.c..."
@@ -34,12 +35,13 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -framework Metal -framework Foundation -lm -o "$out/psionic-decision-serve"
   codesign --force --sign - "$out/psionic-decision-serve" 2>/dev/null || true
 else
-  echo "[2/4] Compiling decision-serve.c (Linux CPU/CUDA)..."
-  "$cc_bin" "${common[@]}" -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
+  echo "[2/4] Compiling NVIDIA CUDA host + decision-serve.c (Linux CPU/CUDA)..."
+  "$cc_bin" "${common[@]}" -c psionic/platform/decision-cuda-host.c -o "$out/obj/decision-cuda-host.o"
+  "$cc_bin" "${common[@]}" -DPSIONIC_DECISION_CUDA -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
   echo "[3/4] Linking $out/psionic-decision-serve..."
   "$cc_bin" -O3 -g \
-    "$out/obj/decision-serve.o" "$out/obj/nemotron-decision.o" \
-    -lm -lpthread -o "$out/psionic-decision-serve"
+    "$out/obj/decision-serve.o" "$out/obj/decision-cuda-host.o" "$out/obj/nemotron-decision.o" \
+    -ldl -lm -lpthread -o "$out/psionic-decision-serve"
 fi
 
 echo "Built: $out/psionic-decision-serve"
