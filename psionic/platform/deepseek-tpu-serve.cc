@@ -851,6 +851,7 @@ struct Ds41TpuEngine {
     PtExecutable exec_dspark_seed = nullptr;
     PtExecutable exec_verify = nullptr;
     PtExecutable exec_verify_fu = nullptr;
+    PtExecutable exec_verify_fu_v12 = nullptr;
     PtExecutable exec_kv_gate = nullptr;
     PtExecutable exec_ici_gate = nullptr;
 
@@ -933,6 +934,8 @@ struct Ds41TpuEngine {
     bool bcast_ready = false;
     PtReplicatedBuffer zero_eng_v8 = { 0, nullptr };
     bool zero_eng_v8_ready = false;
+    PtReplicatedBuffer zero_eng_v12 = { 0, nullptr };
+    bool zero_eng_v12_ready = false;
     std::vector<uint16_t> veng_scratch;
     std::vector<int32_t> win_toks_scratch;
 
@@ -1026,8 +1029,13 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
         (void)pt_replicated_destroy(&eng.zero_eng_v8);
         eng.zero_eng_v8_ready = false;
     }
+    if (eng.zero_eng_v12_ready) {
+        (void)pt_replicated_destroy(&eng.zero_eng_v12);
+        eng.zero_eng_v12_ready = false;
+    }
     if (eng.exec_ici_gate)    { (void)pt_executable_destroy(eng.exec_ici_gate);    eng.exec_ici_gate = nullptr; }
     if (eng.exec_kv_gate)     { (void)pt_executable_destroy(eng.exec_kv_gate);     eng.exec_kv_gate = nullptr; }
+    if (eng.exec_verify_fu_v12)   { (void)pt_executable_destroy(eng.exec_verify_fu_v12);   eng.exec_verify_fu_v12 = nullptr; }
     if (eng.exec_verify_fu)       { (void)pt_executable_destroy(eng.exec_verify_fu);       eng.exec_verify_fu = nullptr; }
     if (eng.exec_verify)          { (void)pt_executable_destroy(eng.exec_verify);          eng.exec_verify = nullptr; }
     if (eng.exec_dspark_followup) { (void)pt_executable_destroy(eng.exec_dspark_followup); eng.exec_dspark_followup = nullptr; }
@@ -1506,7 +1514,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v12_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v18",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v12_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v19",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1532,7 +1540,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[112];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v18",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v19",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1558,7 +1566,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                 : coax_cstr("auto");
         };
         er = tpu_ds41_emit_verify_and_followup_pinned(
-            out_v, eng.gcfg, 12, kv_b,
+            out_v, eng.gcfg, 8, kv_b,
             lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S),
@@ -1567,7 +1575,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v12_kvb%lld_bf%d_ici%d_f4%d_fm%d_v18",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v19",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -1586,6 +1594,39 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, code=%lld B, temp=%lld B)\n",
                     dfutag, sec, hit ? 1 : 0,
                     (long long)vfu_mem.generated_code_bytes, (long long)vfu_mem.temp_bytes);
+            fflush(stderr);
+        }
+
+        /* High-confidence >=4-gram V=12 burst verifier (shares identical 94 weight + KV slots, 0 B extra weight HBM) */
+        er = tpu_ds41_emit_verify_and_followup_pinned(
+            out_v, eng.gcfg, 12, kv_b,
+            lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
+            lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
+            lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S),
+            dlay_at(PT_DS41_DSPARK_ARG_MOE_W1_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W1_S),
+            dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_S),
+            dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        char dfutag12[120];
+        snprintf(dfutag12, sizeof(dfutag12), "ds41_real_verify_fu_v12_kvb%lld_bf%d_ici%d_f4%d_fm%d_v19",
+                 (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+                 eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    dfutag12, (int)total_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_verify_fu_v12, &sec, &hit, topo_ptr, topo_n);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-deepseek-tpu] compile %s failed: %s\n", dfutag12, pt_log());
+            return st;
+        }
+        total_compile_s += sec;
+        if (eng.cfg.node_id == 0) {
+            PtCompiledMemoryStats vfu12_mem;
+            memset(&vfu12_mem, 0, sizeof(vfu12_mem));
+            (void)pt_executable_get_compiled_memory_stats(eng.exec_verify_fu_v12, &vfu12_mem);
+            fprintf(stderr, "[psionic-deepseek-tpu] compiled %s in %.2fs (cache=%d, code=%lld B, temp=%lld B)\n",
+                    dfutag12, sec, hit ? 1 : 0,
+                    (long long)vfu12_mem.generated_code_bytes, (long long)vfu12_mem.temp_bytes);
             fflush(stderr);
         }
 
@@ -2533,11 +2574,11 @@ static PtStatus gather_distributed_engram(
 ) {
     if (count <= 0) return PT_ARGUMENT;
     const size_t row_u16 = 24u * 256u; /* 6144 BF16 = 12 KiB/token/slot */
-    std::vector<uint16_t> slot_buf[2];
+    thread_local std::vector<uint16_t> slot_buf[2];
     slot_buf[0].assign((size_t)count * row_u16, 0);
     slot_buf[1].assign((size_t)count * row_u16, 0);
 
-    std::vector<int32_t> ng_b4;
+    thread_local std::vector<int32_t> ng_b4;
     bool built_ng = false;
     for (int s = 0; s < 2; s++) {
         int req_layer = (s == 0) ? 1 : 14;
@@ -2851,10 +2892,10 @@ static PtStatus run_real_target_verify(
         if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
             const int64_t d_eng[4] = { 12, 2, 24, 256 };
             const size_t need_u16 = 12u * 2u * 24u * 256u;
-            if (!eng.zero_eng_v8_ready) {
+            if (!eng.zero_eng_v12_ready) {
                 std::vector<uint16_t> zvec(need_u16, 0);
-                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &eng.zero_eng_v8);
-                if (st == PT_OK) eng.zero_eng_v8_ready = true;
+                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &eng.zero_eng_v12);
+                if (st == PT_OK) eng.zero_eng_v12_ready = true;
             }
             if (st == PT_OK) {
                 bool any_nz = false;
@@ -2868,9 +2909,9 @@ static PtStatus run_real_target_verify(
                 } else {
                     b_eng.num_devices = eng.n_local;
                     eng_borrowed_tail = true;
-                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = eng.zero_eng_v8.dev[d];
+                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = eng.zero_eng_v12.dev[d];
                     if (!any_nz) {
-                        b_eng.dev[0] = eng.zero_eng_v8.dev[0];
+                        b_eng.dev[0] = eng.zero_eng_v12.dev[0];
                         eng_borrowed_d0 = true;
                     } else {
                         st = pt_upload_buffer(0, engram_12_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng.dev[0]);
@@ -2955,14 +2996,15 @@ static PtStatus run_real_target_verify(
 }
 
 static PtStatus run_real_target_verify_and_followup(
-    Ds41TpuEngine &eng, int32_t slot, int32_t pos, int32_t draft_k,
-    const int32_t tok_ids_12[12], const uint16_t *engram_12_2_24_256,
+    Ds41TpuEngine &eng, int verify_len, int32_t slot, int32_t pos, int32_t draft_k,
+    const int32_t *tok_ids, const uint16_t *engram_v_2_24_256,
     bool download_results,
-    int32_t out_greedy_12[12], int32_t *out_n_accept,
+    int32_t *out_greedy, int32_t *out_n_accept,
     int32_t out_next_draft_6[6], float out_next_conf_5[5]
 ) {
-    if (!eng.dspark_active || !eng.exec_verify_fu) return PT_ARGUMENT;
-    const int64_t d_tok[1] = { 12 };
+    PtExecutable vexec = (verify_len == 12) ? eng.exec_verify_fu_v12 : eng.exec_verify_fu;
+    if (!eng.dspark_active || !vexec || (verify_len != 8 && verify_len != 12)) return PT_ARGUMENT;
+    const int64_t d_tok[1] = { (int64_t)verify_len };
     const int64_t d_spk[1] = { 3 };
     int32_t spk[3] = { slot, pos, draft_k };
     PtReplicatedBuffer b_tok, b_spk, b_eng;
@@ -2972,20 +3014,22 @@ static PtStatus run_real_target_verify_and_followup(
     bool eng_borrowed_tail = false;
     bool eng_borrowed_d0 = false;
 
-    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_12, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
+    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
     if (st == PT_OK) {
         if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
-            const int64_t d_eng[4] = { 12, 2, 24, 256 };
-            const size_t need_u16 = 12u * 2u * 24u * 256u;
-            if (!eng.zero_eng_v8_ready) {
+            const int64_t d_eng[4] = { (int64_t)verify_len, 2, 24, 256 };
+            const size_t need_u16 = (size_t)verify_len * 2u * 24u * 256u;
+            PtReplicatedBuffer &zeng = (verify_len == 12) ? eng.zero_eng_v12 : eng.zero_eng_v8;
+            bool &zready = (verify_len == 12) ? eng.zero_eng_v12_ready : eng.zero_eng_v8_ready;
+            if (!zready) {
                 std::vector<uint16_t> zvec(need_u16, 0);
-                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &eng.zero_eng_v8);
-                if (st == PT_OK) eng.zero_eng_v8_ready = true;
+                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &zeng);
+                if (st == PT_OK) zready = true;
             }
             if (st == PT_OK) {
                 bool any_nz = false;
-                const uint64_t *w64 = (const uint64_t *)engram_12_2_24_256;
+                const uint64_t *w64 = (const uint64_t *)engram_v_2_24_256;
                 for (size_t wi = 0; wi < (need_u16 * 2u) / 8u; wi++) {
                     if (w64[wi] != 0ULL) { any_nz = true; break; }
                 }
@@ -2995,17 +3039,17 @@ static PtStatus run_real_target_verify_and_followup(
                 } else {
                     b_eng.num_devices = eng.n_local;
                     eng_borrowed_tail = true;
-                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = eng.zero_eng_v8.dev[d];
+                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = zeng.dev[d];
                     if (!any_nz) {
-                        b_eng.dev[0] = eng.zero_eng_v8.dev[0];
+                        b_eng.dev[0] = zeng.dev[0];
                         eng_borrowed_d0 = true;
                     } else {
-                        st = pt_upload_buffer(0, engram_12_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng.dev[0]);
+                        st = pt_upload_buffer(0, engram_v_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng.dev[0]);
                     }
                 }
             }
         } else {
-            st = ds41_upload_engram_arg(eng, 12, engram_12_2_24_256, &b_eng);
+            st = ds41_upload_engram_arg(eng, verify_len, engram_v_2_24_256, &b_eng);
         }
     }
     auto destroy_b_eng = [&]() {
@@ -3052,19 +3096,19 @@ static PtStatus run_real_target_verify_and_followup(
     }
     const PtDonationPair dons[5] = { {3, 2}, {4, 3}, {5, 4}, {6, 5}, {7, 6} };
     st = pt_execute_replicated_async(
-        eng.exec_verify_fu, eng.n_local, 99, args, 7, outs,
+        vexec, eng.n_local, 99, args, 7, outs,
         eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 5 : 0,
         nullptr, 0, (int)(++eng.step_counter), nullptr
     );
 
     if (st == PT_OK && download_results) {
         int32_t packed_24[24] = { 0 };
-        st = pt_download_buffer(outs_s[0].dev[0], packed_24, sizeof(packed_24));
+        st = pt_download_buffer(outs_s[0].dev[0], packed_24, (size_t)(verify_len + 12) * sizeof(int32_t));
         if (st == PT_OK) {
-            if (out_greedy_12) memcpy(out_greedy_12, packed_24, 12u * sizeof(int32_t));
-            if (out_n_accept) *out_n_accept = packed_24[12];
-            if (out_next_draft_6) memcpy(out_next_draft_6, packed_24 + 13, 6u * sizeof(int32_t));
-            if (out_next_conf_5) memcpy(out_next_conf_5, packed_24 + 19, 5u * sizeof(float));
+            if (out_greedy) memcpy(out_greedy, packed_24, (size_t)verify_len * sizeof(int32_t));
+            if (out_n_accept) *out_n_accept = packed_24[verify_len];
+            if (out_next_draft_6) memcpy(out_next_draft_6, packed_24 + verify_len + 1, 6u * sizeof(int32_t));
+            if (out_next_conf_5) memcpy(out_next_conf_5, packed_24 + verify_len + 7, 5u * sizeof(float));
         }
     }
 
@@ -3282,9 +3326,9 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
 static int32_t ds41_temp_to_slack_milli(double temp) {
     if (!(temp > 0.0)) return 0;
     double c = temp < 1.2 ? temp : 1.2;
-    int32_t sm = (int32_t)llround(c * 3600.0);
+    int32_t sm = (int32_t)llround(c * 3800.0);
     if (sm < 250) sm = 250;
-    if (sm > 3600) sm = 3600;
+    if (sm > 3800) sm = 3800;
     return sm;
 }
 
@@ -3356,13 +3400,15 @@ static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
         int tn = 0;
         for (int i = hist_len - 1 - n_pre; i < hist_len - 1; i++) tail[tn++] = hist[i];
         for (int d = 0; d <= cur_k && tn < 16; d++) tail[tn++] = draft_ids_12[d];
-        const int want_ext = max_total_k - cur_k;
+        const int min_mlen = (cur_k < 7) ? 3 : 4;
         bool progressed = false;
-        for (int mlen = 5; mlen >= 2 && !progressed; mlen--) {
+        for (int mlen = 5; mlen >= min_mlen && !progressed; mlen--) {
             if (tn < mlen || hist_len <= mlen + 1) continue;
+            const int tier_cap = (mlen >= 4) ? max_total_k : std::min(max_total_k, 7);
+            const int want_ext = tier_cap - cur_k;
+            if (want_ext <= 0) continue;
             const int32_t *pat = &tail[tn - mlen];
-            const int win = (mlen == 2) ? 1024 : 4096;
-            const int min_i = std::max(0, hist_len - win);
+            const int min_i = std::max(0, hist_len - 4096);
             for (int i = hist_len - mlen - 1; i >= min_i; i--) {
                 if (hist[i] == pat[0] && memcmp(&hist[i], pat, (size_t)mlen * sizeof(int32_t)) == 0) {
                     int avail = std::min(want_ext, hist_len - (i + mlen));
@@ -3591,12 +3637,12 @@ static PtStatus generate_real_sequence(
             pos + 12 < (int)eng.gcfg.max_comp_seq && pos + 12 < (int)eng.gcfg.max_seq - 1) {
             coax_t_ScDecision dec = sc_choose(eng.spec_ctrl, 1, std::min(8, ng_k), ng_conf);
             if (dec.status == COAX_ScStatus_ok && use_pipe_fu) {
-                if (ng_k >= 6 && ng_conf >= 0.80) {
+                if (ng_k >= 7 && ng_conf >= 0.93) {
                     dec.source = COAX_ScSource_ngram_lookup;
                     dec.k = ng_k;
                 } else {
                     dec.source = COAX_ScSource_dspark;
-                    dec.k = 11;
+                    dec.k = (eng.exec_verify_fu_v12 != nullptr) ? 11 : 7;
                 }
             }
             if (dec.status == COAX_ScStatus_ok &&
@@ -3668,8 +3714,9 @@ static PtStatus generate_real_sequence(
             int32_t eff_slk = (chosen_src == COAX_ScSource_ngram_lookup || rep16 > 0) ? 0 : slack_milli;
             const int32_t packed_mk = ds41_pack_draft_k_slack(max_k_allowed, eff_slk, ds41_step_u10_seed(&rmix));
             if (use_pipe_fu) {
+                const int v_len = (max_k_allowed > 7 && eng.exec_verify_fu_v12 != nullptr) ? 12 : 8;
                 st = run_real_target_verify_and_followup(
-                    eng, 0, pos, packed_mk, draft_ids, verify_eng.data(), true,
+                    eng, v_len, 0, pos, packed_mk, draft_ids, verify_eng.data(), true,
                     v_greedy, &n_acc, pre_draft_ids,
                     eng.cfg.dspark_conf_threshold > 0.0 ? pre_draft_conf : nullptr);
             } else {
@@ -3869,17 +3916,21 @@ static PtStatus ds41_exec_dspark_round(
     }
     double draft_ms = now_ms() - t_dr0;
     if (st != PT_OK) return st;
+    const int v_len = (eng.exec_verify_fu != nullptr)
+        ? ((eff_k > 7 && eng.exec_verify_fu_v12 != nullptr) ? 12 : 8)
+        : 12;
+    if (eff_k > v_len - 1) eff_k = v_len - 1;
     for (int d = eff_k + 1; d < 12; d++) draft_ids[d] = 0;
 
-    const int eng_cnt = std::min(12, 1 + eff_k);
+    const int eng_cnt = std::min(v_len, 1 + eff_k);
     eng.win_toks_scratch.resize((size_t)(hist_n + eng_cnt));
     for (int hi = 0; hi < hist_n; hi++) eng.win_toks_scratch[(size_t)hi] = payload_toks[hi];
     for (int d = 0; d < eng_cnt; d++) eng.win_toks_scratch[(size_t)(hist_n + d)] = draft_ids[d];
 
     if (eng.veng_scratch.size() < 12u * pair_u16) eng.veng_scratch.assign(12u * pair_u16, 0);
-    else if (eng_cnt < 12) {
+    else if (eng_cnt < v_len) {
         memset(eng.veng_scratch.data() + (size_t)eng_cnt * pair_u16, 0,
-               (size_t)(12 - eng_cnt) * pair_u16 * sizeof(uint16_t));
+               (size_t)(v_len - eng_cnt) * pair_u16 * sizeof(uint16_t));
     }
     int32_t zstop = 0;
     st = gather_distributed_engram(eng, eng.coord_seq, 1, eng.win_toks_scratch, hist_n, eng_cnt, zstop, eng.veng_scratch.data());
@@ -3894,7 +3945,7 @@ static PtStatus ds41_exec_dspark_round(
         int32_t next_draft_6[6] = { 0 };
         float next_conf_5[5] = { 0.0f };
         st = run_real_target_verify_and_followup(
-            eng, sl, p, packed_dk, draft_ids, eng.veng_scratch.data(), want_dl,
+            eng, v_len, sl, p, packed_dk, draft_ids, eng.veng_scratch.data(), want_dl,
             out_greedy_12, want_dl ? &n_acc : nullptr,
             want_dl ? next_draft_6 : nullptr, want_conf ? next_conf_5 : nullptr);
         double verify_ms = now_ms() - t_vf0;
@@ -4271,12 +4322,12 @@ static void *ds41_batch_worker_main(void *varg) {
             n_items == 1 && plan.items[0].is_decode) {
             if (eng.exec_verify_fu != nullptr) {
                 eng.spec_none_streak = 0;
-                if (ng_k >= 6 && ng_conf >= 0.80) {
+                if (ng_k >= 7 && ng_conf >= 0.93) {
                     sc.source = PS_SPEC_NGRAM_LOOKUP;
                     sc.k = ng_k;
                 } else {
                     sc.source = PS_SPEC_DSPARK;
-                    sc.k = 11;
+                    sc.k = (eng.exec_verify_fu_v12 != nullptr) ? 11 : 7;
                 }
             } else if (sc.source == PS_SPEC_NONE) {
                 if ((++eng.spec_none_streak % 8ULL) == 0ULL) {
