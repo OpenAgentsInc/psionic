@@ -405,6 +405,7 @@ typedef struct {
     const char *eng_proj_shard_path;  /* optional compact safetensors holding engram.{wkv,q_weight,k_weight} */
     bool bf16_dense;                  /* true => lossless CPU F8+UE8M0 -> BF16 upload for dense/shared matmuls */
     bool fp8_moe;                     /* true => lossless 2^6-biased f8E5M2 upload for routed MoE experts */
+    bool tp_shard_comp_kv;            /* true => sequence-shard comp_kv/idx_k across tp_ways + [1, rd] analytic RoPE */
     /* IR2 (#1194) disjoint multi-host GCS shard partitioning + TPU ICI collective distribution: */
     int node_id;                      /* 0..num_nodes-1 */
     int num_nodes;                    /* <= 1 => single-host; > 1 => distributed disjoint shard load */
@@ -425,6 +426,7 @@ typedef struct {
     int num_replicas;
     bool bf16_dense;
     bool fp8_moe;
+    bool tp_shard_comp_kv;
     uint64_t fp8_moe_ovf;
     int64_t kv_batch;
     int64_t sliding_window;

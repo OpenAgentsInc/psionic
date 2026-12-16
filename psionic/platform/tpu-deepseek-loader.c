@@ -2620,6 +2620,29 @@ static void ds_precompute_yarn_rope_c(bool compressed, int64_t rope_dim, int64_t
     }
 }
 
+static void ds_precompute_rope_freqs_c(bool compressed, int64_t rope_dim, float *out_row) {
+    int64_t hd = rope_dim / 2;
+    double base = compressed ? 160000.0 : 10000.0;
+    const double pi = 3.141592653589793;
+    double low = floor((double)rope_dim * log(65536.0 / (32.0 * 2.0 * pi)) / (2.0 * log(160000.0)));
+    if (low < 0.0) low = 0.0;
+    double high = -floor(-(double)rope_dim * log(65536.0 / (1.0 * 2.0 * pi)) / (2.0 * log(160000.0)));
+    if (high > (double)(rope_dim - 1)) high = (double)(rope_dim - 1);
+    double span = (high - low > 0.001) ? (high - low) : 0.001;
+    for (int64_t j = 0; j < hd; j++) {
+        double exponent = (double)(2 * j) / (double)rope_dim;
+        float freq = (float)(1.0 / pow(base, exponent));
+        if (compressed) {
+            double raw_r = ((double)j - low) / span;
+            double ramp = (raw_r < 0.0) ? 0.0 : ((raw_r > 1.0) ? 1.0 : raw_r);
+            float smooth = (float)(1.0 - ramp);
+            freq = (freq / 16.0f) * (1.0f - smooth) + freq * smooth;
+        }
+        out_row[j] = freq;
+        out_row[hd + j] = freq;
+    }
+}
+
 static const PtMemoryLayout *ds_opt_layout(const PtMemoryLayout *layouts, size_t n_layouts, int slot) {
     if (!layouts || slot < 0 || (size_t)slot >= n_layouts) return NULL;
     return layouts[slot].valid ? &layouts[slot] : NULL;
@@ -2632,7 +2655,8 @@ PtStatus pt_deepseek_tpu_reset_kv_caches(PtDeepseekTpuWeights *w) {
     int64_t L = c->n_layers;
     int64_t b = w->kv_batch > 0 ? w->kv_batch : 1;
     int64_t W = w->sliding_window > 0 ? w->sliding_window : 128;
-    int64_t C = w->max_comp_seq > 0 ? w->max_comp_seq : 2048;
+    int64_t C_glob = w->max_comp_seq > 0 ? w->max_comp_seq : 2048;
+    int64_t C = (w->tp_shard_comp_kv && w->tp_ways > 1) ? (C_glob / w->tp_ways) : C_glob;
     int64_t d = c->head_dim;
     int64_t idim = c->index_dim;
 
@@ -4138,7 +4162,16 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
                                            const PtDeepseekTpuLoadOptions *opts,
                                            char *err_buf, size_t err_cap) {
     PtStatus st = PT_OK;
-    {
+    if (out_w->tp_shard_comp_kv) {
+        float r_win[256] = {0};
+        float r_yrn[256] = {0};
+        ds_precompute_rope_freqs_c(false, stg->rd, r_win);
+        ds_precompute_rope_freqs_c(true, stg->rd, r_yrn);
+        int64_t d_rp[2] = {1, stg->rd};
+        st = ds_upload_rep_slot(out_w, PT_DS41_ARG_ROPE_WIN_CS, r_win, PJRT_Buffer_Type_F32, d_rp, 2, 4, opts, err_buf, err_cap);
+        if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_ROPE_YARN_CS, r_yrn, PJRT_Buffer_Type_F32, d_rp, 2, 4, opts, err_buf, err_cap);
+        if (st != PT_OK) return st;
+    } else {
         size_t rcnt = (size_t)out_w->max_seq * (size_t)stg->rd;
         float *r_win = (float *)malloc(rcnt * sizeof(float));
         float *r_yrn = (float *)malloc(rcnt * sizeof(float));
@@ -7047,11 +7080,20 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
     out_w->num_replicas = reps;
     out_w->bf16_dense = opts->bf16_dense;
     out_w->fp8_moe = opts->fp8_moe;
+    out_w->tp_shard_comp_kv = opts->tp_shard_comp_kv;
     out_w->fp8_moe_ovf = 0u;
     out_w->kv_batch = opts->kv_batch > 0 ? opts->kv_batch : 1;
     out_w->sliding_window = opts->sliding_window > 0 ? opts->sliding_window : 128;
     out_w->max_comp_seq = opts->max_comp_seq > 0 ? opts->max_comp_seq : 2048;
     out_w->max_seq = opts->max_seq > 0 ? opts->max_seq : 8192;
+    if (out_w->tp_shard_comp_kv &&
+        (tp < 2 || (out_w->max_comp_seq % ((int64_t)tp * 8)) != 0 || (out_w->max_comp_seq / tp) < 512)) {
+        ds_free_stage(stg);
+        free(stg);
+        ds_loader_err(err_buf, err_cap, "invalid tp_shard_comp_kv for tp=%d max_comp_seq=%lld",
+                      tp, (long long)out_w->max_comp_seq);
+        return PT_ARGUMENT;
+    }
     out_w->num_local_devs = stg->n_local;
     for (int k = 0; k < 4; k++) {
         const PtMemoryLayout *kl = ds_opt_layout(opts->param_layouts, opts->num_param_layouts, PT_DS41_ARG_WIN_KV + k);

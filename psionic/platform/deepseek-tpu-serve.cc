@@ -413,10 +413,10 @@ static bool write_all_fd(int fd, const void *buf, size_t len) {
 static bool read_http_request(int fd, HttpReq &req) {
     std::string raw;
     raw.reserve(4096);
-    char chunk[2048];
+    char chunk[65536];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos && raw.size() < 65536) {
-        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        ssize_t n = recv(fd, chunk, 4096, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -450,10 +450,13 @@ static bool read_http_request(int fd, HttpReq &req) {
         if (nl == std::string::npos) break;
         pos = nl + 2;
     }
-    if (content_len > (16u << 20)) return false;
+    if (content_len > (64u << 20)) return false;
 
     size_t body_start = hdr_end + 4;
     req.raw_headers = raw.substr(0, body_start);
+    if (raw.capacity() < body_start + content_len) {
+        raw.reserve(body_start + content_len);
+    }
     while (raw.size() < body_start + content_len) {
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n < 0) {
@@ -843,6 +846,7 @@ struct Ds41TpuEngine {
     PtExecutable exec_mla = nullptr;
     PtExecutable exec_decode = nullptr;
     PtExecutable exec_slotted_decode = nullptr;
+    PtExecutable exec_prefill_128 = nullptr;
     PtExecutable exec_prefill = nullptr;
     PtExecutable exec_prefill_8 = nullptr;
     PtExecutable exec_prefill_2 = nullptr;
@@ -1044,6 +1048,7 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     if (eng.exec_prefill_2)      { (void)pt_executable_destroy(eng.exec_prefill_2);      eng.exec_prefill_2 = nullptr; }
     if (eng.exec_prefill_8)      { (void)pt_executable_destroy(eng.exec_prefill_8);      eng.exec_prefill_8 = nullptr; }
     if (eng.exec_prefill)        { (void)pt_executable_destroy(eng.exec_prefill);        eng.exec_prefill = nullptr; }
+    if (eng.exec_prefill_128)    { (void)pt_executable_destroy(eng.exec_prefill_128);    eng.exec_prefill_128 = nullptr; }
     if (eng.exec_slotted_decode) { (void)pt_executable_destroy(eng.exec_slotted_decode); eng.exec_slotted_decode = nullptr; }
     if (eng.exec_decode)         { (void)pt_executable_destroy(eng.exec_decode);         eng.exec_decode = nullptr; }
     if (eng.exec_mla)      { (void)pt_executable_destroy(eng.exec_mla);      eng.exec_mla = nullptr; }
@@ -1177,6 +1182,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     eng.gcfg.engram_ici_sum = (eng.cfg.engram_ici_sum && eng.cfg.num_nodes > 1);
     eng.gcfg.fast_fp4_f4 = !eng.cfg.legacy_fp4_unpack;
     eng.gcfg.fast_argmax_only = eng.cfg.dump_top128_path.empty();
+    eng.gcfg.tp_shard_comp_kv = (eng.gcfg.tp_ways > 1 &&
+                                 eng.gcfg.max_comp_seq >= 16384 &&
+                                 (eng.gcfg.max_comp_seq % (eng.gcfg.tp_ways * 8)) == 0);
 
     if (!tpu_ds41_config_valid(eng.gcfg)) {
         fprintf(stderr, "[psionic-deepseek-tpu] invalid real-weight config (tp=%d, dpa=%d, ep=%d, batch=%d, layers=%d, comp=%d, seq=%d)\n",
@@ -1190,7 +1198,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                        eng.gcfg.n_layers >= 40;
     const int64_t k_dspark_bytes = 7932874632LL; /* TPU_DS_DSPARK_BYTES (#authority deepseek-admit.coax) */
 
-    if (dep_mode) {
+    if (dep_mode && eng.gcfg.dpa_ways > 1) {
         auto run_dep_admit = [&](bool with_dspark) -> coax_t_TpuDsDepPlan {
             coax_t_TpuDsAdmitRequest areq;
             coax_default_t_TpuDsAdmitRequest(&areq);
@@ -1214,7 +1222,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             areq.xla_scratch_bytes = 2147483648LL;
             return tpu_ds_admit_dep(
                 areq, eng.gcfg.batch, eng.gcfg.sliding_window,
-                eng.gcfg.max_comp_seq, eng.gcfg.index_head_dim);
+                tpu_ds41_comp_kv_cap(eng.gcfg), eng.gcfg.index_head_dim);
         };
         coax_t_TpuDsDepPlan dplan = run_dep_admit(want_dspark);
         if (!eng.cfg.skip_admit && want_dspark && !eng.cfg.dspark_explicit &&
@@ -1237,15 +1245,16 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             return PT_MEMORY;
         }
     } else {
+        const int64_t admit_comp_seq = std::max<int64_t>(1, tpu_ds41_local_batch(eng.gcfg)) * eng.gcfg.max_comp_seq;
         eng.hbm_budget = tpu_ds41_admit_hbm(
             eng.chip_kind, total_reps, eng.gcfg.tp_ways, eng.gcfg.ep_ways,
-            eng.gcfg.max_comp_seq, eng.info.hbm_allocatable_bytes, want_dspark
+            admit_comp_seq, eng.info.hbm_allocatable_bytes, want_dspark
         );
         if (!eng.cfg.skip_admit && want_dspark && !eng.cfg.dspark_explicit &&
             eng.gcfg.n_layers == 40 && eng.hbm_budget.per_device_total_bytes <= 0) {
             coax_t_TpuBudget fb = tpu_ds41_admit_hbm(
                 eng.chip_kind, total_reps, eng.gcfg.tp_ways, eng.gcfg.ep_ways,
-                eng.gcfg.max_comp_seq, eng.info.hbm_allocatable_bytes, false
+                admit_comp_seq, eng.info.hbm_allocatable_bytes, false
             );
             if (fb.per_device_total_bytes > 0) {
                 fprintf(stderr, "[psionic-deepseek-tpu] HBM tight on %s: auto-disabling DSpark (pass --dspark to require)\n",
@@ -1308,15 +1317,18 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         ? tpu_ds41_emit_dep_decode_step_module(out_v, eng.gcfg, coax_cstr("auto"))
         : tpu_ds41_emit_decode_step_module(out_v, eng.gcfg, coax_cstr("auto"));
     if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-    char dtag[112];
+    const long long c_cap_tag = (long long)tpu_ds41_comp_kv_cap(eng.gcfg);
+    const int skv_tag = eng.gcfg.tp_shard_comp_kv ? 1 : 0;
+    char dtag[160];
     if (dep_mode) {
-        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
-                 (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways,
+        snprintf(dtag, sizeof(dtag), "ds41_real_dep_b%lld_dpa%lld_c%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                 (long long)eng.gcfg.batch, (long long)eng.gcfg.dpa_ways, c_cap_tag, skv_tag,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
     } else {
-        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d_f4%d_am%d_fm%d_v8",
+        snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_c%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                 c_cap_tag, skv_tag,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1405,9 +1417,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char ptag[112];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v15",
-                 eng.cfg.prefill_chunk, (long long)kv_b_main,
+        char ptag[160];
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                 eng.cfg.prefill_chunk, (long long)kv_b_main, c_cap_tag, skv_tag,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1428,11 +1440,13 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             fflush(stderr);
         }
 
-        const int sub_chunks[2] = { 8, 2 };
-        PtExecutable *sub_execs[2] = { &eng.exec_prefill_8, &eng.exec_prefill_2 };
-        for (int sci = 0; sci < 2; sci++) {
+        const int sub_chunks[3] = { 128, 8, 2 };
+        PtExecutable *sub_execs[3] = { &eng.exec_prefill_128, &eng.exec_prefill_8, &eng.exec_prefill_2 };
+        for (int sci = 0; sci < 3; sci++) {
             int sc_len = sub_chunks[sci];
-            if (sc_len >= eng.cfg.prefill_chunk || sc_len > eng.gcfg.sliding_window) continue;
+            if (sc_len == eng.cfg.prefill_chunk || sc_len > eng.gcfg.sliding_window || sc_len > eng.gcfg.max_comp_seq) continue;
+            if (sc_len < 128 && sc_len >= eng.cfg.prefill_chunk) continue;
+            if (sc_len == 128 && eng.gcfg.max_seq < 16384) continue;
             er = dep_mode
                 ? tpu_ds41_emit_slotted_prefill_pinned(
                       out_v, eng.gcfg, sc_len, kv_b_main,
@@ -1445,9 +1459,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-            char sctag[112];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v15",
-                     sc_len, (long long)kv_b_main,
+            char sctag[160];
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                     sc_len, (long long)kv_b_main, c_cap_tag, skv_tag,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                      eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                      eng.gcfg.fp8_moe ? 1 : 0);
@@ -1475,9 +1489,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char sltag[112];
-        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v8",
-                 (long long)kv_b_main, eng.gcfg.bf16_dense ? 1 : 0,
+        char sltag[160];
+        snprintf(sltag, sizeof(sltag), "ds41_real_slotted_dec_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                 (long long)kv_b_main, c_cap_tag, skv_tag, eng.gcfg.bf16_dense ? 1 : 0,
                  eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1513,9 +1527,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v12_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v19",
-                 (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+        char vtag[160];
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v12_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_am%d_fm%d_v20",
+                 (long long)kv_b, c_cap_tag, skv_tag, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -1539,9 +1553,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         /* 3-layer DSpark block-5 drafter (b=1) */
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dstag[112];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v19",
-                 dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
+        char dstag[128];
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_skv%d_bf%d_f4%d_fm%d_v20",
+                 skv_tag, dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1574,9 +1588,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v19",
-                 (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+        char dfutag[160];
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_fm%d_v20",
+                 (long long)kv_b, c_cap_tag, skv_tag, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag, (int)total_reps,
@@ -1607,9 +1621,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W3_S),
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char dfutag12[120];
-        snprintf(dfutag12, sizeof(dfutag12), "ds41_real_verify_fu_v12_kvb%lld_bf%d_ici%d_f4%d_fm%d_v19",
-                 (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
+        char dfutag12[160];
+        snprintf(dfutag12, sizeof(dfutag12), "ds41_real_verify_fu_v12_kvb%lld_cc%lld_skv%d_bf%d_ici%d_f4%d_fm%d_v20",
+                 (long long)kv_b, c_cap_tag, skv_tag, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dfutag12, (int)total_reps,
@@ -1634,9 +1648,9 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         const int64_t seed_cap = std::min<int64_t>(128, dcfg.sliding_window);
         er = tpu_ds41_emit_dspark_kv_seed_module(out_v, dcfg, seed_cap);
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
-        char sstag[80];
-        snprintf(sstag, sizeof(sstag), "ds41_real_dspark_seed%lld_bf%d_v8",
-                 (long long)seed_cap, dcfg.bf16_dense ? 1 : 0);
+        char sstag[112];
+        snprintf(sstag, sizeof(sstag), "ds41_real_dspark_seed%lld_skv%d_bf%d_v20",
+                 (long long)seed_cap, skv_tag, dcfg.bf16_dense ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     sstag, (int)total_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
@@ -1805,6 +1819,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     lopts.sliding_window = eng.gcfg.sliding_window;
     lopts.max_comp_seq = eng.gcfg.max_comp_seq;
     lopts.max_seq = eng.gcfg.max_seq;
+    lopts.tp_shard_comp_kv = eng.gcfg.tp_shard_comp_kv;
     lopts.replica_map = eng.replica_map;
     lopts.num_replica_map = eng.n_local;
     lopts.param_layouts = n_lay > 0 ? decode_layouts : nullptr;
@@ -2176,6 +2191,9 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
     eng.gcfg.donate_kv = eng.cfg.donate_kv;
     eng.gcfg.bf16_dense = false;
     eng.gcfg.engram_ici_sum = false;
+    eng.gcfg.tp_shard_comp_kv = (eng.gcfg.tp_ways > 1 &&
+                                 eng.gcfg.max_comp_seq >= 16384 &&
+                                 (eng.gcfg.max_comp_seq % (eng.gcfg.tp_ways * 8)) == 0);
 
     if (!tpu_ds41_config_valid(eng.gcfg)) {
         fprintf(stderr, "[psionic-deepseek-tpu] invalid DeepSeek-V4.1 config (tp=%d, ep=%d, layers=%d)\n",
@@ -2195,18 +2213,23 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
         return PT_MEMORY;
     }
 
-    /* Precompute both base (rope_theta = 10000) and YaRN (compress_rope_theta = 160000) RoPE tables. */
-    std::vector<float> rope_win((size_t)(eng.gcfg.max_seq * eng.gcfg.rope_dim));
-    std::vector<float> rope_yarn((size_t)(eng.gcfg.max_seq * eng.gcfg.rope_dim));
+    /* Precompute both base (rope_theta = 10000) and YaRN (compress_rope_theta = 160000) RoPE tables or [1, rd] freqs. */
+    const int64_t rrows = tpu_ds41_rope_rows(eng.gcfg);
+    std::vector<float> rope_win((size_t)(rrows * eng.gcfg.rope_dim));
+    std::vector<float> rope_yarn((size_t)(rrows * eng.gcfg.rope_dim));
     coax_v_f32 rw_v = { rope_win.data(), (int64_t)rope_win.size() };
     coax_v_f32 ry_v = { rope_yarn.data(), (int64_t)rope_yarn.size() };
-    if (!tpu_ds41_precompute_yarn_rope(false, eng.gcfg.rope_dim, eng.gcfg.max_seq, rw_v) ||
-        !tpu_ds41_precompute_yarn_rope(true, eng.gcfg.rope_dim, eng.gcfg.max_seq, ry_v)) {
+    const bool rope_ok = eng.gcfg.tp_shard_comp_kv
+        ? (tpu_ds41_precompute_rope_freqs(false, eng.gcfg.rope_dim, rw_v) &&
+           tpu_ds41_precompute_rope_freqs(true, eng.gcfg.rope_dim, ry_v))
+        : (tpu_ds41_precompute_yarn_rope(false, eng.gcfg.rope_dim, eng.gcfg.max_seq, rw_v) &&
+           tpu_ds41_precompute_yarn_rope(true, eng.gcfg.rope_dim, eng.gcfg.max_seq, ry_v));
+    if (!rope_ok) {
         fprintf(stderr, "[psionic-deepseek-tpu] RoPE precompute failed\n");
         return PT_ARGUMENT;
     }
 
-    std::vector<uint8_t> mlir_buf(1048576);
+    std::vector<uint8_t> mlir_buf(4 * 1024 * 1024);
     coax_v_u8 out_v = { mlir_buf.data(), (int64_t)mlir_buf.size() };
     const char *lay_4d = "{2,3,1,0:T(8,128)(4,1)}";
     const char *lay_3d = "{2,1,0:T(8,128)(4,1)}";
@@ -2344,7 +2367,7 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
         if (!mkf || !mkf[0]) {
             (void)psionic_l3_sync_default_salt_key(eng.l3_store, eng.cache_master_key);
         }
-        eng.l3_state.init((int)eng.gcfg.max_seq, (int)eng.gcfg.max_comp_seq, false);
+        eng.l3_state.init((int)eng.gcfg.max_seq, (int)tpu_ds41_comp_kv_cap(eng.gcfg), false);
     }
     eng.ready.store(true, std::memory_order_release);
     return PT_OK;
@@ -3467,8 +3490,9 @@ static PtStatus generate_real_sequence(
     Ds41TeacherTop128Record last_trec;
     bool want_trec = (out_teacher != nullptr && eng.cfg.node_id == 0);
     const int pchunk = eng.exec_prefill ? eng.cfg.prefill_chunk : 0;
-    std::vector<int32_t> c_toks((size_t)(pchunk > 0 ? pchunk : 1));
-    std::vector<Ds41TeacherTop128Record> c_trecs((size_t)(pchunk > 0 ? pchunk : 1));
+    const int max_pf_c = std::max(1, std::max(eng.exec_prefill_128 ? 128 : 0, pchunk));
+    std::vector<int32_t> c_toks((size_t)max_pf_c);
+    std::vector<Ds41TeacherTop128Record> c_trecs((size_t)max_pf_c);
 
     /* Track full-window tail taps (up to 128 tokens preceding n_prompt - 1, plus n_prompt - 1) to warm 100% of DSpark KV. */
     const int seed_cap = (int)std::min<int64_t>(128, eng.gcfg.sliding_window);
@@ -3477,20 +3501,31 @@ static PtStatus generate_real_sequence(
     int tail_start_pos = std::max(start_pos, n_prompt - tail_cap);
     int tail_filled = 0;
     std::vector<uint16_t> chunk_taps;
-    if (use_dspark && pchunk > 0) chunk_taps.resize((size_t)pchunk * tap_u16, 0);
+    if (use_dspark && max_pf_c > 1) chunk_taps.resize((size_t)max_pf_c * tap_u16, 0);
     std::vector<uint16_t> last_taps(tap_u16, 0);
 
     while (pos < n_prompt) {
         int rem = n_prompt - pos;
-        if (pchunk >= 2 && rem >= pchunk && (pos % 2) == 0) {
-            bool grab_taps = use_dspark && (pos + pchunk > tail_start_pos);
-            st = run_real_backbone_call(eng, eng.exec_prefill, pchunk, &all_toks[(size_t)pos], pos,
+        int cur_pf_c = 0;
+        PtExecutable cur_pf_exec = nullptr;
+        if ((pos % 2) == 0) {
+            if (rem >= 128 && eng.exec_prefill_128) {
+                cur_pf_c = 128;
+                cur_pf_exec = eng.exec_prefill_128;
+            } else if (pchunk >= 2 && rem >= pchunk && eng.exec_prefill) {
+                cur_pf_c = pchunk;
+                cur_pf_exec = eng.exec_prefill;
+            }
+        }
+        if (cur_pf_c >= 2 && cur_pf_exec) {
+            bool grab_taps = use_dspark && (pos + cur_pf_c > tail_start_pos);
+            st = run_real_backbone_call(eng, cur_pf_exec, cur_pf_c, &all_toks[(size_t)pos], pos,
                                         &pf_eng[(size_t)pos * pair_u16], c_toks.data(),
                                         want_trec ? c_trecs.data() : nullptr,
                                         grab_taps ? chunk_taps.data() : nullptr);
             if (st != PT_OK) return st;
             if (grab_taps) {
-                for (int ci = 0; ci < pchunk; ci++) {
+                for (int ci = 0; ci < cur_pf_c; ci++) {
                     int p = pos + ci;
                     if (p >= tail_start_pos && p < n_prompt) {
                         int slot_i = p - tail_start_pos;
@@ -3501,9 +3536,9 @@ static PtStatus generate_real_sequence(
                     }
                 }
             }
-            next_tok = c_toks[(size_t)(pchunk - 1)];
-            if (want_trec) last_trec = c_trecs[(size_t)(pchunk - 1)];
-            pos += pchunk;
+            next_tok = c_toks[(size_t)(cur_pf_c - 1)];
+            if (want_trec) last_trec = c_trecs[(size_t)(cur_pf_c - 1)];
+            pos += cur_pf_c;
         } else {
             bool grab_tap = use_dspark && (pos >= tail_start_pos);
             st = run_real_backbone_call(eng, eng.exec_decode, 1, &all_toks[(size_t)pos], pos,
@@ -4036,7 +4071,7 @@ static PtStatus ds41_exec_slotted_prefill_span(
     const int end_p = start_p + count;
     const int tail_start_p = std::max(start_p, end_p - (win_cap + 1));
 
-    const int max_c = std::max(1, std::max(pchunk, 8));
+    const int max_c = std::max(1, std::max(eng.exec_prefill_128 ? 128 : 0, std::max(pchunk, 8)));
     std::vector<int32_t> tmp_g((size_t)max_c);
     std::vector<uint16_t> tmp_taps((size_t)max_c * tap_u16, 0);
 
@@ -4049,7 +4084,10 @@ static PtStatus ds41_exec_slotted_prefill_span(
         PtExecutable step_exec = eng.exec_slotted_decode;
         int step_c = 1;
         if ((cur_p % 2) == 0) {
-            if (pchunk >= 2 && rem >= pchunk && eng.exec_prefill) {
+            if (rem >= 128 && eng.exec_prefill_128 && eng.gcfg.dpa_ways == 1) {
+                step_exec = eng.exec_prefill_128;
+                step_c = 128;
+            } else if (pchunk >= 2 && rem >= pchunk && eng.exec_prefill) {
                 step_exec = eng.exec_prefill;
                 step_c = pchunk;
             } else if (rem >= 8 && eng.exec_prefill_8 && eng.gcfg.dpa_ways == 1) {
@@ -4753,7 +4791,11 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
     const bool slotted_pf = (eng.real_weights && eng.exec_prefill != nullptr &&
                              eng.exec_slotted_decode != nullptr &&
                              eng.gcfg.dpa_ways == 1);
-    bcfg.prefill_chunk = slotted_pf ? std::max(1, eng.cfg.prefill_chunk * 8) : 1;
+    const int base_pf = std::max(1, eng.cfg.prefill_chunk * 8);
+    bcfg.prefill_chunk = slotted_pf
+        ? ((eng.exec_prefill_128 != nullptr && eng.gcfg.max_seq >= 65536) ? std::max(2048, base_pf) : base_pf)
+        : 1;
+    if (bcfg.prefill_chunk + bcfg.max_slots > 4096) bcfg.prefill_chunk = 4096 - bcfg.max_slots;
     bcfg.max_step_tokens = std::max(bcfg.max_slots, bcfg.prefill_chunk + bcfg.max_slots);
     bcfg.kv_budget_tokens = bcfg.max_slots * (int)eng.gcfg.max_seq;
     bcfg.enable_ngram = true;
@@ -5421,6 +5463,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      "\"backend\":\"psionic-tpu-zero-python\",\"device\":\"%s\","
                      "\"chip\":\"%s\",\"chip_kind\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
                      "\"tp\":%lld,\"dpa_ways\":%lld,\"ep\":%lld,\"local_batch\":%lld,"
+                     "\"max_seq\":%lld,\"max_comp_seq\":%lld,\"comp_kv_per_device\":%lld,\"tp_shard_comp_kv\":%s,"
                      "\"max_slots\":%d,\"active_slots\":%d,\"queue_depth\":%d,\"queued_requests\":%d,"
                      "\"ttft_p95_ms\":%.2f,\"p95_ttft_ms\":%.2f,"
                      "\"spec_source\":\"%s\",\"spec_draft_k\":%d,\"avg_accept\":%.3f,"
@@ -5448,6 +5491,10 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      (long long)eng.gcfg.dpa_ways,
                      (long long)eng.gcfg.ep_ways,
                      (long long)tpu_ds41_local_batch(eng.gcfg),
+                     (long long)eng.gcfg.max_seq,
+                     (long long)eng.gcfg.max_comp_seq,
+                     (long long)tpu_ds41_comp_kv_cap(eng.gcfg),
+                     eng.gcfg.tp_shard_comp_kv ? "true" : "false",
                      max_sl, act_sl, q_depth, q_depth,
                      p95_ttft, p95_ttft,
                      ds41_spec_source_str(sp_src), sp_k, avg_acc,

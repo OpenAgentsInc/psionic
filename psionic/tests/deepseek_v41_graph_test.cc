@@ -1616,6 +1616,75 @@ static int test_streaming_loader_and_single_shard_engram(void) {
     return 0;
 }
 
+static int test_1m_tp_sharded_comp_kv_and_analytic_rope(void) {
+    coax_t_TpuDs41Config cfg;
+    coax_default_t_TpuDs41Config(&cfg);
+    cfg.n_layers = 40;
+    cfg.batch = 3;
+    cfg.dpa_ways = 1;
+    cfg.tp_ways = 8;
+    cfg.ep_ways = 64;
+    cfg.max_seq = 1048576;
+    cfg.max_comp_seq = 1048576;
+    cfg.bf16_dense = true;
+    cfg.fp8_moe = true;
+    cfg.engram_ici_sum = true;
+    cfg.fast_argmax_only = true;
+    cfg.tp_shard_comp_kv = true;
+    CHECK(tpu_ds41_config_valid(cfg));
+    CHECK(tpu_ds41_comp_kv_cap(cfg) == 131072);
+    CHECK(tpu_ds41_cand_mask_cap(cfg) == 16384);
+    CHECK(tpu_ds41_rope_rows(cfg) == 1);
+
+    coax_t_TpuBudget b = tpu_ds41_admit_hbm(COAX_TpuChip_v5e, 64, 8, 64, 3LL * 1048576LL, 16909336576LL, true);
+    CHECK(b.per_device_total_bytes > 0 && b.per_device_total_bytes <= b.per_device_limit_bytes);
+
+    for (int comp = 0; comp < 2; comp++) {
+        std::vector<float> ref_cs(8192u * 64u, 0.0f);
+        std::vector<float> freq_row(64u, 0.0f);
+        coax_v_f32 rv = { ref_cs.data(), (int64_t)ref_cs.size() };
+        coax_v_f32 fv = { freq_row.data(), (int64_t)freq_row.size() };
+        CHECK(tpu_ds41_precompute_yarn_rope(comp != 0, 64, 8192, rv));
+        CHECK(tpu_ds41_precompute_rope_freqs(comp != 0, 64, fv));
+        const int test_pos[4] = { 0, 1, 137, 8191 };
+        for (int pi = 0; pi < 4; pi++) {
+            int p = test_pos[pi];
+            for (int j = 0; j < 32; j++) {
+                float ang = (float)p * freq_row[(size_t)j];
+                CHECK(fabsf(cosf(ang) - ref_cs[(size_t)p * 64u + (size_t)j]) < 2e-5f);
+                CHECK(fabsf(sinf(ang) - ref_cs[(size_t)p * 64u + 32u + (size_t)j]) < 2e-5f);
+            }
+        }
+    }
+
+    std::vector<uint8_t> buf(4 * 1024 * 1024);
+    coax_v_u8 out_v = { buf.data(), (int64_t)buf.size() };
+    coax_string auto_s = { "auto", 4 };
+
+    coax_t_TpuEmitResult r = tpu_ds41_emit_slotted_prefill_pinned(out_v, cfg, 128, 3, auto_s, auto_s, auto_s, auto_s, auto_s, auto_s);
+    CHECK(r.status == COAX_TpuEmitStatus_ok && r.written > 10000);
+    std::string pf_mlir((const char *)buf.data(), (size_t)r.written);
+    CHECK(pf_mlir.find("tensor<4x3x131072x512xbf16>") != std::string::npos);
+    CHECK(pf_mlir.find("tensor<1x64xf32>") != std::string::npos);
+    if (compile_and_check_exec(pf_mlir, 64, 50, true, nullptr) != 0) return 1;
+
+    r = tpu_ds41_emit_slotted_decode_pinned(out_v, cfg, 3, auto_s, auto_s, auto_s, auto_s, auto_s, auto_s);
+    CHECK(r.status == COAX_TpuEmitStatus_ok);
+    if (compile_and_check_exec(std::string((const char *)buf.data(), (size_t)r.written), 64, 50, true, nullptr) != 0) return 1;
+
+    r = tpu_ds41_emit_verify_and_followup_pinned(out_v, cfg, 12, 3, auto_s, auto_s, auto_s, auto_s, auto_s, auto_s,
+                                                 auto_s, auto_s, auto_s, auto_s, auto_s, auto_s);
+    CHECK(r.status == COAX_TpuEmitStatus_ok);
+    if (compile_and_check_exec(std::string((const char *)buf.data(), (size_t)r.written), 64, 99, true, nullptr) != 0) return 1;
+
+    coax_t_TpuDs41Config dcfg = cfg;
+    dcfg.batch = 1;
+    r = tpu_ds41_emit_dspark_kv_seed_module(out_v, dcfg, 128);
+    CHECK(r.status == COAX_TpuEmitStatus_ok);
+    if (compile_and_check_exec(std::string((const char *)buf.data(), (size_t)r.written), 64, 10, true, nullptr) != 0) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     std::string mock_path;
     if (argc >= 2 && argv[1][0] != '\0') {
@@ -1642,6 +1711,7 @@ int main(int argc, char **argv) {
     if (test_donated_kv_and_ici_execution_on_pjrt() != 0) { (void)pt_close(); return 1; }
     if (test_pylon_beacon_and_spend_guard() != 0) { (void)pt_close(); return 1; }
     if (test_streaming_loader_and_single_shard_engram() != 0) { (void)pt_close(); return 1; }
+    if (test_1m_tp_sharded_comp_kv_and_analytic_rope() != 0) { (void)pt_close(); return 1; }
 
     /* Verify zero leaked PJRT device buffers across all 8 devices before closing. */
     for (int d = 0; d < info.num_addressable_devices; d++) {
