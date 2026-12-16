@@ -1,0 +1,366 @@
+// Chapter 197B: #authority Multi-Enclave Confidential GPU Pipeline (PP=4)
+// Admission, Hardware ConfigFS-TSM Quote Binding, Cut Planning & Wire Gate
+// for lossless DeepSeek-V4.1-Flash-1214 (--zdr Plane 1 TEE, issue #14714).
+#authority;
+
+DP_TOTAL_LAYERS :: 40;
+DP_MAX_STAGES :: 8;
+DP_MAX_QUOTE_AGE_SEC :: 300;
+DP_MIN_QUOTE_BYTES :: 64;
+DP_WIRE_MAGIC :: 0x50503454; // "PP4T"
+DP_WIRE_VERSION :: 1;
+DP_BLACKWELL_MIN_VRAM_GB :: 90;
+DP_HOPPER_MIN_VRAM_GB :: 76;
+
+DpAttestKind :: enum u8 {
+    none;
+    sev_snp;
+    tdx_dcap_v4;
+}
+
+DpStatus :: enum u8 {
+    ok;
+    stage_count;
+    total_layers;
+    max_age;
+    stage_index;
+    layer_bounds;
+    layer_gap;
+    cc_off;
+    zdr_off;
+    unattested;
+    quote_size;
+    stale_quote;
+    binding_mismatch;
+    tls_unpinned;
+    merkle_mismatch;
+    nonce_mismatch;
+    vram_insufficient;
+    wire_magic;
+    wire_version;
+    wire_stage;
+    wire_cut;
+    wire_step;
+    wire_batch;
+    wire_bytes;
+}
+
+DpStageQuote :: struct {
+    stage_index:int;
+    layer_start:int;
+    layer_end:int;
+    cc_mode_on:bool;
+    zdr_enabled:bool;
+    attest_kind:DpAttestKind;
+    quote_bytes:int;
+    quote_age_sec:int;
+    report_binding_ok:bool;
+    tls_pubkey_bound:bool;
+    merkle_match:bool;
+    session_nonce_match:bool;
+}
+
+DpAdmitResult :: struct {
+    status:DpStatus;
+    bad_stage:int = -1;
+    admitted_stages:int;
+    covered_layers:int;
+}
+
+dp_attest_kind_valid :: (k:DpAttestKind)->bool #export_c #effects(all) {
+    return k==DpAttestKind.sev_snp || k==DpAttestKind.tdx_dcap_v4;
+}
+
+// Fail-closed admission for a multi-enclave Confidential GPU pipeline ring.
+// Every stage 0..<n must present a fresh hardware SEV-SNP / TDX quote bound to
+// its stage index, layer range, RA-TLS certificate pubkey, cluster session nonce,
+// and pinned model Merkle root, with NVIDIA CC ON, --zdr enabled, and contiguous
+// non-overlapping layer coverage of [0 .. total_layers).
+dp_pipeline_admit :: (
+    stages:[]DpStageQuote,
+    total_layers:int,
+    max_quote_age_sec:int
+)->DpAdmitResult #export_c #effects(all) {
+    res:DpAdmitResult;
+    n:=stages.count;
+    if n<1 || n>DP_MAX_STAGES {
+        res.status=DpStatus.stage_count;
+        return res;
+    }
+    if total_layers!=DP_TOTAL_LAYERS {
+        res.status=DpStatus.total_layers;
+        return res;
+    }
+    if max_quote_age_sec<1 || max_quote_age_sec>DP_MAX_QUOTE_AGE_SEC {
+        res.status=DpStatus.max_age;
+        return res;
+    }
+    expected_start:=0;
+    for i:0..<n {
+        s:=stages[i];
+        if s.stage_index!=i {
+            res.status=DpStatus.stage_index;res.bad_stage=i;return res;
+        }
+        if s.layer_start<0 || s.layer_end<=s.layer_start || s.layer_end>total_layers {
+            res.status=DpStatus.layer_bounds;res.bad_stage=i;return res;
+        }
+        if s.layer_start!=expected_start {
+            res.status=DpStatus.layer_gap;res.bad_stage=i;return res;
+        }
+        if !s.cc_mode_on {
+            res.status=DpStatus.cc_off;res.bad_stage=i;return res;
+        }
+        if !s.zdr_enabled {
+            res.status=DpStatus.zdr_off;res.bad_stage=i;return res;
+        }
+        if !dp_attest_kind_valid(s.attest_kind) {
+            res.status=DpStatus.unattested;res.bad_stage=i;return res;
+        }
+        if s.quote_bytes<DP_MIN_QUOTE_BYTES {
+            res.status=DpStatus.quote_size;res.bad_stage=i;return res;
+        }
+        if s.quote_age_sec<0 || s.quote_age_sec>max_quote_age_sec {
+            res.status=DpStatus.stale_quote;res.bad_stage=i;return res;
+        }
+        if !s.report_binding_ok {
+            res.status=DpStatus.binding_mismatch;res.bad_stage=i;return res;
+        }
+        if !s.tls_pubkey_bound {
+            res.status=DpStatus.tls_unpinned;res.bad_stage=i;return res;
+        }
+        if !s.merkle_match {
+            res.status=DpStatus.merkle_mismatch;res.bad_stage=i;return res;
+        }
+        if !s.session_nonce_match {
+            res.status=DpStatus.nonce_mismatch;res.bad_stage=i;return res;
+        }
+        expected_start=s.layer_end;
+    }
+    if expected_start!=total_layers {
+        res.status=DpStatus.layer_gap;
+        res.bad_stage=n-1;
+        return res;
+    }
+    res.admitted_stages=n;
+    res.covered_layers=total_layers;
+    return res;
+}
+
+// Selects the exact PP=4 40-layer cut table for 96 GB Blackwell G4 ([0,10,20,30,40])
+// or 80 GB Hopper H100 ([0,10,20,31,40], giving 10/10/11/9 layers so Stage 0+1 have KV
+// headroom and Stage 3 fits 9 layers + 7.93 GB DSpark + 1.32 GB LM head comfortably).
+dp_pipeline_pp4_cuts :: (gpu_vram_gb:int, out_cuts:[]s32)->DpStatus #export_c #effects(all) {
+    if out_cuts.count<5 {
+        return DpStatus.wire_bytes;
+    }
+    if gpu_vram_gb>=DP_BLACKWELL_MIN_VRAM_GB {
+        out_cuts[0]=0;out_cuts[1]=10;out_cuts[2]=20;out_cuts[3]=30;out_cuts[4]=40;
+        return DpStatus.ok;
+    }
+    if gpu_vram_gb>=DP_HOPPER_MIN_VRAM_GB {
+        out_cuts[0]=0;out_cuts[1]=10;out_cuts[2]=20;out_cuts[3]=31;out_cuts[4]=40;
+        return DpStatus.ok;
+    }
+    return DpStatus.vram_insufficient;
+}
+
+// Validates a persistent binary PP=4 inter-stage frame header fail-closed before
+// reading or unpacking any hidden-state / borrowed-KV payload bytes.
+dp_wire_check_header :: (
+    magic:u32,
+    version:u32,
+    sender_stage:int,
+    expected_sender_stage:int,
+    cut_layer:int,
+    expected_cut_layer:int,
+    step_pos:int,
+    max_seq:int,
+    batch_tokens:int,
+    max_batch:int,
+    payload_bytes:int,
+    expected_payload_bytes:int
+)->DpStatus #export_c #effects(all) {
+    if magic!=DP_WIRE_MAGIC {return DpStatus.wire_magic;}
+    if version!=DP_WIRE_VERSION {return DpStatus.wire_version;}
+    if sender_stage<0 || sender_stage>=DP_MAX_STAGES || sender_stage!=expected_sender_stage {
+        return DpStatus.wire_stage;
+    }
+    if cut_layer<1 || cut_layer>=DP_TOTAL_LAYERS || cut_layer!=expected_cut_layer {
+        return DpStatus.wire_cut;
+    }
+    if max_seq<1 || step_pos<0 || step_pos>=max_seq {
+        return DpStatus.wire_step;
+    }
+    if max_batch<1 || batch_tokens<1 || batch_tokens>max_batch || step_pos+batch_tokens>max_seq {
+        return DpStatus.wire_batch;
+    }
+    if expected_payload_bytes<1 || payload_bytes!=expected_payload_bytes {
+        return DpStatus.wire_bytes;
+    }
+    return DpStatus.ok;
+}
+
+dp_test_valid_stage :: (idx:int, l0:int, l1:int, kind:DpAttestKind)->DpStageQuote #effects(all) {
+    return DpStageQuote.{
+        stage_index=idx,
+        layer_start=l0,
+        layer_end=l1,
+        cc_mode_on=true,
+        zdr_enabled=true,
+        attest_kind=kind,
+        quote_bytes=DP_MIN_QUOTE_BYTES,
+        quote_age_sec=0,
+        report_binding_ok=true,
+        tls_pubkey_bound=true,
+        merkle_match=true,
+        session_nonce_match=true
+    };
+}
+
+#test "PP=4 Blackwell & Hopper rings admit cleanly and reject every single-field fault fail-closed" {
+    s0_chk:=dp_test_valid_stage(0,0,10,DpAttestKind.sev_snp);
+    #assert s0_chk.quote_bytes==DP_MIN_QUOTE_BYTES && s0_chk.quote_age_sec==0;
+    g4:=[4]DpStageQuote.[
+        dp_test_valid_stage(0,0,10,DpAttestKind.sev_snp),
+        dp_test_valid_stage(1,10,20,DpAttestKind.sev_snp),
+        dp_test_valid_stage(2,20,30,DpAttestKind.sev_snp),
+        dp_test_valid_stage(3,30,40,DpAttestKind.sev_snp)
+    ];
+    ok_g4:=dp_pipeline_admit(g4[..],40,300);
+    #assert ok_g4.status==DpStatus.ok && ok_g4.bad_stage==-1 && ok_g4.admitted_stages==4 && ok_g4.covered_layers==40;
+
+    h100:=[4]DpStageQuote.[
+        dp_test_valid_stage(0,0,11,DpAttestKind.tdx_dcap_v4),
+        dp_test_valid_stage(1,11,21,DpAttestKind.tdx_dcap_v4),
+        dp_test_valid_stage(2,21,31,DpAttestKind.tdx_dcap_v4),
+        dp_test_valid_stage(3,31,40,DpAttestKind.tdx_dcap_v4)
+    ];
+    ok_min:=dp_pipeline_admit(h100[..],40,1);
+    #assert ok_min.status==DpStatus.ok && ok_min.admitted_stages==4;
+    h100_stale:=h100;h100_stale[0].quote_age_sec=2;
+    ok_h100:=dp_pipeline_admit(h100_stale[..],40,1);
+    #assert ok_h100.status==DpStatus.stale_quote && ok_h100.bad_stage==0;
+
+    // Single-stage (PP=1) and 8-stage max boundary
+    one:=[1]DpStageQuote.[dp_test_valid_stage(0,0,40,DpAttestKind.sev_snp)];
+    #assert dp_pipeline_admit(one[..],40,300).status==DpStatus.ok && dp_pipeline_admit(one[..],40,300).admitted_stages==1;
+    eight:[8]DpStageQuote;
+    for i:0..<8 {eight[i]=dp_test_valid_stage(i,i*5,(i+1)*5,DpAttestKind.sev_snp);}
+    #assert dp_pipeline_admit(eight[..],40,300).status==DpStatus.ok && dp_pipeline_admit(eight[..],40,300).admitted_stages==8;
+    nine:[9]DpStageQuote;
+    for i:0..<9 {nine[i]=dp_test_valid_stage(i,0,40,DpAttestKind.sev_snp);}
+    #assert dp_pipeline_admit(g4[0..<0],40,300).status==DpStatus.stage_count;
+    #assert dp_pipeline_admit(nine[..],40,300).status==DpStatus.stage_count;
+
+    // Global parameter bounds
+    #assert dp_pipeline_admit(g4[..],39,300).status==DpStatus.total_layers;
+    #assert dp_pipeline_admit(g4[..],41,300).status==DpStatus.total_layers;
+    #assert dp_pipeline_admit(g4[..],40,0).status==DpStatus.max_age;
+    #assert dp_pipeline_admit(g4[..],40,301).status==DpStatus.max_age;
+
+    // Per-stage security and contiguity gates on stage 2
+    bad:=g4;bad[2].stage_index=3;
+    r:=dp_pipeline_admit(bad[..],40,300);
+    #assert r.status==DpStatus.stage_index && r.bad_stage==2 && r.admitted_stages==0 && r.covered_layers==0;
+
+    bad=g4;bad[0].layer_start=-1;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_bounds && dp_pipeline_admit(bad[..],40,300).bad_stage==0;
+    bad=g4;bad[1].layer_end=10;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_bounds && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+    bad=g4;bad[3].layer_end=41;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_bounds && dp_pipeline_admit(bad[..],40,300).bad_stage==3;
+
+    bad=g4;bad[0].layer_start=1;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_gap && dp_pipeline_admit(bad[..],40,300).bad_stage==0;
+    bad=g4;bad[2].layer_start=21;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_gap && dp_pipeline_admit(bad[..],40,300).bad_stage==2;
+    bad=g4;bad[2].layer_start=19;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_gap && dp_pipeline_admit(bad[..],40,300).bad_stage==2;
+    bad=g4;bad[3].layer_end=39;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.layer_gap && dp_pipeline_admit(bad[..],40,300).bad_stage==3;
+
+    bad=g4;bad[1].cc_mode_on=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.cc_off && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+    bad=g4;bad[2].zdr_enabled=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.zdr_off && dp_pipeline_admit(bad[..],40,300).bad_stage==2;
+    bad=g4;bad[3].attest_kind=DpAttestKind.none;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.unattested && dp_pipeline_admit(bad[..],40,300).bad_stage==3;
+    #assert !dp_attest_kind_valid(DpAttestKind.none) && dp_attest_kind_valid(DpAttestKind.sev_snp) && dp_attest_kind_valid(DpAttestKind.tdx_dcap_v4);
+
+    bad=g4;bad[1].quote_bytes=DP_MIN_QUOTE_BYTES-1;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.quote_size && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+    bad=g4;bad[1].quote_age_sec=-1;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.stale_quote && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+    bad=g4;bad[1].quote_age_sec=300;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.ok;
+    bad[1].quote_age_sec=301;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.stale_quote && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+
+    bad=g4;bad[0].report_binding_ok=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.binding_mismatch && dp_pipeline_admit(bad[..],40,300).bad_stage==0;
+    bad=g4;bad[1].tls_pubkey_bound=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.tls_unpinned && dp_pipeline_admit(bad[..],40,300).bad_stage==1;
+    bad=g4;bad[2].merkle_match=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.merkle_mismatch && dp_pipeline_admit(bad[..],40,300).bad_stage==2;
+    bad=g4;bad[3].session_nonce_match=false;
+    #assert dp_pipeline_admit(bad[..],40,300).status==DpStatus.nonce_mismatch && dp_pipeline_admit(bad[..],40,300).bad_stage==3;
+}
+
+#test "PP=4 cut planner and binary wire header gate enforce exact boundaries" {
+    cuts:=[5]s32.[-9,-9,-9,-9,-9];
+    #assert dp_pipeline_pp4_cuts(96,cuts[0..<4])==DpStatus.wire_bytes;
+    #assert dp_pipeline_pp4_cuts(89,cuts[..])==DpStatus.ok;
+    #assert cuts[0]==0 && cuts[1]==10 && cuts[2]==20 && cuts[3]==31 && cuts[4]==40;
+    cuts=[5]s32.[-9,-9,-9,-9,-9];
+    #assert dp_pipeline_pp4_cuts(76,cuts[..])==DpStatus.ok && cuts[0]==0 && cuts[1]==10 && cuts[2]==20 && cuts[3]==31 && cuts[4]==40;
+    #assert dp_pipeline_pp4_cuts(75,cuts[..])==DpStatus.vram_insufficient;
+    cuts=[5]s32.[-9,-9,-9,-9,-9];
+    #assert dp_pipeline_pp4_cuts(90,cuts[..])==DpStatus.ok;
+    #assert cuts[0]==0 && cuts[1]==10 && cuts[2]==20 && cuts[3]==30 && cuts[4]==40;
+
+    // Wire header exact boundaries
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,1,1,0,131072,1,8,4096,4096)==DpStatus.ok;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,7,7,39,39,131064,131072,8,8,1,1)==DpStatus.ok;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,1,1,1,1,1)==DpStatus.ok;
+
+    #assert dp_wire_check_header(DP_WIRE_MAGIC+1,DP_WIRE_VERSION,0,0,10,10,0,4096,1,8,64,64)==DpStatus.wire_magic;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,0,0,0,10,10,0,4096,1,8,64,64)==DpStatus.wire_version;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,-1,-1,10,10,0,4096,1,8,64,64)==DpStatus.wire_stage;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,8,8,10,10,0,4096,1,8,64,64)==DpStatus.wire_stage;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,1,2,10,10,0,4096,1,8,64,64)==DpStatus.wire_stage;
+
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,0,0,0,4096,1,8,64,64)==DpStatus.wire_cut;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,40,40,0,4096,1,8,64,64)==DpStatus.wire_cut;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,20,0,4096,1,8,64,64)==DpStatus.wire_cut;
+
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,0,1,8,64,64)==DpStatus.wire_step;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,-1,4096,1,8,64,64)==DpStatus.wire_step;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,4096,4096,1,8,64,64)==DpStatus.wire_step;
+
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,4096,1,0,64,64)==DpStatus.wire_batch;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,4096,0,8,64,64)==DpStatus.wire_batch;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,4096,9,8,64,64)==DpStatus.wire_batch;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,4090,4096,7,8,64,64)==DpStatus.wire_batch;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,4090,4096,6,8,64,64)==DpStatus.ok;
+
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,4096,1,8,0,0)==DpStatus.wire_bytes;
+    #assert dp_wire_check_header(DP_WIRE_MAGIC,DP_WIRE_VERSION,0,0,10,10,0,4096,1,8,63,64)==DpStatus.wire_bytes;
+}
+
+#forall "Any stage missing CC, ZDR, attestation, binding, TLS pin, Merkle match, or nonce match is never admitted" fault:0..<7, stg:0..<4 {
+    ring:=[4]DpStageQuote.[
+        dp_test_valid_stage(0,0,10,DpAttestKind.sev_snp),
+        dp_test_valid_stage(1,10,20,DpAttestKind.sev_snp),
+        dp_test_valid_stage(2,20,30,DpAttestKind.sev_snp),
+        dp_test_valid_stage(3,30,40,DpAttestKind.sev_snp)
+    ];
+    if fault==0 {ring[stg].cc_mode_on=false;}
+    else if fault==1 {ring[stg].zdr_enabled=false;}
+    else if fault==2 {ring[stg].attest_kind=DpAttestKind.none;}
+    else if fault==3 {ring[stg].report_binding_ok=false;}
+    else if fault==4 {ring[stg].tls_pubkey_bound=false;}
+    else if fault==5 {ring[stg].merkle_match=false;}
+    else {ring[stg].session_nonce_match=false;}
+    r:=dp_pipeline_admit(ring[..],40,300);
+    #assert r.status!=DpStatus.ok && r.bad_stage==stg && r.admitted_stages==0 && r.covered_layers==0;
+}
