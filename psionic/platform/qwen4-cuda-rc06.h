@@ -1067,6 +1067,79 @@ static inline uint8_t q4_rc06_f32_to_e4m3fn(float x) {
 }
 
 typedef struct {
+    const uint16_t *src0;
+    int32_t         rows0;
+    const uint16_t *src1;
+    int32_t         rows1;
+    int32_t         cols;
+    size_t          w_off;
+    size_t          s_off;
+    Q4GpuTensor    *out_t;
+} Q4Rc06Fp8Job;
+
+typedef struct {
+    const Q4Rc06Fp8Job *jobs;
+    int                 n_jobs;
+    volatile int       *next_idx;
+    uint8_t            *w_out;
+    float              *s_out;
+} Q4Rc06Fp8Pool;
+
+static void *q4_rc06_fp8_swz64_worker(void *arg) {
+    Q4Rc06Fp8Pool *p = (Q4Rc06Fp8Pool *)arg;
+    for (;;) {
+        int j = __sync_fetch_and_add(p->next_idx, 1);
+        if (j >= p->n_jobs) break;
+        const Q4Rc06Fp8Job *jb = &p->jobs[j];
+        int rows = jb->rows0 + jb->rows1;
+        int rows_pad = (rows + 63) & ~63;
+        int cols = jb->cols;
+        int n_rt = rows_pad >> 6;
+        int ctiles = cols >> 6;
+        int n_kb = cols >> 7;
+        uint8_t *w_dst = p->w_out + jb->w_off;
+        float   *s_dst = p->s_out + jb->s_off;
+        float vals[8192];
+        for (int rt = 0; rt < n_rt; rt++) {
+            for (int rl = 0; rl < 64; rl++) {
+                int r = rt * 64 + rl;
+                float *so = s_dst + (size_t)r * (size_t)n_kb;
+                if (r >= rows) {
+                    for (int kb = 0; kb < n_kb; kb++) {
+                        so[kb] = 0.0f;
+                        for (int u = 0; u < 8; u++) {
+                            int u4c = kb * 8 + u, sw_c4 = (u4c & 3) ^ ((rl >> 1) & 3);
+                            uint8_t *wo = w_dst + (((size_t)(rt * ctiles + (u4c >> 2)) << 8) | (size_t)(rl << 2) | (size_t)sw_c4) * 16u;
+                            memset(wo, 0, 16u);
+                        }
+                    }
+                    continue;
+                }
+                const uint16_t *row_u = (r < jb->rows0)
+                    ? (jb->src0 + (size_t)r * (size_t)cols)
+                    : (jb->src1 + (size_t)(r - jb->rows0) * (size_t)cols);
+                for (int c = 0; c < cols; c++) {
+                    uint32_t fb = ((uint32_t)row_u[c]) << 16;
+                    memcpy(&vals[c], &fb, 4);
+                }
+                for (int kb = 0; kb < n_kb; kb++) {
+                    float am = 0.0f;
+                    for (int k = 0; k < 128; k++) { float a = fabsf(vals[kb * 128 + k]); if (a > am) am = a; }
+                    float sc = am * (1.0f / 448.0f), inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    so[kb] = sc;
+                    for (int u = 0; u < 8; u++) {
+                        int u4c = kb * 8 + u, sw_c4 = (u4c & 3) ^ ((rl >> 1) & 3);
+                        uint8_t *wo = w_dst + (((size_t)(rt * ctiles + (u4c >> 2)) << 8) | (size_t)(rl << 2) | (size_t)sw_c4) * 16u;
+                        for (int e = 0; e < 16; e++) wo[e] = q4_rc06_f32_to_e4m3fn(vals[u4c * 16 + e] * inv);
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
     const uint16_t *src; const uint32_t *row_ids; uint8_t *dst_w; void *dst_s; int n_rt; int is_mxfp8; volatile int *next_rt;
 } Q4Rc06LmQuantPool;
 
@@ -1519,6 +1592,9 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
 
     /* 3. Allocate single contiguous GPU weight slab + 2x64 MiB double-buffered pinned DMA ring */
     size_t slab_cap = 384ULL << 20;
+    const int attach_hopper_fp8_aux = (idx->is_hopper_fp8 && s->dev_info.major == 9 && s->dev_info.minor == 0 &&
+                                       s->kernels[Q4K_SM90_FP8_GEMM_128] != 0) ? 1 : 0;
+    if (attach_hopper_fp8_aux) slab_cap += 768ULL << 20;
     for (uint32_t si = 0; si < Q4_RC06_HASH_CAP; si++) {
         const Q4Rc06TensorSlot *sl = &idx->slots[si];
         if (!sl->occupied || sl->ndims < 2) continue;
@@ -1550,12 +1626,30 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
     Q4Rc06Q8sJob *q8s_jobs = (Q4Rc06Q8sJob *)calloc(1024, sizeof(Q4Rc06Q8sJob));
     int n_q8s_jobs = 0;
     int64_t q8s_blk_cur = 0;
+    Q4Rc06Fp8Job *fp8_jobs = attach_hopper_fp8_aux ? (Q4Rc06Fp8Job *)calloc(512, sizeof(Q4Rc06Fp8Job)) : NULL;
+    int n_fp8_jobs = 0;
+    size_t fp8_w_cur = 0, fp8_s_cur = 0;
     #define Q4_RC06_CLEANUP_FAIL(...) do { \
-        free(q8s_jobs); \
+        free(q8s_jobs); free(fp8_jobs); \
         pc_destroy_stream(ring.st[0]); pc_destroy_stream(ring.st[1]); \
         pc_host_free(ring.pinned[0]); pc_host_free(ring.pinned[1]); \
         q4_set_err(err, err_bytes, __VA_ARGS__); \
         return -1; \
+    } while (0)
+    #define Q4_RC06_PUSH_FP8_AUX(s0_ptr, r0_cnt, s1_ptr, r1_cnt, c_cnt, t_ptr) do { \
+        if (attach_hopper_fp8_aux && fp8_jobs && (t_ptr)) { \
+            int _tot_r = (int)(r0_cnt) + (int)(r1_cnt); \
+            int _rpad  = (_tot_r + 63) & ~63; \
+            size_t _wb = (size_t)_rpad * (size_t)(c_cnt); \
+            size_t _sc = (size_t)_rpad * (size_t)((c_cnt) >> 7); \
+            Q4Rc06Fp8Job *_fj = &fp8_jobs[n_fp8_jobs++]; \
+            _fj->src0 = (const uint16_t *)(s0_ptr); _fj->rows0 = (int32_t)(r0_cnt); \
+            _fj->src1 = (const uint16_t *)(s1_ptr); _fj->rows1 = (int32_t)(r1_cnt); \
+            _fj->cols = (int32_t)(c_cnt); _fj->w_off = fp8_w_cur; _fj->s_off = fp8_s_cur; \
+            _fj->out_t = (t_ptr); \
+            fp8_w_cur = (fp8_w_cur + _wb + 255u) & ~(size_t)255u; \
+            fp8_s_cur = (fp8_s_cur + _sc + 63u) & ~(size_t)63u; \
+        } \
     } while (0)
     #define Q4_RC06_PUSH_Q8S(src_ptr, r_cnt, c_cnt, up_t, t_ptr) do { \
         Q4Rc06Q8sJob *_jb = &q8s_jobs[n_q8s_jobs++]; \
@@ -1671,21 +1765,27 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         Q4_RC06_PUSH_Q8S(ta_in->data, 4,    8192, 0, &L->hc_attn_inject);
         L->hc_attn_down_inject = L->hc_attn_down;
         L->hc_attn_down_inject.rows = 260; L->hc_attn_down_inject.q8s_blk_off = ad_base;
+        Q4_RC06_PUSH_FP8_AUX(ta_dn->data, 256, ta_in->data, 4, 8192, &L->hc_attn_down_inject);
         Q4_RC06_PUSH_Q8S(ta_up->data, 8192, 256,  1, &L->hc_attn_up);
+        Q4_RC06_PUSH_FP8_AUX(ta_up->data, 8192, NULL, 0, 256, &L->hc_attn_up);
 
         int64_t md_base = q8s_blk_cur;
         Q4_RC06_PUSH_Q8S(tm_dn->data, 256,  8192, 0, &L->hc_ffn_down);
         Q4_RC06_PUSH_Q8S(tm_in->data, 4,    8192, 0, &L->hc_ffn_inject);
         L->hc_ffn_down_inject = L->hc_ffn_down;
         L->hc_ffn_down_inject.rows = 260; L->hc_ffn_down_inject.q8s_blk_off = md_base;
+        Q4_RC06_PUSH_FP8_AUX(tm_dn->data, 256, tm_in->data, 4, 8192, &L->hc_ffn_down_inject);
         Q4_RC06_PUSH_Q8S(tm_up->data, 8192, 256,  1, &L->hc_ffn_up);
+        Q4_RC06_PUSH_FP8_AUX(tm_up->data, 8192, NULL, 0, 256, &L->hc_ffn_up);
 
         if (L->is_ple) {
             snprintf(nm, sizeof(nm), "%s.ple.key_proj.weight", lp);   const Q4Rc06TensorSlot *pk = q4_rc06_find(idx, nm);
             snprintf(nm, sizeof(nm), "%s.ple.value_proj.weight", lp); const Q4Rc06TensorSlot *pv = q4_rc06_find(idx, nm);
             if (!pk || !pv) Q4_RC06_CLEANUP_FAIL("missing PLE key/value on layer %d", il);
             Q4_RC06_PUSH_Q8S(pk->data, 8192, 2048, 0, &L->ple_key);
+            Q4_RC06_PUSH_FP8_AUX(pk->data, 8192, NULL, 0, 2048, &L->ple_key);
             Q4_RC06_PUSH_Q8S(pv->data, 2048, 2048, 0, &L->ple_value);
+            Q4_RC06_PUSH_FP8_AUX(pv->data, 2048, NULL, 0, 2048, &L->ple_value);
         }
 
         if (L->is_recurrent) {
@@ -1698,6 +1798,7 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
             L->ssm_beta_alpha = L->ssm_beta;
             L->ssm_beta_alpha.rows = 64;
             L->ssm_beta_alpha.q8s_blk_off = ba_base;
+            Q4_RC06_PUSH_FP8_AUX(tb->data, 32, ta->data, 32, 2048, &L->ssm_beta_alpha);
 
             char n0[256], n1[256];
             snprintf(n0, sizeof(n0), "%s.linear_attn.in_proj_qkv.weight", lp);
@@ -1718,7 +1819,9 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
             const Q4Rc06TensorSlot *tiqk = q4_rc06_find(idx, nm);
             if (!tiqk || tiqk->nbytes != 640ULL * 2048ULL * 2ULL) Q4_RC06_CLEANUP_FAIL("missing indexer_qk_proj on layer %d", il);
             Q4_RC06_PUSH_Q8S(tiqk->data,                        512, 2048, 0, &L->indexer_q_proj);
+            Q4_RC06_PUSH_FP8_AUX(tiqk->data,                    512, NULL, 0, 2048, &L->indexer_q_proj);
             Q4_RC06_PUSH_Q8S(tiqk->data + 512ULL * 2048ULL * 2, 128, 2048, 0, &L->indexer_k_proj);
+            Q4_RC06_PUSH_FP8_AUX(tiqk->data + 512ULL * 2048ULL * 2, 128, NULL, 0, 2048, &L->indexer_k_proj);
 
             char nq[256], nk[256], nv[256];
             snprintf(nq, sizeof(nq), "%s.self_attn.q_proj.weight", lp);
@@ -1761,6 +1864,11 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         Q4_RC06_PUSH_Q8S(trt->data,  256, 2048, 0, &L->ffn_gate_inp);
         Q4_RC06_PUSH_Q8S(tshg->data, 1,   2048, 0, &L->ffn_gate_inp_shexp);
         L->has_merged_router = 1; L->has_q8s_router = 1; L->router_q8s_blk_off = rt_base; L->router_rows = 257;
+        if (attach_hopper_fp8_aux) {
+            memset(&L->router_fp8, 0, sizeof(L->router_fp8));
+            L->router_fp8.present = 1; L->router_fp8.aliased = 1; L->router_fp8.rows = 257; L->router_fp8.cols = 2048; L->router_fp8.depth = 1;
+            Q4_RC06_PUSH_FP8_AUX(trt->data, 256, tshg->data, 1, 2048, &L->router_fp8);
+        }
 
         const char *fold_lp = idx->is_hopper_fp8 ? lp : NULL;
         snprintf(nm, sizeof(nm), "%s.mlp.experts.gate_up_proj", lp);
@@ -1804,13 +1912,56 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
     for (int t = 1; t < 16; t++) if (qsp & (1 << t)) pthread_join(qth[t], NULL);
 #endif
     int dma_rc = (q4_rc06_dma_upload(s, &ring, s->d_hc_q8s_qs, 0, h_qs, qs_b) == 0 &&
-                  q4_rc06_dma_upload(s, &ring, s->d_hc_q8s_ds, 0, h_ds, ds_b) == 0 &&
-                  pc_sync_stream(ring.st[0]) == PC_OK &&
-                  pc_sync_stream(ring.st[1]) == PC_OK &&
-                  pc_sync_stream(s->stream) == PC_OK) ? 0 : -1;
+                  q4_rc06_dma_upload(s, &ring, s->d_hc_q8s_ds, 0, h_ds, ds_b) == 0) ? 0 : -1;
     free(h_qs); free(h_ds); free(q8s_jobs);
+    if (dma_rc == 0 && attach_hopper_fp8_aux && fp8_jobs && n_fp8_jobs > 0) {
+        size_t fp8_sb = fp8_s_cur * sizeof(float);
+        uint8_t *h_fw = (uint8_t *)malloc(fp8_w_cur);
+        float   *h_fs = (float   *)malloc(fp8_sb);
+        PcBuffer fw_dev = 0, fs_dev = 0;
+        if (!h_fw || !h_fs ||
+            q4_rc06_slab_alloc(&ring, fp8_w_cur, &fw_dev) != 0 ||
+            q4_rc06_slab_alloc(&ring, fp8_sb, &fs_dev) != 0) {
+            free(h_fw); free(h_fs);
+            dma_rc = -1;
+        } else {
+            volatile int next_fj = 0;
+            Q4Rc06Fp8Pool fpool = { fp8_jobs, n_fp8_jobs, &next_fj, h_fw, h_fs };
+#ifndef _WIN32
+            pthread_t fth[16]; int fsp = 0;
+            for (int t = 1; t < 16; t++) {
+                if (pthread_create(&fth[t], NULL, q4_rc06_fp8_swz64_worker, &fpool) == 0) fsp |= (1 << t);
+            }
+#endif
+            q4_rc06_fp8_swz64_worker(&fpool);
+#ifndef _WIN32
+            for (int t = 1; t < 16; t++) if (fsp & (1 << t)) pthread_join(fth[t], NULL);
+#endif
+            if (q4_rc06_dma_upload(s, &ring, fw_dev, 0, h_fw, fp8_w_cur) != 0 ||
+                q4_rc06_dma_upload(s, &ring, fs_dev, 0, h_fs, fp8_sb) != 0) {
+                dma_rc = -1;
+            } else {
+                for (int i = 0; i < n_fp8_jobs; i++) {
+                    Q4GpuTensor *ot = fp8_jobs[i].out_t;
+                    ot->is_fp8 = 1;
+                    ot->is_swizzle64b = 1;
+                    ot->fp8_dev = fw_dev + fp8_jobs[i].w_off;
+                    ot->fp8_scales = fs_dev + fp8_jobs[i].s_off * sizeof(float);
+                }
+                gpu_b += fp8_w_cur + fp8_sb;
+            }
+            free(h_fw); free(h_fs);
+        }
+    }
+    free(fp8_jobs);
+    if (dma_rc == 0) {
+        if (pc_sync_stream(ring.st[0]) != PC_OK ||
+            pc_sync_stream(ring.st[1]) != PC_OK ||
+            pc_sync_stream(s->stream)  != PC_OK) dma_rc = -1;
+    }
     pc_destroy_stream(ring.st[0]); pc_destroy_stream(ring.st[1]);
     pc_host_free(ring.pinned[0]); pc_host_free(ring.pinned[1]);
+    #undef Q4_RC06_PUSH_FP8_AUX
     #undef Q4_RC06_PUSH_Q8S
     #undef Q4_RC06_CLEANUP_FAIL
     if (dma_rc != 0) { q4_set_err(err, err_bytes, "failed Q8S DMA sync: %s", pc_log()); return -1; }

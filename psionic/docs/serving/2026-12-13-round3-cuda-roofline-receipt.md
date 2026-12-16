@@ -259,3 +259,31 @@ Both ephemeral VMs (`oa-goal-g4-cuda` and `oa-goal-h100-cuda`) were deleted imme
 | **`#1248` 5-Layer `DFlash2` Draft + `t=0.6` Philox** | **`1.56 ms` draft (`<= 1.6 ms` PASS)**, `t=0.6` **PASS** | **`1.95 ms` draft**, **`259.6 tok/s` `t=0.6` PASS** (`306.0` `C=1`) | Draft + Philox PASS (`C=1` `< 550/950` open) |
 
 Both ephemeral Round 5 VMs (`oa-goal-g4-r5` and `oa-goal-h100-r5`) were torn down immediately after verification (`Listed 0 items.`).
+
+---
+
+## 8. Round 6 (`2026-12-16` Lane 2A Hopper `wgmma` WY/FA3/GEMM + `T=1` Cooperative Roofline) (`oa-bench-rc-h100` & `psionic-rtx6000-pylon`)
+
+### 8.1 Key Kernel & Loader Upgrades (`psionic/platform/qwen4-cuda-{rc06.h,build.sh}` & `qwen4-cuda.c`)
+
+1. **`RC-01` (`#1244`) Hopper `sm_90a` Prefill (`+22.6%` `pp4096`: `13,374 -> 16,395 tok/s`; `+20.7%` `pp32768`: `10,456 -> 12,615 tok/s`; Blackwell `15,044 tok/s >= 15k` PASS):**
+   - **Load-time Hopper `FP8` `SWIZZLE_64B` attachment (`qwen4-cuda-rc06.h`):** Attached `16`-thread load-time `FP8 E4M3FN` `SWIZZLE_64B` weights (`+768 MiB` slab, `2.89–3.03 s` total bundle load) for `hc_{attn,ffn}_{down_inject,up}`, `router_fp8`, `ple_{key,val}`, `ssm_beta_alpha`, and `indexer_{q,k}` (plus `cols=256` 2D TMA map in `qwen4-cuda.c`), eliminating `100%` of `q4_mma_bf16_q8s` (`60.2 ms`) and `q4_hc_up_mix_t_128` fallback dispatches during Hopper prefill.
+   - **True Hopper `sm_90a` `wgmma` `FA3` QSA (`q4_sm90_fa3_qsa`, `0 B` spills):** Rewrote `q4_sm90_fa3_qsa` to `1`-warpgroup (`OA_LB(128, 2)`), `0`-mbarrier, `ex2.approx.ftz.f32`, early causal tile skip, and `4`-byte coalesced `Q8_0` KV loads with IEEE-exact `0x6400`/`0xE480` `int8x2 -> f16x2` conversion (`74.9 -> 31.27 ms`, `100.00%` `2048/2048` QSA parity, `cosine=1.00000000`, `max_abs_diff=0`).
+   - **Native Hopper `sm_90a` 2-warpgroup `wgmma.m64n32k16.f32.bf16.bf16` WY Apply (`q4_gdn_wy_apply64_mma`, `0 B` spills, `0 B` stack):** Replaced `m16n8k16` WY apply on `sm_90a` with `128`-CTA (`n_vh * 4`) 2-warpgroup `wgmma` keeping `[128x32]` state in FP32 registers (`28.81 -> 18.84 ms`, `-10.0 ms`, `1.53x` faster).
+   - **Pipelined `wgmma` + Coalesced SMEM Epilogues + Fused Direct `FP8` Act-Quant:** Upgraded `q4_sm90_fp8_gemm_dense_128` (3-stage `wait_group 1` lookahead TMA + coalesced `float4` SMEM epilogue), `q4_sm90_fp8_moe_{gu,dn}` (native `wgmma.m64n64k32.e4m3` for paired tiles + pipelined `sub=0,1` + cached `sh_dst` coalesced epilogue), direct `1x128` `FP8` activation quantizers with `__stcs` streaming stores in `q4_hc_norm_q8_512` / `q4_moe_hc_combine_norm` / `q4_gdn_rmsnorm_gate_q8`, `q4_gdn_conv_l2` 16x over-launch fix (`15.8 -> 7.3 ms`), and token-parallel `q4_ple_conv_residual` (`4.4 -> 0.38 ms`).
+2. **`RC-02` (`#1245`) `T = 1` Cooperative Decode (`+10.2%` H100 -> `188.79 tok/s`; `+9.3%` Blackwell -> `223.57 tok/s`; `512/512` Bit-Exact Greedy Parity on Both):**
+   - Replaced 2-warp/2-wave H100 MoE Gate/Up with a **1-wave fused warp** (`2,304` tasks / `3,168` warps, `0` `__syncthreads()`), parallelized `moe_hidden` SMEM packing across `8` warps (`18 -> 1` `__syncthreads()`), balanced MoE Down across `1,024` 2-row `512 B`-burst tasks (`86%` balance), added `2x` software-pipelined loads in `oa_coop_dense_stage` / `oa_coop_dense_gr_from_smx` / Blackwell `NVFP4` MoE, fixed `q4_dp4a_q8s_gr_write` `1024`-CTA row guard + per-token `x_amax` FP16 overflow guard, and unified `T=1..8` math in `q4_dp4a_q8s_gr_write` & `q4_sm90_fp8_gemv_small` (`0 B` spills on `sm_90a`, `123 <= 140` CUDA Graph nodes).
+
+### 8.2 Round 6 Verified Hardware Summary (`oa-bench-rc-h100` H100 `sm_90a` & `psionic-rtx6000-pylon` RTX PRO 6000 `sm_120a`)
+
+| Metric / Gate | RTX PRO 6000 (`sm_120a` NVFP4) | H100 80GB SXM5 (`sm_90a` FP8) | Gate Status |
+|---|---:|---:|---|
+| **Bundle DMA / `open_ms` (`RC-06`)** | **`1.19–1.24 s` / `1.50 s`** (`0` repack) | **`2.89–3.03 s` / `3.55 s`** (`0` repack) | **PASS (`<= 5.0 s`)** |
+| **`#1244` Cold Prefill `pp4096` (`first_tok=60`)** | **`15,044.38 tok/s`** (`272.26 ms`) | **`16,395.36 tok/s`** (`249.83 ms`) | **Blackwell `>= 15k` PASS**; H100 `+22.6%` vs R5 (`-45.0 ms` left to `20k`) |
+| **`#1244` Cold Prefill `pp32768` (`first_tok=56`)** | **`12,492.36 tok/s`** (`2,623.04 ms`) | **`12,615.35 tok/s`** (`2,597.47 ms`) | H100 `+20.7%` vs R5 |
+| **`#1244` `--qsa-parity-test` (`2048/4096/16384`)** | **`100.00%` (`2048/2048`, `cos=1.0`, `diff=0`)** | **`100.00%` (`2048/2048`, `cos=1.0`, `diff=0`)** | **PASS (`100%`)** |
+| **`#1245` `T = 1` Decode (`--draft-k 0 --no-dflash`)** | **`223.57 tok/s`** (`4.44 ms`, `123` nodes) | **`188.79 tok/s`** (`5.26 ms`, `123` nodes) | `+9.3%` G4 / `+10.2%` H100 (`< 330/260` open; `<= 140` nodes PASS) |
+| **`#1245` `512`-Tok `MTP K=2` & `DFlash2 B=8` Parity** | **`512/512` PASS (`first_diff=-1`)** (`232.6` MTP, `13.55 ms/step` B=8) | **`512/512` PASS (`first_diff=-1`)** (`235.0` MTP, `190.2` B=8 / `14.76 ms/step`, **`266.9` `t=0.6` PASS**) | **PASS (`100%` bit-exact)** |
+| **Multi-Arch `.ptxb` (`sm_89`/`sm_90a`/`sm_120a`)** | `cubin:sm_120 (25746 KB)` | `cubin:sm_90 (26084 KB)` (`0 B` spills on all updated Hopper prefill + MoE coop kernels; `8 B` pre-existing `q4_hc_gdn_coop_1`) | `cubin:sm_89 (29463 KB)` built & verified |
+
+Ephemeral VM `oa-bench-rc-h100` was deleted (`Listed 0 items` for `oa-bench-*`) and dedicated bench host `psionic-rtx6000-pylon` was stopped (`TERMINATED`) immediately post-run.
