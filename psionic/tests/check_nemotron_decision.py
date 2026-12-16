@@ -238,6 +238,38 @@ def run_suite(bin_path: str, model_dir: str, extra_args: list[str]):
         st_404, _ = http_json(f"http://127.0.0.1:{port}/v1/nope")
         assert st_404 == 404
 
+        # Regression checks for #14775 (non-blocking /health under stalled TCP client,
+        # immediate 413 on oversized Content-Length, and linear-time BPE on long no-whitespace pieces)
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            stalled.sendall(b"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999\r\n\r\n{")
+            t0 = time.monotonic()
+            st_h, h_conc = http_json(f"http://127.0.0.1:{port}/health")
+            assert st_h == 200 and h_conc["ok"] is True and "busy" in h_conc
+            assert (time.monotonic() - t0) < 1.0, "stalled client blocked /health!"
+        finally:
+            stalled.close()
+
+        big_hdr = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            big_hdr.sendall(b"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n")
+            resp_413 = big_hdr.recv(512).decode("utf-8", errors="replace")
+            assert "413" in resp_413, f"expected 413 Payload Too Large, got: {resp_413!r}"
+        finally:
+            big_hdr.close()
+
+        t_bpe = time.monotonic()
+        blob_req = dict(req_base, state={"blob": "A" * 16384})
+        st_blob, _ = http_json(f"http://127.0.0.1:{port}/v1/systemone", blob_req)
+        assert st_blob == 400, f"expected 400 context_length_exceeded for 16K blob, got {st_blob}"
+        assert (time.monotonic() - t_bpe) < 2.0, "long no-whitespace BPE piece spun CPU!"
+
+        t_chunk = time.monotonic()
+        chunk_req = dict(req_base, state={"blob": "A" * 600})
+        st_chunk, _ = http_json(f"http://127.0.0.1:{port}/v1/systemone", chunk_req)
+        assert st_chunk == 200, f"expected 200 for 600-byte piece, got {st_chunk}"
+        assert (time.monotonic() - t_chunk) < 5.0, "chunked BPE piece too slow!"
+
         return health["backend"], r_own, r_pack
     finally:
         proc.terminate()
