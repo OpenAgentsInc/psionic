@@ -16792,6 +16792,8 @@ q4k_dflash_moe_dedup_512 :: (
     sh_cnt1:[256]u32 = ---;
     sh_tmk0:[256]u32 = ---;
     sh_tmk1:[256]u32 = ---;
+    sh_kpk0:[256]u32 = ---;
+    sh_kpk1:[256]u32 = ---;
     sh_wu0:[256]u32 = ---;
     sh_wu1:[256]u32 = ---;
     sh_wc0:[256]u32 = ---;
@@ -16808,7 +16810,7 @@ q4k_dflash_moe_dedup_512 :: (
 
     if item == 0 && nb_t > 0 && tk_b > 0 && ne_b > 0 {
         // Pass 1: Either compute top-`tk_b` routing over `<= 512` experts (`1` simdgroup per token)
-        // or ingest pre-computed `route_ids_io[0 ..< nb_t * tk_b]` into `sh_rids[sg * 32 + lane]`.
+        // or ingest pre-computed `route_ids_io[0 ..< nb_t * tk_b]` into `sh_rids[sg * 8 + lane]`.
         for thread:0..<Q4_NT256 {
             sg := thread >> 5;
             lane := thread & 31;
@@ -16818,66 +16820,107 @@ q4k_dflash_moe_dedup_512 :: (
                     if lane == 0 && r_stride > ne_b {
                         shexp_scale_out[sg] = q4_sigmoid(router_logits[sg * r_stride + ne_b]);
                     }
-                    rbase := sg * r_stride + lane * 16;
-                    e0 := lane * 16;
-                    v0  := ifx e0 +  0 < ne_b then router_logits[rbase +  0] else Q4_NEG_INF;
-                    v1  := ifx e0 +  1 < ne_b then router_logits[rbase +  1] else Q4_NEG_INF;
-                    v2  := ifx e0 +  2 < ne_b then router_logits[rbase +  2] else Q4_NEG_INF;
-                    v3  := ifx e0 +  3 < ne_b then router_logits[rbase +  3] else Q4_NEG_INF;
-                    v4  := ifx e0 +  4 < ne_b then router_logits[rbase +  4] else Q4_NEG_INF;
-                    v5  := ifx e0 +  5 < ne_b then router_logits[rbase +  5] else Q4_NEG_INF;
-                    v6  := ifx e0 +  6 < ne_b then router_logits[rbase +  6] else Q4_NEG_INF;
-                    v7  := ifx e0 +  7 < ne_b then router_logits[rbase +  7] else Q4_NEG_INF;
-                    v8  := ifx e0 +  8 < ne_b then router_logits[rbase +  8] else Q4_NEG_INF;
-                    v9  := ifx e0 +  9 < ne_b then router_logits[rbase +  9] else Q4_NEG_INF;
-                    v10 := ifx e0 + 10 < ne_b then router_logits[rbase + 10] else Q4_NEG_INF;
-                    v11 := ifx e0 + 11 < ne_b then router_logits[rbase + 11] else Q4_NEG_INF;
-                    v12 := ifx e0 + 12 < ne_b then router_logits[rbase + 12] else Q4_NEG_INF;
-                    v13 := ifx e0 + 13 < ne_b then router_logits[rbase + 13] else Q4_NEG_INF;
-                    v14 := ifx e0 + 14 < ne_b then router_logits[rbase + 14] else Q4_NEG_INF;
-                    v15 := ifx e0 + 15 < ne_b then router_logits[rbase + 15] else Q4_NEG_INF;
                     id0:u32=9999; id1:u32=9999; id2:u32=9999; id3:u32=9999;
                     id4:u32=9999; id5:u32=9999; id6:u32=9999; id7:u32=9999;
                     lg0:f32=Q4_NEG_INF; lg1:f32=Q4_NEG_INF; lg2:f32=Q4_NEG_INF; lg3:f32=Q4_NEG_INF;
                     lg4:f32=Q4_NEG_INF; lg5:f32=Q4_NEG_INF; lg6:f32=Q4_NEG_INF; lg7:f32=Q4_NEG_INF;
-                    for slot:0..<8 {
-                        if slot < tk_b {
-                            bv := v0; bk := 0;
-                            if v1  > bv { bv = v1;  bk =  1; }
-                            if v2  > bv { bv = v2;  bk =  2; }
-                            if v3  > bv { bv = v3;  bk =  3; }
-                            if v4  > bv { bv = v4;  bk =  4; }
-                            if v5  > bv { bv = v5;  bk =  5; }
-                            if v6  > bv { bv = v6;  bk =  6; }
-                            if v7  > bv { bv = v7;  bk =  7; }
-                            if v8  > bv { bv = v8;  bk =  8; }
-                            if v9  > bv { bv = v9;  bk =  9; }
-                            if v10 > bv { bv = v10; bk = 10; }
-                            if v11 > bv { bv = v11; bk = 11; }
-                            if v12 > bv { bv = v12; bk = 12; }
-                            if v13 > bv { bv = v13; bk = 13; }
-                            if v14 > bv { bv = v14; bk = 14; }
-                            if v15 > bv { bv = v15; bk = 15; }
-                            max_v := am_simd_max(bv);
-                            my_e := e0 + bk;
-                            inv_e := ifx bv == max_v then f32(512 - my_e) else 0.0f32;
-                            win_e := 512 - cast(int)am_simd_max(inv_e);
-                            if (win_e >> 4) == lane {
-                                wk := win_e & 15;
-                                if wk ==  0 { v0  = Q4_NEG_INF; } else if wk ==  1 { v1  = Q4_NEG_INF; }
-                                else if wk ==  2 { v2  = Q4_NEG_INF; } else if wk ==  3 { v3  = Q4_NEG_INF; }
-                                else if wk ==  4 { v4  = Q4_NEG_INF; } else if wk ==  5 { v5  = Q4_NEG_INF; }
-                                else if wk ==  6 { v6  = Q4_NEG_INF; } else if wk ==  7 { v7  = Q4_NEG_INF; }
-                                else if wk ==  8 { v8  = Q4_NEG_INF; } else if wk ==  9 { v9  = Q4_NEG_INF; }
-                                else if wk == 10 { v10 = Q4_NEG_INF; } else if wk == 11 { v11 = Q4_NEG_INF; }
-                                else if wk == 12 { v12 = Q4_NEG_INF; } else if wk == 13 { v13 = Q4_NEG_INF; }
-                                else if wk == 14 { v14 = Q4_NEG_INF; } else { v15 = Q4_NEG_INF; }
+                    if ne_b <= 256 {
+                        rbase := sg * r_stride + lane * 8;
+                        e0 := lane * 8;
+                        v0 := ifx e0 + 0 < ne_b then router_logits[rbase + 0] else Q4_NEG_INF;
+                        v1 := ifx e0 + 1 < ne_b then router_logits[rbase + 1] else Q4_NEG_INF;
+                        v2 := ifx e0 + 2 < ne_b then router_logits[rbase + 2] else Q4_NEG_INF;
+                        v3 := ifx e0 + 3 < ne_b then router_logits[rbase + 3] else Q4_NEG_INF;
+                        v4 := ifx e0 + 4 < ne_b then router_logits[rbase + 4] else Q4_NEG_INF;
+                        v5 := ifx e0 + 5 < ne_b then router_logits[rbase + 5] else Q4_NEG_INF;
+                        v6 := ifx e0 + 6 < ne_b then router_logits[rbase + 6] else Q4_NEG_INF;
+                        v7 := ifx e0 + 7 < ne_b then router_logits[rbase + 7] else Q4_NEG_INF;
+                        for slot:0..<8 {
+                            if slot < tk_b {
+                                bv := v0; bk := 0;
+                                if v1 > bv { bv = v1; bk = 1; }
+                                if v2 > bv { bv = v2; bk = 2; }
+                                if v3 > bv { bv = v3; bk = 3; }
+                                if v4 > bv { bv = v4; bk = 4; }
+                                if v5 > bv { bv = v5; bk = 5; }
+                                if v6 > bv { bv = v6; bk = 6; }
+                                if v7 > bv { bv = v7; bk = 7; }
+                                max_v := am_simd_max(bv);
+                                my_e := e0 + bk;
+                                inv_e := ifx bv == max_v then f32(512 - my_e) else 0.0f32;
+                                win_e := 512 - cast(int)am_simd_max(inv_e);
+                                if (win_e >> 3) == lane {
+                                    wk := win_e & 7;
+                                    if wk == 0 { v0 = Q4_NEG_INF; } else if wk == 1 { v1 = Q4_NEG_INF; }
+                                    else if wk == 2 { v2 = Q4_NEG_INF; } else if wk == 3 { v3 = Q4_NEG_INF; }
+                                    else if wk == 4 { v4 = Q4_NEG_INF; } else if wk == 5 { v5 = Q4_NEG_INF; }
+                                    else if wk == 6 { v6 = Q4_NEG_INF; } else { v7 = Q4_NEG_INF; }
+                                }
+                                we_u := cast(u32)win_e;
+                                if slot == 0 { id0 = we_u; lg0 = max_v; } else if slot == 1 { id1 = we_u; lg1 = max_v; }
+                                else if slot == 2 { id2 = we_u; lg2 = max_v; } else if slot == 3 { id3 = we_u; lg3 = max_v; }
+                                else if slot == 4 { id4 = we_u; lg4 = max_v; } else if slot == 5 { id5 = we_u; lg5 = max_v; }
+                                else if slot == 6 { id6 = we_u; lg6 = max_v; } else { id7 = we_u; lg7 = max_v; }
                             }
-                            we_u := cast(u32)win_e;
-                            if slot == 0 { id0 = we_u; lg0 = max_v; } else if slot == 1 { id1 = we_u; lg1 = max_v; }
-                            else if slot == 2 { id2 = we_u; lg2 = max_v; } else if slot == 3 { id3 = we_u; lg3 = max_v; }
-                            else if slot == 4 { id4 = we_u; lg4 = max_v; } else if slot == 5 { id5 = we_u; lg5 = max_v; }
-                            else if slot == 6 { id6 = we_u; lg6 = max_v; } else { id7 = we_u; lg7 = max_v; }
+                        }
+                    } else {
+                        rbase := sg * r_stride + lane * 16;
+                        e0 := lane * 16;
+                        v0  := ifx e0 +  0 < ne_b then router_logits[rbase +  0] else Q4_NEG_INF;
+                        v1  := ifx e0 +  1 < ne_b then router_logits[rbase +  1] else Q4_NEG_INF;
+                        v2  := ifx e0 +  2 < ne_b then router_logits[rbase +  2] else Q4_NEG_INF;
+                        v3  := ifx e0 +  3 < ne_b then router_logits[rbase +  3] else Q4_NEG_INF;
+                        v4  := ifx e0 +  4 < ne_b then router_logits[rbase +  4] else Q4_NEG_INF;
+                        v5  := ifx e0 +  5 < ne_b then router_logits[rbase +  5] else Q4_NEG_INF;
+                        v6  := ifx e0 +  6 < ne_b then router_logits[rbase +  6] else Q4_NEG_INF;
+                        v7  := ifx e0 +  7 < ne_b then router_logits[rbase +  7] else Q4_NEG_INF;
+                        v8  := ifx e0 +  8 < ne_b then router_logits[rbase +  8] else Q4_NEG_INF;
+                        v9  := ifx e0 +  9 < ne_b then router_logits[rbase +  9] else Q4_NEG_INF;
+                        v10 := ifx e0 + 10 < ne_b then router_logits[rbase + 10] else Q4_NEG_INF;
+                        v11 := ifx e0 + 11 < ne_b then router_logits[rbase + 11] else Q4_NEG_INF;
+                        v12 := ifx e0 + 12 < ne_b then router_logits[rbase + 12] else Q4_NEG_INF;
+                        v13 := ifx e0 + 13 < ne_b then router_logits[rbase + 13] else Q4_NEG_INF;
+                        v14 := ifx e0 + 14 < ne_b then router_logits[rbase + 14] else Q4_NEG_INF;
+                        v15 := ifx e0 + 15 < ne_b then router_logits[rbase + 15] else Q4_NEG_INF;
+                        for slot:0..<8 {
+                            if slot < tk_b {
+                                bv := v0; bk := 0;
+                                if v1  > bv { bv = v1;  bk =  1; }
+                                if v2  > bv { bv = v2;  bk =  2; }
+                                if v3  > bv { bv = v3;  bk =  3; }
+                                if v4  > bv { bv = v4;  bk =  4; }
+                                if v5  > bv { bv = v5;  bk =  5; }
+                                if v6  > bv { bv = v6;  bk =  6; }
+                                if v7  > bv { bv = v7;  bk =  7; }
+                                if v8  > bv { bv = v8;  bk =  8; }
+                                if v9  > bv { bv = v9;  bk =  9; }
+                                if v10 > bv { bv = v10; bk = 10; }
+                                if v11 > bv { bv = v11; bk = 11; }
+                                if v12 > bv { bv = v12; bk = 12; }
+                                if v13 > bv { bv = v13; bk = 13; }
+                                if v14 > bv { bv = v14; bk = 14; }
+                                if v15 > bv { bv = v15; bk = 15; }
+                                max_v := am_simd_max(bv);
+                                my_e := e0 + bk;
+                                inv_e := ifx bv == max_v then f32(512 - my_e) else 0.0f32;
+                                win_e := 512 - cast(int)am_simd_max(inv_e);
+                                if (win_e >> 4) == lane {
+                                    wk := win_e & 15;
+                                    if wk ==  0 { v0  = Q4_NEG_INF; } else if wk ==  1 { v1  = Q4_NEG_INF; }
+                                    else if wk ==  2 { v2  = Q4_NEG_INF; } else if wk ==  3 { v3  = Q4_NEG_INF; }
+                                    else if wk ==  4 { v4  = Q4_NEG_INF; } else if wk ==  5 { v5  = Q4_NEG_INF; }
+                                    else if wk ==  6 { v6  = Q4_NEG_INF; } else if wk ==  7 { v7  = Q4_NEG_INF; }
+                                    else if wk ==  8 { v8  = Q4_NEG_INF; } else if wk ==  9 { v9  = Q4_NEG_INF; }
+                                    else if wk == 10 { v10 = Q4_NEG_INF; } else if wk == 11 { v11 = Q4_NEG_INF; }
+                                    else if wk == 12 { v12 = Q4_NEG_INF; } else if wk == 13 { v13 = Q4_NEG_INF; }
+                                    else if wk == 14 { v14 = Q4_NEG_INF; } else { v15 = Q4_NEG_INF; }
+                                }
+                                we_u := cast(u32)win_e;
+                                if slot == 0 { id0 = we_u; lg0 = max_v; } else if slot == 1 { id1 = we_u; lg1 = max_v; }
+                                else if slot == 2 { id2 = we_u; lg2 = max_v; } else if slot == 3 { id3 = we_u; lg3 = max_v; }
+                                else if slot == 4 { id4 = we_u; lg4 = max_v; } else if slot == 5 { id5 = we_u; lg5 = max_v; }
+                                else if slot == 6 { id6 = we_u; lg6 = max_v; } else { id7 = we_u; lg7 = max_v; }
+                            }
                         }
                     }
                     my_id:u32 = 9999;
@@ -16909,20 +16952,23 @@ q4k_dflash_moe_dedup_512 :: (
             lane := thread & 31;
 
             // Half 0 (`eid = 0..255`)
-            c0:u32 = 0; tm0:u32 = 0;
+            c0:u32 = 0; tm0:u32 = 0; kp0:u32 = 0;
             if thread < ne_b {
+                u_th := cast(u32)thread;
                 for t_i:0..<nb_t {
                     tb := t_i * 32;
                     for k_i:0..<tk_b {
-                        if cast(int)sh_rids[tb + k_i] == thread {
+                        if sh_rids[tb + k_i] == u_th {
                             c0 += 1;
                             tm0 = tm0 | (cast(u32)1 << cast(u32)t_i);
+                            kp0 = kp0 | (cast(u32)k_i << cast(u32)(t_i * 4));
                         }
                     }
                 }
             }
             sh_cnt0[thread] = c0;
             sh_tmk0[thread] = tm0;
+            sh_kpk0[thread] = kp0;
             bl0:s32 = ifx c0 > 0 then cast,trunc(s32)(cast(u32)1 << cast(u32)lane) else 0;
             bl0 = bl0 | am_simd_xor_s32(bl0, 1);
             bl0 = bl0 | am_simd_xor_s32(bl0, 2);
@@ -16930,33 +16976,38 @@ q4k_dflash_moe_dedup_512 :: (
             bl0 = bl0 | am_simd_xor_s32(bl0, 8);
             bl0 = bl0 | am_simd_xor_s32(bl0, 16);
             wm0 := cast,trunc(u32)bl0;
-            ac0:u32 = ifx c0 == 0 then 0 else cast(u32)q4_udiv(cast(int)c0 + mnb - 1, mnb);
+            ac0:u32 = ifx c0 == 0 then 0 else (ifx c0 <= cast(u32)mnb then 1 else cast(u32)q4_udiv(cast(int)c0 + mnb - 1, mnb));
             wc0 := cast(u32)(am_simd_sum(f32(c0)) + 0.25f32);
             wa0 := cast(u32)(am_simd_sum(f32(ac0)) + 0.25f32);
             wx0 := cast(u32)(am_simd_max(f32(c0)) + 0.25f32);
-            if lane == 0 { expert_mask_out[sg] = wm0; }
-            sh_wu0[thread] = ifx lane == 0 then q4_popcount_u32(wm0) else 0;
-            sh_wc0[thread] = ifx lane == 0 then wc0 else 0;
-            sh_wa0[thread] = ifx lane == 0 then wa0 else 0;
-            sh_wm0[thread] = ifx lane == 0 then wx0 else 0;
+            if lane == 0 {
+                expert_mask_out[sg] = wm0;
+                sh_wu0[thread] = q4_popcount_u32(wm0);
+                sh_wc0[thread] = wc0;
+                sh_wa0[thread] = wa0;
+                sh_wm0[thread] = wx0;
+            }
 
             // Half 1 (`eid = 256..511`, fast-path zeroed when `ne_b <= 256`!)
             if ne_b > 256 {
                 eid1 := 256 + thread;
-                c1:u32 = 0; tm1:u32 = 0;
+                c1:u32 = 0; tm1:u32 = 0; kp1:u32 = 0;
                 if eid1 < ne_b {
+                    u_e1 := cast(u32)eid1;
                     for t_i:0..<nb_t {
                         tb := t_i * 32;
                         for k_i:0..<tk_b {
-                            if cast(int)sh_rids[tb + k_i] == eid1 {
+                            if sh_rids[tb + k_i] == u_e1 {
                                 c1 += 1;
                                 tm1 = tm1 | (cast(u32)1 << cast(u32)t_i);
+                                kp1 = kp1 | (cast(u32)k_i << cast(u32)(t_i * 4));
                             }
                         }
                     }
                 }
                 sh_cnt1[thread] = c1;
                 sh_tmk1[thread] = tm1;
+                sh_kpk1[thread] = kp1;
                 bl1:s32 = ifx c1 > 0 then cast,trunc(s32)(cast(u32)1 << cast(u32)lane) else 0;
                 bl1 = bl1 | am_simd_xor_s32(bl1, 1);
                 bl1 = bl1 | am_simd_xor_s32(bl1, 2);
@@ -16964,19 +17015,19 @@ q4k_dflash_moe_dedup_512 :: (
                 bl1 = bl1 | am_simd_xor_s32(bl1, 8);
                 bl1 = bl1 | am_simd_xor_s32(bl1, 16);
                 wm1 := cast,trunc(u32)bl1;
-                ac1:u32 = ifx c1 == 0 then 0 else cast(u32)q4_udiv(cast(int)c1 + mnb - 1, mnb);
+                ac1:u32 = ifx c1 == 0 then 0 else (ifx c1 <= cast(u32)mnb then 1 else cast(u32)q4_udiv(cast(int)c1 + mnb - 1, mnb));
                 wc1 := cast(u32)(am_simd_sum(f32(c1)) + 0.25f32);
                 wa1 := cast(u32)(am_simd_sum(f32(ac1)) + 0.25f32);
                 wx1 := cast(u32)(am_simd_max(f32(c1)) + 0.25f32);
-                if lane == 0 { expert_mask_out[8 + sg] = wm1; }
-                sh_wu1[thread] = ifx lane == 0 then q4_popcount_u32(wm1) else 0;
-                sh_wc1[thread] = ifx lane == 0 then wc1 else 0;
-                sh_wa1[thread] = ifx lane == 0 then wa1 else 0;
-                sh_wm1[thread] = ifx lane == 0 then wx1 else 0;
-            } else {
-                sh_cnt1[thread] = 0;
-                sh_tmk1[thread] = 0;
-                if lane == 0 { expert_mask_out[8 + sg] = 0; }
+                if lane == 0 {
+                    expert_mask_out[8 + sg] = wm1;
+                    sh_wu1[thread] = q4_popcount_u32(wm1);
+                    sh_wc1[thread] = wc1;
+                    sh_wa1[thread] = wa1;
+                    sh_wm1[thread] = wx1;
+                }
+            } else if lane == 0 {
+                expert_mask_out[8 + sg] = 0;
                 sh_wu1[thread] = 0;
                 sh_wc1[thread] = 0;
                 sh_wa1[thread] = 0;
@@ -17007,7 +17058,7 @@ q4k_dflash_moe_dedup_512 :: (
                             if ce_p > 0 {
                                 u_base += 1;
                                 c_base += ce_p;
-                                a_base += cast(u32)q4_udiv(cast(int)ce_p + mnb - 1, mnb);
+                                a_base += ifx ce_p <= cast(u32)mnb then 1 else cast(u32)q4_udiv(cast(int)ce_p + mnb - 1, mnb);
                             }
                         }
                     } else {
@@ -17026,32 +17077,45 @@ q4k_dflash_moe_dedup_512 :: (
                             if ce_p > 0 {
                                 u_base += 1;
                                 c_base += ce_p;
-                                a_base += cast(u32)q4_udiv(cast(int)ce_p + mnb - 1, mnb);
+                                a_base += ifx ce_p <= cast(u32)mnb then 1 else cast(u32)q4_udiv(cast(int)ce_p + mnb - 1, mnb);
                             }
                         }
                     }
                     u := cast(int)u_base;
                     pos := cast(int)c_base;
                     ai := cast(int)a_base;
+                    tmk := ifx half == 0 then sh_tmk0[thread] else sh_tmk1[thread];
+                    kpk := ifx half == 0 then sh_kpk0[thread] else sh_kpk1[thread];
 
                     unique_eids_out[u] = cast(u32)eid;
                     expert_offsets_out[u] = c_base;
                     expert_counts_out[u] = cnt;
-                    expert_tmask_out[u] = ifx half == 0 then sh_tmk0[thread] else sh_tmk1[thread];
+                    expert_tmask_out[u] = tmk;
 
-                    for t_i:0..<nb_t {
-                        tb32 := t_i * 32;
-                        sb := t_i * tk_b;
-                        for k_i:0..<tk_b {
-                            if cast(int)sh_rids[tb32 + k_i] == eid {
+                    if cnt == q4_popcount_u32(tmk) {
+                        for t_i:0..<nb_t {
+                            if ((tmk >> cast(u32)t_i) & 1) != 0 {
+                                k_i := cast(int)((kpk >> cast(u32)(t_i * 4)) & 7);
                                 gather_tok_out[pos] = cast(u32)t_i;
-                                scatter_slot_out[pos] = cast(u32)(sb + k_i);
+                                scatter_slot_out[pos] = cast(u32)(t_i * tk_b + k_i);
                                 pos += 1;
+                            }
+                        }
+                    } else {
+                        for t_i:0..<nb_t {
+                            tb := t_i * 32;
+                            sb := t_i * tk_b;
+                            for k_i:0..<tk_b {
+                                if cast(int)sh_rids[tb + k_i] == eid {
+                                    gather_tok_out[pos] = cast(u32)t_i;
+                                    scatter_slot_out[pos] = cast(u32)(sb + k_i);
+                                    pos += 1;
+                                }
                             }
                         }
                     }
 
-                    n_ch := q4_udiv(cast(int)cnt + mnb - 1, mnb);
+                    n_ch := ifx cnt <= cast(u32)mnb then 1 else q4_udiv(cast(int)cnt + mnb - 1, mnb);
                     mnb_u := cast(u32)mnb;
                     for ch:0..<n_ch {
                         ch_off := cast(u32)ch * mnb_u;
