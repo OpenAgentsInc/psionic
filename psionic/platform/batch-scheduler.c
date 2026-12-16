@@ -1148,8 +1148,8 @@ int ps_batch_propose_ngram(PsBatchScheduler *s, int64_t req_id, int max_k,
 
     const int32_t *h = t->hist_tokens;
     const int n = t->hist_len;
-    /* Search latest 4-gram match first, falling back to 3-gram match. */
-    for (int ng = 4; ng >= 3; ng--) {
+    /* Search latest 5-gram, 4-gram, 3-gram match. */
+    for (int ng = 5; ng >= 3; ng--) {
         if (n < ng + 2) continue;
         int matches = 0;
         int best_pos = -1;
@@ -1171,7 +1171,7 @@ int ps_batch_propose_ngram(PsBatchScheduler *s, int64_t req_id, int max_k,
             if (avail > 0) {
                 for (int k = 0; k < avail; k++) out_drafts[k] = h[best_pos + k];
                 if (out_conf) {
-                    double base_c = (ng == 4) ? 0.92 : 0.78;
+                    double base_c = (ng >= 5) ? 0.96 : ((ng == 4) ? 0.92 : 0.85);
                     double c = base_c + 0.02 * (double)(matches > 3 ? 3 : matches);
                     *out_conf = c > 0.99 ? 0.99 : c;
                 }
