@@ -5,10 +5,14 @@
 #include "deepseek-engine.h"
 #include "deepseek-ds5-coax.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 enum {
     DSK_EMBED_HC_INIT = 0,
@@ -32,6 +36,18 @@ enum {
     DSK_MOE_DOWN_PROJ,
     DSK_MOE_COMBINE,
     DSK_CLAMPED_SWIGLU,
+    DSK_MATVEC_TILE8,
+    DSK_GROUPED_WO_A,
+    DSK_MOE_DIRECT_DISPATCH,
+    DSK_CAPTURE_DSPARK_TAP,
+    DSK_BF16_TO_F32_VEC,
+    DSK_DSPARK_KV_SEED,
+    DSK_DSPARK_PREP_QKV,
+    DSK_DSPARK_ATTN_STEP,
+    DSK_EMBED_BF16_ROW,
+    DSK_ADD_ARGMAX_F32,
+    DSK_DSPARK_CONF_DOT,
+    DSK_QUANT_MAYA_SUPERBLOCK,
     DSK_COUNT
 };
 
@@ -56,7 +72,19 @@ static const char *const G_DSK_NAMES[DSK_COUNT] = {
     "ds_moe_gu_swiglu",
     "ds_moe_down_proj",
     "ds_moe_combine",
-    "ds_clamped_swiglu"
+    "ds_clamped_swiglu",
+    "ds_matvec_tile8",
+    "ds_grouped_wo_a",
+    "ds_moe_direct_dispatch",
+    "ds_capture_dspark_tap",
+    "ds_bf16_to_f32_vec",
+    "ds_dspark_kv_seed",
+    "ds_dspark_prep_qkv",
+    "ds_dspark_attn_step",
+    "ds_embed_bf16_row",
+    "ds_add_argmax_f32",
+    "ds_dspark_conf_dot",
+    "ds_quant_maya_superblock"
 };
 
 static const int G_DSK_THREADS[DSK_COUNT] = {
@@ -80,7 +108,19 @@ static const int G_DSK_THREADS[DSK_COUNT] = {
     128, /* ds_moe_gu_swiglu */
     128, /* ds_moe_down_proj */
     256, /* ds_moe_combine */
-    256  /* ds_clamped_swiglu */
+    256, /* ds_clamped_swiglu */
+    128, /* ds_matvec_tile8 */
+    128, /* ds_grouped_wo_a */
+    256, /* ds_moe_direct_dispatch */
+    256, /* ds_capture_dspark_tap */
+    256, /* ds_bf16_to_f32_vec */
+    256, /* ds_dspark_kv_seed */
+    256, /* ds_dspark_prep_qkv */
+    128, /* ds_dspark_attn_step */
+    256, /* ds_embed_bf16_row */
+    256, /* ds_add_argmax_f32 */
+    256, /* ds_dspark_conf_dot */
+    256  /* ds_quant_maya_superblock */
 };
 
 static char g_ds_err[512];
@@ -153,6 +193,90 @@ void ds_default_v41_topology(DsModelConfig *cfg) {
     cfg->engram_qtype = DS_QT_Q6_K;
     cfg->vram_slots_per_layer = 32;
     cfg->role = DS_ROLE_COLOCATED;
+    cfg->layer_start = 0;
+    cfg->layer_end = 40;
+    cfg->has_embed = 1;
+    cfg->has_readout = 1;
+}
+
+void ds_default_v41_1214_topology(DsModelConfig *cfg) {
+    static const int k_idx_src[DS_INDEX_OWNERS] = { 2, 8, 14, 20, 24, 28, 32, 36 };
+    int l, k;
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->layers = 40;
+    cfg->dim = 5120;
+    cfg->q_heads = 64;
+    cfg->head_dim = 512;
+    cfg->rope_dim = 64;
+    cfg->idx_heads = 32;
+    cfg->idx_dim = 128;
+    cfg->win_cap = 128;
+    cfg->block_size = 8;
+    cfg->keep_blocks = 2048;
+    cfg->topk = 512;
+    cfg->n_experts = 384;
+    cfg->top_k = 6;
+    cfg->inter = 2304;
+    cfg->shared_inter = 2304;
+    cfg->vocab = 129280;
+    cfg->max_seq = 8192;
+    cfg->max_chunk = 64;
+    cfg->route_scale = 1.5f;
+    cfg->swiglu_clamp = 10.0f;
+
+    cfg->kv_sources[0] = 2;
+    cfg->kv_sources[1] = 8;
+    cfg->kv_sources[2] = 14;
+    cfg->kv_sources[3] = 20;
+    cfg->candidate_source = 20;
+
+    cfg->use_shared_idx_owners = 1;
+    for (k = 0; k < DS_INDEX_OWNERS; k++) cfg->index_sources[k] = k_idx_src[k];
+
+    for (l = 0; l < 40; l++) {
+        int32_t links[7] = { 0 };
+        coax_v_s32 vl = { links, 7 };
+        (void)ds_coax_flash_links(l, vl);
+        cfg->ratios[l] = (int)links[0];
+        cfg->kv_owner_of_layer[l] = -1;
+        cfg->index_owner_of_layer[l] = -1;
+        for (k = 0; k < DS_KV_OWNERS; k++) {
+            if (cfg->kv_sources[k] == (int)links[1]) { cfg->kv_owner_of_layer[l] = k; break; }
+        }
+        for (k = 0; k < DS_INDEX_OWNERS; k++) {
+            if (cfg->index_sources[k] == (int)links[2]) { cfg->index_owner_of_layer[l] = k; break; }
+        }
+    }
+
+    cfg->engram_layers[0] = 1;
+    cfg->engram_layers[1] = 14;
+    cfg->engram_layers[2] = -1;
+    cfg->engram_layers[3] = -1;
+    cfg->engram_rows_per_slot[0] = 384006168;
+    cfg->engram_rows_per_slot[1] = 384016682;
+    cfg->engram_rows_total = 384006168;
+    cfg->engram_qtype = DS_QT_FP8_UE8M0;
+
+    cfg->q_lora_rank = 1280;
+    cfg->has_kv_norm = 1;
+    cfg->o_groups = 8;
+    cfg->o_lora_rank = 1024;
+    cfg->idx_uses_qrn = 1;
+
+    cfg->layer_start = 0;
+    cfg->layer_end = 40;
+    cfg->has_embed = 1;
+    cfg->has_readout = 1;
+    cfg->dspark_layers = 0;
+    cfg->dspark_block_size = 5;
+    cfg->dspark_noise_token = 128799;
+    cfg->dspark_n_experts = 128;
+    cfg->dspark_top_k = 3;
+    cfg->dspark_markov_rank = 256;
+
+    cfg->vram_slots_per_layer = 384;
+    cfg->role = DS_ROLE_COLOCATED;
 }
 
 const char *ds_role_name(int role) {
@@ -160,6 +284,7 @@ const char *ds_role_name(int role) {
         case DS_ROLE_COLOCATED:   return "colocated";
         case DS_ROLE_PREFILL_L20: return "prefill_l20";
         case DS_ROLE_DECODE:      return "decode";
+        case DS_ROLE_PP_STAGE:    return "pp_stage";
         default:                  return "invalid";
     }
 }
@@ -169,6 +294,7 @@ int ds_parse_role(const char *s, int *out_role) {
     if (strcmp(s, "colocated") == 0)   { *out_role = DS_ROLE_COLOCATED;   return 1; }
     if (strcmp(s, "prefill_l20") == 0) { *out_role = DS_ROLE_PREFILL_L20; return 1; }
     if (strcmp(s, "decode") == 0)      { *out_role = DS_ROLE_DECODE;      return 1; }
+    if (strcmp(s, "pp_stage") == 0)    { *out_role = DS_ROLE_PP_STAGE;    return 1; }
     return 0;
 }
 
@@ -232,13 +358,20 @@ typedef struct {
 
     int has_engram;
     int engram_slot_pair; /* 0 for early layers, 1 for later layers */
+    int engram_rows;
     const uint8_t *host_engram_table;
     size_t host_engram_bytes;
+    const uint8_t *host_engram_scales;
+    size_t host_engram_scales_bytes;
+    const int32_t *override_engram_rows24; /* non-NULL when received over PP=4 wire */
     DsGpuBuf engram_q, engram_k;
     DsGpuMat engram_wkv;
 
     DsGpuBuf attn_norm;
     DsGpuMat wq, wkv, wo;
+    DsGpuMat wq_a, wq_b;
+    DsGpuBuf q_norm, kv_norm;
+    DsGpuMat wo_a, wo_b;
     DsGpuBuf attn_sink;
 
     int is_kv_owner;
@@ -253,6 +386,9 @@ typedef struct {
     DsGpuMat shared_w1, shared_w3, shared_w2;
 
     int has_moe;
+    int moe_n_experts;
+    int moe_top_k;
+    int all_experts_in_vram;
     DsGpuMat router_gate;
     DsGpuBuf router_bias;
     int qtype_routed_gu;
@@ -266,10 +402,13 @@ typedef struct {
     DsGpuBuf vram_experts_w;
     DsGpuBuf vram_experts_sc;
     int has_vram_w, has_vram_sc;
+    int vram_slot_eids[384];
 
     /* Persistent per-layer circular FP8 window KV cache [win_cap, head_dim]. */
     DsGpuBuf win_data;
     DsGpuBuf win_scales;
+    DsGpuGraph pre_moe_graphs[DS_MAX_SPEC_TOK + 1];
+    DsGpuGraph post_moe_hit_graphs[DS_MAX_SPEC_TOK + 1];
 } DsGpuLayer;
 
 typedef struct {
@@ -283,9 +422,43 @@ typedef struct {
     DsGpuBuf key_scales;  /* [comp_cap * (idx_dim / 32)] u8 */
 } DsGpuKvOwner;
 
+typedef struct {
+    DsGpuBuf picks_buf;   /* [max_chunk * topk] s32 */
+    DsGpuBuf counts_buf;  /* [max_chunk] s32 */
+} DsGpuIdxOwner;
+
+typedef struct {
+    int active;
+    DsGpuMat main_proj;
+    DsGpuBuf main_norm;
+    DsGpuBuf final_norm;
+    DsGpuBuf markov_embed;
+    DsGpuMat markov_head;
+    DsGpuBuf conf_proj;
+    DsGpuLayer layers[DS_DSPARK_LAYERS];
+
+    DsGpuBuf mtp_win_kv;       /* [3 * win_cap * head_dim] u16 */
+    DsGpuBuf taps_bf16;        /* [max_chunk * 3 * dim] u16 */
+    DsGpuBuf taps_f32;         /* [max_chunk * 3 * dim] f32 */
+    DsGpuBuf last_taps_bf16;   /* [3 * dim] u16 */
+    DsGpuBuf main_x_buf;       /* [max_chunk * dim] f32 */
+    DsGpuBuf q_rot_f32_buf;    /* [5 * q_heads * head_dim] f32 */
+    DsGpuBuf dkv_rot_bf16_buf; /* [5 * head_dim] u16 */
+    DsGpuBuf base_logits_buf;  /* [6 * vocab] f32 */
+    DsGpuBuf mbias_buf;        /* [vocab] f32 */
+    DsGpuBuf memb_buf;         /* [256] f32 */
+    DsGpuBuf greedy_ids_buf;   /* [max_chunk] s32 */
+    DsGpuBuf conf_out_buf;     /* [5] f32 */
+    DsGpuGraph draft_graph;
+} DsGpuDspark;
+
 struct DsEngine {
     DsModelConfig cfg;
+    int layer_start;
+    int layer_end;
     int active_layers;
+    int has_embed;
+    int has_readout;
     size_t gpu_weight_bytes;
     size_t gpu_total_alloc_bytes;
     DsGpuModule module;
@@ -293,23 +466,32 @@ struct DsEngine {
     DsGpuStream stream;
 
     DsGpuBuf zero_buf;
+    DsGpuBuf step_pos_buf;
+    int32_t *h_step_pos; int pin_step_pos;
+    int all_layers_vram;
+    int moe_layers_count;
+    DsGpuGraph stage_graphs[DS_MAX_SPEC_TOK + 1];
     DsGpuBuf grids_buf;
     DsGpuBuf rope_win_buf;
     DsGpuBuf rope_comp_buf;
     float *owned_rope_win;
     float *owned_rope_comp;
+    uint32_t *owned_engram_map;
 
     DsGpuMat embed;
     DsGpuBuf final_norm;
     DsGpuMat lm_head;
     DsGpuLayer layers[DS_MAX_LAYERS];
     DsGpuKvOwner kv_owners[DS_KV_OWNERS];
+    DsGpuIdxOwner idx_owners[DS_INDEX_OWNERS];
+    DsGpuDspark dspark;
 
     /* Chunk-scoped device workspace (sized for max_chunk tokens). */
     DsGpuBuf tok_ids_buf;
     DsGpuBuf x_hc_a, x_hc_b;
     DsGpuBuf carry_a, carry_b;
-    DsGpuBuf sub_buf, mix_buf, norm_buf, act_q_buf;
+    DsGpuBuf sub_buf, mix_buf, norm_buf, norm_q_buf, act_q_buf;
+    DsGpuBuf q_lora_buf, q_lora_norm_buf, wo_mid_buf;
     DsGpuBuf q_in_buf, kv_in_buf, q_rot_buf;
     DsGpuBuf stage_data_buf, stage_scales_buf;
     DsGpuBuf ckv_in_buf, cgate_in_buf;
@@ -325,16 +507,44 @@ struct DsEngine {
     DsGpuBuf moe_act_buf, moe_part_buf;
     DsGpuBuf readout_buf, logits_buf;
 
-    /* Host staging buffers for Ch 96 MoE routing & Engram row gather. */
-    int32_t *h_rids;
-    float *h_rwts;
-    int32_t *h_disp_tok;
-    float *h_disp_wt;
-    int32_t *h_disp_slot;
-    int32_t *h_tok_map;
-    uint8_t *h_miss_w;
-    uint8_t *h_miss_sc;
-    uint8_t *h_engram_pkt;
+    /* Tracked byte sizes for fast --zdr device zeroing. */
+    size_t act_q_bytes;
+    size_t max_comp_cap;
+    size_t max_miss_w_bytes;
+    size_t max_miss_sc_bytes;
+
+    /* Host staging buffers for Ch 96 MoE routing, Engram gather, PP=4 wire & speculative rollback. */
+    int32_t *h_rids;      int pin_rids;
+    float *h_rwts;        int pin_rwts;
+    int32_t *h_disp_tok;  int pin_disp_tok;
+    float *h_disp_wt;     int pin_disp_wt;
+    int32_t *h_disp_slot; int pin_disp_slot;
+    int32_t *h_tok_map;   int pin_tok_map;
+    uint8_t *h_miss_w;    int pin_miss_w;
+    uint8_t *h_miss_sc;   int pin_miss_sc;
+    uint8_t *h_engram_pkt;int pin_engram_pkt;
+
+    int32_t *h_pp_engram_rows; /* [max_chunk * 24] */
+    uint8_t *h_pp_scratch;     /* reusable pinned host staging for PP=4 pack/unpack */
+    int pin_pp_scratch;
+    size_t h_pp_scratch_cap;
+    DsGpuKernel pp_sg_kernel;
+    DsGpuKernel fused_k[8];
+    int ffn_prep_done;
+    int disp_ready;
+    DsGpuBuf pp_io_buf;
+    size_t pp_io_cap;
+
+    /* Speculative V<=6 on-GPU state backup for exact 0-ULP partial-acceptance rollback (zero SPDM PCIe). */
+    int spec_pending_pos;
+    int spec_pending_ntok;
+    int32_t spec_prev_last_tok[3];
+    DsGpuBuf spec_win_data_buf;    /* [DS_MAX_LAYERS * DS_MAX_SPEC_TOK * head_dim] */
+    DsGpuBuf spec_win_scales_buf;  /* [DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (head_dim / 32)] */
+    DsGpuBuf spec_ckv_buf;         /* [DS_KV_OWNERS * DS_MAX_SPEC_TOK * head_dim * sizeof(float)] */
+    DsGpuBuf spec_cgate_buf;       /* [DS_KV_OWNERS * DS_MAX_SPEC_TOK * head_dim * sizeof(float)] */
+    DsGpuBuf spec_prev_old_kv_buf; /* [DS_KV_OWNERS * head_dim * sizeof(float)] */
+    DsGpuBuf spec_prev_old_gate_buf;/* [DS_KV_OWNERS * head_dim * sizeof(float)] */
 
     /* Ch 96 #authority hot-cache state (`hot-cache.coax` / `hot-swap.coax`). */
     coax_t_DcConfig hot_cfg;
@@ -349,6 +559,7 @@ struct DsEngine {
 
     /* Sequence position & 4-gram Engram token lookback state. */
     int seq_len;
+    int max_seq_touched;
     int last_tok[3]; /* [t-1, t-2, t-3], -1 when absent */
     DsEngineStats stats;
 };
@@ -364,6 +575,8 @@ struct DsSnapshot {
     uint8_t *comp_scales_all;
     uint8_t *key_data_all;
     uint8_t *key_scales_all;
+    uint16_t *mtp_win_kv_all;
+    uint16_t *last_taps_bf16;
 };
 
 static int ds_matrix_needs_act_fp8(int qtype) {
@@ -442,24 +655,83 @@ static DsStatus ds_upload_vec(DsEngine *eng, const void *src, size_t bytes, cons
     return dsg_upload(*out, 0, src, bytes, eng->stream);
 }
 
-static DsStatus ds_launch_matvec(
+static void ds_host_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    {
+        volatile uint8_t *vp = (volatile uint8_t *)ptr;
+        size_t i;
+        for (i = 0; i < len; i++) vp[i] = 0u;
+    }
+}
+
+static DsStatus ds_launch_multi_matvec2(
+    DsEngine *eng, const DsGpuMat *mA, int rowsA, DsGpuBuf xA, DsGpuBuf outA,
+    const DsGpuMat *mB, int rowsB, DsGpuBuf xB, DsGpuBuf outB, int cols, int n_tok
+) {
+    int64_t rgA = (rowsA + 15) / 16, rgB = (rowsB + 15) / 16;
+    int64_t tiles = (n_tok + 7) / 8;
+    DsGpuArg a[14];
+    a[0] = dsg_arg_int(rowsA); a[1] = dsg_arg_int(rowsB);
+    a[2] = dsg_arg_int(cols);  a[3] = dsg_arg_int(n_tok);
+    a[4] = dsg_arg_int(mA->qtype); a[5] = dsg_arg_int(mB->qtype);
+    a[6] = dsg_arg_view(mA->w_buf, 0, mA->w_u16_count);
+    a[7] = dsg_arg_view(mA->sc_buf, 0, mA->sc_u8_count);
+    a[8] = dsg_arg_view(xA, 0, (int64_t)n_tok * cols);
+    a[9] = dsg_arg_view(outA, 0, (int64_t)n_tok * rowsA);
+    a[10] = dsg_arg_view(mB->w_buf, 0, mB->w_u16_count);
+    a[11] = dsg_arg_view(mB->sc_buf, 0, mB->sc_u8_count);
+    a[12] = dsg_arg_view(xB, 0, (int64_t)n_tok * cols);
+    a[13] = dsg_arg_view(outB, 0, (int64_t)n_tok * rowsB);
+    return dsg_launch(eng->stream, eng->fused_k[3], (rgA + rgB) * tiles, 128, a, 14);
+}
+
+static DsStatus ds_launch_quantize_act_fp8(
+    DsEngine *eng, int64_t n_blocks, DsGpuBuf x_f32_buf, size_t x_byte_off, int64_t elem_cnt
+) {
+    DsGpuArg qargs[3];
+    int64_t items = dsg_cuda_fast_tiling() ? ((n_blocks + 7) / 8) : n_blocks;
+    int thr = dsg_cuda_fast_tiling() ? 256 : G_DSK_THREADS[DSK_QUANTIZE_ACT_FP8];
+    qargs[0] = dsg_arg_int(n_blocks);
+    qargs[1] = dsg_arg_view(x_f32_buf, x_byte_off, elem_cnt);
+    qargs[2] = dsg_arg_view(eng->act_q_buf, 0, elem_cnt);
+    return dsg_launch(eng->stream, eng->kernels[DSK_QUANTIZE_ACT_FP8], items, thr, qargs, 3);
+}
+
+static DsStatus ds_launch_matvec_ex(
     DsEngine *eng, const DsGpuMat *mat, int rows, int cols, int n_tok,
-    DsGpuBuf x_f32_buf, size_t x_byte_off, DsGpuBuf out_buf, size_t out_byte_off
+    DsGpuBuf x_f32_buf, size_t x_byte_off, DsGpuBuf out_buf, size_t out_byte_off, int act_q_ready
 ) {
     DsGpuBuf xin = x_f32_buf;
     size_t xin_off = x_byte_off;
     DsStatus st;
     if (ds_matrix_needs_act_fp8(mat->qtype)) {
-        int64_t n_blocks = (int64_t)n_tok * (int64_t)(cols / 32);
-        DsGpuArg qargs[3];
-        qargs[0] = dsg_arg_int(n_blocks);
-        qargs[1] = dsg_arg_view(x_f32_buf, x_byte_off, (int64_t)n_tok * cols);
-        qargs[2] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_tok * cols);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_QUANTIZE_ACT_FP8], n_blocks,
-                        G_DSK_THREADS[DSK_QUANTIZE_ACT_FP8], qargs, 3);
-        if (st != DS_OK) return st;
+        if (!act_q_ready) {
+            int64_t n_blocks = (int64_t)n_tok * (int64_t)(cols / 32);
+            st = ds_launch_quantize_act_fp8(eng, n_blocks, x_f32_buf, x_byte_off, (int64_t)n_tok * cols);
+            if (st != DS_OK) return st;
+        }
         xin = eng->act_q_buf;
         xin_off = 0;
+    }
+    if (n_tok >= 1 &&
+        (mat->qtype == DS_QT_FP4_UE8M0 || mat->qtype == DS_QT_FP8_UE8M0 ||
+         mat->qtype == DS_QT_Q8_0 || mat->qtype == DS_QT_BF16)) {
+        int r_div = dsg_cuda_fast_tiling() ? 16 : 4;
+        int64_t row_groups = (rows + r_div - 1) / r_div;
+        int64_t tiles = (n_tok + 7) / 8;
+        int64_t items = row_groups * tiles;
+        DsGpuArg args[9];
+        args[0] = dsg_arg_int(rows);
+        args[1] = dsg_arg_int(cols);
+        args[2] = dsg_arg_int(n_tok);
+        args[3] = dsg_arg_int(mat->qtype);
+        args[4] = dsg_arg_view(mat->w_buf, 0, mat->w_u16_count);
+        args[5] = dsg_arg_view(mat->sc_buf, 0, mat->sc_u8_count);
+        args[6] = dsg_arg_view(eng->grids_buf, 0, 4384);
+        args[7] = dsg_arg_view(xin, xin_off, (int64_t)n_tok * cols);
+        args[8] = dsg_arg_view(out_buf, out_byte_off, (int64_t)n_tok * rows);
+        return dsg_launch(eng->stream, eng->kernels[DSK_MATVEC_TILE8], items,
+                          G_DSK_THREADS[DSK_MATVEC_TILE8], args, 9);
     }
     {
         int64_t row_groups = (rows + 3) / 4;
@@ -479,7 +751,58 @@ static DsStatus ds_launch_matvec(
     }
 }
 
-/* Re-seeds Ch 96 hot-expert residency and uploads initial resident slots to VRAM. */
+static DsStatus ds_launch_matvec(
+    DsEngine *eng, const DsGpuMat *mat, int rows, int cols, int n_tok,
+    DsGpuBuf x_f32_buf, size_t x_byte_off, DsGpuBuf out_buf, size_t out_byte_off
+) {
+    return ds_launch_matvec_ex(eng, mat, rows, cols, n_tok, x_f32_buf, x_byte_off, out_buf, out_byte_off, 0);
+}
+
+static DsStatus ds_launch_grouped_wo_a_ex(
+    DsEngine *eng, const DsGpuMat *wo_a, int o_groups, int o_lora, int g_dim, int n_tok,
+    DsGpuBuf x_f32_buf, DsGpuBuf out_buf, int act_q_ready
+) {
+    DsGpuBuf xin = x_f32_buf;
+    int rows = o_groups * o_lora;
+    int in_stride = o_groups * g_dim;
+    DsStatus st;
+    if (ds_matrix_needs_act_fp8(wo_a->qtype)) {
+        if (!act_q_ready) {
+            int64_t n_blocks = (int64_t)n_tok * (int64_t)(in_stride / 32);
+            st = ds_launch_quantize_act_fp8(eng, n_blocks, x_f32_buf, 0, (int64_t)n_tok * in_stride);
+            if (st != DS_OK) return st;
+        }
+        xin = eng->act_q_buf;
+    }
+    {
+        int r_div = dsg_cuda_fast_tiling() ? 16 : 4;
+        int64_t row_groups = (rows + r_div - 1) / r_div;
+        int64_t tiles = (n_tok + 7) / 8;
+        int64_t items = row_groups * tiles;
+        DsGpuArg args[10];
+        args[0] = dsg_arg_int(o_groups);
+        args[1] = dsg_arg_int(o_lora);
+        args[2] = dsg_arg_int(g_dim);
+        args[3] = dsg_arg_int(n_tok);
+        args[4] = dsg_arg_int(wo_a->qtype);
+        args[5] = dsg_arg_view(wo_a->w_buf, 0, wo_a->w_u16_count);
+        args[6] = dsg_arg_view(wo_a->sc_buf, 0, wo_a->sc_u8_count);
+        args[7] = dsg_arg_view(eng->grids_buf, 0, 4384);
+        args[8] = dsg_arg_view(xin, 0, (int64_t)n_tok * in_stride);
+        args[9] = dsg_arg_view(out_buf, 0, (int64_t)n_tok * rows);
+        return dsg_launch(eng->stream, eng->kernels[DSK_GROUPED_WO_A], items,
+                          G_DSK_THREADS[DSK_GROUPED_WO_A], args, 10);
+    }
+}
+
+static DsStatus ds_launch_grouped_wo_a(
+    DsEngine *eng, const DsGpuMat *wo_a, int o_groups, int o_lora, int g_dim, int n_tok,
+    DsGpuBuf x_f32_buf, DsGpuBuf out_buf
+) {
+    return ds_launch_grouped_wo_a_ex(eng, wo_a, o_groups, o_lora, g_dim, n_tok, x_f32_buf, out_buf, 0);
+}
+
+/* Re-seeds Ch 96 hot-expert residency and uploads only changed resident slots to VRAM. */
 static DsStatus ds_seed_hot_cache(DsEngine *eng) {
     const DsModelConfig *c = &eng->cfg;
     int64_t total_exp = (int64_t)eng->active_layers * c->n_experts;
@@ -495,44 +818,31 @@ static DsStatus ds_seed_hot_cache(DsEngine *eng) {
         return DS_ERR_ADMIT;
     }
     eng->hot_head = r.head;
-    if (c->vram_slots_per_layer > 0) {
-        coax_t_DcState st_coax;
-        coax_v_s64 v_prop = { eng->hot_work_s, total_slots };
-        coax_v_t_DcMove v_mv = { eng->hot_moves, total_slots };
-        coax_v_s64 v_sw = { eng->hot_work_h, total_slots };
-        coax_v_t_DcMove v_mw = { eng->hot_moves_w, total_slots };
-        coax_t_DcPlan pl;
-        int64_t m;
-        st_coax.head = eng->hot_head;
-        st_coax.heat = v_heat;
-        st_coax.slots = v_slots;
-        pl = dc_plan(eng->hot_cfg, st_coax, v_prop, v_mv, v_sw, v_mw, 0);
-        if (pl.status != COAX_DsStatus_ok) {
-            ds_set_err("dc_plan initial seed failed with status %u", (unsigned)pl.status);
-            return DS_ERR_ADMIT;
-        }
-        for (m = 0; m < pl.ticket.count; m++) {
-            int64_t slot_global = eng->hot_moves[m].slot;
-            int64_t key = eng->hot_moves[m].key;
-            int l = (int)(slot_global / c->vram_slots_per_layer);
-            int s = (int)(slot_global % c->vram_slots_per_layer);
-            int eid = (int)(key % c->n_experts);
+    if (c->vram_slots_per_layer > 0 && c->vram_slots_per_layer < c->n_experts) {
+        int local_l, s;
+        for (local_l = 0; local_l < eng->active_layers; local_l++) {
+            int l = eng->layer_start + local_l;
             DsGpuLayer *gl = &eng->layers[l];
-            if (gl->has_moe && gl->has_vram_w) {
-                DsStatus st = dsg_upload(gl->vram_experts_w, (size_t)s * gl->expert_stride_bytes,
-                                         gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                                         gl->expert_stride_bytes, eng->stream);
-                if (st != DS_OK) return st;
-                if (gl->has_vram_sc && gl->expert_scale_stride > 0) {
-                    st = dsg_upload(gl->vram_experts_sc, (size_t)s * gl->expert_scale_stride,
-                                     gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                     gl->expert_scale_stride, eng->stream);
+            if (!gl->has_moe || !gl->has_vram_w) continue;
+            for (s = 0; s < c->vram_slots_per_layer; s++) {
+                int64_t key = eng->hot_slots[(size_t)local_l * (size_t)c->vram_slots_per_layer + (size_t)s];
+                if (key < 0) continue;
+                int eid = (int)(key % c->n_experts);
+                if (eid >= 0 && eid < c->n_experts && gl->vram_slot_eids[s] != eid) {
+                    DsStatus st = dsg_upload(gl->vram_experts_w, (size_t)s * gl->expert_stride_bytes,
+                                             gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
+                                             gl->expert_stride_bytes, eng->stream);
                     if (st != DS_OK) return st;
+                    if (gl->has_vram_sc && gl->expert_scale_stride > 0) {
+                        st = dsg_upload(gl->vram_experts_sc, (size_t)s * gl->expert_scale_stride,
+                                         gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
+                                         gl->expert_scale_stride, eng->stream);
+                        if (st != DS_OK) return st;
+                    }
+                    gl->vram_slot_eids[s] = eid;
                 }
             }
         }
-        memcpy(eng->hot_slots, eng->hot_work_s, (size_t)total_slots * sizeof(int64_t));
-        eng->hot_head.revision += 1;
     }
     return DS_OK;
 }
@@ -547,6 +857,8 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     if (!eng) return DS_ERR_ARG;
     c = &eng->cfg;
     eng->seq_len = 0;
+    eng->spec_pending_pos = -1;
+    eng->spec_pending_ntok = 0;
     eng->last_tok[0] = -1;
     eng->last_tok[1] = -1;
     eng->last_tok[2] = -1;
@@ -565,12 +877,12 @@ DsStatus ds_engine_reset(DsEngine *eng) {
         return DS_ERR_MEMORY;
     }
     memset(init_scales, 0, (size_t)c->win_cap * (size_t)c->head_dim);
-    for (l = 0; l < eng->active_layers; l++) {
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
         st = dsg_upload(eng->layers[l].win_data, 0, init_scales, (size_t)c->win_cap * (size_t)c->head_dim, eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
     }
     memset(init_scales, 127, sc_bytes);
-    for (l = 0; l < eng->active_layers; l++) {
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
         st = dsg_upload(eng->layers[l].win_scales, 0, init_scales, sc_bytes, eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
     }
@@ -578,6 +890,13 @@ DsStatus ds_engine_reset(DsEngine *eng) {
         st = dsg_upload(eng->kv_owners[ow].old_kv, 0, zeros_f, (size_t)c->head_dim * sizeof(float), eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
         st = dsg_upload(eng->kv_owners[ow].old_gate, 0, zeros_f, (size_t)c->head_dim * sizeof(float), eng->stream);
+        if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
+    }
+    if (eng->dspark.active) {
+        size_t mtp_kv_b = (size_t)DS_DSPARK_LAYERS * (size_t)c->win_cap * (size_t)c->head_dim * sizeof(uint16_t);
+        st = dsg_zero_buf(eng->dspark.mtp_win_kv, mtp_kv_b, eng->stream);
+        if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
+        st = dsg_zero_buf(eng->dspark.last_taps_bf16, 3u * (size_t)c->dim * sizeof(uint16_t), eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
     }
     free(init_scales);
@@ -588,6 +907,425 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     return dsg_sync(eng->stream);
 }
 
+DsStatus ds_engine_zero_zdr(DsEngine *eng) {
+    const DsModelConfig *c;
+    size_t mc, dim, max_disp, max_attend, blocks_per_tok;
+    int ow, io;
+    DsStatus st;
+    if (!eng) return DS_ERR_ARG;
+    c = &eng->cfg;
+    mc = (size_t)c->max_chunk;
+    dim = (size_t)c->dim;
+    max_disp = mc * (size_t)c->top_k;
+    max_attend = (size_t)c->win_cap + (size_t)c->topk;
+    blocks_per_tok = (eng->max_comp_cap + (size_t)c->block_size - 1u) / (size_t)c->block_size;
+    if (blocks_per_tok < 1u) blocks_per_tok = 1u;
+
+    /* 1. Zero compressed MLA KV & Indexer key rings up to max_seq_touched (+ margin). */
+    {
+        int touched = eng->max_seq_touched > eng->seq_len ? eng->max_seq_touched : eng->seq_len;
+        int margin = touched + DS_MAX_SPEC_TOK + 64;
+        for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+            int r = eng->kv_owners[ow].ratio > 0 ? eng->kv_owners[ow].ratio : 1;
+            int rows = (margin + r - 1) / r;
+            if (rows > eng->kv_owners[ow].comp_cap || touched == 0) rows = eng->kv_owners[ow].comp_cap;
+            if (rows < 1) rows = 1;
+            if (dsg_zero_buf(eng->kv_owners[ow].comp_data, (size_t)rows * (size_t)(c->head_dim / 2), eng->stream) != DS_OK ||
+                dsg_zero_buf(eng->kv_owners[ow].comp_scales, (size_t)rows * (size_t)(c->head_dim / 16), eng->stream) != DS_OK ||
+                dsg_zero_buf(eng->kv_owners[ow].key_data, (size_t)rows * (size_t)(c->idx_dim / 2), eng->stream) != DS_OK ||
+                dsg_zero_buf(eng->kv_owners[ow].key_scales, (size_t)rows * (size_t)(c->idx_dim / 32), eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+        }
+    }
+
+    /* 2. Zero all chunk activation, attention, router, Engram & readout device buffers. */
+    if (dsg_zero_buf(eng->tok_ids_buf, mc * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->x_hc_a, mc * 4u * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->x_hc_b, mc * 4u * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->carry_a, mc * 4u * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->carry_b, mc * 4u * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->sub_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->mix_buf, mc * 24u * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->norm_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->norm_q_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->act_q_buf, eng->act_q_bytes, eng->stream) != DS_OK ||
+        (c->q_lora_rank > 0 &&
+         (dsg_zero_buf(eng->q_lora_buf, mc * (size_t)c->q_lora_rank * sizeof(float), eng->stream) != DS_OK ||
+          dsg_zero_buf(eng->q_lora_norm_buf, mc * (size_t)c->q_lora_rank * sizeof(float), eng->stream) != DS_OK)) ||
+        (c->o_groups > 0 &&
+         dsg_zero_buf(eng->wo_mid_buf, mc * (size_t)(c->o_groups * c->o_lora_rank) * sizeof(float), eng->stream) != DS_OK) ||
+        dsg_zero_buf(eng->q_in_buf, mc * (size_t)c->q_heads * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->kv_in_buf, mc * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->q_rot_buf, mc * (size_t)c->q_heads * (size_t)c->head_dim * sizeof(uint16_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->stage_data_buf, mc * (size_t)c->head_dim, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->stage_scales_buf, mc * (size_t)(c->head_dim / 32), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->ckv_in_buf, mc * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->cgate_in_buf, mc * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->iq_buf, mc * (size_t)c->idx_heads * (size_t)c->idx_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->iw_buf, mc * (size_t)c->idx_heads * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->scores_buf, mc * eng->max_comp_cap * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->cand_mask_buf, mc * eng->max_comp_cap, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->block_work_buf, mc * blocks_per_tok * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->heap_work_buf, mc * 2048u * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->picks_buf, mc * (size_t)c->topk * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->counts_buf, mc * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->attn_scores_work_buf, mc * (size_t)c->q_heads * max_attend * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->attn_out_buf, mc * (size_t)c->q_heads * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->branch_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->engram_pkt_buf, mc * 24u * 264u, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->engram_rows_f32_buf, mc * 6144u * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->engram_kv_buf, mc * 5u * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->shared_g_buf, mc * (size_t)c->shared_inter * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->shared_u_buf, mc * (size_t)c->shared_inter * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->shared_act_buf, mc * (size_t)c->shared_inter * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->shared_out_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rlogits_buf, mc * (size_t)c->n_experts * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rused_buf, mc * (size_t)c->n_experts, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rids_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rwts_buf, max_disp * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->disp_tok_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->disp_wt_buf, max_disp * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->disp_slot_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->tok_map_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->moe_act_buf, max_disp * (size_t)c->inter * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->moe_part_buf, max_disp * dim * sizeof(float), eng->stream) != DS_OK) {
+        return DS_ERR_DEVICE;
+    }
+    if (eng->has_readout) {
+        if (dsg_zero_buf(eng->readout_buf, dim * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->logits_buf, (size_t)c->vocab * sizeof(float), eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+    }
+    if (c->use_shared_idx_owners) {
+        for (io = 0; io < DS_INDEX_OWNERS; io++) {
+            if (dsg_zero_buf(eng->idx_owners[io].picks_buf, mc * (size_t)c->topk * sizeof(int32_t), eng->stream) != DS_OK ||
+                dsg_zero_buf(eng->idx_owners[io].counts_buf, mc * sizeof(int32_t), eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+        }
+    }
+    if (eng->dspark.active) {
+        if (dsg_zero_buf(eng->dspark.taps_bf16, mc * 3u * dim * sizeof(uint16_t), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.taps_f32, mc * 3u * dim * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.main_x_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.q_rot_f32_buf, 5u * (size_t)c->q_heads * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.dkv_rot_bf16_buf, 5u * (size_t)c->head_dim * sizeof(uint16_t), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.base_logits_buf, (size_t)DS_MAX_SPEC_TOK * (size_t)c->vocab * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.mbias_buf, (size_t)c->vocab * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.memb_buf, 256u * sizeof(float), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.greedy_ids_buf, mc * sizeof(int32_t), eng->stream) != DS_OK ||
+            dsg_zero_buf(eng->dspark.conf_out_buf, 5u * sizeof(float), eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+    }
+
+    /* 3. Volatile-wipe all host staging & speculative backup buffers. */
+    ds_host_secure_zero(eng->h_rids, max_disp * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_rwts, max_disp * sizeof(float));
+    ds_host_secure_zero(eng->h_disp_tok, max_disp * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_disp_wt, max_disp * sizeof(float));
+    ds_host_secure_zero(eng->h_disp_slot, max_disp * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_tok_map, max_disp * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_engram_pkt, mc * 24u * 264u);
+    ds_host_secure_zero(eng->h_pp_engram_rows, mc * 24u * sizeof(int32_t));
+    if (eng->h_pp_scratch && eng->h_pp_scratch_cap > 0) {
+        ds_host_secure_zero(eng->h_pp_scratch, eng->h_pp_scratch_cap);
+    }
+    if (eng->pp_io_buf && eng->pp_io_cap > 0) {
+        if (dsg_zero_buf(eng->pp_io_buf, eng->pp_io_cap, eng->stream) != DS_OK) return DS_ERR_DEVICE;
+    }
+    if (dsg_zero_buf(eng->spec_win_data_buf, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)c->head_dim, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->spec_win_scales_buf, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)(c->head_dim / 32), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->spec_ckv_buf, (size_t)DS_KV_OWNERS * DS_MAX_SPEC_TOK * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->spec_cgate_buf, (size_t)DS_KV_OWNERS * DS_MAX_SPEC_TOK * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->spec_prev_old_kv_buf, (size_t)DS_KV_OWNERS * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->spec_prev_old_gate_buf, (size_t)DS_KV_OWNERS * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK) {
+        return DS_ERR_DEVICE;
+    }
+
+    eng->max_seq_touched = 0;
+    st = ds_engine_reset(eng);
+    return st;
+}
+
+DsStatus ds_engine_verify_zdr_clean(DsEngine *eng) {
+    const DsModelConfig *c;
+    size_t wd_b, ws_b, x_b, cd_b;
+    uint8_t *buf = NULL;
+    size_t max_b, i;
+    int l, ow;
+    if (!eng) return DS_ERR_ARG;
+    c = &eng->cfg;
+    wd_b = (size_t)c->win_cap * (size_t)c->head_dim;
+    ws_b = (size_t)c->win_cap * (size_t)(c->head_dim / 32);
+    x_b  = 4u * (size_t)c->dim * sizeof(float);
+    cd_b = 16u * (size_t)(c->head_dim / 2);
+    max_b = wd_b > x_b ? wd_b : x_b;
+    if (cd_b > max_b) max_b = cd_b;
+    buf = (uint8_t *)malloc(max_b);
+    if (!buf) return DS_ERR_MEMORY;
+
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
+        if (dsg_download(buf, eng->layers[l].win_data, 0, wd_b, eng->stream) != DS_OK ||
+            dsg_sync(eng->stream) != DS_OK) { free(buf); return DS_ERR_DEVICE; }
+        for (i = 0; i < wd_b; i++) {
+            if (buf[i] != 0u) { free(buf); ds_set_err("ZDR audit: win_data nonzero on layer %d", l); return DS_ERR_ADMIT; }
+        }
+        if (dsg_download(buf, eng->layers[l].win_scales, 0, ws_b, eng->stream) != DS_OK ||
+            dsg_sync(eng->stream) != DS_OK) { free(buf); return DS_ERR_DEVICE; }
+        for (i = 0; i < ws_b; i++) {
+            if (buf[i] != 127u) { free(buf); ds_set_err("ZDR audit: win_scales != 127 on layer %d", l); return DS_ERR_ADMIT; }
+        }
+    }
+    for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+        size_t chk = (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->head_dim / 2);
+        if (chk > cd_b) chk = cd_b;
+        if (dsg_download(buf, eng->kv_owners[ow].comp_data, 0, chk, eng->stream) != DS_OK ||
+            dsg_sync(eng->stream) != DS_OK) { free(buf); return DS_ERR_DEVICE; }
+        for (i = 0; i < chk; i++) {
+            if (buf[i] != 0u) { free(buf); ds_set_err("ZDR audit: comp_data nonzero on owner %d", ow); return DS_ERR_ADMIT; }
+        }
+    }
+    if (dsg_download(buf, eng->x_hc_a, 0, x_b, eng->stream) != DS_OK ||
+        dsg_sync(eng->stream) != DS_OK) { free(buf); return DS_ERR_DEVICE; }
+    for (i = 0; i < x_b; i++) {
+        if (buf[i] != 0u) { free(buf); ds_set_err("ZDR audit: x_hc_a activation nonzero"); return DS_ERR_ADMIT; }
+    }
+    free(buf);
+    return (eng->seq_len == 0 && eng->last_tok[0] == -1) ? DS_OK : DS_ERR_ADMIT;
+}
+
+
+static void ds_free_layer_gpu(DsGpuLayer *gl) {
+    if (!gl) return;
+    dsg_free(gl->hc_attn_fn); dsg_free(gl->hc_attn_scale); dsg_free(gl->hc_attn_base);
+    dsg_free(gl->hc_ffn_fn);  dsg_free(gl->hc_ffn_scale);  dsg_free(gl->hc_ffn_base);
+    if (gl->has_engram) {
+        dsg_free(gl->engram_q); dsg_free(gl->engram_k); ds_free_mat(&gl->engram_wkv);
+    }
+    dsg_free(gl->attn_norm);
+    ds_free_mat(&gl->wq); ds_free_mat(&gl->wkv); ds_free_mat(&gl->wo);
+    ds_free_mat(&gl->wq_a); ds_free_mat(&gl->wq_b);
+    dsg_free(gl->q_norm); dsg_free(gl->kv_norm);
+    ds_free_mat(&gl->wo_a); ds_free_mat(&gl->wo_b);
+    dsg_free(gl->attn_sink);
+    if (gl->is_kv_owner) {
+        ds_free_mat(&gl->comp_wkv); ds_free_mat(&gl->comp_wgate);
+        dsg_free(gl->comp_norm); dsg_free(gl->idx_wk); dsg_free(gl->idx_knorm);
+    }
+    if (gl->has_indexer) {
+        ds_free_mat(&gl->idx_wq); ds_free_mat(&gl->idx_ww);
+    }
+    dsg_free(gl->ffn_norm);
+    ds_free_mat(&gl->shared_w1); ds_free_mat(&gl->shared_w3); ds_free_mat(&gl->shared_w2);
+    if (gl->has_moe) {
+        ds_free_mat(&gl->router_gate); dsg_free(gl->router_bias);
+        if (gl->has_vram_w) dsg_free(gl->vram_experts_w);
+        if (gl->has_vram_sc) dsg_free(gl->vram_experts_sc);
+    }
+    dsg_free(gl->win_data); dsg_free(gl->win_scales);
+    {
+        int gi;
+        for (gi = 0; gi <= DS_MAX_SPEC_TOK; gi++) {
+            dsg_graph_free(gl->pre_moe_graphs[gi]);
+            dsg_graph_free(gl->post_moe_hit_graphs[gi]);
+            gl->pre_moe_graphs[gi] = NULL;
+            gl->post_moe_hit_graphs[gi] = NULL;
+        }
+    }
+}
+
+static DsStatus ds_upload_layer_common(
+    DsEngine *eng, const DsModelConfig *cfg, const DsLayerWeights *lw,
+    int l_idx, int is_mtp, int n_exp_layer, int top_k_layer, int vram_slots, DsGpuLayer *gl
+) {
+    size_t hc_fn_bytes = 24u * 4u * (size_t)cfg->dim * sizeof(float);
+    int ow, s;
+
+    for (s = 0; s < 384; s++) gl->vram_slot_eids[s] = -1;
+
+    if (ds_upload_vec(eng, lw->hc_attn_fn, hc_fn_bytes, "hc_attn_fn", &gl->hc_attn_fn) != DS_OK ||
+        ds_upload_vec(eng, lw->hc_attn_scale, 3u * sizeof(float), "hc_attn_scale", &gl->hc_attn_scale) != DS_OK ||
+        ds_upload_vec(eng, lw->hc_attn_base, 24u * sizeof(float), "hc_attn_base", &gl->hc_attn_base) != DS_OK ||
+        ds_upload_vec(eng, lw->hc_ffn_fn, hc_fn_bytes, "hc_ffn_fn", &gl->hc_ffn_fn) != DS_OK ||
+        ds_upload_vec(eng, lw->hc_ffn_scale, 3u * sizeof(float), "hc_ffn_scale", &gl->hc_ffn_scale) != DS_OK ||
+        ds_upload_vec(eng, lw->hc_ffn_base, 24u * sizeof(float), "hc_ffn_base", &gl->hc_ffn_base) != DS_OK) {
+        return DS_ERR_ARG;
+    }
+
+    gl->has_engram = (!is_mtp) ? lw->has_engram : 0;
+    if (gl->has_engram) {
+        int sp = (cfg->engram_layers[2] < 0)
+            ? ((l_idx == cfg->engram_layers[1]) ? 1 : 0)
+            : ((l_idx >= 20) ? 1 : 0);
+        int erows = (cfg->engram_rows_per_slot[sp] > 0) ? cfg->engram_rows_per_slot[sp] : cfg->engram_rows_total;
+        size_t need_tbl = (cfg->engram_qtype == DS_QT_Q6_K)
+            ? ((size_t)erows * 210u)
+            : (lw->host_engram_scales ? ((size_t)erows * 256u) : ((size_t)erows * 264u));
+        if (!lw->host_engram_table || erows < 24 || lw->host_engram_bytes < need_tbl) {
+            ds_set_err("invalid host_engram_table on layer %d", l_idx);
+            return DS_ERR_ARG;
+        }
+        if (lw->host_engram_scales && lw->host_engram_scales_bytes < (size_t)erows * 8u) {
+            ds_set_err("invalid host_engram_scales on layer %d", l_idx);
+            return DS_ERR_ARG;
+        }
+        gl->engram_slot_pair = sp;
+        gl->engram_rows = erows;
+        gl->host_engram_table = lw->host_engram_table;
+        gl->host_engram_bytes = lw->host_engram_bytes;
+        gl->host_engram_scales = lw->host_engram_scales;
+        gl->host_engram_scales_bytes = lw->host_engram_scales_bytes;
+        if (ds_upload_vec(eng, lw->engram_q_bf16, 4u * (size_t)cfg->dim * 2u, "engram_q", &gl->engram_q) != DS_OK ||
+            ds_upload_vec(eng, lw->engram_k_bf16, 4u * (size_t)cfg->dim * 2u, "engram_k", &gl->engram_k) != DS_OK ||
+            ds_upload_mat(eng, &lw->engram_wkv, 5 * cfg->dim, 6144, 1, "engram.wkv", &gl->engram_wkv) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    }
+
+    if (ds_upload_vec(eng, lw->attn_norm_bf16, (size_t)cfg->dim * 2u, "attn_norm", &gl->attn_norm) != DS_OK ||
+        ds_upload_mat(eng, &lw->wkv, cfg->head_dim, cfg->dim, 1, "attn.wkv", &gl->wkv) != DS_OK ||
+        ds_upload_vec(eng, lw->attn_sink_f32, (size_t)cfg->q_heads * sizeof(float), "attn_sink", &gl->attn_sink) != DS_OK) {
+        return DS_ERR_ADMIT;
+    }
+    if (cfg->q_lora_rank > 0) {
+        if (ds_upload_mat(eng, &lw->wq_a, cfg->q_lora_rank, cfg->dim, 1, "attn.wq_a", &gl->wq_a) != DS_OK ||
+            ds_upload_vec(eng, lw->q_norm_bf16, (size_t)cfg->q_lora_rank * 2u, "attn.q_norm", &gl->q_norm) != DS_OK ||
+            ds_upload_mat(eng, &lw->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, 1, "attn.wq_b", &gl->wq_b) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    } else {
+        if (ds_upload_mat(eng, &lw->wq, cfg->q_heads * cfg->head_dim, cfg->dim, 1, "attn.wq", &gl->wq) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    }
+    if (cfg->has_kv_norm) {
+        if (ds_upload_vec(eng, lw->kv_norm_bf16, (size_t)cfg->head_dim * 2u, "attn.kv_norm", &gl->kv_norm) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    }
+    if (cfg->o_groups > 0) {
+        int g_dim = (cfg->q_heads * cfg->head_dim) / cfg->o_groups;
+        int o_mid = cfg->o_groups * cfg->o_lora_rank;
+        if (ds_upload_mat(eng, &lw->wo_a, o_mid, g_dim, 1, "attn.wo_a", &gl->wo_a) != DS_OK ||
+            ds_upload_mat(eng, &lw->wo_b, cfg->dim, o_mid, 1, "attn.wo_b", &gl->wo_b) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    } else {
+        if (ds_upload_mat(eng, &lw->wo, cfg->dim, cfg->q_heads * cfg->head_dim, 1, "attn.wo", &gl->wo) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    }
+
+    gl->is_kv_owner = (!is_mtp) ? lw->is_kv_owner : 0;
+    gl->kv_owner_slot = -1;
+    if (gl->is_kv_owner) {
+        for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+            if (cfg->kv_sources[ow] == l_idx) { gl->kv_owner_slot = ow; break; }
+        }
+        if (gl->kv_owner_slot < 0) {
+            ds_set_err("layer %d marked is_kv_owner but not in kv_sources", l_idx);
+            return DS_ERR_ARG;
+        }
+        if (ds_upload_mat(eng, &lw->comp_wkv, cfg->head_dim, cfg->dim, 1, "compressor.wkv", &gl->comp_wkv) != DS_OK ||
+            ds_upload_vec(eng, lw->comp_norm_bf16, (size_t)cfg->head_dim * 2u, "compressor.norm", &gl->comp_norm) != DS_OK ||
+            ds_upload_vec(eng, lw->idx_wk_bf16, (size_t)cfg->idx_dim * (size_t)cfg->head_dim * 2u, "indexer.wk", &gl->idx_wk) != DS_OK ||
+            ds_upload_vec(eng, lw->idx_knorm_bf16, (size_t)cfg->idx_dim * 2u, "indexer.k_norm", &gl->idx_knorm) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+        if (cfg->ratios[l_idx] == 2) {
+            if (ds_upload_mat(eng, &lw->comp_wgate, cfg->head_dim, cfg->dim, 1, "compressor.wgate", &gl->comp_wgate) != DS_OK) {
+                return DS_ERR_ADMIT;
+            }
+        }
+    }
+
+    gl->has_indexer = (!is_mtp) ? lw->has_indexer : 0;
+    if (gl->has_indexer) {
+        int iwq_cols = cfg->idx_uses_qrn ? cfg->q_lora_rank : cfg->dim;
+        if (ds_upload_mat(eng, &lw->idx_wq, cfg->idx_heads * cfg->idx_dim, iwq_cols, 1, "indexer.wq", &gl->idx_wq) != DS_OK ||
+            ds_upload_mat(eng, &lw->idx_ww, cfg->idx_heads, cfg->dim, 1, "indexer.weights_proj", &gl->idx_ww) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+    }
+
+    if (ds_upload_vec(eng, lw->ffn_norm_bf16, (size_t)cfg->dim * 2u, "ffn_norm", &gl->ffn_norm) != DS_OK ||
+        ds_upload_mat(eng, &lw->shared_w1, cfg->shared_inter, cfg->dim, 1, "shared.w1", &gl->shared_w1) != DS_OK ||
+        ds_upload_mat(eng, &lw->shared_w3, cfg->shared_inter, cfg->dim, 1, "shared.w3", &gl->shared_w3) != DS_OK ||
+        ds_upload_mat(eng, &lw->shared_w2, cfg->dim, cfg->shared_inter, 1, "shared.w2", &gl->shared_w2) != DS_OK) {
+        return DS_ERR_ADMIT;
+    }
+
+    gl->has_moe = lw->has_moe;
+    gl->moe_n_experts = n_exp_layer;
+    gl->moe_top_k = top_k_layer;
+    gl->all_experts_in_vram = (vram_slots >= n_exp_layer) ? 1 : 0;
+    if (lw->has_moe) {
+        if (lw->router_gate.qtype != DS_QT_BF16 && lw->router_gate.qtype != DS_QT_F32) {
+            ds_set_err("layer %d router_gate qtype=%d must stay >= BF16", l_idx, lw->router_gate.qtype);
+            return DS_ERR_ADMIT;
+        }
+        if (!lw->host_experts_w || lw->expert_stride_bytes == 0 || (lw->expert_stride_bytes & 1u) != 0u) {
+            ds_set_err("layer %d missing host_experts_w", l_idx);
+            return DS_ERR_ARG;
+        }
+        if (ds_upload_mat(eng, &lw->router_gate, n_exp_layer, cfg->dim, 1, "ffn.gate.weight", &gl->router_gate) != DS_OK ||
+            ds_upload_vec(eng, lw->router_bias_f32, (size_t)n_exp_layer * sizeof(float), "ffn.gate.bias", &gl->router_bias) != DS_OK) {
+            return DS_ERR_ADMIT;
+        }
+        gl->qtype_routed_gu = lw->qtype_routed_gu;
+        gl->qtype_routed_dn = lw->qtype_routed_dn;
+        gl->expert_stride_bytes = lw->expert_stride_bytes;
+        gl->expert_scale_stride = lw->expert_scale_stride;
+        gl->w3_byte_off = lw->w3_byte_off;
+        gl->w3_scale_off = lw->w3_scale_off;
+        gl->w2_byte_off = lw->w2_byte_off;
+        gl->w2_scale_off = lw->w2_scale_off;
+        gl->host_experts_w = lw->host_experts_w;
+        gl->host_experts_sc = lw->host_experts_sc;
+        if (vram_slots > 0) {
+            int eff_slots = vram_slots > n_exp_layer ? n_exp_layer : vram_slots;
+            if (ds_alloc_tracked(eng, (size_t)eff_slots * lw->expert_stride_bytes, 1, &gl->vram_experts_w) != DS_OK) {
+                return DS_ERR_MEMORY;
+            }
+            gl->has_vram_w = 1;
+            if (lw->expert_scale_stride > 0) {
+                if (ds_alloc_tracked(eng, (size_t)eff_slots * lw->expert_scale_stride, 1, &gl->vram_experts_sc) != DS_OK) {
+                    return DS_ERR_MEMORY;
+                }
+                gl->has_vram_sc = 1;
+            } else {
+                gl->vram_experts_sc = eng->zero_buf;
+            }
+            if (gl->all_experts_in_vram) {
+                if (dsg_upload(gl->vram_experts_w, 0, lw->host_experts_w,
+                               (size_t)n_exp_layer * lw->expert_stride_bytes, eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
+                if (gl->has_vram_sc && lw->expert_scale_stride > 0) {
+                    if (dsg_upload(gl->vram_experts_sc, 0, lw->host_experts_sc,
+                                   (size_t)n_exp_layer * lw->expert_scale_stride, eng->stream) != DS_OK) {
+                        return DS_ERR_DEVICE;
+                    }
+                }
+                for (s = 0; s < n_exp_layer; s++) gl->vram_slot_eids[s] = s;
+            }
+        } else {
+            gl->vram_experts_w = eng->zero_buf;
+            gl->vram_experts_sc = eng->zero_buf;
+        }
+    }
+
+    if (!is_mtp) {
+        if (ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)cfg->head_dim, 0, &gl->win_data) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32), 0, &gl->win_scales) != DS_OK) {
+            return DS_ERR_MEMORY;
+        }
+    }
+    return DS_OK;
+}
 
 DsStatus ds_engine_open(
     const DsModelConfig *cfg,
@@ -600,8 +1338,9 @@ DsStatus ds_engine_open(
     size_t gpu_total = 0;
     int gpu_unified = 0;
     uint32_t grids[4384];
+    int l_start, l_end, need_embed, need_readout;
     DsStatus st;
-    int l, ow;
+    int l, ow, io;
 
     if (!cfg || !weights || !kernel_image || kernel_image_bytes == 0 || !out_engine) {
         ds_set_err("null argument to ds_engine_open");
@@ -623,7 +1362,11 @@ DsStatus ds_engine_open(
         cfg->shared_inter < 32 || (cfg->shared_inter % 32) != 0 ||
         cfg->vocab < 2 || cfg->max_seq < 4 || cfg->max_chunk < 1 ||
         cfg->vram_slots_per_layer < 0 || cfg->vram_slots_per_layer > cfg->n_experts ||
-        (cfg->role != DS_ROLE_COLOCATED && cfg->role != DS_ROLE_PREFILL_L20 && cfg->role != DS_ROLE_DECODE)) {
+        (cfg->q_lora_rank != 0 && (cfg->q_lora_rank < 64 || (cfg->q_lora_rank % 64) != 0)) ||
+        (cfg->o_groups != 0 && (cfg->o_groups < 1 || cfg->o_lora_rank < 64 || (cfg->o_lora_rank % 32) != 0 ||
+                                ((cfg->q_heads * cfg->head_dim) % cfg->o_groups) != 0)) ||
+        (cfg->role != DS_ROLE_COLOCATED && cfg->role != DS_ROLE_PREFILL_L20 &&
+         cfg->role != DS_ROLE_DECODE && cfg->role != DS_ROLE_PP_STAGE)) {
         ds_set_err("invalid DsModelConfig dimensions or role");
         return DS_ERR_ARG;
     }
@@ -631,6 +1374,27 @@ DsStatus ds_engine_open(
         (cfg->candidate_source < 20 || cfg->candidate_source + 1 >= cfg->layers)) {
         ds_set_err("DS_ROLE_PREFILL_L20 requires candidate_source >= 20 and < layers - 1");
         return DS_ERR_ARG;
+    }
+
+    if (cfg->role == DS_ROLE_PP_STAGE) {
+        l_start = cfg->layer_start;
+        l_end = cfg->layer_end > 0 ? cfg->layer_end : cfg->layers;
+        if (l_start < 0 || l_end <= l_start || l_end > cfg->layers) {
+            ds_set_err("invalid PP stage layer_start=%d layer_end=%d", l_start, l_end);
+            return DS_ERR_ARG;
+        }
+        need_embed = (l_start == 0 || cfg->dspark_layers > 0 || cfg->has_embed) ? 1 : 0;
+        need_readout = (l_end == cfg->layers) ? 1 : 0;
+    } else if (cfg->role == DS_ROLE_PREFILL_L20) {
+        l_start = 0;
+        l_end = cfg->candidate_source + 1;
+        need_embed = 1;
+        need_readout = 0;
+    } else {
+        l_start = 0;
+        l_end = cfg->layers;
+        need_embed = 1;
+        need_readout = 1;
     }
 
     st = dsg_open_device(&gpu_total, &gpu_unified);
@@ -646,16 +1410,30 @@ DsStatus ds_engine_open(
     eng = (DsEngine *)calloc(1, sizeof(*eng));
     if (!eng) return DS_ERR_MEMORY;
     eng->cfg = *cfg;
-    eng->active_layers = (cfg->role == DS_ROLE_PREFILL_L20) ? (cfg->candidate_source + 1) : cfg->layers;
+    eng->layer_start = l_start;
+    eng->layer_end = l_end;
+    eng->active_layers = l_end - l_start;
+    eng->has_embed = need_embed;
+    eng->has_readout = need_readout;
+    eng->spec_pending_pos = -1;
+
+    if (weights->engram_token_map) {
+        eng->owned_engram_map = (uint32_t *)malloc((size_t)cfg->vocab * sizeof(uint32_t));
+        if (!eng->owned_engram_map) { ds_engine_close(eng); return DS_ERR_MEMORY; }
+        memcpy(eng->owned_engram_map, weights->engram_token_map, (size_t)cfg->vocab * sizeof(uint32_t));
+    }
 
     st = dsg_stream_create(&eng->stream);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
 
     st = dsg_compile(kernel_image, kernel_image_bytes, &eng->module, eng->kernels);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
+    dsg_try_load_pp_sg(eng->module, &eng->pp_sg_kernel);
+    dsg_try_load_fused(eng->module, eng->fused_k);
 
     st = ds_alloc_tracked(eng, 64, 0, &eng->zero_buf);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
+    (void)dsg_zero_buf(eng->zero_buf, 64, eng->stream);
 
     ds_fill_iq_grids_u32(grids);
     st = ds_upload_vec(eng, grids, sizeof(grids), "iq_grids", &eng->grids_buf);
@@ -690,10 +1468,11 @@ DsStatus ds_engine_open(
         if (st != DS_OK) { ds_engine_close(eng); return st; }
     }
 
-    /* Upload >= 8-bit embed; skip final_norm & lm_head on DS_ROLE_PREFILL_L20! */
-    st = ds_upload_mat(eng, &weights->embed, cfg->vocab, cfg->dim, 1, "embed.weight", &eng->embed);
-    if (st != DS_OK) { ds_engine_close(eng); return st; }
-    if (cfg->role != DS_ROLE_PREFILL_L20) {
+    if (need_embed) {
+        st = ds_upload_mat(eng, &weights->embed, cfg->vocab, cfg->dim, 1, "embed.weight", &eng->embed);
+        if (st != DS_OK) { ds_engine_close(eng); return st; }
+    }
+    if (need_readout) {
         st = ds_upload_vec(eng, weights->final_norm_bf16, (size_t)cfg->dim * 2u, "norm.weight", &eng->final_norm);
         if (st != DS_OK) { ds_engine_close(eng); return st; }
         st = ds_upload_mat(eng, &weights->lm_head, cfg->vocab, cfg->dim, 1, "head.weight", &eng->lm_head);
@@ -719,153 +1498,66 @@ DsStatus ds_engine_open(
         }
     }
 
-    /* Upload per-layer trunk tensors and allocate window KV + Ch 96 VRAM hot-expert buffers for active_layers. */
-    for (l = 0; l < eng->active_layers; l++) {
-        const DsLayerWeights *lw = &weights->layers[l];
-        DsGpuLayer *gl = &eng->layers[l];
-        size_t hc_fn_bytes = 24u * 4u * (size_t)cfg->dim * sizeof(float);
-
-        if (ds_upload_vec(eng, lw->hc_attn_fn, hc_fn_bytes, "hc_attn_fn", &gl->hc_attn_fn) != DS_OK ||
-            ds_upload_vec(eng, lw->hc_attn_scale, 3u * sizeof(float), "hc_attn_scale", &gl->hc_attn_scale) != DS_OK ||
-            ds_upload_vec(eng, lw->hc_attn_base, 24u * sizeof(float), "hc_attn_base", &gl->hc_attn_base) != DS_OK ||
-            ds_upload_vec(eng, lw->hc_ffn_fn, hc_fn_bytes, "hc_ffn_fn", &gl->hc_ffn_fn) != DS_OK ||
-            ds_upload_vec(eng, lw->hc_ffn_scale, 3u * sizeof(float), "hc_ffn_scale", &gl->hc_ffn_scale) != DS_OK ||
-            ds_upload_vec(eng, lw->hc_ffn_base, 24u * sizeof(float), "hc_ffn_base", &gl->hc_ffn_base) != DS_OK) {
-            ds_engine_close(eng);
-            return DS_ERR_ARG;
-        }
-
-        gl->has_engram = lw->has_engram;
-        if (lw->has_engram) {
-            int sp = (l >= 20) ? 1 : 0;
-            size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
-            if (!lw->host_engram_table || cfg->engram_rows_total < 24 ||
-                lw->host_engram_bytes < (size_t)cfg->engram_rows_total * row_b) {
-                ds_set_err("invalid host_engram_table on layer %d", l);
-                ds_engine_close(eng);
-                return DS_ERR_ARG;
-            }
-            gl->engram_slot_pair = sp;
-            gl->host_engram_table = lw->host_engram_table;
-            gl->host_engram_bytes = lw->host_engram_bytes;
-            if (ds_upload_vec(eng, lw->engram_q_bf16, 4u * (size_t)cfg->dim * 2u, "engram_q", &gl->engram_q) != DS_OK ||
-                ds_upload_vec(eng, lw->engram_k_bf16, 4u * (size_t)cfg->dim * 2u, "engram_k", &gl->engram_k) != DS_OK ||
-                ds_upload_mat(eng, &lw->engram_wkv, 5 * cfg->dim, 6144, 1, "engram.wkv", &gl->engram_wkv) != DS_OK) {
-                ds_engine_close(eng);
-                return DS_ERR_ADMIT;
-            }
-        }
-
-        if (ds_upload_vec(eng, lw->attn_norm_bf16, (size_t)cfg->dim * 2u, "attn_norm", &gl->attn_norm) != DS_OK ||
-            ds_upload_mat(eng, &lw->wq, cfg->q_heads * cfg->head_dim, cfg->dim, 1, "attn.wq", &gl->wq) != DS_OK ||
-            ds_upload_mat(eng, &lw->wkv, cfg->head_dim, cfg->dim, 1, "attn.wkv", &gl->wkv) != DS_OK ||
-            ds_upload_mat(eng, &lw->wo, cfg->dim, cfg->q_heads * cfg->head_dim, 1, "attn.wo", &gl->wo) != DS_OK ||
-            ds_upload_vec(eng, lw->attn_sink_f32, (size_t)cfg->q_heads * sizeof(float), "attn_sink", &gl->attn_sink) != DS_OK) {
-            ds_engine_close(eng);
-            return DS_ERR_ADMIT;
-        }
-
-        gl->is_kv_owner = lw->is_kv_owner;
-        gl->kv_owner_slot = -1;
-        if (lw->is_kv_owner) {
-            for (ow = 0; ow < DS_KV_OWNERS; ow++) {
-                if (cfg->kv_sources[ow] == l) { gl->kv_owner_slot = ow; break; }
-            }
-            if (gl->kv_owner_slot < 0) {
-                ds_set_err("layer %d marked is_kv_owner but not in kv_sources", l);
-                ds_engine_close(eng);
-                return DS_ERR_ARG;
-            }
-            if (ds_upload_mat(eng, &lw->comp_wkv, cfg->head_dim, cfg->dim, 1, "compressor.wkv", &gl->comp_wkv) != DS_OK ||
-                ds_upload_vec(eng, lw->comp_norm_bf16, (size_t)cfg->head_dim * 2u, "compressor.norm", &gl->comp_norm) != DS_OK ||
-                ds_upload_vec(eng, lw->idx_wk_bf16, (size_t)cfg->idx_dim * (size_t)cfg->head_dim * 2u, "indexer.wk", &gl->idx_wk) != DS_OK ||
-                ds_upload_vec(eng, lw->idx_knorm_bf16, (size_t)cfg->idx_dim * 2u, "indexer.k_norm", &gl->idx_knorm) != DS_OK) {
-                ds_engine_close(eng);
-                return DS_ERR_ADMIT;
-            }
-            if (cfg->ratios[l] == 2) {
-                if (ds_upload_mat(eng, &lw->comp_wgate, cfg->head_dim, cfg->dim, 1, "compressor.wgate", &gl->comp_wgate) != DS_OK) {
-                    ds_engine_close(eng);
-                    return DS_ERR_ADMIT;
-                }
-            }
-        }
-
-        gl->has_indexer = lw->has_indexer;
-        if (lw->has_indexer) {
-            if (ds_upload_mat(eng, &lw->idx_wq, cfg->idx_heads * cfg->idx_dim, cfg->dim, 1, "indexer.wq", &gl->idx_wq) != DS_OK ||
-                ds_upload_mat(eng, &lw->idx_ww, cfg->idx_heads, cfg->dim, 1, "indexer.weights_proj", &gl->idx_ww) != DS_OK) {
-                ds_engine_close(eng);
-                return DS_ERR_ADMIT;
-            }
-        }
-
-        if (ds_upload_vec(eng, lw->ffn_norm_bf16, (size_t)cfg->dim * 2u, "ffn_norm", &gl->ffn_norm) != DS_OK ||
-            ds_upload_mat(eng, &lw->shared_w1, cfg->shared_inter, cfg->dim, 1, "shared.w1", &gl->shared_w1) != DS_OK ||
-            ds_upload_mat(eng, &lw->shared_w3, cfg->shared_inter, cfg->dim, 1, "shared.w3", &gl->shared_w3) != DS_OK ||
-            ds_upload_mat(eng, &lw->shared_w2, cfg->dim, cfg->shared_inter, 1, "shared.w2", &gl->shared_w2) != DS_OK) {
-            ds_engine_close(eng);
-            return DS_ERR_ADMIT;
-        }
-
-        gl->has_moe = lw->has_moe;
-        if (lw->has_moe) {
-            if (lw->router_gate.qtype != DS_QT_BF16 && lw->router_gate.qtype != DS_QT_F32) {
-                ds_set_err("layer %d router_gate qtype=%d must stay >= BF16", l, lw->router_gate.qtype);
-                ds_engine_close(eng);
-                return DS_ERR_ADMIT;
-            }
-            if (!lw->host_experts_w || lw->expert_stride_bytes == 0 || (lw->expert_stride_bytes & 1u) != 0u) {
-                ds_set_err("layer %d missing host_experts_w", l);
-                ds_engine_close(eng);
-                return DS_ERR_ARG;
-            }
-            if (ds_upload_mat(eng, &lw->router_gate, cfg->n_experts, cfg->dim, 1, "ffn.gate.weight", &gl->router_gate) != DS_OK ||
-                ds_upload_vec(eng, lw->router_bias_f32, (size_t)cfg->n_experts * sizeof(float), "ffn.gate.bias", &gl->router_bias) != DS_OK) {
-                ds_engine_close(eng);
-                return DS_ERR_ADMIT;
-            }
-            gl->qtype_routed_gu = lw->qtype_routed_gu;
-            gl->qtype_routed_dn = lw->qtype_routed_dn;
-            gl->expert_stride_bytes = lw->expert_stride_bytes;
-            gl->expert_scale_stride = lw->expert_scale_stride;
-            gl->w3_byte_off = lw->w3_byte_off;
-            gl->w3_scale_off = lw->w3_scale_off;
-            gl->w2_byte_off = lw->w2_byte_off;
-            gl->w2_scale_off = lw->w2_scale_off;
-            gl->host_experts_w = lw->host_experts_w;
-            gl->host_experts_sc = lw->host_experts_sc;
-            if (cfg->vram_slots_per_layer > 0) {
-                if (ds_alloc_tracked(eng, (size_t)cfg->vram_slots_per_layer * lw->expert_stride_bytes, 1, &gl->vram_experts_w) != DS_OK) {
-                    ds_engine_close(eng);
-                    return DS_ERR_MEMORY;
-                }
-                gl->has_vram_w = 1;
-                if (lw->expert_scale_stride > 0) {
-                    if (ds_alloc_tracked(eng, (size_t)cfg->vram_slots_per_layer * lw->expert_scale_stride, 1, &gl->vram_experts_sc) != DS_OK) {
-                        ds_engine_close(eng);
-                        return DS_ERR_MEMORY;
-                    }
-                    gl->has_vram_sc = 1;
-                } else {
-                    gl->vram_experts_sc = eng->zero_buf;
-                }
-            } else {
-                gl->vram_experts_w = eng->zero_buf;
-                gl->vram_experts_sc = eng->zero_buf;
-            }
-        }
-
-        if (ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)cfg->head_dim, 0, &gl->win_data) != DS_OK ||
-            ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32), 0, &gl->win_scales) != DS_OK) {
-            ds_engine_close(eng);
-            return DS_ERR_MEMORY;
+    /* Upload per-layer trunk tensors and allocate window KV + Ch 96 VRAM hot-expert buffers for [l_start ..< l_end). */
+    eng->all_layers_vram = 1;
+    eng->moe_layers_count = 0;
+    for (l = l_start; l < l_end; l++) {
+        st = ds_upload_layer_common(
+            eng, cfg, &weights->layers[l], l, 0,
+            cfg->n_experts, cfg->top_k, cfg->vram_slots_per_layer, &eng->layers[l]
+        );
+        if (st != DS_OK) { ds_engine_close(eng); return st; }
+        if (eng->layers[l].has_moe) {
+            eng->moe_layers_count++;
+            if (!eng->layers[l].all_experts_in_vram) eng->all_layers_vram = 0;
         }
     }
 
-    /* Allocate chunk-scoped GPU workspace & host Ch 96 / Engram staging buffers. */
+    /* Optional 3-layer DSpark MTP (`mtp.0..2`) on colocated or PP=4 Stage 3. */
+    if (cfg->dspark_layers == DS_DSPARK_LAYERS && need_readout && need_embed) {
+        int dl;
+        int n_dexp = cfg->dspark_n_experts > 0 ? cfg->dspark_n_experts : 128;
+        int d_topk = cfg->dspark_top_k > 0 ? cfg->dspark_top_k : 3;
+        int m_rank = cfg->dspark_markov_rank > 0 ? cfg->dspark_markov_rank : 256;
+        size_t mc = (size_t)(cfg->max_chunk > DS_MAX_SPEC_TOK ? cfg->max_chunk : DS_MAX_SPEC_TOK);
+
+        if (ds_upload_mat(eng, &weights->dspark_main_proj, cfg->dim, 3 * cfg->dim, 1, "mtp.0.main_proj", &eng->dspark.main_proj) != DS_OK ||
+            ds_upload_vec(eng, weights->dspark_main_norm_bf16, (size_t)cfg->dim * 2u, "mtp.0.main_norm", &eng->dspark.main_norm) != DS_OK ||
+            ds_upload_vec(eng, weights->dspark_final_norm_bf16, (size_t)cfg->dim * 2u, "mtp.2.norm", &eng->dspark.final_norm) != DS_OK ||
+            ds_upload_vec(eng, weights->dspark_markov_embed_bf16, (size_t)cfg->vocab * (size_t)m_rank * 2u, "mtp.2.markov_head.embed", &eng->dspark.markov_embed) != DS_OK ||
+            ds_upload_mat(eng, &weights->dspark_markov_head, cfg->vocab, m_rank, 1, "mtp.2.markov_head.head", &eng->dspark.markov_head) != DS_OK ||
+            ds_upload_vec(eng, weights->dspark_conf_proj_bf16, (size_t)(cfg->dim + m_rank) * 2u, "mtp.2.confidence_head.proj", &eng->dspark.conf_proj) != DS_OK) {
+            ds_engine_close(eng);
+            return DS_ERR_ADMIT;
+        }
+        for (dl = 0; dl < DS_DSPARK_LAYERS; dl++) {
+            st = ds_upload_layer_common(
+                eng, cfg, &weights->dspark_layers[dl], 40 + dl, 1,
+                n_dexp, d_topk, n_dexp, &eng->dspark.layers[dl]
+            );
+            if (st != DS_OK) { ds_engine_close(eng); return st; }
+        }
+        if (ds_alloc_tracked(eng, (size_t)DS_DSPARK_LAYERS * (size_t)cfg->win_cap * (size_t)cfg->head_dim * sizeof(uint16_t), 0, &eng->dspark.mtp_win_kv) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 3u * (size_t)cfg->dim * sizeof(uint16_t), 0, &eng->dspark.taps_bf16) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 3u * (size_t)cfg->dim * sizeof(float), 0, &eng->dspark.taps_f32) != DS_OK ||
+            ds_alloc_tracked(eng, 3u * (size_t)cfg->dim * sizeof(uint16_t), 0, &eng->dspark.last_taps_bf16) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->dim * sizeof(float), 0, &eng->dspark.main_x_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 5u * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->dspark.q_rot_f32_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 5u * (size_t)cfg->head_dim * sizeof(uint16_t), 0, &eng->dspark.dkv_rot_bf16_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_MAX_SPEC_TOK * (size_t)cfg->vocab * sizeof(float), 0, &eng->dspark.base_logits_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)cfg->vocab * sizeof(float), 0, &eng->dspark.mbias_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)m_rank * sizeof(float), 0, &eng->dspark.memb_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * sizeof(int32_t), 0, &eng->dspark.greedy_ids_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 5u * sizeof(float), 0, &eng->dspark.conf_out_buf) != DS_OK) {
+            ds_engine_close(eng);
+            return DS_ERR_MEMORY;
+        }
+        eng->dspark.active = 1;
+    }
+
+    /* Allocate chunk-scoped GPU workspace & host Ch 96 / Engram / PP=4 / speculative staging buffers. */
     {
-        size_t mc = (size_t)cfg->max_chunk;
+        size_t mc = (size_t)(cfg->max_chunk >= DS_MAX_SPEC_TOK ? cfg->max_chunk : DS_MAX_SPEC_TOK);
         size_t dim = (size_t)cfg->dim;
         size_t max_in_cols = dim;
         size_t max_comp = 1;
@@ -876,13 +1568,18 @@ DsStatus ds_engine_open(
         size_t max_attend;
         size_t blocks_per_tok;
 
+        eng->cfg.max_chunk = (int)mc;
         if ((size_t)(cfg->q_heads * cfg->head_dim) > max_in_cols) max_in_cols = (size_t)(cfg->q_heads * cfg->head_dim);
         if ((size_t)cfg->shared_inter > max_in_cols) max_in_cols = (size_t)cfg->shared_inter;
+        if (cfg->o_groups > 0 && (size_t)(cfg->o_groups * cfg->o_lora_rank) > max_in_cols) {
+            max_in_cols = (size_t)(cfg->o_groups * cfg->o_lora_rank);
+        }
+        if (3u * dim > max_in_cols) max_in_cols = 3u * dim;
         if (6144u > max_in_cols) max_in_cols = 6144u;
         for (ow = 0; ow < DS_KV_OWNERS; ow++) {
             if ((size_t)eng->kv_owners[ow].comp_cap > max_comp) max_comp = (size_t)eng->kv_owners[ow].comp_cap;
         }
-        for (l = 0; l < eng->active_layers; l++) {
+        for (l = l_start; l < l_end; l++) {
             if (eng->layers[l].has_moe) {
                 if (eng->layers[l].expert_stride_bytes > max_exp_stride) max_exp_stride = eng->layers[l].expert_stride_bytes;
                 if (eng->layers[l].expert_scale_stride > max_exp_sc) max_exp_sc = eng->layers[l].expert_scale_stride;
@@ -896,6 +1593,18 @@ DsStatus ds_engine_open(
         if (blocks_per_tok < 1u) blocks_per_tok = 1u;
         if (max_miss < 1u) max_miss = 1u;
 
+        eng->act_q_bytes = act_q_elems * sizeof(float);
+        eng->max_comp_cap = max_comp;
+        if (cfg->vram_slots_per_layer < cfg->n_experts) {
+            eng->max_miss_w_bytes = max_miss * max_exp_stride;
+            eng->max_miss_sc_bytes = max_miss * max_exp_sc;
+        } else {
+            eng->max_miss_w_bytes = 64u;
+            eng->max_miss_sc_bytes = 64u;
+        }
+        if (eng->max_miss_w_bytes < 64u) eng->max_miss_w_bytes = 64u;
+        if (eng->max_miss_sc_bytes < 64u) eng->max_miss_sc_bytes = 64u;
+
         if (ds_alloc_tracked(eng, mc * sizeof(int32_t), 0, &eng->tok_ids_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 4u * dim * sizeof(float), 0, &eng->x_hc_a) != DS_OK ||
             ds_alloc_tracked(eng, mc * 4u * dim * sizeof(float), 0, &eng->x_hc_b) != DS_OK ||
@@ -904,7 +1613,13 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->sub_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 24u * sizeof(float), 0, &eng->mix_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->norm_buf) != DS_OK ||
-            ds_alloc_tracked(eng, act_q_elems * sizeof(float), 0, &eng->act_q_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->norm_q_buf) != DS_OK ||
+            ds_alloc_tracked(eng, eng->act_q_bytes, 0, &eng->act_q_buf) != DS_OK ||
+            (cfg->q_lora_rank > 0 &&
+             (ds_alloc_tracked(eng, mc * (size_t)cfg->q_lora_rank * sizeof(float), 0, &eng->q_lora_buf) != DS_OK ||
+              ds_alloc_tracked(eng, mc * (size_t)cfg->q_lora_rank * sizeof(float), 0, &eng->q_lora_norm_buf) != DS_OK)) ||
+            (cfg->o_groups > 0 &&
+             ds_alloc_tracked(eng, mc * (size_t)(cfg->o_groups * cfg->o_lora_rank) * sizeof(float), 0, &eng->wo_mid_buf) != DS_OK) ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->q_in_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->head_dim * sizeof(float), 0, &eng->kv_in_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(uint16_t), 0, &eng->q_rot_buf) != DS_OK ||
@@ -923,7 +1638,8 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * max_attend * sizeof(float), 0, &eng->attn_scores_work_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->attn_out_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->branch_buf) != DS_OK ||
-            ds_alloc_tracked(eng, mc * 24u * 264u, 0, &eng->engram_pkt_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 16u, 0, &eng->step_pos_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 2u * mc * 24u * 264u, 0, &eng->engram_pkt_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 6144u * sizeof(float), 0, &eng->engram_rows_f32_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 5u * dim * sizeof(float), 0, &eng->engram_kv_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->shared_inter * sizeof(float), 0, &eng->shared_g_buf) != DS_OK ||
@@ -938,28 +1654,52 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, max_disp * sizeof(float), 0, &eng->disp_wt_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->disp_slot_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->tok_map_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_miss * max_exp_stride, 0, &eng->miss_w_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_miss * max_exp_sc, 0, &eng->miss_sc_buf) != DS_OK ||
+            ds_alloc_tracked(eng, eng->max_miss_w_bytes, 0, &eng->miss_w_buf) != DS_OK ||
+            ds_alloc_tracked(eng, eng->max_miss_sc_bytes, 0, &eng->miss_sc_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * (size_t)cfg->inter * sizeof(float), 0, &eng->moe_act_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * dim * sizeof(float), 0, &eng->moe_part_buf) != DS_OK ||
-            (cfg->role != DS_ROLE_PREFILL_L20 &&
-             (ds_alloc_tracked(eng, dim * sizeof(float), 0, &eng->readout_buf) != DS_OK ||
-              ds_alloc_tracked(eng, (size_t)cfg->vocab * sizeof(float), 0, &eng->logits_buf) != DS_OK))) {
+            (need_readout &&
+             (ds_alloc_tracked(eng, (size_t)DS_MAX_SPEC_TOK * dim * sizeof(float), 0, &eng->readout_buf) != DS_OK ||
+              ds_alloc_tracked(eng, (size_t)DS_MAX_SPEC_TOK * (size_t)cfg->vocab * sizeof(float), 0, &eng->logits_buf) != DS_OK))) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
+        if (cfg->use_shared_idx_owners) {
+            for (io = 0; io < DS_INDEX_OWNERS; io++) {
+                if (ds_alloc_tracked(eng, mc * (size_t)cfg->topk * sizeof(int32_t), 0, &eng->idx_owners[io].picks_buf) != DS_OK ||
+                    ds_alloc_tracked(eng, mc * sizeof(int32_t), 0, &eng->idx_owners[io].counts_buf) != DS_OK) {
+                    ds_engine_close(eng);
+                    return DS_ERR_MEMORY;
+                }
+            }
+        }
 
-        eng->h_rids = (int32_t *)malloc(max_disp * sizeof(int32_t));
-        eng->h_rwts = (float *)malloc(max_disp * sizeof(float));
-        eng->h_disp_tok = (int32_t *)malloc(max_disp * sizeof(int32_t));
-        eng->h_disp_wt = (float *)malloc(max_disp * sizeof(float));
-        eng->h_disp_slot = (int32_t *)malloc(max_disp * sizeof(int32_t));
-        eng->h_tok_map = (int32_t *)malloc(max_disp * sizeof(int32_t));
-        eng->h_miss_w = (uint8_t *)malloc(max_miss * max_exp_stride);
-        eng->h_miss_sc = (uint8_t *)malloc(max_miss * max_exp_sc);
-        eng->h_engram_pkt = (uint8_t *)malloc(mc * 24u * 264u);
-        if (!eng->h_rids || !eng->h_rwts || !eng->h_disp_tok || !eng->h_disp_wt ||
-            !eng->h_disp_slot || !eng->h_tok_map || !eng->h_miss_w || !eng->h_miss_sc || !eng->h_engram_pkt) {
+        eng->h_rids      = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_rids);
+        eng->h_rwts      = (float *)dsg_host_alloc(max_disp * sizeof(float), &eng->pin_rwts);
+        eng->h_disp_tok  = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_disp_tok);
+        eng->h_disp_wt   = (float *)dsg_host_alloc(max_disp * sizeof(float), &eng->pin_disp_wt);
+        eng->h_disp_slot = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_disp_slot);
+        eng->h_tok_map   = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_tok_map);
+        /* Only allocate large miss staging on host when hot-cache misses can actually occur! */
+        {
+            int can_miss = (cfg->vram_slots_per_layer < cfg->n_experts) ? 1 : 0;
+            size_t mw_b = can_miss ? eng->max_miss_w_bytes : 64u;
+            size_t ms_b = can_miss ? eng->max_miss_sc_bytes : 64u;
+            eng->h_miss_w  = (uint8_t *)dsg_host_alloc(mw_b, &eng->pin_miss_w);
+            eng->h_miss_sc = (uint8_t *)dsg_host_alloc(ms_b, &eng->pin_miss_sc);
+        }
+        eng->h_engram_pkt = (uint8_t *)dsg_host_alloc(2u * mc * 24u * 264u, &eng->pin_engram_pkt);
+        eng->h_step_pos = (int32_t *)dsg_host_alloc(512u, &eng->pin_step_pos);
+        eng->h_pp_engram_rows = (int32_t *)calloc(mc * 24u, sizeof(int32_t));
+        if (ds_alloc_tracked(eng, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim, 0, &eng->spec_win_data_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)(cfg->head_dim / 32), 0, &eng->spec_win_scales_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_ckv_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_cgate_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_prev_old_kv_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_prev_old_gate_buf) != DS_OK ||
+            !eng->h_rids || !eng->h_rwts || !eng->h_disp_tok || !eng->h_disp_wt ||
+            !eng->h_disp_slot || !eng->h_tok_map || !eng->h_miss_w || !eng->h_miss_sc ||
+            !eng->h_engram_pkt || !eng->h_step_pos || !eng->h_pp_engram_rows) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
@@ -992,11 +1732,12 @@ DsStatus ds_engine_open(
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
-        for (l = 0; l < eng->active_layers; l++) {
+        for (l = l_start; l < l_end; l++) {
+            int local_l = l - l_start;
             int e;
             const uint16_t *ih = weights->layers[l].initial_heat;
             for (e = 0; e < cfg->n_experts; e++) {
-                eng->hot_init_profile[l * cfg->n_experts + e] = ih ? (int64_t)ih[e] : (int64_t)(cfg->n_experts - e);
+                eng->hot_init_profile[local_l * cfg->n_experts + e] = ih ? (int64_t)ih[e] : (int64_t)(cfg->n_experts - e);
             }
         }
     }
@@ -1009,46 +1750,56 @@ DsStatus ds_engine_open(
 }
 
 void ds_engine_close(DsEngine *eng) {
-    int l, ow;
+    int l, ow, io, dl;
     if (!eng) return;
     ds_free_mat(&eng->embed);
     dsg_free(eng->final_norm);
     ds_free_mat(&eng->lm_head);
-    for (l = 0; l < eng->active_layers; l++) {
-        DsGpuLayer *gl = &eng->layers[l];
-        dsg_free(gl->hc_attn_fn); dsg_free(gl->hc_attn_scale); dsg_free(gl->hc_attn_base);
-        dsg_free(gl->hc_ffn_fn);  dsg_free(gl->hc_ffn_scale);  dsg_free(gl->hc_ffn_base);
-        if (gl->has_engram) {
-            dsg_free(gl->engram_q); dsg_free(gl->engram_k); ds_free_mat(&gl->engram_wkv);
-        }
-        dsg_free(gl->attn_norm);
-        ds_free_mat(&gl->wq); ds_free_mat(&gl->wkv); ds_free_mat(&gl->wo);
-        dsg_free(gl->attn_sink);
-        if (gl->is_kv_owner) {
-            ds_free_mat(&gl->comp_wkv); ds_free_mat(&gl->comp_wgate);
-            dsg_free(gl->comp_norm); dsg_free(gl->idx_wk); dsg_free(gl->idx_knorm);
-        }
-        if (gl->has_indexer) {
-            ds_free_mat(&gl->idx_wq); ds_free_mat(&gl->idx_ww);
-        }
-        dsg_free(gl->ffn_norm);
-        ds_free_mat(&gl->shared_w1); ds_free_mat(&gl->shared_w3); ds_free_mat(&gl->shared_w2);
-        if (gl->has_moe) {
-            ds_free_mat(&gl->router_gate); dsg_free(gl->router_bias);
-            if (gl->has_vram_w) dsg_free(gl->vram_experts_w);
-            if (gl->has_vram_sc) dsg_free(gl->vram_experts_sc);
-        }
-        dsg_free(gl->win_data); dsg_free(gl->win_scales);
+    for (l = 0; l < DS_MAX_LAYERS; l++) {
+        ds_free_layer_gpu(&eng->layers[l]);
     }
     for (ow = 0; ow < DS_KV_OWNERS; ow++) {
         dsg_free(eng->kv_owners[ow].old_kv); dsg_free(eng->kv_owners[ow].old_gate);
         dsg_free(eng->kv_owners[ow].comp_data); dsg_free(eng->kv_owners[ow].comp_scales);
         dsg_free(eng->kv_owners[ow].key_data); dsg_free(eng->kv_owners[ow].key_scales);
     }
+    for (io = 0; io < DS_INDEX_OWNERS; io++) {
+        dsg_free(eng->idx_owners[io].picks_buf);
+        dsg_free(eng->idx_owners[io].counts_buf);
+    }
+    if (eng->dspark.active || eng->dspark.main_proj.w_buf) {
+        ds_free_mat(&eng->dspark.main_proj);
+        dsg_free(eng->dspark.main_norm);
+        dsg_free(eng->dspark.final_norm);
+        dsg_free(eng->dspark.markov_embed);
+        ds_free_mat(&eng->dspark.markov_head);
+        dsg_free(eng->dspark.conf_proj);
+        for (dl = 0; dl < DS_DSPARK_LAYERS; dl++) {
+            ds_free_layer_gpu(&eng->dspark.layers[dl]);
+        }
+        dsg_free(eng->dspark.mtp_win_kv);
+        dsg_free(eng->dspark.taps_bf16);
+        dsg_free(eng->dspark.taps_f32);
+        dsg_free(eng->dspark.last_taps_bf16);
+        dsg_free(eng->dspark.main_x_buf);
+        dsg_free(eng->dspark.q_rot_f32_buf);
+        dsg_free(eng->dspark.dkv_rot_bf16_buf);
+        dsg_free(eng->dspark.base_logits_buf);
+        dsg_free(eng->dspark.mbias_buf);
+        dsg_free(eng->dspark.memb_buf);
+        dsg_free(eng->dspark.greedy_ids_buf);
+        dsg_free(eng->dspark.conf_out_buf);
+        dsg_graph_free(eng->dspark.draft_graph);
+    }
+    for (l = 0; l <= DS_MAX_SPEC_TOK; l++) {
+        dsg_graph_free(eng->stage_graphs[l]);
+    }
+    dsg_free(eng->step_pos_buf);
     dsg_free(eng->tok_ids_buf);
     dsg_free(eng->x_hc_a); dsg_free(eng->x_hc_b);
     dsg_free(eng->carry_a); dsg_free(eng->carry_b);
-    dsg_free(eng->sub_buf); dsg_free(eng->mix_buf); dsg_free(eng->norm_buf); dsg_free(eng->act_q_buf);
+    dsg_free(eng->sub_buf); dsg_free(eng->mix_buf); dsg_free(eng->norm_buf); dsg_free(eng->norm_q_buf); dsg_free(eng->act_q_buf);
+    dsg_free(eng->q_lora_buf); dsg_free(eng->q_lora_norm_buf); dsg_free(eng->wo_mid_buf);
     dsg_free(eng->q_in_buf); dsg_free(eng->kv_in_buf); dsg_free(eng->q_rot_buf);
     dsg_free(eng->stage_data_buf); dsg_free(eng->stage_scales_buf);
     dsg_free(eng->ckv_in_buf); dsg_free(eng->cgate_in_buf);
@@ -1064,15 +1815,28 @@ void ds_engine_close(DsEngine *eng) {
     dsg_free(eng->moe_act_buf); dsg_free(eng->moe_part_buf);
     dsg_free(eng->readout_buf); dsg_free(eng->logits_buf);
     dsg_free(eng->grids_buf); dsg_free(eng->rope_win_buf); dsg_free(eng->rope_comp_buf);
+    dsg_free(eng->spec_win_data_buf); dsg_free(eng->spec_win_scales_buf);
+    dsg_free(eng->spec_ckv_buf); dsg_free(eng->spec_cgate_buf);
+    dsg_free(eng->spec_prev_old_kv_buf); dsg_free(eng->spec_prev_old_gate_buf);
+    dsg_free(eng->pp_io_buf);
     dsg_free(eng->zero_buf);
 
     dsg_unload(eng->module, eng->kernels);
     dsg_stream_destroy(eng->stream);
 
-    free(eng->owned_rope_win); free(eng->owned_rope_comp);
-    free(eng->h_rids); free(eng->h_rwts);
-    free(eng->h_disp_tok); free(eng->h_disp_wt); free(eng->h_disp_slot); free(eng->h_tok_map);
-    free(eng->h_miss_w); free(eng->h_miss_sc); free(eng->h_engram_pkt);
+    free(eng->owned_rope_win); free(eng->owned_rope_comp); free(eng->owned_engram_map);
+    dsg_host_free(eng->h_rids, eng->pin_rids);
+    dsg_host_free(eng->h_rwts, eng->pin_rwts);
+    dsg_host_free(eng->h_disp_tok, eng->pin_disp_tok);
+    dsg_host_free(eng->h_disp_wt, eng->pin_disp_wt);
+    dsg_host_free(eng->h_disp_slot, eng->pin_disp_slot);
+    dsg_host_free(eng->h_tok_map, eng->pin_tok_map);
+    dsg_host_free(eng->h_miss_w, eng->pin_miss_w);
+    dsg_host_free(eng->h_miss_sc, eng->pin_miss_sc);
+    dsg_host_free(eng->h_engram_pkt, eng->pin_engram_pkt);
+    dsg_host_free(eng->h_step_pos, eng->pin_step_pos);
+    free(eng->h_pp_engram_rows);
+    dsg_host_free(eng->h_pp_scratch, eng->pin_pp_scratch);
     free(eng->hot_heat); free(eng->hot_slots); free(eng->hot_work_h); free(eng->hot_work_s);
     free(eng->hot_moves); free(eng->hot_moves_w); free(eng->hot_init_profile);
     free(eng);
@@ -1098,318 +1862,147 @@ void ds_engine_stats(const DsEngine *eng, DsEngineStats *out_stats) {
     out_stats->gpu_total_alloc_bytes = eng->gpu_total_alloc_bytes;
 }
 
-/* Executes one layer `l` on `n_sub` active tokens starting at `pos_base` (`active_off` inside chunk). */
-static DsStatus ds_run_layer_span(
+static int ds_map_engram_tok(const DsEngine *eng, int raw_t) {
+    if (raw_t < 0) return 2;
+    if (eng->owned_engram_map && raw_t < eng->cfg.vocab) {
+        return (int)eng->owned_engram_map[raw_t];
+    }
+    return raw_t % 99092;
+}
+
+static void ds_compute_engram_rows24_span(
+    const DsEngine *eng,
+    const int32_t *chunk_tokens,
+    int chunk_start_pos,
+    const int32_t *all_prompt_tokens,
+    int active_off,
+    int n_sub,
+    int slot_pair,
+    int total_rows,
+    int32_t *out_rows /* [n_sub * 24] */
+) {
+    int pos_base = chunk_start_pos + active_off;
+    int t, b;
+    for (t = 0; t < n_sub; t++) {
+        int gpos = pos_base + t;
+        int look[4];
+        coax_v_s32 v_r24 = { out_rows + t * 24, 24 };
+        int blocked = 0;
+        for (b = 0; b < 4; b++) {
+            int p = gpos - b;
+            int raw_t = -1;
+            if (all_prompt_tokens && p >= 0) {
+                raw_t = (int)all_prompt_tokens[p];
+            } else if (chunk_tokens && chunk_start_pos == eng->seq_len) {
+                int rel = (active_off + t) - b;
+                if (rel >= 0) raw_t = (int)chunk_tokens[rel];
+                else if (-rel - 1 < 3) raw_t = eng->last_tok[-rel - 1];
+            }
+            if (raw_t < 0) blocked = 1;
+            look[b] = blocked ? 2 : ds_map_engram_tok(eng, raw_t);
+        }
+        (void)ds_coax_engram_rows24(look[0], look[1], look[2], look[3], slot_pair, total_rows, v_r24);
+    }
+}
+
+static DsStatus ds_upload_engram_packet_for_layer(
     DsEngine *eng,
     int l,
     const int32_t *chunk_tokens,
     int chunk_start_pos,
-    const int32_t *all_prompt_tokens, /* non-NULL during prefill from 0 */
+    const int32_t *all_prompt_tokens,
     int active_off,
-    int n_sub,
-    DsGpuBuf x_cur, DsGpuBuf c_cur,
-    DsGpuBuf x_tmp, DsGpuBuf c_tmp,
-    int *used_decode_ids, int *n_used_decode
+    int n_sub
 ) {
     const DsModelConfig *cfg = &eng->cfg;
     DsGpuLayer *gl = &eng->layers[l];
+    size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
+    size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+    int32_t local_rows[64 * 24];
+    const int32_t *rows_ptr = gl->override_engram_rows24;
+    int t, b;
+    if (!gl->has_engram) return DS_OK;
+    if (!rows_ptr) {
+        int32_t *dst_r = (n_sub <= 64) ? local_rows : eng->h_pp_engram_rows;
+        ds_compute_engram_rows24_span(
+            eng, chunk_tokens, chunk_start_pos, all_prompt_tokens,
+            active_off, n_sub, gl->engram_slot_pair, gl->engram_rows, dst_r
+        );
+        rows_ptr = dst_r;
+    }
+    if (cfg->engram_qtype == DS_QT_Q6_K) {
+        for (t = 0; t < n_sub; t++) {
+            for (b = 0; b < 24; b++) {
+                size_t ridx = (size_t)rows_ptr[t * 24 + b];
+                uintptr_t page_base = ((uintptr_t)(gl->host_engram_table + ridx * row_b)) & ~(uintptr_t)4095u;
+                (void)posix_madvise((void *)page_base, 8192u, POSIX_MADV_WILLNEED);
+            }
+        }
+    }
+    for (t = 0; t < n_sub; t++) {
+        for (b = 0; b < 24; b++) {
+            size_t ridx = (size_t)rows_ptr[t * 24 + b];
+            uint8_t *dst_p = eng->h_engram_pkt + slot_off + ((size_t)t * 24u + (size_t)b) * row_b;
+            if (gl->host_engram_scales && cfg->engram_qtype == DS_QT_FP8_UE8M0) {
+                memcpy(dst_p, gl->host_engram_table + ridx * 256u, 256u);
+                memcpy(dst_p + 256u, gl->host_engram_scales + ridx * 8u, 8u);
+            } else {
+                memcpy(dst_p, gl->host_engram_table + ridx * row_b, row_b);
+            }
+        }
+    }
+    return dsg_upload(eng->engram_pkt_buf, slot_off, eng->h_engram_pkt + slot_off, (size_t)n_sub * 24u * row_b, eng->stream);
+}
+
+static DsStatus ds_run_ffn_prefix(
+    DsEngine *eng,
+    DsGpuLayer *gl,
+    int active_off,
+    int n_sub,
+    DsGpuBuf x_in, DsGpuBuf c_in
+) {
+    const DsModelConfig *cfg = &eng->cfg;
     int dim = cfg->dim;
-    int pos_base = chunk_start_pos + active_off;
     size_t x_off = (size_t)active_off * 4u * (size_t)dim * sizeof(float);
     size_t c_off = (size_t)active_off * 4u * sizeof(float);
     int64_t x_cnt = (int64_t)n_sub * 4 * dim;
     int64_t c_cnt = (int64_t)n_sub * 4;
     DsStatus st;
 
-    /* 1. Optional Host-Mmap 24-Row Engram Gather + Decode + Signed-Sqrt 4-Stream Gate! */
-    if (gl->has_engram) {
-        size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
-        int t;
-        for (t = 0; t < n_sub; t++) {
-            int gpos = pos_base + t;
-            int look[4];
-            int32_t rows24[24];
-            coax_v_s32 v_r24 = { rows24, 24 };
-            int b, blocked = 0;
-            for (b = 0; b < 4; b++) {
-                int p = gpos - b;
-                int raw_t = -1;
-                if (all_prompt_tokens && p >= 0) {
-                    raw_t = (int)all_prompt_tokens[p];
-                } else if (chunk_start_pos == eng->seq_len) {
-                    int rel = (active_off + t) - b;
-                    if (rel >= 0) raw_t = (int)chunk_tokens[rel];
-                    else if (-rel - 1 < 3) raw_t = eng->last_tok[-rel - 1];
-                }
-                if (raw_t < 0) blocked = 1;
-                look[b] = blocked ? 2 : (raw_t % 99092);
-            }
-            (void)ds_coax_engram_rows24(look[0], look[1], look[2], look[3],
-                                        gl->engram_slot_pair, cfg->engram_rows_total, v_r24);
-            for (b = 0; b < 24; b++) {
-                memcpy(eng->h_engram_pkt + ((size_t)t * 24u + (size_t)b) * row_b,
-                       gl->host_engram_table + (size_t)rows24[b] * row_b, row_b);
-            }
-        }
-        st = dsg_upload(eng->engram_pkt_buf, 0, eng->h_engram_pkt, (size_t)n_sub * 24u * row_b, eng->stream);
-        if (st != DS_OK) return st;
-        {
-            int64_t total_rows = (int64_t)n_sub * 24;
-            DsGpuArg args[5];
-            args[0] = dsg_arg_int(total_rows);
-            args[1] = dsg_arg_int(cfg->engram_qtype);
-            args[2] = dsg_arg_view(eng->engram_pkt_buf, 0, (int64_t)((size_t)n_sub * 24u * row_b));
-            args[3] = dsg_arg_view(eng->grids_buf, 0, 4384);
-            args[4] = dsg_arg_view(eng->engram_rows_f32_buf, 0, total_rows * 256);
-            st = dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_DECODE_ROWS], total_rows,
-                            G_DSK_THREADS[DSK_ENGRAM_DECODE_ROWS], args, 5);
+    eng->disp_ready = 0;
+    if (eng->ffn_prep_done) {
+        eng->ffn_prep_done = 0;
+    } else if (eng->fused_k[0]) {
+        int want_q = (ds_matrix_needs_act_fp8(gl->shared_w1.qtype) ||
+                      (gl->has_moe && ds_matrix_needs_act_fp8(gl->qtype_routed_gu))) ? 1 : 0;
+        DsGpuArg args[12];
+        args[0]  = dsg_arg_int(dim);
+        args[1]  = dsg_arg_int(want_q);
+        args[2]  = dsg_arg_view(x_in, x_off, x_cnt);
+        args[3]  = dsg_arg_view(c_in, c_off, c_cnt);
+        args[4]  = dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim);
+        args[5]  = dsg_arg_view(gl->hc_ffn_scale, 0, 3);
+        args[6]  = dsg_arg_view(gl->hc_ffn_base, 0, 24);
+        args[7]  = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+        args[8]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        args[9]  = dsg_arg_view(gl->ffn_norm, 0, dim);
+        args[10] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+        args[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)n_sub * dim);
+        if (n_sub <= 8 && dim >= 512 && (dim & 15) == 0) {
+            args[0] = dsg_arg_int(((int64_t)n_sub << 16) | dim);
+            args[1] = dsg_arg_int(2);
+            st = dsg_launch(eng->stream, eng->fused_k[0], 128, 256, args, 12);
             if (st != DS_OK) return st;
-        }
-        st = ds_launch_matvec(eng, &gl->engram_wkv, 5 * dim, 6144, n_sub,
-                              eng->engram_rows_f32_buf, 0, eng->engram_kv_buf, 0);
-        if (st != DS_OK) return st;
-        {
-            DsGpuArg args[5];
             args[0] = dsg_arg_int(dim);
-            args[1] = dsg_arg_view(eng->engram_kv_buf, 0, (int64_t)n_sub * 5 * dim);
-            args[2] = dsg_arg_view(gl->engram_q, 0, 4 * dim);
-            args[3] = dsg_arg_view(gl->engram_k, 0, 4 * dim);
-            args[4] = dsg_arg_view(x_cur, x_off, x_cnt);
-            st = dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_GATE_ADD], n_sub,
-                            G_DSK_THREADS[DSK_ENGRAM_GATE_ADD], args, 5);
-            if (st != DS_OK) return st;
+            args[1] = dsg_arg_int(4 | want_q);
         }
-    }
-
-    /* 2. Attention Sinkhorn-20 `hc_prepare` + BF16 RMSNorm. */
-    {
+        st = dsg_launch(eng->stream, eng->fused_k[0], n_sub, 256, args, 12);
+        if (st != DS_OK) return st;
+    } else {
         DsGpuArg args[8];
         args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(x_cur, x_off, x_cnt);
-        args[2] = dsg_arg_view(c_cur, c_off, c_cnt);
-        args[3] = dsg_arg_view(gl->hc_attn_fn, 0, 24 * 4 * dim);
-        args[4] = dsg_arg_view(gl->hc_attn_scale, 0, 3);
-        args[5] = dsg_arg_view(gl->hc_attn_base, 0, 24);
-        args[6] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
-        args[7] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_PREPARE], n_sub,
-                        G_DSK_THREADS[DSK_HC_PREPARE], args, 8);
-        if (st != DS_OK) return st;
-    }
-    {
-        DsGpuArg args[4];
-        args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
-        args[2] = dsg_arg_view(gl->attn_norm, 0, dim);
-        args[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
-                        G_DSK_THREADS[DSK_RMSNORM_BF16], args, 4);
-        if (st != DS_OK) return st;
-    }
-
-    /* 3. MLA Q/KV Projections + RoPE + Race-Free Chunk Stage. */
-    st = ds_launch_matvec(eng, &gl->wq, cfg->q_heads * cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->q_in_buf, 0);
-    if (st != DS_OK) return st;
-    st = ds_launch_matvec(eng, &gl->wkv, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->kv_in_buf, 0);
-    if (st != DS_OK) return st;
-    {
-        DsGpuArg args[11];
-        args[0]  = dsg_arg_int(n_sub);
-        args[1]  = dsg_arg_int(pos_base);
-        args[2]  = dsg_arg_int(cfg->q_heads);
-        args[3]  = dsg_arg_int(cfg->head_dim);
-        args[4]  = dsg_arg_int(cfg->rope_dim);
-        args[5]  = dsg_arg_view(eng->rope_win_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
-        args[6]  = dsg_arg_view(eng->q_in_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim);
-        args[7]  = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
-        args[8]  = dsg_arg_view(eng->q_rot_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim);
-        args[9]  = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
-        args[10] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
-        st = dsg_launch(eng->stream, eng->kernels[DSK_ROPE_KV_STAGE], n_sub,
-                        G_DSK_THREADS[DSK_ROPE_KV_STAGE], args, 11);
-        if (st != DS_OK) return st;
-    }
-
-    /* 4. Optional Shared KV Compressor Owner (`kv_sources = {2, 8, 14, 20}`). */
-    if (gl->is_kv_owner) {
-        DsGpuKvOwner *ko = &eng->kv_owners[gl->kv_owner_slot];
-        int ratio = cfg->ratios[l];
-        st = ds_launch_matvec(eng, &gl->comp_wkv, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->ckv_in_buf, 0);
-        if (st != DS_OK) return st;
-        if (ratio == 2) {
-            st = ds_launch_matvec(eng, &gl->comp_wgate, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->cgate_in_buf, 0);
-            if (st != DS_OK) return st;
-        }
-        {
-            DsGpuArg args[19];
-            args[0]  = dsg_arg_int(n_sub);
-            args[1]  = dsg_arg_int(pos_base);
-            args[2]  = dsg_arg_int(ratio);
-            args[3]  = dsg_arg_int(cfg->head_dim);
-            args[4]  = dsg_arg_int(cfg->rope_dim);
-            args[5]  = dsg_arg_int(cfg->idx_dim);
-            args[6]  = dsg_arg_int(ko->comp_cap);
-            args[7]  = dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
-            args[8]  = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[9]  = dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[10] = dsg_arg_view(gl->comp_norm, 0, cfg->head_dim);
-            args[11] = dsg_arg_view(gl->idx_knorm, 0, cfg->idx_dim);
-            args[12] = dsg_arg_view(gl->idx_wk, 0, (int64_t)cfg->idx_dim * cfg->head_dim);
-            args[13] = dsg_arg_view(ko->old_kv, 0, cfg->head_dim);
-            args[14] = dsg_arg_view(ko->old_gate, 0, cfg->head_dim);
-            args[15] = dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2));
-            args[16] = dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16));
-            args[17] = dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2));
-            args[18] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
-            st = dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_POOL_CHUNK], n_sub,
-                            G_DSK_THREADS[DSK_COMPRESSOR_POOL_CHUNK], args, 19);
-            if (st != DS_OK) return st;
-        }
-        if (ratio == 2) {
-            DsGpuArg args[8];
-            args[0] = dsg_arg_int(n_sub);
-            args[1] = dsg_arg_int(pos_base);
-            args[2] = dsg_arg_int(ratio);
-            args[3] = dsg_arg_int(cfg->head_dim);
-            args[4] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[5] = dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[6] = dsg_arg_view(ko->old_kv, 0, cfg->head_dim);
-            args[7] = dsg_arg_view(ko->old_gate, 0, cfg->head_dim);
-            st = dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_SAVE_CARRY], 1,
-                            G_DSK_THREADS[DSK_COMPRESSOR_SAVE_CARRY], args, 8);
-            if (st != DS_OK) return st;
-        }
-    }
-
-    /* 5. Optional 2-Level FP4 32-Head Sparse Indexer + Layer-20 Candidate Mask + Top-K Selection. */
-    {
-        int ratio = cfg->ratios[l];
-        int ko_idx = cfg->kv_owner_of_layer[l];
-        DsGpuKvOwner *ko = (ratio > 0 && ko_idx >= 0) ? &eng->kv_owners[ko_idx] : &eng->kv_owners[0];
-        if (ratio > 0 && gl->has_indexer) {
-            int prod_cand = (l == cfg->candidate_source) ? 1 : 0;
-            int use_cand = (l >= cfg->candidate_source) ? 1 : 0;
-            size_t cand_off = (l > cfg->candidate_source) ? ((size_t)active_off * (size_t)ko->comp_cap) : 0u;
-            int64_t n_blks = (ko->comp_cap + cfg->block_size - 1) / cfg->block_size;
-
-            st = ds_launch_matvec(eng, &gl->idx_wq, cfg->idx_heads * cfg->idx_dim, dim, n_sub, eng->norm_buf, 0, eng->iq_buf, 0);
-            if (st != DS_OK) return st;
-            st = ds_launch_matvec(eng, &gl->idx_ww, cfg->idx_heads, dim, n_sub, eng->norm_buf, 0, eng->iw_buf, 0);
-            if (st != DS_OK) return st;
-            {
-                DsGpuArg args[13];
-                args[0]  = dsg_arg_int(n_sub);
-                args[1]  = dsg_arg_int(pos_base);
-                args[2]  = dsg_arg_int(ratio);
-                args[3]  = dsg_arg_int(cfg->idx_heads);
-                args[4]  = dsg_arg_int(cfg->idx_dim);
-                args[5]  = dsg_arg_int(cfg->rope_dim);
-                args[6]  = dsg_arg_int(ko->comp_cap);
-                args[7]  = dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
-                args[8]  = dsg_arg_view(eng->iq_buf, 0, (int64_t)n_sub * cfg->idx_heads * cfg->idx_dim);
-                args[9]  = dsg_arg_view(eng->iw_buf, 0, (int64_t)n_sub * cfg->idx_heads);
-                args[10] = dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2));
-                args[11] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
-                args[12] = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
-                st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], n_sub,
-                                G_DSK_THREADS[DSK_INDEXER_SCORE], args, 13);
-                if (st != DS_OK) return st;
-            }
-            {
-                DsGpuArg args[15];
-                args[0]  = dsg_arg_int(n_sub);
-                args[1]  = dsg_arg_int(pos_base);
-                args[2]  = dsg_arg_int(ratio);
-                args[3]  = dsg_arg_int(prod_cand);
-                args[4]  = dsg_arg_int(use_cand);
-                args[5]  = dsg_arg_int(ko->comp_cap);
-                args[6]  = dsg_arg_int(cfg->block_size);
-                args[7]  = dsg_arg_int(cfg->keep_blocks);
-                args[8]  = dsg_arg_int(cfg->topk);
-                args[9]  = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
-                args[10] = dsg_arg_view(eng->cand_mask_buf, cand_off, (int64_t)n_sub * ko->comp_cap);
-                args[11] = dsg_arg_view(eng->block_work_buf, 0, (int64_t)n_sub * n_blks);
-                args[12] = dsg_arg_view(eng->heap_work_buf, 0, (int64_t)n_sub * 2048);
-                args[13] = dsg_arg_view(eng->picks_buf, 0, (int64_t)n_sub * cfg->topk);
-                args[14] = dsg_arg_view(eng->counts_buf, 0, n_sub);
-                st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SELECT], n_sub,
-                                G_DSK_THREADS[DSK_INDEXER_SELECT], args, 15);
-                if (st != DS_OK) return st;
-            }
-        }
-
-        /* 6. MLA + `attn_sink` + FP8 Window + FP4 Sparse Compressed KV + Inverse RoPE + Ring Commit. */
-        {
-            int max_attend = cfg->win_cap + cfg->topk;
-            int64_t items = (int64_t)n_sub * cfg->q_heads;
-            DsGpuArg args[22];
-            args[0]  = dsg_arg_int(n_sub);
-            args[1]  = dsg_arg_int(pos_base);
-            args[2]  = dsg_arg_int(ratio);
-            args[3]  = dsg_arg_int(cfg->q_heads);
-            args[4]  = dsg_arg_int(cfg->head_dim);
-            args[5]  = dsg_arg_int(cfg->rope_dim);
-            args[6]  = dsg_arg_int(cfg->win_cap);
-            args[7]  = dsg_arg_int(max_attend);
-            args[8]  = dsg_arg_int(cfg->topk);
-            args[9]  = dsg_arg_view(eng->rope_win_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
-            args[10] = dsg_arg_view(eng->q_rot_buf, 0, items * cfg->head_dim);
-            args[11] = dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim);
-            args[12] = dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32));
-            args[13] = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[14] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
-            args[15] = dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2));
-            args[16] = dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16));
-            args[17] = dsg_arg_view(eng->picks_buf, 0, (int64_t)n_sub * cfg->topk);
-            args[18] = dsg_arg_view(eng->counts_buf, 0, n_sub);
-            args[19] = dsg_arg_view(gl->attn_sink, 0, cfg->q_heads);
-            args[20] = dsg_arg_view(eng->attn_scores_work_buf, 0, items * max_attend);
-            args[21] = dsg_arg_view(eng->attn_out_buf, 0, items * cfg->head_dim);
-            st = dsg_launch(eng->stream, eng->kernels[DSK_MLA_SPARSE_ATTEND_UNROT], items,
-                            G_DSK_THREADS[DSK_MLA_SPARSE_ATTEND_UNROT], args, 22);
-            if (st != DS_OK) return st;
-        }
-        {
-            int n_commit = n_sub < cfg->win_cap ? n_sub : cfg->win_cap;
-            int commit_start = n_sub - n_commit;
-            DsGpuArg args[9];
-            args[0] = dsg_arg_int(n_commit);
-            args[1] = dsg_arg_int(commit_start);
-            args[2] = dsg_arg_int(pos_base);
-            args[3] = dsg_arg_int(cfg->head_dim);
-            args[4] = dsg_arg_int(cfg->win_cap);
-            args[5] = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
-            args[6] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
-            args[7] = dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim);
-            args[8] = dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32));
-            st = dsg_launch(eng->stream, eng->kernels[DSK_KV_COMMIT_RING], n_commit,
-                            G_DSK_THREADS[DSK_KV_COMMIT_RING], args, 9);
-            if (st != DS_OK) return st;
-        }
-    }
-
-    /* 7. Output Projection `wo` + Attention `hc_finish` (`x_cur -> x_tmp`). */
-    st = ds_launch_matvec(eng, &gl->wo, dim, cfg->q_heads * cfg->head_dim, n_sub, eng->attn_out_buf, 0, eng->branch_buf, 0);
-    if (st != DS_OK) return st;
-    {
-        DsGpuArg args[6];
-        args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(x_cur, x_off, x_cnt);
-        args[2] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
-        args[3] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
-        args[4] = dsg_arg_view(c_tmp, c_off, c_cnt);
-        args[5] = dsg_arg_view(x_tmp, x_off, x_cnt);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], n_sub,
-                        G_DSK_THREADS[DSK_HC_FINISH], args, 6);
-        if (st != DS_OK) return st;
-    }
-
-    /* 8. FFN Sinkhorn-20 `hc_prepare` + BF16 RMSNorm. */
-    {
-        DsGpuArg args[8];
-        args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(x_tmp, x_off, x_cnt);
-        args[2] = dsg_arg_view(c_tmp, c_off, c_cnt);
+        args[1] = dsg_arg_view(x_in, x_off, x_cnt);
+        args[2] = dsg_arg_view(c_in, c_off, c_cnt);
         args[3] = dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim);
         args[4] = dsg_arg_view(gl->hc_ffn_scale, 0, 3);
         args[5] = dsg_arg_view(gl->hc_ffn_base, 0, 24);
@@ -1418,22 +2011,68 @@ static DsStatus ds_run_layer_span(
         st = dsg_launch(eng->stream, eng->kernels[DSK_HC_PREPARE], n_sub,
                         G_DSK_THREADS[DSK_HC_PREPARE], args, 8);
         if (st != DS_OK) return st;
-    }
-    {
-        DsGpuArg args[4];
-        args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
-        args[2] = dsg_arg_view(gl->ffn_norm, 0, dim);
-        args[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
-                        G_DSK_THREADS[DSK_RMSNORM_BF16], args, 4);
-        if (st != DS_OK) return st;
+        {
+            DsGpuArg n_a[4];
+            n_a[0] = dsg_arg_int(dim);
+            n_a[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+            n_a[2] = dsg_arg_view(gl->ffn_norm, 0, dim);
+            n_a[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], n_a, 4);
+            if (st != DS_OK) return st;
+        }
     }
 
-    /* 9. Shared/Dense Clamped SwiGLU Expert (`[-10,+10]` / `+10`, 100% on GPU). */
-    st = ds_launch_matvec(eng, &gl->shared_w1, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_g_buf, 0);
+    if (eng->fused_k[4] && eng->fused_k[5] && gl->has_moe && gl->all_experts_in_vram &&
+        gl->shared_w1.qtype == DS_QT_FP8_UE8M0 && gl->shared_w3.qtype == DS_QT_FP8_UE8M0) {
+        int n_exp = gl->moe_n_experts, top_k = gl->moe_top_k, n_disp = n_sub * top_k;
+        int64_t rg_sh = (cfg->shared_inter + 15) / 16, rg_rt = (n_exp + 15) / 16;
+        int64_t tiles = (n_sub + 7) / 8;
+        DsGpuArg sga[17];
+        sga[0]  = dsg_arg_int(cfg->shared_inter); sga[1] = dsg_arg_int(n_exp);
+        sga[2]  = dsg_arg_int(dim);               sga[3] = dsg_arg_int(n_sub);
+        sga[4]  = dsg_arg_int(gl->shared_w1.qtype); sga[5] = dsg_arg_int(gl->router_gate.qtype);
+        sga[6]  = dsg_arg_f32(cfg->swiglu_clamp);
+        sga[7]  = dsg_arg_view(gl->shared_w1.w_buf, 0, gl->shared_w1.w_u16_count);
+        sga[8]  = dsg_arg_view(gl->shared_w1.sc_buf, 0, gl->shared_w1.sc_u8_count);
+        sga[9]  = dsg_arg_view(gl->shared_w3.w_buf, 0, gl->shared_w3.w_u16_count);
+        sga[10] = dsg_arg_view(gl->shared_w3.sc_buf, 0, gl->shared_w3.sc_u8_count);
+        sga[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)n_sub * dim);
+        sga[12] = dsg_arg_view(eng->shared_act_buf, 0, (int64_t)n_sub * cfg->shared_inter);
+        sga[13] = dsg_arg_view(gl->router_gate.w_buf, 0, gl->router_gate.w_u16_count);
+        sga[14] = dsg_arg_view(gl->router_gate.sc_buf, 0, gl->router_gate.sc_u8_count);
+        sga[15] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+        sga[16] = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_sub * n_exp);
+        st = dsg_launch(eng->stream, eng->fused_k[4], (rg_sh + rg_rt) * tiles, 128, sga, 17);
+        if (st != DS_OK) return st;
+
+        int want_w2q = ds_matrix_needs_act_fp8(gl->shared_w2.qtype) ? 1 : 0;
+        DsGpuArg rda[16];
+        rda[0]  = dsg_arg_int(n_sub); rda[1] = dsg_arg_int(n_exp);
+        rda[2]  = dsg_arg_int(top_k); rda[3] = dsg_arg_int(cfg->shared_inter);
+        rda[4]  = dsg_arg_int(want_w2q); rda[5] = dsg_arg_f32(cfg->route_scale);
+        rda[6]  = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_sub * n_exp);
+        rda[7]  = dsg_arg_view(gl->router_bias, 0, n_exp);
+        rda[8]  = dsg_arg_view(eng->rids_buf, 0, n_disp);
+        rda[9]  = dsg_arg_view(eng->rwts_buf, 0, n_disp);
+        rda[10] = dsg_arg_view(eng->disp_tok_buf, 0, n_disp);
+        rda[11] = dsg_arg_view(eng->disp_wt_buf, 0, n_disp);
+        rda[12] = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
+        rda[13] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
+        rda[14] = dsg_arg_view(eng->shared_act_buf, 0, (int64_t)n_sub * cfg->shared_inter);
+        rda[15] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_sub * cfg->shared_inter);
+        st = dsg_launch(eng->stream, eng->fused_k[5], n_sub, 256, rda, 16);
+        if (st != DS_OK) return st;
+        eng->disp_ready = 1;
+
+        return ds_launch_matvec_ex(eng, &gl->shared_w2, dim, cfg->shared_inter, n_sub,
+                                   eng->shared_act_buf, 0, eng->shared_out_buf, 0, want_w2q);
+    }
+
+    st = ds_launch_matvec_ex(eng, &gl->shared_w1, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_g_buf, 0, 0);
     if (st != DS_OK) return st;
-    st = ds_launch_matvec(eng, &gl->shared_w3, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_u_buf, 0);
+    st = ds_launch_matvec_ex(eng, &gl->shared_w3, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_u_buf, 0,
+                             ds_matrix_needs_act_fp8(gl->shared_w1.qtype));
     if (st != DS_OK) return st;
     {
         int64_t total_elems = (int64_t)n_sub * cfg->shared_inter;
@@ -1452,197 +2091,270 @@ static DsStatus ds_run_layer_span(
                           eng->shared_act_buf, 0, gl->has_moe ? eng->shared_out_buf : eng->branch_buf, 0);
     if (st != DS_OK) return st;
 
-    /* 10. 384-Expert V4.1 sqrt-softplus Router + Ch 96 Hot-Expert Cache Swap + Grouped SwiGLU MoE! */
     if (gl->has_moe) {
-        int n_disp = n_sub * cfg->top_k;
-        int n_miss = 0;
-        int miss_of_eid[384];
-        int d, s;
-
-        st = ds_launch_matvec(eng, &gl->router_gate, cfg->n_experts, dim, n_sub, eng->norm_buf, 0, eng->rlogits_buf, 0);
+        int n_exp = gl->moe_n_experts;
+        int top_k = gl->moe_top_k;
+        int n_disp = n_sub * top_k;
+        st = ds_launch_matvec(eng, &gl->router_gate, n_exp, dim, n_sub, eng->norm_buf, 0, eng->rlogits_buf, 0);
         if (st != DS_OK) return st;
         {
             DsGpuArg args[9];
             args[0] = dsg_arg_int(n_sub);
-            args[1] = dsg_arg_int(cfg->n_experts);
-            args[2] = dsg_arg_int(cfg->top_k);
+            args[1] = dsg_arg_int(n_exp);
+            args[2] = dsg_arg_int(top_k);
             args[3] = dsg_arg_f32(cfg->route_scale);
-            args[4] = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_sub * cfg->n_experts);
-            args[5] = dsg_arg_view(gl->router_bias, 0, cfg->n_experts);
-            args[6] = dsg_arg_view(eng->rused_buf, 0, (int64_t)n_sub * cfg->n_experts);
+            args[4] = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_sub * n_exp);
+            args[5] = dsg_arg_view(gl->router_bias, 0, n_exp);
+            args[6] = dsg_arg_view(eng->rused_buf, 0, (int64_t)n_sub * n_exp);
             args[7] = dsg_arg_view(eng->rids_buf, 0, n_disp);
             args[8] = dsg_arg_view(eng->rwts_buf, 0, n_disp);
             st = dsg_launch(eng->stream, eng->kernels[DSK_ROUTER_V41], n_sub,
                             G_DSK_THREADS[DSK_ROUTER_V41], args, 9);
             if (st != DS_OK) return st;
         }
-        st = dsg_download(eng->h_rids, eng->rids_buf, 0, (size_t)n_disp * sizeof(int32_t), eng->stream);
-        if (st != DS_OK) return st;
-        st = dsg_download(eng->h_rwts, eng->rwts_buf, 0, (size_t)n_disp * sizeof(float), eng->stream);
-        if (st != DS_OK) return st;
-        st = dsg_sync(eng->stream);
-        if (st != DS_OK) return st;
+    }
+    return DS_OK;
+}
 
-        for (d = 0; d < 384; d++) miss_of_eid[d] = -1;
+/* Shared FFN + MoE tail (`x_in, c_in -> x_out, c_out`) after `ds_run_ffn_prefix`. */
+static DsStatus ds_run_ffn_tail(
+    DsEngine *eng,
+    DsGpuLayer *gl,
+    int global_l,
+    int active_off,
+    int n_sub,
+    int allow_layer_graph,
+    DsGpuBuf x_in,
+    DsGpuBuf x_out, DsGpuBuf c_out,
+    int *used_decode_ids, int *n_used_decode
+) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int dim = cfg->dim;
+    size_t x_off = (size_t)active_off * 4u * (size_t)dim * sizeof(float);
+    size_t c_off = (size_t)active_off * 4u * sizeof(float);
+    int64_t x_cnt = (int64_t)n_sub * 4 * dim;
+    int64_t c_cnt = (int64_t)n_sub * 4;
+    DsStatus st;
 
-        /* Map each (tok, k_slot) against Ch 96 VRAM hot-expert residency (`dc_dispatch` semantics). */
-        if (n_sub == 1 && used_decode_ids && n_used_decode) {
-            int64_t ids64[8];
-            coax_t_DcLane lanes[8], stage_lanes[8];
-            coax_t_DcState st_coax;
-            coax_v_s64 v_ids = { ids64, cfg->top_k };
-            coax_v_t_DcLane v_out = { lanes, cfg->top_k };
-            coax_v_t_DcLane v_stg = { stage_lanes, cfg->top_k };
-            coax_t_DcResult dr;
-            for (d = 0; d < cfg->top_k; d++) {
-                ids64[d] = (int64_t)eng->h_rids[d];
-                used_decode_ids[(*n_used_decode)++] = l * cfg->n_experts + (int)eng->h_rids[d];
-            }
-            st_coax.head = eng->hot_head;
-            st_coax.heat.data = eng->hot_heat;
-            st_coax.heat.count = (int64_t)cfg->layers * cfg->n_experts;
-            st_coax.slots.data = eng->hot_slots;
-            st_coax.slots.count = (int64_t)cfg->layers * cfg->vram_slots_per_layer;
-            dr = dc_dispatch(eng->hot_cfg, st_coax, l, v_ids, v_out, v_stg, 0);
-            if (dr.status != COAX_DsStatus_ok) {
-                ds_set_err("dc_dispatch failed on layer %d status %u", l, (unsigned)dr.status);
-                return DS_ERR_ADMIT;
-            }
-            for (d = 0; d < cfg->top_k; d++) {
-                int eid = (int)eng->h_rids[d];
-                eng->h_disp_tok[d] = 0;
-                eng->h_disp_wt[d] = eng->h_rwts[d];
-                eng->h_tok_map[d] = d;
-                if (lanes[d].slot >= 0) {
-                    int local_slot = (int)(lanes[d].slot - (int64_t)l * cfg->vram_slots_per_layer);
-                    eng->h_disp_slot[d] = local_slot;
-                    eng->stats.hot_cache_hits++;
-                } else {
-                    int mi = miss_of_eid[eid];
-                    if (mi < 0) {
-                        mi = n_miss++;
-                        miss_of_eid[eid] = mi;
-                        memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
-                               gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                               gl->expert_stride_bytes);
-                        if (gl->expert_scale_stride > 0) {
-                            memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
-                                   gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                   gl->expert_scale_stride);
-                        }
-                    }
-                    eng->h_disp_slot[d] = -1 - mi;
-                    eng->stats.hot_cache_misses++;
-                }
-            }
-        } else {
-            for (d = 0; d < n_disp; d++) {
-                int tok = d / cfg->top_k;
-                int eid = (int)eng->h_rids[d];
-                int hit_slot = -1;
-                for (s = 0; s < cfg->vram_slots_per_layer; s++) {
-                    if (eng->hot_slots[l * cfg->vram_slots_per_layer + s] == (int64_t)eid) {
-                        hit_slot = s;
-                        break;
-                    }
-                }
-                eng->h_disp_tok[d] = tok;
-                eng->h_disp_wt[d] = eng->h_rwts[d];
-                eng->h_tok_map[d] = d;
-                if (hit_slot >= 0) {
-                    eng->h_disp_slot[d] = hit_slot;
-                    eng->stats.hot_cache_hits++;
-                } else {
-                    int mi = miss_of_eid[eid];
-                    if (mi < 0) {
-                        mi = n_miss++;
-                        miss_of_eid[eid] = mi;
-                        memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
-                               gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                               gl->expert_stride_bytes);
-                        if (gl->expert_scale_stride > 0) {
-                            memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
-                                   gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                   gl->expert_scale_stride);
-                        }
-                    }
-                    eng->h_disp_slot[d] = -1 - mi;
-                    eng->stats.hot_cache_misses++;
-                }
-            }
-        }
+    if (gl->has_moe) {
+        int n_exp = gl->moe_n_experts;
+        int top_k = gl->moe_top_k;
+        int n_disp = n_sub * top_k;
+        int n_miss = 0;
 
-        if (dsg_upload(eng->disp_tok_buf, 0, eng->h_disp_tok, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
-            dsg_upload(eng->disp_wt_buf, 0, eng->h_disp_wt, (size_t)n_disp * sizeof(float), eng->stream) != DS_OK ||
-            dsg_upload(eng->disp_slot_buf, 0, eng->h_disp_slot, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
-            dsg_upload(eng->tok_map_buf, 0, eng->h_tok_map, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK) {
-            return DS_ERR_DEVICE;
-        }
-        if (n_miss > 0) {
-            st = dsg_upload(eng->miss_w_buf, 0, eng->h_miss_w, (size_t)n_miss * gl->expert_stride_bytes, eng->stream);
-            if (st != DS_OK) return st;
-            if (gl->expert_scale_stride > 0) {
-                st = dsg_upload(eng->miss_sc_buf, 0, eng->h_miss_sc, (size_t)n_miss * gl->expert_scale_stride, eng->stream);
+        if (gl->all_experts_in_vram) {
+            if (eng->disp_ready) {
+                eng->disp_ready = 0;
+            } else {
+                /* Zero-host-sync GPU direct dispatch (PP=4 Exact FP4 & DSpark MTP)! */
+                int64_t items_dd = (n_disp + 255) / 256;
+                DsGpuArg dargs[8];
+                dargs[0] = dsg_arg_int(n_disp);
+                dargs[1] = dsg_arg_int(top_k);
+                dargs[2] = dsg_arg_view(eng->rids_buf, 0, n_disp);
+                dargs[3] = dsg_arg_view(eng->rwts_buf, 0, n_disp);
+                dargs[4] = dsg_arg_view(eng->disp_tok_buf, 0, n_disp);
+                dargs[5] = dsg_arg_view(eng->disp_wt_buf, 0, n_disp);
+                dargs[6] = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
+                dargs[7] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_DIRECT_DISPATCH], items_dd,
+                                G_DSK_THREADS[DSK_MOE_DIRECT_DISPATCH], dargs, 8);
                 if (st != DS_OK) return st;
+            }
+            if (global_l >= 0) eng->stats.hot_cache_hits += (uint64_t)n_disp;
+        } else {
+            int local_l = global_l - eng->layer_start;
+            int miss_of_eid[384];
+            int d, s;
+
+            st = dsg_download(eng->h_rids, eng->rids_buf, 0, (size_t)n_disp * sizeof(int32_t), eng->stream);
+            if (st != DS_OK) return st;
+            st = dsg_download(eng->h_rwts, eng->rwts_buf, 0, (size_t)n_disp * sizeof(float), eng->stream);
+            if (st != DS_OK) return st;
+            st = dsg_sync(eng->stream);
+            if (st != DS_OK) return st;
+
+            for (d = 0; d < 384; d++) miss_of_eid[d] = -1;
+
+            if (n_sub == 1 && used_decode_ids && n_used_decode) {
+                int64_t ids64[8];
+                coax_t_DcLane lanes[8], stage_lanes[8];
+                coax_t_DcState st_coax;
+                coax_v_s64 v_ids = { ids64, top_k };
+                coax_v_t_DcLane v_out = { lanes, top_k };
+                coax_v_t_DcLane v_stg = { stage_lanes, top_k };
+                coax_t_DcResult dr;
+                for (d = 0; d < top_k; d++) {
+                    ids64[d] = (int64_t)eng->h_rids[d];
+                    used_decode_ids[(*n_used_decode)++] = local_l * n_exp + (int)eng->h_rids[d];
+                }
+                st_coax.head = eng->hot_head;
+                st_coax.heat.data = eng->hot_heat;
+                st_coax.heat.count = (int64_t)eng->active_layers * n_exp;
+                st_coax.slots.data = eng->hot_slots;
+                st_coax.slots.count = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
+                dr = dc_dispatch(eng->hot_cfg, st_coax, local_l, v_ids, v_out, v_stg, 0);
+                if (dr.status != COAX_DsStatus_ok) {
+                    ds_set_err("dc_dispatch failed on layer %d status %u", global_l, (unsigned)dr.status);
+                    return DS_ERR_ADMIT;
+                }
+                for (d = 0; d < top_k; d++) {
+                    int eid = (int)eng->h_rids[d];
+                    eng->h_disp_tok[d] = 0;
+                    eng->h_disp_wt[d] = eng->h_rwts[d];
+                    eng->h_tok_map[d] = d;
+                    if (lanes[d].slot >= 0) {
+                        int local_slot = (int)(lanes[d].slot - (int64_t)local_l * cfg->vram_slots_per_layer);
+                        eng->h_disp_slot[d] = local_slot;
+                        eng->stats.hot_cache_hits++;
+                    } else {
+                        int mi = miss_of_eid[eid];
+                        if (mi < 0) {
+                            mi = n_miss++;
+                            miss_of_eid[eid] = mi;
+                            memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
+                                   gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
+                                   gl->expert_stride_bytes);
+                            if (gl->expert_scale_stride > 0) {
+                                memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
+                                       gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
+                                       gl->expert_scale_stride);
+                            }
+                        }
+                        eng->h_disp_slot[d] = -1 - mi;
+                        eng->stats.hot_cache_misses++;
+                    }
+                }
+            } else {
+                for (d = 0; d < n_disp; d++) {
+                    int tok = d / top_k;
+                    int eid = (int)eng->h_rids[d];
+                    int hit_slot = -1;
+                    for (s = 0; s < cfg->vram_slots_per_layer; s++) {
+                        if (eng->hot_slots[local_l * cfg->vram_slots_per_layer + s] == (int64_t)eid) {
+                            hit_slot = s;
+                            break;
+                        }
+                    }
+                    if (!eng->hot_cfg.frozen && eng->hot_heat) {
+                        int64_t hv = eng->hot_heat[local_l * n_exp + eid];
+                        if (hv < 1000000000000LL) eng->hot_heat[local_l * n_exp + eid] = hv + 1024LL;
+                    }
+                    eng->h_disp_tok[d] = tok;
+                    eng->h_disp_wt[d] = eng->h_rwts[d];
+                    eng->h_tok_map[d] = d;
+                    if (hit_slot >= 0) {
+                        eng->h_disp_slot[d] = hit_slot;
+                        eng->stats.hot_cache_hits++;
+                    } else {
+                        int mi = miss_of_eid[eid];
+                        if (mi < 0) {
+                            mi = n_miss++;
+                            miss_of_eid[eid] = mi;
+                            memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
+                                   gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
+                                   gl->expert_stride_bytes);
+                            if (gl->expert_scale_stride > 0) {
+                                memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
+                                       gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
+                                       gl->expert_scale_stride);
+                            }
+                        }
+                        eng->h_disp_slot[d] = -1 - mi;
+                        eng->stats.hot_cache_misses++;
+                    }
+                }
+            }
+
+            if (dsg_upload(eng->disp_tok_buf, 0, eng->h_disp_tok, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+                dsg_upload(eng->disp_wt_buf, 0, eng->h_disp_wt, (size_t)n_disp * sizeof(float), eng->stream) != DS_OK ||
+                dsg_upload(eng->disp_slot_buf, 0, eng->h_disp_slot, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+                dsg_upload(eng->tok_map_buf, 0, eng->h_tok_map, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+            if (n_miss > 0) {
+                st = dsg_upload(eng->miss_w_buf, 0, eng->h_miss_w, (size_t)n_miss * gl->expert_stride_bytes, eng->stream);
+                if (st != DS_OK) return st;
+                if (gl->expert_scale_stride > 0) {
+                    st = dsg_upload(eng->miss_sc_buf, 0, eng->h_miss_sc, (size_t)n_miss * gl->expert_scale_stride, eng->stream);
+                    if (st != DS_OK) return st;
+                }
             }
         }
 
         {
-            int64_t inter_groups = (cfg->inter + 3) / 4;
+            int use_hit_graph = (allow_layer_graph && !gl->all_experts_in_vram && n_miss == 0 &&
+                                 active_off == 0 && n_sub >= 1 && n_sub <= DS_MAX_SPEC_TOK) ? 1 : 0;
+            int cap_hit = 0;
+            if (use_hit_graph) {
+                if (gl->post_moe_hit_graphs[n_sub]) {
+                    return dsg_graph_replay(gl->post_moe_hit_graphs[n_sub], eng->stream);
+                }
+                st = dsg_capture_begin(eng->stream);
+                if (st != DS_OK) return st;
+                cap_hit = 1;
+            }
+            int eff_slots = gl->all_experts_in_vram ? n_exp : cfg->vram_slots_per_layer;
+            int gu_div = 4;
+            if (dsg_cuda_fast_tiling()) {
+                if (gl->qtype_routed_gu == DS_QT_FP4_UE8M0) gu_div = ((dim & 511) == 0 && (cfg->inter & 15) == 0) ? 16 : 8;
+                else if ((gl->qtype_routed_gu == DS_QT_IQ3_S || gl->qtype_routed_gu == DS_QT_IQ2_S) && (dim & 255) == 0) gu_div = 8;
+            }
+            int64_t inter_groups = (cfg->inter + gu_div - 1) / gu_div;
             int64_t items_gu = (int64_t)n_disp * inter_groups;
-            int64_t vram_w_u16 = gl->has_vram_w ? (int64_t)((size_t)cfg->vram_slots_per_layer * gl->expert_stride_bytes / 2u) : 1;
-            int64_t vram_sc_u8 = gl->has_vram_sc ? (int64_t)((size_t)cfg->vram_slots_per_layer * gl->expert_scale_stride) : 1;
+            int64_t vram_w_u16 = gl->has_vram_w ? (int64_t)((size_t)eff_slots * gl->expert_stride_bytes / 2u) : 1;
+            int64_t vram_sc_u8 = gl->has_vram_sc ? (int64_t)((size_t)eff_slots * gl->expert_scale_stride) : 1;
             int64_t miss_w_u16 = n_miss > 0 ? (int64_t)((size_t)n_miss * gl->expert_stride_bytes / 2u) : 1;
             int64_t miss_sc_u8 = (n_miss > 0 && gl->expert_scale_stride > 0) ? (int64_t)((size_t)n_miss * gl->expert_scale_stride) : 1;
             DsGpuBuf gu_xin = eng->norm_buf;
             if (ds_matrix_needs_act_fp8(gl->qtype_routed_gu)) {
-                int64_t qblks = (int64_t)n_sub * (int64_t)(dim / 32);
-                DsGpuArg qargs[3];
-                qargs[0] = dsg_arg_int(qblks);
-                qargs[1] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
-                qargs[2] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_sub * dim);
-                st = dsg_launch(eng->stream, eng->kernels[DSK_QUANTIZE_ACT_FP8], qblks,
-                                G_DSK_THREADS[DSK_QUANTIZE_ACT_FP8], qargs, 3);
-                if (st != DS_OK) return st;
-                gu_xin = eng->act_q_buf;
+                if (eng->fused_k[0]) {
+                    gu_xin = eng->norm_q_buf;
+                } else {
+                    int64_t qblks = (int64_t)n_sub * (int64_t)(dim / 32);
+                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->norm_buf, 0, (int64_t)n_sub * dim);
+                    if (st != DS_OK) return st;
+                    gu_xin = eng->act_q_buf;
+                }
             }
-            DsGpuArg args[19];
-            args[0]  = dsg_arg_int(n_disp);
-            args[1]  = dsg_arg_int(dim);
-            args[2]  = dsg_arg_int(cfg->inter);
-            args[3]  = dsg_arg_int(gl->qtype_routed_gu);
-            args[4]  = dsg_arg_f32(cfg->swiglu_clamp);
-            args[5]  = dsg_arg_view(eng->disp_tok_buf, 0, n_disp);
-            args[6]  = dsg_arg_view(eng->disp_wt_buf, 0, n_disp);
-            args[7]  = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
-            args[8]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
-            args[9]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
-            args[10] = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
-            args[11] = dsg_arg_view(eng->miss_sc_buf, 0, miss_sc_u8);
-            args[12] = dsg_arg_view(eng->grids_buf, 0, 4384);
-            args[13] = dsg_arg_int((int64_t)gl->expert_stride_bytes);
-            args[14] = dsg_arg_int((int64_t)gl->expert_scale_stride);
-            args[15] = dsg_arg_int((int64_t)gl->w3_byte_off);
-            args[16] = dsg_arg_int((int64_t)gl->w3_scale_off);
-            args[17] = dsg_arg_view(gu_xin, 0, (int64_t)n_sub * dim);
-            args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
-            st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_GU_SWIGLU], items_gu,
-                            G_DSK_THREADS[DSK_MOE_GU_SWIGLU], args, 19);
-            if (st != DS_OK) return st;
-
+            {
+                DsGpuArg args[19];
+                args[0]  = dsg_arg_int(n_disp);
+                args[1]  = dsg_arg_int(dim);
+                args[2]  = dsg_arg_int(cfg->inter);
+                args[3]  = dsg_arg_int(gl->qtype_routed_gu);
+                args[4]  = dsg_arg_f32(cfg->swiglu_clamp);
+                args[5]  = dsg_arg_view(eng->disp_tok_buf, 0, n_disp);
+                args[6]  = dsg_arg_view(eng->disp_wt_buf, 0, n_disp);
+                args[7]  = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
+                args[8]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
+                args[9]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
+                args[10] = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
+                args[11] = dsg_arg_view(eng->miss_sc_buf, 0, miss_sc_u8);
+                args[12] = dsg_arg_view(eng->grids_buf, 0, 4384);
+                args[13] = dsg_arg_int((int64_t)gl->expert_stride_bytes);
+                args[14] = dsg_arg_int((int64_t)gl->expert_scale_stride);
+                args[15] = dsg_arg_int((int64_t)gl->w3_byte_off);
+                args[16] = dsg_arg_int((int64_t)gl->w3_scale_off);
+                args[17] = dsg_arg_view(gu_xin, 0, (int64_t)n_sub * dim);
+                args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_GU_SWIGLU], items_gu,
+                                G_DSK_THREADS[DSK_MOE_GU_SWIGLU], args, 19);
+                if (st != DS_OK) return st;
+            }
             {
                 DsGpuBuf dn_xin = eng->moe_act_buf;
-                int64_t dim_groups = (dim + 3) / 4;
+                int dn_div = 4;
+                if (dsg_cuda_fast_tiling()) {
+                    if (gl->qtype_routed_dn == DS_QT_FP4_UE8M0) dn_div = ((cfg->inter & 255) == 0 && (dim & 63) == 0) ? 64 : 16;
+                    else if ((gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S) && (cfg->inter & 255) == 0) dn_div = 16;
+                }
+                int64_t dim_groups = (dim + dn_div - 1) / dn_div;
                 int64_t items_dn = (int64_t)n_disp * dim_groups;
                 DsGpuArg dargs[16];
                 if (ds_matrix_needs_act_fp8(gl->qtype_routed_dn)) {
                     int64_t qblks = (int64_t)n_disp * (int64_t)(cfg->inter / 32);
-                    DsGpuArg qargs[3];
-                    qargs[0] = dsg_arg_int(qblks);
-                    qargs[1] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
-                    qargs[2] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_disp * cfg->inter);
-                    st = dsg_launch(eng->stream, eng->kernels[DSK_QUANTIZE_ACT_FP8], qblks,
-                                    G_DSK_THREADS[DSK_QUANTIZE_ACT_FP8], qargs, 3);
+                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
                     if (st != DS_OK) return st;
                     dn_xin = eng->act_q_buf;
                 }
@@ -1666,11 +2378,23 @@ static DsStatus ds_run_layer_span(
                                 G_DSK_THREADS[DSK_MOE_DOWN_PROJ], dargs, 16);
                 if (st != DS_OK) return st;
             }
+            if (!cap_hit && eng->fused_k[6]) {
+                DsGpuArg mfa[10];
+                mfa[0] = dsg_arg_int(n_sub); mfa[1] = dsg_arg_int(dim); mfa[2] = dsg_arg_int(top_k);
+                mfa[3] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
+                mfa[4] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)n_disp * dim);
+                mfa[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
+                mfa[6] = dsg_arg_view(x_in, x_off, x_cnt);
+                mfa[7] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+                mfa[8] = dsg_arg_view(c_out, c_off, c_cnt);
+                mfa[9] = dsg_arg_view(x_out, x_off, x_cnt);
+                return dsg_launch(eng->stream, eng->fused_k[6], (int64_t)n_sub * ((dim + 255) / 256), 256, mfa, 10);
+            }
             {
                 DsGpuArg cargs[7];
                 cargs[0] = dsg_arg_int(n_sub);
                 cargs[1] = dsg_arg_int(dim);
-                cargs[2] = dsg_arg_int(cfg->top_k);
+                cargs[2] = dsg_arg_int(top_k);
                 cargs[3] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
                 cargs[4] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)n_disp * dim);
                 cargs[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
@@ -1679,24 +2403,688 @@ static DsStatus ds_run_layer_span(
                                 G_DSK_THREADS[DSK_MOE_COMBINE], cargs, 7);
                 if (st != DS_OK) return st;
             }
+            if (cap_hit) {
+                DsGpuArg fargs[6];
+                fargs[0] = dsg_arg_int(dim);
+                fargs[1] = dsg_arg_view(x_in, x_off, x_cnt);
+                fargs[2] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
+                fargs[3] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+                fargs[4] = dsg_arg_view(c_out, c_off, c_cnt);
+                fargs[5] = dsg_arg_view(x_out, x_off, x_cnt);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], n_sub,
+                                G_DSK_THREADS[DSK_HC_FINISH], fargs, 6);
+                if (st != DS_OK) return st;
+                st = dsg_capture_end(eng->stream, &gl->post_moe_hit_graphs[n_sub]);
+                if (st != DS_OK) return st;
+                return dsg_graph_replay(gl->post_moe_hit_graphs[n_sub], eng->stream);
+            }
         }
     }
 
-    /* 11. FFN `hc_finish` (`x_tmp -> x_cur`). */
     {
         DsGpuArg args[6];
         args[0] = dsg_arg_int(dim);
-        args[1] = dsg_arg_view(x_tmp, x_off, x_cnt);
+        args[1] = dsg_arg_view(x_in, x_off, x_cnt);
         args[2] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
         args[3] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
-        args[4] = dsg_arg_view(c_cur, c_off, c_cnt);
-        args[5] = dsg_arg_view(x_cur, x_off, x_cnt);
+        args[4] = dsg_arg_view(c_out, c_off, c_cnt);
+        args[5] = dsg_arg_view(x_out, x_off, x_cnt);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], n_sub,
+                        G_DSK_THREADS[DSK_HC_FINISH], args, 6);
+        if (st != DS_OK) return st;
+    }
+    return DS_OK;
+}
+
+static DsStatus ds_run_ffn_sublayer(
+    DsEngine *eng,
+    DsGpuLayer *gl,
+    int global_l,
+    int active_off,
+    int n_sub,
+    DsGpuBuf x_in, DsGpuBuf c_in,
+    DsGpuBuf x_out, DsGpuBuf c_out,
+    int *used_decode_ids, int *n_used_decode
+) {
+    DsStatus st = ds_run_ffn_prefix(eng, gl, active_off, n_sub, x_in, c_in);
+    if (st != DS_OK) return st;
+    return ds_run_ffn_tail(eng, gl, global_l, active_off, n_sub, 0, x_in, x_out, c_out, used_decode_ids, n_used_decode);
+}
+
+/* Executes one layer `l` on `n_sub` active tokens starting at `pos_base` (`active_off` inside chunk). */
+static DsStatus ds_run_layer_span_ex(
+    DsEngine *eng,
+    int l,
+    const int32_t *chunk_tokens,
+    int chunk_start_pos,
+    const int32_t *all_prompt_tokens,
+    int active_off,
+    int n_sub,
+    DsGpuBuf x_cur, DsGpuBuf c_cur,
+    DsGpuBuf x_tmp, DsGpuBuf c_tmp,
+    int *used_decode_ids, int *n_used_decode,
+    int engram_preuploaded,
+    int use_graph_pos,
+    int allow_layer_graph
+) {
+    const DsModelConfig *cfg = &eng->cfg;
+    DsGpuLayer *gl = &eng->layers[l];
+    int dim = cfg->dim;
+    int pos_base = chunk_start_pos + active_off;
+    int pos_arg = use_graph_pos ? -1 : pos_base;
+    size_t x_off = (size_t)active_off * 4u * (size_t)dim * sizeof(float);
+    size_t c_off = (size_t)active_off * 4u * sizeof(float);
+    int64_t x_cnt = (int64_t)n_sub * 4 * dim;
+    int64_t c_cnt = (int64_t)n_sub * 4;
+    int cap_pre_moe = 0;
+    DsStatus st;
+
+    if (gl->has_engram && !engram_preuploaded) {
+        st = ds_upload_engram_packet_for_layer(eng, l, chunk_tokens, chunk_start_pos, all_prompt_tokens, active_off, n_sub);
+        if (st != DS_OK) return st;
+    }
+
+    if (allow_layer_graph && active_off == 0 && n_sub >= 1 && n_sub <= DS_MAX_SPEC_TOK) {
+        if (gl->pre_moe_graphs[n_sub]) {
+            st = dsg_graph_replay(gl->pre_moe_graphs[n_sub], eng->stream);
+            if (st != DS_OK) return st;
+            st = ds_run_ffn_tail(eng, gl, l, active_off, n_sub, 1, x_tmp, x_cur, c_cur, used_decode_ids, n_used_decode);
+            if (st != DS_OK) return st;
+            eng->stats.executed_layer_tokens += (uint64_t)n_sub;
+            return DS_OK;
+        }
+        st = dsg_capture_begin(eng->stream);
+        if (st != DS_OK) return st;
+        cap_pre_moe = 1;
+    }
+
+    /* 1. Optional Host-Mmap 24-Row Engram Gather + Decode + Signed-Sqrt 4-Stream Gate! */
+    if (gl->has_engram) {
+        size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
+        size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+        {
+            int64_t total_rows = (int64_t)n_sub * 24;
+            DsGpuArg args[5];
+            args[0] = dsg_arg_int(total_rows);
+            args[1] = dsg_arg_int(cfg->engram_qtype);
+            args[2] = dsg_arg_view(eng->engram_pkt_buf, slot_off, (int64_t)((size_t)n_sub * 24u * row_b));
+            args[3] = dsg_arg_view(eng->grids_buf, 0, 4384);
+            args[4] = dsg_arg_view(eng->engram_rows_f32_buf, 0, total_rows * 256);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_DECODE_ROWS], total_rows,
+                            G_DSK_THREADS[DSK_ENGRAM_DECODE_ROWS], args, 5);
+            if (st != DS_OK) return st;
+        }
+        st = ds_launch_matvec(eng, &gl->engram_wkv, 5 * dim, 6144, n_sub,
+                              eng->engram_rows_f32_buf, 0, eng->engram_kv_buf, 0);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg args[5];
+            args[0] = dsg_arg_int(dim);
+            args[1] = dsg_arg_view(eng->engram_kv_buf, 0, (int64_t)n_sub * 5 * dim);
+            args[2] = dsg_arg_view(gl->engram_q, 0, 4 * dim);
+            args[3] = dsg_arg_view(gl->engram_k, 0, 4 * dim);
+            args[4] = dsg_arg_view(x_cur, x_off, x_cnt);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_GATE_ADD], n_sub,
+                            G_DSK_THREADS[DSK_ENGRAM_GATE_ADD], args, 5);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    /* 1b. Capture DSpark target taps at layers 37, 38, 39 BEFORE attention! */
+    if (eng->dspark.active && l >= 37 && l <= 39) {
+        DsGpuArg targs[5];
+        targs[0] = dsg_arg_int(n_sub);
+        targs[1] = dsg_arg_int(dim);
+        targs[2] = dsg_arg_int(l - 37);
+        targs[3] = dsg_arg_view(x_cur, x_off, x_cnt);
+        targs[4] = dsg_arg_view(eng->dspark.taps_bf16, 0, (int64_t)n_sub * 3 * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_CAPTURE_DSPARK_TAP], n_sub,
+                        G_DSK_THREADS[DSK_CAPTURE_DSPARK_TAP], targs, 5);
+        if (st != DS_OK) return st;
+    }
+
+    /* 2. Attention Sinkhorn-20 `hc_prepare` + BF16 RMSNorm (+ FP8 norm_q_buf). */
+    int attn_norm_q_ready = 0;
+    if (eng->fused_k[0]) {
+        attn_norm_q_ready = (ds_matrix_needs_act_fp8(gl->wq_a.qtype) || ds_matrix_needs_act_fp8(gl->wkv.qtype) ||
+                             ds_matrix_needs_act_fp8(gl->wq.qtype)) ? 1 : 0;
+        DsGpuArg args[12];
+        args[0]  = dsg_arg_int(dim);
+        args[1]  = dsg_arg_int(attn_norm_q_ready);
+        args[2]  = dsg_arg_view(x_cur, x_off, x_cnt);
+        args[3]  = dsg_arg_view(c_cur, c_off, c_cnt);
+        args[4]  = dsg_arg_view(gl->hc_attn_fn, 0, 24 * 4 * dim);
+        args[5]  = dsg_arg_view(gl->hc_attn_scale, 0, 3);
+        args[6]  = dsg_arg_view(gl->hc_attn_base, 0, 24);
+        args[7]  = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+        args[8]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        args[9]  = dsg_arg_view(gl->attn_norm, 0, dim);
+        args[10] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+        args[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)n_sub * dim);
+        if (n_sub <= 8 && dim >= 512 && (dim & 15) == 0) {
+            args[0] = dsg_arg_int(((int64_t)n_sub << 16) | dim);
+            args[1] = dsg_arg_int(2);
+            st = dsg_launch(eng->stream, eng->fused_k[0], 128, 256, args, 12);
+            if (st != DS_OK) return st;
+            args[0] = dsg_arg_int(dim);
+            args[1] = dsg_arg_int(4 | attn_norm_q_ready);
+        }
+        st = dsg_launch(eng->stream, eng->fused_k[0], n_sub, 256, args, 12);
+        if (st != DS_OK) return st;
+    } else {
+        DsGpuArg args[8];
+        args[0] = dsg_arg_int(dim);
+        args[1] = dsg_arg_view(x_cur, x_off, x_cnt);
+        args[2] = dsg_arg_view(c_cur, c_off, c_cnt);
+        args[3] = dsg_arg_view(gl->hc_attn_fn, 0, 24 * 4 * dim);
+        args[4] = dsg_arg_view(gl->hc_attn_scale, 0, 3);
+        args[5] = dsg_arg_view(gl->hc_attn_base, 0, 24);
+        args[6] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+        args[7] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_PREPARE], n_sub,
+                        G_DSK_THREADS[DSK_HC_PREPARE], args, 8);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg n_a[4];
+            n_a[0] = dsg_arg_int(dim);
+            n_a[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+            n_a[2] = dsg_arg_view(gl->attn_norm, 0, dim);
+            n_a[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], n_a, 4);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    /* 3. MLA Q/KV Projections (supporting both unsplit 1017 and LoRA+Norm 1214) + RoPE + Stage. */
+    int qrn_q_ready = 0;
+    if (cfg->q_lora_rank > 0 && cfg->has_kv_norm && eng->fused_k[2] && eng->fused_k[3]) {
+        DsGpuBuf x_wqa = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->wq_a.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+        DsGpuBuf x_wkv = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->wkv.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+        st = ds_launch_multi_matvec2(eng, &gl->wq_a, cfg->q_lora_rank, x_wqa, eng->q_lora_buf,
+                                     &gl->wkv, cfg->head_dim, x_wkv, eng->ckv_in_buf, dim, n_sub);
+        if (st != DS_OK) return st;
+        qrn_q_ready = ds_matrix_needs_act_fp8(gl->wq_b.qtype) ? 1 : 0;
+        {
+            DsGpuArg qka[10];
+            qka[0] = dsg_arg_int(cfg->q_lora_rank); qka[1] = dsg_arg_int(cfg->head_dim);
+            qka[2] = dsg_arg_int(qrn_q_ready);
+            qka[3] = dsg_arg_view(eng->q_lora_buf, 0, (int64_t)n_sub * cfg->q_lora_rank);
+            qka[4] = dsg_arg_view(gl->q_norm, 0, cfg->q_lora_rank);
+            qka[5] = dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)n_sub * cfg->q_lora_rank);
+            qka[6] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_sub * cfg->q_lora_rank);
+            qka[7] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            qka[8] = dsg_arg_view(gl->kv_norm, 0, cfg->head_dim);
+            qka[9] = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            st = dsg_launch(eng->stream, eng->fused_k[2], n_sub, 256, qka, 10);
+            if (st != DS_OK) return st;
+        }
+        st = ds_launch_matvec_ex(eng, &gl->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, n_sub,
+                                 eng->q_lora_norm_buf, 0, eng->q_in_buf, 0, qrn_q_ready);
+        if (st != DS_OK) return st;
+    } else {
+        if (cfg->q_lora_rank > 0) {
+        st = ds_launch_matvec(eng, &gl->wq_a, cfg->q_lora_rank, dim, n_sub, eng->norm_buf, 0, eng->q_lora_buf, 0);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg qn[4];
+            qn[0] = dsg_arg_int(cfg->q_lora_rank);
+            qn[1] = dsg_arg_view(eng->q_lora_buf, 0, (int64_t)n_sub * cfg->q_lora_rank);
+            qn[2] = dsg_arg_view(gl->q_norm, 0, cfg->q_lora_rank);
+            qn[3] = dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)n_sub * cfg->q_lora_rank);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], qn, 4);
+            if (st != DS_OK) return st;
+        }
+        st = ds_launch_matvec(eng, &gl->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, n_sub,
+                              eng->q_lora_norm_buf, 0, eng->q_in_buf, 0);
+        if (st != DS_OK) return st;
+    } else {
+        st = ds_launch_matvec(eng, &gl->wq, cfg->q_heads * cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->q_in_buf, 0);
+        if (st != DS_OK) return st;
+    }
+
+    if (cfg->has_kv_norm) {
+        st = ds_launch_matvec(eng, &gl->wkv, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->ckv_in_buf, 0);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg kvn[4];
+            kvn[0] = dsg_arg_int(cfg->head_dim);
+            kvn[1] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            kvn[2] = dsg_arg_view(gl->kv_norm, 0, cfg->head_dim);
+            kvn[3] = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_sub,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], kvn, 4);
+            if (st != DS_OK) return st;
+        }
+        } else {
+            st = ds_launch_matvec(eng, &gl->wkv, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->kv_in_buf, 0);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    {
+        DsGpuBuf layer_rope_buf = (cfg->ratios[l] > 0) ? eng->rope_comp_buf : eng->rope_win_buf;
+        DsGpuArg args[12];
+        args[0]  = dsg_arg_int(n_sub);
+        args[1]  = dsg_arg_int(pos_arg);
+        args[2]  = dsg_arg_int(cfg->q_heads);
+        args[3]  = dsg_arg_int(cfg->head_dim);
+        args[4]  = dsg_arg_int(cfg->rope_dim);
+        args[5]  = dsg_arg_view(layer_rope_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+        args[6]  = dsg_arg_view(eng->q_in_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim);
+        args[7]  = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+        args[8]  = dsg_arg_view(eng->q_rot_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim);
+        args[9]  = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
+        args[10] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
+        args[11] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+        int64_t rkv_items = (dsg_cuda_fast_tiling() && cfg->q_heads * cfg->head_dim >= 4096) ? ((int64_t)n_sub * 8) : (int64_t)n_sub;
+        st = dsg_launch(eng->stream, eng->kernels[DSK_ROPE_KV_STAGE], rkv_items,
+                        G_DSK_THREADS[DSK_ROPE_KV_STAGE], args, 12);
+        if (st != DS_OK) return st;
+    }
+
+    /* 4. Optional Shared KV Compressor Owner (`kv_sources = {2, 8, 14, 20}`). */
+    if (gl->is_kv_owner) {
+        DsGpuKvOwner *ko = &eng->kv_owners[gl->kv_owner_slot];
+        int ratio = cfg->ratios[l];
+        if (ratio == 2 && eng->fused_k[3]) {
+            DsGpuBuf x_ckv = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->comp_wkv.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+            DsGpuBuf x_cgt = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->comp_wgate.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+            st = ds_launch_multi_matvec2(eng, &gl->comp_wkv, cfg->head_dim, x_ckv, eng->ckv_in_buf,
+                                         &gl->comp_wgate, cfg->head_dim, x_cgt, eng->cgate_in_buf, dim, n_sub);
+            if (st != DS_OK) return st;
+            if ((eng->spec_pending_pos >= 0 || use_graph_pos) && n_sub <= DS_MAX_SPEC_TOK) {
+                size_t cb = (size_t)n_sub * (size_t)cfg->head_dim * sizeof(float);
+                size_t doff = (size_t)gl->kv_owner_slot * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim * sizeof(float);
+                if (dsg_copy_d2d(eng->spec_ckv_buf, doff, eng->ckv_in_buf, 0, cb, eng->stream) != DS_OK ||
+                    dsg_copy_d2d(eng->spec_cgate_buf, doff, eng->cgate_in_buf, 0, cb, eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
+            }
+        } else {
+            st = ds_launch_matvec(eng, &gl->comp_wkv, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->ckv_in_buf, 0);
+            if (st != DS_OK) return st;
+            if (ratio == 2) {
+                st = ds_launch_matvec_ex(eng, &gl->comp_wgate, cfg->head_dim, dim, n_sub, eng->norm_buf, 0, eng->cgate_in_buf, 0,
+                                         ds_matrix_needs_act_fp8(gl->comp_wkv.qtype));
+                if (st != DS_OK) return st;
+                if ((eng->spec_pending_pos >= 0 || use_graph_pos) && n_sub <= DS_MAX_SPEC_TOK) {
+                    size_t cb = (size_t)n_sub * (size_t)cfg->head_dim * sizeof(float);
+                    size_t doff = (size_t)gl->kv_owner_slot * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim * sizeof(float);
+                    if (dsg_copy_d2d(eng->spec_ckv_buf, doff, eng->ckv_in_buf, 0, cb, eng->stream) != DS_OK ||
+                        dsg_copy_d2d(eng->spec_cgate_buf, doff, eng->cgate_in_buf, 0, cb, eng->stream) != DS_OK) {
+                        return DS_ERR_DEVICE;
+                    }
+                }
+            }
+        }
+        {
+            DsGpuArg args[20];
+            args[0]  = dsg_arg_int(n_sub);
+            args[1]  = dsg_arg_int(pos_arg);
+            args[2]  = dsg_arg_int(ratio);
+            args[3]  = dsg_arg_int(cfg->head_dim);
+            args[4]  = dsg_arg_int(cfg->rope_dim);
+            args[5]  = dsg_arg_int(cfg->idx_dim);
+            args[6]  = dsg_arg_int(ko->comp_cap);
+            args[7]  = dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+            args[8]  = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            args[9]  = dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            args[10] = dsg_arg_view(gl->comp_norm, 0, cfg->head_dim);
+            args[11] = dsg_arg_view(gl->idx_knorm, 0, cfg->idx_dim);
+            args[12] = dsg_arg_view(gl->idx_wk, 0, (int64_t)cfg->idx_dim * cfg->head_dim);
+            args[13] = dsg_arg_view(ko->old_kv, 0, cfg->head_dim);
+            args[14] = dsg_arg_view(ko->old_gate, 0, cfg->head_dim);
+            args[15] = dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2));
+            args[16] = dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16));
+            args[17] = dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2));
+            args[18] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
+            args[19] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_POOL_CHUNK], n_sub,
+                            G_DSK_THREADS[DSK_COMPRESSOR_POOL_CHUNK], args, 20);
+            if (st != DS_OK) return st;
+        }
+        if (ratio == 2) {
+            DsGpuArg args[9];
+            args[0] = dsg_arg_int(n_sub);
+            args[1] = dsg_arg_int(pos_arg);
+            args[2] = dsg_arg_int(ratio);
+            args[3] = dsg_arg_int(cfg->head_dim);
+            args[4] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            args[5] = dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            args[6] = dsg_arg_view(ko->old_kv, 0, cfg->head_dim);
+            args[7] = dsg_arg_view(ko->old_gate, 0, cfg->head_dim);
+            args[8] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_SAVE_CARRY], 1,
+                            G_DSK_THREADS[DSK_COMPRESSOR_SAVE_CARRY], args, 9);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    /* 5. Optional 2-Level FP4 32-Head Sparse Indexer + Layer-20 Candidate Mask + Top-K Selection. */
+    {
+        int ratio = cfg->ratios[l];
+        int ko_idx = cfg->kv_owner_of_layer[l];
+        DsGpuKvOwner *ko = (ratio > 0 && ko_idx >= 0) ? &eng->kv_owners[ko_idx] : &eng->kv_owners[0];
+        DsGpuBuf picks_cur = eng->picks_buf;
+        DsGpuBuf counts_cur = eng->counts_buf;
+        size_t picks_off = 0u;
+        size_t counts_off = 0u;
+        if (cfg->use_shared_idx_owners && ratio > 0) {
+            int io_slot = cfg->index_owner_of_layer[l];
+            if (io_slot >= 0 && io_slot < DS_INDEX_OWNERS) {
+                picks_cur = eng->idx_owners[io_slot].picks_buf;
+                counts_cur = eng->idx_owners[io_slot].counts_buf;
+                /* Offset when prompt-skip narrows active_off on a downstream consumer of an earlier owner (e.g. L21..23 reading L20). */
+                if (!gl->has_indexer && active_off > 0 && cfg->index_sources[io_slot] <= cfg->candidate_source) {
+                    picks_off = (size_t)active_off * (size_t)cfg->topk * sizeof(int32_t);
+                    counts_off = (size_t)active_off * sizeof(int32_t);
+                }
+            }
+        }
+        if (ratio > 0 && gl->has_indexer) {
+            int prod_cand = (l == cfg->candidate_source) ? 1 : 0;
+            int use_cand = (l >= cfg->candidate_source) ? 1 : 0;
+            size_t cand_off = (l > cfg->candidate_source) ? ((size_t)active_off * (size_t)ko->comp_cap) : 0u;
+            int64_t n_blks = (ko->comp_cap + cfg->block_size - 1) / cfg->block_size;
+            DsGpuBuf iwq_in = cfg->idx_uses_qrn ? eng->q_lora_norm_buf : eng->norm_buf;
+            int iwq_cols = cfg->idx_uses_qrn ? cfg->q_lora_rank : dim;
+
+            st = ds_launch_matvec_ex(eng, &gl->idx_wq, cfg->idx_heads * cfg->idx_dim, iwq_cols, n_sub, iwq_in, 0, eng->iq_buf, 0,
+                                     cfg->idx_uses_qrn ? qrn_q_ready : 0);
+            if (st != DS_OK) return st;
+            st = ds_launch_matvec(eng, &gl->idx_ww, cfg->idx_heads, dim, n_sub, eng->norm_buf, 0, eng->iw_buf, 0);
+            if (st != DS_OK) return st;
+            {
+                DsGpuArg args[14];
+                args[0]  = dsg_arg_int(n_sub);
+                args[1]  = dsg_arg_int(pos_arg);
+                args[2]  = dsg_arg_int(ratio);
+                args[3]  = dsg_arg_int(cfg->idx_heads);
+                args[4]  = dsg_arg_int(cfg->idx_dim);
+                args[5]  = dsg_arg_int(cfg->rope_dim);
+                args[6]  = dsg_arg_int(ko->comp_cap);
+                args[7]  = dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+                args[8]  = dsg_arg_view(eng->iq_buf, 0, (int64_t)n_sub * cfg->idx_heads * cfg->idx_dim);
+                args[9]  = dsg_arg_view(eng->iw_buf, 0, (int64_t)n_sub * cfg->idx_heads);
+                args[10] = dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2));
+                args[11] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
+                args[12] = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
+                args[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+                int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
+                st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
+                                G_DSK_THREADS[DSK_INDEXER_SCORE], args, 14);
+                if (st != DS_OK) return st;
+            }
+            {
+                DsGpuArg args[16];
+                args[0]  = dsg_arg_int(n_sub);
+                args[1]  = dsg_arg_int(pos_arg);
+                args[2]  = dsg_arg_int(ratio);
+                args[3]  = dsg_arg_int(prod_cand);
+                args[4]  = dsg_arg_int(use_cand);
+                args[5]  = dsg_arg_int(ko->comp_cap);
+                args[6]  = dsg_arg_int(cfg->block_size);
+                args[7]  = dsg_arg_int(cfg->keep_blocks);
+                args[8]  = dsg_arg_int(cfg->topk);
+                args[9]  = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
+                args[10] = dsg_arg_view(eng->cand_mask_buf, cand_off, (int64_t)n_sub * ko->comp_cap);
+                args[11] = dsg_arg_view(eng->block_work_buf, 0, (int64_t)n_sub * n_blks);
+                args[12] = dsg_arg_view(eng->heap_work_buf, 0, (int64_t)n_sub * 2048);
+                args[13] = dsg_arg_view(picks_cur, 0, (int64_t)n_sub * cfg->topk);
+                args[14] = dsg_arg_view(counts_cur, 0, n_sub);
+                args[15] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SELECT], n_sub,
+                                G_DSK_THREADS[DSK_INDEXER_SELECT], args, 16);
+                if (st != DS_OK) return st;
+            }
+        }
+
+        /* 6. MLA + `attn_sink` + FP8 Window + FP4 Sparse Compressed KV + Inverse RoPE + Ring Commit. */
+        {
+            DsGpuBuf attn_rope_buf = (ratio > 0) ? eng->rope_comp_buf : eng->rope_win_buf;
+            int max_attend = cfg->win_cap + cfg->topk;
+            int64_t items = (int64_t)n_sub * cfg->q_heads;
+            DsGpuArg args[23];
+            args[0]  = dsg_arg_int(n_sub);
+            args[1]  = dsg_arg_int(pos_arg);
+            args[2]  = dsg_arg_int(ratio);
+            args[3]  = dsg_arg_int(cfg->q_heads);
+            args[4]  = dsg_arg_int(cfg->head_dim);
+            args[5]  = dsg_arg_int(cfg->rope_dim);
+            args[6]  = dsg_arg_int(cfg->win_cap);
+            args[7]  = dsg_arg_int(max_attend);
+            args[8]  = dsg_arg_int(cfg->topk);
+            args[9]  = dsg_arg_view(attn_rope_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+            args[10] = dsg_arg_view(eng->q_rot_buf, 0, items * cfg->head_dim);
+            args[11] = dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim);
+            args[12] = dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32));
+            args[13] = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
+            args[14] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
+            args[15] = dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2));
+            args[16] = dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16));
+            args[17] = dsg_arg_view(picks_cur, picks_off, (int64_t)n_sub * cfg->topk);
+            args[18] = dsg_arg_view(counts_cur, counts_off, n_sub);
+            args[19] = dsg_arg_view(gl->attn_sink, 0, cfg->q_heads);
+            args[20] = dsg_arg_view(eng->attn_scores_work_buf, 0, items * max_attend);
+            args[21] = dsg_arg_view(eng->attn_out_buf, 0, items * cfg->head_dim);
+            args[22] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_MLA_SPARSE_ATTEND_UNROT], items,
+                            G_DSK_THREADS[DSK_MLA_SPARSE_ATTEND_UNROT], args, 23);
+            if (st != DS_OK) return st;
+        }
+        int woa_q_ready = 0;
+        {
+            int n_commit = n_sub < cfg->win_cap ? n_sub : cfg->win_cap;
+            int commit_start = n_sub - n_commit;
+            if (eng->fused_k[7] && cfg->o_groups > 0) {
+                int in_str = cfg->q_heads * cfg->head_dim;
+                int64_t qblks = ds_matrix_needs_act_fp8(gl->wo_a.qtype) ? ((int64_t)n_sub * (int64_t)(in_str / 32)) : 0;
+                int64_t qctas = (qblks + 7) / 8;
+                DsGpuArg cqa[13];
+                cqa[0] = dsg_arg_int(n_commit); cqa[1] = dsg_arg_int(commit_start);
+                cqa[2] = dsg_arg_int(pos_arg);  cqa[3] = dsg_arg_int(cfg->head_dim);
+                cqa[4] = dsg_arg_int(cfg->win_cap); cqa[5] = dsg_arg_int(qblks);
+                cqa[6] = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
+                cqa[7] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
+                cqa[8] = dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim);
+                cqa[9] = dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32));
+                cqa[10] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+                cqa[11] = dsg_arg_view(eng->attn_out_buf, 0, (int64_t)n_sub * in_str);
+                cqa[12] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)n_sub * in_str);
+                st = dsg_launch(eng->stream, eng->fused_k[7], n_commit + qctas, 256, cqa, 13);
+                if (st != DS_OK) return st;
+                woa_q_ready = (qblks > 0) ? 1 : 0;
+            } else {
+                DsGpuArg args[10];
+                args[0] = dsg_arg_int(n_commit);
+                args[1] = dsg_arg_int(commit_start);
+                args[2] = dsg_arg_int(pos_arg);
+                args[3] = dsg_arg_int(cfg->head_dim);
+                args[4] = dsg_arg_int(cfg->win_cap);
+                args[5] = dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim);
+                args[6] = dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32));
+                args[7] = dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim);
+                args[8] = dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32));
+                args[9] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_KV_COMMIT_RING], n_commit,
+                                G_DSK_THREADS[DSK_KV_COMMIT_RING], args, 10);
+                if (st != DS_OK) return st;
+            }
+        }
+
+    /* 7. Output Projection (`wo_a -> wo_b` in 1214, or `wo` in 1017) + Attention `hc_finish` (`x_cur -> x_tmp`). */
+    if (cfg->o_groups > 0) {
+        int g_dim = (cfg->q_heads * cfg->head_dim) / cfg->o_groups;
+        int o_mid = cfg->o_groups * cfg->o_lora_rank;
+        st = ds_launch_grouped_wo_a_ex(eng, &gl->wo_a, cfg->o_groups, cfg->o_lora_rank, g_dim, n_sub,
+                                        eng->attn_out_buf, eng->wo_mid_buf, woa_q_ready);
+        if (st != DS_OK) return st;
+        st = ds_launch_matvec(eng, &gl->wo_b, dim, o_mid, n_sub, eng->wo_mid_buf, 0, eng->branch_buf, 0);
+        if (st != DS_OK) return st;
+    } else {
+        st = ds_launch_matvec(eng, &gl->wo, dim, cfg->q_heads * cfg->head_dim, n_sub, eng->attn_out_buf, 0, eng->branch_buf, 0);
+        if (st != DS_OK) return st;
+    }
+    }
+    if (eng->fused_k[1]) {
+        int want_fq = (ds_matrix_needs_act_fp8(gl->shared_w1.qtype) ||
+                       (gl->has_moe && ds_matrix_needs_act_fp8(gl->qtype_routed_gu))) ? 1 : 0;
+        DsGpuArg fpa[15];
+        fpa[0]  = dsg_arg_int(dim); fpa[1] = dsg_arg_int(want_fq);
+        fpa[2]  = dsg_arg_view(x_cur, x_off, x_cnt);
+        fpa[3]  = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
+        fpa[4]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        fpa[5]  = dsg_arg_view(c_tmp, c_off, c_cnt);
+        fpa[6]  = dsg_arg_view(x_tmp, x_off, x_cnt);
+        fpa[7]  = dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim);
+        fpa[8]  = dsg_arg_view(gl->hc_ffn_scale, 0, 3);
+        fpa[9]  = dsg_arg_view(gl->hc_ffn_base, 0, 24);
+        fpa[10] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+        fpa[11] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        fpa[12] = dsg_arg_view(gl->ffn_norm, 0, dim);
+        fpa[13] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+        fpa[14] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)n_sub * dim);
+        if (eng->fused_k[0] && n_sub <= 8 && dim >= 512 && (dim & 15) == 0) {
+            fpa[1] = dsg_arg_int(2);
+            st = dsg_launch(eng->stream, eng->fused_k[1], (int64_t)n_sub * ((dim + 255) / 256), 256, fpa, 15);
+            if (st != DS_OK) return st;
+            DsGpuArg ha[12];
+            ha[0]  = dsg_arg_int(((int64_t)n_sub << 16) | dim); ha[1] = dsg_arg_int(2);
+            ha[2]  = dsg_arg_view(x_tmp, x_off, x_cnt);
+            ha[3]  = dsg_arg_view(c_tmp, c_off, c_cnt);
+            ha[4]  = dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim);
+            ha[5]  = dsg_arg_view(gl->hc_ffn_scale, 0, 3);
+            ha[6]  = dsg_arg_view(gl->hc_ffn_base, 0, 24);
+            ha[7]  = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_sub * dim);
+            ha[8]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+            ha[9]  = dsg_arg_view(gl->ffn_norm, 0, dim);
+            ha[10] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_sub * dim);
+            ha[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)n_sub * dim);
+            st = dsg_launch(eng->stream, eng->fused_k[0], 128, 256, ha, 12);
+            if (st != DS_OK) return st;
+            ha[0] = dsg_arg_int(dim); ha[1] = dsg_arg_int(4 | want_fq);
+            st = dsg_launch(eng->stream, eng->fused_k[0], n_sub, 256, ha, 12);
+        } else {
+            st = dsg_launch(eng->stream, eng->fused_k[1], n_sub, 256, fpa, 15);
+        }
+        if (st != DS_OK) return st;
+        eng->ffn_prep_done = 1;
+    } else {
+        DsGpuArg args[6];
+        args[0] = dsg_arg_int(dim);
+        args[1] = dsg_arg_view(x_cur, x_off, x_cnt);
+        args[2] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
+        args[3] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
+        args[4] = dsg_arg_view(c_tmp, c_off, c_cnt);
+        args[5] = dsg_arg_view(x_tmp, x_off, x_cnt);
         st = dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], n_sub,
                         G_DSK_THREADS[DSK_HC_FINISH], args, 6);
         if (st != DS_OK) return st;
     }
 
+    /* 8–11. FFN Sinkhorn-20 + Shared SwiGLU + Routed MoE + `hc_finish` (`x_tmp -> x_cur`). */
+    st = ds_run_ffn_prefix(eng, gl, active_off, n_sub, x_tmp, c_tmp);
+    if (st != DS_OK) return st;
+    if (cap_pre_moe) {
+        st = dsg_capture_end(eng->stream, &gl->pre_moe_graphs[n_sub]);
+        if (st != DS_OK) return st;
+        st = dsg_graph_replay(gl->pre_moe_graphs[n_sub], eng->stream);
+        if (st != DS_OK) return st;
+    }
+    st = ds_run_ffn_tail(eng, gl, l, active_off, n_sub, allow_layer_graph, x_tmp, x_cur, c_cur, used_decode_ids, n_used_decode);
+    if (st != DS_OK) return st;
+
     eng->stats.executed_layer_tokens += (uint64_t)n_sub;
+    return DS_OK;
+}
+
+static DsStatus ds_run_layer_span(
+    DsEngine *eng,
+    int l,
+    const int32_t *chunk_tokens,
+    int chunk_start_pos,
+    const int32_t *all_prompt_tokens,
+    int active_off,
+    int n_sub,
+    DsGpuBuf x_cur, DsGpuBuf c_cur,
+    DsGpuBuf x_tmp, DsGpuBuf c_tmp,
+    int *used_decode_ids, int *n_used_decode
+) {
+    return ds_run_layer_span_ex(
+        eng, l, chunk_tokens, chunk_start_pos, all_prompt_tokens, active_off, n_sub,
+        x_cur, c_cur, x_tmp, c_tmp, used_decode_ids, n_used_decode, 0, 0, 0
+    );
+}
+
+static DsStatus ds_run_layers_fast(
+    DsEngine *eng,
+    const int32_t *token_ids,
+    int start_pos,
+    int n_tokens,
+    int *used_decode_ids,
+    int *n_used_decode
+) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int can_graph = (dsg_supports_graph_capture() && n_tokens >= 1 && n_tokens <= DS_MAX_SPEC_TOK) ? 1 : 0;
+    int l;
+    DsStatus st;
+
+    if (can_graph) {
+        eng->h_step_pos[0] = (int32_t)start_pos;
+        st = dsg_upload(eng->step_pos_buf, 0, eng->h_step_pos, sizeof(int32_t), eng->stream);
+        if (st != DS_OK) return st;
+        for (l = eng->layer_start; l < eng->layer_end; l++) {
+            if (eng->layers[l].has_engram) {
+                st = ds_upload_engram_packet_for_layer(eng, l, token_ids, start_pos, NULL, 0, n_tokens);
+                eng->layers[l].override_engram_rows24 = NULL;
+                if (st != DS_OK) return st;
+            }
+        }
+        if (eng->all_layers_vram) {
+            if (eng->stage_graphs[n_tokens]) {
+                st = dsg_graph_replay(eng->stage_graphs[n_tokens], eng->stream);
+                if (st != DS_OK) return st;
+                eng->stats.executed_layer_tokens += (uint64_t)eng->active_layers * (uint64_t)n_tokens;
+                eng->stats.hot_cache_hits += (uint64_t)eng->moe_layers_count * (uint64_t)(n_tokens * cfg->top_k);
+                return DS_OK;
+            }
+            st = dsg_capture_begin(eng->stream);
+            if (st != DS_OK) return st;
+            for (l = eng->layer_start; l < eng->layer_end; l++) {
+                st = ds_run_layer_span_ex(
+                    eng, l, token_ids, start_pos, NULL, 0, n_tokens,
+                    eng->x_hc_a, eng->carry_a, eng->x_hc_b, eng->carry_b,
+                    NULL, NULL, 1, 1, 0
+                );
+                if (st != DS_OK) return st;
+            }
+            st = dsg_capture_end(eng->stream, &eng->stage_graphs[n_tokens]);
+            if (st != DS_OK) return st;
+            return dsg_graph_replay(eng->stage_graphs[n_tokens], eng->stream);
+        }
+        for (l = eng->layer_start; l < eng->layer_end; l++) {
+            st = ds_run_layer_span_ex(
+                eng, l, token_ids, start_pos, NULL, 0, n_tokens,
+                eng->x_hc_a, eng->carry_a, eng->x_hc_b, eng->carry_b,
+                used_decode_ids, n_used_decode, 1, 1, 1
+            );
+            eng->layers[l].override_engram_rows24 = NULL;
+            if (st != DS_OK) return st;
+        }
+        return DS_OK;
+    }
+
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
+        st = ds_run_layer_span(
+            eng, l, token_ids, start_pos, NULL, 0, n_tokens,
+            eng->x_hc_a, eng->carry_a, eng->x_hc_b, eng->carry_b,
+            used_decode_ids, n_used_decode
+        );
+        eng->layers[l].override_engram_rows24 = NULL;
+        if (st != DS_OK) return st;
+    }
     return DS_OK;
 }
 
@@ -1736,6 +3124,133 @@ static DsStatus ds_readout_slot(
 }
 
 
+static DsStatus ds_dspark_seed_taps_span(DsEngine *eng, int pos_start, int n_active, int save_final_tap) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int dim = cfg->dim;
+    int n_seed = save_final_tap ? (n_active - 1) : n_active;
+    int li;
+    DsStatus st;
+    if (!eng->dspark.active || n_active <= 0) return DS_OK;
+
+    if (n_seed > 0) {
+        int64_t tot_el = (int64_t)n_seed * 3 * dim;
+        {
+            DsGpuArg bargs[3];
+            bargs[0] = dsg_arg_int(tot_el);
+            bargs[1] = dsg_arg_view(eng->dspark.taps_bf16, 0, tot_el);
+            bargs[2] = dsg_arg_view(eng->dspark.taps_f32, 0, tot_el);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_BF16_TO_F32_VEC], (tot_el + 255) / 256,
+                            G_DSK_THREADS[DSK_BF16_TO_F32_VEC], bargs, 3);
+            if (st != DS_OK) return st;
+        }
+        st = ds_launch_matvec(eng, &eng->dspark.main_proj, dim, 3 * dim, n_seed,
+                              eng->dspark.taps_f32, 0, eng->sub_buf, 0);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg nargs[4];
+            nargs[0] = dsg_arg_int(dim);
+            nargs[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_seed * dim);
+            nargs[2] = dsg_arg_view(eng->dspark.main_norm, 0, dim);
+            nargs[3] = dsg_arg_view(eng->dspark.main_x_buf, 0, (int64_t)n_seed * dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_seed,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4);
+            if (st != DS_OK) return st;
+        }
+        for (li = 0; li < DS_DSPARK_LAYERS; li++) {
+            DsGpuLayer *ml = &eng->dspark.layers[li];
+            size_t woff = (size_t)li * (size_t)cfg->win_cap * (size_t)cfg->head_dim * sizeof(uint16_t);
+            st = ds_launch_matvec(eng, &ml->wkv, cfg->head_dim, dim, n_seed,
+                                  eng->dspark.main_x_buf, 0, eng->ckv_in_buf, 0);
+            if (st != DS_OK) return st;
+            if (cfg->has_kv_norm) {
+                DsGpuArg kvn[4];
+                kvn[0] = dsg_arg_int(cfg->head_dim);
+                kvn[1] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_seed * cfg->head_dim);
+                kvn[2] = dsg_arg_view(ml->kv_norm, 0, cfg->head_dim);
+                kvn[3] = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_seed * cfg->head_dim);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_seed,
+                                G_DSK_THREADS[DSK_RMSNORM_BF16], kvn, 4);
+                if (st != DS_OK) return st;
+            }
+            {
+                DsGpuBuf src_kv = cfg->has_kv_norm ? eng->kv_in_buf : eng->ckv_in_buf;
+                DsGpuArg sargs[9];
+                sargs[0] = dsg_arg_int(n_seed);
+                sargs[1] = dsg_arg_int(1);
+                sargs[2] = dsg_arg_int(pos_start);
+                sargs[3] = dsg_arg_int(cfg->win_cap);
+                sargs[4] = dsg_arg_int(cfg->head_dim);
+                sargs[5] = dsg_arg_int(cfg->rope_dim);
+                sargs[6] = dsg_arg_view(eng->rope_win_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+                sargs[7] = dsg_arg_view(src_kv, 0, (int64_t)n_seed * cfg->head_dim);
+                sargs[8] = dsg_arg_view(eng->dspark.mtp_win_kv, woff, (int64_t)cfg->win_cap * cfg->head_dim);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_DSPARK_KV_SEED], n_seed,
+                                G_DSK_THREADS[DSK_DSPARK_KV_SEED], sargs, 9);
+                if (st != DS_OK) return st;
+            }
+        }
+    }
+
+    if (save_final_tap) {
+        size_t tap_b = 3u * (size_t)dim * sizeof(uint16_t);
+        size_t src_off = (size_t)(n_active - 1) * tap_b;
+        if (dsg_copy_d2d(eng->dspark.last_taps_bf16, 0, eng->dspark.taps_bf16, src_off, tap_b, eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+    }
+    return DS_OK;
+}
+
+static void ds_promote_hot_slots_now(DsEngine *eng) {
+    const DsModelConfig *cfg = &eng->cfg;
+    if (cfg->vram_slots_per_layer <= 0 || cfg->vram_slots_per_layer >= cfg->n_experts ||
+        eng->hot_cfg.frozen || eng->hot_head.busy) {
+        return;
+    }
+    {
+        int64_t total_exp = (int64_t)eng->active_layers * cfg->n_experts;
+        int64_t total_slots = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
+        coax_t_DcState st_coax;
+        coax_v_s64 v_prop = { eng->hot_work_s, total_slots };
+        coax_v_t_DcMove v_mv = { eng->hot_moves, total_slots };
+        coax_v_s64 v_sw = { eng->hot_work_h, total_slots };
+        coax_v_t_DcMove v_mw = { eng->hot_moves_w, total_slots };
+        coax_t_DcPlan pl;
+        st_coax.head = eng->hot_head;
+        st_coax.heat.data = eng->hot_heat;
+        st_coax.heat.count = total_exp;
+        st_coax.slots.data = eng->hot_slots;
+        st_coax.slots.count = total_slots;
+        pl = dc_plan(eng->hot_cfg, st_coax, v_prop, v_mv, v_sw, v_mw, 0);
+        if (pl.status == COAX_DsStatus_ok && pl.ticket.count > 0) {
+            int64_t m;
+            for (m = 0; m < pl.ticket.count; m++) {
+                int64_t slot_g = eng->hot_moves[m].slot;
+                int64_t key = eng->hot_moves[m].key;
+                int local_l = (int)(slot_g / cfg->vram_slots_per_layer);
+                int ml = eng->layer_start + local_l;
+                int ms = (int)(slot_g % cfg->vram_slots_per_layer);
+                if (key < 0) continue;
+                int eid = (int)(key % cfg->n_experts);
+                DsGpuLayer *gl = &eng->layers[ml];
+                if (eid >= 0 && eid < cfg->n_experts && gl->has_moe && gl->has_vram_w && gl->vram_slot_eids[ms] != eid) {
+                    (void)dsg_upload(gl->vram_experts_w, (size_t)ms * gl->expert_stride_bytes,
+                                     gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
+                                     gl->expert_stride_bytes, eng->stream);
+                    if (gl->has_vram_sc && gl->expert_scale_stride > 0) {
+                        (void)dsg_upload(gl->vram_experts_sc, (size_t)ms * gl->expert_scale_stride,
+                                         gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
+                                         gl->expert_scale_stride, eng->stream);
+                    }
+                    gl->vram_slot_eids[ms] = eid;
+                }
+            }
+            memcpy(eng->hot_slots, eng->hot_work_s, (size_t)total_slots * sizeof(int64_t));
+            eng->hot_head.revision += 1;
+        }
+    }
+}
+
 static void ds_advance_engram_history(DsEngine *eng, const int32_t *token_ids, int n_tokens) {
     int i;
     for (i = 0; i < n_tokens; i++) {
@@ -1744,6 +3259,7 @@ static void ds_advance_engram_history(DsEngine *eng, const int32_t *token_ids, i
         eng->last_tok[0] = (int)token_ids[i];
     }
     eng->seq_len += n_tokens;
+    if (eng->seq_len > eng->max_seq_touched) eng->max_seq_touched = eng->seq_len;
 }
 
 DsStatus ds_engine_prefill(
@@ -1762,8 +3278,8 @@ DsStatus ds_engine_prefill(
     DsStatus st;
 
     if (!eng || !token_ids || n_tokens < 1 || !out_last_logits) return DS_ERR_ARG;
-    if (eng->cfg.role == DS_ROLE_PREFILL_L20) {
-        ds_set_err("DS_ROLE_PREFILL_L20 holds L0..%d only; call ds_engine_prefill_pack_v2", eng->active_layers - 1);
+    if (eng->cfg.role == DS_ROLE_PREFILL_L20 || eng->cfg.role == DS_ROLE_PP_STAGE) {
+        ds_set_err("role %s cannot call colocated ds_engine_prefill", ds_role_name(eng->cfg.role));
         return DS_ERR_ADMIT;
     }
     cfg = &eng->cfg;
@@ -1803,6 +3319,7 @@ DsStatus ds_engine_prefill(
     while (c_off_tok < n_tokens) {
         int c_len = n_tokens - c_off_tok;
         int start_pos = eng->seq_len;
+        int tail_active_off = 0, tail_active_len = 0;
         int l;
         if (c_len > cfg->max_chunk) c_len = cfg->max_chunk;
         last_chunk_len = c_len;
@@ -1839,6 +3356,10 @@ DsStatus ds_engine_prefill(
                 active_off = (int)sp.active_offset;
                 active_len = (int)sp.active_len;
             }
+            if (l == 39) {
+                tail_active_off = active_off;
+                tail_active_len = active_len;
+            }
             st = ds_run_layer_span(
                 eng, l,
                 token_ids + c_off_tok,
@@ -1852,8 +3373,19 @@ DsStatus ds_engine_prefill(
             if (st != DS_OK) return st;
         }
 
+        if (eng->dspark.active && tail_active_len > 0) {
+            int is_final = (c_off_tok + c_len >= n_tokens) ? 1 : 0;
+            st = ds_dspark_seed_taps_span(eng, start_pos + tail_active_off, tail_active_len, is_final);
+            if (st != DS_OK) return st;
+        }
+
         ds_advance_engram_history(eng, token_ids + c_off_tok, c_len);
         c_off_tok += c_len;
+    }
+
+    /* Promote prompt-warmed experts into VRAM slots before decode starts! */
+    if (cfg->use_shared_idx_owners && !getenv("DS_NO_PREFILL_PROMOTE")) {
+        ds_promote_hot_slots_now(eng);
     }
 
     eng->stats.prefill_tokens_total += (uint64_t)n_tokens;
@@ -1868,12 +3400,12 @@ DsStatus ds_engine_decode_step(
     const DsModelConfig *cfg;
     int used_ids[DS_MAX_LAYERS * 8];
     int n_used = 0;
-    int l;
+    int start_pos;
     DsStatus st;
 
     if (!eng || !out_logits) return DS_ERR_ARG;
-    if (eng->cfg.role == DS_ROLE_PREFILL_L20) {
-        ds_set_err("DS_ROLE_PREFILL_L20 cannot execute full-layer decode_step");
+    if (eng->cfg.role == DS_ROLE_PREFILL_L20 || eng->cfg.role == DS_ROLE_PP_STAGE) {
+        ds_set_err("role %s cannot execute colocated decode_step", ds_role_name(eng->cfg.role));
         return DS_ERR_ADMIT;
     }
     cfg = &eng->cfg;
@@ -1881,16 +3413,17 @@ DsStatus ds_engine_decode_step(
         ds_set_err("decode step invalid seq_len=%d or token_id=%d", eng->seq_len, (int)token_id);
         return DS_ERR_ARG;
     }
+    start_pos = eng->seq_len;
 
-    /* Begin Ch 96 hot-cache decode epoch (`dc_begin`). */
-    {
+    /* Begin Ch 96 hot-cache decode epoch (`dc_begin`) when hot cache is active (`slots < n_experts`). */
+    if (cfg->vram_slots_per_layer < cfg->n_experts) {
         coax_t_DcState st_coax;
         coax_t_DcResult br;
         st_coax.head = eng->hot_head;
         st_coax.heat.data = eng->hot_heat;
-        st_coax.heat.count = (int64_t)cfg->layers * cfg->n_experts;
+        st_coax.heat.count = (int64_t)eng->active_layers * cfg->n_experts;
         st_coax.slots.data = eng->hot_slots;
-        st_coax.slots.count = (int64_t)cfg->layers * cfg->vram_slots_per_layer;
+        st_coax.slots.count = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
         br = dc_begin(eng->hot_cfg, st_coax);
         if (br.status == COAX_DsStatus_ok) {
             eng->hot_head = br.head;
@@ -1914,24 +3447,33 @@ DsStatus ds_engine_decode_step(
         if (st != DS_OK) return st;
     }
 
-    for (l = 0; l < cfg->layers; l++) {
-        st = ds_run_layer_span(
-            eng, l,
-            &token_id, eng->seq_len, NULL,
-            0, 1,
-            eng->x_hc_a, eng->carry_a,
-            eng->x_hc_b, eng->carry_b,
-            eng->hot_head.busy ? used_ids : NULL,
-            eng->hot_head.busy ? &n_used : NULL
-        );
+    /* Seed mtp_win_kv at start_pos - 1 with previous step's last_taps_bf16 before overwriting taps_bf16! */
+    if (eng->dspark.active && start_pos > 0) {
+        size_t tap_b = 3u * (size_t)cfg->dim * sizeof(uint16_t);
+        if (dsg_copy_d2d(eng->dspark.taps_bf16, 0, eng->dspark.last_taps_bf16, 0, tap_b, eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+        st = ds_dspark_seed_taps_span(eng, start_pos - 1, 1, 0);
+        if (st != DS_OK) return st;
+    }
+
+    st = ds_run_layers_fast(
+        eng, &token_id, start_pos, 1,
+        eng->hot_head.busy ? used_ids : NULL,
+        eng->hot_head.busy ? &n_used : NULL
+    );
+    if (st != DS_OK) return st;
+
+    if (eng->dspark.active) {
+        st = ds_dspark_seed_taps_span(eng, start_pos, 1, 1);
         if (st != DS_OK) return st;
     }
 
     /* Commit Ch 96 heat update (`dc_finish`) + background hot-slot promotion (`dc_plan`). */
     if (eng->hot_head.busy) {
         int64_t used64[DS_MAX_LAYERS * 8];
-        int64_t total_exp = (int64_t)cfg->layers * cfg->n_experts;
-        int64_t total_slots = (int64_t)cfg->layers * cfg->vram_slots_per_layer;
+        int64_t total_exp = (int64_t)eng->active_layers * cfg->n_experts;
+        int64_t total_slots = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
         coax_t_DcState st_coax;
         coax_v_s64 v_used = { used64, n_used };
         coax_v_s64 v_out = { eng->hot_heat, total_exp };
@@ -1946,38 +3488,7 @@ DsStatus ds_engine_decode_step(
         fr = dc_finish(eng->hot_cfg, st_coax, v_used, v_out, v_stg, 0);
         if (fr.status == COAX_DsStatus_ok) {
             eng->hot_head = fr.head;
-            if (cfg->vram_slots_per_layer > 0) {
-                coax_v_s64 v_prop = { eng->hot_work_s, total_slots };
-                coax_v_t_DcMove v_mv = { eng->hot_moves, total_slots };
-                coax_v_s64 v_sw = { eng->hot_work_h, total_slots };
-                coax_v_t_DcMove v_mw = { eng->hot_moves_w, total_slots };
-                coax_t_DcPlan pl;
-                st_coax.head = eng->hot_head;
-                pl = dc_plan(eng->hot_cfg, st_coax, v_prop, v_mv, v_sw, v_mw, 0);
-                if (pl.status == COAX_DsStatus_ok && pl.ticket.count > 0) {
-                    int64_t m;
-                    for (m = 0; m < pl.ticket.count; m++) {
-                        int64_t slot_g = eng->hot_moves[m].slot;
-                        int64_t key = eng->hot_moves[m].key;
-                        int ml = (int)(slot_g / cfg->vram_slots_per_layer);
-                        int ms = (int)(slot_g % cfg->vram_slots_per_layer);
-                        int eid = (int)(key % cfg->n_experts);
-                        DsGpuLayer *gl = &eng->layers[ml];
-                        if (gl->has_moe && gl->has_vram_w) {
-                            (void)dsg_upload(gl->vram_experts_w, (size_t)ms * gl->expert_stride_bytes,
-                                             gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                                             gl->expert_stride_bytes, eng->stream);
-                            if (gl->has_vram_sc && gl->expert_scale_stride > 0) {
-                                (void)dsg_upload(gl->vram_experts_sc, (size_t)ms * gl->expert_scale_stride,
-                                                 gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                                 gl->expert_scale_stride, eng->stream);
-                            }
-                        }
-                    }
-                    memcpy(eng->hot_slots, eng->hot_work_s, (size_t)total_slots * sizeof(int64_t));
-                    eng->hot_head.revision += 1;
-                }
-            }
+            ds_promote_hot_slots_now(eng);
         }
     }
 
@@ -2011,6 +3522,14 @@ DsStatus ds_snapshot_create(const DsEngine *eng, DsSnapshot **out_snap) {
     s->comp_scales_all= (uint8_t *)malloc(comp_s_tot);
     s->key_data_all   = (uint8_t *)malloc(key_d_tot);
     s->key_scales_all = (uint8_t *)malloc(key_s_tot);
+    if (eng->dspark.active) {
+        s->mtp_win_kv_all = (uint16_t *)malloc((size_t)DS_DSPARK_LAYERS * (size_t)c->win_cap * (size_t)c->head_dim * sizeof(uint16_t));
+        s->last_taps_bf16 = (uint16_t *)malloc(3u * (size_t)c->dim * sizeof(uint16_t));
+        if (!s->mtp_win_kv_all || !s->last_taps_bf16) {
+            ds_snapshot_free(s);
+            return DS_ERR_MEMORY;
+        }
+    }
     if (!s->win_data_all || !s->win_scales_all || !s->old_kv_all || !s->old_gate_all ||
         !s->comp_data_all || !s->comp_scales_all || !s->key_data_all || !s->key_scales_all) {
         ds_snapshot_free(s);
@@ -2026,6 +3545,7 @@ void ds_snapshot_free(DsSnapshot *snap) {
     free(snap->old_kv_all);   free(snap->old_gate_all);
     free(snap->comp_data_all);free(snap->comp_scales_all);
     free(snap->key_data_all); free(snap->key_scales_all);
+    free(snap->mtp_win_kv_all); free(snap->last_taps_bf16);
     free(snap);
 }
 
@@ -2042,9 +3562,10 @@ DsStatus ds_engine_save_snapshot(const DsEngine *eng, DsSnapshot *snap) {
     snap->last_tok[2] = eng->last_tok[2];
     wd_one = (size_t)c->win_cap * (size_t)c->head_dim;
     ws_one = (size_t)c->win_cap * (size_t)(c->head_dim / 32);
-    for (l = 0; l < eng->active_layers; l++) {
-        if (dsg_download(snap->win_data_all + (size_t)l * wd_one, eng->layers[l].win_data, 0, wd_one, eng->stream) != DS_OK ||
-            dsg_download(snap->win_scales_all + (size_t)l * ws_one, eng->layers[l].win_scales, 0, ws_one, eng->stream) != DS_OK)
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
+        size_t ll = (size_t)(l - eng->layer_start);
+        if (dsg_download(snap->win_data_all + ll * wd_one, eng->layers[l].win_data, 0, wd_one, eng->stream) != DS_OK ||
+            dsg_download(snap->win_scales_all + ll * ws_one, eng->layers[l].win_scales, 0, ws_one, eng->stream) != DS_OK)
             return DS_ERR_DEVICE;
     }
     for (ow = 0; ow < DS_KV_OWNERS; ow++) {
@@ -2068,6 +3589,13 @@ DsStatus ds_engine_save_snapshot(const DsEngine *eng, DsSnapshot *snap) {
         kd_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->idx_dim / 2);
         ks_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->idx_dim / 32);
     }
+    if (eng->dspark.active && snap->mtp_win_kv_all && snap->last_taps_bf16) {
+        size_t m_b = (size_t)DS_DSPARK_LAYERS * (size_t)c->win_cap * (size_t)c->head_dim * sizeof(uint16_t);
+        size_t t_b = 3u * (size_t)c->dim * sizeof(uint16_t);
+        if (dsg_download(snap->mtp_win_kv_all, eng->dspark.mtp_win_kv, 0, m_b, eng->stream) != DS_OK ||
+            dsg_download(snap->last_taps_bf16, eng->dspark.last_taps_bf16, 0, t_b, eng->stream) != DS_OK)
+            return DS_ERR_DEVICE;
+    }
     return dsg_sync(eng->stream);
 }
 
@@ -2080,14 +3608,18 @@ DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap) {
     if (!eng || !snap) return DS_ERR_ARG;
     c = &eng->cfg;
     eng->seq_len = snap->seq_len;
+    if (eng->seq_len > eng->max_seq_touched) eng->max_seq_touched = eng->seq_len;
+    eng->spec_pending_pos = -1;
+    eng->spec_pending_ntok = 0;
     eng->last_tok[0] = snap->last_tok[0];
     eng->last_tok[1] = snap->last_tok[1];
     eng->last_tok[2] = snap->last_tok[2];
     wd_one = (size_t)c->win_cap * (size_t)c->head_dim;
     ws_one = (size_t)c->win_cap * (size_t)(c->head_dim / 32);
-    for (l = 0; l < eng->active_layers; l++) {
-        if (dsg_upload(eng->layers[l].win_data, 0, snap->win_data_all + (size_t)l * wd_one, wd_one, eng->stream) != DS_OK ||
-            dsg_upload(eng->layers[l].win_scales, 0, snap->win_scales_all + (size_t)l * ws_one, ws_one, eng->stream) != DS_OK)
+    for (l = eng->layer_start; l < eng->layer_end; l++) {
+        size_t ll = (size_t)(l - eng->layer_start);
+        if (dsg_upload(eng->layers[l].win_data, 0, snap->win_data_all + ll * wd_one, wd_one, eng->stream) != DS_OK ||
+            dsg_upload(eng->layers[l].win_scales, 0, snap->win_scales_all + ll * ws_one, ws_one, eng->stream) != DS_OK)
             return DS_ERR_DEVICE;
     }
     for (ow = 0; ow < DS_KV_OWNERS; ow++) {
@@ -2110,6 +3642,13 @@ DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap) {
         cs_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->head_dim / 16);
         kd_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->idx_dim / 2);
         ks_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->idx_dim / 32);
+    }
+    if (eng->dspark.active && snap->mtp_win_kv_all && snap->last_taps_bf16) {
+        size_t m_b = (size_t)DS_DSPARK_LAYERS * (size_t)c->win_cap * (size_t)c->head_dim * sizeof(uint16_t);
+        size_t t_b = 3u * (size_t)c->dim * sizeof(uint16_t);
+        if (dsg_upload(eng->dspark.mtp_win_kv, 0, snap->mtp_win_kv_all, m_b, eng->stream) != DS_OK ||
+            dsg_upload(eng->dspark.last_taps_bf16, 0, snap->last_taps_bf16, t_b, eng->stream) != DS_OK)
+            return DS_ERR_DEVICE;
     }
     return dsg_sync(eng->stream);
 }
@@ -2448,6 +3987,1696 @@ DsStatus ds_engine_receive_prefill_v2(
 up_err:
     free(mla_buf); free(carry_buf); free(win_buf); free(suffix_ids);
     return DS_ERR_DEVICE;
+}
+
+/* ---- 3-Layer DSpark MTP Block-5 Drafter, Speculative Verify & PP=4 Boundary Framing ---- */
+
+static DsStatus ds_seed_prev_tap_if_needed(DsEngine *eng, int start_pos) {
+    if (!eng->dspark.active || start_pos <= 0) return DS_OK;
+    {
+        size_t tap_b = 3u * (size_t)eng->cfg.dim * sizeof(uint16_t);
+        if (dsg_copy_d2d(eng->dspark.taps_bf16, 0, eng->dspark.last_taps_bf16, 0, tap_b, eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+        return ds_dspark_seed_taps_span(eng, start_pos - 1, 1, 0);
+    }
+}
+
+typedef struct {
+    uint64_t dst_ptr;
+    uint64_t src_ptr;
+    uint32_t byte_len;
+    uint32_t pad;
+} DsPpD2dOp;
+
+static DsStatus ds_ensure_pp_io(DsEngine *eng, size_t need_bytes) {
+    if (eng->pp_io_cap >= need_bytes) return DS_OK;
+    dsg_free(eng->pp_io_buf);
+    eng->pp_io_buf = 0;
+    if (dsg_alloc(need_bytes, &eng->pp_io_buf) != DS_OK) { eng->pp_io_cap = 0; return DS_ERR_MEMORY; }
+    eng->pp_io_cap = need_bytes;
+    return DS_OK;
+}
+
+static DsStatus ds_ensure_pp_scratch(DsEngine *eng, size_t need_bytes) {
+    if (eng->h_pp_scratch_cap >= need_bytes) return DS_OK;
+    dsg_host_free(eng->h_pp_scratch, eng->pin_pp_scratch);
+    eng->pin_pp_scratch = 0;
+    eng->h_pp_scratch = (uint8_t *)dsg_host_alloc(need_bytes, &eng->pin_pp_scratch);
+    if (!eng->h_pp_scratch) { eng->h_pp_scratch_cap = 0; return DS_ERR_MEMORY; }
+    eng->h_pp_scratch_cap = need_bytes;
+    return DS_OK;
+}
+
+static DsStatus ds_exec_d2d_ops(DsEngine *eng, const DsPpD2dOp *ops, int n_ops) {
+    size_t op_b = (size_t)n_ops * sizeof(DsPpD2dOp);
+    DsGpuArg sga[2];
+    if (n_ops <= 0) return DS_OK;
+    if (ds_ensure_pp_scratch(eng, op_b) != DS_OK || ds_ensure_pp_io(eng, op_b) != DS_OK) return DS_ERR_MEMORY;
+    memcpy(eng->h_pp_scratch, ops, op_b);
+    if (dsg_upload(eng->pp_io_buf, 0, eng->h_pp_scratch, op_b, eng->stream) != DS_OK) return DS_ERR_DEVICE;
+    sga[0] = dsg_arg_int(2);
+    sga[1] = dsg_arg_view(eng->pp_io_buf, 0, (int64_t)op_b);
+    return dsg_launch(eng->stream, eng->pp_sg_kernel, n_ops, 256, sga, 2);
+}
+
+static DsStatus ds_save_speculative_backup(DsEngine *eng, int start_pos, int n_tok) {
+    const DsModelConfig *cfg = &eng->cfg;
+    size_t wd_row = (size_t)cfg->head_dim;
+    size_t ws_row = (size_t)(cfg->head_dim / 32);
+    int l, t, ow;
+    if (n_tok < 1 || n_tok > DS_MAX_SPEC_TOK) return DS_ERR_ARG;
+
+    eng->spec_pending_pos = start_pos;
+    eng->spec_pending_ntok = n_tok;
+    eng->spec_prev_last_tok[0] = eng->last_tok[0];
+    eng->spec_prev_last_tok[1] = eng->last_tok[1];
+    eng->spec_prev_last_tok[2] = eng->last_tok[2];
+
+    if (eng->pp_sg_kernel) {
+        DsPpD2dOp ops[512];
+        int n_ops = 0;
+        if (start_pos + n_tok > cfg->win_cap) {
+            for (l = eng->layer_start; l < eng->layer_end; l++) {
+                for (t = 0; t < n_tok; t++) {
+                    if (start_pos + t < cfg->win_cap) continue;
+                    int slot = (start_pos + t) % cfg->win_cap;
+                    size_t hd_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * wd_row;
+                    size_t hs_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * ws_row;
+                    ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->spec_win_data_buf, hd_off), dsg_buf_u64(eng->layers[l].win_data, (size_t)slot * wd_row), (uint32_t)wd_row, 0u };
+                    ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->spec_win_scales_buf, hs_off), dsg_buf_u64(eng->layers[l].win_scales, (size_t)slot * ws_row), (uint32_t)ws_row, 0u };
+                }
+            }
+        }
+        for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+            int src_l = cfg->kv_sources[ow];
+            if (src_l >= eng->layer_start && src_l < eng->layer_end && eng->kv_owners[ow].ratio == 2) {
+                size_t vb = (size_t)cfg->head_dim * sizeof(float), doff = (size_t)ow * vb;
+                ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->spec_prev_old_kv_buf, doff), dsg_buf_u64(eng->kv_owners[ow].old_kv, 0), (uint32_t)vb, 0u };
+                ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->spec_prev_old_gate_buf, doff), dsg_buf_u64(eng->kv_owners[ow].old_gate, 0), (uint32_t)vb, 0u };
+            }
+        }
+        return ds_exec_d2d_ops(eng, ops, n_ops);
+    }
+
+    /* Only ring slots that have already wrapped (`start_pos + t >= win_cap`) contain prior state! */
+    if (start_pos + n_tok > cfg->win_cap) {
+        for (l = eng->layer_start; l < eng->layer_end; l++) {
+            for (t = 0; t < n_tok; t++) {
+                if (start_pos + t < cfg->win_cap) continue;
+                int slot = (start_pos + t) % cfg->win_cap;
+                size_t hd_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * wd_row;
+                size_t hs_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * ws_row;
+                if (dsg_copy_d2d(eng->spec_win_data_buf, hd_off, eng->layers[l].win_data, (size_t)slot * wd_row, wd_row, eng->stream) != DS_OK ||
+                    dsg_copy_d2d(eng->spec_win_scales_buf, hs_off, eng->layers[l].win_scales, (size_t)slot * ws_row, ws_row, eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
+            }
+        }
+    }
+    for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+        int src_l = cfg->kv_sources[ow];
+        if (src_l >= eng->layer_start && src_l < eng->layer_end && eng->kv_owners[ow].ratio == 2) {
+            size_t vb = (size_t)cfg->head_dim * sizeof(float);
+            size_t doff = (size_t)ow * vb;
+            if (dsg_copy_d2d(eng->spec_prev_old_kv_buf, doff, eng->kv_owners[ow].old_kv, 0, vb, eng->stream) != DS_OK ||
+                dsg_copy_d2d(eng->spec_prev_old_gate_buf, doff, eng->kv_owners[ow].old_gate, 0, vb, eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+        }
+    }
+    return DS_OK;
+}
+
+static DsStatus ds_readout_batch(
+    DsEngine *eng,
+    int n_tok,
+    DsGpuBuf x_cur,
+    DsGpuBuf c_cur,
+    int32_t *out_greedy_ids,
+    int bonus_slot,
+    float *out_bonus_logits
+) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int dim = cfg->dim;
+    DsStatus st;
+    if (n_tok < 1) return DS_ERR_ARG;
+
+    {
+        DsGpuArg cargs[4];
+        cargs[0] = dsg_arg_int(dim);
+        cargs[1] = dsg_arg_view(x_cur, 0, (int64_t)n_tok * 4 * dim);
+        cargs[2] = dsg_arg_view(c_cur, 0, (int64_t)n_tok * 4);
+        cargs[3] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_tok * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_COLLAPSE], n_tok,
+                        G_DSK_THREADS[DSK_HC_COLLAPSE], cargs, 4);
+        if (st != DS_OK) return st;
+    }
+    {
+        DsGpuArg nargs[4];
+        nargs[0] = dsg_arg_int(dim);
+        nargs[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_tok * dim);
+        nargs[2] = dsg_arg_view(eng->final_norm, 0, dim);
+        nargs[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_tok * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_tok,
+                        G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4);
+        if (st != DS_OK) return st;
+    }
+
+    if (eng->dspark.active && n_tok <= DS_MAX_SPEC_TOK) {
+        st = ds_launch_matvec(eng, &eng->lm_head, cfg->vocab, dim, n_tok,
+                              eng->norm_buf, 0, eng->dspark.base_logits_buf, 0);
+        if (st != DS_OK) return st;
+        if (out_greedy_ids) {
+            DsGpuArg aargs[6];
+            aargs[0] = dsg_arg_int(n_tok);
+            aargs[1] = dsg_arg_int(cfg->vocab);
+            aargs[2] = dsg_arg_int(0);
+            aargs[3] = dsg_arg_view(eng->dspark.base_logits_buf, 0, (int64_t)n_tok * cfg->vocab);
+            aargs[4] = dsg_arg_view(eng->zero_buf, 0, 1);
+            aargs[5] = dsg_arg_view(eng->dspark.greedy_ids_buf, 0, n_tok);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_ADD_ARGMAX_F32], n_tok,
+                            G_DSK_THREADS[DSK_ADD_ARGMAX_F32], aargs, 6);
+            if (st != DS_OK) return st;
+            st = dsg_download(eng->h_step_pos + 16, eng->dspark.greedy_ids_buf, 0,
+                              (size_t)n_tok * sizeof(int32_t), eng->stream);
+            if (st != DS_OK) return st;
+        }
+        if (out_bonus_logits && bonus_slot >= 0 && bonus_slot < n_tok) {
+            st = dsg_download(out_bonus_logits, eng->dspark.base_logits_buf,
+                              (size_t)bonus_slot * (size_t)cfg->vocab * sizeof(float),
+                              (size_t)cfg->vocab * sizeof(float), eng->stream);
+            if (st != DS_OK) return st;
+        }
+        st = dsg_sync(eng->stream);
+        if (st == DS_OK && out_greedy_ids) memcpy(out_greedy_ids, eng->h_step_pos + 16, (size_t)n_tok * sizeof(int32_t));
+        return st;
+    }
+
+    /* Fallback when DSpark workspace is inactive or n_tok > 6 (e.g. chunk prefill). */
+    if (out_greedy_ids) {
+        int t;
+        for (t = 0; t < n_tok; t++) {
+            st = ds_launch_matvec(eng, &eng->lm_head, cfg->vocab, dim, 1,
+                                  eng->norm_buf, (size_t)t * (size_t)dim * sizeof(float),
+                                  eng->logits_buf, 0);
+            if (st != DS_OK) return st;
+            {
+                DsGpuArg aargs[6];
+                aargs[0] = dsg_arg_int(1);
+                aargs[1] = dsg_arg_int(cfg->vocab);
+                aargs[2] = dsg_arg_int(0);
+                aargs[3] = dsg_arg_view(eng->logits_buf, 0, cfg->vocab);
+                aargs[4] = dsg_arg_view(eng->zero_buf, 0, 1);
+                aargs[5] = dsg_arg_view(eng->tok_ids_buf, (size_t)t * sizeof(int32_t), 1);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_ADD_ARGMAX_F32], 1,
+                                G_DSK_THREADS[DSK_ADD_ARGMAX_F32], aargs, 6);
+                if (st != DS_OK) return st;
+            }
+            if (out_bonus_logits && t == bonus_slot) {
+                st = dsg_download(out_bonus_logits, eng->logits_buf, 0,
+                                  (size_t)cfg->vocab * sizeof(float), eng->stream);
+                if (st != DS_OK) return st;
+            }
+        }
+        st = dsg_download(out_greedy_ids, eng->tok_ids_buf, 0, (size_t)n_tok * sizeof(int32_t), eng->stream);
+        if (st != DS_OK) return st;
+        return dsg_sync(eng->stream);
+    }
+
+    if (out_bonus_logits && bonus_slot >= 0 && bonus_slot < n_tok) {
+        st = ds_launch_matvec(eng, &eng->lm_head, cfg->vocab, dim, 1,
+                              eng->norm_buf, (size_t)bonus_slot * (size_t)dim * sizeof(float),
+                              eng->logits_buf, 0);
+        if (st != DS_OK) return st;
+        st = dsg_download(out_bonus_logits, eng->logits_buf, 0,
+                          (size_t)cfg->vocab * sizeof(float), eng->stream);
+        if (st != DS_OK) return st;
+        return dsg_sync(eng->stream);
+    }
+    return dsg_sync(eng->stream);
+}
+
+DsStatus ds_engine_dspark_draft(
+    DsEngine *eng,
+    int32_t cur_tok,
+    float conf_threshold,
+    int32_t out_draft_ids[5],
+    float out_conf[5],
+    int *out_draft_k
+) {
+    const DsModelConfig *cfg;
+    int32_t din[5];
+    float raw_conf[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    int blk, pos_main, dim, mr, li, step_i, eff_k;
+    DsStatus st;
+
+    if (!eng || !out_draft_ids || !out_conf || !out_draft_k) return DS_ERR_ARG;
+    cfg = &eng->cfg;
+    if (!eng->dspark.active || !eng->has_embed || !eng->has_readout ||
+        eng->seq_len < 1 || cur_tok < 0 || cur_tok >= cfg->vocab ||
+        eng->seq_len + 1 + cfg->dspark_block_size > cfg->max_seq) {
+        *out_draft_k = 0;
+        return DS_OK;
+    }
+
+    blk = cfg->dspark_block_size;
+    pos_main = eng->seq_len - 1;
+    dim = cfg->dim;
+    mr = cfg->dspark_markov_rank;
+
+    /* Upload block-5 draft input `[cur_tok, 128799, ...]` + `step_pos_buf[1] = pos_main` before graph capture/replay. */
+    eng->h_step_pos[8] = cur_tok;
+    for (step_i = 1; step_i < blk; step_i++) eng->h_step_pos[8 + step_i] = (int32_t)cfg->dspark_noise_token;
+    st = dsg_upload(eng->tok_ids_buf, 0, eng->h_step_pos + 8, (size_t)blk * sizeof(int32_t), eng->stream);
+    if (st != DS_OK) return st;
+
+    {
+        int use_dg = dsg_supports_graph_capture();
+        int cap_dg = 0;
+        int dpos_arg = use_dg ? -2 : pos_main;
+        if (use_dg) {
+            eng->h_step_pos[1] = (int32_t)pos_main;
+            st = dsg_upload(eng->step_pos_buf, sizeof(int32_t), eng->h_step_pos + 1, sizeof(int32_t), eng->stream);
+            if (st != DS_OK) return st;
+            if (eng->dspark.draft_graph) {
+                st = dsg_graph_replay(eng->dspark.draft_graph, eng->stream);
+                if (st != DS_OK) return st;
+                goto download_draft_out;
+            }
+            st = dsg_capture_begin(eng->stream);
+            if (st != DS_OK) return st;
+            cap_dg = 1;
+        }
+
+    /* 1. Project saved [L37, L38, L39] BF16 taps at `pos_main` -> `main_x_buf` [dim]. */
+    {
+        int64_t tap_el = 3 * (int64_t)dim;
+        DsGpuArg bargs[3];
+        bargs[0] = dsg_arg_int(tap_el);
+        bargs[1] = dsg_arg_view(eng->dspark.last_taps_bf16, 0, tap_el);
+        bargs[2] = dsg_arg_view(eng->dspark.taps_f32, 0, tap_el);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_BF16_TO_F32_VEC], (tap_el + 255) / 256,
+                        G_DSK_THREADS[DSK_BF16_TO_F32_VEC], bargs, 3);
+        if (st != DS_OK) return st;
+    }
+    st = ds_launch_matvec(eng, &eng->dspark.main_proj, dim, 3 * dim, 1,
+                          eng->dspark.taps_f32, 0, eng->sub_buf, 0);
+    if (st != DS_OK) return st;
+    {
+        DsGpuArg nargs[4];
+        nargs[0] = dsg_arg_int(dim);
+        nargs[1] = dsg_arg_view(eng->sub_buf, 0, dim);
+        nargs[2] = dsg_arg_view(eng->dspark.main_norm, 0, dim);
+        nargs[3] = dsg_arg_view(eng->dspark.main_x_buf, 0, dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], 1,
+                        G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4);
+        if (st != DS_OK) return st;
+    }
+
+    /* 2. Embed block-5 draft input + 4-stream HC init. */
+    {
+        DsGpuArg eargs[8];
+        eargs[0] = dsg_arg_int(blk);
+        eargs[1] = dsg_arg_int(dim);
+        eargs[2] = dsg_arg_int(eng->embed.qtype);
+        eargs[3] = dsg_arg_view(eng->tok_ids_buf, 0, blk);
+        eargs[4] = dsg_arg_view(eng->embed.w_buf, 0, eng->embed.w_u16_count);
+        eargs[5] = dsg_arg_view(eng->grids_buf, 0, 4384);
+        eargs[6] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+        eargs[7] = dsg_arg_view(eng->carry_a, 0, (int64_t)blk * 4);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_EMBED_HC_INIT], blk,
+                        G_DSK_THREADS[DSK_EMBED_HC_INIT], eargs, 8);
+        if (st != DS_OK) return st;
+    }
+
+    /* 3. Run 3-layer DSpark MTP scan (bidirectional block-5 + 128-slot sliding window + 128-expert Top-3 MoE). */
+    for (li = 0; li < DS_DSPARK_LAYERS; li++) {
+        DsGpuLayer *ml = &eng->dspark.layers[li];
+        DsGpuBuf main_kv_src;
+        DsGpuBuf dkv_src;
+
+        if (eng->fused_k[0] && blk <= 8 && dim >= 512 && (dim & 15) == 0) {
+            DsGpuArg ha[12];
+            ha[0]  = dsg_arg_int(((int64_t)blk << 16) | dim); ha[1] = dsg_arg_int(2);
+            ha[2]  = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+            ha[3]  = dsg_arg_view(eng->carry_a, 0, (int64_t)blk * 4);
+            ha[4]  = dsg_arg_view(ml->hc_attn_fn, 0, 24 * 4 * dim);
+            ha[5]  = dsg_arg_view(ml->hc_attn_scale, 0, 3);
+            ha[6]  = dsg_arg_view(ml->hc_attn_base, 0, 24);
+            ha[7]  = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            ha[8]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            ha[9]  = dsg_arg_view(ml->attn_norm, 0, dim);
+            ha[10] = dsg_arg_view(eng->norm_buf, 0, (int64_t)blk * dim);
+            ha[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)blk * dim);
+            st = dsg_launch(eng->stream, eng->fused_k[0], 128, 256, ha, 12);
+            if (st != DS_OK) return st;
+            ha[0] = dsg_arg_int(dim); ha[1] = dsg_arg_int(4);
+            st = dsg_launch(eng->stream, eng->fused_k[0], blk, 256, ha, 12);
+            if (st != DS_OK) return st;
+        } else {
+            DsGpuArg pargs[8];
+            pargs[0] = dsg_arg_int(dim);
+            pargs[1] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+            pargs[2] = dsg_arg_view(eng->carry_a, 0, (int64_t)blk * 4);
+            pargs[3] = dsg_arg_view(ml->hc_attn_fn, 0, 24 * 4 * dim);
+            pargs[4] = dsg_arg_view(ml->hc_attn_scale, 0, 3);
+            pargs[5] = dsg_arg_view(ml->hc_attn_base, 0, 24);
+            pargs[6] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            pargs[7] = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_HC_PREPARE], blk,
+                            G_DSK_THREADS[DSK_HC_PREPARE], pargs, 8);
+            if (st != DS_OK) return st;
+            DsGpuArg nargs[4];
+            nargs[0] = dsg_arg_int(dim);
+            nargs[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            nargs[2] = dsg_arg_view(ml->attn_norm, 0, dim);
+            nargs[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)blk * dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], blk,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4);
+            if (st != DS_OK) return st;
+        }
+
+        /* Main KV at `pos_main` -> `cgate_in_buf` (after kv_norm). */
+        st = ds_launch_matvec(eng, &ml->wkv, cfg->head_dim, dim, 1,
+                              eng->dspark.main_x_buf, 0, eng->ckv_in_buf, 0);
+        if (st != DS_OK) return st;
+        if (cfg->has_kv_norm) {
+            DsGpuArg kvn[4];
+            kvn[0] = dsg_arg_int(cfg->head_dim);
+            kvn[1] = dsg_arg_view(eng->ckv_in_buf, 0, cfg->head_dim);
+            kvn[2] = dsg_arg_view(ml->kv_norm, 0, cfg->head_dim);
+            kvn[3] = dsg_arg_view(eng->cgate_in_buf, 0, cfg->head_dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], 1,
+                            G_DSK_THREADS[DSK_RMSNORM_BF16], kvn, 4);
+            if (st != DS_OK) return st;
+            main_kv_src = eng->cgate_in_buf;
+        } else {
+            main_kv_src = eng->ckv_in_buf;
+        }
+
+        /* Draft block Q & KV on `blk = 5` tokens. */
+        if (cfg->has_kv_norm && eng->fused_k[2] && eng->fused_k[3]) {
+            int qrn_q = ds_matrix_needs_act_fp8(ml->wq_b.qtype) ? 1 : 0;
+            st = ds_launch_multi_matvec2(eng, &ml->wq_a, cfg->q_lora_rank, eng->norm_buf, eng->q_lora_buf,
+                                         &ml->wkv, cfg->head_dim, eng->norm_buf, eng->ckv_in_buf, dim, blk);
+            if (st != DS_OK) return st;
+            DsGpuArg qka[10];
+            qka[0] = dsg_arg_int(cfg->q_lora_rank); qka[1] = dsg_arg_int(cfg->head_dim);
+            qka[2] = dsg_arg_int(qrn_q);
+            qka[3] = dsg_arg_view(eng->q_lora_buf, 0, (int64_t)blk * cfg->q_lora_rank);
+            qka[4] = dsg_arg_view(ml->q_norm, 0, cfg->q_lora_rank);
+            qka[5] = dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)blk * cfg->q_lora_rank);
+            qka[6] = dsg_arg_view(eng->act_q_buf, 0, (int64_t)blk * cfg->q_lora_rank);
+            qka[7] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)blk * cfg->head_dim);
+            qka[8] = dsg_arg_view(ml->kv_norm, 0, cfg->head_dim);
+            qka[9] = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)blk * cfg->head_dim);
+            st = dsg_launch(eng->stream, eng->fused_k[2], blk, 256, qka, 10);
+            if (st != DS_OK) return st;
+            st = ds_launch_matvec_ex(eng, &ml->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, blk,
+                                     eng->q_lora_norm_buf, 0, eng->q_in_buf, 0, qrn_q);
+            if (st != DS_OK) return st;
+            dkv_src = eng->kv_in_buf;
+        } else {
+            st = ds_launch_matvec(eng, &ml->wq_a, cfg->q_lora_rank, dim, blk,
+                                  eng->norm_buf, 0, eng->q_lora_buf, 0);
+            if (st != DS_OK) return st;
+            {
+                DsGpuArg qn[4];
+                qn[0] = dsg_arg_int(cfg->q_lora_rank);
+                qn[1] = dsg_arg_view(eng->q_lora_buf, 0, (int64_t)blk * cfg->q_lora_rank);
+                qn[2] = dsg_arg_view(ml->q_norm, 0, cfg->q_lora_rank);
+                qn[3] = dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)blk * cfg->q_lora_rank);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], blk,
+                                G_DSK_THREADS[DSK_RMSNORM_BF16], qn, 4);
+                if (st != DS_OK) return st;
+            }
+            st = ds_launch_matvec(eng, &ml->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, blk,
+                                  eng->q_lora_norm_buf, 0, eng->q_in_buf, 0);
+            if (st != DS_OK) return st;
+
+            st = ds_launch_matvec(eng, &ml->wkv, cfg->head_dim, dim, blk,
+                                  eng->norm_buf, 0, eng->ckv_in_buf, 0);
+            if (st != DS_OK) return st;
+            if (cfg->has_kv_norm) {
+                DsGpuArg kvn[4];
+                kvn[0] = dsg_arg_int(cfg->head_dim);
+                kvn[1] = dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)blk * cfg->head_dim);
+                kvn[2] = dsg_arg_view(ml->kv_norm, 0, cfg->head_dim);
+                kvn[3] = dsg_arg_view(eng->kv_in_buf, 0, (int64_t)blk * cfg->head_dim);
+                st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], blk,
+                                G_DSK_THREADS[DSK_RMSNORM_BF16], kvn, 4);
+                if (st != DS_OK) return st;
+                dkv_src = eng->kv_in_buf;
+            } else {
+                dkv_src = eng->ckv_in_buf;
+            }
+        }
+
+        {
+            int64_t mtp_kv_cnt = (int64_t)DS_DSPARK_LAYERS * cfg->win_cap * cfg->head_dim;
+            DsGpuArg qkv_args[15];
+            qkv_args[0]  = dsg_arg_int(blk);
+            qkv_args[1]  = dsg_arg_int(li);
+            qkv_args[2]  = dsg_arg_int(dpos_arg);
+            qkv_args[3]  = dsg_arg_int(cfg->win_cap);
+            qkv_args[4]  = dsg_arg_int(cfg->q_heads);
+            qkv_args[5]  = dsg_arg_int(cfg->head_dim);
+            qkv_args[6]  = dsg_arg_int(cfg->rope_dim);
+            qkv_args[7]  = dsg_arg_view(eng->rope_win_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+            qkv_args[8]  = dsg_arg_view(main_kv_src, 0, cfg->head_dim);
+            qkv_args[9]  = dsg_arg_view(eng->q_in_buf, 0, (int64_t)blk * cfg->q_heads * cfg->head_dim);
+            qkv_args[10] = dsg_arg_view(dkv_src, 0, (int64_t)blk * cfg->head_dim);
+            qkv_args[11] = dsg_arg_view(eng->dspark.mtp_win_kv, 0, mtp_kv_cnt);
+            qkv_args[12] = dsg_arg_view(eng->dspark.q_rot_f32_buf, 0, (int64_t)blk * cfg->q_heads * cfg->head_dim);
+            qkv_args[13] = dsg_arg_view(eng->dspark.dkv_rot_bf16_buf, 0, (int64_t)blk * cfg->head_dim);
+            qkv_args[14] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_DSPARK_PREP_QKV], blk,
+                            G_DSK_THREADS[DSK_DSPARK_PREP_QKV], qkv_args, 15);
+            if (st != DS_OK) return st;
+        }
+
+        {
+            int64_t items = (int64_t)blk * cfg->q_heads;
+            int64_t mtp_kv_cnt = (int64_t)DS_DSPARK_LAYERS * cfg->win_cap * cfg->head_dim;
+            DsGpuArg aargs[14];
+            aargs[0]  = dsg_arg_int(blk);
+            aargs[1]  = dsg_arg_int(li);
+            aargs[2]  = dsg_arg_int(dpos_arg);
+            aargs[3]  = dsg_arg_int(cfg->win_cap);
+            aargs[4]  = dsg_arg_int(cfg->q_heads);
+            aargs[5]  = dsg_arg_int(cfg->head_dim);
+            aargs[6]  = dsg_arg_int(cfg->rope_dim);
+            aargs[7]  = dsg_arg_view(eng->rope_win_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim);
+            aargs[8]  = dsg_arg_view(eng->dspark.q_rot_f32_buf, 0, items * cfg->head_dim);
+            aargs[9]  = dsg_arg_view(eng->dspark.mtp_win_kv, 0, mtp_kv_cnt);
+            aargs[10] = dsg_arg_view(eng->dspark.dkv_rot_bf16_buf, 0, (int64_t)blk * cfg->head_dim);
+            aargs[11] = dsg_arg_view(ml->attn_sink, 0, cfg->q_heads);
+            aargs[12] = dsg_arg_view(eng->attn_out_buf, 0, items * cfg->head_dim);
+            aargs[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_DSPARK_ATTN_STEP], items,
+                            G_DSK_THREADS[DSK_DSPARK_ATTN_STEP], aargs, 14);
+            if (st != DS_OK) return st;
+        }
+
+        {
+            int g_dim = (cfg->q_heads * cfg->head_dim) / cfg->o_groups;
+            int o_mid = cfg->o_groups * cfg->o_lora_rank;
+            st = ds_launch_grouped_wo_a(eng, &ml->wo_a, cfg->o_groups, cfg->o_lora_rank, g_dim, blk,
+                                        eng->attn_out_buf, eng->wo_mid_buf);
+            if (st != DS_OK) return st;
+            st = ds_launch_matvec(eng, &ml->wo_b, dim, o_mid, blk,
+                                  eng->wo_mid_buf, 0, eng->branch_buf, 0);
+            if (st != DS_OK) return st;
+        }
+        if (eng->fused_k[0] && eng->fused_k[1] && blk <= 8 && dim >= 512 && (dim & 15) == 0) {
+            int want_fq = (ds_matrix_needs_act_fp8(ml->shared_w1.qtype) ||
+                           (ml->has_moe && ds_matrix_needs_act_fp8(ml->qtype_routed_gu))) ? 1 : 0;
+            DsGpuArg fpa[15];
+            fpa[0]  = dsg_arg_int(dim); fpa[1] = dsg_arg_int(2);
+            fpa[2]  = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+            fpa[3]  = dsg_arg_view(eng->branch_buf, 0, (int64_t)blk * dim);
+            fpa[4]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            fpa[5]  = dsg_arg_view(eng->carry_b, 0, (int64_t)blk * 4);
+            fpa[6]  = dsg_arg_view(eng->x_hc_b, 0, (int64_t)blk * 4 * dim);
+            fpa[7]  = dsg_arg_view(ml->hc_ffn_fn, 0, 24 * 4 * dim);
+            fpa[8]  = dsg_arg_view(ml->hc_ffn_scale, 0, 3);
+            fpa[9]  = dsg_arg_view(ml->hc_ffn_base, 0, 24);
+            fpa[10] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            fpa[11] = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            fpa[12] = dsg_arg_view(ml->ffn_norm, 0, dim);
+            fpa[13] = dsg_arg_view(eng->norm_buf, 0, (int64_t)blk * dim);
+            fpa[14] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)blk * dim);
+            st = dsg_launch(eng->stream, eng->fused_k[1], (int64_t)blk * ((dim + 255) / 256), 256, fpa, 15);
+            if (st != DS_OK) return st;
+            DsGpuArg ha[12];
+            ha[0]  = dsg_arg_int(((int64_t)blk << 16) | dim); ha[1] = dsg_arg_int(2);
+            ha[2]  = dsg_arg_view(eng->x_hc_b, 0, (int64_t)blk * 4 * dim);
+            ha[3]  = dsg_arg_view(eng->carry_b, 0, (int64_t)blk * 4);
+            ha[4]  = dsg_arg_view(ml->hc_ffn_fn, 0, 24 * 4 * dim);
+            ha[5]  = dsg_arg_view(ml->hc_ffn_scale, 0, 3);
+            ha[6]  = dsg_arg_view(ml->hc_ffn_base, 0, 24);
+            ha[7]  = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            ha[8]  = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            ha[9]  = dsg_arg_view(ml->ffn_norm, 0, dim);
+            ha[10] = dsg_arg_view(eng->norm_buf, 0, (int64_t)blk * dim);
+            ha[11] = dsg_arg_view(eng->norm_q_buf, 0, (int64_t)blk * dim);
+            st = dsg_launch(eng->stream, eng->fused_k[0], 128, 256, ha, 12);
+            if (st != DS_OK) return st;
+            ha[0] = dsg_arg_int(dim); ha[1] = dsg_arg_int(4 | want_fq);
+            st = dsg_launch(eng->stream, eng->fused_k[0], blk, 256, ha, 12);
+            if (st != DS_OK) return st;
+            eng->ffn_prep_done = 1;
+        } else {
+            DsGpuArg fargs[6];
+            fargs[0] = dsg_arg_int(dim);
+            fargs[1] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+            fargs[2] = dsg_arg_view(eng->branch_buf, 0, (int64_t)blk * dim);
+            fargs[3] = dsg_arg_view(eng->mix_buf, 0, (int64_t)blk * 24);
+            fargs[4] = dsg_arg_view(eng->carry_b, 0, (int64_t)blk * 4);
+            fargs[5] = dsg_arg_view(eng->x_hc_b, 0, (int64_t)blk * 4 * dim);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], blk,
+                            G_DSK_THREADS[DSK_HC_FINISH], fargs, 6);
+            if (st != DS_OK) return st;
+        }
+
+        /* 128-expert Top-3 MoE + Shared SwiGLU (`global_l = -1` -> zero-sync direct VRAM dispatch). */
+        st = ds_run_ffn_sublayer(eng, ml, -1, 0, blk,
+                                 eng->x_hc_b, eng->carry_b, eng->x_hc_a, eng->carry_a,
+                                 NULL, NULL);
+        if (st != DS_OK) return st;
+    }
+
+    /* 4. Final HC collapse (`sub_buf = dh_fin [5, dim]`) + `mtp.norm` + `lm_head` + 5-step Markov chain. */
+    {
+        DsGpuArg cargs[4];
+        cargs[0] = dsg_arg_int(dim);
+        cargs[1] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)blk * 4 * dim);
+        cargs[2] = dsg_arg_view(eng->carry_a, 0, (int64_t)blk * 4);
+        cargs[3] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_HC_COLLAPSE], blk,
+                        G_DSK_THREADS[DSK_HC_COLLAPSE], cargs, 4);
+        if (st != DS_OK) return st;
+    }
+    {
+        DsGpuArg nargs[4];
+        nargs[0] = dsg_arg_int(dim);
+        nargs[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+        nargs[2] = dsg_arg_view(eng->dspark.final_norm, 0, dim);
+        nargs[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)blk * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], blk,
+                        G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4);
+        if (st != DS_OK) return st;
+    }
+    st = ds_launch_matvec(eng, &eng->lm_head, cfg->vocab, dim, blk,
+                          eng->norm_buf, 0, eng->dspark.base_logits_buf, 0);
+    if (st != DS_OK) return st;
+
+    for (step_i = 0; step_i < blk; step_i++) {
+        DsGpuBuf tok_src = (step_i == 0) ? eng->tok_ids_buf : eng->dspark.greedy_ids_buf;
+        size_t tok_off = (step_i == 0) ? 0u : (size_t)(step_i - 1) * sizeof(int32_t);
+        {
+            DsGpuArg margs[5];
+            margs[0] = dsg_arg_int(1);
+            margs[1] = dsg_arg_int(mr);
+            margs[2] = dsg_arg_view(tok_src, tok_off, 1);
+            margs[3] = dsg_arg_view(eng->dspark.markov_embed, 0, (int64_t)cfg->vocab * mr);
+            margs[4] = dsg_arg_view(eng->dspark.memb_buf, 0, mr);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_EMBED_BF16_ROW], 1,
+                            G_DSK_THREADS[DSK_EMBED_BF16_ROW], margs, 5);
+            if (st != DS_OK) return st;
+        }
+        st = ds_launch_matvec(eng, &eng->dspark.markov_head, cfg->vocab, mr, 1,
+                              eng->dspark.memb_buf, 0, eng->dspark.mbias_buf, 0);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg aargs[6];
+            aargs[0] = dsg_arg_int(1);
+            aargs[1] = dsg_arg_int(cfg->vocab);
+            aargs[2] = dsg_arg_int(1);
+            aargs[3] = dsg_arg_view(eng->dspark.base_logits_buf,
+                                    (size_t)step_i * (size_t)cfg->vocab * sizeof(float), cfg->vocab);
+            aargs[4] = dsg_arg_view(eng->dspark.mbias_buf, 0, cfg->vocab);
+            aargs[5] = dsg_arg_view(eng->dspark.greedy_ids_buf, (size_t)step_i * sizeof(int32_t), 1);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_ADD_ARGMAX_F32], 1,
+                            G_DSK_THREADS[DSK_ADD_ARGMAX_F32], aargs, 6);
+            if (st != DS_OK) return st;
+        }
+        {
+            DsGpuArg cfargs[7];
+            cfargs[0] = dsg_arg_int(step_i);
+            cfargs[1] = dsg_arg_int(dim);
+            cfargs[2] = dsg_arg_int(mr);
+            cfargs[3] = dsg_arg_view(eng->sub_buf, 0, (int64_t)blk * dim);
+            cfargs[4] = dsg_arg_view(eng->dspark.memb_buf, 0, mr);
+            cfargs[5] = dsg_arg_view(eng->dspark.conf_proj, 0, dim + mr);
+            cfargs[6] = dsg_arg_view(eng->dspark.conf_out_buf, 0, blk);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_DSPARK_CONF_DOT], 1,
+                            G_DSK_THREADS[DSK_DSPARK_CONF_DOT], cfargs, 7);
+            if (st != DS_OK) return st;
+        }
+    }
+    if (cap_dg) {
+        st = dsg_capture_end(eng->stream, &eng->dspark.draft_graph);
+        if (st != DS_OK) return st;
+        st = dsg_graph_replay(eng->dspark.draft_graph, eng->stream);
+        if (st != DS_OK) return st;
+    }
+    }
+
+download_draft_out:
+    if (dsg_download(eng->h_step_pos + 32, eng->dspark.greedy_ids_buf, 0, (size_t)blk * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_download(eng->h_step_pos + 40, eng->dspark.conf_out_buf, 0, (size_t)blk * sizeof(float), eng->stream) != DS_OK ||
+        dsg_sync(eng->stream) != DS_OK) {
+        return DS_ERR_DEVICE;
+    }
+    memcpy(out_draft_ids, eng->h_step_pos + 32, (size_t)blk * sizeof(int32_t));
+    memcpy(raw_conf, eng->h_step_pos + 40, (size_t)blk * sizeof(float));
+    (void)din;
+
+    eff_k = blk;
+    for (step_i = 0; step_i < blk; step_i++) {
+        float pc = 1.0f / (1.0f + expf(-raw_conf[step_i]));
+        out_conf[step_i] = pc;
+        if (step_i >= 1 && conf_threshold > 0.0f && pc < conf_threshold && eff_k == blk) {
+            eff_k = step_i;
+        }
+    }
+    *out_draft_k = eff_k;
+    return DS_OK;
+}
+
+DsStatus ds_engine_pp_commit_speculative(
+    DsEngine *eng,
+    const int32_t *accepted_tokens,
+    int n_accepted,
+    int total_spec_tokens
+) {
+    const DsModelConfig *cfg;
+    size_t wd_row, ws_row;
+    int start_pos, l, t, ow;
+    DsStatus st;
+
+    if (!eng) return DS_ERR_ARG;
+    cfg = &eng->cfg;
+    if (eng->spec_pending_pos < 0 || total_spec_tokens != eng->spec_pending_ntok ||
+        n_accepted < 0 || n_accepted > total_spec_tokens) {
+        ds_set_err("invalid speculative commit (pending_pos=%d pending_ntok=%d n_acc=%d total=%d)",
+                   eng->spec_pending_pos, eng->spec_pending_ntok, n_accepted, total_spec_tokens);
+        return DS_ERR_ARG;
+    }
+
+    start_pos = eng->spec_pending_pos;
+    wd_row = (size_t)cfg->head_dim;
+    ws_row = (size_t)(cfg->head_dim / 32);
+
+    /* 1. Restore rejected sliding-window ring slots `(start_pos + t) % win_cap` for `t >= n_accepted` on GPU! */
+    if (n_accepted < total_spec_tokens) {
+        if (eng->pp_sg_kernel) {
+            DsPpD2dOp ops[512];
+            int n_ops = 0;
+            if (start_pos + total_spec_tokens > cfg->win_cap) {
+                for (l = eng->layer_start; l < eng->layer_end; l++) {
+                    for (t = n_accepted; t < total_spec_tokens; t++) {
+                        if (start_pos + t < cfg->win_cap) continue;
+                        int slot = (start_pos + t) % cfg->win_cap;
+                        size_t hd_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * wd_row;
+                        size_t hs_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * ws_row;
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->layers[l].win_data, (size_t)slot * wd_row), dsg_buf_u64(eng->spec_win_data_buf, hd_off), (uint32_t)wd_row, 0u };
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->layers[l].win_scales, (size_t)slot * ws_row), dsg_buf_u64(eng->spec_win_scales_buf, hs_off), (uint32_t)ws_row, 0u };
+                    }
+                }
+            }
+            for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+                int src_l = cfg->kv_sources[ow];
+                if (src_l >= eng->layer_start && src_l < eng->layer_end && eng->kv_owners[ow].ratio == 2) {
+                    size_t vb = (size_t)cfg->head_dim * sizeof(float);
+                    if (n_accepted == 0) {
+                        size_t soff = (size_t)ow * vb;
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_kv, 0), dsg_buf_u64(eng->spec_prev_old_kv_buf, soff), (uint32_t)vb, 0u };
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_gate, 0), dsg_buf_u64(eng->spec_prev_old_gate_buf, soff), (uint32_t)vb, 0u };
+                    } else if (((start_pos + n_accepted - 1) & 1) == 0) {
+                        size_t soff = ((size_t)ow * DS_MAX_SPEC_TOK + (size_t)(n_accepted - 1)) * vb;
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_kv, 0), dsg_buf_u64(eng->spec_ckv_buf, soff), (uint32_t)vb, 0u };
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_gate, 0), dsg_buf_u64(eng->spec_cgate_buf, soff), (uint32_t)vb, 0u };
+                    } else {
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_kv, 0), 0u, (uint32_t)vb, 0u };
+                        ops[n_ops++] = (DsPpD2dOp){ dsg_buf_u64(eng->kv_owners[ow].old_gate, 0), 0u, (uint32_t)vb, 0u };
+                    }
+                }
+            }
+            st = ds_exec_d2d_ops(eng, ops, n_ops);
+            if (st != DS_OK) return st;
+        } else {
+        if (start_pos + total_spec_tokens > cfg->win_cap) {
+            for (l = eng->layer_start; l < eng->layer_end; l++) {
+                for (t = n_accepted; t < total_spec_tokens; t++) {
+                    if (start_pos + t < cfg->win_cap) continue;
+                    int slot = (start_pos + t) % cfg->win_cap;
+                    size_t hd_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * wd_row;
+                    size_t hs_off = ((size_t)l * DS_MAX_SPEC_TOK + (size_t)t) * ws_row;
+                    if (dsg_copy_d2d(eng->layers[l].win_data, (size_t)slot * wd_row, eng->spec_win_data_buf, hd_off, wd_row, eng->stream) != DS_OK ||
+                        dsg_copy_d2d(eng->layers[l].win_scales, (size_t)slot * ws_row, eng->spec_win_scales_buf, hs_off, ws_row, eng->stream) != DS_OK) {
+                        return DS_ERR_DEVICE;
+                    }
+                }
+            }
+        }
+
+        /* 2. Restore exact `ratio == 2` compressor carry (`old_kv`, `old_gate`) at `start_pos + n_accepted - 1` on GPU! */
+        for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+            int src_l = cfg->kv_sources[ow];
+            if (src_l >= eng->layer_start && src_l < eng->layer_end && eng->kv_owners[ow].ratio == 2) {
+                size_t vb = (size_t)cfg->head_dim * sizeof(float);
+                if (n_accepted == 0) {
+                    size_t soff = (size_t)ow * vb;
+                    if (dsg_copy_d2d(eng->kv_owners[ow].old_kv, 0, eng->spec_prev_old_kv_buf, soff, vb, eng->stream) != DS_OK ||
+                        dsg_copy_d2d(eng->kv_owners[ow].old_gate, 0, eng->spec_prev_old_gate_buf, soff, vb, eng->stream) != DS_OK) {
+                        return DS_ERR_DEVICE;
+                    }
+                } else {
+                    int last_t = n_accepted - 1;
+                    int last_pos = start_pos + last_t;
+                    if ((last_pos & 1) == 0) {
+                        size_t soff = ((size_t)ow * DS_MAX_SPEC_TOK + (size_t)last_t) * vb;
+                        if (dsg_copy_d2d(eng->kv_owners[ow].old_kv, 0, eng->spec_ckv_buf, soff, vb, eng->stream) != DS_OK ||
+                            dsg_copy_d2d(eng->kv_owners[ow].old_gate, 0, eng->spec_cgate_buf, soff, vb, eng->stream) != DS_OK) {
+                            return DS_ERR_DEVICE;
+                        }
+                    } else {
+                        if (dsg_zero_buf(eng->kv_owners[ow].old_kv, vb, eng->stream) != DS_OK ||
+                            dsg_zero_buf(eng->kv_owners[ow].old_gate, vb, eng->stream) != DS_OK) {
+                            return DS_ERR_DEVICE;
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    /* 3. Seed DSpark MTP window for accepted prefix `[0 .. n_accepted - 2]` and save `n_accepted - 1` into `last_taps_bf16`. */
+    if (eng->dspark.active && n_accepted >= 1) {
+        st = ds_dspark_seed_taps_span(eng, start_pos, n_accepted, 1);
+        if (st != DS_OK) return st;
+    }
+
+    /* 4. Commit sequence & 4-gram Engram history for accepted tokens only. */
+    eng->last_tok[0] = eng->spec_prev_last_tok[0];
+    eng->last_tok[1] = eng->spec_prev_last_tok[1];
+    eng->last_tok[2] = eng->spec_prev_last_tok[2];
+    if (accepted_tokens && n_accepted > 0) {
+        ds_advance_engram_history(eng, accepted_tokens, n_accepted);
+    } else {
+        eng->seq_len += n_accepted;
+        if (eng->seq_len > eng->max_seq_touched) eng->max_seq_touched = eng->seq_len;
+    }
+    eng->spec_pending_pos = -1;
+    eng->spec_pending_ntok = 0;
+
+    /* 5. Promote hot experts warmed during speculative verify on Maya-S. */
+    if (cfg->vram_slots_per_layer > 0 && cfg->vram_slots_per_layer < cfg->n_experts) {
+        ds_promote_hot_slots_now(eng);
+        return dsg_sync(eng->stream);
+    }
+
+    return DS_OK;
+}
+
+DsStatus ds_engine_speculative_step(
+    DsEngine *eng,
+    int32_t cur_tok,
+    const int32_t *draft_ids,
+    int draft_k,
+    int32_t out_emitted[DS_MAX_SPEC_TOK],
+    int *out_n_emitted,
+    float *out_bonus_logits
+) {
+    const DsModelConfig *cfg;
+    int32_t verify_toks[DS_MAX_SPEC_TOK];
+    int32_t greedy_ids[DS_MAX_SPEC_TOK];
+    int v_len, start_pos, k, m;
+    DsStatus st;
+
+    if (!eng || !out_emitted || !out_n_emitted || draft_k < 0 || draft_k >= DS_MAX_SPEC_TOK) {
+        return DS_ERR_ARG;
+    }
+    if (draft_k > 0 && !draft_ids) return DS_ERR_ARG;
+    if (eng->cfg.role == DS_ROLE_PREFILL_L20 || eng->cfg.role == DS_ROLE_PP_STAGE) {
+        ds_set_err("role %s cannot call colocated speculative_step", ds_role_name(eng->cfg.role));
+        return DS_ERR_ADMIT;
+    }
+    cfg = &eng->cfg;
+    if (draft_k == 0) {
+        float *logits_dst = out_bonus_logits ? out_bonus_logits : (float *)malloc((size_t)cfg->vocab * sizeof(float));
+        if (!logits_dst) return DS_ERR_MEMORY;
+        st = ds_engine_decode_step(eng, cur_tok, logits_dst);
+        if (st == DS_OK) {
+            float bv = logits_dst[0];
+            int32_t bi = 0;
+            int v;
+            for (v = 1; v < cfg->vocab; v++) {
+                if (logits_dst[v] > bv) { bv = logits_dst[v]; bi = (int32_t)v; }
+            }
+            out_emitted[0] = bi;
+            *out_n_emitted = 1;
+        }
+        if (!out_bonus_logits) free(logits_dst);
+        return st;
+    }
+
+    v_len = 1 + draft_k;
+    if (eng->seq_len + v_len > cfg->max_seq || v_len > cfg->max_chunk || cur_tok < 0 || cur_tok >= cfg->vocab) {
+        return DS_ERR_ARG;
+    }
+    verify_toks[0] = cur_tok;
+    for (k = 0; k < draft_k; k++) {
+        if (draft_ids[k] < 0 || draft_ids[k] >= cfg->vocab) return DS_ERR_ARG;
+        verify_toks[1 + k] = draft_ids[k];
+    }
+    start_pos = eng->seq_len;
+
+    st = ds_save_speculative_backup(eng, start_pos, v_len);
+    if (st != DS_OK) return st;
+
+    st = ds_seed_prev_tap_if_needed(eng, start_pos);
+    if (st != DS_OK) return st;
+
+    st = dsg_upload(eng->tok_ids_buf, 0, verify_toks, (size_t)v_len * sizeof(int32_t), eng->stream);
+    if (st != DS_OK) return st;
+    {
+        DsGpuArg eargs[8];
+        eargs[0] = dsg_arg_int(v_len);
+        eargs[1] = dsg_arg_int(cfg->dim);
+        eargs[2] = dsg_arg_int(eng->embed.qtype);
+        eargs[3] = dsg_arg_view(eng->tok_ids_buf, 0, v_len);
+        eargs[4] = dsg_arg_view(eng->embed.w_buf, 0, eng->embed.w_u16_count);
+        eargs[5] = dsg_arg_view(eng->grids_buf, 0, 4384);
+        eargs[6] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)v_len * 4 * cfg->dim);
+        eargs[7] = dsg_arg_view(eng->carry_a, 0, (int64_t)v_len * 4);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_EMBED_HC_INIT], v_len,
+                        G_DSK_THREADS[DSK_EMBED_HC_INIT], eargs, 8);
+        if (st != DS_OK) return st;
+    }
+
+    st = ds_run_layers_fast(eng, verify_toks, start_pos, v_len, NULL, NULL);
+    if (st != DS_OK) return st;
+
+    st = ds_readout_batch(eng, v_len, eng->x_hc_a, eng->carry_a, greedy_ids, -1, NULL);
+    if (st != DS_OK) return st;
+
+    m = 0;
+    while (m < draft_k && greedy_ids[m] == draft_ids[m]) {
+        out_emitted[m] = greedy_ids[m];
+        m++;
+    }
+    out_emitted[m] = greedy_ids[m];
+    *out_n_emitted = m + 1;
+
+    if (out_bonus_logits) {
+        st = ds_readout_slot(eng, m, eng->x_hc_a, eng->carry_a, out_bonus_logits);
+        if (st != DS_OK) return st;
+    }
+
+    return ds_engine_pp_commit_speculative(eng, verify_toks, 1 + m, v_len);
+}
+
+static int ds_find_kv_owner_slot(const DsModelConfig *cfg, int source_layer) {
+    int k;
+    for (k = 0; k < DS_KV_OWNERS; k++) {
+        if (cfg->kv_sources[k] == source_layer) return k;
+    }
+    return -1;
+}
+
+static int ds_find_idx_owner_slot(const DsModelConfig *cfg, int source_layer) {
+    int k;
+    for (k = 0; k < DS_INDEX_OWNERS; k++) {
+        if (cfg->index_sources[k] == source_layer) return k;
+    }
+    return -1;
+}
+
+typedef struct {
+    uint64_t dev_ptr;
+    uint32_t pack_off;
+    uint32_t byte_len;
+} DsPpSgOp;
+
+size_t ds_engine_pp_max_frame_bytes(const DsEngine *eng, int max_batch_tokens) {
+    int max_w = 0, c;
+    if (!eng || max_batch_tokens < 1) return 0;
+    for (c = 1; c < eng->cfg.layers; c++) {
+        int w = (int)ds_coax_split_message_words(eng->cfg.max_seq, c);
+        if (w > max_w) max_w = w;
+    }
+    return (size_t)max_batch_tokens * (size_t)max_w * sizeof(uint32_t);
+}
+
+DsStatus ds_engine_pp_forward(
+    DsEngine *eng,
+    uint64_t model_tag,
+    const int32_t *token_ids,
+    int n_tokens,
+    int is_speculative,
+    const uint8_t *in_wire,
+    size_t in_wire_len,
+    uint8_t *out_wire,
+    size_t out_wire_cap,
+    size_t *out_wire_len,
+    int32_t *out_greedy_ids,
+    float *out_last_logits
+) {
+    const DsModelConfig *cfg;
+    int start_pos, t, p;
+    DsStatus st;
+
+    if (!eng || n_tokens < 1 || n_tokens > eng->cfg.max_chunk) return DS_ERR_ARG;
+    cfg = &eng->cfg;
+    if (eng->seq_len + n_tokens > cfg->max_seq) {
+        ds_set_err("pp_forward seq_len %d + %d exceeds max_seq %d", eng->seq_len, n_tokens, cfg->max_seq);
+        return DS_ERR_ARG;
+    }
+    if (is_speculative && n_tokens > DS_MAX_SPEC_TOK) return DS_ERR_ARG;
+    start_pos = eng->seq_len;
+
+    /* 1. Validate incoming #authority flash-split.coax frames BEFORE mutating any stage state! */
+    if (eng->layer_start > 0) {
+        int in_words = (int)ds_coax_split_message_words(cfg->max_seq, eng->layer_start);
+        int32_t kinds[8], sources[8], pwords[8], offsets[8];
+        int n_parts;
+        size_t need_in_b;
+        const uint32_t *w32;
+        if (in_words <= 0 || !in_wire) {
+            ds_set_err("invalid incoming PP cut=%d or null in_wire", eng->layer_start);
+            return DS_ERR_ADMIT;
+        }
+        need_in_b = (size_t)n_tokens * (size_t)in_words * sizeof(uint32_t);
+        if (in_wire_len != need_in_b || ((uintptr_t)in_wire & 3u) != 0u) {
+            ds_set_err("PP cut=%d wire size/alignment mismatch (got %zu, expected %zu)",
+                       eng->layer_start, in_wire_len, need_in_b);
+            return DS_ERR_ADMIT;
+        }
+        w32 = (const uint32_t *)in_wire;
+        for (t = 0; t < n_tokens; t++) {
+            coax_v_u32 vw = { (uint32_t *)(uintptr_t)(w32 + (size_t)t * (size_t)in_words), in_words };
+            int rf = (int)ds_coax_split_check(cfg->max_seq, model_tag, eng->layer_start, start_pos + t, vw);
+            if (rf != 0) {
+                ds_set_err("ds_coax_split_check refused PP cut=%d step=%d refusal=%d",
+                           eng->layer_start, start_pos + t, rf);
+                return DS_ERR_ADMIT;
+            }
+        }
+        n_parts = (int)ds_coax_split_layout_info(
+            cfg->max_seq, eng->layer_start,
+            (coax_v_s32){ kinds, 8 }, (coax_v_s32){ sources, 8 },
+            (coax_v_s32){ pwords, 8 }, (coax_v_s32){ offsets, 8 }
+        );
+        if (n_parts <= 0) return DS_ERR_ADMIT;
+
+        /* Save speculative backup only AFTER #authority wire check passes! */
+        if (is_speculative) {
+            st = ds_save_speculative_backup(eng, start_pos, n_tokens);
+            if (st != DS_OK) return st;
+        } else {
+            eng->spec_pending_pos = -1;
+            eng->spec_pending_ntok = 0;
+        }
+
+        /* Unpack all parts across `n_tokens` and upload in a single coalesced SPDM DMA when `pp_sg_kernel` is available! */
+        if (eng->pp_sg_kernel && n_tokens <= 16) {
+            size_t max_pk = 4096u + in_wire_len + 4096u;
+            DsPpSgOp *ops;
+            int n_ops = 0;
+            uint32_t pk_cur = 0;
+            st = ds_ensure_pp_scratch(eng, max_pk);
+            if (st != DS_OK) return st;
+            st = ds_ensure_pp_io(eng, max_pk);
+            if (st != DS_OK) return st;
+            ops = (DsPpSgOp *)eng->h_pp_scratch;
+
+            #define DS_PP_IN_ADD(DPTR, SRC, BLEN) do { \
+                uint32_t bl_ = (uint32_t)(BLEN); \
+                if (bl_ > 0u) { \
+                    pk_cur = (pk_cur + 3u) & ~3u; \
+                    memcpy(eng->h_pp_scratch + 4096u + pk_cur, (SRC), bl_); \
+                    ops[n_ops].dev_ptr = (DPTR); \
+                    ops[n_ops].pack_off = pk_cur; \
+                    ops[n_ops].byte_len = bl_; \
+                    n_ops++; \
+                    pk_cur += bl_; \
+                } \
+            } while (0)
+
+            for (p = 0; p < n_parts; p++) {
+                int kind = (int)kinds[p], src_l = (int)sources[p], off_w = (int)offsets[p];
+                if (kind == 0) {
+                    size_t one_b = 4u * (size_t)cfg->dim * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_IN_ADD(dsg_buf_u64(eng->x_hc_a, (size_t)t * one_b),
+                                     w32 + (size_t)t * (size_t)in_words + off_w, one_b);
+                    }
+                } else if (kind == 1) {
+                    size_t one_b = 4u * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_IN_ADD(dsg_buf_u64(eng->carry_a, (size_t)t * one_b),
+                                     w32 + (size_t)t * (size_t)in_words + off_w, one_b);
+                    }
+                } else if (kind == 2) {
+                    if (src_l >= eng->layer_start && src_l < eng->layer_end) {
+                        for (t = 0; t < n_tokens; t++) {
+                            memcpy(eng->h_pp_engram_rows + (size_t)t * 24u,
+                                   w32 + (size_t)t * (size_t)in_words + off_w, 24u * sizeof(int32_t));
+                        }
+                        eng->layers[src_l].override_engram_rows24 = eng->h_pp_engram_rows;
+                    }
+                } else if (kind == 3 || kind == 4) {
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        size_t d_row = (kind == 3) ? (size_t)(cfg->head_dim / 2) : (size_t)(cfg->idx_dim / 2);
+                        size_t s_row = (kind == 3) ? (size_t)(cfg->head_dim / 16) : (size_t)(cfg->idx_dim / 32);
+                        DsGpuBuf dbuf = (kind == 3) ? eng->kv_owners[ow].comp_data : eng->kv_owners[ow].key_data;
+                        DsGpuBuf sbuf = (kind == 3) ? eng->kv_owners[ow].comp_scales : eng->kv_owners[ow].key_scales;
+                        for (t = 0; t < n_tokens; t++) {
+                            const uint32_t *pw = w32 + (size_t)t * (size_t)in_words + off_w;
+                            if (pw[0] > 0u) {
+                                size_t row = (size_t)(pw[0] - 1u);
+                                const uint8_t *pb = (const uint8_t *)(pw + 1);
+                                if (row < (size_t)eng->kv_owners[ow].comp_cap) {
+                                    DS_PP_IN_ADD(dsg_buf_u64(dbuf, row * d_row), pb, d_row);
+                                    DS_PP_IN_ADD(dsg_buf_u64(sbuf, row * s_row), pb + d_row, s_row);
+                                }
+                            }
+                        }
+                    }
+                } else if (kind == 5) {
+                    int io = ds_find_idx_owner_slot(cfg, src_l);
+                    if (io >= 0) {
+                        size_t pick_one = (size_t)cfg->topk * sizeof(int32_t);
+                        for (t = 0; t < n_tokens; t++) {
+                            const uint32_t *pw = w32 + (size_t)t * (size_t)in_words + off_w;
+                            DS_PP_IN_ADD(dsg_buf_u64(eng->idx_owners[io].counts_buf, (size_t)t * 4u), pw, 4u);
+                            DS_PP_IN_ADD(dsg_buf_u64(eng->idx_owners[io].picks_buf, (size_t)t * pick_one), pw + 1, pick_one);
+                        }
+                    }
+                } else if (kind == 6) {
+                    int ow20 = ds_find_kv_owner_slot(cfg, 20);
+                    size_t cap20 = (ow20 >= 0) ? (size_t)eng->kv_owners[ow20].comp_cap : (size_t)cfg->max_seq;
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_IN_ADD(dsg_buf_u64(eng->cand_mask_buf, (size_t)t * cap20),
+                                     w32 + (size_t)t * (size_t)in_words + off_w, cap20);
+                    }
+                }
+            }
+            #undef DS_PP_IN_ADD
+            if (n_ops > 0) {
+                DsGpuArg sga[2];
+                size_t up_b = 4096u + (size_t)pk_cur;
+                if (dsg_upload(eng->pp_io_buf, 0, eng->h_pp_scratch, up_b, eng->stream) != DS_OK) return DS_ERR_DEVICE;
+                sga[0] = dsg_arg_int(0);
+                sga[1] = dsg_arg_view(eng->pp_io_buf, 0, (int64_t)up_b);
+                if (dsg_launch(eng->stream, eng->pp_sg_kernel, n_ops, 256, sga, 2) != DS_OK) return DS_ERR_DEVICE;
+            }
+        } else {
+            size_t res_b = (size_t)n_tokens * 4u * (size_t)cfg->dim * sizeof(float);
+            size_t car_b = (size_t)n_tokens * 4u * sizeof(float);
+            size_t pick_b = (size_t)n_tokens * (size_t)cfg->topk * sizeof(int32_t);
+            size_t cnt_b = (size_t)n_tokens * sizeof(int32_t);
+            size_t mask_b = (size_t)n_tokens * (size_t)cfg->max_seq;
+            size_t idx_stride = ((cnt_b + pick_b) + 15u) & ~(size_t)15u;
+            size_t idx_base = res_b + car_b;
+            size_t mask_base = idx_base + 8u * idx_stride;
+            size_t ck_tok_b = 512u;
+            size_t ck_base_in = mask_base + mask_b;
+            size_t need_sc = ck_base_in + 8u * (size_t)n_tokens * ck_tok_b + 4096u;
+            st = ds_ensure_pp_scratch(eng, need_sc);
+            if (st != DS_OK) return st;
+
+            for (p = 0; p < n_parts; p++) {
+                int kind = (int)kinds[p];
+                int src_l = (int)sources[p];
+                int off_w = (int)offsets[p];
+                if (kind == 0) { /* DstKind.residual */
+                    size_t one_b = 4u * (size_t)cfg->dim * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(eng->h_pp_scratch + (size_t)t * one_b,
+                               w32 + (size_t)t * (size_t)in_words + off_w, one_b);
+                    }
+                    st = dsg_upload(eng->x_hc_a, 0, eng->h_pp_scratch, res_b, eng->stream);
+                    if (st != DS_OK) return st;
+                } else if (kind == 1) { /* DstKind.carry */
+                    size_t one_b = 4u * sizeof(float);
+                    uint8_t *car_dst = eng->h_pp_scratch + res_b;
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(car_dst + (size_t)t * one_b,
+                               w32 + (size_t)t * (size_t)in_words + off_w, one_b);
+                    }
+                    st = dsg_upload(eng->carry_a, 0, car_dst, car_b, eng->stream);
+                    if (st != DS_OK) return st;
+                } else if (kind == 2) { /* DstKind.engram */
+                    if (src_l >= eng->layer_start && src_l < eng->layer_end) {
+                        for (t = 0; t < n_tokens; t++) {
+                            memcpy(eng->h_pp_engram_rows + (size_t)t * 24u,
+                                   w32 + (size_t)t * (size_t)in_words + off_w, 24u * sizeof(int32_t));
+                        }
+                        eng->layers[src_l].override_engram_rows24 = eng->h_pp_engram_rows;
+                    }
+                } else if (kind == 3) { /* DstKind.comp */
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        size_t cd_row = (size_t)(cfg->head_dim / 2);
+                        size_t cs_row = (size_t)(cfg->head_dim / 16);
+                        for (t = 0; t < n_tokens; t++) {
+                            const uint32_t *pw = w32 + (size_t)t * (size_t)in_words + off_w;
+                            if (pw[0] > 0u) {
+                                size_t row = (size_t)(pw[0] - 1u);
+                                const uint8_t *pb = (const uint8_t *)(pw + 1);
+                                if (row < (size_t)eng->kv_owners[ow].comp_cap) {
+                                    uint8_t *pin = eng->h_pp_scratch + ck_base_in + ((size_t)p * (size_t)n_tokens + (size_t)t) * ck_tok_b;
+                                    memcpy(pin, pb, cd_row + cs_row);
+                                    if (dsg_upload(eng->kv_owners[ow].comp_data, row * cd_row, pin, cd_row, eng->stream) != DS_OK ||
+                                        dsg_upload(eng->kv_owners[ow].comp_scales, row * cs_row, pin + cd_row, cs_row, eng->stream) != DS_OK) {
+                                        return DS_ERR_DEVICE;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (kind == 4) { /* DstKind.keys */
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        size_t kd_row = (size_t)(cfg->idx_dim / 2);
+                        size_t ks_row = (size_t)(cfg->idx_dim / 32);
+                        for (t = 0; t < n_tokens; t++) {
+                            const uint32_t *pw = w32 + (size_t)t * (size_t)in_words + off_w;
+                            if (pw[0] > 0u) {
+                                size_t row = (size_t)(pw[0] - 1u);
+                                const uint8_t *pb = (const uint8_t *)(pw + 1);
+                                if (row < (size_t)eng->kv_owners[ow].comp_cap) {
+                                    uint8_t *pin = eng->h_pp_scratch + ck_base_in + ((size_t)p * (size_t)n_tokens + (size_t)t) * ck_tok_b;
+                                    memcpy(pin, pb, kd_row + ks_row);
+                                    if (dsg_upload(eng->kv_owners[ow].key_data, row * kd_row, pin, kd_row, eng->stream) != DS_OK ||
+                                        dsg_upload(eng->kv_owners[ow].key_scales, row * ks_row, pin + kd_row, ks_row, eng->stream) != DS_OK) {
+                                        return DS_ERR_DEVICE;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (kind == 5) { /* DstKind.index */
+                    int io = ds_find_idx_owner_slot(cfg, src_l);
+                    if (io >= 0) {
+                        uint8_t *slot_p = eng->h_pp_scratch + idx_base + (size_t)p * idx_stride;
+                        int32_t *h_cnt = (int32_t *)slot_p;
+                        int32_t *h_pck = (int32_t *)(slot_p + cnt_b);
+                        for (t = 0; t < n_tokens; t++) {
+                            const uint32_t *pw = w32 + (size_t)t * (size_t)in_words + off_w;
+                            h_cnt[t] = (int32_t)pw[0];
+                            memcpy(h_pck + (size_t)t * (size_t)cfg->topk, pw + 1,
+                                   (size_t)cfg->topk * sizeof(int32_t));
+                        }
+                        if (dsg_upload(eng->idx_owners[io].counts_buf, 0, h_cnt, cnt_b, eng->stream) != DS_OK ||
+                            dsg_upload(eng->idx_owners[io].picks_buf, 0, h_pck, pick_b, eng->stream) != DS_OK) {
+                            return DS_ERR_DEVICE;
+                        }
+                    }
+                } else if (kind == 6) { /* DstKind.mask */
+                    int ow20 = ds_find_kv_owner_slot(cfg, 20);
+                    size_t cap20 = (ow20 >= 0) ? (size_t)eng->kv_owners[ow20].comp_cap : (size_t)cfg->max_seq;
+                    uint8_t *mdst = eng->h_pp_scratch + mask_base;
+                    for (t = 0; t < n_tokens; t++) {
+                        const uint8_t *pb = (const uint8_t *)(w32 + (size_t)t * (size_t)in_words + off_w);
+                        memcpy(mdst + (size_t)t * cap20, pb, cap20);
+                    }
+                    st = dsg_upload(eng->cand_mask_buf, 0, mdst, (size_t)n_tokens * cap20, eng->stream);
+                    if (st != DS_OK) return st;
+                }
+            }
+            if (dsg_sync(eng->stream) != DS_OK) return DS_ERR_DEVICE;
+        }
+    } else {
+        /* First stage (`layer_start == 0`): validate `token_ids` and embed! */
+        if (!token_ids || !eng->has_embed) return DS_ERR_ARG;
+        for (t = 0; t < n_tokens; t++) {
+            if (token_ids[t] < 0 || token_ids[t] >= cfg->vocab) return DS_ERR_ARG;
+        }
+        if (is_speculative) {
+            st = ds_save_speculative_backup(eng, start_pos, n_tokens);
+            if (st != DS_OK) return st;
+        } else {
+            eng->spec_pending_pos = -1;
+            eng->spec_pending_ntok = 0;
+        }
+        st = dsg_upload(eng->tok_ids_buf, 0, token_ids, (size_t)n_tokens * sizeof(int32_t), eng->stream);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg eargs[8];
+            eargs[0] = dsg_arg_int(n_tokens);
+            eargs[1] = dsg_arg_int(cfg->dim);
+            eargs[2] = dsg_arg_int(eng->embed.qtype);
+            eargs[3] = dsg_arg_view(eng->tok_ids_buf, 0, n_tokens);
+            eargs[4] = dsg_arg_view(eng->embed.w_buf, 0, eng->embed.w_u16_count);
+            eargs[5] = dsg_arg_view(eng->grids_buf, 0, 4384);
+            eargs[6] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)n_tokens * 4 * cfg->dim);
+            eargs[7] = dsg_arg_view(eng->carry_a, 0, (int64_t)n_tokens * 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_EMBED_HC_INIT], n_tokens,
+                            G_DSK_THREADS[DSK_EMBED_HC_INIT], eargs, 8);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    /* 2. Seed `start_pos - 1` into `mtp_win_kv` before `L37..L39` overwrite `taps_bf16`. */
+    if (eng->dspark.active && start_pos > 0) {
+        st = ds_seed_prev_tap_if_needed(eng, start_pos);
+        if (st != DS_OK) return st;
+    }
+
+    /* 3. Execute `[layer_start .. layer_end)` on GPU! */
+    st = ds_run_layers_fast(eng, token_ids, start_pos, n_tokens, NULL, NULL);
+    if (st != DS_OK) return st;
+
+    /* 4. Pack outgoing #authority flash-split.coax frames when `layer_end < cfg->layers`. */
+    if (eng->layer_end < cfg->layers) {
+        int out_words = (int)ds_coax_split_message_words(cfg->max_seq, eng->layer_end);
+        int32_t kinds[8], sources[8], pwords[8], offsets[8];
+        int n_parts;
+        size_t need_out_b;
+        uint32_t *w32;
+        if (out_words <= 0 || !out_wire || !out_wire_len) return DS_ERR_ARG;
+        need_out_b = (size_t)n_tokens * (size_t)out_words * sizeof(uint32_t);
+        if (out_wire_cap < need_out_b || ((uintptr_t)out_wire & 3u) != 0u) {
+            ds_set_err("out_wire_cap %zu too small for %zu or unaligned", out_wire_cap, need_out_b);
+            return DS_ERR_ARG;
+        }
+        w32 = (uint32_t *)out_wire;
+        n_parts = (int)ds_coax_split_layout_info(
+            cfg->max_seq, eng->layer_end,
+            (coax_v_s32){ kinds, 8 }, (coax_v_s32){ sources, 8 },
+            (coax_v_s32){ pwords, 8 }, (coax_v_s32){ offsets, 8 }
+        );
+        if (n_parts <= 0) return DS_ERR_ADMIT;
+
+        for (t = 0; t < n_tokens; t++) {
+            coax_v_u32 vw = { w32 + (size_t)t * (size_t)out_words, out_words };
+            if (ds_coax_split_frame(cfg->max_seq, model_tag, eng->layer_end, start_pos + t, vw) != out_words) {
+                return DS_ERR_ADMIT;
+            }
+        }
+
+        if (eng->pp_sg_kernel && n_tokens <= 16) {
+            size_t max_pk = 4096u + need_out_b + 4096u;
+            DsPpSgOp *ops;
+            uint32_t host_woff[256];
+            int n_ops = 0, i;
+            uint32_t pk_cur = 0;
+            st = ds_ensure_pp_scratch(eng, max_pk);
+            if (st != DS_OK) return st;
+            st = ds_ensure_pp_io(eng, max_pk);
+            if (st != DS_OK) return st;
+            ops = (DsPpSgOp *)eng->h_pp_scratch;
+
+            #define DS_PP_OUT_ADD(DPTR, DST_PTR, BLEN) do { \
+                uint32_t bl_ = (uint32_t)(BLEN); \
+                if (bl_ > 0u) { \
+                    pk_cur = (pk_cur + 3u) & ~3u; \
+                    ops[n_ops].dev_ptr = (DPTR); \
+                    ops[n_ops].pack_off = pk_cur; \
+                    ops[n_ops].byte_len = bl_; \
+                    host_woff[n_ops] = (uint32_t)((const uint8_t *)(DST_PTR) - out_wire); \
+                    n_ops++; \
+                    pk_cur += bl_; \
+                } \
+            } while (0)
+
+            for (p = 0; p < n_parts; p++) {
+                int kind = (int)kinds[p], src_l = (int)sources[p], off_w = (int)offsets[p];
+                if (kind == 0) {
+                    size_t one_b = 4u * (size_t)cfg->dim * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_OUT_ADD(dsg_buf_u64(eng->x_hc_a, (size_t)t * one_b),
+                                      w32 + (size_t)t * (size_t)out_words + off_w, one_b);
+                    }
+                } else if (kind == 1) {
+                    size_t one_b = 4u * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_OUT_ADD(dsg_buf_u64(eng->carry_a, (size_t)t * one_b),
+                                      w32 + (size_t)t * (size_t)out_words + off_w, one_b);
+                    }
+                } else if (kind == 2) {
+                    int sp = (src_l >= 10) ? 1 : 0;
+                    int tot_r = (cfg->engram_rows_per_slot[sp] > 0) ? cfg->engram_rows_per_slot[sp] : cfg->engram_rows_total;
+                    if (!token_ids) return DS_ERR_ARG;
+                    ds_compute_engram_rows24_span(eng, token_ids, start_pos, NULL, 0, n_tokens, sp, tot_r, eng->h_pp_engram_rows);
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(w32 + (size_t)t * (size_t)out_words + off_w,
+                               eng->h_pp_engram_rows + (size_t)t * 24u, 24u * sizeof(int32_t));
+                    }
+                } else if (kind == 3 || kind == 4) {
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        int r = eng->kv_owners[ow].ratio > 0 ? eng->kv_owners[ow].ratio : 1;
+                        size_t d_row = (kind == 3) ? (size_t)(cfg->head_dim / 2) : (size_t)(cfg->idx_dim / 2);
+                        size_t s_row = (kind == 3) ? (size_t)(cfg->head_dim / 16) : (size_t)(cfg->idx_dim / 32);
+                        DsGpuBuf dbuf = (kind == 3) ? eng->kv_owners[ow].comp_data : eng->kv_owners[ow].key_data;
+                        DsGpuBuf sbuf = (kind == 3) ? eng->kv_owners[ow].comp_scales : eng->kv_owners[ow].key_scales;
+                        for (t = 0; t < n_tokens; t++) {
+                            int pos = start_pos + t;
+                            int ready = (r == 1) || ((pos & 1) == 1);
+                            uint32_t *pw = w32 + (size_t)t * (size_t)out_words + off_w;
+                            if (ready) {
+                                size_t row = (size_t)(pos / r);
+                                uint8_t *pb = (uint8_t *)(pw + 1);
+                                pw[0] = (uint32_t)(row + 1u);
+                                DS_PP_OUT_ADD(dsg_buf_u64(dbuf, row * d_row), pb, d_row);
+                                DS_PP_OUT_ADD(dsg_buf_u64(sbuf, row * s_row), pb + d_row, s_row);
+                            } else {
+                                pw[0] = 0u;
+                            }
+                        }
+                    }
+                } else if (kind == 5) {
+                    int io = ds_find_idx_owner_slot(cfg, src_l);
+                    if (io >= 0) {
+                        size_t pick_one = (size_t)cfg->topk * sizeof(int32_t);
+                        for (t = 0; t < n_tokens; t++) {
+                            uint32_t *pw = w32 + (size_t)t * (size_t)out_words + off_w;
+                            DS_PP_OUT_ADD(dsg_buf_u64(eng->idx_owners[io].counts_buf, (size_t)t * 4u), pw, 4u);
+                            DS_PP_OUT_ADD(dsg_buf_u64(eng->idx_owners[io].picks_buf, (size_t)t * pick_one), pw + 1, pick_one);
+                        }
+                    }
+                } else if (kind == 6) {
+                    int ow20 = ds_find_kv_owner_slot(cfg, 20);
+                    size_t cap20 = (ow20 >= 0) ? (size_t)eng->kv_owners[ow20].comp_cap : (size_t)cfg->max_seq;
+                    for (t = 0; t < n_tokens; t++) {
+                        DS_PP_OUT_ADD(dsg_buf_u64(eng->cand_mask_buf, (size_t)t * cap20),
+                                      w32 + (size_t)t * (size_t)out_words + off_w, cap20);
+                    }
+                }
+            }
+            #undef DS_PP_OUT_ADD
+            if (n_ops > 0) {
+                DsGpuArg sga[2];
+                size_t op_b = (size_t)n_ops * sizeof(DsPpSgOp);
+                size_t tot_io = 4096u + (size_t)pk_cur;
+                if (dsg_upload(eng->pp_io_buf, 0, eng->h_pp_scratch, op_b, eng->stream) != DS_OK) return DS_ERR_DEVICE;
+                sga[0] = dsg_arg_int(1);
+                sga[1] = dsg_arg_view(eng->pp_io_buf, 0, (int64_t)tot_io);
+                if (dsg_launch(eng->stream, eng->pp_sg_kernel, n_ops, 256, sga, 2) != DS_OK ||
+                    dsg_download(eng->h_pp_scratch + 4096u, eng->pp_io_buf, 4096u, pk_cur, eng->stream) != DS_OK ||
+                    dsg_sync(eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
+                for (i = 0; i < n_ops; i++) {
+                    memcpy(out_wire + host_woff[i], eng->h_pp_scratch + 4096u + ops[i].pack_off, ops[i].byte_len);
+                }
+            }
+        } else {
+            size_t res_b = (size_t)n_tokens * 4u * (size_t)cfg->dim * sizeof(float);
+            size_t car_b = (size_t)n_tokens * 4u * sizeof(float);
+            size_t pick_b = (size_t)n_tokens * (size_t)cfg->topk * sizeof(int32_t);
+            size_t cnt_b = (size_t)n_tokens * sizeof(int32_t);
+            size_t mask_b = (size_t)n_tokens * (size_t)cfg->max_seq;
+            size_t idx_stride = ((cnt_b + pick_b) + 15u) & ~(size_t)15u;
+            size_t idx_base = res_b + car_b;
+            size_t mask_base = idx_base + 8u * idx_stride;
+            size_t ck_tok_b = 512u;
+            size_t ck_base = mask_base + mask_b;
+            st = ds_ensure_pp_scratch(eng, ck_base + 8u * (size_t)n_tokens * ck_tok_b + 4096u);
+            if (st != DS_OK) return st;
+
+            /* Queue ALL outbound cut downloads asynchronously into pinned `h_pp_scratch` first, then sync ONCE! */
+            if (dsg_download(eng->h_pp_scratch, eng->x_hc_a, 0, res_b, eng->stream) != DS_OK ||
+                dsg_download(eng->h_pp_scratch + res_b, eng->carry_a, 0, car_b, eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+            for (p = 0; p < n_parts; p++) {
+                int kind = (int)kinds[p];
+                int src_l = (int)sources[p];
+                int off_w = (int)offsets[p];
+                if (kind == 3 || kind == 4) {
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        int r = eng->kv_owners[ow].ratio > 0 ? eng->kv_owners[ow].ratio : 1;
+                        size_t d_row = (kind == 3) ? (size_t)(cfg->head_dim / 2) : (size_t)(cfg->idx_dim / 2);
+                        size_t s_row = (kind == 3) ? (size_t)(cfg->head_dim / 16) : (size_t)(cfg->idx_dim / 32);
+                        DsGpuBuf dbuf = (kind == 3) ? eng->kv_owners[ow].comp_data : eng->kv_owners[ow].key_data;
+                        DsGpuBuf sbuf = (kind == 3) ? eng->kv_owners[ow].comp_scales : eng->kv_owners[ow].key_scales;
+                        for (t = 0; t < n_tokens; t++) {
+                            int pos = start_pos + t;
+                            int ready = (r == 1) || ((pos & 1) == 1);
+                            uint32_t *pw = w32 + (size_t)t * (size_t)out_words + off_w;
+                            if (ready) {
+                                size_t row = (size_t)(pos / r);
+                                uint8_t *pin = eng->h_pp_scratch + ck_base + ((size_t)p * (size_t)n_tokens + (size_t)t) * ck_tok_b;
+                                pw[0] = (uint32_t)(row + 1u);
+                                if (dsg_download(pin, dbuf, row * d_row, d_row, eng->stream) != DS_OK ||
+                                    dsg_download(pin + d_row, sbuf, row * s_row, s_row, eng->stream) != DS_OK) {
+                                    return DS_ERR_DEVICE;
+                                }
+                            } else {
+                                pw[0] = 0u;
+                            }
+                        }
+                    }
+                } else if (kind == 5) {
+                    int io = ds_find_idx_owner_slot(cfg, src_l);
+                    if (io >= 0) {
+                        uint8_t *slot_p = eng->h_pp_scratch + idx_base + (size_t)p * idx_stride;
+                        if (dsg_download(slot_p, eng->idx_owners[io].counts_buf, 0, cnt_b, eng->stream) != DS_OK ||
+                            dsg_download(slot_p + cnt_b, eng->idx_owners[io].picks_buf, 0, pick_b, eng->stream) != DS_OK) {
+                            return DS_ERR_DEVICE;
+                        }
+                    }
+                } else if (kind == 6) {
+                    int ow20 = ds_find_kv_owner_slot(cfg, 20);
+                    size_t cap20 = (ow20 >= 0) ? (size_t)eng->kv_owners[ow20].comp_cap : (size_t)cfg->max_seq;
+                    if (dsg_download(eng->h_pp_scratch + mask_base, eng->cand_mask_buf, 0, (size_t)n_tokens * cap20, eng->stream) != DS_OK) {
+                        return DS_ERR_DEVICE;
+                    }
+                }
+            }
+            if (dsg_sync(eng->stream) != DS_OK) return DS_ERR_DEVICE;
+
+            for (p = 0; p < n_parts; p++) {
+                int kind = (int)kinds[p];
+                int src_l = (int)sources[p];
+                int off_w = (int)offsets[p];
+                if (kind == 0) {
+                    size_t one_b = 4u * (size_t)cfg->dim * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(w32 + (size_t)t * (size_t)out_words + off_w,
+                               eng->h_pp_scratch + (size_t)t * one_b, one_b);
+                    }
+                } else if (kind == 1) {
+                    size_t one_b = 4u * sizeof(float);
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(w32 + (size_t)t * (size_t)out_words + off_w,
+                               eng->h_pp_scratch + res_b + (size_t)t * one_b, one_b);
+                    }
+                } else if (kind == 2) {
+                    int sp = (src_l >= 10) ? 1 : 0;
+                    int tot_r = (cfg->engram_rows_per_slot[sp] > 0) ? cfg->engram_rows_per_slot[sp] : cfg->engram_rows_total;
+                    if (!token_ids) return DS_ERR_ARG;
+                    ds_compute_engram_rows24_span(eng, token_ids, start_pos, NULL, 0, n_tokens, sp, tot_r, eng->h_pp_engram_rows);
+                    for (t = 0; t < n_tokens; t++) {
+                        memcpy(w32 + (size_t)t * (size_t)out_words + off_w,
+                               eng->h_pp_engram_rows + (size_t)t * 24u, 24u * sizeof(int32_t));
+                    }
+                } else if (kind == 3 || kind == 4) {
+                    int ow = ds_find_kv_owner_slot(cfg, src_l);
+                    if (ow >= 0) {
+                        size_t d_row = (kind == 3) ? (size_t)(cfg->head_dim / 2) : (size_t)(cfg->idx_dim / 2);
+                        size_t s_row = (kind == 3) ? (size_t)(cfg->head_dim / 16) : (size_t)(cfg->idx_dim / 32);
+                        for (t = 0; t < n_tokens; t++) {
+                            uint32_t *pw = w32 + (size_t)t * (size_t)out_words + off_w;
+                            if (pw[0] > 0u) {
+                                const uint8_t *pin = eng->h_pp_scratch + ck_base + ((size_t)p * (size_t)n_tokens + (size_t)t) * ck_tok_b;
+                                memcpy(pw + 1, pin, d_row + s_row);
+                            }
+                        }
+                    }
+                } else if (kind == 5) {
+                    int io = ds_find_idx_owner_slot(cfg, src_l);
+                    if (io >= 0) {
+                        uint8_t *slot_p = eng->h_pp_scratch + idx_base + (size_t)p * idx_stride;
+                        const int32_t *h_cnt = (const int32_t *)slot_p;
+                        const int32_t *h_pck = (const int32_t *)(slot_p + cnt_b);
+                        for (t = 0; t < n_tokens; t++) {
+                            uint32_t *pw = w32 + (size_t)t * (size_t)out_words + off_w;
+                            pw[0] = (uint32_t)h_cnt[t];
+                            memcpy(pw + 1, h_pck + (size_t)t * (size_t)cfg->topk,
+                                   (size_t)cfg->topk * sizeof(int32_t));
+                        }
+                    }
+                } else if (kind == 6) {
+                    int ow20 = ds_find_kv_owner_slot(cfg, 20);
+                    size_t cap20 = (ow20 >= 0) ? (size_t)eng->kv_owners[ow20].comp_cap : (size_t)cfg->max_seq;
+                    for (t = 0; t < n_tokens; t++) {
+                        uint8_t *pb = (uint8_t *)(w32 + (size_t)t * (size_t)out_words + off_w);
+                        memcpy(pb, eng->h_pp_scratch + mask_base + (size_t)t * cap20, cap20);
+                    }
+                }
+            }
+        }
+
+        for (t = 0; t < n_tokens; t++) {
+            coax_v_u32 vw = { w32 + (size_t)t * (size_t)out_words, out_words };
+            (void)ds_coax_split_seal(vw);
+        }
+        *out_wire_len = need_out_b;
+    } else if (out_wire_len) {
+        *out_wire_len = 0u;
+    }
+
+    /* 5. Final-stage readout (`layer_end == cfg->layers && has_readout`). */
+    if (eng->layer_end == cfg->layers && eng->has_readout && (out_greedy_ids || out_last_logits)) {
+        st = ds_readout_batch(eng, n_tokens, eng->x_hc_a, eng->carry_a,
+                              out_greedy_ids, n_tokens - 1, out_last_logits);
+        if (st != DS_OK) return st;
+    }
+
+    /* 6. Commit non-speculative step state (`is_speculative == 0`). */
+    if (!is_speculative) {
+        if (eng->dspark.active) {
+            st = ds_dspark_seed_taps_span(eng, start_pos, n_tokens, 1);
+            if (st != DS_OK) return st;
+        }
+        if (eng->has_embed && token_ids) {
+            ds_advance_engram_history(eng, token_ids, n_tokens);
+        } else {
+            eng->seq_len += n_tokens;
+            if (eng->seq_len > eng->max_seq_touched) eng->max_seq_touched = eng->seq_len;
+        }
+        if (n_tokens > 1) eng->stats.prefill_tokens_total += (uint64_t)n_tokens;
+        return dsg_sync(eng->stream);
+    }
+
+    return DS_OK;
+}
+
+/* ---- Device VRAM Query & Reusable GPU Maya-S Superblock Quantizer ---- */
+
+DsStatus ds_query_device_vram_bytes(size_t *out_total_bytes, int *out_unified) {
+    size_t tot = 0;
+    int uni = 0;
+    DsStatus st = dsg_open_device(&tot, &uni);
+    if (st != DS_OK) return st;
+    if (out_total_bytes) *out_total_bytes = tot;
+    if (out_unified) *out_unified = uni;
+    return DS_OK;
+}
+
+struct DsGpuQuantizer {
+    DsGpuModule module;
+    DsGpuKernel kernels[DSK_COUNT];
+    DsGpuStream stream;
+    DsGpuBuf grids_buf;
+    DsGpuBuf src_w_buf;
+    DsGpuBuf src_sc_buf;
+    DsGpuBuf imp_buf;
+    DsGpuBuf dst_w_buf;
+    size_t max_src_w;
+    size_t max_src_sc;
+    size_t max_dst_w;
+};
+
+void ds_quantizer_close(DsGpuQuantizer *q) {
+    if (!q) return;
+    if (q->stream) (void)dsg_sync(q->stream);
+    dsg_free(q->grids_buf);
+    dsg_free(q->src_w_buf);
+    dsg_free(q->src_sc_buf);
+    dsg_free(q->imp_buf);
+    dsg_free(q->dst_w_buf);
+    dsg_unload(q->module, q->kernels);
+    dsg_stream_destroy(q->stream);
+    free(q);
+}
+
+DsStatus ds_quantizer_open(
+    const void *kernel_image,
+    size_t kernel_image_bytes,
+    size_t max_src_w_bytes,
+    size_t max_src_sc_bytes,
+    size_t max_dst_w_bytes,
+    DsGpuQuantizer **out_q
+) {
+    DsGpuQuantizer *q;
+    uint32_t grids[4384];
+    size_t vram = 0;
+    int uni = 0;
+    DsStatus st;
+
+    if (!kernel_image || kernel_image_bytes == 0 || !out_q) return DS_ERR_ARG;
+    st = dsg_open_device(&vram, &uni);
+    if (st != DS_OK) return st;
+
+    q = (DsGpuQuantizer *)calloc(1, sizeof(*q));
+    if (!q) return DS_ERR_MEMORY;
+    q->max_src_w = max_src_w_bytes > 64u ? max_src_w_bytes : 64u;
+    q->max_src_sc = max_src_sc_bytes > 64u ? max_src_sc_bytes : 64u;
+    q->max_dst_w = max_dst_w_bytes > 64u ? max_dst_w_bytes : 64u;
+
+    st = dsg_stream_create(&q->stream);
+    if (st != DS_OK) { ds_quantizer_close(q); return st; }
+    st = dsg_compile(kernel_image, kernel_image_bytes, &q->module, q->kernels);
+    if (st != DS_OK) { ds_quantizer_close(q); return st; }
+
+    if (dsg_alloc(4384u * sizeof(uint32_t), &q->grids_buf) != DS_OK ||
+        dsg_alloc(q->max_src_w, &q->src_w_buf) != DS_OK ||
+        dsg_alloc(q->max_src_sc, &q->src_sc_buf) != DS_OK ||
+        dsg_alloc(16384u * sizeof(float), &q->imp_buf) != DS_OK ||
+        dsg_alloc(q->max_dst_w, &q->dst_w_buf) != DS_OK) {
+        ds_quantizer_close(q);
+        return DS_ERR_MEMORY;
+    }
+
+    ds_fill_iq_grids_u32(grids);
+    st = dsg_upload(q->grids_buf, 0, grids, sizeof(grids), q->stream);
+    if (st != DS_OK) { ds_quantizer_close(q); return st; }
+    st = dsg_sync(q->stream);
+    if (st != DS_OK) { ds_quantizer_close(q); return st; }
+
+    *out_q = q;
+    return DS_OK;
+}
+
+DsStatus ds_quantizer_run(
+    DsGpuQuantizer *q,
+    int rows,
+    int cols,
+    int src_qtype,
+    int dst_qtype,
+    const void *src_w,
+    size_t src_w_bytes,
+    const uint8_t *src_scales,
+    size_t src_sc_bytes,
+    const float *imp_f32,
+    void *dst_w,
+    size_t dst_w_bytes
+) {
+    int64_t items;
+    int use_imp = imp_f32 != NULL ? 1 : 0;
+    DsGpuArg args[10];
+    DsStatus st;
+
+    if (!q || rows < 1 || (cols % 256) != 0 || !src_w || !dst_w) return DS_ERR_ARG;
+    if (src_w_bytes > q->max_src_w || src_sc_bytes > q->max_src_sc || dst_w_bytes > q->max_dst_w) {
+        ds_set_err("ds_quantizer_run buffer overflow (src_w=%zu/%zu src_sc=%zu/%zu dst_w=%zu/%zu)",
+                   src_w_bytes, q->max_src_w, src_sc_bytes, q->max_src_sc, dst_w_bytes, q->max_dst_w);
+        return DS_ERR_ARG;
+    }
+
+    st = dsg_upload(q->src_w_buf, 0, src_w, src_w_bytes, q->stream);
+    if (st != DS_OK) return st;
+    if (src_scales && src_sc_bytes > 0) {
+        st = dsg_upload(q->src_sc_buf, 0, src_scales, src_sc_bytes, q->stream);
+        if (st != DS_OK) return st;
+    }
+    if (use_imp) {
+        st = dsg_upload(q->imp_buf, 0, imp_f32, (size_t)cols * sizeof(float), q->stream);
+        if (st != DS_OK) return st;
+    }
+
+    items = (int64_t)rows * (int64_t)(cols / 256);
+    args[0] = dsg_arg_int(rows);
+    args[1] = dsg_arg_int(cols);
+    args[2] = dsg_arg_int(src_qtype);
+    args[3] = dsg_arg_int(dst_qtype);
+    args[4] = dsg_arg_int(use_imp);
+    args[5] = dsg_arg_view(q->src_w_buf, 0, (int64_t)((src_w_bytes + 1u) / 2u));
+    args[6] = dsg_arg_view(q->src_sc_buf, 0, (int64_t)(src_sc_bytes > 0 ? src_sc_bytes : 1u));
+    args[7] = dsg_arg_view(q->imp_buf, 0, cols);
+    args[8] = dsg_arg_view(q->grids_buf, 0, 4384);
+    args[9] = dsg_arg_view(q->dst_w_buf, 0, (int64_t)((dst_w_bytes + 1u) / 2u));
+
+    st = dsg_launch(q->stream, q->kernels[DSK_QUANT_MAYA_SUPERBLOCK], items,
+                    G_DSK_THREADS[DSK_QUANT_MAYA_SUPERBLOCK], args, 10);
+    if (st != DS_OK) return st;
+
+    st = dsg_download(dst_w, q->dst_w_buf, 0, dst_w_bytes, q->stream);
+    if (st != DS_OK) return st;
+    return dsg_sync(q->stream);
 }
 
 #endif /* PSIONIC_DEEPSEEK_GPU_CORE_H */

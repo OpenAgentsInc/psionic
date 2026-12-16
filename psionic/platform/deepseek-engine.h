@@ -11,7 +11,10 @@ extern "C" {
 
 #define DS_MAX_LAYERS     43
 #define DS_KV_OWNERS      4
+#define DS_INDEX_OWNERS   8
 #define DS_ENGRAM_LAYERS  4
+#define DS_DSPARK_LAYERS  3
+#define DS_MAX_SPEC_TOK   6
 
 /* Tensor quantization type IDs (matching psionic/lib/deepseek/quant-recipe.coax). */
 enum {
@@ -42,41 +45,65 @@ typedef enum {
 typedef enum {
     DS_ROLE_COLOCATED   = 0,
     DS_ROLE_PREFILL_L20 = 1,
-    DS_ROLE_DECODE      = 2
+    DS_ROLE_DECODE      = 2,
+    DS_ROLE_PP_STAGE    = 3
 } DsRole;
 
 typedef struct {
-    int layers;             /* 40 in DeepSeek-V4.1-Flash-1017 */
-    int dim;                /* multiple of 256 (e.g. 4096 in V4.1, 256 in fast parity) */
-    int q_heads;            /* e.g. 64 in V4.1 */
+    int layers;             /* 40 in DeepSeek-V4.1-Flash */
+    int dim;                /* multiple of 256 (5120 in V4.1-1214, 4096 in 1017, 256 in fast parity) */
+    int q_heads;            /* 64 in V4.1 */
     int head_dim;           /* 512 (or 128/256<=512, multiple of 32, >= rope_dim) */
     int rope_dim;           /* 64 (even, <= idx_dim <= head_dim) */
     int idx_heads;          /* 32 */
     int idx_dim;            /* 128 (multiple of 32, <= 256) */
     int win_cap;            /* 128 circular sliding-window capacity */
-    int block_size;         /* 64 candidate block size */
-    int keep_blocks;        /* 32 candidate blocks kept at layer 20 */
-    int topk;               /* <= 2048 sparse compressed tokens selected */
+    int block_size;         /* 8 in V4.1-1214 (or 64 in 1017) candidate block size */
+    int keep_blocks;        /* 2048 in V4.1-1214 (or 32 in 1017) candidate blocks kept at layer 20 */
+    int topk;               /* <= 2048 sparse compressed tokens selected (512 in V4.1) */
     int n_experts;          /* <= 384 routed experts per MoE layer */
-    int top_k;              /* 8 active routed experts per token */
-    int inter;              /* multiple of 256 MoE intermediate width */
-    int shared_inter;       /* multiple of 256 shared-expert width */
+    int top_k;              /* 6 in V4.1-1214, 8 in 1017 */
+    int inter;              /* multiple of 32 MoE intermediate width (2304 in 1214) */
+    int shared_inter;       /* multiple of 32 shared-expert width (2304 in 1214) */
     int vocab;              /* 129280 in V4.1 */
     int max_seq;            /* max sequence length */
     int max_chunk;          /* max prefill chunk tokens (e.g. 256) */
-    float route_scale;      /* V4.1 routed weight scale */
+    float route_scale;      /* V4.1 routed weight scale (1.5f in 1214, 2.5f in 1017) */
     float swiglu_clamp;     /* 10.0f for V4.1 clamped SwiGLU */
 
     int kv_sources[DS_KV_OWNERS];        /* {2, 8, 14, 20} */
     int candidate_source;                /* 20 */
-    int ratios[DS_MAX_LAYERS];           /* 0 for L0..1, 2 for L2..13, 1 for L14..39 */
+    int ratios[DS_MAX_LAYERS];           /* 0 for L0..1, 2 for L2..19, 1 for L20..39 in 1214 */
     int kv_owner_of_layer[DS_MAX_LAYERS];/* -1 for L0..1, 0..3 index into kv_sources */
-    int engram_layers[DS_ENGRAM_LAYERS]; /* {1, 11, 21, 31} or {-1,-1,-1,-1} */
-    int engram_rows_total;               /* rows in each Engram host table */
+    int engram_layers[DS_ENGRAM_LAYERS]; /* {1, 14, -1, -1} in 1214 */
+    int engram_rows_total;               /* rows in each Engram host table (fallback when per_slot==0) */
     int engram_qtype;                    /* DS_QT_Q6_K (210B/row) or DS_QT_FP8_UE8M0 (264B/row) */
 
     int vram_slots_per_layer;            /* Ch 96 hot-expert VRAM cache slots (0..n_experts) */
-    int role;                            /* DsRole: DS_ROLE_COLOCATED (0), DS_ROLE_PREFILL_L20 (1), DS_ROLE_DECODE (2) */
+    int role;                            /* DsRole: COLOCATED (0), PREFILL_L20 (1), DECODE (2), PP_STAGE (3) */
+
+    /* DeepSeek-V4.1-Flash-1214 LoRA MLA, shared 8-owner Indexer, PP=4 stage slice & 3-layer DSpark MTP. */
+    int q_lora_rank;                     /* 0 for unsplit wq, 1280 in 1214 */
+    int has_kv_norm;                     /* 0 or 1 (kv_norm after wkv in 1214) */
+    int o_groups;                        /* 0 for unsplit wo, 8 in 1214 */
+    int o_lora_rank;                     /* 1024 in 1214 */
+    int idx_uses_qrn;                    /* 1 when indexer.wq_b projects q_norm(wq_a(x)) [1280] */
+    int use_shared_idx_owners;           /* 1 in 1214 ({2,8,14,20,24,28,32,36} share picks across layers) */
+    int index_sources[DS_INDEX_OWNERS];  /* {2, 8, 14, 20, 24, 28, 32, 36} */
+    int index_owner_of_layer[DS_MAX_LAYERS]; /* -1 or 0..7 index into index_sources */
+    int engram_rows_per_slot[2];         /* {384006168, 384016682} in 1214 */
+
+    int layer_start;                     /* inclusive first layer on this process (0 for colocated) */
+    int layer_end;                       /* exclusive end layer on this process (0 => layers) */
+    int has_embed;                       /* 1 on Stage 0, Stage 3 (for MTP), and colocated */
+    int has_readout;                     /* 1 on Stage 3 and colocated */
+
+    int dspark_layers;                   /* 0 or 3 (mtp.0..2) */
+    int dspark_block_size;               /* 5 */
+    int dspark_noise_token;              /* 128799 */
+    int dspark_n_experts;                /* 128 */
+    int dspark_top_k;                    /* 3 */
+    int dspark_markov_rank;              /* 256 */
 } DsModelConfig;
 
 typedef struct {
@@ -144,6 +171,16 @@ typedef struct {
     const uint8_t *host_experts_w;    /* [n_experts * expert_stride_bytes] in host DDR5/mmap */
     const uint8_t *host_experts_sc;   /* [n_experts * expert_scale_stride] in host DDR5/mmap */
     const uint16_t *initial_heat;     /* optional [n_experts] profile heat for Ch 96 seeding */
+
+    /* DeepSeek-V4.1-Flash-1214 LoRA MLA + split FP8_UE8M0 Engram scales (zero/NULL on 1017). */
+    const uint8_t *host_engram_scales;/* optional [rows * 8] UE8M0 scales when safetensors unmerged */
+    size_t host_engram_scales_bytes;
+    DsQuantMatrix wq_a;               /* [q_lora_rank, dim] */
+    const uint16_t *q_norm_bf16;      /* [q_lora_rank] */
+    DsQuantMatrix wq_b;               /* [q_heads * head_dim, q_lora_rank] */
+    const uint16_t *kv_norm_bf16;     /* [head_dim] */
+    DsQuantMatrix wo_a;               /* [o_groups * o_lora_rank, (q_heads * head_dim) / o_groups] */
+    DsQuantMatrix wo_b;               /* [dim, o_groups * o_lora_rank] */
 } DsLayerWeights;
 
 typedef struct {
@@ -155,6 +192,16 @@ typedef struct {
     /* Precomputed #authority sparse-rope.coax [max_seq * rope_dim] [cos, sin] tables. */
     const float *rope_win_cs;
     const float *rope_comp_cs;
+
+    /* Optional 129,280 -> 99,092 compressed token map (`engram-map.u32`) + 3-layer DSpark MTP. */
+    const uint32_t *engram_token_map;
+    DsLayerWeights dspark_layers[DS_DSPARK_LAYERS];
+    DsQuantMatrix dspark_main_proj;           /* [dim, 3 * dim] */
+    const uint16_t *dspark_main_norm_bf16;    /* [dim] */
+    const uint16_t *dspark_final_norm_bf16;   /* [dim] */
+    const uint16_t *dspark_markov_embed_bf16; /* [vocab * dspark_markov_rank] */
+    DsQuantMatrix dspark_markov_head;         /* [vocab, dspark_markov_rank] */
+    const uint16_t *dspark_conf_proj_bf16;    /* [dim + dspark_markov_rank] */
 } DsModelWeights;
 
 typedef struct DsEngine DsEngine;
@@ -173,6 +220,7 @@ typedef struct {
 } DsEngineStats;
 
 void ds_default_v41_topology(DsModelConfig *cfg);
+void ds_default_v41_1214_topology(DsModelConfig *cfg);
 size_t ds_quant_row_bytes(int qtype, int cols);
 void ds_fill_iq_grids_u32(uint32_t out_words[4384]);
 const char *ds_role_name(int role);
@@ -181,6 +229,7 @@ int ds_parse_role(const char *s, int *out_role);
 /* Backend lifecycle & execution (implemented by deepseek-metal.c on macOS and deepseek-cuda.c on Linux/CUDA). */
 const char *ds_backend_name(void);
 const char *ds_last_error(void);
+DsStatus ds_gpu_prewarm(void);
 
 DsStatus ds_engine_open(
     const DsModelConfig *cfg,
@@ -248,6 +297,87 @@ DsStatus ds_engine_receive_prefill_v2(
     const uint8_t *wire,
     size_t wire_len,
     float *out_last_logits
+);
+
+/* Confidential --zdr synchronous GPU + host buffer zeroing and post-zeroing audit. */
+DsStatus ds_engine_zero_zdr(DsEngine *eng);
+DsStatus ds_engine_verify_zdr_clean(DsEngine *eng);
+
+/* 3-layer DSpark MTP block-5 draft & speculative verify (0-ULP greedy bit-identity). */
+DsStatus ds_engine_dspark_draft(
+    DsEngine *eng,
+    int32_t cur_tok,
+    float conf_threshold,
+    int32_t out_draft_ids[5],
+    float out_conf[5],
+    int *out_draft_k
+);
+
+DsStatus ds_engine_speculative_step(
+    DsEngine *eng,
+    int32_t cur_tok,
+    const int32_t *draft_ids,
+    int draft_k,
+    int32_t out_emitted[DS_MAX_SPEC_TOK],
+    int *out_n_emitted,
+    float *out_bonus_logits
+);
+
+/* PP=4 pipeline-stage execution over #authority flash-split.coax boundary frames. */
+size_t ds_engine_pp_max_frame_bytes(const DsEngine *eng, int max_batch_tokens);
+
+DsStatus ds_engine_pp_forward(
+    DsEngine *eng,
+    uint64_t model_tag,
+    const int32_t *token_ids,
+    int n_tokens,
+    int is_speculative,
+    const uint8_t *in_wire,
+    size_t in_wire_len,
+    uint8_t *out_wire,
+    size_t out_wire_cap,
+    size_t *out_wire_len,
+    int32_t *out_greedy_ids,
+    float *out_last_logits
+);
+
+DsStatus ds_engine_pp_commit_speculative(
+    DsEngine *eng,
+    const int32_t *accepted_tokens,
+    int n_accepted,
+    int total_spec_tokens
+);
+
+/* Device VRAM query & reusable GPU Maya-S superblock quantizer (`DSK_QUANT_MAYA_SUPERBLOCK`). */
+DsStatus ds_query_device_vram_bytes(size_t *out_total_bytes, int *out_unified);
+DsStatus ds_gpu_reset_context(void);
+
+typedef struct DsGpuQuantizer DsGpuQuantizer;
+
+DsStatus ds_quantizer_open(
+    const void *kernel_image,
+    size_t kernel_image_bytes,
+    size_t max_src_w_bytes,
+    size_t max_src_sc_bytes,
+    size_t max_dst_w_bytes,
+    DsGpuQuantizer **out_q
+);
+
+void ds_quantizer_close(DsGpuQuantizer *q);
+
+DsStatus ds_quantizer_run(
+    DsGpuQuantizer *q,
+    int rows,
+    int cols,
+    int src_qtype,
+    int dst_qtype,
+    const void *src_w,
+    size_t src_w_bytes,
+    const uint8_t *src_scales,
+    size_t src_sc_bytes,
+    const float *imp_f32, /* optional [cols], NULL when use_imp == 0 */
+    void *dst_w,
+    size_t dst_w_bytes
 );
 
 #ifdef __cplusplus
