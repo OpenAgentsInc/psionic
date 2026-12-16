@@ -1903,6 +1903,64 @@ static int write_snap_file_atomic_for_tenant(const ServerState *sv, const Psioni
     return 0;
 }
 
+#ifndef _WIN32
+static void prune_prefix_cache_dir_lru(const char *dir, const char *keep_path, int max_files) {
+    if (!dir || !dir[0] || max_files <= 0) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    typedef struct {
+        char path[640];
+        time_t mtime;
+    } PrefixEntry;
+    PrefixEntry *entries = NULL;
+    size_t count = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        size_t nlen = strlen(name);
+        if (nlen <= 11 || strncmp(name, "prefix-", 7) != 0) continue;
+        if (strcmp(name + nlen - 4, ".q4p") != 0) continue;
+        if (strcmp(name, "prefix-latest.q4p") == 0) continue;
+        char full[640];
+        int nw = snprintf(full, sizeof(full), "%s/%s", dir, name);
+        if (nw <= 0 || (size_t)nw >= sizeof(full)) continue;
+        if (keep_path && strcmp(full, keep_path) == 0) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2 : 16;
+            PrefixEntry *ne = (PrefixEntry *)realloc(entries, ncap * sizeof(PrefixEntry));
+            if (!ne) break;
+            entries = ne;
+            cap = ncap;
+        }
+        snprintf(entries[count].path, sizeof(entries[count].path), "%s", full);
+        entries[count].mtime = st.st_mtime;
+        count++;
+    }
+    closedir(dp);
+    /* Keep at most max_files total (including keep_path if present). */
+    size_t budget = (keep_path && keep_path[0]) ? (size_t)(max_files - 1) : (size_t)max_files;
+    if (count > budget) {
+        /* Selection-sort oldest first and unlink excess. */
+        size_t to_evict = count - budget;
+        for (size_t i = 0; i < to_evict; i++) {
+            size_t oldest = i;
+            for (size_t j = i + 1; j < count; j++) {
+                if (entries[j].mtime < entries[oldest].mtime) oldest = j;
+            }
+            if (oldest != i) {
+                PrefixEntry tmp = entries[i];
+                entries[i] = entries[oldest];
+                entries[oldest] = tmp;
+            }
+            (void)unlink(entries[i].path);
+        }
+    }
+    free(entries);
+}
+#endif
+
 static int persist_prefix_snapshot_for_tenant(const ServerState *sv, const PsionicTenantCtx *tc_opt,
                                               const int32_t *tokens, int n_tokens) {
     if (!sv || sv->zdr_mode || !tokens || n_tokens <= 0) return -1;
@@ -1923,11 +1981,36 @@ static int persist_prefix_snapshot_for_tenant(const ServerState *sv, const Psion
         uint64_t th = compute_tenant_snap_key_hash(sv, tc->salt_id, tokens, n_tokens);
         char keyed[640], latest[640];
         snprintf(keyed, sizeof(keyed), "%s/prefix-%016" PRIx64 ".q4p", sv->prefix_cache_dir, th);
-        if (write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, keyed) == 0) wrote = 1;
-        if (!tc->has_explicit_tenant) {
-            snprintf(latest, sizeof(latest), "%s/prefix-latest.q4p", sv->prefix_cache_dir);
-            (void)write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, latest);
+        int keyed_ok = 0;
+        struct stat kst;
+        if (stat(keyed, &kst) == 0 && kst.st_size > 0) {
+            keyed_ok = 1;
+            wrote = 1;
+        } else if (write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, keyed) == 0) {
+            keyed_ok = 1;
+            wrote = 1;
         }
+        if (keyed_ok && !tc->has_explicit_tenant) {
+            snprintf(latest, sizeof(latest), "%s/prefix-latest.q4p", sv->prefix_cache_dir);
+#ifndef _WIN32
+            char latest_tmp[680];
+            snprintf(latest_tmp, sizeof(latest_tmp), "%s.lnk.%d", latest, (int)getpid());
+            (void)unlink(latest_tmp);
+            if (link(keyed, latest_tmp) == 0) {
+                if (rename(latest_tmp, latest) != 0) {
+                    (void)unlink(latest_tmp);
+                    (void)write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, latest);
+                }
+            } else {
+                (void)write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, latest);
+            }
+#else
+            (void)write_snap_file_atomic_for_tenant(sv, tc, tokens, n_tokens, latest);
+#endif
+        }
+#ifndef _WIN32
+        prune_prefix_cache_dir_lru(sv->prefix_cache_dir, keyed_ok ? keyed : NULL, 8);
+#endif
     }
     psionic_secure_zero(&def_tc, sizeof(def_tc));
     return wrote ? 0 : -1;
@@ -7471,8 +7554,8 @@ static void handle_inference(ServerState *sv, int fd,
             } else {
                 pf_rc = q4_exec_prefill(sv, pp.ids + cached_toks, pp.n_ids - cached_toks, 1, seq);
             }
-            if (pf_rc == 0 && cache_prompt && sv->prefix_cache_dir[0] && !sv->zdr_mode) {
-                (void)persist_prefix_snapshot_for_tenant(sv, &req_tc, pp.ids, pp.n_ids);
+            if (pf_rc == 0 && cache_prompt && sv->prefix_snapshot_save && sv->prefix_snapshot_save[0] && !sv->zdr_mode) {
+                (void)write_snap_file_atomic_for_tenant(sv, &req_tc, pp.ids, pp.n_ids, sv->prefix_snapshot_save);
             }
         }
     }
