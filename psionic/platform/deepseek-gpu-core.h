@@ -553,6 +553,7 @@ struct DsEngine {
     uint8_t *h_miss_sc;   int pin_miss_sc;
     uint8_t *h_engram_pkt;int pin_engram_pkt;
     uint32_t iq3s_grid[512];
+    uint64_t iq2s_grid[1024];
     float *h_cpu_norm;    int pin_cpu_norm;
     float *h_cpu_part;    int pin_cpu_part;
     float *h_cpu_act;
@@ -946,9 +947,6 @@ static DsStatus ds_seed_hot_cache(DsEngine *eng) {
             for (local_l = 0; local_l < eng->active_layers; local_l++) {
                 DsGpuLayer *egl = &eng->layers[eng->layer_start + local_l];
                 for (int e = 0; e < 384; e++) egl->pin_cold_idx[e] = -1;
-                if (egl->has_engram && egl->host_engram_table && egl->host_engram_bytes > 0) {
-                    (void)madvise((void *)(uintptr_t)egl->host_engram_table, egl->host_engram_bytes, MADV_DONTNEED);
-                }
             }
             if (dsg_cuda_fast_tiling() && eng->dspark.active && !eng->use_cpu_cold && !getenv("PSIONIC_NO_PIN_POOL")) {
                 for (local_l = 0; local_l < eng->active_layers; local_l++) {
@@ -1630,6 +1628,9 @@ DsStatus ds_engine_open(
 
     ds_fill_iq_grids_u32(grids);
     memcpy(eng->iq3s_grid, grids + 3840, 512u * sizeof(uint32_t));
+    for (int gi = 0; gi < 1024; gi++) {
+        eng->iq2s_grid[gi] = ((uint64_t)grids[1536 + gi * 2]) | (((uint64_t)grids[1536 + gi * 2 + 1]) << 32);
+    }
     eng->use_cpu_cold = (dsg_cuda_fast_tiling() && ds_cpu_moe_has_avx512_vnni() &&
                          cfg->n_experts == 384 && cfg->dim == 5120 && cfg->inter == 2304 &&
                          cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_CPU_COLD")) ? 1 : 0;
@@ -1701,7 +1702,7 @@ DsStatus ds_engine_open(
     for (l = l_start; l < l_end; l++) {
         int l_slots = cfg->vram_slots_per_layer;
         if (cfg->n_experts == 384 && cfg->dim == 5120 && cfg->maya_tail_miss_thresh > 0.0f &&
-            l_start == 0 && l_end == 40 && l_slots >= 80 && l_slots <= 140 && !getenv("PSIONIC_UNIFORM_SLOTS")) {
+            l_start == 0 && l_end == 40 && l_slots >= 80 && l_slots <= 240 && !getenv("PSIONIC_UNIFORM_SLOTS")) {
             uint64_t sum_early = 0, sum_late = 0;
             for (int k = 0; k < 40; k++) {
                 if (k >= 32) sum_late += weights->layers[k].expert_stride_bytes;
@@ -1709,6 +1710,7 @@ DsStatus ds_engine_open(
             }
             uint64_t tot_b = (uint64_t)l_slots * (sum_early + sum_late);
             int late_s = l_slots + 24;
+            if (late_s > 384) late_s = 384;
             uint64_t late_b = (uint64_t)late_s * sum_late;
             int early_s = (sum_early > 0 && tot_b > late_b) ? (int)((tot_b - late_b) / sum_early) : l_slots;
             l_slots = (l >= 32) ? late_s : early_s;
@@ -1805,9 +1807,22 @@ DsStatus ds_engine_open(
         if (blocks_per_tok < 1u) blocks_per_tok = 1u;
         if (max_miss < 1u) max_miss = 1u;
 
+        int all_layers_cpu_cold_ok = (eng->use_cpu_cold && mc <= 8u) ? 1 : 0;
+        if (all_layers_cpu_cold_ok) {
+            for (l = l_start; l < l_end; l++) {
+                const DsGpuLayer *gl = &eng->layers[l];
+                if (!gl->has_moe || gl->all_experts_in_vram) continue;
+                int gu_ok = (gl->qtype_routed_gu == DS_QT_IQ3_S || gl->qtype_routed_gu == DS_QT_IQ2_S);
+                int dn_ok = (gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S);
+                if (!gl->host_experts_w || !gu_ok || !dn_ok || gl->has_cold2 || gl->expert_scale_stride != 0) {
+                    all_layers_cpu_cold_ok = 0;
+                    break;
+                }
+            }
+        }
         eng->act_q_bytes = act_q_elems * sizeof(float);
         eng->max_comp_cap = max_comp;
-        if (cfg->vram_slots_per_layer < cfg->n_experts && !eng->use_cpu_cold) {
+        if (cfg->vram_slots_per_layer < cfg->n_experts && !all_layers_cpu_cold_ok) {
             if (dsg_cuda_fast_tiling() && cfg->n_experts == 384 && cfg->dim == 5120 &&
                 cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_COLD_RING")) {
                 eng->max_miss_w_bytes = ((size_t)eng->active_layers * (size_t)DS_COLD_RING_SLOTS + (size_t)DS_MAX_TRANS_MISS) * max_exp_stride;
@@ -2393,7 +2408,8 @@ static DsStatus ds_maya_route_affinity_sub(
     int n_exp = gl->moe_n_experts, top_k = gl->moe_top_k, cand_k = 16, n_cand = n_sub * cand_k;
     int n_miss = 0, n_ring_added = 0, n_trans = 0, exec_disp = 0, n_cpu = 0, zero_di = cfg->max_chunk * top_k;
     int cpu_cold_ok = (eng->use_cpu_cold && n_sub <= 8 && gl->host_experts_w &&
-                       gl->qtype_routed_gu == DS_QT_IQ3_S && gl->qtype_routed_dn == DS_QT_IQ3_S &&
+                       (gl->qtype_routed_gu == DS_QT_IQ3_S || gl->qtype_routed_gu == DS_QT_IQ2_S) &&
+                       (gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S) &&
                        !gl->has_cold2 && gl->expert_scale_stride == 0) ? 1 : 0;
     float eff_th = (global_l >= 32 && cfg->maya_tail_miss_thresh < 0.85f) ? 0.85f : cfg->maya_tail_miss_thresh;
     float dom_th = 0.20f, sub_mul = 0.42f;
@@ -2428,8 +2444,10 @@ static DsStatus ds_maya_route_affinity_sub(
         int pe = gl->vram_slot_eids[s];
         if (pe >= 0 && pe < 384) slot_of_eid[pe] = s;
     }
+    size_t cring_need_b = ((size_t)eng->active_layers * (size_t)DS_COLD_RING_SLOTS + (size_t)DS_MAX_TRANS_MISS) * gl->expert_stride_bytes;
     int use_cring = (!cpu_cold_ok && dsg_cuda_fast_tiling() && cfg->n_experts == 384 && cfg->dim == 5120 &&
-                     cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_COLD_RING")) ? 1 : 0;
+                     cfg->maya_tail_miss_thresh > 0.0f && eng->max_miss_w_bytes >= cring_need_b &&
+                     !getenv("PSIONIC_NO_COLD_RING")) ? 1 : 0;
     uint8_t eid_req_cnt[384] = {0};
     for (int ci = 0; ci < n_cand; ci++) {
         int ceid = (int)eng->h_rids[ci];
@@ -2873,6 +2891,7 @@ static DsStatus ds_run_ffn_tail(
 
         {
             int use_hit_graph = (allow_layer_graph && !gl->all_experts_in_vram && gl->expert_scale_stride == 0 &&
+                                 n_miss == 0 && n_cpu_disp == 0 && exec_disp == n_disp &&
                                  active_off == 0 && n_sub >= 1 && n_sub <= DS_MAX_SPEC_TOK) ? 1 : 0;
             int cap_hit = 0;
             if (use_hit_graph) {
@@ -2976,9 +2995,10 @@ static DsStatus ds_run_ffn_tail(
                 if (st != DS_OK) return st;
             }
             if (n_cpu_disp > 0) {
-                ds_cpu_moe_run_iq3s(
+                ds_cpu_moe_run_iq(
                     gl->host_experts_w, gl->expert_stride_bytes, gl->w2_byte_off,
-                    eng->iq3s_grid, dim, cfg->inter, cfg->swiglu_clamp, n_sub,
+                    gl->qtype_routed_gu, gl->qtype_routed_dn,
+                    eng->iq3s_grid, eng->iq2s_grid, dim, cfg->inter, cfg->swiglu_clamp, n_sub,
                     eng->h_cpu_norm, n_cpu_disp, cpu_eid, cpu_tok, cpu_wt,
                     eng->h_cpu_act, eng->h_cpu_part
                 );

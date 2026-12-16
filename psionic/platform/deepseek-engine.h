@@ -383,6 +383,7 @@ DsStatus ds_quantizer_run(
 );
 
 void ds_engine_export_layer_heat(const DsEngine *eng, int layer, uint16_t out_heat[384]);
+size_t ds_gpu_vram_free_bytes(void);
 
 #ifdef __cplusplus
 }

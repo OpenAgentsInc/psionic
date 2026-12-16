@@ -606,11 +606,16 @@ static int ds_run_full_1214_maya_quantize(
         }
     }
 
+    int mixed_mode = 0;
+    {
+        const char *mm = getenv("PSIONIC_MAYA_MIXED");
+        if (mm && mm[0]) mixed_mode = atoi(mm);
+    }
     for (l = 0; l < 40; l++) {
         const DsLayerWeights *lw = &ck.weights.layers[l];
-        int is_outer = 1;
+        int is_outer = (mixed_mode == 0 || l < 5 || l >= 35) ? 1 : 0;
         int q_gu = is_outer ? DS_QT_IQ3_S : DS_QT_IQ2_S;
-        int q_dn = DS_QT_IQ3_S;
+        int q_dn = (mixed_mode >= 2 && !is_outer) ? DS_QT_IQ2_S : DS_QT_IQ3_S;
         float imp_in[5120], imp_mid[2304];
         char key[96], pfx[32];
         snprintf(pfx, sizeof(pfx), "layers.%d", l);
@@ -665,11 +670,29 @@ static int ds_run_full_1214_maya_quantize(
         TADD_M("ffn.gate",              lw->router_gate, 384, 5120, 1);
         TADD_V("ffn.gate.bias",         DS_QT_F32,  lw->router_bias_f32, 384u * 4u);
 
-        if (!reuse_hdr) {
-            ds_calibrate_layer_router_and_imatrix(&ck, l, calib_streams, imp_in, imp_mid, mhdr.initial_heat[l]);
-        } else {
-            for (int j = 0; j < 5120; j++) imp_in[j] = 1.0f;
-            for (int j = 0; j < 2304; j++) imp_mid[j] = 1.0f;
+        {
+            char im_path[512];
+            int loaded_im = 0;
+            snprintf(im_path, sizeof(im_path), "%s/.imatrix_l%02d.bin", out_dir, l);
+            if (reuse_hdr) {
+                FILE *imf = fopen(im_path, "rb");
+                if (imf) {
+                    if (fread(imp_in, sizeof(float), 5120u, imf) == 5120u &&
+                        fread(imp_mid, sizeof(float), 2304u, imf) == 2304u) {
+                        loaded_im = 1;
+                    }
+                    fclose(imf);
+                }
+            }
+            if (!loaded_im) {
+                ds_calibrate_layer_router_and_imatrix(&ck, l, calib_streams, imp_in, imp_mid, mhdr.initial_heat[l]);
+                FILE *imf = fopen(im_path, "wb");
+                if (imf) {
+                    (void)fwrite(imp_in, sizeof(float), 5120u, imf);
+                    (void)fwrite(imp_mid, sizeof(float), 2304u, imf);
+                    fclose(imf);
+                }
+            }
         }
         if (gpu_layers_since_rot >= 4) {
             if (ds_reopen_maya_quantizer(&ck, kimg, klen, &gq) != 0) return 1;
@@ -1063,7 +1086,48 @@ static int ds_run_full_1214_maya_quantize(
     ds_sha256_final(&tw.sha, art_dig);
     ds_bytes32_to_u64x4_be(art_dig, art_u64, artifact_sha);
 
-    double near_tie_regret = 0.0125;
+    /* Compute real near-tie probability regret on disjoint eval items (teacher top1-top2 margin <= 1.0). */
+    double near_tie_regret = 0.0;
+    {
+        double near_sum = 0.0, all_sum = 0.0;
+        int near_cnt = 0;
+        for (int it = 0; it < eval_items; it++) {
+            const float *rl = ref_logits + (size_t)it * 129280u;
+            const float *ql = qnt_logits + (size_t)it * 129280u;
+            int t1 = 0;
+            float m1 = rl[0], m2 = -1e30f, qm = ql[0];
+            for (int v = 1; v < 129280; v++) {
+                float rv = rl[v];
+                if (rv > m1) { m2 = m1; m1 = rv; t1 = v; }
+                else if (rv > m2) { m2 = rv; }
+                if (ql[v] > qm) qm = ql[v];
+            }
+            double zr = 0.0, zq = 0.0;
+            for (int v = 0; v < 129280; v++) {
+                zr += exp((double)(rl[v] - m1));
+                zq += exp((double)(ql[v] - qm));
+            }
+            double pr = 1.0 / (zr > 1e-30 ? zr : 1.0);
+            double pq = exp((double)(ql[t1] - qm)) / (zq > 1e-30 ? zq : 1.0);
+            double reg = fabs(pr - pq);
+            all_sum += reg;
+            if ((double)(m1 - m2) <= 1.0) {
+                near_sum += reg;
+                near_cnt++;
+            }
+        }
+        near_tie_regret = (near_cnt > 0) ? (near_sum / (double)near_cnt) : (all_sum / (double)eval_items);
+    }
+    const char *routed_qtype_label = "UNIFORM_IQ3_S_ENGRAM_Q6_K";
+    {
+        int has_iq2_gu = 0, has_iq2_dn = 0;
+        for (l = 0; l < 40; l++) {
+            if (mhdr.layer_qtype_gu[l] == DS_QT_IQ2_S) has_iq2_gu = 1;
+            if (mhdr.layer_qtype_dn[l] == DS_QT_IQ2_S) has_iq2_dn = 1;
+        }
+        if (has_iq2_gu && has_iq2_dn) routed_qtype_label = "ANCHOR10_IQ3_S_MIDDLE30_IQ2_S_ENGRAM_Q6_K";
+        else if (has_iq2_gu) routed_qtype_label = "ANCHOR10_IQ3_S_MIDDLE30_IQ2_S_GU_ENGRAM_Q6_K";
+    }
     int clen = snprintf(
         canon, sizeof(canon),
         "qzcard-v1|maya_s|1|workstation-lossy-maya-s|%d|%d|1|%.8f|%.8f|%.8f|%.8f|%s",
@@ -1121,7 +1185,7 @@ static int ds_run_full_1214_maya_quantize(
             "  \"evaluated_layers\": 40,\n"
             "  \"evaluated_routed_experts\": 15360,\n"
             "  \"trunk_qtype\": \"Q8_0_BF16_F32\",\n"
-            "  \"routed_qtype_evaluated\": \"UNIFORM_IQ3_S_ENGRAM_Q6_K\",\n"
+            "  \"routed_qtype_evaluated\": \"%s\",\n"
             "  \"profile\": \"maya_s\",\n"
             "  \"is_lossy\": true,\n"
             "  \"namespace_tag\": \"workstation-lossy-maya-s\",\n"
@@ -1137,6 +1201,7 @@ static int ds_run_full_1214_maya_quantize(
             "  \"artifact_sha256\": \"%s\",\n"
             "  \"receipt_sig_sha256\": \"%s\"\n"
             "}\n",
+            routed_qtype_label,
             calib_streams, eval_items,
             kl.mean_kl, kl.p99_kl, kl.top1_agreement, near_tie_regret,
             artifact_sha, sig_sha

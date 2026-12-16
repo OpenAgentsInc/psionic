@@ -1132,10 +1132,21 @@ static int ds_checkpoint_open_maya_1214(
     {
         uint64_t sum_stride = 0;
         for (l = 0; l < 40; l++) sum_stride += ck->maya_hdr.layer_expert_stride[l];
-        int def_slots = vram_slots_per_layer > 0 ? vram_slots_per_layer : 108;
-        if (sum_stride > 0 && (uint64_t)def_slots * sum_stride > (62700ULL << 20)) {
-            def_slots = (int)((62700ULL << 20) / sum_stride);
+        size_t free_vram = ds_gpu_vram_free_bytes();
+        uint64_t reserve_b = (ck->maya_hdr.dspark_layers == 3)
+            ? (21500ULL << 20)
+            : (17500ULL << 20);
+        if (ck->cfg.max_seq > 8192) {
+            reserve_b += (uint64_t)(ck->cfg.max_seq - 8192) * 160ULL * 1024ULL;
         }
+        uint64_t budget_b = (free_vram > reserve_b + (4096ULL << 20))
+            ? ((uint64_t)free_vram - reserve_b)
+            : (62700ULL << 20);
+        int max_fit = (sum_stride > 0) ? (int)(budget_b / sum_stride) : 108;
+        if (max_fit > 384) max_fit = 384;
+        if (max_fit < 16) max_fit = 16;
+        int def_slots = vram_slots_per_layer > 0 ? vram_slots_per_layer : max_fit;
+        if (def_slots > max_fit) def_slots = max_fit;
         if (def_slots < 16) def_slots = 16;
         ck->cfg.vram_slots_per_layer = def_slots;
     }

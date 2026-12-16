@@ -292,3 +292,7 @@ static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
 #define dsg_unload(mod, k_arr)                dsg_unload_count((mod), (k_arr), DSK_COUNT)
 
 #include "deepseek-gpu-core.h"
+
+size_t ds_gpu_vram_free_bytes(void) {
+    return 0u;
+}
