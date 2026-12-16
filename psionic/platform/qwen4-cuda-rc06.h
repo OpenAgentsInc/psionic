@@ -1733,7 +1733,7 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         }
         s->mtp_dvocab_ready = 3;
         const char *dv_lm_env = getenv("QWEN4_DVOCAB_LMHEAD");
-        s->use_dvocab_lm_head = (!dv_lm_env || atoi(dv_lm_env) != 0) ? 1 : 0;
+        s->use_dvocab_lm_head = (dv_lm_env && atoi(dv_lm_env) != 0) ? 1 : 0;
         PcBuffer pin_buf = s->dvocab_head.is_nvfp4 ? s->dvocab_head.nvfp4_dev
                          : (s->dvocab_head.is_mxfp8 ? s->dvocab_head.mxfp8_dev : s->dvocab_head.fp8_dev);
         size_t   pin_sz  = s->dvocab_head.is_nvfp4 ? (size_t)(Q4_DVOCAB_SIZE * 1024ULL) : (size_t)(Q4_DVOCAB_SIZE * 2048ULL);

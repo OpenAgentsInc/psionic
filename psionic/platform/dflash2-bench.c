@@ -671,7 +671,7 @@ static int run_suite_bench(const char *model_gguf, const char *kernel_path,
 static int run_conc_level(Qwen4Session *primary, int C, int max_tokens, int draft_k,
                           double *out_agg_tps, double *out_user_tps, double *out_tau) {
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(primary);
-    Qwen4Session *slots[8] = {0};
+    Qwen4Session *slots[16] = {0};
     slots[0] = primary;
     char err[256] = {0};
     for (int i = 1; i < C; i++) {
@@ -685,13 +685,13 @@ static int run_conc_level(Qwen4Session *primary, int C, int max_tokens, int draf
     Qwen4SampleParams sp;
     memset(&sp, 0, sizeof sp);
     sp.temperature = 0.0f;
-    uint64_t rngs[8];
-    int32_t  cur[8] = {0};
-    int      gen[8] = {0};
-    int      done[8] = {0};
+    uint64_t rngs[16];
+    int32_t  cur[16] = {0};
+    int      gen[16] = {0};
+    int      done[16] = {0};
 
     /* Prefill C distinct prompts (mix of code, STEM, chat) */
-    const int prompt_idx[8] = { 0, 1, 10, 20, 2, 11, 21, 3 };
+    const int prompt_idx[16] = { 0, 1, 10, 20, 2, 11, 21, 3, 4, 12, 22, 5, 13, 23, 6, 14 };
     for (int i = 0; i < C; i++) {
         qwen4_session_reset(slots[i]);
         int32_t *pids = NULL;
@@ -720,9 +720,9 @@ static int run_conc_level(Qwen4Session *primary, int C, int max_tokens, int draf
     if (draft_k <= 0) {
         /* True continuous-batched K=0 multi-slot step via qwen4_step_slots! */
         for (;;) {
-            Qwen4Session *act_s[8];
-            int32_t       act_t[8];
-            int           act_i[8];
+            Qwen4Session *act_s[16];
+            int32_t       act_t[16];
+            int           act_i[16];
             int n_act = 0;
             for (int i = 0; i < C; i++) {
                 if (!done[i] && gen[i] < max_tokens) {
@@ -806,14 +806,14 @@ static int run_conc_level(Qwen4Session *primary, int C, int max_tokens, int draf
 static int run_suite_concurrency(const char *model_gguf, const char *kernel_path,
                                  const char *mtp_path, const char *dflash_dir,
                                  int max_tokens) {
-    printf("\n=== Suite 4: Concurrency Sweep C = 1, 2, 4, 8 (%d tokens/slot) ===\n", max_tokens);
-    const int cs[4] = { 1, 2, 4, 8 };
+    printf("\n=== Suite 4: Concurrency Sweep C = 1, 2, 4, 8, 16 (%d tokens/slot) ===\n", max_tokens);
+    const int cs[5] = { 1, 2, 4, 8, 16 };
     char err[512] = {0};
 
-    double k0_agg[4] = {0}, k0_usr[4] = {0}, k0_tau[4] = {0};
-    double m2_agg[4] = {0}, m2_usr[4] = {0}, m2_tau[4] = {0};
-    double m3_agg[4] = {0}, m3_usr[4] = {0}, m3_tau[4] = {0};
-    double df_agg[4] = {0}, df_usr[4] = {0}, df_tau[4] = {0};
+    double k0_agg[5] = {0}, k0_usr[5] = {0}, k0_tau[5] = {0};
+    double m2_agg[5] = {0}, m2_usr[5] = {0}, m2_tau[5] = {0};
+    double m3_agg[5] = {0}, m3_usr[5] = {0}, m3_tau[5] = {0};
+    double df_agg[5] = {0}, df_usr[5] = {0}, df_tau[5] = {0};
 
     /* Open MTP session for K=0 batched, MTP K=2, MTP K=3 */
     PsionicDFlash2Opts opts;
@@ -833,7 +833,7 @@ static int run_suite_concurrency(const char *model_gguf, const char *kernel_path
         fprintf(stderr, "FAIL: open MTP session for conc: %s\n", err);
         return -1;
     }
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < 5; ci++) {
         if (run_conc_level(ds->session, cs[ci], max_tokens, 0, &k0_agg[ci], &k0_usr[ci], &k0_tau[ci]) != 0 ||
             run_conc_level(ds->session, cs[ci], max_tokens, 2, &m2_agg[ci], &m2_usr[ci], &m2_tau[ci]) != 0 ||
             run_conc_level(ds->session, cs[ci], max_tokens, 3, &m3_agg[ci], &m3_usr[ci], &m3_tau[ci]) != 0) {
@@ -862,7 +862,7 @@ static int run_suite_concurrency(const char *model_gguf, const char *kernel_path
     }
     /* Note: in qwen4-cuda.c:11587, slot clones currently set sl->dflash_ready = 0 (single-primary DFlash2 ring).
        We measure C=1 live directly on primary, and also measure C=2,4,8 cleanly so R4-L1 sees exact behavior! */
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < 5; ci++) {
         if (run_conc_level(ds->session, cs[ci], max_tokens, 7, &df_agg[ci], &df_usr[ci], &df_tau[ci]) != 0) {
             psionic_dflash2_close(ds);
             return -1;
@@ -872,7 +872,7 @@ static int run_suite_concurrency(const char *model_gguf, const char *kernel_path
 
     printf("%-4s | %15s | %15s | %15s | %15s | %s\n",
            "C", "K=0 Batch agg/u", "MTP K=2 agg/u", "MTP K=3 agg/u", "DFlash2 agg/u", "Winner");
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < 5; ci++) {
         const char *win = "K=0 Batch";
         double best = k0_agg[ci];
         if (m2_agg[ci] > best) { best = m2_agg[ci]; win = "MTP K=2"; }

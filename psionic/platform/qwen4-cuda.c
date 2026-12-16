@@ -1249,6 +1249,7 @@ struct Qwen4Session {
     float                  dflash_eps;
     int                    dflash_is_causal;
     int                    dflash_full_vocab;
+    int                    dflash_use_fp8;
     int                    dflash_pos;
     int                    dflash_min_pos;
     int                    dflash_feat_cap;
@@ -4816,8 +4817,11 @@ static int q4_quant_df_bf16_span(Qwen4Session *s, PcBuffer d_stage, const uint16
                                  int64_t n_blks, int64_t dst_blk_off) {
     size_t nbytes = (size_t)n_blks * 32ULL * sizeof(uint16_t);
     if (pc_upload(d_stage, src_bf16, nbytes, s->stream) != PC_OK) return 1;
+    int64_t qtype_arg = (int64_t)QWEN4_GGML_BF16;
+    if (s->dflash_use_fp8 == 1)      qtype_arg = -100; /* Hopper sm_90a FP8 E4M3 */
+    else if (s->dflash_use_fp8 == 2) qtype_arg = -101; /* Blackwell sm_120a MXFP8 UE8M0 */
     PcArg aq[9] = {
-        a_int(n_blks), a_int((int64_t)QWEN4_GGML_BF16), a_int(32), a_int(64), a_int(dst_blk_off),
+        a_int(n_blks), a_int(qtype_arg), a_int(32), a_int(64), a_int(dst_blk_off),
         a_view(d_stage, 0, n_blks * 32),
         a_view(s->d_grids, 0, QWEN4_GRID_TOTAL_U32),
         a_view(s->d_df_q8s_qs, 0, DF_Q8S_TOTAL_BLKS * 8),
@@ -4841,6 +4845,10 @@ static int q4_init_dflash_gpu_weights(Qwen4Session *s, uint64_t *out_w_bytes, ui
                        (s->gguf.output.data != NULL || s->gguf.tok_embd.data != NULL)) ? 1 : 0;
     int want_fv = df_fv_env ? (atoi(df_fv_env) != 0 ? 1 : 0) : (can_dv_supp ? 0 : 1);
     s->dflash_full_vocab = (want_fv && s->output.present) ? 1 : 0;
+    const char *df_fp8_env = getenv("QWEN4_DFLASH_FP8");
+    int want_df_fp8 = (df_fp8_env && atoi(df_fp8_env) != 0) ? 1 : 0;
+    s->dflash_use_fp8 = (want_df_fp8 && s->dev_info.major == 12) ? 2
+                      : ((want_df_fp8 && s->dev_info.major == 9 && s->dev_info.minor == 0) ? 1 : 0);
 
     if (pc_alloc(qs_b, &s->d_df_q8s_qs) != PC_OK ||
         pc_alloc(ds_b, &s->d_df_q8s_ds) != PC_OK ||
@@ -7990,7 +7998,8 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                 a_view(s->d_x_q8_qs,     0, out_blks * 8),
                 a_view(s->d_x_q8_dm,     0, out_blks)
             };
-            if (q4_call(s, Q4K_HC_UP_MIX_T_128, 64LL * ((n_tokens + 1) >> 1), 15, aupb)) return 1;
+            int64_t up_ctas_b = 64LL * ((n_tokens + 7) >> 3);
+            if (q4_call(s, Q4K_HC_UP_MIX_T_128, up_ctas_b, 15, aupb)) return 1;
         } else if (n_tokens == 1 && !s->dflash_ready && !s->mtp_loaded && w_up->is_q8s == 2) {
             PcArg aup1[16] = {
                 a_int(n_embd), a_int(in_stride),
@@ -10787,12 +10796,14 @@ static int q4_launch_df_mma_q8s(Qwen4Session *s, int rows, int cols, int n_tok,
                                 PcBuffer qs_buf, int64_t q_blk_off, PcBuffer ds_buf, int64_t tot_blks,
                                 PcBuffer x_bf16_buf, uint64_t x_byte_off,
                                 PcBuffer out_buf, uint64_t out_byte_off) {
+    int split_k4 = (rows <= 4096) ? 1 : 0;
     int half_m   = (rows <= 512) ? 1 : 0;
-    int64_t rtiles = half_m ? ((rows + 7) >> 3) : ((rows + 15) >> 4);
+    int64_t rtiles = split_k4 ? (half_m ? ((rows + 7) >> 3) : ((rows + 15) >> 4)) : ((rows + 63) >> 6);
     int64_t items = (int64_t)((n_tok + 7) >> 3) * rtiles;
-    int64_t r_arg = (int64_t)(half_m ? -(rows + 1000000) : -rows);
+    int64_t r_arg = split_k4 ? (int64_t)(half_m ? -(rows + 1000000) : -rows) : (int64_t)rows;
+    int64_t c_arg = (qs_buf == s->d_df_q8s_qs && s->dflash_use_fp8 > 0) ? -(int64_t)cols : (int64_t)cols;
     PcArg am[8] = {
-        a_int(r_arg), a_int(cols), a_int(n_tok), a_int(q_blk_off),
+        a_int(r_arg), a_int(c_arg), a_int(n_tok), a_int(q_blk_off),
         a_view(qs_buf, 0, tot_blks * 8),
         a_view(ds_buf, 0, tot_blks),
         a_view(x_bf16_buf, x_byte_off, (int64_t)n_tok * (cols >> 1)),
