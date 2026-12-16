@@ -192,7 +192,7 @@ joined = joined.replace(
     '  __shared__ __align__(16) DsMoeGuSmem sm_tc_gu;\n'
     '  if (coax_item >= coax_items) return;\n'
     '  if (l_qtype_gu == 100) { if ((l_dim & 511) == 0 && (l_inter & 15) == 0) ds_smem_tc_moe_gu_fp4((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, l_clamp_limit, l_disp_tok.data, l_disp_weight.data, l_disp_slot.data, l_vram_w.data, l_vram_scales.data, l_miss_w.data, l_miss_scales.data, l_expert_stride_bytes, l_expert_scale_stride, l_w3_byte_off, l_w3_scale_off, l_x_in.data, l_act_out.data, sm_tc_gu); else ds_fast_moe_gu_fp4((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, l_clamp_limit, l_disp_tok.data, l_disp_weight.data, l_disp_slot.data, l_vram_w.data, l_vram_scales.data, l_miss_w.data, l_miss_scales.data, l_expert_stride_bytes, l_expert_scale_stride, l_w3_byte_off, l_w3_scale_off, l_x_in.data, l_act_out.data); return; }\n'
-    '  if ((l_qtype_gu == 21 || l_qtype_gu == 22) && (l_dim & 255) == 0) { ds_fast_moe_gu_iq((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, (int)l_qtype_gu, l_clamp_limit, l_disp_tok.data, l_disp_weight.data, l_disp_slot.data, l_vram_w.data, l_miss_w.data, l_grids.data, l_expert_stride_bytes, l_w3_byte_off, l_x_in.data, l_act_out.data); return; }\n'
+    '  if (((l_qtype_gu & 255) == 21 || (l_qtype_gu & 255) == 22) && (l_dim & 255) == 0) { ds_fast_moe_gu_iq((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, (int)l_qtype_gu, l_clamp_limit, l_disp_tok.data, l_disp_weight.data, l_disp_slot.data, l_vram_w.data, l_miss_w.data, l_grids.data, l_expert_stride_bytes, l_w3_byte_off, l_x_in.data, l_act_out.data); return; }\n'
     '  if (coax_items <= 1073741824 && l_n_dispatches >= 0 && l_n_dispatches <= 1073741824 && l_dim >= 0 && l_dim <= 1073741824 && l_inter >= 0 && l_inter <= 1073741824 && l_qtype_gu >= 0',
     1,
 )
@@ -201,7 +201,7 @@ joined = joined.replace(
     '  __shared__ __align__(16) DsMoeDnSmem sm_tc_dn;\n'
     '  if (coax_item >= coax_items) return;\n'
     '  if (l_qtype_dn == 100) { if ((l_inter & 255) == 0 && (l_dim & 63) == 0) ds_smem_tc_moe_dn_fp4((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, l_disp_slot.data, l_vram_w.data, l_vram_scales.data, l_miss_w.data, l_miss_scales.data, l_expert_stride_bytes, l_expert_scale_stride, l_w2_byte_off, l_w2_scale_off, l_act_in.data, l_part_out.data, sm_tc_dn); else ds_fast_moe_dn_fp4((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, l_disp_slot.data, l_vram_w.data, l_vram_scales.data, l_miss_w.data, l_miss_scales.data, l_expert_stride_bytes, l_expert_scale_stride, l_w2_byte_off, l_w2_scale_off, l_act_in.data, l_part_out.data); return; }\n'
-    '  if ((l_qtype_dn == 21 || l_qtype_dn == 22) && (l_inter & 255) == 0) { ds_fast_moe_dn_iq((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, (int)l_qtype_dn, l_disp_slot.data, l_vram_w.data, l_miss_w.data, l_grids.data, l_expert_stride_bytes, l_w2_byte_off, l_act_in.data, l_part_out.data); return; }\n'
+    '  if (((l_qtype_dn & 255) == 21 || (l_qtype_dn & 255) == 22) && (l_inter & 255) == 0) { ds_fast_moe_dn_iq((int)coax_item, (int)l_n_dispatches, (int)l_dim, (int)l_inter, (int)l_qtype_dn, l_disp_slot.data, l_vram_w.data, l_miss_w.data, l_grids.data, l_expert_stride_bytes, l_w2_byte_off, l_act_in.data, l_part_out.data); return; }\n'
     '  if (coax_items <= 1073741824 && l_n_dispatches >= 0 && l_n_dispatches <= 1073741824 && l_dim >= 0 && l_dim <= 1073741824 && l_inter >= 0 && l_inter <= 1073741824 && l_qtype_dn >= 0',
     1,
 )
@@ -264,6 +264,11 @@ joined = re.sub(
 joined = re.sub(
     r'(extern "C" __global__ OA_LB\(128, 4\) void ds_mla_sparse_attend_unrot\([^{]+\{[\s\S]*?if \(coax_item >= coax_items\) return;\n)',
     r'\1  if (l_head_dim == 512 && (l_rope_dim & 1) == 0) { ds_fast_mla_sparse_attend_unrot((int)coax_item, (int)l_n_tok, (int)l_pos_base_arg, (int)l_ratio, (int)l_q_heads, (int)l_rope_dim, (int)l_win_cap, (int)l_max_attend, (int)l_topk_stride, l_rope_win_cs.data, l_q_rot_bf16.data, l_win_data.data, l_win_scales.data, l_stage_data.data, l_stage_scales.data, l_comp_data.data, l_comp_scales.data, l_picks_in.data, l_counts_in.data, l_attn_sink.data, l_scores_work.data, l_out_f32.data, l_step_pos_buf.data, coax_tg_l_sh_q.e, coax_tg_l_sh_den.e, coax_tg_l_sh_out.e); return; }\n',
+    joined, count=1,
+)
+joined = re.sub(
+    r'(extern "C" __global__ OA_LB\(256, [0-9]+\) void ds_quant_maya_superblock\([^{]+\{[\s\S]*?if \(coax_item >= coax_items\) return;\n)',
+    r'\1  if (l_cols == 256 && l_src_qtype == 21 && l_dst_qtype == 22 && l_use_imp == 0) { ds_fast_quant_iq3s_to_iq2s((int)coax_item, (int)l_rows, l_src_w.data, l_grids.data, l_dst_w.data); return; }\n',
     joined, count=1,
 )
 with open(dst_path, "w", encoding="utf-8") as f:
@@ -343,14 +348,14 @@ fi
 
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o"
 "$cc_bin" -std=c11 -O3 "${coax_arch_flags[@]}" -ffp-contract=off -fno-fast-math "${san_flags[@]}" -I"$out/obj" -c "$coax_c_src" -o "$out/obj/deepseek-ds5-coax.o"
-"$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-cuda.c" -o "$out/obj/deepseek-cuda.o"
+"$cc_bin" -std=c11 -O3 -fopenmp -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-cuda.c" -o "$out/obj/deepseek-cuda.o"
 "$cxx_bin" -std=c++17 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-serve.cc" -o "$out/obj/deepseek-serve.o"
 
-"$cxx_bin" -O3 "${san_flags[@]}" \
+"$cxx_bin" -O3 -fopenmp "${san_flags[@]}" \
   "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-host.o" \
   -lssl -lcrypto -ldl -lm -lpthread -o "$out/psionic-deepseek-serve"
 
-"$cc_bin" -std=c11 -O3 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \
+"$cc_bin" -std=c11 -O3 -fopenmp -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \
   -DUSE_GPU_MAYA_QUANT=1 -I"$here" -I"$out/obj" \
   "$repo/psionic/tools/deepseek-maya-quantize.c" \
   "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-host.o" \

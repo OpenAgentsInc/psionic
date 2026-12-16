@@ -2468,6 +2468,15 @@ dsk_f32_to_f16 :: (x:f32) -> u16 #effects(all) {
     return cast(u16)(sign | h);
 }
 
+dsk_iq_sign_neg :: (xv:f32, src_qtype:int, row:int, col:int) -> bool #effects(all) {
+    if xv != 0.0f32 { return xv < 0.0f32; }
+    if src_qtype == DSK_QT_FP4_UE8M0 || src_qtype == DSK_QT_FP8_UE8M0 || src_qtype == 102 {
+        return (f32_bits(xv) >> 31) != 0;
+    }
+    h := cast(u64)(row & 0x7fffffff) * 1315423911 + cast(u64)(col & 0x7fffffff) * 2654435761;
+    return ((h >> 31) & 1) != 0;
+}
+
 ds_quant_maya_superblock :: (
     item:int, rows:int, cols:int, src_qtype:int, dst_qtype:int, use_imp:int,
     src_w:[]u16, src_scales:[]u8, imp:[]f32, grids:[]u32, dst_w:[]u16
@@ -2512,6 +2521,23 @@ ds_quant_maya_superblock :: (
                 xv = dsk_fp8_unit(b) * sc;
             } else if src_qtype == DSK_QT_BF16 {
                 xv = dsk_bf16_to_f32(src_w[(rbo >> 1) + col]);
+            } else if src_qtype == DSK_QT_IQ3_S {
+                sb_bo := rbo + sb * 110;
+                sub32 := thread >> 3;
+                m := thread & 7;
+                ib32 := sub32 >> 2;
+                l := sub32 & 3;
+                d := dsk_f16_to_f32(dsk_le16(src_w, sb_bo));
+                sc_b := dsk_u8(src_w, sb_bo + 106 + (ib32 >> 1));
+                sn := ifx (ib32 & 1) != 0 then (sc_b >> 4) else (sc_b & 15);
+                db := d * f32(1 + 2 * cast(int)sn);
+                qhb := dsk_u8(src_w, sb_bo + 66 + ib32);
+                qs := dsk_u8(src_w, sb_bo + 2 + sub32 * 2 + (ifx m < 4 then 0 else 1));
+                hb := ifx m < 4 then ((qhb << cast(u32)(8 - 2 * l)) & 256) else ((qhb << cast(u32)(7 - 2 * l)) & 256);
+                gw := grids[DSK_GRID_IQ3S + cast(int)(qs | hb)];
+                mag := f32((gw >> cast(u32)(8 * (m & 3))) & 255);
+                sg := dsk_u8(src_w, sb_bo + 74 + sub32);
+                xv = ifx ((sg >> cast(u32)m) & 1) != 0 then -(db * mag) else (db * mag);
             } else {
                 xv = f32_from_bits(dsk_le32(src_w, rbo + col * 4));
             }
@@ -2599,7 +2625,7 @@ ds_quant_maya_superblock :: (
                     sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
                     for j:0..<8 {
                         xv := sh_x[sb8 + j];
-                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        if dsk_iq_sign_neg(xv, src_qtype, row, col0 + sb8 + j) { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
                         c := sh_w[sb8 + j] * abs(xv);
                         if c < wc { wc = c; wj_min = j; }
                     }
@@ -2635,7 +2661,7 @@ ds_quant_maya_superblock :: (
                     sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
                     for j:0..<8 {
                         xv := sh_x[sb8 + j];
-                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        if dsk_iq_sign_neg(xv, src_qtype, row, col0 + sb8 + j) { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
                         c := sh_w[sb8 + j] * abs(xv);
                         if c < wc { wc = c; wj_min = j; }
                     }
@@ -2695,7 +2721,7 @@ ds_quant_maya_superblock :: (
                     sbits:u32 = 0; odd := false; wj_min := 0; wc := 1e38f32;
                     for j:0..<8 {
                         xv := sh_x[sb8 + j];
-                        if xv < 0.0f32 { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
+                        if dsk_iq_sign_neg(xv, src_qtype, row, col0 + sb8 + j) { sbits |= cast(u32)1 << cast(u32)j; odd = !odd; }
                         c := sh_w[sb8 + j] * abs(xv);
                         if c < wc { wc = c; wj_min = j; }
                     }
@@ -2825,7 +2851,7 @@ ds_quant_maya_superblock :: (
                         for grp:0..<2 {
                             sb8 := b16 + grp * 8;
                             sb_m:u32 = 0;
-                            for j:0..<8 { if sh_x[sb8 + j] < 0.0f32 { sb_m |= cast(u32)1 << cast(u32)j; } }
+                            for j:0..<8 { if dsk_iq_sign_neg(sh_x[sb8 + j], src_qtype, row, col0 + sb8 + j) { sb_m |= cast(u32)1 << cast(u32)j; } }
                             if grp == 0 { s0 = sb_m; } else { s1 = sb_m; }
                         }
                         best_sn:u32 = 0; best_tot:f32 = 1e38f32;
@@ -2869,8 +2895,10 @@ ds_quant_maya_superblock :: (
                     for p2:0..<2 {
                         s_lo:u32 = 0; s_hi:u32 = 0;
                         for j:0..<8 {
-                            if sh_x[base32 + (p2 * 2) * 8 + j] < 0.0f32     { s_lo |= cast(u32)1 << cast(u32)j; }
-                            if sh_x[base32 + (p2 * 2 + 1) * 8 + j] < 0.0f32 { s_hi |= cast(u32)1 << cast(u32)j; }
+                            c_lo := base32 + (p2 * 2) * 8 + j;
+                            c_hi := base32 + (p2 * 2 + 1) * 8 + j;
+                            if dsk_iq_sign_neg(sh_x[c_lo], src_qtype, row, col0 + c_lo) { s_lo |= cast(u32)1 << cast(u32)j; }
+                            if dsk_iq_sign_neg(sh_x[c_hi], src_qtype, row, col0 + c_hi) { s_hi |= cast(u32)1 << cast(u32)j; }
                         }
                         dst_w[dst_hw + 37 + ib32 * 2 + p2] = cast(u16)((s_lo & 255) | ((s_hi & 255) << 8));
                     }
@@ -2971,4 +2999,20 @@ ds_quant_maya_superblock :: (
             }
         }
     }
+}
+
+#test "dsk_iq_sign_neg preserves IEEE-754 signed zero and balances exact zero" {
+    #assert !dsk_iq_sign_neg(0.25f32, DSK_QT_FP4_UE8M0, 0, 0);
+    #assert dsk_iq_sign_neg(-0.25f32, DSK_QT_FP4_UE8M0, 0, 0);
+    pos_zero := f32_from_bits(0);
+    neg_zero := f32_from_bits(0x80000000);
+    #assert !dsk_iq_sign_neg(pos_zero, DSK_QT_FP4_UE8M0, 7, 13);
+    #assert dsk_iq_sign_neg(neg_zero, DSK_QT_FP4_UE8M0, 7, 13);
+    #assert !dsk_iq_sign_neg(pos_zero, DSK_QT_FP8_UE8M0, 3, 5);
+    #assert dsk_iq_sign_neg(neg_zero, DSK_QT_FP8_UE8M0, 3, 5);
+    neg_cnt := 0;
+    for col:0..<256 {
+        if dsk_iq_sign_neg(pos_zero, DSK_QT_BF16, 11, col) { neg_cnt += 1; }
+    }
+    #assert neg_cnt >= 96 && neg_cnt <= 160;
 }

@@ -1,5 +1,6 @@
 /* Firm reason: 5 (thin NVIDIA CUDA .ptxb host backend over cuda-host.c and deepseek-gpu-core.h; all kernels and #authority rules live in psionic/lib/deepseek/) */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "cuda-host.h"
 #include "deepseek-engine.h"
@@ -11,6 +12,7 @@ typedef PcBuffer DsGpuBuf;
 typedef PcModule DsGpuModule;
 typedef PcKernel DsGpuKernel;
 typedef PcStream DsGpuStream;
+typedef PcEvent  DsGpuEvent;
 typedef PcArg    DsGpuArg;
 typedef PcGraph  DsGpuGraph;
 
@@ -113,6 +115,24 @@ static void dsg_stream_destroy(DsGpuStream st) {
     if (st) (void)pc_destroy_stream(st);
 }
 
+static DsStatus dsg_event_create(DsGpuEvent *ev_out) {
+    return pc_event(ev_out) == PC_OK ? DS_OK : DS_ERR_DEVICE;
+}
+
+static void dsg_event_destroy(DsGpuEvent ev) {
+    if (ev) (void)pc_destroy_event(ev);
+}
+
+static DsStatus dsg_event_record(DsGpuEvent ev, DsGpuStream st) {
+    if (!ev || !st) return DS_OK;
+    return pc_record(ev, st) == PC_OK ? DS_OK : DS_ERR_DEVICE;
+}
+
+static DsStatus dsg_stream_wait_event(DsGpuStream st, DsGpuEvent ev) {
+    if (!ev || !st) return DS_OK;
+    return pc_wait(st, ev) == PC_OK ? DS_OK : DS_ERR_DEVICE;
+}
+
 static DsStatus dsg_alloc(size_t bytes, DsGpuBuf *buf_out) {
     size_t aligned = ((bytes > 0 ? bytes : 16u) + 15u) & ~(size_t)15u;
     PcStatus ps = pc_alloc(aligned, buf_out);
@@ -147,6 +167,12 @@ static void *dsg_host_alloc(size_t bytes, int *pinned_out) {
     }
     if (pinned_out) *pinned_out = 0;
     return calloc(1, sz);
+}
+
+static inline void *dsg_host_alloc_pinned_only(size_t bytes) {
+    void *p = NULL;
+    if (bytes > 0 && pc_host_alloc(bytes, &p) == PC_OK) return p;
+    return NULL;
 }
 
 static void dsg_host_free(void *p, int pinned) {

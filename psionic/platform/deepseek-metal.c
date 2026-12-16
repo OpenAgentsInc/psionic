@@ -19,6 +19,7 @@ typedef struct {
 } DsMetalStreamImpl;
 
 typedef DsMetalStreamImpl *DsGpuStream;
+typedef void *DsGpuEvent;
 typedef PmArg DsGpuArg;
 typedef void *DsGpuGraph;
 
@@ -112,6 +113,23 @@ static void dsg_stream_destroy(DsGpuStream st) {
     if (!st) return;
     if (st->open && st->batch) pm_abort(st->batch);
     free(st);
+}
+
+static DsStatus dsg_event_create(DsGpuEvent *ev_out) {
+    if (ev_out) *ev_out = NULL;
+    return DS_OK;
+}
+
+static void dsg_event_destroy(DsGpuEvent ev) { (void)ev; }
+
+static DsStatus dsg_event_record(DsGpuEvent ev, DsGpuStream st) {
+    (void)ev;
+    return dsg_sync(st);
+}
+
+static DsStatus dsg_stream_wait_event(DsGpuStream st, DsGpuEvent ev) {
+    (void)st; (void)ev;
+    return DS_OK;
 }
 
 static DsStatus dsg_alloc(size_t bytes, DsGpuBuf *buf_out) {

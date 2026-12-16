@@ -1262,7 +1262,7 @@ int main(int argc, char **argv) {
     (void)exit_after_ring_test;
     if (max_slots < 1) max_slots = 4;
     if (max_slots > 64) max_slots = 64;
-    if (dspark_conf < 0.0f) dspark_conf = (pp_stage >= 0 || confidential_maya) ? 0.35f : 0.45f;
+    if (dspark_conf < 0.0f) dspark_conf = (pp_stage >= 0) ? 0.35f : (confidential_maya ? 0.50f : 0.45f);
 
     std::string resolved_qzcard;
     if (qzcard_path) resolved_qzcard = qzcard_path;
@@ -1368,10 +1368,7 @@ int main(int argc, char **argv) {
         int eff_seq = max_seq_arg > 0 ? max_seq_arg : 8192;
         int want_dsp = (dspark_flag >= 0) ? dspark_flag : 1;
         if (is_maya_dir) {
-            /* Clamp auto_vram_slots to leave ample headroom on 80 GB H100 (140) and 96 GB Blackwell (172). */
-            int vslots = vram_slots_arg > 0 ? vram_slots_arg : (auto_vram_slots > 0 ? auto_vram_slots - 4 : 140);
-            if (vslots > 180 && vram_slots_arg <= 0) vslots = 172;
-            if (vslots < 16) vslots = 16;
+            int vslots = vram_slots_arg > 0 ? vram_slots_arg : 0;
             if (ds_checkpoint_open_maya_1214(model_dir, eff_seq, 64, vslots, want_dsp, &ckpt, lerr, sizeof(lerr)) != 0) {
                 fprintf(stderr, "psionic-deepseek-serve: Maya-S load failed: %s\n", lerr);
                 return 1;
@@ -1394,6 +1391,11 @@ int main(int argc, char **argv) {
         ost = ds_engine_open(&ckpt.cfg, &ckpt.weights, kern_bytes.data(), kern_bytes.size(), &srv.eng);
         if (ost == DS_OK) {
             ds_checkpoint_release_host_experts_if_vram_resident(&ckpt);
+#if defined(__linux__) && defined(MADV_DONTNEED)
+            if (is_maya_dir && ckpt.maya_trunk_base && ckpt.maya_trunk_size > 0) {
+                (void)madvise((void *)ckpt.maya_trunk_base, ckpt.maya_trunk_size, MADV_DONTNEED);
+            }
+#endif
         }
     } else {
         int eff_seq = max_seq_arg > 0 ? max_seq_arg : 4352;

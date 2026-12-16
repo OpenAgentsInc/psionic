@@ -104,6 +104,8 @@ typedef struct {
     int dspark_n_experts;                /* 128 */
     int dspark_top_k;                    /* 3 */
     int dspark_markov_rank;              /* 256 */
+    float maya_tail_miss_thresh;         /* >0 on Maya-S: absorb cold tail misses below share & freeze boot slots */
+    char cold_cache_dir[256];            /* optional NVMe cache dir for cold IQ2_S experts */
 } DsModelConfig;
 
 typedef struct {
@@ -379,6 +381,8 @@ DsStatus ds_quantizer_run(
     void *dst_w,
     size_t dst_w_bytes
 );
+
+void ds_engine_export_layer_heat(const DsEngine *eng, int layer, uint16_t out_heat[384]);
 
 #ifdef __cplusplus
 }

@@ -4,6 +4,7 @@
 
 #include "deepseek-engine.h"
 #include "deepseek-ds5-coax.h"
+#include "deepseek-cpu-moe-avx512.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -12,6 +13,11 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
+#if defined(__linux__)
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 enum {
@@ -399,15 +405,32 @@ typedef struct {
     size_t w2_byte_off, w2_scale_off;
     const uint8_t *host_experts_w;
     const uint8_t *host_experts_sc;
+    const float *host_router_bias;
     DsGpuBuf vram_experts_w;
     DsGpuBuf vram_experts_sc;
     int has_vram_w, has_vram_sc;
+    int vram_slots;
+    int victim_cursor;
     int vram_slot_eids[384];
+    uint8_t *cold_experts_w;
+    size_t cold_stride_bytes;
+    size_t cold_mmap_bytes;
+    int has_cold2;
+#define DS_COLD_RING_SLOTS 8
+#define DS_MAX_TRANS_MISS  55
+    int16_t cold_idx_of_eid[384];
+    int cold_ring_eids[DS_COLD_RING_SLOTS];
+    uint32_t cold_ring_tick[DS_COLD_RING_SLOTS];
+    uint32_t ring_step_clock;
+    int cold_ring_cursor;
+    uint8_t *pin_cold_w;
+    int16_t pin_cold_idx[384];
 
     /* Persistent per-layer circular FP8 window KV cache [win_cap, head_dim]. */
     DsGpuBuf win_data;
     DsGpuBuf win_scales;
     DsGpuGraph pre_moe_graphs[DS_MAX_SPEC_TOK + 1];
+    DsGpuGraph shared_ffn_graphs[DS_MAX_SPEC_TOK + 1];
     DsGpuGraph post_moe_hit_graphs[DS_MAX_SPEC_TOK + 1];
 } DsGpuLayer;
 
@@ -464,6 +487,10 @@ struct DsEngine {
     DsGpuModule module;
     DsGpuKernel kernels[DSK_COUNT];
     DsGpuStream stream;
+    DsGpuStream aux_stream;
+    DsGpuEvent ev_pre_moe;
+    DsGpuEvent ev_shared_done;
+    int shared_deferred;
 
     DsGpuBuf zero_buf;
     DsGpuBuf step_pos_buf;
@@ -516,13 +543,20 @@ struct DsEngine {
     /* Host staging buffers for Ch 96 MoE routing, Engram gather, PP=4 wire & speculative rollback. */
     int32_t *h_rids;      int pin_rids;
     float *h_rwts;        int pin_rwts;
+    float *h_rlogits;     int pin_rlogits;
     int32_t *h_disp_tok;  int pin_disp_tok;
     float *h_disp_wt;     int pin_disp_wt;
     int32_t *h_disp_slot; int pin_disp_slot;
     int32_t *h_tok_map;   int pin_tok_map;
     uint8_t *h_miss_w;    int pin_miss_w;
+    size_t h_miss_w_cap;
     uint8_t *h_miss_sc;   int pin_miss_sc;
     uint8_t *h_engram_pkt;int pin_engram_pkt;
+    uint32_t iq3s_grid[512];
+    float *h_cpu_norm;    int pin_cpu_norm;
+    float *h_cpu_part;    int pin_cpu_part;
+    float *h_cpu_act;
+    int use_cpu_cold;
 
     int32_t *h_pp_engram_rows; /* [max_chunk * 24] */
     uint8_t *h_pp_scratch;     /* reusable pinned host staging for PP=4 pack/unpack */
@@ -549,6 +583,7 @@ struct DsEngine {
     /* Ch 96 #authority hot-cache state (`hot-cache.coax` / `hot-swap.coax`). */
     coax_t_DcConfig hot_cfg;
     coax_t_DcHeader hot_head;
+    int hot_seeded;
     int64_t *hot_heat;
     int64_t *hot_slots;
     int64_t *hot_work_h;
@@ -556,6 +591,7 @@ struct DsEngine {
     coax_t_DcMove *hot_moves;
     coax_t_DcMove *hot_moves_w;
     int64_t *hot_init_profile;
+    int32_t *req_heat;
 
     /* Sequence position & 4-gram Engram token lookback state. */
     int seq_len;
@@ -636,6 +672,7 @@ static DsStatus ds_upload_mat(
     }
     return DS_OK;
 }
+
 
 static void ds_free_mat(DsGpuMat *m) {
     if (!m) return;
@@ -802,11 +839,48 @@ static DsStatus ds_launch_grouped_wo_a(
     return ds_launch_grouped_wo_a_ex(eng, wo_a, o_groups, o_lora, g_dim, n_tok, x_f32_buf, out_buf, 0);
 }
 
+static void ds_promote_hot_slots_now(DsEngine *eng);
+
+#if defined(__linux__)
+typedef struct { DsEngine *eng; int tid; int nthreads; } DsColdPrefaultTask;
+static void *ds_prefault_cold_worker(void *arg) {
+    DsColdPrefaultTask *t = (DsColdPrefaultTask *)arg;
+    DsEngine *eng = t->eng;
+    int do_prefault = (eng->cfg.max_seq >= 1024) ? 1 : 0;
+    for (int local_l = t->tid; local_l < eng->active_layers; local_l += t->nthreads) {
+        DsGpuLayer *gl = &eng->layers[eng->layer_start + local_l];
+        uint8_t pinned[384] = {0};
+        volatile uint8_t sink = 0;
+        if (!gl->has_moe || !gl->host_experts_w || gl->all_experts_in_vram) continue;
+        for (int s = 0; s < gl->vram_slots && s < 384; s++) {
+            int pe = gl->vram_slot_eids[s];
+            if (pe >= 0 && pe < 384) pinned[pe] = 1;
+        }
+        if (gl->pin_cold_w) {
+            for (int e = 0; e < 384; e++) if (gl->pin_cold_idx[e] >= 0) pinned[e] = 1;
+        }
+        for (int e = 0; e < eng->cfg.n_experts && e < 384; e++) {
+            const uint8_t *p = gl->host_experts_w + (size_t)e * gl->expert_stride_bytes;
+            if (pinned[e]) {
+                uintptr_t ps = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
+                uintptr_t pe = ((uintptr_t)p + gl->expert_stride_bytes) & ~(uintptr_t)4095u;
+                if (pe > ps) (void)madvise((void *)ps, (size_t)(pe - ps), MADV_DONTNEED);
+            } else if (do_prefault) {
+                for (size_t off = 0; off < gl->expert_stride_bytes; off += 4096u) sink ^= p[off];
+            }
+        }
+        (void)sink;
+    }
+    return NULL;
+}
+#endif
+
 /* Re-seeds Ch 96 hot-expert residency and uploads only changed resident slots to VRAM. */
 static DsStatus ds_seed_hot_cache(DsEngine *eng) {
     const DsModelConfig *c = &eng->cfg;
     int64_t total_exp = (int64_t)eng->active_layers * c->n_experts;
-    int64_t total_slots = (int64_t)eng->active_layers * c->vram_slots_per_layer;
+    int64_t slot_stride = eng->hot_cfg.slots > 0 ? eng->hot_cfg.slots : c->vram_slots_per_layer;
+    int64_t total_slots = (int64_t)eng->active_layers * slot_stride;
     coax_v_s64 v_prof = { eng->hot_init_profile, total_exp };
     coax_v_s64 v_heat = { eng->hot_heat, total_exp };
     coax_v_s64 v_slots = { eng->hot_slots, total_slots };
@@ -818,16 +892,39 @@ static DsStatus ds_seed_hot_cache(DsEngine *eng) {
         return DS_ERR_ADMIT;
     }
     eng->hot_head = r.head;
+    ds_promote_hot_slots_now(eng);
+    if (c->maya_tail_miss_thresh > 0.0f) {
+        eng->hot_cfg.frozen = 1;
+    }
     if (c->vram_slots_per_layer > 0 && c->vram_slots_per_layer < c->n_experts) {
         int local_l, s;
         for (local_l = 0; local_l < eng->active_layers; local_l++) {
             int l = eng->layer_start + local_l;
             DsGpuLayer *gl = &eng->layers[l];
             if (!gl->has_moe || !gl->has_vram_w) continue;
-            for (s = 0; s < c->vram_slots_per_layer; s++) {
-                int64_t key = eng->hot_slots[(size_t)local_l * (size_t)c->vram_slots_per_layer + (size_t)s];
-                if (key < 0) continue;
-                int eid = (int)(key % c->n_experts);
+            int top_eids[384];
+            int use_top_hp = ((int)slot_stride != c->vram_slots_per_layer && c->n_experts <= 384) ? 1 : 0;
+            if (use_top_hp) {
+                uint8_t picked_e[384] = {0};
+                const int64_t *hp = eng->hot_init_profile + (size_t)local_l * (size_t)c->n_experts;
+                for (s = 0; s < gl->vram_slots; s++) {
+                    int best_e = -1;
+                    for (int e = 0; e < c->n_experts; e++) {
+                        if (!picked_e[e] && (best_e < 0 || hp[e] > hp[best_e])) best_e = e;
+                    }
+                    top_eids[s] = best_e;
+                    if (best_e >= 0) picked_e[best_e] = 1;
+                }
+            }
+            for (s = 0; s < gl->vram_slots; s++) {
+                int eid;
+                if (use_top_hp) {
+                    eid = top_eids[s];
+                } else {
+                    int64_t key = eng->hot_slots[(size_t)local_l * (size_t)slot_stride + (size_t)s];
+                    if (key < 0) continue;
+                    eid = (int)(key % c->n_experts);
+                }
                 if (eid >= 0 && eid < c->n_experts && gl->vram_slot_eids[s] != eid) {
                     DsStatus st = dsg_upload(gl->vram_experts_w, (size_t)s * gl->expert_stride_bytes,
                                              gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
@@ -843,9 +940,60 @@ static DsStatus ds_seed_hot_cache(DsEngine *eng) {
                 }
             }
         }
+#if defined(__linux__)
+        if (!eng->hot_seeded && c->n_experts == 384 && c->dim == 5120 && c->maya_tail_miss_thresh > 0.0f) {
+            if (dsg_sync(eng->stream) != DS_OK) return DS_ERR_DEVICE;
+            for (local_l = 0; local_l < eng->active_layers; local_l++) {
+                DsGpuLayer *egl = &eng->layers[eng->layer_start + local_l];
+                for (int e = 0; e < 384; e++) egl->pin_cold_idx[e] = -1;
+                if (egl->has_engram && egl->host_engram_table && egl->host_engram_bytes > 0) {
+                    (void)madvise((void *)(uintptr_t)egl->host_engram_table, egl->host_engram_bytes, MADV_DONTNEED);
+                }
+            }
+            if (dsg_cuda_fast_tiling() && eng->dspark.active && !eng->use_cpu_cold && !getenv("PSIONIC_NO_PIN_POOL")) {
+                for (local_l = 0; local_l < eng->active_layers; local_l++) {
+                    DsGpuLayer *pgl = &eng->layers[eng->layer_start + local_l];
+                    const int64_t *hp = eng->hot_init_profile + (size_t)local_l * 384u;
+                    uint8_t used_e[384] = {0};
+                    int pick_e[144], n_p = 0;
+                    size_t esz = pgl->expert_stride_bytes;
+                    if (!pgl->has_moe || !pgl->host_experts_w || pgl->all_experts_in_vram || esz == 0) continue;
+                    for (s = 0; s < pgl->vram_slots && s < 384; s++) {
+                        int pe = pgl->vram_slot_eids[s];
+                        if (pe >= 0 && pe < 384) used_e[pe] = 1;
+                    }
+                    while (n_p < 140) {
+                        int best_e = -1;
+                        for (int e = 0; e < 384; e++) if (!used_e[e] && (best_e < 0 || hp[e] > hp[best_e])) best_e = e;
+                        if (best_e < 0) break;
+                        used_e[best_e] = 1; pick_e[n_p++] = best_e;
+                    }
+                    pgl->pin_cold_w = (uint8_t *)dsg_host_alloc_pinned_only((size_t)n_p * esz);
+                    if (!pgl->pin_cold_w) break;
+#if defined(_OPENMP)
+                    #pragma omp parallel for schedule(static) num_threads(8)
+#endif
+                    for (int pi = 0; pi < n_p; pi++) {
+                        memcpy(pgl->pin_cold_w + (size_t)pi * esz, pgl->host_experts_w + (size_t)pick_e[pi] * esz, esz);
+                    }
+                    for (int pi = 0; pi < n_p; pi++) pgl->pin_cold_idx[pick_e[pi]] = (int16_t)pi;
+                }
+            }
+            if (!getenv("PSIONIC_NO_PREFAULT")) {
+                pthread_t th[8];
+                DsColdPrefaultTask tasks[8];
+                for (int ti = 0; ti < 8; ti++) {
+                    tasks[ti].eng = eng; tasks[ti].tid = ti; tasks[ti].nthreads = 8;
+                    (void)pthread_create(&th[ti], NULL, ds_prefault_cold_worker, &tasks[ti]);
+                }
+                for (int ti = 0; ti < 8; ti++) (void)pthread_join(th[ti], NULL);
+            }
+        }
+#endif
     }
     return DS_OK;
 }
+
 
 DsStatus ds_engine_reset(DsEngine *eng) {
     const DsModelConfig *c;
@@ -862,7 +1010,13 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     eng->last_tok[0] = -1;
     eng->last_tok[1] = -1;
     eng->last_tok[2] = -1;
-    memset(&eng->stats, 0, sizeof(eng->stats));
+    {
+        uint64_t prev_hits = eng->stats.hot_cache_hits;
+        uint64_t prev_misses = eng->stats.hot_cache_misses;
+        memset(&eng->stats, 0, sizeof(eng->stats));
+        eng->stats.hot_cache_hits = prev_hits;
+        eng->stats.hot_cache_misses = prev_misses;
+    }
     eng->stats.gpu_weight_bytes = eng->gpu_weight_bytes;
     eng->stats.gpu_total_alloc_bytes = eng->gpu_total_alloc_bytes;
 
@@ -902,8 +1056,23 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     free(init_scales);
     free(zeros_f);
 
-    st = ds_seed_hot_cache(eng);
-    if (st != DS_OK) return st;
+    eng->hot_head.busy = 0;
+    eng->shared_deferred = 0;
+    if (!eng->hot_seeded || !eng->dspark.active) {
+        if (!eng->hot_seeded) {
+            st = ds_seed_hot_cache(eng);
+            if (st != DS_OK) return st;
+            eng->hot_seeded = 1;
+        }
+        for (l = eng->layer_start; l < eng->layer_end; l++) {
+            for (int r = 0; r < DS_COLD_RING_SLOTS; r++) {
+                eng->layers[l].cold_ring_eids[r] = -1;
+                eng->layers[l].cold_ring_tick[r] = 0;
+            }
+            eng->layers[l].ring_step_clock = 0;
+            eng->layers[l].cold_ring_cursor = 0;
+        }
+    }
     return dsg_sync(eng->stream);
 }
 
@@ -917,6 +1086,7 @@ DsStatus ds_engine_zero_zdr(DsEngine *eng) {
     mc = (size_t)c->max_chunk;
     dim = (size_t)c->dim;
     max_disp = mc * (size_t)c->top_k;
+    size_t max_cand = mc * (size_t)(c->top_k > 16 ? c->top_k : 16);
     max_attend = (size_t)c->win_cap + (size_t)c->topk;
     blocks_per_tok = (eng->max_comp_cap + (size_t)c->block_size - 1u) / (size_t)c->block_size;
     if (blocks_per_tok < 1u) blocks_per_tok = 1u;
@@ -982,14 +1152,14 @@ DsStatus ds_engine_zero_zdr(DsEngine *eng) {
         dsg_zero_buf(eng->shared_out_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->rlogits_buf, mc * (size_t)c->n_experts * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->rused_buf, mc * (size_t)c->n_experts, eng->stream) != DS_OK ||
-        dsg_zero_buf(eng->rids_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
-        dsg_zero_buf(eng->rwts_buf, max_disp * sizeof(float), eng->stream) != DS_OK ||
-        dsg_zero_buf(eng->disp_tok_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rids_buf, 2u * max_cand * sizeof(int32_t), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->rwts_buf, max_cand * sizeof(float), eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->disp_tok_buf, 4u * max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->disp_wt_buf, max_disp * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->disp_slot_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->tok_map_buf, max_disp * sizeof(int32_t), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->moe_act_buf, max_disp * (size_t)c->inter * sizeof(float), eng->stream) != DS_OK ||
-        dsg_zero_buf(eng->moe_part_buf, max_disp * dim * sizeof(float), eng->stream) != DS_OK) {
+        dsg_zero_buf(eng->moe_part_buf, (max_disp + 1u) * dim * sizeof(float), eng->stream) != DS_OK) {
         return DS_ERR_DEVICE;
     }
     if (eng->has_readout) {
@@ -1022,14 +1192,19 @@ DsStatus ds_engine_zero_zdr(DsEngine *eng) {
     }
 
     /* 3. Volatile-wipe all host staging & speculative backup buffers. */
-    ds_host_secure_zero(eng->h_rids, max_disp * sizeof(int32_t));
-    ds_host_secure_zero(eng->h_rwts, max_disp * sizeof(float));
-    ds_host_secure_zero(eng->h_disp_tok, max_disp * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_rids, 2u * max_cand * sizeof(int32_t));
+    ds_host_secure_zero(eng->h_rwts, max_cand * sizeof(float));
+    if (eng->req_heat) ds_host_secure_zero(eng->req_heat, (size_t)eng->active_layers * 384u * sizeof(int32_t));
+    if (eng->h_rlogits) ds_host_secure_zero(eng->h_rlogits, mc * (size_t)c->n_experts * sizeof(float));
+    ds_host_secure_zero(eng->h_disp_tok, 4u * max_disp * sizeof(int32_t));
     ds_host_secure_zero(eng->h_disp_wt, max_disp * sizeof(float));
     ds_host_secure_zero(eng->h_disp_slot, max_disp * sizeof(int32_t));
     ds_host_secure_zero(eng->h_tok_map, max_disp * sizeof(int32_t));
     ds_host_secure_zero(eng->h_engram_pkt, mc * 24u * 264u);
     ds_host_secure_zero(eng->h_pp_engram_rows, mc * 24u * sizeof(int32_t));
+    if (eng->h_cpu_norm) ds_host_secure_zero(eng->h_cpu_norm, mc * dim * sizeof(float));
+    if (eng->h_cpu_part) ds_host_secure_zero(eng->h_cpu_part, max_disp * dim * sizeof(float));
+    if (eng->h_cpu_act) ds_host_secure_zero(eng->h_cpu_act, max_disp * (size_t)c->inter * sizeof(float));
     if (eng->h_pp_scratch && eng->h_pp_scratch_cap > 0) {
         ds_host_secure_zero(eng->h_pp_scratch, eng->h_pp_scratch_cap);
     }
@@ -1124,14 +1299,22 @@ static void ds_free_layer_gpu(DsGpuLayer *gl) {
         ds_free_mat(&gl->router_gate); dsg_free(gl->router_bias);
         if (gl->has_vram_w) dsg_free(gl->vram_experts_w);
         if (gl->has_vram_sc) dsg_free(gl->vram_experts_sc);
+        if (gl->pin_cold_w) { dsg_host_free(gl->pin_cold_w, 1); gl->pin_cold_w = NULL; }
+#if !defined(_WIN32)
+        if (gl->cold_experts_w && gl->cold_mmap_bytes > 0) {
+            (void)munmap((void *)((uintptr_t)gl->cold_experts_w & ~(uintptr_t)4095u), gl->cold_mmap_bytes);
+        }
+#endif
     }
     dsg_free(gl->win_data); dsg_free(gl->win_scales);
     {
         int gi;
         for (gi = 0; gi <= DS_MAX_SPEC_TOK; gi++) {
             dsg_graph_free(gl->pre_moe_graphs[gi]);
+            dsg_graph_free(gl->shared_ffn_graphs[gi]);
             dsg_graph_free(gl->post_moe_hit_graphs[gi]);
             gl->pre_moe_graphs[gi] = NULL;
+            gl->shared_ffn_graphs[gi] = NULL;
             gl->post_moe_hit_graphs[gi] = NULL;
         }
     }
@@ -1285,8 +1468,10 @@ static DsStatus ds_upload_layer_common(
         gl->w2_scale_off = lw->w2_scale_off;
         gl->host_experts_w = lw->host_experts_w;
         gl->host_experts_sc = lw->host_experts_sc;
+        gl->host_router_bias = lw->router_bias_f32;
         if (vram_slots > 0) {
             int eff_slots = vram_slots > n_exp_layer ? n_exp_layer : vram_slots;
+            gl->vram_slots = eff_slots;
             if (ds_alloc_tracked(eng, (size_t)eff_slots * lw->expert_stride_bytes, 1, &gl->vram_experts_w) != DS_OK) {
                 return DS_ERR_MEMORY;
             }
@@ -1311,6 +1496,8 @@ static DsStatus ds_upload_layer_common(
                     }
                 }
                 for (s = 0; s < n_exp_layer; s++) gl->vram_slot_eids[s] = s;
+            } else {
+                for (s = 0; s < 384; s++) gl->vram_slot_eids[s] = -1;
             }
         } else {
             gl->vram_experts_w = eng->zero_buf;
@@ -1326,6 +1513,7 @@ static DsStatus ds_upload_layer_common(
     }
     return DS_OK;
 }
+
 
 DsStatus ds_engine_open(
     const DsModelConfig *cfg,
@@ -1425,6 +1613,11 @@ DsStatus ds_engine_open(
 
     st = dsg_stream_create(&eng->stream);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
+    if (dsg_cuda_fast_tiling()) {
+        (void)dsg_stream_create(&eng->aux_stream);
+        (void)dsg_event_create(&eng->ev_pre_moe);
+        (void)dsg_event_create(&eng->ev_shared_done);
+    }
 
     st = dsg_compile(kernel_image, kernel_image_bytes, &eng->module, eng->kernels);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
@@ -1436,6 +1629,10 @@ DsStatus ds_engine_open(
     (void)dsg_zero_buf(eng->zero_buf, 64, eng->stream);
 
     ds_fill_iq_grids_u32(grids);
+    memcpy(eng->iq3s_grid, grids + 3840, 512u * sizeof(uint32_t));
+    eng->use_cpu_cold = (dsg_cuda_fast_tiling() && ds_cpu_moe_has_avx512_vnni() &&
+                         cfg->n_experts == 384 && cfg->dim == 5120 && cfg->inter == 2304 &&
+                         cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_CPU_COLD")) ? 1 : 0;
     st = ds_upload_vec(eng, grids, sizeof(grids), "iq_grids", &eng->grids_buf);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
 
@@ -1502,9 +1699,23 @@ DsStatus ds_engine_open(
     eng->all_layers_vram = 1;
     eng->moe_layers_count = 0;
     for (l = l_start; l < l_end; l++) {
+        int l_slots = cfg->vram_slots_per_layer;
+        if (cfg->n_experts == 384 && cfg->dim == 5120 && cfg->maya_tail_miss_thresh > 0.0f &&
+            l_start == 0 && l_end == 40 && l_slots >= 80 && l_slots <= 140 && !getenv("PSIONIC_UNIFORM_SLOTS")) {
+            uint64_t sum_early = 0, sum_late = 0;
+            for (int k = 0; k < 40; k++) {
+                if (k >= 32) sum_late += weights->layers[k].expert_stride_bytes;
+                else sum_early += weights->layers[k].expert_stride_bytes;
+            }
+            uint64_t tot_b = (uint64_t)l_slots * (sum_early + sum_late);
+            int late_s = l_slots + 24;
+            uint64_t late_b = (uint64_t)late_s * sum_late;
+            int early_s = (sum_early > 0 && tot_b > late_b) ? (int)((tot_b - late_b) / sum_early) : l_slots;
+            l_slots = (l >= 32) ? late_s : early_s;
+        }
         st = ds_upload_layer_common(
             eng, cfg, &weights->layers[l], l, 0,
-            cfg->n_experts, cfg->top_k, cfg->vram_slots_per_layer, &eng->layers[l]
+            cfg->n_experts, cfg->top_k, l_slots, &eng->layers[l]
         );
         if (st != DS_OK) { ds_engine_close(eng); return st; }
         if (eng->layers[l].has_moe) {
@@ -1564,6 +1775,7 @@ DsStatus ds_engine_open(
         size_t max_exp_stride = 2;
         size_t max_exp_sc = 1;
         size_t max_disp = mc * (size_t)cfg->top_k;
+        size_t max_cand = mc * (size_t)(cfg->top_k > 16 ? cfg->top_k : 16);
         size_t max_miss = (size_t)cfg->n_experts < max_disp ? (size_t)cfg->n_experts : max_disp;
         size_t max_attend;
         size_t blocks_per_tok;
@@ -1595,8 +1807,13 @@ DsStatus ds_engine_open(
 
         eng->act_q_bytes = act_q_elems * sizeof(float);
         eng->max_comp_cap = max_comp;
-        if (cfg->vram_slots_per_layer < cfg->n_experts) {
-            eng->max_miss_w_bytes = max_miss * max_exp_stride;
+        if (cfg->vram_slots_per_layer < cfg->n_experts && !eng->use_cpu_cold) {
+            if (dsg_cuda_fast_tiling() && cfg->n_experts == 384 && cfg->dim == 5120 &&
+                cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_COLD_RING")) {
+                eng->max_miss_w_bytes = ((size_t)eng->active_layers * (size_t)DS_COLD_RING_SLOTS + (size_t)DS_MAX_TRANS_MISS) * max_exp_stride;
+            } else {
+                eng->max_miss_w_bytes = max_miss * max_exp_stride;
+            }
             eng->max_miss_sc_bytes = max_miss * max_exp_sc;
         } else {
             eng->max_miss_w_bytes = 64u;
@@ -1648,16 +1865,17 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->shared_out_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->n_experts * sizeof(float), 0, &eng->rlogits_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->n_experts, 0, &eng->rused_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->rids_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_disp * sizeof(float), 0, &eng->rwts_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->disp_tok_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 2u * max_cand * sizeof(int32_t), 0, &eng->rids_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_cand * sizeof(float), 0, &eng->rwts_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 4u * max_disp * sizeof(int32_t), 0, &eng->disp_tok_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * sizeof(float), 0, &eng->disp_wt_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->disp_slot_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->tok_map_buf) != DS_OK ||
             ds_alloc_tracked(eng, eng->max_miss_w_bytes, 0, &eng->miss_w_buf) != DS_OK ||
             ds_alloc_tracked(eng, eng->max_miss_sc_bytes, 0, &eng->miss_sc_buf) != DS_OK ||
             ds_alloc_tracked(eng, max_disp * (size_t)cfg->inter * sizeof(float), 0, &eng->moe_act_buf) != DS_OK ||
-            ds_alloc_tracked(eng, max_disp * dim * sizeof(float), 0, &eng->moe_part_buf) != DS_OK ||
+            ds_alloc_tracked(eng, (max_disp + 1u) * dim * sizeof(float), 0, &eng->moe_part_buf) != DS_OK ||
+            dsg_zero_buf(eng->moe_part_buf, (max_disp + 1u) * dim * sizeof(float), eng->stream) != DS_OK ||
             (need_readout &&
              (ds_alloc_tracked(eng, (size_t)DS_MAX_SPEC_TOK * dim * sizeof(float), 0, &eng->readout_buf) != DS_OK ||
               ds_alloc_tracked(eng, (size_t)DS_MAX_SPEC_TOK * (size_t)cfg->vocab * sizeof(float), 0, &eng->logits_buf) != DS_OK))) {
@@ -1674,23 +1892,25 @@ DsStatus ds_engine_open(
             }
         }
 
-        eng->h_rids      = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_rids);
-        eng->h_rwts      = (float *)dsg_host_alloc(max_disp * sizeof(float), &eng->pin_rwts);
-        eng->h_disp_tok  = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_disp_tok);
+        eng->h_rids      = (int32_t *)dsg_host_alloc(2u * max_cand * sizeof(int32_t), &eng->pin_rids);
+        eng->h_rwts      = (float *)dsg_host_alloc(max_cand * sizeof(float), &eng->pin_rwts);
+        eng->h_rlogits   = (float *)dsg_host_alloc(mc * (size_t)cfg->n_experts * sizeof(float), &eng->pin_rlogits);
+        eng->h_disp_tok  = (int32_t *)dsg_host_alloc(4u * max_disp * sizeof(int32_t), &eng->pin_disp_tok);
         eng->h_disp_wt   = (float *)dsg_host_alloc(max_disp * sizeof(float), &eng->pin_disp_wt);
         eng->h_disp_slot = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_disp_slot);
         eng->h_tok_map   = (int32_t *)dsg_host_alloc(max_disp * sizeof(int32_t), &eng->pin_tok_map);
-        /* Only allocate large miss staging on host when hot-cache misses can actually occur! */
-        {
-            int can_miss = (cfg->vram_slots_per_layer < cfg->n_experts) ? 1 : 0;
-            size_t mw_b = can_miss ? eng->max_miss_w_bytes : 64u;
-            size_t ms_b = can_miss ? eng->max_miss_sc_bytes : 64u;
-            eng->h_miss_w  = (uint8_t *)dsg_host_alloc(mw_b, &eng->pin_miss_w);
-            eng->h_miss_sc = (uint8_t *)dsg_host_alloc(ms_b, &eng->pin_miss_sc);
-        }
+        /* Pinned host staging buffer coalesces cold-expert uploads into 1 SPDM DMA per layer on CUDA. */
+        eng->h_miss_w_cap = (dsg_cuda_fast_tiling() && cfg->vram_slots_per_layer < cfg->n_experts && !getenv("PSIONIC_NO_PIN_STAGE"))
+                            ? ((max_miss < 16u ? max_miss : 16u) * max_exp_stride) : 64u;
+        if (eng->h_miss_w_cap < 64u) eng->h_miss_w_cap = 64u;
+        eng->h_miss_w  = (uint8_t *)dsg_host_alloc(eng->h_miss_w_cap, &eng->pin_miss_w);
+        eng->h_miss_sc = (uint8_t *)dsg_host_alloc(64u, &eng->pin_miss_sc);
         eng->h_engram_pkt = (uint8_t *)dsg_host_alloc(2u * mc * 24u * 264u, &eng->pin_engram_pkt);
         eng->h_step_pos = (int32_t *)dsg_host_alloc(512u, &eng->pin_step_pos);
         eng->h_pp_engram_rows = (int32_t *)calloc(mc * 24u, sizeof(int32_t));
+        eng->h_cpu_norm = (float *)dsg_host_alloc(mc * dim * sizeof(float), &eng->pin_cpu_norm);
+        eng->h_cpu_part = (float *)dsg_host_alloc(max_disp * dim * sizeof(float), &eng->pin_cpu_part);
+        eng->h_cpu_act  = (float *)calloc(max_disp * (size_t)cfg->inter, sizeof(float));
         if (ds_alloc_tracked(eng, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim, 0, &eng->spec_win_data_buf) != DS_OK ||
             ds_alloc_tracked(eng, (size_t)DS_MAX_LAYERS * DS_MAX_SPEC_TOK * (size_t)(cfg->head_dim / 32), 0, &eng->spec_win_scales_buf) != DS_OK ||
             ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * DS_MAX_SPEC_TOK * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_ckv_buf) != DS_OK ||
@@ -1699,7 +1919,8 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, (size_t)DS_KV_OWNERS * (size_t)cfg->head_dim * sizeof(float), 0, &eng->spec_prev_old_gate_buf) != DS_OK ||
             !eng->h_rids || !eng->h_rwts || !eng->h_disp_tok || !eng->h_disp_wt ||
             !eng->h_disp_slot || !eng->h_tok_map || !eng->h_miss_w || !eng->h_miss_sc ||
-            !eng->h_engram_pkt || !eng->h_step_pos || !eng->h_pp_engram_rows) {
+            !eng->h_engram_pkt || !eng->h_step_pos || !eng->h_pp_engram_rows ||
+            !eng->h_cpu_norm || !eng->h_cpu_part || !eng->h_cpu_act) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
@@ -1707,13 +1928,17 @@ DsStatus ds_engine_open(
 
     /* Initialize Ch 96 #authority hot-cache arrays & initial heat profile. */
     {
+        int max_lslots = cfg->vram_slots_per_layer;
+        for (l = l_start; l < l_end; l++) {
+            if (eng->layers[l].vram_slots > max_lslots) max_lslots = eng->layers[l].vram_slots;
+        }
         int64_t total_exp = (int64_t)eng->active_layers * cfg->n_experts;
-        int64_t total_slots = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
+        int64_t total_slots = (int64_t)eng->active_layers * max_lslots;
         int64_t slot_alloc = total_slots > 0 ? total_slots : 1;
         int64_t work_alloc = total_exp > slot_alloc ? total_exp : slot_alloc;
         eng->hot_cfg.layers = eng->active_layers;
         eng->hot_cfg.experts = cfg->n_experts;
-        eng->hot_cfg.slots = cfg->vram_slots_per_layer;
+        eng->hot_cfg.slots = max_lslots;
         eng->hot_cfg.stride = 1;
         eng->hot_cfg.budget = total_slots > 0 ? total_slots : 0;
         eng->hot_cfg.frozen = 0;
@@ -1727,8 +1952,9 @@ DsStatus ds_engine_open(
         eng->hot_moves = (coax_t_DcMove *)calloc((size_t)slot_alloc, sizeof(coax_t_DcMove));
         eng->hot_moves_w = (coax_t_DcMove *)calloc((size_t)slot_alloc, sizeof(coax_t_DcMove));
         eng->hot_init_profile = (int64_t *)calloc((size_t)total_exp, sizeof(int64_t));
+        eng->req_heat = (int32_t *)calloc((size_t)eng->active_layers * 384u, sizeof(int32_t));
         if (!eng->hot_heat || !eng->hot_slots || !eng->hot_work_h || !eng->hot_work_s ||
-            !eng->hot_moves || !eng->hot_moves_w || !eng->hot_init_profile) {
+            !eng->hot_moves || !eng->hot_moves_w || !eng->hot_init_profile || !eng->req_heat) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
@@ -1822,11 +2048,15 @@ void ds_engine_close(DsEngine *eng) {
     dsg_free(eng->zero_buf);
 
     dsg_unload(eng->module, eng->kernels);
+    dsg_event_destroy(eng->ev_pre_moe);
+    dsg_event_destroy(eng->ev_shared_done);
+    dsg_stream_destroy(eng->aux_stream);
     dsg_stream_destroy(eng->stream);
 
     free(eng->owned_rope_win); free(eng->owned_rope_comp); free(eng->owned_engram_map);
     dsg_host_free(eng->h_rids, eng->pin_rids);
     dsg_host_free(eng->h_rwts, eng->pin_rwts);
+    dsg_host_free(eng->h_rlogits, eng->pin_rlogits);
     dsg_host_free(eng->h_disp_tok, eng->pin_disp_tok);
     dsg_host_free(eng->h_disp_wt, eng->pin_disp_wt);
     dsg_host_free(eng->h_disp_slot, eng->pin_disp_slot);
@@ -1835,10 +2065,13 @@ void ds_engine_close(DsEngine *eng) {
     dsg_host_free(eng->h_miss_sc, eng->pin_miss_sc);
     dsg_host_free(eng->h_engram_pkt, eng->pin_engram_pkt);
     dsg_host_free(eng->h_step_pos, eng->pin_step_pos);
+    dsg_host_free(eng->h_cpu_norm, eng->pin_cpu_norm);
+    dsg_host_free(eng->h_cpu_part, eng->pin_cpu_part);
+    free(eng->h_cpu_act);
     free(eng->h_pp_engram_rows);
     dsg_host_free(eng->h_pp_scratch, eng->pin_pp_scratch);
     free(eng->hot_heat); free(eng->hot_slots); free(eng->hot_work_h); free(eng->hot_work_s);
-    free(eng->hot_moves); free(eng->hot_moves_w); free(eng->hot_init_profile);
+    free(eng->hot_moves); free(eng->hot_moves_w); free(eng->hot_init_profile); free(eng->req_heat);
     free(eng);
 }
 
@@ -1848,6 +2081,26 @@ int ds_engine_seq_len(const DsEngine *eng) {
 
 int ds_engine_role(const DsEngine *eng) {
     return eng ? eng->cfg.role : DS_ROLE_COLOCATED;
+}
+
+void ds_engine_export_layer_heat(const DsEngine *eng, int layer, uint16_t out_heat[384]) {
+    int e, a, b;
+    int order[384];
+    int64_t counts[384];
+    if (!out_heat) return;
+    for (e = 0; e < 384; e++) { out_heat[e] = 0; order[e] = e; counts[e] = 0; }
+    if (!eng || !eng->hot_heat || layer < eng->layer_start || layer >= eng->layer_end) return;
+    for (e = 0; e < eng->cfg.n_experts && e < 384; e++) {
+        counts[e] = eng->hot_heat[(layer - eng->layer_start) * eng->cfg.n_experts + e];
+    }
+    for (a = 0; a < eng->cfg.n_experts && a < 384; a++) {
+        int best = a;
+        for (b = a + 1; b < eng->cfg.n_experts && b < 384; b++) {
+            if (counts[order[b]] > counts[order[best]]) best = b;
+        }
+        int tmp = order[a]; order[a] = order[best]; order[best] = tmp;
+        out_heat[order[a]] = (uint16_t)(400 - a);
+    }
 }
 
 void ds_engine_memory_bytes(const DsEngine *eng, size_t *out_weight_bytes, size_t *out_total_alloc_bytes) {
@@ -1930,19 +2183,14 @@ static DsStatus ds_upload_engram_packet_for_layer(
         );
         rows_ptr = dst_r;
     }
-    if (cfg->engram_qtype == DS_QT_Q6_K) {
-        for (t = 0; t < n_sub; t++) {
-            for (b = 0; b < 24; b++) {
-                size_t ridx = (size_t)rows_ptr[t * 24 + b];
-                uintptr_t page_base = ((uintptr_t)(gl->host_engram_table + ridx * row_b)) & ~(uintptr_t)4095u;
-                (void)posix_madvise((void *)page_base, 8192u, POSIX_MADV_WILLNEED);
-            }
-        }
-    }
-    for (t = 0; t < n_sub; t++) {
-        for (b = 0; b < 24; b++) {
-            size_t ridx = (size_t)rows_ptr[t * 24 + b];
-            uint8_t *dst_p = eng->h_engram_pkt + slot_off + ((size_t)t * 24u + (size_t)b) * row_b;
+    {
+        int total_er = n_sub * 24;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) if(total_er >= 24) num_threads(24)
+#endif
+        for (int idx = 0; idx < total_er; idx++) {
+            size_t ridx = (size_t)rows_ptr[idx];
+            uint8_t *dst_p = eng->h_engram_pkt + slot_off + (size_t)idx * row_b;
             if (gl->host_engram_scales && cfg->engram_qtype == DS_QT_FP8_UE8M0) {
                 memcpy(dst_p, gl->host_engram_table + ridx * 256u, 256u);
                 memcpy(dst_p + 256u, gl->host_engram_scales + ridx * 8u, 8u);
@@ -1950,8 +2198,39 @@ static DsStatus ds_upload_engram_packet_for_layer(
                 memcpy(dst_p, gl->host_engram_table + ridx * row_b, row_b);
             }
         }
+        (void)t; (void)b;
     }
     return dsg_upload(eng->engram_pkt_buf, slot_off, eng->h_engram_pkt + slot_off, (size_t)n_sub * 24u * row_b, eng->stream);
+}
+
+static int ds_can_defer_shared_ffn(const DsEngine *eng, const DsGpuLayer *gl) {
+    return (eng->aux_stream && eng->ev_pre_moe && eng->ev_shared_done &&
+            gl->has_moe && !gl->all_experts_in_vram && dsg_cuda_fast_tiling() && !getenv("PSIONIC_NO_AUX_STREAM") &&
+            !ds_matrix_needs_act_fp8(gl->shared_w1.qtype) &&
+            !ds_matrix_needs_act_fp8(gl->shared_w2.qtype)) ? 1 : 0;
+}
+
+static DsStatus ds_launch_shared_ffn_body(DsEngine *eng, DsGpuLayer *gl, int n_sub, int allow_graph) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int dim = cfg->dim;
+    DsStatus st;
+    (void)allow_graph;
+    st = ds_launch_matvec_ex(eng, &gl->shared_w1, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_g_buf, 0, 0);
+    if (st != DS_OK) return st;
+    st = ds_launch_matvec_ex(eng, &gl->shared_w3, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_u_buf, 0,
+                             ds_matrix_needs_act_fp8(gl->shared_w1.qtype));
+    if (st != DS_OK) return st;
+    {
+        int64_t total_elems = (int64_t)n_sub * cfg->shared_inter;
+        DsGpuArg args[5] = { dsg_arg_int(total_elems), dsg_arg_f32(cfg->swiglu_clamp),
+            dsg_arg_view(eng->shared_g_buf, 0, total_elems), dsg_arg_view(eng->shared_u_buf, 0, total_elems),
+            dsg_arg_view(eng->shared_act_buf, 0, total_elems) };
+        st = dsg_launch(eng->stream, eng->kernels[DSK_CLAMPED_SWIGLU], (total_elems + 255) / 256,
+                        G_DSK_THREADS[DSK_CLAMPED_SWIGLU], args, 5);
+        if (st != DS_OK) return st;
+    }
+    return ds_launch_matvec(eng, &gl->shared_w2, dim, cfg->shared_inter, n_sub,
+                            eng->shared_act_buf, 0, gl->has_moe ? eng->shared_out_buf : eng->branch_buf, 0);
 }
 
 static DsStatus ds_run_ffn_prefix(
@@ -2069,50 +2348,234 @@ static DsStatus ds_run_ffn_prefix(
                                    eng->shared_act_buf, 0, eng->shared_out_buf, 0, want_w2q);
     }
 
-    st = ds_launch_matvec_ex(eng, &gl->shared_w1, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_g_buf, 0, 0);
-    if (st != DS_OK) return st;
-    st = ds_launch_matvec_ex(eng, &gl->shared_w3, cfg->shared_inter, dim, n_sub, eng->norm_buf, 0, eng->shared_u_buf, 0,
-                             ds_matrix_needs_act_fp8(gl->shared_w1.qtype));
-    if (st != DS_OK) return st;
-    {
-        int64_t total_elems = (int64_t)n_sub * cfg->shared_inter;
-        int64_t items = (total_elems + 255) / 256;
-        DsGpuArg args[5];
-        args[0] = dsg_arg_int(total_elems);
-        args[1] = dsg_arg_f32(cfg->swiglu_clamp);
-        args[2] = dsg_arg_view(eng->shared_g_buf, 0, total_elems);
-        args[3] = dsg_arg_view(eng->shared_u_buf, 0, total_elems);
-        args[4] = dsg_arg_view(eng->shared_act_buf, 0, total_elems);
-        st = dsg_launch(eng->stream, eng->kernels[DSK_CLAMPED_SWIGLU], items,
-                        G_DSK_THREADS[DSK_CLAMPED_SWIGLU], args, 5);
+    if (ds_can_defer_shared_ffn(eng, gl)) {
+        eng->shared_deferred = 1;
+    } else {
+        eng->shared_deferred = 0;
+        st = ds_launch_shared_ffn_body(eng, gl, n_sub, 0);
         if (st != DS_OK) return st;
     }
-    st = ds_launch_matvec(eng, &gl->shared_w2, dim, cfg->shared_inter, n_sub,
-                          eng->shared_act_buf, 0, gl->has_moe ? eng->shared_out_buf : eng->branch_buf, 0);
-    if (st != DS_OK) return st;
 
     if (gl->has_moe) {
         int n_exp = gl->moe_n_experts;
         int top_k = gl->moe_top_k;
-        int n_disp = n_sub * top_k;
+        int cand_k = (!gl->all_experts_in_vram && cfg->maya_tail_miss_thresh > 0.0f && n_exp >= 16) ? 16 : top_k;
+        int n_cand = n_sub * cand_k;
         st = ds_launch_matvec(eng, &gl->router_gate, n_exp, dim, n_sub, eng->norm_buf, 0, eng->rlogits_buf, 0);
         if (st != DS_OK) return st;
         {
             DsGpuArg args[9];
             args[0] = dsg_arg_int(n_sub);
             args[1] = dsg_arg_int(n_exp);
-            args[2] = dsg_arg_int(top_k);
+            args[2] = dsg_arg_int(cand_k);
             args[3] = dsg_arg_f32(cfg->route_scale);
             args[4] = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_sub * n_exp);
             args[5] = dsg_arg_view(gl->router_bias, 0, n_exp);
             args[6] = dsg_arg_view(eng->rused_buf, 0, (int64_t)n_sub * n_exp);
-            args[7] = dsg_arg_view(eng->rids_buf, 0, n_disp);
-            args[8] = dsg_arg_view(eng->rwts_buf, 0, n_disp);
+            args[7] = dsg_arg_view(eng->rids_buf, 0, n_cand);
+            args[8] = dsg_arg_view(gl->all_experts_in_vram ? eng->rwts_buf : eng->rids_buf,
+                                   gl->all_experts_in_vram ? 0u : ((size_t)n_cand * sizeof(int32_t)), n_cand);
             st = dsg_launch(eng->stream, eng->kernels[DSK_ROUTER_V41], n_sub,
                             G_DSK_THREADS[DSK_ROUTER_V41], args, 9);
             if (st != DS_OK) return st;
         }
     }
+    return DS_OK;
+}
+
+static DsStatus ds_maya_route_affinity_sub(
+    DsEngine *eng, DsGpuLayer *gl, int global_l, int local_l, int n_sub, int allow_graph,
+    int *miss_of_eid, int *miss_eids, int *miss_dst, int *out_n_miss, int *out_exec_disp,
+    int *out_n_cpu, int *out_cpu_eid, int *out_cpu_tok, float *out_cpu_wt,
+    int *used_decode_ids, int *n_used_decode
+) {
+    const DsModelConfig *cfg = &eng->cfg;
+    int n_exp = gl->moe_n_experts, top_k = gl->moe_top_k, cand_k = 16, n_cand = n_sub * cand_k;
+    int n_miss = 0, n_ring_added = 0, n_trans = 0, exec_disp = 0, n_cpu = 0, zero_di = cfg->max_chunk * top_k;
+    int cpu_cold_ok = (eng->use_cpu_cold && n_sub <= 8 && gl->host_experts_w &&
+                       gl->qtype_routed_gu == DS_QT_IQ3_S && gl->qtype_routed_dn == DS_QT_IQ3_S &&
+                       !gl->has_cold2 && gl->expert_scale_stride == 0) ? 1 : 0;
+    float eff_th = (global_l >= 32 && cfg->maya_tail_miss_thresh < 0.85f) ? 0.85f : cfg->maya_tail_miss_thresh;
+    float dom_th = 0.20f, sub_mul = 0.42f;
+    int slot_of_eid[384], ring_of_eid[384];
+    uint8_t ring_busy[DS_COLD_RING_SLOTS] = {0};
+    DsStatus st;
+    if (eng->shared_deferred) {
+        st = dsg_event_record(eng->ev_pre_moe, eng->stream);
+        if (st != DS_OK) return st;
+    }
+    st = dsg_download(eng->h_rids, eng->rids_buf, 0, 2u * (size_t)n_cand * sizeof(int32_t), eng->stream);
+    if (st != DS_OK) return st;
+    if (cpu_cold_ok) {
+        st = dsg_download(eng->h_cpu_norm, eng->norm_buf, 0, (size_t)n_sub * (size_t)cfg->dim * sizeof(float), eng->stream);
+        if (st != DS_OK) return st;
+    }
+    if (eng->shared_deferred) {
+        DsGpuStream orig_s = eng->stream;
+        st = dsg_stream_wait_event(eng->aux_stream, eng->ev_pre_moe);
+        if (st != DS_OK) return st;
+        eng->stream = eng->aux_stream;
+        st = ds_launch_shared_ffn_body(eng, gl, n_sub, allow_graph);
+        eng->stream = orig_s;
+        if (st != DS_OK) return st;
+        st = dsg_event_record(eng->ev_shared_done, eng->aux_stream);
+        if (st != DS_OK) return st;
+    }
+    st = dsg_sync(eng->stream);
+    if (st != DS_OK) return st;
+    for (int e = 0; e < 384; e++) { slot_of_eid[e] = -1; ring_of_eid[e] = -1; miss_of_eid[e] = -1; }
+    for (int s = 0; s < gl->vram_slots; s++) {
+        int pe = gl->vram_slot_eids[s];
+        if (pe >= 0 && pe < 384) slot_of_eid[pe] = s;
+    }
+    int use_cring = (!cpu_cold_ok && dsg_cuda_fast_tiling() && cfg->n_experts == 384 && cfg->dim == 5120 &&
+                     cfg->maya_tail_miss_thresh > 0.0f && !getenv("PSIONIC_NO_COLD_RING")) ? 1 : 0;
+    uint8_t eid_req_cnt[384] = {0};
+    for (int ci = 0; ci < n_cand; ci++) {
+        int ceid = (int)eng->h_rids[ci];
+        if (ceid >= 0 && ceid < 384 && (ci % cand_k) < top_k && eid_req_cnt[ceid] < 250) eid_req_cnt[ceid]++;
+    }
+    if (use_cring) {
+        gl->ring_step_clock++;
+        for (int r = 0; r < DS_COLD_RING_SLOTS; r++) {
+            int re = gl->cold_ring_eids[r];
+            if (re >= 0 && re < 384 && slot_of_eid[re] < 0) ring_of_eid[re] = local_l * DS_COLD_RING_SLOTS + r;
+        }
+        for (int ci = 0; ci < n_cand; ci++) {
+            int ceid = (int)eng->h_rids[ci];
+            if (ceid >= 0 && ceid < 384 && ring_of_eid[ceid] >= 0) {
+                int rs = ring_of_eid[ceid] - local_l * DS_COLD_RING_SLOTS;
+                if (rs >= 0 && rs < DS_COLD_RING_SLOTS) { ring_busy[rs] = 1; gl->cold_ring_tick[rs] = gl->ring_step_clock; }
+            }
+        }
+    }
+    for (int tok = 0; tok < n_sub; tok++) {
+        const int32_t *ce = eng->h_rids + tok * cand_k;
+        const float *cw = (const float *)(eng->h_rids + n_cand) + tok * cand_k;
+        float w_orig = 0.0f, w_cur = 0.0f, c_wt_raw[8] = {0.0f};
+        uint8_t u_pick[16] = {0};
+        int c_ids[8] = {0}, n_c = 0;
+        for (int k = 0; k < top_k; k++) {
+            int eid = (int)ce[k];
+            float w = cw[k];
+            w_orig += w;
+            if (n_sub == 1 && used_decode_ids && n_used_decode) used_decode_ids[(*n_used_decode)++] = local_l * n_exp + eid;
+            if (eid >= 0 && eid < 384 && (slot_of_eid[eid] >= 0 || ring_of_eid[eid] >= 0 || miss_of_eid[eid] != -1)) {
+                u_pick[k] = 1; c_ids[n_c] = eid; c_wt_raw[n_c++] = w; w_cur += w;
+            }
+        }
+        for (int k = 0; k < top_k; k++) {
+            if (!u_pick[k] && cw[k] >= dom_th * w_orig) {
+                u_pick[k] = 1; c_ids[n_c] = (int)ce[k]; c_wt_raw[n_c++] = cw[k]; w_cur += cw[k];
+            }
+        }
+        {
+            float min_sub_w = sub_mul * cw[top_k - 1];
+            for (int k = top_k; k < cand_k && n_c < top_k; k++) {
+                int eid = (int)ce[k];
+                if (eid >= 0 && eid < 384 && (slot_of_eid[eid] >= 0 || ring_of_eid[eid] >= 0 || miss_of_eid[eid] != -1) && cw[k] >= min_sub_w) {
+                    c_ids[n_c] = eid; c_wt_raw[n_c++] = cw[k]; w_cur += cw[k];
+                }
+            }
+        }
+        for (int k = 0; k < top_k && n_c < top_k && w_cur + 1e-9f < eff_th * w_orig; k++) {
+            int eid = (int)ce[k];
+            if (!u_pick[k] && eid >= 0 && eid < 384 && eid_req_cnt[eid] >= 2) {
+                u_pick[k] = 1; c_ids[n_c] = eid; c_wt_raw[n_c++] = cw[k]; w_cur += cw[k];
+            }
+        }
+        for (int k = 0; k < top_k && n_c < top_k && w_cur + 1e-9f < eff_th * w_orig; k++) {
+            if (!u_pick[k]) {
+                u_pick[k] = 1; c_ids[n_c] = (int)ce[k]; c_wt_raw[n_c++] = cw[k]; w_cur += cw[k];
+            }
+        }
+        {
+            float inv_w = (w_cur > 1e-20f) ? (cfg->route_scale / w_cur) : 0.0f;
+            for (int k = 0; k < top_k; k++) {
+                int map_i = tok * top_k + k;
+                if (k < n_c) {
+                    int eid = c_ids[k];
+                    float wt = (top_k > 1) ? (c_wt_raw[k] * inv_w) : cfg->route_scale;
+                    if (slot_of_eid[eid] >= 0) {
+                        int d = exec_disp++;
+                        eng->h_disp_tok[d] = tok; eng->h_tok_map[map_i] = d; eng->h_disp_wt[d] = wt;
+                        eng->h_disp_slot[d] = slot_of_eid[eid];
+                        eng->stats.hot_cache_hits++;
+                    } else if (ring_of_eid[eid] >= 0) {
+                        int d = exec_disp++, rs = ring_of_eid[eid] - local_l * DS_COLD_RING_SLOTS;
+                        if (rs >= 0 && rs < DS_COLD_RING_SLOTS) gl->cold_ring_tick[rs] = gl->ring_step_clock;
+                        eng->h_disp_tok[d] = tok; eng->h_tok_map[map_i] = d; eng->h_disp_wt[d] = wt;
+                        eng->h_disp_slot[d] = -1 - ring_of_eid[eid];
+                        eng->stats.hot_cache_hits++;
+                    } else {
+                        eng->stats.hot_cache_misses++;
+                        if (miss_of_eid[eid] == -2) {
+                            int c = n_cpu++;
+                            out_cpu_eid[c] = eid; out_cpu_tok[c] = tok; out_cpu_wt[c] = wt;
+                            eng->h_tok_map[map_i] = -1000 - c;
+                        } else if (miss_of_eid[eid] >= 0) {
+                            int d = exec_disp++;
+                            eng->h_disp_tok[d] = tok; eng->h_tok_map[map_i] = d; eng->h_disp_wt[d] = wt;
+                            eng->h_disp_slot[d] = -1 - miss_of_eid[eid];
+                        } else {
+                            int dst_i = -1;
+                            if (use_cring) {
+                                int chosen_r = -1;
+                                uint32_t min_tick = 0xFFFFFFFFu;
+                                int want_ring = ((eng->spec_pending_pos < 0 && tok == n_sub - 1) ||
+                                                 (eng->spec_pending_pos >= 0 && (tok == 0 || eid_req_cnt[eid] >= 2))) ? 1 : 0;
+                                if (want_ring && n_ring_added < (cpu_cold_ok ? 1 : 3)) {
+                                    for (int cr = 0; cr < DS_COLD_RING_SLOTS; cr++) {
+                                        if (!ring_busy[cr] && gl->cold_ring_tick[cr] < min_tick) { min_tick = gl->cold_ring_tick[cr]; chosen_r = cr; }
+                                    }
+                                }
+                                if (chosen_r >= 0) {
+                                    int old_e = gl->cold_ring_eids[chosen_r];
+                                    if (old_e >= 0 && old_e < 384) ring_of_eid[old_e] = -1;
+                                    gl->cold_ring_eids[chosen_r] = eid;
+                                    gl->cold_ring_tick[chosen_r] = gl->ring_step_clock;
+                                    ring_busy[chosen_r] = 1;
+                                    dst_i = local_l * DS_COLD_RING_SLOTS + chosen_r;
+                                    ring_of_eid[eid] = dst_i;
+                                    n_ring_added++;
+                                } else if (!cpu_cold_ok && n_trans < DS_MAX_TRANS_MISS) {
+                                    dst_i = eng->active_layers * DS_COLD_RING_SLOTS + (n_trans++);
+                                }
+                            } else if (!cpu_cold_ok) {
+                                dst_i = n_miss;
+                            }
+                            if (dst_i >= 0) {
+                                int d = exec_disp++;
+                                miss_of_eid[eid] = dst_i; miss_eids[n_miss] = eid; miss_dst[n_miss] = dst_i; n_miss++;
+                                eng->h_disp_tok[d] = tok; eng->h_tok_map[map_i] = d; eng->h_disp_wt[d] = wt;
+                                eng->h_disp_slot[d] = -1 - dst_i;
+                            } else if (cpu_cold_ok) {
+                                int c = n_cpu++;
+                                miss_of_eid[eid] = -2;
+                                out_cpu_eid[c] = eid; out_cpu_tok[c] = tok; out_cpu_wt[c] = wt;
+                                eng->h_tok_map[map_i] = -1000 - c;
+                            } else {
+                                eng->h_tok_map[map_i] = zero_di;
+                            }
+                        }
+                    }
+                } else {
+                    eng->h_tok_map[map_i] = zero_di;
+                }
+            }
+        }
+    }
+    if (n_cpu > 0) {
+        int tot_m = n_sub * top_k;
+        for (int mi = 0; mi < tot_m; mi++) {
+            if (eng->h_tok_map[mi] <= -1000) eng->h_tok_map[mi] = exec_disp + (-1000 - eng->h_tok_map[mi]);
+        }
+    } else if (exec_disp < 1) {
+        eng->h_disp_tok[0] = 0; eng->h_disp_wt[0] = 0.0f; eng->h_disp_slot[0] = 0; exec_disp = 1;
+    }
+    *out_n_miss = n_miss;
+    *out_exec_disp = exec_disp;
+    *out_n_cpu = n_cpu;
     return DS_OK;
 }
 
@@ -2140,7 +2603,10 @@ static DsStatus ds_run_ffn_tail(
         int n_exp = gl->moe_n_experts;
         int top_k = gl->moe_top_k;
         int n_disp = n_sub * top_k;
-        int n_miss = 0;
+        int exec_disp = n_disp;
+        int n_miss = 0, n_cpu_disp = 0;
+        int miss_eids[384], miss_dst[384], cpu_eid[64], cpu_tok[64];
+        float cpu_wt[64];
 
         if (gl->all_experts_in_vram) {
             if (eng->disp_ready) {
@@ -2167,12 +2633,25 @@ static DsStatus ds_run_ffn_tail(
             int miss_of_eid[384];
             int d, s;
 
-            st = dsg_download(eng->h_rids, eng->rids_buf, 0, (size_t)n_disp * sizeof(int32_t), eng->stream);
-            if (st != DS_OK) return st;
-            st = dsg_download(eng->h_rwts, eng->rwts_buf, 0, (size_t)n_disp * sizeof(float), eng->stream);
+            if (cfg->maya_tail_miss_thresh > 0.0f && cfg->vram_slots_per_layer >= top_k && n_exp >= 16) {
+                st = ds_maya_route_affinity_sub(eng, gl, global_l, local_l, n_sub, allow_layer_graph,
+                                                miss_of_eid, miss_eids, miss_dst, &n_miss, &exec_disp,
+                                                &n_cpu_disp, cpu_eid, cpu_tok, cpu_wt, used_decode_ids, n_used_decode);
+                if (st != DS_OK) return st;
+                goto maya_pack_disp;
+            }
+            for (d = 0; d < 384; d++) miss_dst[d] = d;
+            if (eng->shared_deferred) {
+                eng->shared_deferred = 0;
+                st = ds_launch_shared_ffn_body(eng, gl, n_sub, 0);
+                if (st != DS_OK) return st;
+            }
+
+            st = dsg_download(eng->h_rids, eng->rids_buf, 0, 2u * (size_t)n_disp * sizeof(int32_t), eng->stream);
             if (st != DS_OK) return st;
             st = dsg_sync(eng->stream);
             if (st != DS_OK) return st;
+            memcpy(eng->h_rwts, eng->h_rids + n_disp, (size_t)n_disp * sizeof(float));
 
             for (d = 0; d < 384; d++) miss_of_eid[d] = -1;
 
@@ -2198,95 +2677,210 @@ static DsStatus ds_run_ffn_tail(
                     ds_set_err("dc_dispatch failed on layer %d status %u", global_l, (unsigned)dr.status);
                     return DS_ERR_ADMIT;
                 }
-                for (d = 0; d < top_k; d++) {
-                    int eid = (int)eng->h_rids[d];
-                    eng->h_disp_tok[d] = 0;
-                    eng->h_disp_wt[d] = eng->h_rwts[d];
-                    eng->h_tok_map[d] = d;
-                    if (lanes[d].slot >= 0) {
-                        int local_slot = (int)(lanes[d].slot - (int64_t)local_l * cfg->vram_slots_per_layer);
-                        eng->h_disp_slot[d] = local_slot;
-                        eng->stats.hot_cache_hits++;
+                {
+                    int keep[8] = {0};
+                    float w_orig = 0.0f, w_kept = 0.0f;
+                    for (d = 0; d < top_k; d++) {
+                        w_orig += eng->h_rwts[d];
+                        if (lanes[d].slot >= 0) { keep[d] = 1; w_kept += eng->h_rwts[d]; }
+                    }
+                    if (cfg->maya_tail_miss_thresh <= 0.0f || cfg->vram_slots_per_layer <= 0) {
+                        for (d = 0; d < top_k; d++) keep[d] = 1;
+                        w_kept = w_orig;
                     } else {
-                        int mi = miss_of_eid[eid];
-                        if (mi < 0) {
-                            mi = n_miss++;
-                            miss_of_eid[eid] = mi;
-                            memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
-                                   gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                                   gl->expert_stride_bytes);
-                            if (gl->expert_scale_stride > 0) {
-                                memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
-                                       gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                       gl->expert_scale_stride);
+                        float eff_th = (global_l >= 36 && cfg->maya_tail_miss_thresh < 0.80f) ? 0.80f : cfg->maya_tail_miss_thresh;
+                        float target_w = eff_th * w_orig;
+                        for (d = 0; d < top_k; d++) {
+                            if (!keep[d] && eng->h_rwts[d] >= 0.28f * w_orig) { keep[d] = 1; w_kept += eng->h_rwts[d]; }
+                        }
+                        while (w_kept + 1e-9f < target_w) {
+                            int bk = -1;
+                            for (d = 0; d < top_k; d++) {
+                                if (!keep[d] && (bk < 0 || eng->h_rwts[d] > eng->h_rwts[bk])) bk = d;
+                            }
+                            if (bk < 0) break;
+                            keep[bk] = 1;
+                            w_kept += eng->h_rwts[bk];
+                        }
+                    }
+                    for (d = 0; d < top_k; d++) {
+                        int eid = (int)eng->h_rids[d];
+                        eng->h_disp_tok[d] = 0;
+                        eng->h_tok_map[d] = d;
+                        if (lanes[d].slot >= 0) {
+                            int local_slot = (int)(lanes[d].slot - (int64_t)local_l * cfg->vram_slots_per_layer);
+                            eng->h_disp_slot[d] = local_slot;
+                            eng->h_disp_wt[d] = eng->h_rwts[d];
+                            eng->stats.hot_cache_hits++;
+                        } else {
+                            eng->stats.hot_cache_misses++;
+                            if (!keep[d] && miss_of_eid[eid] >= 0) { keep[d] = 1; w_kept += eng->h_rwts[d]; }
+                            if (!keep[d]) {
+                                eng->h_disp_slot[d] = 0;
+                                eng->h_disp_wt[d] = 0.0f;
+                            } else {
+                                int mi = miss_of_eid[eid];
+                                if (mi < 0) {
+                                    mi = n_miss++;
+                                    miss_of_eid[eid] = mi;
+                                    miss_eids[mi] = eid;
+                                }
+                                eng->h_disp_slot[d] = -1 - mi;
+                                eng->h_disp_wt[d] = eng->h_rwts[d];
                             }
                         }
-                        eng->h_disp_slot[d] = -1 - mi;
-                        eng->stats.hot_cache_misses++;
+                    }
+                    if (w_kept > 1e-12f && w_kept < w_orig) {
+                        float wsc = w_orig / w_kept;
+                        for (d = 0; d < top_k; d++) eng->h_disp_wt[d] *= wsc;
                     }
                 }
             } else {
-                for (d = 0; d < n_disp; d++) {
-                    int tok = d / top_k;
-                    int eid = (int)eng->h_rids[d];
-                    int hit_slot = -1;
-                    for (s = 0; s < cfg->vram_slots_per_layer; s++) {
-                        if (eng->hot_slots[local_l * cfg->vram_slots_per_layer + s] == (int64_t)eid) {
-                            hit_slot = s;
-                            break;
+                for (int tok = 0; tok < n_sub; tok++) {
+                    int base = tok * top_k;
+                    int hit_slots[8], keep[8] = {0};
+                    float w_orig = 0.0f, w_kept = 0.0f;
+                    int k;
+                    for (k = 0; k < top_k; k++) {
+                        int eid = (int)eng->h_rids[base + k];
+                        int hs = -1;
+                        for (s = 0; s < cfg->vram_slots_per_layer; s++) {
+                            if (gl->vram_slot_eids[s] == eid) { hs = s; break; }
+                        }
+                        hit_slots[k] = hs;
+                        w_orig += eng->h_rwts[base + k];
+                        if (hs >= 0) { keep[k] = 1; w_kept += eng->h_rwts[base + k]; }
+                        if (!eng->hot_cfg.frozen && eng->hot_heat) {
+                            int64_t hv = eng->hot_heat[local_l * n_exp + eid];
+                            if (hv < 1000000000000LL) eng->hot_heat[local_l * n_exp + eid] = hv + 1024LL;
                         }
                     }
-                    if (!eng->hot_cfg.frozen && eng->hot_heat) {
-                        int64_t hv = eng->hot_heat[local_l * n_exp + eid];
-                        if (hv < 1000000000000LL) eng->hot_heat[local_l * n_exp + eid] = hv + 1024LL;
-                    }
-                    eng->h_disp_tok[d] = tok;
-                    eng->h_disp_wt[d] = eng->h_rwts[d];
-                    eng->h_tok_map[d] = d;
-                    if (hit_slot >= 0) {
-                        eng->h_disp_slot[d] = hit_slot;
-                        eng->stats.hot_cache_hits++;
+                    if (cfg->maya_tail_miss_thresh <= 0.0f || cfg->vram_slots_per_layer <= 0) {
+                        for (k = 0; k < top_k; k++) keep[k] = 1;
+                        w_kept = w_orig;
                     } else {
-                        int mi = miss_of_eid[eid];
-                        if (mi < 0) {
-                            mi = n_miss++;
-                            miss_of_eid[eid] = mi;
-                            memcpy(eng->h_miss_w + (size_t)mi * gl->expert_stride_bytes,
-                                   gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
-                                   gl->expert_stride_bytes);
-                            if (gl->expert_scale_stride > 0) {
-                                memcpy(eng->h_miss_sc + (size_t)mi * gl->expert_scale_stride,
-                                       gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
-                                       gl->expert_scale_stride);
+                        float eff_th = (global_l >= 36 && cfg->maya_tail_miss_thresh < 0.80f) ? 0.80f : cfg->maya_tail_miss_thresh;
+                        float target_w = eff_th * w_orig;
+                        for (k = 0; k < top_k; k++) {
+                            if (!keep[k] && eng->h_rwts[base + k] >= 0.28f * w_orig) { keep[k] = 1; w_kept += eng->h_rwts[base + k]; }
+                        }
+                        while (w_kept + 1e-9f < target_w) {
+                            int bk = -1;
+                            for (k = 0; k < top_k; k++) {
+                                if (!keep[k] && (bk < 0 || eng->h_rwts[base + k] > eng->h_rwts[base + bk])) bk = k;
+                            }
+                            if (bk < 0) break;
+                            keep[bk] = 1;
+                            w_kept += eng->h_rwts[base + bk];
+                        }
+                    }
+                    for (k = 0; k < top_k; k++) {
+                        d = base + k;
+                        int eid = (int)eng->h_rids[d];
+                        eng->h_disp_tok[d] = tok;
+                        eng->h_tok_map[d] = d;
+                        if (hit_slots[k] >= 0) {
+                            eng->h_disp_slot[d] = hit_slots[k];
+                            eng->h_disp_wt[d] = eng->h_rwts[d];
+                            eng->stats.hot_cache_hits++;
+                        } else {
+                            eng->stats.hot_cache_misses++;
+                            if (!keep[k] && miss_of_eid[eid] >= 0) { keep[k] = 1; w_kept += eng->h_rwts[d]; }
+                            if (!keep[k]) {
+                                eng->h_disp_slot[d] = 0;
+                                eng->h_disp_wt[d] = 0.0f;
+                            } else {
+                                int mi = miss_of_eid[eid];
+                                if (mi < 0) {
+                                    mi = n_miss++;
+                                    miss_of_eid[eid] = mi;
+                                    miss_eids[mi] = eid;
+                                }
+                                eng->h_disp_slot[d] = -1 - mi;
+                                eng->h_disp_wt[d] = eng->h_rwts[d];
                             }
                         }
-                        eng->h_disp_slot[d] = -1 - mi;
-                        eng->stats.hot_cache_misses++;
+                    }
+                    if (w_kept > 1e-12f && w_kept < w_orig) {
+                        float wsc = w_orig / w_kept;
+                        for (k = 0; k < top_k; k++) eng->h_disp_wt[base + k] *= wsc;
                     }
                 }
             }
 
-            if (dsg_upload(eng->disp_tok_buf, 0, eng->h_disp_tok, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
-                dsg_upload(eng->disp_wt_buf, 0, eng->h_disp_wt, (size_t)n_disp * sizeof(float), eng->stream) != DS_OK ||
-                dsg_upload(eng->disp_slot_buf, 0, eng->h_disp_slot, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK ||
-                dsg_upload(eng->tok_map_buf, 0, eng->h_tok_map, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK) {
-                return DS_ERR_DEVICE;
+        maya_pack_disp:
+            {
+                size_t db = (size_t)n_disp * sizeof(int32_t);
+                memcpy(eng->h_disp_tok + n_disp, eng->h_disp_wt, db);
+                memcpy(eng->h_disp_tok + 2 * n_disp, eng->h_disp_slot, db);
+                memcpy(eng->h_disp_tok + 3 * n_disp, eng->h_tok_map, db);
+                if (dsg_upload(eng->disp_tok_buf, 0, eng->h_disp_tok, 4u * db, eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
             }
             if (n_miss > 0) {
-                st = dsg_upload(eng->miss_w_buf, 0, eng->h_miss_w, (size_t)n_miss * gl->expert_stride_bytes, eng->stream);
-                if (st != DS_OK) return st;
-                if (gl->expert_scale_stride > 0) {
-                    st = dsg_upload(eng->miss_sc_buf, 0, eng->h_miss_sc, (size_t)n_miss * gl->expert_scale_stride, eng->stream);
-                    if (st != DS_OK) return st;
+                size_t esz = gl->expert_stride_bytes;
+                int use_pin = (!getenv("PSIONIC_NO_PIN_STAGE") && eng->pin_miss_w && !gl->has_cold2 &&
+                               gl->expert_scale_stride == 0 && (size_t)n_miss * esz <= eng->h_miss_w_cap) ? 1 : 0;
+                if (use_pin) {
+                    int unp_mi[64], unp_slot_of_mi[64], n_unp = 0;
+                    for (int mi = 0; mi < n_miss; mi++) {
+                        int eid = miss_eids[mi];
+                        if (gl->pin_cold_w && eid >= 0 && eid < 384 && gl->pin_cold_idx[eid] >= 0) {
+                            unp_slot_of_mi[mi] = -1;
+                        } else {
+                            unp_slot_of_mi[mi] = n_unp;
+                            unp_mi[n_unp++] = mi;
+                        }
+                    }
+                    if (n_unp > 0) {
+                        size_t cb_unit = 262144u, cpe = (esz + cb_unit - 1u) / cb_unit;
+                        int tot_c = (int)((size_t)n_unp * cpe);
+#if defined(_OPENMP)
+                        #pragma omp parallel for schedule(static) num_threads(20)
+#endif
+                        for (int ci = 0; ci < tot_c; ci++) {
+                            int ui = ci / (int)cpe, mi = unp_mi[ui];
+                            size_t off = (size_t)(ci % (int)cpe) * cb_unit;
+                            size_t nb = (off + cb_unit <= esz) ? cb_unit : (esz - off);
+                            memcpy(eng->h_miss_w + (size_t)ui * esz + off, gl->host_experts_w + (size_t)miss_eids[mi] * esz + off, nb);
+                        }
+                    }
+                    for (int mi = 0; mi < n_miss; mi++) {
+                        int eid = miss_eids[mi];
+                        const void *src_p = (unp_slot_of_mi[mi] < 0)
+                            ? (const void *)(gl->pin_cold_w + (size_t)gl->pin_cold_idx[eid] * esz)
+                            : (const void *)(eng->h_miss_w + (size_t)unp_slot_of_mi[mi] * esz);
+                        st = dsg_upload(eng->miss_w_buf, (size_t)miss_dst[mi] * esz, src_p, esz, eng->stream);
+                        if (st != DS_OK) return st;
+                    }
+                } else {
+                    for (int mi = 0; mi < n_miss; mi++) {
+                        int eid = miss_eids[mi];
+                        st = dsg_upload(eng->miss_w_buf, (size_t)miss_dst[mi] * esz,
+                                        gl->host_experts_w + (size_t)eid * esz, esz, eng->stream);
+                        if (st != DS_OK) return st;
+                        if (gl->expert_scale_stride > 0) {
+                            st = dsg_upload(eng->miss_sc_buf, (size_t)miss_dst[mi] * gl->expert_scale_stride,
+                                            gl->host_experts_sc + (size_t)eid * gl->expert_scale_stride,
+                                            gl->expert_scale_stride, eng->stream);
+                            if (st != DS_OK) return st;
+                        }
+                    }
                 }
             }
         }
 
         {
-            int use_hit_graph = (allow_layer_graph && !gl->all_experts_in_vram && n_miss == 0 &&
+            int use_hit_graph = (allow_layer_graph && !gl->all_experts_in_vram && gl->expert_scale_stride == 0 &&
                                  active_off == 0 && n_sub >= 1 && n_sub <= DS_MAX_SPEC_TOK) ? 1 : 0;
             int cap_hit = 0;
             if (use_hit_graph) {
+                if (eng->shared_deferred) {
+                    eng->shared_deferred = 0;
+                    st = dsg_stream_wait_event(eng->stream, eng->ev_shared_done);
+                    if (st != DS_OK) return st;
+                }
                 if (gl->post_moe_hit_graphs[n_sub]) {
                     return dsg_graph_replay(gl->post_moe_hit_graphs[n_sub], eng->stream);
                 }
@@ -2294,17 +2888,18 @@ static DsStatus ds_run_ffn_tail(
                 if (st != DS_OK) return st;
                 cap_hit = 1;
             }
-            int eff_slots = gl->all_experts_in_vram ? n_exp : cfg->vram_slots_per_layer;
+            int eff_slots = gl->all_experts_in_vram ? n_exp : gl->vram_slots;
             int gu_div = 4;
             if (dsg_cuda_fast_tiling()) {
                 if (gl->qtype_routed_gu == DS_QT_FP4_UE8M0) gu_div = ((dim & 511) == 0 && (cfg->inter & 15) == 0) ? 16 : 8;
                 else if ((gl->qtype_routed_gu == DS_QT_IQ3_S || gl->qtype_routed_gu == DS_QT_IQ2_S) && (dim & 255) == 0) gu_div = 8;
             }
             int64_t inter_groups = (cfg->inter + gu_div - 1) / gu_div;
-            int64_t items_gu = (int64_t)n_disp * inter_groups;
+            int64_t items_gu = (int64_t)exec_disp * inter_groups;
+            int64_t part_cnt = (int64_t)(cfg->max_chunk * top_k + 1) * dim;
             int64_t vram_w_u16 = gl->has_vram_w ? (int64_t)((size_t)eff_slots * gl->expert_stride_bytes / 2u) : 1;
             int64_t vram_sc_u8 = gl->has_vram_sc ? (int64_t)((size_t)eff_slots * gl->expert_scale_stride) : 1;
-            int64_t miss_w_u16 = n_miss > 0 ? (int64_t)((size_t)n_miss * gl->expert_stride_bytes / 2u) : 1;
+            int64_t miss_w_u16 = (eng->max_miss_w_bytes >= 2u) ? (int64_t)(eng->max_miss_w_bytes / 2u) : 1;
             int64_t miss_sc_u8 = (n_miss > 0 && gl->expert_scale_stride > 0) ? (int64_t)((size_t)n_miss * gl->expert_scale_stride) : 1;
             DsGpuBuf gu_xin = eng->norm_buf;
             if (ds_matrix_needs_act_fp8(gl->qtype_routed_gu)) {
@@ -2317,16 +2912,17 @@ static DsStatus ds_run_ffn_tail(
                     gu_xin = eng->act_q_buf;
                 }
             }
-            {
+            if (exec_disp > 0) {
+                size_t pk_b = gl->all_experts_in_vram ? 0u : ((size_t)n_disp * sizeof(int32_t));
                 DsGpuArg args[19];
-                args[0]  = dsg_arg_int(n_disp);
+                args[0]  = dsg_arg_int(exec_disp);
                 args[1]  = dsg_arg_int(dim);
                 args[2]  = dsg_arg_int(cfg->inter);
-                args[3]  = dsg_arg_int(gl->qtype_routed_gu);
+                args[3]  = dsg_arg_int(gl->qtype_routed_gu | (gl->has_cold2 ? 256 : 0));
                 args[4]  = dsg_arg_f32(cfg->swiglu_clamp);
-                args[5]  = dsg_arg_view(eng->disp_tok_buf, 0, n_disp);
-                args[6]  = dsg_arg_view(eng->disp_wt_buf, 0, n_disp);
-                args[7]  = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
+                args[5]  = dsg_arg_view(eng->disp_tok_buf, 0, exec_disp);
+                args[6]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_wt_buf : eng->disp_tok_buf, pk_b, exec_disp);
+                args[7]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_slot_buf : eng->disp_tok_buf, 2u * pk_b, exec_disp);
                 args[8]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
                 args[9]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
                 args[10] = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
@@ -2337,12 +2933,12 @@ static DsStatus ds_run_ffn_tail(
                 args[15] = dsg_arg_int((int64_t)gl->w3_byte_off);
                 args[16] = dsg_arg_int((int64_t)gl->w3_scale_off);
                 args[17] = dsg_arg_view(gu_xin, 0, (int64_t)n_sub * dim);
-                args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
+                args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)exec_disp * cfg->inter);
                 st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_GU_SWIGLU], items_gu,
                                 G_DSK_THREADS[DSK_MOE_GU_SWIGLU], args, 19);
                 if (st != DS_OK) return st;
             }
-            {
+            if (exec_disp > 0) {
                 DsGpuBuf dn_xin = eng->moe_act_buf;
                 int dn_div = 4;
                 if (dsg_cuda_fast_tiling()) {
@@ -2350,19 +2946,20 @@ static DsStatus ds_run_ffn_tail(
                     else if ((gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S) && (cfg->inter & 255) == 0) dn_div = 16;
                 }
                 int64_t dim_groups = (dim + dn_div - 1) / dn_div;
-                int64_t items_dn = (int64_t)n_disp * dim_groups;
+                int64_t items_dn = (int64_t)exec_disp * dim_groups;
                 DsGpuArg dargs[16];
                 if (ds_matrix_needs_act_fp8(gl->qtype_routed_dn)) {
-                    int64_t qblks = (int64_t)n_disp * (int64_t)(cfg->inter / 32);
-                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->moe_act_buf, 0, (int64_t)n_disp * cfg->inter);
+                    int64_t qblks = (int64_t)exec_disp * (int64_t)(cfg->inter / 32);
+                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->moe_act_buf, 0, (int64_t)exec_disp * cfg->inter);
                     if (st != DS_OK) return st;
                     dn_xin = eng->act_q_buf;
                 }
-                dargs[0]  = dsg_arg_int(n_disp);
+                dargs[0]  = dsg_arg_int(exec_disp);
                 dargs[1]  = dsg_arg_int(dim);
                 dargs[2]  = dsg_arg_int(cfg->inter);
-                dargs[3]  = dsg_arg_int(gl->qtype_routed_dn);
-                dargs[4]  = dsg_arg_view(eng->disp_slot_buf, 0, n_disp);
+                dargs[3]  = dsg_arg_int(gl->qtype_routed_dn | (gl->has_cold2 ? 256 : 0));
+                dargs[4]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_slot_buf : eng->disp_tok_buf,
+                                         gl->all_experts_in_vram ? 0u : (2u * (size_t)n_disp * sizeof(int32_t)), exec_disp);
                 dargs[5]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
                 dargs[6]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
                 dargs[7]  = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
@@ -2372,31 +2969,52 @@ static DsStatus ds_run_ffn_tail(
                 dargs[11] = dsg_arg_int((int64_t)gl->expert_scale_stride);
                 dargs[12] = dsg_arg_int((int64_t)gl->w2_byte_off);
                 dargs[13] = dsg_arg_int((int64_t)gl->w2_scale_off);
-                dargs[14] = dsg_arg_view(dn_xin, 0, (int64_t)n_disp * cfg->inter);
-                dargs[15] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)n_disp * dim);
+                dargs[14] = dsg_arg_view(dn_xin, 0, (int64_t)exec_disp * cfg->inter);
+                dargs[15] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)exec_disp * dim);
                 st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_DOWN_PROJ], items_dn,
                                 G_DSK_THREADS[DSK_MOE_DOWN_PROJ], dargs, 16);
                 if (st != DS_OK) return st;
             }
-            if (!cap_hit && eng->fused_k[6]) {
+            if (n_cpu_disp > 0) {
+                ds_cpu_moe_run_iq3s(
+                    gl->host_experts_w, gl->expert_stride_bytes, gl->w2_byte_off,
+                    eng->iq3s_grid, dim, cfg->inter, cfg->swiglu_clamp, n_sub,
+                    eng->h_cpu_norm, n_cpu_disp, cpu_eid, cpu_tok, cpu_wt,
+                    eng->h_cpu_act, eng->h_cpu_part
+                );
+                st = dsg_upload(eng->moe_part_buf, (size_t)exec_disp * (size_t)dim * sizeof(float),
+                                eng->h_cpu_part, (size_t)n_cpu_disp * (size_t)dim * sizeof(float), eng->stream);
+                if (st != DS_OK) return st;
+            }
+            if (eng->shared_deferred) {
+                eng->shared_deferred = 0;
+                st = dsg_stream_wait_event(eng->stream, eng->ev_shared_done);
+                if (st != DS_OK) return st;
+            }
+            if (eng->fused_k[6]) {
                 DsGpuArg mfa[10];
                 mfa[0] = dsg_arg_int(n_sub); mfa[1] = dsg_arg_int(dim); mfa[2] = dsg_arg_int(top_k);
-                mfa[3] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
-                mfa[4] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)n_disp * dim);
+                mfa[3] = dsg_arg_view(gl->all_experts_in_vram ? eng->tok_map_buf : eng->disp_tok_buf,
+                                      gl->all_experts_in_vram ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
+                mfa[4] = dsg_arg_view(eng->moe_part_buf, 0, part_cnt);
                 mfa[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
                 mfa[6] = dsg_arg_view(x_in, x_off, x_cnt);
                 mfa[7] = dsg_arg_view(eng->mix_buf, 0, (int64_t)n_sub * 24);
                 mfa[8] = dsg_arg_view(c_out, c_off, c_cnt);
                 mfa[9] = dsg_arg_view(x_out, x_off, x_cnt);
-                return dsg_launch(eng->stream, eng->fused_k[6], (int64_t)n_sub * ((dim + 255) / 256), 256, mfa, 10);
+                st = dsg_launch(eng->stream, eng->fused_k[6], (int64_t)n_sub * ((dim + 255) / 256), 256, mfa, 10);
+                if (st != DS_OK || !cap_hit) return st;
+                st = dsg_capture_end(eng->stream, &gl->post_moe_hit_graphs[n_sub]);
+                return (st == DS_OK) ? dsg_graph_replay(gl->post_moe_hit_graphs[n_sub], eng->stream) : st;
             }
             {
                 DsGpuArg cargs[7];
                 cargs[0] = dsg_arg_int(n_sub);
                 cargs[1] = dsg_arg_int(dim);
                 cargs[2] = dsg_arg_int(top_k);
-                cargs[3] = dsg_arg_view(eng->tok_map_buf, 0, n_disp);
-                cargs[4] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)n_disp * dim);
+                cargs[3] = dsg_arg_view(gl->all_experts_in_vram ? eng->tok_map_buf : eng->disp_tok_buf,
+                                        gl->all_experts_in_vram ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
+                cargs[4] = dsg_arg_view(eng->moe_part_buf, 0, part_cnt);
                 cargs[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
                 cargs[6] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
                 st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_COMBINE], n_sub,
@@ -2435,6 +3053,7 @@ static DsStatus ds_run_ffn_tail(
     }
     return DS_OK;
 }
+
 
 static DsStatus ds_run_ffn_sublayer(
     DsEngine *eng,
@@ -2488,6 +3107,7 @@ static DsStatus ds_run_layer_span_ex(
         if (gl->pre_moe_graphs[n_sub]) {
             st = dsg_graph_replay(gl->pre_moe_graphs[n_sub], eng->stream);
             if (st != DS_OK) return st;
+            eng->shared_deferred = ds_can_defer_shared_ffn(eng, gl);
             st = ds_run_ffn_tail(eng, gl, l, active_off, n_sub, 1, x_tmp, x_cur, c_cur, used_decode_ids, n_used_decode);
             if (st != DS_OK) return st;
             eng->stats.executed_layer_tokens += (uint64_t)n_sub;
@@ -3027,7 +3647,7 @@ static DsStatus ds_run_layers_fast(
     int *n_used_decode
 ) {
     const DsModelConfig *cfg = &eng->cfg;
-    int can_graph = (dsg_supports_graph_capture() && n_tokens >= 1 && n_tokens <= DS_MAX_SPEC_TOK) ? 1 : 0;
+    int can_graph = (dsg_supports_graph_capture() && eng->all_layers_vram && n_tokens >= 1 && n_tokens <= DS_MAX_SPEC_TOK) ? 1 : 0;
     int l;
     DsStatus st;
 
@@ -3076,17 +3696,33 @@ static DsStatus ds_run_layers_fast(
         return DS_OK;
     }
 
+#if defined(__linux__)
+    if (n_tokens <= 64) {
+        size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
+        int32_t adv_rows[64 * 24];
+        for (l = eng->layer_start; l < eng->layer_end; l++) {
+            DsGpuLayer *egl = &eng->layers[l];
+            if (!egl->has_engram || !egl->host_engram_table || egl->override_engram_rows24) continue;
+            ds_compute_engram_rows24_span(eng, token_ids, start_pos, NULL, 0, n_tokens, egl->engram_slot_pair, egl->engram_rows, adv_rows);
+            for (int ri = 0; ri < n_tokens * 24; ri++) {
+                uintptr_t ra = (uintptr_t)(egl->host_engram_table + (size_t)adv_rows[ri] * row_b) & ~(uintptr_t)4095u;
+                (void)madvise((void *)ra, 8192u, MADV_WILLNEED);
+            }
+        }
+    }
+#endif
     for (l = eng->layer_start; l < eng->layer_end; l++) {
-        st = ds_run_layer_span(
+        st = ds_run_layer_span_ex(
             eng, l, token_ids, start_pos, NULL, 0, n_tokens,
             eng->x_hc_a, eng->carry_a, eng->x_hc_b, eng->carry_b,
-            used_decode_ids, n_used_decode
+            used_decode_ids, n_used_decode, 0, 0, 0
         );
         eng->layers[l].override_engram_rows24 = NULL;
         if (st != DS_OK) return st;
     }
     return DS_OK;
 }
+
 
 static DsStatus ds_readout_slot(
     DsEngine *eng, int tok_slot, DsGpuBuf x_cur, DsGpuBuf c_cur, float *out_logits
@@ -3201,6 +3837,7 @@ static DsStatus ds_dspark_seed_taps_span(DsEngine *eng, int pos_start, int n_act
     return DS_OK;
 }
 
+
 static void ds_promote_hot_slots_now(DsEngine *eng) {
     const DsModelConfig *cfg = &eng->cfg;
     if (cfg->vram_slots_per_layer <= 0 || cfg->vram_slots_per_layer >= cfg->n_experts ||
@@ -3208,8 +3845,9 @@ static void ds_promote_hot_slots_now(DsEngine *eng) {
         return;
     }
     {
+        int64_t slot_stride = eng->hot_cfg.slots > 0 ? eng->hot_cfg.slots : cfg->vram_slots_per_layer;
         int64_t total_exp = (int64_t)eng->active_layers * cfg->n_experts;
-        int64_t total_slots = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
+        int64_t total_slots = (int64_t)eng->active_layers * slot_stride;
         coax_t_DcState st_coax;
         coax_v_s64 v_prop = { eng->hot_work_s, total_slots };
         coax_v_t_DcMove v_mv = { eng->hot_moves, total_slots };
@@ -3227,13 +3865,13 @@ static void ds_promote_hot_slots_now(DsEngine *eng) {
             for (m = 0; m < pl.ticket.count; m++) {
                 int64_t slot_g = eng->hot_moves[m].slot;
                 int64_t key = eng->hot_moves[m].key;
-                int local_l = (int)(slot_g / cfg->vram_slots_per_layer);
+                int local_l = (int)(slot_g / slot_stride);
                 int ml = eng->layer_start + local_l;
-                int ms = (int)(slot_g % cfg->vram_slots_per_layer);
+                int ms = (int)(slot_g % slot_stride);
                 if (key < 0) continue;
                 int eid = (int)(key % cfg->n_experts);
                 DsGpuLayer *gl = &eng->layers[ml];
-                if (eid >= 0 && eid < cfg->n_experts && gl->has_moe && gl->has_vram_w && gl->vram_slot_eids[ms] != eid) {
+                if (ms < gl->vram_slots && eid >= 0 && eid < cfg->n_experts && gl->has_moe && gl->has_vram_w && gl->vram_slot_eids[ms] != eid) {
                     (void)dsg_upload(gl->vram_experts_w, (size_t)ms * gl->expert_stride_bytes,
                                      gl->host_experts_w + (size_t)eid * gl->expert_stride_bytes,
                                      gl->expert_stride_bytes, eng->stream);
@@ -4108,6 +4746,7 @@ static DsStatus ds_save_speculative_backup(DsEngine *eng, int start_pos, int n_t
     return DS_OK;
 }
 
+
 static DsStatus ds_readout_batch(
     DsEngine *eng,
     int n_tok,
@@ -4861,10 +5500,8 @@ DsStatus ds_engine_speculative_step(
 
     st = ds_run_layers_fast(eng, verify_toks, start_pos, v_len, NULL, NULL);
     if (st != DS_OK) return st;
-
     st = ds_readout_batch(eng, v_len, eng->x_hc_a, eng->carry_a, greedy_ids, -1, NULL);
     if (st != DS_OK) return st;
-
     m = 0;
     while (m < draft_k && greedy_ids[m] == draft_ids[m]) {
         out_emitted[m] = greedy_ids[m];
@@ -4872,12 +5509,10 @@ DsStatus ds_engine_speculative_step(
     }
     out_emitted[m] = greedy_ids[m];
     *out_n_emitted = m + 1;
-
     if (out_bonus_logits) {
         st = ds_readout_slot(eng, m, eng->x_hc_a, eng->carry_a, out_bonus_logits);
         if (st != DS_OK) return st;
     }
-
     return ds_engine_pp_commit_speculative(eng, verify_toks, 1 + m, v_len);
 }
 

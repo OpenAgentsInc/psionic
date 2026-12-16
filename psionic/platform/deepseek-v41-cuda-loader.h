@@ -1127,18 +1127,20 @@ static int ds_checkpoint_open_maya_1214(
     ds_default_v41_1214_topology(&ck->cfg);
     ck->cfg.role = DS_ROLE_COLOCATED;
     ck->cfg.max_seq = max_seq > 0 ? max_seq : 8192;
-    ck->cfg.max_chunk = max_chunk > 0 ? max_chunk : 64;
+    ck->cfg.max_chunk = (max_chunk > 0 && max_chunk <= 8) ? max_chunk : 8;
     ck->cfg.engram_qtype = DS_QT_Q6_K;
     {
         uint64_t sum_stride = 0;
         for (l = 0; l < 40; l++) sum_stride += ck->maya_hdr.layer_expert_stride[l];
-        int def_slots = vram_slots_per_layer > 0 ? vram_slots_per_layer : 96;
-        if (sum_stride > 0 && (uint64_t)def_slots * sum_stride > (50ULL << 30)) {
-            def_slots = (int)((50ULL << 30) / sum_stride);
+        int def_slots = vram_slots_per_layer > 0 ? vram_slots_per_layer : 108;
+        if (sum_stride > 0 && (uint64_t)def_slots * sum_stride > (62700ULL << 20)) {
+            def_slots = (int)((62700ULL << 20) / sum_stride);
         }
         if (def_slots < 16) def_slots = 16;
         ck->cfg.vram_slots_per_layer = def_slots;
     }
+    ck->cfg.maya_tail_miss_thresh = 0.57f;
+    snprintf(ck->cfg.cold_cache_dir, sizeof(ck->cfg.cold_cache_dir), "%s", maya_dir);
     ck->cfg.dspark_layers = (enable_dspark && ck->maya_hdr.dspark_layers == 3) ? 3 : 0;
 
     if (ds_load_engram_token_map(maya_dir, &ck->engram_token_map, err, err_cap) != 0) {
@@ -1259,9 +1261,9 @@ static int ds_checkpoint_open_maya_1214(
         MBIND_M("ffn.gate",              router_gate);
         MBIND_V("ffn.gate.bias",         (size_t)ck->cfg.n_experts * 4u, const float *,    router_bias_f32);
 
-        /* Mmap packed IQ2/IQ3 experts with MADV_RANDOM so cold swaps fault only touched experts. */
+        /* Mmap packed IQ2/IQ3 experts with MADV_NORMAL (14.5 MiB contiguous per expert benefits from 128 KiB readahead). */
         snprintf(path, sizeof(path), "%s/experts_l%02d.bin", maya_dir, l);
-        if (ds_mmap_ro(ck, path, 2, &exp_ptr, &exp_sz, err, err_cap) != 0 ||
+        if (ds_mmap_ro(ck, path, 0, &exp_ptr, &exp_sz, err, err_cap) != 0 ||
             exp_sz < (size_t)ck->cfg.n_experts * (size_t)ck->maya_hdr.layer_expert_stride[l]) {
             snprintf(err, err_cap, "missing/short %.240s", path);
             ds_checkpoint_close(ck);
