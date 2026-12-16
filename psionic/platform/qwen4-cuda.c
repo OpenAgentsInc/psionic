@@ -2951,6 +2951,7 @@ typedef struct Q4SharedGpuWeights {
     int               sgmv_n_loaded;
     int               sgmv_ever_loaded;
     int               sgmv_has_gate;
+    uint32_t          sgmv_ever_site_mask[QWEN4_MAX_LAYERS];
     uint64_t          sgmv_slab_free_off[Q4_SGMV_SLAB_MAX_BLK];
     size_t            sgmv_slab_free_len[Q4_SGMV_SLAB_MAX_BLK];
     int               sgmv_slab_n_free;
@@ -3233,6 +3234,7 @@ static int q4_sgmv_sync_tables(Qwen4Session *s, Qwen4Session **slots, int n_slot
     size_t active_bytes = active_descs * sizeof(PsSlotLoraDesc);
 
     memset(sw->h_sgmv_tables, 0, active_bytes);
+    int new_site_bound = 0;
     if (any_active) {
         for (int il = 0; il < n_layers; il++) {
             for (int si = 0; si < Q4_SGMV_N_SITES; si++) {
@@ -3241,9 +3243,23 @@ static int q4_sgmv_sync_tables(Qwen4Session *s, Qwen4Session **slots, int n_slot
                                                      ids, scales, n_slots, 1, &tbl) == 0) {
                     size_t off = ((size_t)il * (size_t)Q4_SGMV_N_SITES + (size_t)si) * (size_t)PS_BATCH_MAX_SLOTS;
                     memcpy(sw->h_sgmv_tables + off, tbl.slots, (size_t)n_slots * sizeof(PsSlotLoraDesc));
+                    for (int j = 0; j < n_slots; j++) {
+                        if (tbl.slots[j].rank > 0) {
+                            uint32_t bit = 1u << (unsigned)si;
+                            if (!(sw->sgmv_ever_site_mask[il] & bit)) {
+                                sw->sgmv_ever_site_mask[il] |= bit;
+                                new_site_bound = 1;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
+    }
+    if (new_site_bound) {
+        q4_destroy_slot_graphs(s);
+        q4_destroy_decode_graph(s);
     }
     if (pc_upload(sw->d_sgmv_tables, sw->h_sgmv_tables, active_bytes, s->stream) != PC_OK) {
         return 1;
@@ -3265,6 +3281,7 @@ static int q4_sgmv_lora_rank32(Qwen4Session *s, int layer_idx, PsLoraSite site,
     if (si < 0 || layer_idx < 0 || layer_idx >= QWEN4_MAX_LAYERS) return 0;
     Q4SharedGpuWeights *sw = s->shared_weights;
     if (!sw->d_sgmv_slab || !sw->d_sgmv_tables || !sw->d_sgmv_r) return 0;
+    if (!(sw->sgmv_ever_site_mask[layer_idx] & (1u << (unsigned)si))) return 0;
 
     int max_rank = sw->sgmv_max_rank > 0 ? sw->sgmv_max_rank : 32;
     uint64_t desc_boff = ((uint64_t)layer_idx * (uint64_t)Q4_SGMV_N_SITES + (uint64_t)si) *
