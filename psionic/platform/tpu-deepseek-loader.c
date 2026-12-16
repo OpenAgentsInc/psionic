@@ -3789,11 +3789,537 @@ static void ds_dequant_f8_3d_to_bf16(const uint8_t *f8, const uint8_t *sc,
     (void)ds_dequant_f8_slice_worker(&single);
 }
 
-static PtStatus ds_upload_rep_f8_pair(PtDeepseekTpuWeights *w, int slot_f8, int slot_sc,
-                                      uint8_t **f8_ptr, uint8_t **sc_ptr,
-                                      const int64_t d_f8[3], const int64_t d_sc[3],
-                                      const PtDeepseekTpuLoadOptions *opts,
-                                      char *err, size_t err_cap) {
+/* ---- PEFT Attention LoRA Safetensors Parser & Bit-Exact FP64->BF16 Merge ---- */
+
+enum {
+    DS_LORA_MOD_WQ_A = 0,
+    DS_LORA_MOD_WQ_B = 1,
+    DS_LORA_MOD_WKV  = 2,
+    DS_LORA_MOD_WO_B = 3,
+    DS_LORA_NUM_MODS = 4,
+    DS_LORA_MAX_LAYERS = 64,
+    DS_LORA_MAX_RANK   = 256
+};
+
+struct PtDeepseekAttnLora {
+    int64_t n_layers;
+    int64_t full_rows[DS_LORA_NUM_MODS];
+    int64_t full_cols[DS_LORA_NUM_MODS];
+    int rank[DS_LORA_MAX_LAYERS][DS_LORA_NUM_MODS];
+    bool has_a[DS_LORA_MAX_LAYERS][DS_LORA_NUM_MODS];
+    bool has_b[DS_LORA_MAX_LAYERS][DS_LORA_NUM_MODS];
+    float *lora_a[DS_LORA_MAX_LAYERS][DS_LORA_NUM_MODS]; /* [rank, full_cols] */
+    float *lora_b[DS_LORA_MAX_LAYERS][DS_LORA_NUM_MODS]; /* [full_rows, rank] */
+    int num_pairs;
+    char sha256_hex[65];
+};
+
+static int ds_lora_mod_index(const char *mod_name) {
+    if (!mod_name) return -1;
+    if (strcmp(mod_name, "wq_a") == 0) return DS_LORA_MOD_WQ_A;
+    if (strcmp(mod_name, "wq_b") == 0) return DS_LORA_MOD_WQ_B;
+    if (strcmp(mod_name, "wkv") == 0)  return DS_LORA_MOD_WKV;
+    if (strcmp(mod_name, "wo_b") == 0) return DS_LORA_MOD_WO_B;
+    return -1;
+}
+
+static const char *ds_strip_lora_prefix(const char *name) {
+    static const char *const kPrefixes[] = {
+        "base_model.model.language_model.model.",
+        "base_model.model.language_model.",
+        "base_model.model.model.",
+        "base_model.model.",
+        "base_model.",
+        "language_model.model.",
+        "language_model.",
+        "model."
+    };
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
+        size_t plen = strlen(kPrefixes[i]);
+        if (strncmp(name, kPrefixes[i], plen) == 0) {
+            return name + plen;
+        }
+    }
+    return name;
+}
+
+static bool ds_f64_to_bf16_rne(double x, uint16_t *out_bits) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    uint16_t sign = (uint16_t)((u >> 48) & 0x8000u);
+    int exp = (int)((u >> 52) & 0x7FFu);
+    uint64_t man = u & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0x7FF) return false; /* NaN / Inf */
+    if (exp == 0 && man == 0) {
+        *out_bits = sign;
+        return true;
+    }
+    if (exp == 0) {
+        /* binary64 subnormal (< 2^-1022) underflows to signed zero in BF16 */
+        *out_bits = sign;
+        return true;
+    }
+    int exp_bf = exp - 1023 + 127;
+    if (exp_bf > 254) return false; /* BF16 overflow */
+    if (exp_bf >= 1) {
+        uint32_t top7 = (uint32_t)(man >> 45);
+        uint64_t rem = man & ((1ULL << 45) - 1ULL);
+        uint64_t half = 1ULL << 44;
+        uint32_t inc = (rem > half || (rem == half && (top7 & 1u) != 0u)) ? 1u : 0u;
+        uint32_t bf = ((uint32_t)sign) | ((uint32_t)exp_bf << 7) | top7;
+        bf += inc;
+        if ((bf & 0x7F80u) == 0x7F80u) return false;
+        *out_bits = (uint16_t)bf;
+        return true;
+    }
+    if (exp_bf < -7) {
+        *out_bits = sign;
+        return true;
+    }
+    uint64_t sig = (1ULL << 52) | man;
+    int shift = 45 + (1 - exp_bf); /* in 46..52 */
+    uint64_t q = sig >> shift;
+    uint64_t rem = sig & ((1ULL << shift) - 1ULL);
+    uint64_t half = 1ULL << (shift - 1);
+    uint32_t inc = (rem > half || (rem == half && (q & 1ULL) != 0ULL)) ? 1u : 0u;
+    *out_bits = (uint16_t)(sign | (uint16_t)(q + inc));
+    return true;
+}
+
+static inline double ds_bf16_bits_to_f64(uint16_t bf) {
+    uint32_t f32_bits = ((uint32_t)bf) << 16;
+    float fv = 0.0f;
+    memcpy(&fv, &f32_bits, sizeof(fv));
+    return (double)fv;
+}
+
+void pt_deepseek_attn_lora_close(PtDeepseekAttnLora *lora) {
+    if (!lora) return;
+    for (int l = 0; l < DS_LORA_MAX_LAYERS; l++) {
+        for (int m = 0; m < DS_LORA_NUM_MODS; m++) {
+            free(lora->lora_a[l][m]);
+            free(lora->lora_b[l][m]);
+        }
+    }
+    free(lora);
+}
+
+PtStatus pt_deepseek_attn_lora_open(const char *uri_or_path,
+                                    const char *bearer_token,
+                                    int io_threads,
+                                    const PtDeepseekLoaderConfig *cfg,
+                                    PtDeepseekAttnLora **out_lora,
+                                    char out_sha256_hex[65],
+                                    char *err_buf, size_t err_cap) {
+    if (out_lora) *out_lora = NULL;
+    if (out_sha256_hex) out_sha256_hex[0] = '\0';
+    if (!uri_or_path || !uri_or_path[0] || !cfg || !out_lora) {
+        ds_loader_err(err_buf, err_cap, "NULL LoRA URI/path, config, or out_lora");
+        return PT_ARGUMENT;
+    }
+    if (cfg->n_layers < 1 || cfg->n_layers > DS_LORA_MAX_LAYERS) {
+        ds_loader_err(err_buf, err_cap, "invalid n_layers=%lld for attention LoRA", (long long)cfg->n_layers);
+        return PT_ARGUMENT;
+    }
+
+    uint64_t fsz = 0;
+    PtStatus st = ds_stat_size_any(uri_or_path, bearer_token, &fsz, err_buf, err_cap);
+    if (st != PT_OK) return st;
+    if (fsz < 16ULL || fsz > (2ULL << 30)) {
+        ds_loader_err(err_buf, err_cap, "invalid LoRA safetensors size %llu B in %s",
+                      (unsigned long long)fsz, uri_or_path);
+        return PT_ARGUMENT;
+    }
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw) {
+        ds_loader_err(err_buf, err_cap, "OOM allocating %llu B for LoRA safetensors", (unsigned long long)fsz);
+        return PT_MEMORY;
+    }
+    uint8_t sha32[32] = {0};
+    st = ds_read_range_any(uri_or_path, bearer_token, 0ULL, fsz,
+                           io_threads > 0 ? io_threads : 16, raw, sha32, err_buf, err_cap);
+    if (st != PT_OK) {
+        free(raw);
+        return st;
+    }
+
+    uint64_t hlen = 0;
+    memcpy(&hlen, raw, 8);
+    if (hlen == 0 || hlen > fsz - 8ULL || hlen > (64ULL << 20)) {
+        free(raw);
+        ds_loader_err(err_buf, err_cap, "corrupt LoRA safetensors header length %llu in %s",
+                      (unsigned long long)hlen, uri_or_path);
+        return PT_ARGUMENT;
+    }
+
+    PtDeepseekAttnLora *lora = (PtDeepseekAttnLora *)calloc(1, sizeof(PtDeepseekAttnLora));
+    if (!lora) {
+        free(raw);
+        return PT_MEMORY;
+    }
+    lora->n_layers = cfg->n_layers;
+    lora->full_rows[DS_LORA_MOD_WQ_A] = cfg->q_lora;
+    lora->full_cols[DS_LORA_MOD_WQ_A] = cfg->hidden;
+    lora->full_rows[DS_LORA_MOD_WQ_B] = cfg->q_heads * cfg->head_dim;
+    lora->full_cols[DS_LORA_MOD_WQ_B] = cfg->q_lora;
+    lora->full_rows[DS_LORA_MOD_WKV]  = cfg->kv_heads * cfg->head_dim;
+    lora->full_cols[DS_LORA_MOD_WKV]  = cfg->hidden;
+    lora->full_rows[DS_LORA_MOD_WO_B] = cfg->hidden;
+    lora->full_cols[DS_LORA_MOD_WO_B] = cfg->o_groups * cfg->o_lora;
+
+    for (int i = 0; i < 32; i++) {
+        snprintf(lora->sha256_hex + i * 2, 3, "%02x", sha32[i]);
+    }
+    lora->sha256_hex[64] = '\0';
+
+    const uint8_t *data_base = raw + 8ULL + hlen;
+    const uint64_t data_cap = fsz - 8ULL - hlen;
+    DsScan sc = {(const char *)(raw + 8ULL), (size_t)hlen, 0};
+    scan_ws(&sc);
+    if (sc.p >= sc.n || sc.s[sc.p] != '{') {
+        free(raw);
+        pt_deepseek_attn_lora_close(lora);
+        ds_loader_err(err_buf, err_cap, "malformed JSON header in LoRA %s", uri_or_path);
+        return PT_ARGUMENT;
+    }
+    sc.p++;
+    scan_ws(&sc);
+    if (sc.p < sc.n && sc.s[sc.p] == '}') {
+        free(raw);
+        pt_deepseek_attn_lora_close(lora);
+        ds_loader_err(err_buf, err_cap, "empty LoRA safetensors %s", uri_or_path);
+        return PT_ARGUMENT;
+    }
+
+    while (sc.p < sc.n) {
+        char raw_key[256];
+        if (!scan_str(&sc, raw_key, sizeof(raw_key))) goto fail_parse;
+        scan_ws(&sc);
+        if (sc.p >= sc.n || sc.s[sc.p] != ':') goto fail_parse;
+        sc.p++;
+        scan_ws(&sc);
+
+        if (strcmp(raw_key, "__metadata__") == 0) {
+            if (!scan_skip_value(&sc, 0)) goto fail_parse;
+        } else {
+            if (sc.p >= sc.n || sc.s[sc.p] != '{') goto fail_parse;
+            sc.p++;
+            char dt_str[32] = {0};
+            int64_t shape[4] = {0};
+            int ndims = 0;
+            uint64_t off0 = 0, off1 = 0;
+            bool got_dt = false, got_sh = false, got_off = false;
+            while (sc.p < sc.n) {
+                char fk[64];
+                if (!scan_str(&sc, fk, sizeof(fk))) goto fail_parse;
+                scan_ws(&sc);
+                if (sc.p >= sc.n || sc.s[sc.p] != ':') goto fail_parse;
+                sc.p++;
+                scan_ws(&sc);
+                if (strcmp(fk, "dtype") == 0) {
+                    if (!scan_str(&sc, dt_str, sizeof(dt_str))) goto fail_parse;
+                    got_dt = true;
+                } else if (strcmp(fk, "shape") == 0) {
+                    if (sc.p >= sc.n || sc.s[sc.p] != '[') goto fail_parse;
+                    sc.p++;
+                    scan_ws(&sc);
+                    if (sc.p < sc.n && sc.s[sc.p] == ']') { sc.p++; got_sh = true; }
+                    else {
+                        while (sc.p < sc.n) {
+                            uint64_t dv = 0;
+                            if (ndims >= 4 || !scan_u64(&sc, &dv) || dv == 0 || dv > (1ULL << 30)) goto fail_parse;
+                            shape[ndims++] = (int64_t)dv;
+                            scan_ws(&sc);
+                            if (sc.p < sc.n && sc.s[sc.p] == ',') { sc.p++; continue; }
+                            if (sc.p < sc.n && sc.s[sc.p] == ']') { sc.p++; break; }
+                            goto fail_parse;
+                        }
+                        got_sh = true;
+                    }
+                } else if (strcmp(fk, "data_offsets") == 0) {
+                    if (sc.p >= sc.n || sc.s[sc.p] != '[') goto fail_parse;
+                    sc.p++;
+                    if (!scan_u64(&sc, &off0)) goto fail_parse;
+                    scan_ws(&sc);
+                    if (sc.p >= sc.n || sc.s[sc.p] != ',') goto fail_parse;
+                    sc.p++;
+                    if (!scan_u64(&sc, &off1)) goto fail_parse;
+                    scan_ws(&sc);
+                    if (sc.p >= sc.n || sc.s[sc.p] != ']') goto fail_parse;
+                    sc.p++;
+                    got_off = true;
+                } else {
+                    if (!scan_skip_value(&sc, 0)) goto fail_parse;
+                }
+                scan_ws(&sc);
+                if (sc.p < sc.n && sc.s[sc.p] == ',') { sc.p++; continue; }
+                if (sc.p < sc.n && sc.s[sc.p] == '}') { sc.p++; break; }
+                goto fail_parse;
+            }
+            if (!got_dt || !got_sh || !got_off || ndims != 2 || off1 < off0 || off1 > data_cap) {
+                ds_loader_err(err_buf, err_cap, "invalid LoRA tensor descriptor '%s'", raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+
+            const char *canon = ds_strip_lora_prefix(raw_key);
+            int64_t lay = -1;
+            const char *after_lay = NULL;
+            if (strncmp(canon, "layers.", 7) != 0 ||
+                !parse_nonneg_int_prefix(canon + 7, &lay, &after_lay) ||
+                lay < 0 || lay >= cfg->n_layers ||
+                strncmp(after_lay, "attn.", 5) != 0) {
+                ds_loader_err(err_buf, err_cap, "forbidden non-attention or out-of-range LoRA tensor '%s'", raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+
+            const char *msuf = after_lay + 5;
+            const char *dot = strchr(msuf, '.');
+            if (!dot || (size_t)(dot - msuf) >= 16u) {
+                ds_loader_err(err_buf, err_cap, "unrecognized LoRA attention target '%s'", raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+            char mname[16] = {0};
+            memcpy(mname, msuf, (size_t)(dot - msuf));
+            int midx = ds_lora_mod_index(mname);
+            const char *lora_tail = dot + 1;
+            bool is_a = (strcmp(lora_tail, "lora_A.weight") == 0);
+            bool is_b = (strcmp(lora_tail, "lora_B.weight") == 0);
+            if (midx < 0 || (!is_a && !is_b)) {
+                ds_loader_err(err_buf, err_cap, "unsupported LoRA module/leaf '%s' (expected attn.{wq_a,wq_b,wkv,wo_b}.lora_{A,B}.weight)", raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+
+            int r = is_a ? (int)shape[0] : (int)shape[1];
+            int64_t check_dim = is_a ? shape[1] : shape[0];
+            int64_t want_dim = is_a ? lora->full_cols[midx] : lora->full_rows[midx];
+            if (r < 1 || r > DS_LORA_MAX_RANK || check_dim != want_dim) {
+                ds_loader_err(err_buf, err_cap, "LoRA shape [%lld, %lld] mismatch on '%s' (expected dim=%lld, rank=1..%d)",
+                              (long long)shape[0], (long long)shape[1], raw_key, (long long)want_dim, (int)DS_LORA_MAX_RANK);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+            if (lora->rank[lay][midx] != 0 && lora->rank[lay][midx] != r) {
+                ds_loader_err(err_buf, err_cap, "mismatched lora_A/lora_B rank (%d vs %d) on layer %lld %s",
+                              lora->rank[lay][midx], r, (long long)lay, mname);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+            if ((is_a && lora->has_a[lay][midx]) || (is_b && lora->has_b[lay][midx])) {
+                ds_loader_err(err_buf, err_cap, "duplicate LoRA tensor '%s'", raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+
+            size_t nelem = (size_t)shape[0] * (size_t)shape[1];
+            bool dt_f32 = (strcmp(dt_str, "F32") == 0);
+            bool dt_bf16 = (strcmp(dt_str, "BF16") == 0);
+            uint64_t elem_b = dt_f32 ? 4ULL : (dt_bf16 ? 2ULL : 0ULL);
+            if (elem_b == 0ULL || (off1 - off0) != (uint64_t)nelem * elem_b) {
+                ds_loader_err(err_buf, err_cap, "unsupported dtype '%s' or byte count on '%s'", dt_str, raw_key);
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+
+            float *fbuf = (float *)malloc(nelem * sizeof(float));
+            if (!fbuf) {
+                free(raw);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_MEMORY;
+            }
+            if (dt_f32) {
+                memcpy(fbuf, data_base + off0, nelem * sizeof(float));
+            } else {
+                ds_bf16_to_f32_vec(data_base + off0, fbuf, nelem);
+            }
+            for (size_t ei = 0; ei < nelem; ei++) {
+                if (!isfinite(fbuf[ei])) {
+                    free(fbuf);
+                    free(raw);
+                    pt_deepseek_attn_lora_close(lora);
+                    ds_loader_err(err_buf, err_cap, "non-finite weight in LoRA tensor '%s'", raw_key);
+                    return PT_ARGUMENT;
+                }
+            }
+
+            lora->rank[lay][midx] = r;
+            if (is_a) {
+                lora->lora_a[lay][midx] = fbuf;
+                lora->has_a[lay][midx] = true;
+            } else {
+                lora->lora_b[lay][midx] = fbuf;
+                lora->has_b[lay][midx] = true;
+            }
+        }
+
+        scan_ws(&sc);
+        if (sc.p < sc.n && sc.s[sc.p] == ',') { sc.p++; continue; }
+        if (sc.p < sc.n && sc.s[sc.p] == '}') { sc.p++; break; }
+        goto fail_parse;
+    }
+
+    free(raw);
+
+    for (int64_t l = 0; l < cfg->n_layers; l++) {
+        for (int m = 0; m < DS_LORA_NUM_MODS; m++) {
+            if (lora->has_a[l][m] != lora->has_b[l][m]) {
+                ds_loader_err(err_buf, err_cap, "unpaired lora_A/lora_B on layer %lld mod %d", (long long)l, m);
+                pt_deepseek_attn_lora_close(lora);
+                return PT_ARGUMENT;
+            }
+            if (lora->has_a[l][m]) lora->num_pairs++;
+        }
+    }
+    if (lora->num_pairs == 0) {
+        ds_loader_err(err_buf, err_cap, "LoRA safetensors %s contained 0 valid attention pairs", uri_or_path);
+        pt_deepseek_attn_lora_close(lora);
+        return PT_ARGUMENT;
+    }
+
+    if (out_sha256_hex) memcpy(out_sha256_hex, lora->sha256_hex, 65);
+    *out_lora = lora;
+    return PT_OK;
+
+fail_parse:
+    free(raw);
+    pt_deepseek_attn_lora_close(lora);
+    ds_loader_err(err_buf, err_cap, "malformed JSON header in LoRA safetensors %s", uri_or_path);
+    return PT_ARGUMENT;
+}
+
+typedef struct {
+    const PtDeepseekAttnLora *lora;
+    int midx;
+    double scale;
+    int64_t full_cols;
+    int64_t row_off;
+    int64_t slice_rows;
+    int64_t col_off;
+    int64_t slice_cols;
+    uint16_t *bf16_buf;
+    size_t work_start;
+    size_t work_end;
+    int failed;
+} DsLoraMergeTask;
+
+static void *ds_lora_merge_worker(void *arg) {
+    DsLoraMergeTask *t = (DsLoraMergeTask *)arg;
+    const size_t sr = (size_t)t->slice_rows;
+    const size_t sc = (size_t)t->slice_cols;
+    const size_t fc = (size_t)t->full_cols;
+    for (size_t w = t->work_start; w < t->work_end; w++) {
+        const size_t lay = w / sr;
+        const size_t r_loc = w % sr;
+        if (!t->lora->has_a[lay][t->midx]) continue;
+        const int rank = t->lora->rank[lay][t->midx];
+        const float *A = t->lora->lora_a[lay][t->midx];
+        const float *B_row = t->lora->lora_b[lay][t->midx] +
+                             ((size_t)t->row_off + r_loc) * (size_t)rank;
+        uint16_t *dst_row = t->bf16_buf + (lay * sr + r_loc) * sc;
+
+        for (size_t c0 = 0; c0 < sc; c0 += 256u) {
+            const size_t blk = (sc - c0 > 256u) ? 256u : (sc - c0);
+            double dot[256];
+            memset(dot, 0, blk * sizeof(double));
+            for (int k = 0; k < rank; k++) {
+                const double b_rk = (double)B_row[k];
+                const float *a_kc = A + (size_t)k * fc + (size_t)t->col_off + c0;
+                for (size_t j = 0; j < blk; j++) {
+                    dot[j] += b_rk * (double)a_kc[j];
+                }
+            }
+            for (size_t j = 0; j < blk; j++) {
+                const double w0 = ds_bf16_bits_to_f64(dst_row[c0 + j]);
+                uint16_t merged = 0;
+                if (!ds_f64_to_bf16_rne(w0 + t->scale * dot[j], &merged)) {
+                    t->failed = 1;
+                    return NULL;
+                }
+                dst_row[c0 + j] = merged;
+            }
+        }
+    }
+    return NULL;
+}
+
+PtStatus pt_deepseek_attn_lora_apply_bf16(const PtDeepseekAttnLora *lora,
+                                          const char *mod_name,
+                                          double scale,
+                                          int64_t n_layers,
+                                          int64_t full_rows, int64_t full_cols,
+                                          int64_t row_off, int64_t slice_rows,
+                                          int64_t col_off, int64_t slice_cols,
+                                          uint16_t *bf16_buf,
+                                          char *err_buf, size_t err_cap) {
+    if (!lora || !bf16_buf || !isfinite(scale)) {
+        ds_loader_err(err_buf, err_cap, "NULL lora/bf16_buf or non-finite LoRA scale");
+        return PT_ARGUMENT;
+    }
+    int midx = ds_lora_mod_index(mod_name);
+    if (midx < 0 || n_layers != lora->n_layers ||
+        full_rows != lora->full_rows[midx] || full_cols != lora->full_cols[midx] ||
+        row_off < 0 || slice_rows < 0 || row_off + slice_rows > full_rows ||
+        col_off < 0 || slice_cols < 0 || col_off + slice_cols > full_cols) {
+        ds_loader_err(err_buf, err_cap, "invalid LoRA slice bounds for '%s'", mod_name ? mod_name : "(null)");
+        return PT_ARGUMENT;
+    }
+    if (slice_rows == 0 || slice_cols == 0) return PT_OK;
+
+    const size_t total_rows = (size_t)n_layers * (size_t)slice_rows;
+    size_t n_thr = (total_rows >= 64u && (size_t)slice_cols >= 256u) ? 8u : 1u;
+    if (n_thr > total_rows) n_thr = total_rows;
+
+    pthread_t ths[8];
+    DsLoraMergeTask tasks[8];
+    size_t started = 0;
+    for (size_t ti = 0; ti < n_thr; ti++) {
+        size_t w0 = (ti * total_rows) / n_thr;
+        size_t w1 = ((ti + 1u) * total_rows) / n_thr;
+        tasks[ti] = (DsLoraMergeTask){
+            lora, midx, scale, full_cols, row_off, slice_rows, col_off, slice_cols,
+            bf16_buf, w0, w1, 0
+        };
+        if (ti + 1u == n_thr) {
+            (void)ds_lora_merge_worker(&tasks[ti]);
+        } else if (pthread_create(&ths[ti], NULL, ds_lora_merge_worker, &tasks[ti]) == 0) {
+            started = ti + 1u;
+        } else {
+            tasks[ti].work_end = total_rows;
+            (void)ds_lora_merge_worker(&tasks[ti]);
+            break;
+        }
+    }
+    int any_failed = tasks[n_thr - 1u].failed;
+    for (size_t ti = 0; ti < started; ti++) {
+        (void)pthread_join(ths[ti], NULL);
+        any_failed |= tasks[ti].failed;
+    }
+    if (any_failed) {
+        ds_loader_err(err_buf, err_cap, "BF16 overflow during FP64 LoRA merge on '%s'", mod_name);
+        return PT_ARGUMENT;
+    }
+    return PT_OK;
+}
+
+static PtStatus ds_upload_rep_f8_pair_lora(PtDeepseekTpuWeights *w, int slot_f8, int slot_sc,
+                                           uint8_t **f8_ptr, uint8_t **sc_ptr,
+                                           const int64_t d_f8[3], const int64_t d_sc[3],
+                                           const PtDeepseekAttnLora *lora,
+                                           const char *lora_mod, double lora_scale,
+                                           const PtDeepseekTpuLoadOptions *opts,
+                                           char *err, size_t err_cap) {
     if (opts && opts->bf16_dense) {
         size_t nelem = (size_t)d_f8[0] * (size_t)d_f8[1] * (size_t)d_f8[2];
         uint16_t *bf = (uint16_t *)malloc(nelem * sizeof(uint16_t));
@@ -3801,12 +4327,22 @@ static PtStatus ds_upload_rep_f8_pair(PtDeepseekTpuWeights *w, int slot_f8, int 
         ds_dequant_f8_3d_to_bf16(*f8_ptr, *sc_ptr, d_f8[0], d_f8[1], d_f8[2], bf);
         free(*f8_ptr); *f8_ptr = NULL;
         free(*sc_ptr); *sc_ptr = NULL;
+        if (lora && lora_mod) {
+            PtStatus lst = pt_deepseek_attn_lora_apply_bf16(
+                lora, lora_mod, lora_scale, d_f8[0],
+                d_f8[1], d_f8[2], 0, d_f8[1], 0, d_f8[2], bf, err, err_cap);
+            if (lst != PT_OK) { free(bf); return lst; }
+        }
         PtStatus st = ds_upload_rep_slot(w, slot_f8, bf, PJRT_Buffer_Type_BF16, d_f8, 3, 2, opts, err, err_cap);
         free(bf);
         if (st != PT_OK) return st;
         uint8_t z = 0;
         int64_t d1[1] = {1};
         return ds_upload_rep_slot(w, slot_sc, &z, PJRT_Buffer_Type_U8, d1, 1, 1, opts, err, err_cap);
+    }
+    if (lora && lora_mod) {
+        ds_loader_err(err, err_cap, "--lora-safetensors requires --bf16-dense on Cloud TPU");
+        return PT_ARGUMENT;
     }
     PtStatus st = ds_upload_rep_slot(w, slot_f8, *f8_ptr, PJRT_Buffer_Type_F8E4M3FN, d_f8, 3, 1, opts, err, err_cap);
     free(*f8_ptr); *f8_ptr = NULL;
@@ -3817,12 +4353,24 @@ static PtStatus ds_upload_rep_f8_pair(PtDeepseekTpuWeights *w, int slot_f8, int 
     return st;
 }
 
-static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStage *stg,
-                                     int slot_f8, int slot_sc,
-                                     uint8_t **f8_arr, uint8_t **sc_arr,
-                                     const int64_t d_f8[3], const int64_t d_sc[3],
-                                     const PtDeepseekTpuLoadOptions *opts,
-                                     char *err, size_t err_cap) {
+static PtStatus ds_upload_rep_f8_pair(PtDeepseekTpuWeights *w, int slot_f8, int slot_sc,
+                                      uint8_t **f8_ptr, uint8_t **sc_ptr,
+                                      const int64_t d_f8[3], const int64_t d_sc[3],
+                                      const PtDeepseekTpuLoadOptions *opts,
+                                      char *err, size_t err_cap) {
+    return ds_upload_rep_f8_pair_lora(w, slot_f8, slot_sc, f8_ptr, sc_ptr, d_f8, d_sc,
+                                      NULL, NULL, 1.0, opts, err, err_cap);
+}
+
+static PtStatus ds_upload_tp_f8_pair_lora(PtDeepseekTpuWeights *w, const DsStreamStage *stg,
+                                          int slot_f8, int slot_sc,
+                                          uint8_t **f8_arr, uint8_t **sc_arr,
+                                          const int64_t d_f8[3], const int64_t d_sc[3],
+                                          const PtDeepseekAttnLora *lora,
+                                          const char *lora_mod, double lora_scale,
+                                          bool shard_rows, int64_t full_rows, int64_t full_cols,
+                                          const PtDeepseekTpuLoadOptions *opts,
+                                          char *err, size_t err_cap) {
     if (opts && opts->bf16_dense) {
         size_t nelem = (size_t)d_f8[0] * (size_t)d_f8[1] * (size_t)d_f8[2];
         uint16_t *bf_arr[64] = {0};
@@ -3835,6 +4383,19 @@ static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStag
             ds_dequant_f8_3d_to_bf16(f8_arr[u], sc_arr[u], d_f8[0], d_f8[1], d_f8[2], bf_arr[u]);
             free(f8_arr[u]); f8_arr[u] = NULL;
             free(sc_arr[u]); sc_arr[u] = NULL;
+            if (lora && lora_mod) {
+                int64_t tp_r = (int64_t)stg->uniq_tp[u];
+                int64_t r_off = shard_rows ? (tp_r * d_f8[1]) : 0;
+                int64_t c_off = shard_rows ? 0 : (tp_r * d_f8[2]);
+                PtStatus lst = pt_deepseek_attn_lora_apply_bf16(
+                    lora, lora_mod, lora_scale, d_f8[0],
+                    full_rows, full_cols, r_off, d_f8[1], c_off, d_f8[2],
+                    bf_arr[u], err, err_cap);
+                if (lst != PT_OK) {
+                    for (size_t j = 0; j <= u; j++) free(bf_arr[j]);
+                    return lst;
+                }
+            }
         }
         PtStatus st = ds_upload_tp_slot(w, stg, slot_f8, (void *const *)bf_arr, PJRT_Buffer_Type_BF16, d_f8, 3, 2, opts, err, err_cap);
         for (size_t u = 0; u < stg->n_utp; u++) free(bf_arr[u]);
@@ -3843,6 +4404,10 @@ static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStag
         int64_t d1[1] = {1};
         return ds_upload_rep_slot(w, slot_sc, &z, PJRT_Buffer_Type_U8, d1, 1, 1, opts, err, err_cap);
     }
+    if (lora && lora_mod) {
+        ds_loader_err(err, err_cap, "--lora-safetensors requires --bf16-dense on Cloud TPU");
+        return PT_ARGUMENT;
+    }
     PtStatus st = ds_upload_tp_slot(w, stg, slot_f8, (void *const *)f8_arr, PJRT_Buffer_Type_F8E4M3FN, d_f8, 3, 1, opts, err, err_cap);
     for (size_t u = 0; u < stg->n_utp; u++) { free(f8_arr[u]); f8_arr[u] = NULL; }
     if (st == PT_OK) {
@@ -3850,6 +4415,16 @@ static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStag
     }
     for (size_t u = 0; u < stg->n_utp; u++) { free(sc_arr[u]); sc_arr[u] = NULL; }
     return st;
+}
+
+static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStage *stg,
+                                     int slot_f8, int slot_sc,
+                                     uint8_t **f8_arr, uint8_t **sc_arr,
+                                     const int64_t d_f8[3], const int64_t d_sc[3],
+                                     const PtDeepseekTpuLoadOptions *opts,
+                                     char *err, size_t err_cap) {
+    return ds_upload_tp_f8_pair_lora(w, stg, slot_f8, slot_sc, f8_arr, sc_arr, d_f8, d_sc,
+                                     NULL, NULL, 1.0, false, 0, 0, opts, err, err_cap);
 }
 
 static PtStatus ds_upload_dspark_rep(PtDeepseekTpuWeights *w, int slot, const void *buf,
@@ -4228,6 +4803,30 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
     int64_t d53[3] = {stg->L, stg->h, stg->mi_sh};
     int64_t d54[3] = {stg->L, stg->h_blk, stg->mi_sh / 32};
 
+    PtDeepseekAttnLora *lora = NULL;
+    double lora_scale = 1.0;
+    if (opts && opts->lora_safetensors_path && opts->lora_safetensors_path[0]) {
+        if (!opts->bf16_dense) {
+            ds_loader_err(err_buf, err_cap, "--lora-safetensors requires --bf16-dense on Cloud TPU");
+            return PT_ARGUMENT;
+        }
+        lora_scale = (opts->lora_scale != 0.0) ? opts->lora_scale : 1.0;
+        st = pt_deepseek_attn_lora_open(opts->lora_safetensors_path, opts->bearer_token,
+                                        opts->io_threads, stg->cfg, &lora,
+                                        out_w->lora_sha256, err_buf, err_cap);
+        if (st != PT_OK) return st;
+        out_w->has_lora = true;
+        if (opts->node_id == 0) {
+            fprintf(stderr,
+                    "[tpu-deepseek-loader] loaded attention LoRA (%d pairs, scale=%.4f, sha256=%.16s...) from %s\n",
+                    lora->num_pairs, lora_scale, out_w->lora_sha256, opts->lora_safetensors_path);
+            fflush(stderr);
+        }
+    }
+
+    const int64_t full_q_rows = stg->cfg->q_heads * stg->d;
+    const int64_t full_o_cols = stg->cfg->o_groups * stg->ol;
+
     if (st == PT_OK) st = ds_upload_rep_f8_pair(out_w, PT_DS41_ARG_ENG_WKV_F8, PT_DS41_ARG_ENG_WKV_SC, &stg->eng_wkv_f8, &stg->eng_wkv_sc, d10, d11, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_ENG_QKW, stg->eng_qkw, PJRT_Buffer_Type_F32, d12, 3, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_HC_ATTN_FN, stg->hc_attn_fn, PJRT_Buffer_Type_F32, d13, 3, 4, opts, err_buf, err_cap);
@@ -4237,10 +4836,10 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_HC_FFN_SCALE, stg->hc_ffn_scale, PJRT_Buffer_Type_F32, d14, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_HC_FFN_BASE, stg->hc_ffn_base, PJRT_Buffer_Type_F32, d15, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_ATTN_NORM_W, stg->attn_norm_w, PJRT_Buffer_Type_F32, d19, 2, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_rep_f8_pair(out_w, PT_DS41_ARG_WQ_A_F8, PT_DS41_ARG_WQ_A_SC, &stg->wq_a_f8, &stg->wq_a_sc, d20, d21, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_rep_f8_pair_lora(out_w, PT_DS41_ARG_WQ_A_F8, PT_DS41_ARG_WQ_A_SC, &stg->wq_a_f8, &stg->wq_a_sc, d20, d21, lora, "wq_a", lora_scale, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_Q_NORM_W, stg->q_norm_w, PJRT_Buffer_Type_F32, d22, 2, 4, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_WQ_B_F8, PT_DS41_ARG_WQ_B_SC, stg->wq_b_f8, stg->wq_b_sc, d23, d24, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_rep_f8_pair(out_w, PT_DS41_ARG_WKV_F8, PT_DS41_ARG_WKV_SC, &stg->wkv_f8, &stg->wkv_sc, d25, d26, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_tp_f8_pair_lora(out_w, stg, PT_DS41_ARG_WQ_B_F8, PT_DS41_ARG_WQ_B_SC, stg->wq_b_f8, stg->wq_b_sc, d23, d24, lora, "wq_b", lora_scale, true, full_q_rows, stg->ql, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_rep_f8_pair_lora(out_w, PT_DS41_ARG_WKV_F8, PT_DS41_ARG_WKV_SC, &stg->wkv_f8, &stg->wkv_sc, d25, d26, lora, "wkv", lora_scale, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_KV_NORM_W, stg->kv_norm_w, PJRT_Buffer_Type_F32, d27, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_COMP_WKV_BF, stg->comp_wkv_bf, PJRT_Buffer_Type_BF16, d28, 3, 2, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_COMP_WGATE_BF, stg->comp_wgate_bf, PJRT_Buffer_Type_BF16, d29, 3, 2, opts, err_buf, err_cap);
@@ -4251,7 +4850,8 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
     if (st == PT_OK) st = ds_upload_tp_slot(out_w, stg, PT_DS41_ARG_IDX_WPROJ_BF, (void *const *)stg->idx_wproj_bf, PJRT_Buffer_Type_BF16, d35, 3, 2, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_slot(out_w, stg, PT_DS41_ARG_ATTN_SINK, (void *const *)stg->attn_sink, PJRT_Buffer_Type_F32, d36, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_slot(out_w, stg, PT_DS41_ARG_WO_A_BF, (void *const *)stg->wo_a_bf, PJRT_Buffer_Type_BF16, d37, 4, 2, opts, err_buf, err_cap);
-    if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_WO_B_F8, PT_DS41_ARG_WO_B_SC, stg->wo_b_f8, stg->wo_b_sc, d38, d39, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_tp_f8_pair_lora(out_w, stg, PT_DS41_ARG_WO_B_F8, PT_DS41_ARG_WO_B_SC, stg->wo_b_f8, stg->wo_b_sc, d38, d39, lora, "wo_b", lora_scale, false, stg->h, full_o_cols, opts, err_buf, err_cap);
+    pt_deepseek_attn_lora_close(lora);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_FFN_NORM_W, stg->ffn_norm_w, PJRT_Buffer_Type_F32, d19, 2, 4, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_MOE_GATE_W, stg->moe_gate_w, PJRT_Buffer_Type_BF16, d41, 3, 2, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_rep_slot(out_w, PT_DS41_ARG_MOE_GATE_B, stg->moe_gate_b, PJRT_Buffer_Type_F32, d42, 2, 4, opts, err_buf, err_cap);

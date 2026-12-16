@@ -417,7 +417,36 @@ typedef struct {
     const PtDeepseekShardMap *preloaded_eng_proj[2]; /* optional in-memory Engram proj tails on owner nodes */
     const PtDeepseekDistCoaxOps *coax_ops; /* Coax #authority shard-plan + StableHLO ICI emitters */
     const PtDeepseekIciOps *ici_ops;  /* optional custom/test ICI transport (NULL => real PJRT ICI) */
+    const char *lora_safetensors_path;/* optional PEFT adapter_model.safetensors (local or gs://) merged in FP64 -> BF16 */
+    double lora_scale;                /* 0.0 => default 1.0 when lora_safetensors_path != NULL; otherwise explicit multiplier */
 } PtDeepseekTpuLoadOptions;
+
+typedef struct PtDeepseekAttnLora PtDeepseekAttnLora;
+
+/* Load and validate a PEFT attention-only safetensors LoRA (`wq_a`, `wq_b`, `wkv`, `wo_b`
+   across layers `0..n_layers-1`, F32 or BF16 weights) from local disk or `gs://` URI.
+   Fails closed on any MoE, Engram, norm, router, out-of-range layer, or unpaired tensor. */
+PtStatus pt_deepseek_attn_lora_open(const char *uri_or_path,
+                                    const char *bearer_token,
+                                    int io_threads,
+                                    const PtDeepseekLoaderConfig *cfg,
+                                    PtDeepseekAttnLora **out_lora,
+                                    char out_sha256_hex[65],
+                                    char *err_buf, size_t err_cap);
+
+void pt_deepseek_attn_lora_close(PtDeepseekAttnLora *lora);
+
+/* Apply `W_out[l, r, c] = bf16_rne(bf16_to_f64(W_in[l, r, c]) + scale * dot_f64(B[l, row_off+r, :], A[l, :, col_off+c]))`
+   across `n_layers` slices of `bf16_buf` (`[n_layers, slice_rows, slice_cols]`). */
+PtStatus pt_deepseek_attn_lora_apply_bf16(const PtDeepseekAttnLora *lora,
+                                          const char *mod_name,
+                                          double scale,
+                                          int64_t n_layers,
+                                          int64_t full_rows, int64_t full_cols,
+                                          int64_t row_off, int64_t slice_rows,
+                                          int64_t col_off, int64_t slice_cols,
+                                          uint16_t *bf16_buf,
+                                          char *err_buf, size_t err_cap);
 
 typedef struct {
     PtDeepseekLoaderConfig cfg;
@@ -427,6 +456,8 @@ typedef struct {
     bool bf16_dense;
     bool fp8_moe;
     bool tp_shard_comp_kv;
+    bool has_lora;
+    char lora_sha256[65];
     uint64_t fp8_moe_ovf;
     int64_t kv_batch;
     int64_t sliding_window;

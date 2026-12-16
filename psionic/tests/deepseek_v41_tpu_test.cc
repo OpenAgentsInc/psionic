@@ -1363,11 +1363,231 @@ static int test_coax_deepseek_admit_c_abi(void) {
     return 0;
 }
 
+static uint16_t ref_f64_to_bf16_rne(double x) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    uint16_t sgn = (uint16_t)((u >> 48) & 0x8000u);
+    int exp = (int)((u >> 52) & 0x7FFu);
+    uint64_t man = u & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0 && man == 0) return sgn;
+    int be = exp - 1023 + 127;
+    if (be <= 0) return sgn;
+    uint32_t top7 = (uint32_t)(man >> 45);
+    uint64_t rem = man & ((1ULL << 45) - 1ULL);
+    uint64_t half = 1ULL << 44;
+    uint32_t inc = (rem > half || (rem == half && (top7 & 1u) != 0u)) ? 1u : 0u;
+    return (uint16_t)(((uint32_t)sgn) | ((uint32_t)be << 7) | top7) + (uint16_t)inc;
+}
+
+static double ref_bf16_to_f64(uint16_t bf) {
+    uint32_t bits = ((uint32_t)bf) << 16;
+    float fv = 0.0f;
+    memcpy(&fv, &bits, sizeof(fv));
+    return (double)fv;
+}
+
+static bool write_safetensors_file(const std::string &path,
+                                   const std::string &hdr_json,
+                                   const std::vector<uint8_t> &payload) {
+    FILE *fp = fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    uint64_t hlen = (uint64_t)hdr_json.size();
+    bool ok = (fwrite(&hlen, 1, 8, fp) == 8) &&
+              (fwrite(hdr_json.data(), 1, hdr_json.size(), fp) == hdr_json.size()) &&
+              (payload.empty() || fwrite(payload.data(), 1, payload.size(), fp) == payload.size());
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static int test_attention_lora_fp64_bf16_merge(void) {
+    PtDeepseekLoaderConfig cfg;
+    pt_deepseek_v41_default_config(&cfg);
+    cfg.n_layers = 2;
+    cfg.hidden = 64;
+    cfg.q_heads = 8;
+    cfg.kv_heads = 1;
+    cfg.head_dim = 32;
+    cfg.q_lora = 32;
+    cfg.o_groups = 4;
+    cfg.o_lora = 32;
+
+    const int rank = 4;
+    /* Shapes:
+       wq_a: [32, 64]  (A=[4, 64],  B=[32, 4])
+       wq_b: [256, 32] (A=[4, 32],  B=[256, 4])
+       wkv:  [32, 64]  (A=[4, 64],  B=[32, 4])
+       wo_b: [64, 128] (A=[4, 128], B=[64, 4]) */
+    struct ModSpec { const char *name; int rows; int cols; };
+    const ModSpec mods[4] = {
+        {"wq_a", 32, 64},
+        {"wq_b", 256, 32},
+        {"wkv",  32, 64},
+        {"wo_b", 64, 128}
+    };
+
+    std::vector<uint8_t> payload;
+    std::string hdr = "{";
+    bool first = true;
+    std::vector<float> host_A[2][4], host_B[2][4];
+
+    for (int l = 0; l < 2; l++) {
+        for (int m = 0; m < 4; m++) {
+            size_t na = (size_t)rank * (size_t)mods[m].cols;
+            size_t nb = (size_t)mods[m].rows * (size_t)rank;
+            host_A[l][m].resize(na);
+            host_B[l][m].resize(nb);
+            for (size_t i = 0; i < na; i++) {
+                host_A[l][m][i] = (float)((int)((i * 13 + l * 7 + m * 3) % 29) - 14) * 0.015625f;
+            }
+            for (size_t i = 0; i < nb; i++) {
+                host_B[l][m][i] = (float)((int)((i * 17 + l * 11 + m * 5) % 31) - 15) * 0.0078125f;
+            }
+            uint64_t a0 = payload.size();
+            payload.insert(payload.end(), (const uint8_t *)host_A[l][m].data(),
+                           (const uint8_t *)(host_A[l][m].data() + na));
+            uint64_t a1 = payload.size();
+
+            uint64_t b0 = payload.size();
+            payload.insert(payload.end(), (const uint8_t *)host_B[l][m].data(),
+                           (const uint8_t *)(host_B[l][m].data() + nb));
+            uint64_t b1 = payload.size();
+
+            char entry[512];
+            snprintf(entry, sizeof(entry),
+                     "%s\"base_model.model.layers.%d.attn.%s.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]},"
+                     "\"base_model.model.layers.%d.attn.%s.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]}",
+                     first ? "" : ",",
+                     l, mods[m].name, rank, mods[m].cols, (unsigned long long)a0, (unsigned long long)a1,
+                     l, mods[m].name, mods[m].rows, rank, (unsigned long long)b0, (unsigned long long)b1);
+            hdr += entry;
+            first = false;
+        }
+    }
+    hdr += "}";
+
+    char tmp_dir[128];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/psionic_ds41_lora_%d_%ld", (int)getpid(), (long)time(NULL));
+    CHECK(mkdir(tmp_dir, 0700) == 0, "mkdir lora test");
+    std::string good_path = std::string(tmp_dir) + "/adapter_model.safetensors";
+    CHECK(write_safetensors_file(good_path, hdr, payload), "write good lora safetensors");
+
+    PtDeepseekAttnLora *lora = NULL;
+    char sha_hex[65] = {0};
+    char err_buf[512] = {0};
+    CHECK(pt_deepseek_attn_lora_open(good_path.c_str(), NULL, 2, &cfg, &lora, sha_hex, err_buf, sizeof(err_buf)) == PT_OK,
+          err_buf);
+    CHECK(lora != NULL && strlen(sha_hex) == 64, "lora open handle & sha256");
+
+    /* Verify bit-exact FP64 -> BF16 RNE merge for replicated wkv AND TP=4 sharded wq_b (row-sharded) & wo_b (col-sharded) */
+    for (int m = 0; m < 4; m++) {
+        const int R = mods[m].rows;
+        const int C = mods[m].cols;
+        std::vector<uint16_t> base_w((size_t)(2 * R * C));
+        std::vector<uint16_t> ref_w((size_t)(2 * R * C));
+        for (int l = 0; l < 2; l++) {
+            for (int r = 0; r < R; r++) {
+                for (int c = 0; c < C; c++) {
+                    double v = ((double)((r * 19 + c * 7 + l * 23) % 41) - 20.0) * 0.03125;
+                    uint16_t bf0 = ref_f64_to_bf16_rne(v);
+                    base_w[(size_t)((l * R + r) * C + c)] = bf0;
+                    double dot = 0.0;
+                    for (int k = 0; k < rank; k++) {
+                        dot += (double)host_B[l][m][(size_t)(r * rank + k)] *
+                               (double)host_A[l][m][(size_t)(k * C + c)];
+                    }
+                    ref_w[(size_t)((l * R + r) * C + c)] = ref_f64_to_bf16_rne(ref_bf16_to_f64(bf0) + dot);
+                }
+            }
+        }
+
+        std::vector<uint16_t> full_got = base_w;
+        CHECK(pt_deepseek_attn_lora_apply_bf16(lora, mods[m].name, 1.0, 2, R, C, 0, R, 0, C,
+                                               full_got.data(), err_buf, sizeof(err_buf)) == PT_OK,
+              err_buf);
+        CHECK(memcmp(full_got.data(), ref_w.data(), full_got.size() * sizeof(uint16_t)) == 0,
+              "full matrix FP64->BF16 RNE bit-exact match");
+
+        /* TP=4 sliced merge check */
+        const int tp = 4;
+        if (m == 1) { /* wq_b row-sharded */
+            const int sr = R / tp;
+            for (int u = 0; u < tp; u++) {
+                std::vector<uint16_t> sl((size_t)(2 * sr * C));
+                for (int l = 0; l < 2; l++) {
+                    memcpy(&sl[(size_t)(l * sr * C)], &base_w[(size_t)((l * R + u * sr) * C)],
+                           (size_t)(sr * C) * sizeof(uint16_t));
+                }
+                CHECK(pt_deepseek_attn_lora_apply_bf16(lora, "wq_b", 1.0, 2, R, C, u * sr, sr, 0, C,
+                                                       sl.data(), err_buf, sizeof(err_buf)) == PT_OK,
+                      err_buf);
+                for (int l = 0; l < 2; l++) {
+                    CHECK(memcmp(&sl[(size_t)(l * sr * C)], &ref_w[(size_t)((l * R + u * sr) * C)],
+                                 (size_t)(sr * C) * sizeof(uint16_t)) == 0,
+                          "TP=4 row-sharded wq_b bit-exact match");
+                }
+            }
+        } else if (m == 3) { /* wo_b col-sharded */
+            const int sc = C / tp;
+            for (int u = 0; u < tp; u++) {
+                std::vector<uint16_t> sl((size_t)(2 * R * sc));
+                for (int l = 0; l < 2; l++) {
+                    for (int r = 0; r < R; r++) {
+                        memcpy(&sl[(size_t)((l * R + r) * sc)],
+                               &base_w[(size_t)((l * R + r) * C + u * sc)],
+                               (size_t)sc * sizeof(uint16_t));
+                    }
+                }
+                CHECK(pt_deepseek_attn_lora_apply_bf16(lora, "wo_b", 1.0, 2, R, C, 0, R, u * sc, sc,
+                                                       sl.data(), err_buf, sizeof(err_buf)) == PT_OK,
+                      err_buf);
+                for (int l = 0; l < 2; l++) {
+                    for (int r = 0; r < R; r++) {
+                        CHECK(memcmp(&sl[(size_t)((l * R + r) * sc)],
+                                     &ref_w[(size_t)((l * R + r) * C + u * sc)],
+                                     (size_t)sc * sizeof(uint16_t)) == 0,
+                              "TP=4 col-sharded wo_b bit-exact match");
+                    }
+                }
+            }
+        }
+    }
+    pt_deepseek_attn_lora_close(lora);
+
+    /* Fail-closed checks: forbidden MoE key & unpaired lora_A */
+    std::string bad_moe_path = std::string(tmp_dir) + "/bad_moe.safetensors";
+    std::vector<uint8_t> z16(16, 0);
+    CHECK(write_safetensors_file(
+              bad_moe_path,
+              "{\"layers.0.ffn.experts.0.w1.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}",
+              z16),
+          "write bad moe");
+    PtDeepseekAttnLora *bad_lora = NULL;
+    CHECK(pt_deepseek_attn_lora_open(bad_moe_path.c_str(), NULL, 1, &cfg, &bad_lora, NULL, err_buf, sizeof(err_buf)) == PT_ARGUMENT,
+          "MoE LoRA key must fail closed");
+
+    std::string unpaired_path = std::string(tmp_dir) + "/unpaired.safetensors";
+    std::vector<uint8_t> z_unp((size_t)(rank * 64 * 4), 0);
+    char unp_hdr[256];
+    snprintf(unp_hdr, sizeof(unp_hdr),
+             "{\"layers.0.attn.wkv.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[%d,64],\"data_offsets\":[0,%zu]}}",
+             rank, z_unp.size());
+    CHECK(write_safetensors_file(unpaired_path, unp_hdr, z_unp), "write unpaired");
+    CHECK(pt_deepseek_attn_lora_open(unpaired_path.c_str(), NULL, 1, &cfg, &bad_lora, NULL, err_buf, sizeof(err_buf)) == PT_ARGUMENT,
+          "unpaired lora_A must fail closed");
+
+    (void)unlink(good_path.c_str());
+    (void)unlink(bad_moe_path.c_str());
+    (void)unlink(unpaired_path.c_str());
+    (void)rmdir(tmp_dir);
+    return 0;
+}
+
 int main(void) {
     if (test_golden_encoding_parity() != 0) return 1;
     if (test_streaming_and_batch_dsml_parser() != 0) return 1;
     if (test_safetensors_loader_and_host_engram_gather() != 0) return 1;
     if (test_coax_deepseek_admit_c_abi() != 0) return 1;
-    fprintf(stderr, "[deepseek-v41-tpu-test] ALL GOLDEN ENCODING, STREAMING DSML, LOADER/ENGRAM, AND ADMIT TESTS PASSED (ASan/UBSan clean)\n");
+    if (test_attention_lora_fp64_bf16_merge() != 0) return 1;
+    fprintf(stderr, "[deepseek-v41-tpu-test] ALL GOLDEN ENCODING, STREAMING DSML, LOADER/ENGRAM, LORA FP64->BF16, AND ADMIT TESTS PASSED (ASan/UBSan clean)\n");
     return 0;
 }

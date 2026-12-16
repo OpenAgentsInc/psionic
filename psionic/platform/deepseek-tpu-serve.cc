@@ -756,6 +756,10 @@ struct Ds41PromMetrics {
 
 struct Ds41CliCfg {
     std::string model_dir;
+    std::string lora_safetensors_path;
+    double lora_scale = 1.0;
+    std::string model_id = "deepseek-v4.1-flash-1214";
+    std::string model_family = "deepseek_v41";
     std::string tokenizer_path;
     std::string engram_map_path;
     std::string engram_shard47_path;
@@ -1677,7 +1681,8 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     const char *bearer_ptr = nullptr;
     if (strncmp(eng.cfg.model_dir.c_str(), "gs://", 5) == 0 ||
         strncmp(eng.cfg.engram_shard47_path.c_str(), "gs://", 5) == 0 ||
-        strncmp(eng.cfg.engram_shard48_path.c_str(), "gs://", 5) == 0) {
+        strncmp(eng.cfg.engram_shard48_path.c_str(), "gs://", 5) == 0 ||
+        strncmp(eng.cfg.lora_safetensors_path.c_str(), "gs://", 5) == 0) {
         if (pt_gcs_fetch_access_token(gcs_tok, sizeof(gcs_tok), err_buf, sizeof(err_buf)) != PT_OK) {
             fprintf(stderr, "[psionic-deepseek-tpu] node %d GCS token fetch failed: %s\n",
                     eng.cfg.node_id, err_buf);
@@ -1838,6 +1843,10 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     lopts.bearer_token = bearer_ptr;
     lopts.seed_host_bytes = eng_host_load;
     lopts.coax_ops = &coax_ops;
+    lopts.lora_safetensors_path = eng.cfg.lora_safetensors_path.empty()
+                                      ? nullptr
+                                      : eng.cfg.lora_safetensors_path.c_str();
+    lopts.lora_scale = eng.cfg.lora_scale;
 
     st = pt_deepseek_tpu_stream_load(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.weights, err_buf, sizeof(err_buf));
 
@@ -2336,9 +2345,17 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
             return PT_ARGUMENT;
         }
     }
-    const char *mref = !eng.cfg.pylon_model_digest.empty() ? eng.cfg.pylon_model_digest.c_str()
-                                                           : (!eng.cfg.model_dir.empty() ? eng.cfg.model_dir.c_str() : "deepseek-v4.1-flash-1214");
-    psionic_l3_model_sha256_from_str(mref, eng.l3_model_sha32);
+    std::string mref_str = !eng.cfg.pylon_model_digest.empty()
+        ? eng.cfg.pylon_model_digest
+        : (!eng.cfg.model_dir.empty() ? eng.cfg.model_dir : std::string("deepseek-v4.1-flash-1214"));
+    if (eng.weights.has_lora && eng.weights.lora_sha256[0]) {
+        mref_str += ":lora:";
+        mref_str += eng.weights.lora_sha256;
+    } else if (!eng.cfg.lora_safetensors_path.empty()) {
+        mref_str += ":lora:";
+        mref_str += eng.cfg.lora_safetensors_path;
+    }
+    psionic_l3_model_sha256_from_str(mref_str.c_str(), eng.l3_model_sha32);
     if (!eng.cfg.l3_cache_dir.empty()) {
         bool is_rem = pt_gcs_is_remote_uri(eng.cfg.l3_cache_dir.c_str());
         if (is_rem) {
@@ -5454,10 +5471,18 @@ static int run_http_server(Ds41TpuEngine &eng) {
             if (hu >= 0) eng.prom.hbm_used_bytes.store(hu, std::memory_order_relaxed);
             if (hl >= 0) eng.prom.hbm_limit_bytes.store(hl, std::memory_order_relaxed);
             const char *chip_s = tpu_pylon_chip_str(bcfg.chip_tag);
-            char j[3072];
+            const std::string esc_model = MiniJson::escape(
+                eng.cfg.model_id.empty() ? "deepseek-v4.1-flash-1214" : eng.cfg.model_id);
+            const std::string esc_family = MiniJson::escape(
+                eng.cfg.model_family.empty() ? "deepseek_v41" : eng.cfg.model_family);
+            char lora_field[160] = {0};
+            if (eng.weights.has_lora && eng.weights.lora_sha256[0]) {
+                snprintf(lora_field, sizeof(lora_field), ",\"lora_sha256\":\"%s\"", eng.weights.lora_sha256);
+            }
+            char j[3328];
             snprintf(j, sizeof(j),
                      "{\"status\":\"%s\",\"ok\":%s,\"engine\":\"psionic-deepseek-tpu-serve\",\"zero_python\":true,"
-                     "\"model\":\"deepseek-v4.1-flash-1214\",\"model_family\":\"deepseek_v41\","
+                     "\"model\":\"%s\",\"model_family\":\"%s\"%s,"
                      "\"supports_completions\":false,\"supports_vision\":false,\"supports_dynamic_lora\":false,"
                      "\"role\":\"%s\",\"n_layers\":%lld,"
                      "\"backend\":\"psionic-tpu-zero-python\",\"device\":\"%s\","
@@ -5481,6 +5506,9 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      "\"pylon_ready\":%s}",
                      status_str,
                      (allow && is_ready && !is_draining) ? "true" : "false",
+                     esc_model.c_str(),
+                     esc_family.c_str(),
+                     lora_field,
                      eng.cfg.pd_role.c_str(),
                      (long long)eng.gcfg.n_layers,
                      eng.info.device_kind,
@@ -5540,24 +5568,38 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
         if (hreq.method == "GET" && hreq.path == "/v1/models") {
             long ts = (long)time(nullptr);
-            char j[2048];
-            snprintf(j, sizeof(j),
-                     "{\"object\":\"list\",\"data\":["
-                     "{\"id\":\"openagents/psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
-                     "{\"id\":\"psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
-                     "{\"id\":\"psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
-                     "{\"id\":\"openagents/psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
-                     "{\"id\":\"deepseek-v4.1-flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
-                     "{\"id\":\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
-                     "{\"id\":\"deepseek-v4.1-flash-1017\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld}"
-                     "]}",
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq,
-                     ts, (long long)eng.gcfg.max_seq);
+            char j[3072];
+            if (eng.cfg.model_family == "deepseek_v41_uncensored") {
+                snprintf(j, sizeof(j),
+                         "{\"object\":\"list\",\"data\":["
+                         "{\"id\":\"openagents/psionic-deepseek-v41-1214-uncensored\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"psionic-deepseek-v41-1214-uncensored\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"deepseek-v4.1-flash-1214-uncensored\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"benthecarman/DeepSeek-V4.1-Flash-1214-uncensored\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"benthecarman\",\"max_context_length\":%lld}"
+                         "]}",
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq);
+            } else {
+                snprintf(j, sizeof(j),
+                         "{\"object\":\"list\",\"data\":["
+                         "{\"id\":\"openagents/psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"psionic-deepseek-v41-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"openagents/psionic-deepseek-v41\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"openagents\",\"max_context_length\":%lld},"
+                         "{\"id\":\"deepseek-v4.1-flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
+                         "{\"id\":\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld},"
+                         "{\"id\":\"deepseek-v4.1-flash-1017\",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"deepseek-ai\",\"max_context_length\":%lld}"
+                         "]}",
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq,
+                         ts, (long long)eng.gcfg.max_seq);
+            }
             http_send_json(cfd, 200, "OK", j);
             close(cfd);
             continue;
@@ -6141,6 +6183,10 @@ static void print_usage(const char *argv0) {
     fprintf(stderr,
             "Usage: %s [options]\n"
             "  --model-dir <dir>              DeepSeek-V4.1-Flash-1214 checkpoint directory\n"
+            "  --lora-safetensors <uri>       Optional PEFT attention LoRA safetensors (local or gs://) merged in FP64 -> BF16\n"
+            "  --lora-scale <S>               LoRA merge scale multiplier (default 1.0)\n"
+            "  --model-id <id>                Model ID reported on /health (default deepseek-v4.1-flash-1214)\n"
+            "  --model-family <fam>           Model family reported on /health (default deepseek_v41)\n"
             "  --cache-dir <dir>              XLA executable cache directory\n"
             "  --no-cache                     Disable XLA executable disk cache\n"
             "  --tp <N>                       Attention/dense TP ways (default 8 on v7x)\n"
@@ -6180,6 +6226,10 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         auto need = [&](int n) -> bool { return i + n < argc; };
         if (a == "--model-dir" && need(1)) cfg.model_dir = argv[++i];
+        else if (a == "--lora-safetensors" && need(1)) cfg.lora_safetensors_path = argv[++i];
+        else if (a == "--lora-scale" && need(1)) cfg.lora_scale = strtod(argv[++i], nullptr);
+        else if (a == "--model-id" && need(1)) cfg.model_id = argv[++i];
+        else if (a == "--model-family" && need(1)) cfg.model_family = argv[++i];
         else if (a == "--tokenizer" && need(1)) cfg.tokenizer_path = argv[++i];
         else if (a == "--engram-map" && need(1)) cfg.engram_map_path = argv[++i];
         else if (a == "--engram-shard47" && need(1)) cfg.engram_shard47_path = argv[++i];
