@@ -1494,7 +1494,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v10",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v12",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1555,7 +1555,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v11",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v12",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -3177,8 +3177,23 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
     return 0;
 }
 
+static int32_t ds41_temp_to_slack_milli(double temp) {
+    if (!(temp > 0.0)) return 0;
+    double c = temp < 1.0 ? temp : 1.0;
+    int32_t sm = (int32_t)llround(c * 4000.0);
+    if (sm < 300) sm = 300;
+    if (sm > 2400) sm = 2400;
+    return sm;
+}
+
+static int32_t ds41_pack_draft_k_slack(int eff_k, int32_t slack_milli) {
+    int32_t k = eff_k < 0 ? 0 : (eff_k > 7 ? 7 : eff_k);
+    int32_t s = slack_milli > 0 ? slack_milli : 0;
+    return k | (s << 8);
+}
+
 /* Zero-cost suffix N-gram draft extension: when DSpark proposes 5 high-confidence tokens
-   d_1..d_5, extend d_6..d_7 from exact 4/3/2-gram matches in the prompt + generated prefix.
+   d_1..d_5, extend d_6..d_7 ONLY from exact 4/3-gram matches in the prompt + generated prefix.
    Strictly monotonic: d_1..d_5 are untouched, so n_acc(V=8) >= n_acc(V=6) always holds! */
 static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
                                            int32_t draft_ids_8[8], int base_k, int max_total_k) {
@@ -3190,7 +3205,7 @@ static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
     for (int i = hist_len - 1 - n_pre; i < hist_len - 1; i++) tail[tn++] = hist[i];
     for (int d = 0; d <= base_k && tn < 9; d++) tail[tn++] = draft_ids_8[d];
     const int want_ext = max_total_k - base_k;
-    for (int mlen = 4; mlen >= 2; mlen--) {
+    for (int mlen = 4; mlen >= 3; mlen--) {
         if (tn < mlen || hist_len <= mlen + 1) continue;
         const int32_t *pat = &tail[tn - mlen];
         const int min_i = std::max(0, hist_len - 4096);
@@ -3204,19 +3219,6 @@ static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
             }
         }
     }
-    const int32_t last_d = draft_ids_8[base_k];
-    if (last_d > 2 && hist_len >= 8) {
-        const int min_i1 = std::max(0, hist_len - 512);
-        for (int i = hist_len - 2; i >= min_i1; i--) {
-            if (hist[i] == last_d) {
-                int avail = std::min(want_ext, hist_len - (i + 1));
-                if (avail > 0) {
-                    for (int k = 0; k < avail; k++) draft_ids_8[base_k + 1 + k] = hist[i + 1 + k];
-                    return base_k + avail;
-                }
-            }
-        }
-    }
     return base_k;
 }
 
@@ -3224,7 +3226,7 @@ static PtStatus generate_real_sequence(
     Ds41TpuEngine &eng, uint64_t req_seq_id, const std::vector<int32_t> &prompt_ids,
     int cached_prefix, int max_new, bool stop_on_eos, DsV41StreamState *sse,
     Ds41GenResult &out_res, std::vector<Ds41TeacherTop128Record> *out_teacher,
-    bool allow_dspark = true, int think_budget = 0
+    bool allow_dspark = true, int think_budget = 0, int32_t slack_milli = 0
 ) {
     out_res = Ds41GenResult();
     if (prompt_ids.empty() || max_new < 1) return PT_ARGUMENT;
@@ -3503,14 +3505,15 @@ static PtStatus generate_real_sequence(
             double t_vf0 = now_ms();
             int32_t v_greedy[8] = { 0 };
             int32_t n_acc = 0;
+            const int32_t packed_mk = ds41_pack_draft_k_slack(max_k_allowed, slack_milli);
             if (use_pipe_fu) {
                 st = run_real_target_verify_and_followup(
-                    eng, 0, pos, max_k_allowed, draft_ids, verify_eng.data(), true,
+                    eng, 0, pos, packed_mk, draft_ids, verify_eng.data(), true,
                     v_greedy, &n_acc, pre_draft_ids,
                     eng.cfg.dspark_conf_threshold > 0.0 ? pre_draft_conf : nullptr);
             } else {
                 st = run_real_target_verify(
-                    eng, 0, pos, max_k_allowed, draft_ids, verify_eng.data(),
+                    eng, 0, pos, packed_mk, draft_ids, verify_eng.data(),
                     v_greedy, &n_acc, verify_taps.data(), want_trec ? verify_trecs : nullptr);
             }
             double verify_ms = now_ms() - t_vf0;
@@ -3682,7 +3685,9 @@ static PtStatus ds41_exec_dspark_round(
     int32_t cur_tok = payload_toks[hist_n];
     int32_t draft_ids[8] = { cur_tok, 0, 0, 0, 0, 0, 0, 0 };
     float draft_conf[5] = { 0 };
-    int eff_k = std::min(7, req_draft_k);
+    const int32_t slack_milli = (req_draft_k > 0) ? (req_draft_k >> 8) : 0;
+    const int base_req_k = (req_draft_k > 0) ? (req_draft_k & 255) : 0;
+    int eff_k = std::min(7, base_req_k);
     double t_dr0 = now_ms();
     PtStatus st = PT_OK;
     if (is_ngram || pre_draft) {
@@ -3717,13 +3722,14 @@ static PtStatus ds41_exec_dspark_round(
 
     double t_vf0 = now_ms();
     int32_t n_acc = 0;
+    const int32_t packed_dk = ds41_pack_draft_k_slack(eff_k, slack_milli);
     if (eng.exec_verify_fu != nullptr) {
         const bool want_dl = (out_greedy_8 != nullptr);
         const bool want_conf = want_dl && (eng.cfg.dspark_conf_threshold > 0.0);
         int32_t next_draft_6[6] = { 0 };
         float next_conf_5[5] = { 0.0f };
         st = run_real_target_verify_and_followup(
-            eng, sl, p, eff_k, draft_ids, veng.data(), want_dl,
+            eng, sl, p, packed_dk, draft_ids, veng.data(), want_dl,
             out_greedy_8, want_dl ? &n_acc : nullptr,
             want_dl ? next_draft_6 : nullptr, want_conf ? next_conf_5 : nullptr);
         double verify_ms = now_ms() - t_vf0;
@@ -3747,7 +3753,7 @@ static PtStatus ds41_exec_dspark_round(
     }
 
     std::vector<uint16_t> vtaps(8u * tap_u16, 0);
-    st = run_real_target_verify(eng, sl, p, eff_k, draft_ids, veng.data(),
+    st = run_real_target_verify(eng, sl, p, packed_dk, draft_ids, veng.data(),
                                 out_greedy_8, &n_acc, vtaps.data(), nullptr);
     double verify_ms = now_ms() - t_vf0;
     if (st != PT_OK) return st;
@@ -4100,9 +4106,17 @@ static void *ds41_batch_worker_main(void *varg) {
                     for (int d = 0; d < 7; d++) sp_pay.push_back(d < req_draft_k ? eng.slot_draft_ids[sl][d + 1] : 0);
                 }
 
+                float req_temp = 0.0f;
+                (void)ps_batch_get_sample_cfg(eng.batch_sched, it.req_id, &req_temp,
+                                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                int32_t req_slack_milli = eng.gcfg.fast_argmax_only
+                    ? ds41_temp_to_slack_milli((double)req_temp)
+                    : 0;
+                int32_t packed_req_k = ds41_pack_draft_k_slack(req_draft_k, req_slack_milli);
+
                 Ds41CoordCmd scmd = {
                     DS41_CMD_DSPARK_STEP, p, reset_kv ? 1 : 0, (int32_t)sp_pay.size(),
-                    is_ngram ? 1 : 0, 0, 0, sl, req_draft_k, use_pre_draft ? 1 : 0
+                    is_ngram ? 1 : 0, 0, 0, sl, packed_req_k, use_pre_draft ? 1 : 0
                 };
                 std::vector<std::string> no_stops;
                 bool bok = ds41_broadcast_cmd(eng, scmd, sp_pay, no_stops);
@@ -4110,7 +4124,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 int n_acc = 0, eff_k = req_draft_k;
                 double draft_ms = 0.0, verify_ms = 0.0;
                 PtStatus st = bok
-                    ? ds41_exec_dspark_round(eng, sl, p, req_draft_k, is_ngram, use_pre_draft, reset_kv,
+                    ? ds41_exec_dspark_round(eng, sl, p, packed_req_k, is_ngram, use_pre_draft, reset_kv,
                                              sp_pay.data(), (int)sp_pay.size(),
                                              v_greedy, &n_acc, &eff_k, &draft_ms, &verify_ms)
                     : PT_DEVICE;
@@ -4517,7 +4531,8 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
             PtStatus st = generate_real_sequence(
                 eng, eng.coord_seq, prompt_ids, cmd.cached_prefix, cmd.max_new,
                 cmd.stop_on_eos != 0, &worker_sse, res, nullptr,
-                cmd.allow_dspark != 0, cmd.think_budget);
+                (cmd.allow_dspark & 1) != 0, cmd.think_budget,
+                cmd.allow_dspark > 0 ? (cmd.allow_dspark >> 8) : 0);
             if (st != PT_OK) {
                 fprintf(stderr, "[psionic-deepseek-tpu] worker %d generation failed (%d): %s\n",
                         eng.cfg.node_id, (int)st, pt_log());
@@ -4764,7 +4779,7 @@ static void *ds41_http_batch_conn_main(void *varg) {
             if (iu->type == DSJ_BOOL) include_usage = iu->bval;
         }
     }
-    float temperature = 0.0f;
+    float temperature = 0.6f;
     if (const DsJsonVal *tv = root.get("temperature")) {
         if (tv->type == DSJ_NUM && tv->nval >= 0.0) temperature = (float)tv->nval;
     }
@@ -5357,7 +5372,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                         if (iu->type == DSJ_BOOL) include_usage = iu->bval;
                     }
                 }
-                double temperature = 0.0;
+                double temperature = 0.6;
                 if (const DsJsonVal *tv = root.get("temperature")) {
                     if (tv->type == DSJ_NUM && tv->nval >= 0.0) temperature = tv->nval;
                 }
@@ -5412,9 +5427,11 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     }
                 }
 
+                int32_t req_slack_milli = eng.gcfg.fast_argmax_only ? ds41_temp_to_slack_milli(temperature) : 0;
+                int32_t packed_allow = (req_allow_dspark ? 1 : 0) | (req_slack_milli << 8);
                 Ds41CoordCmd cmd = { DS41_CMD_GEN, max_toks, 1, (int32_t)prompt_ids.size(),
                                      (tm == "thinking") ? 1 : 0, 0, 0, l3_cached_prefix,
-                                     req_allow_dspark ? 1 : 0, eff_think_budget };
+                                     packed_allow, eff_think_budget };
                 if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) {
                     psionic_secure_zero(&req_tc, sizeof(req_tc));
                     eng.prom.inc_req(2);
@@ -5444,7 +5461,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 PtStatus gst = generate_real_sequence(
                     eng, eng.coord_seq, prompt_ids, l3_cached_prefix, max_toks, true, &sse, res,
                     eng.cfg.dump_top128_path.empty() ? nullptr : &teacher_recs,
-                    req_allow_dspark, eff_think_budget);
+                    req_allow_dspark, eff_think_budget, req_slack_milli);
 
                 pthread_mutex_lock(&eng.telem_mu);
                 eng.active_slots_live = 0;

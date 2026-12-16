@@ -396,6 +396,8 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             std::string mlir_vfu((const char *)buf.data(), (size_t)rvfu.written);
             CHECK(mlir_vfu.find("module @psionic_ds41_verify_and_followup") != std::string::npos);
             CHECK(mlir_vfu.find("tensor<15xi32>") != std::string::npos);
+            CHECK(mlir_vfu.find("@ds41_lm_head_verify") != std::string::npos);
+            CHECK(mlir_vfu.find("%emit_toks") != std::string::npos);
             CHECK(mlir_vfu.find("tf.aliasing_output = 6 : i32") != std::string::npos);
             if (compile_and_check_exec(mlir_vfu, (int)reps, 99, true, nullptr) != 0) return 1;
 
