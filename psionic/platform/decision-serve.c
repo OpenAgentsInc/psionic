@@ -524,59 +524,64 @@ static int tok_load(NdTokenizer *t, const char *path, int readout_id, int state_
 
 static int tok_encode_piece(const NdTokenizer *t, const char *bytes, size_t n, int32_t *out, int cap) {
     if (n == 0) return 0;
-    /* Map raw bytes -> ByteLevel symbols and run BPE merges. */
-    size_t max_parts = n;
-    char **parts = (char **)malloc(max_parts * sizeof(char *));
-    size_t *lens = (size_t *)malloc(max_parts * sizeof(size_t));
-    if (!parts || !lens) { free(parts); free(lens); return -1; }
-    size_t count = 0;
+    /* Map raw bytes -> contiguous ByteLevel UTF-8 buffer. Since BPE only merges adjacent
+     * spans, each token remains a contiguous slice [offs[i], offs[i]+lens[i]) — merging is
+     * simply lens[best_i] += lens[best_i+1] with ZERO per-merge malloc/memcpy! */
+    char stack_raw[512];
+    size_t stack_offs[128], stack_lens[128];
+    char stack_key[512];
+    size_t raw_cap = n * 4 + 1;
+    char *raw = raw_cap <= sizeof(stack_raw) ? stack_raw : (char *)malloc(raw_cap);
+    size_t *offs = n <= 128 ? stack_offs : (size_t *)malloc(n * sizeof(size_t));
+    size_t *lens = n <= 128 ? stack_lens : (size_t *)malloc(n * sizeof(size_t));
+    char *kbuf = (raw_cap + 2) <= sizeof(stack_key) ? stack_key : (char *)malloc(raw_cap + 2);
+    if (!raw || !offs || !lens || !kbuf) {
+        if (raw != stack_raw) free(raw);
+        if (offs != stack_offs) free(offs);
+        if (lens != stack_lens) free(lens);
+        if (kbuf != stack_key) free(kbuf);
+        return -1;
+    }
+    size_t pos = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char b = (unsigned char)bytes[i];
         size_t bl = t->byte_utf8_len[b];
-        parts[count] = (char *)malloc(bl + 1);
-        memcpy(parts[count], t->byte_utf8[b], bl);
-        parts[count][bl] = '\0';
-        lens[count] = bl;
-        count++;
+        offs[i] = pos;
+        lens[i] = bl;
+        memcpy(raw + pos, t->byte_utf8[b], bl);
+        pos += bl;
     }
-    StrBuf key = {0};
+    size_t count = n;
     while (count > 1) {
         int32_t best_rank = INT32_MAX;
         size_t best_i = (size_t)-1;
         for (size_t i = 0; i + 1 < count; i++) {
-            key.len = 0;
-            sb_append(&key, parts[i], lens[i]);
-            sb_addc(&key, '\x01');
-            sb_append(&key, parts[i + 1], lens[i + 1]);
-            int32_t r = sim_get(&t->merges, key.data, key.len);
+            size_t l0 = lens[i], l1 = lens[i + 1];
+            memcpy(kbuf, raw + offs[i], l0);
+            kbuf[l0] = '\x01';
+            memcpy(kbuf + l0 + 1, raw + offs[i + 1], l1);
+            int32_t r = sim_get(&t->merges, kbuf, l0 + 1 + l1);
             if (r >= 0 && r < best_rank) { best_rank = r; best_i = i; }
         }
         if (best_i == (size_t)-1) break;
-        size_t nl = lens[best_i] + lens[best_i + 1];
-        char *merged = (char *)malloc(nl + 1);
-        memcpy(merged, parts[best_i], lens[best_i]);
-        memcpy(merged + lens[best_i], parts[best_i + 1], lens[best_i + 1]);
-        merged[nl] = '\0';
-        free(parts[best_i]);
-        free(parts[best_i + 1]);
-        parts[best_i] = merged;
-        lens[best_i] = nl;
+        lens[best_i] += lens[best_i + 1];
         for (size_t j = best_i + 1; j + 1 < count; j++) {
-            parts[j] = parts[j + 1];
+            offs[j] = offs[j + 1];
             lens[j] = lens[j + 1];
         }
         count--;
     }
-    sb_free(&key);
     int written = 0;
     for (size_t i = 0; i < count; i++) {
-        int32_t id = sim_get(&t->vocab, parts[i], lens[i]);
+        int32_t id = sim_get(&t->vocab, raw + offs[i], lens[i]);
         if (id < 0) id = 0;
         if (written < cap) out[written] = id;
         written++;
-        free(parts[i]);
     }
-    free(parts); free(lens);
+    if (raw != stack_raw) free(raw);
+    if (offs != stack_offs) free(offs);
+    if (lens != stack_lens) free(lens);
+    if (kbuf != stack_key) free(kbuf);
     return written;
 }
 
