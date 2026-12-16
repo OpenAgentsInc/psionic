@@ -921,6 +921,7 @@ struct Ds41TpuEngine {
     int64_t slot_think_req_id[PS_BATCH_MAX_SLOTS] = {0};
     bool slot_in_think[PS_BATCH_MAX_SLOTS] = {false};
     int slot_close_idx[PS_BATCH_MAX_SLOTS] = {0};
+    int slot_ans_start_pos[PS_BATCH_MAX_SLOTS] = {0};
     int dspark_kv_owner_slot = -1;
     double ewma_one_dec_ms = 34.0;
     double last_draft_ms = 0.0;
@@ -1503,7 +1504,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v16",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v17",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1564,7 +1565,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v16",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v17",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -3278,10 +3279,10 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
 
 static int32_t ds41_temp_to_slack_milli(double temp) {
     if (!(temp > 0.0)) return 0;
-    double c = temp < 1.5 ? temp : 1.5;
-    int32_t sm = (int32_t)llround(c * 1400.0);
-    if (sm < 150) sm = 150;
-    if (sm > 1600) sm = 1600;
+    double c = temp < 1.2 ? temp : 1.2;
+    int32_t sm = (int32_t)llround(c * 3600.0);
+    if (sm < 250) sm = 250;
+    if (sm > 3600) sm = 3600;
     return sm;
 }
 
@@ -4117,6 +4118,7 @@ static void ds41_slot_reset_think(Ds41TpuEngine &eng, int sl) {
         eng.slot_think_req_id[sl] = 0;
         eng.slot_in_think[sl] = false;
         eng.slot_close_idx[sl] = 0;
+        eng.slot_ans_start_pos[sl] = 0;
     }
 }
 
@@ -4127,6 +4129,7 @@ static void ds41_slot_sync_req(Ds41TpuEngine &eng, const PsBatchWorkItem &it) {
         eng.slot_think_req_id[sl] = it.req_id;
         eng.slot_in_think[sl] = ((int)(intptr_t)it.user_ctx > 0);
         eng.slot_close_idx[sl] = 0;
+        eng.slot_ans_start_pos[sl] = it.prompt_len;
     }
 }
 
@@ -4148,7 +4151,7 @@ static bool ds41_slot_should_force_close(Ds41TpuEngine &eng, const PsBatchWorkIt
     return false;
 }
 
-static void ds41_slot_apply_emit_think(Ds41TpuEngine &eng, int sl, int close_n, bool force_close, int32_t &gtok) {
+static void ds41_slot_apply_emit_think(Ds41TpuEngine &eng, int sl, int next_pos, int close_n, bool force_close, int32_t &gtok) {
     if (sl < 0 || sl >= PS_BATCH_MAX_SLOTS) return;
     if (force_close && eng.slot_in_think[sl] && close_n > 0) {
         if (eng.slot_close_idx[sl] == 0) {
@@ -4158,10 +4161,12 @@ static void ds41_slot_apply_emit_think(Ds41TpuEngine &eng, int sl, int close_n, 
         if (eng.slot_close_idx[sl] >= close_n) {
             eng.slot_in_think[sl] = false;
             eng.slot_close_idx[sl] = 0;
+            eng.slot_ans_start_pos[sl] = next_pos + 1;
         }
     } else if (gtok == DS_V41_TOK_END_THINK) {
         eng.slot_in_think[sl] = false;
         eng.slot_close_idx[sl] = 0;
+        eng.slot_ans_start_pos[sl] = next_pos + 1;
     }
 }
 
@@ -4225,8 +4230,11 @@ static void *ds41_batch_worker_main(void *varg) {
                 } else {
                     eng.slot_toks[sl0][(size_t)plan.items[0].pos] = plan.items[0].pending_tok;
                 }
+                int phase_start0 = eng.slot_in_think[sl0]
+                    ? plan.items[0].prompt_len
+                    : std::max(plan.items[0].prompt_len, eng.slot_ans_start_pos[sl0]);
                 rep16_0 = ds41_count_gen_phrase_repeats(
-                    eng.slot_toks[sl0].data(), plan.items[0].prompt_len, plan.items[0].pos, 16);
+                    eng.slot_toks[sl0].data(), phase_start0, plan.items[0].pos, 16);
                 force_close0 = ds41_slot_should_force_close(eng, plan.items[0], close_n);
                 if (!force_close0 && eng.slot_in_think[sl0] && close_n > 0) {
                     int tb0 = (int)(intptr_t)plan.items[0].user_ctx;
@@ -4394,6 +4402,7 @@ static void *ds41_batch_worker_main(void *varg) {
                         if (gtok == DS_V41_TOK_END_THINK) {
                             eng.slot_in_think[sl] = false;
                             eng.slot_close_idx[sl] = 0;
+                            eng.slot_ans_start_pos[sl] = p + j + 2;
                         }
                         if ((int)eng.slot_toks[sl].size() <= p + j + 1) {
                             eng.slot_toks[sl].resize((size_t)(p + j + 2), gtok);
@@ -4471,8 +4480,8 @@ static void *ds41_batch_worker_main(void *varg) {
                             eng.dspark_kv_owner_slot = sl;
                         }
                         if (it.emit) {
-                            ds41_slot_apply_emit_think(eng, sl, close_n, false, gtok);
                             int end_p = it.pos + it.count;
+                            ds41_slot_apply_emit_think(eng, sl, end_p, close_n, false, gtok);
                             if ((int)eng.slot_toks[sl].size() <= end_p) eng.slot_toks[sl].resize((size_t)(end_p + 1), gtok);
                             else eng.slot_toks[sl][(size_t)end_p] = gtok;
                             bool fin = false;
@@ -4535,7 +4544,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 }
                 if (it.emit) {
                     bool fc1 = (n_items == 1) ? force_close0 : ds41_slot_should_force_close(eng, it, close_n);
-                    ds41_slot_apply_emit_think(eng, sl, close_n, fc1, gtok);
+                    ds41_slot_apply_emit_think(eng, sl, p + 1, close_n, fc1, gtok);
                     if ((int)eng.slot_toks[sl].size() <= p + 1) eng.slot_toks[sl].resize((size_t)(p + 2), gtok);
                     else eng.slot_toks[sl][(size_t)(p + 1)] = gtok;
                     bool fin = false;
@@ -4619,7 +4628,7 @@ static void *ds41_batch_worker_main(void *varg) {
                 if (it.emit) {
                     int32_t gtok = out_greedy[sl];
                     bool fc_b = ds41_slot_should_force_close(eng, it, close_n);
-                    ds41_slot_apply_emit_think(eng, sl, close_n, fc_b, gtok);
+                    ds41_slot_apply_emit_think(eng, sl, p_em + 1, close_n, fc_b, gtok);
                     if ((int)eng.slot_toks[sl].size() <= p_em + 1) {
                         eng.slot_toks[sl].resize((size_t)(p_em + 2), gtok);
                     }
