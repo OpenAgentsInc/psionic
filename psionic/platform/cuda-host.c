@@ -109,6 +109,8 @@ static struct {
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+    CUresult (*cuDevicePrimaryCtxRelease)(CUdevice);
+    CUresult (*cuDevicePrimaryCtxReset)(CUdevice);
     CUresult (*cuCtxSetCurrent)(CUcontext);
     CUresult (*cuCtxSynchronize)(void);
     CUresult (*cuMemGetInfo)(size_t *, size_t *);
@@ -207,6 +209,10 @@ static int load_cuda(void) {
     LOAD(g.cuda, cuDeviceGetName, "cuDeviceGetName");
     LOAD(g.cuda, cuDeviceGetAttribute, "cuDeviceGetAttribute");
     LOAD(g.cuda, cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
+    *(void **)&g.cuDevicePrimaryCtxRelease = pc_lib_symbol(g.cuda, "cuDevicePrimaryCtxRelease_v2");
+    if (!g.cuDevicePrimaryCtxRelease) *(void **)&g.cuDevicePrimaryCtxRelease = pc_lib_symbol(g.cuda, "cuDevicePrimaryCtxRelease");
+    *(void **)&g.cuDevicePrimaryCtxReset = pc_lib_symbol(g.cuda, "cuDevicePrimaryCtxReset_v2");
+    if (!g.cuDevicePrimaryCtxReset) *(void **)&g.cuDevicePrimaryCtxReset = pc_lib_symbol(g.cuda, "cuDevicePrimaryCtxReset");
     LOAD(g.cuda, cuCtxSetCurrent, "cuCtxSetCurrent");
     LOAD(g.cuda, cuCtxSynchronize, "cuCtxSynchronize");
     LOAD(g.cuda, cuMemGetInfo, "cuMemGetInfo_v2");
@@ -381,6 +387,21 @@ PcStatus pc_memory(size_t *free_bytes, size_t *total_bytes) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
     return check(g.cuMemGetInfo(free_bytes, total_bytes), "cuMemGetInfo");
+}
+
+PcStatus pc_reset_context(void) {
+    if (!g.ready) return PC_OK;
+    pc_ensure_ctx();
+    if (g.cuCtxSynchronize) (void)g.cuCtxSynchronize();
+    if (g.cuDevicePrimaryCtxReset) {
+        (void)g.cuDevicePrimaryCtxReset(g.device);
+    } else if (g.cuDevicePrimaryCtxRelease) {
+        (void)g.cuDevicePrimaryCtxRelease(g.device);
+    }
+    g.context = NULL;
+    pc_tls_ctx = NULL;
+    g.ready = 0;
+    return PC_OK;
 }
 
 int pc_has_nvrtc(void) {

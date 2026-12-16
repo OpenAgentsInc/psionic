@@ -20,11 +20,49 @@ typedef struct {
 
 typedef DsMetalStreamImpl *DsGpuStream;
 typedef PmArg DsGpuArg;
+typedef void *DsGpuGraph;
 
 static void ds_set_err(const char *fmt, ...);
 
 const char *ds_backend_name(void) {
     return pm_is_m4() ? "metal4" : "metal";
+}
+
+DsStatus ds_gpu_prewarm(void) {
+    return DS_OK;
+}
+
+DsStatus ds_gpu_reset_context(void) {
+    return DS_OK;
+}
+
+static int dsg_supports_graph_capture(void) {
+    return 0;
+}
+
+static int dsg_cuda_fast_tiling(void) {
+    return 0;
+}
+
+static DsStatus dsg_capture_begin(DsGpuStream st) {
+    (void)st;
+    return DS_ERR_ADMIT;
+}
+
+static DsStatus dsg_capture_end(DsGpuStream st, DsGpuGraph *g_out) {
+    (void)st;
+    if (g_out) *g_out = NULL;
+    return DS_ERR_ADMIT;
+}
+
+static DsStatus dsg_graph_replay(DsGpuGraph g_exec, DsGpuStream st) {
+    (void)g_exec;
+    (void)st;
+    return DS_ERR_ADMIT;
+}
+
+static void dsg_graph_free(DsGpuGraph g_exec) {
+    (void)g_exec;
 }
 
 static DsStatus dsg_open_device(size_t *total_bytes_out, int *unified_out) {
@@ -77,9 +115,10 @@ static void dsg_stream_destroy(DsGpuStream st) {
 }
 
 static DsStatus dsg_alloc(size_t bytes, DsGpuBuf *buf_out) {
-    PmStatus ps = pm_alloc(bytes > 0 ? bytes : 16u, buf_out);
+    size_t aligned = ((bytes > 0 ? bytes : 16u) + 15u) & ~(size_t)15u;
+    PmStatus ps = pm_alloc(aligned, buf_out);
     if (ps != PM_OK) {
-        ds_set_err("pm_alloc(%zu) failed: %s", bytes, pm_log());
+        ds_set_err("pm_alloc(%zu) failed: %s", aligned, pm_log());
         return DS_ERR_MEMORY;
     }
     return DS_OK;
@@ -87,6 +126,27 @@ static DsStatus dsg_alloc(size_t bytes, DsGpuBuf *buf_out) {
 
 static void dsg_free(DsGpuBuf buf) {
     if (buf) (void)pm_free(buf);
+}
+
+static DsStatus dsg_zero_buf(DsGpuBuf dst, size_t bytes, DsGpuStream st) {
+    DsStatus ds = dsg_sync(st);
+    if (ds != DS_OK) return ds;
+    if (dst && bytes > 0) {
+        uint8_t *p = (uint8_t *)pm_contents(dst);
+        if (!p) return DS_ERR_MEMORY;
+        memset(p, 0, bytes);
+    }
+    return DS_OK;
+}
+
+static void *dsg_host_alloc(size_t bytes, int *pinned_out) {
+    if (pinned_out) *pinned_out = 0;
+    return calloc(1, bytes > 0 ? bytes : 16u);
+}
+
+static void dsg_host_free(void *p, int pinned) {
+    (void)pinned;
+    free(p);
 }
 
 static DsStatus dsg_upload(DsGpuBuf dst, size_t dst_off, const void *src, size_t bytes, DsGpuStream st) {
@@ -107,6 +167,18 @@ static DsStatus dsg_download(void *dst, DsGpuBuf src, size_t src_off, size_t byt
         const uint8_t *p = (const uint8_t *)pm_contents(src);
         if (!p) return DS_ERR_MEMORY;
         memcpy(dst, p + src_off, bytes);
+    }
+    return DS_OK;
+}
+
+static DsStatus dsg_copy_d2d(DsGpuBuf dst, size_t dst_off, DsGpuBuf src, size_t src_off, size_t bytes, DsGpuStream st) {
+    DsStatus ds = dsg_sync(st);
+    if (ds != DS_OK) return ds;
+    if (bytes > 0) {
+        uint8_t *dp = (uint8_t *)pm_contents(dst);
+        const uint8_t *sp = (const uint8_t *)pm_contents(src);
+        if (!dp || !sp) return DS_ERR_MEMORY;
+        memmove(dp + dst_off, sp + src_off, bytes);
     }
     return DS_OK;
 }
@@ -183,6 +255,19 @@ static void dsg_unload_count(DsGpuModule mod, DsGpuKernel *kernels, int count) {
         if (kernels[i]) { (void)pm_kernel_free(kernels[i]); kernels[i] = NULL; }
     }
     if (mod) (void)pm_unload(mod);
+}
+
+static uint64_t dsg_buf_u64(DsGpuBuf buf, size_t byte_off) {
+    (void)buf; (void)byte_off; return 0ULL;
+}
+
+static void dsg_try_load_pp_sg(DsGpuModule mod, DsGpuKernel *k_out) {
+    (void)mod; *k_out = NULL;
+}
+
+static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
+    (void)mod;
+    for (int i = 0; i < 8; i++) out[i] = NULL;
 }
 
 #define dsg_compile(img, len, mod_out, k_out) dsg_compile_named((img), (len), G_DSK_NAMES, DSK_COUNT, (mod_out), (k_out))

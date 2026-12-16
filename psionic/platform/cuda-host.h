@@ -74,6 +74,8 @@ typedef struct {
 } PcArg;
 
 PcStatus pc_open(PcDeviceInfo *info);
+/* Reset primary CUDA context (and Confidential Computing SPDM session keys) when idle. */
+PcStatus pc_reset_context(void);
 const char *pc_log(void); /* the last error or compiler log */
 PcStatus pc_memory(size_t *free_bytes, size_t *total_bytes);
 int pc_has_nvrtc(void); /* 1 if NVRTC runtime library is loadable, 0 otherwise */
