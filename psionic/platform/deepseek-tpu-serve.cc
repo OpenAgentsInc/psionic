@@ -927,6 +927,8 @@ struct Ds41TpuEngine {
     int bcast_peer_fds[64];
     int bcast_worker_fd = -1;
     bool bcast_ready = false;
+    PtReplicatedBuffer zero_eng_v8 = { 0, nullptr };
+    bool zero_eng_v8_ready = false;
 
     Ds41TpuEngine() {
         for (int i = 0; i < 64; i++) bcast_peer_fds[i] = -1;
@@ -1013,6 +1015,10 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
         (void)pt_replicated_destroy(&eng.kv_state);
         (void)pt_replicated_destroy(&eng.kv_delta);
         eng.kv_initialized = false;
+    }
+    if (eng.zero_eng_v8_ready) {
+        (void)pt_replicated_destroy(&eng.zero_eng_v8);
+        eng.zero_eng_v8_ready = false;
     }
     if (eng.exec_ici_gate)    { (void)pt_executable_destroy(eng.exec_ici_gate);    eng.exec_ici_gate = nullptr; }
     if (eng.exec_kv_gate)     { (void)pt_executable_destroy(eng.exec_kv_gate);     eng.exec_kv_gate = nullptr; }
@@ -1494,7 +1500,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v12",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v13",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1555,7 +1561,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v12",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v13",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -2830,12 +2836,57 @@ static PtStatus run_real_target_verify(
     memset(&b_tok, 0, sizeof(b_tok));
     memset(&b_spk, 0, sizeof(b_spk));
     memset(&b_eng, 0, sizeof(b_eng));
+    bool eng_borrowed_tail = false;
+    bool eng_borrowed_d0 = false;
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_8, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
-    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
+    if (st == PT_OK) {
+        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
+            const int64_t d_eng[4] = { 8, 2, 24, 256 };
+            const size_t need_u16 = 8u * 2u * 24u * 256u;
+            if (!eng.zero_eng_v8_ready) {
+                std::vector<uint16_t> zvec(need_u16, 0);
+                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &eng.zero_eng_v8);
+                if (st == PT_OK) eng.zero_eng_v8_ready = true;
+            }
+            if (st == PT_OK) {
+                bool any_nz = false;
+                const uint64_t *w64 = (const uint64_t *)engram_8_2_24_256;
+                for (size_t wi = 0; wi < (need_u16 * 2u) / 8u; wi++) {
+                    if (w64[wi] != 0ULL) { any_nz = true; break; }
+                }
+                b_eng.dev = (PtBuffer *)calloc(eng.n_local, sizeof(PtBuffer));
+                if (!b_eng.dev) {
+                    st = PT_MEMORY;
+                } else {
+                    b_eng.num_devices = eng.n_local;
+                    eng_borrowed_tail = true;
+                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = eng.zero_eng_v8.dev[d];
+                    if (!any_nz) {
+                        b_eng.dev[0] = eng.zero_eng_v8.dev[0];
+                        eng_borrowed_d0 = true;
+                    } else {
+                        st = pt_upload_buffer(0, engram_8_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng.dev[0]);
+                    }
+                }
+            }
+        } else {
+            st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
+        }
+    }
+    auto destroy_b_eng = [&]() {
+        if (eng_borrowed_tail) {
+            if (!eng_borrowed_d0 && b_eng.dev && b_eng.dev[0]) (void)pt_buffer_destroy(b_eng.dev[0]);
+            free(b_eng.dev);
+            b_eng.dev = nullptr;
+            b_eng.num_devices = 0;
+        } else {
+            (void)pt_replicated_destroy(&b_eng);
+        }
+    };
     if (st != PT_OK) {
-        (void)pt_replicated_destroy(&b_eng);
+        destroy_b_eng();
         (void)pt_replicated_destroy(&b_spk);
         (void)pt_replicated_destroy(&b_tok);
         return st;
@@ -2891,7 +2942,7 @@ static PtStatus run_real_target_verify(
         if (!eng.gcfg.donate_kv && o >= 4 && o <= 7) continue;
         (void)pt_replicated_destroy(&outs_s[o]);
     }
-    (void)pt_replicated_destroy(&b_eng);
+    destroy_b_eng();
     (void)pt_replicated_destroy(&b_spk);
     (void)pt_replicated_destroy(&b_tok);
     return st;
@@ -2912,12 +2963,57 @@ static PtStatus run_real_target_verify_and_followup(
     memset(&b_tok, 0, sizeof(b_tok));
     memset(&b_spk, 0, sizeof(b_spk));
     memset(&b_eng, 0, sizeof(b_eng));
+    bool eng_borrowed_tail = false;
+    bool eng_borrowed_d0 = false;
 
     PtStatus st = pt_upload_replicated(eng.n_local, tok_ids_8, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
     if (st == PT_OK) st = pt_upload_replicated(eng.n_local, spk, PJRT_Buffer_Type_S32, d_spk, 1, &b_spk);
-    if (st == PT_OK) st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
+    if (st == PT_OK) {
+        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
+            const int64_t d_eng[4] = { 8, 2, 24, 256 };
+            const size_t need_u16 = 8u * 2u * 24u * 256u;
+            if (!eng.zero_eng_v8_ready) {
+                std::vector<uint16_t> zvec(need_u16, 0);
+                st = pt_upload_replicated(eng.n_local, zvec.data(), PJRT_Buffer_Type_BF16, d_eng, 4, &eng.zero_eng_v8);
+                if (st == PT_OK) eng.zero_eng_v8_ready = true;
+            }
+            if (st == PT_OK) {
+                bool any_nz = false;
+                const uint64_t *w64 = (const uint64_t *)engram_8_2_24_256;
+                for (size_t wi = 0; wi < (need_u16 * 2u) / 8u; wi++) {
+                    if (w64[wi] != 0ULL) { any_nz = true; break; }
+                }
+                b_eng.dev = (PtBuffer *)calloc(eng.n_local, sizeof(PtBuffer));
+                if (!b_eng.dev) {
+                    st = PT_MEMORY;
+                } else {
+                    b_eng.num_devices = eng.n_local;
+                    eng_borrowed_tail = true;
+                    for (size_t d = 1; d < eng.n_local; d++) b_eng.dev[d] = eng.zero_eng_v8.dev[d];
+                    if (!any_nz) {
+                        b_eng.dev[0] = eng.zero_eng_v8.dev[0];
+                        eng_borrowed_d0 = true;
+                    } else {
+                        st = pt_upload_buffer(0, engram_8_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng.dev[0]);
+                    }
+                }
+            }
+        } else {
+            st = ds41_upload_engram_arg(eng, 8, engram_8_2_24_256, &b_eng);
+        }
+    }
+    auto destroy_b_eng = [&]() {
+        if (eng_borrowed_tail) {
+            if (!eng_borrowed_d0 && b_eng.dev && b_eng.dev[0]) (void)pt_buffer_destroy(b_eng.dev[0]);
+            free(b_eng.dev);
+            b_eng.dev = nullptr;
+            b_eng.num_devices = 0;
+        } else {
+            (void)pt_replicated_destroy(&b_eng);
+        }
+    };
     if (st != PT_OK) {
-        (void)pt_replicated_destroy(&b_eng);
+        destroy_b_eng();
         (void)pt_replicated_destroy(&b_spk);
         (void)pt_replicated_destroy(&b_tok);
         return st;
@@ -2967,7 +3063,7 @@ static PtStatus run_real_target_verify_and_followup(
     }
 
     for (int o = 0; o < (eng.gcfg.donate_kv ? 7 : 2); o++) (void)pt_replicated_destroy(&outs_s[o]);
-    (void)pt_replicated_destroy(&b_eng);
+    destroy_b_eng();
     (void)pt_replicated_destroy(&b_spk);
     (void)pt_replicated_destroy(&b_tok);
     return st;
@@ -3161,7 +3257,7 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
     if (out_conf) *out_conf = 0.0;
     int n = (int)hist.size();
     if (n < 8 || max_k < 1) return 0;
-    for (int mlen = 4; mlen >= 3; mlen--) {
+    for (int mlen = 4; mlen >= 2; mlen--) {
         if (n <= mlen + max_k) continue;
         const int32_t *pat = &hist[(size_t)(n - mlen)];
         for (int i = n - mlen - 1; i >= std::max(0, n - 4096); i--) {
@@ -3180,9 +3276,9 @@ static int propose_suffix_ngram_local(const std::vector<int32_t> &hist, int max_
 static int32_t ds41_temp_to_slack_milli(double temp) {
     if (!(temp > 0.0)) return 0;
     double c = temp < 1.0 ? temp : 1.0;
-    int32_t sm = (int32_t)llround(c * 4000.0);
+    int32_t sm = (int32_t)llround(c * 4500.0);
     if (sm < 300) sm = 300;
-    if (sm > 2400) sm = 2400;
+    if (sm > 2800) sm = 2800;
     return sm;
 }
 
@@ -3205,7 +3301,7 @@ static int extend_dspark_with_suffix_ngram(const int32_t *hist, int hist_len,
     for (int i = hist_len - 1 - n_pre; i < hist_len - 1; i++) tail[tn++] = hist[i];
     for (int d = 0; d <= base_k && tn < 9; d++) tail[tn++] = draft_ids_8[d];
     const int want_ext = max_total_k - base_k;
-    for (int mlen = 4; mlen >= 3; mlen--) {
+    for (int mlen = 4; mlen >= 2; mlen--) {
         if (tn < mlen || hist_len <= mlen + 1) continue;
         const int32_t *pat = &tail[tn - mlen];
         const int min_i = std::max(0, hist_len - 4096);
