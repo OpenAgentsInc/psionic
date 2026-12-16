@@ -5633,6 +5633,12 @@ tpu_ds41_emit_batched_attn_fn_impl :: (out:[]u8,w:[]TpuMlirWriter,c:TpuDs41Confi
         idx_slot=n_sl;
     }
 
+    comp_cur3:=tpu_ds41_dsl4_to_3(out,w,"%kvs_pf#0",tpu_ssa_name(s1[..],kv_slot),z0_s,4,1,C,d,"bf16");
+    comp_cur:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,comp_cur);tpu_w_str(out,w," = stablehlo.reshape ");
+    tpu_w_ssa(out,w,comp_cur3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,1,C,d,"bf16");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,C,d,"bf16");tpu_w_str(out,w,"\n");
+
     c1_s:=tpu_fresh(w);
     tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,c1_s);tpu_w_str(out,w," = stablehlo.constant dense<1> : ");tpu_w_tensor1(out,w,S,"i32");tpu_w_str(out,w,"\n");
     p1_s:=tpu_fresh(w);
@@ -5738,11 +5744,6 @@ tpu_ds41_emit_batched_attn_fn_impl :: (out:[]u8,w:[]TpuMlirWriter,c:TpuDs41Confi
     tpu_w_str(out,w,"    %attn_ctx = \"stablehlo.if\"(");tpu_w_ssa(out,w,use_comp);tpu_w_str(out,w,") ({\n");
     sel_kv_bf:=tpu_fresh(w);
     tpu_w_str(out,w,"      ");tpu_w_ssa(out,w,sel_kv_bf);tpu_w_str(out,w," = \"stablehlo.if\"(");tpu_w_ssa(out,w,cl_gt_k);tpu_w_str(out,w,") ({\n");
-    comp_cur3:=tpu_ds41_dsl4_to_3(out,w,"%kvs_pf#0",tpu_ssa_name(s1[..],kv_slot),z0_s,4,1,C,d,"bf16");
-    comp_cur:=tpu_fresh(w);
-    tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,comp_cur);tpu_w_str(out,w," = stablehlo.reshape ");
-    tpu_w_ssa(out,w,comp_cur3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,1,C,d,"bf16");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,C,d,"bf16");tpu_w_str(out,w,"\n");
     sr3:=tpu_fresh(w);
     tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,sr3);tpu_w_str(out,w," = stablehlo.reshape %idx_res#0 : (");
     tpu_w_tensor2(out,w,S,K_sp,"i32");
@@ -5755,8 +5756,7 @@ tpu_ds41_emit_batched_attn_fn_impl :: (out:[]u8,w:[]TpuMlirWriter,c:TpuDs41Confi
     tpu_w_tensor2(out,w,C,d,"bf16");tpu_w_str(out,w,", ");tpu_w_tensor3(out,w,S,K_sp,1,"i32");
     tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,S,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
     tpu_w_str(out,w,"        stablehlo.return ");tpu_w_ssa(out,w,g_kv);tpu_w_str(out,w," : ");tpu_w_tensor3(out,w,S,K_sp,d,"bf16");tpu_w_str(out,w,"\n      }, {\n");
-    c512_4:=tpu_fresh(w);tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,c512_4);tpu_w_str(out,w," = stablehlo.dynamic_slice %kvs_pf#0, ");tpu_w_ssa(out,w,kv_slot);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", sizes = [1, 1, ");tpu_w_int(out,w,K_sp);tpu_w_str(out,w,", ");tpu_w_int(out,w,d);tpu_w_str(out,w,"] : (");tpu_ds41_w_t4(out,w,4,1,C,d,"bf16");tpu_w_str(out,w,", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ");tpu_ds41_w_t4(out,w,1,1,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
-    c512_2:=tpu_fresh(w);tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,c512_2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,c512_4);tpu_w_str(out,w," : (");tpu_ds41_w_t4(out,w,1,1,K_sp,d,"bf16");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
+    c512_2:=tpu_fresh(w);tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,c512_2);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,comp_cur);tpu_w_str(out,w,") {start_indices = array<i64: 0, 0>, limit_indices = array<i64: ");tpu_w_int(out,w,K_sp);tpu_w_str(out,w,", ");tpu_w_int(out,w,d);tpu_w_str(out,w,">, strides = array<i64: 1, 1>} : (");tpu_w_tensor2(out,w,C,d,"bf16");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
     c512_3:=tpu_fresh(w);tpu_w_str(out,w,"        ");tpu_w_ssa(out,w,c512_3);tpu_w_str(out,w," = stablehlo.broadcast_in_dim ");tpu_w_ssa(out,w,c512_2);tpu_w_str(out,w,", dims = [1, 2] : (");tpu_w_tensor2(out,w,K_sp,d,"bf16");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,S,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
     tpu_w_str(out,w,"        stablehlo.return ");tpu_w_ssa(out,w,c512_3);tpu_w_str(out,w," : ");tpu_w_tensor3(out,w,S,K_sp,d,"bf16");tpu_w_str(out,w,"\n      }) : (tensor<i1>) -> ");tpu_w_tensor3(out,w,S,K_sp,d,"bf16");tpu_w_str(out,w,"\n");
     cl_k:=tpu_fresh(w);
@@ -8090,10 +8090,10 @@ tpu_ds41_emit_target_verify_module :: (
 
 // ---- 8. 3-Layer DSpark Block-5 Drafter/Verifier & Execution Gate Modules ----
 
-// Global argmax over vocab-sharded logits [b, vl] f32 across reps -> [b, 1] i32.
+// Global argmax + exact online-softmax top-1 probability over vocab-sharded logits [b, vl] f32 -> ([b, 1] i32, [b, 1] f32).
 tpu_ds41_emit_global_argmax_fn :: (out:[]u8,w:[]TpuMlirWriter,b:int,vl:int,reps:int) #effects(all) {
     tpu_w_str(out,w,"  func.func private @ds41_global_argmax(%logits: ");
-    tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w," {\n");
+    tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,") -> (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") {\n");
     w[0].next_id=0;
 
     io:=tpu_fresh(w);
@@ -8124,68 +8124,54 @@ tpu_ds41_emit_global_argmax_fn :: (out:[]u8,w:[]TpuMlirWriter,b:int,vl:int,reps:
     tpu_ds41_emit_argmax_4op(out,w,"%logits",tpu_ssa_name(s_g[..],gidx),b,vl,lv_arr[..],li_arr[..]);
     lv:=lv_arr[0];
     li:=li_arr[0];
+    lvb:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lvb);tpu_w_str(out,w," = stablehlo.broadcast_in_dim ");tpu_w_ssa(out,w,lv);tpu_w_str(out,w,", dims = [0, 1] : (");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,"\n");
+    shf:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,shf);tpu_w_str(out,w," = stablehlo.subtract %logits, ");tpu_w_ssa(out,w,lvb);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,"\n");
+    ex:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ex);tpu_w_str(out,w," = stablehlo.exponential ");tpu_w_ssa(out,w,shf);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,"\n");
+    z0f:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,z0f);tpu_w_str(out,w," = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    lz1:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lz1);tpu_w_str(out,w," = stablehlo.reduce(");tpu_w_ssa(out,w,ex);tpu_w_str(out,w," init: ");tpu_w_ssa(out,w,z0f);tpu_w_str(out,w,") applies stablehlo.add across dimensions = [1] : (");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,", tensor<f32>) -> ");tpu_w_tensor1(out,w,b,"f32");tpu_w_str(out,w,"\n");
+    lz:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lz);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,lz1);tpu_w_str(out,w," : (");tpu_w_tensor1(out,w,b,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
+    c1f:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,c1f);tpu_w_str(out,w," = stablehlo.constant dense<1.0> : ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
 
     if reps==1 {
-        tpu_w_str(out,w,"    return ");tpu_w_ssa(out,w,li);tpu_w_str(out,w," : ");
-        tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,"\n  }\n");
+        pt1:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,pt1);tpu_w_str(out,w," = stablehlo.divide ");tpu_w_ssa(out,w,c1f);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,lz);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
+        tpu_w_str(out,w,"    return ");tpu_w_ssa(out,w,li);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,pt1);tpu_w_str(out,w," : ");
+        tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n  }\n");
         return;
     }
 
-    lvu:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lvu);tpu_w_str(out,w," = stablehlo.bitcast_convert ");
-    tpu_w_ssa(out,w,lv);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,"\n");
-    liu:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,liu);tpu_w_str(out,w," = stablehlo.bitcast_convert ");
-    tpu_w_ssa(out,w,li);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,"\n");
-    pk:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,pk);tpu_w_str(out,w," = stablehlo.concatenate ");
-    tpu_w_ssa(out,w,lvu);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,liu);tpu_w_str(out,w,", dim = 1 : (");
-    tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,2,"ui32");tpu_w_str(out,w,"\n");
+    lvu:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lvu);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,lv);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,"\n");
+    liu:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,liu);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,li);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,"\n");
+    lzu:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,lzu);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,lz);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,"\n");
+    pk:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,pk);tpu_w_str(out,w," = stablehlo.concatenate ");tpu_w_ssa(out,w,lvu);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,liu);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,lzu);tpu_w_str(out,w,", dim = 1 : (");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,3,"ui32");tpu_w_str(out,w,"\n");
 
-    ag:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ag);tpu_w_str(out,w," = \"stablehlo.all_gather\"(");
-    tpu_w_ssa(out,w,pk);tpu_w_str(out,w,") {all_gather_dim = 1 : i64, ");tpu_w_replica_groups(out,w,reps);
-    tpu_w_str(out,w,"} : (");tpu_w_tensor2(out,w,b,2,"ui32");tpu_w_str(out,w,") -> ");
-    tpu_w_tensor2(out,w,b,2*reps,"ui32");tpu_w_str(out,w,"\n");
-    ag3:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ag3);tpu_w_str(out,w," = stablehlo.reshape ");
-    tpu_w_ssa(out,w,ag);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,2*reps,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,2,"ui32");tpu_w_str(out,w,"\n");
+    ag:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ag);tpu_w_str(out,w," = \"stablehlo.all_gather\"(");tpu_w_ssa(out,w,pk);tpu_w_str(out,w,") {all_gather_dim = 1 : i64, ");tpu_w_replica_groups(out,w,reps);tpu_w_str(out,w,"} : (");tpu_w_tensor2(out,w,b,3,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,3*reps,"ui32");tpu_w_str(out,w,"\n");
+    ag3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ag3);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,ag);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,3*reps,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,3,"ui32");tpu_w_str(out,w,"\n");
 
-    gv3:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gv3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,ag3);
-    tpu_w_str(out,w,") {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: ");
-    tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,reps);tpu_w_str(out,w,", 1>, strides = array<i64: 1, 1, 1>} : (");
-    tpu_w_tensor3(out,w,b,reps,2,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,"\n");
-    gv2:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gv2);tpu_w_str(out,w," = stablehlo.reshape ");
-    tpu_w_ssa(out,w,gv3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,reps,1,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,"\n");
-    gvf:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gvf);tpu_w_str(out,w," = stablehlo.bitcast_convert ");
-    tpu_w_ssa(out,w,gv2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,reps,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
+    gv3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gv3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,ag3);tpu_w_str(out,w,") {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: ");tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,reps);tpu_w_str(out,w,", 1>, strides = array<i64: 1, 1, 1>} : (");tpu_w_tensor3(out,w,b,reps,3,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,"\n");
+    gv2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gv2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,gv3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,"\n");
+    gvf:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gvf);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,gv2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
 
-    gi3:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gi3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,ag3);
-    tpu_w_str(out,w,") {start_indices = array<i64: 0, 0, 1>, limit_indices = array<i64: ");
-    tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,reps);tpu_w_str(out,w,", 2>, strides = array<i64: 1, 1, 1>} : (");
-    tpu_w_tensor3(out,w,b,reps,2,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,"\n");
-    gi2:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gi2);tpu_w_str(out,w," = stablehlo.reshape ");
-    tpu_w_ssa(out,w,gi3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,reps,1,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,"\n");
-    gii:=tpu_fresh(w);
-    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gii);tpu_w_str(out,w," = stablehlo.bitcast_convert ");
-    tpu_w_ssa(out,w,gi2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,reps,"ui32");
-    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"i32");tpu_w_str(out,w,"\n");
+    gi3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gi3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,ag3);tpu_w_str(out,w,") {start_indices = array<i64: 0, 0, 1>, limit_indices = array<i64: ");tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,reps);tpu_w_str(out,w,", 2>, strides = array<i64: 1, 1, 1>} : (");tpu_w_tensor3(out,w,b,reps,3,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,"\n");
+    gi2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gi2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,gi3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,"\n");
+    gii:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gii);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,gi2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"i32");tpu_w_str(out,w,"\n");
+
+    gz3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gz3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,ag3);tpu_w_str(out,w,") {start_indices = array<i64: 0, 0, 2>, limit_indices = array<i64: ");tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,reps);tpu_w_str(out,w,", 3>, strides = array<i64: 1, 1, 1>} : (");tpu_w_tensor3(out,w,b,reps,3,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,"\n");
+    gz2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gz2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,gz3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,reps,1,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,"\n");
+    gzf:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gzf);tpu_w_str(out,w," = stablehlo.bitcast_convert ");tpu_w_ssa(out,w,gz2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,reps,"ui32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
 
     s_gv:[32]u8;s_gi:[32]u8;gv_arr:[1]int;gi_arr:[1]int;
     tpu_ds41_emit_argmax_4op(out,w,tpu_ssa_name(s_gv[..],gvf),tpu_ssa_name(s_gi[..],gii),b,reps,gv_arr[..],gi_arr[..]);
+    best_v:=gv_arr[0];
     best:=gi_arr[0];
-    tpu_w_str(out,w,"    return ");tpu_w_ssa(out,w,best);tpu_w_str(out,w," : ");
-    tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,"\n  }\n");
+    bvb:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,bvb);tpu_w_str(out,w," = stablehlo.broadcast_in_dim ");tpu_w_ssa(out,w,best_v);tpu_w_str(out,w,", dims = [0, 1] : (");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
+    gsh:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gsh);tpu_w_str(out,w," = stablehlo.subtract ");tpu_w_ssa(out,w,gvf);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,bvb);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
+    gsc:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gsc);tpu_w_str(out,w," = stablehlo.exponential ");tpu_w_ssa(out,w,gsh);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
+    gzt:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,gzt);tpu_w_str(out,w," = stablehlo.multiply ");tpu_w_ssa(out,w,gzf);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,gsc);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,"\n");
+    zt1:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,zt1);tpu_w_str(out,w," = stablehlo.reduce(");tpu_w_ssa(out,w,gzt);tpu_w_str(out,w," init: ");tpu_w_ssa(out,w,z0f);tpu_w_str(out,w,") applies stablehlo.add across dimensions = [1] : (");tpu_w_tensor2(out,w,b,reps,"f32");tpu_w_str(out,w,", tensor<f32>) -> ");tpu_w_tensor1(out,w,b,"f32");tpu_w_str(out,w,"\n");
+    zt2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,zt2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,zt1);tpu_w_str(out,w," : (");tpu_w_tensor1(out,w,b,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
+    ptop:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ptop);tpu_w_str(out,w," = stablehlo.divide ");tpu_w_ssa(out,w,c1f);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,zt2);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
+    tpu_w_str(out,w,"    return ");tpu_w_ssa(out,w,best);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,ptop);tpu_w_str(out,w," : ");
+    tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n  }\n");
 }
 
 // Per-stage DSparkAttention (model.py DSparkAttention.forward):
@@ -8694,7 +8680,6 @@ tpu_ds41_emit_dspark_markov_core_pfx :: (
     dh_bf:=tpu_shlo_to_bf16(out,w,tpu_ssa_name(s0[..],dh_norm),bs,h);
     blog_bs:=tpu_shlo_bf16_dot_general(out,w,tpu_ssa_name(s0[..],dh_bf),"%lm_head",bs,h,vl);
     blog3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,blog3);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,blog_bs);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,bs,vl,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,blk,vl,"f32");tpu_w_str(out,w,"\n");
-    dh3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,dh3);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,dh_norm);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,bs,h,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,blk,h,"f32");tpu_w_str(out,w,"\n");
     out_z:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,out_z);tpu_w_str(out,w," = stablehlo.constant dense<0> : ");tpu_w_tensor2(out,w,b,blk,"i32");tpu_w_str(out,w,"\n");
     out_ids:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,out_ids);tpu_w_str(out,w," = stablehlo.concatenate ");tpu_w_ssa(out,w,tok2);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,out_z);tpu_w_str(out,w,", dim = 1 : (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,blk,"i32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,blk+1,"i32");tpu_w_str(out,w,"\n");
     conf_acc:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,conf_acc);tpu_w_str(out,w," = stablehlo.constant dense<0.0> : ");tpu_w_tensor2(out,w,b,blk,"f32");tpu_w_str(out,w,"\n");
@@ -8706,17 +8691,13 @@ tpu_ds41_emit_dspark_markov_core_pfx :: (
         sl3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sl3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,blog3);tpu_w_str(out,w,") {start_indices = array<i64: 0, ");tpu_w_int(out,w,st);tpu_w_str(out,w,", 0>, limit_indices = array<i64: ");tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,st+1);tpu_w_str(out,w,", ");tpu_w_int(out,w,vl);tpu_w_str(out,w,">, strides = array<i64: 1, 1, 1>} : (");tpu_w_tensor3(out,w,b,blk,vl,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,1,vl,"f32");tpu_w_str(out,w,"\n");
         sl2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sl2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,sl3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,1,vl,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,"\n");
         slog:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,slog);tpu_w_str(out,w," = stablehlo.add ");tpu_w_ssa(out,w,sl2);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,mbias);tpu_w_str(out,w," : ");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,"\n");
-        nt2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w," = func.call @ds41_global_argmax(");tpu_w_ssa(out,w,slog);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,"\n");
+        nt2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w,":2 = func.call @ds41_global_argmax(");tpu_w_ssa(out,w,slog);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,vl,"f32");tpu_w_str(out,w,") -> (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,")\n");
         cstp1:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cstp1);tpu_w_str(out,w," = stablehlo.constant dense<");tpu_w_int(out,w,st+1);tpu_w_str(out,w,"> : tensor<i32>\n");
-        oid_n:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,oid_n);tpu_w_str(out,w," = \"stablehlo.dynamic_update_slice\"(");tpu_w_ssa(out,w,out_ids);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,cstp1);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,blk+1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", tensor<i32>, tensor<i32>) -> ");tpu_w_tensor2(out,w,b,blk+1,"i32");tpu_w_str(out,w,"\n");
+        oid_n:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,oid_n);tpu_w_str(out,w," = \"stablehlo.dynamic_update_slice\"(");tpu_w_ssa(out,w,out_ids);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w,"#0, ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,cstp1);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,blk+1,"i32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,", tensor<i32>, tensor<i32>) -> ");tpu_w_tensor2(out,w,b,blk+1,"i32");tpu_w_str(out,w,"\n");
         out_ids=oid_n;
-        cur_tok=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cur_tok);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,") -> ");tpu_w_tensor1(out,w,b,"i32");tpu_w_str(out,w,"\n");
-        hs_s3:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,hs_s3);tpu_w_str(out,w," = \"stablehlo.slice\"(");tpu_w_ssa(out,w,dh3);tpu_w_str(out,w,") {start_indices = array<i64: 0, ");tpu_w_int(out,w,st);tpu_w_str(out,w,", 0>, limit_indices = array<i64: ");tpu_w_int(out,w,b);tpu_w_str(out,w,", ");tpu_w_int(out,w,st+1);tpu_w_str(out,w,", ");tpu_w_int(out,w,h);tpu_w_str(out,w,">, strides = array<i64: 1, 1, 1>} : (");tpu_w_tensor3(out,w,b,blk,h,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor3(out,w,b,1,h,"f32");tpu_w_str(out,w,"\n");
-        hs_s2:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,hs_s2);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,hs_s3);tpu_w_str(out,w," : (");tpu_w_tensor3(out,w,b,1,h,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,h,"f32");tpu_w_str(out,w,"\n");
-        chm:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,chm);tpu_w_str(out,w," = stablehlo.concatenate ");tpu_w_ssa(out,w,hs_s2);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,memb);tpu_w_str(out,w,", dim = 1 : (");tpu_w_tensor2(out,w,b,h,"f32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,mr,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,h+mr,"f32");tpu_w_str(out,w,"\n");
-        cf1:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cf1);tpu_w_str(out,w," = \"stablehlo.dot_general\"(");tpu_w_ssa(out,w,chm);tpu_w_str(out,w,", ");tpu_w_str(out,w,tpu_ds41_pfx_name(nb0[..],pfx,"conf_w"));tpu_w_str(out,w,") {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]} : (");tpu_w_tensor2(out,w,b,h+mr,"f32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,1,h+mr,"f32");tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,"\n");
+        cur_tok=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cur_tok);tpu_w_str(out,w," = stablehlo.reshape ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w,"#0 : (");tpu_w_tensor2(out,w,b,1,"i32");tpu_w_str(out,w,") -> ");tpu_w_tensor1(out,w,b,"i32");tpu_w_str(out,w,"\n");
         cst:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cst);tpu_w_str(out,w," = stablehlo.constant dense<");tpu_w_int(out,w,st);tpu_w_str(out,w,"> : tensor<i32>\n");
-        cnf_n:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cnf_n);tpu_w_str(out,w," = \"stablehlo.dynamic_update_slice\"(");tpu_w_ssa(out,w,conf_acc);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,cf1);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,cst);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,blk,"f32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,", tensor<i32>, tensor<i32>) -> ");tpu_w_tensor2(out,w,b,blk,"f32");tpu_w_str(out,w,"\n");
+        cnf_n:=tpu_fresh(w);tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,cnf_n);tpu_w_str(out,w," = \"stablehlo.dynamic_update_slice\"(");tpu_w_ssa(out,w,conf_acc);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,nt2);tpu_w_str(out,w,"#1, ");tpu_w_ssa(out,w,z0i);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,cst);tpu_w_str(out,w,") : (");tpu_w_tensor2(out,w,b,blk,"f32");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,b,1,"f32");tpu_w_str(out,w,", tensor<i32>, tensor<i32>) -> ");tpu_w_tensor2(out,w,b,blk,"f32");tpu_w_str(out,w,"\n");
         conf_acc=cnf_n;
     }
     out_res[0]=out_ids;out_res[1]=conf_acc;

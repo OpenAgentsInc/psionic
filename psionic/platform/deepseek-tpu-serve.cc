@@ -791,7 +791,7 @@ struct Ds41CliCfg {
     int ep_ways = 1;      /* > 1 => EP / hybrid TPxEP mode (e.g. 64 => 6 experts/chip) */
     bool enable_dspark = true;
     bool dspark_explicit = false;
-    double dspark_conf_threshold = 0.18; /* calibrated dh_norm confidence pruning for EP=64 MoE tail dedup */
+    double dspark_conf_threshold = 0.05; /* exact 129,280-vocab online-softmax DSpark top-1 probability floor */
     bool legacy_fp4_unpack = false;
     bool donate_kv = true;
     bool use_cache = true;
@@ -1392,7 +1392,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                   lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char ptag[112];
-        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v14",
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v15",
                  eng.cfg.prefill_chunk, (long long)kv_b_main,
                  eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
@@ -1432,7 +1432,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                       lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
             if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
             char sctag[112];
-            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v14",
+            snprintf(sctag, sizeof(sctag), "ds41_real_prefill_c%d_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v15",
                      sc_len, (long long)kv_b_main,
                      eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                      eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
@@ -1500,7 +1500,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char vtag[112];
-        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v14",
+        snprintf(vtag, sizeof(vtag), "ds41_real_verify_v8_kvb%lld_bf%d_ici%d_f4%d_am%d_fm%d_v15",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fast_argmax_only ? 1 : 0,
                  eng.gcfg.fp8_moe ? 1 : 0);
@@ -1526,7 +1526,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         er = tpu_ds41_emit_dspark_verify_module(out_v, dcfg, coax_cstr("auto"));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dstag[112];
-        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v14",
+        snprintf(dstag, sizeof(dstag), "ds41_real_dspark_b1_bf%d_f4%d_fm%d_v15",
                  dcfg.bf16_dense ? 1 : 0, dcfg.fast_fp4_f4 ? 1 : 0, dcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     dstag, (int)total_reps,
@@ -1561,7 +1561,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_P), dlay_at(PT_DS41_DSPARK_ARG_MOE_W2_S));
         if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
         char dfutag[120];
-        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v14",
+        snprintf(dfutag, sizeof(dfutag), "ds41_real_verify_fu_v8_kvb%lld_bf%d_ici%d_f4%d_fm%d_v15",
                  (long long)kv_b, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0,
                  eng.gcfg.fast_fp4_f4 ? 1 : 0, eng.gcfg.fp8_moe ? 1 : 0);
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
@@ -3291,11 +3291,11 @@ static int32_t ds41_pack_draft_k_slack(int eff_k, int32_t slack_milli) {
 static int ds41_prune_dspark_k(const float conf_5[5], int base_k, double thr) {
     if (!conf_5 || thr <= 0.0 || base_k <= 1) return base_k;
     int cap = std::min(5, base_k);
-    double p_cum = 1.0 / (1.0 + exp(-(double)conf_5[0]));
+    double p_cum = std::max(0.0, std::min(1.0, (double)conf_5[0]));
     for (int d = 1; d < cap; d++) {
-        double p_step = 1.0 / (1.0 + exp(-(double)conf_5[d]));
+        double p_step = std::max(0.0, std::min(1.0, (double)conf_5[d]));
         p_cum *= p_step;
-        if (p_step < thr || p_cum < 0.35 * thr) return d;
+        if (p_step < thr || p_cum < 0.20 * thr) return d;
     }
     return base_k;
 }
@@ -5222,11 +5222,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      ldr_ms, lvf_ms,
                      (eng.exec_verify_fu != nullptr || eng.exec_dspark_followup != nullptr) ? "true" : "false",
                      eng.cfg.dspark_conf_threshold,
-                     1.0 / (1.0 + exp(-(double)lconf[0])),
-                     1.0 / (1.0 + exp(-(double)lconf[1])),
-                     1.0 / (1.0 + exp(-(double)lconf[2])),
-                     1.0 / (1.0 + exp(-(double)lconf[3])),
-                     1.0 / (1.0 + exp(-(double)lconf[4])),
+                     (double)lconf[0], (double)lconf[1], (double)lconf[2], (double)lconf[3], (double)lconf[4],
                      (unsigned long long)abrt_tot,
                      (unsigned long long)pfx_forks,
                      (long long)eng.gcfg.routed_experts,
