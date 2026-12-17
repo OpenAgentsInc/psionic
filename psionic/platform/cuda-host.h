@@ -133,6 +133,7 @@ PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg 
 /* A group kernel (`for thread: 0..<T` loops): `groups` work items, each one
    block of `threads` = T threads (a multiple of 32 from 32 to 1024). */
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream);
+PcStatus pc_launch_groups_smem(PcKernel kernel, int64_t groups, int threads, unsigned int smem_bytes, const PcArg *args, int count, PcStream stream);
 /* Maximum resident cooperative CTA count (`sms * active_blocks_per_sm`), or 0 if unsupported. */
 int pc_max_coop_groups(PcKernel kernel, int threads);
 /* Launches `groups` cooperative CTAs of `threads` threads via cuLaunchCooperativeKernel. */

@@ -1137,7 +1137,7 @@ static PcStatus pack(int64_t items,const PcArg *args,int count,PcSlot *slot,void
     return PC_OK;
 }
 
-static CUresult pc_raw_launch(PcKernel kernel, unsigned blocks, unsigned block, PcStream stream, void **pointers) {
+static CUresult pc_raw_launch(PcKernel kernel, unsigned blocks, unsigned block, unsigned smem_bytes, PcStream stream, void **pointers) {
     if (g.pdl_enabled && g.cuLaunchKernelEx && g.major >= 9) {
         PcLaunchAttribute attr;
         memset(&attr, 0, sizeof(attr));
@@ -1147,16 +1147,16 @@ static CUresult pc_raw_launch(PcKernel kernel, unsigned blocks, unsigned block, 
         memset(&cfg, 0, sizeof(cfg));
         cfg.gridDimX = blocks; cfg.gridDimY = 1; cfg.gridDimZ = 1;
         cfg.blockDimX = block; cfg.blockDimY = 1; cfg.blockDimZ = 1;
-        cfg.sharedMemBytes = 0;
+        cfg.sharedMemBytes = smem_bytes;
         cfg.hStream = stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
         return g.cuLaunchKernelEx(&cfg, kernel, pointers, NULL);
     }
-    return g.cuLaunchKernel(kernel, blocks, 1, 1, block, 1, 1, 0, stream, pointers, NULL);
+    return g.cuLaunchKernel(kernel, blocks, 1, 1, block, 1, 1, smem_bytes, stream, pointers, NULL);
 }
 
-static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int block, const PcArg *args, int count, PcStream stream) {
+static PcStatus launch_smem(PcKernel kernel, int64_t items, int64_t threads, int block, unsigned smem_bytes, const PcArg *args, int count, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
     if (!kernel || threads < 0 || block < 1 || block > 1024 || count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
@@ -1187,7 +1187,7 @@ static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int bloc
                     rec->items = items;
                     rec->block = block;
                     g.cuEventRecord(rec->ev_start, stream);
-                    PcStatus ls = check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, stream, pointers), "cuLaunchKernel");
+                    PcStatus ls = check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, smem_bytes, stream, pointers), "cuLaunchKernel");
                     g.cuEventRecord(rec->ev_stop, stream);
                     if (ls == PC_OK) g.prof_count++;
                     return ls;
@@ -1197,7 +1197,10 @@ static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int bloc
             g.prof_unprofiled_launches++;
         }
     }
-    return check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, stream, pointers), "cuLaunchKernel");
+    return check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, smem_bytes, stream, pointers), "cuLaunchKernel");
+}
+static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int block, const PcArg *args, int count, PcStream stream) {
+    return launch_smem(kernel, items, threads, block, 0u, args, count, stream);
 }
 PcStatus pc_launch(PcKernel kernel, int64_t items, int block, const PcArg *args, int count, PcStream stream) {
     if (items < 0) return PC_ARGUMENT;
@@ -1207,17 +1210,27 @@ PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg 
     if (warps < 0 || block % 32 != 0 || warps > INT64_MAX / 32) return PC_ARGUMENT;
     return launch(kernel, warps, warps * 32, block, args, count, stream);
 }
-PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream) {
+PcStatus pc_launch_groups_smem(PcKernel kernel, int64_t groups, int threads, unsigned int smem_bytes, const PcArg *args, int count, PcStream stream) {
     if (threads < 32 || threads > 1024 || threads % 32 != 0) return PC_ARGUMENT;
     if (groups < 0) {
         int64_t max_tiles = -groups;
-        int64_t persist_ctas = (g.sms > 0) ? ((int64_t)g.sms * 2) : 256;
+        int per_sm = 2;
+        if (g.cuOccupancyMaxActiveBlocksPerMultiprocessor) {
+            int occ = 0;
+            if (g.cuOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, threads, (size_t)smem_bytes) == 0 && occ > 0) {
+                per_sm = occ;
+            }
+        }
+        int64_t persist_ctas = (g.sms > 0) ? ((int64_t)g.sms * per_sm) : 256;
         if (persist_ctas > max_tiles) persist_ctas = max_tiles;
         if (persist_ctas > INT64_MAX / threads) return PC_ARGUMENT;
-        return launch(kernel, groups, persist_ctas * threads, threads, args, count, stream);
+        return launch_smem(kernel, groups, persist_ctas * threads, threads, smem_bytes, args, count, stream);
     }
     if (groups > INT64_MAX / threads) return PC_ARGUMENT;
-    return launch(kernel, groups, groups * threads, threads, args, count, stream);
+    return launch_smem(kernel, groups, groups * threads, threads, smem_bytes, args, count, stream);
+}
+PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream) {
+    return pc_launch_groups_smem(kernel, groups, threads, 0u, args, count, stream);
 }
 int pc_max_coop_groups(PcKernel kernel, int threads) {
     if (!g.ready || !g.coop_launch || !g.cuLaunchCooperativeKernel || !g.cuOccupancyMaxActiveBlocksPerMultiprocessor) return 0;

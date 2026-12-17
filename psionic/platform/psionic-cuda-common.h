@@ -75,6 +75,7 @@ typedef struct {
 typedef int (*PsCuCtxSetLimitFn)(int limit, size_t value);
 typedef int (*PsCuStreamSetAttributeFn)(void *stream, int attr_id, const PsCudaStreamAttrValue *value);
 typedef int (*PsCuLaunchKernelExFn)(const PsCuLaunchConfig *config, void *f, void **kernelParams, void **extra);
+typedef int (*PsCuFuncSetAttributeFn)(void *hfunc, int attrib, int value);
 
 static inline void *ps_cuda_resolve_driver_sym(const char *sym_name) {
     if (!sym_name) return NULL;
@@ -171,20 +172,26 @@ static inline int ps_cuda_pdl_available(void) {
     return ps_cuda_get_launch_ex_fn() != NULL ? 1 : 0;
 }
 
-/* Launch a group kernel (`for thread: 0..<T`) with Programmatic Dependent Launch
-   (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1`) when `enable_pdl != 0`
-   and `cuLaunchKernelEx` is present. Safe inside CUDA Graph stream capture buckets!
-   Falls back transparently to `pc_launch_groups` when PDL is disabled, profiling is
-   active, or `cuLaunchKernelEx` is unavailable. */
-static inline PcStatus ps_cuda_launch_groups_pdl(PcKernel kernel, int64_t groups, int threads,
-                                                 const PcArg *args, int count, PcStream stream,
-                                                 int enable_pdl) {
+static inline PcStatus ps_cuda_set_max_dyn_smem(PcKernel kernel, unsigned int dyn_bytes) {
+    if (!kernel || dyn_bytes == 0u) return PC_OK;
+    void *sym = ps_cuda_resolve_driver_sym("cuFuncSetAttribute");
+    if (!sym) return PC_ABSENT;
+    PsCuFuncSetAttributeFn fn = NULL;
+    memcpy(&fn, &sym, sizeof fn);
+    /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8 */
+    return fn(kernel, 8, (int)dyn_bytes) == 0 ? PC_OK : PC_DRIVER;
+}
+
+static inline PcStatus ps_cuda_launch_groups_pdl_smem(PcKernel kernel, int64_t groups, int threads,
+                                                      unsigned int smem_bytes,
+                                                      const PcArg *args, int count, PcStream stream,
+                                                      int enable_pdl) {
     if (!enable_pdl || pc_prof_active()) {
-        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+        return pc_launch_groups_smem(kernel, groups, threads, smem_bytes, args, count, stream);
     }
     PsCuLaunchKernelExFn fn_ex = ps_cuda_get_launch_ex_fn();
     if (!fn_ex) {
-        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+        return pc_launch_groups_smem(kernel, groups, threads, smem_bytes, args, count, stream);
     }
     if (!kernel || groups < 0 || groups > 2147483647LL ||
         threads < 32 || threads > 1024 || (threads % 32) != 0 ||
@@ -233,17 +240,22 @@ static inline PcStatus ps_cuda_launch_groups_pdl(PcKernel kernel, int64_t groups
     cfg.blockDimX      = (unsigned int)threads;
     cfg.blockDimY      = 1u;
     cfg.blockDimZ      = 1u;
-    cfg.sharedMemBytes = 0u;
+    cfg.sharedMemBytes = smem_bytes;
     cfg.hStream        = stream;
     cfg.attrs          = &attr;
     cfg.numAttrs       = 1u;
 
     int rc = fn_ex(&cfg, kernel, pointers, NULL);
     if (rc != 0) {
-        /* Fallback cleanly if a driver rejects PDL on a non-sm_90+ device or older runtime. */
-        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+        return pc_launch_groups_smem(kernel, groups, threads, smem_bytes, args, count, stream);
     }
     return PC_OK;
+}
+
+static inline PcStatus ps_cuda_launch_groups_pdl(PcKernel kernel, int64_t groups, int threads,
+                                                 const PcArg *args, int count, PcStream stream,
+                                                 int enable_pdl) {
+    return ps_cuda_launch_groups_pdl_smem(kernel, groups, threads, 0u, args, count, stream, enable_pdl);
 }
 
 /* ---- Multi-Slot CUDA Graph Buckets (B = 1, 2, 4, 8, 16, 32) ---- */
