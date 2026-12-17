@@ -543,9 +543,11 @@ enum {
     K_M5_MOE_DN_I4B_NB,
     K_M5_MOE_DN_Q8S_NB,
     K_M5_HC_COMB_NORM_Q8_1,
+    K_M5_HC_COMB_NORM_T8_128,
     K_M5_HC_MIX_RED_Q8_1,
     K_M5_HC_LO_PREP_Q8_1,
     K_M5_MOE_HC_COMB_GRP_Q8_1,
+    K_M5_MOE_HC_COMB_T8_128,
     K_M5_QSA_PREP_KV_F16,
     K_M5_QSA_PREP_Q_F16,
     K_M5_QSA_DENSE,
@@ -796,9 +798,11 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_moe_dn_i4b_nb",
     "q4k_moe_dn_q8s_nb",
     "q4k_hc_combine_norm_q8_1",
+    "q4k_hc_combine_norm_t8_128",
     "q4k_hc_mix_reduce_q8_1",
     "q4k_hc_lo_prep_q8_1",
     "q4k_moe_hc_comb_grp_q8_1",
+    "q4k_moe_hc_comb_t8_128",
     "q4k_qsa_prep_kv_m5_f16",
     "q4k_qsa_prep_q_m5_f16",
     "q4k_qsa_dense_m5",
@@ -2506,7 +2510,8 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
                 };
                 return q4_launch(s, b, s->kernels[K_M5_GEMM8_Q8S_1R4W], rows, 128, 128, am, 8);
             }
-            int ki = use_128 ? K_M5_MM_Q8S_128 : (use_64 ? K_M5_MM_Q8S_64 : K_M5_MM_Q8S_8);
+            int t_tiles_q8 = use_64 ? ((n_tok + 63) / 64) : ((n_tok + 7) / 8);
+            int ki = use_64 ? K_M5_MM_Q8S_64 : K_M5_MM_Q8S_8;
             PmArg am[8] = {
                 arg_i(rows), arg_i(cols), arg_i(n_tok),
                 arg_v8(w->buf, w->byte_off, w->nbytes),
@@ -2515,7 +2520,7 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
                 arg_v16(s->x_bf16_scr, x_ds_off, x_blks),
                 arg_v32(y_buf, y_off, y_cnt)
             };
-            return q4_launch(s, b, s->kernels[ki], (int64_t)t_tiles * r_tiles, 128, 128, am, 8);
+            return q4_launch(s, b, s->kernels[ki], (int64_t)t_tiles_q8 * r_tiles, 128, 128, am, 8);
         }
     }
     const int has_q4s4 = (w->q4s4_buf != NULL && (w->q4s4_byte_off & 15) == 0 && (cols & 255) == 0);
@@ -3096,18 +3101,35 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
             int64_t qs_o = 0, ds_o = 0, sm_o = 0;
             m5_scr_q8_region(s, 1, &qs_o, &ds_o, &sm_o);
             int64_t nb = xn_cnt / 32;
-            PmArg anm[14] = {
-                arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(apply_prev_combine), arg_i(1), arg_f(eps),
-                arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
-                arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
-                arg_v32(res_hc_buf, res_hc_off, xn_cnt),
-                arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
-                arg_v32(s->hc_xn_buf, 0, xn_cnt),
-                arg_v8(s->x_bf16_scr, qs_o, xn_cnt),
-                arg_v16(s->x_bf16_scr, ds_o, nb),
-                arg_v32(s->x_bf16_scr, sm_o, nb)
-            };
-            st = q4_launch(s, b, s->kernels[K_M5_HC_COMB_NORM_Q8_1], (int64_t)n_tok * hc, 128, 128, anm, 14);
+            if (n_tok >= 2 && n_tok <= 8 && dim == 2048 && s->m5_decode_tgs >= 128 && !getenv("QWEN4_NO_M5_HC128")) {
+                PmArg anm128[14] = {
+                    arg_i(n_tok), arg_i(apply_prev_combine), arg_i(1), arg_f(eps),
+                    arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                    arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
+                    arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                    arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
+                    arg_v32(s->hc_xn_buf, 0, xn_cnt),
+                    arg_v8(s->x_bf16_scr, qs_o, xn_cnt),
+                    arg_v16(s->x_bf16_scr, ds_o, nb),
+                    arg_v32(s->x_bf16_scr, sm_o, nb),
+                    arg_v32(s->m5_scr_f32_buf, 0, 2048),
+                    arg_v32(s->m5_scr_u32_buf, 80, 4)
+                };
+                st = q4_launch(s, b, s->kernels[K_M5_HC_COMB_NORM_T8_128], 128, 128, 128, anm128, 14);
+            } else {
+                PmArg anm[14] = {
+                    arg_i(n_tok), arg_i(dim), arg_i(hc), arg_i(apply_prev_combine), arg_i(1), arg_f(eps),
+                    arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                    arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
+                    arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                    arg_v32(s->f32_weights_buf, w_norm->f32_off, hc_dim),
+                    arg_v32(s->hc_xn_buf, 0, xn_cnt),
+                    arg_v8(s->x_bf16_scr, qs_o, xn_cnt),
+                    arg_v16(s->x_bf16_scr, ds_o, nb),
+                    arg_v32(s->x_bf16_scr, sm_o, nb)
+                };
+                st = q4_launch(s, b, s->kernels[K_M5_HC_COMB_NORM_Q8_1], (int64_t)n_tok * hc, 128, 128, anm, 14);
+            }
             if (st != PM_OK) return st;
             pm_barrier(b);
             s->x_bf16_src_buf = s->hc_xn_buf;
@@ -3231,7 +3253,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
         const int can_fuse_up = (dim == 2048 && hc == 4 && !has_active_metal_2d_lora(s, w_up) && w_up && w_up->present &&
                                  (w_up->type == QWEN4_INTERNAL_I4B || w_up->type == QWEN4_INTERNAL_Q8S) &&
                                  mx_cnt_f <= (int64_t)s->prefill_chunk * 2048LL);
-        if (can_fuse_up && n_tok <= 8) {
+        if (can_fuse_up && n_tok <= 8 && s->m5_decode_tgs >= 128) {
             int is_q8s = (w_up->type == QWEN4_INTERNAL_Q8S) ? 1 : 0;
             int has_mn = (!is_q8s && w_up->m5_has_dmin) ? 1 : 0;
             int fl = is_q8s | (has_mn << 1) | ((has_inject ? 1 : 0) << 2) | ((split_inj ? 1 : 0) << 3) | (emit_q8_f << 4);
@@ -3244,12 +3266,12 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
                 arg_v16(w_up->ds_buf, w_up->ds_byte_off, w_up->ds_nbytes / 2),
                 has_mn ? arg_v16(w_up->mn_buf, w_up->mn_byte_off, w_up->mn_nbytes / 2) : arg_v16(s->m5_ro_dummy_buf, 0, 8),
                 arg_v8(s->x_bf16_scr, q2_qs, 32 * 2048), arg_v16(s->x_bf16_scr, q2_ds, 32 * 64), arg_v32(s->x_bf16_scr, q2_sm, 32 * 64),
-                arg_v32(s->hc_gate_buf, 0, 32 * 2048), arg_v32(s->m5_scr_u32_buf, 0, 4),
+                arg_v32(s->hc_gate_buf, 0, 32 * 2048), arg_v32(s->m5_scr_u32_buf, 64, 4),
                 arg_v32(s->hc_xn_buf, 0, (int64_t)n_tok * hc_dim), arg_v32(mixed_out, mixed_off, mx_cnt_f),
                 arg_v8(s->x_bf16_scr, qs_o, mx_cnt_f), arg_v16(s->x_bf16_scr, ds_o, nb_f), arg_v32(s->x_bf16_scr, sm_o, nb_f),
                 arg_v16(s->dummy_buf, 0, 8)
             };
-            st = q4_launch(s, b, s->kernels[K_M5_HC_UP_MIX_8], 32, 128, 128, af8, 25);
+            st = q4_launch(s, b, s->kernels[K_M5_HC_UP_MIX_8], 128, 128, 128, af8, 25);
             if (st != PM_OK) return st;
             pm_barrier(b);
             if (emit_q8_f) { s->cur_x_q8_ntok = n_tok; s->cur_x_q8_is_16 = 2; }
@@ -4392,27 +4414,53 @@ static PmStatus encode_m5_moe_combine_tail(Qwen4Session *s, PmBatch b, int n_tok
         const int64_t copy_cnt = (copy_h_mode == 1) ? xn_cnt : hc_dim;
         int64_t qs_o = 0, ds_o = 0, sm_o = 0;
         m5_scr_q8_region(s, 1, &qs_o, &ds_o, &sm_o);
-        PmArg acb[22] = {
-            arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(hc),
-            arg_i(do_norm), arg_i(norm_last_only), arg_i(copy_h_mode), arg_i(emit_q8), arg_f(s->gguf.hp.rms_eps),
-            arg_v32(s->route_wts, 0, total_slots),
-            arg_v32(slot_pos_buf, slot_pos_off, total_slots),
-            arg_v32(s->moe_slot_out, 0, slot_cap * dim),
-            arg_v32(s->shexp_scale, 0, n_tok),
-            arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim),
-            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
-            arg_v32(res_hc_buf, res_hc_off, xn_cnt),
-            arg_v32((copy_h_mode != 0 && opt_h_copy) ? opt_h_copy : s->dummy_buf,
-                    (copy_h_mode != 0 && opt_h_copy) ? opt_h_copy_off : 0,
-                    (copy_h_mode != 0 && opt_h_copy) ? copy_cnt : 4),
-            arg_v32(s->f32_weights_buf, do_norm ? opt_next_norm->f32_off : 0, do_norm ? hc_dim : 4),
-            arg_v32(s->hc_xn_buf, 0, (int64_t)n_out * hc_dim),
-            emit_q8 ? arg_v8(s->x_bf16_scr, qs_o, (int64_t)n_out * hc_dim) : arg_v8(s->m5_ro_dummy_buf, 0, 4),
-            emit_q8 ? arg_v16(s->x_bf16_scr, ds_o, (int64_t)n_out * 256)   : arg_v16(s->m5_ro_dummy_buf, 0, 4),
-            emit_q8 ? arg_v32(s->x_bf16_scr, sm_o, (int64_t)n_out * 256)   : arg_v32(s->m5_ro_dummy_buf, 0, 4)
-        };
-        int64_t comb_items = (n_tok <= 64) ? ((int64_t)n_tok * 4) : (int64_t)n_tok;
-        PmStatus st = q4_launch(s, b, s->kernels[K_M5_MOE_HC_COMB_GRP_Q8_1], comb_items, 128, 128, acb, 22);
+        PmStatus st;
+        if (n_tok >= 2 && n_tok <= 8 && s->m5_decode_tgs >= 128 && !getenv("QWEN4_NO_M5_HC128")) {
+            PmArg acb128[22] = {
+                arg_i(n_tok), arg_i(n_used),
+                arg_i(do_norm), arg_i(norm_last_only), arg_i(copy_h_mode), arg_i(emit_q8), arg_f(s->gguf.hp.rms_eps),
+                arg_v32(s->route_wts, 0, total_slots),
+                arg_v32(slot_pos_buf, slot_pos_off, total_slots),
+                arg_v32(s->moe_slot_out, 0, slot_cap * dim),
+                arg_v32(s->shexp_scale, 0, n_tok),
+                arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim),
+                arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                arg_v32((copy_h_mode != 0 && opt_h_copy) ? opt_h_copy : s->dummy_buf,
+                        (copy_h_mode != 0 && opt_h_copy) ? opt_h_copy_off : 0,
+                        (copy_h_mode != 0 && opt_h_copy) ? copy_cnt : 4),
+                arg_v32(s->f32_weights_buf, do_norm ? opt_next_norm->f32_off : 0, do_norm ? hc_dim : 4),
+                arg_v32(s->hc_xn_buf, 0, (int64_t)n_out * hc_dim),
+                emit_q8 ? arg_v8(s->x_bf16_scr, qs_o, (int64_t)n_out * hc_dim) : arg_v8(s->m5_ro_dummy_buf, 0, 4),
+                emit_q8 ? arg_v16(s->x_bf16_scr, ds_o, (int64_t)n_out * 256)   : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+                emit_q8 ? arg_v32(s->x_bf16_scr, sm_o, (int64_t)n_out * 256)   : arg_v32(s->m5_ro_dummy_buf, 0, 4),
+                arg_v32(s->m5_scr_f32_buf, 0, 2048),
+                arg_v32(s->m5_scr_u32_buf, 96, 4)
+            };
+            st = q4_launch(s, b, s->kernels[K_M5_MOE_HC_COMB_T8_128], 128, 128, 128, acb128, 22);
+        } else {
+            PmArg acb[22] = {
+                arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(hc),
+                arg_i(do_norm), arg_i(norm_last_only), arg_i(copy_h_mode), arg_i(emit_q8), arg_f(s->gguf.hp.rms_eps),
+                arg_v32(s->route_wts, 0, total_slots),
+                arg_v32(slot_pos_buf, slot_pos_off, total_slots),
+                arg_v32(s->moe_slot_out, 0, slot_cap * dim),
+                arg_v32(s->shexp_scale, 0, n_tok),
+                arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim),
+                arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+                arg_v32(res_hc_buf, res_hc_off, xn_cnt),
+                arg_v32((copy_h_mode != 0 && opt_h_copy) ? opt_h_copy : s->dummy_buf,
+                        (copy_h_mode != 0 && opt_h_copy) ? opt_h_copy_off : 0,
+                        (copy_h_mode != 0 && opt_h_copy) ? copy_cnt : 4),
+                arg_v32(s->f32_weights_buf, do_norm ? opt_next_norm->f32_off : 0, do_norm ? hc_dim : 4),
+                arg_v32(s->hc_xn_buf, 0, (int64_t)n_out * hc_dim),
+                emit_q8 ? arg_v8(s->x_bf16_scr, qs_o, (int64_t)n_out * hc_dim) : arg_v8(s->m5_ro_dummy_buf, 0, 4),
+                emit_q8 ? arg_v16(s->x_bf16_scr, ds_o, (int64_t)n_out * 256)   : arg_v16(s->m5_ro_dummy_buf, 0, 4),
+                emit_q8 ? arg_v32(s->x_bf16_scr, sm_o, (int64_t)n_out * 256)   : arg_v32(s->m5_ro_dummy_buf, 0, 4)
+            };
+            int64_t comb_items = (n_tok <= 64) ? ((int64_t)n_tok * 4) : (int64_t)n_tok;
+            st = q4_launch(s, b, s->kernels[K_M5_MOE_HC_COMB_GRP_Q8_1], comb_items, 128, 128, acb, 22);
+        }
         if (st != PM_OK) return st;
         pm_barrier(b);
         if (emit_q8) { s->x_bf16_src_buf = s->hc_xn_buf; s->cur_x_bf16_ntok = n_out; }
@@ -6329,7 +6377,7 @@ static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token,
 
 static PmStatus encode_m5_mm_act_1(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w, PmBuffer y_buf, int64_t y_off) {
     if (!w->present) return PM_ARGUMENT;
-    int r_tiles16 = (w->rows + 15) / 16;
+    int r_tiles8 = (w->rows + 7) / 8;
     if (w->cols == 2048 && w->type == QWEN4_INTERNAL_I4B) {
         PmArg am[10] = {
             arg_i(w->rows), arg_i(2048), arg_i(w->m5_has_dmin),
@@ -6339,7 +6387,7 @@ static PmStatus encode_m5_mm_act_1(Qwen4Session *s, PmBatch b, const Q4GpuWeight
             w->m5_has_dmin ? arg_v32(s->m5_act_buf, 28672, 64) : arg_v32(s->m5_ro_dummy_buf, 0, 4),
             arg_v32(y_buf, y_off, w->rows)
         };
-        return pm_launch(b, s->kernels[K_M5_GEMV_I4B_1], r_tiles16, 128, 128, am, 10);
+        return pm_launch(b, s->kernels[K_M5_GEMV_I4B_1], r_tiles8, 128, 128, am, 10);
     }
     if (w->cols == 2048 && w->type == QWEN4_INTERNAL_Q8S) {
         PmArg am[7] = {
@@ -6348,7 +6396,7 @@ static PmStatus encode_m5_mm_act_1(Qwen4Session *s, PmBatch b, const Q4GpuWeight
             arg_v32(s->m5_act_buf, 0, 512), arg_v16(s->m5_act_buf, 24576, 64),
             arg_v32(y_buf, y_off, w->rows)
         };
-        return pm_launch(b, s->kernels[K_M5_GEMV_Q8S_1], r_tiles16, 128, 128, am, 7);
+        return pm_launch(b, s->kernels[K_M5_GEMV_Q8S_1], r_tiles8, 128, 128, am, 7);
     }
     s->cur_x_q8_ntok = 0;
     return encode_linear(s, b, w, s->cur_x_buf, 0, y_buf, y_off, 1, 0);
@@ -6398,7 +6446,7 @@ static PmStatus encode_m5_qsa_attn_1(Qwen4Session *s, PmBatch b, const Q4LayerGp
         int w0_q8 = (w0->type == QWEN4_INTERNAL_Q8S) ? 1 : 0, w0_mn = (!w0_q8 && w0->m5_has_dmin) ? 1 : 0;
         int w1_q8 = (w1->type == QWEN4_INTERNAL_Q8S) ? 1 : 0, w1_mn = (!w1_q8 && w1->m5_has_dmin) ? 1 : 0;
         int fl = w0_q8 | (w0_mn << 1) | (w1_q8 << 2) | (w1_mn << 3);
-        int tot_t16 = (w0->rows + 15) / 16 + (w1->rows + 15) / 16 + (w2->rows + 15) / 16;
+        int tot_t8 = (w0->rows + 7) / 8 + (w1->rows + 7) / 8 + (w2->rows + 7) / 8;
         PmArg apj[21] = {
             arg_i(w0->rows), arg_i(w1->rows), arg_i(w2->rows), arg_i(fl),
             w0_q8 ? arg_v32(s->m5_ro_dummy_buf, 0, 4) : arg_v32(w0->buf, w0->byte_off, w0->nbytes / 4),
@@ -6414,7 +6462,7 @@ static PmStatus encode_m5_qsa_attn_1(Qwen4Session *s, PmBatch b, const Q4LayerGp
             arg_v16(s->m5_act_buf, 24576, 64), arg_v32(s->m5_act_buf, 28672, 64),
             arg_v32(s->qkv_gate_buf, 0, w0->rows), arg_v32(s->attn_v_buf, 0, w1->rows), arg_v32(s->idx_q_raw, 0, w2->rows)
         };
-        st = pm_launch(b, s->kernels[K_M5_QSA_PROJ_1], tot_t16, 128, 128, apj, 21);
+        st = pm_launch(b, s->kernels[K_M5_QSA_PROJ_1], tot_t8, 128, 128, apj, 21);
     } else {
         if (use_qk) st = encode_m5_mm_act_1(s, b, &L->attn_qk_merged, s->qkv_gate_buf, 0);
         else {
@@ -6540,7 +6588,7 @@ static PmStatus encode_m5_layer_1_launch(Qwen4Session *s, PmBatch b, int il, int
                 arg_v32(s->m5_act_buf, 0, 6144), arg_v16(s->m5_act_buf, 24576, 768),
                 arg_v32(s->m5_scr_f32_buf, 0, 65536)
             };
-            st = pm_launch(b, s->kernels[K_M5_GDN_QKV_BA_Q8_1], 772, 128, 128, aqq, 7);
+            st = pm_launch(b, s->kernels[K_M5_GDN_QKV_BA_Q8_1], 1544, 128, 128, aqq, 7);
         } else {
             PmArg aq[12] = {
                 arg_i(il), arg_v32(s->m5_meta_buf, 0, QWEN4_MAX_LAYERS * 32),
@@ -6553,7 +6601,7 @@ static PmStatus encode_m5_layer_1_launch(Qwen4Session *s, PmBatch b, int il, int
                 arg_v16(s->m5_act_buf, 24576, 768), arg_v32(s->m5_act_buf, 28672, 768),
                 arg_v32(s->m5_scr_f32_buf, 0, 65536)
             };
-            st = pm_launch(b, s->kernels[K_M5_GDN_QKV_BA_1], 772, 128, 128, aq, 12);
+            st = pm_launch(b, s->kernels[K_M5_GDN_QKV_BA_1], 1544, 128, 128, aq, 12);
         }
         if (st != PM_OK) return st;
         pm_barrier(b);
@@ -7648,6 +7696,7 @@ static int init_m5_turbo_weights(Qwen4Session *s, uint64_t *io_turbo_bytes, int 
         set_err_str(err, err_bytes, "pm_alloc M5 control/scratch buffers failed");
         return -1;
     }
+    memset(pm_contents(s->m5_scr_u32_buf), 0, 256u);
     pm_mark_readonly(s->m5_ro_dummy_buf);
     *io_turbo_bytes += 64u + QWEN4_MAX_LAYERS * 128u + 65536u + 262144u + 256u;
 
@@ -8000,7 +8049,7 @@ static int init_m5_turbo_weights(Qwen4Session *s, uint64_t *io_turbo_bytes, int 
     }
     pm_mark_readonly(s->m5_meta_buf);
     const char *tgs_env = getenv("QWEN4_M5_TGS");
-    int def_tgs = (s->dev_info.working_set_bytes >= (36ULL << 30)) ? 200 : 8;
+    int def_tgs = (s->dev_info.working_set_bytes >= (36ULL << 30)) ? 240 : 8;
     s->m5_decode_tgs = (tgs_env && atoi(tgs_env) > 0) ? atoi(tgs_env) : def_tgs;
     if (s->m5_decode_tgs > 240) s->m5_decode_tgs = 240;
     s->m5_chain_ready = (chain_ok && !getenv("QWEN4_NO_M5_CHAIN")) ? 1 : 0;
