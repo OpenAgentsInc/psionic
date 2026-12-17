@@ -319,3 +319,32 @@ Ephemeral VM `oa-bench-rc-h100` was deleted (`Listed 0 items` for `oa-bench-*`) 
 | **Multi-Arch `.ptxb` (`sm_89`/`sm_90a`/`sm_120a`)** | `cubin:sm_120 (24062 KB)` (**`0 B` spills** on all 14 updated kernels) | `cubin:sm_90 (24888 KB)` (**`0 B` spills** on 13/14 kernels; `8 B` stack / `4 B`/`12 B` spill on `q4_hc_moe_coop_1`) | `cubin:sm_89 (28947 KB)` **`0 B` spills** on all 14 kernels |
 
 Both ephemeral SPOT VMs (`oa-bench-g1-h100` and `oa-bench-g1-g4`) were deleted immediately post-run (`Listed 0 items` for `oa-bench-g1*`) and `psionic-rtx6000-pylon` remained `TERMINATED`.
+
+---
+
+## 10. Round 8 (`2026-12-17` Lane G3B — `RC-01` `#1244` Closure & H100 `RC-02` `>= 260 tok/s` Closure) (`oa-bench-g3-h100` & `oa-bench-g3-g4`)
+
+### 10.1 Key Kernel Upgrades (`psionic/platform/qwen4-cuda-build.sh`)
+
+1. **`RC-01` (`#1244`) Cold Prefill Closure (`H100 pp4096 20,801–20,965 tok/s >= 20,000 PASS`; `Blackwell pp4096 16,310–16,325 tok/s >= 15,000 PASS`; `0 B` spills across `sm_89`/`sm_90a`/`sm_120a`):**
+   - **Coalesced `float4` + 8-byte-aligned `sh_u.kbf[64][36]` `q4_gdn_wy_prep64` (`OA_LB(128, 4)`, `9.82 -> 6.61 ms`, `-3.21 ms`, `0 B` spills):** Replaced strided scalar `K`/`Q` global reads in Steps 1A, 1B, and 3 with coalesced `float4` loads, eliminated the redundant `4096`-float global zero-fill pass in Step 1B, replaced runtime integer division/modulo in the 6-step block-doubling UT inversion with compile-time bit shifts, and vectorized `l_wy_buf` stores with `float2`/`float4` `__stcs`.
+   - **Prefetched Streaming `q4_gdn_conv_l2` (`OA_LB(32, 16)`, `0 B` spills) + Streaming HC Norms:** Added 1-ahead `__ldcs` software prefetch + fast `__expf` SiLU in `q4_gdn_conv_l2`, branchless bitmask `isfinite` in `q4_fp8_quantize_act_128`, and `__ldcs` streaming residual reads in `q4_hc_norm_q8_512` & `q4_moe_hc_combine_norm`.
+2. **`RC-02` (`#1245`) `T = 1` Cooperative Decode (`H100 240.0 -> 267.46 tok/s >= 260 PASS`; `Blackwell 181.6 -> 220.09 tok/s`, `+38.5 tok/s`; `DFlash2 B=8` `344.09` H100 / `438.56` Blackwell; `512/512` Bit-Exact Greedy Parity on Both):**
+   - **1-Pass Register-Resident `oa_coop_hc_norm_down_stage12` (`0 B` spills at `OA_LB(256, 4)`):** Restored 1-pass `a0..a3` accumulation with overlapped `uint4` weight prefetch right before `__syncthreads()`, immediately recovering `+34.5 tok/s` on Blackwell and `+8.9 tok/s` on H100.
+   - **Concurrent `router + shexp` Gate+Up Overlap + 97%-Occupancy 1-Row/Warp H100 MoE Gate+Up (`q4_hc_moe_coop_1` / `oa_coop_moe_tail`, `0 B` spills):** Scheduled Shared Expert Gate+Up on idle CTAs (`257..320` on H100, `257..384` on Blackwell) concurrently with `oa_coop_q8s_2048_stage` router (`0..256`), lifted Hopper routed MoE Gate+Up from `2,304` to `4,096` warp-tasks (`97%` of `4,224` warps in 1 wave, `4` vs `8` iterations), converted `cur_buf`/`moe_hidden` SMEM staging to 1-pass `float4`, and parallelized `sm_sh_buf` across all `8` warps.
+   - **Zero-Spill `T = 1` `sm_x[2048]` `lm_head` Fast Paths (`q4_sm90_fp8_gemv_small` `OA_LB(128, 4)` `221 -> 188 us`; `q4_sm120_mxfp8_gemv_small` `370 -> 352 us`):** Added `__shared__ float sm_x[2048]` `uint4` 512B-burst SWIZZLE_64B paths eliminating the final `8 B` `sm_90a` spill (`0 B` stack, `0 B` spills across all 11 updated kernels on `sm_89`, `sm_90a`, and `sm_120a`).
+
+### 10.2 Round 8 Verified Hardware Summary (`oa-bench-g3-h100` H100 `sm_90a` & `oa-bench-g3-g4` RTX PRO 6000 `sm_120a`)
+
+| Metric / Gate | RTX PRO 6000 (`sm_120a` NVFP4) | H100 80GB SXM5 (`sm_90a` FP8) | Gate Status |
+|---|---:|---:|---|
+| **Multi-Arch `.ptxb` (`sm_89`/`sm_90a`/`sm_120a`)** | `cubin:sm_120 (24194 KB)` (**`0 B` spills**) | `cubin:sm_90 (24908 KB)` (**`0 B` spills**) | `264.8 MB` 6-slice `.ptxb` (`cubin:sm_89` **`0 B` spills**) **PASS** |
+| **`#1244` Cold Prefill `pp4096` (`3/3` runs, `first_tok=60`)** | **`16,309.91–16,325.25 tok/s`** (`250.90–251.14 ms`) | **`20,801.24–20,965.44 tok/s`** (`195.37–196.91 ms`; `194.0 ms` QSA-SCALE) | **PASS (`>= 20k` H100 & `>= 15k` G4)** |
+| **`#1244` Cold Prefill `pp32768` (`first_tok=56`)** | **`14,742.50 tok/s`** (`2,222.69 ms`, `+6.3%`) | **`16,329.74 tok/s`** (`2,006.65 ms`, `+3.8%`) | **PASS (`first_tok=56` bit-exact)** |
+| **`#1244` `64K` Passkey (`--passkey-ctx 65536`)** | **`12,767.8 tok/s` (`reply="73941"` `PASS`)** | **`13,616.1 tok/s` (`reply="73941"` `PASS`)** | **PASS (`9.43` / `10.19 ms/tok` @ `65.9K`)** |
+| **`#1244` `--qsa-parity-test` (`2048/4096/16384`)** | **`100.00%` (`2048/2048`, `cos=1.0`, `diff=0`)** | **`100.00%` (`2048/2048`, `cos=1.0`, `diff=0`)** | **PASS (`100%`)** |
+| **`#1245` `T = 1` Decode (`--draft-k 0 --no-dflash`, `123 <= 140` nodes)** | **`219.99–220.09 tok/s`** (`4.54 ms`, `+38.5` vs R7) | **`266.95–267.46 tok/s`** (`3.74 ms`, `+27.5` vs R7) | **H100 `>= 260` PASS** (`123 <= 140` nodes, `0 B` spills; G4 `< 330` open) |
+| **`#1245` `512`-Tok `MTP` Greedy Parity (`K=1..4`)** | **`512/512` PASS** (`K=2 284.09`, `K=4 283.79 tok/s`) | **`512/512` PASS** (`K=2 259.52`, `K=4 263.76 tok/s`) | **PASS (`100%` bit-exact)** |
+| **`#1245` `512`-Tok `DFlash2 B=8` (`K=1..7`) & `t=0.6`** | **`512/512` PASS** (**`438.56 tok/s` `K=7`**, `231.58` `t=0.6`) | **`512/512` PASS** (**`344.09 tok/s` `K=7`**, `176.30` `t=0.6`) | **PASS (`100%` bit-exact, `+87`/`+90 tok/s` vs R7)** |
+
+Both ephemeral bench VMs (`oa-bench-g3-h100` in `us-central1-a` and `oa-bench-g3-g4` in `us-south1-a`) were deleted immediately upon verification (`Listed 0 items.`).
