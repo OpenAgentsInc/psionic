@@ -1152,6 +1152,17 @@ struct Qwen4Session {
 
     /* Hybrid prefix snapshots */
     int               active_snaps;
+    int               prefix_max_tokens;
+    int64_t           prefix_g1_budget_mb;
+    int64_t           prefix_g2_budget_mb;
+    uint64_t          prefix_g1_hits;
+    uint64_t          prefix_g2_hits;
+    uint64_t          prefix_misses;
+    uint64_t          prefix_evictions;
+    uint64_t          prefix_ttl_sweeps;
+    uint64_t          prefix_zdr_zeroings;
+    double            prefix_last_g1_ms;
+    double            prefix_last_g2_ms;
     Q4PrefixSnap      snaps[QWEN4_MAX_SNAPS];
     Q4HarnessCkpt     harness_ckpts[QWEN4_HARNESS_CKPTS];
     Q4GdnAnatomyRing  gdn_anatomy;
@@ -9321,6 +9332,13 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->draft_k = ((s->mtp_ready || s->dflash_ready) && opts->draft_k > 0) ? opts->draft_k : 0;
     if (s->draft_k > max_spec_k) s->draft_k = max_spec_k;
     s->active_snaps = (int)q4_clamp_prefix_slots((int64_t)opts->prefix_slots);
+    {
+        int pmax = (opts->prefix_max_tokens > 0) ? opts->prefix_max_tokens : s->max_ctx;
+        if (pmax <= 0 || pmax > QWEN4_SNAP_KV_MAX) pmax = QWEN4_SNAP_KV_MAX;
+        s->prefix_max_tokens = pmax;
+        s->prefix_g1_budget_mb = (opts->prefix_vram_mb > 0) ? (int64_t)opts->prefix_vram_mb : 0;
+        s->prefix_g2_budget_mb = (opts->prefix_ram_mb > 0) ? (int64_t)opts->prefix_ram_mb : 0;
+    }
 
     /* Compile Metal 4 shader library & pipelines */
     emit_startup_status("Compiling Metal 4 shaders…", "Loading qwen4-kernels pipelines (%d ctx)", s->max_ctx);
@@ -10196,9 +10214,75 @@ static int append_mtp_pending(Qwen4Session *s, int pos0, int mr0,
     return 0;
 }
 
+static size_t q4_snap_total_bytes(const Q4PrefixSnap *sn) {
+    if (!sn || !sn->valid) return 0;
+    size_t total = 0;
+    if (sn->tokens && sn->pos > 0) total += (size_t)sn->pos * sizeof(int32_t);
+    total += sn->ssm_bytes_alloc;
+    total += sn->conv_bytes_alloc;
+    if (sn->ple_conv) total += 8192u * 9u * sizeof(float);
+    total += sn->tail_k_bytes_alloc;
+    total += sn->tail_p_bytes_alloc;
+    if (sn->mtp_h_nextn) total += 8192u * sizeof(float);
+    total += sn->logits_bytes_alloc;
+    if (sn->kv_k_bak) total += sn->kv_bytes_alloc;
+    if (sn->kv_v_bak) total += sn->kv_bytes_alloc;
+    if (sn->kpool_bak) total += sn->kp_bytes_alloc;
+    if (sn->dflash_k_bak) total += sn->dflash_ring_bytes;
+    if (sn->dflash_v_bak) total += sn->dflash_ring_bytes;
+    return total;
+}
+
 int qwen4_prefix_slot_count(const Qwen4Session *s) {
     if (!s) return 0;
     return (s->active_snaps > 0 && s->active_snaps <= QWEN4_MAX_SNAPS) ? s->active_snaps : 4;
+}
+
+void qwen4_prefix_pool_stats(const Qwen4Session *s, Qwen4PrefixPoolStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    const coax_rv_s32 live_rv = {
+        s->live_tokens,
+        (s->live_tokens && s->live_len > 0) ? (int64_t)s->live_len : 0
+    };
+    int g1_n = 0, g2_n = 0;
+    size_t g1_bytes = 0, g2_bytes = 0;
+    for (int i = 0; i < n_slots; i++) {
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        if (!sn->valid || sn->pos <= 0 || !sn->tokens) continue;
+        const coax_rv_s32 sn_rv = { sn->tokens, (int64_t)sn->pos };
+        int kv_live = (s->live_tokens && s->live_len >= sn->pos &&
+                       s->live_salt_id == sn->salt_id &&
+                       q4_common_prefix_len(live_rv, sn_rv) == (int64_t)sn->pos) ? 1 : 0;
+        size_t b = q4_snap_total_bytes(sn);
+        if (kv_live) {
+            g1_n++;
+            g1_bytes += b;
+        } else {
+            g2_n++;
+            g2_bytes += b;
+        }
+    }
+    int pmax = s->prefix_max_tokens > 0 ? s->prefix_max_tokens : s->max_ctx;
+    if (pmax <= 0 || pmax > QWEN4_SNAP_KV_MAX) pmax = QWEN4_SNAP_KV_MAX;
+    out->max_tokens         = pmax;
+    out->active_slots       = g1_n + g2_n;
+    out->g1_slots           = g1_n;
+    out->g2_slots           = g2_n;
+    out->g1_budget_mb       = s->prefix_g1_budget_mb;
+    out->g2_budget_mb       = s->prefix_g2_budget_mb;
+    out->g1_used_mb         = (int64_t)(g1_bytes >> 20);
+    out->g2_used_mb         = (int64_t)(g2_bytes >> 20);
+    out->g1_hits            = s->prefix_g1_hits;
+    out->g2_hits            = s->prefix_g2_hits;
+    out->misses             = s->prefix_misses;
+    out->evictions          = s->prefix_evictions;
+    out->ttl_sweeps         = s->prefix_ttl_sweeps;
+    out->zdr_zeroings       = s->prefix_zdr_zeroings;
+    out->last_g1_restore_ms = s->prefix_last_g1_ms;
+    out->last_g2_restore_ms = s->prefix_last_g2_ms;
 }
 
 void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
@@ -10237,6 +10321,8 @@ int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
         m.expires_at_ms = sn->expires_at_ms;
         if (q4_slot_expired(m, eff_now)) {
             free_snap_ex(sn, 1);
+            s->prefix_ttl_sweeps++;
+            if (s->zdr_mode) s->prefix_zdr_zeroings++;
             swept++;
         }
     }
@@ -10385,7 +10471,9 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         next_sn.has_logits = 1;
     }
 
-    if (!s->l3_skip_dram_kv && plan.save_kv_backup && n_tokens <= QWEN4_SNAP_KV_MAX) {
+    const int kv_max = (s->prefix_max_tokens > 0 && s->prefix_max_tokens <= QWEN4_SNAP_KV_MAX)
+                           ? s->prefix_max_tokens : QWEN4_SNAP_KV_MAX;
+    if (!s->l3_skip_dram_kv && plan.save_kv_backup && n_tokens <= kv_max) {
         const size_t tok_u16 = 2u * q4_kv_head_u16(s->kv_mode);
         const size_t kp_esz = s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float);
         size_t kv_elems = (size_t)s->n_qsa_all * (size_t)n_tokens * tok_u16;
@@ -10424,8 +10512,24 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     next_sn.valid = 1;
     s->live_salt_id = s->cur_salt_id;
 
+    if (plan.action == 4) s->prefix_evictions++;
+    if (s->snaps[slot].valid && s->zdr_mode) s->prefix_zdr_zeroings++;
     free_snap_ex(&s->snaps[slot], s->zdr_mode);
     s->snaps[slot] = next_sn;
+}
+
+int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
+    if (!s || !tokens || n_tokens <= 0) return 0;
+    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
+    const int n_slots = qwen4_prefix_slot_count(s);
+    coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
+    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
+    coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
+        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 64,
+        s->cur_salt_id, s->cur_now_ms);
+    if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) return 0;
+    return (int)plan.cached_tokens;
 }
 
 int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
@@ -10446,11 +10550,13 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         s->cur_salt_id, s->cur_now_ms);
 
     if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) {
+        s->prefix_misses++;
         if (plan.preserve_resident) qwen4_prefix_preserve_resident(s);
         qwen4_session_reset(s);
         return 0;
     }
 
+    const double t_restore0 = q4_now_ms();
     int best = (int)plan.slot;
     int best_live_kv = !plan.need_kv_upload;
     s->snaps[best].last_used = ++s->snap_clock;
@@ -10517,6 +10623,7 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     s->mrope_pos = sn->mrope_pos;
     s->mtp_pend_a = 0;
     s->dflash_pend_n = 0;
+    s->qsa_repool_nb = 0;
     if (s->mtp_ready) {
         s->mtp_pos = sn->mtp_pos;
         s->mtp_mrope_pos = sn->mtp_mrope_pos;
@@ -10545,6 +10652,16 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     s->batch_logits_at = -1;
     s->live_salt_id = sn->salt_id;
     sn->last_used = ++s->snap_clock;
+    {
+        const double restore_ms = q4_now_ms() - t_restore0;
+        if (best_live_kv) {
+            s->prefix_g1_hits++;
+            s->prefix_last_g1_ms = restore_ms;
+        } else {
+            s->prefix_g2_hits++;
+            s->prefix_last_g2_ms = restore_ms;
+        }
+    }
     return sp;
 }
 

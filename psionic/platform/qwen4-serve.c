@@ -4117,6 +4117,7 @@ static void handle_health(ServerState *sv, int fd) {
         spps.g2_used_bytes      = pps.g2_used_mb * 1024LL * 1024LL;
         spps.g1_hits            = pps.g1_hits;
         spps.g2_hits            = pps.g2_hits;
+        spps.misses             = pps.misses;
         spps.g1_demotions       = pps.g1_demotions;
         spps.g2_promotions      = pps.g2_promotions;
         spps.evictions          = pps.evictions;

@@ -1207,6 +1207,7 @@ struct Qwen4Session {
     size_t            prefix_g2_used_bytes;
     uint64_t          prefix_g1_hits;
     uint64_t          prefix_g2_hits;
+    uint64_t          prefix_misses;
     uint64_t          prefix_g1_demotions;
     uint64_t          prefix_g2_promotions;
     uint64_t          prefix_evictions;
@@ -12773,6 +12774,7 @@ void qwen4_prefix_pool_stats(const Qwen4Session *s, Qwen4PrefixPoolStats *out) {
     out->g2_used_mb         = (int64_t)(s->prefix_g2_used_bytes >> 20);
     out->g1_hits            = s->prefix_g1_hits;
     out->g2_hits            = s->prefix_g2_hits;
+    out->misses             = s->prefix_misses;
     out->g1_demotions       = s->prefix_g1_demotions;
     out->g2_promotions      = s->prefix_g2_promotions;
     out->evictions          = s->prefix_evictions;
@@ -13042,6 +13044,7 @@ int qwen4_prefix_restore_into(Qwen4Session *cache_owner, Qwen4Session *dst, cons
         cache_owner->cur_salt_id, cache_owner->cur_now_ms);
 
     if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) {
+        cache_owner->prefix_misses++;
         if (cache_owner == dst && plan.preserve_resident) qwen4_prefix_preserve_resident(cache_owner);
         qwen4_session_reset(dst);
         return 0;

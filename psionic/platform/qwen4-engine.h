@@ -178,6 +178,7 @@ typedef struct {
     int64_t  g2_used_mb;
     uint64_t g1_hits;
     uint64_t g2_hits;
+    uint64_t misses;
     uint64_t g1_demotions;
     uint64_t g2_promotions;
     uint64_t evictions;
