@@ -5175,8 +5175,9 @@ extern "C" __global__ OA_LB(128, 4) void q4_dp4a_q8s(int64_t coax_items, int64_t
     }
     if (l_quant_q8 == 1) {
       __syncthreads();
-      if (tid < 128) {
-        int blk = tid >> 3, sub = tid & 7, xb = blk * 32 + sub * 4;
+      #pragma unroll
+      for (int pass = 0; pass < 2; pass++) {
+        int blk = pass * 32 + (tid >> 3), sub = tid & 7, xb = blk * 32 + sub * 4;
         float v0 = sh_big.mix[xb], v1 = sh_big.mix[xb + 1], v2 = sh_big.mix[xb + 2], v3 = sh_big.mix[xb + 3];
         float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
         m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 4));

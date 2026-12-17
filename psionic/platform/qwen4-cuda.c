@@ -3124,8 +3124,8 @@ static void q4_sgmv_init(Qwen4Session *s) {
     pc_memory(&vfree, &vtot);
     size_t slab_mb = 256u;
     if (vfree >= 16ULL * 1024ULL * 1024ULL * 1024ULL) slab_mb = 1024u;
-    else if (vfree >= 4ULL * 1024ULL * 1024ULL * 1024ULL) slab_mb = 256u;
-    else slab_mb = 64u;
+    else if (vfree >= 1ULL * 1024ULL * 1024ULL * 1024ULL) slab_mb = 256u;
+    else slab_mb = 128u;
     const char *env_mb = getenv("QWEN4_LORA_VRAM_MB");
     if (env_mb && atoi(env_mb) >= 16) slab_mb = (size_t)atoi(env_mb);
     size_t slab_bytes = slab_mb * 1024ULL * 1024ULL;
@@ -3150,7 +3150,9 @@ static void q4_sgmv_init(Qwen4Session *s) {
         q4_sgmv_destroy(sw);
         return;
     }
-    if (ps_lora_pool_init(&sw->sgmv_pool, slab_bytes) != 0) {
+    /* PsLoraAdapter.total_bytes tracks FP32 host weights (4 B/elem), while d_sgmv_slab
+     * stores packed BF16 weights (2 B/elem), so a slab_bytes GPU slab holds 2x host bytes. */
+    if (ps_lora_pool_init(&sw->sgmv_pool, slab_bytes * 2u) != 0) {
         q4_sgmv_destroy(sw);
         return;
     }
@@ -3894,6 +3896,7 @@ void qwen4_session_reset(Qwen4Session *s) {
     s->live_salt_id = s->cur_salt_id;
     s->logits_valid = 0;
     s->logits_synced = 0;
+    s->logits_is_dvocab = 0;
     s->logits_slot = 0;
     s->cached_greedy_pos = -1;
     s->dflash_pos = 0;
@@ -13193,9 +13196,15 @@ int qwen4_prefix_restore_into(Qwen4Session *cache_owner, Qwen4Session *dst, cons
     dst->mtp_mrope_pos       = sn->mtp_mrope_pos;
     dst->mtp_pend_a          = 0;
     dst->gdn_rank1_pending_a = 0;
-    dst->pend_moe_comb.active = 0;
+    dst->pend_moe_comb.active = 0; dst->pend_moe_comb.slot_bf16 = 0;
     dst->x_q8_ready_buf      = 0;
+    dst->x_bf16_ready_buf    = 0;
+    dst->x_fp8_ready_buf     = 0;
+    dst->x_nvfp4_ready_buf   = 0;
+    dst->x_mxfp8_ready_buf   = 0;
     dst->suffix_cooldown     = 0;
+    dst->cached_greedy_pos   = -1;
+    dst->logits_is_dvocab    = 0;
     dst->live_salt_id        = sn->salt_id;
     sn->last_used            = ++cache_owner->snap_clock;
 
@@ -13523,7 +13532,13 @@ int qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *base, size_t fsz, in
     s->gdn_rank1_pending_a  = 0;
     s->pend_moe_comb.active = 0; s->pend_moe_comb.slot_bf16 = 0;
     s->x_q8_ready_buf       = 0;
+    s->x_bf16_ready_buf     = 0;
+    s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf    = 0;
+    s->x_mxfp8_ready_buf    = 0;
     s->suffix_cooldown      = 0;
+    s->cached_greedy_pos    = -1;
+    s->logits_is_dvocab     = 0;
 
     if (hdr.has_logits && p_lg) {
         memcpy(s->h_logits, p_lg, (size_t)hp->n_vocab * sizeof(float));
