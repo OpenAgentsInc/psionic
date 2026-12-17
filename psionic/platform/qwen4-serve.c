@@ -6368,7 +6368,9 @@ static void handle_inference_batched(ServerState *sv, int fd,
         sv->req_tools_ring[ridx].tools_len = 0;
         sv->req_tools_ring[ridx].tag = rtag;
         sv->req_tools_ring[ridx].enable_xml_skip = js_get_bool(body, end, "xml_skip", 1);
-        sv->req_tools_ring[ridx].parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
+        /* OpenAI Chat Completions & Responses default parallel_tool_calls=true so XML
+           scaffold skip never force-injects <|im_end|> after the first/second tool call (#14785). */
+        sv->req_tools_ring[ridx].parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 1);
         if (tools_buf && tools_buf->data && tools_buf->len > 0) {
             sv->req_tools_ring[ridx].tools_json = (char *)malloc(tools_buf->len + 1u);
             if (sv->req_tools_ring[ridx].tools_json) {
@@ -7131,7 +7133,9 @@ static void handle_inference(ServerState *sv, int fd,
     int stream = js_get_bool(body, end, "stream", 0);
     int cache_prompt = js_get_bool(body, end, "cache_prompt", 1);
     if (sv->next_stage_url[0] != '\0') cache_prompt = 0;
-    int parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
+    /* OpenAI Chat Completions & Responses default parallel_tool_calls=true so XML
+       scaffold skip never force-injects <|im_end|> mid-batch (#14785). */
+    int parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 1);
     int enable_xml_skip = js_get_bool(body, end, "xml_skip", 1);
     int default_exec_vm = (sv->enable_exec_vm || (sv->exec_modules_dir && sv->exec_modules_dir[0])) ? 1 : 0;
     int exec_vm_en = js_get_bool(body, end, "exec_vm", default_exec_vm);
