@@ -1,0 +1,313 @@
+// Mistral 5 (NemoChonk) hybrid architecture contract: parses and validates
+// `hybrid_layer_pattern` into block descriptors (GDP / Sparse MQA mixers,
+// Dense / Shortcut MoE FFNs, official safetensors layer indices) and computes
+// KV + recurrent state + workspace memory budgets.
+#authority;
+
+NC_MAX_BLOCKS :: 128;
+
+NcStatus :: enum u8 { ok; bad_pattern; too_many_blocks; bad_dims; bad_budget; }
+
+NC_MIXER_GDP        :: 0;
+NC_MIXER_SPARSE_MQA :: 1;
+
+NC_FFN_NONE  :: 0;
+NC_FFN_DENSE :: 1;
+NC_FFN_MOE   :: 2;
+
+NcBlock :: struct {
+    block_idx:       int;
+    mixer_kind:      int;
+    mixer_layer_idx: int;
+    ffn_kind:        int;
+    ffn_layer_idx:   int;
+}
+
+NcPattern :: struct {
+    status:       NcStatus;
+    n_blocks:     int;
+    n_gdp:        int;
+    n_mqa:        int;
+    n_dense:      int;
+    n_moe:        int;
+    bad_pos:      int;
+    blocks:       [NC_MAX_BLOCKS]NcBlock;
+}
+
+NcConfig :: struct {
+    dim:               int;
+    hidden_dim:        int;
+    n_heads:           int;
+    n_kv_heads:        int;
+    head_dim:          int;
+    vocab_size:        int;
+    n_streams:         int;
+    gdp_n_heads:       int;
+    gdp_qk_head_dim:   int;
+    gdp_v_head_dim:    int;
+    gdp_conv_k:        int;
+    gdp_num_hh:        int;
+    dsa_topk:          int;
+    dsa_n_heads:       int;
+    dsa_head_dim:      int;
+    moe_num_experts:   int;
+    moe_top_k:         int;
+    moe_exp_hidden:    int;
+    moe_latent_dim:    int;
+}
+
+NcMemoryBudget :: struct {
+    status:         NcStatus;
+    kv_bytes:       int;
+    gdp_state_bytes: int;
+    conv_state_bytes: int;
+    total_state_bytes: int;
+}
+
+NC_NANO_PATTERN :: "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+nc_nano_config :: () -> NcConfig #export_c #effects() {
+    return NcConfig.{
+        dim = 3072,
+        hidden_dim = 12288,
+        n_heads = 16,
+        n_kv_heads = 1,
+        head_dim = 256,
+        vocab_size = 262144,
+        n_streams = 3,
+        gdp_n_heads = 24,
+        gdp_qk_head_dim = 128,
+        gdp_v_head_dim = 64,
+        gdp_conv_k = 4,
+        gdp_num_hh = 3,
+        dsa_topk = 2048,
+        dsa_n_heads = 4,
+        dsa_head_dim = 128,
+        moe_num_experts = 512,
+        moe_top_k = 10,
+        moe_exp_hidden = 4096,
+        moe_latent_dim = 768
+    };
+}
+
+// Parse Mistral 5 hybrid_layer_pattern into NcBlock entries.
+// Official Mistral safetensors numbering rule:
+// - Mixers ('M', '*') sit at `layers.<sublayer_idx>.attention.*`.
+// - Dense FFNs ('-') sit at `layers.<sublayer_idx>.ffn.*` (their own sublayer index).
+// - Shortcut MoE ('E') shares its preceding mixer's layer index (`layers.<mixer_layer_idx>.gate.weight`,
+//   `experts.*`, `shared_experts.*`, `ffn_norm.weight`, `ffn_connection.*`).
+nc_parse_pattern :: (pattern:string) -> NcPattern #export_c #effects(all) {
+    out:NcPattern;
+    out.bad_pos = -1;
+    if pattern.count <= 0 {
+        out.status = NcStatus.bad_pattern;
+        out.bad_pos = 0;
+        return out;
+    }
+    for i:0..<pattern.count {
+        ch := pattern[i];
+        if ch == 'M' || ch == '*' {
+            if out.n_blocks >= NC_MAX_BLOCKS {
+                out.status = NcStatus.too_many_blocks;
+                out.bad_pos = i;
+                return out;
+            }
+            mk := ifx ch == 'M' then NC_MIXER_GDP else NC_MIXER_SPARSE_MQA;
+            b := NcBlock.{
+                block_idx = out.n_blocks,
+                mixer_kind = mk,
+                mixer_layer_idx = i,
+                ffn_kind = NC_FFN_NONE,
+                ffn_layer_idx = -1
+            };
+            out.blocks[out.n_blocks] = b;
+            out.n_blocks += 1;
+            if mk == NC_MIXER_GDP { out.n_gdp += 1; } else { out.n_mqa += 1; }
+        } else if ch == '-' || ch == 'E' {
+            if out.n_blocks == 0 {
+                out.status = NcStatus.bad_pattern;
+                out.bad_pos = i;
+                return out;
+            }
+            prev := out.n_blocks - 1;
+            if out.blocks[prev].ffn_kind != NC_FFN_NONE {
+                out.status = NcStatus.bad_pattern;
+                out.bad_pos = i;
+                return out;
+            }
+            if ch == '-' {
+                out.blocks[prev].ffn_kind = NC_FFN_DENSE;
+                out.blocks[prev].ffn_layer_idx = i;
+                out.n_dense += 1;
+            } else {
+                out.blocks[prev].ffn_kind = NC_FFN_MOE;
+                out.blocks[prev].ffn_layer_idx = out.blocks[prev].mixer_layer_idx;
+                out.n_moe += 1;
+            }
+        } else {
+            out.status = NcStatus.bad_pattern;
+            out.bad_pos = i;
+            return out;
+        }
+    }
+    return out;
+}
+
+nc_config_valid :: (c:NcConfig) -> bool #export_c #effects(all) {
+    if c.dim < 32 || (c.dim % 32) != 0 { return false; }
+    if c.hidden_dim < 32 || (c.hidden_dim % 32) != 0 { return false; }
+    if c.n_heads <= 0 || c.n_kv_heads <= 0 || c.head_dim <= 0 { return false; }
+    if (c.n_heads % c.n_kv_heads) != 0 { return false; }
+    if c.vocab_size <= 0 || c.n_streams <= 0 || c.n_streams > 8 { return false; }
+    if c.gdp_n_heads <= 0 || c.gdp_qk_head_dim < 32 || c.gdp_v_head_dim <= 0 { return false; }
+    if (c.gdp_qk_head_dim % 32) != 0 || c.gdp_conv_k < 2 || c.gdp_num_hh <= 0 { return false; }
+    if c.dsa_topk <= 0 || c.dsa_n_heads <= 0 || c.dsa_head_dim <= 0 { return false; }
+    if c.moe_top_k <= 0 || c.moe_num_experts < c.moe_top_k { return false; }
+    if c.moe_exp_hidden < 32 || (c.moe_exp_hidden % 32) != 0 { return false; }
+    if c.moe_latent_dim < 32 || (c.moe_latent_dim % 32) != 0 { return false; }
+    return true;
+}
+
+// Compute FP32 KV + DSA indexer KV + GDP recurrent state + conv1d state bytes for `max_seq`.
+nc_state_budget :: (c:NcConfig, n_gdp:int, n_mqa:int, max_seq:int) -> NcMemoryBudget #export_c #effects(all) {
+    r:NcMemoryBudget;
+    if !nc_config_valid(c) || n_gdp < 0 || n_mqa < 0 || max_seq <= 0 {
+        r.status = NcStatus.bad_dims;
+        return r;
+    }
+    // Each MQA layer stores K [max_seq, n_kv_heads * head_dim], V [max_seq, n_kv_heads * head_dim],
+    // and DSA k_idx [max_seq, dsa_head_dim] in FP32.
+    kv_per_tok := (2 * c.n_kv_heads * c.head_dim + c.dsa_head_dim) * 4;
+    r.kv_bytes = n_mqa * max_seq * kv_per_tok;
+    // Each GDP layer stores recurrent state [gdp_n_heads, gdp_v_head_dim, gdp_qk_head_dim] in FP32.
+    r.gdp_state_bytes = n_gdp * c.gdp_n_heads * c.gdp_v_head_dim * c.gdp_qk_head_dim * 4;
+    // Each GDP layer stores conv1d tail [d_q + d_k + d_v, conv_k - 1] in FP32.
+    d_q := c.gdp_n_heads * c.gdp_qk_head_dim;
+    d_k := c.gdp_n_heads * c.gdp_num_hh * c.gdp_qk_head_dim;
+    d_v := c.gdp_n_heads * c.gdp_num_hh * c.gdp_v_head_dim;
+    r.conv_state_bytes = n_gdp * (d_q + d_k + d_v) * (c.gdp_conv_k - 1) * 4;
+    r.total_state_bytes = r.kv_bytes + r.gdp_state_bytes + r.conv_state_bytes;
+    return r;
+}
+
+#test "Mistral 5 Nano hybrid pattern parses into exact 40 blocks and safetensors indices" {
+    p := nc_parse_pattern(NC_NANO_PATTERN);
+    #assert p.status == NcStatus.ok;
+    #assert p.n_blocks == 40;
+    #assert p.n_gdp == 32;
+    #assert p.n_mqa == 8;
+    #assert p.n_dense == 4;
+    #assert p.n_moe == 28;
+    #assert p.bad_pos == -1;
+
+    // Block 0: M at 0, - at 1
+    #assert p.blocks[0].mixer_kind == NC_MIXER_GDP && p.blocks[0].mixer_layer_idx == 0;
+    #assert p.blocks[0].ffn_kind == NC_FFN_DENSE && p.blocks[0].ffn_layer_idx == 1;
+    // Block 1: M at 2, - at 3
+    #assert p.blocks[1].mixer_kind == NC_MIXER_GDP && p.blocks[1].mixer_layer_idx == 2;
+    #assert p.blocks[1].ffn_kind == NC_FFN_DENSE && p.blocks[1].ffn_layer_idx == 3;
+    // Block 2: M at 4, no FFN
+    #assert p.blocks[2].mixer_kind == NC_MIXER_GDP && p.blocks[2].mixer_layer_idx == 4;
+    #assert p.blocks[2].ffn_kind == NC_FFN_NONE && p.blocks[2].ffn_layer_idx == -1;
+    // Block 3: * at 5, E shares layer index 5
+    #assert p.blocks[3].mixer_kind == NC_MIXER_SPARSE_MQA && p.blocks[3].mixer_layer_idx == 5;
+    #assert p.blocks[3].ffn_kind == NC_FFN_MOE && p.blocks[3].ffn_layer_idx == 5;
+    // Block 6: M at 11, no FFN
+    #assert p.blocks[6].mixer_kind == NC_MIXER_GDP && p.blocks[6].mixer_layer_idx == 11;
+    #assert p.blocks[6].ffn_kind == NC_FFN_NONE;
+    // Block 7: * at 12, E shares layer index 12
+    #assert p.blocks[7].mixer_kind == NC_MIXER_SPARSE_MQA && p.blocks[7].mixer_layer_idx == 12;
+    #assert p.blocks[7].ffn_kind == NC_FFN_MOE && p.blocks[7].ffn_layer_idx == 12;
+    // Last two blocks: M- at (68,69) and (70,71)
+    #assert p.blocks[38].mixer_layer_idx == 68 && p.blocks[38].ffn_kind == NC_FFN_DENSE && p.blocks[38].ffn_layer_idx == 69;
+    #assert p.blocks[39].mixer_layer_idx == 70 && p.blocks[39].ffn_kind == NC_FFN_DENSE && p.blocks[39].ffn_layer_idx == 71;
+}
+
+#test "invalid hybrid patterns and max-block boundary are rejected" {
+    e0 := nc_parse_pattern("");
+    #assert e0.status == NcStatus.bad_pattern && e0.bad_pos == 0;
+    p1 := nc_parse_pattern("M");
+    #assert p1.status == NcStatus.ok && p1.n_blocks == 1 && p1.n_gdp == 1;
+    e1 := nc_parse_pattern("-M");
+    #assert e1.status == NcStatus.bad_pattern && e1.bad_pos == 0;
+    e2 := nc_parse_pattern("M--");
+    #assert e2.status == NcStatus.bad_pattern && e2.bad_pos == 2;
+    e3 := nc_parse_pattern("ME-");
+    #assert e3.status == NcStatus.bad_pattern && e3.bad_pos == 2;
+    e4 := nc_parse_pattern("MX");
+    #assert e4.status == NcStatus.bad_pattern && e4.bad_pos == 1;
+    // Exact 128-block boundary passes; 129th block fails with too_many_blocks at pos 128
+    ok128 := nc_parse_pattern("MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM");
+    #assert ok128.status == NcStatus.ok && ok128.n_blocks == 128;
+    over129 := nc_parse_pattern("MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM");
+    #assert over129.status == NcStatus.too_many_blocks && over129.bad_pos == 128;
+}
+
+#test "Nano config fields, validation boundaries, and state memory budget" {
+    c := nc_nano_config();
+    #assert c.dim == 3072 && c.hidden_dim == 12288 && c.n_heads == 16 && c.n_kv_heads == 1;
+    #assert c.head_dim == 256 && c.vocab_size == 262144 && c.n_streams == 3;
+    #assert c.gdp_n_heads == 24 && c.gdp_qk_head_dim == 128 && c.gdp_v_head_dim == 64;
+    #assert c.gdp_conv_k == 4 && c.gdp_num_hh == 3;
+    #assert c.dsa_topk == 2048 && c.dsa_n_heads == 4 && c.dsa_head_dim == 128;
+    #assert c.moe_num_experts == 512 && c.moe_top_k == 10 && c.moe_exp_hidden == 4096 && c.moe_latent_dim == 768;
+    #assert nc_config_valid(c);
+
+    // Minimum valid boundary config (kills <=0 vs <0 and 0->1 mutants)
+    min_c := NcConfig.{
+        dim = 32, hidden_dim = 32, n_heads = 1, n_kv_heads = 1, head_dim = 1,
+        vocab_size = 1, n_streams = 1, gdp_n_heads = 1, gdp_qk_head_dim = 32,
+        gdp_v_head_dim = 1, gdp_conv_k = 2, gdp_num_hh = 1, dsa_topk = 1,
+        dsa_n_heads = 1, dsa_head_dim = 1, moe_num_experts = 1, moe_top_k = 1,
+        moe_exp_hidden = 32, moe_latent_dim = 32
+    };
+    #assert nc_config_valid(min_c);
+    max_s := min_c; max_s.n_streams = 8; #assert nc_config_valid(max_s);
+
+    // Reject every invalid field individually
+    t := min_c; t.dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.dim = 33; #assert !nc_config_valid(t);
+    t = min_c; t.hidden_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.hidden_dim = 33; #assert !nc_config_valid(t);
+    t = min_c; t.n_heads = 0; #assert !nc_config_valid(t);
+    t = min_c; t.n_kv_heads = 0; #assert !nc_config_valid(t);
+    t = min_c; t.n_heads = 3; t.n_kv_heads = 2; #assert !nc_config_valid(t);
+    t = min_c; t.head_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.vocab_size = 0; #assert !nc_config_valid(t);
+    t = min_c; t.n_streams = 0; #assert !nc_config_valid(t);
+    t = min_c; t.n_streams = 9; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_n_heads = 0; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_qk_head_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_qk_head_dim = 33; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_v_head_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_conv_k = 1; #assert !nc_config_valid(t);
+    t = min_c; t.gdp_num_hh = 0; #assert !nc_config_valid(t);
+    t = min_c; t.dsa_topk = 0; #assert !nc_config_valid(t);
+    t = min_c; t.dsa_n_heads = 0; #assert !nc_config_valid(t);
+    t = min_c; t.dsa_head_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.moe_num_experts = 0; #assert !nc_config_valid(t);
+    t = min_c; t.moe_top_k = 0; #assert !nc_config_valid(t);
+    t = min_c; t.moe_top_k = 2; #assert !nc_config_valid(t);
+    t = min_c; t.moe_exp_hidden = 0; #assert !nc_config_valid(t);
+    t = min_c; t.moe_exp_hidden = 33; #assert !nc_config_valid(t);
+    t = min_c; t.moe_latent_dim = 0; #assert !nc_config_valid(t);
+    t = min_c; t.moe_latent_dim = 33; #assert !nc_config_valid(t);
+
+    b := nc_state_budget(c, 32, 8, 16384);
+    #assert b.status == NcStatus.ok;
+    #assert b.kv_bytes == 335544320;
+    #assert b.gdp_state_bytes == 25165824;
+    #assert b.conv_state_bytes == 6488064;
+    #assert b.total_state_bytes == b.kv_bytes + b.gdp_state_bytes + b.conv_state_bytes;
+
+    // Boundary counts: 0 GDP / 0 MQA / max_seq == 1 are valid
+    b0 := nc_state_budget(min_c, 0, 0, 1);
+    #assert b0.status == NcStatus.ok && b0.total_state_bytes == 0;
+
+    bad := c;
+    bad.dim = 3070;
+    #assert nc_state_budget(bad, 32, 8, 16384).status == NcStatus.bad_dims;
+    #assert nc_state_budget(c, -1, 8, 16384).status == NcStatus.bad_dims;
+    #assert nc_state_budget(c, 32, -1, 16384).status == NcStatus.bad_dims;
+    #assert nc_state_budget(c, 32, 8, 0).status == NcStatus.bad_dims;
+}
