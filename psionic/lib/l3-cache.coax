@@ -26,6 +26,7 @@ L3_SYS_MIN_TOKENS            :: 512;
 L3_ID_BYTES                  :: 32;
 L3_MAX_TURN_SIDECARS         :: 2;
 L3_MAX_CHAIN_BLOCKS          :: 64;
+L3_MAX_FENCE_LAYERS          :: 128;
 
 L3_GIB                       :: 1073741824;
 L3_DEFAULT_DESKTOP_MAX_GIB   :: 8;
@@ -446,6 +447,78 @@ l3_plan_restore :: (
 }
 
 // ---------------------------------------------------------------------------
+// Per-layer L2/L3 load-back readiness fence (LayerDoneCounter, Issue #1272)
+// ---------------------------------------------------------------------------
+
+l3_fence_shape_ok :: (n_layers: int, n_blocks: int, count: int) -> bool #effects(all) {
+  return n_layers >= 1 && n_layers <= L3_MAX_FENCE_LAYERS &&
+         n_blocks >= 0 && n_blocks <= L3_MAX_CHAIN_BLOCKS &&
+         count >= n_layers;
+}
+
+l3_fence_init :: (
+  done_blocks: [] s32,
+  n_layers: int,
+  n_blocks: int
+) -> bool #export_c #effects(all) {
+  if !l3_fence_shape_ok(n_layers, n_blocks, done_blocks.count) {
+    return false;
+  }
+  for l: 0..<n_layers {
+    done_blocks[l] = 0;
+  }
+  return true;
+}
+
+l3_fence_complete_layer_block :: (
+  done_blocks: [] s32,
+  n_layers: int,
+  n_blocks: int,
+  layer_idx: int,
+  block_idx: int
+) -> bool #export_c #effects(all) {
+  if !l3_fence_shape_ok(n_layers, n_blocks, done_blocks.count) ||
+     layer_idx < 0 || layer_idx >= n_layers ||
+     block_idx < 0 || block_idx >= n_blocks {
+    return false;
+  }
+  if done_blocks[layer_idx] != cast(s32) block_idx {
+    return false;
+  }
+  done_blocks[layer_idx] = cast(s32)(block_idx + 1);
+  return true;
+}
+
+l3_fence_layer_ready :: (
+  done_blocks: [] const s32,
+  n_layers: int,
+  n_blocks: int,
+  layer_idx: int
+) -> bool #export_c #effects(all) {
+  if !l3_fence_shape_ok(n_layers, n_blocks, done_blocks.count) ||
+     layer_idx < 0 || layer_idx >= n_layers {
+    return false;
+  }
+  return done_blocks[layer_idx] == cast(s32) n_blocks;
+}
+
+l3_fence_all_ready :: (
+  done_blocks: [] const s32,
+  n_layers: int,
+  n_blocks: int
+) -> bool #export_c #effects(all) {
+  if !l3_fence_shape_ok(n_layers, n_blocks, done_blocks.count) {
+    return false;
+  }
+  for l: 0..<n_layers {
+    if done_blocks[l] != cast(s32) n_blocks {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
 
@@ -845,4 +918,59 @@ l3_plan_restore :: (
   #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[0..<4], rc[..], rs[..], 100) == -1;
   #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[0..<4], rs[..], 100) == -1;
   #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[0..<4], 100) == -1;
+}
+
+#test "per-layer LayerDoneCounter readiness fence enforces monotonic block completion, pipelined layer readiness, and all-ready CoW barrier" {
+  cnt: [130] s32;
+  for i: 0..<130 { cnt[i] = 99; }
+
+  // Shape bounds on init / complete / layer_ready / all_ready
+  #assert !l3_fence_init(cnt[..], 0, 1);
+  #assert !l3_fence_init(cnt[..], 129, 1);
+  #assert !l3_fence_init(cnt[..], 4, -1);
+  #assert !l3_fence_init(cnt[..], 4, 65);
+  #assert !l3_fence_init(cnt[0..<3], 4, 1);
+
+  // Max valid shape: n_layers = 128, n_blocks = 64; min valid shape: n_layers = 1, n_blocks = 0
+  #assert l3_fence_init(cnt[0..<128], 128, 64) && cnt[0] == 0 && cnt[127] == 0 && cnt[128] == 99;
+  #assert !l3_fence_all_ready(cnt[0..<128], 128, 64);
+  #assert l3_fence_init(cnt[0..<1], 1, 0);
+  #assert l3_fence_layer_ready(cnt[0..<1], 1, 0, 0) && l3_fence_all_ready(cnt[0..<1], 1, 0);
+  #assert !l3_fence_complete_layer_block(cnt[0..<1], 1, 0, 0, 0);
+
+  // 3 layers x 2 blocks pipelined transfer: Layer 0 finishes blocks 0..1 BEFORE Layer 1 or Layer 2!
+  #assert l3_fence_init(cnt[0..<3], 3, 2);
+  #assert !l3_fence_layer_ready(cnt[0..<3], 3, 2, 0);
+  #assert !l3_fence_layer_ready(cnt[0..<3], 3, 2, -1);
+  #assert !l3_fence_layer_ready(cnt[0..<3], 3, 2, 3);
+  #assert !l3_fence_layer_ready(cnt[0..<2], 3, 2, 0);
+  #assert !l3_fence_all_ready(cnt[0..<2], 3, 2);
+
+  // Out-of-order block 1 before block 0, negative/OOB layer or block refused!
+  #assert !l3_fence_complete_layer_block(cnt[0..<2], 3, 2, 0, 0);
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, -1, 0);
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 3, 0);
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, -1);
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, 2);
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, 1);
+
+  // Complete Layer 0 block 0 -> not yet ready; complete Layer 0 block 1 -> Layer 0 IS ready while Layer 1 & 2 are NOT!
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, 0) && !l3_fence_layer_ready(cnt[0..<3], 3, 2, 0);
+  // Duplicate block 0 on Layer 0 refused
+  #assert !l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, 0);
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 0, 1);
+  #assert l3_fence_layer_ready(cnt[0..<3], 3, 2, 0);
+  #assert !l3_fence_layer_ready(cnt[0..<3], 3, 2, 1) && !l3_fence_all_ready(cnt[0..<3], 3, 2);
+
+  // Complete Layer 1 & Layer 2; all_ready flips true ONLY when the final layer finishes!
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 1, 0);
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 1, 1);
+  #assert l3_fence_layer_ready(cnt[0..<3], 3, 2, 1) && !l3_fence_all_ready(cnt[0..<3], 3, 2);
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 2, 0) && !l3_fence_all_ready(cnt[0..<3], 3, 2);
+  #assert l3_fence_complete_layer_block(cnt[0..<3], 3, 2, 2, 1);
+  #assert l3_fence_layer_ready(cnt[0..<3], 3, 2, 2) && l3_fence_all_ready(cnt[0..<3], 3, 2);
+
+  // Corrupting layer 0 below n_blocks (e.g. 1 instead of 2, or 3 > 2) makes all_ready & layer_ready false (kills 0->1 loop start and == vs >=)
+  cnt[0] = 3;
+  #assert !l3_fence_layer_ready(cnt[0..<3], 3, 2, 0) && !l3_fence_all_ready(cnt[0..<3], 3, 2);
 }

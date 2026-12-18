@@ -582,8 +582,155 @@ static int test_deepseek_32k_cold_restart_and_remote_dpa_exactness() {
     return 0;
 }
 
+struct LayerWaitCtx {
+    PsionicLayerDoneCounter *fence;
+    int wait_layer0_rc;
+    int saw_layer3_unready_when_layer0_woke;
+    int wait_all_rc;
+};
+
+static void *layer_wait_consumer(void *arg) {
+    LayerWaitCtx *ctx = (LayerWaitCtx *)arg;
+    ctx->wait_layer0_rc = psionic_layer_done_wait_layer(ctx->fence, 0, 5000);
+    if (ctx->wait_layer0_rc == 0 && !psionic_layer_done_is_layer_ready(ctx->fence, 3)) {
+        ctx->saw_layer3_unready_when_layer0_woke = 1;
+    }
+    ctx->wait_all_rc = psionic_layer_done_wait_all(ctx->fence, 5000);
+    return nullptr;
+}
+
+struct MultiLayerMockEngine {
+    size_t layer_bytes = 8192;
+    size_t n_layers = 4;
+    std::vector<uint8_t> mem;
+    std::vector<uint8_t> sidecar;
+
+    static int gather_cb(void *vctx, int bi, PsionicL3ConstSpan *sp, size_t max_sp, size_t *n_sp, size_t *bbytes) {
+        MultiLayerMockEngine *m = (MultiLayerMockEngine *)vctx;
+        if (max_sp < m->n_layers) return -1;
+        size_t blk_bytes = m->n_layers * m->layer_bytes;
+        size_t off = (size_t)bi * blk_bytes;
+        for (size_t l = 0; l < m->n_layers; l++) {
+            sp[l] = { m->mem.data() + off + l * m->layer_bytes, m->layer_bytes };
+        }
+        *n_sp = m->n_layers;
+        *bbytes = blk_bytes;
+        return 0;
+    }
+
+    static int prepare_cb(void *vctx, int bi, int tot_toks, PsionicL3MutSpan *sp, size_t max_sp, size_t *n_sp) {
+        MultiLayerMockEngine *m = (MultiLayerMockEngine *)vctx;
+        if (max_sp < m->n_layers) return -1;
+        int nb = tot_toks / PSIONIC_L3_BLOCK_TOKENS;
+        size_t blk_bytes = m->n_layers * m->layer_bytes;
+        if (bi == 0) m->mem.assign((size_t)nb * blk_bytes, 0);
+        size_t off = (size_t)bi * blk_bytes;
+        for (size_t l = 0; l < m->n_layers; l++) {
+            sp[l] = { m->mem.data() + off + l * m->layer_bytes, m->layer_bytes };
+        }
+        *n_sp = m->n_layers;
+        return 0;
+    }
+
+    static int apply_cb(void *vctx, const int32_t *toks, int n_toks, int n_blocks,
+                        int has_lg, const uint8_t *sbuf, size_t slen) {
+        (void)toks; (void)n_toks; (void)n_blocks; (void)has_lg;
+        MultiLayerMockEngine *m = (MultiLayerMockEngine *)vctx;
+        m->sidecar.assign(sbuf, sbuf + slen);
+        return 0;
+    }
+};
+
+static int test_layer_done_counter_and_fenced_restore() {
+    CHECK(psionic_layer_done_create(0, 1) == nullptr);
+    CHECK(psionic_layer_done_create(129, 1) == nullptr);
+    PsionicLayerDoneCounter *fence = psionic_layer_done_create(4, 2);
+    CHECK(fence != nullptr);
+    CHECK(psionic_layer_done_n_layers(fence) == 4 && psionic_layer_done_n_blocks(fence) == 2);
+    CHECK(psionic_layer_done_is_layer_ready(fence, 0) == 0);
+    CHECK(psionic_layer_done_wait_layer(fence, 0, 0) == -1);
+
+    LayerWaitCtx wctx = { fence, -1, 0, -1 };
+    pthread_t cthr;
+    CHECK(pthread_create(&cthr, nullptr, &layer_wait_consumer, &wctx) == 0);
+
+    /* Complete Layer 0 blocks 0 and 1 FIRST while Layer 3 is still at 0! */
+    CHECK(psionic_layer_done_complete_block(fence, 0, 0) == 0);
+    CHECK(psionic_layer_done_complete_block(fence, 0, 0) == -1); /* duplicate rejected */
+    CHECK(psionic_layer_done_complete_block(fence, 0, 1) == 0);
+    CHECK(psionic_layer_done_is_layer_ready(fence, 0) == 1);
+    CHECK(psionic_layer_done_is_all_ready(fence) == 0);
+    usleep(5000); /* allow consumer thread to observe Layer 0 ready before Layer 3 completes */
+    for (int l = 1; l < 4; l++) {
+        CHECK(psionic_layer_done_complete_block(fence, l, 0) == 0);
+        CHECK(psionic_layer_done_complete_block(fence, l, 1) == 0);
+    }
+    CHECK(pthread_join(cthr, nullptr) == 0);
+    CHECK(wctx.wait_layer0_rc == 0 && wctx.saw_layer3_unready_when_layer0_woke == 1 && wctx.wait_all_rc == 0);
+    CHECK(psionic_layer_done_is_all_ready(fence) == 1);
+
+    /* Abort wakes/fails immediately */
+    CHECK(psionic_layer_done_reset(fence, 4, 1) == 0);
+    psionic_layer_done_abort(fence);
+    CHECK(psionic_layer_done_wait_layer(fence, 0, 10) == -1);
+    CHECK(psionic_layer_done_wait_all(fence, 10) == -1);
+
+    /* Fenced multi-layer L3 restore across both plaintext and PSQ4ENC2 encrypted blocks */
+    for (int enc = 0; enc <= 1; enc++) {
+        char tmpl[] = "/tmp/psi_ir4_fence_XXXXXX";
+        char *d = mkdtemp(tmpl);
+        CHECK(d != nullptr);
+        std::string dir(d);
+
+        PsionicL3Config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.cache_dir = dir.c_str();
+        cfg.encrypt_disk_cache = enc;
+        PsionicL3Store *st = nullptr;
+        char err[256] = {0};
+        CHECK(psionic_l3_open(&cfg, &st, err, sizeof(err)) == 0 && st != nullptr);
+
+        uint8_t model_sha[32];
+        psionic_l3_model_sha256_from_str("qwen4-fence-test", model_sha);
+        uint8_t tkey[32];
+        for (int i = 0; i < 32; i++) tkey[i] = (uint8_t)(0x33 + i);
+        std::vector<int32_t> toks(4096);
+        for (int i = 0; i < 4096; i++) toks[i] = 100 + i;
+
+        MultiLayerMockEngine src, dst;
+        src.mem.resize(2 * src.n_layers * src.layer_bytes);
+        for (size_t i = 0; i < src.mem.size(); i++) src.mem[i] = (uint8_t)((i * 7 + 13) & 0xFF);
+        src.sidecar = { 9, 8, 7, 6 };
+        PsionicL3ConstSpan sc_sp = { src.sidecar.data(), src.sidecar.size() };
+
+        CHECK(psionic_l3_commit(st, model_sha, 77ULL, 55ULL, enc ? tkey : nullptr, 1,
+                                toks.data(), 4096, 0, 0, 1, 1000,
+                                &MultiLayerMockEngine::gather_cb, &src, &sc_sp, 1) == PSIONIC_L3_OK);
+
+        CHECK(psionic_layer_done_reset(fence, 4, 2) == 0);
+        int restored = 0;
+        CHECK(psionic_l3_restore_fenced(st, model_sha, 77ULL, 55ULL, enc ? tkey : nullptr, 1,
+                                        toks.data(), 4096, 1001,
+                                        &MultiLayerMockEngine::prepare_cb, nullptr,
+                                        &MultiLayerMockEngine::apply_cb, &dst,
+                                        fence, &restored) == PSIONIC_L3_OK);
+        CHECK(restored == 4096);
+        CHECK(psionic_layer_done_is_all_ready(fence) == 1);
+        CHECK(psionic_layer_done_wait_all(fence, 0) == 0);
+        CHECK(dst.mem == src.mem && dst.sidecar == src.sidecar);
+
+        psionic_l3_close(st);
+        rm_rf_test_dir(dir);
+    }
+
+    psionic_layer_done_destroy(fence);
+    printf("[ir4-layer-done-fence] PASS: pipelined Layer 0 wakeup + 4-layer x 2-block plaintext & PSQ4ENC2 fenced restore\n");
+    return 0;
+}
+
 int main() {
     if (test_admission_endurance_lru_and_encryption() != 0) return 1;
+    if (test_layer_done_counter_and_fenced_restore() != 0) return 1;
     if (test_deepseek_32k_cold_restart_and_remote_dpa_exactness() != 0) return 1;
     printf("[ir4_l3_cache_test] ALL CHECKS PASSED\n");
     return 0;

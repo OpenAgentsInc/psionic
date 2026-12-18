@@ -2,6 +2,7 @@
 // `hybrid_layer_pattern` into block descriptors (GDP / Sparse MQA mixers,
 // Dense / Shortcut MoE FFNs, official safetensors layer indices) and computes
 // KV + recurrent state + workspace memory budgets.
+#load "../model-defaults.coax";
 #authority;
 
 NC_MAX_BLOCKS :: 128;

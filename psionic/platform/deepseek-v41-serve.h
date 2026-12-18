@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2130,27 +2132,33 @@ struct DsV41Utf8Buf {
 
     std::string push(const char *bytes, size_t len) {
         pending.append(bytes, len);
-        size_t valid = 0, n = pending.size();
-        while (valid < n) {
-            unsigned char b = (unsigned char)pending[valid];
+        std::string ready;
+        size_t pos = 0, n = pending.size();
+        while (pos < n) {
+            unsigned char b = (unsigned char)pending[pos];
             size_t need = 1;
             if ((b & 0x80) == 0) need = 1;
-            else if ((b & 0xE0) == 0xC0) need = 2;
+            else if (b >= 0xC2 && b <= 0xDF) need = 2;
             else if ((b & 0xF0) == 0xE0) need = 3;
-            else if ((b & 0xF8) == 0xF0) need = 4;
-            else { valid++; continue; }
-            if (valid + need > n) break;
-            valid += need;
+            else if (b >= 0xF0 && b <= 0xF4) need = 4;
+            else { ready.append("\xEF\xBF\xBD", 3); pos++; continue; }
+            if (pos + need > n) break;
+            bool ok = true;
+            for (size_t k = 1; k < need; k++) {
+                if (((unsigned char)pending[pos + k] & 0xC0) != 0x80) { ok = false; break; }
+            }
+            if (!ok) { ready.append("\xEF\xBF\xBD", 3); pos++; continue; }
+            ready.append(pending, pos, need);
+            pos += need;
         }
-        std::string ready = pending.substr(0, valid);
-        pending.erase(0, valid);
+        pending.erase(0, pos);
         return ready;
     }
 
     std::string flush() {
-        std::string r = pending;
+        if (pending.empty()) return "";
         pending.clear();
-        return r;
+        return "\xEF\xBF\xBD";
     }
 };
 
@@ -2175,6 +2183,7 @@ static inline bool ds_http_send_str(int fd, const std::string &s) {
 struct DsHttpRequest {
     std::string method;
     std::string path;
+    std::string query;
     std::string body;
     std::string raw_headers;
 };
@@ -2191,6 +2200,7 @@ static inline void ds_set_cors_origin(const char *orig) {
 static inline bool ds_http_read_request(int fd, DsHttpRequest &req) {
     req.method.clear();
     req.path.clear();
+    req.query.clear();
     req.body.clear();
     req.raw_headers.clear();
     std::string raw;
@@ -2218,7 +2228,10 @@ static inline bool ds_http_read_request(int fd, DsHttpRequest &req) {
     req.method = line.substr(0, sp1);
     req.path = (sp2 == std::string::npos) ? line.substr(sp1 + 1) : line.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qm = req.path.find('?');
-    if (qm != std::string::npos) req.path.resize(qm);
+    if (qm != std::string::npos) {
+        req.query = req.path.substr(qm + 1);
+        req.path.resize(qm);
+    }
 
     bool expect_100 = false;
     size_t pos = line_end + 2;
@@ -3152,8 +3165,25 @@ struct DsV41StreamState {
         const char *explicit_finish_reason = nullptr,
         int prompt_tokens = 0, int cached_tokens = 0,
         double ttft_ms = 0.0, double decode_ms = 0.0,
-        double decode_tok_s = 0.0, double avg_accept = 0.0
+        double decode_tok_s = 0.0, double avg_accept = 0.0,
+        int dev_cached = -1, int host_cached = 0, int l3_cached = 0,
+        int num_retractions = 0
     ) {
+        if (cached_tokens < 0) cached_tokens = 0;
+        if (host_cached < 0) host_cached = 0;
+        if (l3_cached < 0) l3_cached = 0;
+        if (num_retractions < 0) num_retractions = 0;
+        if (dev_cached < 0) dev_cached = cached_tokens - host_cached - l3_cached;
+        if (dev_cached < 0) dev_cached = 0;
+        int csum = dev_cached + host_cached + l3_cached;
+        if (csum != cached_tokens) {
+            if (cached_tokens == 0) {
+                dev_cached = host_cached = l3_cached = 0;
+            } else {
+                dev_cached += (cached_tokens - csum);
+                if (dev_cached < 0) { dev_cached = cached_tokens; host_cached = 0; l3_cached = 0; }
+            }
+        }
         std::string tail = utf8.flush();
         if (!tail.empty()) stage_buf += tail;
         checked_leading_tag = true;
@@ -3193,18 +3223,22 @@ struct DsV41StreamState {
             fin += fin_reason;
             fin += "\"}]}\n\n";
             if (include_usage) {
-                char ubuf[768];
+                char ubuf[1280];
                 snprintf(ubuf, sizeof(ubuf),
                          "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                          "\"choices\":[],"
                          "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                         "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                         "\"prompt_tokens_details\":{\"cached_tokens\":%d,"
+                         "\"cached_tokens_details\":{\"device\":%d,\"host\":%d,\"l3\":%d}},"
                          "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                         "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,"
+                         "\"cached_tokens_details\":{\"device\":%d,\"host\":%d,\"l3\":%d}},"
                          "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
                          "\"decode_tok_s\":%.2f,\"avg_accept\":%.2f}}\n\n",
                          req_id.c_str(), created, model_name.c_str(),
                          prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                         cached_tokens, reasoning_tokens,
+                         cached_tokens, dev_cached, host_cached, l3_cached, reasoning_tokens,
+                         num_retractions, cached_tokens, dev_cached, host_cached, l3_cached,
                          ttft_ms, ttft_ms, decode_ms, decode_tok_s, avg_accept);
                 fin += ubuf;
             }
@@ -3257,19 +3291,241 @@ struct DsV41StreamState {
         }
         out += "},\"finish_reason\":\"";
         out += fin_reason;
-        char ubuf[768];
+        char ubuf[1280];
         snprintf(ubuf, sizeof(ubuf),
                  "\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                 "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                 "\"prompt_tokens_details\":{\"cached_tokens\":%d,"
+                 "\"cached_tokens_details\":{\"device\":%d,\"host\":%d,\"l3\":%d}},"
                  "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                 "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,"
+                 "\"cached_tokens_details\":{\"device\":%d,\"host\":%d,\"l3\":%d}},"
                  "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
                  "\"decode_tok_s\":%.2f,\"avg_accept\":%.2f}}",
                  prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                 cached_tokens, reasoning_tokens,
+                 cached_tokens, dev_cached, host_cached, l3_cached, reasoning_tokens,
+                 num_retractions, cached_tokens, dev_cached, host_cached, l3_cached,
                  ttft_ms, ttft_ms, decode_ms, decode_tok_s, avg_accept);
         out += ubuf;
         return out;
     }
 };
+
+static inline int ds_parse_query_int(const std::string &query, const char *key, int def_val) {
+    if (query.empty() || !key || !key[0]) return def_val;
+    size_t klen = strlen(key);
+    size_t p = 0;
+    while (p < query.size()) {
+        size_t amp = query.find('&', p);
+        size_t end = (amp == std::string::npos) ? query.size() : amp;
+        if (end - p > klen + 1u &&
+            query.compare(p, klen, key) == 0 &&
+            query[p + klen] == '=') {
+            std::string vs = query.substr(p + klen + 1u, end - (p + klen + 1u));
+            char *ep = nullptr;
+            long v = strtol(vs.c_str(), &ep, 10);
+            if (ep && ep != vs.c_str()) return (int)v;
+        }
+        if (amp == std::string::npos) break;
+        p = amp + 1u;
+    }
+    return def_val;
+}
+
+static inline int ds_load_model_defaults_files(
+    const char *explicit_dir,
+    const char *argv0,
+    std::vector<std::string> &out_names,
+    std::vector<std::string> &out_jsons,
+    std::string &err_out
+) {
+    out_names.clear();
+    out_jsons.clear();
+    err_out.clear();
+
+    std::string dir_path;
+    auto is_dir = [](const std::string &p) -> bool {
+        struct stat st;
+        return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    };
+
+    if (explicit_dir && explicit_dir[0]) {
+        if (!is_dir(explicit_dir)) {
+            err_out = std::string("cannot open --model-defaults-dir '") + explicit_dir + "'";
+            return -1;
+        }
+        dir_path = explicit_dir;
+    } else {
+        if (is_dir("psionic/configs/model_defaults")) dir_path = "psionic/configs/model_defaults";
+        else if (is_dir("configs/model_defaults")) dir_path = "configs/model_defaults";
+        else if (argv0 && argv0[0]) {
+            std::string a0(argv0);
+            size_t sl = a0.find_last_of("/\\");
+            if (sl != std::string::npos) {
+                std::string base = a0.substr(0, sl);
+                const char *rels[3] = {
+                    "/../configs/model_defaults",
+                    "/../../psionic/configs/model_defaults",
+                    "/../../configs/model_defaults"
+                };
+                for (int r = 0; r < 3; r++) {
+                    if (is_dir(base + rels[r])) { dir_path = base + rels[r]; break; }
+                }
+            }
+        }
+    }
+
+    if (dir_path.empty()) return 0;
+
+    DIR *dp = opendir(dir_path.c_str());
+    if (!dp) {
+        if (explicit_dir && explicit_dir[0]) {
+            err_out = "cannot read --model-defaults-dir '" + dir_path + "'";
+            return -1;
+        }
+        return 0;
+    }
+    std::vector<std::string> names;
+    struct dirent *de;
+    while ((de = readdir(dp)) != nullptr) {
+        std::string nm(de->d_name);
+        if (nm.size() <= 5 || nm[0] == '.' || nm.compare(nm.size() - 5, 5, ".json") != 0) continue;
+        names.push_back(nm);
+    }
+    closedir(dp);
+    std::sort(names.begin(), names.end());
+    if (names.size() > 4u) {
+        err_out = "model_defaults catalog exceeds 4 files in '" + dir_path + "'";
+        return -1;
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+        std::string full = dir_path + "/" + names[i];
+        FILE *fp = fopen(full.c_str(), "rb");
+        if (!fp || fseek(fp, 0, SEEK_END) != 0) {
+            if (fp) fclose(fp);
+            err_out = "failed opening model_defaults '" + full + "'";
+            return -1;
+        }
+        long sz = ftell(fp);
+        if (sz <= 0 || sz > (1L << 20) || fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp);
+            err_out = "invalid model_defaults size '" + full + "'";
+            return -1;
+        }
+        std::string jb((size_t)sz, '\0');
+        if (fread(&jb[0], 1, (size_t)sz, fp) != (size_t)sz) {
+            fclose(fp);
+            err_out = "failed reading model_defaults '" + full + "'";
+            return -1;
+        }
+        fclose(fp);
+        out_names.push_back(names[i]);
+        out_jsons.push_back(jb);
+    }
+    return (int)out_names.size();
+}
+
+struct DsServerInfoFields {
+    const char *engine_build = "psionic-deepseek-v41";
+    const char *backend = "psionic-metal";
+    const char *active_backend = "metal";
+    std::string model_id = "deepseek-v4.1-flash-1214";
+    std::string model_family = "deepseek_v41";
+    std::string weights_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+    std::string lora_sha256;
+    int max_ctx = 8192;
+    const char *kv_dtype = "fp4";
+    bool dspark_ready = false;
+    int draft_k = 5;
+    int max_slots = 1;
+    int prefix_slots = 0;
+    bool zdr = false;
+    int cache_ttl_sec = 0;
+    bool disk_cache_encrypted = false;
+    int64_t gpu_allocated_mb = 0;
+    int64_t estimated_device_inf_mb = 0;
+    int64_t estimated_host_inf_mb = 0;
+    std::string model_defaults_json;
+    uint64_t device_hits = 0;
+    uint64_t host_hits = 0;
+    uint64_t l3_hits = 0;
+    uint64_t device_tokens = 0;
+    uint64_t host_tokens = 0;
+    uint64_t l3_tokens = 0;
+    uint64_t evictions = 0;
+    uint64_t num_retractions_total = 0;
+};
+
+static inline std::string ds_format_server_info_json(const DsServerInfoFields &f) {
+    std::string out;
+    out.reserve(2048);
+    out += "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"";
+    ds_escape_json_str(out, f.engine_build ? f.engine_build : "psionic-deepseek-v41");
+    out += "\",\"backend\":\"";
+    ds_escape_json_str(out, f.backend ? f.backend : "psionic-metal");
+    out += "\",\"active_backend\":\"";
+    ds_escape_json_str(out, f.active_backend ? f.active_backend : "cpu");
+    out += "\",\"model\":\"";
+    ds_escape_json_str(out, f.model_id);
+    out += "\",\"model_id\":\"";
+    ds_escape_json_str(out, f.model_id);
+    out += "\",\"model_family\":\"";
+    ds_escape_json_str(out, f.model_family);
+    out += "\",\"architecture\":\"deepseek_v41\",\"weights_sha256\":\"";
+    ds_escape_json_str(out, f.weights_sha256);
+    out += "\",\"manifest_root\":null,\"lora_manifest_root\":";
+    if (!f.lora_sha256.empty()) {
+        out.push_back('"');
+        ds_escape_json_str(out, f.lora_sha256);
+        out.push_back('"');
+    } else {
+        out += "null";
+    }
+    out += ",\"active_lora_id\":null,\"active_lora_path\":null";
+    char tail[12288];
+    const char *mdj = !f.model_defaults_json.empty()
+        ? f.model_defaults_json.c_str()
+        : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+    snprintf(tail, sizeof(tail),
+             ",\"max_ctx\":%d,\"kv_dtype\":\"%s\",\"mtp_ready\":%s,\"dflash_ready\":false,\"draft_k\":%d,"
+             "\"vision_ready\":false,\"template_sha256\":null,\"chat_template_override\":null,"
+             "\"thinking_control\":\"reasoning_effort\",\"max_slots\":%d,\"supports_tools\":true,"
+             "\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
+             "\"gpu_allocated_mb\":%lld,\"ple_mmap_mb\":0,\"estimated_device_inf_mb\":%lld,\"estimated_host_inf_mb\":%lld,"
+             "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d},"
+             "\"capacities\":{\"max_ctx\":%d,\"max_slots\":%d,\"kv_cache_tokens\":%d,"
+             "\"qsa_slots\":0,\"gdn_slots\":0,\"swa_slots\":0,\"prefix_slots\":%d},"
+             "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":false,"
+             "\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
+             "\"tiered_cache_telemetry\":true,\"vision\":false,\"speculative_decoding\":%s},"
+             "\"model_defaults\":%s,"
+             "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":%llu,\"l3_hits\":%llu,"
+             "\"device_tokens\":%llu,\"host_tokens\":%llu,\"l3_tokens\":%llu,"
+             "\"evictions\":%llu,\"num_retractions_total\":%llu}}",
+             f.max_ctx,
+             f.kv_dtype ? f.kv_dtype : "fp4",
+             f.dspark_ready ? "true" : "false",
+             f.dspark_ready ? f.draft_k : 0,
+             f.max_slots,
+             f.zdr ? "true" : "false",
+             f.cache_ttl_sec,
+             f.disk_cache_encrypted ? "true" : "false",
+             (long long)f.gpu_allocated_mb,
+             (long long)f.estimated_device_inf_mb,
+             (long long)f.estimated_host_inf_mb,
+             f.max_ctx, f.max_ctx,
+             f.max_ctx, f.max_slots, f.max_ctx, f.prefix_slots,
+             f.dspark_ready ? "true" : "false",
+             mdj,
+             (unsigned long long)f.device_hits,
+             (unsigned long long)f.host_hits,
+             (unsigned long long)f.l3_hits,
+             (unsigned long long)f.device_tokens,
+             (unsigned long long)f.host_tokens,
+             (unsigned long long)f.l3_tokens,
+             (unsigned long long)f.evictions,
+             (unsigned long long)f.num_retractions_total);
+    out += tail;
+    return out;
+}
 
 #endif /* PSIONIC_DEEPSEEK_V41_SERVE_H */

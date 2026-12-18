@@ -19,6 +19,7 @@ extern "C" {
 #define PSIONIC_L3_ID_BYTES             32
 #define PSIONIC_L3_MAX_TURN_SIDECARS    2
 #define PSIONIC_L3_MAX_CHAIN_BLOCKS     64
+#define PSIONIC_L3_MAX_FENCE_LAYERS     128
 
 /* Refusal codes matching #authority psionic/lib/l3-cache.coax */
 #define PSIONIC_L3_OK                   0
@@ -86,6 +87,27 @@ typedef struct {
 } PsionicL3Stats;
 
 typedef struct PsionicL3Store PsionicL3Store;
+
+/* Per-layer L2/L3 load-back readiness fence (`LayerDoneCounter`, Issue #1272):
+   tracks monotonic block completions per layer via #authority `l3_fence_*` +
+   release/acquire atomics + condition-variable wakeup so Layer `l` attention can
+   begin as soon as Layer `l` finishes loading all `n_blocks` spans while Layer `l+1`
+   transfers in parallel, and copy-on-write / retire gates on `wait_all`. */
+typedef struct PsionicLayerDoneCounter PsionicLayerDoneCounter;
+
+PsionicLayerDoneCounter *psionic_layer_done_create(int n_layers, int n_blocks);
+void psionic_layer_done_destroy(PsionicLayerDoneCounter *counter);
+int  psionic_layer_done_reset(PsionicLayerDoneCounter *counter, int n_layers, int n_blocks);
+int  psionic_layer_done_n_layers(const PsionicLayerDoneCounter *counter);
+int  psionic_layer_done_n_blocks(const PsionicLayerDoneCounter *counter);
+int  psionic_layer_done_complete_block(PsionicLayerDoneCounter *counter, int layer_idx, int block_idx);
+void psionic_layer_done_abort(PsionicLayerDoneCounter *counter);
+int  psionic_layer_done_is_layer_ready(const PsionicLayerDoneCounter *counter, int layer_idx);
+int  psionic_layer_done_is_all_ready(const PsionicLayerDoneCounter *counter);
+/* Waits up to `timeout_ms` (< 0 => wait indefinitely) for `layer_idx` (or all layers)
+   to become ready. Returns 0 when ready, -1 on timeout/invalid/aborted. */
+int  psionic_layer_done_wait_layer(PsionicLayerDoneCounter *counter, int layer_idx, int timeout_ms);
+int  psionic_layer_done_wait_all(PsionicLayerDoneCounter *counter, int timeout_ms);
 
 /* Callback invoked per 2,048-token block `k` in `[0 ..< n_blocks)` during commit to populate
    direct L1 ConstSpans (`spans[0 ..< *out_n_spans]`, up to `max_spans`) for block `k` WITHOUT
@@ -188,6 +210,24 @@ int psionic_l3_restore(PsionicL3Store *store,
                        PsionicL3ApplySidecarFn apply_sidecar_fn,
                        void *engine_ctx,
                        int *out_restored_tokens);
+
+/* Same as `psionic_l3_restore`, additionally signaling `io_fence` per layer span as each
+   2,048-token block streams in from L3 (and aborting `io_fence` on I/O error). */
+int psionic_l3_restore_fenced(PsionicL3Store *store,
+                              const uint8_t model_sha32[32],
+                              uint64_t quant_profile,
+                              uint64_t tenant_salt_id,
+                              const uint8_t tenant_enc_key32[32],
+                              int cache_prompt,
+                              const int32_t *req_tokens,
+                              int req_n_tokens,
+                              int64_t io_now_epoch_sec,
+                              PsionicL3PrepareBlockLoadFn prepare_block_fn,
+                              PsionicL3FinishBlockLoadFn finish_block_fn,
+                              PsionicL3ApplySidecarFn apply_sidecar_fn,
+                              void *engine_ctx,
+                              PsionicLayerDoneCounter *io_fence,
+                              int *out_restored_tokens);
 
 /* Lookup whether a specific conversation/prefix already has a saved checkpoint on L3
    and return its highest committed token count (0 if none), so prev_ckpt_tokens and

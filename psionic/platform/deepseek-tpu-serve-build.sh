@@ -18,7 +18,8 @@ if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_D
   NEED_EMIT=1
 elif [ "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ] || \
      [ "$REPO_ROOT/psionic/lib/tpu/deepseek-v41-graph.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ] || \
-     [ "$REPO_ROOT/psionic/lib/tpu/deepseek-admit.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ]; then
+     [ "$REPO_ROOT/psionic/lib/tpu/deepseek-admit.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ] || \
+     [ "$REPO_ROOT/psionic/lib/model-defaults.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ]; then
   NEED_EMIT=1
 fi
 

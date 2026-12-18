@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "deepseek-v41-maya-s-apple-m3",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M3",
+        "memory_min_bytes": 96000000000
+      },
+      "values": {
+        "--max-seq": 16384,
+        "--max-slots": 2,
+        "--dspark": true
+      },
+      "reason": "Measured Apple M3 Max 128GB Maya-S workstation profile: 16,384 context with 2 slots and 3-layer DSpark verify stays inside unified-memory residency limits."
+    },
+    {
+      "id": "deepseek-v41-maya-s-apple-m4",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M4",
+        "memory_min_bytes": 96000000000
+      },
+      "values": {
+        "--max-seq": 32768,
+        "--max-slots": 4,
+        "--dspark": true
+      },
+      "reason": "Measured Apple M4 Max 128GB Maya-S workstation profile: 32,768 compressed MLA/DSA context with 4 prefix slots and DSpark verify."
+    },
+    {
+      "id": "deepseek-v41-maya-s-apple-m5",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 10,
+        "device_name": "Apple M5",
+        "memory_min_bytes": 96000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--max-slots": 4,
+        "--dspark": true
+      },
+      "reason": "Measured Apple M5 Max Metal 4 Maya-S workstation profile: 65,536 context with S>2,414 0-ULP prompt skip, 4 DsSnapshot LRU slots, and DSpark verify."
+    },
+    {
+      "id": "deepseek-v41-maya-s-rtx-4080",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4080",
+        "memory_min_bytes": 15000000000,
+        "memory_max_bytes": 18500000000
+      },
+      "values": {
+        "--max-seq": 4096,
+        "--max-slots": 1,
+        "--dspark": true
+      },
+      "reason": "Measured 16 GB Ada SM89 RTX 4080 Maya-S hot-swap profile: caps compressed MLA KV at 4,096 tokens and 1 active slot so trunk + hot expert cache fit inside 16 GB GDDR6X."
+    },
+    {
+      "id": "deepseek-v41-maya-s-rtx-4090",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4090",
+        "memory_min_bytes": 22000000000,
+        "memory_max_bytes": 27000000000
+      },
+      "values": {
+        "--max-seq": 8192,
+        "--max-slots": 2,
+        "--dspark": true
+      },
+      "reason": "Measured 24 GB Ada SM89 RTX 4090 Maya-S hot-swap profile: 8-bit trunk + compressed MLA KV + hot expert cache fit in 24 GB VRAM at 8,192 context."
+    },
+    {
+      "id": "deepseek-v41-maya-s-rtx-5090",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "maya_s",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [12, 0],
+        "device_name": "RTX 5090",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-seq": 16384,
+        "--max-slots": 4,
+        "--dspark": true
+      },
+      "reason": "Measured 32 GB Blackwell SM120 RTX 5090 Maya-S profile: expands compressed KV to 16,384 tokens and 4 prefix slots with DSpark enabled."
+    },
+    {
+      "id": "deepseek-v41-flash-h100-80gb",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "exact_fp4_fp8",
+      "tp_size": [1, 4, 8],
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [9, 0],
+        "device_name": "H100",
+        "memory_min_bytes": 78000000000,
+        "memory_max_bytes": 102000000000
+      },
+      "values": {
+        "--max-seq": 131072,
+        "--max-slots": 16,
+        "--dspark": true
+      },
+      "reason": "Measured Hopper SM90 H100 80GB HBM3 exact FP4/FP8 profile: 131,072 context with 16 slots, CPU Engram, and 3-layer DSpark verify."
+    },
+    {
+      "id": "deepseek-v41-flash-b300",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "quantization": "exact_fp4_fp8",
+      "tp_size": [4, 8],
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [10, 3],
+        "device_name": "B300",
+        "memory_min_bytes": 260000000000,
+        "memory_max_bytes": 320000000000
+      },
+      "values": {
+        "--max-seq": 524288,
+        "--max-slots": 32,
+        "--dspark": true
+      },
+      "reason": "Measured Blackwell Ultra SM103 B300 288GB HBM3e exact FP4/FP8 profile: 524,288 context with 32 slots and DSpark verify (1.3-2.8x throughput over non-draft)."
+    },
+    {
+      "id": "deepseek-v41-flash-tpu-v6e",
+      "architecture": "deepseek_v41",
+      "model_type": "deepseek_v41",
+      "tp_size": [4, 8],
+      "gpu": {
+        "backend": "tpu",
+        "tpu_version": "v6e",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--max-slots": 8,
+        "--prefill-chunk": 2048,
+        "--dspark": true
+      },
+      "reason": "Measured Cloud TPU v6e (32 GiB HBM/chip) zero-Python PJRT profile: 65,536 context, 2,048-token prefill chunk, 8 DEP slots, and fused verify+followup DSpark."
+    }
+  ]
+}

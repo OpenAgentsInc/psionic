@@ -5,14 +5,20 @@
 // Usage:
 //   coax/web/tool.sh psionic/tools/oa-quarantine-gate.coax --self-test
 //   coax/web/tool.sh psionic/tools/oa-quarantine-gate.coax --input <receipt.json> [--output <verdict.json>]
+//   coax/web/tool.sh psionic/tools/oa-quarantine-gate.coax --loo-parity --input <loo_10x10.json> [--output <verdict.json>]
 #import "Basic";
 #load "../../coax/lib/sys/tool.coax";
 #load "../../coax/lib/sys/fs.coax";
 #load "../../coax/lib/json/json.coax";
 #load "../lib/post-train/quarantine-gate.coax";
+#load "../lib/model-defaults.coax";
 
 QGC_MAX_TASKS :: 1024;
 QGC_MAX_JSON  :: 524288;
+QGC_LOO_MAX_PROMPTS  :: 64;
+QGC_LOO_MAX_RUNS     :: 640;
+QGC_LOO_MAX_TOK_POOL :: 32768;
+QGC_LOO_MAX_TOP_POOL :: 65536;
 
 qg_cli_probe :: (s: string) -> QgProbeStatus {
   if s == "pass" { return QgProbeStatus.pass; }
@@ -64,6 +70,7 @@ qg_reason_str :: (r: QgReason) -> string {
   if r == QgReason.gate5_contaminated { return "gate5_contaminated"; }
   if r == QgReason.quarantine_empty { return "quarantine_empty"; }
   if r == QgReason.quarantine_bad_rollback { return "quarantine_bad_rollback"; }
+  if r == QgReason.loo_parity_regression { return "loo_parity_regression"; }
   return "none";
 }
 
@@ -239,6 +246,240 @@ qg_eval_json :: (src: string, out_buf: [] u8, out_promoted: [] bool) -> string {
   return jo_text(o[..]);
 }
 
+qg_parse_loo_run :: (
+  v: Jv,
+  rn: int,
+  ids_pool: [] s32,
+  lp_pool: [] f64,
+  io_tok: [] int,
+  top_ids_pool: [] s32,
+  top_lp_pool: [] f64,
+  io_top: [] int,
+  out_run: [] QgLooPromptRun
+) -> bool {
+  if jv_kind(v, rn) != JV_OBJECT { return false; }
+  ids_n := jv_get(v, rn, "output_ids");
+  lps_n := jv_get(v, rn, "output_token_logprobs");
+  if jv_kind(v, ids_n) != JV_ARRAY || jv_kind(v, lps_n) != JV_ARRAY { return false; }
+
+  tok_off := io_tok[0];
+  ci := v.nodes[ids_n].first;
+  cl := v.nodes[lps_n].first;
+  tlen := 0;
+  nan := 0.0 / 0.0;
+  while ci != -1 && cl != -1 {
+    if jv_kind(v, ci) != JV_NUMBER || jv_kind(v, cl) != JV_NUMBER { return false; }
+    if tok_off + tlen >= ids_pool.count { return false; }
+    ids_pool[tok_off + tlen] = cast(s32) jv_int(v, ci, -99999999);
+    lp_pool[tok_off + tlen] = qg_jv_f64(v, cl, nan);
+    tlen += 1;
+    ci = v.nodes[ci].next;
+    cl = v.nodes[cl].next;
+  }
+  if ci != -1 || cl != -1 || tlen < 1 { return false; }
+
+  top_off := io_top[0];
+  top_k := 0;
+  top_ids_n := jv_get(v, rn, "output_top_ids");
+  top_lps_n := jv_get(v, rn, "output_top_logprobs");
+  if top_ids_n != -1 || top_lps_n != -1 {
+    if jv_kind(v, top_ids_n) != JV_ARRAY || jv_kind(v, top_lps_n) != JV_ARRAY { return false; }
+    ti := v.nodes[top_ids_n].first;
+    tl := v.nodes[top_lps_n].first;
+    steps := 0;
+    while ti != -1 && tl != -1 {
+      if jv_kind(v, ti) != JV_ARRAY || jv_kind(v, tl) != JV_ARRAY { return false; }
+      ki := v.nodes[ti].first;
+      kl := v.nodes[tl].first;
+      kcur := 0;
+      while ki != -1 && kl != -1 {
+        if jv_kind(v, ki) != JV_NUMBER || jv_kind(v, kl) != JV_NUMBER { return false; }
+        pos := top_off + steps * top_k + kcur;
+        if steps == 0 { pos = top_off + kcur; }
+        if pos >= top_ids_pool.count { return false; }
+        top_ids_pool[pos] = cast(s32) jv_int(v, ki, -99999999);
+        top_lp_pool[pos] = qg_jv_f64(v, kl, nan);
+        kcur += 1;
+        ki = v.nodes[ki].next;
+        kl = v.nodes[kl].next;
+      }
+      if ki != -1 || kl != -1 { return false; }
+      if steps == 0 { top_k = kcur; }
+      else if kcur != top_k { return false; }
+      steps += 1;
+      ti = v.nodes[ti].next;
+      tl = v.nodes[tl].next;
+    }
+    if ti != -1 || tl != -1 || steps != tlen { return false; }
+  }
+
+  io_tok[0] = tok_off + tlen;
+  io_top[0] = top_off + tlen * top_k;
+  out_run[0] = QgLooPromptRun.{tok_offset = tok_off, tok_len = tlen, top_offset = top_off, top_k = top_k};
+  return true;
+}
+
+qg_eval_loo_json :: (src: string, out_buf: [] u8, out_promoted: [] bool) -> string {
+  nodes: [32768] JvNode;
+  d: [1] Jv;
+  o: [1] Jo;
+  jo_start(o[..], out_buf);
+  out_promoted[0] = false;
+
+  if !jv_parse(d[..], src, nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+    jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "invalid_json"); jo_end(o[..]);
+    return jo_text(o[..]);
+  }
+  v := d[0];
+  lp_tol := qg_jv_f64(v, jv_get(v, 0, "logprob_tol"), 0.0);
+  pn := jv_get(v, 0, "prompts");
+  if jv_kind(v, pn) != JV_ARRAY {
+    jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "missing_prompts"); jo_end(o[..]);
+    return jo_text(o[..]);
+  }
+
+  ref_runs: [QGC_LOO_MAX_RUNS] QgLooPromptRun;
+  cand_runs: [QGC_LOO_MAX_RUNS] QgLooPromptRun;
+  ids_pool: [QGC_LOO_MAX_TOK_POOL] s32;
+  lp_pool: [QGC_LOO_MAX_TOK_POOL] f64;
+  top_ids_pool: [QGC_LOO_MAX_TOP_POOL] s32;
+  top_lp_pool: [QGC_LOO_MAX_TOP_POOL] f64;
+  io_tok: [1] int;
+  io_top: [1] int;
+  one_run: [1] QgLooPromptRun;
+
+  n_prompts := 0;
+  pcur := v.nodes[pn].first;
+  while pcur != -1 {
+    if n_prompts >= QGC_LOO_MAX_PROMPTS || jv_kind(v, pcur) != JV_OBJECT {
+      jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "invalid_prompt_entry"); jo_end(o[..]);
+      return jo_text(o[..]);
+    }
+    rn := jv_get(v, pcur, "reference_runs");
+    cn := jv_get(v, pcur, "candidate_runs");
+    if jv_kind(v, rn) != JV_ARRAY || jv_kind(v, cn) != JV_ARRAY ||
+       jv_len(v, rn) != QG_LOO_RUNS || jv_len(v, cn) != QG_LOO_RUNS {
+      jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "runs_must_be_10x10"); jo_end(o[..]);
+      return jo_text(o[..]);
+    }
+    rc := v.nodes[rn].first;
+    cc := v.nodes[cn].first;
+    for r: 0..<QG_LOO_RUNS {
+      if !qg_parse_loo_run(v, rc, ids_pool[..], lp_pool[..], io_tok[..], top_ids_pool[..], top_lp_pool[..], io_top[..], one_run[..]) {
+        jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "invalid_reference_run"); jo_end(o[..]);
+        return jo_text(o[..]);
+      }
+      ref_runs[n_prompts * QG_LOO_RUNS + r] = one_run[0];
+      if !qg_parse_loo_run(v, cc, ids_pool[..], lp_pool[..], io_tok[..], top_ids_pool[..], top_lp_pool[..], io_top[..], one_run[..]) {
+        jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "invalid_candidate_run"); jo_end(o[..]);
+        return jo_text(o[..]);
+      }
+      cand_runs[n_prompts * QG_LOO_RUNS + r] = one_run[0];
+      rc = v.nodes[rc].next;
+      cc = v.nodes[cc].next;
+    }
+    n_prompts += 1;
+    pcur = v.nodes[pcur].next;
+  }
+
+  p_verdicts: [QGC_LOO_MAX_PROMPTS] QgLooPromptVerdict;
+  ntok := io_tok[0];
+  ntop := io_top[0];
+  sum := qg_eval_loo_parity_10x10(
+    n_prompts,
+    ref_runs[0 ..< n_prompts * QG_LOO_RUNS],
+    cand_runs[0 ..< n_prompts * QG_LOO_RUNS],
+    ids_pool[0..<ntok],
+    lp_pool[0..<ntok],
+    top_ids_pool[0..<ntop],
+    top_lp_pool[0..<ntop],
+    lp_tol,
+    p_verdicts[0..<n_prompts]
+  );
+  out_promoted[0] = sum.verdict == QgVerdict.promoted;
+
+  jo_obj(o[..]);
+  jo_key(o[..], "schema"); jo_str(o[..], "psionic.loo_parity_verdict.v1");
+  jo_key(o[..], "verdict"); jo_str(o[..], qg_verdict_str(sum.verdict));
+  jo_key(o[..], "reason"); jo_str(o[..], qg_reason_str(sum.reason));
+  jo_key(o[..], "promoted"); jo_bool(o[..], out_promoted[0]);
+  jo_key(o[..], "n_prompts"); jo_int(o[..], sum.n_prompts);
+  jo_key(o[..], "prompts_passed"); jo_int(o[..], sum.prompts_passed);
+  jo_key(o[..], "total_ref_loo_passes"); jo_int(o[..], sum.total_ref_loo_passes);
+  jo_key(o[..], "total_cand_passes"); jo_int(o[..], sum.total_cand_passes);
+  jo_key(o[..], "effective_lp_floor_ppm"); qg_jo_scaled_int(o[..], sum.effective_lp_floor, 1000000);
+  jo_key(o[..], "prompts");
+  jo_arr(o[..]);
+  for p: 0..<sum.n_prompts {
+    pv := p_verdicts[p];
+    jo_obj(o[..]);
+    jo_key(o[..], "prompt_index"); jo_int(o[..], p);
+    jo_key(o[..], "passed"); jo_bool(o[..], pv.passed);
+    jo_key(o[..], "ref_loo_passes"); jo_int(o[..], pv.ref_loo_passes);
+    jo_key(o[..], "cand_passes"); jo_int(o[..], pv.cand_passes);
+    jo_key(o[..], "max_ref_lp_spread_ppm"); qg_jo_scaled_int(o[..], pv.max_ref_lp_spread, 1000000);
+    jo_key(o[..], "max_cand_lp_drift_ppm"); qg_jo_scaled_int(o[..], pv.max_cand_lp_drift, 1000000);
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+  jo_end(o[..]);
+  return jo_text(o[..]);
+}
+
+qg_self_test_catalogs :: () -> bool {
+  f0: [65536] u8; f1: [65536] u8; f2: [65536] u8;
+  n0 := fs_read("psionic/configs/model_defaults/deepseek_v41.json", f0[..]);
+  n1 := fs_read("psionic/configs/model_defaults/nemochonk.json", f1[..]);
+  n2 := fs_read("psionic/configs/model_defaults/qwen4_exp.json", f2[..]);
+  if n0 <= 0 || n1 <= 0 || n2 <= 0 { return false; }
+
+  s0 := cast(string) f0[0..<n0];
+  s1 := cast(string) f1[0..<n1];
+  s2 := cast(string) f2[0..<n2];
+  out_j: [8192] u8; out_a: [4096] u8; out_e: [512] u8; out_c: [5] s32;
+
+  // Probe Apple M5 Max Qwen4 Q4_K_M -> must match qwen4-35b-a3b-q4km-apple-m5!
+  st_m5 := md_resolve_catalog_c(
+    true, 3,
+    "deepseek_v41.json", s0,
+    "nemochonk.json", s1,
+    "qwen4_exp.json", s2,
+    "", "",
+    "qwen4exp", "qwen4_exp", "q4_k_m", "",
+    1, "metal", 0, 0, 10, "", "Apple M5 Max", 137438953472,
+    "", out_j[..], out_a[..], out_e[..], out_c[..]
+  );
+  if st_m5 != MD_OK || !qg_contains(cast(string) out_j[0..<cast(int) out_c[0]], "\"matched_id\":\"qwen4-35b-a3b-q4km-apple-m5\"") {
+    return false;
+  }
+  // Probe H100 DeepSeek V4.1 TP=8 -> must match deepseek-v41-flash-h100-80gb!
+  st_ds := md_resolve_catalog_c(
+    true, 3,
+    "deepseek_v41.json", s0,
+    "nemochonk.json", s1,
+    "qwen4_exp.json", s2,
+    "", "",
+    "deepseek_v41", "deepseek_v41", "exact_fp4_fp8", "",
+    8, "cuda", 9, 0, 0, "", "NVIDIA H100 80GB HBM3", 85899345920,
+    "", out_j[..], out_a[..], out_e[..], out_c[..]
+  );
+  if st_ds != MD_OK || !qg_contains(cast(string) out_j[0..<cast(int) out_c[0]], "\"matched_id\":\"deepseek-v41-flash-h100-80gb\"") {
+    return false;
+  }
+  // Probe TPU v6e Nemochonk -> must match nemochonk-nano-tpu-v6e!
+  st_nc := md_resolve_catalog_c(
+    true, 3,
+    "deepseek_v41.json", s0,
+    "nemochonk.json", s1,
+    "qwen4_exp.json", s2,
+    "", "",
+    "nemochonk", "nemochonk", "bf16", "",
+    8, "tpu", 0, 0, 0, "v6e", "TPU v6e", 34359738368,
+    "", out_j[..], out_a[..], out_e[..], out_c[..]
+  );
+  return st_nc == MD_OK && qg_contains(cast(string) out_j[0..<cast(int) out_c[0]], "\"matched_id\":\"nemochonk-nano-tpu-v6e\"");
+}
+
 qg_run_self_test :: () -> bool {
   sample := "{\"release_kind\":\"incremental_lora\",\"category_noise_floor\":0.05,\"sample_output\":\"clean answer\",\"qualify\":{\"ready_plain\":\"pass\",\"tool_call_emit\":\"pass\",\"tool_roundtrip\":\"pass\",\"thinking_hygiene\":\"pass\",\"vision_mmproj\":\"skipped\",\"throughput_receipt\":\"pass\",\"is_multimodal\":false,\"leaked_markup_count\":0,\"elapsed_ms\":1850.5},\"mtp\":{\"mtp_accept_rate\":0.78,\"mtp_speedup\":1.42,\"parity_exact_match\":true},\"qz\":{\"tier\":\"moe_lora\",\"eval_items\":64,\"kl_nats\":0.0042,\"top1_agreement\":0.996},\"provenance\":{\"base_sha256\":\"fdd8d5421111111111111111111111111111111111111111111111111119d49c\",\"cand_sha256\":\"aaa8d5421111111111111111111111111111111111111111111111111119d49d\",\"eval_suite_sha256\":\"69671fbaac6d67a7ef0dfec016cc38a64ef7a77c000000000000000000000001\",\"decontamination_clean\":true},\"tasks\":[{\"category\":0,\"base_pass\":false,\"cand_pass\":true,\"unscorable\":false},{\"category\":0,\"base_pass\":false,\"cand_pass\":true,\"unscorable\":false},{\"category\":1,\"base_pass\":false,\"cand_pass\":true,\"unscorable\":false},{\"category\":1,\"base_pass\":false,\"cand_pass\":true,\"unscorable\":false},{\"category\":2,\"base_pass\":true,\"cand_pass\":true,\"unscorable\":false},{\"category\":2,\"base_pass\":true,\"cand_pass\":true,\"unscorable\":false},{\"category\":3,\"base_pass\":true,\"cand_pass\":true,\"unscorable\":false},{\"category\":3,\"base_pass\":true,\"cand_pass\":true,\"unscorable\":false},{\"category\":0,\"base_pass\":false,\"cand_pass\":false,\"unscorable\":false},{\"category\":1,\"base_pass\":false,\"cand_pass\":false,\"unscorable\":false}]}";
   out_b: [4096] u8;
@@ -248,14 +489,23 @@ qg_run_self_test :: () -> bool {
 
   leak := "{\"release_kind\":\"incremental_lora\",\"category_noise_floor\":0.05,\"sample_output\":\"bad <think> leak\",\"qualify\":{\"ready_plain\":\"pass\",\"tool_call_emit\":\"pass\",\"tool_roundtrip\":\"pass\",\"thinking_hygiene\":\"pass\",\"vision_mmproj\":\"skipped\",\"throughput_receipt\":\"pass\",\"is_multimodal\":false,\"leaked_markup_count\":0,\"elapsed_ms\":100.0},\"mtp\":{\"mtp_accept_rate\":0.80,\"mtp_speedup\":1.5,\"parity_exact_match\":true},\"qz\":{\"tier\":\"moe_lora\",\"eval_items\":64,\"kl_nats\":0.001,\"top1_agreement\":0.999},\"provenance\":{\"base_sha256\":\"fdd8d5421111111111111111111111111111111111111111111111111119d49c\",\"cand_sha256\":\"aaa8d5421111111111111111111111111111111111111111111111111119d49d\",\"eval_suite_sha256\":\"69671fbaac6d67a7ef0dfec016cc38a64ef7a77c000000000000000000000001\",\"decontamination_clean\":true},\"tasks\":[]}";
   res2 := qg_eval_json(leak, out_b[..], prom[..]);
-  return !prom[0] && qg_contains(res2, "\"reason\":\"gate1_markup_leak\"");
+  if prom[0] || !qg_contains(res2, "\"reason\":\"gate1_markup_leak\"") { return false; }
+
+  // 10x10 Leave-One-Out statistical parity JSON check (passing within 0.05 floor + failing beyond 0.05 floor)
+  loo_ok := "{\"logprob_tol\":0.01,\"prompts\":[{\"reference_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]}],\"candidate_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[-0.04,-0.46],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[-0.04,-1.5],[-0.46,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5],\"output_top_ids\":[[11,12],[22,23]],\"output_top_logprobs\":[[0.0,-1.5],[-0.5,-2.0]]}]}]}";
+  loo_res := qg_eval_loo_json(loo_ok, out_b[..], prom[..]);
+  if !prom[0] || !qg_contains(loo_res, "\"effective_lp_floor_ppm\":50000") { return false; }
+
+  loo_bad := "{\"logprob_tol\":0.01,\"prompts\":[{\"reference_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}],\"candidate_runs\":[{\"output_ids\":[11,99],\"output_token_logprobs\":[-0.25,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}]}]}";
+  loo_res2 := qg_eval_loo_json(loo_bad, out_b[..], prom[..]);
+  return !prom[0] && qg_contains(loo_res2, "\"reason\":\"loo_parity_regression\"");
 }
 
 tool_main :: () -> int #export_c #effects(all) {
   args: [1] Args;
   _ = args_load(args[..]);
   if args_has(args[..], "--self-test") {
-    if !qg_run_self_test() {
+    if !qg_run_self_test() || !qg_self_test_catalogs() {
       tool_err("oa-quarantine-gate: self-test FAILED\n");
       return 1;
     }
@@ -264,8 +514,9 @@ tool_main :: () -> int #export_c #effects(all) {
   }
   in_path := args_value(args[..], "--input", "");
   out_path := args_value(args[..], "--output", "");
+  loo_mode := args_has(args[..], "--loo-parity");
   if in_path.count == 0 {
-    tool_err("usage: coax/web/tool.sh psionic/tools/oa-quarantine-gate.coax [--self-test | --input <receipt.json> [--output <verdict.json>]]\n");
+    tool_err("usage: coax/web/tool.sh psionic/tools/oa-quarantine-gate.coax [--self-test | [--loo-parity] --input <receipt.json> [--output <verdict.json>]]\n");
     return 2;
   }
   raw: [QGC_MAX_JSON] u8;
@@ -274,9 +525,11 @@ tool_main :: () -> int #export_c #effects(all) {
     tool_err("oa-quarantine-gate: failed to read --input file\n");
     return 1;
   }
-  out_b: [16384] u8;
+  out_b: [32768] u8;
   prom: [1] bool;
-  verdict_json := qg_eval_json(cast(string) raw[0..<n], out_b[..], prom[..]);
+  verdict_json := ifx loo_mode
+    then qg_eval_loo_json(cast(string) raw[0..<n], out_b[..], prom[..])
+    else qg_eval_json(cast(string) raw[0..<n], out_b[..], prom[..]);
   if out_path.count > 0 {
     if !fs_write(out_path, verdict_json) {
       tool_err("oa-quarantine-gate: failed to write --output file\n");

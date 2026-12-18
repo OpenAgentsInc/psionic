@@ -84,6 +84,11 @@ typedef struct { const uint8_t *data; int64_t count; } coax_rv_u8;
 typedef struct { const int32_t *data; int64_t count; } coax_rv_s32;
 #endif
 
+#ifndef COAX_coax_v_s32_DEFINED
+#define COAX_coax_v_s32_DEFINED
+typedef struct { int32_t *data; int64_t count; } coax_v_s32;
+#endif
+
 #ifndef COAX_coax_v_s64_DEFINED
 #define COAX_coax_v_s64_DEFINED
 typedef struct { int64_t *data; int64_t count; } coax_v_s64;
@@ -135,6 +140,10 @@ _Bool   l3_ring_unpack(coax_rv_u8 hdr, coax_v_s64 out_hours, coax_v_s64 out_byte
 int64_t l3_pick_lru_victim(coax_rv_bool valid, coax_rv_bool pinned, coax_rv_s64 size_bytes, coax_rv_s64 last_used_ms, int64_t current_bytes, int64_t need_bytes, int64_t max_bytes);
 int64_t l3_pick_sidecar_prune(coax_rv_bool valid, coax_rv_bool is_system, coax_rv_u64 conv_tag, coax_rv_u64 salt_id, coax_rv_s64 seq_order, uint64_t target_conv_tag, uint64_t target_salt_id);
 int64_t l3_plan_restore(coax_rv_bool valid, coax_rv_bool blocks_present, coax_rv_bool has_logits, coax_rv_s64 pos, coax_rv_s64 common_prefix, coax_rv_s64 seq_order, int64_t req_tokens);
+_Bool   l3_fence_init(coax_v_s32 done_blocks, int64_t n_layers, int64_t n_blocks);
+_Bool   l3_fence_complete_layer_block(coax_v_s32 done_blocks, int64_t n_layers, int64_t n_blocks, int64_t layer_idx, int64_t block_idx);
+_Bool   l3_fence_layer_ready(coax_rv_s32 done_blocks, int64_t n_layers, int64_t n_blocks, int64_t layer_idx);
+_Bool   l3_fence_all_ready(coax_rv_s32 done_blocks, int64_t n_layers, int64_t n_blocks);
 
 /* #authority psionic/lib/cache-security.coax + http-guard.coax + @coax/crypto/sha256 */
 _Bool    hg_host_ok(coax_string host_hdr, coax_string bind_host, coax_string allow_list);
@@ -222,6 +231,230 @@ struct PsionicL3Store {
     L3BlockEntry       blocks[L3_MAX_BLOCKS_IDX];
     L3SidecarEntry     sidecars[L3_MAX_SIDECARS_IDX];
 };
+
+struct PsionicLayerDoneCounter {
+    l3_mutex_t      mu;
+#ifndef _WIN32
+    pthread_cond_t  cv;
+#endif
+    int32_t         n_layers;
+    int32_t         n_blocks;
+    int32_t         aborted;
+    int32_t         done_blocks[PSIONIC_L3_MAX_FENCE_LAYERS];
+};
+
+PsionicLayerDoneCounter *psionic_layer_done_create(int n_layers, int n_blocks) {
+    PsionicLayerDoneCounter *c = (PsionicLayerDoneCounter *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    l3_mutex_init(&c->mu);
+#ifndef _WIN32
+    pthread_cond_init(&c->cv, NULL);
+#endif
+    if (psionic_layer_done_reset(c, n_layers, n_blocks) != 0) {
+        psionic_layer_done_destroy(c);
+        return NULL;
+    }
+    return c;
+}
+
+void psionic_layer_done_destroy(PsionicLayerDoneCounter *c) {
+    if (!c) return;
+#ifndef _WIN32
+    pthread_cond_destroy(&c->cv);
+#endif
+    l3_mutex_destroy(&c->mu);
+    free(c);
+}
+
+int psionic_layer_done_reset(PsionicLayerDoneCounter *c, int n_layers, int n_blocks) {
+    if (!c) return -1;
+    l3_mutex_lock(&c->mu);
+    int32_t tmp[PSIONIC_L3_MAX_FENCE_LAYERS];
+    memset(tmp, 0, sizeof(tmp));
+    coax_v_s32 v = { tmp, PSIONIC_L3_MAX_FENCE_LAYERS };
+    if (!l3_fence_init(v, (int64_t)n_layers, (int64_t)n_blocks)) {
+        l3_mutex_unlock(&c->mu);
+        return -1;
+    }
+    __atomic_store_n(&c->n_layers, (int32_t)n_layers, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->n_blocks, (int32_t)n_blocks, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->aborted, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < n_layers; i++) {
+        __atomic_store_n(&c->done_blocks[i], tmp[i], __ATOMIC_RELEASE);
+    }
+#ifndef _WIN32
+    pthread_cond_broadcast(&c->cv);
+#endif
+    l3_mutex_unlock(&c->mu);
+    return 0;
+}
+
+int psionic_layer_done_n_layers(const PsionicLayerDoneCounter *c) {
+    if (!c) return 0;
+    return (int)__atomic_load_n(&c->n_layers, __ATOMIC_ACQUIRE);
+}
+
+int psionic_layer_done_n_blocks(const PsionicLayerDoneCounter *c) {
+    if (!c) return 0;
+    return (int)__atomic_load_n(&c->n_blocks, __ATOMIC_ACQUIRE);
+}
+
+int psionic_layer_done_complete_block(PsionicLayerDoneCounter *c, int layer_idx, int block_idx) {
+    if (!c) return -1;
+    l3_mutex_lock(&c->mu);
+    if (c->aborted) {
+        l3_mutex_unlock(&c->mu);
+        return -1;
+    }
+    int32_t snap[PSIONIC_L3_MAX_FENCE_LAYERS];
+    for (int i = 0; i < c->n_layers && i < PSIONIC_L3_MAX_FENCE_LAYERS; i++) {
+        snap[i] = __atomic_load_n(&c->done_blocks[i], __ATOMIC_ACQUIRE);
+    }
+    coax_v_s32 v = { snap, PSIONIC_L3_MAX_FENCE_LAYERS };
+    if (!l3_fence_complete_layer_block(v, (int64_t)c->n_layers, (int64_t)c->n_blocks,
+                                       (int64_t)layer_idx, (int64_t)block_idx)) {
+        l3_mutex_unlock(&c->mu);
+        return -1;
+    }
+    __atomic_store_n(&c->done_blocks[layer_idx], snap[layer_idx], __ATOMIC_RELEASE);
+#ifndef _WIN32
+    if (snap[layer_idx] == c->n_blocks) {
+        pthread_cond_broadcast(&c->cv);
+    }
+#endif
+    l3_mutex_unlock(&c->mu);
+    return 0;
+}
+
+void psionic_layer_done_abort(PsionicLayerDoneCounter *c) {
+    if (!c) return;
+    l3_mutex_lock(&c->mu);
+    __atomic_store_n(&c->aborted, 1, __ATOMIC_RELEASE);
+#ifndef _WIN32
+    pthread_cond_broadcast(&c->cv);
+#endif
+    l3_mutex_unlock(&c->mu);
+}
+
+int psionic_layer_done_is_layer_ready(const PsionicLayerDoneCounter *c, int layer_idx) {
+    if (!c) return 0;
+    if (__atomic_load_n(&c->aborted, __ATOMIC_ACQUIRE) != 0) return 0;
+    int32_t nl = __atomic_load_n(&c->n_layers, __ATOMIC_ACQUIRE);
+    int32_t nb = __atomic_load_n(&c->n_blocks, __ATOMIC_ACQUIRE);
+    if (nl < 1 || nl > PSIONIC_L3_MAX_FENCE_LAYERS || layer_idx < 0 || layer_idx >= nl) return 0;
+    int32_t snap[PSIONIC_L3_MAX_FENCE_LAYERS];
+    for (int i = 0; i < nl; i++) {
+        snap[i] = __atomic_load_n(&c->done_blocks[i], __ATOMIC_ACQUIRE);
+    }
+    coax_rv_s32 rv = { snap, (int64_t)nl };
+    return l3_fence_layer_ready(rv, (int64_t)nl, (int64_t)nb, (int64_t)layer_idx) ? 1 : 0;
+}
+
+int psionic_layer_done_is_all_ready(const PsionicLayerDoneCounter *c) {
+    if (!c) return 0;
+    if (__atomic_load_n(&c->aborted, __ATOMIC_ACQUIRE) != 0) return 0;
+    int32_t nl = __atomic_load_n(&c->n_layers, __ATOMIC_ACQUIRE);
+    int32_t nb = __atomic_load_n(&c->n_blocks, __ATOMIC_ACQUIRE);
+    if (nl < 1 || nl > PSIONIC_L3_MAX_FENCE_LAYERS) return 0;
+    int32_t snap[PSIONIC_L3_MAX_FENCE_LAYERS];
+    for (int i = 0; i < nl; i++) {
+        snap[i] = __atomic_load_n(&c->done_blocks[i], __ATOMIC_ACQUIRE);
+    }
+    coax_rv_s32 rv = { snap, (int64_t)nl };
+    return l3_fence_all_ready(rv, (int64_t)nl, (int64_t)nb) ? 1 : 0;
+}
+
+int psionic_layer_done_wait_layer(PsionicLayerDoneCounter *c, int layer_idx, int timeout_ms) {
+    if (!c) return -1;
+    if (psionic_layer_done_is_layer_ready(c, layer_idx)) return 0;
+    l3_mutex_lock(&c->mu);
+    if (layer_idx < 0 || layer_idx >= c->n_layers) {
+        l3_mutex_unlock(&c->mu);
+        return -1;
+    }
+#ifndef _WIN32
+    struct timespec dl;
+    if (timeout_ms >= 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t ns = (int64_t)tv.tv_usec * 1000LL + (int64_t)(timeout_ms % 1000) * 1000000LL;
+        dl.tv_sec  = tv.tv_sec + (time_t)(timeout_ms / 1000) + (time_t)(ns / 1000000000LL);
+        dl.tv_nsec = (long)(ns % 1000000000LL);
+    }
+    while (!c->aborted && __atomic_load_n(&c->done_blocks[layer_idx], __ATOMIC_ACQUIRE) != c->n_blocks) {
+        if (timeout_ms == 0) {
+            l3_mutex_unlock(&c->mu);
+            return -1;
+        }
+        int rc = (timeout_ms < 0)
+                     ? pthread_cond_wait(&c->cv, &c->mu)
+                     : pthread_cond_timedwait(&c->cv, &c->mu, &dl);
+        if (rc == ETIMEDOUT && __atomic_load_n(&c->done_blocks[layer_idx], __ATOMIC_ACQUIRE) != c->n_blocks) {
+            l3_mutex_unlock(&c->mu);
+            return -1;
+        }
+    }
+#endif
+    int ok = (!c->aborted && __atomic_load_n(&c->done_blocks[layer_idx], __ATOMIC_ACQUIRE) == c->n_blocks) ? 0 : -1;
+    l3_mutex_unlock(&c->mu);
+    return ok;
+}
+
+int psionic_layer_done_wait_all(PsionicLayerDoneCounter *c, int timeout_ms) {
+    if (!c) return -1;
+    if (psionic_layer_done_is_all_ready(c)) return 0;
+    l3_mutex_lock(&c->mu);
+    if (c->n_layers < 1 || c->n_layers > PSIONIC_L3_MAX_FENCE_LAYERS) {
+        l3_mutex_unlock(&c->mu);
+        return -1;
+    }
+#ifndef _WIN32
+    struct timespec dl;
+    if (timeout_ms >= 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t ns = (int64_t)tv.tv_usec * 1000LL + (int64_t)(timeout_ms % 1000) * 1000000LL;
+        dl.tv_sec  = tv.tv_sec + (time_t)(timeout_ms / 1000) + (time_t)(ns / 1000000000LL);
+        dl.tv_nsec = (long)(ns % 1000000000LL);
+    }
+    for (;;) {
+        if (c->aborted) {
+            l3_mutex_unlock(&c->mu);
+            return -1;
+        }
+        int all_ok = 1;
+        for (int i = 0; i < c->n_layers; i++) {
+            if (__atomic_load_n(&c->done_blocks[i], __ATOMIC_ACQUIRE) != c->n_blocks) {
+                all_ok = 0;
+                break;
+            }
+        }
+        if (all_ok) {
+            l3_mutex_unlock(&c->mu);
+            return 0;
+        }
+        if (timeout_ms == 0) {
+            l3_mutex_unlock(&c->mu);
+            return -1;
+        }
+        int rc = (timeout_ms < 0)
+                     ? pthread_cond_wait(&c->cv, &c->mu)
+                     : pthread_cond_timedwait(&c->cv, &c->mu, &dl);
+        if (rc == ETIMEDOUT) {
+            int post_ok = 1;
+            for (int i = 0; i < c->n_layers; i++) {
+                if (__atomic_load_n(&c->done_blocks[i], __ATOMIC_ACQUIRE) != c->n_blocks) { post_ok = 0; break; }
+            }
+            l3_mutex_unlock(&c->mu);
+            return post_ok ? 0 : -1;
+        }
+    }
+#else
+    int ok = psionic_layer_done_is_all_ready(c) ? 0 : -1;
+    l3_mutex_unlock(&c->mu);
+    return ok;
+#endif
+}
 
 static int64_t l3_now_ms(void) {
     struct timeval tv;
@@ -876,7 +1109,10 @@ static int l3_read_block_into_spans(const char *path,
                                     uint64_t expected_salt_id,
                                     PsionicL3MutSpan *spans,
                                     size_t n_spans,
+                                    int block_idx,
+                                    PsionicLayerDoneCounter *io_fence,
                                     uint64_t *out_bytes_read) {
+    int fence_nl = io_fence ? psionic_layer_done_n_layers(io_fence) : 0;
     size_t want_payload = 0;
     for (size_t s = 0; s < n_spans; s++) {
         if (spans[s].bytes > 0 && !spans[s].ptr) return -1;
@@ -917,13 +1153,30 @@ static int l3_read_block_into_spans(const char *path,
         }
         off_t cur = (off_t)L3_BLK_HDR_BYTES;
         for (size_t s = 0; s < n_spans; s++) {
-            if (spans[s].bytes == 0) continue;
-            if (l3_pread_full(fd, spans[s].ptr, spans[s].bytes, cur) != (ssize_t)spans[s].bytes) {
-                l3_zero_mut_spans(spans, n_spans);
-                close(fd);
-                return -1;
+            if (spans[s].bytes > 0) {
+                if (l3_pread_full(fd, spans[s].ptr, spans[s].bytes, cur) != (ssize_t)spans[s].bytes) {
+                    l3_zero_mut_spans(spans, n_spans);
+                    close(fd);
+                    return -1;
+                }
+                cur += (off_t)spans[s].bytes;
             }
-            cur += (off_t)spans[s].bytes;
+            if (io_fence && (int)s < fence_nl) {
+                if (psionic_layer_done_complete_block(io_fence, (int)s, block_idx) != 0) {
+                    l3_zero_mut_spans(spans, n_spans);
+                    close(fd);
+                    return -1;
+                }
+            }
+        }
+        if (io_fence) {
+            for (int rem_l = (int)n_spans; rem_l < fence_nl; rem_l++) {
+                if (psionic_layer_done_complete_block(io_fence, rem_l, block_idx) != 0) {
+                    l3_zero_mut_spans(spans, n_spans);
+                    close(fd);
+                    return -1;
+                }
+            }
         }
         close(fd);
         if (out_bytes_read) *out_bytes_read = (uint64_t)st.st_size;
@@ -1007,9 +1260,16 @@ static int l3_read_block_into_spans(const char *path,
         }
         while (coff < clen) {
             while (span_idx < n_spans && span_off == spans[span_idx].bytes) {
+                if (io_fence && (int)span_idx < fence_nl) {
+                    if (psionic_layer_done_complete_block(io_fence, (int)span_idx, block_idx) != 0) {
+                        ok = 0;
+                        break;
+                    }
+                }
                 span_idx++;
                 span_off = 0;
             }
+            if (!ok) break;
             if (span_idx >= n_spans) { ok = 0; break; }
             size_t rem_span = spans[span_idx].bytes - span_off;
             size_t rem_chk  = clen - coff;
@@ -1017,8 +1277,38 @@ static int l3_read_block_into_spans(const char *path,
             memcpy((uint8_t *)spans[span_idx].ptr + span_off, pchunk + coff, take);
             span_off += take;
             coff     += take;
+            if (span_off == spans[span_idx].bytes) {
+                if (io_fence && (int)span_idx < fence_nl) {
+                    if (psionic_layer_done_complete_block(io_fence, (int)span_idx, block_idx) != 0) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                span_idx++;
+                span_off = 0;
+            }
         }
         if (!ok) break;
+    }
+
+    if (ok) {
+        while (span_idx < n_spans && spans[span_idx].bytes == 0) {
+            if (io_fence && (int)span_idx < fence_nl) {
+                if (psionic_layer_done_complete_block(io_fence, (int)span_idx, block_idx) != 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+            span_idx++;
+        }
+        if (ok && io_fence) {
+            for (int rem_l = (int)n_spans; rem_l < fence_nl; rem_l++) {
+                if (psionic_layer_done_complete_block(io_fence, rem_l, block_idx) != 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
     }
 
     psionic_secure_zero(bchunk, sizeof(bchunk));
@@ -1752,22 +2042,24 @@ int psionic_l3_commit(PsionicL3Store *store,
     return PSIONIC_L3_OK;
 }
 
-int psionic_l3_restore(PsionicL3Store *store,
-                       const uint8_t model_sha32[32],
-                       uint64_t quant_profile,
-                       uint64_t tenant_salt_id,
-                       const uint8_t tenant_enc_key32[32],
-                       int cache_prompt,
-                       const int32_t *req_tokens,
-                       int req_n_tokens,
-                       int64_t io_now_epoch_sec,
-                       PsionicL3PrepareBlockLoadFn prepare_block_fn,
-                       PsionicL3FinishBlockLoadFn finish_block_fn,
-                       PsionicL3ApplySidecarFn apply_sidecar_fn,
-                       void *engine_ctx,
-                       int *out_restored_tokens) {
+int psionic_l3_restore_fenced(PsionicL3Store *store,
+                              const uint8_t model_sha32[32],
+                              uint64_t quant_profile,
+                              uint64_t tenant_salt_id,
+                              const uint8_t tenant_enc_key32[32],
+                              int cache_prompt,
+                              const int32_t *req_tokens,
+                              int req_n_tokens,
+                              int64_t io_now_epoch_sec,
+                              PsionicL3PrepareBlockLoadFn prepare_block_fn,
+                              PsionicL3FinishBlockLoadFn finish_block_fn,
+                              PsionicL3ApplySidecarFn apply_sidecar_fn,
+                              void *engine_ctx,
+                              PsionicLayerDoneCounter *io_fence,
+                              int *out_restored_tokens) {
     if (out_restored_tokens) *out_restored_tokens = 0;
     if (!store || !model_sha32 || !req_tokens || !apply_sidecar_fn || !out_restored_tokens) {
+        if (io_fence) psionic_layer_done_abort(io_fence);
         return PSIONIC_L3_REFUSE_SHAPE;
     }
 
@@ -1776,6 +2068,7 @@ int psionic_l3_restore(PsionicL3Store *store,
     if (adm != PSIONIC_L3_OK) {
         if (adm == PSIONIC_L3_REFUSE_ZDR)      store->stats.refused_zdr++;
         if (adm == PSIONIC_L3_REFUSE_NO_CACHE) store->stats.refused_no_cache++;
+        if (io_fence) psionic_layer_done_abort(io_fence);
         l3_mutex_unlock(&store->mu);
         return (int)adm;
     }
@@ -1831,11 +2124,23 @@ int psionic_l3_restore(PsionicL3Store *store,
     coax_rv_s64  c_sq = { sq_arr,  L3_MAX_SIDECARS_IDX };
     int64_t pick = l3_plan_restore(c_v, c_bp, c_hl, c_ps, c_cp, c_sq, (int64_t)req_n_tokens);
     if (pick < 0 || pick >= L3_MAX_SIDECARS_IDX) {
+        if (io_fence) {
+            int nl = psionic_layer_done_n_layers(io_fence);
+            if (nl > 0) (void)psionic_layer_done_reset(io_fence, nl, 0);
+        }
         l3_mutex_unlock(&store->mu);
         return PSIONIC_L3_OK; /* clean cache miss: *out_restored_tokens == 0 */
     }
 
     L3SidecarEntry *se = &store->sidecars[pick];
+    if (io_fence) {
+        int nl = psionic_layer_done_n_layers(io_fence);
+        if (nl <= 0 || psionic_layer_done_reset(io_fence, nl, se->n_blocks) != 0) {
+            psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_REFUSE_SHAPE;
+        }
+    }
     char spath[1400];
     snprintf(spath, sizeof(spath), "%s/%s", store->sidecars_dir, se->filename);
 
@@ -1846,6 +2151,7 @@ int psionic_l3_restore(PsionicL3Store *store,
 
     if (store->encrypt_disk_cache) {
         if (!tenant_enc_key32) {
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1854,6 +2160,7 @@ int psionic_l3_restore(PsionicL3Store *store,
         if (psionic_open_file_v2_to_buf(spath, tenant_enc_key32, tenant_salt_id, &plain, &plain_len) != 0 ||
             !plain || plain_len != se->payload_offset + se->payload_bytes) {
             if (plain) { psionic_secure_zero(plain, plain_len); free(plain); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1862,6 +2169,7 @@ int psionic_l3_restore(PsionicL3Store *store,
             if (!sid_payload) {
                 psionic_secure_zero(plain, plain_len);
                 free(plain);
+                if (io_fence) psionic_layer_done_abort(io_fence);
                 l3_mutex_unlock(&store->mu);
                 return PSIONIC_L3_ERR_IO;
             }
@@ -1877,6 +2185,7 @@ int psionic_l3_restore(PsionicL3Store *store,
 #endif
         );
         if (sfd < 0) {
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1886,6 +2195,7 @@ int psionic_l3_restore(PsionicL3Store *store,
                 l3_pread_full(sfd, sid_payload, sid_payload_len, (off_t)se->payload_offset) != (ssize_t)sid_payload_len) {
                 free(sid_payload);
                 close(sfd);
+                if (io_fence) psionic_layer_done_abort(io_fence);
                 l3_mutex_unlock(&store->mu);
                 return PSIONIC_L3_ERR_IO;
             }
@@ -1898,6 +2208,7 @@ int psionic_l3_restore(PsionicL3Store *store,
     for (int k = 0; k < se->n_blocks; k++) {
         if (!prepare_block_fn) {
             if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_REFUSE_SHAPE;
         }
@@ -1905,6 +2216,7 @@ int psionic_l3_restore(PsionicL3Store *store,
         size_t n_msp = 0;
         if (prepare_block_fn(engine_ctx, k, se->n_tokens, msp, 128, &n_msp) != 0) {
             if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1912,6 +2224,7 @@ int psionic_l3_restore(PsionicL3Store *store,
         int bslot = l3_find_block_slot(store, bid);
         if (bslot < 0) {
             if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1919,8 +2232,9 @@ int psionic_l3_restore(PsionicL3Store *store,
         snprintf(bpath, sizeof(bpath), "%s/%s.l3b", store->blocks_dir, store->blocks[bslot].hex);
         uint64_t bread = 0;
         if (l3_read_block_into_spans(bpath, bid, quant_profile, store->encrypt_disk_cache,
-                                     tenant_enc_key32, tenant_salt_id, msp, n_msp, &bread) != 0) {
+                                     tenant_enc_key32, tenant_salt_id, msp, n_msp, k, io_fence, &bread) != 0) {
             if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1928,6 +2242,7 @@ int psionic_l3_restore(PsionicL3Store *store,
         bytes_read += bread;
         if (finish_block_fn && finish_block_fn(engine_ctx, k, se->n_tokens) != 0) {
             if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
             l3_mutex_unlock(&store->mu);
             return PSIONIC_L3_ERR_IO;
         }
@@ -1940,6 +2255,7 @@ int psionic_l3_restore(PsionicL3Store *store,
         free(sid_payload);
     }
     if (app_rc != 0) {
+        if (io_fence) psionic_layer_done_abort(io_fence);
         l3_mutex_unlock(&store->mu);
         return PSIONIC_L3_ERR_IO;
     }
@@ -1956,6 +2272,26 @@ int psionic_l3_restore(PsionicL3Store *store,
     store->stats.last_restored_tokens = se->n_tokens;
     l3_mutex_unlock(&store->mu);
     return PSIONIC_L3_OK;
+}
+
+int psionic_l3_restore(PsionicL3Store *store,
+                       const uint8_t model_sha32[32],
+                       uint64_t quant_profile,
+                       uint64_t tenant_salt_id,
+                       const uint8_t tenant_enc_key32[32],
+                       int cache_prompt,
+                       const int32_t *req_tokens,
+                       int req_n_tokens,
+                       int64_t io_now_epoch_sec,
+                       PsionicL3PrepareBlockLoadFn prepare_block_fn,
+                       PsionicL3FinishBlockLoadFn finish_block_fn,
+                       PsionicL3ApplySidecarFn apply_sidecar_fn,
+                       void *engine_ctx,
+                       int *out_restored_tokens) {
+    return psionic_l3_restore_fenced(store, model_sha32, quant_profile, tenant_salt_id,
+                                     tenant_enc_key32, cache_prompt, req_tokens, req_n_tokens,
+                                     io_now_epoch_sec, prepare_block_fn, finish_block_fn,
+                                     apply_sidecar_fn, engine_ctx, NULL, out_restored_tokens);
 }
 
 int psionic_l3_sync_default_salt_key(PsionicL3Store *store, uint8_t io_master_key32[32]) {

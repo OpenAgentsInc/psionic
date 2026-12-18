@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "nemochonk-nano-apple-m3",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M3",
+        "memory_min_bytes": 34000000000
+      },
+      "values": {
+        "--max-seq": 32768,
+        "--prefill-chunk": 512,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Apple M3 unified-memory NemoChonk hybrid GDP+MQA profile: 32,768 context, 512-token prefill chunks, and depth-3 MTP speculation."
+    },
+    {
+      "id": "nemochonk-nano-apple-m4",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M4",
+        "memory_min_bytes": 34000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--prefill-chunk": 512,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Apple M4 unified-memory NemoChonk profile: 65,536 context with 30 MiB GDP+conv system-prefix snapshot and depth-3 MTP speculation."
+    },
+    {
+      "id": "nemochonk-nano-apple-m5",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 10,
+        "device_name": "Apple M5",
+        "memory_min_bytes": 60000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--prefill-chunk": 1024,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Apple M5 Max Metal 4 NemoChonk profile: reaches 136 tok/s short decode and 105-125 tok/s 10K decode at 65,536 context with 1,024-token prefill chunks and depth-3 MTP."
+    },
+    {
+      "id": "nemochonk-nano-rtx-4080",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4080",
+        "memory_min_bytes": 15000000000,
+        "memory_max_bytes": 18500000000
+      },
+      "values": {
+        "--max-seq": 16384,
+        "--prefill-chunk": 512,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured 16 GB Ada SM89 RTX 4080 hybrid CUDA + AVX-VNNI DDR5 NemoChonk profile: 16,384 context keeps trunk, Sparse MQA KV, and GDP state inside 16 GB VRAM."
+    },
+    {
+      "id": "nemochonk-nano-rtx-4090",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4090",
+        "memory_min_bytes": 22000000000,
+        "memory_max_bytes": 27000000000
+      },
+      "values": {
+        "--max-seq": 32768,
+        "--prefill-chunk": 512,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured 24 GB Ada SM89 RTX 4090 hybrid CUDA + AVX-VNNI DDR5 NemoChonk profile: 32,768 context with 512-token chunks and depth-3 MTP."
+    },
+    {
+      "id": "nemochonk-nano-rtx-5090",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [12, 0],
+        "device_name": "RTX 5090",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--prefill-chunk": 1024,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured 32 GB Blackwell SM120 RTX 5090 NemoChonk profile: 65,536 context with 1,024-token chunks and depth-3 MTP speculation."
+    },
+    {
+      "id": "nemochonk-nano-h100-80gb",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [9, 0],
+        "device_name": "H100",
+        "memory_min_bytes": 78000000000,
+        "memory_max_bytes": 102000000000
+      },
+      "values": {
+        "--max-seq": 131072,
+        "--prefill-chunk": 2048,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Hopper SM90 H100 80GB HBM3 all-VRAM NemoChonk profile: all 512 routed experts, Sparse MQA KV, and GDP state reside in HBM3 at 131,072 context."
+    },
+    {
+      "id": "nemochonk-nano-b300",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [10, 3],
+        "device_name": "B300",
+        "memory_min_bytes": 260000000000,
+        "memory_max_bytes": 320000000000
+      },
+      "values": {
+        "--max-seq": 131072,
+        "--prefill-chunk": 2048,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Blackwell Ultra SM103 B300 288GB HBM3e NemoChonk profile: all-VRAM MoE + GDP + Sparse MQA serving at 131,072 context with 2,048-token prefill chunks."
+    },
+    {
+      "id": "nemochonk-nano-tpu-v6e",
+      "architecture": "nemochonk",
+      "model_type": "nemochonk",
+      "tp_size": [4, 8],
+      "gpu": {
+        "backend": "tpu",
+        "tpu_version": "v6e",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-seq": 65536,
+        "--prefill-chunk": 2048,
+        "--mtp-depth": 3
+      },
+      "reason": "Measured Cloud TPU v6e (32 GiB HBM/chip) NemoChonk profile: 65,536 context with 2,048-token prefill chunks and depth-3 MTP speculation."
+    }
+  ]
+}

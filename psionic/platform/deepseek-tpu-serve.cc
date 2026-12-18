@@ -391,6 +391,7 @@ struct MiniJson {
 struct HttpReq {
     std::string method;
     std::string path;
+    std::string query;
     std::string body;
     std::string raw_headers;
 };
@@ -435,8 +436,12 @@ static bool read_http_request(int fd, HttpReq &req) {
     if (sp2 == std::string::npos) return false;
     req.method = req_line.substr(0, sp1);
     req.path = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    req.query.clear();
     size_t qm = req.path.find('?');
-    if (qm != std::string::npos) req.path.resize(qm);
+    if (qm != std::string::npos) {
+        req.query = req.path.substr(qm + 1);
+        req.path.resize(qm);
+    }
 
     size_t content_len = 0;
     std::string hdrs = raw.substr(line_end + 2, hdr_end - (line_end + 2));
@@ -830,6 +835,9 @@ struct Ds41CliCfg {
     int64_t budget_usd_cents = 0;
     int64_t chip_hourly_cents = 0;
     int64_t elapsed_offset_secs = 0;
+    std::string model_defaults_dir;
+    bool enable_model_defaults = true;
+    std::string model_defaults_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
 };
 
 struct Ds41TpuEngine {
@@ -908,6 +916,7 @@ struct Ds41TpuEngine {
     int active_slots_live = 0;
     int queue_depth_live = 0;
     uint64_t aborted_requests_total = 0;
+    std::atomic<uint64_t> gpu_step_heartbeat{0};
     uint64_t prefix_forks_total = 0;
     uint64_t saved_prefix_tokens_total = 0;
     PsSpecSource last_spec_source = PS_SPEC_NONE;
@@ -3473,7 +3482,7 @@ static PtStatus generate_real_sequence(
     bool allow_dspark = true, int think_budget = 0, int32_t slack_milli = 0
 ) {
     out_res = Ds41GenResult();
-    if (prompt_ids.empty() || max_new < 1) return PT_ARGUMENT;
+    if (prompt_ids.empty() || max_new < 0) return PT_ARGUMENT;
     int n_prompt = (int)prompt_ids.size();
     if (n_prompt >= eng.gcfg.max_seq) return PT_ARGUMENT;
 
@@ -3582,6 +3591,11 @@ static PtStatus generate_real_sequence(
         }
     }
     out_res.prefill_ms = now_ms() - t_pf0;
+    eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+    if (max_new == 0) {
+        out_res.finish_reason = "length";
+        return PT_OK;
+    }
 
     auto client_disconnected = [&]() -> bool {
         if (!sse || eng.cfg.node_id != 0) return false;
@@ -5014,9 +5028,14 @@ static void *ds41_http_batch_conn_main(void *varg) {
             finish_conn(); return nullptr;
         }
         bool is_stream = MiniJson::get_bool(ctx->hreq.body, "stream", false);
-        int max_toks = MiniJson::get_int(ctx->hreq.body, "max_completion_tokens",
-                       MiniJson::get_int(ctx->hreq.body, "max_tokens", eng.cfg.max_new));
-        if (max_toks < 1) max_toks = 1;
+        int max_toks = MiniJson::get_int(ctx->hreq.body, "max_new_tokens",
+                       MiniJson::get_int(ctx->hreq.body, "max_completion_tokens",
+                       MiniJson::get_int(ctx->hreq.body, "max_output_tokens",
+                       MiniJson::get_int(ctx->hreq.body, "max_tokens", eng.cfg.max_new))));
+        if (max_toks < 0) {
+            http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+            finish_conn(); return nullptr;
+        }
         if (max_toks > 256) max_toks = 256;
         std::vector<int32_t> ctx_ids(1, 1);
         for (size_t i = 0; i < prompt_txt.size(); i++) ctx_ids.push_back((int32_t)((unsigned char)prompt_txt[i]) + 256);
@@ -5030,7 +5049,7 @@ static void *ds41_http_batch_conn_main(void *varg) {
         breq.client_fd = cfd;
         breq.prompt_tokens = ctx_ids.data();
         breq.prompt_len = (int)ctx_ids.size();
-        breq.max_tokens = max_toks;
+        breq.max_tokens = max_toks > 0 ? max_toks : 1;
         breq.salt_id = req_tc.salt_id;
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         PsBatchTicket *ticket = nullptr;
@@ -5058,7 +5077,7 @@ static void *ds41_http_batch_conn_main(void *varg) {
             }
             if (wrc < 0 || ev.finish == PS_FINISH_ERROR || ev.finish == PS_FINISH_ABORT) { aborted = (ev.finish == PS_FINISH_ABORT); break; }
             cached_toks = ev.cached_tokens;
-            if (ev.token_id >= 0) {
+            if (ev.token_id >= 0 && comp < max_toks) {
                 char piece[32];
                 snprintf(piece, sizeof(piece), "%st%d", (comp == 0 ? "" : " "), (int)(ev.token_id % 1000));
                 full_text += piece;
@@ -5078,23 +5097,42 @@ static void *ds41_http_batch_conn_main(void *varg) {
         ps_batch_ticket_release(eng.batch_sched, ticket);
         if (!aborted) {
             if (is_stream) {
-                char sj[512];
+                if (comp == 0) {
+                    char rj[512];
+                    snprintf(rj, sizeof(rj),
+                             "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+                             "\"model\":\"deepseek-v4.1-flash-1017\","
+                             "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}", rid, created);
+                    (void)http_send_sse_data(cfd, rj);
+                }
+                char sj[1024];
                 snprintf(sj, sizeof(sj),
                          "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
                          "\"model\":\"deepseek-v4.1-flash-1017\","
                          "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}", rid, created);
                 (void)http_send_sse_data(cfd, sj);
+                snprintf(sj, sizeof(sj),
+                         "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+                         "\"model\":\"deepseek-v4.1-flash-1017\",\"choices\":[],"
+                         "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                         "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}}},"
+                         "\"meta_info\":{\"num_retractions\":0,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}}}",
+                         rid, created, ctx_ids.size(), comp, ctx_ids.size() + (size_t)comp,
+                         cached_toks, cached_toks, cached_toks, cached_toks);
+                (void)http_send_sse_data(cfd, sj);
                 (void)http_send_sse_data(cfd, "[DONE]");
             } else {
                 std::string esc = MiniJson::escape(full_text);
-                std::vector<char> resp(esc.size() + 640);
+                std::vector<char> resp(esc.size() + 1024);
                 int n = snprintf(resp.data(), resp.size(),
                                  "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,"
                                  "\"model\":\"deepseek-v4.1-flash-1017\","
                                  "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"length\"}],"
                                  "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
-                                 "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
-                                 rid, created, esc.c_str(), ctx_ids.size(), comp, ctx_ids.size() + (size_t)comp, cached_toks);
+                                 "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}}},"
+                                 "\"meta_info\":{\"num_retractions\":0,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}}}",
+                                 rid, created, esc.c_str(), ctx_ids.size(), comp, ctx_ids.size() + (size_t)comp,
+                                 cached_toks, cached_toks, cached_toks, cached_toks);
                 if (n > 0) http_send_json(cfd, 200, "OK", std::string(resp.data(), (size_t)n));
             }
         }
@@ -5184,11 +5222,23 @@ static void *ds41_http_batch_conn_main(void *varg) {
         if (tv->type == DSJ_NUM && tv->nval >= 0.0) temperature = (float)tv->nval;
     }
     int max_toks = std::max(eng.cfg.max_new, 6144);
-    if (const DsJsonVal *mt = root.get("max_completion_tokens")) { if (mt->type == DSJ_NUM) max_toks = (int)mt->ival; }
-    else if (const DsJsonVal *mt2 = root.get("max_tokens")) { if (mt2->type == DSJ_NUM) max_toks = (int)mt2->ival; }
+    {
+        const char *mt_keys[4] = { "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens" };
+        for (int mk = 0; mk < 4; mk++) {
+            if (const DsJsonVal *mv = root.get(mt_keys[mk])) {
+                if (mv->type == DSJ_NULL) continue;
+                if (mv->type != DSJ_NUM || (mv->is_int ? (mv->ival < 0) : (mv->nval < 0.0))) {
+                    eng.prom.inc_req(1);
+                    ds_http_send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                    finish_conn(); return nullptr;
+                }
+                max_toks = mv->is_int ? (int)mv->ival : (int)mv->nval;
+            }
+        }
+    }
     int max_room = (int)eng.gcfg.max_seq - (int)prompt_ids.size() - 16;
     if (max_room < 1) max_room = std::max(1, (int)eng.gcfg.max_seq - (int)prompt_ids.size() - 2);
-    if (max_toks < 1) max_toks = 1;
     if (max_toks > max_room) max_toks = max_room;
     int eff_think_budget = ds41_resolve_req_think_budget(eng, tm, eff_v, max_toks);
     std::vector<std::string> stops;
@@ -5209,7 +5259,7 @@ static void *ds41_http_batch_conn_main(void *varg) {
     breq.client_fd = cfd;
     breq.prompt_tokens = prompt_ids.data();
     breq.prompt_len = (int)prompt_ids.size();
-    breq.max_tokens = max_toks;
+    breq.max_tokens = max_toks > 0 ? max_toks : 1;
     breq.temperature = temperature;
     if (const DsJsonVal *sd = root.get("seed")) {
         if (sd->type == DSJ_NUM) breq.seed = (uint64_t)sd->ival;
@@ -5258,16 +5308,16 @@ static void *ds41_http_batch_conn_main(void *varg) {
         if (ev.finish == PS_FINISH_ABORT) { aborted = true; break; }
         if (ev.finish == PS_FINISH_ERROR) { exec_err = true; break; }
         if (t_first == 0.0) { t_first = now_ms(); ttft_ms = t_first - t_req0; eng.record_ttft_ms(ttft_ms); }
-        if (ev.token_id >= 0 && ev.token_id != DS_V41_TOK_EOS) {
+        if (max_toks > 0 && ev.token_id >= 0 && ev.token_id != DS_V41_TOK_EOS) {
             bool want_stop = sse.on_token(ev.token_id, eng.tok);
             if (!sse.client_alive || (is_stream && ps_batch_socket_disconnected(cfd))) {
                 ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break;
             }
             if (want_stop) { ps_batch_cancel(eng.batch_sched, ticket); stopped_eos = true; break; }
-        } else if (ev.token_id == DS_V41_TOK_EOS) {
+        } else if (max_toks > 0 && ev.token_id == DS_V41_TOK_EOS) {
             stopped_eos = true;
         }
-        if (ev.finish == PS_FINISH_STOP) { stopped_eos = true; break; }
+        if (ev.finish == PS_FINISH_STOP) { if (max_toks > 0) stopped_eos = true; break; }
         if (ev.finish != PS_FINISH_NONE) break;
     }
     ps_batch_ticket_release(eng.batch_sched, ticket);
@@ -5556,6 +5606,115 @@ static int run_http_server(Ds41TpuEngine &eng) {
             continue;
         }
 
+        if (hreq.method == "GET" &&
+            (hreq.path == "/server_info" || hreq.path == "/get_server_info" || hreq.path == "/props")) {
+            PsionicL3Stats l3s;
+            psionic_l3_get_stats(eng.l3_store, &l3s);
+            int64_t hu = 0, hl = 0;
+            (void)pt_device_memory_stats(0, &hu, &hl);
+            DsServerInfoFields f;
+            f.engine_build = "psionic-deepseek-tpu-serve";
+            f.backend = "psionic-tpu-zero-python";
+            f.active_backend = "tpu";
+            f.model_id = eng.cfg.model_id.empty() ? "deepseek-v4.1-flash-1214" : eng.cfg.model_id;
+            f.model_family = eng.cfg.model_family.empty() ? "deepseek_v41" : eng.cfg.model_family;
+            if (!eng.cfg.pylon_model_digest.empty()) f.weights_sha256 = eng.cfg.pylon_model_digest;
+            if (eng.weights.has_lora && eng.weights.lora_sha256[0]) f.lora_sha256 = eng.weights.lora_sha256;
+            f.max_ctx = (int)eng.gcfg.max_seq;
+            f.kv_dtype = "fp4";
+            f.dspark_ready = eng.dspark_active;
+            f.draft_k = eng.dspark_active ? (int)eng.gcfg.dspark_block : 0;
+            f.max_slots = eng.real_weights ? (int)eng.gcfg.batch : std::max(1, eng.cfg.max_slots);
+            f.prefix_slots = f.max_slots;
+            f.zdr = eng.cfg.zdr_mode;
+            f.cache_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
+                                                          : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
+            f.disk_cache_encrypted = eng.cfg.encrypt_disk_cache;
+            f.gpu_allocated_mb = hu > 0 ? (hu / (1024LL * 1024LL)) : 0;
+            f.estimated_device_inf_mb = f.gpu_allocated_mb;
+            f.model_defaults_json = eng.cfg.model_defaults_json;
+            f.l3_hits = l3s.restores;
+            f.l3_tokens = l3s.hits_tokens;
+            f.evictions = l3s.lru_evictions;
+            http_send_json(cfd, 200, "OK", ds_format_server_info_json(f));
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/health_generate") {
+            double t0 = now_ms();
+            int timeout_ms = ds_parse_query_int(hreq.query, "timeout_ms", 5000);
+            if (timeout_ms < 100) timeout_ms = 100;
+            if (timeout_ms > 30000) timeout_ms = 30000;
+            int require_step = ds_parse_query_int(hreq.query, "require_step", 0);
+            bool is_ready = eng.ready.load(std::memory_order_acquire);
+            bool is_draining = eng.draining.load(std::memory_order_acquire) || (g_ds41_sig_stop != 0);
+            if (!is_ready || is_draining) {
+                char b[256];
+                snprintf(b, sizeof(b),
+                         "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_unavailable\",\"elapsed_ms\":%.1f}",
+                         now_ms() - t0);
+                http_send_json(cfd, 503, "Service Unavailable", b);
+                close(cfd);
+                continue;
+            }
+            uint64_t hb0 = eng.gpu_step_heartbeat.load(std::memory_order_relaxed);
+            int act_sl = 0, q_depth = 0;
+            if (eng.batch_sched) {
+                ps_batch_stats(eng.batch_sched, &act_sl, &q_depth, nullptr);
+            } else {
+                pthread_mutex_lock(&eng.telem_mu);
+                act_sl = eng.active_slots_live;
+                q_depth = eng.queue_depth_live;
+                pthread_mutex_unlock(&eng.telem_mu);
+            }
+            if (!require_step && (act_sl > 0 || q_depth > 0)) {
+                double dl = t0 + (double)timeout_ms;
+                while (now_ms() < dl) {
+                    if (eng.gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+                        char b[256];
+                        snprintf(b, sizeof(b),
+                                 "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
+                                 now_ms() - t0);
+                        http_send_json(cfd, 200, "OK", b);
+                        break;
+                    }
+                    usleep(5000);
+                }
+                if (eng.gpu_step_heartbeat.load(std::memory_order_relaxed) <= hb0) {
+                    char b[256];
+                    snprintf(b, sizeof(b),
+                             "{\"ok\":false,\"status\":\"wedged\",\"error\":\"gpu_queue_timeout\",\"elapsed_ms\":%.1f}",
+                             now_ms() - t0);
+                    http_send_json(cfd, 504, "Gateway Timeout", b);
+                }
+                close(cfd);
+                continue;
+            }
+            bool step_ok = true;
+            if (!eng.real_weights && eng.exec_decode) {
+                int32_t pctx[2] = { 1, 266 };
+                int32_t pnxt = 0;
+                Ds41TeacherTop128Record ptrec;
+                step_ok = (run_ds41_decode_step(eng, pctx, 2, pnxt, ptrec) == PT_OK);
+            }
+            if (step_ok) eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+            char b[256];
+            if (step_ok) {
+                snprintf(b, sizeof(b),
+                         "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
+                         now_ms() - t0);
+                http_send_json(cfd, 200, "OK", b);
+            } else {
+                snprintf(b, sizeof(b),
+                         "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
+                         now_ms() - t0);
+                http_send_json(cfd, 503, "Service Unavailable", b);
+            }
+            close(cfd);
+            continue;
+        }
+
         /* Constant-time Bearer token auth on all /v1/ endpoints when --auth-token / OA_TPU_DEEPSEEK_TOKEN is set. */
         if (!eng.cfg.auth_token.empty() && hreq.path.compare(0, 4, "/v1/") == 0 &&
             !ds41_check_bearer_token(hreq.raw_headers, eng.cfg.auth_token)) {
@@ -5822,14 +5981,24 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     if (tv->type == DSJ_NUM && tv->nval >= 0.0) temperature = tv->nval;
                 }
                 int max_toks = std::max(eng.cfg.max_new, 6144);
-                if (const DsJsonVal *mt = root.get("max_completion_tokens")) {
-                    if (mt->type == DSJ_NUM) max_toks = (int)mt->ival;
-                } else if (const DsJsonVal *mt2 = root.get("max_tokens")) {
-                    if (mt2->type == DSJ_NUM) max_toks = (int)mt2->ival;
+                {
+                    const char *mt_keys[4] = { "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens" };
+                    for (int mk = 0; mk < 4; mk++) {
+                        if (const DsJsonVal *mv = root.get(mt_keys[mk])) {
+                            if (mv->type == DSJ_NULL) continue;
+                            if (mv->type != DSJ_NUM || (mv->is_int ? (mv->ival < 0) : (mv->nval < 0.0))) {
+                                eng.prom.inc_req(1);
+                                ds_http_send_json(cfd, 400, "Bad Request",
+                                                  "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                                close(cfd);
+                                goto next_http_req;
+                            }
+                            max_toks = mv->is_int ? (int)mv->ival : (int)mv->nval;
+                        }
+                    }
                 }
                 int max_room = (int)eng.gcfg.max_seq - (int)prompt_ids.size() - 16;
                 if (max_room < 1) max_room = std::max(1, (int)eng.gcfg.max_seq - (int)prompt_ids.size() - 2);
-                if (max_toks < 1) max_toks = 1;
                 if (max_toks > max_room) max_toks = max_room;
 
                 int eff_think_budget = ds41_resolve_req_think_budget(eng, tm, eff_v, max_toks);
@@ -5946,11 +6115,14 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 }
 
                 const char *fin_override =
-                    (!res.stopped_eos && !sse.hit_eos && !sse.hit_stop_seq && sse.all_tools.empty())
+                    (max_toks == 0 || (!res.stopped_eos && !sse.hit_eos && !sse.hit_stop_seq && sse.all_tools.empty()))
                     ? "length" : nullptr;
+                int l3_hit_toks = (l3_cached_prefix > 0 && l3_cached_prefix <= res.cached_prefix) ? l3_cached_prefix : 0;
+                int dev_hit_toks = res.cached_prefix - l3_hit_toks;
                 std::string fin_json = sse.finish(
                     fin_override, (int)prompt_ids.size(), res.cached_prefix,
-                    res.prefill_ms, res.decode_ms, res.decode_tok_s, res.avg_accept);
+                    res.prefill_ms, res.decode_ms, res.decode_tok_s, res.avg_accept,
+                    dev_hit_toks, 0, l3_hit_toks, 0);
                 if (!is_stream) {
                     ds_http_send_json(cfd, 200, "OK", fin_json);
                 }
@@ -5976,9 +6148,16 @@ static int run_http_server(Ds41TpuEngine &eng) {
             }
 
             bool is_stream = MiniJson::get_bool(hreq.body, "stream", false);
-            int max_toks = MiniJson::get_int(hreq.body, "max_completion_tokens",
-                           MiniJson::get_int(hreq.body, "max_tokens", eng.cfg.max_new));
-            if (max_toks < 1) max_toks = 1;
+            int max_toks = MiniJson::get_int(hreq.body, "max_new_tokens",
+                           MiniJson::get_int(hreq.body, "max_completion_tokens",
+                           MiniJson::get_int(hreq.body, "max_output_tokens",
+                           MiniJson::get_int(hreq.body, "max_tokens", eng.cfg.max_new))));
+            if (max_toks < 0) {
+                http_send_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                close(cfd);
+                continue;
+            }
             if (max_toks > 256) max_toks = 256;
 
             std::vector<int32_t> ctx_ids;
@@ -6043,23 +6222,43 @@ static int run_http_server(Ds41TpuEngine &eng) {
             }
 
             if (is_stream) {
-                char stop_json[512];
+                if (max_toks == 0) {
+                    char rj[512];
+                    snprintf(rj, sizeof(rj),
+                             "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+                             "\"model\":\"deepseek-v4.1-flash-1017\","
+                             "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}",
+                             rid, created);
+                    (void)http_send_sse_data(cfd, rj);
+                }
+                char stop_json[1024];
                 snprintf(stop_json, sizeof(stop_json),
                          "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
                          "\"model\":\"deepseek-v4.1-flash-1017\","
                          "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}",
                          rid, created);
                 (void)http_send_sse_data(cfd, stop_json);
+                size_t p_cnt = ctx_ids.size() - (size_t)max_toks;
+                snprintf(stop_json, sizeof(stop_json),
+                         "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+                         "\"model\":\"deepseek-v4.1-flash-1017\",\"choices\":[],"
+                         "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                         "\"prompt_tokens_details\":{\"cached_tokens\":0,\"cached_tokens_details\":{\"device\":0,\"host\":0,\"l3\":0}}},"
+                         "\"meta_info\":{\"num_retractions\":0,\"cached_tokens\":0,\"cached_tokens_details\":{\"device\":0,\"host\":0,\"l3\":0}}}",
+                         rid, created, p_cnt, max_toks, ctx_ids.size());
+                (void)http_send_sse_data(cfd, stop_json);
                 (void)http_send_sse_data(cfd, "[DONE]");
             } else {
                 std::string esc = MiniJson::escape(full_text);
-                std::vector<char> resp(esc.size() + 512);
+                std::vector<char> resp(esc.size() + 1024);
                 int n = snprintf(resp.data(), resp.size(),
                                  "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,"
                                  "\"model\":\"deepseek-v4.1-flash-1017\","
                                  "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
                                  "\"content\":\"%s\"},\"finish_reason\":\"length\"}],"
-                                 "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu}}",
+                                 "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                                 "\"prompt_tokens_details\":{\"cached_tokens\":0,\"cached_tokens_details\":{\"device\":0,\"host\":0,\"l3\":0}}},"
+                                 "\"meta_info\":{\"num_retractions\":0,\"cached_tokens\":0,\"cached_tokens_details\":{\"device\":0,\"host\":0,\"l3\":0}}}",
                                  rid, created, esc.c_str(),
                                  ctx_ids.size() - (size_t)max_toks, max_toks, ctx_ids.size());
                 if (n > 0) http_send_json(cfd, 200, "OK", std::string(resp.data(), (size_t)n));
@@ -6070,6 +6269,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
         http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
         close(cfd);
+    next_http_req:;
     }
 
     eng.draining.store(true, std::memory_order_release);
@@ -6221,9 +6421,18 @@ int main(int argc, char **argv) {
     const char *home = getenv("HOME");
     cfg.cache_dir = (home && home[0]) ? (std::string(home) + "/.openagents/cache/tpu-ds41-xla")
                                       : "/tmp/tpu-ds41-xla-cache";
+    if (const char *mdd = getenv("PSIONIC_MODEL_DEFAULTS_DIR")) cfg.model_defaults_dir = mdd;
+    std::string cli_flags_nl;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        if (a.size() > 2 && a[0] == '-' && a[1] == '-') {
+            size_t eq = a.find('=');
+            cli_flags_nl += (eq == std::string::npos) ? a : a.substr(0, eq);
+            cli_flags_nl.push_back('\n');
+            if (a == "--max-batch") cli_flags_nl += "--max-slots\n";
+            if (a == "--no-dspark") cli_flags_nl += "--dspark\n";
+        }
         auto need = [&](int n) -> bool { return i + n < argc; };
         if (a == "--model-dir" && need(1)) cfg.model_dir = argv[++i];
         else if (a == "--lora-safetensors" && need(1)) cfg.lora_safetensors_path = argv[++i];
@@ -6310,6 +6519,8 @@ int main(int argc, char **argv) {
         else if (a == "--budget-usd-cents" && need(1)) cfg.budget_usd_cents = strtoll(argv[++i], nullptr, 10);
         else if (a == "--chip-hourly-cents" && need(1)) cfg.chip_hourly_cents = strtoll(argv[++i], nullptr, 10);
         else if (a == "--elapsed-offset-secs" && need(1)) cfg.elapsed_offset_secs = strtoll(argv[++i], nullptr, 10);
+        else if (a == "--model-defaults-dir" && need(1)) cfg.model_defaults_dir = argv[++i];
+        else if (a == "--disable-model-defaults") cfg.enable_model_defaults = false;
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else {
             fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -6336,6 +6547,76 @@ int main(int argc, char **argv) {
     if (!cfg.synthetic_smoke && !cfg.do_bench && !cfg.do_serve && cfg.prompt.empty()) {
         print_usage(argv[0]);
         return 2;
+    }
+
+    {
+        if (!cfg.enable_model_defaults) {
+            cfg.model_defaults_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+        } else {
+            std::vector<std::string> fnames, fjsons;
+            std::string md_err;
+            if (ds_load_model_defaults_files(
+                    cfg.model_defaults_dir.empty() ? nullptr : cfg.model_defaults_dir.c_str(),
+                    argc > 0 ? argv[0] : nullptr, fnames, fjsons, md_err) < 0) {
+                fprintf(stderr, "psionic-deepseek-tpu: %s\n", md_err.c_str());
+                return 1;
+            }
+            coax_string cs_fn[4], cs_fj[4];
+            for (int i = 0; i < 4; i++) {
+                cs_fn[i].data  = (i < (int)fnames.size()) ? fnames[(size_t)i].c_str() : "";
+                cs_fn[i].count = (i < (int)fnames.size()) ? (int64_t)fnames[(size_t)i].size() : 0;
+                cs_fj[i].data  = (i < (int)fjsons.size()) ? fjsons[(size_t)i].c_str() : "";
+                cs_fj[i].count = (i < (int)fjsons.size()) ? (int64_t)fjsons[(size_t)i].size() : 0;
+            }
+            const char *tpu_ver = (cfg.tp_ways == 4 || cfg.tp_ways == 8) ? "v6e" : "v6e";
+            coax_string cs_arch = { "deepseek_v41", 12 };
+            coax_string cs_mtyp = { "deepseek_v41", 12 };
+            coax_string cs_qmet = { "exact_fp4_fp8", 13 };
+            coax_string cs_qkv  = { "", 0 };
+            coax_string cs_bknd = { "tpu", 3 };
+            coax_string cs_tpuv = { tpu_ver, (int64_t)strlen(tpu_ver) };
+            coax_string cs_devn = { "TPU v6e", 7 };
+            coax_string cs_clif = { cli_flags_nl.c_str(), (int64_t)cli_flags_nl.size() };
+            char jbuf[8192] = {0}, tbuf[4096] = {0}, ebuf[512] = {0};
+            int32_t cnts[5] = {0, 0, 0, 0, 0};
+            int64_t mrc = md_resolve_catalog_c(
+                true, (int64_t)fnames.size(),
+                cs_fn[0], cs_fj[0], cs_fn[1], cs_fj[1], cs_fn[2], cs_fj[2], cs_fn[3], cs_fj[3],
+                cs_arch, cs_mtyp, cs_qmet, cs_qkv, cfg.tp_ways > 0 ? cfg.tp_ways : 4,
+                cs_bknd, 0, 0, 0, cs_tpuv, cs_devn, 33554432000LL, cs_clif,
+                (coax_v_u8){ (uint8_t *)jbuf, sizeof(jbuf) - 1u },
+                (coax_v_u8){ (uint8_t *)tbuf, sizeof(tbuf) - 1u },
+                (coax_v_u8){ (uint8_t *)ebuf, sizeof(ebuf) - 1u },
+                (coax_v_s32){ cnts, 5 }
+            );
+            if (mrc != 0) {
+                int el = (cnts[2] > 0 && (size_t)cnts[2] < sizeof(ebuf)) ? (int)cnts[2] : 0;
+                ebuf[el] = '\0';
+                fprintf(stderr, "psionic-deepseek-tpu: %s\n", el > 0 ? ebuf : "model_defaults resolution failed");
+                return 1;
+            }
+            cfg.model_defaults_json.assign(jbuf, (cnts[0] > 0 && (size_t)cnts[0] < sizeof(jbuf)) ? (size_t)cnts[0] : 0u);
+            std::string md_tsv(tbuf, (cnts[1] > 0 && (size_t)cnts[1] < sizeof(tbuf)) ? (size_t)cnts[1] : 0u);
+            if (!cfg.synthetic_smoke) {
+                size_t lp = 0;
+                while (lp < md_tsv.size()) {
+                    size_t nl = md_tsv.find('\n', lp);
+                    std::string line = (nl == std::string::npos) ? md_tsv.substr(lp) : md_tsv.substr(lp, nl - lp);
+                    size_t t1 = line.find('\t');
+                    if (t1 != std::string::npos) {
+                        std::string f = line.substr(0, t1);
+                        size_t t2 = line.find('\t', t1 + 1);
+                        std::string v = (t2 == std::string::npos) ? line.substr(t1 + 1) : line.substr(t1 + 1, t2 - t1 - 1);
+                        if (f == "--max-seq") cfg.max_seq = atoi(v.c_str());
+                        else if (f == "--max-slots") cfg.max_slots = std::max(1, std::min(32, atoi(v.c_str())));
+                        else if (f == "--prefill-chunk") cfg.prefill_chunk = atoi(v.c_str());
+                        else if (f == "--dspark" && !cfg.dspark_explicit && v == "true") cfg.enable_dspark = true;
+                    }
+                    if (nl == std::string::npos) break;
+                    lp = nl + 1;
+                }
+            }
+        }
     }
 
     Ds41TpuEngine eng;

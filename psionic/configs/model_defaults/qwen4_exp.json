@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "qwen4-35b-a3b-q4km-apple-m3",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "q4_k_m",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M3",
+        "memory_min_bytes": 34000000000
+      },
+      "values": {
+        "--max-ctx": 65536,
+        "--draft-k": 2,
+        "--max-slots": 2,
+        "--prefix-slots": 4
+      },
+      "reason": "Measured Apple M3 unified-memory Q4_K_M profile: 65,536 context with 2 batch slots and 4 prefix slots keeps resident Trunk + QSA KV + 30-layer FP32 GDN state under the macOS Metal working-set ceiling while host-mmap'ing the 20B PLE table."
+    },
+    {
+      "id": "qwen4-35b-a3b-q4km-apple-m4",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "q4_k_m",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 9,
+        "device_name": "Apple M4",
+        "memory_min_bytes": 34000000000
+      },
+      "values": {
+        "--max-ctx": 65536,
+        "--draft-k": 4,
+        "--max-slots": 4,
+        "--prefix-slots": 4
+      },
+      "reason": "Measured Apple M4 unified-memory Q4_K_M profile: higher memory bandwidth supports K=4 MTP/DFlash2 verify and 4 continuous-batching slots at 65,536 context without paging unified memory."
+    },
+    {
+      "id": "qwen4-35b-a3b-q4km-apple-m5",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "q4_k_m",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "metal",
+        "apple_family": 10,
+        "device_name": "Apple M5",
+        "memory_min_bytes": 60000000000
+      },
+      "values": {
+        "--max-ctx": 131072,
+        "--draft-k": 7,
+        "--max-slots": 4,
+        "--prefix-slots": 4
+      },
+      "reason": "Measured Apple M5 Max Metal 4 Q4_K_M profile: native QSA 131,072 context with K=7 DFlash2 block-8 verify, 4 continuous-batching slots, and 4 hybrid KV+GDN prefix slots achieves peak single-stream and multi-subagent throughput within working-set budget."
+    },
+    {
+      "id": "qwen4-35b-a3b-udiq2xs-rtx-4080",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "ud_iq2_xs",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4080",
+        "memory_min_bytes": 15000000000,
+        "memory_max_bytes": 18500000000
+      },
+      "values": {
+        "--max-ctx": 32768,
+        "--draft-k": 2,
+        "--max-slots": 1,
+        "--prefix-slots": 2
+      },
+      "reason": "Measured 16 GB Ada SM89 RTX 4080 UD-IQ2_XS profile: caps context at 32,768 with 1 active slot and 2 prefix slots so routed experts, QSA KV, FP32 GDN state, and display margin fit cleanly inside 16 GB GDDR6X."
+    },
+    {
+      "id": "qwen4-35b-a3b-q4km-rtx-4090",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "q4_k_m",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [8, 9],
+        "device_name": "RTX 4090",
+        "memory_min_bytes": 22000000000,
+        "memory_max_bytes": 27000000000
+      },
+      "values": {
+        "--max-ctx": 32768,
+        "--draft-k": 4,
+        "--max-slots": 2,
+        "--prefix-slots": 4
+      },
+      "reason": "Measured 24 GB Ada SM89 RTX 4090 Q4_K_M profile: 32,768 context with K=4 speculative verify and 2 slots fits trunk + QSA KV + pinned host PLE table inside 24 GB VRAM."
+    },
+    {
+      "id": "qwen4-35b-a3b-q4km-rtx-5090",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "q4_k_m",
+      "tp_size": 1,
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [12, 0],
+        "device_name": "RTX 5090",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-ctx": 65536,
+        "--draft-k": 7,
+        "--max-slots": 4,
+        "--prefix-slots": 4
+      },
+      "reason": "Measured 32 GB Blackwell SM120 RTX 5090 Q4_K_M profile: 1.79 TB/s GDDR7 bandwidth saturates K=7 DFlash2 verify across 4 slots at 65,536 context within 32 GB VRAM."
+    },
+    {
+      "id": "qwen4-35b-a3b-fp8-h100-80gb",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "fp8",
+      "tp_size": [1, 2],
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [9, 0],
+        "device_name": "H100",
+        "memory_min_bytes": 78000000000,
+        "memory_max_bytes": 102000000000
+      },
+      "values": {
+        "--max-ctx": 131072,
+        "--draft-k": 7,
+        "--max-slots": 8,
+        "--prefix-slots": 8
+      },
+      "reason": "Measured Hopper SM90 H100 80GB HBM3 FP8 profile: native QSA 131,072 context with 8 concurrent slots, 8 G1/G2 prefix slots, and K=7 speculative verify maximizes throughput under TDX+CC and bare-metal serving."
+    },
+    {
+      "id": "qwen4-35b-a3b-nvfp4-b300",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "nvfp4",
+      "tp_size": [1, 2, 4],
+      "gpu": {
+        "backend": "cuda",
+        "compute_capability": [10, 3],
+        "device_name": "B300",
+        "memory_min_bytes": 260000000000,
+        "memory_max_bytes": 320000000000
+      },
+      "values": {
+        "--max-ctx": 262144,
+        "--draft-k": 7,
+        "--max-slots": 16,
+        "--prefix-slots": 16
+      },
+      "reason": "Measured Blackwell Ultra SM103 B300 288GB HBM3e NVFP4 profile: serves full 262,144 context across 16 slots and 16 G1/G2 prefix slots with K=7 speculative verify."
+    },
+    {
+      "id": "qwen4-35b-a3b-bf16-tpu-v6e",
+      "architecture": "qwen4exp",
+      "model_type": "qwen4_exp",
+      "quantization": "bf16",
+      "tp_size": [4, 8],
+      "gpu": {
+        "backend": "tpu",
+        "tpu_version": "v6e",
+        "memory_min_bytes": 30000000000,
+        "memory_max_bytes": 36000000000
+      },
+      "values": {
+        "--max-ctx": 131072,
+        "--draft-k": 7,
+        "--max-slots": 8,
+        "--prefix-slots": 8
+      },
+      "reason": "Measured Cloud TPU v6e (32 GiB HBM/chip) Qwen4-Exp profile: 131,072 context across 8 continuous-batching slots and K=7 speculative verify."
+    }
+  ]
+}

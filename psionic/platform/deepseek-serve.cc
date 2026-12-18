@@ -4,6 +4,7 @@
 #include "deepseek-ds5-coax.h"
 #include "deepseek-serve-pp4-exec.h"
 
+#include <atomic>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
@@ -393,6 +394,7 @@ struct DsServerCtx {
     uint64_t lru_clock = 0;
     int step_hold_ms = 0;
     int max_chunk_cfg = 64;
+    int max_ctx_cfg = 8192;
     bool smoke_dsml = false;
     bool zdr_mode = false;
     bool dspark_enabled = false;
@@ -403,6 +405,9 @@ struct DsServerCtx {
     uint8_t boot_secret[32] = {0};
     std::string merkle_hex = "0000000000000000000000000000000000000000000000000000000000000000";
     std::string qzcard_sha_hex;
+    std::string model_defaults_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+    std::atomic<uint64_t> gpu_step_heartbeat{0};
+    std::atomic<bool> shutting_down{false};
 
     int role = DS_ROLE_COLOCATED;
     std::string prefill_peer;
@@ -417,6 +422,9 @@ struct DsServerCtx {
     uint64_t completed_requests = 0;
     uint64_t aborted_requests = 0;
     uint64_t prefix_cache_hits = 0;
+    uint64_t prefix_cache_tokens = 0;
+    uint64_t prefix_evictions = 0;
+    uint64_t num_retractions_total = 0;
     uint64_t pd_handoffs_ok = 0;
     uint64_t pd_handoffs_refused = 0;
     uint64_t zdr_sweeps = 0;
@@ -612,11 +620,21 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     }
     bool is_stream = doc.get("stream") && doc.get("stream")->bval;
     int max_tokens = 128;
-    if (const DsJsonVal *mt = doc.get("max_tokens")) {
-        if (mt->is_int && mt->ival > 0) max_tokens = (int)mt->ival;
+    const char *mt_keys[4] = { "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens" };
+    for (int mk = 0; mk < 4; mk++) {
+        if (const DsJsonVal *mv = doc.get(mt_keys[mk])) {
+            if (mv->type == DSJ_NULL) continue;
+            if (mv->type != DSJ_NUM || (mv->is_int ? (mv->ival < 0) : (mv->nval < 0.0))) {
+                ds_http_send_json(fd, 400, "Bad Request",
+                                  "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                return;
+            }
+            max_tokens = mv->is_int ? (int)mv->ival : (int)mv->nval;
+        }
     }
-    if (const DsJsonVal *mct = doc.get("max_completion_tokens")) {
-        if (mct->is_int && mct->ival > 0) max_tokens = (int)mct->ival;
+    bool cache_prompt = true;
+    if (const DsJsonVal *cpv = doc.get("cache_prompt")) {
+        if (cpv->type == DSJ_BOOL) cache_prompt = cpv->bval;
     }
     double temperature = 0.0;
     if (const DsJsonVal *tv = doc.get("temperature")) {
@@ -666,9 +684,9 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     std::vector<int32_t> prompt_ids(prompt_i.size());
     for (size_t i = 0; i < prompt_i.size(); i++) prompt_ids[i] = (int32_t)prompt_i[i];
 
-    uint64_t req_tenant_salt = ds_derive_http_tenant_salt(
-        req.raw_headers, srv.boot_secret, srv.zdr_mode, srv.salt_id
-    );
+    uint64_t req_tenant_salt = cache_prompt
+        ? ds_derive_http_tenant_salt(req.raw_headers, srv.boot_secret, srv.zdr_mode, srv.salt_id)
+        : 0ULL;
 
     pthread_mutex_lock(&srv.gpu_mu);
 
@@ -797,14 +815,52 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     } else
 #endif
     {
+        int seed_len = prompt_len;
+        if (max_tokens == 0 && prompt_len > 2) {
+            int lo = prompt_len > 8 ? (prompt_len - 8) : 1;
+            for (int ti = prompt_len - 1; ti >= lo; ti--) {
+                if (prompt_ids[(size_t)ti] == 13) { /* DS_V41_SP_ASSISTANT */
+                    seed_len = ti;
+                    break;
+                }
+            }
+        }
+        bool saved_seed_snap = false;
         if (best_slot >= 0) {
             st = ds_engine_restore_snapshot(srv.eng, srv.prefix_slots[(size_t)best_slot].snap);
             if (st == DS_OK) {
                 srv.prefix_slots[(size_t)best_slot].lru_tick = ++srv.lru_clock;
                 srv.prefix_cache_hits++;
                 cached_tokens = (int)best_match;
-                st = ds_engine_prefill(srv.eng, prompt_ids.data() + cached_tokens,
-                                       prompt_len - cached_tokens, 0, logits.data());
+                srv.prefix_cache_tokens += (uint64_t)cached_tokens;
+                if (max_tokens == 0 && seed_len > cached_tokens && seed_len < prompt_len &&
+                    req_tenant_salt != 0ULL && !srv.prefix_slots.empty()) {
+                    st = ds_engine_prefill(srv.eng, prompt_ids.data() + cached_tokens,
+                                           seed_len - cached_tokens, 0, logits.data());
+                    if (st == DS_OK) {
+                        int victim = 0;
+                        for (size_t s = 0; s < srv.prefix_slots.size(); s++) {
+                            if (!srv.prefix_slots[s].valid) { victim = (int)s; break; }
+                            if (srv.prefix_slots[s].lru_tick < srv.prefix_slots[(size_t)victim].lru_tick) victim = (int)s;
+                        }
+                        bool was_valid = srv.prefix_slots[(size_t)victim].valid;
+                        if (!srv.prefix_slots[(size_t)victim].snap) (void)ds_snapshot_create(srv.eng, &srv.prefix_slots[(size_t)victim].snap);
+                        if (srv.prefix_slots[(size_t)victim].snap &&
+                            ds_engine_save_snapshot(srv.eng, srv.prefix_slots[(size_t)victim].snap) == DS_OK) {
+                            if (was_valid) srv.prefix_evictions++;
+                            srv.prefix_slots[(size_t)victim].valid = true;
+                            srv.prefix_slots[(size_t)victim].tenant_salt = req_tenant_salt;
+                            srv.prefix_slots[(size_t)victim].lru_tick = ++srv.lru_clock;
+                            srv.prefix_slots[(size_t)victim].tokens.assign(prompt_ids.begin(), prompt_ids.begin() + seed_len);
+                            saved_seed_snap = true;
+                        }
+                        st = ds_engine_prefill(srv.eng, prompt_ids.data() + seed_len,
+                                               prompt_len - seed_len, 0, logits.data());
+                    }
+                } else {
+                    st = ds_engine_prefill(srv.eng, prompt_ids.data() + cached_tokens,
+                                           prompt_len - cached_tokens, 0, logits.data());
+                }
             }
         } else if (srv.role == DS_ROLE_DECODE && !srv.prefill_peer.empty() &&
                    ds_engine_prefill_v2_wire_bytes(srv.eng, prompt_len) > 0u) {
@@ -826,7 +882,32 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
         } else {
             st = ds_engine_reset(srv.eng);
             if (st == DS_OK) {
-                st = ds_engine_prefill(srv.eng, prompt_ids.data(), prompt_len, 1, logits.data());
+                if (max_tokens == 0 && seed_len > 0 && seed_len < prompt_len &&
+                    req_tenant_salt != 0ULL && !srv.prefix_slots.empty()) {
+                    st = ds_engine_prefill(srv.eng, prompt_ids.data(), seed_len, 1, logits.data());
+                    if (st == DS_OK) {
+                        int victim = 0;
+                        for (size_t s = 0; s < srv.prefix_slots.size(); s++) {
+                            if (!srv.prefix_slots[s].valid) { victim = (int)s; break; }
+                            if (srv.prefix_slots[s].lru_tick < srv.prefix_slots[(size_t)victim].lru_tick) victim = (int)s;
+                        }
+                        bool was_valid = srv.prefix_slots[(size_t)victim].valid;
+                        if (!srv.prefix_slots[(size_t)victim].snap) (void)ds_snapshot_create(srv.eng, &srv.prefix_slots[(size_t)victim].snap);
+                        if (srv.prefix_slots[(size_t)victim].snap &&
+                            ds_engine_save_snapshot(srv.eng, srv.prefix_slots[(size_t)victim].snap) == DS_OK) {
+                            if (was_valid) srv.prefix_evictions++;
+                            srv.prefix_slots[(size_t)victim].valid = true;
+                            srv.prefix_slots[(size_t)victim].tenant_salt = req_tenant_salt;
+                            srv.prefix_slots[(size_t)victim].lru_tick = ++srv.lru_clock;
+                            srv.prefix_slots[(size_t)victim].tokens.assign(prompt_ids.begin(), prompt_ids.begin() + seed_len);
+                            saved_seed_snap = true;
+                        }
+                        st = ds_engine_prefill(srv.eng, prompt_ids.data() + seed_len,
+                                               prompt_len - seed_len, 0, logits.data());
+                    }
+                } else {
+                    st = ds_engine_prefill(srv.eng, prompt_ids.data(), prompt_len, 1, logits.data());
+                }
             }
         }
         if (st != DS_OK) {
@@ -836,18 +917,21 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
             return;
         }
         first_greedy_tok = (int32_t)ds_sample_logits(logits.data(), srv.tok.vocab_size, temperature);
+        srv.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
 
-        if (req_tenant_salt != 0ULL && !srv.prefix_slots.empty()) {
+        if (!saved_seed_snap && req_tenant_salt != 0ULL && !srv.prefix_slots.empty()) {
             int victim = 0;
             for (size_t s = 0; s < srv.prefix_slots.size(); s++) {
                 if (!srv.prefix_slots[s].valid) { victim = (int)s; break; }
                 if (srv.prefix_slots[s].lru_tick < srv.prefix_slots[(size_t)victim].lru_tick) victim = (int)s;
             }
+            bool was_valid = srv.prefix_slots[(size_t)victim].valid;
             if (!srv.prefix_slots[(size_t)victim].snap) {
                 (void)ds_snapshot_create(srv.eng, &srv.prefix_slots[(size_t)victim].snap);
             }
             if (srv.prefix_slots[(size_t)victim].snap &&
                 ds_engine_save_snapshot(srv.eng, srv.prefix_slots[(size_t)victim].snap) == DS_OK) {
+                if (was_valid) srv.prefix_evictions++;
                 srv.prefix_slots[(size_t)victim].valid = true;
                 srv.prefix_slots[(size_t)victim].tenant_salt = req_tenant_salt;
                 srv.prefix_slots[(size_t)victim].lru_tick = ++srv.lru_clock;
@@ -1010,6 +1094,7 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
             int32_t em[DS_MAX_SPEC_TOK] = {0};
             int nem = 0;
             if (ds_engine_speculative_step(srv.eng, cur_tok, dids, dk, em, &nem, NULL) != DS_OK || nem < 1) break;
+            srv.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
             srv.dspark_drafted += (uint64_t)dk;
             if (nem > 1) srv.dspark_accepted += (uint64_t)(nem - 1);
             req_rounds++;
@@ -1025,6 +1110,7 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
             if (hit_stop) break;
         } else {
             if (ds_engine_decode_step(srv.eng, cur_tok, logits.data()) != DS_OK) break;
+            srv.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
             int next_tid = !smoke_script.empty()
                 ? ((emitted_count < (int)smoke_script.size()) ? smoke_script[(size_t)emitted_count] : DS_V41_TOK_EOS)
                 : ds_sample_logits(logits.data(), srv.tok.vocab_size, temperature);
@@ -1082,7 +1168,11 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     double tok_s = (decode_ms > 0.0 && sstate.completion_tokens > 0)
         ? ((double)sstate.completion_tokens * 1000.0 / decode_ms) : 0.0;
     double avg_acc = req_rounds > 0 ? ((double)req_acc_sum / (double)req_rounds) : 1.0;
-    std::string body = sstate.finish(NULL, prompt_len, cached_tokens, ttft_ms, decode_ms, tok_s, avg_acc);
+    const char *fin_override =
+        (max_tokens == 0 || (!sstate.hit_eos && !sstate.hit_stop_seq && sstate.all_tools.empty() && emitted_count >= max_tokens))
+        ? "length" : NULL;
+    std::string body = sstate.finish(fin_override, prompt_len, cached_tokens, ttft_ms, decode_ms, tok_s, avg_acc,
+                                     cached_tokens, 0, 0, 0);
     srv.completed_requests++;
     pthread_mutex_unlock(&srv.gpu_mu);
     if (!is_stream) {
@@ -1565,6 +1655,210 @@ static int ds_run_self_test_1271(const uint8_t *kern_data, size_t kern_len) {
     return 0;
 }
 
+static const char *ds_active_backend_str(const char *bn) {
+    if (!bn) return "cpu";
+    if (strstr(bn, "metal") != NULL) return "metal";
+    if (strstr(bn, "cuda") != NULL)  return "cuda";
+    if (strstr(bn, "tpu") != NULL)   return "tpu";
+    return "cpu";
+}
+
+static bool ds_resolve_model_defaults(
+    bool enabled,
+    const char *explicit_dir,
+    const char *argv0,
+    const char *quant_method,
+    const std::string &cli_flags_nl,
+    std::string &out_json,
+    std::string &out_tsv,
+    std::string &err_out
+) {
+    out_json.clear();
+    out_tsv.clear();
+    err_out.clear();
+    if (!enabled) {
+        out_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+        return true;
+    }
+    std::vector<std::string> fnames, fjsons;
+    if (ds_load_model_defaults_files(explicit_dir, argv0, fnames, fjsons, err_out) < 0) {
+        return false;
+    }
+    uint64_t mem_bytes = 137438953472ULL;
+    int apple_fam = 0;
+    int sm_maj = 0, sm_min = 0;
+    std::string dev_name = ds_backend_name();
+#if defined(__APPLE__)
+    {
+        size_t sz = sizeof(mem_bytes);
+        (void)sysctlbyname("hw.memsize", &mem_bytes, &sz, NULL, 0);
+        char brand[128] = {0};
+        size_t bsz = sizeof(brand) - 1u;
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, NULL, 0) == 0 && brand[0]) {
+            dev_name = brand;
+        } else {
+            dev_name = "Apple M5";
+        }
+        if (dev_name.find("M5") != std::string::npos) apple_fam = 10;
+        else if (dev_name.find("M3") != std::string::npos || dev_name.find("M4") != std::string::npos) apple_fam = 9;
+        else apple_fam = 9;
+    }
+#else
+    {
+        size_t real_vram = 0;
+        int real_uni = 0;
+        if (ds_query_device_vram_bytes(&real_vram, &real_uni) == DS_OK && real_vram > 0) {
+            mem_bytes = (uint64_t)real_vram;
+        }
+    }
+#endif
+    coax_string cs_fn[4], cs_fj[4];
+    for (int i = 0; i < 4; i++) {
+        cs_fn[i].data  = (i < (int)fnames.size()) ? fnames[(size_t)i].c_str() : "";
+        cs_fn[i].count = (i < (int)fnames.size()) ? (int64_t)fnames[(size_t)i].size() : 0;
+        cs_fj[i].data  = (i < (int)fjsons.size()) ? fjsons[(size_t)i].c_str() : "";
+        cs_fj[i].count = (i < (int)fjsons.size()) ? (int64_t)fjsons[(size_t)i].size() : 0;
+    }
+    const char *act_bk = ds_active_backend_str(ds_backend_name());
+    const char *qm = quant_method ? quant_method : "maya_s";
+    coax_string cs_arch = { "deepseek_v41", 12 };
+    coax_string cs_mtyp = { "deepseek_v41", 12 };
+    coax_string cs_qmet = { qm, (int64_t)strlen(qm) };
+    coax_string cs_qkv  = { "", 0 };
+    coax_string cs_bknd = { act_bk, (int64_t)strlen(act_bk) };
+    coax_string cs_tpuv = { "", 0 };
+    coax_string cs_devn = { dev_name.c_str(), (int64_t)dev_name.size() };
+    coax_string cs_clif = { cli_flags_nl.c_str(), (int64_t)cli_flags_nl.size() };
+    char jbuf[8192] = {0};
+    char tbuf[4096] = {0};
+    char ebuf[512] = {0};
+    int32_t cnts[5] = {0, 0, 0, 0, 0};
+    int64_t rc = md_resolve_catalog_c(
+        true, (int64_t)fnames.size(),
+        cs_fn[0], cs_fj[0], cs_fn[1], cs_fj[1], cs_fn[2], cs_fj[2], cs_fn[3], cs_fj[3],
+        cs_arch, cs_mtyp, cs_qmet, cs_qkv, 1,
+        cs_bknd, sm_maj, sm_min, apple_fam, cs_tpuv, cs_devn, (int64_t)mem_bytes, cs_clif,
+        (coax_v_u8){ (uint8_t *)jbuf, sizeof(jbuf) - 1u },
+        (coax_v_u8){ (uint8_t *)tbuf, sizeof(tbuf) - 1u },
+        (coax_v_u8){ (uint8_t *)ebuf, sizeof(ebuf) - 1u },
+        (coax_v_s32){ cnts, 5 }
+    );
+    if (rc != 0) {
+        int el = (cnts[2] > 0 && (size_t)cnts[2] < sizeof(ebuf)) ? (int)cnts[2] : 0;
+        ebuf[el] = '\0';
+        err_out = el > 0 ? ebuf : "model_defaults resolution failed";
+        return false;
+    }
+    out_json.assign(jbuf, (cnts[0] > 0 && (size_t)cnts[0] < sizeof(jbuf)) ? (size_t)cnts[0] : 0u);
+    out_tsv.assign(tbuf, (cnts[1] > 0 && (size_t)cnts[1] < sizeof(tbuf)) ? (size_t)cnts[1] : 0u);
+    return true;
+}
+
+static void ds_handle_server_info(DsServerCtx &s, int cfd) {
+    pthread_mutex_lock(&s.gpu_mu);
+    DsEngineStats est;
+    ds_engine_stats(s.eng, &est);
+    DsServerInfoFields f;
+    f.engine_build = "psionic-deepseek-v41";
+    f.backend = ds_backend_name();
+    f.active_backend = ds_active_backend_str(f.backend);
+    f.model_id = s.model_id;
+    f.model_family = s.is_maya ? "deepseek_v41_maya" : "deepseek_v41";
+    f.weights_sha256 = s.merkle_hex;
+    f.max_ctx = s.max_ctx_cfg > 0 ? s.max_ctx_cfg : 8192;
+    f.kv_dtype = "fp4";
+    f.dspark_ready = s.dspark_enabled;
+    f.draft_k = s.dspark_enabled ? 5 : 0;
+    f.max_slots = 1;
+    f.prefix_slots = (int)s.prefix_slots.size();
+    f.zdr = s.zdr_mode;
+    f.cache_ttl_sec = 0;
+    f.disk_cache_encrypted = false;
+    f.gpu_allocated_mb = (int64_t)(est.gpu_total_alloc_bytes / (1024u * 1024u));
+    f.estimated_device_inf_mb = f.gpu_allocated_mb;
+    f.estimated_host_inf_mb = 0;
+    f.model_defaults_json = s.model_defaults_json;
+    f.device_hits = s.prefix_cache_hits;
+    f.device_tokens = s.prefix_cache_tokens;
+    f.evictions = s.prefix_evictions;
+    f.num_retractions_total = s.num_retractions_total;
+    std::string body = ds_format_server_info_json(f);
+    pthread_mutex_unlock(&s.gpu_mu);
+    ds_http_send_json(cfd, 200, "OK", body);
+}
+
+static void ds_handle_health_generate(DsServerCtx &s, int cfd, const std::string &query) {
+    double t0 = ds_mono_ms();
+    int timeout_ms = ds_parse_query_int(query, "timeout_ms", 5000);
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (timeout_ms > 30000) timeout_ms = 30000;
+    int require_step = ds_parse_query_int(query, "require_step", 0);
+    const char *act_bk = ds_active_backend_str(ds_backend_name());
+
+    if (!s.eng || s.shutting_down.load(std::memory_order_relaxed)) {
+        char b[256];
+        snprintf(b, sizeof(b), "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_unavailable\",\"elapsed_ms\":%.1f}",
+                 ds_mono_ms() - t0);
+        ds_http_send_json(cfd, 503, "Service Unavailable", b);
+        return;
+    }
+
+    uint64_t hb0 = s.gpu_step_heartbeat.load(std::memory_order_relaxed);
+    double deadline = t0 + (double)timeout_ms;
+    for (;;) {
+        if (s.shutting_down.load(std::memory_order_relaxed)) {
+            char b[256];
+            snprintf(b, sizeof(b), "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_stopping\",\"elapsed_ms\":%.1f}",
+                     ds_mono_ms() - t0);
+            ds_http_send_json(cfd, 503, "Service Unavailable", b);
+            return;
+        }
+        if (!require_step && s.gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+            char b[256];
+            snprintf(b, sizeof(b),
+                     "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
+                     act_bk, ds_mono_ms() - t0);
+            ds_http_send_json(cfd, 200, "OK", b);
+            return;
+        }
+        if (pthread_mutex_trylock(&s.gpu_mu) == 0) {
+            /* Zero mutation/eviction/insert on s.prefix_slots: reset scratch state, run 1-token prefill, reset. */
+            int v_sz = s.tok.vocab_size > 0 ? s.tok.vocab_size : 129280;
+            std::vector<float> plogits((size_t)v_sz, 0.0f);
+            int32_t ptok = 1;
+            DsStatus st = ds_engine_reset(s.eng);
+            if (st == DS_OK) st = ds_engine_prefill(s.eng, &ptok, 1, 1, plogits.data());
+            bool ok = (st == DS_OK && isfinite(plogits[0]));
+            (void)ds_engine_reset(s.eng);
+            if (ok) s.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+            pthread_mutex_unlock(&s.gpu_mu);
+            char b[256];
+            if (ok) {
+                snprintf(b, sizeof(b),
+                         "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
+                         act_bk, ds_mono_ms() - t0);
+                ds_http_send_json(cfd, 200, "OK", b);
+            } else {
+                snprintf(b, sizeof(b),
+                         "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
+                         ds_mono_ms() - t0);
+                ds_http_send_json(cfd, 503, "Service Unavailable", b);
+            }
+            return;
+        }
+        double now = ds_mono_ms();
+        if (now >= deadline) {
+            char b[256];
+            snprintf(b, sizeof(b),
+                     "{\"ok\":false,\"status\":\"wedged\",\"error\":\"gpu_queue_timeout\",\"elapsed_ms\":%.1f}",
+                     now - t0);
+            ds_http_send_json(cfd, 504, "Gateway Timeout", b);
+            return;
+        }
+        usleep(5000);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int port = 8091;
@@ -1603,8 +1897,18 @@ int main(int argc, char **argv) {
     int max_seq_arg = 0;
     uint64_t salt_id = 0;
     const char *prefill_peer = NULL;
+    const char *model_defaults_dir = getenv("PSIONIC_MODEL_DEFAULTS_DIR");
+    bool enable_model_defaults = true;
+    std::string cli_flags_nl;
 
     for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--", 2) == 0) {
+            const char *eq = strchr(argv[i], '=');
+            size_t fl = eq ? (size_t)(eq - argv[i]) : strlen(argv[i]);
+            cli_flags_nl.append(argv[i], fl);
+            cli_flags_nl.push_back('\n');
+            if (strcmp(argv[i], "--no-dspark") == 0) cli_flags_nl += "--dspark\n";
+        }
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
@@ -1661,6 +1965,8 @@ int main(int argc, char **argv) {
             else if (strcmp(p, "maya_iq2_xs") == 0) admit_profile = 2;
             else if (strcmp(p, "maya_iq3_xxs") == 0) admit_profile = 3;
         }
+        else if (strcmp(argv[i], "--model-defaults-dir") == 0 && i + 1 < argc) model_defaults_dir = argv[++i];
+        else if (strcmp(argv[i], "--disable-model-defaults") == 0) enable_model_defaults = false;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -1742,9 +2048,41 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    std::string md_json, md_tsv, md_err;
+    int md_max_seq = 0;
+    {
+        const char *qprof = (admit_profile == 0 || (model_dir && !ds_dir_is_maya_checkpoint(model_dir)))
+                                ? "exact_fp4_fp8" : "maya_s";
+        if (!ds_resolve_model_defaults(enable_model_defaults, model_defaults_dir,
+                                       argc > 0 ? argv[0] : NULL, qprof, cli_flags_nl,
+                                       md_json, md_tsv, md_err)) {
+            fprintf(stderr, "psionic-deepseek-serve: %s\n", md_err.c_str());
+            return 1;
+        }
+        size_t lp = 0;
+        while (lp < md_tsv.size()) {
+            size_t nl = md_tsv.find('\n', lp);
+            std::string line = (nl == std::string::npos) ? md_tsv.substr(lp) : md_tsv.substr(lp, nl - lp);
+            size_t t1 = line.find('\t');
+            if (t1 != std::string::npos) {
+                std::string f = line.substr(0, t1);
+                size_t t2 = line.find('\t', t1 + 1);
+                std::string v = (t2 == std::string::npos) ? line.substr(t1 + 1) : line.substr(t1 + 1, t2 - t1 - 1);
+                if (f == "--max-seq" || f == "--max-ctx") md_max_seq = atoi(v.c_str());
+                else if (f == "--max-slots") max_slots = atoi(v.c_str());
+                else if (f == "--dspark" && dspark_flag < 0 && v == "true") dspark_flag = 1;
+            }
+            if (nl == std::string::npos) break;
+            lp = nl + 1;
+        }
+        if (max_slots < 1) max_slots = 4;
+        if (max_slots > 64) max_slots = 64;
+    }
+
     DsServerCtx srv;
     (void)ds_csprng_bytes(srv.boot_secret, sizeof(srv.boot_secret));
     srv.prefix_slots.resize((size_t)max_slots);
+    if (!md_json.empty()) srv.model_defaults_json = md_json;
     srv.step_hold_ms = step_hold_ms;
     srv.smoke_dsml = smoke_dsml;
     srv.zdr_mode = zdr_mode;
@@ -1790,7 +2128,8 @@ int main(int argc, char **argv) {
 
     if (model_dir && !smoke_gpu) {
         char lerr[512] = {0};
-        int eff_seq = max_seq_arg > 0 ? max_seq_arg : 8192;
+        int eff_seq = max_seq_arg > 0 ? max_seq_arg : (md_max_seq > 0 ? md_max_seq : 8192);
+        srv.max_ctx_cfg = eff_seq;
         int want_dsp = (dspark_flag >= 0) ? dspark_flag : 1;
         if (is_maya_dir) {
             int vslots = vram_slots_arg > 0 ? vram_slots_arg : 0;
@@ -1824,6 +2163,7 @@ int main(int argc, char **argv) {
         }
     } else {
         int eff_seq = max_seq_arg > 0 ? max_seq_arg : 4352;
+        srv.max_ctx_cfg = eff_seq;
         int smoke_vocab = (pp_stage >= 0 || srv.tok.vocab_size <= 0) ? 129280 : srv.tok.vocab_size;
         arena.init(smoke_vocab, srv.role, eff_seq);
         if (pp_stage >= 0) {
@@ -1832,6 +2172,12 @@ int main(int argc, char **argv) {
         }
         if (model_id_arg) srv.model_id = model_id_arg;
         srv.max_chunk_cfg = arena.cfg.max_chunk;
+        srv.dspark_enabled = (dspark_flag != 0);
+        char sdig[65];
+        snprintf(sdig, sizeof(sdig), "%016llx%016llx%016llx%016llx",
+                 (unsigned long long)arena.weights_sha256[0], (unsigned long long)arena.weights_sha256[1],
+                 (unsigned long long)arena.weights_sha256[2], (unsigned long long)arena.weights_sha256[3]);
+        srv.merkle_hex = sdig;
         memcpy(srv.weights_sha256, arena.weights_sha256, sizeof(srv.weights_sha256));
         ost = ds_engine_open(&arena.cfg, &arena.w, kern_bytes.data(), kern_bytes.size(), &srv.eng);
     }
@@ -2029,6 +2375,11 @@ int main(int argc, char **argv) {
                              hit_rate);
                     pthread_mutex_unlock(&s.gpu_mu);
                     ds_http_send_json(cfd, healthy ? 200 : 503, healthy ? "OK" : "Service Unavailable", hbuf);
+                } else if (req.method == "GET" &&
+                           (req.path == "/server_info" || req.path == "/get_server_info" || req.path == "/props")) {
+                    ds_handle_server_info(s, cfd);
+                } else if (req.method == "GET" && req.path == "/health_generate") {
+                    ds_handle_health_generate(s, cfd, req.query);
                 } else if (req.method == "GET" && req.path == "/metrics") {
                     pthread_mutex_lock(&s.gpu_mu);
                     DsEngineStats est;
@@ -2105,6 +2456,7 @@ int main(int argc, char **argv) {
                 } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                     ds_handle_chat_completions(s, cfd, req);
                 } else if (req.method == "POST" && req.path == "/shutdown") {
+                    s.shutting_down.store(true, std::memory_order_relaxed);
                     ds_http_send_json(cfd, 200, "OK", "{\"status\":\"shutting_down\"}");
                     shutdown(lfd, SHUT_RDWR);
                     close(lfd);

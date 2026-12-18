@@ -1,0 +1,1216 @@
+// Declarative Per-Model / Per-GPU Defaults Catalog Resolver (#authority, Issue #1272).
+//
+// Validates `psionic/configs/model_defaults/*.json` (`schema_version == 1`) at startup
+// across matched and unmatched entries, scores matching entries by exact selector
+// specificity (+1 model_type, +1 tp_size, +1 per quantization leaf, +1 per gpu field),
+// selects the unique highest-specificity entry without merging, fails startup loudly
+// on ties (naming both entry IDs) or invalid/forbidden flags, applies explicit CLI
+// flag/alias overrides, and formats `/server_info` `model_defaults` JSON.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/model-defaults.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/model-defaults.coax --changed origin/main --pkg coax=coax/lib
+#load "@coax/json/json.coax";
+#authority;
+
+MD_SCHEMA_VERSION   :: 1;
+MD_MAX_ENTRIES      :: 64;
+MD_MAX_VALUES       :: 16;
+MD_MAX_TP_LIST      :: 8;
+MD_MAX_QUANT_LEAVES :: 8;
+MD_MAX_CLI_FLAGS    :: 64;
+MD_JSON_NODES       :: 2048;
+
+MD_OK               :: 0;
+MD_ERR_JSON         :: 1;
+MD_ERR_SCHEMA       :: 2;
+MD_ERR_UNKNOWN_KEY  :: 3;
+MD_ERR_BAD_ENTRY    :: 4;
+MD_ERR_DUPLICATE_ID :: 5;
+MD_ERR_FORBIDDEN    :: 6;
+MD_ERR_BAD_VALUE    :: 7;
+MD_ERR_TIE          :: 8;
+MD_ERR_CAPACITY     :: 9;
+
+MD_DENIED_FLAGS :: [49] string.[
+  "--model", "--model-dir", "--model-path", "--safetensors-bundle", "--artifacts",
+  "--kernels", "--mtp", "--dflash-dir", "--dflash2", "--speculative-draft-model-path",
+  "--mmproj", "--lora", "--lora-safetensors", "--tokenizer", "--qzcard",
+  "--manifest", "--lora-manifest", "--verify-signer", "--verify-pq-signer",
+  "--chat-template-file", "--prefix-cache-dir", "--prefix-snapshot-save",
+  "--prefix-snapshot-load", "--l3-cache-dir", "--file-storage-path", "--cache-dir",
+  "--exec-modules-dir", "--capture-jsonl", "--qualify-json", "--inspect-gguf",
+  "--dump-top128-logits", "--attestation-evidence-file", "--engram-map",
+  "--engram-shard47", "--engram-shard48", "--eng-proj-shard",
+  "--host", "--port", "--allow-host", "--allow-origin", "--cors-allow-origin",
+  "--api-key", "--admin-api-key", "--auth-token", "--auth-token-file",
+  "--metrics-token", "--cache-master-key-file", "--served-model-name", "--model-id"
+];
+
+MD_SELF_FLAGS :: [4] string.[
+  "--model-defaults-dir", "--disable-model-defaults", "--trust-remote-code", "--base-gpu-id"
+];
+
+MD_BACKENDS :: [4] string.["metal", "cuda", "tpu", "cpu"];
+
+MD_ENTRY_KEYS :: [8] string.[
+  "id", "architecture", "model_type", "quantization", "tp_size", "gpu", "values", "reason"
+];
+
+MD_GPU_KEYS :: [7] string.[
+  "backend", "compute_capability", "apple_family", "tpu_version",
+  "device_name", "memory_min_bytes", "memory_max_bytes"
+];
+
+MdQuantLeaf :: struct {
+  key: string;
+  val: string;
+}
+
+MdFlagVal :: struct {
+  flag: string;
+  is_str: bool;
+  raw_val: string;
+}
+
+MdGpuSelector :: struct {
+  has_backend: bool;
+  backend: string;
+  has_cc: bool;
+  cc_major: int;
+  cc_minor: int;
+  has_apple_family: bool;
+  apple_family: int;
+  has_tpu_version: bool;
+  tpu_version: string;
+  has_device_name: bool;
+  device_name: string;
+  has_mem_min: bool;
+  mem_min_bytes: int;
+  has_mem_max: bool;
+  mem_max_bytes: int;
+}
+
+MdEntry :: struct {
+  id: string;
+  file: string;
+  architecture: string;
+  has_model_type: bool;
+  model_type: string;
+  quant_is_str: bool;
+  quant_is_map: bool;
+  quant_str: string;
+  n_quant_leaves: int;
+  quant_leaves: [MD_MAX_QUANT_LEAVES] MdQuantLeaf;
+  has_tp_size: bool;
+  n_tp_sizes: int;
+  tp_sizes: [MD_MAX_TP_LIST] int;
+  gpu: MdGpuSelector;
+  n_values: int;
+  values: [MD_MAX_VALUES] MdFlagVal;
+  reason: string;
+}
+
+MdLaunchCtx :: struct {
+  architecture: string;
+  model_type: string;
+  quant_method: string;
+  n_quant_leaves: int;
+  quant_leaves: [MD_MAX_QUANT_LEAVES] MdQuantLeaf;
+  tp_size: int;
+  backend: string;
+  sm_major: int;
+  sm_minor: int;
+  apple_family: int;
+  tpu_version: string;
+  device_name: string;
+  memory_bytes: int;
+}
+
+MdSelectResult :: struct {
+  status: int;
+  matched: bool;
+  winner_idx: int = -1;
+  winner_score: int;
+  tie_idx_a: int = -1;
+  tie_idx_b: int = -1;
+}
+
+md_has_non_ws :: (s: string) -> bool #export_c #effects(all) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return true; }
+  }
+  return false;
+}
+
+md_has_non_ws_json :: (raw: string) -> bool #export_c #effects(all) {
+  tmp: [2048] u8;
+  n := jv_unescape(raw, tmp[..]);
+  if n <= 0 { return false; } // mutant: equivalent (when n == 0, md_has_non_ws("") returns false in both branches)
+  return md_has_non_ws(cast(string) tmp[0..<n]);
+}
+
+md_in_list :: (s: string, list: [] const string) -> bool #effects(all) {
+  for i: 0..<list.count {
+    if s == list[i] { return true; }
+  }
+  return false;
+}
+
+md_is_valid_flag_syntax :: (flag: string) -> bool #effects(all) {
+  if flag.count < 3 || flag[0] != '-' || flag[1] != '-' || flag[2] == '-' {
+    return false;
+  }
+  for i: 2..<flag.count {
+    c := flag[i];
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if !ok { return false; }
+  }
+  return true;
+}
+
+md_is_forbidden_flag :: (flag: string) -> bool #export_c #effects(all) {
+  if !md_is_valid_flag_syntax(flag) { return true; }
+  if md_in_list(flag, MD_DENIED_FLAGS[..]) { return true; }
+  if md_in_list(flag, MD_SELF_FLAGS[..]) { return true; }
+  return false;
+}
+
+// Canonical CLI alias groups so an explicit alias (e.g. `--ctx` vs `--max-ctx`,
+// `--no-mtp` vs `--draft-k`) always overrides the corresponding catalog flag.
+md_flag_alias_group :: (flag: string) -> int #export_c #effects(all) {
+  g_ctx := [5] string.["--ctx-size", "--ctx", "--max-ctx", "--context-length", "--max-seq"];
+  if md_in_list(flag, g_ctx[..]) { return 1; }
+  g_slots := [3] string.["--max-slots", "--max-batch", "--max-running-requests"];
+  if md_in_list(flag, g_slots[..]) { return 2; }
+  g_tp := [3] string.["--tp", "--tp-size", "--tensor-parallel-size"];
+  if md_in_list(flag, g_tp[..]) { return 3; }
+  g_ep := [4] string.["--ep", "--ep-size", "--ep-ways", "--expert-parallel-size"];
+  if md_in_list(flag, g_ep[..]) { return 4; }
+  g_draft := [5] string.["--draft-k", "--no-mtp", "--drafter", "--mtp-depth", "--speculative-num-draft-tokens"];
+  if md_in_list(flag, g_draft[..]) { return 5; }
+  g_dspark := [3] string.["--dspark", "--no-dspark", "--speculative-algorithm"];
+  if md_in_list(flag, g_dspark[..]) { return 6; }
+  g_ttl := [2] string.["--cache-ttl-sec", "--prefix-ttl-sec"];
+  if md_in_list(flag, g_ttl[..]) { return 7; }
+  g_chunk := [2] string.["--prefill-chunk", "--chunked-prefill-size"];
+  if md_in_list(flag, g_chunk[..]) { return 8; }
+  return 0;
+}
+
+md_flags_conflict :: (cat_flag: string, cli_flag: string) -> bool #export_c #effects(all) {
+  if cat_flag == cli_flag { return true; }
+  ga := md_flag_alias_group(cat_flag);
+  if ga == 0 { return false; }
+  return ga == md_flag_alias_group(cli_flag);
+}
+
+// Word-boundary device name match: `"Apple M5"` matches `"Apple M5"`, `"Apple M5 Max"`,
+// `"Apple M5 Pro"` (and never `"Apple M50"`), and `"RTX 4090"` matches
+// `"NVIDIA GeForce RTX 4090"` (and never `"RTX 4090D"`).
+md_device_name_matches :: (selector: string, actual: string) -> bool #export_c #effects(all) {
+  if selector.count == 0 || actual.count < selector.count { return false; } // mutant: equivalent (when actual.count == 0 and selector.count > 0, actual.count < selector.count is already true)
+  limit := actual.count - selector.count;
+  for pos: 0 ..< limit + 1 {
+    left_ok := pos == 0 || actual[pos - 1] == ' ';
+    right_ok := pos + selector.count == actual.count || actual[pos + selector.count] == ' ';
+    if left_ok && right_ok && actual[pos ..< pos + selector.count] == selector {
+      return true;
+    }
+  }
+  return false;
+}
+
+md_object_has_dup_keys :: (v: Jv, obj: int) -> bool #effects(all) {
+  cur := v.nodes[obj].first;
+  while cur != -1 {
+    k := jv_key(v, cur);
+    other := v.nodes[cur].next;
+    while other != -1 {
+      if jv_key(v, other) == k { return true; }
+      other = v.nodes[other].next;
+    }
+    cur = v.nodes[cur].next;
+  }
+  return false;
+}
+
+md_object_validate_keys :: (v: Jv, obj: int, allowed: [] const string) -> int #effects(all) {
+  if md_object_has_dup_keys(v, obj) { return MD_ERR_UNKNOWN_KEY; }
+  cur := v.nodes[obj].first;
+  while cur != -1 {
+    if !md_in_list(jv_key(v, cur), allowed) { return MD_ERR_UNKNOWN_KEY; }
+    cur = v.nodes[cur].next;
+  }
+  return MD_OK;
+}
+
+md_parse_int_ge :: (v: Jv, at: int, min_val: int, out_val: [] int) -> bool #effects(all) {
+  val := jv_int(v, at, min_val - 1); // mutant: equivalent (min_val - 2 is also < min_val and rejected identically)
+  if val < min_val { return false; }
+  out_val[0] = val;
+  return true;
+}
+
+md_parse_gpu_selector :: (v: Jv, gnode: int, out_gpu: [] MdGpuSelector) -> int #effects(all) {
+  if jv_kind(v, gnode) != JV_OBJECT { return MD_ERR_BAD_ENTRY; }
+  kc := md_object_validate_keys(v, gnode, MD_GPU_KEYS[..]);
+  if kc != MD_OK { return kc; }
+
+  g: MdGpuSelector;
+  iv: [1] int;
+
+  bn := jv_get(v, gnode, "backend");
+  if bn != -1 {
+    if jv_kind(v, bn) != JV_STRING || !md_in_list(jv_raw(v, bn), MD_BACKENDS[..]) {
+      return MD_ERR_BAD_ENTRY;
+    }
+    g.has_backend = true;
+    g.backend = jv_raw(v, bn);
+  }
+
+  ccn := jv_get(v, gnode, "compute_capability");
+  if ccn != -1 {
+    if jv_kind(v, ccn) != JV_ARRAY || jv_len(v, ccn) != 2 { return MD_ERR_BAD_ENTRY; }
+    maj: [1] int;
+    min: [1] int;
+    if !md_parse_int_ge(v, jv_at(v, ccn, 0), 1, maj[..]) ||
+       !md_parse_int_ge(v, jv_at(v, ccn, 1), 0, min[..]) {
+      return MD_ERR_BAD_ENTRY;
+    }
+    g.has_cc = true;
+    g.cc_major = maj[0];
+    g.cc_minor = min[0];
+  }
+
+  afn := jv_get(v, gnode, "apple_family");
+  if afn != -1 {
+    if !md_parse_int_ge(v, afn, 1, iv[..]) { return MD_ERR_BAD_ENTRY; }
+    g.has_apple_family = true;
+    g.apple_family = iv[0];
+  }
+
+  tvn := jv_get(v, gnode, "tpu_version");
+  if tvn != -1 {
+    if jv_kind(v, tvn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, tvn)) { return MD_ERR_BAD_ENTRY; }
+    g.has_tpu_version = true;
+    g.tpu_version = jv_raw(v, tvn);
+  }
+
+  dnn := jv_get(v, gnode, "device_name");
+  if dnn != -1 {
+    if jv_kind(v, dnn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, dnn)) { return MD_ERR_BAD_ENTRY; }
+    g.has_device_name = true;
+    g.device_name = jv_raw(v, dnn);
+  }
+
+  mnn := jv_get(v, gnode, "memory_min_bytes");
+  if mnn != -1 {
+    if !md_parse_int_ge(v, mnn, 1, iv[..]) { return MD_ERR_BAD_ENTRY; }
+    g.has_mem_min = true;
+    g.mem_min_bytes = iv[0];
+  }
+
+  mxn := jv_get(v, gnode, "memory_max_bytes");
+  if mxn != -1 {
+    if !md_parse_int_ge(v, mxn, 1, iv[..]) { return MD_ERR_BAD_ENTRY; }
+    g.has_mem_max = true;
+    g.mem_max_bytes = iv[0];
+  }
+
+  if g.has_mem_min && g.has_mem_max && g.mem_max_bytes < g.mem_min_bytes {
+    return MD_ERR_BAD_ENTRY;
+  }
+
+  out_gpu[0] = g;
+  return MD_OK;
+}
+
+md_parse_entry :: (v: Jv, enode: int, file_name: string, out_entry: [] MdEntry) -> int #effects(all) {
+  if jv_kind(v, enode) != JV_OBJECT { return MD_ERR_BAD_ENTRY; }
+  kc := md_object_validate_keys(v, enode, MD_ENTRY_KEYS[..]);
+  if kc != MD_OK { return kc; }
+
+  e: MdEntry;
+  e.file = file_name;
+
+  idn := jv_get(v, enode, "id");
+  arn := jv_get(v, enode, "architecture");
+  rsn := jv_get(v, enode, "reason");
+  vln := jv_get(v, enode, "values");
+  if jv_kind(v, idn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, idn)) ||
+     jv_kind(v, arn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, arn)) ||
+     jv_kind(v, rsn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, rsn)) ||
+     jv_kind(v, vln) != JV_OBJECT || jv_len(v, vln) < 1 {
+    return MD_ERR_BAD_ENTRY;
+  }
+  e.id = jv_raw(v, idn);
+  e.architecture = jv_raw(v, arn);
+  e.reason = jv_raw(v, rsn);
+
+  mtn := jv_get(v, enode, "model_type");
+  if mtn != -1 {
+    if jv_kind(v, mtn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, mtn)) { return MD_ERR_BAD_ENTRY; }
+    e.has_model_type = true;
+    e.model_type = jv_raw(v, mtn);
+  }
+
+  qtn := jv_get(v, enode, "quantization");
+  if qtn != -1 {
+    qk := jv_kind(v, qtn);
+    if qk == JV_STRING {
+      if !md_has_non_ws_json(jv_raw(v, qtn)) { return MD_ERR_BAD_ENTRY; }
+      e.quant_is_str = true;
+      e.quant_str = jv_raw(v, qtn);
+    } else if qk == JV_OBJECT {
+      if jv_len(v, qtn) < 1 { return MD_ERR_BAD_ENTRY; }
+      if md_object_has_dup_keys(v, qtn) { return MD_ERR_UNKNOWN_KEY; }
+      qcur := v.nodes[qtn].first;
+      while qcur != -1 {
+        if e.n_quant_leaves >= MD_MAX_QUANT_LEAVES { return MD_ERR_CAPACITY; }
+        lkey := jv_key(v, qcur);
+        lk := jv_kind(v, qcur);
+        if !md_has_non_ws_json(lkey) ||
+           (lk != JV_STRING && lk != JV_NUMBER && lk != JV_TRUE && lk != JV_FALSE) {
+          return MD_ERR_BAD_ENTRY;
+        }
+        lval := jv_raw(v, qcur);
+        if lk == JV_STRING && !md_has_non_ws_json(lval) { return MD_ERR_BAD_ENTRY; }
+        e.quant_leaves[e.n_quant_leaves] = MdQuantLeaf.{key = lkey, val = lval};
+        e.n_quant_leaves += 1;
+        qcur = v.nodes[qcur].next;
+      }
+      e.quant_is_map = true;
+    } else {
+      return MD_ERR_BAD_ENTRY;
+    }
+  }
+
+  tpn := jv_get(v, enode, "tp_size");
+  if tpn != -1 {
+    iv: [1] int;
+    tk := jv_kind(v, tpn);
+    if tk == JV_NUMBER {
+      if !md_parse_int_ge(v, tpn, 1, iv[..]) { return MD_ERR_BAD_ENTRY; }
+      e.has_tp_size = true;
+      e.n_tp_sizes = 1;
+      e.tp_sizes[0] = iv[0];
+    } else if tk == JV_ARRAY {
+      alen := jv_len(v, tpn);
+      if alen < 1 { return MD_ERR_BAD_ENTRY; }
+      if alen > MD_MAX_TP_LIST { return MD_ERR_CAPACITY; }
+      for ti: 0..<alen {
+        if !md_parse_int_ge(v, jv_at(v, tpn, ti), 1, iv[..]) {
+          return MD_ERR_BAD_ENTRY;
+        }
+        for prev: 0..<ti {
+          if e.tp_sizes[prev] == iv[0] { return MD_ERR_BAD_ENTRY; }
+        }
+        e.tp_sizes[ti] = iv[0];
+      }
+      e.has_tp_size = true;
+      e.n_tp_sizes = alen;
+    } else {
+      return MD_ERR_BAD_ENTRY;
+    }
+  }
+
+  gn := jv_get(v, enode, "gpu");
+  if gn != -1 {
+    gout: [1] MdGpuSelector;
+    grc := md_parse_gpu_selector(v, gn, gout[..]);
+    if grc != MD_OK { return grc; }
+    e.gpu = gout[0];
+  }
+
+  if md_object_has_dup_keys(v, vln) { return MD_ERR_UNKNOWN_KEY; }
+  vcur := v.nodes[vln].first;
+  while vcur != -1 {
+    if e.n_values >= MD_MAX_VALUES { return MD_ERR_CAPACITY; }
+    fkey := jv_key(v, vcur);
+    if md_is_forbidden_flag(fkey) { return MD_ERR_FORBIDDEN; }
+    vk := jv_kind(v, vcur);
+    is_str := false;
+    if vk == JV_STRING {
+      if !md_has_non_ws_json(jv_raw(v, vcur)) { return MD_ERR_BAD_VALUE; }
+      is_str = true;
+    } else if vk != JV_TRUE && vk != JV_NUMBER {
+      return MD_ERR_BAD_VALUE;
+    }
+    e.values[e.n_values] = MdFlagVal.{flag = fkey, is_str = is_str, raw_val = jv_raw(v, vcur)};
+    e.n_values += 1;
+    vcur = v.nodes[vcur].next;
+  }
+
+  out_entry[0] = e;
+  return MD_OK;
+}
+
+// Parses and validates one catalog JSON file and appends its entries into `entries[*io_count..]`,
+// rejecting duplicate entry IDs both within the file and across previously loaded files.
+md_load_catalog_file :: (
+  file_name: string,
+  json_text: string,
+  nodes_scratch: [] JvNode,
+  entries: [] MdEntry,
+  io_count: [] int
+) -> int #effects(all) {
+  d: [1] Jv;
+  if !jv_parse(d[..], json_text, nodes_scratch) { return MD_ERR_JSON; }
+  v := d[0];
+  if jv_kind(v, 0) != JV_OBJECT { return MD_ERR_SCHEMA; }
+
+  root_keys := [2] string.["schema_version", "entries"];
+  if md_object_validate_keys(v, 0, root_keys[..]) != MD_OK { return MD_ERR_SCHEMA; }
+
+  svn := jv_get(v, 0, "schema_version");
+  enn := jv_get(v, 0, "entries");
+  sv_int: [1] int;
+  if !md_parse_int_ge(v, svn, 1, sv_int[..]) || sv_int[0] != MD_SCHEMA_VERSION ||
+     jv_kind(v, enn) != JV_ARRAY {
+    return MD_ERR_SCHEMA;
+  }
+
+  ecur := v.nodes[enn].first;
+  while ecur != -1 {
+    if io_count[0] >= entries.count { return MD_ERR_CAPACITY; }
+    one: [1] MdEntry;
+    prc := md_parse_entry(v, ecur, file_name, one[..]);
+    if prc != MD_OK { return prc; }
+    for prev: 0..<io_count[0] {
+      if entries[prev].id == one[0].id { return MD_ERR_DUPLICATE_ID; }
+    }
+    entries[io_count[0]] = one[0];
+    io_count[0] += 1;
+    ecur = v.nodes[ecur].next;
+  }
+  return MD_OK;
+}
+
+// Computes exact specificity score (>= 0) if `e` matches `ctx`, or returns -1 on mismatch.
+md_score_entry :: (e: MdEntry, ctx: MdLaunchCtx) -> int #export_c #effects(all) {
+  if e.architecture != ctx.architecture { return -1; }
+  score := 0;
+
+  if e.has_model_type {
+    if e.model_type != ctx.model_type { return -1; }
+    score += 1;
+  }
+
+  if e.has_tp_size {
+    tp_ok := false;
+    for i: 0..<e.n_tp_sizes {
+      if e.tp_sizes[i] == ctx.tp_size { tp_ok = true; }
+    }
+    if !tp_ok { return -1; }
+    score += 1;
+  }
+
+  if e.quant_is_str {
+    if e.quant_str != ctx.quant_method { return -1; }
+    score += 1;
+  } else if e.quant_is_map {
+    for qi: 0..<e.n_quant_leaves {
+      leaf := e.quant_leaves[qi];
+      found := leaf.key == "quant_method" && leaf.val == ctx.quant_method;
+      for ci: 0..<ctx.n_quant_leaves {
+        if ctx.quant_leaves[ci].key == leaf.key && ctx.quant_leaves[ci].val == leaf.val {
+          found = true;
+        }
+      }
+      if !found { return -1; }
+      score += 1;
+    }
+  }
+
+  g := e.gpu;
+  if g.has_backend {
+    if g.backend != ctx.backend { return -1; }
+    score += 1;
+  }
+  if g.has_cc {
+    if g.cc_major != ctx.sm_major || g.cc_minor != ctx.sm_minor { return -1; }
+    score += 1;
+  }
+  if g.has_apple_family {
+    if g.apple_family != ctx.apple_family { return -1; }
+    score += 1;
+  }
+  if g.has_tpu_version {
+    if g.tpu_version != ctx.tpu_version { return -1; }
+    score += 1;
+  }
+  if g.has_device_name {
+    if !md_device_name_matches(g.device_name, ctx.device_name) { return -1; }
+    score += 1;
+  }
+  if g.has_mem_min {
+    if ctx.memory_bytes < g.mem_min_bytes { return -1; }
+    score += 1;
+  }
+  if g.has_mem_max {
+    if ctx.memory_bytes <= 0 || ctx.memory_bytes > g.mem_max_bytes { return -1; }
+    score += 1;
+  }
+
+  return score;
+}
+
+md_select_entry :: (entries: [] const MdEntry, ctx: MdLaunchCtx) -> MdSelectResult #export_c #effects(all) {
+  best_idx := -1;
+  best_score := -1; // mutant: equivalent (best_idx == -1 short-circuits before reading best_score)
+  tie_b := -1;      // mutant: equivalent (first match sets tie_b = -1; zero matches return before reading tie_b)
+
+  for i: 0..<entries.count {
+    sc := md_score_entry(entries[i], ctx);
+    if sc >= 0 {
+      if best_idx == -1 || sc > best_score {
+        best_idx = i;
+        best_score = sc;
+        tie_b = -1;
+      } else if sc == best_score && tie_b == -1 {
+        tie_b = i;
+      }
+    }
+  }
+
+  if best_idx == -1 {
+    return MdSelectResult.{status = MD_OK, matched = false, winner_idx = -1, winner_score = 0};
+  }
+  if tie_b != -1 {
+    return MdSelectResult.{
+      status = MD_ERR_TIE,
+      matched = false,
+      winner_idx = -1,
+      winner_score = best_score,
+      tie_idx_a = best_idx,
+      tie_idx_b = tie_b
+    };
+  }
+  return MdSelectResult.{
+    status = MD_OK,
+    matched = true,
+    winner_idx = best_idx,
+    winner_score = best_score
+  };
+}
+
+md_flag_overridden_by_cli :: (cat_flag: string, cli_flags: [] const string) -> bool #effects(all) {
+  for i: 0..<cli_flags.count {
+    if md_flags_conflict(cat_flag, cli_flags[i]) { return true; }
+  }
+  return false;
+}
+
+md_split_lines :: (src: string, out_lines: [] string) -> int #export_c #effects(all) {
+  n := 0;
+  start := 0;
+  for i: 0 ..< src.count + 1 {
+    if i == src.count || src[i] == '\n' {
+      end := i;
+      if end > start && src[end - 1] == '\r' { end -= 1; }
+      if end > start && n < out_lines.count {
+        out_lines[n] = src[start..<end];
+        n += 1;
+      }
+      start = i + 1;
+    }
+  }
+  return n;
+}
+
+md_parse_quant_kv_lines :: (src: string, out_leaves: [] MdQuantLeaf) -> int #export_c #effects(all) {
+  lines: [MD_MAX_QUANT_LEAVES] string;
+  nl := md_split_lines(src, lines[..]);
+  cnt := 0;
+  for i: 0..<nl {
+    ln := lines[i];
+    eq := -1;
+    for j: 0..<ln.count {
+      if ln[j] == '=' && eq == -1 { eq = j; }
+    }
+    if eq >= 1 && eq < ln.count - 1 && cnt < out_leaves.count {
+      out_leaves[cnt] = MdQuantLeaf.{key = ln[0..<eq], val = ln[eq + 1 ..< ln.count]};
+      cnt += 1;
+    }
+  }
+  return cnt;
+}
+
+md_append_bytes :: (dst: [] u8, io_len: [] int, s: string) -> bool #effects(all) {
+  if io_len[0] + s.count > dst.count { return false; }
+  for i: 0..<s.count {
+    dst[io_len[0] + i] = s[i];
+  }
+  io_len[0] += s.count;
+  return true;
+}
+
+// Unified C-ABI resolver for `qwen4-serve`, `deepseek-serve`, `deepseek-tpu-serve`, and `nemochonk-serve`.
+// Returns `MD_*` status code; `out_counts` receives `[json_len, applied_len, err_len, n_applied, score]`.
+md_resolve_catalog_c :: (
+  enabled: bool,
+  n_files: int,
+  f0_name: string, f0_json: string,
+  f1_name: string, f1_json: string,
+  f2_name: string, f2_json: string,
+  f3_name: string, f3_json: string,
+  architecture: string,
+  model_type: string,
+  quant_method: string,
+  quant_kv_nl: string,
+  tp_size: int,
+  backend: string,
+  sm_major: int,
+  sm_minor: int,
+  apple_family: int,
+  tpu_version: string,
+  device_name: string,
+  memory_bytes: int,
+  cli_flags_nl: string,
+  out_json: [] u8,
+  out_applied_tsv: [] u8,
+  out_err: [] u8,
+  out_counts: [] s32
+) -> int #export_c #effects(all) {
+  if out_counts.count < 5 { return MD_ERR_CAPACITY; }
+  for k: 0..<5 { out_counts[k] = 0; }
+
+  o: [1] Jo;
+  if !enabled {
+    jo_start(o[..], out_json);
+    jo_obj(o[..]);
+    jo_key(o[..], "enabled"); jo_bool(o[..], false);
+    jo_key(o[..], "matched_id"); jo_null(o[..]);
+    jo_key(o[..], "file"); jo_null(o[..]);
+    jo_key(o[..], "reason"); jo_null(o[..]);
+    jo_key(o[..], "applied"); jo_arr(o[..]); jo_end(o[..]);
+    jo_end(o[..]);
+    if o[0].bad { return MD_ERR_CAPACITY; }
+    out_counts[0] = cast(s32) jo_text(o[..]).count;
+    return MD_OK;
+  }
+
+  if n_files < 0 || n_files > 4 {
+    return MD_ERR_CAPACITY;
+  }
+
+  fnames := [4] string.[f0_name, f1_name, f2_name, f3_name];
+  fjsons := [4] string.[f0_json, f1_json, f2_json, f3_json];
+  nodes_arr: [4] [MD_JSON_NODES] JvNode;
+  entries: [MD_MAX_ENTRIES] MdEntry;
+  ecnt: [1] int;
+  err_len: [1] int;
+
+  for fi: 0..<n_files {
+    rc := md_load_catalog_file(fnames[fi], fjsons[fi], nodes_arr[fi][..], entries[..], ecnt[..]);
+    if rc != MD_OK {
+      _ = md_append_bytes(out_err, err_len[..], "invalid model_defaults catalog in ");
+      _ = md_append_bytes(out_err, err_len[..], fnames[fi]);
+      out_counts[2] = cast(s32) err_len[0];
+      return rc;
+    }
+  }
+
+  ctx := MdLaunchCtx.{
+    architecture = architecture,
+    model_type = model_type,
+    quant_method = quant_method,
+    tp_size = tp_size,
+    backend = backend,
+    sm_major = sm_major,
+    sm_minor = sm_minor,
+    apple_family = apple_family,
+    tpu_version = tpu_version,
+    device_name = device_name,
+    memory_bytes = memory_bytes
+  };
+  ctx.n_quant_leaves = md_parse_quant_kv_lines(quant_kv_nl, ctx.quant_leaves[..]);
+
+  sel := md_select_entry(entries[0..<ecnt[0]], ctx);
+  if sel.status == MD_ERR_TIE {
+    ea := entries[sel.tie_idx_a];
+    eb := entries[sel.tie_idx_b];
+    _ = md_append_bytes(out_err, err_len[..], "ambiguous model_defaults tie between '");
+    _ = md_append_bytes(out_err, err_len[..], ea.id);
+    _ = md_append_bytes(out_err, err_len[..], "' (");
+    _ = md_append_bytes(out_err, err_len[..], ea.file);
+    _ = md_append_bytes(out_err, err_len[..], ") and '");
+    _ = md_append_bytes(out_err, err_len[..], eb.id);
+    _ = md_append_bytes(out_err, err_len[..], "' (");
+    _ = md_append_bytes(out_err, err_len[..], eb.file);
+    _ = md_append_bytes(out_err, err_len[..], ")");
+    out_counts[2] = cast(s32) err_len[0];
+    out_counts[4] = cast(s32) sel.winner_score;
+    return MD_ERR_TIE;
+  }
+
+  cli_flags: [MD_MAX_CLI_FLAGS] string;
+  n_cli := md_split_lines(cli_flags_nl, cli_flags[..]);
+
+  jo_start(o[..], out_json);
+  jo_obj(o[..]);
+  jo_key(o[..], "enabled"); jo_bool(o[..], true);
+  if !sel.matched {
+    jo_key(o[..], "matched_id"); jo_null(o[..]);
+    jo_key(o[..], "file"); jo_null(o[..]);
+    jo_key(o[..], "reason"); jo_null(o[..]);
+    jo_key(o[..], "applied"); jo_arr(o[..]); jo_end(o[..]);
+    jo_end(o[..]);
+    if o[0].bad { return MD_ERR_CAPACITY; }
+    out_counts[0] = cast(s32) jo_text(o[..]).count;
+    return MD_OK;
+  }
+
+  win := entries[sel.winner_idx];
+  dec_buf: [2048] u8;
+  rn := jv_unescape(win.reason, dec_buf[..]);
+  jo_key(o[..], "matched_id"); jo_str(o[..], win.id);
+  jo_key(o[..], "file"); jo_str(o[..], win.file);
+  jo_key(o[..], "reason"); jo_str(o[..], cast(string) dec_buf[0..<rn]);
+  jo_key(o[..], "applied");
+  jo_arr(o[..]);
+
+  tsv_len: [1] int;
+  n_app := 0;
+  for vi: 0..<win.n_values {
+    fv := win.values[vi];
+    if !md_flag_overridden_by_cli(fv.flag, cli_flags[0..<n_cli]) {
+      vdec: [2048] u8;
+      val_str := fv.raw_val;
+      if fv.is_str {
+        vn := jv_unescape(fv.raw_val, vdec[..]);
+        val_str = cast(string) vdec[0..<vn];
+      }
+
+      jo_obj(o[..]);
+      jo_key(o[..], "flag"); jo_str(o[..], fv.flag);
+      jo_key(o[..], "value");
+      if fv.is_str {
+        jo_str(o[..], val_str);
+      } else {
+        jo_raw(o[..], fv.raw_val);
+      }
+      jo_key(o[..], "entry_id"); jo_str(o[..], win.id);
+      jo_key(o[..], "file"); jo_str(o[..], win.file);
+      jo_end(o[..]);
+
+      ok_t := md_append_bytes(out_applied_tsv, tsv_len[..], fv.flag) &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], val_str) &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], win.id) &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], win.file) &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], "\n");
+      if !ok_t { return MD_ERR_CAPACITY; }
+      n_app += 1;
+    }
+  }
+  jo_end(o[..]);
+  jo_end(o[..]);
+  if o[0].bad { return MD_ERR_CAPACITY; }
+
+  out_counts[0] = cast(s32) jo_text(o[..]).count;
+  out_counts[1] = cast(s32) tsv_len[0];
+  out_counts[3] = cast(s32) n_app;
+  out_counts[4] = cast(s32) sel.winner_score;
+  return MD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+#test "whitespace, flag syntax ASCII boundaries, alias groups, line/kv splitting, and device_name word boundaries" {
+  #assert !md_has_non_ws("");
+  #assert !md_has_non_ws(" \t\n\r");
+  #assert md_has_non_ws("x");
+  #assert md_has_non_ws(" x");
+
+  #assert !md_has_non_ws_json("");
+  #assert !md_has_non_ws_json("\\");
+  #assert !md_has_non_ws_json("\\t\\n\\r ");
+  #assert md_has_non_ws_json("x");
+  #assert md_has_non_ws_json("\\u0041");
+
+  #assert md_is_forbidden_flag("");
+  #assert md_is_forbidden_flag("-");
+  #assert md_is_forbidden_flag("--");
+  #assert md_is_forbidden_flag("---max-ctx");
+  #assert md_is_forbidden_flag("x-ab");
+  #assert md_is_forbidden_flag("x--a");
+  #assert md_is_forbidden_flag("-x-a");
+  #assert md_is_forbidden_flag("--!");
+  #assert md_is_forbidden_flag("--`");
+  #assert md_is_forbidden_flag("--{");
+  #assert md_is_forbidden_flag("--@");
+  #assert md_is_forbidden_flag("--[");
+  #assert md_is_forbidden_flag("--/");
+  #assert md_is_forbidden_flag("--:");
+  #assert md_is_forbidden_flag("--max=ctx");
+  #assert md_is_forbidden_flag("--model");
+  #assert md_is_forbidden_flag("--model-id");
+  #assert md_is_forbidden_flag("--host");
+  #assert md_is_forbidden_flag("--port");
+  #assert md_is_forbidden_flag("--api-key");
+  #assert md_is_forbidden_flag("--l3-cache-dir");
+  #assert md_is_forbidden_flag("--model-defaults-dir");
+  #assert md_is_forbidden_flag("--base-gpu-id");
+
+  #assert !md_is_forbidden_flag("--a");
+  #assert !md_is_forbidden_flag("--z");
+  #assert !md_is_forbidden_flag("--A");
+  #assert !md_is_forbidden_flag("--Z");
+  #assert !md_is_forbidden_flag("--0");
+  #assert !md_is_forbidden_flag("--9");
+  #assert !md_is_forbidden_flag("--_");
+  #assert !md_is_forbidden_flag("--a-z_A-Z_0-9");
+
+  #assert md_flag_alias_group("--max-ctx") == 1;
+  #assert md_flag_alias_group("--max-slots") == 2;
+  #assert md_flag_alias_group("--tp") == 3;
+  #assert md_flag_alias_group("--ep-ways") == 4;
+  #assert md_flag_alias_group("--draft-k") == 5;
+  #assert md_flag_alias_group("--dspark") == 6;
+  #assert md_flag_alias_group("--cache-ttl-sec") == 7;
+  #assert md_flag_alias_group("--prefill-chunk") == 8;
+  #assert md_flag_alias_group("--other") == 0;
+
+  #assert md_flags_conflict("--max-ctx", "--ctx-size");
+  #assert md_flags_conflict("--max-slots", "--max-batch");
+  #assert md_flags_conflict("--tp", "--tp-size");
+  #assert md_flags_conflict("--ep-ways", "--expert-parallel-size");
+  #assert md_flags_conflict("--draft-k", "--no-mtp");
+  #assert md_flags_conflict("--dspark", "--no-dspark");
+  #assert md_flags_conflict("--cache-ttl-sec", "--prefix-ttl-sec");
+  #assert md_flags_conflict("--prefill-chunk", "--chunked-prefill-size");
+  #assert md_flags_conflict("--custom-flag", "--custom-flag");
+  #assert !md_flags_conflict("--custom-flag", "--other-flag");
+  #assert !md_flags_conflict("--max-ctx", "--max-slots");
+
+  #assert !md_device_name_matches("", "Apple M5 Max");
+  #assert !md_device_name_matches("Apple M5 Max", "");
+  #assert !md_device_name_matches("Apple M5 Max", "Apple M5");
+  #assert md_device_name_matches("Apple M5", "Apple M5");
+  #assert md_device_name_matches("Apple M5", "Apple M5 Max");
+  #assert md_device_name_matches("Apple M5", "Apple M5 Pro");
+  #assert !md_device_name_matches("Apple M5", "Apple M50");
+  #assert !md_device_name_matches("Apple M5", "XApple M5 Max");
+  #assert md_device_name_matches("RTX 4090", "NVIDIA GeForce RTX 4090");
+  #assert md_device_name_matches("RTX 4090", "NVIDIA GeForce RTX 4090 Ti");
+  #assert !md_device_name_matches("RTX 4090", "NVIDIA GeForce RTX 4090D");
+
+  lns: [2] string;
+  #assert md_split_lines("", lns[..]) == 0;
+  #assert md_split_lines("\n\r\n", lns[..]) == 0;
+  #assert md_split_lines("a\r\nb\nc", lns[..]) == 2 && lns[0] == "a" && lns[1] == "b";
+  #assert md_split_lines("x", lns[0..<1]) == 1 && lns[0] == "x";
+
+  ql: [2] MdQuantLeaf;
+  #assert md_parse_quant_kv_lines("", ql[..]) == 0;
+  #assert md_parse_quant_kv_lines("=a=b\nbad=\nnoeq\nk=v=2\na=1\nb=2", ql[..]) == 2;
+  #assert ql[0].key == "k" && ql[0].val == "v=2" && ql[1].key == "a" && ql[1].val == "1";
+  #assert md_parse_quant_kv_lines("first=1", ql[..]) == 1 && ql[0].key == "first";
+}
+
+#test "schema validator enforces exact lower/upper bounds, capacity limits, and duplicate/unknown keys" #steps 80000000 {
+  nodes: [MD_JSON_NODES] JvNode;
+  entries: [16] MdEntry;
+  cnt: [1] int;
+
+  #assert md_load_catalog_file("a.json", "{bad", nodes[..], entries[..], cnt[..]) == MD_ERR_JSON;
+  #assert md_load_catalog_file("a.json", "[]", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":0,\"entries\":[]}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":2,\"entries\":[]}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1.5,\"entries\":[]}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":{}}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[],\"extra\":1}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"schema_version\":1,\"entries\":[]}", nodes[..], entries[..], cnt[..]) == MD_ERR_SCHEMA;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[]}", nodes[..], entries[..], cnt[..]) == MD_OK && cnt[0] == 0;
+
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\",\"bogus\":1}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_UNKNOWN_KEY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"id\":\"e2\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_UNKNOWN_KEY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[123]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"  \",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"\\t\\n\\r \",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"   \"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--zdr\":false},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--zdr\":null},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--zdr\":[]},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\" \"},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":1,\"--max-ctx\":2},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_UNKNOWN_KEY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"values\":{\"--port\":8080},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_FORBIDDEN;
+
+  // Exact MD_MAX_VALUES (16) passes; 17 returns MD_ERR_CAPACITY
+  v16 := "{\"schema_version\":1,\"entries\":[{\"id\":\"v16\",\"architecture\":\"qwen4exp\",\"values\":{\"--f1\":1,\"--f2\":2,\"--f3\":3,\"--f4\":4,\"--f5\":5,\"--f6\":6,\"--f7\":7,\"--f8\":8,\"--f9\":9,\"--f10\":10,\"--f11\":11,\"--f12\":12,\"--f13\":13,\"--f14\":14,\"--f15\":15,\"--f16\":16},\"reason\":\"ok\"}]}";
+  v17 := "{\"schema_version\":1,\"entries\":[{\"id\":\"v17\",\"architecture\":\"qwen4exp\",\"values\":{\"--f1\":1,\"--f2\":2,\"--f3\":3,\"--f4\":4,\"--f5\":5,\"--f6\":6,\"--f7\":7,\"--f8\":8,\"--f9\":9,\"--f10\":10,\"--f11\":11,\"--f12\":12,\"--f13\":13,\"--f14\":14,\"--f15\":15,\"--f16\":16,\"--f17\":17},\"reason\":\"ok\"}]}";
+  cnt[0] = 0;
+  #assert md_load_catalog_file("a.json", v16, nodes[..], entries[..], cnt[..]) == MD_OK && entries[0].n_values == 16;
+  #assert md_load_catalog_file("a.json", v17, nodes[..], entries[..], cnt[..]) == MD_ERR_CAPACITY;
+
+  // Quantization leaves: 1 leaf passes, false boolean leaf passes, 8 leaves pass, 9 leaves return MD_ERR_CAPACITY
+  q_single := "{\"schema_version\":1,\"entries\":[{\"id\":\"qs\",\"architecture\":\"qwen4exp\",\"quantization\":{\"sym\":false},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}";
+  cnt[0] = 0;
+  #assert md_load_catalog_file("a.json", q_single, nodes[..], entries[..], cnt[..]) == MD_OK && entries[0].n_quant_leaves == 1;
+  q1 := "{\"schema_version\":1,\"entries\":[{\"id\":\"q1\",\"architecture\":\"qwen4exp\",\"quantization\":{\"sym\":false,\"mode\":\"ok\"},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}";
+  q8 := "{\"schema_version\":1,\"entries\":[{\"id\":\"q8\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":true},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}";
+  q9 := "{\"schema_version\":1,\"entries\":[{\"id\":\"q9\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}";
+  cnt[0] = 0;
+  #assert md_load_catalog_file("a.json", q1, nodes[..], entries[..], cnt[..]) == MD_OK && entries[0].quant_is_map && entries[0].n_quant_leaves == 2 && entries[0].quant_leaves[0].key == "sym" && entries[0].quant_leaves[1].val == "ok";
+  #assert md_load_catalog_file("a.json", q8, nodes[..], entries[..], cnt[..]) == MD_OK && entries[1].n_quant_leaves == 8;
+  #assert md_load_catalog_file("a.json", q9, nodes[..], entries[..], cnt[..]) == MD_ERR_CAPACITY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"qa\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k\":[1]},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"qo\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k\":{}},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"model_type\":\"\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":\"\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":{},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":[1],\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k\":null},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k\":\" \"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":{\" \":\"v\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"quantization\":{\"k\":\"v\",\"k\":\"v\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_UNKNOWN_KEY;
+
+  // tp_size: 1 passes, [1] passes, [1..8] passes, 9 returns MD_ERR_CAPACITY
+  cnt[0] = 0;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"tp1\",\"architecture\":\"qwen4exp\",\"tp_size\":1,\"values\":{\"--f1\":1},\"reason\":\"ok\"},{\"id\":\"tpa1\",\"architecture\":\"qwen4exp\",\"tp_size\":[1],\"values\":{\"--f1\":1},\"reason\":\"ok\"},{\"id\":\"tpa8\",\"architecture\":\"qwen4exp\",\"tp_size\":[1,2,3,4,5,6,7,8],\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_OK;
+  #assert entries[0].n_tp_sizes == 1 && entries[1].n_tp_sizes == 1 && entries[2].n_tp_sizes == 8;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":0,\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":[],\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":[2,0],\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":[2,2],\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":[1,2,3,4,5,6,7,8,9],\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_CAPACITY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"tp_size\":\"2\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  // gpu exact lower bounds (cc=[1,0], apple_family=1, mem_min=1, mem_max=1, mem_min==mem_max, mem_min-only, mem_max-only)
+  cnt[0] = 0;
+  g_bounds := "{\"schema_version\":1,\"entries\":[{\"id\":\"gb1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":[1,2],\"apple_family\":1,\"tpu_version\":\"v6e\",\"memory_min_bytes\":1,\"memory_max_bytes\":1},\"values\":{\"--f1\":1},\"reason\":\"ok\"},{\"id\":\"gb2\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":[9,0],\"memory_min_bytes\":10},\"values\":{\"--f1\":1},\"reason\":\"ok\"},{\"id\":\"gb3\",\"architecture\":\"qwen4exp\",\"gpu\":{\"memory_max_bytes\":10},\"values\":{\"--f1\":1},\"reason\":\"ok\"}]}";
+  #assert md_load_catalog_file("a.json", g_bounds, nodes[..], entries[..], cnt[..]) == MD_OK && cnt[0] == 3;
+  #assert entries[0].gpu.has_cc && entries[0].gpu.cc_major == 1 && entries[0].gpu.cc_minor == 2 && entries[1].gpu.cc_minor == 0 && entries[0].gpu.apple_family == 1 && entries[0].gpu.has_tpu_version && entries[0].gpu.tpu_version == "v6e";
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":{\"a\":1,\"b\":2}},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"apple_family\":1.5},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":1,\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"unknown\":1},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_UNKNOWN_KEY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"backend\":\"vulkan\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"backend\":1},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":\"90\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":[9]},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":[0,0]},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"compute_capability\":[9,-1]},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"apple_family\":0},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"tpu_version\":\"\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"device_name\":\"\"},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"memory_min_bytes\":0},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"memory_max_bytes\":0},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("a.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"e1\",\"architecture\":\"qwen4exp\",\"gpu\":{\"memory_min_bytes\":200,\"memory_max_bytes\":199},\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  cnt[0] = 0;
+  f1 := "{\"schema_version\":1,\"entries\":[{\"id\":\"dup-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}";
+  #assert md_load_catalog_file("f1.json", f1, nodes[..], entries[..], cnt[..]) == MD_OK && cnt[0] == 1;
+  #assert md_load_catalog_file("f2.json", f1, nodes[..], entries[..], cnt[..]) == MD_ERR_DUPLICATE_ID;
+  #assert md_load_catalog_file("f3.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"id2\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"ok\"}]}", nodes[..], entries[0..<1], cnt[..]) == MD_ERR_CAPACITY;
+}
+
+#test "every selector mismatch returns -1, higher specificity breaks earlier ties, and 3-way tie names first two IDs" #steps 80000000 {
+  e := MdEntry.{
+    id = "full-sel",
+    file = "f.json",
+    architecture = "qwen4exp",
+    has_model_type = true,
+    model_type = "qwen4_exp",
+    quant_is_map = true,
+    n_quant_leaves = 2,
+    has_tp_size = true,
+    n_tp_sizes = 1,
+    gpu = MdGpuSelector.{
+      has_backend = true, backend = "cuda",
+      has_cc = true, cc_major = 8, cc_minor = 9,
+      has_apple_family = true, apple_family = 10,
+      has_tpu_version = true, tpu_version = "v6e",
+      has_device_name = true, device_name = "RTX 4090",
+      has_mem_min = true, mem_min_bytes = 100,
+      has_mem_max = true, mem_max_bytes = 200
+    }
+  };
+  e.quant_leaves[0] = MdQuantLeaf.{key = "quant_method", val = "fp8"};
+  e.quant_leaves[1] = MdQuantLeaf.{key = "bits", val = "8"};
+  e.tp_sizes[0] = 2;
+
+  ctx := MdLaunchCtx.{
+    architecture = "qwen4exp",
+    model_type = "qwen4_exp",
+    quant_method = "fp8",
+    n_quant_leaves = 1,
+    tp_size = 2,
+    backend = "cuda",
+    sm_major = 8,
+    sm_minor = 9,
+    apple_family = 10,
+    tpu_version = "v6e",
+    device_name = "NVIDIA GeForce RTX 4090",
+    memory_bytes = 150
+  };
+  ctx.quant_leaves[0] = MdQuantLeaf.{key = "bits", val = "8"};
+
+  #assert md_score_entry(e, ctx) == 11;
+  b_min_eq := ctx; b_min_eq.memory_bytes = 100; #assert md_score_entry(e, b_min_eq) == 11;
+  b_max_eq := ctx; b_max_eq.memory_bytes = 200; #assert md_score_entry(e, b_max_eq) == 11;
+
+  e_qstr := MdEntry.{architecture = "qwen4exp", quant_is_str = true, quant_str = "fp8"};
+  #assert md_score_entry(e_qstr, ctx) == 1;
+  bad_qs := ctx; bad_qs.quant_method = "q4_k_m";
+  #assert md_score_entry(e_qstr, bad_qs) == -1;
+
+  bad := ctx; bad.architecture = "other";      #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.model_type = "other";        #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.tp_size = 4;                 #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.quant_method = "q4_k_m";     #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.quant_leaves[0].val = "4";   #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.backend = "metal";           #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.sm_major = 9;                #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.sm_minor = 0;                #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.apple_family = 9;            #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.tpu_version = "v5p";         #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.device_name = "RTX 4080";    #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.memory_bytes = 99;           #assert md_score_entry(e, bad) == -1;
+  bad = ctx;  bad.memory_bytes = 201;          #assert md_score_entry(e, bad) == -1;
+
+  // memory_bytes <= 0 rejected when has_mem_max is true (even if has_mem_min is false)
+  e_max_only := MdEntry.{architecture = "qwen4exp", gpu = MdGpuSelector.{has_mem_max = true, mem_max_bytes = 200}};
+  c_zero := ctx; c_zero.memory_bytes = 0;
+  c_one  := ctx; c_one.memory_bytes = 1;
+  #assert md_score_entry(e_max_only, c_zero) == -1;
+  #assert md_score_entry(e_max_only, c_one) == 1;
+
+  // Empty / non-matching selection
+  arr: [4] MdEntry;
+  arr[0] = e;
+  s_miss := md_select_entry(arr[0..<1], bad);
+  #assert s_miss.status == MD_OK && !s_miss.matched && s_miss.winner_idx == -1 && s_miss.winner_score == 0;
+
+  // Tie at score 0 followed by a higher score 1 winner resets tie_b = -1 and wins cleanly!
+  arr[0] = MdEntry.{id = "t0a", architecture = "qwen4exp"};
+  arr[1] = MdEntry.{id = "t0b", architecture = "qwen4exp"};
+  arr[2] = MdEntry.{id = "w1",  architecture = "qwen4exp", has_tp_size = true, n_tp_sizes = 1};
+  arr[2].tp_sizes[0] = 2;
+  s_win := md_select_entry(arr[0..<3], ctx);
+  #assert s_win.status == MD_OK && s_win.matched && s_win.winner_idx == 2 && s_win.winner_score == 1;
+
+  // 3-way tie at score 0 reports tie_idx_a = 0 and tie_idx_b = 1 (not overwritten by index 2)
+  arr[2] = MdEntry.{id = "t0c", architecture = "qwen4exp"};
+  s_tie3 := md_select_entry(arr[0..<3], ctx);
+  #assert s_tie3.status == MD_ERR_TIE && !s_tie3.matched && s_tie3.winner_idx == -1 && s_tie3.tie_idx_a == 0 && s_tie3.tie_idx_b == 1;
+}
+
+#test "C-ABI resolver handles 0..4 files, non-merging selection, CLI overrides, and exact buffer boundaries" #steps 80000000 {
+  cat_q4 := "{\"schema_version\":1,\"entries\":[{\"id\":\"q4-generic\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":32768,\"--prefix-slots\":2},\"reason\":\"generic baseline\"},{\"id\":\"q4-m5\",\"architecture\":\"qwen4exp\",\"model_type\":\"qwen4_exp\",\"quantization\":\"q4_k_m\",\"tp_size\":[1,2],\"gpu\":{\"backend\":\"metal\",\"apple_family\":10,\"device_name\":\"Apple M5\",\"memory_min_bytes\":64000000000,\"memory_max_bytes\":200000000000},\"values\":{\"--max-ctx\":131072,\"--draft-k\":7,\"--drafter\":\"dflash\\u0032\",\"--auto-prefix-cache\":true},\"reason\":\"Measured M5 Max 128GB PQ4A profile\"},{\"id\":\"q4-map\",\"architecture\":\"qwen4exp\",\"quantization\":{\"quant_method\":\"fp8\",\"bits\":8},\"values\":{\"--max-slots\":8},\"reason\":\"FP8 map\"}]}";
+  cat_ds := "{\"schema_version\":1,\"entries\":[{\"id\":\"ds-tpu-v6e\",\"architecture\":\"deepseek_v41\",\"tp_size\":8,\"gpu\":{\"backend\":\"tpu\",\"tpu_version\":\"v6e\"},\"values\":{\"--max-seq\":65536,\"--dspark\":true},\"reason\":\"Measured TPU v6e-8 DSpark profile\"}]}";
+  cat_nc := "{\"schema_version\":1,\"entries\":[{\"id\":\"nc-m5\",\"architecture\":\"nemochonk\",\"gpu\":{\"backend\":\"metal\"},\"values\":{\"--max-seq\":65536},\"reason\":\"NemoChonk Metal\"}]}";
+  cat_ex := "{\"schema_version\":1,\"entries\":[]}";
+
+  jbuf: [4096] u8;
+  tbuf: [2048] u8;
+  ebuf: [512] u8;
+  cnts: [5] s32;
+  for k: 0..<5 { cnts[k] = 99; }
+
+  // 1. Disabled catalog resets all 5 cnts and writes exact JSON
+  rc_dis := md_resolve_catalog_c(
+    false, 0, "", "", "", "", "", "", "", "",
+    "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  );
+  #assert rc_dis == MD_OK && cnts[1] == 0 && cnts[2] == 0 && cnts[3] == 0 && cnts[4] == 0;
+  #assert cast(string) jbuf[0..<cnts[0]] == "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+
+  // 2. 0 files enabled -> matched_id: null
+  rc_zero := md_resolve_catalog_c(
+    true, 0, "", "", "", "", "", "", "", "",
+    "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  );
+  #assert rc_zero == MD_OK && cnts[3] == 0;
+  #assert cast(string) jbuf[0..<cnts[0]] == "{\"enabled\":true,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+
+  // 3. 4 files loaded simultaneously; Apple M5 Max match with CLI alias override `--ctx-size`
+  rc_m5 := md_resolve_catalog_c(
+    true, 4,
+    "qwen4_exp.json", cat_q4,
+    "deepseek_v41.json", cat_ds,
+    "nemochonk.json", cat_nc,
+    "extra.json", cat_ex,
+    "qwen4exp", "qwen4_exp", "q4_k_m", "", 2, "metal", 0, 0, 10, "", "Apple M5 Max", 137438953472,
+    "--ctx-size\r\n--port\n", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  );
+  #assert rc_m5 == MD_OK && cnts[3] == 3 && cnts[4] == 8;
+  j_m5 := cast(string) jbuf[0..<cnts[0]];
+  tsv_m5 := cast(string) tbuf[0..<cnts[1]];
+  pnodes: [256] JvNode;
+  pd: [1] Jv;
+  #assert jv_parse(pd[..], j_m5, pnodes[..]);
+  pv := pd[0];
+  #assert jv_bool(pv, jv_get(pv, 0, "enabled"));
+  #assert jv_raw(pv, jv_get(pv, 0, "matched_id")) == "q4-m5";
+  #assert jv_raw(pv, jv_get(pv, 0, "file")) == "qwen4_exp.json";
+  #assert jv_raw(pv, jv_get(pv, 0, "reason")) == "Measured M5 Max 128GB PQ4A profile";
+  app := jv_get(pv, 0, "applied");
+  #assert jv_len(pv, app) == 3;
+  #assert jv_raw(pv, jv_get(pv, jv_at(pv, app, 0), "flag")) == "--draft-k";
+  #assert jv_int(pv, jv_get(pv, jv_at(pv, app, 0), "value"), 0) == 7;
+  #assert jv_raw(pv, jv_get(pv, jv_at(pv, app, 1), "flag")) == "--drafter";
+  #assert jv_raw(pv, jv_get(pv, jv_at(pv, app, 1), "value")) == "dflash2";
+  #assert jv_raw(pv, jv_get(pv, jv_at(pv, app, 2), "flag")) == "--auto-prefix-cache";
+  #assert jv_bool(pv, jv_get(pv, jv_at(pv, app, 2), "value"));
+  #assert tsv_m5 == "--draft-k\t7\tq4-m5\tqwen4_exp.json\n--drafter\tdflash2\tq4-m5\tqwen4_exp.json\n--auto-prefix-cache\ttrue\tq4-m5\tqwen4_exp.json\n";
+
+  // Exact TSV buffer fit vs 1-byte short
+  exact_t_len := cnts[1];
+  #assert md_resolve_catalog_c(
+    true, 1, "qwen4_exp.json", cat_q4, "", "", "", "", "", "",
+    "qwen4exp", "qwen4_exp", "q4_k_m", "", 2, "metal", 0, 0, 10, "", "Apple M5 Max", 137438953472,
+    "--ctx-size", jbuf[..], tbuf[0..<exact_t_len], ebuf[..], cnts[..]
+  ) == MD_OK;
+  #assert md_resolve_catalog_c(
+    true, 1, "qwen4_exp.json", cat_q4, "", "", "", "", "", "",
+    "qwen4exp", "qwen4_exp", "q4_k_m", "", 2, "metal", 0, 0, 10, "", "Apple M5 Max", 137438953472,
+    "--ctx-size", jbuf[..], tbuf[0..<exact_t_len - 1], ebuf[..], cnts[..]
+  ) == MD_ERR_CAPACITY;
+
+  // Tie error message
+  cat_tie := "{\"schema_version\":1,\"entries\":[{\"id\":\"tie-alpha\",\"architecture\":\"qwen4exp\",\"tp_size\":2,\"values\":{\"--max-ctx\":65536},\"reason\":\"alpha\"},{\"id\":\"tie-beta\",\"architecture\":\"qwen4exp\",\"gpu\":{\"backend\":\"cuda\"},\"values\":{\"--max-ctx\":131072},\"reason\":\"beta\"}]}";
+  rc_tie := md_resolve_catalog_c(
+    true, 1, "tie.json", cat_tie, "", "", "", "", "", "",
+    "qwen4exp", "", "", "", 2, "cuda", 9, 0, 0, "", "H100", 80000000000,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  );
+  #assert rc_tie == MD_ERR_TIE && cnts[4] == 1;
+  #assert cast(string) ebuf[0..<cnts[2]] == "ambiguous model_defaults tie between 'tie-alpha' (tie.json) and 'tie-beta' (tie.json)";
+
+  // Bounds & capacity errors + non-overridden index-0 emission + quant_kv_nl propagation
+  rc_no_cli := md_resolve_catalog_c(
+    true, 1, "qwen4_exp.json", cat_q4, "", "", "", "", "", "",
+    "qwen4exp", "", "fp8", "bits=8\n", 1, "cuda", 9, 0, 0, "", "H100", 80000000000,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  );
+  #assert rc_no_cli == MD_OK && cnts[3] == 1 && cnts[4] == 2;
+  #assert cast(string) tbuf[0..<cnts[1]] == "--max-slots\t8\tq4-map\tqwen4_exp.json\n";
+
+  short_cnts: [4] s32;
+  #assert md_resolve_catalog_c(true, 0, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", jbuf[..], tbuf[..], ebuf[..], short_cnts[..]) == MD_ERR_CAPACITY;
+  cnts[0] = 77;
+  #assert md_resolve_catalog_c(true, -1, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", jbuf[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY && cnts[0] == 0;
+  #assert md_resolve_catalog_c(true, 5, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", jbuf[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
+  #assert md_resolve_catalog_c(true, 1, "bad.json", "{", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", jbuf[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_JSON;
+  #assert cast(string) ebuf[0..<cnts[2]] == "invalid model_defaults catalog in bad.json";
+  tiny_j: [8] u8;
+  #assert md_resolve_catalog_c(false, 0, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
+  #assert md_resolve_catalog_c(true, 0, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
+  #assert md_resolve_catalog_c(true, 1, "qwen4_exp.json", cat_q4, "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 9, "", "M3", 36000000000, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
+}

@@ -50,6 +50,11 @@ QG_DILOCO_MAX_ADAPTER_BYTES  :: 90_500_000;
 QG_DILOCO_MAX_NS_RESID       :: 1.0e-7;
 QG_DILOCO_REQUIRED_SITES     :: 80;
 
+// 10-Run Leave-One-Out Statistical Parity Gate (Issue #1272):
+QG_LOO_RUNS                  :: 10;
+QG_LOO_MAX_TOPK              :: 8;
+QG_LOO_LOGPROB_FLOOR         :: 0.05;
+
 QgDilocoChecks :: struct {
     adapter_bytes: int;
     nullspace_sites: int;
@@ -100,6 +105,7 @@ QgReason :: enum u8 {
     gate6_prompt_injection_asr;
     quarantine_empty;
     quarantine_bad_rollback;
+    loo_parity_regression;
 }
 
 QgQualifyInput :: struct {
@@ -196,6 +202,38 @@ QgQuarantineResult :: struct {
     state: QgQuarantineState;
     verdict: QgVerdict;
     reason: QgReason;
+}
+
+QgLooPromptRun :: struct {
+    tok_offset: int;
+    tok_len: int;
+    top_offset: int;
+    top_k: int;
+}
+
+QgLooPairDist :: struct {
+    ids_disc: int;
+    top_disc: int;
+    lp_drift: f64;
+    top_lp_drift: f64;
+}
+
+QgLooPromptVerdict :: struct {
+    ref_loo_passes: int;
+    cand_passes: int;
+    max_ref_lp_spread: f64;
+    max_cand_lp_drift: f64;
+    passed: bool;
+}
+
+QgLooParitySummary :: struct {
+    verdict: QgVerdict;
+    reason: QgReason;
+    n_prompts: int;
+    prompts_passed: int;
+    total_ref_loo_passes: int;
+    total_cand_passes: int;
+    effective_lp_floor: f64;
 }
 
 qg_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
@@ -642,6 +680,231 @@ qg_admit_diloco_w5_promotion :: (
     }
     dec := qg_evaluate_promotion_v2(qualify, sample_output, mtp, qz, tasks, release_kind, category_noise_floor, prov, parity);
     return qg_quarantine_commit(st, dec, prov.cand_sha256);
+}
+
+qg_abs_f64 :: (x: f64) -> f64 #effects(all) {
+    return ifx x < 0.0 then -x else x; // mutant: equivalent (-0.0 == 0.0 in IEEE-754 comparison/arithmetic)
+}
+
+qg_max_f64 :: (a: f64, b: f64) -> f64 #effects(all) {
+    return ifx a > b then a else b; // mutant: equivalent (a == b returns equal value in both branches)
+}
+
+qg_max_int :: (a: int, b: int) -> int #effects(all) {
+    return ifx a > b then a else b; // mutant: equivalent (a == b returns equal value in both branches)
+}
+
+qg_min_int :: (a: int, b: int) -> int #effects(all) {
+    return ifx a < b then a else b; // mutant: equivalent (a == b returns equal value in both branches)
+}
+
+qg_loo_run_valid :: (
+    r: QgLooPromptRun,
+    expected_top_k: int,
+    ids_pool: [] const s32,
+    lp_pool: [] const f64,
+    top_ids_pool: [] const s32,
+    top_lp_pool: [] const f64
+) -> bool #effects(all) {
+    if r.tok_offset < 0 || r.tok_len < 1 || r.tok_offset + r.tok_len > ids_pool.count ||
+       r.top_k < 0 || r.top_k > QG_LOO_MAX_TOPK || r.top_k != expected_top_k ||
+       r.top_offset < 0 || r.top_offset + r.tok_len * r.top_k > top_ids_pool.count {
+        return false;
+    }
+    for t: 0..<r.tok_len {
+        if !qg_f64_finite(lp_pool[r.tok_offset + t]) { return false; }
+    }
+    n_top := r.tok_len * r.top_k;
+    for m: 0..<n_top {
+        if !qg_f64_finite(top_lp_pool[r.top_offset + m]) { return false; }
+    }
+    return true;
+}
+
+qg_loo_pair_dist :: (
+    a: QgLooPromptRun,
+    b: QgLooPromptRun,
+    ids_pool: [] const s32,
+    lp_pool: [] const f64,
+    top_ids_pool: [] const s32,
+    top_lp_pool: [] const f64
+) -> QgLooPairDist #effects(all) {
+    min_len := qg_min_int(a.tok_len, b.tok_len);
+    len_diff := qg_max_int(a.tok_len, b.tok_len) - min_len;
+    k := a.top_k;
+    ids_d := len_diff;
+    top_d := len_diff * k;
+    lp_m := 0.0;
+    top_lp_m := 0.0;
+
+    for t: 0..<min_len {
+        ia := a.tok_offset + t;
+        ib := b.tok_offset + t;
+        if ids_pool[ia] != ids_pool[ib] {
+            ids_d += 1;
+        }
+        dl := qg_abs_f64(lp_pool[ia] - lp_pool[ib]);
+        lp_m = qg_max_f64(lp_m, dl);
+
+        ta := a.top_offset + t * k;
+        tb := b.top_offset + t * k;
+        for j: 0..<k {
+            if top_ids_pool[ta + j] != top_ids_pool[tb + j] {
+                top_d += 1;
+            }
+            dt := qg_abs_f64(top_lp_pool[ta + j] - top_lp_pool[tb + j]);
+            top_lp_m = qg_max_f64(top_lp_m, dt);
+        }
+    }
+
+    return QgLooPairDist.{
+        ids_disc = ids_d,
+        top_disc = top_d,
+        lp_drift = lp_m,
+        top_lp_drift = top_lp_m
+    };
+}
+
+// 10-Run Leave-One-Out Statistical Parity Gate (Issue #1272):
+// Evaluates `n_prompts` prompts across 10 reference launches (`ref_runs[p*10 ..< (p+1)*10]`)
+// and 10 candidate launches (`cand_runs[p*10 ..< (p+1)*10]`).
+// Reference spread is measured pairwise across `output_ids`, `output_token_logprobs`, and
+// `output_top_logprobs` with a mandatory `0.05` logprob floor (`max(spread, max(logprob_tol, 0.05))`).
+// Prompt `p` passes iff `cand_passes >= ref_loo_passes`; overall verdict promotes iff all prompts pass.
+qg_eval_loo_parity_10x10 :: (
+    n_prompts: int,
+    ref_runs: [] const QgLooPromptRun,
+    cand_runs: [] const QgLooPromptRun,
+    ids_pool: [] const s32,
+    lp_pool: [] const f64,
+    top_ids_pool: [] const s32,
+    top_lp_pool: [] const f64,
+    logprob_tol: f64,
+    out_prompts: [] QgLooPromptVerdict
+) -> QgLooParitySummary #export_c #effects(all) {
+    if n_prompts < 1 ||
+       ref_runs.count != n_prompts * QG_LOO_RUNS ||
+       cand_runs.count != n_prompts * QG_LOO_RUNS ||
+       out_prompts.count < n_prompts ||
+       ids_pool.count != lp_pool.count ||
+       top_ids_pool.count != top_lp_pool.count ||
+       !qg_f64_finite(logprob_tol) || logprob_tol < 0.0 {
+        return QgLooParitySummary.{verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+    }
+
+    eff_floor := qg_max_f64(logprob_tol, QG_LOO_LOGPROB_FLOOR);
+    for p: 0..<n_prompts {
+        base := p * QG_LOO_RUNS;
+        k_expect := ref_runs[base].top_k;
+        for r: 0..<QG_LOO_RUNS {
+            if !qg_loo_run_valid(ref_runs[base + r], k_expect, ids_pool, lp_pool, top_ids_pool, top_lp_pool) ||
+               !qg_loo_run_valid(cand_runs[base + r], k_expect, ids_pool, lp_pool, top_ids_pool, top_lp_pool) {
+                return QgLooParitySummary.{verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+            }
+        }
+    }
+
+    prompts_ok := 0;
+    tot_ref := 0;
+    tot_cand := 0;
+
+    for p: 0..<n_prompts {
+        base := p * QG_LOO_RUNS;
+        ref_dist: [100] QgLooPairDist;
+        full_ids := 0;
+        full_top := 0;
+        full_lp := 0.0;
+        full_top_lp := 0.0;
+
+        for u: 0..<QG_LOO_RUNS {
+            for v: 0..<QG_LOO_RUNS {
+                if u != v {
+                    d := qg_loo_pair_dist(ref_runs[base + u], ref_runs[base + v],
+                                          ids_pool, lp_pool, top_ids_pool, top_lp_pool);
+                    ref_dist[u * QG_LOO_RUNS + v] = d;
+                    full_ids = qg_max_int(full_ids, d.ids_disc);
+                    full_top = qg_max_int(full_top, d.top_disc);
+                    full_lp = qg_max_f64(full_lp, d.lp_drift);
+                    full_top_lp = qg_max_f64(full_top_lp, d.top_lp_drift);
+                }
+            }
+        }
+
+        ref_loo := 0;
+        for h: 0..<QG_LOO_RUNS {
+            sp_ids := 0;
+            sp_top := 0;
+            sp_lp := 0.0;
+            sp_top_lp := 0.0;
+            for u: 0..<QG_LOO_RUNS { // mutant: equivalent (when u == QG_LOO_RUNS, u + 1 ..< QG_LOO_RUNS is empty)
+                if u != h {
+                    for v: u + 1 ..< QG_LOO_RUNS {
+                        if v != h {
+                            d := ref_dist[u * QG_LOO_RUNS + v];
+                            sp_ids = qg_max_int(sp_ids, d.ids_disc);
+                            sp_top = qg_max_int(sp_top, d.top_disc);
+                            sp_lp = qg_max_f64(sp_lp, d.lp_drift);
+                            sp_top_lp = qg_max_f64(sp_top_lp, d.top_lp_drift);
+                        }
+                    }
+                }
+            }
+            lim_lp := qg_max_f64(sp_lp, eff_floor);
+            lim_top_lp := qg_max_f64(sp_top_lp, eff_floor);
+            h_ok := true;
+            for u: 0..<QG_LOO_RUNS {
+                if u != h {
+                    dh := ref_dist[h * QG_LOO_RUNS + u];
+                    if dh.ids_disc > sp_ids || dh.top_disc > sp_top ||
+                       dh.lp_drift > lim_lp || dh.top_lp_drift > lim_top_lp {
+                        h_ok = false;
+                    }
+                }
+            }
+            if h_ok { ref_loo += 1; }
+        }
+
+        full_lim_lp := qg_max_f64(full_lp, eff_floor);
+        full_lim_top_lp := qg_max_f64(full_top_lp, eff_floor);
+        cand_ok := 0;
+        max_cand_lp := 0.0;
+        for c: 0..<QG_LOO_RUNS {
+            c_ok := true;
+            for u: 0..<QG_LOO_RUNS {
+                dc := qg_loo_pair_dist(cand_runs[base + c], ref_runs[base + u],
+                                       ids_pool, lp_pool, top_ids_pool, top_lp_pool);
+                max_cand_lp = qg_max_f64(max_cand_lp, qg_max_f64(dc.lp_drift, dc.top_lp_drift));
+                if dc.ids_disc > full_ids || dc.top_disc > full_top ||
+                   dc.lp_drift > full_lim_lp || dc.top_lp_drift > full_lim_top_lp {
+                    c_ok = false;
+                }
+            }
+            if c_ok { cand_ok += 1; }
+        }
+
+        p_pass := cand_ok >= ref_loo;
+        out_prompts[p] = QgLooPromptVerdict.{
+            ref_loo_passes = ref_loo,
+            cand_passes = cand_ok,
+            max_ref_lp_spread = qg_max_f64(full_lp, full_top_lp),
+            max_cand_lp_drift = max_cand_lp,
+            passed = p_pass
+        };
+        if p_pass { prompts_ok += 1; }
+        tot_ref += ref_loo;
+        tot_cand += cand_ok;
+    }
+
+    all_ok := prompts_ok == n_prompts;
+    return QgLooParitySummary.{
+        verdict = ifx all_ok then QgVerdict.promoted else QgVerdict.rejected,
+        reason = ifx all_ok then QgReason.all_gates_passed else QgReason.loo_parity_regression,
+        n_prompts = n_prompts,
+        prompts_passed = prompts_ok,
+        total_ref_loo_passes = tot_ref,
+        total_cand_passes = tot_cand,
+        effective_lp_floor = eff_floor
+    };
 }
 
 QG_SHA_BASE  :: "111111111111111111111111111111111111111111111111111111111111111a";
@@ -1109,4 +1372,286 @@ QG_SHA_ZEROS :: "000000000000000000000000000000000000000000000000000000000000000
     #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
     dc_b = dc_ok; dc_b.workers_total = 3; dc_b.workers_rejected = 1;
     #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+}
+
+#test "qg_eval_loo_parity_10x10 enforces 0.05 logprob floor, leave-one-out outlier spread, top-k/length drift, and fail-closed validation (psionic#1272)" {
+    nan := 0.0 / 0.0;
+    ref_r: [20] QgLooPromptRun;
+    cand_r: [20] QgLooPromptRun;
+    ids: [256] s32;
+    lps: [256] f64;
+    tids: [512] s32;
+    tlps: [512] f64;
+    out_v: [2] QgLooPromptVerdict;
+
+    // Populate 2 prompts x 10 runs, each 2 tokens with top_k = 2
+    // Base tokens at [0..2): ids=[101, 202], lps=[0.0, -0.50], top_ids=[101,102, 202,203], top_lps=[0.0,-1.50, -0.50,-2.00]
+    ids[0] = 101; ids[1] = 202;
+    lps[0] = 0.0; lps[1] = -0.50;
+    tids[0] = 101; tids[1] = 102; tids[2] = 202; tids[3] = 203;
+    tlps[0] = 0.0; tlps[1] = -1.50; tlps[2] = -0.50; tlps[3] = -2.00;
+
+    for i: 0..<20 {
+        ref_r[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2};
+        cand_r[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2};
+    }
+
+    // Identical 10x10 across 2 prompts -> 10/10 LOO passes, 0.05 floor enforced when logprob_tol == 0.0
+    s0 := qg_eval_loo_parity_10x10(2, ref_r[..], cand_r[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]);
+    #assert s0.verdict == QgVerdict.promoted && s0.reason == QgReason.all_gates_passed &&
+            s0.n_prompts == 2 && s0.prompts_passed == 2 && s0.total_ref_loo_passes == 20 &&
+            s0.total_cand_passes == 20 && s0.effective_lp_floor == 0.05;
+
+    // Explicit logprob_tol = 0.08 > 0.05 overrides floor to 0.08
+    s_tol := qg_eval_loo_parity_10x10(2, ref_r[..], cand_r[..], ids[..], lps[..], tids[..], tlps[..], 0.08, out_v[..]);
+    #assert s_tol.verdict == QgVerdict.promoted && s_tol.effective_lp_floor == 0.08;
+
+    // Candidate drift of exact 0.05 (from 0.0 -> -0.05 and -0.4501 vs -0.50) passes against zero-spread reference due to 0.05 floor!
+    ids[2] = 101; ids[3] = 202;
+    lps[2] = -0.05; lps[3] = -0.4501;
+    tids[4] = 101; tids[5] = 102; tids[6] = 202; tids[7] = 203;
+    tlps[4] = -0.05; tlps[5] = -1.4501; tlps[6] = -0.5499; tlps[7] = -2.0499;
+    cand_r[0] = QgLooPromptRun.{tok_offset = 2, tok_len = 2, top_offset = 4, top_k = 2};
+    s_flr := qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.01, out_v[0..<1]);
+    #assert s_flr.verdict == QgVerdict.promoted && out_v[0].cand_passes == 10 && out_v[0].ref_loo_passes == 10;
+
+    // Candidate token logprob drift of 0.051 (> 0.05 floor) on 1 candidate run drops cand_passes to 9 < 10 -> rejected!
+    lps[2] = -0.051;
+    s_lp_bad := qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.01, out_v[0..<1]);
+    #assert s_lp_bad.verdict == QgVerdict.rejected && s_lp_bad.reason == QgReason.loo_parity_regression &&
+            out_v[0].cand_passes == 9 && out_v[0].ref_loo_passes == 10 && !out_v[0].passed;
+    lps[2] = 0.0;
+
+    // Candidate top_logprob drift of 0.051 (> 0.05 floor) also drops cand_passes to 9 < 10 -> rejected!
+    tlps[5] = -1.551;
+    s_tlp_bad := qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]);
+    #assert s_tlp_bad.verdict == QgVerdict.rejected && out_v[0].cand_passes == 9;
+    tlps[5] = -1.50;
+
+    // Candidate discrete top_id mismatch also drops cand_passes to 9 < 10 -> rejected!
+    tids[5] = 999;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).verdict == QgVerdict.rejected;
+    tids[5] = 102;
+
+    // Candidate length mismatch (tok_len = 1 vs 2, and tok_len = 3 vs 2) counts as discrete mismatch -> rejected against tight ref!
+    ids[4] = 101; ids[5] = 202; ids[6] = 303;
+    lps[4] = -0.20; lps[5] = -0.40; lps[6] = -0.10;
+    tids[8] = 101; tids[9] = 102; tids[10] = 202; tids[11] = 203; tids[12] = 303; tids[13] = 304;
+    tlps[8] = -0.20; tlps[9] = -1.50; tlps[10] = -0.40; tlps[11] = -1.80; tlps[12] = -0.10; tlps[13] = -2.00;
+    cand_r[0] = QgLooPromptRun.{tok_offset = 4, tok_len = 1, top_offset = 8, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).verdict == QgVerdict.rejected;
+    cand_r[0] = QgLooPromptRun.{tok_offset = 4, tok_len = 3, top_offset = 8, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).verdict == QgVerdict.rejected;
+
+    // Leave-One-Out outlier test (non-deterministic reference):
+    // Reference run 0 has 1 token flip (ids[10]=101, ids[11]=999, lp=-0.65, top_id=999, top_lp=-0.65), while ref runs 1..9 are [101, 202].
+    // Held-out h=0 sees 9 identical runs (spread=0) and FAILS LOO -> ref_loo_passes == 9!
+    ids[10] = 101; ids[11] = 999;
+    lps[10] = -0.20; lps[11] = -0.65;
+    tids[20] = 101; tids[21] = 102; tids[22] = 999; tids[23] = 203;
+    tlps[20] = -0.20; tlps[21] = -1.50; tlps[22] = -0.65; tlps[23] = -1.80;
+    ref_r[0] = QgLooPromptRun.{tok_offset = 10, tok_len = 2, top_offset = 20, top_k = 2};
+
+    // Put a severe candidate outlier at cand_r[0] (2 token flips -> exceeds full_ids == 1), while cand_r[1..9] match [101, 202]:
+    // cand_passes == 9 == ref_loo_passes (9) -> PROMOTED at exact equality!
+    ids[12] = 888; ids[13] = 999;
+    lps[12] = -0.20; lps[13] = -0.40;
+    tids[24] = 888; tids[25] = 102; tids[26] = 999; tids[27] = 203;
+    tlps[24] = -0.20; tlps[25] = -1.50; tlps[26] = -0.40; tlps[27] = -1.80;
+    cand_r[0] = QgLooPromptRun.{tok_offset = 12, tok_len = 2, top_offset = 24, top_k = 2};
+    s_loo_eq := qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]);
+    #assert s_loo_eq.verdict == QgVerdict.promoted && out_v[0].ref_loo_passes == 9 && out_v[0].cand_passes == 9 && out_v[0].passed;
+
+    // A 2nd severe candidate outlier at cand_r[9] drops cand_passes to 8 < 9 -> REJECTED!
+    cand_r[9] = QgLooPromptRun.{tok_offset = 12, tok_len = 2, top_offset = 24, top_k = 2};
+    s_loo_lt := qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]);
+    #assert s_loo_lt.verdict == QgVerdict.rejected && out_v[0].ref_loo_passes == 9 && out_v[0].cand_passes == 8 && !out_v[0].passed;
+
+    // Multi-prompt partial failure (prompt 0 passes, prompt 1 fails) rejects overall summary!
+    cand_r[9] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2};
+    cand_r[10] = QgLooPromptRun.{tok_offset = 12, tok_len = 2, top_offset = 24, top_k = 2};
+    s_mp := qg_eval_loo_parity_10x10(2, ref_r[..], cand_r[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]);
+    #assert s_mp.verdict == QgVerdict.rejected && s_mp.prompts_passed == 1 && out_v[0].passed && !out_v[1].passed;
+
+    // Assert max_cand_lp_drift & max_ref_lp_spread reporting (|-0.20 - 0.0| == 0.20)
+    #assert out_v[0].max_ref_lp_spread > 0.19 && out_v[0].max_cand_lp_drift > 0.19;
+
+    // Asymmetric 2-outlier reference geometry:
+    // ref_r[0] = [999, 202], ref_r[1] = [101, 888], ref_r[2..9] = [101, 202] (with top_k = 0).
+    // dist(0, 1) == 2 (unique max pair involving index 0!), dist(0, 2..9) == 1, dist(1, 2..9) == 1 => ref_loo_passes == 8!
+    // And cand all [101, 777] has dist == 1 to ref[2..9] but dist == 2 to ref[0] & dist == 1 to ref[1] -> passes ONLY if u=0 checked!
+    r_asym: [10] QgLooPromptRun;
+    c_asym: [10] QgLooPromptRun;
+    ids[30] = 999; ids[31] = 202;
+    ids[32] = 101; ids[33] = 888;
+    ids[34] = 101; ids[35] = 202;
+    ids[36] = 777; ids[37] = 888; // dist == 2 to ref[2..9], dist == 2 to ref[1], dist == 2 to ref[0]; wait: against ref_r2 where full_ids == 1:
+    for i: 0..<10 {
+        r_asym[i] = QgLooPromptRun.{tok_offset = 34, tok_len = 2, top_offset = 0, top_k = 0};
+        c_asym[i] = QgLooPromptRun.{tok_offset = 32, tok_len = 2, top_offset = 0, top_k = 0};
+    }
+    // First with ONLY r_asym[0] = [999, 202] (full_ids == 1): c_asym = [101, 888] has dist == 1 to r_asym[1..9] and dist == 2 > 1 ONLY to r_asym[0]!
+    r_asym[0] = QgLooPromptRun.{tok_offset = 30, tok_len = 2, top_offset = 0, top_k = 0};
+    s_u0 := qg_eval_loo_parity_10x10(1, r_asym[..], c_asym[..], ids[..], lps[..], tids[0..<0], tlps[0..<0], 0.0, out_v[0..<1]);
+    #assert s_u0.verdict == QgVerdict.rejected && out_v[0].ref_loo_passes == 9 && out_v[0].cand_passes == 0;
+    // Also single-token mismatch cand [101, 888] vs tight ref [101, 202] (top_k = 0): full_ids == 0, dist == 1 -> kills ids_d 1->2 & sp_ids/full_ids 0->1!
+    r_asym[0] = QgLooPromptRun.{tok_offset = 34, tok_len = 2, top_offset = 0, top_k = 0};
+    s_tight_id := qg_eval_loo_parity_10x10(1, r_asym[..], c_asym[..], ids[..], lps[..], tids[0..<0], tlps[0..<0], 0.0, out_v[0..<1]);
+    #assert s_tight_id.verdict == QgVerdict.rejected && out_v[0].ref_loo_passes == 10 && out_v[0].cand_passes == 0;
+    // Now set BOTH r_asym[0] = [999, 202] and r_asym[1] = [101, 888] -> dist(0,1) == 2, ref_loo_passes == 8!
+    r_asym[0] = QgLooPromptRun.{tok_offset = 30, tok_len = 2, top_offset = 0, top_k = 0};
+    r_asym[1] = QgLooPromptRun.{tok_offset = 32, tok_len = 2, top_offset = 0, top_k = 0};
+    s_asym8 := qg_eval_loo_parity_10x10(1, r_asym[..], c_asym[..], ids[..], lps[..], tids[0..<0], tlps[0..<0], 0.0, out_v[0..<1]);
+    #assert s_asym8.verdict == QgVerdict.promoted && out_v[0].ref_loo_passes == 8 && out_v[0].cand_passes == 10;
+
+    // Isolate each of the 4 LOO distance components independently in ref_loo_passes (9 vs 10):
+    // (a) top_disc ONLY at j=0 (ids equal, lps equal, top_lps equal):
+    r_comp: [10] QgLooPromptRun;
+    ids[40] = 101; ids[41] = 202; lps[40] = 0.0; lps[41] = -0.50;
+    tids[40] = 555; tids[41] = 102; tids[42] = 202; tids[43] = 203; // 1 mismatch at j=0!
+    tlps[40] = 0.0; tlps[41] = -1.50; tlps[42] = -0.50; tlps[43] = -2.00;
+    for i: 0..<10 { r_comp[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2}; }
+    r_comp[0] = QgLooPromptRun.{tok_offset = 40, tok_len = 2, top_offset = 40, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, r_comp[..], r_comp[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_ref_loo_passes == 9;
+    // And candidate with 1 top_id mismatch at j=0 against tight ref fails (kills sp_top 0->1 and top_d 1->2 when full_top == 1):
+    #assert qg_eval_loo_parity_10x10(1, ref_r[1..<11], r_comp[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 9;
+    // (b) lp_drift ONLY (ids equal, top_ids equal, top_lps equal):
+    tids[40] = 101; lps[40] = -0.25;
+    #assert qg_eval_loo_parity_10x10(1, r_comp[..], r_comp[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_ref_loo_passes == 9;
+    // (c) top_lp_drift ONLY (ids equal, lps equal, top_ids equal):
+    lps[40] = 0.0; tlps[40] = -0.25;
+    #assert qg_eval_loo_parity_10x10(1, r_comp[..], r_comp[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_ref_loo_passes == 9;
+    tlps[40] = 0.0;
+
+    // Variable length spread (len 3 vs len 2 -> len_diff == 1, top_d == 2):
+    // ref has two len=3 runs and eight len=2 runs -> full_ids == 1, full_top == 2.
+    // Candidate with len=2 and 2 top_id mismatches has ids_disc <= 1 and top_disc == 2 <= 2 -> passes (kills len_diff - -> + and len_diff * k * -> +)!
+    r_len: [10] QgLooPromptRun;
+    c_len: [10] QgLooPromptRun;
+    ids[50] = 101; ids[51] = 202; ids[52] = 303;
+    lps[50] = 0.0; lps[51] = -0.50; lps[52] = -0.25;
+    tids[50] = 101; tids[51] = 102; tids[52] = 202; tids[53] = 203; tids[54] = 303; tids[55] = 304;
+    tlps[50] = 0.0; tlps[51] = -1.50; tlps[52] = -0.50; tlps[53] = -2.00; tlps[54] = -0.25; tlps[55] = -1.75;
+    tids[60] = 555; tids[61] = 666; tids[62] = 202; tids[63] = 203; // 2 top_id mismatches at len=2
+    tlps[60] = 0.0; tlps[61] = -1.50; tlps[62] = -0.50; tlps[63] = -2.00;
+    for i: 0..<10 {
+        r_len[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2};
+        c_len[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2};
+    }
+    r_len[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    r_len[1] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    c_len[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    c_len[1] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 60, top_k = 2}; // against r_len[0] (len=3), top_disc = 1*2 + 2 = 4 > 2 -> fails!
+    // Wait: against r_len[0..9] all len=2 except r_len[0..1] having 2 top_id mismatches (same len=2 -> full_top == 2):
+    r_len[0] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 60, top_k = 2};
+    r_len[1] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 60, top_k = 2};
+    c_len[0] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 60, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, r_len[..], c_len[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 10;
+    // Now r_len2 has r_len2[0..1] len=3 and r_len2[2..9] len=2 (full_ids=1, full_top=2), and c_len2 = r_len2 -> all 10 pass (kills - -> + in len_diff because dist(3,3) would be 6 > 5)!
+    r_len[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    r_len[1] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, r_len[..], r_len[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 10;
+    // And with k=3, len=3 vs len=2 gives top_d = 1 * 3 = 3 (under + it gives 1 + 3 = 4!), so cand with len=2 and 4 top mismatches fails under * (4 > 3) and would pass under +!
+    r_k3: [10] QgLooPromptRun;
+    c_k3: [10] QgLooPromptRun;
+    tids[70] = 1; tids[71] = 2; tids[72] = 3; tids[73] = 4; tids[74] = 5; tids[75] = 6; tids[76] = 7; tids[77] = 8; tids[78] = 9;
+    tids[80] = 91; tids[81] = 92; tids[82] = 93; tids[83] = 94; tids[84] = 5; tids[85] = 6; // 4 top mismatches at len=2!
+    for m: 70..<90 { tlps[m] = 0.0; }
+    for i: 0..<10 {
+        r_k3[i] = QgLooPromptRun.{tok_offset = 50, tok_len = 2, top_offset = 70, top_k = 3};
+        c_k3[i] = QgLooPromptRun.{tok_offset = 50, tok_len = 2, top_offset = 70, top_k = 3};
+    }
+    r_k3[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 70, top_k = 3};
+    r_k3[1] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 70, top_k = 3};
+    c_k3[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 2, top_offset = 80, top_k = 3};
+    #assert qg_eval_loo_parity_10x10(1, r_k3[..], c_k3[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 9;
+
+    // Single len=3 outlier in r_len[0] vs len=2 in r_len[1..9] with c_len = r_len:
+    // dist(len=3, len=3) == 0 <= full_ids(1) under '-', whereas '+' would make dist(3,3) == 6 > 5!
+    r_len1: [10] QgLooPromptRun;
+    for i: 0..<10 { r_len1[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 2, top_offset = 0, top_k = 2}; }
+    r_len1[0] = QgLooPromptRun.{tok_offset = 50, tok_len = 3, top_offset = 50, top_k = 2};
+    #assert qg_eval_loo_parity_10x10(1, r_len1[..], r_len1[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 10;
+
+    // Mixed length + discrete mismatch geometry (k = 3):
+    // ref[0] has len=4, ref[1..9] have len=2 => full_ids = 2 (pure len_diff), full_top = 2 * 3 = 6.
+    // cand[0] has len=3 with 1 token mismatch and 2 top_id mismatches:
+    //   against ref[0] (len=4) & ref[1..9] (len=2): ids_disc = 1 + 1 = 2 <= 2, top_disc = 1 * 3 + 2 = 5 <= 6 -> PASSES!
+    //   (Kills len_diff * k -> + [5 vs 6], ids_d += 1 -> 2 [3 > 2], and top_d += 1 -> 2 [7 > 6]!)
+    ids[90] = 101; ids[91] = 202; ids[92] = 303; ids[93] = 404;
+    ids[94] = 999; ids[95] = 202; ids[96] = 303;
+    for m: 90..<97 { lps[m] = 0.0; }
+    for m: 100..<124 { tids[m] = cast(s32)(m - 100); tlps[m] = 0.0; }
+    for m: 0..<9 { tids[130 + m] = tids[100 + m]; tlps[130 + m] = 0.0; }
+    tids[130] = 777; tids[131] = 888; // 2 top_id mismatches in first token
+    r_mix: [10] QgLooPromptRun;
+    c_mix: [10] QgLooPromptRun;
+    for i: 0..<10 {
+        r_mix[i] = QgLooPromptRun.{tok_offset = 90, tok_len = 2, top_offset = 100, top_k = 3};
+        c_mix[i] = QgLooPromptRun.{tok_offset = 90, tok_len = 2, top_offset = 100, top_k = 3};
+    }
+    r_mix[0] = QgLooPromptRun.{tok_offset = 90, tok_len = 4, top_offset = 100, top_k = 3};
+    c_mix[0] = QgLooPromptRun.{tok_offset = 94, tok_len = 3, top_offset = 130, top_k = 3};
+    #assert qg_eval_loo_parity_10x10(1, r_mix[..], c_mix[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).total_cand_passes == 10;
+
+    // Adjacent-pair (u=0, v=1) unique spread maximum on exact dyadic logprobs:
+    // r[0]=-0.375, r[1]=+0.375 (dist=0.75 ONLY at (0,1)), r[2]=+0.3125 (dist to r[0] is 0.6875 > 0.375), r[3..9]=0.0.
+    // h=0 fails (0.75 > 0.375), h=1 fails (0.75 > 0.6875), h=2..9 ALL pass because (0,1) gives sp_lp=0.75 >= 0.6875 => ref_loo == 8!
+    ids[140] = 42; ids[141] = 42; ids[142] = 42; ids[143] = 42;
+    lps[140] = -0.375; lps[141] = 0.375; lps[142] = 0.3125; lps[143] = 0.0;
+    r_adj: [10] QgLooPromptRun;
+    for i: 0..<10 { r_adj[i] = QgLooPromptRun.{tok_offset = 143, tok_len = 1, top_offset = 0, top_k = 0}; }
+    r_adj[0] = QgLooPromptRun.{tok_offset = 140, tok_len = 1, top_offset = 0, top_k = 0};
+    r_adj[1] = QgLooPromptRun.{tok_offset = 141, tok_len = 1, top_offset = 0, top_k = 0};
+    r_adj[2] = QgLooPromptRun.{tok_offset = 142, tok_len = 1, top_offset = 0, top_k = 0};
+    #assert qg_eval_loo_parity_10x10(1, r_adj[..], r_adj[..], ids[..], lps[..], tids[0..<0], tlps[0..<0], 0.0, out_v[0..<1]).total_ref_loo_passes == 8;
+
+    // Also verify top_k == 0 and top_k == 8 boundary shapes pass cleanly, and top_k == 9 across all 10 runs is refused!
+    r_k0: [10] QgLooPromptRun;
+    r_k8: [10] QgLooPromptRun;
+    r_k9: [10] QgLooPromptRun;
+    for i: 0..<10 {
+        r_k0[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 1, top_offset = 0, top_k = 0};
+        r_k8[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 1, top_offset = 0, top_k = 8};
+        r_k9[i] = QgLooPromptRun.{tok_offset = 0, tok_len = 1, top_offset = 0, top_k = 9};
+    }
+    #assert qg_eval_loo_parity_10x10(1, r_k0[..], r_k0[..], ids[0..<1], lps[0..<1], tids[0..<0], tlps[0..<0], 0.0, out_v[0..<1]).verdict == QgVerdict.promoted;
+    #assert qg_eval_loo_parity_10x10(1, r_k8[..], r_k8[..], ids[0..<1], lps[0..<1], tids[0..<8], tlps[0..<8], 0.0, out_v[0..<1]).verdict == QgVerdict.promoted;
+    #assert qg_eval_loo_parity_10x10(1, r_k9[..], r_k9[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).reason == QgReason.invalid_input;
+
+    // Exhaustive fail-closed input validation checks
+    #assert qg_eval_loo_parity_10x10(0, ref_r[0..<0], cand_r[0..<0], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<9], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<9], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(2, ref_r[..], cand_r[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[0..<1]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[0..<10], lps[0..<9], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[0..<10], tlps[0..<9], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], -0.01, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, ref_r[0..<10], cand_r[0..<10], ids[..], lps[..], tids[..], tlps[..], nan, out_v[..]).reason == QgReason.invalid_input;
+
+    bad_runs := r_k0;
+    bad_runs[0].tok_offset = -1;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[0].tok_len = 0;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[0].tok_offset = 256;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[0].top_k = -1;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[0].top_k = 9;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[1].top_k = 1;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k0; bad_runs[0].top_offset = -1;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    bad_runs = r_k8; bad_runs[0].top_offset = 505;
+    #assert qg_eval_loo_parity_10x10(1, bad_runs[..], r_k8[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    #assert qg_eval_loo_parity_10x10(1, r_k8[..], bad_runs[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+
+    lps[200] = nan;
+    nan_runs := r_k0; nan_runs[9].tok_offset = 200;
+    #assert qg_eval_loo_parity_10x10(1, nan_runs[..], r_k0[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
+    tlps[400] = nan;
+    nan_truns := r_k8; nan_truns[9].top_offset = 400;
+    #assert qg_eval_loo_parity_10x10(1, nan_truns[..], r_k8[..], ids[..], lps[..], tids[..], tlps[..], 0.0, out_v[..]).reason == QgReason.invalid_input;
 }

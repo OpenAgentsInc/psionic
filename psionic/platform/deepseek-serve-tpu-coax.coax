@@ -6,6 +6,7 @@
 //   - serve-batch.coax            : Continuous batching live scheduler for batch-scheduler.c
 #load "../lib/tpu/deepseek-v41-graph.coax";
 #load "../lib/serve-batch.coax";
+#load "../lib/model-defaults.coax";
 
 #test "deepseek-serve-tpu-coax exports decode, target_verify, dspark, and continuous batch scheduler" #steps 120000000 {
     c := TpuDs41Config.{n_layers=40, batch=1, tp_ways=4, ep_ways=4, max_comp_seq=4096, max_seq=4096, donate_kv=true, bf16_dense=true};

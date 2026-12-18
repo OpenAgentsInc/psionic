@@ -47,6 +47,7 @@ if [[ "$coax" != "skip" ]]; then
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
 #load "$repo/psionic/lib/l3-cache.coax";
+#load "$repo/psionic/lib/model-defaults.coax";
 #load "$repo/psionic/lib/vision-cache.coax";
 #load "$repo/psionic/lib/oaci-kem.coax";
 #load "$repo/psionic/lib/oaci-sign.coax";

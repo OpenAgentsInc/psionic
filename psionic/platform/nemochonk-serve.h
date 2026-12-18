@@ -4,10 +4,20 @@
 #define PSIONIC_NEMOCHONK_SERVE_H
 
 #include "nemochonk-metal.h"
+#if defined(__has_include)
+#if __has_include("nemochonk-config-gen.h")
+#define NC_HAS_COAX_CONFIG 1
+extern "C" {
+#include "nemochonk-config-gen.h"
+}
+#endif
+#endif
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -17,6 +27,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -833,7 +847,7 @@ static void nc_http_send_json(int fd, int code, const char *status, const std::s
     nc_http_send_str(fd, body);
 }
 
-static bool nc_http_read_request(int fd, std::string &method, std::string &path, std::string &body) {
+static bool nc_http_read_request(int fd, std::string &method, std::string &path, std::string &query, std::string &body) {
     std::string raw;
     raw.reserve(8192);
     char buf[4096];
@@ -867,9 +881,33 @@ static bool nc_http_read_request(int fd, std::string &method, std::string &path,
     method = raw.substr(0, sp1);
     path = raw.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qm = path.find('?');
-    if (qm != std::string::npos) path.resize(qm);
+    if (qm != std::string::npos) {
+        query = path.substr(qm + 1);
+        path.resize(qm);
+    } else {
+        query.clear();
+    }
     body = raw.substr(hdr_end + 4, content_len);
     return true;
+}
+
+static int nc_parse_query_int(const std::string &query, const char *key, int def_val) {
+    if (query.empty() || !key || !key[0]) return def_val;
+    size_t klen = strlen(key);
+    size_t p = 0;
+    while (p < query.size()) {
+        size_t amp = query.find('&', p);
+        size_t end = (amp == std::string::npos) ? query.size() : amp;
+        if (end - p > klen + 1u && query.compare(p, klen, key) == 0 && query[p + klen] == '=') {
+            std::string vs = query.substr(p + klen + 1u, end - (p + klen + 1u));
+            char *ep = nullptr;
+            long v = strtol(vs.c_str(), &ep, 10);
+            if (ep && ep != vs.c_str()) return (int)v;
+        }
+        if (amp == std::string::npos) break;
+        p = amp + 1u;
+    }
+    return def_val;
 }
 
 /* ---- Streaming Mistral v15 Output State Machine -------------------------- */
@@ -1045,31 +1083,37 @@ struct NcChatEmitter {
     }
 
     void finish(const char *finish_reason, int prompt_tokens, int cached_tokens,
-                double ttft_ms, double decode_ms, double decode_tok_s) {
+                double ttft_ms, double decode_ms, double decode_tok_s,
+                int num_retractions = 0) {
+        if (cached_tokens < 0) cached_tokens = 0;
+        if (num_retractions < 0) num_retractions = 0;
         flush_utf8_for_mode();
         if (!cur_tool_name.empty()) flush_pending_tool();
         const char *fr = !all_tools.empty() ? "tool_calls" : finish_reason;
         if (stream) {
             if (!client_alive) return;
-            char tail[1024];
+            char tail[1536];
             snprintf(tail, sizeof(tail),
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                 "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n"
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                 "\"choices\":[],"
                 "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
                 "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
                 "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"decode_tok_s\":%.2f}}\n\n"
                 "data: [DONE]\n\n",
                 req_id.c_str(), created, model_name.c_str(), fr,
                 req_id.c_str(), created, model_name.c_str(),
                 prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                cached_tokens, reasoning_tokens, ttft_ms, ttft_ms, decode_ms, decode_tok_s);
+                cached_tokens, cached_tokens, reasoning_tokens,
+                num_retractions, cached_tokens, cached_tokens,
+                ttft_ms, ttft_ms, decode_ms, decode_tok_s);
             nc_http_send_all(client_fd, tail, strlen(tail));
         } else {
             std::string out;
-            out.reserve(all_content.size() + all_reasoning.size() + 1024);
+            out.reserve(all_content.size() + all_reasoning.size() + 1280);
             out += "{\"id\":\""; out += req_id;
             out += "\",\"object\":\"chat.completion\",\"created\":";
             out += std::to_string(created);
@@ -1095,19 +1139,181 @@ struct NcChatEmitter {
                 }
                 out.push_back(']');
             }
-            char ubuf[768];
+            char ubuf[1024];
             snprintf(ubuf, sizeof(ubuf),
                 "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
-                "\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                "\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
                 "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
                 "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"decode_tok_s\":%.2f}}",
                 fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                cached_tokens, reasoning_tokens, ttft_ms, ttft_ms, decode_ms, decode_tok_s);
+                cached_tokens, cached_tokens, reasoning_tokens,
+                num_retractions, cached_tokens, cached_tokens,
+                ttft_ms, ttft_ms, decode_ms, decode_tok_s);
             out += ubuf;
             nc_http_send_json(client_fd, 200, "OK", out);
         }
     }
 };
+
+static bool nc_resolve_model_defaults(
+    bool enabled,
+    const char *explicit_dir,
+    const char *argv0,
+    const std::string &cli_flags_nl,
+    std::string &out_json,
+    std::string &out_tsv,
+    std::string &err_out
+) {
+    out_json.clear();
+    out_tsv.clear();
+    err_out.clear();
+    if (!enabled) {
+        out_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+        return true;
+    }
+
+    auto is_dir = [](const std::string &p) -> bool {
+        struct stat st;
+        return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    };
+    std::string dir_path;
+    if (explicit_dir && explicit_dir[0]) {
+        if (!is_dir(explicit_dir)) {
+            err_out = std::string("cannot open --model-defaults-dir '") + explicit_dir + "'";
+            return false;
+        }
+        dir_path = explicit_dir;
+    } else if (is_dir("psionic/configs/model_defaults")) {
+        dir_path = "psionic/configs/model_defaults";
+    } else if (is_dir("configs/model_defaults")) {
+        dir_path = "configs/model_defaults";
+    } else if (argv0 && argv0[0]) {
+        std::string a0(argv0);
+        size_t sl = a0.find_last_of("/\\");
+        if (sl != std::string::npos) {
+            std::string base = a0.substr(0, sl);
+            const char *rels[3] = {
+                "/../configs/model_defaults",
+                "/../../psionic/configs/model_defaults",
+                "/../../configs/model_defaults"
+            };
+            for (int r = 0; r < 3; r++) {
+                if (is_dir(base + rels[r])) { dir_path = base + rels[r]; break; }
+            }
+        }
+    }
+
+    std::vector<std::string> fnames, fjsons;
+    if (!dir_path.empty()) {
+        DIR *dp = opendir(dir_path.c_str());
+        if (!dp) {
+            if (explicit_dir && explicit_dir[0]) {
+                err_out = "cannot read --model-defaults-dir '" + dir_path + "'";
+                return false;
+            }
+        } else {
+            std::vector<std::string> names;
+            struct dirent *de;
+            while ((de = readdir(dp)) != nullptr) {
+                std::string nm(de->d_name);
+                if (nm.size() <= 5 || nm[0] == '.' || nm.compare(nm.size() - 5, 5, ".json") != 0) continue;
+                names.push_back(nm);
+            }
+            closedir(dp);
+            std::sort(names.begin(), names.end());
+            if (names.size() > 4u) {
+                err_out = "model_defaults catalog exceeds 4 files in '" + dir_path + "'";
+                return false;
+            }
+            for (size_t i = 0; i < names.size(); i++) {
+                std::string full = dir_path + "/" + names[i];
+                FILE *fp = fopen(full.c_str(), "rb");
+                if (!fp || fseek(fp, 0, SEEK_END) != 0) {
+                    if (fp) fclose(fp);
+                    err_out = "failed opening model_defaults '" + full + "'";
+                    return false;
+                }
+                long sz = ftell(fp);
+                if (sz <= 0 || sz > (1L << 20) || fseek(fp, 0, SEEK_SET) != 0) {
+                    fclose(fp);
+                    err_out = "invalid model_defaults size '" + full + "'";
+                    return false;
+                }
+                std::string jb((size_t)sz, '\0');
+                if (fread(&jb[0], 1, (size_t)sz, fp) != (size_t)sz) {
+                    fclose(fp);
+                    err_out = "failed reading model_defaults '" + full + "'";
+                    return false;
+                }
+                fclose(fp);
+                fnames.push_back(names[i]);
+                fjsons.push_back(jb);
+            }
+        }
+    }
+
+#ifdef NC_HAS_COAX_CONFIG
+    uint64_t mem_bytes = 68719476736ULL;
+    int apple_fam = 0;
+    std::string dev_name = "GPU";
+#if defined(__APPLE__)
+    const char *act_bk = "metal";
+    {
+        size_t sz = sizeof(mem_bytes);
+        (void)sysctlbyname("hw.memsize", &mem_bytes, &sz, nullptr, 0);
+        char brand[128] = {0};
+        size_t bsz = sizeof(brand) - 1u;
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, nullptr, 0) == 0 && brand[0]) dev_name = brand;
+        else dev_name = "Apple M5";
+        if (dev_name.find("M5") != std::string::npos) apple_fam = 10;
+        else apple_fam = 9;
+    }
+#else
+    const char *act_bk = "cuda";
+#endif
+    coax_string cs_fn[4], cs_fj[4];
+    for (int i = 0; i < 4; i++) {
+        cs_fn[i].data  = (i < (int)fnames.size()) ? fnames[(size_t)i].c_str() : "";
+        cs_fn[i].count = (i < (int)fnames.size()) ? (int64_t)fnames[(size_t)i].size() : 0;
+        cs_fj[i].data  = (i < (int)fjsons.size()) ? fjsons[(size_t)i].c_str() : "";
+        cs_fj[i].count = (i < (int)fjsons.size()) ? (int64_t)fjsons[(size_t)i].size() : 0;
+    }
+    coax_string cs_arch = { "nemochonk", 9 };
+    coax_string cs_mtyp = { "nemochonk", 9 };
+    coax_string cs_qmet = { "", 0 };
+    coax_string cs_qkv  = { "", 0 };
+    coax_string cs_bknd = { act_bk, (int64_t)strlen(act_bk) };
+    coax_string cs_tpuv = { "", 0 };
+    coax_string cs_devn = { dev_name.c_str(), (int64_t)dev_name.size() };
+    coax_string cs_clif = { cli_flags_nl.c_str(), (int64_t)cli_flags_nl.size() };
+    char jbuf[8192] = {0}, tbuf[4096] = {0}, ebuf[512] = {0};
+    int32_t cnts[5] = {0, 0, 0, 0, 0};
+    int64_t rc = md_resolve_catalog_c(
+        true, (int64_t)fnames.size(),
+        cs_fn[0], cs_fj[0], cs_fn[1], cs_fj[1], cs_fn[2], cs_fj[2], cs_fn[3], cs_fj[3],
+        cs_arch, cs_mtyp, cs_qmet, cs_qkv, 1,
+        cs_bknd, 0, 0, apple_fam, cs_tpuv, cs_devn, (int64_t)mem_bytes, cs_clif,
+        (coax_v_u8){ (uint8_t *)jbuf, sizeof(jbuf) - 1u },
+        (coax_v_u8){ (uint8_t *)tbuf, sizeof(tbuf) - 1u },
+        (coax_v_u8){ (uint8_t *)ebuf, sizeof(ebuf) - 1u },
+        (coax_v_s32){ cnts, 5 }
+    );
+    if (rc != 0) {
+        int el = (cnts[2] > 0 && (size_t)cnts[2] < sizeof(ebuf)) ? (int)cnts[2] : 0;
+        ebuf[el] = '\0';
+        err_out = el > 0 ? ebuf : "model_defaults resolution failed";
+        return false;
+    }
+    out_json.assign(jbuf, (cnts[0] > 0 && (size_t)cnts[0] < sizeof(jbuf)) ? (size_t)cnts[0] : 0u);
+    out_tsv.assign(tbuf, (cnts[1] > 0 && (size_t)cnts[1] < sizeof(tbuf)) ? (size_t)cnts[1] : 0u);
+    return true;
+#else
+    (void)cli_flags_nl;
+    out_json = "{\"enabled\":true,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+    return true;
+#endif
+}
 
 /* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
 int main(int argc, char **argv) {
@@ -1125,9 +1331,20 @@ int main(int argc, char **argv) {
     std::string default_effort = "high";
     int cli_max_tokens = 256;
     float cli_temp = 0.0f;
+    const char *model_defaults_dir = getenv("PSIONIC_MODEL_DEFAULTS_DIR");
+    bool enable_model_defaults = true;
+    std::string cli_flags_nl;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strncmp(a, "--", 2) == 0) {
+            const char *eq = strchr(a, '=');
+            size_t fl = eq ? (size_t)(eq - a) : strlen(a);
+            cli_flags_nl.append(a, fl);
+            cli_flags_nl.push_back('\n');
+            if (strcmp(a, "--max-ctx") == 0) cli_flags_nl += "--max-seq\n";
+            if (strcmp(a, "--no-mtp") == 0) cli_flags_nl += "--mtp-depth\n";
+        }
         if ((strcmp(a, "--model") == 0 || strcmp(a, "-m") == 0) && i + 1 < argc) cfg.model_dir = argv[++i];
         else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) cfg.kernels_path = argv[++i];
         else if (strcmp(a, "--host") == 0 && i + 1 < argc) host = argv[++i];
@@ -1142,6 +1359,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) cli_max_tokens = atoi(argv[++i]);
         else if (strcmp(a, "--temp") == 0 && i + 1 < argc) cli_temp = (float)atof(argv[++i]);
         else if (strcmp(a, "--effort") == 0 && i + 1 < argc) default_effort = argv[++i];
+        else if (strcmp(a, "--model-defaults-dir") == 0 && i + 1 < argc) model_defaults_dir = argv[++i];
+        else if (strcmp(a, "--disable-model-defaults") == 0) enable_model_defaults = false;
         else if (strcmp(a, "--quiet") == 0) cfg.verbose = 0;
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             fprintf(stderr,
@@ -1162,6 +1381,32 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
+    std::string md_json, md_tsv, md_err;
+    if (!nc_resolve_model_defaults(enable_model_defaults, model_defaults_dir,
+                                   argc > 0 ? argv[0] : nullptr, cli_flags_nl,
+                                   md_json, md_tsv, md_err)) {
+        fprintf(stderr, "error: %s\n", md_err.c_str());
+        return 1;
+    }
+    {
+        size_t lp = 0;
+        while (lp < md_tsv.size()) {
+            size_t nl = md_tsv.find('\n', lp);
+            std::string line = (nl == std::string::npos) ? md_tsv.substr(lp) : md_tsv.substr(lp, nl - lp);
+            size_t t1 = line.find('\t');
+            if (t1 != std::string::npos) {
+                std::string f = line.substr(0, t1);
+                size_t t2 = line.find('\t', t1 + 1);
+                std::string v = (t2 == std::string::npos) ? line.substr(t1 + 1) : line.substr(t1 + 1, t2 - t1 - 1);
+                if (f == "--max-seq" || f == "--max-ctx") cfg.max_seq = atoi(v.c_str());
+                else if (f == "--prefill-chunk") cfg.prefill_chunk = atoi(v.c_str());
+                else if (f == "--mtp-depth") cfg.mtp_depth = atoi(v.c_str());
+            }
+            if (nl == std::string::npos) break;
+            lp = nl + 1;
+        }
+    }
+
     if (!cfg.model_dir || !cfg.model_dir[0]) {
         const char *home = getenv("HOME");
         static char def_dir[512];
@@ -1316,6 +1561,10 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> sys_snap_tokens;
     NcStateSnap *sys_snap = nullptr;
     std::atomic<uint64_t> req_seq{1};
+    std::atomic<uint64_t> gpu_step_heartbeat{0};
+    std::atomic<uint64_t> cache_dev_hits{0};
+    std::atomic<uint64_t> cache_dev_toks{0};
+    std::atomic<uint64_t> cache_evictions{0};
 
     struct PrefillPingCtx {
         int fd;
@@ -1345,8 +1594,8 @@ int main(int argc, char **argv) {
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         std::thread([&, cfd]() {
-            std::string method, path, body;
-            if (!nc_http_read_request(cfd, method, path, body)) {
+            std::string method, path, query, body;
+            if (!nc_http_read_request(cfd, method, path, query, body)) {
                 close(cfd);
                 return;
             }
@@ -1369,20 +1618,142 @@ int main(int argc, char **argv) {
                 return;
             }
 
-            if (method == "GET" && path == "/props") {
+            if (method == "GET" && (path == "/props" || path == "/server_info" || path == "/get_server_info")) {
                 NcMetalInfo info;
                 nc_metal_info(eng, &info);
-                char pbuf[512];
+#if defined(__APPLE__)
+                const char *bk_str = "psionic-metal";
+                const char *act_bk = "metal";
+#else
+                const char *bk_str = "psionic-cuda";
+                const char *act_bk = "cuda";
+#endif
+                int64_t alloc_mb = (info.weights_bytes + info.state_bytes) / (1024LL * 1024LL);
+                const char *mdj = !md_json.empty()
+                    ? md_json.c_str()
+                    : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
+                std::string esc_model;
+                ncj_escape(esc_model, model_id);
+                char pbuf[12288];
                 snprintf(pbuf, sizeof(pbuf),
-                    "{\"ok\":true,\"status\":\"ok\",\"model\":\"%s\",\"model_id\":\"%s\","
-                    "\"max_ctx\":%d,\"max_slots\":1,\"dflash_ready\":%s,\"draft_k\":%d,"
-                    "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d}}",
-                    model_id.c_str(), model_id.c_str(), info.max_seq,
-                    info.mtp_ready ? "true" : "false", info.mtp_depth,
-                    info.max_seq, info.max_seq);
+                    "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-nemochonk-v1\","
+                    "\"backend\":\"%s\",\"active_backend\":\"%s\","
+                    "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"nemochonk\",\"architecture\":\"nemochonk\","
+                    "\"weights_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\","
+                    "\"manifest_root\":null,\"lora_manifest_root\":null,\"active_lora_id\":null,\"active_lora_path\":null,"
+                    "\"max_ctx\":%d,\"kv_dtype\":\"bf16\",\"mtp_ready\":%s,\"dflash_ready\":false,\"draft_k\":%d,"
+                    "\"vision_ready\":false,\"template_sha256\":null,\"chat_template_override\":null,"
+                    "\"thinking_control\":\"reasoning_effort\",\"max_slots\":1,\"supports_tools\":true,"
+                    "\"decoder_harness\":true,\"zdr\":false,\"cache_ttl_sec\":0,\"disk_cache_encrypted\":false,"
+                    "\"gpu_allocated_mb\":%lld,\"ple_mmap_mb\":0,\"estimated_device_inf_mb\":%lld,\"estimated_host_inf_mb\":0,"
+                    "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d},"
+                    "\"capacities\":{\"max_ctx\":%d,\"max_slots\":1,\"kv_cache_tokens\":%d,"
+                    "\"qsa_slots\":0,\"gdn_slots\":1,\"swa_slots\":0,\"prefix_slots\":1},"
+                    "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":false,"
+                    "\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
+                    "\"tiered_cache_telemetry\":true,\"vision\":false,\"speculative_decoding\":%s},"
+                    "\"model_defaults\":%s,"
+                    "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
+                    "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
+                    "\"evictions\":%llu,\"num_retractions_total\":0}}",
+                    bk_str, act_bk, esc_model.c_str(), esc_model.c_str(),
+                    info.max_seq, info.mtp_ready ? "true" : "false", info.mtp_depth,
+                    (long long)alloc_mb, (long long)alloc_mb,
+                    info.max_seq, info.max_seq,
+                    info.max_seq, info.max_seq,
+                    info.mtp_ready ? "true" : "false",
+                    mdj,
+                    (unsigned long long)cache_dev_hits.load(std::memory_order_relaxed),
+                    (unsigned long long)cache_dev_toks.load(std::memory_order_relaxed),
+                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed));
                 nc_http_send_json(cfd, 200, "OK", pbuf);
                 close(cfd);
                 return;
+            }
+
+            if (method == "GET" && path == "/health_generate") {
+                double t_hg0 = nc_now_ms();
+                int timeout_ms = nc_parse_query_int(query, "timeout_ms", 5000);
+                if (timeout_ms < 100) timeout_ms = 100;
+                if (timeout_ms > 30000) timeout_ms = 30000;
+                int require_step = nc_parse_query_int(query, "require_step", 0);
+#if defined(__APPLE__)
+                const char *act_bk = "metal";
+#else
+                const char *act_bk = "cuda";
+#endif
+                if (g_nc_stop || !eng) {
+                    char hb[256];
+                    snprintf(hb, sizeof(hb),
+                             "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_unavailable\",\"elapsed_ms\":%.1f}",
+                             nc_now_ms() - t_hg0);
+                    nc_http_send_json(cfd, 503, "Service Unavailable", hb);
+                    close(cfd);
+                    return;
+                }
+                uint64_t hb0 = gpu_step_heartbeat.load(std::memory_order_relaxed);
+                double deadline = t_hg0 + (double)timeout_ms;
+                for (;;) {
+                    if (g_nc_stop) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_stopping\",\"elapsed_ms\":%.1f}",
+                                 nc_now_ms() - t_hg0);
+                        nc_http_send_json(cfd, 503, "Service Unavailable", hb);
+                        close(cfd);
+                        return;
+                    }
+                    if (!require_step && gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
+                                 act_bk, nc_now_ms() - t_hg0);
+                        nc_http_send_json(cfd, 200, "OK", hb);
+                        close(cfd);
+                        return;
+                    }
+                    if (infer_mu.try_lock()) {
+                        /* Preserve live KV/GDP state via temporary snapshot so cached_tokens & sys_snap stay 100% untouched. */
+                        NcStateSnap *saved = !cached_tokens.empty() ? nc_metal_snap_save(eng) : nullptr;
+                        uint32_t ptok = NC_TOK_BOS;
+                        double psec = 0.0;
+                        char perr[256] = {0};
+                        nc_metal_reset(eng);
+                        int prc = nc_metal_forward(eng, &ptok, 1, 1, &psec, perr, sizeof(perr));
+                        if (saved) {
+                            (void)nc_metal_snap_restore(eng, saved);
+                            nc_metal_snap_free(saved);
+                        } else {
+                            nc_metal_reset(eng);
+                        }
+                        if (prc == 0) gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                        infer_mu.unlock();
+                        char hb[256];
+                        if (prc == 0) {
+                            snprintf(hb, sizeof(hb),
+                                     "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
+                                     act_bk, nc_now_ms() - t_hg0);
+                            nc_http_send_json(cfd, 200, "OK", hb);
+                        } else {
+                            snprintf(hb, sizeof(hb),
+                                     "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
+                                     nc_now_ms() - t_hg0);
+                            nc_http_send_json(cfd, 503, "Service Unavailable", hb);
+                        }
+                        close(cfd);
+                        return;
+                    }
+                    if (nc_now_ms() >= deadline) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":false,\"status\":\"wedged\",\"error\":\"gpu_queue_timeout\",\"elapsed_ms\":%.1f}",
+                                 nc_now_ms() - t_hg0);
+                        nc_http_send_json(cfd, 504, "Gateway Timeout", hb);
+                        close(cfd);
+                        return;
+                    }
+                    usleep(5000);
+                }
             }
 
             if (method == "GET" && (path == "/v1/models" || path == "/models")) {
@@ -1412,10 +1783,26 @@ int main(int argc, char **argv) {
                 bool stream = false;
                 if (const NcJVal *sv = root.get("stream")) stream = (sv->type == NCJ_BOOL && sv->bval);
                 int max_tokens = 4096;
-                if (const NcJVal *mt = root.get("max_completion_tokens")) { if (mt->type == NCJ_NUM) max_tokens = (int)mt->nval; }
-                else if (const NcJVal *mt2 = root.get("max_tokens")) { if (mt2->type == NCJ_NUM) max_tokens = (int)mt2->nval; }
-                if (max_tokens < 1) max_tokens = 1;
+                {
+                    const char *mt_keys[4] = { "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens" };
+                    for (int mk = 0; mk < 4; mk++) {
+                        if (const NcJVal *mv = root.get(mt_keys[mk])) {
+                            if (mv->type == NCJ_NULL) continue;
+                            if (mv->type != NCJ_NUM || mv->nval < 0.0) {
+                                nc_http_send_json(cfd, 400, "Bad Request",
+                                                  "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                                close(cfd);
+                                return;
+                            }
+                            max_tokens = (int)mv->nval;
+                        }
+                    }
+                }
                 if (max_tokens > 32768) max_tokens = 32768;
+                bool cache_prompt = true;
+                if (const NcJVal *cpv = root.get("cache_prompt")) {
+                    if (cpv->type == NCJ_BOOL) cache_prompt = cpv->bval;
+                }
 
                 float temperature = 0.7f, top_p = 0.95f, min_p = 0.005f;
                 if (const NcJVal *tv = root.get("temperature")) { if (tv->type == NCJ_NUM) temperature = (float)tv->nval; }
@@ -1441,15 +1828,20 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> lock(infer_mu);
 
                 int cached_hit = 0;
-                if (!cached_tokens.empty() && prompt_toks.size() > cached_tokens.size() &&
+                if (cache_prompt && !cached_tokens.empty() && prompt_toks.size() > cached_tokens.size() &&
                     memcmp(prompt_toks.data(), cached_tokens.data(), cached_tokens.size() * sizeof(uint32_t)) == 0) {
                     cached_hit = (int)cached_tokens.size();
-                } else if (sys_snap && !sys_snap_tokens.empty() && prompt_toks.size() > sys_snap_tokens.size() &&
+                    cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                    cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
+                } else if (cache_prompt && sys_snap && !sys_snap_tokens.empty() && prompt_toks.size() > sys_snap_tokens.size() &&
                            memcmp(prompt_toks.data(), sys_snap_tokens.data(), sys_snap_tokens.size() * sizeof(uint32_t)) == 0 &&
                            nc_metal_snap_restore(eng, sys_snap) == 0) {
                     cached_hit = (int)sys_snap_tokens.size();
                     cached_tokens = sys_snap_tokens;
+                    cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                    cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
                 } else {
+                    if (!cached_tokens.empty()) cache_evictions.fetch_add(1, std::memory_order_relaxed);
                     nc_metal_reset(eng);
                     cached_tokens.clear();
                 }
@@ -1477,7 +1869,7 @@ int main(int argc, char **argv) {
                 /* When we have a substantial static system+tools prefix (> 256 tok) not yet snapshotted,
                    prefill up to static_prefix_len first and save a 30 MiB GDP+conv snapshot so every
                    subsequent turn and session skips the entire system+tools prefill in <5 ms! */
-                if (cached_hit == 0 && static_prefix_len >= 256 && static_prefix_len < prompt_toks.size()) {
+                if (cache_prompt && cached_hit == 0 && static_prefix_len >= 256 && static_prefix_len < prompt_toks.size()) {
                     frc = nc_metal_forward_cb(eng, prompt_toks.data(), (int)static_prefix_len, 0,
                                               prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     if (frc == 0) {
@@ -1506,7 +1898,12 @@ int main(int argc, char **argv) {
                     close(cfd);
                     return;
                 }
-                cached_tokens = prompt_toks;
+                gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                if (cache_prompt) {
+                    cached_tokens = prompt_toks;
+                } else {
+                    cached_tokens.clear();
+                }
                 double ttft_ms = nc_now_ms() - pf0;
 
                 uint64_t rng = (uint64_t)time(NULL) ^ (rnum * 0x9e3779b97f4a7c15ULL);
@@ -1531,6 +1928,7 @@ int main(int argc, char **argv) {
                                 break;
                             }
                             gsec += step_gs;
+                            gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                             spec_steps++;
                             spec_acc += acc;
                             bool stopped = false;
