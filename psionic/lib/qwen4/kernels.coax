@@ -2911,8 +2911,19 @@ q4k_qsa_sparse_gqa :: (
                 n_b4 := ifx blk_lim > i_start then ((blk_lim - i_start) >> 2) else 0;
                 for bstep:0..<n_b4 {
                     idx4 := i_start + bstep * 4;
-                    s0 := ifx use_dense then idx4 else cast(int)sel_idx[sbase + idx4];
-                    s1 := s0 + 1; s2 := s0 + 2; s3 := s0 + 3;
+                    u0 := ifx use_dense then cast(u32)(idx4 + 0) else sel_idx[sbase + idx4 + 0];
+                    u1 := ifx use_dense then cast(u32)(idx4 + 1) else sel_idx[sbase + idx4 + 1];
+                    u2 := ifx use_dense then cast(u32)(idx4 + 2) else sel_idx[sbase + idx4 + 2];
+                    u3 := ifx use_dense then cast(u32)(idx4 + 3) else sel_idx[sbase + idx4 + 3];
+                    v0 := use_dense || (u0 < 0x80000000 && cast(int)u0 <= pos_q);
+                    v1 := use_dense || (u1 < 0x80000000 && cast(int)u1 <= pos_q);
+                    v2 := use_dense || (u2 < 0x80000000 && cast(int)u2 <= pos_q);
+                    v3 := use_dense || (u3 < 0x80000000 && cast(int)u3 <= pos_q);
+                    if v0 || v1 || v2 || v3 {
+                    s0 := ifx v0 then cast(int)u0 else 0;
+                    s1 := ifx v1 then cast(int)u1 else 0;
+                    s2 := ifx v2 then cast(int)u2 else 0;
+                    s3 := ifx v3 then cast(int)u3 else 0;
                     if has_tree_mask != 0 && use_dense && idx4 + 3 >= pos_base {
                         if idx4 + 0 >= pos_base { s0 = pos_base + cast(int)((tmap_bits >> cast(u32)((idx4 + 0 - pos_base) * 3)) & 7); }
                         if idx4 + 1 >= pos_base { s1 = pos_base + cast(int)((tmap_bits >> cast(u32)((idx4 + 1 - pos_base) * 3)) & 7); }
@@ -2986,15 +2997,19 @@ q4k_qsa_sparse_gqa :: (
                                                  qr4*(f32((kw3 >> 16) & 15) - 8.0f32) + qr5*(f32((kw3 >> 20) & 15) - 8.0f32) + qr6*(f32((kw3 >> 24) & 15) - 8.0f32) + qr7*(f32(kw3 >> 28) - 8.0f32)));
                     }
 
+                    if !v0 { lg0 = Q4_NEG_INF; }
+                    if !v1 { lg1 = Q4_NEG_INF; }
+                    if !v2 { lg2 = Q4_NEG_INF; }
+                    if !v3 { lg3 = Q4_NEG_INF; }
                     m01 := ifx lg0 > lg1 then lg0 else lg1;
                     m23 := ifx lg2 > lg3 then lg2 else lg3;
                     m_b := ifx m01 > m23 then m01 else m23;
                     m_new := ifx m_b > m_val then m_b else m_val;
                     alpha := ifx l_val == 0.0f32 then 0.0f32 else exp(m_val - m_new);
-                    w0 := exp(lg0 - m_new);
-                    w1 := exp(lg1 - m_new);
-                    w2 := exp(lg2 - m_new);
-                    w3 := exp(lg3 - m_new);
+                    w0 := ifx v0 then exp(lg0 - m_new) else 0.0f32;
+                    w1 := ifx v1 then exp(lg1 - m_new) else 0.0f32;
+                    w2 := ifx v2 then exp(lg2 - m_new) else 0.0f32;
+                    w3 := ifx v3 then exp(lg3 - m_new) else 0.0f32;
                     m_val = m_new;
                     l_val = l_val * alpha + (w0 + w1 + w2 + w3);
 
@@ -3050,20 +3065,23 @@ q4k_qsa_sparse_gqa :: (
                         ac6 = ac6*alpha + ws0*(f32((vw0 >> 24) & 15) - 8.0f32) + ws1*(f32((vw1 >> 24) & 15) - 8.0f32) + ws2*(f32((vw2 >> 24) & 15) - 8.0f32) + ws3*(f32((vw3 >> 24) & 15) - 8.0f32);
                         ac7 = ac7*alpha + ws0*(f32(vw0 >> 28) - 8.0f32)        + ws1*(f32(vw1 >> 28) - 8.0f32)        + ws2*(f32(vw2 >> 28) - 8.0f32)        + ws3*(f32(vw3 >> 28) - 8.0f32);
                     }
+                    }
                 }
                 rem_start = i_start + n_b4 * 4;
             }
 
             for idx:rem_start..<i_end {
-                slot := ifx use_dense then idx else cast(int)sel_idx[sbase + idx];
-                vis := true;
-                if has_tree_mask != 0 {
+                raw_u := ifx use_dense then cast(u32)idx else sel_idx[sbase + idx];
+                slot := cast(int)raw_u;
+                max_slot := ifx has_tree_mask != 0 then (pos_base + n_tok) else (pos_q + 1);
+                vis := use_dense || (raw_u < 0x80000000 && slot >= 0 && slot < max_slot);
+                if vis && has_tree_mask != 0 {
                     if use_dense {
                         if idx >= pos_base {
                             slot = pos_base + cast(int)((tmap_bits >> cast(u32)((idx - pos_base) * 3)) & 7);
                         }
                     } else if slot >= pos_base {
-                        vis = ((tmask >> cast(u32)(slot - pos_base)) & 1) != 0;
+                        vis = (slot - pos_base) < 8 && ((tmask >> cast(u32)(slot - pos_base)) & 1) != 0;
                     }
                 }
                 if vis {
@@ -3243,6 +3261,55 @@ q4k_qsa_gqa_reduce :: (
                 }
             }
         }
+    }
+}
+
+#test "q4k_qsa_sparse_gqa skips 0xffffffff (-1) holes before appended MTP draft positions bit-identically" {
+    // Exercise `!use_dense` (`pos_base = 2052 > 2048`) with BOTH `has_tree_mask = 0` (4-wide fast loop + tail)
+    // and `has_tree_mask = 1` (tree-masked sibling skip + 0xffffffff hole skip without OOB/UB shift!).
+    q_rot:[2 * 16 * 256]f32;
+    q_gate:[2 * 8192]f32;
+    kc:[2056 * 2 * 128]u32;
+    vc:[2056 * 2 * 128]u32;
+    for i:0..<q_rot.count { q_rot[i] = sin(f32(i + 1) * 0.03f32) * 0.5f32; }
+    for i:0..<q_gate.count { q_gate[i] = 1.0f32; }
+    // Populate KV slots 0..3 and MTP draft slots 2052..2053 in BF16-packed u32:
+    slots6 := [6]int.[0, 1, 2, 3, 2052, 2053];
+    for si:0..<6 {
+        sl := slots6[si];
+        for w:0..<256 {
+            kv_f := f32((si + 1) * 3 + (w & 7)) * 0.125f32;
+            vv_f := f32((si + 1) * 5 + (w & 3)) * 0.25f32;
+            kb16 := (f32_bits(kv_f) >> 16) & 65535;
+            vb16 := (f32_bits(vv_f) >> 16) & 65535;
+            kc[sl * 256 + w] = kb16 | (kb16 << 16);
+            vc[sl * 256 + w] = vb16 | (vb16 << 16);
+        }
+    }
+    // Padded row with `0xffffffff` (-1) holes in the middle (including partial & full 4-hole groups) BEFORE draft slots [2052, 2053]:
+    sel_pad := [32]u32.[
+        0, 1, 0xffffffff, 0xffffffff,  0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,  2, 3, 0xffffffff, 2052,  0xffffffff, 0, 0, 0,
+        0, 0xffffffff, 2, 3,           0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,  2052, 2053, 0xffffffff, 0, 0, 0, 0, 0
+    ];
+    cnt_pad := [2]u32.[13, 11];
+    sel_ref := [32]u32.[
+        0, 1, 2, 3, 2052, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 2, 3, 2052, 2053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+    cnt_ref := [2]u32.[5, 5];
+    tmasks := [2]u32.[0x01, 0x03];
+    ml:[64]f32; acc:[64 * 256]f32;
+    out_p0:[2 * 4096]f32; out_r0:[2 * 4096]f32;
+    out_p1:[2 * 4096]f32; out_r1:[2 * 4096]f32;
+    for item_i:0..<4 {
+        q4k_qsa_sparse_gqa(item_i, 2, 2052, 0, 1, 16, 8192, 0, 0, 0.0625f32, q_rot[..], q_gate[..], kc[..], vc[..], sel_pad[..], cnt_pad[..], tmasks[..], ml[..], acc[..], out_p0[..]);
+        q4k_qsa_sparse_gqa(item_i, 2, 2052, 0, 1, 16, 8192, 0, 0, 0.0625f32, q_rot[..], q_gate[..], kc[..], vc[..], sel_ref[..], cnt_ref[..], tmasks[..], ml[..], acc[..], out_r0[..]);
+        q4k_qsa_sparse_gqa(item_i, 2, 2052, 0, 1, 16, 8192, 1, 0, 0.0625f32, q_rot[..], q_gate[..], kc[..], vc[..], sel_pad[..], cnt_pad[..], tmasks[..], ml[..], acc[..], out_p1[..]);
+        q4k_qsa_sparse_gqa(item_i, 2, 2052, 0, 1, 16, 8192, 1, 0, 0.0625f32, q_rot[..], q_gate[..], kc[..], vc[..], sel_ref[..], cnt_ref[..], tmasks[..], ml[..], acc[..], out_r1[..]);
+    }
+    for i:0..<out_p0.count {
+        #assert abs(out_p0[i] - out_r0[i]) < 0.000005f32;
+        #assert f32_bits(out_p1[i]) == f32_bits(out_r1[i]);
     }
 }
 

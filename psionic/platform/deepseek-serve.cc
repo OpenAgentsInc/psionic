@@ -1168,6 +1168,403 @@ static int ds_admit_current_host(
     );
 }
 
+extern "C" {
+typedef int (*DsRingReduceScatterFn)(
+    void *ctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+);
+typedef int (*DsRingAllReduceMaxFn)(void *ctx, int rank, int world_size, int local_val, int *out_max);
+typedef struct {
+    int custom_ring_enabled;
+    int custom_ring_max_rows;
+    int fallback_to_nccl;
+    int mismatches_1row;
+    int mismatches_max_slot;
+    int global_max_mismatches;
+} DsRingParityResult;
+
+void ds_fill_ring_parity_probe_bf16(uint16_t *out_bf16, int rank, int world_size, int rows, int cols);
+DsStatus ds_derive_tp_moe_shard_from_ep(
+    int n_experts, int dim, int inter, int world_size, int tp_rank,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc,
+    uint8_t *out_tp_w, size_t out_tp_w_bytes, uint8_t *out_tp_sc, size_t out_tp_sc_bytes,
+    size_t *out_tp_estride, size_t *out_tp_sstride,
+    size_t *out_w3_bo, size_t *out_w3_so, size_t *out_w2_bo, size_t *out_w2_so
+);
+DsStatus ds_engine_configure_moe_tp_ep(
+    DsEngine *eng, int layer_idx, int world_size, int rank, int ep_switch_tokens,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc
+);
+void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint64_t *out_ep);
+DsStatus ds_verify_ring_reduce_scatter_parity(
+    int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
+    DsRingAllReduceMaxFn all_reduce_max_fn, DsRingParityResult *out_res
+);
+DsStatus ds_engine_verify_startup_ring_parity(
+    DsEngine *eng, int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *nccl_comm, const uint64_t *peer_send_dev_ptrs, uint64_t local_send_dev_ptr,
+    DsRingParityResult *out_res
+);
+DsStatus ds_engine_self_test_1271_gpu(DsEngine *eng);
+DsStatus ds_engine_eval_moe_ffn_sublayer(
+    DsEngine *eng, int layer_idx, const float *sub_in_f32, int n_tok, float *branch_out_f32
+);
+}
+
+struct DsMockRingWorld {
+    int mode = 0; /* 0: exact ring match; 1: permuted/FP32 mismatch; 2: max_slot-only mismatch; 3: rank-2-only mismatch */
+    int max_slot = 16;
+    int rank_local_bad[8] = {0};
+};
+
+static float ds_bf16_u16_to_f32_host(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static int ds_mock_nccl_rs(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    (void)vctx; (void)send_bf16;
+    size_t n_el = (size_t)rows * (size_t)cols;
+    size_t sl = (size_t)rank * n_el;
+    std::vector<std::vector<uint16_t>> peers((size_t)world_size, std::vector<uint16_t>((size_t)world_size * n_el));
+    for (int p = 0; p < world_size; p++) {
+        ds_fill_ring_parity_probe_bf16(peers[(size_t)p].data(), p, world_size, rows, cols);
+    }
+    for (size_t i = 0; i < n_el; i++) {
+        uint16_t acc = 0;
+        for (int s = 0; s < world_size; s++) {
+            int peer = (rank + 1 + s) % world_size;
+            uint16_t pv = peers[(size_t)peer][sl + i];
+            acc = (s == 0) ? pv : ds_f32_to_bf16_host(ds_bf16_u16_to_f32_host(acc) + ds_bf16_u16_to_f32_host(pv));
+        }
+        recv_bf16[i] = acc;
+    }
+    return 0;
+}
+
+static int ds_mock_custom_rs(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    DsMockRingWorld *w = (DsMockRingWorld *)vctx;
+    size_t n_el = (size_t)rows * (size_t)cols;
+    size_t sl = (size_t)rank * n_el;
+    if (w->mode == 0 || (w->mode == 2 && rows < w->max_slot) || (w->mode == 3 && rank != 2)) {
+        return ds_mock_nccl_rs(vctx, rank, world_size, rows, cols, send_bf16, recv_bf16);
+    }
+    std::vector<std::vector<uint16_t>> peers((size_t)world_size, std::vector<uint16_t>((size_t)world_size * n_el));
+    for (int p = 0; p < world_size; p++) {
+        ds_fill_ring_parity_probe_bf16(peers[(size_t)p].data(), p, world_size, rows, cols);
+    }
+    /* Mode 1/2/3: permuted ring order [0, 2, 3, 1] (non-associative BF16 cancellation mismatch vs NCCL [0, 1, 2, 3])! */
+    static const int perm4[4] = { 0, 2, 3, 1 };
+    for (size_t i = 0; i < n_el; i++) {
+        if (w->mode == 2 && (i / (size_t)cols) < (size_t)(rows - 1)) {
+            uint16_t acc = 0;
+            for (int s = 0; s < world_size; s++) {
+                int peer = (rank + 1 + s) % world_size;
+                uint16_t pv = peers[(size_t)peer][sl + i];
+                acc = (s == 0) ? pv : ds_f32_to_bf16_host(ds_bf16_u16_to_f32_host(acc) + ds_bf16_u16_to_f32_host(pv));
+            }
+            recv_bf16[i] = acc;
+            continue;
+        }
+        uint16_t acc = 0;
+        for (int s = 0; s < world_size; s++) {
+            int peer = (world_size == 4) ? perm4[(rank + s) & 3] : ((rank + 2 * s + 1) % world_size);
+            uint16_t pv = peers[(size_t)peer][sl + i];
+            acc = (s == 0) ? pv : ds_f32_to_bf16_host(ds_bf16_u16_to_f32_host(acc) + ds_bf16_u16_to_f32_host(pv));
+        }
+        recv_bf16[i] = acc;
+    }
+    return 0;
+}
+
+static int ds_mock_allreduce_max(void *vctx, int rank, int world_size, int local_val, int *out_max) {
+    DsMockRingWorld *w = (DsMockRingWorld *)vctx;
+    w->rank_local_bad[rank] = local_val;
+    int mx = local_val;
+    for (int r = 0; r < world_size; r++) {
+        if (w->rank_local_bad[r] > mx) mx = w->rank_local_bad[r];
+    }
+    *out_max = mx;
+    return 0;
+}
+
+static int ds_run_self_test_1271(const uint8_t *kern_data, size_t kern_len) {
+    /* Build compact 2-layer MXFP4 MoE test model (`dim=512, inter=256, n_experts=16, top_k=4`). */
+    DsModelConfig cfg;
+    ds_default_v41_topology(&cfg);
+    cfg.layers = 2;
+    cfg.dim = 512;
+    cfg.q_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rope_dim = 64;
+    cfg.idx_heads = 32;
+    cfg.idx_dim = 128;
+    cfg.win_cap = 32;
+    cfg.block_size = 8;
+    cfg.keep_blocks = 8;
+    cfg.topk = 16;
+    cfg.n_experts = 16;
+    cfg.top_k = 4;
+    cfg.inter = 256;
+    cfg.shared_inter = 256;
+    cfg.vocab = 256;
+    cfg.max_seq = 256;
+    cfg.max_chunk = 16;
+    cfg.vram_slots_per_layer = 16;
+    cfg.q_lora_rank = 0;
+    cfg.has_kv_norm = 0;
+    cfg.o_groups = 4;
+    cfg.o_lora_rank = 64;
+    cfg.idx_uses_qrn = 0;
+    cfg.use_shared_idx_owners = 0;
+    cfg.dspark_layers = 0;
+    for (int i = 0; i < DS_MAX_LAYERS; i++) { cfg.ratios[i] = 0; cfg.kv_owner_of_layer[i] = -1; cfg.index_owner_of_layer[i] = -1; }
+    for (int i = 0; i < DS_ENGRAM_LAYERS; i++) cfg.engram_layers[i] = -1;
+
+    size_t q8_dim_rb = ds_quant_row_bytes(DS_QT_Q8_0, cfg.dim);
+    size_t q8_wide_rb = ds_quant_row_bytes(DS_QT_Q8_0, 1024);
+    std::vector<uint8_t> trunk_q8(1024u * q8_wide_rb, 0);
+    std::vector<float> row_f(1024u, 0.0f);
+    for (size_t r = 0; r < 512u; r++) {
+        for (size_t j = 0; j < 1024u; j++) row_f[j] = 0.02f * cosf((float)(r * 13u + j * 5u) * 0.037f);
+        ds_pack_q8_0_row(row_f.data(), 1024, trunk_q8.data() + r * q8_wide_rb);
+    }
+    std::vector<uint8_t> embed_q8((size_t)cfg.vocab * q8_dim_rb, 0);
+    for (int v = 0; v < cfg.vocab; v++) {
+        for (int j = 0; j < cfg.dim; j++) row_f[(size_t)j] = 0.03f * sinf((float)(v * 7 + j) * 0.05f);
+        ds_pack_q8_0_row(row_f.data(), cfg.dim, embed_q8.data() + (size_t)v * q8_dim_rb);
+    }
+    std::vector<uint16_t> norm_bf16((size_t)cfg.dim, ds_f32_to_bf16_host(1.0f));
+    std::vector<float> hc_fn(24u * 4u * (size_t)cfg.dim, 0.001f);
+    std::vector<float> hc_scale = { 0.05f, 0.05f, 0.05f };
+    std::vector<float> hc_base(24u, 0.0f);
+    std::vector<float> sink_f32((size_t)cfg.q_heads, -0.5f);
+    std::vector<uint16_t> router_bf16((size_t)cfg.n_experts * (size_t)cfg.dim);
+    for (size_t i = 0; i < router_bf16.size(); i++) {
+        router_bf16[i] = ds_f32_to_bf16_host(0.25f * sinf((float)(i + 3u) * 0.17f));
+    }
+    std::vector<float> router_bias((size_t)cfg.n_experts, 0.0f);
+
+    /* Construct MXFP4 (`DS_QT_FP4_UE8M0`) routed experts [16 experts, inter=256, dim=512]. */
+    size_t w1_b = (size_t)cfg.inter * (size_t)(cfg.dim / 2);
+    size_t w3_b = w1_b;
+    size_t w2_b = (size_t)cfg.dim * (size_t)(cfg.inter / 2);
+    size_t estride = w1_b + w3_b + w2_b;
+    size_t w1_s = (size_t)cfg.inter * (size_t)(cfg.dim / 32);
+    size_t w3_s = w1_s;
+    size_t w2_s = (size_t)cfg.dim * (size_t)(cfg.inter / 32);
+    size_t sstride = w1_s + w3_s + w2_s;
+    std::vector<uint8_t> exp_fp4_w((size_t)cfg.n_experts * estride);
+    std::vector<uint8_t> exp_fp4_s((size_t)cfg.n_experts * sstride);
+    for (size_t i = 0; i < exp_fp4_w.size(); i++) exp_fp4_w[i] = (uint8_t)((i * 29u + 11u) & 255u);
+    for (size_t i = 0; i < exp_fp4_s.size(); i++) exp_fp4_s[i] = (uint8_t)(122u + (i % 4u));
+
+    DsModelWeights mw;
+    memset(&mw, 0, sizeof(mw));
+    mw.embed = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+    mw.final_norm_bf16 = norm_bf16.data();
+    mw.lm_head = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+    for (int l = 0; l < cfg.layers; l++) {
+        DsLayerWeights &lw = mw.layers[l];
+        lw.hc_attn_fn = hc_fn.data(); lw.hc_attn_scale = hc_scale.data(); lw.hc_attn_base = hc_base.data();
+        lw.hc_ffn_fn = hc_fn.data();  lw.hc_ffn_scale = hc_scale.data();  lw.hc_ffn_base = hc_base.data();
+        lw.attn_norm_bf16 = norm_bf16.data();
+        lw.wq = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.wkv = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.wo_a = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.wo_b = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.attn_sink_f32 = sink_f32.data();
+        lw.ffn_norm_bf16 = norm_bf16.data();
+        lw.shared_w1 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.shared_w3 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.shared_w2 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+        lw.has_moe = (l == 1) ? 1 : 0;
+        if (lw.has_moe) {
+            lw.router_gate = { DS_QT_BF16, router_bf16.data(), router_bf16.size() * 2u, NULL, 0 };
+            lw.router_bias_f32 = router_bias.data();
+            lw.qtype_routed_gu = DS_QT_FP4_UE8M0;
+            lw.qtype_routed_dn = DS_QT_FP4_UE8M0;
+            lw.expert_stride_bytes = estride;
+            lw.expert_scale_stride = sstride;
+            lw.w3_byte_off = w1_b; lw.w3_scale_off = w1_s;
+            lw.w2_byte_off = w1_b + w3_b; lw.w2_scale_off = w1_s + w3_s;
+            lw.host_experts_w = exp_fp4_w.data();
+            lw.host_experts_sc = exp_fp4_s.data();
+        }
+    }
+
+    DsEngine *eng_ref = NULL;
+    if (ds_engine_open(&cfg, &mw, kern_data, kern_len, &eng_ref) != DS_OK) {
+        fprintf(stderr, "self-test-1271: ds_engine_open(ref) failed: %s\n", ds_last_error());
+        return 1;
+    }
+
+    /* 1. Grouped verify indexer + strided token-major `wo_a` + CUDA ring kernel 0-ULP checks. */
+    if (ds_engine_self_test_1271_gpu(eng_ref) != DS_OK) {
+        fprintf(stderr, "self-test-1271: GPU kernel parity check failed: %s\n", ds_last_error());
+        ds_engine_close(eng_ref);
+        return 1;
+    }
+
+    /* 2. Adaptive TP <-> EP MoE switching across W=4 ranks derived from contiguous EP shards. */
+    {
+        const int W = 4, ep_per = cfg.n_experts / W, ep_sw = 4;
+        const uint8_t *ep_w[4], *ep_s[4];
+        for (int r = 0; r < W; r++) {
+            ep_w[r] = exp_fp4_w.data() + (size_t)(r * ep_per) * estride;
+            ep_s[r] = exp_fp4_s.data() + (size_t)(r * ep_per) * sstride;
+        }
+        DsEngine *eng_ranks[4] = {NULL, NULL, NULL, NULL};
+        for (int r = 0; r < W; r++) {
+            if (ds_engine_open(&cfg, &mw, kern_data, kern_len, &eng_ranks[r]) != DS_OK ||
+                ds_engine_configure_moe_tp_ep(eng_ranks[r], 1, W, r, ep_sw, ep_w, ep_s) != DS_OK) {
+                fprintf(stderr, "self-test-1271: rank %d TP/EP init failed: %s\n", r, ds_last_error());
+                for (int k = 0; k <= r; k++) ds_engine_close(eng_ranks[k]);
+                ds_engine_close(eng_ref);
+                return 1;
+            }
+        }
+
+        std::vector<float> sub_in(8u * (size_t)cfg.dim);
+        for (size_t i = 0; i < sub_in.size(); i++) sub_in[i] = 0.6f * sinf((float)(i + 7u) * 0.043f);
+
+        /* Short verify batch n_tok = 3 <= ep_switch_tokens(4) -> MUST take TP path! */
+        const int nt_tp = 3;
+        std::vector<float> ref_tp((size_t)nt_tp * (size_t)cfg.dim, 0.0f);
+        std::vector<float> sum_tp((size_t)nt_tp * (size_t)cfg.dim, 0.0f);
+        std::vector<float> rk_out((size_t)nt_tp * (size_t)cfg.dim, 0.0f);
+        if (ds_engine_eval_moe_ffn_sublayer(eng_ref, 1, sub_in.data(), nt_tp, ref_tp.data()) != DS_OK) {
+            for (int r = 0; r < W; r++) ds_engine_close(eng_ranks[r]);
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+        for (int r = 0; r < W; r++) {
+            if (ds_engine_eval_moe_ffn_sublayer(eng_ranks[r], 1, sub_in.data(), nt_tp, rk_out.data()) != DS_OK) {
+                for (int k = 0; k < W; k++) ds_engine_close(eng_ranks[k]);
+                ds_engine_close(eng_ref);
+                return 1;
+            }
+            uint64_t tp_c = 0, ep_c = 0;
+            ds_engine_get_moe_tp_ep_counts(eng_ranks[r], &tp_c, &ep_c);
+            if (tp_c != 1ULL || ep_c != 0ULL) {
+                fprintf(stderr, "self-test-1271: rank %d expected TP dispatch (got tp=%llu ep=%llu)\n",
+                        r, (unsigned long long)tp_c, (unsigned long long)ep_c);
+                for (int k = 0; k < W; k++) ds_engine_close(eng_ranks[k]);
+                ds_engine_close(eng_ref);
+                return 1;
+            }
+            for (size_t i = 0; i < sum_tp.size(); i++) sum_tp[i] += rk_out[i];
+        }
+        float max_tp_diff = 0.0f;
+        for (size_t i = 0; i < sum_tp.size(); i++) {
+            float d = fabsf(sum_tp[i] - ref_tp[i]);
+            if (d > max_tp_diff) max_tp_diff = d;
+        }
+
+        /* Wider prefill batch n_tok = 6 > ep_switch_tokens(4) -> MUST take EP path! */
+        const int nt_ep = 6;
+        std::vector<float> ref_ep((size_t)nt_ep * (size_t)cfg.dim, 0.0f);
+        std::vector<float> sum_ep((size_t)nt_ep * (size_t)cfg.dim, 0.0f);
+        rk_out.assign((size_t)nt_ep * (size_t)cfg.dim, 0.0f);
+        if (ds_engine_eval_moe_ffn_sublayer(eng_ref, 1, sub_in.data(), nt_ep, ref_ep.data()) != DS_OK) {
+            for (int r = 0; r < W; r++) ds_engine_close(eng_ranks[r]);
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+        for (int r = 0; r < W; r++) {
+            if (ds_engine_eval_moe_ffn_sublayer(eng_ranks[r], 1, sub_in.data(), nt_ep, rk_out.data()) != DS_OK) {
+                for (int k = 0; k < W; k++) ds_engine_close(eng_ranks[k]);
+                ds_engine_close(eng_ref);
+                return 1;
+            }
+            uint64_t tp_c = 0, ep_c = 0;
+            ds_engine_get_moe_tp_ep_counts(eng_ranks[r], &tp_c, &ep_c);
+            if (tp_c != 1ULL || ep_c != 1ULL) {
+                fprintf(stderr, "self-test-1271: rank %d expected EP dispatch (got tp=%llu ep=%llu)\n",
+                        r, (unsigned long long)tp_c, (unsigned long long)ep_c);
+                for (int k = 0; k < W; k++) ds_engine_close(eng_ranks[k]);
+                ds_engine_close(eng_ref);
+                return 1;
+            }
+            for (size_t i = 0; i < sum_ep.size(); i++) sum_ep[i] += rk_out[i];
+        }
+        float max_ep_diff = 0.0f;
+        for (size_t i = 0; i < sum_ep.size(); i++) {
+            float d = fabsf(sum_ep[i] - ref_ep[i]);
+            if (d > max_ep_diff) max_ep_diff = d;
+        }
+        for (int r = 0; r < W; r++) ds_engine_close(eng_ranks[r]);
+        if (!(max_tp_diff < 1e-4f && max_ep_diff < 1e-5f)) {
+            fprintf(stderr, "self-test-1271: TP/EP parity exceeded tolerance (max_tp=%g max_ep=%g)\n",
+                    (double)max_tp_diff, (double)max_ep_diff);
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+    }
+    ds_engine_close(eng_ref);
+
+    /* 3. Deterministic startup ring reduce-scatter parity probe (match & mismatch fallback). */
+    {
+        const int W = 4, max_s = 16, cols = 128;
+        for (int mode = 0; mode <= 4; mode++) {
+            DsMockRingWorld world;
+            world.mode = (mode <= 3) ? mode : 0;
+            world.max_slot = max_s;
+            DsRingParityResult rres[4];
+            /* First pass populates per-rank local mismatch counts; second pass verifies unanimous all-reduce! */
+            for (int pass = 0; pass < 2; pass++) {
+                for (int r = 0; r < W; r++) {
+                    if (ds_verify_ring_reduce_scatter_parity(
+                            r, W, max_s, cols, (mode == 4) ? 1 : 0, &world,
+                            ds_mock_custom_rs, ds_mock_nccl_rs, ds_mock_allreduce_max, &rres[r]) != DS_OK) {
+                        fprintf(stderr, "self-test-1271: ring probe failed in mode=%d\n", mode);
+                        return 1;
+                    }
+                }
+            }
+            for (int r = 0; r < W; r++) {
+                if (mode == 0) {
+                    if (!rres[r].custom_ring_enabled || rres[r].fallback_to_nccl || rres[r].custom_ring_max_rows != max_s) {
+                        fprintf(stderr, "self-test-1271: mode 0 expected custom ring enabled on rank %d\n", r);
+                        return 1;
+                    }
+                } else {
+                    if (rres[r].custom_ring_enabled || !rres[r].fallback_to_nccl || rres[r].custom_ring_max_rows != 0) {
+                        fprintf(stderr, "self-test-1271: mode %d expected unanimous NCCL fallback on rank %d\n", mode, r);
+                        return 1;
+                    }
+                }
+            }
+            if (mode == 1 && rres[0].mismatches_1row <= 0) {
+                fprintf(stderr, "self-test-1271: mode 1 failed to detect 1-row order-sensitive mismatch\n");
+                return 1;
+            }
+            if (mode == 2 && (rres[0].mismatches_1row != 0 || rres[0].mismatches_max_slot <= 0)) {
+                fprintf(stderr, "self-test-1271: mode 2 failed to isolate max_slot mismatch\n");
+                return 1;
+            }
+            if (mode == 3 && (rres[0].mismatches_1row != 0 || rres[2].mismatches_1row <= 0)) {
+                fprintf(stderr, "self-test-1271: mode 3 rank-2 mismatch check failed\n");
+                return 1;
+            }
+        }
+    }
+
+    printf("SELF_TEST_1271_OK backend=%s grouped_indexer=0ulp strided_wo_a=0ulp tp_ep=ok ring_probe=ok\n",
+           ds_backend_name());
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int port = 8091;
@@ -1195,6 +1592,12 @@ int main(int argc, char **argv) {
     bool test_bad_merkle = false;
     bool test_cc_off = false;
     bool exit_after_ring_test = false;
+    bool self_test_1271 = false;
+    bool disable_custom_ar = false;
+    int ep_size_arg = 1;
+    int tp_size_arg = 1;
+    int ep_rank_arg = 0;
+    int ep_switch_tokens = 8;
     int admit_profile = 1; /* maya_s */
     int role = DS_ROLE_COLOCATED;
     int max_seq_arg = 0;
@@ -1245,6 +1648,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--test-bad-merkle") == 0) test_bad_merkle = true;
         else if (strcmp(argv[i], "--test-cc-off") == 0) test_cc_off = true;
         else if (strcmp(argv[i], "--exit-after-ring-test") == 0) exit_after_ring_test = true;
+        else if (strcmp(argv[i], "--self-test-1271") == 0) self_test_1271 = true;
+        else if (strcmp(argv[i], "--disable-custom-all-reduce") == 0) disable_custom_ar = true;
+        else if (strcmp(argv[i], "--ep-size") == 0 && i + 1 < argc) ep_size_arg = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tp-size") == 0 && i + 1 < argc) tp_size_arg = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ep-rank") == 0 && i + 1 < argc) ep_rank_arg = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ep-switch-tokens") == 0 && i + 1 < argc) ep_switch_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             const char *p = argv[++i];
             if (strcmp(p, "exact") == 0) admit_profile = 0;
@@ -1262,6 +1671,22 @@ int main(int argc, char **argv) {
     (void)exit_after_ring_test;
     if (max_slots < 1) max_slots = 4;
     if (max_slots > 64) max_slots = 64;
+    if (self_test_1271) {
+        if (!kernels_path) {
+            fprintf(stderr, "psionic-deepseek-serve: --self-test-1271 requires --kernels <path>\n");
+            return 2;
+        }
+        std::string kb;
+        if (!ds_read_file_bytes(kernels_path, kb) || kb.empty()) {
+            fprintf(stderr, "psionic-deepseek-serve: failed to read kernel bundle %s\n", kernels_path);
+            return 1;
+        }
+        if (ds_gpu_prewarm() != DS_OK) {
+            fprintf(stderr, "psionic-deepseek-serve: ds_gpu_prewarm(%s) failed: %s\n", ds_backend_name(), ds_last_error());
+            return 1;
+        }
+        return ds_run_self_test_1271((const uint8_t *)kb.data(), kb.size());
+    }
     if (dspark_conf < 0.0f) dspark_conf = (pp_stage >= 0) ? 0.35f : (confidential_maya ? 0.50f : 0.45f);
 
     std::string resolved_qzcard;
@@ -1416,6 +1841,20 @@ int main(int argc, char **argv) {
                 ds_backend_name(), (int)ost, ds_last_error());
         ds_checkpoint_close(&ckpt);
         return 1;
+    }
+
+    {
+        int world_sz = (ep_size_arg > tp_size_arg) ? ep_size_arg : tp_size_arg;
+        if (world_sz >= 2) {
+            DsRingParityResult rpr;
+            memset(&rpr, 0, sizeof(rpr));
+            (void)ds_engine_verify_startup_ring_parity(
+                srv.eng, ep_rank_arg, world_sz, max_slots,
+                ckpt.cfg.dim > 0 ? ckpt.cfg.dim : arena.cfg.dim,
+                disable_custom_ar ? 1 : 0, NULL, NULL, 0ULL, &rpr
+            );
+            (void)ep_switch_tokens;
+        }
     }
 
 #if defined(__linux__)

@@ -96,6 +96,20 @@ Check: `./coax/bin/coax test psionic/lib/deepseek/quant-recipe.coax --library`,
 (zero surviving mutants), and `psionic/tests/check_deepseek_ds5.sh` (strict
 `-Wall -Wextra -Werror` + ASan/UBSan).
 
+## Qwen4 QSA+MTP valid-column compaction and DeepSeek-V4.1 grouped verify indexer, strided `wo_a`, adaptive TP↔EP MoE, and startup ring parity probe (`psionic#1271`)
+
+1. **Qwen4 QSA + MTP valid-column compaction (`psionic/lib/qwen4/{qsa,kernels,kernels-cuda}.coax`, `#authority`, `0` surviving mutants on `qsa.coax`):**
+   - `q4_qsa_compact_valid_columns` and `q4_qsa_sparse_gqa_tree` scan the full active column span `col_span <= sel_stride`, compacting all non-negative tree/causal-visible positions (preserving MTP draft positions appended after `-1` / `0xffffffff` padded selection holes) into `0..<valid_cnt` and zero-filling only the unused tail `[valid_cnt..<col_span]`.
+   - Metal 4 (`q4k_qsa_sparse_gqa`) and CUDA (`q4_qsa_select_topk`, `q4_attn_gqa_sk`, `q4_qsa_union4`, `q4_qsa_flash_tile4`, `q4_qsa_paged_decode_batched`) skip `-1` (`0xffffffff`) holes across the active span without negative OOB KV indexing or UB bit-shifts.
+2. **DeepSeek-V4.1 multi-query grouped verify indexer & strided token-major `wo_a` (`psionic/lib/deepseek/gpu-kernels-common.coax`, `psionic/platform/deepseek-{cuda-fast.cuh,cuda-build.sh,gpu-core.h}`):**
+   - `ds_indexer_score_grouped` (`DSK_INDEXER_SCORE_GROUPED`, dispatched when `n_sub >= 2`) scores up to `8` consecutive verify/draft queries together with per-query `iw[q, h]` and causal `visible[q] = (pos_base + q + 1) / ratio`, reading each compressed FP4 KV row (`key_data`, `key_scales`) once from HBM with **0-ULP** parity to single-query `ds_indexer_score`.
+   - `ds_grouped_wo_a` (`ds_smem_tc_wo_a_token_major` on Ada/Hopper Tensor Cores) decomposes CTAs per `(tile, grp, rg_loc)` across `FP4_UE8M0`, `FP8_UE8M0`, `Q8_0`, and `BF16` and writes `o [T, G, D] × wo_a [G, R, D]` directly into strided token-major `[T, out_stride]` (`[T, G * R]`) read directly by `wo_b` with zero intermediate transpose (**0-ULP**).
+3. **Adaptive TP↔EP MoE & startup NCCL ring reduce-scatter parity probe (`psionic/platform/deepseek-{gpu-core.h,cuda-fast.cuh,cuda.c,metal.c,serve.cc}`):**
+   - `ds_derive_tp_moe_shard_from_ep` and `ds_engine_configure_moe_tp_ep` losslessly slice `world_size` contiguous EP MXFP4 shards (`[n_experts / world_size] × inter`) into TP shards (`[n_experts] × (inter / world_size)` when `(inter / world_size) % 32 == 0`), dispatching TP for short decode/verify batches (`n_sub <= ep_switch_tokens`) and EP for wider batches (`n_sub > ep_switch_tokens`).
+   - `ds_verify_ring_reduce_scatter_parity` / `ds_engine_verify_startup_ring_parity` probes `ds_cuda_ring_reduce_scatter_bf16` against NCCL at multi-GPU startup on order-sensitive mixed-magnitude BF16 cancellation inputs at both `1` row and `max_slot`, synchronizing mismatches across all ranks and unanimously auto-falling back to NCCL on any byte mismatch (or `--disable-custom-all-reduce`).
+
+Check: `./coax/bin/coax test psionic/lib/qwen4/{qsa,kernels,kernels-cuda}.coax --pkg coax=coax/lib`, `./coax/bin/coax mutate psionic/lib/qwen4/qsa.coax --changed origin/main --pkg coax=coax/lib` (0 surviving mutants), `./coax/bin/coax test psionic/lib/deepseek/{gpu-kernels-common,metal-kernels,cuda-kernels}.coax --pkg coax=coax/lib`, `psionic-deepseek-serve --kernels <metal|.ptxb> --self-test-1271`, and `psionic/tests/check_deepseek_ds5.sh`.
+
 ## Post-quantum executor releases, settlement verdicts, mesh witnesses, and GPU SHA-256 kernels refuse classical downgrade and fault mismatch
 
 `openagents.executor-release.v2` (`proto/openagents/executor/v1alpha1/release.proto`,

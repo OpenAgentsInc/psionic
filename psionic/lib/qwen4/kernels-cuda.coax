@@ -1823,11 +1823,12 @@ q4_qsa_select_topk :: (item:int,past_len:int,disable_qsa:int,max_blocks_keep:int
             }
         }
         for thread:0..<Q4_T256 {
+            kept_b:=ifx st_base[0]<max_blocks_keep then st_base[0] else max_blocks_keep;
             if thread<tail_rem {
-                sel_indices[sel_base+max_blocks_keep*4+thread]=cast(s32)(n_blocks*4+thread);
+                sel_indices[sel_base+kept_b*4+thread]=cast(s32)(n_blocks*4+thread);
             }
             if thread==0 {
-                sel_counts[tok]=cast(s32)(max_blocks_keep*4+tail_rem);
+                sel_counts[tok]=cast(s32)(kept_b*4+tail_rem);
             }
         }
     }
@@ -1885,8 +1886,8 @@ q4_attn_gqa_sk :: (item:int,n_head:int,n_head_kv:int,head_dim:int,n_splits:int,s
     if s_start<s_end {
         for idx:s_start..<s_end {
             cell:=ifx dense!=0 then idx else cast(int)sel_indices[sel_base+idx];
-            vis:=1;
-            if has_tree_mask!=0 {
+            vis:=ifx cell>=0 then 1 else 0;
+            if vis!=0 && has_tree_mask!=0 {
                 if dense!=0 {
                     if idx>=pos_base {
                         want_k:=idx-pos_base;
@@ -1901,8 +1902,11 @@ q4_attn_gqa_sk :: (item:int,n_head:int,n_head_kv:int,head_dim:int,n_splits:int,s
                         cell=pos_base+mapped;
                     }
                 } else if cell>=pos_base {
-                    vis=ifx ((tmask>>cast(u32)(cell-pos_base))&1)!=0 then 1 else 0;
+                    rel:=cell-pos_base;
+                    vis=ifx rel<32 && ((tmask>>cast(u32)rel)&1)!=0 then 1 else 0;
                 }
+            } else if vis!=0 && dense==0 && cell>pos_base+tok {
+                vis=0;
             }
             if vis!=0 {
                 for thread:0..<Q4_T32 {
@@ -10349,80 +10353,92 @@ q4_qsa_score_blocks_nb16 :: (item:int,n_q:int,btiles:int,score_stride:int,past_l
 // Merges up to 4 consecutive queries' sorted Top-512 block lists + incomplete tail blocks into a single
 // sorted `(block_id << 4) | mask4` union list (`>80%` shared blocks -> ~3.3x fewer KV loads!).
 // Launch groups = ceil(n_tokens / 4), threads = 256.
-q4_qsa_union4 :: (item:int,n_tokens:int,past_len:int,sel_stride:int,union_stride:int,sel_indices:[]s32,sel_counts:[]s32,union_out:[]u32,union_counts:[]s32) #export_c #effects(all) {
-    b_lists:[2048]s32 = ---;
-    tail_b:[4]s32 = ---;
-    q_lens:[4]int = ---;
+q4_union_load_blk :: (sel_indices:[]s32,off:int,p_max:int) -> s32 #effects(all) {
+    raw:=sel_indices[off];
+    return ifx raw>=0 && cast(int)raw<=p_max then (raw>>2) else -1;
+}
 
+q4_qsa_union4 :: (item:int,n_tokens:int,past_len:int,sel_stride:int,union_stride:int,sel_indices:[]s32,sel_counts:[]s32,union_out:[]u32,union_counts:[]s32) #export_c #effects(all) {
     tok0:=item*4;
     if tok0>=n_tokens {return;}
     nq:=ifx tok0+4<=n_tokens then 4 else n_tokens-tok0;
 
     for thread:0..<Q4_T256 {
-        if thread<4 {
-            len_q:int=0;
-            tb:s32=0x7fffffff;
-            if thread<nq {
-                rc:=cast(int)sel_counts[tok0+thread];
-                nb:=ifx rc>0 then rc>>2 else 0;
-                if nb>512 {nb=512;}
-                pos_q:=past_len+tok0+thread;
-                has_tail:=ifx ((pos_q+1)&3)!=0 then 1 else 0;
-                if has_tail!=0 {tb=cast(s32)(pos_q>>2);}
-                len_q=nb+has_tail;
-            }
-            q_lens[thread]=len_q;
-            tail_b[thread]=tb;
-        }
-        for m:0..<8 {
-            idx:=m*256+thread;
-            q:=idx>>9;
-            r:=idx&511;
-            val:s32=0x7fffffff;
-            if q<nq {
-                rc:=cast(int)sel_counts[tok0+q];
-                nb:=ifx rc>0 then rc>>2 else 0;
-                if nb>512 {nb=512;}
-                if r<nb {
-                    val=sel_indices[(tok0+q)*sel_stride+r*4]>>2;
-                }
-            }
-            b_lists[m*256+thread]=val;
-        }
-    }
-
-    for thread:0..<Q4_T256 {
         if thread==0 {
-            n0:=q_lens[0];n1:=q_lens[1];n2:=q_lens[2];n3:=q_lens[3];
-            rc0:=ifx 0<nq && sel_counts[tok0+0]>0 then cast(int)(sel_counts[tok0+0]>>2) else 0;
-            rc1:=ifx 1<nq && sel_counts[tok0+1]>0 then cast(int)(sel_counts[tok0+1]>>2) else 0;
-            rc2:=ifx 2<nq && sel_counts[tok0+2]>0 then cast(int)(sel_counts[tok0+2]>>2) else 0;
-            rc3:=ifx 3<nq && sel_counts[tok0+3]>0 then cast(int)(sel_counts[tok0+3]>>2) else 0;
-            if rc0>512 {rc0=512;}
-            if rc1>512 {rc1=512;}
-            if rc2>512 {rc2=512;}
-            if rc3>512 {rc3=512;}
+            INF_B:s32 = 0x7fffffff;
+            p0:=past_len+tok0+0;p1:=past_len+tok0+1;p2:=past_len+tok0+2;p3:=past_len+tok0+3;
+            rc0:=ifx 0<nq then cast(int)sel_counts[tok0+0] else 0;
+            rc1:=ifx 1<nq then cast(int)sel_counts[tok0+1] else 0;
+            rc2:=ifx 2<nq then cast(int)sel_counts[tok0+2] else 0;
+            rc3:=ifx 3<nq then cast(int)sel_counts[tok0+3] else 0;
+            lim0:=ifx rc0>0 then (ifx rc0<sel_stride then rc0 else sel_stride) else (ifx rc0<0 && p0>=0 then ((p0+4)>>2) else 0);
+            lim1:=ifx rc1>0 then (ifx rc1<sel_stride then rc1 else sel_stride) else (ifx rc1<0 && p1>=0 then ((p1+4)>>2) else 0);
+            lim2:=ifx rc2>0 then (ifx rc2<sel_stride then rc2 else sel_stride) else (ifx rc2<0 && p2>=0 then ((p2+4)>>2) else 0);
+            lim3:=ifx rc3>0 then (ifx rc3<sel_stride then rc3 else sel_stride) else (ifx rc3<0 && p3>=0 then ((p3+4)>>2) else 0);
+            tb0:=ifx 0<nq && rc0>=0 && p0>=0 && ((p0+1)&3)!=0 then cast(s32)(p0>>2) else INF_B;
+            tb1:=ifx 1<nq && rc1>=0 && p1>=0 && ((p1+1)&3)!=0 then cast(s32)(p1>>2) else INF_B;
+            tb2:=ifx 2<nq && rc2>=0 && p2>=0 && ((p2+1)&3)!=0 then cast(s32)(p2>>2) else INF_B;
+            tb3:=ifx 3<nq && rc3>=0 && p3>=0 && ((p3+1)&3)!=0 then cast(s32)(p3>>2) else INF_B;
             i0:int=0;i1:int=0;i2:int=0;i3:int=0;
+            b0:s32=INF_B;b1:s32=INF_B;b2:s32=INF_B;b3:s32=INF_B;
+            if rc0<0 {if i0<lim0 {b0=0;}} else {for s:0..<lim0 {vb:=q4_union_load_blk(sel_indices,(tok0+0)*sel_stride+s,p0);if vb>=0 {b0=vb;i0=s;break;} i0=s+1;}}
+            if rc1<0 {if i1<lim1 {b1=0;}} else {for s:0..<lim1 {vb:=q4_union_load_blk(sel_indices,(tok0+1)*sel_stride+s,p1);if vb>=0 {b1=vb;i1=s;break;} i1=s+1;}}
+            if rc2<0 {if i2<lim2 {b2=0;}} else {for s:0..<lim2 {vb:=q4_union_load_blk(sel_indices,(tok0+2)*sel_stride+s,p2);if vb>=0 {b2=vb;i2=s;break;} i2=s+1;}}
+            if rc3<0 {if i3<lim3 {b3=0;}} else {for s:0..<lim3 {vb:=q4_union_load_blk(sel_indices,(tok0+3)*sel_stride+s,p3);if vb>=0 {b3=vb;i3=s;break;} i3=s+1;}}
+
             u_cnt:int=0;
             ubase:=item*union_stride;
-            for step:0..<2056 {
-                v0:=ifx i0<n0 then (ifx i0<rc0 then b_lists[0*512+i0] else tail_b[0]) else cast(s32)0x7fffffff;
-                v1:=ifx i1<n1 then (ifx i1<rc1 then b_lists[1*512+i1] else tail_b[1]) else cast(s32)0x7fffffff;
-                v2:=ifx i2<n2 then (ifx i2<rc2 then b_lists[2*512+i2] else tail_b[2]) else cast(s32)0x7fffffff;
-                v3:=ifx i3<n3 then (ifx i3<rc3 then b_lists[3*512+i3] else tail_b[3]) else cast(s32)0x7fffffff;
+            max_steps:=lim0+lim1+lim2+lim3+4;
+            for step:0..<max_steps {
+                v0:=ifx b0<tb0 then b0 else tb0;
+                v1:=ifx b1<tb1 then b1 else tb1;
+                v2:=ifx b2<tb2 then b2 else tb2;
+                v3:=ifx b3<tb3 then b3 else tb3;
                 mn:=v0;
                 if v1<mn {mn=v1;}
                 if v2<mn {mn=v2;}
                 if v3<mn {mn=v3;}
-                if mn<cast(s32)0x7fffffff {
-                    m4:u32=0;
-                    if v0==mn {m4|=1;i0+=1;}
-                    if v1==mn {m4|=2;i1+=1;}
-                    if v2==mn {m4|=4;i2+=1;}
-                    if v3==mn {m4|=8;i3+=1;}
-                    union_out[ubase+u_cnt]=(cast(u32)mn<<4)|m4;
-                    u_cnt+=1;
+                if mn>=INF_B || u_cnt>=union_stride {break;}
+
+                m4:u32=0;
+                if v0==mn {
+                    m4|=1;
+                    if tb0==mn {tb0=INF_B;}
+                    if b0==mn {
+                        b0=INF_B;
+                        if rc0<0 {i0+=1;if i0<lim0 {b0=cast(s32)i0;}}
+                        else {for s:(i0+1)..<lim0 {vb:=q4_union_load_blk(sel_indices,(tok0+0)*sel_stride+s,p0);if vb>=0 && vb!=mn {b0=vb;i0=s;break;} i0=s+1;}}
+                    }
                 }
+                if v1==mn {
+                    m4|=2;
+                    if tb1==mn {tb1=INF_B;}
+                    if b1==mn {
+                        b1=INF_B;
+                        if rc1<0 {i1+=1;if i1<lim1 {b1=cast(s32)i1;}}
+                        else {for s:(i1+1)..<lim1 {vb:=q4_union_load_blk(sel_indices,(tok0+1)*sel_stride+s,p1);if vb>=0 && vb!=mn {b1=vb;i1=s;break;} i1=s+1;}}
+                    }
+                }
+                if v2==mn {
+                    m4|=4;
+                    if tb2==mn {tb2=INF_B;}
+                    if b2==mn {
+                        b2=INF_B;
+                        if rc2<0 {i2+=1;if i2<lim2 {b2=cast(s32)i2;}}
+                        else {for s:(i2+1)..<lim2 {vb:=q4_union_load_blk(sel_indices,(tok0+2)*sel_stride+s,p2);if vb>=0 && vb!=mn {b2=vb;i2=s;break;} i2=s+1;}}
+                    }
+                }
+                if v3==mn {
+                    m4|=8;
+                    if tb3==mn {tb3=INF_B;}
+                    if b3==mn {
+                        b3=INF_B;
+                        if rc3<0 {i3+=1;if i3<lim3 {b3=cast(s32)i3;}}
+                        else {for s:(i3+1)..<lim3 {vb:=q4_union_load_blk(sel_indices,(tok0+3)*sel_stride+s,p3);if vb>=0 && vb!=mn {b3=vb;i3=s;break;} i3=s+1;}}
+                    }
+                }
+                union_out[ubase+u_cnt]=(cast(u32)mn<<4)|m4;
+                u_cnt+=1;
             }
             union_counts[item]=cast(s32)u_cnt;
         }
@@ -10475,7 +10491,8 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
     for ui:0..<n_iter {
         entry:=ifx dense!=0 then (cast(u32)ui<<4)|15 else union_blocks[qg*union_stride+ui];
         b:=cast(int)(entry>>4);
-        mask4:=entry&15;
+        b_ok:=ifx b>=0 && b*4<max_valid_cell then 1 else 0;
+        mask4:=ifx b_ok!=0 then (entry&15) else cast(u32)0;
 
         for thread:0..<Q4_T256 {
             blk:=thread>>5;
@@ -10483,7 +10500,7 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
             for sub:0..<4 {
                 cell:=b*4+sub;
                 vk:f32=0.0f32;vv:f32=0.0f32;
-                if cell<max_valid_cell {
+                if b_ok!=0 && cell>=0 && cell<max_valid_cell {
                     if kv_mode==0 {
                         kv_b:=(cell*2+hkv)*256+thread;
                         vk=cu_f16_to_f32(cast(u32)k_cache[kv_b]);
@@ -11118,6 +11135,63 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
     // Unique blocks across q=0..3: {2 (mask 15), 3 (mask 15), 5 (mask 15), 11 (mask 15), 20 (tail of q=0 -> mask 1), 21 (tail of q=2,3 -> mask 12)} = 6 blocks!
     #assert u_cnt[0]==6;
     #assert u_out[0]==((2<<4)|15) && u_out[1]==((3<<4)|15) && u_out[4]==((20<<4)|1) && u_out[5]==((21<<4)|12);
+
+    // Regression (#1271): `-1` padded selection holes BEFORE appended MTP draft positions in `sel_indices`
+    // must be skipped cleanly across `q4_qsa_union4`, `q4_qsa_flash_tile4`, `q4_attn_gqa_sk`, and `q4_qsa_paged_decode_batched`.
+    sel_hole:[128]s32;
+    sel_comp:[128]s32;
+    cnt_hole:[4]s32;
+    cnt_comp:[4]s32;
+    for i:0..<128 {sel_hole[i]=-1;sel_comp[i]=0;}
+    for q:0..<4 {
+        b:=q*32;
+        // Historical block 2 (8..11), then `-1` holes at [4..7], historical block 5 (20..23), `-1` holes at [12..14],
+        // then MTP draft cells [80, 81, 82, 83, 84, 85] appended at [15..20]!
+        for c:0..<4 {
+            sel_hole[b+c]=cast(s32)(8+c);
+            sel_hole[b+8+c]=cast(s32)(20+c);
+            sel_comp[b+c]=cast(s32)(8+c);
+            sel_comp[b+4+c]=cast(s32)(20+c);
+        }
+        n_mtp:=q+3; // q=0->80..82(3), q=1->80..83(4), q=2->80..84(5), q=3->80..85(6)
+        for m:0..<n_mtp {
+            sel_hole[b+15+m]=cast(s32)(80+m);
+            sel_comp[b+8+m]=cast(s32)(80+m);
+        }
+        cnt_hole[q]=cast(s32)(15+n_mtp);
+        cnt_comp[q]=cast(s32)(8+n_mtp);
+    }
+    uh_out:[32]u32;uc_out:[32]u32;
+    uh_cnt:[2]s32;uc_cnt:[2]s32;
+    q4_qsa_union4(0,4,82,32,32,sel_hole[..],cnt_hole[..],uh_out[..],uh_cnt[..]);
+    q4_qsa_union4(0,4,82,32,32,sel_comp[..],cnt_comp[..],uc_out[..],uc_cnt[..]);
+    #assert uh_cnt[0]==4 && uh_cnt[0]==uc_cnt[0];
+    for i:0..<4 {#assert uh_out[i]==uc_out[i];}
+
+    // Verify `q4_attn_gqa_sk` (with tree mask + `-1` holes) and `q4_qsa_paged_decode_batched` match compacted indices 0-ULP!
+    q_vec:[512]f32 = ---;
+    for i:0..<512 {q_vec[i]=sin(f32(i+1)*0.07f32)*0.5f32;}
+    kc_u16:[2816]u16 = ---;vc_u16:[2816]u16 = ---;
+    for i:0..<2816 {
+        kc_u16[i]=q4_f32_to_fp16(cos(f32(i+3)*0.03f32)*0.4f32);
+        vc_u16[i]=q4_f32_to_fp16(sin(f32(i+5)*0.05f32)*0.6f32);
+    }
+    tmasks:[4]u32 = [4]u32.[1,3,5,13];
+    sk_mh:[8]f32;sk_sh:[8]f32;sk_oh:[256]f32;
+    sk_mc:[8]f32;sk_sc:[8]f32;sk_oc:[256]f32;
+    for it_sk:0..<8 {
+        q4_attn_gqa_sk(it_sk,2,1,32,1,32,0,82,0,0,1,q_vec[..],kc_u16[..],vc_u16[..],pos3d[..],sel_hole[..],cnt_hole[..],tmasks[..],sk_mh[..],sk_sh[..],sk_oh[..]);
+        q4_attn_gqa_sk(it_sk,2,1,32,1,32,0,82,0,0,1,q_vec[..],kc_u16[..],vc_u16[..],pos3d[..],sel_comp[..],cnt_comp[..],tmasks[..],sk_mc[..],sk_sc[..],sk_oc[..]);
+    }
+    for i:0..<256 {#assert f32_bits(sk_oh[i])==f32_bits(sk_oc[i]);}
+
+    k_ptrs:[1]u64 = [1]u64.[0];v_ptrs:[1]u64 = [1]u64.[0];
+    spast:[1]s32 = [1]s32.[82];sdense:[1]s32 = [1]s32.[0];
+    pm_h:[2]f32;ps_h:[2]f32;po_h:[64]f32;
+    pm_c:[2]f32;ps_c:[2]f32;po_c:[64]f32;
+    q4_qsa_paged_decode_batched(0,1,2,1,32,1,32,0,q_vec[..],k_ptrs[..],v_ptrs[..],kc_u16[..],vc_u16[..],spast[..],sdense[..],sel_hole[..],cnt_hole[..],pm_h[..],ps_h[..],po_h[..]);
+    q4_qsa_paged_decode_batched(0,1,2,1,32,1,32,0,q_vec[..],k_ptrs[..],v_ptrs[..],kc_u16[..],vc_u16[..],spast[..],sdense[..],sel_comp[..],cnt_comp[..],pm_c[..],ps_c[..],po_c[..]);
+    for i:0..<64 {#assert f32_bits(po_h[i])==f32_bits(po_c[i]);}
 }
 
 #test "Wave 2B Slice 3+4 kv_q8/q4_0 GQA + Top-2 tree masks & GDN parent_slots parity" {
@@ -19587,92 +19661,94 @@ q4_qsa_paged_decode_batched :: (item:int,n_slots:int,n_head:int,n_head_kv:int,he
     if s_start<s_end {
         for idx:s_start..<s_end {
             cell:=ifx dense!=0 then idx else cast(int)sel_indices[sel_base+idx];
-            // Cooperatively decode K[cell, hkv, 0..head_dim-1] ONCE into `kv_sh[256]` across all 256 threads!
-            for thread:0..<Q4_T256 {
-                kv_val:f32=0.0f32;
-                if thread<head_dim {
-                    if kv_mode==0 {
-                        kv_val=q4_fp16(cast(u32)k_pool[k_base+(cell*n_head_kv+hkv)*head_dim+thread]);
-                    } else if kv_mode==1 {
-                        blk:=thread>>5;
-                        ln:=thread&31;
-                        b_u16:=k_base+((cell*n_head_kv+hkv)*n_blks+blk)*17;
-                        dk:=q4_fp16(cast(u32)k_pool[b_u16]);
-                        wk:=cast(u32)k_pool[b_u16+1+(ln>>1)];
-                        kv_val=dk*q4_signed_u8(ifx (ln&1)==0 then wk&255 else (wk>>8)&255);
-                    } else {
-                        blk:=thread>>5;
-                        ln:=thread&31;
-                        b_u16:=k_base+((cell*n_head_kv+hkv)*n_blks+blk)*9;
-                        dk:=q4_fp16(cast(u32)k_pool[b_u16]);
-                        wk:=cast(u32)k_pool[b_u16+1+(ln>>2)];
-                        sh4:=cast(u32)((ln&3)*4);
-                        kv_val=dk*f32(cast(int)((wk>>sh4)&15)-8);
+            if cell>=0 && cell<=past_len {
+                // Cooperatively decode K[cell, hkv, 0..head_dim-1] ONCE into `kv_sh[256]` across all 256 threads!
+                for thread:0..<Q4_T256 {
+                    kv_val:f32=0.0f32;
+                    if thread<head_dim {
+                        if kv_mode==0 {
+                            kv_val=q4_fp16(cast(u32)k_pool[k_base+(cell*n_head_kv+hkv)*head_dim+thread]);
+                        } else if kv_mode==1 {
+                            blk:=thread>>5;
+                            ln:=thread&31;
+                            b_u16:=k_base+((cell*n_head_kv+hkv)*n_blks+blk)*17;
+                            dk:=q4_fp16(cast(u32)k_pool[b_u16]);
+                            wk:=cast(u32)k_pool[b_u16+1+(ln>>1)];
+                            kv_val=dk*q4_signed_u8(ifx (ln&1)==0 then wk&255 else (wk>>8)&255);
+                        } else {
+                            blk:=thread>>5;
+                            ln:=thread&31;
+                            b_u16:=k_base+((cell*n_head_kv+hkv)*n_blks+blk)*9;
+                            dk:=q4_fp16(cast(u32)k_pool[b_u16]);
+                            wk:=cast(u32)k_pool[b_u16+1+(ln>>2)];
+                            sh4:=cast(u32)((ln&3)*4);
+                            kv_val=dk*f32(cast(int)((wk>>sh4)&15)-8);
+                        }
+                    }
+                    kv_sh[thread]=kv_val;
+                }
+                for thread:0..<Q4_T256 {
+                    gh:=thread>>5;
+                    lane:=thread&31;
+                    s:f32=0.0f32;
+                    if gh<gqa {
+                        for k:0..<8 {
+                            d:=lane*8+k;
+                            if d<head_dim {s+=q_sh[thread*8+k]*kv_sh[d];}
+                        }
+                    }
+                    part[thread]=s;
+                }
+                for thread:0..<Q4_T256 {
+                    if thread<8 && thread<gqa {
+                        score:f32=0.0f32;
+                        for j:0..<32 {score+=part[thread*32+j];}
+                        m_old:=st_m[thread];
+                        m_new:=ifx score>m_old then score else m_old;
+                        alpha:=ifx m_old<=Q4_NEG_INF*0.5f32 then 0.0f32 else exp(m_old-m_new);
+                        beta:=exp(score-m_new);
+                        st_m[thread]=m_new;
+                        st_l[thread]=st_l[thread]*alpha+beta;
+                        st_a[thread]=alpha;
+                        st_b[thread]=beta;
                     }
                 }
-                kv_sh[thread]=kv_val;
-            }
-            for thread:0..<Q4_T256 {
-                gh:=thread>>5;
-                lane:=thread&31;
-                s:f32=0.0f32;
-                if gh<gqa {
-                    for k:0..<8 {
-                        d:=lane*8+k;
-                        if d<head_dim {s+=q_sh[thread*8+k]*kv_sh[d];}
+                // Cooperatively decode V[cell, hkv, 0..head_dim-1] ONCE into `kv_sh[256]`!
+                for thread:0..<Q4_T256 {
+                    vv:f32=0.0f32;
+                    if thread<head_dim {
+                        if kv_mode==0 {
+                            vv=q4_fp16(cast(u32)v_pool[v_base+(cell*n_head_kv+hkv)*head_dim+thread]);
+                        } else if kv_mode==1 {
+                            blk:=thread>>5;
+                            ln:=thread&31;
+                            b_u16:=v_base+((cell*n_head_kv+hkv)*n_blks+blk)*17;
+                            dv:=q4_fp16(cast(u32)v_pool[b_u16]);
+                            wv:=cast(u32)v_pool[b_u16+1+(ln>>1)];
+                            vv=dv*q4_signed_u8(ifx (ln&1)==0 then wv&255 else (wv>>8)&255);
+                        } else {
+                            blk:=thread>>5;
+                            ln:=thread&31;
+                            b_u16:=v_base+((cell*n_head_kv+hkv)*n_blks+blk)*9;
+                            dv:=q4_fp16(cast(u32)v_pool[b_u16]);
+                            wv:=cast(u32)v_pool[b_u16+1+(ln>>2)];
+                            sh4:=cast(u32)((ln&3)*4);
+                            vv=dv*f32(cast(int)((wv>>sh4)&15)-8);
+                        }
                     }
+                    kv_sh[thread]=vv;
                 }
-                part[thread]=s;
-            }
-            for thread:0..<Q4_T256 {
-                if thread<8 && thread<gqa {
-                    score:f32=0.0f32;
-                    for j:0..<32 {score+=part[thread*32+j];}
-                    m_old:=st_m[thread];
-                    m_new:=ifx score>m_old then score else m_old;
-                    alpha:=ifx m_old<=Q4_NEG_INF*0.5f32 then 0.0f32 else exp(m_old-m_new);
-                    beta:=exp(score-m_new);
-                    st_m[thread]=m_new;
-                    st_l[thread]=st_l[thread]*alpha+beta;
-                    st_a[thread]=alpha;
-                    st_b[thread]=beta;
-                }
-            }
-            // Cooperatively decode V[cell, hkv, 0..head_dim-1] ONCE into `kv_sh[256]`!
-            for thread:0..<Q4_T256 {
-                vv:f32=0.0f32;
-                if thread<head_dim {
-                    if kv_mode==0 {
-                        vv=q4_fp16(cast(u32)v_pool[v_base+(cell*n_head_kv+hkv)*head_dim+thread]);
-                    } else if kv_mode==1 {
-                        blk:=thread>>5;
-                        ln:=thread&31;
-                        b_u16:=v_base+((cell*n_head_kv+hkv)*n_blks+blk)*17;
-                        dv:=q4_fp16(cast(u32)v_pool[b_u16]);
-                        wv:=cast(u32)v_pool[b_u16+1+(ln>>1)];
-                        vv=dv*q4_signed_u8(ifx (ln&1)==0 then wv&255 else (wv>>8)&255);
-                    } else {
-                        blk:=thread>>5;
-                        ln:=thread&31;
-                        b_u16:=v_base+((cell*n_head_kv+hkv)*n_blks+blk)*9;
-                        dv:=q4_fp16(cast(u32)v_pool[b_u16]);
-                        wv:=cast(u32)v_pool[b_u16+1+(ln>>2)];
-                        sh4:=cast(u32)((ln&3)*4);
-                        vv=dv*f32(cast(int)((wv>>sh4)&15)-8);
-                    }
-                }
-                kv_sh[thread]=vv;
-            }
-            for thread:0..<Q4_T256 {
-                gh:=thread>>5;
-                lane:=thread&31;
-                if gh<gqa {
-                    alpha:=st_a[gh];
-                    beta:=st_b[gh];
-                    for k:0..<8 {
-                        d:=lane*8+k;
-                        if d<head_dim {
-                            acc_sh[thread*8+k]=acc_sh[thread*8+k]*alpha+beta*kv_sh[d];
+                for thread:0..<Q4_T256 {
+                    gh:=thread>>5;
+                    lane:=thread&31;
+                    if gh<gqa {
+                        alpha:=st_a[gh];
+                        beta:=st_b[gh];
+                        for k:0..<8 {
+                            d:=lane*8+k;
+                            if d<head_dim {
+                                acc_sh[thread*8+k]=acc_sh[thread*8+k]*alpha+beta*kv_sh[d];
+                            }
                         }
                     }
                 }

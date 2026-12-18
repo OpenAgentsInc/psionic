@@ -596,6 +596,69 @@ static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
     g_ds_k_fused_rtr_disp = out[5];
 }
 
+static void dsg_try_load_ring_rs(DsGpuModule mod, DsGpuKernel *k_out) {
+    *k_out = NULL;
+    if (mod) (void)pc_kernel(mod, "ds_cuda_ring_reduce_scatter_bf16", k_out);
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+typedef int (*DsNcclReduceScatterFn)(const void *, void *, size_t, int, int, void *, void *);
+typedef int (*DsNcclAllReduceFn)(const void *, void *, size_t, int, int, void *, void *);
+static void *ds_get_nccl_handle(void) {
+    static void *h = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        h = dlopen("libnccl.so.2", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = dlopen("libnccl.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    return h;
+}
+#endif
+
+static DsStatus dsg_nccl_reduce_scatter_bf16(
+    void *nccl_comm, DsGpuBuf send_buf, DsGpuBuf recv_buf, size_t recv_count, DsGpuStream st
+) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!nccl_comm) return DS_ERR_ABSENT;
+    void *h = ds_get_nccl_handle();
+    if (!h) return DS_ERR_ABSENT;
+    DsNcclReduceScatterFn fn = NULL;
+    *(void **)(&fn) = dlsym(h, "ncclReduceScatter");
+    if (!fn) return DS_ERR_ABSENT;
+    /* ncclBfloat16 = 9, ncclSum = 0 */
+    if (fn((const void *)(uintptr_t)send_buf, (void *)(uintptr_t)recv_buf,
+           recv_count, 9, 0, nccl_comm, (void *)st) != 0) {
+        return DS_ERR_DEVICE;
+    }
+    return DS_OK;
+#else
+    (void)nccl_comm; (void)send_buf; (void)recv_buf; (void)recv_count; (void)st;
+    return DS_ERR_ABSENT;
+#endif
+}
+
+static DsStatus dsg_nccl_all_reduce_max_i32(void *nccl_comm, DsGpuBuf inout_buf, DsGpuStream st) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!nccl_comm) return DS_ERR_ABSENT;
+    void *h = ds_get_nccl_handle();
+    if (!h) return DS_ERR_ABSENT;
+    DsNcclAllReduceFn fn = NULL;
+    *(void **)(&fn) = dlsym(h, "ncclAllReduce");
+    if (!fn) return DS_ERR_ABSENT;
+    /* ncclInt32 = 2, ncclMax = 2 */
+    if (fn((const void *)(uintptr_t)inout_buf, (void *)(uintptr_t)inout_buf,
+           1u, 2, 2, nccl_comm, (void *)st) != 0) {
+        return DS_ERR_DEVICE;
+    }
+    return DS_OK;
+#else
+    (void)nccl_comm; (void)inout_buf; (void)st;
+    return DS_ERR_ABSENT;
+#endif
+}
+
 #define dsg_compile(img, len, mod_out, k_out) dsg_compile_named((img), (len), G_DSK_NAMES, DSK_COUNT, (mod_out), (k_out))
 #define dsg_unload(mod, k_arr)                dsg_unload_count((mod), (k_arr), DSK_COUNT)
 

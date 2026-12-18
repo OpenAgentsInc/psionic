@@ -288,6 +288,23 @@ static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
     for (int i = 0; i < 8; i++) out[i] = NULL;
 }
 
+static void dsg_try_load_ring_rs(DsGpuModule mod, DsGpuKernel *k_out) {
+    (void)mod;
+    *k_out = NULL;
+}
+
+static DsStatus dsg_nccl_reduce_scatter_bf16(
+    void *nccl_comm, DsGpuBuf send_buf, DsGpuBuf recv_buf, size_t recv_count, DsGpuStream st
+) {
+    (void)nccl_comm; (void)send_buf; (void)recv_buf; (void)recv_count; (void)st;
+    return DS_ERR_ABSENT;
+}
+
+static DsStatus dsg_nccl_all_reduce_max_i32(void *nccl_comm, DsGpuBuf inout_buf, DsGpuStream st) {
+    (void)nccl_comm; (void)inout_buf; (void)st;
+    return DS_ERR_ABSENT;
+}
+
 #define dsg_compile(img, len, mod_out, k_out) dsg_compile_named((img), (len), G_DSK_NAMES, DSK_COUNT, (mod_out), (k_out))
 #define dsg_unload(mod, k_arr)                dsg_unload_count((mod), (k_arr), DSK_COUNT)
 

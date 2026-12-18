@@ -175,18 +175,21 @@ joined = re.sub(
 )
 joined = re.sub(
     r'extern "C" __global__ OA_LB\(128, 6\) void ds_grouped_wo_a\([^{]+\{[\s\S]*?\n\}',
-    'extern "C" __global__ OA_LB(128, 6) void ds_grouped_wo_a(int64_t coax_items, int64_t l_o_groups, int64_t l_o_lora, int64_t l_g_dim, int64_t l_n_tok, int64_t l_qtype, coax_v_u16 l_w, coax_v_u8 l_scales, coax_v_u32 l_grids, coax_v_f32 l_x, coax_v_f32 l_out) {\n'
+    'extern "C" __global__ OA_LB(128, 8) void ds_grouped_wo_a(int64_t coax_items, int64_t l_o_groups, int64_t l_o_lora, int64_t l_g_dim, int64_t l_n_tok, int64_t l_out_stride, int64_t l_qtype, coax_v_u16 l_w, coax_v_u8 l_scales, coax_v_u32 l_grids, coax_v_f32 l_x, coax_v_f32 l_out) {\n'
     '  (void)l_grids;\n'
     '  __shared__ __align__(16) DsTile8Smem16 sm;\n'
     '  int64_t coax_item = (int64_t)blockIdx.x;\n'
     '  if (coax_item >= coax_items) return;\n'
-    '  int rows = (int)l_o_groups * (int)l_o_lora;\n'
-    '  int rg_cnt = (rows + 15) >> 4;\n'
+    '  int rg_per_grp = ((int)l_o_lora + 15) >> 4;\n'
+    '  int rg_cnt = (int)l_o_groups * rg_per_grp;\n'
+    '  if (rg_cnt <= 0) return;\n'
     '  int tile = (int)coax_item / rg_cnt;\n'
-    '  int rg = (int)coax_item % rg_cnt;\n'
+    '  int rg_all = (int)coax_item % rg_cnt;\n'
+    '  int grp = rg_all / rg_per_grp;\n'
+    '  int r_loc0 = (rg_all % rg_per_grp) * 16;\n'
     '  int tb = tile * 8;\n'
     '  int nt = (tb + 8 <= (int)l_n_tok) ? 8 : ((int)l_n_tok - tb);\n'
-    '  ds_smem_tc_tile8_cta16(rg * 16, rows, (int)l_g_dim, (int)l_o_groups * (int)l_g_dim, 1, (int)l_o_lora, tb, nt, (int)l_qtype, l_w.data, l_scales.data, l_x.data, l_out.data, sm);\n'
+    '  ds_smem_tc_wo_a_token_major(grp, r_loc0, (int)l_o_groups, (int)l_o_lora, (int)l_g_dim, (int)l_out_stride, tb, nt, (int)l_qtype, l_w.data, l_scales.data, l_x.data, l_out.data, sm);\n'
     '}',
     joined, count=1,
 )
@@ -262,6 +265,11 @@ joined = re.sub(
 joined = re.sub(
     r'(extern "C" __global__ OA_LB\(256, 4\) void ds_indexer_score\([^{]+\{[\s\S]*?if \(coax_item >= coax_items\) return;\n)',
     r'\1  if (l_idx_heads == 32 && l_idx_dim == 128 && (l_rope_dim & 1) == 0) { ds_fast_indexer_score((int)coax_item, (int)coax_items, (int)l_n_tok, (int)l_pos_base, (int)l_ratio, (int)l_comp_cap, (int)l_rope_dim, l_rope_comp_cs.data, l_iq_in.data, l_iw_in.data, l_key_data.data, l_key_scales.data, l_scores_out.data, l_step_pos_buf.data, coax_tg_l_sh_iq.e, coax_tg_l_sh_iq_q.e, coax_tg_l_sh_iw.e); return; }\n',
+    joined, count=1,
+)
+joined = re.sub(
+    r'(extern "C" __global__ OA_LB\(256, 4\) void ds_indexer_score_grouped\([^{]+\{[\s\S]*?if \(coax_item >= coax_items\) return;\n)',
+    r'\1  if (l_idx_heads == 32 && l_idx_dim == 128 && (l_rope_dim & 1) == 0) { ds_fast_indexer_score_grouped((int)coax_item, (int)coax_items, (int)l_n_tok, (int)l_pos_base, (int)l_ratio, (int)l_comp_cap, (int)l_rope_dim, l_rope_comp_cs.data, l_iq_in.data, l_iw_in.data, l_key_data.data, l_key_scales.data, l_scores_out.data, l_step_pos_buf.data, coax_tg_l_sh_iw.e, coax_tg_l_sh_kv.e, coax_tg_l_sh_q_fp4.e, coax_tg_l_sh_qsc.e); return; }\n',
     joined, count=1,
 )
 joined = re.sub(

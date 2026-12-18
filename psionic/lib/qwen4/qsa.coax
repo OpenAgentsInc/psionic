@@ -95,6 +95,12 @@ Q4QsaResult :: struct {
     written:int;
 }
 
+Q4QsaCompactResult :: struct {
+    status:Q4QsaStatus;
+    valid_count:int;
+    zero_fill_count:int;
+}
+
 #test "canonical Qwen4-35B-A3B QSA configuration, 1M-context n_sel_max <= 2051 bound, and config admission endpoints" {
     cfg:=q4_qsa_config_35b_a3b();
     #assert q4_qsa_valid_config(cfg);
@@ -1585,4 +1591,307 @@ qsa_tree_sparse_gqa :: (
         }
     }
     return Q4QsaResult.{status=Q4QsaStatus.ok,written=q_elems};
+}
+
+// Prefix-sum (`cumsum(valid)`) valid-column compaction for QSA + MTP speculative verify:
+//   - Scans all columns `0..<raw_indices.count` so MTP draft positions appended AFTER `-1`
+//     padded selection columns are preserved in column order instead of truncated at `valid_count`.
+//   - Skips `< 0` padded holes (`-1`), out-of-length indices (`>= seq_len`), and invisible sibling
+//     branches when `has_tree_mask` is true (`pos >= pos_base && !qsa_tree_slot_visible(...)`).
+//   - Enforces strictly increasing compacted valid KV slot indices (`pos > prev_slot`).
+//   - Writes compacted valid slots to `out_packed[0..<valid_count]` and `-1` to ONLY the packed
+//     tail `out_packed[valid_count..<pad_cols]` (`zero_fill_count = max(0, pad_cols - valid_count)`).
+q4_qsa_compact_valid_columns :: (
+    raw_indices:[] const int,
+    seq_len:int,
+    pos_base:int,
+    has_tree_mask:bool,
+    query_slot:int,
+    tree_mask:u32,
+    pad_cols:int,
+    out_packed:[]int
+)->Q4QsaCompactResult #export_c #effects(all) {
+    if seq_len<1 || seq_len>Q4_QSA_CONTEXT_MAX ||
+       raw_indices.count>Q4_QSA_SEL_MAX ||
+       pad_cols<0 || pad_cols>Q4_QSA_SEL_MAX {
+        return Q4QsaCompactResult.{status=Q4QsaStatus.range};
+    }
+    if has_tree_mask {
+        if pos_base<0 || pos_base+query_slot>=seq_len {
+            return Q4QsaCompactResult.{status=Q4QsaStatus.range};
+        }
+        if !qsa_tree_slot_visible(tree_mask,query_slot,0) ||
+           !qsa_tree_slot_visible(tree_mask,query_slot,query_slot) ||
+           (tree_mask>>cast(u32)(query_slot+1))!=cast(u32)0 {
+            return Q4QsaCompactResult.{status=Q4QsaStatus.range};
+        }
+    }
+
+    staged:[4096]int;
+    valid_cnt:=0;
+    prev_slot:=-1;
+    for c:0..<raw_indices.count {
+        pos:=raw_indices[c];
+        if pos>=0 && pos<seq_len {
+            vis:=true;
+            if has_tree_mask && pos>=pos_base { // mutant: equivalent (at pos == pos_base, key_slot == 0 is guaranteed visible by the tree_mask root check above)
+                vis=qsa_tree_slot_visible(tree_mask,query_slot,pos-pos_base);
+            }
+            if vis {
+                if pos<=prev_slot {
+                    return Q4QsaCompactResult.{status=Q4QsaStatus.range};
+                }
+                staged[valid_cnt]=pos;
+                valid_cnt+=1;
+                prev_slot=pos;
+            }
+        }
+    }
+
+    need_out:=ifx pad_cols>valid_cnt then pad_cols else valid_cnt; // mutant: equivalent (at pad_cols == valid_cnt both branches evaluate to valid_cnt)
+    if out_packed.count<need_out {
+        return Q4QsaCompactResult.{status=Q4QsaStatus.capacity};
+    }
+    for i:0..<valid_cnt {
+        out_packed[i]=staged[i];
+    }
+    zf:=ifx pad_cols>valid_cnt then pad_cols-valid_cnt else 0; // mutant: equivalent (at pad_cols == valid_cnt both branches evaluate to 0)
+    for i:valid_cnt..<pad_cols {
+        out_packed[i]=-1;
+    }
+    return Q4QsaCompactResult.{status=Q4QsaStatus.ok,valid_count=valid_cnt,zero_fill_count=zf};
+}
+
+// Sparse GQA over MTP/tree-padded selection rows containing `-1` holes before appended draft positions.
+q4_qsa_sparse_gqa_tree :: (
+    shape:Q4GqaShape,
+    pos_base:int,
+    has_tree_mask:bool,
+    tree_masks:[] const u32,
+    q:[] const f32,
+    k_cache:[] const f32,
+    v_cache:[] const f32,
+    sel_idx:[] const int,
+    sel_stride:int,
+    col_spans:[] const int,
+    out:[]f32
+)->Q4QsaResult #export_c #effects(all) {
+    if shape.n_tokens<1 || shape.n_tokens>Q4_QSA_TREE_MAX ||
+       pos_base<0 || shape.n_kv<pos_base+shape.n_tokens ||
+       sel_stride<1 || sel_stride>Q4_QSA_SEL_MAX {
+        return Q4QsaResult.{status=Q4QsaStatus.range};
+    }
+    if col_spans.count!=shape.n_tokens || sel_idx.count<shape.n_tokens*sel_stride ||
+       (has_tree_mask && tree_masks.count<shape.n_tokens) {
+        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+    }
+
+    packed_sel:[32768]int;
+    packed_cnt:[8]int;
+    tree_end:=pos_base+shape.n_tokens;
+    for t:0..<shape.n_tokens {
+        span:=col_spans[t];
+        if span<1 || span>sel_stride {
+            return Q4QsaResult.{status=Q4QsaStatus.range};
+        }
+        tm:=ifx has_tree_mask then tree_masks[t] else cast(u32)0; // mutant: equivalent (tree_mask is ignored when has_tree_mask is false)
+        seq_t:=ifx has_tree_mask then tree_end else pos_base+t+1;
+        row_off:=t*sel_stride;
+        cr:=q4_qsa_compact_valid_columns(
+            sel_idx[row_off..<row_off+span],
+            seq_t,
+            pos_base,
+            has_tree_mask,
+            t,
+            tm,
+            sel_stride,
+            packed_sel[row_off..<row_off+sel_stride]
+        );
+        if cr.status!=Q4QsaStatus.ok {
+            return Q4QsaResult.{status=cr.status};
+        }
+        if cr.valid_count<1 {
+            return Q4QsaResult.{status=Q4QsaStatus.range};
+        }
+        packed_cnt[t]=cr.valid_count;
+    }
+
+    total_sel:=shape.n_tokens*sel_stride;
+    if has_tree_mask {
+        return qsa_tree_sparse_gqa(shape,pos_base,tree_masks,q,k_cache,v_cache,packed_sel[0..<total_sel],sel_stride,packed_cnt[0..<shape.n_tokens],out);
+    }
+    return q4_qsa_sparse_gqa(shape,q,k_cache,v_cache,packed_sel[0..<total_sel],sel_stride,packed_cnt[0..<shape.n_tokens],out);
+}
+
+#test "MTP valid-column compaction preserves draft positions appended after -1 padded holes and tail-only zero-fills" {
+    // 1. Regression test for `0003-qsa-compact-valid-columns.patch`:
+    //    Prefix selected 4 cells [0..3], padded 4 unused selection columns with -1, then MTP appended
+    //    draft positions [8, 9, 10] after the -1 holes (plus invisible sibling 9 for node 2 with mask 0x05 `{0,2}`!).
+    //    A naive `[0..<valid_count)` gather would truncate at column 6 (`[0,1,2,3,-1,-1]`), dropping [8, 10]!
+    raw_mtp:=[12]int.[0,1,2,3, -1,-1,-1,-1, 8,9,10, 99];
+    packed:=[14]int.[77,77,77,77,77,77,77,77,77,77,77,77,77,77];
+    // Tree node 2 (`pos_base=8`, `seq_len=11`, `tree_mask=0x05` -> slots {8, 10} visible, sibling 9 masked, 99 >= seq_len skipped!):
+    rc:=q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x05,10,packed[..]);
+    #assert rc.status==Q4QsaStatus.ok && rc.valid_count==6 && rc.zero_fill_count==4;
+    #assert packed[0]==0 && packed[1]==1 && packed[2]==2 && packed[3]==3 && packed[4]==8 && packed[5]==10;
+    // Tail-only zero/sentinel fill covers ONLY `[valid_count=6 ..< pad_cols=10]`, leaving `[10..<14]` untouched!
+    for i:6..<10 {#assert packed[i]==-1;}
+    for i:10..<14 {#assert packed[i]==77;}
+
+    // Non-tree causal compaction (`has_tree_mask=false`) with pad_cols < valid_count (`pad_cols=2` => zero_fill_count=0):
+    packed2:=[8]int.[55,55,55,55,55,55,55,55];
+    rc2:=q4_qsa_compact_valid_columns(raw_mtp[..],11,-99,false,-5,0xffffffff,2,packed2[..]);
+    #assert rc2.status==Q4QsaStatus.ok && rc2.valid_count==7 && rc2.zero_fill_count==0;
+    #assert packed2[0]==0 && packed2[1]==1 && packed2[2]==2 && packed2[3]==3 && packed2[4]==8 && packed2[5]==9 && packed2[6]==10;
+    #assert packed2[7]==55;
+
+    // Empty raw_indices and all-hole raw_indices succeed with valid_count=0 and exact pad_cols fill:
+    holes_only:=[3]int.[-1,-5,11];
+    packed_z:=[4]int.[9,9,9,9];
+    rz0:=q4_qsa_compact_valid_columns(holes_only[0..<0],11,0,false,0,0,0,packed_z[0..<0]);
+    #assert rz0.status==Q4QsaStatus.ok && rz0.valid_count==0 && rz0.zero_fill_count==0;
+    rz:=q4_qsa_compact_valid_columns(holes_only[..],11,0,false,0,0,3,packed_z[..]);
+    #assert rz.status==Q4QsaStatus.ok && rz.valid_count==0 && rz.zero_fill_count==3;
+    #assert packed_z[0]==-1 && packed_z[1]==-1 && packed_z[2]==-1 && packed_z[3]==9;
+
+    // Max context/stride endpoints (`seq_len == Q4_QSA_CONTEXT_MAX`, `raw_indices.count == Q4_QSA_SEL_MAX`, `pad_cols == Q4_QSA_SEL_MAX`):
+    big_in:[4096]int;
+    big_out:[4096]int;
+    for i:0..<4096 {big_in[i]=-1;}
+    big_in[0]=0;
+    big_in[4095]=Q4_QSA_CONTEXT_MAX-1;
+    rbig:=q4_qsa_compact_valid_columns(big_in[..],Q4_QSA_CONTEXT_MAX,Q4_QSA_CONTEXT_MAX-8,true,7,0x81,Q4_QSA_SEL_MAX,big_out[..]);
+    #assert rbig.status==Q4QsaStatus.ok && rbig.valid_count==2 && rbig.zero_fill_count==Q4_QSA_SEL_MAX-2;
+    #assert big_out[0]==0 && big_out[1]==Q4_QSA_CONTEXT_MAX-1 && big_out[2]==-1 && big_out[4095]==-1;
+
+    // Tree at pos_base == 0 boundary (`pos_base == 0` valid, `pos_base == -1` refused):
+    pb0_in:=[4]int.[-1,0,-1,2];
+    pb0_out:=[4]int.[9,9,9,9];
+    rpb0:=q4_qsa_compact_valid_columns(pb0_in[..],3,0,true,2,0x05,3,pb0_out[..]);
+    #assert rpb0.status==Q4QsaStatus.ok && rpb0.valid_count==2 && rpb0.zero_fill_count==1 && pb0_out[0]==0 && pb0_out[1]==2 && pb0_out[2]==-1;
+
+    // 1-unit refusal checks on q4_qsa_compact_valid_columns (preserving caller output buffer untouched!):
+    guard:=[8]int.[42,42,42,42,42,42,42,42];
+    big4097:[4097]int;
+    for i:0..<4097 {big4097[i]=-1;}
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],0,0,false,0,0,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],Q4_QSA_CONTEXT_MAX+1,0,false,0,0,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(big4097[..],11,0,false,0,0,0,big4097[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,0,false,0,0,-1,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,0,false,0,0,Q4_QSA_SEL_MAX+1,big4097[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,-1,true,0,0x01,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,-1,0x01,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],20,8,true,Q4_QSA_TREE_MAX,0x101,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,3,0x09,0,guard[..]).status==Q4QsaStatus.range; // pos_base+query_slot == 11 == seq_len!
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x04,0,guard[..]).status==Q4QsaStatus.range; // missing root bit 0
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x01,0,guard[..]).status==Q4QsaStatus.range; // missing self bit 2
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x0d,0,guard[..]).status==Q4QsaStatus.range; // future bit 3 set
+    dup_after_hole:=[4]int.[3,-1,3,5];
+    dec_after_hole:=[4]int.[4,-1,3,5];
+    #assert q4_qsa_compact_valid_columns(dup_after_hole[..],10,0,false,0,0,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(dec_after_hole[..],10,0,false,0,0,0,guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x05,0,guard[0..<5]).status==Q4QsaStatus.capacity; // need valid_cnt=6
+    #assert q4_qsa_compact_valid_columns(raw_mtp[..],11,8,true,2,0x05,8,guard[0..<7]).status==Q4QsaStatus.capacity; // need pad_cols=8
+    for v:guard {#assert v==42;}
+
+    // 2. End-to-end `q4_qsa_sparse_gqa_tree` parity with `-1` holes before appended MTP draft positions
+    //    (both `has_tree_mask = true` and `has_tree_mask = false` causal verify):
+    sh:=Q4GqaShape.{n_head=2,n_kv_head=1,head_dim=2,n_tokens=3,n_kv=7,kq_scale=0.5f32};
+    // pos_base = 4, 3 draft/verify queries at slots 4, 5, 6:
+    // tree_masks: t=0 -> 0x01 {4}, t=1 -> 0x03 {4,5}, t=2 -> 0x05 {4,6} (sibling 5 invisible to t=2!).
+    tm:=[3]u32.[0x01,0x03,0x05];
+    q_v:=[12]f32.[
+        1.0f32,-0.5f32, -0.25f32,0.75f32,
+        0.5f32, 1.25f32, 0.75f32,-0.5f32,
+       -0.5f32, 0.5f32,  1.0f32, 0.25f32
+    ];
+    k_v:=[14]f32.[
+        0.4f32,-0.2f32,  0.8f32,0.1f32, -0.6f32,0.9f32,  0.3f32,-0.7f32,
+        1.1f32, 0.2f32, -0.9f32,0.6f32,  0.5f32,1.3f32
+    ];
+    v_v:=[14]f32.[
+        1.0f32,2.0f32,  3.0f32,4.0f32,  5.0f32,6.0f32,  7.0f32,8.0f32,
+        9.0f32,1.5f32,  2.5f32,3.5f32,  4.5f32,5.5f32
+    ];
+    // Each row (stride 8) has 2 selected prefix cells, `-1` padded holes in the middle, and MTP draft cells appended AT THE END!
+    sel_padded:=[24]int.[
+        0, 2, -1, -1, -1,  4, -1, 99,
+        1, 3, -1, -1,  4,  5, -1, 99,
+        0, 3, -1, -1,  4,  5,  6, 99
+    ];
+    spans:=[3]int.[6,6,7];
+    // Compacted ground-truth without `-1` holes:
+    sel_clean:=[24]int.[
+        0, 2, 4, 0, 0, 0, 0, 0,
+        1, 3, 4, 5, 0, 0, 0, 0,
+        0, 3, 4, 5, 6, 0, 0, 0
+    ];
+    cnt_clean:=[3]int.[3,4,5];
+    out_padded:[12]f32;
+    out_clean:[12]f32;
+    rp_t:=q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]);
+    rc_t:=qsa_tree_sparse_gqa(sh,4,tm[..],q_v[..],k_v[..],v_v[..],sel_clean[..],8,cnt_clean[..],out_clean[..]);
+    #assert rp_t.status==Q4QsaStatus.ok && rc_t.status==Q4QsaStatus.ok && rp_t.written==12;
+    for i:0..<12 {
+        #assert f32_bits(out_padded[i])==f32_bits(out_clean[i]);
+    }
+
+    // Linear chain (`has_tree_mask = false`) with `-1` holes before appended draft positions (also verifying causal cutoff `pos_base + t + 1` skips future draft token 5 on query t=0!):
+    sel_lin_pad:=[24]int.[
+        0, -1, -1, 2, 4, 5, -1, -1,
+        1, -1,  3, -1, 4, 5, 6, -1,
+        0,  3, -1, -1, 4, 5, 6, -1
+    ];
+    spans_lin:=[3]int.[6,7,7];
+    out_lin:[12]f32;
+    out_lin_ref:[12]f32;
+    tm_lin:=[3]u32.[0x01,0x03,0x07];
+    #assert q4_qsa_sparse_gqa_tree(sh,4,false,tm_lin[0..<0],q_v[..],k_v[..],v_v[..],sel_lin_pad[..],8,spans_lin[..],out_lin[..]).status==Q4QsaStatus.ok;
+    #assert qsa_tree_sparse_gqa(sh,4,tm_lin[..],q_v[..],k_v[..],v_v[..],sel_clean[..],8,cnt_clean[..],out_lin_ref[..]).status==Q4QsaStatus.ok;
+    for i:0..<12 {
+        #assert f32_bits(out_lin[i])==f32_bits(out_lin_ref[i]);
+    }
+
+    // Boundary & 1-unit refusal checks on `q4_qsa_sparse_gqa_tree`:
+    sh_max8:=sh;sh_max8.n_tokens=Q4_QSA_TREE_MAX;sh_max8.n_kv=4+Q4_QSA_TREE_MAX;
+    tm8:=[8]u32.[0x01,0x03,0x07,0x0f,0x1f,0x3f,0x7f,0xff];
+    q8:[32]f32;kv12:[24]f32;sel8:[64]int;sp8:[8]int;o8:[32]f32;
+    for t:0..<8 {sel8[t*8]=4+t;sp8[t]=1;}
+    #assert q4_qsa_sparse_gqa_tree(sh_max8,4,true,tm8[..],q8[..],kv12[..],kv12[..],sel8[..],8,sp8[..],o8[..]).status==Q4QsaStatus.ok;
+
+    sh_1m:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=1,n_kv=Q4_QSA_CONTEXT_MAX,kq_scale=1.0f32};
+    kv1m:[1048576]f32;q1:[1]f32;o1:[1]f32;s4k:[4096]int;sp1:=[1]int.[4096];
+    for i:0..<4095 {s4k[i]=-1;}
+    s4k[4095]=Q4_QSA_CONTEXT_MAX-1;
+    #assert q4_qsa_sparse_gqa_tree(sh_1m,Q4_QSA_CONTEXT_MAX-1,false,tm[0..<0],q1[..],kv1m[..],kv1m[..],s4k[..],Q4_QSA_SEL_MAX,sp1[..],o1[..]).status==Q4QsaStatus.ok;
+    sp1_one:=[1]int.[1];s1_one:=[1]int.[0];
+    sh_1:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=1,n_kv=1,kq_scale=1.0f32};
+    #assert q4_qsa_sparse_gqa_tree(sh_1,0,false,tm[0..<0],q1[..],q1[..],q1[..],s1_one[..],1,sp1_one[..],o1[..]).status==Q4QsaStatus.ok;
+
+    bad_sh:=sh;bad_sh.n_tokens=0;
+    #assert q4_qsa_sparse_gqa_tree(bad_sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    bad_sh=sh;bad_sh.n_tokens=Q4_QSA_TREE_MAX+1;bad_sh.n_kv=20;
+    #assert q4_qsa_sparse_gqa_tree(bad_sh,4,false,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa_tree(sh,-1,false,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    bad_sh=sh;bad_sh.n_kv=6;
+    #assert q4_qsa_sparse_gqa_tree(bad_sh,4,false,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    bad_sh=sh;bad_sh.n_kv=Q4_QSA_CONTEXT_MAX+1;
+    #assert q4_qsa_sparse_gqa_tree(bad_sh,4,false,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],0,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],Q4_QSA_SEL_MAX+1,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[0..<2],out_padded[..]).status==Q4QsaStatus.capacity;
+    spans4:=[4]int.[6,6,7,1];
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans4[..],out_padded[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[0..<23],8,spans[..],out_padded[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[0..<2],q_v[..],k_v[..],v_v[..],sel_padded[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.capacity;
+    sp_neg:=[3]int.[-1,6,7];
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,sp_neg[..],out_padded[..]).status==Q4QsaStatus.range;
+    sp_zero:=[3]int.[0,6,7];
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,sp_zero[..],out_padded[..]).status==Q4QsaStatus.range;
+    sp_over:=[3]int.[9,6,7];
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_padded[..],8,sp_over[..],out_padded[..]).status==Q4QsaStatus.range;
+    sel_dup_row:=sel_padded;sel_dup_row[0]=2;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_dup_row[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+    sel_empty_row:=sel_padded;sel_empty_row[0]=-1;sel_empty_row[1]=-1;sel_empty_row[5]=-1;
+    #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_empty_row[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
 }

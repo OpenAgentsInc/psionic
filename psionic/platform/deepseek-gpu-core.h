@@ -54,6 +54,7 @@ enum {
     DSK_ADD_ARGMAX_F32,
     DSK_DSPARK_CONF_DOT,
     DSK_QUANT_MAYA_SUPERBLOCK,
+    DSK_INDEXER_SCORE_GROUPED,
     DSK_COUNT
 };
 
@@ -90,7 +91,8 @@ static const char *const G_DSK_NAMES[DSK_COUNT] = {
     "ds_embed_bf16_row",
     "ds_add_argmax_f32",
     "ds_dspark_conf_dot",
-    "ds_quant_maya_superblock"
+    "ds_quant_maya_superblock",
+    "ds_indexer_score_grouped"
 };
 
 static const int G_DSK_THREADS[DSK_COUNT] = {
@@ -126,7 +128,8 @@ static const int G_DSK_THREADS[DSK_COUNT] = {
     256, /* ds_embed_bf16_row */
     256, /* ds_add_argmax_f32 */
     256, /* ds_dspark_conf_dot */
-    256  /* ds_quant_maya_superblock */
+    256, /* ds_quant_maya_superblock */
+    256  /* ds_indexer_score_grouped */
 };
 
 static char g_ds_err[512];
@@ -432,6 +435,15 @@ typedef struct {
     DsGpuGraph pre_moe_graphs[DS_MAX_SPEC_TOK + 1];
     DsGpuGraph shared_ffn_graphs[DS_MAX_SPEC_TOK + 1];
     DsGpuGraph post_moe_hit_graphs[DS_MAX_SPEC_TOK + 1];
+
+    /* #1271 Adaptive TP <-> EP MoE dual views derived from contiguous EP shards. */
+    int tp_ep_active;
+    int ep_start_eid, ep_end_eid;
+    int tp_inter;
+    size_t tp_expert_stride_bytes, tp_expert_scale_stride;
+    size_t tp_w3_byte_off, tp_w3_scale_off, tp_w2_byte_off, tp_w2_scale_off;
+    DsGpuBuf tp_vram_w, tp_vram_sc;
+    DsGpuBuf ep_vram_w, ep_vram_sc;
 } DsGpuLayer;
 
 typedef struct {
@@ -564,11 +576,17 @@ struct DsEngine {
     int pin_pp_scratch;
     size_t h_pp_scratch_cap;
     DsGpuKernel pp_sg_kernel;
+    DsGpuKernel ring_rs_kernel;
     DsGpuKernel fused_k[8];
     int ffn_prep_done;
     int disp_ready;
     DsGpuBuf pp_io_buf;
     size_t pp_io_cap;
+    int moe_world_size;
+    int moe_rank;
+    int ep_switch_tokens;
+    uint64_t tp_moe_dispatches;
+    uint64_t ep_moe_dispatches;
 
     /* Speculative V<=6 on-GPU state backup for exact 0-ULP partial-acceptance rollback (zero SPDM PCIe). */
     int spec_pending_pos;
@@ -796,12 +814,13 @@ static DsStatus ds_launch_matvec(
     return ds_launch_matvec_ex(eng, mat, rows, cols, n_tok, x_f32_buf, x_byte_off, out_buf, out_byte_off, 0);
 }
 
-static DsStatus ds_launch_grouped_wo_a_ex(
+static DsStatus ds_launch_grouped_wo_a_strided(
     DsEngine *eng, const DsGpuMat *wo_a, int o_groups, int o_lora, int g_dim, int n_tok,
-    DsGpuBuf x_f32_buf, DsGpuBuf out_buf, int act_q_ready
+    int out_stride, DsGpuBuf x_f32_buf, DsGpuBuf out_buf, int act_q_ready
 ) {
     DsGpuBuf xin = x_f32_buf;
     int rows = o_groups * o_lora;
+    int eff_out_stride = (out_stride > 0) ? out_stride : rows;
     int in_stride = o_groups * g_dim;
     DsStatus st;
     if (ds_matrix_needs_act_fp8(wo_a->qtype)) {
@@ -814,23 +833,34 @@ static DsStatus ds_launch_grouped_wo_a_ex(
     }
     {
         int r_div = dsg_cuda_fast_tiling() ? 16 : 4;
-        int64_t row_groups = (rows + r_div - 1) / r_div;
+        int64_t rg_per_grp = (o_lora + r_div - 1) / r_div;
+        int64_t row_groups = (int64_t)o_groups * rg_per_grp;
         int64_t tiles = (n_tok + 7) / 8;
         int64_t items = row_groups * tiles;
-        DsGpuArg args[10];
-        args[0] = dsg_arg_int(o_groups);
-        args[1] = dsg_arg_int(o_lora);
-        args[2] = dsg_arg_int(g_dim);
-        args[3] = dsg_arg_int(n_tok);
-        args[4] = dsg_arg_int(wo_a->qtype);
-        args[5] = dsg_arg_view(wo_a->w_buf, 0, wo_a->w_u16_count);
-        args[6] = dsg_arg_view(wo_a->sc_buf, 0, wo_a->sc_u8_count);
-        args[7] = dsg_arg_view(eng->grids_buf, 0, 4384);
-        args[8] = dsg_arg_view(xin, 0, (int64_t)n_tok * in_stride);
-        args[9] = dsg_arg_view(out_buf, 0, (int64_t)n_tok * rows);
+        DsGpuArg args[11];
+        args[0]  = dsg_arg_int(o_groups);
+        args[1]  = dsg_arg_int(o_lora);
+        args[2]  = dsg_arg_int(g_dim);
+        args[3]  = dsg_arg_int(n_tok);
+        args[4]  = dsg_arg_int(eff_out_stride);
+        args[5]  = dsg_arg_int(wo_a->qtype);
+        args[6]  = dsg_arg_view(wo_a->w_buf, 0, wo_a->w_u16_count);
+        args[7]  = dsg_arg_view(wo_a->sc_buf, 0, wo_a->sc_u8_count);
+        args[8]  = dsg_arg_view(eng->grids_buf, 0, 4384);
+        args[9]  = dsg_arg_view(xin, 0, (int64_t)n_tok * in_stride);
+        args[10] = dsg_arg_view(out_buf, 0, (int64_t)n_tok * eff_out_stride);
         return dsg_launch(eng->stream, eng->kernels[DSK_GROUPED_WO_A], items,
-                          G_DSK_THREADS[DSK_GROUPED_WO_A], args, 10);
+                          G_DSK_THREADS[DSK_GROUPED_WO_A], args, 11);
     }
+}
+
+static DsStatus ds_launch_grouped_wo_a_ex(
+    DsEngine *eng, const DsGpuMat *wo_a, int o_groups, int o_lora, int g_dim, int n_tok,
+    DsGpuBuf x_f32_buf, DsGpuBuf out_buf, int act_q_ready
+) {
+    return ds_launch_grouped_wo_a_strided(
+        eng, wo_a, o_groups, o_lora, g_dim, n_tok, o_groups * o_lora, x_f32_buf, out_buf, act_q_ready
+    );
 }
 
 static DsStatus ds_launch_grouped_wo_a(
@@ -1297,6 +1327,8 @@ static void ds_free_layer_gpu(DsGpuLayer *gl) {
         ds_free_mat(&gl->router_gate); dsg_free(gl->router_bias);
         if (gl->has_vram_w) dsg_free(gl->vram_experts_w);
         if (gl->has_vram_sc) dsg_free(gl->vram_experts_sc);
+        dsg_free(gl->tp_vram_w); dsg_free(gl->tp_vram_sc);
+        dsg_free(gl->ep_vram_w); dsg_free(gl->ep_vram_sc);
         if (gl->pin_cold_w) { dsg_host_free(gl->pin_cold_w, 1); gl->pin_cold_w = NULL; }
 #if !defined(_WIN32)
         if (gl->cold_experts_w && gl->cold_mmap_bytes > 0) {
@@ -1620,7 +1652,9 @@ DsStatus ds_engine_open(
     st = dsg_compile(kernel_image, kernel_image_bytes, &eng->module, eng->kernels);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
     dsg_try_load_pp_sg(eng->module, &eng->pp_sg_kernel);
+    dsg_try_load_ring_rs(eng->module, &eng->ring_rs_kernel);
     dsg_try_load_fused(eng->module, eng->fused_k);
+    eng->ep_switch_tokens = 8;
 
     st = ds_alloc_tracked(eng, 64, 0, &eng->zero_buf);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
@@ -2626,11 +2660,66 @@ static DsStatus ds_run_ffn_tail(
         int miss_eids[384], miss_dst[384], cpu_eid[64], cpu_tok[64];
         float cpu_wt[64];
 
-        if (gl->all_experts_in_vram) {
+        int use_tp_mode = (gl->tp_ep_active && n_sub <= eng->ep_switch_tokens) ? 1 : 0;
+        int use_ep_mode = (gl->tp_ep_active && !use_tp_mode) ? 1 : 0;
+        if (use_ep_mode) {
+            eng->ep_moe_dispatches++;
+            eng->disp_ready = 0;
+            if (eng->shared_deferred) {
+                eng->shared_deferred = 0;
+                st = ds_launch_shared_ffn_body(eng, gl, n_sub, 0);
+                if (st != DS_OK) return st;
+            }
+            /* Note: rids_buf and rwts_buf are separate device buffers! */
+            st = dsg_download(eng->h_rids, eng->rids_buf, 0, (size_t)n_disp * sizeof(int32_t), eng->stream);
+            if (st != DS_OK) return st;
+            st = dsg_download(eng->h_rwts, eng->rwts_buf, 0, (size_t)n_disp * sizeof(float), eng->stream);
+            if (st != DS_OK) return st;
+            st = dsg_sync(eng->stream);
+            if (st != DS_OK) return st;
+            exec_disp = 0;
+            for (int tok = 0; tok < n_sub; tok++) {
+                for (int k = 0; k < top_k; k++) {
+                    int d = tok * top_k + k;
+                    int eid = (int)eng->h_rids[d];
+                    if (eid >= gl->ep_start_eid && eid < gl->ep_end_eid) {
+                        int di = exec_disp++;
+                        eng->h_disp_tok[di] = tok;
+                        eng->h_disp_wt[di] = eng->h_rwts[d];
+                        eng->h_disp_slot[di] = eid - gl->ep_start_eid;
+                        eng->h_tok_map[d] = di;
+                    } else {
+                        eng->h_tok_map[d] = -1;
+                    }
+                }
+            }
+            for (int d = 0; d < n_disp; d++) {
+                if (eng->h_tok_map[d] < 0) eng->h_tok_map[d] = exec_disp;
+            }
+            if (exec_disp > 0) {
+                if (dsg_upload(eng->disp_tok_buf, 0, eng->h_disp_tok, (size_t)exec_disp * sizeof(int32_t), eng->stream) != DS_OK ||
+                    dsg_upload(eng->disp_wt_buf, 0, eng->h_disp_wt, (size_t)exec_disp * sizeof(float), eng->stream) != DS_OK ||
+                    dsg_upload(eng->disp_slot_buf, 0, eng->h_disp_slot, (size_t)exec_disp * sizeof(int32_t), eng->stream) != DS_OK) {
+                    return DS_ERR_DEVICE;
+                }
+            }
+            if (dsg_upload(eng->tok_map_buf, 0, eng->h_tok_map, (size_t)n_disp * sizeof(int32_t), eng->stream) != DS_OK) {
+                return DS_ERR_DEVICE;
+            }
+            /* Zero sentinel partial row `exec_disp` for non-local EP experts (`di == exec_disp`). */
+            {
+                DsGpuArg zcheck; (void)zcheck;
+                static const float zero_row_f32[8192] = {0.0f};
+                st = dsg_upload(eng->moe_part_buf, (size_t)exec_disp * (size_t)dim * sizeof(float),
+                                zero_row_f32, (size_t)dim * sizeof(float), eng->stream);
+                if (st != DS_OK) return st;
+            }
+        } else if (gl->all_experts_in_vram || use_tp_mode) {
+            if (use_tp_mode) eng->tp_moe_dispatches++;
             if (eng->disp_ready) {
                 eng->disp_ready = 0;
             } else {
-                /* Zero-host-sync GPU direct dispatch (PP=4 Exact FP4 & DSpark MTP)! */
+                /* Zero-host-sync GPU direct dispatch (PP=4 Exact FP4, Adaptive TP<=ep_switch_tokens & DSpark MTP)! */
                 int64_t items_dd = (n_disp + 255) / 256;
                 DsGpuArg dargs[8];
                 dargs[0] = dsg_arg_int(n_disp);
@@ -2907,19 +2996,29 @@ static DsStatus ds_run_ffn_tail(
                 if (st != DS_OK) return st;
                 cap_hit = 1;
             }
-            int eff_slots = gl->all_experts_in_vram ? n_exp : gl->vram_slots;
+            int use_direct_vecs = (gl->all_experts_in_vram || gl->tp_ep_active) ? 1 : 0;
+            int eff_inter = use_tp_mode ? gl->tp_inter : cfg->inter;
+            size_t eff_estride = use_tp_mode ? gl->tp_expert_stride_bytes : gl->expert_stride_bytes;
+            size_t eff_sstride = use_tp_mode ? gl->tp_expert_scale_stride : gl->expert_scale_stride;
+            size_t eff_w3_bo = use_tp_mode ? gl->tp_w3_byte_off : gl->w3_byte_off;
+            size_t eff_w3_so = use_tp_mode ? gl->tp_w3_scale_off : gl->w3_scale_off;
+            size_t eff_w2_bo = use_tp_mode ? gl->tp_w2_byte_off : gl->w2_byte_off;
+            size_t eff_w2_so = use_tp_mode ? gl->tp_w2_scale_off : gl->w2_scale_off;
+            DsGpuBuf eff_vw = use_tp_mode ? gl->tp_vram_w : (use_ep_mode ? gl->ep_vram_w : gl->vram_experts_w);
+            DsGpuBuf eff_vs = use_tp_mode ? gl->tp_vram_sc : (use_ep_mode ? gl->ep_vram_sc : gl->vram_experts_sc);
+            int eff_slots = use_tp_mode ? n_exp : (use_ep_mode ? (gl->ep_end_eid - gl->ep_start_eid) : (gl->all_experts_in_vram ? n_exp : gl->vram_slots));
             int gu_div = 4;
             if (dsg_cuda_fast_tiling()) {
-                if (gl->qtype_routed_gu == DS_QT_FP4_UE8M0) gu_div = ((dim & 511) == 0 && (cfg->inter & 15) == 0) ? 16 : 8;
+                if (gl->qtype_routed_gu == DS_QT_FP4_UE8M0) gu_div = ((dim & 511) == 0 && (eff_inter & 15) == 0) ? 16 : 8;
                 else if ((gl->qtype_routed_gu == DS_QT_IQ3_S || gl->qtype_routed_gu == DS_QT_IQ2_S) && (dim & 255) == 0) gu_div = 8;
             }
-            int64_t inter_groups = (cfg->inter + gu_div - 1) / gu_div;
+            int64_t inter_groups = (eff_inter + gu_div - 1) / gu_div;
             int64_t items_gu = (int64_t)exec_disp * inter_groups;
             int64_t part_cnt = (int64_t)(cfg->max_chunk * top_k + 1) * dim;
-            int64_t vram_w_u16 = gl->has_vram_w ? (int64_t)((size_t)eff_slots * gl->expert_stride_bytes / 2u) : 1;
-            int64_t vram_sc_u8 = gl->has_vram_sc ? (int64_t)((size_t)eff_slots * gl->expert_scale_stride) : 1;
+            int64_t vram_w_u16 = (gl->has_vram_w || gl->tp_ep_active) ? (int64_t)((size_t)eff_slots * eff_estride / 2u) : 1;
+            int64_t vram_sc_u8 = ((gl->has_vram_sc || gl->tp_ep_active) && eff_sstride > 0) ? (int64_t)((size_t)eff_slots * eff_sstride) : 1;
             int64_t miss_w_u16 = (eng->max_miss_w_bytes >= 2u) ? (int64_t)(eng->max_miss_w_bytes / 2u) : 1;
-            int64_t miss_sc_u8 = (n_miss > 0 && gl->expert_scale_stride > 0) ? (int64_t)((size_t)n_miss * gl->expert_scale_stride) : 1;
+            int64_t miss_sc_u8 = (n_miss > 0 && eff_sstride > 0) ? (int64_t)((size_t)n_miss * eff_sstride) : 1;
             DsGpuBuf gu_xin = eng->norm_buf;
             if (ds_matrix_needs_act_fp8(gl->qtype_routed_gu)) {
                 if (eng->fused_k[0]) {
@@ -2932,27 +3031,27 @@ static DsStatus ds_run_ffn_tail(
                 }
             }
             if (exec_disp > 0) {
-                size_t pk_b = gl->all_experts_in_vram ? 0u : ((size_t)n_disp * sizeof(int32_t));
+                size_t pk_b = use_direct_vecs ? 0u : ((size_t)n_disp * sizeof(int32_t));
                 DsGpuArg args[19];
                 args[0]  = dsg_arg_int(exec_disp);
                 args[1]  = dsg_arg_int(dim);
-                args[2]  = dsg_arg_int(cfg->inter);
+                args[2]  = dsg_arg_int(eff_inter);
                 args[3]  = dsg_arg_int(gl->qtype_routed_gu | (gl->has_cold2 ? 256 : 0));
                 args[4]  = dsg_arg_f32(cfg->swiglu_clamp);
                 args[5]  = dsg_arg_view(eng->disp_tok_buf, 0, exec_disp);
-                args[6]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_wt_buf : eng->disp_tok_buf, pk_b, exec_disp);
-                args[7]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_slot_buf : eng->disp_tok_buf, 2u * pk_b, exec_disp);
-                args[8]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
-                args[9]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
+                args[6]  = dsg_arg_view(use_direct_vecs ? eng->disp_wt_buf : eng->disp_tok_buf, pk_b, exec_disp);
+                args[7]  = dsg_arg_view(use_direct_vecs ? eng->disp_slot_buf : eng->disp_tok_buf, 2u * pk_b, exec_disp);
+                args[8]  = dsg_arg_view(eff_vw, 0, vram_w_u16);
+                args[9]  = dsg_arg_view(eff_vs, 0, vram_sc_u8);
                 args[10] = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
                 args[11] = dsg_arg_view(eng->miss_sc_buf, 0, miss_sc_u8);
                 args[12] = dsg_arg_view(eng->grids_buf, 0, 4384);
-                args[13] = dsg_arg_int((int64_t)gl->expert_stride_bytes);
-                args[14] = dsg_arg_int((int64_t)gl->expert_scale_stride);
-                args[15] = dsg_arg_int((int64_t)gl->w3_byte_off);
-                args[16] = dsg_arg_int((int64_t)gl->w3_scale_off);
+                args[13] = dsg_arg_int((int64_t)eff_estride);
+                args[14] = dsg_arg_int((int64_t)eff_sstride);
+                args[15] = dsg_arg_int((int64_t)eff_w3_bo);
+                args[16] = dsg_arg_int((int64_t)eff_w3_so);
                 args[17] = dsg_arg_view(gu_xin, 0, (int64_t)n_sub * dim);
-                args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)exec_disp * cfg->inter);
+                args[18] = dsg_arg_view(eng->moe_act_buf, 0, (int64_t)exec_disp * eff_inter);
                 st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_GU_SWIGLU], items_gu,
                                 G_DSK_THREADS[DSK_MOE_GU_SWIGLU], args, 19);
                 if (st != DS_OK) return st;
@@ -2961,34 +3060,34 @@ static DsStatus ds_run_ffn_tail(
                 DsGpuBuf dn_xin = eng->moe_act_buf;
                 int dn_div = 4;
                 if (dsg_cuda_fast_tiling()) {
-                    if (gl->qtype_routed_dn == DS_QT_FP4_UE8M0) dn_div = ((cfg->inter & 255) == 0 && (dim & 63) == 0) ? 64 : 16;
-                    else if ((gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S) && (cfg->inter & 255) == 0) dn_div = 16;
+                    if (gl->qtype_routed_dn == DS_QT_FP4_UE8M0) dn_div = ((eff_inter & 255) == 0 && (dim & 63) == 0) ? 64 : 16;
+                    else if ((gl->qtype_routed_dn == DS_QT_IQ3_S || gl->qtype_routed_dn == DS_QT_IQ2_S) && (eff_inter & 255) == 0) dn_div = 16;
                 }
                 int64_t dim_groups = (dim + dn_div - 1) / dn_div;
                 int64_t items_dn = (int64_t)exec_disp * dim_groups;
                 DsGpuArg dargs[16];
                 if (ds_matrix_needs_act_fp8(gl->qtype_routed_dn)) {
-                    int64_t qblks = (int64_t)exec_disp * (int64_t)(cfg->inter / 32);
-                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->moe_act_buf, 0, (int64_t)exec_disp * cfg->inter);
+                    int64_t qblks = (int64_t)exec_disp * (int64_t)(eff_inter / 32);
+                    st = ds_launch_quantize_act_fp8(eng, qblks, eng->moe_act_buf, 0, (int64_t)exec_disp * eff_inter);
                     if (st != DS_OK) return st;
                     dn_xin = eng->act_q_buf;
                 }
                 dargs[0]  = dsg_arg_int(exec_disp);
                 dargs[1]  = dsg_arg_int(dim);
-                dargs[2]  = dsg_arg_int(cfg->inter);
+                dargs[2]  = dsg_arg_int(eff_inter);
                 dargs[3]  = dsg_arg_int(gl->qtype_routed_dn | (gl->has_cold2 ? 256 : 0));
-                dargs[4]  = dsg_arg_view(gl->all_experts_in_vram ? eng->disp_slot_buf : eng->disp_tok_buf,
-                                         gl->all_experts_in_vram ? 0u : (2u * (size_t)n_disp * sizeof(int32_t)), exec_disp);
-                dargs[5]  = dsg_arg_view(gl->vram_experts_w, 0, vram_w_u16);
-                dargs[6]  = dsg_arg_view(gl->vram_experts_sc, 0, vram_sc_u8);
+                dargs[4]  = dsg_arg_view(use_direct_vecs ? eng->disp_slot_buf : eng->disp_tok_buf,
+                                         use_direct_vecs ? 0u : (2u * (size_t)n_disp * sizeof(int32_t)), exec_disp);
+                dargs[5]  = dsg_arg_view(eff_vw, 0, vram_w_u16);
+                dargs[6]  = dsg_arg_view(eff_vs, 0, vram_sc_u8);
                 dargs[7]  = dsg_arg_view(eng->miss_w_buf, 0, miss_w_u16);
                 dargs[8]  = dsg_arg_view(eng->miss_sc_buf, 0, miss_sc_u8);
                 dargs[9]  = dsg_arg_view(eng->grids_buf, 0, 4384);
-                dargs[10] = dsg_arg_int((int64_t)gl->expert_stride_bytes);
-                dargs[11] = dsg_arg_int((int64_t)gl->expert_scale_stride);
-                dargs[12] = dsg_arg_int((int64_t)gl->w2_byte_off);
-                dargs[13] = dsg_arg_int((int64_t)gl->w2_scale_off);
-                dargs[14] = dsg_arg_view(dn_xin, 0, (int64_t)exec_disp * cfg->inter);
+                dargs[10] = dsg_arg_int((int64_t)eff_estride);
+                dargs[11] = dsg_arg_int((int64_t)eff_sstride);
+                dargs[12] = dsg_arg_int((int64_t)eff_w2_bo);
+                dargs[13] = dsg_arg_int((int64_t)eff_w2_so);
+                dargs[14] = dsg_arg_view(dn_xin, 0, (int64_t)exec_disp * eff_inter);
                 dargs[15] = dsg_arg_view(eng->moe_part_buf, 0, (int64_t)exec_disp * dim);
                 st = dsg_launch(eng->stream, eng->kernels[DSK_MOE_DOWN_PROJ], items_dn,
                                 G_DSK_THREADS[DSK_MOE_DOWN_PROJ], dargs, 16);
@@ -3011,11 +3110,15 @@ static DsStatus ds_run_ffn_tail(
                 st = dsg_stream_wait_event(eng->stream, eng->ev_shared_done);
                 if (st != DS_OK) return st;
             }
+            if (gl->tp_ep_active && eng->moe_rank > 0) {
+                st = dsg_zero_buf(eng->shared_out_buf, (size_t)n_sub * (size_t)dim * sizeof(float), eng->stream);
+                if (st != DS_OK) return st;
+            }
             if (eng->fused_k[6]) {
                 DsGpuArg mfa[10];
                 mfa[0] = dsg_arg_int(n_sub); mfa[1] = dsg_arg_int(dim); mfa[2] = dsg_arg_int(top_k);
-                mfa[3] = dsg_arg_view(gl->all_experts_in_vram ? eng->tok_map_buf : eng->disp_tok_buf,
-                                      gl->all_experts_in_vram ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
+                mfa[3] = dsg_arg_view(use_direct_vecs ? eng->tok_map_buf : eng->disp_tok_buf,
+                                      use_direct_vecs ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
                 mfa[4] = dsg_arg_view(eng->moe_part_buf, 0, part_cnt);
                 mfa[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
                 mfa[6] = dsg_arg_view(x_in, x_off, x_cnt);
@@ -3032,8 +3135,8 @@ static DsStatus ds_run_ffn_tail(
                 cargs[0] = dsg_arg_int(n_sub);
                 cargs[1] = dsg_arg_int(dim);
                 cargs[2] = dsg_arg_int(top_k);
-                cargs[3] = dsg_arg_view(gl->all_experts_in_vram ? eng->tok_map_buf : eng->disp_tok_buf,
-                                        gl->all_experts_in_vram ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
+                cargs[3] = dsg_arg_view(use_direct_vecs ? eng->tok_map_buf : eng->disp_tok_buf,
+                                        use_direct_vecs ? 0u : (3u * (size_t)n_disp * sizeof(int32_t)), n_disp);
                 cargs[4] = dsg_arg_view(eng->moe_part_buf, 0, part_cnt);
                 cargs[5] = dsg_arg_view(eng->shared_out_buf, 0, (int64_t)n_sub * dim);
                 cargs[6] = dsg_arg_view(eng->branch_buf, 0, (int64_t)n_sub * dim);
@@ -3452,9 +3555,17 @@ static DsStatus ds_run_layer_span_ex(
                 args[11] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
                 args[12] = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
                 args[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
-                int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
-                st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
-                                G_DSK_THREADS[DSK_INDEXER_SCORE], args, 14);
+                if (n_sub >= 2 && cfg->idx_heads <= 32 && cfg->idx_heads * cfg->idx_dim <= 4096 &&
+                    (cfg->idx_dim & 31) == 0 && cfg->idx_dim <= 128) {
+                    int64_t n_grp = ((int64_t)n_sub + 7) / 8;
+                    int64_t idx_items = dsg_cuda_fast_tiling() ? (n_grp * 32) : n_grp;
+                    st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], idx_items,
+                                    G_DSK_THREADS[DSK_INDEXER_SCORE_GROUPED], args, 14);
+                } else {
+                    int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
+                    st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
+                                    G_DSK_THREADS[DSK_INDEXER_SCORE], args, 14);
+                }
                 if (st != DS_OK) return st;
             }
             {
@@ -6332,6 +6443,734 @@ DsStatus ds_quantizer_run(
     st = dsg_download(dst_w, q->dst_w_buf, 0, dst_w_bytes, q->stream);
     if (st != DS_OK) return st;
     return dsg_sync(q->stream);
+}
+
+/* =========================================================================
+   #1271 Adaptive TP <-> EP MoE Sharding, Grouped Verify / Strided `wo_a`
+   GPU Parity Self-Test & Startup NCCL Ring Reduce-Scatter Parity Probe
+   ========================================================================= */
+
+typedef int (*DsRingReduceScatterFn)(
+    void *ctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+);
+typedef int (*DsRingAllReduceMaxFn)(void *ctx, int rank, int world_size, int local_val, int *out_max);
+
+typedef struct {
+    int custom_ring_enabled;
+    int custom_ring_max_rows;
+    int fallback_to_nccl;
+    int mismatches_1row;
+    int mismatches_max_slot;
+    int global_max_mismatches;
+} DsRingParityResult;
+
+static uint16_t ds_ring_f32_to_bf16_rn(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return 0x7fc0u;
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float ds_ring_bf16_to_f32_exact(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void ds_fill_ring_parity_probe_bf16(uint16_t *out_bf16, int rank, int world_size, int rows, int cols);
+DsStatus ds_derive_tp_moe_shard_from_ep(
+    int n_experts, int dim, int inter, int world_size, int tp_rank,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc,
+    uint8_t *out_tp_w, size_t out_tp_w_bytes, uint8_t *out_tp_sc, size_t out_tp_sc_bytes,
+    size_t *out_tp_estride, size_t *out_tp_sstride,
+    size_t *out_w3_bo, size_t *out_w3_so, size_t *out_w2_bo, size_t *out_w2_so
+);
+DsStatus ds_engine_configure_moe_tp_ep(
+    DsEngine *eng, int layer_idx, int world_size, int rank, int ep_switch_tokens,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc
+);
+void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint64_t *out_ep);
+DsStatus ds_verify_ring_reduce_scatter_parity(
+    int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
+    DsRingAllReduceMaxFn all_reduce_max_fn, DsRingParityResult *out_res
+);
+DsStatus ds_engine_verify_startup_ring_parity(
+    DsEngine *eng, int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *nccl_comm, const uint64_t *peer_send_dev_ptrs, uint64_t local_send_dev_ptr,
+    DsRingParityResult *out_res
+);
+DsStatus ds_engine_self_test_1271_gpu(DsEngine *eng);
+DsStatus ds_engine_eval_moe_ffn_sublayer(
+    DsEngine *eng, int layer_idx, const float *sub_in_f32, int n_tok, float *branch_out_f32
+);
+
+/* Deterministic order-sensitive mixed-magnitude BF16 probe generator:
+   Places +512.0 on rank `c0`, -512.0 on rank `(c0 + 1) % W`, and fine sub-ULP residuals
+   (`+0.75`, `+0.50`, `-0.375`, ...) on remaining ranks so any difference in reduction tree
+   permutation or FP32 vs hop-by-hop BF16 rounding deterministically changes output bits! */
+void ds_fill_ring_parity_probe_bf16(uint16_t *out_bf16, int rank, int world_size, int rows, int cols) {
+    size_t total_rows = (size_t)world_size * (size_t)rows;
+    if (!out_bf16 || world_size < 1 || rows < 1 || cols < 1) return;
+    for (size_t r = 0; r < total_rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            int anchor = (int)((r * 7u + (size_t)c) % (size_t)world_size);
+            int cancel = (anchor + 1) % world_size;
+            float mag = ((c & 1) == 0) ? 512.0f : 1024.0f;
+            float val;
+            if (rank == anchor) {
+                val = mag;
+            } else if (rank == cancel) {
+                val = -mag;
+            } else {
+                float base_fine = 0.25f * (float)(1 + ((rank + c + (int)r) % 5));
+                val = (((rank + c) & 1) == 0) ? base_fine : -0.375f * (float)(1 + (rank % 3));
+            }
+            if (world_size == 2) {
+                /* Even at W=2, mix sub-ULP tie-breaking values across columns. */
+                if ((c & 3) == 2) val = (rank == 0) ? 256.0f : -255.625f;
+            }
+            out_bf16[r * (size_t)cols + (size_t)c] = ds_ring_f32_to_bf16_rn(val);
+        }
+    }
+}
+
+/* Losslessly derives rank `tp_rank`'s TP MXFP4 expert shard (`[n_experts]`, `inter_tp = inter / world_size`)
+   directly from `world_size` contiguous EP shards (`[n_experts / world_size]`, full `inter`).
+   Requires `(n_experts % world_size) == 0` and `(inter_tp % 32) == 0` so every 32-element UE8M0 scale block
+   in `w1`, `w3`, and `w2` aligns on an exact byte boundary with zero requantization! */
+DsStatus ds_derive_tp_moe_shard_from_ep(
+    int n_experts, int dim, int inter, int world_size, int tp_rank,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc,
+    uint8_t *out_tp_w, size_t out_tp_w_bytes, uint8_t *out_tp_sc, size_t out_tp_sc_bytes,
+    size_t *out_tp_estride, size_t *out_tp_sstride,
+    size_t *out_w3_bo, size_t *out_w3_so, size_t *out_w2_bo, size_t *out_w2_so
+) {
+    if (world_size < 2 || tp_rank < 0 || tp_rank >= world_size || n_experts < world_size ||
+        (n_experts % world_size) != 0 || (dim % 32) != 0 || (inter % (world_size * 32)) != 0 ||
+        !ep_shard_w || !ep_shard_sc || !out_tp_w || !out_tp_sc) {
+        return DS_ERR_ARG;
+    }
+    int ep_per_rank = n_experts / world_size;
+    int inter_tp = inter / world_size;
+    size_t gu_rb = (size_t)(dim / 2);
+    size_t gu_sb = (size_t)(dim / 32);
+    size_t ep_w1_b = (size_t)inter * gu_rb, ep_w3_b = ep_w1_b;
+    size_t ep_w2_rb = (size_t)(inter / 2), ep_w2_b = (size_t)dim * ep_w2_rb;
+    size_t ep_estride = ep_w1_b + ep_w3_b + ep_w2_b;
+    size_t ep_w1_s = (size_t)inter * gu_sb, ep_w3_s = ep_w1_s;
+    size_t ep_w2_rs = (size_t)(inter / 32), ep_w2_s = (size_t)dim * ep_w2_rs;
+    size_t ep_sstride = ep_w1_s + ep_w3_s + ep_w2_s;
+
+    size_t tp_w1_b = (size_t)inter_tp * gu_rb, tp_w3_b = tp_w1_b;
+    size_t tp_w2_rb = (size_t)(inter_tp / 2), tp_w2_b = (size_t)dim * tp_w2_rb;
+    size_t tp_estride = tp_w1_b + tp_w3_b + tp_w2_b;
+    size_t tp_w1_s = (size_t)inter_tp * gu_sb, tp_w3_s = tp_w1_s;
+    size_t tp_w2_rs = (size_t)(inter_tp / 32), tp_w2_s = (size_t)dim * tp_w2_rs;
+    size_t tp_sstride = tp_w1_s + tp_w3_s + tp_w2_s;
+
+    if (out_tp_w_bytes < (size_t)n_experts * tp_estride ||
+        out_tp_sc_bytes < (size_t)n_experts * tp_sstride) {
+        return DS_ERR_ARG;
+    }
+
+    size_t slice_r0 = (size_t)tp_rank * (size_t)inter_tp;
+    size_t w2_col_bo = (size_t)tp_rank * tp_w2_rb;
+    size_t w2_col_so = (size_t)tp_rank * tp_w2_rs;
+
+    for (int eid = 0; eid < n_experts; eid++) {
+        int owner = eid / ep_per_rank;
+        int loc_e = eid % ep_per_rank;
+        const uint8_t *sw = ep_shard_w[owner] + (size_t)loc_e * ep_estride;
+        const uint8_t *ss = ep_shard_sc[owner] + (size_t)loc_e * ep_sstride;
+        uint8_t *dw = out_tp_w + (size_t)eid * tp_estride;
+        uint8_t *ds = out_tp_sc + (size_t)eid * tp_sstride;
+
+        /* w1 rows [slice_r0 ..< slice_r0 + inter_tp] */
+        memcpy(dw, sw + slice_r0 * gu_rb, tp_w1_b);
+        memcpy(ds, ss + slice_r0 * gu_sb, tp_w1_s);
+        /* w3 rows [slice_r0 ..< slice_r0 + inter_tp] */
+        memcpy(dw + tp_w1_b, sw + ep_w1_b + slice_r0 * gu_rb, tp_w3_b);
+        memcpy(ds + tp_w1_s, ss + ep_w1_s + slice_r0 * gu_sb, tp_w3_s);
+        /* w2 cols [slice_r0 ..< slice_r0 + inter_tp] for each of the `dim` output rows */
+        const uint8_t *sw2 = sw + ep_w1_b + ep_w3_b;
+        const uint8_t *ss2 = ss + ep_w1_s + ep_w3_s;
+        uint8_t *dw2 = dw + tp_w1_b + tp_w3_b;
+        uint8_t *ds2 = ds + tp_w1_s + tp_w3_s;
+        for (int r = 0; r < dim; r++) {
+            memcpy(dw2 + (size_t)r * tp_w2_rb, sw2 + (size_t)r * ep_w2_rb + w2_col_bo, tp_w2_rb);
+            memcpy(ds2 + (size_t)r * tp_w2_rs, ss2 + (size_t)r * ep_w2_rs + w2_col_so, tp_w2_rs);
+        }
+    }
+
+    if (out_tp_estride) *out_tp_estride = tp_estride;
+    if (out_tp_sstride) *out_tp_sstride = tp_sstride;
+    if (out_w3_bo) *out_w3_bo = tp_w1_b;
+    if (out_w3_so) *out_w3_so = tp_w1_s;
+    if (out_w2_bo) *out_w2_bo = tp_w1_b + tp_w3_b;
+    if (out_w2_so) *out_w2_so = tp_w1_s + tp_w3_s;
+    return DS_OK;
+}
+
+DsStatus ds_engine_configure_moe_tp_ep(
+    DsEngine *eng, int layer_idx, int world_size, int rank, int ep_switch_tokens,
+    const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc
+) {
+    if (!eng || layer_idx < 0 || layer_idx >= DS_MAX_LAYERS || world_size < 2 ||
+        rank < 0 || rank >= world_size || !ep_shard_w || !ep_shard_sc) {
+        return DS_ERR_ARG;
+    }
+    DsGpuLayer *gl = &eng->layers[layer_idx];
+    if (!gl->has_moe || gl->qtype_routed_gu != DS_QT_FP4_UE8M0 || gl->qtype_routed_dn != DS_QT_FP4_UE8M0) {
+        return DS_ERR_ARG;
+    }
+    int n_exp = gl->moe_n_experts;
+    int dim = eng->cfg.dim;
+    int inter = eng->cfg.inter;
+    if ((n_exp % world_size) != 0 || (inter % (world_size * 32)) != 0) return DS_ERR_ARG;
+
+    int ep_cnt = n_exp / world_size;
+    int inter_tp = inter / world_size;
+    size_t tp_w_bytes = (size_t)n_exp * (((size_t)inter_tp * (size_t)dim) + ((size_t)dim * (size_t)(inter_tp / 2)));
+    size_t tp_s_bytes = (size_t)n_exp * (((size_t)inter_tp * (size_t)(dim / 16)) + ((size_t)dim * (size_t)(inter_tp / 32)));
+    uint8_t *h_tp_w = (uint8_t *)malloc(tp_w_bytes);
+    uint8_t *h_tp_s = (uint8_t *)malloc(tp_s_bytes);
+    if (!h_tp_w || !h_tp_s) { free(h_tp_w); free(h_tp_s); return DS_ERR_MEMORY; }
+
+    DsStatus st = ds_derive_tp_moe_shard_from_ep(
+        n_exp, dim, inter, world_size, rank, ep_shard_w, ep_shard_sc,
+        h_tp_w, tp_w_bytes, h_tp_s, tp_s_bytes,
+        &gl->tp_expert_stride_bytes, &gl->tp_expert_scale_stride,
+        &gl->tp_w3_byte_off, &gl->tp_w3_scale_off, &gl->tp_w2_byte_off, &gl->tp_w2_scale_off
+    );
+    if (st != DS_OK) { free(h_tp_w); free(h_tp_s); return st; }
+
+    dsg_free(gl->tp_vram_w); dsg_free(gl->tp_vram_sc);
+    dsg_free(gl->ep_vram_w); dsg_free(gl->ep_vram_sc);
+    gl->tp_vram_w = (DsGpuBuf)0; gl->tp_vram_sc = (DsGpuBuf)0;
+    gl->ep_vram_w = (DsGpuBuf)0; gl->ep_vram_sc = (DsGpuBuf)0;
+
+    size_t ep_w_bytes = (size_t)ep_cnt * gl->expert_stride_bytes;
+    size_t ep_s_bytes = (size_t)ep_cnt * gl->expert_scale_stride;
+    if (ds_alloc_tracked(eng, tp_w_bytes, 1, &gl->tp_vram_w) != DS_OK ||
+        ds_alloc_tracked(eng, tp_s_bytes, 1, &gl->tp_vram_sc) != DS_OK ||
+        ds_alloc_tracked(eng, ep_w_bytes, 1, &gl->ep_vram_w) != DS_OK ||
+        ds_alloc_tracked(eng, ep_s_bytes, 1, &gl->ep_vram_sc) != DS_OK ||
+        dsg_upload(gl->tp_vram_w, 0, h_tp_w, tp_w_bytes, eng->stream) != DS_OK ||
+        dsg_upload(gl->tp_vram_sc, 0, h_tp_s, tp_s_bytes, eng->stream) != DS_OK ||
+        dsg_upload(gl->ep_vram_w, 0, ep_shard_w[rank], ep_w_bytes, eng->stream) != DS_OK ||
+        dsg_upload(gl->ep_vram_sc, 0, ep_shard_sc[rank], ep_s_bytes, eng->stream) != DS_OK ||
+        dsg_sync(eng->stream) != DS_OK) {
+        free(h_tp_w); free(h_tp_s);
+        return DS_ERR_DEVICE;
+    }
+    free(h_tp_w);
+    free(h_tp_s);
+
+    gl->tp_inter = inter_tp;
+    gl->ep_start_eid = rank * ep_cnt;
+    gl->ep_end_eid = (rank + 1) * ep_cnt;
+    gl->tp_ep_active = 1;
+    eng->moe_world_size = world_size;
+    eng->moe_rank = rank;
+    eng->ep_switch_tokens = (ep_switch_tokens >= 0) ? ep_switch_tokens : 8;
+    return DS_OK;
+}
+
+void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint64_t *out_ep) {
+    if (out_tp) *out_tp = eng ? eng->tp_moe_dispatches : 0ULL;
+    if (out_ep) *out_ep = eng ? eng->ep_moe_dispatches : 0ULL;
+}
+
+static int ds_verify_ring_one_shape(
+    int rank, int world_size, int rows, int cols,
+    void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
+    int *out_mismatches
+) {
+    size_t send_cnt = (size_t)world_size * (size_t)rows * (size_t)cols;
+    size_t recv_cnt = (size_t)rows * (size_t)cols;
+    uint16_t *send_buf = (uint16_t *)malloc(send_cnt * sizeof(uint16_t));
+    uint16_t *out_custom = (uint16_t *)calloc(recv_cnt, sizeof(uint16_t));
+    uint16_t *out_nccl = (uint16_t *)calloc(recv_cnt, sizeof(uint16_t));
+    if (!send_buf || !out_custom || !out_nccl) {
+        free(send_buf); free(out_custom); free(out_nccl);
+        return -1;
+    }
+    ds_fill_ring_parity_probe_bf16(send_buf, rank, world_size, rows, cols);
+    int rc_c = custom_ring_fn(cb_ctx, rank, world_size, rows, cols, send_buf, out_custom);
+    int rc_n = nccl_fn(cb_ctx, rank, world_size, rows, cols, send_buf, out_nccl);
+    if (rc_c != 0 || rc_n != 0) {
+        free(send_buf); free(out_custom); free(out_nccl);
+        return -1;
+    }
+    int mism = 0;
+    for (size_t i = 0; i < recv_cnt; i++) {
+        if (out_custom[i] != out_nccl[i]) mism++;
+    }
+    free(send_buf);
+    free(out_custom);
+    free(out_nccl);
+    *out_mismatches = mism;
+    return 0;
+}
+
+/* Startup parity probe comparing custom NVLink ring reduce-scatter against NCCL on order-sensitive
+   BF16 inputs at BOTH `1` row and `max_slot`, synchronizing mismatches across all ranks via
+   `all_reduce_max_fn` and unanimously falling back to NCCL on any byte mismatch. */
+DsStatus ds_verify_ring_reduce_scatter_parity(
+    int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
+    DsRingAllReduceMaxFn all_reduce_max_fn, DsRingParityResult *out_res
+) {
+    DsRingParityResult res;
+    memset(&res, 0, sizeof(res));
+    if (!out_res || max_slot < 1 || cols < 1) return DS_ERR_ARG;
+
+    if (disable_custom_ring || world_size < 2 || rank < 0 || rank >= world_size ||
+        !custom_ring_fn || !nccl_fn) {
+        res.fallback_to_nccl = 1;
+        *out_res = res;
+        return DS_OK;
+    }
+
+    int m1 = 0, mm = 0;
+    int err1 = ds_verify_ring_one_shape(rank, world_size, 1, cols, cb_ctx, custom_ring_fn, nccl_fn, &m1);
+    int errm = ds_verify_ring_one_shape(rank, world_size, max_slot, cols, cb_ctx, custom_ring_fn, nccl_fn, &mm);
+    int local_bad = (err1 != 0 || errm != 0) ? 1000000 : (m1 + mm);
+    int global_bad = local_bad;
+    if (all_reduce_max_fn) {
+        if (all_reduce_max_fn(cb_ctx, rank, world_size, local_bad, &global_bad) != 0) {
+            global_bad = 1000000;
+        }
+    }
+
+    res.mismatches_1row = (err1 == 0) ? m1 : -1;
+    res.mismatches_max_slot = (errm == 0) ? mm : -1;
+    res.global_max_mismatches = global_bad;
+    if (global_bad == 0) {
+        res.custom_ring_enabled = 1;
+        res.custom_ring_max_rows = max_slot;
+        res.fallback_to_nccl = 0;
+    } else {
+        res.custom_ring_enabled = 0;
+        res.custom_ring_max_rows = 0;
+        res.fallback_to_nccl = 1;
+    }
+    *out_res = res;
+    return DS_OK;
+}
+
+typedef struct {
+    DsEngine *eng;
+    void *nccl_comm;
+    DsGpuBuf send_buf;
+    DsGpuBuf recv_custom_buf;
+    DsGpuBuf recv_nccl_buf;
+    DsGpuBuf peer_ptrs_buf;
+    DsGpuBuf ar_i32_buf;
+} DsLiveRingProbeCtx;
+
+static int ds_live_custom_ring_cb(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    DsLiveRingProbeCtx *c = (DsLiveRingProbeCtx *)vctx;
+    size_t send_b = (size_t)world_size * (size_t)rows * (size_t)cols * sizeof(uint16_t);
+    size_t recv_el = (size_t)rows * (size_t)cols;
+    if (!c || !c->eng || !c->eng->ring_rs_kernel) return -1;
+    if (dsg_upload(c->send_buf, 0, send_bf16, send_b, c->eng->stream) != DS_OK ||
+        dsg_sync(c->eng->stream) != DS_OK) return -1;
+    /* Synchronize peer uploads across ranks via a 1-int NCCL barrier before P2P ring reads. */
+    if (c->nccl_comm) {
+        int32_t zero_i = 0;
+        if (dsg_upload(c->ar_i32_buf, 0, &zero_i, sizeof(zero_i), c->eng->stream) != DS_OK ||
+            dsg_nccl_all_reduce_max_i32(c->nccl_comm, c->ar_i32_buf, c->eng->stream) != DS_OK ||
+            dsg_sync(c->eng->stream) != DS_OK) return -1;
+    }
+    int64_t items = (int64_t)((recv_el + 2047u) / 2048u);
+    if (items < 1) items = 1;
+    if (items > 128) items = 128;
+    DsGpuArg args[6];
+    args[0] = dsg_arg_int((int64_t)recv_el);
+    args[1] = dsg_arg_int(rank);
+    args[2] = dsg_arg_int(world_size);
+    args[3] = dsg_arg_int(1); /* hop-by-hop BF16 ring rounding */
+    args[4] = dsg_arg_view(c->peer_ptrs_buf, 0, (int64_t)((size_t)world_size * sizeof(uint64_t)));
+    args[5] = dsg_arg_view(c->recv_custom_buf, 0, (int64_t)recv_el);
+    if (dsg_launch(c->eng->stream, c->eng->ring_rs_kernel, items, 256, args, 6) != DS_OK ||
+        dsg_download(recv_bf16, c->recv_custom_buf, 0, recv_el * sizeof(uint16_t), c->eng->stream) != DS_OK ||
+        dsg_sync(c->eng->stream) != DS_OK) return -1;
+    return 0;
+}
+
+static int ds_live_nccl_ring_cb(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    (void)rank;
+    DsLiveRingProbeCtx *c = (DsLiveRingProbeCtx *)vctx;
+    size_t send_b = (size_t)world_size * (size_t)rows * (size_t)cols * sizeof(uint16_t);
+    size_t recv_el = (size_t)rows * (size_t)cols;
+    if (!c || !c->eng || !c->nccl_comm) return -1;
+    if (dsg_upload(c->send_buf, 0, send_bf16, send_b, c->eng->stream) != DS_OK ||
+        dsg_nccl_reduce_scatter_bf16(c->nccl_comm, c->send_buf, c->recv_nccl_buf, recv_el, c->eng->stream) != DS_OK ||
+        dsg_download(recv_bf16, c->recv_nccl_buf, 0, recv_el * sizeof(uint16_t), c->eng->stream) != DS_OK ||
+        dsg_sync(c->eng->stream) != DS_OK) return -1;
+    return 0;
+}
+
+static int ds_live_allreduce_max_cb(void *vctx, int rank, int world_size, int local_val, int *out_max) {
+    (void)rank; (void)world_size;
+    DsLiveRingProbeCtx *c = (DsLiveRingProbeCtx *)vctx;
+    int32_t v = (int32_t)local_val;
+    if (!c || !c->eng || !c->nccl_comm) return -1;
+    if (dsg_upload(c->ar_i32_buf, 0, &v, sizeof(v), c->eng->stream) != DS_OK ||
+        dsg_nccl_all_reduce_max_i32(c->nccl_comm, c->ar_i32_buf, c->eng->stream) != DS_OK ||
+        dsg_download(&v, c->ar_i32_buf, 0, sizeof(v), c->eng->stream) != DS_OK ||
+        dsg_sync(c->eng->stream) != DS_OK) return -1;
+    *out_max = (int)v;
+    return 0;
+}
+
+DsStatus ds_engine_verify_startup_ring_parity(
+    DsEngine *eng, int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
+    void *nccl_comm, const uint64_t *peer_send_dev_ptrs, uint64_t local_send_dev_ptr,
+    DsRingParityResult *out_res
+) {
+    if (!out_res || max_slot < 1 || cols < 1) return DS_ERR_ARG;
+    if (!eng || disable_custom_ring || world_size < 2 || !nccl_comm || !peer_send_dev_ptrs ||
+        local_send_dev_ptr == 0ULL || !eng->ring_rs_kernel) {
+        return ds_verify_ring_reduce_scatter_parity(
+            rank, world_size, max_slot, cols, 1, NULL, NULL, NULL, NULL, out_res
+        );
+    }
+    DsLiveRingProbeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.eng = eng;
+    ctx.nccl_comm = nccl_comm;
+    ctx.send_buf = (DsGpuBuf)(uintptr_t)local_send_dev_ptr;
+    size_t max_recv_b = (size_t)max_slot * (size_t)cols * sizeof(uint16_t);
+    size_t ptrs_b = (size_t)world_size * sizeof(uint64_t);
+    if (dsg_alloc(max_recv_b, &ctx.recv_custom_buf) != DS_OK ||
+        dsg_alloc(max_recv_b, &ctx.recv_nccl_buf) != DS_OK ||
+        dsg_alloc(ptrs_b, &ctx.peer_ptrs_buf) != DS_OK ||
+        dsg_alloc(16u, &ctx.ar_i32_buf) != DS_OK ||
+        dsg_upload(ctx.peer_ptrs_buf, 0, peer_send_dev_ptrs, ptrs_b, eng->stream) != DS_OK) {
+        dsg_free(ctx.recv_custom_buf); dsg_free(ctx.recv_nccl_buf);
+        dsg_free(ctx.peer_ptrs_buf); dsg_free(ctx.ar_i32_buf);
+        return ds_verify_ring_reduce_scatter_parity(
+            rank, world_size, max_slot, cols, 1, NULL, NULL, NULL, NULL, out_res
+        );
+    }
+    DsStatus st = ds_verify_ring_reduce_scatter_parity(
+        rank, world_size, max_slot, cols, 0, &ctx,
+        ds_live_custom_ring_cb, ds_live_nccl_ring_cb, ds_live_allreduce_max_cb, out_res
+    );
+    dsg_free(ctx.recv_custom_buf); dsg_free(ctx.recv_nccl_buf);
+    dsg_free(ctx.peer_ptrs_buf); dsg_free(ctx.ar_i32_buf);
+    return st;
+}
+
+/* Executes end-to-end GPU kernel self-tests for #1271 on the active backend (Metal 4 or CUDA .ptxb):
+   1. `ds_indexer_score_grouped` vs single-query `ds_indexer_score` (`idx_heads=32, idx_dim=128, n_tok=2,5,8`) -> 0-ULP!
+   2. `ds_grouped_wo_a` strided token-major `[T, out_stride]` vs packed `[T, G*R]` across `FP4_UE8M0`, `FP8_UE8M0`,
+      and `BF16` (both `o_lora=64` and non-16 `o_lora=20`) -> 0-ULP!
+   3. When `eng->ring_rs_kernel` is present (CUDA), runs `ds_cuda_ring_reduce_scatter_bf16` across 4 simulated
+      peer device buffers at `1` row and `max_slot=16`, verifying 0-ULP match on hop-rounded ring and deterministic
+      mismatch detection vs FP32-accumulated mode! */
+DsStatus ds_engine_self_test_1271_gpu(DsEngine *eng) {
+    if (!eng) return DS_ERR_ARG;
+
+    /* --- 1. Multi-query grouped verify indexer (`idx_heads=32, idx_dim=128, rope_dim=64`) 0-ULP GPU parity --- */
+    {
+        const int idx_heads = 32, idx_dim = 128, rope_dim = 64, comp_cap = 96, max_nt = 8, pos_base = 45, ratio = 4;
+        size_t cs_cnt = 128u * (size_t)rope_dim;
+        size_t iq_cnt = (size_t)max_nt * (size_t)(idx_heads * idx_dim);
+        size_t iw_cnt = (size_t)max_nt * (size_t)idx_heads;
+        size_t kd_cnt = (size_t)comp_cap * (size_t)(idx_dim / 2);
+        size_t ks_cnt = (size_t)comp_cap * (size_t)(idx_dim / 32);
+        size_t sc_cnt = (size_t)max_nt * (size_t)comp_cap;
+
+        float *h_cs = (float *)malloc(cs_cnt * sizeof(float));
+        float *h_iq = (float *)malloc(iq_cnt * sizeof(float));
+        float *h_iw = (float *)malloc(iw_cnt * sizeof(float));
+        uint8_t *h_kd = (uint8_t *)malloc(kd_cnt);
+        uint8_t *h_ks = (uint8_t *)malloc(ks_cnt);
+        float *h_ref = (float *)malloc(sc_cnt * sizeof(float));
+        float *h_grp = (float *)malloc(sc_cnt * sizeof(float));
+        for (size_t i = 0; i < cs_cnt; i++) {
+            float ang = (float)((i >> 1) + 1u) * 0.031f;
+            h_cs[i] = ((i & 1u) == 0u) ? cosf(ang) : sinf(ang);
+        }
+        for (size_t i = 0; i < iq_cnt; i++) h_iq[i] = 1.6f * sinf((float)(i + 3u) * 0.071f);
+        for (size_t i = 0; i < iw_cnt; i++) h_iw[i] = 0.2f + 0.15f * (float)(i % 9u);
+        for (size_t i = 0; i < kd_cnt; i++) h_kd[i] = (uint8_t)((i * 53u + 17u) & 255u);
+        for (size_t i = 0; i < ks_cnt; i++) h_ks[i] = (uint8_t)(124u + (i % 6u));
+
+        DsGpuBuf d_cs = (DsGpuBuf)0, d_iq = (DsGpuBuf)0, d_iw = (DsGpuBuf)0;
+        DsGpuBuf d_kd = (DsGpuBuf)0, d_ks = (DsGpuBuf)0, d_ref = (DsGpuBuf)0, d_grp = (DsGpuBuf)0;
+        int ok = (dsg_alloc(cs_cnt * sizeof(float), &d_cs) == DS_OK &&
+                  dsg_alloc(iq_cnt * sizeof(float), &d_iq) == DS_OK &&
+                  dsg_alloc(iw_cnt * sizeof(float), &d_iw) == DS_OK &&
+                  dsg_alloc(kd_cnt, &d_kd) == DS_OK &&
+                  dsg_alloc(ks_cnt, &d_ks) == DS_OK &&
+                  dsg_alloc(sc_cnt * sizeof(float), &d_ref) == DS_OK &&
+                  dsg_alloc(sc_cnt * sizeof(float), &d_grp) == DS_OK &&
+                  dsg_upload(d_cs, 0, h_cs, cs_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_iq, 0, h_iq, iq_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_iw, 0, h_iw, iw_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_kd, 0, h_kd, kd_cnt, eng->stream) == DS_OK &&
+                  dsg_upload(d_ks, 0, h_ks, ks_cnt, eng->stream) == DS_OK);
+
+        const int nts[3] = { 2, 5, 8 };
+        for (int ti = 0; ok && ti < 3; ti++) {
+            int nt = nts[ti];
+            for (size_t i = 0; i < sc_cnt; i++) { h_ref[i] = -55.0f; h_grp[i] = -55.0f; }
+            (void)dsg_upload(d_ref, 0, h_ref, sc_cnt * sizeof(float), eng->stream);
+            (void)dsg_upload(d_grp, 0, h_grp, sc_cnt * sizeof(float), eng->stream);
+
+            DsGpuArg a1[14], ag[14];
+            a1[0] = dsg_arg_int(nt); a1[1] = dsg_arg_int(pos_base); a1[2] = dsg_arg_int(ratio);
+            a1[3] = dsg_arg_int(idx_heads); a1[4] = dsg_arg_int(idx_dim); a1[5] = dsg_arg_int(rope_dim);
+            a1[6] = dsg_arg_int(comp_cap);
+            a1[7] = dsg_arg_view(d_cs, 0, (int64_t)cs_cnt);
+            a1[8] = dsg_arg_view(d_iq, 0, (int64_t)nt * idx_heads * idx_dim);
+            a1[9] = dsg_arg_view(d_iw, 0, (int64_t)nt * idx_heads);
+            a1[10] = dsg_arg_view(d_kd, 0, (int64_t)kd_cnt);
+            a1[11] = dsg_arg_view(d_ks, 0, (int64_t)ks_cnt);
+            a1[12] = dsg_arg_view(d_ref, 0, (int64_t)nt * comp_cap);
+            a1[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+            memcpy(ag, a1, sizeof(a1));
+            ag[12] = dsg_arg_view(d_grp, 0, (int64_t)nt * comp_cap);
+
+            int64_t it1 = dsg_cuda_fast_tiling() ? ((int64_t)nt * 16) : (int64_t)nt;
+            int64_t n_grp = ((int64_t)nt + 7) / 8;
+            int64_t itg = dsg_cuda_fast_tiling() ? (n_grp * 32) : n_grp;
+            if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], it1, 256, a1, 14) != DS_OK ||
+                dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], itg, 256, ag, 14) != DS_OK ||
+                dsg_download(h_ref, d_ref, 0, sc_cnt * sizeof(float), eng->stream) != DS_OK ||
+                dsg_download(h_grp, d_grp, 0, sc_cnt * sizeof(float), eng->stream) != DS_OK ||
+                dsg_sync(eng->stream) != DS_OK) {
+                ok = 0; break;
+            }
+            if (memcmp(h_ref, h_grp, sc_cnt * sizeof(float)) != 0) {
+                ds_set_err("ds_indexer_score_grouped 0-ULP mismatch at n_tok=%d", nt);
+                ok = 0; break;
+            }
+        }
+        dsg_free(d_cs); dsg_free(d_iq); dsg_free(d_iw); dsg_free(d_kd); dsg_free(d_ks); dsg_free(d_ref); dsg_free(d_grp);
+        free(h_cs); free(h_iq); free(h_iw); free(h_kd); free(h_ks); free(h_ref); free(h_grp);
+        if (!ok) return DS_ERR_ADMIT;
+    }
+
+    /* --- 2. Strided token-major `ds_grouped_wo_a` GPU 0-ULP parity across FP4, FP8, BF16 & non-16 o_lora --- */
+    {
+        const int qts[3] = { DS_QT_FP4_UE8M0, DS_QT_FP8_UE8M0, DS_QT_BF16 };
+        const int loras[2] = { 64, 20 };
+        for (int li = 0; li < 2; li++) {
+            int o_groups = 4, o_lora = loras[li], g_dim = 256, n_tok = 5;
+            int rows = o_groups * o_lora;
+            int out_stride = rows + 32;
+            int in_stride = o_groups * g_dim;
+            size_t x_cnt = (size_t)n_tok * (size_t)in_stride;
+            size_t w_u16_cnt = (size_t)rows * (size_t)g_dim;
+            size_t sc_cnt = (size_t)rows * (size_t)(g_dim / 32);
+            float *h_x = (float *)malloc(x_cnt * sizeof(float));
+            uint16_t *h_w = (uint16_t *)malloc(w_u16_cnt * sizeof(uint16_t));
+            uint8_t *h_s = (uint8_t *)malloc(sc_cnt);
+            float *h_pk = (float *)malloc((size_t)n_tok * (size_t)rows * sizeof(float));
+            float *h_st = (float *)malloc((size_t)n_tok * (size_t)out_stride * sizeof(float));
+            for (size_t i = 0; i < x_cnt; i++) h_x[i] = ds_ring_bf16_to_f32_exact(ds_ring_f32_to_bf16_rn(0.7f * cosf((float)(i + 5u) * 0.05f)));
+            for (size_t i = 0; i < w_u16_cnt; i++) h_w[i] = ds_ring_f32_to_bf16_rn(0.5f * sinf((float)(i + 11u) * 0.09f));
+            for (size_t i = 0; i < sc_cnt; i++) h_s[i] = (uint8_t)(125u + (i % 4u));
+
+            DsGpuBuf d_x = (DsGpuBuf)0, d_pk = (DsGpuBuf)0, d_st = (DsGpuBuf)0;
+            DsGpuMat mw; memset(&mw, 0, sizeof(mw));
+            int ok = (dsg_alloc(x_cnt * sizeof(float), &d_x) == DS_OK &&
+                      dsg_alloc(w_u16_cnt * sizeof(uint16_t), &mw.w_buf) == DS_OK &&
+                      dsg_alloc(sc_cnt, &mw.sc_buf) == DS_OK &&
+                      dsg_alloc((size_t)n_tok * (size_t)rows * sizeof(float), &d_pk) == DS_OK &&
+                      dsg_alloc((size_t)n_tok * (size_t)out_stride * sizeof(float), &d_st) == DS_OK &&
+                      dsg_upload(d_x, 0, h_x, x_cnt * sizeof(float), eng->stream) == DS_OK &&
+                      dsg_upload(mw.w_buf, 0, h_w, w_u16_cnt * sizeof(uint16_t), eng->stream) == DS_OK &&
+                      dsg_upload(mw.sc_buf, 0, h_s, sc_cnt, eng->stream) == DS_OK);
+            mw.w_u16_count = (int64_t)w_u16_cnt;
+            mw.sc_u8_count = (int64_t)sc_cnt;
+
+            for (int qi = 0; ok && qi < 3; qi++) {
+                mw.qtype = qts[qi];
+                for (int i = 0; i < n_tok * out_stride; i++) h_st[i] = -33.0f;
+                (void)dsg_upload(d_st, 0, h_st, (size_t)n_tok * (size_t)out_stride * sizeof(float), eng->stream);
+                if (ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, n_tok, 0, d_x, d_pk, 0) != DS_OK ||
+                    ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, n_tok, out_stride, d_x, d_st, 0) != DS_OK ||
+                    dsg_download(h_pk, d_pk, 0, (size_t)n_tok * (size_t)rows * sizeof(float), eng->stream) != DS_OK ||
+                    dsg_download(h_st, d_st, 0, (size_t)n_tok * (size_t)out_stride * sizeof(float), eng->stream) != DS_OK ||
+                    dsg_sync(eng->stream) != DS_OK) {
+                    ok = 0; break;
+                }
+                for (int t = 0; t < n_tok; t++) {
+                    if (memcmp(h_pk + (size_t)t * rows, h_st + (size_t)t * out_stride, (size_t)rows * sizeof(float)) != 0) {
+                        ds_set_err("ds_grouped_wo_a strided vs packed 0-ULP mismatch (qtype=%d, o_lora=%d)", mw.qtype, o_lora);
+                        ok = 0; break;
+                    }
+                    for (int p = rows; p < out_stride; p++) {
+                        if (h_st[t * out_stride + p] != -33.0f) { ok = 0; break; }
+                    }
+                }
+            }
+            dsg_free(d_x); dsg_free(mw.w_buf); dsg_free(mw.sc_buf); dsg_free(d_pk); dsg_free(d_st);
+            free(h_x); free(h_w); free(h_s); free(h_pk); free(h_st);
+            if (!ok) return DS_ERR_ADMIT;
+        }
+    }
+
+    /* --- 3. Custom CUDA `ds_cuda_ring_reduce_scatter_bf16` device kernel verification when loaded --- */
+    if (eng->ring_rs_kernel) {
+        const int W = 4, max_s = 16, cols = 256;
+        size_t per_rank_el = (size_t)W * (size_t)max_s * (size_t)cols;
+        size_t recv_el = (size_t)max_s * (size_t)cols;
+        DsGpuBuf d_peers[4] = {0, 0, 0, 0}, d_ptrs = 0, d_out_hop = 0, d_out_f32 = 0;
+        uint64_t ptrs_u64[4] = {0, 0, 0, 0};
+        uint16_t *h_in = (uint16_t *)malloc(per_rank_el * sizeof(uint16_t));
+        uint16_t *h_peers[4] = {NULL, NULL, NULL, NULL};
+        uint16_t *h_hop = (uint16_t *)malloc(recv_el * sizeof(uint16_t));
+        uint16_t *h_f32 = (uint16_t *)malloc(recv_el * sizeof(uint16_t));
+        int ok = 1;
+        for (int r = 0; r < W; r++) {
+            h_peers[r] = (uint16_t *)malloc(per_rank_el * sizeof(uint16_t));
+            ds_fill_ring_parity_probe_bf16(h_peers[r], r, W, max_s, cols);
+            if (dsg_alloc(per_rank_el * sizeof(uint16_t), &d_peers[r]) != DS_OK ||
+                dsg_upload(d_peers[r], 0, h_peers[r], per_rank_el * sizeof(uint16_t), eng->stream) != DS_OK) ok = 0;
+            ptrs_u64[r] = dsg_buf_u64(d_peers[r], 0);
+        }
+        if (dsg_alloc(sizeof(ptrs_u64), &d_ptrs) != DS_OK ||
+            dsg_alloc(recv_el * sizeof(uint16_t), &d_out_hop) != DS_OK ||
+            dsg_alloc(recv_el * sizeof(uint16_t), &d_out_f32) != DS_OK ||
+            dsg_upload(d_ptrs, 0, ptrs_u64, sizeof(ptrs_u64), eng->stream) != DS_OK) ok = 0;
+
+        for (int r = 0; ok && r < W; r++) {
+            DsGpuArg ah[6], af[6];
+            ah[0] = dsg_arg_int((int64_t)recv_el); ah[1] = dsg_arg_int(r); ah[2] = dsg_arg_int(W);
+            ah[3] = dsg_arg_int(1);
+            ah[4] = dsg_arg_view(d_ptrs, 0, (int64_t)sizeof(ptrs_u64));
+            ah[5] = dsg_arg_view(d_out_hop, 0, (int64_t)recv_el);
+            memcpy(af, ah, sizeof(ah));
+            af[3] = dsg_arg_int(0);
+            af[5] = dsg_arg_view(d_out_f32, 0, (int64_t)recv_el);
+            if (dsg_launch(eng->stream, eng->ring_rs_kernel, 8, 256, ah, 6) != DS_OK ||
+                dsg_launch(eng->stream, eng->ring_rs_kernel, 8, 256, af, 6) != DS_OK ||
+                dsg_download(h_hop, d_out_hop, 0, recv_el * sizeof(uint16_t), eng->stream) != DS_OK ||
+                dsg_download(h_f32, d_out_f32, 0, recv_el * sizeof(uint16_t), eng->stream) != DS_OK ||
+                dsg_sync(eng->stream) != DS_OK) { ok = 0; break; }
+            int diff_cnt = 0;
+            size_t sl = (size_t)r * recv_el;
+            for (size_t i = 0; i < recv_el; i++) {
+                uint16_t exp_bf = 0;
+                for (int s = 0; s < W; s++) {
+                    int p = (r + 1 + s) % W;
+                    uint16_t pv = h_peers[p][sl + i];
+                    exp_bf = (s == 0) ? pv : ds_ring_f32_to_bf16_rn(ds_ring_bf16_to_f32_exact(exp_bf) + ds_ring_bf16_to_f32_exact(pv));
+                }
+                if (h_hop[i] != exp_bf) { ok = 0; break; }
+                if (h_hop[i] != h_f32[i]) diff_cnt++;
+            }
+            if (diff_cnt == 0) ok = 0; /* order-sensitive probe MUST distinguish hop-rounded vs FP32! */
+        }
+        for (int r = 0; r < W; r++) { dsg_free(d_peers[r]); free(h_peers[r]); }
+        dsg_free(d_ptrs); dsg_free(d_out_hop); dsg_free(d_out_f32);
+        free(h_in); free(h_hop); free(h_f32);
+        if (!ok) { ds_set_err("ds_cuda_ring_reduce_scatter_bf16 device check failed"); return DS_ERR_ADMIT; }
+    }
+
+    return DS_OK;
+}
+
+/* Evaluates a single MoE FFN sublayer (`ffn_norm -> shared_ffn + router + adaptive TP/EP routed MoE -> branch_buf`)
+   on GPU so multi-rank TP (`n_tok <= ep_switch_tokens`) and EP (`n_tok > ep_switch_tokens`) partial sums
+   can be reduced across ranks and verified directly against an unsharded single-GPU reference. */
+DsStatus ds_engine_eval_moe_ffn_sublayer(
+    DsEngine *eng, int layer_idx, const float *sub_in_f32, int n_tok, float *branch_out_f32
+) {
+    if (!eng || !sub_in_f32 || !branch_out_f32 || layer_idx < 0 || layer_idx >= DS_MAX_LAYERS ||
+        n_tok < 1 || n_tok > eng->cfg.max_chunk) {
+        return DS_ERR_ARG;
+    }
+    DsGpuLayer *gl = &eng->layers[layer_idx];
+    if (!gl->has_moe) return DS_ERR_ARG;
+    const DsModelConfig *cfg = &eng->cfg;
+    int dim = cfg->dim;
+    int n_exp = gl->moe_n_experts;
+    int top_k = gl->moe_top_k;
+    int n_disp = n_tok * top_k;
+    DsStatus st;
+
+    st = dsg_upload(eng->sub_buf, 0, sub_in_f32, (size_t)n_tok * (size_t)dim * sizeof(float), eng->stream);
+    if (st != DS_OK) return st;
+
+    {
+        DsGpuArg na[4];
+        na[0] = dsg_arg_int(dim);
+        na[1] = dsg_arg_view(eng->sub_buf, 0, (int64_t)n_tok * dim);
+        na[2] = dsg_arg_view(gl->ffn_norm, 0, dim);
+        na[3] = dsg_arg_view(eng->norm_buf, 0, (int64_t)n_tok * dim);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], n_tok,
+                        G_DSK_THREADS[DSK_RMSNORM_BF16], na, 4);
+        if (st != DS_OK) return st;
+    }
+    if (ds_matrix_needs_act_fp8(gl->qtype_routed_gu)) {
+        int64_t qblks = (int64_t)n_tok * (int64_t)(dim / 32);
+        st = ds_launch_quantize_act_fp8(eng, qblks, eng->norm_buf, 0, (int64_t)n_tok * dim);
+        if (st != DS_OK) return st;
+        if (eng->fused_k[0]) {
+            st = dsg_copy_d2d(eng->norm_q_buf, 0, eng->act_q_buf, 0, (size_t)n_tok * (size_t)dim * sizeof(float), eng->stream);
+            if (st != DS_OK) return st;
+        }
+    }
+
+    st = ds_launch_shared_ffn_body(eng, gl, n_tok, 0);
+    if (st != DS_OK) return st;
+
+    st = ds_launch_matvec(eng, &gl->router_gate, n_exp, dim, n_tok, eng->norm_buf, 0, eng->rlogits_buf, 0);
+    if (st != DS_OK) return st;
+    {
+        DsGpuArg ra[9];
+        ra[0] = dsg_arg_int(n_tok);
+        ra[1] = dsg_arg_int(n_exp);
+        ra[2] = dsg_arg_int(top_k);
+        ra[3] = dsg_arg_f32(cfg->route_scale);
+        ra[4] = dsg_arg_view(eng->rlogits_buf, 0, (int64_t)n_tok * n_exp);
+        ra[5] = dsg_arg_view(gl->router_bias, 0, n_exp);
+        ra[6] = dsg_arg_view(eng->rused_buf, 0, (int64_t)n_tok * n_exp);
+        ra[7] = dsg_arg_view(eng->rids_buf, 0, n_disp);
+        ra[8] = dsg_arg_view(eng->rwts_buf, 0, n_disp);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_ROUTER_V41], n_tok,
+                        G_DSK_THREADS[DSK_ROUTER_V41], ra, 9);
+        if (st != DS_OK) return st;
+    }
+
+    /* Zero HC carry/residual scratch and temporarily disable fused_k[6] so `ds_run_moe_and_hc_finish`
+       writes the exact combined FFN output cleanly into `eng->branch_buf`! */
+    (void)dsg_zero_buf(eng->x_hc_a, (size_t)n_tok * 4u * (size_t)dim * sizeof(float), eng->stream);
+    (void)dsg_zero_buf(eng->carry_a, (size_t)n_tok * 4u * sizeof(float), eng->stream);
+    (void)dsg_zero_buf(eng->mix_buf, (size_t)n_tok * 24u * sizeof(float), eng->stream);
+    DsGpuKernel saved_fk6 = eng->fused_k[6];
+    eng->fused_k[6] = (DsGpuKernel)0;
+    eng->disp_ready = 0;
+    eng->shared_deferred = 0;
+    st = ds_run_ffn_tail(
+        eng, gl, layer_idx, 0, n_tok, 0,
+        eng->x_hc_a, eng->x_hc_b, eng->carry_a,
+        NULL, NULL
+    );
+    eng->fused_k[6] = saved_fk6;
+    if (st != DS_OK) return st;
+
+    st = dsg_download(branch_out_f32, eng->branch_buf, 0, (size_t)n_tok * (size_t)dim * sizeof(float), eng->stream);
+    if (st != DS_OK) return st;
+    return dsg_sync(eng->stream);
 }
 
 #endif /* PSIONIC_DEEPSEEK_GPU_CORE_H */

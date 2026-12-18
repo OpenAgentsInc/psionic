@@ -1206,6 +1206,189 @@ ds_indexer_score :: (
     }
 }
 
+dsk_u8_le32 :: (b:[]u8, boff:int) -> u32 #effects(all) {
+    return cast(u32)b[boff] |
+           (cast(u32)b[boff + 1] << 8) |
+           (cast(u32)b[boff + 2] << 16) |
+           (cast(u32)b[boff + 3] << 24);
+}
+
+dsk_idx_rot_bf16 :: (
+    iq_in:[]f32, rope_comp_cs:[]f32, iqb:int, cs_base:int, prefix:int, idx_dim:int, idx:int
+) -> u16 #effects(all) {
+    h := idx / idx_dim;
+    d := idx % idx_dim;
+    hb := iqb + h * idx_dim;
+    if d < prefix {
+        return dsk_f32_to_bf16(iq_in[hb + d]);
+    }
+    off := d - prefix;
+    rp := off >> 1;
+    even_d := prefix + (rp << 1);
+    cs := rope_comp_cs[cs_base + 2 * rp];
+    sn := rope_comp_cs[cs_base + 2 * rp + 1];
+    a := dsk_bf16_round_f32(iq_in[hb + even_d]);
+    b := dsk_bf16_round_f32(iq_in[hb + even_d + 1]);
+    rot := ifx (off & 1) == 0 then (a * cs - b * sn) else (b * cs + a * sn);
+    return dsk_f32_to_bf16(rot);
+}
+
+// =========================================================================
+// 13b. Multi-Query Grouped 2-Level FP4 Indexer Score (`items = (n_tok + 7) / 8`, 256 threads)
+//      Scores up to 8 consecutive verify/draft queries together, reading each compressed FP4
+//      KV row (`key_data`, `key_scales`) ONCE from HBM across all `nq` queries (`0`-ULP exact).
+// =========================================================================
+ds_indexer_score_grouped :: (
+    item:int, n_tok:int, pos_base:int, ratio:int,
+    idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
+    rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
+    scores_out:[]f32, step_pos_buf:[]s32
+) #export_c #effects(all) {
+    sh_q_fp4:[4096]u32;
+    sh_kv:[1024]u16;
+    sh_qsc:[1024]u8;
+    sh_iw:[256]u16;
+
+    q0 := item * 8;
+    nq := ifx q0 >= n_tok then 0 else (ifx q0 + 8 <= n_tok then 8 else (n_tok - q0));
+    pos0 := dsk_resolve_pos(pos_base, step_pos_buf);
+    prefix := idx_dim - rope_dim;
+    total_iq := idx_heads * idx_dim;
+    n_qgroups := total_iq >> 5;
+    n_qc8 := total_iq >> 3;
+    nc8_row := idx_dim >> 3;
+    nsc_row := idx_dim >> 5;
+
+    for thread:0..<DSK_T256 {
+        sh_kv[thread] = 0;
+        qi_w := thread >> 5;
+        h_w := thread & 31;
+        vis_w := ifx ratio > 0 then (pos0 + q0 + qi_w + 1) / ratio else 0;
+        iw_u:u16 = 0;
+        if qi_w < nq && vis_w > 0 && h_w < idx_heads {
+            sc_w := 1.0f32 / sqrt(f32(total_iq));
+            wb := dsk_bf16_round_f32(iw_in[(q0 + qi_w) * idx_heads + h_w]);
+            iw_u = dsk_f32_to_bf16(wb * sc_w);
+        }
+        sh_iw[thread] = iw_u;
+
+        for m:0..<4 {
+            ig := m * 256 + thread;
+            qi := ig >> 7;
+            g := ig & 127;
+            pos_q := pos0 + q0 + qi;
+            vis_q := ifx ratio > 0 then (pos_q + 1) / ratio else 0;
+            sc_code:u8 = 127;
+            if qi < nq && vis_q > 0 && g < n_qgroups {
+                mx:f32 = 7.052966104933725e-38f32;
+                iqb := (q0 + qi) * total_iq;
+                csb := pos_q * rope_dim;
+                for j:0..<32 {
+                    av := abs(dsk_bf16_to_f32(dsk_idx_rot_bf16(iq_in, rope_comp_cs, iqb, csb, prefix, idx_dim, g * 32 + j)));
+                    if av > mx { mx = av; }
+                }
+                sc_code = cast(u8)dsk_choose_ue8m0_fp4(mx);
+            }
+            sh_qsc[m * 256 + thread] = sc_code;
+        }
+    }
+
+    for thread:0..<DSK_T256 {
+        for m:0..<16 {
+            ic8 := m * 256 + thread;
+            qi := ic8 >> 9;
+            c8 := ic8 & 511;
+            pos_q := pos0 + q0 + qi;
+            vis_q := ifx ratio > 0 then (pos_q + 1) / ratio else 0;
+            pk:u32 = 0;
+            if qi < nq && vis_q > 0 && c8 < n_qc8 {
+                sc_code := cast(u32)sh_qsc[qi * 128 + (c8 >> 2)];
+                sc_val := dsk_ue8m0(sc_code);
+                iqb := (q0 + qi) * total_iq;
+                csb := pos_q * rope_dim;
+                base_idx := c8 * 8;
+                for u:0..<8 {
+                    v := dsk_bf16_to_f32(dsk_idx_rot_bf16(iq_in, rope_comp_cs, iqb, csb, prefix, idx_dim, base_idx + u));
+                    code := dsk_fp4_round(v / sc_val) & 15;
+                    pk = pk | (code << cast(u32)(u * 4));
+                }
+            }
+            sh_q_fp4[m * 256 + thread] = pk;
+        }
+    }
+
+    for thread:0..<DSK_T256 {
+        max_vis := ifx ratio > 0 && nq > 0 then (pos0 + q0 + nq) / ratio else 0;
+        if max_vis > 0 {
+            row_steps := (max_vis + 255) >> 8;
+            for st:0..<row_steps {
+                row := st * 256 + thread;
+                if row < max_vis {
+                    if idx_heads <= 32 && total_iq <= 4096 && (idx_dim & 31) == 0 && idx_dim <= 128 {
+                        kbo := (row * idx_dim) >> 1;
+                        kso := (row * idx_dim) >> 5;
+                        kw0 := ifx 0 < nc8_row then dsk_u8_le32(key_data, kbo + 0) else 0;
+                        kw1 := ifx 1 < nc8_row then dsk_u8_le32(key_data, kbo + 4) else 0;
+                        kw2 := ifx 2 < nc8_row then dsk_u8_le32(key_data, kbo + 8) else 0;
+                        kw3 := ifx 3 < nc8_row then dsk_u8_le32(key_data, kbo + 12) else 0;
+                        kw4 := ifx 4 < nc8_row then dsk_u8_le32(key_data, kbo + 16) else 0;
+                        kw5 := ifx 5 < nc8_row then dsk_u8_le32(key_data, kbo + 20) else 0;
+                        kw6 := ifx 6 < nc8_row then dsk_u8_le32(key_data, kbo + 24) else 0;
+                        kw7 := ifx 7 < nc8_row then dsk_u8_le32(key_data, kbo + 28) else 0;
+                        kw8 := ifx 8 < nc8_row then dsk_u8_le32(key_data, kbo + 32) else 0;
+                        kw9 := ifx 9 < nc8_row then dsk_u8_le32(key_data, kbo + 36) else 0;
+                        kw10 := ifx 10 < nc8_row then dsk_u8_le32(key_data, kbo + 40) else 0;
+                        kw11 := ifx 11 < nc8_row then dsk_u8_le32(key_data, kbo + 44) else 0;
+                        kw12 := ifx 12 < nc8_row then dsk_u8_le32(key_data, kbo + 48) else 0;
+                        kw13 := ifx 13 < nc8_row then dsk_u8_le32(key_data, kbo + 52) else 0;
+                        kw14 := ifx 14 < nc8_row then dsk_u8_le32(key_data, kbo + 56) else 0;
+                        kw15 := ifx 15 < nc8_row then dsk_u8_le32(key_data, kbo + 60) else 0;
+                        ks0 := ifx 0 < nsc_row then cast(u32)key_scales[kso + 0] else 127;
+                        ks1 := ifx 1 < nsc_row then cast(u32)key_scales[kso + 1] else 127;
+                        ks2 := ifx 2 < nsc_row then cast(u32)key_scales[kso + 2] else 127;
+                        ks3 := ifx 3 < nsc_row then cast(u32)key_scales[kso + 3] else 127;
+
+                        for qi:0..<nq {
+                            vis_q := (pos0 + q0 + qi + 1) / ratio;
+                            if row < vis_q {
+                                tot:f32 = 0.0f32;
+                                for h:0..<idx_heads {
+                                    sum:f32 = 0.0f32;
+                                    hc8 := h * nc8_row;
+                                    for c8:0..<nc8_row {
+                                        kw := ifx c8 < 8 then (
+                                            ifx c8 < 4 then (ifx c8 < 2 then (ifx c8 == 0 then kw0 else kw1) else (ifx c8 == 2 then kw2 else kw3))
+                                            else            (ifx c8 < 6 then (ifx c8 == 4 then kw4 else kw5) else (ifx c8 == 6 then kw6 else kw7))
+                                        ) else (
+                                            ifx c8 < 12 then (ifx c8 < 10 then (ifx c8 == 8 then kw8 else kw9) else (ifx c8 == 10 then kw10 else kw11))
+                                            else             (ifx c8 < 14 then (ifx c8 == 12 then kw12 else kw13) else (ifx c8 == 14 then kw14 else kw15))
+                                        );
+                                        cg := c8 >> 2;
+                                        ksc := ifx cg < 2 then (ifx cg == 0 then ks0 else ks1) else (ifx cg == 2 then ks2 else ks3);
+                                        qpk := sh_q_fp4[qi * 512 + hc8 + c8];
+                                        qsc := cast(u32)sh_qsc[qi * 128 + ((hc8 + c8) >> 2)];
+                                        for u:0..<8 {
+                                            shf := cast(u32)(u * 4);
+                                            qv := dsk_bf16_to_f32(dsk_kv_lane_bf16(2, (qpk >> shf) & 15, qsc));
+                                            kv := dsk_bf16_to_f32(dsk_kv_lane_bf16(2, (kw >> shf) & 15, ksc));
+                                            sum += qv * kv;
+                                        }
+                                    }
+                                    dot_bf := dsk_bf16_round_f32(sum);
+                                    pos_dot := ifx dot_bf > 0.0f32 then dot_bf else 0.0f32;
+                                    prod_bf := dsk_bf16_round_f32(pos_dot * dsk_bf16_to_f32(sh_iw[qi * 32 + h]));
+                                    tot += prod_bf;
+                                }
+                                scores_out[(q0 + qi) * comp_cap + row] = dsk_bf16_round_f32(tot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 14. Layer-20 Candidate Mask + Exact Top-K Chronological Selection (`items = n_tok`, 32 threads)
 // =========================================================================
@@ -1925,22 +2108,27 @@ ds_matvec_tile8 :: (
 }
 
 // =========================================================================
-// 22. V4.1-1214 Grouped `wo_a` (`[o_groups * o_lora, g_dim]` = `[8192, 4096]`,
-//     `items = ((o_groups * o_lora + 3) / 4) * ((n_tok + 7) / 8)`, 128 threads)
+// 22. V4.1-1214 Grouped Strided Token-Major `wo_a` (`[o_groups * o_lora, g_dim]`,
+//     writes directly into token-major `[n_tok, eff_out_stride]` with zero intermediate transpose;
+//     `items = o_groups * ((o_lora + 3) / 4) * ((n_tok + 7) / 8)`, 128 threads)
 // =========================================================================
 ds_grouped_wo_a :: (
-    item:int, o_groups:int, o_lora:int, g_dim:int, n_tok:int, qtype:int,
+    item:int, o_groups:int, o_lora:int, g_dim:int, n_tok:int, out_stride:int, qtype:int,
     w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
 ) #export_c #effects(all) {
     sh_p0:[128]f32; sh_p1:[128]f32; sh_p2:[128]f32; sh_p3:[128]f32;
     sh_p4:[128]f32; sh_p5:[128]f32; sh_p6:[128]f32; sh_p7:[128]f32;
     rows := o_groups * o_lora;
+    eff_out_stride := ifx out_stride > 0 then out_stride else rows;
     in_stride := o_groups * g_dim;
-    row_groups := (rows + 3) >> 2;
-    tile := item / row_groups;
-    rg := item % row_groups;
+    rg_per_grp := (o_lora + 3) >> 2;
+    row_groups := o_groups * rg_per_grp;
+    tile := ifx row_groups > 0 then (item / row_groups) else 0;
+    rg_all := ifx row_groups > 0 then (item % row_groups) else 0;
+    grp := ifx rg_per_grp > 0 then (rg_all / rg_per_grp) else 0;
+    rg_loc := ifx rg_per_grp > 0 then (rg_all % rg_per_grp) else 0;
     tb := tile * 8;
-    nt := ifx tb + 8 <= n_tok then 8 else (n_tok - tb);
+    nt := ifx tb >= n_tok then 0 else (ifx tb + 8 <= n_tok then 8 else (n_tok - tb));
     rb := dsk_row_bytes(qtype, g_dim);
     nc8 := g_dim >> 3;
     steps := (nc8 + 31) >> 5;
@@ -1948,22 +2136,29 @@ ds_grouped_wo_a :: (
     for thread:0..<DSK_T128 {
         sg := thread >> 5;
         lane := thread & 31;
-        row := rg * 4 + sg;
-        grp := row / o_lora;
+        r_loc := rg_loc * 4 + sg;
+        row := grp * o_lora + r_loc;
         a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
         a4:f32 = 0.0f32; a5:f32 = 0.0f32; a6:f32 = 0.0f32; a7:f32 = 0.0f32;
-        if nt > 0 && row < rows {
+        if nt > 0 && grp < o_groups && r_loc < o_lora {
             rbo := row * rb;
             g_off := grp * g_dim;
             for st:0..<steps {
                 c8 := st * 32 + lane;
                 if c8 < nc8 {
                     col := c8 * 8;
-                    if qtype == DSK_QT_FP8_UE8M0 || qtype == DSK_QT_Q8_0 || qtype == DSK_QT_BF16 {
+                    if qtype == DSK_QT_FP4_UE8M0 || qtype == DSK_QT_FP8_UE8M0 || qtype == DSK_QT_Q8_0 || qtype == DSK_QT_BF16 {
                         sc:f32 = 1.0f32;
                         u0:f32 = 0.0f32; u1:f32 = 0.0f32; u2:f32 = 0.0f32; u3:f32 = 0.0f32;
                         u4:f32 = 0.0f32; u5:f32 = 0.0f32; u6:f32 = 0.0f32; u7:f32 = 0.0f32;
-                        if qtype == DSK_QT_FP8_UE8M0 {
+                        if qtype == DSK_QT_FP4_UE8M0 {
+                            sc = dsk_ue8m0(cast(u32)scales[row * (g_dim >> 5) + (col >> 5)]);
+                            pw := dsk_le32(w, rbo + (col >> 1));
+                            u0 = dsk_fp4_unit(pw & 15);         u1 = dsk_fp4_unit((pw >> 4) & 15);
+                            u2 = dsk_fp4_unit((pw >> 8) & 15);  u3 = dsk_fp4_unit((pw >> 12) & 15);
+                            u4 = dsk_fp4_unit((pw >> 16) & 15); u5 = dsk_fp4_unit((pw >> 20) & 15);
+                            u6 = dsk_fp4_unit((pw >> 24) & 15); u7 = dsk_fp4_unit((pw >> 28) & 15);
+                        } else if qtype == DSK_QT_FP8_UE8M0 {
                             sc = dsk_ue8m0(cast(u32)scales[(row >> 5) * (g_dim >> 5) + (col >> 5)]);
                             w0 := dsk_le32(w, rbo + col);
                             w1 := dsk_le32(w, rbo + col + 4);
@@ -1998,6 +2193,16 @@ ds_grouped_wo_a :: (
                         if nt > 5 { o5 := o0 + 5*in_stride; a5 += sc * (u0*x[o5] + u1*x[o5+1] + u2*x[o5+2] + u3*x[o5+3] + u4*x[o5+4] + u5*x[o5+5] + u6*x[o5+6] + u7*x[o5+7]); }
                         if nt > 6 { o6 := o0 + 6*in_stride; a6 += sc * (u0*x[o6] + u1*x[o6+1] + u2*x[o6+2] + u3*x[o6+3] + u4*x[o6+4] + u5*x[o6+5] + u6*x[o6+6] + u7*x[o6+7]); }
                         if nt > 7 { o7 := o0 + 7*in_stride; a7 += sc * (u0*x[o7] + u1*x[o7+1] + u2*x[o7+2] + u3*x[o7+3] + u4*x[o7+4] + u5*x[o7+5] + u6*x[o7+6] + u7*x[o7+7]); }
+                    } else {
+                        o0 := tb * in_stride + g_off + col;
+                        a0 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o0], x[o0+1], x[o0+2], x[o0+3], x[o0+4], x[o0+5], x[o0+6], x[o0+7]);
+                        if nt > 1 { o1 := o0 + in_stride; a1 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o1], x[o1+1], x[o1+2], x[o1+3], x[o1+4], x[o1+5], x[o1+6], x[o1+7]); }
+                        if nt > 2 { o2 := o0 + 2*in_stride; a2 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o2], x[o2+1], x[o2+2], x[o2+3], x[o2+4], x[o2+5], x[o2+6], x[o2+7]); }
+                        if nt > 3 { o3 := o0 + 3*in_stride; a3 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o3], x[o3+1], x[o3+2], x[o3+3], x[o3+4], x[o3+5], x[o3+6], x[o3+7]); }
+                        if nt > 4 { o4 := o0 + 4*in_stride; a4 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o4], x[o4+1], x[o4+2], x[o4+3], x[o4+4], x[o4+5], x[o4+6], x[o4+7]); }
+                        if nt > 5 { o5 := o0 + 5*in_stride; a5 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o5], x[o5+1], x[o5+2], x[o5+3], x[o5+4], x[o5+5], x[o5+6], x[o5+7]); }
+                        if nt > 6 { o6 := o0 + 6*in_stride; a6 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o6], x[o6+1], x[o6+2], x[o6+3], x[o6+4], x[o6+5], x[o6+6], x[o6+7]); }
+                        if nt > 7 { o7 := o0 + 7*in_stride; a7 += dsk_dot8_any(qtype, w, scales, row, g_dim, rbo, 0, c8, grids, x[o7], x[o7+1], x[o7+2], x[o7+3], x[o7+4], x[o7+5], x[o7+6], x[o7+7]); }
                     }
                 }
             }
@@ -2016,8 +2221,8 @@ ds_grouped_wo_a :: (
         if nt > 0 && thread < 32 {
             tt := thread >> 2;
             rr := thread & 3;
-            row := rg * 4 + rr;
-            if tt < nt && row < rows {
+            r_loc := rg_loc * 4 + rr;
+            if tt < nt && grp < o_groups && r_loc < o_lora {
                 sum:f32 = 0.0f32;
                 base := rr * 32;
                 for l:0..<32 {
@@ -2030,7 +2235,7 @@ ds_grouped_wo_a :: (
                     else if tt == 6 { sum += sh_p6[base + l]; }
                     else            { sum += sh_p7[base + l]; }
                 }
-                out[(tb + tt) * rows + row] = sum;
+                out[(tb + tt) * eff_out_stride + grp * o_lora + r_loc] = sum;
             }
         }
     }
@@ -3015,4 +3220,106 @@ ds_quant_maya_superblock :: (
         if dsk_iq_sign_neg(pos_zero, DSK_QT_BF16, 11, col) { neg_cnt += 1; }
     }
     #assert neg_cnt >= 96 && neg_cnt <= 160;
+}
+
+#test "ds_indexer_score_grouped matches single-query ds_indexer_score 0-ULP across n_tok = 5 and 8" {
+    // Exercise pos_base = 13, ratio = 4 across n_tok = 8 -> visible[q] = (14..21) / 4 = [3, 3, 4, 4, 4, 4, 5, 5],
+    // verifying both causal visibility stepping inside a group and 128-dim register KV tile reuse!
+    idx_heads := 4;
+    idx_dim := 128;
+    rope_dim := 32;
+    comp_cap := 8;
+    n_tok := 8;
+    rope_cs:[1024]f32 = ---;
+    for i:0..<1024 {
+        ang := f32((i >> 1) + 1) * 0.07f32;
+        rope_cs[i] = ifx (i & 1) == 0 then cos(ang) else sin(ang);
+    }
+    iq_in:[4096]f32 = ---;
+    for i:0..<4096 { iq_in[i] = sin(f32(i + 3) * 0.11f32) * 1.7f32; }
+    iw_in:[32]f32 = ---;
+    for i:0..<32 { iw_in[i] = 0.25f32 + 0.1f32 * f32(i % 7); }
+    key_data:[512]u8 = ---;
+    for i:0..<512 { key_data[i] = cast(u8)((i * 37 + 13) & 255); }
+    key_scales:[32]u8 = ---;
+    for i:0..<32 { key_scales[i] = cast(u8)(125 + (i % 5)); }
+    step_pos:[4]s32 = [4]s32.[0, 0, 0, 0];
+
+    sc_ref:[64]f32;
+    sc_grp:[64]f32;
+    sc_grp5:[64]f32;
+    for i:0..<64 { sc_ref[i] = -99.0f32; sc_grp[i] = -99.0f32; sc_grp5[i] = -99.0f32; }
+
+    for q:0..<n_tok {
+        ds_indexer_score(q, n_tok, 13, 4, idx_heads, idx_dim, rope_dim, comp_cap,
+                         rope_cs[..], iq_in[..], iw_in[..], key_data[..], key_scales[..], sc_ref[..], step_pos[..]);
+    }
+    ds_indexer_score_grouped(0, n_tok, 13, 4, idx_heads, idx_dim, rope_dim, comp_cap,
+                             rope_cs[..], iq_in[..], iw_in[..], key_data[..], key_scales[..], sc_grp[..], step_pos[..]);
+    for i:0..<64 {
+        #assert f32_bits(sc_grp[i]) == f32_bits(sc_ref[i]);
+    }
+
+    ds_indexer_score_grouped(0, 5, 13, 4, idx_heads, idx_dim, rope_dim, comp_cap,
+                             rope_cs[..], iq_in[..], iw_in[..], key_data[..], key_scales[..], sc_grp5[..], step_pos[..]);
+    for i:0..<(5 * comp_cap) {
+        #assert f32_bits(sc_grp5[i]) == f32_bits(sc_ref[i]);
+    }
+    #assert sc_grp5[5 * comp_cap] == -99.0f32;
+}
+
+#test "ds_grouped_wo_a writes strided token-major [T, out_stride] 0-ULP across FP4, FP8, BF16, and non-16 o_lora" {
+    o_groups := 3;
+    o_lora := 6;
+    g_dim := 64;
+    n_tok := 5;
+    rows := o_groups * o_lora; // 18
+    out_stride := 24;          // strided token-major (> rows) with sentinel guard columns [18..23]
+    in_stride := o_groups * g_dim; // 192
+
+    x:[960]f32 = ---;
+    for i:0..<960 { x[i] = cos(f32(i + 5) * 0.09f32) * 0.8f32; }
+    w_u16:[1152]u16 = ---;
+    for i:0..<1152 { w_u16[i] = dsk_f32_to_bf16(sin(f32(i + 7) * 0.13f32) * 0.6f32); }
+    scales:[64]u8 = ---;
+    for i:0..<64 { scales[i] = cast(u8)(126 + (i % 3)); }
+    grids:[16]u32;
+    for i:0..<16 { grids[i] = 0; }
+
+    rg_per_grp := (o_lora + 3) >> 2; // 2
+    items := o_groups * rg_per_grp * ((n_tok + 7) / 8); // 6
+
+    // Test both FP4_UE8M0 (100), FP8_UE8M0 (101), and BF16 (30)
+    qtypes:[3]int = [3]int.[DSK_QT_FP4_UE8M0, DSK_QT_FP8_UE8M0, DSK_QT_BF16];
+    for qi:0..<3 {
+        qt := qtypes[qi];
+        rb := dsk_row_bytes(qt, g_dim);
+        out_str:[120]f32;
+        out_pack:[90]f32;
+        for i:0..<120 { out_str[i] = -77.0f32; }
+        for i:0..<90 { out_pack[i] = 0.0f32; }
+        for it_w:0..<items {
+            ds_grouped_wo_a(it_w, o_groups, o_lora, g_dim, n_tok, out_stride, qt, w_u16[..], scales[..], grids[..], x[..], out_str[..]);
+            ds_grouped_wo_a(it_w, o_groups, o_lora, g_dim, n_tok, 0, qt, w_u16[..], scales[..], grids[..], x[..], out_pack[..]);
+        }
+        for t:0..<n_tok {
+            for grp:0..<o_groups {
+                for r_loc:0..<o_lora {
+                    row := grp * o_lora + r_loc;
+                    // Reference matching warp-lane reduction order (`nc8 = 8`, lanes `0..7` accumulate 8-tuples, `8..31` = 0):
+                    ref_sum:f32 = 0.0f32;
+                    for c8:0..<(g_dim >> 3) {
+                        xo := t * in_stride + grp * g_dim + c8 * 8;
+                        ref_sum += dsk_dot8_any(qt, w_u16[..], scales[..], row, g_dim, row * rb, 0, c8, grids[..],
+                                                x[xo], x[xo+1], x[xo+2], x[xo+3], x[xo+4], x[xo+5], x[xo+6], x[xo+7]);
+                    }
+                    #assert f32_bits(out_str[t * out_stride + row]) == f32_bits(ref_sum);
+                    #assert f32_bits(out_pack[t * rows + row]) == f32_bits(ref_sum);
+                }
+            }
+            for pad:rows..<out_stride {
+                #assert out_str[t * out_stride + pad] == -77.0f32;
+            }
+        }
+    }
 }
