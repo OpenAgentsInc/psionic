@@ -97,6 +97,36 @@ const char *ds_backend_name(void) {
 
 static DsStatus dsg_open_device(size_t *total_bytes_out, int *unified_out);
 
+/* CUDA-only MoE warp-match route permutation & warp-per-token finalize (#1269).
+   Kept outside shared DSK_COUNT in deepseek-gpu-core.h so Metal stays untouched. */
+static DsGpuKernel g_ds_k_rpp = NULL;
+static DsGpuKernel g_ds_k_fin_wpt = NULL;
+static DsGpuKernel g_ds_k_orig_dd = NULL;
+static DsGpuKernel g_ds_k_orig_comb = NULL;
+static DsGpuKernel g_ds_k_fused_rtr_disp = NULL;
+static DsGpuBuf    g_ds_rpp_scratch = 0;
+
+static int dsg_warp_moe_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *ev = getenv("DS_NO_WARP_MOE");
+        cached = (ev && ev[0] && strcmp(ev, "0") != 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+static int dsg_calc_finalize_slices(int num_tokens, int hidden_dim) {
+    if (num_tokens <= 0 || hidden_dim <= 0) return 1;
+    int num_vecs = hidden_dim >> 2;
+    int num_units = (num_vecs + 31) >> 5;
+    if (num_units <= 1) return 1;
+    int target = (2048 + num_tokens - 1) / num_tokens;
+    int max_slices = (num_units < target) ? num_units : target;
+    if (max_slices <= 1) return 1;
+    int units_per_slice = (num_units + max_slices - 1) / max_slices;
+    return (num_units + units_per_slice - 1) / units_per_slice;
+}
+
 DsStatus ds_gpu_prewarm(void) {
     size_t tb = 0;
     int uni = 0;
@@ -108,6 +138,12 @@ DsStatus ds_gpu_reset_context(void) {
     g_ds_active_streams = 0;
     ds_cc_teardown_locked();
     pthread_mutex_unlock(&g_ds_cc_mu);
+    g_ds_k_rpp = NULL;
+    g_ds_k_fin_wpt = NULL;
+    g_ds_k_orig_dd = NULL;
+    g_ds_k_orig_comb = NULL;
+    g_ds_k_fused_rtr_disp = NULL;
+    g_ds_rpp_scratch = 0;
     return pc_reset_context() == PC_OK ? DS_OK : DS_ERR_DEVICE;
 }
 
@@ -407,7 +443,7 @@ static DsGpuArg dsg_arg_view(DsGpuBuf buf, size_t byte_off, int64_t elem_count) 
     return a;
 }
 
-static DsStatus dsg_launch(DsGpuStream st, DsGpuKernel k, int64_t items, int threads, const DsGpuArg *args, int nargs) {
+static DsStatus dsg_launch_raw(DsGpuStream st, DsGpuKernel k, int64_t items, int threads, const DsGpuArg *args, int nargs) {
     PcStatus ps;
     if (items <= 0) return DS_OK;
     ds_cc_note_gpu_work(st);
@@ -417,6 +453,71 @@ static DsStatus dsg_launch(DsGpuStream st, DsGpuKernel k, int64_t items, int thr
         return DS_ERR_DEVICE;
     }
     return DS_OK;
+}
+
+static DsStatus dsg_launch(DsGpuStream st, DsGpuKernel k, int64_t items, int threads, const DsGpuArg *args, int nargs) {
+    if (items <= 0) return DS_OK;
+    if (dsg_warp_moe_enabled()) {
+        if (k && k == g_ds_k_orig_dd && nargs == 8 && g_ds_k_rpp && g_ds_rpp_scratch) {
+            int64_t n_disp = args[0].i;
+            int64_t top_k  = args[1].i;
+            int64_t n_exp  = 384;
+            if (n_disp > 0 && n_disp <= 4096 && top_k > 0) {
+                int64_t chunks = (n_disp + 31) >> 5;
+                int64_t tot_cb = chunks * (n_exp + 2);
+                DsGpuArg rargs[17] = {
+                    dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
+                    dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
+                    args[2], dsg_arg_view(args[2].data, 0, 1), args[3],
+                    dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
+                    dsg_arg_view(g_ds_rpp_scratch, 131072u, n_exp + 1),
+                    args[7], args[5], args[4], args[6]
+                };
+                return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+            }
+        }
+        if (k && k == g_ds_k_orig_comb && nargs == 7 && g_ds_k_fin_wpt) {
+            int64_t n_sub = args[0].i;
+            int64_t dim   = args[1].i;
+            int64_t top_k = args[2].i;
+            if (n_sub > 0 && dim > 0 && (dim & 3) == 0 && top_k > 0 && top_k <= 32) {
+                int nslices = dsg_calc_finalize_slices((int)n_sub, (int)dim);
+                int64_t fin_items = ((n_sub + 7) >> 3) * (int64_t)nslices;
+                int64_t max_perm  = args[4].count / dim;
+                DsGpuArg fargs[13] = {
+                    dsg_arg_int(n_sub), dsg_arg_int(dim), dsg_arg_int(dim),
+                    dsg_arg_int(top_k), dsg_arg_int(nslices),
+                    dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(max_perm),
+                    args[3], dsg_arg_view(args[4].data, 0, 1),
+                    args[4], args[5], args[6]
+                };
+                return dsg_launch_raw(st, g_ds_k_fin_wpt, fin_items, 256, fargs, 13);
+            }
+        }
+        if (k && k == g_ds_k_fused_rtr_disp && nargs == 16 && g_ds_k_rpp && g_ds_rpp_scratch) {
+            DsStatus rc = dsg_launch_raw(st, k, items, threads, args, nargs);
+            if (rc != DS_OK) return rc;
+            int64_t n_tok = args[0].i;
+            int64_t n_exp = args[1].i;
+            int64_t top_k = args[2].i;
+            int64_t n_disp = n_tok * top_k;
+            if (n_tok >= 2 && n_exp > 0 && n_exp <= 510 && top_k > 0 && n_disp <= 4096) {
+                int64_t chunks = (n_disp + 31) >> 5;
+                int64_t tot_cb = chunks * (n_exp + 2);
+                DsGpuArg rargs[17] = {
+                    dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
+                    dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
+                    args[8], dsg_arg_view(args[8].data, 0, 1), args[9],
+                    dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
+                    dsg_arg_view(g_ds_rpp_scratch, 131072u, n_exp + 1),
+                    args[13], args[11], args[10], args[12]
+                };
+                return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+            }
+            return DS_OK;
+        }
+    }
+    return dsg_launch_raw(st, k, items, threads, args, nargs);
 }
 
 static DsStatus dsg_compile_named(const void *img, size_t len, const char *const *names, int count, DsGpuModule *mod_out, DsGpuKernel *kernels_out) {
@@ -433,6 +534,8 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
         *mod_out = NULL;
         return DS_ERR_COMPILE;
     }
+    g_ds_k_orig_dd = NULL;
+    g_ds_k_orig_comb = NULL;
     for (i = 0; i < count; i++) {
         ps = pc_kernel(*mod_out, names[i], &kernels_out[i]);
         if (ps != PC_OK) {
@@ -441,6 +544,17 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
             *mod_out = NULL;
             return DS_ERR_COMPILE;
         }
+        if (strcmp(names[i], "ds_moe_direct_dispatch") == 0) g_ds_k_orig_dd = kernels_out[i];
+        else if (strcmp(names[i], "ds_moe_combine") == 0) g_ds_k_orig_comb = kernels_out[i];
+    }
+    g_ds_k_rpp = NULL;
+    g_ds_k_fin_wpt = NULL;
+    (void)pc_kernel(*mod_out, "ds_route_permute_prepare", &g_ds_k_rpp);
+    (void)pc_kernel(*mod_out, "ds_moe_finalize_warp_per_token", &g_ds_k_fin_wpt);
+    if ((g_ds_k_rpp || g_ds_k_fin_wpt) && !g_ds_rpp_scratch) {
+        if (pc_alloc(262144u, &g_ds_rpp_scratch) != PC_OK) {
+            g_ds_rpp_scratch = 0;
+        }
     }
     return DS_OK;
 }
@@ -448,6 +562,15 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
 static void dsg_unload_count(DsGpuModule mod, DsGpuKernel *kernels, int count) {
     int i;
     for (i = 0; i < count; i++) kernels[i] = NULL;
+    g_ds_k_rpp = NULL;
+    g_ds_k_fin_wpt = NULL;
+    g_ds_k_orig_dd = NULL;
+    g_ds_k_orig_comb = NULL;
+    g_ds_k_fused_rtr_disp = NULL;
+    if (g_ds_rpp_scratch) {
+        (void)pc_free(g_ds_rpp_scratch);
+        g_ds_rpp_scratch = 0;
+    }
     if (mod) (void)pc_unload(mod);
 }
 
@@ -470,6 +593,7 @@ static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
         out[i] = NULL;
         if (mod) (void)pc_kernel(mod, names[i], &out[i]);
     }
+    g_ds_k_fused_rtr_disp = out[5];
 }
 
 #define dsg_compile(img, len, mod_out, k_out) dsg_compile_named((img), (len), G_DSK_NAMES, DSK_COUNT, (mod_out), (k_out))
@@ -552,4 +676,74 @@ DsStatus ds_cuda_calibrate_spec_cost(DsEngine *eng, int32_t seed_tok, float conf
     pc_destroy_event(ev2);
     pc_destroy_event(ev3);
     return st;
+}
+
+DsStatus ds_cuda_route_permute_prepare(
+    DsGpuStream st, int numel, int num_experts, int top_k,
+    PcBuffer d_ids, PcBuffer d_table, int table_size,
+    PcBuffer d_weights, PcBuffer d_scaled, float scale,
+    PcBuffer d_offsets, PcBuffer d_src2dst
+);
+DsStatus ds_cuda_moe_finalize_warp_per_token(
+    DsGpuStream st, int num_tokens, int hidden_dim, int hidden_dim_padded,
+    int top_k, int max_permuted_rows,
+    PcBuffer d_expanded_to_permuted, PcBuffer d_expert_weights,
+    PcBuffer d_in_f32, PcBuffer d_shared_f32, PcBuffer d_out_f32
+);
+
+DsStatus ds_cuda_route_permute_prepare(
+    DsGpuStream st, int numel, int num_experts, int top_k,
+    PcBuffer d_ids, PcBuffer d_table, int table_size,
+    PcBuffer d_weights, PcBuffer d_scaled, float scale,
+    PcBuffer d_offsets, PcBuffer d_src2dst
+) {
+    if (!g_ds_k_rpp || !g_ds_rpp_scratch) return DS_ERR_COMPILE;
+    if (numel <= 0 || numel > 4096 || num_experts <= 0 || num_experts > 510) return DS_ERR_ARG;
+    int has_table = (d_table != 0 && table_size > 0) ? 1 : 0;
+    int has_wts   = (d_weights != 0 && d_scaled != 0) ? 1 : 0;
+    int chunks    = (numel + 31) >> 5;
+    int tot_cb    = chunks * (num_experts + 2);
+    DsGpuArg rargs[17] = {
+        dsg_arg_int(numel), dsg_arg_int(num_experts), dsg_arg_int(top_k > 0 ? top_k : 1),
+        dsg_arg_int(has_table), dsg_arg_int(has_table ? table_size : 0),
+        dsg_arg_int(has_wts), dsg_arg_int(0), dsg_arg_f32(scale),
+        dsg_arg_view(d_ids, 0, numel),
+        dsg_arg_view(has_table ? d_table : d_ids, 0, has_table ? table_size : 1),
+        dsg_arg_view(has_wts ? d_weights : d_ids, 0, has_wts ? numel : 1),
+        dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
+        dsg_arg_view(d_offsets, 0, num_experts + 1),
+        dsg_arg_view(d_src2dst, 0, numel),
+        dsg_arg_view(has_wts ? d_scaled : d_src2dst, 0, numel),
+        dsg_arg_view(d_src2dst, 0, numel),
+        dsg_arg_view(d_src2dst, 0, numel)
+    };
+    return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+}
+
+DsStatus ds_cuda_moe_finalize_warp_per_token(
+    DsGpuStream st, int num_tokens, int hidden_dim, int hidden_dim_padded,
+    int top_k, int max_permuted_rows,
+    PcBuffer d_expanded_to_permuted, PcBuffer d_expert_weights,
+    PcBuffer d_in_f32, PcBuffer d_shared_f32, PcBuffer d_out_f32
+) {
+    if (!g_ds_k_fin_wpt) return DS_ERR_COMPILE;
+    if (num_tokens <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32) {
+        return DS_ERR_ARG;
+    }
+    int nslices = dsg_calc_finalize_slices(num_tokens, hidden_dim);
+    int64_t fin_items = (((int64_t)num_tokens + 7) >> 3) * (int64_t)nslices;
+    int has_wts = (d_expert_weights != 0) ? 1 : 0;
+    int has_sh  = (d_shared_f32 != 0) ? 1 : 0;
+    int64_t in_cnt = (max_permuted_rows > 0) ? ((int64_t)max_permuted_rows * hidden_dim_padded) : 4;
+    DsGpuArg fargs[13] = {
+        dsg_arg_int(num_tokens), dsg_arg_int(hidden_dim), dsg_arg_int(hidden_dim_padded),
+        dsg_arg_int(top_k), dsg_arg_int(nslices),
+        dsg_arg_int(has_wts), dsg_arg_int(has_sh), dsg_arg_int(max_permuted_rows),
+        dsg_arg_view(d_expanded_to_permuted, 0, (int64_t)num_tokens * (top_k > 0 ? top_k : 1)),
+        dsg_arg_view(has_wts ? d_expert_weights : d_out_f32, 0, has_wts ? ((int64_t)num_tokens * top_k) : 1),
+        dsg_arg_view(d_in_f32, 0, in_cnt),
+        dsg_arg_view(has_sh ? d_shared_f32 : d_out_f32, 0, has_sh ? ((int64_t)num_tokens * hidden_dim) : 1),
+        dsg_arg_view(d_out_f32, 0, (int64_t)num_tokens * hidden_dim)
+    };
+    return dsg_launch_raw(st, g_ds_k_fin_wpt, fin_items, 256, fargs, 13);
 }

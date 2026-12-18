@@ -20749,3 +20749,581 @@ q4_cu_sh_b32 :: (sh:[]f32, wb:int) -> f32 #effects(all) {
         xn1[..], xqs0[..], xdm0[..], sent[..]);
     for g:0..<4 { #assert f32_bits(sent[g]) == f32_bits(-88.25f32 + f32(g)); }
 }
+
+// =========================================================================
+// MoE Single-CTA Warp-Match Route Permutation & Warp-per-Token Finalize (#1269)
+// =========================================================================
+
+Q4_RPP_THREADS     :: 1024;
+Q4_RPP_MAX_SLOTS   :: 4096;
+Q4_RPP_MAX_EXPERTS :: 510;
+Q4_FIN_MIN_WARPS   :: 2048;
+
+q4_finalize_num_slices :: (num_tokens:int, hidden_dim:int)->int #effects(all) {
+    if num_tokens <= 0 || hidden_dim <= 0 { return 1; }
+    num_vecs := hidden_dim >> 2;
+    num_units := (num_vecs + 31) >> 5;
+    if num_units <= 1 { return 1; }
+    target := (Q4_FIN_MIN_WARPS + num_tokens - 1) / num_tokens;
+    max_slices := ifx num_units < target then num_units else target;
+    if max_slices <= 1 { return 1; }
+    units_per_slice := (num_units + max_slices - 1) / max_slices;
+    return (num_units + units_per_slice - 1) / units_per_slice;
+}
+
+// Single-CTA (1024 threads = 32 warps) MoE route permutation (`items = 1`).
+// Supports <= 64 local EP experts x 4096 slots and <= 256 experts x 2048 slots (`<= 14 KiB` shared memory).
+// `emit_q4_mode`:
+//   0 = standard `offsets_out[num_experts + 1]` + `src2dst_out[numel]` (+ optional `scaled_out = weights_in * scale`)
+//   1 = also emit Qwen4 Grouped-MoE `gather_tok_out`, unpermuted `scatter_slot_out[dst] = slot`, `mma_tiles_out`, `n_active_out`
+//   2 = same as 1, except `scatter_slot_out[dst] = dst` (coalesced permuted `moe_slot_out` consumed by `q4_moe_finalize_warp_per_token`)
+q4_route_permute_prepare :: (
+    item:int, numel:int, num_experts:int, top_k:int,
+    has_table:int, table_size:int, has_weights:int, emit_q4_mode:int, scale:f32,
+    ids_in:[]s32, table_in:[]s32, weights_in:[]f32,
+    scratch_before:[]u16, offsets_out:[]s32, src2dst_out:[]s32, scaled_out:[]f32,
+    gather_tok_out:[]u32, scatter_slot_out:[]u32, mma_tiles_out:[]u32, n_active_out:[]s32
+) #export_c #effects(all) {
+    sh_cnt:[512]u16 = ---;
+    sh_base:[512]u16 = ---;
+    sh_rank:[4096]u8 = ---;
+    sh_bucket:[4096]u16 = ---;
+
+    if item != 0 || numel <= 0 || numel > Q4_RPP_MAX_SLOTS || num_experts <= 0 || num_experts > Q4_RPP_MAX_EXPERTS {
+        return;
+    }
+    buckets := num_experts + 2;
+    chunks := (numel + 31) >> 5;
+    tot_cb := chunks * buckets;
+    cb_passes := (tot_cb + 1023) >> 10;
+
+    for thread:0..<Q4_RPP_THREADS {
+        for cp:0..<cb_passes {
+            idx := cp * 1024 + thread;
+            if idx < tot_cb {
+                scratch_before[idx] = 0;
+            }
+        }
+        for p:0..<4 {
+            slot := thread + p * 1024;
+            b:int = buckets;
+            if slot < numel {
+                raw_id := cast(int)ids_in[slot];
+                id := raw_id;
+                if has_table != 0 {
+                    at := ifx raw_id < 0 then raw_id + table_size else raw_id;
+                    id = ifx at >= 0 && at < table_size then cast(int)table_in[at] else -1;
+                }
+                b = ifx id < 0 then 0 else (ifx id < num_experts then id + 1 else num_experts + 1);
+            }
+            sh_bucket[thread + p * 1024] = cast(u16)b;
+        }
+    }
+
+    for thread:0..<Q4_RPP_THREADS {
+        lane := thread & 31;
+        if cu_ballot_sync(true) == 0xffffffff {
+            for p:0..<4 {
+                if p * 32 < chunks {
+                    slot := thread + p * 1024;
+                    chunk := slot >> 5;
+                    live := slot < numel;
+                    b := ifx live then cast(u32)sh_bucket[slot] else cast(u32)buckets;
+                    same := cu_match_any_sync(b);
+                    earlier := same & ((cast(u32)1 << cast(u32)lane) - 1);
+                    if live {
+                        sh_rank[thread + p * 1024] = cast(u8)cu_popc(earlier);
+                        if earlier == 0 {
+                            scratch_before[chunk * buckets + cast(int)b] = cast(u16)cu_popc(same);
+                        }
+                    }
+                }
+            }
+        } else {
+            for p:0..<4 {
+                slot := thread + p * 1024;
+                if slot < numel {
+                    chunk := slot >> 5;
+                    cbase := chunk << 5;
+                    rem := numel - cbase;
+                    clen := ifx rem < 32 then rem else 32;
+                    b := sh_bucket[slot];
+                    rk:u8 = 0;
+                    for j:0..<lane {
+                        if sh_bucket[cbase + j] == b { rk += 1; }
+                    }
+                    sh_rank[thread + p * 1024] = rk;
+                    if rk == 0 {
+                        tot:u16 = 0;
+                        for j:0..<clen {
+                            if sh_bucket[cbase + j] == b { tot += 1; }
+                        }
+                        scratch_before[chunk * buckets + cast(int)b] = tot;
+                    }
+                }
+            }
+        }
+    }
+
+    for thread:0..<Q4_RPP_THREADS {
+        if thread < buckets {
+            run:u32 = 0;
+            for c:0..<chunks {
+                off := c * buckets + thread;
+                cnt := cast(u32)scratch_before[off];
+                scratch_before[off] = cast(u16)run;
+                run += cnt;
+            }
+            sh_cnt[thread] = cast(u16)run;
+        }
+    }
+
+    for thread:0..<Q4_RPP_THREADS {
+        if thread < buckets {
+            brun:u32 = 0;
+            for j:0..<thread {
+                brun += cast(u32)sh_cnt[j];
+            }
+            sh_base[thread] = cast(u16)brun;
+        }
+    }
+
+    for thread:0..<Q4_RPP_THREADS {
+        inactive := cast(s32)sh_base[1];
+        active_limit := cast(s32)sh_base[num_experts + 1] - inactive;
+        if thread <= num_experts {
+            raw_off := ifx thread < num_experts then cast(s32)sh_base[thread + 1] else cast(s32)numel;
+            offsets_out[thread] = raw_off - inactive;
+        }
+        if emit_q4_mode != 0 && thread < num_experts {
+            tot := cast(u32)sh_cnt[1 + thread];
+            if tot > 0 {
+                om:u32 = 0;
+                for k:0..<thread {
+                    om += (cast(u32)sh_cnt[1 + k] + 31) >> 5;
+                }
+                oe := cast(u32)(cast(int)sh_base[1 + thread] - cast(int)inactive);
+                e_tag := cast(u32)thread << 23;
+                full32 := cast(int)(tot >> 5);
+                rem := tot & 31;
+                mi := cast(int)om;
+                for mt:0..<full32 {
+                    sub_oe := oe + cast(u32)(mt * 32);
+                    mma_tiles_out[mi + mt] = e_tag | (sub_oe << 6) | 32;
+                }
+                if rem >= 1 {
+                    sub_oe := oe + cast(u32)(full32 * 32);
+                    mma_tiles_out[mi + full32] = e_tag | (sub_oe << 6) | rem;
+                }
+            }
+            if thread == 0 {
+                tot_mma:u32 = 0;
+                for k:0..<num_experts {
+                    tot_mma += (cast(u32)sh_cnt[1 + k] + 31) >> 5;
+                }
+                n_active_out[0] = 0;
+                n_active_out[1] = cast(s32)tot_mma;
+                if n_active_out.count >= 4 {
+                    n_active_out[2] = 0;
+                    n_active_out[3] = 0;
+                }
+            }
+        }
+        for p:0..<4 {
+            slot := thread + p * 1024;
+            if slot < numel {
+                b := cast(int)sh_bucket[slot];
+                dst := cast(s32)(cast(int)sh_base[b] + cast(int)scratch_before[(slot >> 5) * buckets + b] + cast(int)sh_rank[slot]) - inactive;
+                src2dst_out[slot] = dst;
+                if has_weights != 0 {
+                    scaled_out[slot] = weights_in[slot] * scale;
+                }
+                if emit_q4_mode != 0 && dst >= 0 && dst < active_limit && top_k > 0 {
+                    di := cast(int)dst;
+                    gather_tok_out[di] = cast(u32)(slot / top_k);
+                    scatter_slot_out[di] = ifx emit_q4_mode == 2 then cast(u32)di else cast(u32)slot;
+                }
+            }
+        }
+    }
+}
+
+// Warp-per-token MoE finalize (`256` threads = 8 warps/CTA, `items = ((num_tokens + 7) >> 3) * num_slices`).
+// Supports standalone output (`hc == 0`) and Qwen4 4-stream HC residual combine (`hc == 4` or general `hc > 0`).
+q4_moe_finalize_warp_per_token :: (
+    item:int, num_tokens:int, hidden_dim:int, hidden_dim_padded:int,
+    top_k:int, hc:int, num_slices:int,
+    has_weights:int, has_shexp:int, scale_is_prob:int, max_permuted_rows:int,
+    expanded_to_permuted:[]s32, route_wts:[]f32,
+    in_u32:[]u32, shexp_scale:[]f32, shexp_out:[]f32,
+    inject:[]f32, out_or_res_hc:[]f32
+) #export_c #effects(all) {
+    grid_x := (num_tokens + 7) >> 3;
+    if grid_x <= 0 || num_slices <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32 || hc > 32 {
+        return;
+    }
+    bx := item % grid_x;
+    by := item / grid_x;
+    if by >= num_slices { return; }
+
+    num_vecs := hidden_dim >> 2;
+    num_vecs_padded := hidden_dim_padded >> 2;
+    num_units := (num_vecs + 31) >> 5;
+    units_per_slice := (num_units + num_slices - 1) / num_slices;
+    unit_lo := by * units_per_slice;
+    unit_hi_raw := unit_lo + units_per_slice;
+    unit_hi := ifx unit_hi_raw < num_units then unit_hi_raw else num_units;
+    if unit_lo >= unit_hi { return; }
+
+    sh_perm:[256]s32 = ---;
+    sh_wt:[256]f32 = ---;
+    sh_shexp_sc:[256]f32 = ---;
+    sh_inj:[256]f32 = ---;
+    for thread:0..<Q4_T256 {
+        lane := thread & 31;
+        tok := bx * 8 + (thread >> 5);
+        p_idx:s32 = -1;
+        wt:f32 = 0.0f32;
+        if tok < num_tokens && lane < top_k {
+            exp_idx := tok * top_k + lane;
+            raw_p := expanded_to_permuted[exp_idx];
+            if raw_p >= 0 && cast(int)raw_p < max_permuted_rows {
+                p_idx = raw_p;
+                wt = ifx has_weights != 0 then route_wts[exp_idx] else 1.0f32;
+            }
+        }
+        sh_perm[thread] = p_idx;
+        sh_wt[thread] = wt;
+        sh_shexp_sc[thread] = ifx tok < num_tokens && has_shexp != 0 then (ifx scale_is_prob != 0 then shexp_scale[tok] else q4_sigmoid(shexp_scale[tok])) else 0.0f32;
+        sh_inj[thread] = ifx tok < num_tokens && hc > 0 && lane < hc then 2.0f32 * q4_sigmoid(inject[tok * hc + lane]) else 0.0f32;
+    }
+
+    for thread:0..<Q4_T256 {
+        lane := thread & 31;
+        tok := bx * 8 + (thread >> 5);
+        if cu_ballot_sync(true) == 0xffffffff {
+            permuted_idx := sh_perm[thread];
+            scale := sh_wt[thread];
+            local_mask := cu_ballot_sync(permuted_idx != -1);
+            active_cnt := cast(int)cu_popc(local_mask);
+            if tok < num_tokens {
+                sh_sc := sh_shexp_sc[thread];
+                inj_lane := sh_inj[thread];
+                eff_hc := ifx hc <= 0 then 1 else hc;
+                for unit:unit_lo..<unit_hi {
+                    vi := unit * 32 + lane;
+                    a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+                    mask := local_mask;
+                    for step_k:0..<active_cnt {
+                        k := cast(int)cu_ffs(mask) - 1;
+                        row := cast(int)cu_shfl_sync_s32(permuted_idx, k);
+                        w := cu_shfl_sync_f32(scale, k);
+                        if vi < num_vecs {
+                            qv:[4]u32;
+                            cu_ldg_u32x4(in_u32, row * num_vecs_padded + vi, qv[..]);
+                            a0 += w * f32_from_bits(qv[0]); a1 += w * f32_from_bits(qv[1]);
+                            a2 += w * f32_from_bits(qv[2]); a3 += w * f32_from_bits(qv[3]);
+                        }
+                        mask = mask & sub_wrap(mask, 1);
+                    }
+                    if vi < num_vecs && has_shexp != 0 {
+                        so := tok * hidden_dim + vi * 4;
+                        a0 += sh_sc * shexp_out[so + 0];
+                        a1 += sh_sc * shexp_out[so + 1];
+                        a2 += sh_sc * shexp_out[so + 2];
+                        a3 += sh_sc * shexp_out[so + 3];
+                    }
+                    for s:0..<eff_hc {
+                        sc := ifx hc <= 0 then 1.0f32 else cu_shfl_sync_f32(inj_lane, s);
+                        if vi < num_vecs {
+                            idx := (tok * eff_hc + s) * hidden_dim + vi * 4;
+                            b0 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 0];
+                            b1 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 1];
+                            b2 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 2];
+                            b3 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 3];
+                            out_or_res_hc[idx + 0] = b0 + sc * a0;
+                            out_or_res_hc[idx + 1] = b1 + sc * a1;
+                            out_or_res_hc[idx + 2] = b2 + sc * a2;
+                            out_or_res_hc[idx + 3] = b3 + sc * a3;
+                        }
+                    }
+                }
+            }
+        } else {
+            if tok < num_tokens {
+                w_base := thread & 224;
+                sh_sc := sh_shexp_sc[thread];
+                eff_hc := ifx hc <= 0 then 1 else hc;
+                for unit:unit_lo..<unit_hi {
+                    vi := unit * 32 + lane;
+                    if vi < num_vecs {
+                        acc0:f32 = 0.0f32; acc1:f32 = 0.0f32; acc2:f32 = 0.0f32; acc3:f32 = 0.0f32;
+                        for k:0..<top_k {
+                            raw_p := sh_perm[w_base + k];
+                            if raw_p != -1 {
+                                w := sh_wt[w_base + k];
+                                qv:[4]u32;
+                                cu_ldg_u32x4(in_u32, cast(int)raw_p * num_vecs_padded + vi, qv[..]);
+                                acc0 += w * f32_from_bits(qv[0]); acc1 += w * f32_from_bits(qv[1]);
+                                acc2 += w * f32_from_bits(qv[2]); acc3 += w * f32_from_bits(qv[3]);
+                            }
+                        }
+                        if has_shexp != 0 {
+                            so := tok * hidden_dim + vi * 4;
+                            acc0 += sh_sc * shexp_out[so + 0];
+                            acc1 += sh_sc * shexp_out[so + 1];
+                            acc2 += sh_sc * shexp_out[so + 2];
+                            acc3 += sh_sc * shexp_out[so + 3];
+                        }
+                        for s:0..<eff_hc {
+                            sc := ifx hc <= 0 then 1.0f32 else sh_inj[w_base + s];
+                            idx := (tok * eff_hc + s) * hidden_dim + vi * 4;
+                            b0 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 0];
+                            b1 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 1];
+                            b2 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 2];
+                            b3 := ifx hc <= 0 then 0.0f32 else out_or_res_hc[idx + 3];
+                            out_or_res_hc[idx + 0] = b0 + sc * acc0;
+                            out_or_res_hc[idx + 1] = b1 + sc * acc1;
+                            out_or_res_hc[idx + 2] = b2 + sc * acc2;
+                            out_or_res_hc[idx + 3] = b3 + sc * acc3;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+q4_test_check_rpp_and_finalize :: (num_tokens:int, top_k:int, num_experts:int, use_table:int, hidden_dim:int) #effects(all) {
+    numel := num_tokens * top_k;
+    ids:[2048]s32;
+    table:[257]s32;
+    wts:[2048]f32;
+    scaled:[2048]f32;
+    got_off:[257]s32;
+    ref_off:[257]s32;
+    got_s2d:[2048]s32;
+    ref_s2d:[2048]s32;
+    gt:[2048]u32;
+    ss:[2048]u32;
+    mt:[512]u32;
+    na:[4]s32;
+    scratch:[32768]u16;
+
+    table_sz := 257;
+    for g:0..<256 {
+        table[g] = ifx (g % 4) != 3 && (g % num_experts) < num_experts then cast(s32)(g % num_experts) else -1;
+    }
+    table[256] = -1;
+
+    for s:0..<numel {
+        tok := s / top_k;
+        k := s % top_k;
+        if num_tokens >= 4 && tok == 1 {
+            ids[s] = -1;
+        } else if (s % 9) == 4 {
+            ids[s] = -1;
+        } else {
+            ids[s] = cast(s32)((tok * 19 + k * 31) % 256);
+        }
+        wts[s] = f32(((s * 5 + 2) % 15) + 1) * 0.0625f32;
+    }
+
+    scale := 2.5f32;
+    q4_route_permute_prepare(
+        0, numel, num_experts, top_k, use_table, table_sz, 1, 0, scale,
+        ids[0..<numel], table[0..<table_sz], wts[0..<numel],
+        scratch[..], got_off[0..<num_experts + 1], got_s2d[0..<numel], scaled[0..<numel],
+        gt[0..<numel], ss[0..<numel], mt[..], na[..]
+    );
+
+    eff:[2048]int;
+    neg_cnt := 0;
+    for e:0..<num_experts + 1 { ref_off[e] = 0; }
+    for s:0..<numel {
+        raw := cast(int)ids[s];
+        lid := raw;
+        if use_table != 0 {
+            at := ifx raw < 0 then raw + table_sz else raw;
+            lid = ifx at >= 0 && at < table_sz then cast(int)table[at] else -1;
+        }
+        eff[s] = lid;
+        if lid < 0 {
+            neg_cnt += 1;
+        } else if lid < num_experts {
+            ref_off[lid + 1] += 1;
+        }
+    }
+    for e:1..<num_experts { ref_off[e] += ref_off[e - 1]; }
+    ref_off[num_experts] = cast(s32)(numel - neg_cnt);
+    for e:0..<num_experts + 1 { #assert got_off[e] == ref_off[e]; }
+
+    for i:0..<numel {
+        ei := eff[i];
+        bi := ifx ei < 0 then -1 else (ifx ei < num_experts then ei else num_experts);
+        less := 0;
+        eq_b := 0;
+        for j:0..<numel {
+            ej := eff[j];
+            bj := ifx ej < 0 then -1 else (ifx ej < num_experts then ej else num_experts);
+            if bj < bi { less += 1; }
+            else if bj == bi && j < i { eq_b += 1; }
+        }
+        ref_s2d[i] = cast(s32)(less + eq_b - neg_cnt);
+        #assert got_s2d[i] == ref_s2d[i];
+        #assert f32_bits(scaled[i]) == f32_bits(wts[i] * scale);
+    }
+
+    active_rows := numel - neg_cnt;
+    in_u32:[32768]u32;
+    sh_sc:[256]f32;
+    sh_out:[16384]f32;
+    inj:[1024]f32;
+    got_out:[16384]f32;
+    for r:0..<active_rows {
+        for d:0..<hidden_dim {
+            in_u32[r * hidden_dim + d] = f32_bits(f32(((r * 11 + d * 7) % 21) - 10) * 0.125f32);
+        }
+    }
+    for i:0..<num_tokens { sh_sc[i] = 0.0f32; }
+    for i:0..<num_tokens * hidden_dim { sh_out[i] = 0.0f32; got_out[i] = -777.0f32; }
+    for i:0..<num_tokens * 4 { inj[i] = 0.0f32; }
+
+    nslices := q4_finalize_num_slices(num_tokens, hidden_dim);
+    items := ((num_tokens + 7) >> 3) * nslices;
+    for itm:0..<items {
+        q4_moe_finalize_warp_per_token(
+            itm, num_tokens, hidden_dim, hidden_dim, top_k, 0, nslices,
+            1, 0, 1, active_rows,
+            got_s2d[0..<numel], scaled[0..<numel],
+            in_u32[0..<(ifx active_rows > 0 then active_rows * hidden_dim else 4)],
+            sh_sc[0..<num_tokens], sh_out[0..<num_tokens * hidden_dim],
+            inj[0..<num_tokens * 4], got_out[0..<num_tokens * hidden_dim]
+        );
+    }
+    for tok:0..<num_tokens {
+        for d:0..<hidden_dim {
+            want:f32 = 0.0f32;
+            for k:0..<top_k {
+                p := cast(int)ref_s2d[tok * top_k + k];
+                if p >= 0 && p < active_rows {
+                    want += scaled[tok * top_k + k] * f32_from_bits(in_u32[p * hidden_dim + d]);
+                }
+            }
+            #assert f32_bits(got_out[tok * hidden_dim + d]) == f32_bits(want);
+        }
+        if num_tokens >= 4 && tok == 1 {
+            for d:0..<hidden_dim {
+                #assert f32_bits(got_out[tok * hidden_dim + d]) == 0;
+            }
+        }
+    }
+}
+
+#test "q4_route_permute_prepare and q4_moe_finalize_warp_per_token match reference across T=1,4,8,32,64,256" #steps 250000000 {
+    q4_test_check_rpp_and_finalize(1, 8, 256, 0, 512);
+    q4_test_check_rpp_and_finalize(4, 8, 256, 1, 512);
+    q4_test_check_rpp_and_finalize(8, 8, 64, 1, 256);
+    q4_test_check_rpp_and_finalize(32, 8, 256, 0, 64);
+    q4_test_check_rpp_and_finalize(64, 8, 256, 1, 64);
+    q4_test_check_rpp_and_finalize(256, 8, 256, 0, 16);
+}
+
+#test "q4_route_permute_prepare emit_q4_mode=1/2 and hc=4 finalize match q4_moe_hist/scan/place + q4_moe_hc_combine bit-identically" #steps 100000000 {
+    n_tok := 12;
+    top_k := 8;
+    numel := n_tok * top_k; // 96
+    dim := 64;
+    r_ids:[96]s32;
+    r_wts:[96]f32;
+    tab1:[1]s32;
+    tab1[0] = -1;
+    for s:0..<numel {
+        r_ids[s] = cast(s32)((s * 29 + 3) % 256);
+        r_wts[s] = f32((s % 7) + 1) * 0.125f32;
+    }
+
+    // Reference 3-pass hist + scan + place
+    thist:[256]u32;
+    ref_act_dp:[96]u32;
+    ref_mma:[128]u32;
+    ref_na:[4]s32;
+    ref_gt:[96]u32;
+    ref_ss:[96]u32;
+    q4_moe_hist(0, numel, r_ids[..], thist[..]);
+    q4_moe_scan(0, 1, thist[..], ref_act_dp[..], ref_mma[..], ref_na[..]);
+    q4_moe_place(0, numel, r_ids[..], thist[..], ref_gt[..], ref_ss[..]);
+
+    // Mode 1: exact tile + unpermuted scatter_slot parity
+    scr:[4096]u16;
+    off1:[257]s32;
+    s2d1:[96]s32;
+    scw1:[96]f32;
+    got_gt1:[96]u32;
+    got_ss1:[96]u32;
+    got_mma1:[128]u32;
+    got_na1:[4]s32;
+    q4_route_permute_prepare(
+        0, numel, 256, top_k, 0, 0, 0, 1, 1.0f32,
+        r_ids[..], tab1[..], r_wts[..], scr[..],
+        off1[..], s2d1[..], scw1[..],
+        got_gt1[..], got_ss1[..], got_mma1[..], got_na1[..]
+    );
+    #assert got_na1[0] == ref_na[0] && got_na1[1] == ref_na[1] && got_na1[2] == 0 && got_na1[3] == 0;
+    for m:0..<cast(int)ref_na[1] {
+        #assert got_mma1[m] == ref_mma[m];
+    }
+    for p:0..<numel {
+        #assert got_gt1[p] == ref_gt[p] && got_ss1[p] == ref_ss[p];
+    }
+
+    // Mode 2 + hc=4 finalize vs unpermuted q4_moe_hc_combine
+    got_gt2:[96]u32;
+    got_ss2:[96]u32;
+    got_mma2:[128]u32;
+    got_na2:[4]s32;
+    s2d2:[96]s32;
+    q4_route_permute_prepare(
+        0, numel, 256, top_k, 0, 0, 0, 2, 1.0f32,
+        r_ids[..], tab1[..], r_wts[..], scr[..],
+        off1[..], s2d2[..], scw1[..],
+        got_gt2[..], got_ss2[..], got_mma2[..], got_na2[..]
+    );
+    slot_unperm:[6144]f32; // [96, 64]
+    slot_perm_u32:[6144]u32;
+    for p:0..<numel {
+        sl := cast(int)ref_ss[p];
+        #assert got_ss2[p] == cast(u32)p && s2d2[sl] == cast(s32)p;
+        for d:0..<dim {
+            v := f32(((sl * 13 + d * 3) % 19) - 9) * 0.25f32;
+            slot_unperm[sl * dim + d] = v;
+            slot_perm_u32[p * dim + d] = f32_bits(v);
+        }
+    }
+    sh_sc:[12]f32;
+    sh_out:[768]f32;
+    inj:[48]f32;
+    res_ref:[3072]f32;
+    res_got:[3072]f32;
+    for t:0..<n_tok { sh_sc[t] = f32((t % 5) + 1) * 0.125f32; }
+    for i:0..<n_tok * dim { sh_out[i] = f32((i % 11) - 5) * 0.25f32; }
+    for i:0..<n_tok * 4 { inj[i] = f32((i % 7) - 3) * 0.25f32; }
+    for i:0..<n_tok * 4 * dim {
+        base_v := f32((i % 13) - 6) * 0.5f32;
+        res_ref[i] = base_v;
+        res_got[i] = base_v;
+    }
+    for t:0..<n_tok {
+        q4_moe_hc_combine(t, n_tok, dim, top_k, 4, 1, 1, r_wts[..], slot_unperm[..], sh_sc[..], sh_out[..], inj[..], res_ref[..]);
+    }
+    ns := q4_finalize_num_slices(n_tok, dim);
+    for itm:0..<((n_tok + 7) >> 3) * ns {
+        q4_moe_finalize_warp_per_token(
+            itm, n_tok, dim, dim, top_k, 4, ns, 1, 1, 1, numel,
+            s2d2[..], r_wts[..], slot_perm_u32[..], sh_sc[..], sh_out[..], inj[..], res_got[..]
+        );
+    }
+    for i:0..<n_tok * 4 * dim {
+        #assert f32_bits(res_got[i]) == f32_bits(res_ref[i]);
+    }
+}

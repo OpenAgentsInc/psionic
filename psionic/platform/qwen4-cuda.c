@@ -300,6 +300,8 @@ typedef enum {
     Q4K_LORA_A_BF16,
     Q4K_LORA_B_BF16,
     Q4K_HC_COMBINE_NORM_GATE,
+    Q4K_ROUTE_PERMUTE_PREPARE,
+    Q4K_MOE_FINALIZE_WARP_PER_TOKEN,
     Q4K_COUNT
 } Q4KId;
 
@@ -506,7 +508,9 @@ static const char *const g_q4_knames[Q4K_COUNT] = {
     "q4_spec_reject_s2",
     "q4_lora_a_bf16",
     "q4_lora_b_bf16",
-    "q4_hc_combine_norm_gate"
+    "q4_hc_combine_norm_gate",
+    "q4_route_permute_prepare",
+    "q4_moe_finalize_warp_per_token"
 };
 
 /* Group thread count (>1 => pc_launch_groups; 0 => pc_launch with 256-thread blocks). */
@@ -713,7 +717,9 @@ static const int g_q4_kthreads[Q4K_COUNT] = {
     256, /* q4_spec_reject_s2 */
     128, /* q4_lora_a_bf16 */
     128, /* q4_lora_b_bf16 */
-    256  /* q4_hc_combine_norm_gate */
+    256, /* q4_hc_combine_norm_gate */
+    1024,/* q4_route_permute_prepare */
+    256  /* q4_moe_finalize_warp_per_token */
 };
 
 typedef struct {
@@ -9457,6 +9463,74 @@ static int q4_launch_moe_lora_down(Qwen4Session *s, const Q4CudaLoraBind *b_d,
     return q4_call(s, Q4K_MOE_LORA_B_DOWN, (int64_t)n_tokens * n_embd, 9, ab);
 }
 
+static int q4_calc_finalize_slices(int num_tokens, int64_t hidden_dim) {
+    if (num_tokens <= 0 || hidden_dim <= 0) return 1;
+    int64_t num_vecs  = hidden_dim >> 2;
+    int64_t num_units = (num_vecs + 31) >> 5;
+    if (num_units <= 1) return 1;
+    int64_t target = (2048 + (int64_t)num_tokens - 1) / (int64_t)num_tokens;
+    int64_t max_slices = (num_units < target) ? num_units : target;
+    if (max_slices <= 1) return 1;
+    int64_t units_per_slice = (num_units + max_slices - 1) / max_slices;
+    return (int)((num_units + units_per_slice - 1) / units_per_slice);
+}
+
+static int q4_moe_warp_prep_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *ev = getenv("QWEN4_NO_WARP_MOE");
+        cached = (ev && ev[0] && strcmp(ev, "0") != 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+static int q4_launch_route_permute_prepare(Qwen4Session *s, int64_t total_slots, int64_t n_exp, int64_t n_used,
+                                           int emit_q4_mode, int64_t max_mma, int64_t n_act_cnt) {
+    int64_t chunks  = (total_slots + 31) >> 5;
+    int64_t buckets = n_exp + 2;
+    int64_t tot_cb  = chunks * buckets;
+    uint64_t off_boff = (((uint64_t)tot_cb * sizeof(uint16_t)) + 15ULL) & ~15ULL;
+    PcArg arpp[19] = {
+        a_int(total_slots), a_int(n_exp), a_int(n_used),
+        a_int(0), a_int(0), a_int(0), a_int(emit_q4_mode), a_f32(1.0f),
+        a_view(s->d_moe_ids,          0, total_slots),
+        a_view(s->d_moe_ids,          0, 1),
+        a_view(s->d_moe_wts,          0, total_slots),
+        a_view(s->d_moe_hidden,       0, tot_cb),
+        a_view(s->d_moe_hidden,       off_boff, n_exp + 1),
+        a_view(s->d_moe_active_exp,   0, total_slots),
+        a_view(s->d_moe_wts,          0, total_slots),
+        a_view(s->d_moe_gather_tok,   0, total_slots),
+        a_view(s->d_moe_scatter_slot, 0, total_slots),
+        a_view(s->d_moe_mma_tiles,    0, max_mma),
+        a_view(s->d_moe_n_active,     0, n_act_cnt)
+    };
+    return q4_call(s, Q4K_ROUTE_PERMUTE_PREPARE, 1, 19, arpp);
+}
+
+static int q4_launch_moe_finalize_warp_per_token(Qwen4Session *s, int n_tokens, int64_t n_embd, int64_t n_used,
+                                                 int64_t hc, int has_shexp, int scale_is_prob,
+                                                 PcBuffer d_src2dst, PcBuffer d_wts, PcBuffer d_slot_out,
+                                                 PcBuffer d_sh_inpg, PcBuffer d_sh_out, uint64_t sh_boff,
+                                                 PcBuffer d_inj, PcBuffer d_out_or_res) {
+    int nslices = q4_calc_finalize_slices(n_tokens, n_embd);
+    int64_t items = (((int64_t)n_tokens + 7) >> 3) * (int64_t)nslices;
+    int64_t total_slots = (int64_t)n_tokens * n_used;
+    int64_t out_cnt = (hc > 0) ? ((int64_t)n_tokens * hc * n_embd) : ((int64_t)n_tokens * n_embd);
+    PcArg afin[17] = {
+        a_int(n_tokens), a_int(n_embd), a_int(n_embd), a_int(n_used), a_int(hc), a_int(nslices),
+        a_int(1), a_int(has_shexp), a_int(scale_is_prob), a_int(total_slots),
+        a_view(d_src2dst,     0, total_slots),
+        a_view(d_wts,         0, total_slots),
+        a_view(d_slot_out,    0, total_slots * n_embd),
+        a_view(d_sh_inpg,     0, has_shexp ? n_tokens : 1),
+        a_view(d_sh_out,      sh_boff, has_shexp ? ((int64_t)n_tokens * n_embd) : 1),
+        a_view(d_inj ? d_inj : d_sh_inpg, 0, (hc > 0) ? ((int64_t)n_tokens * hc) : 1),
+        a_view(d_out_or_res,  0, out_cnt)
+    };
+    return q4_call(s, Q4K_MOE_FINALIZE_WARP_PER_TOKEN, items, 17, afin);
+}
+
 static int q4_run_moe_layer(Qwen4Session *s, const Q4CudaLayer *L, int il, int n_tokens,
                             PcBuffer d_cur_in, PcBuffer d_out) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
@@ -9812,30 +9886,37 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                 };
                 if (q4_call(s, Q4K_MOE_ROUTE_BATCH, (n_tokens + 7) >> 3, 7, arb)) return 1;
 
-                PcArg ahist[3] = {
-                    a_int(total_slots),
-                    a_view(s->d_moe_ids,       0, total_slots),
-                    a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
-                };
-                if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
+                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
+                int use_rpp = (q4_moe_warp_prep_enabled() && total_slots <= 2048 && s->kernels[Q4K_ROUTE_PERMUTE_PREPARE]) ? 1 : 0;
+                int use_wfin = (use_rpp && !defer_combine && !do_ring_comb && (n_embd & 3) == 0 && s->kernels[Q4K_MOE_FINALIZE_WARP_PER_TOKEN]) ? 1 : 0;
+                if (use_rpp) {
+                    if (q4_launch_route_permute_prepare(s, total_slots, n_exp, n_used, use_wfin ? 2 : 1, max_mma, 4)) return 1;
+                } else {
+                    PcArg ahist[3] = {
+                        a_int(total_slots),
+                        a_view(s->d_moe_ids,       0, total_slots),
+                        a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
+                    };
+                    if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
 
-                PcArg ascan[5] = {
-                    a_int(n_chunks),
-                    a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
-                    a_view(s->d_moe_active_exp, 0, max_dp),
-                    a_view(s->d_moe_mma_tiles,  0, max_mma),
-                    a_view(s->d_moe_n_active,   0, 4)
-                };
-                if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
+                    PcArg ascan[5] = {
+                        a_int(n_chunks),
+                        a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
+                        a_view(s->d_moe_active_exp, 0, max_dp),
+                        a_view(s->d_moe_mma_tiles,  0, max_mma),
+                        a_view(s->d_moe_n_active,   0, 4)
+                    };
+                    if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
 
-                PcArg aplace[5] = {
-                    a_int(total_slots),
-                    a_view(s->d_moe_ids,          0, total_slots),
-                    a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
-                    a_view(s->d_moe_gather_tok,   0, total_slots),
-                    a_view(s->d_moe_scatter_slot, 0, total_slots)
-                };
-                if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+                    PcArg aplace[5] = {
+                        a_int(total_slots),
+                        a_view(s->d_moe_ids,          0, total_slots),
+                        a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
+                        a_view(s->d_moe_gather_tok,   0, total_slots),
+                        a_view(s->d_moe_scatter_slot, 0, total_slots)
+                    };
+                    if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+                }
 
                 if (has_shexp) {
                     if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
@@ -9913,7 +9994,6 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                 };
                 if (q4_call(s, Q4K_SM120_NVFP4_MOE_DN, dn_grp, 11, adnn)) return 1;
 
-                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
                 if (defer_combine) {
                     s->pend_moe_comb.active = 1; s->pend_moe_comb.n_tokens = n_tokens;
                     s->pend_moe_comb.has_shexp = has_shexp; s->pend_moe_comb.scale_is_prob = scale_is_prob;
@@ -9936,6 +10016,11 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                     if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, comb_groups, 12, acr)) return 1;
                     s->ring_hc_written = 1;
                     return 0;
+                }
+                if (use_wfin) {
+                    return q4_launch_moe_finalize_warp_per_token(s, n_tokens, n_embd, n_used, hc, has_shexp, scale_is_prob,
+                                                                 s->d_moe_active_exp, s->d_moe_wts, s->d_moe_slot_out,
+                                                                 s->d_shexp_inpg, s->d_shexp_out, 0ULL, d_inj_ffn, res_cur);
                 }
                 PcArg acomb[12] = {
                     a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
@@ -10122,30 +10207,37 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                 };
                 if (q4_call(s, Q4K_MOE_ROUTE_BATCH, (n_tokens + 7) >> 3, 7, arb)) return 1;
 
-                PcArg ahist[3] = {
-                    a_int(total_slots),
-                    a_view(s->d_moe_ids,       0, total_slots),
-                    a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
-                };
-                if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
+                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
+                int use_rpp = (q4_moe_warp_prep_enabled() && total_slots <= 2048 && s->kernels[Q4K_ROUTE_PERMUTE_PREPARE]) ? 1 : 0;
+                int use_wfin = (use_rpp && !defer_combine && !do_ring_comb && (n_embd & 3) == 0 && s->kernels[Q4K_MOE_FINALIZE_WARP_PER_TOKEN]) ? 1 : 0;
+                if (use_rpp) {
+                    if (q4_launch_route_permute_prepare(s, total_slots, n_exp, n_used, use_wfin ? 2 : 1, max_mma, 4)) return 1;
+                } else {
+                    PcArg ahist[3] = {
+                        a_int(total_slots),
+                        a_view(s->d_moe_ids,       0, total_slots),
+                        a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
+                    };
+                    if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
 
-                PcArg ascan[5] = {
-                    a_int(n_chunks),
-                    a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
-                    a_view(s->d_moe_active_exp, 0, max_dp),
-                    a_view(s->d_moe_mma_tiles,  0, max_mma),
-                    a_view(s->d_moe_n_active,   0, 4)
-                };
-                if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
+                    PcArg ascan[5] = {
+                        a_int(n_chunks),
+                        a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
+                        a_view(s->d_moe_active_exp, 0, max_dp),
+                        a_view(s->d_moe_mma_tiles,  0, max_mma),
+                        a_view(s->d_moe_n_active,   0, 4)
+                    };
+                    if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
 
-                PcArg aplace[5] = {
-                    a_int(total_slots),
-                    a_view(s->d_moe_ids,          0, total_slots),
-                    a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
-                    a_view(s->d_moe_gather_tok,   0, total_slots),
-                    a_view(s->d_moe_scatter_slot, 0, total_slots)
-                };
-                if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+                    PcArg aplace[5] = {
+                        a_int(total_slots),
+                        a_view(s->d_moe_ids,          0, total_slots),
+                        a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
+                        a_view(s->d_moe_gather_tok,   0, total_slots),
+                        a_view(s->d_moe_scatter_slot, 0, total_slots)
+                    };
+                    if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+                }
 
                 if (has_shexp) {
                     if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
@@ -10208,7 +10300,6 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
 
                 int has_d_tma = (!d_ten->is_swizzle64b && d_ten->fp8_has_tma && d_ten->fp8_tmap) ? 1 : 0;
                 int dn_tma = has_d_tma ? (s->d_moe_h_fp8_tmap ? 2 : 1) : ((d_ten->is_swizzle64b && s->d_moe_h_fp8_tmap) ? 2 : 0);
-                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
                 int slot_bf16 = (defer_combine && !do_ring_comb && n_tokens >= 64 && n_embd == 2048 && n_used == 8 && s->cur_gate_ctrl == s->d_always_one) ? 1 : 0;
                 PcBuffer tmd = has_d_tma ? d_ten->fp8_tmap : s->d_grids;
                 PcBuffer tmh = (dn_tma >= 2) ? s->d_moe_h_fp8_tmap : s->d_grids;
@@ -10251,6 +10342,11 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                     if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, comb_groups, 12, acr)) return 1;
                     s->ring_hc_written = 1;
                     return 0;
+                }
+                if (use_wfin) {
+                    return q4_launch_moe_finalize_warp_per_token(s, n_tokens, n_embd, n_used, hc, has_shexp, scale_is_prob,
+                                                                 s->d_moe_active_exp, s->d_moe_wts, s->d_moe_slot_out,
+                                                                 s->d_shexp_inpg, s->d_shexp_out, 0ULL, d_inj_ffn, res_cur);
                 }
                 PcArg acomb[12] = {
                     a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
@@ -10465,30 +10561,36 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
             };
             if (q4_call(s, Q4K_MOE_ROUTE_BATCH, (n_tokens + 7) >> 3, 7, arb)) return 1;
 
-            PcArg ahist[3] = {
-                a_int(total_slots),
-                a_view(s->d_moe_ids,       0, total_slots),
-                a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
-            };
-            if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
+            int use_rpp = (q4_moe_warp_prep_enabled() && total_slots <= 2048 && s->kernels[Q4K_ROUTE_PERMUTE_PREPARE]) ? 1 : 0;
+            int use_wfin = (use_rpp && (n_embd & 3) == 0 && s->kernels[Q4K_MOE_FINALIZE_WARP_PER_TOKEN]) ? 1 : 0;
+            if (use_rpp) {
+                if (q4_launch_route_permute_prepare(s, total_slots, n_exp, n_used, use_wfin ? 2 : 1, max_mma, 2)) return 1;
+            } else {
+                PcArg ahist[3] = {
+                    a_int(total_slots),
+                    a_view(s->d_moe_ids,       0, total_slots),
+                    a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
+                };
+                if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
 
-            PcArg ascan[5] = {
-                a_int(n_chunks),
-                a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
-                a_view(s->d_moe_active_exp, 0, max_dp),
-                a_view(s->d_moe_mma_tiles,  0, max_mma),
-                a_view(s->d_moe_n_active,   0, 2)
-            };
-            if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
+                PcArg ascan[5] = {
+                    a_int(n_chunks),
+                    a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
+                    a_view(s->d_moe_active_exp, 0, max_dp),
+                    a_view(s->d_moe_mma_tiles,  0, max_mma),
+                    a_view(s->d_moe_n_active,   0, 2)
+                };
+                if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
 
-            PcArg aplace[5] = {
-                a_int(total_slots),
-                a_view(s->d_moe_ids,          0, total_slots),
-                a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
-                a_view(s->d_moe_gather_tok,   0, total_slots),
-                a_view(s->d_moe_scatter_slot, 0, total_slots)
-            };
-            if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+                PcArg aplace[5] = {
+                    a_int(total_slots),
+                    a_view(s->d_moe_ids,          0, total_slots),
+                    a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
+                    a_view(s->d_moe_gather_tok,   0, total_slots),
+                    a_view(s->d_moe_scatter_slot, 0, total_slots)
+                };
+                if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+            }
 
             if (has_shexp) {
                 if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
@@ -10537,6 +10639,11 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
             };
             if (q4_call(s, Q4K_MOE_DN_MMA, dn_mma_grp, 11, adnm)) return 1;
 
+            if (use_wfin) {
+                return q4_launch_moe_finalize_warp_per_token(s, n_tokens, n_embd, n_used, hc, has_shexp, scale_is_prob,
+                                                             s->d_moe_active_exp, s->d_moe_wts, s->d_moe_slot_out,
+                                                             s->d_shexp_inpg, s->d_shexp_out, 0ULL, d_inj_ffn, res_cur);
+            }
             int64_t comb_groups = (int64_t)n_tokens * ((n_embd + 255) / 256);
             PcArg acomb[12] = {
                 a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),

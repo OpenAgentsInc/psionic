@@ -395,6 +395,7 @@ lb256 = {
     "q4_df_topk16_s1", "q4_df_topk16_s2",
     "q4_attn_prep_qkv_batched",
     "q4_spec_reject_s1", "q4_spec_reject_s2",
+    "q4_moe_finalize_warp_per_token",
 }
 lb256_3 = {
     "q4_hc_moe_coop_1", "q4_hc_qsa_prep_coop_1",
@@ -425,6 +426,7 @@ lb512_1 = {
 }
 lb1024_1 = {
     "q4_hc_up_mix_dp4a", "q4_hc_up_mix_t_1",
+    "q4_route_permute_prepare",
 }
 re_fn = re.compile(r'^extern "C" __global__ void (\w+)\(')
 out = [

@@ -59,6 +59,7 @@ lb128_6 = {"ds_matvec_tile8", "ds_grouped_wo_a", "ds_moe_gu_swiglu", "ds_moe_dow
 lb128 = {
     "ds_matvec_any", "ds_mla_sparse_attend_unrot", "ds_dspark_attn_step",
 }
+lb1024 = {"ds_route_permute_prepare"}
 
 lines = src.splitlines(True)
 out = [
@@ -107,6 +108,8 @@ for ln in lines:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 6) void ", 1)
         elif nm in lb128:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 4) void ", 1)
+        elif nm in lb1024:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(1024, 1) void ", 1)
         else:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 4) void ", 1)
     out.append(ln)

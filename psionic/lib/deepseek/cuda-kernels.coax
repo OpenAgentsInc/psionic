@@ -5,3 +5,466 @@
 // and dispatched via `psionic/platform/cuda-host.c` + `psionic/platform/deepseek-cuda.c`.
 #load "@coax/compute/mma.coax";
 #load "gpu-kernels-common.coax";
+
+// =========================================================================
+// CUDA-Only MoE Warp-Match Route Permutation & Warp-per-Token Finalize (#1269)
+// Kept strictly in `cuda-kernels.coax` so `metal-kernels.coax` never loads `cu_*`.
+// =========================================================================
+
+DSK_RPP_THREADS      :: 1024;
+DSK_RPP_MAX_SLOTS    :: 4096;
+DSK_RPP_MAX_EXPERTS  :: 510;
+DSK_FIN_MIN_WARPS    :: 2048;
+
+ds_finalize_num_slices :: (num_tokens:int, hidden_dim:int)->int #effects(all) {
+    if num_tokens <= 0 || hidden_dim <= 0 { return 1; }
+    num_vecs := hidden_dim >> 2;
+    num_units := (num_vecs + 31) >> 5;
+    if num_units <= 1 { return 1; }
+    target := (DSK_FIN_MIN_WARPS + num_tokens - 1) / num_tokens;
+    max_slices := ifx num_units < target then num_units else target;
+    if max_slices <= 1 { return 1; }
+    units_per_slice := (num_units + max_slices - 1) / max_slices;
+    return (num_units + units_per_slice - 1) / units_per_slice;
+}
+
+// Single-CTA (1024 threads = 32 warps) MoE route permutation (`items = 1`).
+// Supports both <= 64 local EP experts x 4096 slots and <= 256/384 experts x 2048/4096 slots
+// with <= 14 KiB static shared memory (`scratch_before` is an L2-hot `[]u16` view of length >= chunks * (num_experts + 2)).
+// Bit-identical `offsets[num_experts + 1]`, `src2dst[numel]`, optional `table` gather (negative IDs count from `table_size`),
+// optional `scaled_out = weights_in * scale`, and optional DeepSeek direct-dispatch `disp_tok_out` / `disp_slot_out` / `disp_wt_out`.
+ds_route_permute_prepare :: (
+    item:int, numel:int, num_experts:int, top_k:int,
+    has_table:int, table_size:int, has_weights:int, emit_dispatch:int, scale:f32,
+    ids_in:[]s32, table_in:[]s32, weights_in:[]f32,
+    scratch_before:[]u16, offsets_out:[]s32, src2dst_out:[]s32, scaled_out:[]f32,
+    disp_tok_out:[]s32, disp_slot_out:[]s32
+) #export_c #effects(all) {
+    sh_cnt:[512]u16 = ---;
+    sh_base:[512]u16 = ---;
+    sh_rank:[4096]u8 = ---;
+    sh_bucket:[4096]u16 = ---;
+
+    if item != 0 || numel <= 0 || numel > DSK_RPP_MAX_SLOTS || num_experts <= 0 || num_experts > DSK_RPP_MAX_EXPERTS {
+        return;
+    }
+    buckets := num_experts + 2;
+    chunks := (numel + 31) >> 5;
+    tot_cb := chunks * buckets;
+    cb_passes := (tot_cb + 1023) >> 10;
+
+    // Phase 0: zero L2-hot `scratch_before`, gather optional EP table, classify slot buckets into `sh_bucket`.
+    for thread:0..<DSK_RPP_THREADS {
+        for cp:0..<cb_passes {
+            idx := cp * 1024 + thread;
+            if idx < tot_cb {
+                scratch_before[idx] = 0;
+            }
+        }
+        for p:0..<4 {
+            slot := thread + p * 1024;
+            b:int = buckets;
+            if slot < numel {
+                raw_id := cast(int)ids_in[slot];
+                id := raw_id;
+                if has_table != 0 {
+                    at := ifx raw_id < 0 then raw_id + table_size else raw_id;
+                    id = ifx at >= 0 && at < table_size then cast(int)table_in[at] else -1;
+                }
+                b = ifx id < 0 then 0 else (ifx id < num_experts then id + 1 else num_experts + 1);
+            }
+            sh_bucket[thread + p * 1024] = cast(u16)b;
+        }
+    }
+
+    // Phase 1: 32-lane warp `__match_any_sync` + `__popc` for within-chunk rank and per-chunk expert counts.
+    for thread:0..<DSK_RPP_THREADS {
+        lane := thread & 31;
+        if cu_ballot_sync(true) == 0xffffffff {
+            for p:0..<4 {
+                if p * 32 < chunks {
+                    slot := thread + p * 1024;
+                    chunk := slot >> 5;
+                    live := slot < numel;
+                    b := ifx live then cast(u32)sh_bucket[slot] else cast(u32)buckets;
+                    same := cu_match_any_sync(b);
+                    earlier := same & ((cast(u32)1 << cast(u32)lane) - 1);
+                    if live {
+                        sh_rank[thread + p * 1024] = cast(u8)cu_popc(earlier);
+                        if earlier == 0 {
+                            scratch_before[chunk * buckets + cast(int)b] = cast(u16)cu_popc(same);
+                        }
+                    }
+                }
+            }
+        } else {
+            for p:0..<4 {
+                slot := thread + p * 1024;
+                if slot < numel {
+                    chunk := slot >> 5;
+                    cbase := chunk << 5;
+                    rem := numel - cbase;
+                    clen := ifx rem < 32 then rem else 32;
+                    b := sh_bucket[slot];
+                    rk:u8 = 0;
+                    for j:0..<lane {
+                        if sh_bucket[cbase + j] == b { rk += 1; }
+                    }
+                    sh_rank[thread + p * 1024] = rk;
+                    if rk == 0 {
+                        tot:u16 = 0;
+                        for j:0..<clen {
+                            if sh_bucket[cbase + j] == b { tot += 1; }
+                        }
+                        scratch_before[chunk * buckets + cast(int)b] = tot;
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: one thread per bucket prefix-sums chunk counts in `scratch_before` and writes bucket total to `sh_cnt`.
+    for thread:0..<DSK_RPP_THREADS {
+        if thread < buckets {
+            run:u32 = 0;
+            for c:0..<chunks {
+                off := c * buckets + thread;
+                cnt := cast(u32)scratch_before[off];
+                scratch_before[off] = cast(u16)run;
+                run += cnt;
+            }
+            sh_cnt[thread] = cast(u16)run;
+        }
+    }
+
+    // Phase 3: prefix-sum bucket totals into `sh_base` (broadcast shared reads, zero bank conflicts).
+    for thread:0..<DSK_RPP_THREADS {
+        if thread < buckets {
+            brun:u32 = 0;
+            for j:0..<thread {
+                brun += cast(u32)sh_cnt[j];
+            }
+            sh_base[thread] = cast(u16)brun;
+        }
+    }
+
+    // Phase 4: emit `offsets[0..num_experts]`, `src2dst[0..<numel]`, scaled weights, and optional permuted dispatch arrays.
+    for thread:0..<DSK_RPP_THREADS {
+        inactive := cast(s32)sh_base[1];
+        active_limit := cast(s32)sh_base[num_experts + 1] - inactive;
+        if thread <= num_experts {
+            raw_off := ifx thread < num_experts then cast(s32)sh_base[thread + 1] else cast(s32)numel;
+            offsets_out[thread] = raw_off - inactive;
+        }
+        for p:0..<4 {
+            slot := thread + p * 1024;
+            if slot < numel {
+                b := cast(int)sh_bucket[slot];
+                dst := cast(s32)(cast(int)sh_base[b] + cast(int)scratch_before[(slot >> 5) * buckets + b] + cast(int)sh_rank[slot]) - inactive;
+                src2dst_out[slot] = dst;
+                w_scaled:f32 = 0.0f32;
+                if has_weights != 0 {
+                    w_scaled = weights_in[slot] * scale;
+                    if emit_dispatch == 0 {
+                        scaled_out[slot] = w_scaled;
+                    }
+                }
+                if emit_dispatch != 0 && dst >= 0 && dst < active_limit && top_k > 0 {
+                    di := cast(int)dst;
+                    disp_tok_out[di] = cast(s32)(slot / top_k);
+                    disp_slot_out[di] = cast(s32)(b - 1);
+                    if has_weights != 0 {
+                        scaled_out[di] = w_scaled;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Warp-per-token MoE finalize (`256` threads = 8 warps/CTA, `items = ((num_tokens + 7) >> 3) * num_slices`).
+// Dynamic `num_slices` (`DSK_FIN_MIN_WARPS = 2048`) saturates SMs at small `num_tokens`.
+// Uses `cu_ballot_sync` + `cu_ffs` + `cu_shfl_sync_{s32,f32}` + `4 x 128-bit` `cu_ldg_u32x4` vector loads,
+// skipping inactive (`< 0` or `>= max_permuted_rows`) slots and zeroing rows with no active local expert.
+ds_moe_finalize_warp_per_token :: (
+    item:int, num_tokens:int, hidden_dim:int, hidden_dim_padded:int,
+    top_k:int, num_slices:int, has_weights:int, has_shared:int, max_permuted_rows:int,
+    expanded_to_permuted:[]s32, expert_weights:[]f32,
+    in_u32:[]u32, shared_in:[]f32, out:[]f32
+) #export_c #effects(all) {
+    grid_x := (num_tokens + 7) >> 3;
+    if grid_x <= 0 || num_slices <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32 {
+        return;
+    }
+    bx := item % grid_x;
+    by := item / grid_x;
+    if by >= num_slices { return; }
+
+    num_vecs := hidden_dim >> 2;
+    num_vecs_padded := hidden_dim_padded >> 2;
+    num_units := (num_vecs + 31) >> 5;
+    units_per_slice := (num_units + num_slices - 1) / num_slices;
+    unit_lo := by * units_per_slice;
+    unit_hi_raw := unit_lo + units_per_slice;
+    unit_hi := ifx unit_hi_raw < num_units then unit_hi_raw else num_units;
+    if unit_lo >= unit_hi { return; }
+    vec_begin := unit_lo * 32;
+    vec_end := ifx unit_hi * 32 < num_vecs then unit_hi * 32 else num_vecs;
+    num_steps := (vec_end - vec_begin + 127) >> 7;
+
+    for thread:0..<DSK_T256 {
+        lane := thread & 31;
+        tok := bx * 8 + (thread >> 5);
+        permuted_idx:s32 = -1;
+        scale:f32 = 0.0f32;
+        if tok < num_tokens && lane < top_k {
+            exp_idx := tok * top_k + lane;
+            raw_p := expanded_to_permuted[exp_idx];
+            if raw_p >= 0 && cast(int)raw_p < max_permuted_rows {
+                permuted_idx = raw_p;
+                scale = ifx has_weights != 0 then expert_weights[exp_idx] else 1.0f32;
+            }
+        }
+        if cu_ballot_sync(true) == 0xffffffff {
+            local_mask := cu_ballot_sync(permuted_idx != -1);
+            active_cnt := cast(int)cu_popc(local_mask);
+            if tok < num_tokens {
+                obase := tok * hidden_dim;
+                for st:0..<num_steps {
+                    step_vec := vec_begin + st * 128;
+                    rem_vecs := vec_end - step_vec;
+                    u_cnt := ifx rem_vecs > 96 then 4 else ((rem_vecs + 31) >> 5);
+                    for u:0..<u_cnt {
+                        vi := step_vec + u * 32 + lane;
+                        a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+                        mask := local_mask;
+                        for step_k:0..<active_cnt {
+                            k := cast(int)cu_ffs(mask) - 1;
+                            row := cast(int)cu_shfl_sync_s32(permuted_idx, k);
+                            w := cu_shfl_sync_f32(scale, k);
+                            if vi < vec_end {
+                                qv:[4]u32;
+                                cu_ldg_u32x4(in_u32, row * num_vecs_padded + vi, qv[..]);
+                                a0 += w * f32_from_bits(qv[0]); a1 += w * f32_from_bits(qv[1]);
+                                a2 += w * f32_from_bits(qv[2]); a3 += w * f32_from_bits(qv[3]);
+                            }
+                            mask = mask & sub_wrap(mask, 1);
+                        }
+                        if vi < vec_end {
+                            c0 := obase + vi * 4;
+                            out[c0 + 0] = a0 + (ifx has_shared != 0 then shared_in[c0 + 0] else 0.0f32);
+                            out[c0 + 1] = a1 + (ifx has_shared != 0 then shared_in[c0 + 1] else 0.0f32);
+                            out[c0 + 2] = a2 + (ifx has_shared != 0 then shared_in[c0 + 2] else 0.0f32);
+                            out[c0 + 3] = a3 + (ifx has_shared != 0 then shared_in[c0 + 3] else 0.0f32);
+                        }
+                    }
+                }
+            }
+        } else {
+            if tok < num_tokens {
+                obase := tok * hidden_dim;
+                for st:0..<num_steps {
+                    step_vec := vec_begin + st * 128;
+                    rem_vecs := vec_end - step_vec;
+                    u_lim := ifx rem_vecs > 96 then 4 else ((rem_vecs + 31) >> 5);
+                    for u:0..<u_lim {
+                        vi := step_vec + u * 32 + lane;
+                        if vi < vec_end {
+                            acc0:f32 = 0.0f32; acc1:f32 = 0.0f32; acc2:f32 = 0.0f32; acc3:f32 = 0.0f32;
+                            for k:0..<top_k {
+                                raw_p := expanded_to_permuted[tok * top_k + k];
+                                if raw_p >= 0 && cast(int)raw_p < max_permuted_rows {
+                                    w := ifx has_weights != 0 then expert_weights[tok * top_k + k] else 1.0f32;
+                                    qv:[4]u32;
+                                    cu_ldg_u32x4(in_u32, cast(int)raw_p * num_vecs_padded + vi, qv[..]);
+                                    acc0 += w * f32_from_bits(qv[0]); acc1 += w * f32_from_bits(qv[1]);
+                                    acc2 += w * f32_from_bits(qv[2]); acc3 += w * f32_from_bits(qv[3]);
+                                }
+                            }
+                            co := obase + vi * 4;
+                            out[co + 0] = acc0 + (ifx has_shared != 0 then shared_in[co + 0] else 0.0f32);
+                            out[co + 1] = acc1 + (ifx has_shared != 0 then shared_in[co + 1] else 0.0f32);
+                            out[co + 2] = acc2 + (ifx has_shared != 0 then shared_in[co + 2] else 0.0f32);
+                            out[co + 3] = acc3 + (ifx has_shared != 0 then shared_in[co + 3] else 0.0f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+ds_test_check_route_and_finalize :: (num_tokens:int, top_k:int, num_experts:int, use_table:int, hidden_dim:int) #effects(all) {
+    numel := num_tokens * top_k;
+    ids:[4096]s32;
+    table:[385]s32;
+    wts:[4096]f32;
+    scaled:[4096]f32;
+    ref_offsets:[385]s32;
+    got_offsets:[385]s32;
+    ref_src2dst:[4096]s32;
+    got_src2dst:[4096]s32;
+    disp_tok:[4096]s32;
+    disp_slot:[4096]s32;
+    scratch:[65536]u16;
+
+    // Global-to-local EP table: even global experts -> local 0..<num_experts, odd -> -1, plus trailing -1 sentinel.
+    table_sz := 385;
+    for g:0..<384 {
+        table[g] = ifx (g % 6) < num_experts && (g % 2) == 0 then cast(s32)(g % num_experts) else -1;
+    }
+    table[384] = -1;
+
+    for s:0..<numel {
+        tok := s / top_k;
+        k := s % top_k;
+        // Token 2 (when num_tokens >= 4) has ALL slots inactive (-1) to verify zero-row output!
+        if num_tokens >= 4 && tok == 2 {
+            ids[s] = -1;
+        } else if (s % 7) == 5 {
+            ids[s] = -1;
+        } else if use_table != 0 {
+            ids[s] = cast(s32)((tok * 13 + k * 29) % 384);
+        } else {
+            ids[s] = cast(s32)((tok * 11 + k * 17) % num_experts);
+        }
+        wts[s] = f32(((s * 7 + 3) % 19) + 1) * 0.0625f32;
+    }
+
+    scale := 1.5f32;
+    ds_route_permute_prepare(
+        0, numel, num_experts, top_k, use_table, table_sz, 1, 0, scale,
+        ids[0..<numel], table[0..<table_sz], wts[0..<numel],
+        scratch[..], got_offsets[0..<num_experts + 1], got_src2dst[0..<numel],
+        scaled[0..<numel], disp_tok[0..<numel], disp_slot[0..<numel]
+    );
+
+    // Reference exact stable-sort order: #{j : id_j < id_i} + #{j < i : id_j == id_i} - #{j : id_j < 0}.
+    eff_ids:[4096]int;
+    neg_cnt := 0;
+    for e:0..<num_experts + 1 { ref_offsets[e] = 0; }
+    for s:0..<numel {
+        raw := cast(int)ids[s];
+        lid := raw;
+        if use_table != 0 {
+            at := ifx raw < 0 then raw + table_sz else raw;
+            lid = ifx at >= 0 && at < table_sz then cast(int)table[at] else -1;
+        }
+        eff_ids[s] = lid;
+        if lid < 0 {
+            neg_cnt += 1;
+        } else if lid < num_experts {
+            ref_offsets[lid + 1] += 1;
+        }
+    }
+    for e:1..<num_experts {
+        ref_offsets[e] += ref_offsets[e - 1];
+    }
+    ref_offsets[num_experts] = cast(s32)(numel - neg_cnt);
+    for e:0..<num_experts + 1 {
+        #assert got_offsets[e] == ref_offsets[e];
+    }
+    for i:0..<numel {
+        ei := eff_ids[i];
+        bi := ifx ei < 0 then -1 else (ifx ei < num_experts then ei else num_experts);
+        less := 0;
+        eq_before := 0;
+        for j:0..<numel {
+            ej := eff_ids[j];
+            bj := ifx ej < 0 then -1 else (ifx ej < num_experts then ej else num_experts);
+            if bj < bi { less += 1; }
+            else if bj == bi && j < i { eq_before += 1; }
+        }
+        ref_src2dst[i] = cast(s32)(less + eq_before - neg_cnt);
+        #assert got_src2dst[i] == ref_src2dst[i];
+        #assert f32_bits(scaled[i]) == f32_bits(wts[i] * scale);
+    }
+
+    // Verify `ds_moe_finalize_warp_per_token` bit-exactness on small `hidden_dim` across `num_slices`.
+    active_rows := numel - neg_cnt;
+    in_u32:[32768]u32;
+    sh_in:[16384]f32;
+    got_out:[16384]f32;
+    for r:0..<active_rows {
+        for d:0..<hidden_dim {
+            fv := f32(((r * 13 + d * 5) % 23) - 11) * 0.125f32;
+            in_u32[r * hidden_dim + d] = f32_bits(fv);
+        }
+    }
+    for i:0..<num_tokens * hidden_dim {
+        sh_in[i] = f32((i % 17) - 8) * 0.25f32;
+        got_out[i] = -999.0f32;
+    }
+    nslices := ds_finalize_num_slices(num_tokens, hidden_dim);
+    items := ((num_tokens + 7) >> 3) * nslices;
+    for itm:0..<items {
+        ds_moe_finalize_warp_per_token(
+            itm, num_tokens, hidden_dim, hidden_dim, top_k, nslices, 1, 0, active_rows,
+            got_src2dst[0..<numel], scaled[0..<numel],
+            in_u32[0..<(ifx active_rows > 0 then active_rows * hidden_dim else 4)],
+            sh_in[0..<num_tokens * hidden_dim], got_out[0..<num_tokens * hidden_dim]
+        );
+    }
+    for tok:0..<num_tokens {
+        for d:0..<hidden_dim {
+            want:f32 = 0.0f32;
+            for k:0..<top_k {
+                p := cast(int)ref_src2dst[tok * top_k + k];
+                if p >= 0 && p < active_rows {
+                    want += scaled[tok * top_k + k] * f32_from_bits(in_u32[p * hidden_dim + d]);
+                }
+            }
+            #assert f32_bits(got_out[tok * hidden_dim + d]) == f32_bits(want);
+        }
+        if num_tokens >= 4 && tok == 2 {
+            for d:0..<hidden_dim {
+                #assert f32_bits(got_out[tok * hidden_dim + d]) == 0;
+            }
+        }
+    }
+}
+
+#test "ds_route_permute_prepare and ds_moe_finalize_warp_per_token match reference across T=1,4,8,32,64" #steps 100000000 {
+    ds_test_check_route_and_finalize(1, 6, 64, 0, 512);
+    ds_test_check_route_and_finalize(4, 6, 64, 1, 512);
+    ds_test_check_route_and_finalize(8, 8, 256, 0, 256);
+    ds_test_check_route_and_finalize(32, 6, 384, 1, 64);
+    ds_test_check_route_and_finalize(64, 6, 64, 1, 64);
+}
+
+#test "ds_route_permute_prepare and ds_moe_finalize_warp_per_token match reference at T=256 and 4096 EP slots" #steps 250000000 {
+    ds_test_check_route_and_finalize(256, 8, 256, 0, 16);
+    // Also verify 4096-slot capacity on <= 64 local EP experts (512 tokens * top-8 = 4096 slots).
+    ids4k:[4096]s32;
+    tab1:[1]s32;
+    wts4k:[4096]f32;
+    sc4k:[4096]f32;
+    off64:[65]s32;
+    s2d4k:[4096]s32;
+    dt4k:[4096]s32;
+    ds4k:[4096]s32;
+    scr4k:[16384]u16;
+    tab1[0] = -1;
+    neg4k := 0;
+    for i:0..<4096 {
+        ids4k[i] = ifx (i % 13) == 0 then -1 else cast(s32)((i * 37 + 5) % 64);
+        if ids4k[i] < 0 { neg4k += 1; }
+        wts4k[i] = 0.5f32;
+    }
+    ds_route_permute_prepare(
+        0, 4096, 64, 8, 0, 0, 1, 1, 2.0f32,
+        ids4k[..], tab1[..], wts4k[..], scr4k[..],
+        off64[..], s2d4k[..], sc4k[..], dt4k[..], ds4k[..]
+    );
+    #assert off64[0] == 0 && off64[64] == cast(s32)(4096 - neg4k);
+    for i:0..<4096 {
+        if ids4k[i] < 0 {
+            #assert s2d4k[i] < 0;
+        } else {
+            p := cast(int)s2d4k[i];
+            e := cast(int)ids4k[i];
+            #assert p >= cast(int)off64[e] && p < cast(int)off64[e + 1];
+            #assert dt4k[p] == cast(s32)(i / 8) && ds4k[p] == ids4k[i] && sc4k[p] == 1.0f32;
+        }
+    }
+}
