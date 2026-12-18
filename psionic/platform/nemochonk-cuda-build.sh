@@ -91,11 +91,12 @@ cxxflags=(-x c++ -std=c++17 -O3 -Wall -Wextra -Werror -DNC_METAL_SERVE_ONLY -I"$
 pids=()
 "$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/nemochonk-config-gen.c" -o "$out/obj/nemochonk-config.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o" & pids+=($!)
+"$cc" "${cflags[@]}" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-cuda.o" & pids+=($!)
 "$cxx" "${cxxflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
-"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/cuda-host.o" \
+"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
   -ldl -lpthread -lm -o "$out/psionic-nemochonk-serve"
 
 ptx_bundle="${PTX_BUNDLE:-auto}"
@@ -126,10 +127,10 @@ if [[ "$ptx_bundle" != "0" ]]; then
   if [[ -n "$nvrtc_so" && -n "$ptxas_bin" ]]; then
     nvrtc_dir="$(dirname "$nvrtc_so")"
     LD_LIBRARY_PATH="${nvrtc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    python3 - "$out/nemochonk-kernels-cuda.cu" "$out/nemochonk-kernels-cuda.ptxb" "$nvrtc_so" "$ptxas_bin" "${SM_ARCHS:-89}" << 'PY'
+    python3 - "$out/nemochonk-kernels-cuda.cu" "$out/nemochonk-kernels-cuda.ptxb" "$nvrtc_so" "$ptxas_bin" "${SM_ARCHS:-89,90,100,103,120}" "${SM_ARCHS:+1}" << 'PY'
 import ctypes, hashlib, os, struct, subprocess, sys, tempfile
 
-cu_path, out_path, nvrtc_so, ptxas_bin, sm_csv = sys.argv[1:6]
+cu_path, out_path, nvrtc_so, ptxas_bin, sm_csv, explicit_sms = sys.argv[1:7]
 sms = [int(x.strip()) for x in sm_csv.split(",") if x.strip()]
 nvrtc = ctypes.CDLL(nvrtc_so)
 src = open(cu_path, "rb").read()
@@ -145,12 +146,18 @@ with tempfile.TemporaryDirectory() as td:
         rc = nvrtc.nvrtcCompileProgram(prog, 2, opts)
         log_sz = ctypes.c_size_t()
         nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
-        if log_sz.value > 1 and rc != 0:
-            log = ctypes.create_string_buffer(log_sz.value)
-            nvrtc.nvrtcGetProgramLog(prog, log)
-            sys.stderr.write(log.value.decode("utf-8", "replace"))
         if rc != 0:
-            raise SystemExit(f"nvrtcCompileProgram failed for sm_{sm} (rc={rc})")
+            if not explicit_sms and items:
+                nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+                continue
+            if log_sz.value > 1:
+                log = ctypes.create_string_buffer(log_sz.value)
+                nvrtc.nvrtcGetProgramLog(prog, log)
+                sys.stderr.write(log.value.decode("utf-8", "replace"))
+            nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+            if explicit_sms:
+                raise SystemExit(f"nvrtcCompileProgram failed for sm_{sm} (rc={rc})")
+            continue
         ptx_sz = ctypes.c_size_t()
         nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
         ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
@@ -160,10 +167,17 @@ with tempfile.TemporaryDirectory() as td:
         ptx_file = os.path.join(td, f"sm_{sm}.ptx")
         cubin_file = os.path.join(td, f"sm_{sm}.cubin")
         open(ptx_file, "wb").write(ptx_bytes)
-        subprocess.run([ptxas_bin, f"-arch=sm_{sm}", ptx_file, "-o", cubin_file], check=True)
+        pr = subprocess.run([ptxas_bin, f"-arch=sm_{sm}", ptx_file, "-o", cubin_file], capture_output=True)
+        if pr.returncode != 0:
+            if explicit_sms:
+                sys.stderr.write(pr.stderr.decode("utf-8", "replace"))
+                raise SystemExit(f"ptxas failed for sm_{sm} (rc={pr.returncode})")
+            continue
         cubin_bytes = open(cubin_file, "rb").read()
         items.append((1, sm, cubin_bytes, hashlib.sha256(cubin_bytes).digest()))
         items.append((0, sm, ptx_bytes, hashlib.sha256(ptx_bytes).digest()))
+    if not items:
+        raise SystemExit(f"nemochonk-cuda-build.sh: NVRTC/ptxas supported none of requested arches ({sm_csv})")
 
 items.sort(key=lambda x: (x[1], -x[0]))
 header_size, entry_size = 16, 56

@@ -3,8 +3,10 @@
 #define _DEFAULT_SOURCE
 
 #include "cuda-host.h"
+#include "cuda-cc-worker.h"
 #include "deepseek-engine.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +19,77 @@ typedef PcArg    DsGpuArg;
 typedef PcGraph  DsGpuGraph;
 
 static void ds_set_err(const char *fmt, ...);
+
+typedef struct {
+    DsGpuStream st;
+    PcCopyDone *done;
+} DsCcPendingCopy;
+
+static pthread_mutex_t  g_ds_cc_mu = PTHREAD_MUTEX_INITIALIZER;
+static PcAsyncD2HWorker *g_ds_cc_worker = NULL;
+static int              g_ds_active_streams = 0;
+static DsCcPendingCopy  g_ds_pend[128];
+static int              g_ds_n_pend = 0;
+static PcBuffer         g_ds_gt_dev = 0;
+static uint64_t         g_ds_gt_host[4];
+static DsGpuStream      g_ds_gt_stream = NULL;
+static int              g_ds_gt_armed = 0;
+static double           g_ds_last_step_gpu_ms = 0.0;
+
+static PcStatus ds_cc_drain_stream_locked(DsGpuStream match_st, int match_all) {
+    PcCopyDone *batch[128];
+    int nb = 0;
+    int keep = 0;
+    for (int i = 0; i < g_ds_n_pend; i++) {
+        if (match_all || g_ds_pend[i].st == match_st) {
+            batch[nb++] = g_ds_pend[i].done;
+        } else {
+            g_ds_pend[keep++] = g_ds_pend[i];
+        }
+    }
+    g_ds_n_pend = keep;
+    pthread_mutex_unlock(&g_ds_cc_mu);
+    PcStatus first_err = PC_OK;
+    for (int i = 0; i < nb; i++) {
+        PcStatus ws = pc_cc_done_wait_and_release(batch[i]);
+        if (ws != PC_OK && first_err == PC_OK) first_err = ws;
+    }
+    pthread_mutex_lock(&g_ds_cc_mu);
+    return first_err;
+}
+
+static void ds_cc_teardown_locked(void) {
+    (void)ds_cc_drain_stream_locked(NULL, 1);
+    PcAsyncD2HWorker *w = g_ds_cc_worker;
+    g_ds_cc_worker = NULL;
+    PcBuffer gt = g_ds_gt_dev;
+    g_ds_gt_dev = 0;
+    g_ds_gt_armed = 0;
+    g_ds_gt_stream = NULL;
+    pthread_mutex_unlock(&g_ds_cc_mu);
+    if (w) pc_cc_worker_destroy(w);
+    if (gt) (void)pc_free(gt);
+    pthread_mutex_lock(&g_ds_cc_mu);
+}
+
+static void ds_cc_note_gpu_work(DsGpuStream st) {
+    if (!st || !pc_is_confidential_compute() || pc_in_capture()) return;
+    pthread_mutex_lock(&g_ds_cc_mu);
+    if (g_ds_gt_dev && !g_ds_gt_armed) {
+        if (pc_record_globaltimer(g_ds_gt_dev, 0, st) == PC_OK) {
+            g_ds_gt_armed  = 1;
+            g_ds_gt_stream = st;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_cc_mu);
+}
+
+double ds_cuda_last_step_gpu_ms(void) {
+    pthread_mutex_lock(&g_ds_cc_mu);
+    double v = g_ds_last_step_gpu_ms;
+    pthread_mutex_unlock(&g_ds_cc_mu);
+    return v;
+}
 
 const char *ds_backend_name(void) {
     return "cuda-ptxb";
@@ -31,6 +104,10 @@ DsStatus ds_gpu_prewarm(void) {
 }
 
 DsStatus ds_gpu_reset_context(void) {
+    pthread_mutex_lock(&g_ds_cc_mu);
+    g_ds_active_streams = 0;
+    ds_cc_teardown_locked();
+    pthread_mutex_unlock(&g_ds_cc_mu);
     return pc_reset_context() == PC_OK ? DS_OK : DS_ERR_DEVICE;
 }
 
@@ -63,6 +140,7 @@ static DsStatus dsg_capture_end(DsGpuStream st, DsGpuGraph *g_out) {
 }
 
 static DsStatus dsg_graph_replay(DsGpuGraph g_exec, DsGpuStream st) {
+    ds_cc_note_gpu_work(st);
     if (pc_replay(g_exec, st) != PC_OK) {
         ds_set_err("pc_replay failed: %s", pc_log());
         return DS_ERR_DEVICE;
@@ -97,22 +175,81 @@ static DsStatus dsg_stream_create(DsGpuStream *st_out) {
         ds_set_err("pc_stream failed: %s", pc_log());
         return DS_ERR_DEVICE;
     }
+    pthread_mutex_lock(&g_ds_cc_mu);
+    g_ds_active_streams++;
+    if (pc_is_confidential_compute()) {
+        if (!g_ds_cc_worker) {
+            pthread_mutex_unlock(&g_ds_cc_mu);
+            PcAsyncD2HWorker *nw = NULL;
+            PcStatus ws = pc_cc_worker_create(0, &nw);
+            pthread_mutex_lock(&g_ds_cc_mu);
+            if (ws != PC_OK) {
+                g_ds_active_streams--;
+                pthread_mutex_unlock(&g_ds_cc_mu);
+                (void)pc_destroy_stream(*st_out);
+                *st_out = NULL;
+                ds_set_err("pc_cc_worker_create failed: %s", pc_log());
+                return DS_ERR_DEVICE;
+            }
+            if (!g_ds_cc_worker) g_ds_cc_worker = nw;
+            else { pthread_mutex_unlock(&g_ds_cc_mu); pc_cc_worker_destroy(nw); pthread_mutex_lock(&g_ds_cc_mu); }
+        }
+        if (!g_ds_gt_dev) {
+            (void)pc_alloc(4u * sizeof(uint64_t), &g_ds_gt_dev);
+        }
+    }
+    pthread_mutex_unlock(&g_ds_cc_mu);
     return DS_OK;
 }
 
 static DsStatus dsg_sync(DsGpuStream st) {
     PcStatus ps;
     if (!st) return DS_OK;
+    int need_gt = 0;
+    PcAsyncD2HWorker *gt_w = NULL;
+    PcBuffer gt_buf = 0;
+    pthread_mutex_lock(&g_ds_cc_mu);
+    if (g_ds_gt_armed && g_ds_gt_stream == st && g_ds_gt_dev && !pc_in_capture()) {
+        if (pc_record_globaltimer(g_ds_gt_dev, 1, st) == PC_OK) {
+            need_gt = 1;
+            gt_w    = g_ds_cc_worker;
+            gt_buf  = g_ds_gt_dev;
+        }
+        g_ds_gt_armed  = 0;
+        g_ds_gt_stream = NULL;
+    }
+    PcStatus d2h_st = ds_cc_drain_stream_locked(st, 0);
+    pthread_mutex_unlock(&g_ds_cc_mu);
+
     ps = pc_sync_stream(st);
-    if (ps != PC_OK) {
-        ds_set_err("pc_sync_stream failed: %s", pc_log());
+    if (ps != PC_OK || d2h_st != PC_OK) {
+        ds_set_err("dsg_sync failed: %s", pc_log());
         return DS_ERR_DEVICE;
+    }
+    if (need_gt && gt_buf) {
+        uint64_t gt_pair[2] = {0, 0};
+        PcStatus gs = gt_w ? pc_cc_worker_d2h_sync(gt_w, st, gt_pair, gt_buf, sizeof(gt_pair))
+                           : pc_download(gt_pair, gt_buf, sizeof(gt_pair), st);
+        if (gs == PC_OK && (!gt_w ? pc_sync_stream(st) == PC_OK : 1)) {
+            pthread_mutex_lock(&g_ds_cc_mu);
+            g_ds_gt_host[0] = gt_pair[0];
+            g_ds_gt_host[1] = gt_pair[1];
+            g_ds_last_step_gpu_ms = (gt_pair[1] > gt_pair[0]) ? ((double)(gt_pair[1] - gt_pair[0]) * 1e-6) : 0.0;
+            pthread_mutex_unlock(&g_ds_cc_mu);
+        }
     }
     return DS_OK;
 }
 
 static void dsg_stream_destroy(DsGpuStream st) {
-    if (st) (void)pc_destroy_stream(st);
+    if (!st) return;
+    pthread_mutex_lock(&g_ds_cc_mu);
+    (void)ds_cc_drain_stream_locked(st, 0);
+    if (g_ds_active_streams > 0 && --g_ds_active_streams == 0) {
+        ds_cc_teardown_locked();
+    }
+    pthread_mutex_unlock(&g_ds_cc_mu);
+    (void)pc_destroy_stream(st);
 }
 
 static DsStatus dsg_event_create(DsGpuEvent *ev_out) {
@@ -160,6 +297,13 @@ static DsStatus dsg_zero_buf(DsGpuBuf dst, size_t bytes, DsGpuStream st) {
 static void *dsg_host_alloc(size_t bytes, int *pinned_out) {
     void *p = NULL;
     size_t sz = bytes > 0 ? bytes : 16u;
+    if (pc_is_confidential_compute()) {
+        size_t asz = (sz + 63u) & ~(size_t)63u;
+        if (posix_memalign(&p, 64u, asz) != 0) p = NULL;
+        if (p) memset(p, 0, asz);
+        if (pinned_out) *pinned_out = 0;
+        return p;
+    }
     if (pc_host_alloc(sz, &p) == PC_OK && p) {
         memset(p, 0, sz);
         if (pinned_out) *pinned_out = 1;
@@ -171,6 +315,7 @@ static void *dsg_host_alloc(size_t bytes, int *pinned_out) {
 
 static inline void *dsg_host_alloc_pinned_only(size_t bytes) {
     void *p = NULL;
+    if (pc_is_confidential_compute()) return NULL;
     if (bytes > 0 && pc_host_alloc(bytes, &p) == PC_OK) return p;
     return NULL;
 }
@@ -192,6 +337,35 @@ static DsStatus dsg_upload(DsGpuBuf dst, size_t dst_off, const void *src, size_t
 
 static DsStatus dsg_download(void *dst, DsGpuBuf src, size_t src_off, size_t bytes, DsGpuStream st) {
     if (bytes == 0) return DS_OK;
+    if (pc_is_confidential_compute() && !pc_in_capture()) {
+        pthread_mutex_lock(&g_ds_cc_mu);
+        PcAsyncD2HWorker *w = g_ds_cc_worker;
+        pthread_mutex_unlock(&g_ds_cc_mu);
+        if (w) {
+            PcCopyDone *done = NULL;
+            if (pc_cc_worker_submit_d2h(w, st, dst, src + (PcBuffer)src_off, bytes, &done) != PC_OK) {
+                ds_set_err("pc_cc_worker_submit_d2h(%zu) failed: %s", bytes, pc_log());
+                return DS_ERR_DEVICE;
+            }
+            pthread_mutex_lock(&g_ds_cc_mu);
+            if (g_ds_n_pend >= (int)(sizeof(g_ds_pend) / sizeof(g_ds_pend[0]))) {
+                (void)ds_cc_drain_stream_locked(st, 0);
+            }
+            if (g_ds_n_pend < (int)(sizeof(g_ds_pend) / sizeof(g_ds_pend[0]))) {
+                g_ds_pend[g_ds_n_pend].st   = st;
+                g_ds_pend[g_ds_n_pend].done = done;
+                g_ds_n_pend++;
+                pthread_mutex_unlock(&g_ds_cc_mu);
+                return DS_OK;
+            }
+            pthread_mutex_unlock(&g_ds_cc_mu);
+            if (pc_cc_done_wait_and_release(done) != PC_OK) {
+                ds_set_err("pc_cc_done_wait(%zu) failed", bytes);
+                return DS_ERR_DEVICE;
+            }
+            return DS_OK;
+        }
+    }
     if (pc_download(dst, src + (PcBuffer)src_off, bytes, st) != PC_OK) {
         ds_set_err("pc_download(%zu) failed: %s", bytes, pc_log());
         return DS_ERR_DEVICE;
@@ -236,6 +410,7 @@ static DsGpuArg dsg_arg_view(DsGpuBuf buf, size_t byte_off, int64_t elem_count) 
 static DsStatus dsg_launch(DsGpuStream st, DsGpuKernel k, int64_t items, int threads, const DsGpuArg *args, int nargs) {
     PcStatus ps;
     if (items <= 0) return DS_OK;
+    ds_cc_note_gpu_work(st);
     ps = pc_launch_groups(k, items, threads, args, nargs, st);
     if (ps != PC_OK) {
         ds_set_err("pc_launch_groups failed: %s", pc_log());
@@ -250,6 +425,12 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
     PcStatus ps = pc_compile_bytes(img, len, "deepseek-kernels.ptxb", mod_out, &sec);
     if (ps != PC_OK) {
         ds_set_err("pc_compile_bytes failed (%d): %s", (int)ps, pc_log());
+        return DS_ERR_COMPILE;
+    }
+    if (pc_verify_no_ptx_jit() != PC_OK) {
+        ds_set_err("CUDA PTX JIT guard failed: %s", pc_log());
+        (void)pc_unload(*mod_out);
+        *mod_out = NULL;
         return DS_ERR_COMPILE;
     }
     for (i = 0; i < count; i++) {
@@ -302,4 +483,73 @@ size_t ds_gpu_vram_free_bytes(void) {
     if (pc_open(&info) != PC_OK) return 0u;
     if (pc_memory(&free_b, &total_b) != PC_OK) return 0u;
     return free_b;
+}
+
+/* Online DSpark speculative cost calibration using device %globaltimer under CC
+   (avoiding unreliable cuEventElapsedTime timestamps and host bounce-buffer jitter). */
+DsStatus ds_cuda_calibrate_spec_cost(DsEngine *eng, int32_t seed_tok, float conf_threshold,
+                                     double *out_draft_ms, double *out_verify_ms) {
+    if (!eng || !out_draft_ms || !out_verify_ms) return DS_ERR_ARG;
+    *out_draft_ms  = 0.0;
+    *out_verify_ms = 0.0;
+    if (!eng->dspark.active) return DS_OK;
+
+    int32_t draft_ids[5] = {0};
+    float   draft_conf[5] = {0};
+    int     draft_k = 0;
+    int32_t emitted[8] = {0};
+    int     n_emitted = 0;
+
+    if (pc_is_confidential_compute()) {
+        PcBuffer gt_buf = 0;
+        if (pc_alloc(4u * sizeof(uint64_t), &gt_buf) != PC_OK) return DS_ERR_MEMORY;
+        uint64_t stamps[4] = {0, 0, 0, 0};
+        DsStatus st = DS_OK;
+        if (pc_record_globaltimer(gt_buf, 0, eng->stream) != PC_OK) st = DS_ERR_DEVICE;
+        if (st == DS_OK) st = ds_engine_dspark_draft(eng, seed_tok, conf_threshold, draft_ids, draft_conf, &draft_k);
+        if (st == DS_OK && pc_record_globaltimer(gt_buf, 1, eng->stream) != PC_OK) st = DS_ERR_DEVICE;
+        if (st == DS_OK && pc_record_globaltimer(gt_buf, 2, eng->stream) != PC_OK) st = DS_ERR_DEVICE;
+        if (st == DS_OK) st = ds_engine_speculative_step(eng, seed_tok, draft_ids, draft_k > 0 ? draft_k : 1, emitted, &n_emitted, NULL);
+        if (st == DS_OK && pc_record_globaltimer(gt_buf, 3, eng->stream) != PC_OK) st = DS_ERR_DEVICE;
+        if (st == DS_OK) {
+            pthread_mutex_lock(&g_ds_cc_mu);
+            PcAsyncD2HWorker *w = g_ds_cc_worker;
+            pthread_mutex_unlock(&g_ds_cc_mu);
+            PcStatus rs = w ? pc_cc_worker_d2h_sync(w, eng->stream, stamps, gt_buf, sizeof(stamps))
+                            : pc_download(stamps, gt_buf, sizeof(stamps), eng->stream);
+            if (rs != PC_OK || (!w && pc_sync_stream(eng->stream) != PC_OK)) st = DS_ERR_DEVICE;
+        }
+        (void)pc_free(gt_buf);
+        if (st != DS_OK) return st;
+        *out_draft_ms  = (stamps[1] > stamps[0]) ? ((double)(stamps[1] - stamps[0]) * 1e-6) : 0.0;
+        *out_verify_ms = (stamps[3] > stamps[2]) ? ((double)(stamps[3] - stamps[2]) * 1e-6) : 0.0;
+        return DS_OK;
+    }
+
+    PcEvent ev0 = NULL, ev1 = NULL, ev2 = NULL, ev3 = NULL;
+    if (pc_event(&ev0) != PC_OK || pc_event(&ev1) != PC_OK ||
+        pc_event(&ev2) != PC_OK || pc_event(&ev3) != PC_OK) {
+        if (ev0) pc_destroy_event(ev0);
+        if (ev1) pc_destroy_event(ev1);
+        if (ev2) pc_destroy_event(ev2);
+        if (ev3) pc_destroy_event(ev3);
+        return DS_ERR_DEVICE;
+    }
+    DsStatus st = DS_OK;
+    (void)pc_record(ev0, eng->stream);
+    st = ds_engine_dspark_draft(eng, seed_tok, conf_threshold, draft_ids, draft_conf, &draft_k);
+    if (st == DS_OK) (void)pc_record(ev1, eng->stream);
+    if (st == DS_OK) (void)pc_record(ev2, eng->stream);
+    if (st == DS_OK) st = ds_engine_speculative_step(eng, seed_tok, draft_ids, draft_k > 0 ? draft_k : 1, emitted, &n_emitted, NULL);
+    if (st == DS_OK) (void)pc_record(ev3, eng->stream);
+    if (st == DS_OK && pc_sync_stream(eng->stream) == PC_OK) {
+        double s_d = 0.0, s_v = 0.0;
+        if (pc_event_seconds(ev0, ev1, &s_d) == PC_OK) *out_draft_ms = s_d * 1e3;
+        if (pc_event_seconds(ev2, ev3, &s_v) == PC_OK) *out_verify_ms = s_v * 1e3;
+    }
+    pc_destroy_event(ev0);
+    pc_destroy_event(ev1);
+    pc_destroy_event(ev2);
+    pc_destroy_event(ev3);
+    return st;
 }

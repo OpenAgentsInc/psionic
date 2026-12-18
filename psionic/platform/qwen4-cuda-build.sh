@@ -132,13 +132,147 @@ find_nvcc_bin() {
   return 1
 }
 
+find_nvrtc_so() {
+  local cand="${NVRTC_SO:-${PSIONIC_NVRTC:-}}"
+  if [ -z "$cand" ]; then
+    for p in \
+      /usr/local/cuda/lib64/libnvrtc.so \
+      /opt/cuda/lib64/libnvrtc.so \
+      /usr/lib/x86_64-linux-gnu/libnvrtc.so \
+      "$HOME/cuda-13.2/lib64/libnvrtc.so" \
+      "$HOME/.openagents/cuda/nvidia/cuda_nvrtc/lib/libnvrtc.so.12"; do
+      if [ -f "$p" ]; then cand="$p"; break; fi
+    done
+  fi
+  if [ -n "$cand" ] && [ -f "$cand" ]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+find_ptxas_bin() {
+  local cand="${PTXAS:-}"
+  if [ -z "$cand" ]; then
+    if command -v ptxas >/dev/null 2>&1; then
+      cand="$(command -v ptxas)"
+    elif [ -x /usr/local/cuda/bin/ptxas ]; then
+      cand="/usr/local/cuda/bin/ptxas"
+    elif [ -x /opt/cuda/bin/ptxas ]; then
+      cand="/opt/cuda/bin/ptxas"
+    elif [ -x "$HOME/.openagents/cuda/nvidia/cuda_nvcc/bin/ptxas" ]; then
+      cand="$HOME/.openagents/cuda/nvidia/cuda_nvcc/bin/ptxas"
+    fi
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+build_ptx_bundle_nvrtc() {
+  local cu_in="$1"
+  local bundle_out="$2"
+  local nvrtc_so="$3"
+  local ptxas_bin="$4"
+  local nvrtc_dir
+  nvrtc_dir="$(dirname "$nvrtc_so")"
+  LD_LIBRARY_PATH="${nvrtc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  python3 - "$cu_in" "$bundle_out" "$nvrtc_so" "$ptxas_bin" "${CUBIN_ARCHES:-75 80 86 89 90 100 103 120}" "${PTX_ARCHES-75}" << 'PY'
+import concurrent.futures, ctypes, hashlib, os, struct, subprocess, sys, tempfile
+
+cu_path, out_path, nvrtc_so, ptxas_bin, cubin_req, ptx_req = sys.argv[1:7]
+cubin_sms = [int(x) for x in cubin_req.replace(",", " ").split() if x.strip()]
+ptx_sms = [] if ptx_req == "none" else [int(x) for x in ptx_req.replace(",", " ").split() if x.strip()]
+all_sms = sorted(set(cubin_sms) | set(ptx_sms))
+nvrtc = ctypes.CDLL(nvrtc_so)
+src = open(cu_path, "rb").read()
+
+def build_one_sm(args):
+    sm, need_cubin, need_ptx, td = args
+    prog = ctypes.c_void_p()
+    if nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src, b"qwen4-kernels-cuda.cu", 0, None, None) != 0:
+        return []
+    opts = (ctypes.c_char_p * 6)(
+        f"--gpu-architecture=compute_{sm}".encode(),
+        b"--fmad=false", b"--prec-div=true", b"--prec-sqrt=true", b"--ftz=false", b"--std=c++17",
+    )
+    rc = nvrtc.nvrtcCompileProgram(prog, 6, opts)
+    if rc != 0:
+        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        return []
+    ptx_sz = ctypes.c_size_t()
+    nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
+    ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
+    nvrtc.nvrtcGetPTX(prog, ptx_buf)
+    nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+    ptx_bytes = ptx_buf.raw[:ptx_sz.value].rstrip(b"\x00")
+    out = []
+    if need_cubin:
+        pf = os.path.join(td, f"sm_{sm}.ptx")
+        cf = os.path.join(td, f"sm_{sm}.cubin")
+        open(pf, "wb").write(ptx_bytes)
+        r = subprocess.run([ptxas_bin, f"-arch=sm_{sm}", pf, "-o", cf], capture_output=True)
+        if r.returncode == 0:
+            cb = open(cf, "rb").read()
+            out.append((1, sm, cb, hashlib.sha256(cb).digest()))
+    if need_ptx:
+        out.append((0, sm, ptx_bytes, hashlib.sha256(ptx_bytes).digest()))
+    return out
+
+items = []
+with tempfile.TemporaryDirectory() as td:
+    jobs = [(sm, sm in cubin_sms, sm in ptx_sms, td) for sm in all_sms]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), 4)) as ex:
+        for res in ex.map(build_one_sm, jobs):
+            items.extend(res)
+    if not items:
+        raise SystemExit("qwen4-cuda-build.sh: NVRTC/ptxas supported none of requested arches")
+
+items.sort(key=lambda x: (x[1], -x[0]))
+offset = ((16 + len(items) * 56) + 7) & ~7
+table, payloads, cur = bytearray(), bytearray(), offset
+for flags, sm, data, digest in items:
+    pad = ((cur + 7) & ~7) - cur
+    if pad:
+        payloads.extend(b"\x00" * pad)
+        cur += pad
+    table.extend(struct.pack("<IIQQ32s", sm, flags, cur, len(data), digest))
+    payloads.extend(data)
+    if flags == 0:
+        payloads.append(0)
+        cur += len(data) + 1
+    else:
+        cur += len(data)
+head_pad = offset - (16 + len(table))
+tmp = out_path + f".tmp.{os.getpid()}"
+with open(tmp, "wb") as f:
+    f.write(struct.pack("<6sHII", b"PSPTX1", 1, len(items), 0))
+    f.write(table)
+    if head_pad:
+        f.write(b"\x00" * head_pad)
+    f.write(payloads)
+os.replace(tmp, out_path)
+summary = ", ".join(f"{'cubin' if fl == 1 else 'ptx'}:sm_{sm}({len(d)//1024}KB)" for fl, sm, d, _ in items)
+print(f"packed {out_path} ({os.path.getsize(out_path)} bytes, {len(items)} slices: {summary})")
+PY
+}
+
 build_ptx_bundle() {
   local cu_in="$1"
   local bundle_out="$2"
   local nvcc_bin=""
   nvcc_bin="$(find_nvcc_bin || true)"
   if [ -z "$nvcc_bin" ] || [ ! -x "$nvcc_bin" ]; then
-    echo "qwen4-cuda-build.sh: PTX_BUNDLE=${ptx_bundle} requires nvcc (set NVCC or CUDA_HOME)" >&2
+    local nvrtc_so="" ptxas_bin=""
+    nvrtc_so="$(find_nvrtc_so || true)"
+    ptxas_bin="$(find_ptxas_bin || true)"
+    if [ -n "$nvrtc_so" ] && [ -n "$ptxas_bin" ]; then
+      build_ptx_bundle_nvrtc "$cu_in" "$bundle_out" "$nvrtc_so" "$ptxas_bin"
+      return 0
+    fi
+    echo "qwen4-cuda-build.sh: PTX_BUNDLE=${ptx_bundle} requires nvcc or libnvrtc+ptxas (set NVCC, CUDA_HOME, or NVRTC_SO/PTXAS)" >&2
     exit 1
   fi
 
@@ -11690,7 +11824,7 @@ PY
   local supported_code=""
   supported_arch="$("$nvcc_bin" --list-gpu-arch 2>/dev/null || true)"
   supported_code="$("$nvcc_bin" --list-gpu-code 2>/dev/null || true)"
-  local req_cubin="${CUBIN_ARCHES:-75 80 86 89 90 120}"
+  local req_cubin="${CUBIN_ARCHES:-75 80 86 89 90 100 103 120}"
   local req_ptx="${PTX_ARCHES-75}"
   local cubin_arches=()
   local ptx_arches=()
@@ -11747,16 +11881,16 @@ PY
         arch_flag="sm_90a"
       fi
       rm -f "$probe90" "$out/obj/q4-probe-90a.cubin"
-    elif [ "$sm" = "120" ]; then
-      local probe120="$out/obj/q4-probe-120a.cu"
-      printf '__global__ void oa_p120(void) {}\n' > "$probe120"
-      if "$nvcc_bin" "${nvcc_common[@]}" -cubin -arch="sm_120a" "$probe120" -o "$out/obj/q4-probe-120a.cubin" >/dev/null 2>&1; then
-        arch_flag="sm_120a"
+    elif [ "$sm" = "100" ] || [ "$sm" = "103" ] || [ "$sm" = "120" ]; then
+      local probe_a="$out/obj/q4-probe-${sm}a.cu"
+      printf '__global__ void oa_p%s(void) {}\n' "$sm" > "$probe_a"
+      if "$nvcc_bin" "${nvcc_common[@]}" -cubin -arch="sm_${sm}a" "$probe_a" -o "$out/obj/q4-probe-${sm}a.cubin" >/dev/null 2>&1; then
+        arch_flag="sm_${sm}a"
       fi
-      rm -f "$probe120" "$out/obj/q4-probe-120a.cubin"
+      rm -f "$probe_a" "$out/obj/q4-probe-${sm}a.cubin"
     fi
     local sm_extra=("${cubin_extra[@]}")
-    if [ "$sm" = "120" ] && [ -z "${NVCC_FLAGS:-}" ]; then
+    if { [ "$sm" = "100" ] || [ "$sm" = "103" ] || [ "$sm" = "120" ]; } && [ -z "${NVCC_FLAGS:-}" ]; then
       sm_extra=()
     fi
     "$nvcc_bin" "${nvcc_common[@]}" "${sm_extra[@]}" -Xptxas -v -cubin -arch="${arch_flag}" "$nvcc_src" -o "$cubin_file" > "$out/obj/ptxas-sm${sm}.log" 2>&1 &
@@ -11934,8 +12068,8 @@ fi
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 
-core_objs=("$out/obj/cuda-host.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
-for unit in cuda-host batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
+core_objs=("$out/obj/cuda-host.o" "$out/obj/cuda-cc-worker.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
+for unit in cuda-host cuda-cc-worker batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 if [[ -f "$here/qwen4-dflash.c" ]]; then

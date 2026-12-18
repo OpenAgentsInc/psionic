@@ -275,10 +275,16 @@ with open(dst_path, "w", encoding="utf-8") as f:
     f.write(joined)
 PY
 
-  def_cubin="89 90"
+  supported_codes="$("$nvcc_real" --list-gpu-code 2>/dev/null || true)"
+  def_cubin=""
+  for cand_sm in 89 90 100 103 120; do
+    if printf '%s\n' "$supported_codes" | grep -q "sm_${cand_sm}"; then
+      def_cubin="${def_cubin:+$def_cubin }${cand_sm}"
+    fi
+  done
+  [[ -z "$def_cubin" ]] && def_cubin="89"
   def_ptx="90"
-  if ! "$nvcc_real" --list-gpu-code 2>/dev/null | grep -q 'sm_90'; then
-    def_cubin="89"
+  if ! printf '%s\n' "$supported_codes" | grep -q 'sm_90'; then
     def_ptx="89"
   fi
   req_cubin="${CUBIN_ARCHES:-$def_cubin}"
@@ -286,7 +292,13 @@ PY
   bundle_args=()
   for sm in $req_cubin; do
     cubin_f="$out/obj/deepseek-sm${sm}.cubin"
-    "$nvcc_real" "${nvcc_flags[@]}" -Xptxas -v -cubin -arch="sm_${sm}" "$nvcc_src" -o "$cubin_f"
+    arch_flag="sm_${sm}"
+    if [[ "$sm" == "90" || "$sm" == "100" || "$sm" == "103" || "$sm" == "120" ]]; then
+      if printf '%s\n' "$supported_codes" | grep -qx "sm_${sm}a"; then
+        arch_flag="sm_${sm}a"
+      fi
+    fi
+    "$nvcc_real" "${nvcc_flags[@]}" -Xptxas -v -cubin -arch="${arch_flag}" "$nvcc_src" -o "$cubin_f"
     bundle_args+=("cubin:${sm}:${cubin_f}")
   done
   for sm in $req_ptx; do
@@ -347,18 +359,19 @@ else
 fi
 
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o"
+"$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o"
 "$cc_bin" -std=c11 -O3 "${coax_arch_flags[@]}" -ffp-contract=off -fno-fast-math "${san_flags[@]}" -I"$out/obj" -c "$coax_c_src" -o "$out/obj/deepseek-ds5-coax.o"
 "$cc_bin" -std=c11 -O3 -fopenmp -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-cuda.c" -o "$out/obj/deepseek-cuda.o"
 "$cxx_bin" -std=c++17 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-serve.cc" -o "$out/obj/deepseek-serve.o"
 
 "$cxx_bin" -O3 -fopenmp "${san_flags[@]}" \
-  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-host.o" \
+  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
   -lssl -lcrypto -ldl -lm -lpthread -o "$out/psionic-deepseek-serve"
 
 "$cc_bin" -std=c11 -O3 -fopenmp -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \
   -DUSE_GPU_MAYA_QUANT=1 -I"$here" -I"$out/obj" \
   "$repo/psionic/tools/deepseek-maya-quantize.c" \
-  "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-host.o" \
+  "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
   -ldl -lm -lpthread -o "$out/psionic-deepseek-maya-quantize"
 
 echo "built $out/psionic-deepseek-serve and $out/psionic-deepseek-maya-quantize"

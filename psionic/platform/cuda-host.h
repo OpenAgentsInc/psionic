@@ -9,6 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Multi-architecture precompiled PTX bundle (.ptxb) little-endian format:
    Header (16 bytes):
      [0..5]   magic[6]   = "PSPTX1" (0x50 0x53 0x50 0x54 0x58 0x31)
@@ -149,5 +153,24 @@ int  pc_pdl_enabled(void);
 PcStatus pc_stream_pin_l2(PcStream stream, PcBuffer base, size_t bytes, float hit_ratio);
 /* RC-04: Returns 1 when driver exports CUDA 12.4+/12.8+ conditional graph handles (cuGraphConditionalHandleCreate). */
 int  pc_has_conditional_graph(void);
+
+/* NVIDIA Confidential Computing (CC / Protected PCIe) runtime hygiene (#1267):
+   100% self-contained in cuda-host.c so standalone cuda-host.c builds need no extra objects. */
+int      pc_parse_cc_override(const char *value, int *out_enabled);
+int      pc_is_confidential_compute(void);
+void     pc_cc_reset_for_test(void);
+int      pc_host_is_pageable(const void *ptr);
+PcStatus pc_event_sync_raw(PcEvent event);
+PcStatus pc_stream_sync_raw(PcStream stream);
+PcStatus pc_download_raw(void *dst, PcBuffer src, size_t bytes, PcStream stream);
+int      pc_in_capture(void);
+PcStatus pc_record_globaltimer(PcBuffer dst_u64, int slot, PcStream stream);
+PcStatus pc_verify_no_ptx_jit(void);
+int      pc_ptx_jit_fallback_count(void);
+int      pc_native_cubin_load_count(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

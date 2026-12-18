@@ -10,6 +10,7 @@
 #ifndef NC_METAL_SERVE_ONLY
 
 #include "cuda-host.h"
+#include "cuda-cc-worker.h"
 #include "nemochonk-config-gen.h"
 
 #include <ctype.h>
@@ -1184,6 +1185,8 @@ struct NcMetalEngine {
     int            logits_row_off;
     int            gpu_argmax_valid;
     int            host_logits_valid;
+    int            cc_mode;
+    PcAsyncD2HWorker *cc_d2h_worker;
 };
 
 static int bind_w(const NcTensorMap *m, const char *name, NcW *out, char *err, size_t err_cap) {
@@ -1815,6 +1818,12 @@ NcMetalEngine *nc_metal_open(const NcMetalConfig *cfg, char *err, size_t err_cap
         nc_metal_close(e);
         return NULL;
     }
+    e->cc_mode = pc_is_confidential_compute();
+    if (e->cc_mode && pc_cc_worker_create(0, &e->cc_d2h_worker) != PC_OK) {
+        if (err) snprintf(err, err_cap, "CUDA CC AsyncD2HWorker init failed: %s", pc_log());
+        nc_metal_close(e);
+        return NULL;
+    }
     int def_chunk = (e->dev.total_bytes <= (24ULL << 30)) ? 256 : 512;
     e->prefill_chunk = cfg->prefill_chunk > 0 ? cfg->prefill_chunk : def_chunk;
     if (e->prefill_chunk < 8) e->prefill_chunk = 8;
@@ -1838,6 +1847,11 @@ NcMetalEngine *nc_metal_open(const NcMetalConfig *cfg, char *err, size_t err_cap
     free(ksrc);
     if (cst != PC_OK) {
         if (err) snprintf(err, err_cap, "CUDA module load failed: %s", pc_log());
+        nc_metal_close(e);
+        return NULL;
+    }
+    if (pc_verify_no_ptx_jit() != PC_OK) {
+        if (err) snprintf(err, err_cap, "CUDA PTX JIT guard failed: %s", pc_log());
         nc_metal_close(e);
         return NULL;
     }
@@ -2551,6 +2565,10 @@ void nc_metal_close(NcMetalEngine *e) {
 
     if (e->s_main) pc_sync_stream(e->s_main);
     if (e->s_moe)  pc_sync_stream(e->s_moe);
+    if (e->cc_d2h_worker) {
+        pc_cc_worker_destroy(e->cc_d2h_worker);
+        e->cc_d2h_worker = NULL;
+    }
 
     for (int bi = 0; bi < NC_MAX_BLOCKS; bi++) free_block_runtime(&e->blocks[bi]);
     free_block_runtime(&e->mtp.blk);
@@ -3173,45 +3191,69 @@ static int run_hybrid_host_moe_block(NcMetalEngine *e, NcBlockRuntime *br, NcBlo
     if (pc_record(e->ev_sc_ready, e->s_main) != PC_OK ||
         pc_wait(e->s_moe, e->ev_sc_ready) != PC_OK) return -1;
 
-    /* 2. Kick off async DtoH of routing + latent activations on s_moe Copy Engine */
-    if (pc_download(e->h_topk_idx_pinned, e->topk_idx, (size_t)total_slots * sizeof(uint32_t), e->s_moe) != PC_OK ||
-        pc_download(e->h_topk_w_pinned,   e->topk_w,   (size_t)total_slots * sizeof(float),    e->s_moe) != PC_OK) return -1;
-    if (n_tok <= 8) {
-        if (pc_download(e->h_x_lat_pinned, e->x_lat_buf, (size_t)n_tok * (size_t)e_lat * sizeof(float), e->s_moe) != PC_OK) return -1;
+    /* 2. Kick off async DtoH of routing + latent activations (via PcAsyncD2HWorker under CC so
+          encrypted bounce-buffer copies do not stall s_main kernel submission in Step 3!) */
+    PcCopyDone *moe_cc_done = NULL;
+    if (e->cc_d2h_worker) {
+        PcCcD2HSlice moe_sl[3] = {
+            { e->h_topk_idx_pinned, e->topk_idx, (size_t)total_slots * sizeof(uint32_t) },
+            { e->h_topk_w_pinned,   e->topk_w,   (size_t)total_slots * sizeof(float) },
+            { e->h_x_lat_pinned,
+              (n_tok <= 8) ? e->x_lat_buf : e->gate_down,
+              (size_t)n_tok * (size_t)((n_tok <= 8) ? e_lat : gd_str) * sizeof(float) }
+        };
+        if (pc_cc_worker_submit_d2h_batch(e->cc_d2h_worker, e->s_main, moe_sl, 3u, &moe_cc_done) != PC_OK) return -1;
     } else {
-        if (pc_download(e->h_x_lat_pinned, e->gate_down, (size_t)n_tok * (size_t)gd_str * sizeof(float), e->s_moe) != PC_OK) return -1;
+        if (pc_download(e->h_topk_idx_pinned, e->topk_idx, (size_t)total_slots * sizeof(uint32_t), e->s_moe) != PC_OK ||
+            pc_download(e->h_topk_w_pinned,   e->topk_w,   (size_t)total_slots * sizeof(float),    e->s_moe) != PC_OK) return -1;
+        if (n_tok <= 8) {
+            if (pc_download(e->h_x_lat_pinned, e->x_lat_buf, (size_t)n_tok * (size_t)e_lat * sizeof(float), e->s_moe) != PC_OK) return -1;
+        } else {
+            if (pc_download(e->h_x_lat_pinned, e->gate_down, (size_t)n_tok * (size_t)gd_str * sizeof(float), e->s_moe) != PC_OK) return -1;
+        }
     }
 
     /* 3. Enqueue ENTIRE GPU Mixer + FFN pre-norm + shared_experts onto s_main BEFORE syncing s_moe! */
+    int step3_err = 0;
     if (br->spec.mixer_kind == 0) {
-        if (encode_gdp_mixer_only(e, br, n_tok, save_vring) != 0) return -1;
+        if (encode_gdp_mixer_only(e, br, n_tok, save_vring) != 0) step3_err = -1;
     } else {
-        if (encode_mqa_sublayer(e, br, past_len, n_tok, 0) != 0) return -1;
+        if (encode_mqa_sublayer(e, br, past_len, n_tok, 0) != 0) step3_err = -1;
     }
-    if (is_mtp) {
-        PcArg fn[6] = {
-            arg_int(D), arg_f32(e->rms_eps),
-            arg_buf(e->mtp_x, 0, (int64_t)n_tok * D),
-            arg_buf(e->u_mix, 0, (int64_t)n_tok * D),
-            arg_w_u16(e, &br->ffn_norm),
-            arg_buf(e->x_ffn, 0, (int64_t)n_tok * D)
-        };
-        if (pc_launch_groups(e->k[NK_ADD_RMSNORM_BF16], n_tok, 256, fn, 6, e->s_main) != PC_OK) return -1;
-    } else {
-        if (launch_wide_write_or_fuse(e, n_tok, 0, e->u_mix, e->u_mix,
-                                      &br->attn_write_logit, &br->attn_ret_logit,
-                                      &br->ffn_read_logit, &br->ffn_norm,
-                                      e->x_ffn, 0) != 0) return -1;
+    if (!step3_err) {
+        if (is_mtp) {
+            PcArg fn[6] = {
+                arg_int(D), arg_f32(e->rms_eps),
+                arg_buf(e->mtp_x, 0, (int64_t)n_tok * D),
+                arg_buf(e->u_mix, 0, (int64_t)n_tok * D),
+                arg_w_u16(e, &br->ffn_norm),
+                arg_buf(e->x_ffn, 0, (int64_t)n_tok * D)
+            };
+            if (pc_launch_groups(e->k[NK_ADD_RMSNORM_BF16], n_tok, 256, fn, 6, e->s_main) != PC_OK) step3_err = -1;
+        } else {
+            if (launch_wide_write_or_fuse(e, n_tok, 0, e->u_mix, e->u_mix,
+                                          &br->attn_write_logit, &br->attn_ret_logit,
+                                          &br->ffn_read_logit, &br->ffn_norm,
+                                          e->x_ffn, 0) != 0) step3_err = -1;
+        }
     }
-    if (launch_qmat(e, &br->q_shared_w1, e->x_ffn, 0, e->x_bf16_a, 0, e->h_sh, 0, n_tok) != 0) return -1;
-    {
+    if (!step3_err && launch_qmat(e, &br->q_shared_w1, e->x_ffn, 0, e->x_bf16_a, 0, e->h_sh, 0, n_tok) != 0) step3_err = -1;
+    if (!step3_err) {
         PcArg cr_a[3] = { arg_int(h_sh_elems), arg_f32(e->clamp_scale), arg_buf(e->h_sh, 0, h_sh_elems) };
-        if (pc_launch_groups(e->k[NK_CLAMPED_RELU2], (h_sh_elems + 255) / 256, 256, cr_a, 3, e->s_main) != PC_OK) return -1;
+        if (pc_launch_groups(e->k[NK_CLAMPED_RELU2], (h_sh_elems + 255) / 256, 256, cr_a, 3, e->s_main) != PC_OK) step3_err = -1;
     }
-    if (launch_qmat(e, &br->q_shared_w2, e->h_sh, 0, e->x_bf16_a, 0, e->u_shared, 0, n_tok) != 0) return -1;
+    if (!step3_err && launch_qmat(e, &br->q_shared_w2, e->h_sh, 0, e->x_bf16_a, 0, e->u_shared, 0, n_tok) != 0) step3_err = -1;
+    if (step3_err) {
+        if (moe_cc_done) (void)pc_cc_done_wait_and_release(moe_cc_done);
+        return -1;
+    }
 
-    /* 4. Run 26-thread AVX-VNNI DDR5 MoE on CPU concurrently while RTX 4080 executes Step 3! */
-    if (pc_sync_stream(e->s_moe) != PC_OK) return -1;
+    /* 4. Run 26-thread AVX-VNNI DDR5 MoE on CPU concurrently while GPU executes Step 3! */
+    if (moe_cc_done) {
+        if (pc_cc_done_wait_and_release(moe_cc_done) != PC_OK) return -1;
+    } else {
+        if (pc_sync_stream(e->s_moe) != PC_OK) return -1;
+    }
     if (n_tok <= 8) {
         eval_host_moe_cpu(e, br, n_tok, e->h_x_lat_pinned, e_lat, 0);
     } else {
@@ -3587,11 +3629,16 @@ static int forward_chunk(NcMetalEngine *e, const uint32_t *toks, int n_tok,
         if (pc_launch_groups(e->k[NK_COPY_F32], (D + 255) / 256, 256, cl, 3, e->s_main) != PC_OK) goto fail_chunk;
     }
 
+    PcCopyDone *tok_cc_done = NULL;
     if (want_logits) {
         int64_t hf_off = keep_mtp ? ((int64_t)(n_tok - 1) * D * (int64_t)sizeof(float)) : 0;
         if (launch_qmat(e, &e->q_lm_head, e->h_final, hf_off, e->x_bf16_a, 0, e->logits, 0, 1) != 0) goto fail_chunk;
         if (launch_argmax(e, e->logits, 0, 1, 8) != 0) goto fail_chunk;
-        if (pc_download(e->h_tok_pinned + 8, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK) goto fail_chunk;
+        if (e->cc_d2h_worker) {
+            if (pc_cc_worker_submit_d2h(e->cc_d2h_worker, e->s_main, e->h_tok_pinned + 8, e->draft_tok_buf, 16u * sizeof(uint32_t), &tok_cc_done) != PC_OK) goto fail_chunk;
+        } else {
+            if (pc_download(e->h_tok_pinned + 8, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK) goto fail_chunk;
+        }
         e->logits_row_off = 0;
         e->gpu_argmax_valid = 1;
         e->host_logits_valid = 0;
@@ -3600,7 +3647,11 @@ static int forward_chunk(NcMetalEngine *e, const uint32_t *toks, int n_tok,
         e->host_logits_valid = 0;
     }
 
-    if (pc_sync_stream(e->s_main) != PC_OK) goto fail_chunk;
+    if (pc_sync_stream(e->s_main) != PC_OK) {
+        if (tok_cc_done) (void)pc_cc_done_wait_and_release(tok_cc_done);
+        goto fail_chunk;
+    }
+    if (tok_cc_done && pc_cc_done_wait_and_release(tok_cc_done) != PC_OK) goto fail_chunk;
     if (gpu_sec_out) *gpu_sec_out += (pc_seconds() - t0);
     e->pos += n_tok;
     return 0;
@@ -3643,9 +3694,16 @@ const float *nc_metal_logits(const NcMetalEngine *e) {
         NcMetalEngine *me = (NcMetalEngine *)(uintptr_t)e;
         size_t V = (size_t)e->cfg.vocab_size;
         size_t off_b = (size_t)e->logits_row_off * V * sizeof(float);
-        if (pc_download(me->h_logits_pinned + (size_t)e->logits_row_off * V,
-                        e->logits + (PcBuffer)off_b, V * sizeof(float), e->s_main) != PC_OK ||
-            pc_sync_stream(e->s_main) != PC_OK) {
+        if (me->cc_d2h_worker) {
+            if (pc_cc_worker_d2h_sync(me->cc_d2h_worker, e->s_main,
+                                      me->h_logits_pinned + (size_t)e->logits_row_off * V,
+                                      e->logits + (PcBuffer)off_b, V * sizeof(float)) != PC_OK ||
+                pc_sync_stream(e->s_main) != PC_OK) {
+                return NULL;
+            }
+        } else if (pc_download(me->h_logits_pinned + (size_t)e->logits_row_off * V,
+                               e->logits + (PcBuffer)off_b, V * sizeof(float), e->s_main) != PC_OK ||
+                   pc_sync_stream(e->s_main) != PC_OK) {
             return NULL;
         }
         me->host_logits_valid = 1;
@@ -3813,16 +3871,33 @@ int nc_metal_step_spec(NcMetalEngine *e, uint32_t in_tok, int max_new_toks,
     if (launch_qmat(e, &e->q_lm_head, e->h_final, 0, e->x_bf16_a, 0, e->logits, 0, B) != 0) goto fail_spec;
 
     uint32_t *dt_ptr = e->h_tok_pinned + 8;
+    PcCopyDone *spec_cc_done = NULL;
     if (greedy) {
         if (launch_argmax(e, e->logits, 0, B, 8) != 0) goto fail_spec;
-        if (pc_download(dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK) goto fail_spec;
+        if (e->cc_d2h_worker) {
+            if (pc_cc_worker_submit_d2h(e->cc_d2h_worker, e->s_main, dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t), &spec_cc_done) != PC_OK) goto fail_spec;
+        } else {
+            if (pc_download(dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK) goto fail_spec;
+        }
         e->host_logits_valid = 0;
     } else {
-        if (pc_download(dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK ||
-            pc_download(e->h_logits_pinned, e->logits, (size_t)B * (size_t)V * sizeof(float), e->s_main) != PC_OK) goto fail_spec;
+        if (e->cc_d2h_worker) {
+            PcCcD2HSlice sp_sl[2] = {
+                { dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t) },
+                { e->h_logits_pinned, e->logits, (size_t)B * (size_t)V * sizeof(float) }
+            };
+            if (pc_cc_worker_submit_d2h_batch(e->cc_d2h_worker, e->s_main, sp_sl, 2u, &spec_cc_done) != PC_OK) goto fail_spec;
+        } else {
+            if (pc_download(dt_ptr, e->draft_tok_buf, 16u * sizeof(uint32_t), e->s_main) != PC_OK ||
+                pc_download(e->h_logits_pinned, e->logits, (size_t)B * (size_t)V * sizeof(float), e->s_main) != PC_OK) goto fail_spec;
+        }
         e->host_logits_valid = 1;
     }
-    if (pc_sync_stream(e->s_main) != PC_OK) goto fail_spec;
+    if (pc_sync_stream(e->s_main) != PC_OK) {
+        if (spec_cc_done) (void)pc_cc_done_wait_and_release(spec_cc_done);
+        goto fail_spec;
+    }
+    if (spec_cc_done && pc_cc_done_wait_and_release(spec_cc_done) != PC_OK) goto fail_spec;
     if (gpu_sec_out) *gpu_sec_out = (pc_seconds() - t0);
 
     int a = 0;
