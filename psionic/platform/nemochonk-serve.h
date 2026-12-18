@@ -727,10 +727,12 @@ static size_t nc_build_mistral_v15_prompt(
         out.push_back(NC_TOK_END_TOOLS);
     }
 
-    /* Model settings (reasoning_effort: "low" | "high" | "max") */
-    if (!reasoning_effort.empty() && reasoning_effort != "none" && reasoning_effort != "off") {
+    /* Model settings (Mistral 5 v15 valid values: "low" | "high" | "max"; omitting defaults to "high",
+       so map OpenAI "none"/"off"/"minimal" to "low" for fast low-effort reasoning). */
+    if (!reasoning_effort.empty()) {
         std::string eff = reasoning_effort;
-        if (eff == "medium") eff = "high";
+        if (eff == "none" || eff == "off" || eff == "minimal") eff = "low";
+        else if (eff == "medium") eff = "high";
         else if (eff == "xhigh") eff = "max";
         if (eff != "low" && eff != "high" && eff != "max") eff = "high";
         out.push_back(NC_TOK_MODEL_SETTINGS);
@@ -1112,7 +1114,8 @@ int main(int argc, char **argv) {
     NcMetalConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.max_seq = 32768;
-    cfg.prefill_chunk = 128;
+    cfg.prefill_chunk = 512;
+    cfg.mtp_depth = -1;
     cfg.verbose = 1;
 
     std::string host = "127.0.0.1";
@@ -1132,6 +1135,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--max-seq") == 0 && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
         else if (strcmp(a, "--max-ctx") == 0 && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
         else if (strcmp(a, "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk = atoi(argv[++i]);
+        else if (strcmp(a, "--mtp-depth") == 0 && i + 1 < argc) cfg.mtp_depth = atoi(argv[++i]);
+        else if (strcmp(a, "--no-mtp") == 0) cfg.mtp_depth = 0;
         else if (strcmp(a, "--model-id") == 0 && i + 1 < argc) model_id = argv[++i];
         else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) cli_prompt = argv[++i];
         else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) cli_max_tokens = atoi(argv[++i]);
@@ -1145,8 +1150,10 @@ int main(int argc, char **argv) {
                 "  --kernels PATH      Path to nemochonk-kernels.metal\n"
                 "  --host ADDR         Bind host (default 127.0.0.1)\n"
                 "  --port PORT         Bind port (default 8095)\n"
-                "  --max-seq N         Max KV context length (default 16384)\n"
-                "  --prefill-chunk N   Prefill batch size (default 64)\n"
+                "  --max-seq N         Max KV context length (default 32768)\n"
+                "  --prefill-chunk N   Prefill batch size (default 512)\n"
+                "  --mtp-depth N       Speculative MTP draft depth 0..7 (default auto=3)\n"
+                "  --no-mtp            Disable MTP speculative decoding\n"
                 "  --model-id ID       Served model ID (default local/mistral-5-nano)\n"
                 "  --prompt TEXT       Run one-shot CLI generation and exit\n"
                 "  --max-tokens N      Max tokens for --prompt (default 256)\n"
@@ -1193,9 +1200,14 @@ int main(int argc, char **argv) {
     if (!cli_prompt.empty()) {
         std::vector<uint32_t> prompt_toks;
         prompt_toks.push_back(NC_TOK_BOS);
-        if (default_effort != "none" && default_effort != "off") {
+        if (!default_effort.empty()) {
+            std::string eff = default_effort;
+            if (eff == "none" || eff == "off" || eff == "minimal") eff = "low";
+            else if (eff == "medium") eff = "high";
+            else if (eff == "xhigh") eff = "max";
+            if (eff != "low" && eff != "high" && eff != "max") eff = "high";
             prompt_toks.push_back(NC_TOK_MODEL_SETTINGS);
-            tok.encode_text("{\"reasoning_effort\": \"" + default_effort + "\"}", prompt_toks);
+            tok.encode_text("{\"reasoning_effort\": \"" + eff + "\"}", prompt_toks);
             prompt_toks.push_back(NC_TOK_END_SETTINGS);
         }
         prompt_toks.push_back(NC_TOK_INST);
@@ -1214,22 +1226,49 @@ int main(int argc, char **argv) {
 
         uint64_t rng = (uint64_t)time(NULL) ^ 0x55aa1234ULL;
         NcUtf8Stream u8;
-        double d0 = nc_now_ms();
-        int gen = 0;
-        for (int step = 0; step < cli_max_tokens; step++) {
-            uint32_t next_id = nc_metal_sample(eng, cli_temp, 1.0f, 0.005f, &rng);
-            if (next_id == NC_TOK_EOS) break;
-            gen++;
-            if (next_id == NC_TOK_THINK) { fwrite("<think>\n", 1, 8, stdout); fflush(stdout); }
-            else if (next_id == NC_TOK_END_THINK) { fwrite("\n</think>\n", 1, 10, stdout); fflush(stdout); }
-            else if (next_id >= (uint32_t)tok.num_special) {
-                std::string s = u8.push(tok.decode_piece(next_id));
+        auto emit_cli_tok = [&](uint32_t tid) {
+            if (tid == NC_TOK_THINK) { fwrite("<think>\n", 1, 8, stdout); fflush(stdout); }
+            else if (tid == NC_TOK_END_THINK) { fwrite("\n</think>\n", 1, 10, stdout); fflush(stdout); }
+            else if (tid >= (uint32_t)tok.num_special) {
+                std::string s = u8.push(tok.decode_piece(tid));
                 if (!s.empty()) { fwrite(s.data(), 1, s.size(), stdout); fflush(stdout); }
             }
-            if (step + 1 < cli_max_tokens) {
-                if (nc_metal_forward(eng, &next_id, 1, 1, &gsec, err, sizeof(err)) != 0) {
-                    fprintf(stderr, "\nerror: decode failed: %s\n", err);
-                    break;
+        };
+
+        double d0 = nc_now_ms();
+        int gen = 0, spec_steps = 0, spec_acc = 0;
+        if (cli_max_tokens > 0) {
+            uint32_t cur_tok = nc_metal_sample(eng, cli_temp, 1.0f, 0.005f, &rng);
+            if (cur_tok != NC_TOK_EOS) {
+                gen++;
+                emit_cli_tok(cur_tok);
+                while (gen < cli_max_tokens) {
+                    int rem = cli_max_tokens - gen;
+                    uint32_t out_toks[8] = {0};
+                    int acc = 0;
+                    double step_gs = 0.0;
+                    int n_new = nc_metal_step_spec(eng, cur_tok, rem, cli_temp, 1.0f, 0.005f, &rng,
+                                                   out_toks, &acc, &step_gs, err, sizeof(err));
+                    if (n_new <= 0) {
+                        fprintf(stderr, "\nerror: decode failed: %s\n", err);
+                        break;
+                    }
+                    gsec += step_gs;
+                    spec_steps++;
+                    spec_acc += acc;
+                    bool hit_eos = false;
+                    for (int k = 0; k < n_new; k++) {
+                        if (out_toks[k] == NC_TOK_EOS) {
+                            if (k < acc) nc_metal_trim_spec(eng, k);
+                            hit_eos = true;
+                            break;
+                        }
+                        gen++;
+                        emit_cli_tok(out_toks[k]);
+                        if (gen >= cli_max_tokens) break;
+                    }
+                    if (hit_eos || gen >= cli_max_tokens) break;
+                    cur_tok = out_toks[n_new - 1];
                 }
             }
         }
@@ -1237,8 +1276,11 @@ int main(int argc, char **argv) {
         if (!tail.empty()) fwrite(tail.data(), 1, tail.size(), stdout);
         fputc('\n', stdout);
         double d_ms = nc_now_ms() - d0;
-        fprintf(stderr, "[nemochonk] decode %d tok in %.1f ms (%.2f tok/s)\n",
-                gen, d_ms, gen > 0 ? (double)gen * 1000.0 / (d_ms > 0.01 ? d_ms : 0.01) : 0.0);
+        NcMetalInfo minfo;
+        nc_metal_info(eng, &minfo);
+        fprintf(stderr, "[nemochonk] decode %d tok in %.1f ms (%.2f tok/s, steps=%d, mtp_depth=%d, acc=%.2f tok/step)\n",
+                gen, d_ms, gen > 0 ? (double)gen * 1000.0 / (d_ms > 0.01 ? d_ms : 0.01) : 0.0,
+                spec_steps, minfo.mtp_depth, spec_steps > 0 ? 1.0 + (double)spec_acc / (double)spec_steps : 1.0);
         nc_metal_close(eng);
         return 0;
     }
@@ -1333,9 +1375,11 @@ int main(int argc, char **argv) {
                 char pbuf[512];
                 snprintf(pbuf, sizeof(pbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"model\":\"%s\",\"model_id\":\"%s\","
-                    "\"max_ctx\":%d,\"max_slots\":1,\"dflash_ready\":false,"
+                    "\"max_ctx\":%d,\"max_slots\":1,\"dflash_ready\":%s,\"draft_k\":%d,"
                     "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d}}",
-                    model_id.c_str(), model_id.c_str(), info.max_seq, info.max_seq, info.max_seq);
+                    model_id.c_str(), model_id.c_str(), info.max_seq,
+                    info.mtp_ready ? "true" : "false", info.mtp_depth,
+                    info.max_seq, info.max_seq);
                 nc_http_send_json(cfd, 200, "OK", pbuf);
                 close(cfd);
                 return;
@@ -1468,27 +1512,61 @@ int main(int argc, char **argv) {
                 uint64_t rng = (uint64_t)time(NULL) ^ (rnum * 0x9e3779b97f4a7c15ULL);
                 double dec0 = nc_now_ms();
                 const char *finish_reason = "length";
-                for (int step = 0; step < max_tokens; step++) {
-                    if (g_nc_stop || nc_metal_pos(eng) + 1 >= cfg.max_seq) break;
-                    uint32_t next_id = nc_metal_sample(eng, temperature, top_p, min_p, &rng);
-                    bool done = em.on_token(next_id, tok);
-                    if (done) { finish_reason = "stop"; break; }
-                    if (step + 1 < max_tokens) {
-                        if (nc_metal_forward(eng, &next_id, 1, 1, &gsec, req_err, sizeof(req_err)) != 0) {
-                            nc_metal_reset(eng);
-                            cached_tokens.clear();
-                            break;
+                int spec_steps = 0, spec_acc = 0;
+                if (max_tokens > 0 && !g_nc_stop && nc_metal_pos(eng) + 1 < cfg.max_seq) {
+                    uint32_t cur_tok = nc_metal_sample(eng, temperature, top_p, min_p, &rng);
+                    if (em.on_token(cur_tok, tok)) {
+                        finish_reason = "stop";
+                    } else {
+                        while (em.completion_tokens < max_tokens && !g_nc_stop && nc_metal_pos(eng) + 1 < cfg.max_seq) {
+                            int rem = max_tokens - em.completion_tokens;
+                            uint32_t out_toks[8] = {0};
+                            int acc = 0;
+                            double step_gs = 0.0;
+                            int n_new = nc_metal_step_spec(eng, cur_tok, rem, temperature, top_p, min_p, &rng,
+                                                           out_toks, &acc, &step_gs, req_err, sizeof(req_err));
+                            if (n_new <= 0) {
+                                nc_metal_reset(eng);
+                                cached_tokens.clear();
+                                break;
+                            }
+                            gsec += step_gs;
+                            spec_steps++;
+                            spec_acc += acc;
+                            bool stopped = false;
+                            int committed_from_out = n_new - 1;
+                            for (int k = 0; k < n_new; k++) {
+                                bool done = em.on_token(out_toks[k], tok);
+                                if (done) {
+                                    finish_reason = "stop";
+                                    if (k < acc) {
+                                        nc_metal_trim_spec(eng, k);
+                                        committed_from_out = k;
+                                    }
+                                    stopped = true;
+                                    break;
+                                }
+                                if (em.completion_tokens >= max_tokens) break;
+                            }
+                            if (!cached_tokens.empty()) {
+                                cached_tokens.push_back(cur_tok);
+                                for (int j = 0; j < committed_from_out; j++) {
+                                    cached_tokens.push_back(out_toks[j]);
+                                }
+                            }
+                            if (stopped || em.completion_tokens >= max_tokens) break;
+                            cur_tok = out_toks[n_new - 1];
                         }
-                        cached_tokens.push_back(next_id);
                     }
                 }
                 double dec_ms = nc_now_ms() - dec0;
                 double tok_s = em.completion_tokens > 0 ? (double)em.completion_tokens * 1000.0 / (dec_ms > 0.01 ? dec_ms : 0.01) : 0.0;
                 em.finish(finish_reason, (int)prompt_toks.size(), cached_hit, ttft_ms, dec_ms, tok_s);
                 if (cfg.verbose) {
-                    fprintf(stderr, "[nemochonk] req=%s prompt=%zu(cached=%d) gen=%d ttft=%.0fms decode=%.1f tok/s tools=%zu\n",
+                    fprintf(stderr, "[nemochonk] req=%s prompt=%zu(cached=%d) gen=%d ttft=%.0fms decode=%.1f tok/s (acc=%.2f) tools=%zu\n",
                             em.req_id.c_str(), prompt_toks.size(), cached_hit, em.completion_tokens,
-                            ttft_ms, tok_s, em.all_tools.size());
+                            ttft_ms, tok_s, spec_steps > 0 ? 1.0 + (double)spec_acc / (double)spec_steps : 1.0,
+                            em.all_tools.size());
                 }
                 close(cfd);
                 return;
