@@ -299,6 +299,7 @@ typedef enum {
     Q4K_SPEC_REJECT_S2,
     Q4K_LORA_A_BF16,
     Q4K_LORA_B_BF16,
+    Q4K_HC_COMBINE_NORM_GATE,
     Q4K_COUNT
 } Q4KId;
 
@@ -504,7 +505,8 @@ static const char *const g_q4_knames[Q4K_COUNT] = {
     "q4_spec_reject_s1",
     "q4_spec_reject_s2",
     "q4_lora_a_bf16",
-    "q4_lora_b_bf16"
+    "q4_lora_b_bf16",
+    "q4_hc_combine_norm_gate"
 };
 
 /* Group thread count (>1 => pc_launch_groups; 0 => pc_launch with 256-thread blocks). */
@@ -710,7 +712,8 @@ static const int g_q4_kthreads[Q4K_COUNT] = {
     256, /* q4_spec_reject_s1 */
     256, /* q4_spec_reject_s2 */
     128, /* q4_lora_a_bf16 */
-    128  /* q4_lora_b_bf16 */
+    128, /* q4_lora_b_bf16 */
+    256  /* q4_hc_combine_norm_gate */
 };
 
 typedef struct {
@@ -7792,6 +7795,7 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                                        (merged_q8s || (!has_inject && w_down && w_down->present && w_down->is_q8s && w_down->rows == lr))) ? 1 : 0;
         int64_t in_stride = merged_q8s ? (lr + hc) : lr;
         int split_inject_flag = 0;
+        int gate_already_done = 0;
 
         if (can_fused_moe_norm_down) {
             const Q4GpuTensor *wd = merged_q8s ? w_down_inj : w_down;
@@ -7854,7 +7858,36 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                 if (s->pend_moe_comb.active && q4_flush_pending_moe_combine(s)) return 1;
                 PcBuffer inj_in = apply_prev_combine ? d_prev_inj       : s->d_hc_inject;
                 PcBuffer blk_in = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
-                if (n_embd == 2048) {
+                if (!use_fp8_hc && !use_mma_hc && n_embd == 2048 && hc == 4 &&
+                    (!has_inject || merged_q8s || !w_inj || !w_inj->present || w_inj->is_q8s) &&
+                    !getenv("QWEN4_NO_HC_GATE_FUSE")) {
+                    int has_nx_inj = (has_inject && (merged_q8s || (w_inj && w_inj->present && w_inj->is_q8s))) ? 1 : 0;
+                    int64_t nx_boff = merged_q8s ? (w_down_inj->q8s_blk_off + lr * (hc_dim >> 5))
+                                                 : (has_nx_inj ? w_inj->q8s_blk_off : 0);
+                    float nx_sc = has_nx_inj ? ((merged_q8s ? w_down_inj->pre_scaled_inv_hc : w_inj->pre_scaled_inv_hc) ? 1.0f : (1.0f / (float)hc)) : 0.25f;
+                    int fg = (apply_prev_combine ? 3 : 0) | (has_nx_inj << 2) | 8 | (2 << 5);
+                    PcBuffer inj_out_g = d_inj_out ? d_inj_out : s->d_hc_inject;
+                    PcArg acng[20] = {
+                        a_int(n_tokens), a_int(fg), a_int(nx_boff), a_f32(hp->rms_eps), a_f32(nx_sc),
+                        a_view(gctrl,            0, 1),
+                        a_view(inj_in,           0, (int64_t)n_tokens * hc),
+                        a_view(blk_in,           0, (int64_t)n_tokens * n_embd),
+                        a_view(s->d_always_one,  0, 1),
+                        a_view(s->d_always_one,  0, 1),
+                        a_view(s->d_always_one,  0, 1),
+                        a_view(res_cur,          0, (int64_t)n_tokens * hc_dim),
+                        a_view(d_w_norm,         0, hc_dim),
+                        a_view(s->d_always_one,  0, 1),
+                        a_view(s->d_hc_q8s_qs,   0, s->hc_q8s_blocks * 8),
+                        a_view(s->d_hc_q8s_ds,   0, s->hc_q8s_blocks),
+                        a_view(s->d_hc_xn,       0, (int64_t)n_tokens * hc_dim),
+                        a_view(s->d_xn_q8_qs,    0, xn_blks * 8),
+                        a_view(s->d_xn_q8_dm,    0, xn_blks),
+                        a_view(inj_out_g,        0, (int64_t)n_tokens * hc)
+                    };
+                    if (q4_call(s, Q4K_HC_COMBINE_NORM_GATE, n_tokens, 20, acng)) return 1;
+                    gate_already_done = 1;
+                } else if (n_embd == 2048) {
                     int fast_tok_n512 = (use_fp8_hc && hc == 4 && s->cur_gate_ctrl == s->d_always_one) ? 1 : 0;
                     PcArg an512[14] = {
                         a_int(fast_tok_n512 ? -n_tokens : n_tokens), a_int(n_embd), a_int(hc), a_int(apply_prev_combine ? 1 : 0),
@@ -8058,6 +8091,13 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                     if (q4_ensure_x_bf16(s, d_mixed_out, 0, n_embd, n_tokens, NULL)) return 1;
                 }
                 return 0;
+            } else if (gate_already_done) {
+                in_stride = lr;
+                int64_t dn_boff = merged_q8s ? w_down_inj->q8s_blk_off : w_down->q8s_blk_off;
+                if (q4_launch_proj_q8s_q8(s, lr, hc_dim, dn_boff,
+                                          s->d_hc_q8s_qs, s->d_hc_q8s_ds, s->hc_q8s_blocks,
+                                          s->d_xn_q8_qs, s->d_xn_q8_dm, 0,
+                                          s->d_hc_down_buf, 0, n_tokens)) return 1;
             } else if (merged_q8s) {
                 in_stride = lr + hc;
                 if (q4_launch_proj_q8s_q8(s, in_stride, hc_dim, w_down_inj->q8s_blk_off,
@@ -8084,9 +8124,10 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
         int64_t t8_groups = (n_tokens + 7) / 8;
         int do_up_q8 = (!use_mma_hc && (n_embd & 31) == 0) ? 1 : 0;
         int64_t out_blks = do_up_q8 ? ((int64_t)n_tokens * (n_embd >> 5)) : 1;
+        int has_inj_up = gate_already_done ? 0 : (has_inject ? 1 : 0);
         if (n_tokens == 1 && !s->dflash_ready && !s->mtp_loaded && w_up->is_q8s == 2 && n_embd == 2048) {
             PcArg aup128[15] = {
-                a_int(n_embd), a_int(has_inject ? 1 : 0), a_int(split_inject_flag),
+                a_int(n_embd), a_int(has_inj_up), a_int(split_inject_flag),
                 a_int(do_up_q8), a_int(w_up->q8s_blk_off),
                 a_view(gctrl,            0, 1),
                 a_view(s->d_hc_down_buf, 0, in_stride),
@@ -8103,7 +8144,7 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
         } else if (n_tokens >= 1 && n_tokens <= 32 && w_up->is_q8s == 2 && n_embd == 2048 && s->cur_gate_ctrl == s->d_always_one) {
             PcBuffer inj_o = d_inj_out ? d_inj_out : s->d_hc_inject;
             PcArg aupb[15] = {
-                a_int(-n_tokens), a_int(has_inject ? 1 : 0), a_int(split_inject_flag),
+                a_int(-n_tokens), a_int(has_inj_up), a_int(split_inject_flag),
                 a_int(do_up_q8), a_int(w_up->q8s_blk_off),
                 a_view(gctrl,            0, 1),
                 a_view(s->d_hc_down_buf, 0, (int64_t)n_tokens * in_stride),
@@ -8121,7 +8162,7 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
         } else if (n_tokens == 1 && !s->dflash_ready && !s->mtp_loaded && w_up->is_q8s == 2) {
             PcArg aup1[16] = {
                 a_int(n_embd), a_int(in_stride),
-                a_int(has_inject ? 1 : 0), a_int(split_inject_flag), a_int(do_up_q8), a_int(w_up->q8s_blk_off),
+                a_int(has_inj_up), a_int(split_inject_flag), a_int(do_up_q8), a_int(w_up->q8s_blk_off),
                 a_view(gctrl,            0, 1),
                 a_view(s->d_hc_down_buf, 0, in_stride),
                 a_view(s->d_hc_lo,       0, hc),
@@ -8139,7 +8180,7 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
             int64_t t_up_groups = (up_kid == Q4K_HC_UP_MIX_T_DP4A) ? ((n_tokens + 1) / 2) : t8_groups;
             PcArg aup[17] = {
                 a_int(n_tokens), a_int(n_embd), a_int(in_stride),
-                a_int(has_inject ? 1 : 0), a_int(split_inject_flag), a_int(do_up_q8), a_int(w_up->q8s_blk_off),
+                a_int(has_inj_up), a_int(split_inject_flag), a_int(do_up_q8), a_int(w_up->q8s_blk_off),
                 a_view(gctrl,            0, 1),
                 a_view(s->d_hc_down_buf, 0, (int64_t)n_tokens * in_stride),
                 a_view(s->d_hc_lo,       0, (int64_t)n_tokens * hc),
@@ -8165,6 +8206,85 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
     }
 
     if (s->pend_moe_comb.active && q4_flush_pending_moe_combine(s)) return 1;
+    if (!has_hc_lora && n_embd == 2048 && hc == 4 && lr == 256 && !getenv("QWEN4_NO_HC_GATE_FUSE")) {
+        int merged_bf = (has_inject && w_down_inj && w_down_inj->present && w_down_inj->rows == 260 && w_down_inj->cols == 8192 &&
+                         !w_down_inj->host_offload && w_down_inj->dev &&
+                         (w_down_inj->qtype == QWEN4_GGML_BF16 || w_down_inj->qtype == QWEN4_GGML_F32)) ? 1 : 0;
+        int split_bf  = (!merged_bf && w_down && w_down->present &&
+                         (!has_inject || !w_inj || !w_inj->present ||
+                          (w_inj->rows == 4 && w_inj->cols == 8192 && !w_inj->host_offload && w_inj->dev &&
+                           (w_inj->qtype == QWEN4_GGML_BF16 || w_inj->qtype == QWEN4_GGML_F32)))) ? 1 : 0;
+        if (merged_bf || split_bf) {
+            if (s->d_hc_xn == s->x_q8_ready_buf) s->x_q8_ready_buf = 0;
+            if (s->d_hc_lo == s->x_q8_ready_buf) s->x_q8_ready_buf = 0;
+            if (s->d_hc_lo == s->x_bf16_ready_buf || (PcBuffer)((uintptr_t)s->d_hc_lo ^ 1ULL) == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
+            if (s->d_hc_lo == s->x_fp8_ready_buf)   s->x_fp8_ready_buf   = 0;
+            if (s->d_hc_lo == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+            if (s->d_hc_lo == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
+            Q4GpuTensor w_dn_256 = merged_bf ? *w_down_inj : *w_down;
+            if (merged_bf) {
+                w_dn_256.rows = 256;
+                w_dn_256.nbytes = 256ULL * (uint64_t)w_down_inj->row_bytes;
+                w_dn_256.u16_count = (int64_t)(w_dn_256.nbytes / 2ULL);
+            }
+            const Q4GpuTensor *w_nx = merged_bf ? w_down_inj : ((has_inject && w_inj && w_inj->present) ? w_inj : NULL);
+            int has_nx_inj = (w_nx != NULL) ? 1 : 0;
+            int w_mode     = (has_nx_inj && w_nx->qtype == QWEN4_GGML_BF16) ? 1 : 0;
+            int64_t nx_off = merged_bf ? ((w_mode == 1) ? (256LL * 4096LL) : (256LL * 8192LL)) : 0;
+            int64_t nx_cnt = merged_bf ? ((w_mode == 1) ? (260LL * 4096LL) : (260LL * 8192LL))
+                                       : ((w_mode == 1) ? (4LL * 4096LL)   : (4LL * 8192LL));
+            float inv_hc   = 1.0f / (float)hc;
+            float nx_sc    = has_nx_inj ? (w_nx->pre_scaled_inv_hc ? 1.0f : inv_hc) : inv_hc;
+            int fg         = (apply_prev_combine ? 3 : 0) | (has_nx_inj << 2) | (w_mode << 5);
+            PcBuffer gctrl     = s->cur_gate_ctrl ? s->cur_gate_ctrl : s->d_always_one;
+            PcBuffer inj_in    = apply_prev_combine ? d_prev_inj       : s->d_hc_inject;
+            PcBuffer blk_in    = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
+            PcBuffer inj_out_g = d_inj_out ? d_inj_out : s->d_hc_inject;
+            PcArg acng[20] = {
+                a_int(n_tokens), a_int(fg), a_int(nx_off), a_f32(hp->rms_eps), a_f32(nx_sc),
+                a_view(gctrl,            0, 1),
+                a_view(inj_in,           0, (int64_t)n_tokens * hc),
+                a_view(blk_in,           0, (int64_t)n_tokens * n_embd),
+                a_view(s->d_always_one,  0, 1),
+                a_view(s->d_always_one,  0, 1),
+                a_view(s->d_always_one,  0, 1),
+                a_view(*io_res_cur,      0, (int64_t)n_tokens * hc_dim),
+                a_view(d_w_norm,         0, hc_dim),
+                (has_nx_inj && w_mode == 0) ? a_view(w_nx->dev, 0, nx_cnt) : a_view(s->d_always_one, 0, 1),
+                (has_nx_inj && w_mode == 1) ? a_view(w_nx->dev, 0, nx_cnt) : a_view(s->d_always_one, 0, 1),
+                a_view(s->d_always_one,  0, 1),
+                a_view(s->d_hc_xn,       0, (int64_t)n_tokens * hc_dim),
+                a_view(s->d_always_one,  0, 1),
+                a_view(s->d_always_one,  0, 1),
+                a_view(inj_out_g,        0, (int64_t)n_tokens * hc)
+            };
+            if (q4_call(s, Q4K_HC_COMBINE_NORM_GATE, n_tokens, 20, acng)) return 1;
+            float sc_dn = w_dn_256.pre_scaled_inv_hc ? 1.0f : inv_hc;
+            if (q4_launch_mm(s, &w_dn_256, s->d_hc_xn, 0, s->d_hc_down_buf, 0, n_tokens, sc_dn, 0)) return 1;
+            int64_t tot = (int64_t)n_tokens * lr;
+            PcArg asplit[8] = {
+                a_int(tot), a_int(lr), a_int(lr), a_int(hc), a_int(0),
+                a_view(s->d_hc_down_buf, 0, tot),
+                a_view(s->d_hc_lo, 0, tot),
+                a_view(s->d_hc_inject, 0, (int64_t)n_tokens * hc)
+            };
+            if (q4_call(s, Q4K_HC_SILU_SPLIT, tot, 8, asplit)) return 1;
+            if (q4_launch_mm(s, w_up, s->d_hc_lo, 0, s->d_hc_gate, 0, n_tokens, 1.0f, 0)) return 1;
+            int64_t mix_tot = (int64_t)n_tokens * n_embd;
+            PcArg amix[6] = {
+                a_int(mix_tot), a_int(n_embd), a_int(hc),
+                a_view(s->d_hc_xn, 0, (int64_t)n_tokens * hc_dim),
+                a_view(s->d_hc_gate, 0, (int64_t)n_tokens * hc_dim),
+                a_view(d_mixed_out, 0, mix_tot)
+            };
+            Q4KId mix_kid = (w_up && w_up->is_q8s == 2) ? Q4K_HC_MIX_GATE_T : Q4K_HC_MIX_GATE;
+            int rc = q4_call(s, mix_kid, mix_tot, 6, amix);
+            if (!rc && !s->is_safetensors_bundle && (n_embd & 31) == 0) {
+                rc = q4_ensure_x_q8(s, d_mixed_out, 0, n_embd, n_tokens, NULL);
+            }
+            return rc;
+        }
+    }
     if (apply_prev_combine) {
         if (q4_run_hc_combine(s, n_tokens, *io_res_cur, d_prev_inj, d_prev_block_out, *io_res_alt)) return 1;
         PcBuffer sw = *io_res_cur;

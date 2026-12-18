@@ -201,6 +201,99 @@ q4_hc_combine :: (hc: int, n_embd: int, tokens: int, residual: [] const f32, blo
     return Q4HcResult.{written = total};
 }
 
+q4_hc_combine_norm_gate_work_count :: (hc: int, n_embd: int, tokens: int, has_next_inject: bool) -> int #effects(all) {
+    hc_dim := hc * n_embd;
+    gate_need := ifx has_next_inject then tokens * hc else 0;
+    return 2 * tokens * hc_dim + gate_need;
+}
+
+q4_hc_combine_norm_gate :: (hc: int, n_embd: int, tokens: int, eps: f32,
+        apply_combine: bool, has_gate_in: bool, has_next_inject: bool,
+        residual: [] const f32, block_out: [] const f32, normed_prev: [] const f32,
+        gate_in: [] const f32, w_inject: [] const f32, w_norm: [] const f32,
+        next_w_inject: [] const f32, combined_out: [] f32, norm_out: [] f32,
+        gate_out: [] f32, work: [] f32, overlap: bool) -> Q4HcResult #export_c #effects(all) {
+    if !q4_hc_stream_valid(hc, n_embd) || !q4_hc_tokens_valid(tokens) {
+        return Q4HcResult.{status = Q4HcStatus.shape};
+    }
+    if !(psionic_tensor_finite_bits(f32_bits(eps)) && eps > 0) {
+        return Q4HcResult.{status = Q4HcStatus.shape};
+    }
+    hc_dim := hc * n_embd;
+    total := tokens * hc_dim;
+    blk_need := ifx apply_combine then tokens * n_embd else 0;
+    gin_need := ifx apply_combine && has_gate_in then tokens * hc else 0;
+    nprev_need := ifx apply_combine && !has_gate_in then total else 0;
+    winj_need := ifx apply_combine && !has_gate_in then hc * hc_dim else 0;
+    nx_w_need := ifx has_next_inject then hc * hc_dim else 0;
+    gout_need := ifx has_next_inject then tokens * hc else 0;
+    work_need := q4_hc_combine_norm_gate_work_count(hc, n_embd, tokens, has_next_inject);
+    if residual.count != total || block_out.count != blk_need || normed_prev.count != nprev_need ||
+            gate_in.count != gin_need || w_inject.count != winj_need || w_norm.count != hc_dim ||
+            next_w_inject.count != nx_w_need || combined_out.count < total || norm_out.count < total ||
+            gate_out.count < gout_need || work.count < work_need {
+        return Q4HcResult.{status = Q4HcStatus.capacity};
+    }
+    if overlap { return Q4HcResult.{status = Q4HcStatus.alias}; }
+    if q4_hc_data_status(residual) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(block_out) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(normed_prev) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(gate_in) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(w_inject) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(w_norm) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+    if q4_hc_data_status(next_w_inject) != Q4HcStatus.ok { return Q4HcResult.{status = Q4HcStatus.number}; }
+
+    comb_stage := work[0 ..< total];
+    norm_stage := work[total ..< 2 * total];
+    gate_stage := work[2 * total ..< 2 * total + gout_need];
+
+    for t: 0..<tokens {
+        t_off := t * hc_dim;
+        if apply_combine {
+            for st: 0..<hc {
+                inj_v: f32 = 0;
+                if has_gate_in {
+                    inj_v = gate_in[t * hc + st];
+                } else {
+                    acc_g: PsionicAccumulator;
+                    for c: 0..<hc_dim {
+                        acc_g = psionic_ops_accumulate(acc_g, f64(w_inject[st * hc_dim + c]) * f64(normed_prev[t_off + c]));
+                    }
+                    g_val := psionic_ops_total(acc_g) / f64(hc);
+                    if !psionic_ops_fits_f32(g_val) { return Q4HcResult.{status = Q4HcStatus.arithmetic}; }
+                    inj_v = f32(g_val);
+                }
+                w := f32(2 * q4_hc_sigmoid(f64(inj_v)));
+                base := t_off + st * n_embd;
+                for d: 0..<n_embd {
+                    val := f64(residual[base + d]) + f64(w) * f64(block_out[t * n_embd + d]);
+                    if !q4_hc_put(val, comb_stage, base + d) { return Q4HcResult.{status = Q4HcStatus.arithmetic}; }
+                }
+            }
+        } else {
+            for c: 0..<hc_dim { comb_stage[t_off + c] = residual[t_off + c]; }
+        }
+        if !q4_hc_norm_streams(hc, n_embd, eps, comb_stage[t_off ..< t_off + hc_dim], w_norm, norm_stage[t_off ..< t_off + hc_dim]) {
+            return Q4HcResult.{status = Q4HcStatus.arithmetic};
+        }
+        if has_next_inject {
+            for st: 0..<hc {
+                acc_n: PsionicAccumulator;
+                for c: 0..<hc_dim {
+                    acc_n = psionic_ops_accumulate(acc_n, f64(next_w_inject[st * hc_dim + c]) * f64(norm_stage[t_off + c]));
+                }
+                if !q4_hc_put(psionic_ops_total(acc_n) / f64(hc), gate_stage, t * hc + st) {
+                    return Q4HcResult.{status = Q4HcStatus.arithmetic};
+                }
+            }
+        }
+    }
+    for i: 0..<total { combined_out[i] = comb_stage[i]; }
+    for i: 0..<total { norm_out[i] = norm_stage[i]; }
+    for i: 0..<gout_need { gate_out[i] = gate_stage[i]; }
+    return Q4HcResult.{written = total};
+}
+
 #test "Qwen4-35B-A3B hyper-connection dimensions and all shape endpoints are admitted safely" {
     q4 := Q4HcShape.{n_embd = 2048, hc = 4, hc_lowrank = 256, eps = 0.000001f32};
     #assert q4_hc_valid(q4) && q4_hc_dim(q4) == 8192 && q4_hc_mix_work_count(q4, 3, true) == 22796 && q4_hc_mix_work_count(q4, 3, false) == 22784;
@@ -367,4 +460,177 @@ q4_hc_combine :: (hc: int, n_embd: int, tokens: int, residual: [] const f32, blo
     res_big := [2] f32.[huge, huge]; bo_big := [1] f32.[huge];
     #assert q4_hc_combine(2, 1, 1, res_big[..], bo_big[..], inj[0..<2], co[..], cw[..], false).status == Q4HcStatus.arithmetic;
     for v: co { #assert v == -7; }
+}
+
+#test "hc_combine_norm_gate carried ping-pong chain is 0-ULP bit-identical to unfused hc_mix + hc_combine + grouped_norm" {
+    // 3 tokens x 4 streams x 3 n_embd (hc_dim = 12, tokens * hc = 12, total = 36) across 3 sublayers (attn -> ffn -> output_hc)
+    s := Q4HcShape.{n_embd = 3, hc = 4, hc_lowrank = 2, eps = 0.00001f32};
+    #assert q4_hc_combine_norm_gate_work_count(4, 3, 3, true) == 84;
+    #assert q4_hc_combine_norm_gate_work_count(4, 3, 3, false) == 72;
+
+    res0: [36] f32; bo0: [9] f32; bo1: [9] f32;
+    wn0: [12] f32; wn1: [12] f32; wn2: [12] f32;
+    wd0: [24] f32; wu0: [24] f32; wi0: [48] f32;
+    wd1: [24] f32; wu1: [24] f32; wi1: [48] f32;
+    for i: 0..<36 { res0[i] = f32(((i + 3) * 19 + 7) % 23 - 11) * 0.125f32; }
+    for i: 0..<9 {
+        bo0[i] = f32(((i + 5) * 13 + 3) % 17 - 8) * 0.25f32;
+        bo1[i] = f32(((i + 9) * 11 + 1) % 19 - 9) * 0.25f32;
+    }
+    for i: 0..<12 {
+        wn0[i] = 0.75f32 + f32(i % 5) * 0.125f32;
+        wn1[i] = 0.50f32 + f32((i + 2) % 5) * 0.125f32;
+        wn2[i] = 1.00f32 + f32((i + 4) % 5) * 0.125f32;
+    }
+    for i: 0..<24 {
+        wd0[i] = f32((i * 7 + 3) % 13 - 6) * 0.125f32;
+        wu0[i] = f32((i * 11 + 5) % 13 - 6) * 0.125f32;
+        wd1[i] = f32((i * 5 + 9) % 13 - 6) * 0.125f32;
+        wu1[i] = f32((i * 13 + 1) % 13 - 6) * 0.125f32;
+    }
+    for i: 0..<48 {
+        wi0[i] = f32((i * 17 + 5) % 19 - 9) * 0.125f32;
+        wi1[i] = f32((i * 23 + 7) % 19 - 9) * 0.125f32;
+    }
+
+    // Unfused reference chain
+    ref_m0: [9] f32; ref_inj0: [12] f32; ref_wk_m: [64] f32;
+    ref_n0: [36] f32; ref_c1: [36] f32; ref_n1: [36] f32; ref_m1: [9] f32; ref_inj1: [12] f32;
+    ref_c2: [36] f32; ref_n2: [36] f32; ref_wk36: [36] f32;
+    #assert q4_hc_grouped_norm(4, 3, 3, s.eps, res0[..], wn0[..], ref_n0[..], ref_wk36[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_mix(s, 3, true, res0[..], wn0[..], wd0[..], wu0[..], wi0[..], ref_m0[..], ref_inj0[..], ref_wk_m[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_combine(4, 3, 3, res0[..], bo0[..], ref_inj0[..], ref_c1[..], ref_wk36[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_grouped_norm(4, 3, 3, s.eps, ref_c1[..], wn1[..], ref_n1[..], ref_wk36[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_mix(s, 3, true, ref_c1[..], wn1[..], wd1[..], wu1[..], wi1[..], ref_m1[..], ref_inj1[..], ref_wk_m[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_combine(4, 3, 3, ref_c1[..], bo1[..], ref_inj1[..], ref_c2[..], ref_wk36[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_grouped_norm(4, 3, 3, s.eps, ref_c2[..], wn2[..], ref_n2[..], ref_wk36[..], false).status == Q4HcStatus.ok;
+
+    // Fused ping-pong chain: S0 (apply_combine=false, has_next_inject=true) -> S1 (carried gate_a -> gate_b) -> S2 output_hc (has_next_inject=false)
+    z0: [1] f32; empty := z0[0..<0];
+    comb0: [37] f32; norm0: [37] f32; gate_a: [13] f32; gate_b: [13] f32; fwk: [84] f32;
+    comb0[36] = -9; norm0[36] = -9; gate_a[12] = -9; gate_b[12] = -9;
+    r0 := q4_hc_combine_norm_gate(4, 3, 3, s.eps, false, false, true, res0[..], empty[..], empty[..], empty[..], empty[..], wn0[..], wi0[..], comb0[..], norm0[..], gate_a[..], fwk[..], false);
+    #assert r0.status == Q4HcStatus.ok && r0.written == 36 && comb0[36] == -9 && norm0[36] == -9 && gate_a[12] == -9;
+    for i: 0..<36 { #assert f32_bits(comb0[i]) == f32_bits(res0[i]) && f32_bits(norm0[i]) == f32_bits(ref_n0[i]); }
+    for i: 0..<12 { #assert f32_bits(gate_a[i]) == f32_bits(ref_inj0[i]); }
+
+    comb1: [36] f32; norm1: [36] f32;
+    r1 := q4_hc_combine_norm_gate(4, 3, 3, s.eps, true, true, true, comb0[0..<36], bo0[..], empty[..], gate_a[0..<12], empty[..], wn1[..], wi1[..], comb1[..], norm1[..], gate_b[..], fwk[..], false);
+    #assert r1.status == Q4HcStatus.ok && r1.written == 36 && gate_b[12] == -9;
+    for i: 0..<36 { #assert f32_bits(comb1[i]) == f32_bits(ref_c1[i]) && f32_bits(norm1[i]) == f32_bits(ref_n1[i]); }
+    for i: 0..<12 { #assert f32_bits(gate_b[i]) == f32_bits(ref_inj1[i]); }
+
+    // Uncarried fallback (has_gate_in = false, reading norm0 + wi0) is also 0-ULP bit-identical!
+    comb1_fb: [36] f32; norm1_fb: [36] f32; gate_b_fb: [12] f32;
+    r1_fb := q4_hc_combine_norm_gate(4, 3, 3, s.eps, true, false, true, comb0[0..<36], bo0[..], norm0[0..<36], empty[..], wi0[..], wn1[..], wi1[..], comb1_fb[..], norm1_fb[..], gate_b_fb[..], fwk[..], false);
+    #assert r1_fb.status == Q4HcStatus.ok && r1_fb.written == 36;
+    for i: 0..<36 { #assert f32_bits(comb1_fb[i]) == f32_bits(comb1[i]) && f32_bits(norm1_fb[i]) == f32_bits(norm1[i]); }
+    for i: 0..<12 { #assert f32_bits(gate_b_fb[i]) == f32_bits(gate_b[i]); }
+
+    // Final output_hc (has_next_inject = false) does not touch gate_out
+    comb2: [36] f32; norm2: [36] f32; untouched_gate := [1] f32.[-11];
+    r2 := q4_hc_combine_norm_gate(4, 3, 3, s.eps, true, true, false, comb1[..], bo1[..], empty[..], gate_b[0..<12], empty[..], wn2[..], empty[..], comb2[..], norm2[..], untouched_gate[0..<0], fwk[0..<72], false);
+    #assert r2.status == Q4HcStatus.ok && r2.written == 36 && untouched_gate[0] == -11;
+    for i: 0..<36 { #assert f32_bits(comb2[i]) == f32_bits(ref_c2[i]) && f32_bits(norm2[i]) == f32_bits(ref_n2[i]); }
+
+    // Also verify apply_combine = false with has_gate_in = true requires empty block_out & gate_in
+    r0_gi := q4_hc_combine_norm_gate(4, 3, 3, s.eps, false, true, false, res0[..], empty[..], empty[..], empty[..], empty[..], wn0[..], empty[..], comb2[..], norm2[..], empty[..], fwk[0..<72], false);
+    #assert r0_gi.status == Q4HcStatus.ok && r0_gi.written == 36;
+}
+
+#forall "hc_combine_norm_gate carried gate matches fallback w_inject dot bit-for-bit" a: -2..<3, b: -2..<3 {
+    res := [4] f32.[f32(a) + 0.5f32, f32(-a) - 0.25f32, f32(b) - 0.5f32, f32(a + b) + 0.75f32];
+    bo := [2] f32.[f32(b) * 0.5f32, f32(a - b) * 0.25f32];
+    wn0 := [4] f32.[1.25f32, 0.75f32, 1.5f32, 0.5f32];
+    wn1 := [4] f32.[0.5f32, 1.25f32, 0.75f32, 1.5f32];
+    wi0 := [8] f32.[0.5f32, -0.25f32, 0.75f32, 0.125f32, -0.5f32, 0.25f32, -0.125f32, 0.5f32];
+    wi1 := [8] f32.[-0.25f32, 0.5f32, -0.5f32, 0.25f32, 0.75f32, -0.125f32, 0.25f32, -0.5f32];
+    z0: [1] f32; empty := z0[0..<0]; c0: [4] f32; n0: [4] f32; g0: [2] f32; wk: [10] f32;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.001f32, false, false, true, res[..], empty[..], empty[..], empty[..], empty[..], wn0[..], wi0[..], c0[..], n0[..], g0[..], wk[..], false).status == Q4HcStatus.ok;
+    c1a: [4] f32; n1a: [4] f32; g1a: [2] f32;
+    c1b: [4] f32; n1b: [4] f32; g1b: [2] f32;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.001f32, true, true, true, c0[..], bo[..], empty[..], g0[..], empty[..], wn1[..], wi1[..], c1a[..], n1a[..], g1a[..], wk[..], false).status == Q4HcStatus.ok;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.001f32, true, false, true, c0[..], bo[..], n0[..], empty[..], wi0[..], wn1[..], wi1[..], c1b[..], n1b[..], g1b[..], wk[..], false).status == Q4HcStatus.ok;
+    for i: 0..<4 { #assert f32_bits(c1a[i]) == f32_bits(c1b[i]) && f32_bits(n1a[i]) == f32_bits(n1b[i]); }
+    for i: 0..<2 { #assert f32_bits(g1a[i]) == f32_bits(g1b[i]); }
+}
+
+#test "hc_combine_norm_gate refuses bad shapes, capacities, alias, NaNs, and arithmetic overflows without partial writes" {
+    huge := f32_from_bits(0x7f7fffff);
+    inf := f32_from_bits(0x7f800000);
+    nan := f32_from_bits(0x7fc00001);
+    z0: [1] f32; empty := z0[0..<0];
+    res := [5] f32.[1, 0, 1, 0, 0];
+    bo := [3] f32.[1, 0, 0];
+    np := [5] f32.[1, 0, 1, 0, 0];
+    gin := [3] f32.[0, 0, 0];
+    wi := [9] f32.[1, 1, 1, 1, 1, 1, 1, 1, 0];
+    wn := [5] f32.[1, 1, 1, 1, 0];
+    nwi := [9] f32.[1, 1, 1, 1, 1, 1, 1, 1, 0];
+    co := [4] f32.[-7, -7, -7, -7];
+    no := [4] f32.[-7, -7, -7, -7];
+    go := [2] f32.[-7, -7];
+    wk: [10] f32;
+
+    // Shape & eps checks
+    #assert q4_hc_combine_norm_gate(1, 2, 1, 1, false, false, false, res[0..<2], empty[..], empty[..], empty[..], empty[..], wn[0..<2], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 0, 1, 1, false, false, false, empty[..], empty[..], empty[..], empty[..], empty[..], empty[..], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 2, 0, 1, false, false, false, empty[..], empty[..], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0, false, false, false, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, -1, false, false, false, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, inf, false, false, false, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, nan, false, false, false, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[..], false).status == Q4HcStatus.shape;
+
+    // Capacity checks across all input/output slices (carried and fallback modes)
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<3], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<5], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<1], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<3], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, false, false, false, res[0..<4], bo[0..<1], empty[..], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[0..<8], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, false, true, false, res[0..<4], empty[..], empty[..], gin[0..<1], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[0..<8], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, false, false, false, res[0..<4], empty[..], np[0..<1], empty[..], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[0..<8], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, false, false, false, res[0..<4], empty[..], empty[..], empty[..], wi[0..<1], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[0..<8], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], np[0..<1], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<1], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<3], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], wi[0..<1], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<3], empty[..], wi[0..<8], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<5], empty[..], wi[0..<8], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<4], gin[0..<1], wi[0..<8], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<4], empty[..], wi[0..<7], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<4], empty[..], wi[0..<9], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<3], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<5], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<7], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<9], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, false, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<1], co[..], no[..], empty[..], wk[0..<8], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[0..<3], no[..], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[0..<3], go[..], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[0..<1], wk[..], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[0..<9], false).status == Q4HcStatus.capacity;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, false, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], empty[..], co[..], no[..], empty[..], wk[0..<7], false).status == Q4HcStatus.capacity;
+
+    // Alias & NaN checks across all 7 input arrays
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], true).status == Q4HcStatus.alias;
+    bad4 := [4] f32.[1, nan, 1, 1]; bad2 := [2] f32.[0, nan]; bad8 := [8] f32.[1, 1, 1, nan, 1, 1, 1, 1];
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, bad4[..], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bad2[..], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], bad4[..], empty[..], wi[0..<8], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], bad2[..], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, false, true, res[0..<4], bo[0..<2], np[0..<4], empty[..], bad8[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], bad4[..], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 1, true, true, true, res[0..<4], bo[0..<2], empty[..], gin[0..<2], empty[..], wn[0..<4], bad8[..], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.number;
+
+    // Arithmetic overflow at fallback w_inject, combine, norm, and next_w_inject without partial writes
+    np_big := [4] f32.[1e25f32, 1e25f32, 1, 1]; wi_big := [8] f32.[1e20f32, 1e20f32, 1, 1, 1, 1, 1, 1];
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.25f32, true, false, true, res[0..<4], bo[0..<2], np_big[..], empty[..], wi_big[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.arithmetic;
+    res_ov := [4] f32.[huge, 0, 0, 0]; bo_ov := [2] f32.[huge, 0];
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.25f32, true, true, true, res_ov[..], bo_ov[..], empty[..], gin[0..<2], empty[..], wn[0..<4], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.arithmetic;
+    wn_ov := [4] f32.[huge, 1, 1, 1];
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.25f32, false, false, true, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn_ov[..], nwi[0..<8], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.arithmetic;
+    wn_med := [4] f32.[1e25f32, 1e25f32, 1e25f32, 1e25f32];
+    #assert q4_hc_combine_norm_gate(2, 2, 1, 0.25f32, false, false, true, res[0..<4], empty[..], empty[..], empty[..], empty[..], wn_med[..], wi_big[..], co[..], no[..], go[..], wk[..], false).status == Q4HcStatus.arithmetic;
+    for v: co { #assert v == -7; }
+    for v: no { #assert v == -7; }
+    for v: go { #assert v == -7; }
 }
