@@ -1,0 +1,2697 @@
+// Mistral 5 (NemoChonk) high-throughput NVIDIA CUDA compute kernels.
+// Compiled via `./vendor/coax/coax/bin/coax cuda psionic/lib/nemochonk/cuda-kernels.coax`
+// and dispatched via `psionic/platform/cuda-host.c`.
+
+#load "@coax/compute/mma.coax";
+
+NC_NT64  :: 64;
+NC_NT128 :: 128;
+NC_NT256 :: 256;
+NC_NEG_INF :: -300000000000000000000000000000000000000.0f32;
+
+nc_max :: (a:f32, b:f32) -> f32 {
+    return ifx a > b then a else b;
+}
+
+nc_bf16 :: (h:u16) -> f32 #effects(all) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+nc_bf16_lo :: (u:u32) -> f32 #effects(all) {
+    return f32_from_bits(u << 16);
+}
+
+nc_bf16_hi :: (u:u32) -> f32 #effects(all) {
+    return f32_from_bits(u & cast(u32)0xffff0000);
+}
+
+nc_f32_to_bf16 :: (x:f32) -> u16 #effects(all) {
+    u := f32_bits(x);
+    if (u & cast(u32)0x7f800000) == cast(u32)0x7f800000 { return cast(u16)(u >> 16); }
+    r := add_wrap(u, add_wrap(cast(u32)0x7fff, (u >> 16) & 1));
+    return cast(u16)(r >> 16);
+}
+
+nc_pack2_bf16 :: (x0:f32, x1:f32) -> u32 #effects(all) {
+    return cast(u32)nc_f32_to_bf16(x0) | (cast(u32)nc_f32_to_bf16(x1) << 16);
+}
+
+nc_fp16 :: (h:u32) -> f32 #effects(all) {
+    return cu_f16_to_f32(h & 65535);
+}
+
+nc_f32_to_fp16 :: (x:f32) -> u16 #effects(all) {
+    bits := f32_bits(x);
+    sign := (bits >> 16) & 0x8000;
+    e := (bits >> 23) & 255;
+    m := bits & 0x7fffff;
+    if e == 255 {
+        return cast(u16)(sign | 0x7c00 | (ifx m != 0 then cast(u32)0x200 else cast(u32)0));
+    }
+    if e >= 143 { return cast(u16)(sign | 0x7c00); }
+    if e >= 113 {
+        h := ((e - 112) << 10) | (m >> 13);
+        rest := m & 0x1fff;
+        if rest > 0x1000 || (rest == 0x1000 && (h & 1) != 0) { h += 1; }
+        return cast(u16)(sign | h);
+    }
+    if e < 102 { return cast(u16)sign; }
+    full := m | 0x800000;
+    shift := 126 - e;
+    h := full >> shift;
+    rest := full & ((cast(u32)1 << shift) - 1);
+    half := cast(u32)1 << (shift - 1);
+    if rest > half || (rest == half && (h & 1) != 0) { h += 1; }
+    return cast(u16)(sign | h);
+}
+
+nc_warp_sum :: (v_in:f32) -> f32 #effects(all) {
+    v := v_in;
+    v += cu_shfl_xor_f32(v, 16);
+    v += cu_shfl_xor_f32(v, 8);
+    v += cu_shfl_xor_f32(v, 4);
+    v += cu_shfl_xor_f32(v, 2);
+    v += cu_shfl_xor_f32(v, 1);
+    return v;
+}
+
+nc_warp_max :: (v_in:f32) -> f32 #effects(all) {
+    v := v_in;
+    t16 := cu_shfl_xor_f32(v, 16); if t16 > v { v = t16; }
+    t8  := cu_shfl_xor_f32(v, 8);  if t8  > v { v = t8;  }
+    t4  := cu_shfl_xor_f32(v, 4);  if t4  > v { v = t4;  }
+    t2  := cu_shfl_xor_f32(v, 2);  if t2  > v { v = t2;  }
+    t1  := cu_shfl_xor_f32(v, 1);  if t1  > v { v = t1;  }
+    return v;
+}
+
+nc_round_s8_byte :: (x:f32) -> u32 #effects(all) {
+    v := x;
+    if v > 127.0f32 { v = 127.0f32; }
+    if v < -127.0f32 { v = -127.0f32; }
+    ri := ifx v >= 0.0f32 then cast(int)(v + 0.5f32) else -cast(int)(-v + 0.5f32);
+    return cast(u32)(ri & 255);
+}
+
+nc_round_u4_nib :: (x:f32) -> u32 #effects(all) {
+    v := x + 8.0f32;
+    if v <= 0.0f32 { return 0; }
+    if v >= 15.0f32 { return 15; }
+    return cast(u32)(v + 0.5f32) & 15;
+}
+
+// Convert 4 packed unsigned 4-bit nibbles `u4 in [0..15]` (at bits 0..3, 8..11, 16..19, 24..27)
+// into 4 exact two's-complement signed s8 bytes `(u4 - 8) in [-8..+7]` for cu_dp4a.
+nc_s8x4_from_u4x4 :: (u:u32) -> u32 #effects(all) {
+    b7 := u & cast(u32)0x07070707;
+    n3 := ((u ^ cast(u32)0x08080808) & cast(u32)0x08080808) >> 3;
+    return b7 | (n3 * cast(u32)0xf8);
+}
+
+// Exact kvalues_iq4nl = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+nc_iq4_s8_byte :: (q:u32) -> u32 #effects(all) {
+    idx := q & 15;
+    if idx < 8 {
+        return cast,trunc(u32)(cast(u64)0xf6eaddcfbfad9881 >> (cast(u64)idx * 8)) & 255;
+    }
+    return cast,trunc(u32)(cast(u64)0x7159453526190d01 >> (cast(u64)(idx - 8) * 8)) & 255;
+}
+
+nc_iq4_s8x4 :: (u:u32) -> u32 #effects(all) {
+    b0 := nc_iq4_s8_byte(u);
+    b1 := nc_iq4_s8_byte(u >> 8);
+    b2 := nc_iq4_s8_byte(u >> 16);
+    b3 := nc_iq4_s8_byte(u >> 24);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+nc_iq4_lut :: (q:u32) -> f32 #effects(all) {
+    b := nc_iq4_s8_byte(q);
+    return f32(s32(cast,trunc(s8)b));
+}
+
+nc_iq4nl_nearest :: (x:f32) -> u32 {
+    if x < -4.5f32 {
+        if x < -57.0f32 {
+            if x < -93.5f32 { return ifx x < -115.5f32 then 0 else 1; }
+            return ifx x < -74.0f32 then 2 else 3;
+        }
+        if x < -28.5f32 { return ifx x < -42.0f32 then 4 else 5; }
+        return ifx x < -16.0f32 then 6 else 7;
+    }
+    if x < 45.5f32 {
+        if x < 19.0f32 { return ifx x < 7.0f32 then 8 else 9; }
+        return ifx x < 31.5f32 then 10 else 11;
+    }
+    if x < 79.0f32 { return ifx x < 61.0f32 then 12 else 13; }
+    return ifx x < 101.0f32 then 14 else 15;
+}
+
+nc_sigmoid :: (x:f32) -> f32 {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+nc_silu :: (x:f32) -> f32 {
+    return x * nc_sigmoid(x);
+}
+
+nc_softplus :: (x:f32) -> f32 {
+    if x > 20.0f32 { return x; }
+    if x < -20.0f32 { return exp(x); }
+    return log(1.0f32 + exp(x));
+}
+
+nc_tanh :: (x:f32) -> f32 {
+    if x > 10.0f32 { return 1.0f32; }
+    if x < -10.0f32 { return -1.0f32; }
+    e2 := exp(2.0f32 * x);
+    return (e2 - 1.0f32) / (e2 + 1.0f32);
+}
+
+nc_clamped_relu2 :: (x:f32, clamp_scale:f32) -> f32 {
+    if x <= 0.0f32 { return 0.0f32; }
+    c := clamp_scale * nc_tanh(x / clamp_scale);
+    return c * c;
+}
+
+nc_e2m1_x2 :: (nib:u32) -> f32 #effects(all) {
+    m2 := f32((cast(u32)0xC8643210 >> ((nib & 7) << 2)) & 15);
+    return f32_from_bits(f32_bits(m2) | ((nib & 8) << 28));
+}
+
+nc_ue8m0_half :: (e:u32) -> f32 #effects(all) {
+    if e == 0 { return f32_from_bits(0x00200000); }
+    if e >= 255 { return 0.0f32; }
+    return 0.5f32 * f32_from_bits(e << 23);
+}
+
+nc_f32_to_ord :: (x:f32) -> u32 #effects(all) {
+    b := f32_bits(x);
+    return ifx (b & cast(u32)0x80000000) != 0 then (b ^ cast(u32)0xffffffff) else (b ^ cast(u32)0x80000000);
+}
+
+// ---- 0a. GPU Startup BF16 -> Q8S Quantizer (pc_launch_warps: warps = n_blocks, block = 128) ----
+nc_quant_bf16_q8s :: (
+    item:int, n_blocks:int, src_u16_off:int, dst_blk_off:int,
+    w_bf16:[]u16, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    if item < n_blocks {
+        sbase := src_u16_off + item * 32;
+        dblk  := dst_blk_off + item;
+        qbase := dblk * 8;
+        for lane:0..<32 {
+            v0:f32 = 0.0f32; v1:f32 = 0.0f32; v2:f32 = 0.0f32; v3:f32 = 0.0f32;
+            lmax:f32 = 0.0f32;
+            if lane < 8 {
+                off := sbase + lane * 4;
+                v0 = nc_bf16(w_bf16[off]);
+                v1 = nc_bf16(w_bf16[off + 1]);
+                v2 = nc_bf16(w_bf16[off + 2]);
+                v3 = nc_bf16(w_bf16[off + 3]);
+                a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+                m01 := ifx a0 > a1 then a0 else a1;
+                m23 := ifx a2 > a3 then a2 else a3;
+                lmax = ifx m01 > m23 then m01 else m23;
+            }
+            amax := nc_warp_max(lmax);
+            sc_u16 := nc_f32_to_fp16(amax * (1.0f32 / 127.0f32));
+            if lane == 0 { ds_out[dblk] = sc_u16; }
+            if lane < 8 {
+                sc := nc_fp16(cast(u32)sc_u16);
+                inv := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                b0 := nc_round_s8_byte(v0 * inv);
+                b1 := nc_round_s8_byte(v1 * inv);
+                b2 := nc_round_s8_byte(v2 * inv);
+                b3 := nc_round_s8_byte(v3 * inv);
+                qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// ---- 0b. GPU Startup BF16 -> Q4S Quantizer (pc_launch_warps: warps = n_blocks, block = 128) ----
+nc_quant_bf16_q4s :: (
+    item:int, n_blocks:int, src_u16_off:int, dst_blk_off:int,
+    w_bf16:[]u16, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    if item < n_blocks {
+        sbase := src_u16_off + item * 32;
+        dblk  := dst_blk_off + item;
+        qbase := dblk * 4;
+        for lane:0..<32 {
+            v := nc_bf16(w_bf16[sbase + lane]);
+            s_need := ifx v >= 0.0f32 then (v * (1.0f32 / 7.0f32)) else ((-v) * (1.0f32 / 8.0f32));
+            d := nc_warp_max(s_need);
+            for _:0..<2 {
+                inv_d := ifx d > 0.0f32 then (1.0f32 / d) else 0.0f32;
+                yv := v * inv_d + 8.0f32;
+                qi := ifx yv <= 0.0f32 then 0 else (ifx yv >= 15.0f32 then 15 else (cast(int)(yv + 0.5f32) & 15));
+                qf := f32(qi - 8);
+                svx := nc_warp_sum(v * qf);
+                sxx := nc_warp_sum(qf * qf);
+                if sxx > 0.0f32 && svx > 0.0f32 { d = svx / sxx; }
+            }
+            sc_u16 := nc_f32_to_fp16(d);
+            if lane == 0 { ds_out[dblk] = sc_u16; }
+            if lane < 4 {
+                sc := nc_fp16(cast(u32)sc_u16);
+                inv := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                lo_off := sbase + lane * 4;
+                hi_off := lo_off + 16;
+                b0 := nc_round_u4_nib(nc_bf16(w_bf16[lo_off])     * inv) | (nc_round_u4_nib(nc_bf16(w_bf16[hi_off])     * inv) << 4);
+                b1 := nc_round_u4_nib(nc_bf16(w_bf16[lo_off + 1]) * inv) | (nc_round_u4_nib(nc_bf16(w_bf16[hi_off + 1]) * inv) << 4);
+                b2 := nc_round_u4_nib(nc_bf16(w_bf16[lo_off + 2]) * inv) | (nc_round_u4_nib(nc_bf16(w_bf16[hi_off + 2]) * inv) << 4);
+                b3 := nc_round_u4_nib(nc_bf16(w_bf16[lo_off + 3]) * inv) | (nc_round_u4_nib(nc_bf16(w_bf16[hi_off + 3]) * inv) << 4);
+                qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// ---- 0b2. GPU Startup BF16 -> IQ4S Quantizer (pc_launch_warps: warps = n_blocks, block = 128) ----
+nc_quant_bf16_iq4s :: (
+    item:int, n_blocks:int, src_u16_off:int, dst_blk_off:int,
+    w_bf16:[]u16, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    if item < n_blocks {
+        sbase := src_u16_off + item * 32;
+        dblk  := dst_blk_off + item;
+        qbase := dblk * 4;
+        for lane:0..<32 {
+            v := nc_bf16(w_bf16[sbase + lane]);
+            s_need := ifx v >= 0.0f32 then (v * (1.0f32 / 113.0f32)) else ((-v) * (1.0f32 / 127.0f32));
+            d0 := nc_warp_max(s_need);
+            inv0 := ifx d0 > 0.0f32 then (1.0f32 / d0) else 0.0f32;
+            lv0 := nc_iq4_lut(nc_iq4nl_nearest(v * inv0));
+            sum_vx := nc_warp_sum(v * lv0);
+            sum_xx := nc_warp_sum(lv0 * lv0);
+            d1 := ifx sum_xx > 0.0f32 && sum_vx > 0.0f32 then (sum_vx / sum_xx) else d0;
+            sc_u16 := nc_f32_to_fp16(d1);
+            if lane == 0 { ds_out[dblk] = sc_u16; }
+            if lane < 4 {
+                sc := nc_fp16(cast(u32)sc_u16);
+                inv := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                lo_off := sbase + lane * 4;
+                hi_off := lo_off + 16;
+                b0 := nc_iq4nl_nearest(nc_bf16(w_bf16[lo_off])     * inv) | (nc_iq4nl_nearest(nc_bf16(w_bf16[hi_off])     * inv) << 4);
+                b1 := nc_iq4nl_nearest(nc_bf16(w_bf16[lo_off + 1]) * inv) | (nc_iq4nl_nearest(nc_bf16(w_bf16[hi_off + 1]) * inv) << 4);
+                b2 := nc_iq4nl_nearest(nc_bf16(w_bf16[lo_off + 2]) * inv) | (nc_iq4nl_nearest(nc_bf16(w_bf16[hi_off + 2]) * inv) << 4);
+                b3 := nc_iq4nl_nearest(nc_bf16(w_bf16[lo_off + 3]) * inv) | (nc_iq4nl_nearest(nc_bf16(w_bf16[hi_off + 3]) * inv) << 4);
+                qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// ---- 0b3. GPU Startup MXFP4 -> IQ4S Expert Transcoder (pc_launch_warps: warps = total_blks, block = 128) ----
+nc_quant_mxfp4_iq4s :: (
+    item:int, n_experts:int, rows:int, cols:int, is_w1:int,
+    exp_desc:[]u32, sh0:[]u16, sh1:[]u16, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    ew  := rows * bpr;
+    eid := item / ew;
+    if eid < n_experts {
+        rem := item - eid * ew;
+        buf_id := exp_desc[eid * 5];
+        w_base := cast(int)(exp_desc[eid * 5 + (ifx is_w1 != 0 then 1 else 3)] & 0x3fffffff);
+        s_base := cast(int)(exp_desc[eid * 5 + (ifx is_w1 != 0 then 2 else 4)] & 0x3fffffff);
+        w_blk_hw := w_base + rem * 8;
+        shw      := s_base + (rem >> 1);
+        ssh      := cast(u32)((rem & 1) * 8);
+        qbase    := item * 4;
+
+        for lane:0..<32 {
+            whw := w_blk_hw + (lane >> 2);
+            nsh := cast(u32)((lane & 3) * 4);
+            wd:u32 = 0; swd:u32 = 0;
+            if buf_id == 0 {
+                wd = cast(u32)sh0[whw]; swd = cast(u32)sh0[shw];
+            } else {
+                wd = cast(u32)sh1[whw]; swd = cast(u32)sh1[shw];
+            }
+            sc_m := nc_ue8m0_half((swd >> ssh) & 255);
+            v := sc_m * nc_e2m1_x2((wd >> nsh) & 15);
+            s_need := ifx v >= 0.0f32 then (v * (1.0f32 / 113.0f32)) else ((-v) * (1.0f32 / 127.0f32));
+            d0 := nc_warp_max(s_need);
+            inv0 := ifx d0 > 0.0f32 then (1.0f32 / d0) else 0.0f32;
+            lv0 := nc_iq4_lut(nc_iq4nl_nearest(v * inv0));
+            sum_vx := nc_warp_sum(v * lv0);
+            sum_xx := nc_warp_sum(lv0 * lv0);
+            d1 := ifx sum_xx > 0.0f32 && sum_vx > 0.0f32 then (sum_vx / sum_xx) else d0;
+            sc_u16 := nc_f32_to_fp16(d1);
+            if lane == 0 { ds_out[item] = sc_u16; }
+            if lane < 4 {
+                sc := nc_fp16(cast(u32)sc_u16);
+                mul := ifx sc > 0.0f32 then (sc_m / sc) else 0.0f32;
+                w_lo:u32 = 0; w_hi:u32 = 0;
+                if buf_id == 0 {
+                    w_lo = cast(u32)sh0[w_blk_hw + lane];
+                    w_hi = cast(u32)sh0[w_blk_hw + 4 + lane];
+                } else {
+                    w_lo = cast(u32)sh1[w_blk_hw + lane];
+                    w_hi = cast(u32)sh1[w_blk_hw + 4 + lane];
+                }
+                b0 := nc_iq4nl_nearest(nc_e2m1_x2(w_lo & 15)         * mul) | (nc_iq4nl_nearest(nc_e2m1_x2(w_hi & 15)         * mul) << 4);
+                b1 := nc_iq4nl_nearest(nc_e2m1_x2((w_lo >> 4) & 15)  * mul) | (nc_iq4nl_nearest(nc_e2m1_x2((w_hi >> 4) & 15)  * mul) << 4);
+                b2 := nc_iq4nl_nearest(nc_e2m1_x2((w_lo >> 8) & 15)  * mul) | (nc_iq4nl_nearest(nc_e2m1_x2((w_hi >> 8) & 15)  * mul) << 4);
+                b3 := nc_iq4nl_nearest(nc_e2m1_x2((w_lo >> 12) & 15) * mul) | (nc_iq4nl_nearest(nc_e2m1_x2((w_hi >> 12) & 15) * mul) << 4);
+                qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// ---- 0c. Fast Activation Quantizers for cu_dp4a & cu_mma_bf16_16x8x16 ----
+// Quantizes strided [n_vecs, cols] f32 -> [n_vecs * (cols/4)] u32 + [n_vecs * (cols/32)] f32 scales.
+// pc_launch_warps: warps = n_vecs * (cols / 32), block = 128
+nc_quant_act_q8_strided :: (
+    item:int, n_vecs:int, cols:int, in_stride:int, in_off:int,
+    x_f32:[]f32, xq_qs:[]u32, xq_ds:[]f32
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    total := n_vecs * bpr;
+    if item < total {
+        v_idx := item / bpr;
+        blk   := item - v_idx * bpr;
+        sbase := v_idx * in_stride + in_off + blk * 32;
+        qbase := item * 8;
+        for lane:0..<32 {
+            val := x_f32[sbase + lane];
+            amax := nc_warp_max(abs(val));
+            sc := amax * (1.0f32 / 127.0f32);
+            if lane == 0 { xq_ds[item] = sc; }
+            if lane < 8 {
+                inv := ifx amax > 0.0f32 then (127.0f32 / amax) else 0.0f32;
+                o := sbase + lane * 4;
+                b0 := nc_round_s8_byte(x_f32[o]     * inv);
+                b1 := nc_round_s8_byte(x_f32[o + 1] * inv);
+                b2 := nc_round_s8_byte(x_f32[o + 2] * inv);
+                b3 := nc_round_s8_byte(x_f32[o + 3] * inv);
+                xq_qs[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// Packs [n_pairs * 2] f32 -> [n_pairs] u32 (two BF16 values per u32) for cu_mma_bf16_16x8x16.
+// pc_launch: items = n_pairs, block = 256
+nc_pack_bf16_u32 :: (item:int, n_pairs:int, x_f32:[]f32, out_u32:[]u32) #export_c #effects(all) {
+    if item < n_pairs {
+        i := item * 2;
+        out_u32[item] = nc_pack2_bf16(x_f32[i], x_f32[i + 1]);
+    }
+}
+
+// ---- 1a. Hardware dp4a Q8S Matvec (`nb = 1..8`, 2 rows/warp when nb <= 4) ----
+// pc_launch_warps: warps = (nb <= 4) ? ((rows + 1) / 2) : rows, block = 128
+nc_q8s_proj_nb :: (
+    item:int, rows:int, cols:int, nb:int,
+    qs:[]u32, ds:[]u16, xq_qs:[]u32, xq_ds:[]f32, out:[]f32
+) #export_c #effects(all) {
+    blocks := cols >> 5;
+    steps4 := (blocks + 3) >> 2;
+    two_r  := nb <= 4;
+    r0     := ifx two_r then (item * 2) else item;
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1     := ifx has_r1 then (r0 + 1) else r0;
+
+    if r0 < rows {
+        rb0 := r0 * blocks;
+        rb1 := r1 * blocks;
+        for lane:0..<32 {
+            sub := lane & 7;
+            brel := lane >> 3;
+            a00:f32=0; a01:f32=0; a02:f32=0; a03:f32=0;
+            a04:f32=0; a05:f32=0; a06:f32=0; a07:f32=0;
+            a10:f32=0; a11:f32=0; a12:f32=0; a13:f32=0;
+            for st:0..<steps4 {
+                b := st * 4 + brel;
+                if b < blocks {
+                    w0 := qs[(rb0 + b) * 8 + sub];
+                    sc0 := nc_fp16(cast(u32)ds[rb0 + b]);
+                    w1:u32 = 0; sc1:f32 = 0.0f32;
+                    if has_r1 {
+                        w1  = qs[(rb1 + b) * 8 + sub];
+                        sc1 = nc_fp16(cast(u32)ds[rb1 + b]);
+                    }
+                    x0 := xq_qs[b * 8 + sub];
+                    xs0 := xq_ds[b];
+                    a00 += sc0 * xs0 * f32(cu_dp4a(w0, x0, 0));
+                    if has_r1 { a10 += sc1 * xs0 * f32(cu_dp4a(w1, x0, 0)); }
+                    if nb > 1 {
+                        b1 := blocks + b; x1 := xq_qs[b1 * 8 + sub]; xs1 := xq_ds[b1];
+                        a01 += sc0 * xs1 * f32(cu_dp4a(w0, x1, 0));
+                        if has_r1 { a11 += sc1 * xs1 * f32(cu_dp4a(w1, x1, 0)); }
+                    }
+                    if nb > 2 {
+                        b2 := 2 * blocks + b; x2 := xq_qs[b2 * 8 + sub]; xs2 := xq_ds[b2];
+                        a02 += sc0 * xs2 * f32(cu_dp4a(w0, x2, 0));
+                        if has_r1 { a12 += sc1 * xs2 * f32(cu_dp4a(w1, x2, 0)); }
+                    }
+                    if nb > 3 {
+                        b3 := 3 * blocks + b; x3 := xq_qs[b3 * 8 + sub]; xs3 := xq_ds[b3];
+                        a03 += sc0 * xs3 * f32(cu_dp4a(w0, x3, 0));
+                        if has_r1 { a13 += sc1 * xs3 * f32(cu_dp4a(w1, x3, 0)); }
+                    }
+                    if !two_r {
+                        if nb > 4 { b4 := 4 * blocks + b; a04 += sc0 * xq_ds[b4] * f32(cu_dp4a(w0, xq_qs[b4 * 8 + sub], 0)); }
+                        if nb > 5 { b5 := 5 * blocks + b; a05 += sc0 * xq_ds[b5] * f32(cu_dp4a(w0, xq_qs[b5 * 8 + sub], 0)); }
+                        if nb > 6 { b6 := 6 * blocks + b; a06 += sc0 * xq_ds[b6] * f32(cu_dp4a(w0, xq_qs[b6 * 8 + sub], 0)); }
+                        if nb > 7 { b7 := 7 * blocks + b; a07 += sc0 * xq_ds[b7] * f32(cu_dp4a(w0, xq_qs[b7 * 8 + sub], 0)); }
+                    }
+                }
+            }
+            s00 := nc_warp_sum(a00);
+            if lane == 0 { out[r0] = s00; }
+            if has_r1 { s10 := nc_warp_sum(a10); if lane == 0 { out[r1] = s10; } }
+            if nb > 1 {
+                s01 := nc_warp_sum(a01); if lane == 0 { out[rows + r0] = s01; }
+                if has_r1 { s11 := nc_warp_sum(a11); if lane == 0 { out[rows + r1] = s11; } }
+            }
+            if nb > 2 {
+                s02 := nc_warp_sum(a02); if lane == 0 { out[2 * rows + r0] = s02; }
+                if has_r1 { s12 := nc_warp_sum(a12); if lane == 0 { out[2 * rows + r1] = s12; } }
+            }
+            if nb > 3 {
+                s03 := nc_warp_sum(a03); if lane == 0 { out[3 * rows + r0] = s03; }
+                if has_r1 { s13 := nc_warp_sum(a13); if lane == 0 { out[3 * rows + r1] = s13; } }
+            }
+            if !two_r {
+                if nb > 4 { s04 := nc_warp_sum(a04); if lane == 0 { out[4 * rows + r0] = s04; } }
+                if nb > 5 { s05 := nc_warp_sum(a05); if lane == 0 { out[5 * rows + r0] = s05; } }
+                if nb > 6 { s06 := nc_warp_sum(a06); if lane == 0 { out[6 * rows + r0] = s06; } }
+                if nb > 7 { s07 := nc_warp_sum(a07); if lane == 0 { out[7 * rows + r0] = s07; } }
+            }
+        }
+    }
+}
+
+// ---- 1b. Hardware dp4a Q4S Matvec (`nb = 1..8`, 2 rows/warp when nb <= 4, 128B coalesced loads) ----
+// pc_launch_warps: warps = (nb <= 4) ? ((rows + 1) / 2) : rows, block = 128
+nc_q4s_proj_nb :: (
+    item:int, rows:int, cols:int, nb:int,
+    qs:[]u32, ds:[]u16, xq_qs:[]u32, xq_ds:[]f32, out:[]f32
+) #export_c #effects(all) {
+    blocks := cols >> 5;
+    steps8 := (blocks + 7) >> 3;
+    two_r  := nb <= 4;
+    r0     := ifx two_r then (item * 2) else item;
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1     := ifx has_r1 then (r0 + 1) else r0;
+
+    if r0 < rows {
+        rb0 := r0 * blocks;
+        rb1 := r1 * blocks;
+        for lane:0..<32 {
+            sub4 := lane & 3;
+            brel := lane >> 2;
+            a00:f32=0; a01:f32=0; a02:f32=0; a03:f32=0;
+            a04:f32=0; a05:f32=0; a06:f32=0; a07:f32=0;
+            a10:f32=0; a11:f32=0; a12:f32=0; a13:f32=0;
+            for st:0..<steps8 {
+                b := st * 8 + brel;
+                if b < blocks {
+                    qw0 := qs[(rb0 + b) * 4 + sub4];
+                    sc0 := nc_fp16(cast(u32)ds[rb0 + b]);
+                    w0_lo := nc_s8x4_from_u4x4(qw0);
+                    w0_hi := nc_s8x4_from_u4x4(qw0 >> 4);
+                    w1_lo:u32 = 0; w1_hi:u32 = 0; sc1:f32 = 0.0f32;
+                    if has_r1 {
+                        qw1 := qs[(rb1 + b) * 4 + sub4];
+                        sc1   = nc_fp16(cast(u32)ds[rb1 + b]);
+                        w1_lo = nc_s8x4_from_u4x4(qw1);
+                        w1_hi = nc_s8x4_from_u4x4(qw1 >> 4);
+                    }
+                    xb0 := b * 8 + sub4;
+                    xl0 := xq_qs[xb0]; xh0 := xq_qs[xb0 + 4]; xs0 := xq_ds[b];
+                    a00 += sc0 * xs0 * f32(cu_dp4a(w0_lo, xl0, cu_dp4a(w0_hi, xh0, 0)));
+                    if has_r1 { a10 += sc1 * xs0 * f32(cu_dp4a(w1_lo, xl0, cu_dp4a(w1_hi, xh0, 0))); }
+                    if nb > 1 {
+                        b1 := blocks + b; xb1 := b1 * 8 + sub4; xl1 := xq_qs[xb1]; xh1 := xq_qs[xb1 + 4]; xs1 := xq_ds[b1];
+                        a01 += sc0 * xs1 * f32(cu_dp4a(w0_lo, xl1, cu_dp4a(w0_hi, xh1, 0)));
+                        if has_r1 { a11 += sc1 * xs1 * f32(cu_dp4a(w1_lo, xl1, cu_dp4a(w1_hi, xh1, 0))); }
+                    }
+                    if nb > 2 {
+                        b2 := 2 * blocks + b; xb2 := b2 * 8 + sub4; xl2 := xq_qs[xb2]; xh2 := xq_qs[xb2 + 4]; xs2 := xq_ds[b2];
+                        a02 += sc0 * xs2 * f32(cu_dp4a(w0_lo, xl2, cu_dp4a(w0_hi, xh2, 0)));
+                        if has_r1 { a12 += sc1 * xs2 * f32(cu_dp4a(w1_lo, xl2, cu_dp4a(w1_hi, xh2, 0))); }
+                    }
+                    if nb > 3 {
+                        b3 := 3 * blocks + b; xb3 := b3 * 8 + sub4; xl3 := xq_qs[xb3]; xh3 := xq_qs[xb3 + 4]; xs3 := xq_ds[b3];
+                        a03 += sc0 * xs3 * f32(cu_dp4a(w0_lo, xl3, cu_dp4a(w0_hi, xh3, 0)));
+                        if has_r1 { a13 += sc1 * xs3 * f32(cu_dp4a(w1_lo, xl3, cu_dp4a(w1_hi, xh3, 0))); }
+                    }
+                    if !two_r {
+                        if nb > 4 { b4 := 4 * blocks + b; xb4 := b4 * 8 + sub4; a04 += sc0 * xq_ds[b4] * f32(cu_dp4a(w0_lo, xq_qs[xb4], cu_dp4a(w0_hi, xq_qs[xb4 + 4], 0))); }
+                        if nb > 5 { b5 := 5 * blocks + b; xb5 := b5 * 8 + sub4; a05 += sc0 * xq_ds[b5] * f32(cu_dp4a(w0_lo, xq_qs[xb5], cu_dp4a(w0_hi, xq_qs[xb5 + 4], 0))); }
+                        if nb > 6 { b6 := 6 * blocks + b; xb6 := b6 * 8 + sub4; a06 += sc0 * xq_ds[b6] * f32(cu_dp4a(w0_lo, xq_qs[xb6], cu_dp4a(w0_hi, xq_qs[xb6 + 4], 0))); }
+                        if nb > 7 { b7 := 7 * blocks + b; xb7 := b7 * 8 + sub4; a07 += sc0 * xq_ds[b7] * f32(cu_dp4a(w0_lo, xq_qs[xb7], cu_dp4a(w0_hi, xq_qs[xb7 + 4], 0))); }
+                    }
+                }
+            }
+            s00 := nc_warp_sum(a00);
+            if lane == 0 { out[r0] = s00; }
+            if has_r1 { s10 := nc_warp_sum(a10); if lane == 0 { out[r1] = s10; } }
+            if nb > 1 {
+                s01 := nc_warp_sum(a01); if lane == 0 { out[rows + r0] = s01; }
+                if has_r1 { s11 := nc_warp_sum(a11); if lane == 0 { out[rows + r1] = s11; } }
+            }
+            if nb > 2 {
+                s02 := nc_warp_sum(a02); if lane == 0 { out[2 * rows + r0] = s02; }
+                if has_r1 { s12 := nc_warp_sum(a12); if lane == 0 { out[2 * rows + r1] = s12; } }
+            }
+            if nb > 3 {
+                s03 := nc_warp_sum(a03); if lane == 0 { out[3 * rows + r0] = s03; }
+                if has_r1 { s13 := nc_warp_sum(a13); if lane == 0 { out[3 * rows + r1] = s13; } }
+            }
+            if !two_r {
+                if nb > 4 { s04 := nc_warp_sum(a04); if lane == 0 { out[4 * rows + r0] = s04; } }
+                if nb > 5 { s05 := nc_warp_sum(a05); if lane == 0 { out[5 * rows + r0] = s05; } }
+                if nb > 6 { s06 := nc_warp_sum(a06); if lane == 0 { out[6 * rows + r0] = s06; } }
+                if nb > 7 { s07 := nc_warp_sum(a07); if lane == 0 { out[7 * rows + r0] = s07; } }
+            }
+        }
+    }
+}
+
+// ---- 1c. Hardware dp4a IQ4S Matvec (`nb = 1..8`, 2 rows/warp when nb <= 4) ----
+// pc_launch_warps: warps = (nb <= 4) ? ((rows + 1) / 2) : rows, block = 128
+nc_iq4s_proj_nb :: (
+    item:int, rows:int, cols:int, nb:int,
+    qs:[]u32, ds:[]u16, xq_qs:[]u32, xq_ds:[]f32, out:[]f32
+) #export_c #effects(all) {
+    blocks := cols >> 5;
+    steps8 := (blocks + 7) >> 3;
+    two_r  := nb <= 4;
+    r0     := ifx two_r then (item * 2) else item;
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1     := ifx has_r1 then (r0 + 1) else r0;
+
+    if r0 < rows {
+        rb0 := r0 * blocks;
+        rb1 := r1 * blocks;
+        for lane:0..<32 {
+            sub4 := lane & 3;
+            brel := lane >> 2;
+            a00:f32=0; a01:f32=0; a02:f32=0; a03:f32=0;
+            a04:f32=0; a05:f32=0; a06:f32=0; a07:f32=0;
+            a10:f32=0; a11:f32=0; a12:f32=0; a13:f32=0;
+            for st:0..<steps8 {
+                b := st * 8 + brel;
+                if b < blocks {
+                    qw0 := qs[(rb0 + b) * 4 + sub4];
+                    sc0 := nc_fp16(cast(u32)ds[rb0 + b]);
+                    w0_lo := nc_iq4_s8x4(qw0);
+                    w0_hi := nc_iq4_s8x4(qw0 >> 4);
+                    w1_lo:u32 = 0; w1_hi:u32 = 0; sc1:f32 = 0.0f32;
+                    if has_r1 {
+                        qw1 := qs[(rb1 + b) * 4 + sub4];
+                        sc1   = nc_fp16(cast(u32)ds[rb1 + b]);
+                        w1_lo = nc_iq4_s8x4(qw1);
+                        w1_hi = nc_iq4_s8x4(qw1 >> 4);
+                    }
+                    xb0 := b * 8 + sub4;
+                    xl0 := xq_qs[xb0]; xh0 := xq_qs[xb0 + 4]; xs0 := xq_ds[b];
+                    a00 += sc0 * xs0 * f32(cu_dp4a(w0_lo, xl0, cu_dp4a(w0_hi, xh0, 0)));
+                    if has_r1 { a10 += sc1 * xs0 * f32(cu_dp4a(w1_lo, xl0, cu_dp4a(w1_hi, xh0, 0))); }
+                    if nb > 1 {
+                        b1 := blocks + b; xb1 := b1 * 8 + sub4; xl1 := xq_qs[xb1]; xh1 := xq_qs[xb1 + 4]; xs1 := xq_ds[b1];
+                        a01 += sc0 * xs1 * f32(cu_dp4a(w0_lo, xl1, cu_dp4a(w0_hi, xh1, 0)));
+                        if has_r1 { a11 += sc1 * xs1 * f32(cu_dp4a(w1_lo, xl1, cu_dp4a(w1_hi, xh1, 0))); }
+                    }
+                    if nb > 2 {
+                        b2 := 2 * blocks + b; xb2 := b2 * 8 + sub4; xl2 := xq_qs[xb2]; xh2 := xq_qs[xb2 + 4]; xs2 := xq_ds[b2];
+                        a02 += sc0 * xs2 * f32(cu_dp4a(w0_lo, xl2, cu_dp4a(w0_hi, xh2, 0)));
+                        if has_r1 { a12 += sc1 * xs2 * f32(cu_dp4a(w1_lo, xl2, cu_dp4a(w1_hi, xh2, 0))); }
+                    }
+                    if nb > 3 {
+                        b3 := 3 * blocks + b; xb3 := b3 * 8 + sub4; xl3 := xq_qs[xb3]; xh3 := xq_qs[xb3 + 4]; xs3 := xq_ds[b3];
+                        a03 += sc0 * xs3 * f32(cu_dp4a(w0_lo, xl3, cu_dp4a(w0_hi, xh3, 0)));
+                        if has_r1 { a13 += sc1 * xs3 * f32(cu_dp4a(w1_lo, xl3, cu_dp4a(w1_hi, xh3, 0))); }
+                    }
+                    if !two_r {
+                        if nb > 4 { b4 := 4 * blocks + b; xb4 := b4 * 8 + sub4; a04 += sc0 * xq_ds[b4] * f32(cu_dp4a(w0_lo, xq_qs[xb4], cu_dp4a(w0_hi, xq_qs[xb4 + 4], 0))); }
+                        if nb > 5 { b5 := 5 * blocks + b; xb5 := b5 * 8 + sub4; a05 += sc0 * xq_ds[b5] * f32(cu_dp4a(w0_lo, xq_qs[xb5], cu_dp4a(w0_hi, xq_qs[xb5 + 4], 0))); }
+                        if nb > 6 { b6 := 6 * blocks + b; xb6 := b6 * 8 + sub4; a06 += sc0 * xq_ds[b6] * f32(cu_dp4a(w0_lo, xq_qs[xb6], cu_dp4a(w0_hi, xq_qs[xb6 + 4], 0))); }
+                        if nb > 7 { b7 := 7 * blocks + b; xb7 := b7 * 8 + sub4; a07 += sc0 * xq_ds[b7] * f32(cu_dp4a(w0_lo, xq_qs[xb7], cu_dp4a(w0_hi, xq_qs[xb7 + 4], 0))); }
+                    }
+                }
+            }
+            s00 := nc_warp_sum(a00);
+            if lane == 0 { out[r0] = s00; }
+            if has_r1 { s10 := nc_warp_sum(a10); if lane == 0 { out[r1] = s10; } }
+            if nb > 1 {
+                s01 := nc_warp_sum(a01); if lane == 0 { out[rows + r0] = s01; }
+                if has_r1 { s11 := nc_warp_sum(a11); if lane == 0 { out[rows + r1] = s11; } }
+            }
+            if nb > 2 {
+                s02 := nc_warp_sum(a02); if lane == 0 { out[2 * rows + r0] = s02; }
+                if has_r1 { s12 := nc_warp_sum(a12); if lane == 0 { out[2 * rows + r1] = s12; } }
+            }
+            if nb > 3 {
+                s03 := nc_warp_sum(a03); if lane == 0 { out[3 * rows + r0] = s03; }
+                if has_r1 { s13 := nc_warp_sum(a13); if lane == 0 { out[3 * rows + r1] = s13; } }
+            }
+            if !two_r {
+                if nb > 4 { s04 := nc_warp_sum(a04); if lane == 0 { out[4 * rows + r0] = s04; } }
+                if nb > 5 { s05 := nc_warp_sum(a05); if lane == 0 { out[5 * rows + r0] = s05; } }
+                if nb > 6 { s06 := nc_warp_sum(a06); if lane == 0 { out[6 * rows + r0] = s06; } }
+                if nb > 7 { s07 := nc_warp_sum(a07); if lane == 0 { out[7 * rows + r0] = s07; } }
+            }
+        }
+    }
+}
+
+// ---- 1d. Unified Tensor Core `cu_mma_bf16_16x8x16` Prefill GEMM (`32` rows x `64` tokens/CTA) ----
+// `qmode`: 0 = Q8S, 1 = IQ4S, 2 = Q4S. Zero intermediate weight buffer (`STACK: 0, LOCAL: 0`).
+// pc_launch_groups: groups = ((rows + 31) / 32) * ((n_tok + 63) / 64), threads = 128
+nc_mma_32x64 :: (
+    item:int, rows:int, cols:int, n_tok:int, qmode:int,
+    qs:[]u32, ds:[]u16, x_bf16:[]u32, out:[]f32
+) #export_c #effects(all) {
+    sm_a:[640]u32  = ---;
+    sm_b0:[640]u32 = ---;
+    sm_b1:[640]u32 = ---;
+    fa0:[512]u32   = ---; fa1:[512]u32  = ---;
+    fb0a:[256]u32  = ---; fb0b:[256]u32 = ---;
+    fb1a:[256]u32  = ---; fb1b:[256]u32 = ---;
+    fb2a:[256]u32  = ---; fb2b:[256]u32 = ---;
+    fb3a:[256]u32  = ---; fb3b:[256]u32 = ---;
+    fc0:[512]f32   = ---; fc1:[512]f32  = ---; fc2:[512]f32 = ---; fc3:[512]f32 = ---;
+
+    rtiles := (rows + 31) >> 5;
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 64;
+    blocks32 := cols >> 5;
+    half_cols := cols >> 1;
+    has1 := t0 + 16 < n_tok;
+    has2 := t0 + 32 < n_tok;
+    has3 := t0 + 48 < n_tok;
+
+    for thread:0..<NC_NT128 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32; fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+        fc1[thread * 4 + 0] = 0.0f32; fc1[thread * 4 + 1] = 0.0f32; fc1[thread * 4 + 2] = 0.0f32; fc1[thread * 4 + 3] = 0.0f32;
+        fc2[thread * 4 + 0] = 0.0f32; fc2[thread * 4 + 1] = 0.0f32; fc2[thread * 4 + 2] = 0.0f32; fc2[thread * 4 + 3] = 0.0f32;
+        fc3[thread * 4 + 0] = 0.0f32; fc3[thread * 4 + 1] = 0.0f32; fc3[thread * 4 + 2] = 0.0f32; fc3[thread * 4 + 3] = 0.0f32;
+    }
+
+    for blk:0..<blocks32 {
+        for thread:0..<NC_NT128 {
+            r_loc := thread >> 2;
+            sub4  := thread & 3;
+            r     := r0 + r_loc;
+            p0:u32 = 0; p1:u32 = 0; p2:u32 = 0; p3:u32 = 0;
+            if r < rows {
+                dblk := r * blocks32 + blk;
+                sc := nc_fp16(cast(u32)ds[dblk]);
+                if qmode == 0 {
+                    qw0 := qs[dblk * 8 + sub4 * 2];
+                    qw1 := qs[dblk * 8 + sub4 * 2 + 1];
+                    p0 = nc_pack2_bf16(sc * f32(s32(cast,trunc(s8)qw0)),         sc * f32(s32(cast,trunc(s8)(qw0 >> 8))));
+                    p1 = nc_pack2_bf16(sc * f32(s32(cast,trunc(s8)(qw0 >> 16))), sc * f32(s32(cast,trunc(s8)(qw0 >> 24))));
+                    p2 = nc_pack2_bf16(sc * f32(s32(cast,trunc(s8)qw1)),         sc * f32(s32(cast,trunc(s8)(qw1 >> 8))));
+                    p3 = nc_pack2_bf16(sc * f32(s32(cast,trunc(s8)(qw1 >> 16))), sc * f32(s32(cast,trunc(s8)(qw1 >> 24))));
+                } else {
+                    qpair := (sub4 & 1) * 2;
+                    nsh   := cast(u32)((sub4 >> 1) * 4);
+                    qw0   := qs[dblk * 4 + qpair]     >> nsh;
+                    qw1   := qs[dblk * 4 + qpair + 1] >> nsh;
+                    if qmode == 1 {
+                        p0 = nc_pack2_bf16(sc * nc_iq4_lut(qw0),       sc * nc_iq4_lut(qw0 >> 8));
+                        p1 = nc_pack2_bf16(sc * nc_iq4_lut(qw0 >> 16), sc * nc_iq4_lut(qw0 >> 24));
+                        p2 = nc_pack2_bf16(sc * nc_iq4_lut(qw1),       sc * nc_iq4_lut(qw1 >> 8));
+                        p3 = nc_pack2_bf16(sc * nc_iq4_lut(qw1 >> 16), sc * nc_iq4_lut(qw1 >> 24));
+                    } else {
+                        p0 = nc_pack2_bf16(sc * (f32(qw0 & 15) - 8.0f32),         sc * (f32((qw0 >> 8) & 15) - 8.0f32));
+                        p1 = nc_pack2_bf16(sc * (f32((qw0 >> 16) & 15) - 8.0f32), sc * (f32((qw0 >> 24) & 15) - 8.0f32));
+                        p2 = nc_pack2_bf16(sc * (f32(qw1 & 15) - 8.0f32),         sc * (f32((qw1 >> 8) & 15) - 8.0f32));
+                        p3 = nc_pack2_bf16(sc * (f32((qw1 >> 16) & 15) - 8.0f32), sc * (f32((qw1 >> 24) & 15) - 8.0f32));
+                    }
+                }
+            }
+            sm_a[thread * 5 + 0] = p0; sm_a[thread * 5 + 1] = p1; sm_a[thread * 5 + 2] = p2; sm_a[thread * 5 + 3] = p3;
+
+            tka := t0 + r_loc;
+            b0a:u32 = 0; b1a:u32 = 0; b2a:u32 = 0; b3a:u32 = 0;
+            if tka < n_tok {
+                xb := tka * half_cols + blk * 16 + sub4 * 4;
+                b0a = x_bf16[xb + 0]; b1a = x_bf16[xb + 1]; b2a = x_bf16[xb + 2]; b3a = x_bf16[xb + 3];
+            }
+            sm_b0[thread * 5 + 0] = b0a; sm_b0[thread * 5 + 1] = b1a; sm_b0[thread * 5 + 2] = b2a; sm_b0[thread * 5 + 3] = b3a;
+
+            tkb := t0 + 32 + r_loc;
+            b0b:u32 = 0; b1b:u32 = 0; b2b:u32 = 0; b3b:u32 = 0;
+            if tkb < n_tok {
+                xb := tkb * half_cols + blk * 16 + sub4 * 4;
+                b0b = x_bf16[xb + 0]; b1b = x_bf16[xb + 1]; b2b = x_bf16[xb + 2]; b3b = x_bf16[xb + 3];
+            }
+            sm_b1[thread * 5 + 0] = b0b; sm_b1[thread * 5 + 1] = b1b; sm_b1[thread * 5 + 2] = b2b; sm_b1[thread * 5 + 3] = b3b;
+        }
+        for thread:0..<NC_NT128 {
+            warp   := thread >> 5; lane := thread & 31;
+            warp_m := warp & 1;    warp_n := warp >> 1;
+            g      := lane >> 2;   t := lane & 3;
+            rl     := warp_m * 16 + g; rh := rl + 8;
+            fa0[thread * 4 + 0] = sm_a[rl * 20 + t];      fa0[thread * 4 + 1] = sm_a[rh * 20 + t];
+            fa0[thread * 4 + 2] = sm_a[rl * 20 + 5 + t];  fa0[thread * 4 + 3] = sm_a[rh * 20 + 5 + t];
+            fa1[thread * 4 + 0] = sm_a[rl * 20 + 10 + t]; fa1[thread * 4 + 1] = sm_a[rh * 20 + 10 + t];
+            fa1[thread * 4 + 2] = sm_a[rl * 20 + 15 + t]; fa1[thread * 4 + 3] = sm_a[rh * 20 + 15 + t];
+            tk0 := warp_n * 8 + g;
+            fb0a[thread * 2 + 0] = sm_b0[tk0 * 20 + t];      fb0a[thread * 2 + 1] = sm_b0[tk0 * 20 + 5 + t];
+            fb0b[thread * 2 + 0] = sm_b0[tk0 * 20 + 10 + t]; fb0b[thread * 2 + 1] = sm_b0[tk0 * 20 + 15 + t];
+            if has1 {
+                tk1 := 16 + tk0;
+                fb1a[thread * 2 + 0] = sm_b0[tk1 * 20 + t];      fb1a[thread * 2 + 1] = sm_b0[tk1 * 20 + 5 + t];
+                fb1b[thread * 2 + 0] = sm_b0[tk1 * 20 + 10 + t]; fb1b[thread * 2 + 1] = sm_b0[tk1 * 20 + 15 + t];
+            }
+            if has2 {
+                fb2a[thread * 2 + 0] = sm_b1[tk0 * 20 + t];      fb2a[thread * 2 + 1] = sm_b1[tk0 * 20 + 5 + t];
+                fb2b[thread * 2 + 0] = sm_b1[tk0 * 20 + 10 + t]; fb2b[thread * 2 + 1] = sm_b1[tk0 * 20 + 15 + t];
+            }
+            if has3 {
+                tk1 := 16 + tk0;
+                fb3a[thread * 2 + 0] = sm_b1[tk1 * 20 + t];      fb3a[thread * 2 + 1] = sm_b1[tk1 * 20 + 5 + t];
+                fb3b[thread * 2 + 0] = sm_b1[tk1 * 20 + 10 + t]; fb3b[thread * 2 + 1] = sm_b1[tk1 * 20 + 15 + t];
+            }
+        }
+        cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+        cu_mma_bf16_16x8x16(fa1[..], fb0b[..], fc0[..]);
+        if has1 {
+            cu_mma_bf16_16x8x16(fa0[..], fb1a[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+        }
+        if has2 {
+            cu_mma_bf16_16x8x16(fa0[..], fb2a[..], fc2[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb2b[..], fc2[..]);
+        }
+        if has3 {
+            cu_mma_bf16_16x8x16(fa0[..], fb3a[..], fc3[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb3b[..], fc3[..]);
+        }
+    }
+
+    for thread:0..<NC_NT128 {
+        warp   := thread >> 5; lane := thread & 31;
+        warp_m := warp & 1;    warp_n := warp >> 1;
+        g      := lane >> 2;   t := lane & 3;
+        rl     := r0 + warp_m * 16 + g; rh := rl + 8;
+        tk_b   := t0 + warp_n * 8 + t * 2;
+        for s:0..<4 {
+            tk0 := tk_b + s * 16; tk1 := tk0 + 1;
+            v0 := ifx s == 0 then fc0[thread * 4 + 0] else ifx s == 1 then fc1[thread * 4 + 0] else ifx s == 2 then fc2[thread * 4 + 0] else fc3[thread * 4 + 0];
+            v1 := ifx s == 0 then fc0[thread * 4 + 1] else ifx s == 1 then fc1[thread * 4 + 1] else ifx s == 2 then fc2[thread * 4 + 1] else fc3[thread * 4 + 1];
+            v2 := ifx s == 0 then fc0[thread * 4 + 2] else ifx s == 1 then fc1[thread * 4 + 2] else ifx s == 2 then fc2[thread * 4 + 2] else fc3[thread * 4 + 2];
+            v3 := ifx s == 0 then fc0[thread * 4 + 3] else ifx s == 1 then fc1[thread * 4 + 3] else ifx s == 2 then fc2[thread * 4 + 3] else fc3[thread * 4 + 3];
+            if rl < rows {
+                if tk0 < n_tok { out[tk0 * rows + rl] = v0; }
+                if tk1 < n_tok { out[tk1 * rows + rl] = v1; }
+            }
+            if rh < rows {
+                if tk0 < n_tok { out[tk0 * rows + rh] = v2; }
+                if tk1 < n_tok { out[tk1 * rows + rh] = v3; }
+            }
+        }
+    }
+}
+
+// ---- 2. Token embedding lookup replicated across S wide-residual streams ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_embed_bf16 :: (item:int, n_tok:int, dim:int, n_streams:int, toks:[]u32, w:[]u16, streams_out:[]f32) #export_c #effects(all) {
+    if item >= n_tok { return; }
+    tok := cast(int)toks[item];
+    w_base := tok * dim;
+    t_base := item * n_streams * dim;
+    steps := (dim + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := nc_bf16(w[w_base + c]);
+                for s:0..<n_streams {
+                    streams_out[t_base + s * dim + c] = v;
+                }
+            }
+        }
+    }
+}
+
+// ---- 3a. Fused WideResidualReader + RMSNorm + Optional streams_pre Snapshot ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_wide_read_rmsnorm_ex :: (
+    item:int, dim:int, n_streams:int, save_pre:int, eps:f32,
+    streams:[]f32, streams_pre_out:[]f32, read_logit_bf16:[]u16, norm_w_bf16:[]u16, out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    t_base := item * n_streams * dim;
+    o_base := item * dim;
+    steps := (dim + 255) >> 8;
+    a0 := nc_sigmoid(nc_bf16(read_logit_bf16[0]));
+    a1 := ifx n_streams > 1 then nc_sigmoid(nc_bf16(read_logit_bf16[1])) else 0.0f32;
+    a2 := ifx n_streams > 2 then nc_sigmoid(nc_bf16(read_logit_bf16[2])) else 0.0f32;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                s0 := streams[t_base + c];
+                if save_pre != 0 { streams_pre_out[t_base + c] = s0; }
+                v := a0 * s0;
+                if n_streams > 1 {
+                    s1 := streams[t_base + dim + c];
+                    if save_pre != 0 { streams_pre_out[t_base + dim + c] = s1; }
+                    v += a1 * s1;
+                }
+                if n_streams > 2 {
+                    s2 := streams[t_base + 2 * dim + c];
+                    if save_pre != 0 { streams_pre_out[t_base + 2 * dim + c] = s2; }
+                    v += a2 * s2;
+                }
+                out[o_base + c] = v;
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                out[o_base + c] = out[o_base + c] * inv * nc_bf16(norm_w_bf16[c]);
+            }
+        }
+    }
+}
+
+// ---- 3b. Fused WideResidualWriter + Optional Aux Residual Sum ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_wide_write_ex :: (
+    item:int, dim:int, n_streams:int, has_aux:int, max_forget:f32,
+    streams_inout:[]f32, update:[]f32, aux:[]f32, write_logit_bf16:[]u16, ret_logit_bf16:[]u16
+) #export_c #effects(all) {
+    t_base := item * n_streams * dim;
+    u_base := item * dim;
+    steps := (dim + 255) >> 8;
+    w0 := 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[0]));
+    g0 := 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[0]));
+    w1 := ifx n_streams > 1 then 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[1])) else 0.0f32;
+    g1 := ifx n_streams > 1 then 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[1])) else 1.0f32;
+    w2 := ifx n_streams > 2 then 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[2])) else 0.0f32;
+    g2 := ifx n_streams > 2 then 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[2])) else 1.0f32;
+    for thread:0..<NC_NT256 {
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                u := update[u_base + c] + (ifx has_aux != 0 then aux[u_base + c] else 0.0f32);
+                streams_inout[t_base + c] = g0 * streams_inout[t_base + c] + w0 * u;
+                if n_streams > 1 {
+                    streams_inout[t_base + dim + c] = g1 * streams_inout[t_base + dim + c] + w1 * u;
+                }
+                if n_streams > 2 {
+                    streams_inout[t_base + 2 * dim + c] = g2 * streams_inout[t_base + 2 * dim + c] + w2 * u;
+                }
+            }
+        }
+    }
+}
+
+// ---- 3b2. Fused WideResidualWriter + Next-Sublayer WideResidualReader + RMSNorm ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_wide_write_read_ex :: (
+    item:int, dim:int, n_streams:int, has_aux:int, save_pre:int, max_forget:f32, eps:f32,
+    streams_inout:[]f32, streams_pre_out:[]f32,
+    update:[]f32, aux:[]f32,
+    write_logit_bf16:[]u16, ret_logit_bf16:[]u16,
+    next_read_logit_bf16:[]u16, next_norm_w_bf16:[]u16, next_out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    t_base := item * n_streams * dim;
+    u_base := item * dim;
+    steps := (dim + 255) >> 8;
+    w0 := 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[0]));
+    g0 := 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[0]));
+    w1 := ifx n_streams > 1 then 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[1])) else 0.0f32;
+    g1 := ifx n_streams > 1 then 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[1])) else 1.0f32;
+    w2 := ifx n_streams > 2 then 2.0f32 * nc_sigmoid(nc_bf16(write_logit_bf16[2])) else 0.0f32;
+    g2 := ifx n_streams > 2 then 1.0f32 - max_forget * nc_sigmoid(-nc_bf16(ret_logit_bf16[2])) else 1.0f32;
+    a0 := nc_sigmoid(nc_bf16(next_read_logit_bf16[0]));
+    a1 := ifx n_streams > 1 then nc_sigmoid(nc_bf16(next_read_logit_bf16[1])) else 0.0f32;
+    a2 := ifx n_streams > 2 then nc_sigmoid(nc_bf16(next_read_logit_bf16[2])) else 0.0f32;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                u := update[u_base + c] + (ifx has_aux != 0 then aux[u_base + c] else 0.0f32);
+                ns0 := g0 * streams_inout[t_base + c] + w0 * u;
+                streams_inout[t_base + c] = ns0;
+                if save_pre != 0 { streams_pre_out[t_base + c] = ns0; }
+                v := a0 * ns0;
+                if n_streams > 1 {
+                    ns1 := g1 * streams_inout[t_base + dim + c] + w1 * u;
+                    streams_inout[t_base + dim + c] = ns1;
+                    if save_pre != 0 { streams_pre_out[t_base + dim + c] = ns1; }
+                    v += a1 * ns1;
+                }
+                if n_streams > 2 {
+                    ns2 := g2 * streams_inout[t_base + 2 * dim + c] + w2 * u;
+                    streams_inout[t_base + 2 * dim + c] = ns2;
+                    if save_pre != 0 { streams_pre_out[t_base + 2 * dim + c] = ns2; }
+                    v += a2 * ns2;
+                }
+                next_out[u_base + c] = v;
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                next_out[u_base + c] = next_out[u_base + c] * inv * nc_bf16(next_norm_w_bf16[c]);
+            }
+        }
+    }
+}
+
+// ---- 3c. Final WideResidual Readout emitting BOTH raw_out & normed_out ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_wide_readout_raw :: (
+    item:int, dim:int, n_streams:int, eps:f32,
+    streams:[]f32, read_logit_bf16:[]u16, norm_w_bf16:[]u16, raw_out:[]f32, normed_out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    t_base := item * n_streams * dim;
+    o_base := item * dim;
+    steps := (dim + 255) >> 8;
+    a0 := nc_sigmoid(nc_bf16(read_logit_bf16[0]));
+    a1 := ifx n_streams > 1 then nc_sigmoid(nc_bf16(read_logit_bf16[1])) else 0.0f32;
+    a2 := ifx n_streams > 2 then nc_sigmoid(nc_bf16(read_logit_bf16[2])) else 0.0f32;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := a0 * streams[t_base + c];
+                if n_streams > 1 { v += a1 * streams[t_base + dim + c]; }
+                if n_streams > 2 { v += a2 * streams[t_base + 2 * dim + c]; }
+                raw_out[o_base + c] = v;
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                normed_out[o_base + c] = raw_out[o_base + c] * inv * nc_bf16(norm_w_bf16[c]);
+            }
+        }
+    }
+}
+
+// ---- 4. Elementwise Clamped ReLU^2 & Copy & RMSNorm ----
+// pc_launch_groups: groups = (n_elems + 255) / 256, threads = 256
+nc_clamped_relu2_inplace :: (item:int, n_elems:int, clamp_scale:f32, x:[]f32) #export_c #effects(all) {
+    base := item * 256;
+    for thread:0..<NC_NT256 {
+        i := base + thread;
+        if i < n_elems { x[i] = nc_clamped_relu2(x[i], clamp_scale); }
+    }
+}
+
+nc_copy_f32 :: (item:int, n_elems:int, src:[]f32, dst:[]f32) #export_c #effects(all) {
+    base := item * 256;
+    for thread:0..<NC_NT256 {
+        i := base + thread;
+        if i < n_elems { dst[i] = src[i]; }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_rmsnorm_bf16 :: (
+    item:int, dim:int, eps:f32,
+    x:[]f32, w_bf16:[]u16, out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    base := item * dim;
+    steps := (dim + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x[base + c];
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim { out[base + c] = x[base + c] * inv * nc_bf16(w_bf16[c]); }
+        }
+    }
+}
+
+// ---- 5. MTP Single-Stream Fusion & Residual-Norm Kernels ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_mtp_fuse_in :: (
+    item:int, n_tok:int, dim:int, eps:f32,
+    toks:[]u32, tok_emb_bf16:[]u16, h_prev:[]f32,
+    norm_e_bf16:[]u16, norm_h_bf16:[]u16, eh_out:[]f32
+) #export_c #effects(all) {
+    pe:[256]f32 = ---;
+    ph:[256]f32 = ---;
+    if item >= n_tok { return; }
+    tok := cast(int)toks[item];
+    eb := tok * dim;
+    hb := item * dim;
+    ob := item * 2 * dim;
+    steps := (dim + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        se:f32 = 0.0f32;
+        sh:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                ev := nc_bf16(tok_emb_bf16[eb + c]);
+                hv := h_prev[hb + c];
+                eh_out[ob + c] = ev;
+                eh_out[ob + dim + c] = hv;
+                se += ev * ev;
+                sh += hv * hv;
+            }
+        }
+        wse := nc_warp_sum(se);
+        wsh := nc_warp_sum(sh);
+        pe[thread] = ifx (thread & 31) == 0 then wse else 0.0f32;
+        ph[thread] = ifx (thread & 31) == 0 then wsh else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tote := pe[0] + pe[32] + pe[64] + pe[96] + pe[128] + pe[160] + pe[192] + pe[224];
+        toth := ph[0] + ph[32] + ph[64] + ph[96] + ph[128] + ph[160] + ph[192] + ph[224];
+        inve := 1.0f32 / sqrt(tote / f32(dim) + eps);
+        invh := 1.0f32 / sqrt(toth / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                eh_out[ob + c]       = eh_out[ob + c]       * inve * nc_bf16(norm_e_bf16[c]);
+                eh_out[ob + dim + c] = eh_out[ob + dim + c] * invh * nc_bf16(norm_h_bf16[c]);
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_add_rmsnorm_bf16 :: (
+    item:int, dim:int, eps:f32,
+    x_inout:[]f32, delta:[]f32, norm_w_bf16:[]u16, normed_out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    base := item * dim;
+    steps := (dim + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x_inout[base + c] + delta[base + c];
+                x_inout[base + c] = v;
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                normed_out[base + c] = x_inout[base + c] * inv * nc_bf16(norm_w_bf16[c]);
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_add2_rmsnorm_bf16 :: (
+    item:int, dim:int, do_norm:int, eps:f32,
+    x_inout:[]f32, d0:[]f32, d1:[]f32, norm_w_bf16:[]u16, normed_out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    base := item * dim;
+    steps := (dim + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x_inout[base + c] + d0[base + c] + d1[base + c];
+                x_inout[base + c] = v;
+                s += v * v;
+            }
+        }
+        ws := nc_warp_sum(s);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    if do_norm != 0 {
+        for thread:0..<NC_NT256 {
+            tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+            inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            for k:0..<steps {
+                c := k * 256 + thread;
+                if c < dim {
+                    normed_out[base + c] = x_inout[base + c] * inv * nc_bf16(norm_w_bf16[c]);
+                }
+            }
+        }
+    }
+}
+
+// ---- 6. Fused Strided GDP Kernels + 8-Slot Verify Ring (`vring`) ----
+// pc_launch_groups: groups = (d_ch + 127) / 128, threads = 128
+nc_gdp_conv_silu_strided :: (
+    item:int, n_tok:int, d_ch:int, in_stride:int, save_vring:int,
+    x_in:[]f32, w_conv_bf16:[]u16, conv_state:[]f32, conv_vring:[]f32, out:[]f32
+) #export_c #effects(all) {
+    base := item * 128;
+    for thread:0..<NC_NT128 {
+        c := base + thread;
+        if c < d_ch {
+            sb := c * 3;
+            s0 := conv_state[sb];
+            s1 := conv_state[sb + 1];
+            s2 := conv_state[sb + 2];
+            wb := c * 4;
+            w0 := nc_bf16(w_conv_bf16[wb]);
+            w1 := nc_bf16(w_conv_bf16[wb + 1]);
+            w2 := nc_bf16(w_conv_bf16[wb + 2]);
+            w3 := nc_bf16(w_conv_bf16[wb + 3]);
+            for t:0..<n_tok {
+                xv := x_in[t * in_stride + c];
+                acc := s0 * w0 + s1 * w1 + s2 * w2 + xv * w3;
+                out[t * d_ch + c] = nc_silu(acc);
+                s0 = s1; s1 = s2; s2 = xv;
+                if save_vring != 0 && t + 1 < n_tok && t < 8 {
+                    vb := (t * d_ch + c) * 3;
+                    conv_vring[vb]     = s0;
+                    conv_vring[vb + 1] = s1;
+                    conv_vring[vb + 2] = s2;
+                }
+            }
+            conv_state[sb]     = s0;
+            conv_state[sb + 1] = s1;
+            conv_state[sb + 2] = s2;
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_heads * (d_v / 4), threads = 128
+nc_gdp_recur_strided :: (
+    item:int, n_tok:int, n_heads:int, num_hh:int, d_k:int, d_v:int,
+    in_stride:int, a_off:int, b_off:int, save_vring:int,
+    qkv_tilde:[]f32, gdp_in:[]f32, a_log_bf16:[]u16, dt_bias_bf16:[]u16,
+    state:[]f32, state_vring:[]f32, o_out:[]f32
+) #export_c #effects(all) {
+    rows_per_head := d_v >> 2;
+    h := item / rows_per_head;
+    r_grp := item - h * rows_per_head;
+    d_q_tot := n_heads * d_k;
+    d_k_tot := n_heads * num_hh * d_k;
+    d_v_tot := n_heads * num_hh * d_v;
+    qkv_stride := d_q_tot + d_k_tot + d_v_tot;
+    st_elems := n_heads * d_v * d_k;
+    a_exp := exp(nc_bf16(a_log_bf16[h]));
+    dt_b := nc_bf16(dt_bias_bf16[h]);
+    q_scale := 1.0f32 / sqrt(f32(d_k));
+    for thread:0..<NC_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        r := r_grp * 4 + sg;
+        s_off := (h * d_v + r) * d_k + lane * 4;
+        s0 := state[s_off];
+        s1 := state[s_off + 1];
+        s2 := state[s_off + 2];
+        s3 := state[s_off + 3];
+        for t:0..<n_tok {
+            t_in := t * in_stride;
+            t_qkv := t * qkv_stride;
+            g := -a_exp * nc_softplus(gdp_in[t_in + a_off + h] + dt_b);
+            decay := exp(g);
+            s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+            for p:0..<num_hh {
+                hp := h * num_hh + p;
+                k_off := t_qkv + d_q_tot + hp * d_k + lane * 4;
+                k0 := qkv_tilde[k_off];
+                k1 := qkv_tilde[k_off + 1];
+                k2 := qkv_tilde[k_off + 2];
+                k3 := qkv_tilde[k_off + 3];
+                kn2 := nc_warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                kinv := 1.0f32 / sqrt(kn2 + 0.000001f32);
+                k0 *= kinv; k1 *= kinv; k2 *= kinv; k3 *= kinv;
+
+                pred := nc_warp_sum(s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3);
+                v_hr := qkv_tilde[t_qkv + d_q_tot + d_k_tot + hp * d_v + r];
+                beta := nc_sigmoid(gdp_in[t_in + b_off + hp]);
+                delta := (v_hr - pred) * beta;
+                s0 += delta * k0;
+                s1 += delta * k1;
+                s2 += delta * k2;
+                s3 += delta * k3;
+            }
+            q_off := t_qkv + h * d_k + lane * 4;
+            q0 := qkv_tilde[q_off];
+            q1 := qkv_tilde[q_off + 1];
+            q2 := qkv_tilde[q_off + 2];
+            q3 := qkv_tilde[q_off + 3];
+            qn2 := nc_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+            qinv := q_scale / sqrt(qn2 + 0.000001f32);
+            ov := nc_warp_sum((s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3) * qinv);
+            if lane == 0 {
+                o_out[(t * n_heads + h) * d_v + r] = ov;
+            }
+            if save_vring != 0 && t + 1 < n_tok && t < 8 {
+                vb := t * st_elems + s_off;
+                state_vring[vb]     = s0;
+                state_vring[vb + 1] = s1;
+                state_vring[vb + 2] = s2;
+                state_vring[vb + 3] = s3;
+            }
+        }
+        state[s_off]     = s0;
+        state[s_off + 1] = s1;
+        state[s_off + 2] = s2;
+        state[s_off + 3] = s3;
+    }
+}
+
+// pc_launch_groups: groups = n_tok * n_heads, threads = 64
+nc_gdp_out_norm_strided :: (
+    item:int, n_heads:int, d_v:int, in_stride:int, z_off:int, eps:f32,
+    o_in:[]f32, gdp_in:[]f32, o_norm_bf16:[]u16, out:[]f32
+) #export_c #effects(all) {
+    part:[64]f32 = ---;
+    t := item / n_heads;
+    h := item - t * n_heads;
+    base := item * d_v;
+    z_base := t * in_stride + z_off + h * d_v;
+    w_base := h * d_v;
+    for thread:0..<NC_NT64 {
+        u := o_in[base + thread] * nc_silu(gdp_in[z_base + thread]);
+        out[base + thread] = u;
+        ws := nc_warp_sum(u * u);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT64 {
+        tot := part[0] + part[32];
+        inv := 1.0f32 / sqrt(tot / f32(d_v) + eps);
+        out[base + thread] = out[base + thread] * inv * nc_bf16(o_norm_bf16[w_base + thread]);
+    }
+}
+
+// pc_launch_groups: groups = (n_elems + 255) / 256, threads = 256
+nc_gdp_restore_vring :: (item:int, n_elems:int, slot:int, vring:[]f32, state:[]f32) #export_c #effects(all) {
+    base := item * 256;
+    v_off := slot * n_elems;
+    for thread:0..<NC_NT256 {
+        i := base + thread;
+        if i < n_elems { state[i] = vring[v_off + i]; }
+    }
+}
+
+// ---- 7. Sparse MQA + GPU-Only DSA Lightning Indexer (BF16 KV/Indexer Caches, Zero CPU Syncs!) ----
+// pc_launch_groups: groups = n_tok, threads = 128
+nc_layernorm_strided :: (
+    item:int, dim:int, in_stride:int, in_off:int, eps:f32,
+    x:[]f32, w_bf16:[]u16, b_bf16:[]u16, out:[]f32
+) #export_c #effects(all) {
+    part_m:[128]f32 = ---;
+    part_v:[128]f32 = ---;
+    ib := item * in_stride + in_off;
+    ob := item * dim;
+    steps := (dim + 127) >> 7;
+    for thread:0..<NC_NT128 {
+        s:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 128 + thread;
+            if c < dim { s += x[ib + c]; }
+        }
+        ws := nc_warp_sum(s);
+        part_m[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT128 {
+        mean := (part_m[0] + part_m[32] + part_m[64] + part_m[96]) / f32(dim);
+        sv:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 128 + thread;
+            if c < dim {
+                d := x[ib + c] - mean;
+                sv += d * d;
+            }
+        }
+        wv := nc_warp_sum(sv);
+        part_v[thread] = ifx (thread & 31) == 0 then wv else 0.0f32;
+    }
+    for thread:0..<NC_NT128 {
+        mean := (part_m[0] + part_m[32] + part_m[64] + part_m[96]) / f32(dim);
+        var := (part_v[0] + part_v[32] + part_v[64] + part_v[96]) / f32(dim);
+        inv := 1.0f32 / sqrt(var + eps);
+        for k:0..<steps {
+            c := k * 128 + thread;
+            if c < dim {
+                out[ob + c] = (x[ib + c] - mean) * inv * nc_bf16(w_bf16[c]) + nc_bf16(b_bf16[c]);
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_mqa_kv_store_bf16 :: (
+    item:int, past_len:int, head_dim:int, dsa_dim:int, mqa_stride:int,
+    k_off:int, v_off:int, ik_off:int, norm_eps:f32,
+    mqa_in:[]f32, k_norm_w_bf16:[]u16, k_norm_b_bf16:[]u16,
+    k_cache_bf16:[]u16, v_cache_bf16:[]u16, k_idx_cache_bf16:[]u16
+) #export_c #effects(all) {
+    part_m:[256]f32 = ---;
+    part_v:[256]f32 = ---;
+    dst_pos := past_len + item;
+    mb := item * mqa_stride;
+    for thread:0..<NC_NT256 {
+        if thread < head_dim {
+            k_cache_bf16[dst_pos * head_dim + thread] = nc_f32_to_bf16(mqa_in[mb + k_off + thread]);
+            v_cache_bf16[dst_pos * head_dim + thread] = nc_f32_to_bf16(mqa_in[mb + v_off + thread]);
+        }
+        v := ifx thread < dsa_dim then mqa_in[mb + ik_off + thread] else 0.0f32;
+        ws := nc_warp_sum(v);
+        part_m[thread] = ifx (thread & 31) == 0 && thread < dsa_dim then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        mean := (part_m[0] + part_m[32] + part_m[64] + part_m[96]) / f32(dsa_dim);
+        d := ifx thread < dsa_dim then (mqa_in[mb + ik_off + thread] - mean) else 0.0f32;
+        wv := nc_warp_sum(d * d);
+        part_v[thread] = ifx (thread & 31) == 0 && thread < dsa_dim then wv else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        if thread < dsa_dim {
+            mean := (part_m[0] + part_m[32] + part_m[64] + part_m[96]) / f32(dsa_dim);
+            var := (part_v[0] + part_v[32] + part_v[64] + part_v[96]) / f32(dsa_dim);
+            inv := 1.0f32 / sqrt(var + norm_eps);
+            val := (mqa_in[mb + ik_off + thread] - mean) * inv * nc_bf16(k_norm_w_bf16[thread]) + nc_bf16(k_norm_b_bf16[thread]);
+            k_idx_cache_bf16[dst_pos * dsa_dim + thread] = nc_f32_to_bf16(val);
+        }
+    }
+}
+
+// pc_launch_groups: groups = (n_tok <= 4) ? chunks : (n_tok * chunks), threads = 128
+nc_dsa_scores_warp :: (
+    item:int, n_tok:int, past_len:int, kv_total:int, mqa_stride:int, w_off:int, weight_scale:f32,
+    q_idx:[]f32, mqa_in:[]f32, k_idx_cache_u32:[]u32, scores_out:[]f32
+) #export_c #effects(all) {
+    chunks := (kv_total + 63) >> 6;
+    if n_tok <= 4 {
+        ch := item;
+        for thread:0..<NC_NT128 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            d4 := lane * 4;
+            d2 := lane * 2;
+            s_base := ch * 64 + sg * 16;
+            for j:0..<16 {
+                s := s_base + j;
+                if s < kv_total {
+                    kb2 := s * 64 + d2;
+                    ku0 := k_idx_cache_u32[kb2];
+                    ku1 := k_idx_cache_u32[kb2 + 1];
+                    k0 := nc_bf16_lo(ku0); k1 := nc_bf16_hi(ku0);
+                    k2 := nc_bf16_lo(ku1); k3 := nc_bf16_hi(ku1);
+                    for t:0..<n_tok {
+                        q_pos := past_len + t;
+                        if s > q_pos {
+                            if lane == 0 { scores_out[t * kv_total + s] = NC_NEG_INF; }
+                        } else {
+                            qb0 := (t * 4 + 0) * 128 + d4;
+                            qb1 := (t * 4 + 1) * 128 + d4;
+                            qb2 := (t * 4 + 2) * 128 + d4;
+                            qb3 := (t * 4 + 3) * 128 + d4;
+                            d0 := nc_warp_sum(q_idx[qb0]*k0 + q_idx[qb0+1]*k1 + q_idx[qb0+2]*k2 + q_idx[qb0+3]*k3);
+                            d1 := nc_warp_sum(q_idx[qb1]*k0 + q_idx[qb1+1]*k1 + q_idx[qb1+2]*k2 + q_idx[qb1+3]*k3);
+                            d2v := nc_warp_sum(q_idx[qb2]*k0 + q_idx[qb2+1]*k1 + q_idx[qb2+2]*k2 + q_idx[qb2+3]*k3);
+                            d3 := nc_warp_sum(q_idx[qb3]*k0 + q_idx[qb3+1]*k1 + q_idx[qb3+2]*k2 + q_idx[qb3+3]*k3);
+                            if lane == 0 {
+                                wb := t * mqa_stride + w_off;
+                                tot:f32 = 0.0f32;
+                                if d0  > 0.0f32 { tot += d0  * mqa_in[wb]     * weight_scale; }
+                                if d1  > 0.0f32 { tot += d1  * mqa_in[wb + 1] * weight_scale; }
+                                if d2v > 0.0f32 { tot += d2v * mqa_in[wb + 2] * weight_scale; }
+                                if d3  > 0.0f32 { tot += d3  * mqa_in[wb + 3] * weight_scale; }
+                                scores_out[t * kv_total + s] = tot;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        t := item / chunks;
+        ch := item - t * chunks;
+        q_pos := past_len + t;
+        for thread:0..<NC_NT128 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            d4 := lane * 4;
+            d2 := lane * 2;
+            if t < n_tok {
+                qb0 := (t * 4 + 0) * 128 + d4;
+                qb1 := (t * 4 + 1) * 128 + d4;
+                qb2 := (t * 4 + 2) * 128 + d4;
+                qb3 := (t * 4 + 3) * 128 + d4;
+                q00 := q_idx[qb0]; q01 := q_idx[qb0 + 1]; q02 := q_idx[qb0 + 2]; q03 := q_idx[qb0 + 3];
+                q10 := q_idx[qb1]; q11 := q_idx[qb1 + 1]; q12 := q_idx[qb1 + 2]; q13 := q_idx[qb1 + 3];
+                q20 := q_idx[qb2]; q21 := q_idx[qb2 + 1]; q22 := q_idx[qb2 + 2]; q23 := q_idx[qb2 + 3];
+                q30 := q_idx[qb3]; q31 := q_idx[qb3 + 1]; q32 := q_idx[qb3 + 2]; q33 := q_idx[qb3 + 3];
+                wb := t * mqa_stride + w_off;
+                w0 := mqa_in[wb]     * weight_scale;
+                w1 := mqa_in[wb + 1] * weight_scale;
+                w2 := mqa_in[wb + 2] * weight_scale;
+                w3 := mqa_in[wb + 3] * weight_scale;
+                s_base := ch * 64 + sg * 16;
+                for j:0..<16 {
+                    s := s_base + j;
+                    if s < kv_total {
+                        if s > q_pos {
+                            if lane == 0 { scores_out[t * kv_total + s] = NC_NEG_INF; }
+                        } else {
+                            kb2 := s * 64 + d2;
+                            ku0 := k_idx_cache_u32[kb2];
+                            ku1 := k_idx_cache_u32[kb2 + 1];
+                            k0 := nc_bf16_lo(ku0); k1 := nc_bf16_hi(ku0);
+                            k2 := nc_bf16_lo(ku1); k3 := nc_bf16_hi(ku1);
+                            d0 := nc_warp_sum(q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3);
+                            d1 := nc_warp_sum(q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3);
+                            d2v := nc_warp_sum(q20 * k0 + q21 * k1 + q22 * k2 + q23 * k3);
+                            d3 := nc_warp_sum(q30 * k0 + q31 * k1 + q32 * k2 + q33 * k3);
+                            if lane == 0 {
+                                tot:f32 = 0.0f32;
+                                if d0  > 0.0f32 { tot += d0  * w0; }
+                                if d1  > 0.0f32 { tot += d1  * w1; }
+                                if d2v > 0.0f32 { tot += d2v * w2; }
+                                if d3  > 0.0f32 { tot += d3  * w3; }
+                                scores_out[t * kv_total + s] = tot;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Exact GPU-only Top-K selection (8-step 4-bit radix u32 threshold search + warp-scanned ascending KV compaction)
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_dsa_topk :: (
+    item:int, past_len:int, kv_total:int, topk:int,
+    scores:[]f32, out_idx:[]u32
+) #export_c #effects(all) {
+    part:[256]u32 = ---;
+    gt_arr:[256]u32 = ---;
+    eq_arr:[256]u32 = ---;
+
+    qlen := past_len + item + 1;
+    if qlen <= topk { return; }
+    sbase := item * kv_total;
+    obase := item * topk;
+    prefix:u32 = 0;
+    for step:0..<8 {
+        sh  := cast(u32)((7 - step) * 4);
+        p1  := prefix | (cast(u32)1  << sh);
+        p2  := prefix | (cast(u32)2  << sh);
+        p3  := prefix | (cast(u32)3  << sh);
+        p4  := prefix | (cast(u32)4  << sh);
+        p5  := prefix | (cast(u32)5  << sh);
+        p6  := prefix | (cast(u32)6  << sh);
+        p7  := prefix | (cast(u32)7  << sh);
+        p8  := prefix | (cast(u32)8  << sh);
+        p9  := prefix | (cast(u32)9  << sh);
+        p10 := prefix | (cast(u32)10 << sh);
+        p11 := prefix | (cast(u32)11 << sh);
+        p12 := prefix | (cast(u32)12 << sh);
+        p13 := prefix | (cast(u32)13 << sh);
+        p14 := prefix | (cast(u32)14 << sh);
+        p15 := prefix | (cast(u32)15 << sh);
+        for thread:0..<NC_NT256 {
+            lane := thread & 31;
+            c1:f32=0;  c2:f32=0;  c3:f32=0;  c4:f32=0;  c5:f32=0;
+            c6:f32=0;  c7:f32=0;  c8:f32=0;  c9:f32=0;  c10:f32=0;
+            c11:f32=0; c12:f32=0; c13:f32=0; c14:f32=0; c15:f32=0;
+            n_it := (qlen - thread + 255) >> 8;
+            for k:0..<n_it {
+                s := thread + k * 256;
+                if s < qlen {
+                    ord := nc_f32_to_ord(scores[sbase + s]);
+                    if ord >= p1 {
+                        c1 += 1.0f32;
+                        if ord >= p8 {
+                            c2 += 1.0f32; c3 += 1.0f32; c4 += 1.0f32;
+                            c5 += 1.0f32; c6 += 1.0f32; c7 += 1.0f32; c8 += 1.0f32;
+                            if ord >= p9  { c9  += 1.0f32; }
+                            if ord >= p10 { c10 += 1.0f32; }
+                            if ord >= p11 { c11 += 1.0f32; }
+                            if ord >= p12 { c12 += 1.0f32; }
+                            if ord >= p13 { c13 += 1.0f32; }
+                            if ord >= p14 { c14 += 1.0f32; }
+                            if ord >= p15 { c15 += 1.0f32; }
+                        } else {
+                            if ord >= p2 { c2 += 1.0f32; }
+                            if ord >= p3 { c3 += 1.0f32; }
+                            if ord >= p4 { c4 += 1.0f32; }
+                            if ord >= p5 { c5 += 1.0f32; }
+                            if ord >= p6 { c6 += 1.0f32; }
+                            if ord >= p7 { c7 += 1.0f32; }
+                        }
+                    }
+                }
+            }
+            s1  := nc_warp_sum(c1);  s2  := nc_warp_sum(c2);  s3  := nc_warp_sum(c3);
+            s4  := nc_warp_sum(c4);  s5  := nc_warp_sum(c5);  s6  := nc_warp_sum(c6);
+            s7  := nc_warp_sum(c7);  s8  := nc_warp_sum(c8);  s9  := nc_warp_sum(c9);
+            s10 := nc_warp_sum(c10); s11 := nc_warp_sum(c11); s12 := nc_warp_sum(c12);
+            s13 := nc_warp_sum(c13); s14 := nc_warp_sum(c14); s15 := nc_warp_sum(c15);
+            my_s:f32 = 0.0f32;
+            if lane == 0  { my_s = s1;  }
+            if lane == 1  { my_s = s2;  }
+            if lane == 2  { my_s = s3;  }
+            if lane == 3  { my_s = s4;  }
+            if lane == 4  { my_s = s5;  }
+            if lane == 5  { my_s = s6;  }
+            if lane == 6  { my_s = s7;  }
+            if lane == 7  { my_s = s8;  }
+            if lane == 8  { my_s = s9;  }
+            if lane == 9  { my_s = s10; }
+            if lane == 10 { my_s = s11; }
+            if lane == 11 { my_s = s12; }
+            if lane == 12 { my_s = s13; }
+            if lane == 13 { my_s = s14; }
+            if lane == 14 { my_s = s15; }
+            part[thread] = cast(u32)(my_s + 0.25f32);
+        }
+        best_m:u32 = 0;
+        for m:1..<16 {
+            mi := m - 1;
+            tot := part[mi] + part[32 + mi] + part[64 + mi] + part[96 + mi] + part[128 + mi] + part[160 + mi] + part[192 + mi] + part[224 + mi];
+            if cast(int)tot >= topk {
+                best_m = cast(u32)m;
+            }
+        }
+        prefix = prefix | (best_m << sh);
+    }
+    chunk := (qlen + 255) >> 8;
+    for thread:0..<NC_NT256 {
+        s_lo := thread * chunk;
+        s_hi_raw := s_lo + chunk;
+        s_hi := ifx s_hi_raw < qlen then s_hi_raw else qlen;
+        gt:u32 = 0;
+        eq:u32 = 0;
+        if s_lo < s_hi {
+            for s:s_lo..<s_hi {
+                ord := nc_f32_to_ord(scores[sbase + s]);
+                if ord > prefix { gt += 1; }
+                else if ord == prefix { eq += 1; }
+            }
+        }
+        gt_arr[thread] = gt;
+        eq_arr[thread] = eq;
+        w_gt := nc_warp_sum(f32(gt));
+        w_eq := nc_warp_sum(f32(eq));
+        part[thread] = ifx (thread & 31) == 0 then ((cast(u32)(w_gt + 0.25f32) << 16) | (cast(u32)(w_eq + 0.25f32) & 65535)) else 0;
+    }
+    for thread:0..<NC_NT256 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        tot_gt := 0;
+        for w:0..<8 { tot_gt += cast(int)(part[w * 32] >> 16); }
+        need_eq := topk - tot_gt;
+        if need_eq < 0 { need_eq = 0; }
+        gt_before := 0;
+        eq_before := 0;
+        for w:0..<sg {
+            pk := part[w * 32];
+            gt_before += cast(int)(pk >> 16);
+            eq_before += cast(int)(pk & 65535);
+        }
+        wbase := sg * 32;
+        for l:0..<lane {
+            gt_before += cast(int)gt_arr[wbase + l];
+            eq_before += cast(int)eq_arr[wbase + l];
+        }
+        prior_eq := ifx eq_before < need_eq then eq_before else need_eq;
+        rem_eq := need_eq - prior_eq;
+        my_eq := cast(int)eq_arr[thread];
+        take_eq := ifx my_eq < rem_eq then my_eq else rem_eq;
+        wr := obase + gt_before + prior_eq;
+
+        s_lo := thread * chunk;
+        s_hi_raw := s_lo + chunk;
+        s_hi := ifx s_hi_raw < qlen then s_hi_raw else qlen;
+        if s_lo < s_hi {
+            for s:s_lo..<s_hi {
+                ord := nc_f32_to_ord(scores[sbase + s]);
+                if ord > prefix {
+                    out_idx[wr] = cast(u32)s;
+                    wr += 1;
+                } else if ord == prefix && take_eq > 0 {
+                    out_idx[wr] = cast(u32)s;
+                    wr += 1;
+                    take_eq -= 1;
+                }
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok * h_groups * n_splits, threads = 256
+nc_mqa_attn_split :: (
+    item:int, past_len:int, n_heads:int, head_dim:int, mqa_stride:int,
+    topk:int, use_sparse:int, n_splits:int,
+    mqa_in:[]f32, k_cache_u32:[]u32, v_cache_u32:[]u32, sparse_idx:[]u32,
+    split_ml:[]f32, split_acc:[]f32, out:[]f32
+) #export_c #effects(all) {
+    h_groups := (n_heads + 15) >> 4;
+    hg_sp := h_groups * n_splits;
+    t := item / hg_sp;
+    rem := item - t * hg_sp;
+    hg := rem / n_splits;
+    sp := rem - hg * n_splits;
+    q_pos := past_len + t;
+    kv_len := q_pos + 1;
+    do_sp := use_sparse != 0 && kv_len > topk;
+    n_iter := ifx do_sp then topk else kv_len;
+    chunk := (n_iter + n_splits - 1) / n_splits;
+    step_lo := sp * chunk;
+    step_hi_raw := step_lo + chunk;
+    step_hi := ifx step_hi_raw < n_iter then step_hi_raw else n_iter;
+    scale := 1.0f32 / sqrt(f32(head_dim));
+    sp_base := t * topk;
+    hd_u32 := head_dim >> 1;
+
+    for thread:0..<NC_NT256 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        h0 := hg * 16 + sg * 2;
+        h1 := h0 + 1;
+        has1 := h1 < n_heads;
+        if h0 < n_heads {
+            qb0 := t * mqa_stride + h0 * head_dim + lane * 8;
+            q00 := mqa_in[qb0]     * scale; q01 := mqa_in[qb0 + 1] * scale;
+            q02 := mqa_in[qb0 + 2] * scale; q03 := mqa_in[qb0 + 3] * scale;
+            q04 := mqa_in[qb0 + 4] * scale; q05 := mqa_in[qb0 + 5] * scale;
+            q06 := mqa_in[qb0 + 6] * scale; q07 := mqa_in[qb0 + 7] * scale;
+
+            q10:f32 = 0.0f32; q11:f32 = 0.0f32; q12:f32 = 0.0f32; q13:f32 = 0.0f32;
+            q14:f32 = 0.0f32; q15:f32 = 0.0f32; q16:f32 = 0.0f32; q17:f32 = 0.0f32;
+            if has1 {
+                qb1 := t * mqa_stride + h1 * head_dim + lane * 8;
+                q10 = mqa_in[qb1]     * scale; q11 = mqa_in[qb1 + 1] * scale;
+                q12 = mqa_in[qb1 + 2] * scale; q13 = mqa_in[qb1 + 3] * scale;
+                q14 = mqa_in[qb1 + 4] * scale; q15 = mqa_in[qb1 + 5] * scale;
+                q16 = mqa_in[qb1 + 6] * scale; q17 = mqa_in[qb1 + 7] * scale;
+            }
+
+            m0:f32 = NC_NEG_INF; l0:f32 = 0.0f32;
+            a00:f32 = 0.0f32; a01:f32 = 0.0f32; a02:f32 = 0.0f32; a03:f32 = 0.0f32;
+            a04:f32 = 0.0f32; a05:f32 = 0.0f32; a06:f32 = 0.0f32; a07:f32 = 0.0f32;
+
+            m1:f32 = NC_NEG_INF; l1:f32 = 0.0f32;
+            a10:f32 = 0.0f32; a11:f32 = 0.0f32; a12:f32 = 0.0f32; a13:f32 = 0.0f32;
+            a14:f32 = 0.0f32; a15:f32 = 0.0f32; a16:f32 = 0.0f32; a17:f32 = 0.0f32;
+
+            if step_lo < step_hi {
+                for step:step_lo..<step_hi {
+                    s := ifx do_sp then cast(int)sparse_idx[sp_base + step] else step;
+                    kb4 := s * hd_u32 + lane * 4;
+                    ku0 := k_cache_u32[kb4];     ku1 := k_cache_u32[kb4 + 1];
+                    ku2 := k_cache_u32[kb4 + 2]; ku3 := k_cache_u32[kb4 + 3];
+                    k0 := nc_bf16_lo(ku0); k1 := nc_bf16_hi(ku0);
+                    k2 := nc_bf16_lo(ku1); k3 := nc_bf16_hi(ku1);
+                    k4 := nc_bf16_lo(ku2); k5 := nc_bf16_hi(ku2);
+                    k6 := nc_bf16_lo(ku3); k7 := nc_bf16_hi(ku3);
+
+                    dot0 := nc_warp_sum(q00*k0 + q01*k1 + q02*k2 + q03*k3 + q04*k4 + q05*k5 + q06*k6 + q07*k7);
+                    dot1 := nc_warp_sum(q10*k0 + q11*k1 + q12*k2 + q13*k3 + q14*k4 + q15*k5 + q16*k6 + q17*k7);
+
+                    vu0 := v_cache_u32[kb4];     vu1 := v_cache_u32[kb4 + 1];
+                    vu2 := v_cache_u32[kb4 + 2]; vu3 := v_cache_u32[kb4 + 3];
+                    v0 := nc_bf16_lo(vu0); v1 := nc_bf16_hi(vu0);
+                    v2 := nc_bf16_lo(vu1); v3 := nc_bf16_hi(vu1);
+                    v4 := nc_bf16_lo(vu2); v5 := nc_bf16_hi(vu2);
+                    v6 := nc_bf16_lo(vu3); v7 := nc_bf16_hi(vu3);
+
+                    m0_new := ifx dot0 > m0 then dot0 else m0;
+                    al0 := exp(m0 - m0_new);
+                    p0  := exp(dot0 - m0_new);
+                    l0  = l0 * al0 + p0;
+                    a00 = a00 * al0 + p0 * v0; a01 = a01 * al0 + p0 * v1;
+                    a02 = a02 * al0 + p0 * v2; a03 = a03 * al0 + p0 * v3;
+                    a04 = a04 * al0 + p0 * v4; a05 = a05 * al0 + p0 * v5;
+                    a06 = a06 * al0 + p0 * v6; a07 = a07 * al0 + p0 * v7;
+                    m0  = m0_new;
+
+                    if has1 {
+                        m1_new := ifx dot1 > m1 then dot1 else m1;
+                        al1 := exp(m1 - m1_new);
+                        p1  := exp(dot1 - m1_new);
+                        l1  = l1 * al1 + p1;
+                        a10 = a10 * al1 + p1 * v0; a11 = a11 * al1 + p1 * v1;
+                        a12 = a12 * al1 + p1 * v2; a13 = a13 * al1 + p1 * v3;
+                        a14 = a14 * al1 + p1 * v4; a15 = a15 * al1 + p1 * v5;
+                        a16 = a16 * al1 + p1 * v6; a17 = a17 * al1 + p1 * v7;
+                        m1  = m1_new;
+                    }
+                }
+            }
+            if n_splits <= 1 {
+                inv0 := ifx l0 > 0.0f32 then (1.0f32 / l0) else 0.0f32;
+                ob0 := (t * n_heads + h0) * head_dim + lane * 8;
+                out[ob0]     = a00 * inv0; out[ob0 + 1] = a01 * inv0;
+                out[ob0 + 2] = a02 * inv0; out[ob0 + 3] = a03 * inv0;
+                out[ob0 + 4] = a04 * inv0; out[ob0 + 5] = a05 * inv0;
+                out[ob0 + 6] = a06 * inv0; out[ob0 + 7] = a07 * inv0;
+                if has1 {
+                    inv1 := ifx l1 > 0.0f32 then (1.0f32 / l1) else 0.0f32;
+                    ob1 := (t * n_heads + h1) * head_dim + lane * 8;
+                    out[ob1]     = a10 * inv1; out[ob1 + 1] = a11 * inv1;
+                    out[ob1 + 2] = a12 * inv1; out[ob1 + 3] = a13 * inv1;
+                    out[ob1 + 4] = a14 * inv1; out[ob1 + 5] = a15 * inv1;
+                    out[ob1 + 6] = a16 * inv1; out[ob1 + 7] = a17 * inv1;
+                }
+            } else {
+                th0 := (t * n_heads + h0) * n_splits + sp;
+                if lane == 0 {
+                    split_ml[th0 * 2]     = m0;
+                    split_ml[th0 * 2 + 1] = l0;
+                }
+                ab0 := th0 * head_dim + lane * 8;
+                split_acc[ab0]     = a00; split_acc[ab0 + 1] = a01;
+                split_acc[ab0 + 2] = a02; split_acc[ab0 + 3] = a03;
+                split_acc[ab0 + 4] = a04; split_acc[ab0 + 5] = a05;
+                split_acc[ab0 + 6] = a06; split_acc[ab0 + 7] = a07;
+                if has1 {
+                    th1 := (t * n_heads + h1) * n_splits + sp;
+                    if lane == 0 {
+                        split_ml[th1 * 2]     = m1;
+                        split_ml[th1 * 2 + 1] = l1;
+                    }
+                    ab1 := th1 * head_dim + lane * 8;
+                    split_acc[ab1]     = a10; split_acc[ab1 + 1] = a11;
+                    split_acc[ab1 + 2] = a12; split_acc[ab1 + 3] = a13;
+                    split_acc[ab1 + 4] = a14; split_acc[ab1 + 5] = a15;
+                    split_acc[ab1 + 6] = a16; split_acc[ab1 + 7] = a17;
+                }
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok * rd_h_groups, threads = 256
+nc_mqa_attn_reduce :: (
+    item:int, n_heads:int, head_dim:int, n_splits:int,
+    split_ml:[]f32, split_acc:[]f32, out:[]f32
+) #export_c #effects(all) {
+    h_groups := (n_heads + 7) >> 3;
+    t := item / h_groups;
+    hg := item - t * h_groups;
+    for thread:0..<NC_NT256 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        h := hg * 8 + sg;
+        if h < n_heads {
+            th_base := (t * n_heads + h) * n_splits;
+            m_max:f32 = NC_NEG_INF;
+            for sp:0..<n_splits {
+                ms := split_ml[(th_base + sp) * 2];
+                ls := split_ml[(th_base + sp) * 2 + 1];
+                if ls > 0.0f32 && ms > m_max { m_max = ms; }
+            }
+            l_tot:f32 = 0.0f32;
+            a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+            a4:f32 = 0.0f32; a5:f32 = 0.0f32; a6:f32 = 0.0f32; a7:f32 = 0.0f32;
+            for sp:0..<n_splits {
+                ls := split_ml[(th_base + sp) * 2 + 1];
+                if ls > 0.0f32 {
+                    ms := split_ml[(th_base + sp) * 2];
+                    w := exp(ms - m_max);
+                    l_tot += ls * w;
+                    ab := (th_base + sp) * head_dim + lane * 8;
+                    a0 += split_acc[ab]     * w; a1 += split_acc[ab + 1] * w;
+                    a2 += split_acc[ab + 2] * w; a3 += split_acc[ab + 3] * w;
+                    a4 += split_acc[ab + 4] * w; a5 += split_acc[ab + 5] * w;
+                    a6 += split_acc[ab + 6] * w; a7 += split_acc[ab + 7] * w;
+                }
+            }
+            inv_l := ifx l_tot > 0.0f32 then (1.0f32 / l_tot) else 0.0f32;
+            ob := (t * n_heads + h) * head_dim + lane * 8;
+            out[ob]     = a0 * inv_l; out[ob + 1] = a1 * inv_l;
+            out[ob + 2] = a2 * inv_l; out[ob + 3] = a3 * inv_l;
+            out[ob + 4] = a4 * inv_l; out[ob + 5] = a5 * inv_l;
+            out[ob + 6] = a6 * inv_l; out[ob + 7] = a7 * inv_l;
+        }
+    }
+}
+
+// ---- 8. Warp Top-10 Router (512 Experts) + Unique-Expert Planner for `nb = 1..8` ----
+// pc_launch_groups: groups = (up_gpe == 0) ? ((nb + 7) / 8) : (1 + nb), threads = 256
+nc_moe_route_plan_nb :: (
+    item:int, n_experts:int, top_k:int, nb:int, in_stride:int, up_gpe:int, dn_gpe:int, routed_scale:f32,
+    gate_down:[]f32, biases:[]f32,
+    out_idx:[]u32, out_w:[]f32,
+    u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32,
+    x_lat_out:[]f32
+) #export_c #effects(all) {
+    tg_ids:[256]u32 = ---;
+    tg_em:[512]u32 = ---;
+    tg_pc:[256]u32 = ---;
+    tg_ws:[256]u32 = ---;
+    ne_b := ifx n_experts <= 512 then n_experts else 512;
+    tk_b := top_k & 15;
+
+    if up_gpe == 0 {
+        for thread:0..<NC_NT256 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            t := item * 8 + sg;
+            if t < nb {
+                rb := t * in_stride;
+                s0:f32=0;  s1:f32=0;  s2:f32=0;  s3:f32=0;  s4:f32=0;  s5:f32=0;  s6:f32=0;  s7:f32=0;
+                s8:f32=0;  s9:f32=0;  s10:f32=0; s11:f32=0; s12:f32=0; s13:f32=0; s14:f32=0; s15:f32=0;
+                r0:f32=NC_NEG_INF;  r1:f32=NC_NEG_INF;  r2:f32=NC_NEG_INF;  r3:f32=NC_NEG_INF;
+                r4:f32=NC_NEG_INF;  r5:f32=NC_NEG_INF;  r6:f32=NC_NEG_INF;  r7:f32=NC_NEG_INF;
+                r8:f32=NC_NEG_INF;  r9:f32=NC_NEG_INF;  r10:f32=NC_NEG_INF; r11:f32=NC_NEG_INF;
+                r12:f32=NC_NEG_INF; r13:f32=NC_NEG_INF; r14:f32=NC_NEG_INF; r15:f32=NC_NEG_INF;
+                if lane       < ne_b { s0  = nc_sigmoid(gate_down[rb + lane]);       r0  = s0  + biases[lane]; }
+                if lane + 32  < ne_b { s1  = nc_sigmoid(gate_down[rb + lane + 32]);  r1  = s1  + biases[lane + 32]; }
+                if lane + 64  < ne_b { s2  = nc_sigmoid(gate_down[rb + lane + 64]);  r2  = s2  + biases[lane + 64]; }
+                if lane + 96  < ne_b { s3  = nc_sigmoid(gate_down[rb + lane + 96]);  r3  = s3  + biases[lane + 96]; }
+                if lane + 128 < ne_b { s4  = nc_sigmoid(gate_down[rb + lane + 128]); r4  = s4  + biases[lane + 128]; }
+                if lane + 160 < ne_b { s5  = nc_sigmoid(gate_down[rb + lane + 160]); r5  = s5  + biases[lane + 160]; }
+                if lane + 192 < ne_b { s6  = nc_sigmoid(gate_down[rb + lane + 192]); r6  = s6  + biases[lane + 192]; }
+                if lane + 224 < ne_b { s7  = nc_sigmoid(gate_down[rb + lane + 224]); r7  = s7  + biases[lane + 224]; }
+                if lane + 256 < ne_b { s8  = nc_sigmoid(gate_down[rb + lane + 256]); r8  = s8  + biases[lane + 256]; }
+                if lane + 288 < ne_b { s9  = nc_sigmoid(gate_down[rb + lane + 288]); r9  = s9  + biases[lane + 288]; }
+                if lane + 320 < ne_b { s10 = nc_sigmoid(gate_down[rb + lane + 320]); r10 = s10 + biases[lane + 320]; }
+                if lane + 352 < ne_b { s11 = nc_sigmoid(gate_down[rb + lane + 352]); r11 = s11 + biases[lane + 352]; }
+                if lane + 384 < ne_b { s12 = nc_sigmoid(gate_down[rb + lane + 384]); r12 = s12 + biases[lane + 384]; }
+                if lane + 416 < ne_b { s13 = nc_sigmoid(gate_down[rb + lane + 416]); r13 = s13 + biases[lane + 416]; }
+                if lane + 448 < ne_b { s14 = nc_sigmoid(gate_down[rb + lane + 448]); r14 = s14 + biases[lane + 448]; }
+                if lane + 480 < ne_b { s15 = nc_sigmoid(gate_down[rb + lane + 480]); r15 = s15 + biases[lane + 480]; }
+
+                denom:f32 = 1.0e-20f32;
+                my_id:u32 = 999;
+                my_wt:f32 = 0.0f32;
+                for k:0..<tk_b {
+                    b_lo := nc_max(nc_max(nc_max(r0, r1), nc_max(r2, r3)), nc_max(nc_max(r4, r5), nc_max(r6, r7)));
+                    b_hi := nc_max(nc_max(nc_max(r8, r9), nc_max(r10, r11)), nc_max(nc_max(r12, r13), nc_max(r14, r15)));
+                    gmax := nc_warp_max(nc_max(b_lo, b_hi));
+                    cand:f32 = 999.0f32;
+                    if r15 == gmax { cand = f32(lane + 480); }
+                    if r14 == gmax { cand = f32(lane + 448); }
+                    if r13 == gmax { cand = f32(lane + 416); }
+                    if r12 == gmax { cand = f32(lane + 384); }
+                    if r11 == gmax { cand = f32(lane + 352); }
+                    if r10 == gmax { cand = f32(lane + 320); }
+                    if r9  == gmax { cand = f32(lane + 288); }
+                    if r8  == gmax { cand = f32(lane + 256); }
+                    if r7  == gmax { cand = f32(lane + 224); }
+                    if r6  == gmax { cand = f32(lane + 192); }
+                    if r5  == gmax { cand = f32(lane + 160); }
+                    if r4  == gmax { cand = f32(lane + 128); }
+                    if r3  == gmax { cand = f32(lane + 96); }
+                    if r2  == gmax { cand = f32(lane + 64); }
+                    if r1  == gmax { cand = f32(lane + 32); }
+                    if r0  == gmax { cand = f32(lane); }
+                    win_f := -nc_warp_max(-cand);
+                    win_e := cast(int)(win_f + 0.25f32);
+                    eblk := win_e >> 5;
+                    my_sc:f32 = 0.0f32;
+                    if (win_e & 31) == lane {
+                        if eblk == 0       { my_sc = s0;  r0  = NC_NEG_INF; }
+                        else if eblk == 1  { my_sc = s1;  r1  = NC_NEG_INF; }
+                        else if eblk == 2  { my_sc = s2;  r2  = NC_NEG_INF; }
+                        else if eblk == 3  { my_sc = s3;  r3  = NC_NEG_INF; }
+                        else if eblk == 4  { my_sc = s4;  r4  = NC_NEG_INF; }
+                        else if eblk == 5  { my_sc = s5;  r5  = NC_NEG_INF; }
+                        else if eblk == 6  { my_sc = s6;  r6  = NC_NEG_INF; }
+                        else if eblk == 7  { my_sc = s7;  r7  = NC_NEG_INF; }
+                        else if eblk == 8  { my_sc = s8;  r8  = NC_NEG_INF; }
+                        else if eblk == 9  { my_sc = s9;  r9  = NC_NEG_INF; }
+                        else if eblk == 10 { my_sc = s10; r10 = NC_NEG_INF; }
+                        else if eblk == 11 { my_sc = s11; r11 = NC_NEG_INF; }
+                        else if eblk == 12 { my_sc = s12; r12 = NC_NEG_INF; }
+                        else if eblk == 13 { my_sc = s13; r13 = NC_NEG_INF; }
+                        else if eblk == 14 { my_sc = s14; r14 = NC_NEG_INF; }
+                        else               { my_sc = s15; r15 = NC_NEG_INF; }
+                    }
+                    win_s := nc_warp_sum(my_sc);
+                    denom += win_s;
+                    if lane == k {
+                        my_id = cast(u32)win_e;
+                        my_wt = win_s;
+                    }
+                }
+                inv_d := routed_scale / denom;
+                if lane < tk_b {
+                    out_idx[t * tk_b + lane] = my_id;
+                    out_w[t * tk_b + lane]   = my_wt * inv_d;
+                }
+            }
+        }
+    } else if item == 0 {
+        for thread:0..<NC_NT256 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            my_id:u32 = 999;
+            if sg < nb {
+                rb := sg * in_stride;
+                s0:f32=0;  s1:f32=0;  s2:f32=0;  s3:f32=0;  s4:f32=0;  s5:f32=0;  s6:f32=0;  s7:f32=0;
+                s8:f32=0;  s9:f32=0;  s10:f32=0; s11:f32=0; s12:f32=0; s13:f32=0; s14:f32=0; s15:f32=0;
+                r0:f32=NC_NEG_INF;  r1:f32=NC_NEG_INF;  r2:f32=NC_NEG_INF;  r3:f32=NC_NEG_INF;
+                r4:f32=NC_NEG_INF;  r5:f32=NC_NEG_INF;  r6:f32=NC_NEG_INF;  r7:f32=NC_NEG_INF;
+                r8:f32=NC_NEG_INF;  r9:f32=NC_NEG_INF;  r10:f32=NC_NEG_INF; r11:f32=NC_NEG_INF;
+                r12:f32=NC_NEG_INF; r13:f32=NC_NEG_INF; r14:f32=NC_NEG_INF; r15:f32=NC_NEG_INF;
+                if lane       < ne_b { s0  = nc_sigmoid(gate_down[rb + lane]);       r0  = s0  + biases[lane]; }
+                if lane + 32  < ne_b { s1  = nc_sigmoid(gate_down[rb + lane + 32]);  r1  = s1  + biases[lane + 32]; }
+                if lane + 64  < ne_b { s2  = nc_sigmoid(gate_down[rb + lane + 64]);  r2  = s2  + biases[lane + 64]; }
+                if lane + 96  < ne_b { s3  = nc_sigmoid(gate_down[rb + lane + 96]);  r3  = s3  + biases[lane + 96]; }
+                if lane + 128 < ne_b { s4  = nc_sigmoid(gate_down[rb + lane + 128]); r4  = s4  + biases[lane + 128]; }
+                if lane + 160 < ne_b { s5  = nc_sigmoid(gate_down[rb + lane + 160]); r5  = s5  + biases[lane + 160]; }
+                if lane + 192 < ne_b { s6  = nc_sigmoid(gate_down[rb + lane + 192]); r6  = s6  + biases[lane + 192]; }
+                if lane + 224 < ne_b { s7  = nc_sigmoid(gate_down[rb + lane + 224]); r7  = s7  + biases[lane + 224]; }
+                if lane + 256 < ne_b { s8  = nc_sigmoid(gate_down[rb + lane + 256]); r8  = s8  + biases[lane + 256]; }
+                if lane + 288 < ne_b { s9  = nc_sigmoid(gate_down[rb + lane + 288]); r9  = s9  + biases[lane + 288]; }
+                if lane + 320 < ne_b { s10 = nc_sigmoid(gate_down[rb + lane + 320]); r10 = s10 + biases[lane + 320]; }
+                if lane + 352 < ne_b { s11 = nc_sigmoid(gate_down[rb + lane + 352]); r11 = s11 + biases[lane + 352]; }
+                if lane + 384 < ne_b { s12 = nc_sigmoid(gate_down[rb + lane + 384]); r12 = s12 + biases[lane + 384]; }
+                if lane + 416 < ne_b { s13 = nc_sigmoid(gate_down[rb + lane + 416]); r13 = s13 + biases[lane + 416]; }
+                if lane + 448 < ne_b { s14 = nc_sigmoid(gate_down[rb + lane + 448]); r14 = s14 + biases[lane + 448]; }
+                if lane + 480 < ne_b { s15 = nc_sigmoid(gate_down[rb + lane + 480]); r15 = s15 + biases[lane + 480]; }
+
+                denom:f32 = 1.0e-20f32;
+                my_wt:f32 = 0.0f32;
+                for k:0..<tk_b {
+                    b_lo := nc_max(nc_max(nc_max(r0, r1), nc_max(r2, r3)), nc_max(nc_max(r4, r5), nc_max(r6, r7)));
+                    b_hi := nc_max(nc_max(nc_max(r8, r9), nc_max(r10, r11)), nc_max(nc_max(r12, r13), nc_max(r14, r15)));
+                    gmax := nc_warp_max(nc_max(b_lo, b_hi));
+                    cand:f32 = 999.0f32;
+                    if r15 == gmax { cand = f32(lane + 480); }
+                    if r14 == gmax { cand = f32(lane + 448); }
+                    if r13 == gmax { cand = f32(lane + 416); }
+                    if r12 == gmax { cand = f32(lane + 384); }
+                    if r11 == gmax { cand = f32(lane + 352); }
+                    if r10 == gmax { cand = f32(lane + 320); }
+                    if r9  == gmax { cand = f32(lane + 288); }
+                    if r8  == gmax { cand = f32(lane + 256); }
+                    if r7  == gmax { cand = f32(lane + 224); }
+                    if r6  == gmax { cand = f32(lane + 192); }
+                    if r5  == gmax { cand = f32(lane + 160); }
+                    if r4  == gmax { cand = f32(lane + 128); }
+                    if r3  == gmax { cand = f32(lane + 96); }
+                    if r2  == gmax { cand = f32(lane + 64); }
+                    if r1  == gmax { cand = f32(lane + 32); }
+                    if r0  == gmax { cand = f32(lane); }
+                    win_f := -nc_warp_max(-cand);
+                    win_e := cast(int)(win_f + 0.25f32);
+                    eblk := win_e >> 5;
+                    my_sc:f32 = 0.0f32;
+                    if (win_e & 31) == lane {
+                        if eblk == 0       { my_sc = s0;  r0  = NC_NEG_INF; }
+                        else if eblk == 1  { my_sc = s1;  r1  = NC_NEG_INF; }
+                        else if eblk == 2  { my_sc = s2;  r2  = NC_NEG_INF; }
+                        else if eblk == 3  { my_sc = s3;  r3  = NC_NEG_INF; }
+                        else if eblk == 4  { my_sc = s4;  r4  = NC_NEG_INF; }
+                        else if eblk == 5  { my_sc = s5;  r5  = NC_NEG_INF; }
+                        else if eblk == 6  { my_sc = s6;  r6  = NC_NEG_INF; }
+                        else if eblk == 7  { my_sc = s7;  r7  = NC_NEG_INF; }
+                        else if eblk == 8  { my_sc = s8;  r8  = NC_NEG_INF; }
+                        else if eblk == 9  { my_sc = s9;  r9  = NC_NEG_INF; }
+                        else if eblk == 10 { my_sc = s10; r10 = NC_NEG_INF; }
+                        else if eblk == 11 { my_sc = s11; r11 = NC_NEG_INF; }
+                        else if eblk == 12 { my_sc = s12; r12 = NC_NEG_INF; }
+                        else if eblk == 13 { my_sc = s13; r13 = NC_NEG_INF; }
+                        else if eblk == 14 { my_sc = s14; r14 = NC_NEG_INF; }
+                        else               { my_sc = s15; r15 = NC_NEG_INF; }
+                    }
+                    win_s := nc_warp_sum(my_sc);
+                    denom += win_s;
+                    if lane == k {
+                        my_id = cast(u32)win_e;
+                        my_wt = win_s;
+                    }
+                }
+                inv_d := routed_scale / denom;
+                if lane < tk_b {
+                    out_idx[sg * tk_b + lane] = my_id;
+                    out_w[sg * tk_b + lane]   = my_wt * inv_d;
+                }
+            }
+            tg_ids[thread] = my_id;
+        }
+        for thread:0..<NC_NT256 {
+            for p:0..<2 {
+                e := thread + 256 * p;
+                msk:u32 = 0;
+                if e < ne_b {
+                    eid := cast(u32)e;
+                    for t:0..<nb {
+                        base_id := t * 32;
+                        for k:0..<tk_b {
+                            if tg_ids[base_id + k] == eid {
+                                msk = msk | (cast(u32)1 << cast(u32)t);
+                            }
+                        }
+                    }
+                }
+                tg_em[thread + 256 * p] = msk;
+            }
+        }
+        for thread:0..<NC_NT256 {
+            e0 := thread * 2;
+            m0 := ifx e0 < ne_b then tg_em[e0] else 0;
+            m1 := ifx e0 + 1 < ne_b then tg_em[e0 + 1] else 0;
+            c := (ifx m0 != 0 then 1 else 0) + (ifx m1 != 0 then 1 else 0);
+            tg_pc[thread] = cast(u32)c;
+            ws := nc_warp_sum(f32(c));
+            tg_ws[thread] = ifx (thread & 31) == 0 then cast(u32)(ws + 0.25f32) else 0;
+        }
+        for thread:0..<NC_NT256 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            w_off := 0;
+            for w:0..<sg { w_off += cast(int)tg_ws[w * 32]; }
+            l_off := 0;
+            for l:0..<lane { l_off += cast(int)tg_pc[sg * 32 + l]; }
+            wr := w_off + l_off;
+            e0 := thread * 2;
+            m0 := ifx e0 < ne_b then tg_em[e0] else 0;
+            m1 := ifx e0 + 1 < ne_b then tg_em[e0 + 1] else 0;
+            if m0 != 0 { u_eids[wr] = cast(u32)e0;     u_mask[wr] = m0; wr += 1; }
+            if m1 != 0 { u_eids[wr] = cast(u32)(e0+1); u_mask[wr] = m1; }
+            if thread == 0 {
+                nu := cast(int)(tg_ws[0] + tg_ws[32] + tg_ws[64] + tg_ws[96] + tg_ws[128] + tg_ws[160] + tg_ws[192] + tg_ws[224]);
+                u_cnt[0] = cast(u32)nu;
+                u_cnt[1] = cast(u32)(nu * up_gpe);
+                u_cnt[2] = 1;
+                u_cnt[3] = 1;
+                u_cnt[4] = cast(u32)(nu * dn_gpe);
+                u_cnt[5] = 1;
+                u_cnt[6] = 1;
+            }
+        }
+        for thread:0..<NC_NT256 {
+            nu := cast(int)u_cnt[0] & 255;
+            if thread < nu {
+                eid := u_eids[thread];
+                msk := u_mask[thread];
+                for t:0..<nb {
+                    if (msk & (cast(u32)1 << cast(u32)t)) != 0 {
+                        base_id := t * 32;
+                        for k:0..<tk_b {
+                            if tg_ids[base_id + k] == eid {
+                                u_slot[thread * 8 + t] = cast(u32)k;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        t := item - 1;
+        lat_dim := in_stride - ne_b;
+        for thread:0..<NC_NT256 {
+            if t >= 0 && t < nb && lat_dim > 0 {
+                steps_l := (lat_dim + 255) >> 8;
+                src_b := t * in_stride + ne_b;
+                dst_b := t * lat_dim;
+                for kl:0..<steps_l {
+                    c := kl * 256 + thread;
+                    if c < lat_dim {
+                        x_lat_out[dst_b + c] = gate_down[src_b + c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 9a. Unique-Expert Hardware dp4a IQ4S MoE W1/W2 (`nb = 1..8`, `is_w2`: 0=W1, 1=W2) ----
+// pc_launch_warps: warps = max_u * ((rows + 1) / 2), block = 128
+nc_moe_iq4s_dp4a_nb :: (
+    item:int, rows:int, cols:int, nb:int, top_k:int, is_w2:int,
+    qs:[]u32, ds:[]u16, xq_qs:[]u32, xq_ds:[]f32,
+    u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32,
+    slot_out:[]f32
+) #export_c #effects(all) {
+    r_pairs := (rows + 1) >> 1;
+    u := item / r_pairs;
+    nu := cast(int)u_cnt[0] & 255;
+    if u < nu {
+        rp := item - u * r_pairs;
+        r0 := rp * 2;
+        has_r1 := r0 + 1 < rows;
+        r1 := ifx has_r1 then (r0 + 1) else r0;
+        eid := cast(int)u_eids[u];
+        msk := u_mask[u];
+        blocks := cols >> 5;
+        steps8 := (blocks + 7) >> 3;
+        rb0 := (eid * rows + r0) * blocks;
+        rb1 := (eid * rows + r1) * blocks;
+
+        in0 := ifx is_w2 != 0 then (0 * top_k + cast(int)u_slot[u * 8 + 0]) else 0;
+        in1 := ifx is_w2 != 0 then (1 * top_k + cast(int)u_slot[u * 8 + 1]) else 1;
+        in2 := ifx is_w2 != 0 then (2 * top_k + cast(int)u_slot[u * 8 + 2]) else 2;
+        in3 := ifx is_w2 != 0 then (3 * top_k + cast(int)u_slot[u * 8 + 3]) else 3;
+        in4 := ifx is_w2 != 0 then (4 * top_k + cast(int)u_slot[u * 8 + 4]) else 4;
+        in5 := ifx is_w2 != 0 then (5 * top_k + cast(int)u_slot[u * 8 + 5]) else 5;
+        in6 := ifx is_w2 != 0 then (6 * top_k + cast(int)u_slot[u * 8 + 6]) else 6;
+        in7 := ifx is_w2 != 0 then (7 * top_k + cast(int)u_slot[u * 8 + 7]) else 7;
+
+        for lane:0..<32 {
+            sub4 := lane & 3;
+            brel := lane >> 2;
+            a00:f32=0; a01:f32=0; a02:f32=0; a03:f32=0; a04:f32=0; a05:f32=0; a06:f32=0; a07:f32=0;
+            a10:f32=0; a11:f32=0; a12:f32=0; a13:f32=0; a14:f32=0; a15:f32=0; a16:f32=0; a17:f32=0;
+
+            for st:0..<steps8 {
+                b := st * 8 + brel;
+                if b < blocks {
+                    qw0 := qs[(rb0 + b) * 4 + sub4];
+                    sc0 := nc_fp16(cast(u32)ds[rb0 + b]);
+                    w0_lo := nc_iq4_s8x4(qw0);
+                    w0_hi := nc_iq4_s8x4(qw0 >> 4);
+                    w1_lo:u32 = 0; w1_hi:u32 = 0; sc1:f32 = 0.0f32;
+                    if has_r1 {
+                        qw1 := qs[(rb1 + b) * 4 + sub4];
+                        sc1   = nc_fp16(cast(u32)ds[rb1 + b]);
+                        w1_lo = nc_iq4_s8x4(qw1);
+                        w1_hi = nc_iq4_s8x4(qw1 >> 4);
+                    }
+                    if (msk & 1) != 0 {
+                        ib := in0 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a00 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a10 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 1 && (msk & 2) != 0 {
+                        ib := in1 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a01 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a11 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 2 && (msk & 4) != 0 {
+                        ib := in2 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a02 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a12 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 3 && (msk & 8) != 0 {
+                        ib := in3 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a03 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a13 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 4 && (msk & 16) != 0 {
+                        ib := in4 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a04 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a14 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 5 && (msk & 32) != 0 {
+                        ib := in5 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a05 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a15 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 6 && (msk & 64) != 0 {
+                        ib := in6 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a06 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a16 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                    if nb > 7 && (msk & 128) != 0 {
+                        ib := in7 * blocks + b; xb := ib * 8 + sub4; xl := xq_qs[xb]; xh := xq_qs[xb + 4]; xs := xq_ds[ib];
+                        a07 += sc0 * xs * f32(cu_dp4a(w0_lo, xl, cu_dp4a(w0_hi, xh, 0)));
+                        if has_r1 { a17 += sc1 * xs * f32(cu_dp4a(w1_lo, xl, cu_dp4a(w1_hi, xh, 0))); }
+                    }
+                }
+            }
+
+            if (msk & 1) != 0 {
+                sl := 0 * top_k + cast(int)u_slot[u * 8 + 0];
+                s0 := nc_warp_sum(a00); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a10); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 1 && (msk & 2) != 0 {
+                sl := 1 * top_k + cast(int)u_slot[u * 8 + 1];
+                s0 := nc_warp_sum(a01); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a11); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 2 && (msk & 4) != 0 {
+                sl := 2 * top_k + cast(int)u_slot[u * 8 + 2];
+                s0 := nc_warp_sum(a02); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a12); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 3 && (msk & 8) != 0 {
+                sl := 3 * top_k + cast(int)u_slot[u * 8 + 3];
+                s0 := nc_warp_sum(a03); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a13); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 4 && (msk & 16) != 0 {
+                sl := 4 * top_k + cast(int)u_slot[u * 8 + 4];
+                s0 := nc_warp_sum(a04); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a14); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 5 && (msk & 32) != 0 {
+                sl := 5 * top_k + cast(int)u_slot[u * 8 + 5];
+                s0 := nc_warp_sum(a05); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a15); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 6 && (msk & 64) != 0 {
+                sl := 6 * top_k + cast(int)u_slot[u * 8 + 6];
+                s0 := nc_warp_sum(a06); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a16); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+            if nb > 7 && (msk & 128) != 0 {
+                sl := 7 * top_k + cast(int)u_slot[u * 8 + 7];
+                s0 := nc_warp_sum(a07); if lane == 0 { slot_out[sl * rows + r0] = s0; }
+                if has_r1 { s1 := nc_warp_sum(a17); if lane == 0 { slot_out[sl * rows + r1] = s1; } }
+            }
+        }
+    }
+}
+
+// ---- 9c. Fused Weighted Slot Combine + Routed Expert RMSNorm (`slot_out -> z_norm`) ----
+// pc_launch_groups: groups = n_tok, threads = 256
+nc_moe_combine_rmsnorm :: (
+    item:int, top_k:int, latent_dim:int, eps:f32,
+    topk_w:[]f32, slot_out:[]f32, exp_norm_bf16:[]u16, z_norm_out:[]f32
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    wbase := item * top_k;
+    sbase := item * top_k * latent_dim;
+    obase := item * latent_dim;
+    steps := (latent_dim + 255) >> 8;
+
+    for thread:0..<NC_NT256 {
+        ss:f32 = 0.0f32;
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < latent_dim {
+                acc:f32 = 0.0f32;
+                for sl:0..<top_k {
+                    acc += topk_w[wbase + sl] * slot_out[sbase + sl * latent_dim + c];
+                }
+                z_norm_out[obase + c] = acc;
+                ss += acc * acc;
+            }
+        }
+        ws := nc_warp_sum(ss);
+        part[thread] = ifx (thread & 31) == 0 then ws else 0.0f32;
+    }
+    for thread:0..<NC_NT256 {
+        tot := part[0] + part[32] + part[64] + part[96] + part[128] + part[160] + part[192] + part[224];
+        inv := 1.0f32 / sqrt(tot / f32(latent_dim) + eps);
+        for k:0..<steps {
+            c := k * 256 + thread;
+            if c < latent_dim {
+                z_norm_out[obase + c] = z_norm_out[obase + c] * inv * nc_bf16(exp_norm_bf16[c]);
+            }
+        }
+    }
+}
+
+// ---- 10. Grouped Tensor Core (`cu_mma_bf16_16x8x16` `32x32`) IQ4S MoE Prefill (`n_tok > 8`) ----
+// pc_launch_groups: groups = 1, threads = 256
+nc_moe_prefill_plan :: (
+    item:int, n_experts:int, top_k:int, total_slots:int, up_r_tiles:int, dn_r_tiles:int,
+    topk_idx:[]u32, exp_off:[]u32, exp_cnt:[]u32, gather_tok:[]u32, scatter_slot:[]u32,
+    tile_pack:[]u32, u_cnt:[]u32
+) #export_c #effects(all) {
+    tg_tok:[256]u32 = ---;
+    ne_b := ifx n_experts <= 512 then n_experts else 512;
+    tk_b := top_k & 15;
+    if item != 0 || tk_b <= 0 { return; }
+    for thread:0..<NC_NT256 {
+        if thread < ne_b       { exp_cnt[thread]       = 0; }
+        if thread + 256 < ne_b { exp_cnt[thread + 256] = 0; }
+    }
+    n_ch := (total_slots + 255) >> 8;
+    for ch:0..<n_ch {
+        s0  := ch * 256;
+        rem := total_slots - s0;
+        lim := ifx rem < 256 then rem else 256;
+        for thread:0..<NC_NT256 {
+            tg_tok[thread] = ifx thread < lim then topk_idx[s0 + thread] else 9999;
+        }
+        for thread:0..<NC_NT256 {
+            e0 := cast(u32)thread;
+            e1 := cast(u32)(thread + 256);
+            d0:u32 = 0;
+            d1:u32 = 0;
+            for k:0..<lim {
+                v := tg_tok[k];
+                if v == e0 { d0 += 1; }
+                if v == e1 { d1 += 1; }
+            }
+            if d0 != 0 && thread < ne_b       { exp_cnt[thread]       += d0; }
+            if d1 != 0 && thread + 256 < ne_b { exp_cnt[thread + 256] += d1; }
+        }
+    }
+    for thread:0..<NC_NT256 {
+        if thread == 0 {
+            acc:u32 = 0;
+            nt := 0;
+            max_et := (total_slots + 31) >> 5;
+            for e:0..<ne_b {
+                exp_off[e] = acc;
+                ce := exp_cnt[e];
+                acc += ce;
+                ne_i := cast(int)ce;
+                t0_cur := 0;
+                for _:0..<max_et {
+                    if t0_cur < ne_i {
+                        tile_pack[nt] = (cast(u32)e << 16) | cast(u32)t0_cur;
+                        nt += 1;
+                        t0_cur += 32;
+                    }
+                }
+            }
+            u_cnt[0] = cast(u32)nt;
+            u_cnt[1] = cast(u32)(nt * up_r_tiles);
+            u_cnt[2] = 1;
+            u_cnt[3] = 1;
+            u_cnt[4] = cast(u32)(nt * dn_r_tiles);
+            u_cnt[5] = 1;
+            u_cnt[6] = 1;
+        }
+    }
+    for ch:0..<n_ch {
+        s0  := ch * 256;
+        rem := total_slots - s0;
+        lim := ifx rem < 256 then rem else 256;
+        for thread:0..<NC_NT256 {
+            tg_tok[thread] = ifx thread < lim then topk_idx[s0 + thread] else 9999;
+        }
+        for thread:0..<NC_NT256 {
+            for p:0..<2 {
+                e := thread + 256 * p;
+                if e < ne_b {
+                    wr := cast(int)exp_off[e];
+                    wr0 := wr;
+                    eid := cast(u32)e;
+                    for k:0..<lim {
+                        if tg_tok[k] == eid {
+                            s := s0 + k;
+                            gather_tok[wr]   = cast(u32)(s / tk_b);
+                            scatter_slot[wr] = cast(u32)s;
+                            wr += 1;
+                        }
+                    }
+                    if wr != wr0 { exp_off[e] = cast(u32)wr; }
+                }
+            }
+        }
+    }
+    for thread:0..<NC_NT256 {
+        if thread < ne_b       { exp_off[thread]       -= exp_cnt[thread]; }
+        if thread + 256 < ne_b { exp_off[thread + 256] -= exp_cnt[thread + 256]; }
+    }
+}
+
+// pc_launch_groups: groups = max_tiles * r_tiles (`r_tiles = (rows + 31) / 32`), threads = 128
+nc_mm_moe_iq4s_grouped :: (
+    item:int, rows:int, cols:int, n_experts:int, is_up:int, x_stride:int, x_off:int, clamp_scale:f32,
+    w_qs:[]u32, w_ds:[]u16, x:[]f32,
+    exp_off:[]u32, exp_cnt:[]u32, gather_tok:[]u32, scatter_slot:[]u32,
+    tile_pack:[]u32, u_cnt:[]u32, out:[]f32
+) #export_c #effects(all) {
+    sm_a:[640]u32  = ---;
+    sm_b0:[640]u32 = ---;
+    fa0:[512]u32   = ---; fa1:[512]u32  = ---;
+    fb0a:[256]u32  = ---; fb0b:[256]u32 = ---;
+    fb1a:[256]u32  = ---; fb1b:[256]u32 = ---;
+    fc0:[512]f32   = ---; fc1:[512]f32  = ---;
+
+    rows_b := rows & 65535;
+    cols_b := cols & 65535;
+    r_tiles := (rows_b + 31) >> 5;
+    if r_tiles <= 0 { return; }
+    t_idx := item / r_tiles;
+    r0 := (item % r_tiles) * 32;
+    nt := cast(int)u_cnt[0] & 4095;
+    if t_idx >= nt { return; }
+
+    pk := tile_pack[t_idx];
+    exp_id := cast(int)(pk >> 16) & 1023;
+    t0 := cast(int)pk & 65535;
+    if exp_id >= n_experts { return; }
+
+    n_e := cast(int)exp_cnt[exp_id] & 65535;
+    off_e := cast(int)exp_off[exp_id] & 65535;
+    blocks32 := cols_b >> 5;
+    eb_blk := exp_id * rows_b * blocks32;
+    has1 := t0 + 16 < n_e;
+
+    for thread:0..<NC_NT128 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32; fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+        fc1[thread * 4 + 0] = 0.0f32; fc1[thread * 4 + 1] = 0.0f32; fc1[thread * 4 + 2] = 0.0f32; fc1[thread * 4 + 3] = 0.0f32;
+    }
+
+    for blk:0..<blocks32 {
+        for thread:0..<NC_NT128 {
+            r_loc := thread >> 2;
+            sub4  := thread & 3;
+            r     := r0 + r_loc;
+            p0:u32 = 0; p1:u32 = 0; p2:u32 = 0; p3:u32 = 0;
+            if r < rows_b {
+                dblk  := eb_blk + r * blocks32 + blk;
+                sc    := nc_fp16(cast(u32)w_ds[dblk]);
+                qpair := (sub4 & 1) * 2;
+                nsh   := cast(u32)((sub4 >> 1) * 4);
+                qw0   := w_qs[dblk * 4 + qpair]     >> nsh;
+                qw1   := w_qs[dblk * 4 + qpair + 1] >> nsh;
+                p0 = nc_pack2_bf16(sc * nc_iq4_lut(qw0),       sc * nc_iq4_lut(qw0 >> 8));
+                p1 = nc_pack2_bf16(sc * nc_iq4_lut(qw0 >> 16), sc * nc_iq4_lut(qw0 >> 24));
+                p2 = nc_pack2_bf16(sc * nc_iq4_lut(qw1),       sc * nc_iq4_lut(qw1 >> 8));
+                p3 = nc_pack2_bf16(sc * nc_iq4_lut(qw1 >> 16), sc * nc_iq4_lut(qw1 >> 24));
+            }
+            sm_a[thread * 5 + 0] = p0; sm_a[thread * 5 + 1] = p1; sm_a[thread * 5 + 2] = p2; sm_a[thread * 5 + 3] = p3;
+
+            tka := t0 + r_loc;
+            b0a:u32 = 0; b1a:u32 = 0; b2a:u32 = 0; b3a:u32 = 0;
+            if tka < n_e {
+                src_t := ifx is_up != 0 then (cast(int)gather_tok[off_e + tka] & 65535) else (off_e + tka);
+                xb := src_t * x_stride + x_off + blk * 32 + sub4 * 8;
+                b0a = nc_pack2_bf16(x[xb + 0], x[xb + 1]);
+                b1a = nc_pack2_bf16(x[xb + 2], x[xb + 3]);
+                b2a = nc_pack2_bf16(x[xb + 4], x[xb + 5]);
+                b3a = nc_pack2_bf16(x[xb + 6], x[xb + 7]);
+            }
+            sm_b0[thread * 5 + 0] = b0a; sm_b0[thread * 5 + 1] = b1a; sm_b0[thread * 5 + 2] = b2a; sm_b0[thread * 5 + 3] = b3a;
+        }
+        for thread:0..<NC_NT128 {
+            warp   := thread >> 5; lane := thread & 31;
+            warp_m := warp & 1;    warp_n := warp >> 1;
+            g      := lane >> 2;   t := lane & 3;
+            rl     := warp_m * 16 + g; rh := rl + 8;
+            fa0[thread * 4 + 0] = sm_a[rl * 20 + t];      fa0[thread * 4 + 1] = sm_a[rh * 20 + t];
+            fa0[thread * 4 + 2] = sm_a[rl * 20 + 5 + t];  fa0[thread * 4 + 3] = sm_a[rh * 20 + 5 + t];
+            fa1[thread * 4 + 0] = sm_a[rl * 20 + 10 + t]; fa1[thread * 4 + 1] = sm_a[rh * 20 + 10 + t];
+            fa1[thread * 4 + 2] = sm_a[rl * 20 + 15 + t]; fa1[thread * 4 + 3] = sm_a[rh * 20 + 15 + t];
+            tk0 := warp_n * 8 + g;
+            fb0a[thread * 2 + 0] = sm_b0[tk0 * 20 + t];      fb0a[thread * 2 + 1] = sm_b0[tk0 * 20 + 5 + t];
+            fb0b[thread * 2 + 0] = sm_b0[tk0 * 20 + 10 + t]; fb0b[thread * 2 + 1] = sm_b0[tk0 * 20 + 15 + t];
+            if has1 {
+                tk1 := 16 + tk0;
+                fb1a[thread * 2 + 0] = sm_b0[tk1 * 20 + t];      fb1a[thread * 2 + 1] = sm_b0[tk1 * 20 + 5 + t];
+                fb1b[thread * 2 + 0] = sm_b0[tk1 * 20 + 10 + t]; fb1b[thread * 2 + 1] = sm_b0[tk1 * 20 + 15 + t];
+            }
+        }
+        cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+        cu_mma_bf16_16x8x16(fa1[..], fb0b[..], fc0[..]);
+        if has1 {
+            cu_mma_bf16_16x8x16(fa0[..], fb1a[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+        }
+    }
+
+    for thread:0..<NC_NT128 {
+        warp   := thread >> 5; lane := thread & 31;
+        warp_m := warp & 1;    warp_n := warp >> 1;
+        g      := lane >> 2;   t := lane & 3;
+        rl     := r0 + warp_m * 16 + g; rh := rl + 8;
+        tk_b   := t0 + warp_n * 8 + t * 2;
+        for s:0..<2 {
+            tk0 := tk_b + s * 16; tk1 := tk0 + 1;
+            v0 := ifx s == 0 then fc0[thread * 4 + 0] else fc1[thread * 4 + 0];
+            v1 := ifx s == 0 then fc0[thread * 4 + 1] else fc1[thread * 4 + 1];
+            v2 := ifx s == 0 then fc0[thread * 4 + 2] else fc1[thread * 4 + 2];
+            v3 := ifx s == 0 then fc0[thread * 4 + 3] else fc1[thread * 4 + 3];
+            if rl < rows_b {
+                if tk0 < n_e {
+                    dst0 := ifx is_up != 0 then (off_e + tk0) else (cast(int)scatter_slot[off_e + tk0] & 65535);
+                    out[dst0 * rows_b + rl] = ifx is_up != 0 then nc_clamped_relu2(v0, clamp_scale) else v0;
+                }
+                if tk1 < n_e {
+                    dst1 := ifx is_up != 0 then (off_e + tk1) else (cast(int)scatter_slot[off_e + tk1] & 65535);
+                    out[dst1 * rows_b + rl] = ifx is_up != 0 then nc_clamped_relu2(v1, clamp_scale) else v1;
+                }
+            }
+            if rh < rows_b {
+                if tk0 < n_e {
+                    dst0 := ifx is_up != 0 then (off_e + tk0) else (cast(int)scatter_slot[off_e + tk0] & 65535);
+                    out[dst0 * rows_b + rh] = ifx is_up != 0 then nc_clamped_relu2(v2, clamp_scale) else v2;
+                }
+                if tk1 < n_e {
+                    dst1 := ifx is_up != 0 then (off_e + tk1) else (cast(int)scatter_slot[off_e + tk1] & 65535);
+                    out[dst1 * rows_b + rh] = ifx is_up != 0 then nc_clamped_relu2(v3, clamp_scale) else v3;
+                }
+            }
+        }
+    }
+}
+
+// ---- 11. 2-Stage Coalesced GPU Argmax (`n_rows = 1..8`, `n_blocks <= 256`) ----
+// pc_launch_groups: groups = n_rows * n_blocks, threads = 256
+nc_argmax_s1 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int,
+    logits:[]f32, part_val:[]f32, part_idx:[]u32
+) #export_c #effects(all) {
+    w_val:[256]f32 = ---;
+    w_idx:[256]u32 = ---;
+    row := item / n_blocks;
+    blk := item - row * n_blocks;
+    chunk := (n_vocab + n_blocks - 1) / n_blocks;
+    v_lo := blk * chunk;
+    v_hi_raw := v_lo + chunk;
+    v_hi := ifx v_hi_raw < n_vocab then v_hi_raw else n_vocab;
+
+    for thread:0..<NC_NT256 {
+        lane := thread & 31;
+        bv := NC_NEG_INF;
+        bi := n_vocab;
+        if row < n_rows && v_lo < v_hi {
+            rbase := row * n_vocab;
+            steps := (v_hi - v_lo + 255) >> 8;
+            for st:0..<steps {
+                v := v_lo + st * 256 + thread;
+                if v < v_hi {
+                    lv := logits[rbase + v];
+                    if lv > bv {
+                        bv = lv;
+                        bi = v;
+                    }
+                }
+            }
+        }
+        wmax := nc_warp_max(bv);
+        inv_i := ifx bv == wmax && bi < n_vocab then f32(n_vocab - bi) else 0.0f32;
+        win_i := n_vocab - cast(int)nc_warp_max(inv_i);
+        w_val[thread] = ifx lane == 0 then wmax else NC_NEG_INF;
+        w_idx[thread] = ifx lane == 0 then cast(u32)win_i else cast(u32)n_vocab;
+    }
+    for thread:0..<NC_NT256 {
+        if row < n_rows && thread == 0 {
+            gm := w_val[0];
+            gi := cast(int)w_idx[0];
+            for w:1..<8 {
+                lv := w_val[w * 32];
+                li := cast(int)w_idx[w * 32];
+                if li < n_vocab && (lv > gm || (lv == gm && li < gi)) {
+                    gm = lv;
+                    gi = li;
+                }
+            }
+            part_val[item] = gm;
+            part_idx[item] = cast(u32)gi;
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_rows, threads = 256
+nc_argmax_s2 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int, out_off:int,
+    part_val:[]f32, part_idx:[]u32, out_argmax:[]u32
+) #export_c #effects(all) {
+    w_val:[256]f32 = ---;
+    w_idx:[256]u32 = ---;
+    for thread:0..<NC_NT256 {
+        lane := thread & 31;
+        bv := NC_NEG_INF;
+        bi := n_vocab;
+        if item < n_rows && thread < n_blocks {
+            idx := item * n_blocks + thread;
+            bv = part_val[idx];
+            bi = cast(int)part_idx[idx];
+        }
+        wmax := nc_warp_max(bv);
+        inv_i := ifx bv == wmax && bi < n_vocab then f32(n_vocab - bi) else 0.0f32;
+        win_i := n_vocab - cast(int)nc_warp_max(inv_i);
+        w_val[thread] = ifx lane == 0 then wmax else NC_NEG_INF;
+        w_idx[thread] = ifx lane == 0 then cast(u32)win_i else cast(u32)n_vocab;
+    }
+    for thread:0..<NC_NT256 {
+        if item < n_rows && thread == 0 {
+            gm := w_val[0];
+            gi := cast(int)w_idx[0];
+            for w:1..<8 {
+                lv := w_val[w * 32];
+                li := cast(int)w_idx[w * 32];
+                if li < n_vocab && (lv > gm || (lv == gm && li < gi)) {
+                    gm = lv;
+                    gi = li;
+                }
+            }
+            out_argmax[out_off + item] = cast(u32)(ifx gi < n_vocab then gi else 0);
+        }
+    }
+}
+
+#forall "nc_s8x4_from_u4x4 decodes every unsigned 4-bit nibble into exact signed (u4 - 8)" a:0..<16, b:0..<16 {
+    c := (a * 5 + 3) & 15;
+    d := (b * 7 + 11) & 15;
+    pk := cast(u32)a | (cast(u32)b << 8) | (cast(u32)c << 16) | (cast(u32)d << 24);
+    sw := nc_s8x4_from_u4x4(pk);
+    #assert s32(cast,trunc(s8)sw) == s32(a - 8);
+    #assert s32(cast,trunc(s8)(sw >> 8)) == s32(b - 8);
+    #assert s32(cast,trunc(s8)(sw >> 16)) == s32(c - 8);
+    #assert s32(cast,trunc(s8)(sw >> 24)) == s32(d - 8);
+}
+
+#test "nc_iq4_s8_byte and nc_e2m1_x2 match reference tables bit-exactly" {
+    #assert nc_iq4_lut(0)  == -127.0f32 && nc_iq4_lut(1)  == -104.0f32;
+    #assert nc_iq4_lut(2)  == -83.0f32  && nc_iq4_lut(3)  == -65.0f32;
+    #assert nc_iq4_lut(4)  == -49.0f32  && nc_iq4_lut(5)  == -35.0f32;
+    #assert nc_iq4_lut(6)  == -22.0f32  && nc_iq4_lut(7)  == -10.0f32;
+    #assert nc_iq4_lut(8)  == 1.0f32    && nc_iq4_lut(9)  == 13.0f32;
+    #assert nc_iq4_lut(10) == 25.0f32   && nc_iq4_lut(11) == 38.0f32;
+    #assert nc_iq4_lut(12) == 53.0f32   && nc_iq4_lut(13) == 69.0f32;
+    #assert nc_iq4_lut(14) == 89.0f32   && nc_iq4_lut(15) == 113.0f32;
+    #assert nc_e2m1_x2(0) == 0.0f32 && nc_e2m1_x2(1) == 1.0f32 && nc_e2m1_x2(7) == 12.0f32;
+    #assert nc_e2m1_x2(9) == -1.0f32 && nc_e2m1_x2(15) == -12.0f32;
+    #assert nc_f32_to_ord(-2.0f32) < nc_f32_to_ord(-0.5f32);
+    #assert nc_f32_to_ord(-0.5f32) < nc_f32_to_ord(0.0f32);
+    #assert nc_f32_to_ord(0.0f32)  < nc_f32_to_ord(3.5f32);
+}
