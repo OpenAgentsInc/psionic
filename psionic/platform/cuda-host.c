@@ -153,6 +153,10 @@ static struct {
     CUresult (*cuGraphLaunch)(void *, PcStream);
     CUresult (*cuGraphDestroy)(void *);
     CUresult (*cuGraphExecDestroy)(void *);
+    CUresult (*cuGraphGetNodes)(void *, void **, size_t *);
+    CUresult (*cuDeviceGetDefaultMemPool)(void **, CUdevice);
+    CUresult (*cuMemPoolTrimTo)(void *, size_t);
+    CUresult (*cuDeviceGraphMemTrim)(CUdevice);
     CUresult (*cuStreamWaitEvent)(PcStream, PcEvent, unsigned);
     CUresult (*cuEventCreate)(PcEvent *, unsigned);
     CUresult (*cuEventDestroy)(PcEvent);
@@ -275,6 +279,10 @@ static int load_cuda(void) {
     if (!g.cuGraphConditionalHandleCreate_fn) {
         g.cuGraphConditionalHandleCreate_fn = pc_lib_symbol(g.cuda, "cuGraphConditionalHandleCreate_v2");
     }
+    *(void **)&g.cuGraphGetNodes = pc_lib_symbol(g.cuda, "cuGraphGetNodes");
+    *(void **)&g.cuDeviceGetDefaultMemPool = pc_lib_symbol(g.cuda, "cuDeviceGetDefaultMemPool");
+    *(void **)&g.cuMemPoolTrimTo = pc_lib_symbol(g.cuda, "cuMemPoolTrimTo");
+    *(void **)&g.cuDeviceGraphMemTrim = pc_lib_symbol(g.cuda, "cuDeviceGraphMemTrim");
     return 1;
 }
 
@@ -1941,16 +1949,84 @@ PcStatus pc_capture_begin(PcStream stream) {
     if (s) g.in_capture = 0;
     return s;
 }
-PcStatus pc_capture_end(PcStream stream, PcGraph *graph) {
+PcStatus pc_capture_end_ex(PcStream stream, uint64_t instantiate_flags, PcGraph *graph, size_t *out_num_nodes) {
+    if (out_num_nodes) *out_num_nodes = 0;
+    if (graph) *graph = NULL;
     if (!g.ready) return PC_ABSENT;
+    if (!stream || !graph) return PC_ARGUMENT;
     pc_ensure_ctx();
     g.in_capture = 0;
     void *recorded = NULL;
     PcStatus s = check(g.cuStreamEndCapture(stream, &recorded), "cuStreamEndCapture");
     if (s) return s;
-    s = check(g.cuGraphInstantiate(graph, recorded, 0), "cuGraphInstantiate");
+    if (!recorded) {
+        note("cuStreamEndCapture returned NULL graph");
+        return PC_DRIVER;
+    }
+    size_t n_nodes = 1;
+    int have_nodes = 0;
+    if (g.cuGraphGetNodes && g.cuGraphGetNodes(recorded, NULL, &n_nodes) == 0) {
+        have_nodes = 1;
+        if (out_num_nodes) *out_num_nodes = n_nodes;
+    }
+    if (have_nodes && n_nodes == 0 && (instantiate_flags & PC_GRAPH_SKIP_EMPTY) != 0) {
+        g.cuGraphDestroy(recorded);
+        *graph = NULL;
+        return PC_OK;
+    }
+    unsigned long long drv_flags = (unsigned long long)(instantiate_flags & ~PC_GRAPH_SKIP_EMPTY);
+    CUresult ir = g.cuGraphInstantiate(graph, recorded, drv_flags);
+    if (ir != 0 && drv_flags != 0) {
+        ir = g.cuGraphInstantiate(graph, recorded, 0);
+    }
+    s = check(ir, "cuGraphInstantiate");
     g.cuGraphDestroy(recorded);
     return s;
+}
+PcStatus pc_capture_end(PcStream stream, PcGraph *graph) {
+    return pc_capture_end_ex(stream, 0, graph, NULL);
+}
+PcStatus pc_capture_abort(PcStream stream) {
+    if (!g.ready) {
+        g.in_capture = 0;
+        return PC_ABSENT;
+    }
+    pc_ensure_ctx();
+    char saved_log[sizeof(g.log)];
+    memcpy(saved_log, g.log, sizeof(saved_log));
+    g.in_capture = 0;
+    if (stream && g.cuStreamEndCapture) {
+        void *recorded = NULL;
+        if (g.cuStreamEndCapture(stream, &recorded) == 0 && recorded && g.cuGraphDestroy) {
+            (void)g.cuGraphDestroy(recorded);
+        }
+    }
+    memcpy(g.log, saved_log, sizeof(g.log));
+    return PC_OK;
+}
+int pc_device_ordinal(void) {
+    return g.ready ? (int)g.device : -1;
+}
+PcStatus pc_empty_cache(void) {
+    if (!g.ready) return PC_ABSENT;
+    if (g.in_capture) return PC_OK;
+    pc_ensure_ctx();
+    if (g.cuDeviceGetDefaultMemPool && g.cuMemPoolTrimTo) {
+        void *pool = NULL;
+        if (g.cuDeviceGetDefaultMemPool(&pool, g.device) == 0 && pool) {
+            (void)g.cuMemPoolTrimTo(pool, 0);
+        }
+    }
+    return PC_OK;
+}
+PcStatus pc_trim_graph_mem(void) {
+    if (!g.ready) return PC_ABSENT;
+    if (g.in_capture) return PC_OK;
+    pc_ensure_ctx();
+    if (g.cuDeviceGraphMemTrim) {
+        (void)g.cuDeviceGraphMemTrim(g.device);
+    }
+    return PC_OK;
 }
 PcStatus pc_replay(PcGraph graph, PcStream stream) {
     if (!g.ready) return PC_ABSENT;

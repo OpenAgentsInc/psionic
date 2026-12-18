@@ -4,6 +4,7 @@
 
 #include "cuda-host.h"
 #include "cuda-cc-worker.h"
+#include "cuda-breakable-graph.h"
 #include "deepseek-engine.h"
 
 #include <pthread.h>
@@ -35,6 +36,44 @@ static uint64_t         g_ds_gt_host[4];
 static DsGpuStream      g_ds_gt_stream = NULL;
 static int              g_ds_gt_armed = 0;
 static double           g_ds_last_step_gpu_ms = 0.0;
+
+typedef struct {
+    DsEngine            *eng;
+    PcGraphSharedOutput *gso;
+    PcBreakableGraph    *prefill_bg;
+    PcBuffer             shared_logits_base;
+    int                  cur_c_len;
+    int                  cur_start_pos;
+} DsCudaGraphSidecar;
+
+static pthread_mutex_t    g_ds_bg_mu = PTHREAD_MUTEX_INITIALIZER;
+static DsCudaGraphSidecar g_ds_bg_slots[32];
+
+static int ds_cuda_is_shared_logits_buf(DsGpuBuf buf) {
+    if (!buf) return 0;
+    int match = 0;
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+        if (g_ds_bg_slots[i].eng && g_ds_bg_slots[i].shared_logits_base == buf) {
+            match = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    return match;
+}
+
+static void ds_cuda_teardown_all_sidecars(void) {
+    DsCudaGraphSidecar local[32];
+    pthread_mutex_lock(&g_ds_bg_mu);
+    memcpy(local, g_ds_bg_slots, sizeof(local));
+    memset(g_ds_bg_slots, 0, sizeof(g_ds_bg_slots));
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    for (size_t i = 0; i < 32; i++) {
+        if (local[i].prefill_bg) pc_breakable_destroy(local[i].prefill_bg);
+        if (local[i].gso) pc_graph_shared_output_release(local[i].gso);
+    }
+}
 
 static PcStatus ds_cc_drain_stream_locked(DsGpuStream match_st, int match_all) {
     PcCopyDone *batch[128];
@@ -134,6 +173,7 @@ DsStatus ds_gpu_prewarm(void) {
 }
 
 DsStatus ds_gpu_reset_context(void) {
+    ds_cuda_teardown_all_sidecars();
     pthread_mutex_lock(&g_ds_cc_mu);
     g_ds_active_streams = 0;
     ds_cc_teardown_locked();
@@ -160,6 +200,7 @@ static int dsg_cuda_fast_tiling(void) {
 }
 
 static DsStatus dsg_capture_begin(DsGpuStream st) {
+    (void)pc_empty_cache();
     if (pc_capture_begin(st) != PC_OK) {
         ds_set_err("pc_capture_begin failed: %s", pc_log());
         return DS_ERR_DEVICE;
@@ -317,7 +358,7 @@ static DsStatus dsg_alloc(size_t bytes, DsGpuBuf *buf_out) {
 }
 
 static void dsg_free(DsGpuBuf buf) {
-    if (buf) (void)pc_free(buf);
+    if (buf && !ds_cuda_is_shared_logits_buf(buf)) (void)pc_free(buf);
 }
 
 static DsStatus dsg_zero_buf(DsGpuBuf dst, size_t bytes, DsGpuStream st) {
@@ -662,7 +703,657 @@ static DsStatus dsg_nccl_all_reduce_max_i32(void *nccl_comm, DsGpuBuf inout_buf,
 #define dsg_compile(img, len, mod_out, k_out) dsg_compile_named((img), (len), G_DSK_NAMES, DSK_COUNT, (mod_out), (k_out))
 #define dsg_unload(mod, k_arr)                dsg_unload_count((mod), (k_arr), DSK_COUNT)
 
+DsStatus ds_core_engine_open(
+    const DsModelConfig *cfg,
+    const DsModelWeights *weights,
+    const void *kernel_image,
+    size_t kernel_image_bytes,
+    DsEngine **out_engine
+);
+void ds_core_engine_close(DsEngine *eng);
+DsStatus ds_core_engine_prefill(
+    DsEngine *eng,
+    const int32_t *token_ids,
+    int n_tokens,
+    int enable_prompt_skip,
+    float *out_last_logits
+);
+
+#define ds_engine_open    ds_core_engine_open
+#define ds_engine_close   ds_core_engine_close
+#define ds_engine_prefill ds_core_engine_prefill
 #include "deepseek-gpu-core.h"
+#undef ds_engine_open
+#undef ds_engine_close
+#undef ds_engine_prefill
+
+/* ---- DeepSeek V4.1 PcGraphSharedOutput & PcBreakableGraph Prefill (#1270) ---- */
+
+static DsCudaGraphSidecar *ds_cuda_find_sidecar(const DsEngine *eng) {
+    if (!eng) return NULL;
+    DsCudaGraphSidecar *found = NULL;
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+        if (g_ds_bg_slots[i].eng == eng) {
+            found = &g_ds_bg_slots[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    return found;
+}
+
+DsStatus ds_engine_open(const DsModelConfig *cfg,
+                        const DsModelWeights *weights,
+                        const void *kernel_image,
+                        size_t kernel_image_bytes,
+                        DsEngine **out_engine) {
+    DsStatus st = ds_core_engine_open(cfg, weights, kernel_image, kernel_image_bytes, out_engine);
+    if (st != DS_OK || !out_engine || !*out_engine) return st;
+    DsEngine *eng = *out_engine;
+
+    PcGraphSharedOutput *gso = NULL;
+    PcBuffer shared_base = 0;
+    size_t max_rows = (size_t)DS_MAX_SPEC_TOK;
+    size_t vocab    = (size_t)(eng->cfg.vocab > 0 ? eng->cfg.vocab : 1);
+    size_t full_lg_bytes = max_rows * vocab * sizeof(float);
+    size_t aligned_lg = ((full_lg_bytes > 0 ? full_lg_bytes : 16u) + 15u) & ~(size_t)15u;
+
+    if ((eng->logits_buf || eng->dspark.base_logits_buf) &&
+        pc_graph_shared_output_for_device(pc_device_ordinal(), max_rows, vocab, &gso) == PC_OK && gso) {
+        shared_base = pc_graph_shared_output_base(gso);
+        if (eng->logits_buf) {
+            PcBuffer old_lg = eng->logits_buf;
+            if (pc_graph_shared_output_bind_bucket(gso, "deepseek.verify_logits",
+                                                   max_rows, vocab, &eng->logits_buf, NULL) == PC_OK) {
+                (void)pc_free(old_lg);
+                if (eng->gpu_total_alloc_bytes >= aligned_lg) eng->gpu_total_alloc_bytes -= aligned_lg;
+                for (int r = 1; r <= DS_MAX_SPEC_TOK; r++) {
+                    char btag[PC_GSO_TAG_CAP];
+                    snprintf(btag, sizeof(btag), "deepseek.stage_verify[%d]", r);
+                    (void)pc_graph_shared_output_bind_bucket(gso, btag, (size_t)r, vocab, &eng->logits_buf, NULL);
+                }
+            }
+        }
+        if (eng->dspark.base_logits_buf) {
+            PcBuffer old_ds = eng->dspark.base_logits_buf;
+            size_t dspark_rows = (size_t)(eng->cfg.dspark_block_size > 0 && eng->cfg.dspark_block_size <= DS_MAX_SPEC_TOK
+                                          ? eng->cfg.dspark_block_size : DS_MAX_SPEC_TOK);
+            if (pc_graph_shared_output_bind_bucket(gso, "deepseek.dspark_draft_logits",
+                                                   dspark_rows, vocab, &eng->dspark.base_logits_buf, NULL) == PC_OK) {
+                (void)pc_free(old_ds);
+                if (eng->gpu_total_alloc_bytes >= aligned_lg) eng->gpu_total_alloc_bytes -= aligned_lg;
+            }
+        }
+        if (pc_graph_shared_output_owns_ptr(gso, eng->logits_buf) ||
+            pc_graph_shared_output_owns_ptr(gso, eng->dspark.base_logits_buf)) {
+            eng->gpu_total_alloc_bytes += full_lg_bytes;
+        }
+    }
+
+    PcBreakableGraph *bg = NULL;
+    if (dsg_supports_graph_capture()) {
+        PcBreakableConfig bg_cfg;
+        pc_breakable_default_config(&bg_cfg);
+        (void)pc_breakable_create(&bg_cfg, &bg);
+    }
+
+    if (gso || bg) {
+        int stored = 0;
+        pthread_mutex_lock(&g_ds_bg_mu);
+        for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+            if (!g_ds_bg_slots[i].eng) {
+                g_ds_bg_slots[i].eng                = eng;
+                g_ds_bg_slots[i].gso                = gso;
+                g_ds_bg_slots[i].prefill_bg         = bg;
+                g_ds_bg_slots[i].shared_logits_base = shared_base;
+                stored = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ds_bg_mu);
+        if (!stored) {
+            if (bg) pc_breakable_destroy(bg);
+            if (gso) pc_graph_shared_output_release(gso);
+        }
+    }
+    return DS_OK;
+}
+
+void ds_engine_close(DsEngine *eng) {
+    if (!eng) return;
+    PcBreakableGraph    *bg  = NULL;
+    PcGraphSharedOutput *gso = NULL;
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+        if (g_ds_bg_slots[i].eng == eng) {
+            bg  = g_ds_bg_slots[i].prefill_bg;
+            gso = g_ds_bg_slots[i].gso;
+            g_ds_bg_slots[i].prefill_bg = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+
+    if (bg) pc_breakable_destroy(bg);
+    ds_core_engine_close(eng);
+
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+        if (g_ds_bg_slots[i].eng == eng) {
+            memset(&g_ds_bg_slots[i], 0, sizeof(g_ds_bg_slots[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    if (gso) pc_graph_shared_output_release(gso);
+}
+
+typedef struct {
+    DsEngine           *eng;
+    DsCudaGraphSidecar *sc;
+    int                 layer;
+} DsPfBgAttnBreak;
+
+static PcStatus ds_pf_bg_eager_attn(PcStream st, void *raw) {
+    const DsPfBgAttnBreak *br = (const DsPfBgAttnBreak *)raw;
+    DsEngine *eng = br->eng;
+    const DsModelConfig *cfg = &eng->cfg;
+    int l        = br->layer;
+    int n_sub    = br->sc->cur_c_len;
+    int pos_base = br->sc->cur_start_pos;
+    DsGpuLayer *gl = &eng->layers[l];
+    (void)st;
+
+    if (pc_breakable_is_warming()) {
+        size_t ob = (size_t)n_sub * (size_t)(cfg->q_heads * cfg->head_dim) * sizeof(float);
+        return dsg_zero_buf(eng->attn_out_buf, ob, eng->stream) == DS_OK ? PC_OK : PC_DRIVER;
+    }
+
+    int ratio = cfg->ratios[l];
+    {
+        DsGpuBuf layer_rope_buf = (ratio > 0) ? eng->rope_comp_buf : eng->rope_win_buf;
+        DsGpuArg args[12] = {
+            dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(cfg->q_heads),
+            dsg_arg_int(cfg->head_dim), dsg_arg_int(cfg->rope_dim),
+            dsg_arg_view(layer_rope_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim),
+            dsg_arg_view(eng->q_in_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim),
+            dsg_arg_view(eng->kv_in_buf, 0, (int64_t)n_sub * cfg->head_dim),
+            dsg_arg_view(eng->q_rot_buf, 0, (int64_t)n_sub * cfg->q_heads * cfg->head_dim),
+            dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim),
+            dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32)),
+            dsg_arg_view(eng->step_pos_buf, 0, 4)
+        };
+        int64_t rkv_items = (dsg_cuda_fast_tiling() && cfg->q_heads * cfg->head_dim >= 4096)
+                          ? ((int64_t)n_sub * 8) : (int64_t)n_sub;
+        if (dsg_launch(eng->stream, eng->kernels[DSK_ROPE_KV_STAGE], rkv_items,
+                       G_DSK_THREADS[DSK_ROPE_KV_STAGE], args, 12) != DS_OK) return PC_DRIVER;
+    }
+
+    if (gl->is_kv_owner) {
+        DsGpuKvOwner *ko = &eng->kv_owners[gl->kv_owner_slot];
+        DsGpuArg args[20] = {
+            dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio),
+            dsg_arg_int(cfg->head_dim), dsg_arg_int(cfg->rope_dim),
+            dsg_arg_int(cfg->idx_dim), dsg_arg_int(ko->comp_cap),
+            dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim),
+            dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim),
+            dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim),
+            dsg_arg_view(gl->comp_norm, 0, cfg->head_dim),
+            dsg_arg_view(gl->idx_knorm, 0, cfg->idx_dim),
+            dsg_arg_view(gl->idx_wk, 0, (int64_t)cfg->idx_dim * cfg->head_dim),
+            dsg_arg_view(ko->old_kv, 0, cfg->head_dim),
+            dsg_arg_view(ko->old_gate, 0, cfg->head_dim),
+            dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2)),
+            dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16)),
+            dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2)),
+            dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32)),
+            dsg_arg_view(eng->step_pos_buf, 0, 4)
+        };
+        if (dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_POOL_CHUNK], n_sub,
+                       G_DSK_THREADS[DSK_COMPRESSOR_POOL_CHUNK], args, 20) != DS_OK) return PC_DRIVER;
+        if (ratio == 2) {
+            DsGpuArg cargs[9] = {
+                dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio), dsg_arg_int(cfg->head_dim),
+                dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)n_sub * cfg->head_dim),
+                dsg_arg_view(eng->cgate_in_buf, 0, (int64_t)n_sub * cfg->head_dim),
+                dsg_arg_view(ko->old_kv, 0, cfg->head_dim),
+                dsg_arg_view(ko->old_gate, 0, cfg->head_dim),
+                dsg_arg_view(eng->step_pos_buf, 0, 4)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_COMPRESSOR_SAVE_CARRY], 1,
+                           G_DSK_THREADS[DSK_COMPRESSOR_SAVE_CARRY], cargs, 9) != DS_OK) return PC_DRIVER;
+        }
+    }
+
+    int ko_idx = cfg->kv_owner_of_layer[l];
+    DsGpuKvOwner *ko = (ratio > 0 && ko_idx >= 0) ? &eng->kv_owners[ko_idx] : &eng->kv_owners[0];
+    DsGpuBuf picks_cur  = eng->picks_buf;
+    DsGpuBuf counts_cur = eng->counts_buf;
+    if (cfg->use_shared_idx_owners && ratio > 0) {
+        int io_slot = cfg->index_owner_of_layer[l];
+        if (io_slot >= 0 && io_slot < DS_INDEX_OWNERS) {
+            picks_cur  = eng->idx_owners[io_slot].picks_buf;
+            counts_cur = eng->idx_owners[io_slot].counts_buf;
+        }
+    }
+    if (ratio > 0 && gl->has_indexer) {
+        int prod_cand  = (l == cfg->candidate_source) ? 1 : 0;
+        int use_cand   = (l >= cfg->candidate_source) ? 1 : 0;
+        int64_t n_blks = (ko->comp_cap + cfg->block_size - 1) / cfg->block_size;
+        DsGpuArg sargs[14] = {
+            dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio),
+            dsg_arg_int(cfg->idx_heads), dsg_arg_int(cfg->idx_dim),
+            dsg_arg_int(cfg->rope_dim), dsg_arg_int(ko->comp_cap),
+            dsg_arg_view(eng->rope_comp_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim),
+            dsg_arg_view(eng->iq_buf, 0, (int64_t)n_sub * cfg->idx_heads * cfg->idx_dim),
+            dsg_arg_view(eng->iw_buf, 0, (int64_t)n_sub * cfg->idx_heads),
+            dsg_arg_view(ko->key_data, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 2)),
+            dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32)),
+            dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap),
+            dsg_arg_view(eng->step_pos_buf, 0, 4)
+        };
+        int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
+        if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
+                       G_DSK_THREADS[DSK_INDEXER_SCORE], sargs, 14) != DS_OK) return PC_DRIVER;
+        DsGpuArg kargs[16] = {
+            dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio),
+            dsg_arg_int(prod_cand), dsg_arg_int(use_cand),
+            dsg_arg_int(ko->comp_cap), dsg_arg_int(cfg->block_size),
+            dsg_arg_int(cfg->keep_blocks), dsg_arg_int(cfg->topk),
+            dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap),
+            dsg_arg_view(eng->cand_mask_buf, 0, (int64_t)n_sub * ko->comp_cap),
+            dsg_arg_view(eng->block_work_buf, 0, (int64_t)n_sub * n_blks),
+            dsg_arg_view(eng->heap_work_buf, 0, (int64_t)n_sub * 2048),
+            dsg_arg_view(picks_cur, 0, (int64_t)n_sub * cfg->topk),
+            dsg_arg_view(counts_cur, 0, n_sub),
+            dsg_arg_view(eng->step_pos_buf, 0, 4)
+        };
+        if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SELECT], n_sub,
+                       G_DSK_THREADS[DSK_INDEXER_SELECT], kargs, 16) != DS_OK) return PC_DRIVER;
+    }
+
+    {
+        DsGpuBuf attn_rope_buf = (ratio > 0) ? eng->rope_comp_buf : eng->rope_win_buf;
+        int max_attend = cfg->win_cap + cfg->topk;
+        int64_t items  = (int64_t)n_sub * cfg->q_heads;
+        DsGpuArg aargs[23] = {
+            dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio),
+            dsg_arg_int(cfg->q_heads), dsg_arg_int(cfg->head_dim), dsg_arg_int(cfg->rope_dim),
+            dsg_arg_int(cfg->win_cap), dsg_arg_int(max_attend), dsg_arg_int(cfg->topk),
+            dsg_arg_view(attn_rope_buf, 0, (int64_t)cfg->max_seq * cfg->rope_dim),
+            dsg_arg_view(eng->q_rot_buf, 0, items * cfg->head_dim),
+            dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim),
+            dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32)),
+            dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim),
+            dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32)),
+            dsg_arg_view(ko->comp_data, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 2)),
+            dsg_arg_view(ko->comp_scales, 0, (int64_t)ko->comp_cap * (cfg->head_dim / 16)),
+            dsg_arg_view(picks_cur, 0, (int64_t)n_sub * cfg->topk),
+            dsg_arg_view(counts_cur, 0, n_sub),
+            dsg_arg_view(gl->attn_sink, 0, cfg->q_heads),
+            dsg_arg_view(eng->attn_scores_work_buf, 0, items * max_attend),
+            dsg_arg_view(eng->attn_out_buf, 0, items * cfg->head_dim),
+            dsg_arg_view(eng->step_pos_buf, 0, 4)
+        };
+        if (dsg_launch(eng->stream, eng->kernels[DSK_MLA_SPARSE_ATTEND_UNROT], items,
+                       G_DSK_THREADS[DSK_MLA_SPARSE_ATTEND_UNROT], aargs, 23) != DS_OK) return PC_DRIVER;
+    }
+
+    int n_commit = n_sub < cfg->win_cap ? n_sub : cfg->win_cap;
+    int commit_start = n_sub - n_commit;
+    DsGpuArg rargs[10] = {
+        dsg_arg_int(n_commit), dsg_arg_int(commit_start), dsg_arg_int(pos_base),
+        dsg_arg_int(cfg->head_dim), dsg_arg_int(cfg->win_cap),
+        dsg_arg_view(eng->stage_data_buf, 0, (int64_t)n_sub * cfg->head_dim),
+        dsg_arg_view(eng->stage_scales_buf, 0, (int64_t)n_sub * (cfg->head_dim / 32)),
+        dsg_arg_view(gl->win_data, 0, (int64_t)cfg->win_cap * cfg->head_dim),
+        dsg_arg_view(gl->win_scales, 0, (int64_t)cfg->win_cap * (cfg->head_dim / 32)),
+        dsg_arg_view(eng->step_pos_buf, 0, 4)
+    };
+    if (dsg_launch(eng->stream, eng->kernels[DSK_KV_COMMIT_RING], n_commit,
+                   G_DSK_THREADS[DSK_KV_COMMIT_RING], rargs, 10) != DS_OK) return PC_DRIVER;
+    return PC_OK;
+}
+
+static PcStatus ds_pf_bg_body(PcStream st, void *raw) {
+    DsCudaGraphSidecar *sc = (DsCudaGraphSidecar *)raw;
+    DsEngine *eng = sc->eng;
+    const DsModelConfig *cfg = &eng->cfg;
+    int c_len = sc->cur_c_len;
+    int dim   = cfg->dim;
+    int64_t x_cnt = (int64_t)c_len * 4 * dim;
+    int64_t c_cnt = (int64_t)c_len * 4;
+    (void)st;
+
+    {
+        DsGpuArg eargs[8] = {
+            dsg_arg_int(c_len), dsg_arg_int(dim), dsg_arg_int(eng->embed.qtype),
+            dsg_arg_view(eng->tok_ids_buf, 0, c_len),
+            dsg_arg_view(eng->embed.w_buf, 0, eng->embed.w_u16_count),
+            dsg_arg_view(eng->grids_buf, 0, 4384),
+            dsg_arg_view(eng->x_hc_a, 0, x_cnt),
+            dsg_arg_view(eng->carry_a, 0, c_cnt)
+        };
+        if (dsg_launch(eng->stream, eng->kernels[DSK_EMBED_HC_INIT], c_len,
+                       G_DSK_THREADS[DSK_EMBED_HC_INIT], eargs, 8) != DS_OK) return PC_DRIVER;
+    }
+
+    for (int l = 0; l < cfg->layers; l++) {
+        DsGpuLayer *gl = &eng->layers[l];
+        int ratio = cfg->ratios[l];
+
+        if (gl->has_engram) {
+            size_t row_b    = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
+            size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+            int64_t total_rows = (int64_t)c_len * 24;
+            DsGpuArg dargs[5] = {
+                dsg_arg_int(total_rows), dsg_arg_int(cfg->engram_qtype),
+                dsg_arg_view(eng->engram_pkt_buf, slot_off, (int64_t)((size_t)c_len * 24u * row_b)),
+                dsg_arg_view(eng->grids_buf, 0, 4384),
+                dsg_arg_view(eng->engram_rows_f32_buf, 0, total_rows * 256)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_DECODE_ROWS], total_rows,
+                           G_DSK_THREADS[DSK_ENGRAM_DECODE_ROWS], dargs, 5) != DS_OK) return PC_DRIVER;
+            if (ds_launch_matvec(eng, &gl->engram_wkv, 5 * dim, 6144, c_len,
+                                 eng->engram_rows_f32_buf, 0, eng->engram_kv_buf, 0) != DS_OK) return PC_DRIVER;
+            DsGpuArg gargs[5] = {
+                dsg_arg_int(dim),
+                dsg_arg_view(eng->engram_kv_buf, 0, (int64_t)c_len * 5 * dim),
+                dsg_arg_view(gl->engram_q, 0, 4 * dim),
+                dsg_arg_view(gl->engram_k, 0, 4 * dim),
+                dsg_arg_view(eng->x_hc_a, 0, x_cnt)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_ENGRAM_GATE_ADD], c_len,
+                           G_DSK_THREADS[DSK_ENGRAM_GATE_ADD], gargs, 5) != DS_OK) return PC_DRIVER;
+        }
+
+        if (eng->dspark.active && l >= 37 && l <= 39) {
+            DsGpuArg targs[5] = {
+                dsg_arg_int(c_len), dsg_arg_int(dim), dsg_arg_int(l - 37),
+                dsg_arg_view(eng->x_hc_a, 0, x_cnt),
+                dsg_arg_view(eng->dspark.taps_bf16, 0, (int64_t)c_len * 3 * dim)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_CAPTURE_DSPARK_TAP], c_len,
+                           G_DSK_THREADS[DSK_CAPTURE_DSPARK_TAP], targs, 5) != DS_OK) return PC_DRIVER;
+        }
+
+        int attn_norm_q_ready = 0;
+        if (eng->fused_k[0]) {
+            attn_norm_q_ready = (ds_matrix_needs_act_fp8(gl->wq_a.qtype) || ds_matrix_needs_act_fp8(gl->wkv.qtype) ||
+                                 ds_matrix_needs_act_fp8(gl->wq.qtype)) ? 1 : 0;
+            DsGpuArg hargs[12] = {
+                dsg_arg_int(dim), dsg_arg_int(attn_norm_q_ready),
+                dsg_arg_view(eng->x_hc_a, 0, x_cnt), dsg_arg_view(eng->carry_a, 0, c_cnt),
+                dsg_arg_view(gl->hc_attn_fn, 0, 24 * 4 * dim), dsg_arg_view(gl->hc_attn_scale, 0, 3),
+                dsg_arg_view(gl->hc_attn_base, 0, 24), dsg_arg_view(eng->sub_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24), dsg_arg_view(gl->attn_norm, 0, dim),
+                dsg_arg_view(eng->norm_buf, 0, (int64_t)c_len * dim), dsg_arg_view(eng->norm_q_buf, 0, (int64_t)c_len * dim)
+            };
+            if (c_len <= 8 && dim >= 512 && (dim & 15) == 0) {
+                hargs[0] = dsg_arg_int(((int64_t)c_len << 16) | dim);
+                hargs[1] = dsg_arg_int(2);
+                if (dsg_launch(eng->stream, eng->fused_k[0], 128, 256, hargs, 12) != DS_OK) return PC_DRIVER;
+                hargs[0] = dsg_arg_int(dim);
+                hargs[1] = dsg_arg_int(4 | attn_norm_q_ready);
+            }
+            if (dsg_launch(eng->stream, eng->fused_k[0], c_len, 256, hargs, 12) != DS_OK) return PC_DRIVER;
+        } else {
+            DsGpuArg hargs[8] = {
+                dsg_arg_int(dim), dsg_arg_view(eng->x_hc_a, 0, x_cnt), dsg_arg_view(eng->carry_a, 0, c_cnt),
+                dsg_arg_view(gl->hc_attn_fn, 0, 24 * 4 * dim), dsg_arg_view(gl->hc_attn_scale, 0, 3),
+                dsg_arg_view(gl->hc_attn_base, 0, 24), dsg_arg_view(eng->sub_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_HC_PREPARE], c_len,
+                           G_DSK_THREADS[DSK_HC_PREPARE], hargs, 8) != DS_OK) return PC_DRIVER;
+            DsGpuArg nargs[4] = {
+                dsg_arg_int(dim), dsg_arg_view(eng->sub_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(gl->attn_norm, 0, dim), dsg_arg_view(eng->norm_buf, 0, (int64_t)c_len * dim)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], c_len,
+                           G_DSK_THREADS[DSK_RMSNORM_BF16], nargs, 4) != DS_OK) return PC_DRIVER;
+        }
+
+        int qrn_q_ready = 0;
+        if (cfg->q_lora_rank > 0 && cfg->has_kv_norm && eng->fused_k[2] && eng->fused_k[3]) {
+            DsGpuBuf x_wqa = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->wq_a.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+            DsGpuBuf x_wkv = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->wkv.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+            if (ds_launch_multi_matvec2(eng, &gl->wq_a, cfg->q_lora_rank, x_wqa, eng->q_lora_buf,
+                                        &gl->wkv, cfg->head_dim, x_wkv, eng->ckv_in_buf, dim, c_len) != DS_OK) return PC_DRIVER;
+            qrn_q_ready = ds_matrix_needs_act_fp8(gl->wq_b.qtype) ? 1 : 0;
+            DsGpuArg qka[10] = {
+                dsg_arg_int(cfg->q_lora_rank), dsg_arg_int(cfg->head_dim), dsg_arg_int(qrn_q_ready),
+                dsg_arg_view(eng->q_lora_buf, 0, (int64_t)c_len * cfg->q_lora_rank),
+                dsg_arg_view(gl->q_norm, 0, cfg->q_lora_rank),
+                dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)c_len * cfg->q_lora_rank),
+                dsg_arg_view(eng->act_q_buf, 0, (int64_t)c_len * cfg->q_lora_rank),
+                dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)c_len * cfg->head_dim),
+                dsg_arg_view(gl->kv_norm, 0, cfg->head_dim),
+                dsg_arg_view(eng->kv_in_buf, 0, (int64_t)c_len * cfg->head_dim)
+            };
+            if (dsg_launch(eng->stream, eng->fused_k[2], c_len, 256, qka, 10) != DS_OK) return PC_DRIVER;
+            if (ds_launch_matvec_ex(eng, &gl->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, c_len,
+                                    eng->q_lora_norm_buf, 0, eng->q_in_buf, 0, qrn_q_ready) != DS_OK) return PC_DRIVER;
+        } else {
+            if (cfg->q_lora_rank > 0) {
+                if (ds_launch_matvec(eng, &gl->wq_a, cfg->q_lora_rank, dim, c_len, eng->norm_buf, 0, eng->q_lora_buf, 0) != DS_OK) return PC_DRIVER;
+                DsGpuArg qn[4] = {
+                    dsg_arg_int(cfg->q_lora_rank), dsg_arg_view(eng->q_lora_buf, 0, (int64_t)c_len * cfg->q_lora_rank),
+                    dsg_arg_view(gl->q_norm, 0, cfg->q_lora_rank), dsg_arg_view(eng->q_lora_norm_buf, 0, (int64_t)c_len * cfg->q_lora_rank)
+                };
+                if (dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], c_len,
+                               G_DSK_THREADS[DSK_RMSNORM_BF16], qn, 4) != DS_OK) return PC_DRIVER;
+                if (ds_launch_matvec(eng, &gl->wq_b, cfg->q_heads * cfg->head_dim, cfg->q_lora_rank, c_len,
+                                     eng->q_lora_norm_buf, 0, eng->q_in_buf, 0) != DS_OK) return PC_DRIVER;
+            } else {
+                if (ds_launch_matvec(eng, &gl->wq, cfg->q_heads * cfg->head_dim, dim, c_len, eng->norm_buf, 0, eng->q_in_buf, 0) != DS_OK) return PC_DRIVER;
+            }
+            if (cfg->has_kv_norm) {
+                if (ds_launch_matvec(eng, &gl->wkv, cfg->head_dim, dim, c_len, eng->norm_buf, 0, eng->ckv_in_buf, 0) != DS_OK) return PC_DRIVER;
+                DsGpuArg kvn[4] = {
+                    dsg_arg_int(cfg->head_dim), dsg_arg_view(eng->ckv_in_buf, 0, (int64_t)c_len * cfg->head_dim),
+                    dsg_arg_view(gl->kv_norm, 0, cfg->head_dim), dsg_arg_view(eng->kv_in_buf, 0, (int64_t)c_len * cfg->head_dim)
+                };
+                if (dsg_launch(eng->stream, eng->kernels[DSK_RMSNORM_BF16], c_len,
+                               G_DSK_THREADS[DSK_RMSNORM_BF16], kvn, 4) != DS_OK) return PC_DRIVER;
+            } else {
+                if (ds_launch_matvec(eng, &gl->wkv, cfg->head_dim, dim, c_len, eng->norm_buf, 0, eng->kv_in_buf, 0) != DS_OK) return PC_DRIVER;
+            }
+        }
+
+        if (gl->is_kv_owner) {
+            if (ratio == 2 && eng->fused_k[3]) {
+                DsGpuBuf x_ckv = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->comp_wkv.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+                DsGpuBuf x_cgt = (attn_norm_q_ready && ds_matrix_needs_act_fp8(gl->comp_wgate.qtype)) ? eng->norm_q_buf : eng->norm_buf;
+                if (ds_launch_multi_matvec2(eng, &gl->comp_wkv, cfg->head_dim, x_ckv, eng->ckv_in_buf,
+                                            &gl->comp_wgate, cfg->head_dim, x_cgt, eng->cgate_in_buf, dim, c_len) != DS_OK) return PC_DRIVER;
+            } else {
+                if (ds_launch_matvec(eng, &gl->comp_wkv, cfg->head_dim, dim, c_len, eng->norm_buf, 0, eng->ckv_in_buf, 0) != DS_OK) return PC_DRIVER;
+                if (ratio == 2) {
+                    if (ds_launch_matvec_ex(eng, &gl->comp_wgate, cfg->head_dim, dim, c_len, eng->norm_buf, 0, eng->cgate_in_buf, 0,
+                                            ds_matrix_needs_act_fp8(gl->comp_wkv.qtype)) != DS_OK) return PC_DRIVER;
+                }
+            }
+        }
+
+        if (ratio > 0 && gl->has_indexer) {
+            DsGpuBuf iwq_in = cfg->idx_uses_qrn ? eng->q_lora_norm_buf : eng->norm_buf;
+            int iwq_cols    = cfg->idx_uses_qrn ? cfg->q_lora_rank : dim;
+            if (ds_launch_matvec_ex(eng, &gl->idx_wq, cfg->idx_heads * cfg->idx_dim, iwq_cols, c_len, iwq_in, 0, eng->iq_buf, 0,
+                                    cfg->idx_uses_qrn ? qrn_q_ready : 0) != DS_OK) return PC_DRIVER;
+            if (ds_launch_matvec(eng, &gl->idx_ww, cfg->idx_heads, dim, c_len, eng->norm_buf, 0, eng->iw_buf, 0) != DS_OK) return PC_DRIVER;
+        }
+
+        DsPfBgAttnBreak abr = { eng, sc, l };
+        PcStatus bst = pc_breakable_eager(eng->stream, ds_pf_bg_eager_attn, &abr, sizeof(abr));
+        if (bst != PC_OK) return bst;
+
+        if (cfg->o_groups > 0) {
+            int g_dim = (cfg->q_heads * cfg->head_dim) / cfg->o_groups;
+            int o_mid = cfg->o_groups * cfg->o_lora_rank;
+            if (ds_launch_grouped_wo_a_ex(eng, &gl->wo_a, cfg->o_groups, cfg->o_lora_rank, g_dim, c_len,
+                                          eng->attn_out_buf, eng->wo_mid_buf, 0) != DS_OK) return PC_DRIVER;
+            if (ds_launch_matvec(eng, &gl->wo_b, dim, o_mid, c_len, eng->wo_mid_buf, 0, eng->branch_buf, 0) != DS_OK) return PC_DRIVER;
+        } else {
+            if (ds_launch_matvec(eng, &gl->wo, dim, cfg->q_heads * cfg->head_dim, c_len, eng->attn_out_buf, 0, eng->branch_buf, 0) != DS_OK) return PC_DRIVER;
+        }
+
+        eng->ffn_prep_done = 0;
+        if (eng->fused_k[1]) {
+            int want_fq = (ds_matrix_needs_act_fp8(gl->shared_w1.qtype) ||
+                           (gl->has_moe && ds_matrix_needs_act_fp8(gl->qtype_routed_gu))) ? 1 : 0;
+            DsGpuArg fpa[15] = {
+                dsg_arg_int(dim), dsg_arg_int(want_fq),
+                dsg_arg_view(eng->x_hc_a, 0, x_cnt), dsg_arg_view(eng->branch_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24), dsg_arg_view(eng->carry_b, 0, c_cnt),
+                dsg_arg_view(eng->x_hc_b, 0, x_cnt), dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim),
+                dsg_arg_view(gl->hc_ffn_scale, 0, 3), dsg_arg_view(gl->hc_ffn_base, 0, 24),
+                dsg_arg_view(eng->sub_buf, 0, (int64_t)c_len * dim), dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24),
+                dsg_arg_view(gl->ffn_norm, 0, dim), dsg_arg_view(eng->norm_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(eng->norm_q_buf, 0, (int64_t)c_len * dim)
+            };
+            if (eng->fused_k[0] && c_len <= 8 && dim >= 512 && (dim & 15) == 0) {
+                fpa[1] = dsg_arg_int(2);
+                if (dsg_launch(eng->stream, eng->fused_k[1], (int64_t)c_len * ((dim + 255) / 256), 256, fpa, 15) != DS_OK) return PC_DRIVER;
+                DsGpuArg ha[12] = {
+                    dsg_arg_int(((int64_t)c_len << 16) | dim), dsg_arg_int(2),
+                    dsg_arg_view(eng->x_hc_b, 0, x_cnt), dsg_arg_view(eng->carry_b, 0, c_cnt),
+                    dsg_arg_view(gl->hc_ffn_fn, 0, 24 * 4 * dim), dsg_arg_view(gl->hc_ffn_scale, 0, 3),
+                    dsg_arg_view(gl->hc_ffn_base, 0, 24), dsg_arg_view(eng->sub_buf, 0, (int64_t)c_len * dim),
+                    dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24), dsg_arg_view(gl->ffn_norm, 0, dim),
+                    dsg_arg_view(eng->norm_buf, 0, (int64_t)c_len * dim), dsg_arg_view(eng->norm_q_buf, 0, (int64_t)c_len * dim)
+                };
+                if (dsg_launch(eng->stream, eng->fused_k[0], 128, 256, ha, 12) != DS_OK) return PC_DRIVER;
+                ha[0] = dsg_arg_int(dim);
+                ha[1] = dsg_arg_int(4 | want_fq);
+                if (dsg_launch(eng->stream, eng->fused_k[0], c_len, 256, ha, 12) != DS_OK) return PC_DRIVER;
+            } else {
+                if (dsg_launch(eng->stream, eng->fused_k[1], c_len, 256, fpa, 15) != DS_OK) return PC_DRIVER;
+            }
+            eng->ffn_prep_done = 1;
+        } else {
+            DsGpuArg fargs[6] = {
+                dsg_arg_int(dim), dsg_arg_view(eng->x_hc_a, 0, x_cnt),
+                dsg_arg_view(eng->branch_buf, 0, (int64_t)c_len * dim),
+                dsg_arg_view(eng->mix_buf, 0, (int64_t)c_len * 24),
+                dsg_arg_view(eng->carry_b, 0, c_cnt), dsg_arg_view(eng->x_hc_b, 0, x_cnt)
+            };
+            if (dsg_launch(eng->stream, eng->kernels[DSK_HC_FINISH], c_len,
+                           G_DSK_THREADS[DSK_HC_FINISH], fargs, 6) != DS_OK) return PC_DRIVER;
+        }
+
+        if (ds_run_ffn_sublayer(eng, gl, l, 0, c_len, eng->x_hc_b, eng->carry_b,
+                                eng->x_hc_a, eng->carry_a, NULL, NULL) != DS_OK) return PC_DRIVER;
+    }
+    return PC_OK;
+}
+
+DsStatus ds_engine_prefill(DsEngine *eng,
+                           const int32_t *token_ids,
+                           int n_tokens,
+                           int enable_prompt_skip,
+                           float *out_last_logits) {
+    if (!eng || !token_ids || n_tokens < 1 || !out_last_logits) {
+        return ds_core_engine_prefill(eng, token_ids, n_tokens, enable_prompt_skip, out_last_logits);
+    }
+    const DsModelConfig *cfg = &eng->cfg;
+    const char *no_pf_g = getenv("DS_NO_PREFILL_GRAPH");
+    DsCudaGraphSidecar *sc = ds_cuda_find_sidecar(eng);
+
+    int engram_lo = 0, engram_hi = 0, any_tp_ep = 0;
+    for (int l = 0; l < cfg->layers; l++) {
+        if (eng->layers[l].tp_ep_active) any_tp_ep = 1;
+        if (eng->layers[l].has_engram) {
+            if (l < 10) engram_lo++;
+            else engram_hi++;
+        }
+    }
+    int skip_would_activate = 0;
+    if (enable_prompt_skip && eng->seq_len == 0) {
+        coax_t_DvConfig dv_cfg;
+        memset(&dv_cfg, 0, sizeof(dv_cfg));
+        dv_cfg.layers = cfg->layers;
+        dv_cfg.window = cfg->win_cap;
+        for (int k = 0; k < DS_KV_OWNERS; k++) dv_cfg.kv_sources.e[k] = cfg->kv_sources[k];
+        dv_cfg.candidate_source = cfg->candidate_source;
+        for (int k = 0; k < cfg->layers; k++) dv_cfg.ratios.e[k] = cfg->ratios[k];
+        coax_t_DqSkipPlan sp = dq_prompt_skip_plan(dv_cfg, n_tokens, cfg->max_chunk);
+        if (sp.status == COAX_DqStatus_ok && sp.skip_active) skip_would_activate = 1;
+    }
+
+    int can_bg = (sc && sc->prefill_bg && dsg_supports_graph_capture() &&
+                  !(no_pf_g && no_pf_g[0] && strcmp(no_pf_g, "0") != 0) &&
+                  eng->all_layers_vram && !any_tp_ep && !skip_would_activate &&
+                  cfg->role != DS_ROLE_PREFILL_L20 && cfg->role != DS_ROLE_PP_STAGE &&
+                  eng->has_embed && eng->has_readout &&
+                  eng->layer_start == 0 && eng->layer_end == cfg->layers &&
+                  engram_lo <= 1 && engram_hi <= 1 && n_tokens >= 8) ? 1 : 0;
+    if (!can_bg) {
+        return ds_core_engine_prefill(eng, token_ids, n_tokens, enable_prompt_skip, out_last_logits);
+    }
+
+    if (eng->seq_len + n_tokens > cfg->max_seq) {
+        ds_set_err("sequence length %d + %d exceeds max_seq %d", eng->seq_len, n_tokens, cfg->max_seq);
+        return DS_ERR_ARG;
+    }
+    for (int i = 0; i < n_tokens; i++) {
+        if (token_ids[i] < 0 || token_ids[i] >= cfg->vocab) {
+            ds_set_err("token_id[%d]=%d out of vocab [0..%d)", i, (int)token_ids[i], cfg->vocab);
+            return DS_ERR_ARG;
+        }
+    }
+    eng->stats.last_prompt_skip_active = 0;
+    eng->stats.last_tail_start         = 0;
+
+    int c_off_tok      = 0;
+    int last_chunk_len = 1;
+    while (c_off_tok < n_tokens) {
+        int c_len     = n_tokens - c_off_tok;
+        int start_pos = eng->seq_len;
+        if (c_len > cfg->max_chunk) c_len = cfg->max_chunk;
+        last_chunk_len = c_len;
+
+        if (dsg_upload(eng->tok_ids_buf, 0, token_ids + c_off_tok,
+                       (size_t)c_len * sizeof(int32_t), eng->stream) != DS_OK) {
+            return DS_ERR_DEVICE;
+        }
+        for (int l = 0; l < cfg->layers; l++) {
+            if (eng->layers[l].has_engram) {
+                DsStatus est = ds_upload_engram_packet_for_layer(
+                    eng, l, token_ids + c_off_tok, start_pos,
+                    (c_off_tok > 0 && start_pos == c_off_tok) ? token_ids : NULL, 0, c_len);
+                eng->layers[l].override_engram_rows24 = NULL;
+                if (est != DS_OK) return est;
+            }
+        }
+
+        sc->cur_c_len     = c_len;
+        sc->cur_start_pos = start_pos;
+        int64_t bg_key[2] = { (int64_t)c_len, (int64_t)cfg->layers };
+        uint64_t hits_before = eng->stats.hot_cache_hits;
+        if (pc_breakable_run(sc->prefill_bg, eng->stream, bg_key, 2, 1, ds_pf_bg_body, sc) != PC_OK) {
+            return ds_core_engine_prefill(eng, token_ids + c_off_tok, n_tokens - c_off_tok, 0, out_last_logits);
+        }
+        /* Normalize hot_cache_hits in case warmup incremented it during capture. */
+        eng->stats.hot_cache_hits = hits_before + (uint64_t)eng->moe_layers_count * (uint64_t)(c_len * cfg->top_k);
+        eng->stats.executed_layer_tokens += (uint64_t)cfg->layers * (uint64_t)c_len;
+
+        if (eng->dspark.active) {
+            int is_final = (c_off_tok + c_len >= n_tokens) ? 1 : 0;
+            DsStatus dst = ds_dspark_seed_taps_span(eng, start_pos, c_len, is_final);
+            if (dst != DS_OK) return dst;
+        }
+        ds_advance_engram_history(eng, token_ids + c_off_tok, c_len);
+        c_off_tok += c_len;
+    }
+
+    if (cfg->use_shared_idx_owners && !getenv("DS_NO_PREFILL_PROMOTE")) {
+        ds_promote_hot_slots_now(eng);
+    }
+    eng->stats.prefill_tokens_total += (uint64_t)n_tokens;
+    return ds_readout_slot(eng, last_chunk_len - 1, eng->x_hc_a, eng->carry_a, out_last_logits);
+}
 
 size_t ds_gpu_vram_free_bytes(void) {
     PcDeviceInfo info;

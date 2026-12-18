@@ -118,10 +118,19 @@ PcStatus pc_program_free(PcProgram p);
 typedef void *PcGraph;
 /* Recorded launch replay: everything issued to `stream` between begin and end
    (and to streams joined to it by events) becomes one replayable graph. */
+#define PC_GRAPH_INSTANTIATE_AUTO_FREE_ON_LAUNCH 0x01ULL
+#define PC_GRAPH_SKIP_EMPTY                      (1ULL << 62)
 PcStatus pc_capture_begin(PcStream stream);
 PcStatus pc_capture_end(PcStream stream, PcGraph *graph);
+PcStatus pc_capture_end_ex(PcStream stream, uint64_t instantiate_flags, PcGraph *graph, size_t *out_num_nodes);
+PcStatus pc_capture_abort(PcStream stream);
 PcStatus pc_replay(PcGraph graph, PcStream stream);
 PcStatus pc_graph_free(PcGraph graph);
+int      pc_device_ordinal(void);
+/* Trims unused stream-ordered default mempool memory before cuGraphInstantiate (no-op during active capture). */
+PcStatus pc_empty_cache(void);
+/* Trims unused reserved CUDA graph memory back to the OS/driver when idle. */
+PcStatus pc_trim_graph_mem(void);
 PcStatus pc_record(PcEvent event, PcStream stream);
 PcStatus pc_wait(PcStream stream, PcEvent event);
 PcStatus pc_event_seconds(PcEvent start, PcEvent end, double *seconds);

@@ -76,7 +76,7 @@ libs=(-ldl -lpthread -lm)
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 
 objs=("$out/obj/qwen4-coax-bundle.o" "$out/obj/batch-coax.o")
-for unit in cuda-host cuda-cc-worker batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision qwen4-dflash l3-cache qwen4-cuda psionic-dflash2 dflash2-bench; do
+for unit in cuda-host cuda-cc-worker cuda-breakable-graph batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision qwen4-dflash l3-cache qwen4-cuda psionic-dflash2 dflash2-bench; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
   objs+=("$out/obj/$unit.o")
 done
