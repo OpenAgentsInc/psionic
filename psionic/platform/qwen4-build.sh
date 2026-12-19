@@ -122,6 +122,7 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-exec-call.c" -o "$out/obj/psionic-exec-call.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
@@ -156,7 +157,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "${common_objs[@]}" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/exec_call_decode_policy.o" "$out/obj/psionic-exec-call.o" "$out/obj/qwen4-serve.o" \
+  "${common_objs[@]}" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/exec_call_decode_policy.o" "$out/obj/psionic-exec-call.o" "$out/obj/qwen4-serve.o" \
   -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "${common_objs[@]}" "$out/obj/qwen4-cli.o" \

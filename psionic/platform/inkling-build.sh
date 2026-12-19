@@ -2114,13 +2114,14 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-cli.c" -o "$out/obj/inkling-cli.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
+  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   -framework Metal -framework Foundation -framework Accelerate -lm -lpthread -o "$out/psionic-inkling-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \

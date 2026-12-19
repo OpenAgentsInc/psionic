@@ -3,17 +3,22 @@
 #include "deepseek-engine.h"
 #include "deepseek-ds5-coax.h"
 #include "deepseek-serve-pp4-exec.h"
+#include "parent-watch.h"
 
 #include <atomic>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+
+static volatile sig_atomic_t g_ds_stop = 0;
+static void ds_on_signal(int sig) { (void)sig; g_ds_stop = 1; }
 
 static double ds_mono_ms(void) {
     struct timespec ts;
@@ -1899,6 +1904,8 @@ int main(int argc, char **argv) {
     const char *prefill_peer = NULL;
     const char *model_defaults_dir = getenv("PSIONIC_MODEL_DEFAULTS_DIR");
     bool enable_model_defaults = true;
+    int64_t parent_pid = 0;
+    bool show_help = false;
     std::string cli_flags_nl;
 
     for (int i = 1; i < argc; i++) {
@@ -1967,9 +1974,29 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--model-defaults-dir") == 0 && i + 1 < argc) model_defaults_dir = argv[++i];
         else if (strcmp(argv[i], "--disable-model-defaults") == 0) enable_model_defaults = false;
+        else if (strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "psionic-deepseek-serve: invalid --parent-pid '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strncmp(argv[i], "--parent-pid=", 13) == 0) {
+            if (psionic_parent_watch_parse_pid(argv[i] + 13, &parent_pid) != 0) {
+                fprintf(stderr, "psionic-deepseek-serve: invalid --parent-pid '%s'\n", argv[i] + 13);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) show_help = true;
+    }
+
+    if (show_help) {
+        fprintf(stdout, "Usage: %s --kernels <deepseek-kernels.metal|.ptxb> [--model <dir> | --smoke-gpu] [--tokenizer <tokenizer.json>] [--qzcard <receipt.json>] [--host ADDR] [--port N] [--parent-pid PID]\n", argv[0]);
+        return 0;
     }
 
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, ds_on_signal);
+    signal(SIGTERM, ds_on_signal);
     (void)pp_peers_arg;
     (void)test_tamper_quote;
     (void)test_bad_merkle;
@@ -2044,8 +2071,40 @@ int main(int argc, char **argv) {
     else if (model_dir) resolved_tok = std::string(model_dir) + "/tokenizer.json";
 
     if ((pp_stage <= 0 && resolved_tok.empty()) || !kernels_path) {
-        fprintf(stderr, "Usage: %s --kernels <deepseek-kernels.metal|.ptxb> [--model <dir> | --smoke-gpu] [--tokenizer <tokenizer.json>] [--qzcard <receipt.json>] [--port N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --kernels <deepseek-kernels.metal|.ptxb> [--model <dir> | --smoke-gpu] [--tokenizer <tokenizer.json>] [--qzcard <receipt.json>] [--host ADDR] [--port N] [--parent-pid PID]\n", argv[0]);
         return 1;
+    }
+
+    struct DsParentWatchCtx {
+        pthread_mutex_t mu;
+        DsServerCtx    *srv;
+        static void on_exit(int64_t pid, void *vctx) {
+            (void)pid;
+            g_ds_stop = 1;
+            DsParentWatchCtx *c = (DsParentWatchCtx *)vctx;
+            if (c) {
+                pthread_mutex_lock(&c->mu);
+                if (c->srv) c->srv->shutting_down.store(true, std::memory_order_relaxed);
+                pthread_mutex_unlock(&c->mu);
+            }
+        }
+    };
+    DsParentWatchCtx pw_ctx;
+    pthread_mutex_init(&pw_ctx.mu, NULL);
+    pw_ctx.srv = NULL;
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof(parent_watch));
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, DsParentWatchCtx::on_exit, &pw_ctx) != 0) {
+            fprintf(stderr, "psionic-deepseek-serve: invalid or unwatchable --parent-pid %lld\n", (long long)parent_pid);
+            pthread_mutex_destroy(&pw_ctx.mu);
+            return 2;
+        }
+        if (g_ds_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            pthread_mutex_destroy(&pw_ctx.mu);
+            return 0;
+        }
     }
 
     std::string md_json, md_tsv, md_err;
@@ -2302,11 +2361,17 @@ int main(int argc, char **argv) {
     inet_pton(AF_INET, host, &addr.sin_addr);
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listen_fd, 128) != 0) {
         perror("bind/listen");
+        psionic_parent_watch_stop(&parent_watch);
+        pthread_mutex_destroy(&pw_ctx.mu);
         close(listen_fd);
         ds_engine_close(srv.eng);
         ds_checkpoint_close(&ckpt);
         return 1;
     }
+    pthread_mutex_lock(&pw_ctx.mu);
+    pw_ctx.srv = &srv;
+    pthread_mutex_unlock(&pw_ctx.mu);
+    psionic_parent_watch_set_listener(&parent_watch, listen_fd, host, port);
 
     printf("psionic-deepseek-serve listening on http://%s:%d (backend=%s, vocab=%d, model=%s, zdr=%d, dspark=%d)\n",
            host, port, ds_backend_name(), srv.tok.vocab_size, srv.model_id.c_str(),
@@ -2469,10 +2534,14 @@ int main(int argc, char **argv) {
         }
     };
 
-    for (;;) {
+    while (!g_ds_stop && !srv.shutting_down.load(std::memory_order_relaxed)) {
         int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (!g_ds_stop && !srv.shutting_down.load(std::memory_order_relaxed) && errno == EINTR) continue;
+            break;
+        }
+        if (g_ds_stop || srv.shutting_down.load(std::memory_order_relaxed)) {
+            close(cfd);
             break;
         }
         int nodelay = 1;
@@ -2484,6 +2553,16 @@ int main(int argc, char **argv) {
         } else {
             ConnJob::run(job);
         }
+    }
+
+    pthread_mutex_lock(&pw_ctx.mu);
+    pw_ctx.srv = NULL;
+    pthread_mutex_unlock(&pw_ctx.mu);
+    bool triggered_pw = psionic_parent_watch_triggered(&parent_watch) != 0;
+    psionic_parent_watch_stop(&parent_watch);
+    pthread_mutex_destroy(&pw_ctx.mu);
+    if (triggered_pw || !srv.shutting_down.load(std::memory_order_relaxed)) {
+        close(listen_fd);
     }
 
     for (size_t s = 0; s < srv.prefix_slots.size(); s++) ds_snapshot_free(srv.prefix_slots[s].snap);

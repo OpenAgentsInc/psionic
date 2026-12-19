@@ -2130,6 +2130,14 @@ static void *client_thread_fn(void *arg) {
     return NULL;
 }
 
+#include "parent-watch.h"
+
+static void nd_on_parent_exit(int64_t pid, void *ctx) {
+    (void)pid;
+    (void)ctx;
+    g_stop = 1;
+}
+
 int main(int argc, char **argv) {
     const char *model_dir = NULL;
     const char *shader_path = NULL;
@@ -2138,12 +2146,27 @@ int main(int argc, char **argv) {
     int force_cpu = 0;
     int layout_override = -1;
     int quant_override = -1;
+    int64_t parent_pid = 0;
+    int show_help = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (strcmp(argv[i], "--shader") == 0 && i + 1 < argc) shader_path = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "invalid --parent-pid: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strncmp(argv[i], "--parent-pid=", 13) == 0) {
+            if (psionic_parent_watch_parse_pid(argv[i] + 13, &parent_pid) != 0) {
+                fprintf(stderr, "invalid --parent-pid: %s\n", argv[i] + 13);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) show_help = 1;
         else if (strcmp(argv[i], "--cpu") == 0) force_cpu = 1;
         else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
             const char *qn = argv[++i];
@@ -2161,20 +2184,42 @@ int main(int argc, char **argv) {
             layout_override = (int)l;
         }
     }
-    if (!model_dir) {
-        fprintf(stderr, "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--quant bf16|q8_0|q4_0|fp8|nvfp4] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
-        return 2;
+    if (show_help || !model_dir) {
+        fprintf(show_help ? stdout : stderr,
+                "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--parent-pid PID] [--quant bf16|q8_0|q4_0|fp8|nvfp4] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
+        return show_help ? 0 : 2;
     }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof(parent_watch));
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, nd_on_parent_exit, NULL) != 0) {
+            fprintf(stderr, "invalid or unwatchable --parent-pid: %lld\n", (long long)parent_pid);
+            return 2;
+        }
+        if (g_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            return 0;
+        }
+    }
+
     NdEngine eng;
-    if (engine_open(&eng, model_dir, shader_path, force_cpu, layout_override, quant_override) != 0) return 1;
+    if (engine_open(&eng, model_dir, shader_path, force_cpu, layout_override, quant_override) != 0) {
+        psionic_parent_watch_stop(&parent_watch);
+        return 1;
+    }
+    if (g_stop || psionic_parent_watch_triggered(&parent_watch)) {
+        psionic_parent_watch_stop(&parent_watch);
+        engine_close(&eng);
+        return 0;
+    }
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) { perror("socket"); engine_close(&eng); return 1; }
+    if (sfd < 0) { perror("socket"); psionic_parent_watch_stop(&parent_watch); engine_close(&eng); return 1; }
     int one = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
@@ -2183,16 +2228,25 @@ int main(int argc, char **argv) {
     addr.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         fprintf(stderr, "invalid host: %s\n", host);
-        close(sfd); engine_close(&eng); return 1;
+        psionic_parent_watch_stop(&parent_watch); close(sfd); engine_close(&eng); return 1;
     }
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
-        close(sfd); engine_close(&eng); return 1;
+        psionic_parent_watch_stop(&parent_watch); close(sfd); engine_close(&eng); return 1;
     }
     if (listen(sfd, 128) != 0) {
         perror("listen");
-        close(sfd); engine_close(&eng); return 1;
+        psionic_parent_watch_stop(&parent_watch); close(sfd); engine_close(&eng); return 1;
     }
+    int bound_port = port;
+    {
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(sfd, (struct sockaddr *)&bound, &blen) == 0) {
+            bound_port = (int)ntohs(bound.sin_port);
+        }
+    }
+    psionic_parent_watch_set_listener(&parent_watch, sfd, host, bound_port);
 
     NdServerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2203,7 +2257,7 @@ int main(int argc, char **argv) {
     atomic_init(&ctx.infer_queued, 0);
 
     fprintf(stderr, "psionic-decision-serve listening on http://%s:%d (%s / %s, quant=%s, layout=%s, layers=%lld, d=%lld)\n",
-            host, port, eng.backend, eng.device_name, quant_name(eng.linear_fmt), layout_name(eng.default_layout),
+            host, bound_port, eng.backend, eng.device_name, quant_name(eng.linear_fmt), layout_name(eng.default_layout),
             (long long)eng.shape.layers, (long long)eng.shape.width);
     fflush(stderr);
 
@@ -2213,6 +2267,7 @@ int main(int argc, char **argv) {
         pfd.events = POLLIN;
         pfd.revents = 0;
         int prc = poll(&pfd, 1, 250);
+        if (g_stop) break;
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
@@ -2223,12 +2278,16 @@ int main(int argc, char **argv) {
         socklen_t clen = sizeof(cli);
         int cfd = accept(sfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            if (errno == EMFILE || errno == ENFILE) {
+            if (!g_stop && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            if (!g_stop && (errno == EMFILE || errno == ENFILE)) {
                 struct timespec ts = { 0, 10000000 }; /* 10ms backoff on fd exhaustion */
                 nanosleep(&ts, NULL);
                 continue;
             }
+            break;
+        }
+        if (g_stop) {
+            close(cfd);
             break;
         }
         int nd = 1;
@@ -2266,6 +2325,7 @@ int main(int argc, char **argv) {
         pthread_attr_destroy(&attr);
     }
 
+    psionic_parent_watch_stop(&parent_watch);
     close(sfd);
     for (int w = 0; w < 200 && atomic_load(&ctx.active_conns) > 0; w++) {
         struct timespec ts = { 0, 10000000 };

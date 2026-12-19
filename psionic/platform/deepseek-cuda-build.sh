@@ -383,6 +383,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 fi
 
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o"
+"$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o"
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o"
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-breakable-graph.c" -o "$out/obj/cuda-breakable-graph.o"
 "$cc_bin" -std=c11 -O3 "${coax_arch_flags[@]}" -ffp-contract=off -fno-fast-math "${san_flags[@]}" -I"$out/obj" -c "$coax_c_src" -o "$out/obj/deepseek-ds5-coax.o"
@@ -390,7 +391,7 @@ fi
 "$cxx_bin" -std=c++17 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-serve.cc" -o "$out/obj/deepseek-serve.o"
 
 "$cxx_bin" -O3 -fopenmp "${san_flags[@]}" \
-  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/parent-watch.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
   "${compat_cxx_ldflags[@]}" -lssl -lcrypto -ldl -lm -lpthread -o "$out/psionic-deepseek-serve"
 
 "$cc_bin" -std=c11 -O3 -fopenmp -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \

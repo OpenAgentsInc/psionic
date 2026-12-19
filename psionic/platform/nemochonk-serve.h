@@ -4,6 +4,7 @@
 #define PSIONIC_NEMOCHONK_SERVE_H
 
 #include "nemochonk-metal.h"
+#include "parent-watch.h"
 #if defined(__has_include)
 #if __has_include("nemochonk-config-gen.h")
 #define NC_HAS_COAX_CONFIG 1
@@ -73,6 +74,7 @@ extern "C" {
 
 static volatile sig_atomic_t g_nc_stop = 0;
 static void nc_on_signal(int sig) { (void)sig; g_nc_stop = 1; }
+static void nc_on_parent_exit(int64_t pid, void *ctx) { (void)pid; (void)ctx; g_nc_stop = 1; }
 
 static double nc_now_ms(void) {
     struct timespec ts;
@@ -1326,6 +1328,7 @@ int main(int argc, char **argv) {
 
     std::string host = "127.0.0.1";
     int port = 8095;
+    int64_t parent_pid = 0;
     std::string model_id = "local/mistral-5-nano";
     std::string cli_prompt;
     std::string default_effort = "high";
@@ -1362,6 +1365,18 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--model-defaults-dir") == 0 && i + 1 < argc) model_defaults_dir = argv[++i];
         else if (strcmp(a, "--disable-model-defaults") == 0) enable_model_defaults = false;
         else if (strcmp(a, "--quiet") == 0) cfg.verbose = 0;
+        else if (strcmp(a, "--parent-pid") == 0 && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "error: invalid --parent-pid %s\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strncmp(a, "--parent-pid=", 13) == 0) {
+            if (psionic_parent_watch_parse_pid(a + 13, &parent_pid) != 0) {
+                fprintf(stderr, "error: invalid --parent-pid %s\n", a + 13);
+                return 2;
+            }
+        }
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             fprintf(stderr,
                 "Usage: psionic-nemochonk-serve --model DIR [options]\n"
@@ -1369,6 +1384,7 @@ int main(int argc, char **argv) {
                 "  --kernels PATH      Path to nemochonk-kernels.metal\n"
                 "  --host ADDR         Bind host (default 127.0.0.1)\n"
                 "  --port PORT         Bind port (default 8095)\n"
+                "  --parent-pid PID    Exit cleanly when parent process PID exits\n"
                 "  --max-seq N         Max KV context length (default 32768)\n"
                 "  --prefill-chunk N   Prefill batch size (default 512)\n"
                 "  --mtp-depth N       Speculative MTP draft depth 0..7 (default auto=3)\n"
@@ -1416,6 +1432,19 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "error: --model DIR is required\n");
             return 2;
+        }
+    }
+
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof(parent_watch));
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, nc_on_parent_exit, nullptr) != 0) {
+            fprintf(stderr, "error: invalid or unwatchable --parent-pid %lld\n", (long long)parent_pid);
+            return 2;
+        }
+        if (g_nc_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            return 0;
         }
     }
 
@@ -1551,8 +1580,9 @@ int main(int argc, char **argv) {
         perror("bind"); close(lfd); nc_metal_close(eng); return 1;
     }
     if (listen(lfd, 16) != 0) {
-        perror("listen"); close(lfd); nc_metal_close(eng); return 1;
+        perror("listen"); psionic_parent_watch_stop(&parent_watch); close(lfd); nc_metal_close(eng); return 1;
     }
+    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), port);
     fprintf(stderr, "[nemochonk] listening on http://%s:%d/v1 (model=%s, max_seq=%d)\n",
             host.c_str(), port, model_id.c_str(), cfg.max_seq);
 
@@ -1587,7 +1617,11 @@ int main(int argc, char **argv) {
     while (!g_nc_stop) {
         int cfd = accept(lfd, nullptr, nullptr);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (!g_nc_stop && errno == EINTR) continue;
+            break;
+        }
+        if (g_nc_stop) {
+            close(cfd);
             break;
         }
         int nodelay = 1;
@@ -1975,6 +2009,7 @@ int main(int argc, char **argv) {
         }).detach();
     }
 
+    psionic_parent_watch_stop(&parent_watch);
     if (sys_snap) nc_metal_snap_free(sys_snap);
     close(lfd);
     nc_metal_close(eng);

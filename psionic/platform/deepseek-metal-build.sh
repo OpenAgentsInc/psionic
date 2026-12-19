@@ -40,12 +40,13 @@ if [[ "${SANITIZE:-0}" == "1" ]]; then
 fi
 
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o"
+/usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o"
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -ffp-contract=off -fno-fast-math "${san_flags[@]}" -I"$out/obj" -c "$out/obj/deepseek-ds5-coax.c" -o "$out/obj/deepseek-ds5-coax.o"
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-metal.c" -o "$out/obj/deepseek-metal.o"
 /usr/bin/clang++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-serve.cc" -o "$out/obj/deepseek-serve.o"
 
 /usr/bin/clang++ -mmacosx-version-min=15.0 -O3 "${san_flags[@]}" \
-  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-metal.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/metal-host.o" \
+  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-metal.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-deepseek-serve"
 
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \

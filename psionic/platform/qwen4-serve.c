@@ -13802,12 +13802,13 @@ static void q4_server_run_loop(ServerState *sv, int lfd) {
         lpfd.events = POLLRDNORM;
         lpfd.revents = 0;
         int pr = WSAPoll(&lpfd, 1, 50);
+        if (g_stop || q4_atomic_load_int(&sv->stop_flag)) break;
         if (pr <= 0) continue;
         struct sockaddr_in cli;
         int clen = (int)sizeof(cli);
         SOCKET csock = accept((SOCKET)(uintptr_t)lfd, (struct sockaddr *)&cli, &clen);
         if (csock == INVALID_SOCKET) {
-            if (q4_sock_eintr()) continue;
+            if (!g_stop && !q4_atomic_load_int(&sv->stop_flag) && q4_sock_eintr()) continue;
             break;
         }
         int cfd = (int)csock;
@@ -13817,6 +13818,7 @@ static void q4_server_run_loop(ServerState *sv, int lfd) {
         lpfd.events = POLLIN;
         lpfd.revents = 0;
         int pr = poll(&lpfd, 1, 50);
+        if (g_stop || q4_atomic_load_int(&sv->stop_flag)) break;
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -13826,10 +13828,14 @@ static void q4_server_run_loop(ServerState *sv, int lfd) {
         socklen_t clen = sizeof(cli);
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
-            if (q4_sock_eintr()) continue;
+            if (!g_stop && !q4_atomic_load_int(&sv->stop_flag) && q4_sock_eintr()) continue;
             break;
         }
 #endif
+        if (g_stop || q4_atomic_load_int(&sv->stop_flag)) {
+            q4_sock_close(cfd);
+            break;
+        }
         int nd = 1;
         setsockopt(Q4_SOCK(cfd), IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, (int)sizeof(nd));
         dispatch_client_conn(sv, cfd);
@@ -14074,6 +14080,41 @@ PSIONIC_SEC_UNUSED static int q4_resolve_model_defaults_startup(const Q4ModelDef
 }
 
 #ifndef QWEN4_SERVE_NO_MAIN
+#include "parent-watch.h"
+
+typedef struct {
+    ServerState *sv;
+    Q4Mutex      mu;
+} Q4ParentWatchCtx;
+
+static void q4_on_parent_exit(int64_t pid, void *vctx) {
+    (void)pid;
+    g_stop = 1;
+    Q4ParentWatchCtx *ctx = (Q4ParentWatchCtx *)vctx;
+    if (ctx) {
+        q4_mutex_lock(&ctx->mu);
+        if (ctx->sv) {
+            q4_atomic_store_int(&ctx->sv->stop_flag, 1);
+        }
+        q4_mutex_unlock(&ctx->mu);
+    }
+}
+
+static void q4_print_usage(FILE *out, const char *argv0) {
+    fprintf(out,
+            "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
+            "[--mmproj <mmproj.gguf>] [--vision-cache-mb <512>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
+            "[--verify-signer <ed25519_pubkey_hex>] [--verify-pq-signer <alg>:<pubkey_hex>] [--manifest <file.psig>] [--lora-manifest <file.psig>] "
+            "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] [--parent-pid <pid>] "
+            "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
+            "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
+            "[--ctx-size N] [--draft-k 2] [--dflash2 <dir>] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
+            "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
+            "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
+            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n",
+            argv0);
+}
+
 int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *bundle_dir = NULL;
@@ -14151,6 +14192,7 @@ int main(int argc, char **argv) {
     int enable_model_defaults = 1;
     int hybrid_ckpt_level = 2;
     int corpus_max_tokens = Q4_DEFAULT_CORPUS_MAX_TOKS;
+    int64_t parent_pid = 0;
     char cli_flags_buf[2048] = {0};
     size_t cli_flags_len = 0;
 
@@ -14309,17 +14351,24 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
+        else if (strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --parent-pid '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strncmp(argv[i], "--parent-pid=", 13) == 0) {
+            if (psionic_parent_watch_parse_pid(argv[i] + 13, &parent_pid) != 0) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --parent-pid '%s'\n", argv[i] + 13);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            q4_print_usage(stdout, argv[0]);
+            return 0;
+        }
         else {
-            fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
-                            "[--mmproj <mmproj.gguf>] [--vision-cache-mb <512>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
-                            "[--verify-signer <ed25519_pubkey_hex>] [--verify-pq-signer <alg>:<pubkey_hex>] [--manifest <file.psig>] [--lora-manifest <file.psig>] "
-                            "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
-                            "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
-                            "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
-                            "[--ctx-size N] [--draft-k 2] [--dflash2 <dir>] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
-                            "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
-                            "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
-                            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
+            q4_print_usage(stderr, argv[0]);
             return 2;
         }
     }
@@ -14532,6 +14581,32 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 #endif
+
+    Q4ParentWatchCtx pw_ctx;
+    memset(&pw_ctx, 0, sizeof(pw_ctx));
+    q4_mutex_init(&pw_ctx.mu);
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof(parent_watch));
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, q4_on_parent_exit, &pw_ctx) != 0) {
+            fprintf(stderr, "psionic-qwen4-serve: invalid or unwatchable --parent-pid %lld\n", (long long)parent_pid);
+            q4_mutex_destroy(&pw_ctx.mu);
+            free(tpl_override_buf);
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 2;
+        }
+        if (g_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            q4_mutex_destroy(&pw_ctx.mu);
+            free(tpl_override_buf);
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 0;
+        }
+    }
 
     char md_json[8192] = {0};
     char md_tsv[4096] = {0};
@@ -15001,6 +15076,8 @@ int main(int argc, char **argv) {
     int lfd = q4_server_bind_listen(host, port, &bound_port);
     if (lfd < 0) {
         perror("bind/listen");
+        psionic_parent_watch_stop(&parent_watch);
+        q4_mutex_destroy(&pw_ctx.mu);
         q4_server_destroy_state(&sv);
         qwen4_session_close(sess);
 #ifdef _WIN32
@@ -15011,6 +15088,10 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     InterlockedExchange(&g_listen_fd, (LONG)lfd);
 #endif
+    q4_mutex_lock(&pw_ctx.mu);
+    pw_ctx.sv = &sv;
+    q4_mutex_unlock(&pw_ctx.mu);
+    psionic_parent_watch_set_listener(&parent_watch, lfd, host, bound_port);
 
     fprintf(stderr, "[psionic-qwen4-serve] listening on http://%s:%d | model=%s | ctx=%d | batch_slots=%d | prefix_slots=%d | mtp=%d (K=%d) | vision=%d | gpu_mb=%" PRId64 " | ple_mmap_mb=%" PRId64 "\n",
             host, bound_port, sv.model_id, sv.max_ctx, sv.max_slots, sv.prefix_slots,
@@ -15020,6 +15101,11 @@ int main(int argc, char **argv) {
 
     q4_server_run_loop(&sv, lfd);
 
+    q4_mutex_lock(&pw_ctx.mu);
+    pw_ctx.sv = NULL;
+    q4_mutex_unlock(&pw_ctx.mu);
+    psionic_parent_watch_stop(&parent_watch);
+    q4_mutex_destroy(&pw_ctx.mu);
 #ifdef _WIN32
     LONG rem = InterlockedExchange(&g_listen_fd, -1);
     if (rem >= 0) closesocket((SOCKET)(uintptr_t)rem);

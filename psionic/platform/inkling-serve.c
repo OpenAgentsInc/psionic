@@ -7037,6 +7037,14 @@ PSIONIC_SEC_UNUSED static const char *path_basename(const char *p) {
 }
 
 #ifndef INKLING_SERVE_NO_MAIN
+#include "parent-watch.h"
+
+static void ink_on_parent_exit(int64_t pid, void *ctx) {
+    (void)pid;
+    (void)ctx;
+    g_stop = 1;
+}
+
 int main(int argc, char **argv) {
     const char *gguf = NULL;
     const char *metal = NULL;
@@ -7070,6 +7078,8 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
+    int64_t parent_pid = 0;
+    int show_help = 0;
     const char *workspace_index_dir = NULL;
     int varloop_en = 0;
     int varloop_lossless = 0;
@@ -7147,7 +7157,28 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--moe-compact") && i + 1 < argc) setenv("INK_MOE_COMPACT", argv[++i], 1);
         else if (!strcmp(argv[i], "--moe-loop-topk") && i + 1 < argc) setenv("INK_MOE_LOOP_TOPK", argv[++i], 1);
         else if (!strcmp(argv[i], "--workspace-index") && i + 1 < argc) workspace_index_dir = argv[++i];
+        else if (!strcmp(argv[i], "--parent-pid") && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] invalid --parent-pid '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (!strncmp(argv[i], "--parent-pid=", 13)) {
+            if (psionic_parent_watch_parse_pid(argv[i] + 13, &parent_pid) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] invalid --parent-pid '%s'\n", argv[i] + 13);
+                return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) show_help = 1;
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
+    }
+    if (show_help) {
+        fprintf(stdout, "usage: %s --probe-hw\n"
+                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--parent-pid PID] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
+                        "  --probe-hw print hardware capability JSON to stdout and exit 0.\n"
+                        "  --kernels  the engine's kernels: inkling-kernels.metal, inkling-kernels-cuda.ptxb, or inkling-kernels-cuda.cu (--metal is the same option).\n"
+                        "             Default: that file in this program's directory.\n", argv[0], argv[0]);
+        return 0;
     }
     if (probe_hw) {
         return run_probe_hw();
@@ -7168,7 +7199,7 @@ int main(int argc, char **argv) {
     if (!metal) metal = default_kernels(argv[0], kernels_beside, sizeof kernels_beside);
     if (!gguf || !metal) {
         fprintf(stderr, "usage: %s --probe-hw\n"
-                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
+                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--parent-pid PID] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
                         "  --probe-hw print hardware capability JSON to stdout and exit 0.\n"
                         "  --kernels  the engine's kernels: inkling-kernels.metal, inkling-kernels-cuda.ptxb, or inkling-kernels-cuda.cu (--metal is the same option).\n"
                         "             Default: that file in this program's directory.\n", argv[0], argv[0]);
@@ -7216,6 +7247,19 @@ int main(int argc, char **argv) {
     }
 
     if (sock_start() != 0) { fprintf(stderr, "[psionic-inkling-serve] cannot start sockets\n"); return 1; }
+
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof parent_watch);
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, ink_on_parent_exit, NULL) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] invalid or unwatchable --parent-pid %lld\n", (long long)parent_pid);
+            return 2;
+        }
+        if (g_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            return 0;
+        }
+    }
 
     double t0 = now_sec();
     Server sv;
@@ -7481,11 +7525,13 @@ int main(int argc, char **argv) {
         sock_error("listen"); sock_close(srv); vocab_table_free(&sv); ink_close(sv.sess); ink_cond_destroy(&sv.telem_cv); ink_mutex_destroy(&sv.telem_mu); ink_mutex_destroy(&sv.sess_mu); ink_mutex_destroy(&sv.state_mu); return 1;
     }
     stop_signals(srv);
+    psionic_parent_watch_set_listener(&parent_watch, srv, host, port);
     fprintf(stderr, "[psionic-inkling-serve] listening on http://%s:%d (%s, ctx=%d)\n", host, port, sv.engine, sv.max_ctx);
     fflush(stderr);
 
     while (!g_stop) {
         int pr = sock_poll_read(srv, 500);
+        if (g_stop) break;
         if (pr < 0) {
             if (!g_stop && sock_interrupted()) continue;
             break;
@@ -7512,6 +7558,10 @@ int main(int argc, char **argv) {
             if (!g_stop && sock_interrupted()) continue;
             break;
         }
+        if (g_stop) {
+            sock_close(cfd);
+            break;
+        }
         sock_nodelay(cfd);
         ConnArg *ca = (ConnArg *)malloc(sizeof *ca);
         if (!ca) { sock_close(cfd); continue; }
@@ -7523,6 +7573,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    psionic_parent_watch_stop(&parent_watch);
     sock_close_listener(srv);
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     ink_atomic_store(&sv.stop_worker, 1);

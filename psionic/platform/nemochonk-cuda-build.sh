@@ -99,12 +99,13 @@ fi
 pids=()
 "$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/nemochonk-config-gen.c" -o "$out/obj/nemochonk-config.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o" & pids+=($!)
+"$cc" "${cflags[@]}" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-cuda.o" & pids+=($!)
 "$cxx" "${cxxflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
-"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/parent-watch.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
   "${compat_ldflags[@]}" -ldl -lpthread -lm -o "$out/psionic-nemochonk-serve"
 
 ptx_bundle="${PTX_BUNDLE:-auto}"

@@ -27,6 +27,7 @@ fi
 
 common=(-std=c11 -O3 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$out" -Ipsionic/platform)
 "$cc_bin" "${common[@]}" -c "$out/nemotron-decision.c" -o "$out/obj/nemotron-decision.o"
+"$cc_bin" "${common[@]}" -c psionic/platform/parent-watch.c -o "$out/obj/parent-watch.o"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "[2/4] Syntax-checking decision-metal.metal with xcrun metal (Metal 3.1 + Metal 4.0)..."
@@ -43,8 +44,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "[4/4] Linking $out/psionic-decision-serve..."
   rm -f "$out/psionic-decision-serve"
   "$cc_bin" -O3 -g \
-    "$out/obj/decision-serve.o" "$out/obj/decision-metal-host.o" "$out/obj/nemotron-decision.o" \
-    -framework Metal -framework Foundation -lm -o "$out/psionic-decision-serve"
+    "$out/obj/decision-serve.o" "$out/obj/decision-metal-host.o" "$out/obj/nemotron-decision.o" "$out/obj/parent-watch.o" \
+    -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-decision-serve"
   codesign --force --sign - "$out/psionic-decision-serve" 2>/dev/null || true
 else
   echo "[2/4] Compiling NVIDIA CUDA host + decision-serve.c (Linux CPU/CUDA)..."
@@ -60,7 +61,7 @@ else
   "$cc_bin" "${common[@]}" -DPSIONIC_DECISION_CUDA -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
   echo "[3/4] Linking $out/psionic-decision-serve..."
   "$cc_bin" -O3 -g \
-    "$out/obj/decision-serve.o" "$out/obj/decision-cuda-host.o" "$out/obj/nemotron-decision.o" "${compat_objs[@]}" \
+    "$out/obj/decision-serve.o" "$out/obj/decision-cuda-host.o" "$out/obj/nemotron-decision.o" "$out/obj/parent-watch.o" "${compat_objs[@]}" \
     "${compat_ldflags[@]}" -ldl -lm -lpthread -o "$out/psionic-decision-serve"
 fi
 
