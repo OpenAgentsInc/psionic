@@ -150,6 +150,23 @@ typedef struct {
 const char *qwen4_backend_name(const Qwen4Session *s);
 int         qwen4_probe_hw(Qwen4HwProbe *out);
 
+/* SYB-01 (`psionic#1282`): Measured D2D copy bandwidth & 4096^3 / 8192^3 FP16 GEMM microprobe. */
+typedef struct {
+    int     ok;
+    char    backend[32];
+    char    device_name[128];
+    char    gemm_source[32];
+    int64_t copy_bytes;
+    int64_t usable_gpu_bytes;
+    double  bandwidth_gbs;
+    double  peak_tflops_4k;
+    double  sustained_tflops_8k;
+    double  probe_ms;
+    char    error[256];
+} Qwen4RooflineProbe;
+
+int qwen4_probe_roofline(Qwen4RooflineProbe *out);
+
 int  qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *err, size_t err_bytes);
 void qwen4_session_close(Qwen4Session *s);
 void qwen4_session_reset(Qwen4Session *s);

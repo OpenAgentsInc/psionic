@@ -91,6 +91,7 @@ pc_record_globaltimer       :: (dst_u64: u64, slot: s32, stream: u64) -> s32 #fo
 pc_verify_no_ptx_jit        :: () -> s32 #foreign #effects(all) #stack_bound(4096);
 pc_ptx_jit_fallback_count   :: () -> s32 #foreign #effects(all) #stack_bound(1024);
 pc_native_cubin_load_count  :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_probe_roofline           :: (out: u64) -> s32 #foreign #effects(all) #stack_bound(32768);
 
 // ---- metal-host.m (metal-host.h) --------------------------------------------
 pm_open                     :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
@@ -129,6 +130,7 @@ pm_m5_tensorops_verified    :: () -> s32 #foreign #effects(all) #stack_bound(327
 pm_m5_can_mm_tf32_f16       :: (wkind: s32, rows: s32, cols: s32, n_tok: s32) -> s32 #foreign #effects(all) #stack_bound(32768);
 pm_m5_encode_cvt_tf32_f16   :: (batch: u64, n_tok: s32, cols: s32, x_f32_buf: u64, x_off_bytes: int, xh_buf: u64, xh_off_bytes: int, sf_buf: u64, sf_off_bytes: int) -> s32 #foreign #effects(all) #stack_bound(16384);
 pm_m5_encode_mm_tf32_f16    :: (batch: u64, wkind: s32, rows: s32, cols: s32, n_tok: s32, w1_buf: u64, w1_off_bytes: int, w1_elems: int, w2_buf: u64, w2_off_bytes: int, w2_elems: int, x_f32_buf: u64, x_off_bytes: int, xh_buf: u64, xh_off_bytes: int, sf_buf: u64, sf_off_bytes: int, y_f32_buf: u64, y_off_bytes: int) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_probe_roofline           :: (out: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
 
 // ---- tpu-host.c (tpu-host.h) ------------------------------------------------
 pt_open                                   :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(8192);

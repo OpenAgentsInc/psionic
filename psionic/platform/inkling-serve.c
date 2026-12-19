@@ -14,9 +14,11 @@
 #endif
 
 #include "inkling-engine.h"
+#include "inkling-gguf.h"
 #include "inkling-vision-serve.h"
 #include "inkling-workspace.h"
 #include "json-schema.h"
+#include "psionic-roofline-cache.h"
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
 #include "psionic-prefix-pool.h"
@@ -108,6 +110,20 @@ INK_WEAK_HOOK int ink_l3_restore_session(InkSession *s, PsionicL3Store *store,
     return -1;
 }
 #endif /* INKLING_CUSTOM_L3_HOOKS */
+
+#ifdef INKLING_SERVE_NO_MAIN
+INK_WEAK_HOOK int ink_probe_roofline(InkRooflineProbe *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return 1;
+}
+INK_WEAK_HOOK void ink_weight_breakdown(const InkSession *s, int64_t *out_dense_bytes,
+                                        int64_t *out_lm_head_bytes, int64_t *out_routed_exp_bytes) {
+    (void)s;
+    if (out_dense_bytes) *out_dense_bytes = 0;
+    if (out_lm_head_bytes) *out_lm_head_bytes = 0;
+    if (out_routed_exp_bytes) *out_routed_exp_bytes = 0;
+}
+#endif
 
 #include <ctype.h>
 #include <errno.h>
@@ -2181,6 +2197,8 @@ typedef struct {
     uint64_t        m_scaffold_skip_accepted;
     char            workspace_root_canon[4096];
     InkRc10Stats    last_rc10;
+    InkAtomicInt    last_c1_milli_tok_s;
+    PsionicRooflineHwProfile roofline_hw;
 } Server;
 
 static void ink_retire_slot(Server *sv, InkSession *ss) {
@@ -5594,6 +5612,12 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         finish_reason = "tool_calls";
     }
     double t_decode = now_sec() - td0;
+    if (!client_gone && t_decode > 0.0 && n_gen >= 4) {
+        double c1_tps = (double)(n_gen - 1) / t_decode;
+        if (c1_tps > 0.0 && c1_tps < 1000000.0) {
+            ink_atomic_store(&sv->last_c1_milli_tok_s, (int)llround(c1_tps * 1000.0));
+        }
+    }
     {
         InkRc10Stats snap_rc10;
         ink_session_get_rc10_stats(sv->sess, &snap_rc10);
@@ -7053,6 +7077,77 @@ static void conn_thread(void *arg) {
             buf_adds(&ok, "}");
             if (!ok.data || send_http_json_ex(cfd, 200, "OK", cors_origin, ok.data, ok.len, ka) != 0) keep = 0;
             buf_free(&ok);
+        } else if (!strcmp(method, "GET") &&
+                   (!strcmp(path, "/server_info") || !strcmp(path, "/get_server_info") || !strcmp(path, "/props"))) {
+            const char *mid = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
+            const char *act_bn = (sv->engine && strstr(sv->engine, "cuda") != NULL) ? "cuda" : "metal";
+            int max_slots_now = 1;
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+            if (sv->max_slots > 0) max_slots_now = sv->max_slots;
+#endif
+            ink_mutex_lock(&sv->state_mu);
+            if (!sv->roofline_hw.valid) {
+                InkHwProbe ihp;
+                (void)ink_probe_hw(&ihp);
+                int64_t ug = ihp.unified_memory
+                                 ? ((ihp.working_set_mb > 0 ? ihp.working_set_mb : ihp.system_ram_mb) * 1048576LL)
+                                 : (ihp.gpu_vram_total_mb * 1048576LL);
+                if (!psionic_roofline_cache_read(sv->engine, ihp.device_name, &sv->roofline_hw)) {
+                    psionic_roofline_fill_fallback_hw(sv->engine, ihp.device_name, ihp.apple_family,
+                                                      ihp.sm_major, ihp.sm_minor, ug, &sv->roofline_hw);
+                }
+            }
+            PsionicRooflineHwProfile rhw = sv->roofline_hw;
+            ink_mutex_unlock(&sv->state_mu);
+
+            PsionicRooflineModelIn rm;
+            memset(&rm, 0, sizeof(rm));
+            int64_t w_dense = 0, w_lm = 0, w_routed = 0;
+            ink_weight_breakdown(sv->sess, &w_dense, &w_lm, &w_routed);
+            const InkHParams *ihp_m = ink_hparams(sv->sess);
+            const InkMemoryBudget *ibg = ink_memory_budget(sv->sess);
+            rm.dense_trunk_bytes         = w_dense > 0 ? w_dense : 1200000000LL;
+            rm.target_lm_head_bytes      = w_lm >= 0 ? w_lm : 260000000LL;
+            rm.routed_expert_bytes       = w_routed >= 0 ? w_routed : 9800000000LL;
+            rm.n_experts                 = (ihp_m && ihp_m->n_expert > 0) ? ihp_m->n_expert : 128;
+            rm.top_k                     = (rm.n_experts > 0 && ihp_m && ihp_m->n_expert_used > 0) ? ihp_m->n_expert_used : 8;
+            if (rm.n_experts == 0) rm.routed_expert_bytes = 0;
+            rm.kv_bytes_per_token        = (ibg && ibg->kv_cache_mb > 0 && sv->max_ctx > 0)
+                                               ? ((ibg->kv_cache_mb * 1048576LL) / (int64_t)sv->max_ctx)
+                                               : 8192LL;
+            rm.recurrent_gdn_state_bytes = 1048576LL;
+            rm.draft_layer_bytes         = 0;
+            rm.draft_vocab_head_bytes    = 0;
+            rm.active_linear_params      = 2400000000LL;
+            rm.n_qsa_layers              = (ihp_m && ihp_m->n_slot > 0) ? ihp_m->n_slot : 24;
+            rm.n_heads                   = (ihp_m && ihp_m->n_head > 0) ? ihp_m->n_head : 16;
+            rm.head_dim                  = (ihp_m && ihp_m->head_dim > 0) ? ihp_m->head_dim : 128;
+            rm.wy64_gdn_flops_per_token  = 0;
+            rm.static_gpu_weights_bytes  = (ibg && ibg->weights_mb > 0)
+                                               ? ((ibg->weights_mb + ibg->scratchpad_mb) * 1048576LL)
+                                               : 11200000000LL;
+            rm.full_ctx_tokens           = sv->max_ctx > 0 ? sv->max_ctx : 32768;
+
+            int64_t obs_milli = (int64_t)ink_atomic_load(&sv->last_c1_milli_tok_s);
+            PsionicRooflineComputed rcomp = psionic_roofline_compute(
+                &rm, &rhw, 0, 0, max_slots_now, 0, 1000, obs_milli);
+            char rf_json[1536] = "null";
+            (void)psionic_roofline_format_json_obj(rf_json, sizeof(rf_json), &rhw, &rcomp, obs_milli);
+
+            Buf si = {0};
+            buf_adds(&si, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"");
+            buf_add_json_escaped(&si, sv->engine ? sv->engine : "psionic-metal", strlen(sv->engine ? sv->engine : "psionic-metal"));
+            buf_adds(&si, "\",\"active_backend\":\"");
+            buf_add_json_escaped(&si, act_bn, strlen(act_bn));
+            buf_adds(&si, "\",\"model\":\"");
+            buf_add_json_escaped(&si, mid, strlen(mid));
+            char si_tail[2048];
+            snprintf(si_tail, sizeof(si_tail),
+                     "\",\"model_family\":\"inkling2_loop\",\"max_ctx\":%d,\"max_slots\":%d,\"zdr\":%s,\"roofline\":%s}",
+                     sv->max_ctx, max_slots_now, sv->zdr_mode ? "true" : "false", rf_json);
+            buf_adds(&si, si_tail);
+            if (!si.data || send_http_json_ex(cfd, 200, "OK", cors_origin, si.data, si.len, ka) != 0) keep = 0;
+            buf_free(&si);
         } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/models")) {
             const char *mid = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
             Buf ms = {0};
@@ -7189,6 +7284,138 @@ PSIONIC_SEC_UNUSED static int run_probe_hw(void) {
     return 0;
 }
 
+PSIONIC_SEC_UNUSED static int run_probe_roofline(const char *gguf_path, int max_ctx, int max_slots) {
+    InkRooflineProbe rp;
+    int prc = ink_probe_roofline(&rp);
+    Buf b = {0};
+    if (prc != 0 || !rp.ok) {
+        buf_adds(&b, "{\"ok\":false,\"backend\":\"");
+        const char *bn = rp.backend[0] ? rp.backend : "none";
+        buf_add_json_escaped(&b, bn, strlen(bn));
+        buf_adds(&b, "\",\"device_name\":\"");
+        buf_add_json_escaped(&b, rp.device_name, strlen(rp.device_name));
+        buf_adds(&b, "\",\"error\":\"");
+        const char *em = rp.error[0] ? rp.error : "roofline microprobe failed";
+        buf_add_json_escaped(&b, em, strlen(em));
+        buf_adds(&b, "\"}\n");
+        if (b.data && b.len > 0) { fwrite(b.data, 1, b.len, stdout); fflush(stdout); }
+        buf_free(&b);
+        return 1;
+    }
+    PsionicRooflineHwProfile hw_prof;
+    memset(&hw_prof, 0, sizeof(hw_prof));
+    hw_prof.valid               = 1;
+    snprintf(hw_prof.source, sizeof(hw_prof.source), "probed");
+    snprintf(hw_prof.backend, sizeof(hw_prof.backend), "%s", rp.backend);
+    snprintf(hw_prof.device_name, sizeof(hw_prof.device_name), "%s", rp.device_name);
+    snprintf(hw_prof.gemm_source, sizeof(hw_prof.gemm_source), "%s", rp.gemm_source);
+    hw_prof.copy_bytes          = rp.copy_bytes;
+    hw_prof.usable_gpu_bytes    = rp.usable_gpu_bytes;
+    hw_prof.bandwidth_gbs       = rp.bandwidth_gbs;
+    hw_prof.peak_tflops_4k      = rp.peak_tflops_4k;
+    hw_prof.sustained_tflops_8k = rp.sustained_tflops_8k;
+    hw_prof.probe_ms            = rp.probe_ms;
+    (void)psionic_roofline_cache_write(&hw_prof);
+
+    PsionicRooflineModelIn rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.dense_trunk_bytes         = 1200000000LL;
+    rm.target_lm_head_bytes      = 260000000LL;
+    rm.routed_expert_bytes       = 9800000000LL;
+    rm.n_experts                 = 128;
+    rm.top_k                     = 8;
+    rm.kv_bytes_per_token        = 8192LL;
+    rm.recurrent_gdn_state_bytes = 1048576LL;
+    rm.active_linear_params      = 2400000000LL;
+    rm.n_qsa_layers              = 24;
+    rm.n_heads                   = 16;
+    rm.head_dim                  = 128;
+    rm.static_gpu_weights_bytes  = 11200000000LL;
+    rm.full_ctx_tokens           = max_ctx > 0 ? max_ctx : 32768;
+
+    if (gguf_path && gguf_path[0]) {
+        InkGGUF g;
+        char gerr[256] = {0};
+        if (ink_gguf_open(gguf_path, &g, gerr, sizeof(gerr)) == 0) {
+            int64_t dense = (int64_t)g.tok_norm.nbytes + (int64_t)g.out_res_query.nbytes + (int64_t)g.out_norm.nbytes;
+            int64_t routed = 0;
+            int64_t phys_bytes = dense + (int64_t)g.tok_embd.nbytes + (g.output.present ? (int64_t)g.output.nbytes : 0);
+            int64_t n_phys = g.hp.n_phys > 32 ? 32 : g.hp.n_phys;
+            int64_t lc = g.hp.loop_count > 1 ? g.hp.loop_count : 1;
+            for (int64_t il = 0; il < n_phys; il++) {
+                const InkLayerTensors *lt = &g.layers[il];
+                int64_t mult = (il >= g.hp.loop_start && il < g.hp.loop_end) ? lc : 1;
+                int64_t lr = (int64_t)lt->ffn_gate_up_exps.nbytes + (int64_t)lt->ffn_down_exps.nbytes;
+                int64_t ld = (int64_t)lt->attn_norm.nbytes + (int64_t)lt->attn_q_inp_norm.nbytes +
+                             (int64_t)lt->attn_k_inp_norm.nbytes + (int64_t)lt->attn_v_inp_norm.nbytes +
+                             (int64_t)lt->attn_q.nbytes + (int64_t)lt->attn_k.nbytes + (int64_t)lt->attn_v.nbytes +
+                             (int64_t)lt->attn_output.nbytes + (int64_t)lt->attn_gate.nbytes +
+                             (int64_t)lt->attn_rel.nbytes + (int64_t)lt->attn_rel_bias.nbytes +
+                             (int64_t)lt->attn_k_conv.nbytes + (int64_t)lt->attn_k_conv_proj.nbytes +
+                             (int64_t)lt->attn_v_conv.nbytes + (int64_t)lt->attn_v_conv_proj.nbytes +
+                             (int64_t)lt->attn_post_conv.nbytes + (int64_t)lt->attn_res_query.nbytes +
+                             (int64_t)lt->ffn_res_query.nbytes + (int64_t)lt->ffn_norm.nbytes +
+                             (int64_t)lt->ffn_gate_inp.nbytes + (int64_t)lt->ffn_exp_probs_b.nbytes +
+                             (int64_t)lt->ffn_post_conv.nbytes + (int64_t)lt->loop_msg_query.nbytes;
+                for (int ci = 0; ci < 4; ci++) {
+                    ld += (int64_t)lt->loop_ctrl_down[ci].nbytes +
+                          (int64_t)lt->loop_ctrl_gain[ci].nbytes +
+                          (int64_t)lt->loop_ctrl_forget[ci].nbytes;
+                }
+                dense      += mult * ld;
+                routed     += mult * lr;
+                phys_bytes += ld + lr;
+            }
+            if (dense > 0) rm.dense_trunk_bytes = dense;
+            rm.target_lm_head_bytes = g.output.present ? (int64_t)g.output.nbytes : (int64_t)g.tok_embd.nbytes;
+            rm.routed_expert_bytes  = routed;
+            rm.n_experts            = g.hp.n_expert > 0 ? g.hp.n_expert : 0;
+            rm.top_k                = (rm.n_experts > 0 && g.hp.n_expert_used > 0) ? g.hp.n_expert_used : 0;
+            if (rm.n_experts == 0) rm.routed_expert_bytes = 0;
+            if (g.hp.n_slot > 0)   rm.n_qsa_layers = g.hp.n_slot;
+            if (g.hp.n_head > 0)   rm.n_heads      = g.hp.n_head;
+            if (g.hp.head_dim > 0) rm.head_dim     = g.hp.head_dim;
+            if (phys_bytes > 0)    rm.static_gpu_weights_bytes = phys_bytes;
+            ink_gguf_close(&g);
+        }
+    }
+
+    PsionicRooflineComputed rcomp = psionic_roofline_compute(
+        &rm, &hw_prof, 0, 0, max_slots > 0 ? max_slots : 1, 0, 1000, 0);
+    char rf_obj[1536] = "null";
+    (void)psionic_roofline_format_json_obj(rf_obj, sizeof(rf_obj), &hw_prof, &rcomp, 0);
+    char *cpath = ps_rc_resolve_cache_path(0);
+
+    buf_adds(&b, "{\"ok\":true,\"backend\":\"");
+    buf_add_json_escaped(&b, rp.backend, strlen(rp.backend));
+    buf_adds(&b, "\",\"device_name\":\"");
+    buf_add_json_escaped(&b, rp.device_name, strlen(rp.device_name));
+    buf_adds(&b, "\",\"gemm_source\":\"");
+    buf_add_json_escaped(&b, rp.gemm_source, strlen(rp.gemm_source));
+    char nums[512];
+    snprintf(nums, sizeof(nums),
+             "\",\"copy_bytes\":%" PRId64 ",\"usable_gpu_bytes\":%" PRId64
+             ",\"measured_bandwidth_gbs\":%.2f,\"measured_peak_tflops_4k\":%.2f"
+             ",\"measured_sustained_tflops_8k\":%.2f,\"probe_ms\":%.2f,\"cache_path\":",
+             rp.copy_bytes, rp.usable_gpu_bytes,
+             rp.bandwidth_gbs, rp.peak_tflops_4k, rp.sustained_tflops_8k, rp.probe_ms);
+    buf_adds(&b, nums);
+    if (cpath) {
+        buf_adds(&b, "\"");
+        buf_add_json_escaped(&b, cpath, strlen(cpath));
+        buf_adds(&b, "\"");
+        free(cpath);
+    } else {
+        buf_adds(&b, "null");
+    }
+    buf_adds(&b, ",\"roofline\":");
+    buf_adds(&b, rf_obj);
+    buf_adds(&b, "}\n");
+    if (b.data && b.len > 0) { fwrite(b.data, 1, b.len, stdout); fflush(stdout); }
+    buf_free(&b);
+    return 0;
+}
+
 PSIONIC_SEC_UNUSED static const char *path_basename(const char *p) {
     if (!p) return "";
     const char *s = strrchr(p, '/');
@@ -7239,6 +7466,7 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
+    int probe_roofline = 0;
     int64_t parent_pid = 0;
     int show_help = 0;
     const char *workspace_index_dir = NULL;
@@ -7332,6 +7560,8 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) show_help = 1;
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
+        else if (!strcmp(argv[i], "--probe-roofline")) probe_roofline = 1;
+        else if (!strcmp(argv[i], "--json")) { /* accepted alongside --probe-roofline */ }
     }
     if (show_help) {
         fprintf(stdout, "usage: %s --probe-hw\n"
@@ -7343,6 +7573,9 @@ int main(int argc, char **argv) {
     }
     if (probe_hw) {
         return run_probe_hw();
+    }
+    if (probe_roofline) {
+        return run_probe_roofline(gguf, max_ctx, max_slots);
     }
     if (zdr_mode && workspace_index_dir && workspace_index_dir[0]) {
         fprintf(stderr, "[psionic-inkling-serve] REFUSED: --workspace-index cannot be combined with --zdr\n");

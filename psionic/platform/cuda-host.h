@@ -197,6 +197,22 @@ PcStatus pc_verify_no_ptx_jit(void);
 int      pc_ptx_jit_fallback_count(void);
 int      pc_native_cubin_load_count(void);
 
+/* ---- SYB-01 (`psionic#1282`): Hardware Copy-Bandwidth & Sustained GEMM Roofline Microprobe ---- */
+typedef struct {
+    int     ok;
+    char    device_name[128];
+    char    gemm_source[32];    /* "cublas_f16" or "mma_ptx_f16" */
+    int64_t copy_bytes;         /* Per-buffer D2D copy bytes (1 GiB default; 2x traffic/iter) */
+    int64_t usable_gpu_bytes;   /* Usable CUDA VRAM budget in bytes */
+    double  bandwidth_gbs;      /* Median 5-iter D2D copy bandwidth in GB/s (10^9 B/s) */
+    double  peak_tflops_4k;     /* Median 5-iter 4096^3 FP16->FP32 GEMM in TFLOP/s (10^12 FLOP/s) */
+    double  sustained_tflops_8k;/* Median 5-iter 8192^3 FP16->FP32 GEMM in TFLOP/s (10^12 FLOP/s) */
+    double  probe_ms;           /* End-to-end probe wall time in milliseconds */
+    char    error[256];
+} PcRooflineProbe;
+
+PcStatus pc_probe_roofline(PcRooflineProbe *out);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in cuda-host.c: load_nvrtc (~16.6 KiB), pc_capture_abort

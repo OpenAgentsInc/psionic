@@ -12013,6 +12013,7 @@ else
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
+#load "$repo/psionic/lib/roofline-ceiling.coax";
 EOF
 
   psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
@@ -12029,6 +12030,7 @@ EOF
     "$repo/psionic/lib/cache-security.coax" \
     "$repo/psionic/lib/oaci.coax" \
     "$repo/psionic/lib/tensor-manifest-pq.coax" \
+    "$repo/psionic/lib/roofline-ceiling.coax" \
     "$repo/psionic/lib/batch-coax.coax"
   psionic_copy_trust_receipt "$out/psionic-qwen4-serve$q4_exe.trust.json" \
     "$out/psionic-qwen4-cli$q4_exe.trust.json" \

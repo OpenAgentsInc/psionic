@@ -1440,6 +1440,25 @@ static const char *q4_metal_diag_str(coax_t_Qwen4HwDiag d) {
     }
 }
 
+int qwen4_probe_roofline(Qwen4RooflineProbe *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->backend, sizeof(out->backend), "psionic-metal");
+    PmRooflineProbe mp;
+    PmStatus st = pm_probe_roofline(&mp);
+    out->ok                  = mp.ok;
+    out->copy_bytes          = mp.copy_bytes;
+    out->usable_gpu_bytes    = mp.usable_gpu_bytes;
+    out->bandwidth_gbs       = mp.bandwidth_gbs;
+    out->peak_tflops_4k      = mp.peak_tflops_4k;
+    out->sustained_tflops_8k = mp.sustained_tflops_8k;
+    out->probe_ms            = mp.probe_ms;
+    snprintf(out->device_name, sizeof(out->device_name), "%s", mp.device_name);
+    snprintf(out->gemm_source, sizeof(out->gemm_source), "%s", mp.gemm_source);
+    snprintf(out->error, sizeof(out->error), "%s", mp.error);
+    return (st == PM_OK && out->ok) ? 0 : -1;
+}
+
 int qwen4_probe_hw(Qwen4HwProbe *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));

@@ -2161,6 +2161,426 @@ int pc_native_cubin_load_count(void) {
     return g.native_cubin_loads;
 }
 
+/* Zero-NVRTC, zero-cuBLAS raw PTX Tensor Core (sm_80+ mma.sync.m16n8k16.f32.f16.f16.f32)
+   64x64x16 4-warp FP16->FP32 GEMM kernel loaded directly by libcuda cuModuleLoadDataEx. */
+static const char PC_ROOFLINE_PTX_SM80[] =
+".version 7.0\n"
+".target sm_80\n"
+".address_size 64\n"
+"\n"
+".visible .entry pc_roofline_gemm_f16(\n"
+"    .param .u64 p_items,\n"
+"    .param .u64 p_n,\n"
+"    .param .u64 p_a,\n"
+"    .param .u64 p_b,\n"
+"    .param .u64 p_c\n"
+")\n"
+"{\n"
+"    .shared .align 16 .b8 smem[4096];\n"
+"    .reg .pred %p<3>;\n"
+"    .reg .b32 %r<48>;\n"
+"    .reg .b64 %rd<24>;\n"
+"    .reg .f32 %f<33>;\n"
+"\n"
+"    ld.param.u64 %rd1, [p_items];\n"
+"    mov.u32 %r1, %ctaid.x;\n"
+"    cvt.u64.u32 %rd2, %r1;\n"
+"    setp.ge.u64 %p1, %rd2, %rd1;\n"
+"    @%p1 bra DONE;\n"
+"\n"
+"    ld.param.u64 %rd3, [p_n];\n"
+"    ld.param.u64 %rd4, [p_a];\n"
+"    ld.param.u64 %rd5, [p_b];\n"
+"    ld.param.u64 %rd6, [p_c];\n"
+"\n"
+"    cvt.u32.u64 %r2, %rd3;\n"
+"    shr.u32 %r3, %r2, 6;\n"
+"    div.u32 %r4, %r1, %r3;\n"
+"    rem.u32 %r5, %r1, %r3;\n"
+"    shl.b32 %r4, %r4, 6;\n"
+"    shl.b32 %r5, %r5, 6;\n"
+"\n"
+"    mov.u32 %r6, %tid.x;\n"
+"    shr.u32 %r7, %r6, 5;\n"
+"    and.b32 %r8, %r6, 31;\n"
+"    shr.u32 %r9, %r7, 1;\n"
+"    shl.b32 %r9, %r9, 5;\n"
+"    and.b32 %r10, %r7, 1;\n"
+"    shl.b32 %r10, %r10, 5;\n"
+"    shr.u32 %r11, %r8, 2;\n"
+"    and.b32 %r12, %r8, 3;\n"
+"\n"
+"    shr.u32 %r13, %r6, 1;\n"
+"    and.b32 %r14, %r6, 1;\n"
+"    shl.b32 %r14, %r14, 4;\n"
+"    add.u32 %r15, %r4, %r13;\n"
+"    add.u32 %r16, %r5, %r13;\n"
+"    shl.b64 %rd7, %rd3, 1;\n"
+"    cvt.u64.u32 %rd8, %r15;\n"
+"    cvt.u64.u32 %rd9, %r16;\n"
+"    cvt.u64.u32 %rd10, %r14;\n"
+"    mad.lo.u64 %rd11, %rd8, %rd7, %rd4;\n"
+"    add.u64 %rd11, %rd11, %rd10;\n"
+"    mad.lo.u64 %rd12, %rd9, %rd7, %rd5;\n"
+"    add.u64 %rd12, %rd12, %rd10;\n"
+"\n"
+"    mov.u32 %r17, smem;\n"
+"    shl.b32 %r18, %r6, 4;\n"
+"    add.u32 %r19, %r17, %r18;\n"
+"\n"
+"    add.u32 %r20, %r9, %r11;\n"
+"    shl.b32 %r20, %r20, 5;\n"
+"    shl.b32 %r21, %r12, 2;\n"
+"    add.u32 %r20, %r20, %r21;\n"
+"    add.u32 %r20, %r17, %r20;\n"
+"\n"
+"    add.u32 %r22, %r10, %r11;\n"
+"    shl.b32 %r22, %r22, 5;\n"
+"    add.u32 %r22, %r22, %r21;\n"
+"    add.u32 %r22, %r17, %r22;\n"
+"    add.u32 %r22, %r22, 2048;\n"
+"\n"
+"    mov.f32 %f1,  0f00000000; mov.f32 %f2,  0f00000000; mov.f32 %f3,  0f00000000; mov.f32 %f4,  0f00000000;\n"
+"    mov.f32 %f5,  0f00000000; mov.f32 %f6,  0f00000000; mov.f32 %f7,  0f00000000; mov.f32 %f8,  0f00000000;\n"
+"    mov.f32 %f9,  0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000; mov.f32 %f12, 0f00000000;\n"
+"    mov.f32 %f13, 0f00000000; mov.f32 %f14, 0f00000000; mov.f32 %f15, 0f00000000; mov.f32 %f16, 0f00000000;\n"
+"    mov.f32 %f17, 0f00000000; mov.f32 %f18, 0f00000000; mov.f32 %f19, 0f00000000; mov.f32 %f20, 0f00000000;\n"
+"    mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000; mov.f32 %f24, 0f00000000;\n"
+"    mov.f32 %f25, 0f00000000; mov.f32 %f26, 0f00000000; mov.f32 %f27, 0f00000000; mov.f32 %f28, 0f00000000;\n"
+"    mov.f32 %f29, 0f00000000; mov.f32 %f30, 0f00000000; mov.f32 %f31, 0f00000000; mov.f32 %f32, 0f00000000;\n"
+"\n"
+"    mov.u32 %r23, 0;\n"
+"K_LOOP:\n"
+"    ld.global.cs.v4.u32 {%r24, %r25, %r26, %r27}, [%rd11];\n"
+"    ld.global.cs.v4.u32 {%r28, %r29, %r30, %r31}, [%rd12];\n"
+"    st.shared.v4.u32 [%r19], {%r24, %r25, %r26, %r27};\n"
+"    st.shared.v4.u32 [%r19 + 2048], {%r28, %r29, %r30, %r31};\n"
+"    bar.sync 0;\n"
+"\n"
+"    ld.shared.u32 %r32, [%r20 + 0];\n"
+"    ld.shared.u32 %r33, [%r20 + 256];\n"
+"    ld.shared.u32 %r34, [%r20 + 16];\n"
+"    ld.shared.u32 %r35, [%r20 + 272];\n"
+"    ld.shared.u32 %r36, [%r20 + 512];\n"
+"    ld.shared.u32 %r37, [%r20 + 768];\n"
+"    ld.shared.u32 %r38, [%r20 + 528];\n"
+"    ld.shared.u32 %r39, [%r20 + 784];\n"
+"\n"
+"    ld.shared.u32 %r40, [%r22 + 0];\n"
+"    ld.shared.u32 %r41, [%r22 + 16];\n"
+"    ld.shared.u32 %r42, [%r22 + 256];\n"
+"    ld.shared.u32 %r43, [%r22 + 272];\n"
+"    ld.shared.u32 %r44, [%r22 + 512];\n"
+"    ld.shared.u32 %r45, [%r22 + 528];\n"
+"    ld.shared.u32 %r46, [%r22 + 768];\n"
+"    ld.shared.u32 %r47, [%r22 + 784];\n"
+"\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f1, %f2, %f3, %f4},     {%r32, %r33, %r34, %r35}, {%r40, %r41}, {%f1, %f2, %f3, %f4};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f5, %f6, %f7, %f8},     {%r32, %r33, %r34, %r35}, {%r42, %r43}, {%f5, %f6, %f7, %f8};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f9, %f10, %f11, %f12},  {%r32, %r33, %r34, %r35}, {%r44, %r45}, {%f9, %f10, %f11, %f12};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f13, %f14, %f15, %f16}, {%r32, %r33, %r34, %r35}, {%r46, %r47}, {%f13, %f14, %f15, %f16};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f17, %f18, %f19, %f20}, {%r36, %r37, %r38, %r39}, {%r40, %r41}, {%f17, %f18, %f19, %f20};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f21, %f22, %f23, %f24}, {%r36, %r37, %r38, %r39}, {%r42, %r43}, {%f21, %f22, %f23, %f24};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f25, %f26, %f27, %f28}, {%r36, %r37, %r38, %r39}, {%r44, %r45}, {%f25, %f26, %f27, %f28};\n"
+"    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f29, %f30, %f31, %f32}, {%r36, %r37, %r38, %r39}, {%r46, %r47}, {%f29, %f30, %f31, %f32};\n"
+"\n"
+"    bar.sync 0;\n"
+"    add.u64 %rd11, %rd11, 32;\n"
+"    add.u64 %rd12, %rd12, 32;\n"
+"    add.u32 %r23, %r23, 16;\n"
+"    setp.lt.u32 %p2, %r23, %r2;\n"
+"    @%p2 bra K_LOOP;\n"
+"\n"
+"    add.u32 %r24, %r4, %r9;\n"
+"    add.u32 %r24, %r24, %r11;\n"
+"    add.u32 %r25, %r5, %r10;\n"
+"    shl.b32 %r26, %r12, 1;\n"
+"    add.u32 %r25, %r25, %r26;\n"
+"    shl.b64 %rd13, %rd3, 2;\n"
+"    shl.b64 %rd14, %rd13, 3;\n"
+"    shl.b64 %rd15, %rd13, 4;\n"
+"    cvt.u64.u32 %rd16, %r24;\n"
+"    cvt.u64.u32 %rd17, %r25;\n"
+"    shl.b64 %rd17, %rd17, 2;\n"
+"    mad.lo.u64 %rd18, %rd16, %rd13, %rd6;\n"
+"    add.u64 %rd18, %rd18, %rd17;\n"
+"    add.u64 %rd19, %rd18, %rd14;\n"
+"    add.u64 %rd20, %rd18, %rd15;\n"
+"    add.u64 %rd21, %rd20, %rd14;\n"
+"\n"
+"    st.global.v2.f32 [%rd18 + 0],  {%f1, %f2};   st.global.v2.f32 [%rd19 + 0],  {%f3, %f4};\n"
+"    st.global.v2.f32 [%rd18 + 32], {%f5, %f6};   st.global.v2.f32 [%rd19 + 32], {%f7, %f8};\n"
+"    st.global.v2.f32 [%rd18 + 64], {%f9, %f10};  st.global.v2.f32 [%rd19 + 64], {%f11, %f12};\n"
+"    st.global.v2.f32 [%rd18 + 96], {%f13, %f14}; st.global.v2.f32 [%rd19 + 96], {%f15, %f16};\n"
+"    st.global.v2.f32 [%rd20 + 0],  {%f17, %f18}; st.global.v2.f32 [%rd21 + 0],  {%f19, %f20};\n"
+"    st.global.v2.f32 [%rd20 + 32], {%f21, %f22}; st.global.v2.f32 [%rd21 + 32], {%f23, %f24};\n"
+"    st.global.v2.f32 [%rd20 + 64], {%f25, %f26}; st.global.v2.f32 [%rd21 + 64], {%f27, %f28};\n"
+"    st.global.v2.f32 [%rd20 + 96], {%f29, %f30}; st.global.v2.f32 [%rd21 + 96], {%f31, %f32};\n"
+"DONE:\n"
+"    ret;\n"
+"}\n";
+
+static double pc_median5(const double v[5]) {
+    double a[5] = { v[0], v[1], v[2], v[3], v[4] };
+    for (int i = 0; i < 5; i++) {
+        for (int j = i + 1; j < 5; j++) {
+            if (a[j] < a[i]) { double t = a[i]; a[i] = a[j]; a[j] = t; }
+        }
+    }
+    return a[2];
+}
+
+static void *pc_open_cublas_lib(void) {
+    const char *ov = getenv("PSIONIC_LIBCUBLAS");
+    if (ov && *ov) return pc_lib_open(ov);
+#ifdef _WIN32
+    static const char *const paths[] = { "cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll" };
+#else
+    static const char *const paths[] = {
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so",
+        "/run/opengl-driver/lib/libcublas.so",
+        "/usr/lib/x86_64-linux-gnu/libcublas.so.12"
+    };
+#endif
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        void *h = pc_lib_open(paths[i]);
+        if (h) return h;
+    }
+    return NULL;
+}
+
+PcStatus pc_probe_roofline(PcRooflineProbe *out) {
+    if (!out) return PC_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    const double t0 = pc_now();
+
+    PcDeviceInfo dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+    PcStatus ost = pc_open(&dinfo);
+    if (ost != PC_OK) {
+        snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+        return ost;
+    }
+    snprintf(out->device_name, sizeof(out->device_name), "%s", dinfo.name);
+    size_t free_b = dinfo.free_bytes, total_b = dinfo.total_bytes;
+    (void)pc_memory(&free_b, &total_b);
+    out->usable_gpu_bytes = (int64_t)(free_b > 0 ? free_b : total_b);
+
+    PcStream stream = NULL;
+    PcEvent ev0 = NULL, ev1 = NULL;
+    if (pc_stream(&stream) != PC_OK) {
+        snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+        return PC_DRIVER;
+    }
+    const int is_cc = pc_is_confidential_compute();
+    if (!is_cc) {
+        (void)pc_event(&ev0);
+        (void)pc_event(&ev1);
+    }
+
+    PcStatus ret_st = PC_OK;
+    size_t copy_bytes = (free_b >= 3221225472ULL) ? (size_t)1073741824ULL : (size_t)268435456ULL;
+    out->copy_bytes = (int64_t)copy_bytes;
+    PcBuffer d_src = 0, d_dst = 0;
+    if (pc_alloc(copy_bytes, &d_src) != PC_OK || pc_alloc(copy_bytes, &d_dst) != PC_OK) {
+        if (d_src) pc_free(d_src);
+        if (d_dst) pc_free(d_dst);
+        snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+        ret_st = PC_MEMORY;
+    } else {
+        (void)pc_fill(d_src, 0x38383838u, copy_bytes / 4u, stream);
+        (void)pc_fill(d_dst, 0u, copy_bytes / 4u, stream);
+        (void)pc_sync_stream(stream);
+        double copy_dt[5] = {0, 0, 0, 0, 0};
+        for (int it = -1; it < 5 && ret_st == PC_OK; it++) {
+            const double w0 = pc_now();
+            if (ev0 && ev1) (void)pc_record(ev0, stream);
+            if (pc_copy_d2d(d_dst, d_src, copy_bytes, stream) != PC_OK) {
+                snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                ret_st = PC_DRIVER;
+                break;
+            }
+            if (ev0 && ev1) (void)pc_record(ev1, stream);
+            if (pc_sync_stream(stream) != PC_OK) {
+                snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                ret_st = PC_DRIVER;
+                break;
+            }
+            if (it >= 0) {
+                double dt = 0.0;
+                if (!ev0 || !ev1 || pc_event_seconds(ev0, ev1, &dt) != PC_OK || !(dt > 1e-6)) {
+                    dt = pc_now() - w0;
+                }
+                copy_dt[it] = dt;
+            }
+        }
+        pc_free(d_src);
+        pc_free(d_dst);
+        if (ret_st == PC_OK) {
+            double med = pc_median5(copy_dt);
+            out->bandwidth_gbs = (med > 1e-9) ? ((2.0 * (double)copy_bytes) / (med * 1e9)) : 0.0;
+        }
+    }
+
+    if (ret_st == PC_OK) {
+        const size_t ab_bytes = 8192ULL * 8192ULL * sizeof(uint16_t);
+        const size_t c_bytes  = 8192ULL * 8192ULL * sizeof(float);
+        PcBuffer dA = 0, dB = 0, dC = 0;
+        if (pc_alloc(ab_bytes, &dA) != PC_OK || pc_alloc(ab_bytes, &dB) != PC_OK || pc_alloc(c_bytes, &dC) != PC_OK) {
+            if (dA) pc_free(dA);
+            if (dB) pc_free(dB);
+            if (dC) pc_free(dC);
+            snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+            ret_st = PC_MEMORY;
+        } else {
+            (void)pc_fill(dA, 0x38383838u, ab_bytes / 4u, stream);
+            (void)pc_fill(dB, 0x38383838u, ab_bytes / 4u, stream);
+            (void)pc_fill(dC, 0u, c_bytes / 4u, stream);
+            (void)pc_sync_stream(stream);
+
+            typedef int (*CublasCreateFn)(void **);
+            typedef int (*CublasDestroyFn)(void *);
+            typedef int (*CublasSetStreamFn)(void *, void *);
+            typedef int (*CublasGemmExFn)(void *, int, int, int, int, int,
+                                          const void *, const void *, int, int,
+                                          const void *, int, int,
+                                          const void *, void *, int, int,
+                                          int, int);
+            void *cb_lib = pc_open_cublas_lib();
+            void *cb_handle = NULL;
+            CublasDestroyFn fn_destroy = NULL;
+            CublasGemmExFn fn_gemm = NULL;
+            int cb_compute_type = 68; /* CUBLAS_COMPUTE_32F */
+            if (cb_lib) {
+                CublasCreateFn fn_create = NULL;
+                CublasSetStreamFn fn_stream = NULL;
+                void *sc = pc_lib_symbol(cb_lib, "cublasCreate_v2");
+                void *sd = pc_lib_symbol(cb_lib, "cublasDestroy_v2");
+                void *ss = pc_lib_symbol(cb_lib, "cublasSetStream_v2");
+                void *sg = pc_lib_symbol(cb_lib, "cublasGemmEx");
+                memcpy(&fn_create, &sc, sizeof(fn_create));
+                memcpy(&fn_destroy, &sd, sizeof(fn_destroy));
+                memcpy(&fn_stream, &ss, sizeof(fn_stream));
+                memcpy(&fn_gemm, &sg, sizeof(fn_gemm));
+                if (fn_create && fn_destroy && fn_stream && fn_gemm && fn_create(&cb_handle) == 0 && cb_handle) {
+                    (void)fn_stream(cb_handle, stream);
+                    float alpha = 1.0f, beta = 0.0f;
+                    int probe_rc = fn_gemm(cb_handle, 1 /* OP_T */, 0 /* OP_N */, 64, 64, 64,
+                                           &alpha, (const void *)(uintptr_t)dB, 2 /* CUDA_R_16F */, 64,
+                                           (const void *)(uintptr_t)dA, 2 /* CUDA_R_16F */, 64,
+                                           &beta, (void *)(uintptr_t)dC, 0 /* CUDA_R_32F */, 64,
+                                           cb_compute_type, 99 /* DEFAULT_TENSOR_OP */);
+                    if (probe_rc != 0) {
+                        cb_compute_type = 0; /* legacy CUDA_R_32F */
+                        probe_rc = fn_gemm(cb_handle, 1, 0, 64, 64, 64,
+                                           &alpha, (const void *)(uintptr_t)dB, 2, 64,
+                                           (const void *)(uintptr_t)dA, 2, 64,
+                                           &beta, (void *)(uintptr_t)dC, 0, 64,
+                                           cb_compute_type, 99);
+                    }
+                    if (probe_rc != 0) {
+                        fn_destroy(cb_handle);
+                        cb_handle = NULL;
+                    }
+                    (void)pc_sync_stream(stream);
+                }
+            }
+
+            PcModule fb_mod = NULL;
+            PcKernel fb_kern = NULL;
+            if (cb_handle) {
+                snprintf(out->gemm_source, sizeof(out->gemm_source), "cublas_f16");
+            } else {
+                double csec = 0.0;
+                PcStatus cst = pc_compile_bytes(PC_ROOFLINE_PTX_SM80, sizeof(PC_ROOFLINE_PTX_SM80),
+                                                "pc_roofline_gemm.ptx", &fb_mod, &csec);
+                if (cst != PC_OK || pc_kernel(fb_mod, "pc_roofline_gemm_f16", &fb_kern) != PC_OK) {
+                    if (fb_mod) pc_unload(fb_mod);
+                    snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                    ret_st = (cst != PC_OK) ? cst : PC_DRIVER;
+                } else {
+                    snprintf(out->gemm_source, sizeof(out->gemm_source), "mma_ptx_f16");
+                }
+            }
+
+            const int dims[2] = { 4096, 8192 };
+            double tflops_out[2] = { 0.0, 0.0 };
+            for (int di = 0; di < 2 && ret_st == PC_OK; di++) {
+                const int N = dims[di];
+                double g_dt[5] = {0, 0, 0, 0, 0};
+                for (int it = -1; it < 5; it++) {
+                    const double w0 = pc_now();
+                    if (ev0 && ev1) (void)pc_record(ev0, stream);
+                    if (cb_handle) {
+                        float alpha = 1.0f, beta = 0.0f;
+                        int grc = fn_gemm(cb_handle, 1, 0, N, N, N,
+                                          &alpha, (const void *)(uintptr_t)dB, 2, N,
+                                          (const void *)(uintptr_t)dA, 2, N,
+                                          &beta, (void *)(uintptr_t)dC, 0, N,
+                                          cb_compute_type, 99);
+                        if (grc != 0) {
+                            note("pc_probe_roofline: cublasGemmEx(%d) failed (%d)", N, grc);
+                            snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                            ret_st = PC_DRIVER;
+                            break;
+                        }
+                    } else {
+                        int64_t groups = (int64_t)(N / 64) * (int64_t)(N / 64);
+                        PcArg args[4];
+                        memset(args, 0, sizeof(args));
+                        args[0].kind = PC_ARG_INT; args[0].i = (int64_t)N;
+                        args[1].kind = PC_ARG_INT; args[1].i = (int64_t)dA;
+                        args[2].kind = PC_ARG_INT; args[2].i = (int64_t)dB;
+                        args[3].kind = PC_ARG_INT; args[3].i = (int64_t)dC;
+                        if (pc_launch_groups(fb_kern, groups, 128, args, 4, stream) != PC_OK) {
+                            snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                            ret_st = PC_DRIVER;
+                            break;
+                        }
+                    }
+                    if (ev0 && ev1) (void)pc_record(ev1, stream);
+                    if (pc_sync_stream(stream) != PC_OK) {
+                        snprintf(out->error, sizeof(out->error), "%.255s", pc_log());
+                        ret_st = PC_DRIVER;
+                        break;
+                    }
+                    if (it >= 0) {
+                        double dt = 0.0;
+                        if (!ev0 || !ev1 || pc_event_seconds(ev0, ev1, &dt) != PC_OK || !(dt > 1e-6)) {
+                            dt = pc_now() - w0;
+                        }
+                        g_dt[it] = dt;
+                    }
+                }
+                if (ret_st == PC_OK) {
+                    double med = pc_median5(g_dt);
+                    double flops = 2.0 * (double)N * (double)N * (double)N;
+                    tflops_out[di] = (med > 1e-9) ? (flops / (med * 1e12)) : 0.0;
+                }
+            }
+
+            if (cb_handle && fn_destroy) fn_destroy(cb_handle);
+            if (cb_lib) pc_lib_close(cb_lib);
+            if (fb_mod) pc_unload(fb_mod);
+            pc_free(dA);
+            pc_free(dB);
+            pc_free(dC);
+            out->peak_tflops_4k      = tflops_out[0];
+            out->sustained_tflops_8k = tflops_out[1];
+        }
+    }
+
+    if (ev0) pc_destroy_event(ev0);
+    if (ev1) pc_destroy_event(ev1);
+    pc_destroy_stream(stream);
+    out->probe_ms = (pc_now() - t0) * 1e3;
+    out->ok = (ret_st == PC_OK && out->bandwidth_gbs > 0.0 && out->sustained_tflops_8k > 0.0) ? 1 : 0;
+    return ret_st;
+}
+
 _Static_assert(PC_GETTER_STACK_BOUND_BYTES <= PC_QUERY_STACK_BOUND_BYTES &&
                PC_QUERY_STACK_BOUND_BYTES <= PC_DRIVER_STACK_BOUND_BYTES &&
                PC_DRIVER_STACK_BOUND_BYTES <= PC_LAUNCH_STACK_BOUND_BYTES &&

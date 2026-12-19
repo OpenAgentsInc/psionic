@@ -15,6 +15,7 @@
 
 #include "qwen4-engine.h"
 #include "qwen4-coax-bundle.h"
+#include "psionic-roofline-cache.h"
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
 #include "psionic-prefix-pool.h"
@@ -1321,6 +1322,10 @@ struct ServerState {
     Q4AtomicI64           cache_l3_tokens;
     Q4AtomicI64           cache_evictions_total;
     Q4AtomicI64           num_retractions_total;
+    /* SYB-01 (psionic#1282): Roofline profile & live single-slot c1 decode tok/s */
+    Q4AtomicI64           last_c1_milli_tok_s;
+    Q4AtomicI64           last_spec_accept_milli;
+    PsionicRooflineHwProfile roofline_hw;
     struct {
         int      valid;
         int      pos;
@@ -1461,6 +1466,14 @@ static void ensure_dir_recursive(const char *dir_path) {
 #endif
 
 #ifdef QWEN4_SERVE_NO_MAIN
+Q4_WEAK_HOOK int qwen4_probe_hw(Qwen4HwProbe *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return -1;
+}
+Q4_WEAK_HOOK int qwen4_probe_roofline(Qwen4RooflineProbe *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return -1;
+}
 Q4_WEAK_HOOK uint64_t qwen4_vision_encode_count(void) { return 0; }
 Q4_WEAK_HOOK Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) { (void)enc; return NULL; }
 Q4_WEAK_HOOK void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) { (void)wk; }
@@ -6093,6 +6106,105 @@ static int q4_emit_responses_lifecycle_sse(int fd, const char *req_id, const cha
     return 0;
 }
 
+static void q4_extract_roofline_model_spec(const Qwen4GGUF *g, const Qwen4Session *s,
+                                           int max_ctx_hint, int is_cuda,
+                                           PsionicRooflineModelIn *out) {
+    memset(out, 0, sizeof(*out));
+    int full_ctx = max_ctx_hint > 0 ? max_ctx_hint : 32768;
+    if (s) {
+        int sc = qwen4_session_max_ctx(s);
+        if (sc > 0) full_ctx = sc;
+    }
+    /* Default canonical Qwen4-35B-A3B byte-exact spec (overridden below from live GGUF tensor headers). */
+    out->dense_trunk_bytes         = is_cuda ? 1940000000LL  : 1903000000LL;
+    out->target_lm_head_bytes      = is_cuda ? 84000000LL    : 292000000LL;
+    out->routed_expert_bytes       = is_cuda ? 32640000000LL : 17216000000LL;
+    out->n_experts                 = 256;
+    out->top_k                     = 8;
+    out->kv_bytes_per_token        = is_cuda ? 10880LL       : 7568LL;
+    out->recurrent_gdn_state_bytes = is_cuda ? 30000000LL    : 31500000LL;
+    out->draft_layer_bytes         = is_cuda ? 92000000LL    : 68000000LL;
+    out->draft_vocab_head_bytes    = is_cuda ? 42000000LL    : 80000000LL;
+    out->active_linear_params      = 3030000000LL;
+    out->n_qsa_layers              = 10;
+    out->n_heads                   = 16;
+    out->head_dim                  = 256;
+    out->wy64_gdn_flops_per_token  = 96000000LL;
+    out->static_gpu_weights_bytes  = is_cuda ? 35600000000LL : 24620000000LL;
+    out->full_ctx_tokens           = full_ctx;
+
+    if (g && g->hp.n_layer > 0) {
+        int64_t routed = 0;
+        int64_t n_qsa = 0;
+        for (int64_t il = 0; il < g->hp.n_layer && il < QWEN4_MAX_LAYERS; il++) {
+            const Qwen4LayerTensors *lt = &g->layers[il];
+            routed += (int64_t)lt->ffn_gate_exps.nbytes + (int64_t)lt->ffn_up_exps.nbytes +
+                      (int64_t)lt->ffn_gate_up_exps.nbytes + (int64_t)lt->ffn_down_exps.nbytes;
+            if (!g->hp.is_recurrent[il]) n_qsa++;
+        }
+        int64_t lm_bytes = g->output_tied ? (int64_t)g->tok_embd.nbytes : (int64_t)g->output.nbytes;
+        int64_t tok_excl = (int64_t)g->tok_embd.nbytes + (g->output_tied ? 0LL : (int64_t)g->output.nbytes);
+        int64_t dense = (int64_t)g->trunk_gpu_bytes - routed - tok_excl;
+        if (dense > 0 && lm_bytes >= 0 && routed >= 0) {
+            out->dense_trunk_bytes    = dense;
+            out->target_lm_head_bytes = lm_bytes;
+            out->routed_expert_bytes  = routed;
+        }
+        out->n_experts = g->hp.n_expert > 0 ? g->hp.n_expert : 0;
+        out->top_k     = (out->n_experts > 0 && g->hp.n_expert_used > 0) ? g->hp.n_expert_used : 0;
+        if (out->n_experts == 0) out->routed_expert_bytes = 0;
+        out->n_qsa_layers = n_qsa;
+        if (g->hp.n_head > 0)     out->n_heads  = g->hp.n_head;
+        if (g->hp.key_length > 0) out->head_dim = g->hp.key_length;
+        if (g->mtp_gpu_bytes > 0) {
+            out->draft_layer_bytes      = (int64_t)g->mtp_gpu_bytes;
+            out->draft_vocab_head_bytes = (lm_bytes > 0 && lm_bytes < 96000000LL) ? lm_bytes : 80000000LL;
+        }
+        if (g->gpu_resident_weights_bytes > 0) {
+            out->static_gpu_weights_bytes = (int64_t)g->gpu_resident_weights_bytes;
+        } else if (g->trunk_gpu_bytes > 0) {
+            out->static_gpu_weights_bytes = (int64_t)g->trunk_gpu_bytes;
+        }
+    }
+    if (s) {
+        coax_t_Qwen4MemEstimate est = compute_session_mem_estimate(s);
+        if (est.status == 0) {
+            int sc = qwen4_session_max_ctx(s);
+            if (sc > 0 && est.kv_cache_gpu_bytes > 0) {
+                out->kv_bytes_per_token = est.kv_cache_gpu_bytes / (int64_t)sc;
+            }
+            if (est.recurrent_gpu_bytes > 0) {
+                out->recurrent_gdn_state_bytes = est.recurrent_gpu_bytes;
+            }
+            int64_t st_gpu = est.weights_gpu_bytes + est.turbo_gpu_bytes + est.scratchpad_gpu_bytes;
+            if (st_gpu > 0) out->static_gpu_weights_bytes = st_gpu;
+        }
+    }
+}
+
+static void q4_ensure_server_roofline_hw(ServerState *sv) {
+    if (!sv || sv->roofline_hw.valid) return;
+    const char *bn = sv->sess ? qwen4_backend_name(sv->sess) : sv->backend_name;
+    if (!bn || !bn[0]) bn = "psionic-metal";
+    Qwen4HwProbe hp;
+    memset(&hp, 0, sizeof(hp));
+    (void)qwen4_probe_hw(&hp);
+    int64_t ug = 0;
+    if (hp.unified_memory && hp.working_set_mb > 0) {
+        int64_t ram_cap_mb = (hp.system_ram_mb * 85LL) / 100LL;
+        int64_t eff_mb = (ram_cap_mb > 0 && ram_cap_mb < hp.working_set_mb) ? ram_cap_mb : hp.working_set_mb;
+        ug = eff_mb * 1048576LL;
+    } else if (hp.gpu_vram_total_mb > 0) {
+        ug = hp.gpu_vram_total_mb * 1048576LL;
+    }
+    if (!psionic_roofline_cache_read(bn, hp.device_name, &sv->roofline_hw)) {
+        psionic_roofline_fill_fallback_hw(bn, hp.device_name, hp.apple_family,
+                                          hp.sm_major, hp.sm_minor, ug, &sv->roofline_hw);
+    } else if (sv->roofline_hw.usable_gpu_bytes <= 0 && ug > 0) {
+        sv->roofline_hw.usable_gpu_bytes = ug;
+    }
+}
+
 static void handle_props(ServerState *sv, int fd) {
     q4_mutex_lock(&sv->mu);
     Buf b = {0};
@@ -6180,6 +6292,21 @@ static void handle_props(ServerState *sv, int fd) {
     int cap_resp_store = q4_resp_store_advertised(&sv->resp_store);
     int cap_resp_compact = q4_resp_compact_advertised(&sv->resp_store);
     int resp_store_mib_eff = sv->zdr_mode ? 0 : sv->resp_store.store_mib;
+    char roofline_json[1536] = "null";
+    {
+        q4_ensure_server_roofline_hw(sv);
+        PsionicRooflineModelIn rm;
+        q4_extract_roofline_model_spec(sv->sess ? qwen4_session_gguf(sv->sess) : NULL,
+                                       sv->sess, max_ctx_now, is_cuda, &rm);
+        int eff_k = (mtp_on || df_on) ? (sv->default_draft_k > 0 ? sv->default_draft_k : (df_on ? 7 : 3)) : 0;
+        int64_t obs_milli = q4_atomic_load_i64(&sv->last_c1_milli_tok_s);
+        int64_t acc_milli = q4_atomic_load_i64(&sv->last_spec_accept_milli);
+        int exp_acc = (eff_k > 0) ? ((acc_milli >= 1000) ? (int)acc_milli : (1000 + eff_k * 550)) : 1000;
+        PsionicRooflineComputed rcomp = psionic_roofline_compute(
+            &rm, &sv->roofline_hw, 0, eff_k, slots_now, 0, exp_acc, obs_milli);
+        (void)psionic_roofline_format_json_obj(roofline_json, sizeof(roofline_json),
+                                               &sv->roofline_hw, &rcomp, obs_milli);
+    }
     buf_addf(&b, ",\"max_slots\":%d,\"supports_tools\":%s,\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
                  "\"responses_store\":%s,\"responses_compact\":%s,\"responses_store_mib\":%d,"
                  "\"gpu_allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
@@ -6190,6 +6317,7 @@ static void handle_props(ServerState *sv, int fd) {
                  "\"max_new_tokens_zero\":true,\"responses_api\":true,\"responses_store\":%s,\"responses_compact\":%s,\"health_generate\":true,"
                  "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s}"
                  ",\"model_defaults\":%s"
+                 ",\"roofline\":%s"
                  ",\"cache_stats\":{\"device_hits\":%" PRId64 ",\"host_hits\":%" PRId64 ",\"l3_hits\":%" PRId64
                  ",\"device_tokens\":%" PRId64 ",\"host_tokens\":%" PRId64 ",\"l3_tokens\":%" PRId64
                  ",\"evictions\":%" PRId64 ",\"num_retractions_total\":%" PRId64 "}}",
@@ -6212,6 +6340,7 @@ static void handle_props(ServerState *sv, int fd) {
              vis_on ? "true" : "false",
              (mtp_on || df_on) ? "true" : "false",
              sv->model_defaults_json[0] ? sv->model_defaults_json : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}",
+             roofline_json,
              dev_hits, host_hits, l3_hits, dev_toks, host_toks, l3_toks, evicts, retr_tot);
     q4_mutex_unlock(&sv->mu);
     send_json_resp(fd, 200, "OK", b.data, b.len);
@@ -8594,6 +8723,9 @@ static void handle_inference_batched(ServerState *sv, int fd,
 
     double decode_ms = (t_dec0 > 0.0) ? (now_ms() - t_dec0) : 0.0;
     double tok_per_s = (decode_ms > 0.0 && n_gen > 1) ? ((double)(n_gen - 1) * 1000.0 / decode_ms) : 0.0;
+    if (!client_aborted && tok_per_s > 0.0 && sv->max_slots <= 1) {
+        q4_atomic_store_i64(&sv->last_c1_milli_tok_s, (int64_t)llround(tok_per_s * 1000.0));
+    }
     const char *finish_reason = client_aborted ? "aborted" : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"));
     int has_nonws_content = (full_content.len > 0 && !is_ascii_ws_only(full_content.data, full_content.len));
 
@@ -10615,6 +10747,12 @@ static void handle_inference(ServerState *sv, int fd,
     double decode_ms = now_ms() - t_dec0;
     double tok_per_s = (decode_ms > 0.0 && n_gen > 0) ? ((double)n_gen * 1000.0 / decode_ms) : 0.0;
     double avg_accept = (mtp_steps > 0) ? ((double)mtp_accepted_sum / (double)mtp_steps) : 0.0;
+    if (!client_aborted && tok_per_s > 0.0 && n_gen >= 4) {
+        q4_atomic_store_i64(&sv->last_c1_milli_tok_s, (int64_t)llround(tok_per_s * 1000.0));
+        if (mtp_steps > 0) {
+            q4_atomic_store_i64(&sv->last_spec_accept_milli, 1000LL + (int64_t)llround(avg_accept * 1000.0));
+        }
+    }
     const char *finish_reason = client_aborted ? "aborted"
                                                : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"));
 
@@ -14835,7 +14973,7 @@ static void q4_print_usage(FILE *out, const char *argv0) {
             "[--ctx-size N] [--draft-k 2] [--dflash2 <dir>] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
             "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
             "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
-            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n",
+            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw] [--probe-roofline [--json]]\n",
             argv0);
 }
 
@@ -14880,6 +15018,8 @@ int main(int argc, char **argv) {
     const char *metrics_token = NULL;
     int reject_when_busy = 0;
     int probe_hw = 0;
+    int probe_roofline = 0;
+    int probe_json = 0;
     int auto_prefix_cache = 0;
     int zdr_mode = 0;
     int responses_store_mib = Q4_RESP_STORE_DEFAULT_MIB;
@@ -15005,6 +15145,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--capture-jsonl") == 0 && i + 1 < argc) capture_dir = argv[++i];
         else if (strcmp(argv[i], "--no-qsa") == 0) disable_qsa = 1;
         else if (strcmp(argv[i], "--probe-hw") == 0) probe_hw = 1;
+        else if (strcmp(argv[i], "--probe-roofline") == 0) probe_roofline = 1;
+        else if (strcmp(argv[i], "--json") == 0) probe_json = 1;
         else if (strcmp(argv[i], "--zdr") == 0) zdr_mode = 1;
         else if (strcmp(argv[i], "--responses-store-mib") == 0 && i + 1 < argc) {
             char *ep = NULL;
@@ -15237,6 +15379,91 @@ int main(int argc, char **argv) {
         if (pb.data) fwrite(pb.data, 1, pb.len, stdout);
         buf_free(&pb);
         return hp.ok ? 0 : 1;
+    }
+
+    if (probe_roofline) {
+        (void)probe_json;
+        Qwen4RooflineProbe rp;
+        int prc = qwen4_probe_roofline(&rp);
+        Buf rb = {0};
+        if (prc != 0 || !rp.ok) {
+            buf_addf(&rb, "{\"ok\":false,\"backend\":");
+            buf_add_json_str(&rb, rp.backend[0] ? rp.backend : "none", strlen(rp.backend[0] ? rp.backend : "none"));
+            buf_adds(&rb, ",\"device_name\":");
+            buf_add_json_str(&rb, rp.device_name, strlen(rp.device_name));
+            buf_adds(&rb, ",\"error\":");
+            const char *em = rp.error[0] ? rp.error : "roofline microprobe failed";
+            buf_add_json_str(&rb, em, strlen(em));
+            buf_adds(&rb, "}\n");
+            if (rb.data) fwrite(rb.data, 1, rb.len, stdout);
+            buf_free(&rb);
+            return 1;
+        }
+        PsionicRooflineHwProfile hw_prof;
+        memset(&hw_prof, 0, sizeof(hw_prof));
+        hw_prof.valid               = 1;
+        snprintf(hw_prof.source, sizeof(hw_prof.source), "probed");
+        snprintf(hw_prof.backend, sizeof(hw_prof.backend), "%s", rp.backend);
+        snprintf(hw_prof.device_name, sizeof(hw_prof.device_name), "%s", rp.device_name);
+        snprintf(hw_prof.gemm_source, sizeof(hw_prof.gemm_source), "%s", rp.gemm_source);
+        hw_prof.copy_bytes          = rp.copy_bytes;
+        hw_prof.usable_gpu_bytes    = rp.usable_gpu_bytes;
+        hw_prof.bandwidth_gbs       = rp.bandwidth_gbs;
+        hw_prof.peak_tflops_4k      = rp.peak_tflops_4k;
+        hw_prof.sustained_tflops_8k = rp.sustained_tflops_8k;
+        hw_prof.probe_ms            = rp.probe_ms;
+        (void)psionic_roofline_cache_write(&hw_prof);
+
+        int is_cuda_pr = (strstr(rp.backend, "cuda") != NULL) ? 1 : 0;
+        PsionicRooflineModelIn rm;
+        Qwen4GGUF hdr_g;
+        int has_hdr_g = 0;
+        memset(&hdr_g, 0, sizeof(hdr_g));
+        if (model_path && model_path[0]) {
+            Qwen4OpenOpts gopts;
+            memset(&gopts, 0, sizeof(gopts));
+            gopts.path = model_path;
+            gopts.header_only = 1;
+            char gerr[256] = {0};
+            if (qwen4_gguf_open_ex(&gopts, &hdr_g, gerr, sizeof(gerr)) == 0) {
+                has_hdr_g = 1;
+                if (mtp_path && mtp_path[0]) {
+                    (void)qwen4_gguf_attach_mtp(&hdr_g, mtp_path, 1, gerr, sizeof(gerr));
+                }
+            }
+        }
+        q4_extract_roofline_model_spec(has_hdr_g ? &hdr_g : NULL, NULL,
+                                       max_ctx > 0 ? max_ctx : 32768, is_cuda_pr, &rm);
+        if (has_hdr_g) qwen4_gguf_close(&hdr_g);
+        int eff_k = (!no_mtp && draft_k_set) ? draft_k : 0;
+        int exp_acc = (eff_k > 0) ? (1000 + eff_k * 550) : 1000;
+        PsionicRooflineComputed rcomp = psionic_roofline_compute(
+            &rm, &hw_prof, 0, eff_k, max_slots > 0 ? max_slots : 1, 0, exp_acc, 0);
+        char rf_obj[1536] = "null";
+        (void)psionic_roofline_format_json_obj(rf_obj, sizeof(rf_obj), &hw_prof, &rcomp, 0);
+
+        char *cpath = ps_rc_resolve_cache_path(0);
+        buf_adds(&rb, "{\"ok\":true,\"backend\":");
+        buf_add_json_str(&rb, rp.backend, strlen(rp.backend));
+        buf_adds(&rb, ",\"device_name\":");
+        buf_add_json_str(&rb, rp.device_name, strlen(rp.device_name));
+        buf_adds(&rb, ",\"gemm_source\":");
+        buf_add_json_str(&rb, rp.gemm_source, strlen(rp.gemm_source));
+        buf_addf(&rb, ",\"copy_bytes\":%" PRId64 ",\"usable_gpu_bytes\":%" PRId64
+                      ",\"measured_bandwidth_gbs\":%.2f,\"measured_peak_tflops_4k\":%.2f"
+                      ",\"measured_sustained_tflops_8k\":%.2f,\"probe_ms\":%.2f,\"cache_path\":",
+                 rp.copy_bytes, rp.usable_gpu_bytes,
+                 rp.bandwidth_gbs, rp.peak_tflops_4k, rp.sustained_tflops_8k, rp.probe_ms);
+        if (cpath) {
+            buf_add_json_str(&rb, cpath, strlen(cpath));
+            free(cpath);
+        } else {
+            buf_adds(&rb, "null");
+        }
+        buf_addf(&rb, ",\"roofline\":%s}\n", rf_obj);
+        if (rb.data) fwrite(rb.data, 1, rb.len, stdout);
+        buf_free(&rb);
+        return 0;
     }
 
     if (!model_path && bundle_dir) model_path = bundle_dir;
@@ -15541,6 +15768,7 @@ int main(int argc, char **argv) {
     if (md_json[0]) {
         snprintf(sv.model_defaults_json, sizeof(sv.model_defaults_json), "%s", md_json);
     }
+    q4_ensure_server_roofline_hw(&sv);
     sv.layer_start = layer_start;
     sv.layer_end = (layer_end > 0) ? layer_end : qwen4_session_n_layers(sess);
     sv.stage_index = stage_index;

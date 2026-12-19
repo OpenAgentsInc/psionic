@@ -5224,6 +5224,65 @@ static int64_t ink_host_ram_mb(void) {
     return 0;
 }
 
+int ink_probe_roofline(InkRooflineProbe *out) {
+    if (!out) return 1;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->backend, sizeof(out->backend), "psionic-metal");
+    PmRooflineProbe mp;
+    PmStatus st = pm_probe_roofline(&mp);
+    out->ok                  = mp.ok;
+    out->copy_bytes          = mp.copy_bytes;
+    out->usable_gpu_bytes    = mp.usable_gpu_bytes;
+    out->bandwidth_gbs       = mp.bandwidth_gbs;
+    out->peak_tflops_4k      = mp.peak_tflops_4k;
+    out->sustained_tflops_8k = mp.sustained_tflops_8k;
+    out->probe_ms            = mp.probe_ms;
+    snprintf(out->device_name, sizeof(out->device_name), "%s", mp.device_name);
+    snprintf(out->gemm_source, sizeof(out->gemm_source), "%s", mp.gemm_source);
+    snprintf(out->error, sizeof(out->error), "%s", mp.error);
+    return (st == PM_OK && out->ok) ? 0 : 1;
+}
+
+void ink_weight_breakdown(const InkSession *s, int64_t *out_dense_bytes,
+                          int64_t *out_lm_head_bytes, int64_t *out_routed_exp_bytes) {
+    if (out_dense_bytes) *out_dense_bytes = 0;
+    if (out_lm_head_bytes) *out_lm_head_bytes = 0;
+    if (out_routed_exp_bytes) *out_routed_exp_bytes = 0;
+    if (!s) return;
+    const InkGGUF *g = &s->gguf;
+    int64_t dense = (int64_t)g->tok_norm.nbytes + (int64_t)g->out_res_query.nbytes + (int64_t)g->out_norm.nbytes;
+    int64_t routed = 0;
+    int64_t n_phys = g->hp.n_phys > 32 ? 32 : g->hp.n_phys;
+    int64_t lc = g->hp.loop_count > 1 ? g->hp.loop_count : 1;
+    for (int64_t il = 0; il < n_phys; il++) {
+        const InkLayerTensors *lt = &g->layers[il];
+        int64_t mult = (il >= g->hp.loop_start && il < g->hp.loop_end) ? lc : 1;
+        int64_t l_routed = (int64_t)lt->ffn_gate_up_exps.nbytes + (int64_t)lt->ffn_down_exps.nbytes;
+        int64_t l_dense = (int64_t)lt->attn_norm.nbytes + (int64_t)lt->attn_q_inp_norm.nbytes +
+                          (int64_t)lt->attn_k_inp_norm.nbytes + (int64_t)lt->attn_v_inp_norm.nbytes +
+                          (int64_t)lt->attn_q.nbytes + (int64_t)lt->attn_k.nbytes + (int64_t)lt->attn_v.nbytes +
+                          (int64_t)lt->attn_output.nbytes + (int64_t)lt->attn_gate.nbytes +
+                          (int64_t)lt->attn_rel.nbytes + (int64_t)lt->attn_rel_bias.nbytes +
+                          (int64_t)lt->attn_k_conv.nbytes + (int64_t)lt->attn_k_conv_proj.nbytes +
+                          (int64_t)lt->attn_v_conv.nbytes + (int64_t)lt->attn_v_conv_proj.nbytes +
+                          (int64_t)lt->attn_post_conv.nbytes + (int64_t)lt->attn_res_query.nbytes +
+                          (int64_t)lt->ffn_res_query.nbytes + (int64_t)lt->ffn_norm.nbytes +
+                          (int64_t)lt->ffn_gate_inp.nbytes + (int64_t)lt->ffn_exp_probs_b.nbytes +
+                          (int64_t)lt->ffn_post_conv.nbytes + (int64_t)lt->loop_msg_query.nbytes;
+        for (int ci = 0; ci < 4; ci++) {
+            l_dense += (int64_t)lt->loop_ctrl_down[ci].nbytes +
+                       (int64_t)lt->loop_ctrl_gain[ci].nbytes +
+                       (int64_t)lt->loop_ctrl_forget[ci].nbytes;
+        }
+        dense  += mult * l_dense;
+        routed += mult * l_routed;
+    }
+    int64_t lm_b = g->output.present ? (int64_t)g->output.nbytes : (int64_t)g->tok_embd.nbytes;
+    if (out_dense_bytes) *out_dense_bytes = dense;
+    if (out_lm_head_bytes) *out_lm_head_bytes = lm_b;
+    if (out_routed_exp_bytes) *out_routed_exp_bytes = routed;
+}
+
 int ink_probe_hw(InkHwProbe *out) {
     if (!out) return 1;
     memset(out, 0, sizeof *out);

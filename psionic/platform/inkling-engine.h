@@ -246,6 +246,25 @@ typedef struct {
    returns 0 when out->ok == 1, non-zero otherwise. */
 int ink_probe_hw(InkHwProbe *out);
 
+/* SYB-01 (`psionic#1282`): Measured D2D copy bandwidth & 4096^3 / 8192^3 FP16 GEMM microprobe. */
+typedef struct {
+    int     ok;
+    char    backend[32];
+    char    device_name[128];
+    char    gemm_source[32];
+    int64_t copy_bytes;
+    int64_t usable_gpu_bytes;
+    double  bandwidth_gbs;
+    double  peak_tflops_4k;
+    double  sustained_tflops_8k;
+    double  probe_ms;
+    char    error[256];
+} InkRooflineProbe;
+
+int  ink_probe_roofline(InkRooflineProbe *out);
+void ink_weight_breakdown(const InkSession *s, int64_t *out_dense_bytes,
+                          int64_t *out_lm_head_bytes, int64_t *out_routed_exp_bytes);
+
 /* RC-10 (psionic#1253): Margin/entropy-gated varloop (K=2 vs K=3), lossless 3-loop
    target verification (--varloop-lossless), 128 MB L2 persistence window, and
    CUDA Graph / Metal 4 ICB telemetry. */

@@ -55,6 +55,7 @@ cat > "$ink_bundle" <<EOF
 #load "$repo/psionic/lib/inkling-loop.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
+#load "$repo/psionic/lib/roofline-ceiling.coax";
 EOF
 
 pids=()
@@ -67,6 +68,7 @@ psionic_coax_trust "$out/psionic-inkling-serve.trust.json" "$coax" "${coax_pkg[@
   "$repo/psionic/lib/inkling-loop.coax" \
   "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
   "$repo/psionic/lib/qwen4/tool-parse.coax" \
+  "$repo/psionic/lib/roofline-ceiling.coax" \
   "$repo/psionic/lib/batch-coax.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 psionic_copy_trust_receipt "$out/psionic-inkling-serve.trust.json" "$out/psionic-inkling-cli.trust.json"
@@ -2108,7 +2110,7 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   fi
 fi
 
-cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -DPSIONIC_HAS_ROOFLINE_COAX=1 -I"$here" -I"$out/obj")
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-gguf.c" -o "$out/obj/inkling-gguf.o" & pids+=($!)

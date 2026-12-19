@@ -3167,6 +3167,25 @@ static void q4_probe_linux_drm_non_nvidia(coax_t_Qwen4HwRawDevice *raw, Q4RawDev
 }
 #endif
 
+int qwen4_probe_roofline(Qwen4RooflineProbe *out) {
+    if (!out) return 1;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->backend, sizeof(out->backend), "psionic-cuda");
+    PcRooflineProbe cp;
+    PcStatus st = pc_probe_roofline(&cp);
+    out->ok                  = cp.ok;
+    out->copy_bytes          = cp.copy_bytes;
+    out->usable_gpu_bytes    = cp.usable_gpu_bytes;
+    out->bandwidth_gbs       = cp.bandwidth_gbs;
+    out->peak_tflops_4k      = cp.peak_tflops_4k;
+    out->sustained_tflops_8k = cp.sustained_tflops_8k;
+    out->probe_ms            = cp.probe_ms;
+    snprintf(out->device_name, sizeof(out->device_name), "%s", cp.device_name);
+    snprintf(out->gemm_source, sizeof(out->gemm_source), "%s", cp.gemm_source);
+    snprintf(out->error, sizeof(out->error), "%s", cp.error);
+    return (st == PC_OK && out->ok) ? 0 : 1;
+}
+
 int qwen4_probe_hw(Qwen4HwProbe *out) {
     if (!out) return 1;
     memset(out, 0, sizeof *out);

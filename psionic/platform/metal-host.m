@@ -3402,6 +3402,291 @@ int pm_m5_tensorops_verified(void) {
     return rep.verified;
 }
 
+static const char PM_ROOFLINE_MSL_SOURCE[] =
+"#include <metal_stdlib>\n"
+"#if __METAL_VERSION__ >= 400\n"
+"#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+"#endif\n"
+"using namespace metal;\n"
+"\n"
+"kernel void pm_roofline_gemm_sg(\n"
+"        device const half *A [[buffer(0)]],\n"
+"        device const half *B [[buffer(1)]],\n"
+"        device float      *C [[buffer(2)]],\n"
+"        constant uint32_t &N [[buffer(3)]],\n"
+"        uint2 tgid [[threadgroup_position_in_grid]],\n"
+"        uint  tid  [[thread_index_in_threadgroup]],\n"
+"        uint  sg   [[simdgroup_index_in_threadgroup]]) {\n"
+"    const uint rb = tgid.y * 64u;\n"
+"    const uint ra = tgid.x * 64u;\n"
+"    if (rb >= N || ra >= N) return;\n"
+"    threadgroup half tg_a[64 * 32];\n"
+"    threadgroup half tg_b[64 * 32];\n"
+"    const uint sgr = (sg >> 1u) * 32u;\n"
+"    const uint sgc = (sg & 1u) * 32u;\n"
+"    simdgroup_matrix<float, 8, 8> acc[4][4];\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+"    }\n"
+"    for (uint k0 = 0u; k0 < N; k0 += 32u) {\n"
+"        for (uint u = tid; u < 512u; u += 128u) {\n"
+"            uint r = u >> 3u, c4 = (u & 7u) * 4u;\n"
+"            *(threadgroup half4 *)(tg_a + r * 32u + c4) = *(device const half4 *)(A + (uint64_t)(rb + r) * N + k0 + c4);\n"
+"            *(threadgroup half4 *)(tg_b + r * 32u + c4) = *(device const half4 *)(B + (uint64_t)(ra + r) * N + k0 + c4);\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+"            simdgroup_matrix<half, 8, 8> mA[4], mB[4];\n"
+"            for (int i = 0; i < 4; i++) {\n"
+"                simdgroup_load(mA[i], tg_a + (sgr + (uint)(i * 8)) * 32u + kk, 32u, ulong2(0, 0), false);\n"
+"                simdgroup_load(mB[i], tg_b + (sgc + (uint)(i * 8)) * 32u + kk, 32u, ulong2(0, 0), true);\n"
+"            }\n"
+"            for (int i = 0; i < 4; i++) {\n"
+"                for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], mA[i], mB[j], acc[i][j]);\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    }\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        for (int j = 0; j < 4; j++) {\n"
+"            uint gr = rb + sgr + (uint)(i * 8);\n"
+"            uint gc = ra + sgc + (uint)(j * 8);\n"
+"            simdgroup_store(acc[i][j], C + (uint64_t)gr * N + gc, N, ulong2(0, 0), false);\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"#if __METAL_VERSION__ >= 400\n"
+"kernel void pm_roofline_gemm_m5(\n"
+"        device const half *A [[buffer(0)]],\n"
+"        device const half *B [[buffer(1)]],\n"
+"        device float      *C [[buffer(2)]],\n"
+"        constant uint32_t &N [[buffer(3)]],\n"
+"        uint2 tgid [[threadgroup_position_in_grid]]) {\n"
+"    using namespace mpp::tensor_ops;\n"
+"    const int n = (int)N;\n"
+"    const int rb = (int)(tgid.y * 64u);\n"
+"    const int ra = (int)(tgid.x * 64u);\n"
+"    if (rb >= n || ra >= n) return;\n"
+"    using TH = tensor<device half, dextents<int32_t, 2>, tensor_inline>;\n"
+"    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate),\n"
+"             execution_simdgroups<4>> mm;\n"
+"    auto cT = mm.get_destination_cooperative_tensor<TH, TH, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 32; i++) if (i < cT.get_capacity()) cT[i] = 0.0f;\n"
+"    for (int k = 0; k < n; k += 32) {\n"
+"        TH tB((device half *)(A + (uint64_t)rb * (uint64_t)n + k), dextents<int32_t, 2>(32, 64), array<int32_t, 2>({1, n}));\n"
+"        TH tA((device half *)(B + (uint64_t)ra * (uint64_t)n + k), dextents<int32_t, 2>(32, 64), array<int32_t, 2>({1, n}));\n"
+"        mm.run(tB, tA, cT);\n"
+"    }\n"
+"    tensor<device float, dextents<int32_t, 2>, tensor_inline> tD(\n"
+"        C + (uint64_t)rb * (uint64_t)n + ra, dextents<int32_t, 2>(64, 64), array<int32_t, 2>({1, n}));\n"
+"    cT.store(tD);\n"
+"}\n"
+"#endif\n";
+
+static double pm_median5(const double v[5]) {
+    double a[5] = { v[0], v[1], v[2], v[3], v[4] };
+    for (int i = 0; i < 5; i++) {
+        for (int j = i + 1; j < 5; j++) {
+            if (a[j] < a[i]) { double t = a[i]; a[i] = a[j]; a[j] = t; }
+        }
+    }
+    return a[2];
+}
+
+PmStatus pm_probe_roofline(PmRooflineProbe *out) {
+    if (!out) return PM_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    const double t0 = now();
+    PmDeviceInfo dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+    PmStatus ost = pm_open(&dinfo);
+    if (ost != PM_OK) {
+        snprintf(out->error, sizeof(out->error), "%s", pm_log());
+        return ost;
+    }
+    (void)pm_memory(&dinfo);
+    snprintf(out->device_name, sizeof(out->device_name), "%s", dinfo.name);
+
+    int64_t host_ram = 0, host_wired = 0, host_comp = 0, disk_free = 0;
+    pm_query_host_metrics(&host_ram, &host_wired, &host_comp, &disk_free);
+    int64_t ws_bytes = (int64_t)dinfo.working_set_bytes;
+    int64_t ram_cap = (host_ram > 0) ? ((host_ram * 85LL) / 100LL) : ws_bytes;
+    out->usable_gpu_bytes = (ws_bytes > 0 && (ram_cap <= 0 || ws_bytes < ram_cap)) ? ws_bytes : ram_cap;
+    if (out->usable_gpu_bytes <= 0) out->usable_gpu_bytes = 8589934592LL;
+
+    int acquired_temp_lock = 0;
+    pthread_mutex_lock(&pm_guard_mu);
+    if (pm_heavy_master_fd < 0) {
+        char holder[256];
+        if (!pm_ensure_heavy_lock_locked(4294967296LL, 1, holder, sizeof(holder))) {
+            pthread_mutex_unlock(&pm_guard_mu);
+            note("pm_probe_roofline refused: heavy Metal lock busy (%s)", holder[0] ? holder : "contended");
+            snprintf(out->error, sizeof(out->error), "%s", pm_log());
+            return PM_MEMORY;
+        }
+        acquired_temp_lock = 1;
+    }
+    pthread_mutex_unlock(&pm_guard_mu);
+
+    const int use_m5 = (dinfo.apple_family >= 10 && pm_m5_tensorops_verified() != 0) ? 1 : 0;
+    PmStatus ret_st = PM_OK;
+
+    @autoreleasepool {
+        size_t copy_bytes = (out->usable_gpu_bytes >= 3221225472LL) ? (size_t)1073741824ULL : (size_t)268435456ULL;
+        out->copy_bytes = (int64_t)copy_bytes;
+        MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> b_src = [device newBufferWithLength:copy_bytes options:opts];
+        id<MTLBuffer> b_dst = b_src ? [device newBufferWithLength:copy_bytes options:opts] : nil;
+        if (!b_src || !b_dst) {
+            b_src = nil; b_dst = nil;
+            note("pm_probe_roofline: failed to allocate %zu MiB copy buffers", copy_bytes >> 20);
+            snprintf(out->error, sizeof(out->error), "%s", pm_log());
+            ret_st = PM_MEMORY;
+        } else {
+            {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl fillBuffer:b_src range:NSMakeRange(0, copy_bytes) value:0x5Au];
+                [bl fillBuffer:b_dst range:NSMakeRange(0, copy_bytes) value:0x00u];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            double copy_dt[5] = {0, 0, 0, 0, 0};
+            for (int it = -1; it < 5 && ret_st == PM_OK; it++) {
+                const double w0 = now();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:b_src sourceOffset:0 toBuffer:b_dst destinationOffset:0 size:copy_bytes];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    note("pm_probe_roofline: blit copy command buffer failed");
+                    snprintf(out->error, sizeof(out->error), "%s", pm_log());
+                    ret_st = PM_DEVICE;
+                    break;
+                }
+                if (it >= 0) {
+                    double dt = cb.GPUEndTime - cb.GPUStartTime;
+                    if (!(dt > 1e-6)) dt = now() - w0;
+                    copy_dt[it] = dt;
+                }
+            }
+            b_src = nil;
+            b_dst = nil;
+            if (ret_st == PM_OK) {
+                double med = pm_median5(copy_dt);
+                out->bandwidth_gbs = (med > 1e-9) ? ((2.0 * (double)copy_bytes) / (med * 1e9)) : 0.0;
+            }
+        }
+
+        if (ret_st == PM_OK) {
+            NSError *err = nil;
+            MTLCompileOptions *copts = [MTLCompileOptions new];
+#if defined(__MAC_26_0)
+            if (@available(macOS 26.0, *)) {
+                if (use_m5) copts.languageVersion = MTLLanguageVersion4_0;
+            }
+#endif
+            NSString *src_ns = [NSString stringWithUTF8String:PM_ROOFLINE_MSL_SOURCE];
+            id<MTLLibrary> lib = [device newLibraryWithSource:src_ns options:copts error:&err];
+            NSString *fn_name = use_m5 ? @"pm_roofline_gemm_m5" : @"pm_roofline_gemm_sg";
+            id<MTLFunction> fn = lib ? [lib newFunctionWithName:fn_name] : nil;
+            if (!fn && use_m5 && lib) {
+                fn = [lib newFunctionWithName:@"pm_roofline_gemm_sg"];
+            }
+            id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (!pso) {
+                const char *em = (err && err.localizedDescription) ? err.localizedDescription.UTF8String : "pipeline compile failed";
+                note("pm_probe_roofline: %s", em ? em : "pipeline compile failed");
+                snprintf(out->error, sizeof(out->error), "%s", pm_log());
+                ret_st = PM_COMPILE;
+            } else {
+                const bool using_m5_fn = [fn.name isEqualToString:@"pm_roofline_gemm_m5"];
+                snprintf(out->gemm_source, sizeof(out->gemm_source), "%s", using_m5_fn ? "m5_matmul2d_f16" : "simdgroup_f16");
+                const size_t ab_bytes = 8192ULL * 8192ULL * sizeof(uint16_t);
+                const size_t c_bytes  = 8192ULL * 8192ULL * sizeof(float);
+                id<MTLBuffer> bA = [device newBufferWithLength:ab_bytes options:opts];
+                id<MTLBuffer> bB = bA ? [device newBufferWithLength:ab_bytes options:opts] : nil;
+                id<MTLBuffer> bC = bB ? [device newBufferWithLength:c_bytes options:opts]  : nil;
+                if (!bA || !bB || !bC) {
+                    bA = nil; bB = nil; bC = nil;
+                    note("pm_probe_roofline: failed to allocate 512 MiB GEMM buffers");
+                    snprintf(out->error, sizeof(out->error), "%s", pm_log());
+                    ret_st = PM_MEMORY;
+                } else {
+                    {
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                        [bl fillBuffer:bA range:NSMakeRange(0, ab_bytes) value:0x38u];
+                        [bl fillBuffer:bB range:NSMakeRange(0, ab_bytes) value:0x38u];
+                        [bl fillBuffer:bC range:NSMakeRange(0, c_bytes)  value:0x00u];
+                        [bl endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    }
+                    const uint32_t dims[2] = { 4096u, 8192u };
+                    double tflops_out[2] = { 0.0, 0.0 };
+                    for (int di = 0; di < 2 && ret_st == PM_OK; di++) {
+                        uint32_t N = dims[di];
+                        double g_dt[5] = {0, 0, 0, 0, 0};
+                        MTLSize grid = MTLSizeMake((NSUInteger)(N / 64u), (NSUInteger)(N / 64u), 1u);
+                        MTLSize tgs  = MTLSizeMake(128u, 1u, 1u);
+                        for (int it = -1; it < 5; it++) {
+                            const double w0 = now();
+                            id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso];
+                            [enc setBuffer:bA offset:0 atIndex:0];
+                            [enc setBuffer:bB offset:0 atIndex:1];
+                            [enc setBuffer:bC offset:0 atIndex:2];
+                            [enc setBytes:&N length:sizeof(N) atIndex:3];
+                            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tgs];
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            if (cb.status != MTLCommandBufferStatusCompleted) {
+                                note("pm_probe_roofline: %u^3 GEMM command buffer failed", N);
+                                snprintf(out->error, sizeof(out->error), "%s", pm_log());
+                                ret_st = PM_DEVICE;
+                                break;
+                            }
+                            if (it >= 0) {
+                                double dt = cb.GPUEndTime - cb.GPUStartTime;
+                                if (!(dt > 1e-6)) dt = now() - w0;
+                                g_dt[it] = dt;
+                            }
+                        }
+                        if (ret_st == PM_OK) {
+                            double med = pm_median5(g_dt);
+                            double flops = 2.0 * (double)N * (double)N * (double)N;
+                            tflops_out[di] = (med > 1e-9) ? (flops / (med * 1e12)) : 0.0;
+                        }
+                    }
+                    bA = nil; bB = nil; bC = nil;
+                    out->peak_tflops_4k      = tflops_out[0];
+                    out->sustained_tflops_8k = tflops_out[1];
+                }
+            }
+        }
+    }
+
+    if (acquired_temp_lock) {
+        pthread_mutex_lock(&pm_guard_mu);
+        if (pm_proc_allocated_bytes < 4294967296LL) {
+            pm_release_heavy_locks_locked();
+        }
+        pthread_mutex_unlock(&pm_guard_mu);
+    }
+
+    out->probe_ms = (now() - t0) * 1e3;
+    out->ok = (ret_st == PM_OK && out->bandwidth_gbs > 0.0 && out->sustained_tflops_8k > 0.0) ? 1 : 0;
+    return ret_st;
+}
+
 _Static_assert(PM_GETTER_STACK_BOUND_BYTES <= PM_BARRIER_STACK_BOUND_BYTES &&
                PM_BARRIER_STACK_BOUND_BYTES <= PM_DISPATCH_STACK_BOUND_BYTES &&
                PM_DISPATCH_STACK_BOUND_BYTES <= PM_COMPILE_STACK_BOUND_BYTES &&

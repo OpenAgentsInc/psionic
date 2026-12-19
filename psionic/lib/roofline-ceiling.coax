@@ -1,0 +1,719 @@
+// SYB-01 (psionic#1282): Authority closed-form roofline & practical ceiling
+// calculator derived strictly from checkpoint tensor byte sizes (never
+// param_count * nominal_bits) and measured device copy bandwidth / GEMM FLOPs.
+//
+// Checks:
+//   ./vendor/coax/coax/bin/coax test psionic/lib/roofline-ceiling.coax --library
+//   ./vendor/coax/coax/bin/coax mutate psionic/lib/roofline-ceiling.coax --changed origin/main
+#authority;
+
+RC_SCALE      :: 1000000000;       // 10^9 parts-per-billion fixed-point scale
+RC_MAX_BYTES  :: 1125899906842624; // 1 PiB overflow guard
+RC_MAX_SLOTS  :: 1024;
+RC_MAX_DRAFT  :: 64;
+RC_MAX_CTX    :: 4194304;          // 4M token context guard
+RC_MAX_BW_MBS :: 100000000;        // 100 TB/s guard (1 MB/s = 10^6 B/s)
+RC_MAX_GFLOPS :: 100000000;        // 100 EFLOP/s guard (1 GFLOP/s = 10^9 FLOP/s)
+
+RcStatus :: enum u8 {
+    ok;
+    bad_shape;
+    bad_hardware;
+    overflow;
+}
+
+RcModelSpec :: struct {
+    dense_trunk_bytes:int;          // Non-routed-expert trunk + shared-expert GPU bytes read per step
+    target_lm_head_bytes:int;       // TargetLmHead GPU bytes (or L2-resident effective DRAM bytes >= 0)
+    routed_expert_bytes:int;        // Total routed MoE expert GPU bytes across all layers (0 if dense)
+    n_experts:int;                  // Total routed experts per MoE layer (0 if dense)
+    top_k:int;                      // Active routed experts per token (0 if dense, else 1..n_experts)
+    kv_bytes_per_token:int;         // Attention KV + sparse indexer bytes per token across layers
+    recurrent_gdn_state_bytes:int;  // Persistent recurrent GDN + conv state bytes per slot (R+W = 2x/step)
+    draft_layer_bytes:int;          // Per-draft-step drafter trunk bytes (DFlash2 / MTP)
+    draft_vocab_head_bytes:int;     // Per-draft-step DraftVocabHead bytes
+    active_linear_params:int;       // Active linear parameters per token for prefill FLOPs
+    n_qsa_layers:int;               // Causal full/sparse attention layer count
+    n_heads:int;                    // Query attention heads
+    head_dim:int;                   // Attention head dimension
+    wy64_gdn_flops_per_token:int;   // WY-64 chunkwise GDN intra+inter-chunk FLOPs per token
+    static_gpu_weights_bytes:int;   // Static GPU weights + scratchpad bytes (excludes CPU-mmap PLE!)
+    full_ctx_tokens:int;            // Per-slot context window for max_full_ctx_slots admission
+}
+
+RcHardwareSpec :: struct {
+    measured_bw_mbs:int;                // Measured device-to-device copy bandwidth in MB/s (10^6 B/s)
+    measured_peak_gflops_4k:int;        // Measured 4096^3 GEMM peak in GFLOP/s (10^9 FLOP/s)
+    measured_sustained_gflops_8k:int;   // Measured 8192^3 GEMM sustained in GFLOP/s (10^9 FLOP/s)
+    usable_gpu_bytes:int;               // Usable GPU VRAM / UMA budget in bytes
+    fast_int8_prefill:bool;             // Explicit INT8/FP8 tensor-core prefill profile (2x multiplier)
+}
+
+RcEvalSpec :: struct {
+    draft_k:int;                    // Speculative draft depth k (0..64)
+    n_slots:int;                    // Concurrent active slots N (1..1024)
+    ctx_tokens:int;                 // Active KV context length per slot (>= 0)
+    expected_accept_milli:int;      // Expected committed tokens per verify step tau * 1000 (>= 1000)
+    observed_c1_milli_tok_s:int;    // Live observed c1 decode speed in milli-tok/s (>= 0)
+}
+
+RcReport :: struct {
+    status:RcStatus;
+    moe_union_ppb:int;              // Active MoE expert union in [0, 10^9]
+    verify_bytes:int;               // Verify step DRAM bytes across N slots at (k, ctx)
+    draft_bytes:int;                // Draft step DRAM bytes across N slots at k
+    step_bytes:int;                 // verify_bytes + draft_bytes
+    c1_step_bytes:int;              // Single-slot (N=1) step bytes at (k, ctx)
+    ceiling_c1_milli_tok_s:int;     // Practical single-slot decode ceiling (milli-tok/s)
+    ceiling_cn_milli_tok_s:int;     // Practical N-slot aggregate decode ceiling (milli-tok/s)
+    flops_per_tok_4k:int;           // Per-token prefill FLOPs at L = 4096
+    flops_per_tok_32k:int;          // Per-token prefill FLOPs at L = 32768
+    ceiling_prefill_4k_tok_s:int;   // Practical prefill ceiling at L = 4096 (tok/s)
+    ceiling_prefill_32k_tok_s:int;  // Practical prefill ceiling at L = 32768 (tok/s)
+    ttft_floor_short_us:int;        // 64-token short-prompt TTFT floor (microseconds)
+    warm_startup_floor_ms:int;      // Static GPU weights load floor at measured_bw_mbs (milliseconds)
+    per_slot_state_bytes:int;       // Per-slot full_ctx KV + recurrent GDN state bytes
+    max_full_ctx_slots:int;         // Max concurrent full_ctx_tokens slots within usable_gpu_bytes
+    pct_of_c1_ceiling_permille:int; // observed_c1 / ceiling_c1 * 1000 (1000 = 100.0%)
+}
+
+RcStepBytes :: struct {
+    status:RcStatus;
+    union_ppb:int;
+    verify_bytes:int;
+    draft_bytes:int;
+    step_bytes:int;
+}
+
+rc_add_checked :: (a:int,b:int)->int #effects(all) {
+    if a<0 || b<0 || b>RC_MAX_BYTES-a {return -1;}
+    return a+b;
+}
+
+rc_mul_checked :: (a:int,b:int)->int #effects(all) {
+    if a<0 || b<0 {return -1;}
+    if a==0 || b==0 {return 0;} // mutant: equivalent — 0 <= RC_MAX_BYTES/b and 0*b == 0 when b > 0; only b == 0 requires guarding division
+    if a>RC_MAX_BYTES/b {return -1;}
+    return a*b;
+}
+
+rc_scale_ppb :: (bytes:int,ppb:int)->int #effects(all) {
+    return (bytes/RC_SCALE)*ppb+((bytes%RC_SCALE)*ppb)/RC_SCALE;
+}
+
+rc_pow_ppb :: (x_ppb:int,power:int)->int #effects(all) {
+    acc:=RC_SCALE;
+    base:=x_ppb;
+    e:=power;
+    while e>0 {
+        if (e%2)==1 {
+            acc=(acc*base)/RC_SCALE;
+        }
+        base=(base*base)/RC_SCALE;
+        e=e/2;
+    }
+    return acc;
+}
+
+// Active MoE expert union in parts-per-billion [0, 10^9]:
+//   union(k, N) = 1 - (1 - top_k / n_experts)^((k + 1) * N)
+rc_moe_union_ppb :: (n_experts:int,top_k:int,draft_k:int,n_slots:int)->int #export_c #effects(all) {
+    if n_experts<=0 || top_k<=0 || draft_k<0 || n_slots<=0 {return 0;} // mutant: equivalent — top_k == 0 gives miss == RC_SCALE and n_slots == 0 gives m == 0, both yielding RC_SCALE - RC_SCALE == 0
+    if top_k>=n_experts {return RC_SCALE;} // mutant: equivalent — when top_k == n_experts, miss == 0 and rc_pow_ppb(0, m) == 0 -> RC_SCALE
+    m:=(draft_k+1)*n_slots;
+    miss:=((n_experts-top_k)*RC_SCALE)/n_experts;
+    return RC_SCALE-rc_pow_ppb(miss,m);
+}
+
+// Overflow-free floor((a * b) / d) for a >= 0, b >= 0, d > 0 via 63-bit shift-add modular reduction.
+rc_mul_div :: (a:int,b:int,d:int)->int #export_c #effects(all) {
+    if a<=0 || b<=0 || d<=0 {return 0;} // mutant: equivalent — when a == 0 or b == 0 (with d > 0), qa*b + q evaluates to 0 on both paths
+    qa:=a/d;
+    ra:=a%d;
+    q:=0;
+    rem:=0;
+    ub:=cast(u64)b;
+    for s:0..<63 {
+        bit:=cast(int)((ub>>cast(u64)(62-s))&(cast(u64)1));
+        q=q*2;
+        if rem>=d-rem {
+            rem=rem-(d-rem);
+            q+=1;
+        } else {
+            rem=rem*2;
+        }
+        if bit==1 {
+            if rem>=d-ra {
+                rem=rem-(d-ra);
+                q+=1;
+            } else {
+                rem=rem+ra;
+            }
+        }
+    }
+    return qa*b+q;
+}
+
+// Per-token prefill FLOPs at sequence length seq_len:
+//   2 * active_linear_params + 2 * n_qsa_layers * n_heads * head_dim * seq_len + wy64_gdn_flops_per_token
+rc_prefill_flops_per_token :: (m:RcModelSpec,seq_len:int)->int #export_c #effects(all) {
+    if seq_len<0 {return -1;}
+    lin:=rc_mul_checked(2,m.active_linear_params);
+    if lin<0 {return -1;}
+    kh:=rc_mul_checked(m.n_heads,m.head_dim);
+    if kh<0 {return -1;}
+    attn_base:=rc_mul_checked(rc_mul_checked(2,m.n_qsa_layers),kh);
+    if attn_base<0 {return -1;}
+    attn:=rc_mul_checked(attn_base,seq_len);
+    if attn<0 {return -1;}
+    s1:=rc_add_checked(lin,attn);
+    if s1<0 {return -1;}
+    return rc_add_checked(s1,m.wy64_gdn_flops_per_token);
+}
+
+rc_valid_model :: (m:RcModelSpec)->bool #effects(all) {
+    if m.dense_trunk_bytes<1 || m.dense_trunk_bytes>RC_MAX_BYTES {return false;}
+    if m.target_lm_head_bytes<0 || m.target_lm_head_bytes>RC_MAX_BYTES {return false;}
+    if m.routed_expert_bytes<0 || m.routed_expert_bytes>RC_MAX_BYTES {return false;}
+    if m.n_experts<0 {return false;}
+    if m.n_experts==0 {
+        if m.top_k!=0 || m.routed_expert_bytes!=0 {return false;}
+    } else {
+        if m.top_k<1 || m.top_k>m.n_experts {return false;}
+    }
+    if m.kv_bytes_per_token<0 || m.kv_bytes_per_token>RC_MAX_BYTES {return false;}
+    if m.recurrent_gdn_state_bytes<0 || m.recurrent_gdn_state_bytes>RC_MAX_BYTES {return false;}
+    if m.draft_layer_bytes<0 || m.draft_layer_bytes>RC_MAX_BYTES {return false;}
+    if m.draft_vocab_head_bytes<0 || m.draft_vocab_head_bytes>RC_MAX_BYTES {return false;}
+    if m.active_linear_params<1 || m.active_linear_params>RC_MAX_BYTES/4 {return false;}
+    if m.n_qsa_layers<0 || m.n_qsa_layers>1024 || m.n_heads<0 || m.n_heads>1024 || m.head_dim<0 || m.head_dim>4096 {return false;}
+    if m.wy64_gdn_flops_per_token<0 || m.wy64_gdn_flops_per_token>RC_MAX_BYTES/4 {return false;}
+    if m.static_gpu_weights_bytes<1 || m.static_gpu_weights_bytes>RC_MAX_BYTES {return false;}
+    if m.full_ctx_tokens<1 || m.full_ctx_tokens>RC_MAX_CTX {return false;}
+    return true;
+}
+
+rc_valid_hw :: (hw:RcHardwareSpec)->bool #effects(all) {
+    if hw.measured_bw_mbs<1 || hw.measured_bw_mbs>RC_MAX_BW_MBS {return false;}
+    if hw.measured_peak_gflops_4k<1 || hw.measured_peak_gflops_4k>RC_MAX_GFLOPS {return false;}
+    if hw.measured_sustained_gflops_8k<1 || hw.measured_sustained_gflops_8k>RC_MAX_GFLOPS {return false;}
+    if hw.usable_gpu_bytes<1 || hw.usable_gpu_bytes>RC_MAX_BYTES {return false;}
+    return true;
+}
+
+rc_valid_eval :: (ev:RcEvalSpec)->bool #effects(all) {
+    if ev.draft_k<0 || ev.draft_k>RC_MAX_DRAFT {return false;}
+    if ev.n_slots<1 || ev.n_slots>RC_MAX_SLOTS {return false;}
+    if ev.ctx_tokens<0 || ev.ctx_tokens>RC_MAX_CTX {return false;}
+    max_acc:=(ev.draft_k+1)*1000;
+    if ev.expected_accept_milli<1000 || ev.expected_accept_milli>max_acc {return false;}
+    if ev.observed_c1_milli_tok_s<0 {return false;}
+    return true;
+}
+
+rc_step_bytes_for_slots :: (m:RcModelSpec,draft_k:int,n_slots:int,ctx_tokens:int)->RcStepBytes #effects(all) {
+    u_ppb:=rc_moe_union_ppb(m.n_experts,m.top_k,draft_k,n_slots);
+    routed:=rc_scale_ppb(m.routed_expert_bytes,u_ppb);
+    kv_slot:=rc_mul_checked(m.kv_bytes_per_token,ctx_tokens);
+    if kv_slot<0 {return RcStepBytes.{status=RcStatus.overflow};}
+    gdn_rw:=rc_mul_checked(2,m.recurrent_gdn_state_bytes);
+    if gdn_rw<0 {return RcStepBytes.{status=RcStatus.overflow};}
+    state_one:=rc_add_checked(kv_slot,gdn_rw);
+    if state_one<0 {return RcStepBytes.{status=RcStatus.overflow};}
+    state_all:=rc_mul_checked(n_slots,state_one);
+    if state_all<0 {return RcStepBytes.{status=RcStatus.overflow};}
+
+    v0:=rc_add_checked(m.dense_trunk_bytes,m.target_lm_head_bytes);
+    if v0<0 {return RcStepBytes.{status=RcStatus.overflow};} // mutant: equivalent — dense_trunk_bytes >= 1 ensures v0 != 0
+    v1:=rc_add_checked(v0,routed);
+    if v1<0 {return RcStepBytes.{status=RcStatus.overflow};} // mutant: equivalent — v0 >= 1 ensures v1 != 0
+    verify:=rc_add_checked(v1,state_all);
+    if verify<0 {return RcStepBytes.{status=RcStatus.overflow};} // mutant: equivalent — v1 >= 1 ensures verify != 0
+
+    d_one:=rc_add_checked(m.draft_layer_bytes,m.draft_vocab_head_bytes);
+    if d_one<0 {return RcStepBytes.{status=RcStatus.overflow};}
+    draft:=rc_mul_checked(draft_k*n_slots,d_one);
+    if draft<0 {return RcStepBytes.{status=RcStatus.overflow};}
+    step:=rc_add_checked(verify,draft);
+    if step<0 {return RcStepBytes.{status=RcStatus.overflow};} // mutant: equivalent — verify >= 1 ensures step != 0
+
+    return RcStepBytes.{
+        status=RcStatus.ok,
+        union_ppb=u_ppb,
+        verify_bytes=verify,
+        draft_bytes=draft,
+        step_bytes=step
+    };
+}
+
+rc_compute_ceilings :: (m:RcModelSpec,hw:RcHardwareSpec,ev:RcEvalSpec)->RcReport #export_c #effects(all) {
+    if !rc_valid_model(m) || !rc_valid_eval(ev) {return RcReport.{status=RcStatus.bad_shape};}
+    if !rc_valid_hw(hw) {return RcReport.{status=RcStatus.bad_hardware};}
+
+    sb_cn:=rc_step_bytes_for_slots(m,ev.draft_k,ev.n_slots,ev.ctx_tokens);
+    if sb_cn.status!=RcStatus.ok {return RcReport.{status=sb_cn.status};}
+    step_cn:=sb_cn.step_bytes;
+
+    // Since n_slots >= 1 and step_bytes is monotone in n_slots, sb_cn == ok guarantees N=1 never overflows.
+    sb_c1:=rc_step_bytes_for_slots(m,ev.draft_k,1,ev.ctx_tokens);
+    step_c1:=sb_c1.step_bytes;
+
+    bw_bytes_s:=hw.measured_bw_mbs*1000000;
+    ceil_c1:=rc_mul_div(bw_bytes_s,ev.expected_accept_milli,step_c1);
+    ceil_cn:=rc_mul_div(bw_bytes_s,ev.expected_accept_milli*ev.n_slots,step_cn);
+
+    // Under rc_valid_model, 2*active_linear_params <= 2^49, attn(32K) <= 2^48, wy <= 2^48 -> sum <= 2^50 == RC_MAX_BYTES.
+    f_32k:=rc_prefill_flops_per_token(m,32768);
+    f_4k:=rc_prefill_flops_per_token(m,4096);
+    f_64:=rc_prefill_flops_per_token(m,64);
+
+    tc_scale:=ifx hw.fast_int8_prefill then 1000000000 else 500000000;
+    ceil_pp_4k:=rc_mul_div(hw.measured_sustained_gflops_8k,tc_scale,f_4k);
+    ceil_pp_32k:=rc_mul_div(hw.measured_sustained_gflops_8k,tc_scale,f_32k);
+
+    eff_mflops:=hw.measured_sustained_gflops_8k*(ifx hw.fast_int8_prefill then 1000 else 500);
+    pp64_us:=rc_mul_div(64,f_64,eff_mflops);
+    step_c1_us:=step_c1/hw.measured_bw_mbs;
+    ttft_us:=pp64_us+step_c1_us;
+
+    startup_ms:=m.static_gpu_weights_bytes/(hw.measured_bw_mbs*1000);
+
+    kv_full:=rc_mul_checked(m.kv_bytes_per_token,m.full_ctx_tokens);
+    if kv_full<0 {return RcReport.{status=RcStatus.overflow};}
+    slot_state:=rc_add_checked(kv_full,m.recurrent_gdn_state_bytes);
+    if slot_state<0 {return RcReport.{status=RcStatus.overflow};}
+    max_slots:=0;
+    if hw.usable_gpu_bytes>m.static_gpu_weights_bytes { // mutant: equivalent — when usable_gpu_bytes == static_gpu_weights_bytes, rem_gpu == 0 so 0/slot_state == 0 (when slot_state > 0)
+        rem_gpu:=hw.usable_gpu_bytes-m.static_gpu_weights_bytes;
+        if slot_state>0 {
+            max_slots=rem_gpu/slot_state;
+            if max_slots>RC_MAX_SLOTS {max_slots=RC_MAX_SLOTS;} // mutant: equivalent — when max_slots == RC_MAX_SLOTS, assigning RC_MAX_SLOTS is a no-op
+        } else {
+            max_slots=RC_MAX_SLOTS;
+        }
+    }
+
+    pct_permille:=rc_mul_div(ev.observed_c1_milli_tok_s,1000,ceil_c1);
+
+    return RcReport.{
+        status=RcStatus.ok,
+        moe_union_ppb=sb_cn.union_ppb,
+        verify_bytes=sb_cn.verify_bytes,
+        draft_bytes=sb_cn.draft_bytes,
+        step_bytes=step_cn,
+        c1_step_bytes=step_c1,
+        ceiling_c1_milli_tok_s=ceil_c1,
+        ceiling_cn_milli_tok_s=ceil_cn,
+        flops_per_tok_4k=f_4k,
+        flops_per_tok_32k=f_32k,
+        ceiling_prefill_4k_tok_s=ceil_pp_4k,
+        ceiling_prefill_32k_tok_s=ceil_pp_32k,
+        ttft_floor_short_us=ttft_us,
+        warm_startup_floor_ms=startup_ms,
+        per_slot_state_bytes=slot_state,
+        max_full_ctx_slots=max_slots,
+        pct_of_c1_ceiling_permille=pct_permille
+    };
+}
+
+rc_qwen4_35b_m5_q4km_spec :: ()->RcModelSpec #export_c #effects(all) {
+    return RcModelSpec.{
+        dense_trunk_bytes=1903000000,
+        target_lm_head_bytes=292000000,
+        routed_expert_bytes=17216000000,
+        n_experts=256,
+        top_k=8,
+        kv_bytes_per_token=7568,
+        recurrent_gdn_state_bytes=31500000,
+        draft_layer_bytes=68000000,
+        draft_vocab_head_bytes=80000000,
+        active_linear_params=3030000000,
+        n_qsa_layers=10,
+        n_heads=16,
+        head_dim=256,
+        wy64_gdn_flops_per_token=96000000,
+        static_gpu_weights_bytes=24620000000,
+        full_ctx_tokens=32768
+    };
+}
+
+rc_qwen4_35b_h100_fp8_spec :: ()->RcModelSpec #export_c #effects(all) {
+    return RcModelSpec.{
+        dense_trunk_bytes=1940000000,
+        target_lm_head_bytes=84000000,
+        routed_expert_bytes=32640000000,
+        n_experts=256,
+        top_k=8,
+        kv_bytes_per_token=10880,
+        recurrent_gdn_state_bytes=30000000,
+        draft_layer_bytes=92000000,
+        draft_vocab_head_bytes=42000000,
+        active_linear_params=3030000000,
+        n_qsa_layers=10,
+        n_heads=16,
+        head_dim=256,
+        wy64_gdn_flops_per_token=96000000,
+        static_gpu_weights_bytes=35600000000,
+        full_ctx_tokens=32768
+    };
+}
+
+#test "checked arithmetic, fixed-point scaling, power, and 63-bit mul_div exactness" {
+    // rc_add_checked exact boundaries
+    #assert rc_add_checked(0,0)==0 && rc_add_checked(0,RC_MAX_BYTES)==RC_MAX_BYTES && rc_add_checked(RC_MAX_BYTES,0)==RC_MAX_BYTES;
+    #assert rc_add_checked(-1,5)==-1 && rc_add_checked(5,-1)==-1;
+    #assert rc_add_checked(RC_MAX_BYTES+1,0)==-1 && rc_add_checked(0,RC_MAX_BYTES+1)==-1;
+    #assert rc_add_checked(RC_MAX_BYTES-7,7)==RC_MAX_BYTES && rc_add_checked(RC_MAX_BYTES-7,8)==-1;
+
+    // rc_mul_checked exact boundaries
+    #assert rc_mul_checked(-1,5)==-1 && rc_mul_checked(5,-1)==-1;
+    #assert rc_mul_checked(0,5)==0 && rc_mul_checked(5,0)==0 && rc_mul_checked(0,0)==0;
+    #assert rc_mul_checked(RC_MAX_BYTES,1)==RC_MAX_BYTES && rc_mul_checked(RC_MAX_BYTES+1,1)==-1 && rc_mul_checked(1,RC_MAX_BYTES)==RC_MAX_BYTES;
+    #assert rc_mul_checked(RC_MAX_BYTES/2,2)==RC_MAX_BYTES && rc_mul_checked(RC_MAX_BYTES/2+1,2)==-1;
+
+    // rc_scale_ppb exactness across quotient + remainder parts
+    #assert rc_scale_ppb(1000000000,1000000000)==1000000000;
+    #assert rc_scale_ppb(2000000007,500000000)==1000000003;
+    #assert rc_scale_ppb(999999999,1000000000)==999999999;
+
+    // rc_pow_ppb for 0, 1, 2, 3, 5
+    #assert rc_pow_ppb(500000000,0)==RC_SCALE;
+    #assert rc_pow_ppb(500000000,1)==500000000;
+    #assert rc_pow_ppb(500000000,2)==250000000;
+    #assert rc_pow_ppb(500000000,3)==125000000;
+    #assert rc_pow_ppb(500000000,5)==31250000;
+
+    // rc_mul_div boundaries: 0, negative, MSB bit 62 of b, rem doubling wrap, rem+ra wrap
+    #assert rc_mul_div(0,10,3)==0 && rc_mul_div(-1,10,3)==0;
+    #assert rc_mul_div(10,0,3)==0 && rc_mul_div(10,-1,3)==0;
+    #assert rc_mul_div(10,10,0)==0 && rc_mul_div(10,10,-1)==0;
+    #assert rc_mul_div(1,1,1)==1 && rc_mul_div(7,5,3)==11 && rc_mul_div(6,5,3)==10;
+    // Test bit 62 (s=0 -> 1<<62 = 4611686018427387904): (3 * 2^62) / 4 = 3 * 2^60 = 3458764513820540928
+    b62:=(cast(int)1)<<62;
+    b60:=(cast(int)1)<<60;
+    #assert rc_mul_div(3,b62,4)==3*b60;
+    // Test exact rem >= d - rem (e.g. d=5, ra=3, b=2 -> rem=3, doubled -> 6 >= 5 -> q=1, rem=1; exact boundary d=6, rem=3 -> 6 >= 6 -> q=1, rem=0)
+    #assert rc_mul_div(3,2,6)==1 && rc_mul_div(2,2,5)==0 && rc_mul_div(3,2,5)==1;
+    // Test exact rem >= d - ra (d=6, ra=4, b=3 -> bit1: rem=4; next iter: rem doubled -> 2, q=1; +ra(4) -> 6 == d -> q=2, rem=0!)
+    #assert rc_mul_div(4,3,6)==2 && rc_mul_div(4,3,7)==1;
+}
+
+#test "MoE union exact values, k=0 single-slot identity, and dense-model zero" {
+    #assert rc_moe_union_ppb(0,0,0,1)==0 && rc_moe_union_ppb(0,4,0,1)==0 && rc_moe_union_ppb(-1,4,0,1)==0;
+    #assert rc_moe_union_ppb(256,0,0,1)==0 && rc_moe_union_ppb(256,-1,0,1)==0;
+    #assert rc_moe_union_ppb(256,8,-1,1)==0 && rc_moe_union_ppb(256,8,0,0)==0 && rc_moe_union_ppb(256,8,0,-1)==0;
+    #assert rc_moe_union_ppb(1,1,0,1)==RC_SCALE && rc_moe_union_ppb(256,256,0,1)==RC_SCALE && rc_moe_union_ppb(64,80,3,2)==RC_SCALE;
+    #assert rc_moe_union_ppb(256,8,0,1)==31250000;
+    #assert rc_moe_union_ppb(256,8,1,1)==61523438;
+    #assert rc_moe_union_ppb(256,8,7,1)==224300123;
+    #assert rc_moe_union_ppb(256,8,3,2)==224300123;
+    // Non-power-of-two experts: E=3, top_k=1 -> miss = 666666666 -> m=1 gives 333333334
+    #assert rc_moe_union_ppb(3,1,0,1)==333333334;
+}
+
+#forall "MoE union stays in [top_k/E, 1] and is monotone in draft_k and n_slots" e:2..<33,tk:1..<9,k:0..<6,n:1..<6 {
+    top:=ifx tk>e then e else tk;
+    u0:=rc_moe_union_ppb(e,top,k,n);
+    uk:=rc_moe_union_ppb(e,top,k+1,n);
+    un:=rc_moe_union_ppb(e,top,k,n+1);
+    lo:=(top*RC_SCALE)/e;
+    #assert u0>=lo && u0<=RC_SCALE;
+    #assert uk>=u0 && un>=u0;
+}
+
+#forall "decode ceiling is strictly non-decreasing with measured bandwidth" bw_step:10..<200,delta_step:1..<40 {
+    bw:=bw_step*10000;
+    delta:=delta_step*10000;
+    m:=rc_qwen4_35b_m5_q4km_spec();
+    hw1:=RcHardwareSpec.{measured_bw_mbs=bw,measured_peak_gflops_4k=20000,measured_sustained_gflops_8k=16000,usable_gpu_bytes=96000000000,fast_int8_prefill=false};
+    hw2:=hw1;hw2.measured_bw_mbs=bw+delta;
+    ev:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=4096,expected_accept_milli=1000,observed_c1_milli_tok_s=0};
+    r1:=rc_compute_ceilings(m,hw1,ev);
+    r2:=rc_compute_ceilings(m,hw2,ev);
+    #assert r1.status==RcStatus.ok && r2.status==RcStatus.ok;
+    #assert r2.ceiling_c1_milli_tok_s>=r1.ceiling_c1_milli_tok_s;
+    #assert r1.c1_step_bytes==r1.verify_bytes && r1.draft_bytes==0;
+}
+
+#test "canonical M5 Max Q4_K_M and H100 FP8 specs & exact ceiling outputs (<1% receipt parity)" {
+    m5:=rc_qwen4_35b_m5_q4km_spec();
+    #assert m5.dense_trunk_bytes==1903000000 && m5.target_lm_head_bytes==292000000 && m5.routed_expert_bytes==17216000000;
+    #assert m5.n_experts==256 && m5.top_k==8 && m5.kv_bytes_per_token==7568 && m5.recurrent_gdn_state_bytes==31500000;
+    #assert m5.draft_layer_bytes==68000000 && m5.draft_vocab_head_bytes==80000000;
+    #assert m5.active_linear_params==3030000000 && m5.n_qsa_layers==10 && m5.n_heads==16 && m5.head_dim==256;
+    #assert m5.wy64_gdn_flops_per_token==96000000 && m5.static_gpu_weights_bytes==24620000000 && m5.full_ctx_tokens==32768;
+
+    h100:=rc_qwen4_35b_h100_fp8_spec();
+    #assert h100.dense_trunk_bytes==1940000000 && h100.target_lm_head_bytes==84000000 && h100.routed_expert_bytes==32640000000;
+    #assert h100.n_experts==256 && h100.top_k==8 && h100.kv_bytes_per_token==10880 && h100.recurrent_gdn_state_bytes==30000000;
+    #assert h100.draft_layer_bytes==92000000 && h100.draft_vocab_head_bytes==42000000;
+    #assert h100.active_linear_params==3030000000 && h100.n_qsa_layers==10 && h100.n_heads==16 && h100.head_dim==256;
+    #assert h100.wy64_gdn_flops_per_token==96000000 && h100.static_gpu_weights_bytes==35600000000 && h100.full_ctx_tokens==32768;
+
+    // Exact prefill FLOPs/token: 2*3,030,000,000 + 96,000,000 + 4*10*16*256*(L/2) = 6,156,000,000 + 163,840 * (L/2)
+    //   L = 64:    6,156,000,000 + 163,840 * 32    = 6,161,242,880
+    //   L = 4096:  6,156,000,000 + 163,840 * 2048  = 6,491,544,320
+    //   L = 32768: 6,156,000,000 + 163,840 * 16384 = 8,840,354,560
+    #assert rc_prefill_flops_per_token(m5,-1)==-1 && rc_prefill_flops_per_token(m5,0)==6156000000;
+    #assert rc_prefill_flops_per_token(m5,64)==6161242880;
+    #assert rc_prefill_flops_per_token(m5,4096)==6491544320;
+    #assert rc_prefill_flops_per_token(m5,32768)==8840354560;
+
+    // 1. M5 Max 128 GB exact report
+    m5_hw:=RcHardwareSpec.{
+        measured_bw_mbs=614000,
+        measured_peak_gflops_4k=32000,
+        measured_sustained_gflops_8k=26000,
+        usable_gpu_bytes=98000000000,
+        fast_int8_prefill=false
+    };
+    m5_ev:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=4096,expected_accept_milli=1000,observed_c1_milli_tok_s=77210};
+    m5_rep:=rc_compute_ceilings(m5,m5_hw,m5_ev);
+    // verify_bytes = 1903000000 + 292000000 + 538000000 + (7568*4096 + 63000000) = 2826998528
+    #assert m5_rep.status==RcStatus.ok && m5_rep.moe_union_ppb==31250000;
+    #assert m5_rep.verify_bytes==2826998528 && m5_rep.draft_bytes==0 && m5_rep.step_bytes==2826998528 && m5_rep.c1_step_bytes==2826998528;
+    // 614000000000 * 1000 / 2826998528 = 217191
+    #assert m5_rep.ceiling_c1_milli_tok_s==217191 && m5_rep.ceiling_cn_milli_tok_s==217191;
+    #assert m5_rep.flops_per_tok_4k==6491544320 && m5_rep.flops_per_tok_32k==8840354560;
+    // 26000 * 500000000 / 6491544320 = 2002; 26000 * 500000000 / 8840354560 = 1470
+    #assert m5_rep.ceiling_prefill_4k_tok_s==2002 && m5_rep.ceiling_prefill_32k_tok_s==1470;
+    // pp64_us = (64 * 6161242880) / (26000 * 500) = 394319544320 / 13000000 = 30332; step_c1_us = 2826998528 / 614000 = 4604; sum = 34936
+    #assert m5_rep.ttft_floor_short_us==34936;
+    // startup_ms = 24620000000 / 614000000 = 40
+    #assert m5_rep.warm_startup_floor_ms==40;
+    // per_slot_state_bytes = 7568 * 32768 + 31500000 = 247988224 + 31500000 = 279488224
+    // max_slots = (98000000000 - 24620000000) / 279488224 = 73380000000 / 279488224 = 262
+    #assert m5_rep.per_slot_state_bytes==279488224 && m5_rep.max_full_ctx_slots==262;
+    // pct_permille = 77210 * 1000 / 217191 = 355
+    #assert m5_rep.pct_of_c1_ceiling_permille==355;
+
+    // 2. Hopper H100 FP8 exact report + fast_int8_prefill + speculative k=7 + multi-slot N=32
+    h100_hw:=RcHardwareSpec.{
+        measured_bw_mbs=2977000,
+        measured_peak_gflops_4k=780000,
+        measured_sustained_gflops_8k=680000,
+        usable_gpu_bytes=78000000000,
+        fast_int8_prefill=false
+    };
+    h100_ev0:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0};
+    h100_rep0:=rc_compute_ceilings(h100,h100_hw,h100_ev0);
+    #assert h100_rep0.status==RcStatus.ok && h100_rep0.step_bytes==3104000000 && h100_rep0.ceiling_c1_milli_tok_s==959085;
+    #assert h100_rep0.pct_of_c1_ceiling_permille==0;
+
+    h100_hw_fp8:=h100_hw;h100_hw_fp8.fast_int8_prefill=true;
+    h100_rep_fp8:=rc_compute_ceilings(h100,h100_hw_fp8,h100_ev0);
+    // 680000 * 1000000000 / 6491544320 = 104751; 32k: 680000 * 1000000000 / 8840354560 = 76920
+    #assert h100_rep_fp8.ceiling_prefill_4k_tok_s==104751 && h100_rep_fp8.ceiling_prefill_32k_tok_s==76919;
+    // pp64_us with fast_int8 (eff_mflops = 680000 * 1000 = 680000000): 394319544320 / 680000000 = 579; step_c1_us = 3104000000 / 2977000 = 1042 -> 1621
+    #assert h100_rep_fp8.ttft_floor_short_us==1621;
+
+    h100_ev_spec:=RcEvalSpec.{draft_k=7,n_slots=2,ctx_tokens=4096,expected_accept_milli=4800,observed_c1_milli_tok_s=291840};
+    h100_rep_spec:=rc_compute_ceilings(h100,h100_hw,h100_ev_spec);
+    #assert h100_rep_spec.status==RcStatus.ok && h100_rep_spec.draft_bytes==14*(92000000+42000000);
+    #assert h100_rep_spec.c1_step_bytes<h100_rep_spec.step_bytes;
+    #assert h100_rep_spec.ceiling_cn_milli_tok_s>h100_rep_spec.ceiling_c1_milli_tok_s;
+    // Exact unit scale probes to kill constant +1 perturbations on 500000000, 1000000000, 1000, 64, 4096, 32768, 1024:
+    unit_m:=RcModelSpec.{
+        dense_trunk_bytes=1000,target_lm_head_bytes=0,routed_expert_bytes=0,n_experts=0,top_k=0,
+        kv_bytes_per_token=1,recurrent_gdn_state_bytes=0,draft_layer_bytes=0,draft_vocab_head_bytes=0,
+        active_linear_params=1,n_qsa_layers=1,n_heads=1,head_dim=1,wy64_gdn_flops_per_token=0,
+        static_gpu_weights_bytes=1000,full_ctx_tokens=1
+    };
+    unit_hw_fp16:=RcHardwareSpec.{measured_bw_mbs=1,measured_peak_gflops_4k=1,measured_sustained_gflops_8k=2,usable_gpu_bytes=5,fast_int8_prefill=false};
+    unit_ev:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=1000000};
+    // f_64 = 2 + 2*64 = 130; f_4k = 2 + 2*4096 = 8194; f_32k = 2 + 2*32768 = 65538
+    // ceil_c1 = 1000000 * 1000 / 1000 = 1000000 -> pct_permille = 1000000 * 1000 / 1000000 = 1000
+    // startup_ms = 1000 / 1000 = 1
+    unit_rep:=rc_compute_ceilings(unit_m,unit_hw_fp16,unit_ev);
+    #assert unit_rep.status==RcStatus.ok;
+    #assert unit_rep.flops_per_tok_4k==8194 && unit_rep.flops_per_tok_32k==65538;
+    #assert unit_rep.ceiling_prefill_4k_tok_s==(2*500000000)/8194;
+    // Exact divisor=2 probe for 500000000 and 1000000000:
+    div2_m:=unit_m;div2_m.n_qsa_layers=0; // f_4k = f_32k = f_64 = 2!
+    div2_fp16:=rc_compute_ceilings(div2_m,unit_hw_fp16,unit_ev);
+    #assert div2_fp16.ceiling_prefill_4k_tok_s==500000000;
+    unit_hw_int8:=unit_hw_fp16;unit_hw_int8.fast_int8_prefill=true;
+    div2_int8:=rc_compute_ceilings(div2_m,unit_hw_int8,unit_ev);
+    #assert div2_int8.ceiling_prefill_4k_tok_s==1000000000;
+    // Exact eff_mflops=1000 probe for fast_int8 1000 vs 1001: gflops=1 -> eff_mflops=1000; 64*f_64 = 64*1000 = 64000 -> pp64_us = 64!
+    ttft_m:=div2_m;ttft_m.active_linear_params=500; // f_64 = 1000
+    ttft_hw:=unit_hw_int8;ttft_hw.measured_sustained_gflops_8k=1;
+    #assert rc_compute_ceilings(ttft_m,ttft_hw,unit_ev).ttft_floor_short_us==64+1000;
+    // Exact f_64 sensitivity to 64 vs 65:
+    f64_hw:=unit_hw_int8;f64_hw.measured_sustained_gflops_8k=1; // eff_mflops = 1000
+    // With unit_m (f_64 = 130): 64 * 130 = 8320; if 64->65 in f_64: f_64 = 132 -> 64*132 = 8448 -> 8 != 8? 8320/1000=8 vs 8448/1000=8; use head_dim=16 -> f(64)=2+2048=2050 (64*2050/1000=131) vs f(65)=2+2080=2082 (64*2082/1000=133)!
+    f64_m:=unit_m;f64_m.head_dim=16;
+    #assert rc_compute_ceilings(f64_m,f64_hw,unit_ev).ttft_floor_short_us==131+1000;
+    #assert unit_rep.warm_startup_floor_ms==1 && unit_rep.pct_of_c1_ceiling_permille==1000;
+
+    // slot_state == 1 (usable=1005, static=1000 -> rem=5 -> max_slots=5) and > 1024 clamp (usable=3000 -> max_slots=1024):
+    #assert rc_compute_ceilings(unit_m,RcHardwareSpec.{measured_bw_mbs=1,measured_peak_gflops_4k=1,measured_sustained_gflops_8k=1,usable_gpu_bytes=1005,fast_int8_prefill=false},unit_ev).max_full_ctx_slots==5;
+    #assert rc_compute_ceilings(unit_m,RcHardwareSpec.{measured_bw_mbs=1,measured_peak_gflops_4k=1,measured_sustained_gflops_8k=1,usable_gpu_bytes=3000,fast_int8_prefill=false},unit_ev).max_full_ctx_slots==1024;
+}
+
+#test "validation and overflow refusals cover every boundary" {
+    m:=rc_qwen4_35b_m5_q4km_spec();
+    hw:=RcHardwareSpec.{measured_bw_mbs=500000,measured_peak_gflops_4k=20000,measured_sustained_gflops_8k=15000,usable_gpu_bytes=64000000000,fast_int8_prefill=false};
+    ev:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=1024,expected_accept_milli=1000,observed_c1_milli_tok_s=0};
+
+    // Exact valid edge values on model
+    edge_m:=RcModelSpec.{
+        dense_trunk_bytes=1,target_lm_head_bytes=0,routed_expert_bytes=0,n_experts=0,top_k=0,
+        kv_bytes_per_token=0,recurrent_gdn_state_bytes=0,draft_layer_bytes=0,draft_vocab_head_bytes=0,
+        active_linear_params=1,n_qsa_layers=0,n_heads=0,head_dim=0,wy64_gdn_flops_per_token=0,
+        static_gpu_weights_bytes=1,full_ctx_tokens=1
+    };
+    edge_r:=rc_compute_ceilings(edge_m,hw,ev);
+    #assert edge_r.status==RcStatus.ok && edge_r.max_full_ctx_slots==RC_MAX_SLOTS && edge_r.per_slot_state_bytes==0;
+
+    max_m:=edge_m;
+    max_m.n_experts=1;max_m.top_k=1;max_m.n_qsa_layers=1024;max_m.n_heads=1024;max_m.head_dim=4096;
+    max_m.active_linear_params=RC_MAX_BYTES/4;max_m.wy64_gdn_flops_per_token=RC_MAX_BYTES/4;
+    max_m.full_ctx_tokens=RC_MAX_CTX;
+    #assert rc_compute_ceilings(max_m,hw,ev).status==RcStatus.ok;
+    // Direct rc_prefill_flops_per_token overflow, zero, & negative-field guards (callable from C):
+    #assert rc_prefill_flops_per_token(max_m,131072)==-1;
+    zero_fl:=edge_m;zero_fl.active_linear_params=0;
+    #assert rc_prefill_flops_per_token(zero_fl,0)==0;
+    zero_fl.active_linear_params=-1;
+    #assert rc_prefill_flops_per_token(zero_fl,0)==-1;
+    one_fl:=edge_m;one_fl.active_linear_params=0;one_fl.n_qsa_layers=1;one_fl.n_heads=1;one_fl.head_dim=1;
+    #assert rc_prefill_flops_per_token(one_fl,1)==2;
+    one_fl.n_heads=0;
+    #assert rc_prefill_flops_per_token(one_fl,1)==0;
+    attn_ov:=edge_m;attn_ov.n_qsa_layers=1024;attn_ov.n_heads=1024;attn_ov.head_dim=4096;
+    #assert rc_prefill_flops_per_token(attn_ov,262144)==-1;
+    bad_fl:=edge_m;bad_fl.active_linear_params=RC_MAX_BYTES;
+    #assert rc_prefill_flops_per_token(bad_fl,64)==-1;
+    bad_fl=edge_m;bad_fl.n_heads=-1;
+    #assert rc_prefill_flops_per_token(bad_fl,64)==-1;
+    bad_fl=edge_m;bad_fl.n_qsa_layers=-1;
+    #assert rc_prefill_flops_per_token(bad_fl,64)==-1;
+    bad_fl=max_m;bad_fl.wy64_gdn_flops_per_token=0;
+    #assert rc_prefill_flops_per_token(bad_fl,98304)==-1;
+    bad_fl=max_m;
+    #assert rc_prefill_flops_per_token(bad_fl,32770)==-1;
+
+    // Exercise rc_compute_ceilings bad_shape on BOTH invalid model + valid eval AND valid model + invalid eval:
+    bad_m_only:=m;bad_m_only.dense_trunk_bytes=0;
+    #assert rc_compute_ceilings(bad_m_only,hw,ev).status==RcStatus.bad_shape;
+    bad_ev_only:=ev;bad_ev_only.draft_k=-1;
+    #assert rc_compute_ceilings(m,hw,bad_ev_only).status==RcStatus.bad_shape;
+    // Also exercise step_bytes == 1 minimal valid run:
+    min_step_r:=rc_compute_ceilings(edge_m,hw,RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0});
+    #assert min_step_r.status==RcStatus.ok && min_step_r.step_bytes==1 && min_step_r.verify_bytes==1;
+
+    // Invalid model boundaries
+    b:=m;b.dense_trunk_bytes=0;#assert !rc_valid_model(b);
+    b=m;b.dense_trunk_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.dense_trunk_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.target_lm_head_bytes=-1;#assert !rc_valid_model(b);
+    b=m;b.target_lm_head_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.target_lm_head_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.routed_expert_bytes=-1;#assert !rc_valid_model(b);
+    b=m;b.routed_expert_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.routed_expert_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.n_experts=-1;#assert !rc_valid_model(b);
+    b=edge_m;b.top_k=1;#assert !rc_valid_model(b);
+    b=edge_m;b.top_k=-1;#assert !rc_valid_model(b);
+    b=edge_m;b.routed_expert_bytes=1;#assert !rc_valid_model(b);
+    b=m;b.top_k=0;#assert !rc_valid_model(b);
+    b=m;b.top_k=256;#assert rc_valid_model(b);
+    b=m;b.top_k=257;#assert !rc_valid_model(b);
+    b=m;b.kv_bytes_per_token=-1;#assert !rc_valid_model(b);
+    b=m;b.kv_bytes_per_token=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.kv_bytes_per_token=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.recurrent_gdn_state_bytes=-1;#assert !rc_valid_model(b);
+    b=m;b.recurrent_gdn_state_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.recurrent_gdn_state_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.draft_layer_bytes=-1;#assert !rc_valid_model(b);
+    b=m;b.draft_layer_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.draft_layer_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.draft_vocab_head_bytes=-1;#assert !rc_valid_model(b);
+    b=m;b.draft_vocab_head_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.draft_vocab_head_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.active_linear_params=0;#assert !rc_valid_model(b);
+    b=m;b.active_linear_params=RC_MAX_BYTES/4+1;#assert !rc_valid_model(b);
+    b=m;b.n_qsa_layers=-1;#assert !rc_valid_model(b);
+    b=m;b.n_qsa_layers=1025;#assert !rc_valid_model(b);
+    b=m;b.n_heads=-1;#assert !rc_valid_model(b);
+    b=m;b.n_heads=1025;#assert !rc_valid_model(b);
+    b=m;b.head_dim=-1;#assert !rc_valid_model(b);
+    b=m;b.head_dim=4097;#assert !rc_valid_model(b);
+    b=m;b.wy64_gdn_flops_per_token=-1;#assert !rc_valid_model(b);
+    b=m;b.wy64_gdn_flops_per_token=RC_MAX_BYTES/4+1;#assert !rc_valid_model(b);
+    b=m;b.static_gpu_weights_bytes=0;#assert !rc_valid_model(b);
+    b=m;b.static_gpu_weights_bytes=RC_MAX_BYTES;#assert rc_valid_model(b);
+    b=m;b.static_gpu_weights_bytes=RC_MAX_BYTES+1;#assert !rc_valid_model(b);
+    b=m;b.full_ctx_tokens=0;#assert !rc_valid_model(b);
+    b=m;b.full_ctx_tokens=RC_MAX_CTX+1;#assert !rc_valid_model(b);
+
+    // Hardware boundaries
+    eh:=RcHardwareSpec.{measured_bw_mbs=1,measured_peak_gflops_4k=1,measured_sustained_gflops_8k=1,usable_gpu_bytes=1,fast_int8_prefill=false};
+    #assert rc_valid_hw(eh);
+    eh_max:=RcHardwareSpec.{measured_bw_mbs=RC_MAX_BW_MBS,measured_peak_gflops_4k=RC_MAX_GFLOPS,measured_sustained_gflops_8k=RC_MAX_GFLOPS,usable_gpu_bytes=RC_MAX_BYTES,fast_int8_prefill=true};
+    #assert rc_valid_hw(eh_max);
+    bh:=hw;bh.measured_bw_mbs=0;#assert !rc_valid_hw(bh);
+    bh=hw;bh.measured_bw_mbs=RC_MAX_BW_MBS+1;#assert !rc_valid_hw(bh);
+    bh=hw;bh.measured_peak_gflops_4k=0;#assert !rc_valid_hw(bh);
+    bh=hw;bh.measured_peak_gflops_4k=RC_MAX_GFLOPS+1;#assert !rc_valid_hw(bh);
+    bh=hw;bh.measured_sustained_gflops_8k=0;#assert !rc_valid_hw(bh);
+    bh=hw;bh.measured_sustained_gflops_8k=RC_MAX_GFLOPS+1;#assert !rc_valid_hw(bh);
+    bh=hw;bh.usable_gpu_bytes=0;#assert !rc_valid_hw(bh);
+    bh=hw;bh.usable_gpu_bytes=RC_MAX_BYTES+1;#assert !rc_valid_hw(bh);
+
+    // Eval boundaries
+    ee:=RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0};
+    #assert rc_valid_eval(ee);
+    ee_max:=RcEvalSpec.{draft_k=RC_MAX_DRAFT,n_slots=RC_MAX_SLOTS,ctx_tokens=RC_MAX_CTX,expected_accept_milli=(RC_MAX_DRAFT+1)*1000,observed_c1_milli_tok_s=1};
+    #assert rc_valid_eval(ee_max);
+    be:=ev;be.draft_k=-1;#assert !rc_valid_eval(be);
+    be=ev;be.draft_k=RC_MAX_DRAFT+1;#assert !rc_valid_eval(be);
+    be=ev;be.n_slots=0;#assert !rc_valid_eval(be);
+    be=ev;be.n_slots=RC_MAX_SLOTS+1;#assert !rc_valid_eval(be);
+    be=ev;be.ctx_tokens=-1;#assert !rc_valid_eval(be);
+    be=ev;be.ctx_tokens=RC_MAX_CTX+1;#assert !rc_valid_eval(be);
+    be=ev;be.expected_accept_milli=999;#assert !rc_valid_eval(be);
+    be=ev;be.expected_accept_milli=1001;#assert !rc_valid_eval(be);
+    be=ev;be.observed_c1_milli_tok_s=-1;#assert !rc_valid_eval(be);
+
+    // Step-bytes and slot-state overflow branches
+    ov1:=m;ov1.kv_bytes_per_token=RC_MAX_BYTES;
+    #assert rc_compute_ceilings(ov1,hw,RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=2,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+    ov2:=m;ov2.recurrent_gdn_state_bytes=RC_MAX_BYTES/2+1;
+    #assert rc_compute_ceilings(ov2,hw,ev).status==RcStatus.overflow;
+    ov3:=m;ov3.kv_bytes_per_token=RC_MAX_BYTES/2;ov3.recurrent_gdn_state_bytes=RC_MAX_BYTES/4+1;
+    #assert rc_compute_ceilings(ov3,hw,RcEvalSpec.{draft_k=0,n_slots=1,ctx_tokens=1,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+    ov4:=m;ov4.recurrent_gdn_state_bytes=RC_MAX_BYTES/4;
+    #assert rc_compute_ceilings(ov4,hw,RcEvalSpec.{draft_k=0,n_slots=3,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+    ov5:=m;ov5.dense_trunk_bytes=RC_MAX_BYTES;ov5.target_lm_head_bytes=1;
+    #assert rc_compute_ceilings(ov5,hw,ev).status==RcStatus.overflow;
+    ov6:=m;ov6.dense_trunk_bytes=RC_MAX_BYTES;ov6.target_lm_head_bytes=0;
+    #assert rc_compute_ceilings(ov6,hw,ev).status==RcStatus.overflow;
+    ov7:=edge_m;ov7.dense_trunk_bytes=RC_MAX_BYTES-5;ov7.recurrent_gdn_state_bytes=3;
+    #assert rc_compute_ceilings(ov7,hw,ev).status==RcStatus.overflow;
+    ov8:=edge_m;ov8.draft_layer_bytes=RC_MAX_BYTES;ov8.draft_vocab_head_bytes=1;
+    #assert rc_compute_ceilings(ov8,hw,RcEvalSpec.{draft_k=1,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+    ov9:=edge_m;ov9.draft_layer_bytes=RC_MAX_BYTES/2+1;
+    #assert rc_compute_ceilings(ov9,hw,RcEvalSpec.{draft_k=2,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+    ov10:=edge_m;ov10.dense_trunk_bytes=RC_MAX_BYTES-10;ov10.draft_layer_bytes=11;
+    #assert rc_compute_ceilings(ov10,hw,RcEvalSpec.{draft_k=1,n_slots=1,ctx_tokens=0,expected_accept_milli=1000,observed_c1_milli_tok_s=0}).status==RcStatus.overflow;
+
+    // full_ctx_tokens * kv_bytes_per_token overflow when ctx_tokens == 0 in eval
+    ov11:=edge_m;ov11.kv_bytes_per_token=RC_MAX_BYTES/2+1;ov11.full_ctx_tokens=2;
+    #assert rc_compute_ceilings(ov11,hw,ee).status==RcStatus.overflow;
+    ov12:=edge_m;ov12.kv_bytes_per_token=RC_MAX_BYTES-5;ov12.full_ctx_tokens=1;ov12.recurrent_gdn_state_bytes=6;
+    // Wait: recurrent_gdn_state_bytes=6 gives gdn_rw=12 in step_bytes (< RC_MAX_BYTES), while kv_full + gdn = RC_MAX_BYTES + 1 -> slot_state overflow!
+    ov12.dense_trunk_bytes=1;
+    #assert rc_compute_ceilings(ov12,hw,ee).status==RcStatus.overflow;
+
+    // Insufficient GPU RAM & exact equality GPU RAM -> max_full_ctx_slots == 0
+    tight_hw:=hw;tight_hw.usable_gpu_bytes=m.static_gpu_weights_bytes;
+    #assert rc_compute_ceilings(m,tight_hw,ev).max_full_ctx_slots==0;
+    smaller_hw:=hw;smaller_hw.usable_gpu_bytes=m.static_gpu_weights_bytes-1;
+    #assert rc_compute_ceilings(m,smaller_hw,ev).max_full_ctx_slots==0;
+    one_slot_hw:=hw;one_slot_hw.usable_gpu_bytes=m.static_gpu_weights_bytes+279488224;
+    // Also test usable_gpu_bytes == static_gpu_weights_bytes when slot_state == 0 (edge_m):
+    #assert rc_compute_ceilings(edge_m,RcHardwareSpec.{measured_bw_mbs=1,measured_peak_gflops_4k=1,measured_sustained_gflops_8k=1,usable_gpu_bytes=1,fast_int8_prefill=false},ev).max_full_ctx_slots==0;
+    #assert rc_compute_ceilings(m,one_slot_hw,ev).max_full_ctx_slots==1;
+}

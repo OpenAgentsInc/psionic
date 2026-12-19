@@ -202,6 +202,23 @@ PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
                                   PmBuffer sf_buf, int64_t sf_off_bytes,
                                   PmBuffer y_f32_buf, int64_t y_off_bytes);
 
+/* ---- SYB-01 (`psionic#1282`): Hardware Copy-Bandwidth & Sustained GEMM Roofline Microprobe ---- */
+typedef struct {
+    int     ok;
+    char    device_name[128];
+    char    gemm_source[32];    /* "m5_matmul2d_f16" or "simdgroup_f16" */
+    int64_t copy_bytes;         /* Per-buffer D2D copy bytes (1 GiB default; 2x traffic/iter) */
+    int64_t usable_gpu_bytes;   /* Usable Metal working-set / UMA budget in bytes */
+    double  bandwidth_gbs;      /* Median 5-iter D2D copy bandwidth in GB/s (10^9 B/s) */
+    double  peak_tflops_4k;     /* Median 5-iter 4096^3 FP16->FP32 GEMM in TFLOP/s (10^12 FLOP/s) */
+    double  sustained_tflops_8k;/* Median 5-iter 8192^3 FP16->FP32 GEMM in TFLOP/s (10^12 FLOP/s) */
+    double  probe_ms;           /* End-to-end probe wall time in milliseconds */
+    char    error[256];
+} PmRooflineProbe;
+
+/* Run on-device 1 GiB D2D copy + 4096^3 / 8192^3 FP16 GEMM microprobe under /tmp/psionic-metal-heavy.lock. */
+PmStatus pm_probe_roofline(PmRooflineProbe *out);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in metal-host.m: pm_wait (~5.8 KiB),

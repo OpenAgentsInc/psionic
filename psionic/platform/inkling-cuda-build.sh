@@ -11415,6 +11415,7 @@ else
 #load "$repo/psionic/lib/inkling-loop.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
+#load "$repo/psionic/lib/roofline-ceiling.coax";
 EOF
   psionic_coax_emit "$out/inkling-coax-bundle.notes.jsonl" "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
   psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
@@ -11426,6 +11427,7 @@ EOF
     "$repo/psionic/lib/inkling-loop.coax" \
     "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
     "$repo/psionic/lib/qwen4/tool-parse.coax" \
+    "$repo/psionic/lib/roofline-ceiling.coax" \
     "$repo/psionic/lib/batch-coax.coax"
   psionic_copy_trust_receipt "$out/psionic-inkling-serve$ink_exe.trust.json" "$out/psionic-inkling-cli$ink_exe.trust.json"
 fi
@@ -11435,7 +11437,7 @@ if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -DPSIONIC_HAS_ROOFLINE_COAX=1 -I"$here" -I"$out/obj")
 compat_objs=()
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"

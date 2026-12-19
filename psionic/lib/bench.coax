@@ -38,6 +38,7 @@ BN_VARS :: 8;
 BnRun :: struct {v:[8]u64;}
 BnVerdict :: enum u8 {none;refused;repeat;better;worse;within;unmeasured;}
 BnCall :: struct {verdict:BnVerdict;changed:int;}
+BnPromoteVerdict :: enum u8 {promote;bad_input;req_failed;insufficient_reps;below_controls;secondary_regression;}
 
 BN_REQUESTS_MAX :: 4096;
 BN_TIMES_MAX :: 16384;
@@ -467,3 +468,138 @@ bn_compare :: (base:BnRun,repeat:BnRun,cand:BnRun,b:BnStats,r:BnStats,c:BnStats,
     return call;
 }
 // book:end compare
+
+// SYB-02 (#14880): Interleaved ctl_pre -> cand -> ctl_post promotion gate.
+// Promotes only when all three waves succeeded with >= 6 answered reps and zero
+// failures/refusals, cand P50 user_milli strictly beats BOTH neighboring controls
+// (rejecting monotonic thermal drift such as 50 -> 52 -> 54), and no secondary
+// metric (total_milli, P50 TTFT, P50 E2E) regresses by more than max_regress_permille.
+bn_promote_interleaved :: (ctl_pre:BnSummary,cand:BnSummary,ctl_post:BnSummary,max_regress_permille:int)->BnPromoteVerdict #export_c #effects(all) {
+    if max_regress_permille<0 || max_regress_permille>999 {return BnPromoteVerdict.bad_input;}
+    if ctl_pre.status!=BnStatus.ok || cand.status!=BnStatus.ok || ctl_post.status!=BnStatus.ok {return BnPromoteVerdict.bad_input;}
+    if ctl_pre.failed>0 || ctl_pre.refused>0 || cand.failed>0 || cand.refused>0 || ctl_post.failed>0 || ctl_post.refused>0 {
+        return BnPromoteVerdict.req_failed;
+    }
+    if ctl_pre.ok<6 || cand.ok<6 || ctl_post.ok<6 {return BnPromoteVerdict.insufficient_reps;}
+    if ctl_pre.user_milli.n<6 || cand.user_milli.n<6 || ctl_post.user_milli.n<6 {return BnPromoteVerdict.bad_input;}
+    pre_p50:=ctl_pre.user_milli.p[0];
+    cand_p50:=cand.user_milli.p[0];
+    post_p50:=ctl_post.user_milli.p[0];
+    if pre_p50<=0 || cand_p50<=0 || post_p50<=0 {return BnPromoteVerdict.bad_input;}
+    if cand_p50<=pre_p50 || cand_p50<=post_p50 {return BnPromoteVerdict.below_controls;}
+
+    // Secondary 1 (higher is better): aggregate total_milli vs worse of the two controls.
+    min_ctl_total:=ifx ctl_pre.total_milli<ctl_post.total_milli then ctl_pre.total_milli else ctl_post.total_milli; // mutant: equivalent — min(a, b) is identical under < and <= when a == b
+    if min_ctl_total>0 && cand.total_milli*1000<min_ctl_total*(1000-max_regress_permille) {
+        return BnPromoteVerdict.secondary_regression;
+    }
+    // Secondary 2 (lower is better): P50 TTFT vs slower of the two controls.
+    max_ctl_ttft:=ifx ctl_pre.ttft.p[0]>ctl_post.ttft.p[0] then ctl_pre.ttft.p[0] else ctl_post.ttft.p[0]; // mutant: equivalent — max(a, b) is identical under > and >= when a == b
+    if max_ctl_ttft>0 && cand.ttft.p[0]*1000>max_ctl_ttft*(1000+max_regress_permille) {
+        return BnPromoteVerdict.secondary_regression;
+    }
+    // Secondary 3 (lower is better): P50 E2E vs slower of the two controls.
+    max_ctl_e2e:=ifx ctl_pre.e2e.p[0]>ctl_post.e2e.p[0] then ctl_pre.e2e.p[0] else ctl_post.e2e.p[0]; // mutant: equivalent — max(a, b) is identical under > and >= when a == b
+    if max_ctl_e2e>0 && cand.e2e.p[0]*1000>max_ctl_e2e*(1000+max_regress_permille) {
+        return BnPromoteVerdict.secondary_regression;
+    }
+    return BnPromoteVerdict.promote;
+}
+
+bn_t_summary :: (ok_n:int,p50_milli:int,total_milli:int,ttft_us:int,e2e_us:int)->BnSummary #effects(all) {
+    s:=BnSummary.{status=BnStatus.ok,ok=ok_n,total_milli=total_milli};
+    s.user_milli.n=ok_n;s.user_milli.p[0]=p50_milli;
+    s.ttft.p[0]=ttft_us;
+    s.e2e.p[0]=e2e_us;
+    return s;
+}
+
+#test "bn_promote_interleaved rejects drift, low reps, failures, and >3% secondary regressions" {
+    pre:=bn_t_summary(6,50000,50000,10000,200000);
+    post:=bn_t_summary(6,54000,54000,10000,200000);
+    // Monotonic drift 50 -> 52 -> 54: cand beats pre but not post -> below_controls.
+    drift:=bn_t_summary(6,52000,52000,10000,200000);
+    #assert bn_promote_interleaved(pre,drift,post,30)==BnPromoteVerdict.below_controls;
+    #assert bn_promote_interleaved(post,drift,pre,30)==BnPromoteVerdict.below_controls;
+    // Exact tie with either control -> below_controls (strict > required).
+    tie_post:=bn_t_summary(6,54000,54000,10000,200000);
+    #assert bn_promote_interleaved(pre,tie_post,post,30)==BnPromoteVerdict.below_controls;
+    tie_pre:=bn_t_summary(6,54000,54000,10000,200000);
+    #assert bn_promote_interleaved(tie_pre,tie_pre,pre,30)==BnPromoteVerdict.below_controls;
+
+    // Genuine win above both controls with <= 3.0% (30 permille) secondary variance -> promote.
+    win:=bn_t_summary(6,54001,48500,10300,206000);
+    #assert bn_promote_interleaved(pre,win,post,30)==BnPromoteVerdict.promote;
+    #assert bn_promote_interleaved(post,win,pre,30)==BnPromoteVerdict.promote;
+    #assert bn_promote_interleaved(pre,win,post,0)==BnPromoteVerdict.secondary_regression;
+    win_exact0:=bn_t_summary(6,54001,50000,10000,200000);
+    #assert bn_promote_interleaved(pre,win_exact0,post,0)==BnPromoteVerdict.promote;
+    #assert bn_promote_interleaved(pre,win_exact0,post,999)==BnPromoteVerdict.promote;
+
+    // Secondary regression boundaries (30 permille = 3.0%).
+    bad_tot:=bn_t_summary(6,55000,48499,10000,200000); // 48499 < 50000 * 970 / 1000 = 48500
+    #assert bn_promote_interleaved(pre,bad_tot,post,30)==BnPromoteVerdict.secondary_regression;
+    bad_ttft:=bn_t_summary(6,55000,55000,10301,200000); // 10301 > 10000 * 1030 / 1000 = 10300
+    #assert bn_promote_interleaved(pre,bad_ttft,post,30)==BnPromoteVerdict.secondary_regression;
+    // Asymmetric controls for ttft and e2e: max of (pre, post) governs.
+    pre_slow:=bn_t_summary(6,50000,50000,12000,250000);
+    ok_vs_slow:=bn_t_summary(6,55000,50000,12360,257500);
+    #assert bn_promote_interleaved(pre_slow,ok_vs_slow,post,30)==BnPromoteVerdict.promote;
+    #assert bn_promote_interleaved(post,ok_vs_slow,pre_slow,30)==BnPromoteVerdict.promote;
+    bad_vs_slow_ttft:=bn_t_summary(6,55000,50000,12361,250000);
+    #assert bn_promote_interleaved(pre_slow,bad_vs_slow_ttft,post,30)==BnPromoteVerdict.secondary_regression;
+    bad_e2e:=bn_t_summary(6,55000,55000,10000,206001);
+    #assert bn_promote_interleaved(pre,bad_e2e,post,30)==BnPromoteVerdict.secondary_regression;
+    bad_vs_slow_e2e:=bn_t_summary(6,55000,50000,12000,257501);
+    #assert bn_promote_interleaved(post,bad_vs_slow_e2e,pre_slow,30)==BnPromoteVerdict.secondary_regression;
+    // Ensure p[0] (median), never p[1], is read across all 3 summaries:
+    p1_trap_pre:=pre;p1_trap_pre.user_milli.p[1]=999999;p1_trap_pre.ttft.p[1]=1;p1_trap_pre.e2e.p[1]=1;
+    p1_trap_post:=post;p1_trap_post.user_milli.p[1]=999999;p1_trap_post.ttft.p[1]=1;p1_trap_post.e2e.p[1]=1;
+    p1_trap_win:=win;p1_trap_win.user_milli.p[1]=1;p1_trap_win.ttft.p[1]=999999;p1_trap_win.e2e.p[1]=999999;
+    #assert bn_promote_interleaved(p1_trap_pre,p1_trap_win,p1_trap_post,30)==BnPromoteVerdict.promote;
+
+    // Zero secondary baselines skip unmeasured guard cleanly (including negative sentinel cand.total_milli);
+    // unit secondary baselines (1) still enforce regression checks.
+    zero_sec_ctl:=bn_t_summary(6,50000,0,0,0);
+    zero_sec_cand:=bn_t_summary(6,55000,-1,100,100);
+    #assert bn_promote_interleaved(zero_sec_ctl,zero_sec_cand,zero_sec_ctl,30)==BnPromoteVerdict.promote;
+    unit_sec_ctl:=bn_t_summary(6,1,1,1,1);
+    unit_win:=bn_t_summary(6,2,1,1,1);
+    #assert bn_promote_interleaved(unit_sec_ctl,unit_win,unit_sec_ctl,0)==BnPromoteVerdict.promote;
+    #assert bn_promote_interleaved(unit_win,unit_sec_ctl,unit_win,0)==BnPromoteVerdict.below_controls;
+    #assert bn_promote_interleaved(unit_sec_ctl,bn_t_summary(6,2,0,1,1),unit_sec_ctl,0)==BnPromoteVerdict.secondary_regression;
+    #assert bn_promote_interleaved(unit_sec_ctl,bn_t_summary(6,2,1,2,1),unit_sec_ctl,0)==BnPromoteVerdict.secondary_regression;
+    #assert bn_promote_interleaved(unit_sec_ctl,bn_t_summary(6,2,1,1,2),unit_sec_ctl,0)==BnPromoteVerdict.secondary_regression;
+
+    // Input, failure, refusal, and rep-count rejections.
+    #assert bn_promote_interleaved(pre,win,post,-1)==BnPromoteVerdict.bad_input;
+    #assert bn_promote_interleaved(pre,win,post,1000)==BnPromoteVerdict.bad_input;
+    bad_st:=pre;bad_st.status=BnStatus.shape;
+    #assert bn_promote_interleaved(bad_st,win,post,30)==BnPromoteVerdict.bad_input;
+    #assert bn_promote_interleaved(pre,bad_st,post,30)==BnPromoteVerdict.bad_input;
+    #assert bn_promote_interleaved(pre,win,bad_st,30)==BnPromoteVerdict.bad_input;
+
+    f1:=pre;f1.failed=1;#assert bn_promote_interleaved(f1,win,post,30)==BnPromoteVerdict.req_failed;
+    r1:=pre;r1.refused=1;#assert bn_promote_interleaved(r1,win,post,30)==BnPromoteVerdict.req_failed;
+    f2:=win;f2.failed=1;#assert bn_promote_interleaved(pre,f2,post,30)==BnPromoteVerdict.req_failed;
+    r2:=win;r2.refused=1;#assert bn_promote_interleaved(pre,r2,post,30)==BnPromoteVerdict.req_failed;
+    f3:=post;f3.failed=1;#assert bn_promote_interleaved(pre,win,f3,30)==BnPromoteVerdict.req_failed;
+    r3:=post;r3.refused=1;#assert bn_promote_interleaved(pre,win,r3,30)==BnPromoteVerdict.req_failed;
+
+    rep5:=bn_t_summary(5,50000,50000,10000,200000);
+    rep5_win:=bn_t_summary(5,56000,56000,10000,200000);
+    #assert bn_promote_interleaved(rep5,win,post,30)==BnPromoteVerdict.insufficient_reps;
+    #assert bn_promote_interleaved(pre,rep5_win,post,30)==BnPromoteVerdict.insufficient_reps;
+    #assert bn_promote_interleaved(pre,win,rep5,30)==BnPromoteVerdict.insufficient_reps;
+
+    low_n:=pre;low_n.user_milli.n=5;
+    #assert bn_promote_interleaved(low_n,win,post,30)==BnPromoteVerdict.bad_input;
+    low_n_c:=win;low_n_c.user_milli.n=5;
+    #assert bn_promote_interleaved(pre,low_n_c,post,30)==BnPromoteVerdict.bad_input;
+    low_n_p:=post;low_n_p.user_milli.n=5;
+    #assert bn_promote_interleaved(pre,win,low_n_p,30)==BnPromoteVerdict.bad_input;
+
+    z_pre:=pre;z_pre.user_milli.p[0]=0;#assert bn_promote_interleaved(z_pre,win,post,30)==BnPromoteVerdict.bad_input;
+    z_cand:=win;z_cand.user_milli.p[0]=0;#assert bn_promote_interleaved(pre,z_cand,post,30)==BnPromoteVerdict.bad_input;
+    z_post:=post;z_post.user_milli.p[0]=0;#assert bn_promote_interleaved(pre,win,z_post,30)==BnPromoteVerdict.bad_input;
+}
