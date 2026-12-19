@@ -2122,11 +2122,11 @@ PmStatus pm_sync_queues(void) {
 enum {
     PM_M5_K_PROBE = 0,
     PM_M5_K_CVT   = 1,
-    /* 7 weight kinds x 4 NB tile sizes {16, 32, 64, 128} = 28 kernels */
+    /* 8 weight kinds x 4 NB tile sizes {16, 32, 64, 128} = 32 kernels */
     PM_M5_K_MM_BASE = 2,
     /* 5 f32-reference kernels (NB=32 for BF16, Q8S, Q4_K, Q6_K, Q4S4) used by on-device self-test */
-    PM_M5_K_REF_BASE = 30,
-    PM_M5_K_COUNT = 35
+    PM_M5_K_REF_BASE = 34,
+    PM_M5_K_COUNT = 39
 };
 
 static const char *const PM_M5_KERNEL_NAMES[PM_M5_K_COUNT] = {
@@ -2139,6 +2139,7 @@ static const char *const PM_M5_KERNEL_NAMES[PM_M5_K_COUNT] = {
     "pm_m5_mm_q6k_16",   "pm_m5_mm_q6k_32",   "pm_m5_mm_q6k_64",   "pm_m5_mm_q6k_128",
     "pm_m5_mm_q4s4_16",  "pm_m5_mm_q4s4_32",  "pm_m5_mm_q4s4_64",  "pm_m5_mm_q4s4_128",
     "pm_m5_mm_q6s4_16",  "pm_m5_mm_q6s4_32",  "pm_m5_mm_q6s4_64",  "pm_m5_mm_q6s4_128",
+    "pm_m5_mm_i4b_16",   "pm_m5_mm_i4b_32",   "pm_m5_mm_i4b_64",   "pm_m5_mm_i4b_128",
     "pm_m5_ref_bf16_32", "pm_m5_ref_q8s_32",  "pm_m5_ref_q4k_32",  "pm_m5_ref_q6k_32",  "pm_m5_ref_q4s4_32"
 };
 
@@ -2464,9 +2465,10 @@ static const char PM_M5_MSL_SOURCE[] =
 "\n"
 "template <int WT>\n"
 "static inline void pm_m5_load_w32(\n"
-"        device const uchar *w1_raw, device const half *w2_f16,\n"
+"        device const uchar *w1_raw, device const half *w2_f16, int64_t w2_mn_stride,\n"
 "        int rows, int cols, int ra, int s, ushort tid,\n"
 "        threadgroup uchar *stage_bytes) {\n"
+"    if constexpr (WT != 7) (void)w2_mn_stride;\n"
 "    if constexpr (WT == 0) {\n"
 "        // PM_M5_WT_BF16: packed bfloat2 words [rows, cols/2]\n"
 "        threadgroup bfloat *sa = (threadgroup bfloat *)stage_bytes;\n"
@@ -2572,7 +2574,7 @@ static const char PM_M5_MSL_SOURCE[] =
 "                d4[g * 2 + 0] = half4(q03 * s_val - m_val);\n"
 "                d4[g * 2 + 1] = half4(q47 * s_val - m_val);\n"
 "            }\n"
-"        } else {\n"
+"        } else if constexpr (WT == 6) {\n"
 "            // PM_M5_WT_Q6S4: planar 4x256 (212-u32) tiles\n"
 "            int sb = s >> 3, j = s & 7;\n"
 "            int64_t rg4 = gr >> 2; int dr = gr & 3;\n"
@@ -2600,6 +2602,20 @@ static const char PM_M5_MSL_SOURCE[] =
 "                d4[g * 2 + 0] = half4(q03 * dsc);\n"
 "                d4[g * 2 + 1] = half4(q47 * dsc);\n"
 "            }\n"
+"        } else {\n"
+"            // PM_M5_WT_I4B: M5 int4b_format nibbles [rows, cols/2], w2_f16 = w_ds, w2_f16 + w2_mn_stride = w_mn\n"
+"            int64_t blk = (int64_t)gr * (cols >> 5) + s;\n"
+"            float dv = float(w2_f16[blk]);\n"
+"            float mv = (w2_mn_stride > 1) ? float(w2_f16[w2_mn_stride + blk]) : 0.0f;\n"
+"            uint2 pk = *(device const uint2 *)(w1_raw + (int64_t)gr * (cols >> 1) + s * 16 + kc * 8);\n"
+"            int4 b0 = int4(as_type<char4>(pk.x));\n"
+"            int4 l0 = (b0 << 28) >> 28, h0 = b0 >> 4;\n"
+"            d4[0] = half4(fma(float(l0.x), dv, -mv), fma(float(h0.x), dv, -mv), fma(float(l0.y), dv, -mv), fma(float(h0.y), dv, -mv));\n"
+"            d4[1] = half4(fma(float(l0.z), dv, -mv), fma(float(h0.z), dv, -mv), fma(float(l0.w), dv, -mv), fma(float(h0.w), dv, -mv));\n"
+"            int4 b1 = int4(as_type<char4>(pk.y));\n"
+"            int4 l1 = (b1 << 28) >> 28, h1 = b1 >> 4;\n"
+"            d4[2] = half4(fma(float(l1.x), dv, -mv), fma(float(h1.x), dv, -mv), fma(float(l1.y), dv, -mv), fma(float(h1.y), dv, -mv));\n"
+"            d4[3] = half4(fma(float(l1.z), dv, -mv), fma(float(h1.z), dv, -mv), fma(float(l1.w), dv, -mv), fma(float(h1.w), dv, -mv));\n"
 "        }\n"
 "    }\n"
 "}\n"
@@ -2636,7 +2652,7 @@ static const char PM_M5_MSL_SOURCE[] =
 "    }\n"
 "    if ((tid & 31u) == 0u) sflag[sg] = f ? 1u : 0u;\n"
 "\n"
-"    pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, rows, cols, ra, 0, tid, (threadgroup uchar *)stage0);\n"
+"    pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, args.w2_cnt, rows, cols, ra, 0, tid, (threadgroup uchar *)stage0);\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "\n"
 "    bool use_f32 = FORCE_F32 || ((sflag[0] | sflag[1] | sflag[2] | sflag[3]) != 0u);\n"
@@ -2660,7 +2676,7 @@ static const char PM_M5_MSL_SOURCE[] =
 "            threadgroup WElem *cur_s = ((s & 1) == 0) ? stage0 : stage1;\n"
 "            threadgroup WElem *nxt_s = ((s & 1) == 0) ? stage1 : stage0;\n"
 "            if (s + 1 < S) {\n"
-"                pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, rows, cols, ra, s + 1, tid, (threadgroup uchar *)nxt_s);\n"
+"                pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, args.w2_cnt, rows, cols, ra, s + 1, tid, (threadgroup uchar *)nxt_s);\n"
 "            }\n"
 "            TA  tA(cur_s, dextents<int32_t, 2>(32, NRA), array<int32_t, 2>({1, 32}));\n"
 "            TBH tB((device half *)(args.xh_ptr + (uint64_t)rb * (uint64_t)cols + s * 32),\n"
@@ -2688,7 +2704,7 @@ static const char PM_M5_MSL_SOURCE[] =
 "            threadgroup WElem *cur_s = ((s & 1) == 0) ? stage0 : stage1;\n"
 "            threadgroup WElem *nxt_s = ((s & 1) == 0) ? stage1 : stage0;\n"
 "            if (s + 1 < S) {\n"
-"                pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, rows, cols, ra, s + 1, tid, (threadgroup uchar *)nxt_s);\n"
+"                pm_m5_load_w32<WT>(args.w1_ptr, args.w2_ptr, args.w2_cnt, rows, cols, ra, s + 1, tid, (threadgroup uchar *)nxt_s);\n"
 "            }\n"
 "            TA  tA(cur_s, dextents<int32_t, 2>(32, NRA), array<int32_t, 2>({1, 32}));\n"
 "            TBF tB((device float *)(args.x_ptr + (uint64_t)rb * (uint64_t)cols + s * 32),\n"
@@ -2739,6 +2755,10 @@ static const char PM_M5_MSL_SOURCE[] =
 "PM_M5_DEF_MM(pm_m5_mm_q6s4_32,  6,  32, false)\n"
 "PM_M5_DEF_MM(pm_m5_mm_q6s4_64,  6,  64, false)\n"
 "PM_M5_DEF_MM(pm_m5_mm_q6s4_128, 6, 128, false)\n"
+"PM_M5_DEF_MM(pm_m5_mm_i4b_16,   7,  16, false)\n"
+"PM_M5_DEF_MM(pm_m5_mm_i4b_32,   7,  32, false)\n"
+"PM_M5_DEF_MM(pm_m5_mm_i4b_64,   7,  64, false)\n"
+"PM_M5_DEF_MM(pm_m5_mm_i4b_128,  7, 128, false)\n"
 "\n"
 "PM_M5_DEF_MM(pm_m5_ref_bf16_32, 0,  32, true)\n"
 "PM_M5_DEF_MM(pm_m5_ref_q8s_32,  1,  32, true)\n"
@@ -2873,9 +2893,36 @@ static PmStatus pm_m5_ensure_selftest_kernels_locked(double *compile_ms_out) {
 int pm_m5_can_mm_tf32_f16(PmM5WeightKind wkind, int rows, int cols, int n_tok) {
     if (!pm_m5_tensorops_verified()) return 0;
     if (rows <= 0 || cols < 32 || n_tok <= 0) return 0;
-    if ((int)wkind < PM_M5_WT_BF16 || (int)wkind > PM_M5_WT_Q6S4) return 0;
-    int align_mask = (wkind >= PM_M5_WT_Q4_K) ? 255 : 31;
+    if ((int)wkind < PM_M5_WT_BF16 || (int)wkind > PM_M5_WT_I4B) return 0;
+    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : 31;
     return ((cols & align_mask) == 0) ? 1 : 0;
+}
+
+PmStatus pm_m5_prewarm_wkind(PmM5WeightKind wkind) {
+    if ((int)wkind < PM_M5_WT_BF16 || (int)wkind > PM_M5_WT_I4B) return PM_ARGUMENT;
+    if (!pm_m5_tensorops_verified()) return PM_OK;
+    pthread_mutex_lock(&pm_m5_mu);
+    int base = PM_M5_K_MM_BASE + (int)wkind * 4;
+    int need = 0;
+    const char *names[4];
+    int slots[4];
+    PmKernel outs[4];
+    for (int i = 0; i < 4; i++) {
+        if (!pm_m5_kernels[base + i]) {
+            names[need] = PM_M5_KERNEL_NAMES[base + i];
+            slots[need] = base + i;
+            need++;
+        }
+    }
+    PmStatus st = PM_OK;
+    if (need > 0 && pm_m5_module) {
+        st = pm_kernels_batch(pm_m5_module, names, need, outs);
+        if (st == PM_OK) {
+            for (int i = 0; i < need; i++) pm_m5_kernels[slots[i]] = outs[i];
+        }
+    }
+    pthread_mutex_unlock(&pm_m5_mu);
+    return st;
 }
 
 PmStatus pm_m5_encode_cvt_tf32_f16(PmBatch batch, int n_tok, int cols,
@@ -2944,11 +2991,11 @@ PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
                                   PmBuffer sf_buf, int64_t sf_off_bytes,
                                   PmBuffer y_f32_buf, int64_t y_off_bytes) {
     if (!batch || !w1_buf || !x_f32_buf || !xh_buf || !sf_buf || !y_f32_buf ||
-        rows <= 0 || cols < 32 || n_tok <= 0 || (int)wkind < 0 || (int)wkind > PM_M5_WT_Q6S4) {
+        rows <= 0 || cols < 32 || n_tok <= 0 || (int)wkind < 0 || (int)wkind > PM_M5_WT_I4B) {
         note("pm_m5_encode_mm_tf32_f16: malformed arguments");
         return PM_ARGUMENT;
     }
-    int align_mask = (wkind >= PM_M5_WT_Q4_K) ? 255 : 31;
+    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : 31;
     if ((cols & align_mask) != 0) {
         note("pm_m5_encode_mm_tf32_f16: unaligned cols=%d for wkind=%d", cols, (int)wkind);
         return PM_ARGUMENT;

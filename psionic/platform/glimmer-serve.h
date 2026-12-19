@@ -82,6 +82,16 @@ struct GlJVal {
         }
         return nullptr;
     }
+
+    std::string str_or(const char *key, const std::string &def_val) const {
+        const GlJVal *v = get(key);
+        return (v && v->type == GLJ_STR) ? v->sval : def_val;
+    }
+
+    int64_t int_or(const char *key, int64_t def_val) const {
+        const GlJVal *v = get(key);
+        return (v && v->type == GLJ_NUM) ? (int64_t)v->nval : def_val;
+    }
 };
 
 static void glj_append_utf8(std::string &out, uint32_t cp) {
@@ -685,7 +695,8 @@ static size_t gl_build_atem_prompt(
     const GlJVal *response_format,
     const std::string &reasoning_effort,
     std::vector<uint32_t> &out,
-    GlToolSchemaMap &schemas_out
+    GlToolSchemaMap &schemas_out,
+    bool system_only = false
 ) {
     out.clear();
     schemas_out.clear();
@@ -743,6 +754,7 @@ static size_t gl_build_atem_prompt(
     sys_block += "<|eot|>";
     gl_append_tokens(eng, sys_block, out);
     size_t static_prefix_len = out.size();
+    if (system_only) return static_prefix_len;
 
     std::string conv;
     if (messages && messages->type == GLJ_ARR) {
@@ -1516,19 +1528,89 @@ int main(int argc, char **argv) {
             }
         };
 
-        double d0 = gl_now_ms();
+    double d0 = gl_now_ms();
         int spec_steps = 0, spec_acc = 0;
         if (cli_max_tokens > 0) {
+            GlMetalInfo cinfo;
+            gl_metal_info(eng, &cinfo);
+            const bool use_spec_cli = (cinfo.draft_k > 0);
+#if defined(GL_HAS_COAX_CONFIG)
+            const int ng_cap = 16384;
+            std::vector<uint64_t> ng_keys(use_spec_cli ? 3 * ng_cap : 0, 0);
+            std::vector<uint32_t> ng_refs(use_spec_cli ? 3 * ng_cap : 0, 0);
+            std::vector<int32_t>  ctx_s32;
+            size_t idx_cur = 0;
+            int ng_cooldown = 0;
+            if (use_spec_cli) {
+                ctx_s32.reserve(prompt_toks.size() + (size_t)cli_max_tokens + 16);
+                for (uint32_t pt : prompt_toks) {
+                    ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM) ? -1 : (int32_t)pt);
+                }
+                int32_t dummy = 0;
+                coax_rv_s32 vtok = { ctx_s32.data(), (int64_t)ctx_s32.size() };
+                coax_rv_s32 voth = { &dummy, 0 };
+                coax_v_u64  vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                coax_v_u32  vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                (void)q4_ngram_index_span(vtok, voth, 0, (int64_t)ctx_s32.size(), false, vk, vr, ng_cap);
+                idx_cur = ctx_s32.size() > 5 ? ctx_s32.size() - 5 : 0;
+            }
+#endif
             uint32_t cur_tok = gl_metal_sample(eng, cli_temp, 0, 1.0f, 0.005f, &rng);
             bool stopped = em.on_token(cur_tok, eng);
             flush_cli();
             while (!stopped && em.completion_tokens < cli_max_tokens) {
                 int rem = cli_max_tokens - em.completion_tokens;
-                uint32_t out_toks[16] = {0};
+                uint32_t out_toks[128] = {0};
                 int acc = 0;
                 double step_gs = 0.0;
-                int n_new = gl_metal_step_spec(eng, cur_tok, rem, cli_temp, 0, 1.0f, 0.005f, &rng,
+                int n_new = 0;
+#if defined(GL_HAS_COAX_CONFIG)
+                uint32_t ext_drafts[127] = {0};
+                int n_ext = 0;
+                if (use_spec_cli && rem > 1) {
+                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                    int32_t dummy = 0, out8[8] = {0};
+                    coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };
+                    coax_rv_s32 vws  = { &dummy, 0 };
+                    coax_rv_u64 vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                    coax_rv_u32 vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                    coax_v_s32  vo   = { out8, 8 };
+                    coax_t_Q4NgramProposal pr = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, true, vo);
+                    if (pr.count == 0) {
+                        coax_t_Q4NgramProposal pr2 = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, false, vo);
+                        if (pr2.count > 0 && pr2.matched_n >= 4) pr = pr2;
+                    }
+                    bool allow_ng = (pr.count > 0) &&
+                        (pr.matched_n >= 4 || (!cinfo.dflash_ready && ng_cooldown == 0));
+                    if (allow_ng) {
+                        int cap_ext = (pr.matched_n >= 4) ? 127 : 15;
+                        int max_ext = std::min(cap_ext, rem - 1);
+                        int64_t mpos = pr.match_pos;
+                        int64_t lim = (int64_t)ctx_s32.size() - 1;
+                        while (n_ext < max_ext && mpos + 1 + n_ext < lim) {
+                            int32_t tk = ctx_s32[(size_t)(mpos + 1 + n_ext)];
+                            if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM) break;
+                            ext_drafts[n_ext++] = (uint32_t)tk;
+                        }
+                        if (n_ext > 15 && n_ext < 36) n_ext = 15;
+                        if (n_ext < 4 && n_ext < rem - 1) n_ext = 0;
+                    }
+                    ctx_s32.pop_back();
+                }
+                if (n_ext > 0) {
+                    n_new = gl_metal_step_ext_drafts(eng, cur_tok, ext_drafts, n_ext, cli_temp, 0, 1.0f, 0.005f,
+                                                     &rng, out_toks, &acc, &step_gs, err, sizeof(err));
+                    if (acc <= 1 && n_ext >= 4) ng_cooldown = 2;
+                    else if (acc >= 4) ng_cooldown = 0;
+                } else
+#endif
+                {
+#if defined(GL_HAS_COAX_CONFIG)
+                    if (ng_cooldown > 0) ng_cooldown--;
+#endif
+                    n_new = gl_metal_step_spec(eng, cur_tok, rem, cli_temp, 0, 1.0f, 0.005f, &rng,
                                                out_toks, &acc, &step_gs, err, sizeof(err));
+                }
                 if (n_new <= 0) {
                     fprintf(stderr, "\nerror: decode failed: %s\n", err);
                     break;
@@ -1536,20 +1618,37 @@ int main(int argc, char **argv) {
                 gsec += step_gs;
                 spec_steps++;
                 spec_acc += acc;
+                int committed_from_out = n_new - 1;
                 for (int k = 0; k < n_new; k++) {
                     bool done = em.on_token(out_toks[k], eng);
                     flush_cli();
                     if (done) {
-                        if (k < acc) gl_metal_trim_spec(eng, k);
+                        if (k < acc) { gl_metal_trim_spec(eng, k); committed_from_out = k; }
                         stopped = true;
                         break;
                     }
                     if (em.completion_tokens >= cli_max_tokens) {
-                        if (k + 1 < acc) gl_metal_trim_spec(eng, k + 1);
+                        if (k + 1 < acc) { gl_metal_trim_spec(eng, k + 1); committed_from_out = k + 1; }
                         stopped = true;
                         break;
                     }
                 }
+#if defined(GL_HAS_COAX_CONFIG)
+                if (use_spec_cli) {
+                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                    for (int j = 0; j < committed_from_out; j++) {
+                        uint32_t ot = out_toks[j];
+                        ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM) ? -1 : (int32_t)ot);
+                    }
+                    int32_t dummy = 0;
+                    coax_rv_s32 vtok = { ctx_s32.data(), (int64_t)ctx_s32.size() };
+                    coax_rv_s32 voth = { &dummy, 0 };
+                    coax_v_u64  vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                    coax_v_u32  vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                    (void)q4_ngram_index_span(vtok, voth, (int64_t)idx_cur, (int64_t)ctx_s32.size(), false, vk, vr, ng_cap);
+                    idx_cur = ctx_s32.size() > 5 ? ctx_s32.size() - 5 : 0;
+                }
+#endif
                 if (stopped) break;
                 cur_tok = out_toks[n_new - 1];
             }
@@ -1608,15 +1707,92 @@ int main(int argc, char **argv) {
                 boot_info.dflash_ready ? "ready" : "off", boot_info.draft_k);
     }
 
+    struct GlSnapLruEntry {
+        GlStateSnap          *snap;
+        std::vector<uint32_t> tokens;
+        uint64_t              last_used;
+        size_t                approx_bytes;
+    };
     std::mutex infer_mu;
     std::vector<uint32_t> cached_tokens;
-    std::vector<uint32_t> sys_snap_tokens;
-    GlStateSnap *sys_snap = nullptr;
+    std::vector<GlSnapLruEntry> snap_lru;
+    uint64_t snap_lru_clock = 1;
     std::atomic<uint64_t> req_seq{1};
     std::atomic<uint64_t> gpu_step_heartbeat{0};
     std::atomic<uint64_t> cache_dev_hits{0};
     std::atomic<uint64_t> cache_dev_toks{0};
     std::atomic<uint64_t> cache_evictions{0};
+
+    struct GlCorpusEntry {
+        std::string          corpus_id;
+        std::vector<int32_t> packed_tokens;
+        int                  token_count = 0;
+        int                  documents = 0;
+    };
+    std::mutex corpus_mu;
+    std::vector<GlCorpusEntry> ext_corpora;
+    std::vector<int32_t>       ext_flat_tokens;
+
+    auto rebuild_ext_flat_locked = [&]() {
+        size_t tot = 0;
+        for (const auto &c : ext_corpora) tot += c.packed_tokens.size();
+        ext_flat_tokens.clear();
+        ext_flat_tokens.reserve(tot);
+        for (const auto &c : ext_corpora) {
+            ext_flat_tokens.insert(ext_flat_tokens.end(), c.packed_tokens.begin(), c.packed_tokens.end());
+        }
+    };
+
+    auto snap_lru_put = [&](const uint32_t *toks_ptr, size_t n_toks) {
+        if (!toks_ptr || n_toks == 0 || gl_metal_pos(eng) != (int)n_toks) return;
+        for (auto &ent : snap_lru) {
+            if (ent.tokens.size() == n_toks &&
+                memcmp(ent.tokens.data(), toks_ptr, n_toks * sizeof(uint32_t)) == 0) {
+                ent.last_used = ++snap_lru_clock;
+                return;
+            }
+        }
+        GlStateSnap *ns = gl_metal_snap_save(eng);
+        if (!ns) return;
+        GlMetalInfo mi;
+        gl_metal_info(eng, &mi);
+        size_t per_glb_tok = (size_t)mi.n_global_layers * (size_t)mi.n_kv_heads * 128u * 4u;
+        size_t approx = 220ull * 1024ull * 1024ull + n_toks * per_glb_tok;
+        const size_t max_host_bytes = 512ull * 1024ull * 1024ull;
+        auto total_bytes = [&]() {
+            size_t s = 0;
+            for (const auto &e : snap_lru) s += e.approx_bytes;
+            return s;
+        };
+        while (!snap_lru.empty() && (snap_lru.size() >= 4 || total_bytes() + approx > max_host_bytes)) {
+            size_t victim = 0;
+            for (size_t i = 1; i < snap_lru.size(); i++) {
+                if (snap_lru[i].last_used < snap_lru[victim].last_used) victim = i;
+            }
+            gl_metal_snap_free(snap_lru[victim].snap);
+            snap_lru.erase(snap_lru.begin() + (ptrdiff_t)victim);
+            cache_evictions.fetch_add(1, std::memory_order_relaxed);
+        }
+        GlSnapLruEntry ne;
+        ne.snap = ns;
+        ne.tokens.assign(toks_ptr, toks_ptr + n_toks);
+        ne.last_used = ++snap_lru_clock;
+        ne.approx_bytes = approx;
+        snap_lru.push_back(std::move(ne));
+    };
+
+    auto snap_lru_best = [&](const std::vector<uint32_t> &ptoks, size_t max_len) -> GlSnapLruEntry * {
+        GlSnapLruEntry *best = nullptr;
+        for (auto &ent : snap_lru) {
+            size_t elen = ent.tokens.size();
+            if (elen == 0 || elen > max_len || elen > ptoks.size()) continue;
+            if (best && elen <= best->tokens.size()) continue;
+            if (memcmp(ptoks.data(), ent.tokens.data(), elen * sizeof(uint32_t)) == 0) {
+                best = &ent;
+            }
+        }
+        return best;
+    };
 
     struct PrefillPingCtx {
         int fd;
@@ -1707,9 +1883,9 @@ int main(int argc, char **argv) {
                     "\"gpu_allocated_mb\":%lld,\"ple_mmap_mb\":0,\"estimated_device_inf_mb\":%lld,\"estimated_host_inf_mb\":0,"
                     "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d},"
                     "\"capacities\":{\"max_ctx\":%d,\"max_slots\":1,\"kv_cache_tokens\":%d,"
-                    "\"qsa_slots\":0,\"gdn_slots\":0,\"swa_slots\":1,\"prefix_slots\":1},"
-                    "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":false,"
-                    "\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
+                    "\"qsa_slots\":0,\"gdn_slots\":0,\"swa_slots\":1,\"prefix_slots\":4},"
+                    "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":true,"
+                    "\"prefix_prewarm\":true,\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
                     "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s},"
                     "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
                     "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
@@ -1830,6 +2006,370 @@ int main(int argc, char **argv) {
                 return;
             }
 
+            if (method == "POST" && (path == "/v1/prefix-prewarm" || path == "/v1/prefix/prewarm" || path == "/prefix-prewarm")) {
+                GlJVal root;
+                GlJParser jp{body.data(), body.size(), 0};
+                if (!jp.parse_value(root) || root.type != GLJ_OBJ) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid JSON body\"}}");
+                    close(cfd);
+                    return;
+                }
+                const GlJVal *msgs = root.get("messages");
+                const GlJVal *tools = root.get("tools");
+                const GlJVal *resp_fmt = root.get("response_format");
+                bool sys_only = true;
+                if (const GlJVal *so = root.get("system_only")) {
+                    if (so->type == GLJ_BOOL) sys_only = so->bval;
+                }
+                /* If caller sent only system/developer messages (e.g. Psionic Code prewarmPrefix),
+                   force sys_only = true so we do not append <|start|>assistant prematurely! */
+                if (!sys_only && msgs && msgs->type == GLJ_ARR) {
+                    bool has_non_sys = false;
+                    for (const auto &m : msgs->arr) {
+                        const GlJVal *rv = m.get("role");
+                        std::string role = (rv && rv->type == GLJ_STR) ? rv->sval : "";
+                        if (role != "system" && role != "developer") {
+                            has_non_sys = true;
+                            break;
+                        }
+                    }
+                    if (!has_non_sys) sys_only = true;
+                }
+                std::string effort = default_effort;
+                if (const GlJVal *ev = root.get("reasoning_effort")) {
+                    if (ev->type == GLJ_STR && !ev->sval.empty()) effort = ev->sval;
+                }
+                std::vector<uint32_t> prompt_toks;
+                GlToolSchemaMap req_schemas;
+                (void)gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only);
+                if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid prewarm prefix\"}}");
+                    close(cfd);
+                    return;
+                }
+                double t0 = gl_now_ms();
+                int cached_hit = 0;
+                char perr[256] = {0};
+                int frc = 0;
+                {
+                    std::lock_guard<std::mutex> lock(infer_mu);
+                    if (!cached_tokens.empty()) {
+                        size_t max_lcp = std::min(cached_tokens.size(), prompt_toks.size());
+                        size_t lcp = 0;
+                        while (lcp < max_lcp && cached_tokens[lcp] == prompt_toks[lcp]) lcp++;
+                        int cur_pos = gl_metal_pos(eng);
+                        if (lcp > 0 && cur_pos == (int)cached_tokens.size() && (cur_pos - (int)lcp) <= 2048) {
+                            if ((int)lcp < cur_pos) {
+                                gl_metal_rewind_within_swa(eng, (int)lcp);
+                                cached_tokens.resize(lcp);
+                            }
+                            if (gl_metal_pos(eng) == (int)lcp) cached_hit = (int)lcp;
+                        }
+                    }
+                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, prompt_toks.size())) {
+                        if ((int)best->tokens.size() > cached_hit && gl_metal_snap_restore(eng, best->snap) == 0) {
+                            best->last_used = ++snap_lru_clock;
+                            cached_hit = (int)best->tokens.size();
+                            cached_tokens = best->tokens;
+                        }
+                    }
+                    if (cached_hit == 0) {
+                        gl_metal_reset(eng);
+                        cached_tokens.clear();
+                    }
+                    if (cached_hit > 0) {
+                        cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                        cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
+                    }
+                    int to_prefill = (int)prompt_toks.size() - cached_hit;
+                    if (to_prefill > 0) {
+                        PrefillPingCtx pctx{cfd, false, true};
+                        double gsec = 0.0;
+                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, 0,
+                                                  prefill_ping, &pctx, &gsec, perr, sizeof(perr));
+                        if (frc == 0) {
+                            gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                            cached_tokens = prompt_toks;
+                            snap_lru_put(prompt_toks.data(), prompt_toks.size());
+                        } else {
+                            gl_metal_reset(eng);
+                            cached_tokens.clear();
+                        }
+                    } else {
+                        snap_lru_put(prompt_toks.data(), prompt_toks.size());
+                    }
+                }
+                if (frc != 0) {
+                    gl_http_send_json(cfd, 500, "Internal Server Error",
+                        std::string("{\"ok\":false,\"error\":\"") + perr + "\"}");
+                    close(cfd);
+                    return;
+                }
+                char rbuf[512];
+                snprintf(rbuf, sizeof(rbuf),
+                    "{\"ok\":true,\"warmed\":true,\"prompt_tokens\":%zu,\"cached_tokens\":%d,\"elapsed_ms\":%.2f,\"prefix_slots\":%zu}",
+                    prompt_toks.size(), cached_hit, gl_now_ms() - t0, snap_lru.size());
+                gl_http_send_json(cfd, 200, "OK", rbuf);
+                close(cfd);
+                return;
+            }
+
+            if (method == "POST" && (path == "/v1/cache/flush" || path == "/flush_cache")) {
+                {
+                    std::lock_guard<std::mutex> lock(infer_mu);
+                    gl_metal_reset(eng);
+                    cached_tokens.clear();
+                    for (auto &ent : snap_lru) gl_metal_snap_free(ent.snap);
+                    snap_lru.clear();
+                }
+                gl_http_send_json(cfd, 200, "OK", "{\"ok\":true,\"flushed\":true}");
+                close(cfd);
+                return;
+            }
+
+            if (method == "GET" && (path == "/v1/corpus/list" || path == "/list_external_corpora")) {
+                std::string j = "{\"ok\":true,\"corpora\":[";
+                int tot_toks = 0;
+                {
+                    std::lock_guard<std::mutex> lk(corpus_mu);
+                    for (size_t i = 0; i < ext_corpora.size(); i++) {
+                        if (i > 0) j += ",";
+                        std::string eid;
+                        glj_escape(eid, ext_corpora[i].corpus_id);
+                        char eb[256];
+                        snprintf(eb, sizeof(eb), "{\"corpus_id\":\"%s\",\"token_count\":%d,\"documents\":%d}",
+                                 eid.c_str(), ext_corpora[i].token_count, ext_corpora[i].documents);
+                        j += eb;
+                        tot_toks += ext_corpora[i].token_count;
+                    }
+                }
+                char tb[64];
+                snprintf(tb, sizeof(tb), "],\"total_tokens\":%d}", tot_toks);
+                j += tb;
+                gl_http_send_json(cfd, 200, "OK", j);
+                close(cfd);
+                return;
+            }
+
+            if (method == "POST" && (path == "/v1/corpus/remove" || path == "/remove_external_corpus")) {
+                GlJVal root;
+                GlJParser jp{body.data(), body.size(), 0};
+                if (!jp.parse_value(root) || root.type != GLJ_OBJ) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid JSON body\"}}");
+                    close(cfd);
+                    return;
+                }
+                std::string cid = root.str_or("corpus_id", root.str_or("id", ""));
+                if (cid.empty()) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"corpus_id is required\"}}");
+                    close(cfd);
+                    return;
+                }
+                bool removed = false;
+                {
+                    std::lock_guard<std::mutex> lk(corpus_mu);
+                    for (auto it = ext_corpora.begin(); it != ext_corpora.end(); ++it) {
+                        if (it->corpus_id == cid) {
+                            ext_corpora.erase(it);
+                            removed = true;
+                            break;
+                        }
+                    }
+                    if (removed) rebuild_ext_flat_locked();
+                }
+                std::string eid;
+                glj_escape(eid, cid);
+                char rb[512];
+                snprintf(rb, sizeof(rb), "{\"ok\":true,\"status\":\"ok\",\"corpus_id\":\"%s\",\"removed\":%s}",
+                         eid.c_str(), removed ? "true" : "false");
+                gl_http_send_json(cfd, 200, "OK", rb);
+                close(cfd);
+                return;
+            }
+
+            if ((method == "POST" || method == "GET") &&
+                (path == "/v1/corpus/add" || path == "/add_external_corpus" || path == "/v1/workspace-context")) {
+                if (method == "GET") {
+                    int tot_toks = 0, tot_docs = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(corpus_mu);
+                        for (const auto &c : ext_corpora) { tot_toks += c.token_count; tot_docs += c.documents; }
+                    }
+                    char wb[256];
+                    snprintf(wb, sizeof(wb), "{\"ok\":true,\"snippets\":%d,\"tokens\":%d}", tot_docs, tot_toks);
+                    gl_http_send_json(cfd, 200, "OK", wb);
+                    close(cfd);
+                    return;
+                }
+                GlJVal root;
+                GlJParser jp{body.data(), body.size(), 0};
+                if (!jp.parse_value(root) || root.type != GLJ_OBJ) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid JSON body\"}}");
+                    close(cfd);
+                    return;
+                }
+                bool is_ws_legacy = (path == "/v1/workspace-context");
+                std::string cid = root.str_or("corpus_id", root.str_or("id", is_ws_legacy ? "workspace" : "default"));
+                if (cid.empty()) cid = "default";
+                int req_budget = (int)root.int_or("max_tokens", 262144);
+                if (req_budget <= 0) req_budget = 262144;
+                if (req_budget > 524288) req_budget = 524288;
+
+                std::vector<std::string> docs;
+                bool is_file_path = false;
+                if (const GlJVal *fp = root.get("file_path")) {
+                    if (fp->type == GLJ_STR && !fp->sval.empty()) {
+                        FILE *f = fopen(fp->sval.c_str(), "rb");
+                        if (!f) {
+                            gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"cannot read file_path\"}}");
+                            close(cfd);
+                            return;
+                        }
+                        fseek(f, 0, SEEK_END);
+                        long fsz = ftell(f);
+                        fseek(f, 0, SEEK_SET);
+                        if (fsz > 0 && fsz <= 8 * 1024 * 1024) {
+                            std::string s((size_t)fsz, '\0');
+                            size_t nr = fread(&s[0], 1, (size_t)fsz, f);
+                            s.resize(nr);
+                            docs.push_back(std::move(s));
+                        } else {
+                            docs.emplace_back();
+                        }
+                        fclose(f);
+                        is_file_path = true;
+                    }
+                }
+                if (docs.empty()) {
+                    if (const GlJVal *da = root.get("documents")) {
+                        if (da->type == GLJ_ARR) {
+                            for (const auto &d : da->arr) {
+                                if (d.type == GLJ_STR) docs.push_back(d.sval);
+                                else if (d.type == GLJ_OBJ) docs.push_back(d.str_or("text", d.str_or("content", "")));
+                            }
+                        }
+                    }
+                }
+                if (docs.empty()) {
+                    if (const GlJVal *sn = root.get("snippets")) {
+                        if (sn->type == GLJ_ARR) {
+                            for (const auto &d : sn->arr) {
+                                if (d.type == GLJ_STR) docs.push_back(d.sval);
+                                else if (d.type == GLJ_OBJ) docs.push_back(d.str_or("content", d.str_or("text", "")));
+                            }
+                        }
+                    }
+                }
+                if (docs.empty()) {
+                    std::string single = root.str_or("text", root.str_or("content", ""));
+                    if (!single.empty()) docs.push_back(std::move(single));
+                }
+                if (docs.empty()) {
+                    std::string eid;
+                    glj_escape(eid, cid);
+                    char zb[512];
+                    snprintf(zb, sizeof(zb),
+                        "{\"ok\":true,\"status\":\"loaded\",\"corpus_id\":\"%s\",\"loaded_token_count\":0,\"documents_loaded\":0,\"documents_total\":0,\"truncated\":false}",
+                        eid.c_str());
+                    gl_http_send_json(cfd, 200, "OK", zb);
+                    close(cfd);
+                    return;
+                }
+
+                /* Tokenize documents outside `infer_mu` (`tok` tables are immutable after `gl_metal_open`!). */
+                std::vector<std::vector<int32_t>> doc_toks(docs.size());
+                std::vector<int32_t> doc_cnts(docs.size(), 0);
+                for (size_t i = 0; i < docs.size(); i++) {
+                    if (docs[i].empty()) continue;
+                    int64_t cap_ids = (int64_t)docs[i].size() + 16;
+                    std::vector<uint32_t> raw((size_t)cap_ids);
+                    int64_t nt = gl_metal_tokenize(eng, docs[i].data(), docs[i].size(), raw.data(), cap_ids);
+                    if (nt > 0) {
+                        doc_toks[i].reserve((size_t)nt);
+                        for (int64_t t = 0; t < nt; t++) {
+                            uint32_t tid = raw[(size_t)t];
+                            if (tid != GL_TOK_EOT && tid != GL_TOK_EOM && tid < 202048u) {
+                                doc_toks[i].push_back((int32_t)tid);
+                            }
+                        }
+                        doc_cnts[i] = (int32_t)doc_toks[i].size();
+                    }
+                }
+
+                int docs_loaded = 0, loaded_tokens = 0;
+                bool truncated = false;
+                std::vector<int32_t> packed;
+#if defined(GL_HAS_COAX_CONFIG)
+                coax_rv_s32 vcnts = { doc_cnts.data(), (int64_t)doc_cnts.size() };
+                coax_t_Q4CorpusBudgetPlan plan = q4_corpus_plan_documents(vcnts, req_budget, 2097152, is_file_path);
+                if (plan.status == COAX_Q4NgramStatus_capacity) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"corpus exceeds token budget\"}}");
+                    close(cfd);
+                    return;
+                }
+                if (plan.status != COAX_Q4NgramStatus_ok) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid corpus payload\"}}");
+                    close(cfd);
+                    return;
+                }
+                docs_loaded = (int)plan.docs_loaded;
+                loaded_tokens = (int)plan.loaded_tokens;
+                truncated = plan.truncated ? true : false;
+                packed.resize((size_t)plan.packed_len, -1);
+                int64_t wp = 0;
+                for (int i = 0; i < docs_loaded; i++) {
+                    if (doc_toks[(size_t)i].empty()) continue;
+                    coax_v_s32 vdst = { packed.data(), (int64_t)packed.size() };
+                    coax_rv_s32 vsrc = { doc_toks[(size_t)i].data(), (int64_t)doc_toks[(size_t)i].size() };
+                    wp = q4_corpus_pack_append(vdst, wp, vsrc);
+                    if (wp < 0) break;
+                }
+#else
+                for (size_t i = 0; i < doc_toks.size(); i++) {
+                    if (loaded_tokens + doc_cnts[i] > req_budget) { truncated = true; break; }
+                    loaded_tokens += doc_cnts[i];
+                    docs_loaded++;
+                    if (!doc_toks[i].empty()) {
+                        packed.insert(packed.end(), doc_toks[i].begin(), doc_toks[i].end());
+                        packed.push_back(-1);
+                    }
+                }
+#endif
+                {
+                    std::lock_guard<std::mutex> lk(corpus_mu);
+                    bool replaced = false;
+                    for (auto &c : ext_corpora) {
+                        if (c.corpus_id == cid) {
+                            c.packed_tokens = std::move(packed);
+                            c.token_count = loaded_tokens;
+                            c.documents = docs_loaded;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        if (ext_corpora.size() >= 16) ext_corpora.erase(ext_corpora.begin());
+                        GlCorpusEntry ne;
+                        ne.corpus_id = cid;
+                        ne.packed_tokens = std::move(packed);
+                        ne.token_count = loaded_tokens;
+                        ne.documents = docs_loaded;
+                        ext_corpora.push_back(std::move(ne));
+                    }
+                    rebuild_ext_flat_locked();
+                }
+
+                std::string eid;
+                glj_escape(eid, cid);
+                char cb[512];
+                snprintf(cb, sizeof(cb),
+                    "{\"ok\":true,\"status\":\"loaded\",\"corpus_id\":\"%s\",\"loaded_token_count\":%d,\"documents_loaded\":%d,\"documents_total\":%zu,\"truncated\":%s}",
+                    eid.c_str(), loaded_tokens, docs_loaded, docs.size(), truncated ? "true" : "false");
+                gl_http_send_json(cfd, 200, "OK", cb);
+                close(cfd);
+                return;
+            }
+
             if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
                 GlJVal root;
                 GlJParser jp{body.data(), body.size(), 0};
@@ -1879,9 +2419,19 @@ int main(int argc, char **argv) {
                 std::string req_model = model_id;
                 if (const GlJVal *rm = root.get("model")) { if (rm->type == GLJ_STR && !rm->sval.empty()) req_model = rm->sval; }
 
+                bool sys_only_zero = (max_tokens == 0);
+                if (sys_only_zero && msgs && msgs->type == GLJ_ARR) {
+                    for (const auto &m : msgs->arr) {
+                        const GlJVal *rv = m.get("role");
+                        if (rv && rv->type == GLJ_STR && rv->sval != "system" && rv->sval != "developer") {
+                            sys_only_zero = false;
+                            break;
+                        }
+                    }
+                }
                 std::vector<uint32_t> prompt_toks;
                 GlToolSchemaMap req_schemas;
-                size_t static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas);
+                size_t static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only_zero);
 
                 if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
                     gl_http_send_json(cfd, 400, "Bad Request",
@@ -1892,9 +2442,10 @@ int main(int argc, char **argv) {
 
                 std::lock_guard<std::mutex> lock(infer_mu);
 
+                size_t max_match = (max_tokens == 0) ? prompt_toks.size() : (prompt_toks.size() - 1);
                 int cached_hit = 0;
                 if (cache_prompt && !cached_tokens.empty()) {
-                    size_t max_lcp = std::min(cached_tokens.size(), prompt_toks.size() - 1);
+                    size_t max_lcp = std::min(cached_tokens.size(), max_match);
                     size_t lcp = 0;
                     while (lcp < max_lcp && cached_tokens[lcp] == prompt_toks[lcp]) lcp++;
                     int cur_pos = gl_metal_pos(eng);
@@ -1905,25 +2456,25 @@ int main(int argc, char **argv) {
                         }
                         if (gl_metal_pos(eng) == (int)lcp) {
                             cached_hit = (int)lcp;
-                            cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
-                            cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
                         }
                     }
                 }
-                if (cached_hit == 0) {
-                    if (cache_prompt && sys_snap && !sys_snap_tokens.empty() &&
-                        prompt_toks.size() > sys_snap_tokens.size() &&
-                        memcmp(prompt_toks.data(), sys_snap_tokens.data(), sys_snap_tokens.size() * sizeof(uint32_t)) == 0 &&
-                        gl_metal_snap_restore(eng, sys_snap) == 0) {
-                        cached_hit = (int)sys_snap_tokens.size();
-                        cached_tokens = sys_snap_tokens;
-                        cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
-                        cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
-                    } else {
-                        if (!cached_tokens.empty()) cache_evictions.fetch_add(1, std::memory_order_relaxed);
-                        gl_metal_reset(eng);
-                        cached_tokens.clear();
+                if (cache_prompt) {
+                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, max_match)) {
+                        if ((int)best->tokens.size() > cached_hit && gl_metal_snap_restore(eng, best->snap) == 0) {
+                            best->last_used = ++snap_lru_clock;
+                            cached_hit = (int)best->tokens.size();
+                            cached_tokens = best->tokens;
+                        }
                     }
+                }
+                if (cached_hit > 0) {
+                    cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                    cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
+                } else {
+                    if (!cached_tokens.empty()) cache_evictions.fetch_add(1, std::memory_order_relaxed);
+                    gl_metal_reset(eng);
+                    cached_tokens.clear();
                 }
 
                 uint64_t rnum = req_seq.fetch_add(1);
@@ -1946,27 +2497,33 @@ int main(int argc, char **argv) {
                 double pf0 = gl_now_ms(), gsec = 0.0;
                 PrefillPingCtx pctx{cfd, stream, true};
                 int frc = 0;
+                int want_logits = (max_tokens > 0) ? 1 : 0;
 
-                if (cache_prompt && cached_hit == 0 && static_prefix_len >= 128 && static_prefix_len < prompt_toks.size()) {
-                    frc = gl_metal_forward_cb(eng, prompt_toks.data(), (int)static_prefix_len, 0,
+                if (cache_prompt && cached_hit < (int)static_prefix_len &&
+                    static_prefix_len >= 128 && static_prefix_len < prompt_toks.size()) {
+                    int pre_n = (int)static_prefix_len - cached_hit;
+                    frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, pre_n, 0,
                                               prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     if (frc == 0) {
-                        GlStateSnap *ns = gl_metal_snap_save(eng);
-                        if (ns) {
-                            if (sys_snap) gl_metal_snap_free(sys_snap);
-                            sys_snap = ns;
-                            sys_snap_tokens.assign(prompt_toks.begin(), prompt_toks.begin() + (ptrdiff_t)static_prefix_len);
-                        }
+                        snap_lru_put(prompt_toks.data(), static_prefix_len);
                         frc = gl_metal_forward_cb(eng, prompt_toks.data() + static_prefix_len,
-                                                  (int)(prompt_toks.size() - static_prefix_len), 1,
+                                                  (int)(prompt_toks.size() - static_prefix_len), want_logits,
                                                   prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     }
                 } else {
                     int to_prefill = (int)prompt_toks.size() - cached_hit;
-                    frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, 1,
-                                              prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                    if (to_prefill > 0) {
+                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, want_logits,
+                                                  prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                    }
+                }
+                if (frc == 0 && cache_prompt && max_tokens == 0) {
+                    snap_lru_put(prompt_toks.data(), prompt_toks.size());
                 }
                 if (frc != 0) {
+                    if (frc == -1) {
+                        fprintf(stderr, "[glimmer] prefill failed: %s\n", req_err);
+                    }
                     if (!stream && frc == -1) {
                         gl_http_send_json(cfd, 500, "Internal Server Error",
                             std::string("{\"error\":{\"message\":\"") + req_err + "\"}}");
@@ -1989,17 +2546,104 @@ int main(int argc, char **argv) {
                 const char *finish_reason = "length";
                 int spec_steps = 0, spec_acc = 0;
                 if (max_tokens > 0 && !g_gl_stop && gl_metal_pos(eng) + 1 < cfg.max_seq) {
+                    GlMetalInfo rinfo;
+                    gl_metal_info(eng, &rinfo);
+                    const bool use_spec_req = (rinfo.draft_k > 0);
+#if defined(GL_HAS_COAX_CONFIG)
+                    const int ng_cap = 65536;
+                    std::vector<uint64_t> ng_keys;
+                    std::vector<uint32_t> ng_refs;
+                    std::vector<int32_t>  ws_snap;
+                    std::vector<int32_t>  ctx_s32;
+                    size_t idx_cur = 0;
+                    int ng_cooldown = 0;
+                    if (use_spec_req) {
+                        {
+                            std::lock_guard<std::mutex> lk(corpus_mu);
+                            ws_snap = ext_flat_tokens;
+                        }
+                        ng_keys.assign(3 * ng_cap, 0);
+                        ng_refs.assign(3 * ng_cap, 0);
+                        ctx_s32.reserve(prompt_toks.size() + (size_t)std::min(max_tokens, 4096) + 16);
+                        for (uint32_t pt : prompt_toks) {
+                            ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM) ? -1 : (int32_t)pt);
+                        }
+                        int32_t dummy = 0;
+                        coax_rv_s32 vws  = { ws_snap.empty() ? &dummy : ws_snap.data(), (int64_t)ws_snap.size() };
+                        coax_rv_s32 vctx = { ctx_s32.empty() ? &dummy : ctx_s32.data(), (int64_t)ctx_s32.size() };
+                        coax_v_u64  vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                        coax_v_u32  vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                        if (!ctx_s32.empty()) {
+                            (void)q4_ngram_index_span(vctx, vws, 0, (int64_t)ctx_s32.size(), false, vk, vr, ng_cap);
+                        }
+                        if (!ws_snap.empty()) {
+                            (void)q4_ngram_index_span(vws, vctx, 0, (int64_t)ws_snap.size(), true, vk, vr, ng_cap);
+                        }
+                        idx_cur = ctx_s32.size() > 5 ? ctx_s32.size() - 5 : 0;
+                    }
+#endif
                     uint32_t cur_tok = gl_metal_sample(eng, temperature, top_k, top_p, min_p, &rng);
                     if (em.on_token(cur_tok, eng)) {
                         finish_reason = "stop";
                     } else {
                         while (em.completion_tokens < max_tokens && !g_gl_stop && gl_metal_pos(eng) + 1 < cfg.max_seq) {
                             int rem = max_tokens - em.completion_tokens;
-                            uint32_t out_toks[16] = {0};
+                            uint32_t out_toks[128] = {0};
                             int acc = 0;
                             double step_gs = 0.0;
-                            int n_new = gl_metal_step_spec(eng, cur_tok, rem, temperature, top_k, top_p, min_p, &rng,
+                            int n_new = 0;
+#if defined(GL_HAS_COAX_CONFIG)
+                            uint32_t ext_drafts[127] = {0};
+                            int n_ext = 0;
+                            if (use_spec_req && rem > 1) {
+                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                                int32_t dummy = 0, out8[8] = {0};
+                                coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };
+                                coax_rv_s32 vws  = { ws_snap.empty() ? &dummy : ws_snap.data(), (int64_t)ws_snap.size() };
+                                coax_rv_u64 vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                                coax_rv_u32 vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                                coax_v_s32  vo   = { out8, 8 };
+                                coax_t_Q4NgramProposal pr = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, true, vo);
+                                if (pr.count == 0) {
+                                    coax_t_Q4NgramProposal pr2 = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, false, vo);
+                                    if (pr2.count > 0 && pr2.matched_n >= 4) pr = pr2;
+                                }
+                                bool allow_ng = (pr.count > 0) &&
+                                    (pr.matched_n >= 4 ||
+                                     (pr.matched_n == 3 && pr.unique && pr.from_workspace && ng_cooldown == 0) ||
+                                     (!rinfo.dflash_ready && ng_cooldown == 0));
+                                if (allow_ng) {
+                                    int cap_ext = (pr.matched_n >= 4 && ng_cooldown == 0) ? 127 : 15;
+                                    int max_ext = std::min(cap_ext, rem - 1);
+                                    const int32_t *src_p = pr.from_workspace ? ws_snap.data() : ctx_s32.data();
+                                    int64_t src_lim = pr.from_workspace ? (int64_t)ws_snap.size() : ((int64_t)ctx_s32.size() - 1);
+                                    int64_t mpos = pr.match_pos;
+                                    while (n_ext < max_ext && mpos + 1 + n_ext < src_lim) {
+                                        int32_t tk = src_p[mpos + 1 + n_ext];
+                                        if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM) break;
+                                        ext_drafts[n_ext++] = (uint32_t)tk;
+                                    }
+                                    if (n_ext > 15 && n_ext < 36) n_ext = 15;
+                                    int min_need = rinfo.dflash_ready ? 4 : 2;
+                                    if (n_ext < min_need && n_ext < rem - 1) n_ext = 0;
+                                }
+                                ctx_s32.pop_back();
+                            }
+                            if (n_ext > 0) {
+                                n_new = gl_metal_step_ext_drafts(eng, cur_tok, ext_drafts, n_ext,
+                                                                 temperature, top_k, top_p, min_p, &rng,
+                                                                 out_toks, &acc, &step_gs, req_err, sizeof(req_err));
+                                if (acc <= 1 && n_ext >= 4) ng_cooldown = 2;
+                                else if (acc >= 4) ng_cooldown = 0;
+                            } else
+#endif
+                            {
+#if defined(GL_HAS_COAX_CONFIG)
+                                if (ng_cooldown > 0) ng_cooldown--;
+#endif
+                                n_new = gl_metal_step_spec(eng, cur_tok, rem, temperature, top_k, top_p, min_p, &rng,
                                                            out_toks, &acc, &step_gs, req_err, sizeof(req_err));
+                            }
                             if (n_new <= 0) {
                                 gl_metal_reset(eng);
                                 cached_tokens.clear();
@@ -2037,6 +2681,22 @@ int main(int argc, char **argv) {
                                     cached_tokens.push_back(out_toks[j]);
                                 }
                             }
+#if defined(GL_HAS_COAX_CONFIG)
+                            if (use_spec_req) {
+                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                                for (int j = 0; j < committed_from_out; j++) {
+                                    uint32_t ot = out_toks[j];
+                                    ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM) ? -1 : (int32_t)ot);
+                                }
+                                int32_t dummy = 0;
+                                coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };
+                                coax_rv_s32 vws  = { ws_snap.empty() ? &dummy : ws_snap.data(), (int64_t)ws_snap.size() };
+                                coax_v_u64  vk   = { ng_keys.data(), (int64_t)ng_keys.size() };
+                                coax_v_u32  vr   = { ng_refs.data(), (int64_t)ng_refs.size() };
+                                (void)q4_ngram_index_span(vctx, vws, (int64_t)idx_cur, (int64_t)ctx_s32.size(), false, vk, vr, ng_cap);
+                                idx_cur = ctx_s32.size() > 5 ? ctx_s32.size() - 5 : 0;
+                            }
+#endif
                             if (stopped) break;
                             cur_tok = out_toks[n_new - 1];
                         }
@@ -2064,7 +2724,7 @@ int main(int argc, char **argv) {
         }).detach();
     }
 
-    if (sys_snap) gl_metal_snap_free(sys_snap);
+    for (auto &ent : snap_lru) gl_metal_snap_free(ent.snap);
     close(lfd);
     gl_metal_close(eng);
     return 0;

@@ -159,7 +159,8 @@ typedef enum {
     PM_M5_WT_Q4_K  = 3, /* w1: u16 [rows * (cols / 256) * 72] GGUF Q4_K */
     PM_M5_WT_Q6_K  = 4, /* w1: u16 [rows * (cols / 256) * 105] GGUF Q6_K */
     PM_M5_WT_Q4S4  = 5, /* w1: u32 [((rows + 3) / 4) * (cols / 256) * 148] planar Q4S4 */
-    PM_M5_WT_Q6S4  = 6  /* w1: u32 [((rows + 3) / 4) * (cols / 256) * 212] planar Q6S4 */
+    PM_M5_WT_Q6S4  = 6, /* w1: u32 [((rows + 3) / 4) * (cols / 256) * 212] planar Q6S4 */
+    PM_M5_WT_I4B   = 7  /* w1: u8 [rows * (cols / 2)] M5 int4b nibbles, w2: u16 w_ds (w_mn at w2 + w2_elems when w2_elems > 1) */
 } PmM5WeightKind;
 
 typedef struct {
@@ -181,6 +182,7 @@ typedef struct {
 PmStatus pm_m5_tensorops_selftest(PmM5SelfTestReport *report, int force_rerun);
 int pm_m5_tensorops_verified(void);
 int pm_m5_can_mm_tf32_f16(PmM5WeightKind wkind, int rows, int cols, int n_tok);
+PmStatus pm_m5_prewarm_wkind(PmM5WeightKind wkind);
 
 /* Single-pass register-resident power-of-two row-scaler: writes `half` `xh[n_tok * cols]` and interleaved
    8-byte `{ float xs; int32_t xf; }` records into `sf_buf` at `sf_off_bytes` (`>= n_tok * 8` bytes). */

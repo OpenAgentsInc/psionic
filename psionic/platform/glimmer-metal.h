@@ -93,6 +93,15 @@ int            gl_metal_step_spec(GlMetalEngine *eng, uint32_t in_tok, int max_n
                                   uint64_t *rng_state, uint32_t *out_toks, int *accepted_out,
                                   double *gpu_sec_out, char *err, size_t err_cap);
 
+/* Hybrid external-draft (`SuffixDrafter`) speculative step (`B = 1 + n_ext <= 128`):
+   Skips the 5-layer DFlash-2 draft pass entirely while still flushing/recording DFlash-2 trunk taps
+   so subsequent steps can seamlessly switch back to `gl_metal_step_spec` (`DFlash-2`) with zero KV gap! */
+int            gl_metal_step_ext_drafts(GlMetalEngine *eng, uint32_t in_tok,
+                                        const uint32_t *ext_drafts, int n_ext,
+                                        float temperature, int top_k, float top_p, float min_p,
+                                        uint64_t *rng_state, uint32_t *out_toks, int *accepted_out,
+                                        double *gpu_sec_out, char *err, size_t err_cap);
+
 /* Trim speculative state from the most recent `gl_metal_step_spec` when an early EOS/EOT token
    appears at index `keep_accepted` (`0 <= keep_accepted < accepted`) before `bonus_tok`. */
 void           gl_metal_trim_spec(GlMetalEngine *eng, int keep_accepted);

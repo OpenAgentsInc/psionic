@@ -36,7 +36,7 @@
 #define GL_MAX_LAYERS  64
 #define GL_SWA_CAP     4096
 #define GL_ATTN_SPLITS 8
-#define GL_MAX_SPEC_B  16
+#define GL_MAX_SPEC_B  128
 
 enum {
     GT_UINT8   = 0, GT_INT8    = 1, GT_UINT16  = 2, GT_INT16   = 3,
@@ -47,54 +47,58 @@ enum {
 
 enum {
     K_EMBED_Q4K_RMS = 0,
-    K_RMSNORM_F32_BF16,
-    K_POSTNORM_ADD,
-    K_F32_TO_BF16,
-    K_SWIGLU_F32_BF16,
+    K_QUANT_F32_I8,
+    K_RMSNORM_F32_I8,
+    K_POSTNORM_RES_PRENORM_I8,
+    K_SWIGLU_F32_I8,
     K_COPY_TAP,
-    K_GEMV_Q4K,
-    K_MM_Q4K_8X64,
-    K_MM_Q4K_16X64,
-    K_MM_Q4K_64X64,
-    K_MM_Q4K_256X64,
+    K_GEMV_I4B,
+    K_MM_I4B_8X64,
+    K_MM_I4B_16X64,
+    K_MM_I4B_64X64,
+    K_MM_I4B_128X64,
+    K_DEQUANT_ACT_I8_F16,
     K_MM_BF16_16X64,
     K_GEMV_BF16,
     K_QKNORM_ROPE_KV,
-    K_ATTN_TRUNK_SPLIT,
+    K_ATTN_TRUNK_FLASH_M5,
     K_ATTN_TRUNK_REDUCE,
-    K_ATTN_TRUNK_BATCH,
     K_DFLASH_CONV2,
     K_DFLASH_ATTN_BLOCK,
     K_LOGITS_SOFTCAP_TOPK,
+    K_DFLASH_CHAIN_SELECT,
     K_COUNT
 };
 
 static const char *const k_gl_kernel_names[K_COUNT] = {
     "gl_embed_q4k_rmsnorm",
-    "gl_rmsnorm_f32_bf16",
-    "gl_postnorm_add",
-    "gl_f32_to_bf16_vec",
-    "gl_swiglu_f32_bf16",
+    "gl_quant_f32_i8",
+    "gl_rmsnorm_f32_i8",
+    "gl_postnorm_res_prenorm_i8",
+    "gl_swiglu_f32_i8",
     "gl_copy_tap",
-    "gl_gemv_q4k",
-    "gl_mm_q4k_8x64",
-    "gl_mm_q4k_16x64",
-    "gl_mm_q4k_64x64",
-    "gl_mm_q4k_256x64",
+    "gl_gemv_i4b",
+    "gl_mm_i4b_8x64",
+    "gl_mm_i4b_16x64",
+    "gl_mm_i4b_64x64",
+    "gl_mm_i4b_128x64",
+    "gl_dequant_act_i8_f16",
     "gl_mm_bf16_16x64",
     "gl_gemv_bf16",
     "gl_qknorm_rope_kv",
-    "gl_attn_trunk_split",
+    "gl_attn_trunk_flash_m5",
     "gl_attn_trunk_reduce",
-    "gl_attn_trunk_batch",
     "gl_dflash_conv2",
     "gl_dflash_attn_block",
-    "gl_logits_softcap_topk"
+    "gl_logits_softcap_topk",
+    "gl_dflash_chain_select"
 };
 
 typedef struct {
     uint64_t offset;
     uint64_t nbytes;
+    uint64_t ds_off;
+    uint64_t mn_off;
     uint32_t type;
     uint32_t ndims;
     uint64_t dims[4];
@@ -107,6 +111,7 @@ typedef struct {
     GlTensor attn_k;
     GlTensor attn_v;
     GlTensor attn_gate;
+    GlTensor attn_qkvg;
     GlTensor attn_output;
     GlTensor attn_q_norm;
     GlTensor attn_k_norm;
@@ -114,6 +119,7 @@ typedef struct {
     GlTensor ffn_norm;
     GlTensor ffn_gate;
     GlTensor ffn_up;
+    GlTensor ffn_13;
     GlTensor ffn_down;
     GlTensor post_ffw_norm;
 } GlTrunkLayer;
@@ -123,6 +129,8 @@ typedef struct {
     GlTensor attn_q;
     GlTensor attn_k;
     GlTensor attn_v;
+    GlTensor attn_qkv;
+    GlTensor attn_kv_sub;
     GlTensor attn_output;
     GlTensor attn_q_norm;
     GlTensor attn_k_norm;
@@ -131,6 +139,7 @@ typedef struct {
     GlTensor ffn_norm;
     GlTensor ffn_gate;
     GlTensor ffn_up;
+    GlTensor ffn_13;
     GlTensor ffn_down;
     GlTensor ffn_conv_base;
     GlTensor ffn_conv_proj;
@@ -245,6 +254,7 @@ struct GlMetalEngine {
     /* Metal module & kernels */
     PmModule module;
     PmKernel kernels[K_COUNT];
+    int      m5_prefill_ok;
 
     /* KV Caches */
     size_t   swa_kv_bytes;
@@ -261,33 +271,33 @@ struct GlMetalEngine {
     PmBuffer tok_buf;
     PmBuffer h_buf;
     PmBuffer u_buf;
-    PmBuffer u_bf16_buf;
+    PmBuffer act_qs_buf;
+    PmBuffer act_eo_buf;
+    PmBuffer act_ds_buf;
+    PmBuffer act_sum_buf;
+    PmBuffer act_f16_buf;
+    PmBuffer sf_unit_buf;
+    PmBuffer qkvg_buf;
     PmBuffer q_buf;
-    PmBuffer k_buf;
-    PmBuffer v_buf;
-    PmBuffer gate_buf;
     PmBuffer attn_out_buf;
-    PmBuffer attn_bf16_buf;
     PmBuffer wo_buf;
     PmBuffer ffn_in_buf;
-    PmBuffer ffn_gate_buf;
-    PmBuffer ffn_up_buf;
-    PmBuffer ffn_act_buf;
-    PmBuffer ffn_act_bf16_buf;
+    PmBuffer w13_buf;
     PmBuffer ffn_down_buf;
     PmBuffer part_out_buf;
     PmBuffer part_ml_buf;
 
     /* DFlash-2 scratch & logits */
     PmBuffer taps_f32_buf;
-    PmBuffer taps_bf16_buf;
     PmBuffer df_h_buf;
     PmBuffer df_dyn_buf;
-    PmBuffer df_conv_buf;
-    PmBuffer df_conv_bf16_buf;
     PmBuffer df_k_buf;
     PmBuffer df_v_buf;
     PmBuffer df_gate_buf;
+    PmBuffer df_top_ids_buf;
+    PmBuffer df_top_vals_buf;
+    PmBuffer df_urand_buf;
+    PmBuffer df_qprobs_buf;
 
     PmBuffer logits_buf;
     PmBuffer top_ids_buf;
@@ -1095,40 +1105,98 @@ static inline PmArg arg_t_f32(PmBuffer b, const GlTensor *t) {
     return arg_v(b, (int64_t)t->offset, (int64_t)(t->nbytes / 4ull));
 }
 
-static PmStatus gl_launch_q4k_proj(GlMetalEngine *e, PmBatch batch,
+static PmStatus gl_launch_quant_i8(GlMetalEngine *e, PmBatch batch,
+                                   PmBuffer x_f32, int64_t x_byte_off,
+                                   int n_tok, int cols) {
+    int n_blocks = n_tok * (cols >> 5);
+    int emit_eo = (n_tok == 1) ? 1 : 0;
+    PmArg args[7] = {
+        arg_i(n_blocks), arg_i(emit_eo),
+        arg_v(x_f32, x_byte_off, (int64_t)n_tok * cols),
+        arg_v(e->act_qs_buf, 0, (int64_t)n_tok * cols),
+        arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)n_blocks * 8 : 8),
+        arg_v(e->act_ds_buf, 0, n_blocks),
+        arg_v(e->act_sum_buf, 0, n_blocks)
+    };
+    return pm_launch(batch, e->kernels[K_QUANT_F32_I8], (n_blocks + 7) / 8, 128, 128, args, 7);
+}
+
+static PmStatus gl_launch_rmsnorm_i8(GlMetalEngine *e, PmBatch batch,
+                                     PmBuffer x_in, int64_t x_byte_off,
+                                     PmBuffer w_buf, const GlTensor *norm_w,
+                                     int n_tok, int dim, int write_f32, int emit_i8, float eps) {
+    int bpr = dim >> 5;
+    int emit_eo = (emit_i8 && n_tok == 1) ? 1 : 0;
+    PmArg args[13] = {
+        arg_i(dim), arg_i(1 /* has_w */), arg_i(write_f32), arg_i(emit_i8), arg_i(emit_eo), arg_f(eps),
+        arg_v(x_in, x_byte_off, (int64_t)n_tok * dim),
+        arg_t_f32(w_buf, norm_w),
+        arg_v(e->u_buf, 0, write_f32 ? (int64_t)n_tok * dim : 1),
+        arg_v(e->act_qs_buf, 0, emit_i8 ? (int64_t)n_tok * dim : 1),
+        arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)bpr * 8 : 8),
+        arg_v(e->act_ds_buf, 0, emit_i8 ? (int64_t)n_tok * bpr : 1),
+        arg_v(e->act_sum_buf, 0, emit_i8 ? (int64_t)n_tok * bpr : 1)
+    };
+    return pm_launch(batch, e->kernels[K_RMSNORM_F32_I8], n_tok, 256, 256, args, 13);
+}
+
+static PmStatus gl_launch_i4b_proj(GlMetalEngine *e, PmBatch batch,
                                    PmBuffer w_buf, const GlTensor *wt,
-                                   int rows, int cols, int n_tok,
-                                   PmBuffer x_f32, PmBuffer x_bf16, PmBuffer out_f32) {
+                                   int rows, int cols, int n_tok, PmBuffer out_f32) {
+    int bpr = cols >> 5;
     if (n_tok == 1) {
-        PmArg args[5] = {
+        PmArg args[9] = {
             arg_i(rows), arg_i(cols),
-            arg_t_u32(w_buf, wt),
-            arg_v(x_f32, 0, cols),
+            arg_v(w_buf, (int64_t)wt->offset, (int64_t)rows * bpr * 4),
+            arg_v(w_buf, (int64_t)wt->ds_off, (int64_t)rows * bpr),
+            arg_v(w_buf, (int64_t)wt->mn_off, (int64_t)rows * bpr),
+            arg_v(e->act_eo_buf, 0, (int64_t)bpr * 8),
+            arg_v(e->act_ds_buf, 0, bpr),
+            arg_v(e->act_sum_buf, 0, bpr),
             arg_v(out_f32, 0, rows)
         };
-        return pm_launch(batch, e->kernels[K_GEMV_Q4K], (rows + 3) / 4, 128, 128, args, 5);
+        return pm_launch(batch, e->kernels[K_GEMV_I4B], (rows + 7) / 8, 128, 128, args, 9);
     }
     int r_tiles = (rows + 63) / 64;
-    PmArg args[6] = {
+    PmArg args[10] = {
         arg_i(rows), arg_i(cols), arg_i(n_tok),
-        arg_t_u32(w_buf, wt),
-        arg_v(x_bf16, 0, (int64_t)n_tok * cols),
+        arg_v(w_buf, (int64_t)wt->offset, (int64_t)rows * (cols >> 1)),
+        arg_v(w_buf, (int64_t)wt->ds_off, (int64_t)rows * bpr),
+        arg_v(w_buf, (int64_t)wt->mn_off, (int64_t)rows * bpr),
+        arg_v(e->act_qs_buf, 0, (int64_t)n_tok * cols),
+        arg_v(e->act_ds_buf, 0, (int64_t)n_tok * bpr),
+        arg_v(e->act_sum_buf, 0, (int64_t)n_tok * bpr),
         arg_v(out_f32, 0, (int64_t)n_tok * rows)
     };
     if (n_tok <= 8) {
         int t_tiles = (n_tok + 7) / 8;
-        return pm_launch(batch, e->kernels[K_MM_Q4K_8X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+        return pm_launch(batch, e->kernels[K_MM_I4B_8X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 10);
     }
     if (n_tok <= 16) {
         int t_tiles = (n_tok + 15) / 16;
-        return pm_launch(batch, e->kernels[K_MM_Q4K_16X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+        return pm_launch(batch, e->kernels[K_MM_I4B_16X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 10);
     }
-    if (n_tok <= 64) {
-        int t_tiles = (n_tok + 63) / 64;
-        return pm_launch(batch, e->kernels[K_MM_Q4K_64X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+    if (n_tok > 16 && e->m5_prefill_ok && e->sf_unit_buf != NULL && (cols & 31) == 0) {
+        /* M5 Neural Accelerator double-buffered L1-staged `i4b -> f16` `matmul2d(128, 64, 32, multiply_accumulate)` (`52+ TFLOPS`) */
+        int x_blocks = n_tok * bpr;
+        PmArg a_dx[4] = {
+            arg_i(x_blocks),
+            arg_v(e->act_qs_buf, 0, (int64_t)n_tok * cols),
+            arg_v(e->act_ds_buf, 0, x_blocks),
+            arg_v(e->act_f16_buf, 0, ((int64_t)n_tok * cols) >> 1)
+        };
+        if (pm_launch(batch, e->kernels[K_DEQUANT_ACT_I8_F16], (x_blocks + 7) / 8, 128, 128, a_dx, 4) != PM_OK) {
+            return PM_DEVICE;
+        }
+        int64_t mn_stride_h = (int64_t)(wt->mn_off - wt->ds_off) >> 1;
+        return pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_I4B, rows, cols, n_tok,
+                                        w_buf, (int64_t)wt->offset, (int64_t)rows * (cols >> 1),
+                                        w_buf, (int64_t)wt->ds_off, mn_stride_h,
+                                        e->act_f16_buf, 0, e->act_f16_buf, 0, e->sf_unit_buf, 0,
+                                        out_f32, 0);
     }
-    int t_tiles = (n_tok + 255) / 256;
-    return pm_launch(batch, e->kernels[K_MM_Q4K_256X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+    int t_tiles = (n_tok + 63) / 64;
+    return pm_launch(batch, e->kernels[K_MM_I4B_64X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 10);
 }
 
 static PmStatus gl_launch_bf16_proj(GlMetalEngine *e, PmBatch batch,
@@ -1155,73 +1223,80 @@ static PmStatus gl_launch_bf16_proj(GlMetalEngine *e, PmBatch batch,
     return pm_launch(batch, e->kernels[K_MM_BF16_16X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
 }
 
-/* Encode DFlash-2 KV cache injection for `n_inj` rows stored in `taps_f32_buf`/`taps_bf16_buf` starting at `taps_row_off`. */
+static int gl_tap_slot_of(const GlMetalEngine *e, int il) {
+    if (!e->dflash_ready) return -1;
+    for (int ts = 0; ts < 5; ts++) {
+        if (e->df_target_layers[ts] == il) return ts;
+    }
+    return -1;
+}
+
+static PmStatus gl_launch_postnorm_res_prenorm_i8(GlMetalEngine *e, PmBatch batch,
+                                                  PmBuffer x_in, const GlTensor *post_w,
+                                                  PmBuffer res_in, PmBuffer res_out,
+                                                  int tap_slot, int64_t taps_byte_off,
+                                                  int do_prenorm, const GlTensor *pre_w,
+                                                  int n_tok, int dim) {
+    int bpr = dim >> 5;
+    int emit_eo = (do_prenorm && n_tok == 1) ? 1 : 0;
+    PmBuffer taps_b = e->taps_f32_buf ? e->taps_f32_buf : res_out;
+    int64_t taps_off = (tap_slot >= 0 && e->taps_f32_buf) ? taps_byte_off : 0;
+    int64_t taps_cnt = (tap_slot >= 0 && e->taps_f32_buf) ? (int64_t)n_tok * 5 * dim : 1;
+    const GlTensor *pw = do_prenorm ? pre_w : post_w;
+    PmArg args[16] = {
+        arg_i(dim), arg_i(tap_slot), arg_i(do_prenorm), arg_i(emit_eo),
+        arg_f(e->post_rms_eps), arg_f(e->rms_eps),
+        arg_v(x_in, 0, (int64_t)n_tok * dim),
+        arg_t_f32(e->trunk_buf, post_w),
+        arg_v(res_in, 0, (int64_t)n_tok * dim),
+        arg_v(res_out, 0, (int64_t)n_tok * dim),
+        arg_v(taps_b, taps_off, taps_cnt),
+        arg_t_f32(e->trunk_buf, pw),
+        arg_v(e->act_qs_buf, 0, do_prenorm ? (int64_t)n_tok * dim : 1),
+        arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)bpr * 8 : 8),
+        arg_v(e->act_ds_buf, 0, do_prenorm ? (int64_t)n_tok * bpr : 1),
+        arg_v(e->act_sum_buf, 0, do_prenorm ? (int64_t)n_tok * bpr : 1)
+    };
+    return pm_launch(batch, e->kernels[K_POSTNORM_RES_PRENORM_I8], n_tok, 256, 256, args, 16);
+}
+
+/* Encode DFlash-2 KV cache injection for `n_inj` rows stored in `taps_f32_buf` starting at `taps_row_off`. */
 static PmStatus gl_encode_dflash_inject(GlMetalEngine *e, PmBatch batch,
                                         int pos0, int taps_row_off, int n_inj) {
     if (!e->dflash_ready || n_inj <= 0) return PM_OK;
     int D = e->dim;
     int enc_dim = 5 * D;
     int64_t taps_f32_off = (int64_t)taps_row_off * enc_dim * 4;
-    int64_t taps_bf16_off = (int64_t)taps_row_off * enc_dim * 2;
 
-    /* 1. fc.weight [enc_dim -> D] + enc.output_norm */
-    if (n_inj == 1) {
-        PmArg a_fc[5] = {
-            arg_i(D), arg_i(enc_dim),
-            arg_t_u32(e->df_buf, &e->df_fc),
-            arg_v(e->taps_f32_buf, taps_f32_off, enc_dim),
-            arg_v(e->df_h_buf, 0, D)
-        };
-        if (pm_launch(batch, e->kernels[K_GEMV_Q4K], (D + 3) / 4, 128, 128, a_fc, 5) != PM_OK) return PM_DEVICE;
-    } else {
-        int r_tiles = (D + 63) / 64;
-        PmArg a_fc[6] = {
-            arg_i(D), arg_i(enc_dim), arg_i(n_inj),
-            arg_t_u32(e->df_buf, &e->df_fc),
-            arg_v(e->taps_bf16_buf, taps_bf16_off, (int64_t)n_inj * enc_dim),
-            arg_v(e->df_h_buf, 0, (int64_t)n_inj * D)
-        };
-        PmKernel mmk = (n_inj <= 8) ? e->kernels[K_MM_Q4K_8X64]
-                     : (n_inj <= 16) ? e->kernels[K_MM_Q4K_16X64]
-                     : (n_inj <= 64) ? e->kernels[K_MM_Q4K_64X64]
-                     : e->kernels[K_MM_Q4K_256X64];
-        int tm = (n_inj <= 8) ? 8 : (n_inj <= 16) ? 16 : (n_inj <= 64) ? 64 : 256;
-        int t_tiles = (n_inj + tm - 1) / tm;
-        if (pm_launch(batch, mmk, (int64_t)t_tiles * r_tiles, 128, 128, a_fc, 6) != PM_OK) return PM_DEVICE;
-    }
+    /* 1. Quantize taps -> INT8 + fc.weight [enc_dim -> D] + enc.output_norm -> INT8 */
+    if (gl_launch_quant_i8(e, batch, e->taps_f32_buf, taps_f32_off, n_inj, enc_dim) != PM_OK) return PM_DEVICE;
+    if (gl_launch_i4b_proj(e, batch, e->df_buf, &e->df_fc, D, enc_dim, n_inj, e->df_h_buf) != PM_OK) return PM_DEVICE;
+    if (gl_launch_rmsnorm_i8(e, batch, e->df_h_buf, 0, e->df_buf, &e->df_enc_norm,
+                             n_inj, D, 0 /* write_f32 */, 1 /* emit_i8 */, e->rms_eps) != PM_OK) return PM_DEVICE;
 
-    PmArg a_en[7] = {
-        arg_i(D), arg_i(1), arg_f(e->rms_eps),
-        arg_v(e->df_h_buf, 0, (int64_t)n_inj * D),
-        arg_t_f32(e->df_buf, &e->df_enc_norm),
-        arg_v(e->u_buf, 0, (int64_t)n_inj * D),
-        arg_v(e->u_bf16_buf, 0, (int64_t)n_inj * D)
-    };
-    if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], n_inj, 256, 256, a_en, 7) != PM_OK) return PM_DEVICE;
-
-    /* 2. For each of 5 DFlash layers: project K, V, apply attn_k_norm + NEOX RoPE, store into k_df_buf/v_df_buf */
+    /* 2. For each of 5 DFlash layers: fused [K ; V] projection + attn_k_norm + NEOX RoPE -> k_df_buf/v_df_buf */
     int kv_dim = e->df_n_kv_heads * 128;
+    int kv2_dim = 2 * kv_dim;
     int64_t layer_kv_bytes = (int64_t)e->swa_cap * kv_dim * 2;
     for (int dl = 0; dl < 5; dl++) {
         const GlDFlashLayer *L = &e->df_layers[dl];
-        if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_k, kv_dim, D, n_inj,
-                               e->u_buf, e->u_bf16_buf, e->df_k_buf) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_v, kv_dim, D, n_inj,
-                               e->u_buf, e->u_bf16_buf, e->df_v_buf) != PM_OK) return PM_DEVICE;
+        if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_kv_sub, kv2_dim, D, n_inj, e->qkvg_buf) != PM_OK) return PM_DEVICE;
         /* Pass n_head = 0 so only the n_head_kv = 8 K/V heads execute! */
-        PmArg a_kv[17] = {
+        PmArg a_kv[22] = {
             arg_i(n_inj), arg_i(0), arg_i(e->df_n_kv_heads),
+            arg_i(kv2_dim), arg_i(0), arg_i(0), arg_i(kv_dim),
             arg_i(pos0), arg_i(2 /* NEOX */), arg_i(1 /* is_swa */), arg_i(e->swa_cap), arg_i(1 /* store_kv */),
             arg_f(e->rms_eps), arg_f(e->rope_theta),
+            arg_v(e->qkvg_buf, 0, (int64_t)n_inj * kv2_dim),
             arg_v(e->q_buf, 0, 128),
-            arg_v(e->df_k_buf, 0, (int64_t)n_inj * kv_dim),
-            arg_v(e->df_v_buf, 0, (int64_t)n_inj * kv_dim),
+            arg_v(e->df_k_buf, 0, 1),
+            arg_v(e->df_v_buf, 0, 1),
             arg_t_f32(e->df_buf, &L->attn_q_norm),
             arg_t_f32(e->df_buf, &L->attn_k_norm),
             arg_v(e->k_df_buf, dl * layer_kv_bytes, (int64_t)e->swa_cap * kv_dim),
             arg_v(e->v_df_buf, dl * layer_kv_bytes, (int64_t)e->swa_cap * kv_dim)
         };
-        if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)n_inj * e->df_n_kv_heads, 32, 128, a_kv, 17) != PM_OK) {
+        if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)n_inj * e->df_n_kv_heads, 32, 128, a_kv, 22) != PM_OK) {
             return PM_DEVICE;
         }
     }
@@ -1254,7 +1329,8 @@ static int gl_flush_pending_inject(GlMetalEngine *e, double *gpu_sec_out, char *
 /* Encode trunk forward pass for `n_tok` tokens at `pos0 .. pos0 + n_tok - 1`.
    `logits_mode`: 0 = none, 1 = last token only (row 0 of logits_buf), 2 = all `n_tok` rows (rows 0..n_tok-1). */
 static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
-                                int pos0, int n_tok, int record_taps, int logits_mode) {
+                                int pos0, int n_tok, int record_taps, int taps_row_off,
+                                int logits_mode, int write_logits) {
     int D = e->dim;
     int H = e->hidden_dim;
     int QH = e->n_heads;
@@ -1263,8 +1339,13 @@ static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
     int kv_dim = KVH * 128;
     int64_t swa_layer_elems = (int64_t)e->swa_cap * kv_dim;
     int64_t glb_layer_elems = (int64_t)e->max_seq * kv_dim;
+    int64_t taps_byte_off = (int64_t)taps_row_off * 5 * D * 4;
 
-    /* 1. Embed + unweighted RMSNorm (`eps = 1e-5`) */
+    int qkvg_dim = 2 * q_dim + 2 * kv_dim;
+    int gate_off = q_dim + 2 * kv_dim;
+    int w13_dim = 2 * H;
+
+    /* 1. Embed + unweighted RMSNorm (`eps = 1e-5`), optional tap at il=0, and layer-0 attn_norm -> INT8 */
     PmArg a_emb[6] = {
         arg_i(D), arg_i(1), arg_f(e->rms_eps),
         arg_v(e->tok_buf, 0, n_tok),
@@ -1273,46 +1354,25 @@ static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
     };
     if (pm_launch(batch, e->kernels[K_EMBED_Q4K_RMS], n_tok, 256, 256, a_emb, 6) != PM_OK) return PM_DEVICE;
 
+    if (record_taps) {
+        int tap0 = gl_tap_slot_of(e, 0);
+        if (tap0 >= 0) {
+            PmArg a_tap[5] = {
+                arg_i(n_tok), arg_i(D), arg_i(tap0),
+                arg_v(e->h_buf, 0, (int64_t)n_tok * D),
+                arg_v(e->taps_f32_buf, taps_byte_off, (int64_t)n_tok * 5 * D)
+            };
+            if (pm_launch(batch, e->kernels[K_COPY_TAP], (n_tok * D + 1023) / 1024, 256, 256, a_tap, 5) != PM_OK) return PM_DEVICE;
+        }
+    }
+    if (gl_launch_rmsnorm_i8(e, batch, e->h_buf, 0, e->trunk_buf, &e->layers[0].attn_norm,
+                             n_tok, D, 0 /* write_f32 */, 1 /* emit_i8 */, e->rms_eps) != PM_OK) return PM_DEVICE;
+
     for (int il = 0; il < e->n_layers; il++) {
         const GlTrunkLayer *L = &e->layers[il];
 
-        /* Optional DFlash-2 tap at `il in {2, 14, 26, 38, 50}` */
-        if (record_taps && e->dflash_ready) {
-            int tap_slot = -1;
-            for (int ts = 0; ts < 5; ts++) {
-                if (e->df_target_layers[ts] == il) { tap_slot = ts; break; }
-            }
-            if (tap_slot >= 0) {
-                PmArg a_tap[6] = {
-                    arg_i(n_tok), arg_i(D), arg_i(tap_slot),
-                    arg_v(e->h_buf, 0, (int64_t)n_tok * D),
-                    arg_v(e->taps_f32_buf, 0, (int64_t)n_tok * 5 * D),
-                    arg_v(e->taps_bf16_buf, 0, (int64_t)n_tok * 5 * D)
-                };
-                int items = (n_tok * D + 1023) / 1024;
-                if (pm_launch(batch, e->kernels[K_COPY_TAP], items, 256, 256, a_tap, 6) != PM_OK) return PM_DEVICE;
-            }
-        }
-
-        /* Pre-attention RMSNorm (`eps = 1e-5`) */
-        PmArg a_an[7] = {
-            arg_i(D), arg_i(1), arg_f(e->rms_eps),
-            arg_v(e->h_buf, 0, (int64_t)n_tok * D),
-            arg_t_f32(e->trunk_buf, &L->attn_norm),
-            arg_v(e->u_buf, 0, (int64_t)n_tok * D),
-            arg_v(e->u_bf16_buf, 0, (int64_t)n_tok * D)
-        };
-        if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], n_tok, 256, 256, a_an, 7) != PM_OK) return PM_DEVICE;
-
-        /* Q, K, V, and Attention Output Gate projections */
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->attn_q, q_dim, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->q_buf) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->attn_k, kv_dim, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->k_buf) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->attn_v, kv_dim, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->v_buf) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->attn_gate, q_dim, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->gate_buf) != PM_OK) return PM_DEVICE;
+        /* Fused [wq ; wk ; wv ; w_gate] (`[8704, 6656]`) projection */
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &L->attn_qkvg, qkvg_dim, D, n_tok, e->qkvg_buf) != PM_OK) return PM_DEVICE;
 
         int swa = e->is_swa[il];
         PmBuffer k_cbuf = swa ? e->k_swa_buf : e->k_glb_buf;
@@ -1322,211 +1382,220 @@ static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
         int kv_cap = swa ? e->swa_cap : e->max_seq;
         int rope_mode = swa ? 1 /* NORM interleaved RoPE */ : 0 /* NoPE on global layers */;
 
-        PmArg a_qk[17] = {
+        PmArg a_qk[22] = {
             arg_i(n_tok), arg_i(QH), arg_i(KVH),
+            arg_i(qkvg_dim), arg_i(0), arg_i(q_dim), arg_i(q_dim + kv_dim),
             arg_i(pos0), arg_i(rope_mode), arg_i(swa), arg_i(kv_cap), arg_i(1 /* store_kv */),
             arg_f(e->rms_eps), arg_f(e->rope_theta),
+            arg_v(e->qkvg_buf, 0, (int64_t)n_tok * qkvg_dim),
             arg_v(e->q_buf, 0, (int64_t)n_tok * q_dim),
-            arg_v(e->k_buf, 0, (int64_t)n_tok * kv_dim),
-            arg_v(e->v_buf, 0, (int64_t)n_tok * kv_dim),
+            arg_v(e->q_buf, 0, 1),
+            arg_v(e->q_buf, 0, 1),
             arg_t_f32(e->trunk_buf, &L->attn_q_norm),
             arg_t_f32(e->trunk_buf, &L->attn_k_norm),
             arg_v(k_cbuf, c_byte_off, c_elems),
             arg_v(v_cbuf, c_byte_off, c_elems)
         };
-        if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)n_tok * (QH + KVH), 32, 128, a_qk, 17) != PM_OK) {
+        if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)n_tok * (QH + KVH), 32, 128, a_qk, 22) != PM_OK) {
             return PM_DEVICE;
         }
 
-        if (n_tok == 1) {
-            PmArg a_sp[12] = {
-                arg_i(QH), arg_i(KVH), arg_i(GL_ATTN_SPLITS),
-                arg_i(pos0), arg_i(swa), arg_i(e->swa_window), arg_i(kv_cap),
-                arg_v(e->q_buf, 0, q_dim),
-                arg_v(k_cbuf, c_byte_off, c_elems),
-                arg_v(v_cbuf, c_byte_off, c_elems),
-                arg_v(e->part_out_buf, 0, QH * GL_ATTN_SPLITS * 128),
-                arg_v(e->part_ml_buf, 0, QH * GL_ATTN_SPLITS * 2)
-            };
-            if (pm_launch(batch, e->kernels[K_ATTN_TRUNK_SPLIT], QH * GL_ATTN_SPLITS, 32, 128, a_sp, 12) != PM_OK) {
-                return PM_DEVICE;
-            }
-            PmArg a_rd[6] = {
-                arg_i(QH), arg_i(GL_ATTN_SPLITS),
-                arg_v(e->part_out_buf, 0, QH * GL_ATTN_SPLITS * 128),
-                arg_v(e->part_ml_buf, 0, QH * GL_ATTN_SPLITS * 2),
-                arg_v(e->gate_buf, 0, q_dim),
-                arg_v(e->attn_out_buf, 0, q_dim)
-            };
-            if (pm_launch(batch, e->kernels[K_ATTN_TRUNK_REDUCE], QH, 32, 128, a_rd, 6) != PM_OK) {
-                return PM_DEVICE;
-            }
-        } else {
-            PmArg a_ab[13] = {
-                arg_i(n_tok), arg_i(QH), arg_i(KVH),
-                arg_i(pos0), arg_i(swa), arg_i(e->swa_window), arg_i(kv_cap),
-                arg_v(e->q_buf, 0, (int64_t)n_tok * q_dim),
-                arg_v(e->gate_buf, 0, (int64_t)n_tok * q_dim),
-                arg_v(k_cbuf, c_byte_off, c_elems),
-                arg_v(v_cbuf, c_byte_off, c_elems),
-                arg_v(e->attn_out_buf, 0, (int64_t)n_tok * q_dim),
-                arg_v(e->attn_bf16_buf, 0, (int64_t)n_tok * q_dim)
-            };
-            if (pm_launch(batch, e->kernels[K_ATTN_TRUNK_BATCH], (int64_t)n_tok * QH, 32, 128, a_ab, 13) != PM_OK) {
-                return PM_DEVICE;
-            }
+        int max_keys = swa ? ((pos0 + n_tok < e->swa_window) ? (pos0 + n_tok) : e->swa_window) : (pos0 + n_tok);
+        int n_splits = 1;
+        if (n_tok == 1 && max_keys > 64) {
+            n_splits = (max_keys >= 512) ? GL_ATTN_SPLITS : 4;
+        } else if (n_tok > 1 && n_tok <= 16 && max_keys > 64) {
+            n_splits = (max_keys >= 1024) ? GL_ATTN_SPLITS : ((max_keys > 256) ? 4 : 2);
+        } else if (n_tok > 16 && n_tok <= 32 && max_keys >= 512) {
+            n_splits = 2;
         }
-
-        /* wo projection + Post-Attention RMSNorm (`eps = 1e-8`) + residual add */
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->attn_output, D, q_dim, n_tok,
-                               e->attn_out_buf, e->attn_bf16_buf, e->wo_buf) != PM_OK) return PM_DEVICE;
-
-        PmArg a_pa[6] = {
-            arg_i(D), arg_f(e->post_rms_eps),
-            arg_v(e->wo_buf, 0, (int64_t)n_tok * D),
-            arg_t_f32(e->trunk_buf, &L->post_attn_norm),
-            arg_v(e->h_buf, 0, (int64_t)n_tok * D),
-            arg_v(e->ffn_in_buf, 0, (int64_t)n_tok * D)
-        };
-        if (pm_launch(batch, e->kernels[K_POSTNORM_ADD], n_tok, 256, 256, a_pa, 6) != PM_OK) return PM_DEVICE;
-
-        /* Pre-FFN RMSNorm (`eps = 1e-5`) */
-        PmArg a_fn[7] = {
-            arg_i(D), arg_i(1), arg_f(e->rms_eps),
-            arg_v(e->ffn_in_buf, 0, (int64_t)n_tok * D),
-            arg_t_f32(e->trunk_buf, &L->ffn_norm),
-            arg_v(e->u_buf, 0, (int64_t)n_tok * D),
-            arg_v(e->u_bf16_buf, 0, (int64_t)n_tok * D)
-        };
-        if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], n_tok, 256, 256, a_fn, 7) != PM_OK) return PM_DEVICE;
-
-        /* SwiGLU FFN */
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->ffn_gate, H, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->ffn_gate_buf) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->ffn_up, H, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->ffn_up_buf) != PM_OK) return PM_DEVICE;
+        int fuse_i8 = (n_splits == 1 && n_tok > 1) ? 1 : 0;
+        int n_pairs = (n_tok + 1) / 2;
+        int q_blocks = n_tok * (q_dim >> 5);
         {
-            int tot_ff = n_tok * H;
-            PmArg a_sw[5] = {
-                arg_i(tot_ff),
-                arg_v(e->ffn_gate_buf, 0, tot_ff),
-                arg_v(e->ffn_up_buf, 0, tot_ff),
-                arg_v(e->ffn_act_buf, 0, tot_ff),
-                arg_v(e->ffn_act_bf16_buf, 0, tot_ff)
+            PmArg a_fa[19] = {
+                arg_i(n_tok), arg_i(n_splits),
+                arg_i(qkvg_dim), arg_i(gate_off),
+                arg_i(pos0), arg_i(swa), arg_i(e->swa_window), arg_i(kv_cap), arg_i(fuse_i8),
+                arg_v(e->q_buf, 0, (int64_t)n_tok * q_dim),
+                arg_v(k_cbuf, c_byte_off, c_elems),
+                arg_v(v_cbuf, c_byte_off, c_elems),
+                arg_v(e->qkvg_buf, 0, (int64_t)n_tok * qkvg_dim),
+                arg_v(e->part_out_buf, 0, n_splits > 1 ? (int64_t)n_tok * QH * n_splits * 128 : 1),
+                arg_v(e->part_ml_buf, 0, n_splits > 1 ? (int64_t)n_tok * QH * n_splits * 2 : 1),
+                arg_v(e->attn_out_buf, 0, fuse_i8 ? 1 : (int64_t)n_tok * q_dim),
+                arg_v(e->act_qs_buf, 0, fuse_i8 ? (int64_t)n_tok * q_dim : 1),
+                arg_v(e->act_ds_buf, 0, fuse_i8 ? q_blocks : 1),
+                arg_v(e->act_sum_buf, 0, fuse_i8 ? q_blocks : 1)
             };
-            if (pm_launch(batch, e->kernels[K_SWIGLU_F32_BF16], (tot_ff + 1023) / 1024, 256, 256, a_sw, 5) != PM_OK) {
+            if (pm_launch(batch, e->kernels[K_ATTN_TRUNK_FLASH_M5], (int64_t)n_pairs * 2 * n_splits, 128, 128, a_fa, 19) != PM_OK) {
                 return PM_DEVICE;
             }
         }
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &L->ffn_down, D, H, n_tok,
-                               e->ffn_act_buf, e->ffn_act_bf16_buf, e->ffn_down_buf) != PM_OK) return PM_DEVICE;
+        if (n_splits > 1) {
+            PmArg a_rd[9] = {
+                arg_i(n_tok), arg_i(QH), arg_i(n_splits), arg_i(qkvg_dim), arg_i(gate_off),
+                arg_v(e->part_out_buf, 0, (int64_t)n_tok * QH * n_splits * 128),
+                arg_v(e->part_ml_buf, 0, (int64_t)n_tok * QH * n_splits * 2),
+                arg_v(e->qkvg_buf, 0, (int64_t)n_tok * qkvg_dim),
+                arg_v(e->attn_out_buf, 0, (int64_t)n_tok * q_dim)
+            };
+            if (pm_launch(batch, e->kernels[K_ATTN_TRUNK_REDUCE], (int64_t)n_tok * QH, 32, 128, a_rd, 9) != PM_OK) {
+                return PM_DEVICE;
+            }
+        }
 
-        /* Post-FFN RMSNorm (`eps = 1e-8`) + residual add -> h_buf */
-        PmArg a_pf[6] = {
-            arg_i(D), arg_f(e->post_rms_eps),
-            arg_v(e->ffn_down_buf, 0, (int64_t)n_tok * D),
-            arg_t_f32(e->trunk_buf, &L->post_ffw_norm),
-            arg_v(e->ffn_in_buf, 0, (int64_t)n_tok * D),
-            arg_v(e->h_buf, 0, (int64_t)n_tok * D)
-        };
-        if (pm_launch(batch, e->kernels[K_POSTNORM_ADD], n_tok, 256, 256, a_pf, 6) != PM_OK) return PM_DEVICE;
+        /* Quantize attn_out -> INT8 (when not already fused in gl_attn_trunk_flash_m5) + wo + post_attn_norm */
+        if (!fuse_i8) {
+            if (gl_launch_quant_i8(e, batch, e->attn_out_buf, 0, n_tok, q_dim) != PM_OK) return PM_DEVICE;
+        }
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &L->attn_output, D, q_dim, n_tok, e->wo_buf) != PM_OK) return PM_DEVICE;
+
+        if (gl_launch_postnorm_res_prenorm_i8(e, batch, e->wo_buf, &L->post_attn_norm,
+                                              e->h_buf, e->ffn_in_buf, -1 /* tap_slot */, 0,
+                                              1 /* do_prenorm */, &L->ffn_norm, n_tok, D) != PM_OK) return PM_DEVICE;
+
+        /* Fused [w1 ; w3] (`[39936, 6656]`) + Fused SwiGLU->INT8 + ffn_down */
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &L->ffn_13, w13_dim, D, n_tok, e->w13_buf) != PM_OK) return PM_DEVICE;
+        {
+            int ff_blocks = n_tok * (H >> 5);
+            int emit_eo = (n_tok == 1) ? 1 : 0;
+            PmArg a_sw[9] = {
+                arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(emit_eo),
+                arg_v(e->w13_buf, 0, (int64_t)n_tok * w13_dim),
+                arg_v(e->w13_buf, 0, 1),
+                arg_v(e->act_qs_buf, 0, (int64_t)n_tok * H),
+                arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)ff_blocks * 8 : 8),
+                arg_v(e->act_ds_buf, 0, ff_blocks),
+                arg_v(e->act_sum_buf, 0, ff_blocks)
+            };
+            if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 7) / 8, 128, 128, a_sw, 9) != PM_OK) {
+                return PM_DEVICE;
+            }
+        }
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &L->ffn_down, D, H, n_tok, e->ffn_down_buf) != PM_OK) return PM_DEVICE;
+
+        /* Fused (post_ffw_norm + residual + optional next-layer tap + next attn_norm or output_norm -> INT8) */
+        if (il + 1 < e->n_layers) {
+            int next_tap = record_taps ? gl_tap_slot_of(e, il + 1) : -1;
+            if (gl_launch_postnorm_res_prenorm_i8(e, batch, e->ffn_down_buf, &L->post_ffw_norm,
+                                                  e->ffn_in_buf, e->h_buf, next_tap, taps_byte_off,
+                                                  1 /* do_prenorm */, &e->layers[il + 1].attn_norm,
+                                                  n_tok, D) != PM_OK) return PM_DEVICE;
+        } else {
+            int fuse_out_norm = (logits_mode == 2) || (logits_mode == 1 && n_tok == 1);
+            if (gl_launch_postnorm_res_prenorm_i8(e, batch, e->ffn_down_buf, &L->post_ffw_norm,
+                                                  e->ffn_in_buf, e->h_buf, -1, 0,
+                                                  fuse_out_norm, &e->output_norm,
+                                                  n_tok, D) != PM_OK) return PM_DEVICE;
+        }
     }
 
     if (logits_mode == 1) {
         /* Last token only -> row 0 of logits_buf */
-        int64_t last_f32_off = (int64_t)(n_tok - 1) * D * 4;
-        PmArg a_on[7] = {
-            arg_i(D), arg_i(1), arg_f(e->rms_eps),
-            arg_v(e->h_buf, last_f32_off, D),
-            arg_t_f32(e->trunk_buf, &e->output_norm),
-            arg_v(e->u_buf, 0, D),
-            arg_v(e->u_bf16_buf, 0, D)
-        };
-        if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], 1, 256, 256, a_on, 7) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, 1,
-                               e->u_buf, e->u_bf16_buf, e->logits_buf) != PM_OK) return PM_DEVICE;
-        PmArg a_lg[7] = {
-            arg_i(e->vocab_size), arg_i(1), arg_f(e->logit_scale), arg_f(e->logit_softcap),
+        if (n_tok > 1) {
+            int64_t last_f32_off = (int64_t)(n_tok - 1) * D * 4;
+            if (gl_launch_rmsnorm_i8(e, batch, e->h_buf, last_f32_off, e->trunk_buf, &e->output_norm,
+                                     1, D, 0 /* write_f32 */, 1 /* emit_i8 */, e->rms_eps) != PM_OK) return PM_DEVICE;
+        }
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, 1, e->logits_buf) != PM_OK) return PM_DEVICE;
+        PmArg a_lg[8] = {
+            arg_i(e->vocab_size), arg_i(1), arg_i(write_logits), arg_f(e->logit_scale), arg_f(e->logit_softcap),
             arg_v(e->logits_buf, 0, e->vocab_size),
             arg_v(e->top_ids_buf, 0, 16),
             arg_v(e->top_vals_buf, 0, 16)
         };
-        if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], 1, 256, 256, a_lg, 7) != PM_OK) return PM_DEVICE;
+        if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], 1, 256, 256, a_lg, 8) != PM_OK) return PM_DEVICE;
     } else if (logits_mode == 2) {
-        /* All n_tok (<= 16) rows -> rows 0..n_tok-1 of logits_buf */
-        PmArg a_on[7] = {
-            arg_i(D), arg_i(1), arg_f(e->rms_eps),
-            arg_v(e->h_buf, 0, (int64_t)n_tok * D),
-            arg_t_f32(e->trunk_buf, &e->output_norm),
-            arg_v(e->u_buf, 0, (int64_t)n_tok * D),
-            arg_v(e->u_bf16_buf, 0, (int64_t)n_tok * D)
-        };
-        if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], n_tok, 256, 256, a_on, 7) != PM_OK) return PM_DEVICE;
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, n_tok,
-                               e->u_buf, e->u_bf16_buf, e->logits_buf) != PM_OK) return PM_DEVICE;
-        PmArg a_lg[7] = {
-            arg_i(e->vocab_size), arg_i(1), arg_f(e->logit_scale), arg_f(e->logit_softcap),
+        /* All n_tok (<= 16) rows already quantized via fused output_norm in layer 51! */
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, n_tok, e->logits_buf) != PM_OK) return PM_DEVICE;
+        PmArg a_lg[8] = {
+            arg_i(e->vocab_size), arg_i(1), arg_i(write_logits), arg_f(e->logit_scale), arg_f(e->logit_softcap),
             arg_v(e->logits_buf, 0, (int64_t)n_tok * e->vocab_size),
             arg_v(e->top_ids_buf, 0, (int64_t)n_tok * 16),
             arg_v(e->top_vals_buf, 0, (int64_t)n_tok * 16)
         };
-        if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], n_tok, 256, 256, a_lg, 7) != PM_OK) return PM_DEVICE;
+        if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], n_tok, 256, 256, a_lg, 8) != PM_OK) return PM_DEVICE;
     }
     return PM_OK;
 }
 
-/* ---- Parallel Q4_K -> QS4_K 4-Row Tile Repacker (Zero Disk Overhead, Immediate munmap) ---- */
+/* ---- Parallel Q4_K -> M5 `int4b_format` (`GK = 32`, `has_dmin = 1`) Repacker & Row Concatenator ---- */
 typedef struct {
-    GlTensor *t;
-    int       repack_qs4;
-    uint64_t  src_off;
-    uint64_t  src_bytes;
-    uint64_t  dst_off;
-    uint64_t  dst_bytes;
+    GlTensor       *t;
+    int             repack_i4b;
+    int             n_srcs;
+    const GlTensor *srcs[4];
+    uint64_t        src_off;
+    uint64_t        src_bytes;
+    uint64_t        dst_qs_off;
+    uint64_t        dst_ds_off;
+    uint64_t        dst_mn_off;
+    uint64_t        qs_bytes;
 } GlPackJob;
+
+typedef struct {
+    int      job_idx;
+    uint64_t src_off;
+    int      dst_row_off;
+    int      r_beg;
+    int      r_end;
+} GlPackUnit;
 
 typedef struct {
     const uint8_t *src_base;
     uint8_t       *dst_base;
     GlPackJob     *jobs;
-    int            n_jobs;
+    GlPackUnit    *units;
+    int            n_units;
     atomic_int     next_unit;
-    int            total_units;
 } GlPackCtx;
 
-static void gl_repack_qs4_rows(const uint8_t *src_tensor, uint8_t *dst_tensor,
-                               int cols, int rows, int rg4_begin, int rg4_end) {
+static void gl_repack_i4b_rows(const uint8_t *src_tensor,
+                               uint8_t *dst_qs, uint16_t *dst_ds, uint16_t *dst_mn,
+                               int cols, int dst_row_off, int r_beg, int r_end) {
     int n_sb = cols >> 8;
-    size_t row_bytes = (size_t)n_sb * 144u;
-    for (int rg4 = rg4_begin; rg4 < rg4_end; rg4++) {
-        uint32_t *tp_row = (uint32_t *)(dst_tensor + (size_t)rg4 * (size_t)n_sb * 592u);
+    int bpr = cols >> 5;
+    size_t src_row_bytes = (size_t)n_sb * 144u;
+    size_t dst_row_qs = (size_t)(cols >> 1);
+    for (int r = r_beg; r < r_end; r++) {
+        int dr = dst_row_off + r;
+        const uint8_t *srow = src_tensor + (size_t)r * src_row_bytes;
+        uint8_t *qrow = dst_qs + (size_t)dr * dst_row_qs;
+        uint16_t *drow = dst_ds + (size_t)dr * (size_t)bpr;
+        uint16_t *mrow = dst_mn + (size_t)dr * (size_t)bpr;
         for (int sb = 0; sb < n_sb; sb++) {
-            uint32_t *tp = tp_row + (size_t)sb * 148u;
-            memset(tp, 0, 592u);
-            for (int dr = 0; dr < 4; dr++) {
-                int r = rg4 * 4 + dr;
-                if (r >= rows) continue;
-                const uint8_t *wb = src_tensor + (size_t)r * row_bytes + (size_t)sb * 144u;
-                const uint32_t *wu = (const uint32_t *)wb;
-                uint32_t rsh = (uint32_t)(dr * 8);
-                tp[144 + dr] = wu[0];
-                for (int is = 0; is < 8; is++) {
-                    uint32_t sc = (is < 4) ? (wb[4 + is] & 63u)
-                                           : ((wb[8 + is] & 15u) | ((wb[is] >> 6u) << 4u));
-                    uint32_t mn = (is < 4) ? (wb[8 + is] & 63u)
-                                           : ((wb[8 + is] >> 4u) | ((wb[4 + is] >> 6u) << 4u));
-                    tp[128 + is] |= (sc << rsh);
-                    tp[136 + is] |= (mn << rsh);
+            const uint8_t *wb = srow + (size_t)sb * 144u;
+            __fp16 d_h, dmin_h;
+            memcpy(&d_h, wb, 2);
+            memcpy(&dmin_h, wb + 2, 2);
+            float d = (float)d_h;
+            float dmin = (float)dmin_h;
+            const uint8_t *sc_bytes = wb + 4;
+            for (int is = 0; is < 8; is++) {
+                uint32_t sc, mn;
+                if (is < 4) {
+                    sc = sc_bytes[is] & 63u;
+                    mn = sc_bytes[4 + is] & 63u;
+                } else {
+                    int k = is - 4;
+                    sc = (sc_bytes[8 + k] & 15u) | ((sc_bytes[k] >> 6u) << 4u);
+                    mn = (sc_bytes[8 + k] >> 4u) | ((sc_bytes[4 + k] >> 6u) << 4u);
                 }
-                for (int lane = 0; lane < 32; lane++) {
-                    int is = lane >> 2;
-                    int l4 = lane & 3;
-                    int g = is >> 1;
-                    uint32_t sh = (uint32_t)((is & 1) * 4);
-                    const uint32_t *qp = wu + 4 + g * 8 + l4 * 2;
-                    uint32_t lo4 = (qp[0] >> sh) & 0x0F0F0F0Fu;
-                    uint32_t hi4 = (qp[1] >> sh) & 0x0F0F0F0Fu;
-                    tp[lane * 4 + dr] = lo4 | (hi4 << 4u);
+                __fp16 dw_h = (__fp16)(d * (float)sc);
+                float dw = (float)dw_h;
+                __fp16 wm_h = (__fp16)(dmin * (float)mn - 8.0f * dw);
+                int blk = sb * 8 + is;
+                memcpy(&drow[blk], &dw_h, 2);
+                memcpy(&mrow[blk], &wm_h, 2);
+
+                const uint8_t *qs_g = wb + 16 + (is >> 1) * 32;
+                uint32_t sh = (uint32_t)((is & 1) * 4);
+                uint8_t *qdst = qrow + blk * 16;
+                for (int kp = 0; kp < 16; kp++) {
+                    uint8_t lo = (qs_g[kp * 2 + 0] >> sh) & 0x0Fu;
+                    uint8_t hi = (qs_g[kp * 2 + 1] >> sh) & 0x0Fu;
+                    qdst[kp] = (uint8_t)((lo | (hi << 4u)) ^ 0x88u);
                 }
             }
         }
@@ -1536,17 +1605,19 @@ static void gl_repack_qs4_rows(const uint8_t *src_tensor, uint8_t *dst_tensor,
 static void *gl_pack_worker_fn(void *arg) {
     GlPackCtx *ctx = (GlPackCtx *)arg;
     for (;;) {
-        int j = atomic_fetch_add_explicit(&ctx->next_unit, 1, memory_order_relaxed);
-        if (j >= ctx->n_jobs) break;
-        const GlPackJob *jb = &ctx->jobs[j];
-        if (!jb->repack_qs4) {
-            memcpy(ctx->dst_base + jb->dst_off, ctx->src_base + jb->src_off, (size_t)jb->src_bytes);
+        int u = atomic_fetch_add_explicit(&ctx->next_unit, 1, memory_order_relaxed);
+        if (u >= ctx->n_units) break;
+        const GlPackUnit *un = &ctx->units[u];
+        const GlPackJob *jb = &ctx->jobs[un->job_idx];
+        if (!jb->repack_i4b) {
+            memcpy(ctx->dst_base + jb->dst_qs_off, ctx->src_base + jb->src_off, (size_t)jb->src_bytes);
         } else {
             int cols = (int)jb->t->dims[0];
-            int rows = (int)jb->t->dims[1];
-            int n_rg4 = (rows + 3) >> 2;
-            gl_repack_qs4_rows(ctx->src_base + jb->src_off, ctx->dst_base + jb->dst_off,
-                               cols, rows, 0, n_rg4);
+            gl_repack_i4b_rows(ctx->src_base + un->src_off,
+                               ctx->dst_base + jb->dst_qs_off,
+                               (uint16_t *)(ctx->dst_base + jb->dst_ds_off),
+                               (uint16_t *)(ctx->dst_base + jb->dst_mn_off),
+                               cols, un->dst_row_off, un->r_beg, un->r_end);
         }
     }
     return NULL;
@@ -1555,22 +1626,47 @@ static void *gl_pack_worker_fn(void *arg) {
 static int gl_pack_gguf_to_metal(GlPackJob *jobs, int n_jobs, const uint8_t *src_map,
                                  PmBuffer *out_buf, size_t *out_bytes, char *err, size_t err_cap) {
     uint64_t cur_off = 0;
+    int max_units = 0;
     for (int i = 0; i < n_jobs; i++) {
         GlTensor *t = jobs[i].t;
-        jobs[i].src_off = t->offset;
-        jobs[i].src_bytes = t->nbytes;
         cur_off = (cur_off + 63ull) & ~63ull;
-        jobs[i].dst_off = cur_off;
-        if (jobs[i].repack_qs4) {
-            uint64_t cols = t->dims[0];
-            uint64_t rows = t->dims[1];
-            uint64_t n_rg4 = (rows + 3ull) >> 2;
-            uint64_t n_sb = cols >> 8;
-            jobs[i].dst_bytes = n_rg4 * n_sb * 592ull;
+        jobs[i].dst_qs_off = cur_off;
+        if (jobs[i].repack_i4b) {
+            if (jobs[i].n_srcs == 0) {
+                jobs[i].n_srcs = 1;
+                jobs[i].srcs[0] = t;
+            }
+            uint64_t cols = jobs[i].srcs[0]->dims[0];
+            uint64_t tot_rows = 0;
+            for (int s = 0; s < jobs[i].n_srcs; s++) {
+                uint64_t sr = jobs[i].srcs[s]->dims[1];
+                tot_rows += sr;
+                max_units += (int)((sr + 511ull) / 512ull);
+            }
+            t->dims[0] = cols;
+            t->dims[1] = tot_rows;
+            t->ndims = 2;
+            t->present = 1;
+            uint64_t bpr = cols >> 5;
+            uint64_t qs_b = tot_rows * (cols >> 1);
+            uint64_t ds_b = tot_rows * bpr * 2ull;
+            jobs[i].qs_bytes = qs_b;
+            cur_off += qs_b;
+            cur_off = (cur_off + 63ull) & ~63ull;
+            jobs[i].dst_ds_off = cur_off;
+            cur_off += ds_b;
+            cur_off = (cur_off + 63ull) & ~63ull;
+            jobs[i].dst_mn_off = cur_off;
+            cur_off += ds_b;
         } else {
-            jobs[i].dst_bytes = t->nbytes;
+            jobs[i].src_off = t->offset;
+            jobs[i].src_bytes = t->nbytes;
+            jobs[i].qs_bytes = t->nbytes;
+            jobs[i].dst_ds_off = 0;
+            jobs[i].dst_mn_off = 0;
+            cur_off += t->nbytes;
+            max_units += 1;
         }
-        cur_off += jobs[i].dst_bytes;
     }
     size_t total = (size_t)((cur_off + 4095ull) & ~4095ull);
     if (pm_alloc_unset(total, out_buf) != PM_OK) {
@@ -1578,22 +1674,52 @@ static int gl_pack_gguf_to_metal(GlPackJob *jobs, int n_jobs, const uint8_t *src
                           (double)total / (1024.0 * 1024.0 * 1024.0), pm_log());
         return -1;
     }
+    GlPackUnit *units = (GlPackUnit *)calloc((size_t)(max_units + 1), sizeof(GlPackUnit));
+    if (!units) return -1;
+    int nu = 0;
+    for (int i = 0; i < n_jobs; i++) {
+        if (!jobs[i].repack_i4b) {
+            units[nu].job_idx = i;
+            nu++;
+        } else {
+            int row_acc = 0;
+            for (int s = 0; s < jobs[i].n_srcs; s++) {
+                int srows = (int)jobs[i].srcs[s]->dims[1];
+                uint64_t soff = jobs[i].srcs[s]->offset;
+                for (int r0 = 0; r0 < srows; r0 += 512) {
+                    int r1 = r0 + 512;
+                    if (r1 > srows) r1 = srows;
+                    units[nu].job_idx = i;
+                    units[nu].src_off = soff;
+                    units[nu].dst_row_off = row_acc;
+                    units[nu].r_beg = r0;
+                    units[nu].r_end = r1;
+                    nu++;
+                }
+                row_acc += srows;
+            }
+        }
+    }
+
     GlPackCtx ctx;
     ctx.src_base = src_map;
     ctx.dst_base = (uint8_t *)pm_contents(*out_buf);
     ctx.jobs = jobs;
-    ctx.n_jobs = n_jobs;
+    ctx.units = units;
+    ctx.n_units = nu;
     atomic_init(&ctx.next_unit, 0);
-    ctx.total_units = n_jobs;
 
     pthread_t th[8];
     int n_th = 8;
     for (int k = 0; k < n_th; k++) pthread_create(&th[k], NULL, gl_pack_worker_fn, &ctx);
     for (int k = 0; k < n_th; k++) pthread_join(th[k], NULL);
+    free(units);
 
     for (int i = 0; i < n_jobs; i++) {
-        jobs[i].t->offset = jobs[i].dst_off;
-        jobs[i].t->nbytes = jobs[i].dst_bytes;
+        jobs[i].t->offset = jobs[i].dst_qs_off;
+        jobs[i].t->nbytes = jobs[i].qs_bytes;
+        jobs[i].t->ds_off = jobs[i].dst_ds_off;
+        jobs[i].t->mn_off = jobs[i].dst_mn_off;
     }
     pm_mark_readonly(*out_buf);
     if (out_bytes) *out_bytes = total;
@@ -1776,25 +1902,33 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         GlPackJob *tjobs = (GlPackJob *)calloc(16 + (size_t)e->n_layers * 16u, sizeof(GlPackJob));
         if (!tjobs) { gl_metal_close(e); return NULL; }
         int nj = 0;
-#define ADD_JOB(arr, tensor_expr, is_qs4) \
-        do { if ((tensor_expr).present) { (arr)[nj].t = &(tensor_expr); (arr)[nj].repack_qs4 = (is_qs4); nj++; } } while (0)
+#define ADD_JOB(arr, tensor_expr, is_i4b) \
+        do { if ((tensor_expr).present) { (arr)[nj].t = &(tensor_expr); (arr)[nj].repack_i4b = (is_i4b); nj++; } } while (0)
         ADD_JOB(tjobs, e->tok_embd, 0); /* kept in GGUF Q4_K for token-ID row embedding */
         ADD_JOB(tjobs, e->output_norm, 0);
         ADD_JOB(tjobs, e->output, 1);
         for (int il = 0; il < e->n_layers; il++) {
             GlTrunkLayer *L = &e->layers[il];
             ADD_JOB(tjobs, L->attn_norm, 0);
-            ADD_JOB(tjobs, L->attn_q, 1);
-            ADD_JOB(tjobs, L->attn_k, 1);
-            ADD_JOB(tjobs, L->attn_v, 1);
-            ADD_JOB(tjobs, L->attn_gate, 1);
+            tjobs[nj].t = &L->attn_qkvg;
+            tjobs[nj].repack_i4b = 1;
+            tjobs[nj].n_srcs = 4;
+            tjobs[nj].srcs[0] = &L->attn_q;
+            tjobs[nj].srcs[1] = &L->attn_k;
+            tjobs[nj].srcs[2] = &L->attn_v;
+            tjobs[nj].srcs[3] = &L->attn_gate;
+            nj++;
             ADD_JOB(tjobs, L->attn_output, 1);
             ADD_JOB(tjobs, L->attn_q_norm, 0);
             ADD_JOB(tjobs, L->attn_k_norm, 0);
             ADD_JOB(tjobs, L->post_attn_norm, 0);
             ADD_JOB(tjobs, L->ffn_norm, 0);
-            ADD_JOB(tjobs, L->ffn_gate, 1);
-            ADD_JOB(tjobs, L->ffn_up, 1);
+            tjobs[nj].t = &L->ffn_13;
+            tjobs[nj].repack_i4b = 1;
+            tjobs[nj].n_srcs = 2;
+            tjobs[nj].srcs[0] = &L->ffn_gate;
+            tjobs[nj].srcs[1] = &L->ffn_up;
+            nj++;
             ADD_JOB(tjobs, L->ffn_down, 1);
             ADD_JOB(tjobs, L->post_ffw_norm, 0);
         }
@@ -1820,17 +1954,25 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
             for (int dl = 0; dl < 5; dl++) {
                 GlDFlashLayer *L = &e->df_layers[dl];
                 ADD_JOB(djobs, L->attn_norm, 0);
-                ADD_JOB(djobs, L->attn_q, 1);
-                ADD_JOB(djobs, L->attn_k, 1);
-                ADD_JOB(djobs, L->attn_v, 1);
+                djobs[nj].t = &L->attn_qkv;
+                djobs[nj].repack_i4b = 1;
+                djobs[nj].n_srcs = 3;
+                djobs[nj].srcs[0] = &L->attn_q;
+                djobs[nj].srcs[1] = &L->attn_k;
+                djobs[nj].srcs[2] = &L->attn_v;
+                nj++;
                 ADD_JOB(djobs, L->attn_output, 1);
                 ADD_JOB(djobs, L->attn_q_norm, 0);
                 ADD_JOB(djobs, L->attn_k_norm, 0);
                 ADD_JOB(djobs, L->attn_conv_base, 0);
                 ADD_JOB(djobs, L->attn_conv_proj, 0);
                 ADD_JOB(djobs, L->ffn_norm, 0);
-                ADD_JOB(djobs, L->ffn_gate, 1);
-                ADD_JOB(djobs, L->ffn_up, 1);
+                djobs[nj].t = &L->ffn_13;
+                djobs[nj].repack_i4b = 1;
+                djobs[nj].n_srcs = 2;
+                djobs[nj].srcs[0] = &L->ffn_gate;
+                djobs[nj].srcs[1] = &L->ffn_up;
+                nj++;
                 ADD_JOB(djobs, L->ffn_down, 1);
                 ADD_JOB(djobs, L->ffn_conv_base, 0);
                 ADD_JOB(djobs, L->ffn_conv_proj, 0);
@@ -1838,6 +1980,20 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
             size_t packed_df_bytes = 0;
             prc = gl_pack_gguf_to_metal(djobs, nj, e->df_map, &e->df_buf, &packed_df_bytes, err, err_cap);
             if (prc != 0) { gl_metal_close(e); return NULL; }
+            /* Initialize zero-copy [K ; V] sub-views inside each DFlash-2 layer's fused [Q ; K ; V] tensor */
+            uint64_t q_rows = (uint64_t)(e->n_heads * 128);
+            uint64_t kv2_rows = (uint64_t)(2 * e->df_n_kv_heads * 128);
+            uint64_t cols = (uint64_t)e->dim;
+            uint64_t bpr = cols >> 5;
+            for (int dl = 0; dl < 5; dl++) {
+                GlDFlashLayer *L = &e->df_layers[dl];
+                L->attn_kv_sub = L->attn_qkv;
+                L->attn_kv_sub.dims[1] = kv2_rows;
+                L->attn_kv_sub.offset = L->attn_qkv.offset + q_rows * (cols >> 1);
+                L->attn_kv_sub.nbytes = kv2_rows * (cols >> 1);
+                L->attn_kv_sub.ds_off = L->attn_qkv.ds_off + q_rows * bpr * 2ull;
+                L->attn_kv_sub.mn_off = L->attn_qkv.mn_off + q_rows * bpr * 2ull;
+            }
             munmap(e->df_map, e->df_map_size);
             e->df_map = NULL;
             e->df_map_size = 0;
@@ -1875,36 +2031,56 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         ALLOC_BUF(e->v_df_buf, e->df_kv_bytes);
     }
 
+    size_t max_act_cols = e->dflash_ready ? (5u * D) : H;
+    if (max_act_cols < H) max_act_cols = H;
+    size_t max_act_bpr = max_act_cols >> 5;
+
+    size_t max_qkvg = 2u * Q + 2u * KV;
+    if (e->dflash_ready && Q + 2u * DF_KV > max_qkvg) max_qkvg = Q + 2u * DF_KV;
+
     ALLOC_BUF(e->tok_buf, B * 4u);
     ALLOC_BUF(e->h_buf, B * D * 4u);
     ALLOC_BUF(e->u_buf, B * D * 4u);
-    ALLOC_BUF(e->u_bf16_buf, B * D * 2u);
-    ALLOC_BUF(e->q_buf, B * Q * 4u);
-    ALLOC_BUF(e->k_buf, B * KV * 4u);
-    ALLOC_BUF(e->v_buf, B * KV * 4u);
-    ALLOC_BUF(e->gate_buf, B * Q * 4u);
+    ALLOC_BUF(e->act_qs_buf, B * max_act_cols);
+    ALLOC_BUF(e->act_eo_buf, 16u * max_act_bpr * 8u * 4u);
+    ALLOC_BUF(e->act_ds_buf, B * max_act_bpr * 2u);
+    ALLOC_BUF(e->act_sum_buf, B * max_act_bpr * 4u);
+    ALLOC_BUF(e->act_f16_buf, B * max_act_cols * 2u);
+    ALLOC_BUF(e->sf_unit_buf, B * 8u);
+    {
+        uint32_t *sfp = (uint32_t *)pm_contents(e->sf_unit_buf);
+        for (size_t m = 0; m < B; m++) {
+            sfp[m * 2 + 0] = 0x3f800000u; /* 1.0f */
+            sfp[m * 2 + 1] = 0u;
+        }
+        PmM5SelfTestReport m5rep;
+        if (pm_m5_tensorops_selftest(&m5rep, 0) == PM_OK && m5rep.verified) {
+            if (pm_m5_prewarm_wkind(PM_M5_WT_I4B) == PM_OK) {
+                e->m5_prefill_ok = 1;
+            }
+        }
+    }
+    ALLOC_BUF(e->qkvg_buf, B * max_qkvg * 4u);
+    ALLOC_BUF(e->q_buf, B * Q * 2u);
     ALLOC_BUF(e->attn_out_buf, B * Q * 4u);
-    ALLOC_BUF(e->attn_bf16_buf, B * Q * 2u);
     ALLOC_BUF(e->wo_buf, B * D * 4u);
     ALLOC_BUF(e->ffn_in_buf, B * D * 4u);
-    ALLOC_BUF(e->ffn_gate_buf, B * H * 4u);
-    ALLOC_BUF(e->ffn_up_buf, B * H * 4u);
-    ALLOC_BUF(e->ffn_act_buf, B * H * 4u);
-    ALLOC_BUF(e->ffn_act_bf16_buf, B * H * 2u);
+    ALLOC_BUF(e->w13_buf, B * 2u * H * 4u);
     ALLOC_BUF(e->ffn_down_buf, B * D * 4u);
-    ALLOC_BUF(e->part_out_buf, (size_t)e->n_heads * GL_ATTN_SPLITS * 128u * 4u);
-    ALLOC_BUF(e->part_ml_buf, (size_t)e->n_heads * GL_ATTN_SPLITS * 2u * 4u);
+    ALLOC_BUF(e->part_out_buf, GL_MAX_SPEC_B * (size_t)e->n_heads * GL_ATTN_SPLITS * 128u * 4u);
+    ALLOC_BUF(e->part_ml_buf, GL_MAX_SPEC_B * (size_t)e->n_heads * GL_ATTN_SPLITS * 2u * 4u);
 
     if (e->dflash_ready) {
         ALLOC_BUF(e->taps_f32_buf, B * 5u * D * 4u);
-        ALLOC_BUF(e->taps_bf16_buf, B * 5u * D * 2u);
         ALLOC_BUF(e->df_h_buf, B * D * 4u);
         ALLOC_BUF(e->df_dyn_buf, GL_MAX_SPEC_B * 1664u * 4u);
-        ALLOC_BUF(e->df_conv_buf, GL_MAX_SPEC_B * D * 4u);
-        ALLOC_BUF(e->df_conv_bf16_buf, GL_MAX_SPEC_B * D * 2u);
-        ALLOC_BUF(e->df_k_buf, B * DF_KV * 4u);
-        ALLOC_BUF(e->df_v_buf, B * DF_KV * 4u);
+        ALLOC_BUF(e->df_k_buf, GL_MAX_SPEC_B * DF_KV * 2u);
+        ALLOC_BUF(e->df_v_buf, GL_MAX_SPEC_B * DF_KV * 2u);
         ALLOC_BUF(e->df_gate_buf, GL_MAX_SPEC_B * 256u * 4u);
+        ALLOC_BUF(e->df_top_ids_buf, GL_MAX_SPEC_B * 16u * 4u);
+        ALLOC_BUF(e->df_top_vals_buf, GL_MAX_SPEC_B * 16u * 4u);
+        ALLOC_BUF(e->df_urand_buf, GL_MAX_SPEC_B * 4u);
+        ALLOC_BUF(e->df_qprobs_buf, GL_MAX_SPEC_B * 16u * 4u);
     }
 
     ALLOC_BUF(e->logits_buf, GL_MAX_SPEC_B * (size_t)e->vocab_size * 4u);
@@ -1927,31 +2103,31 @@ void gl_metal_close(GlMetalEngine *e) {
     FREE_BUF(e->top_vals_buf);
     FREE_BUF(e->top_ids_buf);
     FREE_BUF(e->logits_buf);
+    FREE_BUF(e->df_qprobs_buf);
+    FREE_BUF(e->df_urand_buf);
+    FREE_BUF(e->df_top_vals_buf);
+    FREE_BUF(e->df_top_ids_buf);
     FREE_BUF(e->df_gate_buf);
     FREE_BUF(e->df_v_buf);
     FREE_BUF(e->df_k_buf);
-    FREE_BUF(e->df_conv_bf16_buf);
-    FREE_BUF(e->df_conv_buf);
     FREE_BUF(e->df_dyn_buf);
     FREE_BUF(e->df_h_buf);
-    FREE_BUF(e->taps_bf16_buf);
     FREE_BUF(e->taps_f32_buf);
     FREE_BUF(e->part_ml_buf);
     FREE_BUF(e->part_out_buf);
     FREE_BUF(e->ffn_down_buf);
-    FREE_BUF(e->ffn_act_bf16_buf);
-    FREE_BUF(e->ffn_act_buf);
-    FREE_BUF(e->ffn_up_buf);
-    FREE_BUF(e->ffn_gate_buf);
+    FREE_BUF(e->w13_buf);
     FREE_BUF(e->ffn_in_buf);
     FREE_BUF(e->wo_buf);
-    FREE_BUF(e->attn_bf16_buf);
     FREE_BUF(e->attn_out_buf);
-    FREE_BUF(e->gate_buf);
-    FREE_BUF(e->v_buf);
-    FREE_BUF(e->k_buf);
     FREE_BUF(e->q_buf);
-    FREE_BUF(e->u_bf16_buf);
+    FREE_BUF(e->qkvg_buf);
+    FREE_BUF(e->sf_unit_buf);
+    FREE_BUF(e->act_f16_buf);
+    FREE_BUF(e->act_sum_buf);
+    FREE_BUF(e->act_ds_buf);
+    FREE_BUF(e->act_eo_buf);
+    FREE_BUF(e->act_qs_buf);
     FREE_BUF(e->u_buf);
     FREE_BUF(e->h_buf);
     FREE_BUF(e->tok_buf);
@@ -2030,7 +2206,11 @@ void gl_metal_rewind_within_swa(GlMetalEngine *e, int new_pos) {
     }
     e->pos = new_pos;
     if (e->dflash_pos > new_pos) e->dflash_pos = new_pos;
-    e->pending_inject_n = 0;
+    if (e->pending_inject_n > 0) {
+        if (new_pos <= e->pending_inject_pos0) e->pending_inject_n = 0;
+        else if (e->pending_inject_pos0 + e->pending_inject_n > new_pos)
+            e->pending_inject_n = new_pos - e->pending_inject_pos0;
+    }
     e->last_spec_accepted = 0;
 }
 
@@ -2151,7 +2331,7 @@ int gl_metal_forward_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok,
             return -1;
         }
         int lmode = (is_last && want_logits) ? 1 : 0;
-        if (gl_encode_trunk(e, batch, c_pos0, chunk, need_df, lmode) != PM_OK) {
+        if (gl_encode_trunk(e, batch, c_pos0, chunk, need_df, 0, lmode, lmode /* write_logits */) != PM_OK) {
             pm_abort(batch);
             if (err) snprintf(err, err_cap, "trunk encode failed: %s", pm_log());
             return -1;
@@ -2202,13 +2382,6 @@ static inline double gl_rng_u01(uint64_t *state) {
     *state = x;
     uint64_t r = x * 0x2545F4914F6CDD1DULL;
     return (double)(r >> 11) * (1.0 / 9007199254740992.0);
-}
-
-static inline float gl_bf16_to_f32_host(uint16_t h) {
-    uint32_t u = (uint32_t)h << 16;
-    float f;
-    memcpy(&f, &u, sizeof(float));
-    return f;
 }
 
 typedef struct {
@@ -2318,6 +2491,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     }
 
     int K = (e->dflash_ready && e->draft_k > 0) ? e->draft_k : 0;
+    if (K > 15) K = 15;
     if (K > max_new_toks - 1) K = max_new_toks - 1;
     if (K > max_room) K = max_room;
     if (K < 0) K = 0;
@@ -2364,49 +2538,44 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
         };
         if (pm_launch(batch, e->kernels[K_EMBED_Q4K_RMS], B, 256, 256, a_emb, 6) != PM_OK) goto fail_spec;
 
-        int conv_items = (B * D + 1023) / 1024;
+        int conv_items = (B * D + 255) / 256;
+        int conv_blocks = B * (D >> 5);
+        int df_qkv_dim = q_dim + 2 * df_kv_dim;
+        int w13_dim = 2 * H;
         for (int dl = 0; dl < 5; dl++) {
             const GlDFlashLayer *L = &e->df_layers[dl];
 
-            /* attn_norm */
-            PmArg a_an[7] = {
-                arg_i(D), arg_i(1), arg_f(e->rms_eps),
-                arg_v(e->df_h_buf, 0, (int64_t)B * D),
-                arg_t_f32(e->df_buf, &L->attn_norm),
-                arg_v(e->u_buf, 0, (int64_t)B * D),
-                arg_v(e->u_bf16_buf, 0, (int64_t)B * D)
-            };
-            if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], B, 256, 256, a_an, 7) != PM_OK) goto fail_spec;
+            /* attn_norm -> u_buf (F32 for BF16 attn_conv_proj) */
+            if (gl_launch_rmsnorm_i8(e, batch, e->df_h_buf, 0, e->df_buf, &L->attn_norm,
+                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
 
-            /* attn_conv_proj [D -> 1664] + conv2 side=0 */
+            /* attn_conv_proj [D -> 1664] + fused conv2 side=0 -> INT8 */
             if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->attn_conv_proj, 1664, D, B,
                                     e->u_buf, e->df_dyn_buf) != PM_OK) goto fail_spec;
             {
-                PmArg a_c0[11] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* write_bf16 */),
+                PmArg a_c0[13] = {
+                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* emit_i8 */),
                     arg_v(e->u_buf, 0, (int64_t)B * D),
                     arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
                     arg_v(e->df_h_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_bf16_buf, 0, (int64_t)B * D)
+                    arg_v(e->u_buf, 0, 1),
+                    arg_v(e->act_qs_buf, 0, (int64_t)B * D),
+                    arg_v(e->act_ds_buf, 0, conv_blocks),
+                    arg_v(e->act_sum_buf, 0, conv_blocks)
                 };
-                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 256, 256, a_c0, 11) != PM_OK) goto fail_spec;
+                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 128, 128, a_c0, 13) != PM_OK) goto fail_spec;
             }
 
-            /* Q, K, V + QK-norm + NEOX RoPE (store_kv = 0, keeps noise K/V in df_k_buf / df_v_buf) */
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_q, q_dim, D, B,
-                                   e->df_conv_buf, e->df_conv_bf16_buf, e->q_buf) != PM_OK) goto fail_spec;
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_k, df_kv_dim, D, B,
-                                   e->df_conv_buf, e->df_conv_bf16_buf, e->df_k_buf) != PM_OK) goto fail_spec;
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_v, df_kv_dim, D, B,
-                                   e->df_conv_buf, e->df_conv_bf16_buf, e->df_v_buf) != PM_OK) goto fail_spec;
-
+            /* Fused [Q ; K ; V] (`[6144, 6656]`) + QK-norm + NEOX RoPE (store_kv = 0 -> df_k_buf / df_v_buf) */
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_qkv, df_qkv_dim, D, B, e->qkvg_buf) != PM_OK) goto fail_spec;
             {
-                PmArg a_qk[17] = {
+                PmArg a_qk[22] = {
                     arg_i(B), arg_i(QH), arg_i(DF_KVH),
+                    arg_i(df_qkv_dim), arg_i(0), arg_i(q_dim), arg_i(q_dim + df_kv_dim),
                     arg_i(e->pos), arg_i(2 /* NEOX */), arg_i(1), arg_i(e->swa_cap), arg_i(0 /* store_kv=0 */),
                     arg_f(e->rms_eps), arg_f(e->rope_theta),
+                    arg_v(e->qkvg_buf, 0, (int64_t)B * df_qkv_dim),
                     arg_v(e->q_buf, 0, (int64_t)B * q_dim),
                     arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
                     arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
@@ -2415,212 +2584,176 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->v_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim)
                 };
-                if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)B * (QH + DF_KVH), 32, 128, a_qk, 17) != PM_OK) {
+                if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)B * (QH + DF_KVH), 32, 128, a_qk, 22) != PM_OK) {
                     goto fail_spec;
                 }
             }
 
-            /* Non-causal SWA-2048 block attention + wo + conv2 side=1 + residual */
+            /* M5 `am_matmul_f16_tile` Non-causal SWA-2048 block attention + fused INT8 + wo + conv2 side=1 + residual */
             {
-                PmArg a_da[13] = {
-                    arg_i(B), arg_i(QH), arg_i(DF_KVH),
-                    arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap),
+                int df_q_blocks = B * (q_dim >> 5);
+                int df_halves = (B + 7) / 8;
+                PmArg a_da[14] = {
+                    arg_i(B), arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap), arg_i(1 /* emit_i8 */),
                     arg_v(e->q_buf, 0, (int64_t)B * q_dim),
                     arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
                     arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->v_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
-                    arg_v(e->attn_out_buf, 0, (int64_t)B * q_dim),
-                    arg_v(e->attn_bf16_buf, 0, (int64_t)B * q_dim)
+                    arg_v(e->attn_out_buf, 0, 1),
+                    arg_v(e->act_qs_buf, 0, (int64_t)B * q_dim),
+                    arg_v(e->act_ds_buf, 0, df_q_blocks),
+                    arg_v(e->act_sum_buf, 0, df_q_blocks)
                 };
-                if (pm_launch(batch, e->kernels[K_DFLASH_ATTN_BLOCK], (int64_t)B * QH, 32, 128, a_da, 13) != PM_OK) {
+                if (pm_launch(batch, e->kernels[K_DFLASH_ATTN_BLOCK], (int64_t)df_halves * 8, 128, 128, a_da, 14) != PM_OK) {
                     goto fail_spec;
                 }
             }
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->attn_output, D, q_dim, B,
-                                   e->attn_out_buf, e->attn_bf16_buf, e->wo_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_output, D, q_dim, B, e->wo_buf) != PM_OK) goto fail_spec;
             {
-                PmArg a_c1[11] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0),
+                PmArg a_c1[13] = {
+                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
                     arg_v(e->wo_buf, 0, (int64_t)B * D),
                     arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
                     arg_v(e->df_h_buf, 0, (int64_t)B * D),
                     arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_bf16_buf, 0, (int64_t)B * D)
+                    arg_v(e->act_qs_buf, 0, 1),
+                    arg_v(e->act_ds_buf, 0, 1),
+                    arg_v(e->act_sum_buf, 0, 1)
                 };
-                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 256, 256, a_c1, 11) != PM_OK) goto fail_spec;
+                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 128, 128, a_c1, 13) != PM_OK) goto fail_spec;
             }
 
-            /* ffn_norm + ffn_conv_proj + conv2 side=0 + SwiGLU + ffn_down + conv2 side=1 + residual */
-            PmArg a_fn[7] = {
-                arg_i(D), arg_i(1), arg_f(e->rms_eps),
-                arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
-                arg_t_f32(e->df_buf, &L->ffn_norm),
-                arg_v(e->u_buf, 0, (int64_t)B * D),
-                arg_v(e->u_bf16_buf, 0, (int64_t)B * D)
-            };
-            if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], B, 256, 256, a_fn, 7) != PM_OK) goto fail_spec;
+            /* ffn_norm -> ffn_conv_proj -> fused conv2 side=0 -> INT8 -> fused [w1 ; w3] -> SwiGLU -> ffn_down -> conv2 side=1 + residual */
+            if (gl_launch_rmsnorm_i8(e, batch, e->ffn_in_buf, 0, e->df_buf, &L->ffn_norm,
+                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
 
             if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->ffn_conv_proj, 1664, D, B,
                                     e->u_buf, e->df_dyn_buf) != PM_OK) goto fail_spec;
             {
-                PmArg a_fc0[11] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* write_bf16 */),
+                PmArg a_fc0[13] = {
+                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* emit_i8 */),
                     arg_v(e->u_buf, 0, (int64_t)B * D),
                     arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
                     arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_bf16_buf, 0, (int64_t)B * D)
+                    arg_v(e->u_buf, 0, 1),
+                    arg_v(e->act_qs_buf, 0, (int64_t)B * D),
+                    arg_v(e->act_ds_buf, 0, conv_blocks),
+                    arg_v(e->act_sum_buf, 0, conv_blocks)
                 };
-                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 256, 256, a_fc0, 11) != PM_OK) goto fail_spec;
+                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 128, 128, a_fc0, 13) != PM_OK) goto fail_spec;
             }
 
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->ffn_gate, H, D, B,
-                                   e->df_conv_buf, e->df_conv_bf16_buf, e->ffn_gate_buf) != PM_OK) goto fail_spec;
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->ffn_up, H, D, B,
-                                   e->df_conv_buf, e->df_conv_bf16_buf, e->ffn_up_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_13, w13_dim, D, B, e->w13_buf) != PM_OK) goto fail_spec;
             {
-                int tot_ff = B * H;
-                PmArg a_sw[5] = {
-                    arg_i(tot_ff),
-                    arg_v(e->ffn_gate_buf, 0, tot_ff),
-                    arg_v(e->ffn_up_buf, 0, tot_ff),
-                    arg_v(e->ffn_act_buf, 0, tot_ff),
-                    arg_v(e->ffn_act_bf16_buf, 0, tot_ff)
+                int ff_blocks = B * (H >> 5);
+                PmArg a_sw[9] = {
+                    arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(0 /* emit_eo */),
+                    arg_v(e->w13_buf, 0, (int64_t)B * w13_dim),
+                    arg_v(e->w13_buf, 0, 1),
+                    arg_v(e->act_qs_buf, 0, (int64_t)B * H),
+                    arg_v(e->act_eo_buf, 0, 8),
+                    arg_v(e->act_ds_buf, 0, ff_blocks),
+                    arg_v(e->act_sum_buf, 0, ff_blocks)
                 };
-                if (pm_launch(batch, e->kernels[K_SWIGLU_F32_BF16], (tot_ff + 1023) / 1024, 256, 256, a_sw, 5) != PM_OK) {
+                if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 7) / 8, 128, 128, a_sw, 9) != PM_OK) {
                     goto fail_spec;
                 }
             }
-            if (gl_launch_q4k_proj(e, batch, e->df_buf, &L->ffn_down, D, H, B,
-                                   e->ffn_act_buf, e->ffn_act_bf16_buf, e->ffn_down_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_down, D, H, B, e->ffn_down_buf) != PM_OK) goto fail_spec;
             {
-                PmArg a_fc1[11] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0),
+                PmArg a_fc1[13] = {
+                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
                     arg_v(e->ffn_down_buf, 0, (int64_t)B * D),
                     arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
                     arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
                     arg_v(e->df_h_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_conv_bf16_buf, 0, (int64_t)B * D)
+                    arg_v(e->act_qs_buf, 0, 1),
+                    arg_v(e->act_ds_buf, 0, 1),
+                    arg_v(e->act_sum_buf, 0, 1)
                 };
-                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 256, 256, a_fc1, 11) != PM_OK) goto fail_spec;
+                if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 128, 128, a_fc1, 13) != PM_OK) goto fail_spec;
             }
         }
 
-        /* DFlash-2 final output_norm + shared trunk output head + softcap top-16 + selector_hidden gate */
-        PmArg a_don[7] = {
-            arg_i(D), arg_i(1), arg_f(e->rms_eps),
-            arg_v(e->df_h_buf, 0, (int64_t)B * D),
-            arg_t_f32(e->df_buf, &e->df_out_norm),
-            arg_v(e->u_buf, 0, (int64_t)B * D),
-            arg_v(e->u_bf16_buf, 0, (int64_t)B * D)
-        };
-        if (pm_launch(batch, e->kernels[K_RMSNORM_F32_BF16], B, 256, 256, a_don, 7) != PM_OK) goto fail_spec;
+        /* DFlash-2 final output_norm + shared trunk output head + parallel softcap top-16 (`write_logits = 0`!) + selector_hidden */
+        if (gl_launch_rmsnorm_i8(e, batch, e->df_h_buf, 0, e->df_buf, &e->df_out_norm,
+                                 B, D, 1 /* write_f32 */, 1 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
 
-        if (gl_launch_q4k_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, B,
-                               e->u_buf, e->u_bf16_buf, e->logits_buf) != PM_OK) goto fail_spec;
+        if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &e->output, e->vocab_size, D, B, e->logits_buf) != PM_OK) goto fail_spec;
         {
-            PmArg a_lg[7] = {
-                arg_i(e->vocab_size), arg_i(16), arg_f(e->logit_scale), arg_f(e->logit_softcap),
+            PmArg a_lg[8] = {
+                arg_i(e->vocab_size), arg_i(16), arg_i(0 /* write_logits=0 */),
+                arg_f(e->logit_scale), arg_f(e->logit_softcap),
                 arg_v(e->logits_buf, 0, (int64_t)B * e->vocab_size),
-                arg_v(e->top_ids_buf, 0, (int64_t)B * 16),
-                arg_v(e->top_vals_buf, 0, (int64_t)B * 16)
+                arg_v(e->df_top_ids_buf, 0, (int64_t)B * 16),
+                arg_v(e->df_top_vals_buf, 0, (int64_t)B * 16)
             };
-            if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], B, 256, 256, a_lg, 7) != PM_OK) goto fail_spec;
+            if (pm_launch(batch, e->kernels[K_LOGITS_SOFTCAP_TOPK], B, 256, 256, a_lg, 8) != PM_OK) goto fail_spec;
         }
         if (gl_launch_bf16_proj(e, batch, e->df_buf, &e->df_sel_hidden, 256, D, B,
                                 e->u_buf, e->df_gate_buf) != PM_OK) goto fail_spec;
+
+        /* Pre-draw uniform random floats when stochastic (`temperature > 0`) */
+        if (!greedy) {
+            uint64_t local_rng = 0xfeedfacecafebeefULL;
+            uint64_t *rp = rng_state ? rng_state : &local_rng;
+            float *ur = (float *)pm_contents(e->df_urand_buf);
+            for (int i = 0; i < K; i++) ur[i] = (float)gl_rng_u01(rp);
+        }
+
+        /* GPU-chained rank-256 bilinear selector walk -> writes `tok_buf[1 ..< B]` directly on GPU! */
+        {
+            float inv_t = 1.0f / (temperature > 1e-5f ? temperature : 1e-5f);
+            PmArg a_cs[11] = {
+                arg_i(B), arg_i(greedy), arg_f(inv_t),
+                arg_v(e->df_top_ids_buf, 0, (int64_t)B * 16),
+                arg_v(e->df_top_vals_buf, 0, (int64_t)B * 16),
+                arg_v(e->df_gate_buf, 0, (int64_t)B * 256),
+                arg_t_u16(e->df_buf, &e->df_sel_pred),
+                arg_t_u16(e->df_buf, &e->df_sel_succ),
+                arg_v(e->df_urand_buf, 0, K),
+                arg_v(e->tok_buf, 0, B),
+                arg_v(e->df_qprobs_buf, 0, (int64_t)K * 16)
+            };
+            if (pm_launch(batch, e->kernels[K_DFLASH_CHAIN_SELECT], 1, 256, 256, a_cs, 11) != PM_OK) goto fail_spec;
+        }
+
+        /* Encode 52-layer Trunk verification directly into the SAME command buffer (`1` pm_wait per step!) */
+        if (gl_encode_trunk(e, batch, e->pos, B, 1 /* record_taps */, 0, 2 /* all B logits */,
+                            greedy ? 0 : 1 /* write_logits */) != PM_OK) goto fail_spec;
     }
 
-    {
-        double gs1 = 0.0;
-        if (pm_wait(batch, &gs1) != PM_OK) { batch = NULL; goto fail_spec; }
+    if (batch) {
+        double gs = 0.0;
+        if (pm_wait(batch, &gs) != PM_OK) { batch = NULL; goto fail_spec; }
         batch = NULL;
-        if (gpu_sec_out) *gpu_sec_out += gs1;
+        if (gpu_sec_out) *gpu_sec_out += gs;
         if (e->pending_inject_n > 0) {
             e->dflash_pos = e->pending_inject_pos0 + e->pending_inject_n;
             e->pending_inject_n = 0;
         }
     }
 
-    /* ---- CPU Rank-256 Bilinear Pairwise Candidate-Selector Walk (< 2 us) ---- */
     uint32_t drafts[GL_MAX_SPEC_B];
     uint32_t draft_cands[GL_MAX_SPEC_B][16];
     float    draft_q_probs[GL_MAX_SPEC_B][16];
     {
-        const uint32_t *top_ids = (const uint32_t *)pm_contents(e->top_ids_buf);
-        const float    *top_vals = (const float *)pm_contents(e->top_vals_buf);
-        const float    *gates = (const float *)pm_contents(e->df_gate_buf);
-        const uint8_t  *df_base = (const uint8_t *)pm_contents(e->df_buf);
-        const uint16_t *e_pred = (const uint16_t *)(df_base + e->df_sel_pred.offset);
-        const uint16_t *e_succ = (const uint16_t *)(df_base + e->df_sel_succ.offset);
-
-        uint32_t pred_tok = in_tok;
-        uint64_t local_rng = 0xfeedfacecafebeefULL;
-        uint64_t *rp = rng_state ? rng_state : &local_rng;
-
-        for (int b = 1; b < B; b++) {
-            float cond[256];
-            const uint16_t *pr_row = e_pred + (size_t)pred_tok * 256u;
-            const float *gb = gates + (size_t)b * 256u;
-            for (int r = 0; r < 256; r++) {
-                cond[r] = gl_bf16_to_f32_host(pr_row[r]) * gb[r];
-            }
-
-            float scores[16];
-            int best_k = 0;
-            float best_s = -1e38f;
-            for (int k = 0; k < 16; k++) {
-                uint32_t cid = top_ids[b * 16 + k];
-                draft_cands[b - 1][k] = cid;
-                const uint16_t *su_row = e_succ + (size_t)cid * 256u;
-                float dot = 0.0f;
-                for (int r = 0; r < 256; r++) {
-                    dot += gl_bf16_to_f32_host(su_row[r]) * cond[r];
-                }
-                float s = top_vals[b * 16 + k] + dot;
-                scores[k] = s;
-                if (s > best_s) { best_s = s; best_k = k; }
-            }
-
-            int chosen_k = best_k;
-            if (!greedy) {
-                float inv_t = 1.0f / (temperature > 1e-5f ? temperature : 1e-5f);
-                float psum = 0.0f;
+        const uint32_t *tptr = (const uint32_t *)pm_contents(e->tok_buf);
+        for (int i = 0; i < K; i++) drafts[i] = tptr[1 + i];
+        if (!greedy) {
+            const uint32_t *df_ids = (const uint32_t *)pm_contents(e->df_top_ids_buf);
+            const float    *df_qp  = (const float *)pm_contents(e->df_qprobs_buf);
+            for (int i = 0; i < K; i++) {
                 for (int k = 0; k < 16; k++) {
-                    float p = expf((scores[k] - best_s) * inv_t);
-                    draft_q_probs[b - 1][k] = p;
-                    psum += p;
-                }
-                float inv_p = psum > 0.0f ? (1.0f / psum) : 1.0f;
-                for (int k = 0; k < 16; k++) draft_q_probs[b - 1][k] *= inv_p;
-
-                double u = gl_rng_u01(rp);
-                for (int k = 0; k < 16; k++) {
-                    u -= (double)draft_q_probs[b - 1][k];
-                    if (u <= 0.0) { chosen_k = k; break; }
+                    draft_cands[i][k] = df_ids[(i + 1) * 16 + k];
+                    draft_q_probs[i][k] = df_qp[i * 16 + k];
                 }
             }
-            pred_tok = draft_cands[b - 1][chosen_k];
-            drafts[b - 1] = pred_tok;
         }
-    }
-
-    /* ---- Command Buffer 2: Verify `[in_tok, drafts[0..K-1]]` on 52-layer Trunk ---- */
-    {
-        uint32_t *tptr = (uint32_t *)pm_contents(e->tok_buf);
-        tptr[0] = in_tok;
-        for (int i = 0; i < K; i++) tptr[1 + i] = drafts[i];
-
-        if (pm_begin(&batch) != PM_OK) goto fail_spec;
-        if (gl_encode_trunk(e, batch, e->pos, B, 1 /* record_taps */, 2 /* all B logits */) != PM_OK) goto fail_spec;
-        double gs2 = 0.0;
-        if (pm_wait(batch, &gs2) != PM_OK) { batch = NULL; goto fail_spec; }
-        batch = NULL;
-        if (gpu_sec_out) *gpu_sec_out += gs2;
     }
 
     /* ---- Lossless Greedy / Stochastic Speculative Acceptance ---- */
@@ -2723,12 +2856,178 @@ fail_spec:
     return -1;
 }
 
+int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
+                             const uint32_t *ext_drafts, int n_ext,
+                             float temperature, int top_k, float top_p, float min_p,
+                             uint64_t *rng_state, uint32_t *out_toks, int *accepted_out,
+                             double *gpu_sec_out, char *err, size_t err_cap) {
+    if (!e || !out_toks) return -1;
+    if (accepted_out) *accepted_out = 0;
+    if (gpu_sec_out) *gpu_sec_out = 0.0;
+
+    int max_room = e->max_seq - e->pos - 1;
+    if (max_room < 0) {
+        if (err) snprintf(err, err_cap, "context window full (%d)", e->max_seq);
+        return -1;
+    }
+
+    int K = (ext_drafts && n_ext > 0) ? n_ext : 0;
+    if (K > GL_MAX_SPEC_B - 1) K = GL_MAX_SPEC_B - 1;
+    if (K > max_room) K = max_room;
+
+    if (K <= 0) {
+        double gs = 0.0;
+        if (gl_metal_forward(e, &in_tok, 1, 1, &gs, err, err_cap) != 0) return -1;
+        if (gpu_sec_out) *gpu_sec_out = gs;
+        out_toks[0] = gl_metal_sample(e, temperature, top_k, top_p, min_p, rng_state);
+        e->last_spec_accepted = 0;
+        return 1;
+    }
+
+    int B = 1 + K;
+    int greedy = (temperature <= 0.0f) ? 1 : 0;
+
+    {
+        uint32_t *tptr = (uint32_t *)pm_contents(e->tok_buf);
+        tptr[0] = in_tok;
+        for (int i = 0; i < K; i++) tptr[1 + i] = ext_drafts[i];
+    }
+
+    int need_flush_before = 0;
+    if (e->dflash_ready && e->pending_inject_n > 0) {
+        if (e->pos != e->pending_inject_pos0 + e->pending_inject_n ||
+            e->pending_inject_n + B > e->max_batch) {
+            need_flush_before = 1;
+        }
+    }
+    int taps_row_off = need_flush_before ? 0 : e->pending_inject_n;
+
+    PmBatch batch = NULL;
+    if (pm_begin(&batch) != PM_OK) {
+        if (err) snprintf(err, err_cap, "pm_begin failed: %s", pm_log());
+        return -1;
+    }
+    if (need_flush_before) {
+        if (gl_encode_dflash_inject(e, batch, e->pending_inject_pos0, 0, e->pending_inject_n) != PM_OK) {
+            pm_abort(batch);
+            if (err) snprintf(err, err_cap, "ext_drafts dflash inject failed: %s", pm_log());
+            return -1;
+        }
+    }
+    if (gl_encode_trunk(e, batch, e->pos, B, e->dflash_ready ? 1 : 0 /* record_taps */, taps_row_off,
+                        2 /* all B logits */, greedy ? 0 : 1 /* write_logits */) != PM_OK) {
+        pm_abort(batch);
+        if (err) snprintf(err, err_cap, "ext_drafts trunk encode failed: %s", pm_log());
+        return -1;
+    }
+    double gs = 0.0;
+    if (pm_wait(batch, &gs) != PM_OK) {
+        if (err) snprintf(err, err_cap, "ext_drafts wait failed: %s", pm_log());
+        return -1;
+    }
+    if (gpu_sec_out) *gpu_sec_out += gs;
+    if (need_flush_before) {
+        e->dflash_pos = e->pending_inject_pos0 + e->pending_inject_n;
+        e->pending_inject_n = 0;
+    }
+
+    const uint32_t *v_top_ids = (const uint32_t *)pm_contents(e->top_ids_buf);
+    const float    *v_logits  = (const float *)pm_contents(e->logits_buf);
+    int a = 0;
+    uint32_t bonus_tok = 0;
+    uint64_t local_rng = 0x0ddc0ffeebadf00dULL;
+    uint64_t *rp = rng_state ? rng_state : &local_rng;
+
+    if (greedy) {
+        for (int i = 0; i < K; i++) {
+            uint32_t tgt = v_top_ids[i * 16];
+            if (tgt == ext_drafts[i]) {
+                out_toks[a++] = ext_drafts[i];
+            } else {
+                bonus_tok = tgt;
+                break;
+            }
+        }
+        if (a == K) {
+            bonus_tok = v_top_ids[K * 16];
+        }
+    } else {
+        /* Deterministic point-mass proposal q(x) = 1_{x == di}: accept iff u < p(di),
+           otherwise sample from max(0, p(x) - 1_{x == di}) = p(x) * 1_{x != di}. */
+        GlCand p_cands[128];
+        for (int i = 0; i < K; i++) {
+            const float *row_logits = v_logits + (size_t)i * (size_t)e->vocab_size;
+            int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands, 128);
+            uint32_t di = ext_drafts[i];
+            float p_d = 0.0f;
+            for (int j = 0; j < np; j++) {
+                if (p_cands[j].id == di) { p_d = p_cands[j].prob; break; }
+            }
+            if (p_d >= 1.0f || gl_rng_u01(rp) < (double)p_d) {
+                out_toks[a++] = di;
+            } else {
+                float r_sum = 0.0f;
+                for (int j = 0; j < np; j++) {
+                    if (p_cands[j].id != di) r_sum += p_cands[j].prob;
+                }
+                if (r_sum > 1e-8f) {
+                    double u = gl_rng_u01(rp) * (double)r_sum;
+                    bonus_tok = p_cands[0].id;
+                    for (int j = 0; j < np; j++) {
+                        if (p_cands[j].id == di) continue;
+                        u -= (double)p_cands[j].prob;
+                        if (u <= 0.0) { bonus_tok = p_cands[j].id; break; }
+                    }
+                } else {
+                    bonus_tok = (np > 0) ? p_cands[0].id : v_top_ids[i * 16];
+                }
+                break;
+            }
+        }
+        if (a == K) {
+            const float *row_logits = v_logits + (size_t)K * (size_t)e->vocab_size;
+            GlCand p_cands_last[128];
+            int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands_last, 128);
+            if (np > 0) {
+                double u = gl_rng_u01(rp);
+                bonus_tok = p_cands_last[0].id;
+                for (int j = 0; j < np; j++) {
+                    u -= (double)p_cands_last[j].prob;
+                    if (u <= 0.0) { bonus_tok = p_cands_last[j].id; break; }
+                }
+            } else {
+                bonus_tok = v_top_ids[K * 16];
+            }
+        }
+    }
+
+    out_toks[a] = bonus_tok;
+    if (e->dflash_ready) {
+        if (e->pending_inject_n == 0) {
+            e->pending_inject_pos0 = e->pos;
+            e->pending_inject_n = 1 + a;
+        } else {
+            e->pending_inject_n += 1 + a;
+        }
+    } else {
+        e->pending_inject_n = 0;
+    }
+    e->last_spec_accepted = a;
+    e->pos += 1 + a;
+    e->logits_row = a;
+    e->gpu_argmax_valid = greedy;
+    if (accepted_out) *accepted_out = a;
+    return 1 + a;
+}
+
 void gl_metal_trim_spec(GlMetalEngine *e, int keep_accepted) {
     if (!e || keep_accepted < 0 || keep_accepted >= e->last_spec_accepted) return;
     int drop = e->last_spec_accepted - keep_accepted;
     e->pos -= drop;
-    if (e->pending_inject_n > 1 + keep_accepted) {
-        e->pending_inject_n = 1 + keep_accepted;
+    if (e->pending_inject_n >= drop) {
+        e->pending_inject_n -= drop;
+    } else {
+        e->pending_inject_n = 0;
     }
     e->last_spec_accepted = keep_accepted;
     e->logits_row = keep_accepted;

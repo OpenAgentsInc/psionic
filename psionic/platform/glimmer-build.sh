@@ -67,11 +67,19 @@ mkdir -p "$out/obj"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
+gl_bundle="$out/obj/glimmer-coax-bundle.coax"
+cat > "$gl_bundle" <<EOF
+#load "$repo/psionic/lib/glimmer/config.coax";
+#load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
+EOF
+
 pids=()
 { printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/glimmer-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/glimmer/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/glimmer-kernels.metal" & pids+=($!)
-psionic_coax_header "$coax" "$repo/psionic/lib/glimmer/config.coax" "${coax_pkg[@]}" -o "$out/obj/glimmer-config-gen.h" & pids+=($!)
-psionic_coax_emit "$out/glimmer-config.notes.jsonl" "$coax" lib "$repo/psionic/lib/glimmer/config.coax" "${coax_pkg[@]}" --release -o "$out/obj/glimmer-config.o" & pids+=($!)
-psionic_coax_trust "$out/psionic-glimmer-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/glimmer/config.coax" & pids+=($!)
+psionic_coax_header "$coax" "$gl_bundle" "${coax_pkg[@]}" -o "$out/obj/glimmer-config-gen.h" & pids+=($!)
+psionic_coax_emit "$out/glimmer-config.notes.jsonl" "$coax" lib "$gl_bundle" "${coax_pkg[@]}" --release -o "$out/obj/glimmer-config.o" & pids+=($!)
+psionic_coax_trust "$out/psionic-glimmer-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/glimmer/config.coax" \
+  "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
