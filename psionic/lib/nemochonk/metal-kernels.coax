@@ -14,35 +14,36 @@
 //   - Built-in `mtp_layers.0` Multi-Token Prediction draft helpers & 2-stage GPU Argmax
 
 #load "@coax/compute/apple.coax";
+#load "ref-twins.coax";
 
 NC_NT64  :: 64;
 NC_NT128 :: 128;
 NC_NT256 :: 256;
 NC_NEG_INF :: -300000000000000000000000000000000000000.0f32;
 
-nc_max :: (a:f32, b:f32) -> f32 {
+nc_max :: (a:f32, b:f32) -> f32 #effects(computes) {
     return ifx a > b then a else b;
 }
 
-nc_bf16 :: (h:u16) -> f32 #effects(all) {
+nc_bf16 :: (h:u16) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(cast(u32)h << 16);
 }
 
-nc_bf16_lo :: (u:u32) -> f32 #effects(all) {
+nc_bf16_lo :: (u:u32) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(u << 16);
 }
 
-nc_bf16_hi :: (u:u32) -> f32 #effects(all) {
+nc_bf16_hi :: (u:u32) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(u & cast(u32)0xffff0000);
 }
 
-nc_f32_to_bf16 :: (x:f32) -> u16 #effects(all) {
+nc_f32_to_bf16 :: (x:f32) -> u16 #effects(reads, writes, traps) {
     u := f32_bits(x);
     r := u + 0x7fff + ((u >> 16) & 1);
     return cast(u16)(r >> 16);
 }
 
-nc_round_s8_byte :: (x:f32) -> u32 #effects(all) {
+nc_round_s8_byte :: (x:f32) -> u32 #effects(computes, traps) {
     v := x;
     if v > 127.0f32 { v = 127.0f32; }
     if v < -127.0f32 { v = -127.0f32; }
@@ -50,57 +51,57 @@ nc_round_s8_byte :: (x:f32) -> u32 #effects(all) {
     return cast(u32)(ri & 255);
 }
 
-nc_round_u4_nib :: (x:f32) -> u32 #effects(all) {
+nc_round_u4_nib :: (x:f32) -> u32 #effects(computes, traps) {
     v := x + 8.0f32;
     if v <= 0.0f32 { return 0; }
     if v >= 15.0f32 { return 15; }
     return cast(u32)(v + 0.5f32) & 15;
 }
 
-nc_sigmoid :: (x:f32) -> f32 {
+nc_sigmoid :: (x:f32) -> f32 #effects(computes) {
     if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
     e := exp(x);
     return e / (1.0f32 + e);
 }
 
-nc_silu :: (x:f32) -> f32 {
+nc_silu :: (x:f32) -> f32 #effects(computes) {
     return x * nc_sigmoid(x);
 }
 
-nc_softplus :: (x:f32) -> f32 {
+nc_softplus :: (x:f32) -> f32 #effects(computes) {
     if x > 20.0f32 { return x; }
     if x < -20.0f32 { return exp(x); }
     return log(1.0f32 + exp(x));
 }
 
-nc_tanh :: (x:f32) -> f32 {
+nc_tanh :: (x:f32) -> f32 #effects(computes) {
     if x > 10.0f32 { return 1.0f32; }
     if x < -10.0f32 { return -1.0f32; }
     e2 := exp(2.0f32 * x);
     return (e2 - 1.0f32) / (e2 + 1.0f32);
 }
 
-nc_clamped_relu2 :: (x:f32, clamp_scale:f32) -> f32 {
+nc_clamped_relu2 :: (x:f32, clamp_scale:f32) -> f32 #effects(computes) {
     if x <= 0.0f32 { return 0.0f32; }
     c := clamp_scale * nc_tanh(x / clamp_scale);
     return c * c;
 }
 
 // Branchless OCP MXFP4 E2M1 nibble decode * 2: magnitudes [0, 1, 2, 3, 4, 6, 8, 12] packed in 0xC8643210
-nc_e2m1_x2 :: (nib:u32) -> f32 #effects(all) {
+nc_e2m1_x2 :: (nib:u32) -> f32 #effects(reads, writes, traps) {
     m2 := f32((cast(u32)0xC8643210 >> ((nib & 7) << 2)) & 15);
     return f32_from_bits(f32_bits(m2) | ((nib & 8) << 28));
 }
 
 // OCP UE8M0 scale decode * 0.5 (absorbs the 0.5 factor of nc_e2m1_x2 once per 32-weight block!)
-nc_ue8m0_half :: (e:u32) -> f32 #effects(all) {
+nc_ue8m0_half :: (e:u32) -> f32 #effects(reads, writes, traps) {
     if e == 0 { return f32_from_bits(0x00200000); }
     if e >= 255 { return 0.0f32; }
     return 0.5f32 * f32_from_bits(e << 23);
 }
 
 // Order-preserving bijection f32 -> u32 for exact GPU top-k threshold binary search
-nc_f32_to_ord :: (x:f32) -> u32 #effects(all) {
+nc_f32_to_ord :: (x:f32) -> u32 #effects(reads, writes, traps) {
     b := f32_bits(x);
     return ifx (b & cast(u32)0x80000000) != 0 then (b ^ cast(u32)0xffffffff) else (b ^ cast(u32)0x80000000);
 }
@@ -145,7 +146,7 @@ nc_quant_bf16_q8s :: (
     }
 }
 
-nc_iq4nl_nearest :: (x:f32) -> u32 {
+nc_iq4nl_nearest :: (x:f32) -> u32 #effects(computes) {
     if x < -4.5f32 {
         if x < -57.0f32 {
             if x < -93.5f32 { return ifx x < -115.5f32 then 0 else 1; }
@@ -243,7 +244,7 @@ nc_quant_bf16_iq4s :: (
 nc_quant_mxfp4_iq4s :: (
     item:int, n_experts:int, rows:int, cols:int, is_w1:int,
     exp_desc:[]u32, sh0:[]u16, sh1:[]u16, qs_out:[]u32, ds_out:[]u16
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_metal_quant_mxfp4_iq4s) {
     bpr := cols >> 5;
     ew  := rows * bpr;
     eid := item / ew;
@@ -318,7 +319,7 @@ nc_f32_to_bf16_vec :: (item:int, n:int, x_f32:[]f32, out_bf16:[]u16) #export_c #
 nc_q8s_proj_nb :: (
     item:int, rows:int, cols:int, nb:int,
     qs:[]u32, ds:[]u16, x:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_metal_q8s_proj_nb, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     blocks := cols >> 5;
     r0 := ifx nb <= 4 then (item * 2) else item;
     r1 := ifx nb <= 4 && r0 + 1 < rows then (r0 + 1) else r0;
@@ -333,7 +334,7 @@ nc_q8s_proj_nb :: (
 nc_q4s_proj_nb :: (
     item:int, rows:int, cols:int, nb:int,
     qs:[]u32, ds:[]u16, x:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_metal_q4s_proj_nb, ulp = 16, abs_tol = 3e-2, rel_tol = 2.5e-2) {
     blocks := cols >> 5;
     r0 := item * 2;
     r1 := ifx r0 + 1 < rows then r0 + 1 else r0;
@@ -377,7 +378,7 @@ nc_dequant_q4s_bf16 :: (
 nc_mm_bf16_64x128 :: (
     item:int, rows:int, cols:int, n_tok:int,
     w_bf16_u32:[]u32, x_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mm_bf16_64x128, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 127) >> 7;
     t0 := (item / r_tiles) * 64;
     r0 := (item % r_tiles) * 128;
@@ -391,7 +392,7 @@ nc_mm_bf16_64x128 :: (
 nc_mm_q8s_64x64 :: (
     item:int, rows:int, cols:int, n_tok:int,
     qs:[]u32, ds:[]u16, x_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mm_q8s_64x64, ulp = 16, abs_tol = 2e-3, rel_tol = 2e-3) {
     w_tg:[4096]u16 = ---;
     r_tiles := (rows + 63) >> 6;
     t0 := (item / r_tiles) * 64;
@@ -432,7 +433,7 @@ nc_iq4s_proj_nb :: (
 nc_mm_iq4s_16x64 :: (
     item:int, rows:int, cols:int, n_tok:int,
     qs:[]u32, ds:[]u16, x_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mm_iq4s_16x64, ulp = 16, abs_tol = 2e-3, rel_tol = 2e-3) {
     w_tg:[4096]u16 = ---;
     r_tiles := (rows + 63) >> 6;
     t0 := (item / r_tiles) * 16;
@@ -446,7 +447,7 @@ nc_mm_iq4s_16x64 :: (
 nc_mm_iq4s_64x64 :: (
     item:int, rows:int, cols:int, n_tok:int,
     qs:[]u32, ds:[]u16, x_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mm_iq4s_64x64, ulp = 16, abs_tol = 2e-3, rel_tol = 2e-3) {
     w_tg:[4096]u16 = ---;
     r_tiles := (rows + 63) >> 6;
     t0 := (item / r_tiles) * 64;
@@ -545,7 +546,7 @@ nc_wide_read_rmsnorm_ex :: (
 nc_wide_write_ex :: (
     item:int, dim:int, n_streams:int, has_aux:int, max_forget:f32,
     streams_inout:[]f32, update:[]f32, aux:[]f32, write_logit_bf16:[]u16, ret_logit_bf16:[]u16
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_wide_write_ex, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     t_base := item * n_streams * dim;
     u_base := item * dim;
     steps := (dim + 255) >> 8;
@@ -693,7 +694,7 @@ nc_copy_f32 :: (item:int, n_elems:int, src:[]f32, dst:[]f32) #export_c #effects(
 nc_rmsnorm_bf16 :: (
     item:int, dim:int, eps:f32,
     x:[]f32, w_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_rmsnorm_bf16, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32 = ---;
     base := item * dim;
     steps := (dim + 255) >> 8;
@@ -838,7 +839,7 @@ nc_add2_rmsnorm_bf16 :: (
 nc_gdp_conv_silu_strided :: (
     item:int, n_tok:int, d_ch:int, in_stride:int, save_vring:int,
     x_in:[]f32, w_conv_bf16:[]u16, conv_state:[]f32, conv_vring:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_gdp_conv_silu_strided, ulp = 16, abs_tol = 1e-5, rel_tol = 1e-5) {
     base := item * 128;
     for thread:0..<NC_NT128 {
         c := base + thread;
@@ -876,7 +877,7 @@ nc_gdp_recur_strided :: (
     in_stride:int, a_off:int, b_off:int, save_vring:int,
     qkv_tilde:[]f32, gdp_in:[]f32, a_log_bf16:[]u16, dt_bias_bf16:[]u16,
     state:[]f32, state_vring:[]f32, o_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_gdp_recur_strided, ulp = 64, abs_tol = 1e-3, rel_tol = 1e-3) {
     rows_per_head := d_v >> 2;
     h := item / rows_per_head;
     r_grp := item - h * rows_per_head;
@@ -985,7 +986,7 @@ nc_gdp_restore_vring :: (item:int, n_elems:int, slot:int, vring:[]f32, state:[]f
 nc_layernorm_strided :: (
     item:int, dim:int, in_stride:int, in_off:int, eps:f32,
     x:[]f32, w_bf16:[]u16, b_bf16:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_layernorm_strided, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     part_m:[128]f32 = ---;
     part_v:[128]f32 = ---;
     ib := item * in_stride + in_off;
@@ -1335,7 +1336,7 @@ nc_mqa_attn_split :: (
     topk:int, use_sparse:int, n_splits:int,
     mqa_in:[]f32, k_cache_u32:[]u32, v_cache_u32:[]u32, sparse_idx:[]u32,
     split_ml:[]f32, split_acc:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mqa_attn_split, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     h_groups := (n_heads + 15) >> 4;
     hg_sp := h_groups * n_splits;
     t := item / hg_sp;
@@ -1475,7 +1476,7 @@ nc_mqa_attn_split :: (
 nc_mqa_attn_reduce :: (
     item:int, n_heads:int, head_dim:int, n_splits:int,
     split_ml:[]f32, split_acc:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_mqa_attn_reduce, ulp = 16, abs_tol = 1e-5, rel_tol = 1e-5) {
     h_groups := (n_heads + 7) >> 3;
     t := item / h_groups;
     hg := item - t * h_groups;
@@ -1821,7 +1822,7 @@ nc_moe_iq4s_p1_nb :: (
 nc_moe_combine_rmsnorm :: (
     item:int, top_k:int, latent_dim:int, eps:f32,
     topk_w:[]f32, slot_out:[]f32, exp_norm_bf16:[]u16, z_norm_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_moe_combine_rmsnorm, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32 = ---;
     wbase := item * top_k;
     sbase := item * top_k * latent_dim;
@@ -1959,7 +1960,7 @@ nc_mm_moe_iq4s_grouped :: (
     w_qs:[]u32, w_ds:[]u16, x:[]f32,
     exp_off:[]u32, exp_cnt:[]u32, gather_tok:[]u32, scatter_slot:[]u32,
     tile_pack:[]u32, u_cnt:[]u32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(nc_rt_metal_mm_moe_iq4s_grouped, ulp = 64, abs_tol = 5e-3, rel_tol = 5e-3) {
     a_f16:[2048]u16 = ---;
     b_f16:[1024]u16 = ---;
     spill:[2048]f32 = ---;
@@ -2132,4 +2133,134 @@ nc_argmax_s2 :: (
             out_argmax[out_off + item] = cast(u32)(ifx gi < n_vocab then gi else 0);
         }
     }
+}
+
+#test "nemochonk metal #ref_of ragged tails (1, 7, 8, 65, 195), T=1, quant corners & canaries" #steps 500000000 {
+    tails := [5]int.[1, 7, 8, 65, 195];
+    cols := 64;
+    seed0: u64 = 0x6a09e667f3bcc908;
+    w_bf16: [6400]u32;
+    qs8: [3200]u32;
+    qs4: [1600]u32;
+    ds: [400]u16;
+    x_f32: [192]f32;
+    x_bf16: [192]u16;
+    out_pad: [616]f32;
+
+    for i: 0..<6400 {
+        lo := nc_f32_to_bf16(rt_adv_f32(seed0, i * 2 + 0));
+        hi := nc_f32_to_bf16(ifx (i & 7) == 0 then -0.0f32 else rt_adv_f32(seed0, i * 2 + 1));
+        w_bf16[i] = cast(u32)lo | (cast(u32)hi << 16);
+    }
+    for i: 0..<3200 {
+        b0 := cast(u32)cast,trunc(u8)rt_adv_s8(seed0, i * 4 + 0);
+        b1 := cast(u32)cast,trunc(u8)rt_adv_s8(seed0, i * 4 + 1);
+        b2 := cast(u32)cast,trunc(u8)rt_adv_s8(seed0, i * 4 + 2);
+        b3 := cast(u32)cast,trunc(u8)rt_adv_s8(seed0, i * 4 + 3);
+        qs8[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for i: 0..<1600 {
+        b0 := cast(u32)rt_adv_u4_pair(seed0, i * 4 + 0);
+        b1 := cast(u32)rt_adv_u4_pair(seed0, i * 4 + 1);
+        b2 := cast(u32)rt_adv_u4_pair(seed0, i * 4 + 2);
+        b3 := cast(u32)rt_adv_u4_pair(seed0, i * 4 + 3);
+        qs4[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for i: 0..<400 { ds[i] = rt_adv_f16_scale(seed0, i); }
+    for i: 0..<192 {
+        xf := ifx (i & 31) == 0 then -0.0f32 else rt_adv_f32(seed0 ^ 0x33, i);
+        x_f32[i] = xf;
+        x_bf16[i] = nc_f32_to_bf16(xf);
+    }
+
+    for ti: 0..<5 {
+        rows := tails[ti];
+        for n_tok_case: 0..<2 {
+            n_tok := ifx n_tok_case == 0 then 1 else 3;
+            need := rows * n_tok;
+            rt64 := (rows + 63) / 64;
+            rt128 := (rows + 127) / 128;
+
+            // 1. Q8S & Q4S nb-batched GEMV across ragged row tails + canaries
+            rt_canary_fill_f32(out_pad[..]);
+            for itm: 0..<(rows + 1) / 2 {
+                nc_q8s_proj_nb(itm, rows, cols, n_tok, qs8[..], ds[..], x_f32[..], out_pad[8..<8 + need]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, need) == -1;
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm: 0..<(rows + 1) / 2 {
+                nc_q4s_proj_nb(itm, rows, cols, n_tok, qs4[..], ds[..], x_f32[..], out_pad[8..<8 + need]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, need) == -1;
+
+            // 2. Metal 4 MPPTensorOpsMatMul2d BF16 64x128, Q8S 64x64, IQ4S 16x64 & 64x64 + canaries
+            rt_canary_fill_f32(out_pad[..]);
+            for itm: 0..<rt128 {
+                nc_mm_bf16_64x128(itm, rows, cols, n_tok, w_bf16[..], x_bf16[..], out_pad[8..<8 + need]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, need) == -1;
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm: 0..<rt64 {
+                nc_mm_q8s_64x64(itm, rows, cols, n_tok, qs8[..], ds[..], x_bf16[..], out_pad[8..<8 + need]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, need) == -1;
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm: 0..<rt64 {
+                nc_mm_iq4s_16x64(itm, rows, cols, n_tok, qs4[..], ds[..], x_bf16[..], out_pad[8..<8 + need]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, need) == -1;
+        }
+    }
+
+    // 3. Strided GDP conv + SiLU (`save_vring = 1`), WideResidual write, MQA reduce, & Grouped MoE IQ4S MMA
+    cs: [24]f32;
+    vr: [48]f32;
+    wc: [32]u16;
+    gdp_x: [32]f32;
+    gdp_o: [32]f32;
+    for i: 0..<24 { cs[i] = rt_adv_f32(seed0, i); }
+    for i: 0..<48 { vr[i] = 0.0f32; }
+    for i: 0..<32 { wc[i] = nc_f32_to_bf16(rt_adv_f32(seed0 ^ 0x11, i) * 0.125f32); gdp_x[i] = rt_adv_f32(seed0 ^ 0x22, i) * 0.125f32; }
+    rt_canary_fill_f32(gdp_o[..]);
+    nc_gdp_conv_silu_strided(0, 2, 7, 16, 1, gdp_x[..], wc[..], cs[..], vr[..], gdp_o[4..<18]);
+    #assert rt_canary_check_f32(gdp_o[..], 4, 14) == -1;
+
+    exp_off := [2]u32.[0, 2];
+    exp_cnt := [2]u32.[2, 1];
+    gtok := [3]u32.[0, 1, 0];
+    sslot := [3]u32.[0, 1, 2];
+    tpack := [2]u32.[0x00000000, 0x00010000];
+    ucnt := [7]u32.[2, 2, 1, 1, 2, 1, 1];
+    moe_out: [48]f32;
+    rt_canary_fill_f32(moe_out[..]);
+    nc_mm_moe_iq4s_grouped(0, 7, 64, 2, 1, 64, 0, 4.0f32, qs4[..], ds[..], x_f32[..], exp_off[..], exp_cnt[..], gtok[..], sslot[..], tpack[..], ucnt[..], moe_out[4..<25]);
+    nc_mm_moe_iq4s_grouped(1, 7, 64, 2, 1, 64, 0, 4.0f32, qs4[..], ds[..], x_f32[..], exp_off[..], exp_cnt[..], gtok[..], sslot[..], tpack[..], ucnt[..], moe_out[4..<25]);
+    #assert rt_canary_check_f32(moe_out[..], 4, 21) == -1;
+}
+
+#forall "nemochonk metal #ref_of iq4s_64x64 & wide_write randomized parity" s_idx:0..<16 #steps 200000000 {
+    seed := cast(u64)(s_idx * 65537 + 19);
+    rows := 1 + cast(int)(seed % 11);
+    n_tok := 1 + cast(int)((seed >> 4) % 3);
+    cols := 64;
+    qs4: [96]u32;
+    ds: [24]u16;
+    x_bf16: [192]u16;
+    out_pad: [64]f32;
+    for i: 0..<96 {
+        b0 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 0);
+        b1 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 1);
+        b2 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 2);
+        b3 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 3);
+        qs4[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for i: 0..<24 { ds[i] = rt_adv_f16_scale(seed ^ 0x55, i); }
+    for i: 0..<192 { x_bf16[i] = nc_f32_to_bf16(rt_adv_f32(seed ^ 0xaa, i)); }
+    need := rows * n_tok;
+    rt_canary_fill_f32(out_pad[..]);
+    nc_mm_iq4s_64x64(0, rows, cols, n_tok, qs4[..], ds[..], x_bf16[..], out_pad[4..<4 + need]);
+    #assert rt_canary_check_f32(out_pad[..], 4, need) == -1;
 }

@@ -1,0 +1,1033 @@
+// Pure portable scalar reference twins (#effects(computes, reads, writes, traps))
+// for NemoChonk (Mistral 5) Metal 4 (`metal-kernels.coax`) and CUDA (`cuda-kernels.coax`)
+// specialized kernels (`coax#22` `#ref_of`).
+//
+// Zero `#export_c`, zero `#foreign`, zero `= ---`, and zero device primitives (`am_*`, `cu_*`),
+// so both `coax metal-compute --release` and `coax cuda --release` validate `#ref_of` without
+// emitting reference code into `.metal` or `.cu` shaders.
+
+#load "@coax/compute/ref_twin.coax";
+
+nc_rt_f16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    u := cast(u32)h;
+    sign := (u & 0x8000) << 16;
+    e := (u >> 10) & 31;
+    m := u & 1023;
+    if e == 0 {
+        if m == 0 { return f32_from_bits(sign); }
+        return f32_from_bits(sign | f32_bits(f32(m) * f32_from_bits(0x33800000)));
+    }
+    if e == 31 {
+        if m == 0 { return f32_from_bits(sign | 0x7f800000); }
+        return f32_from_bits(sign | 0x7fc00000 | (m << 13));
+    }
+    return f32_from_bits(sign | ((e + 112) << 23) | (m << 13));
+}
+
+nc_rt_f32_to_f16_trunc :: (x: f32) -> u16 #effects(reads, writes, traps) {
+    b := f32_bits(x);
+    sign := (b >> 16) & 0x8000;
+    ex := cast(int)((b >> 23) & 255) - 127;
+    m := b & 0x7fffff;
+    if ex > 15 { return cast,trunc(u16)(sign | 0x7bff); }
+    if ex < -14 { return cast,trunc(u16)sign; }
+    return cast,trunc(u16)(sign | (cast(u32)(ex + 15) << 10) | (m >> 13));
+}
+
+nc_rt_f32_to_f16_rne :: (x: f32) -> u16 #effects(reads, writes, traps) {
+    bits := f32_bits(x);
+    sign := (bits >> 16) & 0x8000;
+    e := (bits >> 23) & 255;
+    m := bits & 0x7fffff;
+    if e == 255 {
+        return cast,trunc(u16)(sign | 0x7c00 | (ifx m != 0 then cast(u32)0x200 else cast(u32)0));
+    }
+    if e >= 143 { return cast,trunc(u16)(sign | 0x7c00); }
+    if e >= 113 {
+        h := ((e - 112) << 10) | (m >> 13);
+        rest := m & 0x1fff;
+        if rest > 0x1000 || (rest == 0x1000 && (h & 1) != 0) { h += 1; }
+        return cast,trunc(u16)(sign | h);
+    }
+    if e < 102 { return cast,trunc(u16)sign; }
+    full := m | 0x800000;
+    shift := 126 - e;
+    h := full >> shift;
+    rest := full & ((cast(u32)1 << shift) - 1);
+    half := cast(u32)1 << (shift - 1);
+    if rest > half || (rest == half && (h & 1) != 0) { h += 1; }
+    return cast,trunc(u16)(sign | h);
+}
+
+nc_rt_bf16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+nc_rt_bf16_pair_elem :: (u: u32, hi: bool) -> f32 #effects(reads, writes, traps) {
+    return ifx hi then f32_from_bits(u & 0xffff0000) else f32_from_bits(u << 16);
+}
+
+nc_rt_f32_to_bf16 :: (x: f32) -> u16 #effects(reads, writes, traps) {
+    u := f32_bits(x);
+    if (u & 0x7f800000) == 0x7f800000 { return cast,trunc(u16)(u >> 16); }
+    r := add_wrap(u, add_wrap(0x7fff, (u >> 16) & 1));
+    return cast,trunc(u16)(r >> 16);
+}
+
+nc_rt_bf16_round :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    return nc_rt_bf16_to_f32(nc_rt_f32_to_bf16(x));
+}
+
+nc_rt_s8_byte :: (wd: u32, idx: int) -> s32 #effects(computes, traps) {
+    b := cast(int)((wd >> cast(u32)(idx * 8)) & 255);
+    return s32(ifx b >= 128 then b - 256 else b);
+}
+
+nc_rt_iq4_lut :: (q: u32) -> f32 #effects(reads, writes, traps) {
+    t := [16]f32.[-127.0f32, -104.0f32, -83.0f32, -65.0f32, -49.0f32, -35.0f32, -22.0f32, -10.0f32,
+                  1.0f32, 13.0f32, 25.0f32, 38.0f32, 53.0f32, 69.0f32, 89.0f32, 113.0f32];
+    return t[cast(int)(q & 15)];
+}
+
+nc_rt_iq4nl_nearest :: (x: f32) -> u32 #effects(computes) {
+    if x < -4.5f32 {
+        if x < -57.0f32 {
+            if x < -93.5f32 { return ifx x < -115.5f32 then 0 else 1; }
+            return ifx x < -74.0f32 then 2 else 3;
+        }
+        if x < -28.5f32 { return ifx x < -42.0f32 then 4 else 5; }
+        return ifx x < -16.0f32 then 6 else 7;
+    }
+    if x < 45.5f32 {
+        if x < 19.0f32 { return ifx x < 7.0f32 then 8 else 9; }
+        return ifx x < 31.5f32 then 10 else 11;
+    }
+    if x < 79.0f32 { return ifx x < 61.0f32 then 12 else 13; }
+    return ifx x < 101.0f32 then 14 else 15;
+}
+
+nc_rt_e2m1_x2 :: (nib: u32) -> f32 #effects(reads, writes, traps) {
+    m2 := f32((cast(u32)0xC8643210 >> ((nib & 7) << 2)) & 15);
+    return f32_from_bits(f32_bits(m2) | ((nib & 8) << 28));
+}
+
+nc_rt_ue8m0_half :: (e: u32) -> f32 #effects(reads, writes, traps) {
+    if e == 0 { return f32_from_bits(0x00200000); }
+    if e >= 255 { return 0.0f32; }
+    return 0.5f32 * f32_from_bits(e << 23);
+}
+
+nc_rt_sigmoid :: (x: f32) -> f32 #effects(computes) {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+nc_rt_silu :: (x: f32) -> f32 #effects(computes) {
+    return x * nc_rt_sigmoid(x);
+}
+
+nc_rt_softplus :: (x: f32) -> f32 #effects(computes) {
+    if x > 20.0f32 { return x; }
+    if x < -20.0f32 { return exp(x); }
+    return log(1.0f32 + exp(x));
+}
+
+nc_rt_tanh :: (x: f32) -> f32 #effects(computes) {
+    if x > 10.0f32 { return 1.0f32; }
+    if x < -10.0f32 { return -1.0f32; }
+    e2 := exp(2.0f32 * x);
+    return (e2 - 1.0f32) / (e2 + 1.0f32);
+}
+
+nc_rt_clamped_relu2 :: (x: f32, clamp_scale: f32) -> f32 #effects(computes) {
+    if x <= 0.0f32 { return 0.0f32; }
+    c := clamp_scale * nc_rt_tanh(x / clamp_scale);
+    return c * c;
+}
+
+// ---- 1. Shared Metal 4 & CUDA Reference Twins (Norms, WideResidual, GDP, Sparse MQA) ----
+
+nc_rt_wide_write_ex :: (
+    item: int, dim: int, n_streams: int, has_aux: int, max_forget: f32,
+    streams_inout: []f32, update: []f32, aux: []f32, write_logit_bf16: []u16, ret_logit_bf16: []u16
+) #effects(reads, writes, traps) {
+    if dim <= 0 || item < 0 { return; }
+    t_base := item * n_streams * dim;
+    u_base := item * dim;
+    w0 := 2.0f32 * nc_rt_sigmoid(nc_rt_bf16_to_f32(write_logit_bf16[0]));
+    g0 := 1.0f32 - max_forget * nc_rt_sigmoid(-nc_rt_bf16_to_f32(ret_logit_bf16[0]));
+    w1 := ifx n_streams > 1 then 2.0f32 * nc_rt_sigmoid(nc_rt_bf16_to_f32(write_logit_bf16[1])) else 0.0f32;
+    g1 := ifx n_streams > 1 then 1.0f32 - max_forget * nc_rt_sigmoid(-nc_rt_bf16_to_f32(ret_logit_bf16[1])) else 1.0f32;
+    w2 := ifx n_streams > 2 then 2.0f32 * nc_rt_sigmoid(nc_rt_bf16_to_f32(write_logit_bf16[2])) else 0.0f32;
+    g2 := ifx n_streams > 2 then 1.0f32 - max_forget * nc_rt_sigmoid(-nc_rt_bf16_to_f32(ret_logit_bf16[2])) else 1.0f32;
+    for c: 0..<dim {
+        u := update[u_base + c] + (ifx has_aux != 0 then aux[u_base + c] else 0.0f32);
+        streams_inout[t_base + c] = g0 * streams_inout[t_base + c] + w0 * u;
+        if n_streams > 1 { streams_inout[t_base + dim + c] = g1 * streams_inout[t_base + dim + c] + w1 * u; }
+        if n_streams > 2 { streams_inout[t_base + 2 * dim + c] = g2 * streams_inout[t_base + 2 * dim + c] + w2 * u; }
+    }
+}
+
+nc_rt_rmsnorm_bf16 :: (
+    item: int, dim: int, eps: f32,
+    x: []f32, w_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if dim <= 0 || item < 0 { return; }
+    base := item * dim;
+    ss: f32 = 0.0f32;
+    for c: 0..<dim {
+        v := x[base + c];
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(ss / f32(dim) + eps);
+    for c: 0..<dim {
+        out[base + c] = x[base + c] * inv * nc_rt_bf16_to_f32(w_bf16[c]);
+    }
+}
+
+nc_rt_layernorm_strided :: (
+    item: int, dim: int, in_stride: int, in_off: int, eps: f32,
+    x: []f32, w_bf16: []u16, b_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if dim <= 0 || item < 0 { return; }
+    ib := item * in_stride + in_off;
+    ob := item * dim;
+    sm: f32 = 0.0f32;
+    for c: 0..<dim { sm += x[ib + c]; }
+    mean := sm / f32(dim);
+    sv: f32 = 0.0f32;
+    for c: 0..<dim {
+        d := x[ib + c] - mean;
+        sv += d * d;
+    }
+    inv := 1.0f32 / sqrt(sv / f32(dim) + eps);
+    for c: 0..<dim {
+        out[ob + c] = (x[ib + c] - mean) * inv * nc_rt_bf16_to_f32(w_bf16[c]) + nc_rt_bf16_to_f32(b_bf16[c]);
+    }
+}
+
+nc_rt_moe_combine_rmsnorm :: (
+    item: int, top_k: int, latent_dim: int, eps: f32,
+    topk_w: []f32, slot_out: []f32, exp_norm_bf16: []u16, z_norm_out: []f32
+) #effects(reads, writes, traps) {
+    if latent_dim <= 0 || item < 0 { return; }
+    wbase := item * top_k;
+    sbase := item * top_k * latent_dim;
+    obase := item * latent_dim;
+    ss: f32 = 0.0f32;
+    for c: 0..<latent_dim {
+        acc: f32 = 0.0f32;
+        for sl: 0..<top_k {
+            acc += topk_w[wbase + sl] * slot_out[sbase + sl * latent_dim + c];
+        }
+        z_norm_out[obase + c] = acc;
+        ss += acc * acc;
+    }
+    inv := 1.0f32 / sqrt(ss / f32(latent_dim) + eps);
+    for c: 0..<latent_dim {
+        z_norm_out[obase + c] = z_norm_out[obase + c] * inv * nc_rt_bf16_to_f32(exp_norm_bf16[c]);
+    }
+}
+
+nc_rt_gdp_conv_silu_strided :: (
+    item: int, n_tok: int, d_ch: int, in_stride: int, save_vring: int,
+    x_in: []f32, w_conv_bf16: []u16, conv_state: []f32, conv_vring: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    base := item * 128;
+    if base >= d_ch { return; }
+    c_end := ifx base + 128 < d_ch then base + 128 else d_ch;
+    for c: base..<c_end {
+        sb := c * 3;
+        s0 := conv_state[sb];
+        s1 := conv_state[sb + 1];
+        s2 := conv_state[sb + 2];
+        wb := c * 4;
+        w0 := nc_rt_bf16_to_f32(w_conv_bf16[wb]);
+        w1 := nc_rt_bf16_to_f32(w_conv_bf16[wb + 1]);
+        w2 := nc_rt_bf16_to_f32(w_conv_bf16[wb + 2]);
+        w3 := nc_rt_bf16_to_f32(w_conv_bf16[wb + 3]);
+        for t: 0..<n_tok {
+            xv := x_in[t * in_stride + c];
+            acc := s0 * w0 + s1 * w1 + s2 * w2 + xv * w3;
+            out[t * d_ch + c] = nc_rt_silu(acc);
+            s0 = s1; s1 = s2; s2 = xv;
+            if save_vring != 0 && t + 1 < n_tok && t < 8 {
+                vb := (t * d_ch + c) * 3;
+                conv_vring[vb]     = s0;
+                conv_vring[vb + 1] = s1;
+                conv_vring[vb + 2] = s2;
+            }
+        }
+        conv_state[sb]     = s0;
+        conv_state[sb + 1] = s1;
+        conv_state[sb + 2] = s2;
+    }
+}
+
+nc_rt_gdp_recur_strided :: (
+    item: int, n_tok: int, n_heads: int, num_hh: int, d_k: int, d_v: int,
+    in_stride: int, a_off: int, b_off: int, save_vring: int,
+    qkv_tilde: []f32, gdp_in: []f32, a_log_bf16: []u16, dt_bias_bf16: []u16,
+    state: []f32, state_vring: []f32, o_out: []f32
+) #effects(reads, writes, traps) {
+    rows_per_head := d_v >> 2;
+    if rows_per_head <= 0 || d_k <= 0 || d_k > 256 { return; }
+    h := item / rows_per_head;
+    if h < 0 || h >= n_heads { return; }
+    r_grp := item - h * rows_per_head;
+    d_q_tot := n_heads * d_k;
+    d_k_tot := n_heads * num_hh * d_k;
+    d_v_tot := n_heads * num_hh * d_v;
+    qkv_stride := d_q_tot + d_k_tot + d_v_tot;
+    st_elems := n_heads * d_v * d_k;
+    a_exp := exp(nc_rt_bf16_to_f32(a_log_bf16[h]));
+    dt_b := nc_rt_bf16_to_f32(dt_bias_bf16[h]);
+    q_scale := 1.0f32 / sqrt(f32(d_k));
+
+    k_norm: [256]f32;
+    q_norm: [256]f32;
+    for sg: 0..<4 {
+        r := r_grp * 4 + sg;
+        if r < d_v {
+            s_base := (h * d_v + r) * d_k;
+            for t: 0..<n_tok {
+                t_in := t * in_stride;
+                t_qkv := t * qkv_stride;
+                decay := exp(-a_exp * nc_rt_softplus(gdp_in[t_in + a_off + h] + dt_b));
+                for c: 0..<d_k { state[s_base + c] *= decay; }
+                for p: 0..<num_hh {
+                    hp := h * num_hh + p;
+                    kb := t_qkv + d_q_tot + hp * d_k;
+                    kn2: f32 = 0.0f32;
+                    for c: 0..<d_k {
+                        kv := qkv_tilde[kb + c];
+                        kn2 += kv * kv;
+                    }
+                    kinv := 1.0f32 / sqrt(kn2 + 0.000001f32);
+                    pred: f32 = 0.0f32;
+                    for c: 0..<d_k {
+                        kn := qkv_tilde[kb + c] * kinv;
+                        k_norm[c] = kn;
+                        pred += state[s_base + c] * kn;
+                    }
+                    v_hr := qkv_tilde[t_qkv + d_q_tot + d_k_tot + hp * d_v + r];
+                    delta := (v_hr - pred) * nc_rt_sigmoid(gdp_in[t_in + b_off + hp]);
+                    for c: 0..<d_k { state[s_base + c] += delta * k_norm[c]; }
+                }
+                qb := t_qkv + h * d_k;
+                qn2: f32 = 0.0f32;
+                for c: 0..<d_k {
+                    qv := qkv_tilde[qb + c];
+                    qn2 += qv * qv;
+                }
+                qinv := q_scale / sqrt(qn2 + 0.000001f32);
+                ov: f32 = 0.0f32;
+                for c: 0..<d_k {
+                    qn := qkv_tilde[qb + c] * qinv;
+                    q_norm[c] = qn;
+                    ov += state[s_base + c] * qn;
+                }
+                o_out[(t * n_heads + h) * d_v + r] = ov;
+                if save_vring != 0 && t + 1 < n_tok && t < 8 {
+                    vb := t * st_elems + s_base;
+                    for c: 0..<d_k { state_vring[vb + c] = state[s_base + c]; }
+                }
+            }
+        }
+    }
+}
+
+nc_rt_mqa_attn_split :: (
+    item: int, past_len: int, n_heads: int, head_dim: int, mqa_stride: int,
+    topk: int, use_sparse: int, n_splits: int,
+    mqa_in: []f32, k_cache_u32: []u32, v_cache_u32: []u32, sparse_idx: []u32,
+    split_ml: []f32, split_acc: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    if n_splits <= 0 || head_dim <= 0 || head_dim > 512 { return; }
+    h_groups := (n_heads + 15) >> 4;
+    hg_sp := h_groups * n_splits;
+    if hg_sp <= 0 { return; }
+    t := item / hg_sp;
+    rem := item - t * hg_sp;
+    hg := rem / n_splits;
+    sp := rem - hg * n_splits;
+    q_pos := past_len + t;
+    kv_len := q_pos + 1;
+    do_sp := use_sparse != 0 && kv_len > topk;
+    n_iter := ifx do_sp then topk else kv_len;
+    chunk := (n_iter + n_splits - 1) / n_splits;
+    step_lo := sp * chunk;
+    step_hi_raw := step_lo + chunk;
+    step_hi := ifx step_hi_raw < n_iter then step_hi_raw else n_iter;
+    scale := 1.0f32 / sqrt(f32(head_dim));
+    sp_base := t * topk;
+    hd_u32 := head_dim >> 1;
+    neg_inf := -300000000000000000000000000000000000000.0f32;
+    acc_v: [512]f32;
+
+    for h_sub: 0..<16 {
+        h := hg * 16 + h_sub;
+        if h < n_heads {
+            qb := t * mqa_stride + h * head_dim;
+            m_run := neg_inf;
+            l_run: f32 = 0.0f32;
+            for d: 0..<head_dim { acc_v[d] = 0.0f32; }
+            if step_lo < step_hi {
+                for step: step_lo..<step_hi {
+                    s := ifx do_sp then cast(int)sparse_idx[sp_base + step] else step;
+                    kb := s * hd_u32;
+                    dot: f32 = 0.0f32;
+                    for p: 0..<hd_u32 {
+                        ku := k_cache_u32[kb + p];
+                        dot += (mqa_in[qb + p * 2] * scale) * nc_rt_bf16_pair_elem(ku, false);
+                        dot += (mqa_in[qb + p * 2 + 1] * scale) * nc_rt_bf16_pair_elem(ku, true);
+                    }
+                    m_new := ifx dot > m_run then dot else m_run;
+                    al := exp(m_run - m_new);
+                    pw := exp(dot - m_new);
+                    l_run = l_run * al + pw;
+                    for p: 0..<hd_u32 {
+                        vu := v_cache_u32[kb + p];
+                        acc_v[p * 2]     = acc_v[p * 2]     * al + pw * nc_rt_bf16_pair_elem(vu, false);
+                        acc_v[p * 2 + 1] = acc_v[p * 2 + 1] * al + pw * nc_rt_bf16_pair_elem(vu, true);
+                    }
+                    m_run = m_new;
+                }
+            }
+            if n_splits <= 1 {
+                inv := ifx l_run > 0.0f32 then (1.0f32 / l_run) else 0.0f32;
+                ob := (t * n_heads + h) * head_dim;
+                for d: 0..<head_dim { out[ob + d] = acc_v[d] * inv; }
+            } else {
+                th := (t * n_heads + h) * n_splits + sp;
+                split_ml[th * 2]     = m_run;
+                split_ml[th * 2 + 1] = l_run;
+                ab := th * head_dim;
+                for d: 0..<head_dim { split_acc[ab + d] = acc_v[d]; }
+            }
+        }
+    }
+}
+
+nc_rt_mqa_attn_reduce :: (
+    item: int, n_heads: int, head_dim: int, n_splits: int,
+    split_ml: []f32, split_acc: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    h_groups := (n_heads + 7) >> 3;
+    if h_groups <= 0 || head_dim <= 0 { return; }
+    t := item / h_groups;
+    hg := item - t * h_groups;
+    neg_inf := -300000000000000000000000000000000000000.0f32;
+    for sg: 0..<8 {
+        h := hg * 8 + sg;
+        if h < n_heads {
+            th_base := (t * n_heads + h) * n_splits;
+            m_max := neg_inf;
+            for sp: 0..<n_splits {
+                ms := split_ml[(th_base + sp) * 2];
+                ls := split_ml[(th_base + sp) * 2 + 1];
+                if ls > 0.0f32 && ms > m_max { m_max = ms; }
+            }
+            l_tot: f32 = 0.0f32;
+            for sp: 0..<n_splits {
+                ls := split_ml[(th_base + sp) * 2 + 1];
+                if ls > 0.0f32 {
+                    l_tot += ls * exp(split_ml[(th_base + sp) * 2] - m_max);
+                }
+            }
+            inv_l := ifx l_tot > 0.0f32 then (1.0f32 / l_tot) else 0.0f32;
+            ob := (t * n_heads + h) * head_dim;
+            for d: 0..<head_dim {
+                acc: f32 = 0.0f32;
+                for sp: 0..<n_splits {
+                    ls := split_ml[(th_base + sp) * 2 + 1];
+                    if ls > 0.0f32 {
+                        w := exp(split_ml[(th_base + sp) * 2] - m_max);
+                        acc += split_acc[(th_base + sp) * head_dim + d] * w;
+                    }
+                }
+                out[ob + d] = acc * inv_l;
+            }
+        }
+    }
+}
+
+// ---- 2. Metal 4 Specialized GEMV / MPPTensorOpsMatMul2d / MXFP4 / MoE Reference Twins ----
+
+nc_rt_quant_mxfp4_iq4s_impl :: (
+    rne_f16: bool,
+    item: int, n_experts: int, rows: int, cols: int, is_w1: int,
+    exp_desc: []u32, sh0: []u16, sh1: []u16, qs_out: []u32, ds_out: []u16
+) #effects(reads, writes, traps) {
+    bpr := cols >> 5;
+    ew := rows * bpr;
+    if ew <= 0 { return; }
+    eid := item / ew;
+    if eid < 0 || eid >= n_experts { return; }
+    rem := item - eid * ew;
+    buf_id := exp_desc[eid * 5];
+    w_base := cast(int)(exp_desc[eid * 5 + (ifx is_w1 != 0 then 1 else 3)] & 0x3fffffff);
+    s_base := cast(int)(exp_desc[eid * 5 + (ifx is_w1 != 0 then 2 else 4)] & 0x3fffffff);
+    w_blk_hw := w_base + rem * 8;
+    shw := s_base + (rem >> 1);
+    ssh := cast(u32)((rem & 1) * 8);
+    swd := ifx buf_id == 0 then cast(u32)sh0[shw] else cast(u32)sh1[shw];
+    sc_m := nc_rt_ue8m0_half((swd >> ssh) & 255);
+
+    vals: [32]f32;
+    d0: f32 = 0.0f32;
+    for lane: 0..<32 {
+        whw := w_blk_hw + (lane >> 2);
+        nsh := cast(u32)((lane & 3) * 4);
+        wd := ifx buf_id == 0 then cast(u32)sh0[whw] else cast(u32)sh1[whw];
+        v := sc_m * nc_rt_e2m1_x2((wd >> nsh) & 15);
+        vals[lane] = v;
+        s_need := ifx v >= 0.0f32 then (v * (1.0f32 / 113.0f32)) else ((-v) * (1.0f32 / 127.0f32));
+        if s_need > d0 { d0 = s_need; }
+    }
+    inv0 := ifx d0 > 0.0f32 then (1.0f32 / d0) else 0.0f32;
+    vx_l: [32]f32;
+    xx_l: [32]f32;
+    for lane: 0..<32 {
+        lv0 := nc_rt_iq4_lut(nc_rt_iq4nl_nearest(vals[lane] * inv0));
+        vx_l[lane] = vals[lane] * lv0;
+        xx_l[lane] = lv0 * lv0;
+    }
+    for stg: 0..<5 {
+        msk := 16 >> stg;
+        vx_nx: [32]f32;
+        xx_nx: [32]f32;
+        for lane: 0..<32 {
+            vx_nx[lane] = vx_l[lane] + vx_l[lane ^ msk];
+            xx_nx[lane] = xx_l[lane] + xx_l[lane ^ msk];
+        }
+        for lane: 0..<32 {
+            vx_l[lane] = vx_nx[lane];
+            xx_l[lane] = xx_nx[lane];
+        }
+    }
+    sum_vx := vx_l[0];
+    sum_xx := xx_l[0];
+    d1 := ifx sum_xx > 0.0f32 && sum_vx > 0.0f32 then (sum_vx / sum_xx) else d0;
+    sc_u16 := ifx rne_f16 then nc_rt_f32_to_f16_rne(d1) else nc_rt_f32_to_f16_trunc(d1);
+    ds_out[item] = sc_u16;
+    sc := nc_rt_f16_to_f32(sc_u16);
+    mul := ifx sc > 0.0f32 then (sc_m / sc) else 0.0f32;
+    qbase := item * 4;
+    for lane: 0..<4 {
+        w_lo := ifx buf_id == 0 then cast(u32)sh0[w_blk_hw + lane] else cast(u32)sh1[w_blk_hw + lane];
+        w_hi := ifx buf_id == 0 then cast(u32)sh0[w_blk_hw + 4 + lane] else cast(u32)sh1[w_blk_hw + 4 + lane];
+        b0 := nc_rt_iq4nl_nearest(nc_rt_e2m1_x2(w_lo & 15)         * mul) | (nc_rt_iq4nl_nearest(nc_rt_e2m1_x2(w_hi & 15)         * mul) << 4);
+        b1 := nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_lo >> 4) & 15)  * mul) | (nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_hi >> 4) & 15)  * mul) << 4);
+        b2 := nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_lo >> 8) & 15)  * mul) | (nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_hi >> 8) & 15)  * mul) << 4);
+        b3 := nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_lo >> 12) & 15) * mul) | (nc_rt_iq4nl_nearest(nc_rt_e2m1_x2((w_hi >> 12) & 15) * mul) << 4);
+        qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+}
+
+nc_rt_metal_quant_mxfp4_iq4s :: (
+    item: int, n_experts: int, rows: int, cols: int, is_w1: int,
+    exp_desc: []u32, sh0: []u16, sh1: []u16, qs_out: []u32, ds_out: []u16
+) #effects(reads, writes, traps) {
+    nc_rt_quant_mxfp4_iq4s_impl(true, item, n_experts, rows, cols, is_w1, exp_desc, sh0, sh1, qs_out, ds_out);
+}
+
+nc_rt_cuda_quant_mxfp4_iq4s :: (
+    item: int, n_experts: int, rows: int, cols: int, is_w1: int,
+    exp_desc: []u32, sh0: []u16, sh1: []u16, qs_out: []u32, ds_out: []u16
+) #effects(reads, writes, traps) {
+    nc_rt_quant_mxfp4_iq4s_impl(true, item, n_experts, rows, cols, is_w1, exp_desc, sh0, sh1, qs_out, ds_out);
+}
+
+nc_rt_dot_q8s_f32 :: (qs: []u32, ds: []u16, blk_base: int, x: []f32, x_off: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    sum: f32 = 0.0f32;
+    for b: 0..<blocks {
+        sc := nc_rt_f16_to_f32(ds[blk_base + b]);
+        qb := (blk_base + b) * 8;
+        xb := x_off + b * 32;
+        s: f32 = 0.0f32;
+        for k: 0..<8 {
+            wd := qs[qb + k];
+            for j: 0..<4 {
+                s += f32(nc_rt_s8_byte(wd, j)) * x[xb + k * 4 + j];
+            }
+        }
+        sum += sc * s;
+    }
+    return sum;
+}
+
+nc_rt_dot_q4s_f32 :: (qs: []u32, ds: []u16, blk_base: int, x: []f32, x_off: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    sum: f32 = 0.0f32;
+    for b: 0..<blocks {
+        sc := nc_rt_f16_to_f32(ds[blk_base + b]);
+        qb := (blk_base + b) * 4;
+        xb := x_off + b * 32;
+        s: f32 = 0.0f32;
+        for k: 0..<4 {
+            wd := qs[qb + k];
+            for j: 0..<4 {
+                sh := cast(u32)(j * 8);
+                s += (f32((wd >> sh) & 15) - 8.0f32) * x[xb + k * 4 + j];
+                s += (f32((wd >> (sh + 4)) & 15) - 8.0f32) * x[xb + 16 + k * 4 + j];
+            }
+        }
+        sum += sc * s;
+    }
+    return sum;
+}
+
+nc_rt_metal_q8s_proj_nb :: (
+    item: int, rows: int, cols: int, nb: int,
+    qs: []u32, ds: []u16, x: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    r0 := ifx nb <= 4 then (item * 2) else item;
+    if r0 < 0 || r0 >= rows { return; }
+    r1 := ifx nb <= 4 && r0 + 1 < rows then (r0 + 1) else r0;
+    for t: 0..<nb {
+        xo := t * cols;
+        oo := t * rows;
+        out[oo + r0] = nc_rt_dot_q8s_f32(qs, ds, r0 * blocks, x, xo, blocks);
+        if r1 != r0 { out[oo + r1] = nc_rt_dot_q8s_f32(qs, ds, r1 * blocks, x, xo, blocks); }
+    }
+}
+
+nc_rt_metal_q4s_proj_nb :: (
+    item: int, rows: int, cols: int, nb: int,
+    qs: []u32, ds: []u16, x: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    r0 := item * 2;
+    if r0 < 0 || r0 >= rows { return; }
+    r1 := ifx r0 + 1 < rows then (r0 + 1) else r0;
+    for t: 0..<nb {
+        xo := t * cols;
+        oo := t * rows;
+        out[oo + r0] = nc_rt_dot_q4s_f32(qs, ds, r0 * blocks, x, xo, blocks);
+        if r1 != r0 { out[oo + r1] = nc_rt_dot_q4s_f32(qs, ds, r1 * blocks, x, xo, blocks); }
+    }
+}
+
+nc_rt_mm_bf16_64x128 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_bf16_u32: []u32, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 127) >> 7;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 128;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + 64 < n_tok then t0 + 64 else n_tok;
+    r_end := ifx r0 + 128 < rows then r0 + 128 else rows;
+    half := cols >> 1;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            sum: f64 = 0.0;
+            for ap: 0..<half {
+                wd := w_bf16_u32[ar * half + ap];
+                sum += f64(nc_rt_bf16_to_f32(x_bf16[at * cols + 2 * ap])) * f64(nc_rt_bf16_pair_elem(wd, false));
+                sum += f64(nc_rt_bf16_to_f32(x_bf16[at * cols + 2 * ap + 1])) * f64(nc_rt_bf16_pair_elem(wd, true));
+            }
+            out[at * rows + ar] = f32(sum);
+        }
+    }
+}
+
+nc_rt_mm_q8s_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    qs: []u32, ds: []u16, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 63) >> 6;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 64;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + 64 < n_tok then t0 + 64 else n_tok;
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    blocks := cols >> 5;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            sum: f64 = 0.0;
+            for b: 0..<blocks {
+                blk := ar * blocks + b;
+                sc := f64(nc_rt_f16_to_f32(ds[blk]));
+                qb := blk * 8;
+                xb := at * cols + b * 32;
+                for kw: 0..<8 {
+                    wd := qs[qb + kw];
+                    for j: 0..<4 {
+                        sum += sc * f64(nc_rt_s8_byte(wd, j)) * f64(nc_rt_bf16_to_f32(x_bf16[xb + kw * 4 + j]));
+                    }
+                }
+            }
+            out[at * rows + ar] = f32(sum);
+        }
+    }
+}
+
+nc_rt_mm_iq4s_tile :: (
+    tm: int, item: int, rows: int, cols: int, n_tok: int,
+    qs: []u32, ds: []u16, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 63) >> 6;
+    t0 := (item / r_tiles) * tm;
+    r0 := (item % r_tiles) * 64;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + tm < n_tok then t0 + tm else n_tok;
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    blocks := cols >> 5;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            sum: f64 = 0.0;
+            for b: 0..<blocks {
+                blk := ar * blocks + b;
+                sc := f64(nc_rt_f16_to_f32(ds[blk]));
+                qb := blk * 4;
+                xb := at * cols + b * 32;
+                for kw: 0..<4 {
+                    wd := qs[qb + kw];
+                    for j: 0..<4 {
+                        sh := cast(u32)(j * 8);
+                        sum += sc * f64(nc_rt_iq4_lut((wd >> sh) & 15)) * f64(nc_rt_bf16_to_f32(x_bf16[xb + kw * 4 + j]));
+                        sum += sc * f64(nc_rt_iq4_lut((wd >> (sh + 4)) & 15)) * f64(nc_rt_bf16_to_f32(x_bf16[xb + 16 + kw * 4 + j]));
+                    }
+                }
+            }
+            out[at * rows + ar] = f32(sum);
+        }
+    }
+}
+
+nc_rt_mm_iq4s_16x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    qs: []u32, ds: []u16, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    nc_rt_mm_iq4s_tile(16, item, rows, cols, n_tok, qs, ds, x_bf16, out);
+}
+
+nc_rt_mm_iq4s_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    qs: []u32, ds: []u16, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    nc_rt_mm_iq4s_tile(64, item, rows, cols, n_tok, qs, ds, x_bf16, out);
+}
+
+nc_rt_metal_mm_moe_iq4s_grouped :: (
+    item: int, rows: int, cols: int, n_experts: int, is_up: int, x_stride: int, x_off: int, clamp_scale: f32,
+    w_qs: []u32, w_ds: []u16, x: []f32,
+    exp_off: []u32, exp_cnt: []u32, gather_tok: []u32, scatter_slot: []u32,
+    tile_pack: []u32, u_cnt: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    rows_b := rows & 65535;
+    cols_b := cols & 65535;
+    r_tiles := (rows_b + 63) >> 6;
+    if r_tiles <= 0 { return; }
+    t_idx := item / r_tiles;
+    r0 := (item % r_tiles) * 64;
+    nt := cast(int)u_cnt[0] & 4095;
+    if t_idx < 0 || t_idx >= nt { return; }
+    pk := tile_pack[t_idx];
+    exp_id := cast(int)(pk >> 16) & 1023;
+    t0 := cast(int)pk & 65535;
+    if exp_id < 0 || exp_id >= n_experts { return; }
+    n_e := cast(int)exp_cnt[exp_id] & 65535;
+    off_e := cast(int)exp_off[exp_id] & 65535;
+    blocks := cols_b >> 5;
+    eb_blk := exp_id * rows_b * blocks;
+    r_end := ifx r0 + 64 < rows_b then r0 + 64 else rows_b;
+    t_end := ifx t0 + 32 < n_e then t0 + 32 else n_e;
+
+    for t: t0..<t_end {
+        src_t := ifx is_up != 0 then (cast(int)gather_tok[off_e + t] & 65535) else (off_e + t);
+        dst_t := ifx is_up != 0 then (off_e + t) else (cast(int)scatter_slot[off_e + t] & 65535);
+        for row: r0..<r_end {
+            acc: f32 = 0.0f32;
+            for blk: 0..<blocks {
+                dblk := eb_blk + row * blocks + blk;
+                sc := nc_rt_f16_to_f32(w_ds[dblk]);
+                xb := src_t * x_stride + x_off + blk * 32;
+                bsum: f64 = 0.0;
+                for half: 0..<2 {
+                    nib_sh := cast(u32)(half * 4);
+                    for q: 0..<4 {
+                        qw := w_qs[dblk * 4 + q] >> nib_sh;
+                        for j: 0..<4 {
+                            wf := nc_rt_f16_to_f32(nc_rt_f32_to_f16_trunc(sc * nc_rt_iq4_lut((qw >> cast(u32)(j * 8)) & 15)));
+                            xf := nc_rt_f16_to_f32(nc_rt_f32_to_f16_trunc(x[xb + half * 16 + q * 4 + j]));
+                            bsum += f64(wf) * f64(xf);
+                        }
+                    }
+                }
+                acc = f32(f64(acc) + bsum);
+            }
+            out[dst_t * rows_b + row] = ifx is_up != 0 then nc_rt_clamped_relu2(acc, clamp_scale) else acc;
+        }
+    }
+}
+
+// ---- 3. CUDA Specialized cu_dp4a / cu_mma Reference Twins ----
+
+nc_rt_cuda_dot_q8s :: (qs: []u32, ds: []u16, rb: int, xq_qs: []u32, xq_ds: []f32, xb_blk: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    acc: f32 = 0.0f32;
+    for b: 0..<blocks {
+        sc := nc_rt_f16_to_f32(ds[rb + b]) * xq_ds[xb_blk + b];
+        dot: s32 = 0;
+        for sub: 0..<8 {
+            w := qs[(rb + b) * 8 + sub];
+            x := xq_qs[(xb_blk + b) * 8 + sub];
+            for j: 0..<4 { dot += nc_rt_s8_byte(w, j) * nc_rt_s8_byte(x, j); }
+        }
+        acc += sc * f32(dot);
+    }
+    return acc;
+}
+
+nc_rt_cuda_dot_q4s :: (qs: []u32, ds: []u16, rb: int, xq_qs: []u32, xq_ds: []f32, xb_blk: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    acc: f32 = 0.0f32;
+    for b: 0..<blocks {
+        sc := nc_rt_f16_to_f32(ds[rb + b]) * xq_ds[xb_blk + b];
+        dot: s32 = 0;
+        for sub4: 0..<4 {
+            qw := qs[(rb + b) * 4 + sub4];
+            xl := xq_qs[(xb_blk + b) * 8 + sub4];
+            xh := xq_qs[(xb_blk + b) * 8 + sub4 + 4];
+            for j: 0..<4 {
+                sh := cast(u32)(j * 8);
+                wl := s32(cast(int)((qw >> sh) & 15) - 8);
+                wh := s32(cast(int)((qw >> (sh + 4)) & 15) - 8);
+                dot += wl * nc_rt_s8_byte(xl, j) + wh * nc_rt_s8_byte(xh, j);
+            }
+        }
+        acc += sc * f32(dot);
+    }
+    return acc;
+}
+
+nc_rt_cuda_dot_iq4s :: (qs: []u32, ds: []u16, rb: int, xq_qs: []u32, xq_ds: []f32, xb_blk: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    acc: f32 = 0.0f32;
+    for b: 0..<blocks {
+        sc := nc_rt_f16_to_f32(ds[rb + b]) * xq_ds[xb_blk + b];
+        dot: s32 = 0;
+        for sub4: 0..<4 {
+            qw := qs[(rb + b) * 4 + sub4];
+            xl := xq_qs[(xb_blk + b) * 8 + sub4];
+            xh := xq_qs[(xb_blk + b) * 8 + sub4 + 4];
+            for j: 0..<4 {
+                sh := cast(u32)(j * 8);
+                wl := s32(nc_rt_iq4_lut((qw >> sh) & 15));
+                wh := s32(nc_rt_iq4_lut((qw >> (sh + 4)) & 15));
+                dot += wl * nc_rt_s8_byte(xl, j) + wh * nc_rt_s8_byte(xh, j);
+            }
+        }
+        acc += sc * f32(dot);
+    }
+    return acc;
+}
+
+nc_rt_cuda_q8s_proj_nb :: (
+    item: int, rows: int, cols: int, nb: int,
+    qs: []u32, ds: []u16, xq_qs: []u32, xq_ds: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    two_r := nb <= 4;
+    r0 := ifx two_r then (item * 2) else item;
+    if r0 < 0 || r0 >= rows { return; }
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1 := ifx has_r1 then (r0 + 1) else r0;
+    nb_b := ifx nb <= 8 then nb else 8;
+    for t: 0..<nb_b {
+        out[t * rows + r0] = nc_rt_cuda_dot_q8s(qs, ds, r0 * blocks, xq_qs, xq_ds, t * blocks, blocks);
+        if has_r1 { out[t * rows + r1] = nc_rt_cuda_dot_q8s(qs, ds, r1 * blocks, xq_qs, xq_ds, t * blocks, blocks); }
+    }
+}
+
+nc_rt_cuda_q4s_proj_nb :: (
+    item: int, rows: int, cols: int, nb: int,
+    qs: []u32, ds: []u16, xq_qs: []u32, xq_ds: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    two_r := nb <= 4;
+    r0 := ifx two_r then (item * 2) else item;
+    if r0 < 0 || r0 >= rows { return; }
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1 := ifx has_r1 then (r0 + 1) else r0;
+    nb_b := ifx nb <= 8 then nb else 8;
+    for t: 0..<nb_b {
+        out[t * rows + r0] = nc_rt_cuda_dot_q4s(qs, ds, r0 * blocks, xq_qs, xq_ds, t * blocks, blocks);
+        if has_r1 { out[t * rows + r1] = nc_rt_cuda_dot_q4s(qs, ds, r1 * blocks, xq_qs, xq_ds, t * blocks, blocks); }
+    }
+}
+
+nc_rt_cuda_iq4s_proj_nb :: (
+    item: int, rows: int, cols: int, nb: int,
+    qs: []u32, ds: []u16, xq_qs: []u32, xq_ds: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    two_r := nb <= 4;
+    r0 := ifx two_r then (item * 2) else item;
+    if r0 < 0 || r0 >= rows { return; }
+    has_r1 := two_r && (r0 + 1 < rows);
+    r1 := ifx has_r1 then (r0 + 1) else r0;
+    nb_b := ifx nb <= 8 then nb else 8;
+    for t: 0..<nb_b {
+        out[t * rows + r0] = nc_rt_cuda_dot_iq4s(qs, ds, r0 * blocks, xq_qs, xq_ds, t * blocks, blocks);
+        if has_r1 { out[t * rows + r1] = nc_rt_cuda_dot_iq4s(qs, ds, r1 * blocks, xq_qs, xq_ds, t * blocks, blocks); }
+    }
+}
+
+nc_rt_cuda_mma_32x64 :: (
+    item: int, rows: int, cols: int, n_tok: int, qmode: int,
+    qs: []u32, ds: []u16, x_bf16: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 31) >> 5;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tok { return; }
+    r_end := ifx r0 + 32 < rows then r0 + 32 else rows;
+    t_end := ifx t0 + 64 < n_tok then t0 + 64 else n_tok;
+    blocks32 := cols >> 5;
+    half_cols := cols >> 1;
+
+    w_blk: [32]f32;
+    for r: r0..<r_end {
+        for tk: t0..<t_end {
+            acc: f32 = 0.0f32;
+            for blk: 0..<blocks32 {
+                dblk := r * blocks32 + blk;
+                sc := nc_rt_f16_to_f32(ds[dblk]);
+                if qmode == 0 {
+                    for sub: 0..<8 {
+                        qw := qs[dblk * 8 + sub];
+                        for j: 0..<4 { w_blk[sub * 4 + j] = nc_rt_bf16_round(sc * f32(nc_rt_s8_byte(qw, j))); }
+                    }
+                } else {
+                    for sub4: 0..<4 {
+                        qpair := (sub4 & 1) * 2;
+                        nsh := cast(u32)((sub4 >> 1) * 4);
+                        qw0 := qs[dblk * 4 + qpair] >> nsh;
+                        qw1 := qs[dblk * 4 + qpair + 1] >> nsh;
+                        for j: 0..<4 {
+                            sh := cast(u32)(j * 8);
+                            v0 := ifx qmode == 1 then nc_rt_iq4_lut((qw0 >> sh) & 15) else (f32((qw0 >> sh) & 15) - 8.0f32);
+                            v1 := ifx qmode == 1 then nc_rt_iq4_lut((qw1 >> sh) & 15) else (f32((qw1 >> sh) & 15) - 8.0f32);
+                            w_blk[sub4 * 8 + j]     = nc_rt_bf16_round(sc * v0);
+                            w_blk[sub4 * 8 + 4 + j] = nc_rt_bf16_round(sc * v1);
+                        }
+                    }
+                }
+                xb := tk * half_cols + blk * 16;
+                for half: 0..<2 {
+                    s16: f64 = 0.0;
+                    for p: 0..<8 {
+                        xw := x_bf16[xb + half * 8 + p];
+                        s16 += f64(w_blk[half * 16 + 2 * p])     * f64(nc_rt_bf16_pair_elem(xw, false));
+                        s16 += f64(w_blk[half * 16 + 2 * p + 1]) * f64(nc_rt_bf16_pair_elem(xw, true));
+                    }
+                    acc = f32(f64(acc) + s16);
+                }
+            }
+            out[tk * rows + r] = acc;
+        }
+    }
+}
+
+nc_rt_cuda_moe_iq4s_dp4a_nb :: (
+    item: int, rows: int, cols: int, nb: int, top_k: int, is_w2: int,
+    qs: []u32, ds: []u16, xq_qs: []u32, xq_ds: []f32,
+    u_eids: []u32, u_mask: []u32, u_slot: []u32, u_cnt: []u32,
+    slot_out: []f32
+) #effects(reads, writes, traps) {
+    r_pairs := (rows + 1) >> 1;
+    if r_pairs <= 0 { return; }
+    u := item / r_pairs;
+    nu := cast(int)u_cnt[0] & 255;
+    if u < 0 || u >= nu { return; }
+    rp := item - u * r_pairs;
+    r0 := rp * 2;
+    if r0 >= rows { return; }
+    has_r1 := r0 + 1 < rows;
+    r1 := ifx has_r1 then (r0 + 1) else r0;
+    eid := cast(int)u_eids[u];
+    msk := u_mask[u];
+    blocks := cols >> 5;
+    rb0 := (eid * rows + r0) * blocks;
+    rb1 := (eid * rows + r1) * blocks;
+    nb_b := ifx nb <= 8 then nb else 8;
+
+    for t: 0..<nb_b {
+        if (msk & (cast(u32)1 << cast(u32)t)) != 0 {
+            sl_k := cast(int)u_slot[u * 8 + t];
+            in_idx := ifx is_w2 != 0 then (t * top_k + sl_k) else t;
+            sl_out := t * top_k + sl_k;
+            slot_out[sl_out * rows + r0] = nc_rt_cuda_dot_iq4s(qs, ds, rb0, xq_qs, xq_ds, in_idx * blocks, blocks);
+            if has_r1 {
+                slot_out[sl_out * rows + r1] = nc_rt_cuda_dot_iq4s(qs, ds, rb1, xq_qs, xq_ds, in_idx * blocks, blocks);
+            }
+        }
+    }
+}
+
+nc_rt_cuda_mm_moe_iq4s_grouped :: (
+    item: int, rows: int, cols: int, n_experts: int, is_up: int, x_stride: int, x_off: int, clamp_scale: f32,
+    w_qs: []u32, w_ds: []u16, x: []f32,
+    exp_off: []u32, exp_cnt: []u32, gather_tok: []u32, scatter_slot: []u32,
+    tile_pack: []u32, u_cnt: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    rows_b := rows & 65535;
+    cols_b := cols & 65535;
+    r_tiles := (rows_b + 31) >> 5;
+    if r_tiles <= 0 { return; }
+    t_idx := item / r_tiles;
+    r0 := (item % r_tiles) * 32;
+    nt := cast(int)u_cnt[0] & 4095;
+    if t_idx < 0 || t_idx >= nt { return; }
+    pk := tile_pack[t_idx];
+    exp_id := cast(int)(pk >> 16) & 1023;
+    t0 := cast(int)pk & 65535;
+    if exp_id < 0 || exp_id >= n_experts { return; }
+    n_e := cast(int)exp_cnt[exp_id] & 65535;
+    off_e := cast(int)exp_off[exp_id] & 65535;
+    blocks32 := cols_b >> 5;
+    eb_blk := exp_id * rows_b * blocks32;
+    r_end := ifx r0 + 32 < rows_b then r0 + 32 else rows_b;
+    t_end := ifx t0 + 32 < n_e then t0 + 32 else n_e;
+
+    w_blk: [32]f32;
+    for r: r0..<r_end {
+        for tk: t0..<t_end {
+            src_t := ifx is_up != 0 then (cast(int)gather_tok[off_e + tk] & 65535) else (off_e + tk);
+            dst_t := ifx is_up != 0 then (off_e + tk) else (cast(int)scatter_slot[off_e + tk] & 65535);
+            acc: f32 = 0.0f32;
+            for blk: 0..<blocks32 {
+                dblk := eb_blk + r * blocks32 + blk;
+                sc := nc_rt_f16_to_f32(w_ds[dblk]);
+                for sub4: 0..<4 {
+                    qpair := (sub4 & 1) * 2;
+                    nsh := cast(u32)((sub4 >> 1) * 4);
+                    qw0 := w_qs[dblk * 4 + qpair] >> nsh;
+                    qw1 := w_qs[dblk * 4 + qpair + 1] >> nsh;
+                    for j: 0..<4 {
+                        sh := cast(u32)(j * 8);
+                        w_blk[sub4 * 8 + j]     = nc_rt_bf16_round(sc * nc_rt_iq4_lut((qw0 >> sh) & 15));
+                        w_blk[sub4 * 8 + 4 + j] = nc_rt_bf16_round(sc * nc_rt_iq4_lut((qw1 >> sh) & 15));
+                    }
+                }
+                xb := src_t * x_stride + x_off + blk * 32;
+                for half: 0..<2 {
+                    s16: f64 = 0.0;
+                    for k: 0..<16 {
+                        s16 += f64(w_blk[half * 16 + k]) * f64(nc_rt_bf16_round(x[xb + half * 16 + k]));
+                    }
+                    acc = f32(f64(acc) + s16);
+                }
+            }
+            out[dst_t * rows_b + r] = ifx is_up != 0 then nc_rt_clamped_relu2(acc, clamp_scale) else acc;
+        }
+    }
+}

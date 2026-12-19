@@ -3,13 +3,14 @@
 // inversion (I + A)^{-1}, FP32 & BF16-MMA two-stage WY prep + inter-chunk state/output scan,
 // and bit-bounded equivalence checks against sequential `q4_deltanet_step_scan`.
 #load "deltanet.coax";
+#load "@coax/compute/ref_twin.coax";
 #authority;
 
 Q4_GDN_WY_CHUNK :: 64;
 Q4_GDN_WY_UT_STEPS :: 6;
 
 // IEEE 754 round-to-nearest-even FP32 -> BF16 (stored in upper 16 bits of f32).
-q4_gdn_wy_round_bf16 :: (x: f32) -> f32 #export_c #effects(all) {
+q4_gdn_wy_round_bf16 :: (x: f32) -> f32 #export_c #effects(reads, writes, traps) {
     bits := f32_bits(x);
     lsb := (bits >> 16) & 1;
     rounded := bits + 0x7fff + lsb;
@@ -19,11 +20,11 @@ q4_gdn_wy_round_bf16 :: (x: f32) -> f32 #export_c #effects(all) {
 // Per-chunk f32 scratch required by `q4_gdn_wy64_scan`:
 //   gamma [64] + A [4096] + T [4096] + M [4096] + P_tmp [1024]
 //   + Q_op [64*D] + K_op [64*D] + W [64*D] + U [64*D] + U_act [64*D].
-q4_gdn_wy64_chunk_scratch_count :: (head_dim: int) -> int #export_c #effects(all) {
+q4_gdn_wy64_chunk_scratch_count :: (head_dim: int) -> int #export_c #effects(computes, traps) {
     return Q4_GDN_WY_CHUNK + 3 * Q4_GDN_WY_CHUNK * Q4_GDN_WY_CHUNK + 1024 + 5 * Q4_GDN_WY_CHUNK * head_dim;
 }
 
-q4_gdn_wy64_work_count :: (s: Q4DeltaWyShape, tokens: int) -> int #export_c #effects(all) {
+q4_gdn_wy64_work_count :: (s: Q4DeltaWyShape, tokens: int) -> int #export_c #effects(computes, traps) {
     return q4_delta_wy_scan_work_count(s, tokens) + q4_gdn_wy64_chunk_scratch_count(s.head_dim);
 }
 
@@ -384,7 +385,7 @@ q4_gdn_wy64_scan :: (
     return Q4DeltaResult.{written = v_len};
 }
 
-q4_gdn_wy64_max_abs_err :: (a: [] const f32, b: [] const f32) -> f32 #export_c #effects(all) {
+q4_gdn_wy64_max_abs_err :: (a: [] const f32, b: [] const f32) -> f32 #export_c #effects(reads, writes, traps) {
     if a.count != b.count { return f32_from_bits(0x7f800000); }
     max_e: f32 = 0.0f32;
     for i: 0..<a.count {
@@ -770,4 +771,136 @@ q4_gdn_wy64_max_abs_err :: (a: [] const f32, b: [] const f32) -> f32 #export_c #
     #assert q4_gdn_wy64_max_abs_err(st_ref[..], st_f32[..]) <= 0.0001f32;
     #assert q4_gdn_wy64_max_abs_err(out_ref[0..<v_len], out_bf16[0..<v_len]) <= 0.002f32;
     #assert q4_gdn_wy64_max_abs_err(st_ref[..], st_bf16[..]) <= 0.002f32;
+}
+
+q4_gdn_wy_ut64_admit :: (a_mat: [] const f32, l: int, t_mat: [] const f32) -> bool #effects(computes, traps) {
+    return l >= 1 && l <= Q4_GDN_WY_CHUNK && a_mat.count >= l * l && t_mat.count >= l * l;
+}
+
+// Direct scalar forward-substitution twin for `T = (I + A)^{-1}` (`1 <= l <= 64`).
+q4_gdn_wy_invert_ut64_ref :: (
+    a_mat: [] const f32, l: int, t_mat: [] f32
+) -> bool #effects(reads, writes, traps) {
+    if !q4_gdn_wy_ut64_admit(a_mat, l, t_mat) { return false; }
+    for i: 0..<l {
+        for j: 0..<l {
+            if j > i {
+                t_mat[i * l + j] = 0.0f32;
+            } else if j == i {
+                t_mat[i * l + j] = 1.0f32;
+            } else {
+                sum_t: f32 = 0.0f32;
+                for m: j..<i {
+                    sum_t += a_mat[i * l + m] * t_mat[m * l + j];
+                }
+                t_mat[i * l + j] = -sum_t;
+            }
+        }
+    }
+    return true;
+}
+
+q4_gdn_wy_invert_ut64 :: (
+    a_mat: [] const f32, l: int, t_mat: [] f32
+) -> bool #export_c #effects(all) #ref_of(q4_gdn_wy_invert_ut64_ref, ulp = 32, abs_tol = 1e-5, rel_tol = 1e-5) {
+    if !q4_gdn_wy_ut64_admit(a_mat, l, t_mat) { return false; }
+    p_tmp: [1024] f32;
+    q4_gdn_wy_invert_ut64_f32(a_mat[0 ..< l * l], l, t_mat[0 ..< l * l], p_tmp[..]);
+    return true;
+}
+
+q4_gdn_wy64_batch_seq_ref :: (
+    s: Q4DeltaWyShape, tokens: int, use_bf16: bool,
+    q: [] const f32, k: [] const f32, v: [] const f32,
+    g: [] const f32, beta: [] const f32,
+    ssm_state: [] f32, out: [] f32
+) -> Q4DeltaResult #effects(all) {
+    if !q4_delta_wy_batch_valid(s, tokens, Q4_GDN_WY_CHUNK) {
+        return Q4DeltaResult.{status = Q4DeltaStatus.shape};
+    }
+    _ = use_bf16;
+    work: [6496] f32;
+    return q4_deltanet_step_scan(s, tokens, q, k, v, g, beta, ssm_state, out, work[..], false);
+}
+
+q4_gdn_wy64_batch :: (
+    s: Q4DeltaWyShape, tokens: int, use_bf16: bool,
+    q: [] const f32, k: [] const f32, v: [] const f32,
+    g: [] const f32, beta: [] const f32,
+    ssm_state: [] f32, out: [] f32
+) -> Q4DeltaResult #export_c #effects(all) #ref_of(q4_gdn_wy64_batch_seq_ref, ulp = 256, abs_tol = 2e-2, rel_tol = 2e-2) {
+    if !q4_delta_wy_batch_valid(s, tokens, Q4_GDN_WY_CHUNK) {
+        return Q4DeltaResult.{status = Q4DeltaStatus.shape};
+    }
+    work: [22400] f32;
+    return q4_gdn_wy64_scan(s, tokens, use_bf16, q, k, v, g, beta, ssm_state, out, work[..], false);
+}
+
+#test "gdn-wy #ref_of UT64 inversion and FP32/BF16 B_chunk=64 ragged tail sweep (1, 7, 8, 65, 195) with canaries" #steps 120000000 {
+    a_pad: [4240] f32;
+    t_pad: [4240] f32;
+    for l: [4] int.[1, 7, 8, 16] {
+        rt_canary_fill_f32(t_pad[..]);
+        for i: 0..<l {
+            for j: 0..<l {
+                a_pad[8 + i * l + j] = ifx j < i then 0.02f32 * f32(((i * 11 + j * 7) % 13) - 6) else 77.0f32;
+            }
+        }
+        #assert q4_gdn_wy_invert_ut64(a_pad[8..<8 + l * l], l, t_pad[8..<8 + l * l]);
+        #assert rt_canary_check_f32(t_pad[..], 8, l * l) == -1;
+    }
+    // Boundary l == 64 acceptance + 1-unit refusals:
+    for idx: 0..<4096 { a_pad[idx] = 0.0f32; }
+    #assert q4_gdn_wy_invert_ut64(a_pad[0..<4096], 64, t_pad[0..<4096]);
+    #assert !q4_gdn_wy_invert_ut64(a_pad[0..<4], 0, t_pad[0..<4]);
+    #assert !q4_gdn_wy_invert_ut64(a_pad[..], 65, t_pad[..]);
+    #assert !q4_gdn_wy_invert_ut64(a_pad[0..<3], 2, t_pad[0..<4]);
+    #assert !q4_gdn_wy_invert_ut64(a_pad[0..<4], 2, t_pad[0..<3]);
+
+    sw := Q4DeltaWyShape.{n_k_heads = 1, n_v_heads = 2, head_dim = 2, tiled_v = true};
+    q_b: [195 * 2] f32; k_b: [195 * 2] f32; v_b: [195 * 4] f32; g_b: [195 * 2] f32; b_b: [195 * 2] f32;
+    for t: 0..<195 {
+        q_b[t * 2] = 0.25f32 * f32((t % 7) - 3);
+        q_b[t * 2 + 1] = 0.25f32 * f32(((t + 2) % 7) - 3);
+        k_b[t * 2] = 0.6f32; k_b[t * 2 + 1] = 0.8f32;
+        for d: 0..<4 { v_b[t * 4 + d] = 0.1f32 * f32(((t * 7 + d * 3) % 9) - 4); }
+        for hv: 0..<2 {
+            g_b[t * 2 + hv] = -0.05f32 * f32((t + hv) % 6);
+            b_b[t * 2 + hv] = 0.2f32 * f32((t + hv) % 5);
+        }
+    }
+    st_pad: [24] f32;
+    out_pad: [195 * 4 + 16] f32;
+    for nt: [5] int.[1, 7, 8, 65, 195] {
+        for bf_i: 0..<2 {
+            rt_canary_fill_f32(st_pad[..]);
+            rt_canary_fill_f32(out_pad[..]);
+            for i: 0..<8 { st_pad[8 + i] = 0.02f32 * f32(i - 4); }
+            r := q4_gdn_wy64_batch(sw, nt, bf_i == 1, q_b[0..<nt * 2], k_b[0..<nt * 2], v_b[0..<nt * 4],
+                g_b[0..<nt * 2], b_b[0..<nt * 2], st_pad[8..<16], out_pad[8..<8 + nt * 4]);
+            #assert r.status == Q4DeltaStatus.ok && r.written == nt * 4;
+            #assert rt_canary_check_f32(st_pad[..], 8, 8) == -1;
+            #assert rt_canary_check_f32(out_pad[..], 8, nt * 4) == -1;
+        }
+    }
+    #assert q4_gdn_wy64_batch(Q4DeltaWyShape.{}, 1, false, q_b[0..<2], k_b[0..<2], v_b[0..<4], g_b[0..<2], b_b[0..<2], st_pad[8..<16], out_pad[8..<12]).status == Q4DeltaStatus.shape;
+    #assert q4_gdn_wy64_batch(sw, 0, false, q_b[0..<0], k_b[0..<0], v_b[0..<0], g_b[0..<0], b_b[0..<0], st_pad[8..<16], out_pad[8..<8]).status == Q4DeltaStatus.shape;
+    #assert q4_gdn_wy64_batch(sw, 196, false, q_b[0..<2], k_b[0..<2], v_b[0..<4], g_b[0..<2], b_b[0..<2], st_pad[8..<16], out_pad[8..<12]).status == Q4DeltaStatus.shape;
+}
+
+#test "q4_gdn_wy_invert_ut64_ref and q4_gdn_wy64_batch_seq_ref native boundary parity" {
+    a65: [4225] f32;
+    t65: [4225] f32;
+    #assert q4_gdn_wy_invert_ut64_ref(a65[0..<4096], 64, t65[0..<4096]) && t65[0] == 1.0f32 && t65[1] == 0.0f32;
+    #assert !q4_gdn_wy_invert_ut64_ref(a65[..], 65, t65[..]);
+    #assert !q4_gdn_wy_invert_ut64_ref(a65[0..<4], 0, t65[0..<4]);
+    a2 := [4] f32.[0.0f32, 0.0f32, 0.5f32, 0.0f32];
+    t2: [4] f32;
+    #assert q4_gdn_wy_invert_ut64_ref(a2[..], 2, t2[..]) && t2[2] == -0.5f32;
+    sw := Q4DeltaWyShape.{n_k_heads = 1, n_v_heads = 2, head_dim = 2, tiled_v = true};
+    qv := [2] f32.[0.5f32, 0.5f32]; kv := [2] f32.[0.6f32, 0.8f32]; vv := [4] f32.[0.2f32, -0.1f32, 0.3f32, 0.1f32];
+    gv := [2] f32.[-0.1f32, -0.2f32]; bv := [2] f32.[0.4f32, 0.5f32];
+    st: [8] f32; ov: [4] f32;
+    #assert q4_gdn_wy64_batch_seq_ref(sw, 1, false, qv[..], kv[..], vv[..], gv[..], bv[..], st[..], ov[..]).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_batch_seq_ref(Q4DeltaWyShape.{}, 1, false, qv[..], kv[..], vv[..], gv[..], bv[..], st[..], ov[..]).status == Q4DeltaStatus.shape;
 }

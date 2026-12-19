@@ -1,0 +1,851 @@
+// Pure portable scalar reference twins (#effects(computes, reads, writes, traps))
+// for Qwen4 Metal 4 (`kernels.coax`, `kernels-m5-tensorops.coax`) and CUDA
+// (`kernels-cuda.coax`, `kernels-sm120-nvfp4.coax`) specialized kernels (`coax#22` `#ref_of`).
+//
+// Zero `#export_c`, zero `#foreign`, zero `= ---`, and zero device primitives (`am_*`, `cu_*`),
+// so both `coax metal-compute --release` and `coax cuda --release` validate `#ref_of` without
+// emitting reference code into `.metal` or `.cu` shaders.
+
+#load "@coax/compute/ref_twin.coax";
+
+q4_rt_f16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    u := cast(u32)h;
+    sign := (u & 0x8000) << 16;
+    hexp := (u >> 10) & 31;
+    hmant := u & 0x3ff;
+    if hexp == 0 {
+        if hmant == 0 { return f32_from_bits(sign); }
+        hb := 0;
+        for b: 0..<10 {
+            if ((hmant >> cast(u32)b) & 1) != 0 { hb = b; }
+        }
+        sh := cast(u32)(10 - hb);
+        fm := ((hmant << sh) & 0x3ff) << 13;
+        fe := cast(u32)(103 + hb);
+        return f32_from_bits(sign | (fe << 23) | fm);
+    }
+    if hexp == 31 {
+        if hmant != 0 { return f32_from_bits(sign | 0x7fc00000 | (hmant << 13)); }
+        return f32_from_bits(sign | 0x7f800000);
+    }
+    return f32_from_bits(sign | ((hexp + 112) << 23) | (hmant << 13));
+}
+
+q4_rt_f32_to_f16 :: (x: f32) -> u16 #effects(reads, writes, traps) {
+    b := f32_bits(x);
+    sign := (b >> 16) & 0x8000;
+    fexp := cast(int)((b >> 23) & 255);
+    fmant := b & 0x7fffff;
+    if fexp == 255 {
+        if fmant != 0 { return cast,trunc(u16)(sign | 0x7e00 | (fmant >> 13)); }
+        return cast,trunc(u16)(sign | 0x7c00);
+    }
+    hexp := fexp - 112;
+    if hexp >= 31 { return cast,trunc(u16)(sign | 0x7bff); }
+    if hexp <= 0 {
+        if hexp < -10 { return cast,trunc(u16)sign; }
+        full := 0x800000 | fmant;
+        sh_i := 14 - hexp;
+        sh := cast(u32)sh_i;
+        q := full >> sh;
+        rem := full & ((cast(u32)1 << sh) - 1);
+        half := cast(u32)1 << cast(u32)(sh_i - 1);
+        inc := ifx (rem > half || (rem == half && (q & 1) != 0)) then cast(u32)1 else cast(u32)0;
+        return cast,trunc(u16)(sign | (q + inc));
+    }
+    hm := fmant >> 13;
+    rem := fmant & 0x1fff;
+    inc := ifx (rem > 0x1000 || (rem == 0x1000 && (hm & 1) != 0)) then cast(u32)1 else cast(u32)0;
+    return cast,trunc(u16)(sign | ((cast(u32)hexp << 10) + hm + inc));
+}
+
+q4_rt_bf16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+q4_rt_bf16_pair_elem :: (word: u32, hi: bool) -> f32 #effects(reads, writes, traps) {
+    return ifx hi then f32_from_bits(word & 0xffff0000) else f32_from_bits(word << 16);
+}
+
+q4_rt_f32_to_bf16 :: (x: f32) -> u16 #effects(reads, writes, traps) {
+    bits := f32_bits(x);
+    if (bits & 0x7f800000) == 0x7f800000 {
+        return cast,trunc(u16)((bits >> 16) | (ifx (bits & 0x7fffff) != 0 then cast(u32)0x0040 else cast(u32)0));
+    }
+    rnd := add_wrap(0x7fff, (bits >> 16) & 1);
+    return cast,trunc(u16)(add_wrap(bits, rnd) >> 16);
+}
+
+q4_rt_bf16_round :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    return q4_rt_bf16_to_f32(q4_rt_f32_to_bf16(x));
+}
+
+q4_rt_sigmoid :: (x: f32) -> f32 #effects(computes) {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+q4_rt_softplus :: (x: f32) -> f32 #effects(computes) {
+    if x > 20.0f32 { return x; }
+    if x < -20.0f32 { return exp(x); }
+    return log(1.0f32 + exp(x));
+}
+
+q4_rt_s8_byte :: (wd: u32, idx: int) -> s32 #effects(computes, traps) {
+    b := cast(int)((wd >> cast(u32)(idx * 8)) & 255);
+    return s32(ifx b >= 128 then b - 256 else b);
+}
+
+q4_rt_dm_sum_q :: (dm: u32) -> f32 #effects(computes, traps) {
+    hi := dm >> 16;
+    return ifx hi >= 32768 then f32(hi) - 65536.0f32 else f32(hi);
+}
+
+q4_rt_e2m1_to_f32 :: (nib: u32) -> f32 #effects(computes) {
+    mag := nib & 7;
+    v: f32 = 0.0f32;
+    if mag == 1 { v = 0.5f32; }
+    else if mag == 2 { v = 1.0f32; }
+    else if mag == 3 { v = 1.5f32; }
+    else if mag == 4 { v = 2.0f32; }
+    else if mag == 5 { v = 3.0f32; }
+    else if mag == 6 { v = 4.0f32; }
+    else if mag == 7 { v = 6.0f32; }
+    return ifx (nib & 8) != 0 then -v else v;
+}
+
+q4_rt_ue4m3_to_f32 :: (code: u32) -> f32 #effects(reads, writes, traps) {
+    c := code & 127;
+    if c == 127 { return 0.0f32; }
+    e := (c >> 3) & 15;
+    m := c & 7;
+    if e == 0 {
+        if m == 0 { return 0.0f32; }
+        return f32(m) * 0.001953125f32;
+    }
+    return f32_from_bits(((e + 120) << 23) | (m << 20));
+}
+
+// ---- 1. Metal 4 MPPTensorOpsMatMul2d BF16 / Q8S / i8xi4 / i8xi8 Scalar Twins ----
+
+q4_rt_mm_bf16_64x128 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_bf16: []u32, x_f32: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 127) / 128;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 128;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + 64 < n_tok then t0 + 64 else n_tok;
+    r_end := ifx r0 + 128 < rows then r0 + 128 else rows;
+    half := cols / 2;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            sum: f64 = 0.0;
+            for k: 0..<cols {
+                wv := q4_rt_bf16_pair_elem(w_bf16[ar * half + (k >> 1)], (k & 1) != 0);
+                sum += f64(x_f32[at * cols + k]) * f64(wv);
+            }
+            out[at * rows + ar] = f32(sum);
+        }
+    }
+}
+
+q4_rt_mm_q8s_16x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    qs: []u32, ds: []u16, x_bf16: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 63) >> 6;
+    t0 := (item / r_tiles) * 16;
+    r0 := (item % r_tiles) * 64;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + 16 < n_tok then t0 + 16 else n_tok;
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    blocks := cols >> 5;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            sum: f64 = 0.0;
+            for b: 0..<blocks {
+                blk := ar * blocks + b;
+                sc := f64(q4_rt_f16_to_f32(ds[blk]));
+                qb := blk * 8;
+                xb := at * cols + b * 32;
+                for kw: 0..<8 {
+                    wd := qs[qb + kw];
+                    for j: 0..<4 {
+                        qv := f64(q4_rt_s8_byte(wd, j));
+                        xv := f64(q4_rt_bf16_to_f32(x_bf16[xb + kw * 4 + j]));
+                        sum += sc * qv * xv;
+                    }
+                }
+            }
+            out[at * rows + ar] = f32(sum);
+        }
+    }
+}
+
+q4_rt_mm_i4b_tile :: (
+    tm: int, item: int, rows: int, cols: int, n_tok: int, has_dmin: int,
+    w_qs: []u8, w_ds: []u16, w_mn: []u16,
+    x_qs: []s8, x_ds: []u16, x_sum: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 63) >> 6;
+    ua := cast,trunc(u32)item;
+    ub := cast,trunc(u32)r_tiles;
+    t0 := (ifx ub > 0 then cast(int)(ua / ub) else 0) * tm;
+    r0 := (ifx ub > 0 then cast(int)(ua % ub) else 0) * 64;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + tm < n_tok then t0 + tm else n_tok;
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    ng := cols >> 5;
+    rb := cols >> 1;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            fsum: f32 = 0.0f32;
+            for g: 0..<ng {
+                dot: s32 = 0;
+                for k: 0..<32 {
+                    col := g * 32 + k;
+                    raw := cast(int)(w_qs[ar * rb + (col >> 1)] >> cast(u32)((k & 1) * 4)) & 15;
+                    wv := ifx raw >= 8 then raw - 16 else raw;
+                    dot += s32(x_qs[at * cols + col]) * s32(wv);
+                }
+                dx := q4_rt_f16_to_f32(x_ds[at * ng + g]);
+                dw := q4_rt_f16_to_f32(w_ds[ar * ng + g]);
+                fsum += f32(dot) * (dx * dw);
+                if has_dmin != 0 {
+                    fsum -= x_sum[at * ng + g] * q4_rt_f16_to_f32(w_mn[ar * ng + g]);
+                }
+            }
+            out[at * rows + ar] = fsum;
+        }
+    }
+}
+
+q4_rt_mm_i4b_8x64 :: (
+    item: int, rows: int, cols: int, n_tok: int, has_dmin: int,
+    w_qs: []u8, w_ds: []u16, w_mn: []u16,
+    x_qs: []s8, x_ds: []u16, x_sum: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    q4_rt_mm_i4b_tile(8, item, rows, cols, n_tok, has_dmin, w_qs, w_ds, w_mn, x_qs, x_ds, x_sum, out);
+}
+
+q4_rt_mm_i4b_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int, has_dmin: int,
+    w_qs: []u8, w_ds: []u16, w_mn: []u16,
+    x_qs: []s8, x_ds: []u16, x_sum: []f32, out: []f32
+) #effects(reads, writes, traps) {
+    q4_rt_mm_i4b_tile(64, item, rows, cols, n_tok, has_dmin, w_qs, w_ds, w_mn, x_qs, x_ds, x_sum, out);
+}
+
+q4_rt_mm_q8s_m5_tile :: (
+    tm: int, item: int, rows: int, cols: int, n_tok: int,
+    w_qs: []s8, w_ds: []u16, x_qs: []s8, x_ds: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    r_tiles := (rows + 63) >> 6;
+    ua := cast,trunc(u32)item;
+    ub := cast,trunc(u32)r_tiles;
+    t0 := (ifx ub > 0 then cast(int)(ua / ub) else 0) * tm;
+    r0 := (ifx ub > 0 then cast(int)(ua % ub) else 0) * 64;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + tm < n_tok then t0 + tm else n_tok;
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    ng := cols >> 5;
+    for at: t0..<t_end {
+        for ar: r0..<r_end {
+            fsum: f32 = 0.0f32;
+            for g: 0..<ng {
+                dot: s32 = 0;
+                for k: 0..<32 {
+                    col := g * 32 + k;
+                    dot += s32(x_qs[at * cols + col]) * s32(w_qs[ar * cols + col]);
+                }
+                fsum += f32(dot) * (q4_rt_f16_to_f32(x_ds[at * ng + g]) * q4_rt_f16_to_f32(w_ds[ar * ng + g]));
+            }
+            out[at * rows + ar] = fsum;
+        }
+    }
+}
+
+q4_rt_mm_q8s_m5_8x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_qs: []s8, w_ds: []u16, x_qs: []s8, x_ds: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    q4_rt_mm_q8s_m5_tile(8, item, rows, cols, n_tok, w_qs, w_ds, x_qs, x_ds, out);
+}
+
+q4_rt_mm_q8s_m5_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_qs: []s8, w_ds: []u16, x_qs: []s8, x_ds: []u16, out: []f32
+) #effects(reads, writes, traps) {
+    q4_rt_mm_q8s_m5_tile(64, item, rows, cols, n_tok, w_qs, w_ds, x_qs, x_ds, out);
+}
+
+// ---- 2. Metal 4 GDN Recurrence, QSA Dense FlashAttention, & DFlash2 Conv Twins ----
+
+q4_rt_metal_gdn_recurrence :: (
+    item: int, n_tok: int, tiled_v: int, ba_stride: int, split_ba: int, use_bf16: int,
+    qk_l2: []f32, conv_out: []f32, ba_in: []f32, alpha_sep: []f32, ssm_a: []f32, ssm_dt: []f32,
+    ssm_state_bf16: []u16, ssm_state_f32: []f32, raw_out: []f32
+) #effects(reads, writes, traps) {
+    hv := item >> 3;
+    tile_r := item & 7;
+    if hv < 0 || hv >= 32 { return; }
+    hk := ifx tiled_v != 0 then (hv & 15) else (hv >> 1);
+    jv_base := tile_r * 16;
+    inv_sqrt128 := 0.08838834764831845f32;
+    s_loc: [2048] f32;
+    for r: 0..<16 {
+        rb := (hv * 128 + jv_base + r) * 128;
+        for c: 0..<128 {
+            s_loc[r * 128 + c] = ifx use_bf16 != 0 then q4_rt_bf16_to_f32(ssm_state_bf16[rb + c]) else ssm_state_f32[rb + c];
+        }
+    }
+    a_val := ssm_a[hv];
+    dt_bias := ssm_dt[hv];
+    for t: 0..<n_tok {
+        b_raw := ba_in[t * ba_stride + hv];
+        a_raw := ifx split_ba != 0 then alpha_sep[t * 32 + hv] else ba_in[t * ba_stride + 32 + hv];
+        beta := q4_rt_sigmoid(b_raw);
+        decay := exp(a_val * q4_rt_softplus(a_raw + dt_bias));
+        qb := t * 4096 + hk * 128;
+        kb := t * 4096 + 2048 + hk * 128;
+        vb := t * 8192 + 4096 + hv * 128 + jv_base;
+        ob := t * 4096 + hv * 128 + jv_base;
+        for r: 0..<16 {
+            sk: f32 = 0.0f32;
+            for c: 0..<128 {
+                sv := s_loc[r * 128 + c] * decay;
+                s_loc[r * 128 + c] = sv;
+                sk += sv * qk_l2[kb + c];
+            }
+            delta := (conv_out[vb + r] - sk) * beta;
+            oa: f32 = 0.0f32;
+            for c: 0..<128 {
+                sn := s_loc[r * 128 + c] + delta * qk_l2[kb + c];
+                oa += sn * qk_l2[qb + c];
+                s_loc[r * 128 + c] = ifx use_bf16 != 0 then q4_rt_bf16_round(sn) else sn;
+            }
+            raw_out[ob + r] = oa * inv_sqrt128;
+        }
+    }
+    for r: 0..<16 {
+        rb := (hv * 128 + jv_base + r) * 128;
+        if use_bf16 != 0 {
+            for c: 0..<128 { ssm_state_bf16[rb + c] = q4_rt_f32_to_bf16(s_loc[r * 128 + c]); }
+        } else {
+            for c: 0..<128 { ssm_state_f32[rb + c] = s_loc[r * 128 + c]; }
+        }
+    }
+}
+
+q4_rt_kv_elem :: (kv_mode: int, cache_u32: []u32, h_idx: int, d: int) -> f32 #effects(reads, writes, traps) {
+    lane := d >> 3;
+    j := d & 7;
+    if kv_mode == 0 {
+        w := cache_u32[h_idx * 128 + lane * 4 + (j >> 1)];
+        return ifx (j & 1) == 0 then f32_from_bits(w << 16) else f32_from_bits(w & 0xffff0000);
+    }
+    if kv_mode == 1 {
+        sc_w := cache_u32[h_idx * 68 + 64 + (lane >> 3)];
+        sc_h := cast,trunc(u16)(sc_w >> cast(u32)(((lane >> 2) & 1) * 16));
+        sc := q4_rt_f16_to_f32(sc_h);
+        w := cache_u32[h_idx * 68 + lane * 2 + (j >> 2)];
+        return sc * f32(q4_rt_s8_byte(w, j & 3));
+    }
+    sc_w := cache_u32[h_idx * 36 + 32 + (lane >> 3)];
+    sc_h := cast,trunc(u16)(sc_w >> cast(u32)(((lane >> 2) & 1) * 16));
+    sc := q4_rt_f16_to_f32(sc_h);
+    w := cache_u32[h_idx * 36 + lane];
+    nib := (w >> cast(u32)(j * 4)) & 15;
+    return sc * f32(cast(int)nib - 8);
+}
+
+q4_rt_metal_qsa_dense_mma :: (
+    item: int, n_tok: int, pos_base: int, n_splits: int, kv_mode: int, kq_scale: f32,
+    q_rot: []f32, k_cache_u32: []u32, v_cache_u32: []u32,
+    split_ml_out: []f32, split_acc_out: []f32
+) #effects(reads, writes, traps) {
+    if n_splits <= 0 { return; }
+    hk_splits := 2 * n_splits;
+    qt := item / hk_splits;
+    rem := item % hk_splits;
+    hk := rem / n_splits;
+    sp := rem % n_splits;
+    t0 := qt * 8;
+    max_t := ifx t0 + 7 < n_tok then (t0 + 7) else (n_tok - 1);
+    cnt := ifx t0 < n_tok then (pos_base + max_t + 1) else 0;
+    n_kt := (cnt + 31) >> 5;
+    kt_per := (n_kt + n_splits - 1) / n_splits;
+    kt_lo := sp * kt_per;
+    kt_hi_raw := kt_lo + kt_per;
+    kt_hi := ifx kt_hi_raw < n_kt then kt_hi_raw else n_kt;
+    neg_inf := -300000000000000000000000000000000000000.0f32;
+
+    k_lo := kt_lo * 32;
+    k_hi_raw := kt_hi * 32;
+    k_hi := ifx k_hi_raw < cnt then k_hi_raw else cnt;
+
+    for rq: 0..<8 {
+        tq := t0 + rq;
+        if tq < n_tok {
+            pos_q := pos_base + tq;
+            end_k := ifx pos_q + 1 < k_hi then pos_q + 1 else k_hi;
+            for h_sub: 0..<8 {
+                hq := hk * 8 + h_sub;
+                qbase := (tq * 16 + hq) * 256;
+                abase := ((tq * 16 + hq) * n_splits + sp) * 256;
+                mlb := ((tq * 16 + hq) * n_splits + sp) * 2;
+                if kt_lo >= kt_hi || k_lo > pos_q || k_lo >= end_k {
+                    for d: 0..<256 { split_acc_out[abase + d] = 0.0f32; }
+                    split_ml_out[mlb + 0] = neg_inf;
+                    split_ml_out[mlb + 1] = 0.0f32;
+                } else {
+                    m_run := neg_inf;
+                    l_run: f32 = 0.0f32;
+                    for d: 0..<256 { split_acc_out[abase + d] = 0.0f32; }
+                    for ks: k_lo..<end_k {
+                        h_idx := ks * 2 + hk;
+                        dot: f32 = 0.0f32;
+                        for d: 0..<256 {
+                            qf := q4_rt_f16_to_f32(q4_rt_f32_to_f16(q_rot[qbase + d] * kq_scale));
+                            kf := q4_rt_f16_to_f32(q4_rt_f32_to_f16(q4_rt_kv_elem(kv_mode, k_cache_u32, h_idx, d)));
+                            dot += qf * kf;
+                        }
+                        m_new := ifx dot > m_run then dot else m_run;
+                        al := ifx l_run == 0.0f32 then 0.0f32 else exp(m_run - m_new);
+                        wt := exp(dot - m_new);
+                        wf := q4_rt_f16_to_f32(q4_rt_f32_to_f16(wt));
+                        for d: 0..<256 {
+                            vf := q4_rt_f16_to_f32(q4_rt_f32_to_f16(q4_rt_kv_elem(kv_mode, v_cache_u32, h_idx, d)));
+                            split_acc_out[abase + d] = split_acc_out[abase + d] * al + wf * vf;
+                        }
+                        m_run = m_new;
+                        l_run = l_run * al + wt;
+                    }
+                    split_ml_out[mlb + 0] = m_run;
+                    split_ml_out[mlb + 1] = l_run;
+                }
+            }
+        }
+    }
+}
+
+q4_rt_metal_df_conv_prepare :: (
+    item: int, base_k_off: int, x_bf16: []u16, proj_f32: []f32, base_k_bf16: []u16, y_out_bf16: []u16
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= 8 { return; }
+    p_off := item * 512;
+    x_off := item * 2048;
+    for ch: 0..<2048 {
+        g := ch >> 4;
+        d0 := q4_rt_bf16_round(proj_f32[p_off + g]);
+        b0 := q4_rt_bf16_to_f32(base_k_bf16[base_k_off + ch]);
+        acc := (b0 + d0) * q4_rt_bf16_to_f32(x_bf16[x_off + ch]);
+        if item >= 1 {
+            d1 := q4_rt_bf16_round(proj_f32[p_off + 128 + g]);
+            b1 := q4_rt_bf16_to_f32(base_k_bf16[base_k_off + 2048 + ch]);
+            acc += (b1 + d1) * q4_rt_bf16_to_f32(x_bf16[(item - 1) * 2048 + ch]);
+        }
+        y_out_bf16[x_off + ch] = q4_rt_f32_to_bf16(acc);
+    }
+}
+
+// ---- 3. CUDA Tensor Core MMA, cu_dp4a Q4S4, Blackwell NVFP4, GDN, QSA & DFlash2 Twins ----
+
+q4_rt_cuda_mma_bf16_q8s :: (
+    item: int, rows: int, cols: int, n_tokens: int, q_blk_off: int, scale_out: f32,
+    qs: []u32, ds: []u16, x_bf16: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tokens <= 0 { return; }
+    rtiles := (rows + 31) >> 5;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tokens { return; }
+    r_end := ifx r0 + 32 < rows then r0 + 32 else rows;
+    t_end := ifx t0 + 64 < n_tokens then t0 + 64 else n_tokens;
+    blocks32 := cols >> 5;
+    half_cols := cols >> 1;
+    for tk: t0..<t_end {
+        for r: r0..<r_end {
+            acc: f32 = 0.0f32;
+            for blk: 0..<blocks32 {
+                b_idx := q_blk_off + r * blocks32 + blk;
+                sc := q4_rt_f16_to_f32(ds[b_idx]);
+                qb := b_idx * 8;
+                xb := tk * half_cols + blk * 16;
+                for kw: 0..<8 {
+                    wd := qs[qb + kw];
+                    x01 := x_bf16[xb + kw * 2 + 0];
+                    x23 := x_bf16[xb + kw * 2 + 1];
+                    w0 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 0)));
+                    w1 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 1)));
+                    w2 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 2)));
+                    w3 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 3)));
+                    acc += w0 * q4_rt_bf16_pair_elem(x01, false) + w1 * q4_rt_bf16_pair_elem(x01, true);
+                    acc += w2 * q4_rt_bf16_pair_elem(x23, false) + w3 * q4_rt_bf16_pair_elem(x23, true);
+                }
+            }
+            out[tk * rows + r] = acc * scale_out;
+        }
+    }
+}
+
+q4_rt_cuda_mma_bf16_u32 :: (
+    item: int, rows: int, cols: int, n_tokens: int, w_u32_off: int,
+    w_u32: []u32, x_bf16: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tokens <= 0 { return; }
+    rtiles := (rows + 31) >> 5;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tokens { return; }
+    r_end := ifx r0 + 32 < rows then r0 + 32 else rows;
+    t_end := ifx t0 + 16 < n_tokens then t0 + 16 else n_tokens;
+    half_cols := cols >> 1;
+    for tk: t0..<t_end {
+        for r: r0..<r_end {
+            acc: f32 = 0.0f32;
+            wb := w_u32_off + r * half_cols;
+            xb := tk * half_cols;
+            for p: 0..<half_cols {
+                ww := w_u32[wb + p];
+                xw := x_bf16[xb + p];
+                acc += q4_rt_bf16_pair_elem(ww, false) * q4_rt_bf16_pair_elem(xw, false);
+                acc += q4_rt_bf16_pair_elem(ww, true) * q4_rt_bf16_pair_elem(xw, true);
+            }
+            out[tk * rows + r] = acc;
+        }
+    }
+}
+
+q4_rt_cuda_dp4a_q4s4_mr8 :: (
+    item: int, rows: int, cols: int, nb: int, scale_out: f32, add_out: int,
+    w_u32: []u32, x_qs: []u32, x_dm: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if x_dm.count <= 0 || x_dm[0] == cast(u32)0xffffffff { return; }
+    nb_b := ifx nb <= 1 then 1 else (ifx nb <= 8 then nb else 8);
+    bpr := cols >> 5;
+    steps := cols >> 8;
+    r_start := item * 16;
+    if r_start >= rows { return; }
+    r_end := ifx r_start + 16 < rows then r_start + 16 else rows;
+    for r: r_start..<r_end {
+        rt := r >> 2;
+        dr := r & 3;
+        sh8 := cast(u32)(dr * 8);
+        for tk: 0..<nb_b {
+            acc: f32 = 0.0f32;
+            for st: 0..<steps {
+                base_u32 := (rt * steps + st) * 148;
+                dmw := w_u32[base_u32 + 144 + dr];
+                d := q4_rt_f16_to_f32(cast,trunc(u16)dmw);
+                dmin := q4_rt_f16_to_f32(cast,trunc(u16)(dmw >> 16));
+                for is: 0..<8 {
+                    sc := (w_u32[base_u32 + 128 + is] >> sh8) & 255;
+                    mn := (w_u32[base_u32 + 136 + is] >> sh8) & 255;
+                    dl := d * f32(sc);
+                    ml := dmin * f32(mn);
+                    xb := tk * bpr + st * 8 + is;
+                    dm_x := x_dm[xb];
+                    dx := q4_rt_f16_to_f32(cast,trunc(u16)dm_x);
+                    sq_x := q4_rt_dm_sum_q(dm_x);
+                    dot32: s32 = 0;
+                    for sub4: 0..<4 {
+                        qw := w_u32[base_u32 + (is * 4 + sub4) * 4 + dr];
+                        xq0 := x_qs[xb * 8 + sub4 * 2 + 0];
+                        xq1 := x_qs[xb * 8 + sub4 * 2 + 1];
+                        for j: 0..<4 {
+                            sh := cast(u32)(j * 8);
+                            w_lo := cast(s32)((qw >> sh) & 15);
+                            w_hi := cast(s32)((qw >> (sh + 4)) & 15);
+                            dot32 += w_lo * q4_rt_s8_byte(xq0, j) + w_hi * q4_rt_s8_byte(xq1, j);
+                        }
+                    }
+                    acc += dx * (dl * f32(dot32) - ml * sq_x);
+                }
+            }
+            val := acc * scale_out;
+            if add_out != 0 { out[tk * rows + r] += val; } else { out[tk * rows + r] = val; }
+        }
+    }
+}
+
+q4_rt_cuda_sm120_nvfp4_gemm_64 :: (
+    item: int, rows: int, cols: int, n_tokens: int, eff_scale: f32, add_out: int,
+    w_nvfp4: []u32, w_scales: []u32, x_nvfp4: []u32, x_scales: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tokens <= 0 || (cols & 63) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tokens { return; }
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    t_end := ifx t0 + 64 < n_tokens then t0 + 64 else n_tokens;
+    n_k64 := cols >> 6;
+    qwords := cols >> 3;
+    for r: r0..<r_end {
+        for tk: t0..<t_end {
+            acc: f32 = 0.0f32;
+            for k64: 0..<n_k64 {
+                ws4 := w_scales[r * n_k64 + k64];
+                xs4 := x_scales[tk * n_k64 + k64];
+                wb := r * qwords + k64 * 8;
+                xb := tk * qwords + k64 * 8;
+                for b: 0..<4 {
+                    sw := q4_rt_ue4m3_to_f32((ws4 >> cast(u32)(b * 8)) & 255);
+                    sx := q4_rt_ue4m3_to_f32((xs4 >> cast(u32)(b * 8)) & 255);
+                    w0 := w_nvfp4[wb + b * 2 + 0];
+                    w1 := w_nvfp4[wb + b * 2 + 1];
+                    x0 := x_nvfp4[xb + b * 2 + 0];
+                    x1 := x_nvfp4[xb + b * 2 + 1];
+                    d: f32 = 0.0f32;
+                    for j: 0..<8 {
+                        sh := cast(u32)(j * 4);
+                        d += q4_rt_e2m1_to_f32(w0 >> sh) * q4_rt_e2m1_to_f32(x0 >> sh);
+                        d += q4_rt_e2m1_to_f32(w1 >> sh) * q4_rt_e2m1_to_f32(x1 >> sh);
+                    }
+                    acc += d * (sw * sx);
+                }
+            }
+            val := acc * eff_scale;
+            if add_out != 0 { out[tk * rows + r] += val; } else { out[tk * rows + r] = val; }
+        }
+    }
+}
+
+q4_rt_cuda_gdn_recurrence :: (
+    item: int, n_k_heads: int, n_v_heads: int, head_dim: int, n_tokens: int,
+    conv_stride: int, ba_stride: int, alpha_off: int, z_stride: int, z_off: int,
+    eps: f32, save_ring: int,
+    conv_buf: []f32, ba_buf: []f32, alpha_buf: []f32, has_split_alpha: int,
+    z_buf: []f32, ssm_a: []f32, ssm_dt_bias: []f32, ssm_norm: []f32,
+    state: []f32, ring_state: []f32, out_buf: []f32
+) #effects(reads, writes, traps) {
+    hv := item;
+    if hv < 0 || hv >= n_v_heads || head_dim <= 0 || head_dim > 128 { return; }
+    nkh := ifx n_k_heads < 0 then -n_k_heads else n_k_heads;
+    hk := ifx n_k_heads < 0 then ((hv * nkh) / n_v_heads) else (hv % nkh);
+    key_dim := nkh * head_dim;
+    val_dim := n_v_heads * head_dim;
+    inv_sqrt_d := 1.0f32 / sqrt(f32(head_dim));
+    s_base := hv * head_dim * head_dim;
+    layer_state_elems := n_v_heads * head_dim * head_dim;
+    a_val := ssm_a[hv];
+    dt_b := ssm_dt_bias[hv];
+    ho_loc: [128] f32;
+
+    for t: 0..<n_tokens {
+        c_base := t * conv_stride;
+        beta_raw := ba_buf[t * ba_stride + hv];
+        alpha_raw := ifx has_split_alpha != 0 then alpha_buf[t * n_v_heads + hv] else ba_buf[t * ba_stride + alpha_off + hv];
+        b_val := q4_rt_sigmoid(beta_raw);
+        decay := exp(a_val * q4_rt_softplus(alpha_raw + dt_b));
+        sq_tot: f32 = 0.0f32;
+        for jv: 0..<head_dim {
+            v_cur := conv_buf[c_base + 2 * key_dim + hv * head_dim + jv];
+            sk: f32 = 0.0f32;
+            for ik: 0..<head_dim {
+                si := s_base + ik * head_dim + jv;
+                sk += (state[si] * decay) * conv_buf[c_base + key_dim + hk * head_dim + ik];
+            }
+            v_err := (v_cur - sk) * b_val;
+            out_acc: f32 = 0.0f32;
+            for ik: 0..<head_dim {
+                si := s_base + ik * head_dim + jv;
+                s_new := state[si] * decay + v_err * conv_buf[c_base + key_dim + hk * head_dim + ik];
+                state[si] = s_new;
+                if save_ring != 0 && t + 1 < n_tokens {
+                    ring_state[t * layer_state_elems + si] = s_new;
+                }
+                out_acc += s_new * conv_buf[c_base + hk * head_dim + ik];
+            }
+            ho := out_acc * inv_sqrt_d;
+            ho_loc[jv] = ho;
+            sq_tot += ho * ho;
+        }
+        inv := 1.0f32 / sqrt(sq_tot / f32(head_dim) + eps);
+        for jv: 0..<head_dim {
+            zv := z_buf[t * z_stride + z_off + hv * head_dim + jv];
+            out_buf[t * val_dim + hv * head_dim + jv] = ho_loc[jv] * inv * ssm_norm[jv] * q4_rt_sigmoid(zv);
+        }
+    }
+}
+
+q4_rt_cuda_wht32_vec :: (vec: []f32) #effects(reads, writes, traps) {
+    for blk: 0..<8 {
+        base := blk * 32;
+        for stg: 0..<5 {
+            step := 1 << stg;
+            grp := step * 2;
+            i := 0;
+            while i < 32 {
+                for j: 0..<step {
+                    a := vec[base + i + j];
+                    b := vec[base + i + j + step];
+                    vec[base + i + j] = a + b;
+                    vec[base + i + j + step] = a - b;
+                }
+                i += grp;
+            }
+        }
+        for l: 0..<32 { vec[base + l] *= 0.17677669529663689f32; }
+    }
+}
+
+q4_rt_cuda_kv_decode :: (kv_mode: int, cache: []u16, cell: int, hkv: int, dst: []f32) #effects(reads, writes, traps) {
+    if kv_mode == 0 {
+        base := (cell * 2 + hkv) * 256;
+        for d: 0..<256 { dst[d] = q4_rt_f16_to_f32(cache[base + d]); }
+        return;
+    }
+    if kv_mode == 1 {
+        for blk: 0..<8 {
+            b_u16 := ((cell * 2 + hkv) * 8 + blk) * 17;
+            sc := q4_rt_f16_to_f32(cache[b_u16]);
+            for lane: 0..<32 {
+                w := cast(u32)cache[b_u16 + 1 + (lane >> 1)];
+                b := (w >> cast(u32)((lane & 1) * 8)) & 255;
+                sv := ifx b >= 128 then f32(b) - 256.0f32 else f32(b);
+                dst[blk * 32 + lane] = sc * sv;
+            }
+        }
+        return;
+    }
+    for blk: 0..<8 {
+        b_u16 := ((cell * 2 + hkv) * 8 + blk) * 9;
+        sc := q4_rt_f16_to_f32(cache[b_u16]);
+        for lane: 0..<32 {
+            w := cast(u32)cache[b_u16 + 1 + (lane >> 2)];
+            nib := (w >> cast(u32)((lane & 3) * 4)) & 15;
+            dst[blk * 32 + lane] = sc * f32(cast(int)nib - 8);
+        }
+    }
+}
+
+q4_rt_cuda_qsa_flash_tile4 :: (
+    item: int, n_tokens: int, past_len: int, dense: int, union_stride: int, kv_mode: int,
+    q_in: []f32, gate_in: []f32, k_cache: []u16, v_cache: []u16,
+    union_blocks: []u32, union_counts: []s32, attn_out: []f32
+) #effects(reads, writes, traps) {
+    qg := item >> 1;
+    hkv := item & 1;
+    tok0 := qg * 4;
+    if tok0 >= n_tokens { return; }
+    nq := ifx tok0 + 4 <= n_tokens then 4 else n_tokens - tok0;
+    max_valid_cell := past_len + n_tokens;
+    n_iter := ifx dense != 0 then ((past_len + tok0 + nq - 1) >> 2) + 1 else cast(int)union_counts[qg];
+    scale := 0.0625f32;
+    neg_inf := -300000000000000000000000000000000000000.0f32;
+    k_vec: [256] f32;
+    v_vec: [256] f32;
+    acc_v: [256] f32;
+
+    for qi: 0..<nq {
+        tok := tok0 + qi;
+        q_bit := cast(u32)1 << cast(u32)qi;
+        for h_sub: 0..<8 {
+            hq := hkv * 8 + h_sub;
+            qb := (tok * 16 + hq) * 256;
+            m_run := neg_inf;
+            l_run: f32 = 0.0f32;
+            for d: 0..<256 { acc_v[d] = 0.0f32; }
+            for ui: 0..<n_iter {
+                entry := ifx dense != 0 then (cast(u32)ui << 4) | 15 else union_blocks[qg * union_stride + ui];
+                b := cast(int)(entry >> 4);
+                if b >= 0 && b * 4 < max_valid_cell && (entry & q_bit) != 0 {
+                    for sub: 0..<4 {
+                        cell := b * 4 + sub;
+                        if cell >= 0 && cell < max_valid_cell && cell <= past_len + tok {
+                            q4_rt_cuda_kv_decode(kv_mode, k_cache, cell, hkv, k_vec[..]);
+                            q4_rt_cuda_kv_decode(kv_mode, v_cache, cell, hkv, v_vec[..]);
+                            dot: f32 = 0.0f32;
+                            for d: 0..<256 { dot += (q_in[qb + d] * scale) * k_vec[d]; }
+                            m_new := ifx dot > m_run then dot else m_run;
+                            al := ifx m_run <= neg_inf * 0.5f32 then 0.0f32 else exp(m_run - m_new);
+                            wt := exp(dot - m_new);
+                            for d: 0..<256 { acc_v[d] = acc_v[d] * al + wt * v_vec[d]; }
+                            m_run = m_new;
+                            l_run = l_run * al + wt;
+                        }
+                    }
+                }
+            }
+            inv_l := ifx l_run > 0.0f32 then 1.0f32 / l_run else 0.0f32;
+            for d: 0..<256 { acc_v[d] *= inv_l; }
+            if kv_mode == 2 { q4_rt_cuda_wht32_vec(acc_v[..]); }
+            for d: 0..<256 { attn_out[qb + d] = acc_v[d] * q4_rt_sigmoid(gate_in[qb + d]); }
+        }
+    }
+}
+
+q4_rt_cuda_df_mma_q8s_b8 :: (
+    item: int, rows: int, cols: int, n_tokens: int, q_blk_off: int,
+    qs: []u32, ds: []u16, x_bf16: []u32, out: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tokens <= 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 8;
+    if r0 >= rows || t0 >= n_tokens { return; }
+    r_end := ifx r0 + 64 < rows then r0 + 64 else rows;
+    t_end := ifx t0 + 8 < n_tokens then t0 + 8 else n_tokens;
+    blocks32 := cols >> 5;
+    half_cols := cols >> 1;
+    for tk: t0..<t_end {
+        for r: r0..<r_end {
+            acc: f32 = 0.0f32;
+            for blk: 0..<blocks32 {
+                b_idx := q_blk_off + r * blocks32 + blk;
+                sc := q4_rt_f16_to_f32(ds[b_idx]);
+                qb := b_idx * 8;
+                xb := tk * half_cols + blk * 16;
+                for kw: 0..<8 {
+                    wd := qs[qb + kw];
+                    x01 := x_bf16[xb + kw * 2 + 0];
+                    x23 := x_bf16[xb + kw * 2 + 1];
+                    w0 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 0)));
+                    w1 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 1)));
+                    w2 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 2)));
+                    w3 := q4_rt_bf16_round(sc * f32(q4_rt_s8_byte(wd, 3)));
+                    acc += w0 * q4_rt_bf16_pair_elem(x01, false) + w1 * q4_rt_bf16_pair_elem(x01, true);
+                    acc += w2 * q4_rt_bf16_pair_elem(x23, false) + w3 * q4_rt_bf16_pair_elem(x23, true);
+                }
+            }
+            out[tk * rows + r] = acc;
+        }
+    }
+}
+
+q4_rt_cuda_df_conv_prepare :: (
+    item: int, base_k_off: int, x_bf16: []u16, proj_f32: []f32, base_k_bf16: []u16, y_out_bf16: []u16
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= 12 { return; }
+    p_off := item * 512;
+    x_off := item * 2048;
+    for ch: 0..<2048 {
+        g := ch >> 4;
+        d0 := q4_rt_bf16_round(proj_f32[p_off + g]);
+        b0 := q4_rt_bf16_to_f32(base_k_bf16[base_k_off + ch]);
+        acc := (b0 + d0) * q4_rt_bf16_to_f32(x_bf16[x_off + ch]);
+        if item >= 1 {
+            d1 := q4_rt_bf16_round(proj_f32[p_off + 128 + g]);
+            b1 := q4_rt_bf16_to_f32(base_k_bf16[base_k_off + 2048 + ch]);
+            acc += (b1 + d1) * q4_rt_bf16_to_f32(x_bf16[(item - 1) * 2048 + ch]);
+        }
+        y_out_bf16[x_off + ch] = q4_rt_f32_to_bf16(acc);
+    }
+}

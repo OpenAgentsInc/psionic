@@ -31,6 +31,7 @@
 //      Whenever `seq_len <= budget` (`<= 2048`), `sel_idx` equals 100% of `{0..pos_q}`.
 #load "types.coax";
 #load "attention.coax";
+#load "@coax/compute/ref_twin.coax";
 #authority;
 
 Q4_QSA_IDX_HEADS :: 4;
@@ -1106,26 +1107,26 @@ Q4QsaCompactResult :: struct {
     }
 }
 
-q4_qsa_finite_f32 :: (x:f32)->bool #effects(all) {
+q4_qsa_finite_f32 :: (x:f32)->bool #effects(reads, writes, traps) {
     return abs(x)<=f32_from_bits(0x7f7fffff);
 }
 
-q4_qsa_fits_f32 :: (x:f64)->bool #effects(all) {
+q4_qsa_fits_f32 :: (x:f64)->bool #effects(reads, writes, traps) {
     max_f32:=f64(f32_from_bits(0x7f7fffff));
     return abs(x)<=max_f32; // mutant: equivalent (at abs(x) == max_f32, f32(x) rounds to finite +/-FLT_MAX)
 }
 
-q4_qsa_valid_pos :: (pos:Q4MropePos)->bool #effects(all) {
+q4_qsa_valid_pos :: (pos:Q4MropePos)->bool #effects(computes) {
     return pos.t>=0 && pos.t<Q4_QSA_CONTEXT_MAX &&
            pos.h>=0 && pos.h<Q4_QSA_CONTEXT_MAX &&
            pos.w>=0 && pos.w<Q4_QSA_CONTEXT_MAX;
 }
 
-q4_mrope_1d :: (pos:int)->Q4MropePos #export_c #effects(all) {
+q4_mrope_1d :: (pos:int)->Q4MropePos #export_c #effects(computes) {
     return Q4MropePos.{t=pos,h=pos,w=pos};
 }
 
-q4_qsa_config_35b_a3b :: ()->Q4QsaConfig #export_c #effects(all) {
+q4_qsa_config_35b_a3b :: ()->Q4QsaConfig #export_c #effects(computes) {
     return Q4QsaConfig.{
         indexer_n_heads=Q4_QSA_IDX_HEADS,
         indexer_kv_heads=Q4_QSA_IDX_KV_HEADS,
@@ -1139,7 +1140,7 @@ q4_qsa_config_35b_a3b :: ()->Q4QsaConfig #export_c #effects(all) {
     };
 }
 
-q4_qsa_valid_config :: (cfg:Q4QsaConfig)->bool #export_c #effects(all) {
+q4_qsa_valid_config :: (cfg:Q4QsaConfig)->bool #export_c #effects(reads, writes, traps) {
     if cfg.indexer_n_heads<1 || cfg.indexer_n_heads>Q4_QSA_HEADS_MAX {return false;}
     if cfg.indexer_kv_heads!=1 {return false;}
     if cfg.compress_ratio<2 || cfg.compress_ratio>Q4_QSA_KPOOL_MAX {return false;}
@@ -1152,7 +1153,7 @@ q4_qsa_valid_config :: (cfg:Q4QsaConfig)->bool #export_c #effects(all) {
     return true;
 }
 
-q4_qsa_max_selected :: (cfg:Q4QsaConfig,n_pool:int)->int #export_c #effects(all) {
+q4_qsa_max_selected :: (cfg:Q4QsaConfig,n_pool:int)->int #export_c #effects(reads, writes, traps) {
     if !q4_qsa_valid_config(cfg) || n_pool<0 || n_pool>Q4_QSA_CONTEXT_MAX {return 0;}
     max_blocks:=cfg.indexer_budget/cfg.compress_ratio;
     top_blocks:=ifx n_pool<max_blocks then n_pool else max_blocks; // mutant: equivalent (at n_pool == max_blocks both branches evaluate to max_blocks)
@@ -1162,7 +1163,7 @@ q4_qsa_max_selected :: (cfg:Q4QsaConfig,n_pool:int)->int #export_c #effects(all)
 // Applies LLM_NORM_RMS (`(x / sqrt(mean(x^2) + eps)) * norm_weight`) followed by
 // split-half interleaved 3D M-RoPE (`LLAMA_ROPE_TYPE_IMROPE`) on `0..<cfg.rotary_dim`
 // while leaving `cfg.rotary_dim..<cfg.indexer_head_dim` unrotated.
-q4_qsa_norm_imrope :: (cfg:Q4QsaConfig,x:[] const f64,norm_weight:[] const f32,pos:Q4MropePos,out:[]f32,out_off:int)->bool #effects(all) {
+q4_qsa_norm_imrope :: (cfg:Q4QsaConfig,x:[] const f64,norm_weight:[] const f32,pos:Q4MropePos,out:[]f32,out_off:int)->bool #effects(reads, writes, traps) {
     dim:=cfg.indexer_head_dim;
     sq_sum:=0.0;
     for d:0..<dim {
@@ -1361,19 +1362,19 @@ q4_qsa_select_cells :: (cfg:Q4QsaConfig,q_raw:[] const f32,q_norm_weight:[] cons
     return Q4QsaResult.{status=Q4QsaStatus.ok,written=w};
 }
 
-q4_qsa_sparse_gqa :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaResult #export_c #effects(all) {
+q4_qsa_sparse_gqa_admit :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaStatus #effects(reads, writes, traps) {
     if shape.n_head<1 || shape.n_head>Q4_QSA_HEADS_MAX ||
        shape.n_kv_head<1 || shape.n_head%shape.n_kv_head!=0 ||
        shape.head_dim<1 || shape.head_dim>Q4_QSA_HEAD_DIM_MAX {
-        return Q4QsaResult.{status=Q4QsaStatus.shape};
+        return Q4QsaStatus.shape;
     }
     if shape.n_tokens<1 || shape.n_tokens>Q4_QSA_BATCH_MAX ||
        shape.n_kv<1 || shape.n_kv>Q4_QSA_CONTEXT_MAX ||
        sel_stride<1 || sel_stride>Q4_QSA_SEL_MAX {
-        return Q4QsaResult.{status=Q4QsaStatus.range};
+        return Q4QsaStatus.range;
     }
     if !q4_qsa_finite_f32(shape.kq_scale) || shape.kq_scale<=0.0f32 {
-        return Q4QsaResult.{status=Q4QsaStatus.number};
+        return Q4QsaStatus.number;
     }
 
     d_head:=shape.head_dim;
@@ -1382,31 +1383,97 @@ q4_qsa_sparse_gqa :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cac
     if q.count!=q_elems || k_cache.count!=kv_elems || v_cache.count!=kv_elems ||
        sel_counts.count!=shape.n_tokens || sel_idx.count<shape.n_tokens*sel_stride ||
        out.count<q_elems {
-        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+        return Q4QsaStatus.capacity;
     }
 
     for v:q {
-        if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}
+        if !q4_qsa_finite_f32(v) {return Q4QsaStatus.number;}
     }
     for t:0..<shape.n_tokens {
         cnt:=sel_counts[t];
         if cnt<1 || cnt>sel_stride {
-            return Q4QsaResult.{status=Q4QsaStatus.range};
+            return Q4QsaStatus.range;
         }
         row_off:=t*sel_stride;
         for i:0..<cnt {
             slot:=sel_idx[row_off+i];
             if slot<0 || slot>=shape.n_kv || (i>0 && slot<=sel_idx[row_off+i-1]) {
-                return Q4QsaResult.{status=Q4QsaStatus.range};
+                return Q4QsaStatus.range;
             }
             kv_base:=slot*shape.n_kv_head*d_head;
             for j:0..<shape.n_kv_head*d_head {
                 if !q4_qsa_finite_f32(k_cache[kv_base+j]) || !q4_qsa_finite_f32(v_cache[kv_base+j]) {
-                    return Q4QsaResult.{status=Q4QsaStatus.number};
+                    return Q4QsaStatus.number;
                 }
             }
         }
     }
+    return Q4QsaStatus.ok;
+}
+
+// Pure 2-pass scalar softmax reference twin matching `attention.coax` (`forward-ref.coax`).
+q4_qsa_sparse_gqa_ref :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaResult #effects(reads, writes, traps) {
+    admit:=q4_qsa_sparse_gqa_admit(shape,q,k_cache,v_cache,sel_idx,sel_stride,sel_counts,out);
+    if admit!=Q4QsaStatus.ok {return Q4QsaResult.{status=admit};}
+
+    d_head:=shape.head_dim;
+    q_elems:=d_head*shape.n_head*shape.n_tokens;
+    gqa_group:=shape.n_head/shape.n_kv_head;
+    scale:=f64(shape.kq_scale);
+    logits:[4096]f64;
+    acc:[256]f64;
+    for t:0..<shape.n_tokens {
+        cnt:=sel_counts[t];
+        row_off:=t*sel_stride;
+        for h:0..<shape.n_head {
+            hk:=h/gqa_group;
+            q_off:=(t*shape.n_head+h)*d_head;
+            slot0:=sel_idx[row_off];
+            kv0:=(slot0*shape.n_kv_head+hk)*d_head;
+            dot0:=0.0;
+            for d:0..<d_head {
+                dot0+=f64(q[q_off+d])*f64(k_cache[kv0+d]);
+            }
+            max_s:=dot0*scale;
+            logits[0]=max_s;
+            for i:1..<cnt {
+                slot:=sel_idx[row_off+i];
+                kv_off:=(slot*shape.n_kv_head+hk)*d_head;
+                dot:=0.0;
+                for d:0..<d_head {
+                    dot+=f64(q[q_off+d])*f64(k_cache[kv_off+d]);
+                }
+                lg:=dot*scale;
+                logits[i]=lg;
+                if lg>max_s { // mutant: equivalent (at lg == max_s assigning max_s is a no-op)
+                    max_s=lg;
+                }
+            }
+            denom:=0.0;
+            for d:0..<d_head {acc[d]=0.0;}
+            for i:0..<cnt {
+                wt:=exp(logits[i]-max_s);
+                denom+=wt;
+                slot:=sel_idx[row_off+i];
+                kv_off:=(slot*shape.n_kv_head+hk)*d_head;
+                for d:0..<d_head {
+                    acc[d]+=wt*f64(v_cache[kv_off+d]);
+                }
+            }
+            inv_denom:=1.0/denom;
+            for d:0..<d_head {
+                out[q_off+d]=f32(acc[d]*inv_denom);
+            }
+        }
+    }
+    return Q4QsaResult.{status=Q4QsaStatus.ok,written=q_elems};
+}
+
+q4_qsa_sparse_gqa :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaResult #export_c #effects(all) {
+    admit:=q4_qsa_sparse_gqa_admit(shape,q,k_cache,v_cache,sel_idx,sel_stride,sel_counts,out);
+    if admit!=Q4QsaStatus.ok {return Q4QsaResult.{status=admit};}
+    d_head:=shape.head_dim;
+    q_elems:=d_head*shape.n_head*shape.n_tokens;
 
     // Streaming 1-pass online-softmax gather GQA in O(n_valid) time and O(head_dim) stack
     // (zero O(n_kv) or O(n_valid) score allocation).
@@ -1463,7 +1530,7 @@ q4_qsa_sparse_gqa :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cac
     return Q4QsaResult.{status=Q4QsaStatus.ok,written=q_elems};
 }
 
-qsa_tree_slot_visible :: (tree_mask:u32,query_slot:int,key_slot:int)->bool #export_c #effects(all) {
+qsa_tree_slot_visible :: (tree_mask:u32,query_slot:int,key_slot:int)->bool #export_c #effects(computes, traps) {
     if query_slot<0 || query_slot>=Q4_QSA_TREE_MAX || key_slot<0 || key_slot>query_slot {
         return false;
     }
@@ -1895,4 +1962,56 @@ q4_qsa_sparse_gqa_tree :: (
     #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_dup_row[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
     sel_empty_row:=sel_padded;sel_empty_row[0]=-1;sel_empty_row[1]=-1;sel_empty_row[5]=-1;
     #assert q4_qsa_sparse_gqa_tree(sh,4,true,tm[..],q_v[..],k_v[..],v_v[..],sel_empty_row[..],8,spans[..],out_padded[..]).status==Q4QsaStatus.range;
+}
+
+q4_qsa_sparse_gqa_batch :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaResult #export_c #effects(all) #ref_of(q4_qsa_sparse_gqa_ref, ulp = 8, abs_tol = 1e-6, rel_tol = 1e-6) {
+    return q4_qsa_sparse_gqa(shape,q,k_cache,v_cache,sel_idx,sel_stride,sel_counts,out);
+}
+
+#test "q4_qsa_sparse_gqa #ref_of ragged tail sweep (1, 7, 8, 65, 195), -0.0 corners, and poisoned canaries" #steps 50000000 {
+    tails:=[5]int.[1, 7, 8, 65, 195];
+    q_buf:[195*4*4]f32;
+    k_buf:[16*2*4]f32;
+    v_buf:[16*2*4]f32;
+    sel_idx:[195*6]int;
+    sel_cnt:[195]int;
+    out_pad:[195*16+16]f32;
+    for i:0..<128 {
+        k_buf[i]=ifx i%9==0 then -0.0f32 else 0.125f32*f32(((i*7+3)%11)-5);
+        v_buf[i]=0.25f32*f32(((i*5+1)%13)-6);
+    }
+    for t:0..<195 {
+        for j:0..<16 {
+            q_buf[t*16+j]=ifx (t+j)%11==0 then -0.0f32 else 0.15f32*f32(((t*3+j*5)%9)-4);
+        }
+        cnt:=1+(t%6);
+        sel_cnt[t]=cnt;
+        for s:0..<cnt {sel_idx[t*6+s]=s*2+(t%3);}
+    }
+    for ti:0..<5 {
+        nt:=tails[ti];
+        sh:=Q4GqaShape.{n_head=4,n_kv_head=2,head_dim=4,n_tokens=nt,n_kv=16,kq_scale=0.5f32};
+        rt_canary_fill_f32(out_pad[..]);
+        qn:=nt*16;
+        r:=q4_qsa_sparse_gqa_batch(sh,q_buf[0..<qn],k_buf[..],v_buf[..],sel_idx[0..<nt*6],6,sel_cnt[0..<nt],out_pad[8..<8+qn]);
+        #assert r.status==Q4QsaStatus.ok && r.written==qn;
+        #assert rt_canary_check_f32(out_pad[..],8,qn)==-1;
+    }
+    bad_sh:=Q4GqaShape.{};
+    #assert q4_qsa_sparse_gqa_batch(bad_sh,q_buf[0..<0],k_buf[0..<0],v_buf[0..<0],sel_idx[0..<0],1,sel_cnt[0..<0],out_pad[0..<0]).status==Q4QsaStatus.shape;
+}
+
+#test "q4_qsa_sparse_gqa_ref native softmax shift stability and refusal parity" {
+    sh:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=2,n_kv=2,kq_scale=1.0f32};
+    q_ex:=[2]f32.[800.0f32,-800.0f32];
+    k_ex:=[2]f32.[1.0f32,2.0f32];
+    v_ex:=[2]f32.[10.0f32,30.0f32];
+    s_idx:=[4]int.[0,1,0,1];
+    s_cnt:=[2]int.[2,2];
+    out_r:[2]f32;
+    res:=q4_qsa_sparse_gqa_ref(sh,q_ex[..],k_ex[..],v_ex[..],s_idx[..],2,s_cnt[..],out_r[..]);
+    #assert res.status==Q4QsaStatus.ok && res.written==2;
+    #assert out_r[0]==30.0f32 && out_r[1]==10.0f32;
+    bad_sh:=Q4GqaShape.{};
+    #assert q4_qsa_sparse_gqa_ref(bad_sh,q_ex[..],k_ex[..],v_ex[..],s_idx[..],2,s_cnt[..],out_r[..]).status==Q4QsaStatus.shape;
 }

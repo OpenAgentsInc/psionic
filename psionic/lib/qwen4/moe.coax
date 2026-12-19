@@ -33,22 +33,22 @@ Q4MoeWeights :: struct {
 
 Q4MoeResult :: struct { status: Q4MoeStatus; written: int; }
 
-q4_moe_route_valid :: (n_expert: int, k: int, scale: f32) -> bool #effects(all) {
+q4_moe_route_valid :: (n_expert: int, k: int, scale: f32) -> bool #effects(reads, writes, traps) {
     if n_expert < 1 || n_expert > 512 || k < 1 || k > 32 || k > n_expert { return false; }
     return psionic_tensor_finite_bits(f32_bits(scale)) && scale > 0;
 }
 
-q4_moe_valid :: (s: Q4MoeShape) -> bool #effects(all) {
+q4_moe_valid :: (s: Q4MoeShape) -> bool #effects(reads, writes, traps) {
     if s.n_embd < 1 || s.n_embd > 8192 { return false; }
     if s.n_ff_exp < 1 || s.n_ff_exp > 16384 || s.n_ff_shexp < 1 || s.n_ff_shexp > 16384 { return false; }
     return q4_moe_route_valid(s.n_expert, s.n_expert_used, s.expert_weights_scale);
 }
 
-q4_moe_tokens_valid :: (tokens: int) -> bool #effects(all) {
+q4_moe_tokens_valid :: (tokens: int) -> bool #effects(computes) {
     return tokens >= 1 && tokens <= 16384;
 }
 
-q4_moe_weights_valid :: (s: Q4MoeShape, w: Q4MoeWeights) -> bool #effects(all) {
+q4_moe_weights_valid :: (s: Q4MoeShape, w: Q4MoeWeights) -> bool #effects(computes, traps) {
     exp_mat := s.n_expert * s.n_ff_exp * s.n_embd;
     sh_mat := s.n_ff_shexp * s.n_embd;
     return w.ffn_gate_inp.count == s.n_expert * s.n_embd &&
@@ -61,22 +61,22 @@ q4_moe_weights_valid :: (s: Q4MoeShape, w: Q4MoeWeights) -> bool #effects(all) {
            w.ffn_down_shexp.count == sh_mat;
 }
 
-q4_moe_work_count :: (s: Q4MoeShape, tokens: int) -> int #effects(all) {
+q4_moe_work_count :: (s: Q4MoeShape, tokens: int) -> int #effects(computes, traps) {
     return s.n_expert + 2 * s.n_ff_exp + 2 * s.n_ff_shexp + 2 * s.n_embd + tokens * s.n_embd;
 }
 
-q4_moe_data_status :: (a: [] const f32) -> Q4MoeStatus #effects(all) {
+q4_moe_data_status :: (a: [] const f32) -> Q4MoeStatus #effects(reads, writes, traps) {
     for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4MoeStatus.number; } }
     return Q4MoeStatus.ok;
 }
 
-q4_moe_put :: (value: f64, a: [] f32, i: int) -> bool #effects(all) {
+q4_moe_put :: (value: f64, a: [] f32, i: int) -> bool #effects(reads, writes, traps) {
     if !psionic_ops_fits_f32(value) { return false; }
     a[i] = f32(value);
     return true;
 }
 
-q4_moe_sigmoid :: (x: f64) -> f64 #effects(all) {
+q4_moe_sigmoid :: (x: f64) -> f64 #effects(computes) {
     e := exp(-abs(x));
     return exp((x - abs(x)) / 2) / (1 + e);
 }

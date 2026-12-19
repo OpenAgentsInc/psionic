@@ -67,7 +67,7 @@ NcMemoryBudget :: struct {
 
 NC_NANO_PATTERN :: "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
-nc_nano_config :: () -> NcConfig #export_c #effects() {
+nc_nano_config :: () -> NcConfig #export_c #effects(computes) {
     return NcConfig.{
         dim = 3072,
         hidden_dim = 12288,
@@ -97,7 +97,7 @@ nc_nano_config :: () -> NcConfig #export_c #effects() {
 // - Dense FFNs ('-') sit at `layers.<sublayer_idx>.ffn.*` (their own sublayer index).
 // - Shortcut MoE ('E') shares its preceding mixer's layer index (`layers.<mixer_layer_idx>.gate.weight`,
 //   `experts.*`, `shared_experts.*`, `ffn_norm.weight`, `ffn_connection.*`).
-nc_parse_pattern :: (pattern:string) -> NcPattern #export_c #effects(all) {
+nc_parse_pattern :: (pattern:string) -> NcPattern #export_c #effects(reads, traps) {
     out:NcPattern;
     out.bad_pos = -1;
     if pattern.count <= 0 {
@@ -154,7 +154,7 @@ nc_parse_pattern :: (pattern:string) -> NcPattern #export_c #effects(all) {
     return out;
 }
 
-nc_config_valid :: (c:NcConfig) -> bool #export_c #effects(all) {
+nc_config_valid :: (c:NcConfig) -> bool #export_c #effects(computes, traps) {
     if c.dim < 32 || (c.dim % 32) != 0 { return false; }
     if c.hidden_dim < 32 || (c.hidden_dim % 32) != 0 { return false; }
     if c.n_heads <= 0 || c.n_kv_heads <= 0 || c.head_dim <= 0 { return false; }
@@ -170,7 +170,7 @@ nc_config_valid :: (c:NcConfig) -> bool #export_c #effects(all) {
 }
 
 // Compute FP32 KV + DSA indexer KV + GDP recurrent state + conv1d state bytes for `max_seq`.
-nc_state_budget :: (c:NcConfig, n_gdp:int, n_mqa:int, max_seq:int) -> NcMemoryBudget #export_c #effects(all) {
+nc_state_budget :: (c:NcConfig, n_gdp:int, n_mqa:int, max_seq:int) -> NcMemoryBudget #export_c #effects(computes, traps) {
     r:NcMemoryBudget;
     if !nc_config_valid(c) || n_gdp < 0 || n_mqa < 0 || max_seq <= 0 {
         r.status = NcStatus.bad_dims;

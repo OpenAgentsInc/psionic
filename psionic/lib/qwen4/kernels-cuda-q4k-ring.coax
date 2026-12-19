@@ -21,7 +21,7 @@ Q4G_BN       :: 256;
 Q4G_BM       :: 128;
 Q4G_SLICE_M  :: 2048;
 
-q4g_round_away_s8 :: (x:f32)->s32 #effects(all) {
+q4g_round_away_s8 :: (x:f32)->s32 #effects(computes, traps) {
     q:s32=0;
     if x>=0.0f32 {
         q=cast(s32)floor(x+0.5f32);
@@ -33,7 +33,7 @@ q4g_round_away_s8 :: (x:f32)->s32 #effects(all) {
     return q;
 }
 
-q4g_pack_s8x4 :: (q0:s32,q1:s32,q2:s32,q3:s32)->u32 #effects(all) {
+q4g_pack_s8x4 :: (q0:s32,q1:s32,q2:s32,q3:s32)->u32 #effects(computes, traps) {
     b0:=cast(u32)(q0&255);
     b1:=cast(u32)(q1&255);
     b2:=cast(u32)(q2&255);

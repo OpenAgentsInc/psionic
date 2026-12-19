@@ -13,6 +13,7 @@
 //      `predecessor_codebook`, `successor_codebook`) + exact lossless greedy &
 //      speculative rejection-sampling acceptance oracle.
 #load "types.coax";
+#load "@coax/compute/ref_twin.coax";
 #authority;
 
 Q4_DFLASH_HIDDEN :: 2048;
@@ -700,31 +701,31 @@ Q4DFlashAcceptResult :: struct {
     #assert abs(emit0-f64(pt[0]))<1e-6 && abs(emit1-f64(pt[1]))<1e-6 && abs(emit2-f64(pt[2]))<1e-6;
 }
 
-q4_df_f32_finite :: (x:f32)->bool #effects(all) {
+q4_df_f32_finite :: (x:f32)->bool #effects(reads, writes, traps) {
     return ((f32_bits(x)>>23)&255)<255;
 }
 
-q4_df_f64_finite :: (x:f64)->bool #effects(all) {
+q4_df_f64_finite :: (x:f64)->bool #effects(reads, writes, traps) {
     return ((f64_bits(x)>>52)&2047)<2047;
 }
 
-q4_df_pow2_valid :: (cap:int)->bool #effects(all) {
+q4_df_pow2_valid :: (cap:int)->bool #effects(computes, traps) {
     if cap<2 || cap>Q4_DFLASH_MAX_RING_CAP {return false;} // mutant: equivalent (at cap == 65537, (cap & (cap - 1)) != 0 also returns false)
     return (cap&(cap-1))==0; // mutant: equivalent (for cap >= 2: odd cap has LSB 1 in both cap and cap-2; even cap=2m gives 2*(m&(m-1)))
 }
 
-q4_df_f32_to_bf16 :: (x:f32)->u16 #export_c #effects(all) {
+q4_df_f32_to_bf16 :: (x:f32)->u16 #export_c #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     if (bits&0x7fffffff)>0x7f800000 {return 0x7fc0;}
     round_bias:u32=0x7fff+((bits>>16)&1);
     return cast,trunc(u16)(add_wrap(bits,round_bias)>>16);
 }
 
-q4_df_bf16_to_f32 :: (h:u16)->f32 #export_c #effects(all) {
+q4_df_bf16_to_f32 :: (h:u16)->f32 #export_c #effects(reads, writes, traps) {
     return f32_from_bits(cast(u32)h<<16);
 }
 
-q4_dflash_config_35b_a3b :: ()->Q4DFlashConfig #export_c #effects(all) {
+q4_dflash_config_35b_a3b :: ()->Q4DFlashConfig #export_c #effects(computes) {
     return Q4DFlashConfig.{
         hidden_size=Q4_DFLASH_HIDDEN,
         num_layers=Q4_DFLASH_LAYERS,
@@ -752,7 +753,7 @@ q4_dflash_admit_config :: (
     cfg:Q4DFlashConfig,
     trunk_layers:int,
     vocab_size:int
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if cfg.hidden_size!=Q4_DFLASH_HIDDEN ||
        cfg.num_layers!=Q4_DFLASH_LAYERS ||
        cfg.intermediate_size!=Q4_DFLASH_INTERMEDIATE ||
@@ -794,7 +795,7 @@ q4_dflash_admit_config :: (
     return Q4DFlashStatus.ok;
 }
 
-q4_dflash_tap_slot_for_layer :: (cfg:Q4DFlashConfig,trunk_layer:int)->int #export_c #effects(all) {
+q4_dflash_tap_slot_for_layer :: (cfg:Q4DFlashConfig,trunk_layer:int)->int #export_c #effects(computes, traps) {
     if trunk_layer<0 {return -1;}
     for s:0..<Q4_DFLASH_NUM_TAPS {
         if int(cfg.target_layer_ids[s])+1==trunk_layer {
@@ -804,7 +805,7 @@ q4_dflash_tap_slot_for_layer :: (cfg:Q4DFlashConfig,trunk_layer:int)->int #expor
     return -1;
 }
 
-q4_dflash_ring_slot :: (pos:int,ring_cap:int)->int #export_c #effects(all) {
+q4_dflash_ring_slot :: (pos:int,ring_cap:int)->int #export_c #effects(computes, traps) {
     if pos<0 || !q4_df_pow2_valid(ring_cap) {
         return -1;
     }
@@ -818,7 +819,7 @@ q4_dflash_swa_span :: (
     block_size:int,
     sliding_window:int,
     is_causal:bool
-)->Q4DFlashSwaSpan #export_c #effects(all) {
+)->Q4DFlashSwaSpan #export_c #effects(computes, traps) {
     if frontier<0 || min_valid_pos<0 || min_valid_pos>frontier ||
        block_size<1 || block_size>16 || q_idx<0 || q_idx>=block_size || sliding_window<1 {
         return Q4DFlashSwaSpan.{status=Q4DFlashStatus.shape};
@@ -849,7 +850,7 @@ q4_dflash_key_visible :: (
     block_size:int,
     sliding_window:int,
     is_causal:bool
-)->bool #export_c #effects(all) {
+)->bool #export_c #effects(computes, traps) {
     sp:=q4_dflash_swa_span(frontier,min_valid_pos,q_idx,block_size,sliding_window,is_causal);
     if sp.status!=Q4DFlashStatus.ok {return false;}
     return key_pos>=sp.lo_pos && key_pos<=sp.hi_pos;
@@ -863,7 +864,7 @@ q4_dflash_conv_prepare_ref :: (
     proj_bf16:[]u16,
     base_kernel_bf16:[]u16,
     y_out_bf16:[]u16
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if batch<1 || batch>16 || hidden<1 || hidden>Q4_DFLASH_MAX_DIM ||
        group_size<1 || hidden%group_size!=0 {
         return Q4DFlashStatus.shape;
@@ -908,7 +909,7 @@ q4_dflash_conv_finish_rmsnorm_ref :: (
     residual_inout_bf16:[]u16,
     norm_w_bf16:[]u16,
     norm_out_bf16:[]u16
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if batch<1 || batch>16 || hidden<1 || hidden>Q4_DFLASH_MAX_DIM ||
        group_size<1 || hidden%group_size!=0 ||
        norm_start_row<0 || norm_start_row>batch {
@@ -967,7 +968,7 @@ q4_dflash_supp_reset :: (
     supp:[]DfSupplement,
     vocab_size:int,
     stamp:[]u32
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if vocab_size<1 {
         return Q4DFlashStatus.shape;
     }
@@ -995,7 +996,7 @@ q4_dflash_supp_note_tokens :: (
     in_dvocab:[]u8,
     stamp:[]u32,
     tokens:[]s32
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if vocab_size<1 || max_supp<1 || max_supp>Q4_DFLASH_MAX_SUPPLEMENT {
         return Q4DFlashStatus.shape;
     }
@@ -1484,22 +1485,103 @@ Q4DFlashMoeDedupPlan :: struct {
     scatter_slot:[64]s32;
 }
 
+q4_dflash_moe_dedup_admit :: (
+    n_tokens:int,
+    top_k:int,
+    num_experts:int,
+    route_ids:[]s32
+)->Q4DFlashStatus #effects(reads, writes, traps) {
+    if n_tokens<1 || n_tokens>Q4_DFLASH_BLOCK_SIZE ||
+       top_k<1 || top_k>Q4_DFLASH_MOE_MAX_TOPK ||
+       num_experts<1 || num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
+       top_k>num_experts {
+        return Q4DFlashStatus.shape;
+    }
+    total:=n_tokens*top_k;
+    if route_ids.count<total {
+        return Q4DFlashStatus.capacity;
+    }
+    for t:0..<n_tokens {
+        base:=t*top_k;
+        for k:0..<top_k {
+            eid:=int(route_ids[base+k]);
+            if eid<0 || eid>=num_experts {
+                return Q4DFlashStatus.token_range;
+            }
+            for p:0..<k {
+                if int(route_ids[base+p])==eid {
+                    return Q4DFlashStatus.shape;
+                }
+            }
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+// Pure scalar expert-order reference twin (no 512-bit word-skip bitmask tricks).
+q4_dflash_moe_dedup_512_ref :: (
+    n_tokens:int,
+    top_k:int,
+    num_experts:int,
+    route_ids:[]s32
+)->Q4DFlashMoeDedupPlan #effects(reads, writes, traps) {
+    admit:=q4_dflash_moe_dedup_admit(n_tokens,top_k,num_experts,route_ids);
+    if admit!=Q4DFlashStatus.ok {
+        return Q4DFlashMoeDedupPlan.{status=admit};
+    }
+    res:=Q4DFlashMoeDedupPlan.{
+        status=Q4DFlashStatus.ok,
+        n_tokens=n_tokens,
+        top_k=top_k,
+        num_experts=num_experts,
+        total_assignments=n_tokens*top_k
+    };
+    cursor:=0;
+    max_fo:=0; // mutant: equivalent (n_tokens >= 1 and top_k >= 1 guarantee at least one unique expert with cnt >= 1)
+    for eid:0..<num_experts {
+        cnt:=0;
+        tmask:u32=0;
+        u:=res.unique_experts;
+        start_c:=cursor;
+        for t:0..<n_tokens {
+            base:=t*top_k;
+            for k:0..<top_k {
+                if int(route_ids[base+k])==eid {
+                    res.gather_tok[cursor]=cast(s32)t;
+                    res.scatter_slot[cursor]=cast(s32)(base+k);
+                    cursor+=1;
+                    cnt+=1;
+                    tmask|=(cast(u32)1<<cast(u32)t);
+                    break; // mutant: equivalent (intra-token expert IDs are validated distinct by q4_dflash_moe_dedup_admit)
+                }
+            }
+        }
+        if cnt>0 { // mutant: equivalent (cnt >= 0 always; cnt == 0 skips recording unused expert)
+            res.expert_mask[eid>>5]|=(cast(u32)1<<cast(u32)(eid&31));
+            res.unique_expert_ids[u]=cast(s32)eid;
+            res.expert_offsets[u]=cast(s32)start_c;
+            res.expert_counts[u]=cast(s32)cnt;
+            res.expert_tok_mask[u]=cast,trunc(u8)tmask;
+            if cnt>max_fo {max_fo=cnt;} // mutant: equivalent (when cnt == max_fo, assigning max_fo = cnt is a no-op)
+            res.unique_experts=u+1;
+        }
+    }
+    res.expert_offsets[res.unique_experts]=cast(s32)cursor;
+    res.max_expert_fanout=max_fo;
+    return res;
+}
+
 q4_dflash_moe_dedup_512 :: (
     n_tokens:int,
     top_k:int,
     num_experts:int,
     route_ids:[]s32
 )->Q4DFlashMoeDedupPlan #export_c #effects(all) {
-    if n_tokens<1 || n_tokens>Q4_DFLASH_BLOCK_SIZE ||
-       top_k<1 || top_k>Q4_DFLASH_MOE_MAX_TOPK ||
-       num_experts<1 || num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
-       top_k>num_experts {
-        return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.shape};
+    admit:=q4_dflash_moe_dedup_admit(n_tokens,top_k,num_experts,route_ids);
+    if admit!=Q4DFlashStatus.ok {
+        return Q4DFlashMoeDedupPlan.{status=admit};
     }
     total:=n_tokens*top_k;
-    if route_ids.count<total {
-        return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.capacity};
-    }
     res:=Q4DFlashMoeDedupPlan.{
         status=Q4DFlashStatus.ok,
         n_tokens=n_tokens,
@@ -1511,14 +1593,6 @@ q4_dflash_moe_dedup_512 :: (
         base:=t*top_k;
         for k:0..<top_k {
             eid:=int(route_ids[base+k]);
-            if eid<0 || eid>=num_experts {
-                return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.token_range};
-            }
-            for p:0..<k {
-                if int(route_ids[base+p])==eid {
-                    return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.shape};
-                }
-            }
             w:=eid>>5;
             bit:=cast(u32)(eid&31);
             res.expert_mask[w]|=(cast(u32)1<<bit);
@@ -1573,7 +1647,7 @@ q4_dflash_moe_sweep_undeduplicated_ref :: (
     x_in:[]f32,
     expert_w:[]f32,
     y_out:[]f32
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if n_tokens<1 || n_tokens>Q4_DFLASH_BLOCK_SIZE ||
        top_k<1 || top_k>Q4_DFLASH_MOE_MAX_TOPK ||
        num_experts<1 || num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
@@ -1627,7 +1701,7 @@ q4_dflash_moe_sweep_deduplicated_ref :: (
     x_in:[]f32,
     expert_w:[]f32,
     y_out:[]f32
-)->Q4DFlashStatus #export_c #effects(all) {
+)->Q4DFlashStatus #export_c #effects(reads, writes, traps) {
     if plan.status!=Q4DFlashStatus.ok ||
        plan.n_tokens<1 || plan.n_tokens>Q4_DFLASH_BLOCK_SIZE ||
        plan.top_k<1 || plan.top_k>Q4_DFLASH_MOE_MAX_TOPK ||
@@ -1925,7 +1999,7 @@ Q4DFlashNgramHybridPlan :: struct {
     input_tokens:[12]s32;
 }
 
-q4_philox_round :: (s:Q4Philox4x32, k0:u32, k1:u32)->Q4Philox4x32 #effects(all) {
+q4_philox_round :: (s:Q4Philox4x32, k0:u32, k1:u32)->Q4Philox4x32 #effects(computes, traps) {
     p0:=Q4_PHILOX_MUL0*cast(u64)s.x;
     p1:=Q4_PHILOX_MUL1*cast(u64)s.z;
     lo0:=cast,trunc(u32)p0;
@@ -1941,7 +2015,7 @@ q4_philox_round :: (s:Q4Philox4x32, k0:u32, k1:u32)->Q4Philox4x32 #effects(all) 
 }
 
 // Stateless 10-round Philox-4x32 bijection matching GPU `oa_philox4x32_10` bit-for-bit.
-q4_dflash_philox4x32_10 :: (seed:u64, step_seq:u64, subseq:u32)->Q4Philox4x32 #export_c #effects(all) {
+q4_dflash_philox4x32_10 :: (seed:u64, step_seq:u64, subseq:u32)->Q4Philox4x32 #export_c #effects(computes, traps) {
     k0:=cast,trunc(u32)seed;
     k1:=cast,trunc(u32)(seed>>32);
     st:=Q4Philox4x32.{
@@ -1960,7 +2034,7 @@ q4_dflash_philox4x32_10 :: (seed:u64, step_seq:u64, subseq:u32)->Q4Philox4x32 #e
 }
 
 // Maps a 32-bit Philox output word to open interval `(0, 1)` (`24`-bit mantissa center).
-q4_dflash_u01_from_u32 :: (bits:u32)->f64 #export_c #effects(all) {
+q4_dflash_u01_from_u32 :: (bits:u32)->f64 #export_c #effects(computes, traps) {
     return (f64(bits>>8)+0.5)*(1.0/16777216.0);
 }
 
@@ -2308,4 +2382,44 @@ q4_dflash_plan_ngram_hybrid :: (
     #assert q4_dflash_plan_ngram_hybrid(8,248320,248077,55,2,ng_bad[..]).status==Q4DFlashStatus.token_range;
     ng_oob:=[2]s32.[10,248320];
     #assert q4_dflash_plan_ngram_hybrid(8,248320,248077,55,2,ng_oob[..]).status==Q4DFlashStatus.token_range;
+}
+
+q4_dflash_moe_dedup_512_batch :: (
+    n_tokens:int,
+    top_k:int,
+    num_experts:int,
+    route_ids:[]s32
+)->Q4DFlashMoeDedupPlan #export_c #effects(all) #ref_of(q4_dflash_moe_dedup_512_ref) {
+    return q4_dflash_moe_dedup_512(n_tokens,top_k,num_experts,route_ids);
+}
+
+#test "q4_dflash_moe_dedup_512 #ref_of 0-ULP bit-exact sweep across B = 1, 7, 8 and poisoned canaries" #steps 50000000 {
+    rpad:[80]s32;
+    rt_canary_fill_s32(rpad[..]);
+    for t:0..<8 {
+        for k:0..<8 {
+            rpad[8+t*8+k]=s32((t*31+k*67)%509);
+        }
+    }
+    // Distinct per-token IDs including word boundaries 0, 31, 32, 255, 511:
+    rpad[8]=0; rpad[9]=31; rpad[10]=32; rpad[11]=255; rpad[12]=511; rpad[13]=127; rpad[14]=128; rpad[15]=384;
+    for b:[3]int.[1, 7, 8] {
+        pl:=q4_dflash_moe_dedup_512_batch(b,8,512,rpad[8..<8+b*8]);
+        #assert pl.status==Q4DFlashStatus.ok && pl.total_assignments==b*8;
+        #assert rt_canary_check_s32(rpad[..],8,64)==-1;
+    }
+    #assert q4_dflash_moe_dedup_512_batch(0,8,512,rpad[0..<0]).status==Q4DFlashStatus.shape;
+}
+
+#test "q4_dflash_moe_dedup_512_ref native fanout, mask, and refusal parity" {
+    rids:=[6]s32.[0,511, 31,511, 32,511];
+    p:=q4_dflash_moe_dedup_512_ref(3,2,512,rids[..]);
+    r_impl:=q4_dflash_moe_dedup_512(3,2,512,rids[..]);
+    #assert p.status==Q4DFlashStatus.ok && p.unique_experts==4 && p.max_expert_fanout==3;
+    #assert p.unique_expert_ids[0]==0 && p.unique_expert_ids[3]==511 && p.expert_counts[3]==3 && p.expert_tok_mask[3]==7;
+    #assert p.expert_offsets[4]==6 && p.expert_mask[0]==r_impl.expert_mask[0] && p.expert_mask[15]==r_impl.expert_mask[15];
+    for i:0..<6 {
+        #assert p.gather_tok[i]==r_impl.gather_tok[i] && p.scatter_slot[i]==r_impl.scatter_slot[i];
+    }
+    #assert q4_dflash_moe_dedup_512_ref(0,2,512,rids[..]).status==Q4DFlashStatus.shape;
 }

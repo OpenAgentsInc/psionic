@@ -14,7 +14,7 @@ Q4_FP8_BLOCK :: 128;
 
 // Fast OCP E4M3FN (1 sign, 4 exp bias=7, 3 mantissa, 0x7f/0xff = NaN, max finite = 448.0)
 // device/CPU scalar conversions with ties-to-nearest-even and NaN/Inf saturation safety.
-q4_fp8_e4m3_to_f32 :: (code:u32)->f32 #effects(all) {
+q4_fp8_e4m3_to_f32 :: (code:u32)->f32 #effects(reads, writes, traps) {
     c:=code&255;
     if (c&127)==127 {return 0.0f32;}
     sign:=(c&128)<<24;
@@ -28,7 +28,7 @@ q4_fp8_e4m3_to_f32 :: (code:u32)->f32 #effects(all) {
     return f32_from_bits(sign|((e+120)<<23)|(m<<20));
 }
 
-q4_f32_to_fp8_e4m3 :: (x:f32)->u32 #effects(all) {
+q4_f32_to_fp8_e4m3 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     if ((bits>>23)&255)==255 {return 0;}
     sign:=(bits>>24)&128;

@@ -9,6 +9,7 @@
 //      `U = T * diag(beta) * V - W * S_c`, `O_c = (diag(exp(g)) * Q * S_c + M * U) / sqrt(dk)`,
 //      `S_{c+1} = exp(g_{B-1}) * S_c + (diag(exp(g_{B-1} - g)) * K)^T * U`) with exact tail
 //      scan for `n_tokens % B_chunk` matches sequential per-token Gated DeltaNet recurrence.
+#load "@coax/compute/ref_twin.coax";
 #authority;
 
 GDN_WY_CUDA_CHUNK :: 64;
@@ -22,8 +23,42 @@ GdnWyCudaStatus :: enum u8 {
     number;
 }
 
-gdn_wy_cuda_finite :: (x: f64) -> bool #effects(all) {
+gdn_wy_cuda_finite :: (x: f64) -> bool #effects(reads, writes, traps) {
     return ((f64_bits(x) >> 52) & 2047) != 2047;
+}
+
+gdn_wy_cuda_invert_ut_ref :: (
+    chunk: int,
+    a_strict_lower: [] const f64,
+    t_out: [] f64
+) -> GdnWyCudaStatus #effects(reads, writes, traps) {
+    if chunk != 1 && chunk != 2 && chunk != 4 && chunk != 8 &&
+       chunk != 16 && chunk != 32 && chunk != 64 {
+        return GdnWyCudaStatus.shape;
+    }
+    nn := chunk * chunk;
+    if a_strict_lower.count < nn || t_out.count < nn {
+        return GdnWyCudaStatus.capacity;
+    }
+    for i: 0..<nn {
+        if !gdn_wy_cuda_finite(a_strict_lower[i]) { return GdnWyCudaStatus.number; }
+    }
+    for i: 0..<chunk {
+        for j: 0..<chunk {
+            if j > i {
+                t_out[i * chunk + j] = 0.0;
+            } else if j == i {
+                t_out[i * chunk + j] = 1.0;
+            } else {
+                sum := 0.0;
+                for m: j..<i {
+                    sum += a_strict_lower[i * chunk + m] * t_out[m * chunk + j];
+                }
+                t_out[i * chunk + j] = -sum;
+            }
+        }
+    }
+    return GdnWyCudaStatus.ok;
 }
 
 // Invert a `chunk x chunk` (`chunk in {1, 2, 4, 8, 16, 32, 64}`) strictly-lower-triangular
@@ -33,7 +68,7 @@ gdn_wy_cuda_invert_ut_doubling :: (
     chunk: int,
     a_strict_lower: [] const f64,
     t_out: [] f64
-) -> GdnWyCudaStatus #export_c #effects(all) {
+) -> GdnWyCudaStatus #export_c #effects(all) #ref_of(gdn_wy_cuda_invert_ut_ref, ulp = 32, abs_tol = 1e-11, rel_tol = 1e-11) {
     if chunk != 1 && chunk != 2 && chunk != 4 && chunk != 8 &&
        chunk != 16 && chunk != 32 && chunk != 64 {
         return GdnWyCudaStatus.shape;
@@ -101,7 +136,7 @@ gdn_wy_cuda_seq_ref :: (
     beta: [] const f64,
     state: [] f64,
     out: [] f64
-) -> GdnWyCudaStatus #export_c #effects(all) {
+) -> GdnWyCudaStatus #export_c #effects(reads, writes, traps) {
     if n_tokens < 1 || n_tokens > GDN_WY_CUDA_MAX_TOKENS ||
        dk < 1 || dk > GDN_WY_CUDA_MAX_DIM ||
        dv < 1 || dv > GDN_WY_CUDA_MAX_DIM || !gdn_wy_cuda_finite(scale) {
@@ -143,9 +178,7 @@ gdn_wy_cuda_seq_ref :: (
     return GdnWyCudaStatus.ok;
 }
 
-// Two-stage chunkwise WY Gated DeltaNet (`chunk` in `{1,2,4,8,16,32,64}`) + exact sequential
-// tail scan for `n_tokens % chunk`.
-gdn_wy_cuda_chunk_scan :: (
+gdn_wy_cuda_scan_admit :: (
     n_tokens: int,
     chunk: int,
     dk: int,
@@ -158,7 +191,7 @@ gdn_wy_cuda_chunk_scan :: (
     beta: [] const f64,
     state: [] f64,
     out: [] f64
-) -> GdnWyCudaStatus #export_c #effects(all) {
+) -> GdnWyCudaStatus #effects(reads, writes, traps) {
     if n_tokens < 1 || n_tokens > GDN_WY_CUDA_MAX_TOKENS ||
        (chunk != 1 && chunk != 2 && chunk != 4 && chunk != 8 &&
         chunk != 16 && chunk != 32 && chunk != 64) ||
@@ -177,6 +210,46 @@ gdn_wy_cuda_chunk_scan :: (
             return GdnWyCudaStatus.number;
         }
     }
+    return GdnWyCudaStatus.ok;
+}
+
+gdn_wy_cuda_chunk_scan_ref :: (
+    n_tokens: int,
+    chunk: int,
+    dk: int,
+    dv: int,
+    scale: f64,
+    q: [] const f64,
+    k: [] const f64,
+    v: [] const f64,
+    dg: [] const f64,
+    beta: [] const f64,
+    state: [] f64,
+    out: [] f64
+) -> GdnWyCudaStatus #effects(reads, writes, traps) {
+    admit := gdn_wy_cuda_scan_admit(n_tokens, chunk, dk, dv, scale, q, k, v, dg, beta, state, out);
+    if admit != GdnWyCudaStatus.ok { return admit; }
+    return gdn_wy_cuda_seq_ref(n_tokens, dk, dv, scale, q, k, v, dg, beta, state, out);
+}
+
+// Two-stage chunkwise WY Gated DeltaNet (`chunk` in `{1,2,4,8,16,32,64}`) + exact sequential
+// tail scan for `n_tokens % chunk`.
+gdn_wy_cuda_chunk_scan :: (
+    n_tokens: int,
+    chunk: int,
+    dk: int,
+    dv: int,
+    scale: f64,
+    q: [] const f64,
+    k: [] const f64,
+    v: [] const f64,
+    dg: [] const f64,
+    beta: [] const f64,
+    state: [] f64,
+    out: [] f64
+) -> GdnWyCudaStatus #export_c #effects(all) #ref_of(gdn_wy_cuda_chunk_scan_ref, ulp = 64, abs_tol = 1e-9, rel_tol = 1e-9) {
+    admit := gdn_wy_cuda_scan_admit(n_tokens, chunk, dk, dv, scale, q, k, v, dg, beta, state, out);
+    if admit != GdnWyCudaStatus.ok { return admit; }
 
     n_chunks := n_tokens / chunk;
     a_mat: [4096] f64;
@@ -493,4 +566,41 @@ gdn_wy_cuda_chunk_scan :: (
     #assert gdn_wy_cuda_chunk_scan(nt, chunk, dk, dv, 0.5, q[0..<nt*dk], k[0..<nt*dk], v[0..<nt*dv], dg[0..<nt], bt[0..<nt], s_wy[..], o_wy[0..<nt*dv]) == GdnWyCudaStatus.ok;
     for i: 0..<nt * dv { #assert abs(o_wy[i] - o_seq[i]) < 1.0e-11; }
     for i: 0..<12 { #assert abs(s_wy[i] - s_seq[i]) < 1.0e-11; }
+}
+
+#test "gdn-wy-cuda: #ref_of ragged tail sweep (1, 7, 8, 65, 195), -0.0 corners, and poisoned canaries" #steps 50000000 {
+    tails := [5] int.[1, 7, 8, 65, 195];
+    q: [195 * 4] f64;
+    k: [195 * 4] f64;
+    v: [195 * 3] f64;
+    dg: [195] f64;
+    bt: [195] f64;
+    for t: 0..<195 {
+        for d: 0..<4 {
+            q[t * 4 + d] = ifx (t + d) % 11 == 0 then -0.0 else 0.125 * f64(((t * 3 + d * 5) % 9) - 4);
+            k[t * 4 + d] = 0.125 * f64(((t * 7 + d * 2 + 1) % 7) - 3);
+        }
+        for d: 0..<3 { v[t * 3 + d] = 0.25 * f64(((t * 5 + d * 3) % 11) - 5); }
+        dg[t] = ifx t % 13 == 0 then -0.0 else -0.03 * f64((t % 8) + 1);
+        bt[t] = ifx t % 9 == 0 then 0.0 else (ifx t % 9 == 1 then 1.0 else 0.35);
+    }
+    st_pad: [28] f64;
+    out_pad: [195 * 3 + 16] f64;
+    for ti: 0..<5 {
+        nt := tails[ti];
+        for i: 0..<28 { st_pad[i] = f64(rt_canary_word_f32(i)); }
+        for i: 0..<195 * 3 + 16 { out_pad[i] = f64(rt_canary_word_f32(i)); }
+        for i: 0..<12 { st_pad[8 + i] = 0.03125 * f64(i - 5); }
+        st_view := st_pad[8 ..< 20];
+        out_view := out_pad[8 ..< 8 + nt * 3];
+        #assert gdn_wy_cuda_chunk_scan(nt, 64, 4, 3, 0.5, q[0..<nt * 4], k[0..<nt * 4], v[0..<nt * 3], dg[0..<nt], bt[0..<nt], st_view, out_view) == GdnWyCudaStatus.ok;
+        for i: 0..<8 {
+            #assert f64_bits(st_pad[i]) == f64_bits(f64(rt_canary_word_f32(i)));
+            #assert f64_bits(st_pad[20 + i]) == f64_bits(f64(rt_canary_word_f32(20 + i)));
+            #assert f64_bits(out_pad[i]) == f64_bits(f64(rt_canary_word_f32(i)));
+        }
+        for i: (8 + nt * 3)..<(195 * 3 + 16) {
+            #assert f64_bits(out_pad[i]) == f64_bits(f64(rt_canary_word_f32(i)));
+        }
+    }
 }

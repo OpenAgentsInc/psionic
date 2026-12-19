@@ -19,7 +19,7 @@ Q4_MXFP8_BLOCK :: 32;
 
 // ---- Scalar NVFP4 (E2M1 + UE4M3), MXFP8 (E4M3 + UE8M0), and Fast Polynomial exp2 ----
 
-q4_nvfp4_e2m1_to_f32 :: (nib:u32)->f32 #effects(all) {
+q4_nvfp4_e2m1_to_f32 :: (nib:u32)->f32 #effects(computes) {
     mag:=nib&7;
     v:f32=0.0f32;
     if mag==1 {v=0.5f32;}
@@ -32,7 +32,7 @@ q4_nvfp4_e2m1_to_f32 :: (nib:u32)->f32 #effects(all) {
     return ifx (nib&8)!=0 then -v else v;
 }
 
-q4_f32_to_nvfp4_e2m1 :: (x:f32)->u32 #effects(all) {
+q4_f32_to_nvfp4_e2m1 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     if (bits&0x7fffffff)>0x7f800000 {return 0;}
     sign:=(bits>>28)&8;
@@ -47,7 +47,7 @@ q4_f32_to_nvfp4_e2m1 :: (x:f32)->u32 #effects(all) {
     return sign|7;
 }
 
-q4_nvfp4_ue4m3_to_f32 :: (code:u32)->f32 #effects(all) {
+q4_nvfp4_ue4m3_to_f32 :: (code:u32)->f32 #effects(reads, writes, traps) {
     c:=code&127;
     if c==127 {return 0.0f32;}
     e:=(c>>3)&15;
@@ -59,7 +59,7 @@ q4_nvfp4_ue4m3_to_f32 :: (code:u32)->f32 #effects(all) {
     return f32_from_bits(((e+120)<<23)|(m<<20));
 }
 
-q4_f32_to_nvfp4_ue4m3 :: (x:f32)->u32 #effects(all) {
+q4_f32_to_nvfp4_ue4m3 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     if (bits&0x7fffffff)>0x7f800000 {return 0;}
     if x>=448.0f32 {return 0x7e;}
@@ -83,14 +83,14 @@ q4_f32_to_nvfp4_ue4m3 :: (x:f32)->u32 #effects(all) {
     return (exp4<<3)|m3;
 }
 
-q4_ue8m0_to_f32 :: (e:u32)->f32 #effects(all) {
+q4_ue8m0_to_f32 :: (e:u32)->f32 #effects(reads, writes, traps) {
     c:=e&255;
     if c==0 {return f32_from_bits(0x00400000);}
     if c>246 {c=246;}
     return f32_from_bits(c<<23);
 }
 
-q4_f32_to_ue8m0_block32 :: (amax:f32)->u32 #effects(all) {
+q4_f32_to_ue8m0_block32 :: (amax:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(amax);
     if bits>0x7f800000 {return 0;}
     ratio:=amax/448.0f32;
@@ -105,7 +105,7 @@ q4_f32_to_ue8m0_block32 :: (amax:f32)->u32 #effects(all) {
 
 // Blackwell FA4 software-emulated fast exp2 polynomial (pure FMA + IEEE-754 exponent shift,
 // zero SFU ex2 instructions, < 1e-6 relative error on [-126, 0]).
-q4_sm120_fast_exp2 :: (x:f32)->f32 #effects(all) {
+q4_sm120_fast_exp2 :: (x:f32)->f32 #effects(reads, writes, traps) {
     if x<=-126.0f32 {return 0.0f32;}
     xc:=ifx x>0.0f32 then 0.0f32 else x;
     nf:=floor(xc);
@@ -418,7 +418,7 @@ q4_mxfp8_quantize_act_32 :: (
 q4_nvfp4_dot64_ref :: (
     w_nvfp4:[]u32,w_scales:[]u32,wb:int,ws_idx:int,
     x_nvfp4:[]u32,x_scales:[]u32,xb:int,xs_idx:int
-)->f32 #effects(all) {
+)->f32 #effects(reads, writes, traps) {
     ws4:=w_scales[ws_idx];
     xs4:=x_scales[xs_idx];
     tot:f32=0.0f32;
@@ -444,7 +444,7 @@ q4_nvfp4_dot64_ref :: (
 q4_mxfp8_dot128_ref :: (
     w_mxfp8:[]u32,w_scales:[]u32,wb:int,ws_idx:int,
     x_mxfp8:[]u32,x_scales:[]u32,xb:int,xs_idx:int
-)->f32 #effects(all) {
+)->f32 #effects(reads, writes, traps) {
     ws4:=w_scales[ws_idx];
     xs4:=x_scales[xs_idx];
     tot:f32=0.0f32;
@@ -471,7 +471,7 @@ q4_mxfp8_dot128_ref :: (
 q4_sm120_nvfp4_gemm_64 :: (
     item:int,rows:int,cols:int,n_tokens:int,eff_scale:f32,add_out:int,
     w_nvfp4:[]u32,w_scales:[]u32,x_nvfp4:[]u32,x_scales:[]u32,out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(q4_rt_cuda_sm120_nvfp4_gemm_64, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
     if rows<=0 || cols<=0 || n_tokens<=0 || (cols&63)!=0 {return;}
     rtiles:=(rows+63)>>6;
     rt:=item%rtiles;

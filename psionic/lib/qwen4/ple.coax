@@ -31,7 +31,7 @@ Q4PleWeights :: struct {
 }
 Q4PleResult :: struct { status: Q4PleStatus; written: int; }
 
-q4_ple_hash_valid :: (c: Q4PleHashConfig) -> bool #effects(all) {
+q4_ple_hash_valid :: (c: Q4PleHashConfig) -> bool #effects(computes) {
     if c.ngram_size < 2 || c.ngram_size > 8 { return false; }
     if c.heads_per_ngram < 1 || c.heads_per_ngram > 16 { return false; }
     if c.vocab_size < 1 || c.vocab_size > 1048576 { return false; }
@@ -39,11 +39,11 @@ q4_ple_hash_valid :: (c: Q4PleHashConfig) -> bool #effects(all) {
     return c.image_token_id >= 0 && c.image_token_id < c.vocab_size;
 }
 
-q4_ple_n_heads :: (c: Q4PleHashConfig) -> int #effects(all) {
+q4_ple_n_heads :: (c: Q4PleHashConfig) -> int #effects(computes, traps) {
     return (c.ngram_size - 1) * c.heads_per_ngram;
 }
 
-q4_ple_heads_valid :: (n_heads: int, head_offsets: [] const u32, head_vocab_sizes: [] const u32) -> bool #effects(all) {
+q4_ple_heads_valid :: (n_heads: int, head_offsets: [] const u32, head_vocab_sizes: [] const u32) -> bool #effects(reads, traps) {
     if head_offsets.count != n_heads || head_vocab_sizes.count != n_heads { return false; }
     for h: 0..<n_heads {
         if head_vocab_sizes[h] == 0 || u64(head_offsets[h]) + u64(head_vocab_sizes[h]) > 2147483647 {
@@ -120,12 +120,12 @@ q4_ple_hash :: (cfg: Q4PleHashConfig, multipliers: [] const u64, head_offsets: [
     return Q4PleHashResult.{written = total_rows};
 }
 
-q4_ple_data_status :: (a: [] const f32) -> Q4PleStatus #effects(all) {
+q4_ple_data_status :: (a: [] const f32) -> Q4PleStatus #effects(reads, writes, traps) {
     for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4PleStatus.number; } }
     return Q4PleStatus.ok;
 }
 
-q4_ple_gather_valid :: (table_rows: int, head_dim: int, count: int, scale: f32) -> bool #effects(all) {
+q4_ple_gather_valid :: (table_rows: int, head_dim: int, count: int, scale: f32) -> bool #effects(reads, writes, traps) {
     if table_rows < 1 || table_rows > 1048576 || head_dim < 1 || head_dim > 1024 || count < 1 || count > 262144 {
         return false;
     }
@@ -160,22 +160,22 @@ q4_ple_gather :: (table_rows: int, head_dim: int, count: int, scale: f32,
     return Q4PleResult.{written = total};
 }
 
-q4_ple_valid :: (s: Q4PleShape) -> bool #effects(all) {
+q4_ple_valid :: (s: Q4PleShape) -> bool #effects(reads, writes, traps) {
     if !q4_hc_stream_valid(s.hc, s.n_embd) { return false; }
     if s.ple_dim < 1 || s.ple_dim > 8192 { return false; }
     if s.conv_kernel < 2 || s.conv_kernel > 8 || s.ngram_size < 2 || s.ngram_size > 8 { return false; }
     return psionic_tensor_finite_bits(f32_bits(s.eps)) && s.eps > 0;
 }
 
-q4_ple_hist_steps :: (s: Q4PleShape) -> int #effects(all) {
+q4_ple_hist_steps :: (s: Q4PleShape) -> int #effects(computes, traps) {
     return (s.conv_kernel - 1) * s.ngram_size;
 }
 
-q4_ple_hist_count :: (s: Q4PleShape) -> int #effects(all) {
+q4_ple_hist_count :: (s: Q4PleShape) -> int #effects(computes, traps) {
     return s.hc * s.n_embd * q4_ple_hist_steps(s);
 }
 
-q4_ple_weights_valid :: (s: Q4PleShape, w: Q4PleWeights) -> bool #effects(all) {
+q4_ple_weights_valid :: (s: Q4PleShape, w: Q4PleWeights) -> bool #effects(computes, traps) {
     hc_dim := s.hc * s.n_embd;
     return w.ple_key.count == hc_dim * s.ple_dim &&
            w.ple_value.count == s.n_embd * s.ple_dim &&
@@ -185,7 +185,7 @@ q4_ple_weights_valid :: (s: Q4PleShape, w: Q4PleWeights) -> bool #effects(all) {
            w.ple_conv1d.count == hc_dim * s.conv_kernel;
 }
 
-q4_ple_work_count :: (s: Q4PleShape, tokens: int) -> int #effects(all) {
+q4_ple_work_count :: (s: Q4PleShape, tokens: int) -> int #effects(computes, traps) {
     hc_dim := s.hc * s.n_embd;
     // Per-token scratch: key_raw(hc_dim), key(hc_dim), val(n_embd), query(hc_dim)
     // Batch scratch: gated(T*hc_dim), norm(T*hc_dim), next_hist(hist_count), out_stage(T*hc_dim)

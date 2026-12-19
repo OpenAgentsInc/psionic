@@ -2,18 +2,18 @@
 // Zero `matmul2d` cooperative-tensor register pressure (`< 32` GPRs/thread -> max TG occupancy),
 // zero-SRAM warp `Q8_1` quantization, SRAM `lo` Hyper-Connections, and `4x-16x` register reuse!
 
-q4_m5_pack4_s32 :: (q0:s32, q1:s32, q2:s32, q3:s32) -> u32 #effects(all) {
+q4_m5_pack4_s32 :: (q0:s32, q1:s32, q2:s32, q3:s32) -> u32 #effects(computes, traps) {
     return (cast,trunc(u32)q0 & 255) | ((cast,trunc(u32)q1 & 255) << 8) |
            ((cast,trunc(u32)q2 & 255) << 16) | ((cast,trunc(u32)q3 & 255) << 24);
 }
 
 // Branchless zero-borrow SWAR unpack of `int4b_format` `u32` (8 signed 4-bit nibbles) -> two linear `s8x4` `u32` words!
-q4_m5_i4_lo4_s8 :: (w8:u32) -> u32 #effects(all) {
+q4_m5_i4_lo4_s8 :: (w8:u32) -> u32 #effects(computes, traps) {
     u := (w8 & 0x0000000f) | ((w8 & 0x000000f0) << 4) | ((w8 & 0x00000f00) << 8) | ((w8 & 0x0000f000) << 12);
     return u | ((u & 0x08080808) * 30);
 }
 
-q4_m5_i4_hi4_s8 :: (w8:u32) -> u32 #effects(all) {
+q4_m5_i4_hi4_s8 :: (w8:u32) -> u32 #effects(computes, traps) {
     h := w8 >> 16;
     u := (h & 0x0000000f) | ((h & 0x000000f0) << 4) | ((h & 0x00000f00) << 8) | ((h & 0x0000f000) << 12);
     return u | ((u & 0x08080808) * 30);

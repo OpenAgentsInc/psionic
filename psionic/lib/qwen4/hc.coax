@@ -6,40 +6,40 @@ Q4HcStatus :: enum u8 { ok; shape; capacity; alias; number; arithmetic; }
 Q4HcShape :: struct { n_embd: int; hc: int; hc_lowrank: int; eps: f32; }
 Q4HcResult :: struct { status: Q4HcStatus; written: int; }
 
-q4_hc_stream_valid :: (hc: int, n_embd: int) -> bool #effects(all) {
+q4_hc_stream_valid :: (hc: int, n_embd: int) -> bool #effects(computes) {
     return hc >= 2 && hc <= 8 && n_embd >= 1 && n_embd <= 8192;
 }
 
-q4_hc_tokens_valid :: (tokens: int) -> bool #effects(all) {
+q4_hc_tokens_valid :: (tokens: int) -> bool #effects(computes) {
     return tokens >= 1 && tokens <= 16384;
 }
 
-q4_hc_valid :: (s: Q4HcShape) -> bool #effects(all) {
+q4_hc_valid :: (s: Q4HcShape) -> bool #effects(reads, writes, traps) {
     if !q4_hc_stream_valid(s.hc, s.n_embd) { return false; }
     if s.hc_lowrank < 1 || s.hc_lowrank > 1024 { return false; }
     return psionic_tensor_finite_bits(f32_bits(s.eps)) && s.eps > 0;
 }
 
-q4_hc_dim :: (s: Q4HcShape) -> int #effects(all) { return s.hc * s.n_embd; }
+q4_hc_dim :: (s: Q4HcShape) -> int #effects(computes, traps) { return s.hc * s.n_embd; }
 
-q4_hc_mix_work_count :: (s: Q4HcShape, tokens: int, has_inject: bool) -> int #effects(all) {
+q4_hc_mix_work_count :: (s: Q4HcShape, tokens: int, has_inject: bool) -> int #effects(computes, traps) {
     hc_dim := q4_hc_dim(s);
     inj := ifx has_inject then tokens * s.hc else 0;
     return 2 * hc_dim + s.hc_lowrank + tokens * s.n_embd + inj;
 }
 
-q4_hc_data_status :: (a: [] const f32) -> Q4HcStatus #effects(all) {
+q4_hc_data_status :: (a: [] const f32) -> Q4HcStatus #effects(reads, writes, traps) {
     for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4HcStatus.number; } }
     return Q4HcStatus.ok;
 }
 
-q4_hc_put :: (value: f64, a: [] f32, i: int) -> bool #effects(all) {
+q4_hc_put :: (value: f64, a: [] f32, i: int) -> bool #effects(reads, writes, traps) {
     if !psionic_ops_fits_f32(value) { return false; }
     a[i] = f32(value);
     return true;
 }
 
-q4_hc_sigmoid :: (x: f64) -> f64 #effects(all) {
+q4_hc_sigmoid :: (x: f64) -> f64 #effects(computes) {
     e := exp(-abs(x));
     return exp((x - abs(x)) / 2) / (1 + e);
 }

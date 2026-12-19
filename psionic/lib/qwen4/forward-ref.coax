@@ -125,7 +125,7 @@ Q4ModelLayout :: struct {
     total: int;
 }
 
-q4_fwd_hc_status :: (s: Q4HcStatus) -> Q4ForwardStatus #effects(all) {
+q4_fwd_hc_status :: (s: Q4HcStatus) -> Q4ForwardStatus #effects(computes, traps) {
     t := [6] Q4ForwardStatus.[
         Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
         Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
@@ -133,7 +133,7 @@ q4_fwd_hc_status :: (s: Q4HcStatus) -> Q4ForwardStatus #effects(all) {
     return t[int(cast(u8) s)];
 }
 
-q4_fwd_ple_status :: (s: Q4PleStatus) -> Q4ForwardStatus #effects(all) {
+q4_fwd_ple_status :: (s: Q4PleStatus) -> Q4ForwardStatus #effects(computes, traps) {
     t := [8] Q4ForwardStatus.[
         Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity, Q4ForwardStatus.alias,
         Q4ForwardStatus.token, Q4ForwardStatus.index, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
@@ -141,7 +141,7 @@ q4_fwd_ple_status :: (s: Q4PleStatus) -> Q4ForwardStatus #effects(all) {
     return t[int(cast(u8) s)];
 }
 
-q4_fwd_delta_status :: (s: Q4DeltaStatus) -> Q4ForwardStatus #effects(all) {
+q4_fwd_delta_status :: (s: Q4DeltaStatus) -> Q4ForwardStatus #effects(computes, traps) {
     t := [6] Q4ForwardStatus.[
         Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
         Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
@@ -149,7 +149,7 @@ q4_fwd_delta_status :: (s: Q4DeltaStatus) -> Q4ForwardStatus #effects(all) {
     return t[int(cast(u8) s)];
 }
 
-q4_fwd_attn_status :: (s: Q4AttnStatus) -> Q4ForwardStatus #effects(all) {
+q4_fwd_attn_status :: (s: Q4AttnStatus) -> Q4ForwardStatus #effects(computes, traps) {
     t := [7] Q4ForwardStatus.[
         Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
         Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.mask, Q4ForwardStatus.arithmetic
@@ -157,7 +157,7 @@ q4_fwd_attn_status :: (s: Q4AttnStatus) -> Q4ForwardStatus #effects(all) {
     return t[int(cast(u8) s)];
 }
 
-q4_fwd_moe_status :: (s: Q4MoeStatus) -> Q4ForwardStatus #effects(all) {
+q4_fwd_moe_status :: (s: Q4MoeStatus) -> Q4ForwardStatus #effects(computes, traps) {
     t := [6] Q4ForwardStatus.[
         Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
         Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
@@ -165,7 +165,7 @@ q4_fwd_moe_status :: (s: Q4MoeStatus) -> Q4ForwardStatus #effects(all) {
     return t[int(cast(u8) s)];
 }
 
-q4_default_topology :: (n_layers: int, full_attn_interval: int, ple_layer: int) -> Q4Topology #effects(all) {
+q4_default_topology :: (n_layers: int, full_attn_interval: int, ple_layer: int) -> Q4Topology #effects(computes, traps) {
     top: Q4Topology;
     if n_layers < 1 || n_layers > 48 || full_attn_interval < 1 { return top; }
     for il: 0..<n_layers {
@@ -175,7 +175,7 @@ q4_default_topology :: (n_layers: int, full_attn_interval: int, ple_layer: int) 
     return top;
 }
 
-q4_layer_hc_weights_valid :: (s: Q4HcShape, w: Q4LayerHcWeights) -> bool #effects(all) {
+q4_layer_hc_weights_valid :: (s: Q4HcShape, w: Q4LayerHcWeights) -> bool #effects(computes, traps) {
     hc_dim := q4_hc_dim(s);
     down_len := s.hc_lowrank * hc_dim;
     inj_len := s.hc * hc_dim;
@@ -189,7 +189,7 @@ q4_layer_hc_weights_valid :: (s: Q4HcShape, w: Q4LayerHcWeights) -> bool #effect
            w.hc_ffn_inject.count == inj_len;
 }
 
-q4_block_valid :: (b: Q4BlockShape) -> bool #effects(all) {
+q4_block_valid :: (b: Q4BlockShape) -> bool #effects(reads, writes, traps) {
     if b.is_ple && !b.is_recurrent { return false; }
     if !q4_hc_valid(b.hc) || !q4_moe_valid(b.moe) || b.moe.n_embd != b.hc.n_embd { return false; }
     if b.is_ple && (!q4_ple_valid(b.ple) || b.ple.n_embd != b.hc.n_embd || b.ple.hc != b.hc.hc) {
@@ -201,14 +201,14 @@ q4_block_valid :: (b: Q4BlockShape) -> bool #effects(all) {
     return q4_attn_valid(b.attn) && b.attn.n_embd == b.hc.n_embd;
 }
 
-q4_block_weights_valid :: (b: Q4BlockShape, w: Q4BlockWeights) -> bool #effects(all) {
+q4_block_weights_valid :: (b: Q4BlockShape, w: Q4BlockWeights) -> bool #effects(computes, traps) {
     if !q4_layer_hc_weights_valid(b.hc, w.hc) || !q4_moe_weights_valid(b.moe, w.moe) { return false; }
     if b.is_ple && !q4_ple_weights_valid(b.ple, w.ple) { return false; }
     if b.is_recurrent { return q4_delta_weights_valid(b.delta, w.delta); }
     return q4_attn_weights_valid(b.attn, w.attn);
 }
 
-q4_block_layout :: (b: Q4BlockShape, past_len: int, tokens: int) -> Q4BlockLayout #effects(all) {
+q4_block_layout :: (b: Q4BlockShape, past_len: int, tokens: int) -> Q4BlockLayout #effects(computes, traps) {
     hc_dim := q4_hc_dim(b.hc);
     res_len := tokens * hc_dim;
     embd_len := tokens * b.hc.n_embd;
@@ -242,7 +242,7 @@ q4_block_layout :: (b: Q4BlockShape, past_len: int, tokens: int) -> Q4BlockLayou
     return l;
 }
 
-q4_block_work_count :: (b: Q4BlockShape, past_len: int, tokens: int) -> int #effects(all) {
+q4_block_work_count :: (b: Q4BlockShape, past_len: int, tokens: int) -> int #effects(computes, traps) {
     return q4_block_layout(b, past_len, tokens).total;
 }
 
@@ -349,26 +349,26 @@ q4_block_forward :: (b: Q4BlockShape, past_len: int, tokens: int, has_sel: bool,
     return Q4ForwardResult.{written = res_len, next_past_len = next_p};
 }
 
-q4_model_ple_count :: (s: Q4ModelShape) -> int #effects(all) {
+q4_model_ple_count :: (s: Q4ModelShape) -> int #effects(computes, traps) {
     n := 0;
     for il: 0..<s.n_layers { if s.is_ple[il] { n += 1; } }
     return n;
 }
 
-q4_model_recr_count :: (s: Q4ModelShape) -> int #effects(all) {
+q4_model_recr_count :: (s: Q4ModelShape) -> int #effects(computes, traps) {
     n := 0;
     for il: 0..<s.n_layers { if s.is_recurrent[il] { n += 1; } }
     return n;
 }
 
-q4_model_block_shape :: (s: Q4ModelShape, il: int) -> Q4BlockShape #effects(all) {
+q4_model_block_shape :: (s: Q4ModelShape, il: int) -> Q4BlockShape #effects(computes, traps) {
     return Q4BlockShape.{
         hc = s.hc, ple = s.ple, delta = s.delta, attn = s.attn, moe = s.moe,
         is_recurrent = s.is_recurrent[il], is_ple = s.is_ple[il]
     };
 }
 
-q4_model_valid :: (s: Q4ModelShape) -> bool #effects(all) {
+q4_model_valid :: (s: Q4ModelShape) -> bool #effects(reads, writes, traps) {
     if s.n_vocab < 1 || s.n_vocab > 1048576 || s.n_layers < 1 || s.n_layers > 48 { return false; }
     if !q4_hc_valid(s.hc) || !q4_delta_valid(s.delta) || s.delta.n_embd != s.hc.n_embd { return false; }
     if !q4_attn_valid(s.attn) || s.attn.n_embd != s.hc.n_embd { return false; }
@@ -389,7 +389,7 @@ q4_model_valid :: (s: Q4ModelShape) -> bool #effects(all) {
     return true;
 }
 
-q4_head_weights_valid :: (s: Q4ModelShape, head: Q4HeadWeights) -> bool #effects(all) {
+q4_head_weights_valid :: (s: Q4ModelShape, head: Q4HeadWeights) -> bool #effects(reads, traps) {
     hc_dim := q4_hc_dim(s.hc);
     down_len := s.hc.hc_lowrank * hc_dim;
     emb_table_len := s.n_vocab * s.hc.n_embd;
@@ -416,7 +416,7 @@ q4_head_weights_valid :: (s: Q4ModelShape, head: Q4HeadWeights) -> bool #effects
            head.ple_head_offsets.count == 0 && head.ple_head_vocab_sizes.count == 0;
 }
 
-q4_model_layout :: (s: Q4ModelShape, past_len: int, tokens: int) -> Q4ModelLayout #effects(all) {
+q4_model_layout :: (s: Q4ModelShape, past_len: int, tokens: int) -> Q4ModelLayout #effects(computes, traps) {
     n_ple := q4_model_ple_count(s);
     n_recr := q4_model_recr_count(s);
     n_plain_recr := n_recr - n_ple;
@@ -460,11 +460,11 @@ q4_model_layout :: (s: Q4ModelShape, past_len: int, tokens: int) -> Q4ModelLayou
     return l;
 }
 
-q4_model_work_count :: (s: Q4ModelShape, past_len: int, tokens: int) -> int #effects(all) {
+q4_model_work_count :: (s: Q4ModelShape, past_len: int, tokens: int) -> int #effects(computes, traps) {
     return q4_model_layout(s, past_len, tokens).total;
 }
 
-q4_model_i32_work_count :: (s: Q4ModelShape, tokens: int) -> int #effects(all) {
+q4_model_i32_work_count :: (s: Q4ModelShape, tokens: int) -> int #effects(computes, traps) {
     if q4_model_ple_count(s) == 0 { return 0; }
     return 2 * tokens * q4_ple_n_heads(s.ple_hash);
 }

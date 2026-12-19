@@ -2207,36 +2207,36 @@ Q4SpecController :: struct {
     }
 }
 
-q4_f32_finite :: (x:f32)->bool #effects(all) {
+q4_f32_finite :: (x:f32)->bool #effects(reads, writes, traps) {
     return ((f32_bits(x)>>23)&255)<255;
 }
 
-q4_f64_finite :: (x:f64)->bool #effects(all) {
+q4_f64_finite :: (x:f64)->bool #effects(reads, writes, traps) {
     return ((f64_bits(x)>>52)&2047)<2047;
 }
 
-q4_f32_slice_finite :: (xs:[]f32,n:int)->bool #effects(all) {
+q4_f32_slice_finite :: (xs:[]f32,n:int)->bool #effects(reads, writes, traps) {
     for i:0..<n {
         if !q4_f32_finite(xs[i]) {return false;}
     }
     return true;
 }
 
-q4_sigmoid_f64 :: (x:f64)->f64 #effects(all) {
+q4_sigmoid_f64 :: (x:f64)->f64 #effects(computes) {
     e:=exp(-abs(x));
     return exp((x-abs(x))/2.0)/(1.0+e);
 }
 
-q4_silu_f64 :: (x:f64)->f64 #effects(all) {
+q4_silu_f64 :: (x:f64)->f64 #effects(computes) {
     return x*q4_sigmoid_f64(x);
 }
 
-q4_kpool_div :: (n:int,kpool:int)->int #effects(all) {
+q4_kpool_div :: (n:int,kpool:int)->int #effects(computes, traps) {
     if kpool==0 {return 0;}
     return n/kpool;
 }
 
-q4_kpool_mod :: (n:int,kpool:int)->int #effects(all) {
+q4_kpool_mod :: (n:int,kpool:int)->int #effects(computes, traps) {
     if kpool==0 {return 0;}
     return n%kpool;
 }
@@ -3168,19 +3168,19 @@ mtp_verify_tree_lossless :: (
     return res;
 }
 
-q4_clamp_int :: (x:int,lo:int,hi:int)->int #effects(all) {
+q4_clamp_int :: (x:int,lo:int,hi:int)->int #effects(computes) {
     if x<lo {return lo;} // mutant: equivalent (x == lo returns lo in both branches)
     if x>hi {return hi;} // mutant: equivalent (x == hi returns hi in both branches)
     return x;
 }
 
-q4_clamp_f64 :: (x:f64,lo:f64,hi:f64)->f64 #effects(all) {
+q4_clamp_f64 :: (x:f64,lo:f64,hi:f64)->f64 #effects(computes) {
     if x<lo {return lo;} // mutant: equivalent (x == lo returns lo in both branches)
     if x>hi {return hi;} // mutant: equivalent (x == hi returns hi in both branches)
     return x;
 }
 
-q4_lookup_cap_valid :: (cap:int)->bool #effects(all) {
+q4_lookup_cap_valid :: (cap:int)->bool #effects(computes, traps) {
     s:=Q4_LOOKUP_MIN_CAP;
     for k:0..<16 {
         if cap==s {return true;}
@@ -3189,7 +3189,7 @@ q4_lookup_cap_valid :: (cap:int)->bool #effects(all) {
     return false;
 }
 
-q4_prompt_lookup_window_hash :: (tokens:[]s32,start:int,length:int)->u64 #export_c #effects(all) {
+q4_prompt_lookup_window_hash :: (tokens:[]s32,start:int,length:int)->u64 #export_c #effects(reads, writes, traps) {
     if start<0 || length<1 || start+length>tokens.count {
         return 0;
     }

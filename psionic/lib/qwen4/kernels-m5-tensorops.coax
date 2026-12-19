@@ -326,21 +326,21 @@ q4k_cvt_tf32_f16_rows_bits :: (
     }
 }
 
-q4_round_s8_i :: (x:f32) -> int #effects(all) {
+q4_round_s8_i :: (x:f32) -> int #effects(computes, traps) {
     q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
     if q > 127 { return 127; }
     if q < -127 { return -127; }
     return q;
 }
 
-q4_round_i4_sym :: (x:f32) -> u32 #effects(all) {
+q4_round_i4_sym :: (x:f32) -> u32 #effects(computes, traps) {
     q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
     if q > 7 { q = 7; }
     if q < -8 { q = -8; }
     return cast(u32)(q & 15);
 }
 
-q4_round_u4_asym :: (x:f32) -> u32 #effects(all) {
+q4_round_u4_asym :: (x:f32) -> u32 #effects(computes, traps) {
     q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
     if q > 15 { return 15; }
     if q < 0 { return 0; }
@@ -700,7 +700,7 @@ q4k_mm_i4b_8x64 :: (
     item:int, rows:int, cols:int, n_tok:int, has_dmin:int,
     w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
     x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(q4_rt_mm_i4b_8x64, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 63) >> 6;
     t0 := q4_udiv(item, r_tiles) * 8;
     r0 := q4_umod(item, r_tiles) * 64;
@@ -714,7 +714,7 @@ q4k_mm_i4b_64x64 :: (
     item:int, rows:int, cols:int, n_tok:int, has_dmin:int,
     w_qs:[]u8, w_ds:[]u16, w_mn:[]u16,
     x_qs:[]s8, x_ds:[]u16, x_sum:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(q4_rt_mm_i4b_64x64, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 63) >> 6;
     t0 := q4_udiv(item, r_tiles) * 64;
     r0 := q4_umod(item, r_tiles) * 64;
@@ -741,7 +741,7 @@ q4k_mm_i4b_128x64 :: (
 q4k_mm_q8s_m5_8x64 :: (
     item:int, rows:int, cols:int, n_tok:int,
     w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(q4_rt_mm_q8s_m5_8x64, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 63) >> 6;
     t0 := q4_udiv(item, r_tiles) * 8;
     r0 := q4_umod(item, r_tiles) * 64;
@@ -754,7 +754,7 @@ q4k_mm_q8s_m5_8x64 :: (
 q4k_mm_q8s_m5_64x64 :: (
     item:int, rows:int, cols:int, n_tok:int,
     w_qs:[]s8, w_ds:[]u16, x_qs:[]s8, x_ds:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(q4_rt_mm_q8s_m5_64x64, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 63) >> 6;
     t0 := q4_udiv(item, r_tiles) * 64;
     r0 := q4_umod(item, r_tiles) * 64;
