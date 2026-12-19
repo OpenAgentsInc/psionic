@@ -73,6 +73,15 @@ extern void qwen4_metal_trunk_quant_stats(const Qwen4Session *s,
                                           int *out_q8s4_tensors,
                                           int64_t *out_trunk_bytes);
 extern int qwen4_metal_prefill_chunk(const Qwen4Session *s);
+extern int qwen4_metal_ac01_verify_mm_mode(const Qwen4Session *s);
+extern int qwen4_metal_ac01_m5_mode(const Qwen4Session *s);
+extern int qwen4_metal_ac01_tensorops_ok(const Qwen4Session *s);
+extern int qwen4_metal_ac01_selftest_failed(const Qwen4Session *s);
+extern int qwen4_metal_ac01_run_selftest(int force_rerun, int *out_supported, int *out_skipped,
+                                         int *out_verified, int *out_fault_injected,
+                                         double *out_exec_ms, double *out_gpu_ms,
+                                         size_t *out_scratch_bytes, char *out_log, size_t out_log_cap);
+extern int qwen4_metal_ac01_test_adversarial_mm(int *out_cases, char *err, size_t err_bytes);
 
 #define CHECK(cond)                                                                     \
     do {                                                                                \
@@ -1256,6 +1265,180 @@ static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const ch
     return 0;
 }
 
+/* ---- Test 6 (AC-01 / psionic#1275): M5 Startup Self-Test (<=2.0 ms), Adversarial tf32->f16 0-ULP Parity, Default Verify & Fault-Injected Fallback ---- */
+
+static int test_ac01_m5_tensorops_and_fallback(const char *gguf_path, const char *kernel_path) {
+    char err[512] = {0};
+    char log_buf[512] = {0};
+    unsetenv("PSIONIC_METAL_SELFTEST_FORCE_FAIL");
+    unsetenv("QWEN4_M4_VERIFY_MM");
+    unsetenv("QWEN4_NO_M5");
+    setenv("QWEN4_DVOCAB", "0", 1);
+
+    int supported = 0, skipped = 0, verified = 0, fault_inj = 0;
+    double exec_ms = 0.0, gpu_ms = 0.0;
+    size_t scratch_b = 0;
+    CHECK(qwen4_metal_ac01_run_selftest(1, &supported, &skipped, &verified, &fault_inj,
+                                        &exec_ms, &gpu_ms, &scratch_b, log_buf, sizeof(log_buf)) == 0);
+    printf("[INFO] AC-01 startup self-test: supported=%d skipped=%d verified=%d exec=%.3f ms gpu=%.3f ms scratch=%.1f KiB (%s)\n",
+           supported, skipped, verified, exec_ms, gpu_ms, (double)scratch_b / 1024.0, log_buf);
+    if (skipped) {
+        printf("[SKIP] Non-M5 Metal device; skipping M5 tensor-op checks cleanly.\n");
+        unsetenv("QWEN4_DVOCAB");
+        return 0;
+    }
+#if defined(__SANITIZE_ADDRESS__)
+    const double exec_cap_ms = 20.0;
+#else
+    const double exec_cap_ms = (getenv("MTL_DEBUG_LAYER") && atoi(getenv("MTL_DEBUG_LAYER")) != 0) ? 10.0 : 2.0;
+#endif
+    CHECK(supported == 1 && verified == 1 && fault_inj == 0);
+    CHECK(exec_ms <= exec_cap_ms);
+    CHECK(gpu_ms <= 2.0);
+    CHECK(scratch_b > 0 && scratch_b <= 4u * 1024u * 1024u);
+
+    int adv_cases = 0;
+    if (qwen4_metal_ac01_test_adversarial_mm(&adv_cases, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qwen4_metal_ac01_test_adversarial_mm failed: %s\n", err);
+        return 1;
+    }
+    CHECK(adv_cases == 28);
+    printf("[PASS] AC-01 adversarial tf32->f16 + outlier f32 tile fallback + NaN/Inf refusal: %d/28 0-ULP cases exact\n",
+           adv_cases);
+
+    /* Case A: Default env (no QWEN4_M4_VERIFY_MM override) enables use_m4_verify_mm == 2 & m5_mode == 1 */
+    Qwen4SessionOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.gguf_path = gguf_path;
+    opts.kernel_path = kernel_path;
+    opts.max_ctx = 64;
+    opts.draft_k = 2;
+    opts.prefix_slots = 0;
+    opts.no_dflash = 1;
+
+    Qwen4Session *s = NULL;
+    CHECK(qwen4_session_open(&opts, &s, err, sizeof(err)) == 0 && s != NULL);
+    CHECK(qwen4_allocated_bytes(s) <= 512LL * 1024LL * 1024LL);
+    CHECK(qwen4_metal_ac01_tensorops_ok(s) == 1);
+    CHECK(qwen4_metal_ac01_selftest_failed(s) == 0);
+    CHECK(qwen4_metal_ac01_m5_mode(s) == 1);
+    CHECK(qwen4_metal_ac01_verify_mm_mode(s) == 2);
+
+    Qwen4SampleParams gsp;
+    memset(&gsp, 0, sizeof(gsp));
+    gsp.temperature = 0.0f;
+
+    int32_t prompt20[20];
+    for (int i = 0; i < 20; i++) prompt20[i] = 50 + (i * 5) % 150;
+    int32_t ref_toks[12];
+    CHECK(qwen4_prefill(s, prompt20, 20, 1) == 0);
+    ref_toks[0] = qwen4_sample(s, &gsp, NULL);
+    for (int i = 1; i < 12; i++) {
+        CHECK(qwen4_step(s, ref_toks[i - 1], 1) == 0);
+        ref_toks[i] = qwen4_sample(s, &gsp, NULL);
+    }
+
+    qwen4_session_reset(s);
+    CHECK(qwen4_prefill(s, prompt20, 20, 1) == 0);
+    int32_t ext7[7], acc[8] = {0}, bonus = -1;
+    for (int i = 0; i < 7; i++) ext7[i] = ref_toks[1 + i];
+    CHECK(qwen4_step_mtp_ext(s, ref_toks[0], 7, 0, ext7, 7, 1,
+                             NULL, NULL, &gsp, NULL, acc, &bonus, NULL, NULL) == 7);
+    for (int i = 0; i < 7; i++) CHECK(acc[i] == ref_toks[1 + i]);
+    CHECK(bonus == ref_toks[8]);
+    qwen4_session_close(s);
+    printf("[PASS] AC-01 default M5 verify_mm=2 + T=20 tf32->f16 prefill + T=8 verify: 8/8 exact greedy parity\n");
+
+    /* Case B: Explicit QWEN4_M4_VERIFY_MM=0 kill-switch disables M4 verify while preserving session open */
+    setenv("QWEN4_M4_VERIFY_MM", "0", 1);
+    Qwen4Session *s_ks = NULL;
+    CHECK(qwen4_session_open(&opts, &s_ks, err, sizeof(err)) == 0 && s_ks != NULL);
+    CHECK(qwen4_metal_ac01_tensorops_ok(s_ks) == 1);
+    CHECK(qwen4_metal_ac01_verify_mm_mode(s_ks) == 0);
+    qwen4_session_close(s_ks);
+    unsetenv("QWEN4_M4_VERIFY_MM");
+    printf("[PASS] AC-01 QWEN4_M4_VERIFY_MM=0 kill-switch respected (verify_mm=0)\n");
+
+    /* Case C: PSIONIC_METAL_SELFTEST_FORCE_FAIL=1 disables ONLY tensor-op route and runs simdgroup fallback end-to-end */
+    setenv("PSIONIC_METAL_SELFTEST_FORCE_FAIL", "1", 1);
+    CHECK(qwen4_metal_ac01_run_selftest(0, &supported, &skipped, &verified, &fault_inj,
+                                        &exec_ms, &gpu_ms, &scratch_b, log_buf, sizeof(log_buf)) == 0);
+    CHECK(verified == 0 && fault_inj == 1);
+    CHECK(exec_ms <= exec_cap_ms);
+    CHECK(gpu_ms <= 2.0);
+    CHECK(strstr(log_buf, "FAILED") != NULL);
+    printf("[INFO] AC-01 fault-injected self-test log: %s\n", log_buf);
+
+    Qwen4Session *s_fb = NULL;
+    CHECK(qwen4_session_open(&opts, &s_fb, err, sizeof(err)) == 0 && s_fb != NULL);
+    CHECK(qwen4_allocated_bytes(s_fb) <= 512LL * 1024LL * 1024LL);
+    CHECK(qwen4_metal_ac01_tensorops_ok(s_fb) == 0);
+    CHECK(qwen4_metal_ac01_selftest_failed(s_fb) == 1);
+    CHECK(qwen4_metal_ac01_m5_mode(s_fb) == 0);
+    CHECK(qwen4_metal_ac01_verify_mm_mode(s_fb) == 0);
+
+    CHECK(qwen4_prefill(s_fb, prompt20, 20, 1) == 0);
+    int32_t fb_toks[12];
+    fb_toks[0] = qwen4_sample(s_fb, &gsp, NULL);
+    for (int i = 1; i < 12; i++) {
+        CHECK(qwen4_step(s_fb, fb_toks[i - 1], 1) == 0);
+        fb_toks[i] = qwen4_sample(s_fb, &gsp, NULL);
+    }
+
+    /* Verify T=20 batched fallback prefill matches sequential T=1 fallback decode on identical GGUF weights */
+    qwen4_session_reset(s_fb);
+    setenv("QWEN4_NO_WY_GDN", "1", 1);
+    CHECK(qwen4_prefill(s_fb, prompt20, 20, 1) == 0);
+    unsetenv("QWEN4_NO_WY_GDN");
+    int V_fb = qwen4_session_vocab_size(s_fb);
+    float *lg_fb_pf = (float *)malloc((size_t)V_fb * sizeof(float));
+    CHECK(lg_fb_pf != NULL);
+    memcpy(lg_fb_pf, qwen4_logits(s_fb), (size_t)V_fb * sizeof(float));
+    int32_t arg_fb_pf = qwen4_sample(s_fb, &gsp, NULL);
+
+    qwen4_session_reset(s_fb);
+    CHECK(qwen4_prefill(s_fb, prompt20, 1, 0) == 0);
+    for (int i = 1; i < 20; i++) {
+        CHECK(qwen4_step(s_fb, prompt20[i], (i == 19) ? 1 : 0) == 0);
+    }
+    int32_t arg_fb_sq = qwen4_sample(s_fb, &gsp, NULL);
+    const float *lg_fb_sq = qwen4_logits(s_fb);
+    float max_fb_diff = 0.0f;
+    for (int i = 0; i < V_fb; i++) {
+        float d = fabsf(lg_fb_pf[i] - lg_fb_sq[i]);
+        if (d > max_fb_diff) max_fb_diff = d;
+    }
+    free(lg_fb_pf);
+    printf("[PASS] AC-01 fallback T=20 prefill vs sequential T=1: max_logit_diff=%.3e argmax=(%d==%d)\n",
+           (double)max_fb_diff, arg_fb_pf, arg_fb_sq);
+    CHECK(max_fb_diff <= 2.0e-3f && arg_fb_pf == arg_fb_sq);
+
+    qwen4_session_reset(s_fb);
+    CHECK(qwen4_prefill(s_fb, prompt20, 20, 1) == 0);
+    int32_t fb_mtp[16];
+    int n_fb = 0;
+    fb_mtp[n_fb++] = qwen4_sample(s_fb, &gsp, NULL);
+    while (n_fb < 12) {
+        int32_t fb_acc[8] = {0}, fb_bon = 0;
+        int na = qwen4_step_mtp_ext(s_fb, fb_mtp[n_fb - 1], 2, 1, NULL, 0, 0,
+                                    NULL, NULL, &gsp, NULL, fb_acc, &fb_bon, NULL, NULL);
+        CHECK(na >= 0);
+        for (int j = 0; j < na && n_fb < 12; j++) fb_mtp[n_fb++] = fb_acc[j];
+        if (n_fb < 12) fb_mtp[n_fb++] = fb_bon;
+    }
+    for (int i = 0; i < 12; i++) CHECK(fb_mtp[i] == fb_toks[i]);
+    qwen4_session_close(s_fb);
+
+    unsetenv("PSIONIC_METAL_SELFTEST_FORCE_FAIL");
+    CHECK(qwen4_metal_ac01_run_selftest(0, &supported, &skipped, &verified, &fault_inj,
+                                        &exec_ms, &gpu_ms, &scratch_b, log_buf, sizeof(log_buf)) == 0);
+    CHECK(verified == 1 && fault_inj == 0);
+    printf("[PASS] AC-01 PSIONIC_METAL_SELFTEST_FORCE_FAIL=1 fallback: 0 crashes, 12/12 greedy parity (T=20 prefill + T=1 + MTP K=2), cleanly restored\n");
+
+    unsetenv("QWEN4_DVOCAB");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *kernel_path = (argc > 1) ? argv[1] : "/tmp/oa-rc09-metal/build/qwen4-kernels.metal";
     const char *tmp_dir     = (argc > 2) ? argv[2] : "/tmp/oa-rc09-metal/synth";
@@ -1298,6 +1481,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         unlink(g2_path);
+    }
+
+    if (part == 0 || part == 4) {
+        printf("=== AC-01 Part 4: M5 Startup Self-Test, Bit-Exact tf32->f16 matmul2d & Fault Fallback ===\n");
+        CHECK(write_synthetic_qwen4_gguf(g1_path, 1) == 0);
+        if (test_ac01_m5_tensorops_and_fallback(g1_path, kernel_path) != 0) {
+            unlink(g1_path);
+            return 1;
+        }
+        unlink(g1_path);
     }
 
     printf("=== ALL RC-09 METAL 4 UNIT & GPU ORACLE CHECKS PASSED ===\n");

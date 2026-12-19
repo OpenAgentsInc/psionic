@@ -1,5 +1,330 @@
-// M5 Neural Accelerator (`int8 * int4b_format`, `int8 * int8`, and `am_matmul_f16_tile`)
+// M5 Neural Accelerator (`int8 * int4b_format`, `int8 * int8`, `am_matmul_f16_tile`, and
+// bit-exact power-of-two row-scaled `tf32 -> f16` `matmul2d` + outlier `f32` fallback)
 // unified `GK = 32` repackers, `Q8_1` activation quantizers, dense/MoE GEMMs, WY-64, and QSA kernels.
+
+// ---- AC-01 (`psionic#1275`): Pure `#effects(computes)` `tf32 -> f16` Row-Scaler Reference ----
+
+m5_tf32_bits :: (bits:u32) -> u32 #effects(computes) {
+    return bits & 0xFFFFE000;
+}
+
+m5_u32_is_finite :: (bits:u32) -> bool #effects(computes) {
+    return (bits & 0x7F800000) != 0x7F800000;
+}
+
+m5_u32_is_nan :: (bits:u32) -> bool #effects(computes) {
+    return (bits & 0x7FFFFFFF) > 0x7F800000;
+}
+
+m5_f32_is_finite :: (x:f32) -> bool #effects(computes) {
+    return x == x && abs(x) <= 340282346638528859811704183484516925440.0f32;
+}
+
+m5_f32_is_nan :: (x:f32) -> bool #effects(computes) {
+    return !(x == x);
+}
+
+// Pure `#effects(computes)` `tf32` truncation (`as_type<uint>(x) & 0xFFFFE000u`, round toward zero).
+m5_tf32 :: (x:f32) -> f32 #effects(computes) {
+    if !m5_f32_is_finite(x) || x == 0.0f32 { return x; }
+    ax := abs(x);
+    if ax < 1.1754943508222875e-38f32 {
+        // Subnormal binary32 (`raw_exp == 0`): top 10 mantissa bits (`bits 13..22`) have unit `2^-136`.
+        sub_s := (ax * 18446744073709551616.0f32) * 18446744073709551616.0f32 * 256.0f32;
+        sub_f := ((floor(sub_s) * 0.00390625f32) * 5.4210108624275221700372640043497085571289e-20f32) * 5.4210108624275221700372640043497085571289e-20f32;
+        return ifx x < 0.0f32 then (0.0f32 - sub_f) else sub_f;
+    }
+    a := ax;
+    inv0:f32 = 1.0f32;
+    inv1:f32 = 1.0f32;
+    inv2:f32 = 1.0f32;
+    mul0:f32 = 1.0f32;
+    mul1:f32 = 1.0f32;
+    mul2:f32 = 1.0f32;
+    if a >= 18446744073709551616.0f32 { a = a * 5.4210108624275221700372640043497085571289e-20f32; inv0 = 18446744073709551616.0f32; }
+    if a >= 18446744073709551616.0f32 { a = a * 5.4210108624275221700372640043497085571289e-20f32; inv1 = 18446744073709551616.0f32; }
+    if a >= 4294967296.0f32 { a = a * 2.3283064365386962890625e-10f32; inv2 = inv2 * 4294967296.0f32; }
+    if a >= 65536.0f32 { a = a * 0.0000152587890625f32; inv2 = inv2 * 65536.0f32; }
+    if a >= 256.0f32 { a = a * 0.00390625f32; inv2 = inv2 * 256.0f32; }
+    if a >= 16.0f32 { a = a * 0.0625f32; inv2 = inv2 * 16.0f32; }
+    if a >= 4.0f32 { a = a * 0.25f32; inv2 = inv2 * 4.0f32; }
+    if a >= 2.0f32 { a = a * 0.5f32; inv2 = inv2 * 2.0f32; }
+    if a < 5.4210108624275221700372640043497085571289e-20f32 { a = a * 18446744073709551616.0f32; mul0 = 5.4210108624275221700372640043497085571289e-20f32; }
+    if a < 5.4210108624275221700372640043497085571289e-20f32 { a = a * 18446744073709551616.0f32; mul1 = 5.4210108624275221700372640043497085571289e-20f32; }
+    if a < 2.3283064365386962890625e-10f32 { a = a * 4294967296.0f32; mul2 = mul2 * 2.3283064365386962890625e-10f32; }
+    if a < 0.0000152587890625f32 { a = a * 65536.0f32; mul2 = mul2 * 0.0000152587890625f32; }
+    if a < 0.00390625f32 { a = a * 256.0f32; mul2 = mul2 * 0.00390625f32; }
+    if a < 0.0625f32 { a = a * 16.0f32; mul2 = mul2 * 0.0625f32; }
+    if a < 0.25f32 { a = a * 4.0f32; mul2 = mul2 * 0.25f32; }
+    if a < 0.5f32 { a = a * 2.0f32; mul2 = mul2 * 0.5f32; }
+    if a < 1.0f32 { a = a * 2.0f32; mul2 = mul2 * 0.5f32; }
+    qf := (((((floor(a * 1024.0f32) * 0.0009765625f32) * inv2) * inv0) * inv1) * mul2 * mul0) * mul1;
+    return ifx x < 0.0f32 then (0.0f32 - qf) else qf;
+}
+
+// IEEE 754 `frexp(amax, &e)` integer exponent `e` (returned as exact integer `f32`) such that
+// finite `amax > 0` lies in `[2^(e-1), 2^e)`; `0.0` otherwise.
+m5_frexp_exp :: (amax:f32) -> f32 #effects(computes) {
+    if !m5_f32_is_finite(amax) || amax <= 0.0f32 { return 0.0f32; }
+    a := amax;
+    e:f32 = 0.0f32;
+    if a >= 18446744073709551616.0f32 { a = a * 5.4210108624275221700372640043497085571289e-20f32; e = e + 64.0f32; }
+    if a >= 18446744073709551616.0f32 { a = a * 5.4210108624275221700372640043497085571289e-20f32; e = e + 64.0f32; }
+    if a >= 4294967296.0f32 { a = a * 2.3283064365386962890625e-10f32; e = e + 32.0f32; }
+    if a >= 65536.0f32 { a = a * 0.0000152587890625f32; e = e + 16.0f32; }
+    if a >= 256.0f32 { a = a * 0.00390625f32; e = e + 8.0f32; }
+    if a >= 16.0f32 { a = a * 0.0625f32; e = e + 4.0f32; }
+    if a >= 4.0f32 { a = a * 0.25f32; e = e + 2.0f32; }
+    if a >= 2.0f32 { a = a * 0.5f32; e = e + 1.0f32; }
+    if a >= 1.0f32 { a = a * 0.5f32; e = e + 1.0f32; }
+    if a < 5.4210108624275221700372640043497085571289e-20f32 { a = a * 18446744073709551616.0f32; e = e - 64.0f32; }
+    if a < 5.4210108624275221700372640043497085571289e-20f32 { a = a * 18446744073709551616.0f32; e = e - 64.0f32; }
+    if a < 2.3283064365386962890625e-10f32 { a = a * 4294967296.0f32; e = e - 32.0f32; }
+    if a < 0.0000152587890625f32 { a = a * 65536.0f32; e = e - 16.0f32; }
+    if a < 0.00390625f32 { a = a * 256.0f32; e = e - 8.0f32; }
+    if a < 0.0625f32 { a = a * 16.0f32; e = e - 4.0f32; }
+    if a < 0.25f32 { a = a * 4.0f32; e = e - 2.0f32; }
+    if a < 0.5f32 { a = a * 2.0f32; e = e - 1.0f32; }
+    if a < 0.5f32 { a = a * 2.0f32; e = e - 1.0f32; }
+    return e;
+}
+
+m5_clamp_shift :: (s:f32) -> f32 #effects(computes) {
+    if s < -100.0f32 { return -100.0f32; }
+    if s > 100.0f32 { return 100.0f32; }
+    return s;
+}
+
+// Row exponent shift `s = clamp(16 - e, -100, 100)` mapping `amax` into `[2^15, 2^16)`.
+m5_row_shift :: (e:f32) -> f32 #effects(computes) {
+    return m5_clamp_shift(16.0f32 - e);
+}
+
+m5_pow2_nonneg :: (k_in:f32) -> f32 #effects(computes) {
+    k := floor(k_in);
+    r:f32 = 1.0f32;
+    if k >= 64.0f32 { r = r * 18446744073709551616.0f32; k = k - 64.0f32; }
+    if k >= 32.0f32 { r = r * 4294967296.0f32; k = k - 32.0f32; }
+    if k >= 16.0f32 { r = r * 65536.0f32; k = k - 16.0f32; }
+    if k >= 8.0f32 { r = r * 256.0f32; k = k - 8.0f32; }
+    if k >= 4.0f32 { r = r * 16.0f32; k = k - 4.0f32; }
+    if k >= 2.0f32 { r = r * 4.0f32; k = k - 2.0f32; }
+    if k >= 1.0f32 { r = r * 2.0f32; }
+    return r;
+}
+
+// Exact IEEE 754 `ldexp(1.0f, -s) = 2^-s` for integer `s in [-100, 100]`.
+m5_undo_scale :: (s:f32) -> f32 #effects(computes) {
+    sc := floor(m5_clamp_shift(s));
+    if sc <= 0.0f32 { return m5_pow2_nonneg(0.0f32 - sc); }
+    return 1.0f32 / m5_pow2_nonneg(sc);
+}
+
+// Exact IEEE 754 `ldexp(x, s) = x * 2^s` for integer `s in [-100, 100]`.
+m5_ldexp_pow2 :: (x:f32, s:f32) -> f32 #effects(computes) {
+    sc := floor(m5_clamp_shift(s));
+    s1 := floor(sc * 0.5f32);
+    s2 := sc - s1;
+    p1 := ifx s1 >= 0.0f32 then m5_pow2_nonneg(s1) else (1.0f32 / m5_pow2_nonneg(0.0f32 - s1));
+    p2 := ifx s2 >= 0.0f32 then m5_pow2_nonneg(s2) else (1.0f32 / m5_pow2_nonneg(0.0f32 - s2));
+    return (x * p1) * p2;
+}
+
+// IEEE 754 binary32 -> binary16 round-to-nearest-even (`half(x)`).
+m5_f32_to_f16_rne :: (x:f32) -> u16 #effects(reads, writes, traps) {
+    b := f32_bits(x);
+    sign := (b >> 16) & 0x8000;
+    fexp := cast(int)((b >> 23) & 255);
+    fmant := b & 0x7FFFFF;
+    if fexp == 255 {
+        if fmant != 0 { return cast,trunc(u16)(sign | 0x7E00 | (fmant >> 13)); }
+        return cast,trunc(u16)(sign | 0x7C00);
+    }
+    hexp := fexp - 112;
+    if hexp >= 31 { return cast,trunc(u16)(sign | 0x7C00); }
+    if hexp <= 0 {
+        if hexp < -10 { return cast,trunc(u16)sign; }
+        full := 0x800000 | fmant;
+        sh_i := 14 - hexp;
+        if sh_i < 14 || sh_i > 24 { return cast,trunc(u16)sign; }
+        sh := cast(u32)sh_i;
+        sh_m1 := cast(u32)(sh_i - 1);
+        q := full >> sh;
+        rem_mask := (cast(u32)1 << sh) - 1;
+        half_way := cast(u32)1 << sh_m1;
+        rem := full & rem_mask;
+        inc := ifx (rem > half_way || (rem == half_way && (q & 1) != 0)) then cast(u32)1 else cast(u32)0;
+        return cast,trunc(u16)(sign | (q + inc));
+    }
+    hm := fmant >> 13;
+    rem := fmant & 0x1FFF;
+    inc := ifx (rem > 0x1000 || (rem == 0x1000 && (hm & 1) != 0)) then cast(u32)1 else cast(u32)0;
+    packed := (cast(u32)hexp << 10) + hm + inc;
+    return cast,trunc(u16)(sign | packed);
+}
+
+// IEEE 754 binary16 -> binary32 (`float(h)`).
+m5_f16_to_f32 :: (h:u16) -> f32 #effects(reads, writes, traps) {
+    u := cast(u32)h;
+    sign := (u & 0x8000) << 16;
+    hexp := (u >> 10) & 31;
+    hmant := u & 0x3FF;
+    if hexp == 0 {
+        if hmant == 0 { return f32_from_bits(sign); }
+        hb := 0;
+        for b:0..<10 {
+            sh_b := cast(u32)b;
+            if ((hmant >> sh_b) & 1) != 0 { hb = b; }
+        }
+        if hb < 0 || hb > 9 { return f32_from_bits(sign); }
+        sh := cast(u32)(10 - hb);
+        fm := ((hmant << sh) & 0x3FF) << 13;
+        fe := cast(u32)(103 + hb);
+        return f32_from_bits(sign | (fe << 23) | fm);
+    }
+    if hexp == 31 {
+        if hmant != 0 { return f32_from_bits(sign | 0x7FC00000 | (hmant << 13)); }
+        return f32_from_bits(sign | 0x7F800000);
+    }
+    fe := hexp + 112;
+    return f32_from_bits(sign | (fe << 23) | (hmant << 13));
+}
+
+m5_f16_is_normal :: (h:u16) -> bool #effects(computes) {
+    hexp_bits := h & 0x7C00;
+    return hexp_bits != 0 && hexp_bits != 0x7C00;
+}
+
+// Pure `#effects(computes)` exactness predicate for row-scaled `tf32 -> f16` `matmul2d`:
+// finite `x`, row `e <= 40` (`amax < 2^40`), and every nonzero `|x|` has `|tf32(x)| >= 2^-100`
+// and converts to a normal `f16` (`[2^-14, 65504]`) satisfying `f32(half(ldexp(tf32(x), s))) * 2^-s == tf32(x)` bit-for-bit.
+exact_in_f16_normal :: (x:f32, e:f32, s:f32) -> bool #effects(computes) {
+    if !m5_f32_is_finite(x) { return false; }
+    if e > 40.0f32 || s < -100.0f32 || s > 100.0f32 { return false; }
+    if x == 0.0f32 { return true; }
+    t := m5_tf32(x);
+    at := abs(t);
+    if at < 7.888609052210118e-31f32 { return false; }
+    ts := m5_ldexp_pow2(t, s);
+    ats := abs(ts);
+    if ats < 0.00006103515625f32 || ats > 65504.0f32 { return false; }
+    return (ts * m5_undo_scale(s)) == t;
+}
+
+// Bit-level `u32` counterpart accepting raw IEEE-754 bit patterns (including signaling/quiet NaN & +-Inf in `#test`).
+exact_in_f16_normal_bits :: (xb:u32, e:f32, s:f32) -> bool #effects(reads, writes, traps) {
+    if !m5_u32_is_finite(xb) { return false; }
+    return exact_in_f16_normal(f32_from_bits(xb), e, s);
+}
+
+// GPU / CPU row-scaler kernel: reduces row `amax` via `am_simd_max` + threadgroup max, writes scaled
+// `half` activations `xh[m * cols + c]`, undo factor `xs[m] = 2^-s`, and outlier fallback flag `xf[m]`.
+// Launch items = n_tok, lanes = 128, block = 128.
+q4k_cvt_tf32_f16_rows :: (
+    item:int, n_tok:int, cols:int,
+    x_f32:[]f32, xh_out:[]u16, xs_out:[]f32, xf_out:[]s32
+) #export_c #effects(all) {
+    sh_max:[128]f32 = ---;
+    sh_bad:[128]s32 = ---;
+    m := item;
+    if m < n_tok && cols > 0 {
+        base := m * cols;
+        steps := (cols + 127) >> 7;
+        for thread:0..<Q4_NT128 {
+            amax:f32 = 0.0f32;
+            nonfin:s32 = 0;
+            for k:0..<steps {
+                c := k * 128 + thread;
+                if c < cols {
+                    v := x_f32[base + c];
+                    if !m5_f32_is_finite(v) { nonfin = 1; }
+                    else {
+                        av := abs(v);
+                        if av > amax { amax = av; }
+                    }
+                }
+            }
+            sh_max[thread] = am_simd_max(amax);
+            sh_bad[thread] = nonfin;
+        }
+        row_amax:f32 = 0.0f32;
+        any_nonfin:s32 = 0;
+        for i:0..<128 {
+            if sh_max[i] > row_amax { row_amax = sh_max[i]; }
+            if sh_bad[i] != 0 { any_nonfin = 1; }
+        }
+        e := ifx (any_nonfin == 0 && row_amax > 0.0f32) then m5_frexp_exp(row_amax) else 0.0f32;
+        s := m5_row_shift(e);
+        row_bad_init:s32 = ifx (any_nonfin != 0 || e > 40.0f32) then 1 else 0;
+        for thread:0..<Q4_NT128 {
+            lbad:s32 = row_bad_init;
+            for k:0..<steps {
+                c := k * 128 + thread;
+                if c < cols {
+                    v := x_f32[base + c];
+                    if !m5_f32_is_finite(v) {
+                        xh_out[base + c] = 0x7E00;
+                        lbad = 1;
+                    } else {
+                        hv := m5_f32_to_f16_rne(m5_ldexp_pow2(m5_tf32(v), s));
+                        xh_out[base + c] = hv;
+                        if !exact_in_f16_normal(v, e, s) { lbad = 1; }
+                    }
+                }
+            }
+            sh_bad[thread] = lbad;
+        }
+        final_bad:s32 = 0;
+        for i:0..<128 {
+            if sh_bad[i] != 0 { final_bad = 1; }
+        }
+        for thread:0..<Q4_NT128 {
+            if thread == 0 {
+                xs_out[m] = m5_undo_scale(s);
+                xf_out[m] = final_bad;
+            }
+        }
+    }
+}
+
+// Bit-level row-scaler oracle accepting raw IEEE-754 `u32` words (including compile-time NaN/Inf patterns).
+q4k_cvt_tf32_f16_rows_bits :: (
+    item:int, n_tok:int, cols:int,
+    x_bits:[]u32, xh_out:[]u16, xs_out:[]f32, xf_out:[]s32
+) #effects(all) {
+    m := item;
+    if m < n_tok && cols > 0 {
+        base := m * cols;
+        row_amax:f32 = 0.0f32;
+        any_nonfin:s32 = 0;
+        for c:0..<cols {
+            ub := x_bits[base + c];
+            if !m5_u32_is_finite(ub) {
+                any_nonfin = 1;
+            } else {
+                av := abs(f32_from_bits(ub));
+                if av > row_amax { row_amax = av; }
+            }
+        }
+        e := ifx (any_nonfin == 0 && row_amax > 0.0f32) then m5_frexp_exp(row_amax) else 0.0f32;
+        s := m5_row_shift(e);
+        final_bad:s32 = ifx (any_nonfin != 0 || e > 40.0f32) then 1 else 0;
+        for c:0..<cols {
+            ub := x_bits[base + c];
+            if !m5_u32_is_finite(ub) {
+                xh_out[base + c] = 0x7E00;
+                final_bad = 1;
+            } else {
+                v := f32_from_bits(ub);
+                hv := m5_f32_to_f16_rne(m5_ldexp_pow2(m5_tf32(v), s));
+                xh_out[base + c] = hv;
+                if !exact_in_f16_normal(v, e, s) { final_bad = 1; }
+            }
+        }
+        xs_out[m] = m5_undo_scale(s);
+        xf_out[m] = final_bad;
+    }
+}
 
 q4_round_s8_i :: (x:f32) -> int #effects(all) {
     q := cast(int)(ifx x >= 0.0f32 then x + 0.5f32 else x - 0.5f32);
@@ -2097,4 +2422,206 @@ q4k_gdn_wy_scan64_m5 :: (
     }
     for i:0..<8576 { #assert abs(ro0[i] - ro1[i]) < 0.005f32; }
     for i:0..<16384 { #assert abs(st0[i] - st1[i]) < 0.005f32; }
+}
+
+#forall "AC-01: bit-exact tf32 -> f16 -> f32 round-trip across signs, exponents, and mantissas" sign:0..<2, exp_idx:0..<12, mant_idx:0..<8 {
+    exps := [12]int.[-99, -84, -50, -35, -15, -1, 0, 1, 15, 24, 38, 39];
+    mants := [8]u32.[0, 0x002000, 0x3FE000, 0x400000, 0x7FC000, 0x7FE000, 0x7FFFFF, 0x003FFF];
+    bexp := exps[exp_idx];
+    raw_exp := cast(u32)(bexp + 127);
+    sb := ifx sign != 0 then cast(u32)0x80000000 else cast(u32)0;
+    xb := sb | (raw_exp << 23) | mants[mant_idx];
+    x := f32_from_bits(xb);
+    e := m5_frexp_exp(abs(x));
+    #assert e == f32(bexp + 1);
+    s := m5_row_shift(e);
+    #assert exact_in_f16_normal(x, e, s);
+    #assert f32_bits(m5_tf32(x)) == m5_tf32_bits(xb);
+    hv := m5_f32_to_f16_rne(m5_ldexp_pow2(m5_tf32(x), s));
+    #assert m5_f16_is_normal(hv);
+    rt := m5_f16_to_f32(hv) * m5_undo_scale(s);
+    #assert f32_bits(rt) == m5_tf32_bits(xb);
+}
+
+#forall "AC-01: q4k_cvt_tf32_f16_rows unflagged rows reconstruct tf32(x) and f16 dot products bit-for-bit" seed:0..<32 #steps 80000000 {
+    cols := 132;
+    n_tok := 6;
+    x:[792]f32;
+    xb_arr:[792]u32;
+    xh:[792]u16;
+    xs:[6]f32;
+    xf:[6]s32;
+    wh:[132]u16;
+    for c:0..<cols {
+        wv := f32(((c * 13 + seed * 7 + 5) % 31) - 15) * 0.125f32;
+        wh[c] = m5_f32_to_f16_rne(wv);
+    }
+    for m:0..<n_tok {
+        mode := (seed + m) % 6;
+        for c:0..<cols {
+            k := ((seed * 37 + m * 19 + c * 11) % 29) - 14;
+            low_noise := cast(u32)((seed * 17 + c * 5 + m) & 0x1FFF);
+            if mode == 0 {
+                // Normal activation row around [-3.5, 3.5] with non-zero sub-tf32 bits.
+                v0 := f32(k) * 0.25f32;
+                vb := f32_bits(v0);
+                v := ifx (vb & 0x7FFFFFFF) == 0 then v0 else f32_from_bits(vb | low_noise);
+                x[m * cols + c] = v;
+                xb_arr[m * cols + c] = f32_bits(v);
+            } else if mode == 1 {
+                // Large valid dynamic range up to ~2^38..2^39.
+                scale_hi := f32_from_bits(cast(u32)(127 + 35) << 23);
+                v0 := f32(k) * scale_hi;
+                vb := f32_bits(v0);
+                v := ifx (vb & 0x7FFFFFFF) == 0 then v0 else f32_from_bits(vb | low_noise);
+                x[m * cols + c] = v;
+                xb_arr[m * cols + c] = f32_bits(v);
+            } else if mode == 2 {
+                // Uniform tiny dynamic range around 2^-35 (shifts up cleanly by s = 50!).
+                scale_lo := f32_from_bits(cast(u32)(127 - 38) << 23);
+                v := f32(k) * scale_lo;
+                x[m * cols + c] = v;
+                xb_arr[m * cols + c] = f32_bits(v);
+            } else if mode == 3 {
+                // Outlier row: amax >= 2^41 must set xf[m] == 1.
+                v := ifx c == (seed % cols) then f32_from_bits(cast(u32)(127 + 41) << 23) else f32(k) * 0.5f32;
+                x[m * cols + c] = v;
+                xb_arr[m * cols + c] = f32_bits(v);
+            } else if mode == 4 {
+                // Outlier row: mixed 1.0 + 2^-35 sub-range underflows normal f16 -> xf[m] == 1.
+                v := ifx c == 0 then 1.0f32 else ifx c == 129 then f32_from_bits(cast(u32)(127 - 35) << 23) else 0.0f32;
+                x[m * cols + c] = v;
+                xb_arr[m * cols + c] = f32_bits(v);
+            } else {
+                // Outlier row: signaling/quiet NaN or +-Inf in tail lane -> xf[m] == 1 (via raw u32 bits in compile-time eval).
+                bad_bits := ifx (seed & 1) == 0 then cast(u32)0x7F800001 else cast(u32)0xFF800000;
+                v_fin := f32(k) * 0.125f32;
+                x[m * cols + c] = v_fin;
+                xb_arr[m * cols + c] = ifx c == 131 then bad_bits else f32_bits(v_fin);
+            }
+        }
+        if mode < 5 {
+            q4k_cvt_tf32_f16_rows(m, n_tok, cols, x[..], xh[..], xs[..], xf[..]);
+        } else {
+            q4k_cvt_tf32_f16_rows_bits(m, n_tok, cols, xb_arr[..], xh[..], xs[..], xf[..]);
+        }
+        if mode <= 2 {
+            #assert xf[m] == 0;
+        } else {
+            #assert xf[m] == 1;
+        }
+        if xf[m] == 0 {
+            dot_scaled:f32 = 0.0f32;
+            dot_tf32:f32 = 0.0f32;
+            for c:0..<cols {
+                xv := x[m * cols + c];
+                hv := xh[m * cols + c];
+                rt := m5_f16_to_f32(hv) * xs[m];
+                #assert f32_bits(rt) == m5_tf32_bits(f32_bits(xv));
+                wf := m5_f16_to_f32(wh[c]);
+                dot_scaled += m5_f16_to_f32(hv) * wf;
+                dot_tf32 += m5_tf32(xv) * wf;
+            }
+            #assert f32_bits(dot_scaled * xs[m]) == f32_bits(dot_tf32);
+        }
+    }
+}
+
+#test "AC-01: adversarial dynamic-range boundary rows (0.0, +-2^39, +-2^40/41, 2^-35, 1.0+2^-35, subnormals, NaN/Inf)" #steps 40000000 {
+    cols := 16;
+    n_tok := 10;
+    x:[160]f32;
+    xh:[160]u16;
+    xs:[10]f32;
+    xf:[10]s32;
+    for i:0..<160 { x[i] = 0.0f32; }
+
+    // Row 0: +0.0 and -0.0 -> xf == 0, sign bit preserved on round-trip.
+    x[0 * cols + 0] = 0.0f32;
+    x[0 * cols + 1] = f32_from_bits(0x80000000);
+
+    // Row 1: +-2^39 and max 10-bit mantissa below 2^40 (+ low sub-tf32 bits) -> e = 40, s = -24, xf == 0.
+    x[1 * cols + 0] = f32_from_bits(cast(u32)(127 + 39) << 23);
+    x[1 * cols + 1] = f32_from_bits(0x80000000 | (cast(u32)(127 + 39) << 23));
+    x[1 * cols + 2] = f32_from_bits((cast(u32)(127 + 39) << 23) | 0x7FFFFF);
+
+    // Row 2: +2^40 boundary -> e = 41 > 40, xf == 1.
+    x[2 * cols + 0] = f32_from_bits(cast(u32)(127 + 40) << 23);
+
+    // Row 3: -2^41 outlier -> e = 42 > 40, xf == 1.
+    x[3 * cols + 3] = f32_from_bits(0x80000000 | (cast(u32)(127 + 41) << 23));
+
+    // Row 4: Uniform 2^-35 / -2^-35 -> e = -34, s = 50, normal f16, xf == 0!
+    x[4 * cols + 0] = f32_from_bits(cast(u32)(127 - 35) << 23);
+    x[4 * cols + 1] = f32_from_bits(0x80000000 | (cast(u32)(127 - 35) << 23));
+
+    // Row 5: Mixed normal 1.0 + 2^-29 (smallest normal f16 at s = 15: 2^-14) -> xf == 0!
+    x[5 * cols + 0] = 1.0f32;
+    x[5 * cols + 1] = f32_from_bits(cast(u32)(127 - 29) << 23);
+
+    // Row 6: Mixed normal 1.0 + 2^-30 (largest subnormal f16 at s = 15: 2^-15) -> xf == 1!
+    x[6 * cols + 0] = 1.0f32;
+    x[6 * cols + 1] = f32_from_bits(cast(u32)(127 - 30) << 23);
+
+    // Row 7: Mixed normal 1.0 + 2^-35 -> xf == 1!
+    x[7 * cols + 0] = 1.0f32;
+    x[7 * cols + 15] = f32_from_bits(cast(u32)(127 - 35) << 23);
+
+    // Row 8: Below 2^-100 (2^-101) -> xf == 1!
+    x[8 * cols + 0] = f32_from_bits(cast(u32)(127 - 101) << 23);
+
+    // Row 9: Non-zero f32 subnormal (0x00001000 & 0x00400000) -> xf == 1, and m5_tf32 matches bit mask!
+    x[9 * cols + 0] = 1.0f32;
+    x[9 * cols + 2] = f32_from_bits(0x00001000);
+    x[9 * cols + 3] = f32_from_bits(0x80401000);
+    #assert f32_bits(m5_tf32(x[9 * cols + 2])) == m5_tf32_bits(0x00001000);
+    #assert f32_bits(m5_tf32(x[9 * cols + 3])) == m5_tf32_bits(0x80401000);
+
+    for m:0..<n_tok {
+        q4k_cvt_tf32_f16_rows(m, n_tok, cols, x[..], xh[..], xs[..], xf[..]);
+    }
+    #assert xf[0] == 0;
+    #assert f32_bits(m5_f16_to_f32(xh[0 * cols + 0]) * xs[0]) == 0x00000000;
+    #assert f32_bits(m5_f16_to_f32(xh[0 * cols + 1]) * xs[0]) == 0x80000000;
+
+    #assert xf[1] == 0;
+    for c:0..<3 {
+        #assert f32_bits(m5_f16_to_f32(xh[1 * cols + c]) * xs[1]) == m5_tf32_bits(f32_bits(x[1 * cols + c]));
+    }
+
+    #assert xf[2] == 1;
+    #assert xf[3] == 1;
+
+    #assert xf[4] == 0;
+    #assert f32_bits(m5_f16_to_f32(xh[4 * cols + 0]) * xs[4]) == f32_bits(x[4 * cols + 0]);
+    #assert f32_bits(m5_f16_to_f32(xh[4 * cols + 1]) * xs[4]) == f32_bits(x[4 * cols + 1]);
+
+    #assert xf[5] == 0;
+    #assert f32_bits(m5_f16_to_f32(xh[5 * cols + 0]) * xs[5]) == f32_bits(x[5 * cols + 0]);
+    #assert f32_bits(m5_f16_to_f32(xh[5 * cols + 1]) * xs[5]) == f32_bits(x[5 * cols + 1]);
+
+    #assert xf[6] == 1;
+    #assert xf[7] == 1;
+    #assert xf[8] == 1;
+    #assert xf[9] == 1;
+
+    // Raw IEEE-754 non-finite patterns (quiet NaN, signaling low-payload NaN 0x7F800001, +Inf, -Inf):
+    xb_nf:[64]u32;
+    xh_nf:[64]u16;
+    xs_nf:[4]f32;
+    xf_nf:[4]s32;
+    for i:0..<64 { xb_nf[i] = 0x3F000000; }
+    xb_nf[0 * 16 + 3] = 0x7FC00000; // quiet NaN
+    xb_nf[1 * 16 + 7] = 0x7F800001; // low-payload signaling NaN (would turn into +Inf if masked first!)
+    xb_nf[2 * 16 + 0] = 0x7F800000; // +Inf
+    xb_nf[3 * 16 + 15] = 0xFF800000; // -Inf
+    #assert m5_u32_is_nan(0x7FC00000) && m5_u32_is_nan(0x7F800001) && !m5_u32_is_nan(0x7F800000);
+    #assert !exact_in_f16_normal_bits(0x7FC00000, 0.0f32, 16.0f32);
+    #assert !exact_in_f16_normal_bits(0x7F800001, 0.0f32, 16.0f32);
+    #assert !exact_in_f16_normal_bits(0x7F800000, 0.0f32, 16.0f32);
+    #assert !exact_in_f16_normal_bits(0xFF800000, 0.0f32, 16.0f32);
+    for m:0..<4 {
+        q4k_cvt_tf32_f16_rows_bits(m, 4, 16, xb_nf[..], xh_nf[..], xs_nf[..], xf_nf[..]);
+        #assert xf_nf[m] == 1;
+    }
 }

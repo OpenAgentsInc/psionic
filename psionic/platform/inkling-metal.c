@@ -1051,6 +1051,19 @@ struct InkSession {
     PmBuffer dummy_f32;         /* [64] zero f32 */
     PmBuffer dummy_ones;        /* [8] 1.0f32 for SWA nb tau_buf */
     PmBuffer rms_parts;         /* [3 * 128] f32 deferred RMSNorm tile sum-of-squares */
+    PmBuffer m5_sf_buf;         /* [(6 * INK_PREFILL_B + 64) * 2] u32 ({xs, xf} per row for AC-01 tf32->f16) */
+    int m5_tensorops_ok;        /* 1 when M5+ pm_m5_tensorops_selftest passed bit-exact */
+    int m5_selftest_failed;     /* 1 when M5+ pm_m5_tensorops_selftest failed (disables tensor ops -> MMA fallback) */
+    struct {
+        int64_t bf16_off;
+        int64_t n_rows;
+        int64_t cols;
+        int64_t sf_row0;
+        PmBuffer x_f32_buf;
+        int64_t x_f32_off;
+    } m5_act_slots[8];
+    int m5_act_cnt;
+    int64_t m5_sf_cursor;
     /* Metal 4 double-buffered lookahead pre-encoded next decode step (non-greedy) */
     PmBatch prep_batch;
     int prep_pos;
@@ -3737,7 +3750,8 @@ static void build_fast_weights(InkSession *s) {
  * fast_buf + iq4s_buf. Cuts peak RSS & Metal 4 residency footprint by ~15.4 GB! */
 static int compact_or_wrap_weights(InkSession *s, char *err, size_t err_bytes) {
     const InkHParams *hp = &s->gguf.hp;
-    int can_compact = (s->fast_buf != NULL && s->fast_is_q8s && s->iq4s_buf != NULL &&
+    int can_compact = (!s->m5_selftest_failed &&
+                       s->fast_buf != NULL && s->fast_is_q8s && s->iq4s_buf != NULL &&
                        s->fast_output_s.qs.off >= 0 && hp->head_dim == 128 && hp->rel_len == 16 &&
                        !getenv("INK_KEEP_GGUF") && !getenv("INK_SPEC_FP32") && !getenv("INK_VERIFY") &&
                        !getenv("INK_M4_BATCH_MIN") && !getenv("INK_DIRECT_THRESH") && !getenv("INK_OLD_ATTN"));
@@ -5320,6 +5334,18 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         free(ablate_host);
         ink_close(s); return 1;
     }
+    if (info.apple_family >= 10 && pm_is_m4()) {
+        PmM5SelfTestReport m5_rep;
+        if (pm_m5_tensorops_selftest(&m5_rep, 0) == PM_OK && m5_rep.verified) {
+            s->m5_tensorops_ok = 1;
+            s->m5_selftest_failed = 0;
+        } else {
+            s->m5_tensorops_ok = 0;
+            s->m5_selftest_failed = 1;
+            fprintf(stderr, "[inkling-metal] M5 tensor-op startup self-test failed (%s); falling back to simdgroup MMA kernels.\n",
+                    pm_log());
+        }
+    }
 
     /* Unified-memory residency guardrail (dynamic >= 12 GB floor + exact weights/KV/scratch budget). */
     int64_t ram_mb = ink_host_ram_mb();
@@ -5547,7 +5573,8 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         alloc_buf(s, &s->spec_argmax_out, (size_t)INK_SPEC_MAX_NB * 4) ||
         alloc_buf(s, &s->tree_desc_buf, 256) ||
         alloc_buf(s, &s->tree_path_buf, 32 * 4) ||
-        alloc_buf(s, &s->dummy_u32, 16 * 4)) {
+        alloc_buf(s, &s->dummy_u32, 16 * 4) ||
+        alloc_buf_unset(s, &s->m5_sf_buf, (6u * B + 64u) * 8u)) {
         snprintf(err, err_bytes, "%s", s->error);
         ink_close(s); return 1;
     }
@@ -5826,6 +5853,7 @@ void ink_close(InkSession *s) {
     pm_free(s->spec_topk_vals); pm_free(s->spec_topk_ids);
     pm_free(s->dummy_f32);
     pm_free(s->rms_parts);
+    pm_free(s->m5_sf_buf);
     pm_free(s->iq4s_buf);
     pm_free(s->fast_buf);
     pm_free(s->weights_buf);
@@ -7708,14 +7736,74 @@ static int dispatch_dequant_f32_bf16(InkSession *s, PmBatch batch, const InkTens
     return 0;
 }
 
-static int dispatch_f32_to_bf16(InkSession *s, PmBatch batch, int64_t n, PmBuffer x_buf, int64_t x_off, int64_t bf16_off) {
+static int dispatch_f32_to_bf16_rows(InkSession *s, PmBatch batch, int64_t n_rows, int64_t cols,
+                                     PmBuffer x_buf, int64_t x_off, int64_t bf16_off) {
+    if (bf16_off == 0) {
+        s->m5_act_cnt = 0;
+        s->m5_sf_cursor = 0;
+    }
+    int64_t n = n_rows * cols;
+    if (s->m5_tensorops_ok && s->m5_sf_buf && n_rows > 0 && cols >= 32 && (cols & 31) == 0 && s->m5_act_cnt < 8) {
+        int64_t sf_row0 = s->m5_sf_cursor;
+        if (pm_m5_encode_cvt_tf32_f16(batch, (int)n_rows, (int)cols,
+                                      x_buf, x_off * 4,
+                                      s->moe_slot_out, bf16_off * 2,
+                                      s->m5_sf_buf, sf_row0 * 8) != PM_OK) {
+            snprintf(s->error, sizeof s->error, "pm_m5_encode_cvt_tf32_f16: %s", pm_log());
+            return 1;
+        }
+        int idx = s->m5_act_cnt++;
+        s->m5_act_slots[idx].bf16_off = bf16_off;
+        s->m5_act_slots[idx].n_rows = n_rows;
+        s->m5_act_slots[idx].cols = cols;
+        s->m5_act_slots[idx].sf_row0 = sf_row0;
+        s->m5_act_slots[idx].x_f32_buf = x_buf;
+        s->m5_act_slots[idx].x_f32_off = x_off;
+        s->m5_sf_cursor += n_rows;
+        return 0;
+    }
     CALL(s, batch, K_F32_TO_BF16, (n + 1023) / 1024, a_int(n),
          a_f32v(x_buf, x_off, n), a_u16v(s->moe_slot_out, bf16_off, n));
     return 0;
 }
 
+static int find_m5_act_slot(const InkSession *s, int64_t cols, int64_t nb, int64_t x_off,
+                            PmBuffer *out_xf32, int64_t *out_xf32_bytes, int64_t *out_sf_bytes) {
+    for (int i = 0; i < s->m5_act_cnt; i++) {
+        int64_t base = s->m5_act_slots[i].bf16_off;
+        if (s->m5_act_slots[i].cols == cols && x_off >= base && ((x_off - base) % cols) == 0) {
+            int64_t row_delta = (x_off - base) / cols;
+            if (row_delta + nb <= s->m5_act_slots[i].n_rows) {
+                *out_xf32 = s->m5_act_slots[i].x_f32_buf;
+                *out_xf32_bytes = (s->m5_act_slots[i].x_f32_off + row_delta * cols) * 4;
+                *out_sf_bytes = (s->m5_act_slots[i].sf_row0 + row_delta) * 8;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int dispatch_mm_bf16(InkSession *s, PmBatch batch, int64_t rows, int64_t cols, int64_t nb, int64_t bf16_off,
                             PmBuffer x_bf16, int64_t x_off, PmBuffer out_buf, int64_t out_off) {
+    if (s->m5_tensorops_ok && x_bf16 == s->moe_slot_out &&
+        pm_m5_can_mm_tf32_f16(PM_M5_WT_BF16, (int)rows, (int)cols, (int)nb)) {
+        PmBuffer xf_buf = NULL;
+        int64_t xf_bytes = 0, sf_bytes = 0;
+        if (find_m5_act_slot(s, cols, nb, x_off, &xf_buf, &xf_bytes, &sf_bytes)) {
+            if (pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_BF16, (int)rows, (int)cols, (int)nb,
+                                         s->w_bf16, bf16_off * 4, rows * (cols / 2),
+                                         NULL, 0, 0,
+                                         xf_buf, xf_bytes,
+                                         x_bf16, x_off * 2,
+                                         s->m5_sf_buf, sf_bytes,
+                                         out_buf, out_off * 4) != PM_OK) {
+                snprintf(s->error, sizeof s->error, "pm_m5_encode_mm_tf32_f16(BF16): %s", pm_log());
+                return 1;
+            }
+            return 0;
+        }
+    }
     if (nb >= 33) {
         int64_t t_tiles = (nb + 63) / 64;
         int64_t r_tiles = (rows + 127) / 128;
@@ -7743,6 +7831,24 @@ static int dispatch_mm_bf16(InkSession *s, PmBatch batch, int64_t rows, int64_t 
 
 static int dispatch_mm_q8s_bf16(InkSession *s, PmBatch batch, int64_t rows, int64_t cols, int64_t nb,
                                 const FastQ4S *q8s, PmBuffer x_bf16, int64_t x_off, PmBuffer out_buf, int64_t out_off) {
+    if (s->m5_tensorops_ok && x_bf16 == s->moe_slot_out &&
+        pm_m5_can_mm_tf32_f16(PM_M5_WT_Q8S, (int)rows, (int)cols, (int)nb)) {
+        PmBuffer xf_buf = NULL;
+        int64_t xf_bytes = 0, sf_bytes = 0;
+        if (find_m5_act_slot(s, cols, nb, x_off, &xf_buf, &xf_bytes, &sf_bytes)) {
+            if (pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_Q8S, (int)rows, (int)cols, (int)nb,
+                                         s->fast_buf, q8s->qs.off, q8s->qs.words / 2,
+                                         s->fast_buf, q8s->ds.off, q8s->ds.words,
+                                         xf_buf, xf_bytes,
+                                         x_bf16, x_off * 2,
+                                         s->m5_sf_buf, sf_bytes,
+                                         out_buf, out_off * 4) != PM_OK) {
+                snprintf(s->error, sizeof s->error, "pm_m5_encode_mm_tf32_f16(Q8S): %s", pm_log());
+                return 1;
+            }
+            return 0;
+        }
+    }
     int64_t r_tiles = (rows + 63) / 64;
     int k = (nb >= 128) ? K_MM_Q8S_BF16_128 : (nb >= 33) ? K_MM_Q8S_BF16_64 : K_MM_Q8S_BF16_16;
     int64_t tm = (nb >= 128) ? 128 : (nb >= 33) ? 64 : 16;
@@ -7770,6 +7876,9 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
     int is_swa = hp->is_swa[ip];
     int64_t bd = nb * d;
     int64_t spec_slot_base = (int64_t)il * (int64_t)INK_SPEC_MAX_NB * (2 * n_kv + 2 * d);
+    if (s->m5_selftest_failed) force_fp32 = 1;
+    s->m5_act_cnt = 0;
+    s->m5_sf_cursor = 0;
     int64_t m4_min = force_fp32 ? 1000000 : 8;
     {
         const char *env_m4 = getenv("INK_M4_BATCH_MIN");
@@ -7797,7 +7906,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
     /* Optional loop control gates (Q, K, V concurrently; F32->BF16 dequant overlaps with K_CTRL_PREP_BATCH!). */
     if (has_messages) {
         int64_t rank = hp->gate_rank;
-        int ctrl_bf16 = (nb >= 64 && L->loop_ctrl_down[0].type == INK_GGML_F32 &&
+        int ctrl_bf16 = (!force_fp32 && nb >= 64 && L->loop_ctrl_down[0].type == INK_GGML_F32 &&
                          L->loop_ctrl_down[1].type == INK_GGML_F32 && L->loop_ctrl_down[2].type == INK_GGML_F32);
         int64_t csz = rank * d;
         CALL(s, batch, K_CTRL_PREP_BATCH, nb, a_int(d),
@@ -7813,7 +7922,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         }
         pm_barrier(batch);
         if (ctrl_bf16) {
-            if (dispatch_f32_to_bf16(s, batch, 6 * bd, s->ctrl_cat, 0, 0)) return 1;
+            if (dispatch_f32_to_bf16_rows(s, batch, 3 * nb, 2 * d, s->ctrl_cat, 0, 0)) return 1;
             pm_barrier(batch);
             if (dispatch_mm_bf16(s, batch, rank, 2 * d, nb, 0 * csz, s->moe_slot_out, 0 * 2 * bd, s->ctrl_gate, 0 * nb * rank)) return 1;
             if (dispatch_mm_bf16(s, batch, rank, 2 * d, nb, 1 * csz, s->moe_slot_out, 1 * 2 * bd, s->ctrl_gate, 1 * nb * rank)) return 1;
@@ -7914,14 +8023,14 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
     /* Wave 3: ALL independent attention projections concurrently — Metal 4 Neural Accelerators (in-tile Q8S or BF16)! */
     if (qkv_q8s || qkv_bf16) {
         int64_t qx_off = 0, kx_off = 0, vx_off = 0;
-        if (dispatch_f32_to_bf16(s, batch, bd, q_in, 0, 0)) return 1;
+        if (dispatch_f32_to_bf16_rows(s, batch, nb, d, q_in, 0, 0)) return 1;
         if (k_in != q_in) {
             kx_off = bd;
-            if (dispatch_f32_to_bf16(s, batch, bd, k_in, 0, kx_off)) return 1;
+            if (dispatch_f32_to_bf16_rows(s, batch, nb, d, k_in, 0, kx_off)) return 1;
         }
         if (v_in != q_in) {
             vx_off = (v_in == k_in) ? kx_off : 2 * bd;
-            if (v_in != k_in && dispatch_f32_to_bf16(s, batch, bd, v_in, 0, vx_off)) return 1;
+            if (v_in != k_in && dispatch_f32_to_bf16_rows(s, batch, nb, d, v_in, 0, vx_off)) return 1;
         }
         pm_barrier(batch);
         if (qkv_q8s) {
@@ -8103,7 +8212,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
 
     /* Output projection + post shortconv + residual (fused when non-block-boundary!) */
     if (o_q8s || o_bf16) {
-        if (dispatch_f32_to_bf16(s, batch, nb * n_q, s->attn_out, 0, 0)) return 1;
+        if (dispatch_f32_to_bf16_rows(s, batch, nb, n_q, s->attn_out, 0, 0)) return 1;
         pm_barrier(batch);
         if (o_q8s) {
             if (dispatch_mm_q8s_bf16(s, batch, d, n_q, nb, &FL->attn_output_s, s->moe_slot_out, 0, s->o_raw, 0)) return 1;
@@ -8153,7 +8262,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
     pm_barrier(batch);
     if (has_messages) {
         int64_t rank = hp->gate_rank;
-        int c3_bf16 = (nb >= 64 && L->loop_ctrl_down[3].type == INK_GGML_F32);
+        int c3_bf16 = (!force_fp32 && nb >= 64 && L->loop_ctrl_down[3].type == INK_GGML_F32);
         CALL(s, batch, K_CTRL_PREP_BATCH, nb, a_int(d),
              a_f32v(s->norm_buf, 0, bd), a_f32v(s->messages, 3 * bd, bd), a_f32v(s->ctrl_cat, 0, 2 * bd));
         if (c3_bf16) {
@@ -8161,7 +8270,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         }
         pm_barrier(batch);
         if (c3_bf16) {
-            if (dispatch_f32_to_bf16(s, batch, 2 * bd, s->ctrl_cat, 0, 0)) return 1;
+            if (dispatch_f32_to_bf16_rows(s, batch, nb, 2 * d, s->ctrl_cat, 0, 0)) return 1;
             pm_barrier(batch);
             if (dispatch_mm_bf16(s, batch, rank, 2 * d, nb, 0, s->moe_slot_out, 0, s->ctrl_gate, 0)) return 1;
         } else {
@@ -8181,7 +8290,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         }
         pm_barrier(batch);
     }
-    int rtr_bf16 = (nb >= 64 && L->ffn_gate_inp.type == INK_GGML_F32);
+    int rtr_bf16 = (!force_fp32 && nb >= 64 && L->ffn_gate_inp.type == INK_GGML_F32);
     CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
          a_f32v(s->norm_buf, 0, bd), a_tensor_f32(s, &L->ffn_norm), a_f32v(s->norm_buf, 0, bd));
     if (rtr_bf16) {
@@ -8191,7 +8300,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
 
     /* MoE router + expert grouping */
     if (rtr_bf16) {
-        if (dispatch_f32_to_bf16(s, batch, bd, s->norm_buf, 0, 0)) return 1;
+        if (dispatch_f32_to_bf16_rows(s, batch, nb, d, s->norm_buf, 0, 0)) return 1;
         pm_barrier(batch);
         if (dispatch_mm_bf16(s, batch, hp->n_expert, d, nb, 0, s->moe_slot_out, 0, s->router_logits, 0)) return 1;
     } else {
@@ -8401,7 +8510,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
              a_f32v(s->moe_slot_out, 0, tot_rows * d));
         pm_barrier(batch);
         prof_mark(bp, 10); batch = *bp; /* 10: moe_dn_iq4+scatter */
-    } else if (((nb >= 8 &&
+    } else if (((!s->m5_selftest_failed && nb >= 8 &&
                  (L->ffn_gate_up_exps.type == INK_GGML_IQ4_NL || L->ffn_gate_up_exps.type == INK_GGML_Q8_0) &&
                  (L->ffn_down_exps.type == INK_GGML_IQ4_NL || L->ffn_down_exps.type == INK_GGML_Q8_0)) ||
                 (!(L->ffn_gate_up_exps.type == INK_GGML_IQ4_NL || L->ffn_gate_up_exps.type == INK_GGML_Q8_0) ||

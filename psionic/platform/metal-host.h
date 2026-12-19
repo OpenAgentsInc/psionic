@@ -115,4 +115,53 @@ PmStatus pm_submit_async_after(PmBatch batch, uint64_t wait_ticket, uint64_t *ti
 PmStatus pm_wait_ticket(uint64_t ticket, int slot, double *gpu_seconds);
 void pm_abort(PmBatch batch);
 
+/* ---- AC-01 (`psionic#1275`): M5+ TensorOps Startup Self-Test & Bit-Exact `tf32 -> f16` `matmul2d` ---- */
+typedef enum {
+    PM_M5_WT_BF16  = 0, /* w1: u32 [rows * (cols / 2)] packed BF16 pairs */
+    PM_M5_WT_Q8S   = 1, /* w1: u32 [rows * (cols / 32) * 8] int8, w2: u16 [rows * (cols / 32)] half scale */
+    PM_M5_WT_IQ4S  = 2, /* w1: u32 [rows * (cols / 32) * 4] iq4_nl, w2: u16 [rows * (cols / 32)] half scale */
+    PM_M5_WT_Q4_K  = 3, /* w1: u16 [rows * (cols / 256) * 72] GGUF Q4_K */
+    PM_M5_WT_Q6_K  = 4, /* w1: u16 [rows * (cols / 256) * 105] GGUF Q6_K */
+    PM_M5_WT_Q4S4  = 5, /* w1: u32 [((rows + 3) / 4) * (cols / 256) * 148] planar Q4S4 */
+    PM_M5_WT_Q6S4  = 6  /* w1: u32 [((rows + 3) / 4) * (cols / 256) * 212] planar Q6S4 */
+} PmM5WeightKind;
+
+typedef struct {
+    int    supported;       /* 1 on Apple GPU family >= 10 (M5+) with Metal 4 */
+    int    skipped;         /* 1 on M1-M4 (apple_family < 10) or pre-Metal-4 OS */
+    int    verified;        /* 1 when capacity, lane-map, int8/int4b, and tf32->f16 parity all pass */
+    int    fault_injected;  /* 1 when PSIONIC_METAL_SELFTEST_FORCE_FAIL=1 triggered fallback */
+    double exec_ms;         /* On-device self-test execution wall time in milliseconds */
+    double gpu_ms;          /* Hardware GPU execution time in milliseconds */
+    double compile_ms;      /* Lazy pipeline compile / binary-archive load time in milliseconds */
+    size_t scratch_bytes;   /* Transient device scratch allocated (and freed before return) */
+    char   detail[256];     /* Structured diagnostic summary */
+} PmM5SelfTestReport;
+
+/* Run (or return cached) on-device startup self-test for M5+ Metal 4 cooperative tensors & matmul2d.
+   M1-M4 skip cleanly with PM_OK (`skipped = 1, verified = 0`). Mismatch or PSIONIC_METAL_SELFTEST_FORCE_FAIL=1
+   sets `verified = 0`, logs a structured receipt via `pm_log()`, and returns PM_OK so callers fall back
+   cleanly to simdgroup kernels without aborting session init. */
+PmStatus pm_m5_tensorops_selftest(PmM5SelfTestReport *report, int force_rerun);
+int pm_m5_tensorops_verified(void);
+int pm_m5_can_mm_tf32_f16(PmM5WeightKind wkind, int rows, int cols, int n_tok);
+
+/* Single-pass register-resident power-of-two row-scaler: writes `half` `xh[n_tok * cols]` and interleaved
+   8-byte `{ float xs; int32_t xf; }` records into `sf_buf` at `sf_off_bytes` (`>= n_tok * 8` bytes). */
+PmStatus pm_m5_encode_cvt_tf32_f16(PmBatch batch, int n_tok, int cols,
+                                   PmBuffer x_f32_buf, int64_t x_off_bytes,
+                                   PmBuffer xh_buf, int64_t xh_off_bytes,
+                                   PmBuffer sf_buf, int64_t sf_off_bytes);
+
+/* Bit-exact power-of-two row-scaled `tf32 -> f16` `matmul2d` (`y = x @ W^T`) with automatic per-tile
+   `f32` `matmul2d` fallback whenever any token row in `[rb, rb + NB)` has `xf[m] != 0`. */
+PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
+                                  int rows, int cols, int n_tok,
+                                  PmBuffer w1_buf, int64_t w1_off_bytes, int64_t w1_elems,
+                                  PmBuffer w2_buf, int64_t w2_off_bytes, int64_t w2_elems,
+                                  PmBuffer x_f32_buf, int64_t x_off_bytes,
+                                  PmBuffer xh_buf, int64_t xh_off_bytes,
+                                  PmBuffer sf_buf, int64_t sf_off_bytes,
+                                  PmBuffer y_f32_buf, int64_t y_off_bytes);
+
 #endif

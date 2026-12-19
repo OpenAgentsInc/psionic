@@ -557,6 +557,10 @@ struct NcMetalEngine {
     PmBuffer       u_mix;           /* [C * D] f32 */
     PmBuffer       x_bf16_a;        /* [C * max_cols] u16 */
     PmBuffer       x_bf16_b;        /* [C * D] u16 */
+    PmBuffer       x_f16_sf_a;      /* [C * 2] u32 ({xs, xf} per row for AC-01 tf32->f16) */
+    PmBuffer       x_f16_sf_b;      /* [C * 2] u32 ({xs, xf} per row for AC-01 tf32->f16) */
+    int            m5_tensorops_ok; /* 1 when M5+ pm_m5_tensorops_selftest passed bit-exact */
+    int            m5_selftest_failed; /* 1 when M5+ pm_m5_tensorops_selftest failed (disables matmul2d) */
     PmBuffer       w_bf16_tmp;      /* [max_w_u32] u32 (120 MiB Q4S->BF16 prefill Neural Accelerator scratch) */
     PmBuffer       gdp_in;          /* [C * 20480] f32 ({wq, wk, wv, wo_gate}) */
     PmBuffer       gdp_ab;          /* [C * 256] f32 ({w_decay, w_beta}) */
@@ -922,7 +926,16 @@ static int quant_one_moe_iq4s(NcMetalEngine *e, PmBuffer stage_buf, size_t stage
 }
 
 static int launch_f32_to_bf16(NcMetalEngine *e, PmBatch batch, PmBuffer x_f32, int64_t x_off_bytes,
-                              PmBuffer out_bf16, int64_t n_elems) {
+                              PmBuffer out_bf16, int n_tok, int cols) {
+    if (e->m5_selftest_failed) return 0;
+    PmBuffer sf_buf = (out_bf16 == e->x_bf16_b) ? e->x_f16_sf_b : e->x_f16_sf_a;
+    if (e->m5_tensorops_ok && sf_buf && n_tok > 0 && cols >= 32 && (cols & 31) == 0) {
+        return (pm_m5_encode_cvt_tf32_f16(batch, n_tok, cols,
+                                          x_f32, x_off_bytes,
+                                          out_bf16, 0,
+                                          sf_buf, 0) == PM_OK) ? 0 : -1;
+    }
+    int64_t n_elems = (int64_t)n_tok * (int64_t)cols;
     PmArg args[3] = {
         arg_int(n_elems),
         arg_buf(x_f32, x_off_bytes, n_elems),
@@ -933,31 +946,36 @@ static int launch_f32_to_bf16(NcMetalEngine *e, PmBatch batch, PmBuffer x_f32, i
 
 /* Dispatch IQ4S / Q8S linear: out = x @ W^T.
    - IQ4S `n_tok <= 2`: native C++ SIMD `nc_iq4s_proj_nb` (`am_moe_down_p1_iq4s_nb`, ~575 GB/s)
-   - IQ4S `n_tok >= 3`: Metal 4 Neural Accelerator `nc_mm_iq4s_{16x64,64x64,128x64}` (single weight pass for B=4 verify!)
-   - Q8S  `n_tok <= 8`: `nc_q8s_proj_nb`; `n_tok > 8`: `nc_mm_q8s_{64x64,128x64}` */
+   - IQ4S `n_tok >= 3`: Metal 4 Neural Accelerator `nc_mm_iq4s_{16x64,64x64,128x64}` (or AC-01 `tf32->f16`)
+   - Q8S  `n_tok <= 8`: `nc_q8s_proj_nb`; `n_tok > 8`: `nc_mm_q8s_{64x64,128x64}` (or AC-01 `tf32->f16`) */
 static int launch_qmat(NcMetalEngine *e, PmBatch batch, const NcQMat *m,
                        PmBuffer x_buf, int64_t x_off_bytes, PmBuffer x_bf16_buf, int x_bf16_ready,
                        PmBuffer out_buf, int64_t out_off_bytes, int n_tok) {
     int rows = m->rows, cols = m->cols;
     int64_t n_blk = (int64_t)rows * (cols / 32);
+    PmBuffer sf_buf = (x_bf16_buf == e->x_bf16_b) ? e->x_f16_sf_b : e->x_f16_sf_a;
 
     if (m->is_iq4 == 2) {
         PmArg qs_a = arg_buf(e->iq4_qs_buf, m->blk_off * 4 * (int64_t)sizeof(uint32_t), n_blk * 4);
         PmArg ds_a = arg_buf(e->iq4_ds_buf, m->blk_off * (int64_t)sizeof(uint16_t), n_blk);
-        if (n_tok <= 8) {
-            PmArg args[7] = {
-                arg_int(rows), arg_int(cols), arg_int(n_tok),
-                qs_a, ds_a,
-                arg_buf(x_buf, x_off_bytes, (int64_t)n_tok * cols),
-                arg_buf(out_buf, out_off_bytes, (int64_t)n_tok * rows)
-            };
-            if (n_tok <= 4) {
-                return (pm_launch(batch, e->k[NK_Q4S_PROJ_NB], (rows + 1) / 2, 32, 128, args, 7) == PM_OK) ? 0 : -1;
+        if (n_tok <= 8 || e->m5_selftest_failed) {
+            for (int b0 = 0; b0 < n_tok; b0 += 8) {
+                int sub = (n_tok - b0 > 8) ? 8 : (n_tok - b0);
+                PmArg args[7] = {
+                    arg_int(rows), arg_int(cols), arg_int(sub),
+                    qs_a, ds_a,
+                    arg_buf(x_buf, x_off_bytes + (int64_t)b0 * cols * 4, (int64_t)sub * cols),
+                    arg_buf(out_buf, out_off_bytes + (int64_t)b0 * rows * 4, (int64_t)sub * rows)
+                };
+                PmKernel pk = (sub <= 4) ? e->k[NK_Q4S_PROJ_NB] : e->k[NK_Q4S_8ROW_NB];
+                int64_t items = (sub <= 4) ? ((rows + 1) / 2) : ((rows + 7) / 8);
+                int lanes = (sub <= 4) ? 32 : 128;
+                if (pm_launch(batch, pk, items, lanes, 128, args, 7) != PM_OK) return -1;
             }
-            return (pm_launch(batch, e->k[NK_Q4S_8ROW_NB], (rows + 7) / 8, 128, 128, args, 7) == PM_OK) ? 0 : -1;
+            return 0;
         }
         if (!x_bf16_ready) {
-            if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, (int64_t)n_tok * cols) != 0) return -1;
+            if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, n_tok, cols) != 0) return -1;
         }
         PmArg dq_a[4] = {
             arg_int(n_blk), qs_a, ds_a,
@@ -965,6 +983,15 @@ static int launch_qmat(NcMetalEngine *e, PmBatch batch, const NcQMat *m,
         };
         if (pm_launch(batch, e->k[NK_DEQUANT_Q4S_BF16], (n_blk + 7) / 8, 128, 128, dq_a, 4) != PM_OK) return -1;
         pm_barrier(batch);
+        if (e->m5_tensorops_ok && sf_buf && pm_m5_can_mm_tf32_f16(PM_M5_WT_BF16, rows, cols, n_tok)) {
+            return (pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_BF16, rows, cols, n_tok,
+                                             e->w_bf16_tmp, 0, n_blk * 16,
+                                             NULL, 0, 0,
+                                             x_buf, x_off_bytes,
+                                             x_bf16_buf, 0,
+                                             sf_buf, 0,
+                                             out_buf, out_off_bytes) == PM_OK) ? 0 : -1;
+        }
         int64_t r_tiles = (rows + 127) / 128;
         int64_t t_tiles = (n_tok + 63) / 64;
         PmArg mm_a[6] = {
@@ -979,22 +1006,35 @@ static int launch_qmat(NcMetalEngine *e, PmBatch batch, const NcQMat *m,
     if (m->is_iq4 == 1) {
         PmArg qs_a = arg_buf(e->iq4_qs_buf, m->blk_off * 4 * (int64_t)sizeof(uint32_t), n_blk * 4);
         PmArg ds_a = arg_buf(e->iq4_ds_buf, m->blk_off * (int64_t)sizeof(uint16_t), n_blk);
-        if (n_tok <= 2) {
-            PmArg args[11] = {
-                arg_int(rows), arg_int(cols), arg_int(n_tok),
-                qs_a, ds_a,
-                arg_buf(x_buf, x_off_bytes, (int64_t)n_tok * cols),
-                arg_buf(e->iq4s_meta_buf, 0, 1),
-                arg_buf(e->iq4s_meta_buf, (int64_t)(16 + 4 * (n_tok - 1)) * (int64_t)sizeof(uint32_t), 1),
-                arg_buf(e->iq4s_meta_buf, 8 * (int64_t)sizeof(uint32_t), 8),
-                arg_buf(e->iq4s_meta_buf, 4 * (int64_t)sizeof(uint32_t), 1),
-                arg_buf(out_buf, out_off_bytes, (int64_t)n_tok * rows)
-            };
-            return (pm_launch(batch, e->k[NK_IQ4S_PROJ_NB], (rows + 15) / 16, 128, 128, args, 11) == PM_OK) ? 0 : -1;
+        if (n_tok <= 2 || e->m5_selftest_failed) {
+            for (int b0 = 0; b0 < n_tok; b0 += 2) {
+                int sub = (n_tok - b0 > 2) ? 2 : (n_tok - b0);
+                PmArg args[11] = {
+                    arg_int(rows), arg_int(cols), arg_int(sub),
+                    qs_a, ds_a,
+                    arg_buf(x_buf, x_off_bytes + (int64_t)b0 * cols * 4, (int64_t)sub * cols),
+                    arg_buf(e->iq4s_meta_buf, 0, 1),
+                    arg_buf(e->iq4s_meta_buf, (int64_t)(16 + 4 * (sub - 1)) * (int64_t)sizeof(uint32_t), 1),
+                    arg_buf(e->iq4s_meta_buf, 8 * (int64_t)sizeof(uint32_t), 8),
+                    arg_buf(e->iq4s_meta_buf, 4 * (int64_t)sizeof(uint32_t), 1),
+                    arg_buf(out_buf, out_off_bytes + (int64_t)b0 * rows * 4, (int64_t)sub * rows)
+                };
+                if (pm_launch(batch, e->k[NK_IQ4S_PROJ_NB], (rows + 15) / 16, 128, 128, args, 11) != PM_OK) return -1;
+            }
+            return 0;
         }
         if (!x_bf16_ready) {
-            if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, (int64_t)n_tok * cols) != 0) return -1;
+            if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, n_tok, cols) != 0) return -1;
             pm_barrier(batch);
+        }
+        if (e->m5_tensorops_ok && sf_buf && pm_m5_can_mm_tf32_f16(PM_M5_WT_IQ4S, rows, cols, n_tok)) {
+            return (pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_IQ4S, rows, cols, n_tok,
+                                             e->iq4_qs_buf, m->blk_off * 16, n_blk * 4,
+                                             e->iq4_ds_buf, m->blk_off * 2, n_blk,
+                                             x_buf, x_off_bytes,
+                                             x_bf16_buf, 0,
+                                             sf_buf, 0,
+                                             out_buf, out_off_bytes) == PM_OK) ? 0 : -1;
         }
         int tm = (n_tok >= 128) ? 128 : ((n_tok >= 32) ? 64 : 16);
         int64_t r_tiles = (rows + 63) / 64;
@@ -1011,19 +1051,32 @@ static int launch_qmat(NcMetalEngine *e, PmBatch batch, const NcQMat *m,
 
     PmArg qs_a = arg_buf(e->q8_qs_buf, m->blk_off * 8 * (int64_t)sizeof(uint32_t), n_blk * 8);
     PmArg ds_a = arg_buf(e->q8_ds_buf, m->blk_off * (int64_t)sizeof(uint16_t), n_blk);
-    if (n_tok <= 8) {
-        PmArg args[7] = {
-            arg_int(rows), arg_int(cols), arg_int(n_tok),
-            qs_a, ds_a,
-            arg_buf(x_buf, x_off_bytes, (int64_t)n_tok * cols),
-            arg_buf(out_buf, out_off_bytes, (int64_t)n_tok * rows)
-        };
-        int64_t q8_items = (n_tok <= 4) ? ((rows + 1) / 2) : rows;
-        return (pm_launch(batch, e->k[NK_Q8S_PROJ_NB], q8_items, 32, 128, args, 7) == PM_OK) ? 0 : -1;
+    if (n_tok <= 8 || e->m5_selftest_failed) {
+        for (int b0 = 0; b0 < n_tok; b0 += 8) {
+            int sub = (n_tok - b0 > 8) ? 8 : (n_tok - b0);
+            PmArg args[7] = {
+                arg_int(rows), arg_int(cols), arg_int(sub),
+                qs_a, ds_a,
+                arg_buf(x_buf, x_off_bytes + (int64_t)b0 * cols * 4, (int64_t)sub * cols),
+                arg_buf(out_buf, out_off_bytes + (int64_t)b0 * rows * 4, (int64_t)sub * rows)
+            };
+            int64_t q8_items = (sub <= 4) ? ((rows + 1) / 2) : rows;
+            if (pm_launch(batch, e->k[NK_Q8S_PROJ_NB], q8_items, 32, 128, args, 7) != PM_OK) return -1;
+        }
+        return 0;
     }
     if (!x_bf16_ready) {
-        if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, (int64_t)n_tok * cols) != 0) return -1;
+        if (launch_f32_to_bf16(e, batch, x_buf, x_off_bytes, x_bf16_buf, n_tok, cols) != 0) return -1;
         pm_barrier(batch);
+    }
+    if (e->m5_tensorops_ok && sf_buf && pm_m5_can_mm_tf32_f16(PM_M5_WT_Q8S, rows, cols, n_tok)) {
+        return (pm_m5_encode_mm_tf32_f16(batch, PM_M5_WT_Q8S, rows, cols, n_tok,
+                                         e->q8_qs_buf, m->blk_off * 32, n_blk * 8,
+                                         e->q8_ds_buf, m->blk_off * 2, n_blk,
+                                         x_buf, x_off_bytes,
+                                         x_bf16_buf, 0,
+                                         sf_buf, 0,
+                                         out_buf, out_off_bytes) == PM_OK) ? 0 : -1;
     }
     int use_128 = (n_tok >= 128);
     int64_t r_tiles = (rows + 63) / 64;
@@ -1255,6 +1308,18 @@ NcMetalEngine *nc_metal_open(const NcMetalConfig *cfg, char *err, size_t err_cap
         if (err) snprintf(err, err_cap, "pm_open failed: %s", pm_log());
         nc_metal_close(e);
         return NULL;
+    }
+    if (dev.apple_family >= 10 && pm_is_m4()) {
+        PmM5SelfTestReport m5_rep;
+        if (pm_m5_tensorops_selftest(&m5_rep, 0) == PM_OK && m5_rep.verified) {
+            e->m5_tensorops_ok = 1;
+            e->m5_selftest_failed = 0;
+        } else {
+            e->m5_tensorops_ok = 0;
+            e->m5_selftest_failed = 1;
+            fprintf(stderr, "[nemochonk] M5 tensor-op startup self-test failed (%s); falling back to simdgroup kernels.\n",
+                    pm_log());
+        }
     }
     char kpath[1024];
     if (find_kernels_file(cfg->kernels_path, kpath, sizeof(kpath)) != 0) {
@@ -1746,6 +1811,8 @@ NcMetalEngine *nc_metal_open(const NcMetalConfig *cfg, char *err, size_t err_cap
         alloc_buf_checked(C * D * sizeof(float),                  &e->u_mix,           err, err_cap, "u_mix") != 0 ||
         alloc_buf_checked(C * max_cols * sizeof(uint16_t),        &e->x_bf16_a,        err, err_cap, "x_bf16_a") != 0 ||
         alloc_buf_checked(C * D * sizeof(uint16_t),               &e->x_bf16_b,        err, err_cap, "x_bf16_b") != 0 ||
+        alloc_buf_checked(C * 8u,                                 &e->x_f16_sf_a,      err, err_cap, "x_f16_sf_a") != 0 ||
+        alloc_buf_checked(C * 8u,                                 &e->x_f16_sf_b,      err, err_cap, "x_f16_sf_b") != 0 ||
         alloc_unset_checked(max_w_u32 * sizeof(uint32_t),         &e->w_bf16_tmp,      err, err_cap, "w_bf16_tmp") != 0 ||
         alloc_buf_checked(C * gdp_proj_str * sizeof(float),       &e->gdp_in,          err, err_cap, "gdp_in") != 0 ||
         alloc_buf_checked(C * gdp_ab_str * sizeof(float),         &e->gdp_ab,          err, err_cap, "gdp_ab") != 0 ||
@@ -1829,7 +1896,8 @@ void nc_metal_close(NcMetalEngine *e) {
         &e->q8_qs_buf, &e->q8_ds_buf, &e->iq4_qs_buf, &e->iq4_ds_buf, &e->iq4s_meta_buf,
         &e->gdp_conv_w_buf, &e->const_buf,
         &e->tok_buf, &e->draft_tok_buf, &e->catchup_tok_buf, &e->streams, &e->streams_pre,
-        &e->x_mix, &e->u_mix, &e->x_bf16_a, &e->x_bf16_b, &e->w_bf16_tmp, &e->gdp_in, &e->gdp_ab, &e->qkv_tilde,
+        &e->x_mix, &e->u_mix, &e->x_bf16_a, &e->x_bf16_b, &e->x_f16_sf_a, &e->x_f16_sf_b,
+        &e->w_bf16_tmp, &e->gdp_in, &e->gdp_ab, &e->qkv_tilde,
         &e->o_gdp, &e->u_gdp, &e->mqa_in, &e->k_idx, &e->q_in_ln, &e->q_idx,
         &e->dsa_scores, &e->dsa_topk_idx, &e->mqa_split_ml, &e->mqa_split_acc, &e->attn_out,
         &e->x_ffn, &e->x_sc, &e->dense_h, &e->u_ffn, &e->u_shared, &e->gate_down,
@@ -1921,7 +1989,7 @@ static int encode_mqa_sublayer(NcMetalEngine *e, PmBatch batch, NcBlockRuntime *
 
     /* Wave 1: x_mix -> mqa_in (plus idx_q_input_norm -> q_in_ln if DSA active) */
     if (n_tok > 8) {
-        if (launch_f32_to_bf16(e, batch, e->x_mix, 0, e->x_bf16_a, (int64_t)n_tok * D) != 0) return -1;
+        if (launch_f32_to_bf16(e, batch, e->x_mix, 0, e->x_bf16_a, n_tok, D) != 0) return -1;
         if (need_dsa) {
             PmArg qln[8] = {
                 arg_int(D), arg_int(D), arg_int(0), arg_f32(e->dsa_norm_eps),
@@ -1934,7 +2002,7 @@ static int encode_mqa_sublayer(NcMetalEngine *e, PmBatch batch, NcBlockRuntime *
         pm_barrier(batch);
         if (launch_qmat(e, batch, &br->q_mqa_in, e->x_mix, 0, e->x_bf16_a, 1, e->mqa_in, 0, n_tok) != 0) return -1;
         if (need_dsa) {
-            if (launch_f32_to_bf16(e, batch, e->q_in_ln, 0, e->x_bf16_b, (int64_t)n_tok * D) != 0) return -1;
+            if (launch_f32_to_bf16(e, batch, e->q_in_ln, 0, e->x_bf16_b, n_tok, D) != 0) return -1;
         }
         pm_barrier(batch);
     } else {
@@ -2026,7 +2094,7 @@ static int encode_mqa_sublayer(NcMetalEngine *e, PmBatch batch, NcBlockRuntime *
 
     /* Wave 5: wo -> u_mix (plus concurrent streams_pre -> x_sc when Shortcut MoE follows!) */
     if (n_tok > 8) {
-        if (launch_f32_to_bf16(e, batch, e->attn_out, 0, e->x_bf16_a, (int64_t)n_tok * H * HD) != 0) return -1;
+        if (launch_f32_to_bf16(e, batch, e->attn_out, 0, e->x_bf16_a, n_tok, H * HD) != 0) return -1;
         pm_barrier(batch);
     }
     if (launch_qmat(e, batch, &br->q_wo, e->attn_out, 0, e->x_bf16_a, (n_tok > 8), e->u_mix, 0, n_tok) != 0) return -1;
@@ -2055,8 +2123,8 @@ static int encode_moe_sublayer(NcMetalEngine *e, PmBatch batch, NcBlockRuntime *
 
     /* Wave 1: shared_w1(x_ffn) -> h_sh AND gate_down(x_sc) -> gate_down */
     if (n_tok > 8) {
-        if (launch_f32_to_bf16(e, batch, e->x_sc,  0, e->x_bf16_a, (int64_t)n_tok * D) != 0) return -1;
-        if (launch_f32_to_bf16(e, batch, e->x_ffn, 0, e->x_bf16_b, (int64_t)n_tok * D) != 0) return -1;
+        if (launch_f32_to_bf16(e, batch, e->x_sc,  0, e->x_bf16_a, n_tok, D) != 0) return -1;
+        if (launch_f32_to_bf16(e, batch, e->x_ffn, 0, e->x_bf16_b, n_tok, D) != 0) return -1;
         pm_barrier(batch);
         if (launch_qmat(e, batch, &br->q_shared_w1, e->x_ffn, 0, e->x_bf16_b, 1, e->h_sh,      0, n_tok) != 0) return -1;
         if (launch_qmat(e, batch, &br->q_gate_down, e->x_sc,  0, e->x_bf16_a, 1, e->gate_down, 0, n_tok) != 0) return -1;
@@ -2166,7 +2234,7 @@ static int encode_moe_sublayer(NcMetalEngine *e, PmBatch batch, NcBlockRuntime *
         };
         if (pm_launch(batch, e->k[NK_MOE_PREFILL_PLAN], 1, 256, 256, pl_a, 12) != PM_OK) return -1;
         if (n_tok > 8) {
-            if (launch_f32_to_bf16(e, batch, e->h_sh, 0, e->x_bf16_a, h_sh_elems) != 0) return -1;
+            if (launch_f32_to_bf16(e, batch, e->h_sh, 0, e->x_bf16_a, n_tok, e_hid) != 0) return -1;
         }
         pm_barrier(batch);
 
@@ -2988,7 +3056,7 @@ static int encode_trunk_blocks(NcMetalEngine *e, PmBatch batch, PmBuffer tok_in_
 
         if (br->spec.mixer_kind == 0 /* GDP */) {
             if (n_tok > 8) {
-                if (launch_f32_to_bf16(e, batch, e->x_mix, 0, e->x_bf16_a, (int64_t)n_tok * D) != 0) return -1;
+                if (launch_f32_to_bf16(e, batch, e->x_mix, 0, e->x_bf16_a, n_tok, D) != 0) return -1;
                 pm_barrier(batch);
                 if (launch_qmat(e, batch, &br->q_gdp_proj, e->x_mix, 0, e->x_bf16_a, 1, e->gdp_in, 0, n_tok) != 0) return -1;
                 if (launch_qmat(e, batch, &br->q_gdp_ab,   e->x_mix, 0, e->x_bf16_a, 1, e->gdp_ab, 0, n_tok) != 0) return -1;
@@ -3035,7 +3103,7 @@ static int encode_trunk_blocks(NcMetalEngine *e, PmBatch batch, PmBuffer tok_in_
             pm_barrier(batch);
 
             if (n_tok > 8) {
-                if (launch_f32_to_bf16(e, batch, e->u_gdp, 0, e->x_bf16_a, (int64_t)n_tok * d_o) != 0) return -1;
+                if (launch_f32_to_bf16(e, batch, e->u_gdp, 0, e->x_bf16_a, n_tok, d_o) != 0) return -1;
                 pm_barrier(batch);
             }
             if (launch_qmat(e, batch, &br->q_wo, e->u_gdp, 0, e->x_bf16_a, (n_tok > 8), e->u_mix, 0, n_tok) != 0) return -1;
