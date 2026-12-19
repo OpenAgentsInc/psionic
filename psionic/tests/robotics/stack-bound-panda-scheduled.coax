@@ -1,0 +1,48 @@
+// Transitive #stack_bound(BYTES) gate over panda-scheduled-pd-control.coax
+// without mutating frozen historical SDK qualification source SHA-256s (#1274 / coax#23).
+#load "panda-scheduled-pd-control.coax";
+
+sb_psd_schedule :: (reference:pfku.Quantity(PidAngularRate,f64),actual:pfku.Quantity(PidAngularRate,f64),output:[]PsdSchedule)->PjpStatus #export_c #effects(all) #stack_bound(8192) {
+    return psd_schedule(reference,actual,output);
+}
+sb_psd_schedule_raw :: (reference:f64,actual:f64,output:[]PsdSchedule)->PjpStatus #export_c #effects(all) #stack_bound(8192) {
+    return psd_schedule_raw(reference,actual,output);
+}
+sb_psd_gains :: (reference:pfku.Quantity(PidAngularRate,f64),actual:pfku.Quantity(PidAngularRate,f64),output:[]PsdGains)->PjpStatus #export_c #effects(all) #stack_bound(8192) {
+    return psd_gains(reference,actual,output);
+}
+sb_psd_gains_raw :: (reference:f64,actual:f64,output:[]PsdGains)->PjpStatus #export_c #effects(all) #stack_bound(8192) {
+    return psd_gains_raw(reference,actual,output);
+}
+sb_psd_force :: (
+    q:[]pfku.Quantity(pfku.Radian,f64),
+    slides:[]pfku.Quantity(pfku.Metre,f64),
+    rates:[]pfku.Quantity(PidAngularRate,f64),
+    target:[]pfku.Quantity(pfku.Radian,f64),
+    target_rates:[]pfku.Quantity(PidAngularRate,f64),
+    output:[]PsdForce
+)->PjpStatus #export_c #effects(all) #stack_bound(65536) {
+    return psd_force(q,slides,rates,target,target_rates,output);
+}
+sb_psd_force_raw :: (q:[]f64,rates:[]f64,target:[]f64,target_rates:[]f64,output:[]PsdForce)->PjpStatus #export_c #effects(all) #stack_bound(65536) {
+    return psd_force_raw(q,rates,target,target_rates,output);
+}
+
+#test "panda-scheduled-pd #stack_bound entrypoints execute end-to-end" {
+    r: pfku.Quantity(PidAngularRate,f64);
+    a: pfku.Quantity(PidAngularRate,f64);
+    r.value = 0.2;
+    a.value = 0.0;
+    sc: [1]PsdSchedule;
+    gn: [1]PsdGains;
+    #assert sb_psd_schedule(r, a, sc[..]) == PjpStatus.ok && sb_psd_schedule_raw(0.2, 0.0, sc[..]) == PjpStatus.ok;
+    #assert sb_psd_gains(r, a, gn[..]) == PjpStatus.ok && sb_psd_gains_raw(0.2, 0.0, gn[..]) == PjpStatus.ok;
+    fx := pjp_fixture();
+    fo: [1]PsdForce;
+    #assert sb_psd_force(fx.q[..], fx.slides[..], fx.rate[..], fx.target[..], fx.target_rate[..], fo[..]) == PjpStatus.ok;
+    qraw: [9]f64;
+    rraw: [7]f64;
+    for i:0..<7 { qraw[i] = fx.q[i].value; }
+    for i:0..<2 { qraw[7 + i] = fx.slides[i].value; }
+    #assert sb_psd_force_raw(qraw[..], rraw[..], qraw[0..<7], rraw[..], fo[..]) == PjpStatus.ok;
+}

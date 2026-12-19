@@ -1,0 +1,56 @@
+// Transitive #stack_bound(BYTES) gate over panda-joint-pd.coax and
+// panda-joint-pd-tracking-control.coax without mutating frozen historical SDK
+// qualification source SHA-256s (#1274 / coax#23).
+#load "panda-joint-pd-tracking-control.coax";
+
+sb_pjp_forward :: (
+    angles:[]pfku.Quantity(pfku.Radian,f64),
+    slides:[]pfku.Quantity(pfku.Metre,f64),
+    rates:[]pfku.Quantity(PidAngularRate,f64),
+    target:[]pfku.Quantity(pfku.Radian,f64),
+    target_rates:[]pfku.Quantity(PidAngularRate,f64),
+    kp:[]pfku.Quantity(PjpStiffness,f64),
+    kd:[]pfku.Quantity(PjpDamping,f64),
+    output:[]PjpOutput
+)->PjpStatus #export_c #effects(all) #stack_bound(65536) {
+    return pjp_forward(angles,slides,rates,target,target_rates,kp,kd,output);
+}
+
+sb_pjp_forward_raw :: (coefficients:[]f64,output:[]PjpOutput)->PjpStatus #export_c #effects(all) #stack_bound(65536) {
+    return pjp_forward_raw(coefficients,output);
+}
+
+sb_pnt_status :: (stage:int,code:int)->PntStatus #export_c #effects(all) #stack_bound(4096) { return pnt_status(stage,code); }
+sb_pnt_ok :: (status:PntStatus)->bool #export_c #effects(all) #stack_bound(4096) { return pnt_ok(status); }
+sb_pnt_case_owned :: (case_id:int)->PntCase #export_c #effects(all) #stack_bound(8192) { return pnt_case_owned(case_id); }
+sb_pnt_reference_owned :: (config:PntCase,tick:int)->PntReference #export_c #effects(all) #stack_bound(16384) { return pnt_reference_owned(config,tick); }
+sb_pnt_pulsed :: (case_id:int,tick:int)->bool #export_c #effects(all) #stack_bound(4096) { return pnt_pulsed(case_id,tick); }
+sb_pnt_control_owned :: (config:PntCase,tick:int,coordinates:[9]f64,rates:[9]f64)->PntControlResult #export_c #effects(all) #stack_bound(98304) {
+    return pnt_control_owned(config,tick,coordinates,rates);
+}
+sb_pnt_apply_owned :: (command:PntCommand,coordinates:[9]f64,rates:[9]f64)->PntStepResult #export_c #effects(all) #stack_bound(98304) {
+    return pnt_apply_owned(command,coordinates,rates);
+}
+
+#test "panda-joint-pd and tracking-control #stack_bound entrypoints execute end-to-end" {
+    cfg := sb_pnt_case_owned(0);
+    #assert sb_pnt_ok(sb_pnt_status(0, 0)) && !sb_pnt_pulsed(0, 0);
+    ref := sb_pnt_reference_owned(cfg, 0);
+    #assert ref.status == PqtStatus.ok;
+    ctl := sb_pnt_control_owned(cfg, 0, cfg.initial.q, cfg.initial.v);
+    #assert sb_pnt_ok(ctl.status);
+    stp := sb_pnt_apply_owned(ctl.command, cfg.initial.q, cfg.initial.v);
+    #assert sb_pnt_ok(stp.status);
+
+    slides: [2]pfku.Quantity(pfku.Metre,f64);
+    slides[0].value = cfg.initial.q[7];
+    slides[1].value = cfg.initial.q[8];
+    rates_pid: [7]pfku.Quantity(PidAngularRate,f64);
+    pout: [1]PjpOutput;
+    #assert sb_pjp_forward(ref.reference.angle[..], slides[..], rates_pid[..], ref.reference.angle[..], rates_pid[..], cfg.kp[..], cfg.kd[..], pout[..]) == PjpStatus.ok;
+    fx := pjp_fixture();
+    raw: [44]f64;
+    for i:0..<7 { raw[i] = fx.q[i].value; raw[16 + i] = fx.target[i].value; raw[30 + i] = fx.kp[i].value; raw[37 + i] = fx.kd[i].value; }
+    for i:0..<2 { raw[7 + i] = fx.slides[i].value; }
+    #assert sb_pjp_forward_raw(raw[..], pout[..]) == PjpStatus.ok;
+}

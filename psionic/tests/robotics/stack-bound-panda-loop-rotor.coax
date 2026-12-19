@@ -1,0 +1,58 @@
+// Transitive #stack_bound(BYTES) gate over panda-loop.coax and rotor-pd.coax
+// without mutating frozen historical SDK qualification source SHA-256s (#1274 / coax#23).
+#load "../../lib/robotics/panda-loop.coax";
+#load "../../lib/robotics/rotor-pd.coax";
+
+sb_pl_phase_valid :: (phase:int)->bool #export_c #effects(all) #stack_bound(8192) { return pl_phase_valid(phase); }
+sb_pl_valid :: (s:PlState)->bool #export_c #effects(all) #stack_bound(8192) { return pl_valid(s); }
+sb_pl_new :: ()->PlState #export_c #effects(all) #stack_bound(8192) { return pl_new(); }
+sb_pl_reset :: (s:PlState)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_reset(s); }
+sb_pl_reset_done :: (s:PlState,effect:int)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_reset_done(s,effect); }
+sb_pl_request :: (s:PlState)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_request(s); }
+sb_pl_accept :: (s:PlState,tag:PlTag,now:int,words:[]u32,out:[]PlAction,work:[]PlAction,overlap:bool)->PlResult #export_c #effects(all) #stack_bound(8192) {
+    return pl_accept(s,tag,now,words,out,work,overlap);
+}
+sb_pl_choose :: (s:PlState,now:int)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_choose(s,now); }
+sb_pl_hold :: (s:PlState,now:int)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_hold(s,now); }
+sb_pl_commit :: (s:PlState,now:int,physics_steps:int,effect:int)->PlResult #export_c #effects(all) #stack_bound(8192) {
+    return pl_commit(s,now,physics_steps,effect);
+}
+sb_pl_refuse :: (s:PlState)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_refuse(s); }
+sb_pl_finish :: (s:PlState,success:bool)->PlResult #export_c #effects(all) #stack_bound(8192) { return pl_finish(s,success); }
+
+sb_rpd_analyze :: (params:[]RpdParams,output:[]RpdAnalysis)->RpdStatus #export_c #effects(all) #stack_bound(8192) { return rpd_analyze(params,output); }
+sb_rpd_analyze_raw :: (params:[]f64,output:[]RpdAnalysis)->RpdStatus #export_c #effects(all) #stack_bound(8192) { return rpd_analyze_raw(params,output); }
+sb_rpd_step :: (params:[]RpdParams,state:[]RpdState,output:[]RpdOutput)->RpdStatus #export_c #effects(all) #stack_bound(8192) { return rpd_step(params,state,output); }
+sb_rpd_step_raw :: (params:[]f64,state:[]f64,output:[]RpdOutput)->RpdStatus #export_c #effects(all) #stack_bound(8192) { return rpd_step_raw(params,state,output); }
+
+#test "panda-loop and rotor-pd #stack_bound entrypoints execute end-to-end" {
+    s := sb_pl_new();
+    #assert sb_pl_phase_valid(0) && sb_pl_valid(s);
+    s = sb_pl_reset_done(s, 0).state;
+    req := sb_pl_request(s);
+    #assert req.status == PlStatus.ok;
+    words: [112]u32;
+    acts: [8]PlAction;
+    work: [8]PlAction;
+    acc := sb_pl_accept(req.state, req.tag, 0, words[..], acts[..], work[..], false);
+    #assert acc.status == PlStatus.ok;
+    ch := sb_pl_choose(acc.state, 0);
+    #assert ch.status == PlStatus.ok;
+    cm := sb_pl_commit(ch.state, 0, 25, 0);
+    #assert cm.status == PlStatus.ok;
+    _ = sb_pl_hold(req.state, 0);
+    _ = sb_pl_refuse(req.state);
+    _ = sb_pl_finish(cm.state, true);
+    _ = sb_pl_reset(cm.state);
+
+    p := [1]RpdParams.[rpd_fixture()];
+    ana: [1]RpdAnalysis;
+    #assert sb_rpd_analyze(p[..], ana[..]) == RpdStatus.ok;
+    praw := [5]f64.[1.0, 2.0, 4.0, 1.0, 0.5];
+    #assert sb_rpd_analyze_raw(praw[..], ana[..]) == RpdStatus.ok;
+    st: [1]RpdState;
+    out: [1]RpdOutput;
+    #assert sb_rpd_step(p[..], st[..], out[..]) == RpdStatus.ok;
+    sraw := [2]f64.[0.25, -0.5];
+    #assert sb_rpd_step_raw(praw[..], sraw[..], out[..]) == RpdStatus.ok;
+}

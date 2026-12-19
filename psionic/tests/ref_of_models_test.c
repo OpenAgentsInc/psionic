@@ -16,7 +16,12 @@
 
 #include "deepseek-ref.h"
 #include "ergo-ref.h"
+#if defined(PSIONIC_TEST_METAL)
 #include "inkling-ref.h"
+#endif
+#if defined(PSIONIC_TEST_CUDA)
+#include "inkling-cuda-ref.h"
+#endif
 #include "parakeet-ref.h"
 #include "csm-ref.h"
 
@@ -1256,7 +1261,210 @@ cleanup:
 #endif /* PSIONIC_TEST_METAL */
 
 #if defined(PSIONIC_TEST_CUDA)
-static int test_parakeet_cuda(const char *cu_path) {
+static int test_deepseek_cuda(const char *cu_path, PcStream stream) {
+    static const int shapes[5] = { 1, 7, 8, 65, 195 };
+    static const int tok_modes[2] = { 1, 3 };
+    static const int qtypes[2] = { 8, 100 };
+    const int cols = 64, max_rows = 195, max_tok = 3;
+    size_t len = 0;
+    char *src = read_text_file(cu_path, &len);
+    PcModule mod = NULL;
+    PcKernel k_rms = NULL, k_mv = NULL;
+    PcBuffer d_w = 0, d_sc = 0, d_gr = 0, d_x = 0, d_nw = 0, d_out = 0;
+    double sec = 0.0;
+    uint16_t h_w[195 * 4 * 34], h_nw[256];
+    uint8_t h_sc[195 * 4 * 8];
+    uint32_t h_gr[64];
+    float h_x[3 * 256], h_out[3 * 260 + 2 * CANARY_PAD], ref_out[3 * 260];
+    int ok = 0;
+
+    memset(h_w, 0, sizeof(h_w));
+    memset(h_sc, 0, sizeof(h_sc));
+    memset(h_gr, 0, sizeof(h_gr));
+    if (!src) return 0;
+    if (pc_compile(src, len, "deepseek-cuda", &mod, &sec) != PC_OK) {
+        free(src);
+        fprintf(stderr, "FAIL [cuda] deepseek pc_compile: %s\n", pc_log());
+        return 0;
+    }
+    free(src);
+    printf("  [compile] deepseek   CUDA PTX ready in %.3f s\n", sec);
+
+    if (pc_kernel(mod, "ds_rmsnorm_bf16", &k_rms) != PC_OK ||
+        pc_kernel(mod, "ds_matvec_any", &k_mv) != PC_OK ||
+        pc_alloc(sizeof(h_w), &d_w) != PC_OK ||
+        pc_alloc(sizeof(h_sc), &d_sc) != PC_OK ||
+        pc_alloc(sizeof(h_gr), &d_gr) != PC_OK ||
+        pc_alloc(sizeof(h_x), &d_x) != PC_OK ||
+        pc_alloc(sizeof(h_nw), &d_nw) != PC_OK ||
+        pc_alloc(sizeof(h_out), &d_out) != PC_OK) {
+        fprintf(stderr, "FAIL [cuda] deepseek setup: %s\n", pc_log());
+        goto ds_cu_cleanup;
+    }
+    for (int i = 0; i < max_tok * 256; i++) h_x[i] = adv_f32(11, i);
+    for (int i = 0; i < 256; i++) h_nw[i] = f32_to_bf16(0.75f + 0.125f * (float)(i % 5));
+    pc_upload(d_x, h_x, sizeof(h_x), stream);
+    pc_upload(d_nw, h_nw, sizeof(h_nw), stream);
+    pc_upload(d_gr, h_gr, sizeof(h_gr), stream);
+
+    for (int si = 3; si < 5; si++) {
+        int dim = shapes[si];
+        for (int ti = 0; ti < 2; ti++) {
+            int nt = tok_modes[ti];
+            int active = nt * dim;
+            int tot = active + 2 * CANARY_PAD;
+            PcArg args[4] = {
+                { PC_ARG_INT, dim, 0.0, 0, 0 },
+                { PC_ARG_VIEW, 0, 0.0, d_x, active },
+                { PC_ARG_VIEW, 0, 0.0, d_nw, dim },
+                { PC_ARG_VIEW, 0, 0.0, d_out + (PcBuffer)(CANARY_PAD * 4), active }
+            };
+            ref_rt_canary_fill_f32((coax_v_f32){ h_out, tot });
+            pc_upload(d_out, h_out, (size_t)tot * sizeof(float), stream);
+            if (pc_launch_groups(k_rms, nt, 256, args, 4, stream) != PC_OK ||
+                pc_download(h_out, d_out, (size_t)tot * sizeof(float), stream) != PC_OK ||
+                pc_sync_stream(stream) != PC_OK) {
+                fprintf(stderr, "FAIL [cuda] ds_rmsnorm_bf16 launch: %s\n", pc_log());
+                goto ds_cu_cleanup;
+            }
+            for (int it = 0; it < nt; it++) {
+                ref_ds_rmsnorm_bf16(it, dim, (coax_v_f32){ h_x, active }, (coax_v_u16){ h_nw, dim }, (coax_v_f32){ ref_out, active });
+            }
+            if (!verify_canary_and_tol("ds_rmsnorm_bf16(cuda)", dim, nt, h_out, tot, ref_out, active, 65536, 1e-2f, 1e-2f)) goto ds_cu_cleanup;
+        }
+    }
+
+    for (int qi = 0; qi < 2; qi++) {
+        int qt = qtypes[qi];
+        int w_u16_per_row = (qt == 8) ? ((cols / 32) * 17) : (cols / 4);
+        if (qt == 8) pack_q8_0_u16(max_rows, cols, 23, h_w);
+        else pack_mxfp4_u16(max_rows, cols, 29, h_w, h_sc);
+        pc_upload(d_w, h_w, sizeof(h_w), stream);
+        pc_upload(d_sc, h_sc, sizeof(h_sc), stream);
+        for (int si = 0; si < 5; si++) {
+            int rows = shapes[si];
+            int rg = (rows + 3) / 4;
+            for (int ti = 0; ti < 2; ti++) {
+                int nt = tok_modes[ti];
+                int active = nt * rows;
+                int tot = active + 2 * CANARY_PAD;
+                int items = nt * rg;
+                PcArg args[9] = {
+                    { PC_ARG_INT, rows, 0.0, 0, 0 },
+                    { PC_ARG_INT, cols, 0.0, 0, 0 },
+                    { PC_ARG_INT, nt,   0.0, 0, 0 },
+                    { PC_ARG_INT, qt,   0.0, 0, 0 },
+                    { PC_ARG_VIEW, 0, 0.0, d_w, rows * w_u16_per_row },
+                    { PC_ARG_VIEW, 0, 0.0, d_sc, rows * (cols / 32) },
+                    { PC_ARG_VIEW, 0, 0.0, d_gr, 64 },
+                    { PC_ARG_VIEW, 0, 0.0, d_x, nt * cols },
+                    { PC_ARG_VIEW, 0, 0.0, d_out + (PcBuffer)(CANARY_PAD * 4), active }
+                };
+                ref_rt_canary_fill_f32((coax_v_f32){ h_out, tot });
+                pc_upload(d_out, h_out, (size_t)tot * sizeof(float), stream);
+                if (pc_launch_groups(k_mv, items, 128, args, 9, stream) != PC_OK ||
+                    pc_download(h_out, d_out, (size_t)tot * sizeof(float), stream) != PC_OK ||
+                    pc_sync_stream(stream) != PC_OK) {
+                    fprintf(stderr, "FAIL [cuda] ds_matvec_any launch: %s\n", pc_log());
+                    goto ds_cu_cleanup;
+                }
+                for (int it = 0; it < items; it++) {
+                    ref_ds_matvec_any(it, rows, cols, nt, qt,
+                                      (coax_v_u16){ h_w, rows * w_u16_per_row },
+                                      (coax_v_u8){ h_sc, rows * (cols / 32) },
+                                      (coax_v_u32){ h_gr, 64 },
+                                      (coax_v_f32){ h_x, nt * cols },
+                                      (coax_v_f32){ ref_out, active });
+                }
+                if (!verify_canary_and_tol("ds_matvec_any(cuda)", rows, nt, h_out, tot, ref_out, active, 32, 1e-3f, 1e-3f)) goto ds_cu_cleanup;
+            }
+        }
+    }
+    printf("  [PASS] DeepSeek CUDA GPU vs #ref_of twins (ds_rmsnorm_bf16, ds_matvec_any Q8_0/MXFP4)\n");
+    ok = 1;
+ds_cu_cleanup:
+    if (d_out) pc_free(d_out);
+    if (d_nw) pc_free(d_nw);
+    if (d_x) pc_free(d_x);
+    if (d_gr) pc_free(d_gr);
+    if (d_sc) pc_free(d_sc);
+    if (d_w) pc_free(d_w);
+    if (mod) pc_unload(mod);
+    return ok;
+}
+
+static int test_inkling_cuda(const char *cu_path, PcStream stream) {
+    static const int shapes[5] = { 1, 7, 8, 65, 195 };
+    static const int tok_modes[2] = { 1, 3 };
+    size_t len = 0;
+    char *src = read_text_file(cu_path, &len);
+    PcModule mod = NULL;
+    PcKernel k_rms = NULL;
+    PcBuffer d_x = 0, d_w = 0, d_out = 0;
+    double sec = 0.0;
+    float h_x[3 * 256], h_w[256], h_out[3 * 256 + 2 * CANARY_PAD], ref_out[3 * 256];
+    int ok = 0;
+
+    if (!src) return 0;
+    if (pc_compile(src, len, "inkling-cuda", &mod, &sec) != PC_OK) {
+        free(src);
+        fprintf(stderr, "FAIL [cuda] inkling pc_compile: %s\n", pc_log());
+        return 0;
+    }
+    free(src);
+    printf("  [compile] inkling    CUDA PTX ready in %.3f s\n", sec);
+
+    if (pc_kernel(mod, "ink_rmsnorm", &k_rms) != PC_OK ||
+        pc_alloc(sizeof(h_x), &d_x) != PC_OK ||
+        pc_alloc(sizeof(h_w), &d_w) != PC_OK ||
+        pc_alloc(sizeof(h_out), &d_out) != PC_OK) {
+        fprintf(stderr, "FAIL [cuda] inkling setup: %s\n", pc_log());
+        goto ink_cu_cleanup;
+    }
+    for (int i = 0; i < 3 * 256; i++) h_x[i] = adv_f32(131, i);
+    for (int i = 0; i < 256; i++) h_w[i] = 0.75f + 0.0625f * (float)(i % 7);
+    pc_upload(d_x, h_x, sizeof(h_x), stream);
+    pc_upload(d_w, h_w, sizeof(h_w), stream);
+
+    for (int si = 0; si < 5; si++) {
+        int dim = shapes[si];
+        for (int ti = 0; ti < 2; ti++) {
+            int nt = tok_modes[ti];
+            int active = nt * dim;
+            int tot = active + 2 * CANARY_PAD;
+            PcArg args[6] = {
+                { PC_ARG_INT, dim, 0.0, 0, 0 },
+                { PC_ARG_INT, 1,   0.0, 0, 0 },
+                { PC_ARG_F32, 0,   1e-6, 0, 0 },
+                { PC_ARG_VIEW, 0, 0.0, d_x, active },
+                { PC_ARG_VIEW, 0, 0.0, d_w, dim },
+                { PC_ARG_VIEW, 0, 0.0, d_out + (PcBuffer)(CANARY_PAD * 4), active }
+            };
+            ref_rt_canary_fill_f32((coax_v_f32){ h_out, tot });
+            pc_upload(d_out, h_out, (size_t)tot * sizeof(float), stream);
+            if (pc_launch_groups(k_rms, nt, 256, args, 6, stream) != PC_OK ||
+                pc_download(h_out, d_out, (size_t)tot * sizeof(float), stream) != PC_OK ||
+                pc_sync_stream(stream) != PC_OK) {
+                fprintf(stderr, "FAIL [cuda] ink_rmsnorm launch: %s\n", pc_log());
+                goto ink_cu_cleanup;
+            }
+            for (int it = 0; it < nt; it++) {
+                ref_ink_cuda_rmsnorm(it, dim, 1, 1e-6f, (coax_v_f32){ h_x, active }, (coax_v_f32){ h_w, dim }, (coax_v_f32){ ref_out, active });
+            }
+            if (!verify_canary_and_tol("ink_rmsnorm(cuda)", dim, nt, h_out, tot, ref_out, active, 16, 1e-4f, 1e-4f)) goto ink_cu_cleanup;
+        }
+    }
+    printf("  [PASS] Inkling CUDA GPU vs #ref_of twin (ink_rmsnorm)\n");
+    ok = 1;
+ink_cu_cleanup:
+    if (d_out) pc_free(d_out);
+    if (d_w) pc_free(d_w);
+    if (d_x) pc_free(d_x);
+    if (mod) pc_unload(mod);
+    return ok;
+}
+
+static int test_models_cuda(const char *ds_cu_path, const char *ink_cu_path, const char *pk_cu_path) {
     PcDeviceInfo info;
     PcStatus st = pc_open(&info);
     if (st == PC_ABSENT) {
@@ -1271,9 +1479,10 @@ static int test_parakeet_cuda(const char *cu_path) {
         printf("  [SKIP] CUDA device '%s' present, NVRTC absent\n", info.name);
         return 1;
     }
+    printf("  [device] %s (sm_%d%d)\n", info.name, info.major, info.minor);
     {
         size_t len = 0;
-        char *src = read_text_file(cu_path, &len);
+        char *src = NULL;
         PcModule mod = NULL;
         PcKernel k_rows = NULL;
         PcStream stream = NULL;
@@ -1285,15 +1494,29 @@ static int test_parakeet_cuda(const char *cu_path) {
         float h_y[195 + 2 * CANARY_PAD], ref_y[195];
         int ok = 0;
 
-        if (!src) return 0;
+        if (pc_stream(&stream) != PC_OK) {
+            fprintf(stderr, "FAIL [cuda] pc_stream: %s\n", pc_log());
+            return 0;
+        }
+        if (!test_deepseek_cuda(ds_cu_path, stream) || !test_inkling_cuda(ink_cu_path, stream)) {
+            pc_destroy_stream(stream);
+            return 0;
+        }
+
+        src = read_text_file(pk_cu_path, &len);
+        if (!src) {
+            pc_destroy_stream(stream);
+            return 0;
+        }
         st = pc_compile(src, len, "parakeet-cuda", &mod, &sec);
         free(src);
         if (st != PC_OK) {
             fprintf(stderr, "FAIL [cuda] pc_compile: %s\n", pc_log());
+            pc_destroy_stream(stream);
             return 0;
         }
+        printf("  [compile] parakeet   CUDA PTX ready in %.3f s\n", sec);
         if (pc_kernel(mod, "pkc_rows", &k_rows) != PC_OK ||
-            pc_stream(&stream) != PC_OK ||
             pc_alloc(sizeof(h_w), &d_w) != PC_OK ||
             pc_alloc(sizeof(h_b), &d_b) != PC_OK ||
             pc_alloc(sizeof(h_x), &d_x) != PC_OK ||
@@ -1326,9 +1549,9 @@ static int test_parakeet_cuda(const char *cu_path) {
             };
             ref_rt_canary_fill_f32((coax_v_f32){ h_y, tot });
             pc_upload(d_y, h_y, (size_t)tot * sizeof(float), stream);
-            if (pc_launch(stream, k_rows, items, 128, 128, args, 8) != PC_OK ||
+            if (pc_launch_groups(k_rows, items, 128, args, 8, stream) != PC_OK ||
                 pc_download(h_y, d_y, (size_t)tot * sizeof(float), stream) != PC_OK ||
-                pc_sync(stream) != PC_OK) {
+                pc_sync_stream(stream) != PC_OK) {
                 fprintf(stderr, "FAIL [cuda] pkc_rows launch: %s\n", pc_log());
                 goto cu_cleanup;
             }
@@ -1350,7 +1573,7 @@ static int test_parakeet_cuda(const char *cu_path) {
         if (d_x) pc_free(d_x);
         if (d_b) pc_free(d_b);
         if (d_w) pc_free(d_w);
-        if (stream) pc_stream_free(stream);
+        if (stream) pc_destroy_stream(stream);
         if (mod) pc_unload(mod);
         return ok;
     }
@@ -1383,11 +1606,11 @@ int main(int argc, char **argv) {
     printf("  [PASS] All 5 model families verified on live Apple Silicon Metal 4 GPU against #ref_of scalar twins!\n");
     return 0;
 #elif defined(PSIONIC_TEST_CUDA)
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <parakeet.cu>\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <deepseek.cu> <inkling.cu> <parakeet.cu>\n", argv[0]);
         return 2;
     }
-    return test_parakeet_cuda(argv[1]) ? 0 : 1;
+    return test_models_cuda(argv[1], argv[2], argv[3]) ? 0 : 1;
 #else
     (void)argc;
     (void)argv;

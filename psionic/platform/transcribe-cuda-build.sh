@@ -64,7 +64,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   ar rcs "$out/libpsionic-cohere-asr.a" \
     "$out/obj/cohere-asr.o" "$out/obj/cohere-asr-coax.o" "$out/obj/cohere-cuda-host.o" "$out/obj/cohere-pm-cuda-shim.o" "${compat_objs[@]}"
 
-  "$cc_bin" -O3 "$out/obj/transcribe-serve.o" "$out/libpsionic-cohere-asr.a" "${compat_objs[@]}" \
+  "$cc_bin" -O3 "$out/obj/transcribe-serve.o" "$out/libpsionic-cohere-asr.a" \
     "${compat_ldflags[@]}" -ldl -lm -lpthread \
     -o "$out/psionic-transcribe-serve"
 

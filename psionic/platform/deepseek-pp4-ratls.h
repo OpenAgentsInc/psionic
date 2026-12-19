@@ -414,9 +414,12 @@ struct DsPpRingNode {
         X509_gmtime_adj(X509_getm_notBefore(tls_cert), -60);
         X509_gmtime_adj(X509_getm_notAfter(tls_cert), 86400 * 14);
         X509_set_pubkey(tls_cert, tls_pkey);
-        X509_NAME *nm = X509_get_subject_name(tls_cert);
+        X509_NAME *nm = X509_NAME_new();
+        if (!nm) { err_out = "X509_NAME_new failed"; return false; }
         X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC, (const unsigned char *)"oa-psionic-pp4-stage", -1, -1, 0);
+        X509_set_subject_name(tls_cert, nm);
         X509_set_issuer_name(tls_cert, nm);
+        X509_NAME_free(nm);
         if (X509_sign(tls_cert, tls_pkey, EVP_sha256()) <= 0 ||
             !ds_extract_cert_spki_sha256(tls_cert, my_spki_sha256)) {
             err_out = "OpenSSL self-signed X509 generation failed";

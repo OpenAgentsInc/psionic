@@ -192,8 +192,42 @@ else
   "$cc" -O2 "${objs[@]}" -ldl -lm -lpthread -o "$out/ref-of-qwen4-nemochonk-test"
 fi
 
+python3 -I - "$out/qwen4-kernels.cu" "$out/qwen4-test.cu" "q4_mma_bf16_q8s" \
+             "$out/nemochonk-kernels.cu" "$out/nemochonk-test.cu" "nc_mma_32x64" <<'PY'
+import re, sys
+
+def filter_global_kernels(src_path, dst_path, keep_name):
+    src = open(src_path, encoding="utf-8").read()
+    out, i, n = [], 0, len(src)
+    pat = re.compile(r'extern "C" __global__ void ([A-Za-z0-9_]+)\s*\(')
+    while i < n:
+        m = pat.search(src, i)
+        if not m:
+            out.append(src[i:])
+            break
+        out.append(src[i:m.start()])
+        kname = m.group(1)
+        brace = src.find("{", m.end())
+        depth, j = 1, brace + 1
+        while j < n and depth > 0:
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+            j += 1
+        if kname == keep_name:
+            out.append(src[m.start():j])
+        i = j
+    text = "".join(out)
+    assert f"__global__ void {keep_name}" in text, f"missing {keep_name} in {src_path}"
+    open(dst_path, "w", encoding="utf-8").write(text)
+
+filter_global_kernels(sys.argv[1], sys.argv[2], sys.argv[3])
+filter_global_kernels(sys.argv[4], sys.argv[5], sys.argv[6])
+PY
+
 "$out/ref-of-qwen4-nemochonk-test" \
   "$out/qwen4-kernels.metal" \
   "$out/nemochonk-kernels.metal" \
-  "$out/qwen4-kernels.cu" \
-  "$out/nemochonk-kernels.cu"
+  "$out/qwen4-test.cu" \
+  "$out/nemochonk-test.cu"

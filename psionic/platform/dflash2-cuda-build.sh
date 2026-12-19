@@ -39,6 +39,9 @@ if [[ "$coax" != "skip" ]]; then
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
+#load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
+#load "$repo/psionic/lib/qwen4/constrained-decode.coax";
+#load "$repo/psionic/lib/qwen4/decoder-harness.coax";
 #load "$repo/psionic/lib/qwen4/dflash.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
 #load "$repo/psionic/lib/qwen4/hw-policy.coax";
@@ -52,7 +55,12 @@ if [[ "$coax" != "skip" ]]; then
 #load "$repo/psionic/lib/vision-cache.coax";
 #load "$repo/psionic/lib/oaci-kem.coax";
 #load "$repo/psionic/lib/oaci-sign.coax";
+#load "$repo/psionic/lib/device/pq-top128-commit.coax";
+#load "$repo/psionic/lib/mesh/hybrid-split-moa.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
+#load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
+#load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
+#load "$repo/psionic/lib/responses/store-policy.coax";
 EOF
 
   psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"

@@ -5,7 +5,13 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 coax=${COAX:-$PWD/coax/bin/coax}
-cc=${COAX_CC:-cc}
+if [[ -n "${COAX_CC:-}" ]]; then
+    cc="$COAX_CC"
+elif [[ "$(uname -s)" == "Linux" ]] && command -v clang >/dev/null 2>&1; then
+    cc="clang"
+else
+    cc="cc"
+fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/psionic-stack-bounds.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
@@ -51,12 +57,10 @@ stack_modules = [
     "psionic/lib/qwen4/chat-encode.coax",
     "psionic/lib/inkling/json-schema.coax",
     "psionic/lib/whisper/engine.coax",
-    "psionic/lib/robotics/panda-control.coax",
-    "psionic/lib/robotics/panda-joint-pd.coax",
-    "psionic/tests/robotics/panda-joint-pd-tracking-control.coax",
-    "psionic/tests/robotics/panda-scheduled-pd-control.coax",
-    "psionic/lib/robotics/rotor-pd.coax",
-    "psionic/lib/robotics/panda-loop.coax",
+    "psionic/tests/robotics/stack-bound-panda-control.coax",
+    "psionic/tests/robotics/stack-bound-panda-loop-rotor.coax",
+    "psionic/tests/robotics/stack-bound-panda-tracking.coax",
+    "psionic/tests/robotics/stack-bound-panda-scheduled.coax",
 ]
 
 print("=== Part 1: coax.stack.v1 (-O0 debug & -O2 release) ===")

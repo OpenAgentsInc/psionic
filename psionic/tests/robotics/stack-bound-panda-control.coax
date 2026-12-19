@@ -1,0 +1,25 @@
+// Transitive #stack_bound(BYTES) gate over panda-control.coax without mutating
+// frozen historical SDK qualification source SHA-256s (#1274 / coax#23).
+#load "../../lib/robotics/panda-control.coax";
+
+sb_pc_default_home :: ()->[7]f64 #export_c #effects(all) #stack_bound(4096) {
+    return pc_default_home();
+}
+
+sb_pc_reset :: (state:[]PcState,sample:PcSample,home:[]f64)->PcStatus #export_c #effects(all) #stack_bound(16384) {
+    return pc_reset(state,sample,home);
+}
+
+sb_pc_step :: (state:[]PcState,sample:PcSample,action:[]f64,new_goal:bool)->PcOutput #export_c #effects(all) #stack_bound(65536) {
+    return pc_step(state,sample,action,new_goal);
+}
+
+#test "panda-control #stack_bound entrypoints execute end-to-end" {
+    sample := pc_fixture();
+    home := sb_pc_default_home();
+    state: [1]PcState;
+    #assert sb_pc_reset(state[..], sample, home[..]) == PcStatus.ok;
+    act := [7]f64.[0, 0, 0, 0, 0, 0, 0];
+    out := sb_pc_step(state[..], sample, act[..], false);
+    #assert out.status == PcStatus.ok;
+}

@@ -36,6 +36,7 @@ static coax_v_u32 vu32(uint32_t *p, int64_t n) { return (coax_v_u32){p, n}; }
 static coax_v_u16 vu16(uint16_t *p, int64_t n) { return (coax_v_u16){p, n}; }
 static coax_v_u64 vu64(uint64_t *p, int64_t n) { return (coax_v_u64){p, n}; }
 
+#ifdef __APPLE__
 static uint16_t adv_qscale_f16(uint64_t seed, int idx) {
     if (idx == 0) return 0x0000U; /* +0.0 */
     if (idx == 1) return 0x8000U; /* -0.0 */
@@ -47,7 +48,6 @@ static uint16_t adv_qscale_f16(uint64_t seed, int idx) {
     return (uint16_t)(sign | exp_b);
 }
 
-#ifdef __APPLE__
 #define PM_TRY(x) do { \
     PmStatus s_ = (x); \
     if (s_ != PM_OK) { fprintf(stderr, "Metal error at %s:%d (%s): %s\n", __FILE__, __LINE__, #x, pm_log()); exit(1); } \

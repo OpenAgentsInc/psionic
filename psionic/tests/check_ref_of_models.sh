@@ -156,6 +156,14 @@ ref_ink_ctrl_up_apply_gf :: (item: int, dim: int, rank: int, w_gf: []u32, gate: 
 }
 EOF
 
+cat > "$out_dir/inkling-cuda-ref.coax" << EOF
+#load "$repo/psionic/lib/inkling/kernels-cuda.coax";
+
+ref_ink_cuda_rmsnorm :: (item: int, dim: int, has_w: int, eps: f32, x: []f32, w: []f32, out: []f32) #export_c #effects(reads, writes, traps) {
+    ink_rmsnorm_ref(item, dim, has_w, eps, x, w, out);
+}
+EOF
+
 cat > "$out_dir/parakeet-ref.coax" << EOF
 #load "$repo/psionic/lib/parakeet/cuda.coax";
 
@@ -203,11 +211,17 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   cc_target_flags=(-mmacosx-version-min=15.0)
 fi
 
-ref_objs=()
-for m in deepseek ergo inkling parakeet csm; do
+ref_metal_objs=()
+ref_cuda_objs=()
+for m in deepseek ergo inkling inkling-cuda parakeet csm; do
   "$coax" c "$out_dir/$m-ref.coax" --pkg "coax=$coax_lib" --release --library --header "$out_dir/$m-ref.h" > "$out_dir/$m-ref.c"
   "$cc_bin" -std=c11 "${cc_target_flags[@]}" -O2 -ffp-contract=off -fno-fast-math -Wno-unused-function -c "$out_dir/$m-ref.c" -o "$out_dir/$m-ref.o"
-  ref_objs+=("$out_dir/$m-ref.o")
+  if [[ "$m" != "inkling-cuda" ]]; then
+    ref_metal_objs+=("$out_dir/$m-ref.o")
+  fi
+  if [[ "$m" != "inkling" ]]; then
+    ref_cuda_objs+=("$out_dir/$m-ref.o")
+  fi
 done
 
 gpu_lock=()
@@ -219,13 +233,16 @@ echo "=== [4/4] Live GPU differential execution across ragged tail shapes (1, 7,
 if [[ "$(uname -s)" == "Darwin" ]]; then
   san_flags=()
   [[ "${SANITIZE:-1}" == "1" ]] && san_flags=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+  /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+    -DPSIONIC_TEST_CUDA=1 -Ipsionic/platform -I"$out_dir" \
+    -fsyntax-only psionic/tests/ref_of_models_test.c
   /usr/bin/clang -mmacosx-version-min=15.0 -O2 -fobjc-arc "${san_flags[@]}" \
     -Ipsionic/platform -c psionic/platform/metal-host.m -o "$out_dir/metal-host.o"
   /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror "${san_flags[@]}" \
     -DPSIONIC_TEST_METAL=1 -Ipsionic/platform -I"$out_dir" \
     psionic/tests/ref_of_models_test.c \
     "$out_dir/metal-host.o" \
-    "${ref_objs[@]}" \
+    "${ref_metal_objs[@]}" \
     -framework Metal -framework Foundation -lm -lpthread \
     -o "$out_dir/ref_of_models_test"
 
@@ -242,8 +259,8 @@ else
     -DPSIONIC_TEST_CUDA=1 -Ipsionic/platform -I"$out_dir" \
     psionic/tests/ref_of_models_test.c \
     "$out_dir/cuda-host.o" \
-    "${ref_objs[@]}" \
+    "${ref_cuda_objs[@]}" \
     -ldl -lm -lpthread \
     -o "$out_dir/ref_of_models_test"
-  timeout 180 "$out_dir/ref_of_models_test" "$out_dir/parakeet.cu"
+  timeout 180 "$out_dir/ref_of_models_test" "$out_dir/deepseek.cu" "$out_dir/inkling.cu" "$out_dir/parakeet.cu"
 fi
