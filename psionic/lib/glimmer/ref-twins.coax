@@ -1,0 +1,270 @@
+// Pure portable scalar reference twins (#effects(computes, reads, writes, traps))
+// for Muse Glimmer 1.5 NVIDIA CUDA kernels (`psionic/lib/glimmer/cuda-kernels.coax`).
+//
+// Zero `#export_c`, zero `#foreign`, zero `= ---`, and zero device primitives (`cu_*`),
+// so `coax cuda --release` validates `#ref_of` without emitting reference code into `.cu`.
+
+#load "@coax/compute/ref_twin.coax";
+
+gl_rt_f16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    u := cast(u32)h;
+    sign := (u & 0x8000) << 16;
+    e := (u >> 10) & 31;
+    m := u & 1023;
+    if e == 0 {
+        if m == 0 { return f32_from_bits(sign); }
+        return f32_from_bits(sign | f32_bits(f32(m) * f32_from_bits(0x33800000)));
+    }
+    if e == 31 {
+        if m == 0 { return f32_from_bits(sign | 0x7f800000); }
+        return f32_from_bits(sign | 0x7fc00000 | (m << 13));
+    }
+    return f32_from_bits(sign | ((e + 112) << 23) | (m << 13));
+}
+
+gl_rt_bf16_to_f32 :: (h: u16) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+gl_rt_bf16_round :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    u := f32_bits(x);
+    if (u & cast(u32)0x7f800000) == cast(u32)0x7f800000 { return f32_from_bits(u & cast(u32)0xffff0000); }
+    r := add_wrap(u, add_wrap(cast(u32)0x7fff, (u >> 16) & 1));
+    return f32_from_bits(r & cast(u32)0xffff0000);
+}
+
+gl_rt_bf16_lo :: (u: u32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(u << 16);
+}
+
+gl_rt_bf16_hi :: (u: u32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(u & 0xffff0000);
+}
+
+gl_rt_u4_at :: (w_u32: []u32, blk_off: int, j: int) -> f32 #effects(reads, writes, traps) {
+    sub4 := (j & 15) >> 2;
+    b_in := j & 3;
+    hi := j >> 4;
+    qw := w_u32[blk_off * 4 + sub4];
+    sh := cast(u32)(b_in * 8 + hi * 4);
+    return f32(cast(int)((qw >> sh) & 15) - 8);
+}
+
+gl_rt_s8_at :: (xq_u32: []u32, blk_off: int, j: int) -> f32 #effects(reads, writes, traps) {
+    w := xq_u32[blk_off * 8 + (j >> 2)];
+    sh := cast(u32)((j & 3) * 8);
+    return f32(s32(cast,trunc(s8)(w >> sh)));
+}
+
+gl_rt_q4b_dp4a_1 :: (
+    item: int, rows: int, cols: int,
+    w_u32: []u32, w_dm: []u32,
+    xq_u32: []u32, x_ds: []u16, x_sum: []f32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    r_start := item * 16;
+    for dr: 0..<16 {
+        r := r_start + dr;
+        if r >= 0 && r < rows {
+            acc: f32 = 0.0f32;
+            for b: 0..<blocks {
+                wb := r * blocks + b;
+                dm := w_dm[wb];
+                dw := gl_rt_f16_to_f32(cast(u16)(dm & 65535));
+                wm := gl_rt_f16_to_f32(cast(u16)(dm >> 16));
+                dx := gl_rt_f16_to_f32(x_ds[b]);
+                xs := x_sum[b];
+                dot: f32 = 0.0f32;
+                for j: 0..<32 {
+                    dot += gl_rt_u4_at(w_u32, wb, j) * gl_rt_s8_at(xq_u32, b, j);
+                }
+                acc += (dw * dx) * dot - wm * xs;
+            }
+            out_f32[r] = acc;
+        }
+    }
+}
+
+gl_rt_q4b_dp4a_b8 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_u32: []u32, w_dm: []u32,
+    xq_u32: []u32, x_ds: []u16, x_sum: []f32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    blocks := cols >> 5;
+    rtiles := (rows + 15) >> 4;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 16;
+    t0 := tt * 8;
+    for dr: 0..<16 {
+        r := r0 + dr;
+        if r < rows {
+            for dt: 0..<8 {
+                t := t0 + dt;
+                if t < n_tok {
+                    acc: f32 = 0.0f32;
+                    for b: 0..<blocks {
+                        wb := r * blocks + b;
+                        xb := t * blocks + b;
+                        dm := w_dm[wb];
+                        dw := gl_rt_f16_to_f32(cast(u16)(dm & 65535));
+                        wm := gl_rt_f16_to_f32(cast(u16)(dm >> 16));
+                        dx := gl_rt_f16_to_f32(x_ds[xb]);
+                        xs := x_sum[xb];
+                        dot: f32 = 0.0f32;
+                        for j: 0..<32 {
+                            dot += gl_rt_u4_at(w_u32, wb, j) * gl_rt_s8_at(xq_u32, xb, j);
+                        }
+                        acc += (dw * dx) * dot - wm * xs;
+                    }
+                    out_f32[t * rows + r] = acc;
+                }
+            }
+        }
+    }
+}
+
+gl_rt_mma_i4b_tile :: (
+    r0: int, rm: int, t0: int, tn: int,
+    rows: int, cols: int, n_tok: int,
+    w_u32: []u32, w_dm: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    half_cols := cols >> 1;
+    for rl: 0..<rm {
+        r := r0 + rl;
+        if r < rows {
+            for tl: 0..<tn {
+                t := t0 + tl;
+                if t < n_tok {
+                    acc: f32 = 0.0f32;
+                    for b: 0..<blocks {
+                        wb := r * blocks + b;
+                        dm := w_dm[wb];
+                        dw := gl_rt_f16_to_f32(cast(u16)(dm & 65535));
+                        wm := gl_rt_f16_to_f32(cast(u16)(dm >> 16));
+                        off := -8.0f32 * dw - wm;
+                        for j2: 0..<16 {
+                            xp := x_bf16_u32[t * half_cols + b * 16 + j2];
+                            x0 := gl_rt_bf16_lo(xp);
+                            x1 := gl_rt_bf16_hi(xp);
+                            u0 := f32(cast(int)(gl_rt_u4_at(w_u32, wb, j2 * 2 + 0)) + 8);
+                            u1 := f32(cast(int)(gl_rt_u4_at(w_u32, wb, j2 * 2 + 1)) + 8);
+                            w0 := gl_rt_bf16_round(dw * u0 + off);
+                            w1 := gl_rt_bf16_round(dw * u1 + off);
+                            acc += w0 * x0 + w1 * x1;
+                        }
+                    }
+                    out_f32[t * rows + r] = acc;
+                }
+            }
+        }
+    }
+}
+
+gl_rt_mma_i4b_64x16 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_u32: []u32, w_dm: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    gl_rt_mma_i4b_tile(rt * 64, 64, tt * 16, 16, rows, cols, n_tok, w_u32, w_dm, x_bf16_u32, out_f32);
+}
+
+gl_rt_mma_i4b_32x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_u32: []u32, w_dm: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 31) >> 5;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    gl_rt_mma_i4b_tile(rt * 32, 32, tt * 64, 64, rows, cols, n_tok, w_u32, w_dm, x_bf16_u32, out_f32);
+}
+
+gl_rt_gemv_bf16 :: (
+    item: int, rows: int, cols: int,
+    w_bf16_u32: []u32, x_f32: []f32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if item >= 0 && item < rows {
+        half_cols := cols >> 1;
+        rb := item * half_cols;
+        acc: f32 = 0.0f32;
+        for c2: 0..<half_cols {
+            wp := w_bf16_u32[rb + c2];
+            acc += gl_rt_bf16_lo(wp) * x_f32[c2 * 2 + 0] + gl_rt_bf16_hi(wp) * x_f32[c2 * 2 + 1];
+        }
+        out_f32[item] = acc;
+    }
+}
+
+gl_rt_mma_bf16_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_bf16_u32: []u32, x_bf16_u32: []u32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 64;
+    half_cols := cols >> 1;
+    for rl: 0..<64 {
+        r := r0 + rl;
+        if r < rows {
+            rb := r * half_cols;
+            for tl: 0..<64 {
+                t := t0 + tl;
+                if t < n_tok {
+                    xb := t * half_cols;
+                    acc: f32 = 0.0f32;
+                    for c2: 0..<half_cols {
+                        wp := w_bf16_u32[rb + c2];
+                        xp := x_bf16_u32[xb + c2];
+                        acc += gl_rt_bf16_lo(wp) * gl_rt_bf16_lo(xp) +
+                               gl_rt_bf16_hi(wp) * gl_rt_bf16_hi(xp);
+                    }
+                    out_f32[t * rows + r] = acc;
+                }
+            }
+        }
+    }
+}
+
+gl_rt_mma_bf16_32x16 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_bf16_u32: []u32, x_f32: []f32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 31) >> 5;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 16;
+    half_cols := cols >> 1;
+    for rl: 0..<32 {
+        r := r0 + rl;
+        if r < rows {
+            rb := r * half_cols;
+            for tl: 0..<16 {
+                t := t0 + tl;
+                if t < n_tok {
+                    xb := t * cols;
+                    acc: f32 = 0.0f32;
+                    for c2: 0..<half_cols {
+                        wp := w_bf16_u32[rb + c2];
+                        acc += gl_rt_bf16_lo(wp) * gl_rt_bf16_round(x_f32[xb + c2 * 2 + 0]) +
+                               gl_rt_bf16_hi(wp) * gl_rt_bf16_round(x_f32[xb + c2 * 2 + 1]);
+                    }
+                    out_f32[t * rows + r] = acc;
+                }
+            }
+        }
+    }
+}

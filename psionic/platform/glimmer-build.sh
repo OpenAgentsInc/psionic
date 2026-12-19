@@ -95,12 +95,13 @@ fi
 
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$out/obj" -I"$here" -c "$here/glimmer-metal.c" -o "$out/obj/glimmer-metal.o" & pids+=($!)
 /usr/bin/clang++ -x c++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -DGL_METAL_SERVE_ONLY -I"$out/obj" -I"$here" -c "$here/glimmer-metal.c" -o "$out/obj/glimmer-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 /usr/bin/clang++ -mmacosx-version-min=15.0 -Wl,-w -O3 \
-  "$out/obj/glimmer-serve.o" "$out/obj/glimmer-metal.o" "$out/obj/glimmer-config.o" "$out/obj/metal-host.o" \
+  "$out/obj/glimmer-serve.o" "$out/obj/glimmer-metal.o" "$out/obj/glimmer-config.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-glimmer-serve"
 /usr/bin/strip -x "$out/psionic-glimmer-serve"
 

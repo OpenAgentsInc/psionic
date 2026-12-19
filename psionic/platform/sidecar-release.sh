@@ -187,6 +187,10 @@ build_one_sidecar() {
         cp -f "$bdir/nemochonk-kernels-cuda.cu" "$stage_dir/"
         expected_bins+=("psionic-nemochonk-serve")
         expected_kernels+=("nemochonk-kernels-cuda.cu")
+        if [[ -s "$bdir/nemochonk-kernels-cuda.ptxb" ]]; then
+          cp -f "$bdir/nemochonk-kernels-cuda.ptxb" "$stage_dir/"
+          expected_kernels+=("nemochonk-kernels-cuda.ptxb")
+        fi
       fi
       ;;
     glimmer)
@@ -198,8 +202,16 @@ build_one_sidecar() {
         expected_bins+=("psionic-glimmer-serve")
         expected_kernels+=("glimmer-kernels.metal")
       else
-        echo "sidecar-release.sh: glimmer sidecar is currently Darwin Metal only" >&2
-        exit 2
+        "$here/glimmer-cuda-build.sh" "$bdir"
+        cp -f "$bdir/psionic-glimmer-serve" "$stage_dir/"
+        cp -f "$bdir/psionic-glimmer-serve.trust.json" "$stage_dir/"
+        cp -f "$bdir/glimmer-kernels-cuda.cu" "$stage_dir/"
+        expected_bins+=("psionic-glimmer-serve")
+        expected_kernels+=("glimmer-kernels-cuda.cu")
+        if [[ -s "$bdir/glimmer-kernels-cuda.ptxb" ]]; then
+          cp -f "$bdir/glimmer-kernels-cuda.ptxb" "$stage_dir/"
+          expected_kernels+=("glimmer-kernels-cuda.ptxb")
+        fi
       fi
       ;;
     csm)

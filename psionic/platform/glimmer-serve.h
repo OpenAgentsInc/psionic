@@ -4,6 +4,7 @@
 #define PSIONIC_GLIMMER_SERVE_H
 
 #include "glimmer-metal.h"
+#include "parent-watch.h"
 #if defined(__has_include)
 #if __has_include("glimmer-config-gen.h")
 #define GL_HAS_COAX_CONFIG 1
@@ -56,6 +57,7 @@ extern "C" {
 
 static volatile sig_atomic_t g_gl_stop = 0;
 static void gl_on_signal(int sig) { (void)sig; g_gl_stop = 1; }
+static void gl_on_parent_exit(int64_t pid, void *ctx) { (void)pid; (void)ctx; g_gl_stop = 1; }
 
 static double gl_now_ms(void) {
     struct timespec ts;
@@ -1403,6 +1405,7 @@ int main(int argc, char **argv) {
     int cli_max_tokens = 256;
     float cli_temp = 0.0f;
     bool no_dflash = false;
+    int64_t parent_pid = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1424,15 +1427,28 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--temp") == 0 && i + 1 < argc) cli_temp = (float)atof(argv[++i]);
         else if (strcmp(a, "--effort") == 0 && i + 1 < argc) default_effort = argv[++i];
         else if (strcmp(a, "--quiet") == 0) cfg.verbose = 0;
+        else if (strcmp(a, "--parent-pid") == 0 && i + 1 < argc) {
+            if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
+                fprintf(stderr, "error: invalid --parent-pid %s\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strncmp(a, "--parent-pid=", 13) == 0) {
+            if (psionic_parent_watch_parse_pid(a + 13, &parent_pid) != 0) {
+                fprintf(stderr, "error: invalid --parent-pid %s\n", a + 13);
+                return 2;
+            }
+        }
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             fprintf(stderr,
                 "Usage: psionic-glimmer-serve --model PATH [options]\n"
                 "  --model PATH        Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or model directory)\n"
                 "  --dflash2 PATH      dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or directory)\n"
                 "  --mmproj PATH       Optional mmproj-Muse-Glimmer-1.5-30B-INT4.gguf\n"
-                "  --kernels PATH      Path to glimmer-kernels.metal\n"
+                "  --kernels PATH      Path to glimmer-kernels.metal / glimmer-kernels-cuda.ptxb\n"
                 "  --host ADDR         Bind host (default 127.0.0.1)\n"
                 "  --port PORT         Bind port (default 8096)\n"
+                "  --parent-pid PID    Exit cleanly when parent process PID exits\n"
                 "  --max-seq N         Max Global KV context length (default 32768)\n"
                 "  --max-ctx N         Alias for --max-seq\n"
                 "  --max-slots N       Slot cap (single-slot Metal engine; accepts 1)\n"
@@ -1473,9 +1489,23 @@ int main(int argc, char **argv) {
     }
     if (no_dflash) cfg.dflash_path = nullptr;
 
+    PsionicParentWatch parent_watch;
+    memset(&parent_watch, 0, sizeof(parent_watch));
+    if (parent_pid > 0) {
+        if (psionic_parent_watch_start(&parent_watch, parent_pid, gl_on_parent_exit, nullptr) != 0) {
+            fprintf(stderr, "error: invalid or unwatchable --parent-pid %lld\n", (long long)parent_pid);
+            return 2;
+        }
+        if (g_gl_stop || psionic_parent_watch_triggered(&parent_watch)) {
+            psionic_parent_watch_stop(&parent_watch);
+            return 0;
+        }
+    }
+
     char err[512] = {0};
     GlMetalEngine *eng = gl_metal_open(&cfg, err, sizeof(err));
     if (!eng) {
+        psionic_parent_watch_stop(&parent_watch);
         fprintf(stderr, "error: gl_metal_open failed: %s\n", err);
         return 1;
     }
@@ -1697,8 +1727,9 @@ int main(int argc, char **argv) {
         perror("bind"); close(lfd); gl_metal_close(eng); return 1;
     }
     if (listen(lfd, 16) != 0) {
-        perror("listen"); close(lfd); gl_metal_close(eng); return 1;
+        perror("listen"); psionic_parent_watch_stop(&parent_watch); close(lfd); gl_metal_close(eng); return 1;
     }
+    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), port);
     {
         GlMetalInfo boot_info;
         gl_metal_info(eng, &boot_info);
@@ -2724,6 +2755,7 @@ int main(int argc, char **argv) {
         }).detach();
     }
 
+    psionic_parent_watch_stop(&parent_watch);
     for (auto &ent : snap_lru) gl_metal_snap_free(ent.snap);
     close(lfd);
     gl_metal_close(eng);
