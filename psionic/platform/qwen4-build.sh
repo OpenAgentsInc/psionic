@@ -91,6 +91,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/device/pq-top128-commit.coax";
 #load "$repo/psionic/lib/mesh/hybrid-split-moa.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
+#load "$repo/psionic/lib/responses/store-policy.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"

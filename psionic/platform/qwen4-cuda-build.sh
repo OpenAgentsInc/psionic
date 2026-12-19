@@ -12012,6 +12012,7 @@ else
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
+#load "$repo/psionic/lib/responses/store-policy.coax";
 EOF
 
   psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"

@@ -1,0 +1,883 @@
+// #authority Bounded /v1/responses Store & /v1/responses/compact Admission Policy (AC-08, openagents#14853)
+//
+// Enforces:
+// 1. Mandatory --zdr lockout: zdr_mode != 0 forces capacity_bytes = 0, refuses
+//    store: true, non-null previous_response_id, and /v1/responses/compact with
+//    HTTP 400 zdr_disallows_response_store, and mandates explicit buffer zeroing
+//    on eviction and reset.
+// 2. Strict bounds: --responses-store-mib (default 64 MiB, 0 disables, <= 65536 MiB),
+//    max_entries <= 1024, idle_ttl_ms = 3,600,000 (1 h), max_chain_depth <= 128,
+//    expanded item/byte budgets (<= 4096 items, <= 16 MiB, <= 8 compaction depth),
+//    and rejection of background: true with HTTP 400.
+// 3. Strict tenant salt_id isolation: an entry stored under salt_id_A can never
+//    be read, chained, refreshed, or compacted by salt_id_B != salt_id_A
+//    (returns HTTP 404 not_found so cross-tenant existence is never leaked).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/responses/store-policy.coax --pkg coax=vendor/coax/coax/lib
+//   ./coax/bin/coax mutate psionic/lib/responses/store-policy.coax --pkg coax=vendor/coax/coax/lib --changed origin/main --jobs 4
+#authority;
+
+RSP_DEFAULT_STORE_MIB    :: 64;
+RSP_MAX_STORE_MIB        :: 65536;
+RSP_BYTES_PER_MIB        :: 1048576;
+RSP_MAX_ENTRIES          :: 1024;
+RSP_IDLE_TTL_MS          :: 3600000;
+RSP_MAX_CHAIN_DEPTH      :: 128;
+RSP_MAX_EXPANDED_BYTES   :: 16777216;
+RSP_MAX_EXPANDED_ITEMS   :: 4096;
+RSP_MAX_COMPACTION_DEPTH :: 8;
+RSP_ID_HEX_LEN           :: 32;
+
+RspStatus :: enum u8 {
+    ok;
+    bad_arg;
+    zdr_disallows_response_store;
+    background_unsupported;
+    not_found;
+    chain_depth_exceeded;
+    entry_too_large;
+    expanded_budget_exceeded;
+}
+
+RspConfig :: struct {
+    zdr_mode: int;
+    capacity_bytes: int;
+    max_entries: int;
+    idle_ttl_ms: int;
+    max_chain_depth: int;
+}
+
+RspEntryMeta :: struct {
+    valid: bool;
+    id_hex: [32] u8;
+    salt_id: u64;
+    byte_size: int;
+    chain_depth: int;
+    last_access_ms: int;
+    lru_tick: int;
+}
+
+RspAdmission :: struct {
+    status: RspStatus;
+    http_status: int;
+    will_store: bool;
+    must_zero_on_evict: bool;
+}
+
+RspLookupResult :: struct {
+    status: RspStatus;
+    http_status: int;
+    slot: int;
+    chain_depth: int;
+    evicted_expired_count: int;
+    zero_evicted: bool;
+    next_used_bytes: int;
+    next_tick: int;
+}
+
+RspInsertPlan :: struct {
+    status: RspStatus;
+    slot: int;
+    evicted_count: int;
+    zero_evicted: bool;
+    next_used_bytes: int;
+    next_tick: int;
+}
+
+// ---------------------------------------------------------------------------
+// Check-first #test & #forall authority specifications
+// ---------------------------------------------------------------------------
+
+#test "capacity bounds, default 64 MiB config, --responses-store-mib 0, and mandatory --zdr lockout" {
+    #assert RSP_DEFAULT_STORE_MIB == 64;
+    #assert RSP_BYTES_PER_MIB == 1048576;
+    #assert RSP_MAX_ENTRIES == 1024;
+    #assert RSP_IDLE_TTL_MS == 3600000;
+    #assert RSP_MAX_CHAIN_DEPTH == 128;
+
+    #assert rsp_effective_capacity_bytes(0, -1) == -1;
+    #assert rsp_effective_capacity_bytes(0, 0) == 0;
+    #assert rsp_effective_capacity_bytes(0, 1) == 1048576;
+    #assert rsp_effective_capacity_bytes(0, 64) == 67108864;
+    #assert rsp_effective_capacity_bytes(0, RSP_MAX_STORE_MIB) == RSP_MAX_STORE_MIB * RSP_BYTES_PER_MIB;
+    #assert rsp_effective_capacity_bytes(0, RSP_MAX_STORE_MIB + 1) == -1;
+
+    #assert rsp_effective_capacity_bytes(1, 64) == 0;
+    #assert rsp_effective_capacity_bytes(-1, 64) == 0;
+    #assert rsp_effective_capacity_bytes(2, 0) == 0;
+    #assert rsp_effective_capacity_bytes(1, -1) == -1;
+    #assert rsp_effective_capacity_bytes(1, RSP_MAX_STORE_MIB + 1) == -1;
+
+    c_def := rsp_make_config(0, RSP_DEFAULT_STORE_MIB);
+    #assert c_def.zdr_mode == 0 && c_def.capacity_bytes == 67108864;
+    #assert c_def.max_entries == 1024 && c_def.idle_ttl_ms == 3600000 && c_def.max_chain_depth == 128;
+    #assert rsp_store_advertised(c_def) && rsp_compact_advertised(c_def);
+
+    c_zero := rsp_make_config(0, 0);
+    #assert c_zero.capacity_bytes == 0 && c_zero.max_entries == 0 && c_zero.idle_ttl_ms == 3600000 && c_zero.max_chain_depth == 128;
+    #assert !rsp_store_advertised(c_zero) && rsp_compact_advertised(c_zero);
+
+    c_zdr := rsp_make_config(1, 64);
+    #assert c_zdr.zdr_mode == 1 && c_zdr.capacity_bytes == 0 && c_zdr.max_entries == 0;
+    #assert !rsp_store_advertised(c_zdr) && !rsp_compact_advertised(c_zdr);
+
+    c_bad := rsp_make_config(0, -5);
+    #assert c_bad.capacity_bytes == -1 && c_bad.max_entries == 0 && c_bad.idle_ttl_ms == 3600000 && c_bad.max_chain_depth == 128;
+    #assert !rsp_store_advertised(c_bad) && !rsp_compact_advertised(c_bad);
+
+    c_edge := c_def;
+    c_edge.max_entries = 1025;
+    #assert !rsp_store_advertised(c_edge);
+    c_edge.max_entries = 1024;
+    #assert rsp_store_advertised(c_edge);
+    c_edge.max_entries = 0;
+    #assert !rsp_store_advertised(c_edge);
+    c_edge.max_entries = 1;
+    c_edge.capacity_bytes = 0;
+    #assert !rsp_store_advertised(c_edge);
+    c_edge.capacity_bytes = 1;
+    #assert rsp_store_advertised(c_edge);
+    c_edge.zdr_mode = 1;
+    #assert !rsp_store_advertised(c_edge);
+}
+
+#test "request admission enforces background=true 400, --zdr 400 lockout, and store tri-state" {
+    c_def := rsp_make_config(0, 64);
+    c_off := rsp_make_config(0, 0);
+    c_zdr := rsp_make_config(1, 64);
+
+    a1 := rsp_admit_request(c_def, -1, false, false, false);
+    #assert a1.status == RspStatus.ok && a1.http_status == 200 && a1.will_store && a1.must_zero_on_evict;
+    a2 := rsp_admit_request(c_def, 1, true, false, false);
+    #assert a2.status == RspStatus.ok && a2.http_status == 200 && a2.will_store && a2.must_zero_on_evict;
+    a3 := rsp_admit_request(c_def, 0, true, false, false);
+    #assert a3.status == RspStatus.ok && a3.http_status == 200 && !a3.will_store && a3.must_zero_on_evict;
+    a4 := rsp_admit_request(c_def, -1, true, false, true);
+    #assert a4.status == RspStatus.ok && a4.http_status == 200 && !a4.will_store && a4.must_zero_on_evict;
+
+    a5 := rsp_admit_request(c_off, 1, false, false, false);
+    #assert a5.status == RspStatus.ok && a5.http_status == 200 && !a5.will_store && a5.must_zero_on_evict;
+    a6 := rsp_admit_request(c_off, -1, false, false, true);
+    #assert a6.status == RspStatus.ok && a6.http_status == 200 && !a6.will_store && a6.must_zero_on_evict;
+
+    b1 := rsp_admit_request(c_def, -1, false, true, false);
+    #assert b1.status == RspStatus.background_unsupported && b1.http_status == 400 && !b1.will_store && b1.must_zero_on_evict;
+    b2 := rsp_admit_request(c_zdr, 1, true, true, false);
+    #assert b2.status == RspStatus.background_unsupported && b2.http_status == 400 && !b2.will_store && b2.must_zero_on_evict;
+
+    z1 := rsp_admit_request(c_zdr, 1, false, false, false);
+    #assert z1.status == RspStatus.zdr_disallows_response_store && z1.http_status == 400 && !z1.will_store && z1.must_zero_on_evict;
+    z2 := rsp_admit_request(c_zdr, -1, true, false, false);
+    #assert z2.status == RspStatus.zdr_disallows_response_store && z2.http_status == 400 && !z2.will_store && z2.must_zero_on_evict;
+    z3 := rsp_admit_request(c_zdr, 0, true, false, false);
+    #assert z3.status == RspStatus.zdr_disallows_response_store && z3.http_status == 400 && !z3.will_store && z3.must_zero_on_evict;
+    z4 := rsp_admit_request(c_zdr, -1, false, false, true);
+    #assert z4.status == RspStatus.zdr_disallows_response_store && z4.http_status == 400 && !z4.will_store && z4.must_zero_on_evict;
+
+    z_ok1 := rsp_admit_request(c_zdr, -1, false, false, false);
+    #assert z_ok1.status == RspStatus.ok && z_ok1.http_status == 200 && !z_ok1.will_store && z_ok1.must_zero_on_evict;
+    z_ok2 := rsp_admit_request(c_zdr, 0, false, false, false);
+    #assert z_ok2.status == RspStatus.ok && z_ok2.http_status == 200 && !z_ok2.will_store && z_ok2.must_zero_on_evict;
+
+    ab := rsp_admit_request(c_def, -2, false, false, false);
+    #assert ab.status == RspStatus.bad_arg && ab.http_status == 400 && !ab.will_store && ab.must_zero_on_evict;
+    #assert rsp_admit_request(c_def, 2, false, false, false).status == RspStatus.bad_arg;
+    bad_c := c_def; bad_c.capacity_bytes = -1;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+    bad_c = c_def; bad_c.max_entries = -1;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+    bad_c = c_def; bad_c.max_entries = 1025;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+    bad_c = c_def; bad_c.idle_ttl_ms = 0;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+    bad_c = c_def; bad_c.idle_ttl_ms = 1;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.ok;
+    bad_c = c_def; bad_c.max_chain_depth = 0;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+    bad_c = c_def; bad_c.max_chain_depth = 1;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.ok;
+    bad_c = c_def; bad_c.max_chain_depth = 129;
+    #assert rsp_admit_request(bad_c, 0, false, false, false).status == RspStatus.bad_arg;
+}
+
+#test "response id hex parsing normalizes uppercase hex and rejects malformed ids" {
+    out: [32] u8;
+    short_out: [31] u8;
+    #assert rsp_parse_id_hex("resp_0123456789abcdefABCDEF0987654321", out[..]);
+    #assert cast(string) out[..] == "0123456789abcdefabcdef0987654321";
+
+    #assert !rsp_parse_id_hex("resp_0123456789abcdefABCDEF0987654321", short_out[..]);
+    #assert !rsp_parse_id_hex("resp_0123456789abcdefABCDEF098765432", out[..]);
+    #assert !rsp_parse_id_hex("resp_0123456789abcdefABCDEF09876543210", out[..]);
+    #assert !rsp_parse_id_hex("chat_0123456789abcdefabcdef0987654321", out[..]);
+    #assert !rsp_parse_id_hex("resp-0123456789abcdefabcdef0987654321", out[..]);
+    #assert !rsp_parse_id_hex("resp_0123456789abcdefabcdef098765432g", out[..]);
+    #assert !rsp_parse_id_hex("resp_0123456789abcdefabcdef098765432G", out[..]);
+    #assert !rsp_parse_id_hex("resp_/123456789abcdefabcdef0987654321", out[..]);
+    #assert !rsp_parse_id_hex("resp_:123456789abcdefabcdef0987654321", out[..]);
+    #assert !rsp_parse_id_hex("resp_`123456789abcdefabcdef0987654321", out[..]);
+    #assert !rsp_parse_id_hex("resp_@123456789abcdefabcdef0987654321", out[..]);
+}
+
+#test "LRU insert, byte cap, 1024-entry cap, TTL expiry, chain depth 128 cap, reset, and tenant salt_id isolation" #steps 60000000 {
+    cfg := RspConfig.{
+        zdr_mode = 0,
+        capacity_bytes = 1000,
+        max_entries = 4,
+        idle_ttl_ms = 3600000,
+        max_chain_depth = 128
+    };
+    entries: [8] RspEntryMeta;
+    ev: [8] s32;
+    id0: [32] u8; id1: [32] u8; id2: [32] u8; id3: [32] u8; id4: [32] u8; id_miss: [32] u8;
+    for b: 0..<32 {
+        id0[b] = '0';
+        id1[b] = '0';
+        id2[b] = '0';
+        id3[b] = '0';
+        id4[b] = '0';
+        id_miss[b] = '0';
+    }
+    id0[0] = 'a';
+    id1[0] = 'b';
+    id2[31] = 'c';
+    id3[15] = 'd';
+    id4[0] = 'e';
+    id_miss[0] = 'f';
+
+    // Insert 4 entries at now_ms = 0..1030
+    p0 := rsp_lru_plan_insert(cfg, entries[..], 0, 0, 0, id0[..], 0xaaaa, 200, 1, ev[..]);
+    #assert p0.status == RspStatus.ok && p0.slot == 0 && p0.evicted_count == 0 && p0.zero_evicted && p0.next_used_bytes == 200 && p0.next_tick == 1;
+    p1 := rsp_lru_plan_insert(cfg, entries[..], p0.next_used_bytes, p0.next_tick, 10, id1[..], 0xaaaa, 200, 2, ev[..]);
+    #assert p1.status == RspStatus.ok && p1.slot == 1 && p1.evicted_count == 0 && p1.next_used_bytes == 400 && p1.next_tick == 2;
+    p2 := rsp_lru_plan_insert(cfg, entries[..], p1.next_used_bytes, p1.next_tick, 20, id2[..], 0xbbbb, 200, 1, ev[..]);
+    #assert p2.status == RspStatus.ok && p2.slot == 2 && p2.evicted_count == 0 && p2.next_used_bytes == 600 && p2.next_tick == 3;
+    p3 := rsp_lru_plan_insert(cfg, entries[..], p2.next_used_bytes, p2.next_tick, 30, id3[..], 0xaaaa, 200, 127, ev[..]);
+    #assert p3.status == RspStatus.ok && p3.slot == 3 && p3.evicted_count == 0 && p3.next_used_bytes == 800 && p3.next_tick == 4;
+
+    // Lookup miss on id0 vs id1 (differs ONLY at index 0!) and id_miss
+    lk_m := rsp_lru_lookup(cfg, entries[..], p3.next_used_bytes, p3.next_tick, 30, id_miss[..], 0xaaaa, ev[..]);
+    #assert lk_m.status == RspStatus.not_found && lk_m.http_status == 404 && lk_m.slot == -1 && lk_m.zero_evicted && lk_m.next_tick == 4;
+
+    // Lookup id0 under matching salt_id=0xaaaa refreshes LRU tick & last_access_ms ( distinguish id0[0]=='a' vs id1[0]=='b' )
+    lk_ok := rsp_lru_lookup(cfg, entries[..], p3.next_used_bytes, p3.next_tick, 2000, id0[..], 0xaaaa, ev[..]);
+    #assert lk_ok.status == RspStatus.ok && lk_ok.http_status == 200 && lk_ok.slot == 0 && lk_ok.chain_depth == 1 && lk_ok.zero_evicted && lk_ok.next_tick == 5;
+    #assert entries[0].last_access_ms == 2000 && entries[0].lru_tick == 5;
+
+    // Cross-tenant lookup: id0 stored under 0xaaaa queried with 0xbbbb -> 404 not_found, zero side effects
+    lk_cross := rsp_lru_lookup(cfg, entries[..], lk_ok.next_used_bytes, lk_ok.next_tick, 3000, id0[..], 0xbbbb, ev[..]);
+    #assert lk_cross.status == RspStatus.not_found && lk_cross.http_status == 404 && lk_cross.slot == -1 && lk_cross.zero_evicted && lk_cross.next_tick == 5;
+    #assert entries[0].last_access_ms == 2000 && entries[0].lru_tick == 5;
+
+    // Entry-cap eviction: 5th entry evicts slot 1 (oldest tick 2), NOT slot 0 (tick 5)
+    p4 := rsp_lru_plan_insert(cfg, entries[..], lk_ok.next_used_bytes, lk_ok.next_tick, 3500, id4[..], 0xaaaa, 200, 128, ev[..]);
+    #assert p4.status == RspStatus.ok && p4.evicted_count == 1 && ev[0] == 1 && p4.slot == 1 && p4.next_used_bytes == 800 && p4.next_tick == 6;
+    #assert entries[1].lru_tick == 6;
+
+    // Verify p4's newly assigned lru_tick=6 survives next single-slot eviction (slot 2 @ tick 3 is evicted instead of slot 1 @ tick 6!)
+    p5 := rsp_lru_plan_insert(cfg, entries[..], p4.next_used_bytes, p4.next_tick, 3550, id1[..], 0xaaaa, 200, 2, ev[..]);
+    #assert p5.status == RspStatus.ok && p5.evicted_count == 1 && ev[0] == 2 && p5.slot == 2 && entries[1].valid;
+
+    // Chain depth boundary: slot 3 (depth=127) ok; slot 1 (id4, depth=128) -> 400 chain_depth_exceeded
+    lk_d127 := rsp_lru_lookup(cfg, entries[..], p5.next_used_bytes, p5.next_tick, 3600, id3[..], 0xaaaa, ev[..]);
+    #assert lk_d127.status == RspStatus.ok && lk_d127.chain_depth == 127 && lk_d127.zero_evicted;
+    lk_d128 := rsp_lru_lookup(cfg, entries[..], lk_d127.next_used_bytes, lk_d127.next_tick, 3600, id4[..], 0xaaaa, ev[..]);
+    #assert lk_d128.status == RspStatus.chain_depth_exceeded && lk_d128.http_status == 400 && lk_d128.slot == -1 && lk_d128.zero_evicted;
+
+    // Tie-breaking LRU check: equal lru_tick evicts lowest slot index
+    entries[0].lru_tick = 10;
+    entries[1].lru_tick = 10;
+    entries[2].lru_tick = 20;
+    entries[3].lru_tick = 20;
+    p_tie := rsp_lru_plan_insert(cfg, entries[..], 800, 25, 3650, id_miss[..], 0xaaaa, 200, 1, ev[..]);
+    #assert p_tie.status == RspStatus.ok && p_tie.evicted_count == 1 && ev[0] == 0 && p_tie.slot == 0;
+
+    // Shrinking max_entries trims slots >= limit and records exact evicted indices
+    shrink_cfg := cfg;
+    shrink_cfg.max_entries = 2;
+    ev[0] = -1; ev[1] = -1;
+    p_sh := rsp_lru_plan_insert(shrink_cfg, entries[..], 800, 30, 3660, id2[..], 0xaaaa, 100, 1, ev[..]);
+    #assert p_sh.status == RspStatus.ok && p_sh.evicted_count == 3 && ev[0] == 2 && ev[1] == 3;
+
+    // Exact byte-cap boundary: 1000 B fits, 1001 B -> entry_too_large with slot=-1 & zero_evicted=true
+    p_exact := rsp_lru_plan_insert(cfg, entries[..], p_sh.next_used_bytes, p_sh.next_tick, 3800, id2[..], 0xcccc, 1000, 1, ev[..]);
+    #assert p_exact.status == RspStatus.ok && p_exact.next_used_bytes == 1000;
+    p_over := rsp_lru_plan_insert(cfg, entries[..], p_exact.next_used_bytes, p_exact.next_tick, 3900, id0[..], 0xcccc, 1001, 1, ev[..]);
+    #assert p_over.status == RspStatus.entry_too_large && p_over.slot == -1 && p_over.zero_evicted && entries[p_exact.slot].valid;
+
+    // Duplicate ID replacement in non-zero slot records evicted slot index
+    for k: 0..<8 { entries[k] = RspEntryMeta.{}; }
+    _ = rsp_lru_plan_insert(cfg, entries[..], 0, 0, 4000, id0[..], 0x1111, 100, 1, ev[..]);
+    _ = rsp_lru_plan_insert(cfg, entries[..], 100, 1, 4000, id2[..], 0x2222, 200, 1, ev[..]);
+    ev[0] = -1;
+    p_dup := rsp_lru_plan_insert(cfg, entries[..], 300, 2, 4010, id2[..], 0xdddd, 300, 1, ev[..]);
+    #assert p_dup.status == RspStatus.ok && p_dup.evicted_count == 1 && ev[0] == 1 && p_dup.next_used_bytes == 400;
+
+    // Exact TTL boundary checks including ttl_ms = 0, ttl_ms = 1, clock skew, and non-zero slot expiry in lookup
+    #assert !rsp_entry_expired(entries[1], 4010 + 3599999, 3600000);
+    #assert rsp_entry_expired(entries[1], 4010 + 3600000, 3600000);
+    #assert rsp_entry_expired(entries[1], 4009, 3600000);
+    #assert rsp_entry_expired(entries[1], 4010, 0);
+    #assert rsp_entry_expired(entries[1], 4010, -1);
+    #assert !rsp_entry_expired(entries[1], 4010, 1);
+
+    entries[0].last_access_ms = 3600000;
+    ev[0] = -1;
+    lk_exp := rsp_lru_lookup(cfg, entries[..], 400, 5, 4010 + 3600000, id2[..], 0xdddd, ev[..]);
+    #assert lk_exp.status == RspStatus.not_found && lk_exp.http_status == 404 && lk_exp.slot == -1 && lk_exp.evicted_expired_count == 1 && ev[0] == 1 && lk_exp.zero_evicted && lk_exp.next_used_bytes == 100;
+
+    // Reset all records exact evicted slot indices (including non-zero slot)
+    _ = rsp_lru_plan_insert(cfg, entries[..], 100, 6, 3605000, id1[..], 0x2222, 150, 1, ev[..]);
+    ev[0] = -1; ev[1] = -1;
+    n_rst := rsp_lru_reset_all(entries[..], ev[..]);
+    #assert n_rst == 2 && ev[0] == 0 && ev[1] == 1 && !entries[0].valid && !entries[1].valid;
+}
+
+#test "1024-entry full table boundary, sweep_expired, bad_arg guards, and expansion budget checks" #steps 90000000 {
+    full_cfg := rsp_make_config(0, 64);
+    table: [1024] RspEntryMeta;
+    ev: [1024] s32;
+    id: [32] u8;
+    hex := "0123456789abcdef";
+    used := 0;
+    tick := 0;
+    for i: 0..<1023 {
+        m: RspEntryMeta;
+        m.valid = true;
+        for b: 0..<8 { m.id_hex[b] = hex[(i >> (b * 4)) & 15]; }
+        for b: 8..<32 { m.id_hex[b] = '0'; }
+        m.salt_id = 0x7777;
+        m.byte_size = 128;
+        m.chain_depth = 1;
+        m.last_access_ms = 1000 + i;
+        m.lru_tick = i + 1;
+        table[i] = m;
+    }
+    used = 1023 * 128;
+    tick = 1023;
+    for b: 0..<8 { id[b] = hex[(1023 >> (b * 4)) & 15]; }
+    for b: 8..<32 { id[b] = '0'; }
+    p_1024 := rsp_lru_plan_insert(full_cfg, table[..], used, tick, 2023, id[..], 0x7777, 128, 1, ev[..]);
+    #assert p_1024.status == RspStatus.ok && p_1024.evicted_count == 0 && p_1024.slot == 1023;
+    used = p_1024.next_used_bytes;
+    tick = p_1024.next_tick;
+    #assert used == 1024 * 128;
+
+    // 1024-entry lookup & 1025th insert evicting slot 0
+    for b: 0..<32 { id[b] = 'f'; }
+    lk_full_miss := rsp_lru_lookup(full_cfg, table[..], used, tick, 2023, id[..], 0x7777, ev[..]);
+    #assert lk_full_miss.status == RspStatus.not_found && lk_full_miss.http_status == 404 && lk_full_miss.slot == -1;
+    p_1025 := rsp_lru_plan_insert(full_cfg, table[..], used, tick, 3000, id[..], 0x7777, 128, 1, ev[..]);
+    #assert p_1025.status == RspStatus.ok && p_1025.evicted_count == 1 && ev[0] == 0 && p_1025.slot == 0 && p_1025.next_used_bytes == 1024 * 128;
+
+    // Sweep expired including slot 0 and non-zero slots, plus 1-element slice at used_bytes=0, now_ms=0
+    table[0].last_access_ms = 1000;
+    out_used: [1] int;
+    ev[0] = -1; ev[1] = -1;
+    swept := rsp_lru_sweep_expired(table[..], p_1025.next_used_bytes, 1500 + RSP_IDLE_TTL_MS, RSP_IDLE_TTL_MS, ev[..], out_used[..]);
+    #assert swept == 501 && ev[0] == 0 && ev[1] == 1 && !table[0].valid && !table[1].valid && out_used[0] == 523 * 128;
+
+    one_entry: [1] RspEntryMeta;
+    one_ev: [1] s32;
+    #assert rsp_lru_sweep_expired(one_entry[..], 0, 0, RSP_IDLE_TTL_MS, one_ev[..], out_used[..]) == 0 && out_used[0] == 0;
+    one_ins := rsp_lru_plan_insert(full_cfg, one_entry[..], 0, 0, 0, id[..], 1, 1, 1, one_ev[..]);
+    #assert one_ins.status == RspStatus.ok && one_ins.slot == 0 && one_ins.next_used_bytes == 1;
+    one_lk := rsp_lru_lookup(full_cfg, one_entry[..], 1, 1, 0, id[..], 1, one_ev[..]);
+    #assert one_lk.status == RspStatus.ok && one_lk.slot == 0;
+    #assert rsp_lru_reset_all(table[..], ev[..]) == 523;
+
+    // Exhaustive guard & struct-field assertions on lookup & insert error returns
+    zdr_cfg := rsp_make_config(1, 64);
+    off_cfg := rsp_make_config(0, 0);
+
+    r_zdr := rsp_lru_lookup(zdr_cfg, table[0..<4], 128, 0, 1000, id[..], 1, ev[0..<4]);
+    #assert r_zdr.status == RspStatus.zdr_disallows_response_store && r_zdr.http_status == 400 && r_zdr.slot == -1 && r_zdr.zero_evicted && r_zdr.next_used_bytes == 0;
+
+    off_with_entries := RspConfig.{ zdr_mode = 0, capacity_bytes = 0, max_entries = 4, idle_ttl_ms = RSP_IDLE_TTL_MS, max_chain_depth = 128 };
+    r_off := rsp_lru_lookup(off_with_entries, one_entry[..], 1, 1, 0, id[..], 1, one_ev[..]);
+    #assert r_off.status == RspStatus.not_found && r_off.http_status == 404 && r_off.slot == -1 && r_off.zero_evicted;
+    lk_slot0_exp := rsp_lru_lookup(full_cfg, one_entry[..], 1, 1, RSP_IDLE_TTL_MS, id[..], 1, one_ev[..]);
+    #assert lk_slot0_exp.status == RspStatus.not_found && lk_slot0_exp.evicted_expired_count == 1 && one_ev[0] == 0 && lk_slot0_exp.next_used_bytes == 0;
+
+    r_empty := rsp_lru_lookup(full_cfg, table[0..<0], 0, 0, 1000, id[..], 1, ev[0..<4]);
+    #assert r_empty.status == RspStatus.not_found && r_empty.http_status == 404 && r_empty.slot == -1 && r_empty.zero_evicted;
+
+    r_short := rsp_lru_lookup(full_cfg, table[0..<4], 0, 0, 1000, id[0..<16], 1, ev[0..<4]);
+    #assert r_short.status == RspStatus.not_found && r_short.http_status == 404 && r_short.slot == -1 && r_short.zero_evicted;
+
+    r_bad := rsp_lru_lookup(full_cfg, table[0..<4], -1, 0, 1000, id[..], 1, ev[0..<4]);
+    #assert r_bad.status == RspStatus.bad_arg && r_bad.http_status == 400 && r_bad.slot == -1 && r_bad.zero_evicted;
+    #assert rsp_lru_lookup(full_cfg, table[0..<4], 0, -1, 1000, id[..], 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_lookup(full_cfg, table[0..<4], 0, 0, -1, id[..], 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_lookup(full_cfg, table[0..<4], 0, 0, 1000, id[..], 1, ev[0..<3]).status == RspStatus.bad_arg;
+
+    i_zdr := rsp_lru_plan_insert(zdr_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]);
+    #assert i_zdr.status == RspStatus.zdr_disallows_response_store && i_zdr.slot == -1 && i_zdr.zero_evicted;
+
+    i_off := rsp_lru_plan_insert(off_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]);
+    #assert i_off.status == RspStatus.not_found && i_off.slot == -1 && i_off.zero_evicted;
+
+    i_bad := rsp_lru_plan_insert(full_cfg, table[0..<0], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]);
+    #assert i_bad.status == RspStatus.bad_arg && i_bad.slot == -1 && i_bad.zero_evicted;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, 1000, id[0..<31], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 0, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], -1, 0, 1000, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, -1, 1000, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, -1, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 64, 0, ev[0..<4]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<3]).status == RspStatus.bad_arg;
+
+    c_d0 := full_cfg; c_d0.max_chain_depth = 0;
+    #assert rsp_lru_plan_insert(c_d0, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+    c_d1 := full_cfg; c_d1.max_chain_depth = 1;
+    #assert rsp_lru_plan_insert(c_d1, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.ok;
+    c_d129 := full_cfg; c_d129.max_chain_depth = 129;
+    #assert rsp_lru_plan_insert(c_d129, table[0..<4], 0, 0, 1000, id[..], 1, 64, 1, ev[0..<4]).status == RspStatus.bad_arg;
+
+    i_dep := rsp_lru_plan_insert(full_cfg, table[0..<4], 0, 0, 1000, id[..], 1, 64, 129, ev[0..<4]);
+    #assert i_dep.status == RspStatus.chain_depth_exceeded && i_dep.slot == -1 && i_dep.zero_evicted;
+
+    big_entries: [1025] RspEntryMeta;
+    big_ev: [1025] s32;
+    #assert rsp_lru_lookup(full_cfg, big_entries[..], 0, 0, 1000, id[..], 1, big_ev[..]).status == RspStatus.bad_arg;
+    #assert rsp_lru_plan_insert(full_cfg, big_entries[..], 0, 0, 1000, id[..], 1, 64, 1, big_ev[..]).status == RspStatus.bad_arg;
+    #assert rsp_lru_sweep_expired(big_entries[..], 0, 1000, RSP_IDLE_TTL_MS, big_ev[..], out_used[..]) == -1;
+    #assert rsp_lru_sweep_expired(table[0..<0], 0, 1000, RSP_IDLE_TTL_MS, ev[..], out_used[..]) == -1;
+    #assert rsp_lru_sweep_expired(table[0..<4], -1, 1000, RSP_IDLE_TTL_MS, ev[..], out_used[..]) == -1;
+    #assert rsp_lru_sweep_expired(table[0..<4], 0, -1, RSP_IDLE_TTL_MS, ev[..], out_used[..]) == -1;
+    #assert rsp_lru_sweep_expired(table[0..<4], 0, 1000, RSP_IDLE_TTL_MS, ev[0..<3], out_used[..]) == -1;
+    two_ints: [2] int;
+    #assert rsp_lru_sweep_expired(table[0..<4], 0, 1000, RSP_IDLE_TTL_MS, ev[..], two_ints[..]) == -1;
+    #assert rsp_lru_reset_all(big_entries[..], big_ev[..]) == -1;
+    #assert rsp_lru_reset_all(table[0..<4], ev[0..<3]) == -1;
+
+    // Expansion budget step boundaries
+    #assert rsp_check_expand_step(-1, 0, 10, 0) == RspStatus.bad_arg;
+    #assert rsp_check_expand_step(0, -1, 10, 0) == RspStatus.bad_arg;
+    #assert rsp_check_expand_step(0, 0, -1, 0) == RspStatus.bad_arg;
+    #assert rsp_check_expand_step(0, 0, 10, -1) == RspStatus.bad_arg;
+    #assert rsp_check_expand_step(0, 0, 0, 0) == RspStatus.ok;
+    #assert rsp_check_expand_step(0, 0, 10, RSP_MAX_COMPACTION_DEPTH) == RspStatus.ok;
+    #assert rsp_check_expand_step(0, 0, 10, RSP_MAX_COMPACTION_DEPTH + 1) == RspStatus.chain_depth_exceeded;
+    #assert rsp_check_expand_step(0, RSP_MAX_EXPANDED_ITEMS - 1, 10, 0) == RspStatus.ok;
+    #assert rsp_check_expand_step(0, RSP_MAX_EXPANDED_ITEMS, 10, 0) == RspStatus.expanded_budget_exceeded;
+    #assert rsp_check_expand_step(RSP_MAX_EXPANDED_BYTES - 10, 0, 10, 0) == RspStatus.ok;
+    #assert rsp_check_expand_step(RSP_MAX_EXPANDED_BYTES - 10, 0, 11, 0) == RspStatus.expanded_budget_exceeded;
+}
+
+#forall "cross-tenant salt_id isolation and byte/entry bounds hold across randomized multi-tenant workloads" seed: 0..<48 #steps 80000000 {
+    cfg := RspConfig.{
+        zdr_mode = 0,
+        capacity_bytes = 1200,
+        max_entries = 6,
+        idle_ttl_ms = 3600000,
+        max_chain_depth = 128
+    };
+    entries: [8] RspEntryMeta;
+    ev: [8] s32;
+    id_buf: [32] u8;
+    hex := "0123456789abcdef";
+    used := 0;
+    tick := 0;
+    now := 10000;
+    rng := (cast(u64) (seed + 1) * 2654435761) & 0x7fffffff;
+
+    for step: 0..<32 {
+        rng = (rng * 1103515245 + 12345 + cast(u64) step) & 0x7fffffff;
+        op := cast(int) (rng & 3);
+        key_idx := cast(int) ((rng >> 2) % 10);
+        for b: 0..<4 { id_buf[b] = hex[(key_idx >> (b * 4)) & 15]; }
+        for b: 4..<32 { id_buf[b] = '0'; }
+        salt_a: u64 = 0x1000 + (rng >> 6) % 4;
+        salt_b: u64 = salt_a + 1;
+        now += cast(int) ((rng >> 10) % 900000);
+
+        if op <= 1 {
+            sz := 100 + cast(int) ((rng >> 14) % 500);
+            depth := 1 + cast(int) ((rng >> 18) % 128);
+            plan := rsp_lru_plan_insert(cfg, entries[..], used, tick, now, id_buf[..], salt_a, sz, depth, ev[..]);
+            #assert plan.status == RspStatus.ok && plan.zero_evicted;
+            used = plan.next_used_bytes;
+            tick = plan.next_tick;
+
+            cross := rsp_lru_lookup(cfg, entries[..], used, tick, now, id_buf[..], salt_b, ev[..]);
+            #assert cross.status == RspStatus.not_found && cross.http_status == 404 && cross.slot == -1;
+            used = cross.next_used_bytes;
+            tick = cross.next_tick;
+        } else {
+            lk := rsp_lru_lookup(cfg, entries[..], used, tick, now, id_buf[..], salt_a, ev[..]);
+            if lk.status == RspStatus.ok {
+                #assert entries[lk.slot].valid && entries[lk.slot].salt_id == salt_a;
+            }
+            used = lk.next_used_bytes;
+            tick = lk.next_tick;
+        }
+
+        sum_bytes := 0;
+        count_valid := 0;
+        for s: 0..<entries.count {
+            if entries[s].valid {
+                #assert s < cfg.max_entries;
+                sum_bytes += entries[s].byte_size;
+                count_valid += 1;
+            }
+        }
+        #assert sum_bytes == used;
+        #assert used <= cfg.capacity_bytes;
+        #assert count_valid <= cfg.max_entries;
+    }
+}
+
+#forall "zdr_mode != 0 enforces 0 capacity bytes and refuses every stateful operation" zdr: 1..<5, mib: 0..<5 {
+    cfg := rsp_make_config(zdr, mib * 16);
+    #assert cfg.capacity_bytes == 0 && cfg.max_entries == 0;
+    #assert !rsp_store_advertised(cfg) && !rsp_compact_advertised(cfg);
+    #assert rsp_admit_request(cfg, 1, false, false, false).status == RspStatus.zdr_disallows_response_store;
+    #assert rsp_admit_request(cfg, -1, true, false, false).status == RspStatus.zdr_disallows_response_store;
+    #assert rsp_admit_request(cfg, -1, false, false, true).status == RspStatus.zdr_disallows_response_store;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation (#export_c)
+// ---------------------------------------------------------------------------
+
+rsp_effective_capacity_bytes :: (zdr_mode: int, store_mib: int) -> int #export_c #effects(all) {
+    if store_mib < 0 || store_mib > RSP_MAX_STORE_MIB { return -1; }
+    if zdr_mode != 0 { return 0; }
+    return store_mib * RSP_BYTES_PER_MIB;
+}
+
+rsp_make_config :: (zdr_mode: int, store_mib: int) -> RspConfig #export_c #effects(all) {
+    cap := rsp_effective_capacity_bytes(zdr_mode, store_mib);
+    if cap < 0 {
+        return RspConfig.{
+            zdr_mode = zdr_mode,
+            capacity_bytes = -1,
+            max_entries = 0,
+            idle_ttl_ms = RSP_IDLE_TTL_MS,
+            max_chain_depth = RSP_MAX_CHAIN_DEPTH
+        };
+    }
+    entries := ifx cap != 0 then RSP_MAX_ENTRIES else 0;
+    return RspConfig.{
+        zdr_mode = zdr_mode,
+        capacity_bytes = cap,
+        max_entries = entries,
+        idle_ttl_ms = RSP_IDLE_TTL_MS,
+        max_chain_depth = RSP_MAX_CHAIN_DEPTH
+    };
+}
+
+rsp_store_advertised :: (cfg: RspConfig) -> bool #export_c #effects(all) {
+    return cfg.zdr_mode == 0 && cfg.capacity_bytes > 0 && cfg.max_entries > 0 && cfg.max_entries <= RSP_MAX_ENTRIES;
+}
+
+rsp_compact_advertised :: (cfg: RspConfig) -> bool #export_c #effects(all) {
+    return cfg.zdr_mode == 0 && cfg.capacity_bytes >= 0;
+}
+
+rsp_parse_id_hex :: (resp_id: string, out_hex: [] u8) -> bool #export_c #effects(all) {
+    if resp_id.count != 37 || out_hex.count != RSP_ID_HEX_LEN { return false; }
+    if resp_id[0..<5] != "resp_" { return false; }
+    for i: 0..<RSP_ID_HEX_LEN {
+        c := resp_id[5 + i];
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+            out_hex[i] = c;
+        } else if c >= 'A' && c <= 'F' {
+            out_hex[i] = c + 32;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+rsp_admit_request :: (
+    cfg: RspConfig,
+    store_param: int,
+    has_prev_id: bool,
+    background: bool,
+    is_compact: bool
+) -> RspAdmission #export_c #effects(all) {
+    if cfg.capacity_bytes < 0 || cfg.max_entries < 0 || cfg.max_entries > RSP_MAX_ENTRIES ||
+       cfg.idle_ttl_ms <= 0 || cfg.max_chain_depth < 1 || cfg.max_chain_depth > RSP_MAX_CHAIN_DEPTH ||
+       store_param < -1 || store_param > 1 {
+        return RspAdmission.{ status = RspStatus.bad_arg, http_status = 400, will_store = false, must_zero_on_evict = true };
+    }
+    if background {
+        return RspAdmission.{ status = RspStatus.background_unsupported, http_status = 400, will_store = false, must_zero_on_evict = true };
+    }
+    if cfg.zdr_mode != 0 {
+        if is_compact || store_param == 1 || has_prev_id {
+            return RspAdmission.{
+                status = RspStatus.zdr_disallows_response_store,
+                http_status = 400,
+                will_store = false,
+                must_zero_on_evict = true
+            };
+        }
+        return RspAdmission.{ status = RspStatus.ok, http_status = 200, will_store = false, must_zero_on_evict = true };
+    }
+    will_store := !is_compact && rsp_store_advertised(cfg) && store_param != 0;
+    return RspAdmission.{ status = RspStatus.ok, http_status = 200, will_store = will_store, must_zero_on_evict = true };
+}
+
+rsp_entry_expired :: (entry: RspEntryMeta, now_ms: int, idle_ttl_ms: int) -> bool #export_c #effects(all) {
+    if now_ms < entry.last_access_ms { return true; }
+    return now_ms - entry.last_access_ms >= idle_ttl_ms;
+}
+
+rsp_id_eq :: (a: [32] u8, b: [] u8) -> bool #effects(all) {
+    diff: u8 = 0;
+    for i: 0..<RSP_ID_HEX_LEN {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+rsp_lru_sweep_expired :: (
+    entries: [] RspEntryMeta,
+    used_bytes: int,
+    now_ms: int,
+    idle_ttl_ms: int,
+    evicted_slots_out: [] s32,
+    out_used_bytes: [] int
+) -> int #export_c #effects(all) {
+    if entries.count < 1 || entries.count > RSP_MAX_ENTRIES ||
+       evicted_slots_out.count < entries.count || out_used_bytes.count != 1 ||
+       used_bytes < 0 || now_ms < 0 {
+        return -1;
+    }
+    cur_used := used_bytes;
+    evicted := 0;
+    for i: 0..<entries.count {
+        if entries[i].valid && rsp_entry_expired(entries[i], now_ms, idle_ttl_ms) {
+            cur_used -= entries[i].byte_size;
+            entries[i] = RspEntryMeta.{};
+            evicted_slots_out[evicted] = cast(s32) i;
+            evicted += 1;
+        }
+    }
+    out_used_bytes[0] = cur_used;
+    return evicted;
+}
+
+rsp_lru_reset_all :: (
+    entries: [] RspEntryMeta,
+    evicted_slots_out: [] s32
+) -> int #export_c #effects(all) {
+    if entries.count > RSP_MAX_ENTRIES || evicted_slots_out.count < entries.count {
+        return -1;
+    }
+    evicted := 0;
+    for i: 0..<entries.count {
+        if entries[i].valid {
+            entries[i] = RspEntryMeta.{};
+            evicted_slots_out[evicted] = cast(s32) i;
+            evicted += 1;
+        }
+    }
+    return evicted;
+}
+
+rsp_lru_lookup :: (
+    cfg: RspConfig,
+    entries: [] RspEntryMeta,
+    used_bytes: int,
+    cur_tick: int,
+    now_ms: int,
+    want_id_hex: [] u8,
+    req_salt_id: u64,
+    evicted_slots_out: [] s32
+) -> RspLookupResult #export_c #effects(all) {
+    if entries.count > RSP_MAX_ENTRIES || evicted_slots_out.count < entries.count ||
+       used_bytes < 0 || cur_tick < 0 || now_ms < 0 {
+        return RspLookupResult.{ status = RspStatus.bad_arg, http_status = 400, slot = -1, zero_evicted = true, next_used_bytes = used_bytes, next_tick = cur_tick };
+    }
+    if cfg.zdr_mode != 0 {
+        return RspLookupResult.{ status = RspStatus.zdr_disallows_response_store, http_status = 400, slot = -1, zero_evicted = true, next_used_bytes = 0, next_tick = cur_tick };
+    }
+    if !rsp_store_advertised(cfg) {
+        return RspLookupResult.{ status = RspStatus.not_found, http_status = 404, slot = -1, zero_evicted = true, next_used_bytes = used_bytes, next_tick = cur_tick };
+    }
+
+    cur_used := used_bytes;
+    n_exp := 0;
+    for i: 0..<entries.count {
+        if entries[i].valid && rsp_entry_expired(entries[i], now_ms, cfg.idle_ttl_ms) {
+            cur_used -= entries[i].byte_size;
+            entries[i] = RspEntryMeta.{};
+            evicted_slots_out[n_exp] = cast(s32) i;
+            n_exp += 1;
+        }
+    }
+
+    if want_id_hex.count != RSP_ID_HEX_LEN {
+        return RspLookupResult.{
+            status = RspStatus.not_found,
+            http_status = 404,
+            slot = -1,
+            evicted_expired_count = n_exp,
+            zero_evicted = true,
+            next_used_bytes = cur_used,
+            next_tick = cur_tick
+        };
+    }
+
+    limit := ifx cfg.max_entries < entries.count then cfg.max_entries else entries.count; // mutant: equivalent // min(cfg.max_entries, entries.count): both branches yield the same integer when equal
+    for i: 0..<limit {
+        if !entries[i].valid { continue; }
+        if rsp_id_eq(entries[i].id_hex, want_id_hex) {
+            if entries[i].salt_id != req_salt_id {
+                return RspLookupResult.{
+                    status = RspStatus.not_found,
+                    http_status = 404,
+                    slot = -1,
+                    evicted_expired_count = n_exp,
+                    zero_evicted = true,
+                    next_used_bytes = cur_used,
+                    next_tick = cur_tick
+                };
+            }
+            if entries[i].chain_depth >= cfg.max_chain_depth {
+                return RspLookupResult.{
+                    status = RspStatus.chain_depth_exceeded,
+                    http_status = 400,
+                    slot = -1,
+                    evicted_expired_count = n_exp,
+                    zero_evicted = true,
+                    next_used_bytes = cur_used,
+                    next_tick = cur_tick
+                };
+            }
+            nt := cur_tick + 1;
+            entries[i].last_access_ms = now_ms;
+            entries[i].lru_tick = nt;
+            return RspLookupResult.{
+                status = RspStatus.ok,
+                http_status = 200,
+                slot = i,
+                chain_depth = entries[i].chain_depth,
+                evicted_expired_count = n_exp,
+                zero_evicted = true,
+                next_used_bytes = cur_used,
+                next_tick = nt
+            };
+        }
+    }
+
+    return RspLookupResult.{
+        status = RspStatus.not_found,
+        http_status = 404,
+        slot = -1,
+        evicted_expired_count = n_exp,
+        zero_evicted = true,
+        next_used_bytes = cur_used,
+        next_tick = cur_tick
+    };
+}
+
+rsp_lru_plan_insert :: (
+    cfg: RspConfig,
+    entries: [] RspEntryMeta,
+    used_bytes: int,
+    cur_tick: int,
+    now_ms: int,
+    id_hex: [] u8,
+    salt_id: u64,
+    entry_bytes: int,
+    chain_depth: int,
+    evicted_slots_out: [] s32
+) -> RspInsertPlan #export_c #effects(all) {
+    if cfg.zdr_mode != 0 {
+        return RspInsertPlan.{ status = RspStatus.zdr_disallows_response_store, slot = -1, zero_evicted = true };
+    }
+    if !rsp_store_advertised(cfg) {
+        return RspInsertPlan.{ status = RspStatus.not_found, slot = -1, zero_evicted = true };
+    }
+    if entries.count < 1 || entries.count > RSP_MAX_ENTRIES || evicted_slots_out.count < entries.count ||
+       id_hex.count != RSP_ID_HEX_LEN || entry_bytes < 1 || used_bytes < 0 || cur_tick < 0 || now_ms < 0 ||
+       chain_depth < 1 || cfg.max_chain_depth < 1 || cfg.max_chain_depth > RSP_MAX_CHAIN_DEPTH {
+        return RspInsertPlan.{ status = RspStatus.bad_arg, slot = -1, zero_evicted = true };
+    }
+    if chain_depth > cfg.max_chain_depth {
+        return RspInsertPlan.{ status = RspStatus.chain_depth_exceeded, slot = -1, zero_evicted = true };
+    }
+    if entry_bytes > cfg.capacity_bytes {
+        return RspInsertPlan.{ status = RspStatus.entry_too_large, slot = -1, zero_evicted = true };
+    }
+
+    limit := ifx cfg.max_entries < entries.count then cfg.max_entries else entries.count; // mutant: equivalent // min(cfg.max_entries, entries.count): both branches yield the same integer when equal
+    cur_used := used_bytes;
+    n_ev := 0;
+
+    for i: 0..<entries.count {
+        if entries[i].valid && (i >= limit || rsp_entry_expired(entries[i], now_ms, cfg.idle_ttl_ms) || rsp_id_eq(entries[i].id_hex, id_hex)) {
+            cur_used -= entries[i].byte_size;
+            entries[i] = RspEntryMeta.{};
+            evicted_slots_out[n_ev] = cast(s32) i;
+            n_ev += 1;
+        }
+    }
+
+    while true {
+        free_slot := -1;
+        for i: 0..<limit {
+            if !entries[i].valid {
+                free_slot = i;
+                break;
+            }
+        }
+        if free_slot >= 0 && cur_used + entry_bytes <= cfg.capacity_bytes {
+            nt := cur_tick + 1;
+            nm: RspEntryMeta;
+            nm.valid = true;
+            for b: 0..<RSP_ID_HEX_LEN { nm.id_hex[b] = id_hex[b]; }
+            nm.salt_id = salt_id;
+            nm.byte_size = entry_bytes;
+            nm.chain_depth = chain_depth;
+            nm.last_access_ms = now_ms;
+            nm.lru_tick = nt;
+            entries[free_slot] = nm;
+            cur_used += entry_bytes;
+            return RspInsertPlan.{
+                status = RspStatus.ok,
+                slot = free_slot,
+                evicted_count = n_ev,
+                zero_evicted = true,
+                next_used_bytes = cur_used,
+                next_tick = nt
+            };
+        }
+        victim := -1;
+        for i: 0..<limit {
+            if entries[i].valid && (victim < 0 || entries[i].lru_tick < entries[victim].lru_tick) {
+                victim = i;
+            }
+        }
+        cur_used -= entries[victim].byte_size;
+        entries[victim] = RspEntryMeta.{};
+        evicted_slots_out[n_ev] = cast(s32) victim;
+        n_ev += 1;
+    }
+    return RspInsertPlan.{ status = RspStatus.bad_arg, slot = -1, zero_evicted = true }; // mutant: equivalent // loop always returns once all valid entries are evicted since limit >= 1 and entry_bytes <= cfg.capacity_bytes
+}
+
+rsp_check_expand_step :: (
+    used_bytes: int,
+    used_items: int,
+    item_bytes: int,
+    compaction_depth: int
+) -> RspStatus #export_c #effects(all) {
+    if used_bytes < 0 || used_items < 0 || item_bytes < 0 || compaction_depth < 0 {
+        return RspStatus.bad_arg;
+    }
+    if compaction_depth > RSP_MAX_COMPACTION_DEPTH {
+        return RspStatus.chain_depth_exceeded;
+    }
+    if used_items >= RSP_MAX_EXPANDED_ITEMS || item_bytes > RSP_MAX_EXPANDED_BYTES - used_bytes {
+        return RspStatus.expanded_budget_exceeded;
+    }
+    return RspStatus.ok;
+}
