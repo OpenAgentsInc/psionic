@@ -1085,7 +1085,44 @@ typedef struct {
     Q4AtomicInt spec_active_k;
 } Q4PromMetrics;
 
+#define Q4_MAX_EXT_CORPORA          64
+#define Q4_DEFAULT_CORPUS_BUDGET    262144
+#define Q4_DEFAULT_CORPUS_MAX_TOKS  2097152
+
 typedef struct {
+    int      used;
+    char     corpus_id[128];
+    int32_t *packed_tokens; /* [packed_len] with -1 document boundary sentinels */
+    int      packed_len;
+    int      token_count;   /* exact sum of document tokens (excluding -1 sentinels) */
+    int      documents;
+} Q4NamedCorpusEntry;
+
+typedef struct ServerState ServerState;
+
+typedef struct {
+    ServerState         *sv;
+    const Qwen4Tokenizer *tok;
+    char                 corpus_id[128];
+    char                *file_path;
+    char               **docs;
+    size_t              *doc_lens;
+    int                  n_docs;
+    int                  req_budget;
+    int                  max_cap;
+    int                  is_file_path;
+    /* Staged by background pthread */
+    int                  http_status;
+    char                 err_msg[256];
+    int32_t             *packed_tokens;
+    int                  packed_len;
+    int                  loaded_tokens;
+    int                  docs_loaded;
+    int                  docs_total;
+    int                  truncated;
+} Q4CorpusLoadJob;
+
+struct ServerState {
     Qwen4Session         *sess;
     Q4Mutex               mu;
     Q4Mutex               capture_mu;
@@ -1239,6 +1276,28 @@ typedef struct {
         int      l3_toks;
         int      retractions;
     } req_cache_ring[128];
+    /* Issue #1273: Named, removable, background-loaded external N-gram corpora (independent of prefix cache) */
+    int                   ext_corpus_ready;
+    int                   corpus_max_tokens;
+    Q4Mutex               corpus_mu;
+#ifdef _WIN32
+    CONDITION_VARIABLE    corpus_cv;
+    HANDLE                corpus_loader_th;
+#else
+    pthread_cond_t        corpus_cv;
+    pthread_t             corpus_loader_th;
+#endif
+    int                   corpus_load_active;
+    int                   corpus_loader_joinable;
+    Q4AtomicInt           corpus_loader_done;
+    Q4AtomicInt           corpus_stage_ready;
+    int                   corpus_committed;
+    Q4CorpusLoadJob      *corpus_pending;
+    Q4NamedCorpusEntry    ext_corpora[Q4_MAX_EXT_CORPORA];
+    int32_t              *ext_flat_tokens;
+    int                   ext_flat_len;
+    int                   ext_total_tokens;
+    int                   ext_total_docs;
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
     Qwen4Session         *slot_sessions[PS_BATCH_MAX_SLOTS];
     int64_t               slot_req_ids[PS_BATCH_MAX_SLOTS];
@@ -1289,7 +1348,7 @@ typedef struct {
     int                   slot_parallel_tc[PS_BATCH_MAX_SLOTS];
     int                   slot_prompt_len[PS_BATCH_MAX_SLOTS];
 #endif
-} ServerState;
+};
 
 /* ---- Disk-Persisted Mmap Prefix Snapshot (.q4p) Helpers ---- */
 
@@ -1787,7 +1846,7 @@ PSIONIC_SEC_UNUSED static void q4_metrics_obs_spec(ServerState *sv, int drafted,
     q4_metrics_obs_spec_drafter(sv, (sv && sv->dflash_ready) ? 3 : 4, drafted, accepted, drafted);
 }
 
-#define Q4_NG_AUTH_CAP 16384
+#define Q4_NG_AUTH_CAP 65536
 
 static void q4_ng_auth_rebuild_locked(ServerState *sv) {
     if (!sv || !sv->ng_keys || !sv->ng_refs || sv->ng_cap <= 0) return;
@@ -1795,10 +1854,14 @@ static void q4_ng_auth_rebuild_locked(ServerState *sv) {
     memset(sv->ng_refs, 0, (size_t)(3 * sv->ng_cap) * sizeof(uint32_t));
     coax_v_u64 vk = { sv->ng_keys, (int64_t)(3 * sv->ng_cap) };
     coax_v_u32 vr = { sv->ng_refs, (int64_t)(3 * sv->ng_cap) };
-    coax_rv_s32 vws = { sv->ws_drafter.ws_tokens, (int64_t)sv->ws_drafter.ws_len };
+    const int32_t *ws_ptr = (sv->ext_flat_tokens && sv->ext_flat_len > 0)
+                                ? sv->ext_flat_tokens : sv->ws_drafter.ws_tokens;
+    int ws_len = (sv->ext_flat_tokens && sv->ext_flat_len > 0)
+                     ? sv->ext_flat_len : sv->ws_drafter.ws_len;
+    coax_rv_s32 vws = { ws_ptr, (int64_t)ws_len };
     coax_rv_s32 vse = { sv->ws_drafter.session_tokens, (int64_t)sv->ws_drafter.session_len };
-    if (sv->ws_drafter.ws_tokens && sv->ws_drafter.ws_len > 3) {
-        (void)q4_ngram_index_span(vws, vse, 0, sv->ws_drafter.ws_len, true, vk, vr, sv->ng_cap);
+    if (ws_ptr && ws_len > 3) {
+        (void)q4_ngram_index_span(vws, vse, 0, ws_len, true, vk, vr, sv->ng_cap);
     }
     if (sv->ws_drafter.session_tokens && sv->ws_drafter.session_len > 3) {
         (void)q4_ngram_index_span(vse, vws, 0, sv->ws_drafter.session_len, false, vk, vr, sv->ng_cap);
@@ -1816,8 +1879,12 @@ static int q4_ng_auth_propose_locked(const ServerState *sv,
         return 0;
     }
     if (max_k > 8) max_k = 8;
+    const int32_t *ws_ptr = (sv->ext_flat_tokens && sv->ext_flat_len > 0)
+                                ? sv->ext_flat_tokens : sv->ws_drafter.ws_tokens;
+    int ws_len = (sv->ext_flat_tokens && sv->ext_flat_len > 0)
+                     ? sv->ext_flat_len : sv->ws_drafter.ws_len;
     coax_rv_s32 vctx = { ctx_tokens, (int64_t)n_ctx };
-    coax_rv_s32 vws  = { sv->ws_drafter.ws_tokens, (int64_t)sv->ws_drafter.ws_len };
+    coax_rv_s32 vws  = { ws_ptr, (int64_t)ws_len };
     coax_rv_u64 vk   = { sv->ng_keys, (int64_t)(3 * sv->ng_cap) };
     coax_rv_u32 vr   = { sv->ng_refs, (int64_t)(3 * sv->ng_cap) };
     coax_v_s32  vout = { out_draft, (int64_t)max_k };
@@ -1827,6 +1894,132 @@ static int q4_ng_auth_propose_locked(const ServerState *sv,
         return (int)prop.count;
     }
     return 0;
+}
+
+static void q4_ext_corpus_rebuild_locked(ServerState *sv) {
+    if (!sv) return;
+    int tot_packed = 0, tot_toks = 0, tot_docs = 0;
+    for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+        if (sv->ext_corpora[i].used) {
+            tot_packed += sv->ext_corpora[i].packed_len;
+            tot_toks   += sv->ext_corpora[i].token_count;
+            tot_docs   += sv->ext_corpora[i].documents;
+        }
+    }
+    int32_t *nflat = NULL;
+    if (tot_packed > 0) {
+        nflat = (int32_t *)malloc((size_t)tot_packed * sizeof(int32_t));
+        if (nflat) {
+            int wp = 0;
+            for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+                if (sv->ext_corpora[i].used && sv->ext_corpora[i].packed_tokens && sv->ext_corpora[i].packed_len > 0) {
+                    memcpy(nflat + wp, sv->ext_corpora[i].packed_tokens,
+                           (size_t)sv->ext_corpora[i].packed_len * sizeof(int32_t));
+                    wp += sv->ext_corpora[i].packed_len;
+                }
+            }
+            tot_packed = wp;
+        } else {
+            tot_packed = 0;
+        }
+    }
+    if (sv->ext_flat_tokens) {
+        if (sv->zdr_mode && sv->ext_flat_len > 0) {
+            psionic_secure_zero(sv->ext_flat_tokens, (size_t)sv->ext_flat_len * sizeof(int32_t));
+        }
+        free(sv->ext_flat_tokens);
+    }
+    sv->ext_flat_tokens  = nflat;
+    sv->ext_flat_len     = tot_packed;
+    sv->ext_total_tokens = tot_toks;
+    sv->ext_total_docs   = tot_docs;
+
+    /* Mirror tail <= 262,144 tokens into ws_drafter.ws_tokens so session SuffixDrafter + DFlash2 stay warm! */
+    if (sv->ws_drafter.ws_tokens && sv->ws_drafter.tab4 && sv->ws_drafter.tab3) {
+        if (nflat && tot_packed > 0) {
+            int copy_n = (tot_packed > QWEN4_WS_DRAFTER_MAX_TOKENS) ? QWEN4_WS_DRAFTER_MAX_TOKENS : tot_packed;
+            const int32_t *src = nflat + (tot_packed - copy_n);
+            memcpy(sv->ws_drafter.ws_tokens, src, (size_t)copy_n * sizeof(int32_t));
+            sv->ws_drafter.ws_len   = copy_n;
+            sv->ws_drafter.ws_files = tot_docs;
+        } else {
+            sv->ws_drafter.ws_len   = 0;
+            sv->ws_drafter.ws_files = 0;
+        }
+        qwen4_ws_drafter_rebuild_all(&sv->ws_drafter);
+    }
+    q4_atomic_store_int(&sv->ws_files, tot_docs);
+    q4_atomic_store_int(&sv->ws_tokens, tot_toks);
+    q4_ng_auth_rebuild_locked(sv);
+}
+
+static void q4_corpus_commit_job_locked(ServerState *sv) {
+    if (!sv) return;
+    q4_mutex_lock(&sv->corpus_mu);
+    Q4CorpusLoadJob *job = sv->corpus_pending;
+    if (!job || sv->corpus_committed) {
+        q4_mutex_unlock(&sv->corpus_mu);
+        return;
+    }
+    int do_rebuild = 0;
+    if (job->http_status == 200) {
+        int slot = -1;
+        int free_slot = -1;
+        int other_toks = 0;
+        for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+            if (sv->ext_corpora[i].used) {
+                if (strcmp(sv->ext_corpora[i].corpus_id, job->corpus_id) == 0) {
+                    slot = i;
+                } else {
+                    other_toks += sv->ext_corpora[i].token_count;
+                }
+            } else if (free_slot < 0) {
+                free_slot = i;
+            }
+        }
+        if (slot < 0) slot = free_slot;
+        int cap = (sv->corpus_max_tokens > 0) ? sv->corpus_max_tokens : Q4_DEFAULT_CORPUS_MAX_TOKS;
+        if (slot < 0) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "maximum number of named external corpora (%d) reached", Q4_MAX_EXT_CORPORA);
+        } else if (other_toks + job->loaded_tokens > cap) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "external corpus exceeds server --corpus-max-tokens budget (%d)", cap);
+        } else {
+            if (sv->ext_corpora[slot].used && sv->ext_corpora[slot].packed_tokens) {
+                if (sv->zdr_mode && sv->ext_corpora[slot].packed_len > 0) {
+                    psionic_secure_zero(sv->ext_corpora[slot].packed_tokens,
+                                        (size_t)sv->ext_corpora[slot].packed_len * sizeof(int32_t));
+                }
+                free(sv->ext_corpora[slot].packed_tokens);
+            }
+            sv->ext_corpora[slot].used = 1;
+            snprintf(sv->ext_corpora[slot].corpus_id, sizeof(sv->ext_corpora[slot].corpus_id), "%s", job->corpus_id);
+            sv->ext_corpora[slot].packed_tokens = job->packed_tokens;
+            sv->ext_corpora[slot].packed_len    = job->packed_len;
+            sv->ext_corpora[slot].token_count   = job->loaded_tokens;
+            sv->ext_corpora[slot].documents     = job->docs_loaded;
+            job->packed_tokens = NULL;
+            do_rebuild = 1;
+        }
+    }
+    sv->corpus_committed = 1;
+    q4_atomic_store_int(&sv->corpus_stage_ready, 0);
+#ifdef _WIN32
+    WakeAllConditionVariable(&sv->corpus_cv);
+#else
+    pthread_cond_broadcast(&sv->corpus_cv);
+#endif
+    q4_mutex_unlock(&sv->corpus_mu);
+    if (do_rebuild) {
+        q4_ext_corpus_rebuild_locked(sv);
+    }
+}
+
+static inline void q4_corpus_poll_commit_locked(ServerState *sv) {
+    if (sv && q4_atomic_load_int(&sv->corpus_stage_ready) != 0) {
+        q4_corpus_commit_job_locked(sv);
+    }
 }
 
 static void q4_refresh_pool_snaps_locked(ServerState *sv) {
@@ -2518,32 +2711,50 @@ static int convert_responses_request(const char *body, const char *body_end,
     }
     buf_adds(out_msgs, "]");
 
-    /* Normalize tools (stripping empty `tools: []`): Responses API allows flat {"type":"function","name":...,"parameters":...} */
+    /* Normalize tools (stripping empty `tools: []`): Responses API allows flat {"type":"function","name":...,"parameters":...,"strict":...} */
     const char *t0 = NULL, *t1 = NULL;
-    if (js_obj_get(body, body_end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
-        buf_adds(out_tools, "[");
-        const char *p = t0 + 1;
-        int ft = 1;
-        while (p < t1) {
-            p = js_skip_ws(p, t1);
-            if (p >= t1 || *p == ']') break;
-            const char *te = js_skip_value(p, t1);
-            if (!te || *p != '{') return -1;
-            if (!ft) buf_adds(out_tools, ",");
-            ft = 0;
-            const char *fv0 = NULL, *fv1 = NULL;
-            if (js_obj_get(p, te, "function", &fv0, &fv1)) {
-                buf_add(out_tools, p, (size_t)(te - p));
-            } else {
-                /* Wrap flat tool into {"type":"function","function":{...}} */
-                buf_adds(out_tools, "{\"type\":\"function\",\"function\":");
-                buf_add(out_tools, p, (size_t)(te - p));
-                buf_adds(out_tools, "}");
+    if (js_obj_get(body, body_end, "tools", &t0, &t1)) {
+        t0 = js_skip_ws(t0, t1);
+        if (t0 < t1 && !(t1 - t0 == 4 && memcmp(t0, "null", 4) == 0)) {
+            if (*t0 != '[') {
+                snprintf(err, err_cap, "tools must be a JSON array");
+                return -1;
             }
-            p = js_skip_ws(te, t1);
-            if (p < t1 && *p == ',') p++;
+            if (js_array_is_nonempty(t0, t1)) {
+                buf_adds(out_tools, "[");
+                const char *p = t0 + 1;
+                int ft = 1;
+                while (p < t1) {
+                    p = js_skip_ws(p, t1);
+                    if (p >= t1 || *p == ']') break;
+                    const char *te = js_skip_value(p, t1);
+                    if (!te || *p != '{') {
+                        snprintf(err, err_cap, "each tool in tools must be a JSON object");
+                        return -1;
+                    }
+                    if (!ft) buf_adds(out_tools, ",");
+                    ft = 0;
+                    const char *fv0 = NULL, *fv1 = NULL;
+                    if (js_obj_get(p, te, "function", &fv0, &fv1)) {
+                        buf_add(out_tools, p, (size_t)(te - p));
+                    } else {
+                        /* Wrap flat tool into {"type":"function","function":{...}} (preserving tools[i].strict inside function) */
+                        const char *st0 = NULL, *st1 = NULL;
+                        buf_adds(out_tools, "{\"type\":\"function\"");
+                        if (js_obj_get(p, te, "strict", &st0, &st1)) {
+                            buf_adds(out_tools, ",\"strict\":");
+                            buf_add(out_tools, st0, (size_t)(st1 - st0));
+                        }
+                        buf_adds(out_tools, ",\"function\":");
+                        buf_add(out_tools, p, (size_t)(te - p));
+                        buf_adds(out_tools, "}");
+                    }
+                    p = js_skip_ws(te, t1);
+                    if (p < t1 && *p == ',') p++;
+                }
+                buf_adds(out_tools, "]");
+            }
         }
-        buf_adds(out_tools, "]");
     }
     return 0;
 }
@@ -3230,8 +3441,29 @@ static int parse_request_tool_choice(const char *body, const char *body_end,
     out_fn_name[0] = '\0';
     const char *tc0 = NULL, *tc1 = NULL;
     if (!js_obj_get(body, body_end, "tool_choice", &tc0, &tc1)) return 0;
+    tc0 = js_skip_ws(tc0, tc1);
+    if (tc1 - tc0 == 4 && memcmp(tc0, "null", 4) == 0) return 0;
 
+    /* Support Responses API flat `{"type":"function","name":"..."}` alongside Chat `{"type":"function","function":{"name":"..."}}` */
+    char norm_tc[512];
+    const char *use_tc = tc0;
     size_t tc_len = (size_t)(tc1 - tc0);
+    if (tc0 < tc1 && *tc0 == '{') {
+        const char *fv0 = NULL, *fv1 = NULL, *nm0 = NULL, *nm1 = NULL;
+        char *tp = js_get_str_alloc(tc0, tc1, "type");
+        if (tp && strcmp(tp, "function") == 0 &&
+            !js_obj_get(tc0, tc1, "function", &fv0, &fv1) &&
+            js_obj_get(tc0, tc1, "name", &nm0, &nm1) && *nm0 == '"') {
+            int nw = snprintf(norm_tc, sizeof(norm_tc), "{\"type\":\"function\",\"function\":{\"name\":%.*s}}",
+                              (int)(nm1 - nm0), nm0);
+            if (nw > 0 && (size_t)nw < sizeof(norm_tc)) {
+                use_tc = norm_tc;
+                tc_len = (size_t)nw;
+            }
+        }
+        free(tp);
+    }
+
     size_t jcap = (tc_len + tools_len) / 2u + 256u;
     coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
     if (!jnodes) {
@@ -3239,7 +3471,7 @@ static int parse_request_tool_choice(const char *body, const char *body_end,
         return -1;
     }
     uint8_t fnbuf[255];
-    coax_string c_tc = { tc0, (int64_t)tc_len };
+    coax_string c_tc = { use_tc, (int64_t)tc_len };
     coax_string c_tools = { tools_json ? tools_json : "", tools_json ? (int64_t)tools_len : 0 };
     coax_v_t_JvNode v_jn = { jnodes, (int64_t)jcap };
     coax_v_u8 v_fn = { fnbuf, (int64_t)sizeof(fnbuf) };
@@ -3279,14 +3511,16 @@ static int32_t sample_filtered_token(Qwen4Session *s, const Qwen4SampleParams *s
     return best_id;
 }
 
-/* ---- Constrained Decoding + Zero-Entropy Jump-Forward + DFlash2 Composition (psionic#1262) ---- */
+/* ---- Constrained Decoding + Zero-Entropy Jump-Forward + DFlash2 Composition (psionic#1262 / #1273) ---- */
 
 enum {
-    Q4_CD_OFF         = 0,
-    Q4_CD_JSON_OBJECT = 1,
-    Q4_CD_JSON_SCHEMA = 2,
-    Q4_CD_COAX_FENCED = 3,
-    Q4_CD_COAX_RAW    = 4
+    Q4_CD_OFF            = 0,
+    Q4_CD_JSON_OBJECT    = 1,
+    Q4_CD_JSON_SCHEMA    = 2,
+    Q4_CD_COAX_FENCED    = 3,
+    Q4_CD_COAX_RAW       = 4,
+    Q4_CD_TOOL_TAG_XML   = 5,
+    Q4_CD_STRUCTURAL_TAG = 6
 };
 
 typedef struct {
@@ -3295,6 +3529,10 @@ typedef struct {
     coax_t_JsSchema    *js_sc;
     coax_t_JsState      js_st;
     coax_t_Q4CoaxState  cx_st;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    coax_t_Q4ToolTagSchema *tt_sc;
+    coax_t_Q4ToolTagState   tt_st;
+#endif
     const ServerState  *sv;
     int                 mask_calls;
     int                 fast_hits;
@@ -3306,6 +3544,14 @@ typedef struct {
     int                 dflash_accepted;
     int                 decode_steps;
 } Q4ConstrainedCtx;
+
+typedef struct {
+    coax_t_JsState        js;
+    coax_t_Q4CoaxState    cx;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    coax_t_Q4ToolTagState tt;
+#endif
+} Q4CdStateSnap;
 
 static void q4_cd_init_vocab_cache(ServerState *sv) {
     if (!sv || !sv->sess) return;
@@ -3505,10 +3751,12 @@ static void q4_dh_append_json_field(Buf *out, const Q4DhReqCtx *ctx) {
 }
 
 static const char *q4_cd_mode_label(int mode) {
-    if (mode == Q4_CD_JSON_OBJECT) return "json_object";
-    if (mode == Q4_CD_JSON_SCHEMA) return "json_schema";
-    if (mode == Q4_CD_COAX_FENCED) return "coax-v1";
-    if (mode == Q4_CD_COAX_RAW)    return "coax-raw";
+    if (mode == Q4_CD_JSON_OBJECT)    return "json_object";
+    if (mode == Q4_CD_JSON_SCHEMA)    return "json_schema";
+    if (mode == Q4_CD_COAX_FENCED)    return "coax-v1";
+    if (mode == Q4_CD_COAX_RAW)       return "coax-raw";
+    if (mode == Q4_CD_TOOL_TAG_XML)   return "strict_tools";
+    if (mode == Q4_CD_STRUCTURAL_TAG) return "structural_tag";
     return "off";
 }
 
@@ -3554,7 +3802,408 @@ static void q4_cd_seed_ns_map(coax_t_Q4CoaxState *cx, const char *p, const char 
     }
 }
 
+static int q4_is_valid_js_type_name(const char *s) {
+    if (!s) return 0;
+    return (strcmp(s, "object") == 0 || strcmp(s, "array") == 0 || strcmp(s, "string") == 0 ||
+            strcmp(s, "integer") == 0 || strcmp(s, "number") == 0 || strcmp(s, "boolean") == 0 ||
+            strcmp(s, "null") == 0) ? 1 : 0;
+}
+
+static int q4_js_val_is_bool(const char *v0, const char *v1, int *out_val) {
+    v0 = js_skip_ws(v0, v1);
+    while (v1 > v0 && (v1[-1] == ' ' || v1[-1] == '\t' || v1[-1] == '\r' || v1[-1] == '\n')) v1--;
+    if (v1 - v0 == 4 && memcmp(v0, "true", 4) == 0) { if (out_val) *out_val = 1; return 1; }
+    if (v1 - v0 == 5 && memcmp(v0, "false", 5) == 0) { if (out_val) *out_val = 0; return 1; }
+    return 0;
+}
+
+static int q4_validate_strict_schema_json(const char *s0, const char *s1, int depth, char *err, size_t err_cap) {
+    if (depth > 16) { snprintf(err, err_cap, "JSON schema nesting depth exceeded"); return -1; }
+    s0 = js_skip_ws(s0, s1);
+    if (s0 >= s1 || *s0 != '{' || !js_skip_value(s0, s1)) {
+        snprintf(err, err_cap, "JSON schema must be a JSON object");
+        return -1;
+    }
+    int is_obj_type = 0;
+    const char *tv0 = NULL, *tv1 = NULL;
+    if (js_obj_get(s0, s1, "type", &tv0, &tv1)) {
+        tv0 = js_skip_ws(tv0, tv1);
+        if (tv0 < tv1 && *tv0 == '"') {
+            char *tn = js_unescape_string(tv0, tv1, NULL);
+            int ok = q4_is_valid_js_type_name(tn);
+            if (tn && strcmp(tn, "object") == 0) is_obj_type = 1;
+            free(tn);
+            if (!ok) { snprintf(err, err_cap, "invalid JSON schema type"); return -1; }
+        } else if (tv0 < tv1 && *tv0 == '[') {
+            if (!js_array_is_nonempty(tv0, tv1)) { snprintf(err, err_cap, "empty JSON schema type array"); return -1; }
+            const char *p = tv0 + 1;
+            while (p < tv1) {
+                p = js_skip_ws(p, tv1);
+                if (p >= tv1 || *p == ']') break;
+                const char *ee = js_skip_value(p, tv1);
+                if (!ee || *p != '"') { snprintf(err, err_cap, "JSON schema type array elements must be strings"); return -1; }
+                char *tn = js_unescape_string(p, ee, NULL);
+                int ok = q4_is_valid_js_type_name(tn);
+                if (tn && strcmp(tn, "object") == 0) is_obj_type = 1;
+                free(tn);
+                if (!ok) { snprintf(err, err_cap, "invalid JSON schema type in union"); return -1; }
+                p = js_skip_ws(ee, tv1);
+                if (p < tv1 && *p == ',') p++;
+            }
+        } else {
+            snprintf(err, err_cap, "JSON schema type must be string or string array");
+            return -1;
+        }
+    }
+    const char *ev0 = NULL, *ev1 = NULL;
+    if (js_obj_get(s0, s1, "enum", &ev0, &ev1)) {
+        ev0 = js_skip_ws(ev0, ev1);
+        if (ev0 >= ev1 || *ev0 != '[' || !js_array_is_nonempty(ev0, ev1)) {
+            snprintf(err, err_cap, "JSON schema enum must be a non-empty array");
+            return -1;
+        }
+    }
+    const char *pv0 = NULL, *pv1 = NULL;
+    int has_props = js_obj_get(s0, s1, "properties", &pv0, &pv1);
+    if (has_props) {
+        pv0 = js_skip_ws(pv0, pv1);
+        if (pv0 >= pv1 || *pv0 != '{') {
+            snprintf(err, err_cap, "JSON schema properties must be an object");
+            return -1;
+        }
+        const char *q = pv0 + 1;
+        while (q < pv1) {
+            q = js_skip_ws(q, pv1);
+            if (q >= pv1 || *q == '}') break;
+            const char *ke = js_skip_string(q, pv1);
+            if (!ke) { snprintf(err, err_cap, "malformed property key in JSON schema"); return -1; }
+            char *kname = js_unescape_string(q, ke, NULL);
+            const char *col = js_skip_ws(ke, pv1);
+            if (!kname || !kname[0] || col >= pv1 || *col != ':') {
+                free(kname);
+                snprintf(err, err_cap, "empty or invalid property key in JSON schema");
+                return -1;
+            }
+            free(kname);
+            const char *cv0 = js_skip_ws(col + 1, pv1);
+            const char *cv1 = js_skip_value(cv0, pv1);
+            if (!cv1 || q4_validate_strict_schema_json(cv0, cv1, depth + 1, err, err_cap) != 0) return -1;
+            q = js_skip_ws(cv1, pv1);
+            if (q < pv1 && *q == ',') q++;
+        }
+    }
+    const char *rq0 = NULL, *rq1 = NULL;
+    if (js_obj_get(s0, s1, "required", &rq0, &rq1)) {
+        rq0 = js_skip_ws(rq0, rq1);
+        if (rq0 >= rq1 || *rq0 != '[') {
+            snprintf(err, err_cap, "JSON schema required must be a string array");
+            return -1;
+        }
+        const char *r = rq0 + 1;
+        while (r < rq1) {
+            r = js_skip_ws(r, rq1);
+            if (r >= rq1 || *r == ']') break;
+            const char *re = js_skip_value(r, rq1);
+            if (!re || *r != '"') { snprintf(err, err_cap, "JSON schema required entries must be strings"); return -1; }
+            char *rk = js_unescape_string(r, re, NULL);
+            if (!rk || !rk[0]) { free(rk); snprintf(err, err_cap, "empty required key in JSON schema"); return -1; }
+            if (has_props || is_obj_type) {
+                const char *dv0 = NULL, *dv1 = NULL;
+                if (!has_props || !js_obj_get(pv0, pv1, rk, &dv0, &dv1)) {
+                    snprintf(err, err_cap, "JSON schema required key '%s' missing from properties", rk);
+                    free(rk);
+                    return -1;
+                }
+            }
+            free(rk);
+            r = js_skip_ws(re, rq1);
+            if (r < rq1 && *r == ',') r++;
+        }
+    }
+    const char *it0 = NULL, *it1 = NULL;
+    if (js_obj_get(s0, s1, "items", &it0, &it1)) {
+        it0 = js_skip_ws(it0, it1);
+        if (it0 >= it1 || *it0 != '{' || q4_validate_strict_schema_json(it0, it1, depth + 1, err, err_cap) != 0) {
+            if (!err[0]) snprintf(err, err_cap, "JSON schema items must be a valid schema object");
+            return -1;
+        }
+    }
+    const char *ap0 = NULL, *ap1 = NULL;
+    if (js_obj_get(s0, s1, "additionalProperties", &ap0, &ap1)) {
+        ap0 = js_skip_ws(ap0, ap1);
+        int btmp = 0;
+        if (!q4_js_val_is_bool(ap0, ap1, &btmp)) {
+            if (ap0 >= ap1 || *ap0 != '{' || q4_validate_strict_schema_json(ap0, ap1, depth + 1, err, err_cap) != 0) {
+                if (!err[0]) snprintf(err, err_cap, "JSON schema additionalProperties must be boolean or schema object");
+                return -1;
+            }
+        }
+    }
+    const char *u_keys[2] = { "anyOf", "oneOf" };
+    for (int ui = 0; ui < 2; ui++) {
+        const char *uv0 = NULL, *uv1 = NULL;
+        if (js_obj_get(s0, s1, u_keys[ui], &uv0, &uv1)) {
+            uv0 = js_skip_ws(uv0, uv1);
+            if (uv0 >= uv1 || *uv0 != '[' || !js_array_is_nonempty(uv0, uv1)) {
+                snprintf(err, err_cap, "JSON schema %s must be a non-empty array", u_keys[ui]);
+                return -1;
+            }
+            const char *up = uv0 + 1;
+            while (up < uv1) {
+                up = js_skip_ws(up, uv1);
+                if (up >= uv1 || *up == ']') break;
+                const char *ue = js_skip_value(up, uv1);
+                if (!ue || q4_validate_strict_schema_json(up, ue, depth + 1, err, err_cap) != 0) return -1;
+                up = js_skip_ws(ue, uv1);
+                if (up < uv1 && *up == ',') up++;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Normalizes `{"anyOf":[{"type":"T"},{"type":"null"}]}` into `{"type":["T","null"], ...}` and classifies parameter kind (0=str, 1=enum, 2=json). */
+PSIONIC_SEC_UNUSED static int q4_classify_and_norm_param_schema(const char *p0, const char *p1, Buf *out_norm) {
+    buf_adds(out_norm, "");
+    p0 = js_skip_ws(p0, p1);
+    const char *use0 = p0, *use1 = p1;
+    const char *tv0 = NULL, *tv1 = NULL;
+    if (!js_obj_get(p0, p1, "type", &tv0, &tv1)) {
+        const char *uv0 = NULL, *uv1 = NULL;
+        if (js_obj_get(p0, p1, "anyOf", &uv0, &uv1) || js_obj_get(p0, p1, "oneOf", &uv0, &uv1)) {
+            uv0 = js_skip_ws(uv0, uv1);
+            if (uv0 < uv1 && *uv0 == '[') {
+                const char *b0_s = NULL, *b0_e = NULL, *b1_s = NULL, *b1_e = NULL;
+                const char *q = js_skip_ws(uv0 + 1, uv1);
+                if (q < uv1 && *q == '{') {
+                    b0_s = q; b0_e = js_skip_value(q, uv1);
+                    if (b0_e) {
+                        q = js_skip_ws(b0_e, uv1);
+                        if (q < uv1 && *q == ',') q = js_skip_ws(q + 1, uv1);
+                        if (q < uv1 && *q == '{') { b1_s = q; b1_e = js_skip_value(q, uv1); }
+                    }
+                }
+                if (b0_s && b0_e && b1_s && b1_e) {
+                    char *t0 = js_get_str_alloc(b0_s, b0_e, "type");
+                    char *t1 = js_get_str_alloc(b1_s, b1_e, "type");
+                    const char *main_s = NULL, *main_e = NULL;
+                    const char *main_t = NULL;
+                    if (t0 && t1 && strcmp(t1, "null") == 0 && strcmp(t0, "null") != 0) {
+                        main_s = b0_s; main_e = b0_e; main_t = t0;
+                    } else if (t0 && t1 && strcmp(t0, "null") == 0 && strcmp(t1, "null") != 0) {
+                        main_s = b1_s; main_e = b1_e; main_t = t1;
+                    }
+                    if (main_s && main_t) {
+                        buf_addf(out_norm, "{\"type\":[\"%s\",\"null\"]", main_t);
+                        const char *m = main_s + 1;
+                        while (m < main_e) {
+                            m = js_skip_ws(m, main_e);
+                            if (m >= main_e || *m == '}') break;
+                            const char *ke = js_skip_string(m, main_e);
+                            if (!ke) break;
+                            char *kn = js_unescape_string(m, ke, NULL);
+                            const char *col = js_skip_ws(ke, main_e);
+                            if (!kn || col >= main_e || *col != ':') { free(kn); break; }
+                            const char *mv0 = js_skip_ws(col + 1, main_e);
+                            const char *mv1 = js_skip_value(mv0, main_e);
+                            if (!mv1) { free(kn); break; }
+                            if (strcmp(kn, "type") != 0) {
+                                buf_adds(out_norm, ",");
+                                buf_add(out_norm, m, (size_t)(mv1 - m));
+                            }
+                            free(kn);
+                            m = js_skip_ws(mv1, main_e);
+                            if (m < main_e && *m == ',') m++;
+                        }
+                        buf_adds(out_norm, "}");
+                        free(t0); free(t1);
+                        return 2; /* Q4TT_PK_JSON (nullable union) */
+                    }
+                    free(t0); free(t1);
+                }
+            }
+        }
+    }
+    buf_add(out_norm, use0, (size_t)(use1 - use0));
+    const char *ev0 = NULL, *ev1 = NULL;
+    int has_enum = js_obj_get(use0, use1, "enum", &ev0, &ev1);
+    if (js_obj_get(use0, use1, "type", &tv0, &tv1)) {
+        tv0 = js_skip_ws(tv0, tv1);
+        if (tv0 < tv1 && *tv0 == '[') return 2; /* Q4TT_PK_JSON */
+        char *ts = js_unescape_string(tv0, tv1, NULL);
+        int is_str = (ts && strcmp(ts, "string") == 0);
+        free(ts);
+        if (is_str) return has_enum ? 1 : 0;
+        return 2;
+    }
+    if (has_enum) {
+        const char *fe = js_skip_ws(ev0 + 1, ev1);
+        return (fe < ev1 && *fe == '"') ? 1 : 2;
+    }
+    const char *pv0 = NULL, *pv1 = NULL, *it0 = NULL, *it1 = NULL;
+    if (js_obj_get(use0, use1, "properties", &pv0, &pv1) || js_obj_get(use0, use1, "items", &it0, &it1)) {
+        return 2;
+    }
+    return 0;
+}
+
+static int q4_cd_parse_structural_tag_spec(const char *st0, const char *st1,
+                                           Q4ConstrainedCtx *cd,
+                                           char *err, size_t err_cap) {
+    (void)cd;
+    st0 = js_skip_ws(st0, st1);
+    if (st0 >= st1 || *st0 != '{') {
+        snprintf(err, err_cap, "structural_tag must be a JSON object");
+        return -1;
+    }
+    const char *tp0 = NULL, *tp1 = NULL;
+    if (js_obj_get(st0, st1, "type", &tp0, &tp1)) {
+        char *tps = js_unescape_string(js_skip_ws(tp0, tp1), tp1, NULL);
+        int ok_tp = (tps && strcmp(tps, "structural_tag") == 0);
+        free(tps);
+        if (!ok_tp) {
+            snprintf(err, err_cap, "structural_tag.type must be 'structural_tag'");
+            return -1;
+        }
+    }
+    const char *tr0 = NULL, *tr1 = NULL, *sr0 = NULL, *sr1 = NULL;
+    if (!js_obj_get(st0, st1, "triggers", &tr0, &tr1) || *js_skip_ws(tr0, tr1) != '[' || !js_array_is_nonempty(tr0, tr1)) {
+        snprintf(err, err_cap, "structural_tag requires non-empty triggers string array");
+        return -1;
+    }
+    if (!js_obj_get(st0, st1, "structures", &sr0, &sr1) || *js_skip_ws(sr0, sr1) != '[' || !js_array_is_nonempty(sr0, sr1)) {
+        snprintf(err, err_cap, "structural_tag requires non-empty structures array");
+        return -1;
+    }
+
+    char *trigs[16];
+    int n_trigs = 0;
+    const char *p = js_skip_ws(tr0, tr1) + 1;
+    while (p < tr1) {
+        p = js_skip_ws(p, tr1);
+        if (p >= tr1 || *p == ']') break;
+        const char *ee = js_skip_value(p, tr1);
+        if (!ee || *p != '"') {
+            for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+            snprintf(err, err_cap, "structural_tag triggers must be non-empty strings");
+            return -1;
+        }
+        size_t tl = 0;
+        char *ts = js_unescape_string(p, ee, &tl);
+        if (!ts || tl == 0 || tl > 64 || n_trigs >= 16) {
+            free(ts);
+            for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+            snprintf(err, err_cap, "invalid or excessive trigger in structural_tag");
+            return -1;
+        }
+        trigs[n_trigs++] = ts;
+        p = js_skip_ws(ee, tr1);
+        if (p < tr1 && *p == ',') p++;
+    }
+
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    cd->tt_sc = (coax_t_Q4ToolTagSchema *)calloc(1, sizeof(coax_t_Q4ToolTagSchema));
+    if (!cd->tt_sc) {
+        for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+        snprintf(err, err_cap, "oom allocating Q4ToolTagSchema");
+        return -1;
+    }
+    coax_v_t_Q4ToolTagSchema scv = { cd->tt_sc, 1 };
+    coax_v_t_Q4ToolTagState  stv = { &cd->tt_st, 1 };
+    if (q4_tt_init(scv, stv, 1 /* Q4TT_KIND_STRUCT_TAG */, 0, true, false) != 1) {
+        for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+        free(cd->tt_sc); cd->tt_sc = NULL;
+        snprintf(err, err_cap, "failed to initialize structural_tag automaton");
+        return -1;
+    }
+    for (int i = 0; i < n_trigs; i++) {
+        coax_string ctr = { trigs[i], (int64_t)strlen(trigs[i]) };
+        if (q4_tt_add_trigger(scv, ctr) < 0) {
+            for (int k = 0; k < n_trigs; k++) free(trigs[k]);
+            free(cd->tt_sc); cd->tt_sc = NULL;
+            snprintf(err, err_cap, "failed to register structural_tag trigger");
+            return -1;
+        }
+    }
+#endif
+
+    const char *sp = js_skip_ws(sr0, sr1) + 1;
+    int n_structs = 0;
+    while (sp < sr1) {
+        sp = js_skip_ws(sp, sr1);
+        if (sp >= sr1 || *sp == ']') break;
+        const char *se = js_skip_value(sp, sr1);
+        if (!se || *sp != '{') {
+            for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+#ifdef QWEN4_HAS_COAX_BUNDLE
+            free(cd->tt_sc); cd->tt_sc = NULL;
+#endif
+            snprintf(err, err_cap, "each entry in structural_tag.structures must be an object");
+            return -1;
+        }
+        char *beg_s = js_get_str_alloc(sp, se, "begin");
+        char *end_s = js_get_str_alloc(sp, se, "end");
+        const char *sc0 = NULL, *sc1 = NULL;
+        int has_sc = js_obj_get(sp, se, "schema", &sc0, &sc1);
+        int match_trig = 0;
+        if (beg_s && beg_s[0]) {
+            for (int ti = 0; ti < n_trigs; ti++) {
+                size_t tl = strlen(trigs[ti]);
+                if (strncmp(beg_s, trigs[ti], tl) == 0) { match_trig = 1; break; }
+            }
+        }
+        if (!beg_s || !beg_s[0] || !end_s || !end_s[0] || !has_sc || !match_trig ||
+            q4_validate_strict_schema_json(sc0, sc1, 0, err, err_cap) != 0) {
+            if (!err[0]) {
+                snprintf(err, err_cap, !match_trig
+                    ? "structural_tag structure.begin must start with a declared trigger"
+                    : "structural_tag structure requires non-empty begin, schema object, and end");
+            }
+            free(beg_s); free(end_s);
+            for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+#ifdef QWEN4_HAS_COAX_BUNDLE
+            free(cd->tt_sc); cd->tt_sc = NULL;
+#endif
+            return -1;
+        }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        coax_string cbeg = { beg_s, (int64_t)strlen(beg_s) };
+        coax_string csc  = { sc0, (int64_t)(sc1 - sc0) };
+        coax_string cend = { end_s, (int64_t)strlen(end_s) };
+        if (q4_tt_add_structure(scv, cbeg, csc, cend) < 0) {
+            free(beg_s); free(end_s);
+            for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+            free(cd->tt_sc); cd->tt_sc = NULL;
+            snprintf(err, err_cap, "invalid or unsupported JSON schema in structural_tag structure");
+            return -1;
+        }
+#endif
+        free(beg_s);
+        free(end_s);
+        n_structs++;
+        sp = js_skip_ws(se, sr1);
+        if (sp < sr1 && *sp == ',') sp++;
+    }
+    for (int i = 0; i < n_trigs; i++) free(trigs[i]);
+    if (n_structs <= 0) {
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        free(cd->tt_sc); cd->tt_sc = NULL;
+#endif
+        snprintf(err, err_cap, "structural_tag.structures must be non-empty");
+        return -1;
+    }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    cd->mode = Q4_CD_STRUCTURAL_TAG;
+#endif
+    return 0;
+}
+
+static void q4_cd_free(Q4ConstrainedCtx *cd);
+
 static int q4_cd_parse_request(const char *body, const char *end,
+                               const char *tools_json, size_t tools_len,
+                               int tc_mode, const char *tc_fn_name,
+                               int parallel_tool_calls,
                                Q4ConstrainedCtx *cd, const ServerState *sv,
                                char *err, size_t err_cap) {
     memset(cd, 0, sizeof(*cd));
@@ -3562,152 +4211,441 @@ static int q4_cd_parse_request(const char *body, const char *end,
     cd->jump_en = js_get_bool(body, end, "jump_forward", 1);
 
     const char *rf0 = NULL, *rf1 = NULL;
-    if (!js_obj_get(body, end, "response_format", &rf0, &rf1)) return 0;
-    char *type_s = js_get_str_alloc(rf0, rf1, "type");
-    if (!type_s || !type_s[0] || strcmp(type_s, "text") == 0) {
-        free(type_s);
-        return 0;
+    int has_rf = js_obj_get(body, end, "response_format", &rf0, &rf1);
+    if (!has_rf) {
+        const char *tx0 = NULL, *tx1 = NULL;
+        if (js_obj_get(body, end, "text", &tx0, &tx1) && *js_skip_ws(tx0, tx1) == '{') {
+            has_rf = js_obj_get(tx0, tx1, "format", &rf0, &rf1);
+        }
+    }
+    if (has_rf) {
+        rf0 = js_skip_ws(rf0, rf1);
+        if (rf1 - rf0 == 4 && memcmp(rf0, "null", 4) == 0) has_rf = 0;
     }
 
-    if (strcmp(type_s, "json_object") == 0) {
-        free(type_s);
-        cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
-        if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
-        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
-        coax_v_t_JsState  stv = { &cd->js_st, 1 };
-        if (ink_js_init_object(scv) != 1 || ink_js_reset(scv, stv) != 1) {
-            free(cd->js_sc); cd->js_sc = NULL;
-            snprintf(err, err_cap, "failed to init json_object schema");
-            return -1;
-        }
-        cd->mode = Q4_CD_JSON_OBJECT;
-        return 0;
+    const char *st_top0 = NULL, *st_top1 = NULL;
+    int has_st_top = js_obj_get(body, end, "structural_tag", &st_top0, &st_top1);
+    if (has_st_top) {
+        st_top0 = js_skip_ws(st_top0, st_top1);
+        if (st_top1 - st_top0 == 4 && memcmp(st_top0, "null", 4) == 0) has_st_top = 0;
     }
 
-    if (strcmp(type_s, "json_schema") == 0) {
-        free(type_s);
-        const char *js0 = NULL, *js1 = NULL;
-        const char *sc0 = NULL, *sc1 = NULL;
-        if (js_obj_get(rf0, rf1, "json_schema", &js0, &js1)) {
-            if (!js_obj_get(js0, js1, "schema", &sc0, &sc1)) { sc0 = js0; sc1 = js1; }
-        } else if (!js_obj_get(rf0, rf1, "schema", &sc0, &sc1)) {
-            snprintf(err, err_cap, "response_format json_schema missing schema object");
+    const char *st_spec0 = NULL, *st_spec1 = NULL;
+    if (has_rf) {
+        if (*rf0 != '{') {
+            snprintf(err, err_cap, "response_format must be a JSON object");
             return -1;
         }
-        cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
-        if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
-        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
-        coax_v_t_JsState  stv = { &cd->js_st, 1 };
-        coax_string c_sc = { sc0, (int64_t)(sc1 - sc0) };
-        if (ink_js_compile_schema(scv, c_sc) != 1 || ink_js_reset(scv, stv) != 1) {
-            free(cd->js_sc); cd->js_sc = NULL;
-            snprintf(err, err_cap, "invalid or unsupported response_format json_schema");
-            return -1;
-        }
-        cd->mode = Q4_CD_JSON_SCHEMA;
-        return 0;
-    }
-
-    if (strcmp(type_s, "grammar") == 0) {
-        free(type_s);
-        char *gr_s = js_get_str_alloc(rf0, rf1, "grammar");
-        int raw = (gr_s && strcmp(gr_s, "coax-raw") == 0) ? 1 : 0;
-        if (!gr_s || (strcmp(gr_s, "coax-v1") != 0 && strcmp(gr_s, "coax-raw") != 0)) {
+        char *type_s = js_get_str_alloc(rf0, rf1, "type");
+        if (!type_s || !type_s[0] || strcmp(type_s, "text") == 0) {
+            free(type_s);
+        } else if (strcmp(type_s, "json_object") == 0) {
+            free(type_s);
+            cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
+            if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
+            coax_v_t_JsSchema scv = { cd->js_sc, 1 };
+            coax_v_t_JsState  stv = { &cd->js_st, 1 };
+            if (ink_js_init_object(scv) != 1 || ink_js_reset(scv, stv) != 1) {
+                free(cd->js_sc); cd->js_sc = NULL;
+                snprintf(err, err_cap, "failed to init json_object schema");
+                return -1;
+            }
+            cd->mode = Q4_CD_JSON_OBJECT;
+        } else if (strcmp(type_s, "json_schema") == 0) {
+            free(type_s);
+            const char *js0 = NULL, *js1 = NULL;
+            const char *sc0 = NULL, *sc1 = NULL;
+            if (js_obj_get(rf0, rf1, "json_schema", &js0, &js1)) {
+                if (!js_obj_get(js0, js1, "schema", &sc0, &sc1)) { sc0 = js0; sc1 = js1; }
+            } else if (!js_obj_get(rf0, rf1, "schema", &sc0, &sc1)) {
+                snprintf(err, err_cap, "response_format json_schema missing schema object");
+                return -1;
+            }
+            cd->js_sc = (coax_t_JsSchema *)calloc(1, sizeof(coax_t_JsSchema));
+            if (!cd->js_sc) { snprintf(err, err_cap, "oom allocating JsSchema"); return -1; }
+            coax_v_t_JsSchema scv = { cd->js_sc, 1 };
+            coax_v_t_JsState  stv = { &cd->js_st, 1 };
+            coax_string c_sc = { sc0, (int64_t)(sc1 - sc0) };
+            if (ink_js_compile_schema(scv, c_sc) != 1 || ink_js_reset(scv, stv) != 1) {
+                free(cd->js_sc); cd->js_sc = NULL;
+                snprintf(err, err_cap, "invalid or unsupported response_format json_schema");
+                return -1;
+            }
+            cd->mode = Q4_CD_JSON_SCHEMA;
+        } else if (strcmp(type_s, "grammar") == 0) {
+            free(type_s);
+            char *gr_s = js_get_str_alloc(rf0, rf1, "grammar");
+            int raw = (gr_s && strcmp(gr_s, "coax-raw") == 0) ? 1 : 0;
+            if (!gr_s || (strcmp(gr_s, "coax-v1") != 0 && strcmp(gr_s, "coax-raw") != 0)) {
+                free(gr_s);
+                snprintf(err, err_cap, "unsupported grammar (expected coax-v1 or coax-raw)");
+                return -1;
+            }
             free(gr_s);
-            snprintf(err, err_cap, "unsupported grammar (expected coax-v1 or coax-raw)");
+            coax_v_t_Q4CoaxState cxv = { &cd->cx_st, 1 };
+            q4_coax_reset(cxv, raw ? true : false);
+            const char *cs0 = NULL, *cs1 = NULL;
+            if (js_obj_get(body, end, "coax_symbols", &cs0, &cs1) ||
+                js_obj_get(rf0, rf1, "coax_symbols", &cs0, &cs1)) {
+                const char *sub0 = NULL, *sub1 = NULL;
+                if (js_obj_get(cs0, cs1, "structs", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 1);
+                if (js_obj_get(cs0, cs1, "enums",   &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 2);
+                if (js_obj_get(cs0, cs1, "modules", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 3);
+            }
+            cd->mode = raw ? Q4_CD_COAX_RAW : Q4_CD_COAX_FENCED;
+        } else if (strcmp(type_s, "structural_tag") == 0) {
+            free(type_s);
+            if (has_st_top) {
+                snprintf(err, err_cap, "conflicting structural_tag specified at both top-level and response_format");
+                return -1;
+            }
+            const char *inner0 = NULL, *inner1 = NULL;
+            if (!js_obj_get(rf0, rf1, "structures", &inner0, &inner1) &&
+                js_obj_get(rf0, rf1, "structural_tag", &inner0, &inner1)) {
+                st_spec0 = inner0; st_spec1 = inner1;
+            } else {
+                st_spec0 = rf0; st_spec1 = rf1;
+            }
+        } else {
+            free(type_s);
+            snprintf(err, err_cap, "unsupported response_format type");
             return -1;
         }
-        free(gr_s);
-        coax_v_t_Q4CoaxState cxv = { &cd->cx_st, 1 };
-        q4_coax_reset(cxv, raw ? true : false);
-        /* Optional request-scoped external coax_symbols (from `coax query`, wiped on q4_cd_free for --zdr) */
-        const char *cs0 = NULL, *cs1 = NULL;
-        if (js_obj_get(body, end, "coax_symbols", &cs0, &cs1) ||
-            js_obj_get(rf0, rf1, "coax_symbols", &cs0, &cs1)) {
-            const char *sub0 = NULL, *sub1 = NULL;
-            if (js_obj_get(cs0, cs1, "structs", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 1);
-            if (js_obj_get(cs0, cs1, "enums",   &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 2);
-            if (js_obj_get(cs0, cs1, "modules", &sub0, &sub1)) q4_cd_seed_ns_map(&cd->cx_st, sub0, sub1, 3);
-        }
-        cd->mode = raw ? Q4_CD_COAX_RAW : Q4_CD_COAX_FENCED;
-        return 0;
     }
 
-    free(type_s);
-    snprintf(err, err_cap, "unsupported response_format type");
-    return -1;
+    if (has_st_top) {
+        if (cd->mode != Q4_CD_OFF) {
+            q4_cd_free(cd);
+            snprintf(err, err_cap, "conflicting structural_tag and response_format constraints");
+            return -1;
+        }
+        st_spec0 = st_top0;
+        st_spec1 = st_top1;
+    }
+
+    int has_struct_tag = (st_spec0 != NULL);
+    if (has_struct_tag) {
+        if (q4_cd_parse_structural_tag_spec(st_spec0, st_spec1, cd, err, err_cap) != 0) {
+            q4_cd_free(cd);
+            return -1;
+        }
+    }
+
+    /* Inspect tools[] for tools[].function.strict / tools[].strict + conflict & schema validation */
+    int any_strict = 0;
+    if (tools_json && tools_len > 0) {
+        const char *t0 = js_skip_ws(tools_json, tools_json + tools_len);
+        const char *t1 = tools_json + tools_len;
+        if (t0 < t1 && *t0 == '[') {
+            const char *p = t0 + 1;
+            while (p < t1) {
+                p = js_skip_ws(p, t1);
+                if (p >= t1 || *p == ']') break;
+                const char *te = js_skip_value(p, t1);
+                if (!te || *p != '{') {
+                    q4_cd_free(cd);
+                    snprintf(err, err_cap, "each tool in tools must be a JSON object");
+                    return -1;
+                }
+                const char *fn0 = p, *fn1 = te;
+                (void)js_obj_get(p, te, "function", &fn0, &fn1);
+                const char *sv0 = NULL, *sv1 = NULL;
+                int st_bool = 0;
+                if (js_obj_get(fn0, fn1, "strict", &sv0, &sv1) || js_obj_get(p, te, "strict", &sv0, &sv1)) {
+                    if (!q4_js_val_is_bool(sv0, sv1, &st_bool)) {
+                        q4_cd_free(cd);
+                        snprintf(err, err_cap, "tools[].function.strict must be a boolean");
+                        return -1;
+                    }
+                    if (st_bool) any_strict = 1;
+                }
+                p = js_skip_ws(te, t1);
+                if (p < t1 && *p == ',') p++;
+            }
+        }
+    }
+
+    int want_tool_cd = (tc_mode != Q4_TC_NONE_MODE && tools_json && tools_len > 0 &&
+                        (any_strict || tc_mode == Q4_TC_REQUIRED_MODE || tc_mode == Q4_TC_NAMED_MODE));
+    if (want_tool_cd && (cd->mode != Q4_CD_OFF || has_struct_tag)) {
+        q4_cd_free(cd);
+        snprintf(err, err_cap, "conflicting strict/required tool constraints and response_format or structural_tag");
+        return -1;
+    }
+
+    if (want_tool_cd && any_strict) {
+        /* Strictly validate every tool schema and compile Q4ToolTagSchema (#authority constrained-decode.coax) */
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        cd->tt_sc = (coax_t_Q4ToolTagSchema *)calloc(1, sizeof(coax_t_Q4ToolTagSchema));
+        if (!cd->tt_sc) { snprintf(err, err_cap, "oom allocating Q4ToolTagSchema"); return -1; }
+        coax_v_t_Q4ToolTagSchema scv = { cd->tt_sc, 1 };
+        coax_v_t_Q4ToolTagState  stv = { &cd->tt_st, 1 };
+        if (q4_tt_init(scv, stv, 0 /* Q4TT_KIND_XML */, tc_mode, parallel_tool_calls != 0, false) != 1) {
+            free(cd->tt_sc); cd->tt_sc = NULL;
+            snprintf(err, err_cap, "failed to initialize Q4ToolTagState");
+            return -1;
+        }
+#else
+        (void)tc_fn_name;
+        (void)parallel_tool_calls;
+#endif
+        const char *t0 = js_skip_ws(tools_json, tools_json + tools_len);
+        const char *t1 = tools_json + tools_len;
+        const char *p = t0 + 1;
+        while (p < t1) {
+            p = js_skip_ws(p, t1);
+            if (p >= t1 || *p == ']') break;
+            const char *te = js_skip_value(p, t1);
+            const char *fn0 = p, *fn1 = te;
+            (void)js_obj_get(p, te, "function", &fn0, &fn1);
+            char *tname = js_get_str_alloc(fn0, fn1, "name");
+            if (!tname || !tname[0]) {
+                free(tname);
+                q4_cd_free(cd);
+                snprintf(err, err_cap, "tool definition missing non-empty function.name");
+                return -1;
+            }
+            int is_strict = 0;
+            const char *sv0 = NULL, *sv1 = NULL;
+            if (js_obj_get(fn0, fn1, "strict", &sv0, &sv1) || js_obj_get(p, te, "strict", &sv0, &sv1)) {
+                (void)q4_js_val_is_bool(sv0, sv1, &is_strict);
+            }
+            const char *pm0 = NULL, *pm1 = NULL;
+            int has_params = js_obj_get(fn0, fn1, "parameters", &pm0, &pm1);
+            if (has_params) {
+                pm0 = js_skip_ws(pm0, pm1);
+                if (pm1 - pm0 == 4 && memcmp(pm0, "null", 4) == 0) has_params = 0;
+            }
+            int allow_extra = is_strict ? 0 : 1;
+            if (has_params) {
+                if (*pm0 != '{') {
+                    free(tname); q4_cd_free(cd);
+                    snprintf(err, err_cap, "tool parameters must be a JSON object");
+                    return -1;
+                }
+                if (is_strict) {
+                    if (q4_validate_strict_schema_json(pm0, pm1, 0, err, err_cap) != 0) {
+                        free(tname); q4_cd_free(cd);
+                        return -1;
+                    }
+                    const char *pt0 = NULL, *pt1 = NULL;
+                    if (js_obj_get(pm0, pm1, "type", &pt0, &pt1)) {
+                        char *pts = js_unescape_string(js_skip_ws(pt0, pt1), pt1, NULL);
+                        int ok_obj = (pts && strcmp(pts, "object") == 0);
+                        free(pts);
+                        if (!ok_obj) {
+                            free(tname); q4_cd_free(cd);
+                            snprintf(err, err_cap, "strict tool parameters.type must be 'object'");
+                            return -1;
+                        }
+                    }
+                }
+                const char *ap0 = NULL, *ap1 = NULL;
+                int ap_bool = 0;
+                if (js_obj_get(pm0, pm1, "additionalProperties", &ap0, &ap1) &&
+                    q4_js_val_is_bool(ap0, ap1, &ap_bool)) {
+                    allow_extra = ap_bool;
+                }
+            }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+            int elig = (tc_mode != Q4_TC_NAMED_MODE || (tc_fn_name && strcmp(tname, tc_fn_name) == 0)) ? 1 : 0;
+            coax_string cname = { tname, (int64_t)strlen(tname) };
+            int tidx = (int)q4_tt_add_tool(scv, cname, is_strict != 0, allow_extra != 0, elig != 0);
+            if (tidx < 0) {
+                snprintf(err, err_cap, "failed to register tool '%s' in Q4ToolTagSchema", tname);
+                free(tname); q4_cd_free(cd);
+                return -1;
+            }
+            if (has_params) {
+                const char *pv0 = NULL, *pv1 = NULL;
+                const char *rq0 = NULL, *rq1 = NULL;
+                int has_rq = js_obj_get(pm0, pm1, "required", &rq0, &rq1);
+                if (js_obj_get(pm0, pm1, "properties", &pv0, &pv1) && *js_skip_ws(pv0, pv1) == '{') {
+                    const char *q = js_skip_ws(pv0, pv1) + 1;
+                    while (q < pv1) {
+                        q = js_skip_ws(q, pv1);
+                        if (q >= pv1 || *q == '}') break;
+                        const char *ke = js_skip_string(q, pv1);
+                        if (!ke) break;
+                        char *pk = js_unescape_string(q, ke, NULL);
+                        const char *col = js_skip_ws(ke, pv1);
+                        if (!pk || col >= pv1 || *col != ':') { free(pk); break; }
+                        const char *cv0 = js_skip_ws(col + 1, pv1);
+                        const char *cv1 = js_skip_value(cv0, pv1);
+                        if (!cv1) { free(pk); break; }
+                        int is_req = 0;
+                        if (has_rq && *js_skip_ws(rq0, rq1) == '[') {
+                            const char *r = js_skip_ws(rq0, rq1) + 1;
+                            while (r < rq1) {
+                                r = js_skip_ws(r, rq1);
+                                if (r >= rq1 || *r == ']') break;
+                                const char *re = js_skip_value(r, rq1);
+                                if (!re) break;
+                                if (*r == '"') {
+                                    char *rk = js_unescape_string(r, re, NULL);
+                                    if (rk && strcmp(rk, pk) == 0) is_req = 1;
+                                    free(rk);
+                                }
+                                r = js_skip_ws(re, rq1);
+                                if (r < rq1 && *r == ',') r++;
+                            }
+                        }
+                        Buf norm_sc = {0};
+                        int pkind = q4_classify_and_norm_param_schema(cv0, cv1, &norm_sc);
+                        coax_string cpk = { pk, (int64_t)strlen(pk) };
+                        coax_string cps = { norm_sc.data ? norm_sc.data : "{}", (int64_t)norm_sc.len };
+                        int prc = (int)q4_tt_add_param(scv, tidx, cpk, pkind, is_req != 0, cps);
+                        buf_free(&norm_sc);
+                        free(pk);
+                        if (prc < 0 && is_strict) {
+                            free(tname); q4_cd_free(cd);
+                            snprintf(err, err_cap, "invalid or unsupported parameter schema in strict tool");
+                            return -1;
+                        }
+                        q = js_skip_ws(cv1, pv1);
+                        if (q < pv1 && *q == ',') q++;
+                    }
+                }
+            }
+#else
+            (void)allow_extra;
+#endif
+            free(tname);
+            p = js_skip_ws(te, t1);
+            if (p < t1 && *p == ',') p++;
+        }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        cd->mode = Q4_CD_TOOL_TAG_XML;
+#endif
+    }
+    return 0;
 }
 
 static void q4_cd_free(Q4ConstrainedCtx *cd) {
     if (!cd) return;
     free(cd->js_sc);
     cd->js_sc = NULL;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    if (cd->tt_sc) {
+        psionic_secure_zero(cd->tt_sc, sizeof(*cd->tt_sc));
+        free(cd->tt_sc);
+        cd->tt_sc = NULL;
+    }
+    psionic_secure_zero(&cd->tt_st, sizeof(cd->tt_st));
+#endif
     psionic_secure_zero(&cd->cx_st, sizeof(cd->cx_st));
     cd->mode = Q4_CD_OFF;
 }
 
-static int q4_cd_tok_allowed_state(int mode, const ServerState *sv,
-                                   const coax_t_JsSchema *js_sc, const coax_t_JsState *js_in,
-                                   const coax_t_Q4CoaxState *cx_in, int32_t tok_id,
-                                   coax_t_JsState *js_out, coax_t_Q4CoaxState *cx_out) {
-    if (!sv || tok_id < 0 || tok_id >= sv->cd_n_vocab) return 0;
+static Q4CdStateSnap q4_cd_snap_from_ctx(const Q4ConstrainedCtx *cd) {
+    Q4CdStateSnap s;
+    memset(&s, 0, sizeof(s));
+    if (cd) {
+        s.js = cd->js_st;
+        s.cx = cd->cx_st;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        s.tt = cd->tt_st;
+#endif
+    }
+    return s;
+}
+
+static int q4_cd_tok_allowed_snap(const Q4ConstrainedCtx *cd, const Q4CdStateSnap *in_st,
+                                  int32_t tok_id, Q4CdStateSnap *out_st) {
+    if (!cd || !in_st || !cd->sv || tok_id < 0 || tok_id >= cd->sv->cd_n_vocab) return 0;
+    const ServerState *sv = cd->sv;
+    int mode = cd->mode;
     if (sv->cd_tok_stop[tok_id]) {
         if (mode == Q4_CD_JSON_OBJECT || mode == Q4_CD_JSON_SCHEMA) {
-            coax_t_JsState st_c = *js_in;
-            coax_v_t_JsSchema scv = { (coax_t_JsSchema *)js_sc, 1 };
+            coax_t_JsState st_c = in_st->js;
+            coax_v_t_JsSchema scv = { cd->js_sc, 1 };
             coax_v_t_JsState  stv = { &st_c, 1 };
             if (ink_js_can_finish(scv, stv) == 1) {
-                if (js_out) *js_out = st_c;
+                if (out_st) { *out_st = *in_st; out_st->js = st_c; }
                 return 1;
             }
             return 0;
         }
         if (mode == Q4_CD_COAX_FENCED || mode == Q4_CD_COAX_RAW) {
-            coax_t_Q4CoaxState st_c = *cx_in;
+            coax_t_Q4CoaxState st_c = in_st->cx;
             coax_v_t_Q4CoaxState cxv = { &st_c, 1 };
             if (q4_coax_can_finish(cxv) == 1) {
-                if (cx_out) *cx_out = st_c;
+                if (out_st) { *out_st = *in_st; out_st->cx = st_c; }
                 return 1;
             }
             return 0;
         }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        if (mode == Q4_CD_TOOL_TAG_XML || mode == Q4_CD_STRUCTURAL_TAG) {
+            if (!cd->tt_sc) return 0;
+            coax_t_Q4ToolTagState st_c = in_st->tt;
+            coax_v_t_Q4ToolTagSchema scv = { cd->tt_sc, 1 };
+            coax_v_t_Q4ToolTagState  stv = { &st_c, 1 };
+            if (q4_tt_can_finish(scv, stv) == 1) {
+                if (out_st) { *out_st = *in_st; out_st->tt = st_c; }
+                return 1;
+            }
+            return 0;
+        }
+#endif
         return 1;
     }
-    if (sv->cd_tok_special[tok_id]) return 0;
+    if (sv->cd_tok_special[tok_id]) {
+        if (!((mode == Q4_CD_TOOL_TAG_XML || mode == Q4_CD_STRUCTURAL_TAG) &&
+              (tok_id == QWEN4_TOK_TOOL_CALL_OPEN || tok_id == QWEN4_TOK_TOOL_CALL_CLOSE))) {
+            return 0;
+        }
+    }
     const uint8_t *b = sv->cd_tok_bytes[tok_id];
     uint32_t len = sv->cd_tok_lens[tok_id];
     if (!b || len == 0) return 0;
     coax_string piece = { (const char *)b, (int64_t)len };
 
     if (mode == Q4_CD_JSON_OBJECT || mode == Q4_CD_JSON_SCHEMA) {
-        coax_t_JsState next_st = *js_in;
-        coax_v_t_JsSchema scv = { (coax_t_JsSchema *)js_sc, 1 };
+        coax_t_JsState next_st = in_st->js;
+        coax_v_t_JsSchema scv = { cd->js_sc, 1 };
         coax_v_t_JsState  stv = { &next_st, 1 };
         if (ink_js_step(scv, stv, piece) == 1) {
-            if (js_out) *js_out = next_st;
+            if (out_st) { *out_st = *in_st; out_st->js = next_st; }
             return 1;
         }
         return 0;
     }
     if (mode == Q4_CD_COAX_FENCED || mode == Q4_CD_COAX_RAW) {
-        coax_t_Q4CoaxState next_st = *cx_in;
+        coax_t_Q4CoaxState next_st = in_st->cx;
         coax_v_t_Q4CoaxState cxv = { &next_st, 1 };
         if (q4_coax_step(cxv, piece) == 1) {
-            if (cx_out) *cx_out = next_st;
+            if (out_st) { *out_st = *in_st; out_st->cx = next_st; }
             return 1;
         }
         return 0;
     }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    if (mode == Q4_CD_TOOL_TAG_XML || mode == Q4_CD_STRUCTURAL_TAG) {
+        if (!cd->tt_sc) return 0;
+        coax_t_Q4ToolTagState next_st = in_st->tt;
+        coax_v_t_Q4ToolTagSchema scv = { cd->tt_sc, 1 };
+        coax_v_t_Q4ToolTagState  stv = { &next_st, 1 };
+        if (q4_tt_step(scv, stv, piece) == 1) {
+            if (out_st) { *out_st = *in_st; out_st->tt = next_st; }
+            return 1;
+        }
+        return 0;
+    }
+#endif
     return 1;
 }
 
 static int q4_cd_advance_token(Q4ConstrainedCtx *cd, int32_t tok_id) {
     if (!cd || cd->mode == Q4_CD_OFF) return 1;
-    coax_t_JsState njs;
-    coax_t_Q4CoaxState ncx;
-    if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, tok_id, &njs, &ncx)) {
-        if (cd->mode == Q4_CD_JSON_OBJECT || cd->mode == Q4_CD_JSON_SCHEMA) cd->js_st = njs;
-        else cd->cx_st = ncx;
+    Q4CdStateSnap cur = q4_cd_snap_from_ctx(cd);
+    Q4CdStateSnap nxt;
+    if (q4_cd_tok_allowed_snap(cd, &cur, tok_id, &nxt)) {
+        cd->js_st = nxt.js;
+        cd->cx_st = nxt.cx;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        cd->tt_st = nxt.tt;
+#endif
         return 1;
     }
     return 0;
@@ -3733,9 +4671,8 @@ static int32_t q4_sample_constrained(Q4ConstrainedCtx *cd, Qwen4Session *s,
 
     /* Fast path 1: check unconstrained sample first (< 1 us via GPU topk64!) */
     int32_t cand = sample_filtered_token(s, sp_cfg, rng_state, suppress_tool_call);
-    coax_t_JsState njs;
-    coax_t_Q4CoaxState ncx;
-    if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, cand, &njs, &ncx)) {
+    Q4CdStateSnap cur = q4_cd_snap_from_ctx(cd);
+    if (q4_cd_tok_allowed_snap(cd, &cur, cand, NULL)) {
         cd->fast_hits++;
         cd->mask_total_us += (now_ms() * 1000.0 - t0_us);
         return cand;
@@ -3757,7 +4694,7 @@ static int32_t q4_sample_constrained(Q4ConstrainedCtx *cd, Qwen4Session *s,
         for (int i = 0; i < nv; i++) {
             float v = lg[i];
             if (win >= 0 && v <= win_v) continue;
-            if (q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, (int32_t)i, NULL, NULL)) {
+            if (q4_cd_tok_allowed_snap(cd, &cur, (int32_t)i, NULL)) {
                 win = (int32_t)i;
                 win_v = v;
             }
@@ -3775,7 +4712,7 @@ static int32_t q4_sample_constrained(Q4ConstrainedCtx *cd, Qwen4Session *s,
     for (int i = 0; i < nv; i++) {
         float v = lg[i];
         if (nt == 64 && v <= min_v) continue;
-        if (!q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &cd->js_st, &cd->cx_st, (int32_t)i, NULL, NULL)) {
+        if (!q4_cd_tok_allowed_snap(cd, &cur, (int32_t)i, NULL)) {
             continue;
         }
         if (nt < 64) {
@@ -3833,26 +4770,36 @@ static int q4_cd_plan_jump_forward(Q4ConstrainedCtx *cd, const Qwen4Tokenizer *t
         coax_v_t_Q4CoaxState cxv = { &trial, 1 };
         nb = (int)q4_coax_jump_forward(cxv, vb, 128);
     }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    else if ((cd->mode == Q4_CD_TOOL_TAG_XML || cd->mode == Q4_CD_STRUCTURAL_TAG) && cd->tt_sc) {
+        coax_t_Q4ToolTagState trial = cd->tt_st;
+        coax_v_t_Q4ToolTagSchema scv = { cd->tt_sc, 1 };
+        coax_v_t_Q4ToolTagState  stv = { &trial, 1 };
+        nb = (int)q4_tt_jump_forward(scv, stv, vb, 128);
+        /* Hold back trailing '=' in XML `<function=` / `<parameter=` so Qwen4 BPE PAT_STR merges `=name` identically to chat-encode.coax */
+        if (cd->mode == Q4_CD_TOOL_TAG_XML && nb > 0 && jbuf[nb - 1] == '=') {
+            nb--;
+        }
+    }
+#endif
     if (nb <= 0) return 0;
 
     int32_t tmp[64];
     size_t n_tok = 0;
     int cap = (max_ids < 64) ? max_ids : 64;
-    if (qwen4_tokenize_segment(tok, (const char *)jbuf, (size_t)nb, 0, tmp, (size_t)cap, &n_tok) != QWEN4_OK || n_tok == 0) {
+    int parse_spec = (cd->mode == Q4_CD_TOOL_TAG_XML || cd->mode == Q4_CD_STRUCTURAL_TAG) ? 1 : 0;
+    if (qwen4_tokenize_segment(tok, (const char *)jbuf, (size_t)nb, parse_spec, tmp, (size_t)cap, &n_tok) != QWEN4_OK || n_tok == 0) {
         return 0;
     }
     /* Verify every tokenized piece advances the automaton cleanly without crossing past jbuf */
-    coax_t_JsState tjs = cd->js_st;
-    coax_t_Q4CoaxState tcx = cd->cx_st;
+    Q4CdStateSnap tst = q4_cd_snap_from_ctx(cd);
     int valid_n = 0;
     for (size_t i = 0; i < n_tok; i++) {
-        coax_t_JsState njs;
-        coax_t_Q4CoaxState ncx;
-        if (!q4_cd_tok_allowed_state(cd->mode, cd->sv, cd->js_sc, &tjs, &tcx, tmp[i], &njs, &ncx)) {
+        Q4CdStateSnap nst;
+        if (!q4_cd_tok_allowed_snap(cd, &tst, tmp[i], &nst)) {
             break;
         }
-        tjs = njs;
-        tcx = ncx;
+        tst = nst;
         out_ids[valid_n++] = tmp[i];
     }
     return valid_n;
@@ -3882,21 +4829,18 @@ static int q4_cd_exec_close_cb(void *ctx_ptr, int slot_idx,
         return -1;
     }
 
-    /* Phase 2 (content): validate every accepted draft token pre-commit on stack-copied state.
+    /* Phase >= 2 (content & <tool_call>): validate every accepted draft token pre-commit on stack-copied state.
        If token j violates the grammar, truncate strictly at j so KV/GDN/PLE roll back to j-1
        and verify_logits[j] lands directly in s->logits_buf for zero-extra-pass resampling! */
-    if (cb->sp_phase == 2) {
-        coax_t_JsState tjs = cb->cd->js_st;
-        coax_t_Q4CoaxState tcx = cb->cd->cx_st;
+    if (cb->sp_phase >= 2) {
+        Q4CdStateSnap tst = q4_cd_snap_from_ctx(cb->cd);
         for (int j = 0; j < accepted_count; j++) {
-            coax_t_JsState njs;
-            coax_t_Q4CoaxState ncx;
-            if (!q4_cd_tok_allowed_state(cb->cd->mode, cb->cd->sv, cb->cd->js_sc, &tjs, &tcx, draft_toks[j], &njs, &ncx)) {
+            Q4CdStateSnap nst;
+            if (!q4_cd_tok_allowed_snap(cb->cd, &tst, draft_toks[j], &nst)) {
                 cb->trunc_hit = 1;
                 return j;
             }
-            tjs = njs;
-            tcx = ncx;
+            tst = nst;
         }
     }
     return -1;
@@ -4886,12 +5830,18 @@ static void handle_props(ServerState *sv, int fd) {
     else buf_adds(&b, "null");
     buf_adds(&b, ",\"thinking_control\":");
     buf_add_json_str(&b, sv->thinking_control, strlen(sv->thinking_control));
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    int cap_strict = (sv->cd_n_vocab > 0) ? 1 : 0;
+#else
+    int cap_strict = 0;
+#endif
+    int cap_corpus = (sv->ext_corpus_ready != 0) ? 1 : 0;
     buf_addf(&b, ",\"max_slots\":%d,\"supports_tools\":%s,\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
                  "\"gpu_allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"estimated_device_inf_mb\":%" PRId64 ",\"estimated_host_inf_mb\":%" PRId64
                  ",\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d}"
                  ",\"capacities\":{\"max_ctx\":%d,\"max_slots\":%d,\"kv_cache_tokens\":%d,\"qsa_slots\":%d,\"gdn_slots\":%d,\"swa_slots\":0,\"prefix_slots\":%d}"
-                 ",\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":false,"
+                 ",\"capabilities\":{\"strict_tools\":%s,\"structural_tag\":%s,\"external_corpus\":%s,"
                  "\"max_new_tokens_zero\":true,\"responses_api\":true,\"health_generate\":true,"
                  "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s}"
                  ",\"model_defaults\":%s"
@@ -4906,6 +5856,9 @@ static void handle_props(ServerState *sv, int fd) {
              alloc_mb, ple_mb, est.device_inf_mb, est.host_inf_mb,
              max_ctx_now, max_ctx_now,
              max_ctx_now, slots_now, max_ctx_now, pfx_slots, pfx_slots, pfx_slots,
+             cap_strict ? "true" : "false",
+             cap_strict ? "true" : "false",
+             cap_corpus ? "true" : "false",
              vis_on ? "true" : "false",
              (mtp_on || df_on) ? "true" : "false",
              sv->model_defaults_json[0] ? sv->model_defaults_json : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}",
@@ -5900,6 +6853,7 @@ static void q4_batch_worker_step(ServerState *sv) {
     q4_mutex_lock(&sv->mu);
     q4_atomic_store_int(&sv->sv_mu_held, 1);
     q4_atomic_store_int(&sv->engine_busy, 1);
+    q4_corpus_poll_commit_locked(sv);
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
 
     {
@@ -7379,6 +8333,7 @@ static int q4_post_hsm1_stage(const char *next_stage_url,
 static int q4_exec_prefill(ServerState *sv, const int32_t *ids, int n_ids,
                            int compute_last_logits, uint64_t req_id) {
     if (!sv || !sv->sess) return -1;
+    q4_corpus_poll_commit_locked(sv);
     if (sv->next_stage_url[0] == '\0') {
         int prc = qwen4_prefill(sv->sess, ids, n_ids, compute_last_logits);
         if (prc == 0) q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
@@ -7778,8 +8733,18 @@ static void handle_inference(ServerState *sv, int fd,
         }
         /* Sanitize empty tools: [] so summary/title turns omit empty tool scaffolding */
         const char *t0 = NULL, *t1 = NULL;
-        if (js_obj_get(body, end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
-            buf_add(&tools_buf, t0, (size_t)(t1 - t0));
+        if (js_obj_get(body, end, "tools", &t0, &t1)) {
+            t0 = js_skip_ws(t0, t1);
+            if (t0 < t1 && !(t1 - t0 == 4 && memcmp(t0, "null", 4) == 0)) {
+                if (*t0 != '[') {
+                    free(effort_str); buf_free(&msgs_buf); image_list_free(&imgs);
+                    send_error_json(fd, 400, "Bad Request", "tools must be a JSON array");
+                    return;
+                }
+                if (js_array_is_nonempty(t0, t1)) {
+                    buf_add(&tools_buf, t0, (size_t)(t1 - t0));
+                }
+            }
         }
     }
 
@@ -7793,9 +8758,10 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     Q4ConstrainedCtx cd_ctx;
-    if (q4_cd_parse_request(body, end, &cd_ctx, sv, err, sizeof(err)) != 0) {
+    if (q4_cd_parse_request(body, end, tools_buf.data, tools_buf.len, tc_mode, tc_fn_name,
+                            parallel_tool_calls, &cd_ctx, sv, err, sizeof(err)) != 0) {
         free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
-        send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid response_format");
+        send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid constrained decoding parameters");
         return;
     }
 
@@ -8377,7 +9343,7 @@ static void handle_inference(ServerState *sv, int fd,
         q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
                              sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
                              n_stepped, n_gen, full_reason.len, &dh_need_t1);
-        cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
+        cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2)
                       ? q4_sample_constrained(&cd_ctx, sv->sess, &step_sp, active_rng, suppress_tool_call)
                       : sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
         cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
@@ -8388,9 +9354,10 @@ static void handle_inference(ServerState *sv, int fd,
     double t_prev_tok_ms = t_dec0;
     q4_metrics_obs_ttft_ms(sv, ttft_ms);
 
-    int use_mtp = (sv->next_stage_url[0] == '\0' && draft_k > 0 &&
-                   (qwen4_session_mtp_ready(sv->sess) || qwen4_session_dflash_ready(sv->sess) || sv->drafter_mode == 3) &&
-                   !suppress_tool_call && !exec_vm_en);
+    int base_spec_ok = (sv->next_stage_url[0] == '\0' && draft_k > 0 && !suppress_tool_call && !exec_vm_en);
+    int use_mtp = (base_spec_ok &&
+                   (qwen4_session_mtp_ready(sv->sess) || qwen4_session_dflash_ready(sv->sess) ||
+                    sv->drafter_mode == 3 || sv->ext_flat_len > 0 || sv->ws_drafter.ws_len > 0));
     int mtp_steps = 0, mtp_accepted_sum = 0;
     int phase2_ema_refreshed = 0;
     int sess_max_ctx = qwen4_session_max_ctx(sv->sess);
@@ -8413,6 +9380,8 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     while (!client_aborted && n_gen < max_tok) {
+        q4_corpus_poll_commit_locked(sv);
+        if (base_spec_ok && !use_mtp && sv->ext_flat_len > 0) use_mtp = 1;
         if (q4_sock_disconnected(fd)) {
             client_aborted = 1;
             break;
@@ -8499,7 +9468,7 @@ static void handle_inference(ServerState *sv, int fd,
         Qwen4ParseDelta d = {0};
         int phase_before_cur = (int)sp.phase;
         qwen4_stream_parser_push_token(&sp, tok, cur_tok, &d, err, sizeof(err));
-        if (cd_ctx.mode != Q4_CD_OFF && phase_before_cur == 2) {
+        if (cd_ctx.mode != Q4_CD_OFF && phase_before_cur >= 2) {
             (void)q4_cd_advance_token(&cd_ctx, cur_tok);
         }
         record_parsed_delta(&d, (int)sp.phase, seq, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
@@ -8638,7 +9607,7 @@ static void handle_inference(ServerState *sv, int fd,
            - When n_jf >= 7 (or DFlash2 unavailable), batch-prefill via `q4_exec_prefill`. */
         int32_t jf_hybrid_ids[8];
         int jf_hybrid_n = 0;
-        if (cd_ctx.mode != Q4_CD_OFF && cd_ctx.jump_en && sp.phase == 2 && forced_head >= forced_len) {
+        if (cd_ctx.mode != Q4_CD_OFF && cd_ctx.jump_en && sp.phase >= 2 && forced_head >= forced_len) {
             int32_t jf_ids[64];
             int max_jf = max_tok - n_gen;
             if (max_jf > 48) max_jf = 48;
@@ -8708,7 +9677,7 @@ static void handle_inference(ServerState *sv, int fd,
            When `sp` is inside `<tool_call>` and active `tools[]` schema uniquely determines
            the next XML scaffolding tokens, batch `[cur_tok, inj_ids...]` through `qwen4_prefill`
            with zero model guesswork while preserving 100% Snapshot-B BPE parity! */
-        if (enable_xml_skip && !suppress_tool_call && ((tools_buf.len > 0 && sp.phase == 3) || exec_vm_en)) {
+        if (enable_xml_skip && cd_ctx.mode == Q4_CD_OFF && !suppress_tool_call && ((tools_buf.len > 0 && sp.phase == 3) || exec_vm_en)) {
             int32_t inj_ids[64];
             int max_inj = max_tok - n_gen;
             if (max_inj > 48) max_inj = 48;
@@ -8865,7 +9834,7 @@ static void handle_inference(ServerState *sv, int fd,
                 if (na < 0) break;
                 q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
                 if (cd_cb.trunc_hit) cd_ctx.dflash_truncs++;
-                if (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2) cd_ctx.dflash_accepted += na;
+                if (cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2) cd_ctx.dflash_accepted += na;
                 if (stepped_ids && (size_t)(n_stepped + 1 + na) <= step_cap) {
                     stepped_ids[n_stepped++] = cur_tok;
                     for (int k = 0; k < na; k++) stepped_ids[n_stepped++] = acc[k];
@@ -8883,7 +9852,7 @@ static void handle_inference(ServerState *sv, int fd,
                     int ph_a = (int)sp.phase;
                     Qwen4ParseDelta da = {0};
                     qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
-                    if (cd_ctx.mode != Q4_CD_OFF && ph_a == 2) {
+                    if (cd_ctx.mode != Q4_CD_OFF && ph_a >= 2) {
                         (void)q4_cd_advance_token(&cd_ctx, acc[a]);
                     }
                     if (dh_ctx.active && dh_burst_act == 0) {
@@ -8947,11 +9916,11 @@ static void handle_inference(ServerState *sv, int fd,
                     cur_has_lp = 1;
                     continue;
                 }
-                if (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2) {
+                if (cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2) {
                     /* Verify bonus token against grammar; if truncated or invalid, resample directly
                        from verify_logits[na] (already in s->logits_buf) with ZERO extra GPU pass! */
-                    if (cd_cb.trunc_hit ||
-                        !q4_cd_tok_allowed_state(cd_ctx.mode, sv, cd_ctx.js_sc, &cd_ctx.js_st, &cd_ctx.cx_st, bonus, NULL, NULL)) {
+                    Q4CdStateSnap bonus_st = q4_cd_snap_from_ctx(&cd_ctx);
+                    if (cd_cb.trunc_hit || !q4_cd_tok_allowed_snap(&cd_ctx, &bonus_st, bonus, NULL)) {
                         sp_cfg.recent_tokens = gen_ids;
                         sp_cfg.n_recent_tokens = n_gen;
                         bonus = q4_sample_constrained(&cd_ctx, sv->sess, &sp_cfg, active_rng, suppress_tool_call);
@@ -8966,7 +9935,7 @@ static void handle_inference(ServerState *sv, int fd,
                     q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
                                          sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
                                          n_stepped, n_gen, full_reason.len, &dh_need_t1);
-                    if (dh_need_t1 && !(cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)) {
+                    if (dh_need_t1 && !(cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2)) {
                         bonus = sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
                     }
                 }
@@ -8991,7 +9960,7 @@ static void handle_inference(ServerState *sv, int fd,
             q4_dh_prepare_sample(&dh_ctx, sv, sv->sess, &sp_cfg, &step_sp,
                                  sp.phase == 1, reasoning_toks, think_budget, has_tools != 0,
                                  n_stepped, n_gen, full_reason.len, &dh_need_t1);
-            cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase == 2)
+            cur_tok = (cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2)
                           ? q4_sample_constrained(&cd_ctx, sv->sess, &step_sp, active_rng, suppress_tool_call)
                           : sample_filtered_token(sv->sess, &step_sp, active_rng, suppress_tool_call);
             cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
@@ -9475,6 +10444,20 @@ static void handle_workspace_context(ServerState *sv, int fd, const char *method
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
     if (do_clear) {
         qwen4_ws_drafter_clear_workspace(&sv->ws_drafter);
+        for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+            if (sv->ext_corpora[i].used && strcmp(sv->ext_corpora[i].corpus_id, "workspace") == 0) {
+                if (sv->ext_corpora[i].packed_tokens) {
+                    if (sv->zdr_mode && sv->ext_corpora[i].packed_len > 0) {
+                        psionic_secure_zero(sv->ext_corpora[i].packed_tokens,
+                                            (size_t)sv->ext_corpora[i].packed_len * sizeof(int32_t));
+                    }
+                    free(sv->ext_corpora[i].packed_tokens);
+                }
+                memset(&sv->ext_corpora[i], 0, sizeof(sv->ext_corpora[i]));
+                q4_ext_corpus_rebuild_locked(sv);
+                break;
+            }
+        }
     }
 
     int ingested_files = 0;
@@ -9520,6 +10503,34 @@ static void handle_workspace_context(ServerState *sv, int fd, const char *method
         }
     }
 
+    if (ingested_toks > 0 && sv->ws_drafter.ws_tokens && sv->ws_drafter.ws_len > 0) {
+        int slot = -1, free_slot = -1;
+        for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+            if (sv->ext_corpora[i].used && strcmp(sv->ext_corpora[i].corpus_id, "workspace") == 0) {
+                slot = i;
+                break;
+            }
+            if (!sv->ext_corpora[i].used && free_slot < 0) free_slot = i;
+        }
+        if (slot < 0) slot = free_slot;
+        if (slot >= 0) {
+            int plen = sv->ws_drafter.ws_len + 1;
+            int32_t *npk = (int32_t *)malloc((size_t)plen * sizeof(int32_t));
+            if (npk) {
+                memcpy(npk, sv->ws_drafter.ws_tokens, (size_t)sv->ws_drafter.ws_len * sizeof(int32_t));
+                npk[sv->ws_drafter.ws_len] = -1;
+                free(sv->ext_corpora[slot].packed_tokens);
+                sv->ext_corpora[slot].used = 1;
+                snprintf(sv->ext_corpora[slot].corpus_id, sizeof(sv->ext_corpora[slot].corpus_id), "workspace");
+                sv->ext_corpora[slot].packed_tokens = npk;
+                sv->ext_corpora[slot].packed_len = plen;
+                sv->ext_corpora[slot].token_count = sv->ws_drafter.ws_len;
+                sv->ext_corpora[slot].documents = sv->ws_drafter.ws_files;
+                q4_ext_corpus_rebuild_locked(sv);
+            }
+        }
+    }
+
     int32_t draft_ids[QWEN4_WS_DRAFTER_MAX_K];
     int n_draft = 0;
     char *draft_text = NULL;
@@ -9560,6 +10571,684 @@ static void handle_workspace_context(ServerState *sv, int fd, const char *method
 
     free(propose_ctx);
     free(draft_text);
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
+}
+
+/* ---- Named, Removable, Background-Loaded External N-Gram Corpora (psionic#1273) ---- */
+
+static void q4_corpus_job_free(Q4CorpusLoadJob *job, int zdr_zero) {
+    if (!job) return;
+    if (job->file_path) {
+        if (zdr_zero) psionic_secure_zero(job->file_path, strlen(job->file_path));
+        free(job->file_path);
+    }
+    if (job->docs) {
+        for (int i = 0; i < job->n_docs; i++) {
+            if (job->docs[i]) {
+                if (zdr_zero && job->doc_lens) psionic_secure_zero(job->docs[i], job->doc_lens[i]);
+                free(job->docs[i]);
+            }
+        }
+        free(job->docs);
+    }
+    free(job->doc_lens);
+    if (job->packed_tokens) {
+        if (zdr_zero && job->packed_len > 0) {
+            psionic_secure_zero(job->packed_tokens, (size_t)job->packed_len * sizeof(int32_t));
+        }
+        free(job->packed_tokens);
+    }
+    free(job);
+}
+
+static int q4_corpus_pack_doc_tokens(int32_t *dst, int dst_cap, int write_pos,
+                                     const int32_t *doc_toks, int n_toks) {
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    coax_v_s32  vdst = { dst, (int64_t)dst_cap };
+    coax_rv_s32 vdoc = { doc_toks, (int64_t)n_toks };
+    return (int)q4_corpus_pack_append(vdst, (int64_t)write_pos, vdoc);
+#else
+    if (write_pos < 0 || write_pos > dst_cap) return -1;
+    if (n_toks == 0) return write_pos;
+    if (write_pos + n_toks + 1 > dst_cap) return -1;
+    for (int i = 0; i < n_toks; i++) {
+        if (doc_toks[i] < 0) return -1;
+        dst[write_pos + i] = doc_toks[i];
+    }
+    dst[write_pos + n_toks] = -1;
+    return write_pos + n_toks + 1;
+#endif
+}
+
+static void q4_corpus_run_load_job(Q4CorpusLoadJob *job) {
+    int max_cap = (job->max_cap > 0 && job->max_cap <= Q4_DEFAULT_CORPUS_MAX_TOKS)
+                      ? job->max_cap : Q4_DEFAULT_CORPUS_MAX_TOKS;
+    int def_b = (max_cap < Q4_DEFAULT_CORPUS_BUDGET) ? max_cap : Q4_DEFAULT_CORPUS_BUDGET;
+    int eff_b = (job->req_budget <= 0) ? def_b : ((job->req_budget > max_cap) ? max_cap : job->req_budget);
+
+    if (job->is_file_path) {
+        struct stat st;
+        if (!job->file_path || stat(job->file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "file_path does not exist or is not a regular file");
+            return;
+        }
+        size_t max_bytes = (size_t)eff_b * 12u + 65536u;
+        if ((uint64_t)st.st_size == 0) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "file_path is empty");
+            return;
+        }
+        if ((uint64_t)st.st_size > (uint64_t)max_bytes) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "file_path exceeds max_tokens budget (%d)", eff_b);
+            return;
+        }
+        FILE *fp = fopen(job->file_path, "rb");
+        if (!fp) {
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "failed to open file_path");
+            return;
+        }
+        size_t fsz = (size_t)st.st_size;
+        char *fbuf = (char *)malloc(fsz + 1u);
+        if (!fbuf) {
+            fclose(fp);
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "out of memory reading file_path");
+            return;
+        }
+        size_t nrd = fread(fbuf, 1, fsz, fp);
+        fclose(fp);
+        fbuf[nrd] = '\0';
+
+        int32_t *toks = NULL;
+        size_t n_toks = 0;
+        int trc = qwen4_tokenize_segment_alloc(job->tok, fbuf, nrd, 0, &toks, &n_toks);
+        free(fbuf);
+        if (trc != QWEN4_OK || !toks || n_toks == 0) {
+            free(toks);
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "file_path produced 0 tokens");
+            return;
+        }
+        int32_t fc = (n_toks > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)n_toks;
+        int ok_plan = 0, plen = 0;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        coax_rv_s32 vcnt = { &fc, 1 };
+        coax_t_Q4CorpusBudgetPlan plan = q4_corpus_plan_documents(vcnt, job->req_budget, max_cap, true);
+        if (plan.status == COAX_Q4NgramStatus_ok) {
+            ok_plan = 1;
+            plen = (int)plan.packed_len;
+        }
+#else
+        if (fc <= eff_b) { ok_plan = 1; plen = (int)fc + 1; }
+#endif
+        if (!ok_plan || plen <= 0) {
+            free(toks);
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "file_path token count (%d) exceeds max_tokens budget (%d)", (int)fc, eff_b);
+            return;
+        }
+        int32_t *pk = (int32_t *)malloc((size_t)plen * sizeof(int32_t));
+        if (!pk || q4_corpus_pack_doc_tokens(pk, plen, 0, toks, (int)fc) != plen) {
+            free(pk); free(toks);
+            job->http_status = 400;
+            snprintf(job->err_msg, sizeof(job->err_msg), "failed to pack file_path tokens");
+            return;
+        }
+        free(toks);
+        job->packed_tokens = pk;
+        job->packed_len    = plen;
+        job->loaded_tokens = (int)fc;
+        job->docs_loaded   = 1;
+        job->docs_total    = 1;
+        job->truncated     = 0;
+        job->http_status   = 200;
+        return;
+    }
+
+    /* Tokenize `documents` array on background thread without holding sv->mu */
+    int n_docs = job->n_docs;
+    int32_t **doc_toks = (int32_t **)calloc((size_t)n_docs, sizeof(int32_t *));
+    int32_t *doc_cnts  = (int32_t *)calloc((size_t)n_docs, sizeof(int32_t));
+    if (!doc_toks || !doc_cnts) {
+        free(doc_toks); free(doc_cnts);
+        job->http_status = 400;
+        snprintf(job->err_msg, sizeof(job->err_msg), "out of memory tokenizing corpus documents");
+        return;
+    }
+    int run_sum = 0;
+    for (int i = 0; i < n_docs; i++) {
+        if (!job->docs[i] || job->doc_lens[i] == 0) {
+            doc_cnts[i] = 0;
+            continue;
+        }
+        /* Once we already exceeded eff_b, tokenize just enough to mark remaining count > eff_b for exact docs_total */
+        if (run_sum > eff_b) {
+            doc_cnts[i] = eff_b + 1;
+            continue;
+        }
+        size_t nt = 0;
+        if (qwen4_tokenize_segment_alloc(job->tok, job->docs[i], job->doc_lens[i], 0, &doc_toks[i], &nt) == QWEN4_OK &&
+            doc_toks[i] && nt > 0) {
+            doc_cnts[i] = (nt > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)nt;
+            if (run_sum <= eff_b) run_sum += (int)doc_cnts[i];
+        } else {
+            free(doc_toks[i]);
+            doc_toks[i] = NULL;
+            doc_cnts[i] = 0;
+        }
+    }
+
+    int docs_ok = 0, loaded = 0, plen = 0, trunc = 0, plan_ok = 0;
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    coax_rv_s32 vcnt = { doc_cnts, (int64_t)n_docs };
+    coax_t_Q4CorpusBudgetPlan plan = q4_corpus_plan_documents(vcnt, job->req_budget, max_cap, false);
+    if (plan.status == COAX_Q4NgramStatus_ok) {
+        plan_ok = 1;
+        docs_ok = (int)plan.docs_loaded;
+        loaded  = (int)plan.loaded_tokens;
+        plen    = (int)plan.packed_len;
+        trunc   = plan.truncated ? 1 : 0;
+    }
+#else
+    plan_ok = 1;
+    for (int i = 0; i < n_docs; i++) {
+        int c = (int)doc_cnts[i];
+        if (loaded + c > eff_b) { trunc = 1; break; }
+        loaded += c;
+        docs_ok++;
+        if (c > 0) plen += c + 1;
+    }
+#endif
+    if (!plan_ok || docs_ok <= 0 || loaded <= 0 || plen <= 0) {
+        for (int i = 0; i < n_docs; i++) free(doc_toks[i]);
+        free(doc_toks); free(doc_cnts);
+        job->http_status = 400;
+        snprintf(job->err_msg, sizeof(job->err_msg),
+                 (docs_ok == 0 && trunc) ? "first document exceeds max_tokens budget" : "documents produced 0 tokens");
+        return;
+    }
+    int32_t *pk = (int32_t *)malloc((size_t)plen * sizeof(int32_t));
+    if (!pk) {
+        for (int i = 0; i < n_docs; i++) free(doc_toks[i]);
+        free(doc_toks); free(doc_cnts);
+        job->http_status = 400;
+        snprintf(job->err_msg, sizeof(job->err_msg), "out of memory packing corpus tokens");
+        return;
+    }
+    int wp = 0;
+    for (int i = 0; i < docs_ok; i++) {
+        wp = q4_corpus_pack_doc_tokens(pk, plen, wp, doc_toks[i], (int)doc_cnts[i]);
+        if (wp < 0) break;
+    }
+    for (int i = 0; i < n_docs; i++) free(doc_toks[i]);
+    free(doc_toks);
+    free(doc_cnts);
+    if (wp != plen) {
+        free(pk);
+        job->http_status = 400;
+        snprintf(job->err_msg, sizeof(job->err_msg), "internal corpus pack mismatch");
+        return;
+    }
+    job->packed_tokens = pk;
+    job->packed_len    = plen;
+    job->loaded_tokens = loaded;
+    job->docs_loaded   = docs_ok;
+    job->docs_total    = n_docs;
+    job->truncated     = trunc;
+    job->http_status   = 200;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI q4_corpus_loader_entry(LPVOID arg) {
+    Q4CorpusLoadJob *job = (Q4CorpusLoadJob *)arg;
+    ServerState *sv = job->sv;
+    q4_corpus_run_load_job(job);
+    q4_mutex_lock(&sv->corpus_mu);
+    if (job->http_status == 200) {
+        q4_atomic_store_int(&sv->corpus_stage_ready, 1);
+    } else {
+        sv->corpus_committed = 1;
+    }
+    q4_atomic_store_int(&sv->corpus_loader_done, 1);
+    WakeAllConditionVariable(&sv->corpus_cv);
+    q4_mutex_unlock(&sv->corpus_mu);
+    return 0;
+}
+#else
+static void *q4_corpus_loader_entry(void *arg) {
+    Q4CorpusLoadJob *job = (Q4CorpusLoadJob *)arg;
+    ServerState *sv = job->sv;
+    q4_corpus_run_load_job(job);
+    q4_mutex_lock(&sv->corpus_mu);
+    if (job->http_status == 200) {
+        q4_atomic_store_int(&sv->corpus_stage_ready, 1);
+    } else {
+        sv->corpus_committed = 1;
+    }
+    q4_atomic_store_int(&sv->corpus_loader_done, 1);
+    pthread_cond_broadcast(&sv->corpus_cv);
+    q4_mutex_unlock(&sv->corpus_mu);
+    return NULL;
+}
+#endif
+
+static void handle_corpus_add(ServerState *sv, int fd, const char *body, size_t body_len) {
+    const char *end = body + body_len;
+    const char *b0 = js_skip_ws(body, end);
+    if (b0 >= end || *b0 != '{' || !js_skip_value(b0, end)) {
+        send_error_json(fd, 400, "Bad Request", "request body must be a JSON object");
+        return;
+    }
+
+    /* Enforce strict top-level key whitelist (`corpus_id`, `documents`, `file_path`, `max_tokens`) */
+    const char *p = b0 + 1;
+    while (p < end) {
+        p = js_skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        const char *ke = js_skip_string(p, end);
+        if (!ke) { send_error_json(fd, 400, "Bad Request", "malformed JSON key"); return; }
+        char *kn = js_unescape_string(p, ke, NULL);
+        const char *col = js_skip_ws(ke, end);
+        if (!kn || col >= end || *col != ':') {
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", "malformed JSON object");
+            return;
+        }
+        const char *v0 = js_skip_ws(col + 1, end);
+        const char *v1 = js_skip_value(v0, end);
+        if (!v1) {
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", "malformed JSON value");
+            return;
+        }
+        int allowed = (strcmp(kn, "corpus_id") == 0 || strcmp(kn, "documents") == 0 ||
+                       strcmp(kn, "file_path") == 0 || strcmp(kn, "max_tokens") == 0);
+        if (!allowed) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "unknown field '%s' in /v1/corpus/add", kn);
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", msg);
+            return;
+        }
+        free(kn);
+        p = js_skip_ws(v1, end);
+        if (p < end && *p == ',') p++;
+    }
+
+    char corpus_id[128] = "default";
+    const char *cid0 = NULL, *cid1 = NULL;
+    if (js_obj_get(b0, end, "corpus_id", &cid0, &cid1)) {
+        cid0 = js_skip_ws(cid0, cid1);
+        if (cid0 >= cid1 || *cid0 != '"') {
+            send_error_json(fd, 400, "Bad Request", "corpus_id must be a non-empty string");
+            return;
+        }
+        size_t clen = 0;
+        char *cs = js_unescape_string(cid0, cid1, &clen);
+        if (!cs || clen == 0 || clen >= sizeof(corpus_id)) {
+            free(cs);
+            send_error_json(fd, 400, "Bad Request", "corpus_id must be a non-empty string (1..127 bytes)");
+            return;
+        }
+        memcpy(corpus_id, cs, clen);
+        corpus_id[clen] = '\0';
+        free(cs);
+    }
+
+    const char *dc0 = NULL, *dc1 = NULL, *fp0 = NULL, *fp1 = NULL;
+    int has_docs = js_obj_get(b0, end, "documents", &dc0, &dc1);
+    int has_fp   = js_obj_get(b0, end, "file_path", &fp0, &fp1);
+    if (has_docs) {
+        dc0 = js_skip_ws(dc0, dc1);
+        if (dc1 - dc0 == 4 && memcmp(dc0, "null", 4) == 0) has_docs = 0;
+    }
+    if (has_fp) {
+        fp0 = js_skip_ws(fp0, fp1);
+        if (fp1 - fp0 == 4 && memcmp(fp0, "null", 4) == 0) has_fp = 0;
+    }
+    if ((has_docs && has_fp) || (!has_docs && !has_fp)) {
+        send_error_json(fd, 400, "Bad Request", "exactly one of 'documents' or 'file_path' must be provided");
+        return;
+    }
+
+    int max_cap = (sv->corpus_max_tokens > 0) ? sv->corpus_max_tokens : Q4_DEFAULT_CORPUS_MAX_TOKS;
+    int req_budget = 0;
+    const char *mt0 = NULL, *mt1 = NULL;
+    if (js_obj_get(b0, end, "max_tokens", &mt0, &mt1)) {
+        mt0 = js_skip_ws(mt0, mt1);
+        if (mt0 >= mt1 || (*mt0 != '-' && (*mt0 < '0' || *mt0 > '9'))) {
+            send_error_json(fd, 400, "Bad Request", "max_tokens must be a positive integer");
+            return;
+        }
+        double mv = js_get_num(b0, end, "max_tokens", -1.0);
+        if (mv < 1.0 || mv > (double)max_cap || floor(mv) != mv) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "max_tokens must be an integer in 1..%d", max_cap);
+            send_error_json(fd, 400, "Bad Request", msg);
+            return;
+        }
+        req_budget = (int)mv;
+    }
+
+    Q4CorpusLoadJob *job = (Q4CorpusLoadJob *)calloc(1, sizeof(Q4CorpusLoadJob));
+    if (!job) {
+        send_error_json(fd, 500, "Internal Server Error", "out of memory");
+        return;
+    }
+    job->sv         = sv;
+    job->tok        = qwen4_session_tokenizer(sv->sess);
+    job->req_budget = req_budget;
+    job->max_cap    = max_cap;
+    snprintf(job->corpus_id, sizeof(job->corpus_id), "%s", corpus_id);
+
+    if (has_fp) {
+        if (sv->zdr_mode) {
+            q4_corpus_job_free(job, 1);
+            send_error_json(fd, 400, "Bad Request", "file_path is forbidden when --zdr is enabled");
+            return;
+        }
+        if (*fp0 != '"') {
+            q4_corpus_job_free(job, 0);
+            send_error_json(fd, 400, "Bad Request", "file_path must be a non-empty string");
+            return;
+        }
+        size_t fl = 0;
+        char *fps = js_unescape_string(fp0, fp1, &fl);
+        if (!fps || fl == 0) {
+            free(fps);
+            q4_corpus_job_free(job, 0);
+            send_error_json(fd, 400, "Bad Request", "file_path must be a non-empty string");
+            return;
+        }
+        job->is_file_path = 1;
+        job->file_path = fps;
+    } else {
+        if (*dc0 != '[' || !js_array_is_nonempty(dc0, dc1)) {
+            q4_corpus_job_free(job, sv->zdr_mode != 0);
+            send_error_json(fd, 400, "Bad Request", "documents must be a non-empty array of strings");
+            return;
+        }
+        int cap_d = 16;
+        job->docs     = (char **)calloc((size_t)cap_d, sizeof(char *));
+        job->doc_lens = (size_t *)calloc((size_t)cap_d, sizeof(size_t));
+        if (!job->docs || !job->doc_lens) {
+            q4_corpus_job_free(job, sv->zdr_mode != 0);
+            send_error_json(fd, 500, "Internal Server Error", "out of memory");
+            return;
+        }
+        const char *dp = dc0 + 1;
+        while (dp < dc1) {
+            dp = js_skip_ws(dp, dc1);
+            if (dp >= dc1 || *dp == ']') break;
+            const char *de = js_skip_value(dp, dc1);
+            if (!de || *dp != '"') {
+                q4_corpus_job_free(job, sv->zdr_mode != 0);
+                send_error_json(fd, 400, "Bad Request", "each element in documents must be a string");
+                return;
+            }
+            size_t dl = 0;
+            char *ds = js_unescape_string(dp, de, &dl);
+            if (!ds) {
+                q4_corpus_job_free(job, sv->zdr_mode != 0);
+                send_error_json(fd, 400, "Bad Request", "invalid UTF-8/JSON string in documents");
+                return;
+            }
+            if (job->n_docs >= cap_d) {
+                int ncap = cap_d * 2;
+                char **nd   = (char **)realloc(job->docs, (size_t)ncap * sizeof(char *));
+                size_t *ndl = (size_t *)realloc(job->doc_lens, (size_t)ncap * sizeof(size_t));
+                if (!nd || !ndl) {
+                    free(ds);
+                    if (nd) job->docs = nd;
+                    if (ndl) job->doc_lens = ndl;
+                    q4_corpus_job_free(job, sv->zdr_mode != 0);
+                    send_error_json(fd, 500, "Internal Server Error", "out of memory");
+                    return;
+                }
+                job->docs = nd;
+                job->doc_lens = ndl;
+                cap_d = ncap;
+            }
+            job->docs[job->n_docs] = ds;
+            job->doc_lens[job->n_docs] = dl;
+            job->n_docs++;
+            dp = js_skip_ws(de, dc1);
+            if (dp < dc1 && *dp == ',') dp++;
+        }
+    }
+
+    q4_mutex_lock(&sv->corpus_mu);
+    if (sv->corpus_load_active) {
+        q4_mutex_unlock(&sv->corpus_mu);
+        q4_corpus_job_free(job, sv->zdr_mode != 0);
+        static const char k_busy_409[] =
+            "{\"ok\":false,\"error\":\"corpus_load_in_progress\",\"message\":\"Another corpus load is already in progress.\"}";
+        send_json_resp(fd, 409, "Conflict", k_busy_409, sizeof(k_busy_409) - 1u);
+        return;
+    }
+    if (sv->corpus_loader_joinable) {
+#ifdef _WIN32
+        WaitForSingleObject(sv->corpus_loader_th, INFINITE);
+        CloseHandle(sv->corpus_loader_th);
+#else
+        pthread_join(sv->corpus_loader_th, NULL);
+#endif
+        sv->corpus_loader_joinable = 0;
+    }
+    sv->corpus_load_active = 1;
+    sv->corpus_committed   = 0;
+    sv->corpus_pending     = job;
+    q4_atomic_store_int(&sv->corpus_loader_done, 0);
+    q4_atomic_store_int(&sv->corpus_stage_ready, 0);
+
+    int spawned = 0;
+#ifdef _WIN32
+    sv->corpus_loader_th = CreateThread(NULL, 0, q4_corpus_loader_entry, job, 0, NULL);
+    if (sv->corpus_loader_th) { spawned = 1; sv->corpus_loader_joinable = 1; }
+#else
+    if (pthread_create(&sv->corpus_loader_th, NULL, q4_corpus_loader_entry, job) == 0) {
+        spawned = 1;
+        sv->corpus_loader_joinable = 1;
+    }
+#endif
+    if (!spawned) {
+        sv->corpus_pending = NULL;
+        sv->corpus_load_active = 0;
+        q4_mutex_unlock(&sv->corpus_mu);
+        q4_corpus_job_free(job, sv->zdr_mode != 0);
+        send_error_json(fd, 500, "Internal Server Error", "failed to spawn background corpus loader thread");
+        return;
+    }
+
+    while (!q4_atomic_load_int(&sv->corpus_loader_done)) {
+#ifdef _WIN32
+        SleepConditionVariableCS(&sv->corpus_cv, &sv->corpus_mu, 10);
+#else
+        pthread_cond_wait(&sv->corpus_cv, &sv->corpus_mu);
+#endif
+    }
+    if (sv->corpus_loader_joinable) {
+#ifdef _WIN32
+        WaitForSingleObject(sv->corpus_loader_th, INFINITE);
+        CloseHandle(sv->corpus_loader_th);
+#else
+        pthread_join(sv->corpus_loader_th, NULL);
+#endif
+        sv->corpus_loader_joinable = 0;
+    }
+    int need_commit = !sv->corpus_committed;
+    q4_mutex_unlock(&sv->corpus_mu);
+
+    /* If an in-flight engine step did not already commit between steps, commit atomically under sv->mu now! */
+    if (need_commit) {
+        q4_mutex_lock(&sv->mu);
+        q4_corpus_commit_job_locked(sv);
+        q4_mutex_unlock(&sv->mu);
+    }
+
+    q4_mutex_lock(&sv->corpus_mu);
+    int http_st   = job->http_status;
+    int l_toks    = job->loaded_tokens;
+    int d_loaded  = job->docs_loaded;
+    int d_total   = job->docs_total;
+    int is_trunc  = job->truncated;
+    char emsg[256];
+    snprintf(emsg, sizeof(emsg), "%s", job->err_msg);
+    sv->corpus_pending     = NULL;
+    sv->corpus_load_active = 0;
+    q4_mutex_unlock(&sv->corpus_mu);
+
+    q4_corpus_job_free(job, sv->zdr_mode != 0);
+    if (http_st != 200) {
+        send_error_json(fd, http_st > 0 ? http_st : 400, "Bad Request", emsg[0] ? emsg : "corpus load failed");
+        return;
+    }
+
+    Buf out = {0};
+    buf_adds(&out, "{\"ok\":true,\"status\":\"ok\",\"corpus_id\":");
+    buf_add_json_str(&out, corpus_id, strlen(corpus_id));
+    buf_addf(&out, ",\"loaded_token_count\":%d,\"documents_loaded\":%d,\"documents_total\":%d,\"truncated\":%s}",
+             l_toks, d_loaded, d_total, is_trunc ? "true" : "false");
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
+}
+
+static void handle_corpus_remove(ServerState *sv, int fd, const char *body, size_t body_len) {
+    const char *end = body + body_len;
+    const char *b0 = js_skip_ws(body, end);
+    if (b0 >= end || *b0 != '{' || !js_skip_value(b0, end)) {
+        send_error_json(fd, 400, "Bad Request", "request body must be a JSON object");
+        return;
+    }
+    const char *p = b0 + 1;
+    while (p < end) {
+        p = js_skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        const char *ke = js_skip_string(p, end);
+        if (!ke) { send_error_json(fd, 400, "Bad Request", "malformed JSON key"); return; }
+        char *kn = js_unescape_string(p, ke, NULL);
+        const char *col = js_skip_ws(ke, end);
+        if (!kn || col >= end || *col != ':') {
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", "malformed JSON object");
+            return;
+        }
+        const char *v0 = js_skip_ws(col + 1, end);
+        const char *v1 = js_skip_value(v0, end);
+        if (!v1) {
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", "malformed JSON value");
+            return;
+        }
+        if (strcmp(kn, "corpus_id") != 0) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "unknown field '%s' in /v1/corpus/remove", kn);
+            free(kn);
+            send_error_json(fd, 400, "Bad Request", msg);
+            return;
+        }
+        free(kn);
+        p = js_skip_ws(v1, end);
+        if (p < end && *p == ',') p++;
+    }
+
+    const char *cid0 = NULL, *cid1 = NULL;
+    if (!js_obj_get(b0, end, "corpus_id", &cid0, &cid1)) {
+        send_error_json(fd, 400, "Bad Request", "missing required field 'corpus_id'");
+        return;
+    }
+    cid0 = js_skip_ws(cid0, cid1);
+    if (cid0 >= cid1 || *cid0 != '"') {
+        send_error_json(fd, 400, "Bad Request", "corpus_id must be a non-empty string");
+        return;
+    }
+    size_t clen = 0;
+    char *cs = js_unescape_string(cid0, cid1, &clen);
+    if (!cs || clen == 0 || clen >= 128) {
+        free(cs);
+        send_error_json(fd, 400, "Bad Request", "corpus_id must be a non-empty string (1..127 bytes)");
+        return;
+    }
+
+    int removed = 0;
+    q4_mutex_lock(&sv->mu);
+    q4_corpus_poll_commit_locked(sv);
+    for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+        if (sv->ext_corpora[i].used && strcmp(sv->ext_corpora[i].corpus_id, cs) == 0) {
+            if (sv->ext_corpora[i].packed_tokens) {
+                if (sv->zdr_mode && sv->ext_corpora[i].packed_len > 0) {
+                    psionic_secure_zero(sv->ext_corpora[i].packed_tokens,
+                                        (size_t)sv->ext_corpora[i].packed_len * sizeof(int32_t));
+                }
+                free(sv->ext_corpora[i].packed_tokens);
+            }
+            memset(&sv->ext_corpora[i], 0, sizeof(sv->ext_corpora[i]));
+            removed = 1;
+            break;
+        }
+    }
+    if (removed) {
+        if (strcmp(cs, "workspace") == 0) {
+            qwen4_ws_drafter_clear_workspace(&sv->ws_drafter);
+        }
+        q4_ext_corpus_rebuild_locked(sv);
+    }
+    q4_mutex_unlock(&sv->mu);
+
+    Buf out = {0};
+    buf_adds(&out, "{\"ok\":true,\"status\":\"ok\",\"corpus_id\":");
+    buf_add_json_str(&out, cs, clen);
+    buf_addf(&out, ",\"removed\":%s}", removed ? "true" : "false");
+    free(cs);
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
+}
+
+static void handle_corpus_list(ServerState *sv, int fd) {
+    q4_mutex_lock(&sv->mu);
+    q4_corpus_poll_commit_locked(sv);
+    Buf out = {0};
+    buf_adds(&out, "{\"ok\":true,\"corpora\":[");
+    int first = 1;
+    int total_toks = 0;
+    for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+        if (!sv->ext_corpora[i].used) continue;
+        if (!first) buf_adds(&out, ",");
+        first = 0;
+        buf_adds(&out, "{\"corpus_id\":");
+        buf_add_json_str(&out, sv->ext_corpora[i].corpus_id, strlen(sv->ext_corpora[i].corpus_id));
+        buf_addf(&out, ",\"token_count\":%d,\"documents\":%d}",
+                 sv->ext_corpora[i].token_count, sv->ext_corpora[i].documents);
+        total_toks += sv->ext_corpora[i].token_count;
+    }
+    buf_addf(&out, "],\"total_tokens\":%d}", total_toks);
+    q4_mutex_unlock(&sv->mu);
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
+}
+
+static void handle_cache_flush(ServerState *sv, int fd) {
+    q4_mutex_lock(&sv->mu);
+    qwen4_session_reset(sv->sess);
+    (void)qwen4_prefix_sweep_expired(sv->sess, INT64_MAX);
+    memset(sv->hybrid_slots, 0, sizeof(sv->hybrid_slots));
+    qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
+    /* External corpora (`sv->ext_corpora` / `sv->ext_flat_tokens`) intentionally survive prefix-cache flushes! */
+    q4_ext_corpus_rebuild_locked(sv);
+    int rem_corpora = 0;
+    for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+        if (sv->ext_corpora[i].used) rem_corpora++;
+    }
+    int rem_toks = sv->ext_total_tokens;
+    q4_mutex_unlock(&sv->mu);
+
+    Buf out = {0};
+    buf_addf(&out, "{\"ok\":true,\"status\":\"ok\",\"flushed\":true,\"external_corpora_retained\":%d,\"external_corpus_tokens\":%d}",
+             rem_corpora, rem_toks);
     send_json_resp(fd, 200, "OK", out.data, out.len);
     buf_free(&out);
 }
@@ -11503,6 +13192,18 @@ static void handle_client(ServerState *sv, int fd) {
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
         handle_prefix_prewarm(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/corpus/add") == 0 || strcmp(path, "/add_external_corpus") == 0)) {
+        handle_corpus_add(sv, fd, req.data + hdr_end, clen);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/corpus/remove") == 0 || strcmp(path, "/remove_external_corpus") == 0)) {
+        handle_corpus_remove(sv, fd, req.data + hdr_end, clen);
+    } else if (strcmp(method, "GET") == 0 &&
+               (strcmp(path, "/v1/corpus/list") == 0 || strcmp(path, "/list_external_corpora") == 0)) {
+        handle_corpus_list(sv, fd);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/cache/flush") == 0 || strcmp(path, "/flush_cache") == 0)) {
+        handle_cache_flush(sv, fd);
     } else if ((strcmp(method, "POST") == 0 || strcmp(method, "GET") == 0) &&
                strcmp(path, "/v1/workspace-context") == 0) {
         handle_workspace_context(sv, fd, method, req.data + hdr_end, clen);
@@ -11589,6 +13290,14 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     q4_mutex_init(&sv->mu);
     q4_mutex_init(&sv->capture_mu);
     q4_mutex_init(&sv->vis_cache_mu);
+    q4_mutex_init(&sv->corpus_mu);
+#ifdef _WIN32
+    InitializeConditionVariable(&sv->corpus_cv);
+#else
+    pthread_cond_init(&sv->corpus_cv, NULL);
+#endif
+    sv->ext_corpus_ready  = 1;
+    sv->corpus_max_tokens = Q4_DEFAULT_CORPUS_MAX_TOKS;
     sv->sess = sess;
     sv->model_id = model_id;
     sv->backend_name = qwen4_backend_name(sess);
@@ -11985,12 +13694,62 @@ static void q4_server_destroy_state(ServerState *sv) {
             sv->vision_cache_data[s] = NULL;
         }
     }
+    /* Join any pending background external-corpus loader thread BEFORE freeing corpora or tokenizer! */
+    if (sv->ext_corpus_ready) {
+        q4_mutex_lock(&sv->corpus_mu);
+        int do_join = sv->corpus_loader_joinable;
+        sv->corpus_loader_joinable = 0;
+        q4_mutex_unlock(&sv->corpus_mu);
+        if (do_join) {
+#ifdef _WIN32
+            WaitForSingleObject(sv->corpus_loader_th, INFINITE);
+            CloseHandle(sv->corpus_loader_th);
+#else
+            pthread_join(sv->corpus_loader_th, NULL);
+#endif
+        }
+        q4_mutex_lock(&sv->corpus_mu);
+        if (sv->corpus_pending) {
+            q4_corpus_job_free(sv->corpus_pending, sv->zdr_mode != 0);
+            sv->corpus_pending = NULL;
+        }
+        sv->corpus_load_active = 0;
+        q4_mutex_unlock(&sv->corpus_mu);
+    }
+    for (int i = 0; i < Q4_MAX_EXT_CORPORA; i++) {
+        if (sv->ext_corpora[i].packed_tokens) {
+            if (sv->zdr_mode && sv->ext_corpora[i].packed_len > 0) {
+                psionic_secure_zero(sv->ext_corpora[i].packed_tokens,
+                                    (size_t)sv->ext_corpora[i].packed_len * sizeof(int32_t));
+            }
+            free(sv->ext_corpora[i].packed_tokens);
+            sv->ext_corpora[i].packed_tokens = NULL;
+        }
+        sv->ext_corpora[i].used = 0;
+    }
+    if (sv->ext_flat_tokens) {
+        if (sv->zdr_mode && sv->ext_flat_len > 0) {
+            psionic_secure_zero(sv->ext_flat_tokens, (size_t)sv->ext_flat_len * sizeof(int32_t));
+        }
+        free(sv->ext_flat_tokens);
+        sv->ext_flat_tokens = NULL;
+    }
+    sv->ext_flat_len = 0;
+    sv->ext_total_tokens = 0;
+    sv->ext_total_docs = 0;
     qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
     qwen4_ws_drafter_free(&sv->ws_drafter);
 #ifdef PSIONIC_HAS_OACI_COAX
     psionic_oaci_destroy(&sv->oaci);
 #endif
     psionic_secure_zero(sv->cache_master_key, sizeof(sv->cache_master_key));
+    if (sv->ext_corpus_ready) {
+#ifndef _WIN32
+        pthread_cond_destroy(&sv->corpus_cv);
+#endif
+        q4_mutex_destroy(&sv->corpus_mu);
+        sv->ext_corpus_ready = 0;
+    }
     q4_mutex_destroy(&sv->vis_cache_mu);
     q4_mutex_destroy(&sv->capture_mu);
     q4_mutex_destroy(&sv->mu);
@@ -12391,6 +14150,7 @@ int main(int argc, char **argv) {
     const char *model_defaults_dir = getenv("PSIONIC_MODEL_DEFAULTS_DIR");
     int enable_model_defaults = 1;
     int hybrid_ckpt_level = 2;
+    int corpus_max_tokens = Q4_DEFAULT_CORPUS_MAX_TOKS;
     char cli_flags_buf[2048] = {0};
     size_t cli_flags_len = 0;
 
@@ -12538,6 +14298,14 @@ int main(int argc, char **argv) {
             hybrid_ckpt_level = atoi(argv[++i]);
             if (!q4_srv_valid_checkpoints_level(hybrid_ckpt_level)) {
                 fprintf(stderr, "psionic-qwen4-serve: invalid --hybrid-cache-checkpoints-level %d (must be 2 or 3)\n", hybrid_ckpt_level);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--corpus-max-tokens") == 0 && i + 1 < argc) {
+            corpus_max_tokens = atoi(argv[++i]);
+            if (corpus_max_tokens < 1 || corpus_max_tokens > Q4_DEFAULT_CORPUS_MAX_TOKS) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --corpus-max-tokens %d (must be 1..%d)\n",
+                        corpus_max_tokens, Q4_DEFAULT_CORPUS_MAX_TOKS);
                 return 2;
             }
         }
@@ -12949,6 +14717,7 @@ int main(int argc, char **argv) {
     }
     sv.drafter_mode = drafter_mode;
     sv.hybrid_ckpt_level = hybrid_ckpt_level;
+    sv.corpus_max_tokens = corpus_max_tokens;
     if (md_json[0]) {
         snprintf(sv.model_defaults_json, sizeof(sv.model_defaults_json), "%s", md_json);
     }

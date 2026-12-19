@@ -29,6 +29,9 @@ Q4NG_REF_WS_BIT    :: 0x80000000;
 Q4NG_REF_AMBIG_BIT :: 0x40000000;
 Q4NG_REF_POS_MASK  :: 0x3FFFFFFF;
 
+Q4NG_DEFAULT_CORPUS_BUDGET :: 262144;
+Q4NG_MAX_CORPUS_CAP        :: 2097152;
+
 Q4NgramStatus :: enum u8 {
     ok;
     invalid;
@@ -51,6 +54,16 @@ Q4ExecTruncPlan :: struct {
     close_index: int;
     rollback_extra: int;
     next_pos: int;
+}
+
+Q4CorpusBudgetPlan :: struct {
+    status: Q4NgramStatus;
+    effective_budget: int;
+    docs_loaded: int;
+    docs_total: int;
+    loaded_tokens: int;
+    packed_len: int;
+    truncated: bool;
 }
 
 q4ng_is_stop :: (tok: s32) -> bool #effects(all) {
@@ -275,6 +288,91 @@ q4_spec_exec_truncate :: (
 q4ng_status_name :: (s: Q4NgramStatus) -> string #export_c #effects(all) {
     names := [3] string.["ok", "invalid", "capacity"];
     return names[cast(int) s];
+}
+
+// Plan external N-gram corpus admission & whole-document truncation (#1273):
+//   - `req_budget == 0` uses default budget (min(262144, max_cap)); `req_budget > max_cap` clamps to `max_cap`.
+//   - `is_file_path == true` requires exactly 1 document and refuses (> effective_budget) with `capacity`.
+//   - `is_file_path == false` (`documents`) truncates cleanly at whole-document boundaries (`truncated = true`).
+q4_corpus_plan_documents :: (
+    doc_token_counts: [] const s32,
+    req_budget: int,
+    max_cap: int,
+    is_file_path: bool
+) -> Q4CorpusBudgetPlan #export_c #effects(all) {
+    if max_cap < 1 || max_cap > Q4NG_MAX_CORPUS_CAP || req_budget < 0 || doc_token_counts.count < 1 {
+        return Q4CorpusBudgetPlan.{status=Q4NgramStatus.invalid};
+    }
+    if is_file_path && doc_token_counts.count != 1 {
+        return Q4CorpusBudgetPlan.{status=Q4NgramStatus.invalid};
+    }
+    for i: 0..<doc_token_counts.count {
+        if doc_token_counts[i] < 0 {
+            return Q4CorpusBudgetPlan.{status=Q4NgramStatus.invalid};
+        }
+    }
+
+    def_b := ifx max_cap < Q4NG_DEFAULT_CORPUS_BUDGET then max_cap else Q4NG_DEFAULT_CORPUS_BUDGET; // mutant: equivalent (at max_cap == Q4NG_DEFAULT_CORPUS_BUDGET both branches yield 262144)
+    eff := ifx req_budget == 0 then def_b else ifx req_budget > max_cap then max_cap else req_budget; // mutant: equivalent (at req_budget == max_cap both branches yield max_cap)
+
+    if is_file_path {
+        fc := cast(int) doc_token_counts[0];
+        if fc > eff {
+            return Q4CorpusBudgetPlan.{status=Q4NgramStatus.capacity, effective_budget=eff, docs_total=1};
+        }
+        plen := ifx fc > 0 then fc + 1 else 0;
+        return Q4CorpusBudgetPlan.{
+            status=Q4NgramStatus.ok,
+            effective_budget=eff,
+            docs_loaded=1,
+            docs_total=1,
+            loaded_tokens=fc,
+            packed_len=plen,
+            truncated=false
+        };
+    }
+
+    loaded := 0;
+    packed := 0;
+    docs_ok := 0;
+    trunc := false;
+    for i: 0..<doc_token_counts.count {
+        cnt := cast(int) doc_token_counts[i];
+        if loaded + cnt > eff {
+            trunc = true;
+            break;
+        }
+        loaded += cnt;
+        docs_ok += 1;
+        if cnt > 0 {
+            packed += cnt + 1;
+        }
+    }
+    return Q4CorpusBudgetPlan.{
+        status=Q4NgramStatus.ok,
+        effective_budget=eff,
+        docs_loaded=docs_ok,
+        docs_total=doc_token_counts.count,
+        loaded_tokens=loaded,
+        packed_len=packed,
+        truncated=trunc
+    };
+}
+
+// Append one tokenized document into `dst` at `write_pos` followed by `-1` document boundary sentinel
+// so suffix N-grams never falsely match across separate external corpus documents or named corpora.
+// Returns updated write_pos, or -1 on invalid bounds or negative token IDs.
+q4_corpus_pack_append :: (dst: [] s32, write_pos: int, doc_tokens: [] const s32) -> int #export_c #effects(all) {
+    if write_pos < 0 || write_pos > dst.count { return -1; }
+    if doc_tokens.count == 0 { return write_pos; }
+    if write_pos + doc_tokens.count + 1 > dst.count { return -1; }
+    for i: 0..<doc_tokens.count {
+        t := doc_tokens[i];
+        if t < 0 { return -1; }
+        dst[write_pos + i] = t;
+    }
+    dst[write_pos + doc_tokens.count] = -1;
+    return write_pos + doc_tokens.count + 1;
 }
 
 #test "rolling N-gram indexing, longest-suffix priority, uniqueness detection, and workspace AST feed" {
@@ -570,5 +668,102 @@ q4ng_status_name :: (s: Q4NgramStatus) -> string #export_c #effects(all) {
     #assert p.status == Q4NgramStatus.ok && p.unique && p.from_workspace && p.matched_n == 5 && p.count == 6;
     for k: 0..<6 {
         #assert out[k] == ws[at + 1 + k];
+    }
+}
+
+#test "external corpus budget planner, file_path over-budget refusal, whole-document truncation, and -1 boundary packing" {
+    empty_c: [1] s32;
+    d1 := [1] s32.[100];
+    #assert q4_corpus_plan_documents(empty_c[0..<0], 0, Q4NG_MAX_CORPUS_CAP, false).status == Q4NgramStatus.invalid;
+    #assert q4_corpus_plan_documents(d1[..], 0, 0, false).status == Q4NgramStatus.invalid;
+    #assert q4_corpus_plan_documents(d1[..], 0, Q4NG_MAX_CORPUS_CAP + 1, false).status == Q4NgramStatus.invalid;
+    #assert q4_corpus_plan_documents(d1[..], -1, Q4NG_MAX_CORPUS_CAP, false).status == Q4NgramStatus.invalid;
+
+    // Exact max_cap == 1 and max_cap == Q4NG_MAX_CORPUS_CAP boundaries + default 262144 resolution & clamp
+    p_def := q4_corpus_plan_documents(d1[..], 0, Q4NG_MAX_CORPUS_CAP, false);
+    #assert p_def.status == Q4NgramStatus.ok && p_def.effective_budget == Q4NG_DEFAULT_CORPUS_BUDGET && p_def.docs_loaded == 1 && p_def.loaded_tokens == 100 && p_def.packed_len == 101 && !p_def.truncated;
+
+    d_tiny := [1] s32.[1];
+    p_cap1 := q4_corpus_plan_documents(d_tiny[..], 0, 1, false);
+    #assert p_cap1.status == Q4NgramStatus.ok && p_cap1.effective_budget == 1 && p_cap1.loaded_tokens == 1;
+
+    p_clamp := q4_corpus_plan_documents(d1[..], 500, 300, false);
+    #assert p_clamp.status == Q4NgramStatus.ok && p_clamp.effective_budget == 300;
+
+    // Negative document token count at index 0 and index > 0 rejected
+    d_neg0 := [2] s32.[-1, 5];
+    d_neg := [3] s32.[10, -1, 5];
+    #assert q4_corpus_plan_documents(d_neg0[..], 100, 1000, false).status == Q4NgramStatus.invalid;
+    #assert q4_corpus_plan_documents(d_neg[..], 100, 1000, false).status == Q4NgramStatus.invalid;
+
+    // file_path rules: must have count == 1, exact fit succeeds (including fc == 1 -> packed_len == 2), eff + 1 fails with capacity, 0-token file has packed_len == 0
+    d2 := [2] s32.[10, 20];
+    #assert q4_corpus_plan_documents(d2[..], 100, 1000, true).status == Q4NgramStatus.invalid;
+    pf_one := q4_corpus_plan_documents(d_tiny[..], 10, 100, true);
+    #assert pf_one.status == Q4NgramStatus.ok && pf_one.loaded_tokens == 1 && pf_one.packed_len == 2;
+    pf_exact := q4_corpus_plan_documents(d1[..], 100, 1000, true);
+    #assert pf_exact.status == Q4NgramStatus.ok && pf_exact.effective_budget == 100 && pf_exact.docs_loaded == 1 && pf_exact.docs_total == 1 && pf_exact.loaded_tokens == 100 && pf_exact.packed_len == 101 && !pf_exact.truncated;
+    pf_over := q4_corpus_plan_documents(d1[..], 99, 1000, true);
+    #assert pf_over.status == Q4NgramStatus.capacity && pf_over.effective_budget == 99 && pf_over.docs_loaded == 0 && pf_over.docs_total == 1;
+    d_zero := [1] s32.[0];
+    pf_zero := q4_corpus_plan_documents(d_zero[..], 10, 100, true);
+    #assert pf_zero.status == Q4NgramStatus.ok && pf_zero.loaded_tokens == 0 && pf_zero.packed_len == 0 && pf_zero.docs_loaded == 1;
+
+    // Whole-document truncation on `documents` array (including 0-token doc and exact boundary fit)
+    docs := [5] s32.[40, 0, 60, 25, 10];
+    pd_fit := q4_corpus_plan_documents(docs[0..<3], 100, 1000, false);
+    #assert pd_fit.status == Q4NgramStatus.ok && pd_fit.docs_loaded == 3 && pd_fit.docs_total == 3 && pd_fit.loaded_tokens == 100 && pd_fit.packed_len == 102 && !pd_fit.truncated;
+    pd_tr := q4_corpus_plan_documents(docs[..], 100, 1000, false);
+    #assert pd_tr.status == Q4NgramStatus.ok && pd_tr.docs_loaded == 3 && pd_tr.docs_total == 5 && pd_tr.loaded_tokens == 100 && pd_tr.packed_len == 102 && pd_tr.truncated;
+    pd_tr0 := q4_corpus_plan_documents(docs[..], 39, 1000, false);
+    #assert pd_tr0.status == Q4NgramStatus.ok && pd_tr0.docs_loaded == 0 && pd_tr0.docs_total == 5 && pd_tr0.loaded_tokens == 0 && pd_tr0.packed_len == 0 && pd_tr0.truncated;
+
+    // Pack append (including valid token 0!) & cross-document N-gram isolation check
+    packed: [11] s32;
+    doc_a := [4] s32.[0, 22, 33, 44];
+    doc_b := [4] s32.[55, 66, 77, 88];
+    #assert q4_corpus_pack_append(packed[..], -1, doc_a[..]) == -1;
+    #assert q4_corpus_pack_append(packed[..], 12, empty_c[0..<0]) == -1;
+    #assert q4_corpus_pack_append(packed[..], 11, empty_c[0..<0]) == 11;
+    #assert q4_corpus_pack_append(packed[0..<4], 0, doc_a[..]) == -1;
+    #assert q4_corpus_pack_append(packed[..], 0, d_neg[..]) == -1;
+    w1 := q4_corpus_pack_append(packed[..], 0, doc_a[..]);
+    #assert w1 == 5 && packed[4] == -1;
+    w2 := q4_corpus_pack_append(packed[..], w1, empty_c[0..<0]);
+    #assert w2 == 5;
+    w3 := q4_corpus_pack_append(packed[..], w2, doc_b[..]);
+    #assert w3 == 10 && packed[9] == -1;
+    #assert q4_corpus_pack_append(packed[0..<10], w2, doc_b[..]) == 10;
+
+    // Verify N-gram indexer over packed multi-doc buffer never bridges [22, 33, 44] -> 55 across -1 boundary!
+    keys: [3 * 32] u64;
+    refs: [3 * 32] u32;
+    out: [4] s32;
+    #assert q4_ngram_index_span(packed[0..<w3], empty_c[0..<0], 0, w3, true, keys[..], refs[..], 32) == Q4NgramStatus.ok;
+    q_end_a := [3] s32.[22, 33, 44];
+    #assert q4_ngram_propose(q_end_a[..], packed[0..<w3], keys[..], refs[..], 32, 4, true, out[..]).count == 0;
+    q_in_b := [3] s32.[55, 66, 77];
+    pb := q4_ngram_propose(q_in_b[..], packed[0..<w3], keys[..], refs[..], 32, 4, true, out[..]);
+    #assert pb.count == 1 && out[0] == 88;
+}
+
+#forall "q4_corpus_plan_documents preserves whole-document prefix sum <= budget and exact packed_len" b: 1..<12, c0: 0..<6, c1: 0..<6, c2: 0..<6 {
+    arr := [3] s32.[cast(s32) c0, cast(s32) c1, cast(s32) c2];
+    pl := q4_corpus_plan_documents(arr[..], b, 100, false);
+    #assert pl.status == Q4NgramStatus.ok && pl.effective_budget == b && pl.docs_total == 3;
+    #assert pl.loaded_tokens <= b;
+    exp_toks := 0;
+    exp_pack := 0;
+    for i: 0..<pl.docs_loaded {
+        v := cast(int) arr[i];
+        exp_toks += v;
+        if v > 0 { exp_pack += v + 1; }
+    }
+    #assert pl.loaded_tokens == exp_toks && pl.packed_len == exp_pack;
+    if pl.truncated {
+        #assert pl.docs_loaded < 3;
+        #assert pl.loaded_tokens + cast(int) arr[pl.docs_loaded] > b;
+    } else {
+        #assert pl.docs_loaded == 3;
     }
 }
