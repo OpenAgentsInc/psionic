@@ -369,6 +369,19 @@ else
   coax_arch_flags=(-march=native)
 fi
 
+compat_objs=()
+compat_c_ldflags=()
+compat_cxx_ldflags=()
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "$cc_bin" -std=gnu17 -U_GNU_SOURCE -O3 -Wall -Wextra -Werror "${san_flags[@]}" -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+  compat_objs+=("$out/obj/linux-glibc-compat.o")
+  compat_c_ldflags+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  compat_cxx_ldflags+=("${compat_c_ldflags[@]}")
+  if [[ "${SANITIZE:-0}" != "1" ]]; then
+    compat_cxx_ldflags+=(-static-libstdc++ -static-libgcc)
+  fi
+fi
+
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o"
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o"
 "$cc_bin" -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -c "$here/cuda-breakable-graph.c" -o "$out/obj/cuda-breakable-graph.o"
@@ -377,13 +390,13 @@ fi
 "$cxx_bin" -std=c++17 -O3 -Wall -Wextra -Werror "${san_flags[@]}" -I"$here" -I"$out/obj" -c "$here/deepseek-serve.cc" -o "$out/obj/deepseek-serve.o"
 
 "$cxx_bin" -O3 -fopenmp "${san_flags[@]}" \
-  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
-  -lssl -lcrypto -ldl -lm -lpthread -o "$out/psionic-deepseek-serve"
+  "$out/obj/deepseek-serve.o" "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+  "${compat_cxx_ldflags[@]}" -lssl -lcrypto -ldl -lm -lpthread -o "$out/psionic-deepseek-serve"
 
 "$cc_bin" -std=c11 -O3 -fopenmp -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror "${san_flags[@]}" \
   -DUSE_GPU_MAYA_QUANT=1 -I"$here" -I"$out/obj" \
   "$repo/psionic/tools/deepseek-maya-quantize.c" \
-  "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
-  -ldl -lm -lpthread -o "$out/psionic-deepseek-maya-quantize"
+  "$out/obj/deepseek-cuda.o" "$out/obj/deepseek-ds5-coax.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+  "${compat_c_ldflags[@]}" -ldl -lm -lpthread -o "$out/psionic-deepseek-maya-quantize"
 
 echo "built $out/psionic-deepseek-serve and $out/psionic-deepseek-maya-quantize"

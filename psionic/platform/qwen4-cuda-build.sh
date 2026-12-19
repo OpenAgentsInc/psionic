@@ -12015,6 +12015,10 @@ EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
   "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
+    echo "emitted $out/qwen4-kernels-cuda.cu and $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}"
+    exit 0
+  fi
 fi
 
 cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -DPSIONIC_HAS_OACI_COAX=1 -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
@@ -12066,12 +12070,19 @@ else
   exe=
   cflags+=(-D_POSIX_C_SOURCE=200809L)
   libs=(-ldl -lpthread -lm)
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    libs+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
 fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 
 core_objs=("$out/obj/cuda-host.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
+if [[ "$target" != "windows" && "$(uname -s)" == "Linux" ]]; then
+  "$cc" -std=gnu17 -U_GNU_SOURCE -O2 -Wall -Wextra -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+  core_objs+=("$out/obj/linux-glibc-compat.o")
+fi
 for unit in cuda-host cuda-cc-worker cuda-breakable-graph batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done

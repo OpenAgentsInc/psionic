@@ -57,14 +57,21 @@ if [[ "$os_name" == "Darwin" ]]; then
     -o "$out/psionic-embed-serve"
 else
   cflags=(-std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-function "${san_flags[@]}" -DPSIONIC_EMBED_CUDA=1 -I"$out/obj" -I"$here")
+  compat_objs=()
+  compat_ldflags=()
+  if [[ "$os_name" == "Linux" ]]; then
+    "$cc_bin" -std=gnu17 -U_GNU_SOURCE -O3 -Wall -Wextra -Werror "${san_flags[@]}" -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+    compat_objs+=("$out/obj/linux-glibc-compat.o")
+    compat_ldflags+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
   "$cc_bin" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/embed-cuda-host.o"
   "$cc_bin" "${cflags[@]}" -DPSIONIC_EMBED_LIB_ONLY=1 -c "$here/embed-serve.c" -o "$out/obj/embed-engine.o"
   "$cc_bin" "${cflags[@]}" -c "$here/embed-serve.c" -o "$out/obj/embed-serve.o"
   rm -f "$out/libpsionic-embed.a"
-  ar rcs "$out/libpsionic-embed.a" "$out/obj/embed-engine.o" "$out/obj/embed-cuda-host.o" "$out/obj/matryoshka-embed-coax.o"
+  ar rcs "$out/libpsionic-embed.a" "$out/obj/embed-engine.o" "$out/obj/embed-cuda-host.o" "$out/obj/matryoshka-embed-coax.o" "${compat_objs[@]}"
   "$cc_bin" -O3 "${san_flags[@]}" \
-    "$out/obj/embed-serve.o" "$out/obj/embed-cuda-host.o" "$out/obj/matryoshka-embed-coax.o" \
-    -ldl -lm -lpthread \
+    "$out/obj/embed-serve.o" "$out/obj/embed-cuda-host.o" "$out/obj/matryoshka-embed-coax.o" "${compat_objs[@]}" \
+    "${compat_ldflags[@]}" -ldl -lm -lpthread \
     -o "$out/psionic-embed-serve"
 fi
 

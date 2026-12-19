@@ -88,6 +88,14 @@ cxx="${CXX:-c++}"
 cflags=(-std=c11 -O3 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I"$out/obj" -I"$here")
 cxxflags=(-x c++ -std=c++17 -O3 -Wall -Wextra -Werror -DNC_METAL_SERVE_ONLY -I"$out/obj" -I"$here")
 
+compat_objs=()
+compat_ldflags=()
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "$cc" -std=gnu17 -U_GNU_SOURCE -O3 -Wall -Wextra -Werror -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+  compat_objs+=("$out/obj/linux-glibc-compat.o")
+  compat_ldflags+=(-static-libstdc++ -static-libgcc -Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+fi
+
 pids=()
 "$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/nemochonk-config-gen.c" -o "$out/obj/nemochonk-config.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o" & pids+=($!)
@@ -96,8 +104,8 @@ pids=()
 "$cxx" "${cxxflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
-"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" \
-  -ldl -lpthread -lm -o "$out/psionic-nemochonk-serve"
+"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+  "${compat_ldflags[@]}" -ldl -lpthread -lm -o "$out/psionic-nemochonk-serve"
 
 ptx_bundle="${PTX_BUNDLE:-auto}"
 if [[ "$ptx_bundle" != "0" ]]; then

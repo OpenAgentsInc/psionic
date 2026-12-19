@@ -42,6 +42,13 @@ for p in "${pids[@]}"; do wait "$p"; done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   cc_bin="${CC:-cc}"
+  compat_objs=()
+  compat_ldflags=()
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    "$cc_bin" -std=gnu17 -U_GNU_SOURCE -O3 -Wall -Wextra -Werror -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+    compat_objs+=("$out/obj/linux-glibc-compat.o")
+    compat_ldflags+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
   pids=()
   "$cc_bin" -std=c11 -O3 -c "$here/cuda-host.c" -o "$out/obj/cohere-cuda-host.o" -I"$here" & pids+=($!)
   "$cc_bin" -std=c11 -O3 -c "$here/pm-cuda-shim.c" -o "$out/obj/cohere-pm-cuda-shim.o" -I"$here" & pids+=($!)
@@ -53,10 +60,10 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 
   rm -f "$out/libpsionic-cohere-asr.a"
   ar rcs "$out/libpsionic-cohere-asr.a" \
-    "$out/obj/cohere-asr.o" "$out/obj/cohere-asr-coax.o" "$out/obj/cohere-cuda-host.o" "$out/obj/cohere-pm-cuda-shim.o"
+    "$out/obj/cohere-asr.o" "$out/obj/cohere-asr-coax.o" "$out/obj/cohere-cuda-host.o" "$out/obj/cohere-pm-cuda-shim.o" "${compat_objs[@]}"
 
-  "$cc_bin" -O3 "$out/obj/transcribe-serve.o" "$out/libpsionic-cohere-asr.a" \
-    -ldl -lm -lpthread \
+  "$cc_bin" -O3 "$out/obj/transcribe-serve.o" "$out/libpsionic-cohere-asr.a" "${compat_objs[@]}" \
+    "${compat_ldflags[@]}" -ldl -lm -lpthread \
     -o "$out/psionic-transcribe-serve"
 
   echo "Built (Linux CUDA): $out/psionic-transcribe-serve and $out/cohere-asr-kernels-cuda.cu"

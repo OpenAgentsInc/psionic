@@ -32,8 +32,14 @@ fi
 CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
 OMP_FLAGS="-fopenmp"
+COMPAT_OBJS=()
+COMPAT_LDFLAGS=()
 if [ "$(uname -s)" = "Darwin" ]; then
   OMP_FLAGS=""
+elif [ "$(uname -s)" = "Linux" ]; then
+  "$CC" -std=gnu17 -U_GNU_SOURCE -O2 -Wall -Wextra -Werror -c "$SCRIPT_DIR/linux-glibc-compat.c" -o "$OUT_DIR/linux-glibc-compat.o"
+  COMPAT_OBJS+=("$OUT_DIR/linux-glibc-compat.o")
+  COMPAT_LDFLAGS+=(-static-libstdc++ -static-libgcc -Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
 fi
 
 echo "[build] Compiling Coax bundle + C11 TPU host / loader / tokenizer..."
@@ -50,7 +56,8 @@ echo "[build] Linking $OUT_BIN..."
   "$OUT_DIR/tpu-host.o" \
   "$OUT_DIR/tpu-qwen4-loader.o" \
   "$OUT_DIR/qwen4-tokenizer.o" \
-  -lpthread -ldl -lm \
+  "${COMPAT_OBJS[@]}" \
+  "${COMPAT_LDFLAGS[@]}" -lpthread -ldl -lm \
   -o "$OUT_BIN"
 
 echo "[build] Built $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{print $5}'))"
@@ -61,7 +68,8 @@ echo "[build] Linking $SUP_BIN..."
   -I"$OUT_DIR" -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/tpu-mode-supervisor.cc" \
   "$OUT_DIR/q4_serve_coax.o" \
-  -lpthread -lm \
+  "${COMPAT_OBJS[@]}" \
+  "${COMPAT_LDFLAGS[@]}" -lpthread -lm \
   -o "$SUP_BIN"
 echo "[build] Built $SUP_BIN ($(ls -lh "$SUP_BIN" | awk '{print $5}'))"
 
@@ -74,7 +82,8 @@ if [ "${BUILD_TRAIN:-1}" = "1" ]; then
     "$OUT_DIR/q4_serve_coax.o" \
     "$OUT_DIR/tpu-host.o" \
     "$OUT_DIR/tpu-qwen4-loader.o" \
-    -lpthread -ldl -lm \
+    "${COMPAT_OBJS[@]}" \
+    "${COMPAT_LDFLAGS[@]}" -lpthread -ldl -lm \
     -o "$TRAIN_BIN"
   echo "[build] Built $TRAIN_BIN ($(ls -lh "$TRAIN_BIN" | awk '{print $5}'))"
 fi

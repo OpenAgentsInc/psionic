@@ -43,8 +43,14 @@ fi
 CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
 OMP_FLAGS="-fopenmp"
+COMPAT_OBJS=()
+COMPAT_LDFLAGS=()
 if [ "$(uname -s)" = "Darwin" ]; then
   OMP_FLAGS=""
+elif [ "$(uname -s)" = "Linux" ]; then
+  "$CC" -std=gnu17 -U_GNU_SOURCE -O2 -Wall -Wextra -Werror -c "$SCRIPT_DIR/linux-glibc-compat.c" -o "$OUT_DIR/linux-glibc-compat.o"
+  COMPAT_OBJS+=("$OUT_DIR/linux-glibc-compat.o")
+  COMPAT_LDFLAGS+=(-static-libstdc++ -static-libgcc -Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
 fi
 
 WARN_FLAGS="-Wall -Wextra -Werror"
@@ -67,7 +73,8 @@ echo "[build] Linking $OUT_BIN..."
   "$OUT_DIR/tpu-deepseek-loader.o" \
   "$OUT_DIR/batch-scheduler.o" \
   "$OUT_DIR/l3-cache.o" \
-  -lpthread -ldl -lm \
+  "${COMPAT_OBJS[@]}" \
+  "${COMPAT_LDFLAGS[@]}" -lpthread -ldl -lm \
   -o "$OUT_BIN"
 
 echo "[build] Built $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{print $5}'))"

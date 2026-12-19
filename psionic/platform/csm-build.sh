@@ -97,6 +97,13 @@ else
 
   cflags_base=(-std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-misleading-indentation -Wno-format-truncation "${san_flags[@]}" -DCSM_LINUX_CUDA=1 -I"$out/obj" -I"$here")
   cflags=("${cflags_base[@]}" -D_GNU_SOURCE)
+  compat_objs=()
+  compat_ldflags=()
+  if [[ "$os_name" == "Linux" ]]; then
+    "$cc_bin" -std=gnu17 -U_GNU_SOURCE -O3 -Wall -Wextra -Werror "${san_flags[@]}" -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+    compat_objs+=("$out/obj/linux-glibc-compat.o")
+    compat_ldflags+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
   pids=()
   "$cc_bin" "${cflags_base[@]}" -c "$here/cuda-host.c" -o "$out/obj/csm-cuda-host.o" & pids+=($!)
   "$cc_bin" "${cflags[@]}" -c "$here/csm-tokenizer.c" -o "$out/obj/csm-tokenizer.o" & pids+=($!)
@@ -109,11 +116,11 @@ else
   rm -f "$out/libpsionic-csm.a"
   ar rcs "$out/libpsionic-csm.a" \
     "$out/obj/csm-engine.o" "$out/obj/csm-mimi.o" "$out/obj/csm-smart-turn.o" \
-    "$out/obj/csm-tokenizer.o" "$out/obj/csm-coax.o" "$out/obj/csm-cuda-host.o"
+    "$out/obj/csm-tokenizer.o" "$out/obj/csm-coax.o" "$out/obj/csm-cuda-host.o" "${compat_objs[@]}"
 
   "$cc_bin" -O3 "${san_flags[@]}" \
-    "$out/obj/csm-serve.o" "$out/libpsionic-csm.a" \
-    -ldl -lm -lpthread \
+    "$out/obj/csm-serve.o" "$out/libpsionic-csm.a" "${compat_objs[@]}" \
+    "${compat_ldflags[@]}" -ldl -lm -lpthread \
     -o "$out/psionic-csm-serve"
 
   echo "Built (Linux CUDA FP8): $out/psionic-csm-serve"

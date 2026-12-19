@@ -19,7 +19,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 coax="${COAX:-}"
-if [[ -z "$coax" ]]; then
+if [[ "$coax" != "skip" && -z "$coax" ]]; then
   prov="$repo/coax/provenance.sh"
   coax_root="$(cd "$(dirname "$(cd "$repo/coax" && pwd -P)")" && pwd -P 2>/dev/null || printf '%s' "$repo")"
   verify_coax_dir() {
@@ -49,17 +49,21 @@ if [[ -z "$coax" ]]; then
     coax="$repo/coax/bin/coax"
   fi
 fi
-[[ -x "$coax" ]] || { echo "inkling-cuda-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
-coax_lib="${COAX_LIB_DIR:-$repo/coax/lib}"
-if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
-if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
-coax_pkg=(--pkg "coax=$coax_lib")
 target="${TARGET:-linux}"
 ptx_bundle="${PTX_BUNDLE:-0}"
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
-"$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels-cuda.cu"
+if [[ "$coax" == "skip" ]]; then
+  [[ -s "$out/inkling-kernels-cuda.cu" ]] || { echo "inkling-cuda-build.sh: COAX=skip requires pre-emitted $out/inkling-kernels-cuda.cu" >&2; exit 1; }
+else
+  [[ -x "$coax" ]] || { echo "inkling-cuda-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
+  coax_lib="${COAX_LIB_DIR:-$repo/coax/lib}"
+  if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
+  if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
+  coax_pkg=(--pkg "coax=$coax_lib")
+  "$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels-cuda.cu"
+fi
 
 build_ptx_bundle() {
   local cu_in="$1"
@@ -11397,18 +11401,31 @@ if [ "$ptx_bundle" = "only" ]; then
   exit 0
 fi
 
-ink_bundle="$out/obj/inkling-coax-bundle.coax"
-cat > "$ink_bundle" <<EOF
+if [[ "$coax" == "skip" ]]; then
+  [[ -s "$out/obj/json-schema.c" && -s "$out/obj/json-schema.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" ]] || {
+    echo "inkling-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{json-schema,batch-coax}.{c,h}" >&2
+    exit 1
+  }
+else
+  ink_bundle="$out/obj/inkling-coax-bundle.coax"
+  cat > "$ink_bundle" <<EOF
 #load "$repo/psionic/lib/inkling/json-schema.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/inkling-loop.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 EOF
-"$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
-"$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
+  "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+fi
+
+if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
+  echo "emitted $out/inkling-kernels-cuda.cu and $out/obj/{json-schema,batch-coax}.{c,h}"
+  exit 0
+fi
 
 cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
+compat_objs=()
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"
   exe=.exe
@@ -11421,6 +11438,11 @@ else
   exe=
   cflags+=(-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE)
   libs=(-ldl -lpthread -lm)
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    "$cc" -std=gnu17 -U_GNU_SOURCE -O2 -Wall -Wextra -c "$here/linux-glibc-compat.c" -o "$out/obj/linux-glibc-compat.o"
+    compat_objs+=("$out/obj/linux-glibc-compat.o")
+    libs+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
 fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o"
@@ -11433,9 +11455,9 @@ for unit in cuda-host inkling-gguf inkling-safetensors psionic-image-io inkling-
 done
 "$cc" "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o"
 
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" "${compat_objs[@]}" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-serve$exe"
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" "${compat_objs[@]}" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-cli$exe"
 
 if [ "$ptx_bundle" != "0" ]; then

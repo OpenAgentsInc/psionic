@@ -9,9 +9,21 @@ cc_bin="${CC:-cc}"
 
 mkdir -p "$out/obj"
 
-echo "[1/4] Emitting #authority Coax C library (nemotron-decision.coax)..."
-"$coax" c psionic/lib/nemotron-decision.coax --library --release \
-  --header "$out/nemotron-decision.h" > "$out/nemotron-decision.c"
+if [[ "$coax" == "skip" ]]; then
+  [[ -s "$out/nemotron-decision.c" && -s "$out/nemotron-decision.h" ]] || {
+    echo "decision-build.sh: COAX=skip requires pre-emitted $out/nemotron-decision.{c,h}" >&2
+    exit 1
+  }
+else
+  echo "[1/4] Emitting #authority Coax C library (nemotron-decision.coax)..."
+  "$coax" c psionic/lib/nemotron-decision.coax --library --release \
+    --header "$out/nemotron-decision.h" > "$out/nemotron-decision.c"
+fi
+
+if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
+  echo "Emitted $out/nemotron-decision.{c,h}"
+  exit 0
+fi
 
 common=(-std=c11 -O3 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$out" -Ipsionic/platform)
 "$cc_bin" "${common[@]}" -c "$out/nemotron-decision.c" -o "$out/obj/nemotron-decision.o"
@@ -36,12 +48,20 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   codesign --force --sign - "$out/psionic-decision-serve" 2>/dev/null || true
 else
   echo "[2/4] Compiling NVIDIA CUDA host + decision-serve.c (Linux CPU/CUDA)..."
+  compat_objs=()
+  compat_ldflags=()
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    "$cc_bin" -std=gnu17 -U_GNU_SOURCE -O3 -g -Wall -Wextra -Werror \
+      -c psionic/platform/linux-glibc-compat.c -o "$out/obj/linux-glibc-compat.o"
+    compat_objs+=("$out/obj/linux-glibc-compat.o")
+    compat_ldflags+=(-Wl,--wrap=fmod -Wl,--wrap=fmodf -Wl,--wrap=hypot -Wl,--wrap=hypotf)
+  fi
   "$cc_bin" "${common[@]}" -c psionic/platform/decision-cuda-host.c -o "$out/obj/decision-cuda-host.o"
   "$cc_bin" "${common[@]}" -DPSIONIC_DECISION_CUDA -c psionic/platform/decision-serve.c -o "$out/obj/decision-serve.o"
   echo "[3/4] Linking $out/psionic-decision-serve..."
   "$cc_bin" -O3 -g \
-    "$out/obj/decision-serve.o" "$out/obj/decision-cuda-host.o" "$out/obj/nemotron-decision.o" \
-    -ldl -lm -lpthread -o "$out/psionic-decision-serve"
+    "$out/obj/decision-serve.o" "$out/obj/decision-cuda-host.o" "$out/obj/nemotron-decision.o" "${compat_objs[@]}" \
+    "${compat_ldflags[@]}" -ldl -lm -lpthread -o "$out/psionic-decision-serve"
 fi
 
 echo "Built: $out/psionic-decision-serve"
