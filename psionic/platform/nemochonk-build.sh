@@ -7,6 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
@@ -67,9 +68,10 @@ mkdir -p "$out/obj"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
 pids=()
-{ printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/nemochonk/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/nemochonk-kernels.metal" & pids+=($!)
-"$coax" header "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" -o "$out/obj/nemochonk-config-gen.h" & pids+=($!)
-"$coax" lib "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release -o "$out/obj/nemochonk-config.o" & pids+=($!)
+{ printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/nemochonk-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/nemochonk/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/nemochonk-kernels.metal" & pids+=($!)
+psionic_coax_header "$coax" "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" -o "$out/obj/nemochonk-config-gen.h" & pids+=($!)
+psionic_coax_emit "$out/nemochonk-config.notes.jsonl" "$coax" lib "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release -o "$out/obj/nemochonk-config.o" & pids+=($!)
+psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/nemochonk/config.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then

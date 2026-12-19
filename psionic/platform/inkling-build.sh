@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
   prov="$repo/coax/provenance.sh"
@@ -57,10 +58,18 @@ cat > "$ink_bundle" <<EOF
 EOF
 
 pids=()
-"$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
-"$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
-"$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
+psionic_coax_emit "$out/inkling-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
+psionic_coax_emit "$out/inkling-coax-bundle.notes.jsonl" "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
+psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
+psionic_coax_trust "$out/psionic-inkling-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/inkling/json-schema.coax" \
+  "$repo/psionic/lib/tensor-manifest-pq.coax" \
+  "$repo/psionic/lib/inkling-loop.coax" \
+  "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
+  "$repo/psionic/lib/qwen4/tool-parse.coax" \
+  "$repo/psionic/lib/batch-coax.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
+psionic_copy_trust_receipt "$out/psionic-inkling-serve.trust.json" "$out/psionic-inkling-cli.trust.json"
 
 # RC-10 Box-2 (psionic#1253): Append calibrated Metal 4 Compact Recurrent MoE kernels
 # (Q2S4 2.25 bpw & Q3S4 3.25 bpw, block-64 Lloyd-Max, plus Metal 4 simdgroup_matrix prefill tiles).

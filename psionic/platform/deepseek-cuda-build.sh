@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 coax_dir="$repo/coax"
 if [[ ! -d "$coax_dir" && -d "$repo/vendor/coax/coax" ]]; then coax_dir="$repo/vendor/coax/coax"; fi
@@ -30,8 +31,15 @@ else
   coax_lib="${COAX_LIB_DIR:-$coax_dir/lib}"
   if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
   coax_pkg=(--pkg "coax=$coax_lib")
-  "$coax" cuda "$repo/psionic/lib/deepseek/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/deepseek-kernels-cuda.cu"
-  "$coax" c "$repo/psionic/lib/deepseek/ds5-coax-bundle.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/deepseek-ds5-coax.h" > "$out/obj/deepseek-ds5-coax.c"
+  psionic_coax_emit "$out/deepseek-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/deepseek/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/deepseek-kernels-cuda.cu"
+  psionic_coax_emit "$out/deepseek-ds5-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/deepseek/ds5-coax-bundle.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/deepseek-ds5-coax.h" > "$out/obj/deepseek-ds5-coax.c"
+  psionic_coax_trust "$out/psionic-deepseek-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+    "$repo/psionic/lib/deepseek/quant-recipe.coax" \
+    "$repo/psionic/lib/deepseek/pipeline-tee.coax" \
+    "$repo/psionic/lib/deepseek/flash-split.coax" \
+    "$repo/psionic/lib/deepseek/hot-swap.coax" \
+    "$repo/psionic/lib/model-defaults.coax"
+  psionic_copy_trust_receipt "$out/psionic-deepseek-serve.trust.json" "$out/psionic-deepseek-maya-quantize.trust.json"
 fi
 
 nvcc_bin="${NVCC:-}"

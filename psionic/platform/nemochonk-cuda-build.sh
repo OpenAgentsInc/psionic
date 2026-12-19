@@ -9,6 +9,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 coax="${COAX:-}"
 if [[ "$coax" != "skip" && -z "$coax" ]]; then
@@ -73,8 +74,9 @@ else
   coax_pkg=(--pkg "coax=$coax_lib")
 
   pids=()
-  "$coax" cuda "$repo/psionic/lib/nemochonk/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/nemochonk-kernels-cuda.cu" & pids+=($!)
-  "$coax" c "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/nemochonk-config-gen.h" > "$out/obj/nemochonk-config-gen.c" & pids+=($!)
+  psionic_coax_emit "$out/nemochonk-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/nemochonk/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/nemochonk-kernels-cuda.cu" & pids+=($!)
+  psionic_coax_emit "$out/nemochonk-config.notes.jsonl" "$coax" c "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/nemochonk-config-gen.h" > "$out/obj/nemochonk-config-gen.c" & pids+=($!)
+  psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/nemochonk/config.coax" & pids+=($!)
   for p in "${pids[@]}"; do wait "$p"; done
 fi
 

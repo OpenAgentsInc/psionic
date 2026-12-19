@@ -7,6 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
   prov="$repo/coax/provenance.sh"
@@ -47,9 +48,15 @@ out="${1:-$repo/psionic/build-ergo}"
 mkdir -p "$out/obj"
 
 pids=()
-"$coax" metal-compute "$repo/psionic/lib/ergo/metal-kernels.coax" "${coax_pkg[@]}" --release > "$out/ergo-kernels.metal" & pids+=($!)
-"$coax" header "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" -o "$out/obj/ergo-quant-recipe-gen.h" & pids+=($!)
-"$coax" lib "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" --release -o "$out/obj/quant-recipe.o" & pids+=($!)
+psionic_coax_emit "$out/ergo-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/ergo/metal-kernels.coax" "${coax_pkg[@]}" --release > "$out/ergo-kernels.metal" & pids+=($!)
+psionic_coax_header "$coax" "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" -o "$out/obj/ergo-quant-recipe-gen.h" & pids+=($!)
+psionic_coax_emit "$out/quant-recipe.notes.jsonl" "$coax" lib "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" --release -o "$out/obj/quant-recipe.o" & pids+=($!)
+psionic_coax_trust "$out/psionic-ergo-metal.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/ergo/metal-kernels.coax" \
+  "$repo/psionic/lib/ergo/types.coax" \
+  "$repo/psionic/lib/ergo/submoe.coax" \
+  "$repo/psionic/lib/ergo/stage-wire.coax" \
+  "$repo/psionic/lib/olmicro-ship.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 # Validate emitted Metal kernel source at build time whenever the macOS Metal toolchain is installed.

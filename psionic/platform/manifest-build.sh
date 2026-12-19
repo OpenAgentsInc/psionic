@@ -6,6 +6,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-$repo/coax/bin/coax}"
 [[ -x "$coax" ]] || { echo "manifest-build.sh: coax not found at $coax (run ./coax/build.sh)" >&2; exit 1; }
 coax_lib="${COAX_LIB_DIR:-$repo/coax/lib}"
@@ -18,7 +19,10 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/tensor-delta-sync.coax";
 EOF
 
-"$coax" c "$bundle_src" --pkg "coax=$coax_lib" --release --library --header "$out/obj/psionic-manifest-coax.h" > "$out/obj/psionic-manifest-coax.c"
+psionic_coax_emit "$out/psionic-manifest-coax.notes.jsonl" "$coax" c "$bundle_src" --pkg "coax=$coax_lib" --release --library --header "$out/obj/psionic-manifest-coax.h" > "$out/obj/psionic-manifest-coax.c"
+psionic_coax_trust "$out/psionic-manifest.trust.json" "$coax" --pkg "coax=$coax_lib" --library -- \
+  "$repo/psionic/lib/tensor-manifest-pq.coax" \
+  "$repo/psionic/lib/tensor-delta-sync.coax"
 
 cc="${COAX_CC:-cc}"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/psionic-manifest-coax.c" -o "$out/obj/psionic-manifest-coax.o"

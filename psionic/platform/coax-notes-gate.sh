@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Firm reason: 5 (thin shared build-time wrapper around coax --notes --json, --no-check-cache, and coax deps --trust for psionic/platform/*-build.sh; holds no runtime logic)
+
+if [[ "${PSIONIC_COLD_VERIFY:-0}" == "1" || "${PSIONIC_RELEASE_ARCHIVE:-0}" == "1" ]]; then
+  export COAX_CHECK_CACHE=0
+fi
+
+psionic_coax_is_cold() {
+  [[ "${PSIONIC_COLD_VERIFY:-0}" == "1" || "${PSIONIC_RELEASE_ARCHIVE:-0}" == "1" || "${COAX_CHECK_CACHE:-}" == "0" ]]
+}
+
+psionic_coax_header() {
+  local coax_bin="$1"
+  shift
+  local extra=()
+  if psionic_coax_is_cold; then
+    export COAX_CHECK_CACHE=0
+    extra+=(--no-check-cache)
+  fi
+  "$coax_bin" header "$@" ${extra[@]+"${extra[@]}"}
+}
+
+psionic_coax_validate_notes() {
+  local notes_file="$1"
+  local strict_spec="${PSIONIC_STRICT_NOTES:-}"
+  local want_summary="${PSIONIC_NOTES_SUMMARY:-0}"
+  python3 - "$notes_file" "$strict_spec" "$want_summary" <<'PY'
+import collections, json, os, sys
+
+notes_path, strict_spec, want_summary = sys.argv[1:4]
+counts = collections.Counter()
+errors = []
+
+with open(notes_path, "r", encoding="utf-8") as fp:
+    for lineno, raw in enumerate(fp, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception as exc:
+            raise SystemExit(f"{notes_path}:{lineno}: invalid JSONL record ({exc}): {line[:160]}")
+        if rec.get("kind") != "note":
+            errors.append(rec)
+            continue
+        code = str(rec.get("code") or "")
+        counts[code] += 1
+
+if errors:
+    for err in errors:
+        sys.stderr.write(
+            f"{err.get('file', '<coax>')}:{err.get('line', 0)}:{err.get('col', 0)}: "
+            f"error[{err.get('code', 'E0000')}]: {err.get('message', err)}\n"
+        )
+    raise SystemExit(1)
+
+if strict_spec:
+    spec = strict_spec.strip()
+    if spec in ("1", "all", "zero"):
+        bad = {k: v for k, v in counts.items() if v > 0}
+        if bad:
+            raise SystemExit(f"{notes_path}: PSIONIC_STRICT_NOTES={spec} forbids notes, got {dict(sorted(bad.items()))}")
+    elif spec not in ("0", "off", "false"):
+        forbidden = [tok.strip() for tok in spec.split(",") if tok.strip()]
+        bad = {k: counts[k] for k in forbidden if counts.get(k, 0) > 0}
+        if bad:
+            raise SystemExit(f"{notes_path}: PSIONIC_STRICT_NOTES forbids {bad}")
+
+if want_summary == "1":
+    total = sum(counts.values())
+    target = os.path.basename(notes_path)
+    sys.stderr.write(
+        f"[coax-notes] {target}: total={total} "
+        f"N0201(versioned-for)={counts.get('N0201', 0)} "
+        f"N0202(restrict)={counts.get('N0202', 0)} "
+        f"N0203(narrow-index)={counts.get('N0203', 0)} "
+        f"N0204(metal-extents)={counts.get('N0204', 0)}\n"
+    )
+PY
+}
+
+psionic_coax_dump_failure() {
+  local notes_file="$1"
+  [[ -s "$notes_file" ]] || return 0
+  python3 - "$notes_file" >&2 <<'PY' || cat "$notes_file" >&2
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fp:
+    for raw in fp:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            sys.stderr.write(raw)
+            continue
+        if rec.get("kind") == "note":
+            continue
+        loc = f"{rec.get('file', '<coax>')}:{rec.get('line', 0)}:{rec.get('col', 0)}"
+        code = rec.get("code", "error")
+        msg = rec.get("message", line)
+        fix = rec.get("fix", "")
+        sys.stderr.write(f"{loc}: error[{code}]: {msg}\n")
+        if fix:
+            sys.stderr.write(f"  fix: {fix}\n")
+PY
+}
+
+psionic_coax_emit() {
+  local notes_file="$1"
+  local coax_bin="$2"
+  local subcmd="$3"
+  shift 3
+  mkdir -p "$(dirname "$notes_file")"
+
+  local cold_flags=()
+  if psionic_coax_is_cold; then
+    export COAX_CHECK_CACHE=0
+    cold_flags+=(--no-check-cache)
+  fi
+
+  if [[ "$subcmd" == "lib" ]]; then
+    if ! "$coax_bin" lib "$@" ${cold_flags[@]+"${cold_flags[@]}"}; then
+      return $?
+    fi
+    local src=""
+    local c_args=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -o)
+          shift 2
+          ;;
+        --pkg|--run-steps|--slots|--traversal|--arithmetic)
+          c_args+=("$1" "$2")
+          shift 2
+          ;;
+        --release|--keep-c|--no-check-cache)
+          if [[ "$1" == "--release" ]]; then c_args+=(--release); fi
+          shift
+          ;;
+        --run-steps=*|--slots=*|--traversal=*|--arithmetic=*)
+          c_args+=("$1")
+          shift
+          ;;
+        -*)
+          shift
+          ;;
+        *)
+          if [[ -z "$src" ]]; then src="$1"; fi
+          shift
+          ;;
+      esac
+    done
+    if ! "$coax_bin" c "$src" ${c_args[@]+"${c_args[@]}"} --library --notes --json ${cold_flags[@]+"${cold_flags[@]}"} > /dev/null 2> "$notes_file"; then
+      local rc=$?
+      psionic_coax_dump_failure "$notes_file"
+      return "$rc"
+    fi
+    psionic_coax_validate_notes "$notes_file"
+    return 0
+  fi
+
+  if ! "$coax_bin" "$subcmd" "$@" --notes --json ${cold_flags[@]+"${cold_flags[@]}"} 2> "$notes_file"; then
+    local rc=$?
+    psionic_coax_dump_failure "$notes_file"
+    return "$rc"
+  fi
+  psionic_coax_validate_notes "$notes_file"
+}
+
+psionic_coax_trust() {
+  local trust_file="$1"
+  local coax_bin="$2"
+  shift 2
+  mkdir -p "$(dirname "$trust_file")"
+
+  local deps_flags=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    deps_flags+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  local units=("$@")
+  [[ ${#units[@]} -gt 0 ]] || { echo "psionic_coax_trust: no Coax units supplied for $trust_file" >&2; return 2; }
+
+  if psionic_coax_is_cold; then
+    export COAX_CHECK_CACHE=0
+  fi
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/psionic-trust.XXXXXX")"
+  local idx=0
+  local part_files=()
+  local u
+  for u in "${units[@]}"; do
+    local part="$tmp_dir/part-$idx.json"
+    if ! "$coax_bin" deps "$u" ${deps_flags[@]+"${deps_flags[@]}"} --trust > "$part"; then
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+    part_files+=("$part")
+    idx=$((idx + 1))
+  done
+
+  if [[ ${#part_files[@]} -eq 1 ]]; then
+    python3 - "${part_files[0]}" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert doc.get("schema") == "coax.trust.v1", f"expected coax.trust.v1, got {doc.get('schema')!r}"
+PY
+    mv "${part_files[0]}" "$trust_file"
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+
+  python3 - "$trust_file.tmp.$$" "${part_files[@]}" <<'PY'
+import json, sys
+
+out_path = sys.argv[1]
+docs = [json.load(open(p, "r", encoding="utf-8")) for p in sys.argv[2:]]
+for d in docs:
+    assert d.get("schema") == "coax.trust.v1", f"expected coax.trust.v1, got {d.get('schema')!r}"
+
+roots_by_key = {}
+sources_by_path = {}
+foreign_by_key = {}
+unsafe_blocks = []
+unsafe_seen = set()
+arith_by_unit = {}
+eq_by_key = {}
+
+max_reach = 0
+sum_reach = 0
+sum_auth = 0
+
+for d in docs:
+    for r in d.get("roots") or []:
+        decl = r.get("declaration") or {}
+        rk = (r.get("name", ""), r.get("instance_key", ""), decl.get("unit", ""), decl.get("line", 0), decl.get("col", 0))
+        roots_by_key[rk] = r
+    for s in d.get("sources") or []:
+        sources_by_path[s["path"]] = s
+    for fa in d.get("foreign_assumptions") or []:
+        decl = fa.get("declaration") or {}
+        fk = (fa.get("name", ""), decl.get("unit", ""), decl.get("line", 0), decl.get("col", 0))
+        prev = foreign_by_key.get(fk)
+        if prev is None or (len(fa.get("witness_path") or []), fa.get("witness_path") or []) < (len(prev.get("witness_path") or []), prev.get("witness_path") or []):
+            foreign_by_key[fk] = fa
+    for ub in d.get("unsafe_blocks") or []:
+        uk = json.dumps(ub, sort_keys=True)
+        if uk not in unsafe_seen:
+            unsafe_seen.add(uk)
+            unsafe_blocks.append(ub)
+    for ae in d.get("arithmetic_exemptions") or []:
+        u = ae["unit"]
+        if u not in arith_by_unit:
+            arith_by_unit[u] = {"unit": u, "arithmetic": ae.get("arithmetic", "wrapping"), "procedures": set(ae.get("procedures") or []), "overflow_sites": int(ae.get("overflow_sites", 0))}
+        else:
+            arith_by_unit[u]["procedures"].update(ae.get("procedures") or [])
+            arith_by_unit[u]["overflow_sites"] = max(arith_by_unit[u]["overflow_sites"], int(ae.get("overflow_sites", 0)))
+    for eq in d.get("equivalent_mutants") or []:
+        ek = (eq.get("unit", ""), int(eq.get("line", 0)), eq.get("procedure", ""), eq.get("reason", ""))
+        eq_by_key[ek] = eq
+    sm = d.get("summary") or {}
+    sum_reach += int(sm.get("reachable_procedures", 0))
+    sum_auth += int(sm.get("authority_procedures", 0))
+    max_reach = max(max_reach, int(sm.get("reachable_procedures", 0)))
+
+roots = [roots_by_key[k] for k in sorted(roots_by_key)]
+sources = [sources_by_path[k] for k in sorted(sources_by_path)]
+foreign_list = [foreign_by_key[k] for k in sorted(foreign_by_key)]
+arith_list = [
+    {
+        "unit": u,
+        "arithmetic": arith_by_unit[u]["arithmetic"],
+        "procedures": sorted(arith_by_unit[u]["procedures"]),
+        "overflow_sites": arith_by_unit[u]["overflow_sites"],
+    }
+    for u in sorted(arith_by_unit)
+]
+eq_list = [eq_by_key[k] for k in sorted(eq_by_key)]
+wrapping = any(s.get("arithmetic") == "wrapping" for s in sources) or bool(arith_list)
+
+merged = {
+    "schema": "coax.trust.v1",
+    "compiler": docs[0].get("compiler"),
+    "profile": {"arithmetic": "wrapping" if wrapping else "checked"},
+    "roots": roots,
+    "sources": sources,
+    "foreign_assumptions": foreign_list,
+    "unsafe_blocks": unsafe_blocks,
+    "arithmetic_exemptions": arith_list,
+    "equivalent_mutants": eq_list,
+    "summary": {
+        "root_count": len(roots),
+        "reachable_procedures": max(len(roots), sum_reach),
+        "authority_procedures": sum_auth,
+        "foreign_count": len(foreign_list),
+        "unsafe_count": len(unsafe_blocks),
+        "wrapping_units": len(arith_list),
+        "equivalent_mutant_count": len(eq_list),
+    },
+}
+
+with open(out_path, "w", encoding="utf-8") as out_fp:
+    json.dump(merged, out_fp, separators=(",", ":"))
+    out_fp.write("\n")
+PY
+  mv "$trust_file.tmp.$$" "$trust_file"
+  rm -rf "$tmp_dir"
+}
+
+psionic_copy_trust_receipt() {
+  local src="$1"
+  shift
+  [[ -s "$src" ]] || return 0
+  local dst
+  for dst in "$@"; do
+    cp -f "$src" "$dst"
+  done
+}

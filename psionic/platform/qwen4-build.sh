@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
@@ -94,12 +95,25 @@ EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
-{ printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/qwen4-kernels.metal" & pids+=($!)
-"$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
-"$coax" header "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
-"$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
-"$coax" c "$repo/psionic/lib/exec-call-decode-policy.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/exec_call_decode_policy.h" > "$out/obj/exec_call_decode_policy.c" & pids+=($!)
+{ printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/qwen4-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/qwen4-kernels.metal" & pids+=($!)
+psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
+psionic_coax_header "$coax" "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
+psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
+psionic_coax_emit "$out/exec-call-decode-policy.notes.jsonl" "$coax" c "$repo/psionic/lib/exec-call-decode-policy.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/exec_call_decode_policy.h" > "$out/obj/exec_call_decode_policy.c" & pids+=($!)
+psionic_coax_trust "$out/psionic-qwen4-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/qwen4/gguf-admit.coax" \
+  "$repo/psionic/lib/qwen4/qualify.coax" \
+  "$repo/psionic/lib/qwen4/chat-encode.coax" \
+  "$repo/psionic/lib/qwen4/tool-parse.coax" \
+  "$repo/psionic/lib/qwen4/constrained-decode.coax" \
+  "$repo/psionic/lib/http-guard.coax" \
+  "$repo/psionic/lib/cache-security.coax" \
+  "$repo/psionic/lib/oaci.coax" \
+  "$repo/psionic/lib/tensor-manifest-pq.coax" \
+  "$repo/psionic/lib/batch-coax.coax" \
+  "$repo/psionic/lib/exec-call-decode-policy.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
+psionic_copy_trust_receipt "$out/psionic-qwen4-serve.trust.json" "$out/psionic-qwen4-cli.trust.json"
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   metal_std="metal3.1"

@@ -7,6 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 coax_dir="$repo/coax"
 if [[ ! -d "$coax_dir" && -d "$repo/vendor/coax/coax" ]]; then coax_dir="$repo/vendor/coax/coax"; fi
@@ -23,8 +24,15 @@ coax_pkg=(--pkg "coax=$coax_lib")
 out="${1:-$repo/psionic/build-deepseek}"
 mkdir -p "$out/obj"
 
-"$coax" metal-compute "$repo/psionic/lib/deepseek/metal-kernels.coax" "${coax_pkg[@]}" --release > "$out/deepseek-kernels.metal"
-"$coax" c "$repo/psionic/lib/deepseek/ds5-coax-bundle.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/deepseek-ds5-coax.h" > "$out/obj/deepseek-ds5-coax.c"
+psionic_coax_emit "$out/deepseek-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/deepseek/metal-kernels.coax" "${coax_pkg[@]}" --release > "$out/deepseek-kernels.metal"
+psionic_coax_emit "$out/deepseek-ds5-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/deepseek/ds5-coax-bundle.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/deepseek-ds5-coax.h" > "$out/obj/deepseek-ds5-coax.c"
+psionic_coax_trust "$out/psionic-deepseek-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/deepseek/quant-recipe.coax" \
+  "$repo/psionic/lib/deepseek/pipeline-tee.coax" \
+  "$repo/psionic/lib/deepseek/flash-split.coax" \
+  "$repo/psionic/lib/deepseek/hot-swap.coax" \
+  "$repo/psionic/lib/model-defaults.coax"
+psionic_copy_trust_receipt "$out/psionic-deepseek-serve.trust.json" "$out/psionic-deepseek-maya-quantize.trust.json"
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   metal_std="metal3.1"

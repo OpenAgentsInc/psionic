@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
@@ -39,9 +40,10 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 # 1. Emit Metal compute kernels + pure-Coax frontend/alignment C library in parallel
 pids=()
-{ printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/cohere-asr/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/cohere-asr-kernels.metal" & pids+=($!)
-"$coax" lib "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/cohere-asr-coax.o" & pids+=($!)
-"$coax" header "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h" & pids+=($!)
+{ printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/cohere-asr-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/cohere-asr/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/cohere-asr-kernels.metal" & pids+=($!)
+psionic_coax_emit "$out/cohere-asr-coax.notes.jsonl" "$coax" lib "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/cohere-asr-coax.o" & pids+=($!)
+psionic_coax_header "$coax" "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h" & pids+=($!)
+psionic_coax_trust "$out/psionic-transcribe-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/cohere-asr/bundle.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 # 2. Compile Objective-C Metal host + C11 runtime + HTTP/CLI server

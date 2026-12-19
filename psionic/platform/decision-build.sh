@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+. psionic/platform/coax-notes-gate.sh
 out="${1:-/tmp/psionic-decision-build}"
 coax="${COAX:-$PWD/coax/bin/coax}"
 cc_bin="${CC:-cc}"
@@ -16,8 +17,9 @@ if [[ "$coax" == "skip" ]]; then
   }
 else
   echo "[1/4] Emitting #authority Coax C library (nemotron-decision.coax)..."
-  "$coax" c psionic/lib/nemotron-decision.coax --library --release \
+  psionic_coax_emit "$out/nemotron-decision.notes.jsonl" "$coax" c psionic/lib/nemotron-decision.coax --library --release \
     --header "$out/nemotron-decision.h" > "$out/nemotron-decision.c"
+  psionic_coax_trust "$out/psionic-decision-serve.trust.json" "$coax" --library -- psionic/lib/nemotron-decision.coax
 fi
 
 if [[ "${EMIT_ONLY:-0}" == "1" ]]; then

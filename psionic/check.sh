@@ -23,6 +23,59 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 coax=${COAX:-$root/coax/bin/coax}
+
+run_pure_verifier_trust_gate() {
+    local pv_units=(
+        psionic/lib/tensor-manifest.coax
+        psionic/lib/tensor-manifest-pq.coax
+        psionic/lib/qwen4/gguf-admit.coax
+        psionic/lib/qwen4/constrained-decode.coax
+    )
+    local pv_unit pv_json
+    for pv_unit in "${pv_units[@]}"; do
+        pv_json=$("$coax" deps "$pv_unit" --library --pkg coax=coax/lib --trust)
+        PV_JSON="$pv_json" python3 - "$pv_unit" <<'PY'
+import json, os, sys
+unit = sys.argv[1]
+doc = json.loads(os.environ["PV_JSON"])
+assert doc.get("schema") == "coax.trust.v1", f"{unit}: unexpected schema {doc.get('schema')!r}"
+summary = doc.get("summary") or {}
+for key in ("foreign_count", "unsafe_count", "wrapping_units"):
+    assert summary.get(key) == 0, f"{unit}: pure-verifier TCB violation summary.{key}={summary.get(key)!r}"
+assert not doc.get("foreign_assumptions"), f"{unit}: unexpected foreign_assumptions"
+assert not doc.get("unsafe_blocks"), f"{unit}: unexpected unsafe_blocks"
+assert not doc.get("arithmetic_exemptions"), f"{unit}: unexpected arithmetic_exemptions"
+for eq in doc.get("equivalent_mutants") or []:
+    assert eq.get("has_reason") is True, f"{unit}:{eq.get('line')}: equivalent mutant in {eq.get('procedure')} missing reason"
+print(
+    f"pure-trust ok: {unit} (roots={summary.get('root_count')}, "
+    f"procs={summary.get('reachable_procedures')}, authority={summary.get('authority_procedures')}, "
+    f"foreign=0, unsafe=0, wrapping=0, eq_mutants={summary.get('equivalent_mutant_count')})"
+)
+PY
+    done
+}
+
+if [[ ${#only[@]} -eq 1 && ( ${only[0]} == pure-trust || ${only[0]} == pure-verifier-trust ) ]]; then
+    run_pure_verifier_trust_gate
+    exit 0
+fi
+if [[ ${#only[@]} -eq 0 ]]; then
+    run_pure_verifier_trust_gate
+else
+    pv_hit=0
+    for pv_item in "${only[@]}"; do
+        pv_norm=${pv_item%.coax}; pv_norm=${pv_norm#psionic/lib/}
+        case "$pv_norm" in
+            pure-trust|pure-verifier-trust|tensor-manifest|tensor-manifest-pq|gguf-admit|qwen4/gguf-admit|constrained-decode|qwen4/constrained-decode|qwen4)
+                pv_hit=1 ;;
+        esac
+    done
+    if [[ $pv_hit -eq 1 ]]; then
+        run_pure_verifier_trust_gate
+    fi
+fi
+
 # Hydrate externalized Psionic fixture blobs from ~/.openagents/assets/sha256/ (#13853, #13844).
 if [[ -x "$root/coax/web/tool.sh" && -f "$root/assets/registry/collections/psionic-fixtures.lock.json" ]]; then
     COAX="$coax" "$root/coax/web/tool.sh" assets-sync --group psionic

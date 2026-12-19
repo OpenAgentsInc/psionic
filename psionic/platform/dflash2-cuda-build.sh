@@ -7,6 +7,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 out="${1:-$repo/psionic/build-dflash2}"
 mkdir -p "$out/obj"
 
@@ -54,8 +55,16 @@ if [[ "$coax" != "skip" ]]; then
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 EOF
 
-  "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
-  "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
+  psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  psionic_coax_trust "$out/psionic-dflash2-bench.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+    "$repo/psionic/lib/qwen4/dflash.coax" \
+    "$repo/psionic/lib/qwen4/gguf-admit.coax" \
+    "$repo/psionic/lib/http-guard.coax" \
+    "$repo/psionic/lib/cache-security.coax" \
+    "$repo/psionic/lib/oaci.coax" \
+    "$repo/psionic/lib/tensor-manifest-pq.coax" \
+    "$repo/psionic/lib/batch-coax.coax"
 else
   [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" ]] || {
     echo "dflash2-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}" >&2

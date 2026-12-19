@@ -285,13 +285,21 @@ CS_HDR_SENTINEL :: (cast(u64) 4294967295 << 32) | cast(u64) 4294967295; // 0xFFF
   #assert !cs_open_chunk(k[..], n[..], 16, 1, 0, box[..], big_p[..]);
 }
 
+cs_refuse :: () -> bool
+  #pure
+  #refusal_only
+  #ensures(!result)
+{
+  return false;
+}
+
 cs_put_u64_le :: (dst: [] u8, off: int, v: u64) #effects(all) {
   for i: 0..<8 {
     dst[off + i] = cast(u8)((v >> cast(u64)(i * 8)) & 255);
   }
 }
 
-cs_get_u64_le :: (src: [] const u8, off: int) -> u64 #effects(all) {
+cs_get_u64_le :: (src: [] const u8, off: int) -> u64 #effects(computes, reads, traps) {
   acc: u64 = 0;
   for i: 0..<8 {
     acc |= (cast(u64) src[off + i]) << cast(u64)(i * 8);
@@ -299,7 +307,11 @@ cs_get_u64_le :: (src: [] const u8, off: int) -> u64 #effects(all) {
   return acc;
 }
 
-cs_chunk_count_for :: (plain_bytes: u64) -> u64 #export_c #effects(all) {
+cs_chunk_count_for :: (plain_bytes: u64) -> u64
+  #export_c
+  #effects(computes, traps)
+  #ensures((old(plain_bytes) == 0) == (result == 0))
+{
   if plain_bytes == 0 { return 0; }
   return ((plain_bytes - 1) / cast(u64) CS_CHUNK_MAX) + 1;
 }
@@ -335,10 +347,15 @@ cs_derive_tenant :: (
   domain: [] const u8,
   out_enc_key: [] u8,
   out_salt_id: [] u64
-) -> bool #export_c #effects(all) {
+) -> bool
+  #export_c
+  #effects(all)
+  #requires(master_key.count >= 0 && domain.count >= 0 && out_enc_key.count >= 0 && out_salt_id.count >= 0)
+  #ensures(!result || (master_key.count == CS_KEY_BYTES && domain.count <= CS_DOMAIN_MAX && out_enc_key.count == CS_KEY_BYTES && out_salt_id.count == 1 && out_salt_id[0] != 0))
+{
   if master_key.count != CS_KEY_BYTES || domain.count > CS_DOMAIN_MAX ||
      out_enc_key.count != CS_KEY_BYTES || out_salt_id.count != 1 {
-    return false;
+    return cs_refuse();
   }
   salt_in: [530] u8;
   pfx := "psionic.domain.v2:";
@@ -371,7 +388,7 @@ cs_seal_header :: (
 ) -> bool #export_c #effects(all) {
   if tenant_key.count != CS_KEY_BYTES || base_nonce.count != CS_NONCE_BYTES ||
      plain_bytes == 0 || out_hdr80.count != CS_HDR_TOTAL {
-    return false;
+    return cs_refuse();
   }
   chunks := cs_chunk_count_for(plain_bytes);
   hdr: [64] u8;
@@ -405,20 +422,20 @@ cs_open_header :: (
 ) -> bool #export_c #effects(all) {
   if tenant_key.count != CS_KEY_BYTES || hdr80.count != CS_HDR_TOTAL ||
      out_meta.count != 2 || out_base_nonce.count != CS_NONCE_BYTES {
-    return false;
+    return cs_refuse();
   }
   magic := "PSQ4ENC2";
   for i: 0..<8 {
-    if hdr80[i] != magic[i] { return false; }
+    if hdr80[i] != magic[i] { return cs_refuse(); }
   }
   if cs_get_u64_le(hdr80, 8) != cast(u64) CS_VERSION_V2 {
-    return false;
+    return cs_refuse();
   }
   plain_bytes := cs_get_u64_le(hdr80, 16);
   chunks      := cs_get_u64_le(hdr80, 24);
   file_salt   := cs_get_u64_le(hdr80, 56);
   if plain_bytes == 0 || chunks != cs_chunk_count_for(plain_bytes) || file_salt != expected_salt_id {
-    return false;
+    return cs_refuse();
   }
   b_nonce: [24] u8;
   for i: 0..<24 { b_nonce[i] = hdr80[32 + i]; }
@@ -434,7 +451,7 @@ cs_open_header :: (
   for i: 0..<16 { box_buf[i] = hdr80[64 + i]; }
   ok := xcp_open(k_buf[..], h_nonce[..], aad_buf[..], box_buf[..], empty_out[0..<0], false); // mutant: equivalent (0-byte plaintext writes 0 bytes for any non-negative output slice)
   for i: 0..<32 { k_buf[i] = 0; } // mutant: equivalent (erases dead local key copy)
-  if !ok { return false; }
+  if !ok { return cs_refuse(); }
   out_meta[0] = plain_bytes;
   out_meta[1] = chunks;
   for i: 0..<24 { out_base_nonce[i] = b_nonce[i]; }
@@ -453,7 +470,7 @@ cs_seal_chunk :: (
   want_len := cs_expected_chunk_len(plain_bytes, chunk_count, chunk_idx);
   if tenant_key.count != CS_KEY_BYTES || base_nonce.count != CS_NONCE_BYTES ||
      want_len == 0 || plain.count != want_len || out_box.count != want_len + CS_TAG_BYTES {
-    return false;
+    return cs_refuse();
   }
   k_buf: [32] u8;
   for i: 0..<32 { k_buf[i] = tenant_key[i]; }
@@ -480,7 +497,7 @@ cs_open_chunk :: (
   want_len := cs_expected_chunk_len(plain_bytes, chunk_count, chunk_idx);
   if tenant_key.count != CS_KEY_BYTES || base_nonce.count != CS_NONCE_BYTES ||
      want_len == 0 || box.count != want_len + CS_TAG_BYTES || out_plain.count != want_len {
-    return false;
+    return cs_refuse();
   }
   k_buf: [32] u8;
   for i: 0..<32 { k_buf[i] = tenant_key[i]; }
@@ -510,12 +527,17 @@ cs_derive_scoped_tenant :: (
   out_enc_key: [] u8,
   out_lookup_key: [] u8,
   out_salt_id: [] u64
-) -> bool #export_c #effects(all) {
+) -> bool
+  #export_c
+  #effects(all)
+  #requires(master_key.count >= 0 && domain.count >= 0 && membership_scope_id.count >= 0)
+  #ensures(!result || (master_key.count == CS_KEY_BYTES && domain.count <= CS_SCOPED_DOM_MAX && membership_scope_id.count <= CS_SCOPE_MAX && old(request_tier) >= 0 && old(request_tier) <= 2 && out_salt_id.count == 1 && out_salt_id[0] != 0))
+{
   if master_key.count != CS_KEY_BYTES || domain.count > CS_SCOPED_DOM_MAX ||
      membership_scope_id.count > CS_SCOPE_MAX || request_tier < 0 || request_tier > 2 ||
      out_enc_key.count != CS_KEY_BYTES || out_lookup_key.count != CS_KEY_BYTES ||
      out_salt_id.count != 1 {
-    return false;
+    return cs_refuse();
   }
   // 17("psionic.scope.v3:") + 1(slen) + scope(<=128) + 1(tier) + 1(priv) + 2(dlen) + dom(<=256) = <= 406 B
   salt_in: [416] u8;
@@ -570,7 +592,7 @@ cs_l3_filename_v3 :: (
   if lookup_key.count != CS_KEY_BYTES || membership_scope_id.count > CS_SCOPE_MAX ||
      request_tier < 0 || request_tier > 2 || chain_hash32.count != 32 ||
      out_hex32.count != CS_L3_NAME_HEX {
-    return false;
+    return cs_refuse();
   }
   // 19 + 1(slen) + 128 + 1 + 1 + 8 + 32 = 190 B
   msg: [192] u8;
@@ -616,7 +638,7 @@ cs_seal_header_v3 :: (
   if tenant_key.count != CS_KEY_BYTES || base_nonce.count != CS_NONCE_BYTES ||
      plain_bytes == 0 || request_tier < 0 || request_tier > 2 ||
      prefix_digest32.count != 32 || out_hdr120.count != CS_HDR_V3_TOTAL {
-    return false;
+    return cs_refuse();
   }
   chunks := cs_chunk_count_for(plain_bytes);
   hdr: [CS_HDR_V3_PLAIN] u8;
@@ -657,18 +679,18 @@ cs_open_header_v3 :: (
   if tenant_key.count != CS_KEY_BYTES || expected_tier < 0 || expected_tier > 2 ||
      hdr120.count != CS_HDR_V3_TOTAL || out_meta.count != 2 ||
      out_base_nonce.count != CS_NONCE_BYTES || out_prefix_digest32.count != 32 {
-    return false;
+    return cs_refuse();
   }
   magic := "PSQ4ENC3";
-  for i: 0..<8 { if hdr120[i] != magic[i] { return false; } }
-  if cs_get_u64_le(hdr120, 8) != cast(u64) CS_VERSION_V3 { return false; }
+  for i: 0..<8 { if hdr120[i] != magic[i] { return cs_refuse(); } }
+  if cs_get_u64_le(hdr120, 8) != cast(u64) CS_VERSION_V3 { return cs_refuse(); }
   plain_bytes := cs_get_u64_le(hdr120, 16);
   chunks      := cs_get_u64_le(hdr120, 24);
   file_salt   := cs_get_u64_le(hdr120, 56);
   want_word   := cast(u64) expected_tier | (ifx expected_private then cast(u64) 256 else cast(u64) 0);
   if plain_bytes == 0 || chunks != cs_chunk_count_for(plain_bytes) ||
      file_salt != expected_salt_id || cs_get_u64_le(hdr120, 64) != want_word {
-    return false;
+    return cs_refuse();
   }
   b_nonce: [24] u8;
   for i: 0..<24 { b_nonce[i] = hdr120[32 + i]; }
@@ -684,7 +706,7 @@ cs_open_header_v3 :: (
   for i: 0..<16 { box_buf[i] = hdr120[CS_HDR_V3_PLAIN + i]; }
   ok := xcp_open(k_buf[..], h_nonce[..], aad_buf[..], box_buf[..], empty_out[0..<0], false); // mutant: equivalent (0-byte plaintext)
   for i: 0..<32 { k_buf[i] = 0; } // mutant: equivalent (erases dead local key copy)
-  if !ok { return false; }
+  if !ok { return cs_refuse(); }
   out_meta[0] = plain_bytes;
   out_meta[1] = chunks;
   for i: 0..<24 { out_base_nonce[i] = b_nonce[i]; }
@@ -861,4 +883,5 @@ cs_open_header_v3 :: (
   #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[0..<1], bn_out[..], pd_out[..]);
   #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[..], bn_out[0..<23], pd_out[..]);
   #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[0..<31]);
+  #assert !cs_refuse();
 }

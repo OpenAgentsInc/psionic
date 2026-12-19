@@ -24,6 +24,13 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#ifdef __APPLE__
+#ifdef __cplusplus
+extern "C" int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
+#else
+extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
+#endif
+#endif
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -919,6 +926,10 @@ typedef struct {
     uint8_t                    release_event_id[32];
     uint8_t                    binding_sig[4321];
     size_t                     binding_sig_len;
+    uint8_t                    trust_sha256[32];
+    int                        has_trust_sha256;
+    uint8_t                    trust_binding_sig[4321];
+    size_t                     trust_binding_sig_len;
     char                      *attestation_evidence_json;
     size_t                     attestation_evidence_len;
 } PsionicOaciCtx;
@@ -1008,6 +1019,90 @@ PSIONIC_SEC_UNUSED static void psionic_oaci_destroy(PsionicOaciCtx *ctx) {
         ctx->attestation_evidence_json = NULL;
     }
     psionic_secure_zero(ctx, sizeof(*ctx));
+}
+
+/* Resolves and SHA-256 hashes a sidecar coax.trust.v1 receipt:
+   - If PSIONIC_TRUST_JSON is set ("off"/"0" disables; otherwise must name a valid coax.trust.v1 file),
+     reads and validates it or fails closed (-1).
+   - Otherwise probes sibling <exe>.trust.json alongside the running executable; returns 1 when
+     present and valid, 0 when absent, or -1 if present on disk but unreadable/corrupt. */
+PSIONIC_SEC_UNUSED static int psionic_resolve_trust_json_sha256(uint8_t out_sha32[32],
+                                                                char *out_path,
+                                                                size_t out_path_cap) {
+    if (!out_sha32) return -1;
+    psionic_secure_zero(out_sha32, 32u);
+    if (out_path && out_path_cap > 0) out_path[0] = '\0';
+
+    char cand[2048];
+    cand[0] = '\0';
+    int explicit_env = 0;
+    const char *env_p = getenv("PSIONIC_TRUST_JSON");
+    if (env_p && env_p[0]) {
+        if (strcmp(env_p, "off") == 0 || strcmp(env_p, "0") == 0) return 0;
+        size_t elen = strlen(env_p);
+        if (elen >= sizeof(cand)) return -1;
+        memcpy(cand, env_p, elen + 1u);
+        explicit_env = 1;
+    } else {
+        char exe_buf[1980];
+        exe_buf[0] = '\0';
+#if defined(__APPLE__)
+        uint32_t bsz = (uint32_t)sizeof(exe_buf);
+        if (_NSGetExecutablePath(exe_buf, &bsz) != 0) exe_buf[0] = '\0';
+#elif defined(_WIN32)
+        DWORD wn = GetModuleFileNameA(NULL, exe_buf, (DWORD)(sizeof(exe_buf) - 1u));
+        if (wn == 0 || wn >= sizeof(exe_buf) - 1u) exe_buf[0] = '\0';
+        else exe_buf[wn] = '\0';
+#else
+        ssize_t rn = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (rn > 0 && (size_t)rn < sizeof(exe_buf)) exe_buf[rn] = '\0';
+        else exe_buf[0] = '\0';
+#endif
+        if (!exe_buf[0]) return 0;
+        int sn = snprintf(cand, sizeof(cand), "%s.trust.json", exe_buf);
+        if (sn <= 0 || (size_t)sn >= sizeof(cand)) return 0;
+        struct stat st;
+        if (stat(cand, &st) != 0) return 0;
+    }
+
+    FILE *fp = fopen(cand, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long fsz = ftell(fp);
+    if (fsz <= 16 || fsz > (16L * 1024L * 1024L) || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    size_t n = (size_t)fsz;
+    char *buf = (char *)malloc(n + 1u);
+    if (!buf) { fclose(fp); return -1; }
+    size_t rd = fread(buf, 1u, n, fp);
+    int ferr = ferror(fp);
+    fclose(fp);
+    if (ferr || rd != n) {
+        free(buf);
+        return -1;
+    }
+    buf[n] = '\0';
+    if (!strstr(buf, "\"schema\"") || !strstr(buf, "\"coax.trust.v1\"")) {
+        free(buf);
+        return explicit_env ? -1 : -1;
+    }
+    coax_string cs = { buf, (int64_t)n };
+    coax_t_S_Digest dg = S_hash(cs);
+    free(buf);
+    if (dg.error != 0) return -1;
+    for (size_t i = 0; i < 8u; i++) {
+        uint32_t w = dg.words.e[i];
+        out_sha32[i * 4u + 0u] = (uint8_t)(w >> 24);
+        out_sha32[i * 4u + 1u] = (uint8_t)(w >> 16);
+        out_sha32[i * 4u + 2u] = (uint8_t)(w >> 8);
+        out_sha32[i * 4u + 3u] = (uint8_t)w;
+    }
+    if (out_path && out_path_cap > 0) {
+        snprintf(out_path, out_path_cap, "%s", cand);
+    }
+    return 1;
 }
 
 PSIONIC_SEC_UNUSED static int psionic_oaci_init_ex(PsionicOaciCtx *ctx,
@@ -1180,7 +1275,107 @@ PSIONIC_SEC_UNUSED static int psionic_oaci_init_ex(PsionicOaciCtx *ctx,
     }
     ctx->binding_sig_len = (size_t)bsig_n;
 
-    if (attestation_evidence_json_opt && attestation_evidence_json_opt[0]) {
+    int tr_rc = psionic_resolve_trust_json_sha256(ctx->trust_sha256, NULL, 0);
+    if (tr_rc < 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+    if (tr_rc > 0) {
+        ctx->has_trust_sha256 = 1;
+        coax_rv_u8 c_tr_rv  = { ctx->trust_sha256, 32 };
+        coax_v_u8  c_tbsig  = { ctx->trust_binding_sig, 4321 };
+        int64_t tbsig_n = oaci_sign_binding_v2_trust_shrincs(
+            c_ep_rv, c_act_pk, c_hw_rv, c_rel_rv, c_mmr_rv, c_lor_rv, c_tr_rv,
+            c_ws, c_sh_st, c_sh_sk_rv, c_tbsig);
+        if (tbsig_n <= 0) {
+            psionic_oaci_destroy(ctx);
+            return -1;
+        }
+        ctx->trust_binding_sig_len = (size_t)tbsig_n;
+    }
+
+    if (ctx->has_trust_sha256) {
+        char trust_hex[65];
+        char tbsig_b64[5800];
+        psionic_hex_encode_bytes(ctx->trust_sha256, 32u, trust_hex);
+        if (psionic_b64_encode_buf(ctx->trust_binding_sig, ctx->trust_binding_sig_len,
+                                   tbsig_b64, sizeof(tbsig_b64)) == 0u) {
+            psionic_oaci_destroy(ctx);
+            return -1;
+        }
+        const char *ev_in = (attestation_evidence_json_opt && attestation_evidence_json_opt[0])
+                          ? attestation_evidence_json_opt : NULL;
+        if (ev_in && !strstr(ev_in, "\"trust_sha256\"")) {
+            size_t ev_len = strlen(ev_in);
+            size_t end_trim = ev_len;
+            while (end_trim > 0 && isspace((unsigned char)ev_in[end_trim - 1u])) end_trim--;
+            if (end_trim >= 2u && ev_in[0] == '{' && ev_in[end_trim - 1u] == '}') {
+                size_t inner_trim = end_trim - 1u;
+                while (inner_trim > 1u && isspace((unsigned char)ev_in[inner_trim - 1u])) inner_trim--;
+                int empty_obj = (inner_trim == 1u) ? 1 : 0;
+                size_t cap = end_trim + 6144u;
+                char *merged = (char *)malloc(cap);
+                if (!merged) {
+                    psionic_oaci_destroy(ctx);
+                    return -1;
+                }
+                int wn = snprintf(merged, cap,
+                    "%.*s%s\"trust_manifest_schema\":\"coax.trust.v1\","
+                    "\"trust_sha256\":\"%s\","
+                    "\"trust_binding_domain\":\"openagents.att.v2.trust\","
+                    "\"trust_binding_sig_alg\":2,"
+                    "\"trust_binding_signature_b64\":\"%s\"}",
+                    (int)(end_trim - 1u), ev_in, empty_obj ? "" : ",",
+                    trust_hex, tbsig_b64);
+                if (wn <= 0 || (size_t)wn >= cap) {
+                    free(merged);
+                    psionic_oaci_destroy(ctx);
+                    return -1;
+                }
+                ctx->attestation_evidence_json = merged;
+                ctx->attestation_evidence_len = (size_t)wn;
+            } else {
+                ctx->attestation_evidence_json = (char *)malloc(ev_len + 1u);
+                if (!ctx->attestation_evidence_json) {
+                    psionic_oaci_destroy(ctx);
+                    return -1;
+                }
+                memcpy(ctx->attestation_evidence_json, ev_in, ev_len + 1u);
+                ctx->attestation_evidence_len = ev_len;
+            }
+        } else if (ev_in) {
+            size_t ev_len = strlen(ev_in);
+            ctx->attestation_evidence_json = (char *)malloc(ev_len + 1u);
+            if (!ctx->attestation_evidence_json) {
+                psionic_oaci_destroy(ctx);
+                return -1;
+            }
+            memcpy(ctx->attestation_evidence_json, ev_in, ev_len + 1u);
+            ctx->attestation_evidence_len = ev_len;
+        } else {
+            size_t cap = 6144u;
+            char *auto_ev = (char *)malloc(cap);
+            if (!auto_ev) {
+                psionic_oaci_destroy(ctx);
+                return -1;
+            }
+            int wn = snprintf(auto_ev, cap,
+                "{\"schema\":\"openagents.att.v2.trust\","
+                "\"trust_manifest_schema\":\"coax.trust.v1\","
+                "\"trust_sha256\":\"%s\","
+                "\"trust_binding_domain\":\"openagents.att.v2.trust\","
+                "\"trust_binding_sig_alg\":2,"
+                "\"trust_binding_signature_b64\":\"%s\"}",
+                trust_hex, tbsig_b64);
+            if (wn <= 0 || (size_t)wn >= cap) {
+                free(auto_ev);
+                psionic_oaci_destroy(ctx);
+                return -1;
+            }
+            ctx->attestation_evidence_json = auto_ev;
+            ctx->attestation_evidence_len = (size_t)wn;
+        }
+    } else if (attestation_evidence_json_opt && attestation_evidence_json_opt[0]) {
         size_t ev_len = strlen(attestation_evidence_json_opt);
         ctx->attestation_evidence_json = (char *)malloc(ev_len + 1u);
         if (!ctx->attestation_evidence_json) {

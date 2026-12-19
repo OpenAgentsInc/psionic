@@ -12,10 +12,11 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 compiler=${COAX:-$PWD/coax/bin/coax}
 [[ -x $compiler ]] || { echo 'Build the compiler first: coax/build.sh' >&2; exit 2; }
+. psionic/platform/coax-notes-gate.sh
 flags=()
 opt=-O0
 if [[ $mode == release ]]; then flags+=(--release); opt=-O2; fi
-"$compiler" c psionic/lib/residual-mlp-experiment.coax --library "${flags[@]}" --header "$out/residual.h" > "$out/residual.c"
+psionic_coax_emit "$out/residual-mlp.notes.jsonl" "$compiler" c psionic/lib/residual-mlp-experiment.coax --library "${flags[@]+"${flags[@]}"}" --header "$out/residual.h" > "$out/residual.c"
 checks=()
 if [[ $sanitize == 1 ]]; then checks+=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
 "${COAX_CC:-cc}" -std=c11 "$opt" -g -ffp-contract=off "${checks[@]}" -I"$out" \

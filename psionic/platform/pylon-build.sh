@@ -17,6 +17,7 @@ out=$1 native=$2
 coax=${COAX:-$PWD/coax/bin/coax}
 cc=${COAX_CC:-cc}
 . coax/platform/tls-env.sh
+. psionic/platform/coax-notes-gate.sh
 mkdir -p "$out"
 flags=(-std=c11 -O1 -g -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable)
 if [[ $native == sanitized ]]; then flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
@@ -25,9 +26,16 @@ if [[ ${3:-} == --test-trust ]]; then trust=(-DCXTLS_TEST_TRUST); fi
 # event_sign.coax (sf_carry's precomputed tables), event.coax and nip44-key.coax
 # pass the default compile-time work bound (as coax/tests/nostr/schnorr_sign.py); the bound is raised,
 # not the program changed.
-"$coax" c psionic/lib/pylon/run.coax --run-steps 250000000 > "$out/pylon.c"
+psionic_coax_emit "$out/pylon.notes.jsonl" "$coax" c psionic/lib/pylon/run.coax --run-steps 250000000 > "$out/pylon.c"
 # entropy-native.c includes the policy's header; the policy itself is in the program.
-"$coax" c coax/lib/crypto/entropy.coax --library --header "$out/entropy-policy.h" > /dev/null
+psionic_coax_emit "$out/entropy-policy.notes.jsonl" "$coax" c coax/lib/crypto/entropy.coax --library --header "$out/entropy-policy.h" > /dev/null
+psionic_coax_trust "$out/pylon.trust.json" "$coax" --library -- \
+    psionic/lib/pylon/host-serve.coax \
+    psionic/lib/pylon/decision.coax \
+    psionic/lib/pylon/beacon.coax \
+    psionic/lib/pylon/selfcheck.coax \
+    psionic/lib/pylon/queue.coax \
+    psionic/lib/pylon/relays.coax
 "$cc" "${flags[@]}" -Dmain=coax_pylon_main -c "$out/pylon.c" -o "$out/pylon.o"
 # shellcheck disable=SC2086
 "$cc" "${flags[@]}" "${trust[@]}" $CXTLS_CFLAGS -I"$out" -Icoax/platform psionic/platform/pylon-host.c coax/platform/socket-native.c \

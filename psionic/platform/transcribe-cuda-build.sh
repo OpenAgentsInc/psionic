@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
@@ -35,9 +36,10 @@ out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
 pids=()
-"$coax" cuda "$repo/psionic/lib/cohere-asr/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/cohere-asr-kernels-cuda.cu" & pids+=($!)
-"$coax" lib "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/cohere-asr-coax.o" & pids+=($!)
-"$coax" header "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h" & pids+=($!)
+psionic_coax_emit "$out/cohere-asr-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/cohere-asr/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/cohere-asr-kernels-cuda.cu" & pids+=($!)
+psionic_coax_emit "$out/cohere-asr-coax.notes.jsonl" "$coax" lib "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/cohere-asr-coax.o" & pids+=($!)
+psionic_coax_header "$coax" "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h" & pids+=($!)
+psionic_coax_trust "$out/psionic-transcribe-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/cohere-asr/bundle.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then

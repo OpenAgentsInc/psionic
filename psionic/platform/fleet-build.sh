@@ -11,11 +11,18 @@ coax=${COAX:-$PWD/coax/bin/coax}
 cc=${COAX_CC:-cc}
 host=${FLEET_HOST:-psionic/platform/fleet-host.c}
 . coax/platform/tls-env.sh
+. psionic/platform/coax-notes-gate.sh
 mkdir -p "$out"
 flags=(-std=c11 -O1 -g -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable)
 if [[ $native == sanitized ]]; then flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
-"$coax" c psionic/lib/fleet/run.coax --run-steps 250000000 > "$out/fleet.c"
-"$coax" c coax/lib/crypto/entropy.coax --library --header "$out/entropy-policy.h" > /dev/null
+psionic_coax_emit "$out/fleet.notes.jsonl" "$coax" c psionic/lib/fleet/run.coax --run-steps 250000000 > "$out/fleet.c"
+psionic_coax_emit "$out/entropy-policy.notes.jsonl" "$coax" c coax/lib/crypto/entropy.coax --library --header "$out/entropy-policy.h" > /dev/null
+psionic_coax_trust "$out/psionic-fleet.trust.json" "$coax" --library -- \
+  psionic/lib/fleet/service.coax \
+  psionic/lib/fleet/protocol.coax \
+  psionic/lib/fleet/policy.coax \
+  psionic/lib/fleet/dlb-route.coax \
+  psionic/lib/fleet/discovery.coax
 "$cc" "${flags[@]}" -Dmain=coax_fleet_main -c "$out/fleet.c" -o "$out/fleet.o"
 # shellcheck disable=SC2086
 "$cc" "${flags[@]}" $CXTLS_CFLAGS -I"$out" -Icoax/platform "$host" coax/platform/socket-native.c \

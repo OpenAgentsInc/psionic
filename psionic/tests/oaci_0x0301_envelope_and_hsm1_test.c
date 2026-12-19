@@ -746,6 +746,79 @@ int main(void) {
         buf_free(&env_b64); buf_free(&wire); buf_free(&hdrs); buf_free(&sse);
     }
 
+    /* 7. Verify coax.trust.v1 (.trust.json) SHA-256 auto-binding into openagents.att.v2.trust */
+    {
+        char trust_path[256], bad_trust_path[256];
+        snprintf(trust_path, sizeof(trust_path), "/tmp/psionic-oaci-trust-%d.trust.json", (int)getpid());
+        snprintf(bad_trust_path, sizeof(bad_trust_path), "/tmp/psionic-oaci-bad-trust-%d.trust.json", (int)getpid());
+        const char *trust_doc =
+            "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"coax0 0.53.0\",\"sha256\":\"deadbeef\"},"
+            "\"summary\":{\"root_count\":1,\"reachable_procedures\":4,\"authority_procedures\":4,"
+            "\"foreign_count\":0,\"unsafe_count\":0,\"wrapping_units\":0,\"equivalent_mutant_count\":0}}\n";
+        FILE *tf = fopen(trust_path, "wb");
+        CHECK(tf != NULL);
+        CHECK(fwrite(trust_doc, 1u, strlen(trust_doc), tf) == strlen(trust_doc));
+        fclose(tf);
+
+        FILE *bf = fopen(bad_trust_path, "wb");
+        CHECK(bf != NULL);
+        const char *bad_doc = "{\"schema\":\"wrong.v0\"}\n";
+        CHECK(fwrite(bad_doc, 1u, strlen(bad_doc), bf) == strlen(bad_doc));
+        fclose(bf);
+
+        /* Corrupt PSIONIC_TRUST_JSON must fail closed */
+        PsionicOaciCtx tctx;
+        memset(&tctx, 0, sizeof(tctx));
+        CHECK(setenv("PSIONIC_TRUST_JSON", bad_trust_path, 1) == 0);
+        CHECK(psionic_oaci_init_ex(&tctx, 2, 0x0301u, mmr, NULL, rel_id, "{\"v\":\"openagents.att.v2\"}", 4096, 32768) != 0);
+
+        /* Valid PSIONIC_TRUST_JSON hashes receipt, signs openagents.att.v2.trust under SHRINCS, and binds into evidence JSON */
+        CHECK(setenv("PSIONIC_TRUST_JSON", trust_path, 1) == 0);
+        CHECK(psionic_oaci_init_ex(&tctx, 2, 0x0301u, mmr, NULL, rel_id, "{\"v\":\"openagents.att.v2\"}", 4096, 32768) == 0);
+        CHECK(tctx.has_trust_sha256 == 1 && tctx.trust_binding_sig_len == 659u);
+        CHECK(tctx.attestation_evidence_json != NULL);
+        CHECK(strstr(tctx.attestation_evidence_json, "\"v\":\"openagents.att.v2\"") != NULL);
+        CHECK(strstr(tctx.attestation_evidence_json, "\"trust_manifest_schema\":\"coax.trust.v1\"") != NULL);
+        CHECK(strstr(tctx.attestation_evidence_json, "\"trust_binding_domain\":\"openagents.att.v2.trust\"") != NULL);
+
+        char *ts_hex = js_get_str_alloc(tctx.attestation_evidence_json,
+                                        tctx.attestation_evidence_json + tctx.attestation_evidence_len,
+                                        "trust_sha256");
+        char *tbs_b64 = js_get_str_alloc(tctx.attestation_evidence_json,
+                                         tctx.attestation_evidence_json + tctx.attestation_evidence_len,
+                                         "trust_binding_signature_b64");
+        CHECK(ts_hex != NULL && tbs_b64 != NULL);
+        uint8_t parsed_tsha[32], parsed_tbsig[4321];
+        size_t parsed_tbsig_len = 0;
+        CHECK(psionic_hex_decode_exact(ts_hex, parsed_tsha, 32u) == 0);
+        CHECK(memcmp(parsed_tsha, tctx.trust_sha256, 32u) == 0);
+        CHECK(psionic_b64_decode_buf(tbs_b64, strlen(tbs_b64), parsed_tbsig, sizeof(parsed_tbsig), &parsed_tbsig_len) == 0);
+        CHECK(parsed_tbsig_len == tctx.trust_binding_sig_len);
+
+        coax_t_SlhDsaWork tws;
+        coax_v_t_SlhDsaWork c_tws = { &tws, 1 };
+        coax_rv_u8 c_ep  = { tctx.endpoint_id_pk, 32 };
+        coax_rv_u8 c_kpk = { tctx.kem_ortho_pub, 8837 };
+        coax_rv_u8 c_hpk = { tctx.hw_psk_pk, 65 };
+        coax_rv_u8 c_rel = { tctx.release_event_id, 32 };
+        coax_rv_u8 c_mmr = { tctx.cfg.loaded_model_merkle_root.e, 32 };
+        coax_rv_u8 c_lor = { tctx.cfg.loaded_lora_sha256.e, 32 };
+        coax_rv_u8 c_tr  = { parsed_tsha, 32 };
+        coax_rv_u8 c_spk = { tctx.shrincs_pk, 32 };
+        coax_rv_u8 c_sig = { parsed_tbsig, (int64_t)parsed_tbsig_len };
+        CHECK(oaci_verify_binding_v2_trust_shrincs(c_ep, c_kpk, c_hpk, c_rel, c_mmr, c_lor, c_tr, c_tws, c_spk, c_sig));
+
+        parsed_tsha[0] ^= 1u;
+        CHECK(!oaci_verify_binding_v2_trust_shrincs(c_ep, c_kpk, c_hpk, c_rel, c_mmr, c_lor, c_tr, c_tws, c_spk, c_sig));
+
+        free(ts_hex);
+        free(tbs_b64);
+        psionic_oaci_destroy(&tctx);
+        unsetenv("PSIONIC_TRUST_JSON");
+        unlink(trust_path);
+        unlink(bad_trust_path);
+    }
+
     q4_atomic_store_int(&sv_0.stop_flag, 1);
     q4_atomic_store_int(&sv_1.stop_flag, 1);
     q4_atomic_store_int(&sv_ref.stop_flag, 1);

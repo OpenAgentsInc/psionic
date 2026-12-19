@@ -72,6 +72,11 @@ oaci_att_ctx :: (out17: [] u8) #effects(all) {
   for i: 0..<17 { out17[i] = s[i]; }
 }
 
+oaci_att_trust_ctx :: (out23: [] u8) #effects(all) {
+  s := "openagents.att.v2.trust";
+  for i: 0..<23 { out23[i] = s[i]; }
+}
+
 oaci_copy_ctx255 :: (ctx: [] const u8, out255: [] u8) -> bool #effects(all) {
   if ctx.count > 255 || out255.count < ctx.count { return false; }
   for i: 0..<ctx.count { out255[i] = ctx[i]; }
@@ -222,6 +227,50 @@ oaci_verify_binding_v2_slhdsa :: (
   return oaci_verify_digest_slhdsa(slh_alg, ws, pk, digest[..], ctx[..], sig);
 }
 
+oaci_sign_binding_v2_trust_slhdsa :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  sk: [] const u8,
+  out_sig: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_sign_digest_slhdsa(slh_alg, ws, sk, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_binding_v2_trust_slhdsa :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  pk: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_verify_digest_slhdsa(slh_alg, ws, pk, digest[..], ctx[..], sig);
+}
+
 // ---------------------------------------------------------------------------
 // Hash-Only SHRINCS Sign & Verify (`OACI_SIG_HASH_SHRINCS = 0x02`)
 // ---------------------------------------------------------------------------
@@ -356,6 +405,49 @@ oaci_verify_binding_v2_shrincs :: (
   return oaci_verify_digest_shrincs(ws, pk32, digest[..], ctx[..], sig);
 }
 
+oaci_sign_binding_v2_trust_shrincs :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  ws: [] SlhDsaWork,
+  st: [] ShrincsState,
+  sk80: [] const u8,
+  out_sig: [] u8
+) -> int #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return 0;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_sign_digest_shrincs(ws, st, sk80, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_binding_v2_trust_shrincs :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  ws: [] SlhDsaWork,
+  pk32: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_verify_digest_shrincs(ws, pk32, digest[..], ctx[..], sig);
+}
+
 // ---------------------------------------------------------------------------
 // Hybrid P-256 + ML-DSA-87 Sign & Verify (`OACI_SIG_HYBRID_P256_MLDSA87 = 0x03`)
 // ---------------------------------------------------------------------------
@@ -485,6 +577,50 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   return oaci_verify_digest_hybrid_mldsa87(ws, p256_pk65, mldsa_pk2592, digest[..], ctx[..], sig4691);
 }
 
+oaci_sign_binding_v2_trust_hybrid_mldsa87 :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  ws: [] MlDsaWork,
+  p256_sk32: [] const u8,
+  mldsa_sk4896: [] const u8,
+  out_sig4691: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_sign_digest_hybrid_mldsa87(ws, p256_sk32, mldsa_sk4896, digest[..], ctx[..], out_sig4691);
+}
+
+oaci_verify_binding_v2_trust_hybrid_mldsa87 :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  trust_sha256_32: [] const u8,
+  ws: [] MlDsaWork,
+  p256_pk65: [] const u8,
+  mldsa_pk2592: [] const u8,
+  sig4691: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_trust_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, trust_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [23] u8;
+  oaci_att_trust_ctx(ctx[..]);
+  return oaci_verify_digest_hybrid_mldsa87(ws, p256_pk65, mldsa_pk2592, digest[..], ctx[..], sig4691);
+}
+
 // ---------------------------------------------------------------------------
 // #test Authority Checks
 // ---------------------------------------------------------------------------
@@ -521,10 +657,11 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, OACI_FAMILY_HASH_SYMMETRIC, OACI_SIG_HASH_SHRINCS);
 
   // Context helper exact bytes & 255-byte copy boundary checks
-  u_ctx: [24] u8; a_ctx: [17] u8;
-  oaci_usage_ctx(u_ctx[..]); oaci_att_ctx(a_ctx[..]);
+  u_ctx: [24] u8; a_ctx: [17] u8; at_ctx: [23] u8;
+  oaci_usage_ctx(u_ctx[..]); oaci_att_ctx(a_ctx[..]); oaci_att_trust_ctx(at_ctx[..]);
   #assert u_ctx[0] == 'o' && u_ctx[23] == '1';
   #assert a_ctx[0] == 'o' && a_ctx[16] == '2';
+  #assert at_ctx[0] == 'o' && at_ctx[17] == '.' && at_ctx[22] == 't';
   c_in: [256] u8; c_out: [256] u8;
   for i: 0..<256 { c_in[i] = cast,trunc(u8) (i + 1); }
   #assert !oaci_copy_ctx255(c_in[..], c_out[..]);
@@ -607,6 +744,12 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   #assert !oaci_verify_binding_v2_shrincs(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], sws[..], sh_pk[..], sh_sig[..]);
   #assert !oaci_sign_binding_v2_hybrid_mldsa87(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], mws[..], sig_sk[..], m_sk[..], h_sig[..]);
   #assert !oaci_verify_binding_v2_hybrid_mldsa87(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], mws[..], sig_pk[..], m_pk[..], h_sig[..]);
+  #assert !oaci_sign_binding_v2_trust_slhdsa(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], SLH_ALG_SHA2_128F, sws[..], slh_sk[..], slh_sig[..]);
+  #assert !oaci_verify_binding_v2_trust_slhdsa(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], SLH_ALG_SHA2_128F, sws[..], slh_pk[..], slh_sig[..]);
+  #assert oaci_sign_binding_v2_trust_shrincs(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], sws[..], sst[..], sh_sk[..], sh_sig[..]) == 0;
+  #assert !oaci_verify_binding_v2_trust_shrincs(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], sws[..], sh_pk[..], sh_sig[..]);
+  #assert !oaci_sign_binding_v2_trust_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], mws[..], sig_sk[..], m_sk[..], h_sig[..]);
+  #assert !oaci_verify_binding_v2_trust_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], ep[..], ep[..], ep[..], ep[..], mws[..], sig_pk[..], m_pk[..], h_sig[..]);
 }
 
 #test "P-256 blind_usage sign and verify round-trip and tamper rejection" #steps 500000000 #traversal 260000000 {
@@ -687,6 +830,17 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   u_ctx: [24] u8; oaci_usage_ctx(u_ctx[..]);
   #assert !oaci_verify_digest_shrincs(ws[..], pk32[..], b_dig[..], u_ctx[..], sig[0..<n2]);
 
+  // openagents.att.v2.trust (.trust.json SHA-256) binding under SHRINCS + domain separation against att.v2
+  tr_h: [32] u8; for i: 0..<32 { tr_h[i] = cast(u8) (i + 21); }
+  nt := oaci_sign_binding_v2_trust_shrincs(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], ws[..], st[..], sk80[..], sig[..]);
+  #assert nt == SHRINCS_STATEFUL_SIG_BYTES;
+  #assert oaci_verify_binding_v2_trust_shrincs(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], ws[..], pk32[..], sig[0..<nt]);
+  tr_bad := tr_h; tr_bad[0] ^= 1;
+  #assert !oaci_verify_binding_v2_trust_shrincs(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_bad[..], ws[..], pk32[..], sig[0..<nt]);
+  bt_dig: [32] u8; #assert oaci_binding_v2_trust_digest(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], bt_dig[..]);
+  a_ctx: [17] u8; oaci_att_ctx(a_ctx[..]);
+  #assert !oaci_verify_digest_shrincs(ws[..], pk32[..], bt_dig[..], a_ctx[..], sig[0..<nt]);
+
   // Tainted backup state falls back to 4,321 B stateless SHRINCS path
   #assert shrincs_state_mark_restored(st[..]);
   n3 := oaci_sign_blind_usage_shrincs(u, ws[..], st[..], sk80[..], sig[..]);
@@ -727,6 +881,11 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   #assert oaci_verify_binding_v2_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], p_pk[..], m_pk[..], sig[..]);
   ep_bad := ep; ep_bad[0] ^= 1;
   #assert !oaci_verify_binding_v2_hybrid_mldsa87(ep_bad[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], p_pk[..], m_pk[..], sig[..]);
+  tr_h: [32] u8; for i: 0..<32 { tr_h[i] = cast(u8) (i + 31); }
+  #assert oaci_sign_binding_v2_trust_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], ws[..], p_sk[..], m_sk[..], sig[..]);
+  #assert oaci_verify_binding_v2_trust_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], ws[..], p_pk[..], m_pk[..], sig[..]);
+  tr_bad := tr_h; tr_bad[31] ^= 1;
+  #assert !oaci_verify_binding_v2_trust_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_bad[..], ws[..], p_pk[..], m_pk[..], sig[..]);
 }
 
 #test "SLH-DSA hash-only blind_usage & openagents.att.v2 sign/verify round-trip and tamper refusal" #steps 3000000000 {
@@ -755,4 +914,9 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   #assert oaci_verify_binding_v2_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
   ep_bad := ep; ep_bad[0] ^= 1;
   #assert !oaci_verify_binding_v2_slhdsa(ep_bad[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
+  tr_h: [32] u8; for i: 0..<32 { tr_h[i] = cast(u8) (i + 41); }
+  #assert oaci_sign_binding_v2_trust_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], SLH_ALG_SHA2_128F, ws[..], sk64[..], sig[..]);
+  #assert oaci_verify_binding_v2_trust_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_h[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
+  tr_bad := tr_h; tr_bad[0] ^= 1;
+  #assert !oaci_verify_binding_v2_trust_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], tr_bad[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
 }

@@ -8,6 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
@@ -53,9 +54,10 @@ if [[ "$os_name" == "Darwin" ]]; then
 
   # 1. Emit Metal compute kernels + pure-Coax admission/Whisper frontend library in parallel
   pids=()
-  { printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/csm/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/csm-kernels.metal" & pids+=($!)
-  "$coax" lib "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/csm-coax.o" & pids+=($!)
-  "$coax" header "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" > "$out/obj/csm-coax.h" & pids+=($!)
+  { printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/csm-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/csm/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/csm-kernels.metal" & pids+=($!)
+  psionic_coax_emit "$out/csm-coax.notes.jsonl" "$coax" lib "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/csm-coax.o" & pids+=($!)
+  psionic_coax_header "$coax" "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" > "$out/obj/csm-coax.h" & pids+=($!)
+  psionic_coax_trust "$out/psionic-csm-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/csm/bundle.coax" & pids+=($!)
   for p in "${pids[@]}"; do wait "$p"; done
 
   if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
@@ -89,8 +91,9 @@ if [[ "$os_name" == "Darwin" ]]; then
 else
   cc_bin="${CC:-cc}"
   if [[ -n "$coax" && -x "$coax" ]]; then
-    "$coax" lib "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/csm-coax.o"
-    "$coax" header "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" > "$out/obj/csm-coax.h"
+    psionic_coax_emit "$out/csm-coax.notes.jsonl" "$coax" lib "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/csm-coax.o"
+    psionic_coax_header "$coax" "$repo/psionic/lib/csm/bundle.coax" "${coax_pkg[@]}" > "$out/obj/csm-coax.h"
+    psionic_coax_trust "$out/psionic-csm-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/csm/bundle.coax"
   else
     "$cc_bin" -std=c11 -O2 -ffp-contract=off -fwrapv -w -c "$out/obj/csm-coax.c" -o "$out/obj/csm-coax.o"
   fi

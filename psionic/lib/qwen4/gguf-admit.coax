@@ -96,6 +96,9 @@ qwen4_two_shard_35b :: ()->Qwen4ShardInput #effects(all) {
     pn:=qwen4_admit_gguf(3,true,qwen4_single_shard_35b(),hp_nople);
     #assert pn.status==Qwen4AdmitStatus.ok && !pn.ple_enabled && pn.ple_n_heads==0 && pn.indexer_kpool==0;
     #assert pn.ple_min_rows==0 && pn.ple_embd_token==0 && pn.ple_layer==-1;
+    #assert qwen4_refuse_gguf(Qwen4AdmitStatus.bad_arch).status==Qwen4AdmitStatus.bad_arch;
+    #assert qwen4_refuse_tensor_extent()==Qwen4AdmitStatus.bad_tensor_extent;
+    #assert qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_pre)==Qwen4VocabAdmitStatus.bad_pre;
 }
 
 #test "refuses invalid GGUF version, architecture, and single/multi-shard split mismatches" {
@@ -369,7 +372,33 @@ qwen4_two_shard_35b :: ()->Qwen4ShardInput #effects(all) {
     }
 }
 
-qwen4_admit_shards :: (s:Qwen4ShardInput)->int #effects(all) {
+qwen4_refuse_gguf :: (st:Qwen4AdmitStatus)->Qwen4AdmitPlan
+    #pure
+    #refusal_only
+    #requires(st!=Qwen4AdmitStatus.ok)
+    #ensures(result.status==st && result.n_layer_trunk==0 && result.n_layer_all==0 && !result.ple_enabled && result.total_tensors==0)
+{
+    return Qwen4AdmitPlan.{status=st};
+}
+
+qwen4_refuse_tensor_extent :: ()->Qwen4AdmitStatus
+    #pure
+    #refusal_only
+    #ensures(result==Qwen4AdmitStatus.bad_tensor_extent)
+{
+    return Qwen4AdmitStatus.bad_tensor_extent;
+}
+
+qwen4_refuse_vocab :: (st:Qwen4VocabAdmitStatus)->Qwen4VocabAdmitStatus
+    #pure
+    #refusal_only
+    #requires(st!=Qwen4VocabAdmitStatus.ok)
+    #ensures(result==st)
+{
+    return st;
+}
+
+qwen4_admit_shards :: (s:Qwen4ShardInput)->int #effects(computes, traps) {
     if s.shard_count>QWEN4_MAX_SHARDS || s.expected_split_tensors<0 {
         return 0;
     }
@@ -394,80 +423,92 @@ qwen4_admit_shards :: (s:Qwen4ShardInput)->int #effects(all) {
     return total;
 }
 
-qwen4_admit_tensor_extent :: (data_offset:int,rel_offset:int,nbytes:int,file_size:int,header_only:bool)->Qwen4AdmitStatus #export_c #effects(all) {
+qwen4_admit_tensor_extent :: (data_offset:int,rel_offset:int,nbytes:int,file_size:int,header_only:bool)->Qwen4AdmitStatus
+    #export_c
+    #effects(computes, traps)
+    #requires(QWEN4_MAX_MEMORY_BYTES>64)
+    #ensures(result!=Qwen4AdmitStatus.ok || (old(data_offset)>=64 && old(rel_offset)>=0 && old(nbytes)>=1 && old(file_size)>=old(data_offset) && (old(header_only) || old(data_offset)+old(rel_offset)+old(nbytes)<=old(file_size))))
+{
     if data_offset<64 || data_offset>QWEN4_MAX_MEMORY_BYTES ||
        rel_offset<0 || rel_offset>QWEN4_MAX_MEMORY_BYTES ||
        nbytes<1 || nbytes>QWEN4_MAX_MEMORY_BYTES || file_size<data_offset {
-        return Qwen4AdmitStatus.bad_tensor_extent;
+        return qwen4_refuse_tensor_extent();
     }
     if !header_only && data_offset+rel_offset+nbytes>file_size {
-        return Qwen4AdmitStatus.bad_tensor_extent;
+        return qwen4_refuse_tensor_extent();
     }
     return Qwen4AdmitStatus.ok;
 }
 
-qwen4_admit_gguf :: (gguf_version:int,arch_is_qwen4exp:bool,shards:Qwen4ShardInput,hp:Qwen4Hparams)->Qwen4AdmitPlan #export_c #effects(all) {
+qwen4_admit_gguf :: (gguf_version:int,arch_is_qwen4exp:bool,shards:Qwen4ShardInput,hp:Qwen4Hparams)->Qwen4AdmitPlan
+    #export_c
+    #effects(all)
+    #requires(QWEN4_MAX_SHARDS==16 && QWEN4_MAX_LAYERS==64)
+    #ensures(result.status!=Qwen4AdmitStatus.ok || (old(gguf_version)==3 && old(arch_is_qwen4exp) && result.n_layer_trunk==old(hp.n_layer) && result.n_layer_all==old(hp.n_layer)+old(hp.n_layer_nextn) && result.total_tensors>=1))
+    #ensures(result.status==Qwen4AdmitStatus.ok || (result.n_layer_trunk==0 && result.n_layer_all==0 && !result.ple_enabled && result.total_tensors==0))
+    #ensures(!result.ple_enabled || (result.status==Qwen4AdmitStatus.ok && result.ple_n_heads>=1 && result.ple_n_heads<=32 && result.ple_min_rows>=1 && result.ple_min_rows<=QWEN4_INT32_MAX))
+{
     if gguf_version!=3 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_gguf_version};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_gguf_version);
     }
     if !arch_is_qwen4exp {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_arch};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_arch);
     }
     total_tensors:=qwen4_admit_shards(shards);
     if total_tensors==0 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_shards};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_shards);
     }
     if hp.n_layer<1 || hp.n_layer_nextn<0 || hp.n_layer_nextn>1 || hp.n_layer+hp.n_layer_nextn>QWEN4_MAX_LAYERS {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_layers};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_layers);
     }
     n_layer_all:=hp.n_layer+hp.n_layer_nextn;
     if hp.context_length<1 || hp.n_embd<1 || hp.n_vocab<1 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_dims};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_dims);
     }
     if hp.n_head<1 || hp.n_head_kv<1 || hp.n_head%hp.n_head_kv!=0 || hp.key_length<1 || hp.value_length!=hp.key_length {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_attn};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_attn);
     }
     if hp.rope_dim<2 || hp.rope_dim%2!=0 || hp.rope_dim>hp.key_length ||
        hp.rope_sections[0]<0 || hp.rope_sections[1]<0 || hp.rope_sections[2]<0 || hp.rope_sections[3]<0 ||
        2*(hp.rope_sections[0]+hp.rope_sections[1]+hp.rope_sections[2]+hp.rope_sections[3])!=hp.rope_dim {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_rope};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_rope);
     }
     if hp.ssm_conv_kernel<1 || hp.ssm_state_size<1 || hp.ssm_group_count<1 || hp.ssm_dt_rank<1 ||
        hp.ssm_inner_size<1 || hp.ssm_dt_rank%hp.ssm_group_count!=0 || hp.ssm_state_size*hp.ssm_dt_rank!=hp.ssm_inner_size {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ssm};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ssm);
     }
     if hp.n_expert<0 || hp.n_ff_exp<1 || hp.n_ff_shexp<0 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_moe};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_moe);
     }
     if hp.n_expert>0 && (hp.n_expert_used<1 || hp.n_expert_used>hp.n_expert) {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_moe};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_moe);
     }
     if hp.hc_count<=1 || hp.hc_count>16 || hp.hc_lowrank<1 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_hc};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_hc);
     }
     if hp.indexer_head_count<1 || hp.indexer_key_length<1 || hp.indexer_top_k<1 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_indexer};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_indexer);
     }
 
     for il:hp.n_layer..<n_layer_all {
         if hp.is_recurrent[il] {
-            return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_mtp};
+            return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_mtp);
         }
     }
 
     kpool:=0;
     for il:0..<n_layer_all {
         r:=hp.compress_ratios[il];
-        if r<0 {return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_compress_ratio};}
+        if r<0 {return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_compress_ratio);}
         if r==0 {continue;}
-        if hp.is_recurrent[il] {return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_compress_ratio};}
-        if r==1 || hp.indexer_top_k%r!=0 {return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_compress_ratio};}
-        if kpool!=0 && r!=kpool {return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_compress_ratio};}
+        if hp.is_recurrent[il] {return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_compress_ratio);}
+        if r==1 || hp.indexer_top_k%r!=0 {return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_compress_ratio);}
+        if kpool!=0 && r!=kpool {return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_compress_ratio);}
         kpool=r;
     }
 
     if hp.n_ple<0 || hp.n_ple>1 {
-        return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ple_count};
+        return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ple_count);
     }
     ple_heads:=0;
     ple_min_rows:=0;
@@ -475,7 +516,7 @@ qwen4_admit_gguf :: (gguf_version:int,arch_is_qwen4exp:bool,shards:Qwen4ShardInp
     ple_layer_out:=-1;
     if hp.n_ple==1 {
         if hp.ple_layer<0 || hp.ple_layer>=hp.n_layer || !hp.is_recurrent[hp.ple_layer] {
-            return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ple_layer};
+            return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ple_layer);
         }
         ple_heads=qwen4_ple_head_count(hp.ple_ngram_size,hp.ple_heads_per_ngram);
         if ple_heads==0 || hp.ple_conv_kernel<1 || hp.ple_head_dim<1 ||
@@ -483,18 +524,18 @@ qwen4_admit_gguf :: (gguf_version:int,arch_is_qwen4exp:bool,shards:Qwen4ShardInp
            hp.ple_image_token_id<0 || hp.ple_image_token_id>=hp.n_vocab ||
            hp.ple_multipliers_len<hp.ple_ngram_size ||
            hp.ple_offsets_len<ple_heads || hp.ple_vocabs_len<ple_heads {
-            return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ple_hparams};
+            return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ple_hparams);
         }
         for h:0..<ple_heads {
             off:=hp.ple_head_offsets[h];
             voc:=hp.ple_head_vocab_sizes[h];
             if off<0 || voc<1 || off>QWEN4_INT32_MAX-voc {
-                return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ple_range};
+                return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ple_range);
             }
             if off+voc>ple_min_rows {ple_min_rows=off+voc;} // mutant: equivalent (equal values preserve ple_min_rows)
         }
         if hp.ple_rows<ple_min_rows {
-            return Qwen4AdmitPlan.{status=Qwen4AdmitStatus.bad_ple_range};
+            return qwen4_refuse_gguf(Qwen4AdmitStatus.bad_ple_range);
         }
         ple_tok=qwen4_ple_embd_token(hp);
         ple_layer_out=hp.ple_layer;
@@ -697,27 +738,32 @@ qwen4_admit_vocab_gate :: (
     ord1:[]int,sp1:[]int,
     ord2:[]int,sp2:[]int,
     ord3:[]int,sp3:[]int
-)->Qwen4VocabAdmitStatus #export_c #effects(all) {
+)->Qwen4VocabAdmitStatus
+    #export_c
+    #effects(computes, reads, traps)
+    #requires(pre_name.count>=0)
+    #ensures(result!=Qwen4VocabAdmitStatus.ok || ((pre_name=="qwen4" || pre_name=="qwen35") && old(s.n_tokens)==248320 && old(s.n_merges)==247587 && old(s.specials_intact) && old(s.fingerprint)!=0))
+{
     is_q4:=pre_name=="qwen4";
     is_q35:=pre_name=="qwen35";
-    if !is_q4 && !is_q35 {return Qwen4VocabAdmitStatus.bad_pre;}
+    if !is_q4 && !is_q35 {return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_pre);}
     if s.n_tokens!=248320 || s.n_merges!=247587 ||
        s.normal_count!=248044 || s.control_count!=33 || s.unused_count!=243 {
-        return Qwen4VocabAdmitStatus.bad_counts;
+        return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_counts);
     }
-    if !s.specials_intact {return Qwen4VocabAdmitStatus.bad_special_attr;}
-    if s.fingerprint==0 {return Qwen4VocabAdmitStatus.bad_fingerprint;}
+    if !s.specials_intact {return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_special_attr);}
+    if s.fingerprint==0 {return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_fingerprint);}
     if s.require_pinned_fp {
         want_fp:=ifx is_q4 then QWEN4_VERIFIED_VOCAB_FP else QWEN35_VERIFIED_VOCAB_FP;
-        if s.fingerprint!=want_fp {return Qwen4VocabAdmitStatus.bad_fingerprint;}
+        if s.fingerprint!=want_fp {return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_fingerprint);}
     }
     if !qwen4_verify_plain_probe(0,ord0) || !qwen4_verify_plain_probe(1,ord1) ||
        !qwen4_verify_plain_probe(2,ord2) || !qwen4_verify_canary_probe(3,false,ord3) {
-        return Qwen4VocabAdmitStatus.bad_canary_ordinary;
+        return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_canary_ordinary);
     }
     if !qwen4_verify_plain_probe(0,sp0) || !qwen4_verify_plain_probe(1,sp1) ||
        !qwen4_verify_plain_probe(2,sp2) || !qwen4_verify_canary_probe(3,true,sp3) {
-        return Qwen4VocabAdmitStatus.bad_canary_special;
+        return qwen4_refuse_vocab(Qwen4VocabAdmitStatus.bad_canary_special);
     }
     return Qwen4VocabAdmitStatus.ok;
 }

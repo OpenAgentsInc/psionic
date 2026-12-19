@@ -18,6 +18,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 if [[ "$coax" != "skip" && -z "$coax" ]]; then
   prov="$repo/coax/provenance.sh"
@@ -62,7 +63,7 @@ else
   if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
   if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
   coax_pkg=(--pkg "coax=$coax_lib")
-  "$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels-cuda.cu"
+  psionic_coax_emit "$out/inkling-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels-cuda.cu"
 fi
 
 build_ptx_bundle() {
@@ -11415,8 +11416,18 @@ else
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 EOF
-  "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
-  "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  psionic_coax_emit "$out/inkling-coax-bundle.notes.jsonl" "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
+  psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  ink_exe=""
+  if [ "$target" = windows ]; then ink_exe=".exe"; fi
+  psionic_coax_trust "$out/psionic-inkling-serve$ink_exe.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+    "$repo/psionic/lib/inkling/json-schema.coax" \
+    "$repo/psionic/lib/tensor-manifest-pq.coax" \
+    "$repo/psionic/lib/inkling-loop.coax" \
+    "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
+    "$repo/psionic/lib/qwen4/tool-parse.coax" \
+    "$repo/psionic/lib/batch-coax.coax"
+  psionic_copy_trust_receipt "$out/psionic-inkling-serve$ink_exe.trust.json" "$out/psionic-inkling-cli$ink_exe.trust.json"
 fi
 
 if [[ "${EMIT_ONLY:-0}" == "1" ]]; then

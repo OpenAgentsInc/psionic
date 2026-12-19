@@ -41,27 +41,48 @@ MG_RESIDENCY_PIN_PCT :: 60;                 // Max 60% of working set pinned in 
 MG_MAX_STAGE_SLOTS :: 4;
 MG_MAX_HOST_BYTES :: 17592186044416;        // 16 TiB sanity upper bound
 
-mg_clamp_ram_pct :: (req_pct:int)->int #export_c #effects(all) {
+mg_refuse_alloc :: (code:int)->int
+    #pure
+    #refusal_only
+    #requires(code >= MG_DENY_BAD_INPUT && code <= MG_DENY_STAGE_SHARE)
+    #ensures(result == code && result != MG_ALLOW)
+{
+    return code;
+}
+
+mg_clamp_ram_pct :: (req_pct:int)->int
+    #export_c
+    #pure
+    #ensures(result >= MG_MIN_RAM_PCT && result <= MG_MAX_RAM_PCT)
+{
     if req_pct <= 0 { return MG_DEFAULT_RAM_PCT; }
     if req_pct < MG_MIN_RAM_PCT { return MG_MIN_RAM_PCT; } // mutant: equivalent (at req_pct == 10 both branches return 10)
     if req_pct > MG_MAX_RAM_PCT { return MG_MAX_RAM_PCT; } // mutant: equivalent (at req_pct == 82 both branches return 82)
     return req_pct;
 }
 
-mg_clamp_min_swap_bytes :: (req_bytes:int)->int #export_c #effects(all) {
+mg_clamp_min_swap_bytes :: (req_bytes:int)->int
+    #export_c
+    #pure
+    #ensures(result >= MG_FLOOR_MIN_SWAP_BYTES && result <= MG_CEIL_MIN_SWAP_BYTES)
+{
     if req_bytes <= 0 { return MG_DEFAULT_MIN_SWAP_BYTES; }
     if req_bytes < MG_FLOOR_MIN_SWAP_BYTES { return MG_FLOOR_MIN_SWAP_BYTES; } // mutant: equivalent (at req_bytes == MG_FLOOR_MIN_SWAP_BYTES both branches return MG_FLOOR_MIN_SWAP_BYTES)
     if req_bytes > MG_CEIL_MIN_SWAP_BYTES { return MG_CEIL_MIN_SWAP_BYTES; } // mutant: equivalent (at req_bytes == MG_CEIL_MIN_SWAP_BYTES both branches return MG_CEIL_MIN_SWAP_BYTES)
     return req_bytes;
 }
 
-mg_clamp_stage_slots :: (req_slots:int)->int #export_c #effects(all) {
+mg_clamp_stage_slots :: (req_slots:int)->int
+    #export_c
+    #pure
+    #ensures(result >= 1 && result <= MG_MAX_STAGE_SLOTS)
+{
     if req_slots <= 1 { return 1; } // mutant: equivalent (at req_slots == 1 both branches return 1)
     if req_slots > MG_MAX_STAGE_SLOTS { return MG_MAX_STAGE_SLOTS; } // mutant: equivalent (at req_slots == 4 both branches return 4)
     return req_slots;
 }
 
-mg_needs_heavy_lock :: (proc_allocated_bytes:int, req_bytes:int)->bool #export_c #effects(all) {
+mg_needs_heavy_lock :: (proc_allocated_bytes:int, req_bytes:int)->bool #export_c #effects(computes, traps) {
     if proc_allocated_bytes < 0 || proc_allocated_bytes > MG_MAX_HOST_BYTES ||
        req_bytes <= 0 || req_bytes > MG_MAX_HOST_BYTES {
         return false;
@@ -80,14 +101,22 @@ mg_admit_alloc :: (
     min_swap_bytes:int,
     stage_slots:int,
     holds_heavy_lock:bool
-)->int #export_c #effects(all) {
+)->int
+    #export_c
+    #effects(computes, traps)
+    #requires(MG_SMALL_EXEMPT_BYTES < MG_HEAVY_LOCK_BYTES && MG_FLOOR_MIN_SWAP_BYTES <= MG_DEFAULT_MIN_SWAP_BYTES)
+    #ensures(result >= MG_ALLOW && result <= MG_DENY_STAGE_SHARE)
+    #ensures(result != MG_ALLOW || (old(host_ram_bytes) > 0 && old(host_ram_bytes) <= MG_MAX_HOST_BYTES && old(req_bytes) > 0 && old(req_bytes) <= MG_MAX_HOST_BYTES))
+    #ensures(result != MG_ALLOW || old(proc_allocated_bytes) + old(req_bytes) < MG_HEAVY_LOCK_BYTES || old(holds_heavy_lock))
+    #ensures(result != MG_ALLOW || old(proc_allocated_bytes) + old(req_bytes) < MG_SMALL_EXEMPT_BYTES || (old(disk_free_bytes) >= mg_clamp_min_swap_bytes(old(min_swap_bytes)) && old(host_wired_bytes) + old(host_compressor_bytes) + old(req_bytes) <= (old(host_ram_bytes) * mg_clamp_ram_pct(old(ram_pct))) / 100))
+{
     if host_ram_bytes <= 0 || host_ram_bytes > MG_MAX_HOST_BYTES ||
        host_wired_bytes < 0 || host_wired_bytes > MG_MAX_HOST_BYTES ||
        host_compressor_bytes < 0 || host_compressor_bytes > MG_MAX_HOST_BYTES ||
        disk_free_bytes < 0 || disk_free_bytes > MG_MAX_HOST_BYTES ||
        proc_allocated_bytes < 0 || proc_allocated_bytes > MG_MAX_HOST_BYTES ||
        req_bytes <= 0 || req_bytes > MG_MAX_HOST_BYTES {
-        return MG_DENY_BAD_INPUT;
+        return mg_refuse_alloc(MG_DENY_BAD_INPUT);
     }
 
     proc_after := proc_allocated_bytes + req_bytes;
@@ -96,24 +125,24 @@ mg_admit_alloc :: (
     }
 
     if proc_after >= MG_HEAVY_LOCK_BYTES && !holds_heavy_lock {
-        return MG_DENY_HEAVY_LOCK_BUSY;
+        return mg_refuse_alloc(MG_DENY_HEAVY_LOCK_BUSY);
     }
 
     eff_swap := mg_clamp_min_swap_bytes(min_swap_bytes);
     if disk_free_bytes < eff_swap {
-        return MG_DENY_SWAP_DISK_LOW;
+        return mg_refuse_alloc(MG_DENY_SWAP_DISK_LOW);
     }
 
     eff_pct := mg_clamp_ram_pct(ram_pct);
     ram_limit := (host_ram_bytes * eff_pct) / 100;
     if host_wired_bytes + host_compressor_bytes + req_bytes > ram_limit {
-        return MG_DENY_RAM_WATERMARK;
+        return mg_refuse_alloc(MG_DENY_RAM_WATERMARK);
     }
 
     eff_slots := mg_clamp_stage_slots(stage_slots);
     stage_cap := ram_limit / eff_slots;
     if proc_after > stage_cap {
-        return MG_DENY_STAGE_SHARE;
+        return mg_refuse_alloc(MG_DENY_STAGE_SHARE);
     }
 
     return MG_ALLOW;
@@ -338,4 +367,10 @@ mg_layer_in_slice :: (
             #assert locked;
         }
     }
+}
+
+#test "commit-path and #refusal_only contract witnesses hold on mg_admit_alloc" {
+    #assert mg_refuse_alloc(MG_DENY_BAD_INPUT) == MG_DENY_BAD_INPUT;
+    #assert mg_refuse_alloc(MG_DENY_STAGE_SHARE) == MG_DENY_STAGE_SHARE;
+    #assert mg_admit_alloc(128 * MG_GIB, 16 * MG_GIB, 8 * MG_GIB, 64 * MG_GIB, 0, 8 * MG_GIB, 78, 0, 1, true) == MG_ALLOW;
 }

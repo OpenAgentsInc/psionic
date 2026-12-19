@@ -7,6 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
+. "$here/coax-notes-gate.sh"
 
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
@@ -30,8 +31,9 @@ fi
 
 # 1. Emit Coax #authority Matryoshka truncation, parity, and dual-queue policy object + header
 if [[ -n "$coax" && -x "$coax" ]]; then
-  "$coax" lib "$repo/psionic/lib/matryoshka-embed.coax" --release -o "$out/obj/matryoshka-embed-coax.o"
-  "$coax" header "$repo/psionic/lib/matryoshka-embed.coax" > "$out/obj/matryoshka-embed-coax.h"
+  psionic_coax_emit "$out/matryoshka-embed.notes.jsonl" "$coax" lib "$repo/psionic/lib/matryoshka-embed.coax" --release -o "$out/obj/matryoshka-embed-coax.o"
+  psionic_coax_header "$coax" "$repo/psionic/lib/matryoshka-embed.coax" > "$out/obj/matryoshka-embed-coax.h"
+  psionic_coax_trust "$out/psionic-embed-serve.trust.json" "$coax" --library -- "$repo/psionic/lib/matryoshka-embed.coax"
 else
   "${CC:-cc}" -std=c11 -O2 -ffp-contract=off -fwrapv -w -c "$out/obj/matryoshka-embed-coax.c" -o "$out/obj/matryoshka-embed-coax.o"
 fi

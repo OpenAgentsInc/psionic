@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+. "$SCRIPT_DIR/coax-notes-gate.sh"
 COAX_BIN="${COAX_BIN:-$REPO_ROOT/vendor/coax/coax/bin/coax}"
 COAX_LIB="${COAX_LIB:-$REPO_ROOT/vendor/coax/coax/lib}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/qwen4-tpu-serve}"
@@ -12,13 +13,21 @@ OUT_BIN="${OUT_BIN:-$OUT_DIR/psionic-qwen4-tpu-serve}"
 
 mkdir -p "$OUT_DIR"
 
-if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_DIR/qwen4-serve-tpu-coax.c" ]; then
+if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_DIR/qwen4-serve-tpu-coax.c" ] || [ ! -s "$OUT_DIR/qwen4-serve-tpu-coax.notes.jsonl" ]; then
   echo "[build] Emitting C + header from qwen4-serve-tpu-coax.coax..."
-  "$COAX_BIN" c "$SCRIPT_DIR/qwen4-serve-tpu-coax.coax" \
+  psionic_coax_emit "$OUT_DIR/qwen4-serve-tpu-coax.notes.jsonl" "$COAX_BIN" c "$SCRIPT_DIR/qwen4-serve-tpu-coax.coax" \
     --pkg "coax=$COAX_LIB" \
     --release --library \
     --header "$OUT_DIR/qwen4-serve-tpu-coax.h" \
     > "$OUT_DIR/qwen4-serve-tpu-coax.c"
+fi
+if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_BIN.trust.json" ]; then
+  psionic_coax_trust "$OUT_BIN.trust.json" "$COAX_BIN" --pkg "coax=$COAX_LIB" --library -- \
+    "$REPO_ROOT/psionic/lib/qwen4/gguf-admit.coax" \
+    "$REPO_ROOT/psionic/lib/qwen4/safetensors-bridge.coax" \
+    "$REPO_ROOT/psionic/lib/qwen4/chat-encode.coax" \
+    "$REPO_ROOT/psionic/lib/qwen4/tool-parse.coax" \
+    "$REPO_ROOT/psionic/lib/tpu/mode-supervisor-policy.coax"
 fi
 
 ln -sf qwen4-serve-tpu-coax.h "$OUT_DIR/qwen4-train-coax.h"
@@ -71,6 +80,7 @@ echo "[build] Linking $SUP_BIN..."
   "${COMPAT_OBJS[@]}" \
   "${COMPAT_LDFLAGS[@]}" -lpthread -lm \
   -o "$SUP_BIN"
+psionic_copy_trust_receipt "$OUT_BIN.trust.json" "$SUP_BIN.trust.json"
 echo "[build] Built $SUP_BIN ($(ls -lh "$SUP_BIN" | awk '{print $5}'))"
 
 if [ "${BUILD_TRAIN:-1}" = "1" ]; then
@@ -85,5 +95,6 @@ if [ "${BUILD_TRAIN:-1}" = "1" ]; then
     "${COMPAT_OBJS[@]}" \
     "${COMPAT_LDFLAGS[@]}" -lpthread -ldl -lm \
     -o "$TRAIN_BIN"
+  psionic_copy_trust_receipt "$OUT_BIN.trust.json" "$TRAIN_BIN.trust.json"
   echo "[build] Built $TRAIN_BIN ($(ls -lh "$TRAIN_BIN" | awk '{print $5}'))"
 fi

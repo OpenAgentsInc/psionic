@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+. "$SCRIPT_DIR/coax-notes-gate.sh"
 COAX_BIN="${COAX_BIN:-$REPO_ROOT/vendor/coax/coax/bin/coax}"
 COAX_LIB="${COAX_LIB:-$REPO_ROOT/vendor/coax/coax/lib}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/deepseek-tpu-serve}"
@@ -23,13 +24,20 @@ elif [ "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" -nt "$OUT_DIR/deepseek-serve-t
   NEED_EMIT=1
 fi
 
-if [ "$NEED_EMIT" = "1" ]; then
+if [ "$NEED_EMIT" = "1" ] || [ ! -s "$OUT_DIR/deepseek-serve-tpu-coax.notes.jsonl" ]; then
   echo "[build] Emitting C + header from deepseek-serve-tpu-coax.coax..."
-  "$COAX_BIN" c "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" \
+  psionic_coax_emit "$OUT_DIR/deepseek-serve-tpu-coax.notes.jsonl" "$COAX_BIN" c "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" \
     --pkg "coax=$COAX_LIB" \
     --release --library \
     --header "$OUT_DIR/deepseek-serve-tpu-coax.h" \
     > "$OUT_DIR/deepseek-serve-tpu-coax.c"
+fi
+if [ "$NEED_EMIT" = "1" ] || [ ! -s "$OUT_BIN.trust.json" ]; then
+  psionic_coax_trust "$OUT_BIN.trust.json" "$COAX_BIN" --pkg "coax=$COAX_LIB" --library -- \
+    "$REPO_ROOT/psionic/lib/tpu/deepseek-admit.coax" \
+    "$REPO_ROOT/psionic/lib/http-guard.coax" \
+    "$REPO_ROOT/psionic/lib/cache-security.coax" \
+    "$REPO_ROOT/psionic/lib/model-defaults.coax"
 fi
 
 ln -sf deepseek-serve-tpu-coax.h "$OUT_DIR/tpu-coax.h"

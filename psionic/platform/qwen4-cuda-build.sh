@@ -13,6 +13,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+. "$here/coax-notes-gate.sh"
 coax="${COAX:-}"
 coax_dir="$repo/coax"
 if [[ ! -d "$coax_dir" && -d "$repo/vendor/coax/coax" ]]; then coax_dir="$repo/vendor/coax/coax"; fi
@@ -61,7 +62,7 @@ else
   if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
   if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
   coax_pkg=(--pkg "coax=$coax_lib")
-  "$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
+  psionic_coax_emit "$out/qwen4-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
   python3 - "$out/qwen4-kernels-cuda.cu" << 'PY'
 import re, sys
 p = sys.argv[1]
@@ -12013,8 +12014,24 @@ else
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
 EOF
 
-  "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
-  "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  psionic_coax_emit "$out/qwen4-coax-bundle.notes.jsonl" "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
+  psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
+  q4_exe=""
+  if [ "$target" = windows ]; then q4_exe=".exe"; fi
+  psionic_coax_trust "$out/psionic-qwen4-serve$q4_exe.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+    "$repo/psionic/lib/qwen4/gguf-admit.coax" \
+    "$repo/psionic/lib/qwen4/qualify.coax" \
+    "$repo/psionic/lib/qwen4/chat-encode.coax" \
+    "$repo/psionic/lib/qwen4/tool-parse.coax" \
+    "$repo/psionic/lib/qwen4/constrained-decode.coax" \
+    "$repo/psionic/lib/http-guard.coax" \
+    "$repo/psionic/lib/cache-security.coax" \
+    "$repo/psionic/lib/oaci.coax" \
+    "$repo/psionic/lib/tensor-manifest-pq.coax" \
+    "$repo/psionic/lib/batch-coax.coax"
+  psionic_copy_trust_receipt "$out/psionic-qwen4-serve$q4_exe.trust.json" \
+    "$out/psionic-qwen4-cli$q4_exe.trust.json" \
+    "$out/psionic-dflash2-bench$q4_exe.trust.json"
   if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
     echo "emitted $out/qwen4-kernels-cuda.cu and $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}"
     exit 0
