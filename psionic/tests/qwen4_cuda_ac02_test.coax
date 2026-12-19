@@ -1,0 +1,76 @@
+// End-to-end Coax integration check for AC-02 (OpenAgentsInc/psionic#1276):
+// NVIDIA GB10 (sm_121, 24 MiB L2, integrated unified LPDDR5X) vs discrete sm_120
+// (128 MiB L2) hardware policy, unified-memory admission, and zero-repack 144 B
+// Q4_K int8 GEMM + mbarrier ring + split-K pipeline.
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/qwen4_cuda_ac02_test.coax --pkg coax=vendor/coax/coax/lib --library
+#load "../lib/qwen4/hw-policy.coax";
+#load "../lib/qwen4/memory-budget.coax";
+#load "../lib/qwen4/kernels-cuda.coax";
+
+#test "AC-02 end-to-end GB10 vs sm_120 topology, unified-RAM budget, and Q4_K int8 GEMM pipeline" #steps 250000000 {
+    // 1. GB10 (sm_121, cc 1210, 24 MiB L2, CU_DEVICE_ATTRIBUTE_INTEGRATED == 1)
+    cc_gb10:=q4_hw_cuda_cc(12,1);
+    l2_gb10:=24*1048576;
+    #assert cc_gb10==1210;
+    #assert q4_hw_cuda_is_gb10_profile(cc_gb10,l2_gb10,true);
+    #assert q4_hw_cuda_q8_ring_min_m(cc_gb10,l2_gb10,true)==1024;
+    #assert q4_hw_cuda_q4k_ring_min_m(cc_gb10,l2_gb10,true)==512;
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(cc_gb10,l2_gb10,true)==0;
+    #assert q4_hw_cuda_admit_q4k_gemm(cc_gb10,l2_gb10,true,1210,2048,4096,512,true,false,false);
+    #assert q4_hw_cuda_use_gemm_ring(cc_gb10,l2_gb10,true,1210,512,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(cc_gb10,l2_gb10,true,1210,512,false,false);
+
+    // Unified memory budget on GB10 128 GiB (96 GiB bound working set)
+    sp:=q4_mem_default_qwen4_35b_spec(32768,true,false);
+    sp.is_integrated_unified=true;
+    est:=q4_mem_estimate(sp);
+    #assert est.status==Qwen4MemCalcStatus.ok;
+    #assert est.unified_inf_bytes==est.device_inf_bytes+sp.host_overhead_bytes;
+    fit_gb10:=q4_mem_fit_unified_cuda(est.device_inf_bytes,sp.host_overhead_bytes,98304,90000,0,true);
+    #assert fit_gb10.verdict==Qwen4MemFitVerdict.fits;
+    #assert !q4_mem_can_offload_moe_to_cpu(true,est.device_inf_bytes,256*1048576,90000*1048576);
+
+    // 2. Discrete RTX Blackwell (sm_120, cc 1200, 128 MiB L2)
+    cc_120:=q4_hw_cuda_cc(12,0);
+    l2_120:=128*1048576;
+    #assert cc_120==1200 && !q4_hw_cuda_is_gb10_profile(cc_120,l2_120,false);
+    #assert q4_hw_cuda_q8_ring_min_m(cc_120,l2_120,false)==256;
+    #assert q4_hw_cuda_q4k_ring_min_m(cc_120,l2_120,false)==256;
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(cc_120,l2_120,false)==2048;
+    #assert !q4_hw_cuda_admit_q4k_gemm(cc_120,l2_120,false,1200,2048,4096,512,true,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(cc_120,l2_120,false,1200,2048,4096,2048,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(cc_120,l2_120,false,1200,2048,4096,2048,true,true,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(cc_120,l2_120,false,1200,2048,4096,2048,true,false,q4_hw_cuda_env_off("off"));
+    #assert !q4_hw_cuda_use_gemm_ring(cc_120,l2_120,false,1200,2048,true,q4_hw_cuda_env_off("FALSE"));
+
+    // 3. Raster selector K <= 8192 vs K > 8192 + Q4_K int8 GEMM execution
+    wfast_k512:=ifx q4_hw_cuda_gemm_raster_order(512)==QWEN4_CUDA_RASTER_WEIGHT_FASTEST then 8192 else 0;
+    wfast_k16k:=ifx q4_hw_cuda_gemm_raster_order(16384)==QWEN4_CUDA_RASTER_WEIGHT_FASTEST then 8192 else 0;
+    #assert wfast_k512==8192 && wfast_k16k==0;
+
+    w_u16:[18432]u16;   // 256 rows x 256 cols (72 u16/row)
+    x_f32:[512]f32;     // 2 valid tokens x 256 cols
+    xq_u32:[8192]u32;   // 128 padded tokens x 64 u32
+    xd_f32:[1024]f32;   // 8 blocks x 128 padded tokens
+    xs_u16:[1024]u16;   // 1 sb x 128 padded tokens x 8
+    out_r:[512]f32;
+    out_s:[512]f32;
+    for r:0..<256 {
+        hw:=r*72;
+        w_u16[hw+0]=q4_f32_to_fp16(0.015625f32);
+        w_u16[hw+1]=q4_f32_to_fp16(0.0078125f32);
+        for j:0..<6 {w_u16[hw+2+j]=0x0503;}
+        for j:0..<64 {w_u16[hw+8+j]=0x9472;}
+    }
+    for i:0..<512 {x_f32[i]=f32((i%13)-6)*0.25f32;}
+    for gi:0..<128 {
+        q4_q4k_gemm_quant_x(gi,128,2,256,x_f32[..],xq_u32[..],xd_f32[..],xs_u16[..]);
+    }
+    q4_q4k_int8_gemm_ring(0,128,2,256,256,1,144,wfast_k512,1.0f32,0,w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_r[..]);
+    q4_q4k_int8_gemm_ring_stall(0,128,2,256,256,1,144,wfast_k16k,1.0f32,0,w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_s[..]);
+    for i:0..<512 {
+        #assert f32_bits(out_r[i])==f32_bits(out_s[i]);
+    }
+}

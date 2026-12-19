@@ -75,6 +75,7 @@ Qwen4MemEstimateSpec :: struct {
     prefill_chunk:int;            // Compute workspace token chunk (e.g. 512)
     explicit_scratch_bytes:int;   // > 0 overrides formula scratchpad_bytes
     host_overhead_bytes:int;      // Tokenizer / host buffer overhead bytes
+    is_integrated_unified:bool;   // True when CU_DEVICE_ATTRIBUTE_INTEGRATED == 1 (e.g. GB10 shared LPDDR5X)
 }
 
 Qwen4MemEstimate :: struct {
@@ -87,8 +88,11 @@ Qwen4MemEstimate :: struct {
     device_inf_bytes:int;
     device_inf_mb:int;
     ple_mmap_bytes:int;
+    host_overhead_bytes:int;
     host_inf_bytes:int;
     host_inf_mb:int;
+    unified_inf_bytes:int;
+    unified_inf_mb:int;
 }
 
 Qwen4MemFitResult :: struct {
@@ -277,7 +281,8 @@ q4_mem_estimate :: (s:Qwen4MemEstimateSpec)->Qwen4MemEstimate #export_c #effects
 
     dev_bytes:=weights_gpu+turbo_gpu+kv_gpu+rec_gpu+scr_gpu;
     host_bytes:=s.ple_mmap_bytes+s.host_overhead_bytes;
-    if dev_bytes>QWEN4_MAX_MEMORY_BYTES || host_bytes>QWEN4_MAX_MEMORY_BYTES {
+    uni_bytes:=ifx s.is_integrated_unified then dev_bytes+s.host_overhead_bytes else dev_bytes;
+    if uni_bytes>QWEN4_MAX_MEMORY_BYTES || host_bytes>QWEN4_MAX_MEMORY_BYTES {
         return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.overflow};
     }
 
@@ -291,8 +296,11 @@ q4_mem_estimate :: (s:Qwen4MemEstimateSpec)->Qwen4MemEstimate #export_c #effects
         device_inf_bytes=dev_bytes,
         device_inf_mb=dev_bytes/QWEN4_MIB_BYTES,
         ple_mmap_bytes=s.ple_mmap_bytes,
+        host_overhead_bytes=s.host_overhead_bytes,
         host_inf_bytes=host_bytes,
-        host_inf_mb=host_bytes/QWEN4_MIB_BYTES
+        host_inf_mb=host_bytes/QWEN4_MIB_BYTES,
+        unified_inf_bytes=uni_bytes,
+        unified_inf_mb=(uni_bytes+QWEN4_MIB_BYTES-1)/QWEN4_MIB_BYTES
     };
 }
 
@@ -333,6 +341,41 @@ q4_mem_verdict_name :: (v:Qwen4MemFitVerdict)->string #effects(all) {
     if v==Qwen4MemFitVerdict.vram_contention_temporary {return "vram_contention_temporary";}
     if v==Qwen4MemFitVerdict.insufficient_capacity {return "insufficient_capacity";}
     return "bad_input";
+}
+
+q4_mem_fit_unified_cuda :: (
+    device_inf_bytes:int,
+    host_overhead_bytes:int,
+    pool_total_mb:int,
+    pool_free_mb:int,
+    display_margin_mb:int,
+    is_integrated_unified:bool
+)->Qwen4MemFitResult #export_c #effects(all) {
+    if device_inf_bytes<1 || host_overhead_bytes<0 ||
+       host_overhead_bytes>QWEN4_MAX_MEMORY_BYTES || display_margin_mb<0 {
+        return Qwen4MemFitResult.{verdict=Qwen4MemFitVerdict.bad_input};
+    }
+    max_dev:=QWEN4_MAX_MEMORY_BYTES-(ifx is_integrated_unified then host_overhead_bytes else 0);
+    if device_inf_bytes>max_dev {
+        return Qwen4MemFitResult.{verdict=Qwen4MemFitVerdict.bad_input};
+    }
+    demand_bytes:=ifx is_integrated_unified then device_inf_bytes+host_overhead_bytes else device_inf_bytes;
+    demand_mb:=(demand_bytes+QWEN4_MIB_BYTES-1)/QWEN4_MIB_BYTES;
+    eff_margin_mb:=ifx is_integrated_unified then 0 else display_margin_mb;
+    return q4_mem_fits_device(demand_mb,pool_total_mb,pool_free_mb,eff_margin_mb);
+}
+
+q4_mem_can_offload_moe_to_cpu :: (
+    is_integrated_unified:bool,
+    non_moe_bytes:int,
+    stage_bytes:int,
+    free_pool_bytes:int
+)->bool #export_c #effects(all) {
+    if is_integrated_unified || non_moe_bytes<1 || stage_bytes<0 {
+        return false;
+    }
+    if non_moe_bytes>QWEN4_MAX_MEMORY_BYTES-stage_bytes {return false;}
+    return non_moe_bytes+stage_bytes<=free_pool_bytes;
 }
 
 #test "hybrid Qwen4-35B-A3B Device_inf & Host_inf separate CPU-mmap PLE from GPU trunk, MTP, mmproj, KV dtypes, and BF16/FP32 GDN state" {
@@ -636,5 +679,107 @@ q4_mem_verdict_name :: (v:Qwen4MemFitVerdict)->string #effects(all) {
         #assert r.verdict==Qwen4MemFitVerdict.vram_contention_temporary && r.shortfall_mb==demand-live;
     } else {
         #assert r.verdict==Qwen4MemFitVerdict.insufficient_capacity && r.shortfall_mb==demand-cap;
+    }
+}
+
+#test "AC-02 integrated unified CUDA (GB10 CU_DEVICE_ATTRIBUTE_INTEGRATED==1) accounts device_inf_bytes + host_overhead_bytes against shared pool and refuses CPU MoE offload" {
+    s_disc:=q4_mem_default_qwen4_35b_spec(32768,true,false);
+    #assert !s_disc.is_integrated_unified;
+    ed:=q4_mem_estimate(s_disc);
+    #assert ed.status==Qwen4MemCalcStatus.ok;
+    #assert ed.host_overhead_bytes==64*QWEN4_MIB_BYTES;
+    #assert ed.unified_inf_bytes==ed.device_inf_bytes;
+    #assert ed.unified_inf_mb==(ed.device_inf_bytes+QWEN4_MIB_BYTES-1)/QWEN4_MIB_BYTES;
+
+    s_gb10:=s_disc;
+    s_gb10.is_integrated_unified=true;
+    eg:=q4_mem_estimate(s_gb10);
+    #assert eg.status==Qwen4MemCalcStatus.ok;
+    #assert eg.device_inf_bytes==ed.device_inf_bytes;
+    #assert eg.ple_mmap_bytes==ed.ple_mmap_bytes;
+    #assert eg.unified_inf_bytes==ed.device_inf_bytes+64*QWEN4_MIB_BYTES;
+    #assert eg.unified_inf_mb==(eg.unified_inf_bytes+QWEN4_MIB_BYTES-1)/QWEN4_MIB_BYTES;
+
+    // Exact MiB ceiling boundary in unified_inf_mb (1048576 -> 1 MiB, 1048577 -> 2 MiB) & overflow guard
+    s_u1:=s_gb10;
+    s_u1.full_attn_layers=0;s_u1.recurrent_layers=1;s_u1.ple_enabled=false;s_u1.ple_mmap_bytes=0;
+    s_u1.mtp_enabled=false;s_u1.mtp_gpu_bytes=0;s_u1.include_turbo_tables=false;
+    s_u1.ssm_conv_kernel=1;s_u1.ssm_state_size=1;s_u1.ssm_group_count=1;s_u1.ssm_dt_rank=1;
+    s_u1.trunk_gpu_bytes=1;s_u1.explicit_scratch_bytes=QWEN4_MIB_BYTES-69;s_u1.host_overhead_bytes=64;
+    eu1:=q4_mem_estimate(s_u1);
+    #assert eu1.status==Qwen4MemCalcStatus.ok && eu1.unified_inf_bytes==QWEN4_MIB_BYTES && eu1.unified_inf_mb==1;
+    s_u2:=s_u1;s_u2.host_overhead_bytes=65;
+    eu2:=q4_mem_estimate(s_u2);
+    #assert eu2.status==Qwen4MemCalcStatus.ok && eu2.unified_inf_bytes==QWEN4_MIB_BYTES+1 && eu2.unified_inf_mb==2;
+
+    s_uov:=s_u1;s_uov.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES-5;s_uov.explicit_scratch_bytes=1;s_uov.host_overhead_bytes=1;
+    #assert q4_mem_estimate(s_uov).status==Qwen4MemCalcStatus.overflow;
+    s_uok:=s_uov;s_uok.host_overhead_bytes=0;
+    #assert q4_mem_estimate(s_uok).status==Qwen4MemCalcStatus.ok && q4_mem_estimate(s_uok).unified_inf_bytes==QWEN4_MAX_MEMORY_BYTES;
+
+    // q4_mem_fit_unified_cuda: discrete ignores host_overhead_bytes & applies display_margin_mb;
+    // integrated unified adds host_overhead_bytes into shared pool & zeroes display_margin_mb!
+    dev_24g:=24000*QWEN4_MIB_BYTES;
+    host_64m:=64*QWEN4_MIB_BYTES;
+    r_disc_fit:=q4_mem_fit_unified_cuda(dev_24g,host_64m,24800,24800,800,false);
+    #assert r_disc_fit.verdict==Qwen4MemFitVerdict.fits && r_disc_fit.max_usable_mb==24000;
+    r_disc_short:=q4_mem_fit_unified_cuda(dev_24g+1,host_64m,24800,24800,800,false);
+    #assert r_disc_short.verdict==Qwen4MemFitVerdict.insufficient_capacity && r_disc_short.shortfall_mb==1;
+
+    // On GB10 unified pool of 24064 MiB: 24000 MiB device + 64 MiB host_overhead == 24064 MiB fits (margin ignored = 0); +1 byte overflows!
+    r_uni_fit:=q4_mem_fit_unified_cuda(dev_24g,host_64m,24064,24064,800,true);
+    #assert r_uni_fit.verdict==Qwen4MemFitVerdict.fits && r_uni_fit.max_usable_mb==24064 && r_uni_fit.shortfall_mb==0;
+    r_uni_cont:=q4_mem_fit_unified_cuda(dev_24g,host_64m,24064,24000,800,true);
+    #assert r_uni_cont.verdict==Qwen4MemFitVerdict.vram_contention_temporary && r_uni_cont.shortfall_mb==64;
+    r_uni_short:=q4_mem_fit_unified_cuda(dev_24g+1,host_64m,24064,24064,800,true);
+    #assert r_uni_short.verdict==Qwen4MemFitVerdict.insufficient_capacity && r_uni_short.shortfall_mb==1;
+
+    // 1-byte minimum and bad_input / overflow bounds on q4_mem_fit_unified_cuda
+    #assert q4_mem_fit_unified_cuda(1,0,1,1,0,true).verdict==Qwen4MemFitVerdict.fits;
+    #assert q4_mem_fit_unified_cuda(1,0,0,0,0,true).verdict==Qwen4MemFitVerdict.insufficient_capacity;
+    #assert q4_mem_fit_unified_cuda(0,0,100,100,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(0,QWEN4_MIB_BYTES,100,100,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(QWEN4_MAX_MEMORY_BYTES+1,0,100,100,0,false).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(QWEN4_MAX_MEMORY_BYTES,0,1073741824,1073741824,0,false).verdict==Qwen4MemFitVerdict.fits;
+    #assert q4_mem_fit_unified_cuda(1,-1,100,100,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(1,QWEN4_MAX_MEMORY_BYTES+1,100,100,0,false).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(1,QWEN4_MAX_MEMORY_BYTES,1073741824,1073741824,0,false).verdict==Qwen4MemFitVerdict.fits;
+    #assert q4_mem_fit_unified_cuda(1,QWEN4_MAX_MEMORY_BYTES,1073741824,1073741824,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(QWEN4_MAX_MEMORY_BYTES-1,1,1073741824,1073741824,0,true).verdict==Qwen4MemFitVerdict.fits;
+    #assert q4_mem_fit_unified_cuda(1,0,-1,0,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(1,0,100,-1,0,true).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(1,0,100,100,-1,false).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fit_unified_cuda(1,0,100,100,-1,true).verdict==Qwen4MemFitVerdict.bad_input;
+
+    // CPU MoE offload guard: never allowed on integrated unified memory (GB10); allowed on discrete when non_moe + stage <= free
+    #assert !q4_mem_can_offload_moe_to_cpu(true,1000,100,5000);
+    #assert q4_mem_can_offload_moe_to_cpu(false,1000,100,1100);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,1000,100,1099);
+    #assert q4_mem_can_offload_moe_to_cpu(false,1,0,1);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,0,0,100);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,1,-1,100);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,1,0,-1);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,QWEN4_MAX_MEMORY_BYTES+1,0,QWEN4_MAX_MEMORY_BYTES);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,1,QWEN4_MAX_MEMORY_BYTES+1,QWEN4_MAX_MEMORY_BYTES);
+    #assert !q4_mem_can_offload_moe_to_cpu(false,QWEN4_MAX_MEMORY_BYTES,1,QWEN4_MAX_MEMORY_BYTES+1);
+    #assert q4_mem_can_offload_moe_to_cpu(false,QWEN4_MAX_MEMORY_BYTES,0,QWEN4_MAX_MEMORY_BYTES);
+    #assert q4_mem_can_offload_moe_to_cpu(false,1,QWEN4_MAX_MEMORY_BYTES-1,QWEN4_MAX_MEMORY_BYTES);
+}
+
+#forall "unified vs discrete CUDA fit accounts host_overhead_bytes iff is_integrated_unified" dev_mb:1..<20, host_mb:0..<6, is_uni_i:0..<2 {
+    is_uni:=is_uni_i==1;
+    tot_mb:=16;
+    free_mb:=12;
+    margin_mb:=2;
+    r:=q4_mem_fit_unified_cuda(dev_mb*QWEN4_MIB_BYTES,host_mb*QWEN4_MIB_BYTES,tot_mb,free_mb,margin_mb,is_uni);
+    want_demand:=ifx is_uni then dev_mb+host_mb else dev_mb;
+    want_live:=ifx is_uni then free_mb else free_mb-margin_mb;
+    want_cap:=ifx is_uni then tot_mb else tot_mb-margin_mb;
+    if want_demand<=want_live {
+        #assert r.verdict==Qwen4MemFitVerdict.fits && r.shortfall_mb==0;
+    } else if want_demand<=want_cap {
+        #assert r.verdict==Qwen4MemFitVerdict.vram_contention_temporary && r.shortfall_mb==want_demand-want_live;
+    } else {
+        #assert r.verdict==Qwen4MemFitVerdict.insufficient_capacity && r.shortfall_mb==want_demand-want_cap;
     }
 }

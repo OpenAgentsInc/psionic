@@ -1,0 +1,482 @@
+// Zero-repack in-place 144 B (9 x 16 B) Q4_K int8 m16n8k32 prefill GEMM,
+// D4 + f16-sum activation quantizer, deterministic split-K fold, and sm_90+
+// static-__shared__ mbarrier 3-stage warp-drifting ring reference (AC-02 / #1276).
+//
+// Loaded via `#load "kernels-cuda-q4k-ring.coax";` inside `psionic/lib/qwen4/kernels-cuda.coax`.
+// Every `#export_c` kernel below provides:
+//   1. An exact pure-Coax scalar reference body verified on CPU via `coax test` against
+//      GGUF Q4_K dequantization + D4 Q8 activation goldens, and safe on all CUDA targets, and
+//   2. A `#if !defined(GGML_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800`
+//      hardware PTX specialization (`cp.async.cg`, `ldmatrix.sync.aligned.m8n8.x4.shared.b16`
+//      nibble-split A fragments, `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32`, superblock
+//      `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` min-term, and `#if __CUDA_ARCH__ >= 900`
+//      CTA-barrier-free `cp.async.mbarrier.arrive.noinc.shared.b64` 3-stage ring with `2 x 3`
+//      `mbarrier`s in static `__shared__` memory + `PSIONIC_CUDA_RING_DEBUG_STALL=1` single-warp
+//      `__nanosleep` stress mode) compiled and dispatched by `psionic/platform/qwen4-cuda.c`.
+
+Q4G_QK       :: 32;
+Q4G_SB_K     :: 256;
+Q4G_SB_BYTES :: 144;
+Q4G_BN       :: 256;
+Q4G_BM       :: 128;
+Q4G_SLICE_M  :: 2048;
+
+q4g_round_away_s8 :: (x:f32)->s32 #effects(all) {
+    q:s32=0;
+    if x>=0.0f32 {
+        q=cast(s32)floor(x+0.5f32);
+    } else {
+        q=-cast(s32)floor((-x)+0.5f32);
+    }
+    if q>127 {return 127;}
+    if q<-127 {return -127;}
+    return q;
+}
+
+q4g_pack_s8x4 :: (q0:s32,q1:s32,q2:s32,q3:s32)->u32 #effects(all) {
+    b0:=cast(u32)(q0&255);
+    b1:=cast(u32)(q1&255);
+    b2:=cast(u32)(q2&255);
+    b3:=cast(u32)(q3&255);
+    return b0|(b1<<8)|(b2<<16)|(b3<<24);
+}
+
+q4g_quant_block32 :: (
+    m:int,b:int,m_pad:int,m_valid:int,cols:int,
+    x_f32:[]f32,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16
+) #effects(all) {
+    xq_base:=m*(cols>>2)+b*8;
+    xd_idx:=b*m_pad+m;
+    xs_idx:=((b>>3)*m_pad+m)*8+(b&7);
+    if m>=m_valid {
+        for l:0..<8 {xq_u32[xq_base+l]=0;}
+        xd_f32[xd_idx]=0.0f32;
+        xs_u16[xs_idx]=0;
+        return;
+    }
+    x_base:=m*cols+b*Q4G_QK;
+    amax:f32=0.0f32;
+    for i:0..<Q4G_QK {
+        v:=x_f32[x_base+i];
+        av:=ifx v>=0.0f32 then v else -v;
+        if av>amax {amax=av;}
+    }
+    if amax==0.0f32 {
+        for l:0..<8 {xq_u32[xq_base+l]=0;}
+        xd_f32[xd_idx]=0.0f32;
+        xs_u16[xs_idx]=0;
+        return;
+    }
+    d_inv:=127.0f32/amax;
+    isum:s32=0;
+    for l:0..<8 {
+        q0:=q4g_round_away_s8(x_f32[x_base+l*4+0]*d_inv);
+        q1:=q4g_round_away_s8(x_f32[x_base+l*4+1]*d_inv);
+        q2:=q4g_round_away_s8(x_f32[x_base+l*4+2]*d_inv);
+        q3:=q4g_round_away_s8(x_f32[x_base+l*4+3]*d_inv);
+        xq_u32[xq_base+l]=q4g_pack_s8x4(q0,q1,q2,q3);
+        isum+=q0+q1+q2+q3;
+    }
+    d:=1.0f32/d_inv;
+    xd_f32[xd_idx]=d;
+    xs_u16[xs_idx]=q4_f32_to_fp16(d*f32(isum));
+}
+
+// Quantizes X [m_valid, cols] into:
+//   - xq_u32: [m_pad, cols / 4] packed int8 activations (zero-padded for m >= m_valid)
+//   - xd_f32: [cols / 32, m_pad] per-32-block fp32 scales
+//   - xs_u16: [cols / 256, m_pad, 8] per-sub-block fp16 scaled sums (dx * sum(q))
+// Launch groups = m_pad * (((cols / 32) + 31) / 32), threads = 256.
+q4_q4k_gemm_quant_x :: (
+    item:int,m_pad:int,m_valid:int,cols:int,
+    x_f32:[]f32,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16
+) #export_c #effects(all) {
+    if m_pad<=0 || cols<=0 || (cols&31)!=0 {return;}
+    n_blks:=cols>>5;
+    groups_y:=(n_blks+31)>>5;
+    m:=item/groups_y;
+    by:=item%groups_y;
+    if m<0 || m>=m_pad {return;}
+
+    for thread:0..<Q4_T256 {
+        b:=by*32+(thread>>3);
+        if (thread&7)==0 && b<n_blks {
+            q4g_quant_block32(m,b,m_pad,m_valid,cols,x_f32,xq_u32,xd_f32,xs_u16);
+        }
+    }
+}
+
+q4g_scale_min_u32 :: (w_u16:[]u16,hw:int,sb:int,out_sc:[]u32,out_mn:[]u32) #effects(all) {
+    if sb<4 {
+        out_sc[0]=q4_u8_even(w_u16,hw+2,sb)&63;
+        out_mn[0]=q4_u8_even(w_u16,hw+4,sb)&63;
+    } else {
+        out_sc[0]=(q4_u8_even(w_u16,hw+4,sb)&15)|((q4_u8_even(w_u16,hw+2,sb-4)>>6)<<4);
+        out_mn[0]=(q4_u8_even(w_u16,hw+4,sb)>>4)|((q4_u8_even(w_u16,hw+2,sb)>>6)<<4);
+    }
+}
+
+q4g_gemm_row_slice :: (
+    n:int,m0:int,m_end:int,m_pad:int,m_valid:int,rows:int,cols:int,
+    z:int,split_k:int,row_bytes:int,scale_out:f32,add_out:int,
+    w_u16:[]u16,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16,out_f32:[]f32
+) #effects(all) {
+    n_sb:=cols>>8;
+    g0:=(z*n_sb)/split_k;
+    g1:=((z+1)*n_sb)/split_k;
+    r_hw_stride:=row_bytes>>1;
+    r_hw:=n*r_hw_stride;
+    xq_row_words:=cols>>2;
+    sc_box:[1]u32;
+    mn_box:[1]u32;
+
+    for ml:0..<m_end {
+        m:=m0+ml;
+        acc:f32=0.0f32;
+        for gsb:g0..<g1 {
+            hw:=r_hw+gsb*72;
+            d:=cu_f16_to_f32(cast(u32)w_u16[hw]);
+            dmin:=cu_f16_to_f32(cast(u32)w_u16[hw+1]);
+            min_sum:f32=0.0f32;
+            for sb:0..<8 {
+                q4g_scale_min_u32(w_u16,hw,sb,sc_box[..],mn_box[..]);
+                sc:=sc_box[0];
+                mn:=mn_box[0];
+                q:=sb>>1;
+                sh:=cast(u32)((sb&1)*4);
+                q_hw_base:=hw+8+q*16;
+                kb:=gsb*8+sb;
+                xq_base:=m*xq_row_words+kb*8;
+                dot:s32=0;
+                for k4:0..<8 {
+                    ww:=(q4_u32_pair(w_u16,q_hw_base+k4*2)>>sh)&0x0f0f0f0f;
+                    dot=cu_dp4a(ww,xq_u32[xq_base+k4],dot);
+                }
+                dw:=d*f32(sc);
+                dx:=xd_f32[kb*m_pad+m];
+                p:=dw*dx;
+                acc=f32(dot)*p+acc;
+                // Superblock min-term: m_b is exact in f16 (0..63), xs is f16
+                sx:=cu_f16_to_f32(cast(u32)xs_u16[(gsb*m_pad+m)*8+sb]);
+                min_sum+=f32(mn)*sx;
+            }
+            acc=(-dmin)*min_sum+acc;
+        }
+        if split_k==1 {
+            val:=acc*scale_out;
+            oi:=m*rows+n;
+            if add_out!=0 {out_f32[oi]+=val;} else {out_f32[oi]=val;}
+        } else {
+            ws_i:=(z*m_valid+m)*rows+n;
+            out_f32[ws_i]=acc;
+        }
+    }
+}
+
+// Zero-repack in-place 144 B Q4_K int8 m16n8k32 prefill GEMM (CTA-barrier loop).
+// CTA tile: 256 weight rows x 128 tokens x 64 K/stage, 256 threads (8 warps).
+// Launch groups = (m_pad / 128) * (rows / 256) * split_k, threads = 256, smem = 97280 B.
+q4_q4k_int8_gemm :: (
+    item:int,m_pad:int,m_valid:int,rows:int,cols:int,split_k:int,
+    row_bytes:int,wfast_max_k:int,scale_out:f32,add_out:int,
+    w_u16:[]u16,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16,out_f32:[]f32
+) #export_c #effects(all) {
+    if m_pad<=0 || m_valid<=0 || rows<=0 || cols<=0 || split_k<=0 {return;}
+    if (m_pad&127)!=0 || (rows&255)!=0 || (cols&255)!=0 {return;}
+    tiles_m:=m_pad>>7;
+    tiles_n:=rows>>8;
+    n_tiles:=tiles_m*tiles_n;
+    tile_idx:=item%n_tiles;
+    z:=item/n_tiles;
+    if z>=split_k {return;}
+    wfast:=cols<=wfast_max_k;
+    tm:=ifx wfast then tile_idx/tiles_n else tile_idx%tiles_m;
+    tn:=ifx wfast then tile_idx%tiles_n else tile_idx/tiles_m;
+    n0:=tn*Q4G_BN;
+    m0:=tm*Q4G_BM;
+    m_rem:=m_valid-m0;
+    m_end:=ifx m_rem<=0 then 0 else (ifx m_rem<Q4G_BM then m_rem else Q4G_BM);
+
+    for thread:0..<Q4_T256 {
+        n:=n0+thread;
+        if n<rows && m_end>0 {
+            q4g_gemm_row_slice(
+                n,m0,m_end,m_pad,m_valid,rows,cols,z,split_k,
+                row_bytes,scale_out,add_out,w_u16,xq_u32,xd_f32,xs_u16,out_f32
+            );
+        }
+    }
+}
+
+// sm_90+ CTA-barrier-free 3-stage static-__shared__ mbarrier ring twin (bitwise identical to q4_q4k_int8_gemm).
+q4_q4k_int8_gemm_ring :: (
+    item:int,m_pad:int,m_valid:int,rows:int,cols:int,split_k:int,
+    row_bytes:int,wfast_max_k:int,scale_out:f32,add_out:int,
+    w_u16:[]u16,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16,out_f32:[]f32
+) #export_c #effects(all) {
+    if m_pad<=0 || m_valid<=0 || rows<=0 || cols<=0 || split_k<=0 {return;}
+    if (m_pad&127)!=0 || (rows&255)!=0 || (cols&255)!=0 {return;}
+    tiles_m:=m_pad>>7;
+    tiles_n:=rows>>8;
+    n_tiles:=tiles_m*tiles_n;
+    tile_idx:=item%n_tiles;
+    z:=item/n_tiles;
+    if z>=split_k {return;}
+    wfast:=cols<=wfast_max_k;
+    tm:=ifx wfast then tile_idx/tiles_n else tile_idx%tiles_m;
+    tn:=ifx wfast then tile_idx%tiles_n else tile_idx/tiles_m;
+    n0:=tn*Q4G_BN;
+    m0:=tm*Q4G_BM;
+    m_rem:=m_valid-m0;
+    m_end:=ifx m_rem<=0 then 0 else (ifx m_rem<Q4G_BM then m_rem else Q4G_BM);
+
+    for thread:0..<Q4_T256 {
+        n:=n0+thread;
+        if n<rows && m_end>0 {
+            q4g_gemm_row_slice(
+                n,m0,m_end,m_pad,m_valid,rows,cols,z,split_k,
+                row_bytes,scale_out,add_out,w_u16,xq_u32,xd_f32,xs_u16,out_f32
+            );
+        }
+    }
+}
+
+// Test-only PSIONIC_CUDA_RING_DEBUG_STALL=1 single-warp nanosleep stress twin (bitwise identical to q4_q4k_int8_gemm).
+q4_q4k_int8_gemm_ring_stall :: (
+    item:int,m_pad:int,m_valid:int,rows:int,cols:int,split_k:int,
+    row_bytes:int,wfast_max_k:int,scale_out:f32,add_out:int,
+    w_u16:[]u16,xq_u32:[]u32,xd_f32:[]f32,xs_u16:[]u16,out_f32:[]f32
+) #export_c #effects(all) {
+    if m_pad<=0 || m_valid<=0 || rows<=0 || cols<=0 || split_k<=0 {return;}
+    if (m_pad&127)!=0 || (rows&255)!=0 || (cols&255)!=0 {return;}
+    tiles_m:=m_pad>>7;
+    tiles_n:=rows>>8;
+    n_tiles:=tiles_m*tiles_n;
+    tile_idx:=item%n_tiles;
+    z:=item/n_tiles;
+    if z>=split_k {return;}
+    wfast:=cols<=wfast_max_k;
+    tm:=ifx wfast then tile_idx/tiles_n else tile_idx%tiles_m;
+    tn:=ifx wfast then tile_idx%tiles_n else tile_idx/tiles_m;
+    n0:=tn*Q4G_BN;
+    m0:=tm*Q4G_BM;
+    m_rem:=m_valid-m0;
+    m_end:=ifx m_rem<=0 then 0 else (ifx m_rem<Q4G_BM then m_rem else Q4G_BM);
+
+    for thread:0..<Q4_T256 {
+        n:=n0+thread;
+        if n<rows && m_end>0 {
+            q4g_gemm_row_slice(
+                n,m0,m_end,m_pad,m_valid,rows,cols,z,split_k,
+                row_bytes,scale_out,add_out,w_u16,xq_u32,xd_f32,xs_u16,out_f32
+            );
+        }
+    }
+}
+
+// Fixed-order deterministic split-K fold: out = (((ws[0] + ws[1]) + ws[2]) + ...) * scale_out (+ out if add_out).
+// Launch groups = ((total_elems / 4) + 255) / 256, threads = 256.
+q4_q4k_int8_reduce :: (
+    item:int,total_elems:int,stride_elems:int,split_k:int,
+    scale_out:f32,add_out:int,ws_f32:[]f32,out_f32:[]f32
+) #export_c #effects(all) {
+    if total_elems<=0 || split_k<=0 {return;}
+    mn4:=total_elems>>2;
+    for thread:0..<Q4_T256 {
+        i4:=item*256+thread;
+        if i4<mn4 {
+            base:=i4*4;
+            for c:0..<4 {
+                idx:=base+c;
+                v:=ws_f32[idx];
+                for z:1..<split_k {
+                    v=v+ws_f32[z*stride_elems+idx];
+                }
+                val:=v*scale_out;
+                if add_out!=0 {out_f32[idx]+=val;} else {out_f32[idx]=val;}
+            }
+        }
+    }
+}
+
+#test "AC-02 in-place 144B Q4_K int8 GEMM, ring/stall twins, split-K reduce & tile rasters match CPU Q4_K dequant golden" #steps 250000000 {
+    // 256 weight rows x 512 cols (2 superblocks = 288 B = 144 u16 per row), m_valid = 3 (padded to m_pad = 128)
+    rows:=256;
+    cols:=512;
+    m_valid:=3;
+    m_pad:=128;
+    row_bytes:=288;
+
+    w_u16:[36864]u16;     // 256 * 144 u16
+    x_f32:[1536]f32;      // 3 * 512
+    xq_u32:[16384]u32;    // 128 * 128
+    xd_f32:[2048]f32;     // 16 * 128
+    xs_u16:[2048]u16;     // 2 * 128 * 8
+    out_bar:[768]f32;     // 3 * 256
+    out_ring:[768]f32;    // 3 * 256
+    out_stall:[768]f32;   // 3 * 256
+    out_tfast:[768]f32;   // 3 * 256
+    ws_sk2:[1536]f32;     // 2 * 3 * 256
+    out_sk2:[768]f32;     // 3 * 256
+    grids:[1]u32;
+    deq8:[8]f32;
+
+    // Populate deterministic Q4_K superblocks exercising all 8 sub-blocks (low/high 6-bit scales & mins + nibbles)
+    for r:0..<rows {
+        for gsb:0..<2 {
+            hw:=r*144+gsb*72;
+            d_val:=0.00390625f32*f32((r%7)+1);
+            dmin_val:=0.001953125f32*f32(((r+gsb)%5)+1);
+            w_u16[hw+0]=q4_f32_to_fp16(d_val);
+            w_u16[hw+1]=q4_f32_to_fp16(dmin_val);
+            // 12 packed scale/min bytes (hw+2 .. hw+7)
+            for j:0..<6 {
+                b_lo:=cast(u16)(((r*13+gsb*17+j*7)%61)+1);
+                b_hi:=cast(u16)(((r*19+gsb*11+j*5)%59)+2);
+                w_u16[hw+2+j]=b_lo|(b_hi<<8);
+            }
+            // 128 nibble bytes = 64 u16 (hw+8 .. hw+71)
+            for j:0..<64 {
+                n0:=cast(u16)((r*3+gsb*5+j*7)&15);
+                n1:=cast(u16)((r*7+gsb*11+j*3)&15);
+                n2:=cast(u16)((r*11+gsb*13+j*5)&15);
+                n3:=cast(u16)((r*5+gsb*7+j*9)&15);
+                b0:=n0|(n1<<4);
+                b1:=n2|(n3<<4);
+                w_u16[hw+8+j]=b0|(b1<<8);
+            }
+        }
+    }
+
+    for m:0..<m_valid {
+        for c:0..<cols {
+            x_f32[m*cols+c]=f32(((m*31+c*17)%29)-14)*0.125f32;
+        }
+    }
+
+    // 1. Quantize X (m_pad = 128, groups_y = ((512/32)+31)/32 = 1)
+    for gi:0..<m_pad {
+        q4_q4k_gemm_quant_x(gi,m_pad,m_valid,cols,x_f32[..],xq_u32[..],xd_f32[..],xs_u16[..]);
+    }
+    // Verify padding rows >= m_valid were zeroed
+    #assert xq_u32[m_valid*128]==0 && xd_f32[m_valid]==0.0f32 && xs_u16[m_valid*8]==0;
+
+    // 2. Run CTA-barrier, mbarrier-ring, stall, token-tile-fastest, and split-K=2 variants
+    q4_q4k_int8_gemm(0,m_pad,m_valid,rows,cols,1,row_bytes,8192,1.0f32,0,
+                     w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_bar[..]);
+    q4_q4k_int8_gemm_ring(0,m_pad,m_valid,rows,cols,1,row_bytes,8192,1.0f32,0,
+                          w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_ring[..]);
+    q4_q4k_int8_gemm_ring_stall(0,m_pad,m_valid,rows,cols,1,row_bytes,8192,1.0f32,0,
+                                w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_stall[..]);
+    q4_q4k_int8_gemm_ring(0,m_pad,m_valid,rows,cols,1,row_bytes,0,1.0f32,0,
+                          w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_tfast[..]);
+
+    // Split-K = 2 across the 2 superblocks + deterministic fold with scale_out = 0.5, add_out = 1
+    for z:0..<2 {
+        q4_q4k_int8_gemm_ring(z,m_pad,m_valid,rows,cols,2,row_bytes,8192,1.0f32,0,
+                              w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],ws_sk2[..]);
+    }
+    for i:0..<768 {out_sk2[i]=1.25f32;}
+    q4_q4k_int8_reduce(0,768,768,2,0.5f32,1,ws_sk2[..],out_sk2[..]);
+
+    // 3. Verify bitwise parity across barrier/ring/stall/tfast/split-K and close accuracy vs CPU Q4_K dequant x FP32 golden
+    for m:0..<m_valid {
+        for r:0..<rows {
+            idx:=m*rows+r;
+            #assert f32_bits(out_bar[idx])==f32_bits(out_ring[idx]);
+            #assert f32_bits(out_bar[idx])==f32_bits(out_stall[idx]);
+            #assert f32_bits(out_bar[idx])==f32_bits(out_tfast[idx]);
+            want_sk2:=1.25f32+out_bar[idx]*0.5f32;
+            d_sk2:=ifx out_sk2[idx]>want_sk2 then out_sk2[idx]-want_sk2 else want_sk2-out_sk2[idx];
+            #assert d_sk2<0.0001f32;
+
+            // Golden 1: exact q4_dequant_chunk8(Q4_TYPE_Q4_K) dotted with quantized Q8 activations (q_s8 * xd)
+            // Golden 2: exact q4_dequant_chunk8(Q4_TYPE_Q4_K) dotted with unquantized FP32 x_f32
+            if r<16 || r>=248 {
+                ref_q8:f32=0.0f32;
+                ref_f32:f32=0.0f32;
+                for c8:0..<(cols>>3) {
+                    q4_dequant_chunk8(Q4_TYPE_Q4_K,w_u16[..],r*row_bytes,c8,grids[..],deq8[..]);
+                    kb:=c8>>2;
+                    dx:=xd_f32[kb*m_pad+m];
+                    w0:=xq_u32[m*128+c8*2+0];
+                    w1:=xq_u32[m*128+c8*2+1];
+                    for k:0..<4 {
+                        sh:=cast(u32)(k*8);
+                        qx0:=f32(s32(cast,trunc(s8)(w0>>sh)))*dx;
+                        qx1:=f32(s32(cast,trunc(s8)(w1>>sh)))*dx;
+                        ref_q8+=deq8[k]*qx0+deq8[4+k]*qx1;
+                    }
+                    for k:0..<8 {
+                        ref_f32+=deq8[k]*x_f32[m*cols+c8*8+k];
+                    }
+                }
+                err_q8:=ifx out_bar[idx]>ref_q8 then out_bar[idx]-ref_q8 else ref_q8-out_bar[idx];
+                err_f32:=ifx out_bar[idx]>ref_f32 then out_bar[idx]-ref_f32 else ref_f32-out_bar[idx];
+                #assert err_q8<0.005f32;
+                #assert err_f32<1.0f32;
+            }
+        }
+    }
+}
+
+#test "AC-02 2x2 multi-tile raster (weight-fastest vs token-fastest) and ragged m_valid tail guard" #steps 250000000 {
+    // 2 weight tiles (rows = 512) x 2 token tiles (m_pad = 256, m_valid = 129: 128 in tile 0 + 1 in tile 1, cols = 256)
+    // Wait: to keep compile-time steps tiny, check individual tiles (tile_idx = 1 swaps (tm=0,tn=1) vs (tm=1,tn=0)!)
+    // and verify ragged tail m_valid = 130 leaves sentinel row 130 untouched!
+    rows:=512;
+    cols:=256;
+    m_pad:=256;
+    m_valid:=130;
+    row_bytes:=144;
+
+    w_u16:[36864]u16;     // 512 * 72 u16
+    x_f32:[33280]f32;     // 130 * 256
+    xq_u32:[16384]u32;    // 256 * 64
+    xd_f32:[2048]f32;     // 8 * 256
+    xs_u16:[2048]u16;     // 1 * 256 * 8
+    out_wf:[67072]f32;    // 131 * 512 (extra sentinel row 130!)
+    out_tf:[67072]f32;    // 131 * 512
+
+    for r:0..<rows {
+        hw:=r*72;
+        w_u16[hw+0]=q4_f32_to_fp16(0.0078125f32*f32((r%5)+1));
+        w_u16[hw+1]=q4_f32_to_fp16(0.00390625f32*f32((r%3)+1));
+        for j:0..<6 {
+            w_u16[hw+2+j]=cast(u16)(((r*7+j*11)%60)+1)|(cast(u16)(((r*13+j*5)%60)+1)<<8);
+        }
+        for j:0..<64 {
+            b0:=cast(u16)((r+j)&15)|(cast(u16)((r*3+j)&15)<<4);
+            b1:=cast(u16)((r*5+j)&15)|(cast(u16)((r*7+j)&15)<<4);
+            w_u16[hw+8+j]=b0|(b1<<8);
+        }
+    }
+    for m:0..<m_valid {
+        for c:0..<cols {
+            x_f32[m*cols+c]=f32(((m*17+c*9)%19)-9)*0.125f32;
+        }
+    }
+    for gi:0..<m_pad {
+        q4_q4k_gemm_quant_x(gi,m_pad,m_valid,cols,x_f32[..],xq_u32[..],xd_f32[..],xs_u16[..]);
+    }
+    // Initialize sentinel row m = 130 to -777.0f32
+    for r:0..<rows {
+        out_wf[m_valid*rows+r]=-777.0f32;
+        out_tf[m_valid*rows+r]=-777.0f32;
+    }
+    // Launch all 4 tiles (2x2) under weight-tile-fastest (wfast_max_k = 8192) and token-tile-fastest (wfast_max_k = 0)
+    for ti:0..<4 {
+        q4_q4k_int8_gemm(ti,m_pad,m_valid,rows,cols,1,row_bytes,8192,1.0f32,0,
+                         w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_wf[..]);
+        q4_q4k_int8_gemm_ring(ti,m_pad,m_valid,rows,cols,1,row_bytes,0,1.0f32,0,
+                              w_u16[..],xq_u32[..],xd_f32[..],xs_u16[..],out_tf[..]);
+    }
+    for m:0..<m_valid {
+        for r:0..<rows {
+            #assert f32_bits(out_wf[m*rows+r])==f32_bits(out_tf[m*rows+r]);
+        }
+    }
+    for r:0..<rows {
+        #assert out_wf[m_valid*rows+r]==-777.0f32 && out_tf[m_valid*rows+r]==-777.0f32;
+    }
+}

@@ -28,6 +28,27 @@ QWEN4_HW_LINK_PCIE_P2P :: 2;
 QWEN4_HW_LINK_NVLINK   :: 3;
 QWEN4_HW_LINK_UMA      :: 4;
 
+// CUDA compute capability (major*100 + minor*10), L2 cache, mbarrier ring & Q4_K int8 GEMM policy (AC-02 / #1276).
+QWEN4_CUDA_CC_AMPERE    :: 800;
+QWEN4_CUDA_CC_ADA       :: 890;
+QWEN4_CUDA_CC_HOPPER    :: 900;
+QWEN4_CUDA_CC_BLACKWELL :: 1200;
+QWEN4_CUDA_CC_GB10      :: 1210;
+
+QWEN4_CUDA_RING_MIN_COMPILED_ARCH :: 900;
+QWEN4_CUDA_RING_NEVER_M           :: 2147483647;
+QWEN4_CUDA_GB10_L2_MAX_BYTES      :: 33554432;
+
+QWEN4_CUDA_Q4K_GEMM_BM          :: 128;
+QWEN4_CUDA_Q4K_GEMM_BN          :: 256;
+QWEN4_CUDA_Q4K_GEMM_SB_K        :: 256;
+QWEN4_CUDA_Q4K_GEMM_SLICE_M     :: 2048;
+QWEN4_CUDA_Q4K_GEMM_MIN_BATCH_M :: 256;
+QWEN4_CUDA_GEMM_WFAST_MAX_K     :: 8192;
+
+QWEN4_CUDA_RASTER_WEIGHT_FASTEST :: 0;
+QWEN4_CUDA_RASTER_TOKEN_FASTEST  :: 1;
+
 Qwen4HwDiag :: enum u8 {
     none;
     driver_too_old;
@@ -156,6 +177,105 @@ q4_hw_sub_floor0 :: (a:int,b:int)->int #effects(all) {
     return ifx a>b then a-b else 0; // mutant: equivalent (when a == b, a - b == 0)
 }
 
+q4_hw_cuda_cc :: (sm_major:int,sm_minor:int)->int #export_c #effects(all) {
+    if sm_major<1 || sm_minor<0 || sm_minor>9 {return 0;}
+    return sm_major*100+sm_minor*10;
+}
+
+q4_hw_is_nvidia_unified_soc :: (sm_major:int,sm_minor:int,unified_hint:bool)->bool #export_c #effects(all) {
+    return unified_hint || q4_hw_cuda_cc(sm_major,sm_minor)==QWEN4_CUDA_CC_GB10;
+}
+
+q4_hw_cuda_is_gb10_profile :: (cc:int,l2_bytes:int,cu_integrated:bool)->bool #export_c #effects(all) {
+    if cc==QWEN4_CUDA_CC_GB10 {return true;}
+    if cc==QWEN4_CUDA_CC_BLACKWELL {
+        return cu_integrated || (l2_bytes>0 && l2_bytes<=QWEN4_CUDA_GB10_L2_MAX_BYTES);
+    }
+    return false;
+}
+
+q4_hw_cuda_ring_compiled :: (highest_compiled_arch:int)->bool #export_c #effects(all) {
+    return highest_compiled_arch>=QWEN4_CUDA_RING_MIN_COMPILED_ARCH;
+}
+
+q4_hw_ascii_lower :: (c:u8)->u8 #effects(all) {
+    if c>=65 && c<=90 {return c+32;}
+    return c;
+}
+
+q4_hw_cuda_env_off :: (val:string)->bool #export_c #effects(all) {
+    if val.count==1 {return val[0]==48;}
+    if val.count==3 {
+        return q4_hw_ascii_lower(val[0])==111 &&
+               q4_hw_ascii_lower(val[1])==102 &&
+               q4_hw_ascii_lower(val[2])==102;
+    }
+    if val.count==5 {
+        return q4_hw_ascii_lower(val[0])==102 &&
+               q4_hw_ascii_lower(val[1])==97 &&
+               q4_hw_ascii_lower(val[2])==108 &&
+               q4_hw_ascii_lower(val[3])==115 &&
+               q4_hw_ascii_lower(val[4])==101;
+    }
+    return false;
+}
+
+q4_hw_cuda_q8_ring_min_m :: (cc:int,l2_bytes:int,cu_integrated:bool)->int #export_c #effects(all) {
+    if q4_hw_cuda_is_gb10_profile(cc,l2_bytes,cu_integrated) {return 1024;}
+    if cc==QWEN4_CUDA_CC_BLACKWELL {return 256;}
+    return QWEN4_CUDA_RING_NEVER_M;
+}
+
+q4_hw_cuda_q4k_ring_min_m :: (cc:int,l2_bytes:int,cu_integrated:bool)->int #export_c #effects(all) {
+    if q4_hw_cuda_is_gb10_profile(cc,l2_bytes,cu_integrated) {return 512;}
+    if cc==QWEN4_CUDA_CC_BLACKWELL {return 256;}
+    return QWEN4_CUDA_RING_NEVER_M;
+}
+
+q4_hw_cuda_use_gemm_ring :: (
+    cc:int,l2_bytes:int,cu_integrated:bool,highest_compiled_arch:int,
+    padded_m:int,is_q4k:bool,ring_env_off:bool
+)->bool #export_c #effects(all) {
+    if ring_env_off || !q4_hw_cuda_ring_compiled(highest_compiled_arch) {return false;}
+    min_m:=ifx is_q4k then q4_hw_cuda_q4k_ring_min_m(cc,l2_bytes,cu_integrated) else q4_hw_cuda_q8_ring_min_m(cc,l2_bytes,cu_integrated);
+    return padded_m>=min_m;
+}
+
+q4_hw_cuda_q4k_gemm_min_slice_m :: (cc:int,l2_bytes:int,cu_integrated:bool)->int #export_c #effects(all) {
+    if cc==QWEN4_CUDA_CC_BLACKWELL && !q4_hw_cuda_is_gb10_profile(cc,l2_bytes,cu_integrated) {
+        return QWEN4_CUDA_Q4K_GEMM_SLICE_M;
+    }
+    return 0;
+}
+
+q4_hw_cuda_q4k_gemm_slices_ok :: (n_tokens:int,min_slice_m:int)->bool #export_c #effects(all) {
+    if n_tokens<=0 || min_slice_m<0 {return false;}
+    rem:=n_tokens%QWEN4_CUDA_Q4K_GEMM_SLICE_M;
+    tail:=ifx rem==0 then QWEN4_CUDA_Q4K_GEMM_SLICE_M else rem;
+    return tail>=min_slice_m;
+}
+
+q4_hw_cuda_gemm_raster_order :: (k:int)->int #export_c #effects(all) {
+    return ifx k<=QWEN4_CUDA_GEMM_WFAST_MAX_K then QWEN4_CUDA_RASTER_WEIGHT_FASTEST else QWEN4_CUDA_RASTER_TOKEN_FASTEST;
+}
+
+q4_hw_cuda_admit_q4k_gemm :: (
+    cc:int,l2_bytes:int,cu_integrated:bool,highest_compiled_arch:int,
+    rows:int,cols:int,n_tokens:int,
+    weight_aligned_16b:bool,nvfp4_active:bool,q4k_env_off:bool
+)->bool #export_c #effects(all) {
+    if q4k_env_off || nvfp4_active || !weight_aligned_16b {return false;}
+    if highest_compiled_arch<QWEN4_CUDA_CC_AMPERE {return false;}
+    arch_ok:=cc==QWEN4_CUDA_CC_GB10 || cc==QWEN4_CUDA_CC_BLACKWELL ||
+             (cc>=QWEN4_CUDA_CC_AMPERE && cc<QWEN4_CUDA_CC_HOPPER);
+    if !arch_ok {return false;}
+    if rows<QWEN4_CUDA_Q4K_GEMM_BN || (rows%QWEN4_CUDA_Q4K_GEMM_BN)!=0 {return false;}
+    if cols<QWEN4_CUDA_Q4K_GEMM_SB_K || (cols%QWEN4_CUDA_Q4K_GEMM_SB_K)!=0 {return false;}
+    if n_tokens<QWEN4_CUDA_Q4K_GEMM_MIN_BATCH_M {return false;}
+    min_slice:=q4_hw_cuda_q4k_gemm_min_slice_m(cc,l2_bytes,cu_integrated);
+    return q4_hw_cuda_q4k_gemm_slices_ok(n_tokens,min_slice);
+}
+
 q4_hw_evaluate_topology :: (
     raw:[] const Qwen4HwRawDevice,
     system_ram_mb:int,
@@ -174,8 +294,9 @@ q4_hw_evaluate_topology :: (
         d:=raw[i];
         igpu:=q4_hw_is_igpu(d.amdgpu_metrics_format,d.integrated_igpu);
         is_apu_gtt:=d.vendor==QWEN4_HW_VENDOR_AMD && d.gtt_mb>=32768;
+        nv_unified:=d.vendor==QWEN4_HW_VENDOR_NVIDIA && q4_hw_is_nvidia_unified_soc(d.sm_major,d.sm_minor,d.unified_hint);
         if d.vendor!=QWEN4_HW_VENDOR_APPLE && d.vendor!=QWEN4_HW_VENDOR_NPU &&
-           !d.unified_hint && !igpu && !is_apu_gtt && d.raw_vram_total_mb>0 {
+           !d.unified_hint && !nv_unified && !igpu && !is_apu_gtt && d.raw_vram_total_mb>0 {
             has_discrete=true;
         }
     }
@@ -199,7 +320,8 @@ q4_hw_evaluate_topology :: (
             tot_mb=q4_hw_bind_unified_capacity_mb(system_ram_mb,d.working_set_mb);
             used_apple:=ifx d.raw_vram_free_mb>=0 then q4_hw_sub_floor0(d.raw_vram_total_mb,d.raw_vram_free_mb) else 0;
             free_mb=q4_hw_sub_floor0(tot_mb,used_apple);
-        } else if d.vendor==QWEN4_HW_VENDOR_NVIDIA && !has_discrete && (d.raw_vram_total_mb<=0 || d.unified_hint) {
+        } else if d.vendor==QWEN4_HW_VENDOR_NVIDIA && !has_discrete &&
+                  (d.raw_vram_total_mb<=0 || q4_hw_is_nvidia_unified_soc(d.sm_major,d.sm_minor,d.unified_hint)) {
             mem_type=QWEN4_HW_MEM_UNIFIED;
             tot_mb=q4_hw_bind_unified_capacity_mb(system_ram_mb,d.working_set_mb);
             used_nv:=ifx d.raw_vram_total_mb>0 && d.raw_vram_free_mb>=0 then q4_hw_sub_floor0(d.raw_vram_total_mb,d.raw_vram_free_mb) else 0; // mutant: equivalent (when raw_vram_total_mb == 0 and raw_vram_free_mb >= 0, q4_hw_sub_floor0(0, free) == 0)
@@ -639,4 +761,156 @@ q4_hw_evaluate_topology :: (
     got_margin:=q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,tot);
     want_margin:=ifx (tot*3)/100>256 then (tot*3)/100 else 256;
     #assert got_margin==want_margin;
+}
+
+#test "AC-02 GB10 (cc 1210, 24 MiB L2, integrated UMA) vs discrete sm_120 (cc 1200, 128 MiB L2), sm_90, sm_89 ring, slice, raster & env gates" {
+    l2_24m:=24*1048576;
+    l2_32m:=32*1048576;
+    l2_128m:=128*1048576;
+
+    // CC encoding boundaries
+    #assert q4_hw_cuda_cc(0,0)==0 && q4_hw_cuda_cc(-1,0)==0;
+    #assert q4_hw_cuda_cc(1,0)==100 && q4_hw_cuda_cc(8,-1)==0 && q4_hw_cuda_cc(8,10)==0;
+    #assert q4_hw_cuda_cc(8,0)==800 && q4_hw_cuda_cc(8,9)==890 && q4_hw_cuda_cc(9,0)==900;
+    #assert q4_hw_cuda_cc(12,0)==1200 && q4_hw_cuda_cc(12,1)==1210;
+
+    // GB10 (sm_121) unified-memory classification in topology eval even when raw_vram_total_mb > 0 and unified_hint == false
+    #assert !q4_hw_is_nvidia_unified_soc(12,0,false) && q4_hw_is_nvidia_unified_soc(12,0,true);
+    #assert q4_hw_is_nvidia_unified_soc(12,1,false) && !q4_hw_is_nvidia_unified_soc(8,9,false);
+    gb10_raw:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=131072,raw_vram_free_mb=120000,
+        sm_major=12,sm_minor=1,integrated_igpu=false,unified_hint=false,interconnect=QWEN4_HW_LINK_UMA
+    }];
+    ev_gb10:=q4_hw_evaluate_topology(gb10_raw[..],131072,570,false,true,false);
+    #assert ev_gb10.ok && ev_gb10.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED;
+    #assert ev_gb10.devices[0].display_margin_mb==0 && !ev_gb10.devices[0].contention_warning;
+    #assert ev_gb10.devices[0].vram_total_mb==98304 && ev_gb10.devices[0].vram_used_by_others_mb==11072;
+
+    // Companion N/A row alongside standalone GB10 is NOT filtered as discrete companion because GB10 is unified
+    gb10_pair:=[2]Qwen4HwRawDevice.[
+        gb10_raw[0],
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_AMD,raw_vram_total_mb=0,raw_vram_free_mb=0,gtt_mb=32768,amdgpu_metrics_format=3}
+    ];
+    #assert q4_hw_evaluate_topology(gb10_pair[..],131072,570,false,true,false).device_count==2;
+
+    // GB10 profile detection across cc == 1210 and cc == 1200 L2/integrated fallbacks
+    #assert q4_hw_cuda_is_gb10_profile(1210,l2_24m,true);
+    #assert q4_hw_cuda_is_gb10_profile(1210,l2_128m,false);
+    #assert !q4_hw_cuda_is_gb10_profile(1200,l2_128m,false);
+    #assert !q4_hw_cuda_is_gb10_profile(1200,0,false);
+    #assert !q4_hw_cuda_is_gb10_profile(1200,-1,false);
+    #assert q4_hw_cuda_is_gb10_profile(1200,1,false);
+    #assert q4_hw_cuda_is_gb10_profile(1200,l2_24m,false);
+    #assert q4_hw_cuda_is_gb10_profile(1200,l2_32m,false);
+    #assert !q4_hw_cuda_is_gb10_profile(1200,l2_32m+1,false);
+    #assert q4_hw_cuda_is_gb10_profile(1200,l2_128m,true);
+    #assert !q4_hw_cuda_is_gb10_profile(900,l2_24m,true);
+    #assert !q4_hw_cuda_is_gb10_profile(890,l2_24m,true);
+
+    // Compiled-arch guard (sm_90+ required for mbarrier.try_wait.parity)
+    #assert !q4_hw_cuda_ring_compiled(890) && !q4_hw_cuda_ring_compiled(899);
+    #assert q4_hw_cuda_ring_compiled(900) && q4_hw_cuda_ring_compiled(1200) && q4_hw_cuda_ring_compiled(1210);
+
+    // Exact mbarrier ring thresholds per arch: GB10 (1024 Q8_0, 512 Q4_K), sm_120 (256 both), sm_90 & sm_89 (INT_MAX)
+    #assert q4_hw_cuda_q8_ring_min_m(1210,l2_24m,true)==1024;
+    #assert q4_hw_cuda_q4k_ring_min_m(1210,l2_24m,true)==512;
+    #assert q4_hw_cuda_q8_ring_min_m(1200,l2_128m,false)==256;
+    #assert q4_hw_cuda_q4k_ring_min_m(1200,l2_128m,false)==256;
+    #assert q4_hw_cuda_q8_ring_min_m(900,50*1048576,false)==QWEN4_CUDA_RING_NEVER_M;
+    #assert q4_hw_cuda_q4k_ring_min_m(900,50*1048576,false)==QWEN4_CUDA_RING_NEVER_M;
+    #assert q4_hw_cuda_q8_ring_min_m(890,72*1048576,false)==QWEN4_CUDA_RING_NEVER_M;
+    #assert q4_hw_cuda_q4k_ring_min_m(890,72*1048576,false)==QWEN4_CUDA_RING_NEVER_M;
+
+    // Ring selector boundary checks (including 128-token tails on sm_120, sm_89 PTX JIT on sm_120, and kill-switch)
+    #assert !q4_hw_cuda_use_gemm_ring(1210,l2_24m,true,1210,1023,false,false);
+    #assert q4_hw_cuda_use_gemm_ring(1210,l2_24m,true,1210,1024,false,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1210,l2_24m,true,1210,511,true,false);
+    #assert q4_hw_cuda_use_gemm_ring(1210,l2_24m,true,1210,512,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,128,false,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,255,false,false);
+    #assert q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,256,false,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,128,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,255,true,false);
+    #assert q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,256,true,false);
+    #assert q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,900,256,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,890,2048,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(1200,l2_128m,false,1200,2048,true,true);
+    #assert !q4_hw_cuda_use_gemm_ring(900,50*1048576,false,900,2048,true,false);
+    #assert !q4_hw_cuda_use_gemm_ring(890,72*1048576,false,890,2048,true,false);
+
+    // Q4_K int8 GEMM slice gate: sm_120 == 2048 (whole 2048-token slices only), GB10 == 0, sm_89 == 0
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(1200,l2_128m,false)==2048;
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(1210,l2_24m,true)==0;
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(1200,l2_24m,false)==0;
+    #assert q4_hw_cuda_q4k_gemm_min_slice_m(890,72*1048576,false)==0;
+
+    #assert !q4_hw_cuda_q4k_gemm_slices_ok(0,0) && !q4_hw_cuda_q4k_gemm_slices_ok(-1,0);
+    #assert !q4_hw_cuda_q4k_gemm_slices_ok(2048,-1);
+    #assert q4_hw_cuda_q4k_gemm_slices_ok(1,0) && q4_hw_cuda_q4k_gemm_slices_ok(256,0);
+    #assert !q4_hw_cuda_q4k_gemm_slices_ok(2047,2048) && q4_hw_cuda_q4k_gemm_slices_ok(2048,2048);
+    #assert !q4_hw_cuda_q4k_gemm_slices_ok(2048,2049);
+    #assert !q4_hw_cuda_q4k_gemm_slices_ok(2049,2048) && !q4_hw_cuda_q4k_gemm_slices_ok(4095,2048);
+    #assert q4_hw_cuda_q4k_gemm_slices_ok(4096,2048);
+    #assert q4_hw_cuda_q4k_gemm_slices_ok(2560,512) && !q4_hw_cuda_q4k_gemm_slices_ok(2559,512);
+
+    // Tile raster selector: weight-tile-fastest for K <= 8192, token-tile-fastest for K > 8192
+    #assert q4_hw_cuda_gemm_raster_order(256)==QWEN4_CUDA_RASTER_WEIGHT_FASTEST;
+    #assert q4_hw_cuda_gemm_raster_order(8192)==QWEN4_CUDA_RASTER_WEIGHT_FASTEST;
+    #assert q4_hw_cuda_gemm_raster_order(8193)==QWEN4_CUDA_RASTER_TOKEN_FASTEST;
+    #assert q4_hw_cuda_gemm_raster_order(16384)==QWEN4_CUDA_RASTER_TOKEN_FASTEST;
+
+    // Environment kill-switch helper (PSIONIC_CUDA_GEMM_RING / PSIONIC_CUDA_Q4K_GEMM)
+    #assert q4_hw_ascii_lower(64)==64 && q4_hw_ascii_lower(65)==97;
+    #assert q4_hw_ascii_lower(90)==122 && q4_hw_ascii_lower(91)==91;
+    #assert !q4_hw_cuda_env_off("") && !q4_hw_cuda_env_off("1") && !q4_hw_cuda_env_off("/") && !q4_hw_cuda_env_off("00");
+    #assert q4_hw_cuda_env_off("0");
+    #assert q4_hw_cuda_env_off("off") && q4_hw_cuda_env_off("OFF") && q4_hw_cuda_env_off("Off");
+    #assert !q4_hw_cuda_env_off("xff") && !q4_hw_cuda_env_off("oxf") && !q4_hw_cuda_env_off("ofx") && !q4_hw_cuda_env_off("off0");
+    #assert q4_hw_cuda_env_off("false") && q4_hw_cuda_env_off("FALSE") && q4_hw_cuda_env_off("False");
+    #assert !q4_hw_cuda_env_off("xalse") && !q4_hw_cuda_env_off("fxlse") && !q4_hw_cuda_env_off("faxse");
+    #assert !q4_hw_cuda_env_off("falxe") && !q4_hw_cuda_env_off("falsx") && !q4_hw_cuda_env_off("false0");
+
+    // Full Q4_K int8 GEMM route admission
+    #assert q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,256,256,256,true,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,800,2048,4096,512,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,799,2048,4096,512,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,256,256,255,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,512,true,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,2048,true,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,4096,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,2560,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,2048,true,true,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,2048,true,false,true);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1200,l2_128m,false,1200,2048,4096,2048,false,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(800,40*1048576,false,800,512,512,256,true,false,false);
+    #assert q4_hw_cuda_admit_q4k_gemm(890,72*1048576,false,890,512,512,256,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(799,6*1048576,false,800,512,512,2048,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(900,50*1048576,false,900,512,512,2048,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1000,64*1048576,false,1000,512,512,2048,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,0,256,256,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,384,256,256,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,256,0,256,true,false,false);
+    #assert !q4_hw_cuda_admit_q4k_gemm(1210,l2_24m,true,1210,256,384,256,true,false,false);
+}
+
+#forall "GB10 vs sm_120 mbarrier ring & slice gates match independent reference across token batches" blk:1..<20, arch_idx:0..<4 {
+    m:=blk*128;
+    cc:=ifx arch_idx==0 then 890 else (ifx arch_idx==1 then 900 else (ifx arch_idx==2 then 1200 else 1210));
+    l2:=ifx arch_idx==3 then 24*1048576 else 128*1048576;
+    integ:=arch_idx==3;
+
+    got_q8:=q4_hw_cuda_use_gemm_ring(cc,l2,integ,cc,m,false,false);
+    want_q8:=(cc==1210 && m>=1024) || (cc==1200 && m>=256);
+    #assert got_q8==want_q8;
+
+    got_q4k:=q4_hw_cuda_use_gemm_ring(cc,l2,integ,cc,m,true,false);
+    want_q4k:=(cc==1210 && m>=512) || (cc==1200 && m>=256);
+    #assert got_q4k==want_q4k;
+
+    min_sl:=q4_hw_cuda_q4k_gemm_min_slice_m(cc,l2,integ);
+    got_sl:=q4_hw_cuda_q4k_gemm_slices_ok(m,min_sl);
+    rem:=m%2048;
+    tail:=ifx rem==0 then 2048 else rem;
+    want_sl:=ifx cc==1200 then tail>=2048 else true;
+    #assert got_sl==want_sl;
 }

@@ -94,7 +94,8 @@ static struct {
     void *cuda, *nvrtc;
     CUcontext context;
     CUdevice device;
-    int major, minor, sms, coop_launch, driver_version, ready;
+    int major, minor, sms, coop_launch, integrated, max_shared_optin, driver_version, ready;
+    int last_compiled_arch;
     int pdl_enabled;
     char log[16384];
     int prof_mode;
@@ -165,6 +166,7 @@ static struct {
     CUresult (*cuEventElapsedTime)(float *, PcEvent, PcEvent);
     CUresult (*cuLaunchKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **, void **);
     CUresult (*cuLaunchKernelEx)(const PcLaunchConfig *, PcKernel, void **, void **);
+    CUresult (*cuFuncSetAttribute)(PcKernel, int, int);
     CUresult (*cuStreamSetAttribute)(PcStream, int, const PcAttrValue *);
     void     *cuGraphConditionalHandleCreate_fn;
     CUresult (*cuLaunchCooperativeKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **);
@@ -274,6 +276,7 @@ static int load_cuda(void) {
     *(void **)&g.cuOccupancyMaxActiveBlocksPerMultiprocessor = pc_lib_symbol(g.cuda, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     *(void **)&g.cuCtxSetLimit = pc_lib_symbol(g.cuda, "cuCtxSetLimit");
     *(void **)&g.cuLaunchKernelEx = pc_lib_symbol(g.cuda, "cuLaunchKernelEx");
+    *(void **)&g.cuFuncSetAttribute = pc_lib_symbol(g.cuda, "cuFuncSetAttribute");
     *(void **)&g.cuStreamSetAttribute = pc_lib_symbol(g.cuda, "cuStreamSetAttribute");
     g.cuGraphConditionalHandleCreate_fn = pc_lib_symbol(g.cuda, "cuGraphConditionalHandleCreate");
     if (!g.cuGraphConditionalHandleCreate_fn) {
@@ -537,15 +540,20 @@ PcStatus pc_open(PcDeviceInfo *info) {
         if (check(g.cuCtxSetCurrent(g.context), "cuCtxSetCurrent")) return PC_DRIVER;
         pc_tls_ctx = g.context;
         /* 75 and 76: compute capability major and minor. */
-        if (check(g.cuDeviceGetAttribute(&g.major, 75, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
-        if (check(g.cuDeviceGetAttribute(&g.minor, 76, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
+        if (check(g.cuDeviceGetAttribute(&g.major, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
+        if (check(g.cuDeviceGetAttribute(&g.minor, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
         g.sms = 0;
         g.coop_launch = 0;
-        g.cuDeviceGetAttribute(&g.sms, 16, g.device);
-        g.cuDeviceGetAttribute(&g.coop_launch, 95, g.device);
+        g.integrated = 0;
+        g.max_shared_optin = 0;
+        g.cuDeviceGetAttribute(&g.sms, PC_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, g.device);
+        g.cuDeviceGetAttribute(&g.coop_launch, PC_CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, g.device);
+        g.cuDeviceGetAttribute(&g.integrated, PC_CU_DEVICE_ATTRIBUTE_INTEGRATED, g.device);
+        g.cuDeviceGetAttribute(&g.max_shared_optin, PC_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_OPTIN, g.device);
+        g.last_compiled_arch = g.major * 100 + g.minor * 10;
         if (g.cuCtxSetLimit) {
             int l2_b = 0, max_persist_b = 0;
-            g.cuDeviceGetAttribute(&l2_b, 38, g.device);
+            g.cuDeviceGetAttribute(&l2_b, PC_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, g.device);
             g.cuDeviceGetAttribute(&max_persist_b, 108, g.device);
             const char *l2_env = getenv("QWEN4_L2_PERSIST_MB");
             if (l2_env && atoi(l2_env) >= 0) {
@@ -554,7 +562,8 @@ PcStatus pc_open(PcDeviceInfo *info) {
                 (void)g.cuCtxSetLimit(6, req); /* CU_LIMIT_PERSISTING_L2_CACHE_SIZE */
             } else if (l2_b >= 48 * 1024 * 1024 && max_persist_b > 0) {
                 /* Reserve up to 75% of L2 (capped at 80 MiB or max_persist_b) for L2::evict_last
-                   46.25 MiB Q4_S4 dvocab + 22.4 MiB Q8S MoE routers on Ada/Hopper/Blackwell! */
+                   46.25 MiB Q4_S4 dvocab + 22.4 MiB Q8S MoE routers on discrete Ada/Hopper/Blackwell
+                   (skipped on 24 MiB L2 GB10 sm_121 so GEMM tile streaming retains the full L2!). */
                 size_t want = ((size_t)l2_b * 3ULL) / 4ULL;
                 if (want > 80ULL * 1024ULL * 1024ULL) want = 80ULL * 1024ULL * 1024ULL;
                 if (want > (size_t)max_persist_b) want = (size_t)max_persist_b;
@@ -575,13 +584,15 @@ PcStatus pc_open(PcDeviceInfo *info) {
         memset(info, 0, sizeof *info);
         info->major = g.major;
         info->minor = g.minor;
-        g.cuDeviceGetAttribute(&info->sms, 16, g.device); /* multiprocessor count */
-        g.cuDeviceGetAttribute(&info->max_threads, 1, g.device); /* threads per block */
-        g.cuDeviceGetAttribute(&info->max_shared, 8, g.device); /* shared bytes per block */
-        g.cuDeviceGetAttribute(&info->l2_bytes, 38, g.device); /* L2 cache bytes */
-        g.cuDeviceGetAttribute(&info->mem_clock_khz, 36, g.device); /* memory clock kHz */
-        g.cuDeviceGetAttribute(&info->mem_bus_bits, 37, g.device); /* memory bus width bits */
+        g.cuDeviceGetAttribute(&info->sms, PC_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, g.device);
+        g.cuDeviceGetAttribute(&info->max_threads, PC_CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, g.device);
+        g.cuDeviceGetAttribute(&info->max_shared, PC_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, g.device);
+        g.cuDeviceGetAttribute(&info->l2_bytes, PC_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, g.device);
+        g.cuDeviceGetAttribute(&info->mem_clock_khz, PC_CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, g.device);
+        g.cuDeviceGetAttribute(&info->mem_bus_bits, PC_CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, g.device);
         info->coop_launch = (g.coop_launch && g.cuLaunchCooperativeKernel && g.cuOccupancyMaxActiveBlocksPerMultiprocessor) ? 1 : 0;
+        info->integrated = g.integrated ? 1 : 0;
+        info->max_shared_optin = (g.max_shared_optin > info->max_shared) ? g.max_shared_optin : info->max_shared;
         g.cuDeviceGetName(info->name, (int)sizeof info->name, g.device);
         g.cuDriverGetVersion(&info->driver_version);
         if (check(g.cuMemGetInfo(&info->free_bytes, &info->total_bytes), "cuMemGetInfo")) return PC_DRIVER;
@@ -1025,7 +1036,10 @@ static PcStatus pc_load_ptxb_ex(const uint8_t *bytes, size_t length, PcModule *m
         CUresult cr = g.cuModuleLoadDataEx(module, img, 0, NULL, NULL);
         free(aligned_copy);
         if (cr == 0) {
-            if (!is_internal) g.native_cubin_loads++;
+            if (!is_internal) {
+                g.native_cubin_loads++;
+                g.last_compiled_arch = (int)(device_sm * 10u);
+            }
             if (seconds) *seconds = pc_now() - began;
             return PC_OK;
         }
@@ -1060,6 +1074,7 @@ static PcStatus pc_load_ptxb_ex(const uint8_t *bytes, size_t length, PcModule *m
     }
 
     PcStatus s = pc_load_ptx_with_cubin_cache(bytes + ptx_off, (size_t)ptx_len, 1, module);
+    if (s == PC_OK && !is_internal) g.last_compiled_arch = (int)(best_ptx_sm * 10u);
     if (seconds) *seconds = pc_now() - began;
     return s;
 }
@@ -1068,10 +1083,35 @@ static PcStatus pc_load_ptxb(const uint8_t *bytes, size_t length, PcModule *modu
     return pc_load_ptxb_ex(bytes, length, module, began, seconds, 0);
 }
 
+static int pc_parse_ptx_target_arch(const uint8_t *bytes, size_t len) {
+    const char *s = (const char *)bytes;
+    size_t lim = len < 4096u ? len : 4096u;
+    for (size_t i = 0; i + 11u < lim; i++) {
+        if (memcmp(s + i, ".target", 7) == 0 && (s[i + 7] == ' ' || s[i + 7] == '\t')) {
+            size_t j = i + 8u;
+            while (j < lim && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j + 4u <= lim && memcmp(s + j, "sm_", 3) == 0) {
+                int v = 0;
+                j += 3u;
+                while (j < lim && s[j] >= '0' && s[j] <= '9') {
+                    v = v * 10 + (s[j] - '0');
+                    j++;
+                }
+                if (v >= 50) return v * 10;
+            }
+        }
+    }
+    return 0;
+}
+
 static PcStatus pc_load_raw_ptx(const uint8_t *bytes, size_t length, PcModule *module, double began, double *seconds) {
     int nul_term = (length > 0 && bytes[length - 1] == 0) ? 1 : 0;
     size_t plen = nul_term ? (length - 1) : length;
     PcStatus s = pc_load_ptx_with_cubin_cache(bytes, plen, nul_term, module);
+    if (s == PC_OK) {
+        int targ = pc_parse_ptx_target_arch(bytes, plen);
+        g.last_compiled_arch = targ > 0 ? targ : (g.major * 100 + g.minor * 10);
+    }
     if (seconds) *seconds = pc_now() - began;
     return s;
 }
@@ -1096,7 +1136,10 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     /* 2.5 Raw ELF CUBIN image — zero PTX JIT. */
     if (length >= 4 && memcmp(bytes, "\x7f" "ELF", 4) == 0) {
         PcStatus cs = check(g.cuModuleLoadDataEx(module, bytes, 0, NULL, NULL), "cuModuleLoadDataEx (.cubin)");
-        if (cs == PC_OK) g.native_cubin_loads++;
+        if (cs == PC_OK) {
+            g.native_cubin_loads++;
+            g.last_compiled_arch = g.major * 100 + g.minor * 10;
+        }
         if (seconds) *seconds = pc_now() - began;
         return cs;
     }
@@ -1111,6 +1154,7 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
         char *cached = pc_cache_read(cache_file, &clen);
         if (cached) {
             if (pc_load_ptx_with_cubin_cache((const uint8_t *)cached, clen, 1, module) == PC_OK) {
+                g.last_compiled_arch = g.major * 100 + g.minor * 10;
                 free(cached);
                 if (seconds) *seconds = pc_now() - began;
                 return PC_OK;
@@ -1154,7 +1198,10 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     g.nvrtcDestroyProgram(&program);
     size_t raw_ptx_len = (ptx_size > 0 && ptx[ptx_size - 1] == '\0') ? (ptx_size - 1) : ptx_size;
     PcStatus s = pc_load_ptx_with_cubin_cache((const uint8_t *)ptx, raw_ptx_len, 1, module);
-    if (s == PC_OK && has_cache && raw_ptx_len > 0) pc_cache_write(cache_file, ptx, raw_ptx_len);
+    if (s == PC_OK) {
+        g.last_compiled_arch = g.major * 100 + g.minor * 10;
+        if (has_cache && raw_ptx_len > 0) pc_cache_write(cache_file, ptx, raw_ptx_len);
+    }
     free(ptx);
     if (seconds) *seconds = pc_now() - began;
     return s;
@@ -1723,6 +1770,10 @@ static PcStatus launch_smem(PcKernel kernel, int64_t items, int64_t threads, int
     pc_ensure_ctx();
     if (!kernel || threads < 0 || block < 1 || block > 1024 || count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
     if (items == 0 || threads == 0) return PC_OK;
+    if (smem_bytes > 49152u && !g.in_capture && g.cuFuncSetAttribute) {
+        /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */
+        (void)g.cuFuncSetAttribute(kernel, 8, (int)smem_bytes);
+    }
     int64_t blocks = (threads + block - 1) / block;
     if (blocks > 2147483647) return PC_ARGUMENT;
     PcSlot slot[80];void *pointers[80];
@@ -1809,6 +1860,18 @@ PcStatus pc_launch_groups_smem(PcKernel kernel, int64_t groups, int threads, uns
 }
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream) {
     return pc_launch_groups_smem(kernel, groups, threads, 0u, args, count, stream);
+}
+PcStatus pc_set_kernel_max_smem(PcKernel kernel, unsigned int smem_bytes) {
+    if (!g.ready) return PC_ABSENT;
+    if (!kernel) return PC_ARGUMENT;
+    if (smem_bytes <= 49152u) return PC_OK;
+    pc_ensure_ctx();
+    if (!g.cuFuncSetAttribute) return PC_DRIVER;
+    return check(g.cuFuncSetAttribute(kernel, 8 /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */, (int)smem_bytes), "cuFuncSetAttribute");
+}
+int pc_highest_compiled_arch(void) {
+    if (!g.ready) return 0;
+    return g.last_compiled_arch > 0 ? g.last_compiled_arch : (g.major * 100 + g.minor * 10);
 }
 int pc_max_coop_groups(PcKernel kernel, int threads) {
     if (!g.ready || !g.coop_launch || !g.cuLaunchCooperativeKernel || !g.cuOccupancyMaxActiveBlocksPerMultiprocessor) return 0;

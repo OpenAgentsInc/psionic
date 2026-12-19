@@ -11,6 +11,7 @@
 #load "@coax/compute/mma.coax";
 #load "kernels-sm90-fp8.coax";
 #load "kernels-sm120-nvfp4.coax";
+#load "kernels-cuda-q4k-ring.coax";
 
 Q4_T32 :: 32;
 Q4_T64 :: 64;

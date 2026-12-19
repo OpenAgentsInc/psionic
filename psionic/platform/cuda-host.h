@@ -54,17 +54,32 @@ typedef void *PcKernel;
 typedef void *PcStream;
 typedef void *PcEvent;
 
+/* CUDA Driver API CUdevice_attribute ordinals queried via cuDeviceGetAttribute (cuda.h ABI). */
+#define PC_CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK       1
+#define PC_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK 8
+#define PC_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT        16
+#define PC_CU_DEVICE_ATTRIBUTE_INTEGRATED                  18
+#define PC_CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE           36
+#define PC_CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH     37
+#define PC_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE               38
+#define PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR    75
+#define PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR    76
+#define PC_CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH          95
+#define PC_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_OPTIN     97
+
 typedef struct {
     int major, minor, sms;
     char name[128];
     size_t free_bytes, total_bytes;
     int driver_version;
-    int max_threads;  /* attribute 1: threads per block */
-    int max_shared;   /* attribute 8: shared bytes per block */
-    int l2_bytes;     /* attribute 38: L2 cache size in bytes */
-    int mem_clock_khz;/* attribute 36: peak memory clock in kHz (0 if unavailable) */
-    int mem_bus_bits; /* attribute 37: memory bus width in bits */
-    int coop_launch;  /* attribute 95: 1 if cuLaunchCooperativeKernel supported */
+    int max_threads;      /* attribute 1: threads per block */
+    int max_shared;       /* attribute 8: shared bytes per block */
+    int l2_bytes;         /* attribute 38 (CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE): L2 cache size in bytes */
+    int mem_clock_khz;    /* attribute 36: peak memory clock in kHz (0 if unavailable) */
+    int mem_bus_bits;     /* attribute 37: memory bus width in bits */
+    int coop_launch;      /* attribute 95: 1 if cuLaunchCooperativeKernel supported */
+    int integrated;       /* attribute 18 (CU_DEVICE_ATTRIBUTE_INTEGRATED): 1 on unified-RAM iGPU/SoC (e.g. GB10) */
+    int max_shared_optin; /* attribute 97: max opt-in dynamic shared bytes per block */
 } PcDeviceInfo;
 
 /* Kernel arguments, in parameter order after the work-item count. */
@@ -147,6 +162,10 @@ PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg 
    block of `threads` = T threads (a multiple of 32 from 32 to 1024). */
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream);
 PcStatus pc_launch_groups_smem(PcKernel kernel, int64_t groups, int threads, unsigned int smem_bytes, const PcArg *args, int count, PcStream stream);
+/* Opt in a kernel to >48 KiB dynamic shared memory (CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES). */
+PcStatus pc_set_kernel_max_smem(PcKernel kernel, unsigned int smem_bytes);
+/* Highest compiled CUDA arch (major*100 + minor*10, e.g. 900, 1200, 1210) of the most recently loaded user PcModule. */
+int      pc_highest_compiled_arch(void);
 /* Maximum resident cooperative CTA count (`sms * active_blocks_per_sm`), or 0 if unsupported. */
 int pc_max_coop_groups(PcKernel kernel, int threads);
 /* Launches `groups` cooperative CTAs of `threads` threads via cuLaunchCooperativeKernel. */

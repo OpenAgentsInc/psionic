@@ -902,6 +902,22 @@ struct Qwen4Session {
     PcModule          module;
     PcKernel          kernels[Q4K_COUNT];
     unsigned int      ksmem[Q4K_COUNT];
+    PcModule          q4k_gemm_mod;
+    PcKernel          k_q4k_quant_x;
+    PcKernel          k_q4k_gemm;
+    PcKernel          k_q4k_gemm_ring;
+    PcKernel          k_q4k_gemm_ring_stall;
+    PcKernel          k_q4k_reduce;
+    int               q4k_gemm_compiled_arch;
+    int               q4k_gemm_env_off;
+    int               gemm_ring_env_off;
+    int               gemm_ring_debug_stall;
+    PcBuffer          d_q4k_gemm_x;
+    size_t            q4k_gemm_x_cap_bytes;
+    PcBuffer          d_q4k_gemm_ws;
+    size_t            q4k_gemm_ws_cap_bytes;
+    uint64_t          q4k_gemm_launches;
+    uint64_t          q4k_gemm_ring_launches;
     PcStream          stream;
     PcStream          active_stream;
     PcStream          aux_stream;
@@ -1773,6 +1789,778 @@ static int q4_load_cuda_module(const char *kernel_path, PcModule *out_mod,
     return 1;
 }
 
+/* ---- AC-02 (#1276): Zero-repack in-place 144 B Q4_K int8 m16n8k32 GEMM + static-__shared__ mbarrier ring ---- */
+
+#define Q4G_HOST_SMEM_BYTES      97280u
+#define Q4G_HOST_RING_STAT_BYTES 48u
+#define Q4G_HOST_SLICE_M         2048
+#define Q4G_HOST_BM              128
+#define Q4G_HOST_BN              256
+#define Q4G_HOST_SB_K            256
+#define Q4G_HOST_SB_BYTES        144
+
+static const char g_q4_q4k_ring_cu_src[] =
+"#if !defined(__CUDACC_RTC__)\n"
+"#include <stdint.h>\n"
+"#include <stddef.h>\n"
+"#else\n"
+"typedef signed char int8_t;\n"
+"typedef short int16_t;\n"
+"typedef int int32_t;\n"
+"typedef long long int64_t;\n"
+"typedef unsigned char uint8_t;\n"
+"typedef unsigned short uint16_t;\n"
+"typedef unsigned int uint32_t;\n"
+"typedef unsigned long long uint64_t;\n"
+"typedef unsigned long long size_t;\n"
+"#endif\n"
+"\n"
+"struct Q4gViewU16 { uint16_t *data; int64_t count; };\n"
+"struct Q4gViewU32 { uint32_t *data; int64_t count; };\n"
+"struct Q4gViewF32 { float    *data; int64_t count; };\n"
+"\n"
+"#if !defined(GGML_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n"
+"#define Q4G_DEVICE_CODE 1\n"
+"#if __CUDA_ARCH__ >= 900\n"
+"#define Q4G_RING_DEVICE_CODE 1\n"
+"#endif\n"
+"#endif\n"
+"\n"
+"#define Q4G_QK          32\n"
+"#define Q4G_SB_K        256\n"
+"#define Q4G_SB_BYTES    144\n"
+"#define Q4G_BN          256\n"
+"#define Q4G_BM          128\n"
+"#define Q4G_BK          64\n"
+"#define Q4G_KB_STAGE    2\n"
+"#define Q4G_SB_STAGES   4\n"
+"#define Q4G_STAGES      3\n"
+"#define Q4G_NTHREADS    256\n"
+"#define Q4G_WARPS_N     4\n"
+"#define Q4G_WARPS_M     2\n"
+"#define Q4G_WN          64\n"
+"#define Q4G_WM          64\n"
+"#define Q4G_MI          4\n"
+"#define Q4G_NI          8\n"
+"\n"
+"#define Q4G_SW_ROW      32\n"
+"#define Q4G_SW_BYTES    (Q4G_BN * Q4G_SW_ROW)\n"
+"#define Q4G_SX_BYTES    (Q4G_BM * Q4G_BK)\n"
+"#define Q4G_SDX_BYTES   (Q4G_KB_STAGE * Q4G_BM * 4)\n"
+"#define Q4G_STAGE_BYTES (Q4G_SW_BYTES + Q4G_SX_BYTES + Q4G_SDX_BYTES)\n"
+"#define Q4G_RH_BASE     (Q4G_STAGES * Q4G_STAGE_BYTES)\n"
+"#define Q4G_RH_SLOT     (Q4G_BN * 16)\n"
+"#define Q4G_XS_BASE     (Q4G_RH_BASE + 2 * Q4G_RH_SLOT)\n"
+"#define Q4G_XS_SLOT     (Q4G_BM * 16)\n"
+"#define Q4G_DEC_BASE    (Q4G_XS_BASE + 2 * Q4G_XS_SLOT)\n"
+"#define Q4G_DEC_ROW     64\n"
+"#define Q4G_DEC_SLOT    (Q4G_BN * Q4G_DEC_ROW)\n"
+"#define Q4G_SMEM_BYTES  (Q4G_DEC_BASE + 2 * Q4G_DEC_SLOT)\n"
+"static_assert(Q4G_SMEM_BYTES == 97280, \"Q4G_SMEM_BYTES\");\n"
+"static_assert(Q4G_SMEM_BYTES + 2 * 8 * Q4G_STAGES <= 101376, \"GB10 / sm_120 opt-in smem\");\n"
+"\n"
+"#ifdef Q4G_DEVICE_CODE\n"
+"static __device__ __forceinline__ uint32_t q4g_cvta_shared(const void *p) {\n"
+"    uint64_t s64;\n"
+"    asm(\"cvta.to.shared.u64 %0, %1;\\n\" : \"=l\"(s64) : \"l\"(p));\n"
+"    return (uint32_t)s64;\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_cp_async16(uint32_t saddr, const void *g) {\n"
+"    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(saddr), \"l\"(g) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_cp_async_commit(void) {\n"
+"    asm volatile(\"cp.async.commit_group;\\n\" ::: \"memory\");\n"
+"}\n"
+"template <int N>\n"
+"static __device__ __forceinline__ void q4g_cp_async_wait(void) {\n"
+"    asm volatile(\"cp.async.wait_group %0;\\n\" :: \"n\"(N) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_ldsm_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, uint32_t addr) {\n"
+"    asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\\n\"\n"
+"                 : \"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3) : \"r\"(addr) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ uint32_t q4g_lds_u32(uint32_t addr) {\n"
+"    uint32_t v;\n"
+"    asm volatile(\"ld.shared.u32 %0, [%1];\\n\" : \"=r\"(v) : \"r\"(addr) : \"memory\");\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ float q4g_lds_f32(uint32_t addr) {\n"
+"    float v;\n"
+"    asm volatile(\"ld.shared.f32 %0, [%1];\\n\" : \"=f\"(v) : \"r\"(addr) : \"memory\");\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ float2 q4g_lds_f2(uint32_t addr) {\n"
+"    float2 v;\n"
+"    asm volatile(\"ld.shared.v2.f32 {%0, %1}, [%2];\\n\" : \"=f\"(v.x), \"=f\"(v.y) : \"r\"(addr) : \"memory\");\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ uint4 q4g_lds_u4(uint32_t addr) {\n"
+"    uint4 v;\n"
+"    asm volatile(\"ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\\n\"\n"
+"                 : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w) : \"r\"(addr) : \"memory\");\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_sts_u32(uint32_t addr, uint32_t v) {\n"
+"    asm volatile(\"st.shared.u32 [%0], %1;\\n\" :: \"r\"(addr), \"r\"(v) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_sts_u4(uint32_t addr, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {\n"
+"    asm volatile(\"st.shared.v4.u32 [%0], {%1, %2, %3, %4};\\n\" :: \"r\"(addr), \"r\"(a), \"r\"(b), \"r\"(c), \"r\"(d) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_mma_u8s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {\n"
+"    asm(\"mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\\n\"\n"
+"        : \"=r\"(d[0]), \"=r\"(d[1]), \"=r\"(d[2]), \"=r\"(d[3])\n"
+"        : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1), \"r\"(0));\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_mma_f16k8(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {\n"
+"    asm(\"mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %7, %7, %7};\\n\"\n"
+"        : \"=f\"(d[0]), \"=f\"(d[1]), \"=f\"(d[2]), \"=f\"(d[3])\n"
+"        : \"r\"(a0), \"r\"(a1), \"r\"(b0), \"f\"(0.0f));\n"
+"}\n"
+"static __device__ __forceinline__ float q4g_f16_lo(uint32_t w) {\n"
+"    float v;\n"
+"    unsigned short h = (unsigned short)(w & 0xffffu);\n"
+"    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(v) : \"h\"(h));\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ float q4g_f16_hi(uint32_t w) {\n"
+"    float v;\n"
+"    unsigned short h = (unsigned short)(w >> 16);\n"
+"    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(v) : \"h\"(h));\n"
+"    return v;\n"
+"}\n"
+"static __device__ __forceinline__ uint16_t q4g_f32_to_f16_rn(float x) {\n"
+"    unsigned short h;\n"
+"    asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(x));\n"
+"    return (uint16_t)h;\n"
+"}\n"
+"static __device__ __forceinline__ uint16_t q4g_s32_to_f16_rn(int x) {\n"
+"    unsigned short h;\n"
+"    asm(\"cvt.rn.f16.s32 %0, %1;\" : \"=h\"(h) : \"r\"(x));\n"
+"    return (uint16_t)h;\n"
+"}\n"
+"\n"
+"static __device__ __forceinline__ int q4g_sw_off(int row, int kc) { return row * Q4G_SW_ROW + 16 * (kc ^ ((row >> 2) & 1)); }\n"
+"static __device__ __forceinline__ int q4g_sx_off(int tok, int kc) { return Q4G_SW_BYTES + tok * Q4G_BK + 16 * (kc ^ ((tok >> 1) & 3)); }\n"
+"static __device__ __forceinline__ int q4g_sdx_off(int j, int tok) { return Q4G_SW_BYTES + Q4G_SX_BYTES + (j * Q4G_BM + tok) * 4; }\n"
+"static __device__ __forceinline__ int q4g_stage_base(int slot) { return slot * Q4G_STAGE_BYTES; }\n"
+"static __device__ __forceinline__ int q4g_dsc_word(int row, int s) { return s ^ (2 * ((row >> 1) & 3)); }\n"
+"\n"
+"static __device__ __forceinline__ int q4g_a_ldsm_off(int warp_n, int mi, int lane) {\n"
+"    const int row = warp_n * Q4G_WN + 16 * mi + (lane & 7) + 8 * ((lane >> 3) & 1);\n"
+"    return q4g_sw_off(row, lane >> 4);\n"
+"}\n"
+"static __device__ __forceinline__ int q4g_b_ldsm_off(int warp_m, int p, int j, int lane) {\n"
+"    const int tok = warp_m * Q4G_WM + 16 * p + 8 * (lane >> 4) + (lane & 7);\n"
+"    return q4g_sx_off(tok, 2 * j + ((lane >> 3) & 1));\n"
+"}\n"
+"static __device__ __forceinline__ int q4g_row(int warp_n, int mi, int h, int lane) { return warp_n * Q4G_WN + 16 * mi + (lane >> 2) + 8 * h; }\n"
+"static __device__ __forceinline__ int q4g_dx_tok(int warp_m, int ni, int lane) { return warp_m * Q4G_WM + 8 * ni + 2 * (lane & 3); }\n"
+"static __device__ __forceinline__ int q4g_out_tok(int warp_m, int ni, int r, int lane) { return warp_m * Q4G_WM + 8 * ni + 2 * (lane & 3) + (r & 1); }\n"
+"\n"
+"static __device__ __forceinline__ void q4g_scale_min(const uint8_t (&q)[12], int s, int &sc, int &m) {\n"
+"    if (s < 4) {\n"
+"        sc = q[s] & 63;\n"
+"        m  = q[s + 4] & 63;\n"
+"    } else {\n"
+"        sc = (q[s + 4] & 0xF) | ((q[s - 4] >> 6) << 4);\n"
+"        m  = (q[s + 4] >> 4) | ((q[s] >> 6) << 4);\n"
+"    }\n"
+"}\n"
+"\n"
+"static __device__ __forceinline__ void q4g_decode_row(uint32_t dst_row, uint4 h, int row) {\n"
+"    const float d = q4g_f16_lo(h.x), dmin = q4g_f16_hi(h.x);\n"
+"    uint8_t q[12];\n"
+"#pragma unroll\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        q[i]     = (uint8_t)(h.y >> (8 * i));\n"
+"        q[4 + i] = (uint8_t)(h.z >> (8 * i));\n"
+"        q[8 + i] = (uint8_t)(h.w >> (8 * i));\n"
+"    }\n"
+"    uint32_t mh[4];\n"
+"#pragma unroll\n"
+"    for (int s = 0; s < 8; s++) {\n"
+"        int sc = 0, m = 0;\n"
+"        q4g_scale_min(q, s, sc, m);\n"
+"        const float dsc = (s & 1) ? __fmul_rn(__fmul_rn(d, (float)sc), 0.0625f) : __fmul_rn(d, (float)sc);\n"
+"        q4g_sts_u32(dst_row + 4u * (uint32_t)q4g_dsc_word(row, s), __float_as_uint(dsc));\n"
+"        const uint32_t mbits = (uint32_t)q4g_s32_to_f16_rn(m);\n"
+"        if (s & 1) {\n"
+"            mh[s >> 1] |= mbits << 16;\n"
+"        } else {\n"
+"            mh[s >> 1] = mbits;\n"
+"        }\n"
+"    }\n"
+"    q4g_sts_u4(dst_row + 32u, mh[0], mh[1], mh[2], mh[3]);\n"
+"    q4g_sts_u32(dst_row + 48u, __float_as_uint(-dmin));\n"
+"}\n"
+"\n"
+"#ifdef Q4G_RING_DEVICE_CODE\n"
+"static __device__ __forceinline__ void q4g_ring_init(uint32_t bar, uint32_t count) {\n"
+"    asm volatile(\"mbarrier.init.shared.b64 [%0], %1;\\n\" :: \"r\"(bar), \"r\"(count) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_ring_arrive(uint32_t bar) {\n"
+"    asm volatile(\"{\\n\\t.reg .b64 st;\\n\\tmbarrier.arrive.shared.b64 st, [%0];\\n\\t}\\n\" :: \"r\"(bar) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_ring_cp_arrive(uint32_t bar) {\n"
+"    asm volatile(\"cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\\n\" :: \"r\"(bar) : \"memory\");\n"
+"}\n"
+"static __device__ __forceinline__ void q4g_ring_wait(uint32_t bar, uint32_t parity) {\n"
+"    asm volatile(\"{\\n\\t.reg .pred p;\\n\\tQ4G_RING_WAIT_%=:\\n\\t\"\n"
+"                 \"mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\\n\\t\"\n"
+"                 \"@!p bra Q4G_RING_WAIT_%=;\\n\\t}\\n\" :: \"r\"(bar), \"r\"(parity) : \"memory\");\n"
+"}\n"
+"#endif\n"
+"\n"
+"template <bool RING, bool STALL>\n"
+"static __device__ __forceinline__ void q4g_gemm_core(\n"
+"    int64_t coax_item, int M, int m_valid, int N, int K, int S,\n"
+"    size_t row_bytes, int wfast_max_k, float scale_out, int add_out,\n"
+"    const char * __restrict__ W, const int8_t * __restrict__ Xq,\n"
+"    const float * __restrict__ Xd, const uint16_t * __restrict__ Xs,\n"
+"    float * __restrict__ Y, uint64_t *ring_bar_static)\n"
+"{\n"
+"    extern __shared__ __align__(128) uint8_t smem[];\n"
+"    const uint32_t sbase = q4g_cvta_shared(smem);\n"
+"    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;\n"
+"    const int warp_n = warp % Q4G_WARPS_N, warp_m = warp / Q4G_WARPS_N;\n"
+"    const int tiles_m = M / Q4G_BM, tiles_n = N / Q4G_BN;\n"
+"    const int n_tiles = tiles_m * tiles_n;\n"
+"    const int tile_idx = (int)(coax_item % n_tiles);\n"
+"    const int z = (int)(coax_item / n_tiles);\n"
+"    if (z >= S) return;\n"
+"    const bool wfast = K <= wfast_max_k;\n"
+"    const int tm = wfast ? (tile_idx / tiles_n) : (tile_idx % tiles_m);\n"
+"    const int tn = wfast ? (tile_idx % tiles_n) : (tile_idx / tiles_m);\n"
+"    const int n0 = tn * Q4G_BN, m0 = tm * Q4G_BM;\n"
+"    const int G = K / Q4G_SB_K;\n"
+"    const int g0 = (z * G) / S, g1 = ((z + 1) * G) / S;\n"
+"    const int nsb = g1 - g0;\n"
+"    const int s_begin = g0 * Q4G_SB_STAGES;\n"
+"    const int nst = nsb * Q4G_SB_STAGES;\n"
+"\n"
+"    float acc[Q4G_MI][Q4G_NI][4];\n"
+"#pragma unroll\n"
+"    for (int mi = 0; mi < Q4G_MI; mi++)\n"
+"#pragma unroll\n"
+"        for (int ni = 0; ni < Q4G_NI; ni++)\n"
+"#pragma unroll\n"
+"            for (int r = 0; r < 4; r++) acc[mi][ni][r] = 0.0f;\n"
+"\n"
+"    if (nsb > 0) {\n"
+"        const char *Wt = W + (size_t)n0 * row_bytes;\n"
+"        const int8_t *Xt = Xq + (size_t)m0 * (size_t)K;\n"
+"        const float *Xdt = Xd + m0;\n"
+"        uint32_t w_off[2], x_off[2];\n"
+"#pragma unroll\n"
+"        for (int i = 0; i < 2; i++) {\n"
+"            const int c = tid + Q4G_NTHREADS * i, row = c >> 1, kc = c & 1;\n"
+"            w_off[i] = (uint32_t)((size_t)row * row_bytes) + 16u + 16u * (uint32_t)kc;\n"
+"        }\n"
+"#pragma unroll\n"
+"        for (int i = 0; i < 2; i++) {\n"
+"            const int c = tid + Q4G_NTHREADS * i, row = c >> 2, kc = c & 3;\n"
+"            x_off[i] = (uint32_t)(row * K) + 16u * (uint32_t)kc;\n"
+"        }\n"
+"        const size_t h_off = (size_t)tid * row_bytes;\n"
+"\n"
+"        auto load_stage = [&](int ls, int slot) {\n"
+"            const int s = s_begin + ls;\n"
+"            const uint32_t st = sbase + (uint32_t)q4g_stage_base(slot);\n"
+"            const int gsb = s / Q4G_SB_STAGES, q = s % Q4G_SB_STAGES;\n"
+"            const uint32_t ws = (uint32_t)gsb * Q4G_SB_BYTES + 32u * (uint32_t)q;\n"
+"#pragma unroll\n"
+"            for (int i = 0; i < 2; i++) {\n"
+"                const int c = tid + Q4G_NTHREADS * i;\n"
+"                q4g_cp_async16(st + (uint32_t)q4g_sw_off(c >> 1, c & 1), Wt + w_off[i] + ws);\n"
+"            }\n"
+"            const uint32_t k0 = (uint32_t)s * Q4G_BK;\n"
+"#pragma unroll\n"
+"            for (int i = 0; i < 2; i++) {\n"
+"                const int c = tid + Q4G_NTHREADS * i;\n"
+"                q4g_cp_async16(st + (uint32_t)q4g_sx_off(c >> 2, c & 3), Xt + x_off[i] + k0);\n"
+"            }\n"
+"            if (tid < 64) {\n"
+"                const int kb0 = s * Q4G_KB_STAGE;\n"
+"                q4g_cp_async16(st + (uint32_t)q4g_sdx_off(tid >> 5, 4 * (tid & 31)),\n"
+"                               Xdt + (size_t)(kb0 + (tid >> 5)) * (size_t)M + 4u * (size_t)(tid & 31));\n"
+"            }\n"
+"            if (q == 0) {\n"
+"                const int lsb = ls / Q4G_SB_STAGES;\n"
+"                if (lsb + 1 < nsb) {\n"
+"                    q4g_cp_async16(sbase + Q4G_RH_BASE + (uint32_t)(((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16),\n"
+"                                   Wt + h_off + (size_t)(gsb + 1) * Q4G_SB_BYTES);\n"
+"                }\n"
+"                if (tid < Q4G_BM) {\n"
+"                    q4g_cp_async16(sbase + Q4G_XS_BASE + (uint32_t)((lsb & 1) * Q4G_XS_SLOT + tid * 16),\n"
+"                                   Xs + ((size_t)gsb * (size_t)M + (size_t)(m0 + tid)) * 8u);\n"
+"                }\n"
+"            }\n"
+"        };\n"
+"\n"
+"        q4g_decode_row(sbase + Q4G_DEC_BASE + (uint32_t)(tid * Q4G_DEC_ROW),\n"
+"                       *(const uint4 *)(Wt + h_off + (size_t)g0 * Q4G_SB_BYTES), tid);\n"
+"\n"
+"        const int t4 = lane & 3, g8 = lane >> 2;\n"
+"        if constexpr (!RING) {\n"
+"            (void)ring_bar_static;\n"
+"#pragma unroll\n"
+"            for (int ls = 0; ls < Q4G_STAGES - 1; ls++) {\n"
+"                if (ls < nst) load_stage(ls, ls % Q4G_STAGES);\n"
+"                q4g_cp_async_commit();\n"
+"            }\n"
+"            for (int it = 0; it < nst; it++) {\n"
+"                q4g_cp_async_wait<Q4G_STAGES - 2>();\n"
+"                __syncthreads();\n"
+"                {\n"
+"                    const int ls = it + Q4G_STAGES - 1;\n"
+"                    if (ls < nst) load_stage(ls, ls % Q4G_STAGES);\n"
+"                    q4g_cp_async_commit();\n"
+"                }\n"
+"                const int lsb = it / Q4G_SB_STAGES, q = it % Q4G_SB_STAGES;\n"
+"                if (q == 0 && lsb + 1 < nsb) {\n"
+"                    const uint4 h = q4g_lds_u4(sbase + Q4G_RH_BASE + (uint32_t)(((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16));\n"
+"                    q4g_decode_row(sbase + Q4G_DEC_BASE + (uint32_t)(((lsb + 1) & 1) * Q4G_DEC_SLOT + tid * Q4G_DEC_ROW), h, tid);\n"
+"                }\n"
+"                const uint32_t st  = sbase + (uint32_t)q4g_stage_base(it % Q4G_STAGES);\n"
+"                const uint32_t dec = sbase + Q4G_DEC_BASE + (uint32_t)((lsb & 1) * Q4G_DEC_SLOT);\n"
+"                const uint32_t xss = sbase + Q4G_XS_BASE + (uint32_t)((lsb & 1) * Q4G_XS_SLOT);\n"
+"#pragma unroll\n"
+"                for (int j = 0; j < Q4G_KB_STAGE; j++) {\n"
+"                    const int sb = Q4G_KB_STAGE * q + j;\n"
+"                    uint32_t b[Q4G_NI][2];\n"
+"#pragma unroll\n"
+"                    for (int p = 0; p < Q4G_NI / 2; p++) {\n"
+"                        uint32_t r[4];\n"
+"                        q4g_ldsm_x4(r[0], r[1], r[2], r[3], st + (uint32_t)q4g_b_ldsm_off(warp_m, p, j, lane));\n"
+"#pragma unroll\n"
+"                        for (int qq = 0; qq < 4; qq++) b[2 * p + (qq >> 1)][qq & 1] = r[qq];\n"
+"                    }\n"
+"                    float2 dx[Q4G_NI];\n"
+"#pragma unroll\n"
+"                    for (int ni = 0; ni < Q4G_NI; ni++) dx[ni] = q4g_lds_f2(st + (uint32_t)q4g_sdx_off(j, q4g_dx_tok(warp_m, ni, lane)));\n"
+"                    float dwj[Q4G_MI][2];\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++)\n"
+"#pragma unroll\n"
+"                        for (int h = 0; h < 2; h++) {\n"
+"                            const int row = q4g_row(warp_n, mi, h, lane);\n"
+"                            dwj[mi][h] = q4g_lds_f32(dec + (uint32_t)(row * Q4G_DEC_ROW + 4 * q4g_dsc_word(row, sb)));\n"
+"                        }\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++) {\n"
+"                        uint32_t a[4];\n"
+"                        q4g_ldsm_x4(a[0], a[1], a[2], a[3], st + (uint32_t)q4g_a_ldsm_off(warp_n, mi, lane));\n"
+"#pragma unroll\n"
+"                        for (int k = 0; k < 4; k++) a[k] &= (j == 0 ? 0x0F0F0F0Fu : 0xF0F0F0F0u);\n"
+"                        const float dw[2] = { dwj[mi][0], dwj[mi][1] };\n"
+"#pragma unroll\n"
+"                        for (int ni = 0; ni < Q4G_NI; ni++) {\n"
+"                            int d[4];\n"
+"                            q4g_mma_u8s8(d, a, b[ni][0], b[ni][1]);\n"
+"#pragma unroll\n"
+"                            for (int r = 0; r < 4; r++) {\n"
+"                                const int h = r >> 1;\n"
+"                                const float fdot = __int2float_rn(d[r]);\n"
+"                                const float p    = __fmul_rn(dw[h], (r & 1) ? dx[ni].y : dx[ni].x);\n"
+"                                acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);\n"
+"                            }\n"
+"                        }\n"
+"                    }\n"
+"                }\n"
+"                if (q == Q4G_SB_STAGES - 1) {\n"
+"                    uint32_t bs[Q4G_NI];\n"
+"#pragma unroll\n"
+"                    for (int ni = 0; ni < Q4G_NI; ni++) bs[ni] = q4g_lds_u32(xss + (uint32_t)((warp_m * Q4G_WM + 8 * ni + g8) * 16 + 4 * t4));\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++) {\n"
+"                        const int r0 = q4g_row(warp_n, mi, 0, lane), r1 = q4g_row(warp_n, mi, 1, lane);\n"
+"                        const uint32_t a0 = q4g_lds_u32(dec + (uint32_t)(r0 * Q4G_DEC_ROW + 32 + 4 * t4));\n"
+"                        const uint32_t a1 = q4g_lds_u32(dec + (uint32_t)(r1 * Q4G_DEC_ROW + 32 + 4 * t4));\n"
+"                        const float nd0 = q4g_lds_f32(dec + (uint32_t)(r0 * Q4G_DEC_ROW + 48));\n"
+"                        const float nd1 = q4g_lds_f32(dec + (uint32_t)(r1 * Q4G_DEC_ROW + 48));\n"
+"#pragma unroll\n"
+"                        for (int ni = 0; ni < Q4G_NI; ni++) {\n"
+"                            float t[4];\n"
+"                            q4g_mma_f16k8(t, a0, a1, bs[ni]);\n"
+"                            acc[mi][ni][0] = __fmaf_rn(nd0, t[0], acc[mi][ni][0]);\n"
+"                            acc[mi][ni][1] = __fmaf_rn(nd0, t[1], acc[mi][ni][1]);\n"
+"                            acc[mi][ni][2] = __fmaf_rn(nd1, t[2], acc[mi][ni][2]);\n"
+"                            acc[mi][ni][3] = __fmaf_rn(nd1, t[3], acc[mi][ni][3]);\n"
+"                        }\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"            q4g_cp_async_wait<0>();\n"
+"        } else {\n"
+"#ifdef Q4G_RING_DEVICE_CODE\n"
+"            constexpr int NS = Q4G_STAGES, RD = 1;\n"
+"            const uint32_t bar_full  = q4g_cvta_shared(ring_bar_static);\n"
+"            const uint32_t bar_empty = bar_full + 8u * NS;\n"
+"            if (tid == 0) {\n"
+"#pragma unroll\n"
+"                for (int s = 0; s < NS; s++) {\n"
+"                    q4g_ring_init(bar_full + 8u * (uint32_t)s, Q4G_NTHREADS);\n"
+"                    q4g_ring_init(bar_empty + 8u * (uint32_t)s, Q4G_NTHREADS);\n"
+"                }\n"
+"            }\n"
+"            __syncthreads();\n"
+"#pragma unroll\n"
+"            for (int ls = 0; ls < NS - 1 - RD; ls++) {\n"
+"                if (ls < nst) {\n"
+"                    load_stage(ls, ls);\n"
+"                    q4g_ring_cp_arrive(bar_full + 8u * (uint32_t)ls);\n"
+"                }\n"
+"            }\n"
+"            int cs = 0, rs = NS - 1, ps = NS - 1 - RD;\n"
+"            uint32_t cph = 0, pph = 0;\n"
+"#pragma unroll 1\n"
+"            for (int it = 0; it < nst; it++) {\n"
+"                if (it > 0) q4g_ring_arrive(bar_empty + 8u * (uint32_t)rs);\n"
+"                if (it + NS - 1 - RD < nst) {\n"
+"                    if (it + NS - 1 - RD >= NS) q4g_ring_wait(bar_empty + 8u * (uint32_t)ps, pph ^ 1u);\n"
+"                    if constexpr (STALL) {\n"
+"                        if (warp == (tile_idx & 7)) __nanosleep(20000);\n"
+"                    }\n"
+"                    load_stage(it + NS - 1 - RD, ps);\n"
+"                    q4g_ring_cp_arrive(bar_full + 8u * (uint32_t)ps);\n"
+"                }\n"
+"                q4g_ring_wait(bar_full + 8u * (uint32_t)cs, cph);\n"
+"                if constexpr (STALL) {\n"
+"                    if (warp == (tile_idx & 7)) __nanosleep(20000);\n"
+"                }\n"
+"                const int lsb = it / Q4G_SB_STAGES, q = it % Q4G_SB_STAGES;\n"
+"                if (q == 1 && lsb + 1 < nsb) {\n"
+"                    const uint4 h = q4g_lds_u4(sbase + Q4G_RH_BASE + (uint32_t)(((lsb + 1) & 1) * Q4G_RH_SLOT + tid * 16));\n"
+"                    q4g_decode_row(sbase + Q4G_DEC_BASE + (uint32_t)(((lsb + 1) & 1) * Q4G_DEC_SLOT + tid * Q4G_DEC_ROW), h, tid);\n"
+"                }\n"
+"                const uint32_t st  = sbase + (uint32_t)q4g_stage_base(cs);\n"
+"                const uint32_t dec = sbase + Q4G_DEC_BASE + (uint32_t)((lsb & 1) * Q4G_DEC_SLOT);\n"
+"                const uint32_t xss = sbase + Q4G_XS_BASE + (uint32_t)((lsb & 1) * Q4G_XS_SLOT);\n"
+"#pragma unroll\n"
+"                for (int j = 0; j < Q4G_KB_STAGE; j++) {\n"
+"                    const int sb = Q4G_KB_STAGE * q + j;\n"
+"                    uint32_t b[Q4G_NI][2];\n"
+"#pragma unroll\n"
+"                    for (int p = 0; p < Q4G_NI / 2; p++) {\n"
+"                        uint32_t r[4];\n"
+"                        q4g_ldsm_x4(r[0], r[1], r[2], r[3], st + (uint32_t)q4g_b_ldsm_off(warp_m, p, j, lane));\n"
+"#pragma unroll\n"
+"                        for (int qq = 0; qq < 4; qq++) b[2 * p + (qq >> 1)][qq & 1] = r[qq];\n"
+"                    }\n"
+"                    float2 dx[Q4G_NI];\n"
+"#pragma unroll\n"
+"                    for (int ni = 0; ni < Q4G_NI; ni++) dx[ni] = q4g_lds_f2(st + (uint32_t)q4g_sdx_off(j, q4g_dx_tok(warp_m, ni, lane)));\n"
+"                    float dwj[Q4G_MI][2];\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++)\n"
+"#pragma unroll\n"
+"                        for (int h = 0; h < 2; h++) {\n"
+"                            const int row = q4g_row(warp_n, mi, h, lane);\n"
+"                            dwj[mi][h] = q4g_lds_f32(dec + (uint32_t)(row * Q4G_DEC_ROW + 4 * q4g_dsc_word(row, sb)));\n"
+"                        }\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++) {\n"
+"                        uint32_t a[4];\n"
+"                        q4g_ldsm_x4(a[0], a[1], a[2], a[3], st + (uint32_t)q4g_a_ldsm_off(warp_n, mi, lane));\n"
+"#pragma unroll\n"
+"                        for (int k = 0; k < 4; k++) a[k] &= (j == 0 ? 0x0F0F0F0Fu : 0xF0F0F0F0u);\n"
+"                        const float dw[2] = { dwj[mi][0], dwj[mi][1] };\n"
+"#pragma unroll\n"
+"                        for (int ni = 0; ni < Q4G_NI; ni++) {\n"
+"                            int d[4];\n"
+"                            q4g_mma_u8s8(d, a, b[ni][0], b[ni][1]);\n"
+"#pragma unroll\n"
+"                            for (int r = 0; r < 4; r++) {\n"
+"                                const int h = r >> 1;\n"
+"                                const float fdot = __int2float_rn(d[r]);\n"
+"                                const float p    = __fmul_rn(dw[h], (r & 1) ? dx[ni].y : dx[ni].x);\n"
+"                                acc[mi][ni][r] = __fmaf_rn(fdot, p, acc[mi][ni][r]);\n"
+"                            }\n"
+"                        }\n"
+"                    }\n"
+"                }\n"
+"                if (q == Q4G_SB_STAGES - 1) {\n"
+"                    uint32_t bs[Q4G_NI];\n"
+"#pragma unroll\n"
+"                    for (int ni = 0; ni < Q4G_NI; ni++) bs[ni] = q4g_lds_u32(xss + (uint32_t)((warp_m * Q4G_WM + 8 * ni + g8) * 16 + 4 * t4));\n"
+"#pragma unroll\n"
+"                    for (int mi = 0; mi < Q4G_MI; mi++) {\n"
+"                        const int r0 = q4g_row(warp_n, mi, 0, lane), r1 = q4g_row(warp_n, mi, 1, lane);\n"
+"                        const uint32_t a0 = q4g_lds_u32(dec + (uint32_t)(r0 * Q4G_DEC_ROW + 32 + 4 * t4));\n"
+"                        const uint32_t a1 = q4g_lds_u32(dec + (uint32_t)(r1 * Q4G_DEC_ROW + 32 + 4 * t4));\n"
+"                        const float nd0 = q4g_lds_f32(dec + (uint32_t)(r0 * Q4G_DEC_ROW + 48));\n"
+"                        const float nd1 = q4g_lds_f32(dec + (uint32_t)(r1 * Q4G_DEC_ROW + 48));\n"
+"#pragma unroll\n"
+"                        for (int ni = 0; ni < Q4G_NI; ni++) {\n"
+"                            float t[4];\n"
+"                            q4g_mma_f16k8(t, a0, a1, bs[ni]);\n"
+"                            acc[mi][ni][0] = __fmaf_rn(nd0, t[0], acc[mi][ni][0]);\n"
+"                            acc[mi][ni][1] = __fmaf_rn(nd0, t[1], acc[mi][ni][1]);\n"
+"                            acc[mi][ni][2] = __fmaf_rn(nd1, t[2], acc[mi][ni][2]);\n"
+"                            acc[mi][ni][3] = __fmaf_rn(nd1, t[3], acc[mi][ni][3]);\n"
+"                        }\n"
+"                    }\n"
+"                }\n"
+"                rs = cs;\n"
+"                if (++cs == NS) { cs = 0; cph ^= 1u; }\n"
+"                if (++ps == NS) { ps = 0; pph ^= 1u; }\n"
+"            }\n"
+"#else\n"
+"            (void)ring_bar_static;\n"
+"            __trap();\n"
+"#endif\n"
+"        }\n"
+"    }\n"
+"\n"
+"    float *Yz = (S == 1) ? Y : (Y + (size_t)z * (size_t)m_valid * (size_t)N);\n"
+"#pragma unroll\n"
+"    for (int mi = 0; mi < Q4G_MI; mi++)\n"
+"#pragma unroll\n"
+"        for (int ni = 0; ni < Q4G_NI; ni++)\n"
+"#pragma unroll\n"
+"            for (int r = 0; r < 4; r++) {\n"
+"                const int n = n0 + q4g_row(warp_n, mi, r >> 1, lane);\n"
+"                const int m = m0 + q4g_out_tok(warp_m, ni, r, lane);\n"
+"                if (m < m_valid) {\n"
+"                    float *dst = Yz + (size_t)m * (size_t)N + (size_t)n;\n"
+"                    if (S == 1) {\n"
+"                        const float v = __fmul_rn(acc[mi][ni][r], scale_out);\n"
+"                        *dst = add_out ? __fadd_rn(*dst, v) : v;\n"
+"                    } else {\n"
+"                        *dst = acc[mi][ni][r];\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"}\n"
+"#endif /* Q4G_DEVICE_CODE */\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(Q4G_NTHREADS, 1) q4_q4k_gemm_quant_x(\n"
+"    int64_t coax_items, int64_t l_m_pad, int64_t l_m_valid, int64_t l_cols,\n"
+"    Q4gViewF32 l_x_f32, Q4gViewU32 l_xq_u32, Q4gViewF32 l_xd_f32, Q4gViewU16 l_xs_u16)\n"
+"{\n"
+"#ifdef Q4G_DEVICE_CODE\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items || l_m_pad <= 0 || l_cols <= 0 || (l_cols & 31) != 0) return;\n"
+"    const int K = (int)l_cols, M = (int)l_m_pad, m_valid = (int)l_m_valid;\n"
+"    const int n_blks = K >> 5;\n"
+"    const int groups_y = (n_blks + 31) >> 5;\n"
+"    const int m = (int)(item / groups_y);\n"
+"    const int by = (int)(item % groups_y);\n"
+"    if (m >= M) return;\n"
+"    const int b = by * 32 + ((int)threadIdx.x >> 3);\n"
+"    if (b >= n_blks) return;\n"
+"    const int lane = (int)threadIdx.x & 7;\n"
+"    const size_t xs_i = ((size_t)(b >> 3) * (size_t)M + (size_t)m) * 8u + (size_t)(b & 7);\n"
+"    int8_t *xq = (int8_t *)l_xq_u32.data;\n"
+"    if (m >= m_valid) {\n"
+"        ((char4 *)(xq + (size_t)m * (size_t)K + (size_t)b * Q4G_QK))[lane] = make_char4(0, 0, 0, 0);\n"
+"        if (lane == 0) {\n"
+"            l_xd_f32.data[(size_t)b * (size_t)M + (size_t)m] = 0.0f;\n"
+"            l_xs_u16.data[xs_i] = 0u;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    const unsigned smask = 0xFFu << (8 * (((int)threadIdx.x & 31) >> 3));\n"
+"    const float *xr = l_x_f32.data + (size_t)m * (size_t)K + (size_t)b * Q4G_QK;\n"
+"    float xi[4];\n"
+"    float amax = 0.0f;\n"
+"#pragma unroll\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        xi[i] = xr[lane * 4 + i];\n"
+"        amax = fmaxf(amax, fabsf(xi[i]));\n"
+"    }\n"
+"#pragma unroll\n"
+"    for (int offset = 4; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(smask, amax, offset));\n"
+"    const float d_inv = 127.0f / amax;\n"
+"    char4 qv;\n"
+"    if (amax == 0.0f) {\n"
+"        qv = make_char4(0, 0, 0, 0);\n"
+"    } else {\n"
+"        qv.x = (int8_t)roundf(__fmul_rn(xi[0], d_inv));\n"
+"        qv.y = (int8_t)roundf(__fmul_rn(xi[1], d_inv));\n"
+"        qv.z = (int8_t)roundf(__fmul_rn(xi[2], d_inv));\n"
+"        qv.w = (int8_t)roundf(__fmul_rn(xi[3], d_inv));\n"
+"    }\n"
+"    int isum = (int)qv.x + (int)qv.y + (int)qv.z + (int)qv.w;\n"
+"#pragma unroll\n"
+"    for (int offset = 4; offset > 0; offset >>= 1) isum += __shfl_xor_sync(smask, isum, offset);\n"
+"    ((char4 *)(xq + (size_t)m * (size_t)K + (size_t)b * Q4G_QK))[lane] = qv;\n"
+"    if (lane == 0) {\n"
+"        const float d = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);\n"
+"        l_xd_f32.data[(size_t)b * (size_t)M + (size_t)m] = d;\n"
+"        l_xs_u16.data[xs_i] = q4g_f32_to_f16_rn(__fmul_rn(d, (float)isum));\n"
+"    }\n"
+"#else\n"
+"    (void)coax_items; (void)l_m_pad; (void)l_m_valid; (void)l_cols;\n"
+"    (void)l_x_f32; (void)l_xq_u32; (void)l_xd_f32; (void)l_xs_u16;\n"
+"    __trap();\n"
+"#endif\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(Q4G_NTHREADS, 1) q4_q4k_int8_gemm(\n"
+"    int64_t coax_items, int64_t l_m_pad, int64_t l_m_valid, int64_t l_rows, int64_t l_cols,\n"
+"    int64_t l_split_k, int64_t l_row_bytes, int64_t l_wfast_max_k, float l_scale_out, int64_t l_add_out,\n"
+"    Q4gViewU16 l_w_u16, Q4gViewU32 l_xq_u32, Q4gViewF32 l_xd_f32, Q4gViewU16 l_xs_u16, Q4gViewF32 l_out_f32)\n"
+"{\n"
+"#ifdef Q4G_DEVICE_CODE\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items) return;\n"
+"    q4g_gemm_core<false, false>(\n"
+"        item, (int)l_m_pad, (int)l_m_valid, (int)l_rows, (int)l_cols, (int)l_split_k,\n"
+"        (size_t)l_row_bytes, (int)l_wfast_max_k, l_scale_out, (int)l_add_out,\n"
+"        (const char *)l_w_u16.data, (const int8_t *)l_xq_u32.data,\n"
+"        l_xd_f32.data, l_xs_u16.data, l_out_f32.data, nullptr);\n"
+"#else\n"
+"    (void)coax_items; (void)l_m_pad; (void)l_m_valid; (void)l_rows; (void)l_cols;\n"
+"    (void)l_split_k; (void)l_row_bytes; (void)l_wfast_max_k; (void)l_scale_out; (void)l_add_out;\n"
+"    (void)l_w_u16; (void)l_xq_u32; (void)l_xd_f32; (void)l_xs_u16; (void)l_out_f32;\n"
+"    __trap();\n"
+"#endif\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(Q4G_NTHREADS, 1) q4_q4k_int8_gemm_ring(\n"
+"    int64_t coax_items, int64_t l_m_pad, int64_t l_m_valid, int64_t l_rows, int64_t l_cols,\n"
+"    int64_t l_split_k, int64_t l_row_bytes, int64_t l_wfast_max_k, float l_scale_out, int64_t l_add_out,\n"
+"    Q4gViewU16 l_w_u16, Q4gViewU32 l_xq_u32, Q4gViewF32 l_xd_f32, Q4gViewU16 l_xs_u16, Q4gViewF32 l_out_f32)\n"
+"{\n"
+"#ifdef Q4G_RING_DEVICE_CODE\n"
+"    /* Static __shared__ mbarrier array (NOT inside dynamic smem[]) keeps compute-sanitizer --tool racecheck 100% clean. */\n"
+"    __shared__ alignas(8) uint64_t ring_bar[2 * Q4G_STAGES];\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items) return;\n"
+"    q4g_gemm_core<true, false>(\n"
+"        item, (int)l_m_pad, (int)l_m_valid, (int)l_rows, (int)l_cols, (int)l_split_k,\n"
+"        (size_t)l_row_bytes, (int)l_wfast_max_k, l_scale_out, (int)l_add_out,\n"
+"        (const char *)l_w_u16.data, (const int8_t *)l_xq_u32.data,\n"
+"        l_xd_f32.data, l_xs_u16.data, l_out_f32.data, ring_bar);\n"
+"#else\n"
+"    (void)coax_items; (void)l_m_pad; (void)l_m_valid; (void)l_rows; (void)l_cols;\n"
+"    (void)l_split_k; (void)l_row_bytes; (void)l_wfast_max_k; (void)l_scale_out; (void)l_add_out;\n"
+"    (void)l_w_u16; (void)l_xq_u32; (void)l_xd_f32; (void)l_xs_u16; (void)l_out_f32;\n"
+"    __trap();\n"
+"#endif\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(Q4G_NTHREADS, 1) q4_q4k_int8_gemm_ring_stall(\n"
+"    int64_t coax_items, int64_t l_m_pad, int64_t l_m_valid, int64_t l_rows, int64_t l_cols,\n"
+"    int64_t l_split_k, int64_t l_row_bytes, int64_t l_wfast_max_k, float l_scale_out, int64_t l_add_out,\n"
+"    Q4gViewU16 l_w_u16, Q4gViewU32 l_xq_u32, Q4gViewF32 l_xd_f32, Q4gViewU16 l_xs_u16, Q4gViewF32 l_out_f32)\n"
+"{\n"
+"#ifdef Q4G_RING_DEVICE_CODE\n"
+"    __shared__ alignas(8) uint64_t ring_bar[2 * Q4G_STAGES];\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items) return;\n"
+"    q4g_gemm_core<true, true>(\n"
+"        item, (int)l_m_pad, (int)l_m_valid, (int)l_rows, (int)l_cols, (int)l_split_k,\n"
+"        (size_t)l_row_bytes, (int)l_wfast_max_k, l_scale_out, (int)l_add_out,\n"
+"        (const char *)l_w_u16.data, (const int8_t *)l_xq_u32.data,\n"
+"        l_xd_f32.data, l_xs_u16.data, l_out_f32.data, ring_bar);\n"
+"#else\n"
+"    (void)coax_items; (void)l_m_pad; (void)l_m_valid; (void)l_rows; (void)l_cols;\n"
+"    (void)l_split_k; (void)l_row_bytes; (void)l_wfast_max_k; (void)l_scale_out; (void)l_add_out;\n"
+"    (void)l_w_u16; (void)l_xq_u32; (void)l_xd_f32; (void)l_xs_u16; (void)l_out_f32;\n"
+"    __trap();\n"
+"#endif\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(Q4G_NTHREADS, 1) q4_q4k_int8_reduce(\n"
+"    int64_t coax_items, int64_t l_total_elems, int64_t l_stride_elems, int64_t l_split_k,\n"
+"    float l_scale_out, int64_t l_add_out, Q4gViewF32 l_ws_f32, Q4gViewF32 l_out_f32)\n"
+"{\n"
+"#ifdef Q4G_DEVICE_CODE\n"
+"    const int64_t grp = (int64_t)blockIdx.x;\n"
+"    if (grp >= coax_items || l_total_elems <= 0 || l_split_k <= 0) return;\n"
+"    const size_t mn4 = (size_t)l_total_elems >> 2;\n"
+"    const size_t stride4 = (size_t)l_stride_elems >> 2;\n"
+"    const size_t i = (size_t)grp * 256u + (size_t)threadIdx.x;\n"
+"    if (i >= mn4) return;\n"
+"    const float4 *ws = (const float4 *)l_ws_f32.data;\n"
+"    float4 *y = (float4 *)l_out_f32.data;\n"
+"    float4 v = ws[i];\n"
+"    for (int z = 1; z < (int)l_split_k; z++) {\n"
+"        const float4 p = ws[(size_t)z * stride4 + i];\n"
+"        v.x = __fadd_rn(v.x, p.x);\n"
+"        v.y = __fadd_rn(v.y, p.y);\n"
+"        v.z = __fadd_rn(v.z, p.z);\n"
+"        v.w = __fadd_rn(v.w, p.w);\n"
+"    }\n"
+"    v.x = __fmul_rn(v.x, l_scale_out);\n"
+"    v.y = __fmul_rn(v.y, l_scale_out);\n"
+"    v.z = __fmul_rn(v.z, l_scale_out);\n"
+"    v.w = __fmul_rn(v.w, l_scale_out);\n"
+"    if (l_add_out) {\n"
+"        const float4 cur = y[i];\n"
+"        v.x = __fadd_rn(cur.x, v.x);\n"
+"        v.y = __fadd_rn(cur.y, v.y);\n"
+"        v.z = __fadd_rn(cur.z, v.z);\n"
+"        v.w = __fadd_rn(cur.w, v.w);\n"
+"    }\n"
+"    y[i] = v;\n"
+"#else\n"
+"    (void)coax_items; (void)l_total_elems; (void)l_stride_elems; (void)l_split_k;\n"
+"    (void)l_scale_out; (void)l_add_out; (void)l_ws_f32; (void)l_out_f32;\n"
+"    __trap();\n"
+"#endif\n"
+"}\n";
+
+const char *qwen4_cuda_q4k_ring_cu_source(size_t *out_len) {
+    if (out_len) *out_len = sizeof(g_q4_q4k_ring_cu_src) - 1u;
+    return g_q4_q4k_ring_cu_src;
+}
+
+static int q4_cuda_env_is_off(const char *env_name) {
+    const char *v = getenv(env_name);
+    if (!v || !v[0]) return 0;
+    coax_string sv = { v, (int64_t)strlen(v) };
+    return q4_hw_cuda_env_off(sv) ? 1 : 0;
+}
+
+static void q4_init_q4k_gemm_kernels(Qwen4Session *s) {
+    if (!s) return;
+    s->q4k_gemm_env_off      = q4_cuda_env_is_off("PSIONIC_CUDA_Q4K_GEMM");
+    s->gemm_ring_env_off     = q4_cuda_env_is_off("PSIONIC_CUDA_GEMM_RING");
+    const char *stall_env    = getenv("PSIONIC_CUDA_RING_DEBUG_STALL");
+    s->gemm_ring_debug_stall = (stall_env && atoi(stall_env) != 0) ? 1 : 0;
+
+    if (s->q4k_gemm_env_off || s->dev_info.major < 8) return;
+    if (s->dev_info.max_shared_optin > 0 &&
+        (unsigned int)s->dev_info.max_shared_optin < Q4G_HOST_SMEM_BYTES + Q4G_HOST_RING_STAT_BYTES) {
+        return;
+    }
+
+    const char *jit_dis = getenv("CUDA_DISABLE_PTX_JIT");
+    int no_jit = (jit_dis && jit_dis[0] && strcmp(jit_dis, "0") != 0) ? 1 : 0;
+    if (no_jit) return;
+
+    double sec = 0.0;
+    if (pc_compile(g_q4_q4k_ring_cu_src, sizeof(g_q4_q4k_ring_cu_src) - 1u,
+                   "q4_q4k_int8_gemm_ring.cu", &s->q4k_gemm_mod, &sec) != PC_OK) {
+        s->q4k_gemm_mod = NULL;
+        return;
+    }
+    int arch = pc_highest_compiled_arch();
+    if (pc_kernel(s->q4k_gemm_mod, "q4_q4k_gemm_quant_x", &s->k_q4k_quant_x) != PC_OK ||
+        pc_kernel(s->q4k_gemm_mod, "q4_q4k_int8_gemm", &s->k_q4k_gemm) != PC_OK ||
+        pc_kernel(s->q4k_gemm_mod, "q4_q4k_int8_gemm_ring", &s->k_q4k_gemm_ring) != PC_OK ||
+        pc_kernel(s->q4k_gemm_mod, "q4_q4k_int8_gemm_ring_stall", &s->k_q4k_gemm_ring_stall) != PC_OK ||
+        pc_kernel(s->q4k_gemm_mod, "q4_q4k_int8_reduce", &s->k_q4k_reduce) != PC_OK ||
+        pc_set_kernel_max_smem(s->k_q4k_gemm, Q4G_HOST_SMEM_BYTES) != PC_OK) {
+        (void)pc_unload(s->q4k_gemm_mod);
+        s->q4k_gemm_mod = NULL;
+        s->k_q4k_quant_x = NULL;
+        s->k_q4k_gemm = NULL;
+        s->k_q4k_gemm_ring = NULL;
+        s->k_q4k_gemm_ring_stall = NULL;
+        s->k_q4k_reduce = NULL;
+        return;
+    }
+    if (arch >= 900) {
+        (void)pc_set_kernel_max_smem(s->k_q4k_gemm_ring, Q4G_HOST_SMEM_BYTES);
+        (void)pc_set_kernel_max_smem(s->k_q4k_gemm_ring_stall, Q4G_HOST_SMEM_BYTES);
+    }
+    s->q4k_gemm_compiled_arch = arch;
+}
+
 const char *qwen4_backend_name(const Qwen4Session *s) {
     (void)s;
     return "psionic-cuda";
@@ -2142,8 +2930,9 @@ int qwen4_probe_hw(Qwen4HwProbe *out) {
             raw_devs[0].raw_vram_free_mb  = (int64_t)(info.free_bytes / (1024ULL * 1024ULL));
             raw_devs[0].sm_major = info.major;
             raw_devs[0].sm_minor = info.minor;
-            raw_devs[0].unified_hint = is_arm_soc ? 1 : 0;
-            raw_devs[0].interconnect = is_arm_soc ? 4 : 1;
+            raw_devs[0].integrated_igpu = (info.integrated != 0 && !is_arm_soc);
+            raw_devs[0].unified_hint = (is_arm_soc || info.integrated != 0) ? 1 : 0;
+            raw_devs[0].interconnect = raw_devs[0].unified_hint ? 4 : 1;
             snprintf(labels[0].name, sizeof labels[0].name, "%s", info.name);
             snprintf(labels[0].pci_id, sizeof labels[0].pci_id, "0x0000");
             if (drv_major == 0 && info.driver_version >= 12080) drv_major = 570;
@@ -3477,6 +4266,8 @@ void qwen4_session_close(Qwen4Session *s) {
         }
         if (s->d_cell_pos3d) pc_free(s->d_cell_pos3d);
         if (s->d_mtp_cell_pos3d) pc_free(s->d_mtp_cell_pos3d);
+        if (s->d_q4k_gemm_x) pc_free(s->d_q4k_gemm_x);
+        if (s->d_q4k_gemm_ws) pc_free(s->d_q4k_gemm_ws);
         for (int a = 0; a < s->n_attn_all; a++) {
             if (s->d_kv_k[a])       pc_free(s->d_kv_k[a]);
             if (s->d_kv_v[a])       pc_free(s->d_kv_v[a]);
@@ -3807,6 +4598,8 @@ void qwen4_session_close(Qwen4Session *s) {
     Q4_FREE_DEV(d_rej_draft);
     Q4_FREE_DEV(d_rej_dist_ids);
     Q4_FREE_DEV(d_rej_dist_probs);
+    Q4_FREE_DEV(d_q4k_gemm_x);
+    Q4_FREE_DEV(d_q4k_gemm_ws);
 #undef Q4_FREE_DEV
 
     if (s->cc_d2h_worker) {
@@ -3850,6 +4643,7 @@ void qwen4_session_close(Qwen4Session *s) {
     if (s->prefix_copy_stream) pc_destroy_stream(s->prefix_copy_stream);
     if (s->ple_stream)  pc_destroy_stream(s->ple_stream);
     if (s->stream)      pc_destroy_stream(s->stream);
+    if (s->q4k_gemm_mod) pc_unload(s->q4k_gemm_mod);
     if (s->module)     pc_unload(s->module);
 
     qwen4_dflash_close(&s->dflash_ck);
@@ -5278,6 +6072,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
             return 1;
         }
     }
+    q4_init_q4k_gemm_kernels(s);
     if (s->dev_info.major == 9 && s->dev_info.minor == 0) {
         s->ksmem[Q4K_SM90_FA3_QSA]       = 91136u;
         s->ksmem[Q4K_SM90_FP8_GEMM_128]  = 51200u;
@@ -5407,6 +6202,12 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     size_t free_vram = s->dev_info.free_bytes;
     size_t total_vram = s->dev_info.total_bytes;
     pc_memory(&free_vram, &total_vram);
+    if (s->dev_info.integrated) {
+        /* Integrated unified-memory CUDA (CU_DEVICE_ATTRIBUTE_INTEGRATED == 1, e.g. GB10 sm_121):
+           account host_overhead_bytes (64 MiB) against the single shared unified RAM pool. */
+        const size_t host_ovh = 64ULL * 1024ULL * 1024ULL;
+        free_vram = (free_vram > host_ovh) ? (free_vram - host_ovh) : 0ULL;
+    }
     const char *vram_cap_env = getenv("QWEN4_CUDA_MAX_VRAM_MB");
     if (vram_cap_env && atoi(vram_cap_env) > 0) {
         size_t cap_b = (size_t)atoi(vram_cap_env) * 1024ULL * 1024ULL;
@@ -5760,11 +6561,19 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     if (non_moe_need + (size_t)total_moe_all <= free_vram) {
         resident_moe_bytes = total_moe_all;
     } else {
-        /* Reserve staging overhead (~200 MB) and pack as many layers' MoE experts into VRAM as fit! */
+        /* Reserve staging overhead (~200 MB) and pack as many layers' MoE experts into VRAM as fit!
+           On integrated unified CUDA (GB10), CPU and GPU share one unified RAM pool, so offloading
+           MoE layers to CPU never frees unified memory (#authority q4_mem_can_offload_moe_to_cpu). */
         size_t stage_reserve = max_single_moe_mat + 32ULL * 1024ULL * 1024ULL;
-        if (non_moe_need + stage_reserve > free_vram) {
-            q4_set_err(err, err_bytes, "insufficient GPU VRAM: need >= %llu MB for non-expert trunk + KV, free %llu MB",
-                       (unsigned long long)((non_moe_need + stage_reserve) >> 20),
+        if (!q4_mem_can_offload_moe_to_cpu(s->dev_info.integrated != 0,
+                                           (int64_t)non_moe_need,
+                                           (int64_t)stage_reserve,
+                                           (int64_t)free_vram)) {
+            q4_set_err(err, err_bytes,
+                       s->dev_info.integrated
+                           ? "insufficient unified RAM on integrated CUDA device: need >= %llu MB for trunk + KV + host overhead, free %llu MB"
+                           : "insufficient GPU VRAM: need >= %llu MB for non-expert trunk + KV, free %llu MB",
+                       (unsigned long long)((s->dev_info.integrated ? (non_moe_need + (size_t)total_moe_all) : (non_moe_need + stage_reserve)) >> 20),
                        (unsigned long long)(free_vram >> 20));
             qwen4_session_close(s);
             return 1;
@@ -7267,6 +8076,126 @@ static int q4_apply_nvfp4_prescale(Qwen4Session *s, PcBuffer d_inv_pqs, PcBuffer
     return 0;
 }
 
+static int q4_choose_q4k_gemm_split(int M, int64_t N, int64_t K, int nsm) {
+    if (nsm <= 0) nsm = 48;
+    const int tiles = (M / Q4G_HOST_BM) * (int)(N / Q4G_HOST_BN);
+    const int G = (int)(K / Q4G_HOST_SB_K);
+    if (tiles <= 0 || G <= 1) return 1;
+    const double per_sm_ops = 242e12 / 48.0 * 0.45;
+    const double t_group = 2.0 * (double)Q4G_HOST_BN * (double)Q4G_HOST_BM * (double)Q4G_HOST_SB_K / per_sm_ops;
+    int best = 1;
+    double best_t = 1e30;
+    for (int S = 1; S <= 8 && S <= G; S++) {
+        const double waves = ceil((double)(tiles * S) / (double)nsm);
+        const double per   = ceil((double)G / (double)S);
+        double t = waves * per * t_group;
+        if (S > 1) t += (double)(S + 1) * 4.0 * (double)M * (double)N / 0.2e12 + 3e-6;
+        if (t < best_t * 0.97) { best_t = t; best = S; }
+    }
+    return best;
+}
+
+static int q4_launch_q4k_int8_gemm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
+                                   PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
+    const int64_t rows = W->rows;
+    const int64_t cols = W->cols;
+    const int64_t cc = q4_hw_cuda_cc((int64_t)s->dev_info.major, (int64_t)s->dev_info.minor);
+    const int pad_all = ((n_tokens + Q4G_HOST_BM - 1) / Q4G_HOST_BM) * Q4G_HOST_BM;
+    const int split_m = (pad_all < Q4G_HOST_SLICE_M) ? pad_all : Q4G_HOST_SLICE_M;
+
+    const size_t xq_bytes = (size_t)split_m * (size_t)cols;
+    const size_t xd_bytes = (size_t)split_m * (size_t)(cols / 32) * sizeof(float);
+    const size_t xs_bytes = (size_t)split_m * (size_t)(cols / 32) * sizeof(uint16_t);
+    const size_t need_x_bytes = xq_bytes + xd_bytes + xs_bytes;
+    if (need_x_bytes > s->q4k_gemm_x_cap_bytes) {
+        PcBuffer nb = 0;
+        if (pc_alloc(need_x_bytes, &nb) != PC_OK) return 1;
+        if (s->d_q4k_gemm_x) pc_free(s->d_q4k_gemm_x);
+        s->d_q4k_gemm_x = nb;
+        s->q4k_gemm_x_cap_bytes = need_x_bytes;
+    }
+
+    const int S = q4_choose_q4k_gemm_split(split_m, rows, cols, s->dev_info.sms);
+    if (S > 1) {
+        const size_t need_ws_bytes = (size_t)S * (size_t)split_m * (size_t)rows * sizeof(float);
+        if (need_ws_bytes > s->q4k_gemm_ws_cap_bytes) {
+            PcBuffer nw = 0;
+            if (pc_alloc(need_ws_bytes, &nw) != PC_OK) return 1;
+            if (s->d_q4k_gemm_ws) pc_free(s->d_q4k_gemm_ws);
+            s->d_q4k_gemm_ws = nw;
+            s->q4k_gemm_ws_cap_bytes = need_ws_bytes;
+        }
+    }
+
+    const int64_t wfast_max_k = (q4_hw_cuda_gemm_raster_order(cols) == 0) ? 8192 : 0;
+    PcStream st = s->active_stream ? s->active_stream : s->stream;
+
+    for (int m0 = 0; m0 < n_tokens; m0 += Q4G_HOST_SLICE_M) {
+        const int ms = (n_tokens - m0 < Q4G_HOST_SLICE_M) ? (n_tokens - m0) : Q4G_HOST_SLICE_M;
+        const int msp = ((ms + Q4G_HOST_BM - 1) / Q4G_HOST_BM) * Q4G_HOST_BM;
+        const uint64_t s_xq_off = 0ULL;
+        const uint64_t s_xd_off = (uint64_t)msp * (uint64_t)cols;
+        const uint64_t s_xs_off = s_xd_off + (uint64_t)msp * (uint64_t)(cols / 32) * sizeof(float);
+
+        const int64_t n_blks = cols >> 5;
+        const int64_t groups_y = (n_blks + 31) >> 5;
+        PcArg qargs[7] = {
+            a_int(msp), a_int(ms), a_int(cols),
+            a_view(d_x, x_byte_off + (uint64_t)m0 * (uint64_t)cols * sizeof(float), (int64_t)ms * cols),
+            a_view(s->d_q4k_gemm_x, s_xq_off, (int64_t)msp * (cols >> 2)),
+            a_view(s->d_q4k_gemm_x, s_xd_off, (int64_t)msp * n_blks),
+            a_view(s->d_q4k_gemm_x, s_xs_off, (int64_t)msp * n_blks)
+        };
+        if (pc_launch_groups(s->k_q4k_quant_x, (int64_t)msp * groups_y, 256, qargs, 7, st) != PC_OK) {
+            q4_sess_err(s, "CUDA kernel q4_q4k_gemm_quant_x failed: %s", pc_log());
+            return 1;
+        }
+
+        const _Bool use_ring = q4_hw_cuda_use_gemm_ring(
+            cc, (int64_t)s->dev_info.l2_bytes, s->dev_info.integrated != 0,
+            (int64_t)s->q4k_gemm_compiled_arch, (int64_t)msp, 1, s->gemm_ring_env_off != 0);
+        PcKernel gk = s->k_q4k_gemm;
+        if (use_ring) {
+            gk = s->gemm_ring_debug_stall ? s->k_q4k_gemm_ring_stall : s->k_q4k_gemm_ring;
+            s->q4k_gemm_ring_launches++;
+        }
+        s->q4k_gemm_launches++;
+
+        const uint64_t slice_out_off = out_byte_off + (uint64_t)m0 * (uint64_t)rows * sizeof(float);
+        const int64_t n_tiles = ((int64_t)msp / Q4G_HOST_BM) * (rows / Q4G_HOST_BN);
+        PcArg gargs[14] = {
+            a_int(msp), a_int(ms), a_int(rows), a_int(cols), a_int(S),
+            a_int(W->row_bytes), a_int(wfast_max_k), a_f32(scale_out), a_int(add_out),
+            a_view(W->dev, 0, W->u16_count),
+            a_view(s->d_q4k_gemm_x, s_xq_off, (int64_t)msp * (cols >> 2)),
+            a_view(s->d_q4k_gemm_x, s_xd_off, (int64_t)msp * n_blks),
+            a_view(s->d_q4k_gemm_x, s_xs_off, (int64_t)msp * n_blks),
+            (S == 1) ? a_view(d_out, slice_out_off, (int64_t)ms * rows)
+                     : a_view(s->d_q4k_gemm_ws, 0, (int64_t)S * (int64_t)ms * rows)
+        };
+        if (pc_launch_groups_smem(gk, n_tiles * S, 256, Q4G_HOST_SMEM_BYTES, gargs, 14, st) != PC_OK) {
+            q4_sess_err(s, "CUDA kernel q4_q4k_int8_gemm%s failed: %s", use_ring ? "_ring" : "", pc_log());
+            return 1;
+        }
+
+        if (S > 1) {
+            const int64_t total_elems = (int64_t)ms * rows;
+            const int64_t red_groups = ((total_elems >> 2) + 255) >> 8;
+            PcArg rargs[7] = {
+                a_int(total_elems), a_int(total_elems), a_int(S),
+                a_f32(scale_out), a_int(add_out),
+                a_view(s->d_q4k_gemm_ws, 0, (int64_t)S * total_elems),
+                a_view(d_out, slice_out_off, total_elems)
+            };
+            if (pc_launch_groups(s->k_q4k_reduce, red_groups, 256, rargs, 7, st) != PC_OK) {
+                q4_sess_err(s, "CUDA kernel q4_q4k_int8_reduce failed: %s", pc_log());
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
                             PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
     if (!W || !W->present || n_tokens <= 0) return 0;
@@ -7424,6 +8353,20 @@ static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x,
         scale_out == 1.0f && add_out == 0 && s->cur_gate_ctrl == s->d_always_one) {
         return q4_launch_proj_bf16_buf(s, rows, cols, 0, W->dev, W->u16_count / 2,
                                        d_x, x_byte_off, d_out, out_byte_off, n_tokens);
+    }
+
+    if (W->qtype == QWEN4_GGML_Q4_K && s->q4k_gemm_mod && W->dev &&
+        W->row_bytes == (cols / Q4G_HOST_SB_K) * Q4G_HOST_SB_BYTES &&
+        s->cur_gate_ctrl == s->d_always_one && !pc_in_capture()) {
+        const int64_t cc = q4_hw_cuda_cc((int64_t)s->dev_info.major, (int64_t)s->dev_info.minor);
+        const _Bool nvfp4_route = (s->use_sm120_nvfp4 && (W->is_nvfp4 || W->is_mxfp8)) ? 1 : 0;
+        if (q4_hw_cuda_admit_q4k_gemm(cc, (int64_t)s->dev_info.l2_bytes, s->dev_info.integrated != 0,
+                                      (int64_t)s->q4k_gemm_compiled_arch, rows, cols, (int64_t)n_tokens,
+                                      (W->dev & 15ULL) == 0ULL, nvfp4_route, s->q4k_gemm_env_off != 0)) {
+            if (q4_launch_q4k_int8_gemm(s, W, d_x, x_byte_off, d_out, out_byte_off, n_tokens, scale_out, add_out) == 0) {
+                return 0;
+            }
+        }
     }
 
     if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one &&
@@ -15309,6 +16252,10 @@ int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
     *sl = *primary;
     sl->is_slot_clone = 1;
     sl->owns_verify_ring = 0;
+    sl->d_q4k_gemm_x = 0;
+    sl->q4k_gemm_x_cap_bytes = 0;
+    sl->d_q4k_gemm_ws = 0;
+    sl->q4k_gemm_ws_cap_bytes = 0;
     sl->slot_lora_mode = Q4_SLOT_LORA_DEFAULT;
     sl->slot_lora_id[0] = '\0';
     sl->slot_lora_scale = 1.0f;
