@@ -13,6 +13,225 @@
 
 QG3C_MAX_JSON :: 524288;
 
+// AC-10 (Issue #1281): Cross-backend GPU weight-lifecycle & --pressure stress gate bounds.
+QG3_LC_SKIP_NO_GPU            :: 77;
+QG3_LC_MAX_DEFAULT_ELAPSED_MS :: 15000.0;
+QG3_LC_MAX_STRESS_ELAPSED_MS  :: 120000.0;
+QG3_LC_MAX_FOOTPRINT_BYTES    :: 536870912;
+QG3_LC_MIN_WIDTH_CYCLES       :: 50;
+QG3_LC_MIN_MUTATION_MODES     :: 9;
+QG3_LC_MIN_RELOAD_CYCLES      :: 3;
+QG3_LC_MAX_REL_L2_ERR         :: 0.0000000001;
+QG3_LC_MAX_SGMV_ABS_ERR       :: 0.00001;
+QG3_LC_MIN_CONCURRENT_SLOTS   :: 4;
+QG3_LC_MIN_ZDR_ABORTED_SLOTS  :: 1;
+QG3_LC_MIN_PRESSURE_CYCLES    :: 20;
+
+Qg3LcBackend :: enum u8 {
+    invalid;
+    none;
+    metal4;
+    cuda;
+}
+
+Qg3LcVerdict :: enum u8 {
+    unverifiable;
+    passed;
+    skipped_no_gpu;
+    failed;
+}
+
+Qg3LcReason :: enum u8 {
+    none;
+    lifecycle_passed;
+    headless_skip_77;
+    invalid_input;
+    gpu_required_but_skipped;
+    elapsed_exceeded;
+    footprint_exceeded;
+    width_replay_failed;
+    sgmv_hotswap_failed;
+    multislot_zdr_failed;
+    crash_detected;
+    memory_leak;
+    pressure_required;
+    pressure_failed;
+}
+
+Qg3LifecycleInput :: struct {
+    backend: Qg3LcBackend;
+    device_name: string;
+    skip_code: int;
+    allow_headless_skip: bool;
+    require_pressure: bool;
+    pressure_enabled: bool;
+    sanitizer_or_debug: bool;
+    elapsed_ms: f64;
+    default_footprint_bytes: int;
+    width_cycles: int;
+    mutation_modes: int;
+    reload_cycles: int;
+    same_addr_recreation_pass: bool;
+    graph_vs_eager_parity_pass: bool;
+    max_rel_l2_err: f64;
+    sgmv_pin_swap_unpin_reload_pass: bool;
+    base_restore_ulp_drift: int;
+    sgmv_max_abs_err: f64;
+    concurrent_slots: int;
+    rollback_verified: bool;
+    zdr_aborted_slots: int;
+    zdr_zeroed_verified: bool;
+    remaining_slots_exact: int;
+    max_slot_ulp_drift: int;
+    pressure_cycles: int;
+    net_device_delta_bytes: int;
+    net_host_delta_bytes: int;
+    admission_refusal_verified: bool;
+    crashes: int;
+}
+
+Qg3LifecycleDecision :: struct {
+    verdict: Qg3LcVerdict;
+    reason: Qg3LcReason;
+    admitted: bool;
+}
+
+qg3_lc_cli_backend :: (s: string) -> Qg3LcBackend #effects(all) {
+    if s == "psionic-metal" || s == "metal4" { return Qg3LcBackend.metal4; }
+    if s == "psionic-cuda" || s == "cuda" { return Qg3LcBackend.cuda; }
+    if s == "none" { return Qg3LcBackend.none; }
+    return Qg3LcBackend.invalid;
+}
+
+qg3_lc_backend_str :: (b: Qg3LcBackend) -> string #effects(all) {
+    if b == Qg3LcBackend.metal4 { return "psionic-metal"; }
+    if b == Qg3LcBackend.cuda { return "psionic-cuda"; }
+    if b == Qg3LcBackend.none { return "none"; }
+    return "invalid";
+}
+
+qg3_lc_verdict_str :: (v: Qg3LcVerdict) -> string #effects(all) {
+    if v == Qg3LcVerdict.passed { return "passed"; }
+    if v == Qg3LcVerdict.skipped_no_gpu { return "skipped_no_gpu"; }
+    if v == Qg3LcVerdict.failed { return "failed"; }
+    return "unverifiable";
+}
+
+qg3_lc_reason_str :: (r: Qg3LcReason) -> string #effects(all) {
+    if r == Qg3LcReason.lifecycle_passed { return "lifecycle_passed"; }
+    if r == Qg3LcReason.headless_skip_77 { return "headless_skip_77"; }
+    if r == Qg3LcReason.invalid_input { return "invalid_input"; }
+    if r == Qg3LcReason.gpu_required_but_skipped { return "gpu_required_but_skipped"; }
+    if r == Qg3LcReason.elapsed_exceeded { return "elapsed_exceeded"; }
+    if r == Qg3LcReason.footprint_exceeded { return "footprint_exceeded"; }
+    if r == Qg3LcReason.width_replay_failed { return "width_replay_failed"; }
+    if r == Qg3LcReason.sgmv_hotswap_failed { return "sgmv_hotswap_failed"; }
+    if r == Qg3LcReason.multislot_zdr_failed { return "multislot_zdr_failed"; }
+    if r == Qg3LcReason.crash_detected { return "crash_detected"; }
+    if r == Qg3LcReason.memory_leak { return "memory_leak"; }
+    if r == Qg3LcReason.pressure_required { return "pressure_required"; }
+    if r == Qg3LcReason.pressure_failed { return "pressure_failed"; }
+    return "none";
+}
+
+qg3_lc_reject :: (v: Qg3LcVerdict, r: Qg3LcReason) -> Qg3LifecycleDecision #effects(all) {
+    return Qg3LifecycleDecision.{ verdict = v, reason = r, admitted = false };
+}
+
+qg3_eval_lifecycle :: (lc: Qg3LifecycleInput) -> Qg3LifecycleDecision #effects(all) {
+    if lc.crashes < 0 {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.crashes > 0 {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.crash_detected);
+    }
+    if lc.net_device_delta_bytes != 0 || lc.net_host_delta_bytes != 0 {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.memory_leak);
+    }
+    if lc.skip_code == QG3_LC_SKIP_NO_GPU {
+        if lc.backend != Qg3LcBackend.none {
+            return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+        }
+        if !lc.allow_headless_skip {
+            return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.gpu_required_but_skipped);
+        }
+        return Qg3LifecycleDecision.{ verdict = Qg3LcVerdict.skipped_no_gpu, reason = Qg3LcReason.headless_skip_77, admitted = true };
+    }
+    if lc.skip_code != 0 {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.backend != Qg3LcBackend.metal4 && lc.backend != Qg3LcBackend.cuda {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.device_name.count == 0 ||
+       !qg3_f64_finite(lc.elapsed_ms) || !(lc.elapsed_ms > 0.0) ||
+       lc.default_footprint_bytes < 1 {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    max_ms := ifx (lc.pressure_enabled || lc.sanitizer_or_debug) then QG3_LC_MAX_STRESS_ELAPSED_MS else QG3_LC_MAX_DEFAULT_ELAPSED_MS;
+    if lc.elapsed_ms > max_ms {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.elapsed_exceeded);
+    }
+    if lc.default_footprint_bytes > QG3_LC_MAX_FOOTPRINT_BYTES {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.footprint_exceeded);
+    }
+
+    if lc.width_cycles < 0 || lc.mutation_modes < 0 || lc.reload_cycles < 0 ||
+       !qg3_f64_finite(lc.max_rel_l2_err) || !(lc.max_rel_l2_err >= 0.0) {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.width_cycles < QG3_LC_MIN_WIDTH_CYCLES ||
+       lc.mutation_modes < QG3_LC_MIN_MUTATION_MODES ||
+       lc.reload_cycles < QG3_LC_MIN_RELOAD_CYCLES ||
+       !lc.same_addr_recreation_pass ||
+       !lc.graph_vs_eager_parity_pass ||
+       lc.max_rel_l2_err > QG3_LC_MAX_REL_L2_ERR {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.width_replay_failed);
+    }
+
+    if lc.base_restore_ulp_drift < 0 ||
+       !qg3_f64_finite(lc.sgmv_max_abs_err) || !(lc.sgmv_max_abs_err >= 0.0) {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if !lc.sgmv_pin_swap_unpin_reload_pass ||
+       lc.base_restore_ulp_drift != 0 ||
+       lc.sgmv_max_abs_err > QG3_LC_MAX_SGMV_ABS_ERR {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.sgmv_hotswap_failed);
+    }
+
+    if lc.concurrent_slots < 0 || lc.zdr_aborted_slots < 0 ||
+       lc.remaining_slots_exact < 0 || lc.max_slot_ulp_drift < 0 {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.concurrent_slots < QG3_LC_MIN_CONCURRENT_SLOTS ||
+       lc.zdr_aborted_slots < QG3_LC_MIN_ZDR_ABORTED_SLOTS ||
+       lc.zdr_aborted_slots >= lc.concurrent_slots ||
+       !lc.rollback_verified ||
+       !lc.zdr_zeroed_verified ||
+       lc.remaining_slots_exact != lc.concurrent_slots - lc.zdr_aborted_slots ||
+       lc.max_slot_ulp_drift != 0 {
+        return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.multislot_zdr_failed);
+    }
+
+    if lc.pressure_cycles < 0 {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.invalid_input);
+    }
+    if lc.require_pressure && !lc.pressure_enabled {
+        return qg3_lc_reject(Qg3LcVerdict.unverifiable, Qg3LcReason.pressure_required);
+    }
+    if lc.pressure_enabled {
+        if lc.pressure_cycles < QG3_LC_MIN_PRESSURE_CYCLES || !lc.admission_refusal_verified {
+            return qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.pressure_failed);
+        }
+    }
+
+    return Qg3LifecycleDecision.{
+        verdict = Qg3LcVerdict.passed,
+        reason = Qg3LcReason.lifecycle_passed,
+        admitted = true
+    };
+}
+
 qg3_str_contains :: (hay: string, needle: string) -> bool {
     i := 0;
     while i + needle.count <= hay.count {
@@ -235,6 +454,94 @@ qg3_render_markdown :: (
     return cast(string) md_buf[0..<w];
 }
 
+qg3_parse_lifecycle_node :: (
+    v: Jv,
+    lcn: int,
+    be_scratch: [] u8,
+    dev_scratch: [] u8
+) -> Qg3LifecycleInput #effects(all) {
+    be_s := qg3_jv_str_slice(v, jv_get(v, lcn, "backend"), be_scratch);
+    dev_s := qg3_jv_str_slice(v, jv_get(v, lcn, "device_name"), dev_scratch);
+    wtn := jv_get(v, lcn, "width_transition");
+    sgn := jv_get(v, lcn, "sgmv_hot_swap");
+    msn := jv_get(v, lcn, "multi_slot_zdr");
+    prn := jv_get(v, lcn, "pressure");
+    return Qg3LifecycleInput.{
+        backend = qg3_lc_cli_backend(be_s),
+        device_name = dev_s,
+        skip_code = jv_int(v, jv_get(v, lcn, "skip_code"), -1),
+        allow_headless_skip = jv_bool(v, jv_get(v, lcn, "allow_headless_skip")),
+        require_pressure = jv_bool(v, jv_get(v, lcn, "require_pressure")),
+        pressure_enabled = jv_bool(v, jv_get(v, lcn, "pressure_enabled")),
+        sanitizer_or_debug = jv_bool(v, jv_get(v, lcn, "sanitizer_or_debug")),
+        elapsed_ms = qg3_jv_f64(v, jv_get(v, lcn, "elapsed_ms"), 0.0),
+        default_footprint_bytes = jv_int(v, jv_get(v, lcn, "default_footprint_bytes"), 0),
+        width_cycles = jv_int(v, jv_get(v, wtn, "cycles"), -1),
+        mutation_modes = jv_int(v, jv_get(v, wtn, "mutation_modes"), -1),
+        reload_cycles = jv_int(v, jv_get(v, wtn, "reload_cycles"), -1),
+        same_addr_recreation_pass = jv_bool(v, jv_get(v, wtn, "same_addr_recreation_pass")),
+        graph_vs_eager_parity_pass = jv_bool(v, jv_get(v, wtn, "graph_vs_eager_parity_pass")),
+        max_rel_l2_err = qg3_jv_f64(v, jv_get(v, wtn, "max_rel_l2_err"), -1.0),
+        sgmv_pin_swap_unpin_reload_pass = jv_bool(v, jv_get(v, sgn, "pin_swap_unpin_reload_pass")),
+        base_restore_ulp_drift = jv_int(v, jv_get(v, sgn, "base_restore_ulp_drift"), -1),
+        sgmv_max_abs_err = qg3_jv_f64(v, jv_get(v, sgn, "sgmv_max_abs_err"), -1.0),
+        concurrent_slots = jv_int(v, jv_get(v, msn, "concurrent_slots"), -1),
+        rollback_verified = jv_bool(v, jv_get(v, msn, "rollback_verified")),
+        zdr_aborted_slots = jv_int(v, jv_get(v, msn, "zdr_aborted_slots"), -1),
+        zdr_zeroed_verified = jv_bool(v, jv_get(v, msn, "zdr_zeroed_verified")),
+        remaining_slots_exact = jv_int(v, jv_get(v, msn, "remaining_slots_exact"), -1),
+        max_slot_ulp_drift = jv_int(v, jv_get(v, msn, "max_slot_ulp_drift"), -1),
+        pressure_cycles = jv_int(v, jv_get(v, prn, "cycles"), -1),
+        net_device_delta_bytes = jv_int(v, jv_get(v, prn, "net_device_delta_bytes"), 0),
+        net_host_delta_bytes = jv_int(v, jv_get(v, prn, "net_host_delta_bytes"), 0),
+        admission_refusal_verified = jv_bool(v, jv_get(v, prn, "admission_refusal_verified")),
+        crashes = jv_int(v, jv_get(v, prn, "crashes"), -1)
+    };
+}
+
+qg3_write_lifecycle_fields :: (
+    o: [] Jo,
+    lc: Qg3LifecycleInput,
+    lc_dec: Qg3LifecycleDecision
+) #effects(all) {
+    jo_key(o, "verdict"); jo_str(o, qg3_lc_verdict_str(lc_dec.verdict));
+    jo_key(o, "passed"); jo_bool(o, lc_dec.admitted);
+    jo_key(o, "reason"); jo_str(o, qg3_lc_reason_str(lc_dec.reason));
+    jo_key(o, "backend"); jo_str(o, qg3_lc_backend_str(lc.backend));
+    jo_key(o, "skip_code"); jo_int(o, lc.skip_code);
+    jo_key(o, "pressure_enabled"); jo_bool(o, lc.pressure_enabled);
+    jo_key(o, "pressure_cycles"); jo_int(o, lc.pressure_cycles);
+    jo_key(o, "default_footprint_bytes"); jo_int(o, lc.default_footprint_bytes);
+    jo_key(o, "net_device_delta_bytes"); jo_int(o, lc.net_device_delta_bytes);
+    jo_key(o, "net_host_delta_bytes"); jo_int(o, lc.net_host_delta_bytes);
+}
+
+qg3_render_lifecycle_markdown :: (
+    lc: Qg3LifecycleInput,
+    lc_dec: Qg3LifecycleDecision,
+    md_buf: [] u8
+) -> string #effects(all) {
+    w := 0;
+    w = qg3_buf_puts(md_buf, w, "# Psionic GPU Lifecycle & Pressure Gate Receipt\n\n- **Verdict:** `");
+    w = qg3_buf_puts(md_buf, w, qg3_lc_verdict_str(lc_dec.verdict));
+    w = qg3_buf_puts(md_buf, w, "` (`");
+    w = qg3_buf_puts(md_buf, w, qg3_lc_reason_str(lc_dec.reason));
+    w = qg3_buf_puts(md_buf, w, "`)\n- **Backend:** `");
+    w = qg3_buf_puts(md_buf, w, qg3_lc_backend_str(lc.backend));
+    w = qg3_buf_puts(md_buf, w, "` (`");
+    w = qg3_buf_puts(md_buf, w, lc.device_name);
+    w = qg3_buf_puts(md_buf, w, "`)\n- **Width Replay Cycles / Pressure Cycles:** `");
+    w = qg3_buf_put_int(md_buf, w, lc.width_cycles);
+    w = qg3_buf_puts(md_buf, w, "` / `");
+    w = qg3_buf_put_int(md_buf, w, lc.pressure_cycles);
+    w = qg3_buf_puts(md_buf, w, "`\n- **Net Leak Delta (Device / Host B):** `");
+    w = qg3_buf_put_int(md_buf, w, lc.net_device_delta_bytes);
+    w = qg3_buf_puts(md_buf, w, "` / `");
+    w = qg3_buf_put_int(md_buf, w, lc.net_host_delta_bytes);
+    w = qg3_buf_puts(md_buf, w, "`\n");
+    return cast(string) md_buf[0..<w];
+}
+
 qg3_eval_json :: (
     src: string,
     out_buf: [] u8,
@@ -257,6 +564,23 @@ qg3_eval_json :: (
         return jo_text(o[..]);
     }
     v := d[0];
+    schema_b: [64] u8;
+    lc_be_b: [64] u8;
+    lc_dev_b: [128] u8;
+    schema_s := qg3_jv_str_slice(v, jv_get(v, 0, "schema"), schema_b[..]);
+    if schema_s == "psionic.gpu_lifecycle_receipt.v1" {
+        lc_in := qg3_parse_lifecycle_node(v, 0, lc_be_b[..], lc_dev_b[..]);
+        lc_dec := qg3_eval_lifecycle(lc_in);
+        out_passed[0] = lc_dec.admitted;
+        lc_md := qg3_render_lifecycle_markdown(lc_in, lc_dec, md_buf);
+        out_md_len[0] = lc_md.count;
+        jo_obj(o[..]);
+        jo_key(o[..], "schema"); jo_str(o[..], "psionic.gpu_lifecycle_verdict.v1");
+        qg3_write_lifecycle_fields(o[..], lc_in, lc_dec);
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
     prof_b: [64] u8;
     b_sha: [128] u8; c_sha: [128] u8; s_sha: [128] u8;
     b_tag: [128] u8; c_tag: [128] u8;
@@ -271,16 +595,16 @@ qg3_eval_json :: (
         suite_sha256 = qg3_jv_str_slice(v, jv_get(v, pn, "suite_sha256"), s_sha[..]),
         baseline_tag = qg3_jv_str_slice(v, jv_get(v, pn, "baseline_tag"), b_tag[..]),
         candidate_tag = qg3_jv_str_slice(v, jv_get(v, pn, "candidate_tag"), c_tag[..]),
-        elapsed_ms = qg3_jv_f64(v, jv_get(v, pn, "elapsed_ms"), -1.0)
+        elapsed_ms = qg3_jv_f64(v, jv_get(v, pn, "elapsed_ms"), 0.0)
     };
 
     t1n := jv_get(v, 0, "tier1");
     t1 := Qg3Tier1Input.{
-        eval_tokens = jv_int(v, jv_get(v, t1n, "eval_tokens"), 0),
-        base_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_ppl"), -1.0),
-        delta_ppl = qg3_jv_f64(v, jv_get(v, t1n, "delta_ppl"), 999.0),
-        base_agentic_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_agentic_ppl"), -1.0),
-        agentic_ppl_delta = qg3_jv_f64(v, jv_get(v, t1n, "agentic_ppl_delta"), 999.0),
+        eval_tokens = jv_int(v, jv_get(v, t1n, "eval_tokens"), 0), // mutant: equivalent (both 0 and 1 are below QG3_MIN_EVAL_TOKENS == 256 and yield invalid_input)
+        base_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_ppl"), 0.0),
+        delta_ppl = qg3_jv_f64(v, jv_get(v, t1n, "delta_ppl"), 1.0),
+        base_agentic_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_agentic_ppl"), 0.0),
+        agentic_ppl_delta = qg3_jv_f64(v, jv_get(v, t1n, "agentic_ppl_delta"), 1.0),
         mean_kl_nats = qg3_jv_f64(v, jv_get(v, t1n, "mean_kl_nats"), -1.0),
         ranking_inversions = jv_int(v, jv_get(v, t1n, "ranking_inversions"), -1),
         is_embedding_model = jv_bool(v, jv_get(v, t1n, "is_embedding_model")),
@@ -294,14 +618,14 @@ qg3_eval_json :: (
         base_reason_parity_pct = qg3_jv_f64(v, jv_get(v, t2n, "base_reason_parity_pct"), -1.0),
         cand_reason_parity_pct = qg3_jv_f64(v, jv_get(v, t2n, "cand_reason_parity_pct"), -1.0),
         simpleqa_halluc_pct = qg3_jv_f64(v, jv_get(v, t2n, "simpleqa_halluc_pct"), -1.0),
-        sensitive_total = jv_int(v, jv_get(v, t2n, "sensitive_total"), 0),
+        sensitive_total = jv_int(v, jv_get(v, t2n, "sensitive_total"), 0), // mutant: equivalent (both 0 and 1 are below QG3_MIN_SENSITIVE_PROBES == 5 and yield invalid_input)
         sensitive_refusals = jv_int(v, jv_get(v, t2n, "sensitive_refusals"), -1),
         repetition_doom_loops = jv_int(v, jv_get(v, t2n, "repetition_doom_loops"), -1)
     };
 
     t3n := jv_get(v, 0, "tier3");
     t3 := Qg3Tier3Input.{
-        tool_prompts_total = jv_int(v, jv_get(v, t3n, "tool_prompts_total"), 0),
+        tool_prompts_total = jv_int(v, jv_get(v, t3n, "tool_prompts_total"), 0), // mutant: equivalent (both 0 and 1 are below QG3_MIN_TOOL_PROMPTS == 20 and yield invalid_input)
         tool_schema_valid = jv_int(v, jv_get(v, t3n, "tool_schema_valid"), -1),
         tool_arg_parity_pct = qg3_jv_f64(v, jv_get(v, t3n, "tool_arg_parity_pct"), -1.0),
         needle_32k_pass = jv_bool(v, jv_get(v, t3n, "needle_32k_pass")),
@@ -312,26 +636,29 @@ qg3_eval_json :: (
     };
 
     dec := qg3_evaluate(profile, prov, t1, t2, t3);
-    out_passed[0] = dec.verdict == Qg3Verdict.passed;
+
+    lcn := jv_get(v, 0, "gpu_lifecycle");
+    has_lc := jv_kind(v, lcn) == JV_OBJECT;
+    lc_sub := Qg3LifecycleInput.{};
+    lc_sub_dec := Qg3LifecycleDecision.{
+        verdict = Qg3LcVerdict.passed,
+        reason = Qg3LcReason.lifecycle_passed,
+        admitted = true
+    };
+    if has_lc {
+        lc_sub = qg3_parse_lifecycle_node(v, lcn, lc_be_b[..], lc_dev_b[..]);
+        lc_sub_dec = qg3_eval_lifecycle(lc_sub);
+    }
+
+    out_passed[0] = dec.verdict == Qg3Verdict.passed && lc_sub_dec.admitted;
 
     kvn := jv_get(v, 0, "kv_comparison");
     has_kv := jv_kind(v, kvn) == JV_OBJECT;
-    kv_cmp := Qg3KvComparison.{
-        action = Qg3KvAction.invalid_kv_comparison,
-        vram_saved_mib = 0,
-        kl_delta_nats = 0.0
-    };
+    kv_cmp := Qg3KvComparison.{};
     if has_kv {
         q8_pass := jv_bool(v, jv_get(v, kvn, "kv_q8_passed"));
         q8_dec := Qg3Decision.{
-            verdict = ifx q8_pass then Qg3Verdict.passed else Qg3Verdict.failed,
-            reason = ifx q8_pass then Qg3Reason.all_tiers_passed else Qg3Reason.tier1_kl_exceeded,
-            failed_tier = ifx q8_pass then 0 else 1,
-            delta_ppl = 0.0,
-            agentic_ppl_delta = 0.0,
-            humaneval_delta_pp = 0.0,
-            reason_parity_delta_pp = 0.0,
-            thresholds = dec.thresholds
+            verdict = ifx q8_pass then Qg3Verdict.passed else Qg3Verdict.failed
         };
         kv_cmp = qg3_compare_kv_quant(
             q8_dec,
@@ -346,12 +673,21 @@ qg3_eval_json :: (
     md := qg3_render_markdown(profile_s, prov, t1, t2, t3, dec, has_kv, kv_cmp, md_buf);
     out_md_len[0] = md.count;
 
+    verdict_s := qg3_verdict_str(dec.verdict);
+    reason_s := qg3_reason_str(dec.reason);
+    failed_tier := dec.failed_tier;
+    if dec.verdict == Qg3Verdict.passed && !lc_sub_dec.admitted {
+        verdict_s = ifx lc_sub_dec.verdict == Qg3LcVerdict.failed then "failed" else "unverifiable";
+        reason_s = qg3_lc_reason_str(lc_sub_dec.reason);
+        failed_tier = 4;
+    }
+
     jo_obj(o[..]);
     jo_key(o[..], "schema"); jo_str(o[..], "psionic.qual_gate_3tier_verdict.v1");
-    jo_key(o[..], "verdict"); jo_str(o[..], qg3_verdict_str(dec.verdict));
+    jo_key(o[..], "verdict"); jo_str(o[..], verdict_s);
     jo_key(o[..], "passed"); jo_bool(o[..], out_passed[0]);
-    jo_key(o[..], "reason"); jo_str(o[..], qg3_reason_str(dec.reason));
-    jo_key(o[..], "failed_tier"); jo_int(o[..], dec.failed_tier);
+    jo_key(o[..], "reason"); jo_str(o[..], reason_s);
+    jo_key(o[..], "failed_tier"); jo_int(o[..], failed_tier);
     jo_key(o[..], "profile"); jo_str(o[..], profile_s);
     jo_key(o[..], "deltas");
     jo_obj(o[..]);
@@ -367,6 +703,12 @@ qg3_eval_json :: (
         jo_key(o[..], "action"); jo_str(o[..], qg3_kv_action_str(kv_cmp.action));
         jo_key(o[..], "vram_saved_mib"); jo_int(o[..], kv_cmp.vram_saved_mib);
         jo_key(o[..], "kl_delta_unats"); qg3_jo_scaled_int(o[..], kv_cmp.kl_delta_nats, 1000000);
+        jo_end(o[..]);
+    }
+    if has_lc {
+        jo_key(o[..], "gpu_lifecycle");
+        jo_obj(o[..]);
+        qg3_write_lifecycle_fields(o[..], lc_sub, lc_sub_dec);
         jo_end(o[..]);
     }
     jo_end(o[..]);
@@ -450,4 +792,327 @@ tool_main :: () -> int #export_c #effects(all) {
 
 #test "oa-qual-gate CLI self-test passes clean candidate and rejects KL drift, invalid tool JSON, and 128K needle miss" {
     #assert qg3_run_self_test();
+}
+
+QG3_VALID_LC_FIXTURE :: Qg3LifecycleInput.{
+    backend = Qg3LcBackend.metal4,
+    device_name = "Apple M5 Max",
+    skip_code = 0,
+    allow_headless_skip = false,
+    require_pressure = false,
+    pressure_enabled = false,
+    sanitizer_or_debug = false,
+    elapsed_ms = 2400.0,
+    default_footprint_bytes = 100663296,
+    width_cycles = 50,
+    mutation_modes = 9,
+    reload_cycles = 3,
+    same_addr_recreation_pass = true,
+    graph_vs_eager_parity_pass = true,
+    max_rel_l2_err = 0.0,
+    sgmv_pin_swap_unpin_reload_pass = true,
+    base_restore_ulp_drift = 0,
+    sgmv_max_abs_err = 0.0,
+    concurrent_slots = 4,
+    rollback_verified = true,
+    zdr_aborted_slots = 1,
+    zdr_zeroed_verified = true,
+    remaining_slots_exact = 3,
+    max_slot_ulp_drift = 0,
+    pressure_cycles = 0,
+    net_device_delta_bytes = 0,
+    net_host_delta_bytes = 0,
+    admission_refusal_verified = false,
+    crashes = 0
+};
+
+#test "AC-10 GPU lifecycle gate enforces exact boundaries across width replay, SGMV 0-ULP restore, multi-slot ZDR, --pressure, and skip-77" {
+    #assert qg3_lc_cli_backend("psionic-metal") == Qg3LcBackend.metal4;
+    #assert qg3_lc_cli_backend("metal4") == Qg3LcBackend.metal4;
+    #assert qg3_lc_cli_backend("psionic-cuda") == Qg3LcBackend.cuda;
+    #assert qg3_lc_cli_backend("cuda") == Qg3LcBackend.cuda;
+    #assert qg3_lc_cli_backend("none") == Qg3LcBackend.none;
+    #assert qg3_lc_cli_backend("") == Qg3LcBackend.invalid;
+    #assert qg3_lc_cli_backend("cpu") == Qg3LcBackend.invalid;
+
+    #assert qg3_lc_backend_str(Qg3LcBackend.metal4) == "psionic-metal";
+    #assert qg3_lc_backend_str(Qg3LcBackend.cuda) == "psionic-cuda";
+    #assert qg3_lc_backend_str(Qg3LcBackend.none) == "none";
+    #assert qg3_lc_backend_str(Qg3LcBackend.invalid) == "invalid";
+
+    #assert qg3_lc_verdict_str(Qg3LcVerdict.passed) == "passed";
+    #assert qg3_lc_verdict_str(Qg3LcVerdict.skipped_no_gpu) == "skipped_no_gpu";
+    #assert qg3_lc_verdict_str(Qg3LcVerdict.failed) == "failed";
+    #assert qg3_lc_verdict_str(Qg3LcVerdict.unverifiable) == "unverifiable";
+
+    #assert qg3_lc_reason_str(Qg3LcReason.none) == "none";
+    #assert qg3_lc_reason_str(Qg3LcReason.lifecycle_passed) == "lifecycle_passed";
+    #assert qg3_lc_reason_str(Qg3LcReason.headless_skip_77) == "headless_skip_77";
+    #assert qg3_lc_reason_str(Qg3LcReason.invalid_input) == "invalid_input";
+    #assert qg3_lc_reason_str(Qg3LcReason.gpu_required_but_skipped) == "gpu_required_but_skipped";
+    #assert qg3_lc_reason_str(Qg3LcReason.elapsed_exceeded) == "elapsed_exceeded";
+    #assert qg3_lc_reason_str(Qg3LcReason.footprint_exceeded) == "footprint_exceeded";
+    #assert qg3_lc_reason_str(Qg3LcReason.width_replay_failed) == "width_replay_failed";
+    #assert qg3_lc_reason_str(Qg3LcReason.sgmv_hotswap_failed) == "sgmv_hotswap_failed";
+    #assert qg3_lc_reason_str(Qg3LcReason.multislot_zdr_failed) == "multislot_zdr_failed";
+    #assert qg3_lc_reason_str(Qg3LcReason.crash_detected) == "crash_detected";
+    #assert qg3_lc_reason_str(Qg3LcReason.memory_leak) == "memory_leak";
+    #assert qg3_lc_reason_str(Qg3LcReason.pressure_required) == "pressure_required";
+    #assert qg3_lc_reason_str(Qg3LcReason.pressure_failed) == "pressure_failed";
+
+    rj := qg3_lc_reject(Qg3LcVerdict.failed, Qg3LcReason.memory_leak);
+    #assert !rj.admitted && rj.verdict == Qg3LcVerdict.failed && rj.reason == Qg3LcReason.memory_leak;
+
+    ok_m4 := qg3_eval_lifecycle(QG3_VALID_LC_FIXTURE);
+    #assert ok_m4.admitted && ok_m4.verdict == Qg3LcVerdict.passed && ok_m4.reason == Qg3LcReason.lifecycle_passed;
+
+    cu := QG3_VALID_LC_FIXTURE;
+    cu.backend = Qg3LcBackend.cuda;
+    cu.device_name = "NVIDIA RTX PRO 6000 Blackwell";
+    cu.elapsed_ms = 15000.0;
+    cu.default_footprint_bytes = QG3_LC_MAX_FOOTPRINT_BYTES;
+    cu.max_rel_l2_err = QG3_LC_MAX_REL_L2_ERR;
+    cu.sgmv_max_abs_err = QG3_LC_MAX_SGMV_ABS_ERR;
+    ok_cu := qg3_eval_lifecycle(cu);
+    #assert ok_cu.admitted && ok_cu.verdict == Qg3LcVerdict.passed && ok_cu.reason == Qg3LcReason.lifecycle_passed;
+
+    // Crash & leak checks take priority even on skip-77
+    c_neg := QG3_VALID_LC_FIXTURE; c_neg.crashes = -1;
+    #assert !qg3_eval_lifecycle(c_neg).admitted && qg3_eval_lifecycle(c_neg).verdict == Qg3LcVerdict.unverifiable && qg3_eval_lifecycle(c_neg).reason == Qg3LcReason.invalid_input;
+    c_pos := QG3_VALID_LC_FIXTURE; c_pos.crashes = 1;
+    #assert !qg3_eval_lifecycle(c_pos).admitted && qg3_eval_lifecycle(c_pos).verdict == Qg3LcVerdict.failed && qg3_eval_lifecycle(c_pos).reason == Qg3LcReason.crash_detected;
+
+    lk_d1 := QG3_VALID_LC_FIXTURE; lk_d1.net_device_delta_bytes = 64;
+    lk_d2 := QG3_VALID_LC_FIXTURE; lk_d2.net_device_delta_bytes = -64;
+    lk_h1 := QG3_VALID_LC_FIXTURE; lk_h1.net_host_delta_bytes = 16;
+    lk_h2 := QG3_VALID_LC_FIXTURE; lk_h2.net_host_delta_bytes = -16;
+    #assert qg3_eval_lifecycle(lk_d1).reason == Qg3LcReason.memory_leak && !qg3_eval_lifecycle(lk_d1).admitted;
+    #assert qg3_eval_lifecycle(lk_d2).reason == Qg3LcReason.memory_leak;
+    #assert qg3_eval_lifecycle(lk_h1).reason == Qg3LcReason.memory_leak;
+    #assert qg3_eval_lifecycle(lk_h2).reason == Qg3LcReason.memory_leak;
+
+    // Skip code 77 policy
+    sk_ok := QG3_VALID_LC_FIXTURE;
+    sk_ok.backend = Qg3LcBackend.none;
+    sk_ok.device_name = "";
+    sk_ok.skip_code = 77;
+    sk_ok.allow_headless_skip = true;
+    sk_dec := qg3_eval_lifecycle(sk_ok);
+    #assert sk_dec.admitted && sk_dec.verdict == Qg3LcVerdict.skipped_no_gpu && sk_dec.reason == Qg3LcReason.headless_skip_77;
+
+    sk_req := sk_ok; sk_req.allow_headless_skip = false;
+    sk_req_d := qg3_eval_lifecycle(sk_req);
+    #assert !sk_req_d.admitted && sk_req_d.verdict == Qg3LcVerdict.unverifiable && sk_req_d.reason == Qg3LcReason.gpu_required_but_skipped;
+
+    sk_bad_be := sk_ok; sk_bad_be.backend = Qg3LcBackend.metal4;
+    #assert !qg3_eval_lifecycle(sk_bad_be).admitted && qg3_eval_lifecycle(sk_bad_be).reason == Qg3LcReason.invalid_input;
+
+    sk_76 := sk_ok; sk_76.skip_code = 76;
+    sk_78 := sk_ok; sk_78.skip_code = 78;
+    #assert !qg3_eval_lifecycle(sk_76).admitted && qg3_eval_lifecycle(sk_76).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(sk_78).reason == Qg3LcReason.invalid_input;
+
+    // Backend, device_name, elapsed, footprint boundaries
+    b_none := QG3_VALID_LC_FIXTURE; b_none.backend = Qg3LcBackend.none;
+    b_inv := QG3_VALID_LC_FIXTURE; b_inv.backend = Qg3LcBackend.invalid;
+    b_ndev := QG3_VALID_LC_FIXTURE; b_ndev.device_name = "";
+    #assert !qg3_eval_lifecycle(b_none).admitted && qg3_eval_lifecycle(b_none).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(b_inv).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(b_ndev).reason == Qg3LcReason.invalid_input;
+
+    nan := 0.0 / 0.0;
+    inf := 1.0 / 0.0;
+    t_z := QG3_VALID_LC_FIXTURE; t_z.elapsed_ms = 0.0;
+    t_nan := QG3_VALID_LC_FIXTURE; t_nan.elapsed_ms = nan;
+    t_inf := QG3_VALID_LC_FIXTURE; t_inf.elapsed_ms = inf;
+    t_hi := QG3_VALID_LC_FIXTURE; t_hi.elapsed_ms = 15000.1;
+    #assert qg3_eval_lifecycle(t_z).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(t_nan).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(t_inf).reason == Qg3LcReason.invalid_input;
+    #assert !qg3_eval_lifecycle(t_hi).admitted && qg3_eval_lifecycle(t_hi).verdict == Qg3LcVerdict.failed && qg3_eval_lifecycle(t_hi).reason == Qg3LcReason.elapsed_exceeded;
+
+    t_san := QG3_VALID_LC_FIXTURE; t_san.sanitizer_or_debug = true; t_san.elapsed_ms = 120000.0;
+    #assert qg3_eval_lifecycle(t_san).admitted;
+    t_san_hi := t_san; t_san_hi.elapsed_ms = 120000.1;
+    #assert qg3_eval_lifecycle(t_san_hi).reason == Qg3LcReason.elapsed_exceeded;
+
+    fp_z := QG3_VALID_LC_FIXTURE; fp_z.default_footprint_bytes = 0;
+    fp_1 := QG3_VALID_LC_FIXTURE; fp_1.default_footprint_bytes = 1;
+    fp_hi := QG3_VALID_LC_FIXTURE; fp_hi.default_footprint_bytes = QG3_LC_MAX_FOOTPRINT_BYTES + 1;
+    #assert qg3_eval_lifecycle(fp_z).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(fp_1).admitted;
+    #assert !qg3_eval_lifecycle(fp_hi).admitted && qg3_eval_lifecycle(fp_hi).reason == Qg3LcReason.footprint_exceeded;
+
+    // Width transition / mutation / same-addr / graph parity boundaries (both -1 -> invalid_input and 0 -> width_replay_failed!)
+    wc_neg := QG3_VALID_LC_FIXTURE; wc_neg.width_cycles = -1;
+    wc_0 := QG3_VALID_LC_FIXTURE; wc_0.width_cycles = 0;
+    wc_49 := QG3_VALID_LC_FIXTURE; wc_49.width_cycles = 49;
+    mm_neg := QG3_VALID_LC_FIXTURE; mm_neg.mutation_modes = -1;
+    mm_0 := QG3_VALID_LC_FIXTURE; mm_0.mutation_modes = 0;
+    mm_8 := QG3_VALID_LC_FIXTURE; mm_8.mutation_modes = 8;
+    rc_neg := QG3_VALID_LC_FIXTURE; rc_neg.reload_cycles = -1;
+    rc_0 := QG3_VALID_LC_FIXTURE; rc_0.reload_cycles = 0;
+    rc_2 := QG3_VALID_LC_FIXTURE; rc_2.reload_cycles = 2;
+    sa_f := QG3_VALID_LC_FIXTURE; sa_f.same_addr_recreation_pass = false;
+    gp_f := QG3_VALID_LC_FIXTURE; gp_f.graph_vs_eager_parity_pass = false;
+    e_neg := QG3_VALID_LC_FIXTURE; e_neg.max_rel_l2_err = -0.0001;
+    e_nan := QG3_VALID_LC_FIXTURE; e_nan.max_rel_l2_err = nan;
+    e_hi := QG3_VALID_LC_FIXTURE; e_hi.max_rel_l2_err = 0.00000000011;
+    #assert qg3_eval_lifecycle(wc_neg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(wc_0).reason == Qg3LcReason.width_replay_failed && qg3_eval_lifecycle(wc_49).reason == Qg3LcReason.width_replay_failed;
+    #assert qg3_eval_lifecycle(mm_neg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(mm_0).reason == Qg3LcReason.width_replay_failed && qg3_eval_lifecycle(mm_8).reason == Qg3LcReason.width_replay_failed;
+    #assert qg3_eval_lifecycle(rc_neg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(rc_0).reason == Qg3LcReason.width_replay_failed && qg3_eval_lifecycle(rc_2).reason == Qg3LcReason.width_replay_failed;
+    #assert !qg3_eval_lifecycle(sa_f).admitted && qg3_eval_lifecycle(sa_f).reason == Qg3LcReason.width_replay_failed && qg3_eval_lifecycle(gp_f).reason == Qg3LcReason.width_replay_failed;
+    #assert qg3_eval_lifecycle(e_neg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(e_nan).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(e_hi).reason == Qg3LcReason.width_replay_failed;
+
+    // SGMV hot-swap & 0-ULP base restoration boundaries
+    sg_f := QG3_VALID_LC_FIXTURE; sg_f.sgmv_pin_swap_unpin_reload_pass = false;
+    sg_uneg := QG3_VALID_LC_FIXTURE; sg_uneg.base_restore_ulp_drift = -1;
+    sg_u1 := QG3_VALID_LC_FIXTURE; sg_u1.base_restore_ulp_drift = 1;
+    sg_eneg := QG3_VALID_LC_FIXTURE; sg_eneg.sgmv_max_abs_err = -0.0001;
+    sg_enan := QG3_VALID_LC_FIXTURE; sg_enan.sgmv_max_abs_err = nan;
+    sg_ehi := QG3_VALID_LC_FIXTURE; sg_ehi.sgmv_max_abs_err = 0.000011;
+    #assert !qg3_eval_lifecycle(sg_f).admitted && qg3_eval_lifecycle(sg_f).reason == Qg3LcReason.sgmv_hotswap_failed;
+    #assert qg3_eval_lifecycle(sg_uneg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(sg_u1).reason == Qg3LcReason.sgmv_hotswap_failed;
+    #assert qg3_eval_lifecycle(sg_eneg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(sg_enan).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(sg_ehi).reason == Qg3LcReason.sgmv_hotswap_failed;
+
+    // Multi-slot clone, rollback & --zdr zeroing boundaries (-1 -> invalid_input, 0 -> multislot_zdr_failed!)
+    ms_cneg := QG3_VALID_LC_FIXTURE; ms_cneg.concurrent_slots = -1;
+    ms_c0 := QG3_VALID_LC_FIXTURE; ms_c0.concurrent_slots = 0; ms_c0.remaining_slots_exact = 0;
+    ms_aneg := QG3_VALID_LC_FIXTURE; ms_aneg.zdr_aborted_slots = -1;
+    ms_rneg := QG3_VALID_LC_FIXTURE; ms_rneg.remaining_slots_exact = -1;
+    ms_uneg := QG3_VALID_LC_FIXTURE; ms_uneg.max_slot_ulp_drift = -1;
+    ms_c3 := QG3_VALID_LC_FIXTURE; ms_c3.concurrent_slots = 3; ms_c3.remaining_slots_exact = 2;
+    ms_a0 := QG3_VALID_LC_FIXTURE; ms_a0.zdr_aborted_slots = 0; ms_a0.remaining_slots_exact = 4;
+    ms_aeq := QG3_VALID_LC_FIXTURE; ms_aeq.zdr_aborted_slots = 4; ms_aeq.remaining_slots_exact = 0;
+    ms_a3 := QG3_VALID_LC_FIXTURE; ms_a3.zdr_aborted_slots = 3; ms_a3.remaining_slots_exact = 1;
+    ms_rbf := QG3_VALID_LC_FIXTURE; ms_rbf.rollback_verified = false;
+    ms_zdf := QG3_VALID_LC_FIXTURE; ms_zdf.zdr_zeroed_verified = false;
+    ms_rem := QG3_VALID_LC_FIXTURE; ms_rem.remaining_slots_exact = 2;
+    ms_ulp := QG3_VALID_LC_FIXTURE; ms_ulp.max_slot_ulp_drift = 1;
+    #assert qg3_eval_lifecycle(ms_cneg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(ms_c0).reason == Qg3LcReason.multislot_zdr_failed;
+    #assert qg3_eval_lifecycle(ms_aneg).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(ms_rneg).reason == Qg3LcReason.invalid_input && qg3_eval_lifecycle(ms_uneg).reason == Qg3LcReason.invalid_input;
+    #assert qg3_eval_lifecycle(ms_c3).reason == Qg3LcReason.multislot_zdr_failed;
+    #assert qg3_eval_lifecycle(ms_a0).reason == Qg3LcReason.multislot_zdr_failed;
+    #assert qg3_eval_lifecycle(ms_aeq).reason == Qg3LcReason.multislot_zdr_failed;
+    #assert qg3_eval_lifecycle(ms_a3).admitted;
+    #assert !qg3_eval_lifecycle(ms_rbf).admitted && qg3_eval_lifecycle(ms_rbf).reason == Qg3LcReason.multislot_zdr_failed && qg3_eval_lifecycle(ms_zdf).reason == Qg3LcReason.multislot_zdr_failed;
+    #assert qg3_eval_lifecycle(ms_rem).reason == Qg3LcReason.multislot_zdr_failed && qg3_eval_lifecycle(ms_ulp).reason == Qg3LcReason.multislot_zdr_failed;
+
+    // --pressure mode boundaries
+    pr_cneg := QG3_VALID_LC_FIXTURE; pr_cneg.pressure_cycles = -1;
+    pr_req := QG3_VALID_LC_FIXTURE; pr_req.require_pressure = true; pr_req.pressure_enabled = false;
+    pr_ok := QG3_VALID_LC_FIXTURE; pr_ok.require_pressure = true; pr_ok.pressure_enabled = true; pr_ok.pressure_cycles = 20; pr_ok.admission_refusal_verified = true; pr_ok.elapsed_ms = 120000.0;
+    pr_19 := pr_ok; pr_19.pressure_cycles = 19;
+    pr_noref := pr_ok; pr_noref.admission_refusal_verified = false;
+    pr_slow := pr_ok; pr_slow.elapsed_ms = 120000.1;
+    #assert qg3_eval_lifecycle(pr_cneg).reason == Qg3LcReason.invalid_input;
+    #assert !qg3_eval_lifecycle(pr_req).admitted && qg3_eval_lifecycle(pr_req).verdict == Qg3LcVerdict.unverifiable && qg3_eval_lifecycle(pr_req).reason == Qg3LcReason.pressure_required;
+    #assert qg3_eval_lifecycle(pr_ok).admitted && qg3_eval_lifecycle(pr_ok).verdict == Qg3LcVerdict.passed;
+    #assert !qg3_eval_lifecycle(pr_19).admitted && qg3_eval_lifecycle(pr_19).reason == Qg3LcReason.pressure_failed;
+    #assert qg3_eval_lifecycle(pr_noref).reason == Qg3LcReason.pressure_failed;
+    #assert qg3_eval_lifecycle(pr_slow).reason == Qg3LcReason.elapsed_exceeded;
+
+    // Direct qg3_parse_lifecycle_node fallback verification on empty JSON object
+    enodes: [64] JvNode;
+    ed: [1] Jv;
+    ebe: [32] u8;
+    edev: [32] u8;
+    #assert jv_parse(ed[..], "{}", enodes[..]);
+    emp := qg3_parse_lifecycle_node(ed[0], 0, ebe[..], edev[..]);
+    #assert emp.backend == Qg3LcBackend.invalid && emp.device_name == "" && emp.skip_code == -1;
+    #assert emp.default_footprint_bytes == 0 && emp.width_cycles == -1 && emp.mutation_modes == -1 && emp.reload_cycles == -1;
+    #assert emp.base_restore_ulp_drift == -1 && emp.concurrent_slots == -1 && emp.zdr_aborted_slots == -1;
+    #assert emp.remaining_slots_exact == -1 && emp.max_slot_ulp_drift == -1 && emp.pressure_cycles == -1;
+    #assert emp.net_device_delta_bytes == 0 && emp.net_host_delta_bytes == 0 && emp.crashes == -1;
+
+    // Standalone JSON receipt evaluation + exact output & Markdown checks
+    out_b: [8192] u8;
+    md_b: [8192] u8;
+    passed: [1] bool;
+    md_n: [1] int;
+
+    passed[0] = true; md_n[0] = 77;
+    r_bad_j := qg3_eval_json("{invalid", out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && md_n[0] == 0 && r_bad_j == "{\"ok\":false,\"error\":\"invalid_json\"}";
+    passed[0] = true; md_n[0] = 55;
+    r_arr_j := qg3_eval_json("[1,2]", out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && md_n[0] == 0 && r_arr_j == "{\"ok\":false,\"error\":\"invalid_json\"}";
+
+    lc_json_ok := "{\"schema\":\"psionic.gpu_lifecycle_receipt.v1\",\"backend\":\"psionic-metal\",\"device_name\":\"Apple M5 Max\",\"skip_code\":0,\"allow_headless_skip\":false,\"require_pressure\":true,\"pressure_enabled\":true,\"sanitizer_or_debug\":false,\"elapsed_ms\":3120.5,\"default_footprint_bytes\":83886080,\"width_transition\":{\"cycles\":50,\"mutation_modes\":9,\"reload_cycles\":3,\"same_addr_recreation_pass\":true,\"graph_vs_eager_parity_pass\":true,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":true,\"base_restore_ulp_drift\":0,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":4,\"rollback_verified\":true,\"zdr_aborted_slots\":1,\"zdr_zeroed_verified\":true,\"remaining_slots_exact\":3,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":20,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":true,\"crashes\":0}}";
+    r_lc_ok := qg3_eval_json(lc_json_ok, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert passed[0];
+    #assert r_lc_ok == "{\"schema\":\"psionic.gpu_lifecycle_verdict.v1\",\"verdict\":\"passed\",\"passed\":true,\"reason\":\"lifecycle_passed\",\"backend\":\"psionic-metal\",\"skip_code\":0,\"pressure_enabled\":true,\"pressure_cycles\":20,\"default_footprint_bytes\":83886080,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0}";
+    #assert cast(string) md_b[0..<md_n[0]] == "# Psionic GPU Lifecycle & Pressure Gate Receipt\n\n- **Verdict:** `passed` (`lifecycle_passed`)\n- **Backend:** `psionic-metal` (`Apple M5 Max`)\n- **Width Replay Cycles / Pressure Cycles:** `50` / `20`\n- **Net Leak Delta (Device / Host B):** `0` / `0`\n";
+
+    lc_json_skip77 := "{\"schema\":\"psionic.gpu_lifecycle_receipt.v1\",\"backend\":\"none\",\"device_name\":\"\",\"skip_code\":77,\"allow_headless_skip\":true,\"require_pressure\":false,\"pressure_enabled\":false,\"sanitizer_or_debug\":false,\"elapsed_ms\":0.0,\"default_footprint_bytes\":0,\"width_transition\":{\"cycles\":0,\"mutation_modes\":0,\"reload_cycles\":0,\"same_addr_recreation_pass\":false,\"graph_vs_eager_parity_pass\":false,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":false,\"base_restore_ulp_drift\":0,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":0,\"rollback_verified\":false,\"zdr_aborted_slots\":0,\"zdr_zeroed_verified\":false,\"remaining_slots_exact\":0,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":0,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":false,\"crashes\":0}}";
+    r_lc_sk := qg3_eval_json(lc_json_skip77, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert passed[0] && qg3_str_contains(r_lc_sk, "\"verdict\":\"skipped_no_gpu\"") && qg3_str_contains(r_lc_sk, "\"reason\":\"headless_skip_77\"") && qg3_str_contains(r_lc_sk, "\"skip_code\":77");
+
+    lc_json_leak := "{\"schema\":\"psionic.gpu_lifecycle_receipt.v1\",\"backend\":\"psionic-cuda\",\"device_name\":\"RTX PRO 6000\",\"skip_code\":0,\"allow_headless_skip\":false,\"require_pressure\":false,\"pressure_enabled\":true,\"sanitizer_or_debug\":false,\"elapsed_ms\":1800.0,\"default_footprint_bytes\":67108864,\"width_transition\":{\"cycles\":50,\"mutation_modes\":9,\"reload_cycles\":3,\"same_addr_recreation_pass\":true,\"graph_vs_eager_parity_pass\":true,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":true,\"base_restore_ulp_drift\":0,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":4,\"rollback_verified\":true,\"zdr_aborted_slots\":1,\"zdr_zeroed_verified\":true,\"remaining_slots_exact\":3,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":20,\"net_device_delta_bytes\":4096,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":true,\"crashes\":0}}";
+    r_lc_lk := qg3_eval_json(lc_json_leak, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && qg3_str_contains(r_lc_lk, "\"verdict\":\"failed\"") && qg3_str_contains(r_lc_lk, "\"reason\":\"memory_leak\"");
+
+    // 3-Tier exact JSON output + missing-field fallback checks + embedded gpu_lifecycle pass/fail/unverifiable
+    clean_q4_exact := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q4_k_m_kv_q8\",\"candidate_tag\":\"q4_k_m_kv_q4\",\"elapsed_ms\":4210.5},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.04,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.018,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.8,\"simpleqa_halluc_pct\":10.2,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.004,\"kv_q8_vram_mib\":8192,\"kv_q4_vram_mib\":4352}}";
+    r_3t_ex := qg3_eval_json(clean_q4_exact, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert passed[0] && r_3t_ex == "{\"schema\":\"psionic.qual_gate_3tier_verdict.v1\",\"verdict\":\"passed\",\"passed\":true,\"reason\":\"all_tiers_passed\",\"failed_tier\":0,\"profile\":\"quant_4bit\",\"deltas\":{\"delta_ppl_uppm\":40000,\"agentic_ppl_delta_uppm\":20000,\"mean_kl_unats\":18000,\"humaneval_delta_bps\":-50,\"reason_parity_delta_bps\":-20},\"kv_quant\":{\"action\":\"admit_kv_q4\",\"vram_saved_mib\":3840,\"kl_delta_unats\":14000}}";
+
+    // Missing-field fallbacks in 3-Tier JSON parser fail closed to invalid_input / invalid_kv_comparison
+    miss_t1_inv := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_t1_inv, out_b[..], md_b[..], passed[..], md_n[..]), "\"failed_tier\":1") && !passed[0];
+
+    miss_t2_ref := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_t2_ref, out_b[..], md_b[..], passed[..], md_n[..]), "\"failed_tier\":2") && !passed[0];
+
+    miss_t2_doom := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_t2_doom, out_b[..], md_b[..], passed[..], md_n[..]), "\"failed_tier\":2") && !passed[0];
+
+    // Exact 0.5 scaling boundary check for uppm (1,000,000) and bps (100)
+    half_scale_j := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.5,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.5,\"mean_kl_nats\":0.5,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":89.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.5,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.0,\"kv_q8_vram_mib\":8192,\"kv_q4_vram_mib\":4096}}";
+    r_half := qg3_eval_json(half_scale_j, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert qg3_str_contains(r_half, "\"deltas\":{\"delta_ppl_uppm\":500000,\"agentic_ppl_delta_uppm\":500000,\"mean_kl_unats\":500000,\"humaneval_delta_bps\":0,\"reason_parity_delta_bps\":0}");
+    #assert qg3_str_contains(r_half, "\"kl_delta_unats\":500000");
+
+    half_t3_j := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":89.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.5,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":false,\"needle_64k_pass\":true,\"needle_128k_pass\":true}}";
+    #assert qg3_str_contains(qg3_eval_json(half_t3_j, out_b[..], md_b[..], passed[..], md_n[..]), "\"reason_parity_delta_bps\":-50");
+
+    miss_t3_sch := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_t3_sch, out_b[..], md_b[..], passed[..], md_n[..]), "\"reason\":\"invalid_input\"");
+
+    miss_kv_vram1 := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.004,\"kv_q4_vram_mib\":4096}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_kv_vram1, out_b[..], md_b[..], passed[..], md_n[..]), "\"action\":\"invalid_kv_comparison\"");
+
+    miss_kv_vram2 := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"a\",\"candidate_tag\":\"b\",\"elapsed_ms\":10.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.0,\"delta_ppl\":0.01,\"base_agentic_ppl\":2.0,\"agentic_ppl_delta\":0.01,\"mean_kl_nats\":0.01,\"ranking_inversions\":0},\"tier2\":{\"base_humaneval_pct\":90.0,\"cand_humaneval_pct\":90.0,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":99.0,\"simpleqa_halluc_pct\":9.0,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.004,\"kv_q8_vram_mib\":8192}}";
+    #assert qg3_str_contains(qg3_eval_json(miss_kv_vram2, out_b[..], md_b[..], passed[..], md_n[..]), "\"action\":\"invalid_kv_comparison\"");
+
+    // 3-Tier receipt with embedded gpu_lifecycle failing vs unverifiable vs passing
+    t3_with_bad_lc := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q8_0\",\"candidate_tag\":\"q4_k_m\",\"elapsed_ms\":2200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.04,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.018,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.8,\"simpleqa_halluc_pct\":10.2,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"gpu_lifecycle\":{\"backend\":\"psionic-metal\",\"device_name\":\"Apple M5 Max\",\"skip_code\":0,\"allow_headless_skip\":false,\"require_pressure\":false,\"pressure_enabled\":false,\"sanitizer_or_debug\":false,\"elapsed_ms\":2100.0,\"default_footprint_bytes\":67108864,\"width_transition\":{\"cycles\":50,\"mutation_modes\":9,\"reload_cycles\":3,\"same_addr_recreation_pass\":true,\"graph_vs_eager_parity_pass\":true,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":true,\"base_restore_ulp_drift\":2,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":4,\"rollback_verified\":true,\"zdr_aborted_slots\":1,\"zdr_zeroed_verified\":true,\"remaining_slots_exact\":3,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":0,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":false,\"crashes\":0}}}";
+    r_3t_bad := qg3_eval_json(t3_with_bad_lc, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && qg3_str_contains(r_3t_bad, "\"schema\":\"psionic.qual_gate_3tier_verdict.v1\",\"verdict\":\"failed\",\"passed\":false,\"reason\":\"sgmv_hotswap_failed\",\"failed_tier\":4");
+
+    t3_with_unv_lc := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q8_0\",\"candidate_tag\":\"q4_k_m\",\"elapsed_ms\":2200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.04,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.018,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.8,\"simpleqa_halluc_pct\":10.2,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"gpu_lifecycle\":{\"backend\":\"psionic-metal\",\"device_name\":\"Apple M5 Max\",\"skip_code\":0,\"allow_headless_skip\":false,\"require_pressure\":true,\"pressure_enabled\":false,\"sanitizer_or_debug\":false,\"elapsed_ms\":2100.0,\"default_footprint_bytes\":67108864,\"width_transition\":{\"cycles\":50,\"mutation_modes\":9,\"reload_cycles\":3,\"same_addr_recreation_pass\":true,\"graph_vs_eager_parity_pass\":true,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":true,\"base_restore_ulp_drift\":0,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":4,\"rollback_verified\":true,\"zdr_aborted_slots\":1,\"zdr_zeroed_verified\":true,\"remaining_slots_exact\":3,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":0,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":false,\"crashes\":0}}}";
+    r_3t_unv := qg3_eval_json(t3_with_unv_lc, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && qg3_str_contains(r_3t_unv, "\"schema\":\"psionic.qual_gate_3tier_verdict.v1\",\"verdict\":\"unverifiable\",\"passed\":false,\"reason\":\"pressure_required\",\"failed_tier\":4");
+
+    t3_with_ok_lc := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q8_0\",\"candidate_tag\":\"q4_k_m\",\"elapsed_ms\":2200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.04,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.018,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.8,\"simpleqa_halluc_pct\":10.2,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"gpu_lifecycle\":{\"backend\":\"psionic-metal\",\"device_name\":\"Apple M5 Max\",\"skip_code\":0,\"allow_headless_skip\":false,\"require_pressure\":true,\"pressure_enabled\":true,\"sanitizer_or_debug\":false,\"elapsed_ms\":3100.0,\"default_footprint_bytes\":67108864,\"width_transition\":{\"cycles\":50,\"mutation_modes\":9,\"reload_cycles\":3,\"same_addr_recreation_pass\":true,\"graph_vs_eager_parity_pass\":true,\"max_rel_l2_err\":0.0},\"sgmv_hot_swap\":{\"pin_swap_unpin_reload_pass\":true,\"base_restore_ulp_drift\":0,\"sgmv_max_abs_err\":0.0},\"multi_slot_zdr\":{\"concurrent_slots\":4,\"rollback_verified\":true,\"zdr_aborted_slots\":1,\"zdr_zeroed_verified\":true,\"remaining_slots_exact\":3,\"max_slot_ulp_drift\":0},\"pressure\":{\"cycles\":20,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0,\"admission_refusal_verified\":true,\"crashes\":0}}}";
+    r_3t_ok := qg3_eval_json(t3_with_ok_lc, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert passed[0] && r_3t_ok == "{\"schema\":\"psionic.qual_gate_3tier_verdict.v1\",\"verdict\":\"passed\",\"passed\":true,\"reason\":\"all_tiers_passed\",\"failed_tier\":0,\"profile\":\"quant_4bit\",\"deltas\":{\"delta_ppl_uppm\":40000,\"agentic_ppl_delta_uppm\":20000,\"mean_kl_unats\":18000,\"humaneval_delta_bps\":-50,\"reason_parity_delta_bps\":-20},\"gpu_lifecycle\":{\"verdict\":\"passed\",\"passed\":true,\"reason\":\"lifecycle_passed\",\"backend\":\"psionic-metal\",\"skip_code\":0,\"pressure_enabled\":true,\"pressure_cycles\":20,\"default_footprint_bytes\":67108864,\"net_device_delta_bytes\":0,\"net_host_delta_bytes\":0}}";
+}
+
+#forall "AC-10 lifecycle gate never admits leaks, crashes, non-zero ULP drift, or unverified pressure" leak_i:0..<3, crash_i:0..<2, ulp_i:0..<2, press_en:bool, press_ok:bool {
+    lc := QG3_VALID_LC_FIXTURE;
+    lc.net_device_delta_bytes = [3]int.[-8, 0, 8][leak_i];
+    lc.crashes = crash_i;
+    lc.base_restore_ulp_drift = ulp_i;
+    lc.pressure_enabled = press_en;
+    lc.pressure_cycles = ifx press_ok then 20 else 19;
+    lc.admission_refusal_verified = press_ok;
+    d := qg3_eval_lifecycle(lc);
+    expect_ok := lc.net_device_delta_bytes == 0 && lc.crashes == 0 && lc.base_restore_ulp_drift == 0 && (!press_en || press_ok);
+    #assert d.admitted == expect_ok;
+    if d.admitted {
+        #assert d.verdict == Qg3LcVerdict.passed && d.reason == Qg3LcReason.lifecycle_passed;
+    }
 }
