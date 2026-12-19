@@ -1708,6 +1708,7 @@ int qwen4_test_quant_kernels(const char *kernel_path, char *err, size_t err_byte
             }
             double gs = 0.0;
             if (st != PM_OK || pm_wait(batch, &gs) != PM_OK) {
+                if (batch && st != PM_OK) pm_abort(batch);
                 set_err_str(err, err_bytes, "matvec launch failed on %s: %s", qwen4_type_name(qt), pm_log());
                 rc = -1;
                 goto cleanup;
@@ -1759,6 +1760,7 @@ int qwen4_test_quant_kernels(const char *kernel_path, char *err, size_t err_byte
             }
             double gs = 0.0;
             if (st != PM_OK || pm_wait(batch, &gs) != PM_OK) {
+                if (batch && st != PM_OK) pm_abort(batch);
                 set_err_str(err, err_bytes, "MMA(%s pass=%d) failed: %s", qwen4_type_name(qt), pass, pm_log());
                 rc = -1;
                 goto cleanup;
@@ -3768,6 +3770,8 @@ static PmStatus q4_wait_qsa_fence(Qwen4Session *s, int qsa_slot) {
     return PM_OK;
 }
 
+static void q4_invalidate_poisoned_resident_kv(Qwen4Session *s);
+
 static int q4_drain_load_fence(Qwen4Session *s) {
     if (!s) return 0;
     int rc = 0;
@@ -3783,6 +3787,9 @@ static int q4_drain_load_fence(Qwen4Session *s) {
         if (psionic_layer_done_wait_all(s->load_fence, 30000) != 0) rc = -1;
     }
     s->load_fence_armed = 0;
+    if (rc != 0) {
+        q4_invalidate_poisoned_resident_kv(s);
+    }
     return rc;
 }
 
@@ -6298,6 +6305,7 @@ static int flush_gdn_lazy_fold(Qwen4Session *s) {
     if (st == PM_OK) pm_barrier(b);
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         sess_err(s, "GDN rank-1 lazy fold failed: %s", pm_log());
         return -1;
     }
@@ -6420,7 +6428,10 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
         if (st == PM_OK) st = encode_qsa_layer_kv_only(s, b, L, mtp_pos_base, n_tok, s->mrope_buf, 0);
         double gs_kv = 0.0;
         if (st != PM_OK || pm_wait(b, &gs_kv) != PM_OK) {
-            sess_err(s, "MTP KV-only chunk failed: %s", pm_log());
+            if (b && st != PM_OK) pm_abort(b);
+            if (q4_drain_load_fence(s) == 0) {
+                sess_err(s, "MTP KV-only chunk failed: %s", pm_log());
+            }
             return -1;
         }
         return 0;
@@ -6479,7 +6490,10 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
 
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
-        sess_err(s, "MTP chunk failed: %s", pm_log());
+        if (b && st != PM_OK) pm_abort(b);
+        if (q4_drain_load_fence(s) == 0) {
+            sess_err(s, "MTP chunk failed: %s", pm_log());
+        }
         return -1;
     }
     return 0;
@@ -6624,6 +6638,7 @@ static int flush_dflash_pending(Qwen4Session *s) {
     PmStatus st = encode_dflash_context_kv(s, b, 0, s->dflash_pend_pos, pn);
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         sess_err(s, "flush_dflash_pending failed: %s", pm_log());
         return -1;
     }
@@ -6849,6 +6864,7 @@ static int run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token,
 
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         sess_err(s, "run_dflash_draft_block failed: %s", pm_log());
         return -1;
     }
@@ -7327,6 +7343,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     if (async_ple) {
         PmBatch b0 = NULL;
         if (pm_begin_concurrent_slot(&b0, s->m4_slot++ & 1) != PM_OK) {
+            (void)q4_drain_load_fence(s);
             sess_err(s, "pm_begin b0 failed: %s", pm_log());
             return -1;
         }
@@ -7365,10 +7382,13 @@ static int run_trunk_chunk(Qwen4Session *s,
         }
         if (st0 != PM_OK) {
             pm_abort(b0);
-            sess_err(s, "trunk b0 encode failed: %s", pm_log());
+            if (q4_drain_load_fence(s) == 0) {
+                sess_err(s, "trunk b0 encode failed: %s", pm_log());
+            }
             return -1;
         }
         if (pm_submit_async(b0, &t_b0, &sl_b0) != PM_OK) {
+            (void)q4_drain_load_fence(s);
             sess_err(s, "trunk b0 submit failed: %s", pm_log());
             return -1;
         }
@@ -7403,6 +7423,7 @@ static int run_trunk_chunk(Qwen4Session *s,
         if (qwen4_ple_hash_ngram_rows(&s->gguf, tokens, opt_ov_mask, (size_t)n_tok,
                                       s->ple_prev_scr, s->ple_rows_scr) != QWEN4_ADMIT_OK) {
             if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+            (void)q4_drain_load_fence(s);
             sess_err(s, "PLE n-gram hash failed");
             return -1;
         }
@@ -7410,6 +7431,7 @@ static int run_trunk_chunk(Qwen4Session *s,
         if (qwen4_ple_gather_f32(&s->gguf, s->ple_rows_scr, (size_t)n_tok * (size_t)hp->ple_n_heads,
                                  1, (float *)pm_contents(s->ple_emb_buf), gerr, sizeof(gerr)) != QWEN4_ADMIT_OK) {
             if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+            (void)q4_drain_load_fence(s);
             sess_err(s, "PLE mmap gather failed: %s", gerr);
             return -1;
         }
@@ -7583,6 +7605,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     PmBatch b = NULL;
     if (pm_begin_concurrent_slot(&b, s->m4_slot++ & 1) != PM_OK) {
         if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+        (void)q4_drain_load_fence(s);
         sess_err(s, "pm_begin failed: %s", pm_log());
         return -1;
     }
@@ -7783,17 +7806,21 @@ m5_after_trunk_loop:
         PmStatus w0 = pm_wait_ticket(t_b0, sl_b0, &gs0);
         PmStatus w1 = (sub_st == PM_OK) ? pm_wait_ticket(t_b1, sl_b1, &gs) : sub_st;
         if (st != PM_OK || sub_st != PM_OK || w0 != PM_OK || w1 != PM_OK) {
-            sess_err(s, "trunk async forward failed at pos=%d n_tok=%d: %s", pos_base, n_tok, pm_log());
+            if (q4_drain_load_fence(s) == 0) {
+                sess_err(s, "trunk async forward failed at pos=%d n_tok=%d: %s", pos_base, n_tok, pm_log());
+            }
             return -1;
         }
     } else {
         if (st != PM_OK || !b || pm_wait(b, &gs) != PM_OK) {
             if (b && st != PM_OK) pm_abort(b);
-            sess_err(s, "trunk forward failed at pos=%d n_tok=%d: %s", pos_base, n_tok, pm_log());
+            if (q4_drain_load_fence(s) == 0) {
+                sess_err(s, "trunk forward failed at pos=%d n_tok=%d: %s", pos_base, n_tok, pm_log());
+            }
             return -1;
         }
     }
-    if (s->load_fence_armed && q4_drain_load_fence(s) != 0) {
+    if (q4_drain_load_fence(s) != 0) {
         sess_err(s, "pipelined KV load-back failed at pos=%d", pos_base);
         return -1;
     }
@@ -8377,7 +8404,12 @@ static int init_m5_turbo_weights(Qwen4Session *s, uint64_t *io_turbo_bytes, int 
                 dst = pm_launch(dvb, s->kernels[K_QUANT_ANY_ROWS_Q8S], items, 32, 128, args, 8);
             }
         }
-        if (dst != PM_OK || pm_wait(dvb, &gs) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "M5 dvocab repack failed: %s", pm_log()); return -1; }
+        if (dst != PM_OK || pm_wait(dvb, &gs) != PM_OK) {
+            if (dvb && dst != PM_OK) pm_abort(dvb);
+            free(jobs);
+            set_err_str(err, err_bytes, "M5 dvocab repack failed: %s", pm_log());
+            return -1;
+        }
         pm_mark_readonly(s->mtp_dvocab_qs_buf);
         pm_mark_readonly(s->mtp_dvocab_ds_buf);
         int64_t dv_blks = (int64_t)QWEN4_DVOCAB_SIZE * (dim / 32);
@@ -8399,7 +8431,12 @@ static int init_m5_turbo_weights(Qwen4Session *s, uint64_t *io_turbo_bytes, int 
                 rst = m5_launch_repack_src(s, rb, ga, jb, &jb->src1, jb->kind1, jb->rows0);
             }
         }
-        if (rst != PM_OK || pm_wait(rb, &gs) != PM_OK) { free(jobs); set_err_str(err, err_bytes, "M5 GPU weight repack failed: %s", pm_log()); return -1; }
+        if (rst != PM_OK || pm_wait(rb, &gs) != PM_OK) {
+            if (rb && rst != PM_OK) pm_abort(rb);
+            free(jobs);
+            set_err_str(err, err_bytes, "M5 GPU weight repack failed: %s", pm_log());
+            return -1;
+        }
     }
 
     for (int ji = 0; ji < nj; ji++) {
@@ -9217,6 +9254,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
         }
         double gs = 0.0;
         if (st != PM_OK || pm_wait(qb, &gs) != PM_OK) {
+            if (qb && st != PM_OK) pm_abort(qb);
             set_err_str(err, err_bytes, "turbo GPU weight quantization failed: %s", pm_log());
             return -1;
         }
@@ -9244,6 +9282,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
                 if (w->type == QWEN4_GGML_Q8_0) w->type = QWEN4_GGML_Q4_S4;
             }
             if (st != PM_OK || pm_wait(rb, &gs) != PM_OK) {
+                if (rb && st != PM_OK) pm_abort(rb);
                 set_err_str(err, err_bytes, "Q4S4 GPU weight repack failed: %s", pm_log());
                 return -1;
             }
@@ -9320,6 +9359,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
                     }
                 }
                 if (st != PM_OK || pm_wait(hb, &gs) != PM_OK) {
+                    if (hb && st != PM_OK) pm_abort(hb);
                     set_err_str(err, err_bytes, "hc_q8s4 repack failed: %s", pm_log());
                     return -1;
                 }
@@ -9347,6 +9387,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
                 st = pm_launch(q8b, s->kernels[K_REPACK_Q8S_DN], nt, 32, 128, ad, 6);
             }
             if (st != PM_OK || pm_wait(q8b, &gs) != PM_OK) {
+                if (q8b && st != PM_OK) pm_abort(q8b);
                 set_err_str(err, err_bytes, "Q8S4 GPU weight repack failed: %s", pm_log());
                 return -1;
             }
@@ -9385,6 +9426,7 @@ static int init_turbo_weights(Qwen4Session *s, uint64_t *out_turbo_bytes, char *
                     };
                     st = pm_launch(dvb, s->kernels[K_REPACK_Q8S_DN], dv_nt, 32, 128, ad, 6);
                     if (st != PM_OK || pm_wait(dvb, &gs) != PM_OK) {
+                        if (dvb && st != PM_OK) pm_abort(dvb);
                         set_err_str(err, err_bytes, "dvocab_q8s4 repack failed: %s", pm_log());
                         return -1;
                     }
@@ -9577,7 +9619,10 @@ static int quant_df_bf16_span(Qwen4Session *s, PmBuffer stage_buf, const uint16_
         };
         PmStatus st = pm_launch(b, s->kernels[K_QUANT_BF16_Q8S], nb, 32, 128, args, 4);
         double gs = 0.0;
-        if (st != PM_OK || pm_wait(b, &gs) != PM_OK) return -1;
+        if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+            if (b && st != PM_OK) pm_abort(b);
+            return -1;
+        }
         done += nb;
     }
     return 0;
@@ -10617,12 +10662,36 @@ void qwen4_session_reset(Qwen4Session *s) {
         (void)q4_prompt_lookup_init(vls, QWEN4_LOOKUP_CAP, vlk, vle);
     }
     q4_ng_rebuild(s);
-    memset(pm_contents(s->gdn_ssm_buf), 0,
-           (size_t)s->n_gdn * 32u * 128u * 128u * (s->gdn_bf16 ? sizeof(uint16_t) : sizeof(float)));
-    memset(pm_contents(s->gdn_conv_buf), 0, (size_t)s->n_gdn * 8192u * 3u * sizeof(float));
-    memset(pm_contents(s->gdn_conv_alt), 0, (size_t)s->n_gdn * 8192u * 3u * sizeof(float));
-    memset(pm_contents(s->ple_conv_buf), 0, 8192u * 9u * sizeof(float));
+    if (s->gdn_ssm_buf && s->n_gdn > 0) {
+        memset(pm_contents(s->gdn_ssm_buf), 0,
+               (size_t)s->n_gdn * 32u * 128u * 128u * (s->gdn_bf16 ? sizeof(uint16_t) : sizeof(float)));
+    }
+    if (s->gdn_conv_buf && s->n_gdn > 0) {
+        memset(pm_contents(s->gdn_conv_buf), 0, (size_t)s->n_gdn * 8192u * 3u * sizeof(float));
+    }
+    if (s->gdn_conv_alt && s->n_gdn > 0) {
+        memset(pm_contents(s->gdn_conv_alt), 0, (size_t)s->n_gdn * 8192u * 3u * sizeof(float));
+    }
+    if (s->ple_conv_buf) {
+        memset(pm_contents(s->ple_conv_buf), 0, 8192u * 9u * sizeof(float));
+    }
     if (s->mtp_h_nextn) memset(pm_contents(s->mtp_h_nextn), 0, 8192u * sizeof(float));
+}
+
+static void q4_invalidate_poisoned_resident_kv(Qwen4Session *s) {
+    if (!s) return;
+    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) {
+        if (s->snaps[i].valid && !s->snaps[i].has_kv_backup) {
+            if (s->zdr_mode) s->prefix_zdr_zeroings++;
+            free_snap_ex(&s->snaps[i], 1);
+        }
+    }
+    s->live_len = 0;
+    s->pos = 0;
+    s->logits_valid_at = -1;
+    s->topk_valid_at = -1;
+    qwen4_session_reset(s);
+    sess_err(s, "pipelined KV load-back failed");
 }
 
 const Qwen4EngineBudget *qwen4_session_budget(const Qwen4Session *s)    { return s ? &s->budget : NULL; }
@@ -10903,6 +10972,10 @@ void qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fenc
     if (!s) return;
     (void)q4_drain_load_fence(s);
     s->load_fence = fence;
+}
+
+int qwen4_session_drain_load_fence(Qwen4Session *s) {
+    return q4_drain_load_fence(s);
 }
 
 Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens) {
@@ -11321,6 +11394,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
 
 int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0) return 0;
+    if (q4_drain_load_fence(s) != 0) return 0;
     (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
@@ -12386,6 +12460,7 @@ static int q4_l3_apply_sidecar_cb(void *engine_ctx,
     s->logits_valid_at = (has_logits && has_lg_snap) ? n_tokens : -1;
     s->topk_valid_at = -1;
     qwen4_prefix_save(s, tokens, n_tokens);
+    if (s->l3_pipelined_in_apply) s->l3_pipelined_in_apply = 2;
     return 0;
 }
 
@@ -12517,11 +12592,14 @@ int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
             salt_id, enc_key32, cache_prompt, req_tokens, req_n_tokens, 0,
             q4_l3_prepare_block_cb, NULL, q4_l3_apply_sidecar_cb,
             s, s->load_fence, &ajob, out_restored_tokens);
+        int applied = (s->l3_pipelined_in_apply == 2);
         s->l3_pipelined_in_apply = 0;
         if (rc == PSIONIC_L3_OK && *out_restored_tokens > 0 && ajob != NULL) {
             s->l3_async_job = ajob;
             s->load_fence_stride = 3;
             s->load_fence_armed = 1;
+        } else if (rc != PSIONIC_L3_OK && applied) {
+            q4_invalidate_poisoned_resident_kv(s);
         }
         return rc;
     }
@@ -12546,16 +12624,26 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
                              const Qwen4MropePos *mrope_pos,
                              int n_tokens,
                              int compute_last_logits) {
-    if (!s || (!tokens && !has_embd_mask) || n_tokens <= 0) return -1;
+    if (!s || (!tokens && !has_embd_mask) || n_tokens <= 0) {
+        if (s) (void)q4_drain_load_fence(s);
+        return -1;
+    }
     if (s->pos + n_tokens > s->max_ctx) {
+        (void)q4_drain_load_fence(s);
         sess_err(s, "context overflow: pos=%d + n_tokens=%d > max_ctx=%d", s->pos, n_tokens, s->max_ctx);
         return -1;
     }
-    if (ensure_kv_capacity(s, s->pos + n_tokens) != 0) return -1;
+    if (ensure_kv_capacity(s, s->pos + n_tokens) != 0) {
+        (void)q4_drain_load_fence(s);
+        return -1;
+    }
     if (s->vision_ready && !has_embd_mask) qwen4_vision_evict_scratch(&s->vision, 120000.0);
     const int defer_single_mtp = (n_tokens == 1 && !has_embd_mask && !mrope_pos);
     if (!defer_single_mtp) {
-        if (flush_mtp_pending(s) != 0) return -1;
+        if (flush_mtp_pending(s) != 0) {
+            (void)q4_drain_load_fence(s);
+            return -1;
+        }
     }
 
     const double t_pf0 = s->prefill_progress_cb ? q4_now_ms() : 0.0;
@@ -12564,7 +12652,10 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
     float *ov_dense = NULL;
     if (has_embd_mask && embd_overrides) {
         ov_dense = (float *)calloc((size_t)s->prefill_chunk * (size_t)dim, sizeof(float));
-        if (!ov_dense) return -1;
+        if (!ov_dense) {
+            (void)q4_drain_load_fence(s);
+            return -1;
+        }
     }
 
     size_t packed_cursor = 0;
@@ -12774,12 +12865,14 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
         }
         if (qwen4_ple_hash_ngram_rows(&s->gguf, tokens, NULL, (size_t)n_tok,
                                       s->ple_prev_scr, s->ple_rows_scr) != QWEN4_ADMIT_OK) {
+            (void)q4_drain_load_fence(s);
             sess_err(s, "PLE n-gram hash failed");
             return -1;
         }
         char gerr[256] = {0};
         if (qwen4_ple_gather_f32(&s->gguf, s->ple_rows_scr, (size_t)n_tok * (size_t)hp->ple_n_heads,
                                  1, (float *)pm_contents(s->ple_emb_buf), gerr, sizeof(gerr)) != QWEN4_ADMIT_OK) {
+            (void)q4_drain_load_fence(s);
             sess_err(s, "PLE mmap gather failed: %s", gerr);
             return -1;
         }
@@ -12793,6 +12886,7 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
 
     PmBatch b = NULL;
     if (pm_begin_concurrent_slot(&b, s->m4_slot++ & 1) != PM_OK) {
+        (void)q4_drain_load_fence(s);
         sess_err(s, "pm_begin failed: %s", pm_log());
         return -1;
     }
@@ -12811,11 +12905,11 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
         };
         st = pm_launch(b, s->kernels[K_EMBED_HC], n_tok, 256, 256, a_emb, 12);
     }
-    if (st == PM_OK && has_stage_ple && n_tok <= 8 && (dim & 255) == 0) {
+    if (st == PM_OK && !s->m5_mode && has_stage_ple && n_tok <= 8 && (dim & 255) == 0) {
         st = encode_quantize_q8_1(s, b, s->ple_emb_buf, 0, (int64_t)n_tok * dim, s->ple_q8_qs, s->ple_q8_dm);
         if (st == PM_OK) s->ple_q8_ntok = n_tok;
     }
-    if (st == PM_OK && (l_start == 0 || (has_stage_ple && n_tok <= 8 && (dim & 255) == 0))) {
+    if (st == PM_OK && (l_start == 0 || (!s->m5_mode && has_stage_ple && n_tok <= 8 && (dim & 255) == 0))) {
         pm_barrier(b);
     }
 
@@ -12890,8 +12984,15 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
 
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
-        sess_err(s, "qwen4_forward_stage failed at pos=%d n_tok=%d [%d,%d): %s",
-                 pos_base, n_tok, l_start, l_end, pm_log());
+        if (b && st != PM_OK) pm_abort(b);
+        if (q4_drain_load_fence(s) == 0) {
+            sess_err(s, "qwen4_forward_stage failed at pos=%d n_tok=%d [%d,%d): %s",
+                     pos_base, n_tok, l_start, l_end, pm_log());
+        }
+        return -1;
+    }
+    if (q4_drain_load_fence(s) != 0) {
+        sess_err(s, "pipelined KV load-back failed at pos=%d", pos_base);
         return -1;
     }
 
@@ -12923,24 +13024,41 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
 
 int qwen4_forward_stage(Qwen4Session *s, const int32_t *tokens, const float *in_res_hc,
                         int seq_pos, int n_tokens, int compute_last_logits, float *out_res_hc) {
-    if (!s || n_tokens <= 0 || seq_pos < 0) return -1;
+    if (!s || n_tokens <= 0 || seq_pos < 0) {
+        if (s) (void)q4_drain_load_fence(s);
+        return -1;
+    }
     const int l_start = s->layer_start;
     const int hc_dim = (int)(s->gguf.hp.n_embd * s->gguf.hp.hc_count);
-    if (l_start == 0 && !tokens) return -1;
-    if (l_start > 0 && !in_res_hc) return -1;
+    if (l_start == 0 && !tokens) {
+        (void)q4_drain_load_fence(s);
+        return -1;
+    }
+    if (l_start > 0 && !in_res_hc) {
+        (void)q4_drain_load_fence(s);
+        return -1;
+    }
     if (seq_pos == 0 && s->pos != 0) {
         qwen4_session_reset(s);
     }
     if (seq_pos != s->pos) {
+        (void)q4_drain_load_fence(s);
         sess_err(s, "qwen4_forward_stage: seq_pos=%d != session pos=%d", seq_pos, s->pos);
         return -1;
     }
     if (seq_pos + n_tokens > s->max_ctx) {
+        (void)q4_drain_load_fence(s);
         sess_err(s, "context overflow: pos=%d + n_tokens=%d > max_ctx=%d", seq_pos, n_tokens, s->max_ctx);
         return -1;
     }
-    if (ensure_kv_capacity(s, seq_pos + n_tokens) != 0) return -1;
-    if (flush_mtp_pending(s) != 0) return -1;
+    if (ensure_kv_capacity(s, seq_pos + n_tokens) != 0) {
+        (void)q4_drain_load_fence(s);
+        return -1;
+    }
+    if (flush_mtp_pending(s) != 0) {
+        (void)q4_drain_load_fence(s);
+        return -1;
+    }
 
     for (int off = 0; off < n_tokens; off += s->prefill_chunk) {
         int chunk = (off + s->prefill_chunk <= n_tokens) ? s->prefill_chunk : (n_tokens - off);
@@ -13624,6 +13742,9 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
     if (async_ple) {
         PmBatch b0 = NULL;
         if (pm_begin_concurrent_slot(&b0, s->m4_slot++ & 1) != PM_OK) {
+            s->in_multi_slot_batch = 0;
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "pm_begin b0 failed in qwen4_step_slots: %s", pm_log());
             return -1;
         }
@@ -13663,11 +13784,15 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         if (st0 != PM_OK) {
             pm_abort(b0);
             s->in_multi_slot_batch = 0;
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "qwen4_step_slots b0 encode failed: %s", pm_log());
             return -1;
         }
         if (pm_submit_async(b0, &t_b0, &sl_b0) != PM_OK) {
             s->in_multi_slot_batch = 0;
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "qwen4_step_slots b0 submit failed: %s", pm_log());
             return -1;
         }
@@ -13682,6 +13807,9 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         if (qwen4_ple_hash_ngram_rows(&s->gguf, tokens, NULL, (size_t)n_slots,
                                       s->ple_prev_scr, s->ple_rows_scr) != QWEN4_ADMIT_OK) {
             if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+            s->in_multi_slot_batch = 0;
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "batched PLE n-gram hash failed");
             return -1;
         }
@@ -13689,6 +13817,9 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         if (qwen4_ple_gather_f32(&s->gguf, s->ple_rows_scr, (size_t)n_slots * (size_t)hp->ple_n_heads,
                                  1, (float *)pm_contents(s->ple_emb_buf), gerr, sizeof(gerr)) != QWEN4_ADMIT_OK) {
             if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+            s->in_multi_slot_batch = 0;
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "batched PLE mmap gather failed: %s", gerr);
             return -1;
         }
@@ -13697,6 +13828,9 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
     PmBatch b = NULL;
     if (pm_begin_concurrent_slot(&b, s->m4_slot++ & 1) != PM_OK) {
         if (t_b0 > 0) (void)pm_wait_ticket(t_b0, sl_b0, NULL);
+        s->in_multi_slot_batch = 0;
+        (void)q4_drain_load_fence(s);
+        for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
         sess_err(s, "pm_begin_concurrent_slot failed in qwen4_step_slots: %s", pm_log());
         return -1;
     }
@@ -13713,7 +13847,7 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
             arg_v32(s->res_hc_buf, 0, (int64_t)n_slots * hc_dim)
         };
         st = pm_launch(b, s->kernels[K_EMBED_HC], n_slots, 256, 256, a_emb, 12);
-        if (st == PM_OK && has_ple && !skip_all_hc_q8 && (dim & 255) == 0) {
+        if (st == PM_OK && !s->m5_mode && has_ple && !skip_all_hc_q8 && (dim & 255) == 0) {
             st = encode_quantize_q8_1(s, b, s->ple_emb_buf, 0, (int64_t)n_slots * dim, s->ple_q8_qs, s->ple_q8_dm);
             if (st == PM_OK) s->ple_q8_ntok = n_slots;
         }
@@ -13788,12 +13922,21 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         PmStatus w0 = pm_wait_ticket(t_b0, sl_b0, &gs0);
         PmStatus w1 = (sub_st == PM_OK) ? pm_wait_ticket(t_b1, sl_b1, &gs) : sub_st;
         if (st != PM_OK || sub_st != PM_OK || w0 != PM_OK || w1 != PM_OK) {
+            (void)q4_drain_load_fence(s);
+            for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
             sess_err(s, "qwen4_step_slots async forward failed (n_slots=%d): %s", n_slots, pm_log());
             return -1;
         }
     } else if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
+        (void)q4_drain_load_fence(s);
+        for (int j = 0; j < n_slots; j++) (void)q4_drain_load_fence(slots[j]);
         sess_err(s, "qwen4_step_slots forward failed (n_slots=%d): %s", n_slots, pm_log());
         return -1;
+    }
+    if (q4_drain_load_fence(s) != 0) return -1;
+    for (int j = 0; j < n_slots; j++) {
+        if (q4_drain_load_fence(slots[j]) != 0) return -1;
     }
 
     const float *vlg = (const float *)pm_contents(s->verify_logits);
@@ -14746,6 +14889,7 @@ static int run_mtp_chained_gpu(Qwen4Session *s, int32_t current_token, int K_max
 
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         sess_err(s, "MTP chained GPU draft failed: %s", pm_log());
         return -1;
     }
@@ -15986,7 +16130,10 @@ int qwen4_debug_qsa_select(Qwen4Session *s, int qsa_slot, int pos_q, int32_t *ou
         st = pm_launch(b, s->kernels[K_QSA_TOPK], 1, 256, 256, a_tk, 8);
     }
     double gs = 0.0;
-    if (st != PM_OK || pm_wait(b, &gs) != PM_OK) return -1;
+    if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
+        return -1;
+    }
 
     int cnt = (int)((const uint32_t *)pm_contents(s->qsa_sel_cnt))[0];
     if (cnt > max_sel) cnt = max_sel;
@@ -16072,6 +16219,7 @@ static const Q4GpuWeight *resolve_metal_lora_target(const Qwen4Session *s, const
 
 void qwen4_session_unload_lora(Qwen4Session *s) {
     if (!s) return;
+    (void)q4_drain_load_fence(s);
     int had_lora = (s->n_lora_binds > 0 || s->lora_w_buf != NULL || s->lora_r_buf != NULL);
     s->n_lora_binds = 0;
     s->lora_in_dispatch = 0;
@@ -16634,6 +16782,7 @@ int qwen4_metal_rc09_test_wy_gdn(const char *kernel_path,
     }
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         free(st_wy); free(st_seq); free(out_wy); free(out_seq); free(work);
         set_err_str(err, err_bytes, "WY GDN Metal launch failed: %s", pm_log());
         goto cleanup;
@@ -16756,6 +16905,7 @@ int qwen4_metal_rc09_test_moe_dedup_512(const char *kernel_path,
     st = pm_launch(b, k_dd, 1, 256, 256, add, 22);
     double gs = 0.0;
     if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (b && st != PM_OK) pm_abort(b);
         set_err_str(err, err_bytes, "MoE dedup Metal launch failed: %s", pm_log());
         goto cleanup_dd;
     }

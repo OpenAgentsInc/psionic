@@ -741,10 +741,14 @@ static int send_json_resp(int fd, int status, const char *reason, const char *js
 }
 
 static int send_error_json(int fd, int status, const char *reason, const char *msg) {
+    const char *err_type = (status == 404) ? "not_found_error"
+                         : ((status >= 500) ? "server_error" : "invalid_request_error");
     Buf b = {0};
     buf_adds(&b, "{\"error\":{\"message\":");
     buf_add_json_str(&b, msg ? msg : "error", msg ? strlen(msg) : 5u);
-    buf_adds(&b, ",\"type\":\"invalid_request_error\"}}");
+    buf_adds(&b, ",\"type\":");
+    buf_add_json_str(&b, err_type, strlen(err_type));
+    buf_adds(&b, "}}");
     int rc = send_json_resp(fd, status, reason, b.data ? b.data : "{}", b.len);
     buf_free(&b);
     return rc;
@@ -1766,6 +1770,11 @@ Q4_WEAK_HOOK void qwen4_session_set_next_save_kind(Qwen4Session *s, int is_fork,
 Q4_WEAK_HOOK void qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fence) {
     (void)s;
     (void)fence;
+}
+
+Q4_WEAK_HOOK int qwen4_session_drain_load_fence(Qwen4Session *s) {
+    (void)s;
+    return 0;
 }
 
 Q4_WEAK_HOOK Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens) {
@@ -8149,6 +8158,8 @@ static void q4_batch_worker_step(ServerState *sv) {
             int ran_delta = qwen4_session_pos(ss) - cur_pos;
             if (ran_delta > 0) pf_tokens_ran += ran_delta;
             qwen4_set_prefill_progress_cb(ss, NULL, NULL);
+        } else {
+            prc = qwen4_session_drain_load_fence(ss);
         }
         if (prc == QWEN4_PREFILL_ABORTED || bctx.aborted || ps_batch_is_aborted(sv->batch_sched, it->req_id)) {
             (void)ps_batch_abort_request(sv->batch_sched, it->req_id);
@@ -9040,6 +9051,8 @@ static void handle_hsm1_forward(ServerState *sv, int fd,
         sv->sess, NULL, in_res, (int)dec.seq_pos, (int)dec.rows,
         is_final_stage ? want_logits : 0, out_res);
     if (stage_rc != 0) {
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
         free(in_res);
         free(out_res);
         q4_atomic_store_int(&sv->engine_busy, 0);
@@ -9735,6 +9748,8 @@ static void handle_inference(ServerState *sv, int fd,
             if (pf_rc == 0 && cache_prompt && sv->prefix_snapshot_save && sv->prefix_snapshot_save[0] && !sv->zdr_mode) {
                 (void)write_snap_file_atomic_for_tenant(sv, &req_tc, pp.ids, pp.n_ids, sv->prefix_snapshot_save);
             }
+        } else {
+            pf_rc = qwen4_session_drain_load_fence(sv->sess);
         }
     }
     if (to_prefill > 0) {
@@ -9753,6 +9768,9 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     if (client_aborted) {
+        if (qwen4_session_drain_load_fence(sv->sess) != 0) {
+            q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        }
         int stepped_pf = qwen4_session_pos(sv->sess);
         if (imgs.count == 0 && cache_prompt && stepped_pf > cached_toks && stepped_pf <= pp.n_ids) {
             qwen4_session_set_next_save_kind(sv->sess, 0, 0);
@@ -9787,12 +9805,16 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     if (pf_rc != 0) {
+        if (req_dev_toks > 0) q4_atomic_add_i64(&sv->cache_device_tokens, -(int64_t)req_dev_toks);
+        if (req_host_toks > 0) q4_atomic_add_i64(&sv->cache_host_tokens, -(int64_t)req_host_toks);
+        if (req_l3_toks > 0) q4_atomic_add_i64(&sv->cache_l3_tokens, -(int64_t)req_l3_toks);
         const char *se = qwen4_session_error(sv->sess);
         char msg[384];
         snprintf(msg, sizeof(msg), "%s", (se && se[0]) ? se : "prefill failed");
         q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
         q4_srv_hybrid_dec_lock(sv, pfx_lock_rc);
+        q4_refresh_pool_snaps_locked(sv);
         q4_atomic_store_int(&sv->engine_busy, 0);
         q4_atomic_store_int(&sv->sv_mu_held, 0);
         q4_mutex_unlock(&sv->mu);
@@ -10987,6 +11009,15 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
 
     double t_start = now_ms();
     int cached = qwen4_prefix_restore(sv->sess, pp.ids, target_toks);
+    if (cached == 0 && sv->l3_store && !sv->zdr_mode) {
+        int l3_restored = 0;
+        if (qwen4_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                     req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                     1, pp.ids, target_toks, &l3_restored) == PSIONIC_L3_OK &&
+            l3_restored > 0) {
+            cached = l3_restored;
+        }
+    }
     int prefilled = 0;
     int pf_rc = 0;
     if (cached < target_toks) {
@@ -10995,11 +11026,21 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
         if (pf_rc == 0) {
             qwen4_prefix_save(sv->sess, pp.ids, target_toks);
         }
+    } else {
+        pf_rc = qwen4_session_drain_load_fence(sv->sess);
     }
     int saved_disk = (pf_rc == 0 && persist_prefix_snapshot_for_tenant(sv, &req_tc, pp.ids, target_toks) == 0) ? 1 : 0;
     if (pf_rc == 0) {
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, target_toks);
     }
+    char prewarm_err[384] = {0};
+    if (pf_rc != 0) {
+        const char *se = qwen4_session_error(sv->sess);
+        snprintf(prewarm_err, sizeof(prewarm_err), "%s", (se && se[0]) ? se : "prefix prewarm prefill failed");
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
+    }
+    q4_refresh_pool_snaps_locked(sv);
     double elapsed_ms = now_ms() - t_start;
     q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
     q4_atomic_store_int(&sv->engine_busy, 0);
@@ -11008,7 +11049,7 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
     prepared_prompt_free(&pp);
 
     if (pf_rc != 0) {
-        send_error_json(fd, 500, "Internal Server Error", "prefix prewarm prefill failed");
+        send_error_json(fd, 500, "Internal Server Error", prewarm_err);
         return;
     }
 
@@ -12016,6 +12057,8 @@ static int run_qual_turn(ServerState *sv,
         pf_rc = qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1);
     } else if (cached < pp.n_ids) {
         pf_rc = qwen4_prefill(sv->sess, pp.ids + cached, pp.n_ids - cached, 1);
+    } else {
+        pf_rc = qwen4_session_drain_load_fence(sv->sess);
     }
     double t_pf = now_ms();
     if (pf_rc != 0) {
@@ -13505,6 +13548,8 @@ static void handle_completions(ServerState *sv, int fd,
             qwen4_session_reset(sv->sess);
             cached = 0;
             pf_rc = q4_exec_prefill(sv, ids, n_prompt, 1, seq);
+        } else {
+            pf_rc = qwen4_session_drain_load_fence(sv->sess);
         }
         if (pf_rc == 0 && creq.cache_prompt) {
             qwen4_prefix_save(sv->sess, ids, n_prompt);

@@ -604,6 +604,9 @@ struct MultiLayerMockEngine {
     size_t n_layers = 4;
     std::vector<uint8_t> mem;
     std::vector<uint8_t> sidecar;
+    int live_len = 0;
+    int pos = 0;
+    int g1_snap_valid = 0;
 
     static int gather_cb(void *vctx, int bi, PsionicL3ConstSpan *sp, size_t max_sp, size_t *n_sp, size_t *bbytes) {
         MultiLayerMockEngine *m = (MultiLayerMockEngine *)vctx;
@@ -623,7 +626,7 @@ struct MultiLayerMockEngine {
         if (max_sp < m->n_layers) return -1;
         int nb = tot_toks / PSIONIC_L3_BLOCK_TOKENS;
         size_t blk_bytes = m->n_layers * m->layer_bytes;
-        if (bi == 0) m->mem.assign((size_t)nb * blk_bytes, 0);
+        if (bi == 0) m->mem.assign((size_t)nb * blk_bytes, 0xAAu);
         size_t off = (size_t)bi * blk_bytes;
         for (size_t l = 0; l < m->n_layers; l++) {
             sp[l] = { m->mem.data() + off + l * m->layer_bytes, m->layer_bytes };
@@ -634,10 +637,29 @@ struct MultiLayerMockEngine {
 
     static int apply_cb(void *vctx, const int32_t *toks, int n_toks, int n_blocks,
                         int has_lg, const uint8_t *sbuf, size_t slen) {
-        (void)toks; (void)n_toks; (void)n_blocks; (void)has_lg;
+        (void)toks; (void)n_blocks; (void)has_lg;
         MultiLayerMockEngine *m = (MultiLayerMockEngine *)vctx;
         m->sidecar.assign(sbuf, sbuf + slen);
+        m->live_len = n_toks;
+        m->pos = n_toks;
+        m->g1_snap_valid = 1;
         return 0;
+    }
+
+    int drain_load_fence(PsionicLayerDoneCounter *f, PsionicL3AsyncRestore **io_job) {
+        int rc = 0;
+        if (io_job && *io_job) {
+            if (psionic_l3_async_wait(*io_job) != PSIONIC_L3_OK) rc = -1;
+            *io_job = nullptr;
+        }
+        if (f && psionic_layer_done_wait_all(f, 5000) != 0) rc = -1;
+        if (rc != 0) {
+            live_len = 0;
+            pos = 0;
+            g1_snap_valid = 0;
+            sidecar.clear();
+        }
+        return rc;
     }
 };
 
@@ -773,9 +795,17 @@ static int test_layer_done_counter_and_fenced_restore() {
                                                &MultiLayerMockEngine::apply_cb, &bad_dst,
                                                fence, &bjob, &bad_restored);
         if (brc == PSIONIC_L3_OK && bjob != nullptr) {
-            CHECK(psionic_l3_async_wait(bjob) == PSIONIC_L3_ERR_IO);
+            CHECK(bad_dst.drain_load_fence(fence, &bjob) == -1);
+            CHECK(bjob == nullptr);
         } else {
             CHECK(brc == PSIONIC_L3_ERR_IO);
+            bad_dst.live_len = 0;
+            bad_dst.pos = 0;
+            bad_dst.g1_snap_valid = 0;
+        }
+        CHECK(bad_dst.live_len == 0 && bad_dst.pos == 0 && bad_dst.g1_snap_valid == 0);
+        for (size_t bi = 0; bi < bad_dst.mem.size(); bi++) {
+            CHECK(bad_dst.mem[bi] == 0);
         }
         CHECK(psionic_layer_done_wait_layer(fence, 0, 50) == -1);
         CHECK(psionic_layer_done_wait_all(fence, 50) == -1);

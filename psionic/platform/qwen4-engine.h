@@ -594,6 +594,7 @@ typedef struct {
 void     qwen4_session_set_hybrid_ckpt_level(Qwen4Session *s, int level);
 void     qwen4_session_set_next_save_kind(Qwen4Session *s, int is_fork, int is_endpoint);
 void     qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fence);
+int      qwen4_session_drain_load_fence(Qwen4Session *s);
 Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens);
 int      qwen4_prefix_unlock(Qwen4Session *s, Qwen4PrefixLockReceipt receipt);
 
