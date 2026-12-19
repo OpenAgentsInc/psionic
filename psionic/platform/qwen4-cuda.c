@@ -13936,13 +13936,24 @@ static PcStatus q4_pf_bg_body(PcStream st, void *raw) {
         if (s->pend_moe_comb.active && q4_flush_pending_moe_combine(s)) return PC_DRIVER;
     }
 
+    /* Normalize live trunk residual into `s->d_res_b` inside the final captured segment so
+       `out_final_res_hc` stays valid across `PcBreakableGraph` cache hits (when `q4_pf_bg_body`
+       is not re-invoked) regardless of PLE / HC / MoE ping-pong swap parity (#1270). */
+    if (res_cur != s->d_res_b) {
+        if (pc_copy_d2d(s->d_res_b, res_cur,
+                        (size_t)n_tokens * (size_t)hc_dim * sizeof(float), st) != PC_OK) {
+            return PC_DRIVER;
+        }
+        res_cur = s->d_res_b;
+    }
+
     s->pend_moe_comb.active = 0;
     s->pend_moe_comb.slot_bf16 = 0;
     s->ring_hc_written      = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     s->active_stream        = s->stream;
     q4_pf_clear_ready_act(s);
-    s->pf_bg.out_res_hc     = res_cur;
+    s->pf_bg.out_res_hc     = s->d_res_b;
     return PC_OK;
 }
 
@@ -14159,7 +14170,8 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
                      !pc_prof_active() && !s->has_legacy_lora_binds && s->offloaded_moe_layers == 0 &&
                      !s->trunk_has_tree && !save_ring && n_tokens >= 16 &&
                      (logits_mode == 0 || logits_mode == 1 || logits_mode == 3 || n_tokens <= lg_cap_pf) &&
-                     hp->n_layer > 1 && hp->ple_layer == 1) ? 1 : 0;
+                     hp->n_layer > 0 &&
+                     (hp->n_ple == 0 || (hp->ple_layer >= 0 && hp->ple_layer < (int)hp->n_layer))) ? 1 : 0;
     if (can_pf_bg) {
         if (hp->n_ple > 0 && hp->ple_layer >= 0) {
             int32_t *prev_flat = s->h_batch_ple_prev;
@@ -14201,7 +14213,7 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
         s->pf_bg.logits_mode       = logits_mode;
         s->pf_bg.has_ov            = has_ov;
         s->pf_bg.capture_debug_qsa = s->capture_debug_qsa;
-        s->pf_bg.out_res_hc        = s->d_res_a;
+        s->pf_bg.out_res_hc        = s->d_res_b;
 
         PcBreakableStats bg_before, bg_after;
         memset(&bg_before, 0, sizeof(bg_before));
@@ -14215,6 +14227,7 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
             (int64_t)(q4_sgmv_hooks_active(s) ? 1 : 0)
         };
         if (pc_breakable_run(s->prefill_breakable_graph, s->stream, bg_key, 4, 1, q4_pf_bg_body, s) == PC_OK) {
+            s->pf_bg.out_res_hc = s->d_res_b;
             (void)pc_breakable_stats(s->prefill_breakable_graph, &bg_after);
             if (s->shared_weights) {
                 if (bg_after.captures > bg_before.captures) {

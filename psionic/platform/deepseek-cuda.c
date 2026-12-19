@@ -137,13 +137,77 @@ const char *ds_backend_name(void) {
 static DsStatus dsg_open_device(size_t *total_bytes_out, int *unified_out);
 
 /* CUDA-only MoE warp-match route permutation & warp-per-token finalize (#1269).
-   Kept outside shared DSK_COUNT in deepseek-gpu-core.h so Metal stays untouched. */
-static DsGpuKernel g_ds_k_rpp = NULL;
-static DsGpuKernel g_ds_k_fin_wpt = NULL;
-static DsGpuKernel g_ds_k_orig_dd = NULL;
-static DsGpuKernel g_ds_k_orig_comb = NULL;
-static DsGpuKernel g_ds_k_fused_rtr_disp = NULL;
-static DsGpuBuf    g_ds_rpp_scratch = 0;
+   Scoped per `DsGpuModule` so concurrent `DsEngine`s / multi-GPU ranks never clobber
+   `CUfunction` handles or UAF sibling `rpp_scratch` buffers on engine close. */
+#define DS_CUDA_WARP_MOE_SLOTS 64
+
+typedef struct {
+    DsGpuModule mod;
+    int         device_ordinal;
+    DsGpuKernel k_rpp;
+    DsGpuKernel k_fin_wpt;
+    DsGpuKernel k_orig_dd;
+    DsGpuKernel k_orig_comb;
+    DsGpuKernel k_fused_rtr_disp;
+    DsGpuBuf    rpp_scratch;
+    uint64_t    rpp_launches;
+    uint64_t    fin_wpt_launches;
+} DsWarpMoeSlot;
+
+static pthread_mutex_t             g_ds_warp_moe_mu = PTHREAD_MUTEX_INITIALIZER;
+static DsWarpMoeSlot               g_ds_warp_moe_slots[DS_CUDA_WARP_MOE_SLOTS];
+static uint64_t                    g_ds_warp_moe_epoch = 1u;
+static _Thread_local uint64_t      tl_ds_wm_epoch      = 0u;
+static _Thread_local DsWarpMoeSlot tl_ds_wm_slot;
+static _Thread_local size_t        tl_ds_wm_idx        = (size_t)-1;
+
+static void ds_cuda_teardown_all_warp_moe(void) {
+    DsGpuBuf to_free[DS_CUDA_WARP_MOE_SLOTS];
+    size_t n_free = 0;
+    pthread_mutex_lock(&g_ds_warp_moe_mu);
+    for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+        if (g_ds_warp_moe_slots[i].rpp_scratch) {
+            to_free[n_free++] = g_ds_warp_moe_slots[i].rpp_scratch;
+        }
+    }
+    memset(g_ds_warp_moe_slots, 0, sizeof(g_ds_warp_moe_slots));
+    __atomic_add_fetch(&g_ds_warp_moe_epoch, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_ds_warp_moe_mu);
+    tl_ds_wm_epoch = 0u;
+    tl_ds_wm_idx   = (size_t)-1;
+    for (size_t i = 0; i < n_free; i++) {
+        (void)pc_free(to_free[i]);
+    }
+}
+
+static int dsg_lookup_warp_moe_by_kernel(DsGpuKernel k, DsWarpMoeSlot *out_slot, size_t *out_idx) {
+    if (!k) return 0;
+    uint64_t cur_ep = __atomic_load_n(&g_ds_warp_moe_epoch, __ATOMIC_ACQUIRE);
+    if (tl_ds_wm_epoch == cur_ep && tl_ds_wm_slot.mod != NULL && tl_ds_wm_idx < DS_CUDA_WARP_MOE_SLOTS &&
+        (k == tl_ds_wm_slot.k_orig_dd || k == tl_ds_wm_slot.k_orig_comb || k == tl_ds_wm_slot.k_fused_rtr_disp)) {
+        *out_slot = tl_ds_wm_slot;
+        *out_idx  = tl_ds_wm_idx;
+        return 1;
+    }
+    int found = 0;
+    pthread_mutex_lock(&g_ds_warp_moe_mu);
+    cur_ep = __atomic_load_n(&g_ds_warp_moe_epoch, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+        const DsWarpMoeSlot *sl = &g_ds_warp_moe_slots[i];
+        if (!sl->mod) continue;
+        if (k == sl->k_orig_dd || k == sl->k_orig_comb || k == sl->k_fused_rtr_disp) {
+            *out_slot      = *sl;
+            *out_idx       = i;
+            tl_ds_wm_slot  = *sl;
+            tl_ds_wm_idx   = i;
+            tl_ds_wm_epoch = cur_ep;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_warp_moe_mu);
+    return found;
+}
 
 static int dsg_warp_moe_enabled(void) {
     static int cached = -1;
@@ -174,16 +238,11 @@ DsStatus ds_gpu_prewarm(void) {
 
 DsStatus ds_gpu_reset_context(void) {
     ds_cuda_teardown_all_sidecars();
+    ds_cuda_teardown_all_warp_moe();
     pthread_mutex_lock(&g_ds_cc_mu);
     g_ds_active_streams = 0;
     ds_cc_teardown_locked();
     pthread_mutex_unlock(&g_ds_cc_mu);
-    g_ds_k_rpp = NULL;
-    g_ds_k_fin_wpt = NULL;
-    g_ds_k_orig_dd = NULL;
-    g_ds_k_orig_comb = NULL;
-    g_ds_k_fused_rtr_disp = NULL;
-    g_ds_rpp_scratch = 0;
     return pc_reset_context() == PC_OK ? DS_OK : DS_ERR_DEVICE;
 }
 
@@ -498,64 +557,71 @@ static DsStatus dsg_launch_raw(DsGpuStream st, DsGpuKernel k, int64_t items, int
 
 static DsStatus dsg_launch(DsGpuStream st, DsGpuKernel k, int64_t items, int threads, const DsGpuArg *args, int nargs) {
     if (items <= 0) return DS_OK;
-    if (dsg_warp_moe_enabled()) {
-        if (k && k == g_ds_k_orig_dd && nargs == 8 && g_ds_k_rpp && g_ds_rpp_scratch) {
-            int64_t n_disp = args[0].i;
-            int64_t top_k  = args[1].i;
-            int64_t n_exp  = 384;
-            if (n_disp > 0 && n_disp <= 4096 && top_k > 0) {
-                int64_t chunks = (n_disp + 31) >> 5;
-                int64_t tot_cb = chunks * (n_exp + 2);
-                DsGpuArg rargs[17] = {
-                    dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
-                    dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
-                    args[2], dsg_arg_view(args[2].data, 0, 1), args[3],
-                    dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
-                    dsg_arg_view(g_ds_rpp_scratch, 131072u, n_exp + 1),
-                    args[7], args[5], args[4], args[6]
-                };
-                return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+    if (k && (nargs == 7 || nargs == 8 || nargs == 16) && dsg_warp_moe_enabled()) {
+        DsWarpMoeSlot wm;
+        size_t wm_idx = (size_t)-1;
+        if (dsg_lookup_warp_moe_by_kernel(k, &wm, &wm_idx)) {
+            if (k == wm.k_orig_dd && nargs == 8 && wm.k_rpp && wm.rpp_scratch) {
+                int64_t n_disp = args[0].i;
+                int64_t top_k  = args[1].i;
+                int64_t n_exp  = 384;
+                if (n_disp > 0 && n_disp <= 4096 && top_k > 0) {
+                    int64_t chunks = (n_disp + 31) >> 5;
+                    int64_t tot_cb = chunks * (n_exp + 2);
+                    DsGpuArg rargs[17] = {
+                        dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
+                        dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
+                        args[2], dsg_arg_view(args[2].data, 0, 1), args[3],
+                        dsg_arg_view(wm.rpp_scratch, 0, tot_cb),
+                        dsg_arg_view(wm.rpp_scratch, 131072u, n_exp + 1),
+                        args[7], args[5], args[4], args[6]
+                    };
+                    __atomic_fetch_add(&g_ds_warp_moe_slots[wm_idx].rpp_launches, 1u, __ATOMIC_RELAXED);
+                    return dsg_launch_raw(st, wm.k_rpp, 1, 1024, rargs, 17);
+                }
             }
-        }
-        if (k && k == g_ds_k_orig_comb && nargs == 7 && g_ds_k_fin_wpt) {
-            int64_t n_sub = args[0].i;
-            int64_t dim   = args[1].i;
-            int64_t top_k = args[2].i;
-            if (n_sub > 0 && dim > 0 && (dim & 3) == 0 && top_k > 0 && top_k <= 32) {
-                int nslices = dsg_calc_finalize_slices((int)n_sub, (int)dim);
-                int64_t fin_items = ((n_sub + 7) >> 3) * (int64_t)nslices;
-                int64_t max_perm  = args[4].count / dim;
-                DsGpuArg fargs[13] = {
-                    dsg_arg_int(n_sub), dsg_arg_int(dim), dsg_arg_int(dim),
-                    dsg_arg_int(top_k), dsg_arg_int(nslices),
-                    dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(max_perm),
-                    args[3], dsg_arg_view(args[4].data, 0, 1),
-                    args[4], args[5], args[6]
-                };
-                return dsg_launch_raw(st, g_ds_k_fin_wpt, fin_items, 256, fargs, 13);
+            if (k == wm.k_orig_comb && nargs == 7 && wm.k_fin_wpt) {
+                int64_t n_sub = args[0].i;
+                int64_t dim   = args[1].i;
+                int64_t top_k = args[2].i;
+                if (n_sub > 0 && dim > 0 && (dim & 3) == 0 && top_k > 0 && top_k <= 32) {
+                    int nslices = dsg_calc_finalize_slices((int)n_sub, (int)dim);
+                    int64_t fin_items = ((n_sub + 7) >> 3) * (int64_t)nslices;
+                    int64_t max_perm  = args[4].count / dim;
+                    DsGpuArg fargs[13] = {
+                        dsg_arg_int(n_sub), dsg_arg_int(dim), dsg_arg_int(dim),
+                        dsg_arg_int(top_k), dsg_arg_int(nslices),
+                        dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(max_perm),
+                        args[3], dsg_arg_view(args[4].data, 0, 1),
+                        args[4], args[5], args[6]
+                    };
+                    __atomic_fetch_add(&g_ds_warp_moe_slots[wm_idx].fin_wpt_launches, 1u, __ATOMIC_RELAXED);
+                    return dsg_launch_raw(st, wm.k_fin_wpt, fin_items, 256, fargs, 13);
+                }
             }
-        }
-        if (k && k == g_ds_k_fused_rtr_disp && nargs == 16 && g_ds_k_rpp && g_ds_rpp_scratch) {
-            DsStatus rc = dsg_launch_raw(st, k, items, threads, args, nargs);
-            if (rc != DS_OK) return rc;
-            int64_t n_tok = args[0].i;
-            int64_t n_exp = args[1].i;
-            int64_t top_k = args[2].i;
-            int64_t n_disp = n_tok * top_k;
-            if (n_tok >= 2 && n_exp > 0 && n_exp <= 510 && top_k > 0 && n_disp <= 4096) {
-                int64_t chunks = (n_disp + 31) >> 5;
-                int64_t tot_cb = chunks * (n_exp + 2);
-                DsGpuArg rargs[17] = {
-                    dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
-                    dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
-                    args[8], dsg_arg_view(args[8].data, 0, 1), args[9],
-                    dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
-                    dsg_arg_view(g_ds_rpp_scratch, 131072u, n_exp + 1),
-                    args[13], args[11], args[10], args[12]
-                };
-                return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+            if (k == wm.k_fused_rtr_disp && nargs == 16 && wm.k_rpp && wm.rpp_scratch) {
+                DsStatus rc = dsg_launch_raw(st, k, items, threads, args, nargs);
+                if (rc != DS_OK) return rc;
+                int64_t n_tok = args[0].i;
+                int64_t n_exp = args[1].i;
+                int64_t top_k = args[2].i;
+                int64_t n_disp = n_tok * top_k;
+                if (n_tok >= 2 && n_exp > 0 && n_exp <= 510 && top_k > 0 && n_disp <= 4096) {
+                    int64_t chunks = (n_disp + 31) >> 5;
+                    int64_t tot_cb = chunks * (n_exp + 2);
+                    DsGpuArg rargs[17] = {
+                        dsg_arg_int(n_disp), dsg_arg_int(n_exp), dsg_arg_int(top_k),
+                        dsg_arg_int(0), dsg_arg_int(0), dsg_arg_int(1), dsg_arg_int(1), dsg_arg_f32(1.0f),
+                        args[8], dsg_arg_view(args[8].data, 0, 1), args[9],
+                        dsg_arg_view(wm.rpp_scratch, 0, tot_cb),
+                        dsg_arg_view(wm.rpp_scratch, 131072u, n_exp + 1),
+                        args[13], args[11], args[10], args[12]
+                    };
+                    __atomic_fetch_add(&g_ds_warp_moe_slots[wm_idx].rpp_launches, 1u, __ATOMIC_RELAXED);
+                    return dsg_launch_raw(st, wm.k_rpp, 1, 1024, rargs, 17);
+                }
+                return DS_OK;
             }
-            return DS_OK;
         }
     }
     return dsg_launch_raw(st, k, items, threads, args, nargs);
@@ -575,8 +641,8 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
         *mod_out = NULL;
         return DS_ERR_COMPILE;
     }
-    g_ds_k_orig_dd = NULL;
-    g_ds_k_orig_comb = NULL;
+    DsGpuKernel k_orig_dd   = NULL;
+    DsGpuKernel k_orig_comb = NULL;
     for (i = 0; i < count; i++) {
         ps = pc_kernel(*mod_out, names[i], &kernels_out[i]);
         if (ps != PC_OK) {
@@ -585,17 +651,42 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
             *mod_out = NULL;
             return DS_ERR_COMPILE;
         }
-        if (strcmp(names[i], "ds_moe_direct_dispatch") == 0) g_ds_k_orig_dd = kernels_out[i];
-        else if (strcmp(names[i], "ds_moe_combine") == 0) g_ds_k_orig_comb = kernels_out[i];
+        if (strcmp(names[i], "ds_moe_direct_dispatch") == 0) k_orig_dd = kernels_out[i];
+        else if (strcmp(names[i], "ds_moe_combine") == 0) k_orig_comb = kernels_out[i];
     }
-    g_ds_k_rpp = NULL;
-    g_ds_k_fin_wpt = NULL;
-    (void)pc_kernel(*mod_out, "ds_route_permute_prepare", &g_ds_k_rpp);
-    (void)pc_kernel(*mod_out, "ds_moe_finalize_warp_per_token", &g_ds_k_fin_wpt);
-    if ((g_ds_k_rpp || g_ds_k_fin_wpt) && !g_ds_rpp_scratch) {
-        if (pc_alloc(262144u, &g_ds_rpp_scratch) != PC_OK) {
-            g_ds_rpp_scratch = 0;
+    DsGpuKernel k_rpp     = NULL;
+    DsGpuKernel k_fin_wpt = NULL;
+    (void)pc_kernel(*mod_out, "ds_route_permute_prepare", &k_rpp);
+    (void)pc_kernel(*mod_out, "ds_moe_finalize_warp_per_token", &k_fin_wpt);
+    if (k_rpp || k_fin_wpt) {
+        DsGpuBuf rpp_scratch = 0;
+        if (k_rpp && pc_alloc(262144u, &rpp_scratch) != PC_OK) {
+            rpp_scratch = 0;
         }
+        DsGpuBuf stale_scr = 0;
+        int stored = 0;
+        int dev_ord = pc_device_ordinal();
+        pthread_mutex_lock(&g_ds_warp_moe_mu);
+        for (size_t s = 0; s < DS_CUDA_WARP_MOE_SLOTS; s++) {
+            if (g_ds_warp_moe_slots[s].mod == *mod_out || !g_ds_warp_moe_slots[s].mod) {
+                stale_scr = g_ds_warp_moe_slots[s].rpp_scratch;
+                memset(&g_ds_warp_moe_slots[s], 0, sizeof(g_ds_warp_moe_slots[s]));
+                g_ds_warp_moe_slots[s].mod              = *mod_out;
+                g_ds_warp_moe_slots[s].device_ordinal   = dev_ord;
+                g_ds_warp_moe_slots[s].k_rpp            = k_rpp;
+                g_ds_warp_moe_slots[s].k_fin_wpt        = k_fin_wpt;
+                g_ds_warp_moe_slots[s].k_orig_dd        = k_orig_dd;
+                g_ds_warp_moe_slots[s].k_orig_comb      = k_orig_comb;
+                g_ds_warp_moe_slots[s].k_fused_rtr_disp = NULL;
+                g_ds_warp_moe_slots[s].rpp_scratch      = rpp_scratch;
+                __atomic_add_fetch(&g_ds_warp_moe_epoch, 1u, __ATOMIC_RELEASE);
+                stored = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ds_warp_moe_mu);
+        if (stale_scr) (void)pc_free(stale_scr);
+        if (!stored && rpp_scratch) (void)pc_free(rpp_scratch);
     }
     return DS_OK;
 }
@@ -603,15 +694,20 @@ static DsStatus dsg_compile_named(const void *img, size_t len, const char *const
 static void dsg_unload_count(DsGpuModule mod, DsGpuKernel *kernels, int count) {
     int i;
     for (i = 0; i < count; i++) kernels[i] = NULL;
-    g_ds_k_rpp = NULL;
-    g_ds_k_fin_wpt = NULL;
-    g_ds_k_orig_dd = NULL;
-    g_ds_k_orig_comb = NULL;
-    g_ds_k_fused_rtr_disp = NULL;
-    if (g_ds_rpp_scratch) {
-        (void)pc_free(g_ds_rpp_scratch);
-        g_ds_rpp_scratch = 0;
+    DsGpuBuf scr_to_free = 0;
+    if (mod) {
+        pthread_mutex_lock(&g_ds_warp_moe_mu);
+        for (size_t s = 0; s < DS_CUDA_WARP_MOE_SLOTS; s++) {
+            if (g_ds_warp_moe_slots[s].mod == mod) {
+                scr_to_free = g_ds_warp_moe_slots[s].rpp_scratch;
+                memset(&g_ds_warp_moe_slots[s], 0, sizeof(g_ds_warp_moe_slots[s]));
+                __atomic_add_fetch(&g_ds_warp_moe_epoch, 1u, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ds_warp_moe_mu);
     }
+    if (scr_to_free) (void)pc_free(scr_to_free);
     if (mod) (void)pc_unload(mod);
 }
 
@@ -634,7 +730,17 @@ static void dsg_try_load_fused(DsGpuModule mod, DsGpuKernel out[8]) {
         out[i] = NULL;
         if (mod) (void)pc_kernel(mod, names[i], &out[i]);
     }
-    g_ds_k_fused_rtr_disp = out[5];
+    if (mod && out[5]) {
+        pthread_mutex_lock(&g_ds_warp_moe_mu);
+        for (size_t s = 0; s < DS_CUDA_WARP_MOE_SLOTS; s++) {
+            if (g_ds_warp_moe_slots[s].mod == mod) {
+                g_ds_warp_moe_slots[s].k_fused_rtr_disp = out[5];
+                __atomic_add_fetch(&g_ds_warp_moe_epoch, 1u, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ds_warp_moe_mu);
+    }
 }
 
 static void dsg_try_load_ring_rs(DsGpuModule mod, DsGpuKernel *k_out) {
@@ -752,6 +858,23 @@ DsStatus ds_engine_open(const DsModelConfig *cfg,
     if (st != DS_OK || !out_engine || !*out_engine) return st;
     DsEngine *eng = *out_engine;
 
+    /* Reserve a free `g_ds_bg_slots` entry BEFORE binding `gso->buffer` or freeing `old_lg`/`old_ds`
+       so sidecar-table exhaustion leaves dedicated buffers intact without GPU UAF or double-free (#1270). */
+    size_t reserved_slot = (size_t)-1;
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
+        if (!g_ds_bg_slots[i].eng) {
+            memset(&g_ds_bg_slots[i], 0, sizeof(g_ds_bg_slots[i]));
+            g_ds_bg_slots[i].eng = eng;
+            reserved_slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    if (reserved_slot == (size_t)-1) {
+        return DS_OK;
+    }
+
     PcGraphSharedOutput *gso = NULL;
     PcBuffer shared_base = 0;
     size_t max_rows = (size_t)DS_MAX_SPEC_TOK;
@@ -762,10 +885,19 @@ DsStatus ds_engine_open(const DsModelConfig *cfg,
     if ((eng->logits_buf || eng->dspark.base_logits_buf) &&
         pc_graph_shared_output_for_device(pc_device_ordinal(), max_rows, vocab, &gso) == PC_OK && gso) {
         shared_base = pc_graph_shared_output_base(gso);
+        pthread_mutex_lock(&g_ds_bg_mu);
+        g_ds_bg_slots[reserved_slot].gso                = gso;
+        g_ds_bg_slots[reserved_slot].shared_logits_base = shared_base;
+        pthread_mutex_unlock(&g_ds_bg_mu);
+
+        int bound_any = 0;
         if (eng->logits_buf) {
             PcBuffer old_lg = eng->logits_buf;
+            PcBuffer new_lg = 0;
             if (pc_graph_shared_output_bind_bucket(gso, "deepseek.verify_logits",
-                                                   max_rows, vocab, &eng->logits_buf, NULL) == PC_OK) {
+                                                   max_rows, vocab, &new_lg, NULL) == PC_OK && new_lg) {
+                eng->logits_buf = new_lg;
+                bound_any = 1;
                 (void)pc_free(old_lg);
                 if (eng->gpu_total_alloc_bytes >= aligned_lg) eng->gpu_total_alloc_bytes -= aligned_lg;
                 for (int r = 1; r <= DS_MAX_SPEC_TOK; r++) {
@@ -777,17 +909,26 @@ DsStatus ds_engine_open(const DsModelConfig *cfg,
         }
         if (eng->dspark.base_logits_buf) {
             PcBuffer old_ds = eng->dspark.base_logits_buf;
+            PcBuffer new_ds = 0;
             size_t dspark_rows = (size_t)(eng->cfg.dspark_block_size > 0 && eng->cfg.dspark_block_size <= DS_MAX_SPEC_TOK
                                           ? eng->cfg.dspark_block_size : DS_MAX_SPEC_TOK);
             if (pc_graph_shared_output_bind_bucket(gso, "deepseek.dspark_draft_logits",
-                                                   dspark_rows, vocab, &eng->dspark.base_logits_buf, NULL) == PC_OK) {
+                                                   dspark_rows, vocab, &new_ds, NULL) == PC_OK && new_ds) {
+                eng->dspark.base_logits_buf = new_ds;
+                bound_any = 1;
                 (void)pc_free(old_ds);
                 if (eng->gpu_total_alloc_bytes >= aligned_lg) eng->gpu_total_alloc_bytes -= aligned_lg;
             }
         }
-        if (pc_graph_shared_output_owns_ptr(gso, eng->logits_buf) ||
-            pc_graph_shared_output_owns_ptr(gso, eng->dspark.base_logits_buf)) {
+        if (bound_any) {
             eng->gpu_total_alloc_bytes += full_lg_bytes;
+        } else {
+            pthread_mutex_lock(&g_ds_bg_mu);
+            g_ds_bg_slots[reserved_slot].gso                = NULL;
+            g_ds_bg_slots[reserved_slot].shared_logits_base = 0;
+            pthread_mutex_unlock(&g_ds_bg_mu);
+            pc_graph_shared_output_release(gso);
+            gso = NULL;
         }
     }
 
@@ -798,25 +939,13 @@ DsStatus ds_engine_open(const DsModelConfig *cfg,
         (void)pc_breakable_create(&bg_cfg, &bg);
     }
 
+    pthread_mutex_lock(&g_ds_bg_mu);
     if (gso || bg) {
-        int stored = 0;
-        pthread_mutex_lock(&g_ds_bg_mu);
-        for (size_t i = 0; i < sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]); i++) {
-            if (!g_ds_bg_slots[i].eng) {
-                g_ds_bg_slots[i].eng                = eng;
-                g_ds_bg_slots[i].gso                = gso;
-                g_ds_bg_slots[i].prefill_bg         = bg;
-                g_ds_bg_slots[i].shared_logits_base = shared_base;
-                stored = 1;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&g_ds_bg_mu);
-        if (!stored) {
-            if (bg) pc_breakable_destroy(bg);
-            if (gso) pc_graph_shared_output_release(gso);
-        }
+        g_ds_bg_slots[reserved_slot].prefill_bg = bg;
+    } else {
+        memset(&g_ds_bg_slots[reserved_slot], 0, sizeof(g_ds_bg_slots[reserved_slot]));
     }
+    pthread_mutex_unlock(&g_ds_bg_mu);
     return DS_OK;
 }
 
@@ -1432,6 +1561,41 @@ DsStatus ds_cuda_calibrate_spec_cost(DsEngine *eng, int32_t seed_tok, float conf
     return st;
 }
 
+static int dsg_find_device_warp_moe(int want_rpp, DsGpuKernel *out_k, DsGpuBuf *out_scratch) {
+    int dev = pc_device_ordinal();
+    int found = 0;
+    pthread_mutex_lock(&g_ds_warp_moe_mu);
+    for (int pass = 0; pass < 2 && !found; pass++) {
+        for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+            DsWarpMoeSlot *sl = &g_ds_warp_moe_slots[i];
+            if (!sl->mod) continue;
+            if (pass == 0 && dev >= 0 && sl->device_ordinal != dev) continue;
+            if (want_rpp) {
+                if (!sl->k_rpp) continue;
+                if (!sl->rpp_scratch) {
+                    DsGpuBuf lazy_scr = 0;
+                    if (pc_alloc(262144u, &lazy_scr) == PC_OK && lazy_scr) {
+                        sl->rpp_scratch = lazy_scr;
+                        __atomic_add_fetch(&g_ds_warp_moe_epoch, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                if (!sl->rpp_scratch) continue;
+                *out_k = sl->k_rpp;
+                if (out_scratch) *out_scratch = sl->rpp_scratch;
+                found = 1;
+                break;
+            } else {
+                if (!sl->k_fin_wpt) continue;
+                *out_k = sl->k_fin_wpt;
+                found = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ds_warp_moe_mu);
+    return found;
+}
+
 DsStatus ds_cuda_route_permute_prepare(
     DsGpuStream st, int numel, int num_experts, int top_k,
     PcBuffer d_ids, PcBuffer d_table, int table_size,
@@ -1444,6 +1608,15 @@ DsStatus ds_cuda_moe_finalize_warp_per_token(
     PcBuffer d_expanded_to_permuted, PcBuffer d_expert_weights,
     PcBuffer d_in_f32, PcBuffer d_shared_f32, PcBuffer d_out_f32
 );
+DsStatus ds_cuda_verify_multi_engine_warp_moe(
+    const DsEngine *eng_ref, DsEngine *const *eng_ranks, int n_ranks,
+    uint64_t *out_ref_rpp, uint64_t *out_ref_fin
+);
+DsStatus ds_cuda_verify_post_close_and_bg_cap(
+    const DsEngine *eng_ref, uint64_t prev_ref_rpp, uint64_t prev_ref_fin,
+    const DsModelConfig *cfg, const DsModelWeights *weights,
+    const void *kernel_image, size_t kernel_image_bytes
+);
 
 DsStatus ds_cuda_route_permute_prepare(
     DsGpuStream st, int numel, int num_experts, int top_k,
@@ -1451,7 +1624,9 @@ DsStatus ds_cuda_route_permute_prepare(
     PcBuffer d_weights, PcBuffer d_scaled, float scale,
     PcBuffer d_offsets, PcBuffer d_src2dst
 ) {
-    if (!g_ds_k_rpp || !g_ds_rpp_scratch) return DS_ERR_COMPILE;
+    DsGpuKernel k_rpp = NULL;
+    DsGpuBuf rpp_scratch = 0;
+    if (!dsg_find_device_warp_moe(1, &k_rpp, &rpp_scratch)) return DS_ERR_COMPILE;
     if (numel <= 0 || numel > 4096 || num_experts <= 0 || num_experts > 510) return DS_ERR_ARG;
     int has_table = (d_table != 0 && table_size > 0) ? 1 : 0;
     int has_wts   = (d_weights != 0 && d_scaled != 0) ? 1 : 0;
@@ -1464,14 +1639,14 @@ DsStatus ds_cuda_route_permute_prepare(
         dsg_arg_view(d_ids, 0, numel),
         dsg_arg_view(has_table ? d_table : d_ids, 0, has_table ? table_size : 1),
         dsg_arg_view(has_wts ? d_weights : d_ids, 0, has_wts ? numel : 1),
-        dsg_arg_view(g_ds_rpp_scratch, 0, tot_cb),
+        dsg_arg_view(rpp_scratch, 0, tot_cb),
         dsg_arg_view(d_offsets, 0, num_experts + 1),
         dsg_arg_view(d_src2dst, 0, numel),
         dsg_arg_view(has_wts ? d_scaled : d_src2dst, 0, numel),
         dsg_arg_view(d_src2dst, 0, numel),
         dsg_arg_view(d_src2dst, 0, numel)
     };
-    return dsg_launch_raw(st, g_ds_k_rpp, 1, 1024, rargs, 17);
+    return dsg_launch_raw(st, k_rpp, 1, 1024, rargs, 17);
 }
 
 DsStatus ds_cuda_moe_finalize_warp_per_token(
@@ -1480,7 +1655,8 @@ DsStatus ds_cuda_moe_finalize_warp_per_token(
     PcBuffer d_expanded_to_permuted, PcBuffer d_expert_weights,
     PcBuffer d_in_f32, PcBuffer d_shared_f32, PcBuffer d_out_f32
 ) {
-    if (!g_ds_k_fin_wpt) return DS_ERR_COMPILE;
+    DsGpuKernel k_fin_wpt = NULL;
+    if (!dsg_find_device_warp_moe(0, &k_fin_wpt, NULL)) return DS_ERR_COMPILE;
     if (num_tokens <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32) {
         return DS_ERR_ARG;
     }
@@ -1499,5 +1675,155 @@ DsStatus ds_cuda_moe_finalize_warp_per_token(
         dsg_arg_view(has_sh ? d_shared_f32 : d_out_f32, 0, has_sh ? ((int64_t)num_tokens * hidden_dim) : 1),
         dsg_arg_view(d_out_f32, 0, (int64_t)num_tokens * hidden_dim)
     };
-    return dsg_launch_raw(st, g_ds_k_fin_wpt, fin_items, 256, fargs, 13);
+    return dsg_launch_raw(st, k_fin_wpt, fin_items, 256, fargs, 13);
+}
+
+DsStatus ds_cuda_verify_multi_engine_warp_moe(
+    const DsEngine *eng_ref, DsEngine *const *eng_ranks, int n_ranks,
+    uint64_t *out_ref_rpp, uint64_t *out_ref_fin
+) {
+    if (!eng_ref || !eng_ref->module || !eng_ranks || n_ranks < 1 || n_ranks > 16) return DS_ERR_ARG;
+    int wm_on = dsg_warp_moe_enabled();
+    DsGpuBuf seen_scr[17];
+    int n_seen = 0;
+
+    pthread_mutex_lock(&g_ds_warp_moe_mu);
+    const DsWarpMoeSlot *ref_sl = NULL;
+    for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+        if (g_ds_warp_moe_slots[i].mod == eng_ref->module) {
+            ref_sl = &g_ds_warp_moe_slots[i];
+            break;
+        }
+    }
+    if (!ref_sl || !ref_sl->k_rpp || !ref_sl->k_fin_wpt || !ref_sl->rpp_scratch) {
+        pthread_mutex_unlock(&g_ds_warp_moe_mu);
+        ds_set_err("eng_ref missing active per-module warp MoE slot");
+        return DS_ERR_ADMIT;
+    }
+    uint64_t ref_rpp = __atomic_load_n(&ref_sl->rpp_launches, __ATOMIC_RELAXED);
+    uint64_t ref_fin = __atomic_load_n(&ref_sl->fin_wpt_launches, __ATOMIC_RELAXED);
+    if (wm_on && (ref_rpp < 2u || ref_fin < 2u)) {
+        pthread_mutex_unlock(&g_ds_warp_moe_mu);
+        ds_set_err("eng_ref warp MoE launches clobbered (rpp=%llu fin=%llu)",
+                   (unsigned long long)ref_rpp, (unsigned long long)ref_fin);
+        return DS_ERR_ADMIT;
+    }
+    seen_scr[n_seen++] = ref_sl->rpp_scratch;
+
+    for (int r = 0; r < n_ranks; r++) {
+        if (!eng_ranks[r] || !eng_ranks[r]->module || eng_ranks[r]->module == eng_ref->module) {
+            pthread_mutex_unlock(&g_ds_warp_moe_mu);
+            ds_set_err("rank %d missing distinct DsGpuModule", r);
+            return DS_ERR_ADMIT;
+        }
+        const DsWarpMoeSlot *rk_sl = NULL;
+        for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+            if (g_ds_warp_moe_slots[i].mod == eng_ranks[r]->module) {
+                rk_sl = &g_ds_warp_moe_slots[i];
+                break;
+            }
+        }
+        if (!rk_sl || !rk_sl->k_rpp || !rk_sl->k_fin_wpt || !rk_sl->rpp_scratch) {
+            pthread_mutex_unlock(&g_ds_warp_moe_mu);
+            ds_set_err("rank %d missing active per-module warp MoE slot", r);
+            return DS_ERR_ADMIT;
+        }
+        for (int p = 0; p < n_seen; p++) {
+            if (seen_scr[p] == rk_sl->rpp_scratch) {
+                pthread_mutex_unlock(&g_ds_warp_moe_mu);
+                ds_set_err("rank %d shares rpp_scratch with sibling engine %d", r, p);
+                return DS_ERR_ADMIT;
+            }
+        }
+        seen_scr[n_seen++] = rk_sl->rpp_scratch;
+        uint64_t rk_rpp = __atomic_load_n(&rk_sl->rpp_launches, __ATOMIC_RELAXED);
+        uint64_t rk_fin = __atomic_load_n(&rk_sl->fin_wpt_launches, __ATOMIC_RELAXED);
+        if (wm_on && (rk_rpp < 1u || rk_fin < 2u)) {
+            pthread_mutex_unlock(&g_ds_warp_moe_mu);
+            ds_set_err("rank %d warp MoE launches clobbered (rpp=%llu fin=%llu)",
+                       r, (unsigned long long)rk_rpp, (unsigned long long)rk_fin);
+            return DS_ERR_ADMIT;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_warp_moe_mu);
+
+    if (out_ref_rpp) *out_ref_rpp = ref_rpp;
+    if (out_ref_fin) *out_ref_fin = ref_fin;
+    return DS_OK;
+}
+
+DsStatus ds_cuda_verify_post_close_and_bg_cap(
+    const DsEngine *eng_ref, uint64_t prev_ref_rpp, uint64_t prev_ref_fin,
+    const DsModelConfig *cfg, const DsModelWeights *weights,
+    const void *kernel_image, size_t kernel_image_bytes
+) {
+    if (!eng_ref || !eng_ref->module || !cfg || !weights || !kernel_image) return DS_ERR_ARG;
+    int wm_on = dsg_warp_moe_enabled();
+
+    /* 1. Verify closing sibling engines left ONLY `eng_ref`'s warp-MoE slot live & incrementing. */
+    pthread_mutex_lock(&g_ds_warp_moe_mu);
+    size_t active_wm = 0;
+    const DsWarpMoeSlot *ref_sl = NULL;
+    for (size_t i = 0; i < DS_CUDA_WARP_MOE_SLOTS; i++) {
+        if (g_ds_warp_moe_slots[i].mod) {
+            active_wm++;
+            if (g_ds_warp_moe_slots[i].mod == eng_ref->module) ref_sl = &g_ds_warp_moe_slots[i];
+        }
+    }
+    uint64_t post_rpp = ref_sl ? __atomic_load_n(&ref_sl->rpp_launches, __ATOMIC_RELAXED) : 0u;
+    uint64_t post_fin = ref_sl ? __atomic_load_n(&ref_sl->fin_wpt_launches, __ATOMIC_RELAXED) : 0u;
+    int ref_ok = (active_wm == 1u && ref_sl != NULL && ref_sl->rpp_scratch != 0 &&
+                  (!wm_on || (post_rpp == prev_ref_rpp + 1u && post_fin == prev_ref_fin + 1u))) ? 1 : 0;
+    pthread_mutex_unlock(&g_ds_warp_moe_mu);
+    if (!ref_ok) {
+        ds_set_err("post-close warp MoE check failed (active=%zu rpp=%llu->%llu fin=%llu->%llu)",
+                   active_wm, (unsigned long long)prev_ref_rpp, (unsigned long long)post_rpp,
+                   (unsigned long long)prev_ref_fin, (unsigned long long)post_fin);
+        return DS_ERR_ADMIT;
+    }
+
+    /* 2. Verify `ds_engine_open` + readout + `ds_engine_close` under full `g_ds_bg_slots` capacity (#1270). */
+    enum { BG_CAP = sizeof(g_ds_bg_slots) / sizeof(g_ds_bg_slots[0]) };
+    uint8_t sentinel_mask[BG_CAP];
+    memset(sentinel_mask, 0, sizeof(sentinel_mask));
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < BG_CAP; i++) {
+        if (!g_ds_bg_slots[i].eng) {
+            g_ds_bg_slots[i].eng = (DsEngine *)(uintptr_t)(0x100u + i);
+            sentinel_mask[i] = 1u;
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+
+    DsEngine *eng_ovf = NULL;
+    DsStatus ost = ds_engine_open(cfg, weights, kernel_image, kernel_image_bytes, &eng_ovf);
+    if (ost == DS_OK && eng_ovf) {
+        if (!eng_ovf->logits_buf || ds_cuda_is_shared_logits_buf(eng_ovf->logits_buf)) {
+            ds_set_err("overflow DsEngine bound shared logits without sidecar slot");
+            ost = DS_ERR_ADMIT;
+        } else {
+            float *lg_out = (float *)calloc((size_t)(cfg->vocab > 0 ? cfg->vocab : 1), sizeof(float));
+            int32_t toks[2] = { 1, 2 };
+            if (!lg_out) {
+                ost = DS_ERR_MEMORY;
+            } else {
+                ost = ds_engine_prefill(eng_ovf, toks, 2, 0, lg_out);
+                if (ost == DS_OK && (lg_out[0] != lg_out[0])) {
+                    ds_set_err("overflow DsEngine readout produced NaN");
+                    ost = DS_ERR_ADMIT;
+                }
+                free(lg_out);
+            }
+        }
+        ds_engine_close(eng_ovf);
+    }
+
+    pthread_mutex_lock(&g_ds_bg_mu);
+    for (size_t i = 0; i < BG_CAP; i++) {
+        if (sentinel_mask[i]) {
+            memset(&g_ds_bg_slots[i], 0, sizeof(g_ds_bg_slots[i]));
+        }
+    }
+    pthread_mutex_unlock(&g_ds_bg_mu);
+    return ost;
 }

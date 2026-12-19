@@ -37,10 +37,19 @@ typedef struct {
 } MockNvmlSettingsV1;
 
 typedef struct {
-    int    id;
-    int    capturing;
-    size_t captured_nodes;
-    int    recorded_ops[256];
+    int      op;
+    uint64_t dst;
+    uint64_t src;
+    size_t   count;
+    uint32_t val;
+} MockGraphNode;
+
+typedef struct {
+    int           id;
+    int           capturing;
+    size_t        captured_nodes;
+    int           recorded_ops[256];
+    MockGraphNode recorded_nodes[256];
 } MockStream;
 
 typedef struct {
@@ -48,15 +57,17 @@ typedef struct {
 } MockEvent;
 
 typedef struct {
-    int    tag;
-    size_t n_nodes;
-    int    ops[256];
+    int           tag;
+    size_t        n_nodes;
+    int           ops[256];
+    MockGraphNode nodes[256];
 } MockGraph;
 
 typedef struct {
-    int    exec_id;
-    size_t n_nodes;
-    int    ops[256];
+    int           exec_id;
+    size_t        n_nodes;
+    int           ops[256];
+    MockGraphNode nodes[256];
 } MockGraphExec;
 
 typedef struct {
@@ -240,7 +251,11 @@ CUresult cuMemFreeHost(void *p) { free(p); return 0; }
 CUresult cuMemcpyHtoDAsync_v2(uint64_t dst, const void *src, size_t bytes, void *st) {
     MockStream *ms = (MockStream *)st;
     if (ms && ms->capturing) {
-        if (ms->captured_nodes < 256) ms->recorded_ops[ms->captured_nodes] = 900;
+        if (ms->captured_nodes < 256) {
+            ms->recorded_ops[ms->captured_nodes] = 900;
+            memset(&ms->recorded_nodes[ms->captured_nodes], 0, sizeof(MockGraphNode));
+            ms->recorded_nodes[ms->captured_nodes].op = 900;
+        }
         ms->captured_nodes++;
         return 0;
     }
@@ -256,7 +271,10 @@ CUresult cuMemcpyDtoHAsync_v2(void *dst, uint64_t src, size_t bytes, void *st) {
 CUresult cuMemcpyDtoDAsync_v2(uint64_t dst, uint64_t src, size_t bytes, void *st) {
     MockStream *ms = (MockStream *)st;
     if (ms && ms->capturing) {
-        if (ms->captured_nodes < 256) ms->recorded_ops[ms->captured_nodes] = 901;
+        if (ms->captured_nodes < 256) {
+            ms->recorded_ops[ms->captured_nodes] = 901;
+            ms->recorded_nodes[ms->captured_nodes] = (MockGraphNode){ 901, dst, src, bytes, 0u };
+        }
         ms->captured_nodes++;
         return 0;
     }
@@ -266,7 +284,10 @@ CUresult cuMemcpyDtoDAsync_v2(uint64_t dst, uint64_t src, size_t bytes, void *st
 CUresult cuMemsetD32Async(uint64_t dst, unsigned val, size_t words, void *st) {
     MockStream *ms = (MockStream *)st;
     if (ms && ms->capturing) {
-        if (ms->captured_nodes < 256) ms->recorded_ops[ms->captured_nodes] = 902;
+        if (ms->captured_nodes < 256) {
+            ms->recorded_ops[ms->captured_nodes] = 902;
+            ms->recorded_nodes[ms->captured_nodes] = (MockGraphNode){ 902, dst, 0u, words, (uint32_t)val };
+        }
         ms->captured_nodes++;
         return 0;
     }
@@ -306,7 +327,10 @@ CUresult cuStreamEndCapture(void *st, void **out_graph) {
     if (!g) return 2;
     g->n_nodes = ms->captured_nodes;
     size_t cpy = g->n_nodes < 256 ? g->n_nodes : 256;
-    if (cpy > 0) memcpy(g->ops, ms->recorded_ops, cpy * sizeof(int));
+    if (cpy > 0) {
+        memcpy(g->ops, ms->recorded_ops, cpy * sizeof(int));
+        memcpy(g->nodes, ms->recorded_nodes, cpy * sizeof(MockGraphNode));
+    }
     pthread_mutex_lock(&g_mu);
     g_end_capture_calls++;
     pthread_mutex_unlock(&g_mu);
@@ -335,7 +359,10 @@ CUresult cuGraphInstantiateWithFlags(void **out_exec, void *graph, unsigned long
     ex->exec_id = eid;
     ex->n_nodes = g->n_nodes;
     size_t cpy  = g->n_nodes < 256 ? g->n_nodes : 256;
-    if (cpy > 0) memcpy(ex->ops, g->ops, cpy * sizeof(int));
+    if (cpy > 0) {
+        memcpy(ex->ops, g->ops, cpy * sizeof(int));
+        memcpy(ex->nodes, g->nodes, cpy * sizeof(MockGraphNode));
+    }
     *out_exec = ex;
     return 0;
 }
@@ -357,6 +384,15 @@ CUresult cuGraphLaunch(void *exec, void *st) {
     MockGraphExec *ex = (MockGraphExec *)exec;
     MockStream *ms = (MockStream *)st;
     if (!ex || (ms && ms->capturing)) return 900;
+    for (size_t i = 0; i < ex->n_nodes && i < 256; i++) {
+        const MockGraphNode *nd = &ex->nodes[i];
+        if (nd->op == 901 && nd->dst && nd->src && nd->count) {
+            memmove((void *)(uintptr_t)nd->dst, (const void *)(uintptr_t)nd->src, nd->count);
+        } else if (nd->op == 902 && nd->dst && nd->count) {
+            uint32_t *p = (uint32_t *)(uintptr_t)nd->dst;
+            for (size_t k = 0; k < nd->count; k++) p[k] = nd->val;
+        }
+    }
     pthread_mutex_lock(&g_mu);
     g_graph_launch_calls++;
     mock_push_trace_locked(1000 + ex->exec_id);
@@ -426,7 +462,11 @@ CUresult cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz,
     MockStream *ms = (MockStream *)st;
     int code = mk ? mk->op_code : 199;
     if (ms && ms->capturing) {
-        if (ms->captured_nodes < 256) ms->recorded_ops[ms->captured_nodes] = code;
+        if (ms->captured_nodes < 256) {
+            ms->recorded_ops[ms->captured_nodes] = code;
+            memset(&ms->recorded_nodes[ms->captured_nodes], 0, sizeof(MockGraphNode));
+            ms->recorded_nodes[ms->captured_nodes].op = code;
+        }
         ms->captured_nodes++;
         return 0;
     }
@@ -596,6 +636,73 @@ static PcStatus cc_body(PcStream st, void *raw) {
     }
     if (pc_fill(c->d_src, 0xA55A1270u, c->words, st) != PC_OK) return PC_DRIVER;
     return pc_breakable_eager(st, cc_eager_break, c, 0);
+}
+
+typedef struct {
+    PcKernel k0, k1;
+    PcBuffer d_in;
+    PcBuffer d_res_a;
+    PcBuffer d_res_b;
+    size_t   words;
+    int      has_ple;
+    uint32_t ple_salt;
+    PcBuffer out_res_hc;
+    int      body_invocations;
+} MockPingPongCtx;
+
+typedef struct {
+    MockPingPongCtx *parent;
+    PcBuffer         d_res_in;
+    PcBuffer         d_res_out;
+} MockPingPongPleDesc;
+
+static PcStatus mock_pingpong_eager_ple(PcStream st, void *raw) {
+    const MockPingPongPleDesc *d = (const MockPingPongPleDesc *)raw;
+    MockPingPongCtx *c = d->parent;
+    size_t bytes = c->words * sizeof(uint32_t);
+    if (pc_in_capture() || pc_breakable_is_capturing()) return PC_DRIVER;
+    if (pc_breakable_is_warming()) {
+        return pc_copy_d2d(d->d_res_out, d->d_res_in, bytes, st);
+    }
+    uint32_t tmp[64];
+    if (c->words > 64) return PC_ARGUMENT;
+    if (pc_download(tmp, d->d_res_in, bytes, st) != PC_OK) return PC_DRIVER;
+    if (pc_sync_stream(st) != PC_OK) return PC_DRIVER;
+    for (size_t i = 0; i < c->words; i++) {
+        tmp[i] = (tmp[i] ^ c->ple_salt) + (uint32_t)(i * 17u + 3u);
+    }
+    return pc_upload(d->d_res_out, tmp, bytes, st);
+}
+
+static PcStatus mock_pingpong_pf_body(PcStream st, void *raw) {
+    MockPingPongCtx *c = (MockPingPongCtx *)raw;
+    size_t bytes = c->words * sizeof(uint32_t);
+    c->body_invocations++;
+
+    /* Segment 0: embed chunk input into `d_res_a`. */
+    if (pc_copy_d2d(c->d_res_a, c->d_in, bytes, st) != PC_OK) return PC_DRIVER;
+    PcArg a0[1] = {{ .kind = PC_ARG_VIEW, .data = c->d_res_a, .count = (int64_t)c->words }};
+    if (pc_launch(c->k0, (int64_t)c->words, 32, a0, 1, st) != PC_OK) return PC_DRIVER;
+
+    PcBuffer res_cur = c->d_res_a;
+    PcBuffer res_alt = c->d_res_b;
+    if (c->has_ple) {
+        MockPingPongPleDesc pd = { c, res_cur, res_alt };
+        PcStatus pst = pc_breakable_eager(st, mock_pingpong_eager_ple, &pd, sizeof(pd));
+        if (pst != PC_OK) return pst;
+        PcBuffer sw = res_cur; res_cur = res_alt; res_alt = sw;
+    }
+
+    /* Final segment: trunk tail on `res_cur`, then normalize `res_cur -> d_res_b` so cache-hit
+       replays (where `body_fn` is NOT invoked) always expose live output in `d_res_b` (#1270). */
+    PcArg a1[1] = {{ .kind = PC_ARG_VIEW, .data = res_cur, .count = (int64_t)c->words }};
+    if (pc_launch(c->k1, (int64_t)c->words, 32, a1, 1, st) != PC_OK) return PC_DRIVER;
+    if (res_cur != c->d_res_b) {
+        if (pc_copy_d2d(c->d_res_b, res_cur, bytes, st) != PC_OK) return PC_DRIVER;
+        res_cur = c->d_res_b;
+    }
+    c->out_res_hc = c->d_res_b;
+    return PC_OK;
 }
 
 static int run_mock_suite(const char *mock_lib_path) {
@@ -790,6 +897,71 @@ static int run_mock_suite(const char *mock_lib_path) {
     pc_graph_shared_output_release(gso1);
     CHECK(m.get_mem_frees() == frees_before + 1, "buffer must be freed when last ref releases");
 
+    /* ---- 7. Ping-pong residual swap normalization across cache miss + 2nd-chunk cache hit (#1270) ---- */
+    {
+        const size_t PW = 16u;
+        const size_t PB = PW * sizeof(uint32_t);
+        PcBuffer d_pp_in = 0, d_res_a = 0, d_res_b = 0;
+        CHECK(pc_alloc(PB, &d_pp_in) == PC_OK && pc_alloc(PB, &d_res_a) == PC_OK &&
+              pc_alloc(PB, &d_res_b) == PC_OK, "ping-pong alloc");
+        PcBreakableConfig pcfg;
+        pc_breakable_default_config(&pcfg);
+        PcBreakableGraph *pbg = NULL;
+        CHECK(pc_breakable_create(&pcfg, &pbg) == PC_OK, "pbg create");
+
+        for (int has_ple = 1; has_ple >= 0; has_ple--) {
+            MockPingPongCtx pctx = { k0, k1, d_pp_in, d_res_a, d_res_b, PW, has_ple, 0u, 0u, 0 };
+            int64_t pkey[2] = { (int64_t)PW, (int64_t)has_ple };
+            PcBreakableStats pst_before, pst_after;
+            CHECK(pc_breakable_stats(pbg, &pst_before) == PC_OK, "pbg stats pre");
+
+            for (int chunk = 0; chunk < 2; chunk++) {
+                uint32_t h_in[16], h_res_a[16] = {0}, h_out[16] = {0};
+                uint32_t salt = (chunk == 0) ? 0x13572468u : 0xCAFE1270u;
+                for (size_t i = 0; i < PW; i++) {
+                    h_in[i] = (uint32_t)((chunk + 1) * 1000 + (int)i * 11);
+                }
+                CHECK(pc_upload(d_pp_in, h_in, PB, st) == PC_OK, "upload pp chunk %d", chunk);
+                /* Poison `d_res_b` before replay so stale buffer aliases fail deterministically. */
+                CHECK(pc_fill(d_res_b, 0xDEAD0000u + (uint32_t)chunk, PW, st) == PC_OK, "poison d_res_b");
+
+                pctx.ple_salt   = salt;
+                pctx.out_res_hc = d_res_b;
+                CHECK(pc_breakable_run(pbg, st, pkey, 2, 1, mock_pingpong_pf_body, &pctx) == PC_OK,
+                      "ping-pong run has_ple=%d chunk=%d", has_ple, chunk);
+                pctx.out_res_hc = d_res_b;
+                PcBuffer final_hc = pctx.out_res_hc;
+                CHECK(final_hc == d_res_b, "expected normalized out_res_hc == d_res_b");
+                CHECK(pctx.body_invocations == 3,
+                      "body_fn must run only on chunk-0 warmup+capture (got %d at chunk %d)",
+                      pctx.body_invocations, chunk);
+
+                CHECK(pc_download(h_res_a, d_res_a, PB, st) == PC_OK &&
+                      pc_download(h_out, final_hc, PB, st) == PC_OK &&
+                      pc_sync_stream(st) == PC_OK, "download pp chunk %d", chunk);
+                for (size_t i = 0; i < PW; i++) {
+                    uint32_t exp = has_ple ? ((h_in[i] ^ salt) + (uint32_t)(i * 17u + 3u)) : h_in[i];
+                    CHECK(h_out[i] == exp,
+                          "has_ple=%d chunk=%d final_hc[%zu]=0x%x != expected 0x%x",
+                          has_ple, chunk, i, h_out[i], exp);
+                    if (has_ple) {
+                        CHECK(h_res_a[i] == h_in[i] && h_out[i] != h_res_a[i],
+                              "stale d_res_a would corrupt MTP state on chunk %d", chunk);
+                    }
+                }
+            }
+            CHECK(pc_breakable_stats(pbg, &pst_after) == PC_OK, "pbg stats post");
+            CHECK(pst_after.captures == pst_before.captures + 1u &&
+                  pst_after.cache_hits == pst_before.cache_hits + 1u,
+                  "expected 1 capture + 1 cache hit for has_ple=%d", has_ple);
+        }
+
+        pc_breakable_destroy(pbg);
+        pc_free(d_pp_in);
+        pc_free(d_res_a);
+        pc_free(d_res_b);
+    }
+
     pc_free(buf);
     pc_destroy_stream(st);
     pc_unload(mod);
@@ -935,6 +1107,74 @@ static PcStatus real_gpu_breakable_body(PcStream st, void *raw) {
     return PC_OK;
 }
 
+typedef struct {
+    PcKernel k_affine;
+    PcKernel k_attn;
+    PcBuffer d_in;
+    PcBuffer d_res_a;
+    PcBuffer d_res_b;
+    int64_t  n_elems;
+    int64_t  live_pos;
+    int      has_ple;
+    PcBuffer out_res_hc;
+    int      body_calls;
+} RealGpuPingPongCtx;
+
+typedef struct {
+    RealGpuPingPongCtx *parent;
+    PcBuffer            d_res_in;
+    PcBuffer            d_res_out;
+} RealGpuPleDesc;
+
+static PcStatus real_gpu_eager_ple_swap(PcStream st, void *raw) {
+    const RealGpuPleDesc *d = (const RealGpuPleDesc *)raw;
+    RealGpuPingPongCtx *c = d->parent;
+    if (pc_breakable_is_warming()) {
+        return pc_copy_d2d(d->d_res_out, d->d_res_in, (size_t)c->n_elems * sizeof(float), st);
+    }
+    PcArg args[3] = {
+        { .kind = PC_ARG_INT,  .i = c->live_pos + 19 },
+        { .kind = PC_ARG_VIEW, .data = d->d_res_in,  .count = c->n_elems },
+        { .kind = PC_ARG_VIEW, .data = d->d_res_out, .count = c->n_elems }
+    };
+    return pc_launch(c->k_attn, c->n_elems, 128, args, 3, st);
+}
+
+static PcStatus real_gpu_pingpong_body(PcStream st, void *raw) {
+    RealGpuPingPongCtx *c = (RealGpuPingPongCtx *)raw;
+    size_t bytes = (size_t)c->n_elems * sizeof(float);
+    c->body_calls++;
+    if (pc_copy_d2d(c->d_res_a, c->d_in, bytes, st) != PC_OK) return PC_DRIVER;
+    PcArg a0[3] = {
+        { .kind = PC_ARG_F32,  .f = 1.125f },
+        { .kind = PC_ARG_F32,  .f = 0.25f },
+        { .kind = PC_ARG_VIEW, .data = c->d_res_a, .count = c->n_elems }
+    };
+    if (pc_launch(c->k_affine, c->n_elems, 128, a0, 3, st) != PC_OK) return PC_DRIVER;
+
+    PcBuffer res_cur = c->d_res_a;
+    PcBuffer res_alt = c->d_res_b;
+    if (c->has_ple) {
+        RealGpuPleDesc pd = { c, res_cur, res_alt };
+        PcStatus pst = pc_breakable_eager(st, real_gpu_eager_ple_swap, &pd, sizeof(pd));
+        if (pst != PC_OK) return pst;
+        PcBuffer sw = res_cur; res_cur = res_alt; res_alt = sw;
+    }
+
+    PcArg a1[3] = {
+        { .kind = PC_ARG_F32,  .f = 0.875f },
+        { .kind = PC_ARG_F32,  .f = 0.0625f },
+        { .kind = PC_ARG_VIEW, .data = res_cur, .count = c->n_elems }
+    };
+    if (pc_launch(c->k_affine, c->n_elems, 128, a1, 3, st) != PC_OK) return PC_DRIVER;
+    if (res_cur != c->d_res_b) {
+        if (pc_copy_d2d(c->d_res_b, res_cur, bytes, st) != PC_OK) return PC_DRIVER;
+        res_cur = c->d_res_b;
+    }
+    c->out_res_hc = c->d_res_b;
+    return PC_OK;
+}
+
 static int run_real_gpu_suite(void) {
     unsetenv("PSIONIC_LIBCUDA");
     unsetenv("PSIONIC_LIBNVML");
@@ -1075,6 +1315,38 @@ static int run_real_gpu_suite(void) {
            (double)gst.saved_bytes / (1024.0 * 1024.0),
            gst.bound_buckets);
     CHECK(gst.saved_bytes == 4u * GV * sizeof(float), "expected 4*GV*4 saved bytes");
+
+    /* 4. Real GPU ping-pong residual swap parity across cache miss + 2nd/3rd-chunk cache hits (#1270)! */
+    {
+        PcBuffer d_pp_a_ref = 0, d_pp_b_ref = 0, d_pp_a_bg = 0, d_pp_b_bg = 0;
+        CHECK(pc_alloc(B, &d_pp_a_ref) == PC_OK && pc_alloc(B, &d_pp_b_ref) == PC_OK &&
+              pc_alloc(B, &d_pp_a_bg) == PC_OK && pc_alloc(B, &d_pp_b_bg) == PC_OK, "alloc real ping-pong");
+        for (int has_ple = 1; has_ple >= 0; has_ple--) {
+            RealGpuPingPongCtx r_ref = { k_affine, k_attn, d_in, d_pp_a_ref, d_pp_b_ref, N, 0, has_ple, 0, 0 };
+            RealGpuPingPongCtx r_bg  = { k_affine, k_attn, d_in, d_pp_a_bg,  d_pp_b_bg,  N, 0, has_ple, 0, 0 };
+            int64_t pkey[2] = { N + 1, (int64_t)has_ple };
+            for (int chunk = 0; chunk < 3; chunk++) {
+                r_ref.live_pos = (int64_t)chunk * 512;
+                r_bg.live_pos  = (int64_t)chunk * 512;
+                for (int64_t i = 0; i < N; i++) {
+                    h_init[i] = (float)(((i * 7) + chunk * 29) % 113) * 0.03125f;
+                }
+                CHECK(pc_upload(d_in, h_init, B, st) == PC_OK, "pp upload");
+                CHECK(pc_fill(d_pp_b_bg, 0x7FC00000u, (size_t)N, st) == PC_OK, "pp poison NaN");
+                CHECK(real_gpu_pingpong_body(st, &r_ref) == PC_OK, "pp eager");
+                r_bg.out_res_hc = d_pp_b_bg;
+                CHECK(pc_breakable_run(bg, st, pkey, 2, 1, real_gpu_pingpong_body, &r_bg) == PC_OK, "pp bg");
+                r_bg.out_res_hc = d_pp_b_bg;
+                CHECK(r_bg.body_calls == 3, "pp body_calls=%d != 3 on chunk %d", r_bg.body_calls, chunk);
+                CHECK(pc_download(h_ref, r_ref.out_res_hc, B, st) == PC_OK &&
+                      pc_download(h_bg,  r_bg.out_res_hc,  B, st) == PC_OK &&
+                      pc_sync_stream(st) == PC_OK, "pp download");
+                CHECK(memcmp(h_ref, h_bg, B) == 0,
+                      "real-gpu ping-pong mismatch (has_ple=%d chunk=%d)", has_ple, chunk);
+            }
+        }
+        pc_free(d_pp_a_ref); pc_free(d_pp_b_ref); pc_free(d_pp_a_bg); pc_free(d_pp_b_bg);
+    }
 
     free(h_gso);
     pc_graph_shared_output_release(gso);

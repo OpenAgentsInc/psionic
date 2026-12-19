@@ -1392,6 +1392,18 @@ static int ds_mock_allreduce_max(void *vctx, int rank, int world_size, int local
     return 0;
 }
 
+#if !defined(__APPLE__)
+extern "C" DsStatus ds_cuda_verify_multi_engine_warp_moe(
+    const DsEngine *eng_ref, DsEngine *const *eng_ranks, int n_ranks,
+    uint64_t *out_ref_rpp, uint64_t *out_ref_fin
+);
+extern "C" DsStatus ds_cuda_verify_post_close_and_bg_cap(
+    const DsEngine *eng_ref, uint64_t prev_ref_rpp, uint64_t prev_ref_fin,
+    const DsModelConfig *cfg, const DsModelWeights *weights,
+    const void *kernel_image, size_t kernel_image_bytes
+);
+#endif
+
 static int ds_run_self_test_1271(const uint8_t *kern_data, size_t kern_len) {
     /* Build compact 2-layer MXFP4 MoE test model (`dim=512, inter=256, n_experts=16, top_k=4`). */
     DsModelConfig cfg;
@@ -1597,7 +1609,31 @@ static int ds_run_self_test_1271(const uint8_t *kern_data, size_t kern_len) {
             float d = fabsf(sum_ep[i] - ref_ep[i]);
             if (d > max_ep_diff) max_ep_diff = d;
         }
+#if !defined(__APPLE__)
+        uint64_t prev_ref_rpp = 0, prev_ref_fin = 0;
+        if (ds_cuda_verify_multi_engine_warp_moe(eng_ref, eng_ranks, W, &prev_ref_rpp, &prev_ref_fin) != DS_OK) {
+            fprintf(stderr, "self-test-1271: multi-engine warp MoE check failed: %s\n", ds_last_error());
+            for (int r = 0; r < W; r++) ds_engine_close(eng_ranks[r]);
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+#endif
         for (int r = 0; r < W; r++) ds_engine_close(eng_ranks[r]);
+        std::vector<float> ref_post((size_t)nt_ep * (size_t)cfg.dim, 0.0f);
+        if (ds_engine_eval_moe_ffn_sublayer(eng_ref, 1, sub_in.data(), nt_ep, ref_post.data()) != DS_OK ||
+            memcmp(ref_post.data(), ref_ep.data(), ref_ep.size() * sizeof(float)) != 0) {
+            fprintf(stderr, "self-test-1271: post-close eng_ref MoE parity/UAF check failed: %s\n", ds_last_error());
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+#if !defined(__APPLE__)
+        if (ds_cuda_verify_post_close_and_bg_cap(eng_ref, prev_ref_rpp, prev_ref_fin,
+                                                 &cfg, &mw, kern_data, kern_len) != DS_OK) {
+            fprintf(stderr, "self-test-1271: post-close warp MoE / sidecar capacity check failed: %s\n", ds_last_error());
+            ds_engine_close(eng_ref);
+            return 1;
+        }
+#endif
         if (!(max_tp_diff < 1e-4f && max_ep_diff < 1e-5f)) {
             fprintf(stderr, "self-test-1271: TP/EP parity exceeded tolerance (max_tp=%g max_ep=%g)\n",
                     (double)max_tp_diff, (double)max_ep_diff);
