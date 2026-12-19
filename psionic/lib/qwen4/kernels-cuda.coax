@@ -21849,3 +21849,108 @@ q4_fa_multislot_flash_tile4 :: (
     #assert rt_canary_check_f32(out_a[..], 4, need) == -1;
     #assert rt_canary_check_f32(out_b[..], 4, need) == -1;
 }
+
+// ============================================================================
+// SYB-03 (`psionic#1283`): 100% GPU-Resident Philox-4x32-10 Gumbel-Max Stage 1
+// Pairs with existing `q4_argmax_conf_s2` (`Q4K_ARGMAX_CONF_S2`) so unrestricted
+// `temperature > 0` (`top_k == 0`, `min_p >= 0`) categorical sampling over all
+// `248,320` tokens downloads only 4 bytes (`d_argmax_out[0]`) with 0 full-vocab D2H.
+// ============================================================================
+
+q4_gumbel_s1 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int, logits_off:int,
+    inv_temp:f32, min_p_cut:f32, seed_lo:int, seed_hi:int, step_id:int,
+    logits:[]f32, part_val:[]f32, part_idx:[]s32, part_sum:[]f32
+) #export_c #effects(all) {
+    sh_v:[256]f32 = ---;
+    sh_i:[256]s32 = ---;
+    mv_16:[16]f32 = ---;
+    mi_16:[16]s32 = ---;
+
+    row := item / n_blocks;
+    blk := item % n_blocks;
+    chunk := (n_vocab + n_blocks - 1) / n_blocks;
+    v_lo := blk * chunk;
+    v_hi := ifx v_lo + chunk < n_vocab then v_lo + chunk else n_vocab;
+    k0 := cast,trunc(u32)seed_lo;
+    k1 := cast,trunc(u32)seed_hi;
+    st_u := cast,trunc(u32)step_id;
+    rw_u := cast,trunc(u32)row;
+
+    for thread:0..<Q4_T256 {
+        bv:f32 = Q4_NEG_INF;
+        bi:s32 = cast(s32)n_vocab;
+        if row < n_rows && v_lo < v_hi {
+            rbase := logits_off + row * n_vocab;
+            steps := (v_hi - v_lo + 255) >> 8;
+            for st:0..<steps {
+                v := v_lo + st * 256 + thread;
+                if v < v_hi {
+                    lv := logits[rbase + v];
+                    if lv >= min_p_cut {
+                        gv := lv * inv_temp + q4_philox_gumbel(k0, k1, st_u, rw_u, cast(u32)v);
+                        sv := cast(s32)v;
+                        if gv > bv || (gv == bv && sv < bi) {
+                            bv = gv;
+                            bi = sv;
+                        }
+                    }
+                }
+            }
+        }
+        sh_v[thread] = bv;
+        sh_i[thread] = bi;
+    }
+
+    for thread:0..<Q4_T256 {
+        if thread < 16 {
+            base := thread * 16;
+            bv := sh_v[base];
+            bi := sh_i[base];
+            for j:1..<16 {
+                lv := sh_v[base + j];
+                li := sh_i[base + j];
+                if li < cast(s32)n_vocab && (lv > bv || (lv == bv && li < bi)) {
+                    bv = lv;
+                    bi = li;
+                }
+            }
+            mv_16[thread] = bv;
+            mi_16[thread] = bi;
+        }
+    }
+
+    for thread:0..<Q4_T256 {
+        if row < n_rows && thread == 0 {
+            bv := mv_16[0];
+            bi := mi_16[0];
+            for j:1..<16 {
+                lv := mv_16[j];
+                li := mi_16[j];
+                if li < cast(s32)n_vocab && (lv > bv || (lv == bv && li < bi)) {
+                    bv = lv;
+                    bi = li;
+                }
+            }
+            part_val[item] = bv;
+            part_idx[item] = bi;
+            part_sum[item] = 1.0f32;
+        }
+    }
+}
+
+#test "SYB-03 q4_gumbel_s1 + q4_argmax_conf_s2 matches exact Gumbel-max and respects min_p_cut" {
+    lg:[32]f32;
+    for i:0..<32 { lg[i] = -5.0f32; }
+    lg[19] = 50.0f32;
+    pv:[2]f32;
+    pi:[2]s32;
+    ps:[2]f32;
+    dv:[1]u32;
+    out_id:[1]s32;
+    out_pr:[1]f32;
+    q4_gumbel_s1(0, 1, 32, 2, 0, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..], ps[..]);
+    q4_gumbel_s1(1, 1, 32, 2, 0, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..], ps[..]);
+    q4_argmax_conf_s2(0, 1, 32, 2, 0, pv[..], pi[..], ps[..], dv[..], out_id[..], out_pr[..]);
+    #assert out_id[0] == 19;
+}

@@ -718,6 +718,19 @@ static int q4_rc06_populate_hparams_and_ple(Qwen4Session *s, const char *bundle_
     if (qwen4_tokenizer_load_tiktoken(&s->tok, tik_path, err, err_bytes) != QWEN4_OK) {
         return -1;
     }
+    if (!hp->chat_template || hp->chat_template_len == 0) {
+        char jpath[1400];
+        snprintf(jpath, sizeof(jpath), "%s/chat_template.jinja", bundle_dir);
+        char *jbuf = NULL;
+        size_t jlen = 0;
+        if (q4_rc06_read_small_file(jpath, &jbuf, &jlen) == 0 && jbuf && jlen > 0) {
+            s->bundle_chat_template_buf = jbuf;
+            hp->chat_template           = jbuf;
+            hp->chat_template_len       = (uint64_t)jlen;
+        } else {
+            free(jbuf);
+        }
+    }
     s->tok_ready = 1;
     s->is_safetensors_bundle = 1;
     s->gdn_kv_grouped        = 1;
@@ -1733,7 +1746,17 @@ static int q4_rc06_upload_bundle_weights(Qwen4Session *s, const Q4Rc06Index *idx
         }
         s->mtp_dvocab_ready = 3;
         const char *dv_lm_env = getenv("QWEN4_DVOCAB_LMHEAD");
-        s->use_dvocab_lm_head = (dv_lm_env && atoi(dv_lm_env) != 0) ? 1 : 0;
+        int dv_lm_flag = (dv_lm_env && dv_lm_env[0]) ? atoi(dv_lm_env) : 0;
+        coax_t_Q4TargetVocabView tv_view = {
+            .rows                = (int64_t)s->gguf.hp.n_vocab,
+            .model_vocab_size    = (int64_t)s->gguf.hp.n_vocab,
+            .is_truncated_dvocab = false,
+            .env_dvocab_lmhead   = dv_lm_flag
+        };
+        if (q4_admit_target_vocab(tv_view) != COAX_Q4VocabRoleStatus_ok) {
+            Q4_RC06_CLEANUP_FAIL("SYB-03 refused truncated target LM head (QWEN4_DVOCAB_LMHEAD=%d; DraftVocabHead is restricted strictly to DFlash2/MTP draft proposals)", dv_lm_flag);
+        }
+        s->use_dvocab_lm_head = 0;
         PcBuffer pin_buf = s->dvocab_head.is_nvfp4 ? s->dvocab_head.nvfp4_dev
                          : (s->dvocab_head.is_mxfp8 ? s->dvocab_head.mxfp8_dev : s->dvocab_head.fp8_dev);
         size_t   pin_sz  = s->dvocab_head.is_nvfp4 ? (size_t)(Q4_DVOCAB_SIZE * 1024ULL) : (size_t)(Q4_DVOCAB_SIZE * 2048ULL);

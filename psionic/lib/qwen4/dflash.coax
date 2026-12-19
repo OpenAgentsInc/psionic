@@ -2423,3 +2423,22 @@ q4_dflash_moe_dedup_512_batch :: (
     }
     #assert q4_dflash_moe_dedup_512_ref(0,2,512,rids[..]).status==Q4DFlashStatus.shape;
 }
+
+// SYB-03 (`psionic#1283`): Target verification vocabulary guard for DFlash2 `T = k + 1` verify.
+// Refuses any truncated `dvocab` binding (`vocab_rows != model_vocab_size || is_dvocab`).
+q4_dflash_admit_target_verify_vocab :: (vocab_rows:int,model_vocab_size:int,is_dvocab:bool)->Q4DFlashStatus #export_c #effects(all) {
+    if model_vocab_size<1 || vocab_rows!=model_vocab_size || is_dvocab {
+        return Q4DFlashStatus.shape;
+    }
+    return Q4DFlashStatus.ok;
+}
+
+#test "SYB-03 q4_dflash_admit_target_verify_vocab refuses truncated dvocab on target verification" {
+    #assert q4_dflash_admit_target_verify_vocab(248320,248320,false)==Q4DFlashStatus.ok;
+    #assert q4_dflash_admit_target_verify_vocab(1,1,false)==Q4DFlashStatus.ok;
+    #assert q4_dflash_admit_target_verify_vocab(0,0,false)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_target_verify_vocab(-1,-1,false)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_target_verify_vocab(40960,248320,false)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_target_verify_vocab(248321,248320,false)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_target_verify_vocab(248320,248320,true)==Q4DFlashStatus.shape;
+}

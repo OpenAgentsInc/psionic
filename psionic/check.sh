@@ -212,6 +212,7 @@ EOF
 #load "$root/psionic/lib/fp8.coax";
 #load "$root/psionic/lib/mxfp4.coax";
 #load "$root/psionic/lib/qwen4/safetensors-bridge.coax";
+#load "$root/psionic/lib/qwen4/dvocab-policy.coax";
 #load "$root/psionic/lib/tensor-manifest-pq.coax";
 EOF
         "$coax" c "$qs_tmp/psionic_quantize_bundle.coax" --pkg coax=coax/lib --library --release --header "$qs_tmp/psionic-quantize-coax.h" > "$qs_tmp/psionic-quantize-coax.c"

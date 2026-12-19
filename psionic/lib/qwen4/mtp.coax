@@ -3815,3 +3815,22 @@ q4_spec_ctrl_tokens_per_round :: (ctrl:Q4SpecController)->f64 #export_c #effects
     }
     return ifx rounds>0 then f64(tokens)/f64(rounds) else 0.0;
 }
+
+// SYB-03 (`psionic#1283`): Target verification vocabulary guard for MTP `T = k + 1` verify.
+// Refuses any truncated `dvocab` binding (`vocab_rows != model_vocab_size || is_dvocab`).
+qwen4_mtp_admit_target_verify_vocab :: (vocab_rows:int,model_vocab_size:int,is_dvocab:bool)->Qwen4MtpStatus #export_c #effects(all) {
+    if model_vocab_size<1 || vocab_rows!=model_vocab_size || is_dvocab {
+        return Qwen4MtpStatus.shape;
+    }
+    return Qwen4MtpStatus.ok;
+}
+
+#test "SYB-03 qwen4_mtp_admit_target_verify_vocab refuses truncated dvocab on target verification" {
+    #assert qwen4_mtp_admit_target_verify_vocab(248320,248320,false)==Qwen4MtpStatus.ok;
+    #assert qwen4_mtp_admit_target_verify_vocab(1,1,false)==Qwen4MtpStatus.ok;
+    #assert qwen4_mtp_admit_target_verify_vocab(0,0,false)==Qwen4MtpStatus.shape;
+    #assert qwen4_mtp_admit_target_verify_vocab(-1,-1,false)==Qwen4MtpStatus.shape;
+    #assert qwen4_mtp_admit_target_verify_vocab(40960,248320,false)==Qwen4MtpStatus.shape;
+    #assert qwen4_mtp_admit_target_verify_vocab(248321,248320,false)==Qwen4MtpStatus.shape;
+    #assert qwen4_mtp_admit_target_verify_vocab(248320,248320,true)==Qwen4MtpStatus.shape;
+}

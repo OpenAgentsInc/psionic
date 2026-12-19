@@ -1,0 +1,251 @@
+// SYB-03 (`psionic#1283`): Compile-time and `#authority` separation between
+// `Q4DraftVocabView` (`rows < model_vocab_size`, restricted strictly to speculative
+// DFlash2 / MTP draft proposals) and `Q4TargetVocabView` (`rows == model_vocab_size`,
+// required on every target `T=1` decode and `T=k+1` speculative verification step).
+//
+// Structurally prevents `RC-06`-class target vocabulary amputation (`QWEN4_DVOCAB_LMHEAD`)
+// and enforces `>= 98.50%` (`9850 bps`) empirical held-out ATIF coding/tool-call token
+// coverage + 100% mandatory tool/delimiter canary presence within `<= 49,152` rows (`<= 96 MiB`).
+#authority;
+
+Q4_DVOCAB_MIN_ROWS :: 64;
+Q4_DVOCAB_ALIGN_ROWS :: 64;
+Q4_DVOCAB_DEFAULT_ROWS :: 40960;
+Q4_DVOCAB_MAX_ROWS :: 49152;
+Q4_DVOCAB_MAX_BYTES :: 100663296; // 96 MiB (96 * 1024 * 1024)
+Q4_DVOCAB_MIN_COVERAGE_BPS :: 9850; // 98.50%
+Q4_DVOCAB_MAX_BPS :: 10000;
+Q4_DVOCAB_REQUIRED_CANARY_MASK :: 0xffff; // 16 mandatory tool/delimiter canary groups
+
+Q4VocabRoleStatus :: enum u8 {
+    ok;
+    bad_model_vocab;
+    refused_target_dvocab_env;
+    refused_truncated_target;
+    target_rows_mismatch;
+    bad_draft_rows;
+    bad_draft_alignment;
+    draft_exceeds_cap;
+    draft_exceeds_bytes;
+    draft_id_table_mismatch;
+    missing_canary_tokens;
+    insufficient_coverage;
+    bad_draft_order;
+}
+
+Q4TargetVocabView :: struct {
+    rows:int;
+    model_vocab_size:int;
+    is_truncated_dvocab:bool;
+    env_dvocab_lmhead:int;
+}
+
+Q4DraftVocabView :: struct {
+    rows:int;
+    model_vocab_size:int;
+    max_draft_rows:int;
+    bytes_per_row:int;
+    id_table_len:int;
+    canary_mask:int;
+    coverage_bps:int;
+}
+
+// Admits a `TargetLmHead` binding for target `T=1` decode or `T=k+1` speculative verify.
+// Hard-refuses `QWEN4_DVOCAB_LMHEAD != 0`, `is_truncated_dvocab`, and any `rows != model_vocab_size`.
+q4_admit_target_vocab :: (view:Q4TargetVocabView)->Q4VocabRoleStatus #export_c #effects(all) {
+    if view.model_vocab_size<=0 || view.model_vocab_size>1048576 {
+        return Q4VocabRoleStatus.bad_model_vocab;
+    }
+    if view.env_dvocab_lmhead!=0 {
+        return Q4VocabRoleStatus.refused_target_dvocab_env;
+    }
+    if view.is_truncated_dvocab {
+        return Q4VocabRoleStatus.refused_truncated_target;
+    }
+    if view.rows!=view.model_vocab_size {
+        return Q4VocabRoleStatus.target_rows_mismatch;
+    }
+    return Q4VocabRoleStatus.ok;
+}
+
+// Admits a `DraftVocabHead` table (`draft_vocab_ids`) strictly for DFlash2 / MTP draft proposals.
+q4_admit_draft_vocab :: (
+    view:Q4DraftVocabView,
+    ids:[] const u32
+)->Q4VocabRoleStatus #export_c #effects(all) {
+    if view.model_vocab_size<=Q4_DVOCAB_MIN_ROWS || view.model_vocab_size>1048576 {
+        return Q4VocabRoleStatus.bad_model_vocab;
+    }
+    if view.rows<Q4_DVOCAB_MIN_ROWS || view.rows>=view.model_vocab_size {
+        return Q4VocabRoleStatus.bad_draft_rows;
+    }
+    if (view.rows%Q4_DVOCAB_ALIGN_ROWS)!=0 {
+        return Q4VocabRoleStatus.bad_draft_alignment;
+    }
+    if view.max_draft_rows<Q4_DVOCAB_MIN_ROWS ||
+       view.max_draft_rows>Q4_DVOCAB_MAX_ROWS ||
+       view.rows>view.max_draft_rows {
+        return Q4VocabRoleStatus.draft_exceeds_cap;
+    }
+    if view.bytes_per_row<=0 || view.rows*view.bytes_per_row>Q4_DVOCAB_MAX_BYTES { // mutant: equivalent — view.rows % 64 == 0 and Q4_DVOCAB_MAX_BYTES % 64 == 0, so rows * bytes_per_row cannot equal Q4_DVOCAB_MAX_BYTES + 1
+        return Q4VocabRoleStatus.draft_exceeds_bytes;
+    }
+    if view.id_table_len!=view.rows || ids.count<view.rows {
+        return Q4VocabRoleStatus.draft_id_table_mismatch;
+    }
+    if (view.canary_mask&Q4_DVOCAB_REQUIRED_CANARY_MASK)!=Q4_DVOCAB_REQUIRED_CANARY_MASK {
+        return Q4VocabRoleStatus.missing_canary_tokens;
+    }
+    if view.coverage_bps<Q4_DVOCAB_MIN_COVERAGE_BPS || view.coverage_bps>Q4_DVOCAB_MAX_BPS {
+        return Q4VocabRoleStatus.insufficient_coverage;
+    }
+    mv:=cast(u32)view.model_vocab_size;
+    for i:0..<view.rows { // mutant: equivalent — view.rows >= 64; if ids[0] >= mv then either ids[1] <= ids[0] or ids[1] > mv, both rejected at i == 1
+        cur:=ids[i];
+        if cur>=mv {
+            return Q4VocabRoleStatus.bad_draft_order;
+        }
+        if i>0 && cur<=ids[i-1] {
+            return Q4VocabRoleStatus.bad_draft_order;
+        }
+    }
+    return Q4VocabRoleStatus.ok;
+}
+
+// Computes integer basis-point empirical token hit coverage (`0..10000`) on a held-out token stream.
+q4_compute_dvocab_coverage_bps :: (hits:int,total:int)->int #export_c #effects(all) {
+    if total<=0 || hits<0 || hits>total {return -1;}
+    return (hits*Q4_DVOCAB_MAX_BPS)/total;
+}
+
+#test "SYB-03 target vocab admission refuses RC-06 truncation, env overrides, and row mismatches" {
+    ok_v:=Q4TargetVocabView.{
+        rows=248320,
+        model_vocab_size=248320,
+        is_truncated_dvocab=false,
+        env_dvocab_lmhead=0
+    };
+    #assert q4_admit_target_vocab(ok_v)==Q4VocabRoleStatus.ok;
+
+    min_v:=Q4TargetVocabView.{rows=1,model_vocab_size=1,is_truncated_dvocab=false,env_dvocab_lmhead=0};
+    #assert q4_admit_target_vocab(min_v)==Q4VocabRoleStatus.ok;
+    max_v:=Q4TargetVocabView.{rows=1048576,model_vocab_size=1048576,is_truncated_dvocab=false,env_dvocab_lmhead=0};
+    #assert q4_admit_target_vocab(max_v)==Q4VocabRoleStatus.ok;
+
+    b0:=ok_v;b0.model_vocab_size=0;b0.rows=0;
+    #assert q4_admit_target_vocab(b0)==Q4VocabRoleStatus.bad_model_vocab;
+    bn:=ok_v;bn.model_vocab_size=-1;bn.rows=-1;
+    #assert q4_admit_target_vocab(bn)==Q4VocabRoleStatus.bad_model_vocab;
+    bmax:=ok_v;bmax.model_vocab_size=1048577;bmax.rows=1048577;
+    #assert q4_admit_target_vocab(bmax)==Q4VocabRoleStatus.bad_model_vocab;
+
+    b_env1:=ok_v;b_env1.env_dvocab_lmhead=1;
+    #assert q4_admit_target_vocab(b_env1)==Q4VocabRoleStatus.refused_target_dvocab_env;
+    b_envn:=ok_v;b_envn.env_dvocab_lmhead=-1;
+    #assert q4_admit_target_vocab(b_envn)==Q4VocabRoleStatus.refused_target_dvocab_env;
+
+    b_tr:=ok_v;b_tr.is_truncated_dvocab=true;
+    #assert q4_admit_target_vocab(b_tr)==Q4VocabRoleStatus.refused_truncated_target;
+
+    b_rc06:=ok_v;b_rc06.rows=40960;
+    #assert q4_admit_target_vocab(b_rc06)==Q4VocabRoleStatus.target_rows_mismatch;
+    b_over:=ok_v;b_over.rows=248321;
+    #assert q4_admit_target_vocab(b_over)==Q4VocabRoleStatus.target_rows_mismatch;
+}
+
+#test "SYB-03 draft vocab admission enforces <=49,152 rows, <=96 MiB, 100% canaries, >=98.50% coverage, and strict ascending IDs" {
+    ids:[128]u32;
+    for i:0..<128 {ids[i]=cast(u32)(i*2);}
+
+    dv:=Q4DraftVocabView.{
+        rows=64,
+        model_vocab_size=248320,
+        max_draft_rows=49152,
+        bytes_per_row=2048,
+        id_table_len=64,
+        canary_mask=0xffff,
+        coverage_bps=9850
+    };
+    #assert q4_admit_draft_vocab(dv,ids[0..<64])==Q4VocabRoleStatus.ok;
+
+    // Boundary values that must pass:
+    dv_min_mv:=dv;dv_min_mv.model_vocab_size=65;
+    for i:0..<64 {ids[i]=cast(u32)i;}
+    #assert q4_admit_draft_vocab(dv_min_mv,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_max_mv:=dv;dv_max_mv.model_vocab_size=1048576;
+    #assert q4_admit_draft_vocab(dv_max_mv,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_min_cap:=dv;dv_min_cap.max_draft_rows=64;
+    #assert q4_admit_draft_vocab(dv_min_cap,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_exact_bytes:=dv;dv_exact_bytes.bytes_per_row=100663296/64;
+    #assert q4_admit_draft_vocab(dv_exact_bytes,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_min_bytes:=dv;dv_min_bytes.bytes_per_row=1;
+    #assert q4_admit_draft_vocab(dv_min_bytes,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_100:=dv;dv_100.coverage_bps=10000;
+    #assert q4_admit_draft_vocab(dv_100,ids[0..<64])==Q4VocabRoleStatus.ok;
+    dv_extra_mask:=dv;dv_extra_mask.canary_mask=0x1ffff;
+    #assert q4_admit_draft_vocab(dv_extra_mask,ids[0..<64])==Q4VocabRoleStatus.ok;
+
+    // Model vocab bounds:
+    bad:=dv;bad.model_vocab_size=64;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.bad_model_vocab;
+    bad=dv;bad.model_vocab_size=1048577;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.bad_model_vocab;
+
+    // Draft row bounds & alignment:
+    bad=dv;bad.rows=63;bad.id_table_len=63;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.bad_draft_rows;
+    bad=dv;bad.rows=128;bad.model_vocab_size=128;bad.id_table_len=128;
+    #assert q4_admit_draft_vocab(bad,ids[..])==Q4VocabRoleStatus.bad_draft_rows;
+    bad=dv;bad.rows=65;bad.id_table_len=65;#assert q4_admit_draft_vocab(bad,ids[..])==Q4VocabRoleStatus.bad_draft_alignment;
+
+    // Cap & 96 MiB byte ceiling:
+    bad=dv;bad.max_draft_rows=63;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_exceeds_cap;
+    bad=dv;bad.max_draft_rows=49153;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_exceeds_cap;
+    bad=dv;bad.rows=128;bad.max_draft_rows=64;bad.id_table_len=128;
+    #assert q4_admit_draft_vocab(bad,ids[..])==Q4VocabRoleStatus.draft_exceeds_cap;
+    bad=dv;bad.bytes_per_row=0;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_exceeds_bytes;
+    bad=dv;bad.bytes_per_row=-1;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_exceeds_bytes;
+    bad=dv;bad.bytes_per_row=(100663296/64)+1;
+    #assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_exceeds_bytes;
+
+    // ID table length & slice capacity:
+    bad=dv;bad.id_table_len=63;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.draft_id_table_mismatch;
+    bad=dv;bad.id_table_len=65;#assert q4_admit_draft_vocab(bad,ids[..])==Q4VocabRoleStatus.draft_id_table_mismatch;
+    #assert q4_admit_draft_vocab(dv,ids[0..<63])==Q4VocabRoleStatus.draft_id_table_mismatch;
+
+    // Mandatory canary mask & >= 98.50% coverage:
+    bad=dv;bad.canary_mask=0xfffe;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.missing_canary_tokens;
+    bad=dv;bad.canary_mask=0x7fff;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.missing_canary_tokens;
+    bad=dv;bad.coverage_bps=9849;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.insufficient_coverage;
+    bad=dv;bad.coverage_bps=10001;#assert q4_admit_draft_vocab(bad,ids[0..<64])==Q4VocabRoleStatus.insufficient_coverage;
+
+    // Duplicate, unsorted, and out-of-range IDs:
+    ids_dup:=ids;ids_dup[10]=ids_dup[9];
+    #assert q4_admit_draft_vocab(dv,ids_dup[0..<64])==Q4VocabRoleStatus.bad_draft_order;
+    ids_desc:=ids;ids_desc[1]=0;ids_desc[0]=5;
+    #assert q4_admit_draft_vocab(dv,ids_desc[0..<64])==Q4VocabRoleStatus.bad_draft_order;
+    ids_oob:=ids;ids_oob[63]=248320;
+    #assert q4_admit_draft_vocab(dv,ids_oob[0..<64])==Q4VocabRoleStatus.bad_draft_order;
+    ids_max_ok:=ids;ids_max_ok[63]=248319;
+    #assert q4_admit_draft_vocab(dv,ids_max_ok[0..<64])==Q4VocabRoleStatus.ok;
+
+    // Coverage helper boundaries:
+    #assert q4_compute_dvocab_coverage_bps(985,1000)==9850;
+    #assert q4_compute_dvocab_coverage_bps(0,1000)==0;
+    #assert q4_compute_dvocab_coverage_bps(1000,1000)==10000;
+    #assert q4_compute_dvocab_coverage_bps(-1,1000)==-1;
+    #assert q4_compute_dvocab_coverage_bps(1001,1000)==-1;
+    #assert q4_compute_dvocab_coverage_bps(0,0)==-1;
+    #assert q4_compute_dvocab_coverage_bps(0,-5)==-1;
+    #assert q4_compute_dvocab_coverage_bps(1,1)==10000;
+}
+
+#forall "q4_admit_target_vocab admits iff rows == model_vocab_size in 1..1048576 and no truncation/env override" rows:0..<33,mv:0..<33,tr_i:0..<2,env_flag:-1..<3 {
+    trunc:=(tr_i!=0);
+    v:=Q4TargetVocabView.{
+        rows=rows,
+        model_vocab_size=mv,
+        is_truncated_dvocab=trunc,
+        env_dvocab_lmhead=env_flag
+    };
+    st:=q4_admit_target_vocab(v);
+    want_ok:=(mv>=1 && mv<=1048576 && env_flag==0 && !trunc && rows==mv);
+    #assert (st==Q4VocabRoleStatus.ok)==want_ok;
+}

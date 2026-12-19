@@ -1474,6 +1474,10 @@ Q4_WEAK_HOOK int qwen4_probe_roofline(Qwen4RooflineProbe *out) {
     if (out) memset(out, 0, sizeof(*out));
     return -1;
 }
+Q4_WEAK_HOOK uint64_t qwen4_session_full_vocab_d2h_count(const Qwen4Session *s) {
+    (void)s;
+    return 0;
+}
 Q4_WEAK_HOOK uint64_t qwen4_vision_encode_count(void) { return 0; }
 Q4_WEAK_HOOK Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) { (void)enc; return NULL; }
 Q4_WEAK_HOOK void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) { (void)wk; }
@@ -6318,6 +6322,7 @@ static void handle_props(ServerState *sv, int fd) {
                  "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s}"
                  ",\"model_defaults\":%s"
                  ",\"roofline\":%s"
+                 ",\"full_vocab_d2h_count\":%" PRIu64
                  ",\"cache_stats\":{\"device_hits\":%" PRId64 ",\"host_hits\":%" PRId64 ",\"l3_hits\":%" PRId64
                  ",\"device_tokens\":%" PRId64 ",\"host_tokens\":%" PRId64 ",\"l3_tokens\":%" PRId64
                  ",\"evictions\":%" PRId64 ",\"num_retractions_total\":%" PRId64 "}}",
@@ -6341,6 +6346,7 @@ static void handle_props(ServerState *sv, int fd) {
              (mtp_on || df_on) ? "true" : "false",
              sv->model_defaults_json[0] ? sv->model_defaults_json : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}",
              roofline_json,
+             sv->sess ? qwen4_session_full_vocab_d2h_count(sv->sess) : 0ULL,
              dev_hits, host_hits, l3_hits, dev_toks, host_toks, l3_toks, evicts, retr_tot);
     q4_mutex_unlock(&sv->mu);
     send_json_resp(fd, 200, "OK", b.data, b.len);

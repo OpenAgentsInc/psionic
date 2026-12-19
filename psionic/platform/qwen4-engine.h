@@ -183,6 +183,7 @@ int                      qwen4_session_n_layers(const Qwen4Session *s);
 int                      qwen4_session_mtp_ready(const Qwen4Session *s);
 int                      qwen4_session_dflash_ready(const Qwen4Session *s);
 int                      qwen4_session_vision_ready(const Qwen4Session *s);
+uint64_t                 qwen4_session_full_vocab_d2h_count(const Qwen4Session *s);
 
 typedef struct {
     int      max_tokens;

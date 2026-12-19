@@ -17,6 +17,7 @@
 #include "psionic-quantize-coax.h"
 #define PSIONIC_TM_HAS_PQ 1
 #include "psionic-tensor-manifest.h"
+#include "qwen4-dvocab-table.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -771,6 +772,24 @@ static int pq4_select_dvocab_ids(const char *in_dir, int vocab_size, int dvocab_
     if (dvocab_rows <= 0 || dvocab_rows > vocab_size || (dvocab_rows & 63) != 0) {
         pq4_set_err(err, err_cap, "invalid dvocab_rows=%d for vocab_size=%d", dvocab_rows, vocab_size);
         return -1;
+    }
+    if (vocab_size == 248320 && dvocab_rows == QWEN4_ATIF_DVOCAB_ROWS) {
+        coax_t_Q4DraftVocabView dv_view = {
+            .rows             = QWEN4_ATIF_DVOCAB_ROWS,
+            .model_vocab_size = 248320,
+            .max_draft_rows   = 49152,
+            .bytes_per_row    = 2048,
+            .id_table_len     = QWEN4_ATIF_DVOCAB_ROWS,
+            .canary_mask      = QWEN4_ATIF_DVOCAB_CANARY_MASK,
+            .coverage_bps     = QWEN4_ATIF_DVOCAB_COVERAGE_BPS
+        };
+        coax_rv_u32 dv_slice = { k_qwen4_atif_dvocab_ids, QWEN4_ATIF_DVOCAB_ROWS };
+        if (q4_admit_draft_vocab(dv_view, dv_slice) != COAX_Q4VocabRoleStatus_ok) {
+            pq4_set_err(err, err_cap, "SYB-03 q4_admit_draft_vocab rejected ATIF dvocab table");
+            return -1;
+        }
+        memcpy(out_ids, k_qwen4_atif_dvocab_ids, (size_t)QWEN4_ATIF_DVOCAB_ROWS * sizeof(uint32_t));
+        return 0;
     }
     uint8_t *picked   = (uint8_t *)calloc((size_t)vocab_size, 1u);
     uint8_t *priority = (uint8_t *)calloc((size_t)vocab_size, 1u);

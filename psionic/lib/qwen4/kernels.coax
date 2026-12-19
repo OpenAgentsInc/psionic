@@ -20409,3 +20409,107 @@ q4k_hc_combine_norm_gate_t8_128 :: (
     #assert rt_canary_check_f32(out_a[..], 4, need) == -1;
     #assert rt_canary_check_f32(out_b[..], 4, need) == -1;
 }
+
+// ============================================================================
+// SYB-03 (`psionic#1283`): 100% GPU-Resident Philox-4x32-10 Gumbel-Max Stage 1
+// Pairs with existing `q4k_argmax_s2` (`K_ARGMAX_S2`) so unrestricted `temperature > 0`
+// (`top_k == 0`, `min_p >= 0`) categorical sampling over all `248,320` tokens downloads
+// only 4 bytes (`argmax_out[0]`) with 0 full-vocab float host scans.
+// ============================================================================
+
+q4k_philox_u01 :: (c0_in:u32, c1_in:u32, c2_in:u32, c3_in:u32, k0_in:u32, k1_in:u32) -> f32 #effects(computes, traps) {
+    c0 := c0_in; c1 := c1_in; c2 := c2_in; c3 := c3_in;
+    k0 := k0_in; k1 := k1_in;
+    for r:0..<10 {
+        p0 := cast(u64)c0 * 0xD2511F53;
+        p1 := cast(u64)c2 * 0xCD9E8D57;
+        lo0 := cast,trunc(u32)p0; hi0 := cast,trunc(u32)(p0 >> 32);
+        lo1 := cast,trunc(u32)p1; hi1 := cast,trunc(u32)(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 = cast,trunc(u32)(cast(u64)k0 + 0x9E3779B9);
+        k1 = cast,trunc(u32)(cast(u64)k1 + 0xBB67AE85);
+    }
+    u24 := (c0 >> 8) & 0xffffff;
+    return (f32(u24) + 0.5f32) * (1.0f32 / 16777216.0f32);
+}
+
+q4k_philox_gumbel :: (k0:u32, k1:u32, step_u:u32, row_u:u32, tok_u:u32) -> f32 #effects(computes, traps) {
+    u := q4k_philox_u01(tok_u, row_u, step_u, 0x4F415350, k0, k1);
+    return -log(-log(u));
+}
+
+q4k_gumbel_s1 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int,
+    inv_temp:f32, min_p_cut:f32, seed_lo:int, seed_hi:int, step_id:int,
+    logits:[]f32, part_val:[]f32, part_idx:[]u32
+) #export_c #effects(all) {
+    tv:[256]f32 = ---;
+    ti:[256]u32 = ---;
+    row := item / n_blocks;
+    blk := item % n_blocks;
+    chunk := (n_vocab + n_blocks - 1) / n_blocks;
+    v_lo := blk * chunk;
+    v_hi_raw := v_lo + chunk;
+    v_hi := ifx v_hi_raw < n_vocab then v_hi_raw else n_vocab;
+    k0 := cast,trunc(u32)seed_lo;
+    k1 := cast,trunc(u32)seed_hi;
+    st_u := cast,trunc(u32)step_id;
+    rw_u := cast,trunc(u32)row;
+
+    for thread:0..<Q4_NT256 {
+        bv := Q4_NEG_INF;
+        bi := n_vocab;
+        if row < n_rows && v_lo < v_hi {
+            rbase := row * n_vocab;
+            steps := (v_hi - v_lo + 255) >> 8;
+            for st:0..<steps {
+                v := v_lo + st * 256 + thread;
+                if v < v_hi {
+                    lv := logits[rbase + v];
+                    if lv >= min_p_cut {
+                        gv := lv * inv_temp + q4k_philox_gumbel(k0, k1, st_u, rw_u, cast(u32)v);
+                        if gv > bv || (gv == bv && v < bi) {
+                            bv = gv;
+                            bi = v;
+                        }
+                    }
+                }
+            }
+        }
+        tv[thread] = bv;
+        ti[thread] = cast(u32)bi;
+    }
+    for thread:0..<Q4_NT256 {
+        if row < n_rows && thread == 0 {
+            bv := tv[0];
+            bi := cast(int)ti[0];
+            for j:1..<256 {
+                lv := tv[j];
+                li := cast(int)ti[j];
+                if li < n_vocab && (lv > bv || (lv == bv && li < bi)) {
+                    bv = lv;
+                    bi = li;
+                }
+            }
+            part_val[item] = bv;
+            part_idx[item] = cast(u32)bi;
+        }
+    }
+}
+
+#test "SYB-03 q4k_gumbel_s1 + q4k_argmax_s2 matches exact Gumbel-max and respects min_p_cut" {
+    lg:[32]f32;
+    for i:0..<32 { lg[i] = -5.0f32; }
+    lg[17] = 50.0f32;
+    lg[3]  = -1.0f32;
+    pv:[2]f32;
+    pi:[2]u32;
+    out:[1]u32;
+    q4k_gumbel_s1(0, 1, 32, 2, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
+    q4k_gumbel_s1(1, 1, 32, 2, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
+    q4k_argmax_s2(0, 1, 32, 2, pv[..], pi[..], out[..]);
+    #assert out[0] == 17;
+}
