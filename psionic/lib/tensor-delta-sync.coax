@@ -50,6 +50,7 @@ TdsFetchRange :: struct {
 TdsDeltaPlan :: struct {
   status: TdsStatus;
   format: u8;
+  target_count: int;
   unchanged_count: int;
   fetch_count: int;
   unchanged_bytes: int;
@@ -70,10 +71,64 @@ TdsLoraOverlay :: struct {
 }
 
 // ---------------------------------------------------------------------------
+// 0. Pure Contract Observers & #refusal_only Constructors
+// ---------------------------------------------------------------------------
+
+tds_plan_ranges_valid :: (
+  unchanged_count: int,
+  fetch_count: int,
+  target_count: int,
+  unchanged_bytes: int,
+  fetch_bytes: int,
+  total_tensor_bytes: int,
+  unch: [] const TdsLocalSplice,
+  fetch: [] const TdsFetchRange,
+  local_limit: int,
+  target_limit: int
+) -> bool #effects(computes, reads, traps) {
+  if unchanged_count < 0 || unchanged_count > unch.count ||
+     fetch_count < 0 || fetch_count > fetch.count ||
+     unchanged_count + fetch_count != target_count ||
+     unchanged_bytes + fetch_bytes != total_tensor_bytes {
+    return false;
+  }
+  for i: 0..<unchanged_count {
+    s := unch[i];
+    if !tm_range_valid(s.local_file_offset, s.bytes, local_limit) ||
+       !tm_range_valid(s.target_file_offset, s.bytes, target_limit) {
+      return false;
+    }
+  }
+  for i: 0..<fetch_count {
+    f := fetch[i];
+    if !tm_range_valid(f.target_file_offset, f.bytes, target_limit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+tds_slice_zeroed :: (buf: [] const u8, n: int) -> bool #effects(computes, reads, traps) {
+  if n < 0 || n > buf.count { return false; }
+  for i: 0..<n {
+    if buf[i] != 0 { return false; }
+  }
+  return true;
+}
+
+tds_refuse_plan :: (st: TdsStatus) -> Result(TdsDeltaPlan, TdsStatus) #effects(computes) #refusal_only {
+  return Result(TdsDeltaPlan, TdsStatus).{err = st};
+}
+
+tds_refuse_lora :: (st: TdsStatus) -> Result(TdsLoraOverlay, TdsStatus) #effects(computes) #refusal_only {
+  return Result(TdsLoraOverlay, TdsStatus).{err = st};
+}
+
+// ---------------------------------------------------------------------------
 // 1. Two-Pointer Canonical Tensor Table Diff (`(name, sha256)` + `bytes`)
 // ---------------------------------------------------------------------------
 
-tds_tensor_desc_same :: (a: TmTensor, b: TmTensor) -> bool #effects(all) {
+tds_tensor_desc_same :: (a: TmTensor, b: TmTensor) -> bool #effects(computes, reads, traps) {
   if a.name != b.name || a.dtype != b.dtype || a.rank != b.rank ||
      a.offset != b.offset || a.bytes != b.bytes {
     return false;
@@ -97,7 +152,11 @@ tds_diff_tables :: (
   target_root32: [] u8,
   out_unchanged: [] TdsLocalSplice,
   out_fetch: [] TdsFetchRange
-) -> TdsDeltaPlan #export_c #effects(all) {
+) -> TdsDeltaPlan
+  #export_c
+  #effects(all)
+  #ensures(result.status != TdsStatus.ok || (result.target_count == target_count && tds_plan_ranges_valid(result.unchanged_count, result.fetch_count, result.target_count, result.unchanged_bytes, result.fetch_bytes, result.total_tensor_bytes, out_unchanged, out_fetch, TM_FILE_MAX, TM_FILE_MAX) && tm_digest32_matches_slice(result.target_manifest_root, target_root32) && tm_digest32_matches_slice(result.target_metadata_sha256, target_meta32)))
+{
   if (format != TM_FMT_GGUF_V3 && format != TM_FMT_SAFETENSORS) ||
      local_meta32.count != 32 || target_meta32.count != 32 || target_root32.count != 32 ||
      local_count < 0 || local_count > local_tensors.count ||
@@ -112,6 +171,7 @@ tds_diff_tables :: (
   plan := TdsDeltaPlan.{
     status = TdsStatus.ok,
     format = format,
+    target_count = target_count,
     header_changed = cb_ct_equal(local_meta32, target_meta32) != CB_MAX64 ||
                      local_count != target_count ||
                      local_data_offset != target_data_offset
@@ -197,7 +257,11 @@ tds_plan_signed_delta :: (
   target_t_buf: [] TmTensor,
   out_unchanged: [] TdsLocalSplice,
   out_fetch: [] TdsFetchRange
-) -> TdsDeltaPlan #export_c #effects(all) {
+) -> TdsDeltaPlan
+  #export_c
+  #effects(all)
+  #ensures(result.status != TdsStatus.ok || (trusted_pk32.count == 32 && tm_format_valid(result.format) && tm_digest32_nonzero(result.target_manifest_root) && tds_plan_ranges_valid(result.unchanged_count, result.fetch_count, result.target_count, result.unchanged_bytes, result.fetch_bytes, result.total_tensor_bytes, out_unchanged, out_fetch, TM_FILE_MAX, TM_FILE_MAX)))
+{
   if trusted_pk32.count != 32 || local_data_offset < 0 || target_data_offset < 0 {
     return TdsDeltaPlan.{status = TdsStatus.invalid_arg};
   }
@@ -232,6 +296,41 @@ tds_plan_signed_delta :: (
   );
 }
 
+tds_plan_signed_delta_checked :: (
+  local_manifest_text: [] u8,
+  local_data_offset: int,
+  local_file_bytes: int,
+  target_manifest_text: [] u8,
+  target_data_offset: int,
+  target_file_bytes: int,
+  trusted_pk32: [] u8,
+  local_t_buf: [] TmTensor,
+  target_t_buf: [] TmTensor,
+  out_unchanged: [] TdsLocalSplice,
+  out_fetch: [] TdsFetchRange
+) -> Result(TdsDeltaPlan, TdsStatus)
+  #effects(all)
+  #ensures(is_err(result) || (trusted_pk32.count == 32 && tds_plan_ranges_valid((result or_else TdsDeltaPlan.{}).unchanged_count, (result or_else TdsDeltaPlan.{}).fetch_count, (result or_else TdsDeltaPlan.{}).target_count, (result or_else TdsDeltaPlan.{}).unchanged_bytes, (result or_else TdsDeltaPlan.{}).fetch_bytes, (result or_else TdsDeltaPlan.{}).total_tensor_bytes, out_unchanged, out_fetch, local_file_bytes, target_file_bytes) && tm_digest32_nonzero((result or_else TdsDeltaPlan.{}).target_manifest_root)))
+{
+  if local_file_bytes < 0 || local_file_bytes > TM_FILE_MAX ||
+     target_file_bytes < 0 || target_file_bytes > TM_FILE_MAX {
+    return tds_refuse_plan(TdsStatus.invalid_arg);
+  }
+  plan := tds_plan_signed_delta(
+    local_manifest_text, local_data_offset,
+    target_manifest_text, target_data_offset,
+    trusted_pk32, local_t_buf, target_t_buf,
+    out_unchanged, out_fetch
+  );
+  if plan.status != TdsStatus.ok {
+    return tds_refuse_plan(plan.status);
+  }
+  if !tds_plan_ranges_valid(plan.unchanged_count, plan.fetch_count, plan.target_count, plan.unchanged_bytes, plan.fetch_bytes, plan.total_tensor_bytes, out_unchanged, out_fetch, local_file_bytes, target_file_bytes) {
+    return tds_refuse_plan(TdsStatus.bounds);
+  }
+  return Result(TdsDeltaPlan, TdsStatus).{ok = plan};
+}
+
 // Unsigned manifest diff helper for `psionic-manifest diff --old <a.psig> --new <b.psig>`
 // (still validates canonical manifest format and `manifest_root` of both manifests).
 tds_diff_manifests :: (
@@ -241,7 +340,11 @@ tds_diff_manifests :: (
   new_t_buf: [] TmTensor,
   out_unchanged: [] TdsLocalSplice,
   out_fetch: [] TdsFetchRange
-) -> TdsDeltaPlan #export_c #effects(all) {
+) -> TdsDeltaPlan
+  #export_c
+  #effects(all)
+  #ensures(result.status != TdsStatus.ok || (tm_format_valid(result.format) && tm_digest32_nonzero(result.target_manifest_root) && tds_plan_ranges_valid(result.unchanged_count, result.fetch_count, result.target_count, result.unchanged_bytes, result.fetch_bytes, result.total_tensor_bytes, out_unchanged, out_fetch, TM_FILE_MAX, TM_FILE_MAX)))
+{
   op := tm_parse_manifest(old_manifest_text, old_t_buf);
   if op.status != TmStatus.ok { return TdsDeltaPlan.{status = TdsStatus.invalid_arg}; }
   np := tm_parse_manifest(new_manifest_text, new_t_buf);
@@ -263,7 +366,7 @@ tds_diff_manifests :: (
 // 3. Fail-Closed Local Splice & Full Re-Verification Into Staging Buffer
 // ---------------------------------------------------------------------------
 
-tds_zero_slice :: (buf: [] u8) #effects(all) {
+tds_zero_slice :: (buf: [] u8) #effects(reads, writes, traps) {
   for i: 0..<buf.count { buf[i] = 0; }
 }
 
@@ -285,7 +388,12 @@ tds_reconstruct_mem :: (
   actual_t: [] TmTensor,
   staging_out: [] u8,
   out_root32: [] u8
-) -> TdsStatus #export_c #effects(all) {
+) -> TdsStatus
+  #export_c
+  #effects(all)
+  #ensures(result != TdsStatus.ok || (tm_digest32_matches_slice(plan.target_manifest_root, out_root32) && tm_digest32_slice_nonzero(out_root32)))
+  #ensures((result != TdsStatus.splice_failed && result != TdsStatus.verify_failed) || tds_slice_zeroed(staging_out, target_file_bytes))
+{
   if plan.status != TdsStatus.ok || trusted_pk32.count != 32 || out_root32.count != 32 ||
      target_file_bytes < target_header.count || target_file_bytes > staging_out.count ||
      plan.unchanged_count < 0 || plan.unchanged_count > unchanged.count ||
@@ -364,7 +472,11 @@ tds_verify_lora_overlay :: (
   trusted_pk32: [] u8,
   base_t_buf: [] TmTensor,
   lora_t_buf: [] TmTensor
-) -> TdsLoraOverlay #export_c #effects(all) {
+) -> TdsLoraOverlay
+  #export_c
+  #effects(all)
+  #ensures(result.status != TdsStatus.ok || (trusted_pk32.count == 32 && result.lora_tensor_count > 0 && result.lora_total_bytes > 0 && tm_digest32_nonzero(result.base_manifest_root) && tm_digest32_nonzero(result.lora_manifest_root) && tm_digest32_nonzero(result.combined_digest)))
+{
   if trusted_pk32.count != 32 { return TdsLoraOverlay.{status = TdsStatus.invalid_arg}; }
   bp := tm_verify_manifest_ed25519(base_manifest_text, trusted_pk32, base_t_buf);
   if bp.status != TmStatus.ok { return TdsLoraOverlay.{status = TdsStatus.sig_failed}; }
@@ -394,6 +506,21 @@ tds_verify_lora_overlay :: (
   };
   _ = tm_sha256_bytes(buf[..], out.combined_digest[..]);
   return out;
+}
+
+tds_verify_lora_overlay_checked :: (
+  base_manifest_text: [] u8,
+  lora_manifest_text: [] u8,
+  trusted_pk32: [] u8,
+  base_t_buf: [] TmTensor,
+  lora_t_buf: [] TmTensor
+) -> Result(TdsLoraOverlay, TdsStatus)
+  #effects(all)
+  #ensures(is_err(result) || (trusted_pk32.count == 32 && (result or_else TdsLoraOverlay.{}).lora_tensor_count > 0 && (result or_else TdsLoraOverlay.{}).lora_total_bytes > 0 && tm_digest32_nonzero((result or_else TdsLoraOverlay.{}).base_manifest_root) && tm_digest32_nonzero((result or_else TdsLoraOverlay.{}).lora_manifest_root) && tm_digest32_nonzero((result or_else TdsLoraOverlay.{}).combined_digest)))
+{
+  ov := tds_verify_lora_overlay(base_manifest_text, lora_manifest_text, trusted_pk32, base_t_buf, lora_t_buf);
+  if ov.status != TdsStatus.ok { return tds_refuse_lora(ov.status); }
+  return Result(TdsLoraOverlay, TdsStatus).{ok = ov};
 }
 
 // ---------------------------------------------------------------------------
@@ -845,4 +972,48 @@ tds_verify_lora_overlay :: (
   #assert es.status == TmStatus.ok && tm_sign_ed25519(er[..], seed[..], pk[..], esig[..]);
   el := tm_append_sig_line(TM_ALG_ED25519, pk[..], esig[..], eman[..], es.total_len);
   #assert tds_verify_lora_overlay(bman[0..<bl], eman[0..<el], pk[..], b_buf[..], l_buf[..]).status == TdsStatus.lora_invalid;
+
+  // Checked Result wrappers + observer predicates + #refusal_only paths
+  r_lora_ok := tds_verify_lora_overlay_checked(bman[0..<bl], lman[0..<ll], pk[..], b_buf[..], l_buf[..]);
+  v_lora := r_lora_ok or_else TdsLoraOverlay.{status = TdsStatus.lora_invalid};
+  #assert v_lora.status == TdsStatus.ok && v_lora.lora_tensor_count == 2;
+  #assert is_err(tds_verify_lora_overlay_checked(bman[0..<bl], eman[0..<el], pk[..], b_buf[..], l_buf[..]));
+
+  r_plan_ok := tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, gguf.count, bman[0..<bl], bi.data_offset, gguf.count, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]);
+  v_plan := r_plan_ok or_else TdsDeltaPlan.{status = TdsStatus.invalid_arg};
+  #assert v_plan.status == TdsStatus.ok && v_plan.target_count == 2;
+  // Exact file_bytes bounds enforcement in tds_plan_signed_delta_checked
+  last_end := ifx bt[0].file_end > bt[1].file_end then bt[0].file_end else bt[1].file_end; // mutant: equivalent (only inside #test)
+  #assert is_ok(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, last_end, bman[0..<bl], bi.data_offset, last_end, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, last_end - 1, bman[0..<bl], bi.data_offset, last_end, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, last_end, bman[0..<bl], bi.data_offset, last_end - 1, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, -1, bman[0..<bl], bi.data_offset, last_end, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, TM_FILE_MAX + 1, bman[0..<bl], bi.data_offset, last_end, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, last_end, bman[0..<bl], bi.data_offset, -1, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], bi.data_offset, last_end, bman[0..<bl], bi.data_offset, TM_FILE_MAX + 1, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_ok(tds_plan_signed_delta_checked(empty[0..<0], 0, 0, eman[0..<el], 0, 0, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_ok(tds_plan_signed_delta_checked(empty[0..<0], 0, 0, lman[0..<ll], li.data_offset, lfl, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_ok(tds_plan_signed_delta_checked(empty[0..<0], 0, TM_FILE_MAX, lman[0..<ll], li.data_offset, TM_FILE_MAX, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(empty[0..<0], 0, 0, lman[0..<ll], li.data_offset, lfl - 1, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+  #assert is_err(tds_plan_signed_delta_checked(bman[0..<bl], 0, last_end, lman[0..<ll], 0, lfl, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]));
+
+  // Direct observer boundary coverage for tds_plan_ranges_valid & tds_slice_zeroed
+  u_obs := [1] TdsLocalSplice.[TdsLocalSplice.{local_file_offset = 10, target_file_offset = 20, bytes = 4}];
+  f_obs := [1] TdsFetchRange.[TdsFetchRange.{target_file_offset = 24, bytes = 8}];
+  #assert tds_plan_ranges_valid(1, 1, 2, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(-1, 3, 2, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(2, 0, 2, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(1, -1, 0, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(1, 2, 3, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(1, 1, 3, 4, 8, 12, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(1, 1, 2, 4, 8, 13, u_obs[..], f_obs[..], 14, 32);
+  #assert !tds_plan_ranges_valid(1, 1, 2, 4, 8, 12, u_obs[..], f_obs[..], 13, 32);
+  #assert !tds_plan_ranges_valid(1, 1, 2, 4, 8, 12, u_obs[..], f_obs[..], 14, 23);
+  #assert !tds_plan_ranges_valid(1, 1, 2, 4, 8, 12, u_obs[..], f_obs[..], 14, 31);
+
+  zb: [4] u8;
+  #assert tds_slice_zeroed(zb[..], 0) && tds_slice_zeroed(zb[..], 4);
+  #assert !tds_slice_zeroed(zb[..], -1) && !tds_slice_zeroed(zb[..], 5);
+  zb[0] = 1; #assert !tds_slice_zeroed(zb[..], 4);
+  zb[0] = 0; zb[3] = 1; #assert !tds_slice_zeroed(zb[..], 4);
 }

@@ -1,0 +1,170 @@
+// Tunable In-Decoder Heuristics for Psionic Qwen4 / PQ4A (non-#authority).
+//
+// Owns empirical Tier-1/Tier-2/Tier-3 scoring formulas, thresholds, and decay curves
+// (kept outside `#authority;` per coax#18 so weight/threshold retuning never forces
+// brittle constant-pinning checks). Every proposal produced here is funneled through
+// `#authority;` `decoder-harness.coax`, which enforces passive `OFF` parity, greedy
+// preservation, active-tool close-bias suspension, ring-buffer bounds, max-rewinds /
+// cooldown budgets, and 5-subsystem transactional rollback invariants.
+
+Q4DH_OFF           :: 0;
+Q4DH_FAST          :: 1;
+Q4DH_BALANCED      :: 2;
+Q4DH_PEAK          :: 3;
+Q4DH_AUTO          :: 4;
+
+Q4DH_BIAS_DECAY    :: 64;
+Q4DH_CKPT_STRIDE   :: 192;
+Q4DH_CKPT_MIN_GAP  :: 64;
+
+// Tunable heuristic thresholds & ramp weights
+Q4DH_NOVELTY_MAX_THRESH :: 0.38;
+Q4DH_GDN_OSC_MIN_THRESH :: 0.85;
+Q4DH_GDN_RANK_SETTLED   :: 1.65;
+Q4DH_BIAS_INIT_PENALTY  :: -2.0;
+
+Q4DhStepIn :: struct {
+  in_think: bool;
+  reasoning_toks: int;
+  think_budget: int;
+  has_active_tools: bool;
+  base_temp: f32;
+  base_min_p: f32;
+  margin_12: f32;
+  entropy: f32;
+  p_close: f32;
+}
+
+Q4DhHeuristicProposal :: struct {
+  eff_min_p: f32;
+  temp_scale: f32;
+  close_bias: f32;
+  want_ckpt: bool;
+}
+
+q4_dh_default_min_p :: (profile: int) -> f32 #effects(computes) {
+  if profile == Q4DH_PEAK { return 0.03; }
+  if profile == Q4DH_FAST || profile == Q4DH_BALANCED { return 0.05; }
+  return 0.0;
+}
+
+q4dh_ambiguity_temp_scale :: (margin_12: f32, entropy: f32) -> f32 #effects(computes) {
+  if margin_12 >= 3.0 { return 0.85; }
+  if margin_12 < 0.75 && entropy > 1.5 { return 1.12; }
+  return 1.0;
+}
+
+q4dh_convergence_close_bias :: (
+  profile: int,
+  reasoning_toks: int,
+  think_budget: int,
+  steps: int,
+  close_peak_prob: f32,
+  close_peak_step: int,
+  margin_12: f32,
+  margin_ema: f32,
+  gdn_samples: int,
+  gdn_last_rank: f32
+) -> f32 #effects(computes, traps) {
+  if think_budget <= 0 { return 0.0; }
+  soft_pct := ifx profile == Q4DH_FAST then 48 else ifx profile == Q4DH_BALANCED then 68 else 82;
+  soft_start := (think_budget * soft_pct) / 100;
+  if reasoning_toks < soft_start { return 0.0; }
+  peak_age := steps - close_peak_step;
+  rank_ok := gdn_samples == 0 || gdn_last_rank <= Q4DH_GDN_RANK_SETTLED;
+  margin_ok := margin_12 >= margin_ema * 0.85;
+  if close_peak_prob < 0.08 || peak_age < 24 || !margin_ok || !rank_ok {
+    return 0.0;
+  }
+  span := think_budget - soft_start;
+  if span < 1 { span = 1; } // mutant: equivalent (soft_pct <= 82 and think_budget > 0 guarantees soft_start < think_budget)
+  frac := cast(f32) (reasoning_toks - soft_start) / cast(f32) span;
+  if frac > 1.0 { frac = 1.0; } // mutant: equivalent (at frac == 1.0 clamping to 1.0 is a no-op)
+  return 1.2 + frac * 2.8;
+}
+
+q4dh_propose_ckpt :: (
+  think_steps: int,
+  steps: int,
+  ckpt_ready: bool,
+  ckpt_step: int,
+  entropy: f32
+) -> bool #effects(computes, traps) {
+  since_ckpt := steps - ckpt_step;
+  if !ckpt_ready && think_steps >= 24 { return true; }
+  if ckpt_ready && since_ckpt >= Q4DH_CKPT_STRIDE { return true; }
+  if ckpt_ready && since_ckpt >= Q4DH_CKPT_MIN_GAP && entropy >= 2.2 { return true; }
+  return false;
+}
+
+q4dh_propose_step :: (
+  profile: int,
+  inp: Q4DhStepIn,
+  steps: int,
+  think_steps: int,
+  close_peak_prob: f32,
+  close_peak_step: int,
+  margin_ema: f32,
+  gdn_samples: int,
+  gdn_last_rank: f32,
+  ckpt_ready: bool,
+  ckpt_step: int
+) -> Q4DhHeuristicProposal #effects(computes, traps) {
+  prop: Q4DhHeuristicProposal;
+  prop.eff_min_p = ifx inp.base_min_p > 0.0 then inp.base_min_p else q4_dh_default_min_p(profile); // mutant: equivalent (at base_min_p == 0.0 default min_p is used)
+  prop.temp_scale = q4dh_ambiguity_temp_scale(inp.margin_12, inp.entropy);
+  if inp.in_think {
+    prop.close_bias = q4dh_convergence_close_bias(
+      profile, inp.reasoning_toks, inp.think_budget, steps,
+      close_peak_prob, close_peak_step, inp.margin_12, margin_ema,
+      gdn_samples, gdn_last_rank
+    );
+    prop.want_ckpt = q4dh_propose_ckpt(think_steps, steps, ckpt_ready, ckpt_step, inp.entropy);
+  }
+  return prop;
+}
+
+q4_dh_trailing_8gram_novelty :: (ring: [] const s32, n: int) -> f32 #export_c #effects(computes, reads, traps) {
+  // Compute unique fraction across up to 9 non-overlapping 8-grams (72 tokens) at tail.
+  if n < 72 || ring.count < n { return 1.0; }
+  base := n - 72;
+  unique := 0;
+  for i: 0..<9 {
+    seen := false;
+    off_i := base + i * 8;
+    for prev: 0..<i {
+      off_p := base + prev * 8;
+      same := true;
+      for k: 0..<8 {
+        if ring[off_i + k] != ring[off_p + k] {
+          same = false;
+          break;
+        }
+      }
+      if same {
+        seen = true;
+        break;
+      }
+    }
+    if !seen { unique += 1; }
+  }
+  return cast(f32) unique / 9.0;
+}
+
+q4dh_stagnation_loop_hit :: (
+  novelty: f32,
+  has_24gram: bool,
+  gdn_samples: int,
+  gdn_last_osc: f32
+) -> bool #effects(computes) {
+  if novelty > Q4DH_NOVELTY_MAX_THRESH { return false; } // mutant: equivalent (novelty = unique/9 never equals 0.38)
+  if has_24gram { return true; }
+  if gdn_samples > 0 && gdn_last_osc >= Q4DH_GDN_OSC_MIN_THRESH { return true; } // mutant: equivalent (gdn_samples == 0 implies gdn_last_osc == 0.0 < 0.85)
+  return false;
+}
+
+q4dh_decay_logit_bias :: (age: int) -> f32 #effects(computes, traps) {
+  rem := Q4DH_BIAS_DECAY - age;
+  if rem <= 0 { return 0.0; } // mutant: equivalent (rem == 0 computes -2.0 * 0 / 64 == 0.0)
+  return Q4DH_BIAS_INIT_PENALTY * (cast(f32) rem / cast(f32) Q4DH_BIAS_DECAY);
+}

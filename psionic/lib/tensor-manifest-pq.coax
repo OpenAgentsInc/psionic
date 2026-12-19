@@ -12,34 +12,54 @@
 #load "@coax/crypto/slh_dsa.coax";
 #authority;
 
-tm_sign_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool #export_c #effects(all) {
+tm_pq_alg_valid :: (alg: u8) -> bool #effects(computes) {
+  return alg == TM_ALG_MLDSA65 || alg == TM_ALG_SLHDSA128S || alg == TM_ALG_SLHDSA128F;
+}
+
+tm_sign_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (ws.count >= 1 && root32.count == 32 && sk.count == MLDSA65_SK_BYTES && out_sig.count == MLDSA65_SIG_BYTES))
+{
   if ws.count < 1 || root32.count != 32 || sk.count != MLDSA65_SK_BYTES || out_sig.count != MLDSA65_SIG_BYTES { return false; }
   ctx: [27] u8;
   tm_fill_domain(ctx[..]);
   return mldsa65_sign_det(ws, sk, root32, ctx[..], out_sig);
 }
 
-tm_verify_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+tm_verify_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (ws.count >= 1 && root32.count == 32 && pk.count == MLDSA65_PK_BYTES && sig.count == MLDSA65_SIG_BYTES))
+{
   if ws.count < 1 || root32.count != 32 || pk.count != MLDSA65_PK_BYTES || sig.count != MLDSA65_SIG_BYTES { return false; }
   ctx: [27] u8;
   tm_fill_domain(ctx[..]);
   return mldsa65_verify(ws, pk, root32, ctx[..], sig);
 }
 
-tm_slh_code :: (alg: u8) -> int #effects(all) {
+tm_slh_code :: (alg: u8) -> int #effects(computes) {
   if alg == TM_ALG_SLHDSA128S { return SLH_ALG_SHA2_128S; }
   if alg == TM_ALG_SLHDSA128F { return SLH_ALG_SHA2_128F; }
   return -1;
 }
 
-tm_sign_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool #export_c #effects(all) {
+tm_sign_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (root32.count == 32 && tm_slh_code(alg) >= 0))
+{
   if root32.count != 32 { return false; }
   ctx: [27] u8;
   tm_fill_domain(ctx[..]);
   return slh_sign_det(tm_slh_code(alg), ws, sk, root32, ctx[..], out_sig);
 }
 
-tm_verify_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+tm_verify_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (root32.count == 32 && tm_slh_code(alg) >= 0))
+{
   if root32.count != 32 { return false; }
   ctx: [27] u8;
   tm_fill_domain(ctx[..]);
@@ -53,9 +73,13 @@ tm_verify_manifest_pq :: (
   trusted_pq_pk: [] u8,
   ml_ws: [] MlDsaWork,
   slh_ws: [] SlhDsaWork
-) -> TmStatus #export_c #effects(all) {
+) -> TmStatus
+  #export_c
+  #effects(all)
+  #ensures(result != TmStatus.ok || (parsed.status == TmStatus.ok && tm_pq_alg_valid(expected_pq_alg) && parsed.pq_alg == expected_pq_alg && trusted_pq_pk.count == tm_alg_pk_bytes(expected_pq_alg) && tm_range_valid(parsed.pq_pk_off, parsed.pq_pk_len, text.count) && tm_range_valid(parsed.pq_sig_off, parsed.pq_sig_len, text.count) && tm_digest32_nonzero(parsed.manifest_root)))
+{
   if parsed.status != TmStatus.ok { return parsed.status; }
-  if expected_pq_alg != TM_ALG_MLDSA65 && expected_pq_alg != TM_ALG_SLHDSA128S && expected_pq_alg != TM_ALG_SLHDSA128F {
+  if !tm_pq_alg_valid(expected_pq_alg) {
     return TmStatus.unsupported;
   }
   if parsed.pq_alg != expected_pq_alg { return TmStatus.missing_sig; }
@@ -107,6 +131,8 @@ tm_verify_manifest_pq :: (
   #assert !tm_verify_mldsa65(ml_ws[..], root[..], ml_pk[..], ml_sig[0..<MLDSA65_SIG_BYTES - 1]);
 
   slh_pk: [32] u8; slh_sk: [64] u8; slh_sig: [SLH_128F_SIG_BYTES] u8;
+  #assert tm_pq_alg_valid(TM_ALG_MLDSA65) && tm_pq_alg_valid(TM_ALG_SLHDSA128S) && tm_pq_alg_valid(TM_ALG_SLHDSA128F);
+  #assert !tm_pq_alg_valid(TM_ALG_NONE) && !tm_pq_alg_valid(TM_ALG_ED25519) && !tm_pq_alg_valid(5);
   #assert tm_slh_code(TM_ALG_SLHDSA128S) == SLH_ALG_SHA2_128S && tm_slh_code(TM_ALG_SLHDSA128F) == SLH_ALG_SHA2_128F && tm_slh_code(TM_ALG_ED25519) == -1;
   #assert !tm_sign_slhdsa(TM_ALG_ED25519, slh_ws[..], root[..], slh_sk[..], slh_sig[..]);
   #assert !tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[0..<0], root[..], slh_sk[..], slh_sig[..]);

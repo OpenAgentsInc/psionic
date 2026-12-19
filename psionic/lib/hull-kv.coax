@@ -61,18 +61,29 @@ HtSegKey :: struct {
 
 // ---- Core AVL balanced parabolic hull tree ----
 
-ht_init :: (nodes: []HtNode, wide: bool) -> HtTree #export_c #effects(all) {
+ht_init :: (nodes: []HtNode, wide: bool) -> HtTree
+    #export_c
+    #effects(computes)
+    #ensures(result.root == HT_NULL && result.count == 0 && result.writes == 0 && result.wide == wide)
+{
     return HtTree.{nodes = nodes, root = HT_NULL, count = 0, writes = 0, wide = wide};
 }
 
-ht_key_limit :: (wide: bool) -> int #effects(all) {
+ht_key_limit :: (wide: bool) -> int
+    #effects(computes)
+    #ensures(result == (ifx wide then HT_WIDE_KEY_MAX else HT_KEY_MAX))
+{
     if wide { return HT_WIDE_KEY_MAX; }
     return HT_KEY_MAX;
 }
 
 // Decompose a wide key k in [-2^30, +2^30] into k = seg * 2^20 + off with 0 <= off < 2^20
 // so both coarse (2*seg, -seg^2) and fine (2*off, -off^2) parabolic scores stay well inside 2^53.
-ht_seg_split :: (k: int) -> HtSegKey #export_c #effects(all) {
+ht_seg_split :: (k: int) -> HtSegKey
+    #export_c
+    #effects(computes, traps)
+    #ensures(result.off >= 0 && result.off < HT_SEG_SIZE && result.seg * HT_SEG_SIZE + result.off == k)
+{
     seg := k / HT_SEG_SIZE;
     off := k - seg * HT_SEG_SIZE;
     if off < 0 {
@@ -83,28 +94,49 @@ ht_seg_split :: (k: int) -> HtSegKey #export_c #effects(all) {
 }
 
 // Verify exact segmented parabolic key match: both coarse and fine parabolic dot products peak iff k == q.
-ht_seg_exact_match :: (k: int, q: int) -> bool #effects(all) {
+ht_seg_exact_match :: (k: int, q: int) -> bool
+    #effects(computes, traps)
+    #ensures(result == (k == q))
+{
     ks := ht_seg_split(k);
     qs := ht_seg_split(q);
     return em_score(ks.seg, qs.seg) == qs.seg * qs.seg && em_score(ks.off, qs.off) == qs.off * qs.off;
 }
 
-ht_height :: (nodes: []HtNode, idx: int) -> int #effects(all) {
+ht_height :: (nodes: []HtNode, idx: int) -> int #effects(computes, reads, traps) {
     if idx == HT_NULL { return 0; }
     return nodes[idx].height;
 }
 
-ht_fix_height :: (nodes: []HtNode, idx: int) #effects(all) {
+ht_fix_height :: (nodes: []HtNode, idx: int) #effects(reads, writes, traps) {
     hl := ht_height(nodes, nodes[idx].left);
     hr := ht_height(nodes, nodes[idx].right);
     nodes[idx].height = 1 + ifx hl > hr then hl else hr; // mutant: equivalent (when hl == hr both branches yield the same height)
 }
 
-ht_balance :: (nodes: []HtNode, idx: int) -> int #effects(all) {
+ht_balance :: (nodes: []HtNode, idx: int) -> int #effects(computes, reads, traps) {
     return ht_height(nodes, nodes[idx].left) - ht_height(nodes, nodes[idx].right);
 }
 
-ht_rot_right :: (nodes: []HtNode, y: int) -> int #effects(all) {
+// Verify BST ordering, exact heights, and AVL balance factor in [-1, +1] at every node.
+ht_verify_avl :: (t: HtTree) -> bool #effects(computes, reads, traps) {
+    if t.root == HT_NULL { return t.count == 0; }
+    if t.count <= 0 || t.count > t.nodes.count { return false; } // mutant: equivalent (ht_verify_avl only returns true on valid non-empty trees with 1 <= count <= nodes.count)
+    for i: 0..<t.count {
+        n := t.nodes[i];
+        hl := ht_height(t.nodes, n.left);
+        hr := ht_height(t.nodes, n.right);
+        want_h := 1 + ifx hl > hr then hl else hr; // mutant: equivalent (when hl == hr both branches yield the same height)
+        if n.height != want_h { return false; }
+        bf := hl - hr;
+        if bf < -1 || bf > 1 { return false; }
+        if n.left != HT_NULL && t.nodes[n.left].key >= n.key { return false; }
+        if n.right != HT_NULL && t.nodes[n.right].key <= n.key { return false; }
+    }
+    return true;
+}
+
+ht_rot_right :: (nodes: []HtNode, y: int) -> int #effects(reads, writes, traps) {
     x := nodes[y].left;
     t2 := nodes[x].right;
     nodes[x].right = y;
@@ -114,7 +146,7 @@ ht_rot_right :: (nodes: []HtNode, y: int) -> int #effects(all) {
     return x;
 }
 
-ht_rot_left :: (nodes: []HtNode, x: int) -> int #effects(all) {
+ht_rot_left :: (nodes: []HtNode, x: int) -> int #effects(reads, writes, traps) {
     y := nodes[x].right;
     t2 := nodes[y].left;
     nodes[y].left = x;
@@ -127,7 +159,7 @@ ht_rot_left :: (nodes: []HtNode, x: int) -> int #effects(all) {
 // Parabolic hard-max comparison between two distinct keys ka and kb for query q.
 // Uses exact parabolic dot product 2kq - k^2 (exact in s64 for all |k|, |q| <= 2^30
 // since 3 * 2^60 < 2^63). On an exact midpoint tie, latest write wins unless oldest == true.
-ht_better_key :: (ka: int, pos_a: int, kb: int, pos_b: int, q: int, oldest: bool) -> bool #effects(all) {
+ht_better_key :: (ka: int, pos_a: int, kb: int, pos_b: int, q: int, oldest: bool) -> bool #effects(computes, traps) {
     sa := em_score(ka, q);
     sb := em_score(kb, q);
     if sa != sb { return sa > sb; } // mutant: equivalent (sa != sb is already guarded, so > and >= agree)
@@ -137,7 +169,11 @@ ht_better_key :: (ka: int, pos_a: int, kb: int, pos_b: int, q: int, oldest: bool
 
 // Insert write (k, v) into the AVL parabolic hull index in O(log t) time and O(1) space.
 // Duplicate key updates value and write position in place (latest write wins unless keep_oldest).
-ht_insert_mode :: (x: HtTree, k: int, v: int, keep_oldest: bool) -> HtInsert #effects(all) {
+ht_insert_mode :: (x: HtTree, k: int, v: int, keep_oldest: bool) -> HtInsert
+    #effects(reads, writes, traps)
+    #ensures(result.status != EmStatus.ok || (result.tree.writes == old(x.writes) + 1 && (result.tree.count == old(x.count) || result.tree.count == old(x.count) + 1) && result.node_idx >= 0 && result.node_idx < result.tree.count && result.tree.count <= x.nodes.count && ht_verify_avl(result.tree)))
+    #ensures(result.status == EmStatus.ok || (result.tree.count == old(x.count) && result.tree.writes == old(x.writes) && result.node_idx == HT_NULL))
+{
     r := HtInsert.{tree = x, node_idx = HT_NULL};
     lim := ht_key_limit(x.wide);
     if k < -lim || k > lim { r.status = EmStatus.range; return r; }
@@ -230,14 +266,22 @@ ht_insert_mode :: (x: HtTree, k: int, v: int, keep_oldest: bool) -> HtInsert #ef
     return r;
 }
 
-ht_insert :: (x: HtTree, k: int, v: int) -> HtInsert #export_c #effects(all) {
+ht_insert :: (x: HtTree, k: int, v: int) -> HtInsert
+    #export_c
+    #effects(reads, writes, traps)
+    #ensures(result.status != EmStatus.ok || (result.tree.writes == old(x.writes) + 1 && (result.tree.count == old(x.count) || result.tree.count == old(x.count) + 1) && result.node_idx >= 0 && result.node_idx < result.tree.count && ht_verify_avl(result.tree)))
+    #ensures(result.status == EmStatus.ok || (result.tree.count == old(x.count) && result.tree.writes == old(x.writes) && result.node_idx == HT_NULL))
+{
     return ht_insert_mode(x, k, v, false);
 }
 
 // Parabolic hard-max read in O(log t): finds exact match k == q (refusing near-misses
 // with EmStatus.missing) AND reports the exact parabolic argmax vertex (nearest predecessor
 // or successor with tie-breaking matching O(t) linear scan).
-ht_read_mode :: (x: HtTree, q: int, oldest: bool) -> HtRead #effects(all) {
+ht_read_mode :: (x: HtTree, q: int, oldest: bool) -> HtRead
+    #effects(computes, reads, traps)
+    #ensures(result.read.status != EmStatus.ok || (result.has_nearest && result.nearest_key == q && result.nearest_value == result.read.value && result.nearest_position == result.read.position && result.nearest_idx >= 0 && result.nearest_idx < x.count))
+{
     r := HtRead.{nearest_idx = HT_NULL};
     lim := ht_key_limit(x.wide);
     if q < -lim || q > lim { r.read.status = EmStatus.range; return r; }
@@ -285,8 +329,112 @@ ht_read_mode :: (x: HtTree, q: int, oldest: bool) -> HtRead #effects(all) {
     return r;
 }
 
-ht_read :: (x: HtTree, q: int) -> HtRead #export_c #effects(all) {
+ht_read :: (x: HtTree, q: int) -> HtRead
+    #export_c
+    #effects(computes, reads, traps)
+    #ensures(result.read.status != EmStatus.ok || (result.has_nearest && result.nearest_key == q && result.nearest_value == result.read.value && result.nearest_position == result.read.position && result.nearest_idx >= 0 && result.nearest_idx < x.count))
+{
     return ht_read_mode(x, q, false);
+}
+
+// ---- Refcounted Hull KV-Page Pool (Allocation, Shared-Prefix Fork, Eviction) ----
+
+HT_KV_MAX_PAGES :: 64;
+
+HtKvPagePool :: struct {
+    total_pages: int;
+    free_count: int;
+    live_count: int;
+    refcounts: [HT_KV_MAX_PAGES]int;
+}
+
+ht_kv_free_count :: (pool: [] const HtKvPagePool) -> int #effects(computes, reads, traps) {
+    if pool.count < 1 { return 0; }
+    return pool[0].free_count;
+}
+
+ht_kv_pool_valid :: (p: HtKvPagePool) -> bool #effects(computes, traps) {
+    if p.total_pages < 0 || p.total_pages > HT_KV_MAX_PAGES { return false; }
+    if p.free_count + p.live_count != p.total_pages { return false; }
+    free_n := 0;
+    for i: 0..<p.total_pages {
+        rc := p.refcounts[i];
+        if rc < 0 { return false; }
+        if rc == 0 { free_n += 1; }
+    }
+    return free_n == p.free_count;
+}
+
+ht_kv_refuse_page :: (st: EmStatus) -> Result(int, EmStatus) #effects(computes) #refusal_only {
+    return Result(int, EmStatus).{err = st};
+}
+
+ht_kv_refuse_evict :: (st: EmStatus) -> Result(bool, EmStatus) #effects(computes) #refusal_only {
+    return Result(bool, EmStatus).{err = st};
+}
+
+ht_kv_pool_init :: (pool: []HtKvPagePool, total_pages: int) -> EmStatus
+    #export_c
+    #effects(reads, writes, traps)
+    #ensures(result != EmStatus.ok || (pool.count >= 1 && ht_kv_pool_valid(pool[0]) && pool[0].total_pages == total_pages && ht_kv_free_count(pool) == total_pages && pool[0].live_count == 0))
+{
+    if pool.count < 1 || total_pages < 0 || total_pages > HT_KV_MAX_PAGES { return EmStatus.capacity; }
+    pool[0] = HtKvPagePool.{total_pages = total_pages, free_count = total_pages, live_count = 0};
+    return EmStatus.ok;
+}
+
+ht_kv_alloc_page :: (pool: []HtKvPagePool) -> Result(int, EmStatus)
+    #effects(reads, writes, traps)
+    #requires(pool.count >= 1 && ht_kv_pool_valid(pool[0]))
+    #ensures(ht_kv_pool_valid(pool[0]))
+    #ensures(pool[0].free_count + pool[0].live_count == old(pool[0].free_count + pool[0].live_count))
+    #ensures(is_err(result) || ((result or_else -1) >= 0 && (result or_else -1) < pool[0].total_pages && ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) - 1 && pool[0].live_count == old(pool[0].live_count) + 1 && pool[0].refcounts[result or_else 0] == 1))
+    #ensures(is_ok(result) || (ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) && pool[0].live_count == old(pool[0].live_count)))
+{
+    for i: 0..<pool[0].total_pages {
+        if pool[0].refcounts[i] == 0 {
+            pool[0].refcounts[i] = 1;
+            pool[0].free_count -= 1;
+            pool[0].live_count += 1;
+            return Result(int, EmStatus).{ok = i};
+        }
+    }
+    return ht_kv_refuse_page(EmStatus.capacity);
+}
+
+ht_kv_fork_prefix :: (pool: []HtKvPagePool, page_id: int) -> Result(int, EmStatus)
+    #effects(reads, writes, traps)
+    #requires(pool.count >= 1 && ht_kv_pool_valid(pool[0]))
+    #ensures(ht_kv_pool_valid(pool[0]))
+    #ensures(pool[0].free_count + pool[0].live_count == old(pool[0].free_count + pool[0].live_count))
+    #ensures(is_err(result) || (page_id >= 0 && page_id < pool[0].total_pages && ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) && pool[0].live_count == old(pool[0].live_count) && pool[0].refcounts[page_id] == old(ifx page_id >= 0 && page_id < HT_KV_MAX_PAGES then pool[0].refcounts[page_id] else 0) + 1 && (result or_else -1) == pool[0].refcounts[page_id]))
+    #ensures(is_ok(result) || (ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) && pool[0].live_count == old(pool[0].live_count)))
+{
+    if page_id < 0 || page_id >= pool[0].total_pages { return ht_kv_refuse_page(EmStatus.range); }
+    if pool[0].refcounts[page_id] == 0 { return ht_kv_refuse_page(EmStatus.missing); } // mutant: equivalent (refcounts >= 0 by #requires)
+    next_rc := pool[0].refcounts[page_id] + 1;
+    pool[0].refcounts[page_id] = next_rc;
+    return Result(int, EmStatus).{ok = next_rc};
+}
+
+ht_kv_evict_page :: (pool: []HtKvPagePool, page_id: int) -> Result(bool, EmStatus)
+    #effects(reads, writes, traps)
+    #requires(pool.count >= 1 && ht_kv_pool_valid(pool[0]))
+    #ensures(ht_kv_pool_valid(pool[0]))
+    #ensures(pool[0].free_count + pool[0].live_count == old(pool[0].free_count + pool[0].live_count))
+    #ensures(is_err(result) || (page_id >= 0 && page_id < pool[0].total_pages && pool[0].refcounts[page_id] == old(ifx page_id >= 0 && page_id < HT_KV_MAX_PAGES then pool[0].refcounts[page_id] else 0) - 1 && (ifx (result or_else false) then ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) + 1 && pool[0].live_count == old(pool[0].live_count) - 1 && pool[0].refcounts[page_id] == 0 else ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) && pool[0].live_count == old(pool[0].live_count) && pool[0].refcounts[page_id] >= 1)))
+    #ensures(is_ok(result) || (ht_kv_free_count(pool) == old(ht_kv_free_count(pool)) && pool[0].live_count == old(pool[0].live_count)))
+{
+    if page_id < 0 || page_id >= pool[0].total_pages { return ht_kv_refuse_evict(EmStatus.range); }
+    if pool[0].refcounts[page_id] == 0 { return ht_kv_refuse_evict(EmStatus.missing); } // mutant: equivalent (refcounts >= 0 by #requires)
+    rem := pool[0].refcounts[page_id] - 1;
+    pool[0].refcounts[page_id] = rem;
+    if rem == 0 {
+        pool[0].free_count += 1;
+        pool[0].live_count -= 1;
+        return Result(bool, EmStatus).{ok = true};
+    }
+    return Result(bool, EmStatus).{ok = false};
 }
 
 // ---- O(log K) hull-v2 KV-cache acceleration for loaded exec-vm-v1 dense models ----
@@ -324,7 +472,10 @@ HtAttnCache :: struct {
 
 // Initialize a hull-v2 attention cache for a loaded EvModel using caller-allocated node/value pools.
 // Each head gets `per_head_cap` distinct-key slots in `nodes_pool` and `per_head_cap * 4` f64s in `vals_pool`.
-ev_hull_cache_init :: (m: EvModel, heads_buf: []HtAttnHead, nodes_pool: []HtNode, vals_pool: []f64, per_head_cap: int) -> EvStatus #effects(all) {
+ev_hull_cache_init :: (m: EvModel, heads_buf: []HtAttnHead, nodes_pool: []HtNode, vals_pool: []f64, per_head_cap: int) -> EvStatus
+    #effects(reads, writes, traps)
+    #ensures(result != EvStatus.ok || (m.status == EvStatus.ok && per_head_cap >= 1 && heads_buf.count >= m.n_heads))
+{
     if m.status != EvStatus.ok { return m.status; }
     if per_head_cap < 1 || heads_buf.count < m.n_heads { return EvStatus.capacity; }
     if nodes_pool.count < m.n_heads * per_head_cap || vals_pool.count < m.n_heads * per_head_cap * EV_HEAD_VALUES_MAX {
@@ -347,7 +498,10 @@ ev_hull_cache_init :: (m: EvModel, heads_buf: []HtAttnHead, nodes_pool: []HtNode
 
 // Append one token residual vector to the hull-v2 KV cache by running EVERY head's loaded
 // dense W_K and W_V projections and indexing the projected key into that head's AVL hull tree.
-ev_hull_append :: (m: EvModel, cache: []HtAttnCache, tok: []f64) -> EvStatus #effects(all) {
+ev_hull_append :: (m: EvModel, cache: []HtAttnCache, tok: []f64) -> EvStatus
+    #effects(all)
+    #ensures(result != EvStatus.ok || (cache.count >= 1 && cache[0].tokens == old(ifx cache.count < 1 then 0 else cache[0].tokens) + 1))
+{
     if m.status != EvStatus.ok { return m.status; }
     if cache.count < 1 || tok.count < m.width || cache[0].heads.count < m.n_heads { return EvStatus.capacity; }
     D := m.width;
@@ -448,7 +602,10 @@ ev_hull_append :: (m: EvModel, cache: []HtAttnCache, tok: []f64) -> EvStatus #ef
 // Pure dense-matmul transformer forward pass with O(log K) hull-v2 parabolic attention
 // and O(1) uniform prefix-sum heads. Every weight matrix (W_Q, W_K, W_V, W_O, W_up,
 // W_gate, W_down, W_out) runs through loaded dense F64 weights; zero interpreter fallback.
-ev_hull_forward_token :: (m: EvModel, inputs: []f64, cache: []HtAttnCache, out_residual: []f64, out_readout: []f64, exec: EvExecArena, overlap: bool) -> EvStatus #effects(all) {
+ev_hull_forward_token :: (m: EvModel, inputs: []f64, cache: []HtAttnCache, out_residual: []f64, out_readout: []f64, exec: EvExecArena, overlap: bool) -> EvStatus
+    #effects(all)
+    #ensures(result != EvStatus.ok || (!overlap && cache.count >= 1 && cache[0].tokens == old(ifx cache.count < 1 then 0 else cache[0].tokens)))
+{
     if m.status != EvStatus.ok { return m.status; }
     if overlap { return EvStatus.alias; }
     D := m.width;
@@ -598,23 +755,6 @@ ev_hull_forward_token :: (m: EvModel, inputs: []f64, cache: []HtAttnCache, out_r
 }
 
 // ---- Tests (AVL invariants, linear-scan parity, wide segmented keys, EvModel hull parity) ----
-
-// Verify BST ordering, exact heights, and AVL balance factor in [-1, +1] at every node.
-ht_verify_avl :: (t: HtTree) -> bool #effects(all) {
-    if t.root == HT_NULL { return t.count == 0; }
-    for i: 0..<t.count {
-        n := t.nodes[i];
-        hl := ht_height(t.nodes, n.left);
-        hr := ht_height(t.nodes, n.right);
-        want_h := 1 + ifx hl > hr then hl else hr; // mutant: equivalent (when hl == hr both branches yield the same height)
-        if n.height != want_h { return false; }
-        bf := hl - hr;
-        if bf < -1 || bf > 1 { return false; }
-        if n.left != HT_NULL && t.nodes[n.left].key >= n.key { return false; }
-        if n.right != HT_NULL && t.nodes[n.right].key <= n.key { return false; }
-    }
-    return true;
-}
 
 #test "AVL tree handles all 4 rotation cases (LL, RR, LR, RL), overwrites, and exact bounds" {
     buf: [16]HtNode;
@@ -1291,4 +1431,57 @@ ht_verify_avl :: (t: HtTree) -> bool #effects(all) {
     weights[mf.layers[0].w_offset + 1] = 0.0;
     weights[mf.layers[0].w_offset + Uf * Df + 1] = 2.0;
     #assert ev_hull_forward_token(mf, in_ov[..], cache[..], res_h[..], ro1[..], ex_cs, false) == EvStatus.number;
+}
+
+#test "KV-page pool allocation, shared-prefix fork, and eviction conserve total page accounting" {
+    pool: [1]HtKvPagePool;
+    #assert ht_kv_free_count(pool[0..<0]) == 0;
+    #assert ht_kv_pool_init(pool[0..<0], 4) == EmStatus.capacity;
+    #assert ht_kv_pool_init(pool[..], -1) == EmStatus.capacity;
+    #assert ht_kv_pool_init(pool[..], HT_KV_MAX_PAGES + 1) == EmStatus.capacity;
+    #assert ht_kv_pool_init(pool[..], 0) == EmStatus.ok && ht_kv_pool_init(pool[..], HT_KV_MAX_PAGES) == EmStatus.ok;
+    #assert ht_kv_pool_init(pool[..], 3) == EmStatus.ok;
+
+    // Allocate all 3 pages; 4th refuses with capacity while conserving counts
+    p0 := ht_kv_alloc_page(pool[..]) or_else -1;
+    p1 := ht_kv_alloc_page(pool[..]) or_else -1;
+    p2 := ht_kv_alloc_page(pool[..]) or_else -1;
+    #assert p0 == 0 && p1 == 1 && p2 == 2;
+    #assert is_err(ht_kv_alloc_page(pool[..])) && ht_kv_free_count(pool[..]) == 0 && pool[0].live_count == 3;
+
+    // Fork shared prefix on page 0 once and page 1 twice -> refcounts become 2 and 3; free/live unchanged!
+    #assert (ht_kv_fork_prefix(pool[..], 0) or_else 0) == 2;
+    #assert !(ht_kv_evict_page(pool[..], 0) or_else true) && pool[0].refcounts[0] == 1;
+    #assert (ht_kv_fork_prefix(pool[..], 1) or_else 0) == 2;
+    #assert (ht_kv_fork_prefix(pool[..], 1) or_else 0) == 3;
+    #assert ht_kv_free_count(pool[..]) == 0 && pool[0].live_count == 3;
+
+    // Out-of-bounds fork/evict refused as range (including exact HT_KV_MAX_PAGES full-array boundary!)
+    #assert is_err(ht_kv_fork_prefix(pool[..], -1)) && is_err(ht_kv_fork_prefix(pool[..], 3));
+    #assert is_err(ht_kv_evict_page(pool[..], -1)) && is_err(ht_kv_evict_page(pool[..], 3));
+    pool64: [1]HtKvPagePool;
+    #assert ht_kv_pool_init(pool64[..], HT_KV_MAX_PAGES) == EmStatus.ok;
+    #assert is_err(ht_kv_fork_prefix(pool64[..], HT_KV_MAX_PAGES));
+    #assert is_err(ht_kv_evict_page(pool64[..], HT_KV_MAX_PAGES));
+
+    // Evict page 0 (refcount 1 -> 0, freed == true); re-evict or fork free page 0 refused as missing!
+    #assert (ht_kv_evict_page(pool[..], 0) or_else false) && ht_kv_free_count(pool[..]) == 1 && pool[0].live_count == 2;
+    #assert is_err(ht_kv_evict_page(pool[..], 0)) && is_err(ht_kv_fork_prefix(pool[..], 0));
+
+    // Evict shared prefix page 1 three times: first two return ok=false (still shared), third returns ok=true!
+    #assert !(ht_kv_evict_page(pool[..], 1) or_else true) && pool[0].refcounts[1] == 2 && pool[0].live_count == 2;
+    #assert !(ht_kv_evict_page(pool[..], 1) or_else true) && pool[0].refcounts[1] == 1 && pool[0].live_count == 2;
+    #assert (ht_kv_evict_page(pool[..], 1) or_else false) && pool[0].refcounts[1] == 0 && ht_kv_free_count(pool[..]) == 2 && pool[0].live_count == 1;
+
+    // Re-alloc picks lowest free slot 0, then slot 1
+    #assert (ht_kv_alloc_page(pool[..]) or_else -1) == 0;
+    #assert (ht_kv_alloc_page(pool[..]) or_else -1) == 1;
+
+    // Direct invariant negative coverage on ht_kv_pool_valid (each guard isolated!)
+    ok_p := pool[0]; #assert ht_kv_pool_valid(ok_p);
+    bad_p := ok_p; bad_p.total_pages = -1; bad_p.free_count = -1; bad_p.live_count = 0; #assert !ht_kv_pool_valid(bad_p);
+    bad_p = ok_p;  bad_p.total_pages = HT_KV_MAX_PAGES + 1; bad_p.free_count = HT_KV_MAX_PAGES + 1; bad_p.live_count = 0; #assert !ht_kv_pool_valid(bad_p);
+    bad_p = ok_p;  bad_p.free_count = 1; #assert !ht_kv_pool_valid(bad_p);
+    bad_p = ok_p;  bad_p.refcounts[0] = -1; #assert !ht_kv_pool_valid(bad_p);
+    bad_p = ok_p;  bad_p.refcounts[0] = 0; #assert !ht_kv_pool_valid(bad_p);
 }

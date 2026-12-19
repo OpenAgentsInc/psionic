@@ -145,10 +145,42 @@ TmParsedManifest :: struct {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level Helpers (Lexicographical compare, Hex, Decimal, Streaming SHA-256)
+// Low-level Helpers & Contract Observers
 // ---------------------------------------------------------------------------
 
-tm_str_cmp :: (a: string, b: string) -> int #effects(all) {
+tm_format_valid :: (fmt: u8) -> bool #effects(computes) {
+  return fmt == TM_FMT_GGUF_V3 || fmt == TM_FMT_SAFETENSORS;
+}
+
+tm_range_valid :: (offset: int, bytes: int, limit: int) -> bool #export_c #effects(computes, traps) {
+  if offset < 0 || bytes < 0 || offset > limit { return false; }
+  return bytes <= limit - offset;
+}
+
+tm_digest32_nonzero :: (d: [32] u8) -> bool #effects(computes, traps) {
+  for i: 0..<32 {
+    if d[i] != 0 { return true; }
+  }
+  return false;
+}
+
+tm_digest32_slice_nonzero :: (d: [] const u8) -> bool #effects(computes, reads, traps) {
+  if d.count != 32 { return false; }
+  for i: 0..<32 {
+    if d[i] != 0 { return true; }
+  }
+  return false;
+}
+
+tm_digest32_matches_slice :: (a: [32] u8, b: [] const u8) -> bool #effects(computes, reads, traps) {
+  if b.count != 32 { return false; }
+  for i: 0..<32 {
+    if a[i] != b[i] { return false; }
+  }
+  return true;
+}
+
+tm_str_cmp :: (a: string, b: string) -> int #effects(computes, reads, traps) {
   n := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (when a.count == b.count both branches equal a.count)
   for i: 0..<n {
     if a[i] < b[i] { return -1; }
@@ -159,10 +191,37 @@ tm_str_cmp :: (a: string, b: string) -> int #effects(all) {
   return 0;
 }
 
-tm_name_ok :: (s: string) -> bool #effects(all) {
+tm_name_ok :: (s: string) -> bool #effects(computes, reads, traps) {
   if s.count < 1 || s.count > TM_NAME_MAX { return false; }
   for c: s {
     if c < 33 || c > 126 || c == '\\' { return false; }
+  }
+  return true;
+}
+
+tm_parsed_tensors_valid :: (tensors: [] const TmTensor, count: int) -> bool #effects(computes, reads, traps) {
+  if count < 0 || count > tensors.count { return false; }
+  for i: 0..<count {
+    t := tensors[i];
+    if !tm_name_ok(t.name) || t.offset < 0 || t.offset > TM_FILE_MAX || t.bytes < 0 || t.bytes > TM_FILE_MAX {
+      return false;
+    }
+    if i > 0 && tm_str_cmp(tensors[i - 1].name, t.name) >= 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+tm_file_ranges_valid :: (tensors: [] const TmTensor, count: int, data_offset: int, file_bytes: int) -> bool #effects(computes, reads, traps) {
+  if !tm_parsed_tensors_valid(tensors, count) || data_offset < 0 || file_bytes < 0 {
+    return false;
+  }
+  for i: 0..<count {
+    t := tensors[i];
+    if t.file_begin < data_offset || !tm_range_valid(t.file_begin, t.bytes, file_bytes) || t.file_end != t.file_begin + t.bytes {
+      return false;
+    }
   }
   return true;
 }
@@ -223,7 +282,7 @@ tm_sha256_str :: (st: [] u8, s: string) #effects(all) {
   }
 }
 
-tm_hex_nibble :: (c: u8) -> int #effects(all) {
+tm_hex_nibble :: (c: u8) -> int #effects(computes, traps) {
   if c >= '0' && c <= '9' { return cast(int) (c - '0'); }
   if c >= 'a' && c <= 'f' { return cast(int) (c - 'a') + 10; }
   return -1;
@@ -279,7 +338,7 @@ tm_write_u64 :: (out: [] u8, pos: int, v: int) -> int #effects(all) {
 
 TmIntParsed :: struct { ok: bool; value: int; }
 
-tm_parse_nonneg_int :: (s: string, max_val: int) -> TmIntParsed #effects(all) {
+tm_parse_nonneg_int :: (s: string, max_val: int) -> TmIntParsed #effects(computes, reads, traps) {
   if s.count < 1 { return TmIntParsed.{}; }
   if s.count > 1 && s[0] == '0' { return TmIntParsed.{}; }
   val := 0;
@@ -297,7 +356,7 @@ tm_parse_nonneg_int :: (s: string, max_val: int) -> TmIntParsed #effects(all) {
 // Dtype Tables (GGUF GGML 0..43 & Safetensors 1..15)
 // ---------------------------------------------------------------------------
 
-tm_st_dtype_from_str :: (s: string) -> u8 #effects(all) {
+tm_st_dtype_from_str :: (s: string) -> u8 #effects(computes, reads) {
   if s == "F64"     { return TM_ST_F64; }
   if s == "F32"     { return TM_ST_F32; }
   if s == "F16"     { return TM_ST_F16; }
@@ -316,7 +375,7 @@ tm_st_dtype_from_str :: (s: string) -> u8 #effects(all) {
   return 0;
 }
 
-tm_st_dtype_name :: (dt: u8) -> string #effects(all) {
+tm_st_dtype_name :: (dt: u8) -> string #effects(computes) {
   if dt == TM_ST_F64     { return "F64"; }
   if dt == TM_ST_F32     { return "F32"; }
   if dt == TM_ST_F16     { return "F16"; }
@@ -335,7 +394,7 @@ tm_st_dtype_name :: (dt: u8) -> string #effects(all) {
   return "";
 }
 
-tm_st_dtype_width :: (dt: u8) -> int #effects(all) {
+tm_st_dtype_width :: (dt: u8) -> int #effects(computes) {
   if dt == TM_ST_F64 || dt == TM_ST_I64 || dt == TM_ST_U64 { return 8; }
   if dt == TM_ST_F32 || dt == TM_ST_I32 || dt == TM_ST_U32 { return 4; }
   if dt == TM_ST_F16 || dt == TM_ST_BF16 || dt == TM_ST_I16 || dt == TM_ST_U16 { return 2; }
@@ -387,7 +446,7 @@ tm_sort_tensors :: (arr: [] TmTensor, n: int) #effects(all) {
 // 1. GGUF v3 Header Inspection & Canonical Metadata Digest
 // ---------------------------------------------------------------------------
 
-tm_gguf_is_sig_key :: (k: string) -> bool #effects(all) {
+tm_gguf_is_sig_key :: (k: string) -> bool #effects(computes, reads) {
   return k == TM_GGUF_KEY_MANIFEST || k == TM_GGUF_KEY_SIG;
 }
 
@@ -448,7 +507,11 @@ tm_inspect_gguf_header :: (
   out_meta_sha32: [] u8,
   out_embed_manifest: [] u8,
   out_embed_sig: [] u8
-) -> TmInspectResult #export_c #effects(all) {
+) -> TmInspectResult
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (result.format == TM_FMT_GGUF_V3 && result.alignment >= 1 && (result.tensor_count == 0 || result.data_offset >= 24) && tm_digest32_slice_nonzero(out_meta_sha32) && tm_file_ranges_valid(out_tensors, result.tensor_count, result.data_offset, file_bytes)))
+{
   if out_meta_sha32.count != 32 { return TmInspectResult.{status = TmStatus.invalid_arg}; }
   r := pg_read(header, file_bytes, meta_work, meta_tmp, pg_t, pg_tmp, false);
   if r.status != PgStatus.ok {
@@ -596,7 +659,7 @@ tm_st_parse_tensor :: (j: [] Json, name: string) -> TmStParsedTensor #effects(al
   return TmStParsedTensor.{status = TmStatus.ok, tensor = tt};
 }
 
-tm_st_hdr_len_ok :: (hdr_len_u64: u64, hdr_buf_count: int) -> bool #effects(all) {
+tm_st_hdr_len_ok :: (hdr_len_u64: u64, hdr_buf_count: int) -> bool #effects(computes, traps) {
   return hdr_len_u64 >= 2 && hdr_len_u64 <= cast(u64) TM_ST_HEADER_MAX && hdr_len_u64 <= cast(u64) (hdr_buf_count - 8);
 }
 
@@ -605,7 +668,11 @@ tm_inspect_safetensors_header :: (
   file_bytes: int,
   out_tensors: [] TmTensor,
   out_meta_sha32: [] u8
-) -> TmInspectResult #export_c #effects(all) {
+) -> TmInspectResult
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (result.format == TM_FMT_SAFETENSORS && result.tensor_count >= 1 && result.alignment == 1 && tm_range_valid(8, result.data_offset - 8, header.count) && tm_digest32_slice_nonzero(out_meta_sha32) && tm_file_ranges_valid(out_tensors, result.tensor_count, result.data_offset, file_bytes)))
+{
   if out_meta_sha32.count != 32 { return TmInspectResult.{status = TmStatus.invalid_arg}; }
   if file_bytes > TM_FILE_MAX || header.count < 10 || header.count > file_bytes {
     return TmInspectResult.{status = TmStatus.format};
@@ -683,7 +750,11 @@ tm_inspect_safetensors_header :: (
 }
 
 // Convenience helper: hash every tensor's byte range inside an in-memory file buffer.
-tm_hash_tensors_mem :: (file: [] u8, tensors: [] TmTensor, count: int) -> TmStatus #export_c #effects(all) {
+tm_hash_tensors_mem :: (file: [] u8, tensors: [] TmTensor, count: int) -> TmStatus
+  #export_c
+  #effects(all)
+  #ensures(result != TmStatus.ok || (count >= 0 && count <= tensors.count))
+{
   if count < 0 || count > tensors.count { return TmStatus.invalid_arg; }
   for i: 0..<count {
     t := tensors[i];
@@ -708,7 +779,11 @@ tm_serialize_body :: (
   count: int,
   out_buf: [] u8,
   out_root32: [] u8
-) -> TmSerResult #export_c #effects(all) {
+) -> TmSerResult
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (tm_format_valid(format) && result.body_len > 0 && result.total_len > result.body_len && result.total_len <= out_buf.count && tm_digest32_slice_nonzero(out_root32)))
+{
   if (format != TM_FMT_GGUF_V3 && format != TM_FMT_SAFETENSORS) ||
      metadata_sha32.count != 32 || out_root32.count != 32 ||
      count < 0 || count > tensors.count {
@@ -799,7 +874,7 @@ tm_verify_ed25519 :: (root32: [] u8, pk32: [] u8, sig64: [] u8) -> bool #export_
   return ed25519_verify(sig64, msg[..], pk32);
 }
 
-tm_alg_name :: (alg: u8) -> string #effects(all) {
+tm_alg_name :: (alg: u8) -> string #effects(computes) {
   if alg == TM_ALG_ED25519    { return "ed25519"; }
   if alg == TM_ALG_MLDSA65    { return "ml-dsa-65"; }
   if alg == TM_ALG_SLHDSA128S { return "slh-dsa-sha2-128s"; }
@@ -807,7 +882,7 @@ tm_alg_name :: (alg: u8) -> string #effects(all) {
   return "";
 }
 
-tm_alg_from_name :: (s: string) -> u8 #effects(all) {
+tm_alg_from_name :: (s: string) -> u8 #effects(computes, reads) {
   if s == "ed25519"           { return TM_ALG_ED25519; }
   if s == "ml-dsa-65"         { return TM_ALG_MLDSA65; }
   if s == "slh-dsa-sha2-128s" { return TM_ALG_SLHDSA128S; }
@@ -815,14 +890,14 @@ tm_alg_from_name :: (s: string) -> u8 #effects(all) {
   return TM_ALG_NONE;
 }
 
-tm_alg_pk_bytes :: (alg: u8) -> int #effects(all) {
+tm_alg_pk_bytes :: (alg: u8) -> int #effects(computes) {
   if alg == TM_ALG_ED25519    { return 32; }
   if alg == TM_ALG_MLDSA65    { return TM_MLDSA65_PK_BYTES; }
   if alg == TM_ALG_SLHDSA128S || alg == TM_ALG_SLHDSA128F { return 32; }
   return 0;
 }
 
-tm_alg_sig_bytes :: (alg: u8) -> int #effects(all) {
+tm_alg_sig_bytes :: (alg: u8) -> int #effects(computes) {
   if alg == TM_ALG_ED25519    { return 64; }
   if alg == TM_ALG_MLDSA65    { return TM_MLDSA65_SIG_BYTES; }
   if alg == TM_ALG_SLHDSA128S { return TM_SLH128S_SIG_BYTES; }
@@ -848,7 +923,7 @@ tm_append_sig_line :: (alg: u8, pk: [] u8, sig: [] u8, out_buf: [] u8, pos: int)
 
 TmLineSpan :: struct { ok: bool; start: int; end: int; next: int; }
 
-tm_next_line :: (text: [] u8, at: int) -> TmLineSpan #effects(all) {
+tm_next_line :: (text: [] u8, at: int) -> TmLineSpan #effects(computes, reads, traps) {
   if at < 0 { return TmLineSpan.{}; }
   i := at;
   while i < text.count && text[i] != '\n' { i += 1; }
@@ -858,7 +933,7 @@ tm_next_line :: (text: [] u8, at: int) -> TmLineSpan #effects(all) {
 
 TmTokSpan :: struct { ok: bool; start: int; end: int; next: int; }
 
-tm_next_tok :: (line: string, at: int) -> TmTokSpan #effects(all) {
+tm_next_tok :: (line: string, at: int) -> TmTokSpan #effects(computes, reads, traps) {
   if at < 0 || at >= line.count || line[at] == ' ' { return TmTokSpan.{}; }
   i := at;
   while i < line.count && line[i] != ' ' { i += 1; }
@@ -885,7 +960,11 @@ tm_parse_dims :: (tok: string, rank: int, dims: [] int) -> bool #effects(all) {
   return true;
 }
 
-tm_parse_manifest :: (text: [] u8, out_tensors: [] TmTensor) -> TmParsedManifest #export_c #effects(all) {
+tm_parse_manifest :: (text: [] u8, out_tensors: [] TmTensor) -> TmParsedManifest
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (tm_format_valid(result.format) && result.sig_count >= 1 && result.sig_count <= 2 && tm_digest32_nonzero(result.manifest_root) && tm_parsed_tensors_valid(out_tensors, result.tensor_count)))
+{
   // Line 1: version header
   ln := tm_next_line(text, 0);
   if !ln.ok || cast(string) text[ln.start..<ln.end] != TM_VERSION_LINE {
@@ -1045,7 +1124,11 @@ tm_verify_manifest_ed25519 :: (
   text: [] u8,
   trusted_pk32: [] u8,
   out_tensors: [] TmTensor
-) -> TmParsedManifest #export_c #effects(all) {
+) -> TmParsedManifest
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (result.has_ed25519 && tm_digest32_matches_slice(result.ed25519_pk, trusted_pk32) && tm_digest32_nonzero(result.manifest_root) && tm_parsed_tensors_valid(out_tensors, result.tensor_count)))
+{
   if trusted_pk32.count != 32 { return TmParsedManifest.{status = TmStatus.invalid_arg}; }
   p := tm_parse_manifest(text, out_tensors);
   if p.status != TmStatus.ok { return p; }
@@ -1107,7 +1190,11 @@ tm_verify_file_mem :: (
   actual_t: [] TmTensor,
   scratch_embed: [] u8,
   out_root32: [] u8
-) -> TmStatus #export_c #effects(all) {
+) -> TmStatus
+  #export_c
+  #effects(all)
+  #ensures(result != TmStatus.ok || (trusted_pk32.count == 32 && tm_digest32_slice_nonzero(out_root32)))
+{
   if trusted_pk32.count != 32 || out_root32.count != 32 { return TmStatus.invalid_arg; }
   is_gguf := file.count >= 4 && file[0] == 'G' && file[1] == 'G' && file[2] == 'U' && file[3] == 'F';
   actual_meta: [32] u8;
@@ -1199,7 +1286,11 @@ tm_gguf_embed_header :: (
   pg_t: [] PgTensor,
   pg_tmp: [] PgTensor,
   out_header: [] u8
-) -> TmEmbedResult #export_c #effects(all) {
+) -> TmEmbedResult
+  #export_c
+  #effects(all)
+  #ensures(result.status != TmStatus.ok || (result.header_len >= 24 && result.header_len <= out_header.count && result.old_data_offset >= 0 && file_bytes >= 24))
+{
   if manifest_val.count == 0 || sig_val.count == 0 {
     return TmEmbedResult.{status = TmStatus.invalid_arg};
   }
@@ -2074,4 +2165,41 @@ tm_binding_v2_digest :: (
   #assert sha256_update_checked(st_r[..], big[0..<1048576], false) == SHA_OK;
   #assert sha256_update_checked(st_r[..], big[1048576..<1048577], false) == SHA_OK;
   #assert sha256_final_checked(st_r[..], d_ref[..], false) == SHA_OK && cb_ct_equal(d_big[..], d_ref[..]) == CB_MAX64;
+}
+
+#test "manifest contract observer predicates cover every boundary and failure clause" {
+  #assert tm_format_valid(TM_FMT_GGUF_V3) && tm_format_valid(TM_FMT_SAFETENSORS) && !tm_format_valid(0) && !tm_format_valid(3);
+  #assert tm_range_valid(0, 0, 0) && tm_range_valid(10, 5, 15) && tm_range_valid(15, 0, 15);
+  #assert !tm_range_valid(-1, 0, 10) && !tm_range_valid(0, -1, 10) && !tm_range_valid(11, 0, 10) && !tm_range_valid(6, 5, 10) && !tm_range_valid(0, 0, -1);
+
+  z32: [32] u8;
+  #assert !tm_digest32_nonzero(z32) && !tm_digest32_slice_nonzero(z32[..]) && !tm_digest32_slice_nonzero(z32[0..<31]);
+  d_first := z32; d_first[0] = 1;
+  d_last  := z32; d_last[31] = 1;
+  #assert tm_digest32_nonzero(d_first) && tm_digest32_nonzero(d_last);
+  #assert tm_digest32_slice_nonzero(d_first[..]) && tm_digest32_slice_nonzero(d_last[..]) && !tm_digest32_slice_nonzero(d_first[0..<31]);
+  #assert tm_digest32_matches_slice(d_first, d_first[..]) && !tm_digest32_matches_slice(d_first, d_first[0..<31]);
+  #assert !tm_digest32_matches_slice(d_first, z32[..]) && !tm_digest32_matches_slice(d_last, z32[..]);
+
+  ts := [2] TmTensor.[
+    TmTensor.{name = "a", offset = 0, bytes = 4, file_begin = 64, file_end = 68},
+    TmTensor.{name = "b", offset = 4, bytes = 8, file_begin = 68, file_end = 76}
+  ];
+  #assert tm_parsed_tensors_valid(ts[..], 0) && tm_parsed_tensors_valid(ts[..], 2);
+  #assert !tm_parsed_tensors_valid(ts[..], -1) && !tm_parsed_tensors_valid(ts[..], 3);
+  tb := ts; tb[0].name = ""; #assert !tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].offset = -1; #assert !tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].offset = TM_FILE_MAX; #assert tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].offset = TM_FILE_MAX + 1; #assert !tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].bytes = -1; #assert !tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].bytes = TM_FILE_MAX; #assert tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[0].bytes = TM_FILE_MAX + 1; #assert !tm_parsed_tensors_valid(tb[..], 1);
+  tb = ts; tb[1].name = "a"; #assert !tm_parsed_tensors_valid(tb[..], 2);
+  tb = ts; tb[0].name = "z"; #assert !tm_parsed_tensors_valid(tb[..], 2);
+
+  #assert tm_file_ranges_valid(ts[..], 0, 64, 60) && tm_file_ranges_valid(ts[..], 0, 0, 0) && tm_file_ranges_valid(ts[..], 2, 64, 76);
+  #assert !tm_file_ranges_valid(ts[..], -1, 64, 76) && !tm_file_ranges_valid(ts[..], 2, -1, 76) && !tm_file_ranges_valid(ts[..], 0, 0, -1) && !tm_file_ranges_valid(ts[..], 2, 77, 76);
+  tb = ts; tb[0].file_begin = 63; tb[0].file_end = 67; #assert !tm_file_ranges_valid(tb[..], 2, 64, 76);
+  tb = ts; tb[1].file_end = 77; #assert !tm_file_ranges_valid(tb[..], 2, 64, 76);
+  tb = ts; tb[1].bytes = 9; tb[1].file_end = 77; #assert !tm_file_ranges_valid(tb[..], 2, 64, 76);
 }

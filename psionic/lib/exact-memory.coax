@@ -102,11 +102,13 @@ EM_VALUE_MAX :: 2147483647;
 // Key k sits at the point (2k, -k*k); query q is the direction (q, 1).
 // Their dot product is q*q - (k-q)*(k-q), so the match k = q scores highest
 // by at least 1 over every other integer key.
-em_score :: (k:int,q:int)->int #effects(all) {return 2*k*q-k*k;}
+em_score :: (k:int,q:int)->int #effects(computes,traps) {return 2*k*q-k*k;}
 // book:end score
 
 // book:begin read
-em_read :: (keys:[]int,values:[]int,count:int,q:int)->EmRead #export_c #effects(all) {
+em_read :: (keys:[]int,values:[]int,count:int,q:int)->EmRead #export_c #effects(computes,reads,traps)
+    #ensures(result.status!=EmStatus.ok || (result.position>=0 && result.position<count && keys[result.position]==q && values[result.position]==result.value))
+{
     if count<0 || count>keys.count || count>values.count {return EmRead.{status=EmStatus.capacity};}
     if q< -EM_KEY_MAX || q>EM_KEY_MAX {return EmRead.{status=EmStatus.range};}
     for t:0..<count {if keys[t]< -EM_KEY_MAX || keys[t]>EM_KEY_MAX {return EmRead.{status=EmStatus.range};}}
@@ -123,12 +125,16 @@ em_read :: (keys:[]int,values:[]int,count:int,q:int)->EmRead #export_c #effects(
 // book:begin sum
 // Equal scores give every earlier position the same weight 1/t, so attention
 // returns the mean; the mean times t is the running sum, exact as a fraction.
-em_mean :: (values:[]int,count:int)->EmSum #export_c #effects(all) {
+em_mean :: (values:[]int,count:int)->EmSum #export_c #effects(computes,reads,traps)
+    #ensures(result.status!=EmStatus.ok || (result.denominator==count && result.numerator>= -EM_VALUE_MAX && result.numerator<=EM_VALUE_MAX))
+{
     if count<1 || count>values.count {return EmSum.{status=EmStatus.capacity};}
     n:=0;for t:0..<count {n+=values[t];if n< -EM_VALUE_MAX || n>EM_VALUE_MAX {return EmSum.{status=EmStatus.range};}}
     return EmSum.{numerator=n,denominator=count};
 }
-em_prefix_sums :: (values:[]int,sums:[]int)->EmStatus #export_c #effects(all) {
+em_prefix_sums :: (values:[]int,sums:[]int)->EmStatus #export_c #effects(reads,writes,traps)
+    #ensures(result!=EmStatus.ok || (sums.count>=values.count && values.count<=256))
+{
     stage:[256]int;if sums.count<values.count || values.count>256 {return EmStatus.capacity;}
     for t:0..<values.count {
         m:=em_mean(values,t+1);if m.status!=EmStatus.ok {return m.status;}
@@ -171,7 +177,9 @@ em_pass :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,value
     for i:0..<s.outputs {outputs[i]=stage_out[i];}
     return result;
 }
-em_run :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,values:[]int,overlap:bool)->TmResult #export_c #effects(all) {
+em_run :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,values:[]int,overlap:bool)->TmResult #export_c #effects(all)
+    #ensures(result.status!=TmStatus.ok || (result.steps>=1 && result.steps<=budget && !overlap))
+{
     admitted:=tm_admit(program);if admitted!=TmStatus.ok {return TmResult.{status=admitted};}
     if budget<1 || budget>TM_STEPS_MAX {return TmResult.{status=TmStatus.budget};}
     if outputs.count<1 {return TmResult.{status=TmStatus.capacity};}
@@ -181,3 +189,129 @@ em_run :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,values
     return em_pass(program,budget,trace,outputs,keys,values,true);
 }
 // book:end run
+
+// ---- Exact-memory transactional store arena (allocation, checkpoint, rollback) ----
+
+EM_ARENA_CAP :: 64;
+
+EmArena :: struct {
+    keys:[EM_ARENA_CAP]int;
+    values:[EM_ARENA_CAP]int;
+    used:int;
+    cap:int;
+    has_ckpt:bool;
+    ckpt_used:int;
+    rollbacks:int;
+}
+
+em_arena_used :: (m:[]const EmArena)->int #effects(computes,reads,traps) {
+    if m.count<1 {return 0;}
+    return m[0].used;
+}
+
+em_arena_valid :: (a:EmArena)->bool #effects(computes,traps) {
+    if a.used<0 || a.used>a.cap || a.cap>EM_ARENA_CAP || a.rollbacks<0 {return false;}
+    if a.has_ckpt && (a.ckpt_used<0 || a.ckpt_used>a.used) {return false;}
+    for i:0..<a.used {
+        if a.keys[i]< -EM_KEY_MAX || a.keys[i]>EM_KEY_MAX {return false;}
+    }
+    return true;
+}
+
+em_arena_refuse :: (st:EmStatus)->Result(int,EmStatus) #effects(computes) #refusal_only {
+    return Result(int,EmStatus).{err=st};
+}
+
+em_arena_init :: (m:[]EmArena,cap:int)->EmStatus #export_c #effects(reads,writes,traps)
+    #ensures(result!=EmStatus.ok || (m.count>=1 && em_arena_valid(m[0]) && em_arena_used(m)==0 && m[0].cap==cap && !m[0].has_ckpt && m[0].rollbacks==0))
+{
+    if m.count<1 || cap<0 || cap>EM_ARENA_CAP {return EmStatus.capacity;}
+    m[0]=EmArena.{cap=cap};
+    return EmStatus.ok;
+}
+
+em_arena_alloc_write :: (m:[]EmArena,k:int,v:int)->Result(int,EmStatus)
+    #effects(reads,writes,traps)
+    #requires(m.count>=1 && em_arena_valid(m[0]))
+    #ensures(em_arena_valid(m[0]))
+    #ensures(is_err(result) || (em_arena_used(m)==old(em_arena_used(m))+1 && (result or_else -1)==old(em_arena_used(m)) && em_read(m[0].keys[..],m[0].values[..],m[0].used,k).status==EmStatus.ok && em_read(m[0].keys[..],m[0].values[..],m[0].used,k).value==v))
+    #ensures(is_ok(result) || (em_arena_used(m)==old(em_arena_used(m)) && m[0].rollbacks==old(m[0].rollbacks)))
+{
+    if k< -EM_KEY_MAX || k>EM_KEY_MAX {return em_arena_refuse(EmStatus.range);}
+    if m[0].used>=m[0].cap {return em_arena_refuse(EmStatus.capacity);} // mutant: equivalent (used <= cap by #requires)
+    slot:=m[0].used;
+    m[0].keys[slot]=k;
+    m[0].values[slot]=v;
+    m[0].used=slot+1;
+    return Result(int,EmStatus).{ok=slot};
+}
+
+em_arena_checkpoint :: (m:[]EmArena)->EmStatus #export_c #effects(reads,writes,traps)
+    #requires(m.count>=1 && em_arena_valid(m[0]))
+    #ensures(em_arena_valid(m[0]) && result==EmStatus.ok && m[0].has_ckpt && m[0].ckpt_used==old(em_arena_used(m)) && em_arena_used(m)==old(em_arena_used(m)))
+{
+    m[0].has_ckpt=true;
+    m[0].ckpt_used=m[0].used;
+    return EmStatus.ok;
+}
+
+em_arena_rollback :: (m:[]EmArena)->EmStatus #export_c #effects(reads,writes,traps)
+    #requires(m.count>=1 && em_arena_valid(m[0]))
+    #ensures(em_arena_valid(m[0]))
+    #ensures(result!=EmStatus.ok || (old(m[0].has_ckpt) && em_arena_used(m)==old(m[0].ckpt_used) && m[0].rollbacks==old(m[0].rollbacks)+1))
+    #ensures(result==EmStatus.ok || (!old(m[0].has_ckpt) && em_arena_used(m)==old(em_arena_used(m)) && m[0].rollbacks==old(m[0].rollbacks)))
+{
+    if !m[0].has_ckpt {return EmStatus.missing;}
+    m[0].used=m[0].ckpt_used;
+    m[0].rollbacks+=1;
+    return EmStatus.ok;
+}
+
+#test "exact-memory arena allocation, checkpoint, and rollback restore pre-branch state" {
+    m:[1]EmArena;
+    #assert em_arena_used(m[0..<0])==0;
+    #assert em_arena_init(m[0..<0],4)==EmStatus.capacity;
+    #assert em_arena_init(m[..],-1)==EmStatus.capacity;
+    #assert em_arena_init(m[..],EM_ARENA_CAP+1)==EmStatus.capacity;
+    #assert em_arena_init(m[..],0)==EmStatus.ok && em_arena_init(m[..],EM_ARENA_CAP)==EmStatus.ok;
+    #assert em_arena_init(m[..],4)==EmStatus.ok;
+
+    // Rollback before checkpoint refuses cleanly
+    #assert em_arena_rollback(m[..])==EmStatus.missing && m[0].rollbacks==0;
+
+    // Range refusals on write leave arena untouched
+    #assert is_err(em_arena_alloc_write(m[..],EM_KEY_MAX+1,10));
+    #assert is_err(em_arena_alloc_write(m[..],-EM_KEY_MAX-1,10));
+    #assert (em_arena_alloc_write(m[..],EM_KEY_MAX,11) or_else -1)==0;
+    #assert (em_arena_alloc_write(m[..],-EM_KEY_MAX,22) or_else -1)==1;
+
+    // Save checkpoint at used==2, speculate 2 writes (overwriting EM_KEY_MAX and adding key 7), then roll back!
+    #assert em_arena_checkpoint(m[..])==EmStatus.ok && m[0].ckpt_used==2;
+    #assert (em_arena_alloc_write(m[..],EM_KEY_MAX,99) or_else -1)==2;
+    #assert (em_arena_alloc_write(m[..],7,77) or_else -1)==3;
+    // Capacity full at cap==4
+    #assert is_err(em_arena_alloc_write(m[..],8,88)) && em_arena_used(m[..])==4;
+    #assert em_read(m[0].keys[..],m[0].values[..],m[0].used,EM_KEY_MAX).value==99;
+    #assert em_read(m[0].keys[..],m[0].values[..],m[0].used,7).value==77;
+
+    // Rollback restores exact pre-branch values and refuses post-checkpoint keys!
+    #assert em_arena_rollback(m[..])==EmStatus.ok && em_arena_used(m[..])==2 && m[0].rollbacks==1;
+    #assert em_read(m[0].keys[..],m[0].values[..],m[0].used,EM_KEY_MAX).value==11;
+    #assert em_read(m[0].keys[..],m[0].values[..],m[0].used,-EM_KEY_MAX).value==22;
+    #assert em_read(m[0].keys[..],m[0].values[..],m[0].used,7).status==EmStatus.missing;
+
+    // Direct invariant negative coverage on em_arena_valid (each clause isolated!)
+    ok_a:=m[0]; #assert em_arena_valid(ok_a);
+    no_ck:=ok_a; no_ck.has_ckpt=false; no_ck.ckpt_used=-1; #assert em_arena_valid(no_ck);
+    bad_a:=ok_a; bad_a.cap=EM_ARENA_CAP+1; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.cap=EM_ARENA_CAP; bad_a.used=EM_ARENA_CAP; #assert em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.used=-1; bad_a.has_ckpt=false; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.used=5; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.rollbacks=-1; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.rollbacks=0; #assert em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.has_ckpt=true; bad_a.ckpt_used=-1; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.has_ckpt=true; bad_a.ckpt_used=3; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.has_ckpt=true; bad_a.ckpt_used=0; #assert em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.keys[0]=EM_KEY_MAX+1; #assert !em_arena_valid(bad_a);
+    bad_a=ok_a; bad_a.keys[1]=-EM_KEY_MAX-1; #assert !em_arena_valid(bad_a);
+}

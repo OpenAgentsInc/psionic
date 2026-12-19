@@ -41,7 +41,7 @@ testable.
 // Key k sits at the point (2k, -k*k); query q is the direction (q, 1).
 // Their dot product is q*q - (k-q)*(k-q), so the match k = q scores highest
 // by at least 1 over every other integer key.
-em_score :: (k:int,q:int)->int #effects(all) {return 2*k*q-k*k;}
+em_score :: (k:int,q:int)->int #effects(computes,traps) {return 2*k*q-k*k;}
 ```
 
 Keys are bounded to ±2²⁰, so every score fits in a 64-bit integer, and so does
@@ -55,7 +55,9 @@ query, is a typed refusal (`missing`), not an approximate answer.
 
 <!-- source: psionic/lib/exact-memory.coax read -->
 ```jai
-em_read :: (keys:[]int,values:[]int,count:int,q:int)->EmRead #export_c #effects(all) {
+em_read :: (keys:[]int,values:[]int,count:int,q:int)->EmRead #export_c #effects(computes,reads,traps)
+    #ensures(result.status!=EmStatus.ok || (result.position>=0 && result.position<count && keys[result.position]==q && values[result.position]==result.value))
+{
     if count<0 || count>keys.count || count>values.count {return EmRead.{status=EmStatus.capacity};}
     if q< -EM_KEY_MAX || q>EM_KEY_MAX {return EmRead.{status=EmStatus.range};}
     for t:0..<count {if keys[t]< -EM_KEY_MAX || keys[t]>EM_KEY_MAX {return EmRead.{status=EmStatus.range};}}
@@ -81,12 +83,16 @@ mean only approximately; chapter 233 measures where that stops being exact.
 ```jai
 // Equal scores give every earlier position the same weight 1/t, so attention
 // returns the mean; the mean times t is the running sum, exact as a fraction.
-em_mean :: (values:[]int,count:int)->EmSum #export_c #effects(all) {
+em_mean :: (values:[]int,count:int)->EmSum #export_c #effects(computes,reads,traps)
+    #ensures(result.status!=EmStatus.ok || (result.denominator==count && result.numerator>= -EM_VALUE_MAX && result.numerator<=EM_VALUE_MAX))
+{
     if count<1 || count>values.count {return EmSum.{status=EmStatus.capacity};}
     n:=0;for t:0..<count {n+=values[t];if n< -EM_VALUE_MAX || n>EM_VALUE_MAX {return EmSum.{status=EmStatus.range};}}
     return EmSum.{numerator=n,denominator=count};
 }
-em_prefix_sums :: (values:[]int,sums:[]int)->EmStatus #export_c #effects(all) {
+em_prefix_sums :: (values:[]int,sums:[]int)->EmStatus #export_c #effects(reads,writes,traps)
+    #ensures(result!=EmStatus.ok || (sums.count>=values.count && values.count<=256))
+{
     stage:[256]int;if sums.count<values.count || values.count>256 {return EmStatus.capacity;}
     for t:0..<values.count {
         m:=em_mean(values,t+1);if m.status!=EmStatus.ok {return m.status;}
@@ -138,7 +144,9 @@ em_pass :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,value
     for i:0..<s.outputs {outputs[i]=stage_out[i];}
     return result;
 }
-em_run :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,values:[]int,overlap:bool)->TmResult #export_c #effects(all) {
+em_run :: (program:[]TmOp,budget:int,trace:[]int,outputs:[]int,keys:[]int,values:[]int,overlap:bool)->TmResult #export_c #effects(all)
+    #ensures(result.status!=TmStatus.ok || (result.steps>=1 && result.steps<=budget && !overlap))
+{
     admitted:=tm_admit(program);if admitted!=TmStatus.ok {return TmResult.{status=admitted};}
     if budget<1 || budget>TM_STEPS_MAX {return TmResult.{status=TmStatus.budget};}
     if outputs.count<1 {return TmResult.{status=TmStatus.capacity};}
