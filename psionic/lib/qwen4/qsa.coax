@@ -30,6 +30,7 @@
 //      (`<= 2051` even at `n_kv = 1,048,576`) strictly increasing KV slot indices.
 //      Whenever `seq_len <= budget` (`<= 2048`), `sel_idx` equals 100% of `{0..pos_q}`.
 #load "types.coax";
+#load "attention.coax";
 #authority;
 
 Q4_QSA_IDX_HEADS :: 4;

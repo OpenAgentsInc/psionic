@@ -11607,6 +11607,8 @@ q4k_qsa_sparse8_mma :: (
     al_row:[64]f32 = ---;
 
     hk_splits := 2 * n_splits;
+    blk_part_off := (kv_mode & 256) != 0;
+    kv_m := kv_mode & 255;
     qt := item / hk_splits;
     rem := item % hk_splits;
     hk := rem / n_splits;
@@ -11674,13 +11676,14 @@ q4k_qsa_sparse8_mma :: (
         sh_qmask[thread * 4 + 3] = m3;
     }
 
+    is_partial_q := t0 + 8 > n_tok;
     for thread:0..<Q4_NT128 {
         if thread < 64 {
-            sh_umask[thread] =
+            sh_umask[thread] = ifx (blk_part_off && is_partial_q) then 0xffffffff else (
                 sh_qmask[0 * 64 + thread] | sh_qmask[1 * 64 + thread] |
                 sh_qmask[2 * 64 + thread] | sh_qmask[3 * 64 + thread] |
                 sh_qmask[4 * 64 + thread] | sh_qmask[5 * 64 + thread] |
-                sh_qmask[6 * 64 + thread] | sh_qmask[7 * 64 + thread];
+                sh_qmask[6 * 64 + thread] | sh_qmask[7 * 64 + thread]);
         }
     }
 
@@ -11710,9 +11713,9 @@ q4k_qsa_sparse8_mma :: (
                     lane_kv := db * 4 + (thread & 3);
                     if k_slot < cnt {
                         h_idx := k_slot * 2 + hk;
-                        ksc := q4_kv_v_sc(kv_mode, k_cache_u32, h_idx, lane_kv);
+                        ksc := q4_kv_v_sc(kv_m, k_cache_u32, h_idx, lane_kv);
                         for j:0..<8 {
-                            b_f16[thread * 8 + j] = am_to_f16(ksc * q4_kv_v_val(kv_mode, k_cache_u32, h_idx, lane_kv, j));
+                            b_f16[thread * 8 + j] = am_to_f16(ksc * q4_kv_v_val(kv_m, k_cache_u32, h_idx, lane_kv, j));
                         }
                     } else {
                         for j:0..<8 { b_f16[thread * 8 + j] = 0; }
@@ -11774,9 +11777,9 @@ q4k_qsa_sparse8_mma :: (
                     lane_kv := db * 4 + (thread & 3);
                     if k_slot < cnt {
                         h_idx := k_slot * 2 + hk;
-                        vsc := q4_kv_v_sc(kv_mode, v_cache_u32, h_idx, lane_kv);
+                        vsc := q4_kv_v_sc(kv_m, v_cache_u32, h_idx, lane_kv);
                         for j:0..<8 {
-                            v_tmp[thread * 8 + j] = am_to_f16(vsc * q4_kv_v_val(kv_mode, v_cache_u32, h_idx, lane_kv, j));
+                            v_tmp[thread * 8 + j] = am_to_f16(vsc * q4_kv_v_val(kv_m, v_cache_u32, h_idx, lane_kv, j));
                         }
                     } else {
                         for j:0..<8 { v_tmp[thread * 8 + j] = 0; }
@@ -18791,6 +18794,8 @@ q4k_qsa_sparse8_mask_mma :: (
     al_row:[64]f32 = ---;
 
     hk_splits := 2 * n_splits;
+    blk_part_off := (kv_mode & 256) != 0;
+    kv_m := kv_mode & 255;
     qt := q4_udiv(item, hk_splits);
     rem := q4_umod(item, hk_splits);
     hk := q4_udiv(rem, n_splits);
@@ -18827,13 +18832,14 @@ q4k_qsa_sparse8_mask_mma :: (
         }
     }
 
+    is_partial_q := t0 + 8 > n_tok;
     for thread:0..<Q4_NT128 {
         if thread < 64 {
-            sh_umask[thread] =
+            sh_umask[thread] = ifx (blk_part_off && is_partial_q) then 0xffffffff else (
                 sh_qmask[0 * 64 + thread] | sh_qmask[1 * 64 + thread] |
                 sh_qmask[2 * 64 + thread] | sh_qmask[3 * 64 + thread] |
                 sh_qmask[4 * 64 + thread] | sh_qmask[5 * 64 + thread] |
-                sh_qmask[6 * 64 + thread] | sh_qmask[7 * 64 + thread];
+                sh_qmask[6 * 64 + thread] | sh_qmask[7 * 64 + thread]);
         }
     }
 
@@ -18870,7 +18876,7 @@ q4k_qsa_sparse8_mask_mma :: (
                     lane_kv := db * 4 + (thread & 3);
                     if k_slot < cnt {
                         h_idx := k_slot * 2 + hk;
-                        if kv_mode == 0 {
+                        if kv_m == 0 {
                             kv4:[4]u32;
                             am_load_u32x4(k_cache_u32, h_idx * 32 + lane_kv, kv4[..]);
                             b_f16[thread * 8 + 0] = am_to_f16(f32_from_bits(kv4[0] << 16));
@@ -18882,9 +18888,9 @@ q4k_qsa_sparse8_mask_mma :: (
                             b_f16[thread * 8 + 6] = am_to_f16(f32_from_bits(kv4[3] << 16));
                             b_f16[thread * 8 + 7] = am_to_f16(f32_from_bits(kv4[3] & 0xffff0000));
                         } else {
-                            ksc := q4_kv_v_sc(kv_mode, k_cache_u32, h_idx, lane_kv);
+                            ksc := q4_kv_v_sc(kv_m, k_cache_u32, h_idx, lane_kv);
                             for j:0..<8 {
-                                b_f16[thread * 8 + j] = am_to_f16(ksc * q4_kv_v_val(kv_mode, k_cache_u32, h_idx, lane_kv, j));
+                                b_f16[thread * 8 + j] = am_to_f16(ksc * q4_kv_v_val(kv_m, k_cache_u32, h_idx, lane_kv, j));
                             }
                         }
                     } else {
@@ -18947,7 +18953,7 @@ q4k_qsa_sparse8_mask_mma :: (
                     lane_kv := db * 4 + (thread & 3);
                     if k_slot < cnt {
                         h_idx := k_slot * 2 + hk;
-                        if kv_mode == 0 {
+                        if kv_m == 0 {
                             kv4:[4]u32;
                             am_load_u32x4(v_cache_u32, h_idx * 32 + lane_kv, kv4[..]);
                             v_tmp[thread * 8 + 0] = am_to_f16(f32_from_bits(kv4[0] << 16));
@@ -18959,9 +18965,9 @@ q4k_qsa_sparse8_mask_mma :: (
                             v_tmp[thread * 8 + 6] = am_to_f16(f32_from_bits(kv4[3] << 16));
                             v_tmp[thread * 8 + 7] = am_to_f16(f32_from_bits(kv4[3] & 0xffff0000));
                         } else {
-                            vsc := q4_kv_v_sc(kv_mode, v_cache_u32, h_idx, lane_kv);
+                            vsc := q4_kv_v_sc(kv_m, v_cache_u32, h_idx, lane_kv);
                             for j:0..<8 {
-                                v_tmp[thread * 8 + j] = am_to_f16(vsc * q4_kv_v_val(kv_mode, v_cache_u32, h_idx, lane_kv, j));
+                                v_tmp[thread * 8 + j] = am_to_f16(vsc * q4_kv_v_val(kv_m, v_cache_u32, h_idx, lane_kv, j));
                             }
                         }
                     } else {
@@ -19498,6 +19504,7 @@ q4k_lora_b_bf16 :: (item:int, rows:int, rank:int, nb:int, w_u32:[]u32, r_in:[]f3
 
 #load "kernels-m5-tensorops.coax";
 #load "kernels-m5-decode.coax";
+#load "kernels-kv-ac07.coax";
 
 // ---- #1268: Hyper-Connection Carried Next-Gate Fusion (`hc_combine_norm_gate`) ----
 

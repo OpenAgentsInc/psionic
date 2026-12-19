@@ -571,6 +571,11 @@ enum {
     K_LORA_B_BF16,
     K_HC_COMB_NORM_GATE,
     K_M5_HC_COMB_NORM_GATE_T8_128,
+    K_MMA_FEWROW,
+    K_FA_MS_BLK_MAP,
+    K_FA_MS_MMA,
+    K_FA_DENSE_ROW_LIST,
+    K_FA_VEC_ROW_LIST_GQA,
     K_COUNT
 };
 
@@ -827,7 +832,12 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_lora_a_bf16",
     "q4k_lora_b_bf16",
     "q4k_hc_combine_norm_gate",
-    "q4k_hc_combine_norm_gate_t8_128"
+    "q4k_hc_combine_norm_gate_t8_128",
+    "q4k_mma_fewrow",
+    "q4k_fa_multislot_blk_map",
+    "q4k_fa_multislot_mma",
+    "q4k_fa_build_dense_row_list",
+    "q4k_fa_vec_row_list_gqa"
 };
 
 typedef struct {
@@ -1228,6 +1238,16 @@ struct Qwen4Session {
     PmBuffer              dflash_swa_ws_buf;
     PmBuffer              dflash_logits_buf;
     PmBuffer              dflash_supp_lg_buf;
+
+    /* AC-07: few-row MMA + partial-tile mask + M3 Ultra row-list gather state & telemetry */
+    PmBuffer              fa_row_list_buf;
+    PmBuffer              fa_row_cnt_buf;
+    int64_t               fa_row_list_cap;
+    int64_t               fa_row_cnt_cap;
+    int                   is_m3_ultra;
+    uint64_t              ac07_mma_fewrow_launches;
+    uint64_t              ac07_mul_mm_launches;
+    uint64_t              ac07_row_list_launches;
     PmBuffer              dflash_s1_vals_buf;
     PmBuffer              dflash_s1_ids_buf;
     PmBuffer              dflash_tk_vals_buf;
@@ -2281,6 +2301,9 @@ static inline void q4_icb_note_patch(PmBatch b, int arg_idx, uint32_t kind) {
         tls_icb_rec->next_patch_kind = kind;
     }
 }
+static inline int q4_is_icb_recording(PmBatch b) {
+    return __builtin_expect(tls_icb_rec != NULL && b == (PmBatch)tls_icb_rec, 0) ? 1 : 0;
+}
 
 static inline PmStatus q4_pm_launch_hook(PmBatch b, PmKernel k, int64_t items, int lanes, int block,
                                          const PmArg *args, int count) {
@@ -2369,6 +2392,7 @@ static void q4_icb_free_all(Qwen4Session *s) {
 static inline void q4_icb_note_patch(PmBatch b, int arg_idx, uint32_t kind) {
     (void)b; (void)arg_idx; (void)kind;
 }
+static inline int q4_is_icb_recording(PmBatch b) { (void)b; return 0; }
 static inline void q4_icb_invalidate(Qwen4Session *s) { (void)s; }
 static inline void q4_icb_free_all(Qwen4Session *s) { (void)s; }
 #endif
@@ -2497,6 +2521,65 @@ static PmStatus encode_m5_f16_scaled_x(Qwen4Session *s, PmBatch b,
     return PM_OK;
 }
 
+static inline coax_string q4_env_coax_str(const char *name) {
+    const char *v = getenv(name);
+    coax_string cs = { v ? v : "", v ? (int64_t)strlen(v) : 0 };
+    return cs;
+}
+
+static inline int q4_fa_blk_part_on(void) {
+    return fa_blk_part_enabled(q4_env_coax_str("PSIONIC_FA_BLK_PART")) ? 1 : 0;
+}
+
+static inline int64_t q4_parse_mma_rows_max_env(void) {
+    const char *v = getenv("PSIONIC_METAL_MMA_ROWS_MAX");
+    if (!v || !v[0]) return 0;
+    char *end = NULL;
+    long parsed = strtol(v, &end, 10);
+    if (end == v) return 0;
+    return (int64_t)parsed;
+}
+
+static inline int q4_fewrow_mma_killswitch_off(void) {
+    const char *v = getenv("PSIONIC_METAL_FEWROW_MMA");
+    return (v && strcmp(v, "0") == 0) ? 1 : 0;
+}
+
+static inline int q4_weight_mma_qtype_and_wmode(const Q4GpuWeight *w, int *out_qtype, int *out_wmode) {
+    if (!w || !w->present) return 0;
+    if (w->q6s4_buf != NULL && (w->q6s4_byte_off & 15) == 0 && (w->cols & 255) == 0) {
+        *out_qtype = QWEN4_GGML_Q6_K;
+        *out_wmode = 4;
+        return 1;
+    }
+    if (w->q4s4_buf != NULL && (w->q4s4_byte_off & 15) == 0 && (w->cols & 255) == 0) {
+        *out_qtype = (w->type == QWEN4_GGML_Q8_0 || w->type == QWEN4_GGML_Q6_K) ? (int)w->type : QWEN4_GGML_Q4_K;
+        *out_wmode = 3;
+        return 1;
+    }
+    if (w->type == QWEN4_INTERNAL_Q8S && w->buf != NULL && w->ds_buf != NULL && (w->cols & 31) == 0) {
+        *out_qtype = QWEN4_GGML_Q8_0;
+        *out_wmode = 5;
+        return 1;
+    }
+    if (w->type == QWEN4_GGML_Q4_K && w->buf != NULL && (w->cols & 255) == 0) {
+        *out_qtype = QWEN4_GGML_Q4_K;
+        *out_wmode = 0;
+        return 1;
+    }
+    if (w->type == QWEN4_GGML_Q6_K && w->buf != NULL && (w->cols & 255) == 0) {
+        *out_qtype = QWEN4_GGML_Q6_K;
+        *out_wmode = 1;
+        return 1;
+    }
+    if (w->type == QWEN4_GGML_Q8_0 && w->buf != NULL && (w->cols & 31) == 0) {
+        *out_qtype = QWEN4_GGML_Q8_0;
+        *out_wmode = 2;
+        return 1;
+    }
+    return 0;
+}
+
 static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
                                   PmBuffer x_buf, int64_t x_off,
                                   PmBuffer y_buf, int64_t y_off,
@@ -2507,6 +2590,36 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
     const int64_t w_u16 = w->nbytes / 2;
     const int64_t x_cnt = (int64_t)n_tok * (int64_t)cols;
     const int64_t y_cnt = (int64_t)n_tok * (int64_t)rows;
+
+    if (n_tok >= 9 && !q4_fewrow_mma_killswitch_off() && s->kernels[K_MMA_FEWROW] != NULL && s->dummy_buf != NULL) {
+        int mma_qt = 0, mma_wm = 0;
+        if (q4_weight_mma_qtype_and_wmode(w, &mma_qt, &mma_wm)) {
+            const int has_m5_to = (!s->m5_selftest_failed &&
+                                   (s->m5_mode != 0 || (pm_is_m4() && s->use_m4_verify_mm > 0))) ? 1 : 0;
+            const int64_t env_rmax = q4_parse_mma_rows_max_env();
+            if (mma_few_row_admit(has_m5_to != 0, env_rmax, (int64_t)mma_qt,
+                                  (int64_t)rows, (int64_t)cols, (int64_t)n_tok)) {
+                const int64_t r_tiles_f = (rows + 63) / 64;
+                const int64_t t_tiles_f = (n_tok + 31) / 32;
+                PmArg w16_arg = (mma_wm <= 2) ? arg_v16(w->buf, w->byte_off, w_u16) : arg_v16(s->dummy_buf, 0, 4);
+                PmArg w32_arg = (mma_wm == 3) ? arg_v32(w->q4s4_buf, w->q4s4_byte_off, w->q4s4_nbytes / 4)
+                              : ((mma_wm == 4) ? arg_v32(w->q6s4_buf, w->q6s4_byte_off, w->q6s4_nbytes / 4)
+                              : ((mma_wm == 5) ? arg_v32(w->buf, w->byte_off, w->nbytes / 4)
+                                               : arg_v32(s->dummy_buf, 0, 4)));
+                PmArg ds16_arg = (mma_wm == 5) ? arg_v16(w->ds_buf, w->ds_byte_off, w->ds_nbytes / 2)
+                                               : arg_v16(s->dummy_buf, 0, 4);
+                PmArg af[10] = {
+                    arg_i(mma_wm), arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(add ? 1 : 0),
+                    w16_arg, w32_arg, ds16_arg,
+                    arg_v32(x_buf, x_off, x_cnt),
+                    arg_v32(y_buf, y_off, y_cnt)
+                };
+                s->ac07_mma_fewrow_launches++;
+                return q4_launch(s, b, s->kernels[K_MMA_FEWROW], t_tiles_f * r_tiles_f, 128, 128, af, 10);
+            }
+            s->ac07_mul_mm_launches++;
+        }
+    }
 
     if (s->m5_mode && add == 0 && (cols & 31) == 0 && x_cnt <= (int64_t)s->prefill_chunk * 16384LL &&
         (w->type == QWEN4_INTERNAL_I4B || w->type == QWEN4_INTERNAL_Q8S)) {
@@ -3984,9 +4097,10 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         int q_tiles8_s = (sparse_n + 7) / 8;
         int64_t ml_byte_off  = (int64_t)sparse_start * 16 * n_splits * 2 * 4;
         int64_t acc_byte_off = (int64_t)sparse_start * 16 * n_splits * 256 * 4;
+        const int kv_mode_sp8 = s->kv_mode | (q4_fa_blk_part_on() ? 0 : 256);
         if (use_sel_mask && use_q_f16) {
             PmArg a_sm8m[10] = {
-                arg_i(sparse_n), arg_i(pos_base + sparse_start), arg_i(n_splits), arg_i(s->kv_mode),
+                arg_i(sparse_n), arg_i(pos_base + sparse_start), arg_i(n_splits), arg_i(kv_mode_sp8),
                 arg_v32(s->hc_xn_buf, (int64_t)sparse_start * 2048 * 4, (int64_t)sparse_n * 2048),
                 arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2),
                 arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
@@ -3998,7 +4112,7 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         } else {
             PmArg a_sm8[14] = {
                 arg_i(sparse_n), arg_i(pos_base + sparse_start), arg_i(s->disable_qsa), arg_i(n_splits), arg_i(QWEN4_SEL_STRIDE),
-                arg_i(s->kv_mode), arg_f(kq_scale),
+                arg_i(kv_mode_sp8), arg_f(kq_scale),
                 arg_v32(s->attn_q_rot, (int64_t)sparse_start * 4096 * 4, (int64_t)sparse_n * 4096),
                 arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2),
                 arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
@@ -4023,22 +4137,81 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = q4_launch(s, b, s->kernels[K_QSA_SPARSE_MMA], (int64_t)n_tok * 2 * n_splits, 128, 128, a_sm, 14);
     } else {
-        PmArg a_gqa[19] = {
-            arg_i(n_tok), arg_i(pos_base), arg_i(s->disable_qsa), arg_i(n_splits), arg_i(QWEN4_SEL_STRIDE),
-            arg_i(qg_stride), arg_i(use_tm), arg_i(s->kv_mode), arg_f(kq_scale),
-            arg_v32(s->attn_q_rot, 0, (int64_t)n_tok * 4096),
-            arg_v32(s->qkv_gate_buf, 0, (int64_t)n_tok * qg_stride),
-            arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2),
-            arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
-            arg_v32(s->qsa_sel_idx, 0, (int64_t)n_tok * QWEN4_SEL_STRIDE),
-            arg_v32(s->qsa_sel_cnt, 0, n_tok),
-            arg_v32(use_tm ? s->tree_masks_buf : s->dummy_buf, 0, use_tm ? 8 : 4),
-            arg_v32(sp_ml_buf, 0, sp_ml_cnt),
-            arg_v32(sp_acc_buf, 0, sp_acc_cnt),
-            arg_v32(s->attn_cur_buf, 0, (int64_t)n_tok * 4096)
-        };
-        q4_icb_note_patch(b, 1, Q4_PATCH_POS);
-        st = q4_launch(s, b, s->kernels[K_QSA_GQA], (int64_t)n_tok * 2 * n_splits, 256, 256, a_gqa, 19);
+        const int64_t rl_env = fa_parse_tri_env(q4_env_coax_str("PSIONIC_METAL_FA_VEC_ROW_LIST"));
+        const int rl_dense_ok = (!use_tm && !s->ind_gate_active && !q4_is_icb_recording(b) &&
+                                 (s->disable_qsa || ((pos_base + n_tok) / 4) <= 512));
+        const int rl_unquant = (s->kv_mode == 0 || s->kv_mode == 3) ? 1 : 0;
+        const int64_t rl_span_bytes = (int64_t)(pos_base + n_tok) * (int64_t)n_head_kv * (int64_t)hp->key_length * 2LL;
+        int did_rl = 0;
+        if (rl_dense_ok && fa_vec_row_list_admit(s->is_m3_ultra != 0, (int64_t)hp->key_length,
+                                                 (int64_t)n_tok, rl_unquant != 0, rl_span_bytes, rl_env)) {
+            const int64_t row_stride = (((int64_t)pos_base + (int64_t)n_tok + 31LL) & ~31LL);
+            const int64_t need_rl = (int64_t)n_tok * row_stride;
+            const int64_t need_rc = (n_tok > 64) ? (int64_t)n_tok : 64LL;
+            if (need_rl > s->fa_row_list_cap) {
+                int64_t alloc_rl = (need_rl > 32768LL) ? need_rl : 32768LL;
+                PmBuffer nb = NULL;
+                if (pm_alloc((size_t)alloc_rl * 4u, &nb) == PM_OK) {
+                    if (s->fa_row_list_buf) pm_free(s->fa_row_list_buf);
+                    s->fa_row_list_buf = nb;
+                    s->fa_row_list_cap = alloc_rl;
+                    pm_commit_residency();
+                }
+            }
+            if (need_rc > s->fa_row_cnt_cap) {
+                PmBuffer nc = NULL;
+                if (pm_alloc((size_t)need_rc * 4u, &nc) == PM_OK) {
+                    if (s->fa_row_cnt_buf) pm_free(s->fa_row_cnt_buf);
+                    s->fa_row_cnt_buf = nc;
+                    s->fa_row_cnt_cap = need_rc;
+                    pm_commit_residency();
+                }
+            }
+            if (s->fa_row_list_buf != NULL && s->fa_row_cnt_buf != NULL && need_rl <= s->fa_row_list_cap) {
+                PmArg a_bld[5] = {
+                    arg_i(n_tok), arg_i(pos_base), arg_i((int)row_stride),
+                    arg_v32(s->fa_row_list_buf, 0, need_rl),
+                    arg_v32(s->fa_row_cnt_buf, 0, n_tok)
+                };
+                st = q4_launch(s, b, s->kernels[K_FA_DENSE_ROW_LIST], n_tok, 256, 256, a_bld, 5);
+                if (st != PM_OK) return st;
+                pm_barrier(b);
+                PmArg a_rl[15] = {
+                    arg_i(n_tok), arg_i(n_splits), arg_i((int)row_stride), arg_i(qg_stride),
+                    arg_i(s->kv_mode), arg_f(kq_scale),
+                    arg_v32(s->attn_q_rot, 0, (int64_t)n_tok * 4096),
+                    arg_v32(s->qkv_gate_buf, 0, (int64_t)n_tok * qg_stride),
+                    arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2),
+                    arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
+                    arg_v32(s->fa_row_list_buf, 0, need_rl),
+                    arg_v32(s->fa_row_cnt_buf, 0, n_tok),
+                    arg_v32(sp_ml_buf, 0, sp_ml_cnt),
+                    arg_v32(sp_acc_buf, 0, sp_acc_cnt),
+                    arg_v32(s->attn_cur_buf, 0, (int64_t)n_tok * 4096)
+                };
+                s->ac07_row_list_launches++;
+                st = q4_launch(s, b, s->kernels[K_FA_VEC_ROW_LIST_GQA], (int64_t)n_tok * 2 * n_splits, 256, 256, a_rl, 15);
+                did_rl = 1;
+            }
+        }
+        if (!did_rl) {
+            PmArg a_gqa[19] = {
+                arg_i(n_tok), arg_i(pos_base), arg_i(s->disable_qsa), arg_i(n_splits), arg_i(QWEN4_SEL_STRIDE),
+                arg_i(qg_stride), arg_i(use_tm), arg_i(s->kv_mode), arg_f(kq_scale),
+                arg_v32(s->attn_q_rot, 0, (int64_t)n_tok * 4096),
+                arg_v32(s->qkv_gate_buf, 0, (int64_t)n_tok * qg_stride),
+                arg_v32(qs->k_cache_bf16, 0, kv_cap_u16 / 2),
+                arg_v32(qs->v_cache_bf16, 0, kv_cap_u16 / 2),
+                arg_v32(s->qsa_sel_idx, 0, (int64_t)n_tok * QWEN4_SEL_STRIDE),
+                arg_v32(s->qsa_sel_cnt, 0, n_tok),
+                arg_v32(use_tm ? s->tree_masks_buf : s->dummy_buf, 0, use_tm ? 8 : 4),
+                arg_v32(sp_ml_buf, 0, sp_ml_cnt),
+                arg_v32(sp_acc_buf, 0, sp_acc_cnt),
+                arg_v32(s->attn_cur_buf, 0, (int64_t)n_tok * 4096)
+            };
+            q4_icb_note_patch(b, 1, Q4_PATCH_POS);
+            st = q4_launch(s, b, s->kernels[K_QSA_GQA], (int64_t)n_tok * 2 * n_splits, 256, 256, a_gqa, 19);
+        }
     }
     if (st != PM_OK) return st;
     pm_barrier(b);
@@ -9453,6 +9626,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         qwen4_session_close(s);
         return -1;
     }
+    s->is_m3_ultra = (strstr(s->dev_info.name, "M3 Ultra") != NULL) ? 1 : 0;
     {
         PmM5SelfTestReport m5_rep;
         (void)pm_m5_tensorops_selftest(&m5_rep, 0);
@@ -10137,6 +10311,7 @@ void qwen4_session_close(Qwen4Session *s) {
     FREE_BUF(s->dflash_cproj_buf); FREE_BUF(s->dflash_f32_scr); FREE_BUF(s->dflash_mlp_h_buf);
     FREE_BUF(s->dflash_q_buf); FREE_BUF(s->dflash_k_buf); FREE_BUF(s->dflash_v_buf);
     FREE_BUF(s->dflash_swa_ws_buf); FREE_BUF(s->dflash_logits_buf); FREE_BUF(s->dflash_supp_lg_buf);
+    FREE_BUF(s->fa_row_list_buf); FREE_BUF(s->fa_row_cnt_buf);
     FREE_BUF(s->dflash_s1_vals_buf); FREE_BUF(s->dflash_s1_ids_buf);
     FREE_BUF(s->dflash_tk_vals_buf); FREE_BUF(s->dflash_tk_ids_buf);
     FREE_BUF(s->dflash_gproj_buf); FREE_BUF(s->dflash_drafts_buf); FREE_BUF(s->dflash_vbatch_buf);
@@ -16539,5 +16714,799 @@ cleanup_ac01:
     if (b_wq6k) pm_free(b_wq6k);
     if (b_wq4s4) pm_free(b_wq4s4);
     if (b_wq6s4) pm_free(b_wq6s4);
+    return rc;
+}
+
+/* ---- AC-07 (`OpenAgentsInc/psionic#1279`) Live Metal GPU Verification Entry Points (<= 128 MiB Synthetic Arena) ---- */
+
+static PmModule g_ac07_cached_mod = NULL;
+static char     g_ac07_cached_path[1024];
+
+static PmStatus ac07_get_module(const char *kernel_path, PmModule *out_mod, char *err, size_t err_bytes) {
+    PmDeviceInfo info;
+    if (pm_open(&info) != PM_OK) {
+        set_err_str(err, err_bytes, "pm_open failed: %s", pm_log());
+        return PM_DEVICE;
+    }
+    if (g_ac07_cached_mod != NULL && strcmp(g_ac07_cached_path, kernel_path) == 0) {
+        *out_mod = g_ac07_cached_mod;
+        return PM_OK;
+    }
+    size_t klen = 0;
+    char *ksrc = read_text_file(kernel_path, &klen, err, err_bytes);
+    if (!ksrc) return PM_ARGUMENT;
+    PmModule mod = NULL;
+    double cs = 0.0;
+    PmStatus st = pm_compile_fast(ksrc, klen, "qwen4-kernels", &mod, &cs);
+    free(ksrc);
+    if (st != PM_OK) {
+        set_err_str(err, err_bytes, "pm_compile_fast(%s) failed: %s", kernel_path, pm_log());
+        return st;
+    }
+    if (g_ac07_cached_mod) pm_unload(g_ac07_cached_mod);
+    g_ac07_cached_mod = mod;
+    snprintf(g_ac07_cached_path, sizeof(g_ac07_cached_path), "%s", kernel_path);
+    *out_mod = mod;
+    return PM_OK;
+}
+
+int qwen4_metal_ac07_run_multislot_fa(const char *kernel_path,
+                                      int n_slots,
+                                      int n_kv,
+                                      int n_q,
+                                      int n_splits,
+                                      const int32_t *cell_slot,
+                                      const int32_t *cell_pos,
+                                      const int32_t *query_slot,
+                                      const int32_t *query_pos,
+                                      const float *q_rot,
+                                      const float *q_gate_in,
+                                      const uint32_t *k_cache_u32,
+                                      const uint32_t *v_cache_u32,
+                                      float *attn_out,
+                                      int *out_active_blocks,
+                                      int *out_skipped_blocks,
+                                      char *err,
+                                      size_t err_bytes) {
+    if (!kernel_path || n_slots < 1 || n_slots > 64 || n_kv < 1 || n_kv > 262144 ||
+        n_q < 1 || n_q > 64 || n_splits < 1 || n_splits > 8 ||
+        !cell_slot || !cell_pos || !query_slot || !query_pos ||
+        !q_rot || !q_gate_in || !k_cache_u32 || !v_cache_u32 || !attn_out) {
+        set_err_str(err, err_bytes, "invalid multi-slot FA args");
+        return -1;
+    }
+    PmModule mod = NULL;
+    if (ac07_get_module(kernel_path, &mod, err, err_bytes) != PM_OK) return -1;
+
+    const char *knames[4] = {
+        "q4k_scale_f32_to_f16_u32",
+        "q4k_fa_multislot_blk_map",
+        "q4k_fa_multislot_mma",
+        "q4k_qsa_gqa_reduce"
+    };
+    PmKernel ks[4] = {0};
+    if (pm_kernels_batch(mod, knames, 4, ks) != PM_OK) {
+        set_err_str(err, err_bytes, "pm_kernels_batch failed: %s", pm_log());
+        return -1;
+    }
+
+    const int n_blocks = (n_kv + 31) / 32;
+    const int words_per_slot = (int)fa_slot_bitmap_words((int64_t)n_blocks);
+    const int bm_words = n_slots * words_per_slot;
+    const int q_tiles8 = (n_q + 7) / 8;
+    const int block_stride = ((n_blocks + 31) & ~31);
+    const int blk_part = q4_fa_blk_part_on();
+
+    uint32_t *host_bm = (uint32_t *)calloc((size_t)bm_words, sizeof(uint32_t));
+    int32_t  *host_bmin = (int32_t *)malloc((size_t)n_blocks * sizeof(int32_t));
+    if (!host_bm || !host_bmin) {
+        free(host_bm); free(host_bmin);
+        for (int i = 0; i < 4; i++) if (ks[i]) pm_kernel_free(ks[i]);
+        set_err_str(err, err_bytes, "host bitmap alloc failed");
+        return -1;
+    }
+
+    coax_rv_s32 rv_cs = { cell_slot, (int64_t)n_kv };
+    coax_v_u32  v_bm  = { host_bm,   (int64_t)bm_words };
+    if (fa_build_slot_block_bitmap((int64_t)n_slots, (int64_t)n_kv, 32, rv_cs, v_bm) != COAX_Q4AttnStatus_ok) {
+        free(host_bm); free(host_bmin);
+        for (int i = 0; i < 4; i++) if (ks[i]) pm_kernel_free(ks[i]);
+        set_err_str(err, err_bytes, "fa_build_slot_block_bitmap failed");
+        return -1;
+    }
+    for (int b = 0; b < n_blocks; b++) {
+        int32_t mn = 0x7fffffff;
+        for (int j = 0; j < 32 && (b * 32 + j) < n_kv; j++) {
+            int c = b * 32 + j;
+            if (cell_slot[c] >= 0 && cell_pos[c] >= 0 && cell_pos[c] < mn) mn = cell_pos[c];
+        }
+        host_bmin[b] = mn;
+    }
+
+    const int64_t kv_u32_cnt = (int64_t)n_kv * 2LL * 128LL;
+    const int64_t q_f32_cnt  = (int64_t)n_q * 4096LL;
+    const int64_t q_pairs    = q_f32_cnt / 2LL;
+    const int64_t qg_cnt     = (int64_t)n_q * 8192LL;
+    const int64_t ml_cnt     = (int64_t)n_q * 16LL * n_splits * 2LL;
+    const int64_t acc_cnt    = (int64_t)n_q * 16LL * n_splits * 256LL;
+
+    PmBuffer b_bm = NULL, b_bmin = NULL, b_cs = NULL, b_cp = NULL, b_qs = NULL, b_qp = NULL;
+    PmBuffer b_act = NULL, b_acnt = NULL, b_q = NULL, b_q16 = NULL, b_qg = NULL;
+    PmBuffer b_k = NULL, b_v = NULL, b_ml = NULL, b_acc = NULL, b_out = NULL, b_dum = NULL;
+    int rc = -1;
+
+    if (pm_alloc((size_t)bm_words * 4u, &b_bm) != PM_OK ||
+        pm_alloc((size_t)n_blocks * 4u, &b_bmin) != PM_OK ||
+        pm_alloc((size_t)n_kv * 4u, &b_cs) != PM_OK ||
+        pm_alloc((size_t)n_kv * 4u, &b_cp) != PM_OK ||
+        pm_alloc((size_t)n_q * 4u, &b_qs) != PM_OK ||
+        pm_alloc((size_t)n_q * 4u, &b_qp) != PM_OK ||
+        pm_alloc((size_t)(q_tiles8 * block_stride) * 4u, &b_act) != PM_OK ||
+        pm_alloc((size_t)q_tiles8 * 4u, &b_acnt) != PM_OK ||
+        pm_alloc((size_t)q_f32_cnt * 4u, &b_q) != PM_OK ||
+        pm_alloc((size_t)q_pairs * 4u, &b_q16) != PM_OK ||
+        pm_alloc((size_t)qg_cnt * 4u, &b_qg) != PM_OK ||
+        pm_alloc((size_t)kv_u32_cnt * 4u, &b_k) != PM_OK ||
+        pm_alloc((size_t)kv_u32_cnt * 4u, &b_v) != PM_OK ||
+        pm_alloc((size_t)ml_cnt * 4u, &b_ml) != PM_OK ||
+        pm_alloc((size_t)acc_cnt * 4u, &b_acc) != PM_OK ||
+        pm_alloc((size_t)q_f32_cnt * 4u, &b_out) != PM_OK ||
+        pm_alloc(64u, &b_dum) != PM_OK) {
+        set_err_str(err, err_bytes, "Metal buffer alloc failed: %s", pm_log());
+        goto cleanup_ms;
+    }
+
+    memcpy(pm_contents(b_bm),   host_bm,    (size_t)bm_words * 4u);
+    memcpy(pm_contents(b_bmin), host_bmin,  (size_t)n_blocks * 4u);
+    memcpy(pm_contents(b_cs),   cell_slot,  (size_t)n_kv * 4u);
+    memcpy(pm_contents(b_cp),   cell_pos,   (size_t)n_kv * 4u);
+    memcpy(pm_contents(b_qs),   query_slot, (size_t)n_q * 4u);
+    memcpy(pm_contents(b_qp),   query_pos,  (size_t)n_q * 4u);
+    memcpy(pm_contents(b_q),    q_rot,      (size_t)q_f32_cnt * 4u);
+    memcpy(pm_contents(b_qg),   q_gate_in,  (size_t)qg_cnt * 4u);
+    memcpy(pm_contents(b_k),    k_cache_u32,(size_t)kv_u32_cnt * 4u);
+    memcpy(pm_contents(b_v),    v_cache_u32,(size_t)kv_u32_cnt * 4u);
+    pm_commit_residency();
+
+    PmBatch batch = NULL;
+    if (pm_begin(&batch) != PM_OK) { set_err_str(err, err_bytes, "pm_begin failed"); goto cleanup_ms; }
+
+    const float kq_scale = 0.0625f; /* 1 / sqrt(256) */
+    PmArg a_sc[4] = {
+        arg_i((int)q_pairs), arg_f(kq_scale),
+        arg_v32(b_q, 0, q_f32_cnt),
+        arg_v32(b_q16, 0, q_pairs)
+    };
+    PmStatus st = pm_launch(batch, ks[0], (q_pairs + 255) / 256, 256, 256, a_sc, 4);
+
+    PmArg a_bm[12] = {
+        arg_i(n_q), arg_i(n_blocks), arg_i(n_slots), arg_i(words_per_slot),
+        arg_i(block_stride), arg_i(blk_part),
+        arg_v32(b_bm, 0, bm_words),
+        arg_v32(b_bmin, 0, n_blocks),
+        arg_v32(b_qs, 0, n_q),
+        arg_v32(b_qp, 0, n_q),
+        arg_v32(b_act, 0, (int64_t)q_tiles8 * block_stride),
+        arg_v32(b_acnt, 0, q_tiles8)
+    };
+    if (st == PM_OK) st = pm_launch(batch, ks[1], q_tiles8, 256, 256, a_bm, 12);
+    if (st == PM_OK) pm_barrier(batch);
+
+    PmArg a_fa[16] = {
+        arg_i(n_q), arg_i(n_kv), arg_i(n_splits), arg_i(block_stride), arg_i(0),
+        arg_v32(b_q16, 0, q_pairs),
+        arg_v32(b_k, 0, kv_u32_cnt),
+        arg_v32(b_v, 0, kv_u32_cnt),
+        arg_v32(b_cs, 0, n_kv),
+        arg_v32(b_cp, 0, n_kv),
+        arg_v32(b_qs, 0, n_q),
+        arg_v32(b_qp, 0, n_q),
+        arg_v32(b_act, 0, (int64_t)q_tiles8 * block_stride),
+        arg_v32(b_acnt, 0, q_tiles8),
+        arg_v32(b_ml, 0, ml_cnt),
+        arg_v32(b_acc, 0, acc_cnt)
+    };
+    if (st == PM_OK) st = pm_launch(batch, ks[2], (int64_t)q_tiles8 * 2 * n_splits, 128, 128, a_fa, 16);
+    if (st == PM_OK) pm_barrier(batch);
+
+    PmArg a_red[11] = {
+        arg_i(n_q), arg_i(n_splits), arg_i(8192), arg_i(0), arg_i(0),
+        arg_v32(b_ml, 0, ml_cnt),
+        arg_v32(b_acc, 0, acc_cnt),
+        arg_v32(b_qg, 0, qg_cnt),
+        arg_v32(b_out, 0, q_f32_cnt),
+        arg_v32(b_dum, 0, 4),
+        arg_v32(b_dum, 0, 4)
+    };
+    if (st == PM_OK) st = pm_launch(batch, ks[3], (int64_t)n_q * 16, 256, 256, a_red, 11);
+
+    double gs = 0.0;
+    if (st != PM_OK || pm_wait(batch, &gs) != PM_OK) {
+        if (st != PM_OK) pm_abort(batch);
+        set_err_str(err, err_bytes, "multi-slot FA Metal launch/wait failed: %s", pm_log());
+        goto cleanup_ms;
+    }
+
+    const int32_t *g_acnt = (const int32_t *)pm_contents(b_acnt);
+    const int32_t *g_act  = (const int32_t *)pm_contents(b_act);
+    coax_rv_u32 rv_bm   = { host_bm,   (int64_t)bm_words };
+    coax_rv_s32 rv_bmin = { host_bmin, (int64_t)n_blocks };
+    coax_rv_s32 rv_qs   = { query_slot,(int64_t)n_q };
+    coax_rv_s32 rv_qp   = { query_pos, (int64_t)n_q };
+
+    int tot_act = 0, tot_skip = 0;
+    for (int qt = 0; qt < q_tiles8; qt++) {
+        int exp_act = 0;
+        for (int b = 0; b < n_blocks; b++) {
+            int skip = fa_slot_tile_skip_block(rv_bm, rv_bmin, (int64_t)n_slots, (int64_t)n_blocks,
+                                               rv_qs, rv_qp, (int64_t)n_q, (int64_t)(qt * 8), 8,
+                                               (int64_t)b, blk_part != 0) ? 1 : 0;
+            if (!skip) {
+                if (exp_act >= g_acnt[qt] || g_act[qt * block_stride + exp_act] != b) {
+                    set_err_str(err, err_bytes, "GPU blk_map mismatch at qt=%d blk=%d", qt, b);
+                    goto cleanup_ms;
+                }
+                exp_act++;
+            }
+        }
+        if (g_acnt[qt] != exp_act) {
+            set_err_str(err, err_bytes, "GPU blk_map count %d != expected %d at qt=%d", g_acnt[qt], exp_act, qt);
+            goto cleanup_ms;
+        }
+        tot_act  += exp_act;
+        tot_skip += (n_blocks - exp_act);
+    }
+
+    memcpy(attn_out, pm_contents(b_out), (size_t)q_f32_cnt * 4u);
+    if (out_active_blocks)  *out_active_blocks  = tot_act;
+    if (out_skipped_blocks) *out_skipped_blocks = tot_skip;
+    rc = 0;
+
+cleanup_ms:
+    free(host_bm);
+    free(host_bmin);
+    if (b_bm) pm_free(b_bm);
+    if (b_bmin) pm_free(b_bmin);
+    if (b_cs) pm_free(b_cs);
+    if (b_cp) pm_free(b_cp);
+    if (b_qs) pm_free(b_qs);
+    if (b_qp) pm_free(b_qp);
+    if (b_act) pm_free(b_act);
+    if (b_acnt) pm_free(b_acnt);
+    if (b_q) pm_free(b_q);
+    if (b_q16) pm_free(b_q16);
+    if (b_qg) pm_free(b_qg);
+    if (b_k) pm_free(b_k);
+    if (b_v) pm_free(b_v);
+    if (b_ml) pm_free(b_ml);
+    if (b_acc) pm_free(b_acc);
+    if (b_out) pm_free(b_out);
+    if (b_dum) pm_free(b_dum);
+    for (int i = 0; i < 4; i++) if (ks[i]) pm_kernel_free(ks[i]);
+    return rc;
+}
+
+int qwen4_metal_ac07_run_row_list_fa(const char *kernel_path,
+                                     int use_dense_gpu_builder,
+                                     int pos_base,
+                                     int n_kv,
+                                     int n_q,
+                                     int n_splits,
+                                     int row_stride,
+                                     const int32_t *host_row_list,
+                                     const int32_t *host_row_counts,
+                                     const float *q_rot,
+                                     const float *q_gate_in,
+                                     const uint32_t *k_cache_u32,
+                                     const uint32_t *v_cache_u32,
+                                      float *attn_out_row_list,
+                                     float *attn_out_strided,
+                                     char *err,
+                                     size_t err_bytes) {
+    if (!kernel_path || n_kv < 1 || n_kv > 65536 || n_q < 1 || n_q > 19 ||
+        n_splits < 1 || n_splits > 8 || row_stride < 32 || (row_stride & 31) != 0 ||
+        !q_rot || !q_gate_in || !k_cache_u32 || !v_cache_u32 || !attn_out_row_list) {
+        set_err_str(err, err_bytes, "invalid row_list FA args");
+        return -1;
+    }
+    PmModule mod = NULL;
+    if (ac07_get_module(kernel_path, &mod, err, err_bytes) != PM_OK) return -1;
+
+    const char *knames[4] = {
+        "q4k_fa_build_dense_row_list",
+        "q4k_fa_vec_row_list_gqa",
+        "q4k_qsa_sparse_gqa",
+        "q4k_qsa_gqa_reduce"
+    };
+    PmKernel ks[4] = {0};
+    if (pm_kernels_batch(mod, knames, 4, ks) != PM_OK) {
+        set_err_str(err, err_bytes, "pm_kernels_batch failed: %s", pm_log());
+        return -1;
+    }
+
+    const int64_t kv_u32_cnt = (int64_t)n_kv * 2LL * 128LL;
+    const int64_t q_f32_cnt  = (int64_t)n_q * 4096LL;
+    const int64_t qg_cnt     = (int64_t)n_q * 8192LL;
+    const int64_t rl_cnt     = (int64_t)n_q * (int64_t)row_stride;
+    const int64_t ml_cnt     = (int64_t)n_q * 16LL * n_splits * 2LL;
+    const int64_t acc_cnt    = (int64_t)n_q * 16LL * n_splits * 256LL;
+
+    PmBuffer b_rl = NULL, b_rc = NULL, b_q = NULL, b_qg = NULL, b_k = NULL, b_v = NULL;
+    PmBuffer b_ml = NULL, b_acc = NULL, b_out = NULL, b_out_s = NULL, b_dum = NULL;
+    int rc = -1;
+
+    if (pm_alloc((size_t)rl_cnt * 4u, &b_rl) != PM_OK ||
+        pm_alloc((size_t)n_q * 4u, &b_rc) != PM_OK ||
+        pm_alloc((size_t)q_f32_cnt * 4u, &b_q) != PM_OK ||
+        pm_alloc((size_t)qg_cnt * 4u, &b_qg) != PM_OK ||
+        pm_alloc((size_t)kv_u32_cnt * 4u, &b_k) != PM_OK ||
+        pm_alloc((size_t)kv_u32_cnt * 4u, &b_v) != PM_OK ||
+        pm_alloc((size_t)ml_cnt * 4u, &b_ml) != PM_OK ||
+        pm_alloc((size_t)acc_cnt * 4u, &b_acc) != PM_OK ||
+        pm_alloc((size_t)q_f32_cnt * 4u, &b_out) != PM_OK ||
+        pm_alloc((size_t)q_f32_cnt * 4u, &b_out_s) != PM_OK ||
+        pm_alloc((size_t)(n_q * QWEN4_SEL_STRIDE) * 4u, &b_dum) != PM_OK) {
+        set_err_str(err, err_bytes, "row_list buffer alloc failed: %s", pm_log());
+        goto cleanup_rl;
+    }
+
+    if (!use_dense_gpu_builder) {
+        if (!host_row_list || !host_row_counts) {
+            set_err_str(err, err_bytes, "missing host_row_list");
+            goto cleanup_rl;
+        }
+        memcpy(pm_contents(b_rl), host_row_list,   (size_t)rl_cnt * 4u);
+        memcpy(pm_contents(b_rc), host_row_counts, (size_t)n_q * 4u);
+    }
+    memcpy(pm_contents(b_q),  q_rot,       (size_t)q_f32_cnt * 4u);
+    memcpy(pm_contents(b_qg), q_gate_in,   (size_t)qg_cnt * 4u);
+    memcpy(pm_contents(b_k),  k_cache_u32, (size_t)kv_u32_cnt * 4u);
+    memcpy(pm_contents(b_v),  v_cache_u32, (size_t)kv_u32_cnt * 4u);
+    pm_commit_residency();
+
+    PmBatch batch = NULL;
+    if (pm_begin(&batch) != PM_OK) { set_err_str(err, err_bytes, "pm_begin failed"); goto cleanup_rl; }
+
+    PmStatus st = PM_OK;
+    if (use_dense_gpu_builder) {
+        PmArg a_bld[5] = {
+            arg_i(n_q), arg_i(pos_base), arg_i(row_stride),
+            arg_v32(b_rl, 0, rl_cnt),
+            arg_v32(b_rc, 0, n_q)
+        };
+        st = pm_launch(batch, ks[0], n_q, 256, 256, a_bld, 5);
+        if (st == PM_OK) pm_barrier(batch);
+    }
+
+    const float kq_scale = 0.0625f;
+    PmArg a_rl[15] = {
+        arg_i(n_q), arg_i(n_splits), arg_i(row_stride), arg_i(8192), arg_i(0), arg_f(kq_scale),
+        arg_v32(b_q, 0, q_f32_cnt),
+        arg_v32(b_qg, 0, qg_cnt),
+        arg_v32(b_k, 0, kv_u32_cnt),
+        arg_v32(b_v, 0, kv_u32_cnt),
+        arg_v32(b_rl, 0, rl_cnt),
+        arg_v32(b_rc, 0, n_q),
+        arg_v32(b_ml, 0, ml_cnt),
+        arg_v32(b_acc, 0, acc_cnt),
+        arg_v32(b_out, 0, q_f32_cnt)
+    };
+    if (st == PM_OK) st = pm_launch(batch, ks[1], (int64_t)n_q * 2 * n_splits, 256, 256, a_rl, 15);
+    if (st == PM_OK && n_splits > 1) {
+        pm_barrier(batch);
+        PmArg a_red[11] = {
+            arg_i(n_q), arg_i(n_splits), arg_i(8192), arg_i(0), arg_i(0),
+            arg_v32(b_ml, 0, ml_cnt),
+            arg_v32(b_acc, 0, acc_cnt),
+            arg_v32(b_qg, 0, qg_cnt),
+            arg_v32(b_out, 0, q_f32_cnt),
+            arg_v32(b_dum, 0, 4),
+            arg_v32(b_dum, 0, 4)
+        };
+        st = pm_launch(batch, ks[3], (int64_t)n_q * 16, 256, 256, a_red, 11);
+    }
+
+    if (st == PM_OK && attn_out_strided != NULL && use_dense_gpu_builder) {
+        pm_barrier(batch);
+        PmArg a_gqa[19] = {
+            arg_i(n_q), arg_i(pos_base), arg_i(1), arg_i(n_splits), arg_i(QWEN4_SEL_STRIDE),
+            arg_i(8192), arg_i(0), arg_i(0), arg_f(kq_scale),
+            arg_v32(b_q, 0, q_f32_cnt),
+            arg_v32(b_qg, 0, qg_cnt),
+            arg_v32(b_k, 0, kv_u32_cnt),
+            arg_v32(b_v, 0, kv_u32_cnt),
+            arg_v32(b_dum, 0, (int64_t)n_q * QWEN4_SEL_STRIDE),
+            arg_v32(b_dum, 0, n_q),
+            arg_v32(b_dum, 0, 4),
+            arg_v32(b_ml, 0, ml_cnt),
+            arg_v32(b_acc, 0, acc_cnt),
+            arg_v32(b_out_s, 0, q_f32_cnt)
+        };
+        st = pm_launch(batch, ks[2], (int64_t)n_q * 2 * n_splits, 256, 256, a_gqa, 19);
+        if (st == PM_OK && n_splits > 1) {
+            pm_barrier(batch);
+            PmArg a_red2[11] = {
+                arg_i(n_q), arg_i(n_splits), arg_i(8192), arg_i(0), arg_i(0),
+                arg_v32(b_ml, 0, ml_cnt),
+                arg_v32(b_acc, 0, acc_cnt),
+                arg_v32(b_qg, 0, qg_cnt),
+                arg_v32(b_out_s, 0, q_f32_cnt),
+                arg_v32(b_dum, 0, 4),
+                arg_v32(b_dum, 0, 4)
+            };
+            st = pm_launch(batch, ks[3], (int64_t)n_q * 16, 256, 256, a_red2, 11);
+        }
+    }
+
+    double gs = 0.0;
+    if (st != PM_OK || pm_wait(batch, &gs) != PM_OK) {
+        if (st != PM_OK) pm_abort(batch);
+        set_err_str(err, err_bytes, "row_list FA Metal launch/wait failed: %s", pm_log());
+        goto cleanup_rl;
+    }
+
+    memcpy(attn_out_row_list, pm_contents(b_out), (size_t)q_f32_cnt * 4u);
+    if (attn_out_strided != NULL && use_dense_gpu_builder) {
+        memcpy(attn_out_strided, pm_contents(b_out_s), (size_t)q_f32_cnt * 4u);
+    }
+    rc = 0;
+
+cleanup_rl:
+    if (b_rl) pm_free(b_rl);
+    if (b_rc) pm_free(b_rc);
+    if (b_q) pm_free(b_q);
+    if (b_qg) pm_free(b_qg);
+    if (b_k) pm_free(b_k);
+    if (b_v) pm_free(b_v);
+    if (b_ml) pm_free(b_ml);
+    if (b_acc) pm_free(b_acc);
+    if (b_out) pm_free(b_out);
+    if (b_out_s) pm_free(b_out_s);
+    if (b_dum) pm_free(b_dum);
+    for (int i = 0; i < 4; i++) if (ks[i]) pm_kernel_free(ks[i]);
+    return rc;
+}
+
+int qwen4_metal_ac07_test_mma_rows(const char *kernel_path, int *out_cases, char *err, size_t err_bytes) {
+    if (!kernel_path) {
+        set_err_str(err, err_bytes, "NULL kernel_path");
+        return -1;
+    }
+    PmModule mod = NULL;
+    if (ac07_get_module(kernel_path, &mod, err, err_bytes) != PM_OK) return -1;
+
+    Qwen4Session *s = (Qwen4Session *)calloc(1, sizeof(Qwen4Session));
+    if (!s) {
+        set_err_str(err, err_bytes, "Qwen4Session calloc failed");
+        return -1;
+    }
+    s->module = mod;
+    s->prefill_chunk = 512;
+    s->m5_mode = 0;
+    s->m5_tensorops_ok = 0;
+    s->use_m4_verify_mm = 0;
+
+    /* Load only the kernels exercised by encode_linear_raw + repack helpers */
+    const int req_kids[] = {
+        K_MMA_FEWROW, K_MMA_Q46, K_MMA_ANY, K_F32_TO_BF16,
+        K_MM_Q4K_16, K_MM_Q4K_64, K_MM_Q4K_128,
+        K_MM_Q6K_16, K_MM_Q6K_64, K_MM_Q6K_128,
+        K_MM_Q4S4_16, K_MM_Q4S4_64, K_MM_Q4S4_128,
+        K_MM_Q6S4_16, K_MM_Q6S4_64, K_MM_Q6S4_128,
+        K_MM_Q8S_16, K_MM_Q8S, K_MM_Q8S_128,
+        K_REPACK_Q4S4, K_REPACK_Q6S4
+    };
+    const int n_req = (int)(sizeof(req_kids) / sizeof(req_kids[0]));
+    for (int i = 0; i < n_req; i++) {
+        int kid = req_kids[i];
+        if (pm_kernel(mod, g_kernel_names[kid], &s->kernels[kid]) != PM_OK) {
+            set_err_str(err, err_bytes, "pm_kernel(%s) failed: %s", g_kernel_names[kid], pm_log());
+            goto cleanup_mma;
+        }
+    }
+
+    const int K = 256;
+    const int MAX_M = 68;
+    const int MAX_N = 17472; /* Covers Q6_K (>5120 -> 10240) and Q8_0/Q4_K (>17408 -> 17472) in < 40 MiB! */
+
+    PmBuffer b_x = NULL, b_y_got = NULL, b_y_ref = NULL;
+    PmBuffer b_wq4k = NULL, b_wq4s4 = NULL, b_wq6k = NULL, b_wq6s4 = NULL;
+    PmBuffer b_wq8 = NULL, b_wq8s = NULL, b_wds8 = NULL;
+    int rc = -1;
+    int cases_done = 0;
+
+    if (pm_alloc(256u, &s->dummy_buf) != PM_OK ||
+        pm_alloc((size_t)QWEN4_GRID_TOTAL_U32 * 4u, &s->grids_buf) != PM_OK ||
+        pm_alloc((size_t)MAX_M * K * 2u, &s->x_bf16_scr) != PM_OK ||
+        pm_alloc((size_t)MAX_M * K * 4u, &b_x) != PM_OK ||
+        pm_alloc((size_t)MAX_M * MAX_N * 4u, &b_y_got) != PM_OK ||
+        pm_alloc((size_t)MAX_M * MAX_N * 4u, &b_y_ref) != PM_OK ||
+        pm_alloc((size_t)MAX_N * 72u * 2u, &b_wq4k) != PM_OK ||
+        pm_alloc((size_t)((MAX_N + 3) / 4) * 148u * 4u, &b_wq4s4) != PM_OK ||
+        pm_alloc((size_t)10240 * 105u * 2u, &b_wq6k) != PM_OK ||
+        pm_alloc((size_t)((10240 + 3) / 4) * 212u * 4u, &b_wq6s4) != PM_OK ||
+        pm_alloc((size_t)MAX_N * 8u * 17u * 2u, &b_wq8) != PM_OK ||
+        pm_alloc((size_t)MAX_N * K, &b_wq8s) != PM_OK ||
+        pm_alloc((size_t)MAX_N * 8u * 2u, &b_wds8) != PM_OK) {
+        set_err_str(err, err_bytes, "MMA test buffer alloc failed: %s", pm_log());
+        goto cleanup_mma;
+    }
+
+    /* Populate deterministic weights & activations */
+    float *xp = (float *)pm_contents(b_x);
+    for (int i = 0; i < MAX_M * K; i++) xp[i] = (float)(((i * 13 + 5) % 19) - 9) * 0.125f;
+
+    uint16_t *wq4 = (uint16_t *)pm_contents(b_wq4k);
+    for (int r = 0; r < MAX_N; r++) {
+        uint16_t *rh = wq4 + (size_t)r * 72u;
+        rh[0] = ac01_f32_to_f16(0.03125f * (float)((r % 7) + 1));
+        rh[1] = ac01_f32_to_f16(0.015625f * (float)((r % 3) + 1));
+        for (int j = 0; j < 6; j++)  rh[2 + j] = (uint16_t)(0x0305u + (uint16_t)((r + j) & 3u) * 0x0101u);
+        for (int j = 0; j < 64; j++) rh[8 + j] = (uint16_t)(((j * 7 + r) & 15) | ((((j * 5 + r) & 15)) << 4) |
+                                                            ((((j * 11 + r) & 15)) << 8) | ((((j * 3 + r) & 15)) << 12));
+    }
+
+    uint16_t *wq6 = (uint16_t *)pm_contents(b_wq6k);
+    for (int r = 0; r < 10240; r++) {
+        uint16_t *rh = wq6 + (size_t)r * 105u;
+        rh[104] = ac01_f32_to_f16(0.03125f * (float)((r % 5) + 1));
+        for (int j = 0; j < 8; j++)  rh[96 + j] = 0x03FDu;
+        for (int j = 0; j < 64; j++) rh[j]      = (uint16_t)(0x294Au ^ (uint16_t)((j * 13 + r) & 0xFFFF));
+        for (int j = 0; j < 32; j++) rh[64 + j] = (uint16_t)(0x5A3Cu ^ (uint16_t)((j * 7 + r) & 0xFFFF));
+    }
+
+    uint16_t *wq8  = (uint16_t *)pm_contents(b_wq8);
+    uint32_t *wq8s = (uint32_t *)pm_contents(b_wq8s);
+    uint16_t *wds8 = (uint16_t *)pm_contents(b_wds8);
+    for (int r = 0; r < MAX_N; r++) {
+        for (int b = 0; b < 8; b++) {
+            size_t bi = (size_t)r * 8u + (size_t)b;
+            uint16_t sc = ac01_f32_to_f16(0.0625f * (float)((b & 3) + 1));
+            wds8[bi] = sc;
+            uint16_t *bh = wq8 + bi * 17u;
+            bh[0] = sc;
+            for (int l = 0; l < 8; l++) {
+                uint32_t b0 = (uint32_t)((l * 4 + r + 0) * 7 - 40) & 255u;
+                uint32_t b1 = (uint32_t)((l * 4 + r + 1) * 7 - 40) & 255u;
+                uint32_t b2 = (uint32_t)((l * 4 + r + 2) * 7 - 40) & 255u;
+                uint32_t b3 = (uint32_t)((l * 4 + r + 3) * 7 - 40) & 255u;
+                bh[1 + l * 2 + 0] = (uint16_t)(b0 | (b1 << 8));
+                bh[1 + l * 2 + 1] = (uint16_t)(b2 | (b3 << 8));
+                wq8s[bi * 8u + (size_t)l] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+    pm_commit_residency();
+
+    /* Repack Q4_K -> Q4S4 and Q6_K -> Q6S4 on GPU */
+    {
+        PmBatch rb = NULL;
+        if (pm_begin(&rb) != PM_OK) goto cleanup_mma;
+        int rg4_q4 = (MAX_N + 3) / 4;
+        PmArg ar4[5] = {
+            arg_i(rg4_q4), arg_i(MAX_N), arg_i(1),
+            arg_v16(b_wq4k, 0, (int64_t)MAX_N * 72),
+            arg_v32(b_wq4s4, 0, (int64_t)rg4_q4 * 148)
+        };
+        PmStatus st = pm_launch(rb, s->kernels[K_REPACK_Q4S4], rg4_q4, 32, 128, ar4, 5);
+        int rg4_q6 = (10240 + 3) / 4;
+        PmArg ar6[5] = {
+            arg_i(rg4_q6), arg_i(10240), arg_i(1),
+            arg_v16(b_wq6k, 0, (int64_t)10240 * 105),
+            arg_v32(b_wq6s4, 0, (int64_t)rg4_q6 * 212)
+        };
+        if (st == PM_OK) st = pm_launch(rb, s->kernels[K_REPACK_Q6S4], rg4_q6, 32, 128, ar6, 5);
+        double gs = 0.0;
+        if (st != PM_OK || pm_wait(rb, &gs) != PM_OK) {
+            if (st != PM_OK) pm_abort(rb);
+            set_err_str(err, err_bytes, "repack failed: %s", pm_log());
+            goto cleanup_mma;
+        }
+    }
+
+    char saved_rmax[64] = {0};
+    int had_rmax = 0;
+    if (getenv("PSIONIC_METAL_MMA_ROWS_MAX")) {
+        had_rmax = 1;
+        snprintf(saved_rmax, sizeof(saved_rmax), "%s", getenv("PSIONIC_METAL_MMA_ROWS_MAX"));
+    }
+
+    /* 1. Parity across M = {17, 24, 32, 48, 64} x 6 weight modes (raw Q4_K, Q6_K, Q8_0 + planar Q4S4, Q6S4, Q8S) */
+    const int m_list[5] = { 17, 24, 32, 48, 64 };
+    const int N_PAR = 196; /* Non-power-of-two multiple of 4 (`3 * 64 + 4` partial row tile!) */
+    Q4GpuWeight w_modes[6];
+    memset(w_modes, 0, sizeof(w_modes));
+    /* 0: raw Q4_K */
+    w_modes[0].present = 1; w_modes[0].type = QWEN4_GGML_Q4_K; w_modes[0].rows = N_PAR; w_modes[0].cols = K;
+    w_modes[0].buf = b_wq4k; w_modes[0].nbytes = (int64_t)N_PAR * 72 * 2;
+    /* 1: raw Q6_K */
+    w_modes[1].present = 1; w_modes[1].type = QWEN4_GGML_Q6_K; w_modes[1].rows = N_PAR; w_modes[1].cols = K;
+    w_modes[1].buf = b_wq6k; w_modes[1].nbytes = (int64_t)N_PAR * 105 * 2;
+    /* 2: raw Q8_0 */
+    w_modes[2].present = 1; w_modes[2].type = QWEN4_GGML_Q8_0; w_modes[2].rows = N_PAR; w_modes[2].cols = K;
+    w_modes[2].buf = b_wq8; w_modes[2].nbytes = (int64_t)N_PAR * 8 * 17 * 2;
+    /* 3: planar Q4S4 (with raw buf NULL just like clear_tmp_buf_if_repacked!) */
+    w_modes[3].present = 1; w_modes[3].type = QWEN4_GGML_Q4_K; w_modes[3].rows = N_PAR; w_modes[3].cols = K;
+    w_modes[3].q4s4_buf = b_wq4s4; w_modes[3].q4s4_nbytes = (int64_t)(N_PAR / 4) * 148 * 4;
+    /* 4: planar Q6S4 */
+    w_modes[4].present = 1; w_modes[4].type = QWEN4_GGML_Q6_K; w_modes[4].rows = N_PAR; w_modes[4].cols = K;
+    w_modes[4].q6s4_buf = b_wq6s4; w_modes[4].q6s4_nbytes = (int64_t)(N_PAR / 4) * 212 * 4;
+    /* 5: planar Q8S */
+    w_modes[5].present = 1; w_modes[5].type = QWEN4_INTERNAL_Q8S; w_modes[5].rows = N_PAR; w_modes[5].cols = K;
+    w_modes[5].buf = b_wq8s; w_modes[5].nbytes = (int64_t)N_PAR * K;
+    w_modes[5].ds_buf = b_wds8; w_modes[5].ds_nbytes = (int64_t)N_PAR * 8 * 2;
+
+    /* Reference weights using raw buffers for full-tile fallback comparison */
+    const Q4GpuWeight *ref_map[6] = { &w_modes[0], &w_modes[1], &w_modes[2], &w_modes[0], &w_modes[1], &w_modes[2] };
+
+    for (int mi = 0; mi < 5; mi++) {
+        int M = m_list[mi];
+        for (int wi = 0; wi < 6; wi++) {
+            uint64_t f_before = s->ac07_mma_fewrow_launches;
+            uint64_t m_before = s->ac07_mul_mm_launches;
+            setenv("PSIONIC_METAL_MMA_ROWS_MAX", "64", 1);
+
+            PmBatch b1 = NULL;
+            if (pm_begin(&b1) != PM_OK) goto restore_mma;
+            PmStatus s1 = encode_linear_raw(s, b1, &w_modes[wi], b_x, 0, b_y_got, 0, M, 0);
+            double gs = 0.0;
+            if (s1 != PM_OK || pm_wait(b1, &gs) != PM_OK) {
+                if (s1 != PM_OK) pm_abort(b1);
+                set_err_str(err, err_bytes, "fewrow launch failed M=%d wi=%d: %s", M, wi, pm_log());
+                goto restore_mma;
+            }
+            if (s->ac07_mma_fewrow_launches != f_before + 1 || s->ac07_mul_mm_launches != m_before) {
+                set_err_str(err, err_bytes, "expected fewrow launch for M=%d wi=%d", M, wi);
+                goto restore_mma;
+            }
+
+            /* 1a. Exact FP32 simdgroup_float8x8 MMA oracle (`K_MMA_Q46` / `K_MMA_ANY` 64x32 tile) -> < 1e-4f! */
+            PmBatch b_fp32 = NULL;
+            if (pm_begin(&b_fp32) != PM_OK) goto restore_mma;
+            const Q4GpuWeight *rw = ref_map[wi];
+            int r_t32 = (N_PAR + 31) / 32;
+            int t_t64 = (M + 63) / 64;
+            PmStatus s_fp32 = PM_OK;
+            if (rw->type == QWEN4_GGML_Q4_K || rw->type == QWEN4_GGML_Q6_K) {
+                PmArg a46[8] = {
+                    arg_i(rw->type), arg_i(N_PAR), arg_i(K), arg_i(M), arg_i(0),
+                    arg_v16(rw->buf, 0, rw->nbytes / 2),
+                    arg_v32(b_x, 0, (int64_t)M * K),
+                    arg_v32(b_y_ref, 0, (int64_t)M * N_PAR)
+                };
+                s_fp32 = pm_launch(b_fp32, s->kernels[K_MMA_Q46], (int64_t)t_t64 * r_t32, 128, 128, a46, 8);
+            } else {
+                PmArg a_any[9] = {
+                    arg_i(rw->type), arg_i(N_PAR), arg_i(K), arg_i(M), arg_i(0),
+                    arg_v16(rw->buf, 0, rw->nbytes / 2),
+                    arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
+                    arg_v32(b_x, 0, (int64_t)M * K),
+                    arg_v32(b_y_ref, 0, (int64_t)M * N_PAR)
+                };
+                s_fp32 = pm_launch(b_fp32, s->kernels[K_MMA_ANY], (int64_t)t_t64 * r_t32, 128, 128, a_any, 9);
+            }
+            if (s_fp32 != PM_OK || pm_wait(b_fp32, &gs) != PM_OK) {
+                if (s_fp32 != PM_OK) pm_abort(b_fp32);
+                set_err_str(err, err_bytes, "ref simdgroup_float8x8 launch failed M=%d wi=%d: %s", M, wi, pm_log());
+                goto restore_mma;
+            }
+
+            const float *yg = (const float *)pm_contents(b_y_got);
+            const float *yr = (const float *)pm_contents(b_y_ref);
+            for (int i = 0; i < M * N_PAR; i++) {
+                float diff = fabsf(yg[i] - yr[i]);
+                if (!(diff < 1e-4f)) {
+                    set_err_str(err, err_bytes, "FP32 MMA parity mismatch M=%d wi=%d idx=%d got=%g ref=%g diff=%g",
+                                M, wi, i, (double)yg[i], (double)yr[i], (double)diff);
+                    goto restore_mma;
+                }
+            }
+
+            /* 1b. Also verify PSIONIC_METAL_MMA_ROWS_MAX=16 routes encode_linear_raw to full-tile mul_mm! */
+            setenv("PSIONIC_METAL_MMA_ROWS_MAX", "16", 1);
+            uint64_t m_b2 = s->ac07_mul_mm_launches;
+            PmBatch b2 = NULL;
+            if (pm_begin(&b2) != PM_OK) goto restore_mma;
+            PmStatus s2 = encode_linear_raw(s, b2, ref_map[wi], b_x, 0, b_y_ref, 0, M, 0);
+            if (s2 != PM_OK || pm_wait(b2, &gs) != PM_OK) {
+                if (s2 != PM_OK) pm_abort(b2);
+                set_err_str(err, err_bytes, "ref mul_mm launch failed M=%d wi=%d: %s", M, wi, pm_log());
+                goto restore_mma;
+            }
+            if (s->ac07_mul_mm_launches != m_b2 + 1) {
+                set_err_str(err, err_bytes, "expected mul_mm launch when ROWS_MAX=16 for M=%d wi=%d", M, wi);
+                goto restore_mma;
+            }
+            for (int i = 0; i < M * N_PAR; i++) {
+                float diff = fabsf(yg[i] - yr[i]);
+                float tol  = 0.02f * fabsf(yg[i]) + 0.5f;
+                if (!(diff < tol)) {
+                    set_err_str(err, err_bytes, "BF16 mul_mm parity mismatch M=%d wi=%d idx=%d got=%g ref=%g diff=%g",
+                                M, wi, i, (double)yg[i], (double)yr[i], (double)diff);
+                    goto restore_mma;
+                }
+            }
+            cases_done++;
+        }
+    }
+
+    /* 2. Wide-matrix routing gates (`Q6_K <= 5,120` vs `> 5,120`; `Q8_0 <= 17,408` vs `> 17,408`; `Q4_K @ 17,472`; `ROWS_MAX=32` clamp) */
+    setenv("PSIONIC_METAL_MMA_ROWS_MAX", "64", 1);
+    struct {
+        uint32_t qtype;
+        PmBuffer buf;
+        int      rows;
+        int64_t  nbytes;
+        int      M;
+        const char *rmax_env;
+        int      expect_fewrow;
+    } gates[] = {
+        { QWEN4_GGML_Q6_K, b_wq6k, 5120,  (int64_t)5120  * 105 * 2,   24, "64", 1 },
+        { QWEN4_GGML_Q6_K, b_wq6k, 5184,  (int64_t)5184  * 105 * 2,   24, "64", 0 },
+        { QWEN4_GGML_Q6_K, b_wq6k, 10240, (int64_t)10240 * 105 * 2,   24, "64", 0 },
+        { QWEN4_GGML_Q8_0, b_wq8,  17408, (int64_t)17408 * 8 * 17 * 2,24, "64", 1 },
+        { QWEN4_GGML_Q8_0, b_wq8,  17472, (int64_t)17472 * 8 * 17 * 2,24, "64", 0 },
+        { QWEN4_GGML_Q4_K, b_wq4k, 17472, (int64_t)17472 * 72 * 2,    24, "64", 1 },
+        { QWEN4_GGML_Q4_K, b_wq4k, 2048,  (int64_t)2048  * 72 * 2,    32, "32", 1 },
+        { QWEN4_GGML_Q4_K, b_wq4k, 2048,  (int64_t)2048  * 72 * 2,    48, "32", 0 },
+        { QWEN4_GGML_Q4_K, b_wq4k, 2048,  (int64_t)2048  * 72 * 2,    65, "64", 0 }
+    };
+    for (size_t gi = 0; gi < sizeof(gates) / sizeof(gates[0]); gi++) {
+        setenv("PSIONIC_METAL_MMA_ROWS_MAX", gates[gi].rmax_env, 1);
+        Q4GpuWeight gw;
+        memset(&gw, 0, sizeof(gw));
+        gw.present = 1;
+        gw.type    = gates[gi].qtype;
+        gw.rows    = gates[gi].rows;
+        gw.cols    = K;
+        gw.buf     = gates[gi].buf;
+        gw.nbytes  = gates[gi].nbytes;
+
+        uint64_t f0 = s->ac07_mma_fewrow_launches;
+        uint64_t m0 = s->ac07_mul_mm_launches;
+        PmBatch bg = NULL;
+        if (pm_begin(&bg) != PM_OK) goto restore_mma;
+        PmStatus st = encode_linear_raw(s, bg, &gw, b_x, 0, b_y_got, 0, gates[gi].M, 0);
+        double gs = 0.0;
+        if (st != PM_OK || pm_wait(bg, &gs) != PM_OK) {
+            if (st != PM_OK) pm_abort(bg);
+            set_err_str(err, err_bytes, "gate case %zu launch failed: %s", gi, pm_log());
+            goto restore_mma;
+        }
+        int got_fewrow = (s->ac07_mma_fewrow_launches == f0 + 1 && s->ac07_mul_mm_launches == m0) ? 1 : 0;
+        int got_mulmm  = (s->ac07_mma_fewrow_launches == f0 && s->ac07_mul_mm_launches == m0 + 1) ? 1 : 0;
+        if (gates[gi].expect_fewrow ? !got_fewrow : !got_mulmm) {
+            set_err_str(err, err_bytes, "gate case %zu (qtype=%u rows=%d M=%d rmax=%s) got_fewrow=%d expect=%d",
+                        gi, gates[gi].qtype, gates[gi].rows, gates[gi].M, gates[gi].rmax_env,
+                        got_fewrow, gates[gi].expect_fewrow);
+            goto restore_mma;
+        }
+        cases_done++;
+    }
+
+    if (out_cases) *out_cases = cases_done;
+    rc = 0;
+
+restore_mma:
+    if (had_rmax) setenv("PSIONIC_METAL_MMA_ROWS_MAX", saved_rmax, 1);
+    else          unsetenv("PSIONIC_METAL_MMA_ROWS_MAX");
+cleanup_mma:
+    if (s) {
+        if (s->dummy_buf) pm_free(s->dummy_buf);
+        if (s->grids_buf) pm_free(s->grids_buf);
+        if (s->x_bf16_scr) pm_free(s->x_bf16_scr);
+        for (int i = 0; i < K_COUNT; i++) if (s->kernels[i]) pm_kernel_free(s->kernels[i]);
+        free(s);
+    }
+    if (b_x) pm_free(b_x);
+    if (b_y_got) pm_free(b_y_got);
+    if (b_y_ref) pm_free(b_y_ref);
+    if (b_wq4k) pm_free(b_wq4k);
+    if (b_wq4s4) pm_free(b_wq4s4);
+    if (b_wq6k) pm_free(b_wq6k);
+    if (b_wq6s4) pm_free(b_wq6s4);
+    if (b_wq8) pm_free(b_wq8);
+    if (b_wq8s) pm_free(b_wq8s);
+    if (b_wds8) pm_free(b_wds8);
     return rc;
 }

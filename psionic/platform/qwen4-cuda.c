@@ -912,6 +912,15 @@ struct Qwen4Session {
     int               q4k_gemm_env_off;
     int               gemm_ring_env_off;
     int               gemm_ring_debug_stall;
+    PcModule          fa_ms_mod;
+    PcKernel          k_fa_ms_chunk_map;
+    PcKernel          k_fa_ms_flash_tile4;
+    int               fa_skip_masked_off;
+    int               fa_blk_part_off;
+    uint64_t          fa_act_cache_key;
+    int               fa_act_cache_valid;
+    uint64_t          fa_act_scans;
+    uint64_t          fa_act_hits;
     PcBuffer          d_q4k_gemm_x;
     size_t            q4k_gemm_x_cap_bytes;
     PcBuffer          d_q4k_gemm_ws;
@@ -2559,6 +2568,405 @@ static void q4_init_q4k_gemm_kernels(Qwen4Session *s) {
         (void)pc_set_kernel_max_smem(s->k_q4k_gemm_ring_stall, Q4G_HOST_SMEM_BYTES);
     }
     s->q4k_gemm_compiled_arch = arch;
+}
+
+/* ---- AC-07 (#1279): Multi-slot shared-KV per-sequence chunk mask scanner & masked-chunk-skipping FlashAttention ---- */
+
+static const char g_q4_fa_multislot_skip_cu_src[] =
+"#if !defined(__CUDACC_RTC__) && !defined(Q4FA_NO_STDINT)\n"
+"#include <stdint.h>\n"
+"#include <stddef.h>\n"
+"#else\n"
+"typedef signed char int8_t;\n"
+"typedef short int16_t;\n"
+"typedef int int32_t;\n"
+"typedef long long int64_t;\n"
+"typedef unsigned char uint8_t;\n"
+"typedef unsigned short uint16_t;\n"
+"typedef unsigned int uint32_t;\n"
+"typedef unsigned long long uint64_t;\n"
+"typedef unsigned long long size_t;\n"
+"#endif\n"
+"\n"
+"struct Q4faViewU16 { uint16_t *data; int64_t count; };\n"
+"struct Q4faViewU32 { uint32_t *data; int64_t count; };\n"
+"struct Q4faViewS32 { int32_t  *data; int64_t count; };\n"
+"struct Q4faViewF32 { float    *data; int64_t count; };\n"
+"\n"
+"__device__ __forceinline__ float q4fa_f16_to_f32(uint16_t h) {\n"
+"    uint32_t u = (uint32_t)h;\n"
+"    uint32_t sign = (u & 0x8000u) << 16u;\n"
+"    uint32_t hexp = (u >> 10u) & 31u;\n"
+"    uint32_t hmant = u & 0x03FFu;\n"
+"    uint32_t fb = 0u;\n"
+"    if (hexp == 0u) {\n"
+"        if (hmant == 0u) fb = sign;\n"
+"        else {\n"
+"            int hb = 31 - __clz(hmant);\n"
+"            uint32_t sh = (uint32_t)(10 - hb);\n"
+"            fb = sign | ((uint32_t)(103 + hb) << 23u) | (((hmant << sh) & 0x03FFu) << 13u);\n"
+"        }\n"
+"    } else if (hexp == 31u) {\n"
+"        fb = sign | (hmant ? 0x7FC00000u : 0x7F800000u);\n"
+"    } else {\n"
+"        fb = sign | ((hexp + 112u) << 23u) | (hmant << 13u);\n"
+"    }\n"
+"    return __uint_as_float(fb);\n"
+"}\n"
+"\n"
+"__device__ __forceinline__ float q4fa_bf16_to_f32(uint16_t b) {\n"
+"    return __uint_as_float(((uint32_t)b) << 16u);\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(256, 2) q4_fa_multislot_chunk_map(\n"
+"    int64_t coax_items, int64_t l_n_q, int64_t l_q_tile_rows, int64_t l_n_chunks,\n"
+"    int64_t l_n_slots, int64_t l_words_per_slot, int64_t l_chunk_stride,\n"
+"    int64_t l_blk_part_enabled, int64_t l_skip_masked_enabled,\n"
+"    Q4faViewU32 l_slot_bitmap, Q4faViewS32 l_chunk_min_pos,\n"
+"    Q4faViewS32 l_query_slot, Q4faViewS32 l_query_pos,\n"
+"    Q4faViewS32 l_active_chunks_out, Q4faViewS32 l_active_counts_out)\n"
+"{\n"
+"    __shared__ int32_t sh_qs[64];\n"
+"    __shared__ int32_t sh_qp[64];\n"
+"    __shared__ int32_t sh_cnt[256];\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items) return;\n"
+"    const int n_q = (int)l_n_q;\n"
+"    const int q_tile = (int)l_q_tile_rows;\n"
+"    const int n_chunks = (int)l_n_chunks;\n"
+"    const int n_slots = (int)l_n_slots;\n"
+"    const int wps = (int)l_words_per_slot;\n"
+"    const int stride = (int)l_chunk_stride;\n"
+"    const int q0 = (int)item * q_tile;\n"
+"    if (q0 >= n_q || q_tile <= 0 || q_tile > 64 || n_chunks <= 0) return;\n"
+"    const int is_partial = (q0 + q_tile > n_q) ? 1 : 0;\n"
+"    const int q_valid = is_partial ? (n_q - q0) : q_tile;\n"
+"    const int force_all = (l_skip_masked_enabled == 0 || (is_partial && l_blk_part_enabled == 0)) ? 1 : 0;\n"
+"    const int tid = (int)threadIdx.x;\n"
+"    if (tid < 64) {\n"
+"        sh_qs[tid] = (tid < q_valid) ? l_query_slot.data[q0 + tid] : -1;\n"
+"        sh_qp[tid] = (tid < q_valid) ? l_query_pos.data[q0 + tid]  : -1;\n"
+"    }\n"
+"    __syncthreads();\n"
+"    const int q_div = n_chunks >> 8;\n"
+"    const int rem   = n_chunks & 255;\n"
+"    const int c0 = q_div * tid + (tid < rem ? tid : rem);\n"
+"    const int c1 = c0 + q_div + (tid < rem ? 1 : 0);\n"
+"    int c_loc = 0;\n"
+"    for (int c = c0; c < c1; c++) {\n"
+"        int keep = force_all;\n"
+"        if (!keep) {\n"
+"            const int c_min = (int)l_chunk_min_pos.data[c];\n"
+"            const int w_off = c >> 5;\n"
+"            const uint32_t bit_m = 1u << (uint32_t)(c & 31);\n"
+"            for (int rq = 0; rq < q_valid; rq++) {\n"
+"                const int s = (int)sh_qs[rq];\n"
+"                if (s >= 0 && s < n_slots) {\n"
+"                    if ((l_slot_bitmap.data[s * wps + w_off] & bit_m) != 0u && c_min <= (int)sh_qp[rq]) {\n"
+"                        keep = 1;\n"
+"                        break;\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"        c_loc += keep;\n"
+"    }\n"
+"    sh_cnt[tid] = c_loc;\n"
+"    __syncthreads();\n"
+"    if (tid == 0) {\n"
+"        int32_t tot = 0;\n"
+"        for (int j = 0; j < 256; j++) tot += sh_cnt[j];\n"
+"        l_active_counts_out.data[item] = (tot <= stride) ? tot : (int32_t)stride;\n"
+"    }\n"
+"    int wr = 0;\n"
+"    for (int j = 0; j < tid; j++) wr += sh_cnt[j];\n"
+"    const int64_t out_base = item * (int64_t)stride;\n"
+"    for (int c = c0; c < c1; c++) {\n"
+"        int keep = force_all;\n"
+"        if (!keep) {\n"
+"            const int c_min = (int)l_chunk_min_pos.data[c];\n"
+"            const int w_off = c >> 5;\n"
+"            const uint32_t bit_m = 1u << (uint32_t)(c & 31);\n"
+"            for (int rq = 0; rq < q_valid; rq++) {\n"
+"                const int s = (int)sh_qs[rq];\n"
+"                if (s >= 0 && s < n_slots) {\n"
+"                    if ((l_slot_bitmap.data[s * wps + w_off] & bit_m) != 0u && c_min <= (int)sh_qp[rq]) {\n"
+"                        keep = 1;\n"
+"                        break;\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"        if (keep && wr < stride) {\n"
+"            l_active_chunks_out.data[out_base + wr] = (int32_t)c;\n"
+"            wr++;\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"extern \"C\" __global__ void __launch_bounds__(256, 2) q4_fa_multislot_flash_tile4(\n"
+"    int64_t coax_items, int64_t l_n_q, int64_t l_q_tile_rows, int64_t l_n_kv, int64_t l_chunk_cells,\n"
+"    int64_t l_n_head, int64_t l_n_head_kv, int64_t l_head_dim, int64_t l_n_splits,\n"
+"    int64_t l_chunk_stride, int64_t l_kv_mode,\n"
+"    Q4faViewF32 l_q_in, Q4faViewF32 l_q_gate_in, int64_t l_qg_stride,\n"
+"    Q4faViewU16 l_k_cache, Q4faViewU16 l_v_cache,\n"
+"    Q4faViewS32 l_cell_slot, Q4faViewS32 l_cell_pos,\n"
+"    Q4faViewS32 l_query_slot, Q4faViewS32 l_query_pos,\n"
+"    Q4faViewS32 l_active_chunks, Q4faViewS32 l_active_counts,\n"
+"    Q4faViewF32 l_sk_max, Q4faViewF32 l_sk_sum, Q4faViewF32 l_sk_out, Q4faViewF32 l_attn_out)\n"
+"{\n"
+"    __shared__ float   sh_kv[256];\n"
+"    __shared__ int32_t sh_cs[32];\n"
+"    __shared__ int32_t sh_cp[32];\n"
+"    const int64_t item = (int64_t)blockIdx.x;\n"
+"    if (item >= coax_items || l_n_q <= 0 || l_q_tile_rows <= 0 || l_n_head_kv <= 0 || l_n_splits <= 0) return;\n"
+"    const int chunk_cells = (int)l_chunk_cells;\n"
+"    if (chunk_cells <= 0 || chunk_cells > 32) return;\n"
+"    const int hk_splits = (int)l_n_head_kv * (int)l_n_splits;\n"
+"    const int tok = (int)(item / hk_splits);\n"
+"    if (tok >= (int)l_n_q) return;\n"
+"    const int rem = (int)(item % hk_splits);\n"
+"    const int hkv = rem / (int)l_n_splits;\n"
+"    const int sp  = rem % (int)l_n_splits;\n"
+"    const int gqa = (int)l_n_head / (int)l_n_head_kv;\n"
+"    const int head_dim = (int)l_head_dim;\n"
+"    if (gqa <= 0 || gqa > 8 || head_dim <= 0 || head_dim > 256) return;\n"
+"    const int tid = (int)threadIdx.x;\n"
+"    const int wp  = tid >> 5;\n"
+"    const int ln  = tid & 31;\n"
+"    const int hq  = hkv * gqa + wp;\n"
+"    const float scale = rsqrtf((float)head_dim);\n"
+"    float qr[8], acc[8];\n"
+"    for (int k = 0; k < 8; k++) {\n"
+"        const int d = ln * 8 + k;\n"
+"        qr[k]  = (wp < gqa && d < head_dim) ? (l_q_in.data[(tok * (int)l_n_head + hq) * head_dim + d] * scale) : 0.0f;\n"
+"        acc[k] = 0.0f;\n"
+"    }\n"
+"    float m_val = -1.0e30f, l_val = 0.0f;\n"
+"    const int qt = tok / (int)l_q_tile_rows;\n"
+"    const int n_act = (int)l_active_counts.data[qt];\n"
+"    const int act_per = (n_act + (int)l_n_splits - 1) / (int)l_n_splits;\n"
+"    const int ai_lo = sp * act_per;\n"
+"    const int ai_hi = (ai_lo + act_per < n_act) ? (ai_lo + act_per) : n_act;\n"
+"    const int64_t act_base = (int64_t)qt * l_chunk_stride;\n"
+"    const int32_t q_s = l_query_slot.data[tok];\n"
+"    const int32_t q_p = l_query_pos.data[tok];\n"
+"    for (int ai = ai_lo; ai < ai_hi; ai++) {\n"
+"        const int chk = (int)l_active_chunks.data[act_base + ai];\n"
+"        if (chk < 0) continue;\n"
+"        const int k_base = chk * chunk_cells;\n"
+"        if (tid < 32) {\n"
+"            const int ks = k_base + tid;\n"
+"            sh_cs[tid] = (tid < chunk_cells && ks < (int)l_n_kv) ? l_cell_slot.data[ks] : -3;\n"
+"            sh_cp[tid] = (tid < chunk_cells && ks < (int)l_n_kv) ? l_cell_pos.data[ks]  : 0x7fffffff;\n"
+"        }\n"
+"        __syncthreads();\n"
+"        for (int c = 0; c < chunk_cells; c++) {\n"
+"            if (sh_cs[c] == q_s && sh_cp[c] >= 0 && sh_cp[c] <= q_p) {\n"
+"                const int64_t kv_off = ((int64_t)(k_base + c) * l_n_head_kv + hkv) * head_dim;\n"
+"                sh_kv[tid] = (tid < head_dim) ? ((l_kv_mode == 3) ? q4fa_bf16_to_f32(l_k_cache.data[kv_off + tid]) : q4fa_f16_to_f32(l_k_cache.data[kv_off + tid])) : 0.0f;\n"
+"                __syncthreads();\n"
+"                float s = 0.0f;\n"
+"                for (int k = 0; k < 8; k++) {\n"
+"                    const int d = ln * 8 + k;\n"
+"                    if (d < head_dim) s += qr[k] * sh_kv[d];\n"
+"                }\n"
+"                s += __shfl_xor_sync(0xffffffffu, s, 16);\n"
+"                s += __shfl_xor_sync(0xffffffffu, s, 8);\n"
+"                s += __shfl_xor_sync(0xffffffffu, s, 4);\n"
+"                s += __shfl_xor_sync(0xffffffffu, s, 2);\n"
+"                s += __shfl_xor_sync(0xffffffffu, s, 1);\n"
+"                const float m_new = (s > m_val) ? s : m_val;\n"
+"                const float alpha = (l_val == 0.0f) ? 0.0f : expf(m_val - m_new);\n"
+"                const float beta  = expf(s - m_new);\n"
+"                m_val = m_new;\n"
+"                l_val = l_val * alpha + beta;\n"
+"                __syncthreads();\n"
+"                sh_kv[tid] = (tid < head_dim) ? ((l_kv_mode == 3) ? q4fa_bf16_to_f32(l_v_cache.data[kv_off + tid]) : q4fa_f16_to_f32(l_v_cache.data[kv_off + tid])) : 0.0f;\n"
+"                __syncthreads();\n"
+"                if (wp < gqa) {\n"
+"                    for (int k = 0; k < 8; k++) {\n"
+"                        const int d = ln * 8 + k;\n"
+"                        if (d < head_dim) acc[k] = acc[k] * alpha + beta * sh_kv[d];\n"
+"                    }\n"
+"                }\n"
+"                __syncthreads();\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    if (wp < gqa) {\n"
+"        if (l_n_splits <= 1) {\n"
+"            const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;\n"
+"            const int64_t gb = (int64_t)tok * l_qg_stride + (int64_t)hq * 512 + 256;\n"
+"            const int64_t ob = ((int64_t)tok * l_n_head + hq) * head_dim;\n"
+"            for (int k = 0; k < 8; k++) {\n"
+"                const int d = ln * 8 + k;\n"
+"                if (d < head_dim) {\n"
+"                    const float gv = 1.0f / (1.0f + expf(-l_q_gate_in.data[gb + d]));\n"
+"                    l_attn_out.data[ob + d] = (acc[k] * inv_l) * gv;\n"
+"                }\n"
+"            }\n"
+"        } else {\n"
+"            const int64_t p_idx = ((int64_t)tok * l_n_head + hq) * l_n_splits + sp;\n"
+"            if (ln == 0) {\n"
+"                l_sk_max.data[p_idx] = m_val;\n"
+"                l_sk_sum.data[p_idx] = l_val;\n"
+"            }\n"
+"            const int64_t ab = p_idx * head_dim;\n"
+"            for (int k = 0; k < 8; k++) {\n"
+"                const int d = ln * 8 + k;\n"
+"                if (d < head_dim) l_sk_out.data[ab + d] = acc[k];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n";
+
+const char *qwen4_cuda_fa_skip_cu_source(size_t *out_len) {
+    if (out_len) *out_len = sizeof(g_q4_fa_multislot_skip_cu_src) - 1u;
+    return g_q4_fa_multislot_skip_cu_src;
+}
+
+static void q4_init_fa_multislot_kernels(Qwen4Session *s) {
+    if (!s) return;
+    s->fa_skip_masked_off = q4_cuda_env_is_off("PSIONIC_CUDA_FA_SKIP_MASKED");
+    const char *bp = getenv("PSIONIC_FA_BLK_PART");
+    coax_string bp_s = { bp ? bp : "", bp ? (int64_t)strlen(bp) : 0 };
+    s->fa_blk_part_off = fa_blk_part_enabled(bp_s) ? 0 : 1;
+
+    if (s->module != NULL &&
+        pc_kernel(s->module, "q4_fa_multislot_chunk_map", &s->k_fa_ms_chunk_map) == PC_OK &&
+        pc_kernel(s->module, "q4_fa_multislot_flash_tile4", &s->k_fa_ms_flash_tile4) == PC_OK) {
+        return;
+    }
+    s->k_fa_ms_chunk_map = NULL;
+    s->k_fa_ms_flash_tile4 = NULL;
+
+    const char *jit_dis = getenv("CUDA_DISABLE_PTX_JIT");
+    int no_jit = (jit_dis && jit_dis[0] && strcmp(jit_dis, "0") != 0) ? 1 : 0;
+    if (no_jit) return;
+
+    double sec = 0.0;
+    if (pc_compile(g_q4_fa_multislot_skip_cu_src, sizeof(g_q4_fa_multislot_skip_cu_src) - 1u,
+                   "q4_fa_multislot_skip.cu", &s->fa_ms_mod, &sec) != PC_OK) {
+        s->fa_ms_mod = NULL;
+        return;
+    }
+    if (pc_kernel(s->fa_ms_mod, "q4_fa_multislot_chunk_map", &s->k_fa_ms_chunk_map) != PC_OK ||
+        pc_kernel(s->fa_ms_mod, "q4_fa_multislot_flash_tile4", &s->k_fa_ms_flash_tile4) != PC_OK) {
+        (void)pc_unload(s->fa_ms_mod);
+        s->fa_ms_mod = NULL;
+        s->k_fa_ms_chunk_map = NULL;
+        s->k_fa_ms_flash_tile4 = NULL;
+    }
+}
+
+int qwen4_cuda_fa_multislot_forward(Qwen4Session *s,
+                                    uint64_t walk_key,
+                                    int n_q,
+                                    int q_tile_rows,
+                                    int n_kv,
+                                    int chunk_cells,
+                                    int n_slots,
+                                    int words_per_slot,
+                                    int chunk_stride,
+                                    int n_splits,
+                                    int kv_mode,
+                                    int qg_stride,
+                                    PcBuffer d_slot_bitmap,
+                                    PcBuffer d_chunk_min_pos,
+                                    PcBuffer d_cell_slot,
+                                    PcBuffer d_cell_pos,
+                                    PcBuffer d_query_slot,
+                                    PcBuffer d_query_pos,
+                                    PcBuffer d_active_chunks,
+                                    PcBuffer d_active_counts,
+                                    PcBuffer d_q_in,
+                                    PcBuffer d_q_gate_in,
+                                    PcBuffer d_k_cache,
+                                    PcBuffer d_v_cache,
+                                    PcBuffer d_sk_max,
+                                    PcBuffer d_sk_sum,
+                                    PcBuffer d_sk_out,
+                                    PcBuffer d_attn_out) {
+    if (!s || !s->k_fa_ms_chunk_map || !s->k_fa_ms_flash_tile4 ||
+        n_q <= 0 || q_tile_rows <= 0 || n_kv <= 0 || chunk_cells <= 0 || chunk_cells > 32 ||
+        n_slots <= 0 || n_splits <= 0) {
+        return 1;
+    }
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    const int n_head    = (int)hp->n_head;
+    const int n_head_kv = (int)hp->n_head_kv;
+    const int head_dim  = (int)hp->key_length;
+    const int n_chunks  = (n_kv + chunk_cells - 1) / chunk_cells;
+    const int n_qtiles  = (n_q + q_tile_rows - 1) / q_tile_rows;
+    const int skip_on   = q4_cuda_env_is_off("PSIONIC_CUDA_FA_SKIP_MASKED") ? 0 : 1;
+    const char *bp_env  = getenv("PSIONIC_FA_BLK_PART");
+    coax_string bp_cs   = { bp_env ? bp_env : "", bp_env ? (int64_t)strlen(bp_env) : 0 };
+    const int blk_part  = fa_blk_part_enabled(bp_cs) ? 1 : 0;
+    PcStream st         = s->active_stream ? s->active_stream : s->stream;
+
+    const uint64_t eff_key = walk_key ^ ((uint64_t)skip_on << 62) ^ ((uint64_t)blk_part << 61);
+    if (walk_key != 0 && s->fa_act_cache_valid && s->fa_act_cache_key == eff_key) {
+        s->fa_act_hits++;
+    } else {
+        PcArg am[15] = {
+            a_int(n_q), a_int(q_tile_rows), a_int(n_chunks), a_int(n_slots), a_int(words_per_slot),
+            a_int(chunk_stride), a_int(blk_part), a_int(skip_on),
+            a_view(d_slot_bitmap, 0, (int64_t)n_slots * words_per_slot),
+            a_view(d_chunk_min_pos, 0, n_chunks),
+            a_view(d_query_slot, 0, n_q),
+            a_view(d_query_pos, 0, n_q),
+            a_view(d_active_chunks, 0, (int64_t)n_qtiles * chunk_stride),
+            a_view(d_active_counts, 0, n_qtiles)
+        };
+        if (pc_launch_groups_smem(s->k_fa_ms_chunk_map, n_qtiles, 256, 0, am, 14, st) != PC_OK) {
+            return 1;
+        }
+        s->fa_act_scans++;
+        if (walk_key != 0) {
+            s->fa_act_cache_key   = eff_key;
+            s->fa_act_cache_valid = 1;
+        }
+    }
+
+    const int64_t kv_elems = (int64_t)n_kv * n_head_kv * head_dim;
+    const int64_t sk_elems = (int64_t)n_q * n_head * n_splits;
+    PcArg af[25] = {
+        a_int(n_q), a_int(q_tile_rows), a_int(n_kv), a_int(chunk_cells),
+        a_int(n_head), a_int(n_head_kv), a_int(head_dim), a_int(n_splits),
+        a_int(chunk_stride), a_int(kv_mode),
+        a_view(d_q_in, 0, (int64_t)n_q * n_head * head_dim),
+        a_view(d_q_gate_in, 0, (int64_t)n_q * qg_stride),
+        a_int(qg_stride),
+        a_view(d_k_cache, 0, kv_elems),
+        a_view(d_v_cache, 0, kv_elems),
+        a_view(d_cell_slot, 0, n_kv),
+        a_view(d_cell_pos, 0, n_kv),
+        a_view(d_query_slot, 0, n_q),
+        a_view(d_query_pos, 0, n_q),
+        a_view(d_active_chunks, 0, (int64_t)n_qtiles * chunk_stride),
+        a_view(d_active_counts, 0, n_qtiles),
+        a_view(d_sk_max ? d_sk_max : d_attn_out, 0, n_splits > 1 ? sk_elems : 1),
+        a_view(d_sk_sum ? d_sk_sum : d_attn_out, 0, n_splits > 1 ? sk_elems : 1),
+        a_view(d_sk_out ? d_sk_out : d_attn_out, 0, n_splits > 1 ? sk_elems * head_dim : 1),
+        a_view(d_attn_out, 0, (int64_t)n_q * n_head * head_dim)
+    };
+    const int64_t items_fa = (int64_t)n_q * n_head_kv * n_splits;
+    if (pc_launch_groups_smem(s->k_fa_ms_flash_tile4, items_fa, 256, 0, af, 25, st) != PC_OK) {
+        return 1;
+    }
+    if (n_splits > 1) {
+        PcArg ar[10] = {
+            a_int(n_head), a_int(head_dim), a_int(n_splits), a_int(qg_stride), a_int(kv_mode),
+            a_view(d_sk_max, 0, sk_elems),
+            a_view(d_sk_sum, 0, sk_elems),
+            a_view(d_sk_out, 0, sk_elems * head_dim),
+            a_view(d_q_gate_in, 0, (int64_t)n_q * qg_stride),
+            a_view(d_attn_out, 0, (int64_t)n_q * n_head * head_dim)
+        };
+        if (q4_call_s(s, Q4K_ATTN_SK_REDUCE, (int64_t)n_q * n_head, 10, ar, st) != 0) return 1;
+    }
+    return 0;
 }
 
 const char *qwen4_backend_name(const Qwen4Session *s) {
@@ -4643,6 +5051,7 @@ void qwen4_session_close(Qwen4Session *s) {
     if (s->prefix_copy_stream) pc_destroy_stream(s->prefix_copy_stream);
     if (s->ple_stream)  pc_destroy_stream(s->ple_stream);
     if (s->stream)      pc_destroy_stream(s->stream);
+    if (s->fa_ms_mod)   pc_unload(s->fa_ms_mod);
     if (s->q4k_gemm_mod) pc_unload(s->q4k_gemm_mod);
     if (s->module)     pc_unload(s->module);
 
@@ -6073,6 +6482,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         }
     }
     q4_init_q4k_gemm_kernels(s);
+    q4_init_fa_multislot_kernels(s);
     if (s->dev_info.major == 9 && s->dev_info.minor == 0) {
         s->ksmem[Q4K_SM90_FA3_QSA]       = 91136u;
         s->ksmem[Q4K_SM90_FP8_GEMM_128]  = 51200u;

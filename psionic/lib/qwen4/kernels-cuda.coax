@@ -21404,3 +21404,314 @@ q4_test_check_rpp_and_finalize :: (num_tokens:int, top_k:int, num_experts:int, u
         #assert f32_bits(res_got[i]) == f32_bits(res_ref[i]);
     }
 }
+
+// =========================================================================
+// AC-07 (`OpenAgentsInc/psionic#1279`): Multi-Slot Shared-KV Per-Sequence
+// Chunk Mask Scanner & Masked-Chunk-Skipping GQA FlashAttention
+// =========================================================================
+
+// Cooperative 256-thread per-query-tile (`q_tile_rows <= 64`) active KV chunk compactor.
+// Scans ONLY valid query rows `[0, q_valid)` when `blk_part_enabled != 0` (`PSIONIC_FA_BLK_PART`),
+// and skips 100% of non-owner / future KV chunks when `skip_masked_enabled != 0` (`PSIONIC_CUDA_FA_SKIP_MASKED`).
+// Launch groups = (n_q + q_tile_rows - 1) / q_tile_rows, threads = 256.
+q4_fa_multislot_chunk_map :: (
+    item:int, n_q:int, q_tile_rows:int, n_chunks:int, n_slots:int, words_per_slot:int,
+    chunk_stride:int, blk_part_enabled:int, skip_masked_enabled:int,
+    slot_bitmap:[]u32, chunk_min_pos:[]s32, query_slot:[]s32, query_pos:[]s32,
+    active_chunks_out:[]s32, active_counts_out:[]s32
+) #export_c #effects(all) {
+    sh_qs:[64]s32 = ---;
+    sh_qp:[64]s32 = ---;
+    sh_cnt:[256]s32 = ---;
+
+    q0 := item * q_tile_rows;
+    if q0 >= n_q || q_tile_rows <= 0 || q_tile_rows > 64 || n_chunks <= 0 { return; }
+    is_partial := q0 + q_tile_rows > n_q;
+    q_valid := ifx is_partial then (n_q - q0) else q_tile_rows;
+    force_all := (skip_masked_enabled == 0) || (is_partial && blk_part_enabled == 0);
+
+    for thread:0..<Q4_T256 {
+        if thread < 64 {
+            sh_qs[thread] = ifx thread < q_valid then query_slot[q0 + thread] else -1;
+            sh_qp[thread] = ifx thread < q_valid then query_pos[q0 + thread] else -1;
+        }
+    }
+
+    q_div := n_chunks >> 8;
+    rem := n_chunks & 255;
+    for thread:0..<Q4_T256 {
+        c0 := q_div * thread + (ifx thread < rem then thread else rem);
+        c1 := c0 + q_div + (ifx thread < rem then 1 else 0);
+        c_loc := 0;
+        for c:c0..<c1 {
+            keep := force_all;
+            if !keep {
+                c_min := cast(int)chunk_min_pos[c];
+                w_off := c >> 5;
+                bit_m := cast(u32)1 << cast(u32)(c & 31);
+                for rq:0..<q_valid {
+                    s := cast(int)sh_qs[rq];
+                    if s >= 0 && s < n_slots {
+                        if (slot_bitmap[s * words_per_slot + w_off] & bit_m) != 0 && c_min <= cast(int)sh_qp[rq] {
+                            keep = true;
+                        }
+                    }
+                }
+            }
+            if keep { c_loc += 1; }
+        }
+        sh_cnt[thread] = cast(s32)c_loc;
+    }
+
+    out_base := item * chunk_stride;
+    for thread:0..<Q4_T256 {
+        if thread == 0 {
+            tot:s32 = 0;
+            for j:0..<256 { tot += sh_cnt[j]; }
+            capped := ifx cast(int)tot <= chunk_stride then tot else cast(s32)chunk_stride;
+            active_counts_out[item] = capped;
+        }
+        prefix:s32 = 0;
+        for j:0..<thread { prefix += sh_cnt[j]; }
+        c0 := q_div * thread + (ifx thread < rem then thread else rem);
+        c1 := c0 + q_div + (ifx thread < rem then 1 else 0);
+        wr := cast(int)prefix;
+        for c:c0..<c1 {
+            keep := force_all;
+            if !keep {
+                c_min := cast(int)chunk_min_pos[c];
+                w_off := c >> 5;
+                bit_m := cast(u32)1 << cast(u32)(c & 31);
+                for rq:0..<q_valid {
+                    s := cast(int)sh_qs[rq];
+                    if s >= 0 && s < n_slots {
+                        if (slot_bitmap[s * words_per_slot + w_off] & bit_m) != 0 && c_min <= cast(int)sh_qp[rq] {
+                            keep = true;
+                        }
+                    }
+                }
+            }
+            if keep && wr < chunk_stride {
+                active_chunks_out[out_base + wr] = cast(s32)c;
+                wr += 1;
+            }
+        }
+    }
+}
+
+// 256-thread (`8` warps = up to `8` GQA heads per KV head, `head_dim = 256`) Split-K multi-slot FlashAttention
+// walking ONLY precomputed `active_chunks` (`chunk_cells <= 32`) with shared-memory K/V broadcast across GQA heads.
+// `kv_mode`: 0 = IEEE FP16 (`u16`), 3 = BF16 (`u16`).
+// Launch groups = n_q * n_head_kv * n_splits, threads = 256.
+q4_fa_multislot_flash_tile4 :: (
+    item:int, n_q:int, q_tile_rows:int, n_kv:int, chunk_cells:int,
+    n_head:int, n_head_kv:int, head_dim:int, n_splits:int, chunk_stride:int, kv_mode:int,
+    q_in:[]f32, q_gate_in:[]f32, qg_stride:int,
+    k_cache:[]u16, v_cache:[]u16,
+    cell_slot:[]s32, cell_pos:[]s32, query_slot:[]s32, query_pos:[]s32,
+    active_chunks:[]s32, active_counts:[]s32,
+    sk_max:[]f32, sk_sum:[]f32, sk_out:[]f32, attn_out:[]f32
+) #export_c #effects(all) {
+    q_sh:[2048]f32 = ---;
+    acc_sh:[2048]f32 = ---;
+    sh_kv:[256]f32 = ---;
+    part:[256]f32 = ---;
+    st_m:[8]f32 = ---;
+    st_l:[8]f32 = ---;
+    st_a:[8]f32 = ---;
+    st_b:[8]f32 = ---;
+    sh_cs:[32]s32 = ---;
+    sh_cp:[32]s32 = ---;
+
+    if n_q <= 0 || q_tile_rows <= 0 || n_head_kv <= 0 || n_splits <= 0 || chunk_cells <= 0 || chunk_cells > 32 { return; }
+    hk_splits := n_head_kv * n_splits;
+    tok := item / hk_splits;
+    if tok >= n_q { return; }
+    rem := item % hk_splits;
+    hkv := rem / n_splits;
+    sp := rem % n_splits;
+    gqa := n_head / n_head_kv;
+    if gqa <= 0 || gqa > 8 || head_dim <= 0 || head_dim > 256 { return; }
+
+    scale := 1.0f32 / sqrt(f32(head_dim));
+    qt := tok / q_tile_rows;
+    n_act := cast(int)active_counts[qt];
+    act_per := (n_act + n_splits - 1) / n_splits;
+    ai_lo := sp * act_per;
+    ai_hi_raw := ai_lo + act_per;
+    ai_hi := ifx ai_hi_raw < n_act then ai_hi_raw else n_act;
+    act_base := qt * chunk_stride;
+    q_s := query_slot[tok];
+    q_p := query_pos[tok];
+
+    for thread:0..<Q4_T256 {
+        wp := thread >> 5;
+        ln := thread & 31;
+        hq := hkv * gqa + wp;
+        for k:0..<8 {
+            d := ln * 8 + k;
+            q_sh[thread * 8 + k] = ifx (wp < gqa && d < head_dim) then q_in[(tok * n_head + hq) * head_dim + d] * scale else 0.0f32;
+            acc_sh[thread * 8 + k] = 0.0f32;
+        }
+        if thread < 8 {
+            st_m[thread] = Q4_NEG_INF;
+            st_l[thread] = 0.0f32;
+            st_a[thread] = 0.0f32;
+            st_b[thread] = 0.0f32;
+        }
+    }
+
+    for ai:ai_lo..<ai_hi {
+        chk := cast(int)active_chunks[act_base + ai];
+        if chk >= 0 {
+            k_base := chk * chunk_cells;
+            for thread:0..<Q4_T256 {
+                if thread < 32 {
+                    ks := k_base + thread;
+                    sh_cs[thread] = ifx (thread < chunk_cells && ks < n_kv) then cell_slot[ks] else -3;
+                    sh_cp[thread] = ifx (thread < chunk_cells && ks < n_kv) then cell_pos[ks] else 0x7fffffff;
+                }
+            }
+            for c:0..<chunk_cells {
+                if sh_cs[c] == q_s && sh_cp[c] >= 0 && sh_cp[c] <= q_p {
+                    ks := k_base + c;
+                    kv_off := (ks * n_head_kv + hkv) * head_dim;
+                    for thread:0..<Q4_T256 {
+                        sh_kv[thread] = ifx thread < head_dim then (
+                            ifx kv_mode == 3 then f32_from_bits(cast(u32)k_cache[kv_off + thread] << 16)
+                                             else q4_fp16(cast(u32)k_cache[kv_off + thread])
+                        ) else 0.0f32;
+                    }
+                    for thread:0..<Q4_T256 {
+                        ln := thread & 31;
+                        s:f32 = 0.0f32;
+                        for k:0..<8 {
+                            d := ln * 8 + k;
+                            if d < head_dim {
+                                s += q_sh[thread * 8 + k] * sh_kv[d];
+                            }
+                        }
+                        part[thread] = s;
+                    }
+                    for thread:0..<Q4_T256 {
+                        if thread < gqa {
+                            score:f32 = 0.0f32;
+                            for j:0..<32 { score += part[thread * 32 + j]; }
+                            m_old := st_m[thread];
+                            m_new := ifx score > m_old then score else m_old;
+                            alpha := ifx st_l[thread] == 0.0f32 then 0.0f32 else exp(m_old - m_new);
+                            beta  := exp(score - m_new);
+                            st_m[thread] = m_new;
+                            st_l[thread] = st_l[thread] * alpha + beta;
+                            st_a[thread] = alpha;
+                            st_b[thread] = beta;
+                        }
+                        sh_kv[thread] = ifx thread < head_dim then (
+                            ifx kv_mode == 3 then f32_from_bits(cast(u32)v_cache[kv_off + thread] << 16)
+                                             else q4_fp16(cast(u32)v_cache[kv_off + thread])
+                        ) else 0.0f32;
+                    }
+                    for thread:0..<Q4_T256 {
+                        wp := thread >> 5;
+                        ln := thread & 31;
+                        if wp < gqa {
+                            alpha := st_a[wp];
+                            beta  := st_b[wp];
+                            for k:0..<8 {
+                                d := ln * 8 + k;
+                                if d < head_dim {
+                                    acc_sh[thread * 8 + k] = acc_sh[thread * 8 + k] * alpha + beta * sh_kv[d];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for thread:0..<Q4_T256 {
+        wp := thread >> 5;
+        ln := thread & 31;
+        hq := hkv * gqa + wp;
+        if wp < gqa {
+            if n_splits <= 1 {
+                l_tot := st_l[wp];
+                inv_l := ifx l_tot > 0.0f32 then (1.0f32 / l_tot) else 0.0f32;
+                gb := tok * qg_stride + hq * 512 + 256;
+                ob := (tok * n_head + hq) * head_dim;
+                for k:0..<8 {
+                    d := ln * 8 + k;
+                    if d < head_dim {
+                        gv := 1.0f32 / (1.0f32 + exp(-q_gate_in[gb + d]));
+                        attn_out[ob + d] = (acc_sh[thread * 8 + k] * inv_l) * gv;
+                    }
+                }
+            } else {
+                p_idx := (tok * n_head + hq) * n_splits + sp;
+                if ln == 0 {
+                    sk_max[p_idx] = st_m[wp];
+                    sk_sum[p_idx] = st_l[wp];
+                }
+                ab := p_idx * head_dim;
+                for k:0..<8 {
+                    d := ln * 8 + k;
+                    if d < head_dim {
+                        sk_out[ab + d] = acc_sh[thread * 8 + k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#test "AC-07 CUDA q4_fa_multislot_chunk_map + q4_fa_multislot_flash_tile4 0-ULP skip parity" #steps 500000000 {
+    // 4 interleaved sequences across 4 chunks of 32 cells (`n_kv = 128`), ragged `n_q = 3` partial query tile (`q_tile_rows = 8`)!
+    c_slot:[128]s32; c_pos:[128]s32; c_min:[4]s32;
+    slot_bm:[4]u32;
+    slot_bm[0] = 1; slot_bm[1] = 2; slot_bm[2] = 4; slot_bm[3] = 8;
+    for b:0..<4 {
+        c_min[b] = 0;
+        for j:0..<32 {
+            idx := b * 32 + j;
+            c_slot[idx] = cast(s32)b;
+            c_pos[idx]  = cast(s32)j;
+        }
+    }
+    q_slot:[3]s32; q_pos:[3]s32;
+    q_slot[0] = 1; q_slot[1] = 1; q_slot[2] = 1;
+    q_pos[0]  = 4; q_pos[1]  = 17; q_pos[2]  = 30;
+
+    act_skip:[8]s32; cnt_skip:[2]s32;
+    act_full:[8]s32; cnt_full:[2]s32;
+    act_np:[8]s32;   cnt_np:[2]s32;
+    q4_fa_multislot_chunk_map(0, 3, 8, 4, 4, 1, 8, 1, 1, slot_bm[..], c_min[..], q_slot[..], q_pos[..], act_skip[..], cnt_skip[..]);
+    q4_fa_multislot_chunk_map(0, 3, 8, 4, 4, 1, 8, 1, 0, slot_bm[..], c_min[..], q_slot[..], q_pos[..], act_full[..], cnt_full[..]);
+    q4_fa_multislot_chunk_map(0, 3, 8, 4, 4, 1, 8, 0, 1, slot_bm[..], c_min[..], q_slot[..], q_pos[..], act_np[..],   cnt_np[..]);
+    #assert cnt_skip[0] == 1 && act_skip[0] == 1;
+    #assert cnt_full[0] == 4 && cnt_np[0] == 4;
+
+    q_f32:[12288]f32; q_gate:[24576]f32;
+    kc:[65536]u16; vc:[65536]u16; // 128 cells * 2 kv_heads * 256 bf16 (`kv_mode = 3`)
+    for i:0..<12288 { q_f32[i]  = f32((i * 7 + 3) % 13 - 6) * 0.125f32; }
+    for i:0..<24576 { q_gate[i] = f32((i * 5 + 1) % 9 - 4) * 0.25f32; }
+    for i:0..<65536 {
+        kc[i] = cast,trunc(u16)(f32_bits(f32((i * 5 + 1) % 11 - 5) * 0.25f32) >> 16);
+        vc[i] = cast,trunc(u16)(f32_bits(f32((i * 3 + 2) % 13 - 6) * 0.25f32) >> 16);
+    }
+    sk_m:[4]f32; sk_s:[4]f32; sk_o:[4]f32;
+    out_skip:[12288]f32; out_full:[12288]f32;
+    for g:0..<6 {
+        q4_fa_multislot_flash_tile4(g, 3, 8, 128, 32, 16, 2, 256, 1, 8, 3,
+                                    q_f32[..], q_gate[..], 8192, kc[..], vc[..],
+                                    c_slot[..], c_pos[..], q_slot[..], q_pos[..],
+                                    act_skip[..], cnt_skip[..], sk_m[..], sk_s[..], sk_o[..], out_skip[..]);
+        q4_fa_multislot_flash_tile4(g, 3, 8, 128, 32, 16, 2, 256, 1, 8, 3,
+                                    q_f32[..], q_gate[..], 8192, kc[..], vc[..],
+                                    c_slot[..], c_pos[..], q_slot[..], q_pos[..],
+                                    act_full[..], cnt_full[..], sk_m[..], sk_s[..], sk_o[..], out_full[..]);
+    }
+    for i:0..<12288 {
+        #assert f32_bits(out_skip[i]) == f32_bits(out_full[i]);
+    }
+}

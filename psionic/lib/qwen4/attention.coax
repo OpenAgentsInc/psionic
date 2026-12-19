@@ -288,6 +288,243 @@ q4_attn_forward :: (s: Q4AttnShape, past_len: int, tokens: int, has_sel: bool,
     return Q4AttnResult.{written = out_len};
 }
 
+// ---- AC-07 (`psionic#1279`): `#authority` Multi-Slot KV Block Ownership, Partial-Tile Mask Reducer, Row-List Gather & M1-M4 Few-Row MMA Gates ----
+
+Q4_WT_Q8_0 :: 8;
+Q4_WT_Q4_K :: 12;
+Q4_WT_Q6_K :: 14;
+Q4_MMA_ROWS_FIRST :: 16;
+Q4_MMA_ROWS_MAX :: 64;
+Q4_MMA_Q6K_WIDE_ROWS_MAX :: 5120;
+Q4_MMA_Q8_0_WIDE_ROWS_MAX :: 17408;
+Q4_FA_VEC_ROW_LIST_HEAD_DIM :: 256;
+Q4_FA_VEC_ROW_LIST_MAX_Q :: 19;
+Q4_FA_VEC_ROW_LIST_MIN_SPAN :: 168820736;
+Q4_FA_MAX_SLOTS :: 256;
+Q4_FA_MAX_BLOCKS :: 32768;
+Q4_FA_MAX_CELLS :: 1048576;
+Q4_FA_MAX_BLOCK_SIZE :: 4096;
+
+fa_blk_part_enabled :: (env_val: string) -> bool #export_c #effects(all) {
+    if env_val.count == 1 && env_val[0] == 48 { return false; }
+    return true;
+}
+
+fa_parse_tri_env :: (env_val: string) -> int #export_c #effects(all) {
+    if env_val.count != 1 { return -1; }
+    if env_val[0] == 48 { return 0; }
+    if env_val[0] == 49 { return 1; }
+    return -1;
+}
+
+fa_vec_row_list_admit :: (is_m3_ultra: bool, head_dim: int, n_q: int, kv_is_unquant: bool, kv_span_bytes: int, env_mode: int) -> bool #export_c #effects(all) {
+    if !kv_is_unquant || head_dim != Q4_FA_VEC_ROW_LIST_HEAD_DIM || n_q < 1 || n_q > Q4_FA_VEC_ROW_LIST_MAX_Q || kv_span_bytes < 1 {
+        return false;
+    }
+    if env_mode == 0 { return false; }
+    if env_mode == 1 { return true; }
+    return is_m3_ultra && kv_span_bytes > Q4_FA_VEC_ROW_LIST_MIN_SPAN;
+}
+
+mma_clamp_rows_max :: (env_rows_max: int) -> int #export_c #effects(all) {
+    if env_rows_max <= 0 { return Q4_MMA_ROWS_MAX; }
+    if env_rows_max < Q4_MMA_ROWS_FIRST { return Q4_MMA_ROWS_FIRST; } // mutant: equivalent (at env_rows_max == 16 both branches return 16)
+    if env_rows_max > Q4_MMA_ROWS_MAX { return Q4_MMA_ROWS_MAX; } // mutant: equivalent (at env_rows_max == 64 both branches return 64)
+    return env_rows_max;
+}
+
+mma_wide_rows_limit :: (qtype: int) -> int #export_c #effects(all) {
+    if qtype == Q4_WT_Q6_K { return Q4_MMA_Q6K_WIDE_ROWS_MAX; }
+    if qtype == Q4_WT_Q8_0 { return Q4_MMA_Q8_0_WIDE_ROWS_MAX; }
+    return 2147483647;
+}
+
+mma_few_row_admit :: (has_m5_tensorops: bool, env_rows_max: int, qtype: int, weight_rows: int, weight_cols: int, batch_rows: int) -> bool #export_c #effects(all) {
+    is_k_quant := qtype == Q4_WT_Q4_K || qtype == Q4_WT_Q6_K;
+    is_q8 := qtype == Q4_WT_Q8_0;
+    if !is_k_quant && !is_q8 { return false; }
+    if weight_rows < 1 || weight_cols < 64 { return false; }
+    col_align := ifx is_k_quant then 256 else 32;
+    if weight_cols % col_align != 0 { return false; }
+    rows_cap := mma_clamp_rows_max(env_rows_max);
+    if batch_rows < 1 || batch_rows > rows_cap { return false; }
+    if batch_rows > Q4_MMA_ROWS_FIRST {
+        if has_m5_tensorops && env_rows_max <= 0 { return false; } // mutant: equivalent (for env_rows_max == 1, rows_cap == 16 so batch_rows > 16 already returned false above)
+        if weight_rows > mma_wide_rows_limit(qtype) { return false; }
+    }
+    return true;
+}
+
+fa_slot_bitmap_words :: (n_blocks: int) -> int #export_c #effects(all) {
+    if n_blocks <= 0 { return 0; }
+    return (n_blocks - 1) / 32 + 1;
+}
+
+fa_pad_count :: (active_cnt: int, pad_multiple: int) -> int #effects(all) {
+    if active_cnt <= 0 { return 0; }
+    return ((active_cnt - 1) / pad_multiple + 1) * pad_multiple;
+}
+
+fa_build_slot_block_bitmap :: (n_slots: int, n_cells: int, block_size: int, cell_slot: [] const s32, bitmap_out: [] u32) -> Q4AttnStatus #export_c #effects(all) {
+    if n_slots < 1 || n_slots > Q4_FA_MAX_SLOTS || n_cells < 1 || n_cells > Q4_FA_MAX_CELLS || block_size < 1 || block_size > Q4_FA_MAX_BLOCK_SIZE {
+        return Q4AttnStatus.shape;
+    }
+    n_blocks := (n_cells - 1) / block_size + 1;
+    if n_blocks > Q4_FA_MAX_BLOCKS { return Q4AttnStatus.shape; }
+    words := fa_slot_bitmap_words(n_blocks);
+    need_words := n_slots * words;
+    if cell_slot.count < n_cells || bitmap_out.count < need_words {
+        return Q4AttnStatus.capacity;
+    }
+    for c: 0..<n_cells {
+        sv := int(cell_slot[c]);
+        if sv < -1 || sv >= n_slots { return Q4AttnStatus.mask; }
+    }
+    for i: 0..<need_words { bitmap_out[i] = 0; }
+    for c: 0..<n_cells {
+        sv := int(cell_slot[c]);
+        if sv >= 0 {
+            b := c / block_size;
+            w_idx := sv * words + (b >> 5);
+            bitmap_out[w_idx] = bitmap_out[w_idx] | (u32(1) << u32(b & 31));
+        }
+    }
+    return Q4AttnStatus.ok;
+}
+
+fa_slot_owns_block :: (bitmap: [] const u32, n_slots: int, n_blocks: int, slot: int, block_idx: int) -> bool #export_c #effects(all) {
+    if n_slots > Q4_FA_MAX_SLOTS || n_blocks > Q4_FA_MAX_BLOCKS || slot < 0 || slot >= n_slots || block_idx < 0 || block_idx >= n_blocks {
+        return false;
+    }
+    words := fa_slot_bitmap_words(n_blocks);
+    if bitmap.count < n_slots * words { return false; }
+    return ((bitmap[slot * words + (block_idx >> 5)] >> u32(block_idx & 31)) & 1) != 0;
+}
+
+fa_slot_tile_skip_block :: (bitmap: [] const u32, block_min_pos: [] const s32, n_slots: int, n_blocks: int, query_slot: [] const s32, query_pos: [] const s32, n_q: int, q0: int, q_tile_rows: int, block_idx: int, blk_part_enabled: bool) -> bool #export_c #effects(all) {
+    if n_slots > Q4_FA_MAX_SLOTS || n_blocks > Q4_FA_MAX_BLOCKS || q0 < 0 || q0 >= n_q || q_tile_rows < 1 || block_idx < 0 || block_idx >= n_blocks {
+        return false;
+    }
+    words := fa_slot_bitmap_words(n_blocks);
+    if bitmap.count < n_slots * words || block_min_pos.count < n_blocks || query_slot.count < n_q || query_pos.count < n_q {
+        return false;
+    }
+    is_partial := q_tile_rows > n_q - q0;
+    if is_partial && !blk_part_enabled { return false; }
+    q_end := ifx is_partial then n_q else q0 + q_tile_rows;
+    b_min := int(block_min_pos[block_idx]);
+    w_off := block_idx >> 5;
+    bit_mask := u32(1) << u32(block_idx & 31);
+    for r: q0..<q_end {
+        s := int(query_slot[r]);
+        if s < 0 || s >= n_slots { return false; }
+        if (bitmap[s * words + w_off] & bit_mask) != 0 && b_min <= int(query_pos[r]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fa_partial_tile_block_active :: (mask: [] const u8, n_q: int, n_kv: int, mask_stride: int, q0: int, q_tile_rows: int, kv_block_idx: int, kv_block_cols: int, blk_part_enabled: bool) -> bool #export_c #effects(all) {
+    if n_kv < 1 || mask_stride < n_kv || q0 < 0 || q0 >= n_q || q_tile_rows < 1 || kv_block_cols < 1 || kv_block_idx < 0 {
+        return false;
+    }
+    if kv_block_idx > (n_kv - 1) / kv_block_cols { return false; }
+    need_mask := (n_q - 1) * mask_stride + n_kv;
+    if mask.count < need_mask { return true; }
+    is_partial := q_tile_rows > n_q - q0;
+    if is_partial && !blk_part_enabled { return true; }
+    q_end := ifx is_partial then n_q else q0 + q_tile_rows;
+    c0 := kv_block_idx * kv_block_cols;
+    c_end := ifx kv_block_cols < n_kv - c0 then c0 + kv_block_cols else n_kv; // mutant: equivalent (at kv_block_cols == n_kv - c0, c0 + kv_block_cols == n_kv)
+    for r: q0..<q_end {
+        row_off := r * mask_stride;
+        for c: c0..<c_end {
+            if mask[row_off + c] != 0 { return true; }
+        }
+    }
+    return false;
+}
+
+fa_col_unmasked :: (mask: [] const u8, n_q: int, mask_stride: int, col: int) -> bool #effects(all) {
+    for r: 0..<n_q {
+        if mask[r * mask_stride + col] != 0 { return true; }
+    }
+    return false;
+}
+
+fa_build_row_list :: (mask: [] const u8, n_q: int, n_kv: int, mask_stride: int, pad_multiple: int, row_list_out: [] s32) -> Q4AttnResult #export_c #effects(all) {
+    if n_q < 1 || n_q > Q4_MMA_ROWS_MAX || n_kv < 1 || n_kv > Q4_FA_MAX_CELLS || mask_stride < n_kv || pad_multiple < 1 || pad_multiple > 256 {
+        return Q4AttnResult.{status = Q4AttnStatus.shape};
+    }
+    need_mask := (n_q - 1) * mask_stride + n_kv;
+    if mask.count < need_mask {
+        return Q4AttnResult.{status = Q4AttnStatus.capacity};
+    }
+    for r: 0..<n_q {
+        row_off := r * mask_stride;
+        for c: 0..<n_kv {
+            if mask[row_off + c] > 1 { return Q4AttnResult.{status = Q4AttnStatus.mask}; }
+        }
+    }
+    active_cnt := 0;
+    for c: 0..<n_kv {
+        if fa_col_unmasked(mask, n_q, mask_stride, c) { active_cnt += 1; }
+    }
+    padded_cnt := fa_pad_count(active_cnt, pad_multiple);
+    if row_list_out.count < padded_cnt {
+        return Q4AttnResult.{status = Q4AttnStatus.capacity};
+    }
+    wr := 0;
+    for c: 0..<n_kv {
+        if fa_col_unmasked(mask, n_q, mask_stride, c) {
+            row_list_out[wr] = s32(c);
+            wr += 1;
+        }
+    }
+    for p: wr..<padded_cnt {
+        row_list_out[p] = -1;
+    }
+    return Q4AttnResult.{status = Q4AttnStatus.ok, written = wr};
+}
+
+fa_slot_cell_visible :: (cell_slot: [] const s32, cell_pos: [] const s32, c: int, target_slot: int, max_pos: int) -> bool #effects(all) {
+    p := int(cell_pos[c]);
+    return int(cell_slot[c]) == target_slot && p >= 0 && p <= max_pos;
+}
+
+fa_build_slot_row_list :: (cell_slot: [] const s32, cell_pos: [] const s32, n_cells: int, n_slots: int, target_slot: int, max_pos: int, pad_multiple: int, row_list_out: [] s32) -> Q4AttnResult #export_c #effects(all) {
+    if n_cells < 1 || n_cells > Q4_FA_MAX_CELLS || n_slots < 1 || n_slots > Q4_FA_MAX_SLOTS || target_slot < 0 || target_slot >= n_slots || max_pos < 0 || pad_multiple < 1 || pad_multiple > 256 {
+        return Q4AttnResult.{status = Q4AttnStatus.shape};
+    }
+    if cell_slot.count < n_cells || cell_pos.count < n_cells {
+        return Q4AttnResult.{status = Q4AttnStatus.capacity};
+    }
+    active_cnt := 0;
+    for c: 0..<n_cells {
+        sv := int(cell_slot[c]);
+        if sv < -1 || sv >= n_slots { return Q4AttnResult.{status = Q4AttnStatus.mask}; }
+        if fa_slot_cell_visible(cell_slot, cell_pos, c, target_slot, max_pos) {
+            active_cnt += 1;
+        }
+    }
+    padded_cnt := fa_pad_count(active_cnt, pad_multiple);
+    if row_list_out.count < padded_cnt {
+        return Q4AttnResult.{status = Q4AttnStatus.capacity};
+    }
+    wr := 0;
+    for c: 0..<n_cells {
+        if fa_slot_cell_visible(cell_slot, cell_pos, c, target_slot, max_pos) {
+            row_list_out[wr] = s32(c);
+            wr += 1;
+        }
+    }
+    for p: wr..<padded_cnt {
+        row_list_out[p] = -1;
+    }
+    return Q4AttnResult.{status = Q4AttnStatus.ok, written = wr};
+}
+
 #test "Qwen4-35B-A3B full-attention IMRoPE dimensions and shape endpoints are admitted safely" {
     q4 := Q4AttnShape.{n_embd = 2048, n_heads = 16, n_kv_heads = 2, head_dim = 256, rotary_dim = 64,
         mrope_sections = [3] int.[11, 11, 10], rope_theta = 10000000.0f32, eps = 0.000001f32};
@@ -527,4 +764,533 @@ q4_attn_forward :: (s: Q4AttnShape, past_len: int, tokens: int, has_sel: bool,
     #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
 
     #assert kc[2] == -8 && kc[3] == -8 && vc[2] == -8 && vc[3] == -8 && out[0] == -7 && out[1] == -7;
+}
+
+// ---- AC-07 (`psionic#1279`) `#test` & `#forall` Specifications ----
+
+#test "AC-07 kill-switches, M3 Ultra head_dim=256 row-list gate, and M1-M4 17..64-row MMA admission endpoints" {
+    // 1. PSIONIC_FA_BLK_PART kill-switch (`"0"` disables partial-tile scan; empty or non-zero keeps it on)
+    #assert fa_blk_part_enabled("");
+    #assert fa_blk_part_enabled("1");
+    #assert fa_blk_part_enabled("true");
+    #assert !fa_blk_part_enabled("0");
+    #assert fa_blk_part_enabled("00");
+    #assert fa_blk_part_enabled("2");
+
+    // 2. Tri-state env parser & M3 Ultra `head_dim = 256` row-list KV gather admission
+    #assert fa_parse_tri_env("") == -1;
+    #assert fa_parse_tri_env("0") == 0;
+    #assert fa_parse_tri_env("1") == 1;
+    #assert fa_parse_tri_env("2") == -1;
+    #assert fa_parse_tri_env("10") == -1;
+
+    min_span := Q4_FA_VEC_ROW_LIST_MIN_SPAN;
+    #assert min_span == 168820736;
+    // Auto (`env_mode = -1`): enabled ONLY on M3 Ultra with unquantized KV, head_dim == 256, n_q in 1..19, span > min_span
+    #assert fa_vec_row_list_admit(true, 256, 1, true, min_span + 1, -1);
+    #assert fa_vec_row_list_admit(true, 256, 19, true, min_span + 1, -1);
+    #assert !fa_vec_row_list_admit(true, 256, 1, true, min_span, -1);
+    #assert !fa_vec_row_list_admit(false, 256, 1, true, min_span + 1, -1);
+    #assert !fa_vec_row_list_admit(true, 128, 1, true, min_span + 1, -1);
+    #assert !fa_vec_row_list_admit(true, 256, 0, true, min_span + 1, -1);
+    #assert !fa_vec_row_list_admit(true, 256, 20, true, min_span + 1, -1);
+    #assert !fa_vec_row_list_admit(true, 256, 1, false, min_span + 1, -1);
+    // Kill-switch (`env_mode = 0`) overrides M3 Ultra auto default
+    #assert !fa_vec_row_list_admit(true, 256, 1, true, min_span + 1, 0);
+    // Opt-in (`env_mode = 1`) enables on non-M3-Ultra and short spans (>= 1 byte), while still requiring unquantized head_dim=256 and n_q in 1..19
+    #assert fa_vec_row_list_admit(false, 256, 1, true, 1, 1);
+    #assert fa_vec_row_list_admit(false, 256, 4, true, 4096, 1);
+    #assert !fa_vec_row_list_admit(false, 256, 1, true, 0, 1);
+    #assert !fa_vec_row_list_admit(false, 128, 1, true, 4096, 1);
+    #assert !fa_vec_row_list_admit(false, 256, 20, true, 4096, 1);
+    #assert !fa_vec_row_list_admit(false, 256, 1, false, 4096, 1);
+
+    // 3. Pre-M5 (`M1`-`M4`) few-row simdgroup MMA batch-row gate (`17..64` rows, clamped `[16, 64]`, wide Q6_K/Q8_0 fallback)
+    #assert mma_clamp_rows_max(-5) == 64;
+    #assert mma_clamp_rows_max(0) == 64;
+    #assert mma_clamp_rows_max(1) == 16;
+    #assert mma_clamp_rows_max(15) == 16;
+    #assert mma_clamp_rows_max(16) == 16;
+    #assert mma_clamp_rows_max(17) == 17;
+    #assert mma_clamp_rows_max(48) == 48;
+    #assert mma_clamp_rows_max(64) == 64;
+    #assert mma_clamp_rows_max(65) == 64;
+    #assert mma_clamp_rows_max(1024) == 64;
+
+    #assert mma_wide_rows_limit(Q4_WT_Q6_K) == 5120;
+    #assert mma_wide_rows_limit(Q4_WT_Q8_0) == 17408;
+    #assert mma_wide_rows_limit(Q4_WT_Q4_K) == 2147483647;
+
+    // Pre-M5 (`has_m5_tensorops == false`) default (`env_rows_max = 0`): admits 1..64 except wide Q6_K (>5120) / Q8_0 (>17408) above 16
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q4_K, 1, 256, 1);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q4_K, 248320, 256, 17);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q4_K, 248320, 256, 64);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q4_K, 248320, 256, 65);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q4_K, 248320, 256, 0);
+
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q6_K, 5120, 256, 17);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q6_K, 5120, 256, 64);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q6_K, 5121, 256, 17);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q6_K, 10240, 256, 16);
+
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q8_0, 17408, 64, 17);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q8_0, 17408, 64, 64);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q8_0, 17409, 64, 17);
+    #assert mma_few_row_admit(false, 0, Q4_WT_Q8_0, 32768, 64, 16);
+
+    // M5 (`has_m5_tensorops == true`): stays on tensor GEMM above 16 unless `env_rows_max > 16` is explicitly set
+    #assert mma_few_row_admit(true, 0, Q4_WT_Q4_K, 4096, 256, 16);
+    #assert !mma_few_row_admit(true, 0, Q4_WT_Q4_K, 4096, 256, 17);
+    #assert !mma_few_row_admit(true, -1, Q4_WT_Q4_K, 4096, 256, 17);
+    #assert !mma_few_row_admit(true, 16, Q4_WT_Q4_K, 4096, 256, 17);
+    #assert mma_few_row_admit(true, 17, Q4_WT_Q4_K, 4096, 256, 17);
+    #assert !mma_few_row_admit(true, 17, Q4_WT_Q4_K, 4096, 256, 18);
+    #assert mma_few_row_admit(true, 64, Q4_WT_Q6_K, 5120, 256, 48);
+    #assert !mma_few_row_admit(true, 64, Q4_WT_Q6_K, 5121, 256, 48);
+    #assert !mma_few_row_admit(false, 16, Q4_WT_Q4_K, 4096, 256, 17);
+    #assert mma_few_row_admit(false, 32, Q4_WT_Q4_K, 4096, 256, 32);
+    #assert !mma_few_row_admit(false, 32, Q4_WT_Q4_K, 4096, 256, 33);
+
+    // Shape & alignment rejections
+    #assert !mma_few_row_admit(false, 0, 99, 1024, 256, 16);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q4_K, 0, 256, 16);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q4_K, 1024, 128, 16);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q6_K, 1024, 224, 16);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q8_0, 1024, 32, 16);
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q8_0, 1024, 96, 16) == false;
+    #assert !mma_few_row_admit(false, 0, Q4_WT_Q8_0, 1024, 65, 16);
+}
+
+#test "AC-07 per-slot KV block ownership bitmap, partial-tile reducer, and row-list boundary validation" {
+    #assert fa_slot_bitmap_words(-1) == 0 && fa_slot_bitmap_words(0) == 0;
+    #assert fa_slot_bitmap_words(1) == 1 && fa_slot_bitmap_words(32) == 1 && fa_slot_bitmap_words(33) == 2 && fa_slot_bitmap_words(64) == 2 && fa_slot_bitmap_words(65) == 3;
+
+    // 4 interleaved slots across 70 cells with block_size = 2 -> 35 blocks -> 2 u32 words per slot (8 words total)
+    cslot: [70] s32;
+    cpos: [70] s32;
+    bmin: [35] s32;
+    for b: 0..<35 {
+        owner := ifx b == 34 then -1 else (b % 4);
+        cslot[b * 2 + 0] = s32(owner);
+        cslot[b * 2 + 1] = s32(owner);
+        p := (b / 4) * 2;
+        cpos[b * 2 + 0] = s32(p);
+        cpos[b * 2 + 1] = s32(p + 1);
+        bmin[b] = ifx owner < 0 then s32(0x7fffffff) else s32(p);
+    }
+    bmap := [9] u32.[99, 99, 99, 99, 99, 99, 99, 99, 77];
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[..], bmap[..]) == Q4AttnStatus.ok;
+    #assert bmap[8] == 77;
+    for b: 0..<35 {
+        for s: 0..<4 {
+            want := b < 34 && (b % 4) == s;
+            #assert fa_slot_owns_block(bmap[0..<8], 4, 35, s, b) == want;
+        }
+    }
+    // Check word-boundary block 32 (owned by slot 0) & block 33 (owned by slot 1) & block 34 (free)
+    #assert fa_slot_owns_block(bmap[0..<8], 4, 35, 0, 32);
+    #assert fa_slot_owns_block(bmap[0..<8], 4, 35, 1, 33);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 35, 0, 34);
+    #assert !fa_slot_owns_block(bmap[0..<8], 257, 35, 0, 0);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 32769, 0, 0);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 35, -1, 0);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 35, 4, 0);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 35, 0, -1);
+    #assert !fa_slot_owns_block(bmap[0..<8], 4, 35, 0, 35);
+    #assert !fa_slot_owns_block(bmap[0..<7], 4, 35, 0, 0);
+    // Exact block_idx == n_blocks check when word has bit `n_blocks` set (`bmap_bits = 3`, `n_blocks = 1`, `block_idx = 1` -> false!)
+    bmap_bits := [1] u32.[3];
+    #assert fa_slot_owns_block(bmap_bits[..], 1, 1, 0, 0);
+    #assert !fa_slot_owns_block(bmap_bits[..], 1, 1, 0, 1);
+
+    // Partial query tile: n_q = 6, tile size Q = 4 -> tile 0 [0..4) is full, tile 1 [4..6) is partial (q_valid = 2, both slot 2 at pos 5)
+    q_slots := [6] s32.[0, 1, 2, 3, 2, 2];
+    q_pos := [6] s32.[10, 10, 5, 10, 4, 5];
+    for b: 0..<35 {
+        skip_part_on := fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 4, 4, b, true);
+        skip_part_off := fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 4, 4, b, false);
+        #assert !skip_part_off;
+        // For tile 1 (valid rows 4,5 -> slot 2, max query_pos = 5), ONLY slot 2 blocks with bmin <= 5 are kept (b = 2, 6, 10)!
+        want_keep := b == 2 || b == 6 || b == 10;
+        #assert skip_part_on == !want_keep;
+    }
+    // Full tile [0..4) skips free block 34 and future blocks (bmin > 10), regardless of blk_part_enabled
+    #assert fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 34, false);
+    #assert fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 32, false);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 20, false);
+    // Single-row tile (`q_tile_rows == 1`) & word-1 bit-0 (`block_idx = 32` owned by slot 0, queried by slot 2 at q0=4 -> skip == true, whereas word 0 bit 0 for slot 2 if bit0 set would fail!)
+    bmap_w1 := [2] u32.[1, 0];
+    bmin_w1: [33] s32;
+    qs_1 := [1] s32.[0];
+    qp_1 := [1] s32.[0];
+    #assert fa_slot_tile_skip_block(bmap_w1[..], bmin_w1[..], 1, 33, qs_1[..], qp_1[..], 1, 0, 1, 32, false);
+    #assert !fa_slot_tile_skip_block(bmap_w1[..], bmin_w1[..], 1, 33, qs_1[..], qp_1[..], 1, 0, 1, 0, false);
+    // Exact full-tile boundary q0 + q_tile_rows == n_q (`q0 = 2, q_tile_rows = 4, n_q = 6`) is NOT partial!
+    #assert fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 2, 4, 0, false);
+
+    // Invalid & upper bounds on fa_slot_tile_skip_block & fa_slot_owns_block (`n_slots = 256`, `n_blocks = 32768`)
+    bm256_z: [257] u32;
+    bm256_z[0] = 1;
+    #assert fa_slot_owns_block(bm256_z[0..<256], 256, 1, 0, 0);
+    #assert !fa_slot_owns_block(bm256_z[..], 257, 1, 0, 0);
+    #assert fa_slot_tile_skip_block(bm256_z[0..<256], bmin_w1[0..<1], 256, 1, qs_1[..], qp_1[..], 1, 0, 1, 0, true) == false;
+    bm256_z[0] = 0;
+    #assert fa_slot_tile_skip_block(bm256_z[0..<256], bmin_w1[0..<1], 256, 1, qs_1[..], qp_1[..], 1, 0, 1, 0, true);
+    #assert !fa_slot_tile_skip_block(bm256_z[..], bmin_w1[0..<1], 257, 1, qs_1[..], qp_1[..], 1, 0, 1, 0, true);
+
+    bm32k: [1025] u32;
+    bmin32k: [32769] s32;
+    bm32k[1023] = 0x80000000;
+    #assert fa_slot_owns_block(bm32k[0..<1024], 1, 32768, 0, 32767);
+    #assert !fa_slot_owns_block(bm32k[..], 1, 32769, 0, 32767);
+    bm32k[1023] = 0;
+    #assert fa_slot_tile_skip_block(bm32k[0..<1024], bmin32k[0..<32768], 1, 32768, qs_1[..], qp_1[..], 1, 0, 1, 32767, true);
+    #assert !fa_slot_tile_skip_block(bm32k[..], bmin32k[..], 1, 32769, qs_1[..], qp_1[..], 1, 0, 1, 32767, true);
+
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 0, 0, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, -1, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 6, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 0, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, -1, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 35, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<7], bmin[..], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[0..<34], 4, 35, q_slots[..], q_pos[..], 6, 0, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[0..<5], q_pos[..], 6, 0, 4, 34, true);
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, q_slots[..], q_pos[0..<5], 6, 0, 4, 34, true);
+    bad_qs := [6] s32.[0, -1, 2, 3, 2, 2];
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, bad_qs[..], q_pos[..], 6, 0, 4, 34, true);
+    bad_qs[1] = 4;
+    #assert !fa_slot_tile_skip_block(bmap[0..<8], bmin[..], 4, 35, bad_qs[..], q_pos[..], 6, 0, 4, 34, true);
+
+    // Bitmap builder error boundaries (must NOT mutate output on error)
+    guard_bm := [8] u32.[11, 22, 33, 44, 55, 66, 77, 88];
+    #assert fa_build_slot_block_bitmap(0, 70, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(257, 70, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(4, 0, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(4, 1048577, 64, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(1, 1048576, 32, cslot[0..<1], guard_bm[..]) == Q4AttnStatus.capacity;
+    #assert fa_build_slot_block_bitmap(1, 32769, 1, cslot[0..<1], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(1, 32768, 1, cslot[0..<1], guard_bm[..]) == Q4AttnStatus.capacity;
+    #assert fa_build_slot_block_bitmap(4, 70, 0, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(4, 70, 4097, cslot[..], guard_bm[..]) == Q4AttnStatus.shape;
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[0..<69], guard_bm[..]) == Q4AttnStatus.capacity;
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[..], guard_bm[0..<7]) == Q4AttnStatus.capacity;
+    cslot[0] = -2;
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.mask;
+    cslot[0] = 0;
+    cslot[10] = -2;
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.mask;
+    cslot[10] = 4;
+    #assert fa_build_slot_block_bitmap(4, 70, 2, cslot[..], guard_bm[..]) == Q4AttnStatus.mask;
+    cslot[10] = 1;
+    #assert guard_bm[0] == 11 && guard_bm[7] == 88;
+    // Exact n_blocks = (n_cells - 1) / block_size + 1 boundary (`n_slots = 1`, `block_size = 1`, and `n_cells = 64 vs 65` with `block_size = 2`)
+    bm_exact2: [2] u32;
+    cslot_z: [65] s32;
+    #assert fa_build_slot_block_bitmap(1, 1, 1, qs_1[..], bm_exact2[0..<1]) == Q4AttnStatus.ok && bm_exact2[0] == 1;
+    #assert fa_build_slot_block_bitmap(1, 64, 2, cslot_z[0..<64], bm_exact2[0..<1]) == Q4AttnStatus.ok;
+    #assert fa_build_slot_block_bitmap(1, 65, 2, cslot_z[0..<65], bm_exact2[0..<1]) == Q4AttnStatus.capacity;
+    // Upper shape boundaries admitted (`n_slots = 256`, `block_size = 4096`)
+    bm256: [256] u32;
+    cs1 := [1] s32.[255];
+    #assert fa_build_slot_block_bitmap(256, 1, 4096, cs1[..], bm256[..]) == Q4AttnStatus.ok;
+    #assert bm256[255] == 1 && bm256[0] == 0;
+
+    // Partial-tile 2D mask scanner (`fa_partial_tile_block_active`) with strided mask & unaligned trailing KV block
+    // n_q = 3, n_kv = 5, mask_stride = 6; padded row 3 (outside [0, n_q)) has 1s that MUST NOT be read!
+    m2d := [24] u8.[
+        1, 0, 0, 0, 0, 1,
+        1, 0, 0, 0, 0, 1,
+        0, 0, 1, 0, 0, 1,
+        0, 0, 0, 1, 1, 1
+    ];
+    // Tile [0..2) (full 2-row tile): block 0 ([0..2)) active, block 1 ([2..4)) inactive, block 2 ([4..5)) inactive (ignores stride col 5!)
+    #assert fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, 0, 2, false);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, 1, 2, false);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, 2, 2, false);
+    // Exact full-tile end (`q0 = 1, q_tile_rows = 2, n_q = 3` -> NOT partial even when blk_part=false!)
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 1, 2, 2, 2, false);
+    // 1x1 minimal active tile (`n_kv = 1, q_tile_rows = 1, kv_block_cols = 1`) & out-of-range q0 == n_q with trailing 1
+    m1x1 := [2] u8.[1, 1];
+    #assert fa_partial_tile_block_active(m1x1[0..<1], 1, 1, 1, 0, 1, 0, 1, true);
+    m01 := [2] u8.[0, 1];
+    #assert !fa_partial_tile_block_active(m01[..], 1, 1, 1, 1, 1, 0, 1, false);
+    // Out-of-range kv_block_idx == n_kv / kv_block_cols on a partial tile with blk_part=false (`n_kv = 4, kv_block_cols = 2, kv_block_idx = 2`)
+    #assert !fa_partial_tile_block_active(m2d[..], 3, 4, 6, 2, 2, 2, 2, false);
+    #assert fa_partial_tile_block_active(m2d[..], 3, 4, 6, 2, 2, 1, 2, false);
+    // Tile [2..4) (partial tile: only row 2 is valid!): block 0 inactive, block 1 active, block 2 inactive when blk_part=true, ALL active when blk_part=false
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 2, 2, 0, 2, true);
+    #assert fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 2, 2, 1, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 2, 2, 2, 2, true);
+    #assert fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 2, 2, 0, 2, false);
+    #assert fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 2, 2, 2, 2, false);
+    // Undersized mask view fails safe to true (never skip); out-of-range block/query returns false
+    #assert fa_partial_tile_block_active(m2d[0..<16], 3, 5, 6, 0, 2, 1, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 0, 5, 6, 0, 2, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 0, 6, 0, 2, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 4, 0, 2, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, -1, 2, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 3, 2, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 0, 0, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, 0, 0, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, -1, 2, true);
+    #assert !fa_partial_tile_block_active(m2d[0..<17], 3, 5, 6, 0, 2, 3, 2, true);
+
+    // Compact row-list builders (`fa_build_row_list` & `fa_build_slot_row_list`)
+    rl := [9] s32.[-9, -9, -9, -9, -9, -9, -9, -9, 42];
+    rr := fa_build_row_list(m2d[0..<17], 3, 5, 6, 4, rl[..]);
+    #assert rr.status == Q4AttnStatus.ok && rr.written == 2;
+    #assert rl[0] == 0 && rl[1] == 2 && rl[2] == -1 && rl[3] == -1 && rl[4] == -9 && rl[8] == 42;
+
+    // Exact multiple of pad_multiple (`written == 4, pad_multiple == 4` -> no extra padding words needed) & `pad_multiple == 1`
+    m4 := [4] u8.[1, 1, 1, 1];
+    rl4 := [5] s32.[-9, -9, -9, -9, 77];
+    rr4 := fa_build_row_list(m4[..], 1, 4, 4, 4, rl4[..]);
+    #assert rr4.status == Q4AttnStatus.ok && rr4.written == 4 && rl4[0] == 0 && rl4[3] == 3 && rl4[4] == 77;
+    #assert fa_build_row_list(m4[0..<1], 1, 1, 1, 1, rl4[0..<1]).written == 1;
+
+    // All-zero mask row list -> written == 0, 0 output capacity required
+    m0 := [4] u8.[0, 0, 0, 0];
+    empty_rl: [1] s32;
+    rr0 := fa_build_row_list(m0[..], 1, 4, 4, 4, empty_rl[0..<0]);
+    #assert rr0.status == Q4AttnStatus.ok && rr0.written == 0;
+
+    // Error checks on fa_build_row_list without mutating output
+    rl_guard := [4] s32.[5, 6, 7, 8];
+    #assert fa_build_row_list(m2d[0..<17], 0, 5, 6, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<17], 65, 1, 1, 1, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<17], 3, 0, 6, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<17], 1, 1048577, 1048577, 1, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<1], 1, 1048576, 1048576, 1, rl_guard[..]).status == Q4AttnStatus.capacity;
+    #assert fa_build_row_list(m2d[0..<17], 3, 5, 4, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<17], 3, 5, 6, 0, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<17], 3, 5, 6, 257, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_row_list(m2d[0..<16], 3, 5, 6, 4, rl_guard[..]).status == Q4AttnStatus.capacity;
+    #assert fa_build_row_list(m2d[0..<17], 3, 5, 6, 4, rl_guard[0..<3]).status == Q4AttnStatus.capacity;
+    m_bad0 := [4] u8.[2, 0, 0, 1];
+    #assert fa_build_row_list(m_bad0[..], 1, 4, 4, 4, rl_guard[..]).status == Q4AttnStatus.mask;
+    m_bad := [4] u8.[1, 2, 0, 1];
+    #assert fa_build_row_list(m_bad[..], 1, 4, 4, 4, rl_guard[..]).status == Q4AttnStatus.mask;
+    #assert rl_guard[0] == 5 && rl_guard[3] == 8;
+    // Upper shape bounds admitted (`n_q = 64`, `pad_multiple = 256`)
+    m64: [64] u8; m64[63] = 1;
+    rl256: [256] s32;
+    #assert fa_build_row_list(m64[..], 64, 1, 1, 256, rl256[..]).written == 1 && rl256[0] == 0 && rl256[255] == -1;
+
+    // Slot row-list builder (`fa_build_slot_row_list`)
+    srl := [9] s32.[-5, -5, -5, -5, -5, -5, -5, -5, 91];
+    sr := fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 2, 5, 4, srl[..]);
+    // Slot 2 owns blocks 2 (cells 4,5 pos 0,1), 6 (cells 12,13 pos 2,3), 10 (cells 20,21 pos 4,5) -> 6 cells, padded to 8
+    #assert sr.status == Q4AttnStatus.ok && sr.written == 6;
+    #assert srl[0] == 4 && srl[1] == 5 && srl[2] == 12 && srl[3] == 13 && srl[4] == 20 && srl[5] == 21;
+    #assert srl[6] == -1 && srl[7] == -1 && srl[8] == 91;
+    // Minimal `n_slots = 1, target_slot = 0, pad_multiple = 1`
+    #assert fa_build_slot_row_list(qs_1[..], qp_1[..], 1, 1, 0, 0, 1, srl[0..<1]).written == 1 && srl[0] == 0;
+    // Negative cell_pos is excluded even if slot matches
+    cpos[4] = -1;
+    sr_neg := fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 2, 5, 4, srl[..]);
+    #assert sr_neg.status == Q4AttnStatus.ok && sr_neg.written == 5 && srl[0] == 5;
+    cpos[4] = 0;
+    // Zero matching cells (`max_pos = 0` when all slot 2 cells have pos >= 1 if shifted, or slot with no cells)
+    cslot_no3: [4] s32 = [4] s32.[0, 1, 2, -1];
+    cpos_no3: [4] s32 = [4] s32.[0, 0, 0, 0];
+    sr0 := fa_build_slot_row_list(cslot_no3[..], cpos_no3[..], 4, 4, 3, 0, 4, empty_rl[0..<0]);
+    #assert sr0.status == Q4AttnStatus.ok && sr0.written == 0;
+    // Error checks on fa_build_slot_row_list without mutating rl_guard
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 0, 4, 0, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 1048577, 4, 0, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[0..<1], cpos[0..<1], 1048576, 4, 0, 5, 4, rl_guard[..]).status == Q4AttnStatus.capacity;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 0, 0, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 257, 0, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, -1, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 4, 5, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 0, -1, 4, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 0, 5, 0, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 0, 5, 257, rl_guard[..]).status == Q4AttnStatus.shape;
+    #assert fa_build_slot_row_list(cslot[0..<69], cpos[..], 70, 4, 2, 5, 4, srl[..]).status == Q4AttnStatus.capacity;
+    #assert fa_build_slot_row_list(cslot[..], cpos[0..<69], 70, 4, 2, 5, 4, srl[..]).status == Q4AttnStatus.capacity;
+    rl_guard7 := [7] s32.[1, 2, 3, 4, 5, 6, 7];
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 2, 5, 4, rl_guard7[..]).status == Q4AttnStatus.capacity;
+    #assert rl_guard7[0] == 1 && rl_guard7[6] == 7;
+    cslot[0] = -2;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 2, 5, 4, rl_guard[..]).status == Q4AttnStatus.mask;
+    cslot[0] = 4;
+    #assert fa_build_slot_row_list(cslot[..], cpos[..], 70, 4, 2, 5, 4, rl_guard[..]).status == Q4AttnStatus.mask;
+    cslot[0] = 0;
+    #assert rl_guard[0] == 5 && rl_guard[3] == 8;
+    // Upper shape bounds admitted (`n_slots = 256, target_slot = 255, pad_multiple = 256`)
+    p0 := [1] s32.[0];
+    #assert fa_build_slot_row_list(cs1[..], p0[..], 1, 256, 255, 0, 256, rl256[..]).written == 1 && rl256[0] == 0 && rl256[255] == -1;
+}
+
+#forall "AC-07 multi-slot KV block skipping, partial-tile reducer, and row-list gather never omit an unmasked KV cell and preserve 0-ULP attention outputs" seed: 0..<64 #steps 100000000 {
+    // Interleaved 4-slot KV arena (`n_cells = 12`, `block_size = 3` -> `4` blocks) + ragged query batch (`n_q = 1..5`, `q_tile_rows = 3`)
+    n_slots := 4;
+    n_cells := 12;
+    blk_sz := 3;
+    n_blks := 4;
+    n_q := 1 + (seed % 5);
+    q_tile := 3;
+
+    c_slot: [12] s32;
+    c_pos: [12] s32;
+    seq_cnt: [4] int;
+    b_min := [4] s32.[0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff];
+
+    for b: 0..<n_blks {
+        // Mix single-owner sequence blocks, free blocks (-1), and interleaved blocks!
+        mixed := ((seed >> 3) & 1) != 0 && b == 2;
+        base_owner := ((seed + b * 3) % 5) - 1; // -1..3
+        for j: 0..<blk_sz {
+            c := b * blk_sz + j;
+            ow := ifx mixed then ((seed + j) % 4) else base_owner;
+            c_slot[c] = s32(ow);
+            if ow >= 0 {
+                p := seq_cnt[ow];
+                seq_cnt[ow] = p + 1;
+                c_pos[c] = s32(p);
+                if p < int(b_min[b]) { b_min[b] = s32(p); }
+            } else {
+                c_pos[c] = -1;
+            }
+        }
+    }
+
+    bmap: [4] u32;
+    #assert fa_build_slot_block_bitmap(n_slots, n_cells, blk_sz, c_slot[..], bmap[..]) == Q4AttnStatus.ok;
+
+    q_slot: [5] s32;
+    q_pos: [5] s32;
+    mask: [60] u8; // [5, 12]
+    for r: 0..<n_q {
+        s := (seed + r * 2) % n_slots;
+        q_slot[r] = s32(s);
+        max_p := ifx seq_cnt[s] > 0 then ((seed + r) % seq_cnt[s]) else 0;
+        q_pos[r] = s32(max_p);
+        for c: 0..<n_cells {
+            vis := int(c_slot[c]) == s && int(c_pos[c]) >= 0 && int(c_pos[c]) <= max_p;
+            mask[r * n_cells + c] = ifx vis then u8(1) else u8(0);
+        }
+    }
+    // Poison padded rows [n_q ..< 5) so any out-of-bounds partial-tile scan is caught immediately!
+    for r: n_q..<5 {
+        for c: 0..<n_cells { mask[r * n_cells + c] = 1; }
+    }
+
+    // Build compact row list across valid rows [0..<n_q)
+    rlist: [16] s32;
+    rl_res := fa_build_row_list(mask[0 ..< n_q * n_cells], n_q, n_cells, n_cells, 4, rlist[..]);
+    #assert rl_res.status == Q4AttnStatus.ok;
+
+    // Deterministic Q [5, 2], K [12, 2], V [12, 2] with adversarial values in masked cells
+    q_vec: [10] f32; k_vec: [24] f32; v_vec: [24] f32;
+    for i: 0..<10 { q_vec[i] = f32(((i + seed + 3) * 11) % 13 - 6) * 0.25f32; }
+    for c: 0..<n_cells {
+        k_vec[c * 2 + 0] = f32(((c * 7 + seed) % 17) - 8) * 0.25f32;
+        k_vec[c * 2 + 1] = f32(((c * 5 + seed + 1) % 17) - 8) * 0.25f32;
+        v_vec[c * 2 + 0] = f32(((c * 13 + seed + 2) % 19) - 9) * 0.5f32;
+        v_vec[c * 2 + 1] = f32(((c * 3 + seed + 4) % 19) - 9) * 0.5f32;
+    }
+
+    // Verify per-tile invariants AND 0-ULP attention output parity across dense scan, block-skip, and row-list gather!
+    n_qt := (n_q - 1) / q_tile + 1;
+    for qt: 0..<n_qt {
+        q0 := qt * q_tile;
+        q_end := ifx q0 + q_tile < n_q then q0 + q_tile else n_q;
+        for b: 0..<n_blks {
+            act_part := fa_partial_tile_block_active(mask[0 ..< n_q * n_cells], n_q, n_cells, n_cells, q0, q_tile, b, blk_sz, true);
+            skip_slot := fa_slot_tile_skip_block(bmap[..], b_min[..], n_slots, n_blks, q_slot[0..<n_q], q_pos[0..<n_q], n_q, q0, q_tile, b, true);
+            // Soundness: if `fa_slot_tile_skip_block` skips `b`, `act_part` MUST be false (zero unmasked cells in `b`)!
+            if skip_slot { #assert !act_part; }
+            // Single-owner exactness: for non-mixed blocks (b != 2), slot bitmap + b_min skips 100% of inactive blocks!
+            if b != 2 { #assert skip_slot == !act_part; }
+        }
+        for r: q0..<q_end {
+            // Compare 1) full dense scan, 2) partial-tile active-block skip, 3) slot-bitmap block skip, 4) row-list gather
+            any_unmasked := false;
+            for c: 0..<n_cells {
+                if mask[r * n_cells + c] == 1 {
+                    any_unmasked = true;
+                    b := c / blk_sz;
+                    #assert fa_partial_tile_block_active(mask[0 ..< n_q * n_cells], n_q, n_cells, n_cells, q0, q_tile, b, blk_sz, true);
+                    #assert !fa_slot_tile_skip_block(bmap[..], b_min[..], n_slots, n_blks, q_slot[0..<n_q], q_pos[0..<n_q], n_q, q0, q_tile, b, true);
+                    in_rl := false;
+                    for ri: 0..<rl_res.written {
+                        if int(rlist[ri]) == c { in_rl = true; }
+                    }
+                    #assert in_rl;
+                }
+            }
+            if any_unmasked {
+                // Online softmax over each of the 4 schedules must produce bit-identical `f32_bits`!
+                m_d := -1.0e30f32; l_d := 0.0f32; o0_d := 0.0f32; o1_d := 0.0f32;
+                for c: 0..<n_cells {
+                    if mask[r * n_cells + c] == 1 {
+                        sc := (q_vec[r * 2 + 0] * k_vec[c * 2 + 0] + q_vec[r * 2 + 1] * k_vec[c * 2 + 1]) * 0.70710678f32;
+                        mn := ifx sc > m_d then sc else m_d;
+                        al := ifx l_d == 0.0f32 then 0.0f32 else exp(m_d - mn);
+                        bt := exp(sc - mn);
+                        m_d = mn; l_d = l_d * al + bt;
+                        o0_d = o0_d * al + bt * v_vec[c * 2 + 0];
+                        o1_d = o1_d * al + bt * v_vec[c * 2 + 1];
+                    }
+                }
+
+                m_p := -1.0e30f32; l_p := 0.0f32; o0_p := 0.0f32; o1_p := 0.0f32;
+                for b: 0..<n_blks {
+                    if fa_partial_tile_block_active(mask[0 ..< n_q * n_cells], n_q, n_cells, n_cells, q0, q_tile, b, blk_sz, true) {
+                        for j: 0..<blk_sz {
+                            c := b * blk_sz + j;
+                            if mask[r * n_cells + c] == 1 {
+                                sc := (q_vec[r * 2 + 0] * k_vec[c * 2 + 0] + q_vec[r * 2 + 1] * k_vec[c * 2 + 1]) * 0.70710678f32;
+                                mn := ifx sc > m_p then sc else m_p;
+                                al := ifx l_p == 0.0f32 then 0.0f32 else exp(m_p - mn);
+                                bt := exp(sc - mn);
+                                m_p = mn; l_p = l_p * al + bt;
+                                o0_p = o0_p * al + bt * v_vec[c * 2 + 0];
+                                o1_p = o1_p * al + bt * v_vec[c * 2 + 1];
+                            }
+                        }
+                    }
+                }
+
+                m_s := -1.0e30f32; l_s := 0.0f32; o0_s := 0.0f32; o1_s := 0.0f32;
+                for b: 0..<n_blks {
+                    if !fa_slot_tile_skip_block(bmap[..], b_min[..], n_slots, n_blks, q_slot[0..<n_q], q_pos[0..<n_q], n_q, q0, q_tile, b, true) {
+                        for j: 0..<blk_sz {
+                            c := b * blk_sz + j;
+                            if mask[r * n_cells + c] == 1 {
+                                sc := (q_vec[r * 2 + 0] * k_vec[c * 2 + 0] + q_vec[r * 2 + 1] * k_vec[c * 2 + 1]) * 0.70710678f32;
+                                mn := ifx sc > m_s then sc else m_s;
+                                al := ifx l_s == 0.0f32 then 0.0f32 else exp(m_s - mn);
+                                bt := exp(sc - mn);
+                                m_s = mn; l_s = l_s * al + bt;
+                                o0_s = o0_s * al + bt * v_vec[c * 2 + 0];
+                                o1_s = o1_s * al + bt * v_vec[c * 2 + 1];
+                            }
+                        }
+                    }
+                }
+
+                rl_padded := ((rl_res.written - 1) / 4 + 1) * 4;
+                m_r := -1.0e30f32; l_r := 0.0f32; o0_r := 0.0f32; o1_r := 0.0f32;
+                for ri: 0..<rl_padded {
+                    c := int(rlist[ri]);
+                    if c >= 0 && mask[r * n_cells + c] == 1 {
+                        sc := (q_vec[r * 2 + 0] * k_vec[c * 2 + 0] + q_vec[r * 2 + 1] * k_vec[c * 2 + 1]) * 0.70710678f32;
+                        mn := ifx sc > m_r then sc else m_r;
+                        al := ifx l_r == 0.0f32 then 0.0f32 else exp(m_r - mn);
+                        bt := exp(sc - mn);
+                        m_r = mn; l_r = l_r * al + bt;
+                        o0_r = o0_r * al + bt * v_vec[c * 2 + 0];
+                        o1_r = o1_r * al + bt * v_vec[c * 2 + 1];
+                    }
+                }
+
+                #assert f32_bits(o0_p / l_p) == f32_bits(o0_d / l_d) && f32_bits(o1_p / l_p) == f32_bits(o1_d / l_d);
+                #assert f32_bits(o0_s / l_s) == f32_bits(o0_d / l_d) && f32_bits(o1_s / l_s) == f32_bits(o1_d / l_d);
+                #assert f32_bits(o0_r / l_r) == f32_bits(o0_d / l_d) && f32_bits(o1_r / l_r) == f32_bits(o1_d / l_d);
+            }
+        }
+    }
 }
