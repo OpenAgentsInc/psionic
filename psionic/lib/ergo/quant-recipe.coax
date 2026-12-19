@@ -6,6 +6,7 @@
 #load "../kquant.coax";
 #load "../draft-length.coax";
 #load "../olmicro-ship.coax";
+#load "quant-heuristics.coax";
 #authority;
 
 ER_APPLE_PAGE_BYTES :: 16384;              // 16 KiB Apple Silicon page alignment for newBufferWithBytesNoCopy
@@ -108,6 +109,9 @@ ErMac512Choice :: struct {
     admit:ErMetalAdmit;
 }
 
+ER_QT_F32_ID :: 0;
+ER_QT_Q8_0_ID :: 8;
+ER_QT_BF16_ID :: 30;
 ER_QT_MXFP4_ID :: 100;
 
 // Checks precede the implementation.
@@ -496,19 +500,95 @@ ER_QT_MXFP4_ID :: 100;
     #assert er_select_mac512_recipe(mac512,32768,1024,true,true,2147483648,bad_card,bound).status==ErQuantStatus.quality_gate;
 }
 
+#test "Sabotaged heuristic recipe scores and trunk qtype hints cannot bypass er_metal_admit or >= Q8_0 trunk rules" {
+    p32:=er_quant_plan(ErQuantRecipe.maya_s,64,32);
+    ds:=er_dspark_q8_bytes(32768);
+    kv:=er_kv_cache_bytes(64,32768,1024,true);
+    scratch:=1288490188;
+    host:=ErMetalHost.{
+        max_buffer_bytes=86586540032,
+        metal_working_set=115427246080,
+        avail_ram_bytes=83751862272,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=161061273600
+    };
+    bound:=QzBound.{kl=0.20,agreement=0.85};
+    card:=QzCard.{status=QzStatus.ok,items=512,bytes=p32.total_bytes,kl=0.09,kl_high=0.11,agreement=0.91,agreement_low=0.88,promoted=true};
+
+    // Trunk qtype predicate boundaries: norms require F32; official dense trunk requires BF16/F32; Track 1 lossy trunk requires >= Q8_0.
+    #assert er_trunk_qtype_valid(ErQuantRecipe.maya_s,true,ER_QT_F32_ID);
+    #assert !er_trunk_qtype_valid(ErQuantRecipe.maya_s,true,ER_QT_BF16_ID);
+    #assert !er_trunk_qtype_valid(ErQuantRecipe.maya_s,true,ER_QT_Q8_0_ID);
+    #assert er_trunk_qtype_valid(ErQuantRecipe.mxfp4_official,false,ER_QT_BF16_ID);
+    #assert er_trunk_qtype_valid(ErQuantRecipe.mxfp4_official,false,ER_QT_F32_ID);
+    #assert !er_trunk_qtype_valid(ErQuantRecipe.mxfp4_official,false,ER_QT_Q8_0_ID);
+    #assert er_trunk_qtype_valid(ErQuantRecipe.maya_s,false,ER_QT_Q8_0_ID);
+    #assert er_trunk_qtype_valid(ErQuantRecipe.maya_s,false,ER_QT_BF16_ID);
+    #assert er_trunk_qtype_valid(ErQuantRecipe.maya_s,false,ER_QT_F32_ID);
+
+    // Valid heuristic proposal from quant-heuristics.coax commits cleanly when host + QzBound pass.
+    hess:=[4]f64.[1.0,2.0,3.0,4.0];
+    bytes7:=[7]int.[
+        600446204928,504480529408,475355282432,413480909824,
+        379658042368,338318982144,310938565632
+    ];
+    good_prop:=er_best_heuristic_recipe(hess[..],bytes7[..],390000000000,ErHeuristicWeights.{});
+    #assert good_prop.recipe_id==cast(int)ErQuantRecipe.maya_s;
+    ok_ad:=er_admit_heuristic_recipe(good_prop,false,64,32,ds,kv,scratch,host,card,bound);
+    #assert ok_ad.status==ErQuantStatus.ok && ok_ad.recipe==ErQuantRecipe.maya_s && ok_ad.plan.total_bytes==p32.total_bytes && ok_ad.admit.shard_buffers==65;
+
+    // Out-of-range recipe_id (-1, 8) refused even with huge fake heuristic score!
+    #assert er_admit_heuristic_recipe(ErRecipeScore.{recipe_id=-1,trunk_qtype=ER_QT_Q8_0_ID,score=1e99},false,64,32,ds,kv,scratch,host,card,bound).status==ErQuantStatus.recipe;
+    #assert er_admit_heuristic_recipe(ErRecipeScore.{recipe_id=8,trunk_qtype=ER_QT_Q8_0_ID,score=1e99},false,64,32,ds,kv,scratch,host,card,bound).status==ErQuantStatus.recipe;
+    // Boundary recipe_ids 0 and 7 succeed when trunk_qtype & host fit!
+    big_host:=host;big_host.metal_working_set=700000000000;big_host.avail_ram_bytes=700000000000;
+    #assert er_admit_heuristic_recipe(ErRecipeScore.{recipe_id=0,trunk_qtype=ER_QT_BF16_ID,score=1.0},false,64,32,ds,kv,scratch,big_host,card,bound).status==ErQuantStatus.ok;
+    #assert er_admit_heuristic_recipe(ErRecipeScore.{recipe_id=7,trunk_qtype=ER_QT_Q8_0_ID,score=1.0},false,64,32,ds,kv,scratch,host,card,bound).status==ErQuantStatus.ok;
+
+    // Sabotaged weights giving +1e50 score to full E=256 maya_m on an 83.7 GB host STILL fails memory_limit in er_metal_admit!
+    sabotaged_w:=ErHeuristicWeights.{quality_weight=1e20,headroom_weight=-1e20,salience_bonus=1e15};
+    bad_prop:=er_best_heuristic_recipe(hess[..],bytes7[..],host.avail_ram_bytes,sabotaged_w);
+    #assert er_admit_heuristic_recipe(bad_prop,false,64,256,ds,kv,scratch,host,card,bound).status==ErQuantStatus.memory_limit;
+
+    // Sabotaged disk, buffer, and QzBound card still fail-close regardless of heuristic score!
+    low_disk:=host;low_disk.free_disk_bytes=ER_DISK_OPEN_RESERVE_BYTES-1;
+    #assert er_admit_heuristic_recipe(good_prop,false,64,32,ds,kv,scratch,low_disk,card,bound).status==ErQuantStatus.disk_limit;
+    low_buf:=host;low_buf.max_buffer_bytes=1024;
+    #assert er_admit_heuristic_recipe(good_prop,false,64,32,ds,kv,scratch,low_buf,card,bound).status==ErQuantStatus.buffer_limit;
+    bad_c:=card;bad_c.kl_high=0.25;
+    #assert er_admit_heuristic_recipe(good_prop,false,64,32,ds,kv,scratch,host,bad_c,bound).status==ErQuantStatus.quality_gate;
+}
+
+#forall "Sabotaged sub-8-bit trunk proposals are rejected across all 8 Ergo recipes" r:0..<8,bad_idx:0..<8 {
+    rec:=cast(ErQuantRecipe)r;
+    bad_qtypes:=[8]int.[KQ_IQ2_XXS,KQ_IQ2_XS,KQ_IQ2_S,KQ_IQ3_XXS,KQ_IQ3_S,KQ_IQ4_XS,ER_QT_MXFP4_ID,-1];
+    bad_qt:=bad_qtypes[bad_idx];
+    #assert !er_trunk_qtype_valid(rec,false,bad_qt);
+    #assert !er_trunk_qtype_valid(rec,true,bad_qt);
+
+    host:=ErMetalHost.{
+        max_buffer_bytes=86586540032,metal_working_set=700000000000,
+        avail_ram_bytes=700000000000,needed_new_disk_bytes=0,free_disk_bytes=161061273600
+    };
+    bound:=QzBound.{kl=0.25,agreement=0.80};
+    card:=QzCard.{status=QzStatus.ok,items=512,bytes=1000,kl=0.05,kl_high=0.08,agreement=0.95,agreement_low=0.92,promoted=true};
+    prop:=ErRecipeScore.{recipe_id=r,trunk_qtype=bad_qt,score=999999.0};
+    #assert er_admit_heuristic_recipe(prop,false,64,32,0,4194304,65536,host,card,bound).status==ErQuantStatus.recipe;
+}
+
 // ---- Implementation.
 
-er_align_page :: (bytes:int) -> int #effects(all) {
+er_align_page :: (bytes:int) -> int #effects(computes, traps) {
     rem:=bytes%ER_APPLE_PAGE_BYTES;
     if rem==0 {return bytes;}
     return bytes+(ER_APPLE_PAGE_BYTES-rem);
 }
 
-er_min_int :: (a:int,b:int) -> int #effects(all) {
+er_min_int :: (a:int,b:int) -> int #effects(computes) {
     return ifx a<b then a else b; // mutant: equivalent // when a == b both branches return a
 }
 
-er_max_int :: (a:int,b:int) -> int #effects(all) {
+er_max_int :: (a:int,b:int) -> int #effects(computes) {
     return ifx a>b then a else b; // mutant: equivalent // when a == b both branches return a
 }
 
@@ -527,20 +607,20 @@ er_official_diff :: () -> int #export_c #effects(all) {
     return er_official_bytes()-ER_TOTAL_BYTES;
 }
 
-er_q8_mat_bytes :: (rows:int,cols_b32:int) -> int #effects(all) {
+er_q8_mat_bytes :: (rows:int,cols_b32:int) -> int #effects(computes, traps) {
     return rows*cols_b32*34;
 }
 
-er_lattice_mat_bytes :: (rows:int,cols_b256:int,block_bytes:int) -> int #effects(all) {
+er_lattice_mat_bytes :: (rows:int,cols_b256:int,block_bytes:int) -> int #effects(computes, traps) {
     return rows*cols_b256*block_bytes;
 }
 
-er_mxfp4_mat_bytes :: (rows:int,cols_b32:int) -> int #effects(all) {
+er_mxfp4_mat_bytes :: (rows:int,cols_b32:int) -> int #effects(computes, traps) {
     return rows*cols_b32*17;
 }
 
 // Per-expert routed bytes (up_proj [4096, 8192] + down_proj [8192, 4096]) for outer vs inner MoE layers.
-er_expert_bytes :: (recipe:ErQuantRecipe,outer:bool) -> int #effects(all) {
+er_expert_bytes :: (recipe:ErQuantRecipe,outer:bool) -> int #effects(computes, traps) {
     if recipe==ErQuantRecipe.mxfp4_official || recipe==ErQuantRecipe.q8trunk_mxfp4 {
         return er_mxfp4_mat_bytes(ER_MOE_INTER,ER_HIDDEN_B32)+er_mxfp4_mat_bytes(ER_HIDDEN,ER_MOE_INTER_B32);
     }
@@ -568,7 +648,7 @@ er_expert_bytes :: (recipe:ErQuantRecipe,outer:bool) -> int #effects(all) {
            else er_lattice_mat_bytes(ER_MOE_INTER,ER_HIDDEN_B256,66)+er_lattice_mat_bytes(ER_HIDDEN,ER_MOE_INTER_B256,66);
 }
 
-er_quant_plan :: (recipe:ErQuantRecipe,n_layers:int,num_experts:int) -> ErQuantPlan #export_c #effects(all) {
+er_quant_plan :: (recipe:ErQuantRecipe,n_layers:int,num_experts:int) -> ErQuantPlan #export_c #effects(computes, traps) {
     p:ErQuantPlan;
     if n_layers<2 || n_layers>ER_LAYERS {
         p.status=ErQuantStatus.layers;
@@ -664,7 +744,7 @@ er_kv_cache_bytes :: (n_layers:int,max_seq:int,local_slots:int,global_fp8:bool) 
 }
 
 // Exact Q8_0 Amazon-FMR/Ergo-dspark page-aligned qpack weight + BF16 KV cache footprint.
-er_dspark_q8_bytes :: (max_seq:int) -> int #export_c #effects(all) {
+er_dspark_q8_bytes :: (max_seq:int) -> int #export_c #effects(computes, traps) {
     if max_seq<ER_LOCAL_WINDOW || max_seq>ER_MAX_POS {return 0;}
     fc_b:=er_q8_mat_bytes(ER_HIDDEN*ER_DSPARK_NTAPS,ER_HIDDEN_B32);
     norms_b:=2*ER_HIDDEN*4;
@@ -686,7 +766,7 @@ er_metal_admit :: (
     host:ErMetalHost,
     card:QzCard,
     bound:QzBound
-) -> ErMetalAdmit #export_c #effects(all) {
+) -> ErMetalAdmit #export_c #effects(computes, traps) {
     res:ErMetalAdmit;
     if plan.status!=ErQuantStatus.ok {
         res.status=plan.status;
@@ -753,7 +833,7 @@ er_metal_admit_raw :: (
     agreement_low:f64,
     bound_kl:f64,
     bound_agreement:f64
-) -> int #export_c #effects(all) {
+) -> int #export_c #effects(computes, traps) {
     if recipe_id<0 || recipe_id>cast(int)ErQuantRecipe.iq2_xxs_floor {
         return cast(int)ErQuantStatus.recipe;
     }
@@ -776,7 +856,7 @@ er_distill_split_admit :: (
     held_first:int,
     families:[]int,
     held:[]bool
-) -> ErDistillSplitAdmit #export_c #effects(all) {
+) -> ErDistillSplitAdmit #export_c #effects(computes, reads, traps) {
     res:ErDistillSplitAdmit;
     res.leak_row = -1;
     if n_families < 2 || n_families > ER_DISTILL_FAMILIES_MAX ||
@@ -815,7 +895,7 @@ er_dspark_calib_admit :: (
     mean_pred_alpha:f64,
     emp_step_alpha:f64,
     mean_accept_k7:f64
-) -> ErQuantStatus #export_c #effects(all) {
+) -> ErQuantStatus #export_c #effects(computes) {
     if !(mean_pred_alpha >= 0.0 && mean_pred_alpha <= 1.0) ||
        !(emp_step_alpha >= 0.0 && emp_step_alpha <= 1.0) ||
        !(mean_accept_k7 >= ER_PHASE2_ACCEPT_K7_MIN && mean_accept_k7 <= 7.0) {
@@ -827,8 +907,55 @@ er_dspark_calib_admit :: (
     return ErQuantStatus.ok;
 }
 
+// #authority trunk precision invariant: F32 norms/router_bias stay F32; official
+// dense/shared trunk stays BF16/F32; Track 1 lossy trunk stays >= Q8_0 (never sub-8-bit).
+er_trunk_qtype_valid :: (recipe:ErQuantRecipe,is_f32_norm:bool,qtype:int) -> bool #export_c #effects(computes) {
+    if is_f32_norm {
+        return qtype==ER_QT_F32_ID;
+    }
+    if recipe==ErQuantRecipe.mxfp4_official {
+        return qtype==ER_QT_BF16_ID || qtype==ER_QT_F32_ID;
+    }
+    return qtype==ER_QT_Q8_0_ID || qtype==ER_QT_BF16_ID || qtype==ER_QT_F32_ID;
+}
+
+// #authority gatekeeper for untrusted heuristic recipe proposals (`quant-heuristics.coax`):
+// validates recipe bounds, >= Q8_0 trunk precision, shard plan, and Metal buffer/RAM/disk/QzBound admission.
+er_admit_heuristic_recipe :: (
+    prop:ErRecipeScore,
+    is_f32_norm:bool,
+    n_layers:int,
+    num_experts:int,
+    dspark_bytes:int,
+    kv_bytes:int,
+    scratch_bytes:int,
+    host:ErMetalHost,
+    card:QzCard,
+    bound:QzBound
+) -> ErMac512Choice #export_c #effects(computes, traps) {
+    choice:ErMac512Choice;
+    if prop.recipe_id<0 || prop.recipe_id>cast(int)ErQuantRecipe.iq2_xxs_floor {
+        choice.status=ErQuantStatus.recipe;
+        return choice;
+    }
+    rec:=cast(ErQuantRecipe)prop.recipe_id;
+    if !er_trunk_qtype_valid(rec,is_f32_norm,prop.trunk_qtype) {
+        choice.status=ErQuantStatus.recipe;
+        return choice;
+    }
+    p:=er_quant_plan(rec,n_layers,num_experts);
+    ad:=er_metal_admit(p,dspark_bytes,kv_bytes,scratch_bytes,host,card,bound);
+    choice.status=ad.status;
+    if ad.status==ErQuantStatus.ok {
+        choice.recipe=rec;
+        choice.plan=p;
+        choice.admit=ad;
+    }
+    return choice;
+}
+
 // Per-layer routed expert GGML/Psionic qtype IDs matching er_expert_bytes byte-for-byte.
-er_recipe_layer_qtypes :: (recipe:ErQuantRecipe,outer:bool) -> ErLayerQtypes #export_c #effects(all) {
+er_recipe_layer_qtypes :: (recipe:ErQuantRecipe,outer:bool) -> ErLayerQtypes #export_c #effects(computes) {
     if recipe==ErQuantRecipe.mxfp4_official || recipe==ErQuantRecipe.q8trunk_mxfp4 {
         return ErLayerQtypes.{up_qtype=ER_QT_MXFP4_ID,down_qtype=ER_QT_MXFP4_ID};
     }

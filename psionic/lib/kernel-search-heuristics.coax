@@ -1,0 +1,87 @@
+// Non-#authority candidate ranking heuristics for Chapter 249 kernel search
+// (`coax#18` Untrusted Heuristic / `#authority` Gatekeeper split).
+//
+// Tail-latency penalties and block-size tie-break preferences live here outside
+// `#authority;`. Candidate correctness (`ks_check`) and verified configuration
+// selection (`ks_emit_config` / `ks_admit_proposed` / `ks_best`) remain strictly
+// inside `#authority;` `kernel-search.coax`.
+
+KsHeuristicKnobs :: struct {
+    tail_weight:f64 = 0.25;
+    preferred_block:int = 256;
+    block_bonus:f64 = 1e-9;
+}
+
+ksh_finite :: (x:f64)->bool #effects(computes) {
+    return x-x==0.0;
+}
+
+// Scores a single candidate's timing summary (lower score is better).
+ks_score_candidate_timing :: (
+    median:f64,
+    high:f64,
+    block:int,
+    knobs:KsHeuristicKnobs
+)->f64 #effects(computes) {
+    if !ksh_finite(median) || !ksh_finite(high) || median<=0.0 || high<median ||
+       !ksh_finite(knobs.tail_weight) || !ksh_finite(knobs.block_bonus) {
+        return 1e300;
+    }
+    spread:=high-median;
+    bonus:=ifx block==knobs.preferred_block then knobs.block_bonus else 0.0;
+    return median+knobs.tail_weight*spread-bonus;
+}
+
+// Proposes the lowest-score candidate index among raw `(medians, highs, blocks)`
+// without inspecting numerical correctness; `#authority;` `ks_admit_proposed`
+// rejects any candidate that failed `ks_check` or has no timing trials.
+ks_propose_candidate_index :: (
+    medians:[] const f64,
+    highs:[] const f64,
+    blocks:[] const int,
+    knobs:KsHeuristicKnobs
+)->int #effects(computes, reads, traps) {
+    n:=medians.count;
+    if highs.count!=n || blocks.count!=n {return -1;}
+    best:=-1;
+    best_sc:=1e300;
+    for i:0..<n {
+        sc:=ks_score_candidate_timing(medians[i],highs[i],blocks[i],knobs);
+        if sc<1e300 && (best<0 || sc<best_sc) { // mutant: equivalent // when best < 0, best_sc == 1e300 and sc < 1e300 implies sc < best_sc
+            best=i;
+            best_sc=sc;
+        }
+    }
+    return best;
+}
+
+#test "kernel-search-heuristics candidate scoring and tie-breaking" {
+    kn:=KsHeuristicKnobs.{tail_weight=0.5,preferred_block=256,block_bonus=0.1};
+    // Exact score: 2.0 + 0.5 * (4.0 - 2.0) - 0.1 = 2.9 vs block 128 -> 3.0.
+    #assert abs(ks_score_candidate_timing(2.0,4.0,256,kn)-2.9)<1e-12;
+    #assert abs(ks_score_candidate_timing(2.0,4.0,128,kn)-3.0)<1e-12;
+    #assert ks_score_candidate_timing(2.0,2.0,128,kn)==2.0;
+
+    // Invalid inputs return 1e300 sentinel.
+    z:=0.0;nan_v:=z/z;inf_v:=1.0/z;
+    #assert ks_score_candidate_timing(0.0,1.0,256,kn)==1e300;
+    #assert ks_score_candidate_timing(-1.0,1.0,256,kn)==1e300;
+    #assert ks_score_candidate_timing(2.0,1.9,256,kn)==1e300;
+    #assert ks_score_candidate_timing(nan_v,2.0,256,kn)==1e300;
+    #assert ks_score_candidate_timing(2.0,inf_v,256,kn)==1e300;
+    #assert ks_score_candidate_timing(2.0,3.0,256,KsHeuristicKnobs.{tail_weight=nan_v})==1e300;
+    #assert ks_score_candidate_timing(2.0,3.0,256,KsHeuristicKnobs.{block_bonus=inf_v})==1e300;
+
+    // Proposer selects lowest score, keeps first on exact tie, and returns -1 if none valid or mismatched slices.
+    meds:=[3]f64.[2.0,2.0,5.0];
+    his:=[3]f64.[4.0,4.0,5.0];
+    blks:=[3]int.[128,256,256];
+    #assert ks_propose_candidate_index(meds[..],his[..],blks[..],kn)==1;
+    same_blk:=[2]int.[128,128];
+    #assert ks_propose_candidate_index(meds[0..<2],his[0..<2],same_blk[..],kn)==0;
+    bad_meds:=[2]f64.[0.0,-1.0];
+    #assert ks_propose_candidate_index(bad_meds[..],his[0..<2],same_blk[..],kn)==-1;
+    #assert ks_propose_candidate_index(meds[0..<0],his[0..<0],blks[0..<0],kn)==-1;
+    #assert ks_propose_candidate_index(meds[..],his[0..<2],blks[..],kn)==-1;
+    #assert ks_propose_candidate_index(meds[..],his[..],blks[0..<2],kn)==-1;
+}

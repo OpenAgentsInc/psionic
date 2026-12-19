@@ -1,0 +1,106 @@
+// Non-#authority heuristic scorer for Amazon Ergo sub-4-bit mixed-precision
+// quantization (`coax#18` Untrusted Heuristic / `#authority` Gatekeeper split).
+//
+// Channel-salience damping and quality-vs-RAM-headroom recipe scoring live here
+// outside `#authority;` so tuning heuristic weights never requires brittle
+// mutation pinning. Every heuristic proposal (`ErRecipeScore`) is validated by
+// `#authority` gatekeepers in `quant-recipe.coax` (`er_trunk_qtype_valid`,
+// `er_admit_heuristic_recipe`, and `er_metal_admit`).
+#load "types.coax";
+#load "../kquant.coax";
+
+ERH_QT_Q8_0 :: 8;
+
+ErHeuristicWeights :: struct {
+    salience_damping:f64 = 1e-12;
+    quality_weight:f64 = 100.0;
+    headroom_weight:f64 = 10.0;
+    salience_bonus:f64 = 4.0;
+}
+
+ErRecipeScore :: struct {
+    recipe_id:int;
+    trunk_qtype:int;
+    score:f64;
+}
+
+erh_finite_f64 :: (x:f64) -> bool #effects(computes) {
+    return x-x==0.0;
+}
+
+er_imatrix_salience :: (hess_diag:[] const f64,weights:ErHeuristicWeights) -> f64 #effects(computes, reads, traps) {
+    if hess_diag.count<1 || !erh_finite_f64(weights.salience_damping) || weights.salience_damping<0.0 {
+        return 0.0;
+    }
+    sum:=0.0;
+    for h:hess_diag {
+        if !erh_finite_f64(h) || h<0.0 {return 0.0;}
+        sum+=h+weights.salience_damping;
+    }
+    return sum/f64(hess_diag.count);
+}
+
+// Scores candidate Track 1 recipe IDs (1..7, higher precision at lower ID) against
+// host RAM ceiling and imatrix salience without deciding hardware admission.
+er_score_recipe_candidate :: (
+    recipe_id:int,
+    total_bytes:int,
+    ram_ceiling:int,
+    salience:f64,
+    weights:ErHeuristicWeights
+) -> ErRecipeScore #effects(computes, traps) {
+    if recipe_id<1 || recipe_id>7 || ram_ceiling<1 || total_bytes<1 {
+        return ErRecipeScore.{recipe_id=recipe_id,trunk_qtype=ERH_QT_Q8_0,score=-1e30};
+    }
+    tier:=f64(8-recipe_id);
+    headroom:=f64(ram_ceiling-total_bytes)/f64(ram_ceiling);
+    sal:=ifx erh_finite_f64(salience) && salience>0.0 then salience else 0.0;
+    q_w:=ifx erh_finite_f64(weights.quality_weight) then weights.quality_weight else 0.0;
+    h_w:=ifx erh_finite_f64(weights.headroom_weight) then weights.headroom_weight else 0.0;
+    s_w:=ifx erh_finite_f64(weights.salience_bonus) then weights.salience_bonus else 0.0;
+    sc:=tier*(q_w+s_w*sal)+headroom*h_w;
+    if total_bytes>ram_ceiling {
+        sc-=1e9;
+    }
+    return ErRecipeScore.{recipe_id=recipe_id,trunk_qtype=ERH_QT_Q8_0,score=sc};
+}
+
+// Picks the highest-scoring Track 1 candidate from 7 candidate byte totals (recipes 1..7).
+er_best_heuristic_recipe :: (
+    hess_diag:[] const f64,
+    candidate_bytes:[] const int,
+    ram_ceiling:int,
+    weights:ErHeuristicWeights
+) -> ErRecipeScore #effects(computes, reads, traps) {
+    if candidate_bytes.count<7 {
+        return ErRecipeScore.{recipe_id=-1,trunk_qtype=ERH_QT_Q8_0,score=-1e30};
+    }
+    sal:=er_imatrix_salience(hess_diag,weights);
+    best:=er_score_recipe_candidate(1,candidate_bytes[0],ram_ceiling,sal,weights);
+    for idx:1..<7 {
+        cand:=er_score_recipe_candidate(idx+1,candidate_bytes[idx],ram_ceiling,sal,weights);
+        if cand.score>best.score {
+            best=cand;
+        }
+    }
+    return best;
+}
+
+#test "ergo quant-heuristics salience and recipe candidate scoring" {
+    w:=ErHeuristicWeights.{};
+    h:=[4]f64.[0.5,1.5,2.0,4.0];
+    #assert abs(er_imatrix_salience(h[..],w)-2.0)<1e-9;
+    #assert er_imatrix_salience(h[0..<0],w)==0.0;
+
+    // 7 Track 1 lossy/q8trunk total_bytes from Table 4.1 (recipes 1..7)
+    bytes7:=[7]int.[
+        600446204928,504480529408,475355282432,413480909824,
+        379658042368,338318982144,310938565632
+    ];
+    // At 430 GB ceiling, recipes 1..3 exceed ceiling (-1e9 penalty) so recipe 4 (maya_m) wins!
+    best430:=er_best_heuristic_recipe(h[..],bytes7[..],430000000000,w);
+    #assert best430.recipe_id==4 && best430.trunk_qtype==ERH_QT_Q8_0;
+    // At 390 GB ceiling, recipe 5 (maya_s) wins!
+    best390:=er_best_heuristic_recipe(h[..],bytes7[..],390000000000,w);
+    #assert best390.recipe_id==5 && best390.trunk_qtype==ERH_QT_Q8_0;
+}

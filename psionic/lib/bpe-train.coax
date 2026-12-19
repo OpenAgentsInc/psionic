@@ -1,5 +1,6 @@
 #load "text/tokenizer.coax";
 #load "../fixtures/bpe-train/training-goldens.coax";
+#load "bpe-train-heuristics.coax";
 #authority;
 BtRule :: struct {left:int;right:int;frequency:int;replaced:int;}
 BtModel :: struct {status:PtStatus;merges:int;source_bytes:int;pieces:int;remaining:int;rules:[64]BtRule;}
@@ -27,9 +28,9 @@ BtSplits :: struct {status:PtStatus;written:int;ends:[4096]int;}
  docs[0]=cast(string)bytes[0..<256];r:=bt_train(table[..],docs[..],7);#assert r.status==PtStatus.budget && r.merges==0 && r.source_bytes==0;
  #assert bt_train(table[..],docs[..],65).status==PtStatus.size;
 }
-bt_docs :: (n:int)->bool #effects(all) {return n>=1 && n<=16;}
-bt_bytes :: (n:int)->bool #effects(all) {return n<=4096;}
-bt_merges :: (n:int)->bool #effects(all) {return n>=0 && n<=64;}
+bt_docs :: (n:int)->bool #effects(computes) {return n>=1 && n<=16;}
+bt_bytes :: (n:int)->bool #effects(computes) {return n<=4096;}
+bt_merges :: (n:int)->bool #effects(computes) {return n>=0 && n<=64;}
 // Pinned nanochat pattern, Unicode-17 properties, no normalization or specials.
 // book:begin split
 bt_piece :: (table:[]u8,t:PtLayout,s:string,at:int)->int #effects(all) {
@@ -64,8 +65,8 @@ bt_vocabulary :: (m:BtModel)->BtVocabulary #effects(all) {
   a:=v.lengths[rule.left];b:=v.lengths[rule.right];if a+b>64 {return BtVocabulary.{status=PtStatus.budget};}v.lengths[id]=a+b;v.pool+=a+b;for i:0..<a {v.bytes[id][i]=v.bytes[rule.left][i];}for i:0..<b {v.bytes[id][a+i]=v.bytes[rule.right][i];}
  }return v;
 }
-bt_put :: (bytes:[]u8,at:int,n:int) #effects(all) {for i:0..<4 {bytes[at+i]=cast(u8)((cast(u32)n>>(i*8))&255);}}
-bt_less :: (a:BtRule,b:BtRule)->bool #effects(all) {return a.left<b.left || (a.left==b.left && a.right<b.right);}
+bt_put :: (bytes:[]u8,at:int,n:int) #effects(computes, writes, traps) {for i:0..<4 {bytes[at+i]=cast(u8)((cast(u32)n>>(i*8))&255);}}
+bt_less :: (a:BtRule,b:BtRule)->bool #effects(computes) {return a.left<b.left || (a.left==b.left && a.right<b.right);}
 // PST5 stores raw bytes and chapter 9's rank/id records; the profile is separate.
 bt_pack :: (m:BtModel,classes:[]u8,out:[]u8,stage:[]u8,overlap:bool)->PtResult #export_c #effects(all) {
  if overlap {return PtResult.{status=PtStatus.alias};}t:=pt_layout(classes);if t.status!=PtStatus.ok {return PtResult.{status=t.status};}v:=bt_vocabulary(m);if v.status!=PtStatus.ok {return PtResult.{status=v.status};}
@@ -79,7 +80,7 @@ bt_pack :: (m:BtModel,classes:[]u8,out:[]u8,stage:[]u8,overlap:bool)->PtResult #
  for i:0..<v.count {for j:0..<v.lengths[i] {stage[at]=v.bytes[i][j];at+=1;}}
  for i:0..<needed {out[i]=stage[i];}return PtResult.{written=needed};
 }
-bt_profile :: (t:PtLayout)->bool #effects(all) {return t.counts[0]==256+t.counts[1] && bt_merges(t.counts[1]) && t.counts[3]==0 && t.counts[4]==0 && t.counts[5]==0;}
+bt_profile :: (t:PtLayout)->bool #effects(computes, traps) {return t.counts[0]==256+t.counts[1] && bt_merges(t.counts[1]) && t.counts[3]==0 && t.counts[4]==0 && t.counts[5]==0;}
 bt_encode :: (table:[]u8,text:string)->BtEncoding #export_c #effects(all) {
  if !bt_bytes(text.count) {return BtEncoding.{status=PtStatus.size};}t:=pt_layout(table);if t.status!=PtStatus.ok {return BtEncoding.{status=t.status};}if !bt_profile(t) {return BtEncoding.{status=PtStatus.artifact};}status:=pt_utf8_validate(text);if status!=PtStatus.ok {return BtEncoding.{status=status};}
  r:=BtEncoding.{};symbols:[4096]int;at:=0;while at<text.count {end:=bt_piece(table,t,text,at);bpe:=pt_bpe(table,t,text[at..<end],symbols[..]);if bpe.status!=PtStatus.ok {return BtEncoding.{status=bpe.status};}for i:0..<bpe.written {r.ids[r.written]=symbols[i];r.written+=1;}at=end;}return r;
@@ -115,8 +116,6 @@ bt_decode :: (table:[]u8,ids:[]int)->BtText #export_c #effects(all) {
  t:=PtLayout.{};t.counts[0]=256;#assert bt_profile(t);for k:0..<6 {q:=t;q.counts[k]+=1;if k==2 {#assert bt_profile(q);}else {#assert !bt_profile(q);}}
 }
 
-BtBest :: struct {key:int=-1;frequency:int;slot:int=-1;}
-bt_best :: (counts:[]int,keys:[]int)->BtBest #effects(all) {r:=BtBest.{};for i:0..<keys.count {key:=keys[i];f:=counts[key];if f>r.frequency || (f==r.frequency && (r.key==-1 || key<r.key)) {r=BtBest.{key=key,frequency=f,slot=i};}}return r;}
 #forall "independent full recount training traces include controls boundaries and corpus permutations" c:0..<BT_REQUEST.count {
  table:=PT_TOY;docs:=BT_DOCS[c];m:=bt_train(table[..],docs[0..<BT_DOC_COUNT[c]],BT_REQUEST[c]);#assert m.status==PtStatus.ok && m.merges==BT_MERGES[c] && m.source_bytes==BT_SOURCE_BYTES[c] && m.pieces==BT_PIECES[c] && m.remaining==BT_REMAINING[c];
  for i:0..<m.merges {r:=m.rules[i];#assert r.left==BT_LEFT[c][i] && r.right==BT_RIGHT[c][i] && r.frequency==BT_FREQUENCY[c][i] && r.replaced==BT_REPLACED[c][i];}
@@ -141,8 +140,156 @@ bt_best :: (counts:[]int,keys:[]int)->BtBest #effects(all) {r:=BtBest.{};for i:0
  ids:[4096]int;for i:0..<4096 {ids[i]=97;}text:=bt_decode(out[0..<p.written],ids[..]);#assert text.status==PtStatus.ok && text.written==4096 && text.bytes[4095]==97;ids[4095]=256;#assert bt_decode(out[0..<p.written],ids[..]).status==PtStatus.budget;
 }
 
-bt_histogram :: (symbols:[]int,groups:[]int,n:int,counts:[]int,touched:[]int)->int #effects(all) {used:int;for i:0..<n-1 {if groups[i]!=groups[i+1] {continue;}key:=symbols[i]*320+symbols[i+1];if counts[key]==0 {touched[used]=key;used+=1;}counts[key]+=1;}return used;}
+// #authority validated merge-step emitter for untrusted heuristic pair proposals
+// (`bpe-train-heuristics.coax`): rejects corrupted models/buffers, rejects invalid,
+// duplicate, forward-referencing, or >64B rules via `bt_vocabulary`, ignores pairs
+// occurring fewer than twice in `symbols[0..<m.remaining]`, and commits valid merges.
+bt_emit_proposed_rule :: (
+ m:BtModel,
+ left:int,
+ right:int,
+ symbols:[]int,
+ groups:[]int
+)->BtModel #export_c #effects(all) {
+ if m.status!=PtStatus.ok || m.merges<0 || m.merges>64 || m.remaining<0 || m.remaining>4096 ||
+    symbols.count<m.remaining || groups.count<m.remaining {
+  return BtModel.{status=PtStatus.artifact};
+ }
+ if m.merges==64 {return m;}
+ rank:=m.merges;
+ candidate:=m;
+ candidate.rules[rank]=BtRule.{left=left,right=right};
+ candidate.merges=rank+1;
+ v:=bt_vocabulary(candidate);
+ if v.status!=PtStatus.ok {return m;}
+ freq:=0;
+ for i:0..<m.remaining-1 {
+  if groups[i]==groups[i+1] && symbols[i]==left && symbols[i+1]==right {freq+=1;}
+ }
+ if freq<2 {return m;}
+ write:=0;i:=0;replaced:=0;
+ while i<m.remaining {
+  group:=groups[i];value:=symbols[i];
+  if i+1<m.remaining && group==groups[i+1] && value==left && symbols[i+1]==right {
+   value=256+rank;i+=2;replaced+=1;
+  } else {
+   i+=1;
+  }
+  symbols[write]=value;groups[write]=group;write+=1;
+ }
+ out:=m;
+ out.rules[rank]=BtRule.{left=left,right=right,frequency=freq,replaced=replaced};
+ out.merges=rank+1;
+ out.remaining=write;
+ return out;
+}
+
 #test "histogram publishes exactly its distinct candidate keys and compound right tokens expand in order" {
  s:=[4]int.[0,0,0,1];g:[4]int;c:[102400]int;keys:[4]int;n:=bt_histogram(s[..],g[..],4,c[..],keys[..]);#assert n==2 && keys[0]==0 && keys[1]==1 && c[0]==2 && c[1]==1;
  m:=BtModel.{merges=2};m.rules[0]=BtRule.{left=98,right=99};m.rules[1]=BtRule.{left=97,right=256};v:=bt_vocabulary(m);#assert v.status==PtStatus.ok && v.lengths[257]==3 && v.bytes[257][0]==97 && v.bytes[257][1]==98 && v.bytes[257][2]==99;
+}
+
+#forall "sabotaged BPE heuristic proposals never corrupt vocabulary, PST5 layout, or UTF-8 round-trip" fw:-1..<3,ab:-2..<3 #steps 60000000 {
+ classes:=PT_TOY;
+ doc:="abab cdcd 1212 é";
+ symbols:[32]int;groups:[32]int;
+ t:=pt_layout(classes[..]);
+ n:=0;pieces:=0;at:=0;
+ while at<doc.count {
+  end:=bt_piece(classes[..],t,doc,at);
+  for i:at..<end {symbols[n]=cast(int)doc[i];groups[n]=pieces;n+=1;}
+  pieces+=1;at=end;
+ }
+ m:=BtModel.{source_bytes=doc.count,pieces=pieces,remaining=n};
+ counts:[102400]int;touched:[64]int;
+ knobs:=BtHeuristicKnobs.{freq_weight=fw*3,ascii_bonus=ab*5};
+
+ // Alternate sabotaged invalid/absent proposals with heuristic weighted proposals.
+ m=bt_emit_proposed_rule(m,-1,98,symbols[..],groups[..]);
+ m=bt_emit_proposed_rule(m,97,256,symbols[..],groups[..]);
+ m=bt_emit_proposed_rule(m,120,121,symbols[..],groups[..]); // absent pair -> freq == 0 < 2
+ for step:0..<4 {
+  used:=bt_histogram(symbols[..],groups[..],m.remaining,counts[..],touched[..]);
+  prop:=bt_propose_weighted_pair(counts[..],touched[0..<used],knobs);
+  for i:0..<used {counts[touched[i]]=0;}
+  if prop.key>=0 {
+   m=bt_emit_proposed_rule(m,prop.key/320,prop.key%320,symbols[..],groups[..]);
+   // Proposing the exact same pair again must be rejected as a duplicate without corrupting m!
+   m=bt_emit_proposed_rule(m,prop.key/320,prop.key%320,symbols[..],groups[..]);
+  }
+ }
+ #assert m.status==PtStatus.ok && bt_vocabulary(m).status==PtStatus.ok;
+ out:[65536]u8;stage:[65536]u8;
+ pk:=bt_pack(m,classes[..],out[..],stage[..],false);
+ #assert pk.status==PtStatus.ok;
+ enc:=bt_encode(out[0..<pk.written],doc);
+ #assert enc.status==PtStatus.ok;
+ dec:=bt_decode(out[0..<pk.written],enc.ids[0..<enc.written]);
+ #assert dec.status==PtStatus.ok && cast(string)dec.bytes[0..<dec.written]==doc;
+}
+
+#test "bt_emit_proposed_rule boundary refusals, 64-merge cap, cross-group separation, and >64B token guard" {
+ // Exact 2-occurrence boundary ending at m.remaining-1, followed by rank=1 merge (256+1=257) also with freq==2!
+ s4:=[4]int.[97,98,97,98];
+ g4:=[4]int.[0,0,0,0];
+ m4:=BtModel.{source_bytes=4,pieces=1,remaining=4};
+ m4_1:=bt_emit_proposed_rule(m4,97,98,s4[..],g4[..]);
+ #assert m4_1.status==PtStatus.ok && m4_1.merges==1 && m4_1.remaining==2 && s4[0]==256 && s4[1]==256;
+ s9:=[9]int.[97,98,97,98,99,97,98,97,98];
+ g9:=[9]int.[0,0,0,0,0,0,0,0,0];
+ m9_1:=bt_emit_proposed_rule(BtModel.{source_bytes=9,pieces=1,remaining=9},97,98,s9[..],g9[..]);
+ #assert m9_1.merges==1 && m9_1.remaining==5;
+ m9_2:=bt_emit_proposed_rule(m9_1,256,256,s9[..],g9[..]);
+ #assert m9_2.status==PtStatus.ok && m9_2.merges==2 && m9_2.remaining==3 && s9[0]==257 && s9[1]==99 && s9[2]==257;
+
+ // Cross-group separation when symbols match [97, 98, 97, 98] twice across distinct groups [0, 1, 2, 3]: freq == 0!
+ s_cg:=[4]int.[97,98,97,98];
+ g_cg:=[4]int.[0,1,2,3];
+ #assert bt_emit_proposed_rule(m4,97,98,s_cg[..],g_cg[..]).merges==0;
+ // Also mixed: 2 in-group matches + 1 cross-group boundary [97,98 | 98,97,98] where i=1 crosses group 0->1 with (98,98) or (97,98):
+ s_mix:=[5]int.[97,98,98,97,98];
+ g_mix:=[5]int.[0,0,1,1,1];
+ m_mix:=bt_emit_proposed_rule(BtModel.{source_bytes=5,pieces=2,remaining=5},97,98,s_mix[..],g_mix[..]);
+ #assert m_mix.merges==1 && m_mix.remaining==3 && s_mix[0]==256 && s_mix[1]==98 && s_mix[2]==256;
+ // Cross-group false pair [97 | 98, 97 | 98] alongside valid pair: ensure write loop never merges across group boundary!
+ s_xb:=[6]int.[97,98,97,98,97,98];
+ g_xb:=[6]int.[0,0,0,0,1,2]; // indices 0..1 and 2..3 are in-group (freq=2), indices 4..5 cross group 1->2!
+ m_xb:=bt_emit_proposed_rule(BtModel.{source_bytes=6,pieces=3,remaining=6},97,98,s_xb[..],g_xb[..]);
+ #assert m_xb.merges==1 && m_xb.remaining==4 && s_xb[0]==256 && s_xb[1]==256 && s_xb[2]==97 && s_xb[3]==98 && g_xb[2]==1 && g_xb[3]==2;
+
+ // Duplicate rule & >64-byte token rule WHEN freq >= 2 in symbols: only bt_vocabulary(candidate) blocks them!
+ s_dup:=[4]int.[97,98,97,98];g_dup:=[4]int.[0,0,0,0];
+ m_has_dup:=BtModel.{merges=1,remaining=4};m_has_dup.rules[0]=BtRule.{left=97,right=98};
+ #assert bt_emit_proposed_rule(m_has_dup,97,98,s_dup[..],g_dup[..]).merges==1 && s_dup[0]==97;
+ m_64b:=BtModel.{merges=6,remaining=4};
+ for rk:0..<6 {id:=ifx rk==0 then 97 else 255+rk;m_64b.rules[rk]=BtRule.{left=id,right=id};}
+ s_64b:=[4]int.[261,98,261,98];
+ #assert bt_emit_proposed_rule(m_64b,261,98,s_64b[..],g_dup[..]).merges==6 && s_64b[0]==261;
+
+ // Overlapping 'aaaaa' has freq=4, replaced=2 -> remaining=4, and singleton (freq==1) is ignored!
+ sym:=[6]int.[97,97,97,97,97,98];
+ grp:=[6]int.[0,0,0,0,0,1];
+ m:=BtModel.{source_bytes=6,pieces=2,remaining=6};
+ m2:=bt_emit_proposed_rule(m,97,97,sym[..],grp[..]);
+ #assert m2.status==PtStatus.ok && m2.merges==1 && m2.remaining==4;
+ #assert m2.rules[0].left==97 && m2.rules[0].right==97 && m2.rules[0].frequency==4 && m2.rules[0].replaced==2;
+ #assert bt_emit_proposed_rule(m2,256,97,sym[..],grp[..]).merges==1;
+
+ // Full 64-merge model returns unchanged; 63-merge model admits merge #64 (kills rank+1 -> rank+2); corrupted model/slices refuse with artifact.
+ m63:=BtModel.{merges=63,remaining=4};
+ for rk:0..<63 {m63.rules[rk]=BtRule.{left=rk,right=rk};}
+ s63:=[4]int.[97,98,97,98];g63:=[4]int.[0,0,0,0];
+ m64:=bt_emit_proposed_rule(m63,97,98,s63[..],g63[..]);
+ #assert m64.status==PtStatus.ok && m64.merges==64 && m64.remaining==2 && s63[0]==319;
+ full:=BtModel.{merges=64,remaining=0};
+ #assert bt_emit_proposed_rule(full,97,98,sym[0..<0],grp[0..<0]).merges==64;
+ #assert bt_emit_proposed_rule(BtModel.{status=PtStatus.budget},97,98,sym[..],grp[..]).status==PtStatus.artifact;
+ #assert bt_emit_proposed_rule(BtModel.{merges=-1},97,98,sym[..],grp[..]).status==PtStatus.artifact;
+ #assert bt_emit_proposed_rule(BtModel.{merges=65},97,98,sym[..],grp[..]).status==PtStatus.artifact;
+ #assert bt_emit_proposed_rule(BtModel.{remaining=-1},97,98,sym[..],grp[..]).status==PtStatus.artifact;
+ big_s:[4097]int;big_g:[4097]int;
+ #assert bt_emit_proposed_rule(BtModel.{remaining=4097},97,98,big_s[..],big_g[..]).status==PtStatus.artifact;
+ #assert bt_emit_proposed_rule(BtModel.{remaining=4096},97,98,big_s[0..<4096],big_g[0..<4096]).status==PtStatus.ok;
+ #assert bt_emit_proposed_rule(BtModel.{remaining=4},97,98,sym[0..<3],grp[..]).status==PtStatus.artifact;
+ #assert bt_emit_proposed_rule(BtModel.{remaining=4},97,98,sym[..],grp[0..<3]).status==PtStatus.artifact;
 }

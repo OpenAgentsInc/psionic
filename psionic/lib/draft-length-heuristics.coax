@@ -1,0 +1,121 @@
+// Non-#authority heuristic estimator & draft-length proposer for Chapter 102
+// (`coax#18` Untrusted Heuristic / `#authority` Gatekeeper split).
+//
+// Smoothing priors, cost-scale margins, and speculative length bonuses live here
+// outside `#authority;`. Every proposed draft length `k` and table is validated
+// by `#authority;` `dl_choose` and `dl_admit_proposal` in `draft-length.coax`.
+
+DlHeuristicKnobs :: struct {
+    prior_hits:f64 = 1.0;
+    prior_trials:f64 = 2.0;
+    cost_scale:f64 = 1.0;
+    length_bonus:f64 = 0.0;
+}
+
+dlh_finite :: (x:f64)->bool #effects(computes) {
+    return x-x==0.0;
+}
+
+// Tunable smoothed acceptance estimator (reproduces Laplace's (accepted+1)/(reached+2)
+// under default `DlHeuristicKnobs.{}`).
+dl_propose_acceptance :: (
+    reached:[] const int,
+    accepted:[] const int,
+    knobs:DlHeuristicKnobs,
+    out_accept:[]f64
+)->int #effects(computes, reads, writes, traps) {
+    n:=reached.count;
+    if accepted.count!=n || out_accept.count<n {return -1;}
+    if !dlh_finite(knobs.prior_hits) || !dlh_finite(knobs.prior_trials) ||
+       knobs.prior_hits<0.0 || knobs.prior_trials<=0.0 || knobs.prior_hits>knobs.prior_trials {
+        return -1;
+    }
+    for i:0..<n {
+        if accepted[i]<0 || accepted[i]>reached[i] {return -1;}
+        out_accept[i]=(cast(f64)accepted[i]+knobs.prior_hits)/(cast(f64)reached[i]+knobs.prior_trials);
+    }
+    return n;
+}
+
+// Heuristic draft-length proposer: scores each `k in 0..n` by
+// `(E(k) / (cost[k] * cost_scale)) + k * length_bonus`.
+dl_propose_length :: (
+    accept:[] const f64,
+    cost:[] const f64,
+    knobs:DlHeuristicKnobs
+)->int #effects(computes, reads, traps) {
+    n:=accept.count;
+    if cost.count!=n+1 || !dlh_finite(knobs.cost_scale) || knobs.cost_scale<=0.0 ||
+       !dlh_finite(knobs.length_bonus) {
+        return -1;
+    }
+    if !dlh_finite(cost[0]) || cost[0]<=0.0 {return -1;}
+    best_k:=0;
+    best_score:=1.0/(cost[0]*knobs.cost_scale);
+    total:=1.0;
+    alive:=1.0;
+    for k:1..<n+1 {
+        a:=accept[k-1];
+        c:=cost[k];
+        if !dlh_finite(a) || a<0.0 || a>1.0 || !dlh_finite(c) || c<=0.0 {return -1;}
+        alive*=a;
+        total+=alive;
+        sc:=total/(c*knobs.cost_scale)+cast(f64)k*knobs.length_bonus;
+        if sc>best_score {
+            best_score=sc;
+            best_k=k;
+        }
+    }
+    return best_k;
+}
+
+#test "draft-length-heuristics smoothed acceptance and length proposer" {
+    kn:=DlHeuristicKnobs.{};
+    r:=[3]int.[10,4,0];
+    a_cnt:=[3]int.[4,4,0];
+    out:[3]f64;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],kn,out[..])==3;
+    #assert out[0]==5.0/12.0 && out[1]==5.0/6.0 && out[2]==0.5;
+    #assert dl_propose_acceptance(r[0..<0],a_cnt[0..<0],kn,out[0..<0])==0;
+    #assert dl_propose_acceptance(r[..],a_cnt[0..<2],kn,out[..])==-1;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],kn,out[0..<2])==-1;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=0.0,prior_trials=1.0},out[..])==3 && out[2]==0.0;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=1.0,prior_trials=1.0},out[..])==3 && out[2]==1.0;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=-0.1,prior_trials=1.0},out[..])==-1;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=0.0,prior_trials=0.0},out[..])==-1;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=2.1,prior_trials=2.0},out[..])==-1;
+    z:=0.0;nan_v:=z/z;inf_v:=1.0/z;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=nan_v,prior_trials=2.0},out[..])==-1;
+    #assert dl_propose_acceptance(r[..],a_cnt[..],DlHeuristicKnobs.{prior_hits=1.0,prior_trials=inf_v},out[..])==-1;
+    bad_cnt:=a_cnt;bad_cnt[0]=-1;
+    #assert dl_propose_acceptance(r[..],bad_cnt[..],kn,out[..])==-1;
+    bad_cnt=a_cnt;bad_cnt[1]=5;
+    #assert dl_propose_acceptance(r[..],bad_cnt[..],kn,out[..])==-1;
+
+    ac:=[2]f64.[1.0,0.0];
+    cs:=[3]f64.[10.0,15.0,15.0];
+    #assert dl_propose_length(ac[..],cs[..],kn)==1;
+    #assert dl_propose_length(ac[..],cs[..],DlHeuristicKnobs.{length_bonus=0.01})==2;
+    #assert dl_propose_length(ac[..],cs[..],DlHeuristicKnobs.{cost_scale=2.0,length_bonus=0.01})==2;
+    tie0:=[1]f64.[1.0];tie_c:=[2]f64.[10.0,20.0];
+    #assert dl_propose_length(tie0[..],tie_c[..],kn)==0;
+    #assert dl_propose_length(ac[0..<0],cs[0..<1],kn)==0;
+    #assert dl_propose_length(ac[..],cs[0..<2],kn)==-1;
+    #assert dl_propose_length(ac[..],cs[..],DlHeuristicKnobs.{cost_scale=0.0})==-1;
+    #assert dl_propose_length(ac[..],cs[..],DlHeuristicKnobs.{cost_scale=inf_v})==-1;
+    #assert dl_propose_length(ac[..],cs[..],DlHeuristicKnobs.{length_bonus=nan_v})==-1;
+    bad_c:=cs;bad_c[0]=0.0;
+    #assert dl_propose_length(ac[..],bad_c[..],kn)==-1;
+    bad_c=cs;bad_c[0]=inf_v;
+    #assert dl_propose_length(ac[..],bad_c[..],kn)==-1;
+    bad_c=cs;bad_c[1]=0.0;
+    #assert dl_propose_length(ac[..],bad_c[..],kn)==-1;
+    bad_c=cs;bad_c[1]=inf_v;
+    #assert dl_propose_length(ac[..],bad_c[..],kn)==-1;
+    bad_a:=ac;bad_a[0]=-0.01;
+    #assert dl_propose_length(bad_a[..],cs[..],kn)==-1;
+    bad_a=ac;bad_a[0]=1.01;
+    #assert dl_propose_length(bad_a[..],cs[..],kn)==-1;
+    bad_a=ac;bad_a[0]=nan_v;
+    #assert dl_propose_length(bad_a[..],cs[..],kn)==-1;
+}

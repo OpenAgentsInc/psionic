@@ -1,0 +1,233 @@
+// Non-#authority heuristic planner for DeepSeek-V4.1 Maya-S importance-weighted
+// quantization (`coax#18` Untrusted Heuristic / `#authority` Gatekeeper split).
+//
+// Channel-salience damping, outer-layer / down-projection multipliers, bit-rate
+// thresholds, and IQ2_XS sub-block parity/grid scoring live here outside
+// `#authority;` so tuning heuristic weights never forces brittle weight-pinning
+// mutation tests. Every proposal emitted here is funneled through the
+// `#authority;` gatekeepers in `quant-recipe.coax` (`dq_enforce_tensor_format`,
+// `dq_admit_heuristic_qtype`, `dq_emit_iq2_xs_subblock`, `dq_workstation_admit`,
+// and `dq_qzcard_admit`).
+#load "recipe.coax";
+#load "../../fixtures/iq-grids.coax";
+
+DQH_QT_F32 :: 0;
+DQH_QT_Q8_0 :: 8;
+DQH_QT_Q6_K :: 14;
+DQH_QT_IQ2_XXS :: 16;
+DQH_QT_IQ2_XS :: 17;
+DQH_QT_IQ3_XXS :: 18;
+DQH_QT_IQ3_S :: 21;
+DQH_QT_IQ2_S :: 22;
+DQH_QT_BF16 :: 30;
+DQH_QT_FP4_UE8M0 :: 100;
+DQH_QT_FP8_UE8M0 :: 101;
+DQH_QT_DROPPED :: 255;
+
+DqHeuristicKnobs :: struct {
+    salience_damping:f64 = 1e-12;
+    outer_boost:f64 = 1.25;
+    w2_boost:f64 = 1.35;
+    iq3s_threshold:f64 = 1.60;
+    iq3xxs_threshold:f64 = 1.30;
+    iq2s_threshold:f64 = 1.20;
+}
+
+DqHeuristicProposal :: struct {
+    qtype:int;
+    salience:f64;
+}
+
+DqSubblockProposal :: struct {
+    sn:int;
+    code0:int;
+    code1:int;
+    weighted_err:f64;
+}
+
+dqh_finite_f64 :: (x:f64)->bool #effects(computes) {
+    return x-x==0.0;
+}
+
+dqh_has :: (s:string,sub:string)->bool #effects(computes, reads, traps) {
+    if sub.count==0 {return true;}
+    if sub.count>s.count {return false;}
+    for i:0..<(s.count-sub.count+1) {
+        ok:=true;
+        for j:0..<sub.count {
+            if s[i+j]!=sub[j] {ok=false;break;}
+        }
+        if ok {return true;}
+    }
+    return false;
+}
+
+dqh_starts :: (s:string,prefix:string)->bool #effects(computes, reads, traps) {
+    if prefix.count>s.count {return false;}
+    for i:0..<prefix.count {
+        if s[i]!=prefix[i] {return false;}
+    }
+    return true;
+}
+
+// Mean damped channel salience from an imatrix diagonal slice.
+dq_imatrix_salience :: (hess_diag:[] const f64,knobs:DqHeuristicKnobs)->f64 #effects(computes, reads, traps) {
+    if hess_diag.count<1 || !dqh_finite_f64(knobs.salience_damping) || knobs.salience_damping<0.0 {
+        return 0.0;
+    }
+    sum:=0.0;
+    for h:hess_diag {
+        if !dqh_finite_f64(h) || h<0.0 {return 0.0;}
+        sum+=h+knobs.salience_damping;
+    }
+    return sum/f64(hess_diag.count);
+}
+
+// Heuristic tensor format proposer parameterized by `knobs` and channel salience.
+// With default `DqHeuristicKnobs.{}` and `salience = 1.0`, reproduces the canonical
+// Maya-S / Maya-IQ2_XS / Maya-IQ3_XXS / Exact FP4-FP8 format assignment.
+dq_propose_tensor_qtype :: (
+    profile_id:int,
+    name:string,
+    dtype:int,
+    outer:bool,
+    salience:f64,
+    knobs:DqHeuristicKnobs
+)->DqHeuristicProposal #effects(computes, reads, traps) {
+    experts:=dqh_has(name,".ffn.experts.");
+    draft:=dqh_starts(name,"mtp.");
+    eff_sal:=ifx dqh_finite_f64(salience) && salience>0.0 then salience else 0.0;
+    if outer && dqh_finite_f64(knobs.outer_boost) && knobs.outer_boost>0.0 {
+        eff_sal*=knobs.outer_boost;
+    }
+    if dqh_has(name,".w2.") && dqh_finite_f64(knobs.w2_boost) && knobs.w2_boost>0.0 {
+        eff_sal*=knobs.w2_boost;
+    }
+    if profile_id==0 {
+        qt:=ifx dtype==DV_E8M0 then DQH_QT_DROPPED
+            else ifx dtype==DV_I8 then DQH_QT_FP4_UE8M0
+            else ifx dtype==DV_F8 then DQH_QT_FP8_UE8M0
+            else ifx dtype==DV_BF16 then DQH_QT_BF16
+            else DQH_QT_F32;
+        return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+    }
+    if experts && draft {
+        qt:=ifx dtype==DV_E8M0 then DQH_QT_DROPPED else DQH_QT_FP4_UE8M0;
+        return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+    }
+    if dtype==DV_E8M0 {
+        return DqHeuristicProposal.{qtype=DQH_QT_DROPPED,salience=eff_sal};
+    }
+    if experts {
+        if profile_id==2 {
+            return DqHeuristicProposal.{qtype=DQH_QT_IQ2_XS,salience=eff_sal};
+        }
+        if profile_id==3 {
+            qt:=ifx dqh_has(name,".w2.") || outer || eff_sal>=knobs.iq3s_threshold then DQH_QT_IQ3_S else DQH_QT_IQ3_XXS;
+            return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+        }
+        qt:=ifx eff_sal>=knobs.iq3s_threshold then DQH_QT_IQ3_S
+            else ifx eff_sal>=knobs.iq3xxs_threshold then DQH_QT_IQ3_XXS
+            else ifx eff_sal>=knobs.iq2s_threshold then DQH_QT_IQ2_S
+            else DQH_QT_IQ2_XXS;
+        return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+    }
+    if dtype==DV_F8 {
+        qt:=ifx dqh_has(name,".engram.embed.") then DQH_QT_Q6_K else DQH_QT_Q8_0;
+        return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+    }
+    if name=="embed.weight" || name=="head.weight" {
+        return DqHeuristicProposal.{qtype=DQH_QT_Q8_0,salience=eff_sal};
+    }
+    if dqh_has(name,".ffn.gate.weight") {
+        return DqHeuristicProposal.{qtype=DQH_QT_F32,salience=eff_sal};
+    }
+    qt:=ifx dtype==DV_BF16 then DQH_QT_BF16 else DQH_QT_F32;
+    return DqHeuristicProposal.{qtype=qt,salience=eff_sal};
+}
+
+// Importance-weighted 16-element IQ2_XS sub-block scale/parity/grid search heuristic.
+dq_propose_iq2xs_subblock :: (
+    x16:[] const f32,
+    imp:[] const f64,
+    base16:int,
+    use_importance:bool,
+    d:f64,
+    damping:f64
+)->DqSubblockProposal #effects(computes, reads, traps) {
+    local_max:=0.0;
+    for j:0..<16 {
+        av:=abs(f64(x16[j]));
+        if av>local_max {local_max=av;}
+    }
+    sn_est:=cast(int)floor((local_max/(d*43.0))*4.0);
+    if sn_est<0 {sn_est=0;}
+    if sn_est>15 {sn_est=15;}
+    lo_sn:=ifx use_importance then 0 else sn_est;
+    hi_sn:=ifx use_importance then 15 else sn_est;
+    damp:=ifx dqh_finite_f64(damping) && damping>=0.0 then damping else 1e-12;
+
+    best:=DqSubblockProposal.{sn=lo_sn,weighted_err=1e300};
+    for sn:lo_sn..<(hi_sn+1) {
+        db:=d*(0.5+f64(sn))*0.25;
+        sb_err:=0.0;
+        codes:[2]int;
+        for grp:0..<2 {
+            gbase:=grp*8;
+            sbits:=0;odd_neg:=false;
+            weak_j:=0;
+            weak_cost:=1e300;
+            for j:0..<8 {
+                xv:=f64(x16[gbase+j]);
+                wj:=ifx use_importance then (imp[base16+gbase+j]+damp) else 1.0;
+                if xv<0.0 {sbits|=1<<j;odd_neg=!odd_neg;}
+                cost:=wj*abs(xv);
+                if cost<weak_cost {weak_cost=cost;weak_j=j;}
+            }
+            if odd_neg {sbits^=1<<weak_j;}
+            sidx7:=sbits&127;
+
+            best_g:=0;
+            best_gerr:=1e300;
+            for g:0..<512 {
+                entry:=KQ_IQ2XS_GRID[g];
+                err:=0.0;
+                for j:0..<8 {
+                    gv:=f64(cast(int)((entry>>cast(u64)(8*j))&255));
+                    sgn:=ifx ((sbits>>j)&1)!=0 then -1.0 else 1.0;
+                    diff:=f64(x16[gbase+j])-db*sgn*gv;
+                    wj:=ifx use_importance then (imp[base16+gbase+j]+damp) else 1.0;
+                    err+=wj*diff*diff;
+                }
+                if err<best_gerr {best_gerr=err;best_g=g;}
+            }
+            codes[grp]=best_g|(sidx7<<9);
+            sb_err+=best_gerr;
+        }
+        if sb_err<best.weighted_err {
+            best=DqSubblockProposal.{sn=sn,code0=codes[0],code1=codes[1],weighted_err=sb_err};
+        }
+    }
+    return best;
+}
+
+#test "deepseek quant-heuristics salience and routed bit-allocation proposals" {
+    knobs:=DqHeuristicKnobs.{};
+    h:=[4]f64.[1.0,2.0,3.0,6.0];
+    sal:=dq_imatrix_salience(h[..],knobs);
+    #assert abs(sal-3.0)<1e-9;
+    #assert dq_imatrix_salience(h[0..<0],knobs)==0.0;
+    bad_h:=[2]f64.[1.0,-0.5];
+    #assert dq_imatrix_salience(bad_h[..],knobs)==0.0;
+
+    // Default salience = 1.0 reproduces canonical Maya-S inner/outer & w1/w2 ladder.
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w1.weight",DV_I8,false,1.0,knobs).qtype==DQH_QT_IQ2_XXS;
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w1.weight",DV_I8,true,1.0,knobs).qtype==DQH_QT_IQ2_S;
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w2.weight",DV_I8,false,1.0,knobs).qtype==DQH_QT_IQ3_XXS;
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w2.weight",DV_I8,true,1.0,knobs).qtype==DQH_QT_IQ3_S;
+    // High imatrix salience promotes inner w1 expert up to IQ3_S.
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w1.weight",DV_I8,false,4.0,knobs).qtype==DQH_QT_IQ3_S;
+    // Trunk proposals stay >= 8-bit under default heuristic.
+    #assert dq_propose_tensor_qtype(1,"embed.weight",DV_BF16,false,1.0,knobs).qtype==DQH_QT_Q8_0;
+    #assert dq_propose_tensor_qtype(1,"layers.#.ffn.gate.weight",DV_BF16,false,1.0,knobs).qtype==DQH_QT_F32;
+}

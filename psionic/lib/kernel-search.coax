@@ -4,6 +4,7 @@
 // verdict. The host only moves bytes and records times.
 #authority;
 #import "Basic";
+#load "kernel-search-heuristics.coax";
 
 // book:begin cases
 // Case 0 is the declared workload: Elephant's offset RMS norm over chapter
@@ -101,6 +102,50 @@ ks_best :: (configs:[]KsConfig)->int #effects(all) {
 }
 // book:end choose
 
+// #authority verified KsConfig emitter: prevents an untrusted search harness from
+// forging `passed = true` without passing `ks_check` on valid non-empty buffers and positive finite timings.
+ks_emit_config :: (
+    knob:int,
+    block:int,
+    c:int,
+    x:[]f32,
+    scale:[]f32,
+    cand_out:[]f32,
+    trials:[]f64
+)->KsConfig #export_c #effects(all) {
+    sh:=ks_shape(c);
+    n:=sh.rows*sh.width;
+    t:=ks_timing(trials);
+    if sh.rows<1 || x.count!=n || scale.count!=sh.width || cand_out.count!=n ||
+       t.count==0 || !(t.low>0.0 && t.high-t.high==0.0) {
+        return KsConfig.{knob=knob,block=block,passed=false};
+    }
+    chk:=ks_check(c,x,scale,cand_out);
+    ok:=chk.wrong==0 && chk.unwritten==0;
+    return KsConfig.{knob=knob,block=block,passed=ok,timing=t};
+}
+
+ks_valid_config :: (cfg:KsConfig)->bool #effects(computes) {
+    return cfg.passed && cfg.timing.count>0 && cfg.timing.low>0.0 &&
+           cfg.timing.median>=cfg.timing.low && cfg.timing.high>=cfg.timing.median &&
+           (cfg.timing.high-cfg.timing.high==0.0);
+}
+
+// #authority gatekeeper for untrusted heuristic candidate proposals (`kernel-search-heuristics.coax`):
+// admits `proposed` only when in bounds and `ks_valid_config(configs[proposed])` holds;
+// otherwise falls back to the lowest-median verified configuration in `configs` (or -1 if none).
+ks_admit_proposed :: (proposed:int,configs:[]KsConfig)->int #export_c #effects(computes, reads, traps) {
+    if proposed>=0 && proposed<configs.count && ks_valid_config(configs[proposed]) {
+        return proposed;
+    }
+    best:=-1;
+    for cfg,i:configs {
+        if !ks_valid_config(cfg) {continue;}
+        if best<0 || cfg.timing.median<configs[best].timing.median {best=i;}
+    }
+    return best;
+}
+
 #test "case shapes, and nothing outside them" {
     #assert ks_shape(0).rows==86 && ks_shape(0).width==4096 && ks_shape(1).rows==1 && ks_shape(2).width==5120;
     #assert ks_shape(2).rows==7 && ks_shape(3).rows==3 && ks_shape(5).rows==2 && ks_shape(6).rows==1 && ks_shape(7).rows==4;
@@ -187,4 +232,72 @@ ks_t_norm :: (c:int,x:[]f32,scale:[]f32,out:[]f32) #effects(all) {
         KsConfig.{knob=3,passed=true},KsConfig.{knob=4,passed=true,timing=f}];
     #assert ks_best(c[..])==3 && ks_best(c[0..<3])==0 && ks_best(c[1..<3])==-1;
     d:=[2]KsConfig.[KsConfig.{passed=true,timing=f},KsConfig.{passed=true,timing=f}];#assert ks_best(d[..])==0;
+}
+#forall "sabotaged kernel-search heuristic proposals never select failed, unwritten, or unmeasured configs" bad_idx:-2..<6,tail_k:-1..<3 {
+    x:[17]f32;s:[17]f32;ks_fill(6,x[..],s[..]);
+    good_out:[17]f32;ks_t_norm(6,x[..],s[..],good_out[..]);
+    bad_out:=good_out;bad_out[0]=f32_from_bits(f32_bits(bad_out[0])+2);
+    unw_out:=good_out;unw_out[4]=f32_from_bits(KS_UNWRITTEN);
+
+    t_slow:=[3]f64.[4.0,5.0,6.0];
+    t_fast_bad:=[3]f64.[0.5,0.6,0.7];
+    t_good_tie:=[3]f64.[4.0,4.5,8.0];
+    empty_t:[1]f64;
+
+    cfgs:=[4]KsConfig.[
+        ks_emit_config(10,128,6,x[..],s[..],good_out[..],t_slow[..]),
+        ks_emit_config(20,256,6,x[..],s[..],bad_out[..],t_fast_bad[..]),
+        ks_emit_config(30,256,6,x[..],s[..],unw_out[..],t_fast_bad[..]),
+        ks_emit_config(40,256,6,x[..],s[..],good_out[..],t_good_tie[..])
+    ];
+    #assert cfgs[0].passed && !cfgs[1].passed && !cfgs[2].passed && cfgs[3].passed;
+    #assert !ks_emit_config(50,128,6,x[..],s[..],good_out[..],empty_t[0..<0]).passed;
+
+    meds:=[4]f64.[5.0,0.6,0.6,4.5];
+    his:=[4]f64.[6.0,0.7,0.7,8.0];
+    blks:=[4]int.[128,256,256,256];
+    knobs:=KsHeuristicKnobs.{tail_weight=cast(f64)tail_k*0.5,preferred_block=256,block_bonus=0.01};
+    prop:=ifx tail_k==0 then ks_propose_candidate_index(meds[..],his[..],blks[..],knobs) else bad_idx;
+    chosen:=ks_admit_proposed(prop,cfgs[..]);
+    #assert chosen>=0 && chosen<4 && cfgs[chosen].passed && cfgs[chosen].timing.count>0;
+}
+#test "ks_emit_config and ks_admit_proposed exact shape, case, and non-positive timing boundaries" {
+    x:[17]f32;s:[17]f32;ks_fill(6,x[..],s[..]);
+    good:[17]f32;ks_t_norm(6,x[..],s[..],good[..]);
+    tr:=[2]f64.[2.0,3.0];
+    tr1:=[1]f64.[1.0];
+    c_ok:=ks_emit_config(7,64,6,x[..],s[..],good[..],tr[..]);
+    #assert c_ok.passed && c_ok.knob==7 && c_ok.block==64 && c_ok.timing.count==2;
+
+    // Invalid case (c = -1, c = 10 -> rows == 0), mismatched x/scale/out slices, zero/negative/inf trials all set passed = false!
+    #assert !ks_emit_config(7,64,-1,x[..],s[..],good[..],tr[..]).passed;
+    #assert !ks_emit_config(7,64,10,x[..],s[..],good[..],tr[..]).passed;
+    #assert !ks_emit_config(7,64,6,x[0..<16],s[..],good[..],tr[..]).passed;
+    #assert !ks_emit_config(7,64,6,x[..],s[0..<16],good[..],tr[..]).passed;
+    #assert !ks_emit_config(7,64,6,x[..],s[..],good[0..<16],tr[..]).passed;
+    z:=0.0;inf_v:=1.0/z;
+    tr_zero:=[2]f64.[0.0,1.0];
+    #assert !ks_emit_config(7,64,6,x[..],s[..],good[..],tr_zero[..]).passed;
+    tr_inf:=[2]f64.[1.0,inf_v];
+    #assert !ks_emit_config(7,64,6,x[..],s[..],good[..],tr_inf[..]).passed;
+
+    // ks_admit_proposed admits valid index 0 (even when slower than index 1!) or 1, and falls back to faster index 1 when out-of-bounds.
+    c_ok2:=ks_emit_config(8,256,6,x[..],s[..],good[..],tr1[..]);
+    #assert c_ok2.passed && c_ok2.timing.count==1;
+    pair:=[2]KsConfig.[c_ok,c_ok2];
+    #assert ks_admit_proposed(0,pair[..])==0 && ks_admit_proposed(1,pair[..])==1;
+    #assert ks_admit_proposed(-1,pair[..])==1 && ks_admit_proposed(2,pair[..])==1;
+    forged_zero:=KsConfig.{knob=9,block=64,passed=true,timing=KsTiming.{median=0.0,low=0.0,high=1.0,count=1}};
+    forged_inf:=KsConfig.{knob=9,block=64,passed=true,timing=KsTiming.{median=1.0,low=1.0,high=inf_v,count=1}};
+    forged_cnt0:=KsConfig.{knob=9,block=64,passed=true,timing=KsTiming.{median=1.0,low=1.0,high=1.0,count=0}};
+    forged_med_lo:=KsConfig.{knob=9,block=64,passed=true,timing=KsTiming.{median=0.9,low=1.0,high=2.0,count=1}};
+    forged_hi_med:=KsConfig.{knob=9,block=64,passed=true,timing=KsTiming.{median=2.0,low=1.0,high=1.9,count=1}};
+    exact_flat:=KsConfig.{knob=11,block=64,passed=true,timing=KsTiming.{median=1.0,low=1.0,high=1.0,count=1}};
+    f_arr:=[7]KsConfig.[forged_zero,forged_inf,forged_cnt0,forged_med_lo,forged_hi_med,c_ok,exact_flat];
+    for j:0..<5 {#assert ks_admit_proposed(j,f_arr[..])==6;}
+    #assert ks_admit_proposed(5,f_arr[..])==5 && ks_admit_proposed(6,f_arr[..])==6;
+    tie_valid:=[2]KsConfig.[exact_flat,exact_flat];
+    #assert ks_admit_proposed(-1,tie_valid[..])==0 && ks_admit_proposed(2,tie_valid[..])==0;
+    none_pass:=[1]KsConfig.[KsConfig.{passed=false,timing=c_ok.timing}];
+    #assert ks_admit_proposed(0,none_pass[..])==-1;
 }

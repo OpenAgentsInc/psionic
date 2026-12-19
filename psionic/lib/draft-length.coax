@@ -10,6 +10,7 @@
 // costs in any one time unit, at most DL_MAX drafts.
 #authority;
 #load "../tests/draft-length-oracle.coax";  // the checks' brute force and exact enumeration
+#load "draft-length-heuristics.coax";
 
 // book:begin types
 DL_MAX :: 16;
@@ -20,9 +21,9 @@ DlChoice :: struct {status:DlStatus;k:int;expected:f64;cost:f64;rate:f64;}
 DlLine :: struct {status:DlStatus;base:f64;slope:f64;}
 // book:end types
 
-dl_probability :: (a:f64)->bool #effects(all) {return a>=0 && a<=1;}
+dl_probability :: (a:f64)->bool #effects(computes) {return a>=0 && a<=1;}
 // Finite and positive: infinity minus itself is NaN, and NaN fails ==.
-dl_time :: (c:f64)->bool #effects(all) {return c-c==0 && c>0;}
+dl_time :: (c:f64)->bool #effects(computes) {return c-c==0 && c>0;}
 
 // book:begin expected
 // E(k): one token always (correction or bonus), plus the chance that each
@@ -94,9 +95,24 @@ dl_calibrate :: (reached:[]int,accepted:[]int,accept:[]f64)->DlStatus #export_c 
 }
 // book:end fit
 
-dl_status_name :: (s:DlStatus)->string #export_c #effects(all) {
+dl_status_name :: (s:DlStatus)->string #export_c #effects(computes, traps) {
     names:=[5]string.["ok","shape","probability outside [0, 1]","cost not positive and finite","accepted count outside 0..reached"];
     return names[cast(int)s];
+}
+
+// #authority gatekeeper for untrusted heuristic draft-length proposals (`draft-length-heuristics.coax`):
+// validates shapes, probabilities, and costs via `dl_choose`, and admits `proposed_k` only when
+// it is in bounds `0..n` and achieves at least `dl_choose`'s verified optimal rate (never worse than k = 0).
+dl_admit_proposal :: (proposed_k:int,accept:[]f64,cost:[]f64)->DlChoice #export_c #effects(all) {
+    verified:=dl_choose(accept,cost);
+    if verified.status!=DlStatus.ok {return verified;}
+    if proposed_k<1 || proposed_k>accept.count {return verified;}
+    e:=dl_expected(accept,proposed_k);
+    r:=e/cost[proposed_k];
+    if r>=verified.rate {
+        return DlChoice.{k=proposed_k,expected=e,cost=cost[proposed_k],rate=r};
+    }
+    return verified;
 }
 
 #test "the chapter's example by hand" {
@@ -193,4 +209,35 @@ dl_status_name :: (s:DlStatus)->string #export_c #effects(all) {
     a:[3]f64;for i:0..<k {a[i]=dl_overlap(p[i*vocab..<(i+1)*vocab],q[i*vocab..<(i+1)*vocab]);#assert a[i]>0 && a[i]<=1;}
     exact:=dlo_enumerate(vocab,p[0..<k*vocab],q[0..<k*vocab],k);
     #assert abs(dl_expected(a[0..<k],k)-exact)<=0.000000000001;
+}
+#forall "sabotaged heuristic proposals never bypass dl_choose rate optimum or k = 0 floor" bad_k:-2..<7,seed:0..<16 {
+    a:[4]f64;c:[5]f64;
+    h:=(seed*1103515245+12345)%2147483648;
+    for i:0..<4 {h=(h*1103515245+12345)%2147483648;a[i]=cast(f64)(h/65536%9)/8.0;}
+    for k:0..<5 {h=(h*1103515245+12345)%2147483648;c[k]=cast(f64)(1+h/65536%32);}
+    knobs:=DlHeuristicKnobs.{cost_scale=0.5+cast(f64)(seed%4)*0.5,length_bonus=cast(f64)(bad_k)*0.2};
+    prop_k:=ifx seed%2==0 then bad_k else dl_propose_length(a[..],c[..],knobs);
+    ad:=dl_admit_proposal(prop_k,a[..],c[..]);
+    ref:=dl_choose(a[..],c[..]);
+    #assert ad.status==DlStatus.ok && ad.k>=0 && ad.k<=4;
+    #assert ad.rate==ref.rate && ad.rate>=1.0/c[0];
+    #assert ad.expected==dl_expected(a[..],ad.k) && ad.cost==c[ad.k];
+}
+#test "dl_admit_proposal tie admission, out-of-bounds fallback, and invalid table refusal" {
+    // Exact tie at k = 1 and k = 2 (E(1) = E(2) = 2, cost = 15): dl_choose picks 1, heuristic proposing 2 is admitted, proposing 0 falls back to 1!
+    h:=[2]f64.[1.0,0.0];e:=[3]f64.[10.0,15.0,15.0];
+    ad2:=dl_admit_proposal(2,h[..],e[..]);
+    #assert ad2.status==DlStatus.ok && ad2.k==2 && ad2.expected==2.0 && ad2.cost==15.0 && ad2.rate==2.0/15.0;
+    ad0:=dl_admit_proposal(0,h[..],e[..]);
+    #assert ad0.status==DlStatus.ok && ad0.k==1 && ad0.expected==2.0 && ad0.cost==15.0;
+    #assert dl_admit_proposal(-1,h[..],e[..]).k==1 && dl_admit_proposal(3,h[..],e[..]).k==1;
+    // Boundary proposed_k == 1 and proposed_k == accept.count (2) when tied with k = 0!
+    one:=[2]f64.[1.0,1.0];tie0:=[3]f64.[10.0,20.0,30.0];
+    #assert dl_admit_proposal(0,one[..],tie0[..]).k==0 && dl_admit_proposal(1,one[..],tie0[..]).k==1 && dl_admit_proposal(2,one[..],tie0[..]).k==2;
+    // Invalid cost / probability / shape still refused even when proposed_k == 0!
+    bad_a:=[2]f64.[1.5,0.5];
+    #assert dl_admit_proposal(0,bad_a[..],e[..]).status==DlStatus.probability;
+    bad_c:=[3]f64.[10.0,0.0,15.0];
+    #assert dl_admit_proposal(0,h[..],bad_c[..]).status==DlStatus.cost;
+    #assert dl_admit_proposal(0,h[..],e[0..<2]).status==DlStatus.shape;
 }

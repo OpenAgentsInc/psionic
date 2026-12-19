@@ -1,0 +1,137 @@
+// Non-#authority pair-histogram and ranking heuristics for Chapter 123 BPE
+// training (`coax#18` Untrusted Heuristic / `#authority` Gatekeeper split).
+//
+// Pair counting (`bt_histogram`), canonical frequency/tie winner selection
+// (`bt_best`), and weighted pair scoring (`bt_propose_weighted_pair`) live here
+// outside `#authority;`. Every merge rule and serialized `PST5` table is
+// validated by `#authority;` `bt_emit_proposed_rule`, `bt_vocabulary`, and
+// `bt_pack` in `bpe-train.coax`.
+
+BtBest :: struct {key:int=-1;frequency:int;slot:int=-1;}
+
+BtHeuristicKnobs :: struct {
+    freq_weight:int = 1;
+    ascii_bonus:int = 0;
+}
+
+bt_best :: (counts:[] const int,keys:[] const int)->BtBest #effects(computes, reads, traps) {
+    r:=BtBest.{};
+    for i:0..<keys.count {
+        key:=keys[i];
+        f:=counts[key];
+        if f>r.frequency || (f==r.frequency && (r.key==-1 || key<r.key)) {
+            r=BtBest.{key=key,frequency=f,slot=i};
+        }
+    }
+    return r;
+}
+
+bt_histogram :: (
+    symbols:[] const int,
+    groups:[] const int,
+    n:int,
+    counts:[]int,
+    touched:[]int
+)->int #effects(computes, reads, writes, traps) {
+    used:int;
+    for i:0..<n-1 {
+        if groups[i]!=groups[i+1] {continue;}
+        key:=symbols[i]*320+symbols[i+1];
+        if counts[key]==0 {
+            touched[used]=key;
+            used+=1;
+        }
+        counts[key]+=1;
+    }
+    return used;
+}
+
+// Tunable heuristic pair proposer: ranks candidate keys by
+// `counts[key] * freq_weight + ascii_bonus` (with canonical lowest-key tiebreak).
+bt_propose_weighted_pair :: (
+    counts:[] const int,
+    keys:[] const int,
+    knobs:BtHeuristicKnobs
+)->BtBest #effects(computes, reads, traps) {
+    r:=BtBest.{};
+    best_score:=0; // mutant: equivalent // overwritten on first valid key when r.key == -1
+    for i:0..<keys.count {
+        key:=keys[i];
+        if key<0 || key>=counts.count {continue;}
+        left:=key/320;
+        right:=key%320;
+        f:=counts[key];
+        is_ascii:=left>=32 && left<=126 && right>=32 && right<=126;
+        sc:=f*knobs.freq_weight+(ifx is_ascii then knobs.ascii_bonus else 0);
+        if r.key==-1 || sc>best_score || (sc==best_score && key<r.key) {
+            best_score=sc;
+            r=BtBest.{key=key,frequency=f,slot=i};
+        }
+    }
+    return r;
+}
+
+#test "bpe-train-heuristics weighted pair proposer boundaries and tiebreaks" {
+    counts:[102400]int;
+    // 1. Exact left=32, left=126, right=32, right=126 ASCII endpoints + key/320 & key%320 separation:
+    //    k_r31 = 32*320 + 31: if '%' became '/', right would be 32 (ASCII!) instead of 31 (non-ASCII)!
+    //    k_l32_r0 = 32*320 + 0 = 10240: 10240/320 == 32 (ASCII left), whereas 10240/321 == 31 (non-ASCII left)!
+    k_r31:=32*320+31;
+    k_l31:=31*320+65;
+    k_l32:=32*320+32;
+    k_l126:=126*320+32;
+    k_l127:=127*320+32;
+    k_r126:=32*320+126;
+    k_r127:=32*320+127;
+    k_div:=32*320+32; // 10272 / 320 == 32, 10272 / 321 == 32; use 32*320 + 32 vs 32*320 + 0:
+    // Note: 32*320 + 32 = 10272; at left=32, 32*320 + 31 = 10271 -> 10271/321 == 31; use 32*320 + 32? Wait: 32*321 = 10272!
+    // At 32*320 + 32 = 10272, 10272/321 = 32, whereas 33*320 + 31? Wait: 126*320 + 126 = 40446 -> 40446/320 = 126, 40446%320 = 126;
+    // whereas 127*320 + 32 = 40672 -> 40672/320 = 127 (non-ASCII), 40672/321 = 126 (would look ASCII if 320->321!)!
+    counts[k_l31]=2;counts[k_r31]=3;counts[k_l32]=2;
+    // With w=1, bonus=2: k_l32 gets 2+2=4 > k_r31 (3+0=3) and k_l31 (2+0=2)!
+    s1:=[3]int.[k_r31,k_l31,k_l32];
+    #assert bt_propose_weighted_pair(counts[..],s1[..],BtHeuristicKnobs.{freq_weight=1,ascii_bonus=2}).key==k_l32;
+
+    // k_l126 (count 2 -> 2+2=4) vs k_l127 (count 3 -> 3+0=3; if 320->321 or 126->127, k_l127 gets 3+2=5 and wins!; if <= -> <, k_l126 gets 2 < 3 and loses!):
+    counts[k_l126]=2;counts[k_l127]=3;
+    s2:=[2]int.[k_l126,k_l127];
+    #assert bt_propose_weighted_pair(counts[..],s2[..],BtHeuristicKnobs.{freq_weight=1,ascii_bonus=2}).key==k_l126;
+
+    // k_r126 (count 2 -> 2+2=4) vs k_r127 (count 3 -> 3+0=3; kills right<=126 '<='->'<' and 126->127):
+    counts[k_r126]=2;counts[k_r127]=3;
+    s3:=[2]int.[k_r126,k_r127];
+    #assert bt_propose_weighted_pair(counts[..],s3[..],BtHeuristicKnobs.{freq_weight=1,ascii_bonus=2}).key==k_r126;
+
+    // Equal non-ASCII counts with bonus=1: if else-0 became 1, k_l31 < k_l32 would tie!
+    counts[k_l31]=2;counts[k_l32]=2;
+    s_else:=[2]int.[k_l31,k_l32];
+    #assert bt_propose_weighted_pair(counts[..],s_else[..],BtHeuristicKnobs.{freq_weight=1,ascii_bonus=1}).key==k_l32;
+
+    // Duplicate winning key retains first slot (kills key < r.key -> <=), and smaller key with LOWER score loses (kills sc==best_score '==' -> '!='):
+    dup_keys:=[2]int.[k_l32,k_l32];
+    #assert bt_propose_weighted_pair(counts[..],dup_keys[..],BtHeuristicKnobs.{}).slot==0;
+    counts[10]=1;counts[50]=5;
+    neq_keys:=[2]int.[50,10];
+    #assert bt_propose_weighted_pair(counts[..],neq_keys[..],BtHeuristicKnobs.{}).key==50;
+
+    // Negative score on first candidate (freq_weight = -5 -> sc = -5 < 0) requires r.key == -1 (kills -1 -> 0):
+    neg_keys:=[1]int.[10];
+    wn:=bt_propose_weighted_pair(counts[..],neg_keys[..],BtHeuristicKnobs.{freq_weight=-5});
+    #assert wn.key==10 && wn.slot==0;
+
+    // Distinguish f * freq_weight from f + freq_weight:
+    counts[k_l31]=3;counts[k_l32]=1;
+    mul_keys:=[2]int.[k_l32,k_l31];
+    #assert bt_propose_weighted_pair(counts[..],mul_keys[..],BtHeuristicKnobs.{freq_weight=3,ascii_bonus=5}).key==k_l31;
+
+    // Key 0 at i = 0 wins, plus out-of-range -1 and 102400 and upper bound 102399.
+    counts[0]=10;counts[102399]=4;
+    zero_first:=[3]int.[0,-1,102400];
+    wz:=bt_propose_weighted_pair(counts[..],zero_first[..],BtHeuristicKnobs.{});
+    #assert wz.key==0 && wz.frequency==10 && wz.slot==0;
+    oob_only:=[2]int.[-1,102400];
+    #assert bt_propose_weighted_pair(counts[..],oob_only[..],BtHeuristicKnobs.{}).key==-1;
+    hi_only:=[1]int.[102399];
+    #assert bt_propose_weighted_pair(counts[..],hi_only[..],BtHeuristicKnobs.{}).key==102399;
+    _ = k_div;
+}

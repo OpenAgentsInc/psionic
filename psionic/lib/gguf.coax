@@ -74,3 +74,149 @@ pg_read :: (header:[]u8,file_bytes:int,meta:[]PgMeta,meta_work:[]PgMeta,tensors:
     wire:[64]u8;wire[0]='G';wire[1]='G';wire[2]='U';wire[3]='F';wire[4]=3;wire[16]=2;wire[24]=1;wire[32]='x';wire[38]=1;wire[46]='x';
     #assert pg_read(wire[..],64,m[..],mw[..],t[..],tw[..],false).status==PgStatus.duplicate;
 }
+
+// Reference-Twin GGUF v3 wire builder & adversarial verifier (`coax#18`):
+// constructs valid and fault-injected GGUF v3 headers independently from byte-level
+// wire rules and verifies `pg_read` round-trip, every prefix truncation length,
+// alignment/overlap/bounds/padding refusals, and untouched `meta`/`tensors` slices.
+#forall "Reference-Twin GGUF v3 builder round-trip, prefix truncations, alignment, and overlap refusals" align_idx:0..<3,nt:0..<3,fault:0..<6 #steps 200000000 {
+    align_val:=[3]int.[8,32,64][align_idx];
+    include_align_kv:=align_idx!=1 || fault==1;
+    nm:=ifx include_align_kv then 2 else 1;
+
+    wire:[512]u8;
+    at:=0;
+    // Magic "GGUF" + version 3 LE
+    wire[0]='G';wire[1]='G';wire[2]='U';wire[3]='F';
+    wire[4]=3;wire[5]=0;wire[6]=0;wire[7]=0;
+    // nt (u64 LE) at 8..16, nm (u64 LE) at 16..24
+    wire[8]=cast(u8)nt;
+    wire[16]=cast(u8)nm;
+    at=24;
+
+    // KV 0: "general.architecture" (len 20) -> string (kind 8) "llama" (len 5)
+    k0:="general.architecture";
+    wire[at]=cast(u8)k0.count;at+=8;
+    for i:0..<k0.count {wire[at+i]=k0[i];}at+=k0.count;
+    wire[at]=8;at+=4;
+    m0_begin:=at;
+    v0:="llama";
+    wire[at]=cast(u8)v0.count;at+=8;
+    for i:0..<v0.count {wire[at+i]=v0[i];}at+=v0.count;
+    m0_end:=at;
+
+    // Optional KV 1: "general.alignment" (len 17) -> u32 (kind 4)
+    m1_begin:=0;m1_end:=0;
+    if include_align_kv {
+        k1:="general.alignment";
+        wire[at]=cast(u8)k1.count;at+=8;
+        for i:0..<k1.count {wire[at+i]=k1[i];}at+=k1.count;
+        wire[at]=4;at+=4;
+        m1_begin=at;
+        bad_align:=ifx fault==1 then 24 else align_val;
+        wire[at]=cast(u8)(bad_align&255);
+        wire[at+1]=cast(u8)((bad_align>>8)&255);
+        at+=4;
+        m1_end=at;
+    }
+
+    // Tensor descriptors (nt in 0..2):
+    // t0: name "w0", rank 2, dims [32, 2], kind 0 (F32 -> 64 * 4 = 256 B), offset 0 (or unaligned on fault==2)
+    // t1: name "w1" (or "w0" on fault==5 when pad==0), rank 1, dims [32], kind 2 (Q4_0 -> 18 B), offset aligned(256) (or 0 overlap on fault==3)
+    t_off:[2]int;
+    t_bytes:[2]int;
+    t_elems:[2]int;
+    t_kind:[2]int;
+    t_rank:[2]int;
+    for ti:0..<nt {
+        tname:=ifx ti==0 then "w0" else (ifx fault==5 then "w0" else "w1");
+        wire[at]=cast(u8)tname.count;at+=8;
+        for i:0..<tname.count {wire[at+i]=tname[i];}at+=tname.count;
+        rk:=ifx ti==0 then 2 else 1;
+        t_rank[ti]=rk;
+        wire[at]=cast(u8)rk;at+=4;
+        wire[at]=32;at+=8;
+        if rk==2 {wire[at]=2;at+=8;}
+        kd:=ifx ti==0 then 0 else 2;
+        t_kind[ti]=kd;
+        wire[at]=cast(u8)kd;at+=4;
+        t_elems[ti]=ifx ti==0 then 64 else 32;
+        t_bytes[ti]=ifx ti==0 then 256 else 18;
+        off:=ifx ti==0 then 0 else ((256+align_val-1)/align_val)*align_val;
+        if fault==2 && ti==0 {off=align_val/2;}
+        if fault==3 && ti==1 {off=0;}
+        t_off[ti]=off;
+        wire[at]=cast(u8)(off&255);
+        wire[at+1]=cast(u8)((off>>8)&255);
+        at+=8;
+    }
+
+    raw_end:=at;
+    data_off:=raw_end+(align_val-raw_end%align_val)%align_val;
+    payload_end:=ifx nt==0 then data_off else data_off+t_off[nt-1]+t_bytes[nt-1];
+    file_bytes:=payload_end;
+    if fault==4 {
+        file_bytes=ifx nt==0 then data_off+1 else payload_end-1;
+    }
+    if fault==5 && nt<2 {
+        // Force non-zero padding byte when nt < 2 (if raw_end == data_off, bump file_bytes on nt==0 to data_off? No: corrupt magic/padding).
+        if raw_end<data_off {wire[data_off-1]=1;}
+        else {wire[24]=0;} // empty metadata key -> PgStatus.format
+    }
+
+    meta:[4]PgMeta;mw:[4]PgMeta;
+    tensors:[4]PgTensor;tw:[4]PgTensor;
+    for i:0..<4 {
+        meta[i]=PgMeta.{key="canary",kind=77,begin=999,end=999};
+        tensors[i]=PgTensor.{name="canary",rank=9,kind=88,begin=999,end=999};
+    }
+
+    if fault==0 {
+        r:=pg_read(wire[0..<data_off],file_bytes,meta[..],mw[..],tensors[..],tw[..],false);
+        #assert r.status==PgStatus.ok && r.metadata==nm && r.tensors==nt && r.alignment==align_val;
+        #assert r.data==(ifx nt==0 then 0 else data_off);
+        #assert meta[0].key=="general.architecture" && meta[0].kind==8 && meta[0].begin==m0_begin && meta[0].end==m0_end;
+        if include_align_kv {
+            #assert meta[1].key=="general.alignment" && meta[1].kind==4 && meta[1].begin==m1_begin && meta[1].end==m1_end;
+        }
+        // Unused tail descriptors in public slices remain untouched!
+        #assert meta[nm].key=="canary" && meta[nm].kind==77;
+        #assert tensors[nt].name=="canary" && tensors[nt].kind==88;
+        for ti:0..<nt {
+            #assert tensors[ti].rank==t_rank[ti] && tensors[ti].kind==t_kind[ti];
+            #assert tensors[ti].elements==t_elems[ti] && tensors[ti].bytes==t_bytes[ti];
+            #assert tensors[ti].offset==t_off[ti] && tensors[ti].begin==data_off+t_off[ti];
+            #assert tensors[ti].end==data_off+t_off[ti]+t_bytes[ti];
+        }
+
+        // Sweep every prefix truncation 0..<data_off: must refuse without touching public slices!
+        for cut:0..<data_off {
+            for i:0..<4 {
+                meta[i]=PgMeta.{key="canary",kind=77,begin=999,end=999};
+                tensors[i]=PgTensor.{name="canary",rank=9,kind=88,begin=999,end=999};
+            }
+            tr:=pg_read(wire[0..<cut],file_bytes,meta[..],mw[..],tensors[..],tw[..],false);
+            #assert tr.status==PgStatus.truncated && tr.metadata==0 && tr.tensors==0;
+            for i:0..<4 {
+                #assert meta[i].kind==77 && meta[i].begin==999;
+                #assert tensors[i].kind==88 && tensors[i].begin==999;
+            }
+        }
+    } else if (fault==2 && nt==0) || (fault==3 && nt<2) {
+        // Cases where tensor fault is not applicable still round-trip cleanly!
+        r_ok:=pg_read(wire[0..<data_off],file_bytes,meta[..],mw[..],tensors[..],tw[..],false);
+        #assert r_ok.status==PgStatus.ok && r_ok.metadata==nm && r_ok.tensors==nt;
+    } else {
+        rf:=pg_read(wire[0..<data_off],file_bytes,meta[..],mw[..],tensors[..],tw[..],false);
+        if fault==1 || fault==2 || fault==3 || fault==4 {
+            #assert rf.status==PgStatus.offsets;
+        } else {
+            #assert rf.status==PgStatus.duplicate || rf.status==PgStatus.padding || rf.status==PgStatus.format;
+        }
+        #assert rf.metadata==0 && rf.tensors==0;
+        for i:0..<4 {
+            #assert meta[i].key=="canary" && meta[i].kind==77 && meta[i].begin==999;
+            #assert tensors[i].name=="canary" && tensors[i].kind==88 && tensors[i].begin==999;
+        }
+    }
+}

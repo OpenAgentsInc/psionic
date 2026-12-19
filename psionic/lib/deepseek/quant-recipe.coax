@@ -8,6 +8,7 @@
 #load "recipe.coax";
 #load "router-compare.coax";
 #load "../../fixtures/iq-grids.coax";
+#load "quant-heuristics.coax";
 #authority;
 
 DQ_APPLE_PAGE_BYTES :: 16384;
@@ -192,25 +193,25 @@ DqGpuDispatch :: struct {
 
 // ---- Implementation.
 
-dq_finite_f64 :: (x:f64)->bool #effects(all) {
-    return (f64_bits(x)&0x7fffffffffffffff)<0x7ff0000000000000;
+dq_finite_f64 :: (x:f64)->bool #effects(computes) {
+    return x-x==0.0;
 }
 
-dq_finite_f32 :: (x:f32)->bool #effects(all) {
-    return (f32_bits(x)&0x7fffffff)<0x7f800000;
+dq_finite_f32 :: (x:f32)->bool #effects(computes) {
+    return x-x==0.0f32;
 }
 
-dq_min_int :: (a:int,b:int)->int #effects(all) {
+dq_min_int :: (a:int,b:int)->int #effects(computes) {
     return ifx a<b then a else b; // mutant: equivalent // equal values return the same int
 }
 
-dq_align_page :: (bytes:int)->int #effects(all) {
+dq_align_page :: (bytes:int)->int #effects(computes, traps) {
     rem:=bytes%DQ_APPLE_PAGE_BYTES;
     if rem==0 {return bytes;}
     return bytes+(DQ_APPLE_PAGE_BYTES-rem);
 }
 
-dq_hex64_valid :: (s:string)->bool #export_c #effects(all) {
+dq_hex64_valid :: (s:string)->bool #export_c #effects(computes, reads, traps) {
     if s.count!=64 {return false;}
     for i:0..<64 {
         c:=s[i];
@@ -230,17 +231,17 @@ dq_is_trunk_tensor :: (name:string)->bool #export_c #effects(all) {
     return dv_starts(name,"layers.") || dv_starts(name,"mtp.");
 }
 
-dq_qtype_at_least_8bit :: (qtype:int)->bool #export_c #effects(all) {
+dq_qtype_at_least_8bit :: (qtype:int)->bool #export_c #effects(computes) {
     return qtype==DQ_QT_F32 || qtype==DQ_QT_BF16 || qtype==DQ_QT_Q8_0 || qtype==DQ_QT_FP8_UE8M0;
 }
 
-dq_routed_qtype_valid :: (profile:DqProfile,qtype:int)->bool #export_c #effects(all) {
+dq_routed_qtype_valid :: (profile:DqProfile,qtype:int)->bool #export_c #effects(computes) {
     if profile==DqProfile.exact_fp4_fp8 {return qtype==DQ_QT_FP4_UE8M0;}
     return qtype==DQ_QT_IQ2_XXS || qtype==DQ_QT_IQ2_XS || qtype==DQ_QT_IQ2_S ||
            qtype==DQ_QT_IQ3_XXS || qtype==DQ_QT_IQ3_S;
 }
 
-dq_qtype_span :: (qtype:int)->int #effects(all) {
+dq_qtype_span :: (qtype:int)->int #effects(computes) {
     if qtype==DQ_QT_F32 || qtype==DQ_QT_BF16 || qtype==DQ_QT_FP8_UE8M0 || qtype==DQ_QT_DROPPED {return 1;}
     if qtype==DQ_QT_Q8_0 || qtype==DQ_QT_FP4_UE8M0 {return 32;}
     if qtype==DQ_QT_Q6_K || qtype==DQ_QT_IQ2_XXS || qtype==DQ_QT_IQ2_XS ||
@@ -248,7 +249,7 @@ dq_qtype_span :: (qtype:int)->int #effects(all) {
     return 0;
 }
 
-dq_qtype_block_bytes :: (qtype:int)->int #effects(all) {
+dq_qtype_block_bytes :: (qtype:int)->int #effects(computes) {
     if qtype==DQ_QT_DROPPED {return 0;}
     if qtype==DQ_QT_FP8_UE8M0 {return 1;}
     if qtype==DQ_QT_BF16 {return 2;}
@@ -326,6 +327,48 @@ dq_enforce_tensor_format :: (profile:DqProfile,name:string,dtype:int,qtype:int)-
         return ifx dq_qtype_at_least_8bit(qtype) then DqStatus.ok else DqStatus.trunk_precision;
     }
     return DqStatus.shape;
+}
+
+// #authority gatekeeper for untrusted heuristic qtype proposals (`quant-heuristics.coax`):
+// accepts `proposed_qtype` only when `dq_enforce_tensor_format` admits it, falling back
+// to `dq_tensor_qtype` whenever a heuristic hint violates >= 8-bit trunk or routed rules.
+dq_admit_heuristic_qtype :: (
+    profile:DqProfile,
+    name:string,
+    dtype:int,
+    outer:bool,
+    proposed_qtype:int
+)->int #export_c #effects(all) {
+    if dq_enforce_tensor_format(profile,name,dtype,proposed_qtype)==DqStatus.ok {
+        return proposed_qtype;
+    }
+    return dq_tensor_qtype(profile,name,dtype,outer);
+}
+
+// #authority end-to-end heuristic proposal admission gate: funnels untrusted
+// heuristic qtype proposal + workstation host (< 16 GB GPU refusal) + signed
+// QzCard receipt verification into a single fail-closed verdict.
+dq_admit_heuristic_workstation :: (
+    plan:DqQuantPlan,
+    tensor_name:string,
+    tensor_dtype:int,
+    proposed_qtype:int,
+    context:int,
+    dspark_bytes:int,
+    scratch_bytes:int,
+    host:DqWorkstationHost,
+    receipt:DqQzReceipt,
+    bound:DqQzBound
+)->DqWorkstationAdmit #export_c #effects(all) {
+    fmt_st:=dq_enforce_tensor_format(plan.profile,tensor_name,tensor_dtype,proposed_qtype);
+    if fmt_st!=DqStatus.ok {
+        return DqWorkstationAdmit.{status=fmt_st,unified_memory=host.unified_memory};
+    }
+    qz_st:=dq_qzcard_admit(receipt,bound);
+    if qz_st!=DqStatus.ok {
+        return DqWorkstationAdmit.{status=qz_st,unified_memory=host.unified_memory};
+    }
+    return dq_workstation_admit(plan,context,dspark_bytes,scratch_bytes,host);
 }
 
 dq_quant_plan :: (profile:DqProfile,rows:[]DvRow)->DqQuantPlan #export_c #effects(all) {
@@ -554,7 +597,7 @@ dq_confidential_maya_admit_raw :: (
 
 // ---- Importance-weighted imatrix / GPTQ lattice quantizer & QzCard verification.
 
-dq_imatrix_update :: (width:int,batch:int,x:[]f32,hess_diag:[]f64,overlap:bool)->DqStatus #export_c #effects(all) {
+dq_imatrix_update :: (width:int,batch:int,x:[]f32,hess_diag:[]f64,overlap:bool)->DqStatus #export_c #effects(computes, reads, writes, traps) {
     if width<1 || width>65536 || batch<1 || batch>8192 {return DqStatus.shape;}
     if x.count!=batch*width || hess_diag.count<width {return DqStatus.capacity;}
     if overlap {return DqStatus.alias;}
@@ -585,7 +628,7 @@ dq_f32_to_f16_bits :: (x:f32)->u16 #export_c #effects(all) {
     return cast(u16)(sign|h);
 }
 
-dq_f16_to_f64 :: (bits:u16)->f64 #export_c #effects(all) {
+dq_f16_to_f64 :: (bits:u16)->f64 #export_c #effects(computes, traps) {
     sign:=ifx (bits&0x8000)!=0 then -1.0 else 1.0;
     e:=cast(int)((bits>>10)&31);
     m:=cast(int)(bits&1023);
@@ -595,8 +638,29 @@ dq_f16_to_f64 :: (bits:u16)->f64 #export_c #effects(all) {
     return sign*f64(units)/16777216.0;
 }
 
+// #authority sub-block emitter for IQ2_XS: verifies `sb16 in 0..15`, `sn in 0..15`,
+// and 16-bit packed grid+sign codes `code0, code1 in 0..65535` before writing `out`.
+dq_emit_iq2_xs_subblock :: (sb16:int,prop:DqSubblockProposal,out:[]u8)->DqStatus #effects(computes, reads, writes, traps) {
+    if out.count<74 {return DqStatus.capacity;}
+    if sb16<0 || sb16>15 || prop.sn<0 || prop.sn>15 ||
+       prop.code0<0 || prop.code0>65535 || prop.code1<0 || prop.code1>65535 {
+        return DqStatus.routed_format;
+    }
+    q0_off:=2+sb16*4;
+    out[q0_off]=cast(u8)(prop.code0&255);
+    out[q0_off+1]=cast(u8)((prop.code0>>8)&255);
+    out[q0_off+2]=cast(u8)(prop.code1&255);
+    out[q0_off+3]=cast(u8)((prop.code1>>8)&255);
+    sc_byte_idx:=66+(sb16>>1);
+    if (sb16&1)==0 {out[sc_byte_idx]=cast(u8)prop.sn;}
+    else {out[sc_byte_idx]|=cast(u8)(prop.sn<<4);}
+    return DqStatus.ok;
+}
+
 // Importance-weighted 256-element IQ2_XS block quantizer (74 B/block: 2 B fp16 d,
 // 64 B 16-bit grid+sign codes, 8 B nibbles for 16 sub-blocks of 16 values).
+// Funnels heuristic sub-block proposals from `quant-heuristics.coax` through
+// `#authority` `dq_emit_iq2_xs_subblock`.
 dq_quantize_iq2_xs_block :: (x:[]f32,imp:[]f64,use_importance:bool,out:[]u8)->DqStatus #export_c #effects(all) {
     if x.count!=256 || (use_importance && imp.count!=256) || out.count<74 {return DqStatus.capacity;}
     amax:=0.0;
@@ -623,73 +687,14 @@ dq_quantize_iq2_xs_block :: (x:[]f32,imp:[]f64,use_importance:bool,out:[]u8)->Dq
 
     for sb16:0..<16 {
         base16:=sb16*16;
-        local_max:=0.0;
-        for j:0..<16 {
-            av:=abs(f64(x[base16+j]));
-            if av>local_max {local_max=av;} // mutant: equivalent // equal magnitude preserves local_max
-        }
-        sn_est:=cast(int)floor((local_max/(d*43.0))*4.0);
-        lo_sn:=ifx use_importance then 0 else sn_est;
-        hi_sn:=ifx use_importance then 15 else sn_est;
-
-        best_sn:=lo_sn;
-        best_c0:=0; // mutant: equivalent // overwritten unconditionally on sn == lo_sn (finite err < 1e300)
-        best_c1:=0; // mutant: equivalent // overwritten unconditionally on sn == lo_sn (finite err < 1e300)
-        best_err:=1e300;
-        for sn:lo_sn..<(hi_sn+1) {
-            db:=d*(0.5+f64(sn))*0.25;
-            sb_err:=0.0;
-            codes:[2]int;
-            for grp:0..<2 {
-                gbase:=base16+grp*8;
-                // Desired parity-constrained sign mask: flip weakest-weighted element if odd minus count.
-                sbits:=0;odd_neg:=false;
-                weak_j:=0; // mutant: equivalent // overwritten unconditionally on j == 0 (finite cost < 1e300)
-                weak_cost:=1e300;
-                for j:0..<8 {
-                    xv:=f64(x[gbase+j]);
-                    wj:=ifx use_importance then (imp[gbase+j]+1e-12) else 1.0;
-                    if xv<0.0 {sbits|=1<<j;odd_neg=!odd_neg;}
-                    cost:=wj*abs(xv);
-                    if cost<weak_cost {weak_cost=cost;weak_j=j;} // mutant: equivalent // exact cost tie flips either equal-cost zero/symmetric coordinate
-                }
-                if odd_neg {sbits^=1<<weak_j;}
-                sidx7:=sbits&127;
-
-                best_g:=0; // mutant: equivalent // overwritten unconditionally on g == 0 (finite err < 1e300)
-                best_gerr:=1e300;
-                for g:0..<512 {
-                    entry:=KQ_IQ2XS_GRID[g];
-                    err:=0.0;
-                    for j:0..<8 {
-                        gv:=f64(cast(int)((entry>>cast(u64)(8*j))&255));
-                        sgn:=ifx ((sbits>>j)&1)!=0 then -1.0 else 1.0;
-                        diff:=f64(x[gbase+j])-db*sgn*gv;
-                        wj:=ifx use_importance then (imp[gbase+j]+1e-12) else 1.0;
-                        err+=wj*diff*diff;
-                    }
-                    if err<best_gerr {best_gerr=err;best_g=g;} // mutant: equivalent // grid entries are unique in KQ_IQ2XS_GRID
-                }
-                codes[grp]=best_g|(sidx7<<9);
-                sb_err+=best_gerr;
-            }
-            if sb_err<best_err { // mutant: equivalent // distinct sub-scales have distinct non-zero step db
-                best_err=sb_err;best_sn=sn;best_c0=codes[0];best_c1=codes[1];
-            }
-        }
-        q0_off:=2+sb16*4;
-        out[q0_off]=cast(u8)(best_c0&255);
-        out[q0_off+1]=cast(u8)((best_c0>>8)&255);
-        out[q0_off+2]=cast(u8)(best_c1&255);
-        out[q0_off+3]=cast(u8)((best_c1>>8)&255);
-        sc_byte_idx:=66+(sb16>>1);
-        if (sb16&1)==0 {out[sc_byte_idx]=cast(u8)best_sn;}
-        else {out[sc_byte_idx]|=cast(u8)(best_sn<<4);}
+        prop:=dq_propose_iq2xs_subblock(x[base16..<(base16+16)],imp,base16,use_importance,d,1e-12);
+        st:=dq_emit_iq2_xs_subblock(sb16,prop,out);
+        if st!=DqStatus.ok {return st;} // mutant: equivalent // dq_propose_iq2xs_subblock returns sn in 0..15 and codes in 0..65535 on out.count >= 74
     }
     return DqStatus.ok;
 }
 
-dq_decode_iq2_xs_block :: (bytes:[]u8,out:[]f32)->DqStatus #export_c #effects(all) {
+dq_decode_iq2_xs_block :: (bytes:[]u8,out:[]f32)->DqStatus #export_c #effects(computes, reads, writes, traps) {
     if bytes.count<74 || out.count<256 {return DqStatus.capacity;}
     d_bits:=cast(u16)bytes[0]|(cast(u16)bytes[1]<<8);
     if (d_bits&0x7c00)==0x7c00 {return DqStatus.number;}
@@ -808,7 +813,7 @@ dq_router_regret_summary :: (
 // disjoint eval split, mean KL <= 0.12, p99 KL bound, agreement floor, router regret
 // bound, 64-hex SHA-256 provenance/signature, and strict lossy workstation namespace
 // separation (Maya-S never enters exact-qualification).
-dq_qzcard_admit :: (receipt:DqQzReceipt,bound:DqQzBound)->DqStatus #export_c #effects(all) {
+dq_qzcard_admit :: (receipt:DqQzReceipt,bound:DqQzBound)->DqStatus #export_c #effects(computes, reads, traps) {
     if !dq_finite_f64(bound.max_mean_kl) || bound.max_mean_kl<=0.0 || bound.max_mean_kl>DQ_MAYA_MAX_MEAN_KL ||
        !dq_finite_f64(bound.max_p99_kl) || bound.max_p99_kl<bound.max_mean_kl ||
        !dq_finite_f64(bound.min_agreement) || bound.min_agreement<DQ_MAYA_MIN_AGREEMENT || bound.min_agreement>1.0 ||
@@ -869,7 +874,7 @@ dq_qzcard_admit_raw :: (
     min_agreement:f64,
     max_router_regret:f64,
     sigs_valid:bool
-)->int #export_c #effects(all) {
+)->int #export_c #effects(computes, reads, traps) {
     if profile_id<0 || profile_id>cast(int)DqProfile.maya_iq3_xxs {
         return cast(int)DqStatus.profile;
     }
@@ -905,7 +910,7 @@ dq_qzcard_admit_raw :: (
 // layer writing global compressed KV or candidate blocks, and that every later
 // layer `l in (last_state_layer + 1)..<layers` has `ratios[l] == 1` and reads
 // earlier positions strictly through `last_state_layer` + its own `window`.
-dq_prompt_skip_bound :: (c:DvConfig)->DqSkipBound #export_c #effects(all) {
+dq_prompt_skip_bound :: (c:DvConfig)->DqSkipBound #export_c #effects(computes, traps) {
     if c.layers<2 || c.layers>43 || c.window<2 || c.window>1024 {
         return DqSkipBound.{status=DqStatus.skip_config};
     }
@@ -934,7 +939,7 @@ dq_prompt_skip_bound :: (c:DvConfig)->DqSkipBound #export_c #effects(all) {
     };
 }
 
-dq_prompt_skip_plan :: (c:DvConfig,prompt_len:int,chunk_size:int)->DqSkipPlan #export_c #effects(all) {
+dq_prompt_skip_plan :: (c:DvConfig,prompt_len:int,chunk_size:int)->DqSkipPlan #export_c #effects(computes, traps) {
     b:=dq_prompt_skip_bound(c);
     if b.status!=DqStatus.ok {return DqSkipPlan.{status=b.status};}
     if prompt_len<1 || prompt_len>1048576 || chunk_size<1 || chunk_size>8192 {
@@ -958,7 +963,7 @@ dq_prompt_skip_plan :: (c:DvConfig,prompt_len:int,chunk_size:int)->DqSkipPlan #e
     };
 }
 
-dq_layer_chunk_span :: (plan:DqSkipPlan,layer:int,chunk_start:int,chunk_len:int)->DqChunkSpan #export_c #effects(all) {
+dq_layer_chunk_span :: (plan:DqSkipPlan,layer:int,chunk_start:int,chunk_len:int)->DqChunkSpan #export_c #effects(computes, traps) {
     if plan.status!=DqStatus.ok {return DqChunkSpan.{status=plan.status};}
     total_layers:=plan.last_state_layer+1+plan.tail_layers;
     if layer<0 || layer>=total_layers || chunk_start<0 || chunk_len<1 || chunk_start+chunk_len>plan.prompt_len {
@@ -996,7 +1001,7 @@ dq_gpu_dispatch_plan :: (
     chunk_start:int,
     chunk_len:int,
     threads:int
-)->DqGpuDispatch #export_c #effects(all) {
+)->DqGpuDispatch #export_c #effects(computes, traps) {
     if threads!=32 && threads!=64 && threads!=128 && threads!=256 && threads!=512 {
         return DqGpuDispatch.{status=DqStatus.shape};
     }
@@ -1945,4 +1950,114 @@ dq_gpu_dispatch_plan :: (
     }
     #assert f32_bits(logits_p[0])==f32_bits(logits_p[1]);
     #assert f32_bits(logits_d[0])==f32_bits(logits_d[1]);
+}
+
+#forall "Sabotaged heuristic qtype & host hints never violate >= 8-bit trunk, < 16 GB VRAM refusal, or QzCard" t_idx:0..<6,bad_idx:0..<9,gpu_case:0..<3 {
+    trunk_names:=[6]string.[
+        "embed.weight",
+        "head.weight",
+        "layers.#.hc_attn_fn",
+        "layers.#.ffn.gate.weight",
+        "layers.#.attn.wq_a.weight",
+        "layers.#.ffn.shared_experts.w1.weight"
+    ];
+    trunk_dtypes:=[6]int.[DV_BF16,DV_BF16,DV_F32,DV_BF16,DV_F8,DV_F8];
+    sabotaged_qtypes:=[9]int.[
+        DQ_QT_IQ2_XXS,DQ_QT_IQ2_XS,DQ_QT_IQ2_S,DQ_QT_IQ3_XXS,DQ_QT_IQ3_S,
+        DQ_QT_Q6_K,DQ_QT_FP4_UE8M0,-1,999
+    ];
+    name:=trunk_names[t_idx];
+    dtype:=trunk_dtypes[t_idx];
+    bad_qt:=sabotaged_qtypes[bad_idx];
+
+    // 1. Direct #authority gate refuses every sub-8-bit or invalid proposal on trunk tensors.
+    st:=dq_enforce_tensor_format(DqProfile.maya_s,name,dtype,bad_qt);
+    #assert st==DqStatus.trunk_precision;
+
+    // 2. Fallback gatekeeper clamps sabotaged proposal back to an admitted >= 8-bit format.
+    safe_qt:=dq_admit_heuristic_qtype(DqProfile.maya_s,name,dtype,gpu_case==1,bad_qt);
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,name,dtype,safe_qt)==DqStatus.ok;
+    #assert dq_qtype_at_least_8bit(safe_qt);
+
+    // 3. Valid heuristic routed-expert proposals pass through unchanged.
+    knobs:=DqHeuristicKnobs.{outer_boost=0.5+f64(gpu_case),w2_boost=0.8+f64(bad_idx)*0.2};
+    prop:=dq_propose_tensor_qtype(1,"layers.#.ffn.experts.*.w1.weight",DV_I8,gpu_case==1,f64(bad_idx)*0.4,knobs);
+    admitted_exp:=dq_admit_heuristic_qtype(DqProfile.maya_s,"layers.#.ffn.experts.*.w1.weight",DV_I8,gpu_case==1,prop.qtype);
+    #assert admitted_exp==prop.qtype;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.ffn.experts.*.w1.weight",DV_I8,admitted_exp)==DqStatus.ok;
+
+    // 4. < 16 GB VRAM host is unconditionally refused even when format & QzCard are valid.
+    sha:="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    bnd:=DqQzBound.{max_mean_kl=0.12,max_p99_kl=0.35,min_agreement=0.88,max_router_regret=1.5};
+    rec:=DqQzReceipt.{
+        profile=DqProfile.maya_s,is_lossy=true,namespace_tag=DQ_LOSSY_MAYA_NAMESPACE,
+        calib_streams=16,eval_items=32,eval_disjoint=true,
+        mean_kl=0.10,p99_kl=0.25,top1_agreement=0.91,near_tie_regret=0.3,
+        shootout_pass_delta=0.0,artifact_sha256=sha,receipt_sig_sha256=sha
+    };
+    tiny_p:=DqQuantPlan.{
+        status=DqStatus.ok,profile=DqProfile.maya_s,layers=40,experts=384,outer_layers=8,inner_layers=32,
+        inner_expert_bytes=1024,outer_expert_bytes=1024,routed_bytes=15728640,shared_bytes=1024,
+        dense_bytes=1024,embed_bytes=1024,trunk_bytes=3072,engram_bytes=1024,model_bytes=15731712,
+        files_bytes=15732736,max_shard_bytes=409600
+    };
+    gpu_b:=ifx gpu_case==0 then 8000000000 else ifx gpu_case==1 then (DQ_MIN_GPU_BYTES-1) else DQ_MIN_GPU_BYTES;
+    host:=DqWorkstationHost.{
+        unified_memory=true,gpu_bytes=gpu_b,max_buffer_bytes=16000000000,
+        working_set_bytes=16000000000,ram_bytes=32000000000,ram_reserve_bytes=0,
+        needed_new_disk_bytes=0,free_disk_bytes=DQ_DISK_RESERVE_BYTES
+    };
+    // Sabotaged trunk qtype fails at format gate before host admission.
+    #assert dq_admit_heuristic_workstation(tiny_p,name,dtype,bad_qt,4096,0,65536,host,rec,bnd).status==DqStatus.trunk_precision;
+    // Admitted trunk qtype still enforces < 16 GB refusal vs >= 16 GB admission and QzCard signature!
+    hw_ad:=dq_admit_heuristic_workstation(tiny_p,name,dtype,safe_qt,4096,0,65536,host,rec,bnd);
+    if gpu_b<DQ_MIN_GPU_BYTES {
+        #assert hw_ad.status==DqStatus.gpu_under_16gb;
+    } else {
+        #assert hw_ad.status==DqStatus.ok;
+    }
+}
+
+#test "Sabotaged IQ2_XS sub-block proposals & unsigned QzCard receipts refused by #authority gatekeepers" {
+    out:[74]u8;
+    for i:0..<74 {out[i]=0xa5;}
+    ok_p:=DqSubblockProposal.{sn=15,code0=0xffff,code1=0x1234};
+    #assert dq_emit_iq2_xs_subblock(0,ok_p,out[..])==DqStatus.ok;
+    #assert out[2]==0xff && out[3]==0xff && out[4]==0x34 && out[5]==0x12 && out[66]==15;
+    #assert dq_emit_iq2_xs_subblock(1,DqSubblockProposal.{sn=9,code0=0,code1=65535},out[..])==DqStatus.ok;
+    #assert out[66]==(15|(9<<4)) && out[8]==0xff && out[9]==0xff;
+    #assert dq_emit_iq2_xs_subblock(15,DqSubblockProposal.{sn=0,code0=1,code1=2},out[..])==DqStatus.ok;
+
+    // Boundary refusals on short buffer, sb16, sn, code0, and code1 leave out untouched.
+    #assert dq_emit_iq2_xs_subblock(0,ok_p,out[0..<73])==DqStatus.capacity;
+    #assert dq_emit_iq2_xs_subblock(-1,ok_p,out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(16,ok_p,out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=-1,code0=0,code1=0},out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=16,code0=0,code1=0},out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=0,code0=-1,code1=0},out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=0,code0=65536,code1=0},out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=0,code0=0,code1=-1},out[..])==DqStatus.routed_format;
+    #assert dq_emit_iq2_xs_subblock(0,DqSubblockProposal.{sn=0,code0=0,code1=65536},out[..])==DqStatus.routed_format;
+
+    // Unsigned QzCard refused by dq_admit_heuristic_workstation even on >= 16 GB GPU & valid trunk format.
+    sha:="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    bnd:=DqQzBound.{max_mean_kl=0.12,max_p99_kl=0.35,min_agreement=0.88,max_router_regret=1.5};
+    bad_rec:=DqQzReceipt.{
+        profile=DqProfile.maya_s,is_lossy=true,namespace_tag=DQ_LOSSY_MAYA_NAMESPACE,
+        calib_streams=16,eval_items=32,eval_disjoint=true,
+        mean_kl=0.10,p99_kl=0.25,top1_agreement=0.91,near_tie_regret=0.3,
+        shootout_pass_delta=0.0,artifact_sha256=sha,receipt_sig_sha256="unsigned"
+    };
+    tiny_p:=DqQuantPlan.{
+        status=DqStatus.ok,profile=DqProfile.maya_s,layers=40,experts=384,outer_layers=8,inner_layers=32,
+        inner_expert_bytes=1024,outer_expert_bytes=1024,routed_bytes=15728640,shared_bytes=1024,
+        dense_bytes=1024,embed_bytes=1024,trunk_bytes=3072,engram_bytes=1024,model_bytes=15731712,
+        files_bytes=15732736,max_shard_bytes=409600
+    };
+    host:=DqWorkstationHost.{
+        unified_memory=true,gpu_bytes=DQ_MIN_GPU_BYTES,max_buffer_bytes=16000000000,
+        working_set_bytes=16000000000,ram_bytes=32000000000,ram_reserve_bytes=0,
+        needed_new_disk_bytes=0,free_disk_bytes=DQ_DISK_RESERVE_BYTES
+    };
+    #assert dq_admit_heuristic_workstation(tiny_p,"embed.weight",DV_BF16,DQ_QT_Q8_0,4096,0,65536,host,bad_rec,bnd).status==DqStatus.receipt_sig;
 }
