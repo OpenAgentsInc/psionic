@@ -1,5 +1,7 @@
 # Psionic
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **Psionic** — pure-Coax ML inference & training engine (Metal 4 / CUDA / Cloud TPU PJRT / CPU), Pylon compute-mesh protocols, local OpenAI-compatible serving (`psionic-qwen4-serve`, `psionic-inkling-serve`, `psionic-ergo-metal`), and the Psionic Book.
 
 ## Quick Start
@@ -41,4 +43,4 @@ python3 psionic/tests/book.py
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [psionic/NOTICE](psionic/NOTICE).
+MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE) and [psionic/NOTICE](psionic/NOTICE).
