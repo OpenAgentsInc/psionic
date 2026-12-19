@@ -1,0 +1,2073 @@
+/* Firm reason: 5 (zero-dependency C++17 ATEM Jinja prompt renderer, streaming ATEM tool/channel
+   parser, and OpenAI-compatible HTTP/SSE server for Meta Muse Glimmer 1.5 + DFlash-2 on Apple Metal) */
+#ifndef PSIONIC_GLIMMER_SERVE_H
+#define PSIONIC_GLIMMER_SERVE_H
+
+#include "glimmer-metal.h"
+#if defined(__has_include)
+#if __has_include("glimmer-config-gen.h")
+#define GL_HAS_COAX_CONFIG 1
+extern "C" {
+#include "glimmer-config-gen.h"
+}
+#endif
+#endif
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+/* ---- Muse Glimmer 1.5 (`inkling2` / `o200k`) Special Token IDs ------------ */
+#define GL_TOK_BOS      200000u /* <|begin_of_text|> */
+#define GL_TOK_EOS      200001u /* <|end_of_text|> */
+#define GL_TOK_EOM      200007u /* <|eom|> */
+#define GL_TOK_EOT      200008u /* <|eot|> */
+#define GL_TOK_PAD      200018u /* <|finetune_right_pad|> */
+#define GL_TOK_START    200022u /* <|start|> */
+#define GL_TOK_MESSAGE  200023u /* <|message|> */
+#define GL_TOK_MASK     201818u /* DFlash-2 mask token */
+
+static volatile sig_atomic_t g_gl_stop = 0;
+static void gl_on_signal(int sig) { (void)sig; g_gl_stop = 1; }
+
+static double gl_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+/* ---- Minimal Zero-Dependency JSON Parser & Escaper ----------------------- */
+enum GlJType { GLJ_NULL = 0, GLJ_BOOL, GLJ_NUM, GLJ_STR, GLJ_ARR, GLJ_OBJ };
+
+struct GlJVal {
+    GlJType type = GLJ_NULL;
+    bool bval = false;
+    double nval = 0.0;
+    std::string sval;
+    std::vector<GlJVal> arr;
+    std::vector<std::pair<std::string, GlJVal>> obj;
+    std::string raw_slice;
+
+    const GlJVal *get(const char *key) const {
+        if (type != GLJ_OBJ) return nullptr;
+        for (const auto &kv : obj) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+};
+
+static void glj_append_utf8(std::string &out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back((char)cp);
+    } else if (cp <= 0x7FF) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int glj_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+struct GlJParser {
+    const char *s;
+    size_t n;
+    size_t p;
+
+    void skip_ws() {
+        while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    }
+
+    bool parse_string(std::string &out) {
+        skip_ws();
+        if (p >= n || s[p] != '"') return false;
+        p++;
+        out.clear();
+        while (p < n) {
+            char c = s[p++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= n) return false;
+                char e = s[p++];
+                switch (e) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (p + 4 > n) return false;
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; i++) {
+                            int h = glj_hex(s[p++]);
+                            if (h < 0) return false;
+                            cp = (cp << 4) | (uint32_t)h;
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= n && s[p] == '\\' && s[p + 1] == 'u') {
+                            uint32_t lo = 0;
+                            bool ok = true;
+                            for (int i = 0; i < 4; i++) {
+                                int h = glj_hex(s[p + 2 + i]);
+                                if (h < 0) { ok = false; break; }
+                                lo = (lo << 4) | (uint32_t)h;
+                            }
+                            if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p += 6;
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            }
+                        }
+                        glj_append_utf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_value(GlJVal &v, int depth = 0) {
+        if (depth > 64) return false;
+        skip_ws();
+        if (p >= n) return false;
+        size_t start = p;
+        char c = s[p];
+        if (c == '"') {
+            v.type = GLJ_STR;
+            if (!parse_string(v.sval)) return false;
+            v.raw_slice.assign(s + start, p - start);
+            return true;
+        }
+        if (c == '{') {
+            v.type = GLJ_OBJ;
+            p++;
+            skip_ws();
+            if (p < n && s[p] == '}') {
+                p++;
+                v.raw_slice.assign(s + start, p - start);
+                return true;
+            }
+            while (p < n) {
+                std::string k;
+                if (!parse_string(k)) return false;
+                skip_ws();
+                if (p >= n || s[p] != ':') return false;
+                p++;
+                GlJVal val;
+                if (!parse_value(val, depth + 1)) return false;
+                v.obj.emplace_back(std::move(k), std::move(val));
+                skip_ws();
+                if (p < n && s[p] == ',') { p++; continue; }
+                if (p < n && s[p] == '}') {
+                    p++;
+                    v.raw_slice.assign(s + start, p - start);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            v.type = GLJ_ARR;
+            p++;
+            skip_ws();
+            if (p < n && s[p] == ']') {
+                p++;
+                v.raw_slice.assign(s + start, p - start);
+                return true;
+            }
+            while (p < n) {
+                GlJVal elem;
+                if (!parse_value(elem, depth + 1)) return false;
+                v.arr.push_back(std::move(elem));
+                skip_ws();
+                if (p < n && s[p] == ',') { p++; continue; }
+                if (p < n && s[p] == ']') {
+                    p++;
+                    v.raw_slice.assign(s + start, p - start);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (c == 't' && p + 4 <= n && memcmp(s + p, "true", 4) == 0) {
+            v.type = GLJ_BOOL; v.bval = true; p += 4;
+            v.raw_slice.assign(s + start, p - start);
+            return true;
+        }
+        if (c == 'f' && p + 5 <= n && memcmp(s + p, "false", 5) == 0) {
+            v.type = GLJ_BOOL; v.bval = false; p += 5;
+            v.raw_slice.assign(s + start, p - start);
+            return true;
+        }
+        if (c == 'n' && p + 4 <= n && memcmp(s + p, "null", 4) == 0) {
+            v.type = GLJ_NULL; p += 4;
+            v.raw_slice.assign(s + start, p - start);
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char *ep = nullptr;
+            v.type = GLJ_NUM;
+            v.nval = strtod(s + p, &ep);
+            if (!ep || ep == s + p) return false;
+            p = (size_t)(ep - s);
+            v.raw_slice.assign(s + start, p - start);
+            return true;
+        }
+        return false;
+    }
+};
+
+static void glj_escape(std::string &out, const std::string &in) {
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+}
+
+static std::string glj_quote(const std::string &in) {
+    std::string out;
+    out.reserve(in.size() + 4);
+    out.push_back('"');
+    glj_escape(out, in);
+    out.push_back('"');
+    return out;
+}
+
+/* ---- Streaming UTF-8 Assembler ------------------------------------------- */
+struct GlUtf8Stream {
+    std::string pending;
+    std::string push(const std::string &bytes) {
+        pending += bytes;
+        size_t valid = 0, i = 0, len = pending.size();
+        while (i < len) {
+            unsigned char c = (unsigned char)pending[i];
+            size_t need = 1;
+            if (c < 0x80) need = 1;
+            else if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            else { i++; valid = i; continue; }
+            if (i + need > len) break;
+            i += need;
+            valid = i;
+        }
+        std::string ready = pending.substr(0, valid);
+        pending.erase(0, valid);
+        return ready;
+    }
+    std::string flush() {
+        std::string out = pending;
+        pending.clear();
+        return out;
+    }
+};
+
+/* ---- Tokenizer C++ Wrappers ---------------------------------------------- */
+static void gl_append_tokens(const GlMetalEngine *eng, const std::string &text, std::vector<uint32_t> &out) {
+    if (text.empty()) return;
+    size_t cap = text.size() + 64;
+    std::vector<uint32_t> tmp(cap);
+    int64_t n = gl_metal_tokenize(eng, text.data(), text.size(), tmp.data(), (int64_t)cap);
+    if (n > 0) {
+        out.insert(out.end(), tmp.begin(), tmp.begin() + (ptrdiff_t)n);
+    }
+}
+
+static std::string gl_decode_piece(const GlMetalEngine *eng, uint32_t tid) {
+    char buf[512];
+    size_t n = gl_metal_decode_token(eng, tid, buf, sizeof(buf));
+    return std::string(buf, n);
+}
+
+/* ---- Muse Glimmer 1.5 ATEM Jinja Prompt Renderer & Schema Map ------------ */
+enum GlParamTypeBits : uint32_t {
+    GL_PT_UNKNOWN = 0,
+    GL_PT_STR     = 1u << 0,
+    GL_PT_BOOL    = 1u << 1,
+    GL_PT_INT     = 1u << 2,
+    GL_PT_NUM     = 1u << 3,
+    GL_PT_ARR     = 1u << 4,
+    GL_PT_OBJ     = 1u << 5,
+    GL_PT_NULL    = 1u << 6
+};
+
+using GlToolSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>>;
+
+static uint32_t gl_schema_type_bits(const GlJVal *prop) {
+    if (!prop || prop->type != GLJ_OBJ) return GL_PT_UNKNOWN;
+    uint32_t bits = 0;
+    auto add_name = [&](const std::string &tn) {
+        if (tn == "string") bits |= GL_PT_STR;
+        else if (tn == "boolean") bits |= GL_PT_BOOL;
+        else if (tn == "integer") bits |= GL_PT_INT;
+        else if (tn == "number") bits |= GL_PT_NUM;
+        else if (tn == "array") bits |= GL_PT_ARR;
+        else if (tn == "object") bits |= GL_PT_OBJ;
+        else if (tn == "null") bits |= GL_PT_NULL;
+    };
+    if (const GlJVal *tv = prop->get("type")) {
+        if (tv->type == GLJ_STR) add_name(tv->sval);
+        else if (tv->type == GLJ_ARR) {
+            for (const auto &el : tv->arr) if (el.type == GLJ_STR) add_name(el.sval);
+        }
+    }
+    for (const char *uk : {"anyOf", "oneOf"}) {
+        if (const GlJVal *uv = prop->get(uk)) {
+            if (uv->type == GLJ_ARR) {
+                for (const auto &sub : uv->arr) bits |= gl_schema_type_bits(&sub);
+            }
+        }
+    }
+    if (bits == 0 && prop->get("properties")) bits |= GL_PT_OBJ;
+    if (bits == 0 && prop->get("items")) bits |= GL_PT_ARR;
+    return bits;
+}
+
+static void gl_replace_all(std::string &s, const char *from, const char *to) {
+    size_t fl = strlen(from), tl = strlen(to);
+    if (fl == 0) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, fl, to);
+        pos += tl;
+    }
+}
+
+/* Exact `esc(value)` from `chat_template.jinja` */
+static std::string gl_esc(std::string s) {
+    gl_replace_all(s, "<|", "< |");
+    gl_replace_all(s, "<image>", "< image>");
+    gl_replace_all(s, "<video>", "< video>");
+    return s;
+}
+
+static std::string gl_esc_header(std::string s) {
+    s = gl_esc(std::move(s));
+    for (char &c : s) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    return s;
+}
+
+static std::string gl_esc_attr(std::string s) {
+    s = gl_esc_header(std::move(s));
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+static std::string gl_unesc_attr(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '&') {
+            if (s.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 6; continue; }
+            if (s.compare(i, 5, "&#39;") == 0)  { out.push_back('\''); i += 5; continue; }
+            if (s.compare(i, 4, "&lt;") == 0)   { out.push_back('<'); i += 4; continue; }
+            if (s.compare(i, 4, "&gt;") == 0)   { out.push_back('>'); i += 4; continue; }
+            if (s.compare(i, 5, "&amp;") == 0)  { out.push_back('&'); i += 5; continue; }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+static std::string gl_trim(const std::string &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') a++;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') b--;
+    return s.substr(a, b - a);
+}
+
+static std::string gl_render_content(const GlJVal *content) {
+    if (!content || content->type == GLJ_NULL) return "";
+    if (content->type == GLJ_STR) return gl_esc(content->sval);
+    if (content->type == GLJ_ARR) {
+        std::string out;
+        for (const auto &part : content->arr) {
+            const GlJVal *pt = part.get("type");
+            if (!pt || pt->type != GLJ_STR) continue;
+            if (pt->sval == "text" || pt->sval == "input_text" || pt->sval == "output_text") {
+                const GlJVal *tx = part.get("text");
+                if (tx && tx->type == GLJ_STR) out += gl_esc(tx->sval);
+            }
+        }
+        return out;
+    }
+    return gl_esc(content->raw_slice);
+}
+
+static int gl_map_effort_strength(const std::string &effort) {
+    int code = 2; /* high -> 256 */
+    if (effort == "low" || effort == "none" || effort == "off" || effort == "minimal") code = 0;
+    else if (effort == "medium") code = 1;
+    else if (effort == "high") code = 2;
+    else if (effort == "xhigh" || effort == "max") code = 3;
+#ifdef GL_HAS_COAX_CONFIG
+    int64_t s = gl_reasoning_strength((int64_t)code);
+    if (s > 0) return (int)s;
+#endif
+    static const int kStrengths[4] = { 8, 32, 256, 512 };
+    return kStrengths[code];
+}
+
+static void gl_record_tool_schema(const std::string &name, const GlJVal *params, GlToolSchemaMap &schemas) {
+    if (!params || params->type != GLJ_OBJ) return;
+    const GlJVal *props = params->get("properties");
+    if (!props || props->type != GLJ_OBJ) return;
+    auto &pmap = schemas[name];
+    for (const auto &kv : props->obj) {
+        pmap[kv.first] = gl_schema_type_bits(&kv.second);
+    }
+}
+
+static std::string gl_fn_line(const std::string &name, const GlJVal &fn, bool deferred, GlToolSchemaMap &schemas) {
+    std::string desc;
+    if (const GlJVal *dv = fn.get("description")) {
+        if (dv->type == GLJ_STR) desc = dv->sval;
+    }
+    const GlJVal *pv = fn.get("parameters");
+    gl_record_tool_schema(name, pv, schemas);
+    if (deferred) {
+        std::string ddesc = (desc.empty() ? std::string() : (desc + " ")) + "[deferred: use tool_search to load full schema]";
+        return "\n{\"name\": " + gl_esc(glj_quote(name)) + ", \"description\": " + gl_esc(glj_quote(ddesc)) + ", \"defer_loading\": true}";
+    }
+    std::string p_json;
+    if (!pv || pv->type != GLJ_OBJ || pv->obj.empty()) {
+        p_json = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+    } else if (pv->get("additionalProperties") == nullptr && !pv->raw_slice.empty() && pv->raw_slice.back() == '}') {
+        p_json = pv->raw_slice.substr(0, pv->raw_slice.size() - 1) + ", \"additionalProperties\": false}";
+    } else {
+        p_json = pv->raw_slice.empty() ? "{}" : pv->raw_slice;
+    }
+    return "\n{\"name\": " + gl_esc(glj_quote(name)) + ", \"description\": " + gl_esc(glj_quote(desc)) + ", \"parameters\": " + gl_esc(p_json) + "}";
+}
+
+static std::string gl_render_tool_defs(const GlJVal *tools, GlToolSchemaMap &schemas) {
+    std::string out;
+    out += "In this environment you have access to a set of tools you can use to answer the user's question.\n\n";
+    out += "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n";
+    out += "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n";
+    out += "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n";
+    out += "Here are the functions available in JSONSchema format:\n";
+
+    std::string meta, fns;
+    bool loose = false;
+    if (tools && tools->type == GLJ_ARR) {
+        for (const auto &tool : tools->arr) {
+            const GlJVal *tt = tool.get("type");
+            if (tt && tt->type == GLJ_STR && tt->sval == "namespace") {
+                const GlJVal *tnm = tool.get("name");
+                std::string ns_name = (tnm && tnm->type == GLJ_STR) ? tnm->sval : "";
+                std::string ns_desc;
+                if (const GlJVal *nd = tool.get("description")) {
+                    if (nd->type == GLJ_STR) ns_desc = nd->sval;
+                }
+                bool ns_def = false;
+                if (const GlJVal *df = tool.get("defer_loading")) ns_def = (df->type == GLJ_BOOL && df->bval);
+                if (ns_def) {
+                    ns_desc = (ns_desc.empty() ? std::string() : (ns_desc + " ")) + "[deferred: use tool_search to discover functions]";
+                }
+                meta += "\n{\"name\": " + gl_esc(glj_quote(ns_name)) + ", \"description\": " + gl_esc(glj_quote(ns_desc))
+                      + (ns_def ? ", \"has_deferred_functions\": true}" : "}");
+                if (const GlJVal *members = tool.get("tools")) {
+                    if (members->type == GLJ_ARR && !ns_def) {
+                        for (const auto &m : members->arr) {
+                            const GlJVal *mfn = m.get("function");
+                            if (!mfn) mfn = &m;
+                            const GlJVal *mnm = mfn->get("name");
+                            if (!mnm || mnm->type != GLJ_STR) continue;
+                            bool mdef = false;
+                            if (const GlJVal *mdf = mfn->get("defer_loading")) mdef = (mdf->type == GLJ_BOOL && mdf->bval);
+                            fns += gl_fn_line(ns_name + "." + mnm->sval, *mfn, mdef, schemas);
+                        }
+                    }
+                }
+            } else {
+                const GlJVal *fn = tool.get("function");
+                if (!fn) fn = &tool;
+                const GlJVal *nm = fn->get("name");
+                if (!nm || nm->type != GLJ_STR) continue;
+                if (!loose) {
+                    meta += "\n{\"name\": \"\", \"description\": \"\"}";
+                    loose = true;
+                }
+                bool def_load = false;
+                if (const GlJVal *df = fn->get("defer_loading")) def_load = (df->type == GLJ_BOOL && df->bval);
+                fns += gl_fn_line(nm->sval, *fn, def_load, schemas);
+            }
+        }
+    }
+    out += "// Tool metadata" + meta + "\n// Function schemas" + fns + "\n\n";
+    out += "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n";
+    out += "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n";
+    out += "to=example_tool_name_1.example_function_name_1\n\n";
+    out += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n";
+    out += "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n";
+    out += "</atem:invoke>\n</atem:function_calls>\n\n";
+    out += "to=example_tool_name_2.example_function_name_2\n\n";
+    out += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n";
+    out += "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n";
+    out += "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n";
+    out += "</atem:invoke>\n</atem:function_calls>\n\n";
+    out += "Tool Use Constraints:\n";
+    out += "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+    return out;
+}
+
+static std::string gl_render_valid_recipients(const GlJVal *tools) {
+    bool has_tools = (tools && tools->type == GLJ_ARR && !tools->arr.empty());
+    std::vector<std::string> recipients = { "\"self\"", "\"commentary\"" };
+    std::string out = "Use the appropriate recipient for each message:\n\n";
+    out += "- \"self\": private reasoning and tool planning.\n";
+    out += "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+    if (has_tools) {
+        std::vector<std::string> names;
+        std::string first_fn;
+        bool has_first = false;
+        for (const auto &tool : tools->arr) {
+            const GlJVal *tt = tool.get("type");
+            if (tt && tt->type == GLJ_STR && tt->sval == "namespace") {
+                const GlJVal *tnm = tool.get("name");
+                if (tnm && tnm->type == GLJ_STR) names.push_back(tnm->sval + ".*");
+            } else if (!has_first) {
+                const GlJVal *fn = tool.get("function");
+                if (!fn) fn = &tool;
+                const GlJVal *nm = fn->get("name");
+                if (nm && nm->type == GLJ_STR) {
+                    first_fn = nm->sval;
+                    has_first = true;
+                    names.push_back("[func_name] (e.g., " + first_fn + ")");
+                }
+            }
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        for (const auto &nm : names) {
+            recipients.push_back("\"" + gl_esc_header(nm) + "\"");
+        }
+        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    }
+    recipients.push_back("\"user\"");
+    out += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n";
+    out += "# Valid recipients: ";
+    for (size_t i = 0; i < recipients.size(); i++) {
+        if (i) out += ", ";
+        out += recipients[i];
+    }
+    out += ".";
+    return out;
+}
+
+static std::string gl_format_scalar_num(double v, const std::string &raw) {
+    if (!raw.empty()) return raw;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.15g", v);
+    return buf;
+}
+
+static std::string gl_render_atem_call(const std::string &name, const GlJVal *args_val) {
+    GlJVal parsed_obj;
+    const GlJVal *obj_ptr = nullptr;
+    if (args_val) {
+        if (args_val->type == GLJ_OBJ) {
+            obj_ptr = args_val;
+        } else if (args_val->type == GLJ_STR && !args_val->sval.empty()) {
+            GlJParser p{args_val->sval.data(), args_val->sval.size(), 0};
+            if (p.parse_value(parsed_obj) && parsed_obj.type == GLJ_OBJ) {
+                obj_ptr = &parsed_obj;
+            }
+        }
+    }
+    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + gl_esc_attr(name) + "\">\n";
+    if (obj_ptr) {
+        for (const auto &kv : obj_ptr->obj) {
+            out += "<atem:parameter name=\"" + gl_esc_attr(kv.first) + "\">";
+            const GlJVal &v = kv.second;
+            if (v.type == GLJ_BOOL) out += (v.bval ? "true" : "false");
+            else if (v.type == GLJ_NULL) out += "null";
+            else if (v.type == GLJ_OBJ || v.type == GLJ_ARR) out += gl_esc(v.raw_slice);
+            else if (v.type == GLJ_NUM) out += gl_esc(gl_format_scalar_num(v.nval, v.raw_slice));
+            else out += gl_esc(v.sval);
+            out += "</atem:parameter>\n";
+        }
+    }
+    out += "</atem:invoke>\n</atem:function_calls>";
+    return out;
+}
+
+static std::string gl_current_date_ymd(void) {
+    time_t now = time(nullptr);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    return buf;
+}
+
+static size_t gl_build_atem_prompt(
+    const GlMetalEngine *eng,
+    const GlJVal *messages,
+    const GlJVal *tools,
+    const GlJVal *response_format,
+    const std::string &reasoning_effort,
+    std::vector<uint32_t> &out,
+    GlToolSchemaMap &schemas_out
+) {
+    out.clear();
+    schemas_out.clear();
+
+    size_t rest_start = 0;
+    std::string instructions;
+    bool has_instructions = false;
+    if (messages && messages->type == GLJ_ARR && !messages->arr.empty()) {
+        const GlJVal *r0 = messages->arr[0].get("role");
+        if (r0 && r0->type == GLJ_STR && (r0->sval == "system" || r0->sval == "developer")) {
+            instructions = gl_render_content(messages->arr[0].get("content"));
+            gl_replace_all(instructions, "Reasoning effort", "Reasoning strength");
+            gl_replace_all(instructions, "Reasoning Effort", "Reasoning Strength");
+            gl_replace_all(instructions, "reasoning effort", "reasoning strength");
+            gl_replace_all(instructions, "REASONING EFFORT", "REASONING STRENGTH");
+            has_instructions = !instructions.empty();
+            rest_start = 1;
+        }
+    }
+
+    std::vector<std::string> sys_parts;
+    sys_parts.push_back("You are an open source large language model trained by Meta Superintelligence Labs");
+    sys_parts.push_back("Knowledge cutoff: 2026-02-28.");
+    sys_parts.push_back("Current date: " + gl_current_date_ymd() + ".");
+    if (has_instructions) sys_parts.push_back(instructions);
+
+    bool has_tools = (tools && tools->type == GLJ_ARR && !tools->arr.empty());
+    if (has_tools) {
+        sys_parts.push_back(gl_render_tool_defs(tools, schemas_out));
+    }
+    if (response_format && response_format->type == GLJ_OBJ) {
+        const GlJVal *rft = response_format->get("type");
+        const GlJVal *js = response_format->get("json_schema");
+        if (rft && rft->type == GLJ_STR && rft->sval == "json_schema" && js && js->type == GLJ_OBJ) {
+            const GlJVal *sch = js->get("schema");
+            if (sch && sch->type == GLJ_OBJ && !sch->raw_slice.empty()) {
+                sys_parts.push_back("In your final response to the user's latest message the output must adhere to the following json schema: " + gl_esc(sch->raw_slice));
+            }
+        }
+    }
+
+    std::string lower_inst = instructions;
+    for (char &c : lower_inst) c = (char)tolower((unsigned char)c);
+    if (lower_inst.find("reasoning strength:") == std::string::npos) {
+        int strength = gl_map_effort_strength(reasoning_effort);
+        sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
+    }
+    sys_parts.push_back(gl_render_valid_recipients(has_tools ? tools : nullptr));
+
+    std::string sys_block = "<|begin_of_text|><|start|>system<|message|>";
+    for (size_t i = 0; i < sys_parts.size(); i++) {
+        if (i) sys_block += "\n\n";
+        sys_block += sys_parts[i];
+    }
+    sys_block += "<|eot|>";
+    gl_append_tokens(eng, sys_block, out);
+    size_t static_prefix_len = out.size();
+
+    std::string conv;
+    if (messages && messages->type == GLJ_ARR) {
+        const auto &arr = messages->arr;
+        for (size_t i = rest_start; i < arr.size(); i++) {
+            const GlJVal &m = arr[i];
+            const GlJVal *rv = m.get("role");
+            if (!rv || rv->type != GLJ_STR) continue;
+            const std::string &role = rv->sval;
+            bool next_same_role = false;
+            if (i + 1 < arr.size()) {
+                const GlJVal *nr = arr[i + 1].get("role");
+                if (nr && nr->type == GLJ_STR && nr->sval == role) next_same_role = true;
+            }
+            const char *end_tok = next_same_role ? "<|eom|>" : "<|eot|>";
+
+            if (role == "system" || role == "developer") {
+                conv += "<|start|>" + role + "<|message|>" + gl_render_content(m.get("content")) + "<|eot|>";
+            } else if (role == "user") {
+                conv += "<|start|>user<|message|>";
+                const GlJVal *rt = m.get("render_timestamp");
+                const GlJVal *ts = m.get("timestamp");
+                if (rt && rt->type == GLJ_BOOL && rt->bval && ts && ts->type == GLJ_STR && !ts->sval.empty()) {
+                    conv += "[" + gl_esc_header(ts->sval) + "] ";
+                }
+                conv += gl_render_content(m.get("content")) + "<|eot|>";
+            } else if (role == "tool") {
+                std::string tname;
+                if (const GlJVal *nv = m.get("name")) {
+                    if (nv->type == GLJ_STR) tname = nv->sval;
+                }
+                if (tname.empty()) {
+                    std::string tcid;
+                    if (const GlJVal *idv = m.get("tool_call_id")) {
+                        if (idv->type == GLJ_STR) tcid = idv->sval;
+                    }
+                    if (!tcid.empty()) {
+                        for (const auto &pm : arr) {
+                            const GlJVal *tcs = pm.get("tool_calls");
+                            if (!tcs || tcs->type != GLJ_ARR) continue;
+                            for (const auto &tc : tcs->arr) {
+                                const GlJVal *cid = tc.get("id");
+                                if (cid && cid->type == GLJ_STR && cid->sval == tcid) {
+                                    const GlJVal *fn = tc.get("function");
+                                    if (!fn) fn = &tc;
+                                    const GlJVal *fnm = fn->get("name");
+                                    if (fnm && fnm->type == GLJ_STR) tname = fnm->sval;
+                                }
+                            }
+                        }
+                        if (tname.empty()) tname = tcid;
+                    }
+                }
+                if (tname.empty()) tname = "tool";
+                conv += "<|start|>tool " + gl_esc_header(tname) + "<|message|><tool_output name=\"" + gl_esc_attr(tname) + "\">\n"
+                      + gl_render_content(m.get("content")) + "\n</tool_output><|eot|>";
+            } else if (role == "assistant") {
+                const GlJVal *rc = m.get("reasoning_content");
+                if (!rc || rc->type != GLJ_STR || rc->sval.empty()) rc = m.get("reasoning");
+                if (!rc || rc->type != GLJ_STR || rc->sval.empty()) rc = m.get("thinking");
+                bool has_reasoning = (rc && rc->type == GLJ_STR && !rc->sval.empty());
+                if (has_reasoning) {
+                    conv += "<|start|>assistant to=self<|message|>" + gl_esc(rc->sval) + "<|eom|>";
+                }
+                std::string body = gl_render_content(m.get("content"));
+                const GlJVal *tcs = m.get("tool_calls");
+                if (tcs && tcs->type == GLJ_ARR && !tcs->arr.empty()) {
+                    if (!body.empty()) {
+                        conv += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                    }
+                    for (size_t ti = 0; ti < tcs->arr.size(); ti++) {
+                        const GlJVal &tc = tcs->arr[ti];
+                        const GlJVal *fn = tc.get("function");
+                        if (!fn) fn = &tc;
+                        const GlJVal *nm = fn->get("name");
+                        std::string fn_name = (nm && nm->type == GLJ_STR) ? nm->sval : "tool";
+                        conv += "<|start|>assistant to=" + gl_esc_header(fn_name) + "<|message|>"
+                              + gl_render_atem_call(fn_name, fn->get("arguments"))
+                              + ((ti + 1 == tcs->arr.size()) ? end_tok : "<|eom|>");
+                    }
+                } else if (!body.empty() || !has_reasoning) {
+                    std::string recipient = "user";
+                    if (const GlJVal *rp = m.get("recipient")) {
+                        if (rp->type == GLJ_STR && !rp->sval.empty()) recipient = rp->sval;
+                    }
+                    bool end_turn = (recipient == "user");
+                    if (recipient != "user" && recipient != "self" && recipient != "commentary") {
+                        if (const GlJVal *et = m.get("end_turn")) {
+                            if (et->type == GLJ_BOOL) end_turn = et->bval;
+                        }
+                    }
+                    conv += "<|start|>assistant to=" + gl_esc_header(recipient) + "<|message|>" + body
+                          + (end_turn ? "<|eot|>" : "<|eom|>");
+                }
+            }
+        }
+    }
+    conv += "<|start|>assistant";
+    gl_append_tokens(eng, conv, out);
+    return static_prefix_len;
+}
+
+/* ---- ATEM `<atem:function_calls>` Output Parser with Schema Coercion ----- */
+static std::string gl_coerce_param_json(const std::string &raw_val, uint32_t type_bits) {
+    /* Pure string parameter: preserve whitespace verbatim! */
+    if (type_bits == GL_PT_STR) {
+        return glj_quote(raw_val);
+    }
+    std::string trimmed = gl_trim(raw_val);
+    if ((type_bits & GL_PT_NULL) && trimmed == "null") {
+        return "null";
+    }
+    if ((type_bits & GL_PT_BOOL) || type_bits == GL_PT_UNKNOWN) {
+        if (trimmed == "true" || (type_bits & GL_PT_BOOL && trimmed == "True")) return "true";
+        if (trimmed == "false" || (type_bits & GL_PT_BOOL && trimmed == "False")) return "false";
+    }
+    if (type_bits == GL_PT_UNKNOWN && trimmed == "null") {
+        return "null";
+    }
+    if ((type_bits & (GL_PT_INT | GL_PT_NUM)) && !trimmed.empty()) {
+        char *ep = nullptr;
+        double dv = strtod(trimmed.c_str(), &ep);
+        if (ep && *ep == '\0' && std::isfinite(dv)) {
+            if ((type_bits & GL_PT_INT) && !(type_bits & GL_PT_NUM)) {
+                char *iep = nullptr;
+                long long iv = strtoll(trimmed.c_str(), &iep, 10);
+                if (iep && *iep == '\0') return std::to_string(iv);
+            }
+            return trimmed;
+        }
+    }
+    if (((type_bits & (GL_PT_ARR | GL_PT_OBJ)) || type_bits == GL_PT_UNKNOWN) &&
+        !trimmed.empty() && (trimmed[0] == '{' || trimmed[0] == '[')) {
+        GlJVal parsed;
+        GlJParser jp{trimmed.data(), trimmed.size(), 0};
+        if (jp.parse_value(parsed)) {
+            jp.skip_ws();
+            if (jp.p == jp.n) {
+                if ((parsed.type == GLJ_OBJ && ((type_bits & GL_PT_OBJ) || type_bits == GL_PT_UNKNOWN)) ||
+                    (parsed.type == GLJ_ARR && ((type_bits & GL_PT_ARR) || type_bits == GL_PT_UNKNOWN))) {
+                    return parsed.raw_slice;
+                }
+            }
+        }
+    }
+    if (type_bits == GL_PT_UNKNOWN && !trimmed.empty() && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9'))) {
+        char *ep = nullptr;
+        double dv = strtod(trimmed.c_str(), &ep);
+        if (ep && *ep == '\0' && std::isfinite(dv)) return trimmed;
+    }
+    return glj_quote(raw_val);
+}
+
+static bool gl_parse_atem_xml(
+    const std::string &xml,
+    const std::string &fallback_recipient,
+    const GlToolSchemaMap &schemas,
+    std::string &out_name,
+    std::string &out_args_json
+) {
+    out_name.clear();
+    out_args_json = "{}";
+
+    size_t inv = xml.find("<atem:invoke");
+    size_t scan_pos = 0;
+    if (inv != std::string::npos) {
+        size_t gt = xml.find('>', inv);
+        if (gt != std::string::npos) {
+            std::string tag = xml.substr(inv, gt - inv);
+            size_t np = tag.find("name=");
+            if (np != std::string::npos && np + 5 < tag.size()) {
+                char q = tag[np + 5];
+                if (q == '"' || q == '\'') {
+                    size_t eq = tag.find(q, np + 6);
+                    if (eq != std::string::npos) {
+                        out_name = gl_unesc_attr(tag.substr(np + 6, eq - (np + 6)));
+                    }
+                }
+            }
+            scan_pos = gt + 1;
+        }
+    }
+    if (out_name.empty()) {
+        if (!fallback_recipient.empty() && fallback_recipient != "tool" &&
+            fallback_recipient != "self" && fallback_recipient != "commentary" && fallback_recipient != "user") {
+            out_name = fallback_recipient;
+        } else {
+            return false;
+        }
+    }
+
+    const std::unordered_map<std::string, uint32_t> *param_types = nullptr;
+    auto sit = schemas.find(out_name);
+    if (sit != schemas.end()) param_types = &sit->second;
+
+    std::string args = "{";
+    bool first = true;
+    const std::string open_pfx = "<atem:parameter";
+    const std::string close_tag = "</atem:parameter>";
+    while (scan_pos < xml.size()) {
+        size_t ps = xml.find(open_pfx, scan_pos);
+        if (ps == std::string::npos) break;
+        size_t pgt = xml.find('>', ps + open_pfx.size());
+        if (pgt == std::string::npos) break;
+        std::string ptag = xml.substr(ps, pgt - ps);
+        std::string pname;
+        size_t np = ptag.find("name=");
+        if (np != std::string::npos && np + 5 < ptag.size()) {
+            char q = ptag[np + 5];
+            if (q == '"' || q == '\'') {
+                size_t eq = ptag.find(q, np + 6);
+                if (eq != std::string::npos) {
+                    pname = gl_unesc_attr(ptag.substr(np + 6, eq - (np + 6)));
+                }
+            }
+        }
+        size_t val_start = pgt + 1;
+        size_t pe = xml.find(close_tag, val_start);
+        std::string pval = (pe == std::string::npos) ? xml.substr(val_start) : xml.substr(val_start, pe - val_start);
+        if (!pname.empty()) {
+            uint32_t tbits = GL_PT_UNKNOWN;
+            if (param_types) {
+                auto pit = param_types->find(pname);
+                if (pit != param_types->end()) tbits = pit->second;
+            }
+            if (!first) args.push_back(',');
+            first = false;
+            args += glj_quote(pname) + ":" + gl_coerce_param_json(pval, tbits);
+        }
+        if (pe == std::string::npos) break;
+        scan_pos = pe + close_tag.size();
+    }
+    args.push_back('}');
+    out_args_json = std::move(args);
+    return true;
+}
+
+/* ---- HTTP Transport Helpers ---------------------------------------------- */
+static bool gl_http_send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t r = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static bool gl_http_send_str(int fd, const std::string &s) {
+    return gl_http_send_all(fd, s.data(), s.size());
+}
+
+static void gl_http_send_json(int fd, int code, const char *status, const std::string &body) {
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n",
+        code, status, body.size());
+    gl_http_send_all(fd, hdr, (size_t)n);
+    gl_http_send_str(fd, body);
+}
+
+static bool gl_http_read_request(int fd, std::string &method, std::string &path, std::string &query, std::string &body) {
+    std::string raw;
+    raw.reserve(8192);
+    char buf[4096];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+    while (true) {
+        ssize_t r = recv(fd, buf, sizeof(buf), 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) break;
+        raw.append(buf, (size_t)r);
+        if (hdr_end == std::string::npos) {
+            hdr_end = raw.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+                std::string lower = raw.substr(0, hdr_end);
+                for (char &ch : lower) ch = (char)tolower((unsigned char)ch);
+                size_t cl = lower.find("content-length:");
+                if (cl != std::string::npos) {
+                    content_len = (size_t)strtoull(lower.c_str() + cl + 15, nullptr, 10);
+                }
+            }
+        }
+        if (hdr_end != std::string::npos && raw.size() >= hdr_end + 4 + content_len) break;
+        if (raw.size() > 64 * 1024 * 1024) return false;
+    }
+    if (hdr_end == std::string::npos) return false;
+    size_t sp1 = raw.find(' ');
+    if (sp1 == std::string::npos || sp1 > hdr_end) return false;
+    size_t sp2 = raw.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 > hdr_end) return false;
+    method = raw.substr(0, sp1);
+    path = raw.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qm = path.find('?');
+    if (qm != std::string::npos) {
+        query = path.substr(qm + 1);
+        path.resize(qm);
+    } else {
+        query.clear();
+    }
+    body = raw.substr(hdr_end + 4, content_len);
+    return true;
+}
+
+static int gl_parse_query_int(const std::string &query, const char *key, int def_val) {
+    if (query.empty() || !key || !key[0]) return def_val;
+    size_t klen = strlen(key);
+    size_t p = 0;
+    while (p < query.size()) {
+        size_t amp = query.find('&', p);
+        size_t end = (amp == std::string::npos) ? query.size() : amp;
+        if (end - p > klen + 1u && query.compare(p, klen, key) == 0 && query[p + klen] == '=') {
+            std::string vs = query.substr(p + klen + 1u, end - (p + klen + 1u));
+            char *ep = nullptr;
+            long v = strtol(vs.c_str(), &ep, 10);
+            if (ep && ep != vs.c_str()) return (int)v;
+        }
+        if (amp == std::string::npos) break;
+        p = amp + 1u;
+    }
+    return def_val;
+}
+
+/* ---- Streaming ATEM Multi-Channel Output State Machine ------------------- */
+struct GlToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+struct GlAtemEmitter {
+    int client_fd = -1;
+    bool stream = false;
+    bool client_alive = true;
+    std::string req_id;
+    std::string model_name;
+    long created = 0;
+    const GlToolSchemaMap *schemas = nullptr;
+
+    enum State {
+        ST_HEADER = 0,     /* right after `<|start|>assistant` or `<|start|>` */
+        ST_BODY_SELF,      /* `to=self` -> reasoning_content */
+        ST_BODY_CONTENT,   /* `to=commentary` or `to=user` -> content */
+        ST_BODY_TOOL,      /* `to=<tool>` -> `<atem:function_calls>` */
+        ST_WAIT_START      /* right after `<|eom|>`, waiting for `<|start|>` or `<|eot|>` */
+    };
+    State state = ST_HEADER;
+    GlUtf8Stream utf8;
+
+    std::string hdr_buf;
+    std::string cur_recipient;
+    std::string cur_tool_xml;
+    bool need_content_sep = false;
+
+    std::string all_content;
+    std::string all_reasoning;
+    std::vector<GlToolCall> all_tools;
+    std::vector<std::string> stop_seqs;
+    bool hit_stop_seq = false;
+    int completion_tokens = 0;
+    int reasoning_tokens = 0;
+
+    void begin_sse() {
+        if (!stream) return;
+        const char *hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        if (!gl_http_send_all(client_fd, hdr, strlen(hdr))) client_alive = false;
+        std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":"
+            + std::to_string(created) + ",\"model\":\"" + model_name
+            + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        if (client_alive && !gl_http_send_str(client_fd, ev)) client_alive = false;
+    }
+
+    void emit_sse_delta(const char *field, const std::string &text) {
+        if (!stream || !client_alive || text.empty()) return;
+        std::string ev;
+        ev.reserve(text.size() + 256);
+        ev += "data: {\"id\":\""; ev += req_id;
+        ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+        ev += std::to_string(created);
+        ev += ",\"model\":\""; ev += model_name;
+        ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"";
+        ev += field; ev += "\":\"";
+        glj_escape(ev, text);
+        ev += "\"},\"finish_reason\":null}]}\n\n";
+        if (!gl_http_send_str(client_fd, ev)) client_alive = false;
+    }
+
+    void flush_tool_xml() {
+        if (cur_tool_xml.empty() && cur_recipient.empty()) return;
+        std::string fn_name, args_json;
+        static const GlToolSchemaMap empty_map;
+        if (gl_parse_atem_xml(cur_tool_xml, cur_recipient, schemas ? *schemas : empty_map, fn_name, args_json)) {
+            size_t idx = all_tools.size();
+            std::string tid = "call_gl_" + std::to_string(idx);
+            all_tools.push_back({tid, fn_name, args_json});
+            if (stream && client_alive) {
+                std::string ev;
+                ev.reserve(fn_name.size() + args_json.size() + 300);
+                ev += "data: {\"id\":\""; ev += req_id;
+                ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                ev += std::to_string(created);
+                ev += ",\"model\":\""; ev += model_name;
+                ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":";
+                ev += std::to_string(idx);
+                ev += ",\"id\":\""; glj_escape(ev, tid);
+                ev += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                glj_escape(ev, fn_name);
+                ev += "\",\"arguments\":\"";
+                glj_escape(ev, args_json);
+                ev += "\"}}]},\"finish_reason\":null}]}\n\n";
+                if (!gl_http_send_str(client_fd, ev)) client_alive = false;
+            }
+        }
+        cur_tool_xml.clear();
+        cur_recipient.clear();
+    }
+
+    void append_content_chunk(const std::string &chunk) {
+        if (chunk.empty()) return;
+        std::string to_emit;
+        if (need_content_sep) {
+            need_content_sep = false;
+            if (!all_content.empty() && all_content.back() != '\n' && chunk[0] != '\n') {
+                to_emit = "\n\n";
+            }
+        }
+        to_emit += chunk;
+        all_content += to_emit;
+        for (const auto &ss : stop_seqs) {
+            if (!ss.empty() && all_content.size() >= ss.size() &&
+                all_content.compare(all_content.size() - ss.size(), ss.size(), ss) == 0) {
+                hit_stop_seq = true;
+                break;
+            }
+        }
+        emit_sse_delta("content", to_emit);
+    }
+
+    void flush_utf8_for_state() {
+        std::string tail = utf8.flush();
+        if (tail.empty()) return;
+        if (state == ST_HEADER) hdr_buf += tail;
+        else if (state == ST_BODY_SELF) { all_reasoning += tail; emit_sse_delta("reasoning_content", tail); }
+        else if (state == ST_BODY_CONTENT) append_content_chunk(tail);
+        else if (state == ST_BODY_TOOL) cur_tool_xml += tail;
+    }
+
+    bool enter_body_from_header() {
+        std::string h = gl_trim(hdr_buf);
+        hdr_buf.clear();
+        /* Guard against model attempting to step into non-assistant turn after EOM */
+        if ((h.rfind("tool", 0) == 0 && (h.size() == 4 || h[4] == ' ')) ||
+            h == "user" || h == "system" || h == "developer") {
+            return true;
+        }
+        std::string recip = "user";
+        size_t tp = h.find("to=");
+        if (tp != std::string::npos) {
+            recip = gl_trim(h.substr(tp + 3));
+        } else if (!h.empty() && h != "assistant") {
+            recip = h;
+        }
+        cur_recipient = recip;
+        if (recip == "self") {
+            state = ST_BODY_SELF;
+        } else if (recip == "commentary" || recip == "user") {
+            if (!all_content.empty()) need_content_sep = true;
+            state = ST_BODY_CONTENT;
+        } else {
+            cur_tool_xml.clear();
+            state = ST_BODY_TOOL;
+        }
+        return false;
+    }
+
+    bool on_token(uint32_t tid, const GlMetalEngine *eng) {
+        if (tid == GL_TOK_EOT || tid == GL_TOK_EOS) {
+            flush_utf8_for_state();
+            if (state == ST_BODY_TOOL) flush_tool_xml();
+            return true;
+        }
+        completion_tokens++;
+        if (tid == GL_TOK_EOM) {
+            flush_utf8_for_state();
+            if (state == ST_BODY_TOOL) flush_tool_xml();
+            state = ST_WAIT_START;
+            return false;
+        }
+        if (tid == GL_TOK_START) {
+            flush_utf8_for_state();
+            if (state == ST_BODY_TOOL) flush_tool_xml();
+            hdr_buf.clear();
+            state = ST_HEADER;
+            return false;
+        }
+        if (tid == GL_TOK_MESSAGE) {
+            flush_utf8_for_state();
+            if (state == ST_HEADER) {
+                if (enter_body_from_header()) return true;
+            }
+            return false;
+        }
+        if (gl_metal_is_special_token(eng, tid)) {
+            return false;
+        }
+        if (state == ST_WAIT_START) {
+            return false;
+        }
+
+        std::string ready = utf8.push(gl_decode_piece(eng, tid));
+        if (state == ST_HEADER) {
+            hdr_buf += ready;
+            /* Fallback if model omitted `<|start|>`/`<|message|>` and wrote plain text */
+            if (hdr_buf.size() > 96 && hdr_buf.find("to=") == std::string::npos && hdr_buf.find("assistant") == std::string::npos) {
+                std::string saved = std::move(hdr_buf);
+                hdr_buf.clear();
+                state = ST_BODY_CONTENT;
+                append_content_chunk(saved);
+            }
+        } else if (state == ST_BODY_SELF) {
+            reasoning_tokens++;
+            if (!ready.empty()) {
+                all_reasoning += ready;
+                emit_sse_delta("reasoning_content", ready);
+            }
+        } else if (state == ST_BODY_TOOL) {
+            cur_tool_xml += ready;
+        } else if (state == ST_BODY_CONTENT) {
+            append_content_chunk(ready);
+        }
+        return hit_stop_seq || !client_alive;
+    }
+
+    void finish(const char *finish_reason, int prompt_tokens, int cached_tokens,
+                double ttft_ms, double decode_ms, double decode_tok_s, double avg_accept,
+                int num_retractions = 0) {
+        if (cached_tokens < 0) cached_tokens = 0;
+        if (num_retractions < 0) num_retractions = 0;
+        flush_utf8_for_state();
+        if (state == ST_BODY_TOOL && !cur_tool_xml.empty()) flush_tool_xml();
+        const char *fr = !all_tools.empty() ? "tool_calls" : finish_reason;
+        double prefill_tps = (prompt_tokens - cached_tokens) > 0
+            ? (double)(prompt_tokens - cached_tokens) * 1000.0 / (ttft_ms > 0.01 ? ttft_ms : 0.01)
+            : 0.0;
+        if (stream) {
+            if (!client_alive) return;
+            char tail[2048];
+            snprintf(tail, sizeof(tail),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n"
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[],"
+                "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
+                "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
+                "\"psionic_metrics\":{\"ttftMs\":%.2f,\"ttft_ms\":%.2f,\"prefillMs\":%.2f,\"prefill_ms\":%.2f,"
+                "\"prefill_tps\":%.2f,\"decodeMs\":%.2f,\"decode_ms\":%.2f,"
+                "\"decodeTokPerSec\":%.2f,\"decode_tok_s\":%.2f,\"decode_tps\":%.2f,\"avgAccept\":%.2f}}\n\n"
+                "data: [DONE]\n\n",
+                req_id.c_str(), created, model_name.c_str(), fr,
+                req_id.c_str(), created, model_name.c_str(),
+                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                cached_tokens, cached_tokens, reasoning_tokens,
+                num_retractions, cached_tokens, cached_tokens,
+                ttft_ms, ttft_ms, ttft_ms, ttft_ms,
+                prefill_tps, decode_ms, decode_ms,
+                decode_tok_s, decode_tok_s, decode_tok_s, avg_accept);
+            gl_http_send_all(client_fd, tail, strlen(tail));
+        } else {
+            std::string out;
+            out.reserve(all_content.size() + all_reasoning.size() + 1536);
+            out += "{\"id\":\""; out += req_id;
+            out += "\",\"object\":\"chat.completion\",\"created\":";
+            out += std::to_string(created);
+            out += ",\"model\":\""; out += model_name;
+            out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+            glj_escape(out, all_content);
+            out.push_back('"');
+            if (!all_reasoning.empty()) {
+                out += ",\"reasoning_content\":\"";
+                glj_escape(out, all_reasoning);
+                out.push_back('"');
+            }
+            if (!all_tools.empty()) {
+                out += ",\"tool_calls\":[";
+                for (size_t i = 0; i < all_tools.size(); i++) {
+                    if (i) out.push_back(',');
+                    out += "{\"id\":\""; glj_escape(out, all_tools[i].id);
+                    out += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    glj_escape(out, all_tools[i].name);
+                    out += "\",\"arguments\":\"";
+                    glj_escape(out, all_tools[i].arguments);
+                    out += "\"}}";
+                }
+                out.push_back(']');
+            }
+            char ubuf[1280];
+            snprintf(ubuf, sizeof(ubuf),
+                "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
+                "\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
+                "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                "\"meta_info\":{\"num_retractions\":%d,\"cached_tokens\":%d,\"cached_tokens_details\":{\"device\":%d,\"host\":0,\"l3\":0}},"
+                "\"psionic_metrics\":{\"ttftMs\":%.2f,\"ttft_ms\":%.2f,\"prefillMs\":%.2f,\"prefill_ms\":%.2f,"
+                "\"prefill_tps\":%.2f,\"decodeMs\":%.2f,\"decode_ms\":%.2f,"
+                "\"decodeTokPerSec\":%.2f,\"decode_tok_s\":%.2f,\"decode_tps\":%.2f,\"avgAccept\":%.2f}}",
+                fr, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                cached_tokens, cached_tokens, reasoning_tokens,
+                num_retractions, cached_tokens, cached_tokens,
+                ttft_ms, ttft_ms, ttft_ms, ttft_ms,
+                prefill_tps, decode_ms, decode_ms,
+                decode_tok_s, decode_tok_s, decode_tok_s, avg_accept);
+            out += ubuf;
+            gl_http_send_json(client_fd, 200, "OK", out);
+        }
+    }
+};
+
+/* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
+int main(int argc, char **argv) {
+    GlMetalConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_seq = 32768;
+    cfg.prefill_chunk = 256;
+    cfg.draft_k = -1;
+    cfg.verbose = 1;
+
+    std::string host = "127.0.0.1";
+    int port = 8096;
+    std::string model_id = "local/muse-glimmer-1.5";
+    std::string cli_prompt;
+    std::string default_effort = "high";
+    int cli_max_tokens = 256;
+    float cli_temp = 0.0f;
+    bool no_dflash = false;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if ((strcmp(a, "--model") == 0 || strcmp(a, "-m") == 0) && i + 1 < argc) cfg.model_path = argv[++i];
+        else if ((strcmp(a, "--dflash2") == 0 || strcmp(a, "--dflash") == 0) && i + 1 < argc) cfg.dflash_path = argv[++i];
+        else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) cfg.mmproj_path = argv[++i];
+        else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) cfg.kernels_path = argv[++i];
+        else if (strcmp(a, "--host") == 0 && i + 1 < argc) host = argv[++i];
+        else if ((strcmp(a, "--port") == 0 || strcmp(a, "-p") == 0) && i + 1 < argc) port = atoi(argv[++i]);
+        else if ((strcmp(a, "--max-seq") == 0 || strcmp(a, "--max-ctx") == 0 || strcmp(a, "--ctx-size") == 0) && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
+        else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) { (void)argv[++i]; /* single-slot Metal engine */ }
+        else if (strcmp(a, "--auto-prefix-cache") == 0) { /* enabled by default */ }
+        else if (strcmp(a, "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk = atoi(argv[++i]);
+        else if (strcmp(a, "--draft-k") == 0 && i + 1 < argc) cfg.draft_k = atoi(argv[++i]);
+        else if (strcmp(a, "--no-dflash") == 0) { no_dflash = true; cfg.draft_k = 0; }
+        else if (strcmp(a, "--model-id") == 0 && i + 1 < argc) model_id = argv[++i];
+        else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) cli_prompt = argv[++i];
+        else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) cli_max_tokens = atoi(argv[++i]);
+        else if (strcmp(a, "--temp") == 0 && i + 1 < argc) cli_temp = (float)atof(argv[++i]);
+        else if (strcmp(a, "--effort") == 0 && i + 1 < argc) default_effort = argv[++i];
+        else if (strcmp(a, "--quiet") == 0) cfg.verbose = 0;
+        else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            fprintf(stderr,
+                "Usage: psionic-glimmer-serve --model PATH [options]\n"
+                "  --model PATH        Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or model directory)\n"
+                "  --dflash2 PATH      dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or directory)\n"
+                "  --mmproj PATH       Optional mmproj-Muse-Glimmer-1.5-30B-INT4.gguf\n"
+                "  --kernels PATH      Path to glimmer-kernels.metal\n"
+                "  --host ADDR         Bind host (default 127.0.0.1)\n"
+                "  --port PORT         Bind port (default 8096)\n"
+                "  --max-seq N         Max Global KV context length (default 32768)\n"
+                "  --max-ctx N         Alias for --max-seq\n"
+                "  --max-slots N       Slot cap (single-slot Metal engine; accepts 1)\n"
+                "  --auto-prefix-cache Enable automatic system+turn KV prefix cache\n"
+                "  --prefill-chunk N   Prefill batch size (default 256)\n"
+                "  --draft-k N         DFlash-2 draft tokens per step 0..15 (default auto=15)\n"
+                "  --no-dflash         Disable DFlash-2 speculative decoding\n"
+                "  --model-id ID       Served model ID (default local/muse-glimmer-1.5)\n"
+                "  --prompt TEXT       Run one-shot CLI generation and exit\n"
+                "  --max-tokens N      Max tokens for --prompt (default 256)\n"
+                "  --temp F            Temperature for --prompt (default 0.0 greedy)\n"
+                "  --effort LEVEL      Default reasoning effort: low|medium|high|xhigh (default high)\n");
+            return 0;
+        } else {
+            fprintf(stderr, "error: unknown option '%s' (use --help)\n", a);
+            return 2;
+        }
+    }
+
+    static char resolved_model[1024];
+    if (!cfg.model_path || !cfg.model_path[0]) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(resolved_model, sizeof(resolved_model),
+                     "%s/.openagents/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", home);
+            cfg.model_path = resolved_model;
+        } else {
+            fprintf(stderr, "error: --model PATH is required\n");
+            return 2;
+        }
+    } else {
+        struct stat st;
+        if (stat(cfg.model_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(resolved_model, sizeof(resolved_model),
+                     "%s/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", cfg.model_path);
+            cfg.model_path = resolved_model;
+        }
+    }
+    if (no_dflash) cfg.dflash_path = nullptr;
+
+    char err[512] = {0};
+    GlMetalEngine *eng = gl_metal_open(&cfg, err, sizeof(err));
+    if (!eng) {
+        fprintf(stderr, "error: gl_metal_open failed: %s\n", err);
+        return 1;
+    }
+
+    /* One-shot CLI mode */
+    if (!cli_prompt.empty()) {
+        GlJVal msgs_arr;
+        msgs_arr.type = GLJ_ARR;
+        GlJVal umsg;
+        umsg.type = GLJ_OBJ;
+        GlJVal r_val; r_val.type = GLJ_STR; r_val.sval = "user";
+        GlJVal c_val; c_val.type = GLJ_STR; c_val.sval = cli_prompt;
+        umsg.obj.emplace_back("role", std::move(r_val));
+        umsg.obj.emplace_back("content", std::move(c_val));
+        msgs_arr.arr.push_back(std::move(umsg));
+
+        std::vector<uint32_t> prompt_toks;
+        GlToolSchemaMap schemas;
+        gl_build_atem_prompt(eng, &msgs_arr, nullptr, nullptr, default_effort, prompt_toks, schemas);
+
+        double pf0 = gl_now_ms(), gsec = 0.0;
+        if (gl_metal_forward(eng, prompt_toks.data(), (int)prompt_toks.size(), 1, &gsec, err, sizeof(err)) != 0) {
+            fprintf(stderr, "error: prefill failed: %s\n", err);
+            gl_metal_close(eng);
+            return 1;
+        }
+        double pf_ms = gl_now_ms() - pf0;
+        fprintf(stderr, "[glimmer] prefill %zu tok in %.1f ms (%.1f tok/s)\n",
+                prompt_toks.size(), pf_ms, (double)prompt_toks.size() * 1000.0 / (pf_ms > 0.01 ? pf_ms : 0.01));
+
+        uint64_t rng = (uint64_t)time(nullptr) ^ 0x676c696d6d6572ULL;
+        GlAtemEmitter em;
+        em.stream = false;
+        em.schemas = &schemas;
+        size_t printed_reason = 0, printed_content = 0;
+        bool in_think_print = false;
+
+        auto flush_cli = [&]() {
+            if (em.all_reasoning.size() > printed_reason) {
+                if (!in_think_print) { fwrite("<think>\n", 1, 8, stdout); in_think_print = true; }
+                fwrite(em.all_reasoning.data() + printed_reason, 1, em.all_reasoning.size() - printed_reason, stdout);
+                printed_reason = em.all_reasoning.size();
+                fflush(stdout);
+            }
+            if (em.all_content.size() > printed_content) {
+                if (in_think_print) { fwrite("\n</think>\n", 1, 10, stdout); in_think_print = false; }
+                fwrite(em.all_content.data() + printed_content, 1, em.all_content.size() - printed_content, stdout);
+                printed_content = em.all_content.size();
+                fflush(stdout);
+            }
+        };
+
+        double d0 = gl_now_ms();
+        int spec_steps = 0, spec_acc = 0;
+        if (cli_max_tokens > 0) {
+            uint32_t cur_tok = gl_metal_sample(eng, cli_temp, 0, 1.0f, 0.005f, &rng);
+            bool stopped = em.on_token(cur_tok, eng);
+            flush_cli();
+            while (!stopped && em.completion_tokens < cli_max_tokens) {
+                int rem = cli_max_tokens - em.completion_tokens;
+                uint32_t out_toks[16] = {0};
+                int acc = 0;
+                double step_gs = 0.0;
+                int n_new = gl_metal_step_spec(eng, cur_tok, rem, cli_temp, 0, 1.0f, 0.005f, &rng,
+                                               out_toks, &acc, &step_gs, err, sizeof(err));
+                if (n_new <= 0) {
+                    fprintf(stderr, "\nerror: decode failed: %s\n", err);
+                    break;
+                }
+                gsec += step_gs;
+                spec_steps++;
+                spec_acc += acc;
+                for (int k = 0; k < n_new; k++) {
+                    bool done = em.on_token(out_toks[k], eng);
+                    flush_cli();
+                    if (done) {
+                        if (k < acc) gl_metal_trim_spec(eng, k);
+                        stopped = true;
+                        break;
+                    }
+                    if (em.completion_tokens >= cli_max_tokens) {
+                        if (k + 1 < acc) gl_metal_trim_spec(eng, k + 1);
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (stopped) break;
+                cur_tok = out_toks[n_new - 1];
+            }
+        }
+        em.flush_utf8_for_state();
+        flush_cli();
+        if (in_think_print) fwrite("\n</think>", 1, 9, stdout);
+        fputc('\n', stdout);
+        double d_ms = gl_now_ms() - d0;
+        GlMetalInfo minfo;
+        gl_metal_info(eng, &minfo);
+        fprintf(stderr, "[glimmer] decode %d tok in %.1f ms (%.2f tok/s, steps=%d, draft_k=%d, avg_accept=%.2f tok/step)\n",
+                em.completion_tokens, d_ms,
+                em.completion_tokens > 0 ? (double)em.completion_tokens * 1000.0 / (d_ms > 0.01 ? d_ms : 0.01) : 0.0,
+                spec_steps, minfo.draft_k,
+                spec_steps > 0 ? 1.0 + (double)spec_acc / (double)spec_steps : 1.0);
+        gl_metal_close(eng);
+        return 0;
+    }
+
+    /* HTTP Server mode (use sigaction without SA_RESTART so SIGTERM wakes accept() immediately) */
+    {
+        struct sigaction sa_stop;
+        memset(&sa_stop, 0, sizeof(sa_stop));
+        sa_stop.sa_handler = gl_on_signal;
+        sigemptyset(&sa_stop.sa_mask);
+        sa_stop.sa_flags = 0;
+        sigaction(SIGINT, &sa_stop, nullptr);
+        sigaction(SIGTERM, &sa_stop, nullptr);
+    }
+    signal(SIGPIPE, SIG_IGN);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) { perror("socket"); gl_metal_close(eng); return 1; }
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1) {
+        fprintf(stderr, "error: invalid bind host %s\n", host.c_str());
+        close(lfd); gl_metal_close(eng); return 1;
+    }
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        perror("bind"); close(lfd); gl_metal_close(eng); return 1;
+    }
+    if (listen(lfd, 16) != 0) {
+        perror("listen"); close(lfd); gl_metal_close(eng); return 1;
+    }
+    {
+        GlMetalInfo boot_info;
+        gl_metal_info(eng, &boot_info);
+        fprintf(stderr, "[glimmer] listening on http://%s:%d/v1 (model=%s, max_seq=%d, dflash=%s, draft_k=%d)\n",
+                host.c_str(), port, model_id.c_str(), boot_info.max_seq,
+                boot_info.dflash_ready ? "ready" : "off", boot_info.draft_k);
+    }
+
+    std::mutex infer_mu;
+    std::vector<uint32_t> cached_tokens;
+    std::vector<uint32_t> sys_snap_tokens;
+    GlStateSnap *sys_snap = nullptr;
+    std::atomic<uint64_t> req_seq{1};
+    std::atomic<uint64_t> gpu_step_heartbeat{0};
+    std::atomic<uint64_t> cache_dev_hits{0};
+    std::atomic<uint64_t> cache_dev_toks{0};
+    std::atomic<uint64_t> cache_evictions{0};
+
+    struct PrefillPingCtx {
+        int fd;
+        bool stream;
+        bool alive;
+    };
+    auto prefill_ping = [](int done, int total, void *vctx) -> int {
+        if (g_gl_stop) return 1;
+        PrefillPingCtx *ctx = (PrefillPingCtx *)vctx;
+        if (!ctx->stream) return 0;
+        char note[128];
+        int n = snprintf(note, sizeof(note), ": oa-status {\"phase\":\"prefill\",\"done\":%d,\"total\":%d}\n\n", done, total);
+        if (!gl_http_send_all(ctx->fd, note, (size_t)n)) {
+            ctx->alive = false;
+            return 1;
+        }
+        return 0;
+    };
+
+    while (!g_gl_stop) {
+        int cfd = accept(lfd, nullptr, nullptr);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        std::thread([&, cfd]() {
+            std::string method, path, query, body;
+            if (!gl_http_read_request(cfd, method, path, query, body)) {
+                close(cfd);
+                return;
+            }
+
+            if (method == "OPTIONS") {
+                const char *cors =
+                    "HTTP/1.1 204 No Content\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    "Connection: close\r\n\r\n";
+                gl_http_send_all(cfd, cors, strlen(cors));
+                close(cfd);
+                return;
+            }
+
+            if (method == "GET" && (path == "/health" || path == "/v1/health")) {
+                GlMetalInfo info;
+                gl_metal_info(eng, &info);
+                std::string esc_model;
+                glj_escape(esc_model, model_id);
+                char hbuf[512];
+                snprintf(hbuf, sizeof(hbuf),
+                    "{\"ok\":true,\"status\":\"ok\",\"model\":\"%s\",\"model_id\":\"%s\","
+                    "\"dflash_ready\":%s,\"draft_k\":%d,\"max_ctx\":%d,\"max_slots\":1}",
+                    esc_model.c_str(), esc_model.c_str(),
+                    info.dflash_ready ? "true" : "false", info.draft_k, info.max_seq);
+                gl_http_send_json(cfd, 200, "OK", hbuf);
+                close(cfd);
+                return;
+            }
+
+            if (method == "GET" && (path == "/props" || path == "/server_info" || path == "/get_server_info")) {
+                GlMetalInfo info;
+                gl_metal_info(eng, &info);
+#if defined(__APPLE__)
+                const char *bk_str = "psionic-metal";
+                const char *act_bk = "metal";
+#else
+                const char *bk_str = "psionic-cuda";
+                const char *act_bk = "cuda";
+#endif
+                int64_t alloc_mb = (info.weights_bytes + info.state_bytes) / (1024LL * 1024LL);
+                std::string esc_model;
+                glj_escape(esc_model, model_id);
+                char pbuf[4096];
+                snprintf(pbuf, sizeof(pbuf),
+                    "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-glimmer-v1\","
+                    "\"backend\":\"%s\",\"active_backend\":\"%s\","
+                    "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"muse-glimmer-1.5\",\"architecture\":\"muse-glimmer\","
+                    "\"weights_sha256\":\"ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91\","
+                    "\"manifest_root\":null,\"lora_manifest_root\":null,\"active_lora_id\":null,\"active_lora_path\":null,"
+                    "\"max_ctx\":%d,\"kv_dtype\":\"bf16\",\"mtp_ready\":false,\"dflash_ready\":%s,\"draft_k\":%d,"
+                    "\"vision_ready\":%s,\"template_sha256\":null,\"chat_template_override\":null,"
+                    "\"thinking_control\":\"reasoning_effort\",\"max_slots\":1,\"supports_tools\":true,"
+                    "\"decoder_harness\":true,\"zdr\":false,\"cache_ttl_sec\":0,\"disk_cache_encrypted\":false,"
+                    "\"gpu_allocated_mb\":%lld,\"ple_mmap_mb\":0,\"estimated_device_inf_mb\":%lld,\"estimated_host_inf_mb\":0,"
+                    "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d},"
+                    "\"capacities\":{\"max_ctx\":%d,\"max_slots\":1,\"kv_cache_tokens\":%d,"
+                    "\"qsa_slots\":0,\"gdn_slots\":0,\"swa_slots\":1,\"prefix_slots\":1},"
+                    "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":false,"
+                    "\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
+                    "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s},"
+                    "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
+                    "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
+                    "\"evictions\":%llu,\"num_retractions_total\":0}}",
+                    bk_str, act_bk, esc_model.c_str(), esc_model.c_str(),
+                    info.max_seq, info.dflash_ready ? "true" : "false", info.draft_k,
+                    info.vision_ready ? "true" : "false",
+                    (long long)alloc_mb, (long long)alloc_mb,
+                    info.max_seq, info.max_seq,
+                    info.max_seq, info.max_seq,
+                    info.vision_ready ? "true" : "false",
+                    info.dflash_ready ? "true" : "false",
+                    (unsigned long long)cache_dev_hits.load(std::memory_order_relaxed),
+                    (unsigned long long)cache_dev_toks.load(std::memory_order_relaxed),
+                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed));
+                gl_http_send_json(cfd, 200, "OK", pbuf);
+                close(cfd);
+                return;
+            }
+
+            if (method == "GET" && path == "/health_generate") {
+                double t_hg0 = gl_now_ms();
+                int timeout_ms = gl_parse_query_int(query, "timeout_ms", 5000);
+                if (timeout_ms < 100) timeout_ms = 100;
+                if (timeout_ms > 30000) timeout_ms = 30000;
+                int require_step = gl_parse_query_int(query, "require_step", 0);
+#if defined(__APPLE__)
+                const char *act_bk = "metal";
+#else
+                const char *act_bk = "cuda";
+#endif
+                if (g_gl_stop || !eng) {
+                    char hb[256];
+                    snprintf(hb, sizeof(hb),
+                             "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_unavailable\",\"elapsed_ms\":%.1f}",
+                             gl_now_ms() - t_hg0);
+                    gl_http_send_json(cfd, 503, "Service Unavailable", hb);
+                    close(cfd);
+                    return;
+                }
+                uint64_t hb0 = gpu_step_heartbeat.load(std::memory_order_relaxed);
+                double deadline = t_hg0 + (double)timeout_ms;
+                for (;;) {
+                    if (g_gl_stop) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_stopping\",\"elapsed_ms\":%.1f}",
+                                 gl_now_ms() - t_hg0);
+                        gl_http_send_json(cfd, 503, "Service Unavailable", hb);
+                        close(cfd);
+                        return;
+                    }
+                    if (!require_step && gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
+                                 act_bk, gl_now_ms() - t_hg0);
+                        gl_http_send_json(cfd, 200, "OK", hb);
+                        close(cfd);
+                        return;
+                    }
+                    if (infer_mu.try_lock()) {
+                        GlStateSnap *saved = !cached_tokens.empty() ? gl_metal_snap_save(eng) : nullptr;
+                        uint32_t ptok = GL_TOK_BOS;
+                        double psec = 0.0;
+                        char perr[256] = {0};
+                        gl_metal_reset(eng);
+                        int prc = gl_metal_forward(eng, &ptok, 1, 1, &psec, perr, sizeof(perr));
+                        if (saved) {
+                            (void)gl_metal_snap_restore(eng, saved);
+                            gl_metal_snap_free(saved);
+                        } else {
+                            gl_metal_reset(eng);
+                            cached_tokens.clear();
+                        }
+                        if (prc == 0) gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                        infer_mu.unlock();
+                        char hb[256];
+                        if (prc == 0) {
+                            snprintf(hb, sizeof(hb),
+                                     "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"%s\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
+                                     act_bk, gl_now_ms() - t_hg0);
+                            gl_http_send_json(cfd, 200, "OK", hb);
+                        } else {
+                            snprintf(hb, sizeof(hb),
+                                     "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
+                                     gl_now_ms() - t_hg0);
+                            gl_http_send_json(cfd, 503, "Service Unavailable", hb);
+                        }
+                        close(cfd);
+                        return;
+                    }
+                    if (gl_now_ms() >= deadline) {
+                        char hb[256];
+                        snprintf(hb, sizeof(hb),
+                                 "{\"ok\":false,\"status\":\"wedged\",\"error\":\"gpu_queue_timeout\",\"elapsed_ms\":%.1f}",
+                                 gl_now_ms() - t_hg0);
+                        gl_http_send_json(cfd, 504, "Gateway Timeout", hb);
+                        close(cfd);
+                        return;
+                    }
+                    usleep(5000);
+                }
+            }
+
+            if (method == "GET" && (path == "/v1/models" || path == "/models")) {
+                GlMetalInfo info;
+                gl_metal_info(eng, &info);
+                std::string esc_model;
+                glj_escape(esc_model, model_id);
+                char mbuf[512];
+                snprintf(mbuf, sizeof(mbuf),
+                    "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+                    "\"owned_by\":\"meta-models\",\"context_window\":%d}]}",
+                    esc_model.c_str(), info.max_seq);
+                gl_http_send_json(cfd, 200, "OK", mbuf);
+                close(cfd);
+                return;
+            }
+
+            if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
+                GlJVal root;
+                GlJParser jp{body.data(), body.size(), 0};
+                if (!jp.parse_value(root) || root.type != GLJ_OBJ) {
+                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid JSON body\"}}");
+                    close(cfd);
+                    return;
+                }
+
+                const GlJVal *msgs = root.get("messages");
+                const GlJVal *tools = root.get("tools");
+                const GlJVal *resp_fmt = root.get("response_format");
+                bool stream = false;
+                if (const GlJVal *sv = root.get("stream")) stream = (sv->type == GLJ_BOOL && sv->bval);
+                int max_tokens = 4096;
+                {
+                    const char *mt_keys[4] = { "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens" };
+                    for (int mk = 0; mk < 4; mk++) {
+                        if (const GlJVal *mv = root.get(mt_keys[mk])) {
+                            if (mv->type == GLJ_NULL) continue;
+                            if (mv->type != GLJ_NUM || mv->nval < 0.0) {
+                                gl_http_send_json(cfd, 400, "Bad Request",
+                                                  "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens must be >= 0\"}}");
+                                close(cfd);
+                                return;
+                            }
+                            max_tokens = (int)mv->nval;
+                        }
+                    }
+                }
+                if (max_tokens > 32768) max_tokens = 32768;
+                bool cache_prompt = true;
+                if (const GlJVal *cpv = root.get("cache_prompt")) {
+                    if (cpv->type == GLJ_BOOL) cache_prompt = cpv->bval;
+                }
+
+                float temperature = 0.6f, top_p = 0.95f, min_p = 0.005f;
+                int top_k = 0;
+                if (const GlJVal *tv = root.get("temperature")) { if (tv->type == GLJ_NUM) temperature = (float)tv->nval; }
+                if (const GlJVal *pv = root.get("top_p"))       { if (pv->type == GLJ_NUM) top_p = (float)pv->nval; }
+                if (const GlJVal *mv = root.get("min_p"))       { if (mv->type == GLJ_NUM) min_p = (float)mv->nval; }
+                if (const GlJVal *kv = root.get("top_k"))       { if (kv->type == GLJ_NUM && kv->nval > 0) top_k = (int)kv->nval; }
+
+                std::string effort = default_effort;
+                if (const GlJVal *ev = root.get("reasoning_effort")) { if (ev->type == GLJ_STR && !ev->sval.empty()) effort = ev->sval; }
+
+                std::string req_model = model_id;
+                if (const GlJVal *rm = root.get("model")) { if (rm->type == GLJ_STR && !rm->sval.empty()) req_model = rm->sval; }
+
+                std::vector<uint32_t> prompt_toks;
+                GlToolSchemaMap req_schemas;
+                size_t static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas);
+
+                if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                    gl_http_send_json(cfd, 400, "Bad Request",
+                        "{\"error\":{\"message\":\"prompt empty or exceeds max_seq (" + std::to_string(cfg.max_seq) + ")\"}}");
+                    close(cfd);
+                    return;
+                }
+
+                std::lock_guard<std::mutex> lock(infer_mu);
+
+                int cached_hit = 0;
+                if (cache_prompt && !cached_tokens.empty()) {
+                    size_t max_lcp = std::min(cached_tokens.size(), prompt_toks.size() - 1);
+                    size_t lcp = 0;
+                    while (lcp < max_lcp && cached_tokens[lcp] == prompt_toks[lcp]) lcp++;
+                    int cur_pos = gl_metal_pos(eng);
+                    if (lcp > 0 && cur_pos == (int)cached_tokens.size() && (cur_pos - (int)lcp) <= 2048) {
+                        if ((int)lcp < cur_pos) {
+                            gl_metal_rewind_within_swa(eng, (int)lcp);
+                            cached_tokens.resize(lcp);
+                        }
+                        if (gl_metal_pos(eng) == (int)lcp) {
+                            cached_hit = (int)lcp;
+                            cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                            cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                if (cached_hit == 0) {
+                    if (cache_prompt && sys_snap && !sys_snap_tokens.empty() &&
+                        prompt_toks.size() > sys_snap_tokens.size() &&
+                        memcmp(prompt_toks.data(), sys_snap_tokens.data(), sys_snap_tokens.size() * sizeof(uint32_t)) == 0 &&
+                        gl_metal_snap_restore(eng, sys_snap) == 0) {
+                        cached_hit = (int)sys_snap_tokens.size();
+                        cached_tokens = sys_snap_tokens;
+                        cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
+                        cache_dev_toks.fetch_add((uint64_t)cached_hit, std::memory_order_relaxed);
+                    } else {
+                        if (!cached_tokens.empty()) cache_evictions.fetch_add(1, std::memory_order_relaxed);
+                        gl_metal_reset(eng);
+                        cached_tokens.clear();
+                    }
+                }
+
+                uint64_t rnum = req_seq.fetch_add(1);
+                GlAtemEmitter em;
+                em.client_fd = cfd;
+                em.stream = stream;
+                em.req_id = "chatcmpl-gl-" + std::to_string(rnum);
+                em.model_name = req_model;
+                em.created = (long)time(nullptr);
+                em.schemas = &req_schemas;
+                if (const GlJVal *st = root.get("stop")) {
+                    if (st->type == GLJ_STR && !st->sval.empty()) em.stop_seqs.push_back(st->sval);
+                    else if (st->type == GLJ_ARR) {
+                        for (const auto &se : st->arr) if (se.type == GLJ_STR && !se.sval.empty()) em.stop_seqs.push_back(se.sval);
+                    }
+                }
+                if (stream) em.begin_sse();
+
+                char req_err[512] = {0};
+                double pf0 = gl_now_ms(), gsec = 0.0;
+                PrefillPingCtx pctx{cfd, stream, true};
+                int frc = 0;
+
+                if (cache_prompt && cached_hit == 0 && static_prefix_len >= 128 && static_prefix_len < prompt_toks.size()) {
+                    frc = gl_metal_forward_cb(eng, prompt_toks.data(), (int)static_prefix_len, 0,
+                                              prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                    if (frc == 0) {
+                        GlStateSnap *ns = gl_metal_snap_save(eng);
+                        if (ns) {
+                            if (sys_snap) gl_metal_snap_free(sys_snap);
+                            sys_snap = ns;
+                            sys_snap_tokens.assign(prompt_toks.begin(), prompt_toks.begin() + (ptrdiff_t)static_prefix_len);
+                        }
+                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + static_prefix_len,
+                                                  (int)(prompt_toks.size() - static_prefix_len), 1,
+                                                  prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                    }
+                } else {
+                    int to_prefill = (int)prompt_toks.size() - cached_hit;
+                    frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, 1,
+                                              prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                }
+                if (frc != 0) {
+                    if (!stream && frc == -1) {
+                        gl_http_send_json(cfd, 500, "Internal Server Error",
+                            std::string("{\"error\":{\"message\":\"") + req_err + "\"}}");
+                    }
+                    gl_metal_reset(eng);
+                    cached_tokens.clear();
+                    close(cfd);
+                    return;
+                }
+                gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                if (cache_prompt) {
+                    cached_tokens = prompt_toks;
+                } else {
+                    cached_tokens.clear();
+                }
+                double ttft_ms = gl_now_ms() - pf0;
+
+                uint64_t rng = (uint64_t)time(nullptr) ^ (rnum * 0x9e3779b97f4a7c15ULL);
+                double dec0 = gl_now_ms();
+                const char *finish_reason = "length";
+                int spec_steps = 0, spec_acc = 0;
+                if (max_tokens > 0 && !g_gl_stop && gl_metal_pos(eng) + 1 < cfg.max_seq) {
+                    uint32_t cur_tok = gl_metal_sample(eng, temperature, top_k, top_p, min_p, &rng);
+                    if (em.on_token(cur_tok, eng)) {
+                        finish_reason = "stop";
+                    } else {
+                        while (em.completion_tokens < max_tokens && !g_gl_stop && gl_metal_pos(eng) + 1 < cfg.max_seq) {
+                            int rem = max_tokens - em.completion_tokens;
+                            uint32_t out_toks[16] = {0};
+                            int acc = 0;
+                            double step_gs = 0.0;
+                            int n_new = gl_metal_step_spec(eng, cur_tok, rem, temperature, top_k, top_p, min_p, &rng,
+                                                           out_toks, &acc, &step_gs, req_err, sizeof(req_err));
+                            if (n_new <= 0) {
+                                gl_metal_reset(eng);
+                                cached_tokens.clear();
+                                break;
+                            }
+                            gsec += step_gs;
+                            gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                            spec_steps++;
+                            spec_acc += acc;
+                            bool stopped = false;
+                            int committed_from_out = n_new - 1;
+                            for (int k = 0; k < n_new; k++) {
+                                bool done = em.on_token(out_toks[k], eng);
+                                if (done) {
+                                    finish_reason = "stop";
+                                    if (k < acc) {
+                                        gl_metal_trim_spec(eng, k);
+                                        committed_from_out = k;
+                                    }
+                                    stopped = true;
+                                    break;
+                                }
+                                if (em.completion_tokens >= max_tokens) {
+                                    if (k + 1 < acc) {
+                                        gl_metal_trim_spec(eng, k + 1);
+                                        committed_from_out = k + 1;
+                                    }
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            if (!cached_tokens.empty()) {
+                                cached_tokens.push_back(cur_tok);
+                                for (int j = 0; j < committed_from_out; j++) {
+                                    cached_tokens.push_back(out_toks[j]);
+                                }
+                            }
+                            if (stopped) break;
+                            cur_tok = out_toks[n_new - 1];
+                        }
+                    }
+                }
+                if (!cached_tokens.empty() && (int)cached_tokens.size() != gl_metal_pos(eng)) {
+                    gl_metal_reset(eng);
+                    cached_tokens.clear();
+                }
+                double dec_ms = gl_now_ms() - dec0;
+                double tok_s = em.completion_tokens > 0 ? (double)em.completion_tokens * 1000.0 / (dec_ms > 0.01 ? dec_ms : 0.01) : 0.0;
+                double avg_acc = spec_steps > 0 ? 1.0 + (double)spec_acc / (double)spec_steps : 1.0;
+                em.finish(finish_reason, (int)prompt_toks.size(), cached_hit, ttft_ms, dec_ms, tok_s, avg_acc);
+                if (cfg.verbose) {
+                    fprintf(stderr, "[glimmer] req=%s prompt=%zu(cached=%d) gen=%d ttft=%.0fms decode=%.1f tok/s (avg_accept=%.2f) tools=%zu\n",
+                            em.req_id.c_str(), prompt_toks.size(), cached_hit, em.completion_tokens,
+                            ttft_ms, tok_s, avg_acc, em.all_tools.size());
+                }
+                close(cfd);
+                return;
+            }
+
+            gl_http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
+            close(cfd);
+        }).detach();
+    }
+
+    if (sys_snap) gl_metal_snap_free(sys_snap);
+    close(lfd);
+    gl_metal_close(eng);
+    return 0;
+}
+
+#endif /* PSIONIC_GLIMMER_SERVE_H */
