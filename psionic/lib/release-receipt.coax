@@ -1,0 +1,814 @@
+// Authority clean-pin release provenance, interleaved A/B speed parity gate,
+// dual-regime receipt schema (qualify_gate vs hillclimb_bench), and pre-publish
+// secret / PII / home-path scrubber (Issue #1288 / SYB-10).
+//
+// Prevents three operational release hazards:
+//   1. Clean-pin tarball build regressing > 3% vs benchmarked / prior-release controls
+//      on interleaved >= 6-rep P50 runs (or thermally drifting controls).
+//   2. Consumer launch-flag drift (rendered_cli_args_sha256 mismatch vs optimal plan).
+//   3. Conflating qualify_gate (thinking: true, 30s floor, P1-P8) with hillclimb_bench
+//      (thinking: false, >= 6-rep median, cold prefill 4K/32K/128K, % of roofline),
+//      or leaking /Users/..., /home/..., usernames, emails, .secrets, or API tokens.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/release-receipt.coax --library
+//   ./coax/bin/coax mutate psionic/lib/release-receipt.coax --changed origin/main --jobs 4
+#authority;
+
+RR_ALL_PROBES_MASK  :: cast(u32) 255; // P1..P8 = bits 0..7
+RR_OPTIONAL_P5_MASK :: cast(u32) 16;  // P5 (vision_mmproj) may skip when no mmproj loaded
+RR_REQUIRED_MASK    :: cast(u32) 239; // P1,P2,P3,P4,P6,P7,P8 must pass (0xFF ^ 0x10)
+
+RR_MIN_REPS            :: 6;
+RR_MAX_REGRESS_LIMIT   :: 100;     // <= 10.0% ceiling on parity tolerance parameter
+RR_DEFAULT_REGRESS_PM  :: 30;      // 3.0% (30 permille)
+RR_MIN_QUALIFY_CTX     :: 4096;
+RR_CTX_128K            :: 131072;
+RR_MAX_TEMP_MILLI      :: 2000;
+RR_MAX_PANEL_ID_LEN    :: 128;
+RR_MAX_SCRUB_BYTES     :: 262144;  // 256 KiB per receipt/log chunk
+RR_MAX_USERNAME_BYTES  :: 128;
+
+RrProvenanceStatus :: enum u8 {
+    ok;
+    not_detached;
+    dirty_worktree;
+    bad_commit_sha;
+    bad_coax_sha;
+    bad_compiler_sha256;
+}
+
+RrParityVerdict :: enum u8 {
+    pass;
+    bad_input;
+    req_failed;
+    insufficient_reps;
+    cli_flag_drift;
+    control_drift;
+    speed_regression;
+    ttft_regression;
+}
+
+RrParityWave :: struct {
+    reps: int;
+    failures: int;
+    p50_milli_tok_s: int;
+    p50_ttft_us: int;
+}
+
+RrReceiptStatus :: enum u8 {
+    ok;
+    bad_qualify_probes;
+    bad_qualify_thinking;
+    bad_qualify_metrics;
+    bad_hillclimb_thinking;
+    bad_hillclimb_reps;
+    bad_hillclimb_metrics;
+    bad_hillclimb_ceiling;
+    bad_cli_sha256;
+}
+
+RrQualifyGate :: struct {
+    pass_mask: u32;
+    skip_mask: u32;
+    decode_30s_milli_tok_s: int;
+    thinking_enabled: bool;
+    max_ctx: int;
+    peak_footprint_bytes: int;
+}
+
+RrHillclimbBench :: struct {
+    c1_median_milli_tok_s: int;
+    cn_aggregate_milli_tok_s: int;
+    cold_prefill_4k_milli_tok_s: int;
+    cold_prefill_32k_milli_tok_s: int;
+    cold_prefill_128k_milli_tok_s: int;
+    panel_id_len: int;
+    reps: int;
+    temperature_milli: int;
+    thinking_enabled: bool;
+    pct_of_ceiling_permille: int;
+}
+
+RrScrubReason :: enum u8 {
+    clean;
+    bad_input;
+    home_path;
+    username_leak;
+    secret_path;
+    api_token;
+    email_pii;
+}
+
+RrScrubResult :: struct {
+    clean: bool;
+    reason: RrScrubReason;
+    offset: int;
+}
+
+rr_refuse_prov :: (st: RrProvenanceStatus) -> RrProvenanceStatus
+    #pure
+    #refusal_only
+    #requires(st != RrProvenanceStatus.ok)
+    #ensures(result == st && result != RrProvenanceStatus.ok)
+{
+    return st;
+}
+
+rr_refuse_parity :: (v: RrParityVerdict) -> RrParityVerdict
+    #pure
+    #refusal_only
+    #requires(v != RrParityVerdict.pass)
+    #ensures(result == v && result != RrParityVerdict.pass)
+{
+    return v;
+}
+
+rr_refuse_receipt :: (st: RrReceiptStatus) -> RrReceiptStatus
+    #pure
+    #refusal_only
+    #requires(st != RrReceiptStatus.ok)
+    #ensures(result == st && result != RrReceiptStatus.ok)
+{
+    return st;
+}
+
+rr_refuse_scrub :: (reason: RrScrubReason, off: int) -> RrScrubResult
+    #pure
+    #refusal_only
+    #requires(reason != RrScrubReason.clean)
+    #ensures(!result.clean && result.reason == reason && result.offset == off)
+{
+    return RrScrubResult.{clean = false, reason = reason, offset = off};
+}
+
+rr_is_lower_hex :: (c: u8) -> bool #pure {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+rr_is_hex_len :: (s: string, want_len: int) -> bool #effects(computes, reads, traps) {
+    if s.count != want_len { return false; }
+    for i: 0..<want_len {
+        if !rr_is_lower_hex(s[i]) { return false; }
+    }
+    return true;
+}
+
+rr_admit_provenance :: (
+    is_detached_head: bool,
+    porcelain_dirty_count: int,
+    git_commit_hex: string,
+    coax_submodule_hex: string,
+    compiler_sha256_hex: string
+) -> RrProvenanceStatus
+    #export_c
+    #effects(computes, reads, traps)
+    #ensures(result != RrProvenanceStatus.ok || (old(is_detached_head) && old(porcelain_dirty_count) == 0))
+{
+    if !is_detached_head {
+        return rr_refuse_prov(RrProvenanceStatus.not_detached);
+    }
+    if porcelain_dirty_count != 0 {
+        return rr_refuse_prov(RrProvenanceStatus.dirty_worktree);
+    }
+    if !rr_is_hex_len(git_commit_hex, 40) {
+        return rr_refuse_prov(RrProvenanceStatus.bad_commit_sha);
+    }
+    if !rr_is_hex_len(coax_submodule_hex, 40) {
+        return rr_refuse_prov(RrProvenanceStatus.bad_coax_sha);
+    }
+    if !rr_is_hex_len(compiler_sha256_hex, 64) {
+        return rr_refuse_prov(RrProvenanceStatus.bad_compiler_sha256);
+    }
+    return RrProvenanceStatus.ok;
+}
+
+rr_admit_clean_pin_parity :: (
+    ctl_pre: RrParityWave,
+    clean_cand: RrParityWave,
+    ctl_post: RrParityWave,
+    max_regress_permille: int,
+    cand_cli_sha256: string,
+    optimal_cli_sha256: string
+) -> RrParityVerdict
+    #export_c
+    #effects(computes, reads, traps)
+    #ensures(result != RrParityVerdict.pass || (old(max_regress_permille) >= 0 && old(max_regress_permille) <= RR_MAX_REGRESS_LIMIT))
+{
+    if max_regress_permille < 0 || max_regress_permille > RR_MAX_REGRESS_LIMIT {
+        return rr_refuse_parity(RrParityVerdict.bad_input);
+    }
+    if !rr_is_hex_len(cand_cli_sha256, 64) || !rr_is_hex_len(optimal_cli_sha256, 64) {
+        return rr_refuse_parity(RrParityVerdict.bad_input);
+    }
+    if cand_cli_sha256 != optimal_cli_sha256 {
+        return rr_refuse_parity(RrParityVerdict.cli_flag_drift);
+    }
+    if ctl_pre.failures != 0 || clean_cand.failures != 0 || ctl_post.failures != 0 {
+        return rr_refuse_parity(RrParityVerdict.req_failed);
+    }
+    if ctl_pre.reps < RR_MIN_REPS || clean_cand.reps < RR_MIN_REPS || ctl_post.reps < RR_MIN_REPS {
+        return rr_refuse_parity(RrParityVerdict.insufficient_reps);
+    }
+    if ctl_pre.p50_milli_tok_s <= 0 || clean_cand.p50_milli_tok_s <= 0 || ctl_post.p50_milli_tok_s <= 0 ||
+       ctl_pre.p50_ttft_us < 0 || clean_cand.p50_ttft_us < 0 || ctl_post.p50_ttft_us < 0 {
+        return rr_refuse_parity(RrParityVerdict.bad_input);
+    }
+
+    // Neighboring controls must not drift apart by > 2 * max_regress_permille.
+    drift_floor := 1000 - 2 * max_regress_permille;
+    if ctl_pre.p50_milli_tok_s * 1000 < ctl_post.p50_milli_tok_s * drift_floor ||
+       ctl_post.p50_milli_tok_s * 1000 < ctl_pre.p50_milli_tok_s * drift_floor {
+        return rr_refuse_parity(RrParityVerdict.control_drift);
+    }
+
+    // Clean-pin candidate must stay within max_regress_permille of BOTH controls.
+    keep_floor := 1000 - max_regress_permille;
+    if clean_cand.p50_milli_tok_s * 1000 < ctl_pre.p50_milli_tok_s * keep_floor ||
+       clean_cand.p50_milli_tok_s * 1000 < ctl_post.p50_milli_tok_s * keep_floor {
+        return rr_refuse_parity(RrParityVerdict.speed_regression);
+    }
+
+    // Secondary P50 TTFT guard when controls report non-zero TTFT.
+    max_ctl_ttft := ifx ctl_pre.p50_ttft_us > ctl_post.p50_ttft_us then ctl_pre.p50_ttft_us else ctl_post.p50_ttft_us; // mutant: equivalent (at tie both branches yield identical TTFT)
+    if max_ctl_ttft > 0 && clean_cand.p50_ttft_us * 1000 > max_ctl_ttft * (1000 + max_regress_permille) {
+        return rr_refuse_parity(RrParityVerdict.ttft_regression);
+    }
+
+    return RrParityVerdict.pass;
+}
+
+rr_admit_dual_receipt :: (
+    qg: RrQualifyGate,
+    hb: RrHillclimbBench,
+    rendered_cli_args_sha256_hex: string
+) -> RrReceiptStatus
+    #export_c
+    #effects(computes, reads, traps)
+    #ensures(result != RrReceiptStatus.ok || (qg.thinking_enabled && !hb.thinking_enabled && hb.reps >= RR_MIN_REPS))
+{
+    if (qg.pass_mask & qg.skip_mask) != 0 ||
+       (qg.pass_mask | qg.skip_mask) != RR_ALL_PROBES_MASK ||
+       (qg.skip_mask != 0 && qg.skip_mask != RR_OPTIONAL_P5_MASK) {
+        return rr_refuse_receipt(RrReceiptStatus.bad_qualify_probes);
+    }
+    if !qg.thinking_enabled {
+        return rr_refuse_receipt(RrReceiptStatus.bad_qualify_thinking);
+    }
+    if qg.decode_30s_milli_tok_s <= 0 || qg.max_ctx < RR_MIN_QUALIFY_CTX || qg.peak_footprint_bytes <= 0 {
+        return rr_refuse_receipt(RrReceiptStatus.bad_qualify_metrics);
+    }
+    if hb.thinking_enabled {
+        return rr_refuse_receipt(RrReceiptStatus.bad_hillclimb_thinking);
+    }
+    if hb.reps < RR_MIN_REPS {
+        return rr_refuse_receipt(RrReceiptStatus.bad_hillclimb_reps);
+    }
+    if hb.c1_median_milli_tok_s <= 0 ||
+       hb.cn_aggregate_milli_tok_s < hb.c1_median_milli_tok_s ||
+       hb.cold_prefill_4k_milli_tok_s <= 0 ||
+       hb.cold_prefill_32k_milli_tok_s <= 0 ||
+       hb.cold_prefill_128k_milli_tok_s < 0 ||
+       (qg.max_ctx >= RR_CTX_128K && hb.cold_prefill_128k_milli_tok_s == 0) ||
+       hb.panel_id_len < 1 || hb.panel_id_len > RR_MAX_PANEL_ID_LEN ||
+       hb.temperature_milli < 0 || hb.temperature_milli > RR_MAX_TEMP_MILLI {
+        return rr_refuse_receipt(RrReceiptStatus.bad_hillclimb_metrics);
+    }
+    if hb.pct_of_ceiling_permille < 1 || hb.pct_of_ceiling_permille > 1000 {
+        return rr_refuse_receipt(RrReceiptStatus.bad_hillclimb_ceiling);
+    }
+    if !rr_is_hex_len(rendered_cli_args_sha256_hex, 64) {
+        return rr_refuse_receipt(RrReceiptStatus.bad_cli_sha256);
+    }
+    return RrReceiptStatus.ok;
+}
+
+// --- Pre-Publish Secret, Token, Email & Home-Path Scrubber -------------------
+
+rr_is_alpha :: (c: u8) -> bool #pure {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+rr_is_alnum :: (c: u8) -> bool #pure {
+    return rr_is_alpha(c) || (c >= '0' && c <= '9');
+}
+
+rr_is_upper_alnum :: (c: u8) -> bool #pure {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+rr_is_token_body :: (c: u8) -> bool #pure {
+    return rr_is_alnum(c) || c == '_' || c == '-';
+}
+
+rr_is_bearer_body :: (c: u8) -> bool #pure {
+    return rr_is_token_body(c) || c == '.' || c == '~' || c == '+' || c == '/';
+}
+
+rr_is_email_local :: (c: u8) -> bool #pure {
+    return rr_is_alnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-';
+}
+
+rr_match_at :: (text: string, pos: int, pat: string) -> bool #effects(computes, reads, traps) {
+    if pos + pat.count > text.count { return false; }
+    for i: 0..<pat.count {
+        if text[pos + i] != pat[i] { return false; }
+    }
+    return true;
+}
+
+rr_count_token_run :: (text: string, start: int) -> int #effects(computes, reads, traps) {
+    n := 0;
+    while start + n < text.count && rr_is_token_body(text[start + n]) {
+        n += 1;
+    }
+    return n;
+}
+
+rr_count_alnum_run :: (text: string, start: int) -> int #effects(computes, reads, traps) {
+    n := 0;
+    while start + n < text.count && rr_is_alnum(text[start + n]) {
+        n += 1;
+    }
+    return n;
+}
+
+rr_count_upper_alnum_run :: (text: string, start: int) -> int #effects(computes, reads, traps) {
+    n := 0;
+    while start + n < text.count && rr_is_upper_alnum(text[start + n]) {
+        n += 1;
+    }
+    return n;
+}
+
+rr_count_bearer_run :: (text: string, start: int) -> int #effects(computes, reads, traps) {
+    n := 0;
+    while start + n < text.count && rr_is_bearer_body(text[start + n]) {
+        n += 1;
+    }
+    return n;
+}
+
+rr_has_email_at :: (text: string, at_idx: int) -> bool #effects(computes, reads, traps) {
+    if at_idx <= 0 || at_idx + 1 >= text.count { return false; } // mutant: equivalent (at_idx + 2 >= text.count also has < 3 tail bytes so it cannot hold '.' plus a 2-letter TLD)
+    if !rr_is_alnum(text[at_idx - 1]) { return false; }
+    // Walk left over local-part; reject if preceded immediately by '/' (URL/path) or '@'.
+    l := at_idx - 1;
+    while l > 0 && rr_is_email_local(text[l - 1]) { // mutant: equivalent (at l == 1, stopping before index 0 leaves l == 1 if text[0] is '/' or '@' since neither is email_local, and otherwise text[0] != '/' && text[0] != '@' so l == 1 and l == 0 both pass the guard below)
+        l -= 1;
+    }
+    if l > 0 && (text[l - 1] == '/' || text[l - 1] == '@') { return false; }
+
+    // Walk right over domain labels separated by '.', requiring >= 1 dot and >= 2-letter alpha TLD,
+    // and rejecting '/' or '@' immediately after domain (such as '@coax/crypto/sha256.coax').
+    r := at_idx + 1;
+    if !rr_is_alnum(text[r]) { return false; }
+    last_dot := at_idx;
+    while r < text.count && (rr_is_alnum(text[r]) || text[r] == '-' || text[r] == '.') {
+        if text[r] == '.' {
+            if text[r - 1] == '.' || text[r - 1] == '-' { return false; }
+            last_dot = r;
+        }
+        r += 1;
+    }
+    if last_dot == at_idx { return false; }
+    if r < text.count && (text[r] == '/' || text[r] == '@') { return false; }
+    if r - (last_dot + 1) < 2 { return false; }
+    for k: (last_dot + 1)..<r {
+        if !rr_is_alpha(text[k]) { return false; }
+    }
+    return true;
+}
+
+rr_scrub_text :: (
+    text: string,
+    local_username: string
+) -> RrScrubResult
+    #export_c
+    #effects(computes, reads, traps)
+    #requires(text.count >= 0 && local_username.count >= 0)
+    #ensures(!result.clean || (result.reason == RrScrubReason.clean && result.offset == -1))
+{
+    if text.count > RR_MAX_SCRUB_BYTES || local_username.count > RR_MAX_USERNAME_BYTES ||
+       (local_username.count > 0 && local_username.count < 3) {
+        return rr_refuse_scrub(RrScrubReason.bad_input, 0);
+    }
+    for i: 0..<text.count {
+        // 1. OS home directory prefixes
+        if rr_match_at(text, i, "/Users/") ||
+           rr_match_at(text, i, "/home/") ||
+           rr_match_at(text, i, "/root/") ||
+           rr_match_at(text, i, "C:\\Users\\") ||
+           rr_match_at(text, i, "C:/Users/") {
+            return rr_refuse_scrub(RrScrubReason.home_path, i);
+        }
+        // 2. Local username leak (when provided, >= 3 chars)
+        if local_username.count >= 3 && rr_match_at(text, i, local_username) {
+            return rr_refuse_scrub(RrScrubReason.username_leak, i);
+        }
+        // 3. Credential / secret file paths
+        if rr_match_at(text, i, ".secrets") ||
+           rr_match_at(text, i, ".env.local") ||
+           rr_match_at(text, i, ".ssh/id_") ||
+           rr_match_at(text, i, "credentials.json") ||
+           rr_match_at(text, i, ".netrc") {
+            return rr_refuse_scrub(RrScrubReason.secret_path, i);
+        }
+        // 4. Bearer / API / cloud tokens & PEM private keys
+        left_boundary := i == 0 || !rr_is_alnum(text[i - 1]);
+        if left_boundary {
+            if rr_match_at(text, i, "sk-") && rr_count_token_run(text, i + 3) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if (rr_match_at(text, i, "ghp_") || rr_match_at(text, i, "gho_") || rr_match_at(text, i, "ghs_")) &&
+               rr_count_token_run(text, i + 4) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if rr_match_at(text, i, "github_pat_") && rr_count_token_run(text, i + 11) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if (rr_match_at(text, i, "oa_live_") || rr_match_at(text, i, "oa_test_")) &&
+               rr_count_token_run(text, i + 8) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if rr_match_at(text, i, "oa_sk_") && rr_count_token_run(text, i + 6) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if rr_match_at(text, i, "oa_") && rr_count_alnum_run(text, i + 3) >= 16 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if rr_match_at(text, i, "AIza") && rr_count_token_run(text, i + 4) >= 12 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if (rr_match_at(text, i, "AKIA") || rr_match_at(text, i, "ASIA")) &&
+               rr_count_upper_alnum_run(text, i + 4) >= 16 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+            if rr_match_at(text, i, "Bearer ") && rr_count_bearer_run(text, i + 7) >= 8 {
+                return rr_refuse_scrub(RrScrubReason.api_token, i);
+            }
+        }
+        if rr_match_at(text, i, "-----BEGIN ") && rr_MatchPrivKeyTail(text, i + 11) {
+            return rr_refuse_scrub(RrScrubReason.api_token, i);
+        }
+        // 5. Email PII
+        if text[i] == '@' && rr_has_email_at(text, i) {
+            return rr_refuse_scrub(RrScrubReason.email_pii, i);
+        }
+    }
+    return RrScrubResult.{clean = true, reason = RrScrubReason.clean, offset = -1};
+}
+
+rr_MatchPrivKeyTail :: (text: string, start: int) -> bool #effects(computes, reads, traps) {
+    lim := ifx start + 32 < text.count then start + 32 else text.count; // mutant: equivalent (at start + 32 == text.count both branches yield text.count)
+    i := start;
+    while i + 11 <= lim {
+        if rr_match_at(text, i, "PRIVATE KEY") { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// --- Tests & #forall properties ---------------------------------------------
+
+#test "rr_admit_provenance enforces clean detached HEAD and 40/64 lowercase hex digests" {
+    git40 := "5e155e48dfff54244ce33aef6c849d20f228cba8";
+    coax40 := "65055ad65d1ca0aaf1186aa0c19589053cd3b781";
+    comp64 := "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #assert rr_admit_provenance(true, 0, git40, coax40, comp64) == RrProvenanceStatus.ok;
+    #assert rr_admit_provenance(false, 0, git40, coax40, comp64) == RrProvenanceStatus.not_detached;
+    #assert rr_admit_provenance(true, 1, git40, coax40, comp64) == RrProvenanceStatus.dirty_worktree;
+    #assert rr_admit_provenance(true, -1, git40, coax40, comp64) == RrProvenanceStatus.dirty_worktree;
+
+    // Short, long, uppercase, or non-hex digests refused
+    #assert rr_admit_provenance(true, 0, git40[0..<39], coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "5E155e48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "5g155e48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "/e155e48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, ":e155e48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "`e155e48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "09azaf48dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.bad_commit_sha;
+    #assert rr_admit_provenance(true, 0, "09af0048dfff54244ce33aef6c849d20f228cba8", coax40, comp64) == RrProvenanceStatus.ok;
+
+    #assert rr_admit_provenance(true, 0, git40, coax40[0..<39], comp64) == RrProvenanceStatus.bad_coax_sha;
+    #assert rr_admit_provenance(true, 0, git40, coax40, comp64[0..<63]) == RrProvenanceStatus.bad_compiler_sha256;
+}
+
+#test "rr_admit_clean_pin_parity enforces <=3% interleaved parity, >=6 reps, CLI hash match, and thermal drift" {
+    cli_ok := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    cli_dr := "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    pre  := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 100000, p50_ttft_us = 20000};
+    post := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 101000, p50_ttft_us = 20200};
+    // Exact 3.0% below stronger control (101000 * 970 / 1000 = 97970) passes; 97969 fails!
+    cand_ok := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 97970, p50_ttft_us = 20806};
+    cand_lo := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 97969, p50_ttft_us = 20000};
+
+    #assert rr_admit_clean_pin_parity(pre, cand_ok, post, 30, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(post, cand_ok, pre, 30, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(pre, cand_lo, post, 30, cli_ok, cli_ok) == RrParityVerdict.speed_regression;
+    #assert rr_admit_clean_pin_parity(post, cand_lo, pre, 30, cli_ok, cli_ok) == RrParityVerdict.speed_regression;
+
+    // TTFT secondary boundary (20200 * 1030 / 1000 = 20806 passes; 20807 fails; 0 baseline skips TTFT guard)
+    cand_ttft_bad := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 101000, p50_ttft_us = 20807};
+    #assert rr_admit_clean_pin_parity(pre, cand_ttft_bad, post, 30, cli_ok, cli_ok) == RrParityVerdict.ttft_regression;
+    #assert rr_admit_clean_pin_parity(post, cand_ttft_bad, pre, 30, cli_ok, cli_ok) == RrParityVerdict.ttft_regression;
+    z_ttft_ctl := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 100000, p50_ttft_us = 0};
+    #assert rr_admit_clean_pin_parity(z_ttft_ctl, cand_ttft_bad, z_ttft_ctl, 30, cli_ok, cli_ok) == RrParityVerdict.pass;
+    unit_ttft_ctl := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 100000, p50_ttft_us = 1};
+    unit_ttft_bad := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 100000, p50_ttft_us = 2};
+    #assert rr_admit_clean_pin_parity(unit_ttft_ctl, unit_ttft_bad, unit_ttft_ctl, 0, cli_ok, cli_ok) == RrParityVerdict.ttft_regression;
+
+    // Control drift (> 2 * 30 = 60 permille = 6.0%): 94000 vs 100000 passes; 93999 vs 100000 fails
+    ctl_94 := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 94000, p50_ttft_us = 20000};
+    ctl_93 := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 93999, p50_ttft_us = 20000};
+    cand_hi := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 100000, p50_ttft_us = 20000};
+    #assert rr_admit_clean_pin_parity(ctl_94, cand_hi, pre, 30, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, ctl_94, 30, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(ctl_93, cand_hi, pre, 30, cli_ok, cli_ok) == RrParityVerdict.control_drift;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, ctl_93, 30, cli_ok, cli_ok) == RrParityVerdict.control_drift;
+
+    // CLI flag drift, failures, reps < 6, and bad inputs
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, post, 30, cli_ok, cli_dr) == RrParityVerdict.cli_flag_drift;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, pre, 0, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, pre, 100, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, post, -1, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, post, 101, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, post, 30, cli_ok[0..<63], cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, post, 30, cli_ok, cli_ok[0..<63]) == RrParityVerdict.bad_input;
+
+    f_pre := pre; f_pre.failures = 1;
+    f_cnd := cand_hi; f_cnd.failures = 1;
+    f_pst := post; f_pst.failures = 1;
+    #assert rr_admit_clean_pin_parity(f_pre, cand_hi, post, 30, cli_ok, cli_ok) == RrParityVerdict.req_failed;
+    #assert rr_admit_clean_pin_parity(pre, f_cnd, post, 30, cli_ok, cli_ok) == RrParityVerdict.req_failed;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, f_pst, 30, cli_ok, cli_ok) == RrParityVerdict.req_failed;
+
+    r5 := pre; r5.reps = 5;
+    #assert rr_admit_clean_pin_parity(r5, cand_hi, post, 30, cli_ok, cli_ok) == RrParityVerdict.insufficient_reps;
+    #assert rr_admit_clean_pin_parity(pre, r5, post, 30, cli_ok, cli_ok) == RrParityVerdict.insufficient_reps;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, r5, 30, cli_ok, cli_ok) == RrParityVerdict.insufficient_reps;
+
+    z1 := pre; z1.p50_milli_tok_s = 0;
+    z2 := cand_hi; z2.p50_milli_tok_s = 0;
+    z3 := post; z3.p50_milli_tok_s = 0;
+    u1 := RrParityWave.{reps = 6, failures = 0, p50_milli_tok_s = 1, p50_ttft_us = 0};
+    #assert rr_admit_clean_pin_parity(u1, u1, u1, 0, cli_ok, cli_ok) == RrParityVerdict.pass;
+    #assert rr_admit_clean_pin_parity(z1, cand_hi, post, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, z2, post, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, z3, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    nt1 := pre; nt1.p50_ttft_us = -1;
+    nt2 := cand_hi; nt2.p50_ttft_us = -1;
+    nt3 := post; nt3.p50_ttft_us = -1;
+    #assert rr_admit_clean_pin_parity(nt1, cand_hi, post, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, nt2, post, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+    #assert rr_admit_clean_pin_parity(pre, cand_hi, nt3, 30, cli_ok, cli_ok) == RrParityVerdict.bad_input;
+}
+
+#test "rr_admit_dual_receipt enforces distinct qualify_gate and hillclimb_bench contracts" {
+    cli64 := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    qg := RrQualifyGate.{
+        pass_mask = 255,
+        skip_mask = 0,
+        decode_30s_milli_tok_s = 58000,
+        thinking_enabled = true,
+        max_ctx = 131072,
+        peak_footprint_bytes = 24000000000
+    };
+    hb := RrHillclimbBench.{
+        c1_median_milli_tok_s = 82000,
+        cn_aggregate_milli_tok_s = 210000,
+        cold_prefill_4k_milli_tok_s = 1400000,
+        cold_prefill_32k_milli_tok_s = 1150000,
+        cold_prefill_128k_milli_tok_s = 720000,
+        panel_id_len = 20,
+        reps = 6,
+        temperature_milli = 0,
+        thinking_enabled = false,
+        pct_of_ceiling_permille = 785
+    };
+    #assert rr_admit_dual_receipt(qg, hb, cli64) == RrReceiptStatus.ok;
+
+    // Optional P5 (vision_mmproj, bit 4 = 16) allowed to skip when text-only; no other probe may skip
+    qg_no_mm := qg; qg_no_mm.pass_mask = 239; qg_no_mm.skip_mask = 16;
+    #assert rr_admit_dual_receipt(qg_no_mm, hb, cli64) == RrReceiptStatus.ok;
+    qg_overlap := qg; qg_overlap.skip_mask = 16;
+    #assert rr_admit_dual_receipt(qg_overlap, hb, cli64) == RrReceiptStatus.bad_qualify_probes;
+    qg_miss := qg; qg_miss.pass_mask = 239; qg_miss.skip_mask = 0;
+    #assert rr_admit_dual_receipt(qg_miss, hb, cli64) == RrReceiptStatus.bad_qualify_probes;
+    qg_skip_p1 := qg; qg_skip_p1.pass_mask = 254; qg_skip_p1.skip_mask = 1;
+    #assert rr_admit_dual_receipt(qg_skip_p1, hb, cli64) == RrReceiptStatus.bad_qualify_probes;
+
+    // Regime separation: qualify_gate requires thinking=true, hillclimb_bench requires thinking=false
+    qg_nothink := qg; qg_nothink.thinking_enabled = false;
+    #assert rr_admit_dual_receipt(qg_nothink, hb, cli64) == RrReceiptStatus.bad_qualify_thinking;
+    hb_think := hb; hb_think.thinking_enabled = true;
+    #assert rr_admit_dual_receipt(qg, hb_think, cli64) == RrReceiptStatus.bad_hillclimb_thinking;
+
+    // Qualify metric boundaries
+    qg_min := qg; qg_min.decode_30s_milli_tok_s = 1; qg_min.max_ctx = 4096; qg_min.peak_footprint_bytes = 1;
+    hb_32k := hb; hb_32k.cold_prefill_128k_milli_tok_s = 0;
+    #assert rr_admit_dual_receipt(qg_min, hb_32k, cli64) == RrReceiptStatus.ok;
+    qg_ctx128_m1 := qg; qg_ctx128_m1.max_ctx = 131071;
+    #assert rr_admit_dual_receipt(qg_ctx128_m1, hb_32k, cli64) == RrReceiptStatus.ok;
+    #assert rr_admit_dual_receipt(qg, hb_32k, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+
+    qg_b1 := qg; qg_b1.decode_30s_milli_tok_s = 0;
+    qg_b2 := qg; qg_b2.max_ctx = 4095;
+    qg_b3 := qg; qg_b3.peak_footprint_bytes = 0;
+    #assert rr_admit_dual_receipt(qg_b1, hb, cli64) == RrReceiptStatus.bad_qualify_metrics;
+    #assert rr_admit_dual_receipt(qg_b2, hb, cli64) == RrReceiptStatus.bad_qualify_metrics;
+    #assert rr_admit_dual_receipt(qg_b3, hb, cli64) == RrReceiptStatus.bad_qualify_metrics;
+
+    // Hillclimb metric & ceiling boundaries
+    hb_min := hb;
+    hb_min.c1_median_milli_tok_s = 1;
+    hb_min.cn_aggregate_milli_tok_s = 1;
+    hb_min.cold_prefill_4k_milli_tok_s = 1;
+    hb_min.cold_prefill_32k_milli_tok_s = 1;
+    hb_min.cold_prefill_128k_milli_tok_s = 1;
+    hb_min.panel_id_len = 1;
+    hb_min.temperature_milli = 0;
+    hb_min.pct_of_ceiling_permille = 1;
+    #assert rr_admit_dual_receipt(qg, hb_min, cli64) == RrReceiptStatus.ok;
+
+    hb_max := hb; hb_max.panel_id_len = 128; hb_max.temperature_milli = 2000; hb_max.pct_of_ceiling_permille = 1000;
+    #assert rr_admit_dual_receipt(qg, hb_max, cli64) == RrReceiptStatus.ok;
+
+    hb_r5 := hb; hb_r5.reps = 5;
+    #assert rr_admit_dual_receipt(qg, hb_r5, cli64) == RrReceiptStatus.bad_hillclimb_reps;
+    hb_c0 := hb; hb_c0.c1_median_milli_tok_s = 0;
+    hb_cn := hb; hb_cn.cn_aggregate_milli_tok_s = hb.c1_median_milli_tok_s - 1;
+    hb_p4 := hb; hb_p4.cold_prefill_4k_milli_tok_s = 0;
+    hb_p32 := hb; hb_p32.cold_prefill_32k_milli_tok_s = 0;
+    hb_p128n := hb_32k; hb_p128n.cold_prefill_128k_milli_tok_s = -1;
+    hb_pl0 := hb; hb_pl0.panel_id_len = 0;
+    hb_plhi := hb; hb_plhi.panel_id_len = 129;
+    hb_tn := hb; hb_tn.temperature_milli = -1;
+    hb_thi := hb; hb_thi.temperature_milli = 2001;
+    #assert rr_admit_dual_receipt(qg, hb_c0, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_cn, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_p4, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_p32, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg_min, hb_p128n, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_pl0, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_plhi, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_tn, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+    #assert rr_admit_dual_receipt(qg, hb_thi, cli64) == RrReceiptStatus.bad_hillclimb_metrics;
+
+    hb_ceil0 := hb; hb_ceil0.pct_of_ceiling_permille = 0;
+    hb_ceil1001 := hb; hb_ceil1001.pct_of_ceiling_permille = 1001;
+    #assert rr_admit_dual_receipt(qg, hb_ceil0, cli64) == RrReceiptStatus.bad_hillclimb_ceiling;
+    #assert rr_admit_dual_receipt(qg, hb_ceil1001, cli64) == RrReceiptStatus.bad_hillclimb_ceiling;
+    #assert rr_admit_dual_receipt(qg, hb, cli64[0..<63]) == RrReceiptStatus.bad_cli_sha256;
+}
+
+#test "rr_scrub_text accepts clean coax.trust.v1 / dual receipts and refuses all synthetic secret & PII leaks" {
+    empty_u := "";
+    usr := "alice_dev";
+
+    // Clean JSON receipt containing @coax/ package path, openxla/xla@commit, oa_probe identifier, and SHA-256 digests
+    clean_json := "{\"schema\":\"psionic.release-receipt.v1\",\"source\":\"@coax/crypto/sha256.coax\",\"xla\":\"openxla/xla@7569bb963f90\",\"fn\":\"oa_probe\",\"task_sk\":1,\"ghp_x\":2}";
+    ok_res := rr_scrub_text(clean_json, usr);
+    #assert ok_res.clean && ok_res.reason == RrScrubReason.clean && ok_res.offset == -1;
+    ok_nouser := rr_scrub_text(clean_json, empty_u);
+    #assert ok_nouser.clean;
+
+    // 1. Home directory paths (macOS, Linux, root, Windows)
+    r_mac := rr_scrub_text("{\"model\":\"/Users/bob/models/q4.gguf\"}", empty_u);
+    #assert !r_mac.clean && r_mac.reason == RrScrubReason.home_path && r_mac.offset == 10;
+    r_lin := rr_scrub_text("path=/home/ubuntu/run", empty_u);
+    #assert !r_lin.clean && r_lin.reason == RrScrubReason.home_path && r_lin.offset == 5;
+    r_root := rr_scrub_text("dir=/root/work", empty_u);
+    #assert !r_root.clean && r_root.reason == RrScrubReason.home_path && r_root.offset == 4;
+    r_win1 := rr_scrub_text("C:\\Users\\admin\\app", empty_u);
+    #assert !r_win1.clean && r_win1.reason == RrScrubReason.home_path && r_win1.offset == 0;
+    r_win2 := rr_scrub_text("C:/Users/admin/app", empty_u);
+    #assert !r_win2.clean && r_win2.reason == RrScrubReason.home_path && r_win2.offset == 0;
+
+    // 2. Local username leak (including exact length=3 boundary)
+    r_usr := rr_scrub_text("built by alice_dev on host", usr);
+    #assert !r_usr.clean && r_usr.reason == RrScrubReason.username_leak && r_usr.offset == 9;
+    usr3 := "bob";
+    #assert rr_scrub_text("hi ok", usr3).clean;
+    #assert rr_scrub_text("hi bob", usr3).reason == RrScrubReason.username_leak;
+    #assert rr_scrub_text("hi", "bo").reason == RrScrubReason.bad_input;
+    big_u: [129] u8;
+    for i: 0..<129 { big_u[i] = 'a'; }
+    #assert rr_scrub_text("hi", cast(string) big_u[..]).reason == RrScrubReason.bad_input;
+
+    // 3. Secret / credential paths
+    #assert rr_scrub_text("env=work/.secrets/workos.env", empty_u).reason == RrScrubReason.secret_path;
+    #assert rr_scrub_text("cfg=apps/web/.env.local", empty_u).reason == RrScrubReason.secret_path;
+    #assert rr_scrub_text("key=.ssh/id_ed25519", empty_u).reason == RrScrubReason.secret_path;
+    #assert rr_scrub_text("gcp=credentials.json", empty_u).reason == RrScrubReason.secret_path;
+    #assert rr_scrub_text("auth=.netrc", empty_u).reason == RrScrubReason.secret_path;
+
+    // 4. API / Bearer / AWS / Google / GitHub / OpenAgents tokens & PEM keys (plus 7-char vs 8-char boundary!)
+    #assert rr_scrub_text("tok=sk-12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("tok=sk-1234567", empty_u).clean;
+    #assert rr_scrub_text("mask-1234567890", empty_u).clean; // 'a' before sk- -> word interior, not sk- token!
+
+    #assert rr_scrub_text("ghp_aBcD1234", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("gho_aBcD1234", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("ghs_aBcD1234", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("ghp_1234567", empty_u).clean;
+    #assert rr_scrub_text("github_pat_12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("github_pat_1234567", empty_u).clean;
+
+    #assert rr_scrub_text("oa_live_12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("oa_test_12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("oa_live_1234567", empty_u).clean;
+    #assert rr_scrub_text("oa_sk_12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("oa_sk_1234567", empty_u).clean;
+    #assert rr_scrub_text("oa_0123456789abcdef", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("oa_0123456789abcde", empty_u).clean;
+
+    #assert rr_scrub_text("AIzaSyA123456789", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("AIza12345678901", empty_u).clean; // 11 < 12
+
+    #assert rr_scrub_text("AKIA0123456789ABCDEF", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("ASIA0123456789ABCDEF", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("AKIA0123456789ABCDE", empty_u).clean; // 15 < 16
+    #assert rr_scrub_text("AKIA0123456789abcdef", empty_u).clean; // lowercase not AWS key ID
+
+    #assert rr_scrub_text("Authorization: Bearer eyJhbGci.OiJIUz~1+/9", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("Bearer short12", empty_u).clean;
+    #assert rr_scrub_text("-----BEGIN OPENSSH PRIVATE KEY-----", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("-----BEGIN PUBLIC KEY-----", empty_u).clean;
+
+    // 5. Email PII vs non-email '@' forms
+    r_em := rr_scrub_text("author: user.name+tag_1%2-3@sub-1.example.org!", empty_u);
+    #assert !r_em.clean && r_em.reason == RrScrubReason.email_pii;
+    #assert !rr_scrub_text("a@b.co", empty_u).clean;
+    #assert rr_scrub_text("a@b.c", empty_u).clean;         // 1-char TLD rejected
+    #assert rr_scrub_text("a@b.12", empty_u).clean;        // numeric TLD rejected
+    #assert rr_scrub_text("a@b..com", empty_u).clean;      // double dot rejected
+    #assert rr_scrub_text("a@b-.com", empty_u).clean;      // trailing hyphen label rejected
+    #assert rr_scrub_text("@b.com", empty_u).clean;        // missing local-part
+    #assert !rr_scrub_text(".a@b.com", empty_u).clean;     // 'a@b.com' after '.' is still an email!
+    #assert rr_scrub_text(".-@b.com", empty_u).clean;      // non-alnum before '@'
+    #assert rr_scrub_text("a@-b.com", empty_u).clean;      // non-alnum after '@'
+    #assert rr_scrub_text("https://git/a@b.com", empty_u).clean; // URL path '/a@...'
+    #assert rr_scrub_text("/a@b.com", empty_u).clean;            // l == 1 with '/' at index 0
+    #assert rr_scrub_text("/ab@b.com", empty_u).clean;           // multi-char local-part walking back to '/' at index 0
+    #assert rr_scrub_text("/abc@b.com", empty_u).clean;          // 3-char local-part walking back by 1 each step to '/' at index 0
+    #assert !rr_scrub_text("/!abc@b.com", empty_u).clean;        // non-local '!' stops walk before '/', so 'abc@b.com' is caught
+    #assert rr_scrub_text("@a@b.com", empty_u).clean;            // l == 1 with '@' at index 0
+    #assert rr_scrub_text("@ab@c.de", empty_u).clean;            // l == 1 with '@' at index 0 and non-'@' at index 2
+    #assert rr_scrub_text("x@a@b.com", empty_u).clean;           // l == 2 with '@' at index 1
+    #assert !rr_scrub_text("a_b@c.de", empty_u).clean;           // multi-char local-part at l == 0
+    #assert rr_scrub_text("a@", empty_u).clean;                  // trailing '@' at end of string
+    #assert rr_scrub_text("a@cde", empty_u).clean;               // alpha-only domain with zero dots
+    #assert rr_scrub_text("a@b.", empty_u).clean;                // trailing dot at end of string
+    #assert rr_scrub_text("a@bcom", empty_u).clean;              // no dot in domain
+    #assert rr_scrub_text("a@b.1a", empty_u).clean;              // non-alpha at first char of TLD (last_dot + 1)
+    #assert rr_scrub_text("a@b.a1", empty_u).clean;              // non-alpha at second char of TLD
+    #assert rr_scrub_text("@@a@b.com", empty_u).clean;           // '@@' prefix
+    #assert rr_scrub_text("a@b.com/path", empty_u).clean;        // package/path suffix
+    #assert rr_scrub_text("a@b.com@x", empty_u).clean;           // trailing '@'
+
+    // Exact helper & boundary coverage (0-run, 1-char mismatch at index 0, exact Bearer 8-char, exact PEM window, exact max sizes)
+    #assert rr_match_at("abc", 0, "abc") && !rr_match_at("xbc", 0, "abc") && !rr_match_at("ab", 0, "abc");
+    #assert rr_count_token_run("!", 0) == 0 && rr_count_token_run("a_-!", 0) == 3;
+    #assert rr_count_alnum_run("_", 0) == 0 && rr_count_alnum_run("aZ9_", 0) == 3;
+    #assert rr_count_upper_alnum_run("a", 0) == 0 && rr_count_upper_alnum_run("AZ9a", 0) == 3;
+    #assert rr_count_bearer_run(" ", 0) == 0 && rr_count_bearer_run("a.~+/ ", 0) == 5;
+    #assert !rr_has_email_at("@b.co", 0) && !rr_has_email_at("a@", 1) && rr_has_email_at("a@b.co", 1);
+    #assert rr_MatchPrivKeyTail("PRIVATE KEY", 0) && !rr_MatchPrivKeyTail("PRIVATE KE", 0);
+    #assert rr_MatchPrivKeyTail("012345678901234567890PRIVATE KEY", 0);  // 21 + 11 == 32 (exact window limit)
+    #assert !rr_MatchPrivKeyTail("0123456789012345678901PRIVATE KEY", 0); // 22 + 11 == 33 (1 past window)
+    #assert rr_scrub_text("-----BEGIN PRIVATE KEY", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("-----BEGIN XPRIVATE KEY", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("Bearer 12345678", empty_u).reason == RrScrubReason.api_token;
+    #assert rr_scrub_text("Bearer 1234567", empty_u).clean;
+    #assert rr_scrub_text("Bearer  12345678", empty_u).clean; // space at i + 7 gives 0 bearer run
+
+    bad1 := rr_scrub_text("hi", "a");
+    #assert !bad1.clean && bad1.reason == RrScrubReason.bad_input && bad1.offset == 0;
+    u128: [128] u8; for i: 0..<128 { u128[i] = 'z'; }
+    #assert rr_scrub_text("clean", cast(string) u128[..]).clean;
+    max_t: [262144] u8;
+    for i: 0..<262144 { max_t[i] = 'x'; }
+    #assert rr_scrub_text(cast(string) max_t[..], empty_u).clean;
+    big_t: [262145] u8;
+    #assert rr_scrub_text(cast(string) big_t[..], empty_u).reason == RrScrubReason.bad_input;
+}
+
+#forall "scrubber character classes match exact ASCII specifications across all 256 byte values" b: 0..<256 {
+    c := cast(u8) b;
+    want_alpha := (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+    want_digit := b >= 48 && b <= 57;
+    want_upper := (b >= 65 && b <= 90) || want_digit;
+    want_alnum := want_alpha || want_digit;
+    want_tok   := want_alnum || b == 95 || b == 45;
+    want_br    := want_tok || b == 46 || b == 126 || b == 43 || b == 47;
+    want_em    := want_alnum || b == 46 || b == 95 || b == 37 || b == 43 || b == 45;
+    #assert rr_is_alpha(c) == want_alpha;
+    #assert rr_is_alnum(c) == want_alnum;
+    #assert rr_is_upper_alnum(c) == want_upper;
+    #assert rr_is_token_body(c) == want_tok;
+    #assert rr_is_bearer_body(c) == want_br;
+    #assert rr_is_email_local(c) == want_em;
+}

@@ -238,22 +238,63 @@ psionic_coax_trust() {
     idx=$((idx + 1))
   done
 
+  local gate_repo_phys gate_repo_log
+  gate_repo_phys="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+  gate_repo_log="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
   if [[ ${#part_files[@]} -eq 1 ]]; then
-    python3 - "${part_files[0]}" <<'PY'
-import json, sys
-doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    python3 - "${part_files[0]}" "$trust_file.tmp.$$" "$gate_repo_phys" "$gate_repo_log" <<'PY'
+import json, os, sys
+src_path, out_path, repo_phys, repo_log = sys.argv[1:5]
+prefixes = []
+for p in (os.path.realpath(repo_phys), repo_phys, repo_log):
+    p = p.rstrip("/")
+    if p and (p + "/") not in prefixes:
+        prefixes.append(p + "/")
+def rel_paths(x):
+    if isinstance(x, str):
+        for pref in prefixes:
+            if x.startswith(pref):
+                return x[len(pref):]
+        return x
+    if isinstance(x, list):
+        return [rel_paths(v) for v in x]
+    if isinstance(x, dict):
+        return {rel_paths(k): rel_paths(v) for k, v in x.items()}
+    return x
+doc = rel_paths(json.load(open(src_path, "r", encoding="utf-8")))
 assert doc.get("schema") == "coax.trust.v1", f"expected coax.trust.v1, got {doc.get('schema')!r}"
+with open(out_path, "w", encoding="utf-8") as out_fp:
+    json.dump(doc, out_fp, separators=(",", ":"))
+    out_fp.write("\n")
 PY
-    mv "${part_files[0]}" "$trust_file"
+    mv "$trust_file.tmp.$$" "$trust_file"
     rm -rf "$tmp_dir"
     return 0
   fi
 
-  python3 - "$trust_file.tmp.$$" "${part_files[@]}" <<'PY'
-import json, sys
+  python3 - "$trust_file.tmp.$$" "$gate_repo_phys" "$gate_repo_log" "${part_files[@]}" <<'PY'
+import json, os, sys
 
-out_path = sys.argv[1]
-docs = [json.load(open(p, "r", encoding="utf-8")) for p in sys.argv[2:]]
+out_path, repo_phys, repo_log = sys.argv[1:4]
+prefixes = []
+for p in (os.path.realpath(repo_phys), repo_phys, repo_log):
+    p = p.rstrip("/")
+    if p and (p + "/") not in prefixes:
+        prefixes.append(p + "/")
+def rel_paths(x):
+    if isinstance(x, str):
+        for pref in prefixes:
+            if x.startswith(pref):
+                return x[len(pref):]
+        return x
+    if isinstance(x, list):
+        return [rel_paths(v) for v in x]
+    if isinstance(x, dict):
+        return {rel_paths(k): rel_paths(v) for k, v in x.items()}
+    return x
+
+docs = [rel_paths(json.load(open(p, "r", encoding="utf-8"))) for p in sys.argv[4:]]
 for d in docs:
     assert d.get("schema") == "coax.trust.v1", f"expected coax.trust.v1, got {d.get('schema')!r}"
 
@@ -354,4 +395,40 @@ psionic_copy_trust_receipt() {
   for dst in "$@"; do
     cp -f "$src" "$dst"
   done
+}
+
+psionic_sha256_file() {
+  local target="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print $1}'
+  else
+    sha256sum "$target" | awk '{print $1}'
+  fi
+}
+
+psionic_verify_clean_pin_checkout() {
+  local repo_dir="$1"
+  local coax_bin="$2"
+  if git -C "$repo_dir" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    echo "psionic_verify_clean_pin_checkout: release build requires detached HEAD at tagged commit" >&2
+    return 1
+  fi
+  local dirty
+  dirty="$(git -C "$repo_dir" status --porcelain 2>/dev/null || echo "ERR")"
+  if [[ -n "$dirty" ]]; then
+    echo "psionic_verify_clean_pin_checkout: dirty worktree refused for release build" >&2
+    return 1
+  fi
+  local git_sha coax_sha coax_wt_sha comp_sha
+  git_sha="$(git -C "$repo_dir" rev-parse HEAD)"
+  coax_sha="$(git -C "$repo_dir" rev-parse HEAD:vendor/coax)"
+  if coax_wt_sha="$(git -C "$repo_dir/vendor/coax" rev-parse HEAD 2>/dev/null)"; then
+    if [[ "$coax_wt_sha" != "$coax_sha" ]]; then
+      echo "psionic_verify_clean_pin_checkout: vendor/coax HEAD ($coax_wt_sha) != pinned gitlink ($coax_sha)" >&2
+      return 1
+    fi
+  fi
+  comp_sha="$(psionic_sha256_file "$coax_bin")"
+  printf '{"detached_head":true,"git_commit":"%s","coax_submodule_sha":"%s","compiler_sha256":"%s"}\n' \
+    "$git_sha" "$coax_sha" "$comp_sha"
 }
