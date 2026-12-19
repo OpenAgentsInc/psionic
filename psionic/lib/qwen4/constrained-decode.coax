@@ -1872,7 +1872,7 @@ q4_tt_add_structure :: (
     end_tag: string
 ) -> int #export_c #effects(all) {
     if sc.count < 1 || !sc[0].valid || sc[0].kind != Q4TT_KIND_STRUCT_TAG { return -1; }
-    if begin_tag.count <= 0 || sc[0].n_structs >= Q4TT_MAX_STRUCTS { return -1; } // mutant: equivalent (string.count >= 0)
+    if begin_tag.count <= 0 || end_tag.count <= 0 || sc[0].n_structs >= Q4TT_MAX_STRUCTS { return -1; } // mutant: equivalent (string.count >= 0)
     js_v: [1] JsSchema;
     js_v[0] = sc[0].js;
     nid := q4tt_compile_js_sub(js_v[..], schema_json);
@@ -1938,6 +1938,16 @@ q4tt_enter_struct_schema :: (sc: [] Q4ToolTagSchema, st: [] Q4ToolTagState, sidx
     st[0].active_struct = sidx;
     q4tt_reset_js_node(st, cast(int) sc[0].structs[sidx].js_node);
     st[0].phase = Q4TT_PH_ST_SCHEMA;
+}
+
+q4tt_val_str_step_ascii :: (prog: int, b: u8) -> int #effects(all) {
+    nc := q4tt_kmp_step("\n</parameter>", prog & 15, b);
+    if nc == 13 { return -2; }
+    np := q4tt_kmp_step("</parameter>", (prog >> 4) & 15, b);
+    nf := q4tt_kmp_step("</function>", (prog >> 8) & 15, b);
+    nt := q4tt_kmp_step("</tool_call>", (prog >> 12) & 15, b);
+    if np == 12 || nf == 11 || nt == 12 { return -1; }
+    return nc | (np << 4) | (nf << 8) | (nt << 12);
 }
 
 q4tt_step_byte :: (sc: [] Q4ToolTagSchema, st: [] Q4ToolTagState, b: u8) -> bool #effects(all) {
@@ -2211,11 +2221,14 @@ q4tt_step_byte :: (sc: [] Q4ToolTagSchema, st: [] Q4ToolTagState, b: u8) -> bool
             return true;
         }
         if b < 0x20 && b != '\t' && b != '\n' && b != '\r' { return false; }
-        st[0].sub_prog = q4tt_kmp_step("\n</parameter>\n", st[0].sub_prog, b);
-        if st[0].sub_prog == 14 {
-            st[0].phase = Q4TT_PH_XML_AFTER_PARAM;
-            st[0].sub_prog = 0;
+        nxt := q4tt_val_str_step_ascii(st[0].sub_prog, b);
+        if nxt == -1 { return false; }
+        if nxt == -2 {
+            st[0].phase = Q4TT_PH_XML_CLOSE_PARAM;
+            st[0].sub_prog = 13;
+            return true;
         }
+        st[0].sub_prog = nxt;
         return true;
     }
 
@@ -2336,7 +2349,7 @@ q4tt_step_byte :: (sc: [] Q4ToolTagSchema, st: [] Q4ToolTagState, b: u8) -> bool
             }
             return false;
         }
-        if end_s.count > 0 && b == end_s[0] && js_can_finish(js_v[..], st_v[..]) {
+        if b == end_s[0] && js_can_finish(js_v[..], st_v[..]) {
             if end_s.count == 1 {
                 st[0].calls_completed += 1;
                 q4tt_enter_post_think(sc, st, true);
@@ -2348,10 +2361,6 @@ q4tt_step_byte :: (sc: [] Q4ToolTagSchema, st: [] Q4ToolTagState, b: u8) -> bool
         }
         if !js_step_byte(js_v[..], st_v[..], b) { return false; }
         st[0].js_st = st_v[0];
-        if st[0].js_st.done && end_s.count == 0 {
-            st[0].calls_completed += 1;
-            q4tt_enter_post_think(sc, st, true);
-        }
         return true;
     }
 
@@ -3699,13 +3708,14 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     #assert cast(string) jbuf[0..<nj3] == "rue;" && st2[0].calls_completed == 1 && q4_tt_can_finish(sc2[..], st2[..]) == 1;
     #assert q4_tt_step(sc2[..], st2[..], "@@") == 0; // stop_after_first!
 
-    // Empty end_tag + tool_choice = NONE + non-strict allow_extra tool
+    // Empty end_tag fails closed; 1-byte end_tag + tool_choice = NONE + non-strict allow_extra tool
     sc3: [1] Q4ToolTagSchema;
     st3: [1] Q4ToolTagState;
     #assert q4_tt_init(sc3[..], st3[..], Q4TT_KIND_STRUCT_TAG, Q4TT_TC_AUTO, true, false) == 1;
     #assert q4_tt_add_trigger(sc3[..], "$") == 0;
-    #assert q4_tt_add_structure(sc3[..], "$", "{\"type\":\"boolean\"}", "") == 0;
-    #assert q4_tt_step(sc3[..], st3[..], "ok=$false!") == 1 && st3[0].calls_completed == 1;
+    #assert q4_tt_add_structure(sc3[..], "$", "{\"type\":\"boolean\"}", "") == -1;
+    #assert q4_tt_add_structure(sc3[..], "$", "{\"type\":\"boolean\"}", "$") == 0;
+    #assert q4_tt_step(sc3[..], st3[..], "ok=$false$!") == 1 && st3[0].calls_completed == 1;
 
     sc_none: [1] Q4ToolTagSchema;
     st_none: [1] Q4ToolTagState;
@@ -3888,12 +3898,14 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     #assert q4_tt_add_param(sc_st_cap[..], 0, "p", 0, false, "") == -1;
     #assert q4_tt_add_structure(sc_st_cap[0..<0], "<a>", "{}", "</a>") == -1;
     #assert q4_tt_add_structure(sc_st_cap[..], "", "{}", "</a>") == -1;
+    #assert q4_tt_add_structure(sc_st_cap[..], "<a>", "{}", "") == -1;
     #assert q4_tt_add_structure(sc_st_cap[..], "<a>", "bad", "</a>") == -1;
     #assert q4_tt_add_trigger(sc_st_cap[0..<0], "<a>") == -1;
     #assert q4_tt_add_trigger(sc_st_cap[..], "") == -1;
     big1025: [1025] u8;
     for k: 0..<1025 { big1025[k] = 'a'; }
-    #assert q4_tt_add_structure(sc_st_cap[..], cast(string) big1025[..], "{}", "") == -1;
+    #assert q4_tt_add_structure(sc_st_cap[..], cast(string) big1025[..], "{}", ">") == -1;
+    #assert q4_tt_add_structure(sc_st_cap[..], "<a>", "{}", cast(string) big1025[..]) == -1;
     for s: 0..<16 {
         sb: [2] u8; sb[0] = '<'; sb[1] = cast,trunc(u8) ('a' + s);
         #assert q4_tt_add_structure(sc_st_cap[..], cast(string) sb[..], "{}", ">") == s;
@@ -3904,7 +3916,7 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     sc_st_po: [1] Q4ToolTagSchema;
     #assert q4_tt_init(sc_st_po[..], st_cap[..], Q4TT_KIND_STRUCT_TAG, Q4TT_TC_AUTO, true, false) == 1;
     sc_st_po[0].pool_used = Q4TT_POOL_CAP - 3;
-    #assert q4_tt_add_structure(sc_st_po[..], "abcd", "{}", "") == -1;
+    #assert q4_tt_add_structure(sc_st_po[..], "abcd", "{}", ">") == -1;
     #assert q4_tt_add_structure(sc_st_po[..], "ab", "{}", "cd") == -1;
     #assert q4_tt_add_trigger(sc_st_po[..], "abcd") == -1;
 
@@ -3947,7 +3959,7 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     t_ws[0] = st_x[0]; #assert !q4tt_step_byte(sc_x[..], t_ws[..], 0xFF); // bad UTF-8 lead
     t_ws[0] = st_x[0]; #assert q4tt_step_byte(sc_x[..], t_ws[..], 0xC3) && !q4tt_step_byte(sc_x[..], t_ws[..], 'x'); // bad UTF-8 cont
     // Multi-byte UTF-8 resets sub_prog partial match!
-    #assert q4_tt_step(sc_x[..], st_x[..], "\n</") == 1 && st_x[0].sub_prog == 3;
+    #assert q4_tt_step(sc_x[..], st_x[..], "\n</") == 1 && st_x[0].sub_prog != 0;
     #assert q4tt_step_byte(sc_x[..], st_x[..], 0xC3) && st_x[0].sub_prog == 0 && q4tt_step_byte(sc_x[..], st_x[..], 0xA9);
     #assert q4_tt_step(sc_x[..], st_x[..], "\n</parameter>\n") == 1 && st_x[0].phase == Q4TT_PH_XML_AFTER_PARAM;
 
@@ -4060,11 +4072,11 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     #assert q4_tt_step(sc_d[..], st_d[..], "<tool_call>\n<function=deep_fn>\n<parameter=unk_str>\nr>\n") == 1;
     #assert st_d[0].phase == Q4TT_PH_XML_VAL_STR;
     #assert q4_tt_step(sc_d[..], st_d[..], cast(string) del_str[..]) == 1;
-    // After 2-byte UTF-8, `"</parameter>\n"` WITHOUT leading `'\n'` must NOT close `VAL_STR` (`sub_prog` was reset to 0 on UTF-8)!
-    #assert q4_tt_step(sc_d[..], st_d[..], "\n") == 1 && st_d[0].sub_prog == 1;
+    // After 2-byte UTF-8, `"</parameter>"` WITHOUT leading `'\n'` is rejected as raw `</parameter>` (`sub_prog` was reset to 0 on UTF-8 rather than closing `VAL_STR`)!
+    #assert q4_tt_step(sc_d[..], st_d[..], "\n") == 1 && (st_d[0].sub_prog & 15) == 1;
     #assert q4tt_step_byte(sc_d[..], st_d[..], 0xC3) && q4tt_step_byte(sc_d[..], st_d[..], 0xA9);
-    #assert q4_tt_step(sc_d[..], st_d[..], "</parameter>\n") == 1 && st_d[0].phase == Q4TT_PH_XML_VAL_STR;
-    // Leave incomplete UTF-8? No, close cleanly, then test `obj_ext` with nested extra object `{"u":{"k":1}}`!
+    t_u8: [1] Q4ToolTagState; t_u8[0] = st_d[0];
+    #assert q4_tt_step(sc_d[..], t_u8[..], "</parameter>") == 0;
     #assert q4_tt_step(sc_d[..], st_d[..], "\n</parameter>\n<parameter=obj_ext>\n{\"u\":{\"k\":1}}\n</parameter>\n</function>\n</tool_call>") == 1;
     #assert q4_tt_can_finish(sc_d[..], st_d[..]) == 1;
 
@@ -4142,7 +4154,7 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     // Starts with `<t` (`think_prog` reaches 2), closes 1-byte `>` on root int (`2365` `after_call = true`): if `at_turn_start`/`think_prog` not reset, `hink>` would enter THINK instead of failing DONE_SINGLE!
     #assert q4_tt_step(sc_st2[..], st_st2[..], "<t7>") == 1 && st_st2[0].phase == Q4TT_PH_DONE_SINGLE;
     #assert q4_tt_step(sc_st2[..], st_st2[..], "h") == 0;
-    // Also test 1-byte `end` after `done == true` (`2348`), multi-byte `end` (`2387`), and 0-byte `end` (`2376`) with `!parallel_tool_calls`!
+    // Also test 1-byte `end` after `done == true`, multi-byte `end`, and empty `end` refusal with `!parallel_tool_calls`!
     #assert q4_tt_init(sc_st2[..], st_st2[..], Q4TT_KIND_STRUCT_TAG, Q4TT_TC_AUTO, false, false) == 1;
     _ = q4_tt_add_trigger(sc_st2[..], "<t");
     _ = q4_tt_add_structure(sc_st2[..], "<t", "{\"type\":\"boolean\"}", ">");
@@ -4152,9 +4164,7 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     _ = q4_tt_add_structure(sc_st2[..], "<t", "{\"type\":\"boolean\"}", ">>");
     #assert q4_tt_step(sc_st2[..], st_st2[..], "<ttrue>>") == 1 && st_st2[0].phase == Q4TT_PH_DONE_SINGLE;
     #assert q4_tt_init(sc_st2[..], st_st2[..], Q4TT_KIND_STRUCT_TAG, Q4TT_TC_AUTO, false, false) == 1;
-    _ = q4_tt_add_trigger(sc_st2[..], "<t");
-    _ = q4_tt_add_structure(sc_st2[..], "<t", "{\"type\":\"boolean\"}", "");
-    #assert q4_tt_step(sc_st2[..], st_st2[..], "<ttrue") == 1 && st_st2[0].phase == Q4TT_PH_DONE_SINGLE;
+    #assert q4_tt_add_structure(sc_st2[..], "<t", "{\"type\":\"boolean\"}", "") == -1;
 
     // Trigger disambiguation (`xab` len 3 vs `ab` len 2 vs `zabc` partial len 2 on `"ab"`, plus `trig_lens` reset on `after_call`, plus `ST_BEGIN` `exact_s == 0 && longer_s > 0` and invalid JSON / premature end in `ST_SCHEMA`)
     sc_st3: [1] Q4ToolTagSchema;
@@ -4214,11 +4224,11 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     tw[0] = st_f[0]; #assert q4_tt_step(sc_f[..], tw[..], "<tool_call>\n<function=t_obj>\n<parameter=>") == 0;
     #assert q4_tt_step(sc_f[..], st_f[..], "<tool_call>\n<function=t_obj>\n<parameter=o>\n{}\n</parameter>\n<parameter=u>\nplain\n</parameter>\n</function>\n</tool_call>") == 1;
 
-    // 1-char param `x`, `VAL_STR` `sub_prog = 0` on `</parameter>\n` without leading `\n`, `0x80` invalid UTF-8 lead, and `<parameter=a>` proper-prefix rejection at `'>'`!
+    // 1-char param `x`, `VAL_STR` rejects raw `</parameter>` without leading `\n`, `0x80` invalid UTF-8 lead, and `<parameter=a>` proper-prefix rejection at `'>'`!
     #assert q4_tt_reset(sc_f[..], st_f[..], false) == 1;
     #assert q4_tt_step(sc_f[..], st_f[..], "<tool_call>\n<function=t_p>\n<parameter=x>\n") == 1 && st_f[0].phase == Q4TT_PH_XML_VAL_STR;
     tw[0] = st_f[0]; #assert !q4tt_step_byte(sc_f[..], tw[..], 0x80);
-    #assert q4_tt_step(sc_f[..], st_f[..], "</parameter>\n") == 1 && st_f[0].phase == Q4TT_PH_XML_VAL_STR;
+    tw[0] = st_f[0]; #assert q4_tt_step(sc_f[..], tw[..], "</parameter>\n") == 0;
     #assert q4_tt_step(sc_f[..], st_f[..], "\n</parameter>\n") == 1 && st_f[0].phase == Q4TT_PH_XML_AFTER_PARAM;
     tw[0] = st_f[0]; #assert q4_tt_step(sc_f[..], tw[..], "<parameter=a>") == 0; // `"a"` is prefix of `"ab"`, not declared!
 
@@ -4247,4 +4257,54 @@ q4cm_accepts :: (raw_code: bool, text: string) -> bool #effects(all) {
     _ = q4_tt_add_structure(sc_ov2[..], "@q", "{\"type\":\"boolean\"}", "!");
     #assert q4_tt_step(sc_ov2[..], st_ov2[..], "@q") == 1 && st_ov2[0].phase == Q4TT_PH_ST_BEGIN;
     #assert q4_tt_jump_forward(sc_ov2[..], st_ov2[..], jb[..], 64) == 0;
+}
+
+#test "Q4ToolTagState: rejects XML delimiter smuggling in Q4TT_PH_XML_VAL_STR and empty structural_tag end_tag" {
+    sc: [1] Q4ToolTagSchema;
+    st: [1] Q4ToolTagState;
+    jb: [128] u8;
+    #assert q4_tt_init(sc[..], st[..], Q4TT_KIND_XML, Q4TT_TC_AUTO, false, false) == 1;
+    ti := q4_tt_add_tool(sc[..], "write_file", true, false, true);
+    #assert ti == 0;
+    #assert q4_tt_add_param(sc[..], ti, "content", Q4TT_PK_STRING, true, "{\"type\":\"string\"}") == 0;
+    #assert q4_tt_add_param(sc[..], ti, "path", Q4TT_PK_STRING, true, "{\"type\":\"string\"}") == 1;
+
+    // Challenger Reproducer A: `\n</parameter> \n` undeclared parameter injection MUST be rejected!
+    rep_a := "<tool_call>\n<function=write_file>\n<parameter=content>\nhi\n</parameter> \n<parameter=evil_extra>\npwned\n</parameter>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>";
+    #assert q4_tt_step(sc[..], st[..], rep_a) == 0;
+
+    // `\n</parameter>\r\n` trailing CR after `</parameter>` MUST ALSO be rejected!
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\nhi\n</parameter>\r\n") == 0;
+
+    // Challenger Reproducer B: `\n</function>\n</tool_call>` inside string value MUST be rejected!
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    rep_b := "<tool_call>\n<function=write_file>\n<parameter=content>\nhello\n</function>\n</tool_call>\nworld\n</parameter>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>";
+    #assert q4_tt_step(sc[..], st[..], rep_b) == 0;
+
+    // Raw `</parameter>`, `</function>`, and `</tool_call>` anywhere inside `Q4TT_PH_XML_VAL_STR` (even without leading `\n`) MUST be rejected!
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\nhello</parameter>") == 0;
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\nhello\r</parameter>") == 0;
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\nhello</function>") == 0;
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\nhello</tool_call>") == 0;
+
+    // Benign partial tag prefixes (`</parameteX`, `</functioX`, `</tool_calX`) inside string values remain allowed,
+    // and closing on `\n</parameter>` enters `Q4TT_PH_XML_CLOSE_PARAM` (`sub_prog == 13`) which jump-forwards `\n<parameter=path>\n`!
+    #assert q4_tt_reset(sc[..], st[..], false) == 1;
+    #assert q4_tt_step(sc[..], st[..], "<tool_call>\n<function=write_file>\n<parameter=content>\n</parameteX </functioX </tool_calX\n</parameter>") == 1;
+    #assert st[0].phase == Q4TT_PH_XML_CLOSE_PARAM && st[0].sub_prog == 13;
+    nj := q4_tt_jump_forward(sc[..], st[..], jb[..], 128);
+    #assert cast(string) jb[0..<nj] == "\n<parameter=path>\n";
+    #assert q4_tt_step(sc[..], st[..], "a.txt\n</parameter>\n</function>\n</tool_call>") == 1;
+    #assert q4_tt_can_finish(sc[..], st[..]) == 1;
+
+    // Empty `end_tag == ""` in `q4_tt_add_structure` fails closed (`-1`)!
+    sc_st: [1] Q4ToolTagSchema;
+    st_st: [1] Q4ToolTagState;
+    #assert q4_tt_init(sc_st[..], st_st[..], Q4TT_KIND_STRUCT_TAG, Q4TT_TC_AUTO, true, false) == 1;
+    #assert q4_tt_add_structure(sc_st[..], "<tag>", "{\"type\":\"object\"}", "") == -1 && sc_st[0].n_structs == 0;
 }

@@ -582,4 +582,19 @@ int      qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
                                   const int32_t *req_tokens, int req_n_tokens,
                                   int *out_restored_tokens);
 
+typedef struct {
+    int valid;
+    int anchor_slot;
+    int full_kv_delta;
+    int swa_delta;
+    int gdn_slot_delta;
+    int swa_floor;
+} Qwen4PrefixLockReceipt;
+
+void     qwen4_session_set_hybrid_ckpt_level(Qwen4Session *s, int level);
+void     qwen4_session_set_next_save_kind(Qwen4Session *s, int is_fork, int is_endpoint);
+void     qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fence);
+Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens);
+int      qwen4_prefix_unlock(Qwen4Session *s, Qwen4PrefixLockReceipt receipt);
+
 #endif /* PSIONIC_QWEN4_ENGINE_H */

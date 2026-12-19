@@ -197,6 +197,7 @@ coax_t_S_Digest S_hash(coax_string input);
 
 typedef struct {
     int      valid;
+    int      pin_refs;
     uint8_t  id[32];
     char     hex[65];
     int64_t  disk_bytes;
@@ -1653,8 +1654,8 @@ static void l3_evict_lru_blocks_locked(PsionicL3Store *store,
         int64_t u_arr[L3_MAX_BLOCKS_IDX];
         for (int i = 0; i < L3_MAX_BLOCKS_IDX; i++) {
             v_arr[i] = (store->blocks[i].valid != 0);
-            p_arr[i] = false;
-            if (v_arr[i] && pinned_ids) {
+            p_arr[i] = (v_arr[i] && store->blocks[i].pin_refs > 0);
+            if (v_arr[i] && !p_arr[i] && pinned_ids) {
                 for (int p = 0; p < n_pinned; p++) {
                     if (memcmp(store->blocks[i].id, pinned_ids + (size_t)p * 32u, 32) == 0) {
                         p_arr[i] = true;
@@ -2315,6 +2316,478 @@ int psionic_l3_restore(PsionicL3Store *store,
                                      tenant_enc_key32, cache_prompt, req_tokens, req_n_tokens,
                                      io_now_epoch_sec, prepare_block_fn, finish_block_fn,
                                      apply_sidecar_fn, engine_ctx, NULL, out_restored_tokens);
+}
+
+struct PsionicL3AsyncRestore {
+    PsionicL3Store            *store;
+    int                        n_blocks;
+    int                        n_tokens;
+    int                        bslots[PSIONIC_L3_MAX_CHAIN_BLOCKS];
+    uint8_t                    block_ids[PSIONIC_L3_MAX_CHAIN_BLOCKS][32];
+    char                       bpaths[PSIONIC_L3_MAX_CHAIN_BLOCKS][1400];
+    PsionicL3MutSpan           spans[PSIONIC_L3_MAX_CHAIN_BLOCKS][PSIONIC_L3_MAX_FENCE_LAYERS];
+    size_t                     n_spans[PSIONIC_L3_MAX_CHAIN_BLOCKS];
+    uint64_t                   quant_profile;
+    int                        encrypt;
+    int                        has_tenant_key;
+    uint8_t                    tenant_key32[32];
+    uint64_t                   tenant_salt_id;
+    PsionicL3FinishBlockLoadFn finish_block_fn;
+    void                      *engine_ctx;
+    PsionicLayerDoneCounter   *io_fence;
+    struct timeval             t0;
+    uint64_t                   bytes_read;
+    int                        rc;
+    int                        threaded;
+#ifndef _WIN32
+    pthread_t                  thr;
+#endif
+};
+
+static void l3_zero_all_job_spans(PsionicL3AsyncRestore *job) {
+    for (int k = 0; k < job->n_blocks; k++) {
+        l3_zero_mut_spans(job->spans[k], job->n_spans[k]);
+    }
+}
+
+static void *l3_async_restore_worker_main(void *varg) {
+    PsionicL3AsyncRestore *job = (PsionicL3AsyncRestore *)varg;
+    const int fence_nl = job->io_fence ? psionic_layer_done_n_layers(job->io_fence) : 0;
+
+    if (!job->encrypt) {
+        int fds[PSIONIC_L3_MAX_CHAIN_BLOCKS];
+        off_t span_offs[PSIONIC_L3_MAX_CHAIN_BLOCKS][PSIONIC_L3_MAX_FENCE_LAYERS];
+        size_t max_n_spans = 0;
+        for (int k = 0; k < job->n_blocks; k++) fds[k] = -1;
+
+        for (int k = 0; k < job->n_blocks; k++) {
+            size_t want_payload = 0;
+            for (size_t s = 0; s < job->n_spans[k]; s++) {
+                if (job->spans[k][s].bytes > 0 && !job->spans[k][s].ptr) {
+                    for (int p = 0; p < k; p++) if (fds[p] >= 0) close(fds[p]);
+                    l3_zero_all_job_spans(job);
+                    if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+                    job->rc = PSIONIC_L3_ERR_IO;
+                    return NULL;
+                }
+                span_offs[k][s] = (off_t)L3_BLK_HDR_BYTES + (off_t)want_payload;
+                want_payload += job->spans[k][s].bytes;
+            }
+            if (job->n_spans[k] > max_n_spans) max_n_spans = job->n_spans[k];
+            uint64_t want_plain = (uint64_t)L3_BLK_HDR_BYTES + (uint64_t)want_payload;
+            int fd = open(job->bpaths[k], O_RDONLY
+#ifdef O_CLOEXEC
+                          | O_CLOEXEC
+#endif
+            );
+            if (fd < 0) {
+                for (int p = 0; p < k; p++) if (fds[p] >= 0) close(fds[p]);
+                l3_zero_all_job_spans(job);
+                if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+                job->rc = PSIONIC_L3_ERR_IO;
+                return NULL;
+            }
+            struct stat st;
+            uint8_t bhdr[L3_BLK_HDR_BYTES];
+            if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size != want_plain ||
+                l3_pread_full(fd, bhdr, sizeof(bhdr), 0) != (ssize_t)sizeof(bhdr) ||
+                memcmp(bhdr, L3_BLK_MAGIC, 8) != 0 ||
+                l3_get_u32_le(bhdr + 8) != 1u ||
+                l3_get_u64_le(bhdr + 16) != (uint64_t)want_payload ||
+                l3_get_u64_le(bhdr + 24) != job->quant_profile ||
+                memcmp(bhdr + 32, job->block_ids[k], 32) != 0) {
+                close(fd);
+                for (int p = 0; p < k; p++) if (fds[p] >= 0) close(fds[p]);
+                l3_zero_all_job_spans(job);
+                if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+                job->rc = PSIONIC_L3_ERR_IO;
+                return NULL;
+            }
+            fds[k] = fd;
+            job->bytes_read += (uint64_t)st.st_size;
+        }
+
+        /* Stream layer-major across all `n_blocks` so Layer 0 wakes as soon as its spans
+           complete across blocks `0 ..< n_blocks` while later layers continue streaming! */
+        for (size_t s = 0; s < max_n_spans; s++) {
+            for (int k = 0; k < job->n_blocks; k++) {
+                if (s < job->n_spans[k] && job->spans[k][s].bytes > 0) {
+                    if (l3_pread_full(fds[k], job->spans[k][s].ptr, job->spans[k][s].bytes,
+                                      span_offs[k][s]) != (ssize_t)job->spans[k][s].bytes) {
+                        for (int p = 0; p < job->n_blocks; p++) if (fds[p] >= 0) close(fds[p]);
+                        l3_zero_all_job_spans(job);
+                        if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+                        job->rc = PSIONIC_L3_ERR_IO;
+                        return NULL;
+                    }
+                }
+                if (job->io_fence && (int)s < fence_nl) {
+                    if (psionic_layer_done_complete_block(job->io_fence, (int)s, k) != 0) {
+                        for (int p = 0; p < job->n_blocks; p++) if (fds[p] >= 0) close(fds[p]);
+                        l3_zero_all_job_spans(job);
+                        psionic_layer_done_abort(job->io_fence);
+                        job->rc = PSIONIC_L3_ERR_IO;
+                        return NULL;
+                    }
+                }
+            }
+        }
+        if (job->io_fence) {
+            for (int rem_l = (int)max_n_spans; rem_l < fence_nl; rem_l++) {
+                for (int k = 0; k < job->n_blocks; k++) {
+                    if (psionic_layer_done_complete_block(job->io_fence, rem_l, k) != 0) {
+                        for (int p = 0; p < job->n_blocks; p++) if (fds[p] >= 0) close(fds[p]);
+                        l3_zero_all_job_spans(job);
+                        psionic_layer_done_abort(job->io_fence);
+                        job->rc = PSIONIC_L3_ERR_IO;
+                        return NULL;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < job->n_blocks; k++) {
+            if (fds[k] >= 0) close(fds[k]);
+            if (job->finish_block_fn && job->finish_block_fn(job->engine_ctx, k, job->n_tokens) != 0) {
+                for (int p = k + 1; p < job->n_blocks; p++) if (fds[p] >= 0) close(fds[p]);
+                l3_zero_all_job_spans(job);
+                if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+                job->rc = PSIONIC_L3_ERR_IO;
+                return NULL;
+            }
+        }
+        job->rc = PSIONIC_L3_OK;
+        return NULL;
+    }
+
+    for (int k = 0; k < job->n_blocks; k++) {
+        uint64_t bread = 0;
+        if (l3_read_block_into_spans(job->bpaths[k], job->block_ids[k], job->quant_profile,
+                                     1, job->has_tenant_key ? job->tenant_key32 : NULL,
+                                     job->tenant_salt_id, job->spans[k], job->n_spans[k],
+                                     k, job->io_fence, &bread) != 0) {
+            l3_zero_all_job_spans(job);
+            if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+            job->rc = PSIONIC_L3_ERR_IO;
+            return NULL;
+        }
+        job->bytes_read += bread;
+        if (job->finish_block_fn && job->finish_block_fn(job->engine_ctx, k, job->n_tokens) != 0) {
+            l3_zero_all_job_spans(job);
+            if (job->io_fence) psionic_layer_done_abort(job->io_fence);
+            job->rc = PSIONIC_L3_ERR_IO;
+            return NULL;
+        }
+    }
+    job->rc = PSIONIC_L3_OK;
+    return NULL;
+}
+
+int psionic_l3_restore_pipelined(PsionicL3Store *store,
+                                 const uint8_t model_sha32[32],
+                                 uint64_t quant_profile,
+                                 uint64_t tenant_salt_id,
+                                 const uint8_t tenant_enc_key32[32],
+                                 int cache_prompt,
+                                 const int32_t *req_tokens,
+                                 int req_n_tokens,
+                                 int64_t io_now_epoch_sec,
+                                 PsionicL3PrepareBlockLoadFn prepare_block_fn,
+                                 PsionicL3FinishBlockLoadFn finish_block_fn,
+                                 PsionicL3ApplySidecarFn apply_sidecar_fn,
+                                 void *engine_ctx,
+                                 PsionicLayerDoneCounter *io_fence,
+                                 PsionicL3AsyncRestore **out_async,
+                                 int *out_restored_tokens) {
+    if (out_async) *out_async = NULL;
+    if (out_restored_tokens) *out_restored_tokens = 0;
+    if (!store || !model_sha32 || !req_tokens || !apply_sidecar_fn || !out_async || !out_restored_tokens) {
+        if (io_fence) psionic_layer_done_abort(io_fence);
+        return PSIONIC_L3_REFUSE_SHAPE;
+    }
+
+    l3_mutex_lock(&store->mu);
+    int64_t adm = l3_admit_read(store->zdr_mode != 0, cache_prompt != 0, (int64_t)req_n_tokens);
+    if (adm != PSIONIC_L3_OK) {
+        if (adm == PSIONIC_L3_REFUSE_ZDR)      store->stats.refused_zdr++;
+        if (adm == PSIONIC_L3_REFUSE_NO_CACHE) store->stats.refused_no_cache++;
+        if (io_fence) psionic_layer_done_abort(io_fence);
+        l3_mutex_unlock(&store->mu);
+        return (int)adm;
+    }
+
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    int64_t now_s  = l3_effective_now_sec(io_now_epoch_sec);
+    int64_t now_ms = l3_now_ms();
+
+    l3_ensure_tenant_sidecars_parsed_locked(store, tenant_salt_id, tenant_enc_key32);
+    l3_try_stage_remote_prefix_locked(store, model_sha32, quant_profile, tenant_salt_id,
+                                      tenant_enc_key32, req_tokens, req_n_tokens);
+
+    bool    v_arr[L3_MAX_SIDECARS_IDX];
+    bool    bp_arr[L3_MAX_SIDECARS_IDX];
+    bool    hl_arr[L3_MAX_SIDECARS_IDX];
+    int64_t pos_arr[L3_MAX_SIDECARS_IDX];
+    int64_t cp_arr[L3_MAX_SIDECARS_IDX];
+    int64_t sq_arr[L3_MAX_SIDECARS_IDX];
+
+    for (int i = 0; i < L3_MAX_SIDECARS_IDX; i++) {
+        const L3SidecarEntry *e = &store->sidecars[i];
+        bool ok = (e->valid && e->parsed &&
+                   e->salt_id == tenant_salt_id &&
+                   e->quant_profile == quant_profile &&
+                   memcmp(e->model_sha32, model_sha32, 32) == 0);
+        if (ok && store->cache_ttl_sec > 0 && (now_s - e->created_sec) > store->cache_ttl_sec) {
+            ok = false;
+        }
+        if (ok) {
+            uint8_t verify_ids[PSIONIC_L3_MAX_CHAIN_BLOCKS * 32];
+            if (e->n_blocks > 0 &&
+                (psionic_l3_compute_chain_ids(model_sha32, quant_profile, tenant_salt_id,
+                                              e->tokens, e->n_blocks, verify_ids) != 0 ||
+                 memcmp(verify_ids, e->block_ids, (size_t)e->n_blocks * 32u) != 0)) {
+                ok = false;
+            }
+        }
+        v_arr[i]   = ok;
+        bp_arr[i]  = ok ? (l3_all_sidecar_blocks_present_locked(store, e) != 0) : false;
+        hl_arr[i]  = ok ? (e->has_logits != 0) : false;
+        pos_arr[i] = ok ? (int64_t)e->n_tokens : 0LL;
+        cp_arr[i]  = ok ? (int64_t)l3_common_prefix_tokens(e->tokens, e->n_tokens, req_tokens, req_n_tokens) : 0LL;
+        sq_arr[i]  = ok ? e->seq_order : 0LL;
+    }
+
+    coax_rv_bool c_v  = { v_arr,   L3_MAX_SIDECARS_IDX };
+    coax_rv_bool c_bp = { bp_arr,  L3_MAX_SIDECARS_IDX };
+    coax_rv_bool c_hl = { hl_arr,  L3_MAX_SIDECARS_IDX };
+    coax_rv_s64  c_ps = { pos_arr, L3_MAX_SIDECARS_IDX };
+    coax_rv_s64  c_cp = { cp_arr,  L3_MAX_SIDECARS_IDX };
+    coax_rv_s64  c_sq = { sq_arr,  L3_MAX_SIDECARS_IDX };
+    int64_t pick = l3_plan_restore(c_v, c_bp, c_hl, c_ps, c_cp, c_sq, (int64_t)req_n_tokens);
+    if (pick < 0 || pick >= L3_MAX_SIDECARS_IDX) {
+        if (io_fence) {
+            int nl = psionic_layer_done_n_layers(io_fence);
+            if (nl > 0) (void)psionic_layer_done_reset(io_fence, nl, 0);
+        }
+        l3_mutex_unlock(&store->mu);
+        return PSIONIC_L3_OK;
+    }
+
+    L3SidecarEntry *se = &store->sidecars[pick];
+    if (io_fence) {
+        int nl = psionic_layer_done_n_layers(io_fence);
+        if (nl <= 0 || psionic_layer_done_reset(io_fence, nl, se->n_blocks) != 0) {
+            psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_REFUSE_SHAPE;
+        }
+    }
+
+    char spath[1400];
+    snprintf(spath, sizeof(spath), "%s/%s", store->sidecars_dir, se->filename);
+
+    uint8_t *sid_payload = NULL;
+    size_t   sid_payload_len = se->payload_bytes;
+    uint64_t sid_bytes_read = 0;
+
+    if (store->encrypt_disk_cache) {
+        if (!tenant_enc_key32) {
+            if (io_fence) psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_ERR_IO;
+        }
+        uint8_t *plain = NULL;
+        size_t plain_len = 0;
+        if (psionic_open_file_v2_to_buf(spath, tenant_enc_key32, tenant_salt_id, &plain, &plain_len) != 0 ||
+            !plain || plain_len != se->payload_offset + se->payload_bytes) {
+            if (plain) { psionic_secure_zero(plain, plain_len); free(plain); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_ERR_IO;
+        }
+        if (sid_payload_len > 0) {
+            sid_payload = (uint8_t *)malloc(sid_payload_len);
+            if (!sid_payload) {
+                psionic_secure_zero(plain, plain_len);
+                free(plain);
+                if (io_fence) psionic_layer_done_abort(io_fence);
+                l3_mutex_unlock(&store->mu);
+                return PSIONIC_L3_ERR_IO;
+            }
+            memcpy(sid_payload, plain + se->payload_offset, sid_payload_len);
+        }
+        sid_bytes_read += (uint64_t)se->disk_bytes;
+        psionic_secure_zero(plain, plain_len);
+        free(plain);
+    } else {
+        int sfd = open(spath, O_RDONLY
+#ifdef O_CLOEXEC
+                       | O_CLOEXEC
+#endif
+        );
+        if (sfd < 0) {
+            if (io_fence) psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_ERR_IO;
+        }
+        if (sid_payload_len > 0) {
+            sid_payload = (uint8_t *)malloc(sid_payload_len);
+            if (!sid_payload ||
+                l3_pread_full(sfd, sid_payload, sid_payload_len, (off_t)se->payload_offset) != (ssize_t)sid_payload_len) {
+                free(sid_payload);
+                close(sfd);
+                if (io_fence) psionic_layer_done_abort(io_fence);
+                l3_mutex_unlock(&store->mu);
+                return PSIONIC_L3_ERR_IO;
+            }
+        }
+        close(sfd);
+        sid_bytes_read += (uint64_t)se->disk_bytes;
+    }
+
+    PsionicL3AsyncRestore *job = NULL;
+    if (se->n_blocks > 0) {
+        if (!prepare_block_fn || se->n_blocks > PSIONIC_L3_MAX_CHAIN_BLOCKS) {
+            if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_REFUSE_SHAPE;
+        }
+        job = (PsionicL3AsyncRestore *)calloc(1, sizeof(*job));
+        if (!job) {
+            if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+            if (io_fence) psionic_layer_done_abort(io_fence);
+            l3_mutex_unlock(&store->mu);
+            return PSIONIC_L3_ERR_IO;
+        }
+        job->store           = store;
+        job->n_blocks        = se->n_blocks;
+        job->n_tokens        = se->n_tokens;
+        job->quant_profile   = quant_profile;
+        job->encrypt         = store->encrypt_disk_cache;
+        job->has_tenant_key  = (tenant_enc_key32 != NULL) ? 1 : 0;
+        if (tenant_enc_key32) memcpy(job->tenant_key32, tenant_enc_key32, 32u);
+        job->tenant_salt_id  = tenant_salt_id;
+        job->finish_block_fn = finish_block_fn;
+        job->engine_ctx      = engine_ctx;
+        job->io_fence        = io_fence;
+        job->t0              = t0;
+
+        int pinned_k = 0;
+        for (int k = 0; k < se->n_blocks; k++) {
+            size_t n_msp = 0;
+            if (prepare_block_fn(engine_ctx, k, se->n_tokens,
+                                 job->spans[k], PSIONIC_L3_MAX_FENCE_LAYERS, &n_msp) != 0 ||
+                n_msp > PSIONIC_L3_MAX_FENCE_LAYERS) {
+                for (int p = 0; p < pinned_k; p++) store->blocks[job->bslots[p]].pin_refs--;
+                psionic_secure_zero(job->tenant_key32, sizeof(job->tenant_key32));
+                free(job);
+                if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+                if (io_fence) psionic_layer_done_abort(io_fence);
+                l3_mutex_unlock(&store->mu);
+                return PSIONIC_L3_ERR_IO;
+            }
+            job->n_spans[k] = n_msp;
+            const uint8_t *bid = se->block_ids + (size_t)k * 32u;
+            int bslot = l3_find_block_slot(store, bid);
+            if (bslot < 0) {
+                for (int p = 0; p < pinned_k; p++) store->blocks[job->bslots[p]].pin_refs--;
+                psionic_secure_zero(job->tenant_key32, sizeof(job->tenant_key32));
+                free(job);
+                if (sid_payload) { psionic_secure_zero(sid_payload, sid_payload_len); free(sid_payload); }
+                if (io_fence) psionic_layer_done_abort(io_fence);
+                l3_mutex_unlock(&store->mu);
+                return PSIONIC_L3_ERR_IO;
+            }
+            job->bslots[k] = bslot;
+            memcpy(job->block_ids[k], bid, 32u);
+            snprintf(job->bpaths[k], sizeof(job->bpaths[k]), "%s/%s.l3b",
+                     store->blocks_dir, store->blocks[bslot].hex);
+            store->blocks[bslot].last_used_ms = now_ms;
+            store->blocks[bslot].pin_refs++;
+            pinned_k++;
+        }
+    }
+
+    int app_rc = apply_sidecar_fn(engine_ctx, se->tokens, se->n_tokens, se->n_blocks,
+                                  se->has_logits, sid_payload, sid_payload_len);
+    if (sid_payload) {
+        psionic_secure_zero(sid_payload, sid_payload_len);
+        free(sid_payload);
+    }
+    if (app_rc != 0) {
+        if (job) {
+            for (int k = 0; k < job->n_blocks; k++) store->blocks[job->bslots[k]].pin_refs--;
+            psionic_secure_zero(job->tenant_key32, sizeof(job->tenant_key32));
+            free(job);
+        }
+        if (io_fence) psionic_layer_done_abort(io_fence);
+        l3_mutex_unlock(&store->mu);
+        return PSIONIC_L3_ERR_IO;
+    }
+
+    gettimeofday(&t1, NULL);
+    double elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (double)(t1.tv_usec - t0.tv_usec) / 1000.0;
+    *out_restored_tokens              = se->n_tokens;
+    store->stats.restores            += 1;
+    store->stats.hits_blocks         += (uint64_t)se->n_blocks;
+    store->stats.hits_tokens         += (uint64_t)se->n_tokens;
+    store->stats.bytes_read_total    += sid_bytes_read;
+    store->stats.last_restore_ms      = elapsed_ms;
+    store->stats.last_restored_tokens = se->n_tokens;
+    l3_mutex_unlock(&store->mu);
+
+    if (!job) {
+        return PSIONIC_L3_OK;
+    }
+
+#ifndef _WIN32
+    if (pthread_create(&job->thr, NULL, l3_async_restore_worker_main, job) == 0) {
+        job->threaded = 1;
+        *out_async = job;
+        return PSIONIC_L3_OK;
+    }
+#endif
+    (void)l3_async_restore_worker_main(job);
+    int sync_rc = psionic_l3_async_wait(job);
+    if (sync_rc != PSIONIC_L3_OK) {
+        *out_restored_tokens = 0;
+        return sync_rc;
+    }
+    return PSIONIC_L3_OK;
+}
+
+int psionic_l3_async_wait(PsionicL3AsyncRestore *async) {
+    if (!async) return PSIONIC_L3_OK;
+#ifndef _WIN32
+    if (async->threaded) {
+        (void)pthread_join(async->thr, NULL);
+        async->threaded = 0;
+    }
+#endif
+    if (async->store) {
+        struct timeval t1;
+        gettimeofday(&t1, NULL);
+        double elapsed_ms = (double)(t1.tv_sec - async->t0.tv_sec) * 1000.0 +
+                            (double)(t1.tv_usec - async->t0.tv_usec) / 1000.0;
+        l3_mutex_lock(&async->store->mu);
+        for (int k = 0; k < async->n_blocks; k++) {
+            int bs = async->bslots[k];
+            if (bs >= 0 && bs < L3_MAX_BLOCKS_IDX && async->store->blocks[bs].pin_refs > 0) {
+                async->store->blocks[bs].pin_refs--;
+            }
+        }
+        async->store->stats.bytes_read_total += async->bytes_read;
+        if (async->rc == PSIONIC_L3_OK) {
+            async->store->stats.last_restore_ms = elapsed_ms;
+        }
+        l3_mutex_unlock(&async->store->mu);
+    }
+    int rc = async->rc;
+    psionic_secure_zero(async->tenant_key32, sizeof(async->tenant_key32));
+    free(async);
+    return rc;
 }
 
 int psionic_l3_sync_default_salt_key(PsionicL3Store *store, uint8_t io_master_key32[32]) {

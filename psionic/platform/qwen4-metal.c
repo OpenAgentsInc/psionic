@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,7 +247,19 @@ typedef struct {
     size_t    kv_bytes_alloc;
     size_t    kp_bytes_alloc;
     size_t    logits_bytes_alloc;
+    int       has_gdn_ckpt;
+    int       is_fork;
+    int       is_endpoint;
+    int       lock_refs;
+    int       swa_lock_refs;
+    int       gdn_lock_refs;
 } Q4PrefixSnap;
+
+typedef struct {
+    Qwen4Session       *sess;
+    const Q4PrefixSnap *snap;
+    int                 sp;
+} Q4G2AsyncCtx;
 
 #define QWEN4_HARNESS_CKPTS 4
 #define QWEN4_GDN_ANAT_RING 5
@@ -1196,6 +1209,18 @@ struct Qwen4Session {
     int               local_kv_reserve_percent;
     int               l3_skip_dram_kv;
     int               is_slot_clone;
+    int               hybrid_ckpt_level;
+    int               next_save_hint_set;
+    int               next_save_is_fork;
+    int               next_save_is_endpoint;
+    int               l3_pipelined_in_apply;
+    PsionicLayerDoneCounter *load_fence;
+    int               load_fence_stride;
+    int               load_fence_armed;
+    PsionicL3AsyncRestore *l3_async_job;
+    pthread_t         g2_load_thr;
+    int               g2_load_active;
+    Q4G2AsyncCtx      g2_load_ctx;
 
     /* Optional chunk-by-chunk prefill progress callback */
     Qwen4PrefillProgressFn prefill_progress_cb;
@@ -3724,6 +3749,43 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     return PM_OK;
 }
 
+static int q4_qsa_fence_idx(const Qwen4Session *s, int qsa_slot) {
+    return (s->load_fence_stride == 3) ? (qsa_slot * 3 + 2) : qsa_slot;
+}
+
+static int q4_is_qsa_fence_ready(const Qwen4Session *s, int qsa_slot) {
+    if (!s || !s->load_fence_armed || !s->load_fence) return 1;
+    if (qsa_slot < 0 || qsa_slot >= s->n_qsa_all) return 1;
+    return psionic_layer_done_is_layer_ready(s->load_fence, q4_qsa_fence_idx(s, qsa_slot));
+}
+
+static PmStatus q4_wait_qsa_fence(Qwen4Session *s, int qsa_slot) {
+    if (!s || !s->load_fence_armed || !s->load_fence) return PM_OK;
+    if (qsa_slot < 0 || qsa_slot >= s->n_qsa_all) return PM_OK;
+    if (psionic_layer_done_wait_layer(s->load_fence, q4_qsa_fence_idx(s, qsa_slot), 30000) != 0) {
+        return PM_DEVICE;
+    }
+    return PM_OK;
+}
+
+static int q4_drain_load_fence(Qwen4Session *s) {
+    if (!s) return 0;
+    int rc = 0;
+    if (s->g2_load_active) {
+        (void)pthread_join(s->g2_load_thr, NULL);
+        s->g2_load_active = 0;
+    }
+    if (s->l3_async_job) {
+        if (psionic_l3_async_wait(s->l3_async_job) != PSIONIC_L3_OK) rc = -1;
+        s->l3_async_job = NULL;
+    }
+    if (s->load_fence_armed && s->load_fence) {
+        if (psionic_layer_done_wait_all(s->load_fence, 30000) != 0) rc = -1;
+    }
+    s->load_fence_armed = 0;
+    return rc;
+}
+
 static PmStatus encode_qsa_layer_kv_only(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L,
                                          int pos_base, int n_tok, PmBuffer mrope_buf, int64_t mrope_off) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
@@ -3742,6 +3804,9 @@ static PmStatus encode_qsa_layer_kv_only(Qwen4Session *s, PmBatch b, const Q4Lay
     st = encode_linear(s, b, &L->indexer_k_proj, s->cur_x_buf, 0, s->idx_k_raw, 0, n_tok, 0);
     if (st != PM_OK) return st;
     pm_barrier(b);
+
+    st = q4_wait_qsa_fence(s, L->qsa_slot);
+    if (st != PM_OK) return st;
 
     int64_t kv_cap_u16 = (int64_t)s->kv_cap_ctx * n_head_kv * (int64_t)q4_kv_head_u16(s->kv_mode);
     PmArg a_kv[17] = {
@@ -3829,6 +3894,9 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     st = encode_lora_flush_b(s, b, n_tok, lora_pend, n_lora_pend);
     if (st != PM_OK) return st;
     pm_barrier(b);
+
+    st = q4_wait_qsa_fence(s, L->qsa_slot);
+    if (st != PM_OK) return st;
 
     int64_t kv_cap_u16 = (int64_t)s->kv_cap_ctx * n_head_kv * (int64_t)q4_kv_head_u16(s->kv_mode);
     int64_t kp_cnt = (int64_t)s->kv_cap_blocks * 128;
@@ -7019,6 +7087,8 @@ static PmStatus encode_m5_layer_1_launch(Qwen4Session *s, PmBatch b, int il, int
         if (st != PM_OK) return st;
         pm_barrier(b);
     } else {
+        st = q4_wait_qsa_fence(s, L->qsa_slot);
+        if (st != PM_OK) return st;
         st = encode_m5_qsa_attn_1(s, b, L, pos_base, &qsa_splits);
         if (st != PM_OK) return st;
     }
@@ -7351,7 +7421,7 @@ static int run_trunk_chunk(Qwen4Session *s,
 #ifdef __OBJC__
     const char *use_icb_env = getenv("QWEN4_USE_ICB");
     const char *no_icb_env = getenv("QWEN4_NO_ICB");
-    const int can_icb = (!async_ple && n_tok == 1 && !has_ov && logits_mode == 1 && !save_verify_ring &&
+    const int can_icb = (!async_ple && !s->load_fence_armed && n_tok == 1 && !has_ov && logits_mode == 1 && !save_verify_ring &&
                          s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
                          !s->is_slot_clone && s->gdn_pend_fold_a == 0 && s->qsa_repool_nb == 0 &&
                          !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 &&
@@ -7540,7 +7610,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     int head_xn_ready = 0;
     int copied_h_batch = 0;
     int m5_output_hc_done = 0;
-    const int can_m5_fast_1 = (s->m5_mode && s->m5_chain_ready && !async_ple && n_tok == 1 && !save_verify_ring &&
+    const int can_m5_fast_1 = (s->m5_mode && s->m5_chain_ready && !async_ple && !s->load_fence_armed && n_tok == 1 && !save_verify_ring &&
                                start_il == 0 && s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
                                !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0);
     if (st == PM_OK && can_m5_fast_1) {
@@ -7592,6 +7662,33 @@ static int run_trunk_chunk(Qwen4Session *s,
         if (L->is_recurrent) {
             st = encode_gdn_layer(s, b, L, n_tok, save_verify_ring);
         } else {
+            if (s->load_fence_armed && !q4_is_qsa_fence_ready(s, L->qsa_slot)) {
+                /* Submit already-encoded recurrent/earlier layers to the GPU so they execute
+                   in parallel while the CPU waits on this QSA layer's load-back fence! */
+                uint64_t t_split = 0;
+                int sl_split = 0;
+                PmStatus sub_split = (t_b0 > 0)
+                                         ? pm_submit_async_after(b, t_b0, &t_split, &sl_split)
+                                         : pm_submit_async(b, &t_split, &sl_split);
+                b = NULL;
+                PmStatus w_fence = q4_wait_qsa_fence(s, L->qsa_slot);
+                double gs_part = 0.0;
+                PmStatus w_b0 = (t_b0 > 0) ? pm_wait_ticket(t_b0, sl_b0, &gs_part) : PM_OK;
+                t_b0 = 0;
+                PmStatus w_sp = (sub_split == PM_OK && t_split > 0) ? pm_wait_ticket(t_split, sl_split, &gs_part) : sub_split;
+                if (sub_split != PM_OK || w_b0 != PM_OK || w_sp != PM_OK || w_fence != PM_OK) {
+                    st = PM_DEVICE;
+                    break;
+                }
+                s->cur_x_bf16_ntok = 0;
+                s->cur_x_q8_ntok = 0;
+                s->gdn_q8_ntok = 0;
+                s->attn_q8_ntok = 0;
+                s->shexp_q8_ntok = 0;
+                s->hc_u_q8_ntok = 0;
+                st = pm_begin_concurrent_slot(&b, s->m4_slot++ & 1);
+                if (st != PM_OK) break;
+            }
             st = encode_qsa_layer(s, b, L, pos_base, n_tok, s->mrope_buf, 0);
         }
         if (st != PM_OK) break;
@@ -7690,10 +7787,15 @@ m5_after_trunk_loop:
             return -1;
         }
     } else {
-        if (st != PM_OK || pm_wait(b, &gs) != PM_OK) {
+        if (st != PM_OK || !b || pm_wait(b, &gs) != PM_OK) {
+            if (b && st != PM_OK) pm_abort(b);
             sess_err(s, "trunk forward failed at pos=%d n_tok=%d: %s", pos_base, n_tok, pm_log());
             return -1;
         }
+    }
+    if (s->load_fence_armed && q4_drain_load_fence(s) != 0) {
+        sess_err(s, "pipelined KV load-back failed at pos=%d", pos_base);
+        return -1;
     }
     if (s->dflash_ready && defer_df_1 && df_keep > 0) {
         s->dflash_pend_n += df_keep;
@@ -9618,6 +9720,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     }
     s->ple_prev[0] = -1;
     s->ple_prev[1] = -1;
+    s->hybrid_ckpt_level = 2;
     for (int i = 0; i < QWEN4_MAX_LAYERS; i++) s->dflash_tap_slot[i] = -1;
 
     emit_startup_status("Opening Metal GPU…", "Initializing Apple Silicon Metal 4 device");
@@ -10257,6 +10360,7 @@ static void free_snap(Q4PrefixSnap *sn) {
 
 void qwen4_session_close(Qwen4Session *s) {
     if (!s) return;
+    (void)q4_drain_load_fence(s);
     if (s->is_slot_clone) {
         qwen4_harness_ckpt_clear(s);
         for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
@@ -10279,6 +10383,7 @@ void qwen4_session_close(Qwen4Session *s) {
         return;
     }
     qwen4_session_unload_lora(s);
+    (void)q4_drain_load_fence(s);
     q4_icb_free_all(s);
     qwen4_harness_ckpt_clear(s);
     for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
@@ -10419,6 +10524,7 @@ void qwen4_session_close(Qwen4Session *s) {
 
 void ps_zero_slot_kv_and_act(Qwen4Session *s) {
     if (!s) return;
+    (void)q4_drain_load_fence(s);
     qwen4_harness_ckpt_clear(s);
     /* 1. Overwrite all QSA KV & indexer buffers via Metal GPU blit zero fill */
     for (int qi = 0; qi < s->n_qsa_all; qi++) {
@@ -10473,6 +10579,7 @@ void ps_zero_slot_kv_and_act(Qwen4Session *s) {
 
 void qwen4_session_reset(Qwen4Session *s) {
     if (!s) return;
+    (void)q4_drain_load_fence(s);
     if (s->zdr_mode) {
         ps_zero_slot_kv_and_act(s);
     } else if (s->live_tokens && s->live_len > 0) {
@@ -10555,6 +10662,7 @@ int qwen4_peek_argmax(const Qwen4Session *s, int32_t *out_tok) {
 
 static int ensure_kv_capacity(Qwen4Session *s, int needed_ctx) {
     if (!s || needed_ctx <= s->kv_cap_ctx) return 0;
+    if (q4_drain_load_fence(s) != 0) return -1;
     if (needed_ctx > s->max_ctx) return -1;
     int new_cap = ((needed_ctx + QWEN4_KV_PAGE_TOKENS - 1) / QWEN4_KV_PAGE_TOKENS) * QWEN4_KV_PAGE_TOKENS;
     if (new_cap < QWEN4_KV_PAGE_TOKENS) new_cap = QWEN4_KV_PAGE_TOKENS;
@@ -10731,15 +10839,161 @@ void qwen4_session_set_request_tier(Qwen4Session *s, int request_tier, int local
     s->local_kv_reserve_percent = local_kv_reserve_percent;
 }
 
+static int q4_snap_is_locked(const Q4PrefixSnap *sn) {
+    return sn && (sn->lock_refs > 0 || sn->swa_lock_refs > 0 || sn->gdn_lock_refs > 0);
+}
+
+static void q4_free_snap_gdn_only(Q4PrefixSnap *sn, int zeroize) {
+    if (!sn) return;
+    if (zeroize) {
+        if (sn->gdn_ssm && sn->ssm_bytes_alloc) psionic_secure_zero(sn->gdn_ssm, sn->ssm_bytes_alloc);
+        if (sn->gdn_conv && sn->conv_bytes_alloc) psionic_secure_zero(sn->gdn_conv, sn->conv_bytes_alloc);
+        if (sn->ple_conv) psionic_secure_zero(sn->ple_conv, 8192u * 9u * sizeof(float));
+    }
+    free(sn->gdn_ssm);
+    free(sn->gdn_conv);
+    free(sn->ple_conv);
+    sn->gdn_ssm = NULL;
+    sn->gdn_conv = NULL;
+    sn->ple_conv = NULL;
+    sn->ssm_bytes_alloc = 0;
+    sn->conv_bytes_alloc = 0;
+    sn->has_gdn_ckpt = 0;
+}
+
+void qwen4_session_set_hybrid_ckpt_level(Qwen4Session *s, int level) {
+    if (!s || !q4_valid_checkpoints_level((int64_t)level)) return;
+    s->hybrid_ckpt_level = level;
+    if (level == 2) {
+        const int n_slots = qwen4_prefix_slot_count(s);
+        const int max_interior = (n_slots > 2) ? (n_slots / 2) : 1;
+        coax_t_Q4HybridSlot hs[QWEN4_MAX_SNAPS];
+        memset(hs, 0, sizeof(hs));
+        for (int i = 0; i < n_slots; i++) {
+            const Q4PrefixSnap *sn = &s->snaps[i];
+            hs[i].valid         = sn->valid != 0;
+            hs[i].pos           = sn->pos;
+            hs[i].has_gdn_ckpt  = sn->has_gdn_ckpt != 0;
+            hs[i].is_fork       = sn->is_fork != 0;
+            hs[i].is_endpoint   = sn->is_endpoint != 0;
+            hs[i].lock_refs     = sn->lock_refs;
+            hs[i].swa_lock_refs = sn->swa_lock_refs;
+            hs[i].gdn_lock_refs = sn->gdn_lock_refs;
+            hs[i].last_used     = (int64_t)sn->last_used;
+        }
+        coax_v_t_Q4HybridSlot hv = { hs, (int64_t)n_slots };
+        if (q4_prune_interior_gdn_checkpoints(hv, 2, (int64_t)max_interior) > 0) {
+            for (int i = 0; i < n_slots; i++) {
+                if (s->snaps[i].valid && s->snaps[i].has_gdn_ckpt && !hs[i].has_gdn_ckpt) {
+                    q4_free_snap_gdn_only(&s->snaps[i], s->zdr_mode);
+                }
+            }
+        }
+    }
+}
+
+void qwen4_session_set_next_save_kind(Qwen4Session *s, int is_fork, int is_endpoint) {
+    if (!s) return;
+    s->next_save_hint_set = 1;
+    s->next_save_is_fork = is_fork ? 1 : 0;
+    s->next_save_is_endpoint = is_endpoint ? 1 : 0;
+}
+
+void qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fence) {
+    if (!s) return;
+    (void)q4_drain_load_fence(s);
+    s->load_fence = fence;
+}
+
+Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens) {
+    Qwen4PrefixLockReceipt out = { 0, -1, 0, 0, 0, 0 };
+    if (!s || cached_tokens <= 0) return out;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    int best = -1;
+    for (int i = 0; i < n_slots; i++) {
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        if (sn->valid && sn->salt_id == salt_id && sn->pos == cached_tokens) {
+            if (best < 0 || sn->last_used > s->snaps[best].last_used) best = i;
+        }
+    }
+    if (best < 0) return out;
+
+    coax_t_Q4HybridSlot hs[QWEN4_MAX_SNAPS];
+    memset(hs, 0, sizeof(hs));
+    for (int i = 0; i < n_slots; i++) {
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        hs[i].valid         = sn->valid != 0;
+        hs[i].pos           = sn->pos;
+        hs[i].swa_tokens    = 0;
+        hs[i].has_gdn_ckpt  = sn->has_gdn_ckpt != 0;
+        hs[i].is_fork       = sn->is_fork != 0;
+        hs[i].is_endpoint   = sn->is_endpoint != 0;
+        hs[i].lock_refs     = sn->lock_refs;
+        hs[i].swa_lock_refs = sn->swa_lock_refs;
+        hs[i].gdn_lock_refs = sn->gdn_lock_refs;
+        hs[i].last_used     = (int64_t)sn->last_used;
+        hs[i].expires_at_ms = sn->expires_at_ms;
+        hs[i].request_tier  = sn->request_tier;
+    }
+    coax_v_t_Q4HybridSlot hv = { hs, (int64_t)n_slots };
+    coax_t_Q4PrefixLockReceipt r = q4_prefix_inc_lock(hv, (int64_t)best, 0, 64);
+    if (!r.valid) return out;
+    s->snaps[best].lock_refs     = (int)hs[best].lock_refs;
+    s->snaps[best].swa_lock_refs = (int)hs[best].swa_lock_refs;
+    s->snaps[best].gdn_lock_refs = (int)hs[best].gdn_lock_refs;
+    out.valid          = 1;
+    out.anchor_slot    = (int)r.anchor_slot;
+    out.full_kv_delta  = (int)r.full_kv_delta;
+    out.swa_delta      = (int)r.swa_delta;
+    out.gdn_slot_delta = (int)r.gdn_slot_delta;
+    out.swa_floor      = (int)r.swa_floor;
+    return out;
+}
+
+int qwen4_prefix_unlock(Qwen4Session *s, Qwen4PrefixLockReceipt receipt) {
+    if (!s || !receipt.valid) return 0;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    if (receipt.anchor_slot < 0 || receipt.anchor_slot >= n_slots) return 0;
+
+    coax_t_Q4HybridSlot hs[QWEN4_MAX_SNAPS];
+    memset(hs, 0, sizeof(hs));
+    for (int i = 0; i < n_slots; i++) {
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        hs[i].valid         = sn->valid != 0;
+        hs[i].pos           = sn->pos;
+        hs[i].swa_tokens    = 0;
+        hs[i].has_gdn_ckpt  = sn->has_gdn_ckpt != 0;
+        hs[i].lock_refs     = sn->lock_refs;
+        hs[i].swa_lock_refs = sn->swa_lock_refs;
+        hs[i].gdn_lock_refs = sn->gdn_lock_refs;
+    }
+    coax_v_t_Q4HybridSlot hv = { hs, (int64_t)n_slots };
+    coax_t_Q4PrefixLockReceipt cr;
+    cr.valid          = 1;
+    cr.anchor_slot    = receipt.anchor_slot;
+    cr.full_kv_delta  = receipt.full_kv_delta;
+    cr.swa_delta      = receipt.swa_delta;
+    cr.gdn_slot_delta = receipt.gdn_slot_delta;
+    cr.swa_floor      = receipt.swa_floor;
+    int32_t steps[3]  = { 0, 0, 0 };
+    coax_v_s32 sv_st  = { steps, 3 };
+    if (!q4_prefix_dec_lock(hv, cr, sv_st)) return 0;
+    s->snaps[receipt.anchor_slot].lock_refs     = (int)hs[receipt.anchor_slot].lock_refs;
+    s->snaps[receipt.anchor_slot].swa_lock_refs = (int)hs[receipt.anchor_slot].swa_lock_refs;
+    s->snaps[receipt.anchor_slot].gdn_lock_refs = (int)hs[receipt.anchor_slot].gdn_lock_refs;
+    return 1;
+}
+
 int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
     if (!s) return 0;
+    if (!s->l3_pipelined_in_apply) (void)q4_drain_load_fence(s);
     int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
     if (eff_now <= 0) return 0;
     const int n_slots = qwen4_prefix_slot_count(s);
     int swept = 0;
     for (int i = 0; i < n_slots; i++) {
         Q4PrefixSnap *sn = &s->snaps[i];
-        if (!sn->valid) continue;
+        if (!sn->valid || q4_snap_is_locked(sn)) continue;
         coax_t_Q4PrefixSlot m;
         memset(&m, 0, sizeof(m));
         m.valid = 1;
@@ -10758,6 +11012,7 @@ int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
 
 static void build_prefix_slot_views(const Qwen4Session *s,
                                     const int32_t *req_tokens, int req_len,
+                                    int require_gdn,
                                     coax_t_Q4PrefixSlot out_slots[QWEN4_MAX_SNAPS]) {
     const int n_slots = qwen4_prefix_slot_count(s);
     const coax_rv_s32 req_rv = { req_tokens, req_tokens && req_len > 0 ? (int64_t)req_len : 0 };
@@ -10766,7 +11021,7 @@ static void build_prefix_slot_views(const Qwen4Session *s,
         const Q4PrefixSnap *sn = &s->snaps[i];
         coax_t_Q4PrefixSlot m;
         memset(&m, 0, sizeof(m));
-        if (sn->valid && sn->pos > 0 && sn->tokens) {
+        if (sn->valid && sn->pos > 0 && sn->tokens && (!require_gdn || sn->has_gdn_ckpt)) {
             const coax_rv_s32 sn_rv = { sn->tokens, (int64_t)sn->pos };
             m.valid = 1;
             m.pos = (int64_t)sn->pos;
@@ -10786,12 +11041,14 @@ static void build_prefix_slot_views(const Qwen4Session *s,
 }
 
 void qwen4_prefix_preserve_resident(Qwen4Session *s) {
-    if (!s || s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > QWEN4_SNAP_KV_MAX) return;
+    if (!s) return;
+    (void)q4_drain_load_fence(s);
+    if (s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > QWEN4_SNAP_KV_MAX) return;
     (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
     _Bool live_matches[QWEN4_MAX_SNAPS];
-    build_prefix_slot_views(s, s->live_tokens, s->pos, slots);
+    build_prefix_slot_views(s, s->live_tokens, s->pos, 1, slots);
     for (int i = 0; i < n_slots; i++) {
         live_matches[i] = (slots[i].valid && slots[i].common_prefix == slots[i].pos) ? 1 : 0;
     }
@@ -10807,7 +11064,17 @@ void qwen4_prefix_preserve_resident(Qwen4Session *s) {
 }
 
 void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
-    if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
+    if (!s) return;
+    const int is_fork     = s->next_save_hint_set ? s->next_save_is_fork : 0;
+    const int is_endpoint = s->next_save_hint_set ? s->next_save_is_endpoint : 1;
+    s->next_save_hint_set = 0;
+    s->next_save_is_fork = 0;
+    s->next_save_is_endpoint = 0;
+
+    if (!s->l3_pipelined_in_apply) {
+        if (q4_drain_load_fence(s) != 0) return;
+    }
+    if (!tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
     if (flush_mtp_pending(s) != 0) return;
     if (flush_dflash_pending(s) != 0) return;
     if (flush_gdn_lazy_fold(s) != 0) return;
@@ -10815,7 +11082,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
 
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
-    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    build_prefix_slot_views(s, tokens, n_tokens, 0, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
     int64_t reserve_slots = ((int64_t)n_slots * (int64_t)s->local_kv_reserve_percent) / 100;
     coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_tiered(
@@ -10823,6 +11090,80 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         s->cur_salt_id, s->cur_now_ms, (int64_t)s->cur_request_tier, reserve_slots);
     if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
     int slot = (int)plan.slot;
+    int did_evict = (plan.action == 4) ? 1 : 0;
+
+    if (plan.action == 1 && q4_snap_is_locked(&s->snaps[slot]) && s->snaps[slot].has_gdn_ckpt) {
+        s->snaps[slot].last_used = ++s->snap_clock;
+        if (is_fork) s->snaps[slot].is_fork = 1;
+        if (is_endpoint) s->snaps[slot].is_endpoint = 1;
+        return;
+    }
+
+    const int lvl = (s->hybrid_ckpt_level == 3) ? 3 : 2;
+    const int max_interior = (n_slots > 2) ? (n_slots / 2) : 1;
+
+    if (did_evict || q4_snap_is_locked(&s->snaps[slot])) {
+        int alt = -1;
+        did_evict = 0;
+        for (int i = 0; i < n_slots; i++) {
+            if (!s->snaps[i].valid) { alt = i; break; }
+        }
+        if (alt < 0 && lvl == 2) {
+            /* Under level 2, prefer evicting unlocked interior slots whose GDN checkpoint was already pruned */
+            for (int i = 0; i < n_slots; i++) {
+                const Q4PrefixSnap *sn = &s->snaps[i];
+                if (sn->valid && !q4_snap_is_locked(sn) && !sn->has_gdn_ckpt) {
+                    if (alt < 0 || sn->request_tier < s->snaps[alt].request_tier ||
+                        (sn->request_tier == s->snaps[alt].request_tier && sn->last_used < s->snaps[alt].last_used)) {
+                        alt = i;
+                    }
+                }
+            }
+            if (alt >= 0) did_evict = 1;
+        }
+        if (alt < 0) {
+            coax_t_Q4HybridSlot hs[QWEN4_MAX_SNAPS];
+            memset(hs, 0, sizeof(hs));
+            for (int i = 0; i < n_slots; i++) {
+                const Q4PrefixSnap *sn = &s->snaps[i];
+                hs[i].valid         = sn->valid != 0;
+                hs[i].pos           = sn->pos;
+                hs[i].swa_tokens    = 0;
+                hs[i].has_gdn_ckpt  = sn->has_gdn_ckpt != 0;
+                hs[i].is_fork       = sn->is_fork != 0;
+                hs[i].is_endpoint   = sn->is_endpoint != 0;
+                hs[i].lock_refs     = sn->lock_refs;
+                hs[i].swa_lock_refs = sn->swa_lock_refs;
+                hs[i].gdn_lock_refs = sn->gdn_lock_refs;
+                hs[i].last_used     = (int64_t)sn->last_used;
+                hs[i].expires_at_ms = sn->expires_at_ms;
+                hs[i].request_tier  = sn->request_tier;
+            }
+            coax_v_t_Q4HybridSlot hv = { hs, (int64_t)n_slots };
+            coax_t_Q4KvSupply sup = { 0, 0, 0, 0 };
+            coax_t_Q4KvDemand dem = { 1, 0, 0, 1 };
+            int32_t victims[8] = { 0 };
+            coax_v_s32 vv = { victims, 8 };
+            coax_t_Q4DemandEvictResult ev = q4_prefix_plan_evict_demand(
+                hv, (int64_t)n_slots, s->cur_now_ms, (int64_t)s->cur_request_tier,
+                reserve_slots, sup, dem, vv);
+            if (!ev.satisfied || ev.n_evicted <= 0) return;
+            alt = (int)victims[0];
+            did_evict = 1;
+        }
+        slot = alt;
+    }
+
+    int interior_cnt = 0;
+    for (int i = 0; i < n_slots; i++) {
+        if (i != slot && s->snaps[i].valid && s->snaps[i].has_gdn_ckpt &&
+            !s->snaps[i].is_fork && !s->snaps[i].is_endpoint) {
+            interior_cnt++;
+        }
+    }
+    const int keep_gdn = q4_should_retain_gdn_checkpoint(
+        (int64_t)lvl, is_fork != 0, is_endpoint != 0,
+        (int64_t)interior_cnt, (int64_t)max_interior) ? 1 : 0;
 
     Q4PrefixSnap next_sn;
     memset(&next_sn, 0, sizeof(next_sn));
@@ -10836,32 +11177,40 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     size_t V = (size_t)s->gguf.hp.n_vocab;
 
     next_sn.tokens       = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
-    next_sn.gdn_ssm      = (float *)malloc(ssm_n * ssm_esz);
-    next_sn.gdn_conv     = (float *)malloc(conv_n * sizeof(float));
-    next_sn.ple_conv     = (float *)malloc(ple_n * sizeof(float));
+    if (keep_gdn) {
+        next_sn.gdn_ssm  = (float *)malloc(ssm_n * ssm_esz);
+        next_sn.gdn_conv = (float *)malloc(conv_n * sizeof(float));
+        next_sn.ple_conv = (float *)malloc(ple_n * sizeof(float));
+    }
     next_sn.qsa_tail_k   = (float *)malloc(tail_k_n * sizeof(float));
     next_sn.qsa_tail_pos = (uint32_t *)malloc(tail_p_n * sizeof(uint32_t));
     if (s->mtp_ready) next_sn.mtp_h_nextn = (float *)malloc(8192u * sizeof(float));
     if (s->logits_valid_at == n_tokens) next_sn.logits = (float *)malloc(V * sizeof(float));
 
-    next_sn.ssm_bytes_alloc    = ssm_n * ssm_esz;
-    next_sn.conv_bytes_alloc   = conv_n * sizeof(float);
+    next_sn.ssm_bytes_alloc    = keep_gdn ? (ssm_n * ssm_esz) : 0;
+    next_sn.conv_bytes_alloc   = keep_gdn ? (conv_n * sizeof(float)) : 0;
     next_sn.tail_k_bytes_alloc = tail_k_n * sizeof(float);
     next_sn.tail_p_bytes_alloc = tail_p_n * sizeof(uint32_t);
     next_sn.logits_bytes_alloc = next_sn.logits ? (V * sizeof(float)) : 0;
 
-    if (!next_sn.tokens || !next_sn.gdn_ssm || !next_sn.gdn_conv || !next_sn.ple_conv ||
+    if (!next_sn.tokens ||
+        (keep_gdn && (!next_sn.gdn_ssm || !next_sn.gdn_conv || !next_sn.ple_conv)) ||
         !next_sn.qsa_tail_k || !next_sn.qsa_tail_pos || (s->mtp_ready && !next_sn.mtp_h_nextn)) {
         free_snap_ex(&next_sn, s->zdr_mode);
         return;
     }
 
     memcpy(next_sn.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
-    memcpy(next_sn.gdn_ssm, pm_contents(s->gdn_ssm_buf), ssm_n * ssm_esz);
-    memcpy(next_sn.gdn_conv, pm_contents(s->gdn_conv_buf), conv_n * sizeof(float));
-    memcpy(next_sn.ple_conv, pm_contents(s->ple_conv_buf), ple_n * sizeof(float));
-    next_sn.ple_prev[0] = s->ple_prev[0];
-    next_sn.ple_prev[1] = s->ple_prev[1];
+    if (keep_gdn) {
+        memcpy(next_sn.gdn_ssm, pm_contents(s->gdn_ssm_buf), ssm_n * ssm_esz);
+        memcpy(next_sn.gdn_conv, pm_contents(s->gdn_conv_buf), conv_n * sizeof(float));
+        memcpy(next_sn.ple_conv, pm_contents(s->ple_conv_buf), ple_n * sizeof(float));
+    }
+    next_sn.has_gdn_ckpt = keep_gdn;
+    next_sn.is_fork      = is_fork;
+    next_sn.is_endpoint  = is_endpoint;
+    next_sn.ple_prev[0]  = s->ple_prev[0];
+    next_sn.ple_prev[1]  = s->ple_prev[1];
 
     for (int qi = 0; qi < s->n_qsa_all; qi++) {
         int qpos = (qi < s->n_qsa_trunk) ? n_tokens : s->mtp_pos;
@@ -10900,7 +11249,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
 
     const int kv_max = (s->prefix_max_tokens > 0 && s->prefix_max_tokens <= QWEN4_SNAP_KV_MAX)
                            ? s->prefix_max_tokens : QWEN4_SNAP_KV_MAX;
-    if (!s->l3_skip_dram_kv && plan.save_kv_backup && n_tokens <= kv_max) {
+    if (!s->l3_skip_dram_kv && !s->l3_pipelined_in_apply && plan.save_kv_backup && n_tokens <= kv_max) {
         const size_t tok_u16 = 2u * q4_kv_head_u16(s->kv_mode);
         const size_t kp_esz = s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float);
         size_t kv_elems = (size_t)s->n_qsa_all * (size_t)n_tokens * tok_u16;
@@ -10939,10 +11288,35 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     next_sn.valid = 1;
     s->live_salt_id = s->cur_salt_id;
 
-    if (plan.action == 4) s->prefix_evictions++;
+    if (did_evict) s->prefix_evictions++;
     if (s->snaps[slot].valid && s->zdr_mode) s->prefix_zdr_zeroings++;
     free_snap_ex(&s->snaps[slot], s->zdr_mode);
     s->snaps[slot] = next_sn;
+
+    if (lvl == 2) {
+        coax_t_Q4HybridSlot hs[QWEN4_MAX_SNAPS];
+        memset(hs, 0, sizeof(hs));
+        for (int i = 0; i < n_slots; i++) {
+            const Q4PrefixSnap *sn = &s->snaps[i];
+            hs[i].valid         = sn->valid != 0;
+            hs[i].pos           = sn->pos;
+            hs[i].has_gdn_ckpt  = sn->has_gdn_ckpt != 0;
+            hs[i].is_fork       = sn->is_fork != 0;
+            hs[i].is_endpoint   = sn->is_endpoint != 0;
+            hs[i].lock_refs     = sn->lock_refs;
+            hs[i].swa_lock_refs = sn->swa_lock_refs;
+            hs[i].gdn_lock_refs = sn->gdn_lock_refs;
+            hs[i].last_used     = (int64_t)sn->last_used;
+        }
+        coax_v_t_Q4HybridSlot hv = { hs, (int64_t)n_slots };
+        if (q4_prune_interior_gdn_checkpoints(hv, 2, (int64_t)max_interior) > 0) {
+            for (int i = 0; i < n_slots; i++) {
+                if (s->snaps[i].valid && s->snaps[i].has_gdn_ckpt && !hs[i].has_gdn_ckpt) {
+                    q4_free_snap_gdn_only(&s->snaps[i], s->zdr_mode);
+                }
+            }
+        }
+    }
 }
 
 int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
@@ -10950,7 +11324,7 @@ int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_token
     (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
-    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    build_prefix_slot_views(s, tokens, n_tokens, 1, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
     coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
         slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 64,
@@ -10959,8 +11333,37 @@ int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_token
     return (int)plan.cached_tokens;
 }
 
+static void *q4_g2_async_load_main(void *varg) {
+    Q4G2AsyncCtx *ctx = (Q4G2AsyncCtx *)varg;
+    Qwen4Session *s = ctx->sess;
+    const Q4PrefixSnap *sn = ctx->snap;
+    const int sp = ctx->sp;
+    const size_t tok_u16 = 2u * q4_kv_head_u16(s->kv_mode);
+    const size_t kp_esz = s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t kp_blocks = (size_t)(sp / 4);
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        int qpos = (qi < s->n_qsa_trunk) ? sp : sn->mtp_pos;
+        if (qpos > 0) {
+            memcpy(pm_contents(s->qsa[qi].k_cache_bf16),
+                   sn->kv_k_bak + (size_t)qi * (size_t)sp * tok_u16, (size_t)qpos * tok_u16 * sizeof(uint16_t));
+            memcpy(pm_contents(s->qsa[qi].v_cache_bf16),
+                   sn->kv_v_bak + (size_t)qi * (size_t)sp * tok_u16, (size_t)qpos * tok_u16 * sizeof(uint16_t));
+        }
+        int qb = qpos / 4;
+        if (qb > 0 && sn->kpool_bak) {
+            memcpy(pm_contents(s->qsa[qi].k_pool_f32),
+                   (const uint8_t *)sn->kpool_bak + (size_t)qi * kp_blocks * 128u * kp_esz, (size_t)qb * 128u * kp_esz);
+        }
+        if (s->load_fence) {
+            (void)psionic_layer_done_complete_block(s->load_fence, qi, 0);
+        }
+    }
+    return NULL;
+}
+
 int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s) return 0;
+    if (q4_drain_load_fence(s) != 0) return 0;
     (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     if (!tokens || n_tokens <= 0) {
         qwen4_prefix_preserve_resident(s);
@@ -10970,7 +11373,7 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
 
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
-    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    build_prefix_slot_views(s, tokens, n_tokens, 1, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
     coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
         slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 1,
@@ -11007,22 +11410,20 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     s->ple_prev[1] = sn->ple_prev[1];
 
     if (!best_live_kv && sn->has_kv_backup) {
-        const size_t tok_u16 = 2u * q4_kv_head_u16(s->kv_mode);
-        const size_t kp_esz = s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float);
-        size_t kp_blocks = (size_t)(sp / 4);
-        for (int qi = 0; qi < s->n_qsa_all; qi++) {
-            int qpos = (qi < s->n_qsa_trunk) ? sp : sn->mtp_pos;
-            if (qpos > 0) {
-                memcpy(pm_contents(s->qsa[qi].k_cache_bf16),
-                       sn->kv_k_bak + (size_t)qi * (size_t)sp * tok_u16, (size_t)qpos * tok_u16 * sizeof(uint16_t));
-                memcpy(pm_contents(s->qsa[qi].v_cache_bf16),
-                       sn->kv_v_bak + (size_t)qi * (size_t)sp * tok_u16, (size_t)qpos * tok_u16 * sizeof(uint16_t));
+        if (s->load_fence && s->n_qsa_all > 0 &&
+            psionic_layer_done_reset(s->load_fence, s->n_qsa_all, 1) == 0) {
+            s->g2_load_ctx = (Q4G2AsyncCtx){ s, sn, sp };
+            s->load_fence_stride = 1;
+            s->load_fence_armed = 1;
+            if (pthread_create(&s->g2_load_thr, NULL, q4_g2_async_load_main, &s->g2_load_ctx) == 0) {
+                s->g2_load_active = 1;
+            } else {
+                (void)q4_g2_async_load_main(&s->g2_load_ctx);
+                s->load_fence_armed = 0;
             }
-            int qb = qpos / 4;
-            if (qb > 0 && sn->kpool_bak) {
-                memcpy(pm_contents(s->qsa[qi].k_pool_f32),
-                       (const uint8_t *)sn->kpool_bak + (size_t)qi * kp_blocks * 128u * kp_esz, (size_t)qb * 128u * kp_esz);
-            }
+        } else {
+            Q4G2AsyncCtx sync_ctx = { s, sn, sp };
+            (void)q4_g2_async_load_main(&sync_ctx);
         }
         (void)record_live_tokens(s, 0, sn->tokens, sp);
     } else {
@@ -11132,6 +11533,7 @@ void qwen4_harness_ckpt_clear(Qwen4Session *s) {
 
 int qwen4_harness_ckpt_save(Qwen4Session *s, int slot, int seq_pos) {
     if (!s || slot < 0 || slot >= QWEN4_HARNESS_CKPTS) return -1;
+    if (q4_drain_load_fence(s) != 0) return -1;
     if (flush_mtp_pending(s) != 0) return -1;
     if (flush_dflash_pending(s) != 0) return -1;
     if (flush_gdn_lazy_fold(s) != 0) return -1;
@@ -11244,6 +11646,7 @@ int qwen4_harness_ckpt_save(Qwen4Session *s, int slot, int seq_pos) {
 
 int qwen4_harness_ckpt_restore(Qwen4Session *s, int slot, int *out_seq_pos) {
     if (!s || slot < 0 || slot >= QWEN4_HARNESS_CKPTS) return -1;
+    if (q4_drain_load_fence(s) != 0) return -1;
     Q4HarnessCkpt *ck = &s->harness_ckpts[slot];
     if (!ck->valid || ck->pos < 0 || ck->pos > s->pos) return -1;
     if (flush_mtp_pending(s) != 0) return -1;
@@ -11492,7 +11895,9 @@ typedef struct {
 } Q4PrefixMmapHdr;
 
 int qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path) {
-    if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx || !path || !path[0]) {
+    if (!s) return -1;
+    if (q4_drain_load_fence(s) != 0) return -1;
+    if (!tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx || !path || !path[0]) {
         return -1;
     }
     if (flush_mtp_pending(s) != 0) return -1;
@@ -11600,6 +12005,7 @@ int qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *map, size_t fsize, i
     if (out_tokens) *out_tokens = NULL;
     if (out_n_tokens) *out_n_tokens = 0;
     if (!s || !map || fsize < sizeof(Q4PrefixMmapHdr)) return -1;
+    if (q4_drain_load_fence(s) != 0) return -1;
 
     Q4PrefixMmapHdr hdr;
     memcpy(&hdr, map, sizeof(hdr));
@@ -11989,6 +12395,7 @@ int qwen4_l3_commit_session(Qwen4Session *s, PsionicL3Store *store,
                             const int32_t *tokens, int n_tokens,
                             int prev_ckpt_tokens, int is_sys_prefix) {
     if (!s || !store || !model_sha32) return PSIONIC_L3_REFUSE_SHAPE;
+    if (q4_drain_load_fence(s) != 0) return PSIONIC_L3_ERR_IO;
     if (!cache_prompt || s->zdr_mode) {
         return psionic_l3_commit(store, model_sha32, qwen4_session_l3_quant_profile(s),
                                  salt_id, enc_key32, cache_prompt, tokens, n_tokens,
@@ -12099,6 +12506,24 @@ int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
     if (out_restored_tokens) *out_restored_tokens = 0;
     if (!s || !store || !model_sha32 || !req_tokens || !out_restored_tokens) {
         return PSIONIC_L3_REFUSE_SHAPE;
+    }
+    if (q4_drain_load_fence(s) != 0) return PSIONIC_L3_ERR_IO;
+    if (s->load_fence && s->n_qsa_all > 0 && 3 * s->n_qsa_all <= PSIONIC_L3_MAX_FENCE_LAYERS &&
+        psionic_layer_done_reset(s->load_fence, 3 * s->n_qsa_all, 1) == 0) {
+        PsionicL3AsyncRestore *ajob = NULL;
+        s->l3_pipelined_in_apply = 1;
+        int rc = psionic_l3_restore_pipelined(
+            store, model_sha32, qwen4_session_l3_quant_profile(s),
+            salt_id, enc_key32, cache_prompt, req_tokens, req_n_tokens, 0,
+            q4_l3_prepare_block_cb, NULL, q4_l3_apply_sidecar_cb,
+            s, s->load_fence, &ajob, out_restored_tokens);
+        s->l3_pipelined_in_apply = 0;
+        if (rc == PSIONIC_L3_OK && *out_restored_tokens > 0 && ajob != NULL) {
+            s->l3_async_job = ajob;
+            s->load_fence_stride = 3;
+            s->load_fence_armed = 1;
+        }
+        return rc;
     }
     return psionic_l3_restore(store, model_sha32, qwen4_session_l3_quant_profile(s),
                               salt_id, enc_key32, cache_prompt, req_tokens, req_n_tokens, 0,
@@ -12635,6 +13060,7 @@ int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
 
 int qwen4_session_fork_state(Qwen4Session *dst, const Qwen4Session *src) {
     if (!dst || !src || src->pos < 0 || src->pos > dst->max_ctx) return -1;
+    if (q4_drain_load_fence(dst) != 0 || q4_drain_load_fence((Qwen4Session *)src) != 0) return -1;
     if (flush_gdn_lazy_fold((Qwen4Session *)src) != 0) return -1;
     if (ensure_kv_capacity(dst, src->pos) != 0) return -1;
     qwen4_session_reset(dst);
@@ -12906,6 +13332,10 @@ static PmStatus encode_qsa_layer_slots(Qwen4Session *s, PmBatch b, const Q4Layer
     }
     st = encode_linear(s, b, &L->attn_v, s->cur_x_buf, 0, s->attn_v_buf, 0, n_slots, 0);
     if (st != PM_OK) return st;
+    if (q4_wait_qsa_fence(s, L->qsa_slot) != PM_OK) return PM_DEVICE;
+    for (int j = 0; j < n_slots; j++) {
+        if (q4_wait_qsa_fence(slots[j], L->qsa_slot) != PM_OK) return PM_DEVICE;
+    }
     if (use_ikq_merged) {
         st = encode_linear(s, b, &L->indexer_kq_merged, s->cur_x_buf, 0, s->idx_q_raw, 0, n_slots, 0);
         if (st != PM_OK) return st;
@@ -15507,6 +15937,7 @@ int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *
 
 int qwen4_debug_qsa_select(Qwen4Session *s, int qsa_slot, int pos_q, int32_t *out_sel, int max_sel) {
     if (!s || qsa_slot < 0 || qsa_slot >= s->n_qsa_trunk || pos_q < 0 || pos_q >= s->pos || !out_sel) return -1;
+    if (q4_drain_load_fence(s) != 0) return -1;
     int il_found = -1;
     for (int il = 0; il < (int)s->gguf.hp.n_layer; il++) {
         if (s->layers[il].qsa_slot == qsa_slot) { il_found = il; break; }
@@ -15566,6 +15997,7 @@ int qwen4_debug_qsa_select(Qwen4Session *s, int qsa_slot, int pos_q, int32_t *ou
 
 const float *qwen4_debug_qsa_kpool(const Qwen4Session *s, int qsa_slot, int *out_n_pool) {
     if (!s || qsa_slot < 0 || qsa_slot >= s->n_qsa_trunk) return NULL;
+    if (q4_drain_load_fence((Qwen4Session *)s) != 0) return NULL;
     int nb = s->pos / 4;
     if (out_n_pool) *out_n_pool = nb;
     if (!s->kpool_fp16) return (const float *)pm_contents(s->qsa[qsa_slot].k_pool_f32);
@@ -15779,6 +16211,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     }
 
     qwen4_session_unload_lora(s);
+    (void)q4_drain_load_fence(s);
     s->lora_w_buf = w_buf;
     s->lora_r_buf = r_buf;
     s->lora_binds = binds;

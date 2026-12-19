@@ -909,6 +909,7 @@ struct Ds41TpuEngine {
     PsBatchScheduler *batch_sched = nullptr;
     pthread_t batch_worker_thr;
     bool batch_worker_started = false;
+    pthread_mutex_t step_mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t telem_mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t http_conn_mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t http_conn_cv = PTHREAD_COND_INITIALIZER;
@@ -2449,7 +2450,18 @@ enum Ds41CoordCmdType {
     DS41_CMD_BATCH_STEP      = 3,
     DS41_CMD_DSPARK_STEP     = 4,
     DS41_CMD_SLOTTED_PREFILL = 5,
-    DS41_CMD_SLOTTED_STEP    = 6
+    DS41_CMD_SLOTTED_STEP    = 6,
+    DS41_CMD_HEALTH_PROBE    = 7
+};
+
+struct Ds41StepLockGuard {
+    pthread_mutex_t *mu;
+    explicit Ds41StepLockGuard(pthread_mutex_t *m) : mu(m) {
+        if (mu) pthread_mutex_lock(mu);
+    }
+    ~Ds41StepLockGuard() {
+        if (mu) pthread_mutex_unlock(mu);
+    }
 };
 
 struct Ds41CoordCmd {
@@ -3550,6 +3562,7 @@ static PtStatus generate_real_sequence(
                                         want_trec ? c_trecs.data() : nullptr,
                                         grab_taps ? chunk_taps.data() : nullptr);
             if (st != PT_OK) return st;
+            eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
             if (grab_taps) {
                 for (int ci = 0; ci < cur_pf_c; ci++) {
                     int p = pos + ci;
@@ -3572,6 +3585,7 @@ static PtStatus generate_real_sequence(
                                         want_trec ? &last_trec : nullptr,
                                         grab_tap ? last_taps.data() : nullptr);
             if (st != PT_OK) return st;
+            eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
             if (grab_tap) {
                 int slot_i = pos - tail_start_pos;
                 if (slot_i >= 0 && slot_i < tail_cap) {
@@ -3671,6 +3685,7 @@ static PtStatus generate_real_sequence(
                                             &next_tok, want_trec ? &last_trec : nullptr,
                                             use_dspark ? last_taps.data() : nullptr);
                 if (st != PT_OK) return st;
+                eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                 if (use_dspark) {
                     /* Keep DSpark KV synchronized during forced close tokens. */
                     st = run_real_dspark_seed(eng, last_taps.data(), pos, 1);
@@ -3792,6 +3807,7 @@ static PtStatus generate_real_sequence(
             }
             double verify_ms = now_ms() - t_vf0;
             if (st != PT_OK) return st;
+            eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
 
             if (n_acc < 0) n_acc = 0;
             if (n_acc > max_k_allowed) n_acc = max_k_allowed;
@@ -3884,6 +3900,7 @@ static PtStatus generate_real_sequence(
                                     use_dspark ? last_taps.data() : nullptr);
         double st_ms = now_ms() - t_st0;
         if (st != PT_OK) return st;
+        eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
         eng.prom.obs_itl_ms(st_ms);
         if (use_dspark && eng.cfg.num_nodes == 1) {
             eng.spec_ctrl = sc_observe(eng.spec_ctrl, 1, COAX_ScSource_none, 0, 0, st_ms, 0.0);
@@ -4349,6 +4366,7 @@ static void *ds41_batch_worker_main(void *varg) {
             pthread_mutex_unlock(&eng.telem_mu);
             continue;
         }
+        Ds41StepLockGuard step_guard(&eng.step_mu);
 
         const int close_n = (int)eng.think_close_seq.size();
         int rep16_0 = 0;
@@ -4511,6 +4529,7 @@ static void *ds41_batch_worker_main(void *varg) {
                                              v_greedy, &n_acc, &eff_k, &draft_ms, &verify_ms)
                     : PT_DEVICE;
                 if (st == PT_OK) {
+                    eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                     eng.prom.spec_drafted_total.fetch_add(eff_k, std::memory_order_relaxed);
                     eng.prom.spec_accepted_total.fetch_add(n_acc, std::memory_order_relaxed);
                     eng.prom.spec_rounds_dspark.fetch_add(1, std::memory_order_relaxed);
@@ -4607,6 +4626,7 @@ static void *ds41_batch_worker_main(void *varg) {
                             item_done[(size_t)i] = true;
                             continue;
                         }
+                        eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                         if (one_dec_ms > 0.0) {
                             ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_NONE, 0, 0, one_dec_ms, 0.0);
                         }
@@ -4676,6 +4696,7 @@ static void *ds41_batch_worker_main(void *varg) {
                     ps_batch_fail_request(eng.batch_sched, it.req_id);
                     continue;
                 }
+                eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                 if (it.emit) {
                     bool fc1 = (n_items == 1) ? force_close0 : ds41_slot_should_force_close(eng, it, close_n);
                     ds41_slot_apply_emit_think(eng, sl, p + 1, close_n, fc1, gtok);
@@ -4735,6 +4756,9 @@ static void *ds41_batch_worker_main(void *varg) {
             if (st == PT_OK) {
                 st = run_dep_backbone_call(eng, B, tok_ids, pos_vec, step_eng.data(), out_greedy,
                                            dep_taps.empty() ? nullptr : dep_taps.data());
+                if (st == PT_OK) {
+                    eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             double step_ms = now_ms() - t0;
             eng.prom.obs_itl_ms(step_ms);
@@ -4803,6 +4827,7 @@ static void *ds41_batch_worker_main(void *varg) {
                         ps_batch_fail_request(eng.batch_sched, it.req_id);
                         continue;
                     }
+                    eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                     bool fin = false;
                     (void)ps_batch_publish_token(eng.batch_sched, it.req_id, nxt, false, &fin);
                     if (fin) eng.slot_toks[sl].clear();
@@ -4845,6 +4870,79 @@ static bool ds41_start_batch_scheduler(Ds41TpuEngine &eng) {
     }
     eng.batch_worker_started = true;
     return true;
+}
+
+static bool ds41_run_health_probe_step_locked(Ds41TpuEngine &eng) {
+    if (eng.real_weights) {
+        if (!eng.exec_decode) return false;
+        const size_t pair_u16 = 2u * 24u * 256u;
+        if (eng.cfg.max_slots > 1) {
+            const int B = (int)eng.gcfg.batch;
+            if (B < 1 || B > PS_BATCH_MAX_SLOTS) return false;
+            const int probe_sl = B - 1;
+            int saved_owner = eng.dspark_kv_owner_slot;
+            bool saved_has_draft = eng.slot_has_draft[probe_sl];
+            std::vector<int32_t> pack((size_t)B * 6u, -1);
+            int32_t *tok_ids = pack.data();
+            int32_t *pos_vec = tok_ids + B;
+            int32_t *ng_b4   = pos_vec + B;
+            for (int b = 0; b < B; b++) {
+                tok_ids[b] = 0;
+                pos_vec[b] = -1;
+            }
+            tok_ids[probe_sl] = 1;
+            pos_vec[probe_sl] = 0;
+            ng_b4[(size_t)probe_sl * 4u] = 1;
+            Ds41CoordCmd bcmd = { DS41_CMD_BATCH_STEP, B, 0, (int32_t)pack.size(), 0, 0, 0, 0, 0, 0 };
+            std::vector<std::string> no_stops;
+            bool bok = ds41_broadcast_cmd(eng, bcmd, pack, no_stops);
+            std::vector<uint16_t> peng((size_t)B * pair_u16, 0);
+            PtStatus st = bok ? gather_dep_engram(eng, eng.coord_seq, B, pos_vec, ng_b4, peng.data()) : PT_DEVICE;
+            int32_t out_greedy[PS_BATCH_MAX_SLOTS] = { 0 };
+            if (st == PT_OK) {
+                st = run_dep_backbone_call(eng, B, tok_ids, pos_vec, peng.data(), out_greedy, nullptr);
+            }
+            eng.dspark_kv_owner_slot = saved_owner;
+            eng.slot_has_draft[probe_sl] = saved_has_draft;
+            return (st == PT_OK && out_greedy[probe_sl] >= 0);
+        }
+        std::vector<int32_t> pvec(1, 1);
+        std::vector<std::string> no_stops;
+        Ds41CoordCmd pcmd = { DS41_CMD_HEALTH_PROBE, 0, 1, 1, 0, 0, 0, 0, 0, 0 };
+        if (!ds41_broadcast_cmd(eng, pcmd, pvec, no_stops)) return false;
+        PtStatus st0 = pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+        if (st0 != PT_OK) return false;
+        std::vector<uint16_t> peng(pair_u16, 0);
+        int32_t zstop = 0;
+        PtStatus st = gather_distributed_engram(eng, eng.coord_seq, 1, pvec, 0, 1, zstop, peng.data());
+        int32_t pnxt = -1;
+        if (st == PT_OK) {
+            st = run_real_backbone_call(eng, eng.exec_decode, 1, pvec.data(), 0, peng.data(), &pnxt, nullptr, nullptr);
+        }
+        (void)pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+        return (st == PT_OK && pnxt >= 0);
+    }
+    if (!eng.exec_decode || !eng.exec_kv_gate || !eng.kv_initialized) return false;
+    const size_t kv_elems = 128u * 512u;
+    std::vector<float> saved_kv(kv_elems, 0.0f);
+    bool have_saved = (eng.kv_state.dev && eng.kv_state.dev[0] &&
+                       pt_download_buffer(eng.kv_state.dev[0], saved_kv.data(), kv_elems * sizeof(float)) == PT_OK);
+    uint32_t saved_step = eng.step_counter;
+    int32_t pctx[2] = { 1, 266 };
+    int32_t pnxt = -1;
+    Ds41TeacherTop128Record ptrec;
+    PtStatus st = run_ds41_decode_step(eng, pctx, 2, pnxt, ptrec);
+    eng.step_counter = saved_step;
+    if (have_saved) {
+        const int64_t kv_dims[2] = { 128, 512 };
+        PtReplicatedBuffer rest_kv;
+        memset(&rest_kv, 0, sizeof(rest_kv));
+        if (pt_upload_replicated(eng.exec_devs, saved_kv.data(), PJRT_Buffer_Type_F32, kv_dims, 2, &rest_kv) == PT_OK) {
+            (void)pt_replicated_destroy(&eng.kv_state);
+            eng.kv_state = rest_kv;
+        }
+    }
+    return (st == PT_OK && pnxt >= 0);
 }
 
 static int run_worker_loop(Ds41TpuEngine &eng) {
@@ -4927,6 +5025,25 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
                             dep_taps.begin() + (ptrdiff_t)((size_t)(b + 1) * tap_u16));
                     }
                 }
+            }
+            continue;
+        }
+        if (cmd.cmd_type == DS41_CMD_HEALTH_PROBE) {
+            PtStatus st = pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+            if (st == PT_OK) {
+                std::vector<int32_t> pvec = prompt_ids.empty() ? std::vector<int32_t>(1, 1) : prompt_ids;
+                std::vector<uint16_t> peng(pair_u16, 0);
+                int32_t zstop = 0;
+                st = gather_distributed_engram(eng, eng.coord_seq, 1, pvec, 0, 1, zstop, peng.data());
+                if (st == PT_OK) {
+                    st = run_real_backbone_call(eng, eng.exec_decode, 1, pvec.data(), 0, peng.data(), nullptr, nullptr, nullptr);
+                }
+                (void)pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+            }
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] worker %d health probe failed (%d): %s\n",
+                        eng.cfg.node_id, (int)st, pt_log());
+                return 1;
             }
             continue;
         }
@@ -5659,19 +5776,54 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 continue;
             }
             uint64_t hb0 = eng.gpu_step_heartbeat.load(std::memory_order_relaxed);
-            int act_sl = 0, q_depth = 0;
-            if (eng.batch_sched) {
-                ps_batch_stats(eng.batch_sched, &act_sl, &q_depth, nullptr);
-            } else {
-                pthread_mutex_lock(&eng.telem_mu);
-                act_sl = eng.active_slots_live;
-                q_depth = eng.queue_depth_live;
-                pthread_mutex_unlock(&eng.telem_mu);
-            }
-            if (!require_step && (act_sl > 0 || q_depth > 0)) {
-                double dl = t0 + (double)timeout_ms;
-                while (now_ms() < dl) {
-                    if (eng.gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+            double dl = t0 + (double)timeout_ms;
+            for (;;) {
+                if (eng.draining.load(std::memory_order_acquire) || (g_ds41_sig_stop != 0)) {
+                    char b[256];
+                    snprintf(b, sizeof(b),
+                             "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"server_stopping\",\"elapsed_ms\":%.1f}",
+                             now_ms() - t0);
+                    http_send_json(cfd, 503, "Service Unavailable", b);
+                    break;
+                }
+                if (!require_step && eng.gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
+                    char b[256];
+                    snprintf(b, sizeof(b),
+                             "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
+                             now_ms() - t0);
+                    http_send_json(cfd, 200, "OK", b);
+                    break;
+                }
+                if (pthread_mutex_trylock(&eng.step_mu) == 0) {
+                    int act_sl = 0, q_depth = 0;
+                    if (eng.batch_sched) {
+                        ps_batch_stats(eng.batch_sched, &act_sl, &q_depth, nullptr);
+                    } else {
+                        pthread_mutex_lock(&eng.telem_mu);
+                        act_sl = eng.active_slots_live;
+                        q_depth = eng.queue_depth_live;
+                        pthread_mutex_unlock(&eng.telem_mu);
+                    }
+                    if (act_sl == 0 && q_depth == 0) {
+                        bool step_ok = ds41_run_health_probe_step_locked(eng);
+                        pthread_mutex_unlock(&eng.step_mu);
+                        if (step_ok) eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
+                        char b[256];
+                        if (step_ok) {
+                            snprintf(b, sizeof(b),
+                                     "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
+                                     now_ms() - t0);
+                            http_send_json(cfd, 200, "OK", b);
+                        } else {
+                            snprintf(b, sizeof(b),
+                                     "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
+                                     now_ms() - t0);
+                            http_send_json(cfd, 503, "Service Unavailable", b);
+                        }
+                        break;
+                    }
+                    pthread_mutex_unlock(&eng.step_mu);
+                    if (!require_step && eng.gpu_step_heartbeat.load(std::memory_order_relaxed) > hb0) {
                         char b[256];
                         snprintf(b, sizeof(b),
                                  "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":0,\"queue_state\":\"active\"}",
@@ -5679,37 +5831,16 @@ static int run_http_server(Ds41TpuEngine &eng) {
                         http_send_json(cfd, 200, "OK", b);
                         break;
                     }
-                    usleep(5000);
                 }
-                if (eng.gpu_step_heartbeat.load(std::memory_order_relaxed) <= hb0) {
+                if (now_ms() >= dl) {
                     char b[256];
                     snprintf(b, sizeof(b),
                              "{\"ok\":false,\"status\":\"wedged\",\"error\":\"gpu_queue_timeout\",\"elapsed_ms\":%.1f}",
                              now_ms() - t0);
                     http_send_json(cfd, 504, "Gateway Timeout", b);
+                    break;
                 }
-                close(cfd);
-                continue;
-            }
-            bool step_ok = true;
-            if (!eng.real_weights && eng.exec_decode) {
-                int32_t pctx[2] = { 1, 266 };
-                int32_t pnxt = 0;
-                Ds41TeacherTop128Record ptrec;
-                step_ok = (run_ds41_decode_step(eng, pctx, 2, pnxt, ptrec) == PT_OK);
-            }
-            if (step_ok) eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
-            char b[256];
-            if (step_ok) {
-                snprintf(b, sizeof(b),
-                         "{\"ok\":true,\"status\":\"healthy\",\"active_backend\":\"tpu\",\"elapsed_ms\":%.1f,\"generated_tokens\":1,\"queue_state\":\"idle\"}",
-                         now_ms() - t0);
-                http_send_json(cfd, 200, "OK", b);
-            } else {
-                snprintf(b, sizeof(b),
-                         "{\"ok\":false,\"status\":\"unhealthy\",\"error\":\"probe_forward_failed\",\"elapsed_ms\":%.1f}",
-                         now_ms() - t0);
-                http_send_json(cfd, 503, "Service Unavailable", b);
+                usleep(2000);
             }
             close(cfd);
             continue;
@@ -6069,10 +6200,14 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
                 std::vector<Ds41TeacherTop128Record> teacher_recs;
                 Ds41GenResult res;
-                PtStatus gst = generate_real_sequence(
-                    eng, eng.coord_seq, prompt_ids, l3_cached_prefix, max_toks, true, &sse, res,
-                    eng.cfg.dump_top128_path.empty() ? nullptr : &teacher_recs,
-                    req_allow_dspark, eff_think_budget, req_slack_milli);
+                PtStatus gst;
+                {
+                    Ds41StepLockGuard step_guard(&eng.step_mu);
+                    gst = generate_real_sequence(
+                        eng, eng.coord_seq, prompt_ids, l3_cached_prefix, max_toks, true, &sse, res,
+                        eng.cfg.dump_top128_path.empty() ? nullptr : &teacher_recs,
+                        req_allow_dspark, eff_think_budget, req_slack_milli);
+                }
 
                 pthread_mutex_lock(&eng.telem_mu);
                 eng.active_slots_live = 0;
@@ -6183,10 +6318,16 @@ static int run_http_server(Ds41TpuEngine &eng) {
             for (int t = 0; t < max_toks; t++) {
                 int32_t next_id = 0;
                 Ds41TeacherTop128Record trec;
-                if (run_ds41_decode_step(eng, ctx_ids.data(), ctx_ids.size(), next_id, trec) != PT_OK) {
+                PtStatus dst_rc;
+                {
+                    Ds41StepLockGuard step_guard(&eng.step_mu);
+                    dst_rc = run_ds41_decode_step(eng, ctx_ids.data(), ctx_ids.size(), next_id, trec);
+                }
+                if (dst_rc != PT_OK) {
                     failed = true;
                     break;
                 }
+                eng.gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                 ctx_ids.push_back(next_id);
                 teacher_recs.push_back(trec);
 

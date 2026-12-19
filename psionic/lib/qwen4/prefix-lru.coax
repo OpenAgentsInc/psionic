@@ -400,34 +400,40 @@ q4_prefix_dec_lock :: (
   out_release_steps: [] s32
 ) -> bool #export_c #effects(all) {
   idx := receipt.anchor_slot;
-  if !receipt.valid || idx < 0 || idx >= slots.count ||
-     receipt.full_kv_delta <= 0 || receipt.swa_delta < 0 ||
-     receipt.gdn_slot_delta < 0 || receipt.gdn_slot_delta > 1 {
+  if !receipt.valid || idx < 0 || idx >= slots.count {
     return false;
   }
   s := slots[idx];
-  if !s.valid || s.lock_refs < 1 ||
-     (receipt.swa_delta > 0 && s.swa_lock_refs < 1) ||
-     (receipt.gdn_slot_delta > 0 && s.gdn_lock_refs < 1) {
+  exp_gdn := ifx s.has_gdn_ckpt then 1 else 0;
+  swa_step := ifx receipt.swa_delta > 0 then 1 else 0;
+  next_lock := s.lock_refs - 1;
+  next_swa := s.swa_lock_refs - swa_step;
+  next_gdn := s.gdn_lock_refs - exp_gdn;
+  if !s.valid || s.pos <= 0 || s.swa_tokens < 0 ||
+     receipt.full_kv_delta != s.pos ||
+     receipt.swa_delta != s.swa_tokens ||
+     receipt.gdn_slot_delta != exp_gdn ||
+     next_swa < 0 || next_swa > next_lock ||
+     next_gdn < 0 || next_gdn > next_lock {
     return false;
   }
 
   step_pos := 0;
-  if receipt.gdn_slot_delta > 0 {
-    slots[idx].gdn_lock_refs -= 1;
+  if exp_gdn > 0 {
+    slots[idx].gdn_lock_refs = next_gdn;
     if step_pos < out_release_steps.count {
       out_release_steps[step_pos] = 1;
       step_pos += 1;
     }
   }
-  if receipt.swa_delta > 0 {
-    slots[idx].swa_lock_refs -= 1;
+  if swa_step > 0 {
+    slots[idx].swa_lock_refs = next_swa;
     if step_pos < out_release_steps.count {
       out_release_steps[step_pos] = 2;
       step_pos += 1;
     }
   }
-  slots[idx].lock_refs -= 1;
+  slots[idx].lock_refs = next_lock;
   if step_pos < out_release_steps.count {
     out_release_steps[step_pos] = 3;
   }
@@ -915,6 +921,43 @@ q4_prefix_plan_evict_demand :: (
   rc0c := q4_prefix_inc_lock(hslots[..], 0, 512, 64);
   steps2: [2] s32;
   #assert q4_prefix_dec_lock(hslots[..], rc0c, steps2[..]) && steps2[0] == 1 && steps2[1] == 2;
+
+  // Challenger #4 regression: mismatched Q4PrefixLockReceipt from another slot (even with equal pos)
+  // refuses atomically (`false`) without decrementing `lock_refs` or stranding `swa_lock_refs`/`gdn_lock_refs`!
+  ms: [4] Q4HybridSlot;
+  ms[0] = Q4HybridSlot.{valid = true, pos = 2048, swa_tokens = 512, has_gdn_ckpt = true};
+  ms[1] = Q4HybridSlot.{valid = true, pos = 1024, swa_tokens = 0,   has_gdn_ckpt = false};
+  ms[2] = Q4HybridSlot.{valid = true, pos = 2048, swa_tokens = 0,   has_gdn_ckpt = false};
+  mrc0 := q4_prefix_inc_lock(ms[..], 0, 512, 64);
+  mrc1 := q4_prefix_inc_lock(ms[..], 1, 512, 64);
+  mrc2 := q4_prefix_inc_lock(ms[..], 2, 512, 64);
+  swap1 := mrc1; swap1.anchor_slot = 0;
+  #assert !q4_prefix_dec_lock(ms[..], swap1, steps[..]);
+  swap2 := mrc2; swap2.anchor_slot = 0;
+  #assert !q4_prefix_dec_lock(ms[..], swap2, steps[..]);
+  swap_swa := mrc0; swap_swa.swa_delta = 511;
+  #assert !q4_prefix_dec_lock(ms[..], swap_swa, steps[..]);
+  swap_gdn := mrc0; swap_gdn.gdn_slot_delta = 0;
+  #assert !q4_prefix_dec_lock(ms[..], swap_gdn, steps[..]);
+  #assert ms[0].lock_refs == 1 && ms[0].swa_lock_refs == 1 && ms[0].gdn_lock_refs == 1;
+  #assert q4_prefix_dec_lock(ms[..], mrc0, steps[..]) && !q4_hybrid_slot_locked(ms[0]);
+  #assert q4_prefix_dec_lock(ms[..], mrc1, steps[..]) && !q4_hybrid_slot_locked(ms[1]);
+  #assert q4_prefix_dec_lock(ms[..], mrc2, steps[..]) && !q4_hybrid_slot_locked(ms[2]);
+
+  // Independent sub-refcount and slot-shape invariant checks in `q4_prefix_dec_lock`
+  inv_s: [1] Q4HybridSlot;
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 0, lock_refs = 1};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 0}, steps[..]);
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 64, swa_tokens = -1, lock_refs = 1};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 64, swa_delta = -1}, steps[..]);
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 64, swa_tokens = 16, lock_refs = 1, swa_lock_refs = 0};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 64, swa_delta = 16}, steps[..]);
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 64, swa_tokens = 0, lock_refs = 1, swa_lock_refs = 1};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 64, swa_delta = 0}, steps[..]);
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 64, swa_tokens = 0, has_gdn_ckpt = true, lock_refs = 1, gdn_lock_refs = 0};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 64, swa_delta = 0, gdn_slot_delta = 1}, steps[..]);
+  inv_s[0] = Q4HybridSlot.{valid = true, pos = 64, swa_tokens = 0, has_gdn_ckpt = false, lock_refs = 1, gdn_lock_refs = 1};
+  #assert !q4_prefix_dec_lock(inv_s[..], Q4PrefixLockReceipt.{valid = true, anchor_slot = 0, full_kv_delta = 64, swa_delta = 0, gdn_slot_delta = 0}, steps[..]);
 }
 
 #test "checkpoints level 2/3 retains forks+endpoints, caps shallow interior GDN checkpoints, and preserves FULL KV" {

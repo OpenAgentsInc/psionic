@@ -1450,6 +1450,7 @@ Q4_WEAK_HOOK int qwen4_set_external_logits(Qwen4Session *s, const float *logits,
     return -1;
 }
 #endif
+#ifndef QWEN4_HAS_BATCH_SCHEDULER
 Q4_WEAK_HOOK int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
                                          Qwen4Session **out_slot, char *err, size_t err_bytes) {
     (void)primary; (void)slot_max_ctx;
@@ -1457,6 +1458,7 @@ Q4_WEAK_HOOK int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx
     if (err && err_bytes > 0) snprintf(err, err_bytes, "slot open unsupported in mock");
     return -1;
 }
+#endif
 Q4_WEAK_HOOK PsionicLayerDoneCounter *psionic_layer_done_create(int n_layers, int n_blocks) {
     (void)n_layers; (void)n_blocks; return NULL;
 }
@@ -1692,6 +1694,38 @@ Q4_WEAK_HOOK int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store
     return -1;
 }
 #endif /* QWEN4_CUSTOM_L3_HOOKS */
+
+#ifndef QWEN4_CUSTOM_HYBRID_HOOKS
+Q4_WEAK_HOOK void qwen4_session_set_hybrid_ckpt_level(Qwen4Session *s, int level) {
+    (void)s;
+    (void)level;
+}
+
+Q4_WEAK_HOOK void qwen4_session_set_next_save_kind(Qwen4Session *s, int is_fork, int is_endpoint) {
+    (void)s;
+    (void)is_fork;
+    (void)is_endpoint;
+}
+
+Q4_WEAK_HOOK void qwen4_session_set_load_fence(Qwen4Session *s, PsionicLayerDoneCounter *fence) {
+    (void)s;
+    (void)fence;
+}
+
+Q4_WEAK_HOOK Qwen4PrefixLockReceipt qwen4_prefix_lock_matched(Qwen4Session *s, uint64_t salt_id, int cached_tokens) {
+    (void)s;
+    (void)salt_id;
+    (void)cached_tokens;
+    Qwen4PrefixLockReceipt out = { 0, -1, 0, 0, 0, 0 };
+    return out;
+}
+
+Q4_WEAK_HOOK int qwen4_prefix_unlock(Qwen4Session *s, Qwen4PrefixLockReceipt receipt) {
+    (void)s;
+    (void)receipt;
+    return 0;
+}
+#endif /* QWEN4_CUSTOM_HYBRID_HOOKS */
 
 #ifndef QWEN4_CUSTOM_SGMV_HOOKS
 Q4_WEAK_HOOK int qwen4_sgmv_pool_load(Qwen4Session *s, const char *adapter_id,
@@ -1999,6 +2033,10 @@ static void q4_corpus_commit_job_locked(ServerState *sv) {
                     psionic_secure_zero(sv->ext_corpora[slot].packed_tokens,
                                         (size_t)sv->ext_corpora[slot].packed_len * sizeof(int32_t));
                 }
+                if (sv->zdr_mode && sv->ext_corpora[slot].packed_tokens && sv->ext_corpora[slot].packed_len > 0) {
+                    psionic_secure_zero(sv->ext_corpora[slot].packed_tokens,
+                                        (size_t)sv->ext_corpora[slot].packed_len * sizeof(int32_t));
+                }
                 free(sv->ext_corpora[slot].packed_tokens);
             }
             sv->ext_corpora[slot].used = 1;
@@ -2087,6 +2125,7 @@ static void apply_request_tenant_policy_locked(ServerState *sv, const PsionicTen
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
     qwen4_session_set_cache_policy(sv->sess, tc->salt_id, req_now_ms, ttl_ms, sv->zdr_mode);
     qwen4_session_set_request_tier(sv->sess, tc->request_tier, sv->local_kv_reserve_percent);
+    qwen4_session_set_hybrid_ckpt_level(sv->sess, sv->hybrid_ckpt_level);
     (void)qwen4_prefix_sweep_expired(sv->sess, req_now_ms);
     if ((sv->ws_drafter_expires_ms > 0 && req_now_ms >= sv->ws_drafter_expires_ms) ||
         sv->ws_drafter_salt_id != tc->salt_id) {
@@ -2940,7 +2979,7 @@ static int parse_vlm_tile_cache_json(const char *obj_beg, const char *obj_end,
         char hex65[65];
         memcpy(hex65, p + 1, 64u);
         hex65[64] = '\0';
-        if (psionic_hex_decode_exact(hex65, keys32 + (size_t)n_tiles * 32u, 32u) != 0) {
+        if (psionic_tm_hex_decode_cli(hex65, keys32 + (size_t)n_tiles * 32u, 32u) != 0) {
             free(keys32); free(dmask);
             if (err && err_cap) snprintf(err, err_cap, "invalid hex in tile_keys_hex[%d]", n_tiles);
             return -1;
@@ -5499,6 +5538,7 @@ typedef struct {
     int swa_delta;
     int gdn_slot_delta;
     int swa_floor;
+    int engine_backed;
 } Q4SrvLockReceipt;
 
 PSIONIC_SEC_UNUSED static int q4_srv_valid_checkpoints_level(int level) {
@@ -5510,7 +5550,7 @@ PSIONIC_SEC_UNUSED static int q4_srv_valid_checkpoints_level(int level) {
 }
 
 static Q4SrvLockReceipt q4_srv_hybrid_inc_lock(ServerState *sv, int slot_idx) {
-    Q4SrvLockReceipt out = { 0, -1, 0, 0, 0, 0 };
+    Q4SrvLockReceipt out = { 0, -1, 0, 0, 0, 0, 0 };
     int lim = (sv && sv->prefix_slots > 0 && sv->prefix_slots <= 64) ? sv->prefix_slots : 0;
     if (!sv || slot_idx < 0 || slot_idx >= lim) return out;
 #ifdef QWEN4_HAS_COAX_BUNDLE
@@ -5554,9 +5594,45 @@ static Q4SrvLockReceipt q4_srv_hybrid_inc_lock(ServerState *sv, int slot_idx) {
     return out;
 }
 
+static Q4SrvLockReceipt q4_srv_hybrid_lock_matched(ServerState *sv, uint64_t salt_id, int cached_toks) {
+    Q4SrvLockReceipt out = { 0, -1, 0, 0, 0, 0, 0 };
+    if (!sv || cached_toks <= 0) return out;
+    if (sv->sess) {
+        Qwen4PrefixLockReceipt er = qwen4_prefix_lock_matched(sv->sess, salt_id, cached_toks);
+        if (er.valid) {
+            out.valid          = 1;
+            out.anchor_slot    = er.anchor_slot;
+            out.full_kv_delta  = er.full_kv_delta;
+            out.swa_delta      = er.swa_delta;
+            out.gdn_slot_delta = er.gdn_slot_delta;
+            out.swa_floor      = er.swa_floor;
+            out.engine_backed  = 1;
+            return out;
+        }
+        if (qwen4_prefix_slot_count(sv->sess) > 0) {
+            return out;
+        }
+    }
+    for (int hi = 0; hi < sv->prefix_slots && hi < 64; hi++) {
+        if (sv->hybrid_slots[hi].valid && sv->hybrid_slots[hi].salt_id == salt_id &&
+            sv->hybrid_slots[hi].pos == cached_toks) {
+            return q4_srv_hybrid_inc_lock(sv, hi);
+        }
+    }
+    return out;
+}
+
 static void q4_srv_hybrid_dec_lock(ServerState *sv, Q4SrvLockReceipt rc) {
-    int lim = (sv && sv->prefix_slots > 0 && sv->prefix_slots <= 64) ? sv->prefix_slots : 0;
-    if (!sv || !rc.valid || rc.anchor_slot < 0 || rc.anchor_slot >= lim) return;
+    if (!sv || !rc.valid) return;
+    if (rc.engine_backed) {
+        Qwen4PrefixLockReceipt er = {
+            1, rc.anchor_slot, rc.full_kv_delta, rc.swa_delta, rc.gdn_slot_delta, rc.swa_floor
+        };
+        (void)qwen4_prefix_unlock(sv->sess, er);
+        return;
+    }
+    int lim = (sv->prefix_slots > 0 && sv->prefix_slots <= 64) ? sv->prefix_slots : 0;
+    if (rc.anchor_slot < 0 || rc.anchor_slot >= lim) return;
 #ifdef QWEN4_HAS_COAX_BUNDLE
     coax_t_Q4HybridSlot hs[64];
     memset(hs, 0, sizeof(hs));
@@ -5594,11 +5670,25 @@ static void q4_srv_hybrid_dec_lock(ServerState *sv, Q4SrvLockReceipt rc) {
 
 static void q4_srv_hybrid_record_save(ServerState *sv, uint64_t salt_id, int pos,
                                       int is_fork, int is_endpoint, int64_t now_ms, int64_t ttl_ms) {
-    int lim = (sv && sv->prefix_slots > 0 && sv->prefix_slots <= 64) ? sv->prefix_slots : 0;
-    if (!sv || lim <= 0 || pos <= 0) return;
+    if (!sv || pos <= 0) return;
+    if (sv->sess && qwen4_prefix_slot_count(sv->sess) > 0) {
+        /* Engine prefix pool (`s->snaps`) authoritatively tracks hybrid checkpoints & evictions. */
+        return;
+    }
+    int lim = (sv->prefix_slots > 0 && sv->prefix_slots <= 64) ? sv->prefix_slots : 0;
+    if (lim <= 0) return;
     int target = -1;
     for (int i = 0; i < lim; i++) {
-        if (!sv->hybrid_slots[i].valid) { target = i; break; }
+        if (sv->hybrid_slots[i].valid && sv->hybrid_slots[i].salt_id == salt_id &&
+            sv->hybrid_slots[i].pos == pos && sv->hybrid_slots[i].lock_refs == 0) {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) {
+        for (int i = 0; i < lim; i++) {
+            if (!sv->hybrid_slots[i].valid) { target = i; break; }
+        }
     }
     if (target < 0) {
 #ifdef QWEN4_HAS_COAX_BUNDLE
@@ -5821,7 +5911,10 @@ static void handle_props(ServerState *sv, int fd) {
     int64_t dev_toks  = q4_atomic_load_i64(&sv->cache_device_tokens);
     int64_t host_toks = q4_atomic_load_i64(&sv->cache_host_tokens);
     int64_t l3_toks   = q4_atomic_load_i64(&sv->cache_l3_tokens);
-    int64_t evicts    = q4_atomic_load_i64(&sv->cache_evictions_total) + (int64_t)pps.evictions + (int64_t)l3s.lru_evictions;
+    int64_t evicts    = ((qwen4_prefix_slot_count(sv->sess) > 0)
+                             ? (int64_t)pps.evictions
+                             : q4_atomic_load_i64(&sv->cache_evictions_total)) +
+                        (int64_t)l3s.lru_evictions;
     int64_t retr_tot  = q4_atomic_load_i64(&sv->num_retractions_total);
 
     buf_adds(&b, "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-qwen4-v2\",\"backend\":");
@@ -5956,16 +6049,20 @@ static void handle_health_generate(ServerState *sv, int fd, const char *query_st
             if (!batch_busy) {
                 /* Run bounded 1-token forward step on isolated scratch slot (or reset scratch session)
                    with ZERO mutation, eviction, or insertion on user prefix LRU, L2, or L3 caches! */
-                Qwen4Session *probe_s = sv->health_probe_sess ? sv->health_probe_sess : sv->sess;
+                const int is_hsm1 = (sv->next_stage_url[0] != '\0') ? 1 : 0;
+                Qwen4Session *probe_s = (!is_hsm1 && sv->health_probe_sess) ? sv->health_probe_sess : sv->sess;
                 int32_t probe_tok = '\n';
+                if (probe_s == sv->sess && !sv->zdr_mode) {
+                    qwen4_prefix_preserve_resident(sv->sess);
+                }
                 qwen4_session_reset(probe_s);
-                int prc = (sv->next_stage_url[0] == '\0')
+                int prc = !is_hsm1
                               ? qwen4_prefill(probe_s, &probe_tok, 1, 1)
                               : q4_exec_prefill(sv, &probe_tok, 1, 1, 0);
                 const float *lg = (prc == 0) ? qwen4_logits(probe_s) : NULL;
                 int lg_ok = (prc == 0 && lg != NULL && isfinite(lg[0])) ? 1 : 0;
                 qwen4_session_reset(probe_s);
-                if (lg_ok) q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
+                if (lg_ok && !is_hsm1) q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
                 q4_mutex_unlock(&sv->mu);
                 Buf b = {0};
                 if (lg_ok) {
@@ -6907,14 +7004,22 @@ static void q4_slot_append_token(ServerState *sv, int sl, int32_t tok_id) {
     sv->slot_tokens[sl][sv->slot_tokens_len[sl]++] = tok_id;
 }
 
-static void q4_prefix_save_slot(ServerState *sv, Qwen4Session *ss, uint64_t salt_id,
-                                int64_t ttl_ms, const int32_t *tokens, int n_tokens) {
+static void q4_prefix_save_slot_ex(ServerState *sv, Qwen4Session *ss, uint64_t salt_id,
+                                   int64_t ttl_ms, const int32_t *tokens, int n_tokens,
+                                   int is_fork, int is_endpoint) {
     if (!sv || !ss || !tokens || n_tokens <= 0) return;
     int64_t now_ms = wall_epoch_ms();
     /* Set policy on both slot session and cache owner so qwen4_session_fork_state preserves salt_id. */
     qwen4_session_set_cache_policy(ss, salt_id, now_ms, ttl_ms, sv->zdr_mode);
     qwen4_session_set_cache_policy(sv->sess, salt_id, now_ms, ttl_ms, sv->zdr_mode);
+    qwen4_session_set_hybrid_ckpt_level(sv->sess, sv->hybrid_ckpt_level);
+    qwen4_session_set_next_save_kind(sv->sess, is_fork, is_endpoint);
     qwen4_prefix_save_from(sv->sess, ss, tokens, n_tokens);
+}
+
+static void q4_prefix_save_slot(ServerState *sv, Qwen4Session *ss, uint64_t salt_id,
+                                int64_t ttl_ms, const int32_t *tokens, int n_tokens) {
+    q4_prefix_save_slot_ex(sv, ss, salt_id, ttl_ms, tokens, n_tokens, 0, 1);
 }
 
 static void q4_reclaim_aborted_slot(ServerState *sv, int sl, int64_t ttl_ms) {
@@ -6923,7 +7028,7 @@ static void q4_reclaim_aborted_slot(ServerState *sv, int sl, int64_t ttl_ms) {
     int stepped_pos = qwen4_session_pos(ss);
     if (sv->slot_req_ids[sl] != 0 && sv->slot_cache_prompt[sl] && stepped_pos >= 64 &&
         sv->prefix_slots > 0 && sv->slot_tokens[sl] && sv->slot_tokens_len[sl] >= stepped_pos) {
-        q4_prefix_save_slot(sv, ss, sv->slot_salt_ids[sl], ttl_ms, sv->slot_tokens[sl], stepped_pos);
+        q4_prefix_save_slot_ex(sv, ss, sv->slot_salt_ids[sl], ttl_ms, sv->slot_tokens[sl], stepped_pos, 0, 0);
     }
     if (sv->slot_exec_ctx[sl]) {
         ps_exec_pool_drain_slot(sv->exec_pool, sv->slot_exec_ctx[sl]);
@@ -7747,7 +7852,7 @@ static void q4_batch_worker_step(ServerState *sv) {
             if (turn_len >= 64 && cur_pos < turn_len && end_pos >= turn_len) {
                 prc = qwen4_prefill(ss, it->prompt_ptr + cur_pos, turn_len - cur_pos, 0);
                 if (prc == 0) {
-                    q4_prefix_save_slot(sv, ss, it->salt_id, ttl_ms, it->prompt_ptr, turn_len);
+                    q4_prefix_save_slot_ex(sv, ss, it->salt_id, ttl_ms, it->prompt_ptr, turn_len, 1, 0);
                     saved_turn_snap = 1;
                     if (end_pos > turn_len) {
                         prc = qwen4_prefill(ss, it->prompt_ptr + turn_len, end_pos - turn_len, it->emit ? 1 : 0);
@@ -7776,7 +7881,7 @@ static void q4_batch_worker_step(ServerState *sv) {
         if (it->emit) {
             int32_t tok_id = q4_batch_sample_filtered(sv->batch_sched, it->req_id, ss, suppress_tc);
             if (!saved_turn_snap && cache_prompt && it->prompt_len >= 8 && sv->prefix_slots > 0) {
-                q4_prefix_save_slot(sv, ss, it->salt_id, ttl_ms, it->prompt_ptr, it->prompt_len);
+                q4_prefix_save_slot_ex(sv, ss, it->salt_id, ttl_ms, it->prompt_ptr, it->prompt_len, 1, 0);
             }
             q4_slot_append_token(sv, sl, tok_id);
             if (n_pf_emit < PS_BATCH_MAX_SLOTS) {
@@ -8543,6 +8648,7 @@ static int q4_exec_prefill(ServerState *sv, const int32_t *ids, int n_ids,
                 break;
             }
         }
+        q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
     }
 
     free(res_buf);
@@ -8654,6 +8760,7 @@ static void handle_hsm1_forward(ServerState *sv, int fd,
         send_error_json(fd, 500, "Internal Server Error", "qwen4_forward_stage failed");
         return;
     }
+    q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
 
     int64_t n_el = dec.rows * (int64_t)hc_dim;
     int64_t wb = qwen4_allocated_bytes(sv->sess);
@@ -9113,7 +9220,7 @@ static void handle_inference(ServerState *sv, int fd,
     Qwen4PrefixPoolStats pre_pps;
     qwen4_prefix_pool_stats(sv->sess, &pre_pps);
     int cached_toks = 0, req_dev_toks = 0, req_host_toks = 0, req_l3_toks = 0, req_retractions = 0;
-    Q4SrvLockReceipt pfx_lock_rc = { 0, -1, 0, 0, 0, 0 };
+    Q4SrvLockReceipt pfx_lock_rc = { 0, -1, 0, 0, 0, 0, 0 };
     if (imgs.count == 0 && cache_prompt) {
         cached_toks = qwen4_prefix_restore(sv->sess, pp.ids, pp.n_ids);
         if (cached_toks > 0) {
@@ -9122,37 +9229,22 @@ static void handle_inference(ServerState *sv, int fd,
             if (mid_pps.g2_hits > pre_pps.g2_hits) {
                 req_host_toks = cached_toks;
                 q4_atomic_add_i64(&sv->cache_host_tokens, (int64_t)cached_toks);
-                if (sv->l3_load_fence) {
-                    (void)psionic_layer_done_reset(sv->l3_load_fence, 40, 1);
-                    for (int li = 0; li < 40; li++) (void)psionic_layer_done_complete_block(sv->l3_load_fence, li, 0);
-                    (void)psionic_layer_done_wait_all(sv->l3_load_fence, 5000);
-                }
             } else {
                 req_dev_toks = cached_toks;
                 q4_atomic_add_i64(&sv->cache_device_tokens, (int64_t)cached_toks);
             }
-            for (int hi = 0; hi < sv->prefix_slots && hi < 64; hi++) {
-                if (sv->hybrid_slots[hi].valid && sv->hybrid_slots[hi].salt_id == req_tc.salt_id &&
-                    sv->hybrid_slots[hi].pos == cached_toks) {
-                    pfx_lock_rc = q4_srv_hybrid_inc_lock(sv, hi);
-                    break;
-                }
-            }
+            pfx_lock_rc = q4_srv_hybrid_lock_matched(sv, req_tc.salt_id, cached_toks);
         }
         if (cached_toks == 0 && sv->l3_store) {
             int l3_restored = 0;
-            if (sv->l3_load_fence) (void)psionic_layer_done_reset(sv->l3_load_fence, 40, 1);
             if (qwen4_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
                                          req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
                                          cache_prompt, pp.ids, pp.n_ids, &l3_restored) == PSIONIC_L3_OK &&
                 l3_restored > 0) {
-                if (sv->l3_load_fence) {
-                    for (int li = 0; li < 40; li++) (void)psionic_layer_done_complete_block(sv->l3_load_fence, li, 0);
-                    (void)psionic_layer_done_wait_all(sv->l3_load_fence, 5000);
-                }
                 cached_toks = l3_restored;
                 req_l3_toks = l3_restored;
                 q4_atomic_add_i64(&sv->cache_l3_tokens, (int64_t)l3_restored);
+                pfx_lock_rc = q4_srv_hybrid_lock_matched(sv, req_tc.salt_id, cached_toks);
                 qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, cached_toks);
                 PsionicL3Stats l3s;
                 psionic_l3_get_stats(sv->l3_store, &l3s);
@@ -9262,6 +9354,7 @@ static void handle_inference(ServerState *sv, int fd,
             if (sys_len >= 32 && sys_len < pp.n_ids) {
                 pf_rc = q4_exec_prefill(sv, pp.ids, sys_len, 1, seq);
                 if (pf_rc == 0) {
+                    qwen4_session_set_next_save_kind(sv->sess, 1, 0);
                     qwen4_prefix_save(sv->sess, pp.ids, sys_len);
                     q4_srv_hybrid_record_save(sv, req_tc.salt_id, sys_len, 1, 0, wall_epoch_ms(),
                                               sv->cache_ttl_sec > 0 ? (int64_t)sv->cache_ttl_sec * 1000LL : 0);
@@ -9278,6 +9371,7 @@ static void handle_inference(ServerState *sv, int fd,
                     if (seed_turn_len > sys_len && seed_turn_len < pp.n_ids) {
                         pf_rc = q4_exec_prefill(sv, pp.ids + sys_len, seed_turn_len - sys_len, 1, seq);
                         if (pf_rc == 0) {
+                            qwen4_session_set_next_save_kind(sv->sess, 1, 1);
                             qwen4_prefix_save(sv->sess, pp.ids, seed_turn_len);
                             q4_srv_hybrid_record_save(sv, req_tc.salt_id, seed_turn_len, 1, 1, wall_epoch_ms(),
                                                       sv->cache_ttl_sec > 0 ? (int64_t)sv->cache_ttl_sec * 1000LL : 0);
@@ -9293,6 +9387,7 @@ static void handle_inference(ServerState *sv, int fd,
             } else if (seed_turn_len > cached_toks && seed_turn_len < pp.n_ids) {
                 pf_rc = q4_exec_prefill(sv, pp.ids + cached_toks, seed_turn_len - cached_toks, 1, seq);
                 if (pf_rc == 0) {
+                    qwen4_session_set_next_save_kind(sv->sess, 1, 1);
                     qwen4_prefix_save(sv->sess, pp.ids, seed_turn_len);
                     q4_srv_hybrid_record_save(sv, req_tc.salt_id, seed_turn_len, 1, 1, wall_epoch_ms(),
                                               sv->cache_ttl_sec > 0 ? (int64_t)sv->cache_ttl_sec * 1000LL : 0);
@@ -9326,6 +9421,7 @@ static void handle_inference(ServerState *sv, int fd,
     if (client_aborted) {
         int stepped_pf = qwen4_session_pos(sv->sess);
         if (imgs.count == 0 && cache_prompt && stepped_pf > cached_toks && stepped_pf <= pp.n_ids) {
+            qwen4_session_set_next_save_kind(sv->sess, 0, 0);
             qwen4_prefix_save(sv->sess, pp.ids, stepped_pf);
         }
         if (imgs.count == 0 && stepped_pf > 0 && stepped_pf <= pp.n_ids) {
@@ -10238,6 +10334,7 @@ static void handle_inference(ServerState *sv, int fd,
                                 memcpy(canon_full + base_n, one_ids + body_off, (size_t)suf_n * sizeof(int32_t));
                                 int base = qwen4_prefix_restore(sv->sess, canon_full, base_n);
                                 if (qwen4_prefill(sv->sess, canon_full + base, canon_total - base, 1) == 0) {
+                                    qwen4_session_set_next_save_kind(sv->sess, 0, 1);
                                     qwen4_prefix_save(sv->sess, canon_full, canon_total);
                                     if (sv->l3_store) {
                                         int prev_l3 = psionic_l3_query_committed_prefix(
@@ -10265,6 +10362,7 @@ static void handle_inference(ServerState *sv, int fd,
         }
         if (!saved_canon) {
             if (cache_prompt && !saved_seed_turn && (stepped_pos > pp.n_ids || stepped_pos > cached_toks)) {
+                qwen4_session_set_next_save_kind(sv->sess, (max_tok == 0) ? 1 : 0, 1);
                 qwen4_prefix_save(sv->sess, stepped_ids, stepped_pos);
                 q4_srv_hybrid_record_save(sv, req_tc.salt_id, stepped_pos, (max_tok == 0) ? 1 : 0, 1, wall_epoch_ms(),
                                           sv->cache_ttl_sec > 0 ? (int64_t)sv->cache_ttl_sec * 1000LL : 0);
@@ -10693,6 +10791,10 @@ static void handle_workspace_context(ServerState *sv, int fd, const char *method
             if (npk) {
                 memcpy(npk, sv->ws_drafter.ws_tokens, (size_t)sv->ws_drafter.ws_len * sizeof(int32_t));
                 npk[sv->ws_drafter.ws_len] = -1;
+                if (sv->zdr_mode && sv->ext_corpora[slot].packed_tokens && sv->ext_corpora[slot].packed_len > 0) {
+                    psionic_secure_zero(sv->ext_corpora[slot].packed_tokens,
+                                        (size_t)sv->ext_corpora[slot].packed_len * sizeof(int32_t));
+                }
                 free(sv->ext_corpora[slot].packed_tokens);
                 sv->ext_corpora[slot].used = 1;
                 snprintf(sv->ext_corpora[slot].corpus_id, sizeof(sv->ext_corpora[slot].corpus_id), "workspace");
@@ -13556,6 +13658,8 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     snprintf(sv->model_defaults_json, sizeof(sv->model_defaults_json),
              "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}");
     sv->l3_load_fence = psionic_layer_done_create(40, 1);
+    qwen4_session_set_load_fence(sess, sv->l3_load_fence);
+    qwen4_session_set_hybrid_ckpt_level(sess, sv->hybrid_ckpt_level);
     sv->health_probe_sess = NULL;
     {
         char perr[128] = {0};
@@ -13572,6 +13676,7 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
         if (q4_mkdir_p(capture_dir) != 0) {
             snprintf(err, err_cap, "failed to create --capture-jsonl directory '%s'", capture_dir);
             if (sv->health_probe_sess) { qwen4_session_close(sv->health_probe_sess); sv->health_probe_sess = NULL; }
+            qwen4_session_set_load_fence(sess, NULL);
             if (sv->l3_load_fence) { psionic_layer_done_destroy(sv->l3_load_fence); sv->l3_load_fence = NULL; }
             qwen4_vision_worker_destroy(sv->vision_worker);
             sv->vision_worker = NULL;
@@ -13591,6 +13696,7 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
         if (sv->capture_fd < 0) {
             snprintf(err, err_cap, "failed to open trace file '%s'", trace_path);
             if (sv->health_probe_sess) { qwen4_session_close(sv->health_probe_sess); sv->health_probe_sess = NULL; }
+            qwen4_session_set_load_fence(sess, NULL);
             if (sv->l3_load_fence) { psionic_layer_done_destroy(sv->l3_load_fence); sv->l3_load_fence = NULL; }
             qwen4_vision_worker_destroy(sv->vision_worker);
             sv->vision_worker = NULL;
@@ -13873,6 +13979,9 @@ static void q4_server_destroy_state(ServerState *sv) {
     if (sv->health_probe_sess) {
         qwen4_session_close(sv->health_probe_sess);
         sv->health_probe_sess = NULL;
+    }
+    if (sv->sess) {
+        qwen4_session_set_load_fence(sv->sess, NULL);
     }
     if (sv->l3_load_fence) {
         psionic_layer_done_destroy(sv->l3_load_fence);
@@ -14991,6 +15100,7 @@ int main(int argc, char **argv) {
     }
     sv.drafter_mode = drafter_mode;
     sv.hybrid_ckpt_level = hybrid_ckpt_level;
+    qwen4_session_set_hybrid_ckpt_level(sv.sess, sv.hybrid_ckpt_level);
     sv.corpus_max_tokens = corpus_max_tokens;
     if (md_json[0]) {
         snprintf(sv.model_defaults_json, sizeof(sv.model_defaults_json), "%s", md_json);

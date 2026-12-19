@@ -719,6 +719,67 @@ static int test_layer_done_counter_and_fenced_restore() {
         CHECK(psionic_layer_done_wait_all(fence, 0) == 0);
         CHECK(dst.mem == src.mem && dst.sidecar == src.sidecar);
 
+        /* Asynchronous pipelined restore: sidecar applies immediately, then each layer l=0..3
+           becomes byte-exact across both blocks as soon as psionic_layer_done_wait_layer(fence, l) wakes! */
+        MultiLayerMockEngine async_dst;
+        CHECK(psionic_layer_done_reset(fence, 4, 1) == 0);
+        PsionicL3AsyncRestore *ajob = nullptr;
+        int async_restored = 0;
+        CHECK(psionic_l3_restore_pipelined(st, model_sha, 77ULL, 55ULL, enc ? tkey : nullptr, 1,
+                                           toks.data(), 4096, 1002,
+                                           &MultiLayerMockEngine::prepare_cb, nullptr,
+                                           &MultiLayerMockEngine::apply_cb, &async_dst,
+                                           fence, &ajob, &async_restored) == PSIONIC_L3_OK);
+        CHECK(async_restored == 4096 && ajob != nullptr && async_dst.sidecar == src.sidecar);
+        const size_t blk_bytes = src.n_layers * src.layer_bytes;
+        for (size_t l = 0; l < src.n_layers; l++) {
+            CHECK(psionic_layer_done_wait_layer(fence, (int)l, 5000) == 0);
+            for (int b = 0; b < 2; b++) {
+                const size_t off = (size_t)b * blk_bytes + l * src.layer_bytes;
+                CHECK(memcmp(async_dst.mem.data() + off, src.mem.data() + off, src.layer_bytes) == 0);
+            }
+        }
+        CHECK(psionic_l3_async_wait(ajob) == PSIONIC_L3_OK);
+        CHECK(psionic_layer_done_is_all_ready(fence) == 1);
+        CHECK(async_dst.mem == src.mem);
+
+        /* Corrupting a .l3b block aborts io_fence and fails psionic_l3_async_wait closed */
+        std::string bdir = dir + "/blocks";
+        DIR *bdp = opendir(bdir.c_str());
+        CHECK(bdp != nullptr);
+        std::string victim_blk;
+        struct dirent *bde;
+        while ((bde = readdir(bdp)) != nullptr) {
+            if (bde->d_name[0] != '.') {
+                victim_blk = bdir + "/" + bde->d_name;
+                break;
+            }
+        }
+        closedir(bdp);
+        CHECK(!victim_blk.empty());
+        FILE *cfp = fopen(victim_blk.c_str(), "wb");
+        CHECK(cfp != nullptr);
+        const char bad_bytes[16] = "CORRUPT_BLOCK!!";
+        CHECK(fwrite(bad_bytes, 1, sizeof(bad_bytes), cfp) == sizeof(bad_bytes));
+        fclose(cfp);
+
+        MultiLayerMockEngine bad_dst;
+        CHECK(psionic_layer_done_reset(fence, 4, 1) == 0);
+        PsionicL3AsyncRestore *bjob = nullptr;
+        int bad_restored = 0;
+        int brc = psionic_l3_restore_pipelined(st, model_sha, 77ULL, 55ULL, enc ? tkey : nullptr, 1,
+                                               toks.data(), 4096, 1003,
+                                               &MultiLayerMockEngine::prepare_cb, nullptr,
+                                               &MultiLayerMockEngine::apply_cb, &bad_dst,
+                                               fence, &bjob, &bad_restored);
+        if (brc == PSIONIC_L3_OK && bjob != nullptr) {
+            CHECK(psionic_l3_async_wait(bjob) == PSIONIC_L3_ERR_IO);
+        } else {
+            CHECK(brc == PSIONIC_L3_ERR_IO);
+        }
+        CHECK(psionic_layer_done_wait_layer(fence, 0, 50) == -1);
+        CHECK(psionic_layer_done_wait_all(fence, 50) == -1);
+
         psionic_l3_close(st);
         rm_rf_test_dir(dir);
     }

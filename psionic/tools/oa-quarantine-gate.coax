@@ -132,8 +132,18 @@ qg_jv_f64 :: (d: Jv, at: int, fallback: f64) -> f64 {
 }
 
 qg_jo_scaled_int :: (o: [] Jo, x: f64, scale: int) {
+  if !(x == x) { jo_int(o, 0); return; }
   sx := x * f64(scale);
-  r := ifx sx >= 0.0 then cast(int) (sx + 0.5) else -cast(int) (-sx + 0.5);
+  max_i := 9000000000000000000;
+  max_f := 9000000000000000000.0;
+  r := 0;
+  if sx >= max_f {
+    r = max_i;
+  } else if sx <= -max_f {
+    r = -max_i;
+  } else {
+    r = ifx sx >= 0.0 then cast(int) (sx + 0.5) else -cast(int) (-sx + 0.5);
+  }
   jo_int(o, r);
 }
 
@@ -426,11 +436,22 @@ qg_eval_loo_json :: (src: string, out_buf: [] u8, out_promoted: [] bool) -> stri
   return jo_text(o[..]);
 }
 
+qg_read_catalog_rel :: (name: string, buf: [] u8) -> int {
+  p0: [128] u8; o0: [1] Jo; jo_start(o0[..], p0[..]); jo_put(o0[..], "psionic/configs/model_defaults/"); jo_put(o0[..], name);
+  n := fs_read(jo_text(o0[..]), buf);
+  if n > 0 { return n; }
+  p1: [128] u8; o1: [1] Jo; jo_start(o1[..], p1[..]); jo_put(o1[..], "configs/model_defaults/"); jo_put(o1[..], name);
+  n = fs_read(jo_text(o1[..]), buf);
+  if n > 0 { return n; }
+  p2: [128] u8; o2: [1] Jo; jo_start(o2[..], p2[..]); jo_put(o2[..], "../configs/model_defaults/"); jo_put(o2[..], name);
+  return fs_read(jo_text(o2[..]), buf);
+}
+
 qg_self_test_catalogs :: () -> bool {
   f0: [65536] u8; f1: [65536] u8; f2: [65536] u8;
-  n0 := fs_read("psionic/configs/model_defaults/deepseek_v41.json", f0[..]);
-  n1 := fs_read("psionic/configs/model_defaults/nemochonk.json", f1[..]);
-  n2 := fs_read("psionic/configs/model_defaults/qwen4_exp.json", f2[..]);
+  n0 := qg_read_catalog_rel("deepseek_v41.json", f0[..]);
+  n1 := qg_read_catalog_rel("nemochonk.json", f1[..]);
+  n2 := qg_read_catalog_rel("qwen4_exp.json", f2[..]);
   if n0 <= 0 || n1 <= 0 || n2 <= 0 { return false; }
 
   s0 := cast(string) f0[0..<n0];
@@ -498,7 +519,15 @@ qg_run_self_test :: () -> bool {
 
   loo_bad := "{\"logprob_tol\":0.01,\"prompts\":[{\"reference_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}],\"candidate_runs\":[{\"output_ids\":[11,99],\"output_token_logprobs\":[-0.25,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}]}]}";
   loo_res2 := qg_eval_loo_json(loo_bad, out_b[..], prom[..]);
-  return !prom[0] && qg_contains(loo_res2, "\"reason\":\"loo_parity_regression\"");
+  if prom[0] || !qg_contains(loo_res2, "\"reason\":\"loo_parity_regression\"") { return false; }
+
+  // Challenger #2 regression: finite masked-logit logprobs (-1e20 / -1e30) clamp cleanly without cast trap
+  loo_huge := "{\"logprob_tol\":0.01,\"prompts\":[{\"reference_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}],\"candidate_runs\":[{\"output_ids\":[11,22],\"output_token_logprobs\":[-1e20,-1e30]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]},{\"output_ids\":[11,22],\"output_token_logprobs\":[0.0,-0.5]}]}]}";
+  loo_res3 := qg_eval_loo_json(loo_huge, out_b[..], prom[..]);
+  return !prom[0] &&
+         qg_contains(loo_res3, "\"verdict\":\"rejected\"") &&
+         qg_contains(loo_res3, "\"reason\":\"loo_parity_regression\"") &&
+         qg_contains(loo_res3, "\"max_cand_lp_drift_ppm\":9000000000000000000");
 }
 
 tool_main :: () -> int #export_c #effects(all) {

@@ -151,6 +151,20 @@ md_has_non_ws_json :: (raw: string) -> bool #export_c #effects(all) {
   return md_has_non_ws(cast(string) tmp[0..<n]);
 }
 
+// Validates that `raw` unescapes within 2,048 bytes, contains zero control
+// characters (< 0x20, including \n, \r, \t), and has >= 1 non-space character.
+md_is_clean_json_str :: (raw: string) -> bool #effects(all) {
+  buf: [2048] u8;
+  n := jv_unescape(raw, buf[..]);
+  has_non_sp := false;
+  for i: 0..<n {
+    c := buf[i];
+    if c < 0x20 { return false; }
+    if c != ' ' { has_non_sp = true; }
+  }
+  return has_non_sp;
+}
+
 md_in_list :: (s: string, list: [] const string) -> bool #effects(all) {
   for i: 0..<list.count {
     if s == list[i] { return true; }
@@ -340,7 +354,7 @@ md_parse_entry :: (v: Jv, enode: int, file_name: string, out_entry: [] MdEntry) 
   arn := jv_get(v, enode, "architecture");
   rsn := jv_get(v, enode, "reason");
   vln := jv_get(v, enode, "values");
-  if jv_kind(v, idn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, idn)) ||
+  if jv_kind(v, idn) != JV_STRING || !md_is_clean_json_str(jv_raw(v, idn)) ||
      jv_kind(v, arn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, arn)) ||
      jv_kind(v, rsn) != JV_STRING || !md_has_non_ws_json(jv_raw(v, rsn)) ||
      jv_kind(v, vln) != JV_OBJECT || jv_len(v, vln) < 1 {
@@ -434,7 +448,7 @@ md_parse_entry :: (v: Jv, enode: int, file_name: string, out_entry: [] MdEntry) 
     vk := jv_kind(v, vcur);
     is_str := false;
     if vk == JV_STRING {
-      if !md_has_non_ws_json(jv_raw(v, vcur)) { return MD_ERR_BAD_VALUE; }
+      if !md_is_clean_json_str(jv_raw(v, vcur)) { return MD_ERR_BAD_VALUE; }
       is_str = true;
     } else if vk != JV_TRUE && vk != JV_NUMBER {
       return MD_ERR_BAD_VALUE;
@@ -479,8 +493,14 @@ md_load_catalog_file :: (
     one: [1] MdEntry;
     prc := md_parse_entry(v, ecur, file_name, one[..]);
     if prc != MD_OK { return prc; }
+    one_id_buf: [2048] u8;
+    one_id_n := jv_unescape(one[0].id, one_id_buf[..]);
     for prev: 0..<io_count[0] {
-      if entries[prev].id == one[0].id { return MD_ERR_DUPLICATE_ID; }
+      prev_id_buf: [2048] u8;
+      prev_id_n := jv_unescape(entries[prev].id, prev_id_buf[..]);
+      if cast(string) prev_id_buf[0..<prev_id_n] == cast(string) one_id_buf[0..<one_id_n] {
+        return MD_ERR_DUPLICATE_ID;
+      }
     }
     entries[io_count[0]] = one[0];
     io_count[0] += 1;
@@ -733,12 +753,16 @@ md_resolve_catalog_c :: (
   if sel.status == MD_ERR_TIE {
     ea := entries[sel.tie_idx_a];
     eb := entries[sel.tie_idx_b];
+    ea_buf: [2048] u8;
+    eb_buf: [2048] u8;
+    ea_n := jv_unescape(ea.id, ea_buf[..]);
+    eb_n := jv_unescape(eb.id, eb_buf[..]);
     _ = md_append_bytes(out_err, err_len[..], "ambiguous model_defaults tie between '");
-    _ = md_append_bytes(out_err, err_len[..], ea.id);
+    _ = md_append_bytes(out_err, err_len[..], cast(string) ea_buf[0..<ea_n]);
     _ = md_append_bytes(out_err, err_len[..], "' (");
     _ = md_append_bytes(out_err, err_len[..], ea.file);
     _ = md_append_bytes(out_err, err_len[..], ") and '");
-    _ = md_append_bytes(out_err, err_len[..], eb.id);
+    _ = md_append_bytes(out_err, err_len[..], cast(string) eb_buf[0..<eb_n]);
     _ = md_append_bytes(out_err, err_len[..], "' (");
     _ = md_append_bytes(out_err, err_len[..], eb.file);
     _ = md_append_bytes(out_err, err_len[..], ")");
@@ -765,9 +789,12 @@ md_resolve_catalog_c :: (
   }
 
   win := entries[sel.winner_idx];
+  id_buf: [2048] u8;
+  id_n := jv_unescape(win.id, id_buf[..]);
+  win_id := cast(string) id_buf[0..<id_n];
   dec_buf: [2048] u8;
   rn := jv_unescape(win.reason, dec_buf[..]);
-  jo_key(o[..], "matched_id"); jo_str(o[..], win.id);
+  jo_key(o[..], "matched_id"); jo_str(o[..], win_id);
   jo_key(o[..], "file"); jo_str(o[..], win.file);
   jo_key(o[..], "reason"); jo_str(o[..], cast(string) dec_buf[0..<rn]);
   jo_key(o[..], "applied");
@@ -793,7 +820,7 @@ md_resolve_catalog_c :: (
       } else {
         jo_raw(o[..], fv.raw_val);
       }
-      jo_key(o[..], "entry_id"); jo_str(o[..], win.id);
+      jo_key(o[..], "entry_id"); jo_str(o[..], win_id);
       jo_key(o[..], "file"); jo_str(o[..], win.file);
       jo_end(o[..]);
 
@@ -801,7 +828,7 @@ md_resolve_catalog_c :: (
               md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
               md_append_bytes(out_applied_tsv, tsv_len[..], val_str) &&
               md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
-              md_append_bytes(out_applied_tsv, tsv_len[..], win.id) &&
+              md_append_bytes(out_applied_tsv, tsv_len[..], win_id) &&
               md_append_bytes(out_applied_tsv, tsv_len[..], "\t") &&
               md_append_bytes(out_applied_tsv, tsv_len[..], win.file) &&
               md_append_bytes(out_applied_tsv, tsv_len[..], "\n");
@@ -1213,4 +1240,65 @@ md_resolve_catalog_c :: (
   #assert md_resolve_catalog_c(false, 0, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
   #assert md_resolve_catalog_c(true, 0, "", "", "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "", 0, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
   #assert md_resolve_catalog_c(true, 1, "qwen4_exp.json", cat_q4, "", "", "", "", "", "", "qwen4exp", "", "", "", 1, "metal", 0, 0, 9, "", "M3", 36000000000, "", tiny_j[..], tbuf[..], ebuf[..], cnts[..]) == MD_ERR_CAPACITY;
+}
+
+#test "unescaped duplicate IDs, TSV control-char injection in id/values, and unescaped matched_id/entry_id/tie emission" #steps 80000000 {
+  #assert !md_is_clean_json_str("");
+  #assert !md_is_clean_json_str("   ");
+  #assert !md_is_clean_json_str("\\u");
+  #assert md_is_clean_json_str(" a");
+  #assert !md_is_clean_json_str("\\u001fa");
+  #assert md_is_clean_json_str("\\u0020a");
+
+  nodes: [MD_JSON_NODES] JvNode;
+  entries: [8] MdEntry;
+  cnt: [1] int;
+
+  // Same-file & cross-file Unicode-escaped duplicate ID (`"dup-id"` vs `"dup\u002did"`) -> MD_ERR_DUPLICATE_ID!
+  dup_same := "{\"schema_version\":1,\"entries\":[{\"id\":\"dup-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r1\"},{\"id\":\"dup\\u002did\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":8192},\"reason\":\"r2\"}]}";
+  #assert md_load_catalog_file("dup.json", dup_same, nodes[..], entries[..], cnt[..]) == MD_ERR_DUPLICATE_ID;
+
+  cnt[0] = 0;
+  f_plain := "{\"schema_version\":1,\"entries\":[{\"id\":\"dup-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r1\"}]}";
+  f_esc   := "{\"schema_version\":1,\"entries\":[{\"id\":\"dup\\u002did\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":8192},\"reason\":\"r2\"}]}";
+  #assert md_load_catalog_file("f1.json", f_plain, nodes[..], entries[..], cnt[..]) == MD_OK && cnt[0] == 1;
+  #assert md_load_catalog_file("f2.json", f_esc, nodes[..], entries[..], cnt[..]) == MD_ERR_DUPLICATE_ID;
+
+  // Control characters (< 0x20: \n, \r, \t, \u001f) in `values` or `id` are rejected at load time (blocking TSV injection)!
+  cnt[0] = 0;
+  tsv_inj := "{\"schema_version\":1,\"entries\":[{\"id\":\"ok-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\"mtp\\n--max-ctx\\t999999\"},\"reason\":\"r\"}]}";
+  #assert md_load_catalog_file("inj.json", tsv_inj, nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"ok-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\"mtp\\tbad\"},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"ok-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\"mtp\\rbad\"},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"ok-id\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\"mtp\\u001f\"},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_VALUE;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"bad\\nid\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"bad\\tid\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+  #assert md_load_catalog_file("inj.json", "{\"schema_version\":1,\"entries\":[{\"id\":\"bad\\u001fid\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r\"}]}", nodes[..], entries[..], cnt[..]) == MD_ERR_BAD_ENTRY;
+
+  // Escaped `id` emits cleanly unescaped in `matched_id`, `entry_id`, `out_applied_tsv`, and tie errors (never double-escaped)!
+  jbuf: [4096] u8;
+  tbuf: [2048] u8;
+  ebuf: [512] u8;
+  cnts: [5] s32;
+  cat_esc := "{\"schema_version\":1,\"entries\":[{\"id\":\"qwen4\\u002dm5\",\"architecture\":\"qwen4exp\",\"values\":{\"--drafter\":\"dflash\\u0032\"},\"reason\":\"ok\"}]}";
+  #assert md_resolve_catalog_c(
+    true, 1, "qwen4_exp.json", cat_esc, "", "", "", "", "", "",
+    "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "M5", 64000000000,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  ) == MD_OK;
+  #assert cast(string) tbuf[0..<cnts[1]] == "--drafter\tdflash2\tqwen4-m5\tqwen4_exp.json\n";
+  pnodes: [128] JvNode;
+  pd: [1] Jv;
+  #assert jv_parse(pd[..], cast(string) jbuf[0..<cnts[0]], pnodes[..]);
+  #assert jv_raw_eq(jv_raw(pd[0], jv_get(pd[0], 0, "matched_id")), "qwen4-m5");
+  app0 := jv_at(pd[0], jv_get(pd[0], 0, "applied"), 0);
+  #assert jv_raw_eq(jv_raw(pd[0], jv_get(pd[0], app0, "entry_id")), "qwen4-m5");
+
+  cat_tie_esc := "{\"schema_version\":1,\"entries\":[{\"id\":\"tie\\u002d1\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":4096},\"reason\":\"r1\"},{\"id\":\"tie\\u002d2\",\"architecture\":\"qwen4exp\",\"values\":{\"--max-ctx\":8192},\"reason\":\"r2\"}]}";
+  #assert md_resolve_catalog_c(
+    true, 1, "tie.json", cat_tie_esc, "", "", "", "", "", "",
+    "qwen4exp", "", "", "", 1, "metal", 0, 0, 10, "", "M5", 64000000000,
+    "", jbuf[..], tbuf[..], ebuf[..], cnts[..]
+  ) == MD_ERR_TIE;
+  #assert cast(string) ebuf[0..<cnts[2]] == "ambiguous model_defaults tie between 'tie-1' (tie.json) and 'tie-2' (tie.json)";
 }

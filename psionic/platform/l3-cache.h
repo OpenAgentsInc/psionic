@@ -246,6 +246,36 @@ int psionic_l3_restore_fenced(PsionicL3Store *store,
                               PsionicLayerDoneCounter *io_fence,
                               int *out_restored_tokens);
 
+typedef struct PsionicL3AsyncRestore PsionicL3AsyncRestore;
+
+/* Asynchronous pipelined L3 restore:
+   Authenticates the boundary sidecar, invokes `prepare_block_fn` + `apply_sidecar_fn`
+   (restoring recurrent GDN/PLE state and non-block tail KV), resets `io_fence` to
+   `(n_layers, n_blocks)`, and spawns a background loader streaming `.l3b` KV spans into L1
+   while signaling `psionic_layer_done_complete_block(io_fence, span_idx, block_idx)` as
+   each layer span completes (layer-major on plaintext `.l3b` so Layer 0 wakes across all
+   blocks before Layer 1..N-1 finish, and chunk-authenticated on PSQ4ENC2).
+   When `*out_async != NULL`, caller MUST call `psionic_l3_async_wait(*out_async)` before
+   freeing or resetting the target L1 buffers or closing `store`. */
+int psionic_l3_restore_pipelined(PsionicL3Store *store,
+                                 const uint8_t model_sha32[32],
+                                 uint64_t quant_profile,
+                                 uint64_t tenant_salt_id,
+                                 const uint8_t tenant_enc_key32[32],
+                                 int cache_prompt,
+                                 const int32_t *req_tokens,
+                                 int req_n_tokens,
+                                 int64_t io_now_epoch_sec,
+                                 PsionicL3PrepareBlockLoadFn prepare_block_fn,
+                                 PsionicL3FinishBlockLoadFn finish_block_fn,
+                                 PsionicL3ApplySidecarFn apply_sidecar_fn,
+                                 void *engine_ctx,
+                                 PsionicLayerDoneCounter *io_fence,
+                                 PsionicL3AsyncRestore **out_async,
+                                 int *out_restored_tokens);
+
+int psionic_l3_async_wait(PsionicL3AsyncRestore *async);
+
 /* Lookup whether a specific conversation/prefix already has a saved checkpoint on L3
    and return its highest committed token count (0 if none), so prev_ckpt_tokens and
    sys_already_saved are accurate even across cold restarts! */
