@@ -139,6 +139,7 @@ static int64_t wall_epoch_ms(void) {
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
@@ -148,6 +149,36 @@ static int64_t wall_epoch_ms(void) {
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#define Q4_SERVE_MAX_COAX_STACK_BOUND_BYTES (131072u)
+#define Q4_SERVE_MAX_C_REQ_STACK_BYTES      (131072u)
+#define Q4_SERVE_WORKER_STACK_BYTES         (8u * 1024u * 1024u)
+#define Q4_SERVE_AUX_STACK_BYTES            (2u * 1024u * 1024u)
+_Static_assert(Q4_SERVE_WORKER_STACK_BYTES >=
+               2u * (Q4_SERVE_MAX_COAX_STACK_BOUND_BYTES + Q4_SERVE_MAX_C_REQ_STACK_BYTES),
+               "qwen4-serve worker pthread stack must be >= 2x worst-case #stack_bound + C request frame");
+_Static_assert(Q4_SERVE_AUX_STACK_BYTES >=
+               2u * (Q4_SERVE_MAX_COAX_STACK_BOUND_BYTES + Q4_SERVE_MAX_C_REQ_STACK_BYTES),
+               "qwen4-serve auxiliary pthread stack must be >= 2x worst-case #stack_bound + C request frame");
+
+static int q4_pthread_create_bounded(pthread_t *th, int detached, size_t stack_bytes,
+                                     void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    if (detached) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    }
+#ifdef PTHREAD_STACK_MIN
+    if (stack_bytes < (size_t)PTHREAD_STACK_MIN) stack_bytes = (size_t)PTHREAD_STACK_MIN;
+#endif
+    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
+    int rc = pthread_create(th, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
 typedef pthread_mutex_t Q4Mutex;
 static void q4_mutex_init(Q4Mutex *m)    { pthread_mutex_init(m, NULL); }
 static void q4_mutex_destroy(Q4Mutex *m) { pthread_mutex_destroy(m); }
@@ -890,7 +921,7 @@ static void q4_async_sse_start(int fd, const Qwen4Tokenizer *opt_tok) {
     qwen4_utf8_decoder_init(&w->utf8_dec);
     pthread_mutex_init(&w->wake_mu, NULL);
     pthread_cond_init(&w->wake_cv, NULL);
-    if (pthread_create(&w->th, NULL, q4_async_sse_thread_main, w) != 0) {
+    if (q4_pthread_create_bounded(&w->th, 0, Q4_SERVE_AUX_STACK_BYTES, q4_async_sse_thread_main, w) != 0) {
         pthread_cond_destroy(&w->wake_cv);
         pthread_mutex_destroy(&w->wake_mu);
         free(w);
@@ -11629,7 +11660,8 @@ static void handle_corpus_add(ServerState *sv, int fd, const char *body, size_t 
     sv->corpus_loader_th = CreateThread(NULL, 0, q4_corpus_loader_entry, job, 0, NULL);
     if (sv->corpus_loader_th) { spawned = 1; sv->corpus_loader_joinable = 1; }
 #else
-    if (pthread_create(&sv->corpus_loader_th, NULL, q4_corpus_loader_entry, job) == 0) {
+    if (q4_pthread_create_bounded(&sv->corpus_loader_th, 0, Q4_SERVE_AUX_STACK_BYTES,
+                                  q4_corpus_loader_entry, job) == 0) {
         spawned = 1;
         sv->corpus_loader_joinable = 1;
     }
@@ -13906,12 +13938,7 @@ static void dispatch_client_conn(ServerState *sv, int cfd) {
     CloseHandle(th);
 #else
     pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
-    int rc = pthread_create(&th, &attr, client_worker_entry, t);
-    pthread_attr_destroy(&attr);
+    int rc = q4_pthread_create_bounded(&th, 1, Q4_SERVE_WORKER_STACK_BYTES, client_worker_entry, t);
     if (rc != 0) {
         q4_atomic_add_int(&sv->active_clients, -1);
         handle_client(sv, cfd);
@@ -14237,7 +14264,8 @@ PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int 
     }
     sv->batch_worker_started = 1;
 #else
-    if (pthread_create(&sv->batch_worker_th, NULL, q4_batch_worker_entry, sv) != 0) {
+    if (q4_pthread_create_bounded(&sv->batch_worker_th, 0, Q4_SERVE_WORKER_STACK_BYTES,
+                                  q4_batch_worker_entry, sv) != 0) {
         ps_batch_destroy(sv->batch_sched);
         sv->batch_sched = NULL;
         for (int i = 0; i < opened; i++) { qwen4_session_close(sv->slot_sessions[i]); sv->slot_sessions[i] = NULL; }

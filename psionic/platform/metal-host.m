@@ -3354,3 +3354,11 @@ int pm_m5_tensorops_verified(void) {
     if (pm_m5_tensorops_selftest(&rep, 0) != PM_OK) return 0;
     return rep.verified;
 }
+
+_Static_assert(PM_GETTER_STACK_BOUND_BYTES <= PM_BARRIER_STACK_BOUND_BYTES &&
+               PM_BARRIER_STACK_BOUND_BYTES <= PM_DISPATCH_STACK_BOUND_BYTES &&
+               PM_DISPATCH_STACK_BOUND_BYTES <= PM_COMPILE_STACK_BOUND_BYTES &&
+               PM_COMPILE_STACK_BOUND_BYTES <= PM_SELFTEST_STACK_BOUND_BYTES,
+               "Metal host stack-bound tiers must be monotonic");
+_Static_assert(PM_HOST_MAX_SELF_STACK_BYTES <= PM_COMPILE_STACK_BOUND_BYTES,
+               "PM_COMPILE_STACK_BOUND_BYTES must cover PM_HOST_MAX_SELF_STACK_BYTES");

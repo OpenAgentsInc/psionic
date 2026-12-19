@@ -1,0 +1,224 @@
+// Checked #foreign #stack_bound(BYTES) summary contract for Psionic's four
+// C/Objective-C platform shims:
+//   - psionic/platform/verified-file.c  (verified-file.h)
+//   - psionic/platform/cuda-host.c      (cuda-host.h)
+//   - psionic/platform/metal-host.m     (metal-host.h)
+//   - psionic/platform/tpu-host.c       (tpu-host.h)
+//
+// Verified directly against `$COAX_CC -c -fstack-usage` (-O0 and -O2) and
+// `coax deps --stack` / `coax deps --trust` by psionic/tests/check_stack_bounds.sh:
+// zero VLAs/alloca (`dynamic_frame_count == 0`) and every public C symbol's
+// static frame fits within its declared `#stack_bound`.
+#authority;
+
+HS_VF_MAX_SELF_BYTES :: 73728;
+HS_PC_MAX_SELF_BYTES :: 20480;
+HS_PM_MAX_SELF_BYTES :: 8192;
+HS_PT_MAX_SELF_BYTES :: 16384;
+HS_MAX_BOUND_BYTES   :: 67108864;
+
+// ---- verified-file.c (verified-file.h) --------------------------------------
+vf_attach_fd :: (e: u64, fd: s32, f: u64) #foreign #effects(all) #stack_bound(81920);
+vf_map_file  :: (e: u64, path: u64, f: u64) -> s32 #foreign #effects(all) #stack_bound(81920);
+vf_keep      :: (e: u64, kind: u8, capacity: int, shard: int) -> s32 #foreign #effects(all) #stack_bound(24576);
+
+// ---- cuda-host.c (cuda-host.h) ----------------------------------------------
+pc_open                     :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_reset_context            :: () -> s32 #foreign #effects(all) #stack_bound(32768);
+pc_log                      :: () -> u64 #foreign #effects(all) #stack_bound(1024);
+pc_memory                   :: (free_bytes: u64, total_bytes: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_has_nvrtc                :: () -> s32 #foreign #effects(all) #stack_bound(32768);
+pc_compile_bytes            :: (data: u64, length: u64, name: u64, module: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(65536);
+pc_compile                  :: (source: u64, length: u64, name: u64, module: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(65536);
+pc_kernel                   :: (module: u64, name: u64, kernel: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_unload                   :: (module: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_alloc                    :: (bytes: u64, buffer: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_free                     :: (buffer: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_host_alloc               :: (bytes: u64, pinned: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_host_free                :: (pinned: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_upload                   :: (dst: u64, src: u64, bytes: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_download                 :: (dst: u64, src: u64, bytes: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_copy_d2d                 :: (dst: u64, src: u64, bytes: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_fill                     :: (dst: u64, value: u32, words: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_stream                   :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_event                    :: (event: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_destroy_stream           :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_destroy_event            :: (event: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_program_create           :: (capacity: u64, program: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_program_add              :: (p: u64, kernel: u64, items: int, block: s32, args: u64, count: s32) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_program_ready            :: (p: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_program_set              :: (p: u64, node: u64, kernel: u64, items: int, block: s32, args: u64, count: s32) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_program_replay           :: (p: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_program_free             :: (p: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_capture_begin            :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_capture_end              :: (stream: u64, graph: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_capture_end_ex           :: (stream: u64, instantiate_flags: u64, graph: u64, out_num_nodes: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_capture_abort            :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(32768);
+pc_replay                   :: (graph: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_graph_free               :: (graph: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_device_ordinal           :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_empty_cache              :: () -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_trim_graph_mem           :: () -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_record                   :: (event: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_wait                     :: (stream: u64, event: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_event_seconds            :: (start: u64, end_ev: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_sync_stream              :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(32768);
+pc_sync                     :: () -> s32 #foreign #effects(all) #stack_bound(32768);
+pc_waits                    :: () -> u64 #foreign #effects(all) #stack_bound(1024);
+pc_launch                   :: (kernel: u64, items: int, block: s32, args: u64, count: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_launch_warps             :: (kernel: u64, warps: int, block: s32, args: u64, count: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_launch_groups            :: (kernel: u64, groups: int, threads: s32, args: u64, count: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_launch_groups_smem       :: (kernel: u64, groups: int, threads: s32, smem_bytes: u32, args: u64, count: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_set_kernel_max_smem      :: (kernel: u64, smem_bytes: u32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_highest_compiled_arch    :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_max_coop_groups          :: (kernel: u64, threads: s32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_launch_coop_groups       :: (kernel: u64, groups: int, threads: s32, args: u64, count: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pc_seconds                  :: () -> f64 #foreign #effects(all) #stack_bound(1024);
+pc_prof_active              :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_set_pdl                  :: (enabled: s32) #foreign #effects(all) #stack_bound(1024);
+pc_pdl_enabled              :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_stream_pin_l2            :: (stream: u64, base: u64, bytes: u64, hit_ratio: f32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_has_conditional_graph    :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_parse_cc_override        :: (value: u64, out_enabled: u64) -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_is_confidential_compute  :: () -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_cc_reset_for_test        :: () #foreign #effects(all) #stack_bound(1024);
+pc_host_is_pageable         :: (ptr: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pc_event_sync_raw           :: (event: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_stream_sync_raw          :: (stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_download_raw             :: (dst: u64, src: u64, bytes: u64, stream: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pc_in_capture               :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_record_globaltimer       :: (dst_u64: u64, slot: s32, stream: u64) -> s32 #foreign #effects(all) #stack_bound(65536);
+pc_verify_no_ptx_jit        :: () -> s32 #foreign #effects(all) #stack_bound(4096);
+pc_ptx_jit_fallback_count   :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pc_native_cubin_load_count  :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+
+// ---- metal-host.m (metal-host.h) --------------------------------------------
+pm_open                     :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_log                      :: () -> u64 #foreign #effects(all) #stack_bound(1024);
+pm_memory                   :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_compile                  :: (source: u64, length: u64, name: u64, module: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_compile_fast             :: (source: u64, length: u64, name: u64, module: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_kernel                   :: (module: u64, name: u64, kernel: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_kernels_batch            :: (module: u64, names: u64, count: s32, out_kernels: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_kernel_free              :: (kernel: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_unload                   :: (module: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_alloc                    :: (bytes: u64, buffer: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_alloc_unset              :: (bytes: u64, buffer: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_wrap                     :: (bytes: u64, length: u64, buffer: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_mark_readonly            :: (buffer: u64) #foreign #effects(all) #stack_bound(4096);
+pm_zero_buffer              :: (buffer: u64, offset: u64, bytes: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_free                     :: (buffer: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_contents                 :: (buffer: u64) -> u64 #foreign #effects(all) #stack_bound(1024);
+pm_begin                    :: (batch: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_begin_concurrent         :: (batch: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_barrier                  :: (batch: u64) #foreign #effects(all) #stack_bound(4096);
+pm_launch                   :: (batch: u64, kernel: u64, items: int, lanes: s32, block: s32, args: u64, count: s32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_launch_indirect          :: (batch: u64, kernel: u64, max_items: int, indirect_buf: u64, indirect_offset: int, lanes: s32, args: u64, count: s32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_launch_indirect_block    :: (batch: u64, kernel: u64, max_items: int, indirect_buf: u64, indirect_offset: int, lanes: s32, block: s32, args: u64, count: s32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_wait                     :: (batch: u64, gpu_seconds: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_is_m4                    :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pm_commit_residency         :: () #foreign #effects(all) #stack_bound(8192);
+pm_begin_concurrent_slot    :: (batch: u64, slot: s32) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_patch_first_arg_int      :: (batch: u64, value: int) #foreign #effects(all) #stack_bound(1024);
+pm_submit_async             :: (batch: u64, ticket: u64, slot_out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_submit_async_after       :: (batch: u64, wait_ticket: u64, ticket: u64, slot_out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pm_wait_ticket              :: (ticket: u64, slot: s32, gpu_seconds: u64) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_abort                    :: (batch: u64) #foreign #effects(all) #stack_bound(8192);
+pm_m5_tensorops_selftest    :: (report: u64, force_rerun: s32) -> s32 #foreign #effects(all) #stack_bound(32768);
+pm_m5_tensorops_verified    :: () -> s32 #foreign #effects(all) #stack_bound(32768);
+pm_m5_can_mm_tf32_f16       :: (wkind: s32, rows: s32, cols: s32, n_tok: s32) -> s32 #foreign #effects(all) #stack_bound(32768);
+pm_m5_encode_cvt_tf32_f16   :: (batch: u64, n_tok: s32, cols: s32, x_f32_buf: u64, x_off_bytes: int, xh_buf: u64, xh_off_bytes: int, sf_buf: u64, sf_off_bytes: int) -> s32 #foreign #effects(all) #stack_bound(16384);
+pm_m5_encode_mm_tf32_f16    :: (batch: u64, wkind: s32, rows: s32, cols: s32, n_tok: s32, w1_buf: u64, w1_off_bytes: int, w1_elems: int, w2_buf: u64, w2_off_bytes: int, w2_elems: int, x_f32_buf: u64, x_off_bytes: int, xh_buf: u64, xh_off_bytes: int, sf_buf: u64, sf_off_bytes: int, y_f32_buf: u64, y_off_bytes: int) -> s32 #foreign #effects(all) #stack_bound(16384);
+
+// ---- tpu-host.c (tpu-host.h) ------------------------------------------------
+pt_open                                   :: (info: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_open_distributed                       :: (dist: u64, info: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_close                                  :: () -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_log                                    :: () -> u64 #foreign #effects(all) #stack_bound(1024);
+pt_addressable_device_count               :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pt_global_device_count                    :: () -> s32 #foreign #effects(all) #stack_bound(1024);
+pt_device_id                              :: (device_index: s32, out_id: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_device_memory_stats_full               :: (device_index: s32, out_stats: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_device_memory_stats                    :: (device_index: s32, bytes_in_use: u64, bytes_limit: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_has_layouts_extension                  :: () -> bool #foreign #effects(all) #stack_bound(1024);
+pt_coord_put                              :: (key: u64, val: u64, val_len: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_coord_get                              :: (key: u64, timeout_ms: s32, out_val: u64, out_len: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_parse_xla_layout_string                :: (str: u64, len: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_serialize_compile_options              :: (opts: u64, out: u64, cap: u64, out_len: u64) -> s32 #foreign #effects(all) #stack_bound(24576);
+pt_upload_buffer                          :: (device_index: s32, host_data: u64, dtype: s32, dims: u64, num_dims: u64, out_buffer: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_upload_buffer_with_layout              :: (device_index: s32, host_data: u64, dtype: s32, dims: u64, num_dims: u64, device_layout: u64, out_buffer: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_download_buffer                        :: (buffer: u64, host_dst: u64, host_bytes: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_buffer_size_bytes                      :: (buffer: u64, out_bytes: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_buffer_get_memory_layout               :: (buffer: u64, out_layout: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_buffer_is_deleted                      :: (buffer: u64, out_deleted: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_buffer_destroy                         :: (buffer: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_replicated_alloc                       :: (num_devices: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_replicated_destroy                     :: (buf: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_upload_replicated                      :: (num_devices: u64, host_data: u64, dtype: s32, dims: u64, num_dims: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_upload_replicated_with_layout          :: (num_devices: u64, host_data: u64, dtype: s32, dims: u64, num_dims: u64, device_layout: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_upload_sharded                         :: (num_devices: u64, host_shards: u64, dtype: s32, dims: u64, num_dims: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_upload_sharded_with_layout             :: (num_devices: u64, host_shards: u64, dtype: s32, dims: u64, num_dims: u64, device_layout: u64, out: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_compile_mlir                           :: (mlir_code: u64, mlir_len: u64, compile_options: u64, compile_options_len: u64, out_exec: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_compile_mlir_pmap                      :: (mlir_code: u64, mlir_len: u64, num_replicas: s32, out_exec: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(32768);
+pt_compile_mlir_pmap_ordered              :: (mlir_code: u64, mlir_len: u64, num_replicas: s32, device_ids: u64, num_device_ids: u64, out_exec: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(32768);
+pt_build_topology_device_ids              :: (tp_ways: s32, out_ids: u64, cap: u64, out_count: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_serialize                   :: (exec: u64, out_bytes: u64, out_len: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_deserialize_and_load        :: (bytes: u64, len: u64, out_exec: u64, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_get_parameter_layouts       :: (exec: u64, out_layouts: u64, cap: u64, out_count: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_get_compiled_memory_stats   :: (exec: u64, out_stats: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_get_optimized_hlo           :: (exec: u64, out_hlo: u64, out_len: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_replica_map                 :: (exec: u64, out_replica_for_local_dev: u64, cap: u64, out_count: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_executable_destroy                     :: (exec: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_execute_async                          :: (exec: u64, num_devices: u64, num_args: u64, argument_lists: u64, num_outputs: u64, output_lists: u64, non_donatable_indices: u64, num_non_donatable: u64, launch_id: s32, out_events: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_event_is_ready                         :: (event: u64, out_ready: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_event_await                            :: (event: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_event_destroy                          :: (event: u64) -> s32 #foreign #effects(all) #stack_bound(4096);
+pt_execute                                :: (exec: u64, num_devices: u64, num_args: u64, argument_lists: u64, num_outputs: u64, output_lists: u64, non_donatable_indices: u64, num_non_donatable: u64, launch_id: s32, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_execute_replicated_async               :: (exec: u64, num_devices: u64, num_args: u64, args: u64, num_outputs: u64, outputs: u64, donations: u64, num_donations: u64, non_donatable_indices: u64, num_non_donatable: u64, launch_id: s32, out_events: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_execute_replicated                     :: (exec: u64, num_devices: u64, num_args: u64, args: u64, num_outputs: u64, outputs: u64, donations: u64, num_donations: u64, non_donatable_indices: u64, num_non_donatable: u64, launch_id: s32, seconds: u64) -> s32 #foreign #effects(all) #stack_bound(8192);
+pt_seconds                                :: () -> f64 #foreign #effects(all) #stack_bound(1024);
+
+// ---- #authority stack-frame & worker-pthread admission policy ---------------
+
+hs_admit_shim_frame :: (self_bytes: int, dynamic_frames: int, max_self_bytes: int, declared_bound: int) -> bool #export_c #pure #stack_bound(4096) {
+    if dynamic_frames != 0 { return false; }
+    if self_bytes < 0 || max_self_bytes <= 0 { return false; }
+    if self_bytes > max_self_bytes || max_self_bytes > declared_bound { return false; }
+    return true;
+}
+
+hs_admit_worker_stack :: (worker_bytes: int, coax_bound: int, c_frame: int) -> bool #export_c #effects(traps) #stack_bound(4096) {
+    if coax_bound <= 0 || c_frame < 0 { return false; }
+    if coax_bound > HS_MAX_BOUND_BYTES || c_frame > HS_MAX_BOUND_BYTES { return false; }
+    return worker_bytes >= 2 * (coax_bound + c_frame);
+}
+
+#test "shim frame admission" {
+    #assert hs_admit_shim_frame(0, 0, 1, 1);
+    #assert hs_admit_shim_frame(69728, 0, HS_VF_MAX_SELF_BYTES, 81920);
+    #assert hs_admit_shim_frame(16608, 0, HS_PC_MAX_SELF_BYTES, 32768);
+    #assert hs_admit_shim_frame(5840, 0, HS_PM_MAX_SELF_BYTES, 16384);
+    #assert hs_admit_shim_frame(12784, 0, HS_PT_MAX_SELF_BYTES, 24576);
+    #assert hs_admit_shim_frame(8192, 0, 8192, 8192);
+    #assert !hs_admit_shim_frame(0, 1, 8192, 8192);
+    #assert !hs_admit_shim_frame(0, -1, 8192, 8192);
+    #assert !hs_admit_shim_frame(-1, 0, 8192, 8192);
+    #assert !hs_admit_shim_frame(0, 0, 0, 8192);
+    #assert !hs_admit_shim_frame(0, 0, -1, 8192);
+    #assert !hs_admit_shim_frame(8193, 0, 8192, 16384);
+    #assert !hs_admit_shim_frame(4096, 0, 8192, 8191);
+}
+
+#test "worker pthread stack admission" {
+    #assert hs_admit_worker_stack(2, 1, 0);
+    #assert hs_admit_worker_stack(200, 60, 40);
+    #assert hs_admit_worker_stack(201, 60, 40);
+    #assert hs_admit_worker_stack(2 * HS_MAX_BOUND_BYTES, HS_MAX_BOUND_BYTES, 0);
+    #assert hs_admit_worker_stack(2 * (HS_MAX_BOUND_BYTES + 1), 1, HS_MAX_BOUND_BYTES);
+    #assert !hs_admit_worker_stack(199, 60, 40);
+    #assert !hs_admit_worker_stack(100, 0, 0);
+    #assert !hs_admit_worker_stack(100, -1, 0);
+    #assert !hs_admit_worker_stack(100, 10, -1);
+    #assert !hs_admit_worker_stack(4 * HS_MAX_BOUND_BYTES, HS_MAX_BOUND_BYTES + 1, 0);
+    #assert !hs_admit_worker_stack(4 * HS_MAX_BOUND_BYTES, 1, HS_MAX_BOUND_BYTES + 1);
+}

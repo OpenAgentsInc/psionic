@@ -197,6 +197,18 @@ PcStatus pc_verify_no_ptx_jit(void);
 int      pc_ptx_jit_fallback_count(void);
 int      pc_native_cubin_load_count(void);
 
+/* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
+   VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
+   Largest self-frames in cuda-host.c: load_nvrtc (~16.6 KiB), pc_capture_abort
+   (~16.5 KiB), pc_prof_flush (~10.7 KiB), pc_compile_bytes (~8.2 KiB). */
+#define PC_HOST_MAX_SELF_STACK_BYTES   20480u
+#define PC_GETTER_STACK_BOUND_BYTES     1024u
+#define PC_QUERY_STACK_BOUND_BYTES      4096u
+#define PC_DRIVER_STACK_BOUND_BYTES     8192u
+#define PC_LAUNCH_STACK_BOUND_BYTES    16384u
+#define PC_SYNC_STACK_BOUND_BYTES      32768u
+#define PC_COMPILE_STACK_BOUND_BYTES   65536u
+
 #ifdef __cplusplus
 }
 #endif

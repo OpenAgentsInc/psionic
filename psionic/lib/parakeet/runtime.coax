@@ -32,11 +32,11 @@ pkrt_decoder_count :: ()->int #export_c #effects(all) {return tdt_plan(pk_decode
 pkrt_work64 :: (samples:int)->int #export_c #effects(all) {return pk_work(tdt_parakeet(),samples).f64;}
 pkrt_work32 :: (samples:int)->int #export_c #effects(all) {return pk_work(tdt_parakeet(),samples).f32;}
 
-cxpk_encode :: (ew:[]f32,x:[]f32,frames:int,work:[]f32,out:[]f32)->int #foreign #effects(all);
+cxpk_encode :: (ew:[]f32,x:[]f32,frames:int,work:[]f32,out:[]f32)->int #foreign #effects(all) #stack_bound(65536);
 // The GPU decoder (device-tdt.coax's pkg_decode, run by the host with its
 // buffers bound): 1 when it ran, with result[0] 0 for TdtStatus.ok and
 // result[1] the tokens written; anything else is a GPU failure.
-cxpk_decode :: (dw:[]f32,enc:[]f32,frames:int,work:[]f32,tokens:[]int,at:[]int,result:[]int)->int #foreign #effects(all);
+cxpk_decode :: (dw:[]f32,enc:[]f32,frames:int,work:[]f32,tokens:[]int,at:[]int,result:[]int)->int #foreign #effects(all) #stack_bound(65536);
 // Decode-only entry for independently recorded encoder tensors. Status is
 // typed; output text is published only after complete token rendering.
 // gpu runs the decoder on the device (CUDA builds only); otherwise the exact

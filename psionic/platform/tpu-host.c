@@ -2520,3 +2520,11 @@ PtStatus pt_execute_replicated(PtExecutable exec, size_t num_devices,
     free(events);
     return st;
 }
+
+_Static_assert(PT_GETTER_STACK_BOUND_BYTES <= PT_QUERY_STACK_BOUND_BYTES &&
+               PT_QUERY_STACK_BOUND_BYTES <= PT_RUNTIME_STACK_BOUND_BYTES &&
+               PT_RUNTIME_STACK_BOUND_BYTES <= PT_OPTIONS_STACK_BOUND_BYTES &&
+               PT_OPTIONS_STACK_BOUND_BYTES <= PT_COMPILE_STACK_BOUND_BYTES,
+               "TPU host stack-bound tiers must be monotonic");
+_Static_assert(PT_HOST_MAX_SELF_STACK_BYTES <= PT_OPTIONS_STACK_BOUND_BYTES,
+               "PT_OPTIONS_STACK_BOUND_BYTES must cover PT_HOST_MAX_SELF_STACK_BYTES");

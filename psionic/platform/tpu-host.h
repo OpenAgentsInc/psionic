@@ -260,6 +260,17 @@ PtStatus pt_execute_replicated(PtExecutable exec, size_t num_devices,
 
 double pt_seconds(void);
 
+/* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
+   VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
+   Largest self-frames in tpu-host.c: pt_serialize_compile_options (~12.8 KiB),
+   pt_compile_mlir_pmap_ordered (~5.1 KiB), pt_consume_error_code (~1.3 KiB). */
+#define PT_HOST_MAX_SELF_STACK_BYTES   16384u
+#define PT_GETTER_STACK_BOUND_BYTES     1024u
+#define PT_QUERY_STACK_BOUND_BYTES      4096u
+#define PT_RUNTIME_STACK_BOUND_BYTES    8192u
+#define PT_OPTIONS_STACK_BOUND_BYTES   24576u
+#define PT_COMPILE_STACK_BOUND_BYTES   32768u
+
 #ifdef __cplusplus
 }
 #endif

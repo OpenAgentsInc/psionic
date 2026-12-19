@@ -120,7 +120,7 @@ GgufSsmStateSpec :: struct {
     ssm_dt_rank:int;
 }
 
-gi_scalar_width :: (vtype:int)->int #export_c #effects(all) {
+gi_scalar_width :: (vtype:int)->int #export_c #effects(all) #stack_bound(4096) {
     if vtype==0 || vtype==1 || vtype==7 {return 1;}
     if vtype==2 || vtype==3 {return 2;}
     if vtype==4 || vtype==5 || vtype==6 {return 4;}
@@ -128,7 +128,7 @@ gi_scalar_width :: (vtype:int)->int #export_c #effects(all) {
     return 0;
 }
 
-gi_admit_header :: (magic:u32,gguf_version:int,n_tensors:int,n_kv:int)->GgufInspectStatus #export_c #effects(all) {
+gi_admit_header :: (magic:u32,gguf_version:int,n_tensors:int,n_kv:int)->GgufInspectStatus #export_c #effects(all) #stack_bound(4096) {
     if magic!=GI_MAGIC {return GgufInspectStatus.bad_magic;}
     if gguf_version!=GI_VERSION_V3 {return GgufInspectStatus.bad_version;}
     if n_tensors<0 || n_tensors>GI_MAX_COUNTS || n_kv<0 || n_kv>GI_MAX_COUNTS {
@@ -137,26 +137,26 @@ gi_admit_header :: (magic:u32,gguf_version:int,n_tensors:int,n_kv:int)->GgufInsp
     return GgufInspectStatus.ok;
 }
 
-gi_admit_alignment :: (alignment:int)->GgufInspectStatus #export_c #effects(all) {
+gi_admit_alignment :: (alignment:int)->GgufInspectStatus #export_c #effects(all) #stack_bound(4096) {
     if alignment<8 || alignment>=2097152 {return GgufInspectStatus.bad_alignment;} // mutant: equivalent (2097152 is next power of two above 1048576; non-powers in between fail bitmask below)
     u:=cast(u64)alignment;
     if (u&(u-1))!=0 {return GgufInspectStatus.bad_alignment;} // mutant: equivalent (for all u >= 8, (u & (u - 2)) == 0 iff u is a power of two)
     return GgufInspectStatus.ok;
 }
 
-gi_align_offset :: (offset:int,alignment:int)->int #export_c #effects(all) {
+gi_align_offset :: (offset:int,alignment:int)->int #export_c #effects(all) #stack_bound(4096) {
     if offset<0 || offset>GI_MAX_FILE_BYTES || gi_admit_alignment(alignment)!=GgufInspectStatus.ok {return -1;}
     rem:=offset%alignment;
     add:=ifx rem==0 then 0 else alignment-rem;
     return offset+add;
 }
 
-gi_admit_array_depth :: (depth:int)->GgufInspectStatus #export_c #effects(all) {
+gi_admit_array_depth :: (depth:int)->GgufInspectStatus #export_c #effects(all) #stack_bound(4096) {
     if depth<1 || depth>GI_MAX_ARRAY_DEPTH {return GgufInspectStatus.array_depth_exceeded;}
     return GgufInspectStatus.ok;
 }
 
-gi_admit_string_span :: (cursor:int,str_len:int,limit_bytes:int)->GgufInspectStatus #export_c #effects(all) {
+gi_admit_string_span :: (cursor:int,str_len:int,limit_bytes:int)->GgufInspectStatus #export_c #effects(all) #stack_bound(4096) {
     if cursor<0 || limit_bytes<cursor {return GgufInspectStatus.truncated;}
     if str_len<0 || str_len>GI_MAX_STR_BYTES {return GgufInspectStatus.bad_string_bounds;}
     if str_len>limit_bytes-cursor {return GgufInspectStatus.truncated;}
@@ -166,7 +166,7 @@ gi_admit_string_span :: (cursor:int,str_len:int,limit_bytes:int)->GgufInspectSta
 // O(1) fixed-width scalar array skip: returns exact byte count to advance without
 // reading element payloads, -1 when elem_type is non-scalar (STRING/ARRAY) or
 // invalid, or -2 on checked arithmetic / file bound overflow.
-gi_scalar_array_skip_bytes :: (elem_type:int,elem_count:int,avail_bytes:int)->int #export_c #effects(all) {
+gi_scalar_array_skip_bytes :: (elem_type:int,elem_count:int,avail_bytes:int)->int #export_c #effects(all) #stack_bound(4096) {
     if elem_count<0 || avail_bytes<0 {return -2;}
     w:=gi_scalar_width(elem_type);
     if w==0 {return -1;}
@@ -176,7 +176,7 @@ gi_scalar_array_skip_bytes :: (elem_type:int,elem_count:int,avail_bytes:int)->in
     return total;
 }
 
-gi_tensor_bytes :: (ggml_type:int,ndims:int,dims:[4]int)->int #export_c #effects(all) {
+gi_tensor_bytes :: (ggml_type:int,ndims:int,dims:[4]int)->int #export_c #effects(all) #stack_bound(4096) {
     if ndims<1 || ndims>4 {return -1;}
     if ggml_type<0 || ggml_type>=44 {return -1;}
     be:=GI_GGML_BLOCKS[ggml_type];
@@ -193,7 +193,7 @@ gi_tensor_bytes :: (ggml_type:int,ndims:int,dims:[4]int)->int #export_c #effects
     return blocks*bw;
 }
 
-gi_admit_tensor_extent :: (data_offset:int,rel_offset:int,nbytes:int,file_size:int,alignment:int)->GgufInspectStatus #export_c #effects(all) {
+gi_admit_tensor_extent :: (data_offset:int,rel_offset:int,nbytes:int,file_size:int,alignment:int)->GgufInspectStatus #export_c #effects(all) #stack_bound(4096) {
     if gi_admit_alignment(alignment)!=GgufInspectStatus.ok {return GgufInspectStatus.bad_alignment;}
     if data_offset<24 || rel_offset<0 || nbytes<1 || rel_offset%alignment!=0 {
         return GgufInspectStatus.bad_tensor_extent;
@@ -205,7 +205,7 @@ gi_admit_tensor_extent :: (data_offset:int,rel_offset:int,nbytes:int,file_size:i
     return GgufInspectStatus.ok;
 }
 
-gi_classify_kind :: (s:GgufKindSpec)->GgufArtifactKind #export_c #effects(all) {
+gi_classify_kind :: (s:GgufKindSpec)->GgufArtifactKind #export_c #effects(all) #stack_bound(4096) {
     if s.arch_is_clip || s.has_clip_prefix || s.general_type_is_mmproj {
         return GgufArtifactKind.vision_projector;
     }
@@ -229,7 +229,7 @@ gi_kind_name :: (k:GgufArtifactKind)->string #effects(all) {
     return "chat";
 }
 
-gi_file_type_to_quant :: (file_type:int)->GgufQuantCode #export_c #effects(all) {
+gi_file_type_to_quant :: (file_type:int)->GgufQuantCode #export_c #effects(all) #stack_bound(4096) {
     if file_type==0 {return GgufQuantCode.f32_q;}
     if file_type==1 {return GgufQuantCode.f16_q;}
     if file_type==2 {return GgufQuantCode.q4_0;}
@@ -263,7 +263,7 @@ gi_file_type_to_quant :: (file_type:int)->GgufQuantCode #export_c #effects(all) 
     return GgufQuantCode.unknown;
 }
 
-gi_ggml_type_to_quant :: (ggml_type:int)->GgufQuantCode #export_c #effects(all) {
+gi_ggml_type_to_quant :: (ggml_type:int)->GgufQuantCode #export_c #effects(all) #stack_bound(4096) {
     if ggml_type==0 {return GgufQuantCode.f32_q;}
     if ggml_type==1 {return GgufQuantCode.f16_q;}
     if ggml_type==2 {return GgufQuantCode.q4_0;}
@@ -332,7 +332,7 @@ gi_contains :: (hay:string,needle:string)->bool #effects(all) {
     return false;
 }
 
-gi_ssm_state_bytes_per_seq :: (s:GgufSsmStateSpec)->int #export_c #effects(all) {
+gi_ssm_state_bytes_per_seq :: (s:GgufSsmStateSpec)->int #export_c #effects(all) #stack_bound(4096) {
     if s.recurrent_layer_count<1 || s.ssm_conv_kernel<1 ||
        s.ssm_state_size<1 || s.ssm_group_count<1 || s.ssm_dt_rank<1 {
         return 0;
@@ -342,7 +342,7 @@ gi_ssm_state_bytes_per_seq :: (s:GgufSsmStateSpec)->int #export_c #effects(all) 
     return s.recurrent_layer_count*per_layer;
 }
 
-gi_analyze_template :: (present:bool,tpl:string,out_sha256_hex:[]u8)->GgufTemplateInfo #export_c #effects(all) {
+gi_analyze_template :: (present:bool,tpl:string,out_sha256_hex:[]u8)->GgufTemplateInfo #export_c #effects(all) #stack_bound(32768) {
     if !present || out_sha256_hex.count<64 {
         return GgufTemplateInfo.{present=false,supports_tools=false,thinking_mode=GgufThinkingMode.none};
     }

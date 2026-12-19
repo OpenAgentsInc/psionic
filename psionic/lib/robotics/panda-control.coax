@@ -44,7 +44,7 @@
  r=pc_delta_rotation([3]f64.[0,0,0]);#assert r[0]==1 && r[4]==1 && r[8]==1 && r[1]==0;r=pc_delta_rotation([3]f64.[1e-200,0,0]);#assert r[0]==1 && r[4]==1 && r[8]==1;
 }
 
-pc_default_home :: ()->[7]f64 #export_c #effects(all) {return [7]f64.[0,0.19634954084936207,0,-2.617993877991494,0,2.941592653589793,0.7853981633974483];}
+pc_default_home :: ()->[7]f64 #export_c #effects(all) #stack_bound(4096) {return [7]f64.[0,0.19634954084936207,0,-2.617993877991494,0,2.941592653589793,0.7853981633974483];}
 pc_count :: (n:int,bits:u64,limit:f64)->int #effects(all) {if !pm_finite_bits(bits) {return n;}return n+(ifx abs(f64_from_bits(bits))<=limit then 1 else 0);}
 pc_values :: (n:int,a:[]f64,limit:f64)->int #effects(all) {checked:=n;for value:a {checked=pc_count(checked,f64_bits(value),limit);}return checked;}
 pc_side :: (value:f64,lo:f64,hi:f64)->int #effects(all) {if value<lo {return -1;}if value>hi {return 1;}return 0;}
@@ -65,7 +65,7 @@ pc_sample :: (input:PcSample)->PcStatus #effects(all) {
   for i:0..<7 {if s.lower[i]!=-pc_limit(i) || s.upper[i]!=pc_limit(i) {return PcStatus.limits;}}return PcStatus.ok;
 }
 pc_state :: (input:PcState)->bool #effects(all) {s:=input;checked:=pc_values(0,s.goal_position[..],101);checked=pc_values(checked,s.goal_rotation[..],2);checked=pc_values(checked,s.home[..],100);checked=pc_values(checked,s.grip[..],1);return checked==21 && pc_rotation_ok(s.goal_rotation,2e-6);}
-pc_reset :: (state:[]PcState,sample:PcSample,home:[]f64)->PcStatus #export_c #effects(all) {
+pc_reset :: (state:[]PcState,sample:PcSample,home:[]f64)->PcStatus #export_c #effects(all) #stack_bound(16384) {
   if state.count!=1 || home.count!=7 {return PcStatus.shape;}status:=pc_sample(sample);if status!=PcStatus.ok {return status;}
   if pc_values(0,home,100)!=7 {return PcStatus.number;}mass:=pm_inverse(7,sample.mass);if mass.status!=PmCode.ok {return PcStatus.mass;}
   fresh:PcState;fresh.ready=true;fresh.goal_position=sample.position;fresh.goal_rotation=sample.rotation;for i:0..<7 {fresh.home[i]=home[i];}state[0]=fresh;return PcStatus.ok;
@@ -90,7 +90,7 @@ pc_orientation_error :: (goal:[9]f64,current:[9]f64)->[3]f64 #effects(all) {
   out:[3]f64;for column:0..<3 {for i:0..<3 {j:=(i+1)%3;k:=(i+2)%3;out[i]+=current[j*3+column]*goal[k*3+column]-current[k*3+column]*goal[j*3+column];}}
   for i:0..<3 {out[i]*=0.5;}return out;
 }
-pc_step :: (state:[]PcState,sample:PcSample,action:[]f64,new_goal:bool)->PcOutput #export_c #effects(all) {
+pc_step :: (state:[]PcState,sample:PcSample,action:[]f64,new_goal:bool)->PcOutput #export_c #effects(all) #stack_bound(65536) {
   if state.count!=1 || action.count!=7 {return PcOutput.{status=PcStatus.shape};}if !state[0].ready {return PcOutput.{status=PcStatus.state};}
   status:=pc_sample(sample);if status!=PcStatus.ok {return PcOutput.{status=status};}if !pc_state(state[0]) {return PcOutput.{status=PcStatus.state};}if pc_values(0,action,1e308)!=7 {return PcOutput.{status=PcStatus.number};}
   dimensions:=pc_layout();next:=state[0];out:PcOutput;if new_goal {next=pc_goal(next,sample,action);for i:0..<6 {if pc_side(action[i],-1,1)!=0 {out.action_clipped+=1;}}}

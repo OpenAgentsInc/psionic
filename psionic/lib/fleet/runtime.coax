@@ -15,20 +15,20 @@
 #load "@coax/nostr/nip42.coax";
 #load "@coax/nostr/relay_read.coax";
 
-fh_argc :: ()->int #foreign #effects(all);
-fh_arg_len :: (i:int)->int #foreign #effects(all);
-fh_arg_byte :: (i:int,k:int)->int #foreign #effects(all);
-fh_now_s :: ()->int #foreign #effects(all);
-fh_now_us :: ()->int #foreign #effects(all);
-fh_stop :: ()->int #foreign #effects(all);
-fh_status :: (code:int)->int #foreign #effects(all);
-fh_listen :: (port:int)->int #foreign #effects(all);
-fh_accept :: (listener:int,timeout_ms:int)->int #foreign #effects(all);
-fh_read :: (fd:int,timeout_ms:int)->int #foreign #effects(all);
-fh_byte :: (i:int)->int #foreign #effects(all);
-fh_write :: (fd:int,byte:int)->int #foreign #effects(all);
-fh_flush :: (fd:int,timeout_ms:int)->int #foreign #effects(all);
-fh_close :: (fd:int)->int #foreign #effects(all);
+fh_argc :: ()->int #foreign #effects(all) #stack_bound(1024);
+fh_arg_len :: (i:int)->int #foreign #effects(all) #stack_bound(1024);
+fh_arg_byte :: (i:int,k:int)->int #foreign #effects(all) #stack_bound(1024);
+fh_now_s :: ()->int #foreign #effects(all) #stack_bound(1024);
+fh_now_us :: ()->int #foreign #effects(all) #stack_bound(1024);
+fh_stop :: ()->int #foreign #effects(all) #stack_bound(1024);
+fh_status :: (code:int)->int #foreign #effects(all) #stack_bound(1024);
+fh_listen :: (port:int)->int #foreign #effects(all) #stack_bound(4096);
+fh_accept :: (listener:int,timeout_ms:int)->int #foreign #effects(all) #stack_bound(4096);
+fh_read :: (fd:int,timeout_ms:int)->int #foreign #effects(all) #stack_bound(4096);
+fh_byte :: (i:int)->int #foreign #effects(all) #stack_bound(1024);
+fh_write :: (fd:int,byte:int)->int #foreign #effects(all) #stack_bound(1024);
+fh_flush :: (fd:int,timeout_ms:int)->int #foreign #effects(all) #stack_bound(4096);
+fh_close :: (fd:int)->int #foreign #effects(all) #stack_bound(1024);
 
 FM_BUFFER :: 131072;
 FM_BODY :: 16384;

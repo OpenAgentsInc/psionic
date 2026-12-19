@@ -166,128 +166,150 @@ js_kind_from_name :: (name: string) -> int #effects(all) {
   return -1;
 }
 
-js_compile_node :: (sc: [] JsSchema, doc: Jv, jidx: int, depth: int) -> int #effects(all) {
-  if depth >= JS_MAX_DEPTH || jidx < 0 || jv_kind(doc, jidx) != JV_OBJECT { return -1; }
-  kind := -1;
-  nullable := false;
-  t_idx := jv_get(doc, jidx, "type");
-  if t_idx >= 0 {
-    tk := jv_kind(doc, t_idx);
-    if tk == JV_STRING {
-      tb: [32] u8; tn := jv_str(doc, t_idx, tb[..]);
-      if tn <= 0 { return -1; }
-      kind = js_kind_from_name(cast(string) tb[0..<tn]);
-      if kind < 0 { return -1; }
-    } else if tk == JV_ARRAY {
-      n_el := jv_len(doc, t_idx);
-      for i: 0..<n_el {
-        ei := jv_at(doc, t_idx, i);
-        if jv_kind(doc, ei) != JV_STRING { return -1; }
-        tb: [32] u8; tn := jv_str(doc, ei, tb[..]);
-        if tn <= 0 { return -1; }
-        k := js_kind_from_name(cast(string) tb[0..<tn]);
-        if k < 0 { return -1; }
-        if k == JS_KIND_NULL { nullable = true; }
-        else if kind < 0 { kind = k; }
-      }
-      if kind < 0 && nullable { kind = JS_KIND_NULL; nullable = false; }
-    } else {
-      return -1;
-    }
-  }
-  props_idx := jv_get(doc, jidx, "properties");
-  items_idx := jv_get(doc, jidx, "items");
-  enum_idx := jv_get(doc, jidx, "enum");
-  if kind < 0 {
-    if props_idx >= 0 { kind = JS_KIND_OBJECT; }
-    else if items_idx >= 0 { kind = JS_KIND_ARRAY; }
-    else if enum_idx >= 0 { kind = JS_KIND_STRING; }
-    else { kind = JS_KIND_ANY; }
-  }
-  nid := js_alloc_node(sc, kind);
-  if nid < 0 { return -1; }
-  sc[0].nodes[nid].nullable = nullable;
+JsCompileTask :: struct {
+  jidx: int;
+  depth: int;
+  bind_kind: int;
+  bind_idx: int;
+}
 
-  if kind == JS_KIND_OBJECT {
-    ap_idx := jv_get(doc, jidx, "additionalProperties");
-    if ap_idx >= 0 && jv_kind(doc, ap_idx) == JV_FALSE {
-      sc[0].nodes[nid].allow_extra = false;
-    }
-    if props_idx >= 0 && jv_kind(doc, props_idx) == JV_OBJECT {
-      // Reserve a contiguous slice in sc[0].props for this object's properties
-      // before recursing into child schemas so sibling props stay contiguous!
-      pcount := jv_len(doc, props_idx);
-      if pcount > 32 || sc[0].nprops + pcount > JS_MAX_PROPS { return -1; }
-      pstart := sc[0].nprops;
-      sc[0].nprops += pcount;
-      sc[0].nodes[nid].prop_start = pstart;
-      sc[0].nodes[nid].prop_count = pcount;
-      c := doc.nodes[props_idx].first;
-      slot := 0;
-      while c >= 0 {
-        // Property key
-        kb: [JS_KEY_MAX] u8;
-        raw_k := jv_key(doc, c);
-        if raw_k.count == 0 || raw_k.count > JS_KEY_MAX { return -1; }
-        sref: [1] JsStr;
-        if !js_pool_add(sc, raw_k, sref[..]) { return -1; }
-        sc[0].props[pstart + slot].name = sref[0];
-        child_nid := js_compile_node(sc, doc, c, depth + 1);
-        if child_nid < 0 { return -1; }
-        sc[0].props[pstart + slot].node = child_nid;
-        slot += 1;
-        c = doc.nodes[c].next;
+JS_COMPILE_STACK_CAP :: JS_MAX_NODES + JS_MAX_PROPS + 4;
+
+js_compile_node :: (sc: [] JsSchema, doc: Jv, root_jidx: int, root_depth: int) -> int #effects(all) {
+  tasks: [JS_COMPILE_STACK_CAP] JsCompileTask;
+  tasks[0] = JsCompileTask.{jidx = root_jidx, depth = root_depth, bind_kind = 0, bind_idx = 0};
+  ntasks := 1;
+  root_nid := -1;
+
+  while ntasks > 0 {
+    ntasks -= 1;
+    task := tasks[ntasks];
+    jidx := task.jidx;
+    if task.depth >= JS_MAX_DEPTH || jidx < 0 || jv_kind(doc, jidx) != JV_OBJECT { return -1; }
+    kind := -1;
+    nullable := false;
+    t_idx := jv_get(doc, jidx, "type");
+    if t_idx >= 0 {
+      tk := jv_kind(doc, t_idx);
+      if tk == JV_STRING {
+        tb: [32] u8; tn := jv_str(doc, t_idx, tb[..]);
+        if tn <= 0 { return -1; }
+        kind = js_kind_from_name(cast(string) tb[0..<tn]);
+        if kind < 0 { return -1; }
+      } else if tk == JV_ARRAY {
+        n_el := jv_len(doc, t_idx);
+        for i: 0..<n_el {
+          ei := jv_at(doc, t_idx, i);
+          if jv_kind(doc, ei) != JV_STRING { return -1; }
+          tb: [32] u8; tn := jv_str(doc, ei, tb[..]);
+          if tn <= 0 { return -1; }
+          k := js_kind_from_name(cast(string) tb[0..<tn]);
+          if k < 0 { return -1; }
+          if k == JS_KIND_NULL { nullable = true; }
+          else if kind < 0 { kind = k; }
+        }
+        if kind < 0 && nullable { kind = JS_KIND_NULL; nullable = false; }
+      } else {
+        return -1;
       }
-      // Required property bitmask
-      req_idx := jv_get(doc, jidx, "required");
-      if req_idx >= 0 && jv_kind(doc, req_idx) == JV_ARRAY {
-        rc := doc.nodes[req_idx].first;
-        while rc >= 0 {
-          if jv_kind(doc, rc) == JV_STRING {
-            rb: [JS_KEY_MAX] u8; rn := jv_str(doc, rc, rb[..]);
-            if rn > 0 {
-              rname := cast(string) rb[0..<rn];
-              for k: 0..<pcount {
-                if js_pool_str(sc, sc[0].props[pstart + k].name) == rname {
-                  sc[0].nodes[nid].req_mask = sc[0].nodes[nid].req_mask | (cast(u32) 1 << cast(u32) k);
-                  break;
+    }
+    props_idx := jv_get(doc, jidx, "properties");
+    items_idx := jv_get(doc, jidx, "items");
+    enum_idx := jv_get(doc, jidx, "enum");
+    if kind < 0 {
+      if props_idx >= 0 { kind = JS_KIND_OBJECT; }
+      else if items_idx >= 0 { kind = JS_KIND_ARRAY; }
+      else if enum_idx >= 0 { kind = JS_KIND_STRING; }
+      else { kind = JS_KIND_ANY; }
+    }
+    nid := js_alloc_node(sc, kind);
+    if nid < 0 { return -1; }
+    sc[0].nodes[nid].nullable = nullable;
+    if task.bind_kind == 0 { root_nid = nid; }
+    else if task.bind_kind == 1 { sc[0].props[task.bind_idx].node = nid; }
+    else { sc[0].nodes[task.bind_idx].item_node = nid; }
+
+    if kind == JS_KIND_OBJECT {
+      ap_idx := jv_get(doc, jidx, "additionalProperties");
+      if ap_idx >= 0 && jv_kind(doc, ap_idx) == JV_FALSE {
+        sc[0].nodes[nid].allow_extra = false;
+      }
+      if props_idx >= 0 && jv_kind(doc, props_idx) == JV_OBJECT {
+        pcount := jv_len(doc, props_idx);
+        if pcount > 32 || sc[0].nprops + pcount > JS_MAX_PROPS || ntasks + pcount > JS_COMPILE_STACK_CAP { return -1; }
+        pstart := sc[0].nprops;
+        sc[0].nprops += pcount;
+        sc[0].nodes[nid].prop_start = pstart;
+        sc[0].nodes[nid].prop_count = pcount;
+        prop_jidx: [32] int;
+        c := doc.nodes[props_idx].first;
+        slot := 0;
+        while c >= 0 {
+          raw_k := jv_key(doc, c);
+          if raw_k.count == 0 || raw_k.count > JS_KEY_MAX { return -1; }
+          sref: [1] JsStr;
+          if !js_pool_add(sc, raw_k, sref[..]) { return -1; }
+          sc[0].props[pstart + slot].name = sref[0];
+          prop_jidx[slot] = c;
+          slot += 1;
+          c = doc.nodes[c].next;
+        }
+        req_idx := jv_get(doc, jidx, "required");
+        if req_idx >= 0 && jv_kind(doc, req_idx) == JV_ARRAY {
+          rc := doc.nodes[req_idx].first;
+          while rc >= 0 {
+            if jv_kind(doc, rc) == JV_STRING {
+              rb: [JS_KEY_MAX] u8; rn := jv_str(doc, rc, rb[..]);
+              if rn > 0 {
+                rname := cast(string) rb[0..<rn];
+                for k: 0..<pcount {
+                  if js_pool_str(sc, sc[0].props[pstart + k].name) == rname {
+                    sc[0].nodes[nid].req_mask = sc[0].nodes[nid].req_mask | (cast(u32) 1 << cast(u32) k);
+                    break;
+                  }
                 }
               }
             }
+            rc = doc.nodes[rc].next;
           }
-          rc = doc.nodes[rc].next;
+        }
+        rev := pcount - 1;
+        while rev >= 0 {
+          tasks[ntasks] = JsCompileTask.{jidx = prop_jidx[rev], depth = task.depth + 1, bind_kind = 1, bind_idx = pstart + rev};
+          ntasks += 1;
+          rev -= 1;
         }
       }
-    }
-  } else if kind == JS_KIND_ARRAY {
-    if items_idx >= 0 && jv_kind(doc, items_idx) == JV_OBJECT {
-      inid := js_compile_node(sc, doc, items_idx, depth + 1);
-      if inid < 0 { return -1; }
-      sc[0].nodes[nid].item_node = inid;
-    } else {
-      sc[0].nodes[nid].item_node = sc[0].any_node;
-    }
-  } else if kind == JS_KIND_STRING {
-    if enum_idx >= 0 && jv_kind(doc, enum_idx) == JV_ARRAY {
-      ecount := jv_len(doc, enum_idx);
-      if ecount <= 0 || sc[0].nenums + ecount > JS_MAX_ENUMS { return -1; }
-      estart := sc[0].nenums;
-      ec := doc.nodes[enum_idx].first;
-      while ec >= 0 {
-        if jv_kind(doc, ec) != JV_STRING { return -1; }
-        eb: [JS_KEY_MAX] u8; en := jv_str(doc, ec, eb[..]);
-        if en < 0 { return -1; }
-        sref: [1] JsStr;
-        if !js_pool_add(sc, cast(string) eb[0..<en], sref[..]) { return -1; }
-        sc[0].enums[sc[0].nenums] = sref[0];
-        sc[0].nenums += 1;
-        ec = doc.nodes[ec].next;
+    } else if kind == JS_KIND_ARRAY {
+      if items_idx >= 0 && jv_kind(doc, items_idx) == JV_OBJECT {
+        if ntasks >= JS_COMPILE_STACK_CAP { return -1; }
+        tasks[ntasks] = JsCompileTask.{jidx = items_idx, depth = task.depth + 1, bind_kind = 2, bind_idx = nid};
+        ntasks += 1;
+      } else {
+        sc[0].nodes[nid].item_node = sc[0].any_node;
       }
-      sc[0].nodes[nid].enum_start = estart;
-      sc[0].nodes[nid].enum_count = ecount;
+    } else if kind == JS_KIND_STRING {
+      if enum_idx >= 0 && jv_kind(doc, enum_idx) == JV_ARRAY {
+        ecount := jv_len(doc, enum_idx);
+        if ecount <= 0 || sc[0].nenums + ecount > JS_MAX_ENUMS { return -1; }
+        estart := sc[0].nenums;
+        ec := doc.nodes[enum_idx].first;
+        while ec >= 0 {
+          if jv_kind(doc, ec) != JV_STRING { return -1; }
+          eb: [JS_KEY_MAX] u8; en := jv_str(doc, ec, eb[..]);
+          if en < 0 { return -1; }
+          sref: [1] JsStr;
+          if !js_pool_add(sc, cast(string) eb[0..<en], sref[..]) { return -1; }
+          sc[0].enums[sc[0].nenums] = sref[0];
+          sc[0].nenums += 1;
+          ec = doc.nodes[ec].next;
+        }
+        sc[0].nodes[nid].enum_start = estart;
+        sc[0].nodes[nid].enum_count = ecount;
+      }
     }
   }
-  return nid;
+  return root_nid;
 }
 
 js_schema_init_base :: (sc: [] JsSchema) #effects(all) {
@@ -830,27 +852,27 @@ js_can_finish :: (sc: [] JsSchema, st: [] JsState) -> bool #effects(all) {
 
 // ---------------------------------------------------------------- C exports for inkling-serve.c
 
-ink_js_compile_schema :: (sc: [] JsSchema, schema_json: string) -> int #export_c #effects(all) {
+ink_js_compile_schema :: (sc: [] JsSchema, schema_json: string) -> int #export_c #effects(all) #stack_bound(131072) {
   return ifx js_compile_schema(sc, schema_json) then 1 else 0;
 }
 
-ink_js_init_object :: (sc: [] JsSchema) -> int #export_c #effects(all) {
+ink_js_init_object :: (sc: [] JsSchema) -> int #export_c #effects(all) #stack_bound(4096) {
   return ifx js_init_object(sc) then 1 else 0;
 }
 
-ink_js_reset :: (sc: [] JsSchema, st: [] JsState) -> int #export_c #effects(all) {
+ink_js_reset :: (sc: [] JsSchema, st: [] JsState) -> int #export_c #effects(all) #stack_bound(8192) {
   return ifx js_reset(sc, st) then 1 else 0;
 }
 
-ink_js_step :: (sc: [] JsSchema, st: [] JsState, piece: string) -> int #export_c #effects(all) {
+ink_js_step :: (sc: [] JsSchema, st: [] JsState, piece: string) -> int #export_c #effects(all) #stack_bound(16384) {
   return ifx js_step_bytes(sc, st, piece) then 1 else 0;
 }
 
-ink_js_can_finish :: (sc: [] JsSchema, st: [] JsState) -> int #export_c #effects(all) {
+ink_js_can_finish :: (sc: [] JsSchema, st: [] JsState) -> int #export_c #effects(all) #stack_bound(4096) {
   return ifx js_can_finish(sc, st) then 1 else 0;
 }
 
-ink_js_is_done :: (st: [] JsState) -> int #export_c #effects(all) {
+ink_js_is_done :: (st: [] JsState) -> int #export_c #effects(all) #stack_bound(4096) {
   return ifx st.count >= 1 && st[0].done then 1 else 0;
 }
 
@@ -961,4 +983,12 @@ js_accepts :: (sc: [] JsSchema, text: string) -> bool #effects(all) {
   #assert !js_accepts(sc_empty[..], "{\"a\":7,\"b\":8}");
   #assert ink_js_reset(sc_empty[..], st[..]) == 1 && ink_js_is_done(st[..]) == 0;
   #assert ink_js_step(sc_empty[..], st[..], "{}") == 1 && ink_js_is_done(st[..]) == 1;
+
+  // Iterative compiler enforces JS_MAX_DEPTH (16 levels accepted, 17 rejected)
+  sc_d16: [1] JsSchema;
+  d16 := "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}}}}}}}}}}}}}";
+  d17 := "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}}}}}}}}}}}}}}";
+  #assert ink_js_compile_schema(sc_d16[..], d16) == 1;
+  #assert js_accepts(sc_d16[..], "[[[[[[[[[[[[[[[42]]]]]]]]]]]]]]]");
+  #assert ink_js_compile_schema(sc_d16[..], d17) == 0;
 }

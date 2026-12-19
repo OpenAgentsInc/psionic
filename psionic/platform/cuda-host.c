@@ -2160,3 +2160,12 @@ int pc_ptx_jit_fallback_count(void) {
 int pc_native_cubin_load_count(void) {
     return g.native_cubin_loads;
 }
+
+_Static_assert(PC_GETTER_STACK_BOUND_BYTES <= PC_QUERY_STACK_BOUND_BYTES &&
+               PC_QUERY_STACK_BOUND_BYTES <= PC_DRIVER_STACK_BOUND_BYTES &&
+               PC_DRIVER_STACK_BOUND_BYTES <= PC_LAUNCH_STACK_BOUND_BYTES &&
+               PC_LAUNCH_STACK_BOUND_BYTES <= PC_SYNC_STACK_BOUND_BYTES &&
+               PC_SYNC_STACK_BOUND_BYTES <= PC_COMPILE_STACK_BOUND_BYTES,
+               "CUDA host stack-bound tiers must be monotonic");
+_Static_assert(PC_HOST_MAX_SELF_STACK_BYTES <= PC_SYNC_STACK_BOUND_BYTES,
+               "PC_SYNC_STACK_BOUND_BYTES must cover PC_HOST_MAX_SELF_STACK_BYTES");

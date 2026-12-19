@@ -31,9 +31,9 @@ IAS_LOGITS :: 754000;
 IasExtents :: struct {weights:int;header:int;work:int;state:int;encoded:int;projected:int;}
 ias_extents :: ()->IasExtents #export_c #effects(all) {return IasExtents.{weights=IAS_WEIGHT_COUNT,header=IAS_HEADER_BYTES,work=IAS_WORK,state=IAS_STATE,encoded=IAS_H,projected=IAS_PROJ};}
 
-ias_launch :: (kind:int,items:int,n0:int,n1:int,n2:int,n3:int,n4:int,n5:int,scale:f32,a:[]f32,b:[]f32,c:[]f32,d:[]f32,e:[]f32,f:[]f32)->bool #foreign #effects(all);
-ias_upload :: (x:[]f32)->bool #foreign #effects(all);
-ias_read :: (x:[]f32,out:[]f32)->bool #foreign #effects(all);
+ias_launch :: (kind:int,items:int,n0:int,n1:int,n2:int,n3:int,n4:int,n5:int,scale:f32,a:[]f32,b:[]f32,c:[]f32,d:[]f32,e:[]f32,f:[]f32)->bool #foreign #effects(all) #stack_bound(16384);
+ias_upload :: (x:[]f32)->bool #foreign #effects(all) #stack_bound(8192);
+ias_read :: (x:[]f32,out:[]f32)->bool #foreign #effects(all) #stack_bound(32768);
 
 ias_dense :: (rows:int,ni:int,no:int,bias:bool,x:[]f32,w:[]f32,at:int,bt:int,y:[]f32)->bool {
  return ias_launch(0,rows*((no+3)/4),rows,ni,no,ifx bias then 1 else 0,0,0,0,x,w[at..<at+ni*no],w[bt..<bt+ifx bias then no else 0],y,y,y);

@@ -347,15 +347,30 @@ static void *ink_posix_thread(void *p) {
     fn(arg);
     return NULL;
 }
+#define INK_SERVE_MAX_COAX_STACK_BOUND_BYTES (131072u)
+#define INK_SERVE_MAX_C_REQ_STACK_BYTES      (65536u)
+#define INK_SERVE_WORKER_STACK_BYTES         (4u * 1024u * 1024u)
+_Static_assert(INK_SERVE_WORKER_STACK_BYTES >=
+               2u * (INK_SERVE_MAX_COAX_STACK_BOUND_BYTES + INK_SERVE_MAX_C_REQ_STACK_BYTES),
+               "inkling-serve worker pthread stack must be >= 2x worst-case #stack_bound + C request frame");
+
 static int ink_spawn_detached(InkThreadFn fn, void *arg) {
     InkPosixThread *t = (InkPosixThread *)malloc(sizeof *t);
     if (!t) return 1;
     t->fn = fn; t->arg = arg;
     pthread_t tid;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    if (pthread_attr_init(&attr) != 0) { free(t); return 1; }
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    size_t stack_bytes = INK_SERVE_WORKER_STACK_BYTES;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_bytes < (size_t)PTHREAD_STACK_MIN) stack_bytes = (size_t)PTHREAD_STACK_MIN;
+#endif
+    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
+        pthread_attr_destroy(&attr);
+        free(t);
+        return 1;
+    }
     int rc = pthread_create(&tid, &attr, ink_posix_thread, t);
     pthread_attr_destroy(&attr);
     if (rc != 0) { free(t); return 1; }
@@ -368,8 +383,16 @@ static int ink_spawn_joinable(InkWorkerThread *out, InkThreadFn fn, void *arg) {
     if (!t) return 1;
     t->fn = fn; t->arg = arg;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    if (pthread_attr_init(&attr) != 0) { free(t); return 1; }
+    size_t stack_bytes = INK_SERVE_WORKER_STACK_BYTES;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_bytes < (size_t)PTHREAD_STACK_MIN) stack_bytes = (size_t)PTHREAD_STACK_MIN;
+#endif
+    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
+        pthread_attr_destroy(&attr);
+        free(t);
+        return 1;
+    }
     int rc = pthread_create(out, &attr, ink_posix_thread, t);
     pthread_attr_destroy(&attr);
     if (rc != 0) { free(t); return 1; }

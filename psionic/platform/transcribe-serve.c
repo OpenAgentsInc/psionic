@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <libgen.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -30,6 +31,13 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
+
+#define TR_SERVE_MAX_COAX_STACK_BOUND_BYTES (131072u)
+#define TR_SERVE_MAX_C_REQ_STACK_BYTES      (32768u)
+#define TR_SERVE_WORKER_STACK_BYTES         (2u * 1024u * 1024u)
+_Static_assert(TR_SERVE_WORKER_STACK_BYTES >=
+               2u * (TR_SERVE_MAX_COAX_STACK_BOUND_BYTES + TR_SERVE_MAX_C_REQ_STACK_BYTES),
+               "transcribe-serve worker pthread stack must be >= 2x worst-case #stack_bound + C request frame");
 
 static void on_signal(int sig) {
     (void)sig;
@@ -830,7 +838,26 @@ int main(int argc, char **argv) {
     snprintf(ctx.auth_token, sizeof(ctx.auth_token), "%s", auth_token);
 
     pthread_t wd_tid;
-    pthread_create(&wd_tid, NULL, idle_watchdog_thread, &ctx);
+    pthread_attr_t wd_attr;
+    if (pthread_attr_init(&wd_attr) != 0) {
+        pthread_mutex_destroy(&ctx.use_mu);
+        close(sfd);
+        cohere_asr_close(eng);
+        return 1;
+    }
+    size_t wd_stack_bytes = TR_SERVE_WORKER_STACK_BYTES;
+#ifdef PTHREAD_STACK_MIN
+    if (wd_stack_bytes < (size_t)PTHREAD_STACK_MIN) wd_stack_bytes = (size_t)PTHREAD_STACK_MIN;
+#endif
+    if (pthread_attr_setstacksize(&wd_attr, wd_stack_bytes) != 0 ||
+        pthread_create(&wd_tid, &wd_attr, idle_watchdog_thread, &ctx) != 0) {
+        pthread_attr_destroy(&wd_attr);
+        pthread_mutex_destroy(&ctx.use_mu);
+        close(sfd);
+        cohere_asr_close(eng);
+        return 1;
+    }
+    pthread_attr_destroy(&wd_attr);
 
     CohereAsrInfo info;
     cohere_asr_get_info(eng, &info);

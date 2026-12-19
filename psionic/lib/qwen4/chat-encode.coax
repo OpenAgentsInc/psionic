@@ -68,7 +68,7 @@ q4_effort_parse :: (effort: string) -> int #effects(all) {
 // Normalize (enable_thinking_mode, reasoning_effort):
 //   enable_mode: -1 = None, 0 = False, 1 = True
 //   returns Q4_EFFORT_* (0..4), -1 on unsupported input, or -2 on conflict.
-q4_normalize_thinking :: (enable_mode: int, effort: string) -> int #export_c #effects(all) {
+q4_normalize_thinking :: (enable_mode: int, effort: string) -> int #export_c #effects(all) #stack_bound(4096) {
   if enable_mode < -1 || enable_mode > 1 { return -1; }
   ec := q4_effort_parse(effort);
   if ec == -2 { return -1; }
@@ -92,7 +92,7 @@ q4_effort_instruction :: (effort_code: int) -> string #effects(all) {
 }
 
 // Route adaptive "auto" effort: off on tool-free side turns, high after error signals, low otherwise.
-q4_resolve_auto_effort :: (has_tools: bool, has_error_signal: bool) -> int #export_c #effects(all) {
+q4_resolve_auto_effort :: (has_tools: bool, has_error_signal: bool) -> int #export_c #effects(all) #stack_bound(4096) {
   if !has_tools { return Q4_EFFORT_OFF; }
   if has_error_signal { return Q4_EFFORT_HIGH; }
   return Q4_EFFORT_LOW;
@@ -100,7 +100,7 @@ q4_resolve_auto_effort :: (has_tools: bool, has_error_signal: bool) -> int #expo
 
 // Compute maximum <think> token budget before deterministic `\n</think>\n` (3-token) closure,
 // reserving at least min(256, max_tokens / 4) post-</think> tokens when has_tools is true.
-qwen4_think_budget :: (effort: int, max_tokens: int, has_tools: bool) -> int #export_c #effects(all) {
+qwen4_think_budget :: (effort: int, max_tokens: int, has_tools: bool) -> int #export_c #effects(all) #stack_bound(4096) {
   if effort < Q4_EFFORT_OFF || effort > Q4_EFFORT_MEDIUM { return -1; }
   if effort == Q4_EFFORT_OFF { return 0; }
   cap := 32768;
@@ -219,27 +219,52 @@ q4_w_requote :: (w: [] Q4Writer, raw: string) #effects(all) {
   w[0].nbyte += o[0].n;
 }
 
-// Format a parsed Jv node identically to Python json.dumps(v, ensure_ascii=False):
-// ": " after object keys and ", " between sibling elements.
-q4_w_json_dumps :: (w: [] Q4Writer, d: Jv, at: int) #effects(all) {
-  if w[0].err != Q4_OK { return; }
+q4_w_json_leaf :: (w: [] Q4Writer, d: Jv, at: int) -> bool #effects(all) {
   k := jv_kind(d, at);
-  if k == JV_STRING { q4_w_requote(w, jv_raw(d, at)); return; }
-  if k != JV_ARRAY && k != JV_OBJECT { q4_w_str(w, jv_raw(d, at)); return; }
-  q4_w_byte(w, ifx k == JV_OBJECT then cast(u8) '{' else cast(u8) '[');
-  c := d.nodes[at].first;
-  first := true;
-  while c != -1 && w[0].err == Q4_OK {
-    if !first { q4_w_str(w, ", "); }
-    first = false;
-    if k == JV_OBJECT {
-      q4_w_requote(w, jv_key(d, c));
-      q4_w_str(w, ": ");
+  if k == JV_STRING { q4_w_requote(w, jv_raw(d, at)); return true; }
+  if k != JV_ARRAY && k != JV_OBJECT { q4_w_str(w, jv_raw(d, at)); return true; }
+  return false;
+}
+
+// Format a parsed Jv node identically to Python json.dumps(v, ensure_ascii=False):
+// ": " after object keys and ", " between sibling elements, using an explicit
+// bounded stack (zero call-stack recursion).
+q4_w_json_dumps :: (w: [] Q4Writer, d: Jv, at: int) #effects(all) {
+  if w[0].err != Q4_OK || q4_w_json_leaf(w, d, at) { return; }
+  stk_obj: [JV_DEPTH] bool;
+  stk_cur: [JV_DEPTH] int;
+  stk_first: [JV_DEPTH] bool;
+  is_obj0 := jv_kind(d, at) == JV_OBJECT;
+  q4_w_byte(w, ifx is_obj0 then cast(u8) '{' else cast(u8) '[');
+  stk_obj[0] = is_obj0;
+  stk_cur[0] = d.nodes[at].first;
+  stk_first[0] = true;
+  sp := 1;
+  while sp > 0 && w[0].err == Q4_OK {
+    top := sp - 1;
+    c := stk_cur[top];
+    if c == -1 {
+      q4_w_byte(w, ifx stk_obj[top] then cast(u8) '}' else cast(u8) ']');
+      sp = top;
+    } else {
+      if !stk_first[top] { q4_w_str(w, ", "); }
+      stk_first[top] = false;
+      stk_cur[top] = d.nodes[c].next;
+      if stk_obj[top] {
+        q4_w_requote(w, jv_key(d, c));
+        q4_w_str(w, ": ");
+      }
+      if !q4_w_json_leaf(w, d, c) {
+        if sp >= JV_DEPTH { w[0].err = Q4_ERR_JSON; return; }
+        child_obj := jv_kind(d, c) == JV_OBJECT;
+        q4_w_byte(w, ifx child_obj then cast(u8) '{' else cast(u8) '[');
+        stk_obj[sp] = child_obj;
+        stk_cur[sp] = d.nodes[c].first;
+        stk_first[sp] = true;
+        sp += 1;
+      }
     }
-    q4_w_json_dumps(w, d, c);
-    c = d.nodes[c].next;
   }
-  q4_w_byte(w, ifx k == JV_OBJECT then cast(u8) '}' else cast(u8) ']');
 }
 
 // _as_text(v): str -> unescaped str; anything else -> json.dumps(v, ensure_ascii=False)
@@ -394,59 +419,62 @@ q4_render_tools_block :: (w: [] Q4Writer, td: Jv) #effects(all) {
   q4_w_seg(w, "</tool_call>", true, false);
 }
 
+q4_w_arg_obj :: (w: [] Q4Writer, d: Jv, obj_node: int) #effects(all) {
+  m := d.nodes[obj_node].first;
+  while m != -1 && w[0].err == Q4_OK {
+    q4_w_str(w, "<parameter=");
+    kbuf: [Q4_MAX_KEY_STR] u8;
+    kl := jv_unescape(jv_key(d, m), kbuf[..]);
+    if kl == -1 { w[0].err = Q4_ERR_CAP; return; }
+    q4_w_str(w, cast(string) kbuf[0..<kl]);
+    q4_w_str(w, ">\n");
+    q4_w_as_text(w, d, m);
+    q4_w_str(w, "\n</parameter>\n");
+    m = d.nodes[m].next;
+  }
+}
+
+q4_w_arg_container :: (w: [] Q4Writer, d: Jv, node: int) -> bool #effects(all) {
+  k := jv_kind(d, node);
+  if k == JV_OBJECT {
+    q4_w_arg_obj(w, d, node);
+    return true;
+  }
+  if k == JV_ARRAY {
+    item := d.nodes[node].first;
+    while item != -1 && w[0].err == Q4_OK {
+      if jv_kind(d, item) != JV_OBJECT { w[0].err = Q4_ERR_ARGS; }
+      else { q4_w_arg_obj(w, d, item); item = d.nodes[item].next; }
+    }
+    return true;
+  }
+  return false;
+}
+
 q4_w_arg_pairs :: (w: [] Q4Writer, d: Jv, args_node: int, scratch_nodes: [] JvNode) #effects(all) {
   ak := jv_kind(d, args_node);
   if ak <= JV_NULL || w[0].err != Q4_OK { return; }
-  if ak == JV_STRING {
-    raw := jv_raw(d, args_node);
-    if w[0].bytes.count - w[0].nbyte < raw.count { w[0].err = Q4_ERR_CAP; return; }
-    saved_bytes := w[0].bytes;
-    split := saved_bytes.count - raw.count;
-    abuf := saved_bytes[split..<saved_bytes.count];
-    w[0].bytes = saved_bytes[0..<split];
-    alen := jv_unescape(raw, abuf);
-    trimmed := q4_trim_range(abuf, 0, alen, true, true);
-    if trimmed.len > 0 {
-      ad: [1] Jv;
-      if !jv_parse(ad[..], cast(string) abuf[trimmed.off..<trimmed.off + trimmed.len], scratch_nodes) {
-        w[0].err = Q4_ERR_ARGS;
-      } else {
-        rk := jv_kind(ad[0], 0);
-        if rk != JV_OBJECT && rk != JV_ARRAY {
-          w[0].err = Q4_ERR_ARGS;
-        } else {
-          q4_w_arg_pairs(w, ad[0], 0, scratch_nodes[ad[0].count..<scratch_nodes.count]);
-        }
-      }
-    }
-    w[0].bytes = saved_bytes;
+  if q4_w_arg_container(w, d, args_node) { return; }
+  if ak != JV_STRING {
+    w[0].err = Q4_ERR_ARGS;
     return;
   }
-  if ak == JV_OBJECT {
-    m := d.nodes[args_node].first;
-    while m != -1 && w[0].err == Q4_OK {
-      q4_w_str(w, "<parameter=");
-      kbuf: [Q4_MAX_KEY_STR] u8;
-      kl := jv_unescape(jv_key(d, m), kbuf[..]);
-      if kl == -1 { w[0].err = Q4_ERR_CAP; return; }
-      q4_w_str(w, cast(string) kbuf[0..<kl]);
-      q4_w_str(w, ">\n");
-      q4_w_as_text(w, d, m);
-      q4_w_str(w, "\n</parameter>\n");
-      m = d.nodes[m].next;
+  raw := jv_raw(d, args_node);
+  if w[0].bytes.count - w[0].nbyte < raw.count { w[0].err = Q4_ERR_CAP; return; }
+  saved_bytes := w[0].bytes;
+  split := saved_bytes.count - raw.count;
+  abuf := saved_bytes[split..<saved_bytes.count];
+  w[0].bytes = saved_bytes[0..<split];
+  alen := jv_unescape(raw, abuf);
+  trimmed := q4_trim_range(abuf, 0, alen, true, true);
+  if trimmed.len > 0 {
+    ad: [1] Jv;
+    if !jv_parse(ad[..], cast(string) abuf[trimmed.off..<trimmed.off + trimmed.len], scratch_nodes) ||
+       !q4_w_arg_container(w, ad[0], 0) {
+      w[0].err = Q4_ERR_ARGS;
     }
-    return;
   }
-  if ak == JV_ARRAY {
-    item := d.nodes[args_node].first;
-    while item != -1 && w[0].err == Q4_OK {
-      if jv_kind(d, item) != JV_OBJECT { w[0].err = Q4_ERR_ARGS; return; }
-      q4_w_arg_pairs(w, d, item, scratch_nodes);
-      item = d.nodes[item].next;
-    }
-    return;
-  }
-  w[0].err = Q4_ERR_ARGS;
+  w[0].bytes = saved_bytes;
 }
 
 q4_render_tool_call :: (w: [] Q4Writer, d: Jv, tc_node: int, scratch_nodes: [] JvNode) #effects(all) {
@@ -599,7 +627,7 @@ q4_chat_encode_json :: (
   out_seg_count: [] int,
   out_byte_count: [] int,
   out_effort: [] int
-) -> int #export_c #effects(all) {
+) -> int #export_c #effects(all) #stack_bound(65536) {
   if out_seg_count.count < 1 || out_byte_count.count < 1 || out_effort.count < 1 {
     return q4_fail(out_seg_count, out_byte_count, out_effort, Q4_ERR_CAP);
   }
@@ -1290,4 +1318,39 @@ q4_chat_encode_json :: (
   ws4 := "[{\"role\":\"assistant\",\"tool_calls\":[{\"name\":\"f\",\"arguments\":\"    \"}]}]";
   #assert q4_chat_encode_json(ws4, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 35], ns[..], nb[..], eff[..]) == Q4_OK;
   #assert raw_arg_len > 16000;
+
+  // Iterative q4_w_json_dumps boundary: 64 nested containers succeed, 65 nested containers fail with Q4_ERR_JSON,
+  // and nested object/array comma/key/error propagation matches Python json.dumps.
+  dn: [66] JvNode;
+  for d_i: 0..<64 {
+    dn[d_i] = JvNode.{kind = JV_ARRAY, from = 0, to = 1, key_from = -1, key_to = -1, first = d_i + 1, next = -1, count = 1};
+  }
+  dn[64] = JvNode.{kind = JV_NUMBER, from = 0, to = 1, key_from = -1, key_to = -1, first = -1, next = -1, count = 0};
+  dj64 := Jv.{text = "7", nodes = dn[..], count = 65, ok = true};
+  dbuf: [256] u8;
+  dw: [1] Q4Writer;
+  dw[0] = Q4Writer.{segs = segs[..], bytes = dbuf[..]};
+  q4_w_json_dumps(dw[..], dj64, 0);
+  #assert dw[0].err == Q4_OK && dw[0].nbyte == 129 && dbuf[0] == '[' && dbuf[64] == '7' && dbuf[128] == ']';
+
+  // Cap exhaustion mid-nested dump halts cleanly with Q4_ERR_CAP
+  dw_cap: [1] Q4Writer;
+  dw_cap[0] = Q4Writer.{segs = segs[..], bytes = dbuf[0..<80]};
+  q4_w_json_dumps(dw_cap[..], dj64, 0);
+  #assert dw_cap[0].err == Q4_ERR_CAP;
+
+  // Pre-existing error skips q4_w_json_dumps untouched
+  dw_pre: [1] Q4Writer;
+  dw_pre[0] = Q4Writer.{segs = segs[..], bytes = dbuf[..], err = Q4_ERR_TOOL};
+  q4_w_json_dumps(dw_pre[..], dj64, 0);
+  #assert dw_pre[0].err == Q4_ERR_TOOL && dw_pre[0].nbyte == 0;
+
+  // 65 nested containers exceed JV_DEPTH -> Q4_ERR_JSON
+  dn[64] = JvNode.{kind = JV_OBJECT, from = 0, to = 1, key_from = -1, key_to = -1, first = 65, next = -1, count = 1};
+  dn[65] = JvNode.{kind = JV_NUMBER, from = 0, to = 1, key_from = 0, key_to = 1, first = -1, next = -1, count = 0};
+  dj65 := Jv.{text = "7", nodes = dn[..], count = 66, ok = true};
+  dw65: [1] Q4Writer;
+  dw65[0] = Q4Writer.{segs = segs[..], bytes = dbuf[..]};
+  q4_w_json_dumps(dw65[..], dj65, 0);
+  #assert dw65[0].err == Q4_ERR_JSON;
 }

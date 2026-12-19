@@ -16,7 +16,7 @@ PkpJob :: struct {rows:int;cols:int;w:[]f32;x:[]f32;bias:[]f32;second:bool;w2:[]
  #assert ra.status==TdtStatus.ok && rb.status==TdtStatus.ok && ra.written==rb.written;
  for i:0..<ra.written {#assert ta[i]==tb[i] && fa[i]==fb[i];}for i:0..<p.work {#assert f32_bits(a[i])==f32_bits(b[i]);}
 }
-cxpk_dot :: (rows:int,cols:int,w:[]f32,x:[]f32,bias:[]f32,second:bool,w2:[]f32,x2:[]f32,bias2:[]f32,out:[]f32)->bool #foreign #effects(all);
+cxpk_dot :: (rows:int,cols:int,w:[]f32,x:[]f32,bias:[]f32,second:bool,w2:[]f32,x2:[]f32,bias2:[]f32,out:[]f32)->bool #foreign #effects(all) #stack_bound(8192);
 pkp_valid :: (j:PkpJob)->bool {return pkp_counts(j.rows,j.cols,j.w.count,j.x.count,j.bias.count,j.w2.count,j.x2.count,j.bias2.count,j.out.count,j.second);}
 pkp_dot_part :: (j:PkpJob,lo:int,hi:int)->bool #export_c #effects(all) {
  if !pkp_valid(j) || !pkp_rows(j.rows,lo,hi) {return false;}

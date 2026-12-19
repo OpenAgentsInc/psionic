@@ -48,15 +48,15 @@ void vf_attach_fd(VfEntry *e, int fd, coax_t_PaFile *f) {
     memset(e, 0, sizeof *e);
     f->record = (coax_v_u8){NULL, 0};
     struct stat st;
-    char dir[3800];
+    char dir[VF_DIR_BUF_BYTES];
     if (fstat(fd, &st) || st.st_size != f->data.count) return;
     e->stat = (coax_t_PaStat){(int64_t)st.st_dev, (int64_t)st.st_ino, (int64_t)st.st_size,
         VF_MTIME(st), VF_CTIME(st)};
     f->stat = e->stat;
     long page=sysconf(_SC_PAGESIZE);e->cached_pages=-1;
     if(page>0){
-        e->total_pages=(f->data.count+page-1)/page;int64_t cached=0;int ok=1;unsigned char vec[65536];
-        for(int64_t start=0;start<e->total_pages;start+=65536){int64_t n=e->total_pages-start;if(n>65536)n=65536;size_t length=(size_t)n*(size_t)page;
+        e->total_pages=(f->data.count+page-1)/page;int64_t cached=0;int ok=1;unsigned char vec[VF_MINCORE_VEC_BYTES];
+        for(int64_t start=0;start<e->total_pages;start+=(int64_t)VF_MINCORE_VEC_BYTES){int64_t n=e->total_pages-start;if(n>(int64_t)VF_MINCORE_VEC_BYTES)n=(int64_t)VF_MINCORE_VEC_BYTES;size_t length=(size_t)n*(size_t)page;
             if(mincore(f->data.data+start*page,length,(void*)vec)){ok=0;break;}for(int64_t i=0;i<n;i++)cached+=vec[i]&1;
         }if(ok)e->cached_pages=cached;
     }
@@ -103,3 +103,10 @@ int vf_keep(VfEntry *e, uint8_t kind, int64_t capacity, int64_t shard) {
     if (!ok || rename(tmp, e->path)) { unlink(tmp); return -1; }
     return 1;
 }
+
+_Static_assert(VF_MINCORE_VEC_BYTES + VF_DIR_BUF_BYTES < VF_MAX_SELF_STACK_BYTES,
+               "vf_attach_fd locals must fit within VF_MAX_SELF_STACK_BYTES");
+_Static_assert(VF_MAX_SELF_STACK_BYTES <= VF_ATTACH_FD_STACK_BOUND_BYTES,
+               "VF_ATTACH_FD_STACK_BOUND_BYTES must cover VF_MAX_SELF_STACK_BYTES");
+_Static_assert(VF_ATTACH_FD_STACK_BOUND_BYTES <= VF_MAP_FILE_STACK_BOUND_BYTES,
+               "VF_MAP_FILE_STACK_BOUND_BYTES must cover vf_attach_fd");

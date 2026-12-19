@@ -29,4 +29,15 @@ int vf_map_file(VfEntry *e, const char *path, coax_t_PaFile *f);
    was written, 0 if none was needed, -1 if it could not be written. */
 int vf_keep(VfEntry *e, uint8_t kind, int64_t capacity, int64_t shard);
 
+/* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
+   VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
+   vf_attach_fd holds a fixed 64 KiB mincore page-residency vector + 3,800 B
+   cache-dir buffer (~69.7 KiB at -O0, ~65.9 KiB at -O2). */
+#define VF_MINCORE_VEC_BYTES          65536u
+#define VF_DIR_BUF_BYTES              3800u
+#define VF_MAX_SELF_STACK_BYTES       73728u
+#define VF_ATTACH_FD_STACK_BOUND_BYTES 81920u
+#define VF_MAP_FILE_STACK_BOUND_BYTES  81920u
+#define VF_KEEP_STACK_BOUND_BYTES      24576u
+
 #endif

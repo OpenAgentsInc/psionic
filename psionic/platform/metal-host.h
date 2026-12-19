@@ -200,4 +200,16 @@ PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
                                   PmBuffer sf_buf, int64_t sf_off_bytes,
                                   PmBuffer y_f32_buf, int64_t y_off_bytes);
 
+/* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
+   VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
+   Largest self-frames in metal-host.m: pm_wait (~5.8 KiB),
+   pm_m5_tensorops_selftest (~2.5 KiB), pm_check_admission_locked (~2.0 KiB),
+   pm_kernels_batch (~1.6 KiB), pm_launch (~1.1 KiB). */
+#define PM_HOST_MAX_SELF_STACK_BYTES    8192u
+#define PM_GETTER_STACK_BOUND_BYTES     1024u
+#define PM_BARRIER_STACK_BOUND_BYTES    4096u
+#define PM_DISPATCH_STACK_BOUND_BYTES   8192u
+#define PM_COMPILE_STACK_BOUND_BYTES   16384u
+#define PM_SELFTEST_STACK_BOUND_BYTES  32768u
+
 #endif

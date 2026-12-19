@@ -1650,12 +1650,12 @@ q4_bridge_hparams_ok :: (hp: Qwen4Hparams) -> bool #effects(all) {
     return qwen4_admit_gguf(3, true, qwen4_single_shard_35b(), hp).status == Qwen4AdmitStatus.ok;
 }
 
-q4_dtype_bytes :: (dt: Q4Dtype) -> int #export_c #effects(all) {
+q4_dtype_bytes :: (dt: Q4Dtype) -> int #export_c #effects(all) #stack_bound(8192) {
     if dt == Q4Dtype.f32 { return 4; }
     return 2;
 }
 
-q4_dtype_ggml :: (dt: Q4Dtype) -> int #export_c #effects(all) {
+q4_dtype_ggml :: (dt: Q4Dtype) -> int #export_c #effects(all) #stack_bound(8192) {
     if dt == Q4Dtype.f32 { return QWEN4_GGML_F32; }
     if dt == Q4Dtype.f16 { return QWEN4_GGML_F16; }
     return QWEN4_GGML_BF16;
@@ -1675,11 +1675,11 @@ q4_gguf_dtype_for :: (kind_id: int, lora_rank: int, prec: Q4PrecisionProfile) ->
     return Q4Dtype.bf16;
 }
 
-q4_classify_lora_target :: (kind: Q4TensorKind) -> Q4LoraTargetClass #export_c #effects(all) {
+q4_classify_lora_target :: (kind: Q4TensorKind) -> Q4LoraTargetClass #export_c #effects(all) #stack_bound(8192) {
     return Q4_KIND_LORA[int(cast(u8) kind)];
 }
 
-q4_rslora_scale :: (rank: int, alpha: f64) -> f64 #export_c #effects(all) {
+q4_rslora_scale :: (rank: int, alpha: f64) -> f64 #export_c #effects(all) #stack_bound(8192) {
     if rank < Q4_LORA_MIN_RANK || rank > Q4_LORA_MAX_RANK { return 0.0; }
     if !(alpha > 0.0 && alpha <= Q4_LORA_MAX_ALPHA) { return 0.0; }
     return alpha / sqrt(f64(rank));
@@ -1817,7 +1817,7 @@ q4_common_traits :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, per_exper
 
 q4_make_hf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
                     precision: Q4PrecisionProfile, per_expert: bool, expert_idx: int,
-                    ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4HfTensorDesc #export_c #effects(all) {
+                    ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4HfTensorDesc #export_c #effects(all) #stack_bound(65536) {
     st := q4_admit_common(hp, kind, layer, per_expert, expert_idx, ple_shards, shard_idx, lora_rank, lora_is_b);
     if st != Q4BridgeStatus.ok { return Q4HfTensorDesc.{status = st}; }
 
@@ -1890,7 +1890,7 @@ q4_make_hf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefix:
 
 q4_make_gguf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
                       precision: Q4PrecisionProfile, per_expert: bool, expert_idx: int,
-                      ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4GgufTensorDesc #export_c #effects(all) {
+                      ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4GgufTensorDesc #export_c #effects(all) #stack_bound(65536) {
     st := q4_admit_common(hp, kind, layer, per_expert, expert_idx, ple_shards, shard_idx, lora_rank, lora_is_b);
     if st != Q4BridgeStatus.ok { return Q4GgufTensorDesc.{status = st}; }
 
@@ -1968,7 +1968,7 @@ q4_make_gguf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefi
     };
 }
 
-q4_hf_desc_eq :: (a: Q4HfTensorDesc, b: Q4HfTensorDesc) -> bool #export_c #effects(all) {
+q4_hf_desc_eq :: (a: Q4HfTensorDesc, b: Q4HfTensorDesc) -> bool #export_c #effects(all) #stack_bound(8192) {
     return a.status == b.status && a.kind == b.kind && a.param_group == b.param_group &&
            a.hf_prefix == b.hf_prefix && a.precision == b.precision && a.dtype == b.dtype &&
            a.layer == b.layer && a.per_expert == b.per_expert && a.expert_idx == b.expert_idx &&
@@ -1983,7 +1983,7 @@ q4_hf_desc_eq :: (a: Q4HfTensorDesc, b: Q4HfTensorDesc) -> bool #export_c #effec
            a.no_weight_decay == b.no_weight_decay && a.tpu_transpose_2d == b.tpu_transpose_2d;
 }
 
-q4_gguf_desc_eq :: (a: Q4GgufTensorDesc, b: Q4GgufTensorDesc) -> bool #export_c #effects(all) {
+q4_gguf_desc_eq :: (a: Q4GgufTensorDesc, b: Q4GgufTensorDesc) -> bool #export_c #effects(all) #stack_bound(8192) {
     return a.status == b.status && a.kind == b.kind && a.param_group == b.param_group &&
            a.hf_prefix == b.hf_prefix && a.precision == b.precision && a.dtype == b.dtype &&
            a.ggml_type == b.ggml_type && a.layer == b.layer &&
@@ -2001,7 +2001,7 @@ q4_gguf_desc_eq :: (a: Q4GgufTensorDesc, b: Q4GgufTensorDesc) -> bool #export_c 
            a.no_weight_decay == b.no_weight_decay && a.tpu_transpose_2d == b.tpu_transpose_2d;
 }
 
-q4_hf_to_gguf :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc) -> Q4GgufTensorDesc #export_c #effects(all) {
+q4_hf_to_gguf :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc) -> Q4GgufTensorDesc #export_c #effects(all) #stack_bound(65536) {
     if desc.status != Q4BridgeStatus.ok { return Q4GgufTensorDesc.{status = desc.status}; }
     want := q4_make_hf_desc(hp, desc.kind, desc.layer, desc.hf_prefix, desc.precision,
                             desc.per_expert, desc.expert_idx, desc.ple_shards, desc.shard_idx,
@@ -2017,7 +2017,7 @@ q4_hf_to_gguf :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc) -> Q4GgufTensorDesc #e
                              desc.lora_rank, desc.lora_is_b);
 }
 
-q4_gguf_to_hf :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) {
+q4_gguf_to_hf :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) #stack_bound(65536) {
     if gdesc.status != Q4BridgeStatus.ok { return Q4HfTensorDesc.{status = gdesc.status}; }
     want := q4_make_gguf_desc(hp, gdesc.kind, gdesc.layer, gdesc.hf_prefix, gdesc.precision,
                               gdesc.per_expert, gdesc.expert_idx, gdesc.ple_shards, gdesc.shard_idx,
@@ -2087,7 +2087,7 @@ q4_parse_uint_dot :: (s: string, out_val: [] int) -> int #effects(all) {
     return i + 1;
 }
 
-q4_format_hf_name :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc, out: [] u8) -> int #export_c #effects(all) {
+q4_format_hf_name :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc, out: [] u8) -> int #export_c #effects(all) #stack_bound(65536) {
     if q4_hf_to_gguf(hp, desc).status != Q4BridgeStatus.ok { return 0; }
     kid := int(cast(u8) desc.kind);
     sc := Q4_KIND_SCOPE[kid];
@@ -2139,7 +2139,7 @@ q4_format_hf_name :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc, out: [] u8) -> int
     return pos;
 }
 
-q4_format_gguf_name :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc, out: [] u8) -> int #export_c #effects(all) {
+q4_format_gguf_name :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc, out: [] u8) -> int #export_c #effects(all) #stack_bound(65536) {
     if q4_gguf_to_hf(hp, gdesc).status != Q4BridgeStatus.ok { return 0; }
     kid := int(cast(u8) gdesc.kind);
     sc := Q4_KIND_SCOPE[kid];
@@ -2202,7 +2202,7 @@ q4_parse_hf_layer_body :: (hp: Qwen4Hparams, rest: string, layer: int, pref: Q4H
 }
 
 q4_parse_hf_name_ranked :: (hp: Qwen4Hparams, name: string, default_prefix: Q4HfPrefix,
-                            precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4HfTensorDesc #export_c #effects(all) {
+                            precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4HfTensorDesc #export_c #effects(all) #stack_bound(65536) {
     if !q4_bridge_hparams_ok(hp) { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_hparams}; }
 
     cur := name;
@@ -2263,12 +2263,12 @@ q4_parse_hf_name_ranked :: (hp: Qwen4Hparams, name: string, default_prefix: Q4Hf
 }
 
 q4_parse_hf_name :: (hp: Qwen4Hparams, name: string, default_prefix: Q4HfPrefix,
-                     precision: Q4PrecisionProfile) -> Q4HfTensorDesc #export_c #effects(all) {
+                     precision: Q4PrecisionProfile) -> Q4HfTensorDesc #export_c #effects(all) #stack_bound(65536) {
     return q4_parse_hf_name_ranked(hp, name, default_prefix, precision, Q4_LORA_MIN_RANK);
 }
 
 q4_parse_gguf_name_ranked :: (hp: Qwen4Hparams, name: string, hf_prefix: Q4HfPrefix,
-                              precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4GgufTensorDesc #export_c #effects(all) {
+                              precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4GgufTensorDesc #export_c #effects(all) #stack_bound(65536) {
     if !q4_bridge_hparams_ok(hp) { return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_hparams}; }
 
     cur := name;
@@ -2309,13 +2309,13 @@ q4_parse_gguf_name_ranked :: (hp: Qwen4Hparams, name: string, hf_prefix: Q4HfPre
 }
 
 q4_parse_gguf_name :: (hp: Qwen4Hparams, name: string, hf_prefix: Q4HfPrefix,
-                       precision: Q4PrecisionProfile) -> Q4GgufTensorDesc #export_c #effects(all) {
+                       precision: Q4PrecisionProfile) -> Q4GgufTensorDesc #export_c #effects(all) #stack_bound(65536) {
     return q4_parse_gguf_name_ranked(hp, name, hf_prefix, precision, Q4_LORA_MIN_RANK);
 }
 
 // ---- Split <-> Fuse Descriptor Pairs & Data-Bridge Primitives ----
 
-q4_split_hf_fused :: (hp: Qwen4Hparams, fused: Q4HfTensorDesc) -> Q4HfSplitPair #export_c #effects(all) {
+q4_split_hf_fused :: (hp: Qwen4Hparams, fused: Q4HfTensorDesc) -> Q4HfSplitPair #export_c #effects(all) #stack_bound(65536) {
     if q4_hf_to_gguf(hp, fused).status != Q4BridgeStatus.ok || fused.lora_rank != 0 {
         return Q4HfSplitPair.{status = Q4BridgeStatus.bad_kind};
     }
@@ -2329,7 +2329,7 @@ q4_split_hf_fused :: (hp: Qwen4Hparams, fused: Q4HfTensorDesc) -> Q4HfSplitPair 
     return Q4HfSplitPair.{status = Q4BridgeStatus.bad_kind};
 }
 
-q4_fuse_hf_pair :: (hp: Qwen4Hparams, first: Q4HfTensorDesc, second: Q4HfTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) {
+q4_fuse_hf_pair :: (hp: Qwen4Hparams, first: Q4HfTensorDesc, second: Q4HfTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) #stack_bound(65536) {
     if q4_hf_to_gguf(hp, first).status != Q4BridgeStatus.ok || q4_hf_to_gguf(hp, second).status != Q4BridgeStatus.ok ||
        first.lora_rank != 0 || second.lora_rank != 0 || first.per_expert || second.per_expert {
         return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_kind};
@@ -2345,7 +2345,7 @@ q4_fuse_hf_pair :: (hp: Qwen4Hparams, first: Q4HfTensorDesc, second: Q4HfTensorD
     return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_kind};
 }
 
-q4_ssm_a_from_hf_alog :: (a_log: [] const f32, out_ssm_a: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+q4_ssm_a_from_hf_alog :: (a_log: [] const f32, out_ssm_a: [] f32) -> Q4BridgeStatus #export_c #effects(all) #stack_bound(8192) {
     if a_log.count < 1 || out_ssm_a.count != a_log.count { return Q4BridgeStatus.bad_capacity; }
     for i: 0..<a_log.count {
         v := a_log[i];
@@ -2357,7 +2357,7 @@ q4_ssm_a_from_hf_alog :: (a_log: [] const f32, out_ssm_a: [] f32) -> Q4BridgeSta
     return Q4BridgeStatus.ok;
 }
 
-q4_hf_alog_from_ssm_a :: (ssm_a: [] const f32, out_a_log: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+q4_hf_alog_from_ssm_a :: (ssm_a: [] const f32, out_a_log: [] f32) -> Q4BridgeStatus #export_c #effects(all) #stack_bound(8192) {
     if ssm_a.count < 1 || out_a_log.count != ssm_a.count { return Q4BridgeStatus.bad_capacity; }
     for i: 0..<ssm_a.count {
         v := ssm_a[i];
@@ -2370,7 +2370,7 @@ q4_hf_alog_from_ssm_a :: (ssm_a: [] const f32, out_a_log: [] f32) -> Q4BridgeSta
 // Packs one per-expert HF 2D matrix `[rows_out, cols_in]` into TPU `ragged_dot`
 // stacked 3D `[n_expert, cols_in, rows_out]` at `expert_idx` (transposing inner dims).
 q4_moe_pack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_idx: int,
-                           hf_expert_2d: [] const f32, tpu_stacked_3d: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+                           hf_expert_2d: [] const f32, tpu_stacked_3d: [] f32) -> Q4BridgeStatus #export_c #effects(all) #stack_bound(8192) {
     if n_expert < 1 || rows_out < 1 || cols_in < 1 { return Q4BridgeStatus.bad_shape; }
     if expert_idx < 0 || expert_idx >= n_expert { return Q4BridgeStatus.bad_expert; }
     stride := rows_out * cols_in;
@@ -2387,7 +2387,7 @@ q4_moe_pack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_id
 }
 
 q4_moe_unpack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_idx: int,
-                             tpu_stacked_3d: [] const f32, hf_expert_2d: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+                             tpu_stacked_3d: [] const f32, hf_expert_2d: [] f32) -> Q4BridgeStatus #export_c #effects(all) #stack_bound(8192) {
     if n_expert < 1 || rows_out < 1 || cols_in < 1 { return Q4BridgeStatus.bad_shape; }
     if expert_idx < 0 || expert_idx >= n_expert { return Q4BridgeStatus.bad_expert; }
     stride := rows_out * cols_in;
@@ -2406,7 +2406,7 @@ q4_moe_unpack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_
 // ---- Group 8: MoE-LoRA / rsLoRA Pair Builder & Full-Model Accounting ----
 
 q4_build_lora_pair :: (hp: Qwen4Hparams, base_kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
-                       precision: Q4PrecisionProfile, rank: int, alpha: f64) -> Q4LoraPairPlan #export_c #effects(all) {
+                       precision: Q4PrecisionProfile, rank: int, alpha: f64) -> Q4LoraPairPlan #export_c #effects(all) #stack_bound(65536) {
     base := q4_make_hf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, 0, false);
     if base.status != Q4BridgeStatus.ok { return Q4LoraPairPlan.{status = base.status}; }
     scale := q4_rslora_scale(rank, alpha);
@@ -2444,7 +2444,7 @@ q4_add_lora_kinds :: (hp: Qwen4Hparams, kinds: [] const Q4TensorKind, layer: int
 }
 
 q4_plan_moe_lora_budget :: (hp: Qwen4Hparams, r_attn: int, alpha_attn: f64,
-                            r_exp: int, alpha_exp: f64, export_dtype: Q4Dtype) -> Q4MoeLoraBudget #export_c #effects(all) {
+                            r_exp: int, alpha_exp: f64, export_dtype: Q4Dtype) -> Q4MoeLoraBudget #export_c #effects(all) #stack_bound(65536) {
     if !q4_bridge_hparams_ok(hp) || hp.n_expert == 0 {
         return Q4MoeLoraBudget.{status = Q4BridgeStatus.bad_hparams};
     }
@@ -2521,7 +2521,7 @@ q4_add_gguf_kinds :: (hp: Qwen4Hparams, kinds: [] const Q4TensorKind, layer: int
     }
 }
 
-q4_checkpoint_inventory :: (hp: Qwen4Hparams) -> Q4CheckpointInventory #export_c #effects(all) {
+q4_checkpoint_inventory :: (hp: Qwen4Hparams) -> Q4CheckpointInventory #export_c #effects(all) #stack_bound(131072) {
     if !q4_bridge_hparams_ok(hp) {
         return Q4CheckpointInventory.{status = Q4BridgeStatus.bad_hparams};
     }
@@ -2653,7 +2653,7 @@ Q4NativeExportPlan :: struct {
     total_bundle_bytes: int;
 }
 
-q4_hparams_35b_a3b_default :: (with_mtp: bool) -> Qwen4Hparams #export_c #effects(all) {
+q4_hparams_35b_a3b_default :: (with_mtp: bool) -> Qwen4Hparams #export_c #effects(all) #stack_bound(8192) {
     hp := qwen4_hparams_35b_a3b();
     if with_mtp {
         hp.n_layer_nextn = 1;
@@ -2662,7 +2662,7 @@ q4_hparams_35b_a3b_default :: (with_mtp: bool) -> Qwen4Hparams #export_c #effect
     return hp;
 }
 
-q4_is_surgical_v15_target :: (kind: Q4TensorKind) -> bool #export_c #effects(all) {
+q4_is_surgical_v15_target :: (kind: Q4TensorKind) -> bool #export_c #effects(all) #stack_bound(8192) {
     return kind == Q4TensorKind.gdn_wqkv || kind == Q4TensorKind.gdn_out ||
            kind == Q4TensorKind.qsa_wq   || kind == Q4TensorKind.qsa_wk  ||
            kind == Q4TensorKind.qsa_wv   || kind == Q4TensorKind.qsa_wo;
@@ -2671,7 +2671,7 @@ q4_is_surgical_v15_target :: (kind: Q4TensorKind) -> bool #export_c #effects(all
 q4_admit_surgical_lora_window :: (
     n_layer: int, active_lo: int, active_hi: int, eval_6gram_overlaps: int,
     layer_max_abs_delta: [] const f64
-) -> Q4SurgicalLoraReport #export_c #effects(all) {
+) -> Q4SurgicalLoraReport #export_c #effects(all) #stack_bound(8192) {
     if n_layer < 1 || active_lo < 0 || active_hi < active_lo || active_hi >= n_layer {
         return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_layer};
     }
@@ -2729,7 +2729,7 @@ q4_is_routed_moe_proj :: (kind: Q4TensorKind) -> bool #effects(all) {
            kind == Q4TensorKind.moe_gate_up_exps || kind == Q4TensorKind.moe_down_exps;
 }
 
-q4_classify_native_export_tensor :: (profile: Q4QuantBundleProfile, kind: Q4TensorKind) -> Q4NativeStorageFormat #export_c #effects(all) {
+q4_classify_native_export_tensor :: (profile: Q4QuantBundleProfile, kind: Q4TensorKind) -> Q4NativeStorageFormat #export_c #effects(all) #stack_bound(8192) {
     if kind == Q4TensorKind.invalid {
         return Q4NativeStorageFormat.invalid;
     }
@@ -2746,7 +2746,7 @@ q4_classify_native_export_tensor :: (profile: Q4QuantBundleProfile, kind: Q4Tens
     return Q4NativeStorageFormat.bf16_exact;
 }
 
-q4_admit_rc06_kl_gate :: (profile: Q4QuantBundleProfile, mean_kl_nats: f64, eval_6gram_overlaps: int) -> Q4BridgeStatus #export_c #effects(all) {
+q4_admit_rc06_kl_gate :: (profile: Q4QuantBundleProfile, mean_kl_nats: f64, eval_6gram_overlaps: int) -> Q4BridgeStatus #export_c #effects(all) #stack_bound(8192) {
     if eval_6gram_overlaps != 0 {
         return Q4BridgeStatus.bad_lora;
     }
@@ -2761,7 +2761,7 @@ q4_admit_rc06_kl_gate :: (profile: Q4QuantBundleProfile, mean_kl_nats: f64, eval
 
 q4_plan_native_export_bundle :: (
     hp: Qwen4Hparams, profile: Q4QuantBundleProfile, dvocab_rows: int
-) -> Q4NativeExportPlan #export_c #effects(all) {
+) -> Q4NativeExportPlan #export_c #effects(all) #stack_bound(131072) {
     inv := q4_checkpoint_inventory(hp);
     if inv.status != Q4BridgeStatus.ok {
         return Q4NativeExportPlan.{status = inv.status};

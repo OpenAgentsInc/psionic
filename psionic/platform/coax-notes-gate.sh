@@ -120,26 +120,46 @@ psionic_coax_emit() {
   fi
 
   if [[ "$subcmd" == "lib" ]]; then
-    if ! "$coax_bin" lib "$@" ${cold_flags[@]+"${cold_flags[@]}"}; then
-      return $?
-    fi
     local src=""
+    local out_obj=""
+    local keep_c=0
+    local is_release=0
+    local opt_flag="-O0"
     local c_args=()
+    local stack_args=(--library)
     while [[ $# -gt 0 ]]; do
       case "$1" in
         -o)
+          out_obj="$2"
           shift 2
           ;;
         --pkg|--run-steps|--slots|--traversal|--arithmetic)
           c_args+=("$1" "$2")
+          stack_args+=("$1" "$2")
           shift 2
           ;;
-        --release|--keep-c|--no-check-cache)
-          if [[ "$1" == "--release" ]]; then c_args+=(--release); fi
+        --opt)
+          c_args+=("$1" "$2")
+          opt_flag="-O$2"
+          shift 2
+          ;;
+        --release)
+          is_release=1
+          opt_flag="-O2"
+          c_args+=(--release)
+          stack_args+=(--release)
+          shift
+          ;;
+        --keep-c)
+          keep_c=1
+          shift
+          ;;
+        --no-check-cache)
           shift
           ;;
         --run-steps=*|--slots=*|--traversal=*|--arithmetic=*)
           c_args+=("$1")
+          stack_args+=("$1")
           shift
           ;;
         -*)
@@ -151,12 +171,28 @@ psionic_coax_emit() {
           ;;
       esac
     done
-    if ! "$coax_bin" c "$src" ${c_args[@]+"${c_args[@]}"} --library --notes --json ${cold_flags[@]+"${cold_flags[@]}"} > /dev/null 2> "$notes_file"; then
+    [[ -n "$out_obj" ]] || out_obj="${src%.coax}.o"
+    if grep -q '#stack_bound' "$src" 2>/dev/null || "$coax_bin" deps "$src" --library ${c_args[@]+"${c_args[@]}"} 2>/dev/null | grep -q 'stack_bound\|coax-grammar\|chat-encode\|json-schema\|safetensors-bridge\|gguf-inspect\|whisper'; then
+      "$coax_bin" deps "$src" ${stack_args[@]+"${stack_args[@]}"} --stack > /dev/null
+    else
+      "$coax_bin" deps "$src" ${stack_args[@]+"${stack_args[@]}"} --stack > /dev/null
+    fi
+    local c_path="${out_obj}.c"
+    if ! "$coax_bin" c "$src" ${c_args[@]+"${c_args[@]}"} --library --notes --json ${cold_flags[@]+"${cold_flags[@]}"} > "$c_path" 2> "$notes_file"; then
       local rc=$?
+      rm -f "$c_path"
       psionic_coax_dump_failure "$notes_file"
       return "$rc"
     fi
     psionic_coax_validate_notes "$notes_file"
+    local cc_bin="${COAX_CC:-cc}"
+    local dbg_flags=()
+    [[ "$is_release" == "1" ]] || dbg_flags+=(-g)
+    if ! "$cc_bin" -std=c11 -w "$opt_flag" ${dbg_flags[@]+"${dbg_flags[@]}"} -ffp-contract=off -fno-builtin-sin -fno-builtin-cos -c -o "$out_obj" "$c_path"; then
+      [[ "$keep_c" == "1" ]] || rm -f "$c_path"
+      return 1
+    fi
+    [[ "$keep_c" == "1" ]] || rm -f "$c_path"
     return 0
   fi
 

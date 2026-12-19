@@ -12,14 +12,14 @@
 #load "./constrained-decode.coax";
 #authority;
 
-q4_coax_grammar_validate :: (raw_code: bool, text: string) -> bool #effects(all) {
+q4_coax_grammar_validate :: (raw_code: bool, text: string) -> bool #effects(all) #stack_bound(65536) {
     st: [1] Q4CoaxState;
     _ := q4_coax_reset(st[..], raw_code);
     if q4_coax_step(st[..], text) != 1 { return false; }
     return q4_coax_can_finish(st[..]) == 1;
 }
 
-q4_coax_grammar_jump_after :: (raw_code: bool, prefix: string, out_bytes: [] u8, max_bytes: int) -> int #effects(all) {
+q4_coax_grammar_jump_after :: (raw_code: bool, prefix: string, out_bytes: [] u8, max_bytes: int) -> int #effects(all) #stack_bound(65536) {
     if out_bytes.count <= 0 || max_bytes <= 0 { return -1; }
     st: [1] Q4CoaxState;
     _ := q4_coax_reset(st[..], raw_code);
