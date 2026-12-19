@@ -1831,6 +1831,9 @@ int main(int argc, char **argv) {
         int fd;
         bool stream;
         bool alive;
+        int base_done = 0;
+        int grand_total = 0;
+        int cached_hit = 0;
     };
     PsionicAbortRegistry abort_reg;
     psionic_abort_reg_init(&abort_reg);
@@ -1844,8 +1847,12 @@ int main(int argc, char **argv) {
         if (g_gl_stop || psionic_abort_tls_should_abort()) return 1;
         PrefillPingCtx *ctx = (PrefillPingCtx *)vctx;
         if (!ctx->stream) return 0;
-        char note[128];
-        int n = snprintf(note, sizeof(note), ": oa-status {\"phase\":\"prefill\",\"done\":%d,\"total\":%d}\n\n", done, total);
+        int rep_done = ctx->base_done + done;
+        int rep_tot = (ctx->grand_total > 0) ? ctx->grand_total : total;
+        char note[160];
+        int n = snprintf(note, sizeof(note),
+                         ": oa-status {\"phase\":\"prefill\",\"done\":%d,\"total\":%d,\"cached\":%d}\n\n",
+                         rep_done, rep_tot, ctx->cached_hit);
         if (!gl_http_send_all(ctx->fd, note, (size_t)n)) {
             ctx->alive = false;
             return 1;
@@ -2604,17 +2611,20 @@ int main(int argc, char **argv) {
 
                 char req_err[512] = {0};
                 double pf0 = gl_now_ms(), gsec = 0.0;
-                PrefillPingCtx pctx{cfd, stream, true};
+                int grand_to_prefill = (int)prompt_toks.size() - cached_hit;
+                PrefillPingCtx pctx{cfd, stream, true, 0, grand_to_prefill, cached_hit};
                 int frc = 0;
                 int want_logits = (max_tokens > 0) ? 1 : 0;
 
                 if (cache_prompt && cached_hit < (int)static_prefix_len &&
                     static_prefix_len >= 128 && static_prefix_len < prompt_toks.size()) {
+                    prefill_ping(0, grand_to_prefill, &pctx);
                     int pre_n = (int)static_prefix_len - cached_hit;
                     frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, pre_n, 0,
                                               prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     if (frc == 0) {
                         snap_lru_put(prompt_toks.data(), static_prefix_len);
+                        pctx.base_done = pre_n;
                         frc = gl_metal_forward_cb(eng, prompt_toks.data() + static_prefix_len,
                                                   (int)(prompt_toks.size() - static_prefix_len), want_logits,
                                                   prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
@@ -2622,6 +2632,7 @@ int main(int argc, char **argv) {
                 } else {
                     int to_prefill = (int)prompt_toks.size() - cached_hit;
                     if (to_prefill > 0) {
+                        prefill_ping(0, to_prefill, &pctx);
                         frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, want_logits,
                                                   prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     }
@@ -2666,6 +2677,7 @@ int main(int argc, char **argv) {
                     std::vector<int32_t>  ctx_s32;
                     size_t idx_cur = 0;
                     int ng_cooldown = 0;
+                    int ng_streak = 0;
                     if (use_spec_req) {
                         {
                             std::lock_guard<std::mutex> lk(corpus_mu);
@@ -2717,12 +2729,20 @@ int main(int argc, char **argv) {
                                     coax_t_Q4NgramProposal pr2 = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, false, vo);
                                     if (pr2.count > 0 && pr2.matched_n >= 4) pr = pr2;
                                 }
-                                bool allow_ng = (pr.count > 0) &&
-                                    (pr.matched_n >= 4 ||
-                                     (pr.matched_n == 3 && pr.unique && pr.from_workspace && ng_cooldown == 0) ||
-                                     (!rinfo.dflash_ready && ng_cooldown == 0));
+                                bool allow_ng = false;
+                                if (pr.count > 0) {
+                                    if (!rinfo.dflash_ready) {
+                                        allow_ng = (ng_cooldown == 0 || ng_streak > 0);
+                                    } else if (ng_streak > 0) {
+                                        allow_ng = (pr.matched_n >= 3);
+                                    } else if (ng_cooldown == 0) {
+                                        allow_ng = pr.from_workspace
+                                            ? (pr.matched_n >= 4 || (pr.matched_n == 3 && pr.unique))
+                                            : (pr.matched_n >= 5 || (pr.matched_n >= 4 && pr.unique));
+                                    }
+                                }
                                 if (allow_ng) {
-                                    int cap_ext = (pr.matched_n >= 4 && ng_cooldown == 0) ? 127 : 15;
+                                    int cap_ext = (ng_streak >= 2) ? 127 : ((ng_streak == 1) ? 63 : 15);
                                     int max_ext = std::min(cap_ext, rem - 1);
                                     const int32_t *src_p = pr.from_workspace ? ws_snap.data() : ctx_s32.data();
                                     int64_t src_lim = pr.from_workspace ? (int64_t)ws_snap.size() : ((int64_t)ctx_s32.size() - 1);
@@ -2732,7 +2752,7 @@ int main(int argc, char **argv) {
                                         if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM) break;
                                         ext_drafts[n_ext++] = (uint32_t)tk;
                                     }
-                                    if (n_ext > 15 && n_ext < 36) n_ext = 15;
+                                    if (ng_streak == 0 && n_ext > 15) n_ext = 15;
                                     int min_need = rinfo.dflash_ready ? 4 : 2;
                                     if (n_ext < min_need && n_ext < rem - 1) n_ext = 0;
                                 }
@@ -2742,12 +2762,24 @@ int main(int argc, char **argv) {
                                 n_new = gl_metal_step_ext_drafts(eng, cur_tok, ext_drafts, n_ext,
                                                                  temperature, top_k, top_p, min_p, &rng,
                                                                  out_toks, &acc, &step_gs, req_err, sizeof(req_err));
-                                if (acc <= 1 && n_ext >= 4) ng_cooldown = 2;
-                                else if (acc >= 4) ng_cooldown = 0;
+                                if (acc == n_ext && n_ext >= 12) {
+                                    ng_streak++;
+                                    ng_cooldown = 0;
+                                } else if (acc >= 8) {
+                                    ng_streak = 0;
+                                    ng_cooldown = 0;
+                                } else if (acc <= 3) {
+                                    ng_streak = 0;
+                                    ng_cooldown = rinfo.dflash_ready ? 4 : 2;
+                                } else {
+                                    ng_streak = 0;
+                                    ng_cooldown = rinfo.dflash_ready ? 1 : 0;
+                                }
                             } else
 #endif
                             {
 #if defined(GL_HAS_COAX_CONFIG)
+                                ng_streak = 0;
                                 if (ng_cooldown > 0) ng_cooldown--;
 #endif
                                 n_new = gl_metal_step_spec(eng, cur_tok, rem, temperature, top_k, top_p, min_p, &rng,

@@ -1093,6 +1093,103 @@ gl_mma_i4b_32x64 :: (
     }
 }
 
+// High-occupancy `BM = 32` rows x `BN = 16` tokens x `BK = 32` cols TensorCore speculative GEMM (`9 <= n_tok <= 16`)!
+// `128` threads (`4` warps = `2` row-warps x `2` token-warps, `11.5 KiB` smem -> `6+` CTAs/SM!) unpack `32` `Q4B` rows
+// with `0` idle unpack lanes and compute exact `32 x 16` with `4x` fewer MMA ops than `32x64`!
+// pc_launch_groups: groups = ((rows + 31) / 32) * ((n_tok + 15) / 16), threads = 128
+gl_mma_i4b_64x16 :: (
+    item: int, rows: int, cols: int, n_tok: int,
+    w_u32: []u32, w_dm: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) {
+    sm_a: [640]u32 = ---;
+    sm_b: [320]u32 = ---;
+    fa0:  [512]u32 = ---; fa1: [512]u32 = ---;
+    fb0:  [256]u32 = ---; fb1: [256]u32 = ---;
+    fc0:  [512]f32 = ---;
+
+    rtiles := (rows + 31) >> 5;
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 32;
+    t0 := tt * 16;
+    blocks32 := cols >> 5;
+    x_stride4 := blocks32 * 4;
+
+    for thread: 0..<GL_NT128 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32;
+        fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+    }
+
+    for blk: 0..<blocks32 {
+        for thread: 0..<GL_NT128 {
+            sub4 := thread & 3;
+            r_loc := thread >> 2;
+            r := r0 + r_loc;
+            p0: u32 = 0; p1: u32 = 0; p2: u32 = 0; p3: u32 = 0;
+            if r < rows {
+                dblk := r * blocks32 + blk;
+                dm := w_dm[dblk];
+                dw := cu_f16_to_f32(dm & 65535);
+                wm := cu_f16_to_f32(dm >> 16);
+                off := -8.0f32 * dw - wm;
+                qpair := (sub4 & 1) * 2;
+                nsh   := cast(u32)((sub4 >> 1) * 4);
+                qw0   := w_u32[dblk * 4 + qpair]     >> nsh;
+                qw1   := w_u32[dblk * 4 + qpair + 1] >> nsh;
+                p0 = gl_fast_pack2_bf16(dw * f32(qw0 & 15) + off,         dw * f32((qw0 >> 8) & 15) + off);
+                p1 = gl_fast_pack2_bf16(dw * f32((qw0 >> 16) & 15) + off, dw * f32((qw0 >> 24) & 15) + off);
+                p2 = gl_fast_pack2_bf16(dw * f32(qw1 & 15) + off,         dw * f32((qw1 >> 8) & 15) + off);
+                p3 = gl_fast_pack2_bf16(dw * f32((qw1 >> 16) & 15) + off, dw * f32((qw1 >> 24) & 15) + off);
+            }
+            sm_a[thread * 5 + 0] = p0; sm_a[thread * 5 + 1] = p1;
+            sm_a[thread * 5 + 2] = p2; sm_a[thread * 5 + 3] = p3;
+
+            if thread < 64 {
+                tk_loc := thread >> 2;
+                tka := t0 + tk_loc;
+                if tka < n_tok {
+                    bx: [4]u32;
+                    cu_ldg_u32x4(x_bf16_u32, tka * x_stride4 + blk * 4 + sub4, bx[..]);
+                    sm_b[thread * 5 + 0] = bx[0]; sm_b[thread * 5 + 1] = bx[1];
+                    sm_b[thread * 5 + 2] = bx[2]; sm_b[thread * 5 + 3] = bx[3];
+                } else {
+                    sm_b[thread * 5 + 0] = 0; sm_b[thread * 5 + 1] = 0;
+                    sm_b[thread * 5 + 2] = 0; sm_b[thread * 5 + 3] = 0;
+                }
+            }
+        }
+
+        for thread: 0..<GL_NT128 {
+            warp := thread >> 5; lane := thread & 31;
+            warp_m := warp >> 1; warp_n := warp & 1;
+            g := lane >> 2;      t := lane & 3;
+            rl := warp_m * 16 + g; rh := rl + 8;
+
+            fa0[thread * 4 + 0] = sm_a[rl * 20 + 0 + t];  fa0[thread * 4 + 1] = sm_a[rh * 20 + 0 + t];
+            fa0[thread * 4 + 2] = sm_a[rl * 20 + 5 + t];  fa0[thread * 4 + 3] = sm_a[rh * 20 + 5 + t];
+            fa1[thread * 4 + 0] = sm_a[rl * 20 + 10 + t]; fa1[thread * 4 + 1] = sm_a[rh * 20 + 10 + t];
+            fa1[thread * 4 + 2] = sm_a[rl * 20 + 15 + t]; fa1[thread * 4 + 3] = sm_a[rh * 20 + 15 + t];
+
+            bo := (warp_n * 8 + g) * 20 + t;
+            fb0[thread * 2 + 0] = sm_b[bo + 0];  fb0[thread * 2 + 1] = sm_b[bo + 5];
+            fb1[thread * 2 + 0] = sm_b[bo + 10]; fb1[thread * 2 + 1] = sm_b[bo + 15];
+        }
+        cu_mma_bf16_16x8x16(fa0[..], fb0[..], fc0[..]);
+        cu_mma_bf16_16x8x16(fa1[..], fb1[..], fc0[..]);
+    }
+
+    for thread: 0..<GL_NT128 {
+        warp := thread >> 5; lane := thread & 31;
+        warp_m := warp >> 1; warp_n := warp & 1;
+        g := lane >> 2;      t := lane & 3;
+        rl := r0 + warp_m * 16 + g; rh := rl + 8;
+        tk0 := t0 + warp_n * 8 + t * 2;
+        gl_out_mma_pair(rl, rh, rows, tk0, n_tok, fc0[thread * 4 + 0], fc0[thread * 4 + 1], fc0[thread * 4 + 2], fc0[thread * 4 + 3], out_f32);
+    }
+}
+
 // ---- 6. BF16 Projections for DFlash-2 (`attn_conv_proj`, `ffn_conv_proj`, `selector_hidden`) ----
 // pc_launch_warps: warps = rows, block = 128 (`T = 1` BF16 GEMV)
 gl_gemv_bf16 :: (
@@ -2300,7 +2397,7 @@ gl_logits_softcap_topk :: (
 
     base := item * vocab_size;
     steps := (vocab_size + 255) >> 8;
-    inv_cap := 1.0f32 / softcap;
+    inv_cap := ifx softcap > 0.0f32 then (1.0f32 / softcap) else 0.0f32;
     k_lim := ifx top_k <= 1 then 1 else (ifx top_k <= 16 then top_k else 16);
 
     for thread: 0..<GL_NT256 {
@@ -2310,7 +2407,7 @@ gl_logits_softcap_topk :: (
             v := st * 256 + thread;
             if v < vocab_size {
                 z := logits_inout[base + v] * logit_scale;
-                y := softcap * gl_tanh(z * inv_cap);
+                y := ifx softcap > 0.0f32 then (softcap * gl_tanh(z * inv_cap)) else z;
                 if write_logits != 0 {
                     logits_inout[base + v] = y;
                 }
@@ -2385,6 +2482,7 @@ gl_logits_softcap_topk :: (
 }
 
 // ---- 11. GPU-Chained DFlash-2 Rank-256 Bilinear Candidate Selector (`1` CTA -> `tok_inout[1..B-1]` on GPU!) ----
+// When `greedy != 0`, runs exact `16`-state Viterbi max-sum DP across all `16 x 16 = 256` transitions (`1` thread/pair) in `< 5 us`!
 // pc_launch_groups: groups = 1, threads = 256
 gl_dflash_chain_select :: (
     item: int, b_len: int, greedy: int, inv_temp: f32,
@@ -2396,7 +2494,7 @@ gl_dflash_chain_select :: (
     sh_scores: [16]f32 = ---;
     sh_pred: [256]u32 = ---;
 
-    if item == 0 {
+    if item == 0 && b_len >= 2 {
         for thread: 0..<GL_NT256 {
             sh_pred[thread] = tok_inout[0];
         }
@@ -2505,6 +2603,11 @@ gl_dflash_chain_select :: (
     #assert rt_canary_check_f32(out_mma[..], 4, rows * ntok) == -1;
     #assert rt_diff_f32(out_mma[4..<4 + rows * ntok], out_ref[0..<rows * ntok], 32, 2e-3f32, 2e-3f32).ok;
 
+    rt_canary_fill_f32(out_mma[..]);
+    gl_mma_i4b_64x16(0, rows, cols, ntok, w_u32[..], w_dm[..], x_bf16[..], out_mma[4..<4 + rows * ntok]);
+    #assert rt_canary_check_f32(out_mma[..], 4, rows * ntok) == -1;
+    #assert rt_diff_f32(out_mma[4..<4 + rows * ntok], out_ref[0..<rows * ntok], 32, 2e-3f32, 2e-3f32).ok;
+
     out_ref_dp: [64]f32;
     rt_canary_fill_f32(out_mma[..]);
     gl_q4b_dp4a_b8(0, rows, cols, ntok, w_u32[..], w_dm[..], xq_u32[..], x_ds[..], x_sum[..], out_mma[4..<4 + rows * ntok]);
@@ -2530,6 +2633,8 @@ gl_dflash_chain_select :: (
     lg_in[211] = 50.0f32; lg_orig[211] = 50.0f32;
     gl_logits_softcap_topk(0, 300, 16, 0, 0.2f32, 20.0f32, lg_in[..], t_ids[..], t_vals[..]);
     #assert t_ids[0] == 211;
+    gl_logits_softcap_topk(0, 300, 16, 0, 1.0f32, 0.0f32, lg_in[..], t_ids[..], t_vals[..]);
+    #assert t_ids[0] == 211 && abs(t_vals[0] - 50.0f32) < 1e-6f32;
     for i: 0..<300 { #assert lg_in[i] == lg_orig[i]; }
 }
 

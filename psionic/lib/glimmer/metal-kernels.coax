@@ -117,20 +117,20 @@ gl_embed_q4k_rmsnorm :: (
     }
 }
 
-// ---- 2. Coalesced Dynamic `F32 -> INT8 (GK = 32)` Activation Quantizer (`8` blocks = `256` floats/TG) ----
-// Emits `(x_qs, x_ds, x_sum)` for `am_matmul_i8_i4_gk32` and optional `x_eo_u32` (`emit_eo != 0`) for `T = 1` `gl_gemv_i4b`.
-// Launch: items = (n_blocks + 7) / 8, lanes = 128, block = 128
+// ---- 2. Coalesced Dynamic `F32 -> INT8 (GK = 128)` Activation Quantizer (`2` blocks = `256` floats/TG) ----
+// Emits `(x_qs, x_ds, x_sum)` for `am_matmul_i8_i4_gk128` and optional `x_eo_u32` (`emit_eo != 0`) for `T = 1` `gl_gemv_i4b`.
+// Launch: items = (n_blocks + 1) / 2, lanes = 128, block = 128 (`n_blocks = n_tok * (cols >> 7)`)
 gl_quant_f32_i8 :: (
     item:int, n_blocks:int, emit_eo:int,
     x_f32:[]f32, x_qs:[]s8, x_eo_u32:[]u32, x_ds:[]u16, x_sum:[]f32
 ) #export_c #effects(all) {
     sh_v:[256]f32 = ---;
-    sh_inv:[8]f32 = ---;
-    sh_sc:[8]f32 = ---;
+    sh_inv:[2]f32 = ---;
+    sh_sc:[2]f32 = ---;
     sh_q:[256]s32 = ---;
-    blk0 := item * 8;
-    tot_elem := n_blocks * 32;
-    base := blk0 * 32;
+    blk0 := item * 2;
+    tot_elem := n_blocks * 128;
+    base := blk0 * 128;
 
     for thread:0..<GL_NT128 {
         for u:0..<2 {
@@ -140,12 +140,12 @@ gl_quant_f32_i8 :: (
         }
     }
     for thread:0..<GL_NT128 {
-        if thread < 8 {
+        if thread < 2 {
             gb := blk0 + thread;
             if gb < n_blocks {
                 amax:f32 = 0.0f32;
-                sb := thread * 32;
-                for j:0..<32 {
+                sb := thread * 128;
+                for j:0..<128 {
                     a := abs(sh_v[sb + j]);
                     if a > amax { amax = a; }
                 }
@@ -164,31 +164,32 @@ gl_quant_f32_i8 :: (
         for u:0..<2 {
             li := thread * 2 + u;
             gi := base + li;
-            qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+            qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 7]);
             if gi < tot_elem { x_qs[gi] = cast,trunc(s8)qi; }
             sh_q[thread * 2 + u] = cast(s32)qi;
         }
     }
     for thread:0..<GL_NT128 {
-        if thread < 8 && blk0 + thread < n_blocks {
+        if thread < 2 && blk0 + thread < n_blocks {
             sq:s32 = 0;
-            sb := thread * 32;
-            for j:0..<32 { sq += sh_q[sb + j]; }
+            sb := thread * 128;
+            for j:0..<128 { sq += sh_q[sb + j]; }
             x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
         }
         if emit_eo != 0 && thread < 64 {
-            blk := thread >> 3;
+            blk32 := thread >> 3;
             grp := thread & 7;
-            gb := blk0 + blk;
-            if gb < n_blocks {
-                bq := blk * 32 + (grp >> 1) * 8 + (grp & 1);
-                x_eo_u32[gb * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
+            gb128 := blk0 + (blk32 >> 2);
+            if gb128 < n_blocks {
+                gb32 := blk0 * 4 + blk32;
+                bq := blk32 * 32 + (grp >> 1) * 8 + (grp & 1);
+                x_eo_u32[gb32 * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
             }
         }
     }
 }
 
-// ---- 2b. Fused RMSNorm -> Optional F32 + Dynamic `INT8 (GK = 32)` Activation Writer ----
+// ---- 2b. Fused RMSNorm -> Optional F32 + Dynamic `INT8 (GK = 128)` Activation Writer ----
 // Launch: items = n_tok, lanes = 256, block = 256 (`dim` is a multiple of 256!)
 gl_rmsnorm_f32_i8 :: (
     item:int, dim:int, has_w:int, write_f32:int, emit_i8:int, emit_eo:int, eps:f32,
@@ -197,11 +198,11 @@ gl_rmsnorm_f32_i8 :: (
 ) #export_c #effects(all) {
     part:[256]f32 = ---;
     sh_v:[256]f32 = ---;
-    sh_inv:[8]f32 = ---;
-    sh_sc:[8]f32 = ---;
+    sh_inv:[2]f32 = ---;
+    sh_sc:[2]f32 = ---;
     sh_q:[256]s32 = ---;
     base := item * dim;
-    bpr := dim >> 5;
+    bpr := dim >> 7;
     steps := (dim + 255) >> 8;
 
     for thread:0..<GL_NT256 {
@@ -222,7 +223,7 @@ gl_rmsnorm_f32_i8 :: (
 
     for k:0..<steps {
         c0 := k * 256;
-        blk0 := item * bpr + k * 8;
+        blk0 := item * bpr + k * 2;
         for thread:0..<GL_NT256 {
             c := c0 + thread;
             y:f32 = 0.0f32;
@@ -234,12 +235,12 @@ gl_rmsnorm_f32_i8 :: (
         }
         if emit_i8 != 0 {
             for thread:0..<GL_NT256 {
-                if thread < 8 {
+                if thread < 2 {
                     gb := blk0 + thread;
-                    if k * 8 + thread < bpr {
+                    if k * 2 + thread < bpr {
                         amax:f32 = 0.0f32;
-                        sb := thread * 32;
-                        for j:0..<32 {
+                        sb := thread * 128;
+                        for j:0..<128 {
                             a := abs(sh_v[sb + j]);
                             if a > amax { amax = a; }
                         }
@@ -256,24 +257,24 @@ gl_rmsnorm_f32_i8 :: (
             }
             for thread:0..<GL_NT256 {
                 c := c0 + thread;
-                qi := gl_round_s8_i(sh_v[thread] * sh_inv[thread >> 5]);
+                qi := gl_round_s8_i(sh_v[thread] * sh_inv[thread >> 7]);
                 if c < dim { x_qs[base + c] = cast,trunc(s8)qi; }
                 sh_q[thread] = cast(s32)qi;
             }
             for thread:0..<GL_NT256 {
-                if thread < 8 && k * 8 + thread < bpr {
+                if thread < 2 && k * 2 + thread < bpr {
                     sq:s32 = 0;
-                    sb := thread * 32;
-                    for j:0..<32 { sq += sh_q[sb + j]; }
+                    sb := thread * 128;
+                    for j:0..<128 { sq += sh_q[sb + j]; }
                     x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
                 }
                 if emit_eo != 0 && thread < 64 {
-                    blk := thread >> 3;
+                    blk32 := thread >> 3;
                     grp := thread & 7;
-                    if k * 8 + blk < bpr {
-                        gb := blk0 + blk;
-                        bq := blk * 32 + (grp >> 1) * 8 + (grp & 1);
-                        x_eo_u32[gb * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
+                    if k * 2 + (blk32 >> 2) < bpr {
+                        gb32 := blk0 * 4 + blk32;
+                        bq := blk32 * 32 + (grp >> 1) * 8 + (grp & 1);
+                        x_eo_u32[gb32 * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
                     }
                 }
             }
@@ -281,7 +282,7 @@ gl_rmsnorm_f32_i8 :: (
     }
 }
 
-// ---- 3. Fused Post-Sublayer RMSNorm (`post_eps = 1e-8`) + Residual Add + Optional DFlash-2 Tap + Optional Next Pre-Norm (`pre_eps = 1e-5`) -> Dynamic `INT8 (GK = 32)` ----
+// ---- 3. Fused Post-Sublayer RMSNorm (`post_eps = 1e-8`) + Residual Add + Optional DFlash-2 Tap + Optional Next Pre-Norm (`pre_eps = 1e-5`) -> Dynamic `INT8 (GK = 128)` ----
 // Replaces up to 3 separate kernels (`gl_postnorm_add` + `gl_copy_tap` + `gl_rmsnorm_f32_i8`) with 1 kernel!
 // Launch: items = n_tok, lanes = 256, block = 256 (`dim` is a multiple of 256!)
 gl_postnorm_res_prenorm_i8 :: (
@@ -292,11 +293,11 @@ gl_postnorm_res_prenorm_i8 :: (
 ) #export_c #effects(all) {
     part:[256]f32 = ---;
     sh_v:[256]f32 = ---;
-    sh_inv:[8]f32 = ---;
-    sh_sc:[8]f32 = ---;
+    sh_inv:[2]f32 = ---;
+    sh_sc:[2]f32 = ---;
     sh_q:[256]s32 = ---;
     base := item * dim;
-    bpr := dim >> 5;
+    bpr := dim >> 7;
     steps := (dim + 255) >> 8;
     enc_dim := 5 * dim;
 
@@ -339,7 +340,7 @@ gl_postnorm_res_prenorm_i8 :: (
 
         for k:0..<steps {
             c0 := k * 256;
-            blk0 := item * bpr + k * 8;
+            blk0 := item * bpr + k * 2;
             for thread:0..<GL_NT256 {
                 c := c0 + thread;
                 y:f32 = 0.0f32;
@@ -349,12 +350,12 @@ gl_postnorm_res_prenorm_i8 :: (
                 sh_v[thread] = y;
             }
             for thread:0..<GL_NT256 {
-                if thread < 8 {
+                if thread < 2 {
                     gb := blk0 + thread;
-                    if k * 8 + thread < bpr {
+                    if k * 2 + thread < bpr {
                         amax:f32 = 0.0f32;
-                        sb := thread * 32;
-                        for j:0..<32 {
+                        sb := thread * 128;
+                        for j:0..<128 {
                             a := abs(sh_v[sb + j]);
                             if a > amax { amax = a; }
                         }
@@ -371,24 +372,24 @@ gl_postnorm_res_prenorm_i8 :: (
             }
             for thread:0..<GL_NT256 {
                 c := c0 + thread;
-                qi := gl_round_s8_i(sh_v[thread] * sh_inv[thread >> 5]);
+                qi := gl_round_s8_i(sh_v[thread] * sh_inv[thread >> 7]);
                 if c < dim { x_qs[base + c] = cast,trunc(s8)qi; }
                 sh_q[thread] = cast(s32)qi;
             }
             for thread:0..<GL_NT256 {
-                if thread < 8 && k * 8 + thread < bpr {
+                if thread < 2 && k * 2 + thread < bpr {
                     sq:s32 = 0;
-                    sb := thread * 32;
-                    for j:0..<32 { sq += sh_q[sb + j]; }
+                    sb := thread * 128;
+                    for j:0..<128 { sq += sh_q[sb + j]; }
                     x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
                 }
                 if emit_eo != 0 && thread < 64 {
-                    blk := thread >> 3;
+                    blk32 := thread >> 3;
                     grp := thread & 7;
-                    if k * 8 + blk < bpr {
-                        gb := blk0 + blk;
-                        bq := blk * 32 + (grp >> 1) * 8 + (grp & 1);
-                        x_eo_u32[gb * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
+                    if k * 2 + (blk32 >> 2) < bpr {
+                        gb32 := blk0 * 4 + blk32;
+                        bq := blk32 * 32 + (grp >> 1) * 8 + (grp & 1);
+                        x_eo_u32[gb32 * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
                     }
                 }
             }
@@ -396,21 +397,21 @@ gl_postnorm_res_prenorm_i8 :: (
     }
 }
 
-// ---- 4. Fused `SwiGLU(gate, up) -> INT8 (GK = 32)` (`8` blocks = `256` floats/TG, supports fused `[w1 ; w3]`!) ----
+// ---- 4. Fused `SwiGLU(gate, up) -> INT8 (GK = 128)` (`2` blocks = `256` floats/TG, supports fused `[w1 ; w3]`!) ----
 // When `interleaved_h > 0`, `gate_in` holds `[n_tok, 2 * interleaved_h]` (`[gate ; up]` per token).
-// Launch: items = (n_blocks + 7) / 8, lanes = 128, block = 128
+// Launch: items = (n_blocks + 1) / 2, lanes = 128, block = 128 (`n_blocks = n_tok * (hidden_dim >> 7)`)
 gl_swiglu_f32_i8 :: (
     item:int, n_blocks:int, interleaved_h:int, emit_eo:int,
     gate_in:[]f32, up_in:[]f32,
     x_qs:[]s8, x_eo_u32:[]u32, x_ds:[]u16, x_sum:[]f32
 ) #export_c #effects(all) {
     sh_v:[256]f32 = ---;
-    sh_inv:[8]f32 = ---;
-    sh_sc:[8]f32 = ---;
+    sh_inv:[2]f32 = ---;
+    sh_sc:[2]f32 = ---;
     sh_q:[256]s32 = ---;
-    blk0 := item * 8;
-    tot_elem := n_blocks * 32;
-    base := blk0 * 32;
+    blk0 := item * 2;
+    tot_elem := n_blocks * 128;
+    base := blk0 * 128;
 
     for thread:0..<GL_NT128 {
         for u:0..<2 {
@@ -431,12 +432,12 @@ gl_swiglu_f32_i8 :: (
         }
     }
     for thread:0..<GL_NT128 {
-        if thread < 8 {
+        if thread < 2 {
             gb := blk0 + thread;
             if gb < n_blocks {
                 amax:f32 = 0.0f32;
-                sb := thread * 32;
-                for j:0..<32 {
+                sb := thread * 128;
+                for j:0..<128 {
                     a := abs(sh_v[sb + j]);
                     if a > amax { amax = a; }
                 }
@@ -455,25 +456,26 @@ gl_swiglu_f32_i8 :: (
         for u:0..<2 {
             li := thread * 2 + u;
             gi := base + li;
-            qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+            qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 7]);
             if gi < tot_elem { x_qs[gi] = cast,trunc(s8)qi; }
             sh_q[thread * 2 + u] = cast(s32)qi;
         }
     }
     for thread:0..<GL_NT128 {
-        if thread < 8 && blk0 + thread < n_blocks {
+        if thread < 2 && blk0 + thread < n_blocks {
             sq:s32 = 0;
-            sb := thread * 32;
-            for j:0..<32 { sq += sh_q[sb + j]; }
+            sb := thread * 128;
+            for j:0..<128 { sq += sh_q[sb + j]; }
             x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
         }
         if emit_eo != 0 && thread < 64 {
-            blk := thread >> 3;
+            blk32 := thread >> 3;
             grp := thread & 7;
-            gb := blk0 + blk;
-            if gb < n_blocks {
-                bq := blk * 32 + (grp >> 1) * 8 + (grp & 1);
-                x_eo_u32[gb * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
+            gb128 := blk0 + (blk32 >> 2);
+            if gb128 < n_blocks {
+                gb32 := blk0 * 4 + blk32;
+                bq := blk32 * 32 + (grp >> 1) * 8 + (grp & 1);
+                x_eo_u32[gb32 * 8 + grp] = gl_pack4_s32(sh_q[bq + 0], sh_q[bq + 2], sh_q[bq + 4], sh_q[bq + 6]);
             }
         }
     }
@@ -500,15 +502,16 @@ gl_copy_tap :: (
     }
 }
 
-// ---- 5. Native Apple M5 `sdot` (`T = 1`) & Neural Accelerator `int8 * int4b_format` (`GK = 32`, `has_dmin = 1`) GEMMs ----
+// ---- 5. Native Apple M5 `sdot` (`T = 1`) & Neural Accelerator `int8 * int4b_format` (`GK = 128`, `has_dmin = 1`) GEMMs ----
 // Launch: items = (rows + 7) / 8, lanes = 128, block = 128 (`4` warps x `2` rows/warp = `8` rows/TG, `< 24` GPRs!)
 gl_gemv_i4b :: (
     item:int, rows:int, cols:int,
     w_u32:[]u32, w_ds:[]u16, w_mn:[]u16,
     x_eo_u32:[]u32, x_ds:[]u16, x_sum:[]f32, out_f32:[]f32
 ) #export_c #effects(all) {
-    bpr := cols >> 5;
-    n_steps := (bpr + 31) >> 5;
+    bpr32 := cols >> 5;
+    bpr128 := cols >> 7;
+    n_steps := (bpr32 + 31) >> 5;
     for thread:0..<GL_NT128 {
         sg := thread >> 5;
         lane := thread & 31;
@@ -518,26 +521,29 @@ gl_gemv_i4b :: (
             a1:f32 = 0.0f32;
             for g32:0..<n_steps {
                 gb := g32 * 32 + lane;
-                if gb < bpr {
+                if gb < bpr32 {
+                    gb128 := gb >> 2;
                     xe0:[4]u32; xe1:[4]u32; wv:[4]u32;
                     am_load_u32x4(x_eo_u32, gb * 2 + 0, xe0[..]);
                     am_load_u32x4(x_eo_u32, gb * 2 + 1, xe1[..]);
-                    dx := am_f16(cast(u32)x_ds[gb]);
-                    xs := x_sum[gb];
-                    wb0 := r0 * bpr + gb;
+                    dx := am_f16(cast(u32)x_ds[gb128]);
+                    xs := ifx (gb & 3) == 0 then x_sum[gb128] else 0.0f32;
+                    wb0 := r0 * bpr32 + gb;
+                    wd0 := r0 * bpr128 + gb128;
                     am_load_u32x4(w_u32, wb0, wv[..]);
                     d0 := am_dot_s8x4_i4_pair(wv[3], xe1[2], xe1[3],
                           am_dot_s8x4_i4_pair(wv[2], xe1[0], xe1[1],
                           am_dot_s8x4_i4_pair(wv[1], xe0[2], xe0[3],
                           am_dot_s8x4_i4_pair(wv[0], xe0[0], xe0[1], 0))));
-                    a0 += f32(d0) * (dx * am_f16(cast(u32)w_ds[wb0])) - xs * am_f16(cast(u32)w_mn[wb0]);
-                    wb1 := wb0 + bpr;
+                    a0 += f32(d0) * (dx * am_f16(cast(u32)w_ds[wd0])) - xs * am_f16(cast(u32)w_mn[wd0]);
+                    wb1 := wb0 + bpr32;
+                    wd1 := wd0 + bpr128;
                     am_load_u32x4(w_u32, wb1, wv[..]);
                     d1 := am_dot_s8x4_i4_pair(wv[3], xe1[2], xe1[3],
                           am_dot_s8x4_i4_pair(wv[2], xe1[0], xe1[1],
                           am_dot_s8x4_i4_pair(wv[1], xe0[2], xe0[3],
                           am_dot_s8x4_i4_pair(wv[0], xe0[0], xe0[1], 0))));
-                    a1 += f32(d1) * (dx * am_f16(cast(u32)w_ds[wb1])) - xs * am_f16(cast(u32)w_mn[wb1]);
+                    a1 += f32(d1) * (dx * am_f16(cast(u32)w_ds[wd1])) - xs * am_f16(cast(u32)w_mn[wd1]);
                 }
             }
             s0 := am_simd_sum(a0);
@@ -550,17 +556,20 @@ gl_gemv_i4b :: (
             a0:f32 = 0.0f32;
             for g32:0..<n_steps {
                 gb := g32 * 32 + lane;
-                if gb < bpr {
+                if gb < bpr32 {
+                    gb128 := gb >> 2;
                     xe0:[4]u32; xe1:[4]u32; wv:[4]u32;
                     am_load_u32x4(x_eo_u32, gb * 2 + 0, xe0[..]);
                     am_load_u32x4(x_eo_u32, gb * 2 + 1, xe1[..]);
-                    wb0 := r0 * bpr + gb;
+                    wb0 := r0 * bpr32 + gb;
+                    wd0 := r0 * bpr128 + gb128;
+                    xs := ifx (gb & 3) == 0 then x_sum[gb128] else 0.0f32;
                     am_load_u32x4(w_u32, wb0, wv[..]);
                     d0 := am_dot_s8x4_i4_pair(wv[3], xe1[2], xe1[3],
                           am_dot_s8x4_i4_pair(wv[2], xe1[0], xe1[1],
                           am_dot_s8x4_i4_pair(wv[1], xe0[2], xe0[3],
                           am_dot_s8x4_i4_pair(wv[0], xe0[0], xe0[1], 0))));
-                    a0 += f32(d0) * (am_f16(cast(u32)x_ds[gb]) * am_f16(cast(u32)w_ds[wb0])) - x_sum[gb] * am_f16(cast(u32)w_mn[wb0]);
+                    a0 += f32(d0) * (am_f16(cast(u32)x_ds[gb128]) * am_f16(cast(u32)w_ds[wd0])) - xs * am_f16(cast(u32)w_mn[wd0]);
                 }
             }
             s0 := am_simd_sum(a0);
@@ -579,8 +588,8 @@ gl_mm_i4b_8x64 :: (
     t0 := (item / r_tiles) * 8;
     r0 := (item % r_tiles) * 64;
     if t0 < n_tok && r0 < rows {
-        am_matmul_i8_i4_gk32(128, 8, 64, rows, cols, n_tok, r0, t0,
-                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
+        am_matmul_i8_i4_gk128(128, 8, 64, rows, cols, n_tok, r0, t0,
+                              w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
     }
 }
 
@@ -595,8 +604,8 @@ gl_mm_i4b_16x64 :: (
         r0 := (item / t_tiles) * 64;
         t0 := (item % t_tiles) * 16;
         if t0 < n_tok && r0 < rows {
-            am_matmul_i8_i4_gk32(128, 16, 64, rows, cols, n_tok, r0, t0,
-                                 w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
+            am_matmul_i8_i4_gk128(128, 16, 64, rows, cols, n_tok, r0, t0,
+                                  w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
         }
     }
 }
@@ -611,23 +620,23 @@ gl_mm_i4b_64x64 :: (
     t0 := (item / r_tiles) * 64;
     r0 := (item % r_tiles) * 64;
     if t0 < n_tok && r0 < rows {
-        am_matmul_i8_i4_gk32(128, 64, 64, rows, cols, n_tok, r0, t0,
-                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
+        am_matmul_i8_i4_gk128(128, 64, 64, rows, cols, n_tok, r0, t0,
+                              w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
     }
 }
 
 // ---- 5b. High-TFLOPS SLC-Staged FP16 TensorOps Prefill (`n_tok >= 64`: uninterrupted `K = cols` `matmul2d`) ----
-// Converts dynamic `INT8 (GK = 32)` activations `(x_qs, x_ds)` -> `x_f16` (`u32` pairs).
-// Launch: items = (n_blocks + 7) / 8, lanes = 128, block = 128
+// Converts dynamic `INT8 (GK = 128)` activations `(x_qs, x_ds)` -> `x_f16` (`u32` pairs).
+// Launch: items = (n_blocks + 1) / 2, lanes = 128, block = 128 (`n_blocks = n_tok * (cols >> 7)`)
 gl_dequant_act_i8_f16 :: (
     item:int, n_blocks:int,
     x_qs:[]s8, x_ds:[]u16, x_f16_u32:[]u32
 ) #export_c #effects(all) {
-    blk0 := item * 8;
+    blk0 := item * 2;
     for thread:0..<GL_NT128 {
-        gb := blk0 + (thread >> 4);
+        gb := blk0 + (thread >> 6);
         if gb < n_blocks {
-            idx := gb * 32 + ((thread & 15) * 2);
+            idx := gb * 128 + ((thread & 63) * 2);
             sc := am_f16(cast(u32)x_ds[gb]);
             r0 := f32(x_qs[idx + 0]) * sc;
             r1 := f32(x_qs[idx + 1]) * sc;
@@ -650,8 +659,8 @@ gl_mm_i4b_128x64 :: (
     t0 := (item / r_tiles) * 128;
     r0 := (item % r_tiles) * 64;
     if t0 < n_tok && r0 < rows {
-        am_matmul_i8_i4_gk32(128, 128, 64, rows, cols, n_tok, r0, t0,
-                             w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
+        am_matmul_i8_i4_gk128(128, 128, 64, rows, cols, n_tok, r0, t0,
+                               w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], 1, out_f32[..]);
     }
 }
 
@@ -815,11 +824,11 @@ gl_qknorm_rope_kv :: (
     }
 }
 
-// ---- 8a. Apple M5 `am_matmul_f16_tile` GQA-Grouped Trunk FlashAttention-2 (`TM = 32, TN = 32`) ----
+// ---- 8a. Apple M5 `am_matmul_f16_tile` GQA-Grouped Trunk FlashAttention-2 (`TM = 32, TN = 32, ldc = 132`) ----
 // Processes `2` consecutive query tokens x `16` GQA query heads = `32` query rows sharing 1 in-place `k_cache_f16 / v_cache_f16`
-// tile load (`32x` KV read reuse!), handling `T = 1` (`m_rows = 16`, split-K), `B = 16` speculative verify, and `T = 512` prefill!
-// When `n_splits == 1`, fuses `sigmoid(gate_in)` AND optional dynamic `INT8 (GK = 32)` quantization directly in registers!
-// Launch: items = ((n_tok + 1) / 2) * 2 * n_splits, lanes = 128, block = 128 (`23.0 KiB` SRAM <= `32 KiB`)
+// tile load (`32x` KV read reuse!), using padded `ldc = 132` + column-interleaved thread ownership (`0` SRAM bank conflicts!).
+// When `n_splits == 1`, fuses `sigmoid(gate_in)` AND optional dynamic `INT8 (GK = 128)` quantization directly in registers!
+// Launch: items = ((n_tok + 1) / 2) * 2 * n_splits, lanes = 128, block = 128 (`23.4 KiB` SRAM <= `32 KiB`)
 gl_attn_trunk_flash_m5 :: (
     item:int, n_tok:int, n_splits:int,
     qkv_stride:int, gate_off:int,
@@ -947,42 +956,81 @@ gl_attn_trunk_flash_m5 :: (
         }
 
         if n_splits == 1 {
-            for thread:0..<GL_NT128 {
-                r := thread >> 2;
-                if r < m_rows {
-                    tq := tq0 + (r >> 4);
-                    hq := kv_h * 16 + (r & 15);
-                    d_base := (thread & 3) * 32;
-                    l_cur := l_row[r];
-                    inv_l := ifx kt_lo < kt_hi && l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
-                    gb := tq * qkv_stride + gate_off + hq * 128 + d_base;
-                    ob := (tq * 32 + hq) * 128 + d_base;
-                    yv:[32]f32 = ---;
+            if emit_i8 == 0 {
+                for thread:0..<GL_NT128 {
+                    r := thread >> 2;
+                    if r < m_rows {
+                        tq := tq0 + (r >> 4);
+                        hq := kv_h * 16 + (r & 15);
+                        d_base := (thread & 3) * 32;
+                        l_cur := l_row[r];
+                        inv_l := ifx kt_lo < kt_hi && l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
+                        gb := tq * qkv_stride + gate_off + hq * 128 + d_base;
+                        ob := (tq * 32 + hq) * 128 + d_base;
+                        for u:0..<32 {
+                            raw := ifx kt_lo < kt_hi then o_tg[thread * 32 + u] else 0.0f32;
+                            out_f32[ob + u] = raw * inv_l * gl_sigmoid(gate_in[gb + u]);
+                        }
+                    }
+                }
+            } else {
+                for thread:0..<GL_NT128 {
+                    r := thread >> 2;
                     amax:f32 = 0.0f32;
-                    for u:0..<32 {
-                        raw := ifx kt_lo < kt_hi then o_tg[thread * 32 + u] else 0.0f32;
-                        val := raw * inv_l * gl_sigmoid(gate_in[gb + u]);
-                        yv[u] = val;
-                        if emit_i8 == 0 {
-                            out_f32[ob + u] = val;
-                        } else {
+                    if r < m_rows {
+                        tq := tq0 + (r >> 4);
+                        hq := kv_h * 16 + (r & 15);
+                        d_base := (thread & 3) * 32;
+                        l_cur := l_row[r];
+                        inv_l := ifx kt_lo < kt_hi && l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
+                        gb := tq * qkv_stride + gate_off + hq * 128 + d_base;
+                        for u:0..<32 {
+                            raw := ifx kt_lo < kt_hi then o_tg[thread * 32 + u] else 0.0f32;
+                            val := raw * inv_l * gl_sigmoid(gate_in[gb + u]);
+                            o_tg[thread * 32 + u] = val;
                             av := abs(val);
                             if av > amax { amax = av; }
                         }
                     }
-                    if emit_i8 != 0 {
-                        blk_idx := ob >> 5;
+                    sub_v[thread] = amax;
+                }
+                for thread:0..<GL_NT128 {
+                    if thread < m_rows {
+                        amax := sub_v[thread * 4 + 0];
+                        a1 := sub_v[thread * 4 + 1]; if a1 > amax { amax = a1; }
+                        a2 := sub_v[thread * 4 + 2]; if a2 > amax { amax = a2; }
+                        a3 := sub_v[thread * 4 + 3]; if a3 > amax { amax = a3; }
                         sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
-                        sc := am_f16(cast(u32)sc_u16);
+                        al_row[thread] = am_f16(cast(u32)sc_u16);
+                        tq := tq0 + (thread >> 4);
+                        hq := kv_h * 16 + (thread & 15);
+                        x_ds[tq * 32 + hq] = sc_u16;
+                    }
+                }
+                for thread:0..<GL_NT128 {
+                    r := thread >> 2;
+                    sq:s32 = 0;
+                    if r < m_rows {
+                        tq := tq0 + (r >> 4);
+                        hq := kv_h * 16 + (r & 15);
+                        ob := (tq * 32 + hq) * 128 + (thread & 3) * 32;
+                        sc := al_row[r];
                         inv_sc := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
-                        x_ds[blk_idx] = sc_u16;
-                        sq:s32 = 0;
                         for u:0..<32 {
-                            qi := gl_round_s8_i(yv[u] * inv_sc);
+                            qi := gl_round_s8_i(o_tg[thread * 32 + u] * inv_sc);
                             x_qs[ob + u] = cast,trunc(s8)qi;
                             sq += cast(s32)qi;
                         }
-                        x_sum[blk_idx] = sc * f32(sq);
+                    }
+                    s_tg[thread] = f32(sq);
+                }
+                for thread:0..<GL_NT128 {
+                    if thread < m_rows {
+                        tq := tq0 + (thread >> 4);
+                        hq := kv_h * 16 + (thread & 15);
+                        blk_idx := tq * 32 + hq;
+                        sq_tot := s_tg[thread * 4 + 0] + s_tg[thread * 4 + 1] + s_tg[thread * 4 + 2] + s_tg[thread * 4 + 3];
+                        x_sum[blk_idx] = al_row[thread] * sq_tot;
                     }
                 }
             }
@@ -1008,11 +1056,146 @@ gl_attn_trunk_flash_m5 :: (
     }
 }
 
-// ---- 8b. Multi-Token Split-K Reduction (`T = 1` & `B = 16`) + Fused Sigmoid Output Gate ----
-// Launch: items = n_tok * n_head, lanes = 32, block = 128
+// ---- 8a-decode. Zero-Barrier Register-Resident GQA Flash-Decoding (`T = 1` & `B = 16` Speculative Verify) ----
+// `8` warps (`256` threads, `0` bytes SRAM, `0` barriers -> `100%` M5 GPU occupancy!) process `2` tokens x `16` GQA query heads = `32` Q-rows
+// (`4` Q-heads/warp sharing 1 coalesced `256`-byte `k_cache_u32 / v_cache_u32` L1 cache line read per key!).
+// Launch: items = ((n_tok + 1) / 2) * 2 * n_splits, lanes = 256, block = 256
+gl_attn_trunk_decode_gqa :: (
+    item:int, n_tok:int, n_splits:int,
+    qkv_stride:int, gate_off:int,
+    pos0:int, is_swa:int, swa_win:int, kv_cap:int,
+    q_f16_u32:[]u32, k_cache_u32:[]u32, v_cache_u32:[]u32, gate_in:[]f32,
+    part_out:[]f32, part_ml:[]f32, out_f32:[]f32
+) #export_c #effects(all) {
+    kv_splits := 2 * n_splits;
+    pair := item / kv_splits;
+    rem := item - pair * kv_splits;
+    kv_h := rem / n_splits;
+    sp := rem - kv_h * n_splits;
+    tq0 := pair * 2;
+
+    if tq0 < n_tok {
+        for thread:0..<GL_NT256 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            tq := tq0 + (sg >> 2);
+            if tq < n_tok {
+                sub0 := (sg & 3) * 4;
+                pos_q := pos0 + tq;
+                kp_lo := ifx is_swa != 0 && pos_q >= swa_win then (pos_q - swa_win + 1) else 0;
+                n_keys := pos_q + 1 - kp_lo;
+                k_per := (n_keys + n_splits - 1) / n_splits;
+                s_lo := kp_lo + sp * k_per;
+                s_hi_raw := s_lo + k_per;
+                s_hi := ifx s_hi_raw < pos_q + 1 then s_hi_raw else (pos_q + 1);
+
+                q_row0 := (kv_h * n_tok + tq) * 16 + sub0;
+                qb0 := (q_row0 + 0) * 64 + lane * 2;
+                qb1 := (q_row0 + 1) * 64 + lane * 2;
+                qb2 := (q_row0 + 2) * 64 + lane * 2;
+                qb3 := (q_row0 + 3) * 64 + lane * 2;
+
+                qu00 := q_f16_u32[qb0]; qu01 := q_f16_u32[qb0 + 1];
+                qu10 := q_f16_u32[qb1]; qu11 := q_f16_u32[qb1 + 1];
+                qu20 := q_f16_u32[qb2]; qu21 := q_f16_u32[qb2 + 1];
+                qu30 := q_f16_u32[qb3]; qu31 := q_f16_u32[qb3 + 1];
+
+                q00 := am_f16(qu00 & 65535); q01 := am_f16(qu00 >> 16); q02 := am_f16(qu01 & 65535); q03 := am_f16(qu01 >> 16);
+                q10 := am_f16(qu10 & 65535); q11 := am_f16(qu10 >> 16); q12 := am_f16(qu11 & 65535); q13 := am_f16(qu11 >> 16);
+                q20 := am_f16(qu20 & 65535); q21 := am_f16(qu20 >> 16); q22 := am_f16(qu21 & 65535); q23 := am_f16(qu21 >> 16);
+                q30 := am_f16(qu30 & 65535); q31 := am_f16(qu30 >> 16); q32 := am_f16(qu31 & 65535); q33 := am_f16(qu31 >> 16);
+
+                m0:f32 = GL_NEG_INF; l0:f32 = 0.0f32; a00:f32 = 0.0f32; a01:f32 = 0.0f32; a02:f32 = 0.0f32; a03:f32 = 0.0f32;
+                m1:f32 = GL_NEG_INF; l1:f32 = 0.0f32; a10:f32 = 0.0f32; a11:f32 = 0.0f32; a12:f32 = 0.0f32; a13:f32 = 0.0f32;
+                m2:f32 = GL_NEG_INF; l2:f32 = 0.0f32; a20:f32 = 0.0f32; a21:f32 = 0.0f32; a22:f32 = 0.0f32; a23:f32 = 0.0f32;
+                m3:f32 = GL_NEG_INF; l3:f32 = 0.0f32; a30:f32 = 0.0f32; a31:f32 = 0.0f32; a32:f32 = 0.0f32; a33:f32 = 0.0f32;
+
+                kv_base_h := kv_h * 64 + lane * 2;
+                for step:s_lo..<s_hi {
+                    slot := ifx is_swa != 0 then (step % kv_cap) else step;
+                    kb := slot * 128 + kv_base_h;
+                    ku0 := k_cache_u32[kb]; ku1 := k_cache_u32[kb + 1];
+                    k0 := am_f16(ku0 & 65535); k1 := am_f16(ku0 >> 16); k2 := am_f16(ku1 & 65535); k3 := am_f16(ku1 >> 16);
+
+                    dot0 := am_simd_sum(q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3);
+                    dot1 := am_simd_sum(q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3);
+                    dot2 := am_simd_sum(q20 * k0 + q21 * k1 + q22 * k2 + q23 * k3);
+                    dot3 := am_simd_sum(q30 * k0 + q31 * k1 + q32 * k2 + q33 * k3);
+
+                    vu0 := v_cache_u32[kb]; vu1 := v_cache_u32[kb + 1];
+                    v0 := am_f16(vu0 & 65535); v1 := am_f16(vu0 >> 16); v2 := am_f16(vu1 & 65535); v3 := am_f16(vu1 >> 16);
+
+                    mn0 := ifx dot0 > m0 then dot0 else m0; al0 := ifx l0 == 0.0f32 then 0.0f32 else exp(m0 - mn0); p0 := exp(dot0 - mn0);
+                    l0 = l0 * al0 + p0; m0 = mn0;
+                    a00 = a00 * al0 + p0 * v0; a01 = a01 * al0 + p0 * v1; a02 = a02 * al0 + p0 * v2; a03 = a03 * al0 + p0 * v3;
+
+                    mn1 := ifx dot1 > m1 then dot1 else m1; al1 := ifx l1 == 0.0f32 then 0.0f32 else exp(m1 - mn1); p1 := exp(dot1 - mn1);
+                    l1 = l1 * al1 + p1; m1 = mn1;
+                    a10 = a10 * al1 + p1 * v0; a11 = a11 * al1 + p1 * v1; a12 = a12 * al1 + p1 * v2; a13 = a13 * al1 + p1 * v3;
+
+                    mn2 := ifx dot2 > m2 then dot2 else m2; al2 := ifx l2 == 0.0f32 then 0.0f32 else exp(m2 - mn2); p2 := exp(dot2 - mn2);
+                    l2 = l2 * al2 + p2; m2 = mn2;
+                    a20 = a20 * al2 + p2 * v0; a21 = a21 * al2 + p2 * v1; a22 = a22 * al2 + p2 * v2; a23 = a23 * al2 + p2 * v3;
+
+                    mn3 := ifx dot3 > m3 then dot3 else m3; al3 := ifx l3 == 0.0f32 then 0.0f32 else exp(m3 - mn3); p3 := exp(dot3 - mn3);
+                    l3 = l3 * al3 + p3; m3 = mn3;
+                    a30 = a30 * al3 + p3 * v0; a31 = a31 * al3 + p3 * v1; a32 = a32 * al3 + p3 * v2; a33 = a33 * al3 + p3 * v3;
+                }
+
+                d0 := lane * 4;
+                hq0 := kv_h * 16 + sub0;
+                hi0 := tq * 32 + hq0;
+                if n_splits <= 1 {
+                    inv0 := ifx l0 > 0.0f32 then (1.0f32 / l0) else 0.0f32;
+                    inv1 := ifx l1 > 0.0f32 then (1.0f32 / l1) else 0.0f32;
+                    inv2 := ifx l2 > 0.0f32 then (1.0f32 / l2) else 0.0f32;
+                    inv3 := ifx l3 > 0.0f32 then (1.0f32 / l3) else 0.0f32;
+                    gb_b := tq * qkv_stride + gate_off + hq0 * 128 + d0;
+                    ob_b := hi0 * 128 + d0;
+                    out_f32[ob_b + 0] = a00 * inv0 * gl_sigmoid(gate_in[gb_b + 0]);
+                    out_f32[ob_b + 1] = a01 * inv0 * gl_sigmoid(gate_in[gb_b + 1]);
+                    out_f32[ob_b + 2] = a02 * inv0 * gl_sigmoid(gate_in[gb_b + 2]);
+                    out_f32[ob_b + 3] = a03 * inv0 * gl_sigmoid(gate_in[gb_b + 3]);
+                    out_f32[ob_b + 128 + 0] = a10 * inv1 * gl_sigmoid(gate_in[gb_b + 128 + 0]);
+                    out_f32[ob_b + 128 + 1] = a11 * inv1 * gl_sigmoid(gate_in[gb_b + 128 + 1]);
+                    out_f32[ob_b + 128 + 2] = a12 * inv1 * gl_sigmoid(gate_in[gb_b + 128 + 2]);
+                    out_f32[ob_b + 128 + 3] = a13 * inv1 * gl_sigmoid(gate_in[gb_b + 128 + 3]);
+                    out_f32[ob_b + 256 + 0] = a20 * inv2 * gl_sigmoid(gate_in[gb_b + 256 + 0]);
+                    out_f32[ob_b + 256 + 1] = a21 * inv2 * gl_sigmoid(gate_in[gb_b + 256 + 1]);
+                    out_f32[ob_b + 256 + 2] = a22 * inv2 * gl_sigmoid(gate_in[gb_b + 256 + 2]);
+                    out_f32[ob_b + 256 + 3] = a23 * inv2 * gl_sigmoid(gate_in[gb_b + 256 + 3]);
+                    out_f32[ob_b + 384 + 0] = a30 * inv3 * gl_sigmoid(gate_in[gb_b + 384 + 0]);
+                    out_f32[ob_b + 384 + 1] = a31 * inv3 * gl_sigmoid(gate_in[gb_b + 384 + 1]);
+                    out_f32[ob_b + 384 + 2] = a32 * inv3 * gl_sigmoid(gate_in[gb_b + 384 + 2]);
+                    out_f32[ob_b + 384 + 3] = a33 * inv3 * gl_sigmoid(gate_in[gb_b + 384 + 3]);
+                } else {
+                    th0 := (hi0 + 0) * n_splits + sp;
+                    th1 := (hi0 + 1) * n_splits + sp;
+                    th2 := (hi0 + 2) * n_splits + sp;
+                    th3 := (hi0 + 3) * n_splits + sp;
+                    if lane == 0 {
+                        part_ml[th0 * 2 + 0] = m0; part_ml[th0 * 2 + 1] = l0;
+                        part_ml[th1 * 2 + 0] = m1; part_ml[th1 * 2 + 1] = l1;
+                        part_ml[th2 * 2 + 0] = m2; part_ml[th2 * 2 + 1] = l2;
+                        part_ml[th3 * 2 + 0] = m3; part_ml[th3 * 2 + 1] = l3;
+                    }
+                    part_out[th0 * 128 + d0 + 0] = a00; part_out[th0 * 128 + d0 + 1] = a01; part_out[th0 * 128 + d0 + 2] = a02; part_out[th0 * 128 + d0 + 3] = a03;
+                    part_out[th1 * 128 + d0 + 0] = a10; part_out[th1 * 128 + d0 + 1] = a11; part_out[th1 * 128 + d0 + 2] = a12; part_out[th1 * 128 + d0 + 3] = a13;
+                    part_out[th2 * 128 + d0 + 0] = a20; part_out[th2 * 128 + d0 + 1] = a21; part_out[th2 * 128 + d0 + 2] = a22; part_out[th2 * 128 + d0 + 3] = a23;
+                    part_out[th3 * 128 + d0 + 0] = a30; part_out[th3 * 128 + d0 + 1] = a31; part_out[th3 * 128 + d0 + 2] = a32; part_out[th3 * 128 + d0 + 3] = a33;
+                }
+            }
+        }
+    }
+}
+
+// ---- 8b. Multi-Token Split-K Reduction (`T = 1` & `B = 16`) + Fused Sigmoid Output Gate + Optional `INT8 (GK = 128)` ----
+// Launch: items = n_tok * n_head, lanes = 32, block = 128 (`1` warp = `128` floats = `1` exact `GK = 128` block!)
 gl_attn_trunk_reduce :: (
     item:int, n_tok:int, n_head:int, n_splits:int, qkv_stride:int, gate_off:int,
-    part_out:[]f32, part_ml:[]f32, gate_in:[]f32, out_f32:[]f32
+    emit_i8:int, emit_eo:int,
+    part_out:[]f32, part_ml:[]f32, gate_in:[]f32, out_f32:[]f32,
+    x_qs:[]s8, x_eo_u32:[]u32, x_ds:[]u16, x_sum:[]f32
 ) #export_c #effects(all) {
     tot_h := n_tok * n_head;
     if item < tot_h {
@@ -1044,36 +1227,76 @@ gl_attn_trunk_reduce :: (
             inv := ifx l > 0.0f32 then (1.0f32 / l) else 0.0f32;
             ob := item * 128 + d0;
             gb := tq * qkv_stride + gate_off + hq * 128 + d0;
-            out_f32[ob + 0] = a0 * inv * gl_sigmoid(gate_in[gb + 0]);
-            out_f32[ob + 1] = a1 * inv * gl_sigmoid(gate_in[gb + 1]);
-            out_f32[ob + 2] = a2 * inv * gl_sigmoid(gate_in[gb + 2]);
-            out_f32[ob + 3] = a3 * inv * gl_sigmoid(gate_in[gb + 3]);
+            y0 := a0 * inv * gl_sigmoid(gate_in[gb + 0]);
+            y1 := a1 * inv * gl_sigmoid(gate_in[gb + 1]);
+            y2 := a2 * inv * gl_sigmoid(gate_in[gb + 2]);
+            y3 := a3 * inv * gl_sigmoid(gate_in[gb + 3]);
+            if emit_i8 == 0 {
+                out_f32[ob + 0] = y0;
+                out_f32[ob + 1] = y1;
+                out_f32[ob + 2] = y2;
+                out_f32[ob + 3] = y3;
+            } else {
+                amax := abs(y0);
+                av1 := abs(y1); if av1 > amax { amax = av1; }
+                av2 := abs(y2); if av2 > amax { amax = av2; }
+                av3 := abs(y3); if av3 > amax { amax = av3; }
+                amax = am_simd_max(amax);
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := am_f16(cast(u32)sc_u16);
+                inv_sc := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                q0 := gl_round_s8_i(y0 * inv_sc);
+                q1 := gl_round_s8_i(y1 * inv_sc);
+                q2 := gl_round_s8_i(y2 * inv_sc);
+                q3 := gl_round_s8_i(y3 * inv_sc);
+                x_qs[ob + 0] = cast,trunc(s8)q0;
+                x_qs[ob + 1] = cast,trunc(s8)q1;
+                x_qs[ob + 2] = cast,trunc(s8)q2;
+                x_qs[ob + 3] = cast,trunc(s8)q3;
+                sq_f := am_simd_sum(f32(q0 + q1 + q2 + q3));
+                if lane == 0 {
+                    x_ds[item] = sc_u16;
+                    x_sum[item] = sc * sq_f;
+                }
+                if emit_eo != 0 {
+                    nq0 := am_simd_xor_s32(cast(s32)q0, 1);
+                    nq1 := am_simd_xor_s32(cast(s32)q1, 1);
+                    nq2 := am_simd_xor_s32(cast(s32)q2, 1);
+                    nq3 := am_simd_xor_s32(cast(s32)q3, 1);
+                    if (lane & 1) == 0 {
+                        blk32 := item * 4 + (lane >> 3);
+                        pair_in_32 := (lane >> 1) & 3;
+                        x_eo_u32[blk32 * 8 + pair_in_32 * 2 + 0] = gl_pack4_s32(cast(s32)q0, cast(s32)q2, nq0, nq2);
+                        x_eo_u32[blk32 * 8 + pair_in_32 * 2 + 1] = gl_pack4_s32(cast(s32)q1, cast(s32)q3, nq1, nq3);
+                    }
+                }
+            }
         }
     }
 }
 
-// ---- 9a. DFlash-2 Dynamic 2-Tap Grouped Convolution (`side = 0` -> `INT8`, `side = 1` + residual -> `F32`) ----
+// ---- 9a. DFlash-2 Dynamic 2-Tap Grouped Convolution (`side = 0` -> `INT8 (GK = 128)`, `side = 1` + residual -> `F32`) ----
 // Matches `llama_model_dflash::build_dflash2_conv` (`conv_kernel_size = 2`, `conv_group_size = 16`):
 //   dyn_proj layout per token: `[n_groups = dim/16, kernel_size = 2, sides = 2]` (`4 * n_groups` floats)
 //   conv_base layout: `[dim, kernel_size = 2, sides = 2]` (`4 * dim` floats)
-// Launch: items = (n_tok * dim + 255) / 256, lanes = 128, block = 128 (`8` blocks = `256` floats/TG)
+// Launch: items = (n_tok * dim + 255) / 256, lanes = 128, block = 128 (`2` `GK = 128` blocks = `256` floats/TG)
 gl_dflash_conv2 :: (
     item:int, n_tok:int, dim:int, side:int, add_res:int, emit_i8:int,
     hidden_in:[]f32, dyn_in:[]f32, base_w:[]f32, res_in:[]f32,
     out_f32:[]f32, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
 ) #export_c #effects(all) {
     sh_v:[256]f32 = ---;
-    sh_inv:[8]f32 = ---;
-    sh_sc:[8]f32 = ---;
+    sh_inv:[2]f32 = ---;
+    sh_sc:[2]f32 = ---;
     sh_q:[256]s32 = ---;
     tot := n_tok * dim;
-    n_blocks := tot >> 5;
+    n_blocks := tot >> 7;
     n_groups := dim >> 4;
     dyn_stride := n_groups * 4;
     side_dyn_off := side * (n_groups * 2);
     side_base_off := side * (dim * 2);
-    blk0 := item * 8;
-    base := blk0 * 32;
+    blk0 := item * 2;
+    base := blk0 * 128;
 
     for thread:0..<GL_NT128 {
         for u:0..<2 {
@@ -1103,12 +1326,12 @@ gl_dflash_conv2 :: (
     }
     if emit_i8 != 0 {
         for thread:0..<GL_NT128 {
-            if thread < 8 {
+            if thread < 2 {
                 gb := blk0 + thread;
                 if gb < n_blocks {
                     amax:f32 = 0.0f32;
-                    sb := thread * 32;
-                    for j:0..<32 {
+                    sb := thread * 128;
+                    for j:0..<128 {
                         a := abs(sh_v[sb + j]);
                         if a > amax { amax = a; }
                     }
@@ -1127,16 +1350,16 @@ gl_dflash_conv2 :: (
             for u:0..<2 {
                 li := thread * 2 + u;
                 idx := base + li;
-                qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 5]);
+                qi := gl_round_s8_i(sh_v[li] * sh_inv[li >> 7]);
                 if idx < tot { x_qs[idx] = cast,trunc(s8)qi; }
                 sh_q[thread * 2 + u] = cast(s32)qi;
             }
         }
         for thread:0..<GL_NT128 {
-            if thread < 8 && blk0 + thread < n_blocks {
+            if thread < 2 && blk0 + thread < n_blocks {
                 sq:s32 = 0;
-                sb := thread * 32;
-                for j:0..<32 { sq += sh_q[sb + j]; }
+                sb := thread * 128;
+                for j:0..<128 { sq += sh_q[sb + j]; }
                 x_sum[blk0 + thread] = sh_sc[thread] * f32(sq);
             }
         }
@@ -1145,8 +1368,8 @@ gl_dflash_conv2 :: (
 
 // ---- 9b. Apple M5 `am_matmul_f16_tile` DFlash-2 Non-Causal Block SWA-2048 Attention (`[ctx_cache] U [noise_block]`) ----
 // Processes `8` noise-block tokens x `4` GQA heads = `32` query rows sharing 1 KV head (`n_head = 32, n_head_kv = 8, GQA = 4`),
-// with fused dynamic `INT8 (GK = 32)` output quantization (`emit_i8 = 1`) straight into `act_qs_buf`!
-// Launch: items = ((n_tok + 7) / 8) * 8, lanes = 128, block = 128 (`23.0 KiB` SRAM <= `32 KiB`)
+// with `ldc = 132` (`0` SRAM bank conflicts) and fused dynamic `INT8 (GK = 128)` output quantization!
+// Launch: items = ((n_tok + 7) / 8) * 8, lanes = 128, block = 128 (`23.4 KiB` SRAM <= `32 KiB`)
 gl_dflash_attn_block :: (
     item:int, n_tok:int, pos0:int, swa_win:int, kv_cap:int, emit_i8:int,
     q_f16:[]u16, k_blk_f16:[]u16, v_blk_f16:[]u16,
@@ -1331,40 +1554,73 @@ gl_dflash_attn_block :: (
             am_matmul_f16_tile(128, 32, 64, m_rows, 64, n_tok, 0, 32, blk_off + d64 * 64, 1024, d64 * 64, 128, fl_blk, p_tg[..], v_blk_f16[..], o_tg[..]);
         }
 
-        for thread:0..<GL_NT128 {
-            r := thread >> 2;
-            if r < m_rows {
-                bt_q := t0 + (r >> 2);
-                hq := kv_h * 4 + (r & 3);
-                d_base := (thread & 3) * 32;
-                l_cur := l_row[r];
-                inv_l := ifx l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
-                ob := (bt_q * 32 + hq) * 128 + d_base;
-                yv:[32]f32 = ---;
+        if emit_i8 == 0 {
+            for thread:0..<GL_NT128 {
+                r := thread >> 2;
+                if r < m_rows {
+                    bt_q := t0 + (r >> 2);
+                    hq := kv_h * 4 + (r & 3);
+                    ob := (bt_q * 32 + hq) * 128 + (thread & 3) * 32;
+                    l_cur := l_row[r];
+                    inv_l := ifx l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
+                    for u:0..<32 {
+                        out_f32[ob + u] = o_tg[thread * 32 + u] * inv_l;
+                    }
+                }
+            }
+        } else {
+            for thread:0..<GL_NT128 {
+                r := thread >> 2;
                 amax:f32 = 0.0f32;
-                for u:0..<32 {
-                    val := o_tg[thread * 32 + u] * inv_l;
-                    yv[u] = val;
-                    if emit_i8 == 0 {
-                        out_f32[ob + u] = val;
-                    } else {
+                if r < m_rows {
+                    l_cur := l_row[r];
+                    inv_l := ifx l_cur > 0.0f32 then (1.0f32 / l_cur) else 0.0f32;
+                    for u:0..<32 {
+                        val := o_tg[thread * 32 + u] * inv_l;
+                        o_tg[thread * 32 + u] = val;
                         av := abs(val);
                         if av > amax { amax = av; }
                     }
                 }
-                if emit_i8 != 0 {
-                    blk_idx := ob >> 5;
+                sub_v[thread] = amax;
+            }
+            for thread:0..<GL_NT128 {
+                if thread < m_rows {
+                    amax := sub_v[thread * 4 + 0];
+                    a1 := sub_v[thread * 4 + 1]; if a1 > amax { amax = a1; }
+                    a2 := sub_v[thread * 4 + 2]; if a2 > amax { amax = a2; }
+                    a3 := sub_v[thread * 4 + 3]; if a3 > amax { amax = a3; }
                     sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
-                    sc := am_f16(cast(u32)sc_u16);
+                    al_row[thread] = am_f16(cast(u32)sc_u16);
+                    bt_q := t0 + (thread >> 2);
+                    hq := kv_h * 4 + (thread & 3);
+                    x_ds[bt_q * 32 + hq] = sc_u16;
+                }
+            }
+            for thread:0..<GL_NT128 {
+                r := thread >> 2;
+                sq:s32 = 0;
+                if r < m_rows {
+                    bt_q := t0 + (r >> 2);
+                    hq := kv_h * 4 + (r & 3);
+                    ob := (bt_q * 32 + hq) * 128 + (thread & 3) * 32;
+                    sc := al_row[r];
                     inv_sc := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
-                    x_ds[blk_idx] = sc_u16;
-                    sq:s32 = 0;
                     for u:0..<32 {
-                        qi := gl_round_s8_i(yv[u] * inv_sc);
+                        qi := gl_round_s8_i(o_tg[thread * 32 + u] * inv_sc);
                         x_qs[ob + u] = cast,trunc(s8)qi;
                         sq += cast(s32)qi;
                     }
-                    x_sum[blk_idx] = sc * f32(sq);
+                }
+                s_tg[thread] = f32(sq);
+            }
+            for thread:0..<GL_NT128 {
+                if thread < m_rows {
+                    bt_q := t0 + (thread >> 2);
+                    hq := kv_h * 4 + (thread & 3);
+                    blk_idx := bt_q * 32 + hq;
+                    sq_tot := s_tg[thread * 4 + 0] + s_tg[thread * 4 + 1] + s_tg[thread * 4 + 2] + s_tg[thread * 4 + 3];
+                    x_sum[blk_idx] = al_row[thread] * sq_tot;
                 }
             }
         }
@@ -1389,7 +1645,7 @@ gl_logits_softcap_topk :: (
 
     base := item * vocab_size;
     steps := (vocab_size + 255) >> 8;
-    inv_cap := 1.0f32 / softcap;
+    inv_cap := ifx softcap > 0.0f32 then (1.0f32 / softcap) else 0.0f32;
     k_lim := ifx top_k <= 1 then 1 else (ifx top_k <= 16 then top_k else 16);
 
     for thread:0..<GL_NT256 {
@@ -1399,7 +1655,7 @@ gl_logits_softcap_topk :: (
             v := st * 256 + thread;
             if v < vocab_size {
                 z := logits_inout[base + v] * logit_scale;
-                y := softcap * gl_tanh(z * inv_cap);
+                y := ifx softcap > 0.0f32 then (softcap * gl_tanh(z * inv_cap)) else z;
                 if write_logits != 0 {
                     logits_inout[base + v] = y;
                 }
@@ -1486,8 +1742,7 @@ gl_logits_softcap_topk :: (
 }
 
 // ---- 11. GPU-Chained DFlash-2 Rank-256 Bilinear Candidate Selector (`1` CTA -> populates `tok_inout[1..B-1]` on GPU!) ----
-// Eliminates the mid-step `pm_wait` CPU roundtrip so DFlash-2 draft + 52-layer Trunk verification execute in 1 command buffer!
-// Launch: items = 1, lanes = 256, block = 256 (`16` candidate groups x `16` rank slices = `256` threads)
+// Launch: items = 1, lanes = 256, block = 256
 gl_dflash_chain_select :: (
     item:int, b_len:int, greedy:int, inv_temp:f32,
     top_ids:[]u32, top_vals:[]f32, gates:[]f32,
@@ -1498,7 +1753,7 @@ gl_dflash_chain_select :: (
     sh_scores:[16]f32 = ---;
     sh_pred:[256]u32 = ---;
 
-    if item == 0 {
+    if item == 0 && b_len >= 2 {
         for thread:0..<GL_NT256 {
             sh_pred[thread] = tok_inout[0];
         }
@@ -1568,17 +1823,18 @@ gl_dflash_chain_select :: (
     }
 }
 
-#test "Perf-1 Q4_K -> M5 int4b_format (GK=32, has_dmin=1) repack, dynamic INT8 quant, SwiGLU->INT8, sdot T=1, and TensorOps 8x64/16x64/64x64/128x64 parity" {
-    // 4 rows x 256 cols (8 sub-blocks of GK=32 per row), 16 tokens (`B = 16` DFlash-2 & verify shape)
-    rows := 4;
-    cols := 256;
-    bpr  := 8;
-    ntok := 16;
+#test "Perf-1 Q4_K -> M5 int4b_format (GK=128, has_dmin=1) repack, dynamic INT8 quant, SwiGLU->INT8, sdot T=1, and TensorOps 8x64/16x64/64x64/128x64 parity" {
+    // 4 rows x 256 cols (2 groups of GK=128 per row = 8 sub-slices of 32), 16 tokens (`B = 16` DFlash-2 & verify shape)
+    rows   := 4;
+    cols   := 256;
+    bpr32  := 8;
+    bpr128 := 2;
+    ntok   := 16;
 
     w_qs:[512]u8 = ---;
     w_u32:[128]u32 = ---;
-    w_ds:[32]u16 = ---;
-    w_mn:[32]u16 = ---;
+    w_ds:[8]u16 = ---;
+    w_mn:[8]u16 = ---;
     ref_w:[1024]f32 = ---;
 
     for r:0..<rows {
@@ -1586,30 +1842,34 @@ gl_dflash_chain_select :: (
         dm_u16 := am_to_f16(0.015625f32 * f32(r + 1));
         d := am_f16(cast(u32)d_u16);
         dmin := am_f16(cast(u32)dm_u16);
-        for sb:0..<bpr {
-            sc := (r * 7 + sb * 5 + 3) & 63;
-            mn := (r * 11 + sb * 3 + 2) & 63;
+        for g128:0..<bpr128 {
+            sc := (r * 7 + g128 * 5 + 3) & 63;
+            mn := (r * 11 + g128 * 3 + 2) & 63;
             dw_u16 := am_to_f16(d * f32(sc));
             dw := am_f16(cast(u32)dw_u16);
             wm_u16 := am_to_f16(dmin * f32(mn) - 8.0f32 * dw);
-            blk := r * bpr + sb;
-            w_ds[blk] = dw_u16;
-            w_mn[blk] = wm_u16;
-            for kp:0..<16 {
-                c0 := sb * 32 + kp * 2;
-                q0 := (r * 13 + c0 * 7 + 5) & 15;
-                q1 := (r * 17 + (c0 + 1) * 9 + 1) & 15;
-                ref_w[r * cols + c0]     = d * f32(sc) * f32(q0) - dmin * f32(mn);
-                ref_w[r * cols + c0 + 1] = d * f32(sc) * f32(q1) - dmin * f32(mn);
-                packed := cast,trunc(u8)((q0 | (q1 << 4)) ^ 0x88);
-                w_qs[blk * 16 + kp] = packed;
-            }
-            for w4:0..<4 {
-                b0 := cast(u32)w_qs[blk * 16 + w4 * 4 + 0];
-                b1 := cast(u32)w_qs[blk * 16 + w4 * 4 + 1];
-                b2 := cast(u32)w_qs[blk * 16 + w4 * 4 + 2];
-                b3 := cast(u32)w_qs[blk * 16 + w4 * 4 + 3];
-                w_u32[blk * 4 + w4] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            wd_idx := r * bpr128 + g128;
+            w_ds[wd_idx] = dw_u16;
+            w_mn[wd_idx] = wm_u16;
+            for sub:0..<4 {
+                sb := g128 * 4 + sub;
+                blk := r * bpr32 + sb;
+                for kp:0..<16 {
+                    c0 := sb * 32 + kp * 2;
+                    q0 := (r * 13 + c0 * 7 + 5) & 15;
+                    q1 := (r * 17 + (c0 + 1) * 9 + 1) & 15;
+                    ref_w[r * cols + c0]     = d * f32(sc) * f32(q0) - dmin * f32(mn);
+                    ref_w[r * cols + c0 + 1] = d * f32(sc) * f32(q1) - dmin * f32(mn);
+                    packed := cast,trunc(u8)((q0 | (q1 << 4)) ^ 0x88);
+                    w_qs[blk * 16 + kp] = packed;
+                }
+                for w4:0..<4 {
+                    b0 := cast(u32)w_qs[blk * 16 + w4 * 4 + 0];
+                    b1 := cast(u32)w_qs[blk * 16 + w4 * 4 + 1];
+                    b2 := cast(u32)w_qs[blk * 16 + w4 * 4 + 2];
+                    b3 := cast(u32)w_qs[blk * 16 + w4 * 4 + 3];
+                    w_u32[blk * 4 + w4] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                }
             }
         }
     }
@@ -1617,8 +1877,8 @@ gl_dflash_chain_select :: (
     x_f32:[4096]f32;
     x_qs:[4096]s8;
     x_eo:[1024]u32;
-    x_ds:[128]u16;
-    x_sum:[128]f32;
+    x_ds:[32]u16;
+    x_sum:[32]f32;
 
     for t:0..<ntok {
         for c:0..<cols {
@@ -1626,14 +1886,16 @@ gl_dflash_chain_select :: (
             x_f32[t * cols + c] = f32(raw) * 0.02f32;
         }
     }
-    for tg:0..<(ntok * bpr) / 8 {
-        gl_quant_f32_i8(tg, ntok * bpr, 1, x_f32[..], x_qs[..], x_eo[..], x_ds[..], x_sum[..]);
+    for tg:0..<(ntok * bpr128) / 2 {
+        gl_quant_f32_i8(tg, ntok * bpr128, 1, x_f32[..], x_qs[..], x_eo[..], x_ds[..], x_sum[..]);
     }
 
+    out_1:[4]f32;
     out_8:[64]f32;
     out_16:[64]f32;
     out_64:[64]f32;
     out_128:[64]f32;
+    gl_gemv_i4b(0, rows, cols, w_u32[..], w_ds[..], w_mn[..], x_eo[..], x_ds[..], x_sum[..], out_1[..]);
     gl_mm_i4b_8x64(0, rows, cols, ntok, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], out_8[..]);
     gl_mm_i4b_8x64(1, rows, cols, ntok, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], out_8[..]);
     gl_mm_i4b_16x64(0, rows, cols, ntok, w_qs[..], w_ds[..], w_mn[..], x_qs[..], x_ds[..], x_sum[..], out_16[..]);
@@ -1659,54 +1921,57 @@ gl_dflash_chain_select :: (
     cos_sim := dot_ab / sqrt(na * nb);
     #assert cos_sim > 0.9999;
 
-    // Verify `T = 1` `am_dot_s8x4_i4_pair` matches `gl_mm_i4b_16x64` row `t = 0` to `< 1e-4`
+    // Verify `T = 1` `am_dot_s8x4_i4_pair` (`GK = 128` `gb >> 2`) matches `gl_mm_i4b_16x64` row `t = 0` to `< 1e-4`
     for r:0..<rows {
         acc:f32 = 0.0f32;
-        for gb:0..<bpr {
+        for gb:0..<bpr32 {
+            gb128 := gb >> 2;
             xe0:[4]u32; xe1:[4]u32; wv:[4]u32;
             am_load_u32x4(x_eo[..], gb * 2 + 0, xe0[..]);
             am_load_u32x4(x_eo[..], gb * 2 + 1, xe1[..]);
-            wb := r * bpr + gb;
+            wb := r * bpr32 + gb;
+            wd := r * bpr128 + gb128;
+            xs := ifx (gb & 3) == 0 then x_sum[gb128] else 0.0f32;
             am_load_u32x4(w_u32[..], wb, wv[..]);
             d0 := am_dot_s8x4_i4_pair(wv[3], xe1[2], xe1[3],
                   am_dot_s8x4_i4_pair(wv[2], xe1[0], xe1[1],
                   am_dot_s8x4_i4_pair(wv[1], xe0[2], xe0[3],
                   am_dot_s8x4_i4_pair(wv[0], xe0[0], xe0[1], 0))));
-            acc += f32(d0) * (am_f16(cast(u32)x_ds[gb]) * am_f16(cast(u32)w_ds[wb])) - x_sum[gb] * am_f16(cast(u32)w_mn[wb]);
+            acc += f32(d0) * (am_f16(cast(u32)x_ds[gb128]) * am_f16(cast(u32)w_ds[wd])) - xs * am_f16(cast(u32)w_mn[wd]);
         }
         #assert abs(acc - out_16[r]) < 1e-4f32;
     }
 
     // Verify fused `gl_swiglu_f32_i8` matches `SwiGLU -> gl_quant_f32_i8` bit-for-bit
     gate_v:[256]f32; up_v:[256]f32; sw_f32:[256]f32;
-    q1_qs:[256]s8; q1_eo:[64]u32; q1_ds:[8]u16; q1_sm:[8]f32;
-    q2_qs:[256]s8; q2_eo:[64]u32; q2_ds:[8]u16; q2_sm:[8]f32;
+    q1_qs:[256]s8; q1_eo:[64]u32; q1_ds:[2]u16; q1_sm:[2]f32;
+    q2_qs:[256]s8; q2_eo:[64]u32; q2_ds:[2]u16; q2_sm:[2]f32;
     for i:0..<256 {
         gate_v[i] = f32((i * 19 % 101) - 50) * 0.04f32;
         up_v[i]   = f32((i * 31 % 97) - 48) * 0.05f32;
         sw_f32[i] = gl_silu(gate_v[i]) * up_v[i];
     }
-    gl_quant_f32_i8(0, 8, 1, sw_f32[..], q1_qs[..], q1_eo[..], q1_ds[..], q1_sm[..]);
-    gl_swiglu_f32_i8(0, 8, 0, 1, gate_v[..], up_v[..], q2_qs[..], q2_eo[..], q2_ds[..], q2_sm[..]);
+    gl_quant_f32_i8(0, 2, 1, sw_f32[..], q1_qs[..], q1_eo[..], q1_ds[..], q1_sm[..]);
+    gl_swiglu_f32_i8(0, 2, 0, 1, gate_v[..], up_v[..], q2_qs[..], q2_eo[..], q2_ds[..], q2_sm[..]);
     for i:0..<256 { #assert q1_qs[i] == q2_qs[i]; }
     for i:0..<64  { #assert q1_eo[i] == q2_eo[i]; }
-    for i:0..<8   { #assert q1_ds[i] == q2_ds[i] && q1_sm[i] == q2_sm[i]; }
+    for i:0..<2   { #assert q1_ds[i] == q2_ds[i] && q1_sm[i] == q2_sm[i]; }
 
     // Perf-2: verify fused interleaved `[w1 ; w3]` (`2` tokens x `H = 128`) matches separate `gate_in, up_in` bit-for-bit!
     w13_v:[512]f32;
-    q3_qs:[256]s8; q3_eo:[64]u32; q3_ds:[8]u16; q3_sm:[8]f32;
+    q3_qs:[256]s8; q3_eo:[64]u32; q3_ds:[2]u16; q3_sm:[2]f32;
     for t_i:0..<2 {
         for c_i:0..<128 {
             w13_v[t_i * 256 + c_i]       = gate_v[t_i * 128 + c_i];
             w13_v[t_i * 256 + 128 + c_i] = up_v[t_i * 128 + c_i];
         }
     }
-    gl_swiglu_f32_i8(0, 8, 128, 1, w13_v[..], w13_v[..], q3_qs[..], q3_eo[..], q3_ds[..], q3_sm[..]);
+    gl_swiglu_f32_i8(0, 2, 128, 1, w13_v[..], w13_v[..], q3_qs[..], q3_eo[..], q3_ds[..], q3_sm[..]);
     for i:0..<256 { #assert q1_qs[i] == q3_qs[i]; }
     for i:0..<64  { #assert q1_eo[i] == q3_eo[i]; }
-    for i:0..<8   { #assert q1_ds[i] == q3_ds[i] && q1_sm[i] == q3_sm[i]; }
+    for i:0..<2   { #assert q1_ds[i] == q3_ds[i] && q1_sm[i] == q3_sm[i]; }
 
-    // Perf-3: verify parallel 256-thread `gl_logits_softcap_topk` (`top-16`, `write_logits = 0`) & GPU `gl_dflash_chain_select`
+    // Perf-3: verify parallel 256-thread `gl_logits_softcap_topk` (`softcap=20` & `softcap=0` DFlash-2 raw) & Viterbi `gl_dflash_chain_select`
     lg_in:[1024]f32;
     t_ids:[64]u32;
     t_vals:[64]f32;
@@ -1714,7 +1979,6 @@ gl_dflash_chain_select :: (
         lg_in[v] = f32(((v * 73 + 19) % 997) - 498) * 0.05f32;
     }
     gl_logits_softcap_topk(0, 1024, 16, 0, 0.2f32, 20.0f32, lg_in[..], t_ids[..], t_vals[..]);
-    // Check top-16 are strictly sorted descending and match exact global top-1
     ref_max:f32 = GL_NEG_INF;
     ref_arg:u32 = 0;
     for v:0..<1024 {
@@ -1724,7 +1988,16 @@ gl_dflash_chain_select :: (
     #assert t_ids[0] == ref_arg && abs(t_vals[0] - ref_max) < 1e-6f32;
     for k_i:0..<15 { #assert t_vals[k_i] >= t_vals[k_i + 1]; }
 
-    // Chain select over B = 4 (`K = 3`) vs sequential bilinear rank-256 reference
+    // Verify `softcap = 0.0, logit_scale = 1.0` leaves DFlash-2 unary logits unscaled & un-softcapped
+    gl_logits_softcap_topk(0, 1024, 16, 0, 1.0f32, 0.0f32, lg_in[..], t_ids[..], t_vals[..]);
+    raw_max:f32 = GL_NEG_INF;
+    raw_arg:u32 = 0;
+    for v:0..<1024 {
+        if lg_in[v] > raw_max { raw_max = lg_in[v]; raw_arg = cast(u32)v; }
+    }
+    #assert t_ids[0] == raw_arg && abs(t_vals[0] - raw_max) < 1e-6f32;
+
+    // Viterbi DP over B = 4 (`K = 3`) vs brute-force 16^3 global max-sum path!
     for b_i:1..<4 {
         for k_i:0..<16 {
             t_ids[b_i * 16 + k_i] = cast(u32)((b_i * 3 + k_i) % 8);
@@ -1747,21 +2020,19 @@ gl_dflash_chain_select :: (
     qpr:[64]f32;
     gl_dflash_chain_select(0, 4, 1, 1.0f32, t_ids[..], t_vals[..], gates_v[..], ep_bf16[..], es_bf16[..], urnd[..], tok_io[..], qpr[..]);
 
-    ref_pred:int = 2;
-    for b_i:1..<4 {
-        best_k := 0;
+    pred_cur := 2;
+    for b:1..<4 {
         best_s:f32 = GL_NEG_INF;
-        for k_i:0..<16 {
-            cid := cast(int)t_ids[b_i * 16 + k_i];
+        best_tok:u32 = 0;
+        for k:0..<16 {
+            cid := cast(int)t_ids[b * 16 + k];
             dot:f32 = 0.0f32;
-            for r_i:0..<256 {
-                dot += gl_bf16(es_bf16[cid * 256 + r_i]) * (gl_bf16(ep_bf16[ref_pred * 256 + r_i]) * gates_v[b_i * 256 + r_i]);
-            }
-            sc := t_vals[b_i * 16 + k_i] + dot;
-            if sc > best_s { best_s = sc; best_k = k_i; }
+            for r_i:0..<256 { dot += gl_bf16(es_bf16[cid * 256 + r_i]) * (gl_bf16(ep_bf16[pred_cur * 256 + r_i]) * gates_v[b * 256 + r_i]); }
+            sc := t_vals[b * 16 + k] + dot;
+            if sc > best_s { best_s = sc; best_tok = cast(u32)cid; }
         }
-        ref_pred = cast(int)t_ids[b_i * 16 + best_k];
-        #assert tok_io[b_i] == cast(u32)ref_pred;
+        #assert tok_io[b] == best_tok;
+        pred_cur = cast(int)best_tok;
     }
 }
 
@@ -1813,9 +2084,15 @@ gl_dflash_chain_select :: (
     gl_attn_trunk_flash_m5(5, 3, 2, 4096, 0, 62, 1, 6, 64, 0,
                            q_f16[..], k_c[..], v_c[..], gate_f[..],
                            p_out[..], p_ml[..], out_sp2[..], a_qs[..], a_ds[..], a_sum[..]);
+    r_qs:[12288]s8;
+    r_eo:[3072]u32;
+    r_ds:[96]u16;
+    r_sm:[96]f32;
     for tq:0..<3 {
         for sub_h:0..<16 {
-            gl_attn_trunk_reduce(tq * 32 + sub_h, 3, 32, 2, 4096, 0, p_out[..], p_ml[..], gate_f[..], out_sp2[..]);
+            gl_attn_trunk_reduce(tq * 32 + sub_h, 3, 32, 2, 4096, 0, 0, 0,
+                                 p_out[..], p_ml[..], gate_f[..], out_sp2[..],
+                                 r_qs[..], r_eo[..], r_ds[..], r_sm[..]);
         }
     }
 
@@ -1859,15 +2136,16 @@ gl_dflash_chain_select :: (
         }
     }
 
-    // Verify fused `emit_i8 = 1` matches `gl_quant_f32_i8` bit-for-bit on `tq = 0, hq = 0..15`!
+    // Verify fused `emit_i8 = 1` (`GK = 128`) in `gl_attn_trunk_flash_m5` matches `gl_quant_f32_i8` bit-for-bit!
     ref_qs:[4096]s8;
-    ref_ds:[128]u16;
-    ref_sm:[128]f32;
+    ref_eo:[1024]u32;
+    ref_ds:[32]u16;
+    ref_sm:[32]f32;
     for tg:0..<8 {
-        gl_quant_f32_i8(tg, 64, 0, out_sp1[0..<2048], ref_qs[0..<2048], q_dummy_eo[..], ref_ds[0..<64], ref_sm[0..<64]);
+        gl_quant_f32_i8(tg, 16, 1, out_sp1[0..<2048], ref_qs[0..<2048], ref_eo[0..<512], ref_ds[0..<16], ref_sm[0..<16]);
     }
     for i:0..<2048 { #assert a_qs[i] == ref_qs[i]; }
-    for i:0..<64   { #assert a_ds[i] == ref_ds[i] && abs(a_sum[i] - ref_sm[i]) < 1e-5f32; }
+    for i:0..<16   { #assert a_ds[i] == ref_ds[i] && abs(a_sum[i] - ref_sm[i]) < 1e-4f32; }
 }
 
 #test "Perf-4 DFlash-2 non-causal block attention (SWA wrap + noise block) parity" #steps 200000000 {

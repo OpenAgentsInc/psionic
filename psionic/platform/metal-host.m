@@ -3802,8 +3802,8 @@ static const char PM_M5_MSL_SOURCE[] =
 "                d4[g * 2 + 1] = half4(q47 * dsc);\n"
 "            }\n"
 "        } else {\n"
-"            // PM_M5_WT_I4B: M5 int4b_format nibbles [rows, cols/2], w2_f16 = w_ds, w2_f16 + w2_mn_stride = w_mn\n"
-"            int64_t blk = (int64_t)gr * (cols >> 5) + s;\n"
+"            // PM_M5_WT_I4B: M5 int4b_format nibbles [rows, cols/2], GK=128 w_ds/w_mn at w2_f16 / w2_f16 + w2_mn_stride\n"
+"            int64_t blk = (int64_t)gr * (cols >> 7) + (s >> 2);\n"
 "            float dv = float(w2_f16[blk]);\n"
 "            float mv = (w2_mn_stride > 1) ? float(w2_f16[w2_mn_stride + blk]) : 0.0f;\n"
 "            uint2 pk = *(device const uint2 *)(w1_raw + (int64_t)gr * (cols >> 1) + s * 16 + kc * 8);\n"
@@ -4093,7 +4093,7 @@ int pm_m5_can_mm_tf32_f16(PmM5WeightKind wkind, int rows, int cols, int n_tok) {
     if (!pm_m5_tensorops_verified()) return 0;
     if (rows <= 0 || cols < 32 || n_tok <= 0) return 0;
     if ((int)wkind < PM_M5_WT_BF16 || (int)wkind > PM_M5_WT_I4B) return 0;
-    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : 31;
+    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : ((wkind == PM_M5_WT_I4B) ? 127 : 31);
     return ((cols & align_mask) == 0) ? 1 : 0;
 }
 
@@ -4194,7 +4194,7 @@ PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
         note("pm_m5_encode_mm_tf32_f16: malformed arguments");
         return PM_ARGUMENT;
     }
-    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : 31;
+    int align_mask = (wkind >= PM_M5_WT_Q4_K && wkind <= PM_M5_WT_Q6S4) ? 255 : ((wkind == PM_M5_WT_I4B) ? 127 : 31);
     if ((cols & align_mask) != 0) {
         note("pm_m5_encode_mm_tf32_f16: unaligned cols=%d for wkind=%d", cols, (int)wkind);
         return PM_ARGUMENT;

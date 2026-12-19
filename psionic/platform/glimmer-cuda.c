@@ -37,7 +37,7 @@
 
 #define GL_MAX_LAYERS  64
 #define GL_SWA_CAP     4096
-#define GL_ATTN_SPLITS 8
+#define GL_ATTN_SPLITS 32
 #define GL_MAX_SPEC_B  128
 
 enum {
@@ -60,6 +60,7 @@ enum {
     K_DEQUANT_Q4B_BF16,
     K_MMA_BF16_64X64,
     K_MMA_I4B_32X64,
+    K_MMA_I4B_64X16,
     K_GEMV_BF16,
     K_MMA_BF16_32X16,
     K_QKNORM_ROPE_KV,
@@ -85,6 +86,7 @@ static const char *const k_gl_kernel_names[K_COUNT] = {
     "gl_dequant_q4b_bf16",
     "gl_mma_bf16_64x64",
     "gl_mma_i4b_32x64",
+    "gl_mma_i4b_64x16",
     "gl_gemv_bf16",
     "gl_mma_bf16_32x16",
     "gl_qknorm_rope_kv",
@@ -278,6 +280,8 @@ struct GlMetalEngine {
     float rope_theta;
     float logit_scale;
     float logit_softcap;
+    float df_logit_scale;
+    float df_logit_softcap;
 
     /* Trunk tensors */
     GlTensor     tok_embd;
@@ -1073,6 +1077,10 @@ static int gl_load_dflash_gguf(GlMetalEngine *e, const char *path, char *err, si
             int64_t v; if (rd_scalar_i64(&r, vt, &v)) goto fail_df; e->df_n_kv_heads = (int)v;
         } else if (key_eq(k, kl, "tokenizer.ggml.mask_token_id")) {
             int64_t v; if (rd_scalar_i64(&r, vt, &v)) goto fail_df; e->df_mask_tok = (int)v;
+        } else if (key_eq(k, kl, "dflash.logit_scale")) {
+            if (rd_scalar_f32(&r, vt, &e->df_logit_scale)) goto fail_df;
+        } else if (key_eq(k, kl, "dflash.final_logit_softcapping")) {
+            if (rd_scalar_f32(&r, vt, &e->df_logit_softcap)) goto fail_df;
         } else if (key_eq(k, kl, "dflash.target_layers")) {
             if (vt != GT_ARRAY) goto fail_df;
             uint32_t at; uint64_t al; if (rd_u32(&r, &at) || rd_u64(&r, &al) || al != 5) goto fail_df;
@@ -1511,7 +1519,7 @@ static PcStatus gl_launch_q4b_proj(GlMetalEngine *e, PcBuffer w_buf, const GlTen
         };
         return pc_launch_groups(e->kernels[K_Q4B_DP4A_1], groups, 256, args, 8, e->stream);
     }
-    if (n_tok <= 16) {
+    if (n_tok <= 8) {
         int r_tiles = (rows + 15) / 16;
         int t_tiles = (n_tok + 7) / 8;
         PcArg args[9] = {
@@ -1534,8 +1542,20 @@ static PcStatus gl_launch_q4b_proj(GlMetalEngine *e, PcBuffer w_buf, const GlTen
     PcStatus st = pc_launch_groups(e->kernels[K_DEQUANT_ACT_I8_BF16], (x_blocks + 7) / 8, 128, a_dx, 4, e->stream);
     if (st != PC_OK) return st;
 
+    if (n_tok <= 16) {
+        int r_tiles32 = (rows + 31) / 32;
+        PcArg a_mm16[7] = {
+            arg_i(rows), arg_i(cols), arg_i(n_tok),
+            arg_v(w_buf, (int64_t)wt->offset, (int64_t)rows * bpr * 4),
+            arg_v(w_buf, (int64_t)wt->ds_off, (int64_t)rows * bpr),
+            arg_v(e->act_bf16_buf, 0, ((int64_t)n_tok * cols) >> 1),
+            arg_v(out_f32, 0, (int64_t)n_tok * rows)
+        };
+        return pc_launch_groups(e->kernels[K_MMA_I4B_64X16], (int64_t)r_tiles32, 128, a_mm16, 7, e->stream);
+    }
+
     int t_tiles = (n_tok + 63) / 64;
-    if (e->w_bf16_scratch_buf && (int64_t)rows * cols <= e->w_bf16_scratch_elems) {
+    if (n_tok > 64 && e->w_bf16_scratch_buf && (int64_t)rows * cols <= e->w_bf16_scratch_elems) {
         int r_tiles64 = (rows + 63) / 64;
         int64_t w_u32_cnt = ((int64_t)rows * cols) >> 1;
         PcArg a_dw[5] = {
@@ -1760,9 +1780,9 @@ static PcStatus gl_encode_trunk(GlMetalEngine *e, int pos0, int n_tok,
         int max_keys = swa ? ((pos0 + n_tok < e->swa_window) ? (pos0 + n_tok) : e->swa_window) : (pos0 + n_tok);
         int n_splits = 1;
         if (n_tok == 1 && max_keys > 64) {
-            n_splits = (max_keys >= 512) ? GL_ATTN_SPLITS : 4;
+            n_splits = (max_keys >= 8192) ? GL_ATTN_SPLITS : ((max_keys >= 2048) ? 16 : ((max_keys >= 512) ? 8 : 4));
         } else if (n_tok > 1 && n_tok <= 16 && max_keys > 64) {
-            n_splits = (max_keys >= 1024) ? GL_ATTN_SPLITS : ((max_keys > 256) ? 4 : 2);
+            n_splits = (max_keys >= 8192) ? GL_ATTN_SPLITS : ((max_keys >= 2048) ? 16 : ((max_keys >= 1024) ? 8 : ((max_keys > 256) ? 4 : 2)));
         } else if (n_tok > 16 && n_tok <= 32 && max_keys >= 512) {
             n_splits = 2;
         }
@@ -1898,6 +1918,8 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
     e->rope_theta = 500000.0f;
     e->logit_scale = 0.1961161345243454f;
     e->logit_softcap = 20.0f;
+    e->df_logit_scale = 1.0f;
+    e->df_logit_softcap = 0.0f;
     e->verbose = cfg->verbose;
 
     if (pc_stream(&e->stream) != PC_OK ||
@@ -1912,6 +1934,8 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         gl_metal_close(e);
         return NULL;
     }
+    e->df_logit_scale = e->logit_scale;
+    e->df_logit_softcap = e->logit_softcap;
 
     e->n_swa_layers = 0;
     e->n_global_layers = 0;
@@ -2163,9 +2187,13 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
     ALLOC_BUF(e->v_swa_buf, e->swa_kv_bytes);
     ALLOC_BUF(e->k_glb_buf, e->glb_kv_bytes);
     ALLOC_BUF(e->v_glb_buf, e->glb_kv_bytes);
+    (void)pc_fill(e->k_swa_buf, 0u, e->swa_kv_bytes / 4u, e->stream);
+    (void)pc_fill(e->v_swa_buf, 0u, e->swa_kv_bytes / 4u, e->stream);
     if (e->dflash_ready) {
         ALLOC_BUF(e->k_df_buf, e->df_kv_bytes);
         ALLOC_BUF(e->v_df_buf, e->df_kv_bytes);
+        (void)pc_fill(e->k_df_buf, 0u, e->df_kv_bytes / 4u, e->stream);
+        (void)pc_fill(e->v_df_buf, 0u, e->df_kv_bytes / 4u, e->stream);
     }
 
     size_t max_act_cols = e->dflash_ready ? (5u * D) : H;
@@ -2480,7 +2508,7 @@ int gl_metal_forward_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok,
     if (gl_flush_pending_inject(e, gpu_sec_out, err, err_cap) != 0) return -1;
 
     int end_pos = e->pos + n_tok;
-    int df_min_pos = (end_pos > e->swa_window) ? (end_pos - e->swa_window) : 0;
+    int df_min_pos = (end_pos > e->swa_window + 64) ? ((end_pos - e->swa_window) & ~63) : 0;
 
     int done = 0;
     while (done < n_tok) {
@@ -2532,6 +2560,7 @@ int gl_metal_forward_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok,
     e->logits_row = 0;
     e->h_logits_synced_rows = want_logits ? 1 : 0;
     e->gpu_argmax_valid = want_logits ? 1 : 0;
+    e->last_spec_accepted = -1;
     return 0;
 }
 
@@ -2677,6 +2706,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
     int K = (e->dflash_ready && e->draft_k > 0) ? e->draft_k : 0;
     if (K > 15) K = 15;
+    if (K > 7 && e->last_spec_accepted >= 0 && e->last_spec_accepted <= 1) K = 7;
     if (K > max_new_toks - 1) K = max_new_toks - 1;
     if (K > max_room) K = max_room;
     if (K < 0) K = 0;
@@ -2865,7 +2895,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
         {
             PcArg a_lg[8] = {
                 arg_i(e->vocab_size), arg_i(16), arg_i(0 /* write_logits=0 */),
-                arg_f(e->logit_scale), arg_f(e->logit_softcap),
+                arg_f(e->df_logit_scale), arg_f(e->df_logit_softcap),
                 arg_v(e->logits_buf, 0, (int64_t)B * e->vocab_size),
                 arg_v(e->df_top_ids_buf, 0, (int64_t)B * 16),
                 arg_v(e->df_top_vals_buf, 0, (int64_t)B * 16)
