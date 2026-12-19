@@ -927,6 +927,7 @@ struct Ds41TpuEngine {
     int ttft_ring_pos = 0;
     std::atomic<bool> ready{false};
     std::atomic<bool> draining{false};
+    PsionicAbortRegistry abort_reg{};
     Ds41PromMetrics prom;
     std::vector<int32_t> slot_toks[PS_BATCH_MAX_SLOTS];
     std::vector<uint16_t> slot_last_taps[PS_BATCH_MAX_SLOTS];
@@ -2161,6 +2162,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
 }
 
 static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
+    psionic_abort_reg_init(&eng.abort_reg);
     eng.cfg = cfg;
     if (eng.cfg.pd_role == "prefill_l20") {
         eng.cfg.n_layers = 21;
@@ -3543,6 +3545,11 @@ static PtStatus generate_real_sequence(
     std::vector<uint16_t> last_taps(tap_u16, 0);
 
     while (pos < n_prompt) {
+        if (eng.cfg.num_nodes == 1 && (psionic_abort_tls_should_abort() || (sse && sse->client_fd >= 0 && ps_batch_socket_disconnected(sse->client_fd)))) {
+            out_res.aborted = true;
+            eng.prom.inc_req(3);
+            return PT_OK;
+        }
         int rem = n_prompt - pos;
         int cur_pf_c = 0;
         PtExecutable cur_pf_exec = nullptr;
@@ -3612,6 +3619,7 @@ static PtStatus generate_real_sequence(
     }
 
     auto client_disconnected = [&]() -> bool {
+        if (eng.cfg.num_nodes == 1 && psionic_abort_tls_should_abort()) return true;
         if (!sse || eng.cfg.node_id != 0) return false;
         if (!sse->client_alive) return true;
         if (sse->client_fd >= 0 && ps_batch_socket_disconnected(sse->client_fd)) {
@@ -5129,7 +5137,15 @@ static void *ds41_http_batch_conn_main(void *varg) {
     int cfd = ctx->cfd;
     ds_set_cors_origin(ctx->cors_orig.c_str());
 
+    char crid_b[PSIONIC_ABORT_REQ_ID_MAX];
+    psionic_extract_client_req_id(ctx->hreq.raw_headers.data(), ctx->hreq.raw_headers.size(),
+                                  ctx->hreq.body.data(), ctx->hreq.body.size(), crid_b, sizeof(crid_b));
+    char rid_b_init[64];
+    snprintf(rid_b_init, sizeof(rid_b_init), "chatcmpl-ds41-tpu-%llu", (unsigned long long)ctx->req_seq);
+    int b_atok = psionic_abort_reg_enter(&eng.abort_reg, rid_b_init, crid_b, nullptr);
+
     auto finish_conn = [&]() {
+        psionic_abort_reg_leave(&eng.abort_reg, b_atok);
         close(cfd);
         delete ctx;
         pthread_mutex_lock(&eng.http_conn_mu);
@@ -5187,9 +5203,9 @@ static void *ds41_http_batch_conn_main(void *varg) {
         bool aborted = false;
         for (;;) {
             PsBatchEvent ev;
-            int wrc = ps_batch_wait_event(eng.batch_sched, ticket, &ev, 100);
+            int wrc = ps_batch_wait_event(eng.batch_sched, ticket, &ev, 15);
             if (wrc == 0) {
-                if (ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
+                if (psionic_abort_tls_should_abort() || ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
                 continue;
             }
             if (wrc < 0 || ev.finish == PS_FINISH_ERROR || ev.finish == PS_FINISH_ABORT) { aborted = (ev.finish == PS_FINISH_ABORT); break; }
@@ -5415,9 +5431,9 @@ static void *ds41_http_batch_conn_main(void *varg) {
     bool aborted = false, exec_err = false, stopped_eos = false;
     for (;;) {
         PsBatchEvent ev;
-        int wrc = ps_batch_wait_event(eng.batch_sched, ticket, &ev, 100);
+        int wrc = ps_batch_wait_event(eng.batch_sched, ticket, &ev, 15);
         if (wrc == 0) {
-            if (ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
+            if (psionic_abort_tls_should_abort() || ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
             continue;
         }
         if (wrc < 0) { exec_err = true; break; }
@@ -5598,7 +5614,9 @@ static int run_http_server(Ds41TpuEngine &eng) {
             int64_t n_chips = tpu_pylon_chips_for_cfg(bcfg);
             bool allow = tpu_pylon_allows_inference(sev);
             bool is_ready = eng.ready.load(std::memory_order_acquire);
-            bool is_draining = eng.draining.load(std::memory_order_acquire) || (g_ds41_sig_stop != 0);
+            bool is_draining = eng.draining.load(std::memory_order_acquire) ||
+                               (psionic_abort_reg_draining(&eng.abort_reg) != 0) ||
+                               (g_ds41_sig_stop != 0);
             const char *status_str = is_draining ? "draining" : (!is_ready ? "loading" : (allow ? "ok" : "degraded"));
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && allow && is_ready && !is_draining;
             int eff_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
@@ -5646,7 +5664,13 @@ static int run_http_server(Ds41TpuEngine &eng) {
             if (eng.weights.has_lora && eng.weights.lora_sha256[0]) {
                 snprintf(lora_field, sizeof(lora_field), ",\"lora_sha256\":\"%s\"", eng.weights.lora_sha256);
             }
-            char j[3328];
+            int reg_inf = psionic_abort_reg_in_flight(&eng.abort_reg);
+            int live_inf = (act_sl + q_depth) > reg_inf ? (act_sl + q_depth) : reg_inf;
+            PsionicResidencySnapshot rsnap;
+            psionic_sample_residency_with_peak(&eng.abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap);
+            char rfields[320];
+            (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, is_draining ? 1 : 0, &rsnap);
+            char j[3712];
             snprintf(j, sizeof(j),
                      "{\"status\":\"%s\",\"ok\":%s,\"engine\":\"psionic-deepseek-tpu-serve\",\"zero_python\":true,"
                      "\"model\":\"%s\",\"model_family\":\"%s\"%s,"
@@ -5670,7 +5694,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      "\"l3_enabled\":%s,\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,"
                      "\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d,"
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
-                     "\"pylon_ready\":%s}",
+                     "\"pylon_ready\":%s%s}",
                      status_str,
                      (allow && is_ready && !is_draining) ? "true" : "false",
                      esc_model.c_str(),
@@ -5717,7 +5741,8 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      tpu_pylon_spend_state_str(sev.state),
                      (long long)sev.spent_cents,
                      (long long)bcfg.budget_cents,
-                     pylon_ready ? "true" : "false");
+                     pylon_ready ? "true" : "false",
+                     rfields);
             http_send_json(cfd, 200, "OK", j);
             close(cfd);
             continue;
@@ -5753,7 +5778,76 @@ static int run_http_server(Ds41TpuEngine &eng) {
             f.l3_hits = l3s.restores;
             f.l3_tokens = l3s.hits_tokens;
             f.evictions = l3s.lru_evictions;
-            http_send_json(cfd, 200, "OK", ds_format_server_info_json(f));
+            std::string body_si = ds_format_server_info_json(f);
+            int act_sl_si = 0, q_depth_si = 0;
+            if (eng.batch_sched) {
+                ps_batch_stats(eng.batch_sched, &act_sl_si, &q_depth_si, nullptr);
+            } else {
+                pthread_mutex_lock(&eng.telem_mu);
+                act_sl_si = eng.active_slots_live;
+                q_depth_si = eng.queue_depth_live;
+                pthread_mutex_unlock(&eng.telem_mu);
+            }
+            int reg_inf_si = psionic_abort_reg_in_flight(&eng.abort_reg);
+            int live_inf_si = (act_sl_si + q_depth_si) > reg_inf_si ? (act_sl_si + q_depth_si) : reg_inf_si;
+            bool drain_si = eng.draining.load(std::memory_order_acquire) || (psionic_abort_reg_draining(&eng.abort_reg) != 0);
+            int kc_hit_si = pt_last_kernel_cache_hit() ? 1 : 0;
+            double kc_ms_si = pt_last_compile_ms();
+            if (kc_ms_si <= 0.0 && eng.last_xla_compile_s > 0.0) kc_ms_si = eng.last_xla_compile_s * 1000.0;
+            PsionicResidencySnapshot rsnap_si;
+            psionic_sample_residency_with_peak(&eng.abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap_si);
+            char syb_fields_si[400];
+            int sn_si = psionic_format_server_info_syb_fields_json(
+                syb_fields_si, sizeof(syb_fields_si), live_inf_si, drain_si ? 1 : 0, &rsnap_si, kc_hit_si, kc_ms_si);
+            if (sn_si > 0 && !body_si.empty() && body_si.back() == '}') {
+                body_si.pop_back();
+                body_si.append(syb_fields_si, (size_t)sn_si);
+                body_si.push_back('}');
+            }
+            http_send_json(cfd, 200, "OK", body_si);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "POST" && hreq.path == "/v1/abort") {
+            if (!psionic_peer_is_loopback(cfd)) {
+                http_send_json(cfd, 403, "Forbidden",
+                               "{\"error\":{\"message\":\"POST /v1/abort requires loopback client\",\"type\":\"permission_error\"}}");
+                close(cfd);
+                continue;
+            }
+            int abort_all = 0;
+            char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+            if (psionic_parse_abort_json(hreq.body.data(), hreq.body.size(), &abort_all, target_id, sizeof(target_id)) != 0) {
+                http_send_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"invalid JSON body for /v1/abort\",\"type\":\"invalid_request_error\"}}");
+                close(cfd);
+                continue;
+            }
+            int act_sl_a = 0, q_depth_a = 0;
+            if (eng.batch_sched) ps_batch_stats(eng.batch_sched, &act_sl_a, &q_depth_a, nullptr);
+            int pre_inf = act_sl_a + q_depth_a;
+            int reg_pre = psionic_abort_reg_in_flight(&eng.abort_reg);
+            if (reg_pre > pre_inf) pre_inf = reg_pre;
+            int aborted = psionic_abort_reg_trigger(&eng.abort_reg, abort_all, target_id);
+            if (abort_all) {
+                eng.draining.store(true, std::memory_order_release);
+                if (aborted == 0 && pre_inf > 0) aborted = pre_inf;
+            }
+            int post_inf = psionic_abort_reg_in_flight(&eng.abort_reg);
+            if (eng.batch_sched) {
+                int act_p = 0, q_p = 0;
+                ps_batch_stats(eng.batch_sched, &act_p, &q_p, nullptr);
+                if (act_p + q_p > post_inf) post_inf = act_p + q_p;
+            }
+            int draining = (eng.draining.load(std::memory_order_acquire) || psionic_abort_reg_draining(&eng.abort_reg)) ? 1 : 0;
+            int64_t hu_a = 0, hl_a = 0;
+            (void)pt_device_memory_stats(0, &hu_a, &hl_a);
+            PsionicResidencySnapshot rsnap_a;
+            psionic_sample_residency_with_peak(&eng.abort_reg.peak_footprint_bytes, hu_a > 0 ? hu_a : 0, &rsnap_a);
+            char abuf[512];
+            int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap_a);
+            http_send_json(cfd, 200, "OK", std::string(abuf, an > 0 ? (size_t)an : 0u));
             close(cfd);
             continue;
         }
@@ -5765,7 +5859,9 @@ static int run_http_server(Ds41TpuEngine &eng) {
             if (timeout_ms > 30000) timeout_ms = 30000;
             int require_step = ds_parse_query_int(hreq.query, "require_step", 0);
             bool is_ready = eng.ready.load(std::memory_order_acquire);
-            bool is_draining = eng.draining.load(std::memory_order_acquire) || (g_ds41_sig_stop != 0);
+            bool is_draining = eng.draining.load(std::memory_order_acquire) ||
+                               (psionic_abort_reg_draining(&eng.abort_reg) != 0) ||
+                               (g_ds41_sig_stop != 0);
             if (!is_ready || is_draining) {
                 char b[256];
                 snprintf(b, sizeof(b),
@@ -6185,6 +6281,22 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
                 char rid[64];
                 snprintf(rid, sizeof(rid), "chatcmpl-ds41-tpu-%llu", (unsigned long long)req_seq);
+                char crid_s[PSIONIC_ABORT_REQ_ID_MAX];
+                psionic_extract_client_req_id(hreq.raw_headers.data(), hreq.raw_headers.size(),
+                                              hreq.body.data(), hreq.body.size(), crid_s, sizeof(crid_s));
+                struct Ds41SyncAbortGuard {
+                    PsionicAbortRegistry *reg;
+                    std::atomic<bool> *eng_draining;
+                    int tok;
+                    Ds41SyncAbortGuard(PsionicAbortRegistry *r, std::atomic<bool> *dr, const char *rid_s, const char *crid)
+                        : reg(r), eng_draining(dr), tok(-1) {
+                        if (psionic_abort_reg_in_flight(r) == 0 && dr->load(std::memory_order_acquire)) {
+                            dr->store(false, std::memory_order_release);
+                        }
+                        tok = psionic_abort_reg_enter(r, rid_s, crid, nullptr);
+                    }
+                    ~Ds41SyncAbortGuard() { psionic_abort_reg_leave(reg, tok); }
+                } sync_abort_guard(&eng.abort_reg, &eng.draining, rid, crid_s);
                 long created = (long)time(nullptr);
                 DsV41StreamState sse;
                 sse.init(cfd, is_stream, rid, created, req_model, tm == "thinking", stops, include_usage);
@@ -6316,6 +6428,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
             bool failed = false;
 
             for (int t = 0; t < max_toks; t++) {
+                if (psionic_abort_tls_should_abort()) break;
                 int32_t next_id = 0;
                 Ds41TeacherTop128Record trec;
                 PtStatus dst_rc;

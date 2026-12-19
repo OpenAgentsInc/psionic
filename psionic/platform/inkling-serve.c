@@ -233,6 +233,7 @@ static int sock_poll_read(int fd, int timeout_ms) {
     return select(0, &rfds, NULL, NULL, &tv);
 }
 static int sock_disconnected(int fd) {
+    if (psionic_abort_tls_should_abort()) return 1;
     fd_set rfds, efds;
     FD_ZERO(&rfds);
     FD_ZERO(&efds);
@@ -435,6 +436,7 @@ static int sock_poll_read(int fd, int timeout_ms) {
     return pr;
 }
 static int sock_disconnected(int fd) {
+    if (psionic_abort_tls_should_abort()) return 1;
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
@@ -2199,6 +2201,7 @@ typedef struct {
     InkRc10Stats    last_rc10;
     InkAtomicInt    last_c1_milli_tok_s;
     PsionicRooflineHwProfile roofline_hw;
+    PsionicAbortRegistry abort_reg;
 } Server;
 
 static void ink_retire_slot(Server *sv, InkSession *ss) {
@@ -4023,7 +4026,7 @@ static int handle_inference_batched_ink(Server *sv, int fd, int is_responses, co
 
     while (!client_gone && !g_stop) {
         PsBatchEvent ev;
-        int wrc = ps_batch_wait_event(sv->batch_sched, ticket, &ev, 200);
+        int wrc = ps_batch_wait_event(sv->batch_sched, ticket, &ev, 10);
         if (wrc == 0) {
             if (sock_disconnected(fd)) { ps_batch_cancel(sv->batch_sched, ticket); client_gone = 1; break; }
             continue;
@@ -6989,7 +6992,8 @@ static void conn_thread(void *arg) {
             if (n <= 0 || (size_t)n >= sizeof cors || send_all(cfd, cors, (size_t)n) != 0) keep = 0;
         } else if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
             ink_mutex_lock(&sv->state_mu);
-            int busy = sv->in_flight > 0;
+            int cur_inf = sv->in_flight;
+            int busy = cur_inf > 0;
             ink_mutex_unlock(&sv->state_mu);
             PsionicL3Stats l3s;
             psionic_l3_get_stats(sv->l3_store, &l3s);
@@ -7073,6 +7077,20 @@ static void conn_thread(void *arg) {
                          (unsigned long long)sv->vision.tile_cache.total_misses,
                          (unsigned long long)sv->vision.tile_cache.total_evictions);
                 buf_adds(&ok, vstats);
+                int reg_inf = psionic_abort_reg_in_flight(&sv->abort_reg);
+                int live_inf = cur_inf > reg_inf ? cur_inf : reg_inf;
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+                if (h_act_slots > live_inf) live_inf = h_act_slots;
+#endif
+                int draining = psionic_abort_reg_draining(&sv->abort_reg);
+                const InkMemoryBudget *ibg_h = ink_memory_budget(sv->sess);
+                int64_t fb_gpu = (ibg_h && ibg_h->weights_mb > 0)
+                    ? ((ibg_h->weights_mb + ibg_h->kv_cache_mb + ibg_h->scratchpad_mb) * 1048576LL) : 0LL;
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char rfields[320];
+                int rn = psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
+                if (rn > 0) buf_append(&ok, rfields, (size_t)rn);
             }
             buf_adds(&ok, "}");
             if (!ok.data || send_http_json_ex(cfd, 200, "OK", cors_origin, ok.data, ok.len, ka) != 0) keep = 0;
@@ -7141,13 +7159,69 @@ static void conn_thread(void *arg) {
             buf_add_json_escaped(&si, act_bn, strlen(act_bn));
             buf_adds(&si, "\",\"model\":\"");
             buf_add_json_escaped(&si, mid, strlen(mid));
-            char si_tail[2048];
+            int live_inf = 0;
+            ink_mutex_lock(&sv->state_mu);
+            live_inf = sv->in_flight;
+            ink_mutex_unlock(&sv->state_mu);
+            int reg_inf = psionic_abort_reg_in_flight(&sv->abort_reg);
+            if (reg_inf > live_inf) live_inf = reg_inf;
+            int draining = psionic_abort_reg_draining(&sv->abort_reg);
+#if defined(INKLING_SERVE_NO_MAIN) && !defined(INKLING_SERVE_HAS_HOST_TELEMETRY)
+            int kc_hit = 0;
+            double kc_ms = 0.0;
+#elif defined(__APPLE__) && !defined(INKLING_CUDA)
+            int kc_hit = pm_last_kernel_cache_hit() ? 1 : 0;
+            double kc_ms = pm_last_compile_ms();
+#else
+            int kc_hit = pc_last_kernel_cache_hit() ? 1 : 0;
+            double kc_ms = pc_last_compile_ms();
+#endif
+            int64_t fb_gpu = (ibg && ibg->weights_mb > 0)
+                ? ((ibg->weights_mb + ibg->kv_cache_mb + ibg->scratchpad_mb) * 1048576LL) : 0LL;
+            PsionicResidencySnapshot rsnap;
+            psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+            char syb_fields[400];
+            (void)psionic_format_server_info_syb_fields_json(
+                syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+            char si_tail[2480];
             snprintf(si_tail, sizeof(si_tail),
-                     "\",\"model_family\":\"inkling2_loop\",\"max_ctx\":%d,\"max_slots\":%d,\"zdr\":%s,\"roofline\":%s}",
-                     sv->max_ctx, max_slots_now, sv->zdr_mode ? "true" : "false", rf_json);
+                     "\",\"model_family\":\"inkling2_loop\",\"max_ctx\":%d,\"max_slots\":%d,\"zdr\":%s,\"roofline\":%s%s}",
+                     sv->max_ctx, max_slots_now, sv->zdr_mode ? "true" : "false", rf_json, syb_fields);
             buf_adds(&si, si_tail);
             if (!si.data || send_http_json_ex(cfd, 200, "OK", cors_origin, si.data, si.len, ka) != 0) keep = 0;
             buf_free(&si);
+        } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/abort")) {
+            if (!psionic_peer_is_loopback(cfd)) {
+                const char *fb = "{\"error\":{\"message\":\"POST /v1/abort requires loopback client\",\"type\":\"permission_error\"}}";
+                if (send_http_json_ex(cfd, 403, "Forbidden", cors_origin, fb, strlen(fb), ka) != 0) keep = 0;
+            } else {
+                int abort_all = 0;
+                char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+                if (psionic_parse_abort_json(body.data ? body.data : "", body.len, &abort_all, target_id, sizeof(target_id)) != 0) {
+                    const char *eb = "{\"error\":{\"message\":\"invalid JSON body for /v1/abort\",\"type\":\"invalid_request_error\"}}";
+                    if (send_http_json_ex(cfd, 400, "Bad Request", cors_origin, eb, strlen(eb), ka) != 0) keep = 0;
+                } else {
+                    ink_mutex_lock(&sv->state_mu);
+                    int pre_inf = sv->in_flight;
+                    ink_mutex_unlock(&sv->state_mu);
+                    int aborted = psionic_abort_reg_trigger(&sv->abort_reg, abort_all, target_id);
+                    if (abort_all && aborted == 0 && pre_inf > 0) aborted = pre_inf;
+                    ink_mutex_lock(&sv->state_mu);
+                    int post_inf = sv->in_flight;
+                    ink_mutex_unlock(&sv->state_mu);
+                    int reg_inf = psionic_abort_reg_in_flight(&sv->abort_reg);
+                    if (reg_inf > post_inf) post_inf = reg_inf;
+                    int draining = psionic_abort_reg_draining(&sv->abort_reg);
+                    const InkMemoryBudget *ibg_a = ink_memory_budget(sv->sess);
+                    int64_t fb_gpu = (ibg_a && ibg_a->weights_mb > 0)
+                        ? ((ibg_a->weights_mb + ibg_a->kv_cache_mb + ibg_a->scratchpad_mb) * 1048576LL) : 0LL;
+                    PsionicResidencySnapshot rsnap;
+                    psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                    char abuf[512];
+                    int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+                    if (send_http_json_ex(cfd, 200, "OK", cors_origin, abuf, an > 0 ? (size_t)an : 0u, ka) != 0) keep = 0;
+                }
+            }
         } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/models")) {
             const char *mid = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
             Buf ms = {0};
@@ -7179,11 +7253,23 @@ static void conn_thread(void *arg) {
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/lora")) {
             keep = handle_lora(sv, cfd, cors_origin, body.data ? body.data : "", body.len, ka);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/completions")) {
+            char crid[PSIONIC_ABORT_REQ_ID_MAX];
+            psionic_extract_client_req_id(NULL, 0, body.data ? body.data : "", body.len, crid, sizeof(crid));
+            int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
             keep = handle_completions(sv, cfd, cors_origin, auth_hdr, salt_hdr, body.data ? body.data : "", body.len, ka, csse);
+            psionic_abort_reg_leave(&sv->abort_reg, atok);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions")) {
+            char crid[PSIONIC_ABORT_REQ_ID_MAX];
+            psionic_extract_client_req_id(NULL, 0, body.data ? body.data : "", body.len, crid, sizeof(crid));
+            int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
             keep = handle_inference(sv, cfd, 0, cors_origin, auth_hdr, salt_hdr, body.data ? body.data : "", body.len, ka, csse);
+            psionic_abort_reg_leave(&sv->abort_reg, atok);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/responses")) {
+            char crid[PSIONIC_ABORT_REQ_ID_MAX];
+            psionic_extract_client_req_id(NULL, 0, body.data ? body.data : "", body.len, crid, sizeof(crid));
+            int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
             keep = handle_inference(sv, cfd, 1, cors_origin, auth_hdr, salt_hdr, body.data ? body.data : "", body.len, ka, csse);
+            psionic_abort_reg_leave(&sv->abort_reg, atok);
         } else {
             const char *nf = "{\"error\":{\"message\":\"not found\"}}";
             if (send_http_json_ex(cfd, 404, "Not Found", cors_origin, nf, strlen(nf), ka) != 0) keep = 0;
@@ -7661,6 +7747,7 @@ int main(int argc, char **argv) {
     ink_mutex_init(&sv.sess_mu);
     ink_mutex_init(&sv.state_mu);
     ink_mutex_init(&sv.telem_mu);
+    psionic_abort_reg_init(&sv.abort_reg);
     ink_cond_init(&sv.telem_cv);
     ink_atomic_store(&sv.telemetry_clients, 0);
     ink_atomic_store(&sv.telemetry_stride, 4);

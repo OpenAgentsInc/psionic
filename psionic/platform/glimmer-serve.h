@@ -5,6 +5,8 @@
 
 #include "glimmer-metal.h"
 #include "parent-watch.h"
+#define PSIONIC_SERVE_RESIDENCY_ONLY 1
+#include "psionic-serve-security.h"
 #if defined(__has_include)
 #if __has_include("glimmer-config-gen.h")
 #define GL_HAS_COAX_CONFIG 1
@@ -1830,8 +1832,16 @@ int main(int argc, char **argv) {
         bool stream;
         bool alive;
     };
+    PsionicAbortRegistry abort_reg;
+    psionic_abort_reg_init(&abort_reg);
+    struct GlAbortGuard {
+        PsionicAbortRegistry *reg;
+        int tok;
+        GlAbortGuard(PsionicAbortRegistry *r, const char *crid) : reg(r), tok(psionic_abort_reg_enter(r, nullptr, crid, nullptr)) {}
+        ~GlAbortGuard() { psionic_abort_reg_leave(reg, tok); }
+    };
     auto prefill_ping = [](int done, int total, void *vctx) -> int {
-        if (g_gl_stop) return 1;
+        if (g_gl_stop || psionic_abort_tls_should_abort()) return 1;
         PrefillPingCtx *ctx = (PrefillPingCtx *)vctx;
         if (!ctx->stream) return 0;
         char note[128];
@@ -1874,15 +1884,54 @@ int main(int argc, char **argv) {
             if (method == "GET" && (path == "/health" || path == "/v1/health")) {
                 GlMetalInfo info;
                 gl_metal_info(eng, &info);
+                int live_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char rfields[320];
+                (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
                 std::string esc_model;
                 glj_escape(esc_model, model_id);
-                char hbuf[512];
+                char hbuf[896];
                 snprintf(hbuf, sizeof(hbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"model\":\"%s\",\"model_id\":\"%s\","
-                    "\"dflash_ready\":%s,\"draft_k\":%d,\"max_ctx\":%d,\"max_slots\":1}",
+                    "\"dflash_ready\":%s,\"draft_k\":%d,\"max_ctx\":%d,\"max_slots\":1%s}",
                     esc_model.c_str(), esc_model.c_str(),
-                    info.dflash_ready ? "true" : "false", info.draft_k, info.max_seq);
+                    info.dflash_ready ? "true" : "false", info.draft_k, info.max_seq, rfields);
                 gl_http_send_json(cfd, 200, "OK", hbuf);
+                close(cfd);
+                return;
+            }
+
+            if (method == "POST" && path == "/v1/abort") {
+                if (!psionic_peer_is_loopback(cfd)) {
+                    gl_http_send_json(cfd, 403, "Forbidden",
+                        "{\"error\":{\"message\":\"POST /v1/abort requires loopback client\",\"type\":\"permission_error\"}}");
+                    close(cfd);
+                    return;
+                }
+                int abort_all = 0;
+                char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+                if (psionic_parse_abort_json(body.data(), body.size(), &abort_all, target_id, sizeof(target_id)) != 0) {
+                    gl_http_send_json(cfd, 400, "Bad Request",
+                        "{\"error\":{\"message\":\"invalid JSON body for /v1/abort\",\"type\":\"invalid_request_error\"}}");
+                    close(cfd);
+                    return;
+                }
+                int pre_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int aborted = psionic_abort_reg_trigger(&abort_reg, abort_all, target_id);
+                if (abort_all && aborted == 0 && pre_inf > 0) aborted = pre_inf;
+                int post_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                GlMetalInfo info;
+                gl_metal_info(eng, &info);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char abuf[512];
+                int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+                gl_http_send_json(cfd, 200, "OK", std::string(abuf, an > 0 ? (size_t)an : 0u));
                 close(cfd);
                 return;
             }
@@ -1893,14 +1942,26 @@ int main(int argc, char **argv) {
 #if defined(__APPLE__)
                 const char *bk_str = "psionic-metal";
                 const char *act_bk = "metal";
+                int kc_hit = pm_last_kernel_cache_hit() ? 1 : 0;
+                double kc_ms = pm_last_compile_ms();
 #else
                 const char *bk_str = "psionic-cuda";
                 const char *act_bk = "cuda";
+                int kc_hit = pc_last_kernel_cache_hit() ? 1 : 0;
+                double kc_ms = pc_last_compile_ms();
 #endif
-                int64_t alloc_mb = (info.weights_bytes + info.state_bytes) / (1024LL * 1024LL);
+                int live_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char syb_fields[400];
+                (void)psionic_format_server_info_syb_fields_json(
+                    syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+                int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);
                 std::string esc_model;
                 glj_escape(esc_model, model_id);
-                char pbuf[4096];
+                char pbuf[4608];
                 snprintf(pbuf, sizeof(pbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-glimmer-v1\","
                     "\"backend\":\"%s\",\"active_backend\":\"%s\","
@@ -1920,7 +1981,7 @@ int main(int argc, char **argv) {
                     "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s},"
                     "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
                     "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
-                    "\"evictions\":%llu,\"num_retractions_total\":0}}",
+                    "\"evictions\":%llu,\"num_retractions_total\":0}%s}",
                     bk_str, act_bk, esc_model.c_str(), esc_model.c_str(),
                     info.max_seq, info.dflash_ready ? "true" : "false", info.draft_k,
                     info.vision_ready ? "true" : "false",
@@ -1931,7 +1992,8 @@ int main(int argc, char **argv) {
                     info.dflash_ready ? "true" : "false",
                     (unsigned long long)cache_dev_hits.load(std::memory_order_relaxed),
                     (unsigned long long)cache_dev_toks.load(std::memory_order_relaxed),
-                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed));
+                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed),
+                    syb_fields);
                 gl_http_send_json(cfd, 200, "OK", pbuf);
                 close(cfd);
                 return;
@@ -2082,8 +2144,16 @@ int main(int argc, char **argv) {
                 int cached_hit = 0;
                 char perr[256] = {0};
                 int frc = 0;
+                char crid_pw[PSIONIC_ABORT_REQ_ID_MAX];
+                psionic_extract_client_req_id(nullptr, 0, body.data(), body.size(), crid_pw, sizeof(crid_pw));
+                GlAbortGuard pw_guard(&abort_reg, crid_pw);
                 {
                     std::lock_guard<std::mutex> lock(infer_mu);
+                    if (psionic_abort_tls_should_abort()) {
+                        gl_http_send_json(cfd, 499, "Client Closed Request", "{\"ok\":false,\"error\":\"aborted\"}");
+                        close(cfd);
+                        return;
+                    }
                     if (!cached_tokens.empty()) {
                         size_t max_lcp = std::min(cached_tokens.size(), prompt_toks.size());
                         size_t lcp = 0;
@@ -2471,7 +2541,14 @@ int main(int argc, char **argv) {
                     return;
                 }
 
+                char crid[PSIONIC_ABORT_REQ_ID_MAX];
+                psionic_extract_client_req_id(nullptr, 0, body.data(), body.size(), crid, sizeof(crid));
+                GlAbortGuard chat_guard(&abort_reg, crid);
                 std::lock_guard<std::mutex> lock(infer_mu);
+                if (psionic_abort_tls_should_abort()) {
+                    close(cfd);
+                    return;
+                }
 
                 size_t max_match = (max_tokens == 0) ? prompt_toks.size() : (prompt_toks.size() - 1);
                 int cached_hit = 0;
@@ -2513,6 +2590,7 @@ int main(int argc, char **argv) {
                 em.client_fd = cfd;
                 em.stream = stream;
                 em.req_id = "chatcmpl-gl-" + std::to_string(rnum);
+                psionic_abort_tls_set_req_id(em.req_id.c_str());
                 em.model_name = req_model;
                 em.created = (long)time(nullptr);
                 em.schemas = &req_schemas;
@@ -2617,7 +2695,7 @@ int main(int argc, char **argv) {
                     if (em.on_token(cur_tok, eng)) {
                         finish_reason = "stop";
                     } else {
-                        while (em.completion_tokens < max_tokens && !g_gl_stop && gl_metal_pos(eng) + 1 < cfg.max_seq) {
+                        while (em.completion_tokens < max_tokens && !g_gl_stop && !psionic_abort_tls_should_abort() && gl_metal_pos(eng) + 1 < cfg.max_seq) {
                             int rem = max_tokens - em.completion_tokens;
                             uint32_t out_toks[128] = {0};
                             int acc = 0;

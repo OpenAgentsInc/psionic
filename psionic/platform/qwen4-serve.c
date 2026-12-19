@@ -232,6 +232,7 @@ static int64_t wall_epoch_ms(void) {
 
 /* Non-blocking socket peer-disconnect probe (< 1 us): returns 1 if peer closed/reset, 0 if still open. */
 static int q4_sock_disconnected(int fd) {
+    if (psionic_abort_tls_should_abort()) return 1;
     if (fd < 0) return 1;
 #ifdef _WIN32
     WSAPOLLFD pfd;
@@ -1326,6 +1327,7 @@ struct ServerState {
     Q4AtomicI64           last_c1_milli_tok_s;
     Q4AtomicI64           last_spec_accept_milli;
     PsionicRooflineHwProfile roofline_hw;
+    PsionicAbortRegistry  abort_reg;
     struct {
         int      valid;
         int      pos;
@@ -5288,6 +5290,61 @@ static void write_capture_trace_line(ServerState *sv,
 
 /* ---- HTTP Endpoints: Lock-Free /health & /v1/models, /v1/chat/completions, /v1/responses ---- */
 
+static int q4_compute_live_in_flight(ServerState *sv) {
+    int reg_inf = psionic_abort_reg_in_flight(&sv->abort_reg);
+    int busy = q4_atomic_load_int(&sv->engine_busy);
+    int mu_held = q4_atomic_load_int(&sv->sv_mu_held);
+    int act_sl = 0, q_reqs = 0;
+#ifdef QWEN4_HAS_BATCH_SCHEDULER
+    if (sv->batch_sched) {
+        ps_batch_stats(sv->batch_sched, &act_sl, &q_reqs, NULL);
+    }
+#endif
+    int sched_inf = act_sl + q_reqs;
+    int inf = reg_inf > sched_inf ? reg_inf : sched_inf;
+    if (inf == 0 && (busy || mu_held)) inf = 1;
+    return inf;
+}
+
+static void q4_kernel_cache_telemetry(int *out_hit, double *out_compile_ms) {
+#if defined(QWEN4_SERVE_NO_MAIN) && !defined(QWEN4_SERVE_HAS_HOST_TELEMETRY)
+    if (out_hit) *out_hit = 0;
+    if (out_compile_ms) *out_compile_ms = 0.0;
+#elif defined(__APPLE__) && !defined(QWEN4_CUDA)
+    if (out_hit) *out_hit = pm_last_kernel_cache_hit() ? 1 : 0;
+    if (out_compile_ms) *out_compile_ms = pm_last_compile_ms();
+#else
+    if (out_hit) *out_hit = pc_last_kernel_cache_hit() ? 1 : 0;
+    if (out_compile_ms) *out_compile_ms = pc_last_compile_ms();
+#endif
+}
+
+static void handle_abort(ServerState *sv, int fd, const char *body, size_t body_len) {
+    if (!psionic_peer_is_loopback(fd)) {
+        send_error_json(fd, 403, "Forbidden", "POST /v1/abort requires loopback client");
+        return;
+    }
+    int abort_all = 0;
+    char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+    if (psionic_parse_abort_json(body, body_len, &abort_all, target_id, sizeof(target_id)) != 0) {
+        send_error_json(fd, 400, "Bad Request", "invalid JSON body for /v1/abort");
+        return;
+    }
+    int pre_inf = q4_compute_live_in_flight(sv);
+    int aborted = psionic_abort_reg_trigger(&sv->abort_reg, abort_all, target_id);
+    if (abort_all && aborted == 0 && pre_inf > 0) {
+        aborted = pre_inf;
+    }
+    int post_inf = q4_compute_live_in_flight(sv);
+    int draining = psionic_abort_reg_draining(&sv->abort_reg);
+    int64_t alloc_bytes = q4_atomic_load_i64(&sv->allocated_mb) * 1048576LL;
+    PsionicResidencySnapshot rsnap;
+    psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, alloc_bytes, &rsnap);
+    char out[512];
+    int n = psionic_format_abort_response_json(out, sizeof(out), aborted, post_inf, draining, &rsnap);
+    send_json_resp(fd, 200, "OK", out, n > 0 ? (size_t)n : 0u);
+}
+
 static void handle_health(ServerState *sv, int fd) {
     Buf b = {0};
     int busy = q4_atomic_load_int(&sv->engine_busy);
@@ -5446,6 +5503,15 @@ static void handle_health(ServerState *sv, int fd) {
             buf_add(&b, cbuf.data, cbuf.len);
         }
         ps_jbuf_free(&cbuf);
+    }
+    {
+        int live_inf = q4_compute_live_in_flight(sv);
+        int draining = psionic_abort_reg_draining(&sv->abort_reg);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, alloc_mb * 1048576LL, &rsnap);
+        char rfields[320];
+        int rn = psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
+        if (rn > 0) buf_add(&b, rfields, (size_t)rn);
     }
     buf_adds(&b, "}");
     send_json_resp(fd, 200, "OK", b.data, b.len);
@@ -6210,22 +6276,24 @@ static void q4_ensure_server_roofline_hw(ServerState *sv) {
 }
 
 static void handle_props(ServerState *sv, int fd) {
-    q4_mutex_lock(&sv->mu);
+    int got_lock = q4_mutex_trylock(&sv->mu);
     Buf b = {0};
     const Qwen4EngineBudget *bg = qwen4_session_budget(sv->sess);
     const char *bn = qwen4_backend_name(sv->sess);
     const char *act_bn = q4_active_backend_str(bn);
     int is_cuda = (bn && strcmp(bn, "psionic-cuda") == 0);
-    int max_ctx_now = qwen4_session_max_ctx(sv->sess);
+    int max_ctx_now = sv->max_ctx > 0 ? sv->max_ctx : qwen4_session_max_ctx(sv->sess);
     int slots_now = sv->max_slots > 0 ? sv->max_slots : 1;
     int pfx_slots = sv->prefix_slots > 0 ? sv->prefix_slots : 0;
-    int mtp_on = qwen4_session_mtp_ready(sv->sess) ? 1 : 0;
+    int mtp_on = sv->mtp_ready ? 1 : (got_lock && qwen4_session_mtp_ready(sv->sess) ? 1 : 0);
     int df_on = qwen4_session_dflash_ready(sv->sess) ? 1 : 0;
-    int vis_on = qwen4_session_vision_ready(sv->sess) ? 1 : 0;
-    int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
-    int64_t ple_mb = bg ? bg->ple_mmap_mb : 0;
-    const char *lora_id = qwen4_session_active_lora_id(sv->sess);
-    const char *lora_path = qwen4_session_active_lora_path(sv->sess);
+    int vis_on = sv->vision_ready ? 1 : (got_lock && qwen4_session_vision_ready(sv->sess) ? 1 : 0);
+    int64_t alloc_mb = got_lock
+        ? (qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL))
+        : q4_atomic_load_i64(&sv->allocated_mb);
+    int64_t ple_mb = bg ? bg->ple_mmap_mb : sv->ple_mmap_mb;
+    const char *lora_id = got_lock ? qwen4_session_active_lora_id(sv->sess) : NULL;
+    const char *lora_path = got_lock ? qwen4_session_active_lora_path(sv->sess) : NULL;
     coax_t_Qwen4MemEstimate est = compute_session_mem_estimate(sv->sess);
     Qwen4PrefixPoolStats pps;
     memset(&pps, 0, sizeof(pps));
@@ -6325,7 +6393,7 @@ static void handle_props(ServerState *sv, int fd) {
                  ",\"full_vocab_d2h_count\":%" PRIu64
                  ",\"cache_stats\":{\"device_hits\":%" PRId64 ",\"host_hits\":%" PRId64 ",\"l3_hits\":%" PRId64
                  ",\"device_tokens\":%" PRId64 ",\"host_tokens\":%" PRId64 ",\"l3_tokens\":%" PRId64
-                 ",\"evictions\":%" PRId64 ",\"num_retractions_total\":%" PRId64 "}}",
+                 ",\"evictions\":%" PRId64 ",\"num_retractions_total\":%" PRId64 "}",
              slots_now,
              sv->supports_tools ? "true" : "false",
              sv->zdr_mode ? "true" : "false",
@@ -6348,7 +6416,21 @@ static void handle_props(ServerState *sv, int fd) {
              roofline_json,
              sv->sess ? qwen4_session_full_vocab_d2h_count(sv->sess) : 0ULL,
              dev_hits, host_hits, l3_hits, dev_toks, host_toks, l3_toks, evicts, retr_tot);
-    q4_mutex_unlock(&sv->mu);
+    if (got_lock) q4_mutex_unlock(&sv->mu);
+    {
+        int live_inf = q4_compute_live_in_flight(sv);
+        int draining = psionic_abort_reg_draining(&sv->abort_reg);
+        int kc_hit = 0;
+        double kc_ms = 0.0;
+        q4_kernel_cache_telemetry(&kc_hit, &kc_ms);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, alloc_mb * 1048576LL, &rsnap);
+        char syb_fields[400];
+        int sn = psionic_format_server_info_syb_fields_json(
+            syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+        if (sn > 0) buf_add(&b, syb_fields, (size_t)sn);
+    }
+    buf_adds(&b, "}");
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -7475,9 +7557,11 @@ static void q4_reclaim_aborted_slot(ServerState *sv, int sl, int64_t ttl_ms) {
 }
 
 typedef struct {
-    PsBatchScheduler *sched;
-    int64_t           req_id;
-    int               aborted;
+    PsBatchScheduler     *sched;
+    int64_t               req_id;
+    PsionicAbortRegistry *abort_reg;
+    uint64_t              abort_epoch;
+    int                   aborted;
 } BatchSlotPrefillCtx;
 
 static int on_batch_slot_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
@@ -7486,7 +7570,9 @@ static int on_batch_slot_prefill_progress(void *vctx, int done_tokens, int total
     (void)elapsed_ms;
     BatchSlotPrefillCtx *ctx = (BatchSlotPrefillCtx *)vctx;
     if (!ctx) return 0;
-    if (ctx->aborted || ps_batch_is_aborted(ctx->sched, ctx->req_id)) {
+    if (ctx->aborted ||
+        (ctx->abort_reg && psionic_atomic_load_u64(&ctx->abort_reg->abort_all_epoch) != ctx->abort_epoch) ||
+        ps_batch_is_aborted(ctx->sched, ctx->req_id)) {
         ctx->aborted = 1;
         return 1;
     }
@@ -8271,7 +8357,13 @@ static void q4_batch_worker_step(ServerState *sv) {
         int end_pos = it->pos + it->count;
         int prc = 0;
         int saved_turn_snap = 0;
-        BatchSlotPrefillCtx bctx = { sv->batch_sched, it->req_id, 0 };
+        BatchSlotPrefillCtx bctx = {
+            sv->batch_sched,
+            it->req_id,
+            &sv->abort_reg,
+            psionic_atomic_load_u64(&sv->abort_reg.abort_all_epoch),
+            0
+        };
         if (cur_pos < end_pos) {
             qwen4_set_prefill_progress_cb(ss, on_batch_slot_prefill_progress, &bctx);
             int64_t t_pf_ns0 = ps_batch_now_ns();
@@ -8431,6 +8523,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
     } else {
         snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_responses ? "resp" : "chatcmpl", seq);
     }
+    psionic_abort_tls_set_req_id(req_id);
 
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
     int has_tools = (tools_buf->len > 0) ? 1 : 0;
@@ -9681,6 +9774,7 @@ static void handle_inference(ServerState *sv, int fd,
     } else {
         snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_responses ? "resp" : "chatcmpl", seq);
     }
+    psionic_abort_tls_set_req_id(req_id);
 
     if (pp.n_ids + 4 >= qwen4_session_max_ctx(sv->sess)) {
         q4_cd_free(&cd_ctx);
@@ -11164,9 +11258,15 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
     }
     int prefilled = 0;
     int pf_rc = 0;
-    if (cached < target_toks) {
+    if (q4_sock_disconnected(fd)) {
+        pf_rc = QWEN4_PREFILL_ABORTED;
+    } else if (cached < target_toks) {
         prefilled = target_toks - cached;
+        SsePrefillCtx prewarm_pf_ctx = { fd, 0, 0, target_toks, cached, "" };
+        qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &prewarm_pf_ctx);
         pf_rc = qwen4_prefill(sv->sess, pp.ids + cached, prefilled, 1);
+        qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
+        if (prewarm_pf_ctx.aborted) pf_rc = QWEN4_PREFILL_ABORTED;
         if (pf_rc == 0) {
             qwen4_prefix_save(sv->sess, pp.ids, target_toks);
         }
@@ -11178,7 +11278,12 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, target_toks);
     }
     char prewarm_err[384] = {0};
-    if (pf_rc != 0) {
+    if (pf_rc == QWEN4_PREFILL_ABORTED) {
+        q4_reset_slot_session(sv, sv->sess);
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
+        snprintf(prewarm_err, sizeof(prewarm_err), "prefix prewarm aborted");
+    } else if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
         snprintf(prewarm_err, sizeof(prewarm_err), "%s", (se && se[0]) ? se : "prefix prewarm prefill failed");
         q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
@@ -13119,9 +13224,21 @@ static void handle_oaci_inference(ServerState *sv, int fd,
     uint64_t oaci_seq = ++sv->req_seq;
     const Qwen4Tokenizer *tk_stop = qwen4_session_tokenizer(sv->sess);
 
+    {
+        char oaci_rid[80] = {0};
+        if (inner.request_id_len > 0 && (size_t)inner.request_id_len < sizeof(oaci_rid)) {
+            memcpy(oaci_rid, inner.request_id.e, (size_t)inner.request_id_len);
+            oaci_rid[inner.request_id_len] = '\0';
+            psionic_abort_tls_set_req_id(oaci_rid);
+        }
+    }
+    SsePrefillCtx oaci_pf_ctx = { fd, 0, 0, pp.n_ids, 0, "" };
+    qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &oaci_pf_ctx);
     int oaci_pf_rc = (pp.ov_embd && pp.ov_mask && pp.mrope)
                    ? qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1)
                    : q4_exec_prefill(sv, pp.ids, pp.n_ids, 1, oaci_seq);
+    qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
+    if (oaci_pf_ctx.aborted) oaci_pf_rc = QWEN4_PREFILL_ABORTED;
     if (gen_ids && oaci_pf_rc == 0) {
         inf_ok = 1;
         Qwen4SampleParams sp;
@@ -13133,6 +13250,10 @@ static void handle_oaci_inference(ServerState *sv, int fd,
         int vocab_sz = qwen4_session_vocab_size(sv->sess);
 
         for (int g = 0; g < gen_cap; g++) {
+            if (q4_sock_disconnected(fd)) {
+                finish_code = 0;
+                break;
+            }
             sp.recent_tokens = gen_ids;
             sp.n_recent_tokens = n_gen;
             int32_t tok = qwen4_sample(sv->sess, &sp, &local_rng);
@@ -13623,6 +13744,7 @@ static void handle_completions(ServerState *sv, int fd,
     int64_t created = (int64_t)time(NULL);
     char req_id[64];
     snprintf(req_id, sizeof(req_id), "cmpl-%" PRIu64, seq);
+    psionic_abort_tls_set_req_id(req_id);
     const char *model = (creq.model && creq.model[0]) ? creq.model : sv->model_id;
 
     double t_req0 = now_ms();
@@ -13685,16 +13807,22 @@ static void handle_completions(ServerState *sv, int fd,
         if (creq.cache_prompt) {
             cached = qwen4_prefix_restore(sv->sess, ids, n_prompt);
         }
+        SsePrefillCtx comp_pf_ctx = { fd, 0, 0, n_prompt, cached, "" };
         if (cached < n_prompt) {
             if (cached == 0) qwen4_session_reset(sv->sess);
+            qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &comp_pf_ctx);
             pf_rc = q4_exec_prefill(sv, ids + cached, n_prompt - cached, 1, seq);
+            qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
         } else if (cached == n_prompt && !qwen4_logits(sv->sess)) {
             qwen4_session_reset(sv->sess);
             cached = 0;
+            qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &comp_pf_ctx);
             pf_rc = q4_exec_prefill(sv, ids, n_prompt, 1, seq);
+            qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
         } else {
             pf_rc = qwen4_session_drain_load_fence(sv->sess);
         }
+        if (comp_pf_ctx.aborted) pf_rc = QWEN4_PREFILL_ABORTED;
         if (pf_rc == 0 && creq.cache_prompt) {
             qwen4_prefix_save(sv->sess, ids, n_prompt);
         }
@@ -13716,6 +13844,21 @@ static void handle_completions(ServerState *sv, int fd,
                 ps_jbuf_free(&ev);
             }
         }
+    }
+
+    if (pf_rc == QWEN4_PREFILL_ABORTED) {
+        q4_reset_slot_session(sv, sv->sess);
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        free(lps);
+        ps_jbuf_free(&full_text);
+        free(ids);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        return;
     }
 
     if (pf_rc != 0) {
@@ -14025,17 +14168,31 @@ static void handle_client(ServerState *sv, int fd) {
         handle_props(sv, fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         handle_models(sv, fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/abort") == 0) {
+        handle_abort(sv, fd, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0) {
         handle_lora(sv, fd, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/qualify") == 0) {
         handle_qualify(sv, fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/completions") == 0) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, req.data + hdr_end, clen, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_completions(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, req.data + hdr_end, clen, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/responses") == 0 || strcmp(path, "/responses") == 0)) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, req.data + hdr_end, clen, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/responses/compact") == 0 || strcmp(path, "/responses/compact") == 0)) {
         handle_responses_compact(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
@@ -14045,13 +14202,25 @@ static void handle_client(ServerState *sv, int fd) {
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/oaci/keys") == 0) {
         handle_oaci_keys(sv, fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/oaci/chat/completions") == 0) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, NULL, 0, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_oaci_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/oaci/completions") == 0) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, NULL, 0, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_oaci_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
 #endif
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
+        char crid[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(req.data, hdr_end, req.data + hdr_end, clen, crid, sizeof(crid));
+        int atok = psionic_abort_reg_enter(&sv->abort_reg, NULL, crid, NULL);
         handle_prefix_prewarm(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
+        psionic_abort_reg_leave(&sv->abort_reg, atok);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/corpus/add") == 0 || strcmp(path, "/add_external_corpus") == 0)) {
         handle_corpus_add(sv, fd, req.data + hdr_end, clen);
@@ -14146,6 +14315,7 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     q4_mutex_init(&sv->capture_mu);
     q4_mutex_init(&sv->vis_cache_mu);
     q4_mutex_init(&sv->corpus_mu);
+    psionic_abort_reg_init(&sv->abort_reg);
     q4_resp_store_init(&sv->resp_store, 0, Q4_RESP_STORE_DEFAULT_MIB);
 #ifdef _WIN32
     InitializeConditionVariable(&sv->corpus_cv);

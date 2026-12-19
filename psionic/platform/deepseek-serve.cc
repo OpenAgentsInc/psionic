@@ -17,6 +17,9 @@
 #include <sys/sysctl.h>
 #endif
 
+#define PSIONIC_SERVE_RESIDENCY_ONLY 1
+#include "psionic-serve-security.h"
+
 static volatile sig_atomic_t g_ds_stop = 0;
 static void ds_on_signal(int sig) { (void)sig; g_ds_stop = 1; }
 
@@ -27,6 +30,7 @@ static double ds_mono_ms(void) {
 }
 
 static bool ds_socket_disconnected(int fd, int wait_ms) {
+    if (psionic_abort_tls_should_abort()) return true;
     if (fd < 0) return false;
     struct pollfd pfd;
     pfd.fd = fd;
@@ -413,6 +417,10 @@ struct DsServerCtx {
     std::string model_defaults_json = "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
     std::atomic<uint64_t> gpu_step_heartbeat{0};
     std::atomic<bool> shutting_down{false};
+    std::atomic<int> gpu_busy{0};
+    std::atomic<size_t> cached_gpu_weight_bytes{0};
+    std::atomic<size_t> cached_gpu_total_alloc_bytes{0};
+    PsionicAbortRegistry abort_reg;
 
     int role = DS_ROLE_COLOCATED;
     std::string prefill_peer;
@@ -694,6 +702,16 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
         : 0ULL;
 
     pthread_mutex_lock(&srv.gpu_mu);
+    if (psionic_abort_tls_should_abort()) {
+        srv.aborted_requests++;
+        pthread_mutex_unlock(&srv.gpu_mu);
+        return;
+    }
+    srv.gpu_busy.store(1, std::memory_order_release);
+    struct DsGpuBusyGuard {
+        std::atomic<int> &flag;
+        ~DsGpuBusyGuard() { flag.store(0, std::memory_order_release); }
+    } gpu_busy_guard{srv.gpu_busy};
 
 #if defined(__linux__)
     if (srv.is_pp4 && !srv.ring.ring_verified) {
@@ -996,6 +1014,7 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     DsV41StreamState sstate;
     char req_id_buf[64];
     snprintf(req_id_buf, sizeof(req_id_buf), "chatcmpl-ds5-%llu", (unsigned long long)req_seq_no);
+    psionic_abort_tls_set_req_id(req_id_buf);
     sstate.init(is_stream ? fd : -1, is_stream, req_id_buf, (long)time(NULL), srv.model_id, enable_thinking);
     if (is_stream) sstate.emit_initial_role();
 
@@ -1796,9 +1815,17 @@ static bool ds_resolve_model_defaults(
 }
 
 static void ds_handle_server_info(DsServerCtx &s, int cfd) {
-    pthread_mutex_lock(&s.gpu_mu);
+    bool got_lock = (pthread_mutex_trylock(&s.gpu_mu) == 0);
     DsEngineStats est;
-    ds_engine_stats(s.eng, &est);
+    memset(&est, 0, sizeof(est));
+    if (got_lock) {
+        ds_engine_stats(s.eng, &est);
+        s.cached_gpu_weight_bytes.store(est.gpu_weight_bytes, std::memory_order_relaxed);
+        s.cached_gpu_total_alloc_bytes.store(est.gpu_total_alloc_bytes, std::memory_order_relaxed);
+    } else {
+        est.gpu_weight_bytes = s.cached_gpu_weight_bytes.load(std::memory_order_relaxed);
+        est.gpu_total_alloc_bytes = s.cached_gpu_total_alloc_bytes.load(std::memory_order_relaxed);
+    }
     DsServerInfoFields f;
     f.engine_build = "psionic-deepseek-v41";
     f.backend = ds_backend_name();
@@ -1819,12 +1846,33 @@ static void ds_handle_server_info(DsServerCtx &s, int cfd) {
     f.estimated_device_inf_mb = f.gpu_allocated_mb;
     f.estimated_host_inf_mb = 0;
     f.model_defaults_json = s.model_defaults_json;
-    f.device_hits = s.prefix_cache_hits;
-    f.device_tokens = s.prefix_cache_tokens;
-    f.evictions = s.prefix_evictions;
-    f.num_retractions_total = s.num_retractions_total;
+    f.device_hits = got_lock ? s.prefix_cache_hits : 0;
+    f.device_tokens = got_lock ? s.prefix_cache_tokens : 0;
+    f.evictions = got_lock ? s.prefix_evictions : 0;
+    f.num_retractions_total = got_lock ? s.num_retractions_total : 0;
     std::string body = ds_format_server_info_json(f);
-    pthread_mutex_unlock(&s.gpu_mu);
+    if (got_lock) pthread_mutex_unlock(&s.gpu_mu);
+
+    int live_inf = psionic_abort_reg_in_flight(&s.abort_reg);
+    if (live_inf == 0 && s.gpu_busy.load(std::memory_order_acquire) != 0) live_inf = 1;
+    int draining = psionic_abort_reg_draining(&s.abort_reg);
+#if defined(__APPLE__)
+    int kc_hit = pm_last_kernel_cache_hit() ? 1 : 0;
+    double kc_ms = pm_last_compile_ms();
+#else
+    int kc_hit = pc_last_kernel_cache_hit() ? 1 : 0;
+    double kc_ms = pc_last_compile_ms();
+#endif
+    PsionicResidencySnapshot rsnap;
+    psionic_sample_residency_with_peak(&s.abort_reg.peak_footprint_bytes, (int64_t)est.gpu_total_alloc_bytes, &rsnap);
+    char syb_fields[400];
+    int sn = psionic_format_server_info_syb_fields_json(
+        syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+    if (sn > 0 && !body.empty() && body.back() == '}') {
+        body.pop_back();
+        body.append(syb_fields, (size_t)sn);
+        body.push_back('}');
+    }
     ds_http_send_json(cfd, 200, "OK", body);
 }
 
@@ -2409,6 +2457,14 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&pw_ctx.mu);
     psionic_parent_watch_set_listener(&parent_watch, listen_fd, host, port);
 
+    psionic_abort_reg_init(&srv.abort_reg);
+    {
+        DsEngineStats init_est;
+        memset(&init_est, 0, sizeof(init_est));
+        ds_engine_stats(srv.eng, &init_est);
+        srv.cached_gpu_weight_bytes.store(init_est.gpu_weight_bytes, std::memory_order_relaxed);
+        srv.cached_gpu_total_alloc_bytes.store(init_est.gpu_total_alloc_bytes, std::memory_order_relaxed);
+    }
     printf("psionic-deepseek-serve listening on http://%s:%d (backend=%s, vocab=%d, model=%s, zdr=%d, dspark=%d)\n",
            host, port, ds_backend_name(), srv.tok.vocab_size, srv.model_id.c_str(),
            srv.zdr_mode ? 1 : 0, srv.dspark_enabled ? 1 : 0);
@@ -2428,19 +2484,35 @@ int main(int argc, char **argv) {
             DsHttpRequest req;
             if (ds_http_read_request(cfd, req)) {
                 if (req.method == "GET" && req.path == "/health") {
-                    pthread_mutex_lock(&s.gpu_mu);
+                    bool got_lock = (pthread_mutex_trylock(&s.gpu_mu) == 0);
                     DsEngineStats est;
-                    ds_engine_stats(s.eng, &est);
+                    memset(&est, 0, sizeof(est));
                     bool healthy = true;
+                    if (got_lock) {
+                        ds_engine_stats(s.eng, &est);
+                        s.cached_gpu_weight_bytes.store(est.gpu_weight_bytes, std::memory_order_relaxed);
+                        s.cached_gpu_total_alloc_bytes.store(est.gpu_total_alloc_bytes, std::memory_order_relaxed);
 #if defined(__linux__)
-                    if (s.is_pp4 && !s.ring.ring_verified) {
-                        (void)s.ring.connect_and_attest_ring(3000);
-                    }
-                    if (s.is_pp4 && !s.ring.ring_verified) healthy = false;
+                        if (s.is_pp4 && !s.ring.ring_verified) {
+                            (void)s.ring.connect_and_attest_ring(3000);
+                        }
+                        if (s.is_pp4 && !s.ring.ring_verified) healthy = false;
 #endif
+                    } else {
+                        est.gpu_weight_bytes = s.cached_gpu_weight_bytes.load(std::memory_order_relaxed);
+                        est.gpu_total_alloc_bytes = s.cached_gpu_total_alloc_bytes.load(std::memory_order_relaxed);
+                    }
                     uint64_t tot_hm = est.hot_cache_hits + est.hot_cache_misses;
                     double hit_rate = tot_hm > 0 ? ((double)est.hot_cache_hits / (double)tot_hm) : 1.0;
-                    char hbuf[1280];
+                    int live_inf = psionic_abort_reg_in_flight(&s.abort_reg);
+                    if (live_inf == 0 && s.gpu_busy.load(std::memory_order_acquire) != 0) live_inf = 1;
+                    int draining = psionic_abort_reg_draining(&s.abort_reg);
+                    PsionicResidencySnapshot rsnap;
+                    psionic_sample_residency_with_peak(
+                        &s.abort_reg.peak_footprint_bytes, (int64_t)est.gpu_total_alloc_bytes, &rsnap);
+                    char rfields[320];
+                    (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
+                    char hbuf[1600];
                     snprintf(hbuf, sizeof(hbuf),
                              "{\"status\":\"%s\",\"backend\":\"%s\",\"role\":\"%s\",\"vocab\":%d,"
                              "\"model_id\":\"%s\",\"model_family\":\"%s\",\"quant_profile\":\"%s\","
@@ -2451,7 +2523,7 @@ int main(int argc, char **argv) {
                              "\"prefix_cache_hits\":%llu,\"pd_handoffs_ok\":%llu,\"pd_handoffs_refused\":%llu,"
                              "\"zdr_sweeps\":%llu,\"dspark_drafted\":%llu,\"dspark_accepted\":%llu,"
                              "\"last_abort_ms\":%.3f,\"hot_cache_hits\":%llu,\"hot_cache_misses\":%llu,"
-                             "\"hot_cache_hit_rate\":%.4f}",
+                             "\"hot_cache_hit_rate\":%.4f%s}",
                              healthy ? "ok" : "tee_pipeline_unverified",
                              ds_backend_name(), ds_role_name(s.role), s.tok.vocab_size,
                              s.model_id.c_str(),
@@ -2462,19 +2534,20 @@ int main(int argc, char **argv) {
                              s.dspark_enabled ? "true" : "false",
                              s.merkle_hex.c_str(),
                              est.gpu_weight_bytes, est.gpu_total_alloc_bytes,
-                             (unsigned long long)s.completed_requests,
-                             (unsigned long long)s.aborted_requests,
-                             (unsigned long long)s.prefix_cache_hits,
-                             (unsigned long long)s.pd_handoffs_ok,
-                             (unsigned long long)s.pd_handoffs_refused,
-                             (unsigned long long)s.zdr_sweeps,
-                             (unsigned long long)s.dspark_drafted,
-                             (unsigned long long)s.dspark_accepted,
-                             s.last_abort_ms,
+                             (unsigned long long)(got_lock ? s.completed_requests : 0ULL),
+                             (unsigned long long)(got_lock ? s.aborted_requests : 0ULL),
+                             (unsigned long long)(got_lock ? s.prefix_cache_hits : 0ULL),
+                             (unsigned long long)(got_lock ? s.pd_handoffs_ok : 0ULL),
+                             (unsigned long long)(got_lock ? s.pd_handoffs_refused : 0ULL),
+                             (unsigned long long)(got_lock ? s.zdr_sweeps : 0ULL),
+                             (unsigned long long)(got_lock ? s.dspark_drafted : 0ULL),
+                             (unsigned long long)(got_lock ? s.dspark_accepted : 0ULL),
+                             got_lock ? s.last_abort_ms : 0.0,
                              (unsigned long long)est.hot_cache_hits,
                              (unsigned long long)est.hot_cache_misses,
-                             hit_rate);
-                    pthread_mutex_unlock(&s.gpu_mu);
+                             hit_rate,
+                             rfields);
+                    if (got_lock) pthread_mutex_unlock(&s.gpu_mu);
                     ds_http_send_json(cfd, healthy ? 200 : 503, healthy ? "OK" : "Service Unavailable", hbuf);
                 } else if (req.method == "GET" &&
                            (req.path == "/server_info" || req.path == "/get_server_info" || req.path == "/props")) {
@@ -2554,8 +2627,39 @@ int main(int argc, char **argv) {
                     pthread_mutex_lock(&s.gpu_mu);
                     ds_handle_internal_prefill_l20(s, cfd, req);
                     pthread_mutex_unlock(&s.gpu_mu);
+                } else if (req.method == "POST" && req.path == "/v1/abort") {
+                    if (!psionic_peer_is_loopback(cfd)) {
+                        ds_http_send_json(cfd, 403, "Forbidden",
+                                          "{\"error\":{\"code\":\"forbidden\",\"message\":\"POST /v1/abort requires loopback client\"}}");
+                    } else {
+                        int abort_all = 0;
+                        char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+                        if (psionic_parse_abort_json(req.body.data(), req.body.size(), &abort_all, target_id, sizeof(target_id)) != 0) {
+                            ds_http_send_json(cfd, 400, "Bad Request",
+                                              "{\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid JSON body for /v1/abort\"}}");
+                        } else {
+                            int pre_inf = psionic_abort_reg_in_flight(&s.abort_reg);
+                            if (pre_inf == 0 && s.gpu_busy.load(std::memory_order_acquire) != 0) pre_inf = 1;
+                            int aborted = psionic_abort_reg_trigger(&s.abort_reg, abort_all, target_id);
+                            if (abort_all && aborted == 0 && pre_inf > 0) aborted = pre_inf;
+                            int post_inf = psionic_abort_reg_in_flight(&s.abort_reg);
+                            if (post_inf == 0 && s.gpu_busy.load(std::memory_order_acquire) != 0) post_inf = 1;
+                            int draining = psionic_abort_reg_draining(&s.abort_reg);
+                            int64_t fb_gpu = (int64_t)s.cached_gpu_total_alloc_bytes.load(std::memory_order_relaxed);
+                            PsionicResidencySnapshot rsnap;
+                            psionic_sample_residency_with_peak(&s.abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                            char abuf[512];
+                            int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+                            ds_http_send_json(cfd, 200, "OK", std::string(abuf, an > 0 ? (size_t)an : 0u));
+                        }
+                    }
                 } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
+                    char crid[PSIONIC_ABORT_REQ_ID_MAX];
+                    psionic_extract_client_req_id(req.raw_headers.data(), req.raw_headers.size(),
+                                                  req.body.data(), req.body.size(), crid, sizeof(crid));
+                    int atok = psionic_abort_reg_enter(&s.abort_reg, NULL, crid, NULL);
                     ds_handle_chat_completions(s, cfd, req);
+                    psionic_abort_reg_leave(&s.abort_reg, atok);
                 } else if (req.method == "POST" && req.path == "/shutdown") {
                     s.shutting_down.store(true, std::memory_order_relaxed);
                     ds_http_send_json(cfd, 200, "OK", "{\"status\":\"shutting_down\"}");

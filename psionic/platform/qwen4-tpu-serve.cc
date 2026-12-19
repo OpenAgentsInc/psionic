@@ -7736,6 +7736,8 @@ struct ServeRuntime {
         return v[idx];
     }
 
+    PsionicAbortRegistry abort_reg{};
+
     void refresh_hbm_and_supervisor() {
         int64_t hu = 0, hl = 0;
         if (pt_device_memory_stats(0, &hu, &hl) == PT_OK && hu >= 0) {
@@ -7800,6 +7802,7 @@ struct ServeRuntime {
 
     void start(Qwen4TpuEngine *e) {
         eng = e;
+        psionic_abort_reg_init(&abort_reg);
         if (!exec_pool) (void)ps_exec_pool_create(2, &exec_pool);
         init_oaci();
         refresh_hbm_and_supervisor();
@@ -9453,6 +9456,7 @@ static bool parse_v2_promote_http_body(const std::string &body, const ServeCliCo
 
 #ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 static bool is_sock_disconnected(int fd) {
+    if (psionic_abort_tls_should_abort()) return true;
     if (fd < 0) return false;
     struct pollfd pfd{};
     pfd.fd = fd;
@@ -9874,6 +9878,13 @@ static void handle_tpu_oaci_infer(int cfd, ServeRuntime *rt, const std::string &
 
     auto req = std::make_shared<InferRequest>();
     req->req_id = std::string((const char *)meta.request_id.e, (size_t)meta.request_id_len);
+    struct Q4TpuAbortGuard {
+        PsionicAbortRegistry *reg;
+        int tok;
+        Q4TpuAbortGuard(PsionicAbortRegistry *r, const char *rid, const char *crid)
+            : reg(r), tok(psionic_abort_reg_enter(r, rid, crid, nullptr)) {}
+        ~Q4TpuAbortGuard() { psionic_abort_reg_leave(reg, tok); }
+    } oaci_abort_guard(&rt->abort_reg, req->req_id.c_str(), req->req_id.c_str());
     req->prompt_ids = prompt_ids;
     req->cache_salt = "oaci-zdr-" + std::to_string(rseq) + "-" + req->req_id;
     req->max_tokens = gen_cap;
@@ -9895,6 +9906,11 @@ static void handle_tpu_oaci_infer(int cfd, ServeRuntime *rt, const std::string &
         {
             std::unique_lock<std::mutex> lk(req->mu);
             req->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() { return !req->out_tokens.empty() || req->finished; });
+            if (!req->finished && psionic_abort_tls_should_abort()) {
+                req->cancelled = true;
+                done = true;
+                break;
+            }
             while (!req->out_tokens.empty()) {
                 int32_t tid = req->out_tokens.front();
                 req->out_tokens.pop_front();
@@ -10238,7 +10254,16 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         rt->eng->flush_deferred_garbage();
         (void)pt_device_memory_stats(0, &hu, &hl);
         if (hu >= 0) rt->prom.hbm_used_bytes_snap.store(hu, std::memory_order_relaxed);
-        char jbuf[2800];
+        int act_sl = rt->active_slot_count.load();
+        int q_reqs = rt->queued_req_count.load();
+        int reg_inf = psionic_abort_reg_in_flight(&rt->abort_reg);
+        int live_inf = (act_sl + q_reqs) > reg_inf ? (act_sl + q_reqs) : reg_inf;
+        int draining = psionic_abort_reg_draining(&rt->abort_reg);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&rt->abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap);
+        char rfields[320];
+        (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
+        char jbuf[3200];
         snprintf(jbuf, sizeof(jbuf),
             "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
@@ -10254,7 +10279,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
             "\"v2_interleave\":%s,\"v2_staging_slot\":%d,\"v2_active_promoted_slot\":%d,"
             "\"v2_train_steps\":%lld,\"v2_promotions\":%lld,\"v2_last_loss\":%.4f,\"v2_last_step_ms\":%.2f,\"v2_mode_flips\":%lld,"
-            "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu}",
+            "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu%s}",
             json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
             json_escape(rt->eng->lora.path.c_str(), rt->eng->lora.path.size()).c_str(),
             rt->eng->fused_lora_count, rt->eng->lora.scale,
@@ -10282,7 +10307,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             rt->eng->cli.zdr_mode ? "true" : "false",
             (unsigned long long)rt->prom.zdr_zeroings_total.load(std::memory_order_relaxed),
             (rt->eng->cli.enable_exec_vm || !rt->eng->cli.exec_modules_dir.empty()) ? "true" : "false",
-            rt->active_slot_count.load(), rt->queued_req_count.load(), rt->ttft_p95_ms(),
+            act_sl, q_reqs, rt->ttft_p95_ms(),
             (double)hu / 1073741824.0, (double)hl / 1073741824.0,
             (rt->eng->cli.enable_v2_interleave && rt->eng->v2_ready) ? "true" : "false",
             rt->eng->v2_staging_slot, rt->eng->v2_active_promoted_slot,
@@ -10294,8 +10319,93 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             (unsigned long long)rt->total_requests.load(),
             (unsigned long long)rt->total_prompt_tokens.load(),
             (unsigned long long)rt->total_output_tokens.load(),
-            (unsigned long long)rt->total_think_budget_hits.load());
+            (unsigned long long)rt->total_think_budget_hits.load(),
+            rfields);
         send_http_json(cfd, 200, "OK", jbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && (path == "/server_info" || path == "/get_server_info" || path == "/props")) {
+        int64_t hu = 0, hl = 0;
+        (void)pt_device_memory_stats(0, &hu, &hl);
+        int act_sl = rt->active_slot_count.load();
+        int q_reqs = rt->queued_req_count.load();
+        int reg_inf = psionic_abort_reg_in_flight(&rt->abort_reg);
+        int live_inf = (act_sl + q_reqs) > reg_inf ? (act_sl + q_reqs) : reg_inf;
+        int draining = psionic_abort_reg_draining(&rt->abort_reg);
+        int kc_hit = pt_last_kernel_cache_hit() ? 1 : 0;
+        double kc_ms = pt_last_compile_ms();
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&rt->abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap);
+        char syb_fields[400];
+        (void)psionic_format_server_info_syb_fields_json(
+            syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+        std::string esc_m = json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size());
+        char pbuf[2048];
+        snprintf(pbuf, sizeof(pbuf),
+            "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-qwen4-tpu-serve\","
+            "\"backend\":\"psionic-tpu\",\"active_backend\":\"tpu\","
+            "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"qwen4exp\","
+            "\"max_ctx\":%d,\"max_slots\":%d,\"dflash_ready\":%s,\"zdr\":%s,"
+            "\"gpu_allocated_mb\":%lld%s}",
+            esc_m.c_str(), esc_m.c_str(),
+            (int)rt->eng->cfg.max_ctx, (int)rt->eng->cfg.max_slots,
+            rt->eng->has_dflash ? "true" : "false",
+            rt->eng->cli.zdr_mode ? "true" : "false",
+            (long long)(hu > 0 ? (hu / (1024LL * 1024LL)) : 0LL),
+            syb_fields);
+        send_http_json(cfd, 200, "OK", pbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/abort") {
+        if (!psionic_peer_is_loopback(cfd)) {
+            send_http_json(cfd, 403, "Forbidden",
+                           "{\"error\":{\"message\":\"POST /v1/abort requires loopback client\",\"type\":\"permission_error\"}}");
+            ::close(cfd);
+            return;
+        }
+        int abort_all = 0;
+        char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+        if (psionic_parse_abort_json(body.data(), body.size(), &abort_all, target_id, sizeof(target_id)) != 0) {
+            send_http_json(cfd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"invalid JSON body for /v1/abort\",\"type\":\"invalid_request_error\"}}");
+            ::close(cfd);
+            return;
+        }
+        int pre_inf = rt->active_slot_count.load() + rt->queued_req_count.load();
+        int aborted = psionic_abort_reg_trigger(&rt->abort_reg, abort_all, target_id);
+        if (abort_all) {
+            std::lock_guard<std::mutex> lk(rt->q_mu);
+            for (const auto &pr : rt->pending) {
+                if (pr) {
+                    std::lock_guard<std::mutex> rlk(pr->mu);
+                    pr->cancelled = true;
+                }
+            }
+            if (aborted == 0 && pre_inf > 0) aborted = pre_inf;
+        } else if (target_id[0]) {
+            std::lock_guard<std::mutex> lk(rt->q_mu);
+            for (const auto &pr : rt->pending) {
+                if (pr && pr->req_id == target_id) {
+                    std::lock_guard<std::mutex> rlk(pr->mu);
+                    pr->cancelled = true;
+                }
+            }
+        }
+        int post_inf = rt->active_slot_count.load() + rt->queued_req_count.load();
+        int reg_inf = psionic_abort_reg_in_flight(&rt->abort_reg);
+        if (reg_inf > post_inf) post_inf = reg_inf;
+        int draining = psionic_abort_reg_draining(&rt->abort_reg);
+        int64_t hu = 0, hl = 0;
+        (void)pt_device_memory_stats(0, &hu, &hl);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&rt->abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap);
+        char abuf[512];
+        int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+        send_http_json(cfd, 200, "OK", std::string(abuf, an > 0 ? (size_t)an : 0u));
         ::close(cfd);
         return;
     }
@@ -10582,6 +10692,15 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         char ridbuf[64];
         snprintf(ridbuf, sizeof(ridbuf), "chatcmpl-q4tpu-%llu", (unsigned long long)rseq);
         req->req_id = ridbuf;
+        char crid_chat[PSIONIC_ABORT_REQ_ID_MAX];
+        psionic_extract_client_req_id(raw_hdrs.data(), raw_hdrs.size(), body.data(), body.size(), crid_chat, sizeof(crid_chat));
+        struct Q4TpuChatAbortGuard {
+            PsionicAbortRegistry *reg;
+            int tok;
+            Q4TpuChatAbortGuard(PsionicAbortRegistry *r, const char *rid, const char *crid)
+                : reg(r), tok(psionic_abort_reg_enter(r, rid, crid, nullptr)) {}
+            ~Q4TpuChatAbortGuard() { psionic_abort_reg_leave(reg, tok); }
+        } chat_abort_guard(&rt->abort_reg, ridbuf, crid_chat);
         req->prompt_ids.assign(ids_raw, ids_raw + ids_len);
         free(ids_raw);
         req->cache_salt = cache_salt;
@@ -10684,7 +10803,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             {
                 std::unique_lock<std::mutex> lk(req->mu);
                 req->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() { return !req->out_tokens.empty() || req->finished; });
-                if (!req->finished && req->out_tokens.empty() && is_sock_disconnected(cfd)) {
+                if (!req->finished && (psionic_abort_tls_should_abort() || (req->out_tokens.empty() && is_sock_disconnected(cfd)))) {
                     req->cancelled = true;
                     client_ok = false;
                     break;

@@ -35,6 +35,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define PSIONIC_SERVE_RESIDENCY_ONLY 1
+#include "psionic-serve-security.h"
+
 #define ND_MAX_SHARDS       16
 #define ND_MAX_TENSORS      2048
 #define ND_MAX_HTTP_BODY    (4 * 1024 * 1024)
@@ -750,6 +753,7 @@ typedef struct {
     NdCpuLayer *layers;
     void **owned_quant_bufs;
     int n_owned_quant_bufs;
+    double compile_ms;
 #if defined(PSIONIC_DECISION_METAL)
     NdMetalEngine *metal;
 #endif
@@ -1423,7 +1427,9 @@ static int engine_open(NdEngine *eng, const char *model_dir, const char *shader_
             }
         }
         char merr[256] = {0};
+        double t_mc0 = now_ms();
         NdMetalEngine *me = nd_metal_open(mpath, merr, sizeof(merr));
+        eng->compile_ms = now_ms() - t_mc0;
         if (me) {
             NdMetalModelDesc md = {
                 (int)eng->shape.width, (int)eng->shape.layers, (int)eng->shape.heads,
@@ -1957,6 +1963,7 @@ typedef struct {
     _Atomic int active_conns;
     _Atomic int infer_busy;
     _Atomic int infer_queued;
+    PsionicAbortRegistry abort_reg;
 } NdServerCtx;
 
 typedef struct {
@@ -2045,28 +2052,77 @@ static void handle_client(NdServerCtx *ctx, int fd) {
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req.data, "%15s %255s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         int busy = atomic_load(&ctx->infer_busy);
         int queued = atomic_load(&ctx->infer_queued);
+        int reg_inf = psionic_abort_reg_in_flight(&ctx->abort_reg);
+        int live_inf = (busy + queued) > reg_inf ? (busy + queued) : reg_inf;
+        int draining = psionic_abort_reg_draining(&ctx->abort_reg);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&ctx->abort_reg.peak_footprint_bytes, 0, &rsnap);
+        char rfields[320];
+        (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
         StrBuf b = {0};
         sb_addf(&b, "{\"ok\":true,\"status\":\"ok\",\"busy\":%s,\"queued\":%d,\"backend\":\"%s\",\"quant\":\"%s\",\"model\":",
                 busy ? "true" : "false", queued, eng->backend, quant_name(eng->linear_fmt));
         sb_add_json_str(&b, eng->model_name, strlen(eng->model_name));
+        sb_adds(&b, rfields);
         sb_addc(&b, '}');
         send_http(fd, 200, "OK", b.data, b.len);
         sb_free(&b);
-    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/props") == 0) {
+    } else if (strcmp(method, "GET") == 0 &&
+               (strcmp(path, "/props") == 0 || strcmp(path, "/server_info") == 0 || strcmp(path, "/get_server_info") == 0)) {
+        int busy = atomic_load(&ctx->infer_busy);
+        int queued = atomic_load(&ctx->infer_queued);
+        int reg_inf = psionic_abort_reg_in_flight(&ctx->abort_reg);
+        int live_inf = (busy + queued) > reg_inf ? (busy + queued) : reg_inf;
+        int draining = psionic_abort_reg_draining(&ctx->abort_reg);
+        PsionicResidencySnapshot rsnap;
+        psionic_sample_residency_with_peak(&ctx->abort_reg.peak_footprint_bytes, 0, &rsnap);
+        char syb_fields[400];
+        (void)psionic_format_server_info_syb_fields_json(
+            syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, 0, eng->compile_ms);
         StrBuf b = {0};
-        sb_adds(&b, "{\"ok\":true,\"model_id\":");
+        sb_adds(&b, "{\"ok\":true,\"status\":\"ok\",\"model_id\":");
         sb_add_json_str(&b, eng->model_name, strlen(eng->model_name));
         sb_addf(&b, ",\"backend\":\"%s\",\"quant\":\"%s\",\"device\":", eng->backend, quant_name(eng->linear_fmt));
         sb_add_json_str(&b, eng->device_name, strlen(eng->device_name));
-        sb_addf(&b, ",\"default_layout\":\"%s\",\"hidden_size\":%lld,\"layers\":%lld,\"vocab_size\":%lld,\"decision\":true}",
+        sb_addf(&b, ",\"default_layout\":\"%s\",\"hidden_size\":%lld,\"layers\":%lld,\"vocab_size\":%lld,\"decision\":true%s}",
                 layout_name(eng->default_layout), (long long)eng->shape.width,
-                (long long)eng->shape.layers, (long long)eng->shape.vocab);
+                (long long)eng->shape.layers, (long long)eng->shape.vocab, syb_fields);
         send_http(fd, 200, "OK", b.data, b.len);
         sb_free(&b);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/abort") == 0) {
+        if (!psionic_peer_is_loopback(fd)) {
+            const char *fb = "{\"error\":{\"code\":\"forbidden\",\"message\":\"POST /v1/abort requires loopback client\"}}";
+            send_http(fd, 403, "Forbidden", fb, strlen(fb));
+        } else {
+            const char *body = req.data + hdr_end;
+            size_t blen = req.len >= hdr_end ? req.len - hdr_end : 0;
+            if (blen > content_len) blen = content_len;
+            int abort_all = 0;
+            char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+            if (psionic_parse_abort_json(body, blen, &abort_all, target_id, sizeof(target_id)) != 0) {
+                const char *eb = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid JSON body for /v1/abort\"}}";
+                send_http(fd, 400, "Bad Request", eb, strlen(eb));
+            } else {
+                int pre_inf = atomic_load(&ctx->infer_busy) + atomic_load(&ctx->infer_queued);
+                int aborted = psionic_abort_reg_trigger(&ctx->abort_reg, abort_all, target_id);
+                if (abort_all && aborted == 0 && pre_inf > 0) aborted = pre_inf;
+                int post_inf = atomic_load(&ctx->infer_busy) + atomic_load(&ctx->infer_queued);
+                int reg_inf = psionic_abort_reg_in_flight(&ctx->abort_reg);
+                if (reg_inf > post_inf) post_inf = reg_inf;
+                int draining = psionic_abort_reg_draining(&ctx->abort_reg);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&ctx->abort_reg.peak_footprint_bytes, 0, &rsnap);
+                char abuf[512];
+                int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+                send_http(fd, 200, "OK", abuf, an > 0 ? (size_t)an : 0u);
+            }
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         StrBuf b = {0};
         sb_adds(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
@@ -2089,13 +2145,27 @@ static void handle_client(NdServerCtx *ctx, int fd) {
             sb_free(&eb);
         } else {
             StrBuf out = {0};
+            char crid[PSIONIC_ABORT_REQ_ID_MAX];
+            psionic_extract_client_req_id(req.data, hdr_end, body, blen, crid, sizeof(crid));
+            int atok = psionic_abort_reg_enter(&ctx->abort_reg, NULL, crid, NULL);
             atomic_fetch_add(&ctx->infer_queued, 1);
             pthread_mutex_lock(&ctx->infer_mu);
             atomic_fetch_sub(&ctx->infer_queued, 1);
+            if (psionic_abort_tls_should_abort()) {
+                pthread_mutex_unlock(&ctx->infer_mu);
+                psionic_abort_reg_leave(&ctx->abort_reg, atok);
+                const char *ab = "{\"error\":{\"code\":\"aborted\",\"message\":\"request aborted\"}}";
+                send_http(fd, 499, "Client Closed Request", ab, strlen(ab));
+                parsed_req_free(&pr);
+                sb_free(&out);
+                sb_free(&req);
+                return;
+            }
             atomic_store(&ctx->infer_busy, 1);
             int rc = execute_systemone(eng, &pr, &out, err, sizeof(err));
             atomic_store(&ctx->infer_busy, 0);
             pthread_mutex_unlock(&ctx->infer_mu);
+            psionic_abort_reg_leave(&ctx->abort_reg, atok);
             if (rc != 0) {
                 int is_budget = (strstr(err, "token budget") != NULL || strstr(err, "failed to tokenize") != NULL || strstr(err, "exceed 1024") != NULL);
                 StrBuf eb = {0};
@@ -2255,6 +2325,7 @@ int main(int argc, char **argv) {
     atomic_init(&ctx.active_conns, 0);
     atomic_init(&ctx.infer_busy, 0);
     atomic_init(&ctx.infer_queued, 0);
+    psionic_abort_reg_init(&ctx.abort_reg);
 
     fprintf(stderr, "psionic-decision-serve listening on http://%s:%d (%s / %s, quant=%s, layout=%s, layers=%lld, d=%lld)\n",
             host, bound_port, eng.backend, eng.device_name, quant_name(eng.linear_fmt), layout_name(eng.default_layout),

@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,18 +19,34 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
+#include <psapi.h>
 #else
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
+#include <mach/mach.h>
+/* Prevent <mach/error.h>'s lowercase `err_local` macro from clobbering C identifiers. */
+#ifdef err_local
+#undef err_local
+#endif
 #ifdef __cplusplus
 extern "C" int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
 #else
 extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
 #endif
+#elif defined(__linux__)
+#include <dlfcn.h>
 #endif
 #endif
 
@@ -38,6 +55,797 @@ extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
 #else
 #define PSIONIC_SEC_UNUSED
 #endif
+
+#if defined(__cplusplus)
+#define PSIONIC_TLS thread_local
+#elif defined(_WIN32) && defined(_MSC_VER)
+#define PSIONIC_TLS __declspec(thread)
+#else
+#define PSIONIC_TLS _Thread_local
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int    pm_last_kernel_cache_hit(void);
+double pm_last_compile_ms(void);
+int    pc_last_kernel_cache_hit(void);
+double pc_last_compile_ms(void);
+int    pt_last_kernel_cache_hit(void);
+double pt_last_compile_ms(void);
+#ifdef __cplusplus
+}
+#endif
+
+/* ============================================================================
+   SYB-06 & SYB-07: Zero-sudo Memory Residency, Non-Blocking POST /v1/abort
+   Registry, and /health + /server_info Telemetry Helpers
+   ============================================================================ */
+
+typedef struct {
+    int64_t gpu_resident_bytes;
+    int64_t host_anon_bytes;
+    int64_t peak_footprint_bytes;
+} PsionicResidencySnapshot;
+
+PSIONIC_SEC_UNUSED static int64_t psionic_atomic_load_i64(const int64_t *p) {
+#ifdef _WIN32
+    return (int64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int psionic_atomic_load_i32(const int *p) {
+#ifdef _WIN32
+    return (int)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static void psionic_atomic_store_i32(int *p, int v) {
+#ifdef _WIN32
+    InterlockedExchange((volatile LONG *)p, (LONG)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int psionic_atomic_add_i32(int *p, int d) {
+#ifdef _WIN32
+    return (int)InterlockedAdd((volatile LONG *)p, (LONG)d);
+#else
+    return __atomic_add_fetch(p, d, __ATOMIC_SEQ_CST);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static uint64_t psionic_atomic_load_u64(const uint64_t *p) {
+#ifdef _WIN32
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static uint64_t psionic_atomic_inc_u64(uint64_t *p) {
+#ifdef _WIN32
+    return (uint64_t)InterlockedIncrement64((volatile LONG64 *)p);
+#else
+    return __atomic_add_fetch(p, 1ULL, __ATOMIC_SEQ_CST);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int64_t psionic_atomic_max_i64(int64_t *peak_ptr, int64_t candidate) {
+    if (!peak_ptr) return candidate > 0 ? candidate : 0;
+    if (candidate < 0) candidate = 0;
+#ifdef _WIN32
+    for (;;) {
+        LONG64 prev = InterlockedCompareExchange64((volatile LONG64 *)peak_ptr, 0, 0);
+        if ((LONG64)candidate <= prev) return (int64_t)prev;
+        if (InterlockedCompareExchange64((volatile LONG64 *)peak_ptr, (LONG64)candidate, prev) == prev) {
+            return candidate;
+        }
+    }
+#else
+    int64_t prev = __atomic_load_n(peak_ptr, __ATOMIC_RELAXED);
+    while (candidate > prev) {
+        if (__atomic_compare_exchange_n(peak_ptr, &prev, candidate, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return candidate;
+        }
+    }
+    return prev;
+#endif
+}
+
+/* Parses Linux `/proc/self/statm` text ("size resident shared ...") and returns
+   anonymous resident bytes `(resident - shared) * page_size`, excluding read-only
+   file-backed GGUF/PLE mmap pages. */
+PSIONIC_SEC_UNUSED static int64_t psionic_parse_linux_statm_buf(const char *buf, long page_size) {
+    if (!buf || page_size <= 0) return 0;
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    char *end1 = NULL;
+    (void)strtoull(p, &end1, 10); /* total virtual pages */
+    if (!end1 || end1 == p) return 0;
+    char *end2 = NULL;
+    unsigned long long rss_pages = strtoull(end1, &end2, 10);
+    if (!end2 || end2 == end1) return 0;
+    char *end3 = NULL;
+    unsigned long long shared_pages = strtoull(end2, &end3, 10);
+    if (!end3 || end3 == end2) shared_pages = 0;
+    unsigned long long anon_pages = (rss_pages > shared_pages) ? (rss_pages - shared_pages) : 0ULL;
+    return (int64_t)(anon_pages * (unsigned long long)page_size);
+}
+
+/* Parses a Linux `/proc/self/fdinfo` directory (or test fixture directory), summing
+   `drm-resident-*:` regions across open DRM render-node FDs while deduplicating by
+   `drm-client-id:` so dup'd FDs are never double-counted. Zero `sudo` required. */
+PSIONIC_SEC_UNUSED static int64_t psionic_parse_linux_drm_fdinfo_dir(const char *dir_path) {
+#ifdef _WIN32
+    (void)dir_path;
+    return 0;
+#else
+    if (!dir_path || !dir_path[0]) return 0;
+    DIR *dp = opendir(dir_path);
+    if (!dp) return 0;
+
+    uint64_t seen_ids[64];
+    int n_seen = 0;
+    int64_t total_bytes = 0;
+    struct dirent *de = NULL;
+
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char fpath[1024];
+        int sn = snprintf(fpath, sizeof(fpath), "%s/%s", dir_path, de->d_name);
+        if (sn <= 0 || (size_t)sn >= sizeof(fpath)) continue;
+        int fd = open(fpath, O_RDONLY
+#ifdef O_CLOEXEC
+                      | O_CLOEXEC
+#endif
+        );
+        if (fd < 0) continue;
+        char fbuf[4096];
+        ssize_t nr = read(fd, fbuf, sizeof(fbuf) - 1u);
+        close(fd);
+        if (nr <= 0) continue;
+        fbuf[nr] = '\0';
+
+        int has_cid = 0;
+        uint64_t cid = 0;
+        int64_t file_res = 0;
+        const char *line = fbuf;
+        while (*line) {
+            const char *eol = strchr(line, '\n');
+            size_t llen = eol ? (size_t)(eol - line) : strlen(line);
+            if (llen > 14u && strncmp(line, "drm-client-id:", 14u) == 0) {
+                const char *v = line + 14u;
+                while (*v == ' ' || *v == '\t') v++;
+                char *ep = NULL;
+                unsigned long long parsed = strtoull(v, &ep, 10);
+                if (ep && ep != v) {
+                    has_cid = 1;
+                    cid = (uint64_t)parsed;
+                }
+            } else if (llen > 13u && strncmp(line, "drm-resident-", 13u) == 0) {
+                const char *colon = (const char *)memchr(line + 13u, ':', llen - 13u);
+                if (colon) {
+                    const char *v = colon + 1;
+                    while (v < line + llen && (*v == ' ' || *v == '\t')) v++;
+                    char *ep = NULL;
+                    unsigned long long val = strtoull(v, &ep, 10);
+                    if (ep && ep != v && val > 0ULL) {
+                        while (ep < line + llen && (*ep == ' ' || *ep == '\t')) ep++;
+                        uint64_t mult = 1ULL;
+                        if (ep < line + llen) {
+                            if (ep[0] == 'K' || ep[0] == 'k') mult = 1024ULL;
+                            else if (ep[0] == 'M' || ep[0] == 'm') mult = 1048576ULL;
+                            else if (ep[0] == 'G' || ep[0] == 'g') mult = 1073741824ULL;
+                        }
+                        uint64_t bytes = val * mult;
+                        if (bytes <= (uint64_t)INT64_MAX - (uint64_t)file_res) {
+                            file_res += (int64_t)bytes;
+                        }
+                    }
+                }
+            }
+            if (!eol) break;
+            line = eol + 1;
+        }
+
+        if (file_res > 0) {
+            int dup_client = 0;
+            if (has_cid) {
+                for (int i = 0; i < n_seen; i++) {
+                    if (seen_ids[i] == cid) { dup_client = 1; break; }
+                }
+                if (!dup_client && n_seen < 64) {
+                    seen_ids[n_seen++] = cid;
+                }
+            }
+            if (!dup_client && (uint64_t)file_res <= (uint64_t)INT64_MAX - (uint64_t)total_bytes) {
+                total_bytes += file_res;
+            }
+        }
+    }
+    closedir(dp);
+    return total_bytes;
+#endif
+}
+
+#ifdef __APPLE__
+typedef struct {
+    int   probed;
+    void *dev;
+    void *sel_cur_alloc;
+    uint64_t (*msg_send_u64)(void *, void *);
+} PsionicMacMetalProbe;
+
+PSIONIC_SEC_UNUSED static int64_t psionic_macos_metal_allocated_bytes(void) {
+    static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
+    static PsionicMacMetalProbe s_mtl = { 0, NULL, NULL, NULL };
+
+    pthread_mutex_lock(&s_mu);
+    if (!s_mtl.probed) {
+        s_mtl.probed = 1;
+        typedef void *(*mtl_create_fn)(void);
+        typedef void *(*sel_reg_fn)(const char *);
+        void *self_h = dlopen(NULL, RTLD_LAZY);
+        mtl_create_fn create_dev = self_h ? (mtl_create_fn)dlsym(self_h, "MTLCreateSystemDefaultDevice") : NULL;
+        if (!create_dev) {
+            void *mh = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+            if (mh) create_dev = (mtl_create_fn)dlsym(mh, "MTLCreateSystemDefaultDevice");
+        }
+        void *objc_h = self_h ? self_h : dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
+        sel_reg_fn sel_reg = objc_h ? (sel_reg_fn)dlsym(objc_h, "sel_registerName") : NULL;
+        void *msg_fn = objc_h ? dlsym(objc_h, "objc_msgSend") : NULL;
+        if (create_dev && sel_reg && msg_fn) {
+            s_mtl.dev = create_dev();
+            s_mtl.sel_cur_alloc = sel_reg("currentAllocatedSize");
+            s_mtl.msg_send_u64 = (uint64_t (*)(void *, void *))msg_fn;
+        }
+    }
+    void *dev = s_mtl.dev;
+    void *sel = s_mtl.sel_cur_alloc;
+    uint64_t (*send_fn)(void *, void *) = s_mtl.msg_send_u64;
+    pthread_mutex_unlock(&s_mu);
+
+    if (!dev || !sel || !send_fn) return 0;
+    uint64_t cur = send_fn(dev, sel);
+    return (cur <= (uint64_t)INT64_MAX) ? (int64_t)cur : INT64_MAX;
+}
+#endif
+
+PSIONIC_SEC_UNUSED static void psionic_sample_residency_with_peak(int64_t *io_peak_bytes,
+                                                                  int64_t fallback_gpu_bytes,
+                                                                  PsionicResidencySnapshot *out) {
+    if (!out) return;
+    int64_t gpu_b = 0;
+    int64_t anon_b = 0;
+    int64_t cur_fp = 0;
+
+#if defined(__APPLE__)
+    task_vm_info_data_t vm_info;
+    memset(&vm_info, 0, sizeof(vm_info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count) == KERN_SUCCESS) {
+        if (vm_info.internal > 0) anon_b = (int64_t)vm_info.internal;
+        if (vm_info.phys_footprint > 0) cur_fp = (int64_t)vm_info.phys_footprint;
+    }
+    gpu_b = psionic_macos_metal_allocated_bytes();
+    if (gpu_b <= 0 && fallback_gpu_bytes > 0) gpu_b = fallback_gpu_bytes;
+    if (gpu_b > cur_fp) cur_fp = gpu_b;
+    if (anon_b > cur_fp) cur_fp = anon_b;
+#elif defined(__linux__)
+    {
+        int sfd = open("/proc/self/statm", O_RDONLY
+#ifdef O_CLOEXEC
+                       | O_CLOEXEC
+#endif
+        );
+        if (sfd >= 0) {
+            char sbuf[256];
+            ssize_t nr = read(sfd, sbuf, sizeof(sbuf) - 1u);
+            close(sfd);
+            if (nr > 0) {
+                sbuf[nr] = '\0';
+                long pgsz = sysconf(_SC_PAGESIZE);
+                if (pgsz <= 0) pgsz = 4096L;
+                anon_b = psionic_parse_linux_statm_buf(sbuf, pgsz);
+            }
+        }
+        gpu_b = psionic_parse_linux_drm_fdinfo_dir("/proc/self/fdinfo");
+        if (gpu_b <= 0 && fallback_gpu_bytes > 0) {
+            gpu_b = fallback_gpu_bytes;
+        }
+        cur_fp = gpu_b + anon_b;
+    }
+#elif defined(_WIN32)
+    {
+        PROCESS_MEMORY_COUNTERS_EX pmc;
+        memset(&pmc, 0, sizeof(pmc));
+        pmc.cb = sizeof(pmc);
+        if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
+            anon_b = (int64_t)pmc.PrivateUsage;
+            cur_fp = (int64_t)pmc.WorkingSetSize;
+        }
+        if (fallback_gpu_bytes > 0) gpu_b = fallback_gpu_bytes;
+        if (gpu_b + anon_b > cur_fp) cur_fp = gpu_b + anon_b;
+    }
+#else
+    if (fallback_gpu_bytes > 0) gpu_b = fallback_gpu_bytes;
+    cur_fp = gpu_b;
+#endif
+
+    out->gpu_resident_bytes = gpu_b >= 0 ? gpu_b : 0;
+    out->host_anon_bytes = anon_b >= 0 ? anon_b : 0;
+    out->peak_footprint_bytes = psionic_atomic_max_i64(io_peak_bytes, cur_fp);
+}
+
+#define PSIONIC_ABORT_MAX_SLOTS  256
+#define PSIONIC_ABORT_REQ_ID_MAX 128
+
+typedef struct {
+    int      active;
+    int      aborted;
+    uint64_t start_epoch;
+    char     req_id[PSIONIC_ABORT_REQ_ID_MAX];
+    char     client_req_id[PSIONIC_ABORT_REQ_ID_MAX];
+} PsionicAbortSlot;
+
+typedef struct {
+    int              initialized;
+    int              draining;
+    int              in_flight;
+    uint64_t         abort_all_epoch;
+    int64_t          peak_footprint_bytes;
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+#else
+    pthread_mutex_t  mu;
+#endif
+    PsionicAbortSlot slots[PSIONIC_ABORT_MAX_SLOTS];
+} PsionicAbortRegistry;
+
+typedef struct {
+    PsionicAbortRegistry *reg;
+    int                   slot_tok;
+    uint64_t              start_epoch;
+} PsionicAbortTlsState;
+
+PSIONIC_SEC_UNUSED static PsionicAbortTlsState *psionic_abort_tls_ptr(void) {
+    static PSIONIC_TLS PsionicAbortTlsState s_tls = { NULL, -1, 0ULL };
+    return &s_tls;
+}
+
+PSIONIC_SEC_UNUSED static void psionic_abort_reg_init(PsionicAbortRegistry *reg) {
+    if (!reg) return;
+    memset(reg, 0, sizeof(*reg));
+#ifdef _WIN32
+    InitializeCriticalSection(&reg->mu);
+#else
+    pthread_mutex_init(&reg->mu, NULL);
+#endif
+    psionic_atomic_store_i32(&reg->initialized, 1);
+}
+
+PSIONIC_SEC_UNUSED static void psionic_abort_reg_lock(PsionicAbortRegistry *reg) {
+#ifdef _WIN32
+    EnterCriticalSection(&reg->mu);
+#else
+    pthread_mutex_lock(&reg->mu);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static void psionic_abort_reg_unlock(PsionicAbortRegistry *reg) {
+#ifdef _WIN32
+    LeaveCriticalSection(&reg->mu);
+#else
+    pthread_mutex_unlock(&reg->mu);
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int psionic_abort_reg_enter(PsionicAbortRegistry *reg,
+                                                      const char *req_id,
+                                                      const char *client_req_id,
+                                                      uint64_t *out_epoch) {
+    if (out_epoch) *out_epoch = 0ULL;
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return -1;
+
+    psionic_abort_reg_lock(reg);
+    /* If a previous abort_all finished draining to 0 and the process stayed up, clear draining for new work. */
+    if (psionic_atomic_load_i32(&reg->draining) && psionic_atomic_load_i32(&reg->in_flight) == 0) {
+        psionic_atomic_store_i32(&reg->draining, 0);
+    }
+    uint64_t ep = psionic_atomic_load_u64(&reg->abort_all_epoch);
+    if (out_epoch) *out_epoch = ep;
+    psionic_atomic_add_i32(&reg->in_flight, 1);
+
+    int chosen = -1;
+    for (int i = 0; i < PSIONIC_ABORT_MAX_SLOTS; i++) {
+        if (!reg->slots[i].active) {
+            chosen = i;
+            reg->slots[i].active = 1;
+            psionic_atomic_store_i32(&reg->slots[i].aborted, 0);
+            reg->slots[i].start_epoch = ep;
+            reg->slots[i].req_id[0] = '\0';
+            reg->slots[i].client_req_id[0] = '\0';
+            if (req_id && req_id[0]) {
+                snprintf(reg->slots[i].req_id, PSIONIC_ABORT_REQ_ID_MAX, "%s", req_id);
+            }
+            if (client_req_id && client_req_id[0]) {
+                snprintf(reg->slots[i].client_req_id, PSIONIC_ABORT_REQ_ID_MAX, "%s", client_req_id);
+            }
+            break;
+        }
+    }
+    psionic_abort_reg_unlock(reg);
+
+    PsionicAbortTlsState *tls = psionic_abort_tls_ptr();
+    tls->reg = reg;
+    tls->slot_tok = chosen;
+    tls->start_epoch = ep;
+    return chosen;
+}
+
+PSIONIC_SEC_UNUSED static void psionic_abort_tls_set_req_id(const char *req_id) {
+    if (!req_id || !req_id[0]) return;
+    PsionicAbortTlsState *tls = psionic_abort_tls_ptr();
+    if (!tls->reg || tls->slot_tok < 0 || tls->slot_tok >= PSIONIC_ABORT_MAX_SLOTS) return;
+    psionic_abort_reg_lock(tls->reg);
+    if (tls->reg->slots[tls->slot_tok].active) {
+        snprintf(tls->reg->slots[tls->slot_tok].req_id, PSIONIC_ABORT_REQ_ID_MAX, "%s", req_id);
+    }
+    psionic_abort_reg_unlock(tls->reg);
+}
+
+PSIONIC_SEC_UNUSED static void psionic_abort_reg_leave(PsionicAbortRegistry *reg, int slot_tok) {
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return;
+    psionic_abort_reg_lock(reg);
+    if (slot_tok >= 0 && slot_tok < PSIONIC_ABORT_MAX_SLOTS && reg->slots[slot_tok].active) {
+        reg->slots[slot_tok].active = 0;
+        psionic_atomic_store_i32(&reg->slots[slot_tok].aborted, 0);
+        reg->slots[slot_tok].req_id[0] = '\0';
+        reg->slots[slot_tok].client_req_id[0] = '\0';
+    }
+    int rem = psionic_atomic_add_i32(&reg->in_flight, -1);
+    if (rem < 0) psionic_atomic_store_i32(&reg->in_flight, 0);
+    psionic_abort_reg_unlock(reg);
+
+    PsionicAbortTlsState *tls = psionic_abort_tls_ptr();
+    if (tls->reg == reg) {
+        tls->reg = NULL;
+        tls->slot_tok = -1;
+        tls->start_epoch = 0ULL;
+    }
+}
+
+PSIONIC_SEC_UNUSED static int psionic_abort_reg_should_abort(const PsionicAbortRegistry *reg,
+                                                             int slot_tok,
+                                                             uint64_t start_epoch) {
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return 0;
+    if (psionic_atomic_load_u64(&reg->abort_all_epoch) != start_epoch) return 1;
+    if (slot_tok >= 0 && slot_tok < PSIONIC_ABORT_MAX_SLOTS) {
+        if (psionic_atomic_load_i32(&reg->slots[slot_tok].aborted) != 0) return 1;
+    }
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_abort_tls_should_abort(void) {
+    PsionicAbortTlsState *tls = psionic_abort_tls_ptr();
+    if (!tls->reg) return 0;
+    return psionic_abort_reg_should_abort(tls->reg, tls->slot_tok, tls->start_epoch);
+}
+
+PSIONIC_SEC_UNUSED static int psionic_abort_reg_in_flight(const PsionicAbortRegistry *reg) {
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return 0;
+    int v = psionic_atomic_load_i32(&reg->in_flight);
+    return v > 0 ? v : 0;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_abort_reg_draining(const PsionicAbortRegistry *reg) {
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return 0;
+    return psionic_atomic_load_i32(&reg->draining) != 0 ? 1 : 0;
+}
+
+/* Non-blocking POST /v1/abort trigger: never acquires engine/GPU mutexes.
+   Sets atomic abort_all_epoch + draining (when abort_all != 0) or marks matching
+   req_id/client_req_id slot(s), returning count of newly aborted requests. */
+PSIONIC_SEC_UNUSED static int psionic_abort_reg_trigger(PsionicAbortRegistry *reg,
+                                                        int abort_all,
+                                                        const char *target_req_id) {
+    if (!reg || !psionic_atomic_load_i32(&reg->initialized)) return 0;
+    int aborted_cnt = 0;
+    psionic_abort_reg_lock(reg);
+    if (abort_all) {
+        psionic_atomic_store_i32(&reg->draining, 1);
+        (void)psionic_atomic_inc_u64(&reg->abort_all_epoch);
+        for (int i = 0; i < PSIONIC_ABORT_MAX_SLOTS; i++) {
+            if (reg->slots[i].active && psionic_atomic_load_i32(&reg->slots[i].aborted) == 0) {
+                psionic_atomic_store_i32(&reg->slots[i].aborted, 1);
+                aborted_cnt++;
+            }
+        }
+    } else if (target_req_id && target_req_id[0]) {
+        for (int i = 0; i < PSIONIC_ABORT_MAX_SLOTS; i++) {
+            if (!reg->slots[i].active) continue;
+            if ((reg->slots[i].req_id[0] && strcmp(reg->slots[i].req_id, target_req_id) == 0) ||
+                (reg->slots[i].client_req_id[0] && strcmp(reg->slots[i].client_req_id, target_req_id) == 0)) {
+                if (psionic_atomic_load_i32(&reg->slots[i].aborted) == 0) {
+                    psionic_atomic_store_i32(&reg->slots[i].aborted, 1);
+                    aborted_cnt++;
+                }
+            }
+        }
+    }
+    psionic_abort_reg_unlock(reg);
+    return aborted_cnt;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_peer_is_loopback(int fd) {
+    if (fd < 0) return 0;
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+#ifdef _WIN32
+    int slen = (int)sizeof(ss);
+    if (getpeername((SOCKET)(uintptr_t)fd, (struct sockaddr *)&ss, &slen) != 0) return 0;
+#else
+    socklen_t slen = (socklen_t)sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) return 0;
+#endif
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        return ((ip >> 24) == 127u) ? 1 : 0;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+        const uint8_t *b = sin6->sin6_addr.s6_addr;
+        int z10 = 1;
+        for (int i = 0; i < 10; i++) if (b[i] != 0) { z10 = 0; break; }
+        /* ::1 */
+        if (z10 && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1) {
+            return 1;
+        }
+        /* ::ffff:127.x.x.x */
+        if (z10 && b[10] == 0xff && b[11] == 0xff && b[12] == 127) {
+            return 1;
+        }
+        return 0;
+    }
+#ifdef AF_UNIX
+    if (ss.ss_family == AF_UNIX) return 1;
+#endif
+    return 0;
+}
+
+/* Minimal JSON string field finder for top-level `"key": "val"` (used for `"request_id"`). */
+PSIONIC_SEC_UNUSED static int psionic_json_extract_str_field(const char *body, size_t body_len,
+                                                             const char *key,
+                                                             char *out_val, size_t out_cap) {
+    if (out_val && out_cap > 0) out_val[0] = '\0';
+    if (!body || body_len == 0 || !key || !key[0] || !out_val || out_cap == 0) return 0;
+    size_t klen = strlen(key);
+    const char *end = body + body_len;
+    const char *p = body;
+    int depth = 0;
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            const char *ks = p;
+            while (p < end && *p != '"') {
+                if (*p == '\\' && p + 1 < end) p += 2;
+                else p++;
+            }
+            if (p >= end) return 0;
+            size_t slen = (size_t)(p - ks);
+            p++; /* skip closing quote */
+            if (depth == 1 && slen == klen && memcmp(ks, key, klen) == 0) {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+                if (p < end && *p == ':') {
+                    p++;
+                    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+                    if (p < end && *p == '"') {
+                        p++;
+                        size_t w = 0;
+                        while (p < end && *p != '"') {
+                            char ch = *p++;
+                            if (ch == '\\' && p < end) ch = *p++;
+                            if (w + 1u < out_cap) out_val[w++] = ch;
+                        }
+                        if (p >= end) { out_val[0] = '\0'; return 0; }
+                        out_val[w] = '\0';
+                        return 1;
+                    }
+                }
+            }
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return 0;
+}
+
+/* Parses `POST /v1/abort` JSON body (`{"abort_all": true}` or `{"request_id": "<id>"}`).
+   Returns 0 on valid JSON, -1 on malformed JSON. */
+PSIONIC_SEC_UNUSED static int psionic_parse_abort_json(const char *body, size_t body_len,
+                                                       int *out_abort_all,
+                                                       char *out_req_id, size_t req_id_cap) {
+    if (out_abort_all) *out_abort_all = 0;
+    if (out_req_id && req_id_cap > 0) out_req_id[0] = '\0';
+    if (!body || body_len == 0) {
+        if (out_abort_all) *out_abort_all = 1;
+        return 0;
+    }
+    const char *s = body;
+    const char *e = body + body_len;
+    while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    if (s == e) {
+        if (out_abort_all) *out_abort_all = 1;
+        return 0;
+    }
+    if (*s != '{' || e[-1] != '}') return -1;
+
+    int has_req_id = psionic_json_extract_str_field(s, (size_t)(e - s), "request_id", out_req_id, req_id_cap);
+
+    /* Scan top-level `"abort_all"` boolean if present */
+    int has_abort_all = 0;
+    int abort_all_val = 0;
+    const char *p = s;
+    int depth = 0;
+    while (p < e) {
+        char c = *p++;
+        if (c == '"') {
+            const char *ks = p;
+            while (p < e && *p != '"') {
+                if (*p == '\\' && p + 1 < e) p += 2;
+                else p++;
+            }
+            if (p >= e) return -1;
+            size_t slen = (size_t)(p - ks);
+            p++;
+            if (depth == 1 && slen == 9u && memcmp(ks, "abort_all", 9u) == 0) {
+                while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+                if (p >= e || *p != ':') return -1;
+                p++;
+                while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+                if ((size_t)(e - p) >= 4u && memcmp(p, "true", 4u) == 0) {
+                    has_abort_all = 1;
+                    abort_all_val = 1;
+                    p += 4;
+                } else if ((size_t)(e - p) >= 5u && memcmp(p, "false", 5u) == 0) {
+                    has_abort_all = 1;
+                    abort_all_val = 0;
+                    p += 5;
+                } else {
+                    return -1;
+                }
+            }
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (depth == 0) return -1;
+            depth--;
+        }
+    }
+    if (depth != 0) return -1;
+    if (has_abort_all) {
+        if (out_abort_all) *out_abort_all = abort_all_val;
+    } else if (!has_req_id || !out_req_id || !out_req_id[0]) {
+        /* Empty `{}` defaults to abort_all = true */
+        if (out_abort_all) *out_abort_all = 1;
+    }
+    return 0;
+}
+
+/* Extracts optional client request ID from `X-Request-Id` HTTP header or `"request_id"` JSON field. */
+PSIONIC_SEC_UNUSED static void psionic_extract_client_req_id(const char *hdr, size_t hdr_len,
+                                                             const char *body, size_t body_len,
+                                                             char *out_id, size_t out_cap) {
+    if (!out_id || out_cap == 0) return;
+    out_id[0] = '\0';
+    if (hdr && hdr_len > 0) {
+        const char *end = hdr + hdr_len;
+        const char *line = strstr(hdr, "\r\n");
+        if (line && line + 2 < end) {
+            line += 2;
+            while (line < end) {
+                const char *eol = (const char *)memchr(line, '\n', (size_t)(end - line));
+                const char *le = eol ? eol : end;
+                const char *ve = le;
+                if (ve > line && ve[-1] == '\r') ve--;
+                if (ve == line) break;
+                if ((size_t)(ve - line) >= 13u && line[12] == ':') {
+                    int m = 1;
+                    static const char k_xreq[] = "x-request-id";
+                    for (size_t i = 0; i < 12u; i++) {
+                        if (tolower((unsigned char)line[i]) != k_xreq[i]) { m = 0; break; }
+                    }
+                    if (m) {
+                        const char *v = line + 13u;
+                        while (v < ve && (*v == ' ' || *v == '\t')) v++;
+                        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                        size_t n = (size_t)(ve - v);
+                        if (n >= out_cap) n = out_cap - 1u;
+                        if (n > 0) memcpy(out_id, v, n);
+                        out_id[n] = '\0';
+                        if (out_id[0]) return;
+                    }
+                }
+                if (!eol) break;
+                line = eol + 1;
+            }
+        }
+    }
+    if (body && body_len > 0) {
+        (void)psionic_json_extract_str_field(body, body_len, "request_id", out_id, out_cap);
+    }
+}
+
+PSIONIC_SEC_UNUSED static int psionic_format_abort_response_json(char *out, size_t cap,
+                                                                 int aborted,
+                                                                 int in_flight_requests,
+                                                                 int draining,
+                                                                 const PsionicResidencySnapshot *res) {
+    if (!out || cap == 0) return 0;
+    int64_t gpu_b = res ? res->gpu_resident_bytes : 0;
+    int64_t anon_b = res ? res->host_anon_bytes : 0;
+    int64_t peak_b = res ? res->peak_footprint_bytes : 0;
+    return snprintf(out, cap,
+                    "{\"ok\":true,\"aborted\":%d,\"in_flight_requests\":%d,\"draining\":%s,"
+                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                    ",\"peak_footprint_bytes\":%" PRId64 "}",
+                    aborted >= 0 ? aborted : 0,
+                    in_flight_requests >= 0 ? in_flight_requests : 0,
+                    draining ? "true" : "false",
+                    gpu_b, anon_b, peak_b);
+}
+
+PSIONIC_SEC_UNUSED static int psionic_format_residency_fields_json(char *out, size_t cap,
+                                                                   int in_flight_requests,
+                                                                   int draining,
+                                                                   const PsionicResidencySnapshot *res) {
+    if (!out || cap == 0) return 0;
+    int64_t gpu_b = res ? res->gpu_resident_bytes : 0;
+    int64_t anon_b = res ? res->host_anon_bytes : 0;
+    int64_t peak_b = res ? res->peak_footprint_bytes : 0;
+    return snprintf(out, cap,
+                    ",\"in_flight_requests\":%d,\"draining\":%s,"
+                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                    ",\"peak_footprint_bytes\":%" PRId64,
+                    in_flight_requests >= 0 ? in_flight_requests : 0,
+                    draining ? "true" : "false",
+                    gpu_b, anon_b, peak_b);
+}
+
+PSIONIC_SEC_UNUSED static int psionic_format_server_info_syb_fields_json(char *out, size_t cap,
+                                                                         int in_flight_requests,
+                                                                         int draining,
+                                                                         const PsionicResidencySnapshot *res,
+                                                                         int kernel_cache_hit,
+                                                                         double compile_ms) {
+    if (!out || cap == 0) return 0;
+    int64_t gpu_b = res ? res->gpu_resident_bytes : 0;
+    int64_t anon_b = res ? res->host_anon_bytes : 0;
+    int64_t peak_b = res ? res->peak_footprint_bytes : 0;
+    double cms = (compile_ms >= 0.0) ? compile_ms : 0.0;
+    return snprintf(out, cap,
+                    ",\"in_flight_requests\":%d,\"draining\":%s,"
+                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                    ",\"peak_footprint_bytes\":%" PRId64
+                    ",\"kernel_cache_hit\":%s,\"compile_ms\":%.3f",
+                    in_flight_requests >= 0 ? in_flight_requests : 0,
+                    draining ? "true" : "false",
+                    gpu_b, anon_b, peak_b,
+                    kernel_cache_hit ? "true" : "false",
+                    cms);
+}
+
+#ifndef PSIONIC_SERVE_RESIDENCY_ONLY
 
 #define PSIONIC_ENC_V2_MAGIC       "PSQ4ENC2"
 #define PSIONIC_ENC_V2_HDR_BYTES   80u
@@ -1401,5 +2209,7 @@ PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
                                 max_tokens_limit, max_prompt_bound);
 }
 #endif /* PSIONIC_HAS_OACI_COAX */
+
+#endif /* PSIONIC_SERVE_RESIDENCY_ONLY */
 
 #endif /* PSIONIC_SERVE_SECURITY_H */

@@ -5,6 +5,8 @@
 
 #include "nemochonk-metal.h"
 #include "parent-watch.h"
+#define PSIONIC_SERVE_RESIDENCY_ONLY 1
+#include "psionic-serve-security.h"
 #if defined(__has_include)
 #if __has_include("nemochonk-config-gen.h")
 #define NC_HAS_COAX_CONFIG 1
@@ -1601,8 +1603,16 @@ int main(int argc, char **argv) {
         bool stream;
         bool alive;
     };
+    PsionicAbortRegistry abort_reg;
+    psionic_abort_reg_init(&abort_reg);
+    struct NcAbortGuard {
+        PsionicAbortRegistry *reg;
+        int tok;
+        NcAbortGuard(PsionicAbortRegistry *r, const char *crid) : reg(r), tok(psionic_abort_reg_enter(r, nullptr, crid, nullptr)) {}
+        ~NcAbortGuard() { psionic_abort_reg_leave(reg, tok); }
+    };
     auto prefill_ping = [](int done, int total, void *vctx) -> int {
-        if (g_nc_stop) return 1;
+        if (g_nc_stop || psionic_abort_tls_should_abort()) return 1;
         PrefillPingCtx *ctx = (PrefillPingCtx *)vctx;
         if (!ctx->stream) return 0;
         char note[128];
@@ -1647,7 +1657,51 @@ int main(int argc, char **argv) {
             }
 
             if (method == "GET" && (path == "/health" || path == "/v1/health")) {
-                nc_http_send_json(cfd, 200, "OK", "{\"ok\":true,\"status\":\"ok\",\"model\":\"" + model_id + "\"}");
+                NcMetalInfo info;
+                nc_metal_info(eng, &info);
+                int live_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char rfields[320];
+                (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
+                std::string esc_model;
+                ncj_escape(esc_model, model_id);
+                nc_http_send_json(cfd, 200, "OK",
+                    "{\"ok\":true,\"status\":\"ok\",\"model\":\"" + esc_model + "\"" + std::string(rfields) + "}");
+                close(cfd);
+                return;
+            }
+
+            if (method == "POST" && path == "/v1/abort") {
+                if (!psionic_peer_is_loopback(cfd)) {
+                    nc_http_send_json(cfd, 403, "Forbidden",
+                        "{\"error\":{\"message\":\"POST /v1/abort requires loopback client\",\"type\":\"permission_error\"}}");
+                    close(cfd);
+                    return;
+                }
+                int abort_all = 0;
+                char target_id[PSIONIC_ABORT_REQ_ID_MAX];
+                if (psionic_parse_abort_json(body.data(), body.size(), &abort_all, target_id, sizeof(target_id)) != 0) {
+                    nc_http_send_json(cfd, 400, "Bad Request",
+                        "{\"error\":{\"message\":\"invalid JSON body for /v1/abort\",\"type\":\"invalid_request_error\"}}");
+                    close(cfd);
+                    return;
+                }
+                int pre_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int aborted = psionic_abort_reg_trigger(&abort_reg, abort_all, target_id);
+                if (abort_all && aborted == 0 && pre_inf > 0) aborted = pre_inf;
+                int post_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                NcMetalInfo info;
+                nc_metal_info(eng, &info);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char abuf[512];
+                int an = psionic_format_abort_response_json(abuf, sizeof(abuf), aborted, post_inf, draining, &rsnap);
+                nc_http_send_json(cfd, 200, "OK", std::string(abuf, an > 0 ? (size_t)an : 0u));
                 close(cfd);
                 return;
             }
@@ -1658,17 +1712,29 @@ int main(int argc, char **argv) {
 #if defined(__APPLE__)
                 const char *bk_str = "psionic-metal";
                 const char *act_bk = "metal";
+                int kc_hit = pm_last_kernel_cache_hit() ? 1 : 0;
+                double kc_ms = pm_last_compile_ms();
 #else
                 const char *bk_str = "psionic-cuda";
                 const char *act_bk = "cuda";
+                int kc_hit = pc_last_kernel_cache_hit() ? 1 : 0;
+                double kc_ms = pc_last_compile_ms();
 #endif
-                int64_t alloc_mb = (info.weights_bytes + info.state_bytes) / (1024LL * 1024LL);
+                int live_inf = psionic_abort_reg_in_flight(&abort_reg);
+                int draining = psionic_abort_reg_draining(&abort_reg);
+                int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
+                PsionicResidencySnapshot rsnap;
+                psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
+                char syb_fields[400];
+                (void)psionic_format_server_info_syb_fields_json(
+                    syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+                int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);
                 const char *mdj = !md_json.empty()
                     ? md_json.c_str()
                     : "{\"enabled\":false,\"matched_id\":null,\"file\":null,\"reason\":null,\"applied\":[]}";
                 std::string esc_model;
                 ncj_escape(esc_model, model_id);
-                char pbuf[12288];
+                char pbuf[12800];
                 snprintf(pbuf, sizeof(pbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-nemochonk-v1\","
                     "\"backend\":\"%s\",\"active_backend\":\"%s\","
@@ -1689,7 +1755,7 @@ int main(int argc, char **argv) {
                     "\"model_defaults\":%s,"
                     "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
                     "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
-                    "\"evictions\":%llu,\"num_retractions_total\":0}}",
+                    "\"evictions\":%llu,\"num_retractions_total\":0}%s}",
                     bk_str, act_bk, esc_model.c_str(), esc_model.c_str(),
                     info.max_seq, info.mtp_ready ? "true" : "false", info.mtp_depth,
                     (long long)alloc_mb, (long long)alloc_mb,
@@ -1699,7 +1765,8 @@ int main(int argc, char **argv) {
                     mdj,
                     (unsigned long long)cache_dev_hits.load(std::memory_order_relaxed),
                     (unsigned long long)cache_dev_toks.load(std::memory_order_relaxed),
-                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed));
+                    (unsigned long long)cache_evictions.load(std::memory_order_relaxed),
+                    syb_fields);
                 nc_http_send_json(cfd, 200, "OK", pbuf);
                 close(cfd);
                 return;
@@ -1859,7 +1926,14 @@ int main(int argc, char **argv) {
                     return;
                 }
 
+                char crid[PSIONIC_ABORT_REQ_ID_MAX];
+                psionic_extract_client_req_id(nullptr, 0, body.data(), body.size(), crid, sizeof(crid));
+                NcAbortGuard chat_guard(&abort_reg, crid);
                 std::lock_guard<std::mutex> lock(infer_mu);
+                if (psionic_abort_tls_should_abort()) {
+                    close(cfd);
+                    return;
+                }
 
                 int cached_hit = 0;
                 if (cache_prompt && !cached_tokens.empty() && prompt_toks.size() > cached_tokens.size() &&
@@ -1885,6 +1959,7 @@ int main(int argc, char **argv) {
                 em.client_fd = cfd;
                 em.stream = stream;
                 em.req_id = "chatcmpl-nc-" + std::to_string(rnum);
+                psionic_abort_tls_set_req_id(em.req_id.c_str());
                 em.model_name = req_model;
                 em.created = (long)time(NULL);
                 if (const NcJVal *st = root.get("stop")) {
@@ -1949,7 +2024,7 @@ int main(int argc, char **argv) {
                     if (em.on_token(cur_tok, tok)) {
                         finish_reason = "stop";
                     } else {
-                        while (em.completion_tokens < max_tokens && !g_nc_stop && nc_metal_pos(eng) + 1 < cfg.max_seq) {
+                        while (em.completion_tokens < max_tokens && !g_nc_stop && !psionic_abort_tls_should_abort() && nc_metal_pos(eng) + 1 < cfg.max_seq) {
                             int rem = max_tokens - em.completion_tokens;
                             uint32_t out_toks[8] = {0};
                             int acc = 0;

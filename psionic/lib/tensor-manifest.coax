@@ -1534,7 +1534,7 @@ tm_binding_v2_digest :: (
   pk: [32] u8; sig: [64] u8;
   #assert tm_sign_ed25519(root[..], seed[..], pk[..], sig[..]);
   fl := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], body[..], ser.total_len);
-  pt_out: [4] TmTensor; act_out: [4] TmTensor; got_root: [32] u8;
+  pt_out: [4] TmTensor; act_out: [4] TmTensor; got_root: [32] u8; scr: [1024] u8;
 
   if fault == 0 {
     // Flip a byte in a GGUF metadata value (mw[2].begin is u8 value 255)
@@ -1553,7 +1553,6 @@ tm_binding_v2_digest :: (
     #assert tm_verify_file_mem(gguf[..], body[0..<fl], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], empty[0..<0], got_root[..]) == TmStatus.wrong_signer;
   } else {
     // Missing embedded manifest when no detached manifest supplied
-    scr: [1024] u8;
     #assert tm_verify_file_mem(gguf[..], empty[0..<0], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[..], got_root[..]) == TmStatus.missing_sig;
   }
 }
@@ -2059,8 +2058,9 @@ tm_binding_v2_digest :: (
     "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 0\nmanifest_root 000000000000000000000000000000000000000000000000000000000000000z\n",
     "psionic-tensor-manifest-v1"
   ];
+  buf: [512] u8;
   for bi: 0..<bad_ms.count {
-    s := bad_ms[bi]; buf: [512] u8; for k: 0..<s.count { buf[k] = s[k]; }
+    s := bad_ms[bi]; for k: 0..<s.count { buf[k] = s[k]; }
     st_p := tm_parse_manifest(buf[0..<s.count], out2[..]).status;
     if bi == 4 { #assert st_p == TmStatus.format; }
     else if bi == 6 { #assert st_p == TmStatus.duplicate; }
@@ -2103,9 +2103,10 @@ tm_binding_v2_digest :: (
     "sig ed25519 z000000000000000000000000000000000000000000000000000000000000000 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n",
     "sig ed25519 0000000000000000000000000000000000000000000000000000000000000000 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
   ];
+  b_s: [2048] u8;
   for bi: 0..<7 {
     s := bad_sigs[bi];
-    b_s: [2048] u8; for k: 0..<sm2.total_len { b_s[k] = mb[k]; }
+    for k: 0..<sm2.total_len { b_s[k] = mb[k]; }
     for k: 0..<s.count { b_s[sm2.total_len + k] = s[k]; }
     st_s := tm_parse_manifest(b_s[0..<sm2.total_len + s.count], out2[..]).status;
     if bi == 2 || bi == 3 || bi == 5 { #assert st_s == TmStatus.bad_sig; }
