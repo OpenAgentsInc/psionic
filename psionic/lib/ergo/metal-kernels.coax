@@ -10,41 +10,41 @@ ER_NT128 :: 128;
 ER_NEG_INF :: -300000000000000000000000000000000000000.0f32;
 
 // ---- Byte / Halfword / Word helpers (used for cold / fallback MXFP4 & FP8 KV paths)
-er_u8 :: (w:[]u16, bo:int) -> u32 #effects(all) {
+er_u8 :: (w:[]u16, bo:int) -> u32 #effects(reads, traps) {
     wd := cast(u32)w[bo >> 1];
     return ifx (bo & 1) == 0 then wd & 255 else (wd >> 8) & 255;
 }
 
-er_u16 :: (w:[]u16, bo:int) -> u32 #effects(all) {
+er_u16 :: (w:[]u16, bo:int) -> u32 #effects(reads, traps) {
     if (bo & 1) == 0 { return cast(u32)w[bo >> 1]; }
     return er_u8(w, bo) | (er_u8(w, bo + 1) << 8);
 }
 
-er_u32 :: (w:[]u16, bo:int) -> u32 #effects(all) {
+er_u32 :: (w:[]u16, bo:int) -> u32 #effects(reads, traps) {
     return er_u16(w, bo) | (er_u16(w, bo + 2) << 16);
 }
 
-er_bf16_to_f32 :: (h:u16) -> f32 #effects(all) {
+er_bf16_to_f32 :: (h:u16) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(cast(u32)h << 16);
 }
 
-er_f32_to_bf16 :: (x:f32) -> u16 #effects(all) {
+er_f32_to_bf16 :: (x:f32) -> u16 #effects(reads, writes, traps) {
     u := f32_bits(x);
     r := u + 0x7fff + ((u >> 16) & 1);
     return cast(u16)(r >> 16);
 }
 
-er_sigmoid :: (x:f32) -> f32 {
+er_sigmoid :: (x:f32) -> f32 #effects(reads, writes, traps) {
     if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
     e := exp(x);
     return e / (1.0f32 + e);
 }
 
-max :: (a:f32, b:f32) -> f32 {
+max :: (a:f32, b:f32) -> f32 #effects(computes) {
     return ifx a > b then a else b;
 }
 
-er_row_bytes :: (qtype:int, cols:int) -> int #effects(all) {
+er_row_bytes :: (qtype:int, cols:int) -> int #effects(computes, traps) {
     if qtype == 0   { return cols * 4; }
     if qtype == 30  { return cols * 2; }
     if qtype == 8   { return (cols / 32) * 34; }
@@ -59,7 +59,7 @@ er_row_bytes :: (qtype:int, cols:int) -> int #effects(all) {
 }
 
 // kvalues_iq4nl non-uniform 4-bit table (ggml-common.h, exact match to psionic/lib/kquant.coax KQ_IQ4).
-er_iq4nl_val :: (nib:u32) -> f32 {
+er_iq4nl_val :: (nib:u32) -> f32 #effects(computes) {
     n := nib & 15;
     if n == 0  { return -127.0f32; }
     if n == 1  { return -104.0f32; }
@@ -80,13 +80,13 @@ er_iq4nl_val :: (nib:u32) -> f32 {
 }
 
 // ---- MXFP4 (OCP E2M1 + UE8M0/32) helpers
-er_ue8m0_scale :: (e:u32) -> f32 #effects(all) {
+er_ue8m0_scale :: (e:u32) -> f32 #effects(reads, writes, traps) {
     if e == 0 { return f32_from_bits(0x00800000); }
     if e >= 255 { return 0.0f32; }
     return f32_from_bits(e << 23);
 }
 
-er_e2m1_val :: (nib:u32) -> f32 {
+er_e2m1_val :: (nib:u32) -> f32 #effects(computes) {
     mag := nib & 7;
     v:f32 = 0.0f32;
     if mag == 1 { v = 0.5f32; }
@@ -100,7 +100,7 @@ er_e2m1_val :: (nib:u32) -> f32 {
 }
 
 // ---- FP8 E4M3 + UE8M0/32 KV cache helpers (S1 E4 M3, bias 7, max normal 448.0)
-er_fp8_choose_ue8m0 :: (amax:f32) -> u32 #effects(all) {
+er_fp8_choose_ue8m0 :: (amax:f32) -> u32 #effects(reads, writes, traps) {
     if amax <= 0.0f32 { return 0; }
     ratio := amax * (1.0f32 / 448.0f32);
     bits := f32_bits(ratio);
@@ -112,7 +112,7 @@ er_fp8_choose_ue8m0 :: (amax:f32) -> u32 #effects(all) {
     return e_need;
 }
 
-er_fp8_e4m3_encode :: (x:f32, inv_sc:f32) -> u32 #effects(all) {
+er_fp8_e4m3_encode :: (x:f32, inv_sc:f32) -> u32 #effects(reads, writes, traps) {
     bits := f32_bits(x);
     sign := (bits >> 24) & 0x80;
     ax := abs(x) * inv_sc;
@@ -138,7 +138,7 @@ er_fp8_e4m3_encode :: (x:f32, inv_sc:f32) -> u32 #effects(all) {
     return sign | (cast(u32)pe << 3) | m3;
 }
 
-er_fp8_e4m3_decode :: (b:u32, sc:f32) -> f32 #effects(all) {
+er_fp8_e4m3_decode :: (b:u32, sc:f32) -> f32 #effects(reads, writes, traps) {
     sign := ifx (b & 0x80) != 0 then -sc else sc;
     e := (b >> 3) & 15;
     m := b & 7;
@@ -147,8 +147,36 @@ er_fp8_e4m3_decode :: (b:u32, sc:f32) -> f32 #effects(all) {
     return sign * f32_from_bits(fb);
 }
 
+er_f16_scalar :: (h:u32) -> f32 #effects(reads, writes, traps) {
+    sign := (h & 0x8000) << 16;
+    ex := (h >> 10) & 31;
+    mant := h & 1023;
+    if ex == 0 {
+        if mant == 0 { return f32_from_bits(sign); }
+        v := f32(mant) * 5.9604644775390625e-8f32;
+        return ifx sign != 0 then -v else v;
+    }
+    if ex == 31 { return 0.0f32; }
+    return f32_from_bits(sign | ((ex + 112) << 23) | (mant << 13));
+}
+
+er_embed_q8_batch_ref :: (item:int, n_tok:int, dim:int, toks:[]u32, w:[]u16, out:[]f32) #effects(reads, writes, traps) {
+    if item < 0 || item >= n_tok { return; }
+    tok := cast(int)toks[item];
+    rhw := (dim >> 5) * 17;
+    base_hw := tok * rhw;
+    ob := item * dim;
+    for c:0..<dim {
+        bhw := base_hw + (c >> 5) * 17;
+        sc := er_f16_scalar(cast(u32)w[bhw]);
+        qw := cast(u32)w[bhw + 1 + ((c & 31) >> 1)] ^ 0x8080;
+        qb := ifx (c & 1) == 0 then (qw & 255) else (qw >> 8);
+        out[ob + c] = sc * (f32(qb) - 128.0f32);
+    }
+}
+
 // ---- 1. Batched Q8_0 Token Embedding Lookup: items = n_tok, 256 threads
-er_embed_q8_batch :: (item:int, n_tok:int, dim:int, toks:[]u32, w:[]u16, out:[]f32) #export_c #effects(all) {
+er_embed_q8_batch :: (item:int, n_tok:int, dim:int, toks:[]u32, w:[]u16, out:[]f32) #export_c #effects(all) #ref_of(er_embed_q8_batch_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     if item < n_tok {
         tok := cast(int)toks[item];
         rhw := (dim >> 5) * 17;
@@ -171,8 +199,21 @@ er_embed_q8_batch :: (item:int, n_tok:int, dim:int, toks:[]u32, w:[]u16, out:[]f
     }
 }
 
+er_rmsnorm_batch_ref :: (item:int, dim:int, eps:f32, x:[]f32, w:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    base := item * dim;
+    ss:f64 = 0.0;
+    for c:0..<dim {
+        v := f64(x[base + c]);
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(f32(ss) / f32(dim) + eps);
+    for c:0..<dim {
+        out[base + c] = x[base + c] * inv * w[c];
+    }
+}
+
 // ---- 2. Batched RMSNorm: items = n_tok, 256 threads
-er_rmsnorm_batch :: (item:int, dim:int, eps:f32, x:[]f32, w:[]f32, out:[]f32) #export_c #effects(all) {
+er_rmsnorm_batch :: (item:int, dim:int, eps:f32, x:[]f32, w:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_rmsnorm_batch_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     base := item * dim;
     steps := (dim + 255) >> 8;
@@ -198,8 +239,22 @@ er_rmsnorm_batch :: (item:int, dim:int, eps:f32, x:[]f32, w:[]f32, out:[]f32) #e
     }
 }
 
+er_add_rmsnorm_batch_ref :: (item:int, dim:int, eps:f32, dst_inout:[]f32, src:[]f32, w:[]f32, normed_out:[]f32) #effects(reads, writes, traps) {
+    base := item * dim;
+    ss:f64 = 0.0;
+    for c:0..<dim {
+        v := dst_inout[base + c] + src[base + c];
+        dst_inout[base + c] = v;
+        ss += f64(v) * f64(v);
+    }
+    inv := 1.0f32 / sqrt(f32(ss) / f32(dim) + eps);
+    for c:0..<dim {
+        normed_out[base + c] = dst_inout[base + c] * inv * w[c];
+    }
+}
+
 // ---- 3a. Fused Residual Add + RMSNorm (DSpark residual + layernorm fusion): items = n_tok, 256 threads
-er_add_rmsnorm_batch :: (item:int, dim:int, eps:f32, dst_inout:[]f32, src:[]f32, w:[]f32, normed_out:[]f32) #export_c #effects(all) {
+er_add_rmsnorm_batch :: (item:int, dim:int, eps:f32, dst_inout:[]f32, src:[]f32, w:[]f32, normed_out:[]f32) #export_c #effects(all) #ref_of(er_add_rmsnorm_batch_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     base := item * dim;
     steps := (dim + 255) >> 8;
@@ -229,11 +284,38 @@ er_add_rmsnorm_batch :: (item:int, dim:int, eps:f32, dst_inout:[]f32, src:[]f32,
 // ---- 3b. Fused Post-Branch RMSNorm + Precomputed ErgoResidualGate + Optional Next Pre-Norm: items = n_tok, 256 threads
 // bg_rg holds [bg_0..bg_{dim-1}, rg_0..rg_{dim-1}] precomputed once at engine open.
 // When do_next_norm != 0, also normalizes the updated residual by next_norm_w into next_normed_out in the SAME kernel!
+er_rmsnorm_gate_next_batch_ref :: (
+    item:int, dim:int, do_next_norm:int, eps:f32,
+    branch:[]f32, norm_w:[]f32, bg_rg:[]f32,
+    resid_inout:[]f32, next_norm_w:[]f32, next_normed_out:[]f32
+) #effects(reads, writes, traps) {
+    base := item * dim;
+    ss:f64 = 0.0;
+    for c:0..<dim {
+        v := f64(branch[base + c]);
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(f32(ss) / f32(dim) + eps);
+    ss2:f64 = 0.0;
+    for c:0..<dim {
+        post := branch[base + c] * inv * norm_w[c];
+        u := bg_rg[c] * post + bg_rg[dim + c] * resid_inout[base + c];
+        resid_inout[base + c] = u;
+        ss2 += f64(u) * f64(u);
+    }
+    if do_next_norm != 0 {
+        inv2 := 1.0f32 / sqrt(f32(ss2) / f32(dim) + eps);
+        for c:0..<dim {
+            next_normed_out[base + c] = resid_inout[base + c] * inv2 * next_norm_w[c];
+        }
+    }
+}
+
 er_rmsnorm_gate_next_batch :: (
     item:int, dim:int, do_next_norm:int, eps:f32,
     branch:[]f32, norm_w:[]f32, bg_rg:[]f32,
     resid_inout:[]f32, next_norm_w:[]f32, next_normed_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_rmsnorm_gate_next_batch_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     part2:[256]f32;
     base := item * dim;
@@ -278,8 +360,26 @@ er_rmsnorm_gate_next_batch :: (
     }
 }
 
+er_rmsnorm_gate_batch_ref :: (item:int, dim:int, eps:f32, branch:[]f32, norm_w:[]f32, resid_scale:[]f32, resid_inout:[]f32) #effects(reads, writes, traps) {
+    base := item * dim;
+    ss:f64 = 0.0;
+    for c:0..<dim {
+        v := f64(branch[base + c]);
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(f32(ss) / f32(dim) + eps);
+    for c:0..<dim {
+        post := branch[base + c] * inv * norm_w[c];
+        wi := resid_scale[c];
+        bg := er_sigmoid(wi);
+        sp := ifx wi > 40.0f32 then wi else (ifx wi < -40.0f32 then exp(wi) else log(1.0f32 + exp(wi)));
+        rg := sqrt(1.0f32 + bg) * exp(-0.5f32 * sp);
+        resid_inout[base + c] = bg * post + rg * resid_inout[base + c];
+    }
+}
+
 // Keep standalone er_rmsnorm_gate_batch for compatibility
-er_rmsnorm_gate_batch :: (item:int, dim:int, eps:f32, branch:[]f32, norm_w:[]f32, resid_scale:[]f32, resid_inout:[]f32) #export_c #effects(all) {
+er_rmsnorm_gate_batch :: (item:int, dim:int, eps:f32, branch:[]f32, norm_w:[]f32, resid_scale:[]f32, resid_inout:[]f32) #export_c #effects(all) #ref_of(er_rmsnorm_gate_batch_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     base := item * dim;
     steps := (dim + 255) >> 8;
@@ -315,8 +415,41 @@ er_rmsnorm_gate_batch :: (item:int, dim:int, eps:f32, branch:[]f32, norm_w:[]f32
 // ---- 4a. High-Bandwidth Exact FP32 Q8_0 Matvec for nb = 1..9 (128 threads = 4 warps, 8 rows/TG for test compat; see er_q8_proj_16r for 16 rows/TG!)
 // Note: ergo_metal_test_matvec launches ceil(rows/8) items, so er_q8_matvec_nb keeps 8 rows/TG, while engine calls er_q8_proj_16r (16 rows/TG + tg_x SRAM)!
 // mode: 0 = write, 1 = add (+=), 2 = write ReLU^2!
+er_q8_matvec_nb_ref :: (item:int, rows:int, full_cols:int, col_off:int, sub_cols:int, nb:int, add:int,
+                         w:[]u16, x:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    rhw_full := (full_cols >> 5) * 17;
+    hw_off   := (col_off >> 5) * 17;
+    scols_b  := sub_cols & 131071;
+    blocks   := scols_b >> 5;
+    for r_loc:0..<8 {
+        r := item * 8 + r_loc;
+        if r < rows {
+            rb_hw := r * rhw_full + hw_off;
+            for t:0..<nb {
+                acc:f64 = 0.0;
+                for blk:0..<blocks {
+                    hw := rb_hw + blk * 17;
+                    sc := er_f16_scalar(cast(u32)w[hw]);
+                    for k:0..<16 {
+                        qw := cast(u32)w[hw + 1 + k] ^ 0x8080;
+                        u0 := sc * (f32(qw & 255) - 128.0f32);
+                        u1 := sc * (f32(qw >> 8) - 128.0f32);
+                        xb := t * scols_b + blk * 32 + 2 * k;
+                        acc += f64(u0) * f64(x[xb]) + f64(u1) * f64(x[xb + 1]);
+                    }
+                }
+                sv := f32(acc);
+                oi := t * rows + r;
+                if add == 1 { out[oi] = out[oi] + sv; }
+                else if add == 2 { p := ifx sv > 0.0f32 then sv else 0.0f32; out[oi] = p * p; }
+                else { out[oi] = sv; }
+            }
+        }
+    }
+}
+
 er_q8_matvec_nb :: (item:int, rows:int, full_cols:int, col_off:int, sub_cols:int, nb:int, add:int,
-                    w:[]u16, x:[]f32, out:[]f32) #export_c #effects(all) {
+                    w:[]u16, x:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_q8_matvec_nb_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rhw_full := (full_cols >> 5) * 17;
     hw_off   := (col_off >> 5) * 17;
     scols_b  := sub_cols & 131071;
@@ -853,8 +986,29 @@ er_q8_mma32_dspark :: (item:int, rows:int, cols:int, nb:int, w:[]u16, x:[]f32, o
     }
 }
 
+er_f32_matvec_nb_ref :: (item:int, rows:int, cols:int, nb:int, w:[]f32, x:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    rows_b := rows & 1023;
+    cols_b := cols & 65535;
+    if rows_b <= 0 { return; }
+    t0 := (item / rows_b) * 8;
+    row := item % rows_b;
+    rem := nb - t0;
+    if row < rows_b && rem > 0 {
+        nt := ifx rem < 8 then rem else 8;
+        wb := row * cols_b;
+        for tk:0..<nt {
+            acc:f64 = 0.0;
+            xb := (t0 + tk) * cols_b;
+            for c:0..<cols_b {
+                acc += f64(w[wb + c]) * f64(x[xb + c]);
+            }
+            out[(t0 + tk) * rows_b + row] = f32(acc);
+        }
+    }
+}
+
 // ---- 5. High-Occupancy Batched F32 Router Gate Matvec [E, hidden]: items = ceil(nb / 8) * rows, 256 threads (8 warps, 0 stack arrays!)
-er_f32_matvec_nb :: (item:int, rows:int, cols:int, nb:int, w:[]f32, x:[]f32, out:[]f32) #export_c #effects(all) {
+er_f32_matvec_nb :: (item:int, rows:int, cols:int, nb:int, w:[]f32, x:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_f32_matvec_nb_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[2048]f32;
     rows_b := rows & 1023;
     cols_b := cols & 65535;
@@ -903,9 +1057,176 @@ er_f32_matvec_nb :: (item:int, rows:int, cols:int, nb:int, w:[]f32, x:[]f32, out
     }
 }
 
+er_dot8_any_scalar_ref :: (
+    qtype:int, w:[]u16, scales:[]u16, grids:[]u32, rbo:int, sbo:int, blk:int, lane:int,
+    x:[]f32, xb:int
+) -> f32 #effects(reads, writes, traps) {
+    ib32 := lane >> 2;
+    l := lane & 3;
+    col8 := blk * 256 + lane * 8;
+    db:f32 = 0.0f32;
+    u0:f32 = 0.0f32; u1:f32 = 0.0f32; u2:f32 = 0.0f32; u3:f32 = 0.0f32;
+    u4:f32 = 0.0f32; u5:f32 = 0.0f32; u6:f32 = 0.0f32; u7:f32 = 0.0f32;
+    if qtype == 16 {
+        hw := (rbo >> 1) + blk * 33;
+        wg := cast(u32)w[hw + 1 + ib32 * 4 + (l >> 1)];
+        gidx := cast(int)(ifx (l & 1) == 0 then wg & 255 else wg >> 8);
+        ahi := cast(u32)w[hw + 3 + ib32 * 4] | (cast(u32)w[hw + 4 + ib32 * 4] << 16);
+        db = er_f16_scalar(cast(u32)w[hw]) * (0.5f32 + f32(ahi >> 28)) * 0.25f32;
+        sidx := ifx l == 0 then ahi & 127 else ifx l == 1 then (ahi >> 7) & 127 else ifx l == 2 then (ahi >> 14) & 127 else (ahi >> 21) & 127;
+        sp := sidx ^ (sidx >> 4); sp = sp ^ (sp >> 2); sp = sp ^ (sp >> 1);
+        signs := sidx | ((sp & 1) << 7);
+        lo := grids[gidx * 2]; hi := grids[gidx * 2 + 1];
+        u0 = ifx (signs & 1) != 0 then -f32(lo & 255) else f32(lo & 255);
+        u1 = ifx (signs & 2) != 0 then -f32((lo >> 8) & 255) else f32((lo >> 8) & 255);
+        u2 = ifx (signs & 4) != 0 then -f32((lo >> 16) & 255) else f32((lo >> 16) & 255);
+        u3 = ifx (signs & 8) != 0 then -f32(lo >> 24) else f32(lo >> 24);
+        u4 = ifx (signs & 16) != 0 then -f32(hi & 255) else f32(hi & 255);
+        u5 = ifx (signs & 32) != 0 then -f32((hi >> 8) & 255) else f32((hi >> 8) & 255);
+        u6 = ifx (signs & 64) != 0 then -f32((hi >> 16) & 255) else f32((hi >> 16) & 255);
+        u7 = ifx (signs & 128) != 0 then -f32(hi >> 24) else f32(hi >> 24);
+    } else if qtype == 17 {
+        hw := (rbo >> 1) + blk * 37;
+        wsc := cast(u32)w[hw + 33 + (ib32 >> 1)];
+        scb := ifx (ib32 & 1) == 0 then wsc & 255 else wsc >> 8;
+        sn := ifx l < 2 then scb & 15 else scb >> 4;
+        db = er_f16_scalar(cast(u32)w[hw]) * (0.5f32 + f32(sn)) * 0.25f32;
+        qw := cast(u32)w[hw + 1 + ib32 * 4 + l];
+        gidx := cast(int)(qw & 511);
+        sidx := qw >> 9;
+        sw := grids[4352 + cast(int)(sidx >> 2)];
+        signs := ifx (sidx & 3) == 0 then sw & 255 else ifx (sidx & 3) == 1 then (sw >> 8) & 255 else ifx (sidx & 3) == 2 then (sw >> 16) & 255 else sw >> 24;
+        lo := grids[512 + gidx * 2]; hi := grids[512 + gidx * 2 + 1];
+        u0 = ifx (signs & 1) != 0 then -f32(lo & 255) else f32(lo & 255);
+        u1 = ifx (signs & 2) != 0 then -f32((lo >> 8) & 255) else f32((lo >> 8) & 255);
+        u2 = ifx (signs & 4) != 0 then -f32((lo >> 16) & 255) else f32((lo >> 16) & 255);
+        u3 = ifx (signs & 8) != 0 then -f32(lo >> 24) else f32(lo >> 24);
+        u4 = ifx (signs & 16) != 0 then -f32(hi & 255) else f32(hi & 255);
+        u5 = ifx (signs & 32) != 0 then -f32((hi >> 8) & 255) else f32((hi >> 8) & 255);
+        u6 = ifx (signs & 64) != 0 then -f32((hi >> 16) & 255) else f32((hi >> 16) & 255);
+        u7 = ifx (signs & 128) != 0 then -f32(hi >> 24) else f32(hi >> 24);
+    } else if qtype == 22 {
+        hw := (rbo >> 1) + blk * 41;
+        wsc := cast(u32)w[hw + 37 + (ib32 >> 1)];
+        scb := ifx (ib32 & 1) == 0 then wsc & 255 else wsc >> 8;
+        sn := ifx l < 2 then scb & 15 else scb >> 4;
+        db = er_f16_scalar(cast(u32)w[hw]) * (0.5f32 + f32(sn)) * 0.25f32;
+        wql := cast(u32)w[hw + 1 + ib32 * 2 + (l >> 1)];
+        ql := ifx (l & 1) == 0 then wql & 255 else wql >> 8;
+        wqh := cast(u32)w[hw + 33 + (ib32 >> 1)];
+        qhb := ifx (ib32 & 1) == 0 then wqh & 255 else wqh >> 8;
+        qh_hi := ifx l == 0 then (qhb << 8) & 0x300 else ifx l == 1 then (qhb << 6) & 0x300 else ifx l == 2 then (qhb << 4) & 0x300 else (qhb << 2) & 0x300;
+        gidx := cast(int)(ql | qh_hi);
+        wsg := cast(u32)w[hw + 17 + ib32 * 2 + (l >> 1)];
+        signs := ifx (l & 1) == 0 then wsg & 255 else wsg >> 8;
+        lo := grids[1536 + gidx * 2]; hi := grids[1536 + gidx * 2 + 1];
+        u0 = ifx (signs & 1) != 0 then -f32(lo & 255) else f32(lo & 255);
+        u1 = ifx (signs & 2) != 0 then -f32((lo >> 8) & 255) else f32((lo >> 8) & 255);
+        u2 = ifx (signs & 4) != 0 then -f32((lo >> 16) & 255) else f32((lo >> 16) & 255);
+        u3 = ifx (signs & 8) != 0 then -f32(lo >> 24) else f32(lo >> 24);
+        u4 = ifx (signs & 16) != 0 then -f32(hi & 255) else f32(hi & 255);
+        u5 = ifx (signs & 32) != 0 then -f32((hi >> 8) & 255) else f32((hi >> 8) & 255);
+        u6 = ifx (signs & 64) != 0 then -f32((hi >> 16) & 255) else f32((hi >> 16) & 255);
+        u7 = ifx (signs & 128) != 0 then -f32(hi >> 24) else f32(hi >> 24);
+    } else if qtype == 18 {
+        hw := (rbo >> 1) + blk * 49;
+        aux32 := cast(u32)w[hw + 33 + ib32 * 2] | (cast(u32)w[hw + 34 + ib32 * 2] << 16);
+        db = er_f16_scalar(cast(u32)w[hw]) * (0.5f32 + f32(aux32 >> 28)) * 0.5f32;
+        sidx := ifx l == 0 then aux32 & 127 else ifx l == 1 then (aux32 >> 7) & 127 else ifx l == 2 then (aux32 >> 14) & 127 else (aux32 >> 21) & 127;
+        sp := sidx ^ (sidx >> 4); sp = sp ^ (sp >> 2); sp = sp ^ (sp >> 1);
+        signs := sidx | ((sp & 1) << 7);
+        qp := cast(u32)w[hw + 1 + ib32 * 4 + l];
+        lo := grids[3584 + cast(int)(qp & 255)];
+        hi := grids[3584 + cast(int)(qp >> 8)];
+        u0 = ifx (signs & 1) != 0 then -f32(lo & 255) else f32(lo & 255);
+        u1 = ifx (signs & 2) != 0 then -f32((lo >> 8) & 255) else f32((lo >> 8) & 255);
+        u2 = ifx (signs & 4) != 0 then -f32((lo >> 16) & 255) else f32((lo >> 16) & 255);
+        u3 = ifx (signs & 8) != 0 then -f32(lo >> 24) else f32(lo >> 24);
+        u4 = ifx (signs & 16) != 0 then -f32(hi & 255) else f32(hi & 255);
+        u5 = ifx (signs & 32) != 0 then -f32((hi >> 8) & 255) else f32((hi >> 8) & 255);
+        u6 = ifx (signs & 64) != 0 then -f32((hi >> 16) & 255) else f32((hi >> 16) & 255);
+        u7 = ifx (signs & 128) != 0 then -f32(hi >> 24) else f32(hi >> 24);
+    } else if qtype == 21 {
+        hw := (rbo >> 1) + blk * 55;
+        wsc := cast(u32)w[hw + 53 + (ib32 >> 2)];
+        scb := ifx (ib32 & 2) == 0 then wsc & 255 else wsc >> 8;
+        sn := ifx (ib32 & 1) != 0 then scb >> 4 else scb & 15;
+        db = er_f16_scalar(cast(u32)w[hw]) * f32(1 + 2 * cast(int)sn);
+        wqh := cast(u32)w[hw + 33 + (ib32 >> 1)];
+        qhb := ifx (ib32 & 1) == 0 then wqh & 255 else wqh >> 8;
+        qp := cast(u32)w[hw + 1 + ib32 * 4 + l];
+        hb0 := ifx l == 0 then (qhb << 8) & 256 else ifx l == 1 then (qhb << 6) & 256 else ifx l == 2 then (qhb << 4) & 0x100 else (qhb << 2) & 256;
+        hb1 := ifx l == 0 then (qhb << 7) & 256 else ifx l == 1 then (qhb << 5) & 256 else ifx l == 2 then (qhb << 3) & 0x100 else (qhb << 1) & 256;
+        wsg := cast(u32)w[hw + 37 + ib32 * 2 + (l >> 1)];
+        signs := ifx (l & 1) == 0 then wsg & 255 else wsg >> 8;
+        lo := grids[3840 + cast(int)((qp & 255) | hb0)];
+        hi := grids[3840 + cast(int)((qp >> 8) | hb1)];
+        u0 = ifx (signs & 1) != 0 then -f32(lo & 255) else f32(lo & 255);
+        u1 = ifx (signs & 2) != 0 then -f32((lo >> 8) & 255) else f32((lo >> 8) & 255);
+        u2 = ifx (signs & 4) != 0 then -f32((lo >> 16) & 255) else f32((lo >> 16) & 255);
+        u3 = ifx (signs & 8) != 0 then -f32(lo >> 24) else f32(lo >> 24);
+        u4 = ifx (signs & 16) != 0 then -f32(hi & 255) else f32(hi & 255);
+        u5 = ifx (signs & 32) != 0 then -f32((hi >> 8) & 255) else f32((hi >> 8) & 255);
+        u6 = ifx (signs & 64) != 0 then -f32((hi >> 16) & 255) else f32((hi >> 16) & 255);
+        u7 = ifx (signs & 128) != 0 then -f32(hi >> 24) else f32(hi >> 24);
+    } else if qtype == 23 {
+        hw := (rbo >> 1) + blk * 68;
+        sh := cast(u32)w[hw + 1];
+        wsl := cast(u32)w[hw + 2 + (ib32 >> 2)];
+        sl_nib := (wsl >> cast(u32)((ib32 & 3) * 4)) & 15;
+        ls := cast(int)(sl_nib | (((sh >> cast(u32)(ib32 * 2)) & 3) << 4));
+        db = er_f16_scalar(cast(u32)w[hw]) * f32(ls - 32);
+        qb := hw + 4 + ib32 * 8 + (l & 1) * 4;
+        w0 := cast(u32)w[qb]; w1 := cast(u32)w[qb + 1]; w2 := cast(u32)w[qb + 2]; w3 := cast(u32)w[qb + 3];
+        if l < 2 {
+            u0 = er_iq4nl_val(w0); u1 = er_iq4nl_val(w0 >> 8);
+            u2 = er_iq4nl_val(w1); u3 = er_iq4nl_val(w1 >> 8);
+            u4 = er_iq4nl_val(w2); u5 = er_iq4nl_val(w2 >> 8);
+            u6 = er_iq4nl_val(w3); u7 = er_iq4nl_val(w3 >> 8);
+        } else {
+            u0 = er_iq4nl_val(w0 >> 4); u1 = er_iq4nl_val(w0 >> 12);
+            u2 = er_iq4nl_val(w1 >> 4); u3 = er_iq4nl_val(w1 >> 12);
+            u4 = er_iq4nl_val(w2 >> 4); u5 = er_iq4nl_val(w2 >> 12);
+            u6 = er_iq4nl_val(w3 >> 4); u7 = er_iq4nl_val(w3 >> 12);
+        }
+    } else if qtype == 100 {
+        db = er_ue8m0_scale(er_u8(scales, sbo + (col8 >> 5)));
+        pw := er_u32(w, rbo + (col8 >> 1));
+        u0 = er_e2m1_val(pw & 15); u1 = er_e2m1_val((pw >> 4) & 15); u2 = er_e2m1_val((pw >> 8) & 15); u3 = er_e2m1_val((pw >> 12) & 15);
+        u4 = er_e2m1_val((pw >> 16) & 15); u5 = er_e2m1_val((pw >> 20) & 15); u6 = er_e2m1_val((pw >> 24) & 15); u7 = er_e2m1_val((pw >> 28) & 15);
+    }
+    return db * (u0*x[xb] + u1*x[xb+1] + u2*x[xb+2] + u3*x[xb+3] + u4*x[xb+4] + u5*x[xb+5] + u6*x[xb+6] + u7*x[xb+7]);
+}
+
+er_any_matvec_nb_ref :: (item:int, rows:int, cols:int, nb:int, qtype:int,
+                         w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    rb := er_row_bytes(qtype, cols);
+    sb := cols >> 5;
+    blocks256 := (cols + 255) >> 8;
+    for sg:0..<4 {
+        row := item * 4 + sg;
+        if row < rows {
+            rbo := row * rb;
+            sbo := row * sb;
+            for t:0..<nb {
+                acc:f64 = 0.0;
+                for blk:0..<blocks256 {
+                    for lane:0..<32 {
+                        col8 := blk * 256 + lane * 8;
+                        if col8 < cols {
+                            acc += f64(er_dot8_any_scalar_ref(qtype, w, scales, grids, rbo, sbo, blk, lane, x, t * cols + col8));
+                        }
+                    }
+                }
+                out[t * rows + row] = f32(acc);
+            }
+        }
+    }
+}
+
 // ---- 6. Universal Matvec for ergo_metal_test_matvec (Q8_0, MXFP4, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S)
 er_any_matvec_nb :: (item:int, rows:int, cols:int, nb:int, qtype:int,
-                     w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #export_c #effects(all) {
+                     w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_any_matvec_nb_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rb := er_row_bytes(qtype, cols);
     sb := cols >> 5;
     blocks256 := (cols + 255) >> 8;
@@ -1076,10 +1397,75 @@ er_any_matvec_nb :: (item:int, rows:int, cols:int, nb:int, qtype:int,
     }
 }
 
+er_mm_prefill_any_ref :: (item:int, rows:int, cols:int, n_tok:int, qtype:int, exp_id:int,
+                          w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    rows_b := rows & 524287;
+    cols_b := cols & 131071;
+    ntok_b := n_tok & 8191;
+    r_tiles := (rows_b + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    do_relu2 := exp_id == -2 || exp_id == 512;
+    eid := ifx exp_id > 0 && exp_id < 256 then (exp_id & 255) else 0;
+    rb := er_row_bytes(qtype, cols_b);
+    sb := cols_b >> 5;
+    eb_rbo := eid * rows_b * rb;
+    eb_sbo := eid * rows_b * sb;
+    blocks := cols_b >> 5;
+    for dt:0..<64 {
+        t := t0 + dt;
+        if t < ntok_b {
+            for dr:0..<32 {
+                row := r0 + dr;
+                if row < rows_b {
+                    rbo := eb_rbo + row * rb;
+                    sbo := eb_sbo + row * sb;
+                    acc:f64 = 0.0;
+                    for blk:0..<blocks {
+                        xb := t * cols_b + blk * 32;
+                        if qtype == 8 {
+                            hw := (rbo >> 1) + blk * 17;
+                            sc := er_f16_scalar(cast(u32)w[hw]);
+                            for l:0..<4 {
+                                qoff := 1 + l * 4;
+                                q0 := cast(u32)w[hw + qoff] ^ 0x8080;     q1 := cast(u32)w[hw + qoff + 1] ^ 0x8080;
+                                q2 := cast(u32)w[hw + qoff + 2] ^ 0x8080; q3 := cast(u32)w[hw + qoff + 3] ^ 0x8080;
+                                c0 := xb + l * 8;
+                                acc += f64(sc * (f32(q0 & 255) - 128.0f32)) * f64(x[c0 + 0]);
+                                acc += f64(sc * (f32(q0 >> 8) - 128.0f32))  * f64(x[c0 + 1]);
+                                acc += f64(sc * (f32(q1 & 255) - 128.0f32)) * f64(x[c0 + 2]);
+                                acc += f64(sc * (f32(q1 >> 8) - 128.0f32))  * f64(x[c0 + 3]);
+                                acc += f64(sc * (f32(q2 & 255) - 128.0f32)) * f64(x[c0 + 4]);
+                                acc += f64(sc * (f32(q2 >> 8) - 128.0f32))  * f64(x[c0 + 5]);
+                                acc += f64(sc * (f32(q3 & 255) - 128.0f32)) * f64(x[c0 + 6]);
+                                acc += f64(sc * (f32(q3 >> 8) - 128.0f32))  * f64(x[c0 + 7]);
+                            }
+                        } else {
+                            blk256 := blk >> 3;
+                            ib32 := blk & 7;
+                            for l:0..<4 {
+                                lane := ib32 * 4 + l;
+                                acc += f64(er_dot8_any_scalar_ref(qtype, w, scales, grids, rbo, sbo, blk256, lane, x, xb + l * 8));
+                            }
+                        }
+                    }
+                    val := f32(acc);
+                    if do_relu2 {
+                        pv := ifx val > 0.0f32 then val else 0.0f32;
+                        out[t * rows_b + row] = pv * pv;
+                    } else {
+                        out[t * rows_b + row] = val;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- 7. Fast Batched Prefill Matmul via Hardware simdgroup_matrix MMA (64 tok x 32 rows/TG, 32-bit _n32 clean, SRAM codebook!)
 // Note: exp_id == -2 encodes exp_id = 0 with fused ReLU^2 writeback; exp_id >= 0 writes linear output!
 er_mm_prefill_any :: (item:int, rows:int, cols:int, n_tok:int, qtype:int, exp_id:int,
-                      w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #export_c #effects(all) {
+                      w:[]u16, scales:[]u16, grids:[]u32, x:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_mm_prefill_any_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     a:[2048]f32;
     b:[1024]f32;
     tg_g:[512]u32;
@@ -2990,12 +3376,75 @@ er_moe_iq3s :: (
     }
 }
 
+er_moe_iq2xs_ref :: (
+    item:int, rows:int, cols:int, nb:int, top_k:int, is_up:int,
+    w:[]u16, grids:[]u32, x:[]f32,
+    u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32, out:[]f32
+) #effects(reads, writes, traps) {
+    gpe := (rows + 15) >> 4;
+    u := item / gpe;
+    r_tile := (item % gpe) * 16;
+    nu := cast(int)u_cnt[0] & 511;
+    cols_b := cols & 32767;
+    blocks256 := cols_b >> 8;
+    rhw := blocks256 * 37;
+    if !(u >= 0 && u < nu && nb <= 8) { return; }
+    eid := cast(int)u_eids[u] & 255;
+    eb_hw := eid * rows * rhw;
+    msk := u_mask[u];
+    tk_b := top_k & 15;
+    rows_b := rows & 32767;
+    for k:0..<8 {
+        if k < nb && (msk & (cast(u32)1 << cast(u32)k)) != 0 {
+            sl := cast(int)(u_slot[u * 16 + k] & 15);
+            xb := (ifx is_up != 0 then k else (k * tk_b + sl)) * cols_b;
+            ob := (k * tk_b + sl) * rows_b;
+            for dr:0..<16 {
+                row := r_tile + dr;
+                if row < rows {
+                    rb_hw := eb_hw + row * rhw;
+                    acc:f64 = 0.0;
+                    for blk:0..<blocks256 {
+                        hw := rb_hw + blk * 37;
+                        d := er_f16_scalar(cast(u32)w[hw]);
+                        for lane:0..<32 {
+                            ib32 := lane >> 2;
+                            l := lane & 3;
+                            wsc := cast(u32)w[hw + 33 + (ib32 >> 1)];
+                            scb := ifx (ib32 & 1) == 0 then wsc & 255 else wsc >> 8;
+                            sn := ifx l < 2 then scb & 15 else scb >> 4;
+                            db := d * (0.5f32 + f32(sn)) * 0.25f32;
+                            qw := cast(u32)w[hw + 1 + ib32 * 4 + l];
+                            gidx := cast(int)(qw & 511);
+                            sidx := cast(int)(qw >> 9);
+                            sp := sidx ^ (sidx >> 4);
+                            sp = sp ^ (sp >> 2);
+                            sp = sp ^ (sp >> 1);
+                            signs := cast(u32)(sidx | ((sp & 1) << 7));
+                            lo := grids[512 + gidx * 2];
+                            hi := grids[512 + gidx * 2 + 1];
+                            c8 := xb + blk * 256 + lane * 8;
+                            for j:0..<8 {
+                                gb := ifx j < 4 then (lo >> cast(u32)(8 * j)) & 255 else (hi >> cast(u32)(8 * (j - 4))) & 255;
+                                u_v := db * (ifx ((signs >> cast(u32)j) & 1) != 0 then -f32(gb) else f32(gb));
+                                acc += f64(u_v) * f64(x[c8 + j]);
+                            }
+                        }
+                    }
+                    sv := f32(acc);
+                    out[ob + row] = ifx is_up != 0 then (ifx sv > 0.0f32 then sv * sv else 0.0f32) else sv;
+                }
+            }
+        }
+    }
+}
+
 // ---- 11e. Specialized IQ2_XS (qtype 17) Sub-MoE Kernel (74 B/256 = 37 u16, 1x x-load/active-tok, 0 barriers!)
 er_moe_iq2xs :: (
     item:int, rows:int, cols:int, nb:int, top_k:int, is_up:int,
     w:[]u16, grids:[]u32, x:[]f32,
     u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_moe_iq2xs_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     gpe := (rows + 15) >> 4;
     u := item / gpe;
     r_tile := (item % gpe) * 16;
@@ -3403,12 +3852,71 @@ er_moe_iq4xs :: (
     }
 }
 
+er_moe_other_ref :: (
+    item:int, rows:int, cols:int, nb:int, top_k:int, qtype:int, is_up:int,
+    w:[]u16, scales:[]u16, x:[]f32,
+    u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32, out:[]f32
+) #effects(reads, writes, traps) {
+    gpe := (rows + 15) >> 4;
+    u := item / gpe;
+    r_tile := (item % gpe) * 16;
+    nu := cast(int)u_cnt[0];
+    if !(u >= 0 && u < nu) { return; }
+    eid := cast(int)u_eids[u];
+    mask := u_mask[u];
+    rb := er_row_bytes(qtype, cols);
+    sb := cols >> 5;
+    blocks32 := cols >> 5;
+    eb_rbo := eid * rows * rb;
+    eb_sbo := eid * rows * sb;
+    for t:0..<nb {
+        if (mask & (cast(u32)1 << cast(u32)t)) != 0 {
+            sl := cast(int)u_slot[u * 16 + t];
+            xb := (ifx is_up != 0 then t else (t * top_k + sl)) * cols;
+            ob := (t * top_k + sl) * rows;
+            for dr:0..<16 {
+                row := r_tile + dr;
+                if row < rows {
+                    rbo := eb_rbo + row * rb;
+                    sbo := eb_sbo + row * sb;
+                    acc:f64 = 0.0;
+                    for blk:0..<blocks32 {
+                        if qtype == 8 {
+                            hw := (rbo >> 1) + blk * 17;
+                            db := er_f16_scalar(cast(u32)w[hw]);
+                            for k:0..<16 {
+                                qw := cast(u32)w[hw + 1 + k] ^ 0x8080;
+                                u0 := db * (f32(qw & 255) - 128.0f32);
+                                u1 := db * (f32(qw >> 8) - 128.0f32);
+                                c2 := xb + blk * 32 + 2 * k;
+                                acc += f64(u0) * f64(x[c2]) + f64(u1) * f64(x[c2 + 1]);
+                            }
+                        } else {
+                            db := er_ue8m0_scale(er_u8(scales, sbo + blk));
+                            for sub:0..<4 {
+                                c8 := blk * 32 + sub * 8;
+                                pw := er_u32(w, rbo + (c8 >> 1));
+                                for j:0..<8 {
+                                    wv := db * er_e2m1_val((pw >> cast(u32)(4 * j)) & 15);
+                                    acc += f64(wv) * f64(x[xb + c8 + j]);
+                                }
+                            }
+                        }
+                    }
+                    sv := f32(acc);
+                    out[ob + row] = ifx is_up != 0 then (ifx sv > 0.0f32 then sv * sv else 0.0f32) else sv;
+                }
+            }
+        }
+    }
+}
+
 // ---- 12. Fallback Q8_0 / MXFP4 MoE Kernel (16r/TG)
 er_moe_other :: (
     item:int, rows:int, cols:int, nb:int, top_k:int, qtype:int, is_up:int,
     w:[]u16, scales:[]u16, x:[]f32,
     u_eids:[]u32, u_mask:[]u32, u_slot:[]u32, u_cnt:[]u32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_moe_other_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     gpe := (rows + 15) >> 4;
     r_step := 16;
     dr_cnt := 4;
@@ -3502,10 +4010,24 @@ er_moe_other :: (
 
 // ---- 13. Zero-Writeback Per-Slot RMS Inverse + Fused Scaled Weighted Combine!
 // er_moe_slot_rms_inv_nb: items = nb * (top_k + 1), lanes = 256. Writes ONLY scalar inv_rms[item] (zero 2.3 MB DRAM rewrite!)
+er_moe_slot_rms_inv_nb_ref :: (
+    item:int, hidden_dim:int, top_k:int, eps:f32,
+    sh_in:[]f32, slot_in:[]f32, inv_out:[]f32
+) #effects(reads, writes, traps) {
+    t := item / (top_k + 1);
+    k := item % (top_k + 1);
+    ss:f64 = 0.0;
+    for c:0..<hidden_dim {
+        v := ifx k == top_k then sh_in[t * hidden_dim + c] else slot_in[(t * top_k + k) * hidden_dim + c];
+        ss += f64(v) * f64(v);
+    }
+    inv_out[item] = 1.0f32 / sqrt(f32(ss) / f32(hidden_dim) + eps);
+}
+
 er_moe_slot_rms_inv_nb :: (
     item:int, hidden_dim:int, top_k:int, eps:f32,
     sh_in:[]f32, slot_in:[]f32, inv_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_moe_slot_rms_inv_nb_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     t := item / (top_k + 1);
     k := item % (top_k + 1);
@@ -3532,13 +4054,36 @@ er_moe_slot_rms_inv_nb :: (
     }
 }
 
+er_moe_combine_scaled_nb_ref :: (
+    item:int, hidden_dim:int, top_k:int,
+    sh_in:[]f32, sh_norm_w:[]f32,
+    slot_in:[]f32, exp_norm_w:[]f32,
+    ids:[]u32, wts:[]f32, inv_in:[]f32, moe_out:[]f32
+) #effects(reads, writes, traps) {
+    c_tiles := (hidden_dim + 255) >> 8;
+    t := item / c_tiles;
+    c_base := (item % c_tiles) * 256;
+    c_end := ifx c_base + 256 < hidden_dim then c_base + 256 else hidden_dim;
+    inv_base := t * (top_k + 1);
+    inv_sh := inv_in[inv_base + top_k];
+    for c:c_base..<c_end {
+        acc:f64 = f64(sh_in[t * hidden_dim + c] * inv_sh * sh_norm_w[c]);
+        for k:0..<top_k {
+            eid := cast(int)ids[t * top_k + k];
+            sc := wts[t * top_k + k] * inv_in[inv_base + k] * exp_norm_w[eid * hidden_dim + c];
+            acc += f64(sc * slot_in[(t * top_k + k) * hidden_dim + c]);
+        }
+        moe_out[t * hidden_dim + c] = f32(acc);
+    }
+}
+
 // er_moe_combine_scaled_nb: items = nb * ((hidden_dim + 255) / 256), lanes = 256 (32 TGs per token = full 40-core saturation!)
 er_moe_combine_scaled_nb :: (
     item:int, hidden_dim:int, top_k:int,
     sh_in:[]f32, sh_norm_w:[]f32,
     slot_in:[]f32, exp_norm_w:[]f32,
     ids:[]u32, wts:[]f32, inv_in:[]f32, moe_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_moe_combine_scaled_nb_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     c_tiles := (hidden_dim + 255) >> 8;
     t := item / c_tiles;
     c_base := (item % c_tiles) * 256;
@@ -3559,8 +4104,26 @@ er_moe_combine_scaled_nb :: (
     }
 }
 
+er_relu2_inplace_ref :: (item:int, n_elem:int, x:[]f32) #effects(reads, writes, traps) {
+    base := item * 256;
+    end := ifx base + 256 < n_elem then base + 256 else n_elem;
+    for idx:base..<end {
+        v := x[idx];
+        x[idx] = ifx v > 0.0f32 then v * v else 0.0f32;
+    }
+}
+
+er_silu_mul_ref :: (item:int, n_elem:int, gate:[]f32, up:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    base := item * 256;
+    end := ifx base + 256 < n_elem then base + 256 else n_elem;
+    for idx:base..<end {
+        g := gate[idx];
+        out[idx] = (g * er_sigmoid(g)) * up[idx];
+    }
+}
+
 // Elementwise ReLU^2, SiLU*Up, and Residual Add
-er_relu2_inplace :: (item:int, n_elem:int, x:[]f32) #export_c #effects(all) {
+er_relu2_inplace :: (item:int, n_elem:int, x:[]f32) #export_c #effects(all) #ref_of(er_relu2_inplace_ref, ulp = 2, abs_tol = 1e-6, rel_tol = 1e-6) {
     for thread:0..<ER_NT256 {
         idx := item * 256 + thread;
         if idx < n_elem {
@@ -3570,7 +4133,7 @@ er_relu2_inplace :: (item:int, n_elem:int, x:[]f32) #export_c #effects(all) {
     }
 }
 
-er_silu_mul :: (item:int, n_elem:int, gate:[]f32, up:[]f32, out:[]f32) #export_c #effects(all) {
+er_silu_mul :: (item:int, n_elem:int, gate:[]f32, up:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_silu_mul_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     for thread:0..<ER_NT256 {
         idx := item * 256 + thread;
         if idx < n_elem {
@@ -4478,8 +5041,29 @@ er_dequant_q8_bf16 :: (item:int, rows:int, full_cols:int, col_off:int, sub_cols:
     }
 }
 
+er_mm_bf16_64x128_ref :: (item:int, rows:int, cols:int, n_tok:int, w_bf16:[]u32, x_f32:[]f32, out:[]f32) #effects(reads, writes, traps) {
+    r_tiles := (rows + 127) / 128;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 128;
+    if t0 >= n_tok || r0 >= rows { return; }
+    t_end := ifx t0 + 64 < n_tok then t0 + 64 else n_tok;
+    r_end := ifx r0 + 128 < rows then r0 + 128 else rows;
+    half := cols >> 1;
+    for t:t0..<t_end {
+        for r:r0..<r_end {
+            acc:f64 = 0.0;
+            for k:0..<cols {
+                wd := w_bf16[r * half + (k >> 1)];
+                wv := ifx (k & 1) == 0 then f32_from_bits(wd << 16) else f32_from_bits((wd >> 16) << 16);
+                acc += f64(x_f32[t * cols + k]) * f64(wv);
+            }
+            out[t * rows + r] = f32(acc);
+        }
+    }
+}
+
 // Metal 4 Neural Accelerator 64x128 full-FP32-activation x BF16-weight GEMM (zero activation quantization!)
-er_mm_bf16_64x128 :: (item:int, rows:int, cols:int, n_tok:int, w_bf16:[]u32, x_f32:[]f32, out:[]f32) #export_c #effects(all) {
+er_mm_bf16_64x128 :: (item:int, rows:int, cols:int, n_tok:int, w_bf16:[]u32, x_f32:[]f32, out:[]f32) #export_c #effects(all) #ref_of(er_mm_bf16_64x128_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 127) / 128;
     t0 := (item / r_tiles) * 64;
     r0 := (item % r_tiles) * 128;
@@ -4689,11 +5273,45 @@ er_dequant_maya_exp_bf16 :: (
     }
 }
 
+er_moe_mm_bf16_64x128_ref :: (
+    item:int, e_lo:int, num_experts:int, max_m_tiles:int, rows:int, cols:int,
+    w_bf16:[]u32, x_f32:[]f32, exp_cnt:[]u32, exp_off:[]u32, y_exp:[]f32
+) #effects(reads, writes, traps) {
+    r_tiles := (rows + 127) / 128;
+    em_stride := max_m_tiles * r_tiles;
+    local_e := ifx em_stride > 0 then item / em_stride else 4;
+    rem := ifx em_stride > 0 then item % em_stride else 0;
+    m0 := (ifx r_tiles > 0 then rem / r_tiles else 0) * 64;
+    r0 := (ifx r_tiles > 0 then rem % r_tiles else 0) * 128;
+    exp_id := e_lo + local_e;
+    if !(local_e >= 0 && local_e < 4 && exp_id < num_experts && r0 < rows) { return; }
+    nm := cast(int)exp_cnt[exp_id] & 65535;
+    e_off := cast(int)exp_off[exp_id] & 65535;
+    if m0 >= nm { return; }
+    m_end := ifx m0 + 64 < nm then m0 + 64 else nm;
+    r_end := ifx r0 + 128 < rows then r0 + 128 else rows;
+    half := cols >> 1;
+    w_base := local_e * rows * half;
+    x_base := e_off * cols;
+    y_base := e_off * rows;
+    for m:m0..<m_end {
+        for r:r0..<r_end {
+            acc:f64 = 0.0;
+            for k:0..<cols {
+                wd := w_bf16[w_base + r * half + (k >> 1)];
+                wv := ifx (k & 1) == 0 then f32_from_bits(wd << 16) else f32_from_bits((wd >> 16) << 16);
+                acc += f64(x_f32[x_base + m * cols + k]) * f64(wv);
+            }
+            y_exp[y_base + m * rows + r] = f32(acc);
+        }
+    }
+}
+
 // Metal 4 Neural Accelerator batched Sub-MoE 64x128 full-FP32-activation x BF16-weight GEMM on 4-expert chunk
 er_moe_mm_bf16_64x128 :: (
     item:int, e_lo:int, num_experts:int, max_m_tiles:int, rows:int, cols:int,
     w_bf16:[]u32, x_f32:[]f32, exp_cnt:[]u32, exp_off:[]u32, y_exp:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(er_moe_mm_bf16_64x128_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     r_tiles := (rows + 127) / 128;
     em_stride := max_m_tiles * r_tiles;
     local_e := ifx em_stride > 0 then item / em_stride else 4;
@@ -4735,4 +5353,204 @@ er_moe_scatter_slot :: (item:int, total_slots:int, rows:int, y_exp:[]f32, scatte
             }
         }
     }
+}
+
+#test "Ergo Metal 4 #ref_of kernels preserve poisoned head and tail canaries across ragged rows M=1,7,8,65,195 and T=1 broadcast" #steps 250000000 {
+    cols := 64;
+    half := cols >> 1;
+    w_bf16:[6240]u32;
+    for i:0..<6240 {
+        b0 := cast(u32)er_f32_to_bf16(rt_adv_f32(101, 2 * i));
+        b1 := cast(u32)er_f32_to_bf16(rt_adv_f32(101, 2 * i + 1));
+        w_bf16[i] = b0 | (b1 << 16);
+    }
+    w_q8:[6630]u16;
+    for r:0..<195 {
+        for blk:0..<2 {
+            hw := (r * 2 + blk) * 17;
+            w_q8[hw] = rt_adv_f16_scale(103, r * 2 + blk + 8);
+            for k:0..<16 {
+                b0 := cast(u16)(cast,trunc(u8)rt_adv_s8(103, 2 * k));
+                b1 := cast(u16)(cast,trunc(u8)rt_adv_s8(103, 2 * k + 1));
+                w_q8[hw + 1 + k] = b0 | (b1 << 8);
+            }
+        }
+    }
+    w_mx:[3120]u16;
+    sc_mx:[195]u16;
+    for i:0..<3120 {
+        lo := cast(u16)rt_adv_u4_pair(107, 2 * i);
+        hi := cast(u16)rt_adv_u4_pair(107, 2 * i + 1);
+        w_mx[i] = lo | (hi << 8);
+    }
+    for r:0..<195 {
+        s0 := cast(u16)(125 + (r % 4));
+        s1 := cast(u16)(126 + ((r + 1) % 3));
+        sc_mx[r] = s0 | (s1 << 8);
+    }
+    grids:[4384]u32;
+    for i:0..<4352 { grids[i] = 0x04030201 + cast(u32)((i * 19) & 0x03030303); }
+    for s4:0..<32 {
+        pk:u32 = 0;
+        for b:0..<4 {
+            sidx := cast(u32)(s4 * 4 + b);
+            sp := sidx ^ (sidx >> 4); sp = sp ^ (sp >> 2); sp = sp ^ (sp >> 1);
+            pk |= (sidx | ((sp & 1) << 7)) << cast(u32)(b * 8);
+        }
+        grids[4352 + s4] = pk;
+    }
+
+    x:[192]f32;
+    for i:0..<192 { x[i] = rt_adv_f32(109, i); }
+
+    shapes := [5]int.[1, 7, 8, 65, 195];
+    tok_modes := [2]int.[1, 3];
+    for si:0..<5 {
+        rows := shapes[si];
+        r_tiles_128 := (rows + 127) / 128;
+        q8_items := (rows + 7) / 8;
+        any_items := (rows + 3) / 4;
+        for ti:0..<2 {
+            ntok := tok_modes[ti];
+            active := ntok * rows;
+            out_pad:[601]f32;
+
+            // 1. MPPTensorOpsMatMul2d (er_mm_bf16_64x128)
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_128 {
+                er_mm_bf16_64x128(itm, rows, cols, ntok, w_bf16[0..<rows * half], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+
+            // 2. Q8_0 Prefill MMA (er_mm_prefill_any qtype=8: linear & fused ReLU^2) + Q8_0 Matvec scalar twin parity
+            r_tiles_32 := (rows + 31) >> 5;
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                er_mm_prefill_any(itm, rows, cols, ntok, 8, 0, w_q8[..], sc_mx[..], grids[..], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+            ref_q8:[601]f32;
+            rt_canary_fill_f32(ref_q8[..]);
+            for itm:0..<q8_items {
+                er_q8_matvec_nb_ref(itm, rows, cols, 0, cols, ntok, 0, w_q8[..], x[0..<ntok * cols], ref_q8[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(ref_q8[..], 8, active) == -1;
+            #assert rt_diff_f32(out_pad[8..<8 + active], ref_q8[8..<8 + active], 64, 1e-3f32, 1e-3f32).ok;
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                er_mm_prefill_any(itm, rows, cols, ntok, 8, -2, w_q8[..], sc_mx[..], grids[..], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+
+            // 3. MXFP4 Prefill MMA (er_mm_prefill_any qtype=100) + MXFP4 Matvec scalar twin parity
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                er_mm_prefill_any(itm, rows, cols, ntok, 100, 0, w_mx[..], sc_mx[..], grids[..], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+            ref_mx:[601]f32;
+            rt_canary_fill_f32(ref_mx[..]);
+            for itm:0..<any_items {
+                er_any_matvec_nb_ref(itm, rows, cols, ntok, 100, w_mx[..], sc_mx[..], grids[..], x[0..<ntok * cols], ref_mx[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(ref_mx[..], 8, active) == -1;
+            #assert rt_diff_f32(out_pad[8..<8 + active], ref_mx[8..<8 + active], 64, 1e-3f32, 1e-3f32).ok;
+        }
+    }
+
+    // 4. IQ2_XS Prefill MMA (#ref_of) + Matvec/Sub-MoE scalar twins on ragged rows = 17, cols = 256
+    w_iq2:[629]u16;
+    for r:0..<17 {
+        bo := r * 37;
+        w_iq2[bo] = 0x3800;
+        for k:1..<37 { w_iq2[bo + k] = cast(u16)((r * 29 + k * 17) & 0x7fff); }
+    }
+    x512:[512]f32;
+    for i:0..<512 { x512[i] = rt_adv_f32(113, i); }
+    iq_pad:[50]f32;
+    iq_ref:[50]f32;
+    rt_canary_fill_f32(iq_pad[..]);
+    er_mm_prefill_any(0, 17, 256, 1, 17, 0, w_iq2[..], sc_mx[..], grids[..], x512[0..<256], iq_pad[6..<23]);
+    #assert rt_canary_check_f32(iq_pad[..], 6, 17) == -1;
+    rt_canary_fill_f32(iq_ref[..]);
+    for itm:0..<5 {
+        er_any_matvec_nb_ref(itm, 17, 256, 1, 17, w_iq2[..], sc_mx[..], grids[..], x512[0..<256], iq_ref[6..<23]);
+    }
+    #assert rt_canary_check_f32(iq_ref[..], 6, 17) == -1;
+    #assert rt_diff_f32(iq_pad[6..<23], iq_ref[6..<23], 64, 1e-3f32, 1e-3f32).ok;
+
+    u_eids := [1]u32.[0];
+    u_mask1 := [1]u32.[1];
+    u_mask2 := [1]u32.[3];
+    u_slot := [16]u32.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    u_cnt := [1]u32.[1];
+    rt_canary_fill_f32(iq_pad[..]);
+    for itm:0..<2 {
+        er_moe_iq2xs_ref(itm, 17, 256, 1, 1, 1, w_iq2[..], grids[..], x512[0..<256], u_eids[..], u_mask1[..], u_slot[..], u_cnt[..], iq_pad[6..<23]);
+    }
+    #assert rt_canary_check_f32(iq_pad[..], 6, 17) == -1;
+
+    rt_canary_fill_f32(iq_pad[..]);
+    for itm:0..<2 {
+        er_moe_iq2xs_ref(itm, 17, 256, 2, 1, 0, w_iq2[..], grids[..], x512[..], u_eids[..], u_mask2[..], u_slot[..], u_cnt[..], iq_pad[6..<40]);
+    }
+    #assert rt_canary_check_f32(iq_pad[..], 6, 34) == -1;
+
+    // 5. MXFP4 Sub-MoE ref + MPPTensorOps Sub-MoE (#ref_of) + MoE Combine (#ref_of) + Q8 Embed (#ref_of) on ragged rows = 17
+    rt_canary_fill_f32(iq_pad[..]);
+    for itm:0..<2 {
+        er_moe_other_ref(itm, 17, 64, 2, 1, 100, 1, w_mx[..], sc_mx[..], x[0..<128], u_eids[..], u_mask2[..], u_slot[..], u_cnt[..], iq_pad[6..<40]);
+    }
+    #assert rt_canary_check_f32(iq_pad[..], 6, 34) == -1;
+
+    exp_cnt := [4]u32.[2, 0, 1, 0];
+    exp_off := [4]u32.[0, 2, 2, 3];
+    moe_mm_pad:[67]f32;
+    rt_canary_fill_f32(moe_mm_pad[..]);
+    for itm:0..<4 {
+        er_moe_mm_bf16_64x128(itm, 0, 4, 1, 17, 64, w_bf16[0..<4 * 17 * 32], x[0..<3 * 64], exp_cnt[..], exp_off[..], moe_mm_pad[8..<59]);
+    }
+    #assert rt_canary_check_f32(moe_mm_pad[..], 8, 51) == -1;
+
+    comb_pad:[30]f32;
+    rt_canary_fill_f32(comb_pad[..]);
+    sh_in17:[17]f32;
+    sh_nw17:[17]f32;
+    exp_nw34:[34]f32;
+    for i:0..<17 { sh_in17[i] = 0.25f32 + f32(i) * 0.03125f32; sh_nw17[i] = 1.0f32; }
+    for i:0..<34 { exp_nw34[i] = 0.875f32; }
+    ids2 := [2]u32.[0, 1];
+    wts2 := [2]f32.[0.6f32, 0.4f32];
+    inv_in3 := [3]f32.[1.0f32, 0.5f32, 0.75f32];
+    er_moe_combine_scaled_nb(0, 17, 2, sh_in17[..], sh_nw17[..], iq_pad[6..<40], exp_nw34[..], ids2[..], wts2[..], inv_in3[..], comb_pad[6..<23]);
+    #assert rt_canary_check_f32(comb_pad[..], 6, 17) == -1;
+
+    tok_ids := [2]u32.[0, 1];
+    emb_pad:[144]f32;
+    rt_canary_fill_f32(emb_pad[..]);
+    for itm:0..<2 {
+        er_embed_q8_batch(itm, 2, 64, tok_ids[..], w_q8[..], emb_pad[8..<136]);
+    }
+    #assert rt_canary_check_f32(emb_pad[..], 8, 128) == -1;
+
+    // 6. RMSNorm + ErgoResidualGate scalar twins + ReLU^2 / SiLU*mul (#ref_of) on ragged dim = 65
+    nw65:[65]f32;
+    rs65:[65]f32;
+    for i:0..<65 { nw65[i] = 1.0f32 + f32(i % 5) * 0.125f32; rs65[i] = f32((i % 7) - 3) * 0.5f32; }
+    norm_pad:[81]f32;
+    rt_canary_fill_f32(norm_pad[..]);
+    er_rmsnorm_batch_ref(0, 65, 1e-6f32, x512[0..<65], nw65[..], norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    er_rmsnorm_gate_batch_ref(0, 65, 1e-6f32, x512[65..<130], nw65[..], rs65[..], norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    er_relu2_inplace(0, 65, norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    silu_pad:[81]f32;
+    rt_canary_fill_f32(silu_pad[..]);
+    er_silu_mul(0, 65, x512[0..<65], nw65[..], silu_pad[8..<73]);
+    #assert rt_canary_check_f32(silu_pad[..], 8, 65) == -1;
 }

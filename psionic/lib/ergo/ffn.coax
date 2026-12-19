@@ -79,8 +79,8 @@
     #assert abs(out[0]-2.0f32)<1e-5f32 && abs(out[31]-2.0f32)<1e-5f32;
 }
 
-er_relu2 :: (x:f32) -> f32 #effects(all) {
-    if x<=0.0f32 {return 0.0f32;}
+er_relu2 :: (x:f32) -> f32 #effects(computes) {
+    if x<=0.0f32 {return 0.0f32;} // mutant: equivalent (at x==0.0f32, x*x is also 0.0f32)
     return x*x;
 }
 

@@ -12,7 +12,7 @@
 #load "../tdt.coax";
 
 // Wait for every launch so far, then copy the device's values of v into v.
-pkq_read :: (v:[]f32)->bool #foreign #effects(all);
+pkq_read :: (v:[]f32)->bool #foreign #effects(all) #stack_bound(256);
 
 PKG_ROWS :: 13;   // pkc_rows
 PKG_JOINT :: 14;  // pkc_joint_input
@@ -48,7 +48,7 @@ pkg_joint :: (s:TdtShape,p:TdtPlan,w:[]f32,t:int,work:[]f32)->TdtPick {
 }
 // The read-back pick as a decision, or -1s when it is not one: a flagged
 // non-finite logit, or an index outside the token or duration range.
-pkg_pick_of :: (s:TdtShape,pick:[]f32)->TdtPick {
+pkg_pick_of :: (s:TdtShape,pick:[]f32)->TdtPick #effects(reads, traps) {
  bad:=TdtPick.{token= -1,duration= -1};
  if pick.count<3 || pick[2]!=0 || !(pick[0]>=0 && pick[0]<=f32(s.vocab)) || !(pick[1]>=0 && pick[1]<f32(s.durations)) {return bad;}
  token:=cast(int)pick[0];duration:=cast(int)pick[1];if f32(token)!=pick[0] || f32(duration)!=pick[1] {return bad;}

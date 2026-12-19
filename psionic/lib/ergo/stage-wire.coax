@@ -105,32 +105,38 @@ ErWireHeader :: struct {
     #assert cn==ER_WIRE_HEAD_BYTES+ER_WIRE_TAIL_BYTES;
     ch:=er_wire_peek_header(cframe[0..<cn]);
     #assert ch.status==ErWireStatus.ok && ch.kind==ErWireKind.cancel && ch.request_id==99 && ch.payload_bytes==0;
+    bad_h:=ok_h;bad_h.status=ErWireStatus.checksum;
+    #assert er_stage_accept(bad_h,1,32,ER_HIDDEN)==ErWireStatus.checksum;
+    raw8:[12]u8;
+    er_put64(raw8[..],2,0x0102030405060708);
+    #assert er_get64(raw8[..],2)==0x0102030405060708;
+    #assert er_get32(raw8[..],2)==0x05060708 && er_get32(raw8[..],6)==0x01020304;
 }
 
-er_put32 :: (buf:[]u8,off:int,v:u32) #effects(all) {
+er_put32 :: (buf:[]u8,off:int,v:u32) #effects(reads, writes, traps) {
     buf[off]=cast,trunc(u8)(v&255);
     buf[off+1]=cast,trunc(u8)((v>>8)&255);
     buf[off+2]=cast,trunc(u8)((v>>16)&255);
     buf[off+3]=cast,trunc(u8)((v>>24)&255);
 }
 
-er_get32 :: (buf:[]u8,off:int) -> u32 #effects(all) {
+er_get32 :: (buf:[]u8,off:int) -> u32 #effects(reads, traps) {
     return cast(u32)buf[off]
         |(cast(u32)buf[off+1]<<8)
         |(cast(u32)buf[off+2]<<16)
         |(cast(u32)buf[off+3]<<24);
 }
 
-er_put64 :: (buf:[]u8,off:int,v:u64) #effects(all) {
+er_put64 :: (buf:[]u8,off:int,v:u64) #effects(reads, writes, traps) {
     er_put32(buf,off,cast,trunc(u32)(v&0xffffffff));
     er_put32(buf,off+4,cast,trunc(u32)(v>>32));
 }
 
-er_get64 :: (buf:[]u8,off:int) -> u64 #effects(all) {
+er_get64 :: (buf:[]u8,off:int) -> u64 #effects(reads, traps) {
     return cast(u64)er_get32(buf,off)|(cast(u64)er_get32(buf,off+4)<<32);
 }
 
-er_fnv1a :: (data:[]u8) -> u32 #export_c #effects(all) {
+er_fnv1a :: (data:[]u8) -> u32 #export_c #effects(reads, writes, traps) {
     h:u32=0x811c9dc5;
     for b:data {
         h=mul_wrap(h^cast(u32)b,cast(u32)16777619);
@@ -270,7 +276,7 @@ er_wire_decode_bf16 :: (frame:[]u8,values:[]f32) -> ErWireHeader #export_c #effe
     return h;
 }
 
-er_stage_accept :: (h:ErWireHeader,local_stage:int,local_layer_start:int,expected_width:int) -> ErWireStatus #export_c #effects(all) {
+er_stage_accept :: (h:ErWireHeader,local_stage:int,local_layer_start:int,expected_width:int) -> ErWireStatus #export_c #effects(computes) {
     if h.status!=ErWireStatus.ok {return h.status;}
     if h.stage_to!=local_stage || h.layer_next!=local_layer_start {return ErWireStatus.stage;}
     if h.width!=expected_width {return ErWireStatus.geometry;}

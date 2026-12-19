@@ -16,7 +16,7 @@ DSK_RPP_MAX_SLOTS    :: 4096;
 DSK_RPP_MAX_EXPERTS  :: 510;
 DSK_FIN_MIN_WARPS    :: 2048;
 
-ds_finalize_num_slices :: (num_tokens:int, hidden_dim:int)->int #effects(all) {
+ds_finalize_num_slices :: (num_tokens:int, hidden_dim:int)->int #effects(computes, traps) {
     if num_tokens <= 0 || hidden_dim <= 0 { return 1; }
     num_vecs := hidden_dim >> 2;
     num_units := (num_vecs + 31) >> 5;
@@ -33,13 +33,97 @@ ds_finalize_num_slices :: (num_tokens:int, hidden_dim:int)->int #effects(all) {
 // with <= 14 KiB static shared memory (`scratch_before` is an L2-hot `[]u16` view of length >= chunks * (num_experts + 2)).
 // Bit-identical `offsets[num_experts + 1]`, `src2dst[numel]`, optional `table` gather (negative IDs count from `table_size`),
 // optional `scaled_out = weights_in * scale`, and optional DeepSeek direct-dispatch `disp_tok_out` / `disp_slot_out` / `disp_wt_out`.
+ds_route_permute_prepare_ref :: (
+    item:int, numel:int, num_experts:int, top_k:int,
+    has_table:int, table_size:int, has_weights:int, emit_dispatch:int, scale:f32,
+    ids_in:[]s32, table_in:[]s32, weights_in:[]f32,
+    scratch_before:[]u16, offsets_out:[]s32, src2dst_out:[]s32, scaled_out:[]f32,
+    disp_tok_out:[]s32, disp_slot_out:[]s32
+) #effects(reads, writes, traps) {
+    if item != 0 || numel <= 0 || numel > DSK_RPP_MAX_SLOTS || num_experts <= 0 || num_experts > DSK_RPP_MAX_EXPERTS {
+        return;
+    }
+    buckets := num_experts + 2;
+    chunks := (numel + 31) >> 5;
+    tot_cb := chunks * buckets;
+    for i:0..<tot_cb {
+        scratch_before[i] = 0;
+    }
+    slot_bucket:[4096]u16;
+    slot_rank:[4096]u8;
+    bucket_cnt:[512]u32;
+    bucket_base:[512]u32;
+    for slot:0..<numel {
+        raw_id := cast(int)ids_in[slot];
+        id := raw_id;
+        if has_table != 0 {
+            at := ifx raw_id < 0 then raw_id + table_size else raw_id;
+            id = ifx at >= 0 && at < table_size then cast(int)table_in[at] else -1;
+        }
+        b := ifx id < 0 then 0 else (ifx id < num_experts then id + 1 else num_experts + 1);
+        slot_bucket[slot] = cast(u16)b;
+    }
+    for c:0..<chunks {
+        c0 := c * 32;
+        clen := ifx c0 + 32 <= numel then 32 else (numel - c0);
+        for j:0..<clen {
+            slot := c0 + j;
+            b := cast(int)slot_bucket[slot];
+            rk := scratch_before[c * buckets + b];
+            slot_rank[slot] = cast(u8)rk;
+            scratch_before[c * buckets + b] = rk + 1;
+        }
+    }
+    for b:0..<buckets {
+        run:u32 = 0;
+        for c:0..<chunks {
+            off := c * buckets + b;
+            cnt := cast(u32)scratch_before[off];
+            scratch_before[off] = cast(u16)run;
+            run += cnt;
+        }
+        bucket_cnt[b] = run;
+    }
+    brun:u32 = 0;
+    for b:0..<buckets {
+        bucket_base[b] = brun;
+        brun += bucket_cnt[b];
+    }
+    inactive := cast(s32)bucket_base[1];
+    active_limit := cast(s32)bucket_base[num_experts + 1] - inactive;
+    for e:0..<num_experts + 1 {
+        raw_off := ifx e < num_experts then cast(s32)bucket_base[e + 1] else cast(s32)numel;
+        offsets_out[e] = raw_off - inactive;
+    }
+    for slot:0..<numel {
+        b := cast(int)slot_bucket[slot];
+        dst := cast(s32)(cast(int)bucket_base[b] + cast(int)scratch_before[(slot >> 5) * buckets + b] + cast(int)slot_rank[slot]) - inactive;
+        src2dst_out[slot] = dst;
+        w_scaled:f32 = 0.0f32;
+        if has_weights != 0 {
+            w_scaled = weights_in[slot] * scale;
+            if emit_dispatch == 0 {
+                scaled_out[slot] = w_scaled;
+            }
+        }
+        if emit_dispatch != 0 && dst >= 0 && dst < active_limit && top_k > 0 {
+            di := cast(int)dst;
+            disp_tok_out[di] = cast(s32)(slot / top_k);
+            disp_slot_out[di] = cast(s32)(b - 1);
+            if has_weights != 0 {
+                scaled_out[di] = w_scaled;
+            }
+        }
+    }
+}
+
 ds_route_permute_prepare :: (
     item:int, numel:int, num_experts:int, top_k:int,
     has_table:int, table_size:int, has_weights:int, emit_dispatch:int, scale:f32,
     ids_in:[]s32, table_in:[]s32, weights_in:[]f32,
     scratch_before:[]u16, offsets_out:[]s32, src2dst_out:[]s32, scaled_out:[]f32,
     disp_tok_out:[]s32, disp_slot_out:[]s32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_route_permute_prepare_ref, ulp = 2, abs_tol = 1e-6, rel_tol = 1e-6) {
     sh_cnt:[512]u16 = ---;
     sh_base:[512]u16 = ---;
     sh_rank:[4096]u8 = ---;
@@ -186,12 +270,53 @@ ds_route_permute_prepare :: (
 // Dynamic `num_slices` (`DSK_FIN_MIN_WARPS = 2048`) saturates SMs at small `num_tokens`.
 // Uses `cu_ballot_sync` + `cu_ffs` + `cu_shfl_sync_{s32,f32}` + `4 x 128-bit` `cu_ldg_u32x4` vector loads,
 // skipping inactive (`< 0` or `>= max_permuted_rows`) slots and zeroing rows with no active local expert.
+ds_moe_finalize_warp_per_token_ref :: (
+    item:int, num_tokens:int, hidden_dim:int, hidden_dim_padded:int,
+    top_k:int, num_slices:int, has_weights:int, has_shared:int, max_permuted_rows:int,
+    expanded_to_permuted:[]s32, expert_weights:[]f32,
+    in_u32:[]u32, shared_in:[]f32, out:[]f32
+) #effects(reads, writes, traps) {
+    grid_x := (num_tokens + 7) >> 3;
+    if grid_x <= 0 || num_slices <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32 {
+        return;
+    }
+    bx := item % grid_x;
+    by := item / grid_x;
+    if by >= num_slices { return; }
+    num_vecs := hidden_dim >> 2;
+    num_units := (num_vecs + 31) >> 5;
+    units_per_slice := (num_units + num_slices - 1) / num_slices;
+    unit_lo := by * units_per_slice;
+    unit_hi_raw := unit_lo + units_per_slice;
+    unit_hi := ifx unit_hi_raw < num_units then unit_hi_raw else num_units;
+    if unit_lo >= unit_hi { return; }
+    col_begin := unit_lo * 128;
+    col_end := ifx unit_hi * 128 < hidden_dim then unit_hi * 128 else hidden_dim;
+    tok_begin := bx * 8;
+    tok_end := ifx tok_begin + 8 < num_tokens then tok_begin + 8 else num_tokens;
+    for tok:tok_begin..<tok_end {
+        obase := tok * hidden_dim;
+        for c:col_begin..<col_end {
+            acc:f32 = 0.0f32;
+            for k:0..<top_k {
+                raw_p := expanded_to_permuted[tok * top_k + k];
+                if raw_p >= 0 && cast(int)raw_p < max_permuted_rows {
+                    w := ifx has_weights != 0 then expert_weights[tok * top_k + k] else 1.0f32;
+                    acc += w * f32_from_bits(in_u32[cast(int)raw_p * hidden_dim_padded + c]);
+                }
+            }
+            if has_shared != 0 { acc += shared_in[obase + c]; }
+            out[obase + c] = acc;
+        }
+    }
+}
+
 ds_moe_finalize_warp_per_token :: (
     item:int, num_tokens:int, hidden_dim:int, hidden_dim_padded:int,
     top_k:int, num_slices:int, has_weights:int, has_shared:int, max_permuted_rows:int,
     expanded_to_permuted:[]s32, expert_weights:[]f32,
     in_u32:[]u32, shared_in:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_moe_finalize_warp_per_token_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     grid_x := (num_tokens + 7) >> 3;
     if grid_x <= 0 || num_slices <= 0 || hidden_dim <= 0 || (hidden_dim & 3) != 0 || (hidden_dim_padded & 3) != 0 || top_k < 0 || top_k > 32 {
         return;

@@ -12,6 +12,7 @@
 // a kernel's work items are the tokens times one token's items. Decode is a
 // batch of one, so prefill and decode run the same code.
 #load "@coax/compute/mma.coax";
+#load "@coax/compute/ref_twin.coax";
 
 INK_T :: 64;
 INK_NT :: 256;
@@ -26,14 +27,14 @@ INK_RANK :: 64;  // the recurrence gate's rank
 INK_NEG_INF :: -300000000000000000000000000000000000000.0f32;
 
 // ---- Scalars.
-ink_half :: (bits:u32)->f32 {
+ink_half :: (bits:u32)->f32 #effects(reads, writes, traps) {
     sign:=(bits>>15)&1;e:=(bits>>10)&31;m:=bits&1023;v:f32=0;
     if e==0 {v=f32(m)*0.000000059604644775390625f32;}
     else if e==31 {v=f32_from_bits(ifx m==0 then 0x7f800000 else 0x7fc00000);}
     else {v=f32_from_bits(((e+112)<<23)|(m<<13));}
     if sign!=0 {return -v;}return v;
 }
-ink_f16 :: (x:f32)->u32 {
+ink_f16 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);sign:=(bits>>16)&0x8000;e:=(bits>>23)&255;m:=bits&0x7fffff;
     if e==255 {return sign|0x7c00|(ifx m!=0 then cast(u32)0x200 else cast(u32)0);}
     if e>=143 {return sign|0x7c00;}
@@ -47,16 +48,16 @@ ink_f16 :: (x:f32)->u32 {
     if rest>half || (rest==half && (h&1)!=0) {h+=1;}
     return sign|h;
 }
-ink_signed :: (b:u32)->f32 {return ifx b>=128 then f32(b)-256.0f32 else f32(b);}
-ink_sigmoid :: (x:f32)->f32 {
+ink_signed :: (b:u32)->f32 #effects(computes, traps) {return ifx b>=128 then f32(b)-256.0f32 else f32(b);}
+ink_sigmoid :: (x:f32)->f32 #effects(reads, writes, traps) {
     if x>=0.0f32 {return 1.0f32/(1.0f32+exp(-x));}
     e:=exp(x);return e/(1.0f32+e);
 }
-ink_tanh :: (x:f32)->f32 {
+ink_tanh :: (x:f32)->f32 #effects(reads, writes, traps) {
     if x>=0.0f32 {e:=exp(-2.0f32*x);return (1.0f32-e)/(1.0f32+e);}
     e:=exp(2.0f32*x);return (e-1.0f32)/(e+1.0f32);
 }
-ink_iq4_val :: (q:u32)->f32 {
+ink_iq4_val :: (q:u32)->f32 #effects(computes) {
     if q<8 {
         if q<4 {
             if q<2 {return ifx q==0 then -127.0f32 else -104.0f32;}
@@ -105,9 +106,20 @@ ink_embed_q8 :: (item:int,tok:int,dim:int,w:[]u16,norm_w:[]f32,eps:f32,out:[]f32
     }
 }
 
+ink_rmsnorm_ref :: (item:int,dim:int,has_w:int,eps:f32,x:[]f32,w:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    base:=item*dim;
+    ss:f64=0.0;
+    for i:0..<dim {v:=f64(x[base+i]);ss+=v*v;}
+    inv:=1.0f32/sqrt(f32(ss)/f32(dim)+eps);
+    for i:0..<dim {
+        v:=x[base+i]*inv;
+        out[base+i]=ifx has_w!=0 then v*w[i] else v;
+    }
+}
+
 // ---- RMSNorm: out[i] = x[i] * rsqrt(mean(x^2)+eps) * (has_w ? w[i] : 1).
 // Supports `rows` independent vectors of width `dim`; one work item per row.
-ink_rmsnorm :: (item:int,dim:int,has_w:int,eps:f32,x:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) {
+ink_rmsnorm :: (item:int,dim:int,has_w:int,eps:f32,x:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_rmsnorm_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     part:[256]f32;
     d:=cast(u32)dim;base:=mul_wrap(cast(u32)item,d);
     for thread:0..<INK_NT {
@@ -135,10 +147,34 @@ ink_rmsnorm :: (item:int,dim:int,has_w:int,eps:f32,x:[]f32,w:[]f32,out:[]f32) #e
 }
 
 
+ink_dv_iq4_ref :: (item:int,rows:int,cols:int,add:int,w:[]u16,x:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    blocks:=cols/32;words:=blocks*9;
+    row0:=item*INK_D;
+    for dr:0..<INK_D {
+        row:=row0+dr;
+        if row<rows {
+            acc:f64=0.0;
+            for b:0..<blocks {
+                at:=row*words+b*9;
+                sc:=ink_half(cast(u32)w[at]);
+                xb:=b*32;
+                s:f32=0.0f32;
+                for k:0..<8 {
+                    v:=cast(u32)w[at+1+k];
+                    s+=ink_iq4_val(v&15)*x[xb+2*k]+ink_iq4_val((v>>4)&15)*x[xb+16+2*k]+ink_iq4_val((v>>8)&15)*x[xb+2*k+1]+ink_iq4_val(v>>12)*x[xb+16+2*k+1];
+                }
+                acc+=f64(sc*s);
+            }
+            tot:=f32(acc);
+            if add!=0 {out[row]=out[row]+tot;} else {out[row]=tot;}
+        }
+    }
+}
+
 // ---- Matvec IQ4_NL (1 token): group of 64 threads writes INK_D=8 rows.
 // w is [rows, cols] IQ4_NL stored as u16 (9 u16 per 32 values: 1 f16 d, 8 u16 = 16 qs bytes).
 // qs byte j has low nibble for elem j (0..15) and high nibble for elem j+16 (16..31).
-ink_dv_iq4 :: (item:int,rows:int,cols:int,add:int,w:[]u16,x:[]f32,out:[]f32) #export_c #effects(all) {
+ink_dv_iq4 :: (item:int,rows:int,cols:int,add:int,w:[]u16,x:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_dv_iq4_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     part:[256]f32;
     nr:=cast(u32)rows;nc:=cast(u32)cols;blocks:=nc/32;words:=blocks*9;row0:=mul_wrap(cast(u32)item,cast(u32)INK_D);
     for thread:0..<INK_T {
@@ -252,8 +288,30 @@ ink_dvr_f32 :: (item:int,rows:int,cols:int,add:int,w:[]f32,x:[]f32,out:[]f32) #e
 // ---- Router: sigmoid(logits) + optional exp_probs_b -> top-k -> normalize * scale.
 // One work item is one token: a group of 1024 threads, n_expert <= 128 and
 // n_used <= 16. Eight threads share an expert and each compares it with 16
+ink_router_ref :: (item:int,n_exp:int,n_used:int,has_bias:int,scale:f32,logits:[]f32,bias:[]f32,out_ids:[]u32,out_wts:[]f32) #effects(reads, writes, traps) {
+    probs:[128]f32;scores:[128]f32;
+    lb:=item*n_exp;ob:=item*n_used;
+    for e:0..<n_exp {
+        p:=ink_sigmoid(logits[lb+e]);
+        probs[e]=p;
+        scores[e]=ifx has_bias!=0 then p+bias[e] else p;
+    }
+    wsum:f32=0.0f32;
+    for k:0..<n_used {
+        best:=0;
+        for e:1..<n_exp {if scores[e]>scores[best] {best=e;}}
+        out_ids[ob+k]=cast(u32)best;
+        out_wts[ob+k]=probs[best];
+        wsum+=probs[best];
+        scores[best]=INK_NEG_INF;
+    }
+    if wsum<0.00006103515625f32 {wsum=0.00006103515625f32;}
+    fac:=scale/wsum;
+    for k:0..<n_used {out_wts[ob+k]=out_wts[ob+k]*fac;}
+}
+
 // of the others, so no thread has a long run of work.
-ink_router :: (item:int,n_exp:int,n_used:int,has_bias:int,scale:f32,logits:[]f32,bias:[]f32,out_ids:[]u32,out_wts:[]f32) #export_c #effects(all) {
+ink_router :: (item:int,n_exp:int,n_used:int,has_bias:int,scale:f32,logits:[]f32,bias:[]f32,out_ids:[]u32,out_wts:[]f32) #export_c #effects(all) #ref_of(ink_router_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     probs:[128]f32;sel:[128]f32;cnt:[1024]f32;rk:[128]f32;chosen:[128]f32;mid:[16]f32;
     lb:=item*n_exp;ob:=item*n_used;
     for thread:0..<INK_MT {
@@ -1602,8 +1660,41 @@ ink_attn_online_sk :: (item:int,dims0:int,dims1:int,kv_cap:int,pos0:int,np_sk:in
 }
 
 // Merge `sk` attention splits with exact sink logit 0.0 and output sigmoid gate.
+ink_attn_sk_reduce_ref :: (item:int,sk:int,part_o:[]f32,part_ms:[]f32,gate:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    h:=item;
+    gmax:f32=0.0f32;
+    for s:0..<sk {
+        mb:=(h*sk+s)*2;
+        sv:=part_ms[mb+1];
+        if sv>0.0f32 {
+            mv:=part_ms[mb+0];
+            if mv>gmax {gmax=mv;}
+        }
+    }
+    gsum:f32=exp(-gmax);
+    for s:0..<sk {
+        mb:=(h*sk+s)*2;
+        sv:=part_ms[mb+1];
+        if sv>0.0f32 {
+            gsum+=sv*exp(part_ms[mb+0]-gmax);
+        }
+    }
+    for c:0..<128 {
+        acc:f32=0.0f32;
+        for s:0..<sk {
+            mb:=(h*sk+s)*2;
+            sv:=part_ms[mb+1];
+            if sv>0.0f32 {
+                acc+=part_o[(h*sk+s)*128+c]*exp(part_ms[mb+0]-gmax);
+            }
+        }
+        idx:=h*128+c;
+        out[idx]=(acc/gsum)*ink_sigmoid(gate[idx]);
+    }
+}
+
 // Launch items = np * n_head, threads = 128.
-ink_attn_sk_reduce :: (item:int,sk:int,part_o:[]f32,part_ms:[]f32,gate:[]f32,out:[]f32) #export_c #effects(all) {
+ink_attn_sk_reduce :: (item:int,sk:int,part_o:[]f32,part_ms:[]f32,gate:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_attn_sk_reduce_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     h:=item;
     for thread:0..<128 {
         gmax:f32=0.0f32;
@@ -1648,7 +1739,7 @@ ink_softcap :: (item:int,n:int,cap:f32,x:[]f32) #export_c #effects(all) {
 
 // ---- Register-dequantizing matvecs for the microscaled float formats.
 // FP4 E2M1 value (an NVFP4 element: 1 sign bit and a 3-bit magnitude).
-ink_nvfp4_val :: (nib:u32)->f32 #effects(all) {
+ink_nvfp4_val :: (nib:u32)->f32 #effects(computes) {
     m:=nib&7;
     v:f32=ifx m==0 then 0.0f32 else ifx m==1 then 0.5f32 else ifx m==2 then 1.0f32 else ifx m==3 then 1.5f32
         else ifx m==4 then 2.0f32 else ifx m==5 then 3.0f32 else ifx m==6 then 4.0f32 else 6.0f32;
@@ -1656,14 +1747,14 @@ ink_nvfp4_val :: (nib:u32)->f32 #effects(all) {
 }
 
 // FP8 E4M3FN byte -> f32 (bias 7; subnormals are exact).
-ink_fp8_e4m3 :: (b:u32)->f32 #effects(all) {
+ink_fp8_e4m3 :: (b:u32)->f32 #effects(reads, writes, traps) {
     e:=(b>>3)&15; m:=b&7;
     v:f32=ifx e==0 then f32(m)*(1.0f32/512.0f32) else f32_from_bits(((e+120)<<23)|(m<<20));
     return ifx (b&128)!=0 then -v else v;
 }
 
 // f32 -> OCP FP8 E4M3FN byte (round-to-nearest-even, clamps at +/-448.0, never emits NaN 0x7f/0xff).
-ink_f32_to_fp8_e4m3 :: (x:f32)->u32 #effects(all) {
+ink_f32_to_fp8_e4m3 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     sign:=(bits>>24)&128;
     ab:=bits&0x7fffffff;
@@ -1682,9 +1773,32 @@ ink_f32_to_fp8_e4m3 :: (x:f32)->u32 #effects(all) {
 }
 
 // UE8M0 shared exponent -> f32 (2^(e - 127), an exact power of two).
-ink_ue8m0 :: (e:u32)->f32 #effects(all) {
+ink_ue8m0 :: (e:u32)->f32 #effects(reads, writes, traps) {
     if e==0 { return f32_from_bits(0x00400000); }
     return f32_from_bits((e&255)<<23);
+}
+
+ink_dv_nvfp4_ref :: (item:int,rows:int,cols:int,global_scale:f32,packed:[]u32,scales:[]u32,x:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    if item<rows {
+        blocks:=cols/16;
+        acc:f64=0.0;
+        for blk:0..<blocks {
+            bidx:=item*blocks+blk;
+            w0:=packed[bidx*2];
+            w1:=packed[bidx*2+1];
+            sc_word:=scales[bidx/4];
+            sc_byte:=(sc_word>>cast(u32)((bidx&3)*8))&255;
+            sc:=ink_fp8_e4m3(sc_byte)*global_scale;
+            xb:=blk*16;
+            s:f32=0.0f32;
+            for j:0..<8 {
+                s+=ink_nvfp4_val((w0>>cast(u32)(j*4))&15)*x[xb+j];
+                s+=ink_nvfp4_val((w1>>cast(u32)(j*4))&15)*x[xb+8+j];
+            }
+            acc+=f64(sc*s);
+        }
+        out[item]=f32(acc);
+    }
 }
 
 // NVFP4 matvec: 16-element blocks of 2 u32 of packed nibbles, an E4M3 scale
@@ -1692,7 +1806,7 @@ ink_ue8m0 :: (e:u32)->f32 #effects(all) {
 // row (launch items = rows): thread t takes blocks t, t+32, ...; the row's
 // sum adds the threads' parts in thread order, so it is the same sum on
 // every device. No dequantized weight is ever stored.
-ink_dv_nvfp4 :: (item:int,rows:int,cols:int,global_scale:f32,packed:[]u32,scales:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {
+ink_dv_nvfp4 :: (item:int,rows:int,cols:int,global_scale:f32,packed:[]u32,scales:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_dv_nvfp4_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     part:[32]f32;
     blocks:=cols/16;
     for thread:0..<32 {
@@ -1728,9 +1842,34 @@ ink_dv_nvfp4 :: (item:int,rows:int,cols:int,global_scale:f32,packed:[]u32,scales
     }
 }
 
+ink_dv_mxfp8_ref :: (item:int,rows:int,cols:int,weights:[]u32,scales:[]u32,x:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    if item<rows {
+        blocks:=cols/32;
+        acc:f64=0.0;
+        for blk:0..<blocks {
+            bidx:=item*blocks+blk;
+            sc_word:=scales[bidx/4];
+            sc_byte:=(sc_word>>cast(u32)((bidx&3)*8))&255;
+            sc:=ink_ue8m0(sc_byte);
+            xb:=blk*32;
+            wbase:=bidx*8;
+            s:f32=0.0f32;
+            for j:0..<8 {
+                wd:=weights[wbase+j];
+                s+=ink_fp8_e4m3(wd&255)*x[xb+j*4]
+                  +ink_fp8_e4m3((wd>>8)&255)*x[xb+j*4+1]
+                  +ink_fp8_e4m3((wd>>16)&255)*x[xb+j*4+2]
+                  +ink_fp8_e4m3((wd>>24)&255)*x[xb+j*4+3];
+            }
+            acc+=f64(sc*s);
+        }
+        out[item]=f32(acc);
+    }
+}
+
 // MXFP8 matvec: 32-element blocks of 8 u32 of E4M3 bytes and a UE8M0 shared
 // exponent per block. Launch and summation as ink_dv_nvfp4.
-ink_dv_mxfp8 :: (item:int,rows:int,cols:int,weights:[]u32,scales:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {
+ink_dv_mxfp8 :: (item:int,rows:int,cols:int,weights:[]u32,scales:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_dv_mxfp8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     part:[32]f32;
     blocks:=cols/32;
     for thread:0..<32 {
@@ -1824,7 +1963,7 @@ ink_relayout :: (item:int,rows:int,row0:int,n:int,blocks:int,words:int,pair:int,
 }
 
 // IQ4_NL code -> value, from the table packed four values to a word.
-ink_iq4_fast :: (q:u32)->f32 {
+ink_iq4_fast :: (q:u32)->f32 #effects(computes, traps) {
     word:u32=ifx q<8 then (ifx q<4 then cast(u32)0xBFAD9881 else cast(u32)0xF6EADDCF)
                      else (ifx q<12 then cast(u32)0x26190D01 else cast(u32)0x71594535);
     return ink_signed((word>>((q&3)*8))&255);
@@ -1834,7 +1973,7 @@ ink_iq4_fast :: (q:u32)->f32 {
 // the index in wq of the block's word 0 for this row; the next word is
 // `stride` further on. An IQ4_NL byte j holds value j in its low nibble and
 // value j+16 in its high nibble.
-ink_lblock :: (q8:int,wq:[]u32,qi:u32,stride:u32,x:[]f32,xb:u32)->f32 {
+ink_lblock :: (q8:int,wq:[]u32,qi:u32,stride:u32,x:[]f32,xb:u32)->f32 #effects(reads, writes, traps) {
     sum:f32=0;
     if q8!=0 {
         for k:cast(u32)0..<8 {
@@ -1856,12 +1995,32 @@ ink_lblock :: (q8:int,wq:[]u32,qi:u32,stride:u32,x:[]f32,xb:u32)->f32 {
     return sum;
 }
 
+ink_mvq_ref :: (item:int,rows:int,lrows:int,cols:int,add:int,q8:int,wq:[]u32,wd:[]u16,x:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    groups:=(rows+31)/32;tok:=item/groups;row0:=(item%groups)*32;
+    lr:=cast(u32)lrows;blocks:=cast(u32)cols/32;words:=ifx q8!=0 then cast(u32)8 else cast(u32)4;
+    xt:=mul_wrap(cast(u32)tok,cast(u32)cols);
+    for dr:0..<32 {
+        r:=row0+dr;
+        if r<rows {
+            row:=cast(u32)r;
+            acc:f64=0.0;
+            for b:cast(u32)0..<blocks {
+                s:=ink_lblock(q8,wq,add_wrap(mul_wrap(mul_wrap(b,words),lr),row),lr,x,add_wrap(xt,mul_wrap(b,32)));
+                acc+=f64(ink_half(cast(u32)wd[cast(int)add_wrap(mul_wrap(b,lr),row)])*s);
+            }
+            oi:=tok*rows+r;
+            sum:=f32(acc);
+            if add!=0 {out[oi]=out[oi]+sum;} else {out[oi]=sum;}
+        }
+    }
+}
+
 // Quantized matvec (Q8_0 or IQ4_NL): out[tok, row] = W x[tok]. Launch items =
 // tokens * ceil(rows / 32). A group of 1024 threads takes 32 rows; warp c
 // takes blocks c*run .. c*run+run-1. lrows is the number of rows the matrix
 // is stored with (rows <= lrows: the output head computes only the unpadded
 // vocabulary).
-ink_mvq :: (item:int,rows:int,lrows:int,cols:int,add:int,q8:int,wq:[]u32,wd:[]u16,x:[]f32,out:[]f32) #export_c #effects(all) {
+ink_mvq :: (item:int,rows:int,lrows:int,cols:int,add:int,q8:int,wq:[]u32,wd:[]u16,x:[]f32,out:[]f32) #export_c #effects(all) #ref_of(ink_mvq_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     part:[1024]f32;
     groups:=(rows+31)/32;tok:=item/groups;row0:=(item%groups)*32;
     nr:=cast(u32)rows;lr:=cast(u32)lrows;blocks:=cast(u32)cols/32;words:=ifx q8!=0 then cast(u32)8 else cast(u32)4;
@@ -2357,13 +2516,13 @@ ink_dvs_f32 :: (item:int,rows:int,cols:int,add:int,w:[]f32,x:[]f32,out:[]f32) #e
 // BF16 fragments with zero rounding error and each 32-element block applies
 // its exact FP16 scale d in FP32 after the block's two k=16 MMA steps.
 
-ink_bf16_rne :: (x:f32)->u32 #effects(all) {
+ink_bf16_rne :: (x:f32)->u32 #effects(reads, writes, traps) {
     b:=f32_bits(x);
     if (b&0x7f800000)==0x7f800000 {return b>>16;}
     return add_wrap(b,add_wrap(0x7fff,(b>>16)&1))>>16;
 }
 
-ink_q8_pair_bf16 :: (u:u32)->u32 #effects(all) {
+ink_q8_pair_bf16 :: (u:u32)->u32 #effects(reads, writes, traps) {
     x:=u^0x8080;
     f0:=f32_bits(f32(x&255)-128.0f32)>>16;
     f1:=f32_bits(f32((x>>8)&255)-128.0f32)>>16;
@@ -2371,7 +2530,7 @@ ink_q8_pair_bf16 :: (u:u32)->u32 #effects(all) {
 }
 
 // Branchless exact BF16 upper 16 bits for the 16 IQ4_NL integer levels (-127..113).
-ink_iq4_bf16 :: (q:u32)->u32 #effects(all) {
+ink_iq4_bf16 :: (q:u32)->u32 #effects(computes, traps) {
     w0:=ifx (q&2)==0 then cast(u32)0xC2D0C2FE else cast(u32)0xC282C2A6;
     w1:=ifx (q&2)==0 then cast(u32)0xC20CC244 else cast(u32)0xC120C1B0;
     w2:=ifx (q&2)==0 then cast(u32)0x41503F80 else cast(u32)0x421841C8;
@@ -2380,6 +2539,41 @@ ink_iq4_bf16 :: (q:u32)->u32 #effects(all) {
     hi:=ifx (q&4)==0 then w2 else w3;
     w:=ifx (q&8)==0 then lo else hi;
     return (w>>((q&1)*16))&0xffff;
+}
+
+ink_xb_val :: (xb:[]u32,half:int,tok:int,col:int)->f32 #effects(reads, writes, traps) {
+    pw:=xb[tok*half+(col>>1)];
+    bits:=ifx (col&1)==0 then (pw&0xffff)<<16 else pw&0xffff0000;
+    return f32_from_bits(bits);
+}
+
+ink_lblock_xb :: (q8:int,wq:[]u32,qi:u32,stride:u32,xb:[]u32,half:int,tok:int,b:int)->f32 #effects(reads, writes, traps) {
+    sum:f32=0.0f32;
+    c0:=b*32;
+    if q8!=0 {
+        for k:cast(u32)0..<8 {
+            v:=wq[cast(int)add_wrap(qi,mul_wrap(k,stride))];
+            co:=c0+cast(int)k*4;
+            sum+=ink_signed(v&255)*ink_xb_val(xb,half,tok,co)
+                +ink_signed((v>>8)&255)*ink_xb_val(xb,half,tok,co+1)
+                +ink_signed((v>>16)&255)*ink_xb_val(xb,half,tok,co+2)
+                +ink_signed(v>>24)*ink_xb_val(xb,half,tok,co+3);
+        }
+    } else {
+        for k:cast(u32)0..<4 {
+            v:=wq[cast(int)add_wrap(qi,mul_wrap(k,stride))];
+            co:=c0+cast(int)k*4;
+            sum+=ink_iq4_val(v&15)*ink_xb_val(xb,half,tok,co)
+                +ink_iq4_val((v>>4)&15)*ink_xb_val(xb,half,tok,co+16)
+                +ink_iq4_val((v>>8)&15)*ink_xb_val(xb,half,tok,co+1)
+                +ink_iq4_val((v>>12)&15)*ink_xb_val(xb,half,tok,co+17)
+                +ink_iq4_val((v>>16)&15)*ink_xb_val(xb,half,tok,co+2)
+                +ink_iq4_val((v>>20)&15)*ink_xb_val(xb,half,tok,co+18)
+                +ink_iq4_val((v>>24)&15)*ink_xb_val(xb,half,tok,co+3)
+                +ink_iq4_val(v>>28)*ink_xb_val(xb,half,tok,co+19);
+        }
+    }
+    return sum;
 }
 
 // Pack [rows, cols] f32 activations into [rows, cols/2] u32 (two RNE BF16 per u32).
@@ -2391,11 +2585,39 @@ ink_bf16_pack :: (item:int,n_pairs:int,x:[]f32,out:[]u32) #export_c #effects(all
     }
 }
 
+ink_q8_mma_ref :: (item:int,rows:int,lrows:int,cols:int,tokens:int,add:int,wq:[]u32,wd:[]u16,xb:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    rtiles:=(rows+15)/16;
+    r0:=(item%rtiles)*16;
+    t0:=(item/rtiles)*16;
+    blocks:=cols/32;half:=cols/2;lr:=cast(u32)lrows;
+    for dt:0..<16 {
+        tk:=t0+dt;
+        if tk<tokens {
+            for dr:0..<16 {
+                r:=r0+dr;
+                if r<rows {
+                    ur:=cast(u32)r;
+                    acc:f64=0.0;
+                    for b:0..<blocks {
+                        ub:=cast(u32)b;
+                        sc:=ink_half(cast(u32)wd[cast(int)add_wrap(mul_wrap(ub,lr),ur)]);
+                        s:=ink_lblock_xb(1,wq,add_wrap(mul_wrap(mul_wrap(ub,8),lr),ur),lr,xb,half,tk,b);
+                        acc+=f64(sc*s);
+                    }
+                    oi:=tk*rows+r;
+                    v:=f32(acc);
+                    if add!=0 {out[oi]=out[oi]+v;} else {out[oi]=v;}
+                }
+            }
+        }
+    }
+}
+
 // Batched Q8_0 Tensor Core GEMM: out[tok, row] = W[row, :] . x[tok, :] (or +=).
 // One warp computes 16 rows by up to 16 tokens (2 x 8) with zero local-memory spills.
 // Launch warps = ceil(rows / 16) * ceil(tokens / 16).
 // wq/wd are in ink_relayout block-major Q8_0 order; xb is [tokens, cols/2] packed BF16.
-ink_q8_mma :: (item:int,rows:int,lrows:int,cols:int,tokens:int,add:int,wq:[]u32,wd:[]u16,xb:[]u32,out:[]f32) #export_c #effects(all) {
+ink_q8_mma :: (item:int,rows:int,lrows:int,cols:int,tokens:int,add:int,wq:[]u32,wd:[]u16,xb:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_q8_mma_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rtiles:=(rows+15)/16;
     r0:=cast(u32)((item%rtiles)*16);
     t0:=cast(u32)((item/rtiles)*16);
@@ -2687,8 +2909,43 @@ ink_proj_mma :: (item:int,n_mats:int,rtiles_total:int,cols:int,tokens:int,desc:[
 }
 
 // Grouped IQ4_NL MoE gate_up Tensor Core GEMM (16 rows x up to 16 tokens per task).
+ink_moe_gu_iq4_mma_ref :: (item:int,n_ff:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    nr:=mul_wrap(cast(u32)n_ff,2);
+    rtiles:=(nr+15)/16;
+    gi:=cast(u32)item;
+    tk_idx:=gi/rtiles;
+    r0:=mul_wrap(gi%rtiles,16);
+    blocks:=cols/32;half:=cols/2;
+    cells:=mul_wrap(nr,cast(u32)blocks);
+    slot:=task_slot[cast(int)tk_idx];
+    tbase:=task_base[cast(int)tk_idx];
+    tcnt:=task_cnt[cast(int)tk_idx];
+    if tcnt==0 { return; }
+    qb:=mul_wrap(slot,add_wrap(mul_wrap(cells,4),cells/2));
+    db:=add_wrap(mul_wrap(slot,mul_wrap(cells,9)),mul_wrap(cells,8));
+    lim:=ifx tcnt<16 then cast(int)tcnt else 16;
+    for c:0..<lim {
+        tok:=cast(int)sorted_tok[cast(int)tbase+c];
+        for dr:0..<16 {
+            rl:=add_wrap(r0,cast(u32)dr);
+            if rl<nr {
+                acc:f64=0.0;
+                for b:0..<blocks {
+                    ub:=cast(u32)b;
+                    qblk:=add_wrap(qb,mul_wrap(mul_wrap(ub,4),nr));
+                    dblk:=add_wrap(db,mul_wrap(ub,nr));
+                    sc:=ink_half(cast(u32)wd[cast(int)add_wrap(dblk,rl)]);
+                    s:=ink_lblock_xb(0,wq,add_wrap(qblk,rl),nr,xb,half,tok,b);
+                    acc+=f64(sc*s);
+                }
+                out[(cast(int)tbase+c)*cast(int)nr+cast(int)rl]=f32(acc);
+            }
+        }
+    }
+}
+
 // Launch warps = n_tasks * ceil(2*n_ff / 16). Zero local-memory spills.
-ink_moe_gu_iq4_mma :: (item:int,n_ff:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #export_c #effects(all) {
+ink_moe_gu_iq4_mma :: (item:int,n_ff:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_moe_gu_iq4_mma_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     nr:=mul_wrap(cast(u32)n_ff,2);
     rtiles:=(nr+15)/16;
     gi:=cast(u32)item;
@@ -2954,9 +3211,45 @@ ink_moe_situ_pack :: (item:int,n_entries:int,n_ff:int,beta:f32,lb:f32,gu:[]f32,s
     }
 }
 
+ink_moe_down_iq4_mma_ref :: (item:int,rows:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    nr:=cast(u32)rows;
+    rtiles:=(nr+15)/16;
+    gi:=cast(u32)item;
+    tk_idx:=gi/rtiles;
+    r0:=mul_wrap(gi%rtiles,16);
+    blocks:=cols/32;half:=cols/2;
+    cells:=mul_wrap(nr,cast(u32)blocks);
+    slot:=task_slot[cast(int)tk_idx];
+    tbase:=task_base[cast(int)tk_idx];
+    tcnt:=task_cnt[cast(int)tk_idx];
+    if tcnt==0 { return; }
+    qb:=mul_wrap(slot,add_wrap(mul_wrap(cells,4),cells/2));
+    db:=add_wrap(mul_wrap(slot,mul_wrap(cells,9)),mul_wrap(cells,8));
+    lim:=ifx tcnt<16 then cast(int)tcnt else 16;
+    for c:0..<lim {
+        ent:=cast(int)tbase+c;
+        pair:=cast(int)sorted_pair[ent];
+        for dr:0..<16 {
+            rl:=add_wrap(r0,cast(u32)dr);
+            if rl<nr {
+                acc:f64=0.0;
+                for b:0..<blocks {
+                    ub:=cast(u32)b;
+                    qblk:=add_wrap(qb,mul_wrap(mul_wrap(ub,4),nr));
+                    dblk:=add_wrap(db,mul_wrap(ub,nr));
+                    sc:=ink_half(cast(u32)wd[cast(int)add_wrap(dblk,rl)]);
+                    s:=ink_lblock_xb(0,wq,add_wrap(qblk,rl),nr,xb,half,ent,b);
+                    acc+=f64(sc*s);
+                }
+                out[pair*rows+cast(int)rl]=f32(acc);
+            }
+        }
+    }
+}
+
 // Grouped IQ4_NL MoE down Tensor Core GEMM (16 rows x up to 16 tokens per task).
 // Launch warps = n_tasks * ceil(rows / 16). Zero local-memory spills.
-ink_moe_down_iq4_mma :: (item:int,rows:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #export_c #effects(all) {
+ink_moe_down_iq4_mma :: (item:int,rows:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_moe_down_iq4_mma_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     nr:=cast(u32)rows;
     rtiles:=(nr+15)/16;
     gi:=cast(u32)item;
@@ -3363,11 +3656,47 @@ ink_ctrl_gate_mma :: (item:int,dim:int,np:int,off0:int,off1:int,off2:int,arena:[
     }
 }
 
+ink_ctrl_out_mma_ref :: (item:int,dim:int,np:int,stack:int,flags:int,gf0:int,gf1:int,gf2:int,arena:[]f32,cur:[]f32,msg:[]f32,gate_bf16:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    swa:=flags&255;c0:=(flags>>8)&255;
+    rtiles:=(dim+15)/16;ttiles:=(np+15)/16;
+    cl:=item/(rtiles*ttiles);
+    rem:=item%(rtiles*ttiles);
+    r0:=(rem%rtiles)*16;
+    t0:=(rem/rtiles)*16;
+    gf:=ifx cl==0 then gf0 else ifx cl==1 then gf1 else gf2;
+    gbase:=gf&4294967295;fbase:=(gf>>32)&4294967295;
+    cb0:=(ifx swa!=0 then 0 else cl)*stack;
+    mb0:=(c0+cl)*stack;
+    ob0:=cl*stack;
+    for dt:0..<16 {
+        tk:=t0+dt;
+        if tk<np {
+            gtok:=cl*np+tk;
+            for dr:0..<16 {
+                r:=r0+dr;
+                if r<dim {
+                    sg:f64=0.0;sf:f64=0.0;
+                    for k:0..<64 {
+                        gv:=f64(ink_xb_val(gate_bf16,32,gtok,k));
+                        wg:=f64(f32_from_bits(ink_bf16_rne(arena[gbase+r*64+k])<<16));
+                        wf:=f64(f32_from_bits(ink_bf16_rne(arena[fbase+r*64+k])<<16));
+                        sg+=wg*gv;
+                        sf+=wf*gv;
+                    }
+                    off:=tk*dim+r;
+                    c:=cur[cb0+off];m:=msg[mb0+off];
+                    out[ob0+off]=c-ink_tanh(f32(sf))*c+ink_tanh(f32(sg))*m;
+                }
+            }
+        }
+    }
+}
+
 // Batched gain/forget projection + fused gated recurrence apply:
 // out = cur - tanh(F . gate) * cur + tanh(G . gate) * msg.
 // One warp computes 16 channels x up to 16 tokens across rank 64 (4 k=16 steps).
 // Launch warps = n * ceil(dim / 16) * ceil(np / 16).
-ink_ctrl_out_mma :: (item:int,dim:int,np:int,stack:int,flags:int,gf0:int,gf1:int,gf2:int,arena:[]f32,cur:[]f32,msg:[]f32,gate_bf16:[]u32,out:[]f32) #export_c #effects(all) {
+ink_ctrl_out_mma :: (item:int,dim:int,np:int,stack:int,flags:int,gf0:int,gf1:int,gf2:int,arena:[]f32,cur:[]f32,msg:[]f32,gate_bf16:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_ctrl_out_mma_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     swa:=flags&255;c0:=(flags>>8)&255;
     rtiles:=(dim+15)/16;ttiles:=(np+15)/16;
     cl:=item/(rtiles*ttiles);
@@ -3500,7 +3829,7 @@ ink_ctrl_out_mma :: (item:int,dim:int,np:int,stack:int,flags:int,gf0:int,gf1:int
 // ---- Stage C1: On-load Q8_0 -> IQ4_NL block-major GPU quantizer (fits 128/128 Inkling 2 Mini experts in 16 GB VRAM, 0 spills!)
 // Branchless 4-comparison binary search over the 15 exact midpoints of kvalues_iq4nl:
 // {-127,-104,-83,-65,-49,-35,-22,-10, 1, 13, 25, 38, 53, 69, 89, 113}.
-ink_iq4_quant :: (v:f32)->u32 {
+ink_iq4_quant :: (v:f32)->u32 #effects(computes) {
     if v<-4.5f32 {
         if v<-57.0f32 {
             if v<-93.5f32 { return ifx v<-115.5f32 then cast(u32)0 else cast(u32)1; }
@@ -4358,7 +4687,7 @@ ink_moe_down_iq4_nb8 :: (item:int,rows:int,cols:int,wq:[]u32,wd:[]u16,xb:[]u32,t
 // Stage C3B: Native Coax CUDA DSpark (mtp.safetensors) kernels (0 spills!).
 // =========================================================================
 
-ink_bf16 :: (u:u16)->f32 { return f32_from_bits(cast(u32)u<<16); }
+ink_bf16 :: (u:u16)->f32 #effects(reads, writes, traps) { return f32_from_bits(cast(u32)u<<16); }
 
 // On-load BF16 [n, cols] -> block-major IQ4_NL at row0..row0+n-1 of [rows, cols]. Launch items = n * blocks.
 ink_bf16_to_iq4_relayout :: (item:int,rows:int,row0:int,n:int,blocks:int,raw:[]u16,lq:[]u32,ld:[]u16) #export_c #effects(all) {
@@ -4441,9 +4770,38 @@ ink_f32t_to_iq4_row :: (item:int,vc:int,row0:int,blocks:int,src_t:[]f32,lq:[]u32
     }
 }
 
+ink_iq4_mma_nb8_sk_ref :: (item:int,rows:int,lrows:int,cols:int,tokens:int,sk:int,wq:[]u32,wd:[]u16,xb:[]u32,part:[]f32) #effects(reads, writes, traps) {
+    rtiles:=(rows+15)/16;
+    r0:=(item%rtiles)*16;
+    k_idx:=item/rtiles;
+    blocks:=cols/32;half:=cols/2;lr:=cast(u32)lrows;
+    chunk:=(blocks+sk-1)/sk;
+    b0:=k_idx*chunk;
+    b1:=b0+chunk;
+    if b1>blocks {b1=blocks;}
+    pbase:=k_idx*tokens*rows;
+    lim:=ifx tokens<8 then tokens else 8;
+    for tk:0..<lim {
+        for dr:0..<16 {
+            r:=r0+dr;
+            if r<rows {
+                ur:=cast(u32)r;
+                acc:f64=0.0;
+                for b:b0..<b1 {
+                    ub:=cast(u32)b;
+                    sc:=ink_half(cast(u32)wd[cast(int)add_wrap(mul_wrap(ub,lr),ur)]);
+                    s:=ink_lblock_xb(0,wq,add_wrap(mul_wrap(mul_wrap(ub,4),lr),ur),lr,xb,half,tk,b);
+                    acc+=f64(sc*s);
+                }
+                part[pbase+tk*rows+r]=f32(acc);
+            }
+        }
+    }
+}
+
 // High-occupancy dense block-major IQ4_NL Tensor Core MMA for tokens <= 8 with split-K (0 spills!).
 // Launch warps = ceil(rows / 16) * sk. Writes part[(k_idx * tokens + tok) * rows + row].
-ink_iq4_mma_nb8_sk :: (item:int,rows:int,lrows:int,cols:int,tokens:int,sk:int,wq:[]u32,wd:[]u16,xb:[]u32,part:[]f32) #export_c #effects(all) {
+ink_iq4_mma_nb8_sk :: (item:int,rows:int,lrows:int,cols:int,tokens:int,sk:int,wq:[]u32,wd:[]u16,xb:[]u32,part:[]f32) #export_c #effects(all) #ref_of(ink_iq4_mma_nb8_sk_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rtiles:=(rows+15)/16;
     r0:=cast(u32)((item%rtiles)*16);
     k_idx:=cast(u32)(item/rtiles);
@@ -5224,7 +5582,7 @@ ink_moe_sum_down :: (item:int,dim:int,nb:int,n_used:int,down_out:[]f32,out:[]f32
 // Top-2 Varloop Gate, Fused SK-Reduce+Ablate+Post, & Blackwell MXFP8 / NVFP4
 // ============================================================================
 
-ink_f32_to_ue8m0 :: (amax:f32)->u32 #effects(all) {
+ink_f32_to_ue8m0 :: (amax:f32)->u32 #effects(reads, writes, traps) {
     if !(amax>0.0f32) { return 0; }
     rb:=f32_bits(amax*(1.0f32/448.0f32));
     e:=(rb>>23)&255;
@@ -5233,12 +5591,12 @@ ink_f32_to_ue8m0 :: (amax:f32)->u32 #effects(all) {
     return ifx eu>246 then cast(u32)246 else eu;
 }
 
-ink_f32_to_ue4m3 :: (x:f32)->u32 #effects(all) {
+ink_f32_to_ue4m3 :: (x:f32)->u32 #effects(reads, writes, traps) {
     if !(x>0.0f32) { return 0; }
     return ink_f32_to_fp8_e4m3(x)&0x7f;
 }
 
-ink_f32_to_nvfp4 :: (x:f32)->u32 #effects(all) {
+ink_f32_to_nvfp4 :: (x:f32)->u32 #effects(reads, writes, traps) {
     bits:=f32_bits(x);
     if (bits&0x7f800000)==0x7f800000 && (bits&0x7fffff)!=0 { return 0; }
     sign:=(bits>>28)&8;
@@ -5824,8 +6182,50 @@ ink_sm120_mxfp8_proj_nb8_sk :: (item:int,n_mats:int,rtiles_total:int,rows_all:in
     }
 }
 
+ink_sm120_mxfp8_gemm_nb8_sk_ref :: (item:int,rows:int,cols:int,tokens:int,sk:int,w_mx:[]u32,w_sc:[]u32,x_mx:[]u32,x_sc:[]u32,part:[]f32) #effects(reads, writes, traps) {
+    rtiles:=(rows+63)/64;
+    r0:=(item%rtiles)*64;
+    k_idx:=item/rtiles;
+    n_k128:=cols/128;
+    qwords:=cols/4;
+    chunk:=(n_k128+sk-1)/sk;
+    k0:=k_idx*chunk;
+    k1:=k0+chunk;
+    if k1>n_k128 { k1=n_k128; }
+    pbase:=k_idx*tokens*rows;
+    for dr:0..<64 {
+        rl:=r0+dr;
+        if rl<rows {
+            for tk:0..<tokens {
+                acc:f64=0.0;
+                for kb:k0..<k1 {
+                    ws4:=w_sc[rl*n_k128+kb];
+                    xs4:=x_sc[tk*n_k128+kb];
+                    for sub:0..<4 {
+                        wsc:=ink_ue8m0((ws4>>cast(u32)(sub*8))&255);
+                        xsc:=ink_ue8m0((xs4>>cast(u32)(sub*8))&255);
+                        wb:=rl*qwords+kb*32+sub*8;
+                        xb:=tk*qwords+kb*32+sub*8;
+                        bsum:f32=0.0f32;
+                        for w:0..<8 {
+                            ww:=w_mx[wb+w];
+                            xw:=x_mx[xb+w];
+                            bsum+=ink_fp8_e4m3(ww&255)*ink_fp8_e4m3(xw&255)
+                                 +ink_fp8_e4m3((ww>>8)&255)*ink_fp8_e4m3((xw>>8)&255)
+                                 +ink_fp8_e4m3((ww>>16)&255)*ink_fp8_e4m3((xw>>16)&255)
+                                 +ink_fp8_e4m3((ww>>24)&255)*ink_fp8_e4m3((xw>>24)&255);
+                        }
+                        acc+=f64(bsum*(wsc*xsc));
+                    }
+                }
+                part[pbase+tk*rows+rl]=f32(acc);
+            }
+        }
+    }
+}
+
 // Reference Coax MXFP8 single-matrix split-K kernel (64 rows per 128-thread CTA; specialized to m16n8k32 on sm_120a).
-ink_sm120_mxfp8_gemm_nb8_sk :: (item:int,rows:int,cols:int,tokens:int,sk:int,w_mx:[]u32,w_sc:[]u32,x_mx:[]u32,x_sc:[]u32,part:[]f32) #export_c #effects(all) {
+ink_sm120_mxfp8_gemm_nb8_sk :: (item:int,rows:int,cols:int,tokens:int,sk:int,w_mx:[]u32,w_sc:[]u32,x_mx:[]u32,x_sc:[]u32,part:[]f32) #export_c #effects(all) #ref_of(ink_sm120_mxfp8_gemm_nb8_sk_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rtiles:=(rows+63)/64;
     r0:=(item%rtiles)*64;
     k_idx:=item/rtiles;
@@ -5869,8 +6269,53 @@ ink_sm120_mxfp8_gemm_nb8_sk :: (item:int,rows:int,cols:int,tokens:int,sk:int,w_m
     }
 }
 
+ink_sm120_nvfp4_moe_gu_nb8_ref :: (item:int,n_ff:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,x_nv:[]u32,x_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    rows:=2*n_ff;
+    rtiles:=(rows+63)/64;
+    t_idx:=item/rtiles;
+    r0:=(item%rtiles)*64;
+    cnt:=cast(int)task_cnt[t_idx];
+    if cnt>0 {
+        slot:=cast(int)task_slot[t_idx];
+        tbase:=cast(int)task_base[t_idx];
+        n_k64:=cols/64;
+        qwords:=cols/8;
+        w_off:=slot*exp_nv_words;
+        s_off:=slot*exp_sc_words;
+        for dr:0..<64 {
+            rl:=r0+dr;
+            if rl<rows {
+                for c:0..<cnt {
+                    tok:=cast(int)sorted_tok[tbase+c];
+                    acc:f64=0.0;
+                    for k64:0..<n_k64 {
+                        ws4:=w_sc[s_off+rl*n_k64+k64];
+                        xs4:=x_sc[tok*n_k64+k64];
+                        for sub:0..<4 {
+                            wsc:=ink_fp8_e4m3((ws4>>cast(u32)(sub*8))&255);
+                            xsc:=ink_fp8_e4m3((xs4>>cast(u32)(sub*8))&255);
+                            wb:=w_off+rl*qwords+k64*8+sub*2;
+                            xb:=tok*qwords+k64*8+sub*2;
+                            w0:=w_nv[wb]; w1:=w_nv[wb+1];
+                            x0:=x_nv[xb]; x1:=x_nv[xb+1];
+                            bsum:f32=0.0f32;
+                            for j:0..<8 {
+                                sh:=cast(u32)(j*4);
+                                bsum+=ink_nvfp4_val((w0>>sh)&15)*ink_nvfp4_val((x0>>sh)&15)
+                                     +ink_nvfp4_val((w1>>sh)&15)*ink_nvfp4_val((x1>>sh)&15);
+                            }
+                            acc+=f64(bsum*(wsc*xsc));
+                        }
+                    }
+                    out[(tbase+c)*rows+rl]=f32(acc)*eff_scale;
+                }
+            }
+        }
+    }
+}
+
 // Reference Coax grouped NVFP4 MoE gate_up kernel for T = 1..8 (specialized to m16n8k64 on sm_120a).
-ink_sm120_nvfp4_moe_gu_nb8 :: (item:int,n_ff:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,x_nv:[]u32,x_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #export_c #effects(all) {
+ink_sm120_nvfp4_moe_gu_nb8 :: (item:int,n_ff:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,x_nv:[]u32,x_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_tok:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_sm120_nvfp4_moe_gu_nb8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rows:=2*n_ff;
     rtiles:=(rows+63)/64;
     t_idx:=item/rtiles;
@@ -5966,8 +6411,53 @@ ink_moe_situ_nvfp4_pack :: (item:int,n_entries:int,n_ff:int,beta:f32,lb:f32,gsca
     }
 }
 
+ink_sm120_nvfp4_moe_dn_nb8_ref :: (item:int,rows:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,h_nv:[]u32,h_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #effects(reads, writes, traps) {
+    rtiles:=(rows+63)/64;
+    t_idx:=item/rtiles;
+    r0:=(item%rtiles)*64;
+    cnt:=cast(int)task_cnt[t_idx];
+    if cnt>0 {
+        slot:=cast(int)task_slot[t_idx];
+        tbase:=cast(int)task_base[t_idx];
+        n_k64:=cols/64;
+        qwords:=cols/8;
+        w_off:=slot*exp_nv_words;
+        s_off:=slot*exp_sc_words;
+        for dr:0..<64 {
+            rl:=r0+dr;
+            if rl<rows {
+                for c:0..<cnt {
+                    ent:=tbase+c;
+                    pair:=cast(int)sorted_pair[ent];
+                    acc:f64=0.0;
+                    for k64:0..<n_k64 {
+                        ws4:=w_sc[s_off+rl*n_k64+k64];
+                        hs4:=h_sc[ent*n_k64+k64];
+                        for sub:0..<4 {
+                            wsc:=ink_fp8_e4m3((ws4>>cast(u32)(sub*8))&255);
+                            hsc:=ink_fp8_e4m3((hs4>>cast(u32)(sub*8))&255);
+                            wb:=w_off+rl*qwords+k64*8+sub*2;
+                            hb:=ent*qwords+k64*8+sub*2;
+                            w0:=w_nv[wb]; w1:=w_nv[wb+1];
+                            h0:=h_nv[hb]; h1:=h_nv[hb+1];
+                            bsum:f32=0.0f32;
+                            for j:0..<8 {
+                                sh:=cast(u32)(j*4);
+                                bsum+=ink_nvfp4_val((w0>>sh)&15)*ink_nvfp4_val((h0>>sh)&15)
+                                     +ink_nvfp4_val((w1>>sh)&15)*ink_nvfp4_val((h1>>sh)&15);
+                            }
+                            acc+=f64(bsum*(wsc*hsc));
+                        }
+                    }
+                    out[pair*rows+rl]=f32(acc)*eff_scale;
+                }
+            }
+        }
+    }
+}
+
 // Reference Coax grouped NVFP4 MoE down kernel for T = 1..8 (specialized to m16n8k64 on sm_120a).
-ink_sm120_nvfp4_moe_dn_nb8 :: (item:int,rows:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,h_nv:[]u32,h_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #export_c #effects(all) {
+ink_sm120_nvfp4_moe_dn_nb8 :: (item:int,rows:int,cols:int,eff_scale:f32,exp_nv_words:int,exp_sc_words:int,w_nv:[]u32,w_sc:[]u32,h_nv:[]u32,h_sc:[]u32,task_slot:[]u32,task_base:[]u32,task_cnt:[]u32,sorted_pair:[]u32,out:[]f32) #export_c #effects(all) #ref_of(ink_sm120_nvfp4_moe_dn_nb8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     rtiles:=(rows+63)/64;
     t_idx:=item/rtiles;
     r0:=(item%rtiles)*64;
@@ -6616,4 +7106,111 @@ ink_sm120_nvfp4_moe_dn_nb8 :: (item:int,rows:int,cols:int,eff_scale:f32,exp_nv_w
     ink_moe_situ_nvfp4_pack(0,1,64,4.0f32,25.0f32,gs_x,gu_f32[..],sp[..],mw[..],h_nv[..],h_sc[..]);
     ink_sm120_nvfp4_moe_dn_nb8(0,64,64,gs_w*gs_x,64*8,64,dn_nv[..],dn_sc[..],h_nv[..],h_sc[..],ts[..],tb[..],tc[..],sp[..],dn_f32[..]);
     #assert gu_f32[0]>0.1f32 && dn_f32[0]>0.01f32;
+}
+
+#test "Inkling 2 CUDA #ref_of twins match across ragged rows M=1,7,8,65,195, T=1 broadcast, Q8/IQ4 MMA, NVFP4/MXFP8, and poisoned canaries" #steps 250000000 {
+    cols := 32;
+    half := 16;
+    lrows := 196;
+    wq_q8:[1568]u32;
+    wq_iq4:[784]u32;
+    wd_bm:[196]u16;
+    for r:0..<lrows {
+        wd_bm[r] = rt_adv_f16_scale(301, r + 8);
+        for w:0..<8 {
+            b0 := cast(u32)(cast,trunc(u8)rt_adv_s8(303, w * 4 + 0));
+            b1 := cast(u32)(cast,trunc(u8)rt_adv_s8(303, w * 4 + 1));
+            b2 := cast(u32)(cast,trunc(u8)rt_adv_s8(303, w * 4 + 2));
+            b3 := cast(u32)(cast,trunc(u8)rt_adv_s8(303, w * 4 + 3));
+            wq_q8[w * lrows + r] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        for w:0..<4 {
+            p0 := cast(u32)rt_adv_u4_pair(305, w * 4 + 0);
+            p1 := cast(u32)rt_adv_u4_pair(305, w * 4 + 1);
+            p2 := cast(u32)rt_adv_u4_pair(305, w * 4 + 2);
+            p3 := cast(u32)rt_adv_u4_pair(305, w * 4 + 3);
+            wq_iq4[w * lrows + r] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+        }
+    }
+    w_iq4_rm:[1755]u16;
+    nv_packed:[780]u32;
+    nv_scales:[98]u32;
+    for r:0..<195 {
+        at := r * 9;
+        w_iq4_rm[at] = rt_adv_f16_scale(307, r + 8);
+        for k:0..<8 {
+            lo := cast(u16)rt_adv_u4_pair(309, r + k);
+            hi := cast(u16)rt_adv_u4_pair(311, r + k + 3);
+            w_iq4_rm[at + 1 + k] = lo | (hi << 8);
+        }
+        for b:0..<2 {
+            bidx := r * 2 + b;
+            nv_packed[bidx * 2 + 0] = 0x76543210;
+            nv_packed[bidx * 2 + 1] = 0xfedcba98;
+            if (bidx & 3) == 0 { nv_scales[bidx / 4] = 0x38383838; }
+        }
+    }
+    x_f32:[96]f32;
+    xb:[48]u32;
+    for i:0..<96 { x_f32[i] = rt_adv_f32(313, i); }
+    for i:0..<48 { ink_bf16_pack(i, 48, x_f32[..], xb[..]); }
+
+    shapes := [5]int.[1, 7, 8, 65, 195];
+    tok_modes := [2]int.[1, 3];
+    for si:0..<5 {
+        rows := shapes[si];
+        rtiles_16 := (rows + 15) / 16;
+        items_8 := (rows + 7) / 8;
+        for ti:0..<2 {
+            ntok := tok_modes[ti];
+            active := ntok * rows;
+            out_pad:[601]f32;
+
+            // 1. cu_mma Q8_0 Tensor Core GEMM (ink_q8_mma)
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<rtiles_16 {
+                ink_q8_mma(itm, rows, lrows, cols, ntok, 0, wq_q8[..], wd_bm[..], xb[0..<ntok * half], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+
+            // 2. cu_mma IQ4_NL split-K Tensor Core GEMM (ink_iq4_mma_nb8_sk)
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<rtiles_16 {
+                ink_iq4_mma_nb8_sk(itm, rows, lrows, cols, ntok, 1, wq_iq4[..], wd_bm[..], xb[0..<ntok * half], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+        }
+        // 3. IQ4_NL decode matvec (ink_dv_iq4) + NVFP4 decode matvec (ink_dv_nvfp4)
+        dv_pad:[211]f32;
+        rt_canary_fill_f32(dv_pad[..]);
+        for itm:0..<items_8 {
+            ink_dv_iq4(itm, rows, cols, 0, w_iq4_rm[0..<rows * 9], x_f32[0..<cols], dv_pad[8..<8 + rows]);
+        }
+        #assert rt_canary_check_f32(dv_pad[..], 8, rows) == -1;
+
+        rt_canary_fill_f32(dv_pad[..]);
+        for itm:0..<rows {
+            ink_dv_nvfp4(itm, rows, cols, 0.125f32, nv_packed[..], nv_scales[..], x_f32[0..<cols], dv_pad[8..<8 + rows]);
+        }
+        #assert rt_canary_check_f32(dv_pad[..], 8, rows) == -1;
+    }
+
+    // 4. RMSNorm + Router on ragged dim = 65
+    x65:[65]f32;
+    nw65:[65]f32;
+    for i:0..<65 { x65[i] = rt_adv_f32(317, i); nw65[i] = 1.0f32 + f32(i % 5) * 0.125f32; }
+    norm_pad:[81]f32;
+    rt_canary_fill_f32(norm_pad[..]);
+    ink_rmsnorm(0, 65, 1, 1e-6f32, x65[..], nw65[..], norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    logits7 := [7]f32.[0.4f32, -1.2f32, 2.1f32, 0.9f32, -0.3f32, 1.7f32, 0.0f32];
+    bias7 := [7]f32.[0.1f32, 0.0f32, -0.05f32, 0.2f32, 0.0f32, 0.05f32, -0.1f32];
+    r_ids_pad:[7]u32;
+    r_wts_pad:[7]f32;
+    for ci:0..<7 { r_ids_pad[ci] = 0xce5a5a5a ^ cast(u32)ci; }
+    rt_canary_fill_f32(r_wts_pad[..]);
+    ink_router(0, 7, 3, 1, 1.0f32, logits7[..], bias7[..], r_ids_pad[2..<5], r_wts_pad[2..<5]);
+    #assert r_ids_pad[0] == 0xce5a5a5a && r_ids_pad[1] == (0xce5a5a5a ^ 1) && r_ids_pad[5] == (0xce5a5a5a ^ 5) && r_ids_pad[6] == (0xce5a5a5a ^ 6);
+    #assert rt_canary_check_f32(r_wts_pad[..], 2, 3) == -1;
 }

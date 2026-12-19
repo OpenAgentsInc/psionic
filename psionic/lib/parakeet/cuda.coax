@@ -24,7 +24,7 @@ PKC_STEP :: 32;   // inputs staged per step
 
 // Work items of pkc_linear: the same 64-row by 32-output tiling as
 // wd_linear, so fast.coax's launch counts serve both profiles.
-pkc_linear_items :: (rows:int,n_out:int)->int {return ((rows+PKC_ROWS-1)/PKC_ROWS)*((n_out+PKC_COLS-1)/PKC_COLS);}
+pkc_linear_items :: (rows:int,n_out:int)->int #effects(computes, traps) {return ((rows+PKC_ROWS-1)/PKC_ROWS)*((n_out+PKC_COLS-1)/PKC_COLS);}
 
 // y[r][o] = b[o] (when bias is 1) + sum_i x[r][i] w[o][i]. Item i is rows
 // 64 (i / tiles) and outputs 32 (i % tiles), tiles = ceil(n_out / 32).
@@ -35,13 +35,29 @@ pkc_linear_items :: (rows:int,n_out:int)->int {return ((rows+PKC_ROWS-1)/PKC_ROW
 // l+32, so the lanes read consecutive xs elements and one shared ws element.
 // Each thread loads its share of the next step into registers (pre) while
 // it multiplies the current one, so memory and arithmetic overlap.
-pkc_stage_x :: (thread:int,i:int,k0:int,r0:int,rows:int,n_in:int,x:[]f32)->f32 {
+pkc_stage_x :: (thread:int,i:int,k0:int,r0:int,rows:int,n_in:int,x:[]f32)->f32 #effects(reads, traps) {
  e:=thread+PKC_LINEAR_THREADS*i;q:=e/PKC_ROWS;r:=e%PKC_ROWS;v:f32=0;if r0+r<rows && k0+q<n_in {v=x[(r0+r)*n_in+k0+q];}return v;
 }
-pkc_stage_w :: (thread:int,i:int,k0:int,o0:int,n_out:int,n_in:int,w:[]f32)->f32 {
+pkc_stage_w :: (thread:int,i:int,k0:int,o0:int,n_out:int,n_in:int,w:[]f32)->f32 #effects(reads, traps) {
  e:=thread+PKC_LINEAR_THREADS*i;c:=e/PKC_STEP;q:=e%PKC_STEP;v:f32=0;if o0+c<n_out && k0+q<n_in {v=w[(o0+c)*n_in+k0+q];}return v;
 }
-pkc_linear :: (item:int,rows:int,n_in:int,n_out:int,bias:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #export_c #effects(all) {
+pkc_linear_ref :: (item:int,rows:int,n_in:int,n_out:int,bias:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ tiles:=(n_out+PKC_COLS-1)/PKC_COLS;r0:=item/tiles*PKC_ROWS;o0:=item%tiles*PKC_COLS;
+ for dr:0..<PKC_ROWS {
+  r:=r0+dr;
+  if r<rows {
+   for dc:0..<PKC_COLS {
+    c:=o0+dc;
+    if c<n_out {
+     acc:f64=ifx bias==1 then f64(b[c]) else 0.0;
+     for k:0..<n_in {acc+=f64(x[r*n_in+k])*f64(w[c*n_in+k]);}
+     y[r*n_out+c]=f32(acc);
+    }
+   }
+  }
+ }
+}
+pkc_linear :: (item:int,rows:int,n_in:int,n_out:int,bias:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkc_linear_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
  tiles:=(n_out+PKC_COLS-1)/PKC_COLS;r0:=item/tiles*PKC_ROWS;o0:=item%tiles*PKC_COLS;steps:=(n_in+PKC_STEP-1)/PKC_STEP;
  xs:[2048]f32;ws:[1024]f32;acc:[2048]f32;pre:[3072]f32;
  for thread:0..<PKC_LINEAR_THREADS {
@@ -83,7 +99,7 @@ pkc_linear :: (item:int,rows:int,n_in:int,n_out:int,bias:int,x:[]f32,w:[]f32,b:[
 // order, divided by the sum. At most 256 keys: pkf_plan admits 2048 frames,
 // 256 after subsampling. Scores are pkd_attend's; the softmax is the direct
 // form rather than pkd_attend's online one, so the two agree within rounding.
-pkc_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) {
+pkc_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) #ref_of(pkd_attend_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
  scores:[256]f32;probs:[256]f32;
  hd:=d/heads;h:=item/n;i:=item%n;at:=h*hd;scale:=1/sqrt(f32(hd));
  for thread:0..<PKC_THREADS {
@@ -137,13 +153,26 @@ pkc_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:
 // against NeMo's tokens, never bit for bit with the CPU profile.
 PKC_ROWS_PER :: 4;  // rows of a dense product per 128-thread item: one warp each
 
-pkc_rows_items :: (rows:int)->int {return (rows+PKC_ROWS_PER-1)/PKC_ROWS_PER;}
+pkc_rows_items :: (rows:int)->int #effects(computes, traps) {return (rows+PKC_ROWS_PER-1)/PKC_ROWS_PER;}
+
+pkc_rows_ref :: (item:int,rows:int,cols:int,second:int,w:[]f32,b:[]f32,x:[]f32,h:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ for dr:0..<PKC_ROWS_PER {
+  r:=item*PKC_ROWS_PER+dr;
+  if r<rows {
+   acc:f64=f64(b[r]);
+   if second==1 {acc+=f64(b[rows+r]);}
+   for k:0..<cols {acc+=f64(w[r*cols+k])*f64(x[k]);}
+   if second==1 {for k:0..<cols {acc+=f64(w[(rows+r)*cols+k])*f64(h[k]);}}
+   y[r]=f32(acc);
+  }
+ }
+}
 
 // y[r] = b[r] + sum_k w[r*cols+k] x[k]; with second == 1 (an LSTM's gates),
 // y[r] = b[r] + b[rows+r] + sum_k w[r*cols+k] x[k] + sum_k w[(rows+r)*cols+k] h[k],
 // which is W_ih x + b_ih + W_hh h + b_hh with both matrices and both biases
 // stored back to back, as tdt.coax lays them out.
-pkc_rows :: (item:int,rows:int,cols:int,second:int,w:[]f32,b:[]f32,x:[]f32,h:[]f32,y:[]f32) #export_c #effects(all) {
+pkc_rows :: (item:int,rows:int,cols:int,second:int,w:[]f32,b:[]f32,x:[]f32,h:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkc_rows_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
  part:[128]f32;
  for thread:0..<PKC_THREADS {
   r:=item*PKC_ROWS_PER+thread/32;lane:=thread%32;v:f32=0;
@@ -165,19 +194,40 @@ pkc_rows :: (item:int,rows:int,cols:int,second:int,w:[]f32,b:[]f32,x:[]f32,h:[]f
 // The joint's input at one frame: z[k] = ReLU(e[k] + d[k]), the frame's
 // projection plus the prediction's, in binary64 rounded once (tdt.coax's
 // tdt_joint). pkc_rows then applies the head to z.
-pkc_joint_input :: (item:int,e:[]f32,d:[]f32,z:[]f32) #export_c #effects(all) {z[item]=f32(tdt_relu(f64(e[item])+f64(d[item])));}
+pkc_joint_input_ref :: (item:int,e:[]f32,d:[]f32,z:[]f32) #effects(reads, writes, traps) {z[item]=f32(tdt_relu(f64(e[item])+f64(d[item])));}
+pkc_joint_input :: (item:int,e:[]f32,d:[]f32,z:[]f32) #export_c #effects(all) #ref_of(pkc_joint_input_ref, ulp = 0) {z[item]=f32(tdt_relu(f64(e[item])+f64(d[item])));}
 // The LSTM cell for unit j of n, after every gate (order i, f, g, o) is
 // done: c = sigmoid(f) c + sigmoid(i) tanh(g), h = sigmoid(o) tanh(c), and
 // h is the next layer's input x.
-pkc_cell :: (item:int,n:int,gates:[]f32,c:[]f32,h:[]f32,x:[]f32) #export_c #effects(all) {
+pkc_cell_ref :: (item:int,n:int,gates:[]f32,c:[]f32,h:[]f32,x:[]f32) #effects(reads, writes, traps) {
  j:=item;
  c[j]=f32(tdt_sigmoid(f64(gates[n+j]))*f64(c[j])+tdt_sigmoid(f64(gates[j]))*tdt_tanh(f64(gates[2*n+j])));
  h[j]=f32(tdt_sigmoid(f64(gates[3*n+j]))*tdt_tanh(f64(c[j])));x[j]=h[j];
 }
-pkc_zero :: (item:int,x:[]f32) #export_c #effects(all) {x[item]=0;}
+pkc_cell :: (item:int,n:int,gates:[]f32,c:[]f32,h:[]f32,x:[]f32) #export_c #effects(all) #ref_of(pkc_cell_ref, ulp = 0) {
+ j:=item;
+ c[j]=f32(tdt_sigmoid(f64(gates[n+j]))*f64(c[j])+tdt_sigmoid(f64(gates[j]))*tdt_tanh(f64(gates[2*n+j])));
+ h[j]=f32(tdt_sigmoid(f64(gates[3*n+j]))*tdt_tanh(f64(c[j])));x[j]=h[j];
+}
+pkc_zero_ref :: (item:int,x:[]f32) #effects(reads, writes, traps) {x[item]=0;}
+pkc_zero :: (item:int,x:[]f32) #export_c #effects(all) #ref_of(pkc_zero_ref, ulp = 0) {x[item]=0;}
 
 PKC_PICK_THREADS :: 256;
-pkc_finite :: (v:f32)->bool {return (f32_bits(v)&0x7f800000)!=0x7f800000;}
+pkc_finite :: (v:f32)->bool #effects(reads, writes, traps) {return (f32_bits(v)&0x7f800000)!=0x7f800000;}
+pkc_pick_ref :: (item:int,vocab:int,outputs:int,logits:[]f32,pick:[]f32) #effects(reads, writes, traps) {
+ _ = item;
+ wrong:s32=0;
+ best:f32=0;
+ at:s32= -1;
+ for k:0..<outputs {
+  v:=logits[k];
+  if !pkc_finite(v) {wrong=1;}
+  else if k<=vocab && (at<0 || v>best) {best=v;at=cast(s32)k;}
+ }
+ d:=vocab+1;
+ for k:vocab+2..<outputs {if logits[k]>logits[d] {d=k;}}
+ pick[0]=f32(at);pick[1]=f32(d-vocab-1);pick[2]=f32(wrong);
+}
 // The greedy decision of one joint output, in one item: the first largest
 // of logits[0 ..< vocab+1] (the token, the blank last) and the first largest
 // of logits[vocab+1 ..< outputs] (the duration), as tdt_joint picks them.
@@ -185,7 +235,7 @@ pkc_finite :: (v:f32)->bool {return (f32_bits(v)&0x7f800000)!=0x7f800000;}
 // logit is not finite (the decision is then refused). Thread t scans
 // indices t, t+256, ... in ascending order; thread 0 joins the 256
 // candidates, a larger value or an equal value at a lower index winning.
-pkc_pick :: (item:int,vocab:int,outputs:int,logits:[]f32,pick:[]f32) #export_c #effects(all) {
+pkc_pick :: (item:int,vocab:int,outputs:int,logits:[]f32,pick:[]f32) #export_c #effects(all) #ref_of(pkc_pick_ref, ulp = 0) {
  bv:[256]f32;bi:[256]s32;bad:[256]s32;
  for thread:0..<PKC_PICK_THREADS {
   best:f32=0;at:s32= -1;wrong:s32=0;
@@ -277,4 +327,37 @@ pkc_pick :: (item:int,vocab:int,outputs:int,logits:[]f32,pick:[]f32) #export_c #
   d:=vocab+1;for k:vocab+2..<outputs {if l[k]>l[d] {d=k;}}
   #assert pick[0]==f32(t) && pick[1]==f32(d-vocab-1) && pick[2]==0;
  }
+}
+
+#test "Parakeet CUDA #ref_of twins preserve poisoned head and tail canaries across ragged rows M=1,7,8,65,195" #steps 250000000 {
+ shapes := [5]int.[1, 7, 8, 65, 195];
+ ni := 33;
+ no := 7;
+ x:[6435]f32; w:[462]f32; b:[14]f32; h:[33]f32;
+ for i:0..<6435 { x[i] = rt_adv_f32(411, i); }
+ for i:0..<462  { w[i] = rt_adv_f32(413, i) * 0.125f32; }
+ for i:0..<14   { b[i] = f32((i % 5) - 2) * 0.25f32; }
+ for i:0..<33   { h[i] = rt_adv_f32(419, i); }
+ for si:0..<5 {
+  rows := shapes[si];
+  lin_pad:[1381]f32;
+  rt_canary_fill_f32(lin_pad[..]);
+  for itm:0..<pkc_linear_items(rows, no) {
+   pkc_linear(itm, rows, ni, no, 1, x[0..<rows*ni], w[0..<no*ni], b[0..<no], lin_pad[8..<8+rows*no]);
+  }
+  #assert rt_canary_check_f32(lin_pad[..], 8, rows*no) == -1;
+ }
+ rows_pad:[23]f32;
+ rt_canary_fill_f32(rows_pad[..]);
+ for itm:0..<pkc_rows_items(7) {
+  pkc_rows(itm, 7, ni, 1, w[0..<14*ni], b[..], x[0..<ni], h[..], rows_pad[8..<15]);
+ }
+ #assert rt_canary_check_f32(rows_pad[..], 8, 7) == -1;
+
+ logits:[265]f32;
+ for i:0..<265 { logits[i] = rt_adv_f32(421, i); }
+ pick_pad:[11]f32;
+ rt_canary_fill_f32(pick_pad[..]);
+ pkc_pick(0, 259, 265, logits[..], pick_pad[4..<7]);
+ #assert rt_canary_check_f32(pick_pad[..], 4, 3) == -1;
 }

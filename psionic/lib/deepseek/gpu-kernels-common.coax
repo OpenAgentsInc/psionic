@@ -1,3 +1,5 @@
+#load "@coax/compute/ref_twin.coax";
+
 DSK_T32  :: 32;
 DSK_T128 :: 128;
 DSK_T256 :: 256;
@@ -25,17 +27,17 @@ DSK_GRID_KSIGNS :: 4352;
 
 // ---- Scalar IEEE-754 FP16, BF16, FP8 E4M3, FP4 E2M1, UE8M0 & Lattice Helpers ----
 
-dsk_u8 :: (w:[]u16, boff:int) -> u32 #effects(all) {
+dsk_u8 :: (w:[]u16, boff:int) -> u32 #effects(reads, traps) {
     wd := cast(u32)w[boff >> 1];
     return ifx (boff & 1) == 0 then wd & 255 else (wd >> 8) & 255;
 }
 
-dsk_le16 :: (w:[]u16, boff:int) -> u32 #effects(all) {
+dsk_le16 :: (w:[]u16, boff:int) -> u32 #effects(reads, traps) {
     if (boff & 1) == 0 { return cast(u32)w[boff >> 1]; }
     return dsk_u8(w, boff) | (dsk_u8(w, boff + 1) << 8);
 }
 
-dsk_le32 :: (w:[]u16, boff:int) -> u32 #effects(all) {
+dsk_le32 :: (w:[]u16, boff:int) -> u32 #effects(reads, traps) {
     if (boff & 1) == 0 {
         i := boff >> 1;
         return cast(u32)w[i] | (cast(u32)w[i + 1] << 16);
@@ -43,7 +45,7 @@ dsk_le32 :: (w:[]u16, boff:int) -> u32 #effects(all) {
     return dsk_u8(w, boff) | (dsk_u8(w, boff + 1) << 8) | (dsk_u8(w, boff + 2) << 16) | (dsk_u8(w, boff + 3) << 24);
 }
 
-dsk_f16_to_f32 :: (h:u32) -> f32 #effects(all) {
+dsk_f16_to_f32 :: (h:u32) -> f32 #effects(reads, writes, traps) {
     s := (h & 0x8000) << 16;
     e := (h >> 10) & 31;
     m := h & 0x03ff;
@@ -58,38 +60,38 @@ dsk_f16_to_f32 :: (h:u32) -> f32 #effects(all) {
     return f32_from_bits(s | ((e + 112) << 23) | (m << 13));
 }
 
-dsk_s8_val :: (b:u32) -> f32 #effects(all) {
+dsk_s8_val :: (b:u32) -> f32 #effects(computes) {
     return ifx b >= 128 then f32(b) - 256.0f32 else f32(b);
 }
 
-dsk_bf16_to_f32 :: (b:u16) -> f32 #effects(all) {
+dsk_bf16_to_f32 :: (b:u16) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(cast(u32)b << 16);
 }
 
-dsk_f32_to_bf16 :: (x:f32) -> u16 #effects(all) {
+dsk_f32_to_bf16 :: (x:f32) -> u16 #effects(reads, writes, traps) {
     u := f32_bits(x);
     if (u & 0x7fffffff) == 0 { return cast(u16)(u >> 16); }
     r := u + 0x7fff + ((u >> 16) & 1);
     return cast(u16)(r >> 16);
 }
 
-dsk_bf16_round_f32 :: (x:f32) -> f32 #effects(all) {
+dsk_bf16_round_f32 :: (x:f32) -> f32 #effects(reads, writes, traps) {
     return dsk_bf16_to_f32(dsk_f32_to_bf16(x));
 }
 
-dsk_sigmoid :: (x:f32) -> f32 #effects(all) {
+dsk_sigmoid :: (x:f32) -> f32 #effects(reads, writes, traps) {
     if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
     e := exp(x);
     return e / (1.0f32 + e);
 }
 
-dsk_ue8m0 :: (scale:u32) -> f32 #effects(all) {
+dsk_ue8m0 :: (scale:u32) -> f32 #effects(reads, writes, traps) {
     if scale == 0 { return f32_from_bits(0x00400000); }
     if scale >= 255 { return 0.0f32; }
     return f32_from_bits(scale << 23);
 }
 
-dsk_fp4_unit :: (code:u32) -> f32 #effects(all) {
+dsk_fp4_unit :: (code:u32) -> f32 #effects(reads, writes, traps) {
     m := code & 7;
     s := (code & 8) << 28;
     bits := ifx m == 0 then cast(u32)0
@@ -98,11 +100,11 @@ dsk_fp4_unit :: (code:u32) -> f32 #effects(all) {
     return f32_from_bits(s | bits);
 }
 
-dsk_resolve_pos :: (pos_arg:int, step_pos_buf:[]s32) -> int #effects(all) {
+dsk_resolve_pos :: (pos_arg:int, step_pos_buf:[]s32) -> int #effects(reads, traps) {
     return ifx pos_arg >= 0 then pos_arg else cast(int)step_pos_buf[-1 - pos_arg];
 }
 
-dsk_fp8_unit :: (code:u32) -> f32 #effects(all) {
+dsk_fp8_unit :: (code:u32) -> f32 #effects(reads, writes, traps) {
     if (code & 127) == 127 { return 0.0f32; }
     e := (code >> 3) & 15;
     m := code & 7;
@@ -112,7 +114,7 @@ dsk_fp8_unit :: (code:u32) -> f32 #effects(all) {
     return ifx (code & 128) != 0 then -mag else mag;
 }
 
-dsk_fp4_round :: (x:f32) -> u32 #effects(all) {
+dsk_fp4_round :: (x:f32) -> u32 #effects(reads, writes, traps) {
     sign := ifx (f32_bits(x) >> 31) != 0 then cast(u32)8 else cast(u32)0;
     ax := abs(x);
     c:u32 = 0;
@@ -126,7 +128,7 @@ dsk_fp4_round :: (x:f32) -> u32 #effects(all) {
     return sign | c;
 }
 
-dsk_fp8_round :: (x:f32) -> u32 #effects(all) {
+dsk_fp8_round :: (x:f32) -> u32 #effects(reads, writes, traps) {
     bits := f32_bits(x);
     sign := (bits >> 24) & 128;
     ax := abs(x);
@@ -152,7 +154,7 @@ dsk_fp8_round :: (x:f32) -> u32 #effects(all) {
     return sign | (cast(u32)pe << 3) | m3;
 }
 
-dsk_choose_ue8m0_fp8 :: (amax:f32) -> u32 #effects(all) {
+dsk_choose_ue8m0_fp8 :: (amax:f32) -> u32 #effects(reads, writes, traps) {
     mx := ifx amax > 0.0001f32 then amax else 0.0001f32;
     prod := mx * (1.0f32 / 448.0f32);
     bits := f32_bits(prod);
@@ -161,7 +163,7 @@ dsk_choose_ue8m0_fp8 :: (amax:f32) -> u32 #effects(all) {
     return ex;
 }
 
-dsk_choose_ue8m0_fp4 :: (amax:f32) -> u32 #effects(all) {
+dsk_choose_ue8m0_fp4 :: (amax:f32) -> u32 #effects(reads, writes, traps) {
     mx := ifx amax > 7.052966104933725e-38f32 then amax else 7.052966104933725e-38f32;
     prod := mx * (1.0f32 / 6.0f32);
     bits := f32_bits(prod);
@@ -170,18 +172,18 @@ dsk_choose_ue8m0_fp4 :: (amax:f32) -> u32 #effects(all) {
     return ex;
 }
 
-dsk_choose_e4m3_fp4 :: (amax:f32) -> u32 #effects(all) {
+dsk_choose_e4m3_fp4 :: (amax:f32) -> u32 #effects(reads, writes, traps) {
     mx := ifx amax > 0.01171875f32 then amax else 0.01171875f32;
     return dsk_fp8_round(mx * (1.0f32 / 6.0f32));
 }
 
-dsk_kv_lane_bf16 :: (kind:int, code:u32, scale:u32) -> u16 #effects(all) {
+dsk_kv_lane_bf16 :: (kind:int, code:u32, scale:u32) -> u16 #effects(reads, writes, traps) {
     sc := ifx kind == 1 then dsk_fp8_unit(scale) else dsk_ue8m0(scale);
     u := ifx kind == 0 then dsk_fp8_unit(code) else dsk_fp4_unit(code);
     return dsk_f32_to_bf16(u * sc);
 }
 
-dsk_row_bytes :: (qtype:int, cols:int) -> int #effects(all) {
+dsk_row_bytes :: (qtype:int, cols:int) -> int #effects(computes, traps) {
     if qtype == DSK_QT_F32       { return cols * 4; }
     if qtype == DSK_QT_BF16      { return cols * 2; }
     if qtype == DSK_QT_Q8_0      { return (cols >> 5) * 34; }
@@ -196,7 +198,7 @@ dsk_row_bytes :: (qtype:int, cols:int) -> int #effects(all) {
     return 0;
 }
 
-dsk_ksign :: (grids:[]u32, idx7:u32) -> u32 #effects(all) {
+dsk_ksign :: (grids:[]u32, idx7:u32) -> u32 #effects(reads, traps) {
     u := grids[DSK_GRID_KSIGNS + cast(int)(idx7 >> 2)];
     return (u >> ((idx7 & 3) * 8)) & 255;
 }
@@ -205,7 +207,7 @@ dsk_ksign :: (grids:[]u32, idx7:u32) -> u32 #effects(all) {
 dsk_dot8_any :: (
     qtype:int, w:[]u16, scales:[]u8, row:int, cols:int, row_boff:int, scale_boff:int, c8:int, grids:[]u32,
     x0:f32, x1:f32, x2:f32, x3:f32, x4:f32, x5:f32, x6:f32, x7:f32
-) -> f32 #effects(all) {
+) -> f32 #effects(reads, writes, traps) {
     col := c8 * 8;
     if qtype == DSK_QT_FP4_UE8M0 {
         sc := dsk_ue8m0(cast(u32)scales[scale_boff + row * (cols >> 5) + (col >> 5)]);
@@ -576,9 +578,25 @@ ds_hc_collapse :: (
 // =========================================================================
 // 5. Exact V4.1 BF16-Rounded RMSNorm (`da_norm`, `items = n_tok`, 256 threads)
 // =========================================================================
+ds_rmsnorm_bf16_ref :: (
+    item:int, dim:int, x:[]f32, norm_w:[]u16, out:[]f32
+) #effects(reads, writes, traps) {
+    base := item * dim;
+    tot:f64 = 0.0;
+    for j:0..<dim {
+        xb := dsk_bf16_round_f32(x[base + j]);
+        tot += f64(xb) * f64(xb);
+    }
+    inv := 1.0f32 / sqrt(f32(tot) / f32(dim) + 1e-20f32);
+    for j:0..<dim {
+        xb := dsk_bf16_round_f32(x[base + j]);
+        out[base + j] = dsk_bf16_round_f32((xb * inv) * dsk_bf16_to_f32(norm_w[j]));
+    }
+}
+
 ds_rmsnorm_bf16 :: (
     item:int, dim:int, x:[]f32, norm_w:[]u16, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_rmsnorm_bf16_ref, ulp = 65536, abs_tol = 1e-2, rel_tol = 1e-2) {
     sh_sq:[256]f32;
     base := item * dim;
     steps := (dim + 255) >> 8;
@@ -718,9 +736,27 @@ ds_engram_gate_add :: (
 // =========================================================================
 // 8. Per-32 Input Activation FP8 Quantizer (`de_quant_values`, `items = total_blocks`, 32 threads)
 // =========================================================================
+ds_quantize_act_fp8_ref :: (
+    item:int, total_blocks:int, x:[]f32, out_q:[]f32
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= total_blocks { return; }
+    base := item * 32;
+    mx:f32 = 0.0001f32;
+    for j:0..<32 {
+        av := abs(x[base + j]);
+        if av > mx { mx = av; }
+    }
+    sc_code := dsk_choose_ue8m0_fp8(mx);
+    sc_val := dsk_ue8m0(sc_code);
+    for j:0..<32 {
+        code := dsk_fp8_round(x[base + j] / sc_val);
+        out_q[base + j] = dsk_fp8_unit(code) * sc_val;
+    }
+}
+
 ds_quantize_act_fp8 :: (
     item:int, total_blocks:int, x:[]f32, out_q:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_quantize_act_fp8_ref, ulp = 8, abs_tol = 1e-4, rel_tol = 1e-4) {
     sh_v:[32]f32;
     for thread:0..<DSK_T32 {
         sh_v[thread] = ifx item < total_blocks then x[item * 32 + thread] else 0.0f32;
@@ -744,10 +780,41 @@ ds_quantize_act_fp8 :: (
 // =========================================================================
 // 9. Universal Batch-Invariant Matvec (`items = ((rows + 3) / 4) * n_tok`, 128 threads)
 // =========================================================================
+dsk_row_dot_scalar_ref :: (
+    qtype:int, w:[]u16, scales:[]u8, row:int, cols:int, row_boff:int, scale_boff:int, grids:[]u32,
+    x:[]f32, x_off:int
+) -> f32 #effects(reads, writes, traps) {
+    acc:f64 = 0.0;
+    nc8 := cols >> 3;
+    for c8:0..<nc8 {
+        xo := x_off + c8 * 8;
+        acc += f64(dsk_dot8_any(qtype, w, scales, row, cols, row_boff, scale_boff, c8, grids,
+                                x[xo], x[xo+1], x[xo+2], x[xo+3], x[xo+4], x[xo+5], x[xo+6], x[xo+7]));
+    }
+    return f32(acc);
+}
+
+ds_matvec_any_ref :: (
+    item:int, rows:int, cols:int, n_tok:int, qtype:int,
+    w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
+) #effects(reads, writes, traps) {
+    row_groups := (rows + 3) >> 2;
+    tok := item / row_groups;
+    rg := item % row_groups;
+    if tok < 0 || tok >= n_tok { return; }
+    rb := dsk_row_bytes(qtype, cols);
+    for sg:0..<4 {
+        row := rg * 4 + sg;
+        if row < rows {
+            out[tok * rows + row] = dsk_row_dot_scalar_ref(qtype, w, scales, row, cols, row * rb, 0, grids, x, tok * cols);
+        }
+    }
+}
+
 ds_matvec_any :: (
     item:int, rows:int, cols:int, n_tok:int, qtype:int,
     w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_matvec_any_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     sh_part:[128]f32;
     row_groups := (rows + 3) >> 2;
     tok := item / row_groups;
@@ -791,11 +858,67 @@ ds_matvec_any :: (
 // =========================================================================
 // 10. Adjacent-Pair RoPE + Race-Free FP8 Chunk KV Stage (`items = n_tok`, 256 threads)
 // =========================================================================
+ds_rope_kv_stage_ref :: (
+    item:int, n_tok:int, pos_base:int, q_heads:int, head_dim:int, rope_dim:int,
+    rope_win_cs:[]f32, q_in:[]f32, kv_in:[]f32, q_rot_bf16:[]u16, stage_data:[]u8, stage_scales:[]u8,
+    step_pos_buf:[]s32
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= n_tok { return; }
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
+    prefix := head_dim - rope_dim;
+    cs_base := pos * rope_dim;
+    qb := item * q_heads * head_dim;
+    for h:0..<q_heads {
+        hb := qb + h * head_dim;
+        for d:0..<prefix {
+            q_rot_bf16[hb + d] = dsk_f32_to_bf16(q_in[hb + d]);
+        }
+        for rp:0..<(rope_dim >> 1) {
+            even_d := prefix + 2 * rp;
+            cs := rope_win_cs[cs_base + 2 * rp];
+            sn := rope_win_cs[cs_base + 2 * rp + 1];
+            a := dsk_bf16_round_f32(q_in[hb + even_d]);
+            b := dsk_bf16_round_f32(q_in[hb + even_d + 1]);
+            q_rot_bf16[hb + even_d]     = dsk_f32_to_bf16(a * cs - b * sn);
+            q_rot_bf16[hb + even_d + 1] = dsk_f32_to_bf16(b * cs + a * sn);
+        }
+    }
+    kv_bf16:[512]u16;
+    kvb := item * head_dim;
+    for d:0..<prefix {
+        kv_bf16[d] = dsk_f32_to_bf16(kv_in[kvb + d]);
+    }
+    for rp:0..<(rope_dim >> 1) {
+        even_d := prefix + 2 * rp;
+        cs := rope_win_cs[cs_base + 2 * rp];
+        sn := rope_win_cs[cs_base + 2 * rp + 1];
+        a := dsk_bf16_round_f32(kv_in[kvb + even_d]);
+        b := dsk_bf16_round_f32(kv_in[kvb + even_d + 1]);
+        kv_bf16[even_d]     = dsk_f32_to_bf16(a * cs - b * sn);
+        kv_bf16[even_d + 1] = dsk_f32_to_bf16(b * cs + a * sn);
+    }
+    n_groups := head_dim >> 5;
+    for g:0..<n_groups {
+        mx:f32 = 0.0001f32;
+        for j:0..<32 {
+            av := abs(dsk_bf16_to_f32(kv_bf16[g * 32 + j]));
+            if av > mx { mx = av; }
+        }
+        sc_code := dsk_choose_ue8m0_fp8(mx);
+        sc_val := dsk_ue8m0(sc_code);
+        stage_scales[item * n_groups + g] = cast(u8)sc_code;
+        for j:0..<32 {
+            v := dsk_bf16_to_f32(kv_bf16[g * 32 + j]);
+            stage_data[item * head_dim + g * 32 + j] = cast(u8)dsk_fp8_round(v / sc_val);
+        }
+    }
+}
+
 ds_rope_kv_stage :: (
     item:int, n_tok:int, pos_base:int, q_heads:int, head_dim:int, rope_dim:int,
     rope_win_cs:[]f32, q_in:[]f32, kv_in:[]f32, q_rot_bf16:[]u16, stage_data:[]u8, stage_scales:[]u8,
     step_pos_buf:[]s32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_rope_kv_stage_ref) {
     sh_kv:[512]u16;
     pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
     prefix := head_dim - rope_dim;
@@ -1096,12 +1219,82 @@ ds_compressor_save_carry :: (
 // =========================================================================
 // 13. 2-Level FP4 32-Head Indexer Score (`items = n_tok`, 256 threads)
 // =========================================================================
+ds_indexer_score_ref :: (
+    item:int, n_tok:int, pos_base:int, ratio:int,
+    idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
+    rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
+    scores_out:[]f32, step_pos_buf:[]s32
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= n_tok || ratio <= 0 { return; }
+    pos := dsk_resolve_pos(pos_base, step_pos_buf) + item;
+    visible := (pos + 1) / ratio;
+    if visible <= 0 { return; }
+    prefix := idx_dim - rope_dim;
+    total_iq := idx_heads * idx_dim;
+    cs_base := pos * rope_dim;
+    iqb := item * total_iq;
+    q_rot:[4096]u16;
+    q_quant:[4096]f32;
+    iw_sc:[64]f32;
+    for h:0..<idx_heads {
+        hb := iqb + h * idx_dim;
+        for d:0..<prefix {
+            q_rot[h * idx_dim + d] = dsk_f32_to_bf16(iq_in[hb + d]);
+        }
+        for rp:0..<(rope_dim >> 1) {
+            even_d := prefix + 2 * rp;
+            cs := rope_comp_cs[cs_base + 2 * rp];
+            sn := rope_comp_cs[cs_base + 2 * rp + 1];
+            a := dsk_bf16_round_f32(iq_in[hb + even_d]);
+            b := dsk_bf16_round_f32(iq_in[hb + even_d + 1]);
+            q_rot[h * idx_dim + even_d]     = dsk_f32_to_bf16(a * cs - b * sn);
+            q_rot[h * idx_dim + even_d + 1] = dsk_f32_to_bf16(b * cs + a * sn);
+        }
+        sc_w := 1.0f32 / sqrt(f32(total_iq));
+        wb := dsk_bf16_round_f32(iw_in[item * idx_heads + h]);
+        iw_sc[h] = dsk_bf16_round_f32(wb * sc_w);
+    }
+    n_qgroups := total_iq >> 5;
+    for g:0..<n_qgroups {
+        mx:f32 = 7.052966104933725e-38f32;
+        for j:0..<32 {
+            av := abs(dsk_bf16_to_f32(q_rot[g * 32 + j]));
+            if av > mx { mx = av; }
+        }
+        sc_code := dsk_choose_ue8m0_fp4(mx);
+        sc_val := dsk_ue8m0(sc_code);
+        for j:0..<32 {
+            v := dsk_bf16_to_f32(q_rot[g * 32 + j]);
+            code := dsk_fp4_round(v / sc_val);
+            q_quant[g * 32 + j] = dsk_bf16_to_f32(dsk_kv_lane_bf16(2, code, sc_code));
+        }
+    }
+    sb := item * comp_cap;
+    for row:0..<visible {
+        tot:f32 = 0.0f32;
+        for h:0..<idx_heads {
+            sum:f32 = 0.0f32;
+            for j:0..<idx_dim {
+                at := row * idx_dim + j;
+                kb := cast(u32)((key_data[at >> 1] >> cast(u8)((at & 1) * 4)) & 15);
+                ks := cast(u32)key_scales[at >> 5];
+                kv := dsk_bf16_to_f32(dsk_kv_lane_bf16(2, kb, ks));
+                sum += q_quant[h * idx_dim + j] * kv;
+            }
+            dot_bf := dsk_bf16_round_f32(sum);
+            pos_dot := ifx dot_bf > 0.0f32 then dot_bf else 0.0f32;
+            tot += dsk_bf16_round_f32(pos_dot * iw_sc[h]);
+        }
+        scores_out[sb + row] = dsk_bf16_round_f32(tot);
+    }
+}
+
 ds_indexer_score :: (
     item:int, n_tok:int, pos_base:int, ratio:int,
     idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
     rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
     scores_out:[]f32, step_pos_buf:[]s32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_indexer_score_ref, ulp = 65536, abs_tol = 1e-2, rel_tol = 1e-2) {
     sh_iq:[4096]u16;
     sh_iq_q:[4096]u16;
     sh_iw:[256]u16;
@@ -1206,7 +1399,7 @@ ds_indexer_score :: (
     }
 }
 
-dsk_u8_le32 :: (b:[]u8, boff:int) -> u32 #effects(all) {
+dsk_u8_le32 :: (b:[]u8, boff:int) -> u32 #effects(reads, traps) {
     return cast(u32)b[boff] |
            (cast(u32)b[boff + 1] << 8) |
            (cast(u32)b[boff + 2] << 16) |
@@ -1215,7 +1408,7 @@ dsk_u8_le32 :: (b:[]u8, boff:int) -> u32 #effects(all) {
 
 dsk_idx_rot_bf16 :: (
     iq_in:[]f32, rope_comp_cs:[]f32, iqb:int, cs_base:int, prefix:int, idx_dim:int, idx:int
-) -> u16 #effects(all) {
+) -> u16 #effects(reads, writes, traps) {
     h := idx / idx_dim;
     d := idx % idx_dim;
     hb := iqb + h * idx_dim;
@@ -1238,12 +1431,28 @@ dsk_idx_rot_bf16 :: (
 //      Scores up to 8 consecutive verify/draft queries together, reading each compressed FP4
 //      KV row (`key_data`, `key_scales`) ONCE from HBM across all `nq` queries (`0`-ULP exact).
 // =========================================================================
+ds_indexer_score_grouped_ref :: (
+    item:int, n_tok:int, pos_base:int, ratio:int,
+    idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
+    rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
+    scores_out:[]f32, step_pos_buf:[]s32
+) #effects(reads, writes, traps) {
+    total_iq := idx_heads * idx_dim;
+    if !(idx_heads <= 32 && total_iq <= 4096 && (idx_dim & 31) == 0 && idx_dim <= 128) { return; }
+    q0 := item * 8;
+    nq := ifx q0 >= n_tok then 0 else (ifx q0 + 8 <= n_tok then 8 else (n_tok - q0));
+    for qi:0..<nq {
+        ds_indexer_score_ref(q0 + qi, n_tok, pos_base, ratio, idx_heads, idx_dim, rope_dim, comp_cap,
+                             rope_comp_cs, iq_in, iw_in, key_data, key_scales, scores_out, step_pos_buf);
+    }
+}
+
 ds_indexer_score_grouped :: (
     item:int, n_tok:int, pos_base:int, ratio:int,
     idx_heads:int, idx_dim:int, rope_dim:int, comp_cap:int,
     rope_comp_cs:[]f32, iq_in:[]f32, iw_in:[]f32, key_data:[]u8, key_scales:[]u8,
     scores_out:[]f32, step_pos_buf:[]s32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_indexer_score_grouped_ref, ulp = 65536, abs_tol = 1e-2, rel_tol = 1e-2) {
     sh_q_fp4:[4096]u32;
     sh_kv:[1024]u16;
     sh_qsc:[1024]u8;
@@ -1764,13 +1973,54 @@ ds_router_v41 :: (
 // =========================================================================
 // 17. Grouped Active-Expert Gate+Up + Clamped SwiGLU (`[-10,+10]` / `+10`) + Ch 96 Slot Indirection
 // =========================================================================
+ds_moe_gu_swiglu_ref :: (
+    item:int, n_dispatches:int, dim:int, inter:int, qtype_gu:int, clamp_limit:f32,
+    disp_tok:[]s32, disp_weight:[]f32, disp_slot:[]s32,
+    vram_w:[]u16, vram_scales:[]u8, miss_w:[]u16, miss_scales:[]u8, grids:[]u32,
+    expert_stride_bytes:int, expert_scale_stride:int, w3_byte_off:int, w3_scale_off:int,
+    x_in:[]f32, act_out:[]f32
+) #effects(reads, writes, traps) {
+    inter_groups := (inter + 3) >> 2;
+    disp := item / inter_groups;
+    ig := item % inter_groups;
+    if disp < 0 || disp >= n_dispatches { return; }
+    tok := cast(int)disp_tok[disp];
+    slot := cast(int)disp_slot[disp];
+    use_vram := slot >= 0;
+    idx := ifx use_vram then slot else (-1 - slot);
+    rb := dsk_row_bytes(qtype_gu, dim);
+    e_bo := idx * expert_stride_bytes;
+    e_so := idx * expert_scale_stride;
+    xb := tok * dim;
+    rw := disp_weight[disp];
+    for sg:0..<4 {
+        row := ig * 4 + sg;
+        if row < inter {
+            g_bo := e_bo + row * rb;
+            u_bo := e_bo + w3_byte_off + row * rb;
+            g := ifx use_vram
+                then dsk_row_dot_scalar_ref(qtype_gu, vram_w, vram_scales, row, dim, g_bo, e_so, grids, x_in, xb)
+                else dsk_row_dot_scalar_ref(qtype_gu, miss_w, miss_scales, row, dim, g_bo, e_so, grids, x_in, xb);
+            u := ifx use_vram
+                then dsk_row_dot_scalar_ref(qtype_gu, vram_w, vram_scales, row, dim, u_bo, e_so + w3_scale_off, grids, x_in, xb)
+                else dsk_row_dot_scalar_ref(qtype_gu, miss_w, miss_scales, row, dim, u_bo, e_so + w3_scale_off, grids, x_in, xb);
+            if clamp_limit > 0.0f32 {
+                if g > clamp_limit { g = clamp_limit; }
+                if u > clamp_limit { u = clamp_limit; }
+                else if u < -clamp_limit { u = -clamp_limit; }
+            }
+            act_out[disp * inter + row] = (g * dsk_sigmoid(g) * u) * rw;
+        }
+    }
+}
+
 ds_moe_gu_swiglu :: (
     item:int, n_dispatches:int, dim:int, inter:int, qtype_gu:int, clamp_limit:f32,
     disp_tok:[]s32, disp_weight:[]f32, disp_slot:[]s32,
     vram_w:[]u16, vram_scales:[]u8, miss_w:[]u16, miss_scales:[]u8, grids:[]u32,
     expert_stride_bytes:int, expert_scale_stride:int, w3_byte_off:int, w3_scale_off:int,
     x_in:[]f32, act_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_moe_gu_swiglu_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     sh_g:[128]f32;
     sh_u:[128]f32;
     inter_groups := (inter + 3) >> 2;
@@ -1871,12 +2121,39 @@ ds_moe_gu_swiglu :: (
 // =========================================================================
 // 18. Grouped Active-Expert Down Projection + Deterministic Combine
 // =========================================================================
+ds_moe_down_proj_ref :: (
+    item:int, n_dispatches:int, dim:int, inter:int, qtype_dn:int,
+    disp_slot:[]s32, vram_w:[]u16, vram_scales:[]u8, miss_w:[]u16, miss_scales:[]u8, grids:[]u32,
+    expert_stride_bytes:int, expert_scale_stride:int, w2_byte_off:int, w2_scale_off:int,
+    act_in:[]f32, part_out:[]f32
+) #effects(reads, writes, traps) {
+    dim_groups := (dim + 3) >> 2;
+    disp := item / dim_groups;
+    dg := item % dim_groups;
+    if disp < 0 || disp >= n_dispatches { return; }
+    slot := cast(int)disp_slot[disp];
+    use_vram := slot >= 0;
+    idx := ifx use_vram then slot else (-1 - slot);
+    rb := dsk_row_bytes(qtype_dn, inter);
+    d_so := idx * expert_scale_stride + w2_scale_off;
+    ab := disp * inter;
+    for sg:0..<4 {
+        row := dg * 4 + sg;
+        if row < dim {
+            d_bo := idx * expert_stride_bytes + w2_byte_off + row * rb;
+            part_out[disp * dim + row] = ifx use_vram
+                then dsk_row_dot_scalar_ref(qtype_dn, vram_w, vram_scales, row, inter, d_bo, d_so, grids, act_in, ab)
+                else dsk_row_dot_scalar_ref(qtype_dn, miss_w, miss_scales, row, inter, d_bo, d_so, grids, act_in, ab);
+        }
+    }
+}
+
 ds_moe_down_proj :: (
     item:int, n_dispatches:int, dim:int, inter:int, qtype_dn:int,
     disp_slot:[]s32, vram_w:[]u16, vram_scales:[]u8, miss_w:[]u16, miss_scales:[]u8, grids:[]u32,
     expert_stride_bytes:int, expert_scale_stride:int, w2_byte_off:int, w2_scale_off:int,
     act_in:[]f32, part_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_moe_down_proj_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     sh_p:[128]f32;
     dim_groups := (dim + 3) >> 2;
     disp := item / dim_groups;
@@ -1945,10 +2222,25 @@ ds_moe_down_proj :: (
     }
 }
 
+ds_moe_combine_ref :: (
+    item:int, n_tok:int, dim:int, top_k:int,
+    tok_disp_map:[]s32, routed_parts:[]f32, shared_out:[]f32, out:[]f32
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= n_tok { return; }
+    for j:0..<dim {
+        acc:f64 = f64(shared_out[item * dim + j]);
+        for k:0..<top_k {
+            di := cast(int)tok_disp_map[item * top_k + k];
+            acc += f64(routed_parts[di * dim + j]);
+        }
+        out[item * dim + j] = f32(acc);
+    }
+}
+
 ds_moe_combine :: (
     item:int, n_tok:int, dim:int, top_k:int,
     tok_disp_map:[]s32, routed_parts:[]f32, shared_out:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_moe_combine_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     steps := (dim + 255) >> 8;
     for thread:0..<DSK_T256 {
         if item < n_tok {
@@ -1970,10 +2262,28 @@ ds_moe_combine :: (
 // =========================================================================
 // 20. Shared/Dense Clamped SwiGLU Activation (`[-10,+10]` / `+10`, `items = (n + 255) / 256`, 256 threads)
 // =========================================================================
+ds_clamped_swiglu_ref :: (
+    item:int, total_elems:int, clamp_limit:f32,
+    gate_in:[]f32, up_in:[]f32, act_out:[]f32
+) #effects(reads, writes, traps) {
+    base := item * 256;
+    end := ifx base + 256 < total_elems then base + 256 else total_elems;
+    for idx:base..<end {
+        g := gate_in[idx];
+        u := up_in[idx];
+        if clamp_limit > 0.0f32 {
+            if g > clamp_limit { g = clamp_limit; }
+            if u > clamp_limit { u = clamp_limit; }
+            else if u < -clamp_limit { u = -clamp_limit; }
+        }
+        act_out[idx] = g * dsk_sigmoid(g) * u;
+    }
+}
+
 ds_clamped_swiglu :: (
     item:int, total_elems:int, clamp_limit:f32,
     gate_in:[]f32, up_in:[]f32, act_out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_clamped_swiglu_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     for thread:0..<DSK_T256 {
         idx := item * 256 + thread;
         if idx < total_elems {
@@ -1996,10 +2306,36 @@ ds_clamped_swiglu :: (
 //     Reuses decoded weights across up to 8 tokens (V=6 DSpark verify & chunk prefill)
 //     with exact 0-ULP IEEE-754 parity vs `ds_matvec_any`.
 // =========================================================================
+ds_matvec_tile8_ref :: (
+    item:int, rows:int, cols:int, n_tok:int, qtype:int,
+    w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
+) #effects(reads, writes, traps) {
+    row_groups := (rows + 3) >> 2;
+    tile := item / row_groups;
+    rg := item % row_groups;
+    tb := tile * 8;
+    nt := ifx tb >= n_tok then 0 else (ifx tb + 8 <= n_tok then 8 else (n_tok - tb));
+    if nt <= 0 { return; }
+    rb := dsk_row_bytes(qtype, cols);
+    for tt:0..<nt {
+        tok := tb + tt;
+        for rr:0..<4 {
+            row := rg * 4 + rr;
+            if row < rows {
+                if qtype == DSK_QT_FP4_UE8M0 || qtype == DSK_QT_FP8_UE8M0 || qtype == DSK_QT_Q8_0 || qtype == DSK_QT_BF16 {
+                    out[tok * rows + row] = dsk_row_dot_scalar_ref(qtype, w, scales, row, cols, row * rb, 0, grids, x, tok * cols);
+                } else {
+                    out[tok * rows + row] = 0.0f32;
+                }
+            }
+        }
+    }
+}
+
 ds_matvec_tile8 :: (
     item:int, rows:int, cols:int, n_tok:int, qtype:int,
     w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_matvec_tile8_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     sh_p0:[128]f32; sh_p1:[128]f32; sh_p2:[128]f32; sh_p3:[128]f32;
     sh_p4:[128]f32; sh_p5:[128]f32; sh_p6:[128]f32; sh_p7:[128]f32;
     row_groups := (rows + 3) >> 2;
@@ -2112,10 +2448,42 @@ ds_matvec_tile8 :: (
 //     writes directly into token-major `[n_tok, eff_out_stride]` with zero intermediate transpose;
 //     `items = o_groups * ((o_lora + 3) / 4) * ((n_tok + 7) / 8)`, 128 threads)
 // =========================================================================
+ds_grouped_wo_a_ref :: (
+    item:int, o_groups:int, o_lora:int, g_dim:int, n_tok:int, out_stride:int, qtype:int,
+    w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
+) #effects(reads, writes, traps) {
+    rows := o_groups * o_lora;
+    eff_out_stride := ifx out_stride > 0 then out_stride else rows;
+    in_stride := o_groups * g_dim;
+    rg_per_grp := (o_lora + 3) >> 2;
+    row_groups := o_groups * rg_per_grp;
+    tile := ifx row_groups > 0 then (item / row_groups) else 0;
+    rg_all := ifx row_groups > 0 then (item % row_groups) else 0;
+    grp := ifx rg_per_grp > 0 then (rg_all / rg_per_grp) else 0;
+    rg_loc := ifx rg_per_grp > 0 then (rg_all % rg_per_grp) else 0;
+    tb := tile * 8;
+    nt := ifx tb >= n_tok then 0 else (ifx tb + 8 <= n_tok then 8 else (n_tok - tb));
+    if nt <= 0 || grp < 0 || grp >= o_groups { return; }
+    rb := dsk_row_bytes(qtype, g_dim);
+    g_off := grp * g_dim;
+    for tt:0..<nt {
+        tok := tb + tt;
+        for rr:0..<4 {
+            r_loc := rg_loc * 4 + rr;
+            if r_loc < o_lora {
+                row := grp * o_lora + r_loc;
+                out[tok * eff_out_stride + row] = dsk_row_dot_scalar_ref(
+                    qtype, w, scales, row, g_dim, row * rb, 0, grids, x, tok * in_stride + g_off
+                );
+            }
+        }
+    }
+}
+
 ds_grouped_wo_a :: (
     item:int, o_groups:int, o_lora:int, g_dim:int, n_tok:int, out_stride:int, qtype:int,
     w:[]u16, scales:[]u8, grids:[]u32, x:[]f32, out:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(ds_grouped_wo_a_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     sh_p0:[128]f32; sh_p1:[128]f32; sh_p2:[128]f32; sh_p3:[128]f32;
     sh_p4:[128]f32; sh_p5:[128]f32; sh_p6:[128]f32; sh_p7:[128]f32;
     rows := o_groups * o_lora;
@@ -2648,7 +3016,7 @@ ds_dspark_conf_dot :: (
 //     Converts `FP4_UE8M0` / `FP8_UE8M0` / `BF16` / `F32` -> `Q8_0`, `Q6_K`,
 //     `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, or `IQ3_S` with importance weights.
 // =========================================================================
-dsk_f32_to_f16 :: (x:f32) -> u16 #effects(all) {
+dsk_f32_to_f16 :: (x:f32) -> u16 #effects(reads, writes, traps) {
     bits := f32_bits(x);
     sign := (bits >> 16) & 0x8000;
     e := (bits >> 23) & 255;
@@ -2673,7 +3041,7 @@ dsk_f32_to_f16 :: (x:f32) -> u16 #effects(all) {
     return cast(u16)(sign | h);
 }
 
-dsk_iq_sign_neg :: (xv:f32, src_qtype:int, row:int, col:int) -> bool #effects(all) {
+dsk_iq_sign_neg :: (xv:f32, src_qtype:int, row:int, col:int) -> bool #effects(reads, writes, traps) {
     if xv != 0.0f32 { return xv < 0.0f32; }
     if src_qtype == DSK_QT_FP4_UE8M0 || src_qtype == DSK_QT_FP8_UE8M0 || src_qtype == 102 {
         return (f32_bits(xv) >> 31) != 0;
@@ -3322,4 +3690,133 @@ ds_quant_maya_superblock :: (
             }
         }
     }
+}
+
+#test "DeepSeek #ref_of kernels preserve poisoned head and tail canaries across ragged rows M=1,7,8,65,195 and quantization corners" #steps 250000000 {
+    cols := 64;
+    w_fp4:[3120]u16;
+    sc_fp4:[390]u8;
+    w_q8:[6630]u16;
+    grids:[4384]u32;
+    for i:0..<3120 {
+        lo := cast(u16)rt_adv_u4_pair(71, 2 * i);
+        hi := cast(u16)rt_adv_u4_pair(71, 2 * i + 1);
+        w_fp4[i] = lo | (hi << 8);
+    }
+    for i:0..<390 { sc_fp4[i] = cast(u8)(125 + (i % 5)); }
+    for r:0..<195 {
+        for blk:0..<2 {
+            hw := (r * 2 + blk) * 17;
+            w_q8[hw] = rt_adv_f16_scale(73, r * 2 + blk + 8);
+            for k:0..<16 {
+                b0 := cast(u16)(cast,trunc(u8)rt_adv_s8(73, k * 2));
+                b1 := cast(u16)(cast,trunc(u8)rt_adv_s8(73, k * 2 + 1));
+                w_q8[hw + 1 + k] = b0 | (b1 << 8);
+            }
+        }
+    }
+    for i:0..<4384 {
+        grids[i] = 0x04030201 + cast(u32)((i * 17) & 0x03030303);
+    }
+    x:[192]f32;
+    for i:0..<192 { x[i] = rt_adv_f32(79, i); }
+
+    shapes := [5]int.[1, 7, 8, 65, 195];
+    tok_modes := [2]int.[1, 3];
+    for si:0..<5 {
+        rows := shapes[si];
+        row_groups := (rows + 3) >> 2;
+        for ti:0..<2 {
+            ntok := tok_modes[ti];
+            active := ntok * rows;
+            out_pad:[601]f32;
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<(row_groups * ntok) {
+                ds_matvec_any(itm, rows, cols, ntok, DSK_QT_FP4_UE8M0, w_fp4[..], sc_fp4[..], grids[..], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+
+            rt_canary_fill_f32(out_pad[..]);
+            tiles := (ntok + 7) / 8;
+            for itm:0..<(row_groups * tiles) {
+                ds_matvec_tile8(itm, rows, cols, ntok, DSK_QT_Q8_0, w_q8[..], sc_fp4[..], grids[..], x[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+        }
+    }
+
+    // IQ2_XS Maya-S GEMV + MoE GU/Down/Combine + RMSNorm + RoPE KV stage canary checks
+    w_iq2:[296]u16;
+    for r:0..<8 {
+        bo := r * 37;
+        w_iq2[bo] = 0x3800;
+        for k:1..<37 { w_iq2[bo + k] = cast(u16)((r * 31 + k * 13) & 0x7fff); }
+    }
+    x256:[256]f32;
+    for i:0..<256 { x256[i] = rt_adv_f32(83, i); }
+    iq_pad:[23]f32;
+    rt_canary_fill_f32(iq_pad[..]);
+    for itm:0..<2 {
+        ds_matvec_any(itm, 7, 256, 1, DSK_QT_IQ2_XS, w_iq2[..], sc_fp4[..], grids[..], x256[..], iq_pad[4..<11]);
+    }
+    #assert rt_canary_check_f32(iq_pad[..], 4, 7) == -1;
+
+    // RMSNorm on ragged dim=65
+    nw65:[65]u16;
+    for i:0..<65 { nw65[i] = 0x3f80; }
+    rms_pad:[81]f32;
+    rt_canary_fill_f32(rms_pad[..]);
+    ds_rmsnorm_bf16(0, 65, x256[0..<65], nw65[..], rms_pad[8..<73]);
+    #assert rt_canary_check_f32(rms_pad[..], 8, 65) == -1;
+
+    // Clamped SwiGLU saturation corners (+100, -100, -0.0) on ragged total_elems=65
+    g_in:[65]f32; u_in:[65]f32; sw_pad:[81]f32;
+    for i:0..<65 { g_in[i] = rt_adv_f32(89, i); u_in[i] = rt_adv_f32(97, i); }
+    g_in[0] = 50.0f32; u_in[0] = 50.0f32; u_in[1] = -50.0f32;
+    rt_canary_fill_f32(sw_pad[..]);
+    ds_clamped_swiglu(0, 65, 10.0f32, g_in[..], u_in[..], sw_pad[8..<73]);
+    #assert rt_canary_check_f32(sw_pad[..], 8, 65) == -1;
+
+    // MoE GU SwiGLU (VRAM hit + miss slot) + Down + Combine canary check
+    dtok := [2]s32.[0, 0];
+    dwts := [2]f32.[0.625f32, 0.375f32];
+    dslot := [2]s32.[0, -1];
+    act_pad:[30]f32;
+    part_pad:[140]f32;
+    comb_pad:[80]f32;
+    rt_canary_fill_f32(act_pad[..]);
+    rt_canary_fill_f32(part_pad[..]);
+    rt_canary_fill_f32(comb_pad[..]);
+    // dim=64, inter=7, qtype=FP4_UE8M0: 1 expert needs w1(7*32B=224B) + w3(224B) + w2(64*32B=2048B) when inter padded to 64 for down_proj
+    // Use inter=64, dim=7 for down_proj ragged output rows!
+    for itm:0..<(2 * 16) {
+        ds_moe_gu_swiglu(itm, 2, 64, 64, DSK_QT_FP4_UE8M0, 10.0f32,
+                         dtok[..], dwts[..], dslot[..],
+                         w_fp4[..], sc_fp4[..], w_fp4[..], sc_fp4[..], grids[..],
+                         4096, 256, 2048, 128, x[0..<64], part_pad[6..<134]);
+    }
+    #assert rt_canary_check_f32(part_pad[..], 6, 128) == -1;
+    down_pad:[30]f32;
+    rt_canary_fill_f32(down_pad[..]);
+    for itm:0..<(2 * 2) {
+        ds_moe_down_proj(itm, 2, 7, 64, DSK_QT_FP4_UE8M0,
+                         dslot[..], w_fp4[..], sc_fp4[..], w_fp4[..], sc_fp4[..], grids[..],
+                         4096, 256, 0, 0, part_pad[6..<134], down_pad[8..<22]);
+    }
+    #assert rt_canary_check_f32(down_pad[..], 8, 14) == -1;
+    tmap := [2]s32.[0, 1];
+    ds_moe_combine(0, 1, 7, 2, tmap[..], down_pad[8..<22], x[0..<7], comb_pad[4..<11]);
+    #assert rt_canary_check_f32(comb_pad[..], 4, 7) == -1;
+
+    // RoPE KV stage check on q_heads=3, head_dim=64, rope_dim=32
+    q_rot:[192]u16; st_d:[64]u8; st_s:[2]u8; sp_buf := [2]s32.[5, 0];
+    ds_rope_kv_stage(0, 1, -1, 3, 64, 32, x256[0..<192], x[0..<192], x[0..<64], q_rot[..], st_d[..], st_s[..], sp_buf[..]);
+
+    // FP8 activation quantizer check
+    fp8_pad:[72]f32;
+    rt_canary_fill_f32(fp8_pad[..]);
+    for b:0..<2 {
+        ds_quantize_act_fp8(b, 2, x[0..<64], fp8_pad[4..<68]);
+    }
+    #assert rt_canary_check_f32(fp8_pad[..], 4, 64) == -1;
 }

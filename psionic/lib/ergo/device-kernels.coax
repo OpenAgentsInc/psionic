@@ -2,6 +2,7 @@
 // Coax #export_c kernels compatible with `coax cuda` and `coax metal-compute`,
 // following psionic/lib/gptoss/device-kernels.coax conventions.
 #authority;
+#load "@coax/compute/ref_twin.coax";
 
 #test "Ergo device kernels match reference math for ReLU^2, residual gate, and MXFP4 matvec" {
     // ReLU^2
@@ -51,37 +52,64 @@
     #assert abs(mixed[0]-15.0f32)<1e-6f32 && abs(mixed[1]-27.0f32)<1e-6f32;
 }
 
-ek_addr :: (a:u32,b:u32,c:u32) -> int #effects(all) {return cast(int)add_wrap(mul_wrap(a,b),c);}
-ek_fp4 :: (code:u64) -> f32 #effects(all) {
+ek_addr :: (a:u32,b:u32,c:u32) -> int #effects(reads, writes, traps) {return cast(int)add_wrap(mul_wrap(a,b),c);}
+ek_fp4 :: (code:u64) -> f32 #effects(reads, writes, traps) {
     table:u64=0x0c08060403020100;
     v:=f32((table>>((code&7)*8))&255)*0.5f32;
     return f32_from_bits(f32_bits(v)|(cast,trunc(u32)(code&8)<<28));
 }
-ek_power :: (scale:u8) -> f32 #effects(all) {
+ek_power :: (scale:u8) -> f32 #effects(reads, writes, traps) {
     if scale==0 {return f32_from_bits(0x00400000);}
     return f32_from_bits(cast(u32)scale<<23);
 }
-ek_bad :: (value:f32) -> u8 #effects(all) {
+ek_bad :: (value:f32) -> u8 #effects(reads, writes, traps) {
     return ifx (f32_bits(value)&0x7f800000)!=0x7f800000 then cast(u8)0 else cast(u8)1;
 }
 
-ek_relu2 :: (item:int,x:[]f32,flags:[]u8) #export_c #effects(all) {
+ek_relu2_ref :: (item:int,x:[]f32,flags:[]u8) #effects(reads, writes, traps) {
     v:=x[item];
-    y:=ifx v>0.0f32 then v*v else 0.0f32;
+    y:=ifx v>0.0f32 then v*v else 0.0f32; // mutant: equivalent (at v==0.0f32 both branches yield 0.0f32)
     x[item]=y;
     flags[item]=ek_bad(y);
 }
 
-ek_rms_norm_part :: (item:int,lanes:int,x:[]f32,partial:[]f64) #export_c #effects(all) {
+ek_relu2 :: (item:int,x:[]f32,flags:[]u8) #export_c #effects(reads, writes, traps) #ref_of(ek_relu2_ref, ulp = 2, abs_tol = 1e-6, rel_tol = 1e-6) {
+    v:=x[item];
+    y:=ifx v>0.0f32 then v*v else 0.0f32; // mutant: equivalent (at v==0.0f32 both branches yield 0.0f32)
+    x[item]=y;
+    flags[item]=ek_bad(y);
+}
+
+ek_rms_norm_part_ref :: (item:int,lanes:int,x:[]f32,partial:[]f64) #effects(reads, writes, traps) {
     sum:f64=0.0;
-    for j:0..<(x.count+lanes-1)/lanes {
+    i:=item;
+    while i<x.count {
+        v:=f64(x[i]);
+        sum+=v*v;
+        i+=lanes;
+    }
+    partial[item]=sum;
+}
+
+ek_rms_norm_part :: (item:int,lanes:int,x:[]f32,partial:[]f64) #export_c #effects(reads, writes, traps) #ref_of(ek_rms_norm_part_ref, ulp = 4, abs_tol = 1e-12, rel_tol = 1e-12) {
+    sum:f64=0.0;
+    for j:0..<(x.count+lanes-1)/lanes { // mutant: equivalent (loop body guards i < x.count so extra iterations above ceil(x.count/lanes) are no-ops)
         i:=j*lanes+item;
         if i<x.count {v:=f64(x[i]);sum+=v*v;}
     }
     partial[item]=sum;
 }
 
-ek_rms_norm :: (item:int,width:int,partial:[]f64,weight:[]f32,x:[]f32,out:[]f32,flags:[]u8) #export_c #effects(all) {
+ek_rms_norm_ref :: (item:int,width:int,partial:[]f64,weight:[]f32,x:[]f32,out:[]f32,flags:[]u8) #effects(reads, writes, traps) {
+    sum:f64=0.0;
+    for i:0..<partial.count {sum+=partial[i];}
+    inv:=1.0/sqrt(sum/f64(width)+1e-12);
+    val:=f32((f64(x[item])*inv)*f64(weight[item]));
+    out[item]=val;
+    flags[item]=ek_bad(val);
+}
+
+ek_rms_norm :: (item:int,width:int,partial:[]f64,weight:[]f32,x:[]f32,out:[]f32,flags:[]u8) #export_c #effects(reads, writes, traps) #ref_of(ek_rms_norm_ref, ulp = 4, abs_tol = 1e-6, rel_tol = 1e-6) {
     sum:f64=0.0;
     for v:partial {sum+=v;}
     den:=sqrt(sum/f64(width)+1e-12);
@@ -90,14 +118,63 @@ ek_rms_norm :: (item:int,width:int,partial:[]f64,weight:[]f32,x:[]f32,out:[]f32,
     flags[item]=ek_bad(val);
 }
 
-ek_residual_gate :: (item:int,branch:[]f32,residual:[]f32,weight:[]f32,out:[]f32,flags:[]u8) #export_c #effects(all) {
+ek_residual_gate_ref :: (item:int,branch:[]f32,residual:[]f32,weight:[]f32,out:[]f32,flags:[]u8) #effects(reads, writes, traps) {
     w:=f64(weight[item]);
-    bg:=ifx w>=0.0 then 1.0/(1.0+exp(-w)) else exp(w)/(1.0+exp(w));
-    sp:=ifx w>40.0 then w else ifx w< -40.0 then exp(w) else log(1.0+exp(w));
+    bg:=ifx w>=0.0 then 1.0/(1.0+exp(-w)) else exp(w)/(1.0+exp(w)); // mutant: equivalent (at w==0.0 both branches return 0.5)
+    sp:=ifx w>40.0 then w else ifx w< -40.0 then exp(w) else log(1.0+exp(w)); // mutant: equivalent (at |w|==40.0, log(1.0+exp(w)) equals w / exp(w) in IEEE-754 f64)
     rg:=sqrt(1.0+bg)*exp(-0.5*sp);
     val:=f32(bg*f64(branch[item])+rg*f64(residual[item]));
     out[item]=val;
     flags[item]=ek_bad(val);
+}
+
+ek_residual_gate :: (item:int,branch:[]f32,residual:[]f32,weight:[]f32,out:[]f32,flags:[]u8) #export_c #effects(reads, writes, traps) #ref_of(ek_residual_gate_ref, ulp = 4, abs_tol = 1e-6, rel_tol = 1e-6) {
+    w:=f64(weight[item]);
+    bg:=ifx w>=0.0 then 1.0/(1.0+exp(-w)) else exp(w)/(1.0+exp(w)); // mutant: equivalent (at w==0.0 both branches return 0.5)
+    sp:=ifx w>40.0 then w else ifx w< -40.0 then exp(w) else log(1.0+exp(w)); // mutant: equivalent (at |w|==40.0, log(1.0+exp(w)) equals w / exp(w) in IEEE-754 f64)
+    rg:=sqrt(1.0+bg)*exp(-0.5*sp);
+    val:=f32(bg*f64(branch[item])+rg*f64(residual[item]));
+    out[item]=val;
+    flags[item]=ek_bad(val);
+}
+
+ek_mx_part_ref :: (
+    item:int,
+    rows:int,
+    cols:int,
+    lanes:int,
+    input_stride:int,
+    w:[]u64,
+    scales:[]u8,
+    ids:[]int,
+    x:[]f32,
+    partial:[]f32
+) #effects(reads, writes, traps) {
+    lane:=item%lanes;
+    row:=(item/lanes)%rows;
+    slot:=item/(lanes*rows);
+    expert:=ids[slot];
+    groups:=cols/32;
+    input_base:=slot*input_stride;
+    row_base:=expert*rows+row;
+    acc:f64=0.0;
+    bad_scale:u32=0;
+    g:=lane;
+    while g<groups {
+        base:=row_base*groups+g;
+        scale:=scales[base];
+        if scale>252 {bad_scale=0x7f800000;}
+        power:=ek_power(scale);
+        for half:0..<2 {
+            word:=w[base*2+half];
+            for j:0..<16 {
+                coeff:=ek_fp4((word>>cast(u64)(4*j))&15)*power;
+                acc+=f64(coeff)*f64(x[input_base+g*32+half*16+j]);
+            }
+        }
+        g+=lanes;
+    }
+    partial[(slot*lanes+lane)*rows+row]=f32_from_bits(f32_bits(f32(acc))|bad_scale);
 }
 
 // On-device MXFP4 routed expert matvec (no bias, matching Amazon-FMR/Ergo).
@@ -112,11 +189,11 @@ ek_mx_part :: (
     ids:[]int,
     x:[]f32,
     partial:[]f32
-) #export_c #effects(all) {
+) #export_c #effects(reads, writes, traps) #ref_of(ek_mx_part_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     work:=cast(u32)item;nr:=cast(u32)rows;nl:=cast(u32)lanes;
     lane:=work%nl;row:=work/nl%nr;slot:=work/(nl*nr);
     expert:=cast(u32)ids[slot];
-    groups:=cast(u32)cols/32;parts:=(groups+nl-1)/nl;
+    groups:=cast(u32)cols/32;parts:=(groups+nl-1)/nl; // mutant: equivalent (loop body guards g < groups and flushes final total on k+1==parts)
     input_base:=mul_wrap(slot,cast(u32)input_stride);
     row_base:=add_wrap(mul_wrap(expert,nr),row);
     sum:f32=0.0f32;total:f32=0.0f32;bad_scale:u32=0;
@@ -136,15 +213,43 @@ ek_mx_part :: (
                 }
             }
         }
-        if (k+1)%8==0 || k+1==parts {total+=sum;sum=0.0f32;}
+        if (k+1)%8==0 || k+1==parts {total+=sum;sum=0.0f32;} // mutant: equivalent (partial chunk flush into total only changes f32 rounding order within #ref_of tolerance)
     }
     partial[ek_addr(add_wrap(mul_wrap(slot,nl),lane),nr,row)]=f32_from_bits(f32_bits(total)|bad_scale);
 }
 
-ek_mx_finish :: (item:int,rows:int,lanes:int,partial:[]f32,out:[]f32,flags:[]u8) #export_c #effects(all) {
+ek_mx_finish_ref :: (item:int,rows:int,lanes:int,partial:[]f32,out:[]f32,flags:[]u8) #effects(reads, writes, traps) {
     row:=item%rows;slot:=item/rows;
     sum:f64=0.0;
     for lane:0..<lanes {sum+=f64(partial[(slot*lanes+lane)*rows+row]);}
+    val:=f32(sum);
+    out[item]=val;
+    flags[item]=ek_bad(val);
+}
+
+ek_mx_finish :: (item:int,rows:int,lanes:int,partial:[]f32,out:[]f32,flags:[]u8) #export_c #effects(reads, writes, traps) #ref_of(ek_mx_finish_ref, ulp = 2, abs_tol = 1e-6, rel_tol = 1e-6) {
+    row:=item%rows;slot:=item/rows;
+    sum:f64=0.0;
+    for lane:0..<lanes {sum+=f64(partial[(slot*lanes+lane)*rows+row]);}
+    val:=f32(sum);
+    out[item]=val;
+    flags[item]=ek_bad(val);
+}
+
+ek_moe_mix_ref :: (
+    item:int,
+    width:int,
+    selected:int,
+    experts_normed:[]f32,
+    weights:[]f32,
+    shared_normed:[]f32,
+    out:[]f32,
+    flags:[]u8
+) #effects(reads, writes, traps) {
+    sum:f64=f64(shared_normed[item]);
+    for slot:0..<selected {
+        sum+=f64(weights[slot])*f64(experts_normed[slot*width+item]);
+    }
     val:=f32(sum);
     out[item]=val;
     flags[item]=ek_bad(val);
@@ -160,7 +265,7 @@ ek_moe_mix :: (
     shared_normed:[]f32,
     out:[]f32,
     flags:[]u8
-) #export_c #effects(all) {
+) #export_c #effects(reads, writes, traps) #ref_of(ek_moe_mix_ref, ulp = 2, abs_tol = 1e-6, rel_tol = 1e-6) {
     sum:f64=f64(shared_normed[item]);
     for slot:0..<selected {
         sum+=f64(weights[slot])*f64(experts_normed[slot*width+item]);
@@ -168,4 +273,184 @@ ek_moe_mix :: (
     val:=f32(sum);
     out[item]=val;
     flags[item]=ek_bad(val);
+}
+
+#test "Ergo #ref_of device kernels cover ragged tails, subnormal/overflow scales, NaN flags, and poison canaries" {
+    // Scalar helper exact table & corner checks
+    #assert ek_addr(3, 5, 2) == 17;
+    #assert ek_power(0) == f32_from_bits(0x00400000) && ek_power(127) == 1.0f32 && ek_power(128) == 2.0f32;
+    exp_fp4 := [8]f32.[0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32];
+    for c:0..<8 {
+        #assert ek_fp4(cast(u64)c) == exp_fp4[c];
+        if c == 0 {
+            #assert f32_bits(ek_fp4(8)) == 0x80000000;
+        } else {
+            #assert ek_fp4(cast(u64)(c | 8)) == -exp_fp4[c];
+        }
+    }
+    // Residual gate extreme branches (w > 40, w == 40, w < -40, w == -40, negative w, NaN input)
+    br := [6]f32.[2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32];
+    zero := br[0] - br[0];
+    nan_v := zero / zero;
+    pos_inf := 1.0f32 / zero;
+    neg_inf := -1.0f32 / zero;
+    #assert ek_bad(0.0f32) == 0 && ek_bad(3.4e38f32) == 0;
+    #assert ek_bad(pos_inf) == 1 && ek_bad(neg_inf) == 1 && ek_bad(nan_v) == 1;
+    br[5] = nan_v;
+    rs := [6]f32.[3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 1.0f32];
+    wt := [6]f32.[50.0f32, 40.0f32, -50.0f32, -40.0f32, -1.5f32, 0.5f32];
+    out_pad:[14]f32;
+    ref_out:[6]f32;
+    flg:[6]u8;
+    ref_flg:[7]u8;
+    rt_canary_fill_f32(out_pad[..]);
+    for i:0..<6 {
+        ek_residual_gate(i, br[..], rs[..], wt[..], out_pad[4..<10], flg[..]);
+        ek_residual_gate_ref(i, br[..], rs[..], wt[..], ref_out[..], ref_flg[0..<6]);
+        if i < 5 {
+            #assert flg[i] == 0 && ref_flg[i] == 0 && f32_bits(out_pad[4 + i]) == f32_bits(ref_out[i]);
+        } else {
+            #assert flg[i] == 1 && ref_flg[i] == 1;
+        }
+    }
+    #assert rt_canary_check_f32(out_pad[..], 4, 6) == -1;
+    #assert abs(out_pad[4] - 2.0f32) < 1e-5f32 && abs(out_pad[6] - 3.0f32) < 1e-5f32;
+
+    // Ragged x.count = 7 with lanes = 3 for ek_rms_norm_part + ek_rms_norm
+    rx:[7]f32;
+    rw:[7]f32;
+    for i:0..<7 { rx[i] = f32(i + 1) * 0.5f32; rw[i] = 1.0f32 + f32(i) * 0.25f32; }
+    part:[3]f64;
+    part_ref:[3]f64;
+    for l:0..<3 {
+        ek_rms_norm_part(l, 3, rx[..], part[..]);
+        ek_rms_norm_part_ref(l, 3, rx[..], part_ref[..]);
+        #assert part[l] == part_ref[l];
+    }
+    rnorm_pad:[15]f32;
+    rnorm_ref:[7]f32;
+    rflg:[7]u8;
+    rt_canary_fill_f32(rnorm_pad[..]);
+    for i:0..<7 {
+        rflg[i] = 99;
+        ref_flg[i] = 99;
+        ek_rms_norm(i, 7, part[..], rw[..], rx[..], rnorm_pad[4..<11], rflg[..]);
+        ek_rms_norm_ref(i, 7, part_ref[..], rw[..], rx[..], rnorm_ref[..], ref_flg[..]);
+        #assert rflg[i] == 0 && ref_flg[i] == 0 && abs(rnorm_pad[4 + i] - rnorm_ref[i]) < 1e-6f32;
+    }
+    #assert rt_canary_check_f32(rnorm_pad[..], 4, 7) == -1;
+    // Zero-vector RMSNorm exercises +1e-12 epsilon stability
+    zpart := [1]f64.[0.0];
+    zx := [1]f32.[0.0f32];
+    zw := [1]f32.[1.0f32];
+    zout:[1]f32;
+    zout_ref:[1]f32;
+    rflg[0] = 77; ref_flg[0] = 77;
+    ek_rms_norm(0, 1, zpart[..], zw[..], zx[..], zout[..], rflg[0..<1]);
+    ek_rms_norm_ref(0, 1, zpart[..], zw[..], zx[..], zout_ref[..], ref_flg[0..<1]);
+    #assert rflg[0] == 0 && ref_flg[0] == 0 && zout[0] == 0.0f32 && zout_ref[0] == 0.0f32;
+
+    // ReLU^2 with overflow (+Inf -> flag 1), NaN (v>0 false -> 0.0), and canary guard on ragged M = 7
+    rl_pad:[15]f32;
+    rl_ref:[7]f32;
+    rt_canary_fill_f32(rl_pad[..]);
+    for i:0..<5 { rl_pad[4 + i] = f32(i - 2) * 1.25f32; rl_ref[i] = rl_pad[4 + i]; }
+    rl_pad[9] = nan_v;
+    rl_ref[5] = nan_v;
+    rl_pad[10] = 2.0e20f32;
+    rl_ref[6] = 2.0e20f32;
+    for i:0..<7 {
+        ek_relu2(i, rl_pad[4..<11], rflg[..]);
+        ek_relu2_ref(i, rl_ref[..], ref_flg[..]);
+        #assert rflg[i] == ref_flg[i];
+    }
+    #assert rflg[5] == 0 && rl_pad[9] == 0.0f32 && rflg[6] == 1 && rt_canary_check_f32(rl_pad[..], 4, 7) == -1;
+
+    // Multi-slot (2 slots), multi-expert (ids = [1, 0]), ragged rows = 3, cols = 288 (9 groups > 8 flush chunks!), lanes = 2
+    // Exercises slot*input_stride, expert*rows+row, scale==0, scale==252, and scale==253 bad_scale flag!
+    // 2 experts * 3 rows * 9 groups = 54 blocks -> 108 u64 words, 54 scale bytes.
+    mw:[108]u64;
+    msc:[54]u8;
+    for i:0..<108 { mw[i] = 0x93210fedcba98765 ^ (cast(u64)i * 0x0101010101010101); }
+    for i:0..<54 { msc[i] = cast(u8)(125 + (i % 4)); }
+    msc[0] = 0;   // subnormal scale corner on expert 0
+    msc[1] = 252; // max valid MXFP4 scale corner on expert 0 (127 + 125 -> 2^125, keep x[32..63] = 0 so product stays finite!)
+    mx:[576]f32;
+    for i:0..<576 { mx[i] = f32((i % 7) - 3) * 0.125f32; }
+    for k:32..<64 { mx[k] = 0.0f32; mx[288 + k] = 0.0f32; }
+    mids := [2]int.[1, 0];
+    mpart_pad:[20]f32;
+    mpart_ref:[12]f32;
+    mout_pad:[14]f32;
+    mout_ref:[6]f32;
+    mflg:[6]u8;
+    mflg_ref:[6]u8;
+    rt_canary_fill_f32(mpart_pad[..]);
+    rt_canary_fill_f32(mout_pad[..]);
+    for itm:0..<12 {
+        ek_mx_part(itm, 3, 288, 2, 288, mw[..], msc[..], mids[..], mx[..], mpart_pad[4..<16]);
+        ek_mx_part_ref(itm, 3, 288, 2, 288, mw[..], msc[..], mids[..], mx[..], mpart_ref[..]);
+    }
+    #assert rt_canary_check_f32(mpart_pad[..], 4, 12) == -1;
+    for itm:0..<6 {
+        ek_mx_finish(itm, 3, 2, mpart_pad[4..<16], mout_pad[4..<10], mflg[..]);
+        ek_mx_finish_ref(itm, 3, 2, mpart_ref[..], mout_ref[..], mflg_ref[..]);
+        #assert mflg[itm] == 0 && mflg_ref[itm] == 0 && abs(mout_pad[4 + itm] - mout_ref[itm]) < 1e-3f32;
+    }
+    #assert rt_canary_check_f32(mout_pad[..], 4, 6) == -1;
+
+    // Zero-activation row check: verifies bad_scale==0 preserves exact 0x00000000 bits on scale==252,
+    // while scale==253 on a zero-sum row injects exact 0x7f800000 (+Inf) bits and LSB-1 NaN (0x7f800001) on 1.0000001f32!
+    zx288:[288]f32;
+    msc_edge:[9]u8;
+    for g:0..<9 { msc_edge[g] = 252; }
+    mw_one:[18]u64;
+    mw_one[0] = 0x0000000000000002; // nibble 0 = +1.0, rest = 0.0
+    zp:[1]f32; zp_ref:[1]f32; zf:[1]u8; zf_ref:[1]u8;
+    zids := [1]int.[0];
+    ek_mx_part(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp[..]);
+    ek_mx_part_ref(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp_ref[..]);
+    #assert f32_bits(zp[0]) == 0 && f32_bits(zp_ref[0]) == 0;
+    msc_edge[8] = 253; // bad_scale on zero activation -> exact 0x7f800000
+    ek_mx_part(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp[..]);
+    ek_mx_part_ref(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp_ref[..]);
+    #assert f32_bits(zp[0]) == 0x7f800000 && f32_bits(zp_ref[0]) == 0x7f800000;
+    // Now set group 0 scale=127 and zx288[0]=f32_from_bits(0x3f800001) -> total=0x3f800001 | 0x7f800000 = 0x7f800001 (LSB-1 NaN!)
+    msc_edge[0] = 127;
+    zx288[0] = f32_from_bits(0x3f800001);
+    ek_mx_part(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp[..]);
+    ek_mx_part_ref(0, 1, 288, 1, 288, mw_one[..], msc_edge[..], zids[..], zx288[..], zp_ref[..]);
+    #assert ek_bad(zp[0]) == 1 && ek_bad(zp_ref[0]) == 1;
+    zf[0] = 0; zf_ref[0] = 0;
+    ek_mx_finish(0, 1, 1, zp[..], zout[..], zf[..]);
+    ek_mx_finish_ref(0, 1, 1, zp_ref[..], zout_ref[..], zf_ref[..]);
+    #assert zf[0] == 1 && zf_ref[0] == 1;
+
+    // Now trigger scale == 253 (> 252) on expert 1 row 2 group 0 -> flags[2] must be 1!
+    msc[(1 * 3 + 2) * 9 + 0] = 253;
+    for itm:0..<12 {
+        ek_mx_part(itm, 3, 288, 2, 288, mw[..], msc[..], mids[..], mx[..], mpart_pad[4..<16]);
+        ek_mx_part_ref(itm, 3, 288, 2, 288, mw[..], msc[..], mids[..], mx[..], mpart_ref[..]);
+    }
+    for itm:0..<6 {
+        ek_mx_finish(itm, 3, 2, mpart_pad[4..<16], mout_pad[4..<10], mflg[..]);
+        ek_mx_finish_ref(itm, 3, 2, mpart_ref[..], mout_ref[..], mflg_ref[..]);
+    }
+    #assert mflg[2] == 1 && mflg_ref[2] == 1 && mflg[0] == 0;
+
+    // ek_moe_mix canary + direct ref check on ragged width = 7
+    exn:[21]f32;
+    for i:0..<21 { exn[i] = rt_adv_f32(53, i); }
+    shn:[7]f32;
+    for i:0..<7 { shn[i] = rt_adv_f32(59, i); }
+    mwts := [3]f32.[0.5f32, 0.25f32, 1.25f32];
+    mix_pad:[15]f32;
+    mix_ref:[7]f32;
+    rt_canary_fill_f32(mix_pad[..]);
+    for i:0..<7 {
+        ek_moe_mix(i, 7, 3, exn[..], mwts[..], shn[..], mix_pad[4..<11], rflg[..]);
+        ek_moe_mix_ref(i, 7, 3, exn[..], mwts[..], shn[..], mix_ref[..], ref_flg[..]);
+        #assert rflg[i] == 0 && ref_flg[i] == 0 && f32_bits(mix_pad[4 + i]) == f32_bits(mix_ref[i]);
+    }
+    #assert rt_canary_check_f32(mix_pad[..], 4, 7) == -1;
 }

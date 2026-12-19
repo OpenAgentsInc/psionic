@@ -1,6 +1,7 @@
 // DEEPSEEK-GROUPED-WIDE-v1: exact scalar FP4/FP8 decode, compensated f64
 // products in increasing K order, one f32 narrowing. Eight tokens share decode.
 #authority;
+#load "@coax/compute/ref_twin.coax";
 #test "device scalar helpers preserve both format grids signs and limits" {
     #assert dpkg_fp4(0,127)==0 && f64_bits(dpkg_fp4(8,127))==0x8000000000000000;
     #assert dpkg_fp4(1,127)==0.5 && dpkg_fp4(7,128)==12 && dpkg_fp4(15,126)==-3;
@@ -39,12 +40,12 @@
     dpkg_project(0,0,1,32,1,packed[..],scale[..],x[0..<32],one[..],f[..]);#assert one[0]==1720 && f[0]==0;
 }
 
-dpkg_power :: (scale:u8)->f64 #effects(all) {return f64_from_bits((u64(scale)+896)<<52);}
-dpkg_fp4 :: (code:u8,scale:u8)->f64 #effects(all) {values:=[8]f64.[0,0.5,1,1.5,2,3,4,6];value:=values[cast(int)(code&7)]*dpkg_power(scale);return f64_from_bits(f64_bits(value)|((u64(code)&8)<<60));}
-dpkg_fp8 :: (code:u8,scale:u8)->f64 #effects(all) {e:=(code>>3)&15;f:=code&7;value:=f64(f)/512;if e!=0 {value=(1+f64(f)/8)*f64_from_bits((u64(e)+1016)<<52);}value*=dpkg_power(scale);return f64_from_bits(f64_bits(value)|((u64(code)&128)<<56));}
-dpkg_finite_bits :: (bits:u64)->bool #effects(all) {return (bits&0x7ff0000000000000)!=0x7ff0000000000000;}
-dpkg_finite :: (x:f64)->bool #effects(all) {return dpkg_finite_bits(f64_bits(x));}
-dpkg_fit :: (x:f64)->bool #effects(all) {return dpkg_finite(x) && x<=3.4028234663852886e38 && x>=-3.4028234663852886e38;}
+dpkg_power :: (scale:u8)->f64 #effects(reads, writes, traps) {return f64_from_bits((u64(scale)+896)<<52);}
+dpkg_fp4 :: (code:u8,scale:u8)->f64 #effects(reads, writes, traps) {values:=[8]f64.[0,0.5,1,1.5,2,3,4,6];value:=values[cast(int)(code&7)]*dpkg_power(scale);return f64_from_bits(f64_bits(value)|((u64(code)&8)<<60));}
+dpkg_fp8 :: (code:u8,scale:u8)->f64 #effects(reads, writes, traps) {e:=(code>>3)&15;f:=code&7;value:=f64(f)/512;if e!=0 {value=(1+f64(f)/8)*f64_from_bits((u64(e)+1016)<<52);}value*=dpkg_power(scale);return f64_from_bits(f64_bits(value)|((u64(code)&128)<<56));}
+dpkg_finite_bits :: (bits:u64)->bool #effects(computes) {return (bits&0x7ff0000000000000)!=0x7ff0000000000000;}
+dpkg_finite :: (x:f64)->bool #effects(reads, writes, traps) {return dpkg_finite_bits(f64_bits(x));}
+dpkg_fit :: (x:f64)->bool #effects(reads, writes, traps) {return dpkg_finite(x) && x<=3.4028234663852886e38 && x>=-3.4028234663852886e38;}
 // Host admission owns kind/shapes/spans and the quantized-input identity.
 // The output and flags are private until the separate publication pass.
 // book:begin product
@@ -60,5 +61,39 @@ dpkg_project :: (item:int,kind:int,rows:int,columns:int,batch:int,data:[]u8,scal
     for t:0..<8 {token:=first+t;if token<batch {at:=token*rows+row;total:=sums[t]+errors[t];flag:=bad;if !dpkg_fit(total) && flag==0 {flag=2;}flags[at]=flag;if flag==0 {out[at]=f32(total);}}}
 }
 // book:end product
-dpkg_flags :: (item:int,flags:[]u8,summary:[]u8) #export_c #effects(all) {value:u8=0;for flag:flags {value|=flag;}summary[item]=value;}
-dpkg_publish :: (item:int,summary:[]u8,stage:[]f32,out:[]f32) #export_c #effects(all) {if summary[0]==0 {out[item]=stage[item];}}
+dpkg_flags_ref :: (item:int,flags:[]u8,summary:[]u8) #effects(reads, writes, traps) {
+    acc:u8=0;
+    for i:0..<flags.count {acc|=flags[i];}
+    summary[item]=acc;
+}
+dpkg_publish_ref :: (item:int,summary:[]u8,stage:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    if summary[0]==0 {out[item]=stage[item];}
+}
+dpkg_flags :: (item:int,flags:[]u8,summary:[]u8) #export_c #effects(reads, writes, traps) #ref_of(dpkg_flags_ref) {value:u8=0;for flag:flags {value|=flag;}summary[item]=value;}
+dpkg_publish :: (item:int,summary:[]u8,stage:[]f32,out:[]f32) #export_c #effects(reads, writes, traps) #ref_of(dpkg_publish_ref, ulp = 0) {if summary[0]==0 {out[item]=stage[item];}}
+
+#forall "prefill flags and canary-guarded publication preserve head and tail canaries across ragged lengths" idx:0..<6 {
+    n:=rt_tail_dim(idx);
+    flags:[65]u8;
+    summary:[3]u8;
+    summary[0]=99;summary[1]=88;summary[2]=77;
+    stage:[65]f32;
+    pub_pad:[73]f32;
+    rt_canary_fill_f32(pub_pad[..]);
+    for i:0..<n {flags[i]=0;stage[i]=rt_adv_f32(41,i);}
+    dpkg_flags(1,flags[0..<n],summary[..]);
+    dpkg_flags_ref(0,flags[0..<n],summary[..]);
+    #assert summary[0]==0 && summary[1]==0 && summary[2]==77;
+    for i:0..<n {
+        dpkg_publish(i,summary[1..<2],stage[0..<n],pub_pad[4..<4+n]);
+    }
+    #assert rt_canary_check_f32(pub_pad[..],4,n)==-1;
+    for i:0..<n {#assert f32_bits(pub_pad[4+i])==f32_bits(stage[i]);}
+    flags[n-1]=2;
+    dpkg_flags(1,flags[0..<n],summary[..]);
+    #assert summary[1]==2;
+    rt_canary_fill_f32(pub_pad[..]);
+    dpkg_publish_ref(0,summary[1..<2],stage[0..<n],pub_pad[4..<4+n]);
+    for i:0..<n {dpkg_publish(i,summary[1..<2],stage[0..<n],pub_pad[4..<4+n]);}
+    #assert rt_canary_check_f32(pub_pad[..],0,0)==-1;
+}

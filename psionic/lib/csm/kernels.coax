@@ -9,32 +9,48 @@
 // Executed via `psionic/platform/metal-host.m` and `psionic/platform/csm-*.c`.
 
 #load "@coax/compute/apple.coax";
+#load "@coax/compute/ref_twin.coax";
 
 CSM_NT128 :: 128;
 CSM_NEG_INF :: -3.0e38f32;
 
 // ---- Scalar helpers ----
 
-csm_bf16 :: (h: u16) -> f32 #effects(all) {
+csm_bf16 :: (h: u16) -> f32 #effects(reads, writes, traps) {
     return f32_from_bits(cast(u32)h << 16);
+}
+
+csm_f16_scalar :: (bits: u32) -> f32 #effects(reads, writes, traps) {
+    sign := (bits >> 15) & 1;
+    e := (bits >> 10) & 31;
+    m := bits & 1023;
+    v := 0.0f32;
+    if e == 0 {
+        v = f32(m) * 0.000000059604644775390625f32;
+    } else if e == 31 {
+        v = f32_from_bits(ifx m == 0 then 0x7f800000 else 0x7fc00000);
+    } else {
+        v = f32_from_bits(((e + 112) << 23) | (m << 13));
+    }
+    return ifx sign != 0 then -v else v;
 }
 
 csm_f16 :: (h: u32) -> f32 #effects(all) {
     return am_f16(h);
 }
 
-csm_sigmoid :: (x: f32) -> f32 #effects(all) {
+csm_sigmoid :: (x: f32) -> f32 #effects(reads, writes, traps) {
     if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
     e := exp(x);
     return e / (1.0f32 + e);
 }
 
-csm_silu :: (x: f32) -> f32 #effects(all) {
+csm_silu :: (x: f32) -> f32 #effects(reads, writes, traps) {
     return x * csm_sigmoid(x);
 }
 
 // Accurate Abramowitz-Stegun erf(x) (max error < 1.5e-7) for exact GELU.
-csm_erf_approx :: (x: f32) -> f32 #effects(all) {
+csm_erf_approx :: (x: f32) -> f32 #effects(reads, writes, traps) {
     sign := ifx x < 0.0f32 then -1.0f32 else 1.0f32;
     ax := ifx x < 0.0f32 then -x else x;
     t := 1.0f32 / (1.0f32 + 0.3275911f32 * ax);
@@ -42,13 +58,35 @@ csm_erf_approx :: (x: f32) -> f32 #effects(all) {
     return sign * y;
 }
 
-csm_gelu_val :: (x: f32) -> f32 #effects(all) {
+csm_gelu_val :: (x: f32) -> f32 #effects(reads, writes, traps) {
     return 0.5f32 * x * (1.0f32 + csm_erf_approx(x * 0.7071067811865475f32));
 }
 
 // ============================================================================
 // PART 1: CSM-1B Backbone & Depth Decoder (BF16 weights, F32 activations/KV)
 // ============================================================================
+
+csm_rmsnorm_f32_ref :: (
+    item: int,
+    rows: int,
+    dim: int,
+    eps: f32,
+    x: []f32,
+    w: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    _ = rows;
+    base := item * dim;
+    ss: f64 = 0.0;
+    for c: 0..<dim {
+        v := f64(x[base + c]);
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(f32(ss) / f32(dim) + eps);
+    for c: 0..<dim {
+        out[base + c] = x[base + c] * inv * w[c];
+    }
+}
 
 // Group-128 RMSNorm with F32 weight, one work-item per row `t in 0..<rows`.
 csm_rmsnorm_f32 :: (
@@ -59,7 +97,7 @@ csm_rmsnorm_f32 :: (
     x: []f32,
     w: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_rmsnorm_f32_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     partials: [128]f32 = ---;
     steps := (dim + CSM_NT128 - 1) / CSM_NT128;
     for thread: 0..<CSM_NT128 {
@@ -88,6 +126,38 @@ csm_rmsnorm_f32 :: (
     }
 }
 
+csm_gemm_bf16_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    for dt: 0..<64 {
+        t := t0 + dt;
+        if t < n_tok {
+            for dr: 0..<32 {
+                r := r0 + dr;
+                if r < rows {
+                    acc: f64 = 0.0;
+                    for k: 0..<cols {
+                        acc += f64(x[t * cols + k]) * f64(csm_bf16(w[r * cols + k]));
+                    }
+                    v := f32(acc);
+                    oi := t * rows + r;
+                    if add != 0 { out[oi] += v; } else { out[oi] = v; }
+                }
+            }
+        }
+    }
+}
+
 // Batched BF16 GEMM using 64x32 simdgroup MMA:
 //   out[t, r] = (add ? out[t, r] : 0) + sum_k x[t, k] * bf16(w[r, k])
 // Launch: items = ceil(n_tok/64) * ceil(rows/32), lanes = 128, block = 128.
@@ -100,7 +170,7 @@ csm_gemm_bf16 :: (
     w: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_gemm_bf16_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     a: [2048]f32 = ---;
     bt: [1024]f32 = ---;
     acc: [2048]f32 = ---;
@@ -156,6 +226,28 @@ csm_gemm_bf16 :: (
     }
 }
 
+csm_matvec_bf16_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    for dr: 0..<8 {
+        r := item * 8 + dr;
+        if r < rows {
+            acc: f64 = 0.0;
+            for k: 0..<cols {
+                acc += f64(csm_bf16(w[r * cols + k])) * f64(x[k]);
+            }
+            v := f32(acc);
+            out[r] = ifx add != 0 then out[r] + v else v;
+        }
+    }
+}
+
 // Single-token BF16 MatVec (Group-128, 8 rows per threadgroup, 2 rows per simdgroup).
 // `cols` must be a multiple of 32.
 // Launch: items = ceil(rows / 8), lanes = 128, block = 128.
@@ -167,7 +259,7 @@ csm_matvec_bf16 :: (
     w: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_matvec_bf16_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     blocks32 := cols >> 5;
     steps := (blocks32 + 7) >> 3;
     for thread: 0..<CSM_NT128 {
@@ -213,6 +305,47 @@ csm_matvec_bf16 :: (
     }
 }
 
+csm_dot_q8s_scalar :: (qs: []u32, ds: []u16, blk_base: int, x: []f32, x_off: int, blocks: int) -> f32 #effects(reads, writes, traps) {
+    acc: f64 = 0.0;
+    for b: 0..<blocks {
+        d := csm_f16_scalar(cast(u32)ds[blk_base + b]);
+        qb := (blk_base + b) * 8;
+        xb := x_off + b * 32;
+        s := 0.0f32;
+        for k: 0..<8 {
+            wd := qs[qb + k];
+            for j: 0..<4 {
+                byte := (wd >> cast(u32)(j * 8)) & 255;
+                qf := ifx byte >= 128 then f32(byte) - 256.0f32 else f32(byte);
+                s += qf * x[xb + k * 4 + j];
+            }
+        }
+        acc += f64(d * s);
+    }
+    return f32(acc);
+}
+
+csm_proj2_q8s_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    nb: int,
+    qs: []u32,
+    ds: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    blocks := cols >> 5;
+    for dr: 0..<2 {
+        r := item * 2 + dr;
+        if r < rows {
+            for t: 0..<nb {
+                out[t * rows + r] = csm_dot_q8s_scalar(qs, ds, r * blocks, x, t * cols, blocks);
+            }
+        }
+    }
+}
+
 // Hardware-vectorized Split-Q8S MatVec (2 rows/simdgroup, 8 rows/TG, nb = 1..8) via apple.coax intrinsic.
 // qs: [rows * (cols/32) * 8] u32 (packed 4x s8), ds: [rows * (cols/32)] u16 (f16 scales).
 // Launch: items = (rows + 1) / 2, lanes = 32, block = 128.
@@ -225,13 +358,43 @@ csm_proj2_q8s :: (
     ds: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_proj2_q8s_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     blocks := cols >> 5;
     r0 := item * 2;
     r1 := ifx r0 + 1 < rows then r0 + 1 else r0;
     for lane: 0..<32 {}
     if r0 < rows {
         am_dot_q8s_2_write_nb(qs[..], ds[..], r0 * blocks, r1 * blocks, x[..], 0, cols, blocks, nb, 0.0f32, out[..], 0, rows, r0, r1);
+    }
+}
+
+csm_gemm_q8s_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    qs: []u32,
+    ds: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+    for dt: 0..<64 {
+        t := t0 + dt;
+        if t < n_tok {
+            for dr: 0..<32 {
+                r := r0 + dr;
+                if r < rows {
+                    v := csm_dot_q8s_scalar(qs, ds, r * blocks32, x, t * cols, blocks32);
+                    oi := t * rows + r;
+                    if add != 0 { out[oi] += v; } else { out[oi] = v; }
+                }
+            }
+        }
     }
 }
 
@@ -246,7 +409,7 @@ csm_gemm_q8s :: (
     ds: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_gemm_q8s_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     a: [2048]f32 = ---;
     bt: [1024]f32 = ---;
     acc: [2048]f32 = ---;
@@ -310,6 +473,44 @@ csm_gemm_q8s :: (
     }
 }
 
+csm_dot_q8_0_scalar :: (w: []u16, base_hw: int, x: []f32, x_off: int, blocks32: int) -> f32 #effects(reads, writes, traps) {
+    acc: f64 = 0.0;
+    for blk: 0..<blocks32 {
+        hw := base_hw + blk * 17;
+        d := csm_f16_scalar(cast(u32)w[hw]);
+        xb := x_off + blk * 32;
+        s := 0.0f32;
+        for k: 0..<16 {
+            qw := cast(u32)w[hw + 1 + k] ^ 0x8080;
+            qlo := f32(qw & 255) - 128.0f32;
+            qhi := f32(qw >> 8) - 128.0f32;
+            s += qlo * x[xb + 2 * k] + qhi * x[xb + 2 * k + 1];
+        }
+        acc += f64(d * s);
+    }
+    return f32(acc);
+}
+
+csm_matvec_q8_0_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+    for dr: 0..<8 {
+        r := item * 8 + dr;
+        if r < rows {
+            v := csm_dot_q8_0_scalar(w, r * row_hw, x, 0, blocks32);
+            out[r] = ifx add != 0 then out[r] + v else v;
+        }
+    }
+}
+
 // Single-token Q8_0 MatVec (GGML Q8_0: 17 u16 halfwords per 32 weights: 1 f16 scale + 32 s8).
 // `cols` must be a multiple of 32. 8 rows per threadgroup (2 rows per simdgroup).
 csm_matvec_q8_0 :: (
@@ -320,7 +521,7 @@ csm_matvec_q8_0 :: (
     w: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_matvec_q8_0_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     blocks32 := cols >> 5;
     row_hw := blocks32 * 17;
     steps := (blocks32 + 7) >> 3;
@@ -385,6 +586,36 @@ csm_matvec_q8_0 :: (
     }
 }
 
+csm_gemm_q8_0_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+    for dt: 0..<64 {
+        t := t0 + dt;
+        if t < n_tok {
+            for dr: 0..<32 {
+                r := r0 + dr;
+                if r < rows {
+                    v := csm_dot_q8_0_scalar(w, r * row_hw, x, t * cols, blocks32);
+                    oi := t * rows + r;
+                    if add != 0 { out[oi] += v; } else { out[oi] = v; }
+                }
+            }
+        }
+    }
+}
+
 // Batched Q8_0 GEMM using 64x32 simdgroup MMA (`cols` must be a multiple of 32).
 csm_gemm_q8_0 :: (
     item: int,
@@ -395,7 +626,7 @@ csm_gemm_q8_0 :: (
     w: []u16,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_gemm_q8_0_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     a: [2048]f32 = ---;
     bt: [1024]f32 = ---;
     acc: [2048]f32 = ---;
@@ -458,6 +689,31 @@ csm_gemm_q8_0 :: (
     }
 }
 
+csm_rope_interleaved_ref :: (
+    item: int,
+    heads: int,
+    hd: int,
+    pos_offset: int,
+    cos_tbl: []f32,
+    sin_tbl: []f32,
+    buf: []f32
+) #effects(reads, writes, traps) {
+    t := item / heads;
+    h := item % heads;
+    half := hd >> 1;
+    pos := pos_offset + t;
+    tbase := pos * half;
+    base := (t * heads + h) * hd;
+    for j: 0..<half {
+        cs := f64(cos_tbl[tbase + j]);
+        sn := f64(sin_tbl[tbase + j]);
+        x0 := f64(buf[base + j * 2]);
+        x1 := f64(buf[base + j * 2 + 1]);
+        buf[base + j * 2]     = f32(x0 * cs - x1 * sn);
+        buf[base + j * 2 + 1] = f32(x1 * cs + x0 * sn);
+    }
+}
+
 // Interleaved Llama-3.2 Scaled RoPE (pairs 2j, 2j+1) using precomputed cos/sin tables.
 // cos_tbl, sin_tbl have shape [max_seq, hd/2].
 // One work-item per `(t, h)` pair (`items = n_tok * heads`).
@@ -469,7 +725,7 @@ csm_rope_interleaved :: (
     cos_tbl: []f32,
     sin_tbl: []f32,
     buf: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_rope_interleaved_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     t := item / heads;
     h := item % heads;
     half := hd >> 1;
@@ -486,6 +742,22 @@ csm_rope_interleaved :: (
     }
 }
 
+csm_kv_store_ref :: (
+    item: int,
+    pos_offset: int,
+    kv_dim: int,
+    k_in: []f32,
+    v_in: []f32,
+    k_cache: []f32,
+    v_cache: []f32
+) #effects(reads, writes, traps) {
+    t := item / kv_dim;
+    c := item % kv_dim;
+    dst := (pos_offset + t) * kv_dim + c;
+    k_cache[dst] = k_in[item];
+    v_cache[dst] = v_in[item];
+}
+
 // Store `n_tok` rows of K and V (`[n_tok, kv_dim]`) into KV cache starting at `pos_offset`.
 // Launch: items = n_tok * kv_dim, lanes = 1.
 csm_kv_store :: (
@@ -496,12 +768,57 @@ csm_kv_store :: (
     v_in: []f32,
     k_cache: []f32,
     v_cache: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_kv_store_ref, ulp = 0) {
     t := item / kv_dim;
     c := item % kv_dim;
     dst := (pos_offset + t) * kv_dim + c;
     k_cache[dst] = k_in[item];
     v_cache[dst] = v_in[item];
+}
+
+csm_gqa_prefill_ref :: (
+    item: int,
+    n_tok: int,
+    pos_offset: int,
+    q_heads: int,
+    kv_heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    h := item / n_tok;
+    t := item % n_tok;
+    g := q_heads / kv_heads;
+    kvh := h / g;
+    q_dim := q_heads * hd;
+    kv_dim := kv_heads * hd;
+    qbase := t * q_dim + h * hd;
+    kv_off := kvh * hd;
+    scale := 1.0 / sqrt(f64(hd));
+    max_j := pos_offset + t + 1;
+    acc: [128]f64;
+    for m: 0..<hd { acc[m] = 0.0; }
+    best: f64 = -3.0e38;
+    denom: f64 = 0.0;
+    for j: 0..<max_j {
+        kbase := j * kv_dim + kv_off;
+        sc: f64 = 0.0;
+        for m: 0..<hd { sc += f64(q[qbase + m]) * f64(k_cache[kbase + m]); }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * f64(v_cache[kbase + m]); }
+    }
+    inv_d := 1.0 / denom;
+    for m: 0..<hd { out[qbase + m] = f32(acc[m] * inv_d); }
 }
 
 // Batched causal GQA self-attention for prefill (`n_tok` tokens at `pos_offset`).
@@ -518,7 +835,7 @@ csm_gqa_prefill :: (
     k_cache: []f32,
     v_cache: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_gqa_prefill_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     h := item / n_tok;
     t := item % n_tok;
     g := q_heads / kv_heads;
@@ -552,6 +869,20 @@ csm_gqa_prefill :: (
     for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
 }
 
+csm_gqa_decode_ref :: (
+    item: int,
+    pos: int,
+    q_heads: int,
+    kv_heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    csm_gqa_prefill_ref(item, 1, pos, q_heads, kv_heads, hd, q, k_cache, v_cache, out);
+}
+
 // Fast single-token causal GQA decode (Group-32: 1 simdgroup per query head).
 // Supports `hd = 64` (2 elems/lane) and `hd = 128` (4 elems/lane).
 // Launch: items = q_heads, lanes = 32, block = 32.
@@ -565,7 +896,7 @@ csm_gqa_decode :: (
     k_cache: []f32,
     v_cache: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_gqa_decode_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     h := item;
     g := q_heads / kv_heads;
     kvh := h / g;
@@ -617,8 +948,22 @@ csm_gqa_decode :: (
     }
 }
 
-csm_swiglu_mul :: (item: int, gate: []f32, up: []f32, out: []f32) #export_c #effects(all) {
+csm_swiglu_mul_ref :: (item: int, gate: []f32, up: []f32, out: []f32) #effects(reads, writes, traps) {
     out[item] = csm_silu(gate[item]) * up[item];
+}
+
+csm_swiglu_mul :: (item: int, gate: []f32, up: []f32, out: []f32) #export_c #effects(all) #ref_of(csm_swiglu_mul_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
+    out[item] = csm_silu(gate[item]) * up[item];
+}
+
+csm_vec_add_scale_ref :: (
+    item: int,
+    src_mod: int,
+    scale: f32,
+    src: []f32,
+    dst: []f32
+) #effects(reads, writes, traps) {
+    dst[item] = f32(f64(dst[item]) + f64(scale) * f64(src[item % src_mod]));
 }
 
 // Vector add with scalar multiplier (residual add & zero-reload persona steering).
@@ -629,7 +974,7 @@ csm_vec_add_scale :: (
     scale: f32,
     src: []f32,
     dst: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_vec_add_scale_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {
     dst[item] += scale * src[item % src_mod];
 }
 
@@ -659,6 +1004,24 @@ csm_lora_a :: (
     }
 }
 
+csm_lora_b_add_ref :: (
+    item: int,
+    out_dim: int,
+    rank: int,
+    scale: f32,
+    b_mat: []f32,
+    tmp: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    t := item / out_dim;
+    o := item % out_dim;
+    tbase := t * rank;
+    bbase := o * rank;
+    acc: f64 = 0.0;
+    for r: 0..<rank { acc += f64(tmp[tbase + r]) * f64(b_mat[bbase + r]); }
+    out[item] = f32(f64(out[item]) + f64(scale) * acc);
+}
+
 // Attention-only LoRA step B: out[t, o] += scale * sum_r tmp[t, r] * B[o, r].
 // Launch: items = n_tok * out_dim, lanes = 1.
 csm_lora_b_add :: (
@@ -669,7 +1032,7 @@ csm_lora_b_add :: (
     b_mat: []f32,
     tmp: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(csm_lora_b_add_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     t := item / out_dim;
     o := item % out_dim;
     tbase := t * rank;
@@ -683,6 +1046,36 @@ csm_lora_b_add :: (
 // PART 2: Kyutai Mimi 24 kHz 32-RVQ & Smart Turn v3.2 (F32 weights on Metal)
 // ============================================================================
 
+mimi_ln_f32_ref :: (
+    item: int,
+    rows: int,
+    dim: int,
+    eps: f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    _ = rows;
+    base := item * dim;
+    tot_s: f64 = 0.0;
+    tot_q: f64 = 0.0;
+    for c: 0..<dim {
+        v := f64(x[base + c]);
+        tot_s += v;
+        tot_q += v * v;
+    }
+    inv_d := 1.0 / f64(dim);
+    mean := tot_s * inv_d;
+    var_v := tot_q * inv_d - mean * mean;
+    if var_v < 0.0 { var_v = 0.0; }
+    inv := 1.0f32 / sqrt(f32(var_v) + eps);
+    m32 := f32(mean);
+    for c: 0..<dim {
+        out[base + c] = (x[base + c] - m32) * inv * w[c] + b[c];
+    }
+}
+
 // Clean 2-barrier Group-128 LayerNorm (F32 weight + bias).
 mimi_ln_f32 :: (
     item: int,
@@ -693,7 +1086,7 @@ mimi_ln_f32 :: (
     w: []f32,
     b: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(mimi_ln_f32_ref, ulp = 64, abs_tol = 5e-4, rel_tol = 5e-4) {
     sum_p: [128]f32 = ---;
     sq_p:  [128]f32 = ---;
     steps := (dim + CSM_NT128 - 1) / CSM_NT128;
@@ -734,6 +1127,39 @@ mimi_ln_f32 :: (
     }
 }
 
+mimi_gemm_f32_ref :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    w: []f32,
+    b: []f32,
+    x: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    for dt: 0..<64 {
+        t := t0 + dt;
+        if t < n_tok {
+            for dr: 0..<32 {
+                r := r0 + dr;
+                if r < rows {
+                    acc: f64 = 0.0;
+                    for k: 0..<cols { acc += f64(x[t * cols + k]) * f64(w[r * cols + k]); }
+                    v := f32(acc);
+                    if has_bias != 0 { v += b[r]; }
+                    oi := t * rows + r;
+                    if add != 0 { out[oi] += v; } else { out[oi] = v; }
+                }
+            }
+        }
+    }
+}
+
 // Batched F32 GEMM using 64x32 simdgroup MMA:
 //   val = sum_k x[t, k] * w[r, k] + (has_bias ? b[r] : 0)
 //   out[t, r] = add ? (out[t, r] + val) : val
@@ -749,7 +1175,7 @@ mimi_gemm_f32 :: (
     b: []f32,
     x: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(mimi_gemm_f32_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
     a: [2048]f32 = ---;
     bt: [1024]f32 = ---;
     acc: [2048]f32 = ---;
@@ -834,6 +1260,50 @@ mimi_rope_half :: (
     }
 }
 
+mimi_attn_window_ref :: (
+    item: int,
+    n_tok: int,
+    pos_offset: int,
+    window: int,
+    heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    h := item / n_tok;
+    t := item % n_tok;
+    dim := heads * hd;
+    qbase := t * dim + h * hd;
+    at := h * hd;
+    scale := 1.0 / sqrt(f64(hd));
+    pos := pos_offset + t;
+    j0 := pos - window + 1;
+    if j0 < 0 { j0 = 0; }
+    acc: [64]f64;
+    for m: 0..<hd { acc[m] = 0.0; }
+    best: f64 = -3.0e38;
+    denom: f64 = 0.0;
+    for j: j0..<pos + 1 {
+        kbase := j * dim + at;
+        sc: f64 = 0.0;
+        for m: 0..<hd { sc += f64(q[qbase + m]) * f64(k_cache[kbase + m]); }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * f64(v_cache[kbase + m]); }
+    }
+    inv_d := 1.0 / denom;
+    for m: 0..<hd { out[qbase + m] = f32(acc[m] * inv_d); }
+}
+
 // Mimi causal sliding-window MHA (`window = 250`, `hd = 64`, `heads = 8`).
 // Supports streaming via KV cache `[max_seq, heads * hd]` with `pos_offset`.
 // Launch: items = heads * n_tok, lanes = 1.
@@ -848,7 +1318,7 @@ mimi_attn_window :: (
     k_cache: []f32,
     v_cache: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(mimi_attn_window_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
     h := item / n_tok;
     t := item % n_tok;
     dim := heads * hd;
@@ -916,6 +1386,49 @@ mimi_transpose_2d :: (
     dst[c * rows + r] = src[item];
 }
 
+mimi_conv1d_causal_ref :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    out_len: int,
+    ctx_len: int,
+    k: int,
+    stride: int,
+    has_bias: int,
+    add: int,
+    x_ctx: []f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    _ = out_ch;
+    oc := item / out_len;
+    ot := item % out_len;
+    acc: f64 = ifx has_bias != 0 then f64(b[oc]) else 0.0;
+    t_start := ot * stride - ctx_len;
+    w_oc := oc * in_ch * k;
+    for ic: 0..<in_ch {
+        w_base := w_oc + ic * k;
+        ctx_base := ic * ctx_len;
+        x_base := ic * in_len;
+        for j: 0..<k {
+            idx := t_start + j;
+            xv := 0.0f32;
+            if idx < 0 {
+                ci := ctx_len + idx;
+                if ci >= 0 && ci < ctx_len { xv = x_ctx[ctx_base + ci]; }
+            } else if idx < in_len {
+                xv = x[x_base + idx];
+            }
+            acc += f64(xv) * f64(w[w_base + j]);
+        }
+    }
+    v := f32(acc);
+    if add != 0 { out[item] += v; } else { out[item] = v; }
+}
+
 // Causal Conv1d in channel-major layout:
 //   x_ctx has shape [in_ch, ctx_len] (previous `ctx_len` frames, where `ctx_len = k - stride`),
 //   x     has shape [in_ch, in_len],
@@ -942,7 +1455,7 @@ mimi_conv1d_causal :: (
     w: []f32,
     b: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(mimi_conv1d_causal_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     oc := item / out_len;
     ot := item % out_len;
     acc := ifx has_bias != 0 then b[oc] else 0.0f32;
@@ -971,6 +1484,43 @@ mimi_conv1d_causal :: (
     }
 }
 
+mimi_conv_transpose1d_causal_ref :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    stride: int,
+    groups: int,
+    has_bias: int,
+    x_prev: []f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    out_len := in_len * stride;
+    oc := item / out_len;
+    ot := item % out_len;
+    q := ot / stride;
+    r := ot % stride;
+    k := stride * 2;
+    acc: f64 = ifx has_bias != 0 then f64(b[oc]) else 0.0;
+    if groups == in_ch {
+        x_cur := f64(x[oc * in_len + q]);
+        x_prv := f64(ifx q > 0 then x[oc * in_len + q - 1] else x_prev[oc]);
+        w_base := oc * k;
+        acc += x_cur * f64(w[w_base + r]) + x_prv * f64(w[w_base + stride + r]);
+    } else {
+        for ic: 0..<in_ch {
+            x_cur := f64(x[ic * in_len + q]);
+            x_prv := f64(ifx q > 0 then x[ic * in_len + q - 1] else x_prev[ic]);
+            w_base := (ic * out_ch + oc) * k;
+            acc += x_cur * f64(w[w_base + r]) + x_prv * f64(w[w_base + stride + r]);
+        }
+    }
+    out[item] = f32(acc);
+}
+
 // Causal ConvTranspose1d with K = 2 * stride, trim_right_ratio = 1.0 (bit-exact streaming!).
 // Supports both standard (`groups == 1`) and depthwise (`groups == in_ch == out_ch`).
 // Weight layout is PyTorch ConvTranspose1d: [in_ch, out_ch / groups, 2 * stride].
@@ -990,7 +1540,7 @@ mimi_conv_transpose1d_causal :: (
     w: []f32,
     b: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(mimi_conv_transpose1d_causal_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     out_len := in_len * stride;
     oc := item / out_len;
     ot := item % out_len;
@@ -1021,6 +1571,36 @@ mimi_conv_transpose1d_causal :: (
 // PART 3: Smart Turn v3.2 Whisper-Tiny Kernels
 // ============================================================================
 
+st_conv1d_k3_gelu_ref :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    out_len: int,
+    stride: int,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #effects(reads, writes, traps) {
+    _ = out_ch;
+    oc := item / out_len;
+    ot := item % out_len;
+    acc: f64 = f64(b[oc]);
+    w_oc := oc * in_ch * 3;
+    for ic: 0..<in_ch {
+        w_base := w_oc + ic * 3;
+        x_base := ic * in_len;
+        for j: 0..<3 {
+            idx := ot * stride + j - 1;
+            if idx >= 0 && idx < in_len {
+                acc += f64(x[x_base + idx]) * f64(w[w_base + j]);
+            }
+        }
+    }
+    out[item] = csm_gelu_val(f32(acc));
+}
+
 // Standard padded Conv1d (k=3, pad=1, stride=1 or 2) + bias + exact GELU.
 // x: [in_ch, in_len], w: [out_ch, in_ch, 3], b: [out_ch], out: [out_ch, out_len].
 st_conv1d_k3_gelu :: (
@@ -1034,7 +1614,7 @@ st_conv1d_k3_gelu :: (
     w: []f32,
     b: []f32,
     out: []f32
-) #export_c #effects(all) {
+) #export_c #effects(all) #ref_of(st_conv1d_k3_gelu_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
     oc := item / out_len;
     ot := item % out_len;
     acc := b[oc];
@@ -1091,4 +1671,180 @@ st_bidir_attn :: (
     }
     inv_d := 1.0f32 / denom;
     for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+#test "CSM-1B BF16 and Q8S GEMM #ref_of twins match across ragged rows M=1,7,8,65,195, T=1 broadcast, and poisoned canaries" #steps 200000000 {
+    cols := 32;
+    w_bf16:[6240]u16;
+    for i:0..<6240 { w_bf16[i] = cast(u16)(f32_bits(rt_adv_f32(501, i)) >> 16); }
+    qs_q8s:[1560]u32;
+    ds_q8s:[195]u16;
+    for r:0..<195 {
+        ds_q8s[r] = rt_adv_f16_scale(503, r + 8);
+        for k:0..<8 {
+            b0 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 0));
+            b1 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 1));
+            b2 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 2));
+            b3 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 3));
+            qs_q8s[r * 8 + k] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    }
+    x_f32:[96]f32;
+    for i:0..<96 { x_f32[i] = rt_adv_f32(509, i); }
+
+    shapes := [5]int.[1, 7, 8, 65, 195];
+    tok_modes := [2]int.[1, 3];
+    for si:0..<5 {
+        rows := shapes[si];
+        r_tiles_32 := (rows + 31) >> 5;
+        items_2 := (rows + 1) / 2;
+        for ti:0..<2 {
+            ntok := tok_modes[ti];
+            active := ntok * rows;
+            out_pad:[601]f32;
+
+            // 1. BF16 GEMM + BF16 MatVec reference twin
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                csm_gemm_bf16(itm, rows, cols, ntok, 0, w_bf16[0..<rows * cols], x_f32[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+            if ntok == 1 {
+                mv_ref:[195]f32;
+                for itm:0..<(rows + 7) >> 3 {
+                    csm_matvec_bf16_ref(itm, rows, cols, 0, w_bf16[0..<rows * cols], x_f32[0..<cols], mv_ref[0..<rows]);
+                }
+                #assert rt_diff_f32(out_pad[8..<8 + rows], mv_ref[0..<rows], 32, 1e-3f32, 1e-3f32).ok;
+            }
+
+            // 2. Q8S MatVec (csm_proj2_q8s) + Q8S GEMM (csm_gemm_q8s)
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<items_2 {
+                csm_proj2_q8s(itm, rows, cols, ntok, qs_q8s[0..<rows * 8], ds_q8s[0..<rows], x_f32[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                csm_gemm_q8s(itm, rows, cols, ntok, 0, qs_q8s[0..<rows * 8], ds_q8s[0..<rows], x_f32[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+        }
+    }
+}
+
+#test "CSM-1B Q8_0, Mimi RVQ/decoder, and Smart Turn #ref_of twins match across ragged rows M=1,7,8,65,195 and poisoned canaries" #steps 200000000 {
+    cols := 32;
+    w_q8_0:[3315]u16;
+    for r:0..<195 {
+        hw := r * 17;
+        w_q8_0[hw] = rt_adv_f16_scale(503, r + 8);
+        for k:0..<8 {
+            b0 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 0));
+            b1 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 1));
+            b2 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 2));
+            b3 := cast(u32)(cast,trunc(u8)rt_adv_s8(505, k * 4 + 3));
+            w_q8_0[hw + 1 + 2 * k]     = cast(u16)(b0 | (b1 << 8));
+            w_q8_0[hw + 1 + 2 * k + 1] = cast(u16)(b2 | (b3 << 8));
+        }
+    }
+    w_f32:[6240]f32;
+    b_f32:[195]f32;
+    for i:0..<6240 { w_f32[i] = rt_adv_f32(507, i) * 0.125f32; }
+    for i:0..<195  { b_f32[i] = f32((i % 7) - 3) * 0.25f32; }
+    x_f32:[96]f32;
+    for i:0..<96 { x_f32[i] = rt_adv_f32(509, i); }
+
+    shapes := [5]int.[1, 7, 8, 65, 195];
+    tok_modes := [2]int.[1, 3];
+    for si:0..<5 {
+        rows := shapes[si];
+        r_tiles_32 := (rows + 31) >> 5;
+        for ti:0..<2 {
+            ntok := tok_modes[ti];
+            active := ntok * rows;
+            out_pad:[601]f32;
+
+            // 3. Q8_0 GEMM + MatVec reference twin + Mimi F32 GEMM
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                csm_gemm_q8_0(itm, rows, cols, ntok, 0, w_q8_0[0..<rows * 17], x_f32[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+            if ntok == 1 {
+                mv_q8:[195]f32;
+                for itm:0..<(rows + 7) >> 3 {
+                    csm_matvec_q8_0_ref(itm, rows, cols, 0, w_q8_0[0..<rows * 17], x_f32[0..<cols], mv_q8[0..<rows]);
+                }
+                #assert rt_diff_f32(out_pad[8..<8 + rows], mv_q8[0..<rows], 32, 1e-3f32, 1e-3f32).ok;
+            }
+
+            rt_canary_fill_f32(out_pad[..]);
+            for itm:0..<r_tiles_32 {
+                mimi_gemm_f32(itm, rows, cols, ntok, 1, 0, w_f32[0..<rows * cols], b_f32[0..<rows], x_f32[0..<ntok * cols], out_pad[8..<8 + active]);
+            }
+            #assert rt_canary_check_f32(out_pad[..], 8, active) == -1;
+        }
+    }
+
+    // 4. RMSNorm, Mimi LayerNorm, RoPE, KV store, GQA prefill, Mimi windowed MHA, LoRA B, Causal Conv1d & ConvTranspose1d
+    x65:[65]f32; nw65:[65]f32; nb65:[65]f32;
+    for i:0..<65 {
+        x65[i] = rt_adv_f32(511, i);
+        nw65[i] = 1.0f32 + f32(i % 4) * 0.125f32;
+        nb65[i] = f32((i % 5) - 2) * 0.1f32;
+    }
+    norm_pad:[81]f32;
+    rt_canary_fill_f32(norm_pad[..]);
+    csm_rmsnorm_f32(0, 1, 65, 1e-6f32, x65[..], nw65[..], norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    rt_canary_fill_f32(norm_pad[..]);
+    mimi_ln_f32(0, 1, 65, 1e-5f32, x65[..], nw65[..], nb65[..], norm_pad[8..<73]);
+    #assert rt_canary_check_f32(norm_pad[..], 8, 65) == -1;
+
+    cos16:[16]f32; sin16:[16]f32; rope_pad:[48]f32;
+    for i:0..<16 { cos16[i] = cos(f32(i) * 0.1f32); sin16[i] = sin(f32(i) * 0.1f32); }
+    rt_canary_fill_f32(rope_pad[..]);
+    for i:0..<32 { rope_pad[8 + i] = rt_adv_f32(521, i); }
+    for itm:0..<2 { csm_rope_interleaved(itm, 2, 16, 0, cos16[..], sin16[..], rope_pad[8..<40]); }
+    #assert rt_canary_check_f32(rope_pad[..], 8, 32) == -1;
+
+    kc_pad:[64]f32; vc_pad:[64]f32;
+    rt_canary_fill_f32(kc_pad[..]);
+    rt_canary_fill_f32(vc_pad[..]);
+    for itm:0..<32 { csm_kv_store(itm, 0, 16, x_f32[0..<32], x_f32[32..<64], kc_pad[8..<40], vc_pad[8..<40]); }
+    #assert rt_canary_check_f32(kc_pad[..], 8, 32) == -1;
+    #assert rt_canary_check_f32(vc_pad[..], 8, 32) == -1;
+
+    gqa_pad:[80]f32;
+    rt_canary_fill_f32(gqa_pad[..]);
+    for itm:0..<4 { csm_gqa_prefill(itm, 2, 0, 2, 1, 16, x_f32[0..<64], kc_pad[8..<40], vc_pad[8..<40], gqa_pad[8..<72]); }
+    #assert rt_canary_check_f32(gqa_pad[..], 8, 64) == -1;
+
+    rt_canary_fill_f32(gqa_pad[..]);
+    for itm:0..<4 { mimi_attn_window(itm, 2, 0, 4, 2, 16, x_f32[0..<64], x_f32[0..<64], x_f32[32..<96], gqa_pad[8..<72]); }
+    #assert rt_canary_check_f32(gqa_pad[..], 8, 64) == -1;
+
+    conv_pad:[38]f32;
+    rt_canary_fill_f32(conv_pad[..]);
+    for itm:0..<21 { mimi_conv1d_causal(itm, 2, 3, 7, 7, 2, 3, 1, 1, 0, x_f32[0..<4], x_f32[4..<18], w_f32[0..<18], b_f32[0..<3], conv_pad[8..<29]); }
+    #assert rt_canary_check_f32(conv_pad[..], 8, 21) == -1;
+
+    tconv_pad:[48]f32;
+    rt_canary_fill_f32(tconv_pad[..]);
+    for itm:0..<28 { mimi_conv_transpose1d_causal(itm, 2, 2, 7, 2, 2, 1, x_f32[0..<2], x_f32[2..<16], w_f32[0..<8], b_f32[0..<2], tconv_pad[8..<36]); }
+    #assert rt_canary_check_f32(tconv_pad[..], 8, 28) == -1;
+
+    rt_canary_fill_f32(conv_pad[..]);
+    for itm:0..<21 { st_conv1d_k3_gelu(itm, 2, 3, 7, 7, 1, x_f32[0..<14], w_f32[0..<18], b_f32[0..<3], conv_pad[8..<29]); }
+    #assert rt_canary_check_f32(conv_pad[..], 8, 21) == -1;
+
+    rt_canary_fill_f32(conv_pad[..]);
+    for itm:0..<17 { csm_swiglu_mul(itm, x_f32[0..<17], x_f32[17..<34], conv_pad[8..<25]); }
+    #assert rt_canary_check_f32(conv_pad[..], 8, 17) == -1;
+    for itm:0..<17 { csm_vec_add_scale(itm, 5, 0.25f32, b_f32[0..<5], conv_pad[8..<25]); }
+    #assert rt_canary_check_f32(conv_pad[..], 8, 17) == -1;
+    for itm:0..<17 { csm_lora_b_add(itm, 17, 4, 0.5f32, w_f32[0..<68], x_f32[0..<4], conv_pad[8..<25]); }
+    #assert rt_canary_check_f32(conv_pad[..], 8, 17) == -1;
 }

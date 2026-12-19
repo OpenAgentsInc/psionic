@@ -2,6 +2,7 @@
 // f32 that both coax metal-compute (device.coax) and coax cuda (cuda.coax)
 // admit, with a C/VM CPU meaning for checks. One work item writes one value.
 #load "../whisper/device-common.coax";
+#load "@coax/compute/ref_twin.coax";
 
 #test "Parakeet device convolution respects channels, padding and depthwise groups" {
  x:=[12]f32.[1,2,3,4,5,6,7,8,9,10,11,12];w:=[18]f32.[1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2];b:=[2]f32.[0,1];y:[12]f32;
@@ -30,25 +31,61 @@
  #assert out[2]<f32(hi) && abs(f64(out[0])-lo)<0.00001;
 }
 
-pkd_feature :: (item:int,frames:int,mels:int,x:[]f32,y:[]f32) #export_c #effects(all) {t:=item/mels;m:=item%mels;y[item]=x[m*frames+t];}
-pkd_conv :: (item:int,ih:int,iw:int,ic:int,oc:int,groups:int,k:int,stride:int,pad:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #export_c #effects(all) {
+pkd_feature_ref :: (item:int,frames:int,mels:int,x:[]f32,y:[]f32) #effects(reads, writes, traps) {t:=item/mels;m:=item%mels;y[item]=x[m*frames+t];}
+pkd_feature :: (item:int,frames:int,mels:int,x:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_feature_ref, ulp = 0) {t:=item/mels;m:=item%mels;y[item]=x[m*frames+t];}
+
+pkd_conv_ref :: (item:int,ih:int,iw:int,ic:int,oc:int,groups:int,k:int,stride:int,pad:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ oh:=(ih+2*pad-k)/stride+1;ow:=(iw+2*pad-k)/stride+1;o:=item/(oh*ow);r:=item/ow%oh;c:=item%ow;per:=ic/groups;group:=o/(oc/groups);sum:f64=f64(b[o]);
+ for ch:0..<per {for kr:0..<k {for kc:0..<k {
+  yr:=r*stride+kr-pad;yc:=c*stride+kc-pad;if yr>=0 && yr<ih && yc>=0 && yc<iw {sum+=f64(x[((group*per+ch)*ih+yr)*iw+yc])*f64(w[((o*per+ch)*k+kr)*k+kc]);}
+ }}}y[item]=f32(sum);
+}
+pkd_conv :: (item:int,ih:int,iw:int,ic:int,oc:int,groups:int,k:int,stride:int,pad:int,x:[]f32,w:[]f32,b:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_conv_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
  oh:=(ih+2*pad-k)/stride+1;ow:=(iw+2*pad-k)/stride+1;o:=item/(oh*ow);r:=item/ow%oh;c:=item%ow;per:=ic/groups;group:=o/(oc/groups);sum:=b[o];
  for ch:0..<per {for kr:0..<k {for kc:0..<k {
   yr:=r*stride+kr-pad;yc:=c*stride+kc-pad;if yr>=0 && yr<ih && yc>=0 && yc<iw {sum+=x[((group*per+ch)*ih+yr)*iw+yc]*w[((o*per+ch)*k+kr)*k+kc];}
  }}}y[item]=sum;
 }
-pkd_relu :: (item:int,x:[]f32) #export_c #effects(all) {v:=x[item];x[item]=ifx v>0 then v else 0;}
-pkd_gather :: (item:int,tokens:int,freq:int,channels:int,x:[]f32,y:[]f32) #export_c #effects(all) {wide:=channels*freq;t:=item/wide;c:=item/freq%channels;f:=item%freq;y[item]=x[(c*tokens+t)*freq+f];}
-pkd_silu :: (item:int,x:[]f32) #export_c #effects(all) {v:=x[item];x[item]=v/(1+wd_expf(-v));}
-pkd_add :: (item:int,scale:f32,x:[]f32,y:[]f32) #export_c #effects(all) {y[item]+=scale*x[item];}
-pkd_glu :: (item:int,d:int,x:[]f32,y:[]f32) #export_c #effects(all) {row:=item/d;c:=item%d;at:=row*2*d;y[item]=x[at+c]/(1+wd_expf(-x[at+d+c]));}
-pkd_dwbn :: (item:int,tokens:int,d:int,k:int,x:[]f32,w:[]f32,b:[]f32,bn:[]f32,y:[]f32) #export_c #effects(all) {
+
+pkd_relu_ref :: (item:int,x:[]f32) #effects(reads, writes, traps) {v:=x[item];x[item]=ifx v>0 then v else 0;}
+pkd_relu :: (item:int,x:[]f32) #export_c #effects(all) #ref_of(pkd_relu_ref, ulp = 0) {v:=x[item];x[item]=ifx v>0 then v else 0;}
+
+pkd_gather_ref :: (item:int,tokens:int,freq:int,channels:int,x:[]f32,y:[]f32) #effects(reads, writes, traps) {wide:=channels*freq;t:=item/wide;c:=item/freq%channels;f:=item%freq;y[item]=x[(c*tokens+t)*freq+f];}
+pkd_gather :: (item:int,tokens:int,freq:int,channels:int,x:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_gather_ref, ulp = 0) {wide:=channels*freq;t:=item/wide;c:=item/freq%channels;f:=item%freq;y[item]=x[(c*tokens+t)*freq+f];}
+
+pkd_silu_ref :: (item:int,x:[]f32) #effects(reads, writes, traps) {v:=x[item];x[item]=v/(1.0f32+exp(-v));}
+pkd_silu :: (item:int,x:[]f32) #export_c #effects(all) #ref_of(pkd_silu_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {v:=x[item];x[item]=v/(1+wd_expf(-v));}
+
+pkd_add_ref :: (item:int,scale:f32,x:[]f32,y:[]f32) #effects(reads, writes, traps) {y[item]=f32(f64(y[item])+f64(scale)*f64(x[item]));}
+pkd_add :: (item:int,scale:f32,x:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_add_ref, ulp = 4, abs_tol = 1e-6, rel_tol = 1e-6) {y[item]+=scale*x[item];}
+
+pkd_glu_ref :: (item:int,d:int,x:[]f32,y:[]f32) #effects(reads, writes, traps) {row:=item/d;c:=item%d;at:=row*2*d;y[item]=x[at+c]/(1.0f32+exp(-x[at+d+c]));}
+pkd_glu :: (item:int,d:int,x:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_glu_ref, ulp = 8, abs_tol = 1e-5, rel_tol = 1e-5) {row:=item/d;c:=item%d;at:=row*2*d;y[item]=x[at+c]/(1+wd_expf(-x[at+d+c]));}
+
+pkd_dwbn_ref :: (item:int,tokens:int,d:int,k:int,x:[]f32,w:[]f32,b:[]f32,bn:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ t:=item/d;c:=item%d;acc:f64=f64(b[c]);for j:0..<k {at:=t+j-(k-1)/2;if at>=0 && at<tokens {acc+=f64(x[at*d+c])*f64(w[c*k+j]);}}
+ v:=f32((acc-f64(bn[c]))/sqrt(f64(bn[d+c])+0.00001)*f64(bn[2*d+c])+f64(bn[3*d+c]));
+ y[item]=v/(1.0f32+exp(-v));
+}
+pkd_dwbn :: (item:int,tokens:int,d:int,k:int,x:[]f32,w:[]f32,b:[]f32,bn:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_dwbn_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
  t:=item/d;c:=item%d;v:=b[c];for j:0..<k {at:=t+j-(k-1)/2;if at>=0 && at<tokens {v+=x[at*d+c]*w[c*k+j];}}
  v=(v-bn[c])/sqrt(bn[d+c]+0.00001)*bn[2*d+c]+bn[3*d+c];y[item]=v/(1+wd_expf(-v));
 }
+
+pkd_attend_ref :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,w:[]f32,out:[]f32) #effects(reads, writes, traps) {
+ hd:=d/heads;h:=item/n;i:=item%n;at:=h*hd;acc:[128]f64;best:f64= -3.0e38;sum:f64=0.0;scale:=1.0/sqrt(f64(hd));
+ for j:0..<n {
+  score:f64=0.0;rel:=n-1-i+j;
+  for m:0..<hd {c:=at+m;score+=f64(q[i*d+c]+w[u+c])*f64(k[j*d+c])+f64(q[i*d+c]+w[vbias+c])*f64(p[rel*d+c]);}
+  score*=scale;
+  if score>best {factor:=exp(best-score);sum*=factor;for m:0..<hd {acc[m]*=factor;}best=score;}
+  prob:=exp(score-best);sum+=prob;for m:0..<hd {acc[m]+=prob*f64(v[j*d+at+m]);}
+ }
+ for m:0..<hd {out[i*d+at+m]=f32(acc[m]/sum);}
+}
 // Online stable softmax, one item per(head,query). Relative positions are
 // exactly NeMo's shifted table: row n-1-i+j represents position i-j.
-pkd_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) {
+pkd_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,w:[]f32,out:[]f32) #export_c #effects(all) #ref_of(pkd_attend_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
  hd:=d/heads;h:=item/n;i:=item%n;at:=h*hd;acc:[128]f32;best:f32= -3.0e38;sum:f32=0;scale:=1/sqrt(f32(hd));
  for j:0..<n {
   score:f32=0;rel:=n-1-i+j;for m:0..<hd {c:=at+m;score+=(q[i*d+c]+w[u+c])*k[j*d+c]+(q[i*d+c]+w[vbias+c])*p[rel*d+c];}score*=scale;
@@ -57,5 +94,45 @@ pkd_attend :: (item:int,n:int,d:int,heads:int,u:int,vbias:int,q:[]f32,k:[]f32,v:
  }
  for m:0..<hd {out[i*d+at+m]=acc[m]/sum;}
 }
-pkd_scale :: (item:int,scale:f32,x:[]f32) #export_c #effects(all) {x[item]*=scale;}
-pkd_copy :: (item:int,x:[]f32,y:[]f32) #export_c #effects(all) {y[item]=x[item];}
+
+pkd_scale_ref :: (item:int,scale:f32,x:[]f32) #effects(reads, writes, traps) {x[item]=x[item]*scale;}
+pkd_scale :: (item:int,scale:f32,x:[]f32) #export_c #effects(all) #ref_of(pkd_scale_ref, ulp = 0) {x[item]*=scale;}
+
+pkd_copy_ref :: (item:int,x:[]f32,y:[]f32) #effects(reads, writes, traps) {y[item]=x[item];}
+pkd_copy :: (item:int,x:[]f32,y:[]f32) #export_c #effects(all) #ref_of(pkd_copy_ref, ulp = 0) {y[item]=x[item];}
+
+#test "Parakeet Conformer #ref_of twins preserve poisoned head and tail canaries across ragged lengths 1, 7, 8, 65, 195" {
+ shapes := [5]int.[1, 7, 8, 65, 195];
+ src:[390]f32;
+ for i:0..<390 { src[i] = rt_adv_f32(401, i); }
+ w_dw:[6]f32; b_dw := [2]f32.[0.125f32, -0.25f32];
+ bn_dw := [8]f32.[0.1f32, -0.1f32, 1.25f32, 0.75f32, 0.9f32, 1.1f32, 0.05f32, -0.05f32];
+ for i:0..<6 { w_dw[i] = rt_adv_f32(403, i) * 0.25f32; }
+ for si:0..<5 {
+  n := shapes[si];
+  pad:[406]f32;
+  rt_canary_fill_f32(pad[..]);
+  for itm:0..<n*2 { pkd_feature(itm, n, 2, src[0..<n*2], pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+
+  for itm:0..<n*2 { pkd_relu(itm, pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+
+  rt_canary_fill_f32(pad[..]);
+  for itm:0..<n { pkd_glu(itm, 1, src[0..<n*2], pad[8..<8+n]); }
+  #assert rt_canary_check_f32(pad[..], 8, n) == -1;
+
+  rt_canary_fill_f32(pad[..]);
+  for itm:0..<n*2 { pkd_dwbn(itm, n, 2, 3, src[0..<n*2], w_dw[..], b_dw[..], bn_dw[..], pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+
+  for itm:0..<n*2 { pkd_silu(itm, pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+
+  for itm:0..<n*2 { pkd_add(itm, 0.5f32, src[0..<n*2], pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+
+  for itm:0..<n*2 { pkd_scale(itm, 0.75f32, pad[8..<8+n*2]); }
+  #assert rt_canary_check_f32(pad[..], 8, n*2) == -1;
+ }
+}

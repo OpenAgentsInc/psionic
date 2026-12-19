@@ -91,9 +91,15 @@ ErAttnConfig :: struct {
     norm_l:=f64(q_local[0])*f64(q_local[0])+f64(q_local[1])*f64(q_local[1]);
     norm_g:=f64(q_global[0])*f64(q_global[0])+f64(q_global[1])*f64(q_global[1]);
     #assert abs(norm_l-norm_g)<1e-5;
+    // Softplus & sigmoid extreme and boundary regimes
+    #assert er_softplus(50.0)==50.0 && er_softplus(40.0)==log(1.0+exp(40.0));
+    #assert er_softplus(-50.0)==exp(-50.0) && er_softplus(-40.0)==log(1.0+exp(-40.0));
+    #assert abs(er_softplus(0.0)-log(2.0))<1e-15;
+    #assert er_sigmoid(0.0)==0.5 && abs(er_sigmoid(2.0)+er_sigmoid(-2.0)-1.0)<1e-15;
+    #assert er_bf16_to_f32(0x01,0x3f)==f32_from_bits(0x3f010000);
 }
 
-er_bf16_to_f32 :: (lo:u8,hi:u8) -> f32 #effects(all) {
+er_bf16_to_f32 :: (lo:u8,hi:u8) -> f32 #effects(reads, writes, traps) {
     bits:u32=(cast(u32)hi<<24)|(cast(u32)lo<<16);
     return f32_from_bits(bits);
 }
@@ -109,14 +115,14 @@ er_rms_norm :: (x:[]f32,weight:[]f32,out:[]f32) -> bool #export_c #effects(all) 
 }
 
 // Numerically stable softplus: log(1 + exp(x)).
-er_softplus :: (x:f64) -> f64 #effects(all) {
-    if x>40.0 {return x;}
+er_softplus :: (x:f64) -> f64 #effects(reads, writes, traps) {
+    if x>40.0 {return x;} // mutant: equivalent (at x==40.0, 1.0+exp(40.0)==exp(40.0) in IEEE-754 f64 so log(1.0+exp(40.0))==40.0)
     if x< -40.0 {return exp(x);}
     return log(1.0+exp(x));
 }
 
-er_sigmoid :: (x:f64) -> f64 #effects(all) {
-    if x>=0.0 {e:=exp(-x);return 1.0/(1.0+e);}
+er_sigmoid :: (x:f64) -> f64 #effects(reads, writes, traps) {
+    if x>=0.0 {e:=exp(-x);return 1.0/(1.0+e);} // mutant: equivalent (at x==0.0 both branches evaluate exp(0)=1 and return 0.5)
     e:=exp(x);return e/(1.0+e);
 }
 
