@@ -31,6 +31,7 @@ static double pc_now(void) {
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -661,9 +662,36 @@ static int      pc_g_last_cache_hit = 0;
 static double   pc_g_last_compile_ms = 0.0;
 static int      pc_g_last_compile_workers = 1;
 static unsigned pc_g_kcache_tmp_seq = 0;
+static int      pc_g_cache_timeout_fallbacks = 0;
+static PcSpillSummary pc_g_last_spill_summary;
 #ifndef _WIN32
 static pthread_mutex_t pc_compile_serial_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
+
+int pc_cache_timeout_fallbacks(void) {
+#ifdef _WIN32
+    pc_cc_lock();
+    int v = pc_g_cache_timeout_fallbacks;
+    pc_cc_unlock();
+    return v;
+#else
+    return __atomic_load_n(&pc_g_cache_timeout_fallbacks, __ATOMIC_RELAXED);
+#endif
+}
+
+void pc_get_spill_summary(PcSpillSummary *out) {
+    if (!out) return;
+    pc_cc_lock();
+    *out = pc_g_last_spill_summary;
+    pc_cc_unlock();
+}
+
+static void pc_store_spill_summary(const PcSpillSummary *s) {
+    if (!s) return;
+    pc_cc_lock();
+    pc_g_last_spill_summary = *s;
+    pc_cc_unlock();
+}
 
 int pc_last_kernel_cache_hit(void) {
     pc_cc_lock();
@@ -784,6 +812,132 @@ static int pc_kc_compute_workers(int *out_purge_arenas) {
     return base_w;
 }
 
+#define PC_KC_DEFAULT_TIMEOUT_MS 120000LL
+#define PC_KC_MAX_TIMEOUT_MS     600000LL
+#define PC_KC_MAX_BACKOFF_SHIFT  6
+#define PC_KC_LOCK_ACQUIRED      0
+#define PC_KC_LOCK_RETRY         1
+#define PC_KC_LOCK_FAIL_OPEN     2
+#define PC_KC_ERR_NONE           0
+#define PC_KC_ERR_WOULDBLOCK     1
+#define PC_KC_ERR_INTR           2
+#define PC_KC_ERR_IO_OR_SPACE    3
+
+static int64_t pc_kc_clamp_timeout_ms(int64_t requested_ms) {
+    if (requested_ms <= 0) return PC_KC_DEFAULT_TIMEOUT_MS;
+    if (requested_ms < PC_KC_MAX_TIMEOUT_MS) return requested_ms;
+    return PC_KC_MAX_TIMEOUT_MS;
+}
+
+static int pc_kc_lock_step(int err_kind, int64_t elapsed_ms, int64_t req_timeout_ms,
+                           int attempt, int64_t *out_sleep_ms) {
+    if (!out_sleep_ms) return PC_KC_LOCK_FAIL_OPEN;
+    *out_sleep_ms = 0;
+    if (elapsed_ms < 0 || attempt < 0) return PC_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PC_KC_ERR_NONE) return PC_KC_LOCK_ACQUIRED;
+    if (err_kind != PC_KC_ERR_WOULDBLOCK && err_kind != PC_KC_ERR_INTR) return PC_KC_LOCK_FAIL_OPEN;
+    int64_t limit_ms = pc_kc_clamp_timeout_ms(req_timeout_ms);
+    if (elapsed_ms >= limit_ms) return PC_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PC_KC_ERR_INTR) return PC_KC_LOCK_RETRY;
+    int shift = attempt < PC_KC_MAX_BACKOFF_SHIFT ? attempt : PC_KC_MAX_BACKOFF_SHIFT;
+    int64_t backed_ms = (int64_t)(1u << (unsigned)shift);
+    int64_t rem_ms = limit_ms - elapsed_ms;
+    *out_sleep_ms = backed_ms < rem_ms ? backed_ms : rem_ms;
+    return PC_KC_LOCK_RETRY;
+}
+
+#ifndef _WIN32
+static int pc_kc_is_io_err(int err_no) {
+    return err_no == EIO || err_no == EROFS || err_no == ENOSPC ||
+           err_no == EDQUOT || err_no == EACCES || err_no == EPERM;
+}
+#endif
+
+static void pc_kc_record_fallback(const char *reason, int err_no, int64_t timeout_ms, const char *path) {
+#ifdef _WIN32
+    pc_cc_lock();
+    int total = ++pc_g_cache_timeout_fallbacks;
+    pc_cc_unlock();
+#else
+    int total = __atomic_add_fetch(&pc_g_cache_timeout_fallbacks, 1, __ATOMIC_RELAXED);
+#endif
+    fprintf(stderr,
+            "[psionic-kcache] WARN backend=cuda event=cache_fail_open reason=%s errno=%d timeout_ms=%lld fallbacks=%d path=%s\n",
+            reason ? reason : "unknown", err_no, (long long)timeout_ms, total, (path && path[0]) ? path : "-");
+}
+
+static int pc_kc_lock_manifest(const char *cache_path, int exclusive, int *out_bypass) {
+    if (out_bypass) *out_bypass = 0;
+#ifdef _WIN32
+    (void)cache_path;
+    (void)exclusive;
+    return 0;
+#else
+    if (!cache_path || !cache_path[0]) return -1;
+    const char *slash = strrchr(cache_path, '/');
+    if (!slash || slash == cache_path) return -1;
+    size_t dlen = (size_t)(slash - cache_path);
+    char lock_path[1024];
+    if (dlen + 16u >= sizeof lock_path) return -1;
+    memcpy(lock_path, cache_path, dlen);
+    snprintf(lock_path + dlen, sizeof lock_path - dlen, "/manifest.lock");
+
+    int64_t req_ms = pc_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0);
+    int64_t limit_ms = pc_kc_clamp_timeout_ms(req_ms);
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        int e = errno;
+        if (pc_kc_is_io_err(e)) {
+            pc_kc_record_fallback("io_error", e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+        }
+        return -1;
+    }
+    int64_t t0_ms = (int64_t)(pc_now() * 1000.0);
+    int attempt = 0;
+    for (;;) {
+        int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+        int rc = flock(lfd, op);
+        int e = (rc == 0) ? 0 : errno;
+        int kind = PC_KC_ERR_IO_OR_SPACE;
+        if (rc == 0) kind = PC_KC_ERR_NONE;
+        else if (e == EWOULDBLOCK || e == EAGAIN) kind = PC_KC_ERR_WOULDBLOCK;
+        else if (e == EINTR) kind = PC_KC_ERR_INTR;
+
+        int64_t elapsed_ms = (int64_t)(pc_now() * 1000.0) - t0_ms;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        int64_t sleep_ms = 0;
+        int act = pc_kc_lock_step(kind, elapsed_ms, req_ms, attempt, &sleep_ms);
+        if (act == PC_KC_LOCK_ACQUIRED) return lfd;
+        if (act == PC_KC_LOCK_FAIL_OPEN) {
+            close(lfd);
+            pc_kc_record_fallback(kind == PC_KC_ERR_WOULDBLOCK || kind == PC_KC_ERR_INTR ? "lock_timeout" : "io_error",
+                                  e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+            return -1;
+        }
+        if (sleep_ms > 0) {
+            struct timespec req;
+            req.tv_sec = (time_t)(sleep_ms / 1000LL);
+            req.tv_nsec = (long)((sleep_ms % 1000LL) * 1000000LL);
+            (void)nanosleep(&req, NULL);
+        }
+        if (kind == PC_KC_ERR_WOULDBLOCK) attempt++;
+    }
+#endif
+}
+
+static void pc_kc_unlock_manifest(int lfd) {
+#ifdef _WIN32
+    (void)lfd;
+#else
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+#endif
+}
+
 static int pc_mkdir_one(const char *dir) {
 #ifdef _WIN32
     return CreateDirectoryA(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -821,8 +975,17 @@ static int pc_cache_dir(char *dir, size_t cap) {
         for (char *p = dir + 1; *p; p++) {
             if (*p == '/') { *p = '\0'; (void)mkdir(dir, 0700); *p = '/'; }
         }
-#endif
+        if (!pc_mkdir_one(dir)) {
+            int e = errno;
+            if (pc_kc_is_io_err(e)) {
+                pc_kc_record_fallback("io_error", e, pc_kc_clamp_timeout_ms(pc_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), dir);
+            }
+            return 0;
+        }
+        return 1;
+#else
         return pc_mkdir_one(dir);
+#endif
     }
 #ifdef _WIN32
     const char *home = getenv("USERPROFILE");
@@ -1068,24 +1231,53 @@ static int pc_kc_verify_entry(uint32_t expected_kind, uint32_t expected_arch, ui
 
 static uint8_t *pc_kc_read_verified(const char *path, uint32_t expected_kind, uint32_t expected_arch,
                                     uint64_t expected_driver, const uint8_t expected_key32[32],
-                                    size_t *out_len) {
+                                    size_t *out_len, int *out_bypass) {
     if (out_len) *out_len = 0;
+    if (out_bypass) *out_bypass = 0;
+    int bypass = 0;
+    int lfd = pc_kc_lock_manifest(path, 0, &bypass);
+    if (lfd < 0) {
+        if (out_bypass) *out_bypass = bypass;
+        return NULL;
+    }
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    if (!f) {
+#ifndef _WIN32
+        if (pc_kc_is_io_err(errno)) {
+            pc_kc_record_fallback("io_error", errno, pc_kc_clamp_timeout_ms(pc_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), path);
+            if (out_bypass) *out_bypass = 1;
+        }
+#endif
+        pc_kc_unlock_manifest(lfd);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); pc_kc_unlock_manifest(lfd); return NULL; }
     long total = ftell(f);
     if (total <= (long)PC_KC_HDR_TOTAL || (uint64_t)(total - (long)PC_KC_HDR_TOTAL) > PC_KC_MAX_PAYLOAD ||
         fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
+        pc_kc_unlock_manifest(lfd);
         return NULL;
     }
     uint8_t hdr[PC_KC_HDR_TOTAL];
-    if (fread(hdr, 1, PC_KC_HDR_TOTAL, f) != PC_KC_HDR_TOTAL) { fclose(f); return NULL; }
+    if (fread(hdr, 1, PC_KC_HDR_TOTAL, f) != PC_KC_HDR_TOTAL) { fclose(f); pc_kc_unlock_manifest(lfd); return NULL; }
     size_t plen = (size_t)(total - (long)PC_KC_HDR_TOTAL);
     uint8_t *payload = (uint8_t *)malloc(plen + 1u);
-    if (!payload) { fclose(f); return NULL; }
-    if (fread(payload, 1, plen, f) != plen) { free(payload); fclose(f); return NULL; }
+    if (!payload) { fclose(f); pc_kc_unlock_manifest(lfd); return NULL; }
+    if (fread(payload, 1, plen, f) != plen) {
+#ifndef _WIN32
+        if (pc_kc_is_io_err(errno)) {
+            pc_kc_record_fallback("io_error", errno, pc_kc_clamp_timeout_ms(pc_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), path);
+            if (out_bypass) *out_bypass = 1;
+        }
+#endif
+        free(payload);
+        fclose(f);
+        pc_kc_unlock_manifest(lfd);
+        return NULL;
+    }
     fclose(f);
+    pc_kc_unlock_manifest(lfd);
     payload[plen] = 0;
     uint8_t psha[32];
     pc_sha256(payload, plen, psha);
@@ -1100,6 +1292,10 @@ static uint8_t *pc_kc_read_verified(const char *path, uint32_t expected_kind, ui
 static void pc_kc_write_atomic(const char *path, uint32_t kind, uint32_t arch_code, uint64_t driver_stamp,
                                const uint8_t key32[32], const void *payload, size_t plen) {
     if (!path || !path[0] || !payload || plen == 0 || (uint64_t)plen > PC_KC_MAX_PAYLOAD) return;
+    int bypass = 0;
+    int lfd = pc_kc_lock_manifest(path, 1, &bypass);
+    if (lfd < 0) return;
+
     uint8_t psha[32], hdr[PC_KC_HDR_TOTAL];
     pc_sha256((const uint8_t *)payload, plen, psha);
     pc_kc_seal_header(kind, arch_code, driver_stamp, (uint64_t)plen, key32, psha, hdr);
@@ -1109,39 +1305,322 @@ static void pc_kc_write_atomic(const char *path, uint32_t kind, uint32_t arch_co
     unsigned long pid = (unsigned long)GetCurrentProcessId();
     unsigned seq = (unsigned)InterlockedIncrement((volatile LONG *)&pc_g_kcache_tmp_seq);
     int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%u", path, pid, seq);
-    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    if (n <= 0 || (size_t)n >= sizeof tmp) { pc_kc_unlock_manifest(lfd); return; }
     FILE *f = fopen(tmp, "wb");
-    if (!f) return;
+    if (!f) { pc_kc_unlock_manifest(lfd); return; }
     int ok = (fwrite(hdr, 1, PC_KC_HDR_TOTAL, f) == PC_KC_HDR_TOTAL) &&
              (fwrite(payload, 1, plen, f) == plen) &&
              (fflush(f) == 0);
     if (fclose(f) != 0) ok = 0;
     if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) remove(tmp);
+    pc_kc_unlock_manifest(lfd);
 #else
+    int64_t limit_ms = pc_kc_clamp_timeout_ms(pc_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0));
     unsigned long pid = (unsigned long)getpid();
     unsigned seq = __atomic_add_fetch(&pc_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
     int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%u", path, pid, seq);
-    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    if (n <= 0 || (size_t)n >= sizeof tmp) { pc_kc_unlock_manifest(lfd); return; }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return;
+    if (fd < 0) {
+        if (pc_kc_is_io_err(errno)) pc_kc_record_fallback("io_error", errno, limit_ms, tmp);
+        pc_kc_unlock_manifest(lfd);
+        return;
+    }
     int ok = 1;
+    int io_err = 0;
     size_t hw = 0;
     while (hw < PC_KC_HDR_TOTAL) {
         ssize_t w = write(fd, hdr + hw, PC_KC_HDR_TOTAL - hw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         hw += (size_t)w;
     }
     const uint8_t *p = (const uint8_t *)payload;
     size_t pw = 0;
     while (ok && pw < plen) {
         ssize_t w = write(fd, p + pw, plen - pw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         pw += (size_t)w;
     }
-    if (ok && fsync(fd) != 0) ok = 0;
-    if (close(fd) != 0) ok = 0;
-    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+    if (ok && fsync(fd) != 0) { io_err = errno; ok = 0; }
+    if (close(fd) != 0) { if (!io_err) io_err = errno; ok = 0; }
+    if (!ok || rename(tmp, path) != 0) {
+        if (!io_err) io_err = errno;
+        if (pc_kc_is_io_err(io_err)) pc_kc_record_fallback("io_error", io_err, limit_ms, path);
+        unlink(tmp);
+    }
+    pc_kc_unlock_manifest(lfd);
 #endif
+}
+
+/* ---- PBD-07 (`psionic#1291`): CUDA ptxas -v / CU_JIT_LOG_VERBOSE Zero-Spill Verifier ----
+   Mirrors #authority psionic/lib/kernel-spill-policy.coax (KSP_POLICY_VERSION = 1). */
+typedef struct {
+    const char *kernel;
+    int         max_bytes;
+    const char *reason;
+} PcSpillWaiver;
+
+static const PcSpillWaiver pc_k_spill_waivers[] = {
+    { "gl_attn_trunk_flash_m5",   80,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_dflash_attn_block",     32,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_mm_i4b_128x64",         112,  "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_mm_i4b_64x64",          80,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "ink_dspark_kv_absorb",     32,   "CUDA Hopper/Blackwell MLA KV-absorb local-index ABI frame (0 spill)" },
+    { "ink_flash_attn_m4",        336,  "inkling M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "ink_moe_down_iq4",         32,   "inkling router histogram/local wrapper frame (86 regs, 0 GPR spill)" },
+    { "ink_moe_down_iq4s",        32,   "inkling router histogram/local wrapper frame (90 regs, 0 GPR spill)" },
+    { "ink_moe_down_q4s",         32,   "inkling router histogram/local wrapper frame (95 regs, 0 GPR spill)" },
+    { "ink_moe_down_q8s",         48,   "inkling router histogram/local wrapper frame (57 regs, 0 GPR spill)" },
+    { "ink_moe_gu_iq4_m4",        96,   "inkling prefill/non-planar fallback kernel scratchpad bound" },
+    { "ink_moe_plan_nb",          4112, "inkling router histogram/local wrapper frame (30 regs, 0 GPR spill)" },
+    { "ink_proj_mma",             64,   "CUDA Hopper/Blackwell fused QKV Tensor Core ABI frame (0 spill)" },
+    { "ink_q8_mma",               32,   "CUDA Hopper/Blackwell Q8_0 Tensor Core GEMM ABI frame (0 spill)" },
+    { "nc_mm_bf16_64x128",        32,   "nemochonk M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_df_embed_block",       448,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_embed_hc_init",        624,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_fa_multislot_mma",     240,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_conv_l2",          16,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_step_fused",       224,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_prep64_f16_mma",128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_prep64_m5",     32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_gdn_wy_prep64_mma",    112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_scan64_f16_mma",96,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_scan64_m5",     128,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_gdn_wy_scan64_mma",    160,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_combine_norm_gate", 288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_up_mix_m5_64",      192,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_hc_up_mix_q8s",        48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_up_mix_q8s_v2",     288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_m5_post_moe_hc_1",     80,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_m5_post_pre_moe_1",    432,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_matvec_any_nb",        752,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_mm_i4b_128x64",        32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_i4b_64x64",         32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_q8s_m5_128x64",     16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_q8s_m5_64x64",      16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mma_fewrow",           112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q4k_nb",        256,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q6k_nb",        544,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q6s4_nb",       64,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_down_16r",         912,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_down_decode",      784,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_16r",           592,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_decode",        880,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_q4k_nb",        320,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_mm_i4b_dn_128",    160,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_dn_64",     128,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_128",    304,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_16",     16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_64",     224,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_q8s_dn_128",    64,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_q8s_dn_64",     32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_proj16_bf16_v2",       288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q4k",           128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q4k_u32",       288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6k",           112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6k_v2",        496,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6s4",          32,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj32_q6s4_hc",       80,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_f16_mma",    272,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_gqa_q4",     128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_mma",        224,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_score_blocks",     48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_score_blocks_mma", 16,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse8_mask_mma", 240,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse8_mma",      160,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse_mma",       128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_router_top8_bf16_nb",  48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" }
+};
+
+static int pc_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return 0;
+    return (strcmp(v, "1") == 0 || pc_ascii_ieq(v, "true") ||
+            pc_ascii_ieq(v, "yes") || pc_ascii_ieq(v, "on")) ? 1 : 0;
+}
+
+static int pc_strict_spill_gate_enabled(void) {
+    return pc_env_truthy("PSIONIC_STRICT_SPILL_GATE") || pc_env_truthy("PSIONIC_ASSERT_ZERO_SPILL");
+}
+
+static int pc_spill_audit_enabled(void) {
+    return pc_strict_spill_gate_enabled() || (getenv("PC_VERBOSE") != NULL);
+}
+
+static int pc_ksp_lookup_waiver(const char *kname, size_t klen) {
+    size_t n = sizeof(pc_k_spill_waivers) / sizeof(pc_k_spill_waivers[0]);
+    for (size_t i = 0; i < n; i++) {
+        const char *w = pc_k_spill_waivers[i].kernel;
+        if (pc_k_spill_waivers[i].reason && pc_k_spill_waivers[i].reason[0] &&
+            pc_k_spill_waivers[i].max_bytes > 0 &&
+            strlen(w) == klen && memcmp(w, kname, klen) == 0) {
+            return pc_k_spill_waivers[i].max_bytes;
+        }
+    }
+    return 0;
+}
+
+static int pc_is_ident_char(unsigned char b) {
+    return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_';
+}
+
+static int pc_sum_uint_before(const char *line, size_t len, const char *suffix) {
+    size_t slen = strlen(suffix);
+    if (len <= slen) return 0;
+    int sum = 0;
+    for (size_t i = 1; i + slen <= len; i++) {
+        if (memcmp(line + i, suffix, slen) == 0) {
+            size_t start = i;
+            while (start > 0 && line[start - 1] >= '0' && line[start - 1] <= '9') start--;
+            size_t ndig = i - start;
+            int b_ok = (start == 0) || !pc_is_ident_char((unsigned char)line[start - 1]);
+            if (ndig >= 1u && ndig <= 9u && b_ok) {
+                int v = 0;
+                for (size_t k = start; k < i; k++) v = v * 10 + (int)(line[k] - '0');
+                sum += v;
+            }
+        }
+    }
+    return sum;
+}
+
+static void pc_flush_ptxas_entry(const char *kname, size_t klen, int regs, int smem, int cmem,
+                                 int stack_b, int stores_b, int loads_b, PcSpillSummary *sum) {
+    sum->total_kernels++;
+    if (regs > sum->max_regs) sum->max_regs = regs;
+    if (smem > sum->max_smem_bytes) sum->max_smem_bytes = smem;
+    if (cmem > sum->max_cmem_bytes) sum->max_cmem_bytes = cmem;
+    sum->total_spill_stores_bytes += stores_b;
+    sum->total_spill_loads_bytes  += loads_b;
+    sum->total_stack_frame_bytes  += stack_b;
+
+    int eff = stores_b > loads_b ? stores_b : loads_b;
+    if (stack_b > eff) eff = stack_b;
+    if (eff > 0) {
+        sum->spilling_kernels++;
+        int wmax = pc_ksp_lookup_waiver(kname, klen);
+        if (wmax > 0 && eff <= wmax) {
+            sum->waived_kernels++;
+        } else {
+            if (sum->unwaived_spilling_kernels == 0) {
+                sum->first_bad_regs         = regs;
+                sum->first_bad_spill_stores = stores_b;
+                sum->first_bad_spill_loads  = loads_b;
+                sum->first_bad_stack_frame  = stack_b;
+                size_t cp = klen < sizeof(sum->first_bad_kernel) - 1u ? klen : sizeof(sum->first_bad_kernel) - 1u;
+                memcpy(sum->first_bad_kernel, kname, cp);
+                sum->first_bad_kernel[cp] = '\0';
+            }
+            sum->unwaived_spilling_kernels++;
+        }
+    }
+}
+
+PcStatus pc_verify_ptxas_log_zero_spill(const char *log_text, size_t log_len,
+                                        int strict_gate, PcSpillSummary *out_summary) {
+    PcSpillSummary sum;
+    memset(&sum, 0, sizeof sum);
+    if (out_summary) memset(out_summary, 0, sizeof *out_summary);
+    if (!log_text || log_len == 0) {
+        note("pc_verify_ptxas_log_zero_spill: empty ptxas log");
+        return PC_ARGUMENT;
+    }
+
+    static const char k_hdr[] = "Compiling entry function '";
+    const size_t hdr_len = sizeof(k_hdr) - 1u;
+    char cur_name[128];
+    size_t cur_len = 0;
+    int have_cur = 0;
+    int cur_regs = 0, cur_smem = 0, cur_cmem = 0, cur_stack = 0, cur_stores = 0, cur_loads = 0;
+
+    size_t pos = 0;
+    while (pos < log_len) {
+        size_t line_end = pos;
+        while (line_end < log_len && log_text[line_end] != '\n') line_end++;
+        const char *line = log_text + pos;
+        size_t len = line_end - pos;
+
+        const char *hit = NULL;
+        if (len >= hdr_len) {
+            for (size_t i = 0; i + hdr_len <= len; i++) {
+                if (memcmp(line + i, k_hdr, hdr_len) == 0) { hit = line + i + hdr_len; break; }
+            }
+        }
+        if (hit) {
+            if (have_cur) {
+                pc_flush_ptxas_entry(cur_name, cur_len, cur_regs, cur_smem, cur_cmem,
+                                     cur_stack, cur_stores, cur_loads, &sum);
+            }
+            size_t rem = (size_t)((line + len) - hit);
+            const char *q = (const char *)memchr(hit, '\'', rem);
+            size_t nlen = q ? (size_t)(q - hit) : 0;
+            if (!q || nlen < 1u || nlen > 128u) {
+                note("pc_verify_ptxas_log_zero_spill: malformed entry function header");
+                return PC_ARGUMENT;
+            }
+            memcpy(cur_name, hit, nlen);
+            cur_len = nlen;
+            have_cur = 1;
+            cur_regs = 0; cur_smem = 0; cur_cmem = 0; cur_stack = 0; cur_stores = 0; cur_loads = 0;
+        } else if (have_cur) {
+            cur_stack  += pc_sum_uint_before(line, len, " bytes stack frame");
+            cur_stores += pc_sum_uint_before(line, len, " bytes spill stores");
+            cur_loads  += pc_sum_uint_before(line, len, " bytes spill loads");
+            cur_regs   += pc_sum_uint_before(line, len, " registers");
+            cur_smem   += pc_sum_uint_before(line, len, " bytes smem");
+            cur_cmem   += pc_sum_uint_before(line, len, " bytes cmem");
+            int lmem    = pc_sum_uint_before(line, len, " bytes lmem");
+            if (cur_stack == 0 && lmem > 0) cur_stack = lmem;
+        }
+        pos = line_end + 1u;
+    }
+    if (have_cur) {
+        pc_flush_ptxas_entry(cur_name, cur_len, cur_regs, cur_smem, cur_cmem,
+                             cur_stack, cur_stores, cur_loads, &sum);
+    }
+    if (sum.total_kernels == 0) {
+        note("pc_verify_ptxas_log_zero_spill: 0 kernel entries found in ptxas log");
+        return PC_ARGUMENT;
+    }
+    if (out_summary) *out_summary = sum;
+    pc_store_spill_summary(&sum);
+    if (strict_gate && sum.unwaived_spilling_kernels > 0) {
+        note("zero-spill gate failed (kernel=%s, regs=%d, spill_stores=%d, spill_loads=%d, stack_frame=%d)",
+             sum.first_bad_kernel, sum.first_bad_regs,
+             sum.first_bad_spill_stores, sum.first_bad_spill_loads, sum.first_bad_stack_frame);
+        fprintf(stderr,
+                "[psionic-spill-gate] ERROR backend=cuda kernel=%s regs=%d spill_stores=%d spill_loads=%d stack_frame=%d unwaived=%d\n",
+                sum.first_bad_kernel, sum.first_bad_regs,
+                sum.first_bad_spill_stores, sum.first_bad_spill_loads,
+                sum.first_bad_stack_frame, sum.unwaived_spilling_kernels);
+        return PC_COMPILE;
+    }
+    return PC_OK;
+}
+
+static PcStatus pc_module_load_ptx_checked(const void *ptx_nul, PcModule *module, const char *what) {
+    if (!pc_spill_audit_enabled()) {
+        return check(g.cuModuleLoadDataEx(module, ptx_nul, 0, NULL, NULL), what);
+    }
+    const size_t log_cap = 262144u;
+    char *info_log = (char *)calloc(1, log_cap);
+    if (!info_log) return PC_MEMORY;
+    /* CU_JIT_INFO_LOG_BUFFER = 3, CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES = 4, CU_JIT_LOG_VERBOSE = 12 */
+    int opts[3] = { 3, 4, 12 };
+    void *vals[3] = { info_log, (void *)(uintptr_t)(log_cap - 1u), (void *)(uintptr_t)1u };
+    CUresult cr = g.cuModuleLoadDataEx(module, ptx_nul, 3u, opts, vals);
+    PcStatus st = check(cr, what);
+    if (st == PC_OK && info_log[0] && strstr(info_log, "Compiling entry function '") != NULL) {
+        PcStatus vst = pc_verify_ptxas_log_zero_spill(info_log, strlen(info_log),
+                                                      pc_strict_spill_gate_enabled(), NULL);
+        if (vst != PC_OK) {
+            if (*module && g.cuModuleUnload) (void)g.cuModuleUnload(*module);
+            *module = NULL;
+            st = vst;
+        }
+    }
+    free(info_log);
+    return st;
 }
 
 static int pc_is_raw_ptx(const uint8_t *bytes, size_t len) {
@@ -1206,9 +1685,13 @@ static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t pt
                                                   key32, &arch_code, &drv_stamp);
     if (has_cubin_cache) {
         size_t clen = 0;
-        uint8_t *cached = pc_kc_read_verified(cubin_file, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &clen);
-        if (cached) {
+        int bypass = 0;
+        uint8_t *cached = pc_kc_read_verified(cubin_file, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &clen, &bypass);
+        if (bypass) {
+            has_cubin_cache = 0;
+        } else if (cached) {
             if (clen >= 4 && memcmp(cached, "\x7f" "ELF", 4) == 0 &&
+                !pc_strict_spill_gate_enabled() &&
                 g.cuModuleLoadDataEx(module, cached, 0, NULL, NULL) == 0) {
                 free(cached);
                 g.native_cubin_loads++;
@@ -1237,15 +1720,32 @@ static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t pt
 
     if (has_cubin_cache && g.cuLinkCreate && g.cuLinkAddData && g.cuLinkComplete && g.cuLinkDestroy) {
         void *lstate = NULL;
-        if (g.cuLinkCreate(0, NULL, NULL, &lstate) == 0 && lstate) {
+        int audit = pc_spill_audit_enabled();
+        const size_t log_cap = audit ? 262144u : 0u;
+        char *info_log = audit ? (char *)calloc(1, log_cap) : NULL;
+        int opts[3] = { 3, 4, 12 };
+        void *vals[3] = { info_log, (void *)(uintptr_t)(log_cap > 0 ? log_cap - 1u : 0u), (void *)(uintptr_t)1u };
+        unsigned nopts = info_log ? 3u : 0u;
+        if (g.cuLinkCreate(nopts, info_log ? opts : NULL, info_log ? vals : NULL, &lstate) == 0 && lstate) {
             /* CU_JIT_INPUT_PTX == 1 */
             if (g.cuLinkAddData(lstate, 1, (void *)ptx_nul, ptx_len + 1, "module.ptx", 0, NULL, NULL) == 0) {
                 void *cubin_out = NULL;
                 size_t cubin_sz = 0;
                 if (g.cuLinkComplete(lstate, &cubin_out, &cubin_sz) == 0 && cubin_out && cubin_sz > 0) {
+                    if (info_log && info_log[0] && strstr(info_log, "Compiling entry function '") != NULL) {
+                        PcStatus vst = pc_verify_ptxas_log_zero_spill(info_log, strlen(info_log),
+                                                                      pc_strict_spill_gate_enabled(), NULL);
+                        if (vst != PC_OK) {
+                            g.cuLinkDestroy(lstate);
+                            free(info_log);
+                            free(copy);
+                            return vst;
+                        }
+                    }
                     if (g.cuModuleLoadDataEx(module, cubin_out, 0, NULL, NULL) == 0) {
                         pc_kc_write_atomic(cubin_file, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, cubin_out, cubin_sz);
                         g.cuLinkDestroy(lstate);
+                        free(info_log);
                         free(copy);
                         return PC_OK;
                     }
@@ -1253,9 +1753,10 @@ static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t pt
             }
             g.cuLinkDestroy(lstate);
         }
+        free(info_log);
     }
 
-    PcStatus s = check(g.cuModuleLoadDataEx(module, (const void *)ptx_nul, 0, NULL, NULL), "cuModuleLoadDataEx (.ptx)");
+    PcStatus s = pc_module_load_ptx_checked((const void *)ptx_nul, module, "cuModuleLoadDataEx (.ptx)");
     free(copy);
     return s;
 }
@@ -1552,9 +2053,13 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
 
     if (has_cache) {
         size_t cb_len = 0;
-        uint8_t *cb_bytes = pc_kc_read_verified(cubin_cache, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &cb_len);
-        if (cb_bytes) {
+        int bypass = 0;
+        uint8_t *cb_bytes = pc_kc_read_verified(cubin_cache, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &cb_len, &bypass);
+        if (bypass) {
+            has_cache = 0;
+        } else if (cb_bytes) {
             if (cb_len >= 4 && memcmp(cb_bytes, "\x7f" "ELF", 4) == 0 &&
+                !pc_strict_spill_gate_enabled() &&
                 g.cuModuleLoadDataEx(module, cb_bytes, 0, NULL, NULL) == 0) {
                 free(cb_bytes);
                 g.native_cubin_loads++;
@@ -1566,19 +2071,23 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
             }
             free(cb_bytes);
         }
-        size_t ptx_clen = 0;
-        uint8_t *ptx_cached = pc_kc_read_verified(ptx_cache, PC_KC_KIND_PTX, arch_code, drv_stamp, key32, &ptx_clen);
-        if (ptx_cached) {
-            int jit_hit = 0;
-            if (pc_load_ptx_with_cubin_cache(ptx_cached, ptx_clen, 1, module, &jit_hit) == PC_OK) {
+        if (has_cache) {
+            size_t ptx_clen = 0;
+            uint8_t *ptx_cached = pc_kc_read_verified(ptx_cache, PC_KC_KIND_PTX, arch_code, drv_stamp, key32, &ptx_clen, &bypass);
+            if (bypass) {
+                has_cache = 0;
+            } else if (ptx_cached) {
+                int jit_hit = 0;
+                if (pc_load_ptx_with_cubin_cache(ptx_cached, ptx_clen, 1, module, &jit_hit) == PC_OK) {
+                    free(ptx_cached);
+                    g.last_compiled_arch = g.major * 100 + g.minor * 10;
+                    double elapsed_s = pc_now() - began;
+                    pc_record_compile_telemetry(1, elapsed_s * 1000.0, workers);
+                    if (seconds) *seconds = elapsed_s;
+                    return PC_OK;
+                }
                 free(ptx_cached);
-                g.last_compiled_arch = g.major * 100 + g.minor * 10;
-                double elapsed_s = pc_now() - began;
-                pc_record_compile_telemetry(1, elapsed_s * 1000.0, workers);
-                if (seconds) *seconds = elapsed_s;
-                return PC_OK;
             }
-            free(ptx_cached);
         }
     }
 
@@ -1621,11 +2130,29 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     int linked_cubin = 0;
     if (has_cache && g.cuLinkCreate && g.cuLinkAddData && g.cuLinkComplete && g.cuLinkDestroy) {
         void *lstate = NULL;
-        if (g.cuLinkCreate(0, NULL, NULL, &lstate) == 0 && lstate) {
+        int audit = pc_spill_audit_enabled();
+        const size_t log_cap = audit ? 262144u : 0u;
+        char *info_log = audit ? (char *)calloc(1, log_cap) : NULL;
+        int opts[3] = { 3, 4, 12 };
+        void *vals[3] = { info_log, (void *)(uintptr_t)(log_cap > 0 ? log_cap - 1u : 0u), (void *)(uintptr_t)1u };
+        unsigned nopts = info_log ? 3u : 0u;
+        if (g.cuLinkCreate(nopts, info_log ? opts : NULL, info_log ? vals : NULL, &lstate) == 0 && lstate) {
             if (g.cuLinkAddData(lstate, 1, (void *)ptx, raw_ptx_len + 1, "module.ptx", 0, NULL, NULL) == 0) {
                 void *cubin_out = NULL;
                 size_t cubin_sz = 0;
                 if (g.cuLinkComplete(lstate, &cubin_out, &cubin_sz) == 0 && cubin_out && cubin_sz > 0) {
+                    PcStatus vst = PC_OK;
+                    if (info_log && info_log[0] && strstr(info_log, "Compiling entry function '") != NULL) {
+                        vst = pc_verify_ptxas_log_zero_spill(info_log, strlen(info_log),
+                                                             pc_strict_spill_gate_enabled(), NULL);
+                    }
+                    if (vst != PC_OK) {
+                        g.cuLinkDestroy(lstate);
+                        free(info_log);
+                        free(ptx);
+                        pc_compile_serial_leave(workers);
+                        return vst;
+                    }
                     if (g.cuModuleLoadDataEx(module, cubin_out, 0, NULL, NULL) == 0) {
                         pc_kc_write_atomic(cubin_cache, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, cubin_out, cubin_sz);
                         linked_cubin = 1;
@@ -1635,6 +2162,7 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
             }
             g.cuLinkDestroy(lstate);
         }
+        free(info_log);
     }
     if (!linked_cubin) {
         int jit_hit = 0;

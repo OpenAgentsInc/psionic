@@ -30,6 +30,8 @@ run_pure_verifier_trust_gate() {
         psionic/lib/tensor-manifest-pq.coax
         psionic/lib/qwen4/gguf-admit.coax
         psionic/lib/qwen4/constrained-decode.coax
+        psionic/lib/cache-security.coax
+        psionic/lib/kernel-spill-policy.coax
     )
     local pv_unit pv_json
     for pv_unit in "${pv_units[@]}"; do
@@ -69,15 +71,25 @@ if [[ ${#only[@]} -eq 1 && ${only[0]} == ref-of ]]; then
     COAX="$coax" psionic/tests/check_ref_of_qwen4_nemochonk.sh
     exit 0
 fi
+if [[ ${#only[@]} -eq 1 && ( ${only[0]} == spill-gate || ${only[0]} == pbd07 ) ]]; then
+    run_pure_verifier_trust_gate
+    "$coax" test psionic/lib/kernel-spill-policy.coax --library --pkg coax=coax/lib
+    "$coax" test psionic/lib/kernel-spill-policy.coax --library --pkg coax=coax/lib --release
+    "$coax" mutate psionic/lib/kernel-spill-policy.coax --library --pkg coax=coax/lib --root-only --jobs "$jobs"
+    COAX="$coax" psionic/tests/test_spill_gate_pbd07.sh
+    COAX="$coax" psionic/tests/test_kernel_cache_syb07.sh
+    exit 0
+fi
 if [[ ${#only[@]} -eq 0 ]]; then
     run_pure_verifier_trust_gate
     COAX="$coax" psionic/tests/check_stack_bounds.sh
+    COAX="$coax" psionic/tests/test_spill_gate_pbd07.sh
 else
     pv_hit=0
     for pv_item in "${only[@]}"; do
         pv_norm=${pv_item%.coax}; pv_norm=${pv_norm#psionic/lib/}
         case "$pv_norm" in
-            pure-trust|pure-verifier-trust|tensor-manifest|tensor-manifest-pq|gguf-admit|qwen4/gguf-admit|constrained-decode|qwen4/constrained-decode|qwen4)
+            pure-trust|pure-verifier-trust|tensor-manifest|tensor-manifest-pq|gguf-admit|qwen4/gguf-admit|constrained-decode|qwen4/constrained-decode|qwen4|cache-security|kernel-spill-policy)
                 pv_hit=1 ;;
         esac
     done
@@ -508,7 +520,7 @@ python3 -I psionic/tests/mammoth_reference_fixture.py
 python3 -I psionic/tests/mammoth_reference_fixture.py --check-output psionic/fixtures/models/mammoth/psionic-reference.txt
 python3 -I psionic/tests/session_fixture.py
 "$text_python" -I psionic/tests/prepare_oracle.py --header > "$out/prepare-golden.h"
-coax_units=(stats-moments running-stats incremental/policy incremental/voice pytorch-audit fit-policy module-pool device/training-dense device/training-dense-kernels module-residual residual-policy residual-mlp-policy module-cnn cnn-policy module-train data/mnist mnist-policy trace-machine exec-call-decode-policy replay next-token next-token-schema next-token-trie spectral exact-memory hull-memory soft-memory relu-arith gate-graph compiler-harness interpreter-weights weight-module training-rows loop onnx onnx-write shadow students core-interface kernel-search device/norm-search device/cooperate device/admit device/mxfp4-mma device/mxfp4-mma-plan device/int8-kernels device/int8-device device/fuse-kernels device/fuse autodiff harmony/admission harmony/messages gptoss-math gptoss-attention tiled-attention device/tiled-attention-kernels device/tiled-attention-plan device/delta-chunks-kernels device/delta-chunks-plan latent-attention sparse-attention draft-head draft-length draft-length-run delta-chunks ssm nemotron-h nemotron-model nemotron-tokens nemotron-lightning mistral-small devstral moe mxfp4 fp8 fp8-file int8-products quantized kquant fast-encoder distill learn tabular tape diagnose acquire gridworld post-train distill-mammoth route agent-escalate cross-state-proj threshold calibrate drift noise verdict suite settings search distance env judge evolve tensor tensor-view tensor-ops-backward ops-contract ops model-io/weights text attention delta qwen-attention qwen-matvec qwen-block qwen-linear-layer qwen-full-layer qwen-decision qwen-prefix qwen-model qwen-tokens qwen-rope qwen-request decision-models decision-prepare decision-session decision-answer decision-plan readout model-io/access model-io/layer-map model-io/model-map model-io/rank5-bundle decision-calibration decision-json decision-quality serve-request serve-engine serve-run serve-capability serve-client serve-batch serve-pages l3-cache oaci oaci-kem oaci-sign oaci-blind-route cache-security qwen4/prefix-lru qwen4/ngram-ast-draft serve-route serve-rollout serve-split serve-fault serve-saved serve-price serve-meter bench bench-wire pylon/template pylon/relays pylon/beacon pylon/decision pylon/queue pylon/selfcheck fleet/policy fleet/dlb-route fleet/protocol fleet/service fleet/discovery game/decision mesh/selection mesh/opening mesh/witness mesh/binding mesh/receipt mesh/compare mesh/totals mesh/pool-wire mesh/pool-bundle mesh/pool-policy mesh/pool-input-policy mesh/hybrid-split-moa pose motion-token motionbricks motion-verse data/split data/feed pixels pixels-ir see radio conformer tdt parakeet parakeet/plan parakeet/model-policy parakeet/model-chunks parakeet/front-plan parakeet/front parakeet/text parakeet/file parakeet/parallel-plan parakeet/vocab parakeet/rescore listen speak voice-pipeline voice-steer ministral minitron ministral-decode image-codec diffusion observe observe-contracts cosmos module compiled-backward field radiance fourier darcy sphere domino peer/policy peer/link peer/audit peer/audit-run peer/pay peer/meshllm residency roofline comparator throughput-gate speculation-gate gptoss/device-verify gptoss/device-sample gptoss/device-step gptoss/device-batch gptoss/device-choice device-tools cores startup transformer/train transformer/patch transformer/budget transformer/budget-train trainer trainer-models trainer-module train-compare trainer-compiled transformer/train-kernels transformer/gpu-train nanochat/pretrain nanochat/continue nanochat/sft nanochat/prefer nanochat/rollouts harness/loop harness/log harness/tools harness/sandbox harness/program harness/candidates transformer/profile-kernels transformer/train-profile transformer/device-group shard data-parallel fully-sharded tensor-parallel tensor-parallel-run stage-plan stage-run stage-package boundary-codec place stage-life peer/trust expert-mesh expert-stream large4-mesh chonk-mesh)
+coax_units=(stats-moments running-stats kernel-spill-policy incremental/policy incremental/voice pytorch-audit fit-policy module-pool device/training-dense device/training-dense-kernels module-residual residual-policy residual-mlp-policy module-cnn cnn-policy module-train data/mnist mnist-policy trace-machine exec-call-decode-policy replay next-token next-token-schema next-token-trie spectral exact-memory hull-memory soft-memory relu-arith gate-graph compiler-harness interpreter-weights weight-module training-rows loop onnx onnx-write shadow students core-interface kernel-search device/norm-search device/cooperate device/admit device/mxfp4-mma device/mxfp4-mma-plan device/int8-kernels device/int8-device device/fuse-kernels device/fuse autodiff harmony/admission harmony/messages gptoss-math gptoss-attention tiled-attention device/tiled-attention-kernels device/tiled-attention-plan device/delta-chunks-kernels device/delta-chunks-plan latent-attention sparse-attention draft-head draft-length draft-length-run delta-chunks ssm nemotron-h nemotron-model nemotron-tokens nemotron-lightning mistral-small devstral moe mxfp4 fp8 fp8-file int8-products quantized kquant fast-encoder distill learn tabular tape diagnose acquire gridworld post-train distill-mammoth route agent-escalate cross-state-proj threshold calibrate drift noise verdict suite settings search distance env judge evolve tensor tensor-view tensor-ops-backward ops-contract ops model-io/weights text attention delta qwen-attention qwen-matvec qwen-block qwen-linear-layer qwen-full-layer qwen-decision qwen-prefix qwen-model qwen-tokens qwen-rope qwen-request decision-models decision-prepare decision-session decision-answer decision-plan readout model-io/access model-io/layer-map model-io/model-map model-io/rank5-bundle decision-calibration decision-json decision-quality serve-request serve-engine serve-run serve-capability serve-client serve-batch serve-pages l3-cache oaci oaci-kem oaci-sign oaci-blind-route cache-security qwen4/prefix-lru qwen4/ngram-ast-draft serve-route serve-rollout serve-split serve-fault serve-saved serve-price serve-meter bench bench-wire pylon/template pylon/relays pylon/beacon pylon/decision pylon/queue pylon/selfcheck fleet/policy fleet/dlb-route fleet/protocol fleet/service fleet/discovery game/decision mesh/selection mesh/opening mesh/witness mesh/binding mesh/receipt mesh/compare mesh/totals mesh/pool-wire mesh/pool-bundle mesh/pool-policy mesh/pool-input-policy mesh/hybrid-split-moa pose motion-token motionbricks motion-verse data/split data/feed pixels pixels-ir see radio conformer tdt parakeet parakeet/plan parakeet/model-policy parakeet/model-chunks parakeet/front-plan parakeet/front parakeet/text parakeet/file parakeet/parallel-plan parakeet/vocab parakeet/rescore listen speak voice-pipeline voice-steer ministral minitron ministral-decode image-codec diffusion observe observe-contracts cosmos module compiled-backward field radiance fourier darcy sphere domino peer/policy peer/link peer/audit peer/audit-run peer/pay peer/meshllm residency roofline comparator throughput-gate speculation-gate gptoss/device-verify gptoss/device-sample gptoss/device-step gptoss/device-batch gptoss/device-choice device-tools cores startup transformer/train transformer/patch transformer/budget transformer/budget-train trainer trainer-models trainer-module train-compare trainer-compiled transformer/train-kernels transformer/gpu-train nanochat/pretrain nanochat/continue nanochat/sft nanochat/prefer nanochat/rollouts harness/loop harness/log harness/tools harness/sandbox harness/program harness/candidates transformer/profile-kernels transformer/train-profile transformer/device-group shard data-parallel fully-sharded tensor-parallel tensor-parallel-run stage-plan stage-run stage-package boundary-codec place stage-life peer/trust expert-mesh expert-stream large4-mesh chonk-mesh)
 native_units=(exact-memory soft-memory gate-graph compiler-harness harmony gptoss-attention moe mxfp4 learn tabular tape route threshold calibrate drift noise verdict suite settings search tensor tensor-view tensor-ops ops weights text attention delta qwen-attention qwen-matvec qwen-block qwen-linear-layer qwen-full-layer qwen-decision qwen-prefix qwen-model qwen-tokens qwen-rope qwen-request decision-models decision-prepare decision-session decision-answer decision-plan readout rank5 rank5-bundle access layer-map model-map decision-calibration decision-json decision-quality)
 native_source() {
     case "$1" in
@@ -711,7 +723,7 @@ export coax cc out
 # Coax checks in both profiles, in parallel across units.
 for unit in "${selected_coax[@]+"${selected_coax[@]}"}"; do
     library_flag=()
-    if [[ $unit == incremental/* || $unit == stats-moments || $unit == running-stats ]]; then library_flag=(--library); fi
+    if [[ $unit == incremental/* || $unit == stats-moments || $unit == running-stats || $unit == kernel-spill-policy ]]; then library_flag=(--library); fi
     printf '"$coax" test %q %s\n' "psionic/lib/$unit.coax" "${library_flag[*]}"
     printf '"$coax" test %q --release %s\n' "psionic/lib/$unit.coax" "${library_flag[*]}"
     # harness/candidates keeps its held-out expectations and its Wilson comparison with chapter 246 in psionic/tests, so its example does not run them.
@@ -720,9 +732,10 @@ done | run_parallel coax
 phase "Coax debug/release checks"
 # Mutation: one unit at a time, each using every job.
 for unit in "${selected_coax[@]+"${selected_coax[@]}"}"; do
-    if [[ $unit == stats-moments || $unit == running-stats ]];then
+    if [[ $unit == stats-moments || $unit == running-stats || $unit == kernel-spill-policy ]];then
         "$coax" mutate "psionic/lib/$unit.coax" --library --root-only --jobs "$jobs"
         if [[ $unit == running-stats ]];then coax/web/tool.sh psionic/tests/check-running-stats.coax native;fi
+        if [[ $unit == kernel-spill-policy ]];then COAX="$coax" psionic/tests/test_spill_gate_pbd07.sh;fi
         continue
     fi
     # Standalone streaming authorities have no program entry point. Their

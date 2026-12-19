@@ -1356,3 +1356,132 @@ cs_kcache_verify_entry :: (
   hdr[pos] ^= cast(u8)(1 << cast(u32) bit);
   #assert !cs_kcache_verify_entry(2, 3, 9, 987654321, key[..], hdr[..], 2048, psha[..]);
 }
+
+// ---------------------------------------------------------------------------
+// PBD-07 (#1291): Bounded 120s Fail-Open PSKCACH1 Lock & I/O Watchdog Policy
+// ---------------------------------------------------------------------------
+
+CS_KCACHE_DEFAULT_TIMEOUT_MS :: 120000;
+CS_KCACHE_MAX_TIMEOUT_MS     :: 600000;
+CS_KCACHE_MAX_BACKOFF_SHIFT  :: 6; // 1 << 6 == 64 ms cap
+
+CS_KCACHE_LOCK_ACQUIRED      :: 0;
+CS_KCACHE_LOCK_RETRY         :: 1;
+CS_KCACHE_LOCK_FAIL_OPEN     :: 2;
+
+CS_KCACHE_ERR_NONE           :: 0;
+CS_KCACHE_ERR_WOULDBLOCK     :: 1;
+CS_KCACHE_ERR_INTR           :: 2;
+CS_KCACHE_ERR_IO_OR_SPACE    :: 3;
+
+#test "PBD-07 PSKCACH1 bounded 120s lock timeout and fail-open watchdog policy" {
+  #assert cs_kcache_clamp_timeout_ms(-100)   == 120000;
+  #assert cs_kcache_clamp_timeout_ms(-1)     == 120000;
+  #assert cs_kcache_clamp_timeout_ms(0)      == 120000;
+  #assert cs_kcache_clamp_timeout_ms(1)      == 1;
+  #assert cs_kcache_clamp_timeout_ms(500)    == 500;
+  #assert cs_kcache_clamp_timeout_ms(120000) == 120000;
+  #assert cs_kcache_clamp_timeout_ms(599999) == 599999;
+  #assert cs_kcache_clamp_timeout_ms(600000) == 600000;
+  #assert cs_kcache_clamp_timeout_ms(600001) == 600000;
+
+  slp: [1] int;
+  slp[0] = 99;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_NONE, 0, 500, 0, slp[..]) == CS_KCACHE_LOCK_ACQUIRED && slp[0] == 0;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_NONE, 500, 500, 4, slp[..]) == CS_KCACHE_LOCK_ACQUIRED && slp[0] == 0;
+
+  // Immediate fail-open on EIO / EROFS / ENOSPC / unknown error codes even at elapsed=0
+  slp[0] = 77;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_IO_OR_SPACE, 0, 120000, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  slp[0] = 77;
+  #assert cs_kcache_lock_step(-1, 0, 120000, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  slp[0] = 77;
+  #assert cs_kcache_lock_step(4, 0, 120000, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+
+  // EINTR retries immediately with 0 ms sleep before deadline, fails open at deadline
+  slp[0] = 55;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_INTR, 499, 500, 3, slp[..]) == CS_KCACHE_LOCK_RETRY && slp[0] == 0;
+  slp[0] = 55;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_INTR, 500, 500, 3, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+
+  // Exponential backoff schedule: 1, 2, 4, 8, 16, 32, 64, 64 ms
+  want_b := [8] int.[1, 2, 4, 8, 16, 32, 64, 64];
+  for a: 0..<8 {
+    #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 0, 500, a, slp[..]) == CS_KCACHE_LOCK_RETRY;
+    #assert slp[0] == want_b[a];
+  }
+
+  // Remaining-budget clamp and exact deadline boundary (499 vs 500, 119999 vs 120000)
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 490, 500, 6, slp[..]) == CS_KCACHE_LOCK_RETRY && slp[0] == 10;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 499, 500, 6, slp[..]) == CS_KCACHE_LOCK_RETRY && slp[0] == 1;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 500, 500, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 501, 500, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 119999, 0, 2, slp[..]) == CS_KCACHE_LOCK_RETRY && slp[0] == 1;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 120000, 0, 2, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+
+  // Invalid negative elapsed/attempt or wrong slice length fails open safely
+  big_slp: [2] int;
+  big_slp[0] = 42;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, -1, 500, 0, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 0, 500, -1, slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 0, 500, 0, slp[0..<0]) == CS_KCACHE_LOCK_FAIL_OPEN;
+  #assert cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, 0, 500, 0, big_slp[..]) == CS_KCACHE_LOCK_FAIL_OPEN;
+}
+
+#forall "PBD-07 lock backoff never overshoots remaining timeout budget" elapsed: 0..<550, attempt: 0..<10 {
+  slp: [1] int;
+  rc := cs_kcache_lock_step(CS_KCACHE_ERR_WOULDBLOCK, elapsed, 500, attempt, slp[..]);
+  if elapsed >= 500 {
+    #assert rc == CS_KCACHE_LOCK_FAIL_OPEN && slp[0] == 0;
+  } else {
+    #assert rc == CS_KCACHE_LOCK_RETRY && slp[0] >= 1 && slp[0] <= 64 && elapsed + slp[0] <= 500;
+  }
+}
+
+cs_kcache_clamp_timeout_ms :: (requested_ms: int) -> int
+  #export_c
+  #pure
+  #ensures(result >= 1 && result <= CS_KCACHE_MAX_TIMEOUT_MS)
+{
+  if requested_ms <= 0 { return CS_KCACHE_DEFAULT_TIMEOUT_MS; }
+  if requested_ms < CS_KCACHE_MAX_TIMEOUT_MS { return requested_ms; } // mutant: equivalent (at requested_ms == CS_KCACHE_MAX_TIMEOUT_MS both branches return CS_KCACHE_MAX_TIMEOUT_MS)
+  return CS_KCACHE_MAX_TIMEOUT_MS;
+}
+
+cs_kcache_lock_step :: (
+  err_kind: int,
+  elapsed_ms: int,
+  requested_timeout_ms: int,
+  attempt: int,
+  out_sleep_ms: [] int
+) -> int
+  #export_c
+  #effects(all)
+  #ensures(result >= CS_KCACHE_LOCK_ACQUIRED && result <= CS_KCACHE_LOCK_FAIL_OPEN)
+{
+  if out_sleep_ms.count != 1 {
+    return CS_KCACHE_LOCK_FAIL_OPEN;
+  }
+  out_sleep_ms[0] = 0;
+  if elapsed_ms < 0 || attempt < 0 {
+    return CS_KCACHE_LOCK_FAIL_OPEN;
+  }
+  if err_kind == CS_KCACHE_ERR_NONE {
+    return CS_KCACHE_LOCK_ACQUIRED;
+  }
+  if err_kind != CS_KCACHE_ERR_WOULDBLOCK && err_kind != CS_KCACHE_ERR_INTR {
+    return CS_KCACHE_LOCK_FAIL_OPEN;
+  }
+  limit_ms := cs_kcache_clamp_timeout_ms(requested_timeout_ms);
+  if elapsed_ms >= limit_ms {
+    return CS_KCACHE_LOCK_FAIL_OPEN;
+  }
+  if err_kind == CS_KCACHE_ERR_INTR {
+    return CS_KCACHE_LOCK_RETRY;
+  }
+  shift := ifx attempt < CS_KCACHE_MAX_BACKOFF_SHIFT then attempt else CS_KCACHE_MAX_BACKOFF_SHIFT; // mutant: equivalent (at attempt == CS_KCACHE_MAX_BACKOFF_SHIFT both branches select CS_KCACHE_MAX_BACKOFF_SHIFT)
+  backed_ms := cast(int)(1 << cast(u32) shift);
+  rem_ms := limit_ms - elapsed_ms;
+  out_sleep_ms[0] = ifx backed_ms < rem_ms then backed_ms else rem_ms; // mutant: equivalent (at backed_ms == rem_ms both branches yield rem_ms)
+  return CS_KCACHE_LOCK_RETRY;
+}

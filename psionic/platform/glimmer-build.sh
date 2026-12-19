@@ -71,6 +71,7 @@ gl_bundle="$out/obj/glimmer-coax-bundle.coax"
 cat > "$gl_bundle" <<EOF
 #load "$repo/psionic/lib/glimmer/config.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
+#load "$repo/psionic/lib/kernel-spill-policy.coax";
 EOF
 
 pids=()
@@ -79,7 +80,8 @@ psionic_coax_header "$coax" "$gl_bundle" "${coax_pkg[@]}" -o "$out/obj/glimmer-c
 psionic_coax_emit "$out/glimmer-config.notes.jsonl" "$coax" lib "$gl_bundle" "${coax_pkg[@]}" --release -o "$out/obj/glimmer-config.o" & pids+=($!)
 psionic_coax_trust "$out/psionic-glimmer-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
   "$repo/psionic/lib/glimmer/config.coax" \
-  "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" & pids+=($!)
+  "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
+  "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then

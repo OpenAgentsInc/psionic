@@ -69,6 +69,7 @@ psionic_coax_trust "$out/psionic-inkling-serve.trust.json" "$coax" "${coax_pkg[@
   "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
   "$repo/psionic/lib/qwen4/tool-parse.coax" \
   "$repo/psionic/lib/roofline-ceiling.coax" \
+  "$repo/psionic/lib/kernel-spill-policy.coax" \
   "$repo/psionic/lib/batch-coax.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 psionic_copy_trust_receipt "$out/psionic-inkling-serve.trust.json" "$out/psionic-inkling-cli.trust.json"

@@ -146,10 +146,12 @@ if [[ "$ptx_bundle" != "0" ]]; then
   if [[ -n "$nvrtc_so" && -n "$ptxas_bin" ]]; then
     nvrtc_dir="$(dirname "$nvrtc_so")"
     LD_LIBRARY_PATH="${nvrtc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    python3 - "$out/glimmer-kernels-cuda.cu" "$out/glimmer-kernels-cuda.ptxb" "$nvrtc_so" "$ptxas_bin" "${SM_ARCHS:-80,86,89,90,100,103,120}" "${SM_ARCHS:+1}" << 'PY'
-import ctypes, hashlib, os, struct, subprocess, sys, tempfile
+    python3 - "$out/glimmer-kernels-cuda.cu" "$out/glimmer-kernels-cuda.ptxb" "$nvrtc_so" "$ptxas_bin" "${SM_ARCHS:-80,86,89,90,100,103,120}" "${SM_ARCHS:+1}" "$repo/psionic/lib/kernel-spill-policy.coax" << 'PY'
+import ctypes, hashlib, os, re, struct, subprocess, sys, tempfile
 
-cu_path, out_path, nvrtc_so, ptxas_bin, sm_csv, explicit_sms = sys.argv[1:7]
+cu_path, out_path, nvrtc_so, ptxas_bin, sm_csv, explicit_sms, policy_path = sys.argv[1:8]
+waivers = {m.group(1): int(m.group(2)) for m in re.finditer(r'allow_spill\("([^"]+)",\s*(\d+),\s*"([^"]+)"\)', open(policy_path, "r", encoding="utf-8").read()) if m.group(3).strip()}
+strict_gate = os.environ.get("PSIONIC_STRICT_SPILL_GATE", "") in ("1", "true", "yes", "on") or os.environ.get("PSIONIC_ASSERT_ZERO_SPILL", "") in ("1", "true", "yes", "on")
 sms = [int(x.strip()) for x in sm_csv.split(",") if x.strip()]
 nvrtc = ctypes.CDLL(nvrtc_so)
 src = open(cu_path, "rb").read()
@@ -186,12 +188,34 @@ with tempfile.TemporaryDirectory() as td:
         ptx_file = os.path.join(td, f"sm_{sm}.ptx")
         cubin_file = os.path.join(td, f"sm_{sm}.cubin")
         open(ptx_file, "wb").write(ptx_bytes)
-        pr = subprocess.run([ptxas_bin, f"-arch=sm_{sm}", ptx_file, "-o", cubin_file], capture_output=True)
+        pr = subprocess.run([ptxas_bin, "-v", f"-arch=sm_{sm}", ptx_file, "-o", cubin_file], capture_output=True)
         if pr.returncode != 0:
             if explicit_sms:
                 sys.stderr.write(pr.stderr.decode("utf-8", "replace"))
                 raise SystemExit(f"ptxas failed for sm_{sm} (rc={pr.returncode})")
             continue
+        log_txt = (pr.stderr + pr.stdout).decode("utf-8", "replace")
+        cur_fn, regs, st, ss, sl, bad = None, 0, 0, 0, 0, []
+        def flush():
+            if cur_fn is None: return
+            eff = max(ss, sl, st) if strict_gate else max(ss, sl)
+            if eff > 0 and eff > waivers.get(cur_fn, 0):
+                bad.append(f"(kernel={cur_fn}, regs={regs}, spill_stores={ss}, spill_loads={sl}, stack_frame={st})")
+        for ln in log_txt.splitlines():
+            m_fn = re.search(r"Compiling entry function '([^']+)'", ln)
+            if m_fn:
+                flush()
+                cur_fn, regs, st, ss, sl = m_fn.group(1), 0, 0, 0, 0
+            elif cur_fn is not None:
+                m_sp = re.search(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", ln)
+                if m_sp:
+                    st += int(m_sp.group(1)); ss += int(m_sp.group(2)); sl += int(m_sp.group(3))
+                m_rg = re.search(r"Used\s+(\d+)\s+registers", ln)
+                if m_rg:
+                    regs = int(m_rg.group(1))
+        flush()
+        if bad:
+            raise SystemExit(f"zero-spill gate failed on sm_{sm}: " + "; ".join(bad))
         cubin_bytes = open(cubin_file, "rb").read()
         items.append((1, sm, cubin_bytes, hashlib.sha256(cubin_bytes).digest()))
         items.append((0, sm, ptx_bytes, hashlib.sha256(ptx_bytes).digest()))

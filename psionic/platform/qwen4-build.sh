@@ -83,6 +83,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/gguf-inspect.coax";
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
+#load "$repo/psionic/lib/kernel-spill-policy.coax";
 #load "$repo/psionic/lib/l3-cache.coax";
 #load "$repo/psionic/lib/model-defaults.coax";
 #load "$repo/psionic/lib/vision-cache.coax";
@@ -111,6 +112,7 @@ psionic_coax_trust "$out/psionic-qwen4-serve.trust.json" "$coax" "${coax_pkg[@]}
   "$repo/psionic/lib/qwen4/constrained-decode.coax" \
   "$repo/psionic/lib/http-guard.coax" \
   "$repo/psionic/lib/cache-security.coax" \
+  "$repo/psionic/lib/kernel-spill-policy.coax" \
   "$repo/psionic/lib/oaci.coax" \
   "$repo/psionic/lib/tensor-manifest-pq.coax" \
   "$repo/psionic/lib/batch-coax.coax" \

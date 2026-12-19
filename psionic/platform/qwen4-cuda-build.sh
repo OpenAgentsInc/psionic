@@ -180,10 +180,36 @@ build_ptx_bundle_nvrtc() {
   local nvrtc_dir
   nvrtc_dir="$(dirname "$nvrtc_so")"
   LD_LIBRARY_PATH="${nvrtc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  python3 - "$cu_in" "$bundle_out" "$nvrtc_so" "$ptxas_bin" "${CUBIN_ARCHES:-75 80 86 89 90 100 103 120}" "${PTX_ARCHES-75}" << 'PY'
-import concurrent.futures, ctypes, hashlib, os, struct, subprocess, sys, tempfile
+  python3 - "$cu_in" "$bundle_out" "$nvrtc_so" "$ptxas_bin" "${CUBIN_ARCHES:-75 80 86 89 90 100 103 120}" "${PTX_ARCHES-75}" "$repo/psionic/lib/kernel-spill-policy.coax" << 'PY'
+import concurrent.futures, ctypes, hashlib, os, re, struct, subprocess, sys, tempfile
 
-cu_path, out_path, nvrtc_so, ptxas_bin, cubin_req, ptx_req = sys.argv[1:7]
+cu_path, out_path, nvrtc_so, ptxas_bin, cubin_req, ptx_req, policy_path = sys.argv[1:8]
+waivers = {m.group(1): int(m.group(2)) for m in re.finditer(r'allow_spill\("([^"]+)",\s*(\d+),\s*"([^"]+)"\)', open(policy_path, "r", encoding="utf-8").read()) if m.group(3).strip()}
+strict_gate = os.environ.get("PSIONIC_STRICT_SPILL_GATE", "") in ("1", "true", "yes", "on") or os.environ.get("PSIONIC_ASSERT_ZERO_SPILL", "") in ("1", "true", "yes", "on")
+
+def check_ptxas_log(arch_label, txt):
+    cur_fn, regs, st, ss, sl = None, 0, 0, 0, 0
+    bad = []
+    def flush():
+        if cur_fn is None: return
+        eff = max(ss, sl, st) if strict_gate else max(ss, sl)
+        if eff > 0 and eff > waivers.get(cur_fn, 0):
+            bad.append(f"(kernel={cur_fn}, regs={regs}, spill_stores={ss}, spill_loads={sl}, stack_frame={st})")
+    for ln in txt.splitlines():
+        m_fn = re.search(r"Compiling entry function '([^']+)'", ln)
+        if m_fn:
+            flush()
+            cur_fn, regs, st, ss, sl = m_fn.group(1), 0, 0, 0, 0
+        elif cur_fn is not None:
+            m_sp = re.search(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", ln)
+            if m_sp:
+                st += int(m_sp.group(1)); ss += int(m_sp.group(2)); sl += int(m_sp.group(3))
+            m_rg = re.search(r"Used\s+(\d+)\s+registers", ln)
+            if m_rg:
+                regs = int(m_rg.group(1))
+    flush()
+    if bad:
+        raise SystemExit(f"zero-spill gate failed on {arch_label}: " + "; ".join(bad))
 cubin_sms = [int(x) for x in cubin_req.replace(",", " ").split() if x.strip()]
 ptx_sms = [] if ptx_req == "none" else [int(x) for x in ptx_req.replace(",", " ").split() if x.strip()]
 all_sms = sorted(set(cubin_sms) | set(ptx_sms))
@@ -214,8 +240,9 @@ def build_one_sm(args):
         pf = os.path.join(td, f"sm_{sm}.ptx")
         cf = os.path.join(td, f"sm_{sm}.cubin")
         open(pf, "wb").write(ptx_bytes)
-        r = subprocess.run([ptxas_bin, f"-arch=sm_{sm}", pf, "-o", cf], capture_output=True)
+        r = subprocess.run([ptxas_bin, "-v", f"-arch=sm_{sm}", pf, "-o", cf], capture_output=True)
         if r.returncode == 0:
+            check_ptxas_log(f"sm_{sm}", (r.stderr + r.stdout).decode("utf-8", "replace"))
             cb = open(cf, "rb").read()
             out.append((1, sm, cb, hashlib.sha256(cb).digest()))
     if need_ptx:
@@ -11914,6 +11941,37 @@ PY
     echo "qwen4-cuda-build.sh: nvcc CUBIN/PTX compilation failed" >&2
     exit 1
   fi
+  python3 - "$repo/psionic/lib/kernel-spill-policy.coax" "$out/obj"/ptxas-sm*.log << 'PY'
+import os, re, sys
+policy_path = sys.argv[1]
+waivers = {m.group(1): int(m.group(2)) for m in re.finditer(r'allow_spill\("([^"]+)",\s*(\d+),\s*"([^"]+)"\)', open(policy_path, "r", encoding="utf-8").read()) if m.group(3).strip()}
+strict_gate = os.environ.get("PSIONIC_STRICT_SPILL_GATE", "") in ("1", "true", "yes", "on") or os.environ.get("PSIONIC_ASSERT_ZERO_SPILL", "") in ("1", "true", "yes", "on")
+for lp in sys.argv[2:]:
+    if not os.path.isfile(lp): continue
+    txt = open(lp, "r", encoding="utf-8", errors="replace").read()
+    cur_fn, regs, st, ss, sl = None, 0, 0, 0, 0
+    bad = []
+    def flush():
+        if cur_fn is None: return
+        eff = max(ss, sl, st) if strict_gate else max(ss, sl)
+        if eff > 0 and eff > waivers.get(cur_fn, 0):
+            bad.append(f"(kernel={cur_fn}, regs={regs}, spill_stores={ss}, spill_loads={sl}, stack_frame={st})")
+    for ln in txt.splitlines():
+        m_fn = re.search(r"Compiling entry function '([^']+)'", ln)
+        if m_fn:
+            flush()
+            cur_fn, regs, st, ss, sl = m_fn.group(1), 0, 0, 0, 0
+        elif cur_fn is not None:
+            m_sp = re.search(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", ln)
+            if m_sp:
+                st += int(m_sp.group(1)); ss += int(m_sp.group(2)); sl += int(m_sp.group(3))
+            m_rg = re.search(r"Used\s+(\d+)\s+registers", ln)
+            if m_rg:
+                regs = int(m_rg.group(1))
+    flush()
+    if bad:
+        raise SystemExit(f"zero-spill gate failed in {lp}: " + "; ".join(bad))
+PY
 
   python3 - "$bundle_out" "${bundle_args[@]}" << 'PY'
 import hashlib, os, struct, sys
@@ -12002,6 +12060,7 @@ else
 #load "$repo/psionic/lib/gguf-inspect.coax";
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
+#load "$repo/psionic/lib/kernel-spill-policy.coax";
 #load "$repo/psionic/lib/l3-cache.coax";
 #load "$repo/psionic/lib/model-defaults.coax";
 #load "$repo/psionic/lib/vision-cache.coax";
@@ -12029,6 +12088,7 @@ EOF
     "$repo/psionic/lib/qwen4/constrained-decode.coax" \
     "$repo/psionic/lib/http-guard.coax" \
     "$repo/psionic/lib/cache-security.coax" \
+    "$repo/psionic/lib/kernel-spill-policy.coax" \
     "$repo/psionic/lib/oaci.coax" \
     "$repo/psionic/lib/tensor-manifest-pq.coax" \
     "$repo/psionic/lib/roofline-ceiling.coax" \

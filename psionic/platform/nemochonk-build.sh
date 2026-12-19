@@ -71,7 +71,9 @@ pids=()
 { printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/nemochonk-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/nemochonk/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/nemochonk-kernels.metal" & pids+=($!)
 psionic_coax_header "$coax" "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" -o "$out/obj/nemochonk-config-gen.h" & pids+=($!)
 psionic_coax_emit "$out/nemochonk-config.notes.jsonl" "$coax" lib "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release -o "$out/obj/nemochonk-config.o" & pids+=($!)
-psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/nemochonk/config.coax" & pids+=($!)
+psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  "$repo/psionic/lib/nemochonk/config.coax" \
+  "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then

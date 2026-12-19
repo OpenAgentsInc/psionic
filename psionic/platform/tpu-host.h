@@ -265,6 +265,9 @@ int    pt_last_kernel_cache_hit(void);
 double pt_last_compile_ms(void);
 int    pt_last_compile_workers(void);
 
+/* ---- PBD-07 (`psionic#1291`): Bounded 120s Fail-Open PSKCACH1 Cache Lock ---- */
+int    pt_cache_timeout_fallbacks(void);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in tpu-host.c: pt_serialize_compile_options (~12.8 KiB),

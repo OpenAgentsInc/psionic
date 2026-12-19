@@ -224,6 +224,30 @@ int    pm_last_kernel_cache_hit(void);
 double pm_last_compile_ms(void);
 int    pm_last_compile_workers(void);
 
+/* ---- PBD-07 (`psionic#1291`): Zero-Register-Spill Gate & Bounded 120s Cache Lock ---- */
+typedef struct {
+    int  total_kernels;
+    int  spilling_kernels;
+    int  waived_kernels;
+    int  unwaived_spilling_kernels;
+    int  max_regs;
+    int  max_threadgroup_mem_bytes;
+    int  min_max_threads_per_tg;
+    int  total_spill_stores_bytes;
+    int  total_spill_loads_bytes;
+    int  total_stack_frame_bytes;
+    int  first_bad_regs;
+    int  first_bad_spill_stores;
+    int  first_bad_spill_loads;
+    int  first_bad_stack_frame;
+    char first_bad_kernel[128];
+} PmSpillSummary;
+
+int      pm_cache_timeout_fallbacks(void);
+void     pm_get_spill_summary(PmSpillSummary *out);
+PmStatus pm_verify_archive_zero_spill(const void *archive_bytes, size_t archive_len,
+                                      int strict_gate, PmSpillSummary *out_summary);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in metal-host.m: pm_wait (~5.8 KiB),

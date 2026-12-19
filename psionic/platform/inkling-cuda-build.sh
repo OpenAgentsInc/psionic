@@ -11317,30 +11317,43 @@ PY
         local ptxas_log="$out/obj/inkling-ptxas-sm${check_sm}.log"
         "$ptxas_bin" -v --gpu-name="$gpu_arch" "$ptx_f" -o "$out/obj/inkling-kernels-sm${check_sm}.cubin" > "$ptxas_log" 2>&1
         rm -f "$out/obj/inkling-kernels-sm${check_sm}.cubin"
-        python3 - "$gpu_arch" "$ptxas_log" << 'PY'
+        python3 - "$gpu_arch" "$ptxas_log" "$repo/psionic/lib/kernel-spill-policy.coax" << 'PY'
 import re, sys
-arch, log_path = sys.argv[1], sys.argv[2]
+arch, log_path, policy_path = sys.argv[1], sys.argv[2], sys.argv[3]
+waivers = {m.group(1): int(m.group(2)) for m in re.finditer(r'allow_spill\("([^"]+)",\s*(\d+),\s*"([^"]+)"\)', open(policy_path, "r", encoding="utf-8").read()) if m.group(3).strip()}
 with open(log_path, "r", encoding="utf-8") as f:
     txt = f.read()
-cur_fn = "<unknown>"
+cur_fn = None
+regs, st, ss, sl = 0, 0, 0, 0
 bad = []
 n_kernels = 0
+def flush():
+    if cur_fn is None:
+        return
+    eff = max(ss, sl, st)
+    wmax = waivers.get(cur_fn, 0)
+    if ss != 0 or sl != 0 or (eff > 0 and eff > wmax):
+        bad.append(f"(kernel={cur_fn}, regs={regs}, spill_stores={ss}, spill_loads={sl}, stack_frame={st})")
 for ln in txt.splitlines():
     m_fn = re.search(r"Compiling entry function '([^']+)'", ln)
     if m_fn:
+        flush()
         cur_fn = m_fn.group(1)
+        regs, st, ss, sl = 0, 0, 0, 0
         n_kernels += 1
-    m_sp = re.search(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", ln)
-    if m_sp:
-        st, ss, sl = int(m_sp.group(1)), int(m_sp.group(2)), int(m_sp.group(3))
-        abi_frame_ok = (ss == 0 and sl == 0 and cur_fn in ("ink_dspark_kv_absorb", "ink_proj_mma", "ink_q8_mma"))
-        if ss != 0 or sl != 0 or (st != 0 and not abi_frame_ok):
-            bad.append(f"{cur_fn}: stack={st}B spill_stores={ss}B spill_loads={sl}B")
+    elif cur_fn is not None:
+        m_sp = re.search(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", ln)
+        if m_sp:
+            st += int(m_sp.group(1)); ss += int(m_sp.group(2)); sl += int(m_sp.group(3))
+        m_rg = re.search(r"Used\s+(\d+)\s+registers", ln)
+        if m_rg:
+            regs = int(m_rg.group(1))
+flush()
 if n_kernels == 0:
     raise SystemExit(f"ptxas ({arch}) produced 0 kernel entries in {log_path}")
 if bad:
-    raise SystemExit(f"ptxas ({arch}) non-zero stack/spills:\n  " + "\n  ".join(bad))
-print(f"ptxas {arch}: verified {n_kernels} kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads")
+    raise SystemExit(f"zero-spill gate failed on {arch}:\n  " + "\n  ".join(bad))
+print(f"ptxas {arch}: verified {n_kernels} kernels against kernel-spill-policy v1 (0 unwaived stack/spills)")
 PY
       fi
     done

@@ -218,6 +218,30 @@ int    pc_last_kernel_cache_hit(void);
 double pc_last_compile_ms(void);
 int    pc_last_compile_workers(void);
 
+/* ---- PBD-07 (`psionic#1291`): Zero-Register-Spill Gate & Bounded 120s Cache Lock ---- */
+typedef struct {
+    int  total_kernels;
+    int  spilling_kernels;
+    int  waived_kernels;
+    int  unwaived_spilling_kernels;
+    int  max_regs;
+    int  max_smem_bytes;
+    int  max_cmem_bytes;
+    int  total_spill_stores_bytes;
+    int  total_spill_loads_bytes;
+    int  total_stack_frame_bytes;
+    int  first_bad_regs;
+    int  first_bad_spill_stores;
+    int  first_bad_spill_loads;
+    int  first_bad_stack_frame;
+    char first_bad_kernel[128];
+} PcSpillSummary;
+
+int      pc_cache_timeout_fallbacks(void);
+void     pc_get_spill_summary(PcSpillSummary *out);
+PcStatus pc_verify_ptxas_log_zero_spill(const char *log_text, size_t log_len,
+                                        int strict_gate, PcSpillSummary *out_summary);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in cuda-host.c: load_nvrtc (~16.6 KiB), pc_capture_abort

@@ -2,6 +2,7 @@
    holds no ML arithmetic, sharding policy, or scheduling decisions — Coax owns
    placement, admission, and StableHLO emission in psionic/lib/tpu/). */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -1617,6 +1619,11 @@ static int      pt_g_last_cache_hit = 0;
 static double   pt_g_last_compile_ms = 0.0;
 static int      pt_g_last_compile_workers = 1;
 static uint32_t pt_g_kcache_tmp_seq = 0;
+static int      pt_g_cache_timeout_fallbacks = 0;
+
+int pt_cache_timeout_fallbacks(void) {
+    return __atomic_load_n(&pt_g_cache_timeout_fallbacks, __ATOMIC_RELAXED);
+}
 
 int pt_last_kernel_cache_hit(void) {
     pthread_mutex_lock(&pt_kcache_mu);
@@ -1958,6 +1965,120 @@ static int pt_kc_mkdir_p_0700(const char *dir) {
     return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 }
 
+#define PT_KC_DEFAULT_TIMEOUT_MS 120000LL
+#define PT_KC_MAX_TIMEOUT_MS     600000LL
+#define PT_KC_MAX_BACKOFF_SHIFT  6
+#define PT_KC_LOCK_ACQUIRED      0
+#define PT_KC_LOCK_RETRY         1
+#define PT_KC_LOCK_FAIL_OPEN     2
+#define PT_KC_ERR_NONE           0
+#define PT_KC_ERR_WOULDBLOCK     1
+#define PT_KC_ERR_INTR           2
+#define PT_KC_ERR_IO_OR_SPACE    3
+
+static int64_t pt_kc_clamp_timeout_ms(int64_t requested_ms) {
+    if (requested_ms <= 0) return PT_KC_DEFAULT_TIMEOUT_MS;
+    if (requested_ms < PT_KC_MAX_TIMEOUT_MS) return requested_ms;
+    return PT_KC_MAX_TIMEOUT_MS;
+}
+
+static int pt_kc_lock_step(int err_kind, int64_t elapsed_ms, int64_t req_timeout_ms,
+                           int attempt, int64_t *out_sleep_ms) {
+    if (!out_sleep_ms) return PT_KC_LOCK_FAIL_OPEN;
+    *out_sleep_ms = 0;
+    if (elapsed_ms < 0 || attempt < 0) return PT_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PT_KC_ERR_NONE) return PT_KC_LOCK_ACQUIRED;
+    if (err_kind != PT_KC_ERR_WOULDBLOCK && err_kind != PT_KC_ERR_INTR) return PT_KC_LOCK_FAIL_OPEN;
+    int64_t limit_ms = pt_kc_clamp_timeout_ms(req_timeout_ms);
+    if (elapsed_ms >= limit_ms) return PT_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PT_KC_ERR_INTR) return PT_KC_LOCK_RETRY;
+    int shift = attempt < PT_KC_MAX_BACKOFF_SHIFT ? attempt : PT_KC_MAX_BACKOFF_SHIFT;
+    int64_t backed_ms = (int64_t)(1u << (unsigned)shift);
+    int64_t rem_ms = limit_ms - elapsed_ms;
+    *out_sleep_ms = backed_ms < rem_ms ? backed_ms : rem_ms;
+    return PT_KC_LOCK_RETRY;
+}
+
+static int64_t pt_kc_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int pt_kc_is_io_err(int err_no) {
+    return err_no == EIO || err_no == EROFS || err_no == ENOSPC ||
+           err_no == EDQUOT || err_no == EACCES || err_no == EPERM;
+}
+
+static void pt_kc_record_fallback(const char *reason, int err_no, int64_t timeout_ms, const char *path) {
+    int total = __atomic_add_fetch(&pt_g_cache_timeout_fallbacks, 1, __ATOMIC_RELAXED);
+    fprintf(stderr,
+            "[psionic-kcache] WARN backend=tpu event=cache_fail_open reason=%s errno=%d timeout_ms=%lld fallbacks=%d path=%s\n",
+            reason ? reason : "unknown", err_no, (long long)timeout_ms, total, (path && path[0]) ? path : "-");
+}
+
+static int pt_kc_lock_manifest(const char *cache_path, int exclusive, int *out_bypass) {
+    if (out_bypass) *out_bypass = 0;
+    if (!cache_path || !cache_path[0]) return -1;
+    const char *slash = strrchr(cache_path, '/');
+    if (!slash || slash == cache_path) return -1;
+    size_t dlen = (size_t)(slash - cache_path);
+    char lock_path[832];
+    if (dlen + 16u >= sizeof lock_path) return -1;
+    memcpy(lock_path, cache_path, dlen);
+    snprintf(lock_path + dlen, sizeof lock_path - dlen, "/manifest.lock");
+
+    int64_t req_ms = pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0);
+    int64_t limit_ms = pt_kc_clamp_timeout_ms(req_ms);
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        int e = errno;
+        if (pt_kc_is_io_err(e)) {
+            pt_kc_record_fallback("io_error", e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+        }
+        return -1;
+    }
+    int64_t t0_ms = pt_kc_mono_ms();
+    int attempt = 0;
+    for (;;) {
+        int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+        int rc = flock(lfd, op);
+        int e = (rc == 0) ? 0 : errno;
+        int kind = PT_KC_ERR_IO_OR_SPACE;
+        if (rc == 0) kind = PT_KC_ERR_NONE;
+        else if (e == EWOULDBLOCK || e == EAGAIN) kind = PT_KC_ERR_WOULDBLOCK;
+        else if (e == EINTR) kind = PT_KC_ERR_INTR;
+
+        int64_t elapsed_ms = pt_kc_mono_ms() - t0_ms;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        int64_t sleep_ms = 0;
+        int act = pt_kc_lock_step(kind, elapsed_ms, req_ms, attempt, &sleep_ms);
+        if (act == PT_KC_LOCK_ACQUIRED) return lfd;
+        if (act == PT_KC_LOCK_FAIL_OPEN) {
+            close(lfd);
+            pt_kc_record_fallback(kind == PT_KC_ERR_WOULDBLOCK || kind == PT_KC_ERR_INTR ? "lock_timeout" : "io_error",
+                                  e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+            return -1;
+        }
+        if (sleep_ms > 0) {
+            struct timespec req;
+            req.tv_sec = (time_t)(sleep_ms / 1000LL);
+            req.tv_nsec = (long)((sleep_ms % 1000LL) * 1000000LL);
+            (void)nanosleep(&req, NULL);
+        }
+        if (kind == PT_KC_ERR_WOULDBLOCK) attempt++;
+    }
+}
+
+static void pt_kc_unlock_manifest(int lfd) {
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
 static int pt_kc_cache_dir(char *out, size_t cap) {
     const char *kc = getenv("PSIONIC_KERNEL_CACHE");
     if (kc && kc[0] && (strcmp(kc, "0") == 0 || pt_ascii_ieq(kc, "false") ||
@@ -1968,13 +2089,25 @@ static int pt_kc_cache_dir(char *out, size_t cap) {
     if (dir && dir[0]) {
         int n = snprintf(out, cap, "%s", dir);
         if (n <= 0 || (size_t)n >= cap) return 0;
-        return pt_kc_mkdir_p_0700(out);
+        if (!pt_kc_mkdir_p_0700(out)) {
+            if (pt_kc_is_io_err(errno)) {
+                pt_kc_record_fallback("io_error", errno, pt_kc_clamp_timeout_ms(pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), out);
+            }
+            return 0;
+        }
+        return 1;
     }
     const char *home = getenv("HOME");
     if (!home || !home[0]) return 0;
     int n = snprintf(out, cap, "%s/.openagents/cache/psionic-kernels", home);
     if (n <= 0 || (size_t)n >= cap) return 0;
-    return pt_kc_mkdir_p_0700(out);
+    if (!pt_kc_mkdir_p_0700(out)) {
+        if (pt_kc_is_io_err(errno)) {
+            pt_kc_record_fallback("io_error", errno, pt_kc_clamp_timeout_ms(pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), out);
+        }
+        return 0;
+    }
+    return 1;
 }
 
 static uint64_t pt_fnv1a64(const char *s) {
@@ -1995,29 +2128,53 @@ static int pt_kc_can_serialize(void) {
 }
 
 static uint8_t *pt_kc_read_verified(const char *path, uint32_t expected_arch, uint64_t expected_drv,
-                                    const uint8_t expected_key32[32], size_t *out_len) {
+                                    const uint8_t expected_key32[32], size_t *out_len, int *out_bypass) {
     if (out_len) *out_len = 0;
+    if (out_bypass) *out_bypass = 0;
+    int bypass = 0;
+    int lfd = pt_kc_lock_manifest(path, 0, &bypass);
+    if (lfd < 0) {
+        if (out_bypass) *out_bypass = bypass;
+        return NULL;
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        if (pt_kc_is_io_err(errno)) {
+            pt_kc_record_fallback("io_error", errno, pt_kc_clamp_timeout_ms(pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), path);
+            if (out_bypass) *out_bypass = 1;
+        }
+        pt_kc_unlock_manifest(lfd);
+        return NULL;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size <= (off_t)PT_KC_HDR_TOTAL ||
         (uint64_t)(st.st_size - (off_t)PT_KC_HDR_TOTAL) > PT_KC_MAX_PAYLOAD) {
         close(fd);
+        pt_kc_unlock_manifest(lfd);
         return NULL;
     }
     size_t total = (size_t)st.st_size;
     uint8_t *blob = (uint8_t *)malloc(total);
-    if (!blob) { close(fd); return NULL; }
+    if (!blob) { close(fd); pt_kc_unlock_manifest(lfd); return NULL; }
     size_t got = 0;
+    int rd_err = 0;
     while (got < total) {
         ssize_t r = read(fd, blob + got, total - got);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r < 0) { if (errno == EINTR) continue; rd_err = errno; break; }
         if (r == 0) break;
         got += (size_t)r;
     }
     close(fd);
-    if (got != total) { free(blob); return NULL; }
+    pt_kc_unlock_manifest(lfd);
+    if (got != total) {
+        if (rd_err && pt_kc_is_io_err(rd_err)) {
+            pt_kc_record_fallback("io_error", rd_err, pt_kc_clamp_timeout_ms(pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), path);
+            if (out_bypass) *out_bypass = 1;
+        }
+        free(blob);
+        return NULL;
+    }
     size_t plen = total - PT_KC_HDR_TOTAL;
     uint8_t psha[32];
     pt_sha256_oneshot(blob + PT_KC_HDR_TOTAL, plen, psha);
@@ -2036,6 +2193,11 @@ static uint8_t *pt_kc_read_verified(const char *path, uint32_t expected_arch, ui
 static void pt_kc_write_atomic(const char *path, uint32_t arch_code, uint64_t driver_stamp,
                                const uint8_t key32[32], const uint8_t *payload, size_t plen) {
     if (!path || !path[0] || !payload || plen == 0 || (uint64_t)plen > PT_KC_MAX_PAYLOAD) return;
+    int bypass = 0;
+    int lfd = pt_kc_lock_manifest(path, 1, &bypass);
+    if (lfd < 0) return;
+
+    int64_t limit_ms = pt_kc_clamp_timeout_ms(pt_parse_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0));
     uint8_t psha[32], hdr[PT_KC_HDR_TOTAL];
     pt_sha256_oneshot(payload, plen, psha);
     pt_kc_seal_header(arch_code, driver_stamp, (uint64_t)plen, key32, psha, hdr);
@@ -2043,25 +2205,35 @@ static void pt_kc_write_atomic(const char *path, uint32_t arch_code, uint64_t dr
     uint32_t seq = __atomic_add_fetch(&pt_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
     char tmp[832];
     int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%u", path, (int)getpid(), seq);
-    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    if (n <= 0 || (size_t)n >= sizeof tmp) { pt_kc_unlock_manifest(lfd); return; }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return;
+    if (fd < 0) {
+        if (pt_kc_is_io_err(errno)) pt_kc_record_fallback("io_error", errno, limit_ms, tmp);
+        pt_kc_unlock_manifest(lfd);
+        return;
+    }
     int ok = 1;
+    int io_err = 0;
     size_t hw = 0;
     while (hw < PT_KC_HDR_TOTAL) {
         ssize_t w = write(fd, hdr + hw, PT_KC_HDR_TOTAL - hw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         hw += (size_t)w;
     }
     size_t pw = 0;
     while (ok && pw < plen) {
         ssize_t w = write(fd, payload + pw, plen - pw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         pw += (size_t)w;
     }
-    if (ok && fsync(fd) != 0) ok = 0;
-    if (close(fd) != 0) ok = 0;
-    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+    if (ok && fsync(fd) != 0) { io_err = errno; ok = 0; }
+    if (close(fd) != 0) { if (!io_err) io_err = errno; ok = 0; }
+    if (!ok || rename(tmp, path) != 0) {
+        if (!io_err) io_err = errno;
+        if (pt_kc_is_io_err(io_err)) pt_kc_record_fallback("io_error", io_err, limit_ms, path);
+        unlink(tmp);
+    }
+    pt_kc_unlock_manifest(lfd);
 }
 
 PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
@@ -2143,8 +2315,11 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
 
     if (use_cache) {
         size_t ser_len = 0;
-        uint8_t *ser_bytes = pt_kc_read_verified(cache_path, arch_code, drv_stamp, key32, &ser_len);
-        if (ser_bytes) {
+        int bypass = 0;
+        uint8_t *ser_bytes = pt_kc_read_verified(cache_path, arch_code, drv_stamp, key32, &ser_len, &bypass);
+        if (bypass) {
+            use_cache = 0;
+        } else if (ser_bytes) {
             PtExecutable loaded = NULL;
             if (pt_executable_deserialize_and_load(ser_bytes, ser_len, &loaded, NULL) == PT_OK && loaded) {
                 free(ser_bytes);

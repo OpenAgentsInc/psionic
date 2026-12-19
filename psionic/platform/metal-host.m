@@ -195,6 +195,261 @@ static int      pm_g_last_cache_hit = 0;
 static double   pm_g_last_compile_ms = 0.0;
 static int      pm_g_last_compile_workers = 1;
 static uint32_t pm_g_kcache_tmp_seq = 0;
+static int      pm_g_cache_timeout_fallbacks = 0;
+static PmSpillSummary pm_g_last_spill_summary;
+
+int pm_cache_timeout_fallbacks(void) {
+    return __atomic_load_n(&pm_g_cache_timeout_fallbacks, __ATOMIC_RELAXED);
+}
+
+void pm_get_spill_summary(PmSpillSummary *out) {
+    if (!out) return;
+    pthread_mutex_lock(&pm_kcache_mu);
+    *out = pm_g_last_spill_summary;
+    pthread_mutex_unlock(&pm_kcache_mu);
+}
+
+static void pm_store_spill_summary(const PmSpillSummary *s) {
+    if (!s) return;
+    pthread_mutex_lock(&pm_kcache_mu);
+    pm_g_last_spill_summary = *s;
+    pthread_mutex_unlock(&pm_kcache_mu);
+}
+
+#define PM_KC_DEFAULT_TIMEOUT_MS 120000LL
+#define PM_KC_MAX_TIMEOUT_MS     600000LL
+#define PM_KC_MAX_BACKOFF_SHIFT  6
+#define PM_KC_LOCK_ACQUIRED      0
+#define PM_KC_LOCK_RETRY         1
+#define PM_KC_LOCK_FAIL_OPEN     2
+#define PM_KC_ERR_NONE           0
+#define PM_KC_ERR_WOULDBLOCK     1
+#define PM_KC_ERR_INTR           2
+#define PM_KC_ERR_IO_OR_SPACE    3
+
+static int64_t pm_kc_clamp_timeout_ms(int64_t requested_ms) {
+    if (requested_ms <= 0) return PM_KC_DEFAULT_TIMEOUT_MS;
+    if (requested_ms < PM_KC_MAX_TIMEOUT_MS) return requested_ms;
+    return PM_KC_MAX_TIMEOUT_MS;
+}
+
+static int pm_kc_lock_step(int err_kind, int64_t elapsed_ms, int64_t req_timeout_ms,
+                           int attempt, int64_t *out_sleep_ms) {
+    if (!out_sleep_ms) return PM_KC_LOCK_FAIL_OPEN;
+    *out_sleep_ms = 0;
+    if (elapsed_ms < 0 || attempt < 0) return PM_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PM_KC_ERR_NONE) return PM_KC_LOCK_ACQUIRED;
+    if (err_kind != PM_KC_ERR_WOULDBLOCK && err_kind != PM_KC_ERR_INTR) return PM_KC_LOCK_FAIL_OPEN;
+    int64_t limit_ms = pm_kc_clamp_timeout_ms(req_timeout_ms);
+    if (elapsed_ms >= limit_ms) return PM_KC_LOCK_FAIL_OPEN;
+    if (err_kind == PM_KC_ERR_INTR) return PM_KC_LOCK_RETRY;
+    int shift = attempt < PM_KC_MAX_BACKOFF_SHIFT ? attempt : PM_KC_MAX_BACKOFF_SHIFT;
+    int64_t backed_ms = (int64_t)(1u << (unsigned)shift);
+    int64_t rem_ms = limit_ms - elapsed_ms;
+    *out_sleep_ms = backed_ms < rem_ms ? backed_ms : rem_ms;
+    return PM_KC_LOCK_RETRY;
+}
+
+static int64_t pm_kc_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int pm_kc_is_io_err(int err_no) {
+    return err_no == EIO || err_no == EROFS || err_no == ENOSPC ||
+           err_no == EDQUOT || err_no == EACCES || err_no == EPERM;
+}
+
+static void pm_kc_record_fallback(const char *reason, int err_no, int64_t timeout_ms, const char *path) {
+    int total = __atomic_add_fetch(&pm_g_cache_timeout_fallbacks, 1, __ATOMIC_RELAXED);
+    fprintf(stderr,
+            "[psionic-kcache] WARN backend=metal event=cache_fail_open reason=%s errno=%d timeout_ms=%lld fallbacks=%d path=%s\n",
+            reason ? reason : "unknown", err_no, (long long)timeout_ms, total, (path && path[0]) ? path : "-");
+}
+
+static int pm_kc_lock_manifest(const char *cache_path, int exclusive, int *out_bypass) {
+    if (out_bypass) *out_bypass = 0;
+    if (!cache_path || !cache_path[0]) return -1;
+    const char *slash = strrchr(cache_path, '/');
+    if (!slash || slash == cache_path) return -1;
+    size_t dlen = (size_t)(slash - cache_path);
+    char lock_path[704];
+    if (dlen + 16u >= sizeof lock_path) return -1;
+    memcpy(lock_path, cache_path, dlen);
+    snprintf(lock_path + dlen, sizeof lock_path - dlen, "/manifest.lock");
+
+    int64_t req_ms = pm_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0);
+    int64_t limit_ms = pm_kc_clamp_timeout_ms(req_ms);
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        int e = errno;
+        if (pm_kc_is_io_err(e)) {
+            pm_kc_record_fallback("io_error", e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+        }
+        return -1;
+    }
+    int64_t t0_ms = pm_kc_mono_ms();
+    int attempt = 0;
+    for (;;) {
+        int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+        int rc = flock(lfd, op);
+        int e = (rc == 0) ? 0 : errno;
+        int kind = PM_KC_ERR_IO_OR_SPACE;
+        if (rc == 0) kind = PM_KC_ERR_NONE;
+        else if (e == EWOULDBLOCK || e == EAGAIN) kind = PM_KC_ERR_WOULDBLOCK;
+        else if (e == EINTR) kind = PM_KC_ERR_INTR;
+
+        int64_t elapsed_ms = pm_kc_mono_ms() - t0_ms;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        int64_t sleep_ms = 0;
+        int act = pm_kc_lock_step(kind, elapsed_ms, req_ms, attempt, &sleep_ms);
+        if (act == PM_KC_LOCK_ACQUIRED) return lfd;
+        if (act == PM_KC_LOCK_FAIL_OPEN) {
+            close(lfd);
+            pm_kc_record_fallback(kind == PM_KC_ERR_WOULDBLOCK || kind == PM_KC_ERR_INTR ? "lock_timeout" : "io_error",
+                                  e, limit_ms, lock_path);
+            if (out_bypass) *out_bypass = 1;
+            return -1;
+        }
+        if (sleep_ms > 0) {
+            struct timespec req;
+            req.tv_sec = (time_t)(sleep_ms / 1000LL);
+            req.tv_nsec = (long)((sleep_ms % 1000LL) * 1000000LL);
+            (void)nanosleep(&req, NULL);
+        }
+        if (kind == PM_KC_ERR_WOULDBLOCK) attempt++;
+    }
+}
+
+static void pm_kc_unlock_manifest(int lfd) {
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+/* ---- PBD-07 (`psionic#1291`): Metal 4 AGX Binary Archive Zero-Spill Verifier ----
+   Mirrors #authority psionic/lib/kernel-spill-policy.coax (KSP_POLICY_VERSION = 1). */
+typedef struct {
+    const char *kernel;
+    int         max_bytes;
+    const char *reason;
+} PmSpillWaiver;
+
+static const PmSpillWaiver pm_k_spill_waivers[] = {
+    { "gl_attn_trunk_flash_m5",   80,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_dflash_attn_block",     32,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_mm_i4b_128x64",         112,  "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "gl_mm_i4b_64x64",          80,   "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "ink_dspark_kv_absorb",     32,   "CUDA Hopper/Blackwell MLA KV-absorb local-index ABI frame (0 spill)" },
+    { "ink_flash_attn_m4",        336,  "inkling M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "ink_moe_down_iq4",         32,   "inkling router histogram/local wrapper frame (86 regs, 0 GPR spill)" },
+    { "ink_moe_down_iq4s",        32,   "inkling router histogram/local wrapper frame (90 regs, 0 GPR spill)" },
+    { "ink_moe_down_q4s",         32,   "inkling router histogram/local wrapper frame (95 regs, 0 GPR spill)" },
+    { "ink_moe_down_q8s",         48,   "inkling router histogram/local wrapper frame (57 regs, 0 GPR spill)" },
+    { "ink_moe_gu_iq4_m4",        96,   "inkling prefill/non-planar fallback kernel scratchpad bound" },
+    { "ink_moe_plan_nb",          4112, "inkling router histogram/local wrapper frame (30 regs, 0 GPR spill)" },
+    { "ink_proj_mma",             64,   "CUDA Hopper/Blackwell fused QKV Tensor Core ABI frame (0 spill)" },
+    { "ink_q8_mma",               32,   "CUDA Hopper/Blackwell Q8_0 Tensor Core GEMM ABI frame (0 spill)" },
+    { "nc_mm_bf16_64x128",        32,   "nemochonk M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_df_embed_block",       448,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_embed_hc_init",        624,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_fa_multislot_mma",     240,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_conv_l2",          16,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_step_fused",       224,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_prep64_f16_mma",128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_prep64_m5",     32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_gdn_wy_prep64_mma",    112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_scan64_f16_mma",96,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_gdn_wy_scan64_m5",     128,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_gdn_wy_scan64_mma",    160,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_combine_norm_gate", 288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_up_mix_m5_64",      192,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_hc_up_mix_q8s",        48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_hc_up_mix_q8s_v2",     288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_m5_post_moe_hc_1",     80,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_m5_post_pre_moe_1",    432,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_matvec_any_nb",        752,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_mm_i4b_128x64",        32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_i4b_64x64",         32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_q8s_m5_128x64",     16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mm_q8s_m5_64x64",      16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_mma_fewrow",           112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q4k_nb",        256,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q6k_nb",        544,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_dn_q6s4_nb",       64,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_down_16r",         912,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_down_decode",      784,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_16r",           592,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_decode",        880,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_gu_q4k_nb",        320,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_moe_mm_i4b_dn_128",    160,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_dn_64",     128,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_128",    304,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_16",     16,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_i4b_gu_64",     224,  "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_q8s_dn_128",    64,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_moe_mm_q8s_dn_64",     32,   "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile" },
+    { "q4k_proj16_bf16_v2",       288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q4k",           128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q4k_u32",       288,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6k",           112,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6k_v2",        496,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj16_q6s4",          32,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_proj32_q6s4_hc",       80,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_f16_mma",    272,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_gqa_q4",     128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_dense_mma",        224,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_score_blocks",     48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_score_blocks_mma", 16,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse8_mask_mma", 240,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse8_mma",      160,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_qsa_sparse_mma",       128,  "qwen4 prefill/non-planar fallback kernel scratchpad bound" },
+    { "q4k_router_top8_bf16_nb",  48,   "qwen4 prefill/non-planar fallback kernel scratchpad bound" }
+};
+
+static int pm_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return 0;
+    return (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
+            strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0) ? 1 : 0;
+}
+
+static int pm_strict_spill_gate_enabled(void) {
+    return pm_env_truthy("PSIONIC_STRICT_SPILL_GATE") || pm_env_truthy("PSIONIC_ASSERT_ZERO_SPILL");
+}
+
+static int pm_spill_audit_enabled(void) {
+    return pm_strict_spill_gate_enabled() || (getenv("PM_VERBOSE") != NULL);
+}
+
+static int pm_ksp_lookup_waiver(const char *kernel_name) {
+    size_t n = sizeof(pm_k_spill_waivers) / sizeof(pm_k_spill_waivers[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (pm_k_spill_waivers[i].reason && pm_k_spill_waivers[i].reason[0] &&
+            pm_k_spill_waivers[i].max_bytes > 0 &&
+            strcmp(kernel_name, pm_k_spill_waivers[i].kernel) == 0) {
+            return pm_k_spill_waivers[i].max_bytes;
+        }
+    }
+    return 0;
+}
+
+static uint16_t pm_rd_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static int32_t pm_rd_i32_le(const uint8_t *p) {
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)u;
+}
+static uint32_t pm_rd_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static uint64_t pm_rd_u64_be(const uint8_t *p) {
+    return ((uint64_t)pm_rd_u32_be(p) << 32) | (uint64_t)pm_rd_u32_be(p + 4);
+}
 
 int pm_last_kernel_cache_hit(void) {
     pthread_mutex_lock(&pm_kcache_mu);
@@ -534,7 +789,17 @@ static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size
         if (dn <= 0 || (size_t)dn >= sizeof dir_buf) return;
         dir = dir_buf;
     }
-    if (!pm_kc_mkdir_p_0700(dir)) return;
+    if (!pm_kc_mkdir_p_0700(dir)) {
+        int e = errno;
+        if (pm_kc_is_io_err(e)) {
+            pm_kc_record_fallback("io_error", e, pm_kc_clamp_timeout_ms(pm_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), dir);
+        }
+        MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+        NSError *aerr = nil;
+        id<MTLBinaryArchive> fallback_arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
+        if (fallback_arch) m->archive = (__bridge_retained void *)fallback_arch;
+        return;
+    }
 
     int apple_fam = 1;
     for (int n = 10; n >= 1; n--) {
@@ -571,60 +836,74 @@ static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size
         return;
     }
 
-    /* Try loading and authenticating existing PSKCACH1 archive from disk. */
+    /* Try loading and authenticating existing PSKCACH1 archive from disk under bounded manifest.lock. */
     id<MTLBinaryArchive> arch = nil;
-    int fd = open(m->cache_path, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_size > (off_t)PM_KC_HDR_TOTAL &&
-            (uint64_t)(st.st_size - (off_t)PM_KC_HDR_TOTAL) <= PM_KC_MAX_PAYLOAD) {
-            size_t total = (size_t)st.st_size;
-            uint8_t *blob = (uint8_t *)malloc(total);
-            if (blob) {
-                size_t got = 0;
-                while (got < total) {
-                    ssize_t r = read(fd, blob + got, total - got);
-                    if (r < 0) { if (errno == EINTR) continue; break; }
-                    if (r == 0) break;
-                    got += (size_t)r;
-                }
-                if (got == total) {
-                    const uint8_t *payload = blob + PM_KC_HDR_TOTAL;
-                    size_t plen = total - PM_KC_HDR_TOTAL;
-                    uint8_t psha[32];
-                    pm_sha256_oneshot(payload, plen, psha);
-                    if (pm_kc_verify_entry(m->arch_code, m->driver_stamp, m->identity_key32, blob, (uint64_t)plen, psha)) {
-                        uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
-                        char open_tmp[704];
-                        int tn = snprintf(open_tmp, sizeof open_tmp, "%s.open.%d.%u.binarchive",
-                                          m->cache_path, (int)getpid(), seq);
-                        if (tn > 0 && (size_t)tn < sizeof open_tmp) {
-                            int tfd = open(open_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                            if (tfd >= 0) {
-                                size_t wr = 0;
-                                while (wr < plen) {
-                                    ssize_t w = write(tfd, payload + wr, plen - wr);
-                                    if (w < 0) { if (errno == EINTR) continue; break; }
-                                    wr += (size_t)w;
+    int lock_bypass = 0;
+    int lfd = pm_kc_lock_manifest(m->cache_path, 0, &lock_bypass);
+    if (lock_bypass) {
+        m->cache_path[0] = '\0';
+    } else if (lfd >= 0) {
+        int fd = open(m->cache_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size > (off_t)PM_KC_HDR_TOTAL &&
+                (uint64_t)(st.st_size - (off_t)PM_KC_HDR_TOTAL) <= PM_KC_MAX_PAYLOAD) {
+                size_t total = (size_t)st.st_size;
+                uint8_t *blob = (uint8_t *)malloc(total);
+                if (blob) {
+                    size_t got = 0;
+                    int rd_err = 0;
+                    while (got < total) {
+                        ssize_t r = read(fd, blob + got, total - got);
+                        if (r < 0) { if (errno == EINTR) continue; rd_err = errno; break; }
+                        if (r == 0) break;
+                        got += (size_t)r;
+                    }
+                    if (rd_err && pm_kc_is_io_err(rd_err)) {
+                        pm_kc_record_fallback("io_error", rd_err, pm_kc_clamp_timeout_ms(pm_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), m->cache_path);
+                        m->cache_path[0] = '\0';
+                    } else if (got == total) {
+                        const uint8_t *payload = blob + PM_KC_HDR_TOTAL;
+                        size_t plen = total - PM_KC_HDR_TOTAL;
+                        uint8_t psha[32];
+                        pm_sha256_oneshot(payload, plen, psha);
+                        if (pm_kc_verify_entry(m->arch_code, m->driver_stamp, m->identity_key32, blob, (uint64_t)plen, psha)) {
+                            uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+                            char open_tmp[704];
+                            int tn = snprintf(open_tmp, sizeof open_tmp, "%s.open.%d.%u.binarchive",
+                                              m->cache_path, (int)getpid(), seq);
+                            if (tn > 0 && (size_t)tn < sizeof open_tmp) {
+                                int tfd = open(open_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                                if (tfd >= 0) {
+                                    size_t wr = 0;
+                                    while (wr < plen) {
+                                        ssize_t w = write(tfd, payload + wr, plen - wr);
+                                        if (w < 0) { if (errno == EINTR) continue; break; }
+                                        wr += (size_t)w;
+                                    }
+                                    close(tfd);
+                                    if (wr == plen) {
+                                        MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+                                        bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:open_tmp]];
+                                        NSError *aerr = nil;
+                                        arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
+                                        if (arch) m->archive_from_disk = 1;
+                                    }
+                                    unlink(open_tmp);
                                 }
-                                close(tfd);
-                                if (wr == plen) {
-                                    MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
-                                    bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:open_tmp]];
-                                    NSError *aerr = nil;
-                                    arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
-                                    if (arch) m->archive_from_disk = 1;
-                                }
-                                unlink(open_tmp);
                             }
                         }
                     }
+                    free(blob);
                 }
-                free(blob);
             }
+            close(fd);
+        } else if (pm_kc_is_io_err(errno)) {
+            pm_kc_record_fallback("io_error", errno, pm_kc_clamp_timeout_ms(pm_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0)), m->cache_path);
+            m->cache_path[0] = '\0';
         }
-        close(fd);
+        pm_kc_unlock_manifest(lfd);
     }
     if (!arch) {
         MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
@@ -636,25 +915,45 @@ static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size
 
 static void pm_kc_save_archive_atomic(PmModuleImpl *m, id<MTLBinaryArchive> arch) {
     if (!m || !arch || !m->cache_path[0]) return;
+    int64_t limit_ms = pm_kc_clamp_timeout_ms(pm_env_i64("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", 0));
     uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
     char raw_tmp[704], pskc_tmp[704];
     int rn = snprintf(raw_tmp, sizeof raw_tmp, "%s.raw.%d.%u", m->cache_path, (int)getpid(), seq);
     int pn = snprintf(pskc_tmp, sizeof pskc_tmp, "%s.tmp.%d.%u", m->cache_path, (int)getpid(), seq);
     if (rn <= 0 || (size_t)rn >= sizeof raw_tmp || pn <= 0 || (size_t)pn >= sizeof pskc_tmp) return;
 
+    int lock_bypass = 0;
+    int lfd = pm_kc_lock_manifest(m->cache_path, 1, &lock_bypass);
+    if (lfd < 0) {
+        if (lock_bypass) m->cache_path[0] = '\0';
+        return;
+    }
+
     NSURL *rawUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:raw_tmp]];
     NSError *serr = nil;
     if (![arch serializeToURL:rawUrl error:&serr]) {
+        int se = (serr && [serr.domain isEqualToString:NSPOSIXErrorDomain]) ? (int)serr.code : errno;
+        if (pm_kc_is_io_err(se)) {
+            pm_kc_record_fallback("io_error", se, limit_ms, m->cache_path);
+            m->cache_path[0] = '\0';
+        }
         unlink(raw_tmp);
+        pm_kc_unlock_manifest(lfd);
         return;
     }
 
     int rfd = open(raw_tmp, O_RDONLY | O_CLOEXEC);
-    if (rfd < 0) { unlink(raw_tmp); return; }
+    if (rfd < 0) {
+        if (pm_kc_is_io_err(errno)) pm_kc_record_fallback("io_error", errno, limit_ms, raw_tmp);
+        unlink(raw_tmp);
+        pm_kc_unlock_manifest(lfd);
+        return;
+    }
     struct stat st;
     if (fstat(rfd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size > PM_KC_MAX_PAYLOAD) {
         close(rfd);
         unlink(raw_tmp);
+        pm_kc_unlock_manifest(lfd);
         return;
     }
     size_t plen = (size_t)st.st_size;
@@ -662,19 +961,23 @@ static void pm_kc_save_archive_atomic(PmModuleImpl *m, id<MTLBinaryArchive> arch
     if (!payload) {
         close(rfd);
         unlink(raw_tmp);
+        pm_kc_unlock_manifest(lfd);
         return;
     }
     size_t got = 0;
+    int rd_err = 0;
     while (got < plen) {
         ssize_t r = read(rfd, payload + got, plen - got);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r < 0) { if (errno == EINTR) continue; rd_err = errno; break; }
         if (r == 0) break;
         got += (size_t)r;
     }
     close(rfd);
     unlink(raw_tmp);
     if (got != plen) {
+        if (rd_err && pm_kc_is_io_err(rd_err)) pm_kc_record_fallback("io_error", rd_err, limit_ms, m->cache_path);
         free(payload);
+        pm_kc_unlock_manifest(lfd);
         return;
     }
 
@@ -684,28 +987,287 @@ static void pm_kc_save_archive_atomic(PmModuleImpl *m, id<MTLBinaryArchive> arch
 
     int wfd = open(pskc_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (wfd < 0) {
+        if (pm_kc_is_io_err(errno)) {
+            pm_kc_record_fallback("io_error", errno, limit_ms, pskc_tmp);
+            m->cache_path[0] = '\0';
+        }
         free(payload);
+        pm_kc_unlock_manifest(lfd);
         return;
     }
     int ok = 1;
+    int io_err = 0;
     size_t hw = 0;
     while (hw < PM_KC_HDR_TOTAL) {
         ssize_t w = write(wfd, hdr + hw, PM_KC_HDR_TOTAL - hw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         hw += (size_t)w;
     }
     size_t pw = 0;
     while (ok && pw < plen) {
         ssize_t w = write(wfd, payload + pw, plen - pw);
-        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (w < 0) { if (errno == EINTR) continue; io_err = errno; ok = 0; break; }
         pw += (size_t)w;
     }
     free(payload);
-    if (ok && fsync(wfd) != 0) ok = 0;
-    if (close(wfd) != 0) ok = 0;
+    if (ok && fsync(wfd) != 0) { io_err = errno; ok = 0; }
+    if (close(wfd) != 0) { if (!io_err) io_err = errno; ok = 0; }
     if (!ok || rename(pskc_tmp, m->cache_path) != 0) {
+        if (!io_err) io_err = errno;
+        if (pm_kc_is_io_err(io_err)) {
+            pm_kc_record_fallback("io_error", io_err, limit_ms, m->cache_path);
+            m->cache_path[0] = '\0';
+        }
         unlink(pskc_tmp);
+    } else {
+        m->archive_from_disk = 1;
     }
+    pm_kc_unlock_manifest(lfd);
+}
+
+static int pm_extract_ident(const uint8_t *buf, size_t len, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    /* __GPU_LD_MD stores FlatBuffer strings as 4-byte aligned [u32_le slen][chars...]['\0']. */
+    for (size_t off = 0; off + 6u <= len; off += 4u) {
+        uint32_t slen = pm_rd_u32_le(buf + off);
+        if (slen < 1u || slen >= cap || off + 4u + (size_t)slen >= len) continue;
+        const uint8_t *s = buf + off + 4u;
+        if (s[slen] != '\0') continue;
+        uint8_t c0 = s[0];
+        if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) continue;
+        int valid = 1;
+        for (uint32_t k = 1; k < slen; k++) {
+            uint8_t d = s[k];
+            if (!((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') ||
+                  (d >= '0' && d <= '9') || d == '_')) {
+                valid = 0;
+                break;
+            }
+        }
+        if (!valid) continue;
+        if (slen == 7u && memcmp(s, "compute", 7u) == 0) continue;
+        memcpy(out, s, slen);
+        out[slen] = '\0';
+        return (int)slen;
+    }
+    return 0;
+}
+
+static uint32_t pm_fb_read_field(const uint8_t *md, size_t md_len, size_t t0, size_t t0_vt,
+                                 uint16_t t0_vt_len, unsigned slot, unsigned width) {
+    size_t vo = 4u + (size_t)slot * 2u;
+    if (vo + 2u > (size_t)t0_vt_len || t0_vt + vo + 2u > md_len) return 0;
+    uint16_t fo = pm_rd_u16_le(md + t0_vt + vo);
+    if (fo == 0 || t0 + (size_t)fo + (size_t)width > md_len) return 0;
+    const uint8_t *p = md + t0 + (size_t)fo;
+    if (width == 1u) return (uint32_t)p[0];
+    if (width == 2u) return (uint32_t)pm_rd_u16_le(p);
+    return pm_rd_u32_le(p);
+}
+
+PmStatus pm_verify_archive_zero_spill(const void *archive_bytes, size_t archive_len,
+                                      int strict_gate, PmSpillSummary *out_summary) {
+    PmSpillSummary sum;
+    memset(&sum, 0, sizeof sum);
+    if (out_summary) memset(out_summary, 0, sizeof *out_summary);
+    if (!archive_bytes || archive_len < 32u) {
+        note("pm_verify_archive_zero_spill: empty or truncated Metal binary archive");
+        return PM_ARGUMENT;
+    }
+    const uint8_t *data = (const uint8_t *)archive_bytes;
+    const uint8_t *agx = NULL;
+    size_t agx_len = 0;
+
+    uint32_t magic_be = pm_rd_u32_be(data);
+    uint32_t magic_le = pm_rd_u32_le(data);
+    if (magic_be == 0xcafebabeu || magic_be == 0xcbfebabeu ||
+        magic_be == 0xcafebabfu || magic_be == 0xcbfebabfu) {
+        uint32_t nfat = pm_rd_u32_be(data + 4);
+        int is64 = (magic_be & 1u) != 0;
+        size_t stride = is64 ? 32u : 20u;
+        if (nfat > 64u || 8u + (size_t)nfat * stride > archive_len) {
+            note("pm_verify_archive_zero_spill: malformed fat header");
+            return PM_ARGUMENT;
+        }
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *ent = data + 8u + (size_t)i * stride;
+            uint32_t cputype = pm_rd_u32_be(ent);
+            uint64_t foff = is64 ? pm_rd_u64_be(ent + 8) : (uint64_t)pm_rd_u32_be(ent + 8);
+            uint64_t fsz  = is64 ? pm_rd_u64_be(ent + 16) : (uint64_t)pm_rd_u32_be(ent + 12);
+            if (foff <= archive_len && fsz <= archive_len - (size_t)foff && cputype == 0x01000013u) {
+                agx = data + (size_t)foff;
+                agx_len = (size_t)fsz;
+                break;
+            }
+        }
+    } else if (magic_le == 0xfeedfacfu && pm_rd_u32_le(data + 4) == 0x01000013u) {
+        agx = data;
+        agx_len = archive_len;
+    }
+
+    if (!agx || agx_len < 32u || pm_rd_u32_le(agx) != 0xfeedfacfu) {
+        note("pm_verify_archive_zero_spill: missing CPU_TYPE_APPLEGPU (0x01000013) slice");
+        return PM_ARGUMENT;
+    }
+
+    /* Locate outer __TEXT,__compute blob inside the Apple GPU Mach-O slice. */
+    uint32_t outer_ncmds = pm_rd_u32_le(agx + 16);
+    uint32_t outer_szcmds = pm_rd_u32_le(agx + 20);
+    if (outer_ncmds > 4096u || 32u + (size_t)outer_szcmds > agx_len) {
+        note("pm_verify_archive_zero_spill: malformed outer AppleGPU Mach-O");
+        return PM_ARGUMENT;
+    }
+    const uint8_t *comp = NULL;
+    size_t comp_len = 0;
+    size_t co = 32u;
+    for (uint32_t c = 0; c < outer_ncmds && co + 8u <= agx_len; c++) {
+        uint32_t cmd = pm_rd_u32_le(agx + co);
+        uint32_t cmdsz = pm_rd_u32_le(agx + co + 4);
+        if (cmdsz < 8u || co + (size_t)cmdsz > agx_len) break;
+        if (cmd == 0x19u && cmdsz >= 72u) { /* LC_SEGMENT_64 */
+            uint32_t nsects = pm_rd_u32_le(agx + co + 64);
+            size_t so = co + 72u;
+            for (uint32_t s = 0; s < nsects && so + 80u <= co + (size_t)cmdsz; s++, so += 80u) {
+                if (strncmp((const char *)(agx + so), "__compute", 16) == 0 &&
+                    strncmp((const char *)(agx + so + 16), "__TEXT", 16) == 0) {
+                    uint64_t ssz = pm_rd_u64_le(agx + so + 40);
+                    uint32_t soff = pm_rd_u32_le(agx + so + 48);
+                    if ((size_t)soff <= agx_len && ssz <= agx_len - (size_t)soff) {
+                        comp = agx + (size_t)soff;
+                        comp_len = (size_t)ssz;
+                    }
+                }
+            }
+        }
+        co += (size_t)cmdsz;
+    }
+    if (!comp || comp_len < 32u) {
+        note("pm_verify_archive_zero_spill: missing __TEXT,__compute section");
+        return PM_ARGUMENT;
+    }
+
+    /* Scan inner MH_OBJECT (0xfeedfacf, cputype == 0x01000013, filetype == 1) per compiled kernel. */
+    for (size_t idx = 0; idx + 32u <= comp_len; idx += 4u) {
+        if (pm_rd_u32_le(comp + idx) != 0xfeedfacfu ||
+            pm_rd_u32_le(comp + idx + 4) != 0x01000013u ||
+            pm_rd_u32_le(comp + idx + 12) != 1u) {
+            continue;
+        }
+        uint32_t ncmds = pm_rd_u32_le(comp + idx + 16);
+        uint32_t szcmds = pm_rd_u32_le(comp + idx + 20);
+        if (ncmds > 256u || idx + 32u + (size_t)szcmds > comp_len) continue;
+
+        const uint8_t *ld_md = NULL, *gpu_md = NULL;
+        size_t ld_len = 0, md_len = 0;
+        size_t ic = idx + 32u;
+        for (uint32_t c = 0; c < ncmds && ic + 8u <= comp_len; c++) {
+            uint32_t cmd = pm_rd_u32_le(comp + ic);
+            uint32_t cmdsz = pm_rd_u32_le(comp + ic + 4);
+            if (cmdsz < 8u || ic + (size_t)cmdsz > comp_len) break;
+            if (cmd == 0x19u && cmdsz >= 72u) {
+                uint32_t nsects = pm_rd_u32_le(comp + ic + 64);
+                size_t so = ic + 72u;
+                for (uint32_t s = 0; s < nsects && so + 80u <= ic + (size_t)cmdsz; s++, so += 80u) {
+                    uint64_t ssz = pm_rd_u64_le(comp + so + 40);
+                    uint32_t soff = pm_rd_u32_le(comp + so + 48);
+                    if (idx + (size_t)soff <= comp_len && ssz <= comp_len - (idx + (size_t)soff)) {
+                        if (strncmp((const char *)(comp + so + 16), "__GPU_LD_MD", 16) == 0 &&
+                            strncmp((const char *)(comp + so), "__compute", 16) == 0) {
+                            ld_md = comp + idx + (size_t)soff;
+                            ld_len = (size_t)ssz;
+                        } else if (strncmp((const char *)(comp + so + 16), "__GPU_METADATA", 16) == 0 &&
+                                   strncmp((const char *)(comp + so), "__compute", 16) == 0) {
+                            gpu_md = comp + idx + (size_t)soff;
+                            md_len = (size_t)ssz;
+                        }
+                    }
+                }
+            }
+            ic += (size_t)cmdsz;
+        }
+        if (!ld_md || !gpu_md || md_len < 16u) continue;
+
+        char kname[128];
+        if (!pm_extract_ident(ld_md, ld_len, kname, sizeof kname)) continue;
+
+        uint32_t root = pm_rd_u32_le(gpu_md);
+        if ((size_t)root + 4u > md_len) continue;
+        int32_t vt_rel = pm_rd_i32_le(gpu_md + root);
+        int64_t vt_s = (int64_t)root - (int64_t)vt_rel;
+        if (vt_s < 0 || (size_t)vt_s + 6u > md_len) continue;
+        size_t vt = (size_t)vt_s;
+        uint16_t vt_len = pm_rd_u16_le(gpu_md + vt);
+        if (vt_len < 6u || vt + (size_t)vt_len > md_len) continue;
+        uint16_t f0_off = pm_rd_u16_le(gpu_md + vt + 4u);
+        if (f0_off == 0 || (size_t)root + (size_t)f0_off + 4u > md_len) continue;
+        size_t t0_ptr = (size_t)root + (size_t)f0_off;
+        size_t t0 = t0_ptr + (size_t)pm_rd_u32_le(gpu_md + t0_ptr);
+        if (t0 + 4u > md_len) continue;
+        int32_t t0_vt_rel = pm_rd_i32_le(gpu_md + t0);
+        int64_t t0_vt_s = (int64_t)t0 - (int64_t)t0_vt_rel;
+        if (t0_vt_s < 0 || (size_t)t0_vt_s + 4u > md_len) continue;
+        size_t t0_vt = (size_t)t0_vt_s;
+        uint16_t t0_vt_len = pm_rd_u16_le(gpu_md + t0_vt);
+        if (t0_vt_len < 4u || t0_vt + (size_t)t0_vt_len > md_len) continue;
+
+        int regs    = (int)pm_fb_read_field(gpu_md, md_len, t0, t0_vt, t0_vt_len, 0u,  2u);
+        int scratch = (int)pm_fb_read_field(gpu_md, md_len, t0, t0_vt, t0_vt_len, 41u, 4u);
+        int tensor  = (int)pm_fb_read_field(gpu_md, md_len, t0, t0_vt, t0_vt_len, 44u, 1u);
+
+        int spill_stores = 0, spill_loads = 0, stack_frame = 0;
+        if (regs >= 126 || (regs >= 124 && scratch > 16)) {
+            spill_stores = scratch;
+            spill_loads  = scratch;
+            stack_frame  = scratch;
+        } else if (tensor == 0 && scratch > 16) {
+            stack_frame = scratch;
+        }
+
+        sum.total_kernels++;
+        if (regs > sum.max_regs) sum.max_regs = regs;
+        sum.total_spill_stores_bytes += spill_stores;
+        sum.total_spill_loads_bytes  += spill_loads;
+        sum.total_stack_frame_bytes  += stack_frame;
+
+        int eff = spill_stores > spill_loads ? spill_stores : spill_loads;
+        if (stack_frame > eff) eff = stack_frame;
+        if (eff > 0) {
+            sum.spilling_kernels++;
+            int wmax = pm_ksp_lookup_waiver(kname);
+            if (wmax > 0 && eff <= wmax) {
+                sum.waived_kernels++;
+            } else {
+                if (sum.unwaived_spilling_kernels == 0) {
+                    sum.first_bad_regs         = regs;
+                    sum.first_bad_spill_stores = spill_stores;
+                    sum.first_bad_spill_loads  = spill_loads;
+                    sum.first_bad_stack_frame  = stack_frame;
+                    snprintf(sum.first_bad_kernel, sizeof sum.first_bad_kernel, "%s", kname);
+                }
+                sum.unwaived_spilling_kernels++;
+            }
+        }
+    }
+
+    if (sum.total_kernels == 0) {
+        note("pm_verify_archive_zero_spill: 0 AppleGPU kernel entries in binary archive");
+        return PM_ARGUMENT;
+    }
+    if (out_summary) *out_summary = sum;
+    pm_store_spill_summary(&sum);
+    if (strict_gate && sum.unwaived_spilling_kernels > 0) {
+        note("zero-spill gate failed (kernel=%s, regs=%d, spill_stores=%d, spill_loads=%d, stack_frame=%d)",
+             sum.first_bad_kernel, sum.first_bad_regs,
+             sum.first_bad_spill_stores, sum.first_bad_spill_loads, sum.first_bad_stack_frame);
+        fprintf(stderr,
+                "[psionic-spill-gate] ERROR backend=metal kernel=%s regs=%d spill_stores=%d spill_loads=%d stack_frame=%d unwaived=%d\n",
+                sum.first_bad_kernel, sum.first_bad_regs,
+                sum.first_bad_spill_stores, sum.first_bad_spill_loads,
+                sum.first_bad_stack_frame, sum.unwaived_spilling_kernels);
+        return PM_COMPILE;
+    }
+    return PM_OK;
 }
 
 static PmStatus compile_impl(const char *source, size_t length, const char *name, int fast_math, PmModule *module, double *seconds) {
@@ -798,6 +1360,7 @@ typedef struct {
 typedef struct {
     void *pso; /* __bridge_retained id<MTLComputePipelineState> */
     NSUInteger max_threads;
+    NSUInteger static_tg_mem;
     char name[64];
 } PmKernelImpl;
 
@@ -865,11 +1428,66 @@ static PmStatus build_one_kernel(PmModuleImpl *m, const char *name, int allow_ar
     PmKernelImpl *k = (PmKernelImpl *)malloc(sizeof *k);
     if (!k) return PM_MEMORY;
     k->max_threads = pipeline.maxTotalThreadsPerThreadgroup;
+    k->static_tg_mem = pipeline.staticThreadgroupMemoryLength;
     k->pso = (__bridge_retained void *)pipeline;
     snprintf(k->name, sizeof k->name, "%s", name);
     *kernel = k;
     if (out_desc) *out_desc = desc;
     return PM_OK;
+}
+
+static PmStatus pm_audit_descriptors_spill(NSArray *descs, PmKernel *kernels, int count) {
+    int strict = pm_strict_spill_gate_enabled();
+    if (!strict && !pm_spill_audit_enabled()) return PM_OK;
+    MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+    NSError *err = nil;
+    id<MTLBinaryArchive> audit_arch = [device newBinaryArchiveWithDescriptor:bad error:&err];
+    if (!audit_arch) {
+        if (strict) { note("pm_audit_descriptors_spill: failed to create MTLBinaryArchive"); return PM_COMPILE; }
+        return PM_OK;
+    }
+    int added = 0;
+    for (id item in descs) {
+        if ([item isKindOfClass:[MTLComputePipelineDescriptor class]]) {
+            if ([audit_arch addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)item error:&err]) {
+                added++;
+            }
+        }
+    }
+    if (added == 0) return PM_OK;
+    const char *tdir = getenv("TMPDIR");
+    if (!tdir || !tdir[0]) tdir = "/tmp";
+    uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    char tmp_path[512];
+    int n = snprintf(tmp_path, sizeof tmp_path, "%s/psionic-spill-%d-%u.binarch", tdir, (int)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof tmp_path) return PM_OK;
+    NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path]];
+    if (![audit_arch serializeToURL:url error:&err]) {
+        unlink(tmp_path);
+        if (strict) { note("pm_audit_descriptors_spill: serializeToURL failed"); return PM_COMPILE; }
+        return PM_OK;
+    }
+    NSData *blob = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:tmp_path]];
+    unlink(tmp_path);
+    if (!blob || blob.length == 0) {
+        if (strict) { note("pm_audit_descriptors_spill: empty serialized archive"); return PM_COMPILE; }
+        return PM_OK;
+    }
+    PmSpillSummary sum;
+    PmStatus vst = pm_verify_archive_zero_spill(blob.bytes, blob.length, strict, &sum);
+    int max_tg_mem = 0;
+    int min_max_tpg = 0;
+    for (int i = 0; i < count; i++) {
+        if (kernels && kernels[i]) {
+            PmKernelImpl *ki = (PmKernelImpl *)kernels[i];
+            if ((int)ki->static_tg_mem > max_tg_mem) max_tg_mem = (int)ki->static_tg_mem;
+            if (min_max_tpg == 0 || (int)ki->max_threads < min_max_tpg) min_max_tpg = (int)ki->max_threads;
+        }
+    }
+    sum.max_threadgroup_mem_bytes = max_tg_mem;
+    sum.min_max_threads_per_tg    = min_max_tpg;
+    pm_store_spill_summary(&sum);
+    return vst;
 }
 
 PmStatus pm_kernel(PmModule module, const char *name, PmKernel *kernel) {
@@ -884,12 +1502,19 @@ PmStatus pm_kernel(PmModule module, const char *name, PmKernel *kernel) {
         if (workers <= 1) pthread_mutex_lock(&pm_compile_serial_mu);
         PmStatus st = build_one_kernel(m, name, 1, kernel, &desc, &hit);
         if (workers <= 1) pthread_mutex_unlock(&pm_compile_serial_mu);
+        if (st == PM_OK && desc && pm_spill_audit_enabled()) {
+            PmStatus gst = pm_audit_descriptors_spill(@[ desc ], kernel, 1);
+            if (gst != PM_OK) {
+                pm_kernel_free(*kernel);
+                *kernel = NULL;
+                return gst;
+            }
+        }
         if (st == PM_OK && !hit && m->archive && m->cache_path[0] && desc) {
             id<MTLBinaryArchive> arch = (__bridge id<MTLBinaryArchive>)m->archive;
             NSError *aerr = nil;
             if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
                 pm_kc_save_archive_atomic(m, arch);
-                m->archive_from_disk = 1;
             }
             if (purge_arenas) (void)malloc_zone_pressure_relief(NULL, 0);
         }
@@ -912,8 +1537,10 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
         double t0 = now();
 
         id<MTLBinaryArchive> arch = m->archive ? (__bridge id<MTLBinaryArchive>)m->archive : nil;
+        int audit_spills = pm_spill_audit_enabled();
         int can_save = (arch != nil && m->cache_path[0] != '\0') ? 1 : 0;
-        NSMutableArray *descs = can_save ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
+        int keep_descs = (can_save || audit_spills) ? 1 : 0;
+        NSMutableArray *descs = keep_descs ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
         if (descs) {
             for (int i = 0; i < count; i++) [descs addObject:[NSNull null]];
         }
@@ -929,11 +1556,11 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
                     MTLComputePipelineDescriptor *d = nil;
                     PmKernel k = NULL;
                     int hit = 0;
-                    PmStatus st = build_one_kernel(m, names[i], 1, &k, can_save ? &d : NULL, &hit);
+                    PmStatus st = build_one_kernel(m, names[i], 1, &k, keep_descs ? &d : NULL, &hit);
                     if (st == PM_OK) {
                         out_kernels[i] = k;
                         if (hit) hit_count++;
-                        else if (can_save && d) descs[i] = d;
+                        if (keep_descs && d && (!hit || audit_spills)) descs[i] = d;
                     } else if (first_err == PM_OK) {
                         first_err = st;
                         first_idx = i;
@@ -950,12 +1577,13 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
                     MTLComputePipelineDescriptor *d = nil;
                     PmKernel k = NULL;
                     int hit = 0;
-                    PmStatus st = build_one_kernel(m, names[idx], 1, &k, can_save ? &d : NULL, &hit);
+                    PmStatus st = build_one_kernel(m, names[idx], 1, &k, keep_descs ? &d : NULL, &hit);
                     if (st == PM_OK) {
                         out_kernels[idx] = k;
                         if (hit) {
                             __atomic_add_fetch(&hit_count, 1, __ATOMIC_RELAXED);
-                        } else if (can_save && d) {
+                        }
+                        if (keep_descs && d && (!hit || audit_spills)) {
                             @synchronized(descs) {
                                 descs[idx] = d;
                             }
@@ -970,10 +1598,10 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
                     MTLComputePipelineDescriptor *d = nil;
                     PmKernel k = NULL;
                     int hit = 0;
-                    PmStatus st = build_one_kernel(m, names[i], 0, &k, can_save ? &d : NULL, &hit);
+                    PmStatus st = build_one_kernel(m, names[i], 0, &k, keep_descs ? &d : NULL, &hit);
                     if (st == PM_OK) {
                         out_kernels[i] = k;
-                        if (can_save && d) descs[i] = d;
+                        if (keep_descs && d) descs[i] = d;
                     } else if (first_err == PM_OK) {
                         first_err = st;
                         first_idx = i;
@@ -987,6 +1615,13 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
             for (int i = 0; i < count; i++) { pm_kernel_free(out_kernels[i]); out_kernels[i] = NULL; }
             if (first_idx >= 0) note("pm_kernels_batch failed at %s: %s", names[first_idx], prev_err);
             return first_err;
+        }
+        if (audit_spills && descs) {
+            PmStatus gst = pm_audit_descriptors_spill(descs, out_kernels, count);
+            if (gst != PM_OK) {
+                for (int i = 0; i < count; i++) { pm_kernel_free(out_kernels[i]); out_kernels[i] = NULL; }
+                return gst;
+            }
         }
         int all_hit = (hit_count == count) ? 1 : 0;
         if (!all_hit && can_save) {
@@ -1002,7 +1637,6 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
             }
             if (added > 0) {
                 pm_kc_save_archive_atomic(m, arch);
-                m->archive_from_disk = 1;
             }
         }
         if (!all_hit && purge_arenas) {
@@ -4172,6 +4806,11 @@ PmStatus pm_probe_roofline(PmRooflineProbe *out) {
             } else {
                 const bool using_m5_fn = [fn.name isEqualToString:@"pm_roofline_gemm_m5"];
                 snprintf(out->gemm_source, sizeof(out->gemm_source), "%s", using_m5_fn ? "m5_matmul2d_f16" : "simdgroup_f16");
+                MTLComputePipelineDescriptor *rdesc = [MTLComputePipelineDescriptor new];
+                rdesc.computeFunction = fn;
+                PmKernelImpl rk = { (__bridge void *)pso, pso.maxTotalThreadsPerThreadgroup, pso.staticThreadgroupMemoryLength, "" };
+                PmKernel rkp = &rk;
+                (void)pm_audit_descriptors_spill(@[ rdesc ], &rkp, 1);
                 const size_t ab_bytes = 8192ULL * 8192ULL * sizeof(uint16_t);
                 const size_t c_bytes  = 8192ULL * 8192ULL * sizeof(float);
                 id<MTLBuffer> bA = [device newBufferWithLength:ab_bytes options:opts];

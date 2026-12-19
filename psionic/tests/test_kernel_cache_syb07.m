@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -611,6 +612,120 @@ int main(int argc, char **argv) {
         unsetenv("PSIONIC_HOST_HEADROOM_BYTES");
         unsetenv("PSIONIC_TPU_ABI_FINGERPRINT");
         printf("[SYB-07 TPU PJRT] cold->warm DeserializeAndLoad hit, 0-ULP execute, ABI-bump invalidation, and <8 GiB 1-worker throttle verified\n");
+    }
+
+    /* 6. PBD-07 (psionic#1291): Bounded 120s fail-open manifest.lock timeout & I/O watchdog! */
+    {
+        CHECK(cs_kcache_clamp_timeout_ms(0) == 120000);
+        CHECK(cs_kcache_clamp_timeout_ms(-5) == 120000);
+        CHECK(cs_kcache_clamp_timeout_ms(500) == 500);
+        CHECK(cs_kcache_clamp_timeout_ms(700000) == 600000);
+        int64_t slp_val = -1;
+        coax_v_s64 slp_s = { &slp_val, 1 };
+        CHECK(cs_kcache_lock_step(1, 0, 500, 0, slp_s) == 1 && slp_val == 1);
+        CHECK(cs_kcache_lock_step(1, 495, 500, 5, slp_s) == 1 && slp_val == 5);
+        CHECK(cs_kcache_lock_step(1, 500, 500, 5, slp_s) == 2 && slp_val == 0);
+        CHECK(cs_kcache_lock_step(3, 0, 120000, 0, slp_s) == 2 && slp_val == 0);
+
+        char kstorage[64][64];
+        const char *kptrs[64];
+        size_t clen = 0;
+        int kcnt = 0;
+        char *csrc = build_combined_shader(metal_path, &clen, kstorage, kptrs, &kcnt);
+        CHECK(csrc != NULL && kcnt >= 2);
+        const char *two_names[2] = { kptrs[0], kptrs[kcnt - 1] };
+
+        char lock_dir[512], lock_file[576];
+        snprintf(lock_dir, sizeof lock_dir, "%s/pbd07-locked-cache", tmp_root);
+        CHECK(mkdir(lock_dir, 0700) == 0);
+        snprintf(lock_file, sizeof lock_file, "%s/manifest.lock", lock_dir);
+
+        int rdy_pipe[2], rel_pipe[2];
+        CHECK(pipe(rdy_pipe) == 0 && pipe(rel_pipe) == 0);
+        pid_t holder = fork();
+        CHECK(holder >= 0);
+        if (holder == 0) {
+            close(rdy_pipe[0]);
+            close(rel_pipe[1]);
+            int lfd = open(lock_file, O_RDWR | O_CREAT, 0600);
+            if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) != 0) _exit(2);
+            if (write(rdy_pipe[1], "L", 1) != 1) _exit(3);
+            close(rdy_pipe[1]);
+            char ch = 0;
+            (void)read(rel_pipe[0], &ch, 1);
+            (void)flock(lfd, LOCK_UN);
+            close(lfd);
+            close(rel_pipe[0]);
+            _exit(0);
+        }
+        close(rdy_pipe[1]);
+        close(rel_pipe[0]);
+        char lch = 0;
+        CHECK(read(rdy_pipe[0], &lch, 1) == 1 && lch == 'L');
+        close(rdy_pipe[0]);
+
+        setenv("PSIONIC_KERNEL_CACHE", "1", 1);
+        setenv("PSIONIC_KERNEL_CACHE_DIR", lock_dir, 1);
+        setenv("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", "500", 1);
+
+        int pm_fb0 = pm_cache_timeout_fallbacks();
+        uint32_t lock_bits[256] = {0};
+        double l_pso_ms = 0.0, l_tot_ms = 0.0;
+        int l_hit = -1;
+        double tw0 = mono_ms();
+        CHECK(run_metal_compile_and_dispatch(csrc, clen, two_names, 2, lock_bits, &l_pso_ms, &l_tot_ms, &l_hit) == 0);
+        double pm_lock_ms = mono_ms() - tw0;
+        CHECK(l_hit == 0);
+        CHECK(memcmp(lock_bits, nocache_bits, sizeof lock_bits) == 0);
+        CHECK(pm_cache_timeout_fallbacks() - pm_fb0 == 1);
+        CHECK(pm_lock_ms >= 450.0 && pm_lock_ms < 1000.0);
+
+        static const char *k_tpu_mlir =
+            "module @pbd07_lock {\n"
+            "  func.func public @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {\n"
+            "    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>\n"
+            "    return %0 : tensor<4xf32>\n"
+            "  }\n"
+            "}\n";
+        setenv("OA_LIBTPU_PATH", mock_pjrt, 1);
+        PtDeviceInfo tinfo;
+        CHECK(pt_open(&tinfo) == PT_OK);
+        int pt_fb0 = pt_cache_timeout_fallbacks();
+        PtExecutable tex = NULL;
+        double tcs = 0.0;
+        double t_tpu0 = mono_ms();
+        CHECK(pt_compile_mlir(k_tpu_mlir, strlen(k_tpu_mlir), NULL, 0, &tex, &tcs) == PT_OK);
+        double pt_lock_ms = mono_ms() - t_tpu0;
+        CHECK(pt_last_kernel_cache_hit() == 0);
+        CHECK(pt_cache_timeout_fallbacks() - pt_fb0 == 1);
+        CHECK(pt_lock_ms >= 450.0 && pt_lock_ms < 1000.0);
+        CHECK(pt_executable_destroy(tex) == PT_OK);
+        CHECK(pt_close() == PT_OK);
+
+        CHECK(write(rel_pipe[1], "U", 1) == 1);
+        close(rel_pipe[1]);
+        int hst = 0;
+        CHECK(waitpid(holder, &hst, 0) == holder && WIFEXITED(hst) && WEXITSTATUS(hst) == 0);
+
+        /* Immediate fail-open on read-only directory (EACCES/EROFS path) with 0 stall! */
+        char ro_dir[512];
+        snprintf(ro_dir, sizeof ro_dir, "%s/pbd07-readonly-cache", tmp_root);
+        CHECK(mkdir(ro_dir, 0500) == 0);
+        setenv("PSIONIC_KERNEL_CACHE_DIR", ro_dir, 1);
+        setenv("PSIONIC_KERNEL_CACHE_TIMEOUT_MS", "5000", 1);
+
+        int pm_fb1 = pm_cache_timeout_fallbacks();
+        double tro0 = mono_ms();
+        CHECK(run_metal_compile_and_dispatch(csrc, clen, two_names, 2, lock_bits, &l_pso_ms, &l_tot_ms, &l_hit) == 0);
+        double pm_ro_ms = mono_ms() - tro0;
+        CHECK(pm_cache_timeout_fallbacks() - pm_fb1 == 1);
+        CHECK(pm_ro_ms < 400.0);
+        CHECK(chmod(ro_dir, 0700) == 0);
+        unsetenv("PSIONIC_KERNEL_CACHE_TIMEOUT_MS");
+        free(csrc);
+
+        printf("[PBD-07 Watchdog] manifest.lock 500ms timeout fail-open: Metal=%.1f ms (fallbacks=+1), TPU=%.1f ms (fallbacks=+1), RO-dir=%.1f ms\n",
+               pm_lock_ms, pt_lock_ms, pm_ro_ms);
     }
 
     printf("ALL SYB-07 KERNEL CACHE & LOW-RAM THROTTLE CHECKS PASSED\n");

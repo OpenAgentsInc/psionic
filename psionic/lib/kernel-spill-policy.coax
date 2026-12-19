@@ -1,0 +1,684 @@
+// Authority compile-time zero-register-spill (lmem == 0) CI gate & versioned
+// #allow_spill waiver policy across CUDA ptxas/NVRTC and Apple Silicon Metal 4
+// AGX binary archives (Issue #1291 / PBD-07).
+//
+// Enforces zero register-spill stores, zero register-spill loads, and zero
+// unwaived thread-local stack frames across all hot decode, prefill, GDN, MoE,
+// and sampling kernels unless explicitly listed in the versioned, reason-
+// annotated allow_spill(kernel, max_bytes, reason) table within its byte cap.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/kernel-spill-policy.coax --library --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/kernel-spill-policy.coax --library --pkg coax=coax/lib --jobs 4
+#authority;
+
+KSP_POLICY_VERSION           :: 1;
+KSP_WAIVER_COUNT             :: 69;
+KSP_MAX_KERNEL_NAME          :: 128;
+KSP_MIN_REASON_BYTES         :: 8;
+KSP_MAX_REASON_BYTES         :: 256;
+KSP_MAX_WAIVER_BYTES         :: 8192;
+KSP_METAL_GPR_CEILING        :: 126;
+KSP_METAL_VEC4_GPR_CEILING   :: 124;
+KSP_METAL_ABI_SLOT_BYTES     :: 16;
+KSP_PTXAS_SUMMARY_LEN        :: 15;
+
+KSP_DECISION_PASS                :: 0;
+KSP_DECISION_WAIVED              :: 1;
+KSP_DECISION_FAIL_UNWAIVED       :: 2;
+KSP_DECISION_FAIL_EXCEEDS_WAIVER :: 3;
+KSP_DECISION_FAIL_INVALID_POLICY :: 4;
+
+KspWaiver :: struct {
+  kernel: string;
+  max_bytes: int;
+  reason: string;
+}
+
+#test "allow_spill validation and Metal AGX binary metadata classification cover exact boundaries" {
+  k_ok := [7] u8.[107, 95, 99, 108, 101, 97, 110]; // "k_clean"
+  r_ok := [12] u8.[112, 114, 101, 102, 105, 108, 108, 32, 116, 105, 108, 101]; // "prefill tile"
+  #assert ksp_allow_spill_valid(k_ok[0..<1], 1, r_ok[0..<8]);
+  #assert ksp_allow_spill_valid(k_ok[..], KSP_MAX_WAIVER_BYTES, r_ok[..]);
+
+  big_k: [129] u8;
+  big_r: [257] u8;
+  #assert ksp_allow_spill_valid(big_k[0..<128], 64, big_r[0..<256]);
+  #assert !ksp_allow_spill_valid(k_ok[0..<0], 64, r_ok[..]);
+  #assert !ksp_allow_spill_valid(big_k[..], 64, r_ok[..]);
+  #assert !ksp_allow_spill_valid(k_ok[..], 0, r_ok[..]);
+  #assert !ksp_allow_spill_valid(k_ok[..], -1, r_ok[..]);
+  #assert !ksp_allow_spill_valid(k_ok[..], KSP_MAX_WAIVER_BYTES + 1, r_ok[..]);
+  #assert !ksp_allow_spill_valid(k_ok[..], 64, r_ok[0..<7]);
+  #assert !ksp_allow_spill_valid(k_ok[..], 64, big_r[..]);
+
+  st: [3] int;
+  // Clean kernel: 0 scratch (pre-dirty st to verify all 3 outputs are zeroed)
+  st[0] = 99; st[1] = 88; st[2] = 77;
+  #assert ksp_classify_metal_binary_stats(72, 0, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  // Coax 16-byte coax_err[2] ABI wrapper slot below 126-GPR ceiling (including 124/125) -> 0 spill, 0 user stack
+  #assert ksp_classify_metal_binary_stats(123, 17, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 17;
+  #assert ksp_classify_metal_binary_stats(124, 16, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  #assert ksp_classify_metal_binary_stats(125, 16, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  // float4-aligned 124-GPR ceiling with >16B scratch -> hardware register spill!
+  #assert ksp_classify_metal_binary_stats(124, 17, 1, st[..]) && st[0] == 17 && st[1] == 17 && st[2] == 17;
+  #assert ksp_classify_metal_binary_stats(124, 640, 0, st[..]) && st[0] == 640 && st[1] == 640 && st[2] == 640;
+  // Explicit per-thread stack array below 124-GPR ceiling (272B) -> stack_frame_bytes > 0, 0 GPR spill
+  #assert ksp_classify_metal_binary_stats(47, 272, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 272;
+  // Hardware simdgroup_matrix / cooperative_tensor tile descriptor below 126-GPR ceiling -> 0 spill
+  #assert ksp_classify_metal_binary_stats(108, 1040, 1, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  #assert ksp_classify_metal_binary_stats(108, 1040, -1, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  // At 126-GPR AGX ceiling: 0 scratch is clean; >0 scratch is hardware register spill
+  #assert ksp_classify_metal_binary_stats(126, 0, 0, st[..]) && st[0] == 0 && st[1] == 0 && st[2] == 0;
+  #assert ksp_classify_metal_binary_stats(126, 16, 1, st[..]) && st[0] == 16 && st[1] == 16 && st[2] == 16;
+  #assert ksp_classify_metal_binary_stats(126, 640, 0, st[..]) && st[0] == 640 && st[1] == 640 && st[2] == 640;
+  #assert ksp_classify_metal_binary_stats(128, 64, 0, st[..]) && st[0] == 64 && st[1] == 64 && st[2] == 64;
+
+  // Invalid bounds rejected
+  big_st: [4] int;
+  #assert !ksp_classify_metal_binary_stats(-1, 0, 0, st[..]);
+  #assert !ksp_classify_metal_binary_stats(64, -1, 0, st[..]);
+  #assert !ksp_classify_metal_binary_stats(64, 0, 0, st[0..<2]);
+  #assert !ksp_classify_metal_binary_stats(64, 0, 0, big_st[..]);
+}
+
+#test "versioned allow_spill table enforces non-empty reasons, strict alphabetical uniqueness, exact byte caps, and zero hot decode waivers" {
+  ws := ksp_waivers();
+  want_max := [69] int.[
+    80, 32, 112, 80, 32, 336, 32, 32, 32, 48, 96, 4112, 64, 32, 32,
+    448, 624, 240, 16, 224, 128, 32, 112, 96, 128, 160, 288, 192, 48, 288,
+    80, 432, 752, 32, 32, 16, 16, 112, 256, 544, 64, 912, 784, 592, 880,
+    320, 160, 128, 304, 16, 224, 64, 32, 288, 128, 288, 112, 496, 32, 80,
+    272, 128, 224, 48, 16, 240, 160, 128, 48
+  ];
+  kb: [128] u8;
+  rb: [256] u8;
+  verd: [2] int;
+  wmax: [1] int;
+
+  for i: 0..<KSP_WAIVER_COUNT {
+    w := ws[i];
+    klen := w.kernel.count;
+    rlen := w.reason.count;
+    #assert klen >= 4 && klen <= KSP_MAX_KERNEL_NAME;
+    #assert rlen >= 12 && rlen <= KSP_MAX_REASON_BYTES;
+    for j: 0..<klen { kb[j] = w.kernel[j]; }
+    for j: 0..<rlen { rb[j] = w.reason[j]; }
+    #assert ksp_allow_spill_valid(kb[0..<klen], w.max_bytes, rb[0..<rlen]);
+    if i > 0 {
+      #assert ksp_str_lt(ws[i - 1].kernel, w.kernel);
+    }
+    #assert ksp_lookup_waiver(kb[0..<klen], wmax[..]) && wmax[0] == want_max[i];
+    // At exact max_bytes: WAIVED and passes strict gate
+    #assert ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<klen], 126, want_max[i], 0, 0, verd[..]);
+    #assert verd[0] == KSP_DECISION_WAIVED && verd[1] == want_max[i];
+    // 1 byte above max_bytes: FAIL_EXCEEDS_WAIVER under strict gate, advisory true when strict_gate == 0
+    #assert !ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<klen], 126, 0, want_max[i] + 1, 0, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_EXCEEDS_WAIVER && verd[1] == want_max[i] + 1;
+    #assert ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 0, kb[0..<klen], 126, 0, 0, want_max[i] + 1, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_EXCEEDS_WAIVER && verd[1] == want_max[i] + 1;
+  }
+
+  // Hot decode, GDN, MoE, sampling, and synthetic kernels are NEVER waived
+  hot_names := [8] string.[
+    "q4k_gdn_recurrence",
+    "q4k_gdn_rec_fast",
+    "q4k_moe_gu_q4s4_q8_d",
+    "q4k_argmax_s1",
+    "gl_gemv_q4s4",
+    "ink_moe_gu_q4s",
+    "nc_iq4s_proj_nb",
+    "pbd07_synth_spill_kernel"
+  ];
+  for h: 0..<8 {
+    hs := hot_names[h];
+    for j: 0..<hs.count { kb[j] = hs[j]; }
+    #assert !ksp_lookup_waiver(kb[0..<hs.count], wmax[..]) && wmax[0] == 0;
+    // 0 spill passes
+    #assert ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<hs.count], 96, 0, 0, 0, verd[..]);
+    #assert verd[0] == KSP_DECISION_PASS && verd[1] == 0;
+    // Even 4 bytes of spill_stores, spill_loads, or stack_frame fails strict gate
+    #assert !ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<hs.count], 126, 4, 0, 0, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_UNWAIVED && verd[1] == 4;
+    #assert !ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<hs.count], 126, 0, 8, 0, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_UNWAIVED && verd[1] == 8;
+    #assert !ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 1, kb[0..<hs.count], 64, 0, 0, 16, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_UNWAIVED && verd[1] == 16;
+    // Advisory mode (strict_gate == 0) returns true while surfacing FAIL_UNWAIVED
+    #assert ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 0, kb[0..<hs.count], 126, 12, 20, 8, verd[..]);
+    #assert verd[0] == KSP_DECISION_FAIL_UNWAIVED && verd[1] == 20;
+  }
+
+  // Lookup & evaluate parameter bounds and policy version mismatch rejection
+  big_wmax: [2] int;
+  big_verd: [3] int;
+  big_kb: [129] u8;
+  for j: 0..<129 { big_kb[j] = 97; }
+  #assert !ksp_lookup_waiver(kb[0..<0], wmax[..]);
+  #assert !ksp_lookup_waiver(big_kb[..], wmax[..]);
+  #assert !ksp_lookup_waiver(kb[0..<4], wmax[0..<0]);
+  #assert !ksp_lookup_waiver(kb[0..<4], big_wmax[..]);
+  #assert !ksp_str_lt("abc", "abc") && ksp_str_lt("ab", "abc") && !ksp_str_lt("abc", "ab");
+  #assert !ksp_is_ident_byte(47) && ksp_is_ident_byte(48) && ksp_is_ident_byte(57) && !ksp_is_ident_byte(58);
+  #assert !ksp_is_ident_byte(64) && ksp_is_ident_byte(65) && ksp_is_ident_byte(90) && !ksp_is_ident_byte(91);
+  #assert !ksp_is_ident_byte(94) && ksp_is_ident_byte(95) && !ksp_is_ident_byte(96);
+  #assert ksp_is_ident_byte(97) && ksp_is_ident_byte(122) && !ksp_is_ident_byte(123);
+
+  // Valid 1-byte and 128-byte kernel names succeed; 0-byte and 129-byte fail and zero verd[1]
+  #assert ksp_evaluate_kernel_spill(1, 1, big_kb[0..<1], 64, 0, 0, 0, verd[..]) && verd[0] == KSP_DECISION_PASS;
+  #assert ksp_evaluate_kernel_spill(1, 1, big_kb[0..<128], 64, 0, 0, 0, verd[..]) && verd[0] == KSP_DECISION_PASS;
+  verd[1] = 99;
+  #assert !ksp_evaluate_kernel_spill(0, 1, kb[0..<4], 64, 0, 0, 0, verd[..]) && verd[0] == KSP_DECISION_FAIL_INVALID_POLICY && verd[1] == 0;
+  #assert !ksp_evaluate_kernel_spill(2, 0, kb[0..<4], 64, 0, 0, 0, verd[..]) && verd[0] == KSP_DECISION_FAIL_INVALID_POLICY;
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<0], 64, 0, 0, 0, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, big_kb[..], 64, 0, 0, 0, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], -1, 0, 0, 0, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], 64, -1, 0, 0, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], 64, 0, -1, 0, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], 64, 0, 0, -1, verd[..]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], 64, 0, 0, 0, verd[0..<1]);
+  #assert !ksp_evaluate_kernel_spill(1, 1, kb[0..<4], 64, 0, 0, 0, big_verd[..]);
+  // Length-mismatch near-miss on first waiver ("gl_attn_trunk_flash_m5" vs prefix & +1 char) must NOT match
+  w0 := ws[0].kernel;
+  for j: 0..<w0.count { kb[j] = w0[j]; }
+  kb[w0.count] = 95;
+  #assert !ksp_lookup_waiver(kb[0..<w0.count - 1], wmax[..]);
+  #assert !ksp_lookup_waiver(kb[0..<w0.count + 1], wmax[..]);
+  kb[0] ^= 1;
+  #assert !ksp_lookup_waiver(kb[0..<w0.count], wmax[..]);
+}
+
+#test "ptxas -v log parser extracts exact (kernel, regs, smem, cmem, stack, spill_stores, spill_loads) and enforces strict gate" {
+  clean_log_s := "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'q4_gdn_recurrence' for 'sm_90a'\nptxas info    : Function properties for q4_gdn_recurrence\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 64 registers, used 1 barriers, 14336 bytes smem, 384 bytes cmem[0], 8 bytes cmem[2]\nptxas info    : Compiling entry function 'ink_proj_mma' for 'sm_90a'\nptxas info    : Function properties for ink_proj_mma\n    64 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 90 registers, 8192 bytes smem, 400 bytes cmem[0]\n";
+  cl: [640] u8;
+  for i: 0..<clean_log_s.count { cl[i] = clean_log_s[i]; }
+  sum: [15] int;
+  bad_k: [128] u8;
+  for i: 0..<128 { bad_k[i] = 0xAA; }
+  #assert ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, cl[0..<clean_log_s.count], sum[..], bad_k[..]);
+  #assert bad_k[0] == 0 && bad_k[127] == 0;
+  #assert sum[0] == 2;      // total_kernels
+  #assert sum[1] == 1;      // spilling_kernels (ink_proj_mma has 64B stack frame)
+  #assert sum[2] == 1;      // waived_kernels (ink_proj_mma <= 64B)
+  #assert sum[3] == 0;      // unwaived_spilling_kernels
+  #assert sum[4] == 90;     // max_regs
+  #assert sum[5] == 14336;  // max_smem_bytes
+  #assert sum[6] == 400;    // max_cmem_bytes (384+8=392 vs 400)
+  #assert sum[7] == 0;      // total_spill_stores_bytes
+  #assert sum[8] == 0;      // total_spill_loads_bytes
+  #assert sum[9] == 64;     // total_stack_frame_bytes
+  #assert sum[14] == 0;     // no failing kernel
+
+  // Synthetic spilling kernel log: captures exact (kernel, regs, spill_stores, spill_loads) even though Used <regs> follows Function properties!
+  spill_log_s := "info    : Compiling entry function 'q4_hot_decode_gemv' for 'sm_89'\r\n    16 bytes stack frame, 32 bytes spill stores, 48 bytes spill loads\r\ninfo    : Used 128 registers, 4096 bytes smem, 368 bytes cmem[0]\r\ninfo    : Compiling entry function 'q4_second_spill' for 'sm_89'\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\ninfo    : Used 72 registers, 24 bytes lmem, 352 bytes cmem[0]";
+  sl: [512] u8;
+  for i: 0..<spill_log_s.count { sl[i] = spill_log_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, sl[0..<spill_log_s.count], sum[..], bad_k[..]);
+  #assert sum[0] == 2 && sum[1] == 2 && sum[2] == 0 && sum[3] == 2;
+  #assert sum[4] == 128 && sum[5] == 4096 && sum[6] == 368;
+  #assert sum[7] == 32 && sum[8] == 48 && sum[9] == 40; // 16 + 24 lmem fallback
+  #assert sum[10] == 128 && sum[11] == 32 && sum[12] == 48 && sum[13] == 16;
+  want_bad := "q4_hot_decode_gemv";
+  #assert sum[14] == want_bad.count;
+  for i: 0..<want_bad.count { #assert bad_k[i] == want_bad[i]; }
+
+  // Advisory mode (strict_gate == 0) returns true while populating exact failure stats
+  #assert ksp_parse_ptxas_log(KSP_POLICY_VERSION, 0, sl[0..<spill_log_s.count], sum[..], bad_k[..]);
+  #assert sum[3] == 2 && sum[10] == 128 && sum[11] == 32 && sum[12] == 48;
+
+  // Empty log (0 entry functions), unterminated kernel quote, empty kernel quote, alpha-prefixed pseudo-digits, and bad slice sizes
+  empty_s := "ptxas info    : 0 bytes gmem\n";
+  el: [64] u8;
+  for i: 0..<empty_s.count { el[i] = empty_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, el[0..<empty_s.count], sum[..], bad_k[..]);
+
+  unterm_s := "Compiling entry function 'broken_name\n";
+  ul: [64] u8;
+  for i: 0..<unterm_s.count { ul[i] = unterm_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, ul[0..<unterm_s.count], sum[..], bad_k[..]);
+
+  empty_q_s := "Compiling entry function ''\n";
+  ql: [64] u8;
+  for i: 0..<empty_q_s.count { ql[i] = empty_q_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, ql[0..<empty_q_s.count], sum[..], bad_k[..]);
+
+  // Token boundary & helper edge cases: 1-kernel log, 1-char & 128-char & 129-char kernel names, 1-byte spill, index-0 digits, suffix-only line
+  one_s := "Compiling entry function 'a'\n19 registers\n";
+  ol: [64] u8;
+  for i: 0..<one_s.count { ol[i] = one_s[i]; }
+  #assert ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, ol[0..<one_s.count], sum[..], bad_k[..]) && sum[0] == 1 && sum[4] == 19;
+
+  one_sp_s := "Compiling entry function 'b'\n:1 bytes stack frame\n";
+  osl: [64] u8;
+  for i: 0..<one_sp_s.count { osl[i] = one_sp_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, osl[0..<one_sp_s.count], sum[..], bad_k[..]) && sum[1] == 1 && sum[9] == 1;
+
+  // 128-char kernel name passes; 129-char kernel name rejected
+  k128: [192] u8;
+  hdr_fn := "Compiling entry function '";
+  for i: 0..<hdr_fn.count { k128[i] = hdr_fn[i]; }
+  for i: 0..<128 { k128[hdr_fn.count + i] = 107; }
+  k128[hdr_fn.count + 128] = 39;
+  #assert ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, k128[0..<hdr_fn.count + 129], sum[..], bad_k[..]) && sum[0] == 1;
+  k128[hdr_fn.count + 128] = 107;
+  k128[hdr_fn.count + 129] = 39;
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, k128[0..<hdr_fn.count + 130], sum[..], bad_k[..]);
+
+  // Direct helper boundary checks for ksp_find_after_str & ksp_sum_uint_before
+  short_b := [4] u8.[97, 98, 99, 100];
+  #assert ksp_find_after_str(short_b[..], "abcdef") == -1;
+  #assert ksp_find_after_str(short_b[..], "abcd") == 4;
+  #assert ksp_find_after_str(short_b[..], "Xbcd") == -1;
+  #assert ksp_find_after_str(short_b[..], "cd") == 4;
+  suf_eq := [10] u8.[32, 114, 101, 103, 105, 115, 116, 101, 114, 115]; // " registers"
+  #assert ksp_sum_uint_before(suf_eq[..], " registers") == 0;
+  suf_bad0 := [11] u8.[55, 88, 114, 101, 103, 105, 115, 116, 101, 114, 115]; // "7Xregisters"
+  #assert ksp_sum_uint_before(suf_bad0[..], " registers") == 0;
+  suf_idx0 := [11] u8.[55, 32, 114, 101, 103, 105, 115, 116, 101, 114, 115]; // "7 registers"
+  #assert ksp_sum_uint_before(suf_idx0[..], " registers") == 7;
+
+  // Token boundary check: "x99 registers" or "1234567890 bytes smem" (10 digits) ignored cleanly
+  tok_s := "Compiling entry function 'k_tok'\nx99 registers, _8 bytes spill stores, 9 bytes spill loads, 0 bytes stack frame, 1234567890 bytes smem, 999999999 bytes cmem[0], 0 registers\n";
+  tl: [256] u8;
+  for i: 0..<tok_s.count { tl[i] = tok_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, tl[0..<tok_s.count], sum[..], bad_k[..]);
+  #assert sum[4] == 0 && sum[5] == 0 && sum[6] == 999999999 && sum[7] == 0 && sum[8] == 9;
+
+  big_sum: [16] int;
+  big_bk: [129] u8;
+  #assert !ksp_parse_ptxas_log(0, 1, cl[0..<clean_log_s.count], sum[..], bad_k[..]);
+  #assert !ksp_parse_ptxas_log(1, 1, cl[0..<clean_log_s.count], sum[0..<14], bad_k[..]);
+  #assert !ksp_parse_ptxas_log(1, 1, cl[0..<clean_log_s.count], big_sum[..], bad_k[..]);
+  #assert !ksp_parse_ptxas_log(1, 1, cl[0..<clean_log_s.count], sum[..], bad_k[0..<127]);
+  #assert !ksp_parse_ptxas_log(1, 1, cl[0..<clean_log_s.count], sum[..], big_bk[..]);
+}
+
+#forall "Metal binary classifier never reports negative bytes and flags all >=126 or vec4 >=124 GPR scratch as spill" regs: 0..<132, scratch: 0..<64 {
+  st: [3] int;
+  #assert ksp_classify_metal_binary_stats(regs, scratch, 0, st[..]);
+  #assert st[0] >= 0 && st[1] >= 0 && st[2] >= 0;
+  if regs >= 126 || (regs >= 124 && scratch > 16) {
+    #assert st[0] == scratch && st[1] == scratch && st[2] == scratch;
+  } else if scratch <= 16 {
+    #assert st[0] == 0 && st[1] == 0 && st[2] == 0;
+  } else {
+    #assert st[0] == 0 && st[1] == 0 && st[2] == scratch;
+  }
+}
+
+ksp_refuse :: () -> bool
+  #pure
+  #refusal_only
+  #ensures(!result)
+{
+  return false;
+}
+
+allow_spill :: (kernel: string, max_bytes: int, reason: string) -> KspWaiver #pure {
+  w: KspWaiver;
+  w.kernel = kernel;
+  w.max_bytes = max_bytes;
+  w.reason = reason;
+  return w;
+}
+
+ksp_str_lt :: (a: string, b: string) -> bool #effects(computes, reads, traps) {
+  n := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (at a.count == b.count both branches yield b.count)
+  for i: 0..<n {
+    if a[i] != b[i] {
+      return a[i] < b[i]; // mutant: equivalent (guarded by a[i] != b[i], so < and <= are identical)
+    }
+  }
+  return a.count < b.count;
+}
+
+ksp_slice_eq_str :: (a: [] const u8, b: string) -> bool #effects(computes, reads, traps) {
+  if a.count != b.count { return false; }
+  for i: 0..<b.count {
+    if a[i] != b[i] { return false; }
+  }
+  return true;
+}
+
+ksp_waivers :: () -> [KSP_WAIVER_COUNT] KspWaiver #pure {
+  return [KSP_WAIVER_COUNT] KspWaiver.[
+    allow_spill("gl_attn_trunk_flash_m5", 80, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_dflash_attn_block", 32, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_mm_i4b_128x64", 112, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_mm_i4b_64x64", 80, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("ink_dspark_kv_absorb", 32, "CUDA Hopper/Blackwell MLA KV-absorb local-index ABI frame (0 spill)"),
+    allow_spill("ink_flash_attn_m4", 336, "inkling M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("ink_moe_down_iq4", 32, "inkling router histogram/local wrapper frame (86 regs, 0 GPR spill)"),
+    allow_spill("ink_moe_down_iq4s", 32, "inkling router histogram/local wrapper frame (90 regs, 0 GPR spill)"),
+    allow_spill("ink_moe_down_q4s", 32, "inkling router histogram/local wrapper frame (95 regs, 0 GPR spill)"),
+    allow_spill("ink_moe_down_q8s", 48, "inkling router histogram/local wrapper frame (57 regs, 0 GPR spill)"),
+    allow_spill("ink_moe_gu_iq4_m4", 96, "inkling prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("ink_moe_plan_nb", 4112, "inkling router histogram/local wrapper frame (30 regs, 0 GPR spill)"),
+    allow_spill("ink_proj_mma", 64, "CUDA Hopper/Blackwell fused QKV Tensor Core ABI frame (0 spill)"),
+    allow_spill("ink_q8_mma", 32, "CUDA Hopper/Blackwell Q8_0 Tensor Core GEMM ABI frame (0 spill)"),
+    allow_spill("nc_mm_bf16_64x128", 32, "nemochonk M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_df_embed_block", 448, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_embed_hc_init", 624, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_fa_multislot_mma", 240, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_conv_l2", 16, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_step_fused", 224, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_wy_prep64_f16_mma", 128, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_wy_prep64_m5", 32, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_gdn_wy_prep64_mma", 112, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_wy_scan64_f16_mma", 96, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_gdn_wy_scan64_m5", 128, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_gdn_wy_scan64_mma", 160, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_hc_combine_norm_gate", 288, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_hc_up_mix_m5_64", 192, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_hc_up_mix_q8s", 48, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_hc_up_mix_q8s_v2", 288, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_m5_post_moe_hc_1", 80, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_m5_post_pre_moe_1", 432, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_matvec_any_nb", 752, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_mm_i4b_128x64", 32, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_mm_i4b_64x64", 32, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_mm_q8s_m5_128x64", 16, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_mm_q8s_m5_64x64", 16, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_mma_fewrow", 112, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_dn_q4k_nb", 256, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_dn_q6k_nb", 544, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_dn_q6s4_nb", 64, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_down_16r", 912, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_down_decode", 784, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_gu_16r", 592, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_gu_decode", 880, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_gu_q4k_nb", 320, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_moe_mm_i4b_dn_128", 160, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_i4b_dn_64", 128, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_i4b_gu_128", 304, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_i4b_gu_16", 16, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_i4b_gu_64", 224, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_q8s_dn_128", 64, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_moe_mm_q8s_dn_64", 32, "qwen4 M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4k_proj16_bf16_v2", 288, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj16_q4k", 128, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj16_q4k_u32", 288, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj16_q6k", 112, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj16_q6k_v2", 496, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj16_q6s4", 32, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_proj32_q6s4_hc", 80, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_dense_f16_mma", 272, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_dense_gqa_q4", 128, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_dense_mma", 224, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_score_blocks", 48, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_score_blocks_mma", 16, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_sparse8_mask_mma", 240, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_sparse8_mma", 160, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_qsa_sparse_mma", 128, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
+    allow_spill("q4k_router_top8_bf16_nb", 48, "qwen4 prefill/non-planar fallback kernel scratchpad bound")
+  ];
+}
+
+ksp_allow_spill_valid :: (kernel: [] const u8, max_bytes: int, reason: [] const u8) -> bool
+  #export_c
+  #pure
+  #ensures(!result || (kernel.count >= 1 && kernel.count <= KSP_MAX_KERNEL_NAME && old(max_bytes) >= 1 && old(max_bytes) <= KSP_MAX_WAIVER_BYTES && reason.count >= KSP_MIN_REASON_BYTES && reason.count <= KSP_MAX_REASON_BYTES))
+{
+  if kernel.count < 1 || kernel.count > KSP_MAX_KERNEL_NAME ||
+     max_bytes < 1 || max_bytes > KSP_MAX_WAIVER_BYTES ||
+     reason.count < KSP_MIN_REASON_BYTES || reason.count > KSP_MAX_REASON_BYTES {
+    return ksp_refuse();
+  }
+  return true;
+}
+
+ksp_lookup_waiver :: (kernel: [] const u8, out_max_bytes: [] int) -> bool
+  #export_c
+  #effects(all)
+{
+  if out_max_bytes.count != 1 { return ksp_refuse(); }
+  out_max_bytes[0] = 0;
+  ws := ksp_waivers();
+  for i: 0..<KSP_WAIVER_COUNT {
+    if ksp_slice_eq_str(kernel, ws[i].kernel) {
+      out_max_bytes[0] = ws[i].max_bytes;
+      return true;
+    }
+  }
+  return ksp_refuse();
+}
+
+ksp_classify_metal_binary_stats :: (
+  regs: int,
+  scratch_bytes: int,
+  uses_tensor_ops: int,
+  out_stats: [] int
+) -> bool
+  #export_c
+  #effects(all)
+{
+  if out_stats.count != 3 || regs < 0 || scratch_bytes < 0 {
+    return ksp_refuse();
+  }
+  out_stats[0] = 0;
+  out_stats[1] = 0;
+  out_stats[2] = 0;
+  if regs >= KSP_METAL_GPR_CEILING || (regs >= KSP_METAL_VEC4_GPR_CEILING && scratch_bytes > KSP_METAL_ABI_SLOT_BYTES) {
+    out_stats[0] = scratch_bytes;
+    out_stats[1] = scratch_bytes;
+    out_stats[2] = scratch_bytes;
+  } else if uses_tensor_ops == 0 && scratch_bytes > KSP_METAL_ABI_SLOT_BYTES {
+    out_stats[2] = scratch_bytes;
+  }
+  return true;
+}
+
+ksp_evaluate_kernel_spill :: (
+  policy_version: int,
+  strict_gate: int,
+  kernel_name: [] const u8,
+  regs: int,
+  spill_stores_bytes: int,
+  spill_loads_bytes: int,
+  stack_frame_bytes: int,
+  out_verdict: [] int
+) -> bool
+  #export_c
+  #effects(all)
+{
+  if out_verdict.count != 2 { return ksp_refuse(); }
+  out_verdict[0] = KSP_DECISION_FAIL_INVALID_POLICY;
+  out_verdict[1] = 0;
+  if policy_version != KSP_POLICY_VERSION ||
+     kernel_name.count < 1 || kernel_name.count > KSP_MAX_KERNEL_NAME ||
+     regs < 0 || spill_stores_bytes < 0 || spill_loads_bytes < 0 || stack_frame_bytes < 0 {
+    return ksp_refuse();
+  }
+  m1 := ifx spill_stores_bytes > spill_loads_bytes then spill_stores_bytes else spill_loads_bytes; // mutant: equivalent (at tie both branches yield the same byte count)
+  eff := ifx m1 > stack_frame_bytes then m1 else stack_frame_bytes; // mutant: equivalent (at tie both branches yield the same byte count)
+  out_verdict[1] = eff;
+  if eff == 0 {
+    out_verdict[0] = KSP_DECISION_PASS;
+    return true;
+  }
+  wmax: [1] int;
+  if ksp_lookup_waiver(kernel_name, wmax[..]) {
+    if eff <= wmax[0] {
+      out_verdict[0] = KSP_DECISION_WAIVED;
+      return true;
+    }
+    out_verdict[0] = KSP_DECISION_FAIL_EXCEEDS_WAIVER;
+    return strict_gate == 0;
+  }
+  out_verdict[0] = KSP_DECISION_FAIL_UNWAIVED;
+  return strict_gate == 0;
+}
+
+ksp_is_ident_byte :: (b: u8) -> bool #pure {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+ksp_find_after_str :: (line: [] const u8, needle: string) -> int #effects(computes, reads, traps) {
+  if line.count < needle.count { return -1; }
+  limit := line.count - needle.count + 1;
+  for i: 0..<limit {
+    ok := true;
+    for j: 0..<needle.count {
+      if line[i + j] != needle[j] {
+        ok = false;
+      }
+    }
+    if ok { return i + needle.count; }
+  }
+  return -1;
+}
+
+ksp_sum_uint_before :: (line: [] const u8, suffix: string) -> int #effects(computes, reads, traps) {
+  if line.count <= suffix.count { return 0; } // mutant: equivalent (at line.count == suffix.count limit is 1 and 1..<1 executes 0 iterations)
+  limit := line.count - suffix.count + 1;
+  sum := 0;
+  for i: 1..<limit {
+    ok := true;
+    for j: 0..<suffix.count {
+      if line[i + j] != suffix[j] {
+        ok = false;
+      }
+    }
+    if ok {
+      start := i;
+      while start > 0 && line[start - 1] >= 48 && line[start - 1] <= 57 {
+        start -= 1;
+      }
+      ndig := i - start;
+      boundary_ok := start == 0 || !ksp_is_ident_byte(line[start - 1]); // mutant: equivalent (at start > 0 while-loop already stopped at non-digit, and start == 0 short-circuits bounds)
+      if ndig >= 1 && ndig <= 9 && boundary_ok {
+        v := 0;
+        for k: start..<i {
+          v = v * 10 + cast(int)(line[k] - 48);
+        }
+        sum += v;
+      }
+    }
+  }
+  return sum;
+}
+
+ksp_flush_ptxas_entry :: (
+  cur_name: [] const u8,
+  regs: int,
+  smem: int,
+  cmem: int,
+  stack_b: int,
+  stores_b: int,
+  loads_b: int,
+  out_summary: [] int,
+  out_bad_kernel: [] u8
+) #effects(all) {
+  out_summary[0] += 1;
+  if regs > out_summary[4] { out_summary[4] = regs; }     // mutant: equivalent (at regs == out_summary[4] max stays unchanged)
+  if smem > out_summary[5] { out_summary[5] = smem; }     // mutant: equivalent (at smem == out_summary[5] max stays unchanged)
+  if cmem > out_summary[6] { out_summary[6] = cmem; }     // mutant: equivalent (at cmem == out_summary[6] max stays unchanged)
+  out_summary[7] += stores_b;
+  out_summary[8] += loads_b;
+  out_summary[9] += stack_b;
+
+  verd: [2] int;
+  _ := ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 0, cur_name, regs, stores_b, loads_b, stack_b, verd[..]); // mutant: equivalent (ksp_flush_ptxas_entry consumes verd[0..1], which do not depend on strict_gate)
+  if verd[1] > 0 {
+    out_summary[1] += 1;
+    if verd[0] == KSP_DECISION_WAIVED {
+      out_summary[2] += 1;
+    } else {
+      if out_summary[3] == 0 {
+        out_summary[10] = regs;
+        out_summary[11] = stores_b;
+        out_summary[12] = loads_b;
+        out_summary[13] = stack_b;
+        out_summary[14] = cur_name.count;
+        for i: 0..<cur_name.count { out_bad_kernel[i] = cur_name[i]; }
+      }
+      out_summary[3] += 1;
+    }
+  }
+}
+
+ksp_parse_ptxas_log :: (
+  policy_version: int,
+  strict_gate: int,
+  log_bytes: [] const u8,
+  out_summary: [] int,
+  out_bad_kernel: [] u8
+) -> bool
+  #export_c
+  #effects(all)
+{
+  if out_summary.count != KSP_PTXAS_SUMMARY_LEN || out_bad_kernel.count != KSP_MAX_KERNEL_NAME {
+    return ksp_refuse();
+  }
+  for i: 0..<KSP_PTXAS_SUMMARY_LEN { out_summary[i] = 0; }
+  for i: 0..<KSP_MAX_KERNEL_NAME   { out_bad_kernel[i] = 0; }
+  if policy_version != KSP_POLICY_VERSION {
+    return ksp_refuse();
+  }
+
+  cur_name: [KSP_MAX_KERNEL_NAME] u8;
+  cur_len: int;
+  have_cur := false;
+  cur_regs: int;
+  cur_smem: int;
+  cur_cmem: int;
+  cur_stack: int;
+  cur_stores: int;
+  cur_loads: int;
+
+  pos := 0;
+  while pos < log_bytes.count { // mutant: equivalent (at pos == log_bytes.count empty slice matches neither entry header nor metric suffixes and exits)
+    line_end := pos;
+    while line_end < log_bytes.count && log_bytes[line_end] != 10 {
+      line_end += 1;
+    }
+    line := log_bytes[pos..<line_end];
+
+    fn_pos := ksp_find_after_str(line, "Compiling entry function '");
+    if fn_pos >= 0 { // mutant: equivalent (needle length is 26, so fn_pos is either -1 or >= 26)
+      if have_cur {
+        ksp_flush_ptxas_entry(cur_name[0..<cur_len], cur_regs, cur_smem, cur_cmem, cur_stack, cur_stores, cur_loads, out_summary, out_bad_kernel);
+      }
+      q_end := fn_pos;
+      while q_end < line.count && line[q_end] != 39 {
+        q_end += 1;
+      }
+      nlen := q_end - fn_pos;
+      if q_end >= line.count || nlen < 1 || nlen > KSP_MAX_KERNEL_NAME {
+        return ksp_refuse();
+      }
+      for i: 0..<nlen { cur_name[i] = line[fn_pos + i]; }
+      cur_len = nlen;
+      have_cur = true;
+      cur_regs = 0;
+      cur_smem = 0;
+      cur_cmem = 0;
+      cur_stack = 0;
+      cur_stores = 0;
+      cur_loads = 0;
+    } else if have_cur {
+      cur_stack  += ksp_sum_uint_before(line, " bytes stack frame");
+      cur_stores += ksp_sum_uint_before(line, " bytes spill stores");
+      cur_loads  += ksp_sum_uint_before(line, " bytes spill loads");
+      cur_regs   += ksp_sum_uint_before(line, " registers");
+      cur_smem   += ksp_sum_uint_before(line, " bytes smem");
+      cur_cmem   += ksp_sum_uint_before(line, " bytes cmem");
+      lmem := ksp_sum_uint_before(line, " bytes lmem");
+      if cur_stack == 0 && lmem > 0 { // mutant: equivalent (when lmem == 0 assigning cur_stack = 0 is a no-op)
+        cur_stack = lmem;
+      }
+    }
+    pos = line_end + 1;
+  }
+
+  if have_cur {
+    ksp_flush_ptxas_entry(cur_name[0..<cur_len], cur_regs, cur_smem, cur_cmem, cur_stack, cur_stores, cur_loads, out_summary, out_bad_kernel);
+  }
+  if out_summary[0] == 0 {
+    return ksp_refuse();
+  }
+  if strict_gate != 0 && out_summary[3] > 0 {
+    return ksp_refuse();
+  }
+  return true;
+}
