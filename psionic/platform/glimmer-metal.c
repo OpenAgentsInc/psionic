@@ -56,6 +56,7 @@ enum {
     K_MM_Q4K_8X64,
     K_MM_Q4K_16X64,
     K_MM_Q4K_64X64,
+    K_MM_Q4K_256X64,
     K_MM_BF16_16X64,
     K_GEMV_BF16,
     K_QKNORM_ROPE_KV,
@@ -79,6 +80,7 @@ static const char *const k_gl_kernel_names[K_COUNT] = {
     "gl_mm_q4k_8x64",
     "gl_mm_q4k_16x64",
     "gl_mm_q4k_64x64",
+    "gl_mm_q4k_256x64",
     "gl_mm_bf16_16x64",
     "gl_gemv_bf16",
     "gl_qknorm_rope_kv",
@@ -167,10 +169,14 @@ typedef struct {
 struct GlStateSnap {
     int      pos;
     int      dflash_pos;
+    int      n_global_layers;
     size_t   swa_bytes;
+    size_t   glb_row_bytes;
     size_t   df_bytes;
     uint8_t *k_swa;
     uint8_t *v_swa;
+    uint8_t *k_glb;
+    uint8_t *v_glb;
     uint8_t *k_df;
     uint8_t *v_df;
 };
@@ -1117,8 +1123,12 @@ static PmStatus gl_launch_q4k_proj(GlMetalEngine *e, PmBatch batch,
         int t_tiles = (n_tok + 15) / 16;
         return pm_launch(batch, e->kernels[K_MM_Q4K_16X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
     }
-    int t_tiles = (n_tok + 63) / 64;
-    return pm_launch(batch, e->kernels[K_MM_Q4K_64X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+    if (n_tok <= 64) {
+        int t_tiles = (n_tok + 63) / 64;
+        return pm_launch(batch, e->kernels[K_MM_Q4K_64X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
+    }
+    int t_tiles = (n_tok + 255) / 256;
+    return pm_launch(batch, e->kernels[K_MM_Q4K_256X64], (int64_t)t_tiles * r_tiles, 128, 128, args, 6);
 }
 
 static PmStatus gl_launch_bf16_proj(GlMetalEngine *e, PmBatch batch,
@@ -1173,8 +1183,9 @@ static PmStatus gl_encode_dflash_inject(GlMetalEngine *e, PmBatch batch,
         };
         PmKernel mmk = (n_inj <= 8) ? e->kernels[K_MM_Q4K_8X64]
                      : (n_inj <= 16) ? e->kernels[K_MM_Q4K_16X64]
-                     : e->kernels[K_MM_Q4K_64X64];
-        int tm = (n_inj <= 8) ? 8 : (n_inj <= 16) ? 16 : 64;
+                     : (n_inj <= 64) ? e->kernels[K_MM_Q4K_64X64]
+                     : e->kernels[K_MM_Q4K_256X64];
+        int tm = (n_inj <= 8) ? 8 : (n_inj <= 16) ? 16 : (n_inj <= 64) ? 64 : 256;
         int t_tiles = (n_inj + tm - 1) / tm;
         if (pm_launch(batch, mmk, (int64_t)t_tiles * r_tiles, 128, 128, a_fc, 6) != PM_OK) return PM_DEVICE;
     }
@@ -1616,7 +1627,7 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
     e->swa_cap = GL_SWA_CAP;
     e->max_seq = (cfg->max_seq > 0) ? cfg->max_seq : 32768;
     if (e->max_seq < GL_SWA_CAP) e->max_seq = GL_SWA_CAP;
-    e->prefill_chunk = (cfg->prefill_chunk > 0) ? cfg->prefill_chunk : 256;
+    e->prefill_chunk = (cfg->prefill_chunk > 0) ? cfg->prefill_chunk : 512;
     if (e->prefill_chunk < 16) e->prefill_chunk = 16;
     e->max_batch = e->prefill_chunk > GL_MAX_SPEC_B ? e->prefill_chunk : GL_MAX_SPEC_B;
     e->rms_eps = 1e-5f;
@@ -2031,13 +2042,32 @@ GlStateSnap *gl_metal_snap_save(GlMetalEngine *e) {
     if (!s) return NULL;
     s->pos = e->pos;
     s->dflash_pos = e->dflash_pos;
+    s->n_global_layers = e->n_global_layers;
     s->swa_bytes = e->swa_kv_bytes;
     s->df_bytes = e->df_kv_bytes;
+    size_t kv_dim = (size_t)(e->n_kv_heads * 128);
+    size_t glb_stride = (size_t)e->max_seq * kv_dim * 2u;
+    s->glb_row_bytes = (size_t)e->pos * kv_dim * 2u;
+
     s->k_swa = (uint8_t *)malloc(s->swa_bytes);
     s->v_swa = (uint8_t *)malloc(s->swa_bytes);
     if (!s->k_swa || !s->v_swa) { gl_metal_snap_free(s); return NULL; }
     memcpy(s->k_swa, pm_contents(e->k_swa_buf), s->swa_bytes);
     memcpy(s->v_swa, pm_contents(e->v_swa_buf), s->swa_bytes);
+
+    if (s->glb_row_bytes > 0 && s->n_global_layers > 0) {
+        size_t tot_glb = (size_t)s->n_global_layers * s->glb_row_bytes;
+        s->k_glb = (uint8_t *)malloc(tot_glb);
+        s->v_glb = (uint8_t *)malloc(tot_glb);
+        if (!s->k_glb || !s->v_glb) { gl_metal_snap_free(s); return NULL; }
+        const uint8_t *ks = (const uint8_t *)pm_contents(e->k_glb_buf);
+        const uint8_t *vs = (const uint8_t *)pm_contents(e->v_glb_buf);
+        for (int g = 0; g < s->n_global_layers; g++) {
+            memcpy(s->k_glb + (size_t)g * s->glb_row_bytes, ks + (size_t)g * glb_stride, s->glb_row_bytes);
+            memcpy(s->v_glb + (size_t)g * s->glb_row_bytes, vs + (size_t)g * glb_stride, s->glb_row_bytes);
+        }
+    }
+
     if (s->df_bytes > 0) {
         s->k_df = (uint8_t *)malloc(s->df_bytes);
         s->v_df = (uint8_t *)malloc(s->df_bytes);
@@ -2049,9 +2079,20 @@ GlStateSnap *gl_metal_snap_save(GlMetalEngine *e) {
 }
 
 int gl_metal_snap_restore(GlMetalEngine *e, const GlStateSnap *s) {
-    if (!e || !s || s->swa_bytes != e->swa_kv_bytes || s->df_bytes != e->df_kv_bytes) return -1;
+    if (!e || !s || s->swa_bytes != e->swa_kv_bytes || s->df_bytes != e->df_kv_bytes ||
+        s->n_global_layers != e->n_global_layers || s->pos > e->max_seq) return -1;
     memcpy(pm_contents(e->k_swa_buf), s->k_swa, s->swa_bytes);
     memcpy(pm_contents(e->v_swa_buf), s->v_swa, s->swa_bytes);
+    if (s->glb_row_bytes > 0 && s->k_glb && s->v_glb) {
+        size_t kv_dim = (size_t)(e->n_kv_heads * 128);
+        size_t glb_stride = (size_t)e->max_seq * kv_dim * 2u;
+        uint8_t *kd = (uint8_t *)pm_contents(e->k_glb_buf);
+        uint8_t *vd = (uint8_t *)pm_contents(e->v_glb_buf);
+        for (int g = 0; g < s->n_global_layers; g++) {
+            memcpy(kd + (size_t)g * glb_stride, s->k_glb + (size_t)g * s->glb_row_bytes, s->glb_row_bytes);
+            memcpy(vd + (size_t)g * glb_stride, s->v_glb + (size_t)g * s->glb_row_bytes, s->glb_row_bytes);
+        }
+    }
     if (s->df_bytes > 0 && s->k_df && s->v_df) {
         memcpy(pm_contents(e->k_df_buf), s->k_df, s->df_bytes);
         memcpy(pm_contents(e->v_df_buf), s->v_df, s->df_bytes);
@@ -2069,6 +2110,8 @@ void gl_metal_snap_free(GlStateSnap *s) {
     if (!s) return;
     free(s->k_swa);
     free(s->v_swa);
+    free(s->k_glb);
+    free(s->v_glb);
     free(s->k_df);
     free(s->v_df);
     free(s);

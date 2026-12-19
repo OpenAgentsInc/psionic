@@ -1379,7 +1379,7 @@ int main(int argc, char **argv) {
     GlMetalConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.max_seq = 32768;
-    cfg.prefill_chunk = 256;
+    cfg.prefill_chunk = 512;
     cfg.draft_k = -1;
     cfg.verbose = 1;
 

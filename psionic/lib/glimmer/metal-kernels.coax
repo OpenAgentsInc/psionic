@@ -358,6 +358,21 @@ gl_mm_q4k_64x64 :: (
     }
 }
 
+// Launch: items = ((n_tok + 255) / 256) * ((rows + 63) / 64), lanes = 128, block = 128
+gl_mm_q4k_256x64 :: (
+    item:int, rows:int, cols:int, n_tok:int,
+    w_u32:[]u32, x_bf16:[]u16, out_f32:[]f32
+) #export_c #effects(all) {
+    w_tg:[4096]u16 = ---;
+    r_tiles := (rows + 63) >> 6;
+    t0 := (item / r_tiles) * 256;
+    r0 := (item % r_tiles) * 64;
+    for thread:0..<GL_NT128 {}
+    if t0 < n_tok && r0 < rows {
+        am_matmul_q4s4_bf16(128, 256, 64, rows, cols, n_tok, r0, t0, w_u32[..], x_bf16[..], out_f32[..], w_tg[..]);
+    }
+}
+
 // ---- 6. BF16 Projections for DFlash-2 (`attn_conv_proj`, `ffn_conv_proj`, `selector_hidden`) ----
 // Launch: items = ((n_tok + 15) / 16) * ((rows + 63) / 64), lanes = 128, block = 128
 gl_mm_bf16_16x64 :: (
