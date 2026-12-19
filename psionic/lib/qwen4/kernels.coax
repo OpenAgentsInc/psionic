@@ -1119,7 +1119,6 @@ q4k_proj16_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, 
     blocks256 := cols_b >> 8;
     rw := cols_b >> 1;
     if nb == 1 {
-        xr0 := x[0 ..< cols_b];
         for thread:0..<Q4_NT128 {
             sg := thread >> 5;
             lane := thread & 31;
@@ -1132,20 +1131,15 @@ q4k_proj16_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, 
                 r2 := ifx rbase + 2 < rows then rbase + 2 else rbase;
                 r3 := ifx rbase + 3 < rows then rbase + 3 else rbase;
                 b0 := r0 * rw; b1 := r1 * rw; b2 := r2 * rw; b3 := r3 * rw;
-                w0 := w_u32[b0 ..< b0 + rw]; w1 := w_u32[b1 ..< b1 + rw];
-                w2 := w_u32[b2 ..< b2 + rw]; w3 := w_u32[b3 ..< b3 + rw];
                 a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
                 for st:0..<blocks256 {
                     c8 := st * 256 + l8;
                     woff := st * 128 + l4;
-                    x0 := xr0[c8 + 0]; x1 := xr0[c8 + 1]; x2 := xr0[c8 + 2]; x3 := xr0[c8 + 3];
-                    x4 := xr0[c8 + 4]; x5 := xr0[c8 + 5]; x6 := xr0[c8 + 6]; x7 := xr0[c8 + 7];
+                    x0 := x[c8 + 0]; x1 := x[c8 + 1]; x2 := x[c8 + 2]; x3 := x[c8 + 3];
+                    x4 := x[c8 + 4]; x5 := x[c8 + 5]; x6 := x[c8 + 6]; x7 := x[c8 + 7];
                     for dr:0..<4 {
-                        p0:u32 = 0; p1:u32 = 0; p2:u32 = 0; p3:u32 = 0;
-                        if dr == 0      { p0 = w0[woff + 0]; p1 = w0[woff + 1]; p2 = w0[woff + 2]; p3 = w0[woff + 3]; }
-                        else if dr == 1 { p0 = w1[woff + 0]; p1 = w1[woff + 1]; p2 = w1[woff + 2]; p3 = w1[woff + 3]; }
-                        else if dr == 2 { p0 = w2[woff + 0]; p1 = w2[woff + 1]; p2 = w2[woff + 2]; p3 = w2[woff + 3]; }
-                        else            { p0 = w3[woff + 0]; p1 = w3[woff + 1]; p2 = w3[woff + 2]; p3 = w3[woff + 3]; }
+                        wb := ifx dr == 0 then b0 + woff else ifx dr == 1 then b1 + woff else ifx dr == 2 then b2 + woff else b3 + woff;
+                        p0 := w_u32[wb + 0]; p1 := w_u32[wb + 1]; p2 := w_u32[wb + 2]; p3 := w_u32[wb + 3];
                         dot := f32_from_bits(p0 << 16)*x0 + f32_from_bits(p0 & 0xffff0000)*x1 +
                                f32_from_bits(p1 << 16)*x2 + f32_from_bits(p1 & 0xffff0000)*x3 +
                                f32_from_bits(p2 << 16)*x4 + f32_from_bits(p2 & 0xffff0000)*x5 +
@@ -1170,7 +1164,6 @@ q4k_proj16_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, 
         }
     } else {
         nb_b := ifx nb <= 4 then nb else 4;
-        xr := x[0 ..< nb_b * cols_b];
         off1 := ifx nb_b >= 2 then cols_b else 0;
         for thread:0..<Q4_NT128 {
             sg := thread >> 5;
@@ -1184,8 +1177,6 @@ q4k_proj16_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, 
                 r2 := ifx rbase + 2 < rows then rbase + 2 else rbase;
                 r3 := ifx rbase + 3 < rows then rbase + 3 else rbase;
                 b0 := r0 * rw; b1 := r1 * rw; b2 := r2 * rw; b3 := r3 * rw;
-                w0 := w_u32[b0 ..< b0 + rw]; w1 := w_u32[b1 ..< b1 + rw];
-                w2 := w_u32[b2 ..< b2 + rw]; w3 := w_u32[b3 ..< b3 + rw];
                 a00:f32=0; a01:f32=0; a02:f32=0; a03:f32=0;
                 a10:f32=0; a11:f32=0; a12:f32=0; a13:f32=0;
                 a20:f32=0; a21:f32=0; a22:f32=0; a23:f32=0;
@@ -1193,29 +1184,26 @@ q4k_proj16_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, 
                 for st:0..<blocks256 {
                     c8 := st * 256 + l8;
                     woff := st * 128 + l4;
-                    x00 := xr[c8+0]; x01 := xr[c8+1]; x02 := xr[c8+2]; x03 := xr[c8+3];
-                    x04 := xr[c8+4]; x05 := xr[c8+5]; x06 := xr[c8+6]; x07 := xr[c8+7];
+                    x00 := x[c8+0]; x01 := x[c8+1]; x02 := x[c8+2]; x03 := x[c8+3];
+                    x04 := x[c8+4]; x05 := x[c8+5]; x06 := x[c8+6]; x07 := x[c8+7];
                     xb1 := off1 + c8;
-                    x10 := xr[xb1+0]; x11 := xr[xb1+1]; x12 := xr[xb1+2]; x13 := xr[xb1+3];
-                    x14 := xr[xb1+4]; x15 := xr[xb1+5]; x16 := xr[xb1+6]; x17 := xr[xb1+7];
+                    x10 := x[xb1+0]; x11 := x[xb1+1]; x12 := x[xb1+2]; x13 := x[xb1+3];
+                    x14 := x[xb1+4]; x15 := x[xb1+5]; x16 := x[xb1+6]; x17 := x[xb1+7];
                     x20:f32=0; x21:f32=0; x22:f32=0; x23:f32=0; x24:f32=0; x25:f32=0; x26:f32=0; x27:f32=0;
                     if nb_b >= 3 {
                         xb2 := 2 * cols_b + c8;
-                        x20 = xr[xb2+0]; x21 = xr[xb2+1]; x22 = xr[xb2+2]; x23 = xr[xb2+3];
-                        x24 = xr[xb2+4]; x25 = xr[xb2+5]; x26 = xr[xb2+6]; x27 = xr[xb2+7];
+                        x20 = x[xb2+0]; x21 = x[xb2+1]; x22 = x[xb2+2]; x23 = x[xb2+3];
+                        x24 = x[xb2+4]; x25 = x[xb2+5]; x26 = x[xb2+6]; x27 = x[xb2+7];
                     }
                     x30:f32=0; x31:f32=0; x32:f32=0; x33:f32=0; x34:f32=0; x35:f32=0; x36:f32=0; x37:f32=0;
                     if nb_b >= 4 {
                         xb3 := 3 * cols_b + c8;
-                        x30 = xr[xb3+0]; x31 = xr[xb3+1]; x32 = xr[xb3+2]; x33 = xr[xb3+3];
-                        x34 = xr[xb3+4]; x35 = xr[xb3+5]; x36 = xr[xb3+6]; x37 = xr[xb3+7];
+                        x30 = x[xb3+0]; x31 = x[xb3+1]; x32 = x[xb3+2]; x33 = x[xb3+3];
+                        x34 = x[xb3+4]; x35 = x[xb3+5]; x36 = x[xb3+6]; x37 = x[xb3+7];
                     }
                     for dr:0..<4 {
-                        p0:u32 = 0; p1:u32 = 0; p2:u32 = 0; p3:u32 = 0;
-                        if dr == 0      { p0 = w0[woff + 0]; p1 = w0[woff + 1]; p2 = w0[woff + 2]; p3 = w0[woff + 3]; }
-                        else if dr == 1 { p0 = w1[woff + 0]; p1 = w1[woff + 1]; p2 = w1[woff + 2]; p3 = w1[woff + 3]; }
-                        else if dr == 2 { p0 = w2[woff + 0]; p1 = w2[woff + 1]; p2 = w2[woff + 2]; p3 = w2[woff + 3]; }
-                        else            { p0 = w3[woff + 0]; p1 = w3[woff + 1]; p2 = w3[woff + 2]; p3 = w3[woff + 3]; }
+                        wb := ifx dr == 0 then b0 + woff else ifx dr == 1 then b1 + woff else ifx dr == 2 then b2 + woff else b3 + woff;
+                        p0 := w_u32[wb + 0]; p1 := w_u32[wb + 1]; p2 := w_u32[wb + 2]; p3 := w_u32[wb + 3];
                         v0 := f32_from_bits(p0 << 16); v1 := f32_from_bits(p0 & 0xffff0000);
                         v2 := f32_from_bits(p1 << 16); v3 := f32_from_bits(p1 & 0xffff0000);
                         v4 := f32_from_bits(p2 << 16); v5 := f32_from_bits(p2 & 0xffff0000);
@@ -1263,7 +1251,6 @@ q4k_proj4_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, x
     blocks256 := cols_b >> 8;
     rw := cols_b >> 1;
     nb_b := ifx nb <= 1 then 1 else (ifx nb <= 4 then nb else 4);
-    xr := x[0 ..< nb_b * cols_b];
     off1 := ifx nb_b >= 2 then cols_b else 0;
     for thread:0..<Q4_NT128 {
         sg := thread >> 5;
@@ -1273,17 +1260,16 @@ q4k_proj4_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, x
         r := item * 4 + sg;
         if r < rows {
             b0 := r * rw;
-            w0 := w_u32[b0 ..< b0 + rw];
             a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
             if nb_b == 1 {
                 for st:0..<blocks256 {
                     c8 := st * 256 + l8;
-                    woff := st * 128 + l4;
-                    p0 := w0[woff + 0]; p1 := w0[woff + 1]; p2 := w0[woff + 2]; p3 := w0[woff + 3];
-                    a0 += f32_from_bits(p0 << 16)*xr[c8+0] + f32_from_bits(p0 & 0xffff0000)*xr[c8+1] +
-                          f32_from_bits(p1 << 16)*xr[c8+2] + f32_from_bits(p1 & 0xffff0000)*xr[c8+3] +
-                          f32_from_bits(p2 << 16)*xr[c8+4] + f32_from_bits(p2 & 0xffff0000)*xr[c8+5] +
-                          f32_from_bits(p3 << 16)*xr[c8+6] + f32_from_bits(p3 & 0xffff0000)*xr[c8+7];
+                    woff := b0 + st * 128 + l4;
+                    p0 := w_u32[woff + 0]; p1 := w_u32[woff + 1]; p2 := w_u32[woff + 2]; p3 := w_u32[woff + 3];
+                    a0 += f32_from_bits(p0 << 16)*x[c8+0] + f32_from_bits(p0 & 0xffff0000)*x[c8+1] +
+                          f32_from_bits(p1 << 16)*x[c8+2] + f32_from_bits(p1 & 0xffff0000)*x[c8+3] +
+                          f32_from_bits(p2 << 16)*x[c8+4] + f32_from_bits(p2 & 0xffff0000)*x[c8+5] +
+                          f32_from_bits(p3 << 16)*x[c8+6] + f32_from_bits(p3 & 0xffff0000)*x[c8+7];
                 }
                 s0 := am_simd_sum(a0);
                 if lane == 0 { out[r] = ifx add != 0 then out[r] + s0 else s0; }
@@ -1296,16 +1282,16 @@ q4k_proj4_bf16 :: (item:int, rows:int, cols:int, nb:int, add:int, w_u32:[]u32, x
                     v2 := f32_from_bits(p[1] << 16); v3 := f32_from_bits(p[1] & 0xffff0000);
                     v4 := f32_from_bits(p[2] << 16); v5 := f32_from_bits(p[2] & 0xffff0000);
                     v6 := f32_from_bits(p[3] << 16); v7 := f32_from_bits(p[3] & 0xffff0000);
-                    a0 += v0*xr[c8+0] + v1*xr[c8+1] + v2*xr[c8+2] + v3*xr[c8+3] + v4*xr[c8+4] + v5*xr[c8+5] + v6*xr[c8+6] + v7*xr[c8+7];
+                    a0 += v0*x[c8+0] + v1*x[c8+1] + v2*x[c8+2] + v3*x[c8+3] + v4*x[c8+4] + v5*x[c8+5] + v6*x[c8+6] + v7*x[c8+7];
                     xb1 := off1 + c8;
-                    a1 += v0*xr[xb1+0] + v1*xr[xb1+1] + v2*xr[xb1+2] + v3*xr[xb1+3] + v4*xr[xb1+4] + v5*xr[xb1+5] + v6*xr[xb1+6] + v7*xr[xb1+7];
+                    a1 += v0*x[xb1+0] + v1*x[xb1+1] + v2*x[xb1+2] + v3*x[xb1+3] + v4*x[xb1+4] + v5*x[xb1+5] + v6*x[xb1+6] + v7*x[xb1+7];
                     if nb_b >= 3 {
                         xb2 := 2 * cols_b + c8;
-                        a2 += v0*xr[xb2+0] + v1*xr[xb2+1] + v2*xr[xb2+2] + v3*xr[xb2+3] + v4*xr[xb2+4] + v5*xr[xb2+5] + v6*xr[xb2+6] + v7*xr[xb2+7];
+                        a2 += v0*x[xb2+0] + v1*x[xb2+1] + v2*x[xb2+2] + v3*x[xb2+3] + v4*x[xb2+4] + v5*x[xb2+5] + v6*x[xb2+6] + v7*x[xb2+7];
                     }
                     if nb_b >= 4 {
                         xb3 := 3 * cols_b + c8;
-                        a3 += v0*xr[xb3+0] + v1*xr[xb3+1] + v2*xr[xb3+2] + v3*xr[xb3+3] + v4*xr[xb3+4] + v5*xr[xb3+5] + v6*xr[xb3+6] + v7*xr[xb3+7];
+                        a3 += v0*x[xb3+0] + v1*x[xb3+1] + v2*x[xb3+2] + v3*x[xb3+3] + v4*x[xb3+4] + v5*x[xb3+5] + v6*x[xb3+6] + v7*x[xb3+7];
                     }
                 }
                 for k:0..<4 {
@@ -5016,26 +5002,28 @@ q4k_copy_f32 :: (item:int, n:int, src:[]f32, dst:[]f32) #export_c #effects(all) 
 }
 
 q4k_argmax_s1 :: (item:int, n_rows:int, n_vocab:int, n_blocks:int, logits:[]f32, part_val:[]f32, part_idx:[]u32) #export_c #effects(all) {
+    if item < 0 || item >= 262144 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab >= 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
     tv:[256]f32 = ---;
     ti:[256]u32 = ---;
-    row := item / n_blocks;
-    blk := item % n_blocks;
-    chunk := (n_vocab + n_blocks - 1) / n_blocks;
+    nv_b := n_vocab & 1048575;
+    nb_b := ifx n_blocks <= 1 then 1 else (ifx n_blocks <= 1024 then n_blocks else 1024);
+    row := (item / nb_b) & 1023;
+    blk := (item % nb_b) & 1023;
+    chunk := ((nv_b + nb_b - 1) / nb_b) & 1048575;
     v_lo := blk * chunk;
-    v_hi_raw := v_lo + chunk;
-    v_hi := ifx v_hi_raw < n_vocab then v_hi_raw else n_vocab;
+    v_hi := ifx v_lo + chunk < nv_b then v_lo + chunk else nv_b;
 
     for thread:0..<Q4_NT256 {
         bv := Q4_NEG_INF;
-        bi := n_vocab;
+        bi := nv_b;
         if row < n_rows && v_lo < v_hi {
-            rbase := row * n_vocab;
+            rbase := row * nv_b;
             steps := (v_hi - v_lo + 255) >> 8;
             for st:0..<steps {
                 v := v_lo + st * 256 + thread;
                 if v < v_hi {
                     lv := logits[rbase + v];
-                    if lv > bv || (lv == bv && v < bi) {
+                    if lv > Q4_NEG_INF * 0.5f32 && (lv > bv || (lv == bv && v < bi)) {
                         bv = lv;
                         bi = v;
                     }
@@ -5048,11 +5036,11 @@ q4k_argmax_s1 :: (item:int, n_rows:int, n_vocab:int, n_blocks:int, logits:[]f32,
     for thread:0..<Q4_NT256 {
         if row < n_rows && thread == 0 {
             bv := tv[0];
-            bi := cast(int)ti[0];
+            bi := cast(int)(ti[0] & 1048575);
             for j:1..<256 {
                 lv := tv[j];
-                li := cast(int)ti[j];
-                if li < n_vocab && (lv > bv || (lv == bv && li < bi)) {
+                li := cast(int)(ti[j] & 1048575);
+                if li < nv_b && lv > Q4_NEG_INF * 0.5f32 && (lv > bv || (lv == bv && li < bi)) {
                     bv = lv;
                     bi = li;
                 }
@@ -5063,21 +5051,68 @@ q4k_argmax_s1 :: (item:int, n_rows:int, n_vocab:int, n_blocks:int, logits:[]f32,
     }
 }
 
-// Launch with items = n_rows, lanes = 1 (scalar kernel)
-q4k_argmax_s2 :: (item:int, n_rows:int, n_vocab:int, n_blocks:int, part_val:[]f32, part_idx:[]u32, out_argmax:[]u32) #export_c #effects(all) {
+q4k_f32_ord_s32 :: (bits:u32) -> s32 #effects(computes, traps) {
+    mag := bits & 0x7fffffff;
+    if (bits & 0x80000000) != 0 { return -cast(s32)mag; }
+    return cast(s32)mag;
+}
+
+q4k_argmax_s2_ref :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int, fallback_eos_id:u32,
+    part_val:[]f32, part_idx:[]u32, out_argmax:[]u32, out_eos_fallback:[]u32
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= 1024 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab > 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
     if item < n_rows {
         base := item * n_blocks;
-        bv := Q4_NEG_INF;
+        floor_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF * 0.5f32));
+        best_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF));
         bi := n_vocab;
         for b:0..<n_blocks {
-            lv := part_val[base + b];
+            lb := f32_bits(part_val[base + b]);
             li := cast(int)part_idx[base + b];
-            if li < n_vocab && (lv > bv || (lv == bv && li < bi)) {
-                bv = lv;
-                bi = li;
+            if (lb & 0x7fffffff) <= 0x7f800000 && li >= 0 && li < n_vocab {
+                lo := q4k_f32_ord_s32(lb);
+                if lo > floor_ord && (bi >= n_vocab || lo > best_ord || (lo == best_ord && li < bi)) {
+                    best_ord = lo;
+                    bi = li;
+                }
             }
         }
-        out_argmax[item] = cast(u32)(ifx bi < n_vocab then bi else 0);
+        has_valid := bi >= 0 && bi < n_vocab && best_ord > floor_ord;
+        out_argmax[item] = ifx has_valid then cast(u32)bi else fallback_eos_id;
+        if item < out_eos_fallback.count {
+            out_eos_fallback[item] = ifx has_valid then cast(u32)0 else cast(u32)1;
+        }
+    }
+}
+
+// Launch with items = n_rows, lanes = 1 (scalar kernel)
+q4k_argmax_s2 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int, fallback_eos_id:u32,
+    part_val:[]f32, part_idx:[]u32, out_argmax:[]u32, out_eos_fallback:[]u32
+) #export_c #effects(all) #ref_of(q4k_argmax_s2_ref) {
+    if item < 0 || item >= 1024 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab > 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
+    if item < n_rows {
+        base := item * n_blocks;
+        floor_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF * 0.5f32));
+        best_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF));
+        bi := n_vocab;
+        for b:0..<n_blocks {
+            lb := f32_bits(part_val[base + b]);
+            li := cast(int)part_idx[base + b];
+            if (lb & 0x7fffffff) <= 0x7f800000 && li >= 0 && li < n_vocab {
+                lo := q4k_f32_ord_s32(lb);
+                if lo > floor_ord && (bi >= n_vocab || lo > best_ord || (lo == best_ord && li < bi)) {
+                    best_ord = lo;
+                    bi = li;
+                }
+            }
+        }
+        has_valid := bi >= 0 && bi < n_vocab && best_ord > floor_ord;
+        out_argmax[item] = ifx has_valid then cast(u32)bi else fallback_eos_id;
+        if item < out_eos_fallback.count {
+            out_eos_fallback[item] = ifx has_valid then cast(u32)0 else cast(u32)1;
+        }
     }
 }
 
@@ -7659,6 +7694,7 @@ q4k_argmax_conf_s1 :: (
     item:int, n_rows:int, n_vocab:int, n_blocks:int,
     logits:[]f32, part_val:[]f32, part_idx:[]u32, part_sum:[]f32
 ) #export_c #effects(all) {
+    if item < 0 || item >= 262144 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab > 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
     w_val:[256]f32 = ---;
     w_idx:[256]u32 = ---;
     w_sum:[256]f32 = ---;
@@ -7681,15 +7717,17 @@ q4k_argmax_conf_s1 :: (
                 v := v_lo + st * 256 + thread;
                 if v < v_hi {
                     lv := logits[rbase + v];
-                    if lv > bv {
-                        bs = bs * exp(bv - lv) + 1.0f32;
-                        bv = lv;
-                        bi = v;
-                    } else if lv == bv {
-                        bs += 1.0f32;
-                        if v < bi { bi = v; }
-                    } else {
-                        bs += exp(lv - bv);
+                    if lv > Q4_NEG_INF * 0.5f32 {
+                        if lv > bv {
+                            bs = (ifx bv <= Q4_NEG_INF * 0.5f32 then 0.0f32 else bs * exp(bv - lv)) + 1.0f32;
+                            bv = lv;
+                            bi = v;
+                        } else if lv == bv {
+                            bs += 1.0f32;
+                            if v < bi { bi = v; }
+                        } else {
+                            bs += exp(lv - bv);
+                        }
                     }
                 }
             }
@@ -7735,10 +7773,11 @@ q4k_argmax_conf_s1 :: (
 
 // Stage 2: Launch items = n_rows, lanes = 256, block = 256 (`n_blocks <= 256`).
 q4k_argmax_conf_s2 :: (
-    item:int, n_rows:int, n_vocab:int, n_blocks:int, has_dvocab:int,
+    item:int, n_rows:int, n_vocab:int, n_blocks:int, has_dvocab:int, fallback_eos_id:u32,
     part_val:[]f32, part_idx:[]u32, part_sum:[]f32, dvocab_ids:[]u32,
-    out_argmax:[]u32, out_prob:[]f32
+    out_argmax:[]u32, out_prob:[]f32, out_eos_fallback:[]u32
 ) #export_c #effects(all) {
+    if item < 0 || item >= 1024 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab > 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
     w_val:[256]f32 = ---;
     w_idx:[256]u32 = ---;
     w_sum:[256]f32 = ---;
@@ -7750,12 +7789,16 @@ q4k_argmax_conf_s2 :: (
         bs:f32 = 0.0f32;
         if item < n_rows && thread < n_blocks {
             idx := item * n_blocks + thread;
-            bv = part_val[idx];
-            bi = cast(int)part_idx[idx];
-            bs = part_sum[idx];
+            pv_i := part_val[idx];
+            pi_i := cast(int)part_idx[idx];
+            if pi_i >= 0 && pi_i < n_vocab && pv_i > Q4_NEG_INF * 0.5f32 {
+                bv = pv_i;
+                bi = pi_i;
+                bs = part_sum[idx];
+            }
         }
         wmax := am_simd_max(bv);
-        inv_i := ifx bv == wmax && bi < n_vocab then f32(n_vocab - bi) else 0.0f32;
+        inv_i := ifx wmax > Q4_NEG_INF * 0.5f32 && bv == wmax && bi < n_vocab then f32(n_vocab - bi) else 0.0f32;
         win_i := n_vocab - cast(int)am_simd_max(inv_i);
         sc_bs := ifx wmax <= Q4_NEG_INF * 0.5f32 then 0.0f32 else bs * exp(bv - wmax);
         wsum := am_simd_sum(sc_bs);
@@ -7772,7 +7815,7 @@ q4k_argmax_conf_s2 :: (
             for w:1..<8 {
                 lv := w_val[w * 32];
                 li := cast(int)w_idx[w * 32];
-                if li < n_vocab && (lv > gm || (lv == gm && li < gi)) {
+                if li < n_vocab && lv > Q4_NEG_INF * 0.5f32 && (lv > gm || (lv == gm && li < gi)) {
                     gm = lv;
                     gi = li;
                 }
@@ -7786,9 +7829,13 @@ q4k_argmax_conf_s2 :: (
                     }
                 }
             }
-            chosen := cast(u32)(ifx gi < n_vocab then gi else 0);
-            out_argmax[item] = ifx has_dvocab != 0 then dvocab_ids[cast(int)chosen] else chosen;
-            out_prob[item] = ifx gs > 0.0f32 then (1.0f32 / gs) else 0.0f32;
+            has_valid := gi >= 0 && gi < n_vocab && gm > Q4_NEG_INF * 0.5f32;
+            out_argmax[item] = ifx !has_valid then fallback_eos_id
+                               else (ifx has_dvocab != 0 then dvocab_ids[gi] else cast(u32)gi);
+            out_prob[item] = ifx has_valid && gs > 0.0f32 then (1.0f32 / gs) else 0.0f32;
+            if item < out_eos_fallback.count {
+                out_eos_fallback[item] = ifx has_valid then cast(u32)0 else cast(u32)1;
+            }
         }
     }
 }
@@ -20411,13 +20458,31 @@ q4k_hc_combine_norm_gate_t8_128 :: (
 }
 
 // ============================================================================
-// SYB-03 (`psionic#1283`): 100% GPU-Resident Philox-4x32-10 Gumbel-Max Stage 1
-// Pairs with existing `q4k_argmax_s2` (`K_ARGMAX_S2`) so unrestricted `temperature > 0`
-// (`top_k == 0`, `min_p >= 0`) categorical sampling over all `248,320` tokens downloads
-// only 4 bytes (`argmax_out[0]`) with 0 full-vocab float host scans.
+// SYB-03 (`psionic#1283`) + PBD-02 (`psionic#1290`):
+// 100% GPU-Resident Bit-Exact Q1.31 / Q6.26 Pure-Integer Philox-4x32-10 Gumbel-Max
+// Zero transcendental SFU calls, zero FMA contraction ambiguity (`#pragma METAL fp contract(fast)`
+// vs CUDA `--fmad=false`), deterministic `(score_q, -token_id)` tie-breaking, and
+// deterministic `fallback_eos_id` on all-masked rows (`0` token-`0` `"!"` emissions).
 // ============================================================================
 
-q4k_philox_u01 :: (c0_in:u32, c1_in:u32, c2_in:u32, c3_in:u32, k0_in:u32, k1_in:u32) -> f32 #effects(computes, traps) {
+q4k_clz32_nz :: (x_in:u32) -> int #effects(computes, traps) {
+    x := x_in;
+    n := 0;
+    if (x >> 16) == 0 { n += 16; x = x << 16; }
+    if (x >> 24) == 0 { n += 8;  x = x << 8; }
+    if (x >> 28) == 0 { n += 4;  x = x << 4; }
+    if (x >> 30) == 0 { n += 2;  x = x << 2; }
+    if (x >> 31) == 0 { n += 1; }
+    return n;
+}
+
+q4k_clz64_nz :: (x_in:u64) -> int #effects(computes, traps) {
+    hi := cast,trunc(u32)(x_in >> 32);
+    if hi != 0 { return q4k_clz32_nz(hi); }
+    return 32 + q4k_clz32_nz(cast,trunc(u32)x_in);
+}
+
+q4k_philox_u24 :: (c0_in:u32, c1_in:u32, c2_in:u32, c3_in:u32, k0_in:u32, k1_in:u32) -> u32 #effects(computes, traps) {
     c0 := c0_in; c1 := c1_in; c2 := c2_in; c3 := c3_in;
     k0 := k0_in; k1 := k1_in;
     for r:0..<10 {
@@ -20432,24 +20497,211 @@ q4k_philox_u01 :: (c0_in:u32, c1_in:u32, c2_in:u32, c3_in:u32, k0_in:u32, k1_in:
         k0 = cast,trunc(u32)(cast(u64)k0 + 0x9E3779B9);
         k1 = cast,trunc(u32)(cast(u64)k1 + 0xBB67AE85);
     }
-    u24 := (c0 >> 8) & 0xffffff;
-    return (f32(u24) + 0.5f32) * (1.0f32 / 16777216.0f32);
+    return (c0 >> 8) & 0xffffff;
 }
 
-q4k_philox_gumbel :: (k0:u32, k1:u32, step_u:u32, row_u:u32, tok_u:u32) -> f32 #effects(computes, traps) {
-    u := q4k_philox_u01(tok_u, row_u, step_u, 0x4F415350, k0, k1);
-    return -log(-log(u));
+q4k_philox_u01 :: (c0_in:u32, c1_in:u32, c2_in:u32, c3_in:u32, k0_in:u32, k1_in:u32) -> f32 #effects(reads, writes, traps) {
+    u24 := q4k_philox_u24(c0_in, c1_in, c2_in, c3_in, k0_in, k1_in);
+    m := (u24 << 1) | 1;
+    lz := q4k_clz32_nz(m);
+    e_f32 := 127 - (lz - 6);
+    mant := (cast,trunc(u32)(cast(u64)m << cast(u32)lz) >> 8) & 0x7fffff;
+    return f32_from_bits((cast(u32)e_f32 << 23) | mant);
 }
 
-q4k_gumbel_s1 :: (
+q4k_ln_1px_q30 :: (x_q30:s64) -> s64 #effects(computes, traps) {
+    acc:s64 = 5504110;
+    acc = ((acc * x_q30 + 536870912) >> 30) - 31218039;
+    acc = ((acc * x_q30 + 536870912) >> 30) + 83232264;
+    acc = ((acc * x_q30 + 536870912) >> 30) - 146053022;
+    acc = ((acc * x_q30 + 536870912) >> 30) + 204836447;
+    acc = ((acc * x_q30 + 536870912) >> 30) - 266668066;
+    acc = ((acc * x_q30 + 536870912) >> 30) + 357750608;
+    acc = ((acc * x_q30 + 536870912) >> 30) - 536864952;
+    acc = ((acc * x_q30 + 536870912) >> 30) + 1073741787;
+    return (acc * x_q30 + 536870912) >> 30;
+}
+
+// Pure-integer CLZ + minimax polynomial Gumbel(u24): returns G / 32 in Q1.31 (= G in Q6.26 nats).
+q4k_gumbel_q31_from_u24 :: (u24_in:u32) -> s32 #effects(computes, traps) {
+    ln2_q30:s64 = 744261118;
+    u24 := u24_in & 0xffffff;
+    m := (u24 << 1) | 1;
+    g_q30:s64 = 0;
+    if m > 25165824 {
+        diff := 33554432 - m;
+        lz := q4k_clz32_nz(diff);
+        e_neg := lz - 6;
+        norm := cast,trunc(u32)(cast(u64)diff << cast(u32)lz);
+        f_q30 := cast(s64)((norm >> 1) & 0x3fffffff);
+        t_q30 := cast(s64)(diff << 5);
+        r_q30:s64 = 363615835;
+        r_q30 = ((r_q30 * t_q30 + 536870912) >> 30) + 155296519;
+        r_q30 = ((r_q30 * t_q30 + 536870912) >> 30) + 276643348;
+        r_q30 = ((r_q30 * t_q30 + 536870912) >> 30) + 357416816;
+        r_q30 = ((r_q30 * t_q30 + 536870912) >> 30) + 536881737;
+        r_q30 = ((r_q30 * t_q30 + 536870912) >> 30) + 1073741786;
+        prod_q30 := ((1073741824 + f_q30) * r_q30 + 536870912) >> 30;
+        if prod_q30 >= 2147483648 {
+            e_neg -= 1;
+            prod_q30 = (prod_q30 + 1) >> 1;
+        }
+        g_q30 = cast(s64)e_neg * ln2_q30 - q4k_ln_1px_q30(prod_q30 - 1073741824);
+    } else {
+        lz := q4k_clz32_nz(m);
+        k_exp := lz - 6;
+        norm := cast,trunc(u32)(cast(u64)m << cast(u32)lz);
+        f_q30 := cast(s64)((norm >> 1) & 0x3fffffff);
+        y_q30 := cast(u64)(cast(s64)k_exp * ln2_q30 - q4k_ln_1px_q30(f_q30));
+        bl := 63 - q4k_clz64_nz(y_q30);
+        fy_q30:s64 = 0;
+        if bl > 30 {
+            sh := cast(u32)(bl - 30);
+            half := cast(u64)1 << cast(u32)(bl - 31);
+            fy_u := ((y_q30 + half) >> sh) - 1073741824;
+            if fy_u >= 1073741824 {
+                bl += 1;
+                fy_q30 = 0;
+            } else {
+                fy_q30 = cast(s64)fy_u;
+            }
+        } else {
+            fy_q30 = cast(s64)((y_q30 << cast(u32)(30 - bl)) - 1073741824);
+        }
+        g_q30 = cast(s64)(30 - bl) * ln2_q30 - q4k_ln_1px_q30(fy_q30);
+    }
+    return cast(s32)((g_q30 + 8) >> 4);
+}
+
+q4k_q26_to_f32_bits :: (g_q26:s32) -> u32 #effects(computes, traps) {
+    if g_q26 == 0 { return 0; }
+    sign:u32 = ifx g_q26 < 0 then 0x80000000 else 0;
+    mag := ifx g_q26 < 0 then cast(u32)(-cast(s64)g_q26) else cast(u32)g_q26;
+    lz := q4k_clz32_nz(mag);
+    exp_f32 := cast(u32)(132 - lz);
+    sh := cast,trunc(u32)(cast(u64)mag << cast(u32)lz);
+    mant := (sh >> 8) & 0x7fffff;
+    rem := sh & 0xff;
+    inc:u32 = ifx rem > 0x80 || (rem == 0x80 && (mant & 1) != 0) then 1 else 0;
+    return sign | ((exp_f32 << 23) + mant + inc);
+}
+
+q4k_philox_gumbel_q31 :: (k0:u32, k1:u32, step_u:u32, row_u:u32, tok_u:u32) -> s32 #effects(computes, traps) {
+    u24 := q4k_philox_u24(tok_u, row_u, step_u, 0x4F415350, k0, k1);
+    return q4k_gumbel_q31_from_u24(u24);
+}
+
+q4k_philox_gumbel :: (k0:u32, k1:u32, step_u:u32, row_u:u32, tok_u:u32) -> f32 #effects(reads, writes, traps) {
+    g_q26 := q4k_philox_gumbel_q31(k0, k1, step_u, row_u, tok_u);
+    return f32_from_bits(q4k_q26_to_f32_bits(g_q26));
+}
+
+q4k_encode_mag_q26 :: (u_q26:u64) -> u32 #effects(computes, traps) {
+    if u_q26 < 134217728 {
+        return cast,trunc(u32)u_q26;
+    }
+    b := 63 - q4k_clz64_nz(u_q26);
+    if b <= 53 {
+        sh := cast(u32)(b - 26);
+        half := cast(u64)1 << cast(u32)(b - 27);
+        q := (u_q26 + half) >> sh;
+        b_adj := b;
+        if q >= 134217728 {
+            b_adj = b + 1;
+            q = 67108864;
+        }
+        if b_adj <= 53 {
+            oct_u := cast(u32)(b_adj - 25);
+            return (oct_u << 26) + (cast,trunc(u32)q & 0x3ffffff);
+        }
+    }
+    e_hi := b - 54;
+    if e_hi > 79 { return 0x78ffffff; }
+    m20 := cast,trunc(u32)((u_q26 >> cast(u32)(b - 20)) & 0xfffff);
+    return 0x74000000 + (cast(u32)e_hi << 20) + m20;
+}
+
+q4k_gumbel_score_bits :: (lv_bits:u32, inv_bits:u32, g_q26:s64) -> u32 #effects(computes, traps) {
+    sign_z := ((lv_bits ^ inv_bits) >> 31) & 1;
+    ea := cast(int)((lv_bits >> 23) & 255);
+    ma := lv_bits & 0x7fffff;
+    eb := cast(int)((inv_bits >> 23) & 255);
+    mb := inv_bits & 0x7fffff;
+
+    if (ea == 0 && ma == 0) || (eb == 0 && mb == 0) {
+        if g_q26 >= 0 {
+            return 0x00800000 + q4k_encode_mag_q26(cast(u64)g_q26);
+        }
+        return 0x80800000 + q4k_encode_mag_q26(cast(u64)(-1 - g_q26));
+    }
+
+    sig_a:u64 = 0;
+    exp_a := 0;
+    if ea == 0 {
+        lz_a := q4k_clz32_nz(ma) - 8;
+        sig_a = cast(u64)((ma << cast(u32)lz_a) & 0xffffff);
+        exp_a = -126 - lz_a;
+    } else {
+        sig_a = cast(u64)(0x800000 | ma);
+        exp_a = ea - 127;
+    }
+
+    sig_b:u64 = 0;
+    exp_b := 0;
+    if eb == 0 {
+        lz_b := q4k_clz32_nz(mb) - 8;
+        sig_b = cast(u64)((mb << cast(u32)lz_b) & 0xffffff);
+        exp_b = -126 - lz_b;
+    } else {
+        sig_b = cast(u64)(0x800000 | mb);
+        exp_b = eb - 127;
+    }
+
+    prod48 := sig_a * sig_b;
+    sh := exp_a + exp_b - 20;
+
+    if sh <= 14 {
+        z_mag_q26:u64 = 0;
+        if sh >= 0 {
+            z_mag_q26 = prod48 << cast(u32)sh;
+        } else if sh >= -52 {
+            rsh := cast(u32)(-sh);
+            half := cast(u64)1 << cast(u32)(-sh - 1);
+            rem := prod48 & ((cast(u64)1 << rsh) - 1);
+            q := prod48 >> rsh;
+            if rem > half || (rem == half && (q & 1) != 0) {
+                q += 1;
+            }
+            z_mag_q26 = q;
+        }
+        z_q26 := ifx sign_z != 0 then -cast(s64)z_mag_q26 else cast(s64)z_mag_q26;
+        sq := z_q26 + g_q26;
+        if sq >= 0 {
+            return 0x00800000 + q4k_encode_mag_q26(cast(u64)sq);
+        }
+        return 0x80800000 + q4k_encode_mag_q26(cast(u64)(-1 - sq));
+    }
+
+    b48 := 63 - q4k_clz64_nz(prod48);
+    b_virt := b48 + sh;
+    e_hi := b_virt - 54;
+    code:u32 = 0x78ffffff;
+    if e_hi <= 79 {
+        m20 := cast,trunc(u32)((prod48 >> cast(u32)(b48 - 20)) & 0xfffff);
+        code = 0x74000000 + (cast(u32)e_hi << 20) + m20;
+    }
+    return ifx sign_z != 0 then (0x80800000 + code) else (0x00800000 + code);
+}
+
+q4k_gumbel_s1_ref :: (
     item:int, n_rows:int, n_vocab:int, n_blocks:int,
     inv_temp:f32, min_p_cut:f32, seed_lo:int, seed_hi:int, step_id:int,
     logits:[]f32, part_val:[]f32, part_idx:[]u32
-) #export_c #effects(all) {
-    tv:[256]f32 = ---;
-    ti:[256]u32 = ---;
+) #effects(reads, writes, traps) {
+    if item < 0 || item >= 262144 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab >= 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
     row := item / n_blocks;
     blk := item % n_blocks;
+    if row < 0 || row >= n_rows { return; }
     chunk := (n_vocab + n_blocks - 1) / n_blocks;
     v_lo := blk * chunk;
     v_hi_raw := v_lo + chunk;
@@ -20458,49 +20710,120 @@ q4k_gumbel_s1 :: (
     k1 := cast,trunc(u32)seed_hi;
     st_u := cast,trunc(u32)step_id;
     rw_u := cast,trunc(u32)row;
+    inv_bits := f32_bits(inv_temp);
+    cut_bits := f32_bits(min_p_cut);
+    cut_nan := (cut_bits & 0x7fffffff) > 0x7f800000;
+    cut_ord := ifx cut_nan then 2147483647 else q4k_f32_ord_s32(cut_bits);
+    floor_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF * 0.5f32));
+    neg_bits := f32_bits(Q4_NEG_INF);
+
+    best_bits := neg_bits;
+    best_ord := q4k_f32_ord_s32(neg_bits);
+    bi := n_vocab;
+    if v_lo < v_hi {
+        rbase := row * n_vocab;
+        for v:v_lo..<v_hi {
+            lb := f32_bits(logits[rbase + v]);
+            if !cut_nan && (lb & 0x7fffffff) <= 0x7f800000 {
+                lo := q4k_f32_ord_s32(lb);
+                if lo > floor_ord && lo >= cut_ord {
+                    gq := cast(s64)q4k_philox_gumbel_q31(k0, k1, st_u, rw_u, cast(u32)v);
+                    sb := q4k_gumbel_score_bits(lb, inv_bits, gq);
+                    so := q4k_f32_ord_s32(sb);
+                    if bi >= n_vocab || so > best_ord || (so == best_ord && v < bi) {
+                        best_bits = sb;
+                        best_ord = so;
+                        bi = v;
+                    }
+                }
+            }
+        }
+    }
+    part_val[item] = f32_from_bits(best_bits);
+    part_idx[item] = cast(u32)bi;
+}
+
+q4k_gumbel_s1 :: (
+    item:int, n_rows:int, n_vocab:int, n_blocks:int,
+    inv_temp:f32, min_p_cut:f32, seed_lo:int, seed_hi:int, step_id:int,
+    logits:[]f32, part_val:[]f32, part_idx:[]u32
+) #export_c #effects(all) #ref_of(q4k_gumbel_s1_ref, ulp = 0) {
+    if item < 0 || item >= 262144 || n_rows <= 0 || n_rows > 1024 || n_vocab <= 0 || n_vocab >= 1048576 || n_blocks <= 0 || n_blocks > 1024 { return; }
+    tv:[256]u32 = ---;
+    ti:[256]u32 = ---;
+    nv_b := n_vocab & 1048575;
+    nb_b := ifx n_blocks <= 1 then 1 else (ifx n_blocks <= 1024 then n_blocks else 1024);
+    row := (item / nb_b) & 1023;
+    blk := (item % nb_b) & 1023;
+    chunk := ((nv_b + nb_b - 1) / nb_b) & 1048575;
+    v_lo := blk * chunk;
+    v_hi := ifx v_lo + chunk < nv_b then v_lo + chunk else nv_b;
+    k0 := cast,trunc(u32)seed_lo;
+    k1 := cast,trunc(u32)seed_hi;
+    st_u := cast,trunc(u32)step_id;
+    rw_u := cast,trunc(u32)row;
+    inv_bits := f32_bits(inv_temp);
+    cut_bits := f32_bits(min_p_cut);
+    cut_nan := (cut_bits & 0x7fffffff) > 0x7f800000;
+    cut_ord:s32 = ifx cut_nan then cast(s32)2147483647 else q4k_f32_ord_s32(cut_bits);
+    floor_ord := q4k_f32_ord_s32(f32_bits(Q4_NEG_INF * 0.5f32));
+    neg_bits := f32_bits(Q4_NEG_INF);
 
     for thread:0..<Q4_NT256 {
-        bv := Q4_NEG_INF;
-        bi := n_vocab;
-        if row < n_rows && v_lo < v_hi {
-            rbase := row * n_vocab;
+        best_bits := neg_bits;
+        best_ord := q4k_f32_ord_s32(neg_bits);
+        bi := nv_b;
+        if row < n_rows && v_lo < v_hi && !cut_nan {
+            rbase := row * nv_b;
             steps := (v_hi - v_lo + 255) >> 8;
             for st:0..<steps {
                 v := v_lo + st * 256 + thread;
                 if v < v_hi {
-                    lv := logits[rbase + v];
-                    if lv >= min_p_cut {
-                        gv := lv * inv_temp + q4k_philox_gumbel(k0, k1, st_u, rw_u, cast(u32)v);
-                        if gv > bv || (gv == bv && v < bi) {
-                            bv = gv;
-                            bi = v;
+                    lb := f32_bits(logits[rbase + v]);
+                    if (lb & 0x7fffffff) <= 0x7f800000 {
+                        lo := q4k_f32_ord_s32(lb);
+                        if lo > floor_ord && lo >= cut_ord {
+                            gq := cast(s64)q4k_philox_gumbel_q31(k0, k1, st_u, rw_u, cast(u32)v);
+                            sb := q4k_gumbel_score_bits(lb, inv_bits, gq);
+                            so := q4k_f32_ord_s32(sb);
+                            if bi >= nv_b || so > best_ord || (so == best_ord && v < bi) {
+                                best_bits = sb;
+                                best_ord = so;
+                                bi = v;
+                            }
                         }
                     }
                 }
             }
         }
-        tv[thread] = bv;
+        tv[thread] = best_bits;
         ti[thread] = cast(u32)bi;
     }
     for thread:0..<Q4_NT256 {
         if row < n_rows && thread == 0 {
-            bv := tv[0];
-            bi := cast(int)ti[0];
+            best_bits := tv[0];
+            best_ord := q4k_f32_ord_s32(best_bits);
+            bi := cast(int)(ti[0] & 1048575);
             for j:1..<256 {
-                lv := tv[j];
-                li := cast(int)ti[j];
-                if li < n_vocab && (lv > bv || (lv == bv && li < bi)) {
-                    bv = lv;
-                    bi = li;
+                lb := tv[j];
+                li := cast(int)(ti[j] & 1048575);
+                if li < nv_b {
+                    lo := q4k_f32_ord_s32(lb);
+                    if bi >= nv_b || lo > best_ord || (lo == best_ord && li < bi) {
+                        best_bits = lb;
+                        best_ord = lo;
+                        bi = li;
+                    }
                 }
             }
-            part_val[item] = bv;
+            part_val[item] = f32_from_bits(best_bits);
             part_idx[item] = cast(u32)bi;
         }
     }
 }
 
-#test "SYB-03 q4k_gumbel_s1 + q4k_argmax_s2 matches exact Gumbel-max and respects min_p_cut" {
+#test "SYB-03 + PBD-02 q4k_gumbel_s1 + q4k_argmax_s2 Q1.31 bit-exact Gumbel-max, min_p_cut, and all-masked EOS fallback" #steps 50000000 {
+    eos_id:u32 = 248046;
     lg:[32]f32;
     for i:0..<32 { lg[i] = -5.0f32; }
     lg[17] = 50.0f32;
@@ -20508,8 +20831,59 @@ q4k_gumbel_s1 :: (
     pv:[2]f32;
     pi:[2]u32;
     out:[1]u32;
+    fb:[1]u32;
     q4k_gumbel_s1(0, 1, 32, 2, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
     q4k_gumbel_s1(1, 1, 32, 2, 1.0f32, -10.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
-    q4k_argmax_s2(0, 1, 32, 2, pv[..], pi[..], out[..]);
-    #assert out[0] == 17;
+    q4k_argmax_s2(0, 1, 32, 2, eos_id, pv[..], pi[..], out[..], fb[..]);
+    #assert out[0] == 17 && fb[0] == 0;
+
+    // All-< min_p_cut vector MUST emit fallback_eos_id (248046), NEVER token 0 ('!')!
+    q4k_gumbel_s1(0, 1, 32, 2, 1.0f32, 100.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
+    q4k_gumbel_s1(1, 1, 32, 2, 1.0f32, 100.0f32, 0x12345678, 0x9abcdef0, 7, lg[..], pv[..], pi[..]);
+    q4k_argmax_s2(0, 1, 32, 2, eos_id, pv[..], pi[..], out[..], fb[..]);
+    #assert out[0] == eos_id && fb[0] == 1;
+
+    // All-Q4_NEG_INF and all--inf in q4k_argmax_conf_s2 with has_dvocab = 1 MUST bypass dvocab_ids and emit fallback_eos_id!
+    for i:0..<32 { lg[i] = Q4_NEG_INF; }
+    ps:[2]f32;
+    dv:[4]u32 = [4]u32.[101, 102, 103, 104];
+    pr:[1]f32;
+    q4k_argmax_conf_s1(0, 1, 32, 2, lg[..], pv[..], pi[..], ps[..]);
+    q4k_argmax_conf_s1(1, 1, 32, 2, lg[..], pv[..], pi[..], ps[..]);
+    q4k_argmax_conf_s2(0, 1, 32, 2, 1, eos_id, pv[..], pi[..], ps[..], dv[..], out[..], pr[..], fb[..]);
+    #assert out[0] == eos_id && pr[0] == 0.0f32 && fb[0] == 1;
+}
+
+#forall "PBD-02 #forall+#ref_of q4k_gumbel_s1 + q4k_argmax_s2 all-masked and 1-ULP near-tie parity" seed_i:0..<16, mode_i:0..<3 #steps 100000000 {
+    eos_id:u32 = 248046;
+    lg:[65]f32;
+    pv:[3]f32; pi:[3]u32; out:[1]u32; fb:[1]u32;
+    pv_r:[3]f32; pi_r:[3]u32; out_r:[1]u32; fb_r:[1]u32;
+    neg_inf := -1.0f32 / 0.0f32;
+    base_bits := f32_bits(1.25f32 + f32(seed_i) * 0.125f32);
+    for i:0..<65 {
+        if mode_i == 0 {
+            lg[i] = neg_inf;
+        } else if mode_i == 1 {
+            lg[i] = Q4_NEG_INF;
+        } else {
+            lg[i] = f32_from_bits(base_bits + cast(u32)(i & 1));
+        }
+    }
+    cut := ifx mode_i == 2 then -10.0f32 else 0.0f32;
+    s_lo := 0x13579bdf + seed_i * 97;
+    s_hi := 0x2468ace0 + seed_i * 31;
+    for b:0..<3 {
+        q4k_gumbel_s1(b, 1, 65, 3, 1.375f32, cut, s_lo, s_hi, seed_i, lg[..], pv[..], pi[..]);
+        q4k_gumbel_s1_ref(b, 1, 65, 3, 1.375f32, cut, s_lo, s_hi, seed_i, lg[..], pv_r[..], pi_r[..]);
+        #assert f32_bits(pv[b]) == f32_bits(pv_r[b]) && pi[b] == pi_r[b];
+    }
+    q4k_argmax_s2(0, 1, 65, 3, eos_id, pv[..], pi[..], out[..], fb[..]);
+    q4k_argmax_s2_ref(0, 1, 65, 3, eos_id, pv_r[..], pi_r[..], out_r[..], fb_r[..]);
+    #assert out[0] == out_r[0] && fb[0] == fb_r[0];
+    if mode_i < 2 {
+        #assert out[0] == eos_id && fb[0] == 1;
+    } else {
+        #assert out[0] < 65 && fb[0] == 0;
+    }
 }
