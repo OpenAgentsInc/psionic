@@ -71,6 +71,18 @@ struct PcAsyncD2HWorker {
     size_t         count;
     PcEvent       *ev_pool;
     size_t         ev_pool_count;
+    void          *stage_bufs[PC_CC_MAX_STAGING_BUFFERS];
+    PcEvent        stage_evs[PC_CC_MAX_STAGING_BUFFERS];
+    size_t         n_stage_bufs;
+    size_t         stage_buf_bytes;
+    size_t         staging_total_bytes;
+    size_t         cache_ram_limit_bytes;
+    int            prefault_dst;
+    void          *budget_ctx;
+    int          (*reserve_budget)(void *ctx, size_t bytes);
+    void         (*release_budget)(void *ctx, size_t bytes);
+    uint64_t       staged_chunks;
+    uint64_t       prefault_pages;
     int            stopping;
     int            thread_started;
     PcCcThread     thread;
@@ -166,6 +178,66 @@ static void pc_cc_recycle_event(PcAsyncD2HWorker *w, PcEvent ev) {
     (void)pc_destroy_event(ev);
 }
 
+static PcStatus pc_cc_copy_slice_staged(PcAsyncD2HWorker *w, const PcCcD2HSlice *sl) {
+    if (sl->bytes == 0) return PC_OK;
+    if (w->n_stage_bufs == 0 || w->stage_buf_bytes == 0) {
+        return pc_download_raw(sl->dst, sl->src, sl->bytes, w->d2h_stream);
+    }
+    uint8_t *dst_b = (uint8_t *)sl->dst;
+    size_t chunk_cap = w->stage_buf_bytes;
+    if (w->n_stage_bufs == 1u || sl->bytes <= chunk_cap) {
+        size_t off = 0;
+        while (off < sl->bytes) {
+            size_t take = (sl->bytes - off > chunk_cap) ? chunk_cap : (sl->bytes - off);
+            PcStatus st = pc_download_raw(w->stage_bufs[0], sl->src + (uint64_t)off, take, w->d2h_stream);
+            if (st != PC_OK) return st;
+            st = pc_stream_sync_raw(w->d2h_stream);
+            if (st != PC_OK) return st;
+            memcpy(dst_b + off, w->stage_bufs[0], take);
+            __atomic_add_fetch(&w->staged_chunks, 1, __ATOMIC_RELAXED);
+            off += take;
+        }
+        return PC_OK;
+    }
+
+    /* Double-buffered 2-slot pinned ring: overlap PCIe Gen5 DMA into `stage_bufs[cur]`
+       with CPU copy-out from `stage_bufs[prev]` into pre-faulted pageable `dst_b`. */
+    size_t n_chunks = (sl->bytes + chunk_cap - 1u) / chunk_cap;
+    size_t first_len = chunk_cap;
+    PcStatus st = pc_download_raw(w->stage_bufs[0], sl->src, first_len, w->d2h_stream);
+    if (st != PC_OK) return st;
+    st = pc_record(w->stage_evs[0], w->d2h_stream);
+    if (st != PC_OK) return st;
+
+    for (size_t c = 1u; c < n_chunks; c++) {
+        size_t cur_slot  = c & 1u;
+        size_t prev_slot = (c - 1u) & 1u;
+        size_t cur_off   = c * chunk_cap;
+        size_t cur_len   = (sl->bytes - cur_off > chunk_cap) ? chunk_cap : (sl->bytes - cur_off);
+        size_t prev_off  = (c - 1u) * chunk_cap;
+        size_t prev_len  = chunk_cap;
+
+        st = pc_download_raw(w->stage_bufs[cur_slot], sl->src + (uint64_t)cur_off, cur_len, w->d2h_stream);
+        if (st != PC_OK) return st;
+        st = pc_record(w->stage_evs[cur_slot], w->d2h_stream);
+        if (st != PC_OK) return st;
+
+        st = pc_event_sync_raw(w->stage_evs[prev_slot]);
+        if (st != PC_OK) return st;
+        memcpy(dst_b + prev_off, w->stage_bufs[prev_slot], prev_len);
+        __atomic_add_fetch(&w->staged_chunks, 1, __ATOMIC_RELAXED);
+    }
+
+    size_t last_slot = (n_chunks - 1u) & 1u;
+    size_t last_off  = (n_chunks - 1u) * chunk_cap;
+    size_t last_len  = sl->bytes - last_off;
+    st = pc_event_sync_raw(w->stage_evs[last_slot]);
+    if (st != PC_OK) return st;
+    memcpy(dst_b + last_off, w->stage_bufs[last_slot], last_len);
+    __atomic_add_fetch(&w->staged_chunks, 1, __ATOMIC_RELAXED);
+    return PC_OK;
+}
+
 static void pc_cc_worker_loop(PcAsyncD2HWorker *w) {
     for (;;) {
         PcCcQueueItem item;
@@ -185,6 +257,17 @@ static void pc_cc_worker_loop(PcAsyncD2HWorker *w) {
         pc_cc_cv_signal(&w->not_full_cv);
         pc_cc_mtx_unlock(&w->mu);
 
+        /* Pre-fault destination host checkpoint/prefix pages in parallel while producer GPU
+           stream finishes computing so minor page faults never stall DMA or copy-out. */
+        if (w->prefault_dst && !item.copy_fn) {
+            const PcCcD2HSlice *pf_sl = item.heap_slices ? item.heap_slices : item.inline_slices;
+            for (size_t i = 0; i < item.n_slices; i++) {
+                if (pf_sl[i].bytes == 0 || !pf_sl[i].dst) continue;
+                psionic_prefault_host_pages(pf_sl[i].dst, pf_sl[i].bytes);
+                __atomic_add_fetch(&w->prefault_pages, (uint64_t)((pf_sl[i].bytes + 4095u) / 4096u), __ATOMIC_RELAXED);
+            }
+        }
+
         PcStatus err = PC_OK;
         /* Wait for producer readiness via both host event-sync (avoids holding driver
            stream lock while producer kernels execute) and stream event wait. */
@@ -202,7 +285,7 @@ static void pc_cc_worker_loop(PcAsyncD2HWorker *w) {
                 const PcCcD2HSlice *sl = item.heap_slices ? item.heap_slices : item.inline_slices;
                 for (size_t i = 0; i < item.n_slices; i++) {
                     if (sl[i].bytes == 0) continue;
-                    PcStatus cp_st = pc_download_raw(sl[i].dst, sl[i].src, sl[i].bytes, w->d2h_stream);
+                    PcStatus cp_st = pc_cc_copy_slice_staged(w, &sl[i]);
                     if (cp_st != PC_OK) {
                         err = cp_st;
                         break;
@@ -240,9 +323,11 @@ static void *pc_cc_thread_entry(void *arg) {
 }
 #endif
 
-PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker) {
+PcStatus pc_cc_worker_create_staged(const PcCcWorkerStagedConfig *cfg, PcAsyncD2HWorker **out_worker) {
     if (!out_worker) return PC_ARGUMENT;
     *out_worker = NULL;
+
+    size_t queue_cap = cfg ? cfg->queue_cap : 0u;
     if (queue_cap == 0) queue_cap = PC_CC_WORKER_DEFAULT_CAP;
     if (queue_cap < 4u) queue_cap = 4u;
     if (queue_cap > PC_CC_WORKER_MAX_CAP) queue_cap = PC_CC_WORKER_MAX_CAP;
@@ -250,6 +335,11 @@ PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker) {
     PcAsyncD2HWorker *w = (PcAsyncD2HWorker *)calloc(1, sizeof(*w));
     if (!w) return PC_MEMORY;
     w->cap = queue_cap;
+    w->prefault_dst = (!cfg || cfg->prefault_dst) ? 1 : 0;
+    w->cache_ram_limit_bytes = cfg ? cfg->cache_ram_limit_bytes : 0u;
+    w->budget_ctx = cfg ? cfg->budget_ctx : NULL;
+    w->reserve_budget = cfg ? cfg->reserve_budget : NULL;
+    w->release_budget = cfg ? cfg->release_budget : NULL;
     pc_cc_mtx_init(&w->mu);
     pc_cc_cv_init(&w->not_empty_cv);
     pc_cc_cv_init(&w->not_full_cv);
@@ -265,6 +355,59 @@ PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker) {
     if (st != PC_OK) {
         pc_cc_worker_destroy(w);
         return st;
+    }
+
+    /* Allocate at most `<= 2` reusable page-locked (`cuMemAllocHost`) staging buffers,
+       strictly bounded by and deducted from `--cache-ram` (`cache_ram_limit_bytes` / `reserve_budget`). */
+    if (cfg && cfg->max_staging_buffers > 0u && !pc_is_confidential_compute()) {
+        uint32_t want_bufs = cfg->max_staging_buffers;
+        if (want_bufs > PC_CC_MAX_STAGING_BUFFERS) want_bufs = PC_CC_MAX_STAGING_BUFFERS;
+        size_t bsz = (cfg->staging_buf_bytes > 0u) ? cfg->staging_buf_bytes : PC_CC_DEFAULT_STAGING_BYTES;
+        bsz = (bsz + 4095u) & ~(size_t)4095u;
+        if (w->cache_ram_limit_bytes > 0u) {
+            /* Never let pinned staging exceed 50% (or total) of `--cache-ram` budget. */
+            size_t max_stage_pool = w->cache_ram_limit_bytes / 2u;
+            max_stage_pool &= ~(size_t)4095u;
+            if (max_stage_pool < 4096u) {
+                want_bufs = 0u;
+            } else if ((size_t)want_bufs * bsz > max_stage_pool) {
+                size_t per_buf = (max_stage_pool / (size_t)want_bufs) & ~(size_t)4095u;
+                if (per_buf >= 4096u) {
+                    bsz = per_buf;
+                } else {
+                    want_bufs = 1u;
+                    bsz = max_stage_pool;
+                }
+            }
+        }
+        w->stage_buf_bytes = bsz;
+        for (uint32_t b = 0; b < want_bufs; b++) {
+            if (w->cache_ram_limit_bytes > 0u && w->staging_total_bytes + bsz > w->cache_ram_limit_bytes) {
+                break;
+            }
+            if (w->reserve_budget && w->reserve_budget(w->budget_ctx, bsz) != 0) {
+                break;
+            }
+            void *pbuf = NULL;
+            if (pc_host_alloc(bsz, &pbuf) != PC_OK || !pbuf) {
+                if (w->release_budget) w->release_budget(w->budget_ctx, bsz);
+                break;
+            }
+            PcEvent sev = NULL;
+            if (pc_event(&sev) != PC_OK || !sev) {
+                (void)pc_host_free(pbuf);
+                if (w->release_budget) w->release_budget(w->budget_ctx, bsz);
+                break;
+            }
+            memset(pbuf, 0, bsz);
+            w->stage_bufs[w->n_stage_bufs] = pbuf;
+            w->stage_evs[w->n_stage_bufs] = sev;
+            w->n_stage_bufs++;
+            w->staging_total_bytes += bsz;
+        }
+        if (w->n_stage_bufs == 0u) {
+            w->stage_buf_bytes = 0u;
+        }
     }
 
 #ifdef _WIN32
@@ -285,6 +428,30 @@ PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker) {
     return PC_OK;
 }
 
+PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker) {
+    PcCcWorkerStagedConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.queue_cap = queue_cap;
+    cfg.prefault_dst = 1;
+    return pc_cc_worker_create_staged(&cfg, out_worker);
+}
+
+size_t pc_cc_worker_staging_buffer_count(const PcAsyncD2HWorker *w) {
+    return w ? w->n_stage_bufs : 0u;
+}
+
+size_t pc_cc_worker_staging_bytes(const PcAsyncD2HWorker *w) {
+    return w ? w->staging_total_bytes : 0u;
+}
+
+uint64_t pc_cc_worker_staged_chunks(const PcAsyncD2HWorker *w) {
+    return w ? __atomic_load_n(&w->staged_chunks, __ATOMIC_RELAXED) : 0ULL;
+}
+
+uint64_t pc_cc_worker_prefault_pages(const PcAsyncD2HWorker *w) {
+    return w ? __atomic_load_n(&w->prefault_pages, __ATOMIC_RELAXED) : 0ULL;
+}
+
 void pc_cc_worker_destroy(PcAsyncD2HWorker *w) {
     if (!w) return;
     if (w->thread_started) {
@@ -301,6 +468,24 @@ void pc_cc_worker_destroy(PcAsyncD2HWorker *w) {
 #endif
         w->thread_started = 0;
     }
+    if (w->d2h_stream) {
+        (void)pc_stream_sync_raw(w->d2h_stream);
+    }
+    for (size_t b = 0; b < w->n_stage_bufs; b++) {
+        if (w->stage_evs[b]) {
+            (void)pc_destroy_event(w->stage_evs[b]);
+            w->stage_evs[b] = NULL;
+        }
+        if (w->stage_bufs[b]) {
+            (void)pc_host_free(w->stage_bufs[b]);
+            w->stage_bufs[b] = NULL;
+            if (w->release_budget && w->stage_buf_bytes > 0u) {
+                w->release_budget(w->budget_ctx, w->stage_buf_bytes);
+            }
+        }
+    }
+    w->n_stage_bufs = 0u;
+    w->staging_total_bytes = 0u;
     if (w->ev_pool) {
         for (size_t i = 0; i < w->ev_pool_count; i++) {
             if (w->ev_pool[i]) (void)pc_destroy_event(w->ev_pool[i]);

@@ -32,6 +32,14 @@
 #include "batch-coax.h"
 #endif
 
+#ifdef __APPLE__
+#include "metal-host.h"
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) PmStatus pm_recover_queue(void) { return PM_OK; }
+__attribute__((weak)) int pm_is_queue_poisoned(void) { return 0; }
+#endif
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -2044,6 +2052,34 @@ PSIONIC_SEC_UNUSED static void q4_reset_slot_session(ServerState *sv, Qwen4Sessi
     } else {
         qwen4_session_reset(ss);
     }
+}
+
+PSIONIC_SEC_UNUSED static void q4_recover_slot_after_gpu_error_locked(ServerState *sv, Qwen4Session *ss) {
+#ifdef __APPLE__
+    (void)pm_recover_queue();
+#endif
+    if (ss) q4_reset_slot_session(sv, ss);
+}
+
+PSIONIC_SEC_UNUSED static void q4_emit_sse_failed(int fd, int is_responses, const char *req_id, const char *msg) {
+    const char *m = (msg && msg[0]) ? msg : "GPU command buffer execution failed";
+    const char *rid = (req_id && req_id[0]) ? req_id : "resp-0";
+    Buf eb = {0};
+    if (is_responses) {
+        buf_adds(&eb, "{\"type\":\"response.failed\",\"response\":{\"id\":");
+        buf_add_json_str(&eb, rid, strlen(rid));
+        buf_adds(&eb, ",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":");
+        buf_add_json_str(&eb, m, strlen(m));
+        buf_adds(&eb, "}}}");
+        send_sse_event(fd, "response.failed", eb.data ? eb.data : "{}");
+    } else {
+        buf_adds(&eb, "{\"error\":{\"message\":");
+        buf_add_json_str(&eb, m, strlen(m));
+        buf_adds(&eb, ",\"type\":\"server_error\"}}");
+        send_sse_event(fd, "error", eb.data ? eb.data : "{}");
+    }
+    (void)q4_async_sse_finish_and_stop(fd, 0);
+    buf_free(&eb);
 }
 
 static void apply_request_tenant_policy_locked(ServerState *sv, const PsionicTenantCtx *tc, int64_t req_now_ms) {
@@ -8112,16 +8148,23 @@ static void handle_inference_batched(ServerState *sv, int fd,
     q4_metrics_obs_e2e_ms(sv, now_ms() - t_req_start);
 
     if (exec_err) {
+#ifdef __APPLE__
+        if (pm_is_queue_poisoned()) {
+            q4_mutex_lock(&sv->mu);
+            if (pm_is_queue_poisoned()) (void)pm_recover_queue();
+            q4_mutex_unlock(&sv->mu);
+        }
+#endif
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
         if (stream) {
-            send_sse_event(fd, "error", "{\"error\":{\"message\":\"batched slot execution failed\",\"type\":\"server_error\"}}");
-            (void)q4_async_sse_finish_and_stop(fd, 0);
+            q4_emit_sse_failed(fd, is_responses, req_id, "batched slot execution failed");
         }
         else send_error_json(fd, 500, "Internal Server Error", "batched slot execution failed");
         qwen4_stream_parser_free(&sp);
         buf_free(&full_reason); buf_free(&full_content); buf_free(&full_tools); free(gen_ids);
         return;
     }
+
     if (!client_aborted && max_tok > 0) {
         Qwen4ParseDelta dfin = {0};
         qwen4_stream_parser_finish(&sp, &dfin, perr, sizeof(perr));
@@ -9313,7 +9356,10 @@ static void handle_inference(ServerState *sv, int fd,
 
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
-        const char *msg = (se && se[0]) ? se : "prefill failed";
+        char msg[384];
+        snprintf(msg, sizeof(msg), "%s", (se && se[0]) ? se : "prefill failed");
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
         q4_srv_hybrid_dec_lock(sv, pfx_lock_rc);
         q4_atomic_store_int(&sv->engine_busy, 0);
         q4_atomic_store_int(&sv->sv_mu_held, 0);
@@ -9323,13 +9369,7 @@ static void handle_inference(ServerState *sv, int fd,
         buf_free(&tools_buf);
         image_list_free(&imgs);
         if (stream) {
-            Buf eb = {0};
-            buf_adds(&eb, "{\"error\":{\"message\":");
-            buf_add_json_str(&eb, msg, strlen(msg));
-            buf_adds(&eb, ",\"type\":\"server_error\"}}");
-            send_sse_event(fd, "error", eb.data ? eb.data : "{}");
-            (void)q4_async_sse_finish_and_stop(fd, 0);
-            buf_free(&eb);
+            q4_emit_sse_failed(fd, is_responses, req_id, msg);
         } else {
             send_error_json(fd, 500, "Internal Server Error", msg);
         }
@@ -9463,6 +9503,7 @@ static void handle_inference(ServerState *sv, int fd,
     int think_close_forced = 0;
     int tool_choice_satisfied = (tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE);
     int saw_post_think_nl = 0;
+    int decode_exec_err = 0;
     PsExecSlotCtx *single_ec = NULL;
     if (exec_vm_en) {
         single_ec = (PsExecSlotCtx *)calloc(1, sizeof(PsExecSlotCtx));
@@ -9665,7 +9706,7 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                     (void)ps_exec_slot_finish_inject(single_ec, sp_start, n_gen);
                     if (client_aborted || ebatch_n <= 0) break;
-                    if (q4_exec_prefill(sv, ebatch, ebatch_n, 1, seq) != 0) break;
+                    if (q4_exec_prefill(sv, ebatch, ebatch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
                     if (stepped_ids && (size_t)(n_stepped + ebatch_n) <= step_cap) {
                         memcpy(stepped_ids + n_stepped, ebatch, (size_t)ebatch_n * sizeof(int32_t));
                         n_stepped += ebatch_n;
@@ -9684,7 +9725,7 @@ static void handle_inference(ServerState *sv, int fd,
         }
 
         if (forced_head < forced_len) {
-            if (q4_exec_step(sv, cur_tok, 0, seq) != 0) break;
+            if (q4_exec_step(sv, cur_tok, 0, seq) != 0) { decode_exec_err = 1; break; }
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
@@ -9752,7 +9793,7 @@ static void handle_inference(ServerState *sv, int fd,
                 }
                 if (client_aborted) break;
                 cd_ctx.decode_steps++;
-                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) break;
+                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
                 if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
                     memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
                     n_stepped += batch_n;
@@ -9812,7 +9853,7 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                 }
                 if (client_aborted) break;
-                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) break;
+                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
                 if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
                     memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
                     n_stepped += batch_n;
@@ -9926,7 +9967,7 @@ static void handle_inference(ServerState *sv, int fd,
                 int na = qwen4_step_mtp_ext(sv->sess, cur_tok, dk_use, call_mode,
                                             ext_p, ext_n, ext_scaf, cb_fn, cb_ctx,
                                             &sp_cfg, active_rng, acc, &bonus, &drafted_k, &used_dr);
-                if (na < 0) break;
+                if (na < 0) { decode_exec_err = 1; break; }
                 q4_atomic_add_i64(&sv->gpu_step_heartbeat, 1);
                 if (cd_cb.trunc_hit) cd_ctx.dflash_truncs++;
                 if (cd_ctx.mode != Q4_CD_OFF && sp.phase >= 2) cd_ctx.dflash_accepted += na;
@@ -10047,7 +10088,7 @@ static void handle_inference(ServerState *sv, int fd,
             forced_len = 0;
             cur_is_forced = 0;
             cd_ctx.decode_steps++;
-            if (q4_exec_step(sv, cur_tok, 1, seq) != 0) break;
+            if (q4_exec_step(sv, cur_tok, 1, seq) != 0) { decode_exec_err = 1; break; }
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
@@ -10061,6 +10102,44 @@ static void handle_inference(ServerState *sv, int fd,
             cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
             cur_has_lp = (gen_lps != NULL) ? 1 : 0;
         }
+    }
+
+    if (decode_exec_err) {
+        const char *se = qwen4_session_error(sv->sess);
+        char msg[384];
+        snprintf(msg, sizeof(msg), "%s", (se && se[0]) ? se : "decode step failed");
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        q4_srv_hybrid_dec_lock(sv, pfx_lock_rc);
+        q4_refresh_pool_snaps_locked(sv);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
+        q4_metrics_obs_osl(sv, n_gen);
+        q4_metrics_obs_e2e_ms(sv, now_ms() - t_req0);
+        q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        if (!client_aborted) {
+            if (stream) {
+                q4_emit_sse_failed(fd, is_responses, req_id, msg);
+            } else {
+                send_error_json(fd, 500, "Internal Server Error", msg);
+            }
+        }
+        free(single_ec);
+        q4_cd_free(&cd_ctx);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        qwen4_stream_parser_free(&sp);
+        prepared_prompt_free(&pp);
+        buf_free(&tools_buf);
+        buf_free(&full_reason);
+        buf_free(&full_content);
+        buf_free(&full_tools);
+        image_list_free(&imgs);
+        free(stepped_ids);
+        free(gen_ids);
+        free(gen_lps);
+        free(gen_has_lp);
+        return;
     }
 
     if (!client_aborted && max_tok > 0) {
@@ -12984,19 +13063,15 @@ static void handle_completions(ServerState *sv, int fd,
 
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
-        const char *msg = (se && se[0]) ? se : "prefill failed";
+        char msg[384];
+        snprintf(msg, sizeof(msg), "%s", (se && se[0]) ? se : "prefill failed");
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
         q4_atomic_store_int(&sv->engine_busy, 0);
         q4_atomic_store_int(&sv->sv_mu_held, 0);
         q4_mutex_unlock(&sv->mu);
         if (creq.stream) {
-            PsJsonBuf eb = {0};
-            ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
-            ps_jbuf_add_json_str(&eb, msg, strlen(msg));
-            ps_jbuf_adds(&eb, ",\"type\":\"server_error\"}}");
-            send_sse_event(fd, "error", eb.data ? eb.data : "{}");
-            (void)q4_async_sse_finish_and_stop(fd, 0);
-            ps_jbuf_free(&eb);
+            q4_emit_sse_failed(fd, 0, req_id, msg);
         } else {
             send_error_json(fd, 500, "Internal Server Error", msg);
         }
@@ -13010,6 +13085,7 @@ static void handle_completions(ServerState *sv, int fd,
 
     int32_t *gen_toks = (max_gen > 0) ? (int32_t *)malloc((size_t)max_gen * sizeof(int32_t)) : NULL;
     int n_gen = 0;
+    int comp_step_err = 0;
     const char *finish_reason = "length";
     uint64_t rng = creq.has_seed ? splitmix64_seed(creq.seed) : sv->rng_state;
     Qwen4Utf8Decoder u8;
@@ -13099,8 +13175,36 @@ static void handle_completions(ServerState *sv, int fd,
         }
 
         if (g + 1 < max_gen) {
-            if (q4_exec_step(sv, next_tok, 1, seq) != 0) break;
+            if (q4_exec_step(sv, next_tok, 1, seq) != 0) { comp_step_err = 1; break; }
         }
+    }
+
+    if (comp_step_err) {
+        const char *se = qwen4_session_error(sv->sess);
+        char msg[384];
+        snprintf(msg, sizeof(msg), "%s", (se && se[0]) ? se : "completion step failed");
+        q4_recover_slot_after_gpu_error_locked(sv, sv->sess);
+        q4_refresh_pool_snaps_locked(sv);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
+        q4_metrics_obs_osl(sv, n_gen);
+        q4_metrics_obs_e2e_ms(sv, now_ms() - t_req0);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        if (!client_gone) {
+            if (creq.stream) {
+                q4_emit_sse_failed(fd, 0, req_id, msg);
+            } else {
+                send_error_json(fd, 500, "Internal Server Error", msg);
+            }
+        }
+        free(gen_toks);
+        free(lps);
+        ps_jbuf_free(&full_text);
+        free(ids);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        return;
     }
 
     {

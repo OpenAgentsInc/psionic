@@ -28,27 +28,42 @@
 #include <windows.h>
 #include <io.h>
 #include <process.h>
-typedef CRITICAL_SECTION l3_mutex_t;
-static void l3_mutex_init(l3_mutex_t *m)    { InitializeCriticalSection(m); }
-static void l3_mutex_destroy(l3_mutex_t *m) { DeleteCriticalSection(m); }
-static void l3_mutex_lock(l3_mutex_t *m)    { EnterCriticalSection(m); }
-static void l3_mutex_unlock(l3_mutex_t *m)  { LeaveCriticalSection(m); }
-static int  l3_fsync_fd(int fd)             { return _commit(fd); }
-static int  l3_getuid_int(void)             { return 0; }
+typedef CRITICAL_SECTION   l3_mutex_t;
+typedef CONDITION_VARIABLE l3_cond_t;
+typedef HANDLE             l3_thread_t;
+static void l3_mutex_init(l3_mutex_t *m)              { InitializeCriticalSection(m); }
+static void l3_mutex_destroy(l3_mutex_t *m)           { DeleteCriticalSection(m); }
+static void l3_mutex_lock(l3_mutex_t *m)              { EnterCriticalSection(m); }
+static void l3_mutex_unlock(l3_mutex_t *m)            { LeaveCriticalSection(m); }
+static void l3_cond_init(l3_cond_t *c)                { InitializeConditionVariable(c); }
+static void l3_cond_destroy(l3_cond_t *c)             { (void)c; }
+static void l3_cond_wait(l3_cond_t *c, l3_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static void l3_cond_signal(l3_cond_t *c)              { WakeConditionVariable(c); }
+static void l3_cond_broadcast(l3_cond_t *c)           { WakeAllConditionVariable(c); }
+static int  l3_fsync_fd(int fd)                       { return _commit(fd); }
+static int  l3_getuid_int(void)                       { return 0; }
 static ssize_t l3_os_pread(int fd, void *buf, size_t cnt, off_t off) {
     if (_lseeki64(fd, (__int64)off, SEEK_SET) < 0) return -1;
     return (ssize_t)_read(fd, buf, (unsigned int)cnt);
 }
 #else
 #include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 typedef pthread_mutex_t l3_mutex_t;
-static void l3_mutex_init(l3_mutex_t *m)    { pthread_mutex_init(m, NULL); }
-static void l3_mutex_destroy(l3_mutex_t *m) { pthread_mutex_destroy(m); }
-static void l3_mutex_lock(l3_mutex_t *m)    { pthread_mutex_lock(m); }
-static void l3_mutex_unlock(l3_mutex_t *m)  { pthread_mutex_unlock(m); }
-static int  l3_fsync_fd(int fd)             { return fsync(fd); }
-static int  l3_getuid_int(void)             { return (int)getuid(); }
+typedef pthread_cond_t  l3_cond_t;
+typedef pthread_t       l3_thread_t;
+static void l3_mutex_init(l3_mutex_t *m)              { pthread_mutex_init(m, NULL); }
+static void l3_mutex_destroy(l3_mutex_t *m)           { pthread_mutex_destroy(m); }
+static void l3_mutex_lock(l3_mutex_t *m)              { pthread_mutex_lock(m); }
+static void l3_mutex_unlock(l3_mutex_t *m)            { pthread_mutex_unlock(m); }
+static void l3_cond_init(l3_cond_t *c)                { pthread_cond_init(c, NULL); }
+static void l3_cond_destroy(l3_cond_t *c)             { pthread_cond_destroy(c); }
+static void l3_cond_wait(l3_cond_t *c, l3_mutex_t *m) { pthread_cond_wait(c, m); }
+static void l3_cond_signal(l3_cond_t *c)              { pthread_cond_signal(c); }
+static void l3_cond_broadcast(l3_cond_t *c)           { pthread_cond_broadcast(c); }
+static int  l3_fsync_fd(int fd)                       { return fsync(fd); }
+static int  l3_getuid_int(void)                       { return (int)getuid(); }
 static ssize_t l3_os_pread(int fd, void *buf, size_t cnt, off_t off) {
     return pread(fd, buf, cnt, off);
 }
@@ -1154,6 +1169,9 @@ static int l3_read_block_into_spans(const char *path,
         off_t cur = (off_t)L3_BLK_HDR_BYTES;
         for (size_t s = 0; s < n_spans; s++) {
             if (spans[s].bytes > 0) {
+                if (spans[s].bytes >= 65536u) {
+                    psionic_prefault_host_pages(spans[s].ptr, spans[s].bytes);
+                }
                 if (l3_pread_full(fd, spans[s].ptr, spans[s].bytes, cur) != (ssize_t)spans[s].bytes) {
                     l3_zero_mut_spans(spans, n_spans);
                     close(fd);
@@ -1214,6 +1232,11 @@ static int l3_read_block_into_spans(const char *path,
     }
 
     coax_rv_u8 c_bn_ro = { base_nonce, 24 };
+    for (size_t s = 0; s < n_spans; s++) {
+        if (spans[s].bytes >= 65536u && spans[s].ptr) {
+            psionic_prefault_host_pages(spans[s].ptr, spans[s].bytes);
+        }
+    }
     uint8_t bchunk[PSIONIC_ENC_V2_CHUNK_MAX + PSIONIC_ENC_V2_TAG_BYTES];
     uint8_t pchunk[PSIONIC_ENC_V2_CHUNK_MAX];
     uint8_t bhdr[L3_BLK_HDR_BYTES];
@@ -2353,4 +2376,593 @@ int psionic_l3_sync_default_salt_key(PsionicL3Store *store, uint8_t io_master_ke
     }
     l3_mutex_unlock(&store->mu);
     return 0;
+}
+
+/* ---- AC-09 (`psionic#1280`): `--cache-ram`-Bounded Host Prefix + Pinned DMA Staging Pool ---- */
+
+typedef struct {
+    int       valid;
+    uint64_t  key_hash;
+    uint64_t  salt_id;
+    uint64_t  last_used_seq;
+    uint32_t  readers;
+    size_t    bytes;
+    uint8_t  *data;
+} L3RamCacheEntry;
+
+typedef struct {
+    uint32_t stage_slot;
+    uint8_t *dst;
+    size_t   bytes;
+    int     *done_flag;
+} L3DmaCopyJob;
+
+#define L3_DMA_COPY_RING_CAP 16u
+
+struct PsionicCacheRamPool {
+    l3_mutex_t       mu;
+    l3_cond_t        space_cv;
+    l3_cond_t        stage_cv;
+    l3_cond_t        copy_work_cv;
+    l3_cond_t        copy_done_cv;
+    size_t           limit_bytes;
+    size_t           stage_buf_bytes;
+    uint32_t         n_stage_bufs;
+    void            *stage_bufs[PSIONIC_DMA_MAX_STAGE_BUFFERS];
+    int              stage_mlocked[PSIONIC_DMA_MAX_STAGE_BUFFERS];
+    int              stage_busy[PSIONIC_DMA_MAX_STAGE_BUFFERS];
+    size_t           pinned_staging_bytes;
+    size_t           external_reserved_bytes;
+    size_t           in_flight_entry_bytes;
+    size_t           cache_resident_bytes;
+    size_t           peak_combined_bytes;
+    uint64_t         lru_clock;
+    uint64_t         saves_completed;
+    uint64_t         hits_completed;
+    uint64_t         lru_evictions;
+    uint64_t         stage_acquisitions;
+    uint64_t         cpu_copyout_chunks;
+    uint64_t         prefaulted_pages;
+    uint64_t         refused_over_budget;
+    uint32_t         max_entries;
+    L3RamCacheEntry *entries;
+    L3DmaCopyJob     copy_ring[L3_DMA_COPY_RING_CAP];
+    size_t           copy_head;
+    size_t           copy_count;
+    int              stopping;
+    int              worker_started;
+    l3_thread_t      worker_thread;
+};
+
+static size_t l3_ram_combined_locked(const PsionicCacheRamPool *p) {
+    return p->pinned_staging_bytes + p->external_reserved_bytes +
+           p->in_flight_entry_bytes + p->cache_resident_bytes;
+}
+
+static void l3_ram_observe_peak_locked(PsionicCacheRamPool *p) {
+    size_t cur = l3_ram_combined_locked(p);
+    if (cur > p->peak_combined_bytes) {
+        p->peak_combined_bytes = cur;
+    }
+}
+
+static void *l3_alloc_page_aligned(size_t bytes) {
+    if (bytes == 0) bytes = 4096u;
+#ifdef _WIN32
+    return _aligned_malloc(bytes, 4096u);
+#else
+    size_t align = 4096u;
+    long os_pg = sysconf(_SC_PAGESIZE);
+    if (os_pg > (long)align && ((os_pg & (os_pg - 1L)) == 0L)) align = (size_t)os_pg;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, align, bytes) != 0) return NULL;
+    return ptr;
+#endif
+}
+
+static void l3_free_page_aligned(void *ptr) {
+    if (!ptr) return;
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
+static void l3_prefault_host_buf_best_effort(void *buf, size_t len) {
+    if (!buf || len == 0) return;
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    if (madvise(buf, len, MADV_POPULATE_WRITE) == 0) return;
+#endif
+    psionic_prefault_host_pages(buf, len);
+}
+
+static int l3_evict_one_lru_entry_locked(PsionicCacheRamPool *p) {
+    int victim = -1;
+    uint64_t best_seq = UINT64_MAX;
+    for (uint32_t i = 0; i < p->max_entries; i++) {
+        const L3RamCacheEntry *e = &p->entries[i];
+        if (!e->valid || e->readers > 0) continue;
+        if (e->last_used_seq < best_seq) {
+            best_seq = e->last_used_seq;
+            victim = (int)i;
+        }
+    }
+    if (victim < 0) return 0;
+    L3RamCacheEntry *ve = &p->entries[victim];
+    uint8_t *old_data = ve->data;
+    size_t old_bytes  = ve->bytes;
+    memset(ve, 0, sizeof(*ve));
+    if (p->cache_resident_bytes >= old_bytes) p->cache_resident_bytes -= old_bytes;
+    else p->cache_resident_bytes = 0;
+    p->lru_evictions++;
+    psionic_secure_zero(old_data, old_bytes);
+    l3_free_page_aligned(old_data);
+    return 1;
+}
+
+static void l3_ram_copy_worker_loop(PsionicCacheRamPool *p) {
+    for (;;) {
+        L3DmaCopyJob job;
+        l3_mutex_lock(&p->mu);
+        while (!p->stopping && p->copy_count == 0u) {
+            l3_cond_wait(&p->copy_work_cv, &p->mu);
+        }
+        if (p->copy_count == 0u) {
+            l3_mutex_unlock(&p->mu);
+            return;
+        }
+        job = p->copy_ring[p->copy_head];
+        memset(&p->copy_ring[p->copy_head], 0, sizeof(p->copy_ring[p->copy_head]));
+        p->copy_head = (p->copy_head + 1u) % L3_DMA_COPY_RING_CAP;
+        p->copy_count--;
+        l3_mutex_unlock(&p->mu);
+
+        if (job.bytes > 0u && job.dst && job.stage_slot < p->n_stage_bufs && p->stage_bufs[job.stage_slot]) {
+            memcpy(job.dst, p->stage_bufs[job.stage_slot], job.bytes);
+        }
+
+        l3_mutex_lock(&p->mu);
+        if (job.stage_slot < p->n_stage_bufs) {
+            p->stage_busy[job.stage_slot] = 0;
+            l3_cond_signal(&p->stage_cv);
+        }
+        p->cpu_copyout_chunks++;
+        if (job.done_flag) *job.done_flag = 1;
+        l3_cond_broadcast(&p->copy_done_cv);
+        l3_mutex_unlock(&p->mu);
+    }
+}
+
+#ifdef _WIN32
+static unsigned __stdcall l3_ram_worker_entry(void *arg) {
+    l3_ram_copy_worker_loop((PsionicCacheRamPool *)arg);
+    return 0;
+}
+#else
+static void *l3_ram_worker_entry(void *arg) {
+    l3_ram_copy_worker_loop((PsionicCacheRamPool *)arg);
+    return NULL;
+}
+#endif
+
+int psionic_cache_ram_open(const PsionicCacheRamConfig *cfg, PsionicCacheRamPool **out_pool) {
+    if (!out_pool) return -1;
+    *out_pool = NULL;
+    if (!cfg || cfg->cache_ram_limit_bytes < 8192u) return -1;
+
+    PsionicCacheRamPool *p = (PsionicCacheRamPool *)calloc(1, sizeof(*p));
+    if (!p) return -1;
+    l3_mutex_init(&p->mu);
+    l3_cond_init(&p->space_cv);
+    l3_cond_init(&p->stage_cv);
+    l3_cond_init(&p->copy_work_cv);
+    l3_cond_init(&p->copy_done_cv);
+
+    p->limit_bytes = cfg->cache_ram_limit_bytes;
+    p->max_entries = (cfg->max_entries > 0u) ? cfg->max_entries : 256u;
+    if (p->max_entries > 4096u) p->max_entries = 4096u;
+    p->entries = (L3RamCacheEntry *)calloc(p->max_entries, sizeof(L3RamCacheEntry));
+    if (!p->entries) {
+        psionic_cache_ram_close(p);
+        return -1;
+    }
+
+    uint32_t want_stage = (cfg->max_stage_buffers == 0u)
+        ? PSIONIC_DMA_MAX_STAGE_BUFFERS
+        : cfg->max_stage_buffers;
+    if (want_stage > PSIONIC_DMA_MAX_STAGE_BUFFERS) {
+        want_stage = PSIONIC_DMA_MAX_STAGE_BUFFERS;
+    }
+
+    size_t max_stage_budget = (p->limit_bytes / 4u) & ~(size_t)4095u;
+    if (max_stage_budget < 4096u) max_stage_budget = 4096u;
+    size_t sbytes = cfg->stage_buf_bytes;
+    if (sbytes == 0u) {
+        sbytes = max_stage_budget / (size_t)want_stage;
+        if (sbytes > 8u * 1024u * 1024u) sbytes = 8u * 1024u * 1024u;
+        sbytes &= ~(size_t)4095u;
+        if (sbytes < 4096u) sbytes = 4096u;
+    } else {
+        sbytes = (sbytes + 4095u) & ~(size_t)4095u;
+        if ((size_t)want_stage * sbytes > p->limit_bytes / 2u) {
+            size_t half = (p->limit_bytes / 2u) & ~(size_t)4095u;
+            if (half / (size_t)want_stage >= 4096u) {
+                sbytes = (half / (size_t)want_stage) & ~(size_t)4095u;
+            } else if (half >= 4096u) {
+                want_stage = 1u;
+                sbytes = half;
+            } else {
+                want_stage = 0u;
+            }
+        }
+    }
+
+    p->stage_buf_bytes = sbytes;
+    for (uint32_t b = 0; b < want_stage; b++) {
+        if (p->pinned_staging_bytes + sbytes >= p->limit_bytes) break;
+        void *sb = l3_alloc_page_aligned(sbytes);
+        if (!sb) break;
+        l3_prefault_host_buf_best_effort(sb, sbytes);
+#if !defined(_WIN32)
+        if (mlock(sb, sbytes) == 0) {
+            p->stage_mlocked[p->n_stage_bufs] = 1;
+        }
+#endif
+        p->stage_bufs[p->n_stage_bufs] = sb;
+        p->n_stage_bufs++;
+        p->pinned_staging_bytes += sbytes;
+    }
+    l3_ram_observe_peak_locked(p);
+
+#ifdef _WIN32
+    uintptr_t th = _beginthreadex(NULL, 0, l3_ram_worker_entry, p, 0, NULL);
+    if (th == 0) {
+        psionic_cache_ram_close(p);
+        return -1;
+    }
+    p->worker_thread = (HANDLE)th;
+#else
+    if (pthread_create(&p->worker_thread, NULL, l3_ram_worker_entry, p) != 0) {
+        psionic_cache_ram_close(p);
+        return -1;
+    }
+#endif
+    p->worker_started = 1;
+    *out_pool = p;
+    return 0;
+}
+
+void psionic_cache_ram_close(PsionicCacheRamPool *p) {
+    if (!p) return;
+    if (p->worker_started) {
+        l3_mutex_lock(&p->mu);
+        p->stopping = 1;
+        l3_cond_broadcast(&p->copy_work_cv);
+        l3_cond_broadcast(&p->space_cv);
+        l3_cond_broadcast(&p->stage_cv);
+        l3_mutex_unlock(&p->mu);
+#ifdef _WIN32
+        WaitForSingleObject(p->worker_thread, INFINITE);
+        CloseHandle(p->worker_thread);
+#else
+        pthread_join(p->worker_thread, NULL);
+#endif
+        p->worker_started = 0;
+    }
+    if (p->entries) {
+        for (uint32_t i = 0; i < p->max_entries; i++) {
+            if (p->entries[i].valid && p->entries[i].data) {
+                psionic_secure_zero(p->entries[i].data, p->entries[i].bytes);
+                l3_free_page_aligned(p->entries[i].data);
+            }
+        }
+        free(p->entries);
+        p->entries = NULL;
+    }
+    for (uint32_t b = 0; b < p->n_stage_bufs; b++) {
+        if (p->stage_bufs[b]) {
+            psionic_secure_zero(p->stage_bufs[b], p->stage_buf_bytes);
+#if !defined(_WIN32)
+            if (p->stage_mlocked[b]) {
+                (void)munlock(p->stage_bufs[b], p->stage_buf_bytes);
+            }
+#endif
+            l3_free_page_aligned(p->stage_bufs[b]);
+            p->stage_bufs[b] = NULL;
+        }
+    }
+    l3_cond_destroy(&p->copy_done_cv);
+    l3_cond_destroy(&p->copy_work_cv);
+    l3_cond_destroy(&p->stage_cv);
+    l3_cond_destroy(&p->space_cv);
+    l3_mutex_destroy(&p->mu);
+    free(p);
+}
+
+int psionic_cache_ram_reserve_external(void *pool_ctx, size_t bytes) {
+    PsionicCacheRamPool *p = (PsionicCacheRamPool *)pool_ctx;
+    if (!p) return -1;
+    if (bytes == 0u) return 0;
+    l3_mutex_lock(&p->mu);
+    while (l3_ram_combined_locked(p) + bytes > p->limit_bytes) {
+        if (!l3_evict_one_lru_entry_locked(p)) {
+            p->refused_over_budget++;
+            l3_mutex_unlock(&p->mu);
+            return -1;
+        }
+    }
+    p->external_reserved_bytes += bytes;
+    l3_ram_observe_peak_locked(p);
+    l3_mutex_unlock(&p->mu);
+    return 0;
+}
+
+void psionic_cache_ram_release_external(void *pool_ctx, size_t bytes) {
+    PsionicCacheRamPool *p = (PsionicCacheRamPool *)pool_ctx;
+    if (!p || bytes == 0u) return;
+    l3_mutex_lock(&p->mu);
+    if (p->external_reserved_bytes >= bytes) p->external_reserved_bytes -= bytes;
+    else p->external_reserved_bytes = 0u;
+    l3_cond_broadcast(&p->space_cv);
+    l3_mutex_unlock(&p->mu);
+}
+
+int psionic_cache_ram_save_staged(PsionicCacheRamPool *p,
+                                  uint64_t key_hash,
+                                  uint64_t salt_id,
+                                  size_t total_bytes,
+                                  PsionicDmaStageFillFn fill_fn,
+                                  void *fill_ctx) {
+    if (!p || !fill_fn || total_bytes == 0u) return PSIONIC_L3_REFUSE_SHAPE;
+
+    l3_mutex_lock(&p->mu);
+    /* Single entry + fixed <= 2 staging buffers + external pinned reservation must fit inside `--cache-ram`. */
+    if (p->pinned_staging_bytes + p->external_reserved_bytes + total_bytes > p->limit_bytes) {
+        p->refused_over_budget++;
+        l3_mutex_unlock(&p->mu);
+        return PSIONIC_L3_REFUSE_CAPACITY;
+    }
+
+    /* Wait/evict until `total_bytes` fits strictly under `p->limit_bytes` BEFORE allocating host pages,
+       so even under C = 16 concurrent threads `combined_used_bytes <= limit_bytes` never spikes! */
+    for (;;) {
+        if (p->stopping) {
+            l3_mutex_unlock(&p->mu);
+            return PSIONIC_L3_ERR_IO;
+        }
+        if (p->pinned_staging_bytes + p->external_reserved_bytes + total_bytes > p->limit_bytes) {
+            p->refused_over_budget++;
+            l3_mutex_unlock(&p->mu);
+            return PSIONIC_L3_REFUSE_CAPACITY;
+        }
+        while (l3_ram_combined_locked(p) + total_bytes > p->limit_bytes) {
+            if (!l3_evict_one_lru_entry_locked(p)) break;
+        }
+        if (l3_ram_combined_locked(p) + total_bytes <= p->limit_bytes) {
+            p->in_flight_entry_bytes += total_bytes;
+            l3_ram_observe_peak_locked(p);
+            break;
+        }
+        l3_cond_wait(&p->space_cv, &p->mu);
+    }
+    l3_mutex_unlock(&p->mu);
+
+    uint8_t *entry_buf = (uint8_t *)l3_alloc_page_aligned(total_bytes);
+    if (!entry_buf) {
+        l3_mutex_lock(&p->mu);
+        p->in_flight_entry_bytes -= total_bytes;
+        l3_cond_broadcast(&p->space_cv);
+        l3_mutex_unlock(&p->mu);
+        return PSIONIC_L3_ERR_IO;
+    }
+
+    /* Deterministically pre-fault pageable destination pages BEFORE DMA/copy-out begins! */
+    l3_prefault_host_buf_best_effort(entry_buf, total_bytes);
+    uint64_t pf_pages = (uint64_t)((total_bytes + 4095u) / 4096u);
+
+    int err_rc = 0;
+    if (p->n_stage_bufs == 0u || p->stage_buf_bytes == 0u) {
+        if (fill_fn(fill_ctx, entry_buf, 0u, total_bytes) != 0) err_rc = PSIONIC_L3_ERR_IO;
+    } else {
+        size_t off = 0u;
+        while (off < total_bytes) {
+            size_t chunk = (total_bytes - off > p->stage_buf_bytes) ? p->stage_buf_bytes : (total_bytes - off);
+            uint32_t sslot = 0u;
+
+            l3_mutex_lock(&p->mu);
+            for (;;) {
+                if (p->stopping) {
+                    l3_mutex_unlock(&p->mu);
+                    err_rc = PSIONIC_L3_ERR_IO;
+                    break;
+                }
+                int found = -1;
+                for (uint32_t b = 0; b < p->n_stage_bufs; b++) {
+                    if (!p->stage_busy[b]) { found = (int)b; break; }
+                }
+                if (found >= 0) {
+                    sslot = (uint32_t)found;
+                    p->stage_busy[sslot] = 1;
+                    p->stage_acquisitions++;
+                    break;
+                }
+                l3_cond_wait(&p->stage_cv, &p->mu);
+            }
+            l3_mutex_unlock(&p->mu);
+            if (err_rc != 0) break;
+
+            int fill_rc = fill_fn(fill_ctx, p->stage_bufs[sslot], off, chunk);
+            if (fill_rc != 0) {
+                l3_mutex_lock(&p->mu);
+                p->stage_busy[sslot] = 0;
+                l3_cond_signal(&p->stage_cv);
+                l3_mutex_unlock(&p->mu);
+                err_rc = PSIONIC_L3_ERR_IO;
+                break;
+            }
+
+            /* Hand off staging buffer `sslot` to background CPU copy-out worker -> `entry_buf + off`. */
+            int chunk_done = 0;
+            l3_mutex_lock(&p->mu);
+            while (!p->stopping && p->copy_count >= L3_DMA_COPY_RING_CAP) {
+                l3_cond_wait(&p->copy_done_cv, &p->mu);
+            }
+            if (p->stopping) {
+                p->stage_busy[sslot] = 0;
+                l3_cond_signal(&p->stage_cv);
+                l3_mutex_unlock(&p->mu);
+                err_rc = PSIONIC_L3_ERR_IO;
+                break;
+            }
+            size_t tail = (p->copy_head + p->copy_count) % L3_DMA_COPY_RING_CAP;
+            p->copy_ring[tail].stage_slot = sslot;
+            p->copy_ring[tail].dst        = entry_buf + off;
+            p->copy_ring[tail].bytes      = chunk;
+            p->copy_ring[tail].done_flag  = &chunk_done;
+            p->copy_count++;
+            l3_cond_signal(&p->copy_work_cv);
+            while (!chunk_done && !p->stopping) {
+                l3_cond_wait(&p->copy_done_cv, &p->mu);
+            }
+            if (!chunk_done) err_rc = PSIONIC_L3_ERR_IO;
+            l3_mutex_unlock(&p->mu);
+            if (err_rc != 0) break;
+
+            off += chunk;
+        }
+    }
+
+    l3_mutex_lock(&p->mu);
+    p->prefaulted_pages += pf_pages;
+    if (err_rc != 0) {
+        p->in_flight_entry_bytes -= total_bytes;
+        l3_cond_broadcast(&p->space_cv);
+        l3_mutex_unlock(&p->mu);
+        psionic_secure_zero(entry_buf, total_bytes);
+        l3_free_page_aligned(entry_buf);
+        return err_rc;
+    }
+
+    /* Replace existing entry with identical `(key_hash, salt_id)` or insert into free/LRU slot. */
+    int target_slot = -1;
+    for (uint32_t i = 0; i < p->max_entries; i++) {
+        L3RamCacheEntry *e = &p->entries[i];
+        if (e->valid && e->key_hash == key_hash && e->salt_id == salt_id && e->readers == 0) {
+            target_slot = (int)i;
+            break;
+        }
+    }
+    if (target_slot >= 0) {
+        L3RamCacheEntry *e = &p->entries[target_slot];
+        uint8_t *old_d = e->data;
+        size_t old_b = e->bytes;
+        if (p->cache_resident_bytes >= old_b) p->cache_resident_bytes -= old_b;
+        else p->cache_resident_bytes = 0u;
+        memset(e, 0, sizeof(*e));
+        psionic_secure_zero(old_d, old_b);
+        l3_free_page_aligned(old_d);
+    } else {
+        for (uint32_t i = 0; i < p->max_entries; i++) {
+            if (!p->entries[i].valid) { target_slot = (int)i; break; }
+        }
+        while (target_slot < 0) {
+            if (l3_evict_one_lru_entry_locked(p)) {
+                for (uint32_t i = 0; i < p->max_entries; i++) {
+                    if (!p->entries[i].valid) { target_slot = (int)i; break; }
+                }
+            } else if (p->stopping) {
+                break;
+            } else {
+                l3_cond_wait(&p->space_cv, &p->mu);
+                for (uint32_t i = 0; i < p->max_entries; i++) {
+                    if (!p->entries[i].valid) { target_slot = (int)i; break; }
+                }
+            }
+        }
+    }
+
+    p->in_flight_entry_bytes -= total_bytes;
+    if (target_slot >= 0) {
+        L3RamCacheEntry *e = &p->entries[target_slot];
+        e->valid         = 1;
+        e->key_hash      = key_hash;
+        e->salt_id       = salt_id;
+        e->last_used_seq = ++p->lru_clock;
+        e->readers       = 0u;
+        e->bytes         = total_bytes;
+        e->data          = entry_buf;
+        p->cache_resident_bytes += total_bytes;
+        p->saves_completed++;
+        l3_ram_observe_peak_locked(p);
+        entry_buf = NULL;
+    }
+    l3_cond_broadcast(&p->space_cv);
+    l3_mutex_unlock(&p->mu);
+
+    if (entry_buf) {
+        psionic_secure_zero(entry_buf, total_bytes);
+        l3_free_page_aligned(entry_buf);
+        return PSIONIC_L3_ERR_IO;
+    }
+    return PSIONIC_L3_OK;
+}
+
+int psionic_cache_ram_lookup(PsionicCacheRamPool *p,
+                             uint64_t key_hash,
+                             uint64_t salt_id,
+                             void *dst_buf,
+                             size_t expected_bytes) {
+    if (!p || !dst_buf || expected_bytes == 0u) return -1;
+    l3_mutex_lock(&p->mu);
+    int hit = -1;
+    for (uint32_t i = 0; i < p->max_entries; i++) {
+        L3RamCacheEntry *e = &p->entries[i];
+        if (e->valid && e->key_hash == key_hash && e->salt_id == salt_id && e->bytes == expected_bytes) {
+            hit = (int)i;
+            break;
+        }
+    }
+    if (hit < 0) {
+        l3_mutex_unlock(&p->mu);
+        return -1;
+    }
+    L3RamCacheEntry *he = &p->entries[hit];
+    he->readers++;
+    he->last_used_seq = ++p->lru_clock;
+    const uint8_t *src = he->data;
+    l3_mutex_unlock(&p->mu);
+
+    psionic_prefault_host_pages(dst_buf, expected_bytes);
+    memcpy(dst_buf, src, expected_bytes);
+
+    l3_mutex_lock(&p->mu);
+    if (he->readers > 0u) he->readers--;
+    p->hits_completed++;
+    if (he->readers == 0u) l3_cond_broadcast(&p->space_cv);
+    l3_mutex_unlock(&p->mu);
+    return 0;
+}
+
+void psionic_cache_ram_get_stats(const PsionicCacheRamPool *p, PsionicCacheRamStats *out_stats) {
+    if (!out_stats) return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (!p) return;
+    l3_mutex_lock((l3_mutex_t *)&p->mu);
+    out_stats->cache_ram_limit_bytes   = p->limit_bytes;
+    out_stats->pinned_staging_bytes    = p->pinned_staging_bytes;
+    out_stats->pinned_staging_count    = p->n_stage_bufs;
+    out_stats->external_reserved_bytes = p->external_reserved_bytes;
+    out_stats->in_flight_entry_bytes   = p->in_flight_entry_bytes;
+    out_stats->cache_resident_bytes    = p->cache_resident_bytes;
+    out_stats->combined_used_bytes     = l3_ram_combined_locked(p);
+    out_stats->peak_combined_bytes     = p->peak_combined_bytes;
+    out_stats->saves_completed         = p->saves_completed;
+    out_stats->hits_completed          = p->hits_completed;
+    out_stats->lru_evictions           = p->lru_evictions;
+    out_stats->stage_acquisitions      = p->stage_acquisitions;
+    out_stats->cpu_copyout_chunks      = p->cpu_copyout_chunks;
+    out_stats->prefaulted_pages        = p->prefaulted_pages;
+    out_stats->refused_over_budget     = p->refused_over_budget;
+    l3_mutex_unlock((l3_mutex_t *)&p->mu);
 }

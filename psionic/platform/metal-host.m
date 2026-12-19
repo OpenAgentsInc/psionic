@@ -28,6 +28,8 @@ const char *pm_log(void) { return log_text; }
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
+static id<MTLFence> m3_queue_fence;
+static int m3_fence_armed = 0;
 /* Every live buffer: a kernel reaches buffers by address, so each encoder
    makes all of them resident. */
 static NSMutableArray<id<MTLBuffer>> *live;
@@ -52,6 +54,7 @@ API_AVAILABLE(macos(26.0)) static id<MTL4CommandQueue> m4_queue;
 API_AVAILABLE(macos(26.0)) static id<MTL4CommandAllocator> m4_alloc[2];
 API_AVAILABLE(macos(26.0)) static id<MTL4CommandBuffer> m4_cb[2];
 API_AVAILABLE(macos(26.0)) static id<MTL4ArgumentTable> m4_at[2];
+API_AVAILABLE(macos(26.0)) static MTL4CommitOptions *m4_commit_opts[2];
 API_AVAILABLE(macos(15.0)) static id<MTLResidencySet> m4_res;
 static id<MTLBuffer> m4_arg_ring[2];
 static id<MTLBuffer> m4_errors[2];
@@ -63,6 +66,10 @@ static double m4_t_submit[2];
 static double m4_t_last_done = 0.0;
 static id<MTLSharedEvent> m4_ev;
 static uint64_t m4_ev_val = 0;
+static uint64_t m4_recovered_ev_floor = 0;
+static uint64_t m4_slot_injected_ticket[2] = {0, 0};
+static int m4_slot_has_err[2] = {0, 0};
+static char m4_slot_err_msg[2][256];
 static int m4_res_dirty = 1;
 typedef void (*ImpM4SetAddr)(id, SEL, MTLGPUAddress, NSUInteger);
 typedef void (*ImpM4Barrier)(id, SEL, uint64_t, uint64_t, uint64_t);
@@ -73,7 +80,47 @@ static ImpDispatchTG m4_fn_dispatch_threads;
 static ImpM4Barrier m4_fn_barrier;
 #endif
 
+/* AC-09 (`psionic#1280`): Queue/residency recovery state, fault injection & self-queue event guard */
+enum {
+    PM_QUEUE_KIND_NONE = 0,
+    PM_QUEUE_KIND_M3   = 1, /* `queue` (MTLCommandQueue) */
+    PM_QUEUE_KIND_M4   = 2  /* `m4_queue` (MTL4CommandQueue) */
+};
+static uint64_t pm_queue_gen = 1;
+static uint64_t pm_recover_cnt = 0;
+static int      pm_queue_poisoned = 0;
+static int      pm_inject_fault_pending = 0;
+static int      pm_env_fault_latched = 0;
+static int      pm_env_fault_countdown = 0;
+static uint64_t pm_user_alloc_cnt = 0;
+static uint64_t pm_self_waits_encoded = 0;
+static uint64_t pm_self_waits_elided = 0;
+static pthread_mutex_t pm_guard_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int pm_consume_injected_fault_once(void) {
+    const char *ev = getenv("PSIONIC_METAL_INJECT_CB_FAULT_ONCE");
+    if (!ev || ev[0] == '\0' || ev[0] == '0') {
+        __atomic_store_n(&pm_env_fault_latched, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&pm_env_fault_countdown, 0, __ATOMIC_RELEASE);
+    } else {
+        int want = atoi(ev);
+        if (want > 0) {
+            if (__atomic_exchange_n(&pm_env_fault_latched, 1, __ATOMIC_SEQ_CST) == 0) {
+                __atomic_store_n(&pm_env_fault_countdown, want, __ATOMIC_SEQ_CST);
+            }
+            if (__atomic_load_n(&pm_env_fault_countdown, __ATOMIC_SEQ_CST) > 0) {
+                if (__atomic_sub_fetch(&pm_env_fault_countdown, 1, __ATOMIC_SEQ_CST) == 0) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return __atomic_exchange_n(&pm_inject_fault_pending, 0, __ATOMIC_SEQ_CST);
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+
+static PmStatus pm_rebuild_queues_locked(int is_recovery);
 
 PmStatus pm_memory(PmDeviceInfo *info) {
     if (!device) return PM_ABSENT;
@@ -85,55 +132,23 @@ PmStatus pm_memory(PmDeviceInfo *info) {
 
 PmStatus pm_open(PmDeviceInfo *info) {
     @autoreleasepool {
+        pthread_mutex_lock(&pm_guard_mu);
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
-            if (!device) { note("no Metal device"); return PM_ABSENT; }
-            queue = [device newCommandQueueWithMaxCommandBufferCount:64];
+            if (!device) {
+                pthread_mutex_unlock(&pm_guard_mu);
+                note("no Metal device");
+                return PM_ABSENT;
+            }
             live = [NSMutableArray array];
             live_ro = [NSMutableArray array];
-            shared_errors = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-#if defined(__MAC_26_0)
-            const char *m3 = getenv("PM_METAL3");
-            if (@available(macOS 26.0, *)) {
-                if (!m3 || m3[0] == '0') {
-                    NSError *err = nil;
-                    m4_queue = [device newMTL4CommandQueue];
-                    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-                    atd.maxBufferBindCount = 4;
-                    MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
-                    rsd.initialCapacity = 512;
-                    m4_res = m4_queue ? [device newResidencySetWithDescriptor:rsd error:&err] : nil;
-                    m4_arg_cap = 8 * 1024 * 1024;
-                    m4_ev = m4_res ? [device newSharedEvent] : nil;
-                    int ok = (m4_ev != nil);
-                    for (int s = 0; s < 2 && ok; s++) {
-                        m4_alloc[s] = [device newCommandAllocator];
-                        m4_cb[s] = [device newCommandBuffer];
-                        m4_at[s] = [device newArgumentTableWithDescriptor:atd error:&err];
-                        m4_arg_ring[s] = [device newBufferWithLength:m4_arg_cap options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-                        m4_errors[s] = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-                        if (!m4_alloc[s] || !m4_cb[s] || !m4_at[s] || !m4_arg_ring[s] || !m4_errors[s]) ok = 0;
-                    }
-                    if (ok) {
-                        [m4_res addAllocation:shared_errors];
-                        for (int s = 0; s < 2; s++) {
-                            m4_arg_ptr[s] = (uint8_t *)m4_arg_ring[s].contents;
-                            m4_arg_gpu[s] = m4_arg_ring[s].gpuAddress;
-                            memset(m4_errors[s].contents, 0, 8);
-                            [m4_res addAllocation:m4_arg_ring[s]];
-                            [m4_res addAllocation:m4_errors[s]];
-                        }
-                        [m4_res commit];
-                        [m4_queue addResidencySet:m4_res];
-                        [queue addResidencySet:m4_res];
-                        m4_res_dirty = 0;
-                        m4_fn_set_addr = (ImpM4SetAddr)[(NSObject *)m4_at[0] methodForSelector:@selector(setAddress:atIndex:)];
-                        m4_enabled = 1;
-                    }
-                }
+            PmStatus qst = pm_rebuild_queues_locked(0);
+            if (qst != PM_OK) {
+                pthread_mutex_unlock(&pm_guard_mu);
+                return qst;
             }
-#endif
         }
+        pthread_mutex_unlock(&pm_guard_mu);
         memset(info, 0, sizeof *info);
         snprintf(info->name, sizeof info->name, "%s", device.name.UTF8String);
         info->unified_memory = device.hasUnifiedMemory ? 1 : 0;
@@ -268,7 +283,17 @@ typedef struct {
     NSUInteger length;
     void *contents;
     int pinned_m4;
+    int is_ro;
 } PmBufImpl;
+
+typedef struct {
+    void *ev; /* __bridge_retained id<MTLSharedEvent> */
+    pthread_mutex_t mu;
+    uint64_t next_val;
+    uint64_t last_recorded_val;
+    uint64_t last_signal_queue_gen;
+    int last_signal_queue_kind;
+} PmEventImpl;
 
 typedef struct {
     void *pso; /* __bridge_retained id<MTLComputePipelineState> */
@@ -302,6 +327,8 @@ typedef struct {
     MTLDispatchType dtype;
     int is_m4;
     int m4_slot;
+    void *m4_wait_ev; /* __bridge id<MTLSharedEvent> (cross-queue only) */
+    uint64_t m4_wait_val;
 #if defined(__MAC_26_0)
     ImpM4Barrier fn_m4_barrier;
 #endif
@@ -442,7 +469,9 @@ PmStatus pm_unload(PmModule module) {
     return PM_OK;
 }
 
-static pthread_mutex_t pm_guard_mu = PTHREAD_MUTEX_INITIALIZER;
+static PmBufImpl **pm_buf_list = NULL;
+static size_t pm_buf_count = 0;
+static size_t pm_buf_cap = 0;
 static int64_t pm_proc_allocated_bytes = 0;
 static int64_t pm_proc_pinned_bytes = 0;
 static int64_t pm_cached_host_ram_bytes = 0;
@@ -638,10 +667,21 @@ static PmStatus pm_check_admission_locked(size_t req_size) {
 static PmStatus wrap_buf_impl_locked(id<MTLBuffer> b, int ro, PmBuffer *buffer) {
     PmBufImpl *bi = (PmBufImpl *)malloc(sizeof *bi);
     if (!bi) return PM_MEMORY;
+    if (pm_buf_count >= pm_buf_cap) {
+        size_t ncap = pm_buf_cap ? (pm_buf_cap * 2u) : 64u;
+        PmBufImpl **nlist = (PmBufImpl **)realloc(pm_buf_list, ncap * sizeof(PmBufImpl *));
+        if (!nlist) {
+            free(bi);
+            return PM_MEMORY;
+        }
+        pm_buf_list = nlist;
+        pm_buf_cap = ncap;
+    }
     bi->gpu_addr = b.gpuAddress;
     bi->length = b.length;
     bi->contents = b.contents;
     bi->pinned_m4 = 0;
+    bi->is_ro = ro ? 1 : 0;
     if (ro) [live_ro addObject:b];
     else [live addObject:b];
     live_dirty = 1;
@@ -669,6 +709,8 @@ static PmStatus wrap_buf_impl_locked(id<MTLBuffer> b, int ro, PmBuffer *buffer) 
 #endif
     pm_proc_allocated_bytes += b_len;
     bi->buf = (__bridge_retained void *)b;
+    pm_buf_list[pm_buf_count++] = bi;
+    __atomic_add_fetch(&pm_user_alloc_cnt, 1, __ATOMIC_RELAXED);
     *buffer = bi;
     return PM_OK;
 }
@@ -724,13 +766,16 @@ PmStatus pm_alloc_unset(size_t bytes, PmBuffer *buffer) { return alloc_buffer(by
 
 void pm_mark_readonly(PmBuffer buffer) {
     if (!buffer) return;
+    pthread_mutex_lock(&pm_guard_mu);
     PmBufImpl *bi = (PmBufImpl *)buffer;
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)bi->buf;
+    bi->is_ro = 1;
     if ([live containsObject:b]) {
         [live removeObjectIdenticalTo:b];
         [live_ro addObject:b];
         live_dirty = 1;
     }
+    pthread_mutex_unlock(&pm_guard_mu);
 }
 
 PmStatus pm_zero_buffer(PmBuffer buffer, size_t offset, size_t bytes) {
@@ -747,7 +792,9 @@ PmStatus pm_zero_buffer(PmBuffer buffer, size_t offset, size_t bytes) {
             if (cb) {
                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                 if (blit) {
+                    if (m3_fence_armed && m3_queue_fence) [blit waitForFence:m3_queue_fence];
                     [blit fillBuffer:b range:NSMakeRange((NSUInteger)offset, (NSUInteger)len) value:0];
+                    if (m3_queue_fence) { [blit updateFence:m3_queue_fence]; m3_fence_armed = 1; }
                     [blit endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
@@ -770,6 +817,12 @@ PmStatus pm_free(PmBuffer buffer) {
     if (!buffer) return PM_OK;
     pthread_mutex_lock(&pm_guard_mu);
     PmBufImpl *bi = (PmBufImpl *)buffer;
+    for (size_t i = 0; i < pm_buf_count; i++) {
+        if (pm_buf_list[i] == bi) {
+            pm_buf_list[i] = pm_buf_list[--pm_buf_count];
+            break;
+        }
+    }
     int64_t b_len = (int64_t)bi->length;
     id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)bi->buf;
     [live removeObjectIdenticalTo:b];
@@ -796,6 +849,194 @@ PmStatus pm_free(PmBuffer buffer) {
 }
 
 void *pm_contents(PmBuffer buffer) { return buffer ? ((PmBufImpl *)buffer)->contents : NULL; }
+uint64_t pm_user_buffer_alloc_count(void) { return __atomic_load_n(&pm_user_alloc_cnt, __ATOMIC_RELAXED); }
+uint64_t pm_buffer_gpu_address(PmBuffer buffer) { return buffer ? ((PmBufImpl *)buffer)->gpu_addr : 0ULL; }
+uint64_t pm_recover_count(void) { return __atomic_load_n(&pm_recover_cnt, __ATOMIC_ACQUIRE); }
+int pm_is_queue_poisoned(void) { return __atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE); }
+void pm_inject_cb_fault_once(void) { __atomic_store_n(&pm_inject_fault_pending, 1, __ATOMIC_SEQ_CST); }
+uint64_t pm_self_queue_event_waits_encoded(void) { return __atomic_load_n(&pm_self_waits_encoded, __ATOMIC_RELAXED); }
+uint64_t pm_self_queue_event_waits_elided(void) { return __atomic_load_n(&pm_self_waits_elided, __ATOMIC_RELAXED); }
+
+/* Tear down (when `is_recovery != 0`) and rebuild Metal 3 `queue` + Metal 4 `m4_queue`,
+   `m4_alloc[2]`, `m4_cb[2]`, `m4_at[2]`, `m4_arg_ring[2]`, `m4_errors[2]`, `m4_ev`, and
+   `MTLResidencySet` (`m4_res`), re-binding all existing `pm_buf_list` (`live` + `live_ro`)
+   `MTLBuffer` allocations without freeing or reallocating any resident model weight `MTLBuffer`s.
+   Caller MUST hold `pm_guard_mu`. */
+static PmStatus pm_rebuild_queues_locked(int is_recovery) {
+    @autoreleasepool {
+        if (!device) return PM_ABSENT;
+        uint64_t new_gen = is_recovery
+            ? __atomic_add_fetch(&pm_queue_gen, 1, __ATOMIC_SEQ_CST)
+            : __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            for (int s = 0; s < 2; s++) {
+                if (m4_batch_slots[s].encoder) {
+                    id<MTL4ComputeCommandEncoder> enc4 = (__bridge_transfer id<MTL4ComputeCommandEncoder>)m4_batch_slots[s].encoder;
+                    m4_batch_slots[s].encoder = NULL;
+                    [enc4 endEncoding];
+                    if (m4_cb[s]) [m4_cb[s] endCommandBuffer];
+                }
+                memset(&m4_batch_slots[s], 0, sizeof(m4_batch_slots[s]));
+                m4_arg_off[s] = 0;
+                m4_arg_ptr[s] = NULL;
+                m4_arg_gpu[s] = 0;
+                m4_t_submit[s] = 0.0;
+                m4_slot_injected_ticket[s] = 0;
+                __atomic_store_n(&m4_slot_has_err[s], 0, __ATOMIC_RELEASE);
+                m4_slot_err_msg[s][0] = '\0';
+            }
+            if (m4_res) {
+                if (m4_enabled && m4_queue) [m4_queue removeResidencySet:m4_res];
+                if (m4_enabled && queue) [queue removeResidencySet:m4_res];
+                [m4_res endResidency];
+            }
+            for (int s = 0; s < 2; s++) {
+                m4_commit_opts[s] = nil;
+                m4_cb[s] = nil;
+                m4_alloc[s] = nil;
+                m4_at[s] = nil;
+                m4_arg_ring[s] = nil;
+                m4_errors[s] = nil;
+            }
+            m4_ev = nil;
+            m4_res = nil;
+            m4_queue = nil;
+            m4_enabled = 0;
+            m4_res_dirty = 0;
+        }
+#endif
+        shared_errors = nil;
+        m3_queue_fence = nil;
+        m3_fence_armed = 0;
+        queue = nil;
+        pm_proc_pinned_bytes = 0;
+        for (size_t i = 0; i < pm_buf_count; i++) {
+            pm_buf_list[i]->pinned_m4 = 0;
+        }
+        live_dirty = 1;
+
+        queue = [device newCommandQueueWithMaxCommandBufferCount:64];
+        m3_queue_fence = [device newFence];
+        shared_errors = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!queue || !m3_queue_fence || !shared_errors) {
+            note("failed to create Metal command queue, fence, or shared error buffer");
+            return PM_MEMORY;
+        }
+        memset(shared_errors.contents, 0, 8);
+
+#if defined(__MAC_26_0)
+        const char *m3 = getenv("PM_METAL3");
+        if (@available(macOS 26.0, *)) {
+            if (!m3 || m3[0] == '0') {
+                NSError *err = nil;
+                m4_queue = [device newMTL4CommandQueue];
+                MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+                atd.maxBufferBindCount = 4;
+                MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+                NSUInteger need_cap = (NSUInteger)(pm_buf_count + 16u);
+                rsd.initialCapacity = (need_cap > 512u) ? need_cap : 512u;
+                m4_res = m4_queue ? [device newResidencySetWithDescriptor:rsd error:&err] : nil;
+                m4_arg_cap = 8 * 1024 * 1024;
+                m4_ev = m4_res ? [device newSharedEvent] : nil;
+                int ok = (m4_ev != nil);
+                if (ok && is_recovery) {
+                    m4_ev_val += 4ULL;
+                    m4_recovered_ev_floor = m4_ev_val;
+                    m4_ev.signaledValue = m4_ev_val;
+                }
+                for (int s = 0; s < 2 && ok; s++) {
+                    m4_alloc[s] = [device newCommandAllocator];
+                    m4_cb[s] = [device newCommandBuffer];
+                    m4_at[s] = [device newArgumentTableWithDescriptor:atd error:&err];
+                    m4_arg_ring[s] = [device newBufferWithLength:m4_arg_cap options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                    m4_errors[s] = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                    m4_commit_opts[s] = [MTL4CommitOptions new];
+                    if (!m4_alloc[s] || !m4_cb[s] || !m4_at[s] || !m4_arg_ring[s] || !m4_errors[s] || !m4_commit_opts[s]) {
+                        ok = 0;
+                    } else {
+                        int sl_cap = s;
+                        uint64_t gen_cap = new_gen;
+                        [m4_commit_opts[s] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                            if (!fb || !fb.error) return;
+                            if (__atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE) != gen_cap) return;
+                            const char *d = fb.error.localizedDescription ? fb.error.localizedDescription.UTF8String : "MTL4CommandQueueError";
+                            snprintf(m4_slot_err_msg[sl_cap], sizeof(m4_slot_err_msg[sl_cap]), "%s (code=%ld)",
+                                     d ? d : "MTL4CommandQueueError", (long)fb.error.code);
+                            __atomic_store_n(&m4_slot_has_err[sl_cap], 1, __ATOMIC_RELEASE);
+                        }];
+                    }
+                }
+                if (ok) {
+                    int pin_all_ok = 1;
+                    int64_t ws = (int64_t)device.recommendedMaxWorkingSetSize;
+                    int64_t running_pinned = 0;
+                    for (size_t i = 0; i < pm_buf_count; i++) {
+                        PmBufImpl *bi = pm_buf_list[i];
+                        int64_t b_len = (int64_t)bi->length;
+                        if (mg_should_pin_residency(running_pinned, running_pinned, b_len, ws)) {
+                            running_pinned += b_len;
+                        } else {
+                            pin_all_ok = 0;
+                            break;
+                        }
+                    }
+                    if (pin_all_ok) {
+                        [m4_res addAllocation:shared_errors];
+                        for (int s = 0; s < 2; s++) {
+                            m4_arg_ptr[s] = (uint8_t *)m4_arg_ring[s].contents;
+                            m4_arg_gpu[s] = m4_arg_ring[s].gpuAddress;
+                            memset(m4_errors[s].contents, 0, 8);
+                            [m4_res addAllocation:m4_arg_ring[s]];
+                            [m4_res addAllocation:m4_errors[s]];
+                        }
+                        for (size_t i = 0; i < pm_buf_count; i++) {
+                            PmBufImpl *bi = pm_buf_list[i];
+                            id<MTLBuffer> mb = (__bridge id<MTLBuffer>)bi->buf;
+                            [m4_res addAllocation:mb];
+                            bi->pinned_m4 = 1;
+                        }
+                        pm_proc_pinned_bytes = running_pinned;
+                        [m4_res commit];
+                        [m4_queue addResidencySet:m4_res];
+                        [queue addResidencySet:m4_res];
+                        m4_res_dirty = 0;
+                        m4_fn_set_addr = (ImpM4SetAddr)[(NSObject *)m4_at[0] methodForSelector:@selector(setAddress:atIndex:)];
+                        m4_enabled = 1;
+                    } else {
+                        /* Exceeded 60% working-set pin cap: keep Metal 3 per-batch useResources active. */
+                        for (int s = 0; s < 2; s++) {
+                            m4_arg_ptr[s] = (uint8_t *)m4_arg_ring[s].contents;
+                            m4_arg_gpu[s] = m4_arg_ring[s].gpuAddress;
+                            memset(m4_errors[s].contents, 0, 8);
+                        }
+                        m4_res = nil;
+                        m4_enabled = 0;
+                    }
+                }
+            }
+        }
+#endif
+        __atomic_store_n(&pm_queue_poisoned, 0, __ATOMIC_SEQ_CST);
+        if (is_recovery) {
+            __atomic_add_fetch(&pm_recover_cnt, 1, __ATOMIC_SEQ_CST);
+        }
+        return PM_OK;
+    }
+}
+
+PmStatus pm_recover_queue(void) {
+    pthread_mutex_lock(&pm_guard_mu);
+    if (!device) {
+        pthread_mutex_unlock(&pm_guard_mu);
+        note("pm_recover_queue: no Metal device open");
+        return PM_ABSENT;
+    }
+    PmStatus st = pm_rebuild_queues_locked(1);
+    pthread_mutex_unlock(&pm_guard_mu);
+    return st;
+}
 
 static int prof_batch_seq = 0;
 
@@ -852,6 +1093,10 @@ void pm_commit_residency(void) {
 static PmStatus begin_impl(PmBatch *batch, MTLDispatchType dtype, int slot) {
     @autoreleasepool {
         if (!device) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
         int pmode = 0;
         const char *penv = getenv("PM_PASS_PROF");
         if (penv && penv[0] != '0') {
@@ -879,6 +1124,13 @@ static PmStatus begin_impl(PmBatch *batch, MTLDispatchType dtype, int slot) {
                 [m4_alloc[sl] reset];
                 [m4_cb[sl] beginCommandBufferWithAllocator:m4_alloc[sl]];
                 id<MTL4ComputeCommandEncoder> enc4 = [m4_cb[sl] computeCommandEncoder];
+                if (m4_ev_val > m4_recovered_ev_floor) {
+                    /* Native Metal 4 intra-queue consumer barrier orders pipelined `m4_cb[0..1]`
+                       dispatches without encoding a self-queue `MTLSharedEvent` wait! */
+                    [enc4 barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                                     beforeStages:MTLStageDispatch
+                                visibilityOptions:MTL4VisibilityOptionDevice];
+                }
                 m4_fn_set_addr(m4_at[sl], @selector(setAddress:atIndex:), m4_errors[sl].gpuAddress, 1);
                 [enc4 setArgumentTable:m4_at[sl]];
                 if (!m4_fn_set_pso) {
@@ -951,6 +1203,9 @@ static PmStatus begin_impl(PmBatch *batch, MTLDispatchType dtype, int slot) {
         }
         if (!pmode) {
             enc = [cmds computeCommandEncoderWithDispatchType:dtype];
+            if (m3_fence_armed && m3_queue_fence) {
+                [enc waitForFence:m3_queue_fence];
+            }
             if (n) {
                 [enc useResources:live_cache count:n usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             }
@@ -1263,13 +1518,39 @@ PmStatus pm_submit_async_after(PmBatch batch, uint64_t wait_ticket, uint64_t *ti
                 b->encoder = NULL;
                 [enc4 endEncoding];
                 [m4_cb[sl] endCommandBuffer];
-                m4_t_submit[sl] = now();
-                if (wait_ticket > 0) {
-                    [m4_queue waitForEvent:m4_ev value:wait_ticket];
+                /* Self-queue MTLSharedEvent deadlock guard:
+                   `m4_ev` is signaled exclusively on `m4_queue`. Waiting on `m4_queue` for an uncommitted
+                   future `wait_ticket > m4_ev_val` would deadlock, and waiting on `m4_queue` for a prior
+                   `wait_ticket <= m4_ev_val` already committed on `m4_queue` adds zero FIFO ordering while
+                   exposing the command buffer to ~5s IOGPU event-wait watchdog aborts. */
+                if (wait_ticket > m4_ev_val) {
+                    __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+                    m4_cb[sl] = [device newCommandBuffer];
+                    note("refused uncommitted self-queue MTLSharedEvent wait (ticket=%llu > current=%llu)",
+                         (unsigned long long)wait_ticket, (unsigned long long)m4_ev_val);
+                    return PM_ARGUMENT;
                 }
+                if (wait_ticket > 0) {
+                    __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+                }
+                if (b->m4_wait_ev && b->m4_wait_val > 0) {
+                    id<MTLSharedEvent> xev = (__bridge id<MTLSharedEvent>)b->m4_wait_ev;
+                    [m4_queue waitForEvent:xev value:b->m4_wait_val];
+                    b->m4_wait_ev = NULL;
+                    b->m4_wait_val = 0;
+                }
+                m4_t_submit[sl] = now();
+                __atomic_store_n(&m4_slot_has_err[sl], 0, __ATOMIC_RELEASE);
                 id<MTL4CommandBuffer> cba = m4_cb[sl];
-                [m4_queue commit:&cba count:1];
                 uint64_t sig = ++m4_ev_val;
+                if (pm_consume_injected_fault_once()) {
+                    m4_slot_injected_ticket[sl] = sig;
+                }
+                if (m4_commit_opts[sl]) {
+                    [m4_queue commit:&cba count:1 options:m4_commit_opts[sl]];
+                } else {
+                    [m4_queue commit:&cba count:1];
+                }
                 [m4_queue signalEvent:m4_ev value:sig];
                 if (ticket) *ticket = sig;
                 if (slot_out) *slot_out = sl;
@@ -1277,7 +1558,11 @@ PmStatus pm_submit_async_after(PmBatch batch, uint64_t wait_ticket, uint64_t *ti
             }
         }
 #endif
-        (void)wait_ticket; (void)ticket; (void)slot_out;
+        if (wait_ticket > 0) {
+            __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+        }
+        if (ticket) *ticket = 0;
+        if (slot_out) *slot_out = 0;
         return pm_wait(batch, NULL);
     }
 }
@@ -1291,16 +1576,30 @@ PmStatus pm_wait_ticket(uint64_t ticket, int slot, double *gpu_seconds) {
 #if defined(__MAC_26_0)
         if (m4_enabled) {
             if (@available(macOS 26.0, *)) {
+                if (ticket == 0 || ticket <= m4_recovered_ev_floor) {
+                    if (gpu_seconds) *gpu_seconds = 0.0;
+                    return PM_OK;
+                }
                 int sl = slot & 1;
                 if (![m4_ev waitUntilSignaledValue:ticket timeoutMS:60000]) {
-                    note("Metal 4 command buffer timed out");
-                    return PM_DEVICE;
+                    __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+                    note("Metal 4 command buffer timed out (MTLCommandBufferStatusError)");
+                    return PM_ERR;
                 }
                 double t1 = now();
                 double t0 = m4_t_submit[sl];
                 if (m4_t_last_done > t0) t0 = m4_t_last_done;
                 m4_t_last_done = t1;
                 if (gpu_seconds) *gpu_seconds = (t1 > t0) ? (t1 - t0) : 0.0;
+                int injected = (m4_slot_injected_ticket[sl] == ticket) ? 1 : 0;
+                if (injected) m4_slot_injected_ticket[sl] = 0;
+                int hw_err = __atomic_exchange_n(&m4_slot_has_err[sl], 0, __ATOMIC_ACQUIRE);
+                if (injected || hw_err) {
+                    __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+                    note("Metal 4 command buffer failed (MTLCommandBufferStatusError): %s",
+                         injected ? "injected fault" : (m4_slot_err_msg[sl][0] ? m4_slot_err_msg[sl] : "GPU command buffer error"));
+                    return PM_ERR;
+                }
                 const uint32_t *words = m4_errors[sl].contents;
                 if (words[0]) { note("%u Coax checks failed inside the launches (largest source line %u)", words[0], words[1]); return PM_CHECK; }
                 return PM_OK;
@@ -1336,8 +1635,15 @@ PmStatus pm_wait(PmBatch batch, double *gpu_seconds) {
         id<MTLFence> prof_fence = b->prof_fence ? (__bridge_transfer id<MTLFence>)b->prof_fence : nil;
         PmProfRec *prof_recs = b->prof_recs;
         free(b);
-        if (enc) [enc endEncoding];
+        if (enc) {
+            if (!prof_mode && m3_queue_fence) {
+                [enc updateFence:m3_queue_fence];
+                m3_fence_armed = 1;
+            }
+            [enc endEncoding];
+        }
         (void)prof_fence;
+        int injected = pm_consume_injected_fault_once();
         [cmds commit];
         [cmds waitUntilCompleted];
         double total_gpu = cmds.GPUEndTime - cmds.GPUStartTime;
@@ -1376,12 +1682,437 @@ PmStatus pm_wait(PmBatch batch, double *gpu_seconds) {
             }
         }
         free(prof_recs);
-        if (cmds.status != MTLCommandBufferStatusCompleted) {
-            note("command buffer failed: %s", cmds.error ? cmds.error.localizedDescription.UTF8String : "unknown error");
-            return PM_DEVICE;
+        MTLCommandBufferStatus cb_st = injected ? MTLCommandBufferStatusError : cmds.status;
+        if (cb_st != MTLCommandBufferStatusCompleted) {
+            __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+            note("command buffer failed (MTLCommandBufferStatusError): %s",
+                 injected ? "injected fault" : (cmds.error ? cmds.error.localizedDescription.UTF8String : "unknown error"));
+            return PM_ERR;
         }
         const uint32_t *words = errs.contents;
         if (words[0]) { note("%u Coax checks failed inside the launches (largest source line %u)", words[0], words[1]); return PM_CHECK; }
+        return PM_OK;
+    }
+}
+
+/* ---- AC-09 (`psionic#1280`): Cross-Queue `MTLSharedEvent` & Async Blit Helpers with Self-Queue Guard ---- */
+
+PmStatus pm_event_create(PmEvent *out_event) {
+    if (!out_event) return PM_ARGUMENT;
+    *out_event = NULL;
+    @autoreleasepool {
+        if (!device) return PM_ABSENT;
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (!ev) {
+            note("pm_event_create: newSharedEvent failed");
+            return PM_MEMORY;
+        }
+        PmEventImpl *e = (PmEventImpl *)calloc(1, sizeof(*e));
+        if (!e) return PM_MEMORY;
+        pthread_mutex_init(&e->mu, NULL);
+        e->ev = (__bridge_retained void *)ev;
+        e->next_val = 0;
+        e->last_recorded_val = 0;
+        e->last_signal_queue_gen = 0;
+        e->last_signal_queue_kind = PM_QUEUE_KIND_NONE;
+        *out_event = e;
+        return PM_OK;
+    }
+}
+
+PmStatus pm_event_destroy(PmEvent event) {
+    if (!event) return PM_OK;
+    @autoreleasepool {
+        PmEventImpl *e = (PmEventImpl *)event;
+        id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)e->ev;
+        (void)ev;
+        pthread_mutex_destroy(&e->mu);
+        free(e);
+        return PM_OK;
+    }
+}
+
+PmStatus pm_event_record_blit(PmEvent event, uint64_t *out_value) {
+    if (!event) return PM_ARGUMENT;
+    @autoreleasepool {
+        if (!device || !queue) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
+        PmEventImpl *e = (PmEventImpl *)event;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+        pthread_mutex_lock(&e->mu);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) {
+            pthread_mutex_unlock(&e->mu);
+            note("pm_event_record_blit: commandBuffer failed");
+            return PM_DEVICE;
+        }
+        uint64_t val = ++e->next_val;
+        [cb encodeSignalEvent:ev value:val];
+        [cb commit];
+        e->last_recorded_val = val;
+        e->last_signal_queue_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+        e->last_signal_queue_kind = PM_QUEUE_KIND_M3;
+        pthread_mutex_unlock(&e->mu);
+        if (out_value) *out_value = val;
+        return PM_OK;
+    }
+}
+
+PmStatus pm_event_record_m4(PmEvent event, uint64_t *out_value) {
+    if (!event) return PM_ARGUMENT;
+    @autoreleasepool {
+        if (!device) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
+#if defined(__MAC_26_0)
+        if (m4_enabled) {
+            if (@available(macOS 26.0, *)) {
+                if (m4_queue) {
+                    PmEventImpl *e = (PmEventImpl *)event;
+                    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+                    pthread_mutex_lock(&e->mu);
+                    uint64_t val = ++e->next_val;
+                    [m4_queue signalEvent:ev value:val];
+                    e->last_recorded_val = val;
+                    e->last_signal_queue_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+                    e->last_signal_queue_kind = PM_QUEUE_KIND_M4;
+                    pthread_mutex_unlock(&e->mu);
+                    if (out_value) *out_value = val;
+                    return PM_OK;
+                }
+            }
+        }
+#endif
+        return pm_event_record_blit(event, out_value);
+    }
+}
+
+PmStatus pm_event_wait_batch(PmBatch batch, PmEvent event, uint64_t value) {
+    if (!batch || !event) return PM_ARGUMENT;
+    if (value == 0) return PM_OK;
+    @autoreleasepool {
+        PmBatchImpl *b = (PmBatchImpl *)batch;
+        PmEventImpl *e = (PmEventImpl *)event;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+        int target_kind = b->is_m4 ? PM_QUEUE_KIND_M4 : PM_QUEUE_KIND_M3;
+        uint64_t cur_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+
+        pthread_mutex_lock(&e->mu);
+        uint64_t rec_val = e->last_recorded_val;
+        int sig_kind = e->last_signal_queue_kind;
+        uint64_t sig_gen = e->last_signal_queue_gen;
+        pthread_mutex_unlock(&e->mu);
+
+        /* Guard 1: Never encode a wait for an uncommitted / unrecorded event value! */
+        if (value > rec_val) {
+            __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+            note("refused wait on uncommitted PmEvent value (%llu > recorded %llu)",
+                 (unsigned long long)value, (unsigned long long)rec_val);
+            return PM_ARGUMENT;
+        }
+        /* Guard 2: If already signaled on CPU/GPU, or from an older recovered queue gen, no GPU wait needed. */
+        if (ev.signaledValue >= value || (sig_gen != 0 && sig_gen < cur_gen)) {
+            return PM_OK;
+        }
+        /* Guard 3 (Self-queue deadlock guard): If `event` was recorded on the SAME serial queue as `batch`,
+           commit order already guarantees FIFO serialization; encoding `encodeWaitForEvent` on the same
+           queue adds zero ordering and triggers ~5s IOGPU driver timeouts behind long compute batches. */
+        if (sig_kind == target_kind && sig_gen == cur_gen) {
+            __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+            return PM_OK;
+        }
+
+        /* Cross-queue wait (`queue` <-> `m4_queue`): safe because producer already committed `value` on the other queue. */
+        if (b->is_m4) {
+            b->m4_wait_ev = (__bridge void *)ev;
+            b->m4_wait_val = value;
+            return PM_OK;
+        }
+        if (!b->prof_mode) {
+            id<MTLComputeCommandEncoder> old_enc = b->encoder ? (__bridge_transfer id<MTLComputeCommandEncoder>)b->encoder : nil;
+            b->encoder = NULL;
+            if (old_enc) [old_enc endEncoding];
+            id<MTLCommandBuffer> cmds = (__bridge id<MTLCommandBuffer>)b->commands;
+            [cmds encodeWaitForEvent:ev value:value];
+            id<MTLComputeCommandEncoder> enc = [cmds computeCommandEncoderWithDispatchType:b->dtype];
+            if (m3_fence_armed && m3_queue_fence) [enc waitForFence:m3_queue_fence];
+            NSUInteger n = live.count;
+            NSUInteger n_ro = live_ro.count;
+            if (n) [enc useResources:live_cache count:n usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            if (n_ro) [enc useResources:live_ro_cache count:n_ro usage:MTLResourceUsageRead];
+            [enc setBuffer:shared_errors offset:0 atIndex:1];
+            b->last_pipeline = NULL;
+            NSObject *enc_obj = (NSObject *)enc;
+            b->fn_set_pso = (ImpSetPSO)[enc_obj methodForSelector:@selector(setComputePipelineState:)];
+            b->fn_set_bytes = (ImpSetBytes)[enc_obj methodForSelector:@selector(setBytes:length:atIndex:)];
+            b->fn_dispatch_tg = (ImpDispatchTG)[enc_obj methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+            b->fn_dispatch_threads = (ImpDispatchTG)[enc_obj methodForSelector:@selector(dispatchThreads:threadsPerThreadgroup:)];
+            b->fn_barrier = (ImpBarrier)[enc_obj methodForSelector:@selector(memoryBarrierWithScope:)];
+            b->encoder = (__bridge_retained void *)enc;
+        }
+        return PM_OK;
+    }
+}
+
+PmStatus pm_event_wait_cpu(PmEvent event, uint64_t value, uint64_t timeout_ms) {
+    if (!event) return PM_ARGUMENT;
+    if (value == 0) return PM_OK;
+    @autoreleasepool {
+        PmEventImpl *e = (PmEventImpl *)event;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+        if (ev.signaledValue >= value) return PM_OK;
+        uint64_t tms = (timeout_ms == 0) ? 60000ULL : timeout_ms;
+        if (![ev waitUntilSignaledValue:value timeoutMS:tms]) {
+            note("pm_event_wait_cpu timed out waiting for value %llu", (unsigned long long)value);
+            return PM_ERR;
+        }
+        return PM_OK;
+    }
+}
+
+static PmStatus pm_encode_cross_m4_wait_on_blit_cb(id<MTLCommandBuffer> cb, uint64_t wait_m4_ticket) {
+    if (wait_m4_ticket == 0) return PM_OK;
+#if defined(__MAC_26_0)
+    if (m4_enabled && m4_ev) {
+        if (@available(macOS 26.0, *)) {
+            if (wait_m4_ticket > m4_ev_val) {
+                __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+                note("refused blit wait on uncommitted m4 ticket (%llu > %llu)",
+                     (unsigned long long)wait_m4_ticket, (unsigned long long)m4_ev_val);
+                return PM_ARGUMENT;
+            }
+            if (wait_m4_ticket > m4_recovered_ev_floor && m4_ev.signaledValue < wait_m4_ticket) {
+                /* `cb` is on Metal 3 `queue`, while `m4_ev` was committed on `m4_queue` (cross-queue!). */
+                [cb encodeWaitForEvent:m4_ev value:wait_m4_ticket];
+            }
+            return PM_OK;
+        }
+    }
+#endif
+    /* When `m4_enabled == 0`, compute & blit share the single serial `queue`: elide self-queue wait! */
+    __atomic_add_fetch(&pm_self_waits_elided, 1, __ATOMIC_RELAXED);
+    return PM_OK;
+}
+
+PmStatus pm_copy_async(PmBuffer dst, size_t dst_offset, PmBuffer src, size_t src_offset, size_t bytes,
+                       uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val) {
+    if (out_event_val) *out_event_val = 0;
+    if (!dst || !src) return PM_ARGUMENT;
+    PmBufImpl *dbi = (PmBufImpl *)dst;
+    PmBufImpl *sbi = (PmBufImpl *)src;
+    if (dst_offset > (size_t)dbi->length || bytes > (size_t)dbi->length - dst_offset) return PM_ARGUMENT;
+    if (src_offset > (size_t)sbi->length || bytes > (size_t)sbi->length - src_offset) return PM_ARGUMENT;
+    @autoreleasepool {
+        if (!device || !queue) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
+        if (bytes == 0) {
+            return signal_event ? pm_event_record_blit(signal_event, out_event_val) : PM_OK;
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) return PM_ERR;
+        PmStatus wst = pm_encode_cross_m4_wait_on_blit_cb(cb, wait_m4_ticket);
+        if (wst != PM_OK) return wst;
+
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return PM_ERR;
+        if (m3_fence_armed && m3_queue_fence) [blit waitForFence:m3_queue_fence];
+        [blit copyFromBuffer:(__bridge id<MTLBuffer>)sbi->buf
+                sourceOffset:(NSUInteger)src_offset
+                    toBuffer:(__bridge id<MTLBuffer>)dbi->buf
+           destinationOffset:(NSUInteger)dst_offset
+                        size:(NSUInteger)bytes];
+        if (m3_queue_fence) { [blit updateFence:m3_queue_fence]; m3_fence_armed = 1; }
+        [blit endEncoding];
+
+        if (signal_event) {
+            PmEventImpl *e = (PmEventImpl *)signal_event;
+            id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+            pthread_mutex_lock(&e->mu);
+            uint64_t val = ++e->next_val;
+            [cb encodeSignalEvent:ev value:val];
+            [cb commit];
+            e->last_recorded_val = val;
+            e->last_signal_queue_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+            e->last_signal_queue_kind = PM_QUEUE_KIND_M3;
+            pthread_mutex_unlock(&e->mu);
+            if (out_event_val) *out_event_val = val;
+            return PM_OK;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+            note("pm_copy_async blit failed");
+            return PM_ERR;
+        }
+        return PM_OK;
+    }
+}
+
+PmStatus pm_copy_h2d_async(PmBuffer dst, size_t dst_offset, const void *src_host, size_t bytes,
+                           uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val) {
+    if (out_event_val) *out_event_val = 0;
+    if (!dst || (bytes > 0 && !src_host)) return PM_ARGUMENT;
+    PmBufImpl *dbi = (PmBufImpl *)dst;
+    if (dst_offset > (size_t)dbi->length || bytes > (size_t)dbi->length - dst_offset) return PM_ARGUMENT;
+    @autoreleasepool {
+        if (!device || !queue) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
+        if (bytes == 0) {
+            return signal_event ? pm_event_record_blit(signal_event, out_event_val) : PM_OK;
+        }
+        id<MTLBuffer> stage = [device newBufferWithBytes:src_host
+                                                  length:(NSUInteger)bytes
+                                                 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!stage) return PM_MEMORY;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) return PM_ERR;
+        PmStatus wst = pm_encode_cross_m4_wait_on_blit_cb(cb, wait_m4_ticket);
+        if (wst != PM_OK) return wst;
+
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return PM_ERR;
+        if (m3_fence_armed && m3_queue_fence) [blit waitForFence:m3_queue_fence];
+        [blit copyFromBuffer:stage
+                sourceOffset:0
+                    toBuffer:(__bridge id<MTLBuffer>)dbi->buf
+           destinationOffset:(NSUInteger)dst_offset
+                        size:(NSUInteger)bytes];
+        if (m3_queue_fence) { [blit updateFence:m3_queue_fence]; m3_fence_armed = 1; }
+        [blit endEncoding];
+
+        if (signal_event) {
+            PmEventImpl *e = (PmEventImpl *)signal_event;
+            id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+            pthread_mutex_lock(&e->mu);
+            uint64_t val = ++e->next_val;
+            [cb encodeSignalEvent:ev value:val];
+            [cb commit];
+            e->last_recorded_val = val;
+            e->last_signal_queue_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+            e->last_signal_queue_kind = PM_QUEUE_KIND_M3;
+            pthread_mutex_unlock(&e->mu);
+            if (out_event_val) *out_event_val = val;
+            return PM_OK;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+            note("pm_copy_h2d_async blit failed");
+            return PM_ERR;
+        }
+        return PM_OK;
+    }
+}
+
+PmStatus pm_copy_d2h_async(void *dst_host, PmBuffer src, size_t src_offset, size_t bytes,
+                           uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val) {
+    if (out_event_val) *out_event_val = 0;
+    if (!src || (bytes > 0 && !dst_host)) return PM_ARGUMENT;
+    PmBufImpl *sbi = (PmBufImpl *)src;
+    if (src_offset > (size_t)sbi->length || bytes > (size_t)sbi->length - src_offset) return PM_ARGUMENT;
+    @autoreleasepool {
+        if (!device || !queue) return PM_ABSENT;
+        if (__atomic_load_n(&pm_queue_poisoned, __ATOMIC_ACQUIRE) != 0) {
+            PmStatus rst = pm_recover_queue();
+            if (rst != PM_OK) return rst;
+        }
+        if (bytes == 0) {
+            return signal_event ? pm_event_record_blit(signal_event, out_event_val) : PM_OK;
+        }
+        id<MTLBuffer> stage = [device newBufferWithLength:(NSUInteger)bytes
+                                                  options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!stage) return PM_MEMORY;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) return PM_ERR;
+        PmStatus wst = pm_encode_cross_m4_wait_on_blit_cb(cb, wait_m4_ticket);
+        if (wst != PM_OK) return wst;
+
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return PM_ERR;
+        if (m3_fence_armed && m3_queue_fence) [blit waitForFence:m3_queue_fence];
+        [blit copyFromBuffer:(__bridge id<MTLBuffer>)sbi->buf
+                sourceOffset:(NSUInteger)src_offset
+                    toBuffer:stage
+           destinationOffset:0
+                        size:(NSUInteger)bytes];
+        if (m3_queue_fence) { [blit updateFence:m3_queue_fence]; m3_fence_armed = 1; }
+        [blit endEncoding];
+
+        if (signal_event) {
+            PmEventImpl *e = (PmEventImpl *)signal_event;
+            id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)e->ev;
+            pthread_mutex_lock(&e->mu);
+            uint64_t val = ++e->next_val;
+            e->last_recorded_val = val;
+            e->last_signal_queue_gen = __atomic_load_n(&pm_queue_gen, __ATOMIC_ACQUIRE);
+            e->last_signal_queue_kind = PM_QUEUE_KIND_M3;
+            pthread_mutex_unlock(&e->mu);
+            void *dst_cap = dst_host;
+            size_t n_cap = bytes;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
+                if (done_cb.status == MTLCommandBufferStatusCompleted) {
+                    memcpy(dst_cap, stage.contents, n_cap);
+                } else {
+                    __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+                }
+                ev.signaledValue = val;
+            }];
+            [cb commit];
+            if (out_event_val) *out_event_val = val;
+            return PM_OK;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+            note("pm_copy_d2h_async blit failed");
+            return PM_ERR;
+        }
+        memcpy(dst_host, stage.contents, bytes);
+        return PM_OK;
+    }
+}
+
+PmStatus pm_sync_queues(void) {
+    @autoreleasepool {
+        if (!device) return PM_ABSENT;
+#if defined(__MAC_26_0)
+        if (m4_enabled && m4_ev) {
+            if (@available(macOS 26.0, *)) {
+                uint64_t tgt = m4_ev_val;
+                if (tgt > m4_recovered_ev_floor && ![m4_ev waitUntilSignaledValue:tgt timeoutMS:60000]) {
+                    __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+                    note("pm_sync_queues: m4_queue wait timed out");
+                    return PM_ERR;
+                }
+            }
+        }
+#endif
+        if (queue) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (cb) {
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    __atomic_store_n(&pm_queue_poisoned, 1, __ATOMIC_SEQ_CST);
+                    note("pm_sync_queues: queue drain failed");
+                    return PM_ERR;
+                }
+            }
+        }
         return PM_OK;
     }
 }

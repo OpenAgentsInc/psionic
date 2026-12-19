@@ -16,9 +16,37 @@ extern "C" {
 #define PC_CC_WORKER_DEFAULT_CAP   64u
 #define PC_CC_WORKER_MAX_CAP     4096u
 #define PC_CC_MAX_INLINE_SLICES     4u
+#define PC_CC_MAX_STAGING_BUFFERS   2u
+#define PC_CC_DEFAULT_STAGING_BYTES (4u * 1024u * 1024u)
+
+#ifndef PSIONIC_PREFAULT_HOST_PAGES_DEFINED
+#define PSIONIC_PREFAULT_HOST_PAGES_DEFINED 1
+/* Deterministically fault every 4096 B virtual page of `[buf, buf + len)` into writable
+   MMU PTEs before D2H checkpoint / prefix-cache DMA so OS minor page faults never stall
+   PCIe / unified-memory copy engines. */
+static inline void psionic_prefault_host_pages(void *buf, size_t len) {
+    if (!buf || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (size_t off = 0; off < len; off += 4096u) {
+        p[off] = 0u;
+    }
+    p[len - 1u] = 0u;
+}
+#endif
 
 typedef struct PcAsyncD2HWorker PcAsyncD2HWorker;
 typedef struct PcCopyDone       PcCopyDone;
+
+typedef struct {
+    size_t   queue_cap;              /* 0 => PC_CC_WORKER_DEFAULT_CAP */
+    size_t   cache_ram_limit_bytes;  /* Configured --cache-ram / G2 host budget ceiling */
+    size_t   staging_buf_bytes;      /* Bytes per reusable cuMemAllocHost staging buffer */
+    uint32_t max_staging_buffers;    /* Hard-clamped to <= PC_CC_MAX_STAGING_BUFFERS (2) */
+    int      prefault_dst;           /* 1 => pre-fault destination pages before D2H */
+    void    *budget_ctx;             /* Optional shared --cache-ram pool accounting callbacks */
+    int    (*reserve_budget)(void *ctx, size_t bytes);
+    void   (*release_budget)(void *ctx, size_t bytes);
+} PcCcWorkerStagedConfig;
 
 typedef struct {
     void    *dst;
@@ -32,6 +60,16 @@ typedef void     (*PcCcCleanupFn)(void *user_ctx);
 /* Creates a dedicated D2H worker with its own private non-blocking CUDA copy stream
    and bounded FIFO queue (`queue_cap == 0` uses PC_CC_WORKER_DEFAULT_CAP). */
 PcStatus pc_cc_worker_create(size_t queue_cap, PcAsyncD2HWorker **out_worker);
+
+/* Creates a D2H worker with pre-faulted destination pages and at most `<= 2` reusable
+   page-locked (`cuMemAllocHost`) DMA staging ring buffers deducted strictly from
+   `cfg->cache_ram_limit_bytes` (or external `reserve_budget` / `release_budget`). */
+PcStatus pc_cc_worker_create_staged(const PcCcWorkerStagedConfig *cfg, PcAsyncD2HWorker **out_worker);
+
+size_t   pc_cc_worker_staging_buffer_count(const PcAsyncD2HWorker *worker);
+size_t   pc_cc_worker_staging_bytes(const PcAsyncD2HWorker *worker);
+uint64_t pc_cc_worker_staged_chunks(const PcAsyncD2HWorker *worker);
+uint64_t pc_cc_worker_prefault_pages(const PcAsyncD2HWorker *worker);
 
 /* Gracefully drains all accepted submissions, joins the worker thread, and frees CUDA handles. */
 void pc_cc_worker_destroy(PcAsyncD2HWorker *worker);

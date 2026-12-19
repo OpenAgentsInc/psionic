@@ -31,6 +31,23 @@ extern "C" {
 #define PSIONIC_L3_REFUSE_PE_ENDURANCE  6
 #define PSIONIC_L3_ERR_IO               7
 
+#define PSIONIC_DMA_MAX_STAGE_BUFFERS   2u
+
+#ifndef PSIONIC_PREFAULT_HOST_PAGES_DEFINED
+#define PSIONIC_PREFAULT_HOST_PAGES_DEFINED 1
+/* Deterministically fault every 4096 B virtual page of `[buf, buf + len)` into writable
+   MMU PTEs before D2H checkpoint / prefix-cache DMA so OS minor page faults never stall
+   PCIe / unified-memory copy engines. */
+static inline void psionic_prefault_host_pages(void *buf, size_t len) {
+    if (!buf || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (size_t off = 0; off < len; off += 4096u) {
+        p[off] = 0u;
+    }
+    p[len - 1u] = 0u;
+}
+#endif
+
 typedef struct {
     void  *ptr;
     size_t bytes;
@@ -246,6 +263,55 @@ int psionic_l3_query_committed_prefix(PsionicL3Store *store,
    a `0600` 32-byte CSPRNG salt seed (`<root_dir>/l3-salt.key`) so tenant-salted L3
    block chains survive `kill -9` + cold server restarts out of the box. */
 int psionic_l3_sync_default_salt_key(PsionicL3Store *store, uint8_t io_master_key32[32]);
+
+/* ---- AC-09 (`psionic#1280`): `--cache-ram`-Bounded Host Prefix + Pinned DMA Staging Pool ---- */
+typedef struct {
+    size_t   cache_ram_limit_bytes; /* Configured --cache-ram / G2 host budget ceiling (> 0) */
+    size_t   stage_buf_bytes;       /* Bytes per reusable DMA staging buffer (0 => auto <= 8 MiB) */
+    uint32_t max_stage_buffers;     /* Strictly clamped to <= PSIONIC_DMA_MAX_STAGE_BUFFERS (2) */
+    uint32_t max_entries;           /* Max resident pageable prefix entries (0 => default 256) */
+} PsionicCacheRamConfig;
+
+typedef struct {
+    size_t   cache_ram_limit_bytes;
+    size_t   pinned_staging_bytes;  /* Exact bytes reserved by <= 2 reusable staging buffers */
+    uint32_t pinned_staging_count;  /* Always <= 2 */
+    size_t   external_reserved_bytes;
+    size_t   in_flight_entry_bytes;
+    size_t   cache_resident_bytes;
+    size_t   combined_used_bytes;   /* pinned + external + in_flight + resident */
+    size_t   peak_combined_bytes;   /* High-water mark across all steps (<= cache_ram_limit_bytes) */
+    uint64_t saves_completed;
+    uint64_t hits_completed;
+    uint64_t lru_evictions;
+    uint64_t stage_acquisitions;
+    uint64_t cpu_copyout_chunks;
+    uint64_t prefaulted_pages;
+    uint64_t refused_over_budget;
+} PsionicCacheRamStats;
+
+typedef struct PsionicCacheRamPool PsionicCacheRamPool;
+
+/* Fill `stage_dst[0 ..< chunk_bytes)` (one of the <= 2 reusable pinned staging buffers)
+   from device/checkpoint source at `[src_offset ..< src_offset + chunk_bytes)`. Returns 0 on OK. */
+typedef int (*PsionicDmaStageFillFn)(void *fill_ctx, void *stage_dst, size_t src_offset, size_t chunk_bytes);
+
+int  psionic_cache_ram_open(const PsionicCacheRamConfig *cfg, PsionicCacheRamPool **out_pool);
+void psionic_cache_ram_close(PsionicCacheRamPool *pool);
+int  psionic_cache_ram_reserve_external(void *pool_ctx, size_t bytes);
+void psionic_cache_ram_release_external(void *pool_ctx, size_t bytes);
+int  psionic_cache_ram_save_staged(PsionicCacheRamPool *pool,
+                                   uint64_t key_hash,
+                                   uint64_t salt_id,
+                                   size_t total_bytes,
+                                   PsionicDmaStageFillFn fill_fn,
+                                   void *fill_ctx);
+int  psionic_cache_ram_lookup(PsionicCacheRamPool *pool,
+                              uint64_t key_hash,
+                              uint64_t salt_id,
+                              void *dst_buf,
+                              size_t expected_bytes);
+void psionic_cache_ram_get_stats(const PsionicCacheRamPool *pool, PsionicCacheRamStats *out_stats);
 
 #ifdef __cplusplus
 }

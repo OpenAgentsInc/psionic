@@ -25,10 +25,13 @@ typedef enum {
     PM_CHECK = 7     /* a Coax check failed inside a kernel; results are void */
 } PmStatus;
 
+#define PM_ERR PM_DEVICE
+
 typedef void *PmBuffer; /* a shared MTLBuffer: the CPU and GPU see the same bytes */
 typedef void *PmModule; /* an MTLLibrary */
 typedef void *PmKernel; /* an MTLComputePipelineState */
 typedef void *PmBatch;  /* one command buffer with one serial compute encoder */
+typedef void *PmEvent;  /* a cross-queue MTLSharedEvent with queue-origin tracking */
 
 typedef struct {
     char name[128];
@@ -114,6 +117,39 @@ PmStatus pm_submit_async(PmBatch batch, uint64_t *ticket, int *slot_out);
 PmStatus pm_submit_async_after(PmBatch batch, uint64_t wait_ticket, uint64_t *ticket, int *slot_out);
 PmStatus pm_wait_ticket(uint64_t ticket, int slot, double *gpu_seconds);
 void pm_abort(PmBatch batch);
+
+/* ---- AC-09 (`psionic#1280`): Non-Fatal Command-Buffer Recovery & Self-Queue `MTLSharedEvent` Guard ---- */
+/* Tear down a poisoned Metal 3 `MTLCommandQueue` + Metal 4 `MTL4CommandQueue` / `m4_alloc[2]` /
+   `m4_cb[2]` / `m4_at[2]` / `m4_arg_ring[2]` / `m4_errors[2]` / `m4_ev` and rebuild them cleanly,
+   re-registering all existing `live` / `live_ro` `MTLBuffer` allocations into a fresh `MTLResidencySet`
+   WITHOUT freeing or reallocating resident model weight `MTLBuffer`s. */
+PmStatus pm_recover_queue(void);
+uint64_t pm_recover_count(void);
+int      pm_is_queue_poisoned(void);
+/* Arm a deterministic one-shot `MTLCommandBufferStatusError` fault on the next committed
+   Metal 3 or Metal 4 command buffer (also armed via `PSIONIC_METAL_INJECT_CB_FAULT_ONCE=1`). */
+void     pm_inject_cb_fault_once(void);
+uint64_t pm_user_buffer_alloc_count(void);
+uint64_t pm_buffer_gpu_address(PmBuffer buffer);
+
+/* Cross-queue `MTLSharedEvent` & async H2D / D2H / D2D blit helpers with self-queue deadlock guard:
+   never encodes `encodeWaitForEvent` / `waitForEvent` on a command buffer targeting an event value
+   signaled on that same serial command queue or behind uncommitted work. */
+PmStatus pm_event_create(PmEvent *out_event);
+PmStatus pm_event_destroy(PmEvent event);
+PmStatus pm_event_record_blit(PmEvent event, uint64_t *out_value);
+PmStatus pm_event_record_m4(PmEvent event, uint64_t *out_value);
+PmStatus pm_event_wait_batch(PmBatch batch, PmEvent event, uint64_t value);
+PmStatus pm_event_wait_cpu(PmEvent event, uint64_t value, uint64_t timeout_ms);
+PmStatus pm_copy_async(PmBuffer dst, size_t dst_offset, PmBuffer src, size_t src_offset, size_t bytes,
+                       uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val);
+PmStatus pm_copy_h2d_async(PmBuffer dst, size_t dst_offset, const void *src_host, size_t bytes,
+                           uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val);
+PmStatus pm_copy_d2h_async(void *dst_host, PmBuffer src, size_t src_offset, size_t bytes,
+                           uint64_t wait_m4_ticket, PmEvent signal_event, uint64_t *out_event_val);
+PmStatus pm_sync_queues(void);
+uint64_t pm_self_queue_event_waits_encoded(void);
+uint64_t pm_self_queue_event_waits_elided(void);
 
 /* ---- AC-01 (`psionic#1275`): M5+ TensorOps Startup Self-Test & Bit-Exact `tf32 -> f16` `matmul2d` ---- */
 typedef enum {

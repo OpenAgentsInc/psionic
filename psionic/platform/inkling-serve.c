@@ -31,6 +31,11 @@
 #define INK_WEAK_HOOK
 #endif
 
+#ifdef __APPLE__
+#include "metal-host.h"
+INK_WEAK_HOOK PmStatus pm_recover_queue(void) { return PM_OK; }
+#endif
+
 #ifndef INKLING_CUSTOM_LORA_HOOKS
 INK_WEAK_HOOK int ink_session_load_lora(InkSession *s, const char *lora_path, const char *lora_id,
                                         float scale, char *err, size_t err_bytes) {
@@ -2168,6 +2173,13 @@ static void ink_retire_slot(Server *sv, InkSession *ss) {
     }
 }
 
+static void ink_recover_slot_after_gpu_error(Server *sv, InkSession *ss) {
+#ifdef __APPLE__
+    (void)pm_recover_queue();
+#endif
+    if (ss) ink_retire_slot(sv, ss);
+}
+
 static void ink_warm_lora_record(Server *sv, const char *id, const char *path,
                                  const char *manifest_path, float scale, int active) {
     if (!sv || !id || !id[0]) return;
@@ -3532,7 +3544,10 @@ static void ink_batch_worker_step(Server *sv) {
         int base = ink_prefix_restore(sv->sess, fplan.shared_tokens, fplan.shared_len);
         int frc = (base < fplan.shared_len)
             ? ink_prefill(sv->sess, fplan.shared_tokens + base, fplan.shared_len - base, 0) : 0;
-        if (frc != 0) break;
+        if (frc != 0) {
+            ink_recover_slot_after_gpu_error(sv, sv->sess);
+            break;
+        }
         ink_prefix_save(sv->sess, fplan.shared_tokens, fplan.shared_len, 1);
         (void)ps_batch_advance_prefix(sv->batch_sched, fplan.lead_req_id, fplan.shared_len);
         for (int fi = 0; fi < fplan.n_followers; fi++) {
@@ -3597,6 +3612,9 @@ static void ink_batch_worker_step(Server *sv) {
         double step_ms = (double)dec_ns_total * 1e-6;
         ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
 
+        if (drc != 0) {
+            ink_recover_slot_after_gpu_error(sv, sv->sess);
+        }
         for (int j = 0; j < n_dec; j++) {
             PsBatchWorkItem *it = dec_items[j];
             if (drc != 0) {
@@ -3635,6 +3653,7 @@ static void ink_batch_worker_step(Server *sv) {
                 int base = ink_prefix_restore(sv->sess, it->prompt_ptr, it->pos);
                 int frc = (base < it->pos) ? ink_prefill(sv->sess, it->prompt_ptr + base, it->pos - base, 0) : 0;
                 if (frc != 0 || ink_fork_state(ss, sv->sess) != 0) {
+                    if (frc != 0) ink_recover_slot_after_gpu_error(sv, sv->sess);
                     ink_retire_slot(sv, ss);
                     sv->slot_req_ids[sl] = 0;
                     ps_batch_fail_request(sv->batch_sched, it->req_id);
@@ -3660,7 +3679,7 @@ static void ink_batch_worker_step(Server *sv) {
             pf_ns_total += (ps_batch_now_ns() - t_pf0);
         }
         if (prc != 0) {
-            ink_retire_slot(sv, ss);
+            ink_recover_slot_after_gpu_error(sv, ss);
             sv->slot_req_ids[sl] = 0;
             ps_batch_fail_request(sv->batch_sched, it->req_id);
             continue;
@@ -3702,6 +3721,30 @@ static void ink_batch_worker_entry(void *arg) {
         if (!ps_batch_worker_wait(sv->batch_sched, 25)) break;
         ink_batch_worker_step(sv);
     }
+}
+
+static void ink_emit_sse_failed(int fd, int sse_chunked, int is_responses, int req_seq,
+                                const char *msg, int *client_gone_io) {
+    if (!client_gone_io || *client_gone_io) return;
+    const char *m = (msg && msg[0]) ? msg : "GPU command buffer execution failed";
+    Buf fb = {0};
+    if (is_responses) {
+        char head[160];
+        snprintf(head, sizeof head,
+                 "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp-psionic-%d\",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"",
+                 req_seq);
+        buf_adds(&fb, head);
+        buf_add_json_escaped(&fb, m, strlen(m));
+        buf_adds(&fb, "\"}}}");
+        if (send_sse_event_ex(fd, sse_chunked, "response.failed", fb.data, fb.len) != 0) *client_gone_io = 1;
+    } else {
+        buf_adds(&fb, "{\"error\":{\"message\":\"");
+        buf_add_json_escaped(&fb, m, strlen(m));
+        buf_adds(&fb, "\",\"type\":\"server_error\"}}");
+        if (send_sse_event_ex(fd, sse_chunked, "error", fb.data, fb.len) != 0) *client_gone_io = 1;
+    }
+    buf_free(&fb);
+    if (!*client_gone_io && sse_chunked && send_all(fd, "0\r\n\r\n", 5) != 0) *client_gone_io = 1;
 }
 
 static void ink_emit_final_response(Server *sv, int fd, int is_responses, const char *origin,
@@ -4075,9 +4118,13 @@ static int handle_inference_batched_ink(Server *sv, int fd, int is_responses, co
                                        : emit_chat_delta(fd, sse_chunked, created, model, channel == 1, pending.data, pending.len)) != 0) client_gone = 1;
     }
     if (n_emitted_tcs > 0 && !strcmp(finish_reason, "stop")) finish_reason = "tool_calls";
-    if (exec_err && !client_gone && !r->stream) {
-        const char *e = "{\"error\":{\"message\":\"batched slot execution failed\"}}";
-        send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
+    if (exec_err && !client_gone) {
+        if (r->stream) {
+            ink_emit_sse_failed(fd, sse_chunked, is_responses, req_seq, "batched slot execution failed", &client_gone);
+        } else {
+            const char *e = "{\"error\":{\"message\":\"batched slot execution failed\",\"type\":\"server_error\"}}";
+            send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
+        }
         keep_alive = 0;
     } else if (!exec_err) {
         ink_emit_final_response(sv, fd, is_responses, origin, r, req_seq, created, model,
@@ -4587,10 +4634,18 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                                         chunk, need_logits)
             : ink_prefill(sv->sess, toks + i, chunk, need_logits);
         if (pf_err != 0) {
-            if (!r.stream) {
-                char ebuf[512];
-                snprintf(ebuf, sizeof ebuf, "{\"error\":{\"message\":\"prefill failed: %s\"}}", ink_error(sv->sess));
-                send_http_json(fd, 500, "Internal Server Error", origin, ebuf, strlen(ebuf));
+            char emsg[384];
+            snprintf(emsg, sizeof emsg, "prefill failed: %s", ink_error(sv->sess));
+            ink_recover_slot_after_gpu_error(sv, sv->sess);
+            if (r.stream) {
+                ink_emit_sse_failed(fd, sse_chunked, is_responses, sv->req_seq, emsg, &client_gone);
+            } else {
+                Buf eb = {0};
+                buf_adds(&eb, "{\"error\":{\"message\":\"");
+                buf_add_json_escaped(&eb, emsg, strlen(emsg));
+                buf_adds(&eb, "\",\"type\":\"server_error\"}}");
+                send_http_json(fd, 500, "Internal Server Error", origin, eb.data ? eb.data : "{}", eb.len);
+                buf_free(&eb);
             }
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
@@ -4643,10 +4698,18 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         int t_on = sv_telemetry_active(sv);
         double t_pre_s0 = t_on ? now_sec() : 0.0;
         if (ink_step(sv->sess, toks[n_prompt - 1], 1) != 0) {
-            if (!r.stream) {
-                char ebuf[512];
-                snprintf(ebuf, sizeof ebuf, "{\"error\":{\"message\":\"prefill step failed: %s\"}}", ink_error(sv->sess));
-                send_http_json(fd, 500, "Internal Server Error", origin, ebuf, strlen(ebuf));
+            char emsg[384];
+            snprintf(emsg, sizeof emsg, "prefill step failed: %s", ink_error(sv->sess));
+            ink_recover_slot_after_gpu_error(sv, sv->sess);
+            if (r.stream) {
+                ink_emit_sse_failed(fd, sse_chunked, is_responses, sv->req_seq, emsg, &client_gone);
+            } else {
+                Buf eb = {0};
+                buf_adds(&eb, "{\"error\":{\"message\":\"");
+                buf_add_json_escaped(&eb, emsg, strlen(emsg));
+                buf_adds(&eb, "\",\"type\":\"server_error\"}}");
+                send_http_json(fd, 500, "Internal Server Error", origin, eb.data ? eb.data : "{}", eb.len);
+                buf_free(&eb);
             }
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
@@ -4736,6 +4799,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int saw_think = 0;
     int out_loop_broken = 0;
     int stop_hit = 0;
+    int decode_gpu_err = 0;
     int n_reason = 0;
     int32_t *gen_toks = NULL;
     int n_gen_toks = 0, cap_gen_toks = 0;
@@ -5237,6 +5301,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                         int acc = ink_verify_draft(sv->sess, vtoks, 1 + n_sc, &sp, &sv->rng, &next_t);
                         if (acc < 0) {
                             fprintf(stderr, "[psionic-inkling-serve] scaffold verify error: %s\n", ink_error(sv->sess));
+                            decode_gpu_err = 1;
                             break;
                         }
                         if (in_exec && acc > 0) {
@@ -5290,6 +5355,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                         int acc = ink_verify_draft(sv->sess, vtoks, 1 + nd, &sp, &sv->rng, &next_t);
                         if (acc < 0) {
                             fprintf(stderr, "[psionic-inkling-serve] verify error: %s\n", ink_error(sv->sess));
+                            decode_gpu_err = 1;
                             break;
                         }
                         spec_calls++;
@@ -5307,6 +5373,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                     if (sv_telemetry_active(sv) || INK_UNLIKELY(sv->sess_telem_enabled)) sv_sync_telemetry_state(sv);
                     if (ink_step(sv->sess, tok, 1) != 0) {
                         fprintf(stderr, "[psionic-inkling-serve] step error: %s\n", ink_error(sv->sess));
+                        decode_gpu_err = 1;
                         break;
                     }
                 }
@@ -5350,6 +5417,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                     has_prefetched = 0;
                     if (ink_step(sv->sess, sv->tok_end_msg, 1) != 0) {
                         fprintf(stderr, "[psionic-inkling-serve] step error on think-close: %s\n", ink_error(sv->sess));
+                        decode_gpu_err = 1;
                         break;
                     }
                     all_toks[n_all++] = sv->tok_end_msg;
@@ -5379,6 +5447,43 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     }
     if (r.has_seed) sv->rng = saved_rng;
     ink_clear_request_spec_context(sv->sess);
+    if (decode_gpu_err) {
+        char emsg[384];
+        snprintf(emsg, sizeof emsg, "decode step failed: %s", ink_error(sv->sess));
+        ink_recover_slot_after_gpu_error(sv, sv->sess);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        free(all_toks);
+        free(gen_toks);
+        for (int t = 0; t < n_emitted_tcs; t++) tc_free(&emitted_tcs[t]);
+        free(emitted_tcs);
+        stream_tc_reset(&stc);
+        buf_free(&header_buf);
+        buf_free(&tool_json);
+        buf_free(&pending);
+        buf_free(&full_text);
+        buf_free(&full_think);
+        if (!client_gone) {
+            if (r.stream) {
+                ink_emit_sse_failed(fd, sse_chunked, is_responses, sv->req_seq, emsg, &client_gone);
+            } else {
+                Buf eb = {0};
+                buf_adds(&eb, "{\"error\":{\"message\":\"");
+                buf_add_json_escaped(&eb, emsg, strlen(emsg));
+                buf_adds(&eb, "\",\"type\":\"server_error\"}}");
+                send_http_json(fd, 500, "Internal Server Error", origin, eb.data ? eb.data : "{}", eb.len);
+                buf_free(&eb);
+            }
+        }
+        ink_mutex_unlock(&sv->sess_mu);
+        ink_mutex_lock(&sv->state_mu);
+        sv->running--;
+        sv->in_flight--;
+        sv->last_active = now_sec();
+        ink_mutex_unlock(&sv->state_mu);
+        free(js_sc);
+        req_free(&r);
+        return 0;
+    }
     if (r.cache_prompt && !g_stop && !client_gone && !out_loop_broken && !stop_hit && n_all > n_prompt && n_all == ink_pos(sv->sess)) {
         ink_prefix_save(sv->sess, all_toks, n_all, 3);
         if (sv->l3_store) {
@@ -6208,8 +6313,12 @@ static int handle_completions(Server *sv, int fd, const char *origin,
 
     if (pf_rc != 0) {
         const char *se = ink_error(sv->sess);
-        const char *msg = (se && se[0]) ? se : "prefill failed";
-        if (!creq.stream) {
+        char msg[384];
+        snprintf(msg, sizeof msg, "%s", (se && se[0]) ? se : "prefill failed");
+        ink_recover_slot_after_gpu_error(sv, sv->sess);
+        if (creq.stream) {
+            ink_emit_sse_failed(fd, sse_chunked, 0, sv->req_seq, msg, &client_gone);
+        } else {
             PsJsonBuf eb = {0};
             ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
             ps_jbuf_add_json_str(&eb, msg, strlen(msg));
@@ -6229,6 +6338,7 @@ static int handle_completions(Server *sv, int fd, const char *origin,
 
     int32_t *gen_toks = (max_gen > 0) ? (int32_t *)malloc((size_t)max_gen * sizeof(int32_t)) : NULL;
     int n_gen = 0;
+    int comp_step_err = 0;
     const char *finish_reason = "length";
     int32_t raw_eos = ink_eos_token(sv->sess);
     uint64_t rng = creq.has_seed ? creq.seed : sv->rng;
@@ -6315,8 +6425,36 @@ static int handle_completions(Server *sv, int fd, const char *origin,
         }
 
         if (g + 1 < max_gen) {
-            if (ink_step(sv->sess, tok, 1) != 0) break;
+            if (ink_step(sv->sess, tok, 1) != 0) { comp_step_err = 1; break; }
         }
+    }
+
+    if (comp_step_err) {
+        const char *se = ink_error(sv->sess);
+        char msg[384];
+        snprintf(msg, sizeof msg, "%s", (se && se[0]) ? se : "completion step failed");
+        ink_recover_slot_after_gpu_error(sv, sv->sess);
+        if (!client_gone) {
+            if (creq.stream) {
+                ink_emit_sse_failed(fd, sse_chunked, 0, sv->req_seq, msg, &client_gone);
+            } else {
+                PsJsonBuf eb = {0};
+                ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
+                ps_jbuf_add_json_str(&eb, msg, strlen(msg));
+                ps_jbuf_adds(&eb, ",\"type\":\"server_error\"}}");
+                send_http_json(fd, 500, "Internal Server Error", origin, eb.data ? eb.data : "{}", eb.len);
+                ps_jbuf_free(&eb);
+            }
+        }
+        free(gen_toks);
+        free(lps);
+        ps_jbuf_free(&full_text);
+        free(toks);
+        ink_mutex_unlock(&sv->sess_mu);
+        ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof req_tc);
+        ps_completions_req_free(&creq);
+        return 0;
     }
 
     if (!creq.has_seed) sv->rng = rng;
@@ -7129,7 +7267,7 @@ int main(int argc, char **argv) {
             int64_t gb = strtoll(argv[++i], NULL, 10);
             prefix_ram_mb = (gb <= 0) ? -1 : (gb * 1024LL);
         }
-        else if (!strcmp(argv[i], "--prefix-ram-mb") && i + 1 < argc) {
+        else if ((!strcmp(argv[i], "--prefix-ram-mb") || !strcmp(argv[i], "--cache-ram")) && i + 1 < argc) {
             int64_t mb = strtoll(argv[++i], NULL, 10);
             prefix_ram_mb = (mb <= 0) ? -1 : mb;
         }
