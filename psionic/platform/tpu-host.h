@@ -260,6 +260,11 @@ PtStatus pt_execute_replicated(PtExecutable exec, size_t num_devices,
 
 double pt_seconds(void);
 
+/* ---- SYB-07 (`psionic#1286`): Identity-Keyed Persistent Binary Cache & Low-RAM Compile Throttle ---- */
+int    pt_last_kernel_cache_hit(void);
+double pt_last_compile_ms(void);
+int    pt_last_compile_workers(void);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in tpu-host.c: pt_serialize_compile_options (~12.8 KiB),

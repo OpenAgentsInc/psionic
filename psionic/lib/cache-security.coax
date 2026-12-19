@@ -885,3 +885,474 @@ cs_open_header_v3 :: (
   #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[0..<31]);
   #assert !cs_refuse();
 }
+
+// ---------------------------------------------------------------------------
+// SYB-07 (#1286): Identity-Keyed Persistent Kernel Binary Cache (PSKCACH1)
+// ---------------------------------------------------------------------------
+
+CS_KCACHE_VERSION        :: 1;
+CS_KCACHE_BACKEND_CUDA   :: 1;
+CS_KCACHE_BACKEND_METAL  :: 2;
+CS_KCACHE_BACKEND_TPU    :: 3;
+
+CS_KCACHE_KIND_PTX           :: 1;
+CS_KCACHE_KIND_CUBIN         :: 2;
+CS_KCACHE_KIND_METAL_ARCHIVE :: 3;
+CS_KCACHE_KIND_PJRT_EXEC     :: 4;
+
+CS_KCACHE_HDR_PLAIN   :: 104;
+CS_KCACHE_HDR_TOTAL   :: 136;
+CS_KCACHE_FIELD_MAX   :: 256;
+CS_KCACHE_OPTS_MAX    :: 4608;
+CS_KCACHE_MAX_PAYLOAD :: cast(u64) 536870912; // 512 MiB
+
+cs_put_u32_le :: (dst: [] u8, off: int, v: u32) #effects(all) {
+  for i: 0..<4 {
+    dst[off + i] = cast(u8)((v >> cast(u32)(i * 8)) & 255);
+  }
+}
+
+cs_get_u32_le :: (src: [] const u8, off: int) -> u32 #effects(computes, reads, traps) {
+  acc: u32 = 0;
+  for i: 0..<4 {
+    acc |= (cast(u32) src[off + i]) << cast(u32)(i * 8);
+  }
+  return acc;
+}
+
+cs_kcache_valid_kind :: (backend: int, artifact_kind: int) -> bool #pure {
+  if backend == CS_KCACHE_BACKEND_CUDA {
+    return artifact_kind == CS_KCACHE_KIND_PTX || artifact_kind == CS_KCACHE_KIND_CUBIN;
+  }
+  if backend == CS_KCACHE_BACKEND_METAL {
+    return artifact_kind == CS_KCACHE_KIND_METAL_ARCHIVE;
+  }
+  if backend == CS_KCACHE_BACKEND_TPU {
+    return artifact_kind == CS_KCACHE_KIND_PJRT_EXEC;
+  }
+  return false;
+}
+
+cs_kcache_feed_lp :: (sha_state: [] u8, field: [] const u8) -> bool #effects(all) {
+  lp: [4] u8;
+  cs_put_u32_le(lp[..], 0, cast(u32) field.count);
+  ok_all := sha256_update_checked(sha_state, lp[..], false) == SHA_OK;
+  chunk: [256] u8;
+  at := 0;
+  while at < field.count {
+    take := ifx field.count - at < 256 then field.count - at else 256; // mutant: equivalent (at field.count - at == 256 both branches take 256)
+    for i: 0..<take { chunk[i] = field[at + i]; }
+    ok_c := sha256_update_checked(sha_state, chunk[0..<take], false) == SHA_OK;
+    ok_all = ok_all && ok_c; // mutant: equivalent (validated stack state & take <= 256 always satisfy sha256_update_checked)
+    at += take;
+  }
+  return ok_all; // mutant: equivalent (validated stack state & bounded field <= 4608 B always satisfy sha256_update_checked)
+}
+
+// Derives the canonical domain-separated SHA-256 identity key and 64-hex stem
+// across CUDA (compiler_id, source_sha256, sm_arch, cuda_driver, nvrtc_ver, flags),
+// Metal 4 (compiler_id, metal_sha256, gpu_family, macos_build, metal_lang, compile_opts),
+// and Cloud TPU (compiler_id, mlir_sha256, topology_desc, libtpu_abi, plugin_tag, compile_options_proto).
+cs_kcache_derive_key :: (
+  backend: int,
+  compiler_id: [] const u8,
+  source_sha256: [] const u8,
+  target_arch: [] const u8,
+  driver_build: [] const u8,
+  toolkit_abi: [] const u8,
+  compile_opts: [] const u8,
+  out_key32: [] u8,
+  out_hex64: [] u8
+) -> bool
+  #export_c
+  #effects(all)
+  #requires(compiler_id.count >= 0 && target_arch.count >= 0 && driver_build.count >= 0 && toolkit_abi.count >= 0 && compile_opts.count >= 0)
+  #ensures(!result || (old(backend) >= CS_KCACHE_BACKEND_CUDA && old(backend) <= CS_KCACHE_BACKEND_TPU && source_sha256.count == 32 && out_key32.count == 32 && out_hex64.count == 64))
+{
+  if backend < CS_KCACHE_BACKEND_CUDA || backend > CS_KCACHE_BACKEND_TPU ||
+     compiler_id.count < 1 || compiler_id.count > CS_KCACHE_FIELD_MAX ||
+     source_sha256.count != 32 ||
+     target_arch.count < 1 || target_arch.count > CS_KCACHE_FIELD_MAX ||
+     driver_build.count < 1 || driver_build.count > CS_KCACHE_FIELD_MAX ||
+     toolkit_abi.count > CS_KCACHE_FIELD_MAX ||
+     compile_opts.count > CS_KCACHE_OPTS_MAX ||
+     out_key32.count != 32 || out_hex64.count != 64 {
+    return cs_refuse();
+  }
+  st: [112] u8;
+  ok0 := sha256_init(st[..]) == SHA_OK;
+  dom: [23] u8;
+  lbl := "psionic.kcache.key.v1";
+  for i: 0..<21 { dom[i] = lbl[i]; }
+  dom[21] = 0; // mutant: equivalent (dom is zero-initialized on stack)
+  dom[22] = cast(u8) backend;
+  ok1 := sha256_update_checked(st[..], dom[..], false) == SHA_OK;
+  ok2 := cs_kcache_feed_lp(st[..], compiler_id);
+  src_copy: [32] u8;
+  for i: 0..<32 { src_copy[i] = source_sha256[i]; }
+  ok3 := sha256_update_checked(st[..], src_copy[..], false) == SHA_OK;
+  ok4 := cs_kcache_feed_lp(st[..], target_arch);
+  ok5 := cs_kcache_feed_lp(st[..], driver_build);
+  ok6 := cs_kcache_feed_lp(st[..], toolkit_abi);
+  ok7 := cs_kcache_feed_lp(st[..], compile_opts);
+  digest: [32] u8;
+  ok8 := sha256_final_checked(st[..], digest[..], false) == SHA_OK;
+  hex := "0123456789abcdef";
+  for i: 0..<32 {
+    b := digest[i];
+    out_key32[i]         = b;
+    out_hex64[i * 2]     = hex[cast(int)(b >> 4)];
+    out_hex64[i * 2 + 1] = hex[cast(int)(b & 15)];
+  }
+  return ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8; // mutant: equivalent (validated stack buffers & bounded slices always satisfy sha256_*_checked)
+}
+
+cs_kcache_header_mac :: (
+  identity_key32: [] const u8,
+  hdr_plain104: [] const u8,
+  out_mac32: [] u8
+) -> bool #effects(all) {
+  if hdr_plain104.count != CS_KCACHE_HDR_PLAIN { return cs_refuse(); }
+  msg: [126] u8;
+  lbl := "psionic.kcache.hdr.v1";
+  for i: 0..<21 { msg[i] = lbl[i]; }
+  msg[21] = 0; // mutant: equivalent (msg is zero-initialized on stack)
+  for i: 0..<CS_KCACHE_HDR_PLAIN { msg[22 + i] = hdr_plain104[i]; }
+  k_copy: [32] u8;
+  for i: 0..<32 { k_copy[i] = identity_key32[i]; }
+  ok := hkdf_extract_checked(k_copy[..], msg[..], out_mac32, false) == SHA_OK;
+  for i: 0..<32 { k_copy[i] = 0; } // mutant: equivalent (erases dead local key copy)
+  return ok; // mutant: equivalent (fixed-size stack buffers always satisfy hkdf_extract_checked)
+}
+
+cs_kcache_seal_header :: (
+  backend: int,
+  artifact_kind: int,
+  arch_code: u32,
+  driver_stamp: u64,
+  payload_bytes: u64,
+  identity_key32: [] const u8,
+  payload_sha256: [] const u8,
+  out_hdr136: [] u8
+) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (cs_kcache_valid_kind(old(backend), old(artifact_kind)) && old(arch_code) > 0 && old(driver_stamp) > 0 && old(payload_bytes) >= 1 && old(payload_bytes) <= CS_KCACHE_MAX_PAYLOAD && out_hdr136.count == CS_KCACHE_HDR_TOTAL))
+{
+  if !cs_kcache_valid_kind(backend, artifact_kind) ||
+     arch_code == 0 || driver_stamp == 0 ||
+     payload_bytes == 0 || payload_bytes > CS_KCACHE_MAX_PAYLOAD ||
+     identity_key32.count != 32 || payload_sha256.count != 32 ||
+     out_hdr136.count != CS_KCACHE_HDR_TOTAL {
+    return cs_refuse();
+  }
+  hdr: [CS_KCACHE_HDR_PLAIN] u8;
+  magic := "PSKCACH1";
+  for i: 0..<8 { hdr[i] = magic[i]; }
+  cs_put_u32_le(hdr[..], 8,  cast(u32) CS_KCACHE_VERSION);
+  cs_put_u32_le(hdr[..], 12, cast(u32) backend);
+  cs_put_u32_le(hdr[..], 16, cast(u32) artifact_kind);
+  cs_put_u32_le(hdr[..], 20, arch_code);
+  cs_put_u64_le(hdr[..], 24, driver_stamp);
+  cs_put_u64_le(hdr[..], 32, payload_bytes);
+  for i: 0..<32 { hdr[40 + i] = identity_key32[i]; }
+  for i: 0..<32 { hdr[72 + i] = payload_sha256[i]; }
+
+  mac: [32] u8;
+  ok := cs_kcache_header_mac(identity_key32, hdr[..], mac[..]);
+  for i: 0..<CS_KCACHE_HDR_PLAIN { out_hdr136[i] = hdr[i]; }
+  for i: 0..<32 { out_hdr136[CS_KCACHE_HDR_PLAIN + i] = mac[i]; }
+  return ok; // mutant: equivalent (validated stack buffers always satisfy cs_kcache_header_mac)
+}
+
+cs_kcache_verify_entry :: (
+  expected_backend: int,
+  expected_kind: int,
+  expected_arch_code: u32,
+  expected_driver_stamp: u64,
+  expected_key32: [] const u8,
+  hdr136: [] const u8,
+  actual_payload_bytes: u64,
+  actual_payload_sha256: [] const u8
+) -> bool
+  #export_c
+  #effects(all)
+  #ensures(!result || (cs_kcache_valid_kind(old(expected_backend), old(expected_kind)) && old(expected_arch_code) > 0 && old(expected_driver_stamp) > 0 && old(actual_payload_bytes) >= 1 && old(actual_payload_bytes) <= CS_KCACHE_MAX_PAYLOAD && hdr136.count == CS_KCACHE_HDR_TOTAL))
+{
+  if !cs_kcache_valid_kind(expected_backend, expected_kind) ||
+     expected_arch_code == 0 || expected_driver_stamp == 0 ||
+     expected_key32.count != 32 || hdr136.count != CS_KCACHE_HDR_TOTAL ||
+     actual_payload_sha256.count != 32 {
+    return cs_refuse();
+  }
+  magic := "PSKCACH1";
+  for i: 0..<8 {
+    if hdr136[i] != magic[i] { return cs_refuse(); }
+  }
+  if cs_get_u32_le(hdr136, 8)  != cast(u32) CS_KCACHE_VERSION ||
+     cs_get_u32_le(hdr136, 12) != cast(u32) expected_backend ||
+     cs_get_u32_le(hdr136, 16) != cast(u32) expected_kind ||
+     cs_get_u32_le(hdr136, 20) != expected_arch_code ||
+     cs_get_u64_le(hdr136, 24) != expected_driver_stamp {
+    return cs_refuse();
+  }
+  payload_bytes := cs_get_u64_le(hdr136, 32);
+  if payload_bytes == 0 || payload_bytes > CS_KCACHE_MAX_PAYLOAD ||
+     payload_bytes != actual_payload_bytes {
+    return cs_refuse();
+  }
+  want_mac: [32] u8;
+  ok := cs_kcache_header_mac(expected_key32, hdr136[0..<CS_KCACHE_HDR_PLAIN], want_mac[..]);
+  diff: u8 = 0;
+  for i: 0..<32 {
+    diff |= hdr136[40 + i] ^ expected_key32[i];
+    diff |= hdr136[72 + i] ^ actual_payload_sha256[i];
+    diff |= hdr136[104 + i] ^ want_mac[i];
+  }
+  if !ok || diff != 0 { return cs_refuse(); } // mutant: equivalent (!ok is unreachable for fixed-bound stack slices)
+  return true;
+}
+
+#test "PSKCACH1 kernel cache key derivation matches independent SHA-256 oracle and isolates every field" {
+  cid  := [12] u8.[99, 111, 97, 120, 48, 45, 48, 46, 53, 51, 46, 48]; // "coax0-0.53.0"
+  ssha: [32] u8; for i: 0..<32 { ssha[i] = cast(u8)(0x11 + i); }
+  arch := [5] u8.[115, 109, 95, 57, 48]; // "sm_90"
+  drv  := [9] u8.[100, 114, 118, 95, 49, 50, 48, 56, 48]; // "drv_12080"
+  tk   := [10] u8.[110, 118, 114, 116, 99, 95, 49, 50, 95, 56]; // "nvrtc_12_8"
+  opts := [12] u8.[45, 45, 102, 109, 97, 100, 61, 102, 97, 108, 115, 101]; // "--fmad=false"
+
+  k_cuda:  [32] u8; h_cuda:  [64] u8;
+  k_metal: [32] u8; h_metal: [64] u8;
+  k_tpu:   [32] u8; h_tpu:   [64] u8;
+  #assert cs_kcache_derive_key(CS_KCACHE_BACKEND_CUDA,  cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], k_cuda[..],  h_cuda[..]);
+  #assert cs_kcache_derive_key(CS_KCACHE_BACKEND_METAL, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], k_metal[..], h_metal[..]);
+  #assert cs_kcache_derive_key(CS_KCACHE_BACKEND_TPU,   cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], k_tpu[..],   h_tpu[..]);
+
+  // Independent direct one-shot SHA-256 oracle for k_cuda:
+  // 23(dom) + (4+12) + 32 + (4+5) + (4+9) + (4+10) + (4+12) = 123 B
+  raw: [123] u8;
+  p := 0;
+  lbl := "psionic.kcache.key.v1";
+  for i: 0..<21 { raw[p + i] = lbl[i]; } p += 21;
+  raw[p] = 0; p += 1;
+  raw[p] = 1; p += 1;
+  cs_put_u32_le(raw[..], p, 12); p += 4;
+  for i: 0..<12 { raw[p + i] = cid[i]; } p += 12;
+  for i: 0..<32 { raw[p + i] = ssha[i]; } p += 32;
+  cs_put_u32_le(raw[..], p, 5); p += 4;
+  for i: 0..<5 { raw[p + i] = arch[i]; } p += 5;
+  cs_put_u32_le(raw[..], p, 9); p += 4;
+  for i: 0..<9 { raw[p + i] = drv[i]; } p += 9;
+  cs_put_u32_le(raw[..], p, 10); p += 4;
+  for i: 0..<10 { raw[p + i] = tk[i]; } p += 10;
+  cs_put_u32_le(raw[..], p, 12); p += 4;
+  for i: 0..<12 { raw[p + i] = opts[i]; } p += 12;
+  #assert p == 123;
+
+  want_k: [32] u8;
+  #assert sha256_hash_checked(raw[..], want_k[..], false) == SHA_OK;
+  hex := "0123456789abcdef";
+  for i: 0..<32 {
+    #assert k_cuda[i] == want_k[i];
+    #assert h_cuda[i * 2] == hex[cast(int)(want_k[i] >> 4)];
+    #assert h_cuda[i * 2 + 1] == hex[cast(int)(want_k[i] & 15)];
+  }
+  #assert k_cuda[0] != k_metal[0] || k_cuda[1] != k_metal[1];
+  #assert k_cuda[0] != k_tpu[0]   || k_cuda[1] != k_tpu[1];
+  #assert k_metal[0] != k_tpu[0]  || k_metal[1] != k_tpu[1];
+
+  // Length-prefix concatenation ambiguity resistance ("ab" + "c" vs "a" + "bc")
+  ab := [2] u8.[97, 98]; c1 := [1] u8.[99];
+  a1 := [1] u8.[97];     bc := [2] u8.[98, 99];
+  ka: [32] u8; ha: [64] u8;
+  kb: [32] u8; hb: [64] u8;
+  #assert cs_kcache_derive_key(1, cid[..], ssha[..], ab[..], c1[..], tk[0..<0], opts[0..<0], ka[..], ha[..]);
+  #assert cs_kcache_derive_key(1, cid[..], ssha[..], a1[..], bc[..], tk[0..<0], opts[0..<0], kb[..], hb[..]);
+  same := true;
+  for i: 0..<32 { if ka[i] != kb[i] { same = false; } }
+  #assert !same;
+
+  // Sensitivity to byte 0 and byte 31 of source_sha256, plus driver/arch/compiler/opts flips
+  ssha0 := ssha; ssha0[0] ^= 1;
+  ssha31 := ssha; ssha31[31] ^= 1;
+  #assert cs_kcache_derive_key(1, cid[..], ssha0[..],  arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert cs_kcache_derive_key(1, cid[..], ssha31[..], arch[..], drv[..], tk[..], opts[..], kb[..], hb[..]);
+  eq0 := true; eq31 := true;
+  for i: 0..<32 {
+    if ka[i] != k_cuda[i] { eq0 = false; }
+    if kb[i] != k_cuda[i] { eq31 = false; }
+  }
+  #assert !eq0 && !eq31;
+
+  // Exact upper bounds & rejection of invalid lengths / backends
+  max_fld: [256] u8; for i: 0..<256 { max_fld[i] = cast(u8)(0x30 + (i & 31)); }
+  max_opt: [4608] u8; for i: 0..<4608 { max_opt[i] = cast(u8)(i & 255); }
+  #assert cs_kcache_derive_key(3, max_fld[..], ssha[..], max_fld[..], max_fld[..], max_fld[..], max_opt[..], ka[..], ha[..]);
+  #assert cs_kcache_derive_key(2, max_fld[0..<1], ssha[..], max_fld[0..<1], max_fld[0..<1], max_fld[0..<0], max_opt[0..<0], kb[..], hb[..]);
+
+  big_fld: [257] u8; big_opt: [4609] u8; big_k: [33] u8; big_h: [65] u8;
+  #assert !cs_kcache_derive_key(0, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(4, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[0..<0], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, big_fld[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[0..<31], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], big_k[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[0..<0], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], big_fld[..], drv[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[0..<0], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], big_fld[..], tk[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], big_fld[..], opts[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], tk[..], big_opt[..], ka[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[0..<31], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], big_k[..], ha[..]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], ha[0..<63]);
+  #assert !cs_kcache_derive_key(1, cid[..], ssha[..], arch[..], drv[..], tk[..], opts[..], ka[..], big_h[..]);
+}
+
+#test "PSKCACH1 header seal and verify enforce tamper, truncation, wrong-arch, and driver-bump rejection" {
+  u32_buf: [8] u8;
+  cs_put_u32_le(u32_buf[..], 2, 0x12345678);
+  #assert u32_buf[2] == 0x78 && u32_buf[3] == 0x56 && u32_buf[4] == 0x34 && u32_buf[5] == 0x12;
+  #assert cs_get_u32_le(u32_buf[..], 2) == 0x12345678;
+
+  key: [32] u8; for i: 0..<32 { key[i] = cast(u8)(0x41 + i); }
+  psha: [32] u8; for i: 0..<32 { psha[i] = cast(u8)(0x81 + i); }
+  hdr: [136] u8;
+  drv_v1: u64 = 51881467907309568; // example packed driver/nvrtc stamp
+
+  // Valid round-trips across all 4 artifact kinds (PTX, CUBIN, Metal Archive, PJRT Exec) and unit boundaries (arch=1, drv=1, size=1, multi-byte arch=0x01020304)
+  #assert cs_kcache_seal_header(1, 1, 1, 1, 1, key[..], psha[..], hdr[..]);
+  #assert cs_kcache_verify_entry(1, 1, 1, 1, key[..], hdr[..], 1, psha[..]);
+  #assert cs_kcache_seal_header(1, 2, 0x01020304, drv_v1, CS_KCACHE_MAX_PAYLOAD, key[..], psha[..], hdr[..]);
+  #assert cs_kcache_verify_entry(1, 2, 0x01020304, drv_v1, key[..], hdr[..], CS_KCACHE_MAX_PAYLOAD, psha[..]);
+  #assert cs_kcache_seal_header(3, 4, 8, drv_v1, 8192, key[..], psha[..], hdr[..]);
+  #assert cs_kcache_verify_entry(3, 4, 8, drv_v1, key[..], hdr[..], 8192, psha[..]);
+  #assert cs_kcache_seal_header(2, 3, 9, drv_v1, 4096, key[..], psha[..], hdr[..]);
+  #assert cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 4096, psha[..]);
+
+  // Independent header layout & HMAC-SHA256 oracle check for Metal archive header
+  magic := "PSKCACH1";
+  for i: 0..<8 { #assert hdr[i] == magic[i]; }
+  #assert cs_get_u32_le(hdr[..], 8)  == 1;
+  #assert cs_get_u32_le(hdr[..], 12) == 2;
+  #assert cs_get_u32_le(hdr[..], 16) == 3;
+  #assert cs_get_u32_le(hdr[..], 20) == 9;
+  #assert cs_get_u64_le(hdr[..], 24) == drv_v1;
+  #assert cs_get_u64_le(hdr[..], 32) == 4096;
+  w_msg: [126] u8;
+  lbl := "psionic.kcache.hdr.v1";
+  for i: 0..<21 { w_msg[i] = lbl[i]; }
+  w_msg[21] = 0;
+  for i: 0..<104 { w_msg[22 + i] = hdr[i]; }
+  w_mac: [32] u8;
+  #assert hkdf_extract_checked(key[..], w_msg[..], w_mac[..], false) == SHA_OK;
+  for i: 0..<32 {
+    #assert hdr[40 + i] == key[i] && hdr[72 + i] == psha[i] && hdr[104 + i] == w_mac[i];
+  }
+
+  // 1. Truncated or extended payload rejected
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 4095, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 4097, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 0,    psha[..]);
+
+  // 2. Wrong GPU arch rejected (e.g., Apple family 9 vs 10, SM 89 vs 90)
+  #assert !cs_kcache_verify_entry(2, 3, 10, drv_v1, key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 8,  drv_v1, key[..], hdr[..], 4096, psha[..]);
+
+  // 3. Driver / OS / NVRTC / libtpu bump rejected
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1 + 1, key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1 - 1, key[..], hdr[..], 4096, psha[..]);
+
+  // 4. Payload tamper (byte 0 and byte 31 of payload_sha256) and identity_key32 mismatch rejected
+  psha_b0 := psha; psha_b0[0] ^= 1;
+  psha_b31 := psha; psha_b31[31] ^= 0x80;
+  key_b0 := key; key_b0[0] ^= 1;
+  key_b31 := key; key_b31[31] ^= 0x80;
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 4096, psha_b0[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], hdr[..], 4096, psha_b31[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key_b0[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key_b31[..], hdr[..], 4096, psha[..]);
+
+  // 5. Every header region bit-flip (magic, version, backend, kind, arch, driver, size, key, sha, mac[0], mac[31]) rejected
+  for pos: [12] int.[0, 7, 8, 12, 16, 20, 24, 32, 40, 72, 104, 135] {
+    bad := hdr;
+    bad[pos] ^= 1;
+    #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], bad[..], 4096, psha[..]);
+  }
+
+  // 6. Forged headers with valid recomputed HMAC but invalid magic/version/payload_bytes/identity_key[40..72] still fail closed
+  forged: [136] u8;
+  for i: 0..<104 { forged[i] = hdr[i]; } forged[0] = 88;
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], forged[..], 4096, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u32_le(forged[..], 8, 2);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], forged[..], 4096, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u64_le(forged[..], 32, 0);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], forged[..], 0, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u64_le(forged[..], 32, CS_KCACHE_MAX_PAYLOAD + 1);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], forged[..], CS_KCACHE_MAX_PAYLOAD + 1, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } forged[40] ^= 1;
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, drv_v1, key[..], forged[..], 4096, psha[..]);
+
+  // Forged valid-HMAC headers with invalid backend/kind, arch_code=0, or driver_stamp=0 must still be refused
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u32_le(forged[..], 16, 1);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 1, 9, drv_v1, key[..], forged[..], 4096, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u32_le(forged[..], 20, 0);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 0, drv_v1, key[..], forged[..], 4096, psha[..]);
+
+  for i: 0..<104 { forged[i] = hdr[i]; } cs_put_u64_le(forged[..], 24, 0);
+  #assert cs_kcache_header_mac(key[..], forged[0..<104], forged[104..<136]);
+  #assert !cs_kcache_verify_entry(2, 3, 9, 0, key[..], forged[..], 4096, psha[..]);
+  #assert !cs_kcache_header_mac(key[..], forged[0..<103], w_mac[..]);
+  #assert !cs_kcache_header_mac(key[..], forged[0..<105], w_mac[..]);
+
+  // 7. Invalid backend/kind combinations & parameter bounds rejected on both seal and verify
+  big_k: [33] u8; big_h: [137] u8;
+  #assert !cs_kcache_seal_header(0, 1, 90, drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(4, 1, 90, drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(1, 3, 90, drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(1, 0, 90, drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 2, 9,  drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(3, 3, 8,  drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 0,  drv_v1, 64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  0,      64, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 0,  key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, CS_KCACHE_MAX_PAYLOAD + 1, key[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, key[0..<31], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, big_k[..], psha[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, key[..], psha[0..<31], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, key[..], big_k[..], hdr[..]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, key[..], psha[..], hdr[0..<135]);
+  #assert !cs_kcache_seal_header(2, 3, 9,  drv_v1, 64, key[..], psha[..], big_h[..]);
+
+  #assert !cs_kcache_verify_entry(0, 1, 90, drv_v1, key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 1, 9,  drv_v1, key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 0,  drv_v1, key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  0,      key[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, key[0..<31], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, big_k[..], hdr[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, key[..], hdr[0..<135], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, key[..], big_h[..], 4096, psha[..]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, key[..], hdr[..], 4096, psha[0..<31]);
+  #assert !cs_kcache_verify_entry(2, 3, 9,  drv_v1, key[..], hdr[..], 4096, big_k[..]);
+}
+
+#forall "any single-byte bit-flip in PSKCACH1 header refuses verification" pos: 0..<136, bit: 0..<8 {
+  key: [32] u8; for i: 0..<32 { key[i] = cast(u8)(0x21 + i); }
+  psha: [32] u8; for i: 0..<32 { psha[i] = cast(u8)(0x61 + i); }
+  hdr: [136] u8;
+  #assert cs_kcache_seal_header(2, 3, 9, 987654321, 2048, key[..], psha[..], hdr[..]);
+  hdr[pos] ^= cast(u8)(1 << cast(u32) bit);
+  #assert !cs_kcache_verify_entry(2, 3, 9, 987654321, key[..], hdr[..], 2048, psha[..]);
+}

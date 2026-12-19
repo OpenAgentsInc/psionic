@@ -2,12 +2,16 @@
    holds no ML arithmetic, sharding policy, or scheduling decisions — Coax owns
    placement, admission, and StableHLO emission in psionic/lib/tpu/). */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include "tpu-host.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -16,8 +20,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#include <sys/sysctl.h>
+#endif
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -43,6 +54,9 @@ static struct {
     char coord_host[128];
     int coord_port;
     char library_path[512];
+    char platform_name[64];
+    char platform_version[256];
+    char device_kind[128];
     char log[16384];
 } g_tpu;
 
@@ -817,6 +831,9 @@ static void pt_reset_unlocked(void) {
     g_tpu.coord_host[0] = '\0';
     g_tpu.coord_port = 0;
     g_tpu.library_path[0] = '\0';
+    g_tpu.platform_name[0] = '\0';
+    g_tpu.platform_version[0] = '\0';
+    g_tpu.device_kind[0] = '\0';
 }
 
 static int pt_load_libtpu(void) {
@@ -1080,7 +1097,12 @@ PtStatus pt_open_distributed(const PtDistributedConfig *dist, PtDeviceInfo *info
     if (g_tpu.num_devices == 0) g_tpu.num_devices = aa.num_addressable_devices;
     g_tpu.ready = 1;
 
-    pt_fill_info(info);
+    PtDeviceInfo local_info;
+    pt_fill_info(&local_info);
+    snprintf(g_tpu.platform_name, sizeof g_tpu.platform_name, "%s", local_info.platform_name);
+    snprintf(g_tpu.platform_version, sizeof g_tpu.platform_version, "%s", local_info.platform_version);
+    snprintf(g_tpu.device_kind, sizeof g_tpu.device_kind, "%s", local_info.device_kind);
+    if (info) *info = local_info;
     return PT_OK;
 }
 
@@ -1579,6 +1601,469 @@ PtStatus pt_upload_sharded(size_t num_devices, const void *const *host_shards,
     return pt_upload_sharded_with_layout(num_devices, host_shards, dtype, dims, num_dims, NULL, out);
 }
 
+/* ---- SYB-07 (`psionic#1286`): PSKCACH1 Authenticated PJRT Binary Cache & Low-RAM Compile Guard ---- */
+
+#define PT_KC_HDR_PLAIN    104u
+#define PT_KC_HDR_TOTAL    136u
+#define PT_KC_BACKEND_TPU  3
+#define PT_KC_KIND_PJRT    4
+#define PT_KC_MAX_PAYLOAD  (536870912ULL)
+#define PT_MB_LOW_RAM_BYTES  (8589934592LL)
+#define PT_MB_MAX_HOST_BYTES (17592186044416LL)
+
+static pthread_mutex_t pt_kcache_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pt_compile_serial_mu = PTHREAD_MUTEX_INITIALIZER;
+static int      pt_g_last_cache_hit = 0;
+static double   pt_g_last_compile_ms = 0.0;
+static int      pt_g_last_compile_workers = 1;
+static uint32_t pt_g_kcache_tmp_seq = 0;
+
+int pt_last_kernel_cache_hit(void) {
+    pthread_mutex_lock(&pt_kcache_mu);
+    int v = pt_g_last_cache_hit;
+    pthread_mutex_unlock(&pt_kcache_mu);
+    return v;
+}
+
+double pt_last_compile_ms(void) {
+    pthread_mutex_lock(&pt_kcache_mu);
+    double v = pt_g_last_compile_ms;
+    pthread_mutex_unlock(&pt_kcache_mu);
+    return v;
+}
+
+int pt_last_compile_workers(void) {
+    pthread_mutex_lock(&pt_kcache_mu);
+    int v = pt_g_last_compile_workers;
+    pthread_mutex_unlock(&pt_kcache_mu);
+    return v;
+}
+
+static void pt_record_compile_telemetry(int hit, double compile_ms, int workers) {
+    pthread_mutex_lock(&pt_kcache_mu);
+    pt_g_last_cache_hit = hit ? 1 : 0;
+    pt_g_last_compile_ms = compile_ms >= 0.0 ? compile_ms : 0.0;
+    pt_g_last_compile_workers = workers >= 1 ? workers : 1;
+    pthread_mutex_unlock(&pt_kcache_mu);
+}
+
+static void pt_purge_compiler_arenas(void) {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#elif defined(__APPLE__)
+    (void)malloc_zone_pressure_relief(NULL, 0);
+#endif
+}
+
+static int pt_ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int64_t pt_parse_env_i64(const char *name, int64_t fallback) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *end = NULL;
+    long long parsed = strtoll(v, &end, 10);
+    return (end == v) ? fallback : (int64_t)parsed;
+}
+
+static int pt_kc_compute_workers(int *out_purge_arenas) {
+    int64_t avail_host = 16LL * 1073741824LL;
+    const char *ov = getenv("PSIONIC_HOST_HEADROOM_BYTES");
+    if (ov && ov[0]) {
+        avail_host = pt_parse_env_i64("PSIONIC_HOST_HEADROOM_BYTES", -1);
+    } else {
+#if defined(__linux__)
+        int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[1024];
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                const char *p = strstr(buf, "MemAvailable:");
+                if (p) {
+                    p += 13;
+                    while (*p == ' ' || *p == '\t') p++;
+                    long long kib = strtoll(p, NULL, 10);
+                    if (kib >= 0) avail_host = (int64_t)kib * 1024LL;
+                }
+            }
+        }
+#elif defined(__APPLE__)
+        uint64_t mem = 0;
+        size_t len = sizeof mem;
+        if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0 && mem > 0) {
+            avail_host = (int64_t)(mem / 2u);
+        }
+#endif
+    }
+    int req_w = (int)pt_parse_env_i64("PSIONIC_COMPILE_WORKERS", 0);
+    int base_w = (req_w <= 0) ? 4 : (req_w > 16 ? 16 : req_w);
+    if (avail_host < 0 || avail_host > PT_MB_MAX_HOST_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    if (avail_host < PT_MB_LOW_RAM_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    if (out_purge_arenas) *out_purge_arenas = (base_w == 1) ? 1 : 0;
+    return base_w;
+}
+
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    uint64_t total;
+    size_t   used;
+} PtSha256Ctx;
+
+static uint32_t pt_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void pt_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = pt_rotr32(w[i - 15], 7) ^ pt_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = pt_rotr32(w[i - 2], 17) ^ pt_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], gv = st[6], hv = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = pt_rotr32(e, 6) ^ pt_rotr32(e, 11) ^ pt_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & gv);
+        uint32_t t1 = hv + S1 + ch + k[i] + w[i];
+        uint32_t S0 = pt_rotr32(a, 2) ^ pt_rotr32(a, 13) ^ pt_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hv = gv; gv = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += gv; st[7] += hv;
+}
+
+static void pt_sha256_init(PtSha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u; ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu; ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->total = 0;
+    ctx->used = 0;
+}
+
+static void pt_sha256_update(PtSha256Ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total += (uint64_t)len;
+    if (ctx->used > 0) {
+        size_t take = 64u - ctx->used;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->used, p, take);
+        ctx->used += take;
+        p += take;
+        len -= take;
+        if (ctx->used == 64u) {
+            pt_sha256_block(ctx->h, ctx->buf);
+            ctx->used = 0;
+        }
+    }
+    while (len >= 64u) {
+        pt_sha256_block(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->used = len;
+    }
+}
+
+static void pt_sha256_final(PtSha256Ctx *ctx, uint8_t out[32]) {
+    uint8_t tail[128];
+    memset(tail, 0, sizeof tail);
+    if (ctx->used) memcpy(tail, ctx->buf, ctx->used);
+    tail[ctx->used] = 0x80u;
+    size_t blocks = (ctx->used + 1u + 8u <= 64u) ? 1u : 2u;
+    uint64_t bits = ctx->total * 8ULL;
+    size_t len_pos = blocks * 64u - 8u;
+    for (int i = 0; i < 8; i++) tail[len_pos + (size_t)i] = (uint8_t)(bits >> (56 - i * 8));
+    pt_sha256_block(ctx->h, tail);
+    if (blocks == 2u) pt_sha256_block(ctx->h, tail + 64u);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4 + 0] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)ctx->h[i];
+    }
+}
+
+static void pt_sha256_oneshot(const void *data, size_t len, uint8_t out[32]) {
+    PtSha256Ctx c;
+    pt_sha256_init(&c);
+    if (len > 0) pt_sha256_update(&c, data, len);
+    pt_sha256_final(&c, out);
+}
+
+static void pt_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t k0[64], pad[64], inner[32];
+    memset(k0, 0, sizeof k0);
+    if (key_len > 64u) pt_sha256_oneshot(key, key_len, k0);
+    else if (key_len > 0) memcpy(k0, key, key_len);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x36u;
+    PtSha256Ctx c;
+    pt_sha256_init(&c);
+    pt_sha256_update(&c, pad, 64u);
+    if (msg_len > 0) pt_sha256_update(&c, msg, msg_len);
+    pt_sha256_final(&c, inner);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5cu;
+    pt_sha256_init(&c);
+    pt_sha256_update(&c, pad, 64u);
+    pt_sha256_update(&c, inner, 32u);
+    pt_sha256_final(&c, out);
+}
+
+static void pt_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void pt_wr_u64_le(uint8_t *p, uint64_t v) {
+    pt_wr_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    pt_wr_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t pt_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t pt_rd_u64_le(const uint8_t *p) {
+    return (uint64_t)pt_rd_u32_le(p) | ((uint64_t)pt_rd_u32_le(p + 4) << 32);
+}
+
+static void pt_sha256_feed_lp(PtSha256Ctx *ctx, const void *data, size_t len) {
+    uint8_t lp[4];
+    pt_wr_u32_le(lp, (uint32_t)len);
+    pt_sha256_update(ctx, lp, 4u);
+    if (len > 0) pt_sha256_update(ctx, data, len);
+}
+
+static void pt_kc_derive_key(const char *compiler_id, const uint8_t mlir_sha[32],
+                             const char *topo_desc, const char *abi_fp,
+                             const char *plugin_tag, const uint8_t *opts_proto, size_t opts_len,
+                             uint8_t out_key32[32], char out_hex64[65]) {
+    uint8_t dom[23];
+    memcpy(dom, "psionic.kcache.key.v1", 21u);
+    dom[21] = 0;
+    dom[22] = (uint8_t)PT_KC_BACKEND_TPU;
+    PtSha256Ctx ctx;
+    pt_sha256_init(&ctx);
+    pt_sha256_update(&ctx, dom, 23u);
+    pt_sha256_feed_lp(&ctx, compiler_id, strlen(compiler_id));
+    pt_sha256_update(&ctx, mlir_sha, 32u);
+    pt_sha256_feed_lp(&ctx, topo_desc, strlen(topo_desc));
+    pt_sha256_feed_lp(&ctx, abi_fp, strlen(abi_fp));
+    pt_sha256_feed_lp(&ctx, plugin_tag, strlen(plugin_tag));
+    pt_sha256_feed_lp(&ctx, opts_proto, opts_len);
+    pt_sha256_final(&ctx, out_key32);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex64[i * 2]     = hex[out_key32[i] >> 4];
+        out_hex64[i * 2 + 1] = hex[out_key32[i] & 15u];
+    }
+    out_hex64[64] = '\0';
+}
+
+static void pt_kc_header_mac(const uint8_t key32[32], const uint8_t hdr104[PT_KC_HDR_PLAIN], uint8_t out_mac32[32]) {
+    uint8_t msg[22u + PT_KC_HDR_PLAIN];
+    memcpy(msg, "psionic.kcache.hdr.v1", 21u);
+    msg[21] = 0;
+    memcpy(msg + 22u, hdr104, PT_KC_HDR_PLAIN);
+    pt_hmac_sha256(key32, 32u, msg, sizeof msg, out_mac32);
+}
+
+static void pt_kc_seal_header(uint32_t arch_code, uint64_t driver_stamp, uint64_t payload_bytes,
+                              const uint8_t key32[32], const uint8_t payload_sha[32],
+                              uint8_t out_hdr136[PT_KC_HDR_TOTAL]) {
+    memset(out_hdr136, 0, PT_KC_HDR_PLAIN);
+    memcpy(out_hdr136, "PSKCACH1", 8u);
+    pt_wr_u32_le(out_hdr136 + 8,  1u);
+    pt_wr_u32_le(out_hdr136 + 12, (uint32_t)PT_KC_BACKEND_TPU);
+    pt_wr_u32_le(out_hdr136 + 16, (uint32_t)PT_KC_KIND_PJRT);
+    pt_wr_u32_le(out_hdr136 + 20, arch_code);
+    pt_wr_u64_le(out_hdr136 + 24, driver_stamp);
+    pt_wr_u64_le(out_hdr136 + 32, payload_bytes);
+    memcpy(out_hdr136 + 40, key32, 32u);
+    memcpy(out_hdr136 + 72, payload_sha, 32u);
+    pt_kc_header_mac(key32, out_hdr136, out_hdr136 + PT_KC_HDR_PLAIN);
+}
+
+static int pt_kc_verify_entry(uint32_t expected_arch, uint64_t expected_driver, const uint8_t expected_key32[32],
+                              const uint8_t hdr136[PT_KC_HDR_TOTAL], uint64_t actual_bytes,
+                              const uint8_t actual_sha[32]) {
+    if (expected_arch == 0 || expected_driver == 0) return 0;
+    if (memcmp(hdr136, "PSKCACH1", 8u) != 0) return 0;
+    if (pt_rd_u32_le(hdr136 + 8)  != 1u ||
+        pt_rd_u32_le(hdr136 + 12) != (uint32_t)PT_KC_BACKEND_TPU ||
+        pt_rd_u32_le(hdr136 + 16) != (uint32_t)PT_KC_KIND_PJRT ||
+        pt_rd_u32_le(hdr136 + 20) != expected_arch ||
+        pt_rd_u64_le(hdr136 + 24) != expected_driver) {
+        return 0;
+    }
+    uint64_t pbytes = pt_rd_u64_le(hdr136 + 32);
+    if (pbytes == 0 || pbytes > PT_KC_MAX_PAYLOAD || pbytes != actual_bytes) return 0;
+    uint8_t want_mac[32];
+    pt_kc_header_mac(expected_key32, hdr136, want_mac);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        diff |= hdr136[40 + i] ^ expected_key32[i];
+        diff |= hdr136[72 + i] ^ actual_sha[i];
+        diff |= hdr136[104 + i] ^ want_mac[i];
+    }
+    return diff == 0 ? 1 : 0;
+}
+
+static int pt_kc_mkdir_p_0700(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    char tmp[576];
+    int n = snprintf(tmp, sizeof tmp, "%s", dir);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; (void)mkdir(tmp, 0700); *p = '/'; }
+    }
+    if (mkdir(tmp, 0700) == 0) {
+        (void)chmod(tmp, 0700);
+        return 1;
+    }
+    struct stat st;
+    return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+static int pt_kc_cache_dir(char *out, size_t cap) {
+    const char *kc = getenv("PSIONIC_KERNEL_CACHE");
+    if (kc && kc[0] && (strcmp(kc, "0") == 0 || pt_ascii_ieq(kc, "false") ||
+                        pt_ascii_ieq(kc, "no") || pt_ascii_ieq(kc, "off"))) {
+        return 0;
+    }
+    const char *dir = getenv("PSIONIC_KERNEL_CACHE_DIR");
+    if (dir && dir[0]) {
+        int n = snprintf(out, cap, "%s", dir);
+        if (n <= 0 || (size_t)n >= cap) return 0;
+        return pt_kc_mkdir_p_0700(out);
+    }
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
+    int n = snprintf(out, cap, "%s/.openagents/cache/psionic-kernels", home);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    return pt_kc_mkdir_p_0700(out);
+}
+
+static uint64_t pt_fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static int pt_kc_can_serialize(void) {
+    return g_tpu.api &&
+           PT_API_HAS(g_tpu.api, PJRT_LoadedExecutable_GetExecutable) &&
+           PT_API_HAS(g_tpu.api, PJRT_Executable_Serialize) &&
+           PT_API_HAS(g_tpu.api, PJRT_Executable_Destroy) &&
+           PT_API_HAS(g_tpu.api, PJRT_Executable_DeserializeAndLoad);
+}
+
+static uint8_t *pt_kc_read_verified(const char *path, uint32_t expected_arch, uint64_t expected_drv,
+                                    const uint8_t expected_key32[32], size_t *out_len) {
+    if (out_len) *out_len = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= (off_t)PT_KC_HDR_TOTAL ||
+        (uint64_t)(st.st_size - (off_t)PT_KC_HDR_TOTAL) > PT_KC_MAX_PAYLOAD) {
+        close(fd);
+        return NULL;
+    }
+    size_t total = (size_t)st.st_size;
+    uint8_t *blob = (uint8_t *)malloc(total);
+    if (!blob) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < total) {
+        ssize_t r = read(fd, blob + got, total - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != total) { free(blob); return NULL; }
+    size_t plen = total - PT_KC_HDR_TOTAL;
+    uint8_t psha[32];
+    pt_sha256_oneshot(blob + PT_KC_HDR_TOTAL, plen, psha);
+    if (!pt_kc_verify_entry(expected_arch, expected_drv, expected_key32, blob, (uint64_t)plen, psha)) {
+        free(blob);
+        return NULL;
+    }
+    uint8_t *payload = (uint8_t *)malloc(plen);
+    if (!payload) { free(blob); return NULL; }
+    memcpy(payload, blob + PT_KC_HDR_TOTAL, plen);
+    free(blob);
+    if (out_len) *out_len = plen;
+    return payload;
+}
+
+static void pt_kc_write_atomic(const char *path, uint32_t arch_code, uint64_t driver_stamp,
+                               const uint8_t key32[32], const uint8_t *payload, size_t plen) {
+    if (!path || !path[0] || !payload || plen == 0 || (uint64_t)plen > PT_KC_MAX_PAYLOAD) return;
+    uint8_t psha[32], hdr[PT_KC_HDR_TOTAL];
+    pt_sha256_oneshot(payload, plen, psha);
+    pt_kc_seal_header(arch_code, driver_stamp, (uint64_t)plen, key32, psha, hdr);
+
+    uint32_t seq = __atomic_add_fetch(&pt_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    char tmp[832];
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%u", path, (int)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    int ok = 1;
+    size_t hw = 0;
+    while (hw < PT_KC_HDR_TOTAL) {
+        ssize_t w = write(fd, hdr + hw, PT_KC_HDR_TOTAL - hw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        hw += (size_t)w;
+    }
+    size_t pw = 0;
+    while (ok && pw < plen) {
+        ssize_t w = write(fd, payload + pw, plen - pw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        pw += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
 PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
                          const uint8_t *compile_options, size_t compile_options_len,
                          PtExecutable *out_exec, double *seconds) {
@@ -1604,10 +2089,81 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
         compile_options_len = default_opts_len;
     }
 
+    int purge_arenas = 0;
+    int workers = pt_kc_compute_workers(&purge_arenas);
     double began = pt_seconds();
 
+    char cache_path[768] = "";
+    uint8_t key32[32];
+    uint32_t arch_code = (uint32_t)(((g_tpu.num_devices & 0xFFFFu) << 16) |
+                                    (g_tpu.num_addressable_devices & 0xFFFFu));
+    if (arch_code == 0) arch_code = 1u;
+    uint64_t drv_stamp = 1ULL;
+    int use_cache = 0;
+
+    if (pt_kc_can_serialize() && compile_options_len <= 4608u) {
+        char dir[512];
+        if (pt_kc_cache_dir(dir, sizeof dir)) {
+            const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
+            if (!cid || !cid[0]) cid = "coax0-0.53.0";
+            char topo_desc[224], abi_fp[256], plugin_tag[128];
+            snprintf(topo_desc, sizeof topo_desc, "kind=%.96s;global=%zu;local=%zu;proc=%d/%d",
+                     g_tpu.device_kind[0] ? g_tpu.device_kind : "tpu",
+                     g_tpu.num_devices, g_tpu.num_addressable_devices,
+                     g_tpu.node_id, g_tpu.num_nodes);
+            const char *abi_ov = getenv("PSIONIC_TPU_ABI_FINGERPRINT");
+            if (abi_ov && abi_ov[0]) {
+                snprintf(abi_fp, sizeof abi_fp, "%.240s", abi_ov);
+            } else {
+                struct stat lst;
+                unsigned long long lsz = 0, lmtime = 0;
+                if (g_tpu.library_path[0] && stat(g_tpu.library_path, &lst) == 0) {
+                    lsz = (unsigned long long)lst.st_size;
+                    lmtime = (unsigned long long)lst.st_mtime;
+                }
+                snprintf(abi_fp, sizeof abi_fp, "pjrt_%d_%d;plat=%.32s;ver=%.96s;lib=%llu_%llu",
+                         g_tpu.api->pjrt_api_version.major_version,
+                         g_tpu.api->pjrt_api_version.minor_version,
+                         g_tpu.platform_name[0] ? g_tpu.platform_name : "tpu",
+                         g_tpu.platform_version[0] ? g_tpu.platform_version : "0",
+                         lsz, lmtime);
+            }
+            snprintf(plugin_tag, sizeof plugin_tag, "%.120s",
+                     g_tpu.platform_version[0] ? g_tpu.platform_version : "pjrt");
+            drv_stamp = pt_fnv1a64(abi_fp);
+            uint8_t mlir_sha[32];
+            pt_sha256_oneshot(mlir_code, mlir_len, mlir_sha);
+            char hex64[65];
+            pt_kc_derive_key(cid, mlir_sha, topo_desc, abi_fp, plugin_tag,
+                             compile_options, compile_options_len, key32, hex64);
+            int pn = snprintf(cache_path, sizeof cache_path, "%s/tpu-%s.pskc", dir, hex64);
+            if (pn > 0 && (size_t)pn < sizeof cache_path) use_cache = 1;
+        }
+    }
+
+    if (use_cache) {
+        size_t ser_len = 0;
+        uint8_t *ser_bytes = pt_kc_read_verified(cache_path, arch_code, drv_stamp, key32, &ser_len);
+        if (ser_bytes) {
+            PtExecutable loaded = NULL;
+            if (pt_executable_deserialize_and_load(ser_bytes, ser_len, &loaded, NULL) == PT_OK && loaded) {
+                free(ser_bytes);
+                double elapsed_s = pt_seconds() - began;
+                pt_record_compile_telemetry(1, elapsed_s * 1000.0, workers);
+                if (seconds) *seconds = elapsed_s;
+                *out_exec = loaded;
+                return PT_OK;
+            }
+            free(ser_bytes);
+        }
+    }
+
+    if (workers <= 1) pthread_mutex_lock(&pt_compile_serial_mu);
     char *code_copy = (char *)malloc(mlir_len + 1);
-    if (!code_copy) return PT_MEMORY;
+    if (!code_copy) {
+        if (workers <= 1) pthread_mutex_unlock(&pt_compile_serial_mu);
+        return PT_MEMORY;
+    }
     memcpy(code_copy, mlir_code, mlir_len);
     code_copy[mlir_len] = '\0';
 
@@ -1629,12 +2185,29 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
 
     PtStatus st = pt_consume_error(g_tpu.api->PJRT_Client_Compile(&ca), "PJRT_Client_Compile", PT_COMPILE);
     free(code_copy);
-    if (seconds) *seconds = pt_seconds() - began;
-    if (st != PT_OK) return st;
-    if (!ca.executable) {
-        pt_note("PJRT_Client_Compile returned NULL executable");
-        return PT_COMPILE;
+    if (st != PT_OK || !ca.executable) {
+        if (workers <= 1) pthread_mutex_unlock(&pt_compile_serial_mu);
+        if (seconds) *seconds = pt_seconds() - began;
+        if (st == PT_OK) {
+            pt_note("PJRT_Client_Compile returned NULL executable");
+            return PT_COMPILE;
+        }
+        return st;
     }
+    if (use_cache) {
+        uint8_t *ser_out = NULL;
+        size_t ser_sz = 0;
+        if (pt_executable_serialize(ca.executable, &ser_out, &ser_sz) == PT_OK && ser_out && ser_sz > 0) {
+            pt_kc_write_atomic(cache_path, arch_code, drv_stamp, key32, ser_out, ser_sz);
+            free(ser_out);
+        }
+    }
+    if (workers <= 1) pthread_mutex_unlock(&pt_compile_serial_mu);
+    if (purge_arenas) pt_purge_compiler_arenas();
+
+    double elapsed_s = pt_seconds() - began;
+    pt_record_compile_telemetry(0, elapsed_s * 1000.0, workers);
+    if (seconds) *seconds = elapsed_s;
     *out_exec = ca.executable;
     return PT_OK;
 }

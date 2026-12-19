@@ -1,0 +1,204 @@
+// Authority host memory headroom & low-RAM compile-worker throttle policy
+// (Issue #1286 / SYB-07).
+//
+// Computes post-inference host RAM headroom (subtracting both Host_inf and
+// Device_inf on unified-memory machines, and Host_inf only on discrete GPUs/TPUs)
+// and enforces an un-bypassable 1-worker sequential shader/NVRTC/XLA compile
+// cap + transient arena purge whenever remaining headroom is < 8 GiB.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/memory-budget.coax --library
+//   ./coax/bin/coax mutate psionic/lib/memory-budget.coax --changed origin/main --jobs 4
+#authority;
+
+MB_MIB :: 1048576;
+MB_GIB :: 1073741824;
+MB_LOW_RAM_HEADROOM_BYTES :: 8589934592; // 8 GiB
+MB_MAX_HOST_BYTES         :: 17592186044416; // 16 TiB
+
+MB_DEFAULT_COMPILE_WORKERS :: 4;
+MB_MAX_COMPILE_WORKERS     :: 16;
+
+MbCompilePlan :: struct {
+    ok: bool;
+    workers: int;
+    low_ram_throttled: bool;
+    purge_arenas: bool;
+    headroom_bytes: int;
+}
+
+mb_refuse_headroom :: () -> int
+    #pure
+    #refusal_only
+    #ensures(result == -1)
+{
+    return -1;
+}
+
+mb_refuse_plan :: () -> MbCompilePlan
+    #pure
+    #refusal_only
+    #ensures(!result.ok && result.workers == 1 && result.low_ram_throttled && result.purge_arenas && result.headroom_bytes == 0)
+{
+    return MbCompilePlan.{
+        ok = false,
+        workers = 1,
+        low_ram_throttled = true,
+        purge_arenas = true,
+        headroom_bytes = 0
+    };
+}
+
+mb_normalize_workers :: (requested_workers: int) -> int
+    #export_c
+    #pure
+    #ensures(result >= 1 && result <= MB_MAX_COMPILE_WORKERS)
+{
+    if requested_workers <= 0 { return MB_DEFAULT_COMPILE_WORKERS; }
+    if requested_workers > MB_MAX_COMPILE_WORKERS { return MB_MAX_COMPILE_WORKERS; } // mutant: equivalent (at requested_workers == 16 both branches return 16)
+    return requested_workers;
+}
+
+mb_effective_headroom_bytes :: (
+    avail_host_bytes: int,
+    planned_host_inf_bytes: int,
+    planned_dev_inf_bytes: int,
+    is_unified_memory: bool
+) -> int
+    #export_c
+    #effects(computes, traps)
+    #ensures(result >= -1 && result <= MB_MAX_HOST_BYTES)
+{
+    if avail_host_bytes < 0 || avail_host_bytes > MB_MAX_HOST_BYTES ||
+       planned_host_inf_bytes < 0 || planned_host_inf_bytes > MB_MAX_HOST_BYTES ||
+       planned_dev_inf_bytes < 0 || planned_dev_inf_bytes > MB_MAX_HOST_BYTES {
+        return mb_refuse_headroom();
+    }
+    committed := planned_host_inf_bytes + (ifx is_unified_memory then planned_dev_inf_bytes else 0);
+    if avail_host_bytes <= committed { // mutant: equivalent (at avail_host_bytes == committed subtraction also yields 0)
+        return 0;
+    }
+    return avail_host_bytes - committed;
+}
+
+mb_plan_compile_workers :: (
+    avail_host_bytes: int,
+    planned_host_inf_bytes: int,
+    planned_dev_inf_bytes: int,
+    is_unified_memory: bool,
+    requested_workers: int
+) -> MbCompilePlan
+    #export_c
+    #effects(computes, traps)
+    #ensures(result.workers >= 1 && result.workers <= MB_MAX_COMPILE_WORKERS)
+    #ensures((result.ok && result.headroom_bytes >= MB_LOW_RAM_HEADROOM_BYTES) || (result.workers == 1 && result.low_ram_throttled && result.purge_arenas))
+{
+    headroom := mb_effective_headroom_bytes(
+        avail_host_bytes,
+        planned_host_inf_bytes,
+        planned_dev_inf_bytes,
+        is_unified_memory
+    );
+    if headroom < 0 {
+        return mb_refuse_plan();
+    }
+    base_workers := mb_normalize_workers(requested_workers);
+    if headroom < MB_LOW_RAM_HEADROOM_BYTES {
+        return MbCompilePlan.{
+            ok = true,
+            workers = 1,
+            low_ram_throttled = true,
+            purge_arenas = true,
+            headroom_bytes = headroom
+        };
+    }
+    return MbCompilePlan.{
+        ok = true,
+        workers = base_workers,
+        low_ram_throttled = false,
+        purge_arenas = base_workers == 1,
+        headroom_bytes = headroom
+    };
+}
+
+// --- Tests & #forall properties ---------------------------------------------
+
+#test "mb_normalize_workers defaults non-positive to 4 and clamps above 16" {
+    #assert mb_normalize_workers(-3) == 4;
+    #assert mb_normalize_workers(0) == 4;
+    #assert mb_normalize_workers(1) == 1;
+    #assert mb_normalize_workers(2) == 2;
+    #assert mb_normalize_workers(4) == 4;
+    #assert mb_normalize_workers(15) == 15;
+    #assert mb_normalize_workers(16) == 16;
+    #assert mb_normalize_workers(17) == 16;
+    #assert mb_normalize_workers(64) == 16;
+}
+
+#test "mb_effective_headroom_bytes charges Device_inf on UMA only and validates bounds" {
+    //UMA subtracts both Host_inf and Device_inf; discrete subtracts Host_inf only.
+    #assert mb_effective_headroom_bytes(32 * MB_GIB, 2 * MB_GIB, 24 * MB_GIB, true) == 6 * MB_GIB;
+    #assert mb_effective_headroom_bytes(32 * MB_GIB, 2 * MB_GIB, 24 * MB_GIB, false) == 30 * MB_GIB;
+
+    // Saturated headroom clamps cleanly at 0 without underflow.
+    #assert mb_effective_headroom_bytes(20 * MB_GIB, 4 * MB_GIB, 20 * MB_GIB, true) == 0;
+    #assert mb_effective_headroom_bytes(24 * MB_GIB, 4 * MB_GIB, 20 * MB_GIB, true) == 0;
+    #assert mb_effective_headroom_bytes(0, 0, 0, true) == 0;
+    #assert mb_effective_headroom_bytes(MB_MAX_HOST_BYTES, 0, 0, false) == MB_MAX_HOST_BYTES;
+    #assert mb_effective_headroom_bytes(MB_MAX_HOST_BYTES, MB_MAX_HOST_BYTES, MB_MAX_HOST_BYTES, true) == 0;
+
+    // Out-of-bounds inputs refuse with -1.
+    #assert mb_effective_headroom_bytes(-1, 0, 0, false) == -1;
+    #assert mb_effective_headroom_bytes(MB_MAX_HOST_BYTES + 1, 0, 0, false) == -1;
+    #assert mb_effective_headroom_bytes(16 * MB_GIB, -1, 0, false) == -1;
+    #assert mb_effective_headroom_bytes(16 * MB_GIB, MB_MAX_HOST_BYTES + 1, 0, false) == -1;
+    #assert mb_effective_headroom_bytes(16 * MB_GIB, 0, -1, true) == -1;
+    #assert mb_effective_headroom_bytes(16 * MB_GIB, 0, MB_MAX_HOST_BYTES + 1, true) == -1;
+}
+
+#test "mb_plan_compile_workers enforces < 8 GiB 1-worker throttle + arena purge boundary" {
+    // Exact 8 GiB - 1 byte headroom -> forced 1 worker + throttled + purge_arenas even if caller asked for 8 workers.
+    lo := mb_plan_compile_workers(MB_LOW_RAM_HEADROOM_BYTES - 1, 0, 0, true, 8);
+    #assert lo.ok && lo.workers == 1 && lo.low_ram_throttled && lo.purge_arenas;
+    #assert lo.headroom_bytes == MB_LOW_RAM_HEADROOM_BYTES - 1;
+
+    // Exact 8 GiB headroom -> unthrottled, honors requested workers.
+    hi := mb_plan_compile_workers(MB_LOW_RAM_HEADROOM_BYTES, 0, 0, true, 8);
+    #assert hi.ok && hi.workers == 8 && !hi.low_ram_throttled && !hi.purge_arenas;
+    #assert hi.headroom_bytes == MB_LOW_RAM_HEADROOM_BYTES;
+
+    // Default workers (0 -> 4) when headroom >= 8 GiB.
+    def := mb_plan_compile_workers(16 * MB_GIB, 0, 0, false, 0);
+    #assert def.ok && def.workers == 4 && !def.low_ram_throttled && !def.purge_arenas;
+
+    // Explicit 1-worker request above 8 GiB still purges arenas cleanly without marking low_ram_throttled.
+    one := mb_plan_compile_workers(16 * MB_GIB, 0, 0, false, 1);
+    #assert one.ok && one.workers == 1 && !one.low_ram_throttled && one.purge_arenas;
+
+    // 32 GiB UMA laptop loading 22 GiB PQ4A + 3 GiB Host/KV -> 7 GiB headroom -> throttles to 1 worker!
+    uma32 := mb_plan_compile_workers(32 * MB_GIB, 3 * MB_GIB, 22 * MB_GIB, true, 0);
+    #assert uma32.ok && uma32.workers == 1 && uma32.low_ram_throttled && uma32.purge_arenas && uma32.headroom_bytes == 7 * MB_GIB;
+
+    // Same 32 GiB host RAM with discrete 24 GiB GPU -> 29 GiB host headroom -> 4 workers!
+    disc32 := mb_plan_compile_workers(32 * MB_GIB, 3 * MB_GIB, 22 * MB_GIB, false, 0);
+    #assert disc32.ok && disc32.workers == 4 && !disc32.low_ram_throttled && !disc32.purge_arenas && disc32.headroom_bytes == 29 * MB_GIB;
+
+    // Malformed inputs fail closed to 1 worker + purge_arenas.
+    bad := mb_plan_compile_workers(-1, 0, 0, true, 8);
+    #assert !bad.ok && bad.workers == 1 && bad.low_ram_throttled && bad.purge_arenas && bad.headroom_bytes == 0;
+    #assert mb_refuse_headroom() == -1;
+    ref_p := mb_refuse_plan();
+    #assert !ref_p.ok && ref_p.workers == 1;
+}
+
+#forall "compile worker plan never exceeds 1 worker below 8 GiB headroom" a_gb: 0..<24, d_gb: 0..<16, uma_i: 0..<2, req_w: 0..<6 {
+    uma := uma_i == 1;
+    p := mb_plan_compile_workers(a_gb * MB_GIB, 2 * MB_GIB, d_gb * MB_GIB, uma, req_w * 2);
+    #assert p.ok;
+    #assert p.workers >= 1 && p.workers <= MB_MAX_COMPILE_WORKERS;
+    if p.headroom_bytes < MB_LOW_RAM_HEADROOM_BYTES {
+        #assert p.workers == 1 && p.low_ram_throttled && p.purge_arenas;
+    } else {
+        #assert !p.low_ram_throttled;
+    }
+}

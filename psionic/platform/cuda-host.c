@@ -28,9 +28,18 @@ static double pc_now(void) {
 }
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#include <sys/sysctl.h>
+#endif
 static void *pc_lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 static void *pc_lib_symbol(void *lib, const char *name) { return dlsym(lib, name); }
 static void pc_lib_close(void *lib) { if (lib) dlclose(lib); }
@@ -180,6 +189,7 @@ static struct {
     int (*nvrtcGetProgramLogSize)(void *, size_t *);
     int (*nvrtcGetProgramLog)(void *, char *);
     int (*nvrtcDestroyProgram)(void **);
+    int (*nvrtcVersion)(int *, int *);
 } g;
 
 static void note(const char *fmt, ...) {
@@ -331,6 +341,7 @@ static int load_nvrtc(void) {
     LOAD(g.nvrtc, nvrtcGetProgramLogSize, "nvrtcGetProgramLogSize");
     LOAD(g.nvrtc, nvrtcGetProgramLog, "nvrtcGetProgramLog");
     LOAD(g.nvrtc, nvrtcDestroyProgram, "nvrtcDestroyProgram");
+    *(void **)&g.nvrtcVersion = pc_lib_symbol(g.nvrtc, "nvrtcVersion");
     return 1;
 }
 
@@ -635,36 +646,183 @@ int pc_has_nvrtc(void) {
     return load_nvrtc();
 }
 
-static void pc_hash128(const char *data, size_t len, uint64_t *h1, uint64_t *h2) {
-    uint64_t a = 14695981039346656037ULL, b = 0x9e3779b97f4a7c15ULL;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = (uint8_t)data[i];
-        a ^= c; a *= 1099511628211ULL;
-        b ^= (uint64_t)c + (i * 0x517cc1b727220a95ULL);
-        b = (b << 27) | (b >> 37);
-        b *= 0x2545f4914f6cdd1dULL;
+/* ---- SYB-07 (`psionic#1286`): PSKCACH1 Authenticated Binary Cache & Low-RAM Compile Guard ---- */
+
+#define PC_KC_HDR_PLAIN   104u
+#define PC_KC_HDR_TOTAL   136u
+#define PC_KC_BACKEND_CU  1
+#define PC_KC_KIND_PTX    1
+#define PC_KC_KIND_CUBIN  2
+#define PC_KC_MAX_PAYLOAD (536870912ULL)
+#define PC_MB_LOW_RAM_BYTES  (8589934592LL)
+#define PC_MB_MAX_HOST_BYTES (17592186044416LL)
+
+static int      pc_g_last_cache_hit = 0;
+static double   pc_g_last_compile_ms = 0.0;
+static int      pc_g_last_compile_workers = 1;
+static unsigned pc_g_kcache_tmp_seq = 0;
+#ifndef _WIN32
+static pthread_mutex_t pc_compile_serial_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+int pc_last_kernel_cache_hit(void) {
+    pc_cc_lock();
+    int v = pc_g_last_cache_hit;
+    pc_cc_unlock();
+    return v;
+}
+
+double pc_last_compile_ms(void) {
+    pc_cc_lock();
+    double v = pc_g_last_compile_ms;
+    pc_cc_unlock();
+    return v;
+}
+
+int pc_last_compile_workers(void) {
+    pc_cc_lock();
+    int v = pc_g_last_compile_workers;
+    pc_cc_unlock();
+    return v;
+}
+
+static void pc_record_compile_telemetry(int hit, double compile_ms, int workers) {
+    pc_cc_lock();
+    pc_g_last_cache_hit = hit ? 1 : 0;
+    pc_g_last_compile_ms = compile_ms >= 0.0 ? compile_ms : 0.0;
+    pc_g_last_compile_workers = workers >= 1 ? workers : 1;
+    pc_cc_unlock();
+}
+
+static void pc_compile_serial_enter(int workers) {
+#ifndef _WIN32
+    if (workers <= 1) pthread_mutex_lock(&pc_compile_serial_mu);
+#else
+    (void)workers;
+#endif
+}
+
+static void pc_compile_serial_leave(int workers) {
+#ifndef _WIN32
+    if (workers <= 1) pthread_mutex_unlock(&pc_compile_serial_mu);
+#else
+    (void)workers;
+#endif
+}
+
+static void pc_purge_compiler_arenas(void) {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#elif defined(__APPLE__)
+    (void)malloc_zone_pressure_relief(NULL, 0);
+#endif
+}
+
+static int64_t pc_parse_env_i64(const char *name, int64_t fallback) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *end = NULL;
+    long long parsed = strtoll(v, &end, 10);
+    return (end == v) ? fallback : (int64_t)parsed;
+}
+
+static int64_t pc_query_host_avail_ram(void) {
+    const char *ov = getenv("PSIONIC_HOST_HEADROOM_BYTES");
+    if (ov && ov[0]) return pc_parse_env_i64("PSIONIC_HOST_HEADROOM_BYTES", -1);
+#if defined(__linux__)
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[1024];
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            const char *p = strstr(buf, "MemAvailable:");
+            if (p) {
+                p += 13;
+                while (*p == ' ' || *p == '\t') p++;
+                long long kib = strtoll(p, NULL, 10);
+                if (kib >= 0) return (int64_t)kib * 1024LL;
+            }
+        }
     }
-    *h1 = a ^ (len * 0x94d049bb133111ebULL);
-    *h2 = b ^ (len * 0xbf58476d1ce4e5b9ULL);
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof mem;
+    if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0 && mem > 0) {
+        return (int64_t)(mem / 2u);
+    }
+#endif
+    return 16LL * 1073741824LL;
+}
+
+static int pc_kc_compute_workers(int *out_purge_arenas) {
+    int64_t avail_host = pc_query_host_avail_ram();
+    int64_t planned_dev = 0;
+    int is_uma = g.integrated ? 1 : 0;
+    const char *ov = getenv("PSIONIC_HOST_HEADROOM_BYTES");
+    if ((!ov || !ov[0]) && is_uma && g.ready && g.cuMemGetInfo) {
+        size_t free_b = 0, total_b = 0;
+        if (g.cuMemGetInfo(&free_b, &total_b) == 0 && total_b >= free_b) {
+            planned_dev = (int64_t)(total_b - free_b);
+        }
+    }
+    int req_w = (int)pc_parse_env_i64("PSIONIC_COMPILE_WORKERS", 0);
+    int base_w = (req_w <= 0) ? 4 : (req_w > 16 ? 16 : req_w);
+    if (avail_host < 0 || avail_host > PC_MB_MAX_HOST_BYTES ||
+        planned_dev < 0 || planned_dev > PC_MB_MAX_HOST_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    int64_t committed = is_uma ? planned_dev : 0;
+    int64_t headroom = (avail_host > committed) ? (avail_host - committed) : 0;
+    if (headroom < PC_MB_LOW_RAM_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    if (out_purge_arenas) *out_purge_arenas = (base_w == 1) ? 1 : 0;
+    return base_w;
 }
 
 static int pc_mkdir_one(const char *dir) {
 #ifdef _WIN32
     return CreateDirectoryA(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
 #else
-    return mkdir(dir, 0755) == 0 || (access(dir, F_OK) == 0);
+    if (mkdir(dir, 0700) == 0) {
+        (void)chmod(dir, 0700);
+        return 1;
+    }
+    struct stat st;
+    return (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 #endif
 }
 
-static int pc_cache_dir(char *dir, size_t cap) {
+static int pc_kc_is_disabled(void) {
+    const char *kc = getenv("PSIONIC_KERNEL_CACHE");
+    if (kc && *kc) {
+        if (strcmp(kc, "0") == 0 || pc_ascii_ieq(kc, "false") ||
+            pc_ascii_ieq(kc, "no") || pc_ascii_ieq(kc, "off")) {
+            return 1;
+        }
+        return 0;
+    }
     const char *off = getenv("PSIONIC_NO_PTX_CACHE");
-    if (off && *off && strcmp(off, "0") != 0) return 0;
-    const char *override = getenv("PSIONIC_PTX_CACHE");
+    return (off && *off && strcmp(off, "0") != 0) ? 1 : 0;
+}
+
+static int pc_cache_dir(char *dir, size_t cap) {
+    if (pc_kc_is_disabled()) return 0;
+    const char *override = getenv("PSIONIC_KERNEL_CACHE_DIR");
+    if (!override || !*override) override = getenv("PSIONIC_PTX_CACHE");
     if (override && *override) {
         int n = snprintf(dir, cap, "%s", override);
         if (n <= 0 || (size_t)n >= cap) return 0;
-        pc_mkdir_one(dir);
-        return 1;
+#ifndef _WIN32
+        for (char *p = dir + 1; *p; p++) {
+            if (*p == '/') { *p = '\0'; (void)mkdir(dir, 0700); *p = '/'; }
+        }
+#endif
+        return pc_mkdir_one(dir);
     }
 #ifdef _WIN32
     const char *home = getenv("USERPROFILE");
@@ -678,62 +836,9 @@ static int pc_cache_dir(char *dir, size_t cap) {
 #endif
     snprintf(dir, cap, "%s%c.openagents", home, sep); pc_mkdir_one(dir);
     snprintf(dir, cap, "%s%c.openagents%ccache", home, sep, sep); pc_mkdir_one(dir);
-    int n = snprintf(dir, cap, "%s%c.openagents%ccache%cpsionic", home, sep, sep, sep);
+    int n = snprintf(dir, cap, "%s%c.openagents%ccache%cpsionic-kernels", home, sep, sep, sep);
     if (n <= 0 || (size_t)n >= cap) return 0;
-    pc_mkdir_one(dir);
-    return 1;
-}
-
-static int pc_cache_path(const char *source, size_t length, char *out, size_t cap) {
-    char dir[3800];
-    if (!pc_cache_dir(dir, sizeof dir)) return 0;
-    uint64_t h1 = 0, h2 = 0;
-    pc_hash128(source, length, &h1, &h2);
-#ifdef _WIN32
-    const char sep = '\\';
-#else
-    const char sep = '/';
-#endif
-    int n = snprintf(out, cap, "%s%cptx-v2-%016llx%016llx-%zu-sm%d%d-d%d.ptx",
-                     dir, sep, (unsigned long long)h1, (unsigned long long)h2,
-                     length, g.major, g.minor, g.driver_version);
-    return n > 0 && (size_t)n < cap;
-}
-
-static char *pc_cache_read(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if (n <= 0 || n > (64L << 20) || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
-    char *buf = malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
-    fclose(f);
-    buf[n] = 0;
-    if (out_len) *out_len = (size_t)n;
-    return buf;
-}
-
-static void pc_cache_write(const char *path, const char *ptx, size_t ptx_size) {
-    char tmp[4200];
-#ifdef _WIN32
-    unsigned long pid = (unsigned long)GetCurrentProcessId();
-#else
-    unsigned long pid = (unsigned long)getpid();
-#endif
-    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu", path, pid);
-    if (n <= 0 || (size_t)n >= sizeof tmp) return;
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
-    size_t wrote = fwrite(ptx, 1, ptx_size, f);
-    int ok = (wrote == ptx_size) && (fclose(f) == 0);
-    if (!ok) { remove(tmp); return; }
-#ifdef _WIN32
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) remove(tmp);
-#else
-    if (rename(tmp, path) != 0) remove(tmp);
-#endif
+    return pc_mkdir_one(dir);
 }
 
 static uint16_t pc_rd_u16_le(const uint8_t *p) {
@@ -744,6 +849,14 @@ static uint32_t pc_rd_u32_le(const uint8_t *p) {
 }
 static uint64_t pc_rd_u64_le(const uint8_t *p) {
     return (uint64_t)pc_rd_u32_le(p) | ((uint64_t)pc_rd_u32_le(p + 4) << 32);
+}
+static void pc_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void pc_wr_u64_le(uint8_t *p, uint64_t v) {
+    pc_wr_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    pc_wr_u32_le(p + 4, (uint32_t)(v >> 32));
 }
 
 static uint32_t pc_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
@@ -784,33 +897,251 @@ static void pc_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     st[4] += e; st[5] += f; st[6] += gv; st[7] += hv;
 }
 
-static void pc_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
-    uint32_t st[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    size_t off = 0;
-    while (len - off >= 64) {
-        pc_sha256_block(st, data + off);
-        off += 64;
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    uint64_t total;
+    size_t   used;
+} PcSha256Ctx;
+
+static void pc_sha256_init(PcSha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u; ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu; ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->total = 0;
+    ctx->used = 0;
+}
+
+static void pc_sha256_update(PcSha256Ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total += (uint64_t)len;
+    if (ctx->used > 0) {
+        size_t take = 64u - ctx->used;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->used, p, take);
+        ctx->used += take;
+        p += take;
+        len -= take;
+        if (ctx->used == 64u) {
+            pc_sha256_block(ctx->h, ctx->buf);
+            ctx->used = 0;
+        }
     }
+    while (len >= 64u) {
+        pc_sha256_block(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->used = len;
+    }
+}
+
+static void pc_sha256_final(PcSha256Ctx *ctx, uint8_t out[32]) {
     uint8_t tail[128];
     memset(tail, 0, sizeof tail);
-    size_t rem = len - off;
-    if (rem) memcpy(tail, data + off, rem);
-    tail[rem] = 0x80u;
-    size_t blocks = (rem + 1 + 8 <= 64) ? 1u : 2u;
-    uint64_t bits = (uint64_t)len * 8ULL;
+    if (ctx->used) memcpy(tail, ctx->buf, ctx->used);
+    tail[ctx->used] = 0x80u;
+    size_t blocks = (ctx->used + 1u + 8u <= 64u) ? 1u : 2u;
+    uint64_t bits = ctx->total * 8ULL;
     size_t len_pos = blocks * 64u - 8u;
     for (int i = 0; i < 8; i++) tail[len_pos + (size_t)i] = (uint8_t)(bits >> (56 - i * 8));
-    pc_sha256_block(st, tail);
-    if (blocks == 2u) pc_sha256_block(st, tail + 64);
+    pc_sha256_block(ctx->h, tail);
+    if (blocks == 2u) pc_sha256_block(ctx->h, tail + 64u);
     for (int i = 0; i < 8; i++) {
-        out[i * 4 + 0] = (uint8_t)(st[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(st[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(st[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)st[i];
+        out[i * 4 + 0] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)ctx->h[i];
     }
+}
+
+static void pc_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    PcSha256Ctx c;
+    pc_sha256_init(&c);
+    if (len > 0) pc_sha256_update(&c, data, len);
+    pc_sha256_final(&c, out);
+}
+
+static void pc_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t k0[64], pad[64], inner[32];
+    memset(k0, 0, sizeof k0);
+    if (key_len > 64u) pc_sha256(key, key_len, k0);
+    else if (key_len > 0) memcpy(k0, key, key_len);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x36u;
+    PcSha256Ctx c;
+    pc_sha256_init(&c);
+    pc_sha256_update(&c, pad, 64u);
+    if (msg_len > 0) pc_sha256_update(&c, msg, msg_len);
+    pc_sha256_final(&c, inner);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5cu;
+    pc_sha256_init(&c);
+    pc_sha256_update(&c, pad, 64u);
+    pc_sha256_update(&c, inner, 32u);
+    pc_sha256_final(&c, out);
+}
+
+static void pc_sha256_feed_lp(PcSha256Ctx *ctx, const void *data, size_t len) {
+    uint8_t lp[4];
+    pc_wr_u32_le(lp, (uint32_t)len);
+    pc_sha256_update(ctx, lp, 4u);
+    if (len > 0) pc_sha256_update(ctx, data, len);
+}
+
+static void pc_kc_derive_key(const char *compiler_id, const uint8_t src_sha[32],
+                             const char *sm_arch, const char *drv_ver,
+                             const char *nvrtc_ver, const char *compile_flags,
+                             uint8_t out_key32[32], char out_hex64[65]) {
+    uint8_t dom[23];
+    memcpy(dom, "psionic.kcache.key.v1", 21u);
+    dom[21] = 0;
+    dom[22] = (uint8_t)PC_KC_BACKEND_CU;
+    PcSha256Ctx ctx;
+    pc_sha256_init(&ctx);
+    pc_sha256_update(&ctx, dom, 23u);
+    pc_sha256_feed_lp(&ctx, compiler_id, strlen(compiler_id));
+    pc_sha256_update(&ctx, src_sha, 32u);
+    pc_sha256_feed_lp(&ctx, sm_arch, strlen(sm_arch));
+    pc_sha256_feed_lp(&ctx, drv_ver, strlen(drv_ver));
+    pc_sha256_feed_lp(&ctx, nvrtc_ver, strlen(nvrtc_ver));
+    pc_sha256_feed_lp(&ctx, compile_flags, strlen(compile_flags));
+    pc_sha256_final(&ctx, out_key32);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex64[i * 2]     = hex[out_key32[i] >> 4];
+        out_hex64[i * 2 + 1] = hex[out_key32[i] & 15u];
+    }
+    out_hex64[64] = '\0';
+}
+
+static void pc_kc_header_mac(const uint8_t key32[32], const uint8_t hdr104[PC_KC_HDR_PLAIN], uint8_t out_mac32[32]) {
+    uint8_t msg[22u + PC_KC_HDR_PLAIN];
+    memcpy(msg, "psionic.kcache.hdr.v1", 21u);
+    msg[21] = 0;
+    memcpy(msg + 22u, hdr104, PC_KC_HDR_PLAIN);
+    pc_hmac_sha256(key32, 32u, msg, sizeof msg, out_mac32);
+}
+
+static void pc_kc_seal_header(uint32_t kind, uint32_t arch_code, uint64_t driver_stamp, uint64_t payload_bytes,
+                              const uint8_t key32[32], const uint8_t payload_sha[32],
+                              uint8_t out_hdr136[PC_KC_HDR_TOTAL]) {
+    memset(out_hdr136, 0, PC_KC_HDR_PLAIN);
+    memcpy(out_hdr136, "PSKCACH1", 8u);
+    pc_wr_u32_le(out_hdr136 + 8,  1u);
+    pc_wr_u32_le(out_hdr136 + 12, (uint32_t)PC_KC_BACKEND_CU);
+    pc_wr_u32_le(out_hdr136 + 16, kind);
+    pc_wr_u32_le(out_hdr136 + 20, arch_code);
+    pc_wr_u64_le(out_hdr136 + 24, driver_stamp);
+    pc_wr_u64_le(out_hdr136 + 32, payload_bytes);
+    memcpy(out_hdr136 + 40, key32, 32u);
+    memcpy(out_hdr136 + 72, payload_sha, 32u);
+    pc_kc_header_mac(key32, out_hdr136, out_hdr136 + PC_KC_HDR_PLAIN);
+}
+
+static int pc_kc_verify_entry(uint32_t expected_kind, uint32_t expected_arch, uint64_t expected_driver,
+                              const uint8_t expected_key32[32], const uint8_t hdr136[PC_KC_HDR_TOTAL],
+                              uint64_t actual_bytes, const uint8_t actual_sha[32]) {
+    if ((expected_kind != PC_KC_KIND_PTX && expected_kind != PC_KC_KIND_CUBIN) ||
+        expected_arch == 0 || expected_driver == 0) {
+        return 0;
+    }
+    if (memcmp(hdr136, "PSKCACH1", 8u) != 0) return 0;
+    if (pc_rd_u32_le(hdr136 + 8)  != 1u ||
+        pc_rd_u32_le(hdr136 + 12) != (uint32_t)PC_KC_BACKEND_CU ||
+        pc_rd_u32_le(hdr136 + 16) != expected_kind ||
+        pc_rd_u32_le(hdr136 + 20) != expected_arch ||
+        pc_rd_u64_le(hdr136 + 24) != expected_driver) {
+        return 0;
+    }
+    uint64_t pbytes = pc_rd_u64_le(hdr136 + 32);
+    if (pbytes == 0 || pbytes > PC_KC_MAX_PAYLOAD || pbytes != actual_bytes) return 0;
+    uint8_t want_mac[32];
+    pc_kc_header_mac(expected_key32, hdr136, want_mac);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        diff |= hdr136[40 + i] ^ expected_key32[i];
+        diff |= hdr136[72 + i] ^ actual_sha[i];
+        diff |= hdr136[104 + i] ^ want_mac[i];
+    }
+    return diff == 0 ? 1 : 0;
+}
+
+static uint8_t *pc_kc_read_verified(const char *path, uint32_t expected_kind, uint32_t expected_arch,
+                                    uint64_t expected_driver, const uint8_t expected_key32[32],
+                                    size_t *out_len) {
+    if (out_len) *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long total = ftell(f);
+    if (total <= (long)PC_KC_HDR_TOTAL || (uint64_t)(total - (long)PC_KC_HDR_TOTAL) > PC_KC_MAX_PAYLOAD ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t hdr[PC_KC_HDR_TOTAL];
+    if (fread(hdr, 1, PC_KC_HDR_TOTAL, f) != PC_KC_HDR_TOTAL) { fclose(f); return NULL; }
+    size_t plen = (size_t)(total - (long)PC_KC_HDR_TOTAL);
+    uint8_t *payload = (uint8_t *)malloc(plen + 1u);
+    if (!payload) { fclose(f); return NULL; }
+    if (fread(payload, 1, plen, f) != plen) { free(payload); fclose(f); return NULL; }
+    fclose(f);
+    payload[plen] = 0;
+    uint8_t psha[32];
+    pc_sha256(payload, plen, psha);
+    if (!pc_kc_verify_entry(expected_kind, expected_arch, expected_driver, expected_key32, hdr, (uint64_t)plen, psha)) {
+        free(payload);
+        return NULL;
+    }
+    if (out_len) *out_len = plen;
+    return payload;
+}
+
+static void pc_kc_write_atomic(const char *path, uint32_t kind, uint32_t arch_code, uint64_t driver_stamp,
+                               const uint8_t key32[32], const void *payload, size_t plen) {
+    if (!path || !path[0] || !payload || plen == 0 || (uint64_t)plen > PC_KC_MAX_PAYLOAD) return;
+    uint8_t psha[32], hdr[PC_KC_HDR_TOTAL];
+    pc_sha256((const uint8_t *)payload, plen, psha);
+    pc_kc_seal_header(kind, arch_code, driver_stamp, (uint64_t)plen, key32, psha, hdr);
+
+    char tmp[1024];
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    unsigned seq = (unsigned)InterlockedIncrement((volatile LONG *)&pc_g_kcache_tmp_seq);
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%u", path, pid, seq);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = (fwrite(hdr, 1, PC_KC_HDR_TOTAL, f) == PC_KC_HDR_TOTAL) &&
+             (fwrite(payload, 1, plen, f) == plen) &&
+             (fflush(f) == 0);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) remove(tmp);
+#else
+    unsigned long pid = (unsigned long)getpid();
+    unsigned seq = __atomic_add_fetch(&pc_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%u", path, pid, seq);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    int ok = 1;
+    size_t hw = 0;
+    while (hw < PC_KC_HDR_TOTAL) {
+        ssize_t w = write(fd, hdr + hw, PC_KC_HDR_TOTAL - hw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        hw += (size_t)w;
+    }
+    const uint8_t *p = (const uint8_t *)payload;
+    size_t pw = 0;
+    while (ok && pw < plen) {
+        ssize_t w = write(fd, p + pw, plen - pw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        pw += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+#endif
 }
 
 static int pc_is_raw_ptx(const uint8_t *bytes, size_t len) {
@@ -835,40 +1166,56 @@ static int pc_is_raw_ptx(const uint8_t *bytes, size_t len) {
             (bytes[i + 8] == ' ' || bytes[i + 8] == '\t'));
 }
 
-static int pc_cubin_cache_path(const uint8_t *ptx_bytes, size_t ptx_len, char *out, size_t cap) {
-    char dir[3800];
+static int pc_jit_cubin_cache_spec(const uint8_t *ptx_bytes, size_t ptx_len,
+                                   char *out_path, size_t cap, uint8_t out_key32[32],
+                                   uint32_t *out_arch, uint64_t *out_drv) {
+    char dir[768];
     if (!pc_cache_dir(dir, sizeof dir)) return 0;
-    uint8_t digest[32];
-    pc_sha256(ptx_bytes, ptx_len, digest);
-    char hex[33];
-    for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
+    const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
+    if (!cid || !cid[0]) cid = "coax0-0.53.0";
+    uint8_t ptx_sha[32];
+    pc_sha256(ptx_bytes, ptx_len, ptx_sha);
+    int sm = g.major * 10 + g.minor;
+    uint32_t arch_code = sm > 0 ? (uint32_t)sm : 1u;
+    uint64_t drv_stamp = ((uint64_t)(uint32_t)g.driver_version << 16) | 1ULL;
+    char sm_str[32], drv_str[48], hex64[65];
+    snprintf(sm_str, sizeof sm_str, "sm_%d%d", g.major, g.minor);
+    snprintf(drv_str, sizeof drv_str, "drv_%d", g.driver_version);
+    pc_kc_derive_key(cid, ptx_sha, sm_str, drv_str, "driver_ptx_link", "cuLinkAddData:ptx", out_key32, hex64);
+    *out_arch = arch_code;
+    *out_drv = drv_stamp;
 #ifdef _WIN32
     const char sep = '\\';
 #else
     const char sep = '/';
 #endif
-    int n = snprintf(out, cap, "%s%ccuda-mod-%s-sm%d%d.cubin", dir, sep, hex, g.major, g.minor);
+    int n = snprintf(out_path, cap, "%s%ccuda-jit-%s.pskc", dir, sep, hex64);
     return n > 0 && (size_t)n < cap;
 }
 
-/* Loads PTX via persistent disk CUBIN cache (`cuda-mod-<hash>-sm<XX>.cubin`) using
-   driver `cuLinkCreate` -> `cuLinkAddData(PTX)` -> `cuLinkComplete` so JIT fallback
-   only ever runs once per PTX hash + GPU architecture. */
-static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t ptx_len, int nul_terminated, PcModule *module) {
-    char cubin_file[4096];
-    int has_cubin_cache = pc_cubin_cache_path(ptx_bytes, ptx_len, cubin_file, sizeof cubin_file);
+/* Loads PTX via persistent authenticated PSKCACH1 CUBIN cache (`cuda-jit-<sha256>.pskc`)
+   using driver `cuLinkCreate` -> `cuLinkAddData(PTX)` -> `cuLinkComplete`. */
+static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t ptx_len, int nul_terminated,
+                                             PcModule *module, int *out_cache_hit) {
+    if (out_cache_hit) *out_cache_hit = 0;
+    char cubin_file[960];
+    uint8_t key32[32];
+    uint32_t arch_code = 0;
+    uint64_t drv_stamp = 0;
+    int has_cubin_cache = pc_jit_cubin_cache_spec(ptx_bytes, ptx_len, cubin_file, sizeof cubin_file,
+                                                  key32, &arch_code, &drv_stamp);
     if (has_cubin_cache) {
         size_t clen = 0;
-        char *cached = pc_cache_read(cubin_file, &clen);
+        uint8_t *cached = pc_kc_read_verified(cubin_file, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &clen);
         if (cached) {
             if (clen >= 4 && memcmp(cached, "\x7f" "ELF", 4) == 0 &&
                 g.cuModuleLoadDataEx(module, cached, 0, NULL, NULL) == 0) {
                 free(cached);
                 g.native_cubin_loads++;
+                if (out_cache_hit) *out_cache_hit = 1;
                 return PC_OK;
             }
             free(cached);
-            remove(cubin_file);
         }
     }
 
@@ -897,7 +1244,7 @@ static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t pt
                 size_t cubin_sz = 0;
                 if (g.cuLinkComplete(lstate, &cubin_out, &cubin_sz) == 0 && cubin_out && cubin_sz > 0) {
                     if (g.cuModuleLoadDataEx(module, cubin_out, 0, NULL, NULL) == 0) {
-                        pc_cache_write(cubin_file, (const char *)cubin_out, cubin_sz);
+                        pc_kc_write_atomic(cubin_file, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, cubin_out, cubin_sz);
                         g.cuLinkDestroy(lstate);
                         free(copy);
                         return PC_OK;
@@ -1036,11 +1383,13 @@ static PcStatus pc_load_ptxb_ex(const uint8_t *bytes, size_t length, PcModule *m
         CUresult cr = g.cuModuleLoadDataEx(module, img, 0, NULL, NULL);
         free(aligned_copy);
         if (cr == 0) {
+            double elapsed_s = pc_now() - began;
             if (!is_internal) {
                 g.native_cubin_loads++;
                 g.last_compiled_arch = (int)(device_sm * 10u);
+                pc_record_compile_telemetry(1, elapsed_s * 1000.0, 1);
             }
-            if (seconds) *seconds = pc_now() - began;
+            if (seconds) *seconds = elapsed_s;
             return PC_OK;
         }
         if (!found_ptx || pc_ptx_jit_disabled()) {
@@ -1073,9 +1422,14 @@ static PcStatus pc_load_ptxb_ex(const uint8_t *bytes, size_t length, PcModule *m
         }
     }
 
-    PcStatus s = pc_load_ptx_with_cubin_cache(bytes + ptx_off, (size_t)ptx_len, 1, module);
-    if (s == PC_OK && !is_internal) g.last_compiled_arch = (int)(best_ptx_sm * 10u);
-    if (seconds) *seconds = pc_now() - began;
+    int jit_hit = 0;
+    PcStatus s = pc_load_ptx_with_cubin_cache(bytes + ptx_off, (size_t)ptx_len, 1, module, &jit_hit);
+    double elapsed_s = pc_now() - began;
+    if (s == PC_OK && !is_internal) {
+        g.last_compiled_arch = (int)(best_ptx_sm * 10u);
+        pc_record_compile_telemetry(jit_hit, elapsed_s * 1000.0, 1);
+    }
+    if (seconds) *seconds = elapsed_s;
     return s;
 }
 
@@ -1105,14 +1459,22 @@ static int pc_parse_ptx_target_arch(const uint8_t *bytes, size_t len) {
 }
 
 static PcStatus pc_load_raw_ptx(const uint8_t *bytes, size_t length, PcModule *module, double began, double *seconds) {
+    int purge_arenas = 0;
+    int workers = pc_kc_compute_workers(&purge_arenas);
     int nul_term = (length > 0 && bytes[length - 1] == 0) ? 1 : 0;
     size_t plen = nul_term ? (length - 1) : length;
-    PcStatus s = pc_load_ptx_with_cubin_cache(bytes, plen, nul_term, module);
+    int jit_hit = 0;
+    pc_compile_serial_enter(workers);
+    PcStatus s = pc_load_ptx_with_cubin_cache(bytes, plen, nul_term, module, &jit_hit);
+    pc_compile_serial_leave(workers);
+    if (s == PC_OK && !jit_hit && purge_arenas) pc_purge_compiler_arenas();
+    double elapsed_s = pc_now() - began;
     if (s == PC_OK) {
         int targ = pc_parse_ptx_target_arch(bytes, plen);
         g.last_compiled_arch = targ > 0 ? targ : (g.major * 100 + g.minor * 10);
+        pc_record_compile_telemetry(jit_hit, elapsed_s * 1000.0, workers);
     }
-    if (seconds) *seconds = pc_now() - began;
+    if (seconds) *seconds = elapsed_s;
     return s;
 }
 
@@ -1136,48 +1498,105 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     /* 2.5 Raw ELF CUBIN image — zero PTX JIT. */
     if (length >= 4 && memcmp(bytes, "\x7f" "ELF", 4) == 0) {
         PcStatus cs = check(g.cuModuleLoadDataEx(module, bytes, 0, NULL, NULL), "cuModuleLoadDataEx (.cubin)");
+        double elapsed_s = pc_now() - began;
         if (cs == PC_OK) {
             g.native_cubin_loads++;
             g.last_compiled_arch = g.major * 100 + g.minor * 10;
+            pc_record_compile_telemetry(1, elapsed_s * 1000.0, 1);
         }
-        if (seconds) *seconds = pc_now() - began;
+        if (seconds) *seconds = elapsed_s;
         return cs;
     }
 
-    /* 3. Raw CUDA C source (.cu) — PTX disk cache + NVRTC fallback. */
+    /* 3. Raw CUDA C source (.cu) — PSKCACH1 CUBIN/PTX disk cache + NVRTC fallback. */
+    int purge_arenas = 0;
+    int workers = pc_kc_compute_workers(&purge_arenas);
     const char *source = (const char *)data;
     const char *prog_name = (name && *name) ? name : "module.cu";
-    char cache_file[4096];
-    int has_cache = pc_cache_path(source, length, cache_file, sizeof cache_file);
+    if (!pc_ptx_jit_disabled()) (void)load_nvrtc();
+    int nv_maj = 0, nv_min = 0;
+    if (g.nvrtc && g.nvrtcVersion) (void)g.nvrtcVersion(&nv_maj, &nv_min);
+
+    char arch[64], flags_str[192], sm_str[32], drv_str[48], nvrtc_str[48];
+    snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", g.major, g.minor);
+    snprintf(flags_str, sizeof flags_str, "%s --fmad=false --prec-div=true --prec-sqrt=true --ftz=false --std=c++17", arch);
+    snprintf(sm_str, sizeof sm_str, "sm_%d%d", g.major, g.minor);
+    snprintf(drv_str, sizeof drv_str, "drv_%d", g.driver_version);
+    snprintf(nvrtc_str, sizeof nvrtc_str, "nvrtc_%d_%d", nv_maj, nv_min);
+
+    int sm_val = g.major * 10 + g.minor;
+    uint32_t arch_code = sm_val > 0 ? (uint32_t)sm_val : 1u;
+    uint64_t drv_stamp = ((uint64_t)(uint32_t)g.driver_version << 32) |
+                         ((uint64_t)(uint16_t)nv_maj << 16) |
+                         ((uint64_t)(uint16_t)nv_min) | 1ULL;
+
+    char dir[768], cubin_cache[960], ptx_cache[960];
+    uint8_t key32[32];
+    int has_cache = 0;
+    if (pc_cache_dir(dir, sizeof dir)) {
+        const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
+        if (!cid || !cid[0]) cid = "coax0-0.53.0";
+        uint8_t src_sha[32];
+        pc_sha256((const uint8_t *)source, length, src_sha);
+        char hex64[65];
+        pc_kc_derive_key(cid, src_sha, sm_str, drv_str, nvrtc_str, flags_str, key32, hex64);
+#ifdef _WIN32
+        const char sep = '\\';
+#else
+        const char sep = '/';
+#endif
+        int nc = snprintf(cubin_cache, sizeof cubin_cache, "%s%ccuda-cubin-%s.pskc", dir, sep, hex64);
+        int np = snprintf(ptx_cache, sizeof ptx_cache, "%s%ccuda-ptx-%s.pskc", dir, sep, hex64);
+        has_cache = (nc > 0 && (size_t)nc < sizeof cubin_cache && np > 0 && (size_t)np < sizeof ptx_cache);
+    }
+
     if (has_cache) {
-        size_t clen = 0;
-        char *cached = pc_cache_read(cache_file, &clen);
-        if (cached) {
-            if (pc_load_ptx_with_cubin_cache((const uint8_t *)cached, clen, 1, module) == PC_OK) {
+        size_t cb_len = 0;
+        uint8_t *cb_bytes = pc_kc_read_verified(cubin_cache, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, &cb_len);
+        if (cb_bytes) {
+            if (cb_len >= 4 && memcmp(cb_bytes, "\x7f" "ELF", 4) == 0 &&
+                g.cuModuleLoadDataEx(module, cb_bytes, 0, NULL, NULL) == 0) {
+                free(cb_bytes);
+                g.native_cubin_loads++;
                 g.last_compiled_arch = g.major * 100 + g.minor * 10;
-                free(cached);
-                if (seconds) *seconds = pc_now() - began;
+                double elapsed_s = pc_now() - began;
+                pc_record_compile_telemetry(1, elapsed_s * 1000.0, workers);
+                if (seconds) *seconds = elapsed_s;
                 return PC_OK;
             }
-            free(cached);
-            remove(cache_file);
+            free(cb_bytes);
+        }
+        size_t ptx_clen = 0;
+        uint8_t *ptx_cached = pc_kc_read_verified(ptx_cache, PC_KC_KIND_PTX, arch_code, drv_stamp, key32, &ptx_clen);
+        if (ptx_cached) {
+            int jit_hit = 0;
+            if (pc_load_ptx_with_cubin_cache(ptx_cached, ptx_clen, 1, module, &jit_hit) == PC_OK) {
+                free(ptx_cached);
+                g.last_compiled_arch = g.major * 100 + g.minor * 10;
+                double elapsed_s = pc_now() - began;
+                pc_record_compile_telemetry(1, elapsed_s * 1000.0, workers);
+                if (seconds) *seconds = elapsed_s;
+                return PC_OK;
+            }
+            free(ptx_cached);
         }
     }
+
     if (pc_ptx_jit_disabled()) {
         note("CUDA_DISABLE_PTX_JIT=1: refusing NVRTC runtime compilation for %s; precompiled .ptxb required", prog_name);
         return PC_COMPILE;
     }
     if (!load_nvrtc()) return PC_NO_NVRTC;
+
+    pc_compile_serial_enter(workers);
     char *text = malloc(length + 1);
-    if (!text) return PC_MEMORY;
+    if (!text) { pc_compile_serial_leave(workers); return PC_MEMORY; }
     memcpy(text, source, length);
     text[length] = 0;
     void *program = NULL;
     int r = g.nvrtcCreateProgram(&program, text, prog_name, 0, NULL, NULL);
     free(text);
-    if (r) { note("nvrtcCreateProgram failed: %d", r); return PC_COMPILE; }
-    char arch[64];
-    snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", g.major, g.minor);
+    if (r) { pc_compile_serial_leave(workers); note("nvrtcCreateProgram failed: %d", r); return PC_COMPILE; }
     /* Preserve bit-exact IEEE-754 multiply/add rounding (--fmad=false per psionic/INVARIANTS.md). */
     const char *options[] = {arch, "--fmad=false", "--prec-div=true", "--prec-sqrt=true", "--ftz=false", "--std=c++17"};
     r = g.nvrtcCompileProgram(program, (int)(sizeof options / sizeof *options), options);
@@ -1188,22 +1607,51 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
         char *log = malloc(log_size + 1);
         if (log) { g.nvrtcGetProgramLog(program, log); log[log_size] = 0; snprintf(g.log, sizeof g.log, "%s", log); free(log); }
     }
-    if (r) { g.nvrtcDestroyProgram(&program); return PC_COMPILE; }
+    if (r) { g.nvrtcDestroyProgram(&program); pc_compile_serial_leave(workers); return PC_COMPILE; }
     size_t ptx_size = 0;
     g.nvrtcGetPTXSize(program, &ptx_size);
     char *ptx = malloc(ptx_size + 1);
-    if (!ptx) { g.nvrtcDestroyProgram(&program); return PC_MEMORY; }
+    if (!ptx) { g.nvrtcDestroyProgram(&program); pc_compile_serial_leave(workers); return PC_MEMORY; }
     g.nvrtcGetPTX(program, ptx);
     ptx[ptx_size] = '\0';
     g.nvrtcDestroyProgram(&program);
     size_t raw_ptx_len = (ptx_size > 0 && ptx[ptx_size - 1] == '\0') ? (ptx_size - 1) : ptx_size;
-    PcStatus s = pc_load_ptx_with_cubin_cache((const uint8_t *)ptx, raw_ptx_len, 1, module);
+
+    PcStatus s = PC_COMPILE;
+    int linked_cubin = 0;
+    if (has_cache && g.cuLinkCreate && g.cuLinkAddData && g.cuLinkComplete && g.cuLinkDestroy) {
+        void *lstate = NULL;
+        if (g.cuLinkCreate(0, NULL, NULL, &lstate) == 0 && lstate) {
+            if (g.cuLinkAddData(lstate, 1, (void *)ptx, raw_ptx_len + 1, "module.ptx", 0, NULL, NULL) == 0) {
+                void *cubin_out = NULL;
+                size_t cubin_sz = 0;
+                if (g.cuLinkComplete(lstate, &cubin_out, &cubin_sz) == 0 && cubin_out && cubin_sz > 0) {
+                    if (g.cuModuleLoadDataEx(module, cubin_out, 0, NULL, NULL) == 0) {
+                        pc_kc_write_atomic(cubin_cache, PC_KC_KIND_CUBIN, arch_code, drv_stamp, key32, cubin_out, cubin_sz);
+                        linked_cubin = 1;
+                        s = PC_OK;
+                    }
+                }
+            }
+            g.cuLinkDestroy(lstate);
+        }
+    }
+    if (!linked_cubin) {
+        int jit_hit = 0;
+        s = pc_load_ptx_with_cubin_cache((const uint8_t *)ptx, raw_ptx_len, 1, module, &jit_hit);
+    }
     if (s == PC_OK) {
         g.last_compiled_arch = g.major * 100 + g.minor * 10;
-        if (has_cache && raw_ptx_len > 0) pc_cache_write(cache_file, ptx, raw_ptx_len);
+        if (has_cache && raw_ptx_len > 0) {
+            pc_kc_write_atomic(ptx_cache, PC_KC_KIND_PTX, arch_code, drv_stamp, key32, ptx, raw_ptx_len);
+        }
     }
     free(ptx);
-    if (seconds) *seconds = pc_now() - began;
+    pc_compile_serial_leave(workers);
+    if (purge_arenas) pc_purge_compiler_arenas();
+    double elapsed_s = pc_now() - began;
+    if (s == PC_OK) pc_record_compile_telemetry(0, elapsed_s * 1000.0, workers);
+    if (seconds) *seconds = elapsed_s;
     return s;
 }
 

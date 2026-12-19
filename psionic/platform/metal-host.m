@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -160,53 +161,558 @@ PmStatus pm_open(PmDeviceInfo *info) {
 }
 
 typedef struct {
-    void *lib;         /* __bridge_retained id<MTLLibrary> */
-    void *archive;     /* __bridge_retained id<MTLBinaryArchive> (optional) */
-    char cache_path[512];
-    int cache_hit;
+    void *lib;                 /* __bridge_retained id<MTLLibrary> */
+    void *archive;             /* __bridge_retained id<MTLBinaryArchive> (optional) */
+    char cache_path[640];
+    uint8_t identity_key32[32];
+    uint32_t arch_code;
+    uint64_t driver_stamp;
+    double lib_compile_ms;
+    int lib_ms_pending;
+    int archive_from_disk;
 } PmModuleImpl;
 
-static void hash128_mix(uint64_t *h0, uint64_t *h1, const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    uint64_t a = *h0, b = *h1;
-    for (size_t i = 0; i < len; i++) {
-        a ^= (uint64_t)p[i];
-        a *= 1099511628211ULL;
-        b ^= (uint64_t)p[i] + 0x9e3779b97f4a7c15ULL;
-        b = (b << 13) | (b >> 51);
-        b *= 0xbf58476d1ce4e5b9ULL;
-    }
-    *h0 = a;
-    *h1 = b;
+static void pm_query_host_metrics(int64_t *out_ram, int64_t *out_wired, int64_t *out_comp, int64_t *out_disk_free);
+static int64_t pm_env_i64(const char *name, int64_t fallback);
+static int64_t pm_proc_allocated_bytes;
+
+/* ---- SYB-07 (`psionic#1286`): PSKCACH1 Authenticated Binary Cache & Low-RAM Compile Guard ----
+   Bit-for-bit implementation of #authority psionic/lib/cache-security.coax (cs_kcache_*) and
+   #authority psionic/lib/memory-budget.coax (mb_plan_compile_workers) with static linkage so
+   standalone metal-host.m builds have zero external object dependencies or symbol collisions. */
+
+#define PM_KC_HDR_PLAIN   104u
+#define PM_KC_HDR_TOTAL   136u
+#define PM_KC_BACKEND_MTL 2
+#define PM_KC_KIND_ARCH   3
+#define PM_KC_MAX_PAYLOAD (536870912ULL)
+#define PM_MB_LOW_RAM_BYTES (8589934592LL)
+#define PM_MB_MAX_HOST_BYTES (17592186044416LL)
+
+static pthread_mutex_t pm_kcache_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pm_compile_serial_mu = PTHREAD_MUTEX_INITIALIZER;
+static int      pm_g_last_cache_hit = 0;
+static double   pm_g_last_compile_ms = 0.0;
+static int      pm_g_last_compile_workers = 1;
+static uint32_t pm_g_kcache_tmp_seq = 0;
+
+int pm_last_kernel_cache_hit(void) {
+    pthread_mutex_lock(&pm_kcache_mu);
+    int v = pm_g_last_cache_hit;
+    pthread_mutex_unlock(&pm_kcache_mu);
+    return v;
 }
 
-static void metal_cache_path(const char *source, size_t length, int fast_math, int lang_ver, char *out, size_t out_cap) {
-    out[0] = '\0';
-    const char *no_cache = getenv("PSIONIC_NO_SHADER_CACHE");
-    if (no_cache && no_cache[0] != '0') return;
-    const char *dir = getenv("PSIONIC_METAL_CACHE_DIR");
-    char dir_buf[384];
+double pm_last_compile_ms(void) {
+    pthread_mutex_lock(&pm_kcache_mu);
+    double v = pm_g_last_compile_ms;
+    pthread_mutex_unlock(&pm_kcache_mu);
+    return v;
+}
+
+int pm_last_compile_workers(void) {
+    pthread_mutex_lock(&pm_kcache_mu);
+    int v = pm_g_last_compile_workers;
+    pthread_mutex_unlock(&pm_kcache_mu);
+    return v;
+}
+
+static void pm_record_compile_telemetry(int hit, double compile_ms, int workers) {
+    pthread_mutex_lock(&pm_kcache_mu);
+    pm_g_last_cache_hit = hit ? 1 : 0;
+    pm_g_last_compile_ms = compile_ms >= 0.0 ? compile_ms : 0.0;
+    pm_g_last_compile_workers = workers >= 1 ? workers : 1;
+    pthread_mutex_unlock(&pm_kcache_mu);
+}
+
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    uint64_t total;
+    size_t   used;
+} PmSha256Ctx;
+
+static uint32_t pm_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void pm_sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = pm_rotr32(w[i - 15], 7) ^ pm_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = pm_rotr32(w[i - 2], 17) ^ pm_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], gv = st[6], hv = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = pm_rotr32(e, 6) ^ pm_rotr32(e, 11) ^ pm_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & gv);
+        uint32_t t1 = hv + S1 + ch + k[i] + w[i];
+        uint32_t S0 = pm_rotr32(a, 2) ^ pm_rotr32(a, 13) ^ pm_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hv = gv; gv = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += gv; st[7] += hv;
+}
+
+static void pm_sha256_init(PmSha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u; ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu; ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->total = 0;
+    ctx->used = 0;
+}
+
+static void pm_sha256_update(PmSha256Ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total += (uint64_t)len;
+    if (ctx->used > 0) {
+        size_t take = 64u - ctx->used;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->used, p, take);
+        ctx->used += take;
+        p += take;
+        len -= take;
+        if (ctx->used == 64u) {
+            pm_sha256_compress(ctx->h, ctx->buf);
+            ctx->used = 0;
+        }
+    }
+    while (len >= 64u) {
+        pm_sha256_compress(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->used = len;
+    }
+}
+
+static void pm_sha256_final(PmSha256Ctx *ctx, uint8_t out[32]) {
+    uint8_t pad[128];
+    memset(pad, 0, sizeof pad);
+    if (ctx->used > 0) memcpy(pad, ctx->buf, ctx->used);
+    pad[ctx->used] = 0x80u;
+    size_t blocks = (ctx->used + 1u + 8u <= 64u) ? 1u : 2u;
+    uint64_t bits = ctx->total * 8ULL;
+    size_t lpos = blocks * 64u - 8u;
+    for (int i = 0; i < 8; i++) pad[lpos + (size_t)i] = (uint8_t)(bits >> (56 - i * 8));
+    pm_sha256_compress(ctx->h, pad);
+    if (blocks == 2u) pm_sha256_compress(ctx->h, pad + 64u);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4 + 0] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)ctx->h[i];
+    }
+}
+
+static void pm_sha256_oneshot(const void *data, size_t len, uint8_t out[32]) {
+    PmSha256Ctx c;
+    pm_sha256_init(&c);
+    if (len > 0) pm_sha256_update(&c, data, len);
+    pm_sha256_final(&c, out);
+}
+
+static void pm_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t k0[64], pad[64], inner[32];
+    memset(k0, 0, sizeof k0);
+    if (key_len > 64u) pm_sha256_oneshot(key, key_len, k0);
+    else if (key_len > 0) memcpy(k0, key, key_len);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x36u;
+    PmSha256Ctx c;
+    pm_sha256_init(&c);
+    pm_sha256_update(&c, pad, 64u);
+    if (msg_len > 0) pm_sha256_update(&c, msg, msg_len);
+    pm_sha256_final(&c, inner);
+    for (int i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5cu;
+    pm_sha256_init(&c);
+    pm_sha256_update(&c, pad, 64u);
+    pm_sha256_update(&c, inner, 32u);
+    pm_sha256_final(&c, out);
+}
+
+static void pm_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void pm_wr_u64_le(uint8_t *p, uint64_t v) {
+    pm_wr_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    pm_wr_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t pm_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t pm_rd_u64_le(const uint8_t *p) {
+    return (uint64_t)pm_rd_u32_le(p) | ((uint64_t)pm_rd_u32_le(p + 4) << 32);
+}
+
+static void pm_sha256_feed_lp(PmSha256Ctx *ctx, const void *data, size_t len) {
+    uint8_t lp[4];
+    pm_wr_u32_le(lp, (uint32_t)len);
+    pm_sha256_update(ctx, lp, 4u);
+    if (len > 0) pm_sha256_update(ctx, data, len);
+}
+
+static void pm_kc_derive_key(const char *compiler_id, const uint8_t src_sha[32],
+                             const char *target_arch, const char *driver_build,
+                             const char *toolkit_abi, const char *compile_opts,
+                             uint8_t out_key32[32], char out_hex64[65]) {
+    uint8_t dom[23];
+    memcpy(dom, "psionic.kcache.key.v1", 21u);
+    dom[21] = 0;
+    dom[22] = (uint8_t)PM_KC_BACKEND_MTL;
+    PmSha256Ctx ctx;
+    pm_sha256_init(&ctx);
+    pm_sha256_update(&ctx, dom, 23u);
+    pm_sha256_feed_lp(&ctx, compiler_id, strlen(compiler_id));
+    pm_sha256_update(&ctx, src_sha, 32u);
+    pm_sha256_feed_lp(&ctx, target_arch, strlen(target_arch));
+    pm_sha256_feed_lp(&ctx, driver_build, strlen(driver_build));
+    pm_sha256_feed_lp(&ctx, toolkit_abi, strlen(toolkit_abi));
+    pm_sha256_feed_lp(&ctx, compile_opts, strlen(compile_opts));
+    pm_sha256_final(&ctx, out_key32);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex64[i * 2]     = hex[out_key32[i] >> 4];
+        out_hex64[i * 2 + 1] = hex[out_key32[i] & 15u];
+    }
+    out_hex64[64] = '\0';
+}
+
+static void pm_kc_header_mac(const uint8_t key32[32], const uint8_t hdr104[PM_KC_HDR_PLAIN], uint8_t out_mac32[32]) {
+    uint8_t msg[22u + PM_KC_HDR_PLAIN];
+    memcpy(msg, "psionic.kcache.hdr.v1", 21u);
+    msg[21] = 0;
+    memcpy(msg + 22u, hdr104, PM_KC_HDR_PLAIN);
+    pm_hmac_sha256(key32, 32u, msg, sizeof msg, out_mac32);
+}
+
+static void pm_kc_seal_header(uint32_t arch_code, uint64_t driver_stamp, uint64_t payload_bytes,
+                              const uint8_t key32[32], const uint8_t payload_sha[32],
+                              uint8_t out_hdr136[PM_KC_HDR_TOTAL]) {
+    memset(out_hdr136, 0, PM_KC_HDR_PLAIN);
+    memcpy(out_hdr136, "PSKCACH1", 8u);
+    pm_wr_u32_le(out_hdr136 + 8,  1u);
+    pm_wr_u32_le(out_hdr136 + 12, (uint32_t)PM_KC_BACKEND_MTL);
+    pm_wr_u32_le(out_hdr136 + 16, (uint32_t)PM_KC_KIND_ARCH);
+    pm_wr_u32_le(out_hdr136 + 20, arch_code);
+    pm_wr_u64_le(out_hdr136 + 24, driver_stamp);
+    pm_wr_u64_le(out_hdr136 + 32, payload_bytes);
+    memcpy(out_hdr136 + 40, key32, 32u);
+    memcpy(out_hdr136 + 72, payload_sha, 32u);
+    pm_kc_header_mac(key32, out_hdr136, out_hdr136 + PM_KC_HDR_PLAIN);
+}
+
+static int pm_kc_verify_entry(uint32_t expected_arch, uint64_t expected_driver, const uint8_t expected_key32[32],
+                              const uint8_t hdr136[PM_KC_HDR_TOTAL], uint64_t actual_bytes,
+                              const uint8_t actual_sha[32]) {
+    if (expected_arch == 0 || expected_driver == 0) return 0;
+    if (memcmp(hdr136, "PSKCACH1", 8u) != 0) return 0;
+    if (pm_rd_u32_le(hdr136 + 8)  != 1u ||
+        pm_rd_u32_le(hdr136 + 12) != (uint32_t)PM_KC_BACKEND_MTL ||
+        pm_rd_u32_le(hdr136 + 16) != (uint32_t)PM_KC_KIND_ARCH ||
+        pm_rd_u32_le(hdr136 + 20) != expected_arch ||
+        pm_rd_u64_le(hdr136 + 24) != expected_driver) {
+        return 0;
+    }
+    uint64_t pbytes = pm_rd_u64_le(hdr136 + 32);
+    if (pbytes == 0 || pbytes > PM_KC_MAX_PAYLOAD || pbytes != actual_bytes) return 0;
+    uint8_t want_mac[32];
+    pm_kc_header_mac(expected_key32, hdr136, want_mac);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        diff |= hdr136[40 + i] ^ expected_key32[i];
+        diff |= hdr136[72 + i] ^ actual_sha[i];
+        diff |= hdr136[104 + i] ^ want_mac[i];
+    }
+    return diff == 0 ? 1 : 0;
+}
+
+static int pm_kc_mkdir_p_0700(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    char tmp[576];
+    int n = snprintf(tmp, sizeof tmp, "%s", dir);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) == 0) {
+        (void)chmod(tmp, 0700);
+        return 1;
+    }
+    struct stat st;
+    return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+static int pm_kc_is_disabled(void) {
+    const char *kc = getenv("PSIONIC_KERNEL_CACHE");
+    if (kc && kc[0]) {
+        if (strcmp(kc, "0") == 0 || strcasecmp(kc, "false") == 0 ||
+            strcasecmp(kc, "no") == 0 || strcasecmp(kc, "off") == 0) {
+            return 1;
+        }
+        return 0;
+    }
+    const char *legacy = getenv("PSIONIC_NO_SHADER_CACHE");
+    return (legacy && legacy[0] && strcmp(legacy, "0") != 0) ? 1 : 0;
+}
+
+static int pm_kc_compute_workers(int *out_purge_arenas) {
+    int64_t avail_host = 0, planned_host = 0, planned_dev = 0;
+    int is_uma = (device && device.hasUnifiedMemory) ? 1 : 0;
+    const char *hr_env = getenv("PSIONIC_HOST_HEADROOM_BYTES");
+    if (hr_env && hr_env[0]) {
+        avail_host = pm_env_i64("PSIONIC_HOST_HEADROOM_BYTES", -1);
+    } else {
+        int64_t host_ram = 0, host_wired = 0, host_comp = 0, disk_free = 0;
+        pm_query_host_metrics(&host_ram, &host_wired, &host_comp, &disk_free);
+        avail_host = host_ram - host_wired - host_comp;
+        if (avail_host < 0) avail_host = 0;
+        planned_dev = pm_proc_allocated_bytes >= 0 ? pm_proc_allocated_bytes : 0;
+    }
+    int req_w = (int)pm_env_i64("PSIONIC_COMPILE_WORKERS", 0);
+    int base_w = (req_w <= 0) ? 4 : (req_w > 16 ? 16 : req_w);
+    if (avail_host < 0 || avail_host > PM_MB_MAX_HOST_BYTES ||
+        planned_host < 0 || planned_dev < 0 || planned_dev > PM_MB_MAX_HOST_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    int64_t committed = planned_host + (is_uma ? planned_dev : 0);
+    int64_t headroom = (avail_host > committed) ? (avail_host - committed) : 0;
+    if (headroom < PM_MB_LOW_RAM_BYTES) {
+        if (out_purge_arenas) *out_purge_arenas = 1;
+        return 1;
+    }
+    if (out_purge_arenas) *out_purge_arenas = (base_w == 1) ? 1 : 0;
+    return base_w;
+}
+
+static uint64_t pm_fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size_t length, int fast_math, int lang_ver) {
+    m->cache_path[0] = '\0';
+    m->archive_from_disk = 0;
+    if (pm_kc_is_disabled()) return;
+
+    const char *dir = getenv("PSIONIC_KERNEL_CACHE_DIR");
+    if (!dir || !dir[0]) dir = getenv("PSIONIC_METAL_CACHE_DIR");
+    char dir_buf[512];
     if (!dir || !dir[0]) {
         const char *home = getenv("HOME");
         if (!home || !home[0]) return;
-        snprintf(dir_buf, sizeof dir_buf, "%s/.openagents/cache/psionic", home);
+        int dn = snprintf(dir_buf, sizeof dir_buf, "%s/.openagents/cache/psionic-kernels", home);
+        if (dn <= 0 || (size_t)dn >= sizeof dir_buf) return;
         dir = dir_buf;
     }
-    uint64_t h0 = 14695981039346656037ULL, h1 = 0x517cc1b727220a95ULL;
-    const char *dname = device.name ? device.name.UTF8String : "metal";
+    if (!pm_kc_mkdir_p_0700(dir)) return;
+
+    int apple_fam = 1;
+    for (int n = 10; n >= 1; n--) {
+        if ([device supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { apple_fam = n; break; }
+    }
+    m->arch_code = (uint32_t)apple_fam;
+
+    char osbuild[64] = "";
+    size_t oslen = sizeof osbuild - 1;
+    if (sysctlbyname("kern.osversion", osbuild, &oslen, NULL, 0) != 0 || !osbuild[0]) {
+        snprintf(osbuild, sizeof osbuild, "macos");
+    }
     NSString *osver = [NSProcessInfo processInfo].operatingSystemVersionString;
-    const char *osstr = osver ? osver.UTF8String : "macos";
-    hash128_mix(&h0, &h1, dname, strlen(dname));
-    hash128_mix(&h0, &h1, osstr, strlen(osstr));
-    uint32_t flags[2] = { fast_math ? 2u : 0u, (uint32_t)lang_ver };
-    hash128_mix(&h0, &h1, flags, sizeof flags);
-    hash128_mix(&h0, &h1, source, length);
-    snprintf(out, out_cap, "%s/metal-%016llx%016llx.binarchive", dir, (unsigned long long)h0, (unsigned long long)h1);
+    const char *osstr = (osver && osver.UTF8String) ? osver.UTF8String : "";
+    char drv_str[192];
+    snprintf(drv_str, sizeof drv_str, "%s;%s", osbuild, osstr);
+    m->driver_stamp = pm_fnv1a64(drv_str);
+
+    const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
+    if (!cid || !cid[0]) cid = "coax0-0.53.0";
+    const char *dname = (device.name && device.name.UTF8String) ? device.name.UTF8String : "metal";
+    char arch_str[192], tk_str[48], opt_str[96];
+    snprintf(arch_str, sizeof arch_str, "apple_family_%d:%s", apple_fam, dname);
+    snprintf(tk_str, sizeof tk_str, "metal_lang_%d", lang_ver);
+    snprintf(opt_str, sizeof opt_str, "fast_math=%d;lang=%d;math_mode=safe", fast_math ? 1 : 0, lang_ver);
+
+    uint8_t src_sha[32];
+    pm_sha256_oneshot(source, length, src_sha);
+    char hex64[65];
+    pm_kc_derive_key(cid, src_sha, arch_str, drv_str, tk_str, opt_str, m->identity_key32, hex64);
+    int pn = snprintf(m->cache_path, sizeof m->cache_path, "%s/metal-%s.pskc", dir, hex64);
+    if (pn <= 0 || (size_t)pn >= sizeof m->cache_path) {
+        m->cache_path[0] = '\0';
+        return;
+    }
+
+    /* Try loading and authenticating existing PSKCACH1 archive from disk. */
+    id<MTLBinaryArchive> arch = nil;
+    int fd = open(m->cache_path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size > (off_t)PM_KC_HDR_TOTAL &&
+            (uint64_t)(st.st_size - (off_t)PM_KC_HDR_TOTAL) <= PM_KC_MAX_PAYLOAD) {
+            size_t total = (size_t)st.st_size;
+            uint8_t *blob = (uint8_t *)malloc(total);
+            if (blob) {
+                size_t got = 0;
+                while (got < total) {
+                    ssize_t r = read(fd, blob + got, total - got);
+                    if (r < 0) { if (errno == EINTR) continue; break; }
+                    if (r == 0) break;
+                    got += (size_t)r;
+                }
+                if (got == total) {
+                    const uint8_t *payload = blob + PM_KC_HDR_TOTAL;
+                    size_t plen = total - PM_KC_HDR_TOTAL;
+                    uint8_t psha[32];
+                    pm_sha256_oneshot(payload, plen, psha);
+                    if (pm_kc_verify_entry(m->arch_code, m->driver_stamp, m->identity_key32, blob, (uint64_t)plen, psha)) {
+                        uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+                        char open_tmp[704];
+                        int tn = snprintf(open_tmp, sizeof open_tmp, "%s.open.%d.%u.binarchive",
+                                          m->cache_path, (int)getpid(), seq);
+                        if (tn > 0 && (size_t)tn < sizeof open_tmp) {
+                            int tfd = open(open_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                            if (tfd >= 0) {
+                                size_t wr = 0;
+                                while (wr < plen) {
+                                    ssize_t w = write(tfd, payload + wr, plen - wr);
+                                    if (w < 0) { if (errno == EINTR) continue; break; }
+                                    wr += (size_t)w;
+                                }
+                                close(tfd);
+                                if (wr == plen) {
+                                    MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+                                    bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:open_tmp]];
+                                    NSError *aerr = nil;
+                                    arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
+                                    if (arch) m->archive_from_disk = 1;
+                                }
+                                unlink(open_tmp);
+                            }
+                        }
+                    }
+                }
+                free(blob);
+            }
+        }
+        close(fd);
+    }
+    if (!arch) {
+        MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+        NSError *aerr = nil;
+        arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
+    }
+    if (arch) m->archive = (__bridge_retained void *)arch;
+}
+
+static void pm_kc_save_archive_atomic(PmModuleImpl *m, id<MTLBinaryArchive> arch) {
+    if (!m || !arch || !m->cache_path[0]) return;
+    uint32_t seq = __atomic_add_fetch(&pm_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    char raw_tmp[704], pskc_tmp[704];
+    int rn = snprintf(raw_tmp, sizeof raw_tmp, "%s.raw.%d.%u", m->cache_path, (int)getpid(), seq);
+    int pn = snprintf(pskc_tmp, sizeof pskc_tmp, "%s.tmp.%d.%u", m->cache_path, (int)getpid(), seq);
+    if (rn <= 0 || (size_t)rn >= sizeof raw_tmp || pn <= 0 || (size_t)pn >= sizeof pskc_tmp) return;
+
+    NSURL *rawUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:raw_tmp]];
+    NSError *serr = nil;
+    if (![arch serializeToURL:rawUrl error:&serr]) {
+        unlink(raw_tmp);
+        return;
+    }
+
+    int rfd = open(raw_tmp, O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) { unlink(raw_tmp); return; }
+    struct stat st;
+    if (fstat(rfd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size > PM_KC_MAX_PAYLOAD) {
+        close(rfd);
+        unlink(raw_tmp);
+        return;
+    }
+    size_t plen = (size_t)st.st_size;
+    uint8_t *payload = (uint8_t *)malloc(plen);
+    if (!payload) {
+        close(rfd);
+        unlink(raw_tmp);
+        return;
+    }
+    size_t got = 0;
+    while (got < plen) {
+        ssize_t r = read(rfd, payload + got, plen - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(rfd);
+    unlink(raw_tmp);
+    if (got != plen) {
+        free(payload);
+        return;
+    }
+
+    uint8_t psha[32], hdr[PM_KC_HDR_TOTAL];
+    pm_sha256_oneshot(payload, plen, psha);
+    pm_kc_seal_header(m->arch_code, m->driver_stamp, (uint64_t)plen, m->identity_key32, psha, hdr);
+
+    int wfd = open(pskc_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (wfd < 0) {
+        free(payload);
+        return;
+    }
+    int ok = 1;
+    size_t hw = 0;
+    while (hw < PM_KC_HDR_TOTAL) {
+        ssize_t w = write(wfd, hdr + hw, PM_KC_HDR_TOTAL - hw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        hw += (size_t)w;
+    }
+    size_t pw = 0;
+    while (ok && pw < plen) {
+        ssize_t w = write(wfd, payload + pw, plen - pw);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        pw += (size_t)w;
+    }
+    free(payload);
+    if (ok && fsync(wfd) != 0) ok = 0;
+    if (close(wfd) != 0) ok = 0;
+    if (!ok || rename(pskc_tmp, m->cache_path) != 0) {
+        unlink(pskc_tmp);
+    }
 }
 
 static PmStatus compile_impl(const char *source, size_t length, const char *name, int fast_math, PmModule *module, double *seconds) {
     @autoreleasepool {
         if (!device) return PM_ABSENT;
+        int purge_arenas = 0;
+        int workers = pm_kc_compute_workers(&purge_arenas);
         double t0 = now();
         NSString *raw_text = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         if (!raw_text) { note("%s: not UTF-8", name); return PM_ARGUMENT; }
@@ -231,7 +737,9 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
         if (@available(macOS 26.0, *)) { options.languageVersion = MTLLanguageVersion4_0; lang_ver = 40; }
         else options.languageVersion = MTLLanguageVersion3_1;
         NSError *error = nil;
+        if (workers <= 1) pthread_mutex_lock(&pm_compile_serial_mu);
         id<MTLLibrary> library = [device newLibraryWithSource:text options:options error:&error];
+        if (workers <= 1) pthread_mutex_unlock(&pm_compile_serial_mu);
         if (!library) {
             const char *desc = error.localizedDescription.UTF8String;
             if (!desc) desc = "unknown Metal compile error";
@@ -247,24 +755,16 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
         PmModuleImpl *m = (PmModuleImpl *)calloc(1, sizeof *m);
         if (!m) return PM_MEMORY;
         m->lib = (__bridge_retained void *)library;
-        metal_cache_path(source, length, fast_math, lang_ver, m->cache_path, sizeof m->cache_path);
-        if (m->cache_path[0]) {
-            MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
-            NSError *aerr = nil;
-            id<MTLBinaryArchive> arch = nil;
-            if (access(m->cache_path, R_OK) == 0) {
-                bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:m->cache_path]];
-                arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
-                if (arch) m->cache_hit = 1;
-            }
-            if (!arch) {
-                bad.url = nil;
-                arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
-            }
-            if (arch) m->archive = (__bridge_retained void *)arch;
+        pm_kc_prepare_module_cache(m, source, length, fast_math, lang_ver);
+        double elapsed_s = now() - t0;
+        m->lib_compile_ms = elapsed_s * 1000.0;
+        m->lib_ms_pending = 1;
+        if (purge_arenas && !m->archive_from_disk) {
+            (void)malloc_zone_pressure_relief(NULL, 0);
         }
+        pm_record_compile_telemetry(m->archive_from_disk, m->lib_compile_ms, workers);
         *module = m;
-        if (seconds) *seconds = now() - t0;
+        if (seconds) *seconds = elapsed_s;
         return PM_OK;
     }
 }
@@ -336,18 +836,30 @@ typedef struct {
 
 static PmBatchImpl m4_batch_slots[2];
 
-static PmStatus build_one_kernel(PmModuleImpl *m, const char *name, PmKernel *kernel, MTLComputePipelineDescriptor *__autoreleasing *out_desc) {
+static PmStatus build_one_kernel(PmModuleImpl *m, const char *name, int allow_archive, PmKernel *kernel,
+                                 MTLComputePipelineDescriptor *__autoreleasing *out_desc, int *out_hit) {
+    if (out_hit) *out_hit = 0;
     id<MTLLibrary> library = (__bridge id<MTLLibrary>)m->lib;
     id<MTLFunction> function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
     if (!function) { note("no kernel %s", name); return PM_ARGUMENT; }
     MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
     desc.computeFunction = function;
-    if (m->archive && m->cache_hit) {
+    id<MTLComputePipelineState> pipeline = nil;
+    NSError *error = nil;
+    if (allow_archive && m->archive && m->archive_from_disk) {
         id<MTLBinaryArchive> arch = (__bridge id<MTLBinaryArchive>)m->archive;
         desc.binaryArchives = @[ arch ];
+        pipeline = [device newComputePipelineStateWithDescriptor:desc
+                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                      reflection:nil
+                                                           error:&error];
+        if (pipeline && out_hit) *out_hit = 1;
+        if (!pipeline) desc.binaryArchives = nil;
     }
-    NSError *error = nil;
-    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+    if (!pipeline) {
+        error = nil;
+        pipeline = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+    }
     if (!pipeline) { note("%s: %s", name, error.localizedDescription.UTF8String); return PM_COMPILE; }
     if (getenv("PM_VERBOSE")) fprintf(stderr, "kernel %s: %lu threads per group, simd width %lu\n", name, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup, (unsigned long)pipeline.threadExecutionWidth);
     PmKernelImpl *k = (PmKernelImpl *)malloc(sizeof *k);
@@ -363,7 +875,29 @@ static PmStatus build_one_kernel(PmModuleImpl *m, const char *name, PmKernel *ke
 PmStatus pm_kernel(PmModule module, const char *name, PmKernel *kernel) {
     @autoreleasepool {
         if (!module || !name || !kernel) return PM_ARGUMENT;
-        return build_one_kernel((PmModuleImpl *)module, name, kernel, NULL);
+        PmModuleImpl *m = (PmModuleImpl *)module;
+        int purge_arenas = 0;
+        int workers = pm_kc_compute_workers(&purge_arenas);
+        double t0 = now();
+        MTLComputePipelineDescriptor *desc = nil;
+        int hit = 0;
+        if (workers <= 1) pthread_mutex_lock(&pm_compile_serial_mu);
+        PmStatus st = build_one_kernel(m, name, 1, kernel, &desc, &hit);
+        if (workers <= 1) pthread_mutex_unlock(&pm_compile_serial_mu);
+        if (st == PM_OK && !hit && m->archive && m->cache_path[0] && desc) {
+            id<MTLBinaryArchive> arch = (__bridge id<MTLBinaryArchive>)m->archive;
+            NSError *aerr = nil;
+            if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
+                pm_kc_save_archive_atomic(m, arch);
+                m->archive_from_disk = 1;
+            }
+            if (purge_arenas) (void)malloc_zone_pressure_relief(NULL, 0);
+        }
+        double k_ms = (now() - t0) * 1000.0;
+        double base_ms = m->lib_ms_pending ? m->lib_compile_ms : 0.0;
+        m->lib_ms_pending = 0;
+        if (st == PM_OK) pm_record_compile_telemetry(hit, base_ms + k_ms, workers);
+        return st;
     }
 }
 
@@ -373,48 +907,77 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
         if (count == 0) return PM_OK;
         PmModuleImpl *m = (PmModuleImpl *)module;
         memset(out_kernels, 0, (size_t)count * sizeof(PmKernel));
-        __block PmStatus first_err = PM_OK;
-        __block int first_idx = -1;
+        int purge_arenas = 0;
+        int workers = pm_kc_compute_workers(&purge_arenas);
+        double t0 = now();
+
         id<MTLBinaryArchive> arch = m->archive ? (__bridge id<MTLBinaryArchive>)m->archive : nil;
-        int want_save = (arch != nil && !m->cache_hit && m->cache_path[0] != '\0');
-        NSMutableArray *descs = want_save ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
+        int can_save = (arch != nil && m->cache_path[0] != '\0') ? 1 : 0;
+        NSMutableArray *descs = can_save ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
         if (descs) {
             for (int i = 0; i < count; i++) [descs addObject:[NSNull null]];
         }
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        dispatch_semaphore_t sem = m->cache_hit ? nil : dispatch_semaphore_create(4);
-        dispatch_apply((size_t)count, q, ^(size_t idx) {
-            if (sem) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            @autoreleasepool {
-                MTLComputePipelineDescriptor *d = nil;
-                PmKernel k = NULL;
-                PmStatus st = build_one_kernel(m, names[idx], &k, want_save ? &d : NULL);
-                if (st == PM_OK) {
-                    out_kernels[idx] = k;
-                    if (want_save && d) {
-                        @synchronized(descs) {
-                            descs[idx] = d;
-                        }
+        __block int hit_count = 0;
+        PmStatus first_err = PM_OK;
+        int first_idx = -1;
+
+        if (workers <= 1) {
+            /* Low-RAM (< 8 GiB headroom) or explicit 1-worker cap: strictly sequential single-worker build. */
+            pthread_mutex_lock(&pm_compile_serial_mu);
+            for (int i = 0; i < count; i++) {
+                @autoreleasepool {
+                    MTLComputePipelineDescriptor *d = nil;
+                    PmKernel k = NULL;
+                    int hit = 0;
+                    PmStatus st = build_one_kernel(m, names[i], 1, &k, can_save ? &d : NULL, &hit);
+                    if (st == PM_OK) {
+                        out_kernels[i] = k;
+                        if (hit) hit_count++;
+                        else if (can_save && d) descs[i] = d;
+                    } else if (first_err == PM_OK) {
+                        first_err = st;
+                        first_idx = i;
                     }
                 }
             }
-            if (sem) dispatch_semaphore_signal(sem);
-        });
-        /* Retry any transient XPC compiler failures sequentially (falling back off archive if needed). */
-        for (int i = 0; i < count; i++) {
-            if (!out_kernels[i]) {
-                int saved_hit = m->cache_hit;
-                m->cache_hit = 0;
-                MTLComputePipelineDescriptor *d = nil;
-                PmKernel k = NULL;
-                PmStatus st = build_one_kernel(m, names[i], &k, want_save ? &d : NULL);
-                m->cache_hit = saved_hit;
-                if (st == PM_OK) {
-                    out_kernels[i] = k;
-                    if (want_save && d) descs[i] = d;
-                } else if (first_err == PM_OK) {
-                    first_err = st;
-                    first_idx = i;
+            pthread_mutex_unlock(&pm_compile_serial_mu);
+        } else {
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_semaphore_t sem = m->archive_from_disk ? nil : dispatch_semaphore_create(workers);
+            dispatch_apply((size_t)count, q, ^(size_t idx) {
+                if (sem) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                @autoreleasepool {
+                    MTLComputePipelineDescriptor *d = nil;
+                    PmKernel k = NULL;
+                    int hit = 0;
+                    PmStatus st = build_one_kernel(m, names[idx], 1, &k, can_save ? &d : NULL, &hit);
+                    if (st == PM_OK) {
+                        out_kernels[idx] = k;
+                        if (hit) {
+                            __atomic_add_fetch(&hit_count, 1, __ATOMIC_RELAXED);
+                        } else if (can_save && d) {
+                            @synchronized(descs) {
+                                descs[idx] = d;
+                            }
+                        }
+                    }
+                }
+                if (sem) dispatch_semaphore_signal(sem);
+            });
+            /* Retry any transient XPC compiler failures sequentially (falling back off archive). */
+            for (int i = 0; i < count; i++) {
+                if (!out_kernels[i]) {
+                    MTLComputePipelineDescriptor *d = nil;
+                    PmKernel k = NULL;
+                    int hit = 0;
+                    PmStatus st = build_one_kernel(m, names[i], 0, &k, can_save ? &d : NULL, &hit);
+                    if (st == PM_OK) {
+                        out_kernels[i] = k;
+                        if (can_save && d) descs[i] = d;
+                    } else if (first_err == PM_OK) {
+                        first_err = st;
+                        first_idx = i;
+                    }
                 }
             }
         }
@@ -425,28 +988,30 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
             if (first_idx >= 0) note("pm_kernels_batch failed at %s: %s", names[first_idx], prev_err);
             return first_err;
         }
-        if (want_save) {
-            NSString *fullPath = [NSString stringWithUTF8String:m->cache_path];
-            NSString *dirPath = [fullPath stringByDeletingLastPathComponent];
-            [[NSFileManager defaultManager] createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:nil];
+        int all_hit = (hit_count == count) ? 1 : 0;
+        if (!all_hit && can_save) {
+            int added = 0;
             for (int i = 0; i < count; i++) {
                 id item = descs[i];
                 if ([item isKindOfClass:[MTLComputePipelineDescriptor class]]) {
                     NSError *aerr = nil;
-                    [arch addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)item error:&aerr];
+                    if ([arch addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)item error:&aerr]) {
+                        added++;
+                    }
                 }
             }
-            char tmp_path[560];
-            snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", m->cache_path, (int)getpid());
-            NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path]];
-            NSError *serr = nil;
-            if ([arch serializeToURL:tmpUrl error:&serr]) {
-                if (rename(tmp_path, m->cache_path) != 0) unlink(tmp_path);
-                m->cache_hit = 1;
-            } else {
-                unlink(tmp_path);
+            if (added > 0) {
+                pm_kc_save_archive_atomic(m, arch);
+                m->archive_from_disk = 1;
             }
         }
+        if (!all_hit && purge_arenas) {
+            (void)malloc_zone_pressure_relief(NULL, 0);
+        }
+        double pso_ms = (now() - t0) * 1000.0;
+        double base_ms = m->lib_ms_pending ? m->lib_compile_ms : 0.0;
+        m->lib_ms_pending = 0;
+        pm_record_compile_telemetry(all_hit, base_ms + pso_ms, workers);
         return PM_OK;
     }
 }

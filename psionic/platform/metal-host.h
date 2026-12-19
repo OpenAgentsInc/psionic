@@ -219,6 +219,11 @@ typedef struct {
 /* Run on-device 1 GiB D2D copy + 4096^3 / 8192^3 FP16 GEMM microprobe under /tmp/psionic-metal-heavy.lock. */
 PmStatus pm_probe_roofline(PmRooflineProbe *out);
 
+/* ---- SYB-07 (`psionic#1286`): Identity-Keyed Persistent Binary Cache & Low-RAM Compile Throttle ---- */
+int    pm_last_kernel_cache_hit(void);
+double pm_last_compile_ms(void);
+int    pm_last_compile_workers(void);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in metal-host.m: pm_wait (~5.8 KiB),

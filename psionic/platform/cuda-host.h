@@ -213,6 +213,11 @@ typedef struct {
 
 PcStatus pc_probe_roofline(PcRooflineProbe *out);
 
+/* ---- SYB-07 (`psionic#1286`): Identity-Keyed Persistent Binary Cache & Low-RAM Compile Throttle ---- */
+int    pc_last_kernel_cache_hit(void);
+double pc_last_compile_ms(void);
+int    pc_last_compile_workers(void);
+
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
    Largest self-frames in cuda-host.c: load_nvrtc (~16.6 KiB), pc_capture_abort
