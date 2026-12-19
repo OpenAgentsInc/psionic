@@ -21,6 +21,12 @@ SC_MAX_K :: 8;
 SC_SOURCES :: 5;
 SC_BUCKETS :: 6;
 SC_MAX_CONCURRENCY :: 32;
+SC_MAX_BUSY_STREAMS :: 192;
+SC_N_STREAMS_NO_DRAFT :: 12;
+SC_PROBE_EVERY :: 8;
+SC_PROBE_FAR_EVERY :: 4;
+SC_PROBE_SHARE :: 0.005;
+SC_MAX_PROBE_PERIOD :: 1024;
 SC_MIN_BASE_MS :: 0.05;
 
 ScSource :: enum u8 {
@@ -50,6 +56,10 @@ ScConfig :: struct {
     init_accept:f64;
     init_base_ms:[6]f64;
     init_gamma_ms:[6]f64;
+    n_streams_no_draft:int;
+    probe_every:int;
+    probe_far_every:int;
+    probe_share:f64;
 }
 
 ScController :: struct {
@@ -63,6 +73,16 @@ ScController :: struct {
     base_ms:[6]f64;
     gamma_ms:[6]f64;
     obs:[6]int;
+    n_streams_no_draft:int;
+    probe_every:int;
+    probe_far_every:int;
+    probe_share:f64;
+    n_steps:int;
+    n_step_probe:int;
+    n_probes:int;
+    n_far:int;
+    returned_tokens:f64;
+    probe_cost_tokens:f64;
 }
 
 ScDecision :: struct {
@@ -74,6 +94,14 @@ ScDecision :: struct {
     step_cost_ms:f64;
     tok_per_ms:f64;
     batch_tok_per_ms:f64;
+}
+
+ScStepResult :: struct {
+    ctrl:ScController;
+    decision:ScDecision;
+    is_probe:bool;
+    mtp_pause_catchup:bool;
+    expected_probe_loss:f64;
 }
 
 sc_test_config :: ()->ScConfig #effects(all) {
@@ -408,12 +436,25 @@ sc_init :: (cfg:ScConfig)->ScController #export_c #effects(all) {
         out.status=ScStatus.config;
         return out;
     }
-    if !sc_prob(cfg.init_accept) {
+    if cfg.n_streams_no_draft< -1 || cfg.n_streams_no_draft>SC_MAX_BUSY_STREAMS {
+        out.status=ScStatus.config;
+        return out;
+    }
+    if cfg.probe_every< -1 || cfg.probe_every>SC_MAX_PROBE_PERIOD || cfg.probe_far_every< -1 || cfg.probe_far_every>SC_MAX_PROBE_PERIOD {
+        out.status=ScStatus.config;
+        return out;
+    }
+    if !sc_prob(cfg.init_accept) || !sc_prob(cfg.probe_share) {
         out.status=ScStatus.probability;
         return out;
     }
     out.alpha=cfg.alpha;
     out.ngram_bypass_conf=cfg.ngram_bypass_conf;
+    out.n_streams_no_draft=ifx cfg.n_streams_no_draft==0 then SC_N_STREAMS_NO_DRAFT else cfg.n_streams_no_draft;
+    out.probe_every=ifx cfg.probe_every==0 then SC_PROBE_EVERY else cfg.probe_every;
+    out.probe_far_every=ifx cfg.probe_far_every==0 then SC_PROBE_FAR_EVERY else cfg.probe_far_every;
+    out.probe_share=ifx cfg.probe_share==0.0 then SC_PROBE_SHARE else cfg.probe_share;
+    out.n_step_probe=out.probe_every;
     out.enabled[0]=true;
     for s:1..<SC_SOURCES {
         if cfg.enabled[s] {
@@ -498,6 +539,135 @@ sc_choose :: (ctrl:ScController,concurrency:int,ngram_avail_k:int,ngram_conf:f64
     return best;
 }
 
+sc_eval_candidate :: (ctrl:ScController,bucket:int,concurrency:int,src:ScSource,k:int)->ScDecision #effects(all) {
+    s:=cast(int)src;
+    off:=s*SC_MAX_K;
+    e:=sc_expected_tokens(ctrl.accept[off..<off+SC_MAX_K],k);
+    c:=sc_step_cost_ms(ctrl.base_ms[bucket],ctrl.gamma_ms[bucket],ctrl.draft_ms[s],k);
+    r:=e/c;
+    return ScDecision.{
+        status=ScStatus.ok,
+        bucket=bucket,
+        source=src,
+        k=k,
+        expected_tokens=e,
+        step_cost_ms=c,
+        tok_per_ms=r,
+        batch_tok_per_ms=cast(f64)concurrency*r
+    };
+}
+
+sc_streams_no_draft :: (ctrl:ScController,n_busy_streams:int)->bool #export_c #effects(all) {
+    return ctrl.n_streams_no_draft>0 && n_busy_streams>=ctrl.n_streams_no_draft;
+}
+
+sc_expected_probe_loss :: (ctrl:ScController,concurrency:int,cur_src:ScSource,cur_k:int,probe_src:ScSource,probe_k:int)->f64 #export_c #effects(all) {
+    b:=sc_bucket(concurrency);
+    if ctrl.status!=ScStatus.ok || b<0 {return 0.0;}
+    d_cur:=sc_eval_candidate(ctrl,b,concurrency,cur_src,cur_k);
+    d_prb:=sc_eval_candidate(ctrl,b,concurrency,probe_src,probe_k);
+    t_ratio:=d_prb.step_cost_ms/d_cur.step_cost_ms;
+    loss:=d_cur.expected_tokens*t_ratio-d_prb.expected_tokens;
+    if loss<=0.0 {return 0.0;} // mutant: equivalent (at loss == 0.0 multiplying by concurrency also yields 0.0)
+    return cast(f64)concurrency*loss;
+}
+
+sc_choose_step :: (ctrl:ScController,n_busy_streams:int,concurrency:int,ngram_avail_k:int,ngram_conf:f64)->ScStepResult #export_c #effects(all) {
+    if ctrl.status!=ScStatus.ok {
+        return ScStepResult.{ctrl=ctrl,decision=ScDecision.{status=ctrl.status}};
+    }
+    b:=sc_bucket(concurrency);
+    if b<0 || n_busy_streams<concurrency || n_busy_streams>SC_MAX_BUSY_STREAMS {
+        return ScStepResult.{ctrl=ctrl,decision=ScDecision.{status=ScStatus.concurrency}};
+    }
+    if ngram_avail_k<0 || ngram_avail_k>SC_MAX_K {
+        return ScStepResult.{ctrl=ctrl,decision=ScDecision.{status=ScStatus.draft_k}};
+    }
+    if !sc_prob(ngram_conf) {
+        return ScStepResult.{ctrl=ctrl,decision=ScDecision.{status=ScStatus.probability}};
+    }
+
+    // 1. Prefill-inclusive n_streams_no_draft ceiling: pauses neural drafters & MTP catch-up while keeping profitable ngram_lookup.
+    if sc_streams_no_draft(ctrl,n_busy_streams) {
+        best_ng:=sc_eval_candidate(ctrl,b,concurrency,ScSource.none,0);
+        lim:=ctrl.max_k[1];
+        if ngram_avail_k<lim {lim=ngram_avail_k;} // mutant: equivalent (at ngram_avail_k == lim both branches keep lim)
+        for k:1..<lim+1 {
+            cand:=sc_eval_candidate(ctrl,b,concurrency,ScSource.ngram_lookup,k);
+            if cand.tok_per_ms>best_ng.tok_per_ms {best_ng=cand;}
+        }
+        return ScStepResult.{ctrl=ctrl,decision=best_ng,is_probe=false,mtp_pause_catchup=true,expected_probe_loss=0.0};
+    }
+
+    // 2. N = 1 lone-stream clock-invariance: pin (source, K) from configured capacities only (0 wall-clock dependence).
+    if n_busy_streams==1 {
+        if ctrl.enabled[1] && ngram_avail_k>0 && ngram_conf>=ctrl.ngram_bypass_conf {
+            ng_k:=ctrl.max_k[1];
+            if ngram_avail_k<ng_k {ng_k=ngram_avail_k;} // mutant: equivalent (at ngram_avail_k == ng_k both branches keep ng_k)
+            return ScStepResult.{ctrl=ctrl,decision=sc_eval_candidate(ctrl,0,1,ScSource.ngram_lookup,ng_k),is_probe=false,mtp_pause_catchup=false,expected_probe_loss=0.0};
+        }
+        pin_s:=ScSource.none;
+        pin_k:=0;
+        for s:2..<SC_SOURCES {
+            if ctrl.enabled[s] && ctrl.max_k[s]>pin_k {
+                pin_s=cast(ScSource)s;
+                pin_k=ctrl.max_k[s];
+            }
+        }
+        if pin_k>0 {
+            return ScStepResult.{ctrl=ctrl,decision=sc_eval_candidate(ctrl,0,1,pin_s,pin_k),is_probe=false,mtp_pause_catchup=false,expected_probe_loss=0.0};
+        }
+        if ctrl.enabled[1] && ngram_avail_k>0 {
+            ng_k2:=ctrl.max_k[1];
+            if ngram_avail_k<ng_k2 {ng_k2=ngram_avail_k;} // mutant: equivalent (at ngram_avail_k == ng_k2 both branches keep ng_k2)
+            return ScStepResult.{ctrl=ctrl,decision=sc_eval_candidate(ctrl,0,1,ScSource.ngram_lookup,ng_k2),is_probe=false,mtp_pause_catchup=false,expected_probe_loss=0.0};
+        }
+        return ScStepResult.{ctrl=ctrl,decision=sc_eval_candidate(ctrl,0,1,ScSource.none,0),is_probe=false,mtp_pause_catchup=false,expected_probe_loss=0.0};
+    }
+
+    // 3. Multi-stream (n_busy_streams >= 2) Pareto argmax + < 0.5% probe-share exploration gate.
+    next:=ctrl;
+    best:=sc_choose(ctrl,concurrency,ngram_avail_k,ngram_conf);
+    any_neural:=ctrl.enabled[2] || ctrl.enabled[3] || ctrl.enabled[4];
+    if any_neural && best.source!=ScSource.ngram_lookup && ctrl.probe_every>0 {
+        next.n_steps+=1;
+        if next.n_steps>=next.n_step_probe {
+            k_cur:=best.k;
+            used_far:=ctrl.probe_far_every>0 && (next.n_probes+1)%ctrl.probe_far_every==0 && k_cur>=2;
+            prb_src:=best.source;
+            prb_k:=k_cur-1;
+            if used_far {
+                prb_k=next.n_far%(k_cur-1);
+            } else if k_cur==0 {
+                best_k1_r:=0.0;
+                for s:2..<SC_SOURCES {
+                    if ctrl.enabled[s] {
+                        cand1:=sc_eval_candidate(ctrl,b,concurrency,cast(ScSource)s,1);
+                        if cand1.tok_per_ms>best_k1_r {
+                            best_k1_r=cand1.tok_per_ms;
+                            prb_src=cast(ScSource)s;
+                        }
+                    }
+                }
+                prb_k=1;
+            } else if k_cur<ctrl.max_k[cast(int)best.source] {
+                prb_k=k_cur+1;
+            }
+            if prb_k==0 {prb_src=ScSource.none;}
+            loss:=sc_expected_probe_loss(ctrl,concurrency,best.source,k_cur,prb_src,prb_k);
+            if next.probe_cost_tokens+loss<=next.probe_share*next.returned_tokens {
+                next.probe_cost_tokens+=loss;
+                next.n_step_probe=next.n_steps+next.probe_every;
+                if used_far {next.n_far+=1;}
+                next.n_probes+=1;
+                prb_dec:=sc_eval_candidate(next,b,concurrency,prb_src,prb_k);
+                return ScStepResult.{ctrl=next,decision=prb_dec,is_probe=true,mtp_pause_catchup=false,expected_probe_loss=loss};
+            }
+        }
+    }
+    return ScStepResult.{ctrl=next,decision=best,is_probe=false,mtp_pause_catchup=false,expected_probe_loss=0.0};
+}
+
 sc_observe_raw :: (ctrl:ScController,concurrency:int,source_tag:u8,drafted_k:int,accepted_k:int,verify_ms:f64,draft_ms_meas:f64)->ScController #export_c #effects(all) {
     if !sc_source_known(source_tag) {
         out:=ctrl;
@@ -545,6 +715,7 @@ sc_observe :: (ctrl:ScController,concurrency:int,source:ScSource,drafted_k:int,a
     out.base_ms[b]=nb;
     out.gamma_ms[b]=ng;
     out.obs[b]+=1;
+    out.returned_tokens+=cast(f64)(concurrency*(1+accepted_k));
 
     if si>0 {
         w_keep:=1.0-out.alpha;
@@ -785,6 +956,30 @@ sc_gpu_select :: (pol:ScGpuPolicy,q:ScGpuQuery)->ScGpuDecision #export_c #effect
     return off_dec;
 }
 
+sc_gpu_select_qos :: (pol:ScGpuPolicy,q:ScGpuQuery,n_busy_streams:int,n_streams_no_draft:int)->ScGpuDecision #export_c #effects(all) {
+    if n_busy_streams<q.concurrency || n_busy_streams>SC_MAX_BUSY_STREAMS {
+        return ScGpuDecision.{status=ScStatus.concurrency};
+    }
+    if n_streams_no_draft< -1 || n_streams_no_draft>SC_MAX_BUSY_STREAMS {
+        return ScGpuDecision.{status=ScStatus.config};
+    }
+    lim:=ifx n_streams_no_draft==0 then SC_N_STREAMS_NO_DRAFT else n_streams_no_draft;
+    qa:=q;
+    if lim>=1 && n_busy_streams>=lim {
+        qa.dflash_loaded=false;
+        qa.mtp_loaded=false;
+        return sc_gpu_select(pol,qa);
+    }
+    if n_busy_streams==1 {
+        // Pin lone-stream timing parameters to canonical clock-independent constants so K never drifts on OS/GPU jitter!
+        qa.base_decode_ms=100.0;
+        qa.verify_per_tok_ms=0.01;
+        qa.dflash_draft_ms=0.01;
+        qa.mtp_draft_ms=0.01;
+    }
+    return sc_gpu_select(pol,qa);
+}
+
 #test "sc_gpu_select 5-tier priority cascade, concurrency cutoff, high-temp throttling, calibration, and IR7 witness" {
     pol:=sc_gpu_default_policy();
     #assert pol.c_max_dflash==1 && pol.c_max_mtp==4 && pol.c_cutoff==5 && pol.max_k_scaffold==8 && pol.max_k_ngram==6 && pol.max_k_dflash==7 && pol.max_k_mtp_c1==3 && pol.max_k_mtp_multi==2;
@@ -964,4 +1159,335 @@ sc_gpu_select :: (pol:ScGpuPolicy,q:ScGpuQuery)->ScGpuDecision #export_c #effect
     if conc>pol.c_cutoff {#assert d.drafter==ScGpuDrafter.off && d.k==0;}
     if d.drafter==ScGpuDrafter.off {#assert d.k==0 && d.expected_speedup==1.0;}
     else {#assert d.k>=1 && d.k<=SC_MAX_K && d.expected_speedup>1.0;}
+}
+
+#test "AC-06 <0.5% probe-share exploration gate, prose->code recovery, N=1 clock-invariance, and n_streams_no_draft" {
+    // 1. Default initialization & config validation boundaries for AC-06 fields:
+    base:=sc_test_config();
+    c0:=sc_init(base);
+    #assert c0.status==ScStatus.ok && c0.n_streams_no_draft==12 && c0.probe_every==8 && c0.probe_far_every==4 && c0.probe_share==0.005;
+    #assert c0.n_steps==0 && c0.n_step_probe==8 && c0.n_probes==0 && c0.n_far==0 && c0.returned_tokens==0.0 && c0.probe_cost_tokens==0.0;
+
+    xc:=base;xc.n_streams_no_draft=-2;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.n_streams_no_draft=-1;c_nolim:=sc_init(xc);#assert c_nolim.status==ScStatus.ok && c_nolim.n_streams_no_draft== -1;
+    xc=base;xc.n_streams_no_draft=192;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).n_streams_no_draft==192;
+    xc=base;xc.n_streams_no_draft=193;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.probe_every=-2;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.probe_every=-1;c_noprb:=sc_init(xc);#assert c_noprb.status==ScStatus.ok && c_noprb.probe_every== -1 && c_noprb.n_step_probe== -1;
+    xc=base;xc.probe_every=1;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).n_step_probe==1;
+    xc=base;xc.probe_every=1024;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).probe_every==1024;
+    xc=base;xc.probe_every=1025;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.probe_far_every=-2;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.probe_far_every=-1;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).probe_far_every== -1;
+    xc=base;xc.probe_far_every=1024;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).probe_far_every==1024;
+    xc=base;xc.probe_far_every=1025;#assert sc_init(xc).status==ScStatus.config;
+    xc=base;xc.probe_share=-0.01;#assert sc_init(xc).status==ScStatus.probability;
+    xc=base;xc.probe_share=1.0;#assert sc_init(xc).status==ScStatus.ok && sc_init(xc).probe_share==1.0;
+    xc=base;xc.probe_share=1.01;#assert sc_init(xc).status==ScStatus.probability;
+
+    // Validation refusals on sc_choose_step & sc_expected_probe_loss (including N=1 avail_k bounds):
+    bad_c:=c0;bad_c.status=ScStatus.config;
+    #assert sc_choose_step(bad_c,1,1,0,0.0).decision.status==ScStatus.config;
+    #assert sc_expected_probe_loss(bad_c,2,ScSource.none,0,ScSource.mtp,1)==0.0;
+    #assert sc_expected_probe_loss(c0,0,ScSource.none,0,ScSource.mtp,1)==0.0;
+    #assert sc_choose_step(c0,1,0,0,0.0).decision.status==ScStatus.concurrency;
+    #assert sc_choose_step(c0,1,2,0,0.0).decision.status==ScStatus.concurrency; // n_busy_streams < concurrency!
+    #assert sc_choose_step(c0,192,2,0,0.0).decision.status==ScStatus.ok;
+    #assert sc_choose_step(c0,193,2,0,0.0).decision.status==ScStatus.concurrency;
+    #assert sc_choose_step(c0,1,1,-1,0.0).decision.status==ScStatus.draft_k;
+    #assert sc_choose_step(c0,1,1,8,0.0).decision.status==ScStatus.ok;
+    #assert sc_choose_step(c0,1,1,9,0.0).decision.status==ScStatus.draft_k;
+    #assert sc_choose_step(c0,2,2,-1,0.0).decision.status==ScStatus.draft_k;
+    #assert sc_choose_step(c0,2,2,9,0.0).decision.status==ScStatus.draft_k;
+    #assert sc_choose_step(c0,2,2,0,-0.1).decision.status==ScStatus.probability;
+    #assert sc_choose_step(c0,2,2,0,1.1).decision.status==ScStatus.probability;
+    // Exact returned_tokens formula in sc_observe: concurrency * (1 + accepted_k):
+    obs_rt:=sc_observe(c0,3,ScSource.mtp,2,1,13.0,1.0);
+    #assert obs_rt.returned_tokens==6.0;
+
+    // 2. N = 1 lone-stream clock-invariance (with exact bucket, tok_per_ms, batch_tok_per_ms, flags):
+    ca:=sc_init(base);
+    cb_slow:=sc_init(base);
+    for stp:0..<20 {
+        ca=sc_observe(ca,1,ScSource.dflash2,8,8,2.0,0.1);
+        cb_slow=sc_observe(cb_slow,1,ScSource.dflash2,8,0,250.0,90.0);
+    }
+    sa1:=sc_choose_step(ca,1,1,0,0.0);
+    sb1:=sc_choose_step(cb_slow,1,1,0,0.0);
+    #assert sa1.decision.source==ScSource.dflash2 && sa1.decision.k==8 && sa1.decision.bucket==0 && !sa1.is_probe && !sa1.mtp_pause_catchup;
+    #assert sa1.decision.batch_tok_per_ms==sa1.decision.tok_per_ms;
+    #assert sb1.decision.source==ScSource.dflash2 && sb1.decision.k==8 && !sb1.is_probe && !sb1.mtp_pause_catchup;
+    // Also test max_k == 1 at N=1 (kills pin_k := 0 -> 1 and pin_k > 0 -> > 1):
+    k1_cfg:=base;k1_cfg.enabled=[5]bool.[true,false,true,false,false];k1_cfg.max_k=[5]int.[0,0,1,0,0];
+    sk1:=sc_choose_step(sc_init(k1_cfg),1,1,0,0.0);
+    #assert sk1.decision.source==ScSource.mtp && sk1.decision.k==1 && sk1.decision.bucket==0 && sk1.decision.batch_tok_per_ms==sk1.decision.tok_per_ms && !sk1.is_probe && !sk1.mtp_pause_catchup;
+    // Tie in max_k at N=1 keeps earlier neural source (mtp=2 before dspark=3 when both have max_k=4, dflash2 disabled):
+    tie1_cfg:=base;tie1_cfg.enabled=[5]bool.[true,true,true,true,false];tie1_cfg.max_k=[5]int.[0,6,4,4,0];
+    ct1:=sc_init(tie1_cfg);
+    st1:=sc_choose_step(ct1,1,1,0,0.0);
+    #assert st1.decision.source==ScSource.mtp && st1.decision.k==4;
+    // High-confidence N-gram bypass at N=1 (avail_k == 1, 3, 8; bucket==0, batch_tok_per_ms==tok_per_ms, !is_probe, !mtp_pause_catchup):
+    sng_1:=sc_choose_step(ct1,1,1,1,0.96);
+    #assert sng_1.decision.source==ScSource.ngram_lookup && sng_1.decision.k==1 && sng_1.decision.bucket==0 && sng_1.decision.batch_tok_per_ms==sng_1.decision.tok_per_ms && !sng_1.is_probe && !sng_1.mtp_pause_catchup;
+    sng_hi:=sc_choose_step(ct1,1,1,3,0.96);
+    #assert sng_hi.decision.source==ScSource.ngram_lookup && sng_hi.decision.k==3;
+    sng_cap:=sc_choose_step(ct1,1,1,8,0.96);
+    #assert sng_cap.decision.source==ScSource.ngram_lookup && sng_cap.decision.k==6;
+    sng_lo:=sc_choose_step(ct1,1,1,3,0.95);
+    #assert sng_lo.decision.source==ScSource.mtp && sng_lo.decision.k==4;
+    // Only N-gram enabled at N=1 (avail_k == 1, 6, 0; checking bucket, batch_tok_per_ms, !is_probe, !mtp_pause_catchup):
+    ng_only_cfg:=base;ng_only_cfg.enabled=[5]bool.[true,true,false,false,false];ng_only_cfg.max_k=[5]int.[0,4,0,0,0];
+    c_ngo:=sc_init(ng_only_cfg);
+    s_ngo1:=sc_choose_step(c_ngo,1,1,1,0.50);
+    #assert s_ngo1.decision.source==ScSource.ngram_lookup && s_ngo1.decision.k==1 && s_ngo1.decision.bucket==0 && s_ngo1.decision.batch_tok_per_ms==s_ngo1.decision.tok_per_ms && !s_ngo1.is_probe && !s_ngo1.mtp_pause_catchup;
+    #assert sc_choose_step(c_ngo,1,1,6,0.50).decision.k==4;
+    s_ngo0:=sc_choose_step(c_ngo,1,1,0,0.50);
+    #assert s_ngo0.decision.source==ScSource.none && s_ngo0.decision.k==0 && s_ngo0.decision.bucket==0 && s_ngo0.decision.batch_tok_per_ms==s_ngo0.decision.tok_per_ms && !s_ngo0.is_probe && !s_ngo0.mtp_pause_catchup;
+
+    // 3. Prefill-inclusive n_streams_no_draft (default 12, custom 1, zero-struct 0):
+    #assert !sc_streams_no_draft(ScController.{},0) && !sc_streams_no_draft(c0,11) && sc_streams_no_draft(c0,12) && !sc_streams_no_draft(c_nolim,100);
+    xc1:=base;xc1.n_streams_no_draft=1;#assert sc_streams_no_draft(sc_init(xc1),1);
+    s_b11:=sc_choose_step(c0,11,2,0,0.0);
+    #assert s_b11.decision.source!=ScSource.none && s_b11.decision.k>0 && !s_b11.mtp_pause_catchup;
+    s_b12_off:=sc_choose_step(c0,12,2,0,0.0);
+    #assert s_b12_off.decision.source==ScSource.none && s_b12_off.decision.k==0 && !s_b12_off.is_probe && s_b12_off.mtp_pause_catchup;
+    // avail_k == 1 at n_busy_streams == 12 (plus verify batch_tok_per_ms == 2 * tok_per_ms and distinct per-source accept offset!):
+    c0_diff:=c0;c0_diff.accept[1*SC_MAX_K+0]=0.90;c0_diff.accept[2*SC_MAX_K+0]=0.10;
+    s_b12_ng1:=sc_choose_step(c0_diff,12,2,1,0.80);
+    #assert s_b12_ng1.decision.source==ScSource.ngram_lookup && s_b12_ng1.decision.k==1 && !s_b12_ng1.is_probe && s_b12_ng1.mtp_pause_catchup;
+    #assert abs(s_b12_ng1.decision.expected_tokens-1.90)<1e-12 && abs(s_b12_ng1.decision.batch_tok_per_ms-2.0*s_b12_ng1.decision.tok_per_ms)<1e-12;
+    s_b12_ng_cap:=sc_choose_step(c0,12,2,8,0.80);
+    #assert s_b12_ng_cap.decision.source==ScSource.ngram_lookup && s_b12_ng_cap.decision.k==6;
+    // Exact tie at n_busy_streams >= 12 keeps smaller k (k=0 over k=1):
+    tie12_cfg:=base;tie12_cfg.init_accept=1.0;tie12_cfg.init_base_ms[1]=10.0;tie12_cfg.init_gamma_ms[1]=10.0;
+    #assert sc_choose_step(sc_init(tie12_cfg),12,2,2,0.80).decision.source==ScSource.none;
+    no_ng_cfg:=base;no_ng_cfg.enabled[1]=false;
+    #assert sc_choose_step(sc_init(no_ng_cfg),12,2,4,0.99).decision.source==ScSource.none;
+
+    // 4. Exploration-bounded neighbor probing (< 0.5% token share) & prose -> code recovery!
+    //    Setup N=2 controller with MTP (max_k=4):
+    pcfg:=base;
+    pcfg.alpha=0.35;
+    pcfg.enabled=[5]bool.[true,true,true,false,false];
+    pcfg.max_k=[5]int.[0,4,4,0,0];
+    pcfg.init_draft_ms=[5]f64.[0.0,0.0,1.0,0.0,0.0];
+    pcfg.init_accept=0.80;
+    pctrl:=sc_init(pcfg);
+
+    // Zero-expected-loss probe check + exact numerical probe loss at concurrency=1 and concurrency=3:
+    #assert sc_expected_probe_loss(pctrl,2,ScSource.none,0,ScSource.mtp,2)==0.0;
+    #assert sc_expected_probe_loss(pctrl,1,ScSource.mtp,4,ScSource.none,0)>0.0;
+    // Exact check at concurrency=3 (bucket 2: base=13.0, gamma=1.5; mtp draft=1.0, accept=0.80):
+    // cur=(mtp,1): e_cur = 1.80, c_cur = 13 + 1.5 + 1.0 = 15.5; prb=(none,0): e_prb = 1.0, c_prb = 13.0 -> loss = 3 * (1.80*(13.0/15.5) - 1.0)!
+    want_l3:=3.0*(1.80*(13.0/15.5)-1.0);
+    #assert abs(sc_expected_probe_loss(pctrl,3,ScSource.mtp,1,ScSource.none,0)-want_l3)<1e-12;
+
+    // Phase A (prose, 0% acceptance): MTP drops to K*=0 (ScSource.none), accumulating returned_tokens.
+    for stp:0..<80 {
+        sr:=sc_choose_step(pctrl,2,2,0,0.0);
+        pctrl=sr.ctrl;
+        #assert pctrl.probe_cost_tokens<=pctrl.probe_share*pctrl.returned_tokens;
+        d_k:=sr.decision.k;
+        pctrl=sc_observe(pctrl,2,sr.decision.source,d_k,0,11.0+0.8*cast(f64)d_k,ifx d_k>0 then 1.0 else 0.0);
+        #assert pctrl.probe_cost_tokens<=pctrl.probe_share*pctrl.returned_tokens;
+    }
+    // Verify K* dropped to 0 during prose:
+    #assert sc_choose(pctrl,2,0,0.0).k==0;
+
+    // Phase B (dense repetitive TypeScript/JSON tool args, 100% acceptance on K=1..4!):
+    // Periodic neighbor probes refresh K=0 -> 1 -> 2 -> 3 -> 4 while keeping probe_cost_tokens <= 0.005 * returned_tokens!
+    saw_probe:=false;
+    for stp:0..<260 {
+        sr:=sc_choose_step(pctrl,2,2,0,0.0);
+        pctrl=sr.ctrl;
+        if sr.is_probe {saw_probe=true;}
+        #assert pctrl.probe_cost_tokens<=0.005*pctrl.returned_tokens;
+        d_k:=sr.decision.k;
+        pctrl=sc_observe(pctrl,2,sr.decision.source,d_k,d_k,11.0+0.8*cast(f64)d_k,ifx d_k>0 then 1.0 else 0.0);
+        #assert pctrl.probe_cost_tokens<=0.005*pctrl.returned_tokens;
+    }
+    #assert saw_probe && sc_choose(pctrl,2,0,0.0).source==ScSource.mtp && sc_choose(pctrl,2,0,0.0).k>=3;
+
+    // Verify far-shorter probe cycling across 16 probes (wrapping n_far % (k_cur-1) at n_far==3!) and exact step cadence:
+    fcfg:=pcfg;fcfg.probe_share=0.50;
+    fc:=sc_init(fcfg);
+    fc=sc_observe(fc,2,ScSource.mtp,4,4,14.2,1.0); // seed returned_tokens = 10
+    prb_ks:[16]int;
+    n_prb_got:=0;
+    for stp:0..<140 {
+        sr:=sc_choose_step(fc,2,2,0,0.0);
+        if stp<7 {#assert !sr.is_probe;}
+        if stp==7 {#assert sr.is_probe && !sr.mtp_pause_catchup && sr.ctrl.n_step_probe==16;}
+        if stp==8 {#assert !sr.is_probe;}
+        if stp==15 {#assert sr.is_probe && sr.ctrl.n_step_probe==24;}
+        fc=sr.ctrl;
+        if sr.is_probe && n_prb_got<16 {
+            prb_ks[n_prb_got]=sr.decision.k;
+            n_prb_got+=1;
+        }
+        fc=sc_observe(fc,2,sr.decision.source,sr.decision.k,sr.decision.k,11.0+0.8*cast(f64)sr.decision.k,ifx sr.decision.k>0 then 1.0 else 0.0);
+    }
+    // At k_cur == 4 (max_k=4): probes 3, 7, 11, 15 visit far prb_k == 0, 1, 2, 0 (wraps mod 3 at probe 15)!
+    #assert n_prb_got==16 && prb_ks[0]==3 && prb_ks[3]==0 && prb_ks[7]==1 && prb_ks[11]==2 && prb_ks[15]==0;
+
+    // Exact boundary test on probe_every==1, probe_far_every==1 at k_cur==2 (far probe picks prb_k==0 whereas neighbor would pick 3!),
+    // disabled probe_far_every==0, disabled probe_every==0, only dspark (s=3) enabled, and exact equality probe_cost + loss == probe_share * returned_tokens!
+    k2_cfg:=pcfg;k2_cfg.max_k[2]=3;k2_cfg.probe_every=1;k2_cfg.probe_far_every=1;k2_cfg.probe_share=1.0;
+    ck2:=sc_init(k2_cfg);
+    // Make k=2 win over k=1 and k=3: accept = [0.9, 0.9, 0.0] -> E(1)=1.9, E(2)=2.71, E(3)=2.71 -> best is k=2!
+    ck2.accept[2*SC_MAX_K+0]=0.9;ck2.accept[2*SC_MAX_K+1]=0.9;ck2.accept[2*SC_MAX_K+2]=0.0;
+    ck2.returned_tokens=100.0;
+    sr_k2:=sc_choose_step(ck2,2,2,0,0.0); // k_cur==2, probe_far_every==1 -> used_far==true -> prb_k == 0!
+    #assert sr_k2.is_probe && sr_k2.decision.k==0;
+    // With probe_far_every == 0 (or -1), used_far is false so k_cur==2 probes neighbor k_cur+1 == 3!
+    ck2_nofar:=ck2;ck2_nofar.probe_far_every=0;
+    sr_k2_nf:=sc_choose_step(ck2_nofar,2,2,0,0.0);
+    #assert sr_k2_nf.is_probe && sr_k2_nf.decision.k==3;
+    // With probe_every == 0 on raw struct, does not probe:
+    ck2_pe0:=ck2;ck2_pe0.probe_every=0;
+    #assert !sc_choose_step(ck2_pe0,2,2,0,0.0).is_probe;
+    // Exact equality on probe budget: set returned_tokens so probe_share * returned_tokens == loss EXACTLY;
+    // first probe succeeds (<=), accumulating probe_cost_tokens == loss, so immediate second probe without more returned_tokens is rejected!
+    eq_loss:=sc_expected_probe_loss(ck2_nofar,2,ScSource.mtp,2,ScSource.mtp,3);
+    #assert eq_loss>0.0;
+    ck_eq:=ck2_nofar;ck_eq.probe_share=0.5;ck_eq.returned_tokens=eq_loss*2.0;ck_eq.probe_cost_tokens=0.0;
+    sr_eq1:=sc_choose_step(ck_eq,2,2,0,0.0);
+    #assert sr_eq1.is_probe && sr_eq1.ctrl.probe_cost_tokens==eq_loss;
+    sr_eq2:=sc_choose_step(sr_eq1.ctrl,2,2,0,0.0);
+    #assert !sr_eq2.is_probe;
+
+    // Only dspark (enabled[3]==true) enabled triggers probing (kills enabled[3] -> enabled[4]):
+    ds_only_cfg:=base;ds_only_cfg.enabled=[5]bool.[true,false,false,true,false];ds_only_cfg.max_k=[5]int.[0,0,0,3,0];
+    ds_only_cfg.probe_every=1;ds_only_cfg.probe_share=1.0;
+    cds:=sc_init(ds_only_cfg);cds.returned_tokens=100.0;
+    #assert sc_choose_step(cds,2,2,0,0.0).is_probe;
+
+    // At k_cur == 0: verify s=2 faster than s=3 keeps s=2 (kills best_k1_r assignment removal),
+    // exact tie keeps s=2 (kills > -> >=), and s=2 better at k=1 while s=3 better at k=2 still picks s=2 for k=1 probe!
+    k0_tie_cfg:=base;k0_tie_cfg.enabled=[5]bool.[true,false,true,true,false];k0_tie_cfg.max_k=[5]int.[0,0,3,3,0];
+    k0_tie_cfg.init_draft_ms=[5]f64.[0.0,0.0,2.0,2.0,0.0];k0_tie_cfg.init_accept=0.05;k0_tie_cfg.probe_every=1;k0_tie_cfg.probe_share=1.0;
+    ck0_tie:=sc_init(k0_tie_cfg);ck0_tie.returned_tokens=100.0;
+    #assert sc_choose_step(ck0_tie,2,2,0,0.0).decision.source==ScSource.mtp;
+    // Make s=2 faster at k=1 (accept[2,0]=0.20, accept[2,1]=0.0) while s=3 is slower at k=1 but higher at k=2 (accept[3,0]=0.10, accept[3,1]=1.0):
+    ck0_s2:=ck0_tie;ck0_s2.accept[2*SC_MAX_K+0]=0.20;ck0_s2.accept[2*SC_MAX_K+1]=0.0;
+    ck0_s2.accept[3*SC_MAX_K+0]=0.10;ck0_s2.accept[3*SC_MAX_K+1]=1.0;
+    #assert sc_choose(ck0_s2,2,0,0.0).k==0 && sc_choose_step(ck0_s2,2,2,0,0.0).decision.source==ScSource.mtp;
+
+    // Also test k_cur == 1 at max_k == 1 neighbor probe down to prb_k == 0 (ScSource.none), and k_cur < max_k neighbor probe up to k_cur + 1:
+    m1_cfg:=pcfg;m1_cfg.max_k[2]=1;m1_cfg.probe_share=0.50;
+    mc1:=sc_init(m1_cfg);
+    mc1=sc_observe(mc1,2,ScSource.mtp,1,1,11.8,0.5);
+    saw_down0:=false;
+    for stp:0..<16 {
+        sr:=sc_choose_step(mc1,2,2,0,0.0);
+        mc1=sr.ctrl;
+        if sr.is_probe && sr.decision.k==0 && sr.decision.source==ScSource.none {saw_down0=true;}
+        mc1=sc_observe(mc1,2,sr.decision.source,sr.decision.k,sr.decision.k,11.8,0.5);
+    }
+    #assert saw_down0;
+
+    // Also test k_cur == 0 picking higher-rate neural drafter at k=1 (dspark faster than mtp), and skipping probes when ngram_lookup wins or probe_every == -1:
+    two_n_cfg:=base;two_n_cfg.enabled=[5]bool.[true,true,true,true,false];two_n_cfg.max_k=[5]int.[0,4,3,3,0];
+    two_n_cfg.init_draft_ms=[5]f64.[0.0,0.0,9.0,0.5,0.0];two_n_cfg.init_accept=0.10;two_n_cfg.probe_share=0.50;
+    ctn:=sc_init(two_n_cfg);
+    ctn=sc_observe(ctn,2,ScSource.none,0,0,11.0,0.0);
+    saw_dspark_prb:=false;
+    for stp:0..<12 {
+        sr:=sc_choose_step(ctn,2,2,0,0.0);
+        ctn=sr.ctrl;
+        if sr.is_probe && sr.decision.source==ScSource.dspark && sr.decision.k==1 {saw_dspark_prb=true;}
+        ctn=sc_observe(ctn,2,sr.decision.source,sr.decision.k,0,11.0,0.5);
+    }
+    #assert saw_dspark_prb;
+    // When ngram_lookup wins, neural probe counter does not fire; when probe_every == -1, n_steps stays 0:
+    ctn_ng:=sc_choose_step(ctn,2,2,3,0.99);
+    #assert ctn_ng.decision.source==ScSource.ngram_lookup && !ctn_ng.is_probe && ctn_ng.ctrl.n_steps==ctn.n_steps;
+    nop_res:=sc_choose_step(c_noprb,2,2,0,0.0);
+    #assert !nop_res.is_probe && nop_res.ctrl.n_steps==0;
+    ngo_m:=sc_choose_step(c_ngo,2,2,0,0.0);
+    #assert !ngo_m.is_probe && ngo_m.ctrl.n_steps==0;
+
+    // 5. sc_gpu_select_qos tests (N=1 clock-invariance on both MTP & DFlash2 & n_streams_no_draft neural pause keeping scaffold/ngram):
+    gpol:=sc_gpu_default_policy();
+    gq:=ScGpuQuery.{
+        concurrency=1,forced_mode=SC_MODE_AUTO,scaffold_k=0,ngram_k=0,ngram_unique=false,
+        dflash_loaded=false,mtp_loaded=true,ema_tau_dflash=4.0,ema_accept_mtp=0.70,temperature=0.0,
+        base_decode_ms=10.0,verify_per_tok_ms=0.5,dflash_draft_ms=1.0,mtp_draft_ms=0.5
+    };
+    // Test each timing override individually at N=1 so removing ANY of the 4 canonical overrides changes expected_speedup or drafter!
+    gq_b:=gq;gq_b.base_decode_ms=0.1;
+    gq_v:=gq;gq_v.verify_per_tok_ms=500.0;
+    gq_m:=gq;gq_m.mtp_draft_ms=500.0;
+    d_q0:=sc_gpu_select_qos(gpol,gq,1,0);
+    #assert d_q0.drafter==ScGpuDrafter.mtp && d_q0.k==3;
+    #assert sc_gpu_select_qos(gpol,gq_b,1,0).expected_speedup==d_q0.expected_speedup;
+    #assert sc_gpu_select_qos(gpol,gq_v,1,0).expected_speedup==d_q0.expected_speedup;
+    #assert sc_gpu_select_qos(gpol,gq_m,1,0).expected_speedup==d_q0.expected_speedup;
+    gq_df:=gq;gq_df.dflash_loaded=true;
+    gq_df_slow:=gq_df;gq_df_slow.dflash_draft_ms=500.0;
+    #assert sc_gpu_select_qos(gpol,gq_df,1,0).drafter==ScGpuDrafter.dflash2;
+    #assert sc_gpu_select_qos(gpol,gq_df_slow,1,0).expected_speedup==sc_gpu_select_qos(gpol,gq_df,1,0).expected_speedup;
+    // At n_busy_streams == 12 (or custom limit == 1), neural MTP/DFlash2 pause while scaffold/ngram still run!
+    #assert sc_gpu_select_qos(gpol,gq_df,1,1).drafter==ScGpuDrafter.off;
+    #assert sc_gpu_select_qos(gpol,gq_df,11,0).drafter==ScGpuDrafter.dflash2;
+    #assert sc_gpu_select_qos(gpol,gq_df,12,0).drafter==ScGpuDrafter.off;
+    #assert sc_gpu_select_qos(gpol,gq_df,12,-1).drafter==ScGpuDrafter.dflash2;
+    gq_ng:=gq_df;gq_ng.ngram_k=4;gq_ng.ngram_unique=true;
+    #assert sc_gpu_select_qos(gpol,gq_ng,12,12).drafter==ScGpuDrafter.ngram_ast && sc_gpu_select_qos(gpol,gq_ng,12,12).k==4;
+    #assert sc_gpu_select_qos(gpol,gq,0,12).status==ScStatus.concurrency && sc_gpu_select_qos(gpol,gq,193,12).status==ScStatus.concurrency;
+    #assert sc_gpu_select_qos(gpol,gq,1,-2).status==ScStatus.config && sc_gpu_select_qos(gpol,gq,1,193).status==ScStatus.config;
+    d_192:=sc_gpu_select_qos(gpol,gq,192,192);
+    #assert d_192.status==ScStatus.ok && d_192.drafter==ScGpuDrafter.off;
+}
+
+#forall "probe_cost_tokens never exceeds probe_share * returned_tokens across adversarial multi-stream trajectories" seed:0..<80 {
+    cfg:=sc_test_config();
+    ctrl:=sc_init(cfg);
+    h:=(seed*1103515245+12345)%2147483648;
+    for stp:0..<64 {
+        h=(h*1103515245+12345)%2147483648;
+        conc:=1+h%16;
+        h=(h*1103515245+12345)%2147483648;
+        busy:=conc+h%8;
+        sr:=sc_choose_step(ctrl,busy,conc,h%3,0.5);
+        #assert sr.decision.status==ScStatus.ok;
+        ctrl=sr.ctrl;
+        #assert ctrl.probe_cost_tokens>=0.0 && ctrl.probe_cost_tokens<=ctrl.probe_share*ctrl.returned_tokens;
+        if busy>=ctrl.n_streams_no_draft {
+            #assert sr.mtp_pause_catchup && (sr.decision.source==ScSource.none || sr.decision.source==ScSource.ngram_lookup);
+        }
+        dk:=sr.decision.k;
+        acc:=ifx dk>0 then (h%(dk+1)) else 0;
+        vms:=8.0+cast(f64)(h%30);
+        dms:=ifx dk>0 then (0.5+cast(f64)(h%10)*0.5) else 0.0;
+        ctrl=sc_observe(ctrl,conc,sr.decision.source,dk,acc,vms,dms);
+        #assert ctrl.status==ScStatus.ok && ctrl.probe_cost_tokens<=ctrl.probe_share*ctrl.returned_tokens;
+    }
+}
+
+#forall "N = 1 lone-stream decision is 100% invariant to arbitrary wall-clock timing noise" seed:0..<80 {
+    cfg:=sc_test_config();
+    h:=(seed*1103515245+12345)%2147483648;
+    for s:1..<SC_SOURCES {
+        h=(h*1103515245+12345)%2147483648;
+        cfg.enabled[s]=(h%3!=0);
+        cfg.max_k[s]=ifx cfg.enabled[s] then (1+h%SC_MAX_K) else 0;
+    }
+    ca:=sc_init(cfg);
+    cb_jit:=sc_init(cfg);
+    for stp:0..<12 {
+        h=(h*1103515245+12345)%2147483648;
+        avail:=h%(SC_MAX_K+1);
+        conf:=cast(f64)(h%101)/100.0;
+        ra:=sc_choose_step(ca,1,1,avail,conf);
+        rb:=sc_choose_step(cb_jit,1,1,avail,conf);
+        #assert ra.decision.status==ScStatus.ok && rb.decision.status==ScStatus.ok;
+        #assert ra.decision.source==rb.decision.source && ra.decision.k==rb.decision.k && !ra.is_probe && !rb.is_probe;
+        ca=ra.ctrl;
+        cb_jit=rb.ctrl;
+        dk:=ra.decision.k;
+        acc:=ifx dk>0 then (h%(dk+1)) else 0;
+        ca=sc_observe(ca,1,ra.decision.source,dk,acc,1.0,ifx dk>0 then 0.1 else 0.0);
+        cb_jit=sc_observe(cb_jit,1,rb.decision.source,dk,0,500.0+cast(f64)(h%500),ifx dk>0 then 150.0 else 0.0);
+    }
 }

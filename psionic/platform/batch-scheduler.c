@@ -79,6 +79,37 @@ struct PsBatchTicket {
     int ev_count;
 };
 
+struct PsSamplerPool {
+#ifdef _WIN32
+    CRITICAL_SECTION call_mu;
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE start_cv;
+    CONDITION_VARIABLE done_cv;
+    HANDLE threads[PS_MULTI_SAMPLER_MAX_THREADS];
+#else
+    pthread_mutex_t call_mu;
+    pthread_mutex_t mu;
+    pthread_cond_t start_cv;
+    pthread_cond_t done_cv;
+    pthread_t threads[PS_MULTI_SAMPLER_MAX_THREADS];
+#endif
+    int n_threads;            /* total threads including caller (1..PS_MULTI_SAMPLER_MAX_THREADS) */
+    int n_workers;            /* background pthreads spawned (n_threads - 1) */
+    bool stop;
+    uint64_t epoch;
+    int active_workers;
+    int next_idx;
+    PsSlotSampleJob *cur_jobs;
+    int cur_n_jobs;
+    float *scratch[PS_MULTI_SAMPLER_MAX_THREADS];
+    int scratch_cap[PS_MULTI_SAMPLER_MAX_THREADS];
+};
+
+typedef struct {
+    PsSamplerPool *pool;
+    int worker_slot;
+} PsSamplerWorkerArg;
+
 struct PsBatchScheduler {
 #ifdef _WIN32
     CRITICAL_SECTION mu;
@@ -88,10 +119,12 @@ struct PsBatchScheduler {
     pthread_cond_t worker_cv;
 #endif
     bool shutdown_flag;
+    bool default_qos_applied;
     coax_t_CbLiveState cb;
     coax_t_ScController sc;
     PsBatchTicket *by_pool[PS_BATCH_MAX_POOL];
     PsBatchTicket *retiring_head;
+    PsSamplerPool *sampler_pool;
     float *sample_scratch;
     int *sample_idx;
     int sample_cap;
@@ -277,11 +310,521 @@ static bool bs_unlink_retiring_locked(PsBatchScheduler *s, PsBatchTicket *target
     return false;
 }
 
-static uint64_t bs_splitmix64(uint64_t *state) {
-    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+uint64_t ps_slot_counter_rng_u64(uint64_t rng_seed, uint64_t counter) {
+    uint64_t z = rng_seed + (counter + 1ULL) * 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
+}
+
+static uint64_t bs_splitmix64(uint64_t *state) {
+    uint64_t out = ps_slot_counter_rng_u64(*state, 0ULL);
+    *state += 0x9e3779b97f4a7c15ULL;
+    return out;
+}
+
+/* ---- Parallel Multi-Slot Sampler & Verification Pool ---------------------- */
+
+static inline bool ps_tok_allowed(int tok, int vocab_size, const uint32_t *bitmask,
+                                  int bitmask_words, int32_t banned_token) {
+    if (tok < 0 || tok >= vocab_size) return false;
+    if (banned_token >= 0 && tok == (int)banned_token) return false;
+    if (bitmask) {
+        int w = tok >> 5;
+        if (w >= bitmask_words) return false;
+        if (((bitmask[w] >> (tok & 31)) & 1u) == 0u) return false;
+    }
+    return true;
+}
+
+void ps_slot_sampler_init(PsSlotSamplerState *st, uint64_t seed, float temperature,
+                          float top_p, int top_k, float min_p,
+                          float repeat_penalty, float presence_penalty,
+                          const int32_t *prompt_tokens, int prompt_len) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->temperature = temperature;
+    st->top_p = top_p > 0.0f ? top_p : 1.0f;
+    st->top_k = top_k;
+    st->min_p = min_p;
+    st->repeat_penalty = repeat_penalty > 0.0f ? repeat_penalty : 1.0f;
+    st->presence_penalty = presence_penalty;
+    st->rng_seed = seed ^ 0x9e3779b97f4a7c15ULL;
+    if (st->rng_seed == 0) st->rng_seed = 0xdeadbeefcafebabeULL;
+    st->rng_counter = 0;
+    if (prompt_tokens && prompt_len > 0) {
+        int start = prompt_len > PS_SLOT_HIST_WINDOW ? (prompt_len - PS_SLOT_HIST_WINDOW) : 0;
+        int copy_n = prompt_len - start;
+        memcpy(st->recent_tokens, prompt_tokens + start, (size_t)copy_n * sizeof(int32_t));
+        st->recent_len = copy_n;
+    }
+}
+
+void ps_slot_sampler_accept(PsSlotSamplerState *st, int32_t token_id) {
+    if (!st) return;
+    if (st->recent_len < PS_SLOT_HIST_WINDOW) {
+        st->recent_tokens[st->recent_len++] = token_id;
+    } else {
+        memmove(st->recent_tokens, st->recent_tokens + 1,
+                (size_t)(PS_SLOT_HIST_WINDOW - 1) * sizeof(int32_t));
+        st->recent_tokens[PS_SLOT_HIST_WINDOW - 1] = token_id;
+    }
+    st->total_accepted += 1;
+}
+
+void ps_slot_sampler_rollback(PsSlotSamplerState *st, const PsSlotSamplerState *saved,
+                              const int32_t *kept_tokens, int n_kept) {
+    if (!st || !saved) return;
+    *st = *saved;
+    if (kept_tokens && n_kept > 0) {
+        for (int i = 0; i < n_kept; i++) {
+            ps_slot_sampler_accept(st, kept_tokens[i]);
+            if (st->temperature > 0.0f) {
+                st->rng_counter += 1ULL;
+            }
+        }
+    }
+}
+
+static float *ps_pool_worker_scratch(PsSamplerPool *pool, int worker_slot, int vocab_size, bool *out_owned) {
+    *out_owned = false;
+    if (pool && worker_slot >= 0 && worker_slot < PS_MULTI_SAMPLER_MAX_THREADS) {
+        if (pool->scratch_cap[worker_slot] < vocab_size) {
+            float *nb = (float *)realloc(pool->scratch[worker_slot], (size_t)vocab_size * sizeof(float));
+            if (!nb) return NULL;
+            pool->scratch[worker_slot] = nb;
+            pool->scratch_cap[worker_slot] = vocab_size;
+        }
+        return pool->scratch[worker_slot];
+    }
+    float *hb = (float *)malloc((size_t)vocab_size * sizeof(float));
+    if (hb) *out_owned = true;
+    return hb;
+}
+
+static int32_t ps_sample_one_row(PsSamplerPool *pool, int worker_slot, PsSlotSamplerState *st,
+                                 const float *logits, int vocab_size,
+                                 const uint32_t *bitmask, int bitmask_words,
+                                 int32_t banned_token) {
+    const bool need_pen = ((st->repeat_penalty != 1.0f && st->repeat_penalty > 0.0f) ||
+                           (st->presence_penalty != 0.0f)) && st->recent_len > 0;
+    const bool has_mask = (bitmask != NULL) || (banned_token >= 0);
+
+    if (st->temperature <= 0.0f && !need_pen) {
+        if (!has_mask) {
+            int best = 0;
+            float best_v = logits[0];
+            for (int i = 1; i < vocab_size; i++) {
+                if (logits[i] > best_v) {
+                    best_v = logits[i];
+                    best = i;
+                }
+            }
+            return (int32_t)best;
+        }
+        int best = -1;
+        float best_v = 0.0f;
+        for (int i = 0; i < vocab_size; i++) {
+            if (!ps_tok_allowed(i, vocab_size, bitmask, bitmask_words, banned_token)) continue;
+            if (best < 0 || logits[i] > best_v) {
+                best_v = logits[i];
+                best = i;
+            }
+        }
+        return (int32_t)best;
+    }
+
+    const float *src = logits;
+    float stack_buf[1024];
+    float *buf = NULL;
+    bool owned = false;
+    if (need_pen) {
+        if (vocab_size <= 1024) {
+            buf = stack_buf;
+        } else {
+            buf = ps_pool_worker_scratch(pool, worker_slot, vocab_size, &owned);
+            if (!buf) return -1;
+        }
+        memcpy(buf, logits, (size_t)vocab_size * sizeof(float));
+        for (int h = 0; h < st->recent_len; h++) {
+            int32_t id = st->recent_tokens[h];
+            if (id < 0 || id >= vocab_size) continue;
+            bool dup = false;
+            for (int j = 0; j < h; j++) {
+                if (st->recent_tokens[j] == id) { dup = true; break; }
+            }
+            if (dup) continue;
+            float v = buf[id];
+            if (st->repeat_penalty != 1.0f && st->repeat_penalty > 0.0f) {
+                v = (v > 0.0f) ? (v / st->repeat_penalty) : (v * st->repeat_penalty);
+            }
+            v -= st->presence_penalty;
+            buf[id] = v;
+        }
+        src = buf;
+    }
+
+    if (st->temperature <= 0.0f) {
+        int best = -1;
+        float best_v = 0.0f;
+        for (int i = 0; i < vocab_size; i++) {
+            if (has_mask && !ps_tok_allowed(i, vocab_size, bitmask, bitmask_words, banned_token)) continue;
+            if (best < 0 || src[i] > best_v) {
+                best_v = src[i];
+                best = i;
+            }
+        }
+        if (owned) free(buf);
+        return (int32_t)best;
+    }
+
+    int k_cap = (st->top_k > 0 && st->top_k < 64) ? st->top_k : 64;
+    if (k_cap > vocab_size) k_cap = vocab_size;
+    int top_i[64];
+    float top_v[64];
+    int n_top = 0;
+    float min_v = -1e38f;
+    for (int i = 0; i < vocab_size; i++) {
+        if (has_mask && !ps_tok_allowed(i, vocab_size, bitmask, bitmask_words, banned_token)) continue;
+        float v = src[i];
+        if (n_top == k_cap && v <= min_v) continue;
+        int pos = n_top < k_cap ? n_top++ : (k_cap - 1);
+        while (pos > 0 && v > top_v[pos - 1]) {
+            top_v[pos] = top_v[pos - 1];
+            top_i[pos] = top_i[pos - 1];
+            pos--;
+        }
+        top_v[pos] = v;
+        top_i[pos] = i;
+        if (n_top == k_cap) min_v = top_v[k_cap - 1];
+    }
+    if (owned) free(buf);
+    if (n_top == 0) return -1;
+
+    float max_l = top_v[0];
+    float inv_temp = 1.0f / st->temperature;
+    double probs[64];
+    double sum_p = 0.0;
+    for (int c = 0; c < n_top; c++) {
+        probs[c] = exp((double)((top_v[c] - max_l) * inv_temp));
+        sum_p += probs[c];
+    }
+    if (sum_p <= 0.0) {
+        st->rng_counter += 1ULL;
+        return (int32_t)top_i[0];
+    }
+    for (int c = 0; c < n_top; c++) probs[c] /= sum_p;
+
+    double p0 = probs[0];
+    double cum = 0.0;
+    int kept = 0;
+    for (int c = 0; c < n_top; c++) {
+        if (c > 0 && st->min_p > 0.0f && probs[c] < (double)st->min_p * p0) break;
+        cum += probs[c];
+        kept = c + 1;
+        if (st->top_p < 1.0f && cum >= (double)st->top_p) break;
+    }
+
+    uint64_t rbits = ps_slot_counter_rng_u64(st->rng_seed, st->rng_counter);
+    st->rng_counter += 1ULL;
+    double u = ((double)(rbits >> 11) * (1.0 / 9007199254740992.0)) * cum;
+    double acc = 0.0;
+    int32_t chosen = (int32_t)top_i[0];
+    for (int c = 0; c < kept; c++) {
+        acc += probs[c];
+        if (u <= acc) { chosen = (int32_t)top_i[c]; break; }
+    }
+    return chosen;
+}
+
+static void ps_run_single_sample_job(PsSamplerPool *pool, int worker_slot, PsSlotSampleJob *job) {
+    if (!job) return;
+    job->n_emitted = 0;
+    job->n_draft_accepted = 0;
+    job->error_code = 0;
+    if (!job->state || job->vocab_size < 1 || job->draft_len < 0 ||
+        job->draft_len > PS_SLOT_MAX_DRAFT || job->n_rows != job->draft_len + 1 ||
+        (!job->logits && !job->row_logits) ||
+        (job->draft_len > 0 && !job->draft_tokens)) {
+        job->error_code = -1;
+        return;
+    }
+    if (job->state_save) {
+        *job->state_save = *job->state;
+    }
+    PsSlotSamplerState local_backup = *job->state;
+    for (int r = 0; r <= job->draft_len; r++) {
+        const float *row = job->row_logits
+                               ? job->row_logits[r]
+                               : (job->logits + (size_t)r * (size_t)job->vocab_size);
+        if (!row) {
+            *job->state = local_backup;
+            job->n_emitted = 0;
+            job->n_draft_accepted = 0;
+            job->error_code = -1;
+            return;
+        }
+        int32_t tok = ps_sample_one_row(pool, worker_slot, job->state, row, job->vocab_size,
+                                        job->token_bitmask, job->bitmask_words, job->banned_token);
+        if (tok < 0) {
+            *job->state = local_backup;
+            job->n_emitted = 0;
+            job->n_draft_accepted = 0;
+            job->error_code = -2;
+            return;
+        }
+        ps_slot_sampler_accept(job->state, tok);
+        job->accepted_tokens[job->n_emitted++] = tok;
+        if (r < job->draft_len) {
+            if (tok == job->draft_tokens[r]) {
+                job->n_draft_accepted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ps_sampler_worker_main(LPVOID raw_arg)
+#else
+static void *ps_sampler_worker_main(void *raw_arg)
+#endif
+{
+    PsSamplerWorkerArg *warg = (PsSamplerWorkerArg *)raw_arg;
+    PsSamplerPool *pool = warg->pool;
+    int slot = warg->worker_slot;
+    free(warg);
+    uint64_t seen_epoch = 0;
+
+    for (;;) {
+#ifdef _WIN32
+        EnterCriticalSection(&pool->mu);
+        while (!pool->stop && pool->epoch == seen_epoch) {
+            SleepConditionVariableCS(&pool->start_cv, &pool->mu, INFINITE);
+        }
+#else
+        pthread_mutex_lock(&pool->mu);
+        while (!pool->stop && pool->epoch == seen_epoch) {
+            pthread_cond_wait(&pool->start_cv, &pool->mu);
+        }
+#endif
+        if (pool->stop) {
+#ifdef _WIN32
+            LeaveCriticalSection(&pool->mu);
+#else
+            pthread_mutex_unlock(&pool->mu);
+#endif
+            break;
+        }
+        seen_epoch = pool->epoch;
+        PsSlotSampleJob *jobs = pool->cur_jobs;
+        int n_jobs = pool->cur_n_jobs;
+#ifdef _WIN32
+        LeaveCriticalSection(&pool->mu);
+#else
+        pthread_mutex_unlock(&pool->mu);
+#endif
+
+        for (;;) {
+#ifdef _WIN32
+            int j = (int)InterlockedIncrement((volatile LONG *)&pool->next_idx) - 1;
+#else
+            int j = __atomic_fetch_add(&pool->next_idx, 1, __ATOMIC_RELAXED);
+#endif
+            if (j >= n_jobs) break;
+            ps_run_single_sample_job(pool, slot, &jobs[j]);
+        }
+
+#ifdef _WIN32
+        EnterCriticalSection(&pool->mu);
+        pool->active_workers -= 1;
+        if (pool->active_workers == 0) {
+            WakeConditionVariable(&pool->done_cv);
+        }
+        LeaveCriticalSection(&pool->mu);
+#else
+        pthread_mutex_lock(&pool->mu);
+        pool->active_workers -= 1;
+        if (pool->active_workers == 0) {
+            pthread_cond_signal(&pool->done_cv);
+        }
+        pthread_mutex_unlock(&pool->mu);
+#endif
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+int ps_sampler_pool_create(int n_threads, PsSamplerPool **out_pool) {
+    if (!out_pool) return -1;
+    *out_pool = NULL;
+    if (n_threads <= 0) n_threads = 4;
+    if (n_threads > PS_MULTI_SAMPLER_MAX_THREADS) n_threads = PS_MULTI_SAMPLER_MAX_THREADS;
+
+    PsSamplerPool *pool = (PsSamplerPool *)calloc(1, sizeof(*pool));
+    if (!pool) return -2;
+    pool->n_threads = n_threads;
+#ifdef _WIN32
+    InitializeCriticalSection(&pool->call_mu);
+    InitializeCriticalSection(&pool->mu);
+    InitializeConditionVariable(&pool->start_cv);
+    InitializeConditionVariable(&pool->done_cv);
+#else
+    pthread_mutex_init(&pool->call_mu, NULL);
+    pthread_mutex_init(&pool->mu, NULL);
+    pthread_cond_init(&pool->start_cv, NULL);
+    pthread_cond_init(&pool->done_cv, NULL);
+#endif
+
+    int spawned = 0;
+    for (int w = 1; w < n_threads; w++) {
+        PsSamplerWorkerArg *warg = (PsSamplerWorkerArg *)malloc(sizeof(*warg));
+        if (!warg) break;
+        warg->pool = pool;
+        warg->worker_slot = w;
+#ifdef _WIN32
+        HANDLE th = CreateThread(NULL, 0, ps_sampler_worker_main, warg, 0, NULL);
+        if (!th) {
+            free(warg);
+            break;
+        }
+        pool->threads[spawned++] = th;
+#else
+        pthread_t th;
+        if (pthread_create(&th, NULL, ps_sampler_worker_main, warg) != 0) {
+            free(warg);
+            break;
+        }
+        pool->threads[spawned++] = th;
+#endif
+    }
+    pool->n_workers = spawned;
+    pool->n_threads = spawned + 1;
+    *out_pool = pool;
+    return 0;
+}
+
+void ps_sampler_pool_destroy(PsSamplerPool *pool) {
+    if (!pool) return;
+#ifdef _WIN32
+    EnterCriticalSection(&pool->mu);
+    pool->stop = true;
+    WakeAllConditionVariable(&pool->start_cv);
+    LeaveCriticalSection(&pool->mu);
+    for (int i = 0; i < pool->n_workers; i++) {
+        WaitForSingleObject(pool->threads[i], INFINITE);
+        CloseHandle(pool->threads[i]);
+    }
+    DeleteCriticalSection(&pool->mu);
+    DeleteCriticalSection(&pool->call_mu);
+#else
+    pthread_mutex_lock(&pool->mu);
+    pool->stop = true;
+    pthread_cond_broadcast(&pool->start_cv);
+    pthread_mutex_unlock(&pool->mu);
+    for (int i = 0; i < pool->n_workers; i++) {
+        pthread_join(pool->threads[i], NULL);
+    }
+    pthread_cond_destroy(&pool->done_cv);
+    pthread_cond_destroy(&pool->start_cv);
+    pthread_mutex_destroy(&pool->mu);
+    pthread_mutex_destroy(&pool->call_mu);
+#endif
+    for (int w = 0; w < PS_MULTI_SAMPLER_MAX_THREADS; w++) {
+        free(pool->scratch[w]);
+    }
+    free(pool);
+}
+
+int ps_sampler_pool_sample_and_verify(PsSamplerPool *pool, PsSlotSampleJob *jobs, int n_jobs) {
+    if (n_jobs <= 0) return 0;
+    if (!jobs) return -1;
+
+    /* Fast inline path for C < 4 (or single-thread pool): zero condvar wakeups! */
+    if (!pool || pool->n_workers <= 0 || n_jobs < PS_MULTI_SAMPLER_PAR_MIN_SLOTS) {
+        if (pool) {
+#ifdef _WIN32
+            EnterCriticalSection(&pool->call_mu);
+#else
+            pthread_mutex_lock(&pool->call_mu);
+#endif
+        }
+        int err = 0;
+        for (int j = 0; j < n_jobs; j++) {
+            ps_run_single_sample_job(pool, 0, &jobs[j]);
+            if (jobs[j].error_code != 0 && err == 0) err = jobs[j].error_code;
+        }
+        if (pool) {
+#ifdef _WIN32
+            LeaveCriticalSection(&pool->call_mu);
+#else
+            pthread_mutex_unlock(&pool->call_mu);
+#endif
+        }
+        return err;
+    }
+
+#ifdef _WIN32
+    EnterCriticalSection(&pool->call_mu);
+    EnterCriticalSection(&pool->mu);
+    pool->cur_jobs = jobs;
+    pool->cur_n_jobs = n_jobs;
+    InterlockedExchange((volatile LONG *)&pool->next_idx, 0);
+    pool->active_workers = pool->n_workers;
+    pool->epoch += 1ULL;
+    WakeAllConditionVariable(&pool->start_cv);
+    LeaveCriticalSection(&pool->mu);
+
+    for (;;) {
+        int j = (int)InterlockedIncrement((volatile LONG *)&pool->next_idx) - 1;
+        if (j >= n_jobs) break;
+        ps_run_single_sample_job(pool, 0, &jobs[j]);
+    }
+
+    EnterCriticalSection(&pool->mu);
+    while (pool->active_workers > 0) {
+        SleepConditionVariableCS(&pool->done_cv, &pool->mu, INFINITE);
+    }
+    pool->cur_jobs = NULL;
+    pool->cur_n_jobs = 0;
+    LeaveCriticalSection(&pool->mu);
+    LeaveCriticalSection(&pool->call_mu);
+#else
+    pthread_mutex_lock(&pool->call_mu);
+    pthread_mutex_lock(&pool->mu);
+    pool->cur_jobs = jobs;
+    pool->cur_n_jobs = n_jobs;
+    __atomic_store_n(&pool->next_idx, 0, __ATOMIC_RELAXED);
+    pool->active_workers = pool->n_workers;
+    pool->epoch += 1ULL;
+    pthread_cond_broadcast(&pool->start_cv);
+    pthread_mutex_unlock(&pool->mu);
+
+    for (;;) {
+        int j = __atomic_fetch_add(&pool->next_idx, 1, __ATOMIC_RELAXED);
+        if (j >= n_jobs) break;
+        ps_run_single_sample_job(pool, 0, &jobs[j]);
+    }
+
+    pthread_mutex_lock(&pool->mu);
+    while (pool->active_workers > 0) {
+        pthread_cond_wait(&pool->done_cv, &pool->mu);
+    }
+    pool->cur_jobs = NULL;
+    pool->cur_n_jobs = 0;
+    pthread_mutex_unlock(&pool->mu);
+    pthread_mutex_unlock(&pool->call_mu);
+#endif
+
+    int err = 0;
+    for (int j = 0; j < n_jobs; j++) {
+        if (jobs[j].error_code != 0 && err == 0) err = jobs[j].error_code;
+    }
+    return err;
 }
 
 /* ---- Scheduler Lifecycle -------------------------------------------------- */
@@ -310,6 +853,8 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     } else {
         lcfg.prefill_chunk_min = 0;
     }
+    lcfg.n_ubatch = cfg->n_ubatch > 0 ? (cfg->n_ubatch > 8192 ? 8192 : cfg->n_ubatch) : 0;
+    lcfg.wy_min_chunk = cfg->wy_min_chunk > 0 ? (cfg->wy_min_chunk > chunk ? chunk : cfg->wy_min_chunk) : 0;
     lcfg.max_dec_burst = cfg->max_dec_burst > 0 ? (cfg->max_dec_burst > 8192 ? 8192 : cfg->max_dec_burst) : 0;
     lcfg.kv_budget = cfg->kv_budget_tokens;
     lcfg.state_overhead = cfg->state_overhead;
@@ -342,6 +887,10 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     scfg.init_draft_ms.e[3] = cfg->draft_ms_dspark >= 0.0 ? cfg->draft_ms_dspark : 2.5;
     scfg.init_draft_ms.e[4] = cfg->draft_ms_dflash2 >= 0.0 ? cfg->draft_ms_dflash2 : 2.0;
     scfg.init_accept = 0.72;
+    scfg.n_streams_no_draft = cfg->n_streams_no_draft;
+    scfg.probe_every = cfg->spec_probe_every;
+    scfg.probe_far_every = cfg->spec_probe_far_every;
+    scfg.probe_share = cfg->spec_probe_share >= 0.0 ? cfg->spec_probe_share : 0.0;
 
     double base0 = cfg->init_base_ms > 0.0 ? cfg->init_base_ms : 14.0;
     double gam0  = cfg->init_gamma_ms > 0.0 ? cfg->init_gamma_ms : 1.2;
@@ -365,6 +914,8 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
 #endif
     s->cb = cb;
     s->sc = sc;
+    s->default_qos_applied = (lcfg.n_ubatch > 0 || lcfg.wy_min_chunk > 0);
+    (void)ps_sampler_pool_create(cfg->sampler_threads > 0 ? cfg->sampler_threads : 4, &s->sampler_pool);
     s->ewma_dec_ns = (double)(lcfg.base_step_ns > 0 ? lcfg.base_step_ns : 15000000LL);
     s->ewma_pf_tok_ns = (double)(lcfg.row_ns > 0 ? lcfg.row_ns : 500000LL);
     *out_sched = s;
@@ -412,7 +963,10 @@ void ps_batch_destroy(PsBatchScheduler *s) {
     }
     free(s->sample_scratch);
     free(s->sample_idx);
+    PsSamplerPool *pool_to_free = s->sampler_pool;
+    s->sampler_pool = NULL;
     bs_unlock(s);
+    ps_sampler_pool_destroy(pool_to_free);
 #ifdef _WIN32
     DeleteCriticalSection(&s->mu);
 #else
@@ -739,6 +1293,8 @@ int ps_batch_step(PsBatchScheduler *s, PsBatchStepPlan *out_plan) {
     out_plan->n_queued_after = (int)s->cb.n_queued;
     out_plan->n_retired_slots = (int)s->cb.n_retired;
     out_plan->prefill_chunk_limit = (int)s->cb.last_prefill_chunk;
+    out_plan->n_head_tokens = (int)s->cb.n_head;
+    out_plan->n_head_items = (int)s->cb.n_head_work;
     for (int k = 0; k < out_plan->n_items; k++) {
         coax_t_CbLiveWork wk = s->cb.work.e[k];
         PsBatchWorkItem *it = &out_plan->items[k];
@@ -957,6 +1513,137 @@ int32_t ps_batch_sample_logits(PsBatchScheduler *s, int64_t req_id,
     }
     bs_unlock(s);
     return chosen;
+}
+
+int ps_batch_sample_logits_multi(PsBatchScheduler *s, const PsBatchSlotSampleIn *ins,
+                                 int32_t *out_tokens, int n_slots) {
+    if (n_slots <= 0) return 0;
+    if (!ins || !out_tokens || n_slots > PS_BATCH_MAX_SLOTS) return -1;
+
+    PsSlotSamplerState states[PS_BATCH_MAX_SLOTS];
+    PsSlotSampleJob jobs[PS_BATCH_MAX_SLOTS];
+    memset(jobs, 0, (size_t)n_slots * sizeof(PsSlotSampleJob));
+
+    PsSamplerPool *pool = NULL;
+    if (s) {
+        bs_lock(s);
+        pool = s->sampler_pool;
+        for (int j = 0; j < n_slots; j++) {
+            memset(&states[j], 0, sizeof(states[j]));
+            PsBatchTicket *t = bs_find_ticket_locked(s, ins[j].req_id);
+            if (t) {
+                states[j].temperature = t->temperature;
+                states[j].top_p = t->top_p;
+                states[j].top_k = t->top_k;
+                states[j].min_p = t->min_p;
+                states[j].repeat_penalty = t->repeat_penalty;
+                states[j].presence_penalty = t->presence_penalty;
+                states[j].rng_seed = t->rng_state;
+                states[j].rng_counter = 0ULL;
+                if (t->hist_len > 0 && t->hist_tokens) {
+                    int start = t->hist_len > PS_SLOT_HIST_WINDOW ? (t->hist_len - PS_SLOT_HIST_WINDOW) : 0;
+                    int cn = t->hist_len - start;
+                    memcpy(states[j].recent_tokens, t->hist_tokens + start, (size_t)cn * sizeof(int32_t));
+                    states[j].recent_len = cn;
+                }
+            } else {
+                states[j].temperature = 0.0f;
+                states[j].top_p = 1.0f;
+                states[j].repeat_penalty = 1.0f;
+                states[j].rng_seed = 0xdeadbeefcafebabeULL;
+            }
+            jobs[j].state = &states[j];
+            jobs[j].logits = ins[j].logits;
+            jobs[j].vocab_size = ins[j].vocab_size;
+            jobs[j].n_rows = 1;
+            jobs[j].draft_len = 0;
+            jobs[j].token_bitmask = ins[j].token_bitmask;
+            jobs[j].bitmask_words = ins[j].bitmask_words;
+            jobs[j].banned_token = ins[j].banned_token;
+        }
+        bs_unlock(s);
+    } else {
+        for (int j = 0; j < n_slots; j++) {
+            memset(&states[j], 0, sizeof(states[j]));
+            states[j].top_p = 1.0f;
+            states[j].repeat_penalty = 1.0f;
+            states[j].rng_seed = 0xdeadbeefcafebabeULL;
+            jobs[j].state = &states[j];
+            jobs[j].logits = ins[j].logits;
+            jobs[j].vocab_size = ins[j].vocab_size;
+            jobs[j].n_rows = 1;
+            jobs[j].draft_len = 0;
+            jobs[j].token_bitmask = ins[j].token_bitmask;
+            jobs[j].bitmask_words = ins[j].bitmask_words;
+            jobs[j].banned_token = ins[j].banned_token;
+        }
+    }
+
+    int rc = ps_sampler_pool_sample_and_verify(pool, jobs, n_slots);
+
+    if (s) {
+        bs_lock(s);
+        for (int j = 0; j < n_slots; j++) {
+            out_tokens[j] = (jobs[j].error_code == 0 && jobs[j].n_emitted > 0) ? jobs[j].accepted_tokens[0] : 0;
+            if (states[j].rng_counter > 0ULL) {
+                PsBatchTicket *t = bs_find_ticket_locked(s, ins[j].req_id);
+                if (t && !t->done) {
+                    t->rng_state = states[j].rng_seed + states[j].rng_counter * 0x9e3779b97f4a7c15ULL;
+                }
+            }
+        }
+        bs_unlock(s);
+    } else {
+        for (int j = 0; j < n_slots; j++) {
+            out_tokens[j] = (jobs[j].error_code == 0 && jobs[j].n_emitted > 0) ? jobs[j].accepted_tokens[0] : 0;
+        }
+    }
+    return rc;
+}
+
+int ps_batch_set_prefill_qos(PsBatchScheduler *s, int n_ubatch, int wy_min_chunk) {
+    if (!s) return -1;
+    bs_lock(s);
+    int chunk = (int)s->cb.cfg.prefill_chunk;
+    int eff_wy = wy_min_chunk > chunk ? chunk : (wy_min_chunk < 0 ? 0 : wy_min_chunk);
+    int eff_ub = n_ubatch > 8192 ? 8192 : (n_ubatch < 0 ? 0 : n_ubatch);
+    coax_t_CbLiveState next = cb_live_set_qos(s->cb, (int64_t)eff_ub, (int64_t)eff_wy);
+    int rc = -2;
+    if (next.last_status == COAX_CbStatus_ok) {
+        s->cb = next;
+        s->default_qos_applied = true;
+        rc = 0;
+    }
+    bs_unlock(s);
+    return rc;
+}
+
+void ps_batch_ensure_default_qos(PsBatchScheduler *s, int default_n_ubatch, int default_wy_min_chunk) {
+    if (!s) return;
+    bs_lock(s);
+    if (!s->default_qos_applied) {
+        int chunk = (int)s->cb.cfg.prefill_chunk;
+        int eff_wy = default_wy_min_chunk > chunk ? chunk : (default_wy_min_chunk < 0 ? 0 : default_wy_min_chunk);
+        int eff_ub = default_n_ubatch > 8192 ? 8192 : (default_n_ubatch < 0 ? 0 : default_n_ubatch);
+        coax_t_CbLiveState next = cb_live_set_qos(s->cb, (int64_t)eff_ub, (int64_t)eff_wy);
+        if (next.last_status == COAX_CbStatus_ok) {
+            s->cb = next;
+        }
+        s->default_qos_applied = true;
+    }
+    bs_unlock(s);
+}
+
+int ps_batch_prompt_tail_max(int n_ubatch) {
+    return (int)cb_prompt_tail_max((int64_t)n_ubatch);
+}
+
+int ps_batch_view_size(int off, int n_batch, int batch_size, int n_head) {
+    return (int)cb_batch_view_size((int64_t)off, (int64_t)n_batch, (int64_t)batch_size, (int64_t)n_head);
+}
+
+int ps_batch_prefill_grant(int avail, int used, int remaining, int min_chunk) {
+    return (int)cb_prefill_grant((int64_t)avail, (int64_t)used, (int64_t)remaining, (int64_t)min_chunk);
 }
 
 int ps_batch_publish_token(PsBatchScheduler *s, int64_t req_id, int32_t token_id,
@@ -1209,6 +1896,61 @@ PsSpecChoice ps_batch_spec_choose(PsBatchScheduler *s, int concurrency,
         out.batch_tok_per_ms = d.batch_tok_per_ms;
     }
     return out;
+}
+
+PsSpecChoice ps_batch_spec_choose_step(PsBatchScheduler *s, int n_busy_streams,
+                                       int concurrency, int ngram_avail_k, double ngram_conf) {
+    PsSpecChoice out;
+    memset(&out, 0, sizeof(out));
+    if (!s || concurrency < 1) return out;
+    if (concurrency > 32) concurrency = 32;
+    if (ngram_avail_k < 0) ngram_avail_k = 0;
+    if (ngram_avail_k > 8) ngram_avail_k = 8;
+    if (ngram_conf < 0.0) ngram_conf = 0.0;
+    if (ngram_conf > 1.0) ngram_conf = 1.0;
+
+    bs_lock(s);
+    int busy = n_busy_streams;
+    if (busy <= 0) {
+        int run_act = 0, q_act = 0;
+        for (int p = 0; p < PS_BATCH_MAX_POOL; p++) {
+            PsBatchTicket *t = s->by_pool[p];
+            if (!t || t->done || t->cancel_requested) continue;
+            if (s->cb.phase.e[p] == COAX_CbSlotPhase_running) run_act++;
+            else if (s->cb.phase.e[p] == COAX_CbSlotPhase_queued) q_act++;
+        }
+        busy = run_act + q_act;
+    }
+    if (busy < concurrency) busy = concurrency;
+    if (busy > 192) busy = 192;
+
+    coax_t_ScStepResult sr = sc_choose_step(
+        s->sc, (int64_t)busy, (int64_t)concurrency, (int64_t)ngram_avail_k, ngram_conf);
+    if (sr.decision.status == COAX_ScStatus_ok) {
+        s->sc = sr.ctrl;
+        out.source = (PsSpecSource)sr.decision.source;
+        out.k = (int)sr.decision.k;
+        out.bucket = (int)sr.decision.bucket;
+        out.expected_tokens = sr.decision.expected_tokens;
+        out.step_cost_ms = sr.decision.step_cost_ms;
+        out.tok_per_ms = sr.decision.tok_per_ms;
+        out.batch_tok_per_ms = sr.decision.batch_tok_per_ms;
+        out.is_probe = sr.is_probe;
+        out.mtp_pause_catchup = sr.mtp_pause_catchup;
+        out.expected_probe_loss = sr.expected_probe_loss;
+    }
+    bs_unlock(s);
+    return out;
+}
+
+void ps_batch_spec_probe_stats(PsBatchScheduler *s, double *out_returned_tokens,
+                               double *out_probe_cost_tokens, int *out_n_probes) {
+    if (!s) return;
+    bs_lock(s);
+    if (out_returned_tokens) *out_returned_tokens = s->sc.returned_tokens;
+    if (out_probe_cost_tokens) *out_probe_cost_tokens = s->sc.probe_cost_tokens;
+    if (out_n_probes) *out_n_probes = (int)s->sc.n_probes;
+    bs_unlock(s);
 }
 
 void ps_batch_spec_observe(PsBatchScheduler *s, int concurrency, PsSpecSource source,

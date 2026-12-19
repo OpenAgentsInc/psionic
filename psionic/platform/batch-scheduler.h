@@ -21,6 +21,10 @@ extern "C" {
 #define PS_BATCH_RING_CAP       8192
 #define PS_BATCH_MAX_STOP_IDS   8
 #define PS_BATCH_SPEC_MAX_K     12
+#define PS_MULTI_SAMPLER_PAR_MIN_SLOTS 4
+#define PS_MULTI_SAMPLER_MAX_THREADS   16
+#define PS_SLOT_HIST_WINDOW            256
+#define PS_SLOT_MAX_DRAFT              16
 
 typedef enum {
     PS_SPEC_NONE         = 0,
@@ -69,6 +73,13 @@ typedef struct {
     bool adaptive_prefill;    /* true => dynamic 4096..8192/512/256/128 chunking by active decode slots */
     int max_dec_burst;        /* max pure-decode steps between prefill chunks when over target_tpot_ns */
     bool high_vram_idle;      /* true => allow 8192-token idle prefill chunk when VRAM permits */
+    int n_ubatch;             /* >0 => tail-first prompt finishing with tail_max = min(max(n_ubatch/8,4),64) into [0, n_head) */
+    int wy_min_chunk;         /* >0 => hybrid recurrent chunk floor (e.g. 64 for WY-64 GDN); defers sub-min_chunk partial slices when used > 0 */
+    int n_streams_no_draft;   /* 0 => default 12; -1 => unlimited; >0 => busy-stream ceiling pausing neural drafters & MTP catch-up */
+    int spec_probe_every;     /* 0 => default 8; -1 => disabled; >0 => neighbor-probe step cadence */
+    int spec_probe_far_every; /* 0 => default 4; -1 => disabled; >0 => shorter-K probe cadence */
+    double spec_probe_share;  /* 0 => default 0.005 (0.5% max cumulative token loss from probes) */
+    int sampler_threads;      /* 0 => default 4; >=1 => worker threads for C >= 4 parallel multi-slot sampling */
 } PsBatchConfig;
 
 typedef struct {
@@ -128,6 +139,8 @@ typedef struct {
     int n_retired_slots;      /* slots retired at end of step upon hitting max_tokens */
     int retired_slots[PS_BATCH_MAX_SLOTS];
     int prefill_chunk_limit;  /* dynamic prefill_chunk selected for this step */
+    int n_head_tokens;        /* [0, n_head_tokens) holds active decode + tail-finishing prompts; -1 when disabled */
+    int n_head_items;         /* items[0..n_head_items) belong to the head view [0, n_head_tokens) */
 } PsBatchStepPlan;
 
 typedef struct {
@@ -150,7 +163,53 @@ typedef struct {
     double step_cost_ms;
     double tok_per_ms;
     double batch_tok_per_ms;
+    bool is_probe;
+    bool mtp_pause_catchup;
+    double expected_probe_loss;
 } PsSpecChoice;
+
+typedef struct {
+    float    temperature;
+    float    top_p;
+    int      top_k;
+    float    min_p;
+    float    repeat_penalty;
+    float    presence_penalty;
+    uint64_t rng_seed;         /* immutable per-slot base seed */
+    uint64_t rng_counter;      /* monotonic per-slot counter incremented by 1 per stochastic draw */
+    int32_t  recent_tokens[PS_SLOT_HIST_WINDOW];
+    int      recent_len;       /* 0..PS_SLOT_HIST_WINDOW */
+    int      total_accepted;   /* total tokens accepted by this slot sampler */
+} PsSlotSamplerState;
+
+typedef struct {
+    PsSlotSamplerState *state;          /* distinct per slot job (updated in-place with accepted tokens) */
+    PsSlotSamplerState *state_save;     /* optional: receives pre-step snapshot of *state for draft rollback */
+    const float        *logits;         /* contiguous [n_rows * vocab_size], or NULL when row_logits is used */
+    const float *const *row_logits;     /* optional [0..n_rows) row pointers when rows are non-contiguous */
+    int                 vocab_size;     /* >= 1 */
+    int                 n_rows;         /* draft_len + 1 (>= 1) */
+    const int32_t      *draft_tokens;   /* [0..draft_len) when draft_len > 0 */
+    int                 draft_len;      /* 0 for 1-token decode; 1..PS_SLOT_MAX_DRAFT for spec verification */
+    const uint32_t     *token_bitmask;  /* optional packed allowed-token bitset ((mask[v>>5] >> (v&31)) & 1u) */
+    int                 bitmask_words;  /* number of uint32_t words in token_bitmask (0 if NULL) */
+    int32_t             banned_token;   /* optional single disallowed token (< 0 if none) */
+    int32_t             accepted_tokens[PS_SLOT_MAX_DRAFT + 1];
+    int                 n_emitted;      /* 1..draft_len+1 on success */
+    int                 n_draft_accepted; /* 0..draft_len */
+    int                 error_code;     /* 0 = ok, < 0 = invalid input or empty constrained vocabulary */
+} PsSlotSampleJob;
+
+typedef struct {
+    int64_t         req_id;
+    const float    *logits;
+    int             vocab_size;
+    const uint32_t *token_bitmask;
+    int             bitmask_words;
+    int32_t         banned_token;
+} PsBatchSlotSampleIn;
+
+typedef struct PsSamplerPool PsSamplerPool;
 
 typedef struct PsBatchTicket PsBatchTicket;
 typedef struct PsBatchScheduler PsBatchScheduler;
@@ -217,6 +276,30 @@ bool ps_batch_get_sample_cfg(PsBatchScheduler *sched, int64_t req_id,
 void ps_batch_set_rng(PsBatchScheduler *sched, int64_t req_id, uint64_t rng);
 int32_t ps_batch_sample_logits(PsBatchScheduler *sched, int64_t req_id,
                                const float *logits, int vocab_size);
+int ps_batch_sample_logits_multi(PsBatchScheduler *sched, const PsBatchSlotSampleIn *ins,
+                                 int32_t *out_tokens, int n_slots);
+
+/* Reusable parallel multi-slot sampler & speculative verifier pool:
+   - C < 4 (or n_threads <= 1): executes inline on caller thread with 0 condvar/wakeup overhead.
+   - C >= 4 (and n_threads >= 2): executes across persistent worker threads + caller thread. */
+int  ps_sampler_pool_create(int n_threads, PsSamplerPool **out_pool);
+void ps_sampler_pool_destroy(PsSamplerPool *pool);
+void ps_slot_sampler_init(PsSlotSamplerState *st, uint64_t seed, float temperature,
+                          float top_p, int top_k, float min_p,
+                          float repeat_penalty, float presence_penalty,
+                          const int32_t *prompt_tokens, int prompt_len);
+void ps_slot_sampler_accept(PsSlotSamplerState *st, int32_t token_id);
+void ps_slot_sampler_rollback(PsSlotSamplerState *st, const PsSlotSamplerState *saved,
+                              const int32_t *kept_tokens, int n_kept);
+uint64_t ps_slot_counter_rng_u64(uint64_t rng_seed, uint64_t counter);
+int  ps_sampler_pool_sample_and_verify(PsSamplerPool *pool, PsSlotSampleJob *jobs, int n_jobs);
+
+/* Tail-first prompt finishing & WY-64 recurrent min_chunk QoS controls (#authority serve-batch.coax). */
+int  ps_batch_set_prefill_qos(PsBatchScheduler *sched, int n_ubatch, int wy_min_chunk);
+void ps_batch_ensure_default_qos(PsBatchScheduler *sched, int default_n_ubatch, int default_wy_min_chunk);
+int  ps_batch_prompt_tail_max(int n_ubatch);
+int  ps_batch_view_size(int off, int n_batch, int batch_size, int n_head);
+int  ps_batch_prefill_grant(int avail, int used, int remaining, int min_chunk);
 
 /* Worker-side: publish an emitted token for req_id. Automatically checks stop_ids & max_tokens;
    if finished (stop or max_tokens), reclaims scheduler slot immediately and sets *out_finished = true. */
@@ -246,8 +329,12 @@ int ps_batch_propose_ngram(PsBatchScheduler *sched, int64_t req_id, int max_k,
 /* Thread-safe wrappers around #authority SpeculationController (spec-control.coax). */
 PsSpecChoice ps_batch_spec_choose(PsBatchScheduler *sched, int concurrency,
                                   int ngram_avail_k, double ngram_conf);
+PsSpecChoice ps_batch_spec_choose_step(PsBatchScheduler *sched, int n_busy_streams,
+                                       int concurrency, int ngram_avail_k, double ngram_conf);
 void ps_batch_spec_observe(PsBatchScheduler *sched, int concurrency, PsSpecSource source,
                            int drafted_k, int accepted_k, double verify_ms, double draft_ms);
+void ps_batch_spec_probe_stats(PsBatchScheduler *sched, double *out_returned_tokens,
+                               double *out_probe_cost_tokens, int *out_n_probes);
 
 /* Live telemetry snapshot. */
 void ps_batch_stats(PsBatchScheduler *sched, int *out_running, int *out_queued, int *out_kv_used);
