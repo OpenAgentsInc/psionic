@@ -83,6 +83,12 @@ extern "C" {
 #define QWEN4_ERR_JSON              (-10)
 #define QWEN4_ERR_INCOMPLETE        (-11)
 
+/* 64-bit FNV-1a GGUF vocabulary+attr+merge fingerprint constants (#authority gguf-admit.coax). */
+#define QWEN4_FNV1A_BASIS                0xcbf29ce484222325ULL
+#define QWEN4_FNV1A_PRIME                0x00000100000001b3ULL
+#define QWEN4_VERIFIED_GGUF_FINGERPRINT  0x858fa09a695c91cfULL
+#define QWEN35_VERIFIED_GGUF_FINGERPRINT 0xc2803fa7246573efULL
+
 typedef struct {
     uint64_t hash;
     int32_t  id; /* -1 = empty slot */
@@ -105,6 +111,11 @@ typedef struct {
     uint16_t       max_special_bytes; /* max literal byte length among special tokens */
     int32_t        eos_id;            /* 248046 (<|im_end|>) */
     int32_t        pad_id;            /* 248044 (<|endoftext|>) */
+    uint64_t       vocab_fingerprint; /* 64-bit FNV-1a over (pre, tokens, canonical attrs, merges) */
+    uint64_t       canary_elapsed_ns; /* load-time HF canary verification wall time in nanoseconds */
+    uint8_t        fingerprint_verified; /* 1 when vocab_fingerprint matches pinned Qwen4/Qwen3.5 GGUF */
+    uint8_t        canary_verified;   /* 1 when all 8 load-time HF golden canary probes matched */
+    char           pre_name[32];      /* GGUF tokenizer.ggml.pre (e.g. "qwen4" or "qwen35") */
 } Qwen4Tokenizer;
 
 /* Streaming UTF-8 decoder holding up to 3 incomplete multi-byte prefix bytes across token steps. */
@@ -173,6 +184,8 @@ typedef struct {
 } Qwen4ParsedMessage;
 
 /* --- Loader & lifecycle --- */
+uint8_t qwen4_gguf_token_attr_class(int32_t gguf_token_type);
+int  qwen4_tokenizer_verify_hf_canary(const Qwen4Tokenizer *tok, char *err, size_t err_cap);
 int  qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size_t size,
                                    char *err, size_t err_cap);
 int  qwen4_tokenizer_load_gguf(Qwen4Tokenizer *tok, const char *gguf_path,
@@ -180,6 +193,10 @@ int  qwen4_tokenizer_load_gguf(Qwen4Tokenizer *tok, const char *gguf_path,
 int  qwen4_tokenizer_load_tiktoken(Qwen4Tokenizer *tok, const char *tiktoken_path,
                                    char *err, size_t err_cap);
 void qwen4_tokenizer_free(Qwen4Tokenizer *tok);
+void qwen4_tokenizer_tls_scratch_stats(uint64_t *out_grow_allocs,
+                                       uint64_t *out_reuse_hits,
+                                       uint64_t *out_transient_allocs);
+void qwen4_tokenizer_tls_scratch_free(void);
 
 /* --- Segment tokenization & UTF-8 detokenization --- */
 int  qwen4_tokenize_segment(const Qwen4Tokenizer *tok, const char *text, size_t text_len,

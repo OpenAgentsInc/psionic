@@ -198,3 +198,162 @@ pt_encode_checked :: (table:[]u8,input:string,output:[]int,stage:[]int,normal:[]
     for i:0..<n {output[i]=stage[i];}return PtResult.{written=n,work=used};
 }
 // book:end encode
+
+// ============================================================================
+// AC-05: #authority Certified Stream Cut-Point & Chunk-Equivalence Proofs
+// ============================================================================
+
+#test "pt_certified_cut enforces UTF-8, NFC, contraction, whitespace, CRLF, digit, and added-token boundaries" {
+    table:=PT_TOY;t:=pt_layout(table[..]);
+    #assert pt_certified_cut(table[0..<0],"a b",1)==-1;
+    bad_utf8:=[2]u8.[97,255];
+    #assert pt_certified_cut(table[..],cast(string)bad_utf8[..],1)==-1;
+    #assert pt_certified_cut(table[..],"a b",0)==0 && pt_certified_cut(table[..],"a b",-3)==0;
+    #assert pt_certified_cut(table[..],"a b",3)==3 && pt_certified_cut(table[..],"a b",9)==3;
+    #assert !pt_is_certified_cut(table[..],t,"a b",0) && !pt_is_certified_cut(table[..],t,"a b",3);
+
+    // ASCII alpha & digit exact range edges ('@'=64, 'A'=65, 'Z'=90, '['=91, '`'=96, 'a'=97, 'z'=122, '{'=123, '/'=47, '0'=48, '9'=57, ':'=58).
+    #assert !pt_is_certified_cut(table[..],t,"@!",1) && pt_is_certified_cut(table[..],t,"A!",1);
+    #assert pt_is_certified_cut(table[..],t,"Z!",1) && !pt_is_certified_cut(table[..],t,"[!",1);
+    #assert !pt_is_certified_cut(table[..],t,"`!",1) && pt_is_certified_cut(table[..],t,"a!",1);
+    #assert pt_is_certified_cut(table[..],t,"z!",1) && !pt_is_certified_cut(table[..],t,"{!",1);
+    #assert !pt_is_certified_cut(table[..],t,"/a",1) && pt_is_certified_cut(table[..],t,"0a",1);
+    #assert pt_is_certified_cut(table[..],t,"9a",1) && !pt_is_certified_cut(table[..],t,":a",1);
+
+    // ASCII vs non-ASCII boundary at U+007F ([97,127]) vs U+0080 ([97,194,128]), decomposed mark [101,204,129], and UTF-8 continuation [49,195,169].
+    u7f:=[2]u8.[97,127];u80:=[3]u8.[97,194,128];comb:=[3]u8.[101,204,129];cont:=[3]u8.[49,195,169];
+    #assert pt_is_certified_cut(table[..],t,cast(string)u7f[..],1);
+    #assert !pt_is_certified_cut(table[..],t,cast(string)u80[..],1);
+    #assert !pt_is_certified_cut(table[..],t,cast(string)comb[..],1);
+    #assert pt_is_certified_cut(table[..],t,cast(string)cont[..],1) && !pt_is_certified_cut(table[..],t,cast(string)cont[..],2);
+
+    // Contraction apostrophe ('s, 're, hello's) and multi-letter words never split mid-piece.
+    #assert !pt_is_certified_cut(table[..],t,"hello's",5) && !pt_is_certified_cut(table[..],t,"'re ",2) && pt_is_certified_cut(table[..],t,"'re ",3);
+    #assert !pt_is_certified_cut(table[..],t,"ab",1);
+
+    // Newline cuts only before non-whitespace; whitespace/CRLF runs stay intact; backward and forward search find nearest valid cut.
+    #assert pt_is_certified_cut(table[..],t,"a\nb",2) && !pt_is_certified_cut(table[..],t,"a\n\nb",2) && !pt_is_certified_cut(table[..],t,"a\n \nb",2);
+    #assert !pt_is_certified_cut(table[..],t,"a\r\nb",2) && pt_is_certified_cut(table[..],t,"a\r\nb",3);
+    #assert pt_certified_cut(table[..],"a b",1)==1;
+    #assert pt_certified_cut(table[..],"a   ",3)==1;
+    #assert pt_certified_cut(table[..],"hello world",2)==5;
+    #assert pt_certified_cut(table[..],"hello",2)==5;
+
+    // Added special tokens (<|im_start|>, <|im_end|>) are never split mid-literal, at offset 0 or >0, and corrupt spans are rejected.
+    #assert pt_spans_added(table[..],t,"<|im_start|>x",1) && pt_spans_added(table[..],t,"<|im_start|>x",11) && !pt_spans_added(table[..],t,"<|im_start|>x",12);
+    #assert pt_spans_added(table[..],t,"xx<|im_start|>y",12) && !pt_spans_added(table[..],t,"xx<|im_start|>y",14);
+    #assert !pt_is_certified_cut(table[..],t,"<|im_start|>",4) && !pt_is_certified_cut(table[..],t,"<|im_start|>",10);
+    #assert pt_certified_cut(table[..],"ab<|im_start|>cd",8)==2;
+    bad_tbl:=table;at:=t.starts[0]+264*8+4;
+    for i:0..<4 {bad_tbl[at+i]=0;}
+    #assert pt_spans_added(bad_tbl[..],t,"<|im_start|>x",4);
+}
+
+#forall "certified cut and multi-chunk stream encoding equal whole-string encode on tricky corpus" idx:0..<8, chunk:1..<14 {
+    corpus:=[8]string.[
+        "ababa hello's 'll 've 're 't 'm 'd 'Smore 'ſ",
+        "   indented\r\n\t  x = foo(bar[123]) + 45;\r\n\r\nend",
+        "café e̅́ À 서울 中文 😀 test",
+        "a<|im_start|>ab<|im_end|>  <|im_start|>hello's<|im_end|>",
+        "3.14159 2026-10-07T12:00:00Z https://a.b/c?x=1&y=2",
+        "     leading spaces   and   trailing   ",
+        "!!!\r\n???\n\n\t\tx",
+        "singlewordwithoutcuts"
+    ];
+    table:=PT_TOY;s:=corpus[idx];
+    full:[128]int;cat_ids:[128]int;part:[128]int;stage:[128]int;normal:[256]u8;scalars:[256]int;symbols:[128]int;
+    rf:=pt_encode_checked(table[..],s,full[..],stage[..],normal[..],scalars[..],symbols[..],false);
+    #assert rf.status==PtStatus.ok;
+
+    // 1. Single certified cut at target = chunk * 3.
+    cut:=pt_certified_cut(table[..],s,chunk*3);
+    #assert cut>=0 && cut<=s.count;
+    r1:=pt_encode_checked(table[..],s[0..<cut],cat_ids[..],stage[..],normal[..],scalars[..],symbols[..],false);
+    r2:=pt_encode_checked(table[..],s[cut..<s.count],part[..],stage[..],normal[..],scalars[..],symbols[..],false);
+    #assert r1.status==PtStatus.ok && r2.status==PtStatus.ok && r1.written+r2.written==rf.written;
+    for i:0..<r1.written {#assert cat_ids[i]==full[i];}
+    for i:0..<r2.written {#assert part[i]==full[r1.written+i];}
+
+    // 2. Iterated stream chunking with step `chunk` produces 100% bit-identical token IDs.
+    pos:=0;total:=0;
+    while pos<s.count {
+        rel:=pt_certified_cut(table[..],s[pos..<s.count],chunk);
+        #assert rel>=1 && pos+rel<=s.count;
+        rc:=pt_encode_checked(table[..],s[pos..<pos+rel],part[..],stage[..],normal[..],scalars[..],symbols[..],false);
+        #assert rc.status==PtStatus.ok;
+        for k:0..<rc.written {cat_ids[total+k]=part[k];}
+        total+=rc.written;
+        pos+=rel;
+    }
+    #assert total==rf.written;
+    for i:0..<total {#assert cat_ids[i]==full[i];}
+}
+
+#forall "combinatorial 3-atom ASCII/Unicode/CRLF/contraction/special strings preserve encode across all certified cuts" a:0..<7, b:0..<7, c:0..<7 {
+    atoms:=[7]string.["ab"," 're","é","\r\n","  ","19","<|im_start|>"];
+    s1:=atoms[a];s2:=atoms[b];s3:=atoms[c];
+    buf:[64]u8;n:=0;
+    for ch:s1 {buf[n]=ch;n+=1;}
+    for ch:s2 {buf[n]=ch;n+=1;}
+    for ch:s3 {buf[n]=ch;n+=1;}
+    s:=cast(string)buf[0..<n];
+    table:=PT_TOY;t:=pt_layout(table[..]);
+    full:[64]int;left:[64]int;right:[64]int;stage:[64]int;normal:[128]u8;scalars:[128]int;symbols:[64]int;
+    rf:=pt_encode_checked(table[..],s,full[..],stage[..],normal[..],scalars[..],symbols[..],false);
+    #assert rf.status==PtStatus.ok;
+
+    for at:1..<n {
+        if pt_is_certified_cut(table[..],t,s,at) {
+            rl:=pt_encode_checked(table[..],s[0..<at],left[..],stage[..],normal[..],scalars[..],symbols[..],false);
+            rr:=pt_encode_checked(table[..],s[at..<n],right[..],stage[..],normal[..],scalars[..],symbols[..],false);
+            #assert rl.status==PtStatus.ok && rr.status==PtStatus.ok && rl.written+rr.written==rf.written;
+            for i:0..<rl.written {#assert left[i]==full[i];}
+            for i:0..<rr.written {#assert right[i]==full[rl.written+i];}
+        }
+    }
+}
+
+pt_ascii_alpha :: (b:u8)->bool #effects(all) {
+    return (b>=65 && b<=90) || (b>=97 && b<=122);
+}
+
+pt_ascii_digit :: (b:u8)->bool #effects(all) {
+    return b>=48 && b<=57;
+}
+
+pt_spans_added :: (table:[]u8,t:PtLayout,s:string,at:int)->bool #effects(all) {
+    for k:0..<at {
+        if s[k]=='<' {
+            m:=pt_added(table,t,s,k);
+            if m.status!=PtStatus.ok || m.rank>at-k {return true;}
+        }
+    }
+    return false;
+}
+
+pt_is_certified_cut :: (table:[]u8,t:PtLayout,s:string,at:int)->bool #export_c #effects(all) {
+    if at<=0 {return false;}
+    r:=pt_rune(s,at);
+    if r.status!=PtStatus.ok {return false;}
+    if pt_spans_added(table,t,s,at) {return false;}
+    prev:=s[at-1];
+    if prev==10 {return !pt_has(table,t,r.cp,8);}
+    if pt_ascii_digit(prev) {return true;}
+    if pt_ascii_alpha(prev) {return r.cp<128 && !pt_ascii_alpha(cast(u8)r.cp) && r.cp!=39;}
+    return false;
+}
+
+pt_certified_cut :: (table:[]u8,s:string,target:int)->int #export_c #effects(all) {
+    t:=pt_layout(table);
+    if t.status!=PtStatus.ok || pt_utf8_validate(s)!=PtStatus.ok {return -1;}
+    if target<=0 {return 0;}
+    if target>=s.count {return s.count;}
+    for back:0..<target {
+        at:=target-back;
+        if pt_is_certified_cut(table,t,s,at) {return at;}
+    }
+    for at:target+1..<s.count { // mutant: equivalent (at==target already returned false in backward scan)
+        if pt_is_certified_cut(table,t,s,at) {return at;}
+    }
+    return s.count;
+}

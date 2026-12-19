@@ -130,3 +130,298 @@ tf_utf8 :: (s:string)->bool #effects(all) {at:=0;while at<s.count {next:=json_ut
  v[0].text="a";v[0].id=1;v[1].text="b";v[1].id=2;v[2].text="▁";v[2].id=3;r=tf_sentencepiece(v[..],"a\0b",0);#assert r.written==4 && r.ids[0]==3 && r.ids[1]==1 && r.ids[2]==0 && r.ids[3]==2;
  control:=[3]u8.[97,1,98];r=tf_sentencepiece(v[..],cast(string)control[..],0);#assert r.written==3 && r.ids[0]==3 && r.ids[1]==1 && r.ids[2]==2;
 }
+
+// --- AC-05: 64-bit FNV-1a GGUF Vocab+Attr+Merge Fingerprinting & Multi-Family Canary Gate ---
+TF_FNV1A_BASIS :: cast(u64)0xcbf29ce484222325;
+TF_FNV1A_PRIME :: cast(u64)0x100000001b3;
+
+TfFamily :: enum u8 {unknown;qwen4;qwen35;llama4;pixtral;deepseek_v4;gptoss;}
+TfCanaryStatus :: enum u8 {ok;bad_family;bad_fingerprint;bad_probe;special_leak;length_mismatch;token_mismatch;}
+TfVocabEntry :: struct {raw:string;attr_mask:u32;gguf_type:int;}
+
+#test "FNV-1a GGUF vocabulary fingerprint hashes pre_name, raw token bytes, canonical attribute class, and ordered merges" {
+ #assert tf_fnv1a_u8(TF_FNV1A_BASIS,0)==cast(u64)0xaf63bd4c8601b7df;
+ #assert tf_fnv1a_u8(TF_FNV1A_BASIS,97)==cast(u64)0xaf63dc4c8601ec8c;
+ #assert tf_gguf_type_class(0)==0 && tf_gguf_type_class(1)==1 && tf_gguf_type_class(6)==6 && tf_gguf_type_class(7)==0 && tf_gguf_type_class(-1)==0;
+ // Exact llama_token_attr priority: UNKNOWN(2)->2 > UNUSED(64)->5 > CONTROL(8)->3 > USER_DEFINED(16)->4 > BYTE(32)->6 > NORMAL(4)->1 > 0.
+ #assert tf_llama_attr_class(0)==0 && tf_llama_attr_class(1)==0;
+ #assert tf_llama_attr_class(4)==1 && tf_llama_attr_class(32)==6 && tf_llama_attr_class(36)==6;
+ #assert tf_llama_attr_class(16)==4 && tf_llama_attr_class(48)==4;
+ #assert tf_llama_attr_class(8)==3 && tf_llama_attr_class(24)==3;
+ #assert tf_llama_attr_class(64)==5 && tf_llama_attr_class(72)==5;
+ #assert tf_llama_attr_class(2)==2 && tf_llama_attr_class(66)==2;
+
+ base_vocab:=[3]TfVocabEntry.[
+  TfVocabEntry.{raw="a",gguf_type=1},
+  TfVocabEntry.{raw="b",gguf_type=1},
+  TfVocabEntry.{raw="<|start|>",gguf_type=3}
+ ];
+ merges:=[2]string.["a b","ab a"];
+ fp0:=tf_gguf_fingerprint("gptoss",base_vocab[..],merges[..]);
+ // Equivalent representation via llama_token_attr bitmask (NORMAL=4, CONTROL=8) produces bit-identical fingerprint!
+ mask_vocab:=[3]TfVocabEntry.[
+  TfVocabEntry.{raw="a",attr_mask=4,gguf_type=5},
+  TfVocabEntry.{raw="b",attr_mask=4,gguf_type=5},
+  TfVocabEntry.{raw="<|start|>",attr_mask=8,gguf_type=1}
+ ];
+ #assert tf_gguf_fingerprint("gptoss",mask_vocab[..],merges[..])==fp0;
+ // Every component (pre_name, token raw bytes, token attribute class, merge order, merge text, boundary NULs) mutates the digest!
+ #assert tf_gguf_fingerprint("qwen4",base_vocab[..],merges[..])!=fp0;
+ alt_tok:=base_vocab;alt_tok[0].raw="c";
+ #assert tf_gguf_fingerprint("gptoss",alt_tok[..],merges[..])!=fp0;
+ alt_cls:=base_vocab;alt_cls[2].gguf_type=4; // USER_DEFINED instead of CONTROL
+ #assert tf_gguf_fingerprint("gptoss",alt_cls[..],merges[..])!=fp0;
+ space_meta:=base_vocab;space_meta[2].raw="▁<|start|>";
+ #assert tf_gguf_fingerprint("gptoss",space_meta[..],merges[..])!=fp0;
+ swapped_merges:=[2]string.["ab a","a b"];
+ #assert tf_gguf_fingerprint("gptoss",base_vocab[..],swapped_merges[..])!=fp0;
+ // NUL separator prevents prefix-concatenation collisions ("ab" + "" vs "a" + "b").
+ v_ab:=[2]TfVocabEntry.[TfVocabEntry.{raw="ab",gguf_type=1},TfVocabEntry.{raw="",gguf_type=1}];
+ v_a_b:=[2]TfVocabEntry.[TfVocabEntry.{raw="a",gguf_type=1},TfVocabEntry.{raw="b",gguf_type=1}];
+ #assert tf_gguf_fingerprint("qwen4",v_ab[..],merges[0..<0])!=tf_gguf_fingerprint("qwen4",v_a_b[..],merges[0..<0]);
+}
+
+#test "pinned family resolution, verified GGUF fingerprints, and load-time HF canary probe gate reject tampered vocabs" {
+ #assert tf_resolve_family("qwen4")==TfFamily.qwen4;
+ #assert tf_resolve_family("qwen35")==TfFamily.qwen35;
+ #assert tf_resolve_family("llama4")==TfFamily.llama4 && tf_resolve_family("muse-glimmer")==TfFamily.llama4;
+ #assert tf_resolve_family("pixtral")==TfFamily.pixtral && tf_resolve_family("nemotron")==TfFamily.pixtral;
+ #assert tf_resolve_family("joyai-llm")==TfFamily.deepseek_v4 && tf_resolve_family("deepseek-v4")==TfFamily.deepseek_v4;
+ #assert tf_resolve_family("gptoss")==TfFamily.gptoss && tf_resolve_family("harmony")==TfFamily.gptoss;
+ #assert tf_resolve_family("unknown-bpe")==TfFamily.unknown && tf_resolve_family("")==TfFamily.unknown;
+
+ #assert tf_verified_fingerprint(TfFamily.qwen4,cast(u64)0x858fa09a695c91cf);
+ #assert !tf_verified_fingerprint(TfFamily.qwen4,cast(u64)0x858fa09a695c91ce);
+ #assert tf_verified_fingerprint(TfFamily.qwen35,cast(u64)0xc2803fa7246573ef);
+ #assert !tf_verified_fingerprint(TfFamily.qwen35,cast(u64)0x858fa09a695c91cf);
+ #assert tf_verified_fingerprint(TfFamily.llama4,cast(u64)0x28f9ad8eea56335b);
+ #assert !tf_verified_fingerprint(TfFamily.llama4,0);
+ #assert tf_verified_fingerprint(TfFamily.pixtral,cast(u64)0x92775da7e7b8345c);
+ #assert tf_verified_fingerprint(TfFamily.pixtral,cast(u64)0xa0974f198975fe58);
+ #assert !tf_verified_fingerprint(TfFamily.pixtral,1);
+ #assert tf_verified_fingerprint(TfFamily.deepseek_v4,cast(u64)0xdb321c044d7117bb);
+ #assert !tf_verified_fingerprint(TfFamily.deepseek_v4,2);
+ // Exact FNV-1a of canonical pinned gptoss fixture ("gptoss", ["a":1, "b":1, "<|start|>":3], ["a b", "ab a"]).
+ gptoss_v:=[3]TfVocabEntry.[TfVocabEntry.{raw="a",gguf_type=1},TfVocabEntry.{raw="b",gguf_type=1},TfVocabEntry.{raw="<|start|>",gguf_type=3}];
+ gptoss_m:=[2]string.["a b","ab a"];
+ gptoss_fp:=tf_gguf_fingerprint("gptoss",gptoss_v[..],gptoss_m[..]);
+ #assert tf_verified_fingerprint(TfFamily.gptoss,gptoss_fp);
+ #assert !tf_verified_fingerprint(TfFamily.gptoss,gptoss_fp^1);
+ #assert !tf_verified_fingerprint(TfFamily.unknown,cast(u64)0x858fa09a695c91cf);
+
+ // Probe battery covers contractions ('ll 've 're 's 't 'm 'd 'Smore), \r\n\t C++, floats/ISO-8601/URLs, and special literals.
+ #assert tf_canary_probe(TfFamily.qwen4,0)[0]==' ' && tf_canary_probe(TfFamily.qwen4,1)[0]=='\n' && tf_canary_probe(TfFamily.qwen4,2)[0]=='3';
+ #assert tf_canary_probe(TfFamily.qwen4,3)=="a<|im_start|>user\n<tool_call>{\"x\":1}</tool_call><|im_end|><think>ok</think>";
+ #assert tf_canary_probe(TfFamily.qwen35,3)==tf_canary_probe(TfFamily.qwen4,3);
+ #assert tf_canary_probe(TfFamily.llama4,3)=="a<|begin_of_text|>user\n<|header_start|>assistant<|header_end|>\n\nok<|eot|>";
+ #assert tf_canary_probe(TfFamily.pixtral,3)=="a[INST]hello[/INST][TOOL_CALLS][{\"name\":\"f\"}]\n";
+ #assert tf_canary_probe(TfFamily.deepseek_v4,3)=="a<｜User｜>hi<｜Assistant｜><think>ok</think><｜DSML｜>";
+ #assert tf_canary_probe(TfFamily.gptoss,3)=="a<|start|>assistant<|channel|>analysis<|message|>ok<|end|>";
+ #assert tf_canary_probe(TfFamily.qwen4,-1)=="" && tf_canary_probe(TfFamily.qwen4,4)=="" && tf_canary_probe(TfFamily.unknown,3)=="";
+
+ // Special-token boundary ranges per family (exact inclusive/exclusive endpoints).
+ #assert !tf_is_special_token_id(TfFamily.qwen4,248043) && tf_is_special_token_id(TfFamily.qwen4,248044);
+ #assert !tf_is_special_token_id(TfFamily.qwen35,248043) && tf_is_special_token_id(TfFamily.qwen35,248044);
+ #assert !tf_is_special_token_id(TfFamily.llama4,199999) && tf_is_special_token_id(TfFamily.llama4,200000);
+ #assert tf_is_special_token_id(TfFamily.pixtral,0) && tf_is_special_token_id(TfFamily.pixtral,999) && !tf_is_special_token_id(TfFamily.pixtral,1000) && !tf_is_special_token_id(TfFamily.pixtral,-1);
+ #assert tf_is_special_token_id(TfFamily.deepseek_v4,2) && !tf_is_special_token_id(TfFamily.deepseek_v4,3) && !tf_is_special_token_id(TfFamily.deepseek_v4,127999) && tf_is_special_token_id(TfFamily.deepseek_v4,128000);
+ #assert !tf_is_special_token_id(TfFamily.gptoss,199997) && tf_is_special_token_id(TfFamily.gptoss,199998);
+ #assert !tf_is_special_token_id(TfFamily.unknown,248045);
+
+ // Full gate checks on Qwen4, Llama4/Muse-Glimmer, Pixtral/Nemotron, DeepSeek-V4, and GPTOSS/Harmony.
+ q4_fp:=cast(u64)0x858fa09a695c91cf;
+ q4_sp:=[15]int.[64,248045,846,198,248058,4754,87,763,16,92,248059,248046,248068,547,248069];
+ q4_ord:=[31]int.[64,27,91,316,4747,91,29,846,198,27,13766,13042,85806,87,763,16,5193,13766,13042,1721,91,316,6018,91,1721,26003,29,547,510,26003,29];
+ #assert tf_verify_canary_gate("qwen4",q4_fp,3,true,q4_sp[..],q4_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,0,false,q4_ord[..],q4_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_canary_gate("unknown",q4_fp,0,false,q4_ord[..],q4_ord[..])==TfCanaryStatus.bad_family;
+ #assert tf_verify_canary_gate("qwen4",q4_fp^1,0,false,q4_ord[..],q4_ord[..])==TfCanaryStatus.bad_fingerprint;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,-1,false,q4_ord[..],q4_ord[..])==TfCanaryStatus.bad_probe;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,4,false,q4_ord[..],q4_ord[..])==TfCanaryStatus.bad_probe;
+ // Special-token leak under allow_special=false is caught immediately!
+ #assert tf_verify_canary_gate("qwen4",q4_fp,3,false,q4_sp[..],q4_sp[..])==TfCanaryStatus.special_leak;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,3,true,q4_sp[0..<14],q4_sp[..])==TfCanaryStatus.length_mismatch;
+ bad_sp:=q4_sp;bad_sp[0]=65;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,3,true,bad_sp[..],q4_sp[..])==TfCanaryStatus.token_mismatch;
+ bad_sp=q4_sp;bad_sp[4]=248059;
+ #assert tf_verify_canary_gate("qwen4",q4_fp,3,true,bad_sp[..],q4_sp[..])==TfCanaryStatus.token_mismatch;
+
+ // Pinned multi-family Probe-3 vectors (allow_special=true and allow_special=false).
+ #assert tf_verify_pinned_probe3(TfFamily.qwen4,true,q4_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.qwen4,false,q4_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.qwen4,false,q4_sp[..])==TfCanaryStatus.special_leak;
+ #assert tf_verify_pinned_probe3(TfFamily.qwen35,true,q4_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.qwen35,false,q4_ord[..])==TfCanaryStatus.ok;
+
+ l4_sp:=[11]int.[64,200000,882,198,200005,78191,200006,271,564,200008,198];
+ l4_ord:=[16]int.[64,27,91,7413,3491,91,29,882,198,27,91,8271,91,29,564,198];
+ #assert tf_verify_pinned_probe3(TfFamily.llama4,true,l4_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.llama4,false,l4_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.llama4,false,l4_sp[..])==TfCanaryStatus.special_leak;
+
+ px_sp:=[10]int.[1097,3,22177,4,5,1091,1034,1862,1125,1010];
+ px_ord:=[14]int.[1097,1091,3192,1093,22177,1621,3192,1093,1091,8841,1093,1862,1125,1010];
+ #assert tf_verify_pinned_probe3(TfFamily.pixtral,true,px_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.pixtral,false,px_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.pixtral,false,px_sp[..])==TfCanaryStatus.special_leak;
+
+ ds_sp:=[9]int.[97,128803,5303,128804,128821,1584,128822,128825,198];
+ ds_ord:=[15]int.[97,60,3421,9102,3421,62,5303,60,18312,62,1584,60,47,18312,62];
+ #assert tf_verify_pinned_probe3(TfFamily.deepseek_v4,true,ds_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.deepseek_v4,false,ds_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.deepseek_v4,false,ds_sp[..])==TfCanaryStatus.special_leak;
+
+ hs_sp:=[9]int.[64,200006,173781,200005,35644,200008,564,200007,198];
+ hs_ord:=[15]int.[64,27,91,2527,91,29,173781,27,91,9953,91,29,35644,564,198];
+ #assert tf_verify_pinned_probe3(TfFamily.gptoss,true,hs_sp[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.gptoss,false,hs_ord[..])==TfCanaryStatus.ok;
+ #assert tf_verify_pinned_probe3(TfFamily.gptoss,false,hs_sp[..])==TfCanaryStatus.special_leak;
+ #assert tf_verify_pinned_probe3(TfFamily.unknown,true,hs_sp[..])==TfCanaryStatus.bad_family;
+}
+
+#forall "llama_token_attr priority and GGUF token_type canonicalization agree with independent oracle" mask:0..<128, gtype:-2..<9 {
+ c_mask:=tf_llama_attr_class(cast(u32)mask);
+ want_mask:u8=0;
+ if (mask&2)!=0 {want_mask=2;}
+ else if (mask&64)!=0 {want_mask=5;}
+ else if (mask&8)!=0 {want_mask=3;}
+ else if (mask&16)!=0 {want_mask=4;}
+ else if (mask&32)!=0 {want_mask=6;}
+ else if (mask&4)!=0 {want_mask=1;}
+ #assert c_mask==want_mask;
+
+ c_gguf:=tf_gguf_type_class(gtype);
+ want_gguf:=ifx (gtype>=1 && gtype<=6) then cast(u8)gtype else cast(u8)0;
+ #assert c_gguf==want_gguf;
+
+ e:=TfVocabEntry.{raw="x",attr_mask=cast(u32)mask,gguf_type=gtype};
+ #assert tf_entry_attr_class(e)==(ifx mask!=0 then want_mask else want_gguf);
+}
+
+tf_gguf_type_class :: (gguf_type:int)->u8 #export_c #effects(all) {
+ if gguf_type>=1 && gguf_type<=6 {return cast(u8)gguf_type;}
+ return 0;
+}
+
+tf_llama_attr_class :: (attr_mask:u32)->u8 #export_c #effects(all) {
+ if (attr_mask&2)!=0 {return 2;}
+ if (attr_mask&64)!=0 {return 5;}
+ if (attr_mask&8)!=0 {return 3;}
+ if (attr_mask&16)!=0 {return 4;}
+ if (attr_mask&32)!=0 {return 6;}
+ if (attr_mask&4)!=0 {return 1;}
+ return 0;
+}
+
+tf_entry_attr_class :: (e:TfVocabEntry)->u8 #effects(all) {
+ if e.attr_mask!=0 {return tf_llama_attr_class(e.attr_mask);}
+ return tf_gguf_type_class(e.gguf_type);
+}
+
+tf_fnv1a_u8 :: (h:u64,b:u8)->u64 #export_c #effects(all) {
+ return mul_wrap(h^cast(u64)b,TF_FNV1A_PRIME);
+}
+
+tf_fnv1a_str_nul :: (h:u64,s:string)->u64 #export_c #effects(all) {
+ x:=h;
+ for c:s {x=tf_fnv1a_u8(x,c);}
+ return tf_fnv1a_u8(x,0);
+}
+
+tf_fnv1a_token_class :: (h:u64,raw:string,cls:u8)->u64 #export_c #effects(all) {
+ return tf_fnv1a_u8(tf_fnv1a_str_nul(h,raw),cls);
+}
+
+tf_gguf_fingerprint :: (pre_name:string,vocab:[]TfVocabEntry,merges:[]string)->u64 #export_c #effects(all) {
+ h:=tf_fnv1a_str_nul(TF_FNV1A_BASIS,pre_name);
+ for e:vocab {h=tf_fnv1a_token_class(h,e.raw,tf_entry_attr_class(e));}
+ for m:merges {h=tf_fnv1a_str_nul(h,m);}
+ return h;
+}
+
+tf_resolve_family :: (pre_name:string)->TfFamily #export_c #effects(all) {
+ if pre_name=="qwen4" {return TfFamily.qwen4;}
+ if pre_name=="qwen35" {return TfFamily.qwen35;}
+ if pre_name=="llama4" || pre_name=="muse-glimmer" {return TfFamily.llama4;}
+ if pre_name=="pixtral" || pre_name=="nemotron" {return TfFamily.pixtral;}
+ if pre_name=="joyai-llm" || pre_name=="deepseek-v4" {return TfFamily.deepseek_v4;}
+ if pre_name=="gptoss" || pre_name=="harmony" {return TfFamily.gptoss;}
+ return TfFamily.unknown;
+}
+
+tf_verified_fingerprint :: (fam:TfFamily,fp:u64)->bool #export_c #effects(all) {
+ if fam==TfFamily.qwen4 {return fp==cast(u64)0x858fa09a695c91cf;}
+ if fam==TfFamily.qwen35 {return fp==cast(u64)0xc2803fa7246573ef;}
+ if fam==TfFamily.llama4 {return fp==cast(u64)0x28f9ad8eea56335b;}
+ if fam==TfFamily.pixtral {return fp==cast(u64)0x92775da7e7b8345c || fp==cast(u64)0xa0974f198975fe58;}
+ if fam==TfFamily.deepseek_v4 {return fp==cast(u64)0xdb321c044d7117bb;}
+ if fam==TfFamily.gptoss {return fp==cast(u64)0x836c47ef3ca4402e;}
+ return false;
+}
+
+tf_is_special_token_id :: (fam:TfFamily,id:int)->bool #export_c #effects(all) {
+ if fam==TfFamily.qwen4 || fam==TfFamily.qwen35 {return id>=248044;}
+ if fam==TfFamily.llama4 {return id>=200000;}
+ if fam==TfFamily.pixtral {return id>=0 && id<1000;}
+ if fam==TfFamily.deepseek_v4 {return id<3 || id>=128000;}
+ if fam==TfFamily.gptoss {return id>=199998;}
+ return false;
+}
+
+tf_canary_probe :: (fam:TfFamily,idx:int)->string #effects(all) {
+ if fam==TfFamily.unknown || idx<0 || idx>3 {return "";}
+ if idx==0 {return " Hello World! 123 4567 89012 'll 've 're 's 't 'm 'd 'Smore HELLO's";}
+ if idx==1 {return "\n\n\t  int main(int argc, char **argv) {\r\n    return argc > 1 ? 0 : -1;\r\n  } // c++\r\n";}
+ if idx==2 {return "3.14159 1,000,000 0x1F 2026-10-07T12:00:00Z user@example.com https://example.com/a?b=c&d=e";}
+ if fam==TfFamily.qwen4 || fam==TfFamily.qwen35 {return "a<|im_start|>user\n<tool_call>{\"x\":1}</tool_call><|im_end|><think>ok</think>";}
+ if fam==TfFamily.llama4 {return "a<|begin_of_text|>user\n<|header_start|>assistant<|header_end|>\n\nok<|eot|>";}
+ if fam==TfFamily.pixtral {return "a[INST]hello[/INST][TOOL_CALLS][{\"name\":\"f\"}]\n";}
+ if fam==TfFamily.deepseek_v4 {return "a<｜User｜>hi<｜Assistant｜><think>ok</think><｜DSML｜>";}
+ return "a<|start|>assistant<|channel|>analysis<|message|>ok<|end|>";
+}
+
+tf_match_ids :: (fam:TfFamily,allow_special:bool,actual:[]int,expected:[]int)->TfCanaryStatus #effects(all) {
+ if !allow_special {
+  for id:actual {if tf_is_special_token_id(fam,id) {return TfCanaryStatus.special_leak;}}
+ }
+ if actual.count!=expected.count {return TfCanaryStatus.length_mismatch;}
+ for i:0..<actual.count {if actual[i]!=expected[i] {return TfCanaryStatus.token_mismatch;}}
+ return TfCanaryStatus.ok;
+}
+
+tf_verify_canary_gate :: (pre_name:string,fp:u64,probe_idx:int,allow_special:bool,actual:[]int,expected:[]int)->TfCanaryStatus #export_c #effects(all) {
+ fam:=tf_resolve_family(pre_name);
+ if fam==TfFamily.unknown {return TfCanaryStatus.bad_family;}
+ if !tf_verified_fingerprint(fam,fp) {return TfCanaryStatus.bad_fingerprint;}
+ if probe_idx<0 || probe_idx>3 {return TfCanaryStatus.bad_probe;}
+ return tf_match_ids(fam,allow_special,actual,expected);
+}
+
+tf_verify_pinned_probe3 :: (fam:TfFamily,allow_special:bool,actual:[]int)->TfCanaryStatus #export_c #effects(all) {
+ if fam==TfFamily.qwen4 || fam==TfFamily.qwen35 {
+  sp:=[15]int.[64,248045,846,198,248058,4754,87,763,16,92,248059,248046,248068,547,248069];
+  ord:=[31]int.[64,27,91,316,4747,91,29,846,198,27,13766,13042,85806,87,763,16,5193,13766,13042,1721,91,316,6018,91,1721,26003,29,547,510,26003,29];
+  return ifx allow_special then tf_match_ids(fam,true,actual,sp[..]) else tf_match_ids(fam,false,actual,ord[..]);
+ }
+ if fam==TfFamily.llama4 {
+  sp:=[11]int.[64,200000,882,198,200005,78191,200006,271,564,200008,198];
+  ord:=[16]int.[64,27,91,7413,3491,91,29,882,198,27,91,8271,91,29,564,198];
+  return ifx allow_special then tf_match_ids(fam,true,actual,sp[..]) else tf_match_ids(fam,false,actual,ord[..]);
+ }
+ if fam==TfFamily.pixtral {
+  sp:=[10]int.[1097,3,22177,4,5,1091,1034,1862,1125,1010];
+  ord:=[14]int.[1097,1091,3192,1093,22177,1621,3192,1093,1091,8841,1093,1862,1125,1010];
+  return ifx allow_special then tf_match_ids(fam,true,actual,sp[..]) else tf_match_ids(fam,false,actual,ord[..]);
+ }
+ if fam==TfFamily.deepseek_v4 {
+  sp:=[9]int.[97,128803,5303,128804,128821,1584,128822,128825,198];
+  ord:=[15]int.[97,60,3421,9102,3421,62,5303,60,18312,62,1584,60,47,18312,62];
+  return ifx allow_special then tf_match_ids(fam,true,actual,sp[..]) else tf_match_ids(fam,false,actual,ord[..]);
+ }
+ if fam==TfFamily.gptoss {
+  sp:=[9]int.[64,200006,173781,200005,35644,200008,564,200007,198];
+  ord:=[15]int.[64,27,91,2527,91,29,173781,27,91,9953,91,29,35644,564,198];
+  return ifx allow_special then tf_match_ids(fam,true,actual,sp[..]) else tf_match_ids(fam,false,actual,ord[..]);
+ }
+ return TfCanaryStatus.bad_family;
+}

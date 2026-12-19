@@ -5,6 +5,7 @@
 #endif
 
 #include "qwen4-tokenizer.h"
+#include "bpe-stream-chunk.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -561,7 +563,156 @@ static int qwen4_alloc_tables(Qwen4Tokenizer *tok, size_t arena_cap, char *err, 
     return QWEN4_OK;
 }
 
-static int qwen4_finalize_tables(Qwen4Tokenizer *tok, char *err, size_t err_cap) {
+uint8_t qwen4_gguf_token_attr_class(int32_t gguf_token_type) {
+    return (gguf_token_type >= 1 && gguf_token_type <= 6) ? (uint8_t)gguf_token_type : 0u;
+}
+
+static inline uint64_t qwen4_fnv1a_bytes(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= QWEN4_FNV1A_PRIME;
+    }
+    return h;
+}
+
+static inline uint64_t qwen4_fnv1a_u8(uint64_t h, uint8_t b) {
+    return (h ^ (uint64_t)b) * QWEN4_FNV1A_PRIME;
+}
+
+static uint64_t qwen4_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (uint64_t)((double)cnt.QuadPart * 1e9 / (double)freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+/* Pinned Hugging Face tokenizers golden canary probes (#authority gguf-admit.coax). */
+static const char *const k_qwen4_canary_probes[4] = {
+    " Hello World! 123 4567 89012 'll 've 're 's 't 'm 'd 'Smore HELLO's",
+    "\n\n\t  int main(int argc, char **argv) {\r\n    return argc > 1 ? 0 : -1;\r\n  } // c++\r\n",
+    "3.14159 1,000,000 0x1F 2026-10-07T12:00:00Z user@example.com https://example.com/a?b=c&d=e",
+    "a<|im_start|>user\n<tool_call>{\"x\":1}</tool_call><|im_end|><think>ok</think>"
+};
+
+static const int32_t k_qwen4_gold_p0[38] = {
+    21251, 4196, 0, 220, 16, 17, 18, 220, 19, 20, 21, 22, 220, 23, 24, 15, 16, 17,
+    359, 636, 359, 571, 359, 265, 359, 82, 359, 83, 359, 76, 359, 67, 359, 50,
+    6183, 36410, 1537, 579
+};
+
+static const int32_t k_qwen4_gold_p1[33] = {
+    271, 3551, 514, 1822, 1494, 11505, 11, 1122, 2972, 6305, 8, 313, 317, 262, 460,
+    11505, 835, 220, 16, 907, 220, 15, 535, 471, 16, 26, 317, 220, 333, 434, 272, 992, 317
+};
+
+static const int32_t k_qwen4_gold_p2[57] = {
+    18, 13, 16, 19, 16, 20, 24, 220, 16, 11, 15, 15, 15, 11, 15, 15, 15, 220, 15, 87,
+    16, 37, 220, 17, 15, 17, 21, 12, 16, 15, 12, 15, 22, 51, 16, 17, 25, 15, 15, 25,
+    15, 15, 57, 1156, 34314, 877, 3577, 1074, 8422, 877, 13780, 30, 65, 18941, 5, 67, 39054
+};
+
+static const int32_t k_qwen4_gold_p3_ord[31] = {
+    64, 27, 91, 316, 4747, 91, 29, 846, 198, 27, 13766, 13042, 85806, 87, 763, 16,
+    5193, 13766, 13042, 1721, 91, 316, 6018, 91, 1721, 26003, 29, 547, 510, 26003, 29
+};
+
+static const int32_t k_qwen4_gold_p3_sp[15] = {
+    64, 248045, 846, 198, 248058, 4754, 87, 763, 16, 92, 248059, 248046, 248068, 547, 248069
+};
+
+int qwen4_tokenizer_verify_hf_canary(const Qwen4Tokenizer *tok, char *err, size_t err_cap) {
+    if (!tok) {
+        qwen4_set_err(err, err_cap, "NULL tokenizer in canary gate");
+        return QWEN4_ERR_ARG;
+    }
+    const int32_t *const gold_ord[4] = {
+        k_qwen4_gold_p0, k_qwen4_gold_p1, k_qwen4_gold_p2, k_qwen4_gold_p3_ord
+    };
+    const size_t gold_ord_len[4] = { 38u, 33u, 57u, 31u };
+    const int32_t *const gold_sp[4] = {
+        k_qwen4_gold_p0, k_qwen4_gold_p1, k_qwen4_gold_p2, k_qwen4_gold_p3_sp
+    };
+    const size_t gold_sp_len[4] = { 38u, 33u, 57u, 15u };
+
+    const char *corrupt_env = getenv("PSIONIC_QWEN4_CORRUPT_CANARY");
+    int inject_fault = (corrupt_env && strcmp(corrupt_env, "1") == 0) ? 1 : 0;
+
+    int32_t actual[128];
+    for (int p = 0; p < 4; p++) {
+        size_t plen = strlen(k_qwen4_canary_probes[p]);
+        for (int sp = 0; sp <= 1; sp++) {
+            size_t got = 0;
+            int rc = qwen4_tokenize_segment(tok, k_qwen4_canary_probes[p], plen,
+                                            sp, actual, 128u, &got);
+            if (rc != QWEN4_OK) {
+                qwen4_set_err(err, err_cap, "canary probe[%d] sp=%d failed (rc=%d)", p, sp, rc);
+                return QWEN4_ERR_FORMAT;
+            }
+            if (inject_fault && p == 0 && sp == 0 && got > 0) actual[0] ^= 1;
+            if (!sp) {
+                for (size_t i = 0; i < got; i++) {
+                    if (actual[i] >= QWEN4_NUM_BASE_TOKENS) {
+                        qwen4_set_err(err, err_cap,
+                                      "canary probe[%d] leaked special token %d under allow_special=0",
+                                      p, (int)actual[i]);
+                        return QWEN4_ERR_FORMAT;
+                    }
+                }
+            }
+            const int32_t *want = sp ? gold_sp[p] : gold_ord[p];
+            size_t want_len = sp ? gold_sp_len[p] : gold_ord_len[p];
+            if (got != want_len || memcmp(actual, want, want_len * sizeof(int32_t)) != 0) {
+                qwen4_set_err(err, err_cap,
+                              "HF canary mismatch on probe[%d] allow_special=%d (got %zu ids, expected %zu)",
+                              p, sp, got, want_len);
+                return QWEN4_ERR_FORMAT;
+            }
+        }
+    }
+    return QWEN4_OK;
+}
+
+static int qwen4_verify_structural_special_canary(const Qwen4Tokenizer *tok, char *err, size_t err_cap) {
+    int32_t ids[128];
+    size_t got = 0;
+    const char *p3 = k_qwen4_canary_probes[3];
+    size_t p3_len = strlen(p3);
+    if (qwen4_tokenize_segment(tok, p3, p3_len, 0, ids, 128u, &got) != QWEN4_OK) {
+        qwen4_set_err(err, err_cap, "structural ordinary canary encode failed");
+        return QWEN4_ERR_FORMAT;
+    }
+    for (size_t i = 0; i < got; i++) {
+        if (ids[i] >= QWEN4_NUM_BASE_TOKENS) {
+            qwen4_set_err(err, err_cap, "ordinary canary leaked special token %d", (int)ids[i]);
+            return QWEN4_ERR_FORMAT;
+        }
+    }
+    if (qwen4_tokenize_segment(tok, p3, p3_len, 1, ids, 128u, &got) != QWEN4_OK) {
+        qwen4_set_err(err, err_cap, "structural special canary encode failed");
+        return QWEN4_ERR_FORMAT;
+    }
+    const int32_t req_sp[6] = {
+        QWEN4_TOK_IM_START, QWEN4_TOK_TOOL_CALL_OPEN, QWEN4_TOK_TOOL_CALL_CLOSE,
+        QWEN4_TOK_IM_END, QWEN4_TOK_THINK_OPEN, QWEN4_TOK_THINK_CLOSE
+    };
+    size_t matched = 0;
+    for (size_t i = 0; i < got && matched < 6u; i++) {
+        if (ids[i] == req_sp[matched]) matched++;
+    }
+    if (matched != 6u) {
+        qwen4_set_err(err, err_cap, "special canary missing canonical control boundary tokens");
+        return QWEN4_ERR_FORMAT;
+    }
+    return QWEN4_OK;
+}
+
+static int qwen4_finalize_tables(Qwen4Tokenizer *tok, int require_hf_canary, char *err, size_t err_cap) {
     uint16_t max_base = 0;
     uint16_t max_spec = 0;
     for (int32_t id = 0; id < QWEN4_NUM_BASE_TOKENS; id++) {
@@ -570,6 +721,7 @@ static int qwen4_finalize_tables(Qwen4Tokenizer *tok, char *err, size_t err_cap)
                            tok->arena, tok->tok_off, tok->tok_len, id);
     }
     for (int32_t id = QWEN4_NUM_BASE_TOKENS; id < QWEN4_VOCAB_SIZE; id++) {
+        if (tok->tok_type[id] != 3u && tok->tok_type[id] != 5u) continue;
         if (tok->tok_len[id] > max_spec) max_spec = tok->tok_len[id];
         qwen4_table_insert(tok->special_table, tok->special_mask,
                            tok->arena, tok->tok_off, tok->tok_len, id);
@@ -586,6 +738,19 @@ static int qwen4_finalize_tables(Qwen4Tokenizer *tok, char *err, size_t err_cap)
             return QWEN4_ERR_FORMAT;
         }
     }
+
+    uint64_t t0 = qwen4_monotonic_ns();
+    int is_real_qwen_vocab = require_hf_canary ||
+                             (qwen4_bpe_lookup(tok, (const uint8_t *)" Hello", 6u) == 21251);
+    int rc = is_real_qwen_vocab
+           ? qwen4_tokenizer_verify_hf_canary(tok, err, err_cap)
+           : qwen4_verify_structural_special_canary(tok, err, err_cap);
+    tok->canary_elapsed_ns = qwen4_monotonic_ns() - t0;
+    if (rc != QWEN4_OK) {
+        qwen4_tokenizer_free(tok);
+        return rc;
+    }
+    tok->canary_verified = is_real_qwen_vocab ? 1u : 0u;
     return QWEN4_OK;
 }
 
@@ -598,6 +763,19 @@ void qwen4_tokenizer_free(Qwen4Tokenizer *tok) {
     free(tok->bpe_table);
     free(tok->special_table);
     memset(tok, 0, sizeof(*tok));
+}
+
+void qwen4_tokenizer_tls_scratch_stats(uint64_t *out_grow_allocs,
+                                       uint64_t *out_reuse_hits,
+                                       uint64_t *out_transient_allocs) {
+    PsionicBpeTlsArena s = psionic_bpe_tls_snapshot();
+    if (out_grow_allocs) *out_grow_allocs = s.grow_allocs;
+    if (out_reuse_hits) *out_reuse_hits = s.reuse_hits;
+    if (out_transient_allocs) *out_transient_allocs = s.transient_allocs;
+}
+
+void qwen4_tokenizer_tls_scratch_free(void) {
+    psionic_bpe_tls_free_thread();
 }
 
 /* Safe GGUF cursor helpers. */
@@ -699,6 +877,8 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
         return QWEN4_ERR_FORMAT;
     }
 
+    const uint8_t *pre_ptr = NULL;
+    uint64_t pre_len = 0;
     size_t tokens_pos = 0;
     uint64_t tokens_cnt = 0;
     size_t ttype_pos = 0;
@@ -715,6 +895,13 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
         if (qwen4_gguf_str(&cur, &kptr, &klen) != 0 || qwen4_gguf_u32(&cur, &vt) != 0) {
             qwen4_set_err(err, err_cap, "truncated GGUF KV entry %llu", (unsigned long long)i);
             return QWEN4_ERR_FORMAT;
+        }
+        if (klen == 18 && memcmp(kptr, "tokenizer.ggml.pre", 18) == 0 && vt == 8) {
+            if (qwen4_gguf_str(&cur, &pre_ptr, &pre_len) != 0) {
+                qwen4_set_err(err, err_cap, "truncated tokenizer.ggml.pre");
+                return QWEN4_ERR_FORMAT;
+            }
+            continue;
         }
         if (klen == 21 && memcmp(kptr, "tokenizer.ggml.tokens", 21) == 0 && vt == 9) {
             uint32_t et = 0;
@@ -796,6 +983,22 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
         return QWEN4_ERR_FORMAT;
     }
 
+    if (pre_ptr != NULL) {
+        if (pre_len == 0 || pre_len >= sizeof(tok->pre_name) ||
+            !((pre_len == 5 && memcmp(pre_ptr, "qwen4", 5) == 0) ||
+              (pre_len == 6 && memcmp(pre_ptr, "qwen35", 6) == 0) ||
+              (pre_len == 5 && memcmp(pre_ptr, "qwen2", 5) == 0))) {
+            qwen4_set_err(err, err_cap, "unsupported GGUF tokenizer.ggml.pre '%.*s'",
+                          (int)(pre_len < 64 ? pre_len : 64), (const char *)pre_ptr);
+            return QWEN4_ERR_FORMAT;
+        }
+    }
+    if (merges_pos != 0 && merges_cnt != 247587u) {
+        qwen4_set_err(err, err_cap, "expected 247587 GGUF merges, got %llu",
+                      (unsigned long long)merges_cnt);
+        return QWEN4_ERR_FORMAT;
+    }
+
     /* Upper-bound arena size: sum of GGUF string bytes + 32 bytes/reserved slot. */
     size_t arena_cap = 0;
     {
@@ -812,7 +1015,16 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
     tok->eos_id = eos_id;
     tok->pad_id = pad_id;
     tok->n_merges = (uint32_t)merges_cnt;
-    (void)merges_pos;
+    if (pre_ptr != NULL) {
+        memcpy(tok->pre_name, pre_ptr, (size_t)pre_len);
+        tok->pre_name[pre_len] = '\0';
+    } else {
+        memcpy(tok->pre_name, "qwen4", 6u);
+    }
+
+    uint64_t fp = QWEN4_FNV1A_BASIS;
+    fp = qwen4_fnv1a_bytes(fp, (const uint8_t *)tok->pre_name, strlen(tok->pre_name));
+    fp = qwen4_fnv1a_u8(fp, 0u);
 
     int16_t byte_dec[0x144];
     qwen4_init_gpt2_byte_decoder(byte_dec);
@@ -830,9 +1042,20 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
         if (ttype_pos != 0) {
             memcpy(&ttype, data + ttype_pos + (size_t)id * 4u, 4);
         }
-        tok->tok_type[id] = (uint8_t)ttype;
+        uint8_t cls = qwen4_gguf_token_attr_class(ttype);
+        fp = qwen4_fnv1a_bytes(fp, sp, (size_t)sl);
+        fp = qwen4_fnv1a_u8(fp, 0u);
+        fp = qwen4_fnv1a_u8(fp, cls);
 
         if (id < QWEN4_NUM_BASE_TOKENS) {
+            if (cls != 1u && cls != 6u) {
+                qwen4_tokenizer_free(tok);
+                qwen4_set_err(err, err_cap,
+                              "invalid base token_type %d (class %u) on token %u",
+                              (int)ttype, (unsigned)cls, id);
+                return QWEN4_ERR_FORMAT;
+            }
+            tok->tok_type[id] = cls;
             size_t raw_len = 0;
             if (qwen4_decode_gpt2_token(sp, (size_t)sl, byte_dec, decoded, sizeof(decoded), &raw_len) != 0 ||
                 raw_len > UINT16_MAX || aoff + raw_len > arena_cap) {
@@ -844,7 +1067,34 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
             tok->tok_len[id] = (uint16_t)raw_len;
             memcpy(tok->arena + aoff, decoded, raw_len);
             aoff += raw_len;
-        } else if (ttype == 5 || id >= QWEN4_FIRST_RESERVED_TOKEN) {
+        } else if (id < QWEN4_FIRST_RESERVED_TOKEN) {
+            const char *want_sp = k_qwen4_known_specials[id - QWEN4_NUM_BASE_TOKENS];
+            size_t want_len = strlen(want_sp);
+            if (cls != 3u || sl != want_len || memcmp(sp, want_sp, want_len) != 0) {
+                qwen4_tokenizer_free(tok);
+                qwen4_set_err(err, err_cap,
+                              "tampered canonical special token %u (expected '%s' class 3, got class %u)",
+                              id, want_sp, (unsigned)cls);
+                return QWEN4_ERR_FORMAT;
+            }
+            tok->tok_type[id] = 3u;
+            if (sl > UINT16_MAX || aoff + (size_t)sl > arena_cap) {
+                qwen4_tokenizer_free(tok);
+                return QWEN4_ERR_FORMAT;
+            }
+            tok->tok_off[id] = (uint32_t)aoff;
+            tok->tok_len[id] = (uint16_t)sl;
+            memcpy(tok->arena + aoff, sp, (size_t)sl);
+            aoff += (size_t)sl;
+        } else {
+            if (cls != 5u && cls != 3u) {
+                qwen4_tokenizer_free(tok);
+                qwen4_set_err(err, err_cap,
+                              "invalid reserved token_type %d (class %u) on token %u",
+                              (int)ttype, (unsigned)cls, id);
+                return QWEN4_ERR_FORMAT;
+            }
+            tok->tok_type[id] = 5u;
             /* Canonicalize reserved slots to <|reserved_token_N|> matching tokenization_qwen4.py. */
             char rbuf[48];
             int rlen = snprintf(rbuf, sizeof(rbuf), "<|reserved_token_%u|>", id);
@@ -856,19 +1106,70 @@ int qwen4_tokenizer_load_gguf_mem(Qwen4Tokenizer *tok, const uint8_t *data, size
             tok->tok_len[id] = (uint16_t)rlen;
             memcpy(tok->arena + aoff, rbuf, (size_t)rlen);
             aoff += (size_t)rlen;
-        } else {
-            if (sl > UINT16_MAX || aoff + (size_t)sl > arena_cap) {
-                qwen4_tokenizer_free(tok);
-                return QWEN4_ERR_FORMAT;
-            }
-            tok->tok_off[id] = (uint32_t)aoff;
-            tok->tok_len[id] = (uint16_t)sl;
-            memcpy(tok->arena + aoff, sp, (size_t)sl);
-            aoff += (size_t)sl;
         }
     }
+
+    if (merges_pos != 0) {
+        Qwen4GgufCur mc = { data, size, merges_pos };
+        for (uint64_t j = 0; j < merges_cnt; j++) {
+            const uint8_t *mp = NULL;
+            uint64_t ml = 0;
+            (void)qwen4_gguf_str(&mc, &mp, &ml);
+            fp = qwen4_fnv1a_bytes(fp, mp, (size_t)ml);
+            fp = qwen4_fnv1a_u8(fp, 0u);
+        }
+    }
+    tok->vocab_fingerprint = fp;
+    if ((strcmp(tok->pre_name, "qwen4") == 0 && fp == QWEN4_VERIFIED_GGUF_FINGERPRINT) ||
+        (strcmp(tok->pre_name, "qwen35") == 0 && fp == QWEN35_VERIFIED_GGUF_FINGERPRINT)) {
+        tok->fingerprint_verified = 1u;
+    }
+    const char *req_fp = getenv("PSIONIC_QWEN4_REQUIRE_PINNED_FP");
+    if (req_fp && strcmp(req_fp, "1") == 0 && !tok->fingerprint_verified) {
+        qwen4_tokenizer_free(tok);
+        qwen4_set_err(err, err_cap,
+                      "GGUF vocab fingerprint 0x%016llx is not pinned for pre='%s'",
+                      (unsigned long long)fp, tok->pre_name);
+        return QWEN4_ERR_FORMAT;
+    }
+
     tok->arena_size = aoff;
-    return qwen4_finalize_tables(tok, err, err_cap);
+    int fin_rc = qwen4_finalize_tables(tok, (merges_pos != 0) ? 1 : 0, err, err_cap);
+    if (fin_rc != QWEN4_OK) return fin_rc;
+
+    /* Verify sampled GGUF merge entries decode to valid rank-ordered base tokens in bpe_table. */
+    if (merges_pos != 0 && merges_cnt > 0) {
+        Qwen4GgufCur mc = { data, size, merges_pos };
+        uint8_t dec_l[256], dec_r[256], dec_m[512];
+        uint64_t step = (merges_cnt > 512u) ? (merges_cnt / 512u) : 1u;
+        for (uint64_t j = 0; j < merges_cnt; j++) {
+            const uint8_t *mp = NULL;
+            uint64_t ml = 0;
+            (void)qwen4_gguf_str(&mc, &mp, &ml);
+            if (j != 0 && j + 1u != merges_cnt && (j % step) != 0) continue;
+            const uint8_t *sep = (const uint8_t *)memchr(mp, ' ', (size_t)ml);
+            size_t llen = 0, rlen = 0;
+            if (!sep || sep == mp || (size_t)(sep - mp) + 1u >= (size_t)ml ||
+                qwen4_decode_gpt2_token(mp, (size_t)(sep - mp), byte_dec, dec_l, sizeof(dec_l), &llen) != 0 ||
+                qwen4_decode_gpt2_token(sep + 1u, (size_t)ml - (size_t)(sep - mp) - 1u, byte_dec, dec_r, sizeof(dec_r), &rlen) != 0 ||
+                llen + rlen > sizeof(dec_m)) {
+                qwen4_tokenizer_free(tok);
+                qwen4_set_err(err, err_cap, "invalid GPT-2 merge rule %llu in GGUF", (unsigned long long)j);
+                return QWEN4_ERR_FORMAT;
+            }
+            memcpy(dec_m, dec_l, llen);
+            memcpy(dec_m + llen, dec_r, rlen);
+            int32_t id_l = qwen4_bpe_lookup(tok, dec_l, llen);
+            int32_t id_r = qwen4_bpe_lookup(tok, dec_r, rlen);
+            int32_t id_m = qwen4_bpe_lookup(tok, dec_m, llen + rlen);
+            if (id_l < 0 || id_r < 0 || id_m < 0 || id_m <= id_l || id_m <= id_r) {
+                qwen4_tokenizer_free(tok);
+                qwen4_set_err(err, err_cap, "inconsistent merge rank at rule %llu in GGUF", (unsigned long long)j);
+                return QWEN4_ERR_FORMAT;
+            }
+        }
+    }
+    return QWEN4_OK;
 }
 
 int qwen4_tokenizer_load_gguf(Qwen4Tokenizer *tok, const char *gguf_path,
@@ -1070,8 +1371,9 @@ int qwen4_tokenizer_load_tiktoken(Qwen4Tokenizer *tok, const char *tiktoken_path
         memcpy(tok->arena + aoff, rbuf, (size_t)rlen);
         aoff += (size_t)rlen;
     }
+    memcpy(tok->pre_name, "qwen4", 6u);
     tok->arena_size = aoff;
-    return qwen4_finalize_tables(tok, err, err_cap);
+    return qwen4_finalize_tables(tok, 0, err, err_cap);
 }
 
 /* ==========================================================================
@@ -1179,12 +1481,13 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
 
     /* 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ */
     if (cat0 == QWEN4_CAT_LM) {
-        size_t cur = pos + len0;
+        size_t cur = psionic_simd_scan_ascii_alpha(s, n, pos + len0, 0);
         while (cur < n) {
             uint32_t cp = 0; int cat = 0;
             size_t l = qwen4_decode_cp(s, n, cur, &cp, &cat);
             if (cat != QWEN4_CAT_LM) break;
             cur += l;
+            cur = psionic_simd_scan_ascii_alpha(s, n, cur, 0);
         }
         return cur;
     }
@@ -1192,12 +1495,13 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
         uint32_t cp1 = 0; int cat1 = 0;
         size_t len1 = qwen4_decode_cp(s, n, pos + len0, &cp1, &cat1);
         if (cat1 == QWEN4_CAT_LM) {
-            size_t cur = pos + len0 + len1;
+            size_t cur = psionic_simd_scan_ascii_alpha(s, n, pos + len0 + len1, 0);
             while (cur < n) {
                 uint32_t cp = 0; int cat = 0;
                 size_t l = qwen4_decode_cp(s, n, cur, &cp, &cat);
                 if (cat != QWEN4_CAT_LM) break;
                 cur += l;
+                cur = psionic_simd_scan_ascii_alpha(s, n, cur, 0);
             }
             return cur;
         }
@@ -1210,12 +1514,13 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
 
     /* 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* */
     if (cat0 == QWEN4_CAT_OTHER) {
-        size_t cur = pos + len0;
+        size_t cur = psionic_simd_scan_ascii_punct(s, n, pos + len0, 0);
         while (cur < n) {
             uint32_t cp = 0; int cat = 0;
             size_t l = qwen4_decode_cp(s, n, cur, &cp, &cat);
             if (cat != QWEN4_CAT_OTHER) break;
             cur += l;
+            cur = psionic_simd_scan_ascii_punct(s, n, cur, 0);
         }
         while (cur < n) {
             uint32_t cp = 0; int cat = 0;
@@ -1229,12 +1534,13 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
         uint32_t cp1 = 0; int cat1 = 0;
         size_t len1 = qwen4_decode_cp(s, n, pos + len0, &cp1, &cat1);
         if (cat1 == QWEN4_CAT_OTHER) {
-            size_t cur = pos + len0 + len1;
+            size_t cur = psionic_simd_scan_ascii_punct(s, n, pos + len0 + len1, 0);
             while (cur < n) {
                 uint32_t cp = 0; int cat = 0;
                 size_t l = qwen4_decode_cp(s, n, cur, &cp, &cat);
                 if (cat != QWEN4_CAT_OTHER) break;
                 cur += l;
+                cur = psionic_simd_scan_ascii_punct(s, n, cur, 0);
             }
             while (cur < n) {
                 uint32_t cp = 0; int cat = 0;
@@ -1249,7 +1555,7 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
     /* 5. \s*[\r\n]+ | 6. \s+(?!\S) | 7. \s+ */
     size_t last_crlf_end = (cat0 == QWEN4_CAT_CRLF) ? (pos + len0) : 0;
     size_t prev_ws_end = 0;
-    size_t cur = pos + len0;
+    size_t cur = psionic_simd_scan_ascii_hspace(s, n, pos + len0, &prev_ws_end, 0);
     while (cur < n) {
         uint32_t cp = 0; int cat = 0;
         size_t l = qwen4_decode_cp(s, n, cur, &cp, &cat);
@@ -1257,6 +1563,7 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t n, size_t pos) {
         prev_ws_end = cur;
         cur += l;
         if (cat == QWEN4_CAT_CRLF) last_crlf_end = cur;
+        cur = psionic_simd_scan_ascii_hspace(s, n, cur, &prev_ws_end, 0);
     }
     if (last_crlf_end > 0) return last_crlf_end;
     if (cur == n) return cur;
@@ -1347,19 +1654,18 @@ static int qwen4_bpe_encode_piece(const Qwen4Tokenizer *tok, const uint8_t *piec
     int32_t *cur_rank = stack_rank;
     uint8_t *dead = stack_dead;
     Qwen4HeapNode *heap = stack_heap;
-    void *heap_alloc = NULL;
+    void *transient_alloc = NULL;
 
     if (len > 256u) {
         if (len > (size_t)(INT32_MAX / 4)) return QWEN4_ERR_OOM;
-        size_t total = (len + 1u) * (3u * sizeof(int32_t) + sizeof(uint8_t)) +
-                       (3u * len) * sizeof(Qwen4HeapNode);
-        heap_alloc = malloc(total);
-        if (!heap_alloc) return QWEN4_ERR_OOM;
-        uint8_t *p = (uint8_t *)heap_alloc;
-        heap = (Qwen4HeapNode *)p; p += (3u * len) * sizeof(Qwen4HeapNode);
-        next = (int32_t *)p;       p += (len + 1u) * sizeof(int32_t);
-        prev = (int32_t *)p;       p += (len + 1u) * sizeof(int32_t);
-        cur_rank = (int32_t *)p;   p += (len + 1u) * sizeof(int32_t);
+        size_t total = (3u * len) * sizeof(Qwen4HeapNode) +
+                       (len + 1u) * (3u * sizeof(int32_t) + sizeof(uint8_t));
+        uint8_t *p = (uint8_t *)psionic_bpe_tls_acquire(total, &transient_alloc);
+        if (!p) return QWEN4_ERR_OOM;
+        heap = (Qwen4HeapNode *)(void *)p; p += (3u * len) * sizeof(Qwen4HeapNode);
+        next = (int32_t *)(void *)p;       p += (len + 1u) * sizeof(int32_t);
+        prev = (int32_t *)(void *)p;       p += (len + 1u) * sizeof(int32_t);
+        cur_rank = (int32_t *)(void *)p;   p += (len + 1u) * sizeof(int32_t);
         dead = p;
     }
 
@@ -1411,18 +1717,37 @@ static int qwen4_bpe_encode_piece(const Qwen4Tokenizer *tok, const uint8_t *piec
         pos = end;
     }
 
-    free(heap_alloc);
+    psionic_bpe_tls_release_transient(transient_alloc);
     return QWEN4_OK;
 }
 
-static int qwen4_encode_ordinary_span(const Qwen4Tokenizer *tok, const uint8_t *s,
-                                      size_t n, Qwen4IdSink *sink) {
+static int qwen4_encode_ordinary_chunk(const Qwen4Tokenizer *tok, const uint8_t *s,
+                                       size_t n, Qwen4IdSink *sink) {
     size_t pos = 0;
     while (pos < n) {
         size_t end = qwen4_next_piece(s, n, pos);
         int rc = qwen4_bpe_encode_piece(tok, s + pos, end - pos, sink);
         if (rc != QWEN4_OK) return rc;
         pos = end;
+    }
+    return QWEN4_OK;
+}
+
+static int qwen4_encode_ordinary_span(const Qwen4Tokenizer *tok, const uint8_t *s,
+                                      size_t n, Qwen4IdSink *sink) {
+    size_t chunk_bytes = psionic_bpe_chunk_bytes();
+    if (chunk_bytes == 0 || n <= chunk_bytes) {
+        return qwen4_encode_ordinary_chunk(tok, s, n, sink);
+    }
+    size_t pos = 0;
+    while (pos < n) {
+        size_t rem = n - pos;
+        size_t cut = (rem <= chunk_bytes)
+                   ? rem
+                   : psionic_bpe_certified_cut(s + pos, rem, chunk_bytes, 1);
+        int rc = qwen4_encode_ordinary_chunk(tok, s + pos, cut, sink);
+        if (rc != QWEN4_OK) return rc;
+        pos += cut;
     }
     return QWEN4_OK;
 }

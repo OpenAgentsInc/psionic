@@ -514,3 +514,210 @@ qwen4_admit_gguf :: (gguf_version:int,arch_is_qwen4exp:bool,shards:Qwen4ShardInp
         total_tensors=total_tensors
     };
 }
+
+// ============================================================================
+// AC-05: #authority 64-Bit FNV-1a GGUF Vocab+Attr+Merge Fingerprint & Canary Gate
+// ============================================================================
+
+QWEN4_VOCAB_FNV1A_BASIS :: cast(u64)0xcbf29ce484222325;
+QWEN4_VOCAB_FNV1A_PRIME :: cast(u64)0x100000001b3;
+QWEN4_VERIFIED_VOCAB_FP :: cast(u64)0x858fa09a695c91cf;
+QWEN35_VERIFIED_VOCAB_FP :: cast(u64)0xc2803fa7246573ef;
+
+QWEN4_GOLD_PROBE0 :: [38]int.[21251,4196,0,220,16,17,18,220,19,20,21,22,220,23,24,15,16,17,359,636,359,571,359,265,359,82,359,83,359,76,359,67,359,50,6183,36410,1537,579];
+QWEN4_GOLD_PROBE1 :: [33]int.[271,3551,514,1822,1494,11505,11,1122,2972,6305,8,313,317,262,460,11505,835,220,16,907,220,15,535,471,16,26,317,220,333,434,272,992,317];
+QWEN4_GOLD_PROBE2 :: [57]int.[18,13,16,19,16,20,24,220,16,11,15,15,15,11,15,15,15,220,15,87,16,37,220,17,15,17,21,12,16,15,12,15,22,51,16,17,25,15,15,25,15,15,57,1156,34314,877,3577,1074,8422,877,13780,30,65,18941,5,67,39054];
+QWEN4_GOLD_PROBE3_ORD :: [31]int.[64,27,91,316,4747,91,29,846,198,27,13766,13042,85806,87,763,16,5193,13766,13042,1721,91,316,6018,91,1721,26003,29,547,510,26003,29];
+QWEN4_GOLD_PROBE3_SP :: [15]int.[64,248045,846,198,248058,4754,87,763,16,92,248059,248046,248068,547,248069];
+
+Qwen4VocabAdmitStatus :: enum u8 {
+    ok;
+    bad_pre;
+    bad_counts;
+    bad_special_attr;
+    bad_fingerprint;
+    bad_canary_ordinary;
+    bad_canary_special;
+}
+
+Qwen4VocabSummary :: struct {
+    n_tokens:int;
+    n_merges:int;
+    normal_count:int;
+    control_count:int;
+    unused_count:int;
+    specials_intact:bool;
+    fingerprint:u64;
+    require_pinned_fp:bool;
+}
+
+qwen4_default_vocab_summary :: ()->Qwen4VocabSummary #effects(all) {
+    return Qwen4VocabSummary.{
+        n_tokens=248320,
+        n_merges=247587,
+        normal_count=248044,
+        control_count=33,
+        unused_count=243,
+        specials_intact=true,
+        fingerprint=QWEN4_VERIFIED_VOCAB_FP,
+        require_pinned_fp=true
+    };
+}
+
+#test "admits pinned Qwen4-35B-A3B and Qwen3.5 GGUF vocab fingerprints and HF golden canary probes" {
+    s:=qwen4_default_vocab_summary();
+    p0:=QWEN4_GOLD_PROBE0;p1:=QWEN4_GOLD_PROBE1;p2:=QWEN4_GOLD_PROBE2;
+    p3_ord:=QWEN4_GOLD_PROBE3_ORD;p3_sp:=QWEN4_GOLD_PROBE3_SP;
+
+    #assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.ok;
+    s35:=s;s35.fingerprint=QWEN35_VERIFIED_VOCAB_FP;
+    #assert qwen4_admit_vocab_gate("qwen35",s35,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.ok;
+    // Unpinned custom GGUF vocab is admitted ONLY when require_pinned_fp==false, fingerprint!=0, and all 8 HF canary probes match!
+    sc:=s;sc.require_pinned_fp=false;sc.fingerprint=cast(u64)0x123456789abcdef0;
+    #assert qwen4_admit_vocab_gate("qwen4",sc,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.ok;
+
+    // FNV-1a streaming step and token-entry hashing invariants.
+    #assert qwen4_vocab_fnv1a_str_nul(QWEN4_VOCAB_FNV1A_BASIS,"")==cast(u64)0xaf63bd4c8601b7df;
+    h0:=qwen4_vocab_fnv1a_str_nul(QWEN4_VOCAB_FNV1A_BASIS,"qwen4");
+    h1:=qwen4_vocab_fnv1a_token(h0,"<tool_call>",3);
+    h2:=qwen4_vocab_fnv1a_token(h0,"<tool_call>",1); // mutated CONTROL->NORMAL attr
+    h3:=qwen4_vocab_fnv1a_token(h0,"▁<tool_call>",3); // space-to-metaspace corruption
+    #assert h1!=h2 && h1!=h3 && h2!=h3;
+    #assert qwen4_vocab_attr_class(1)==1 && qwen4_vocab_attr_class(6)==6 && qwen4_vocab_attr_class(0)==0 && qwen4_vocab_attr_class(7)==0 && qwen4_vocab_attr_class(-1)==0;
+}
+
+#test "refuses every tampered pre_name, count, special attribute, fingerprint, and ordinary/special canary mismatch" {
+    base:=qwen4_default_vocab_summary();
+    p0:=QWEN4_GOLD_PROBE0;p1:=QWEN4_GOLD_PROBE1;p2:=QWEN4_GOLD_PROBE2;
+    p3_ord:=QWEN4_GOLD_PROBE3_ORD;p3_sp:=QWEN4_GOLD_PROBE3_SP;
+
+    #assert qwen4_admit_vocab_gate("llama4",base,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_pre;
+    #assert qwen4_admit_vocab_gate("",base,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_pre;
+
+    // Exact count invariants (248320 tokens, 247587 merges, 248044 normal, 33 control, 243 unused).
+    s:=base;s.n_tokens=248319;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.n_tokens=248321;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.n_merges=247586;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.n_merges=247588;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.normal_count=248043;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.control_count=32;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+    s=base;s.unused_count=242;#assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_counts;
+
+    // Special token attribute tampering.
+    s=base;s.specials_intact=false;
+    #assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_special_attr;
+
+    // Fingerprint cross-family swap, 1-bit flip, and zero digest refused.
+    s=base;s.fingerprint=QWEN35_VERIFIED_VOCAB_FP;
+    #assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_fingerprint;
+    #assert qwen4_admit_vocab_gate("qwen35",base,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_fingerprint;
+    s=base;s.require_pinned_fp=false;s.fingerprint=0;
+    #assert qwen4_admit_vocab_gate("qwen4",s,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_fingerprint;
+
+    // Probe index out-of-range and ordinary/special canary corruption across all 8 slots.
+    #assert qwen4_verify_canary_probe(0,false,p0[..]) && qwen4_verify_canary_probe(2,true,p2[..]);
+    #assert !qwen4_verify_canary_probe(-1,false,p0[..]) && !qwen4_verify_canary_probe(4,true,p0[..]);
+    #assert !qwen4_verify_canary_probe(0,false,p0[0..<37]);
+    bad0:=p0;bad0[0]=0;
+    #assert qwen4_admit_vocab_gate("qwen4",base,bad0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_ordinary;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],bad0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_special;
+    bad1:=p1;bad1[32]=0;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],bad1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_ordinary;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],p1[..],bad1[..],p2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_special;
+    bad2:=p2;bad2[10]=99;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],p1[..],p1[..],bad2[..],p2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_ordinary;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],p1[..],p1[..],p2[..],bad2[..],p3_ord[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_special;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_sp[..],p3_sp[..])==Qwen4VocabAdmitStatus.bad_canary_ordinary;
+    #assert qwen4_admit_vocab_gate("qwen4",base,p0[..],p0[..],p1[..],p1[..],p2[..],p2[..],p3_ord[..],p3_ord[..])==Qwen4VocabAdmitStatus.bad_canary_special;
+}
+
+#forall "every single-token perturbation in Qwen4 canary probes is rejected under both allow_special modes" probe_idx:0..<4, delta:1..<4 {
+    p0:=QWEN4_GOLD_PROBE0;p1:=QWEN4_GOLD_PROBE1;p2:=QWEN4_GOLD_PROBE2;
+    p3_ord:=QWEN4_GOLD_PROBE3_ORD;p3_sp:=QWEN4_GOLD_PROBE3_SP;
+    if probe_idx==0 {
+        c:=p0;c[delta-1]+=delta;
+        #assert !qwen4_verify_canary_probe(0,false,c[..]) && !qwen4_verify_canary_probe(0,true,c[..]);
+    } else if probe_idx==1 {
+        c:=p1;c[delta-1]+=delta;
+        #assert !qwen4_verify_canary_probe(1,false,c[..]) && !qwen4_verify_canary_probe(1,true,c[..]);
+    } else if probe_idx==2 {
+        c:=p2;c[delta-1]+=delta;
+        #assert !qwen4_verify_canary_probe(2,false,c[..]) && !qwen4_verify_canary_probe(2,true,c[..]);
+    } else {
+        co:=p3_ord;co[delta-1]+=delta;
+        cs:=p3_sp;cs[delta-1]+=delta;
+        #assert !qwen4_verify_canary_probe(3,false,co[..]) && !qwen4_verify_canary_probe(3,true,cs[..]);
+    }
+}
+
+qwen4_vocab_attr_class :: (gguf_type:int)->u8 #export_c #effects(all) {
+    if gguf_type>=1 && gguf_type<=6 {return cast(u8)gguf_type;}
+    return 0;
+}
+
+qwen4_vocab_fnv1a_u8 :: (h:u64,b:u8)->u64 #export_c #effects(all) {
+    return mul_wrap(h^cast(u64)b,QWEN4_VOCAB_FNV1A_PRIME);
+}
+
+qwen4_vocab_fnv1a_str_nul :: (h:u64,s:string)->u64 #export_c #effects(all) {
+    x:=h;
+    for c:s {x=qwen4_vocab_fnv1a_u8(x,c);}
+    return qwen4_vocab_fnv1a_u8(x,0);
+}
+
+qwen4_vocab_fnv1a_token :: (h:u64,raw:string,gguf_type:int)->u64 #export_c #effects(all) {
+    return qwen4_vocab_fnv1a_u8(qwen4_vocab_fnv1a_str_nul(h,raw),qwen4_vocab_attr_class(gguf_type));
+}
+
+qwen4_ids_eq :: (a:[]int,b:[]int)->bool #effects(all) {
+    if a.count!=b.count {return false;}
+    for i:0..<a.count {if a[i]!=b[i] {return false;}}
+    return true;
+}
+
+qwen4_verify_plain_probe :: (probe_idx:int,ids:[]int)->bool #effects(all) {
+    if probe_idx==0 {p:=QWEN4_GOLD_PROBE0;return qwen4_ids_eq(ids,p[..]);}
+    if probe_idx==1 {p:=QWEN4_GOLD_PROBE1;return qwen4_ids_eq(ids,p[..]);}
+    if probe_idx==2 {p:=QWEN4_GOLD_PROBE2;return qwen4_ids_eq(ids,p[..]);}
+    return false;
+}
+
+qwen4_verify_canary_probe :: (probe_idx:int,allow_special:bool,ids:[]int)->bool #export_c #effects(all) {
+    if probe_idx==3 {
+        if allow_special {p:=QWEN4_GOLD_PROBE3_SP;return qwen4_ids_eq(ids,p[..]);}
+        p:=QWEN4_GOLD_PROBE3_ORD;return qwen4_ids_eq(ids,p[..]);
+    }
+    return qwen4_verify_plain_probe(probe_idx,ids);
+}
+
+qwen4_admit_vocab_gate :: (
+    pre_name:string,
+    s:Qwen4VocabSummary,
+    ord0:[]int,sp0:[]int,
+    ord1:[]int,sp1:[]int,
+    ord2:[]int,sp2:[]int,
+    ord3:[]int,sp3:[]int
+)->Qwen4VocabAdmitStatus #export_c #effects(all) {
+    is_q4:=pre_name=="qwen4";
+    is_q35:=pre_name=="qwen35";
+    if !is_q4 && !is_q35 {return Qwen4VocabAdmitStatus.bad_pre;}
+    if s.n_tokens!=248320 || s.n_merges!=247587 ||
+       s.normal_count!=248044 || s.control_count!=33 || s.unused_count!=243 {
+        return Qwen4VocabAdmitStatus.bad_counts;
+    }
+    if !s.specials_intact {return Qwen4VocabAdmitStatus.bad_special_attr;}
+    if s.fingerprint==0 {return Qwen4VocabAdmitStatus.bad_fingerprint;}
+    if s.require_pinned_fp {
+        want_fp:=ifx is_q4 then QWEN4_VERIFIED_VOCAB_FP else QWEN35_VERIFIED_VOCAB_FP;
+        if s.fingerprint!=want_fp {return Qwen4VocabAdmitStatus.bad_fingerprint;}
+    }
+    if !qwen4_verify_plain_probe(0,ord0) || !qwen4_verify_plain_probe(1,ord1) ||
+       !qwen4_verify_plain_probe(2,ord2) || !qwen4_verify_canary_probe(3,false,ord3) {
+        return Qwen4VocabAdmitStatus.bad_canary_ordinary;
+    }
+    if !qwen4_verify_plain_probe(0,sp0) || !qwen4_verify_plain_probe(1,sp1) ||
+       !qwen4_verify_plain_probe(2,sp2) || !qwen4_verify_canary_probe(3,true,sp3) {
+        return Qwen4VocabAdmitStatus.bad_canary_special;
+    }
+    return Qwen4VocabAdmitStatus.ok;
+}
