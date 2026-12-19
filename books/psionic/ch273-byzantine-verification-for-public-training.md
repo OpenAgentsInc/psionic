@@ -55,7 +55,7 @@ bounds `min_l2_sq = 0.1`, `max_l2_sq = 25.0`, `max_spot_dist = 0.05`:
 <!-- source: psionic/lib/peer/train-verify.coax verify -->
 ```jai
 // Evaluate Tiers 0, 1, 3 (norm + cosine vs reference), and 4 (quarantine canary) on a delta vector.
-tv_verify_claim :: (c: TvClaim, delta: [] f64, cohort_ref: [] f64) -> TvStatus #effects(all) {
+tv_verify_claim :: (c: TvClaim, delta: [] f64, cohort_ref: [] f64) -> TvStatus #export_c #effects(all) {
   // Tier 0: signature, lease, cryptographic binding, distinct worker/validator, finite tensor
   if !c.sig_ok { return TvStatus.bad_signature; }
   if c.now_s > c.lease_expires_s { return TvStatus.lease_expired; }
@@ -92,7 +92,7 @@ When a cohort combines accepted deltas into an outer DiLoCo step,
 <!-- source: psionic/lib/peer/train-verify.coax trimmed -->
 ```jai
 // Tier 3 Byzantine-resistant coordinate-wise trimmed mean across n workers (trims trim_k from each tail).
-tv_trimmed_mean :: (vals: [] f64, trim_k: int) -> f64 #effects(all) {
+tv_trimmed_mean :: (vals: [] f64, trim_k: int) -> f64 #export_c #effects(all) {
   n := vals.count;
   if n < 1 || trim_k < 0 || 2 * trim_k >= n { return 0.0; }
   buf: [32] f64;
@@ -115,8 +115,251 @@ tv_trimmed_mean :: (vals: [] f64, trim_k: int) -> f64 #effects(all) {
 }
 
 // Tier 5: downstream survival bonus gate (releases only after surviving K canonical promotions).
-tv_survival_bonus_ready :: (survived_promotions: int, required_k: int, any_regression: bool) -> bool #effects(all) {
+tv_survival_bonus_ready :: (survived_promotions: int, required_k: int, any_regression: bool) -> bool #export_c #effects(all) {
   return !any_regression && required_k >= 1 && survived_promotions >= required_k;
+}
+
+// Asynchronous DiLoCo staleness damping: rejects lag > max_staleness, damps by 1/(1+lag).
+tv_staleness_damp :: (cur_gen: int, worker_gen: int, max_staleness: int) -> f64 #export_c #effects(all) {
+  if worker_gen < 1 || max_staleness < 0 || worker_gen > cur_gen { return 0.0; }
+  lag := cur_gen - worker_gen;
+  if lag > max_staleness { return 0.0; }
+  return 1.0 / f64(1 + lag);
+}
+
+// Ch 273 Byzantine quorum invariant: strictly fewer than N/3 workers rejected (f < N/3).
+tv_byzantine_quorum_ok :: (n_total: int, n_rejected: int) -> bool #export_c #effects(all) {
+  return n_total >= 1 && n_rejected >= 0 && 3 * n_rejected < n_total;
+}
+
+// Full async W5 DiLoCo claim check: staleness cap, <= 86.3 MiB adapter bound, VRF micro-batch
+// replay check, and Tiers 0-4 Byzantine verification, emitting PA_VERDICT_PASS / PA_VERDICT_STRIKE.
+tv_verify_async_diloco_claim :: (
+  c: TvClaim,
+  cur_gen: int,
+  worker_gen: int,
+  max_staleness: int,
+  vrf_replay_ok: bool,
+  adapter_bytes: int,
+  delta: [] f64,
+  cohort_ref: [] f64
+) -> TvAsyncVerdict #export_c #effects(all) {
+  lag := cur_gen - worker_gen;
+  damp := tv_staleness_damp(cur_gen, worker_gen, max_staleness);
+  if damp == 0.0 {
+    return TvAsyncVerdict.{
+      status = TvStatus.stale_checkpoint,
+      pa_verdict = TV_PA_VERDICT_STRIKE,
+      es_verdict = TV_ES_VERDICT_PA_STRIKE,
+      staleness = lag,
+      damp_scale = 0.0,
+    };
+  }
+  if adapter_bytes < 1 || adapter_bytes > TV_W5_MAX_ADAPTER_BYTES {
+    return TvAsyncVerdict.{
+      status = TvStatus.binding_mismatch,
+      pa_verdict = TV_PA_VERDICT_STRIKE,
+      es_verdict = TV_ES_VERDICT_PA_STRIKE,
+      staleness = lag,
+      damp_scale = 0.0,
+    };
+  }
+  if !vrf_replay_ok {
+    return TvAsyncVerdict.{
+      status = TvStatus.spot_diverged,
+      pa_verdict = TV_PA_VERDICT_STRIKE,
+      es_verdict = TV_ES_VERDICT_PA_STRIKE,
+      staleness = lag,
+      damp_scale = 0.0,
+    };
+  }
+  st := tv_verify_claim(c, delta, cohort_ref);
+  if st != TvStatus.accepted {
+    return TvAsyncVerdict.{
+      status = st,
+      pa_verdict = TV_PA_VERDICT_STRIKE,
+      es_verdict = TV_ES_VERDICT_PA_STRIKE,
+      staleness = lag,
+      damp_scale = 0.0,
+    };
+  }
+  return TvAsyncVerdict.{
+    status = TvStatus.accepted,
+    pa_verdict = TV_PA_VERDICT_PASS,
+    es_verdict = TV_ES_VERDICT_PA_PASS,
+    staleness = lag,
+    damp_scale = damp,
+  };
+}
+
+// Ch 273 Multi-Krum worker selector: scores each worker by sum of squared L2 distances
+// to its (n_workers - f_byz - 2) closest peers; returns lowest-score honest anchor index or -1.
+tv_multi_krum_select :: (
+  n_workers: int,
+  dim: int,
+  worker_deltas: [] const f64,
+  f_byz: int,
+  out_scores: [] f64
+) -> int #export_c #effects(all) {
+  if n_workers < 4 || n_workers > 32 || dim < 1 || f_byz < 0 || 3 * f_byz >= n_workers { return -1; }
+  if worker_deltas.count < n_workers * dim || out_scores.count < n_workers { return -1; }
+  for i: 0..<(n_workers * dim) {
+    if !tv_is_finite(worker_deltas[i]) { return -1; }
+  }
+  keep_neighbors := n_workers - f_byz - 2;
+  best_idx := 0; // mutant: equivalent — overwritten on i == 0 since n_workers >= 4
+  best_score := 0.0;
+  dists: [32] f64;
+  for i: 0..<n_workers {
+    cnt := 0;
+    for j: 0..<n_workers {
+      if j == i { continue; }
+      d2 := 0.0;
+      for d: 0..<dim {
+        diff := worker_deltas[i * dim + d] - worker_deltas[j * dim + d];
+        d2 += diff * diff;
+      }
+      dists[cnt] = d2;
+      cnt += 1;
+    }
+    // Insertion sort neighbor distances ascending
+    for a: 1..<cnt {
+      key := dists[a];
+      b := a - 1;
+      while b >= 0 && dists[b] > key { // mutant: equivalent — equal distances need no swap
+        dists[b + 1] = dists[b];
+        b -= 1;
+      }
+      dists[b + 1] = key;
+    }
+    score := 0.0;
+    for k: 0..<keep_neighbors { score += dists[k]; }
+    out_scores[i] = score;
+    if i == 0 || score < best_score {
+      best_score = score;
+      best_idx = i;
+    }
+  }
+  return best_idx;
+}
+
+// Asynchronous W5 DiLoCo outer optimizer: filters rejected Byzantine workers (f < N/3),
+// applies staleness damping + coordinate-wise trimmed mean + Nesterov outer momentum,
+// and enforces atomic max_rel_delta <= 0.05 (never mutating theta/velocity on norm breach).
+tv_diloco_outer_step :: (
+  n_workers: int,
+  dim: int,
+  worker_deltas: [] const f64,
+  worker_accepted: [] const bool,
+  worker_damp: [] const f64,
+  trim_k: int,
+  outer_lr: f64,
+  nesterov_mu: f64,
+  max_rel_delta: f64,
+  theta_io: [] f64,
+  velocity_io: [] f64,
+  out_agg: [] f64
+) -> TvByzFilterResult #export_c #effects(all) {
+  bad := TvByzFilterResult.{status = TvStatus.binding_mismatch, n_total = n_workers, trim_k = trim_k};
+  if n_workers < 1 || n_workers > 32 || dim < 1 || trim_k < 0 { return bad; }
+  if !tv_is_finite(outer_lr) || outer_lr <= 0.0 { return bad; }
+  if !tv_is_finite(nesterov_mu) || nesterov_mu < 0.0 || nesterov_mu >= 1.0 { return bad; }
+  if !tv_is_finite(max_rel_delta) || max_rel_delta <= 0.0 || max_rel_delta > 1.0 { return bad; }
+  if worker_deltas.count < n_workers * dim || worker_accepted.count < n_workers || worker_damp.count < n_workers { return bad; }
+  if theta_io.count < dim || velocity_io.count < dim || out_agg.count < dim { return bad; }
+
+  n_honest := 0;
+  n_rejected := 0;
+  for w: 0..<n_workers {
+    if worker_accepted[w] {
+      dp := worker_damp[w];
+      if !tv_is_finite(dp) || dp <= 0.0 || dp > 1.0 { return bad; }
+      n_honest += 1;
+    } else {
+      n_rejected += 1;
+    }
+  }
+  if !tv_byzantine_quorum_ok(n_workers, n_rejected) || 2 * trim_k >= n_honest {
+    return TvByzFilterResult.{
+      status = TvStatus.sign_poison,
+      n_total = n_workers,
+      n_honest = n_honest,
+      n_rejected = n_rejected,
+      trim_k = trim_k,
+    };
+  }
+
+  // Pass 1: validate finiteness, compute trimmed-mean aggregate & check relative step norm atomically
+  vals: [32] f64;
+  step_sq := 0.0;
+  theta_sq := 0.0;
+  for d: 0..<dim {
+    th := theta_io[d];
+    vel := velocity_io[d];
+    if !tv_is_finite(th) || !tv_is_finite(vel) {
+      return TvByzFilterResult.{
+        status = TvStatus.non_finite,
+        n_total = n_workers,
+        n_honest = n_honest,
+        n_rejected = n_rejected,
+        trim_k = trim_k,
+      };
+    }
+    h := 0;
+    for w: 0..<n_workers {
+      if worker_accepted[w] {
+        dv := worker_deltas[w * dim + d];
+        if !tv_is_finite(dv) {
+          return TvByzFilterResult.{
+            status = TvStatus.non_finite,
+            n_total = n_workers,
+            n_honest = n_honest,
+            n_rejected = n_rejected,
+            trim_k = trim_k,
+          };
+        }
+        vals[h] = dv * worker_damp[w];
+        h += 1;
+      }
+    }
+    agg_d := tv_trimmed_mean(vals[0..<n_honest], trim_k);
+    out_agg[d] = agg_d;
+    v_new := nesterov_mu * vel + agg_d;
+    step_d := outer_lr * (nesterov_mu * v_new + agg_d);
+    step_sq += step_d * step_d;
+    theta_sq += th * th;
+  }
+
+  denom := sqrt(theta_sq);
+  if denom < 1.0e-12 { denom = 1.0e-12; } // mutant: equivalent — assigning 1.0e-12 when denom == 1.0e-12 is a no-op
+  rel := sqrt(step_sq) / denom;
+  if !tv_is_finite(rel) || rel > max_rel_delta {
+    return TvByzFilterResult.{
+      status = TvStatus.norm_exceeded,
+      n_total = n_workers,
+      n_honest = n_honest,
+      n_rejected = n_rejected,
+      trim_k = trim_k,
+      rel_delta = rel,
+    };
+  }
+
+  // Pass 2: commit Nesterov outer momentum update to theta_io & velocity_io
+  for d: 0..<dim {
+    agg_d := out_agg[d];
+    v_new := nesterov_mu * velocity_io[d] + agg_d;
+    step_d := outer_lr * (nesterov_mu * v_new + agg_d);
+    velocity_io[d] = v_new;
+    theta_io[d] -= step_d;
+  }
+  return TvByzFilterResult.{
+    status = TvStatus.accepted,
+    n_total = n_workers,
+    n_honest = n_honest,
+    n_rejected = n_rejected,
+    trim_k = trim_k,
+    rel_delta = rel,
+  };
 }
 ```
 

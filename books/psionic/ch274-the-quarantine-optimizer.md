@@ -57,7 +57,7 @@ milli-nats, `conferr = 200 bps`, `max_latency = 1500 us`, `max_mem = 1024 MB`:
 <!-- source: psionic/lib/peer/quarantine-opt.coax promote -->
 ```jai
 // Stage a candidate checkpoint in quarantine (NEVER mutates canonical_sha).
-qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> QoStatus #effects(all) {
+qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> QoStatus #export_c #effects(all) {
   if candidate_sha == 0 || candidate_sha == s[0].canonical_sha { return QoStatus.no_candidate; }
   if qo_window_is_excluded(s, window_id) { return QoStatus.window_excluded; }
   s[0].quarantine_sha = candidate_sha;
@@ -66,7 +66,7 @@ qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> Qo
 
 // Multi-gate promotion: canonical <- quarantine ONLY when all 4 gates pass.
 // Any failing gate discards quarantine and leaves canonical byte-identical.
-qo_try_promote :: (s: [] QoState, m: QoMetrics) -> QoStatus #effects(all) {
+qo_try_promote :: (s: [] QoState, m: QoMetrics) -> QoStatus #export_c #effects(all) {
   if s[0].quarantine_sha == 0 { return QoStatus.no_candidate; }
   // Gate 1 (decision-v1): improvement strictly exceeds 2-sigma noise floor & zero retained regression
   if (m.cand_pass_bps - m.base_pass_bps) <= m.noise_2sigma_bps || m.retained_drop_bps > 0 {
@@ -103,7 +103,7 @@ window ID to the bounded exclusion list:
 <!-- source: psionic/lib/peer/quarantine-opt.coax rollback -->
 ```jai
 // Atomic rollback to prior canonical SHA, excluding suspect window IDs from future rounds.
-qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoStatus #effects(all) {
+qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoStatus #export_c #effects(all) {
   if target_sha == 0 || target_sha != s[0].prior_canonical_sha { return QoStatus.bad_rollback_target; }
   if suspect_window_id != 0 && !qo_window_is_excluded(s, suspect_window_id) {
     if s[0].n_excluded >= QO_EXCLUDED_MAX { return QoStatus.capacity; }
