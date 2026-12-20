@@ -202,6 +202,23 @@ PmStatus pm_m5_encode_mm_tf32_f16(PmBatch batch, PmM5WeightKind wkind,
                                   PmBuffer sf_buf, int64_t sf_off_bytes,
                                   PmBuffer y_f32_buf, int64_t y_off_bytes);
 
+/* 4x-pipelined M5 `int8 * int4b_format` (`GK = 128`, `has_dmin = 1`) `matmul2d(SUB_M, 64, 32)` for `n_tok >= 2`. */
+PmStatus pm_m5_encode_mm_i8_i4_gk128(PmBatch batch, int rows, int cols, int n_tok,
+                                     PmBuffer w_buf, int64_t wq_off, int64_t wd_off, int64_t wm_off,
+                                     PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
+                                     PmBuffer out_f32_buf);
+
+/* Zero-loop-barrier `simd_sum` / `simd_max` `float4`->`char4` fused postnorm + residual + tap + prenorm (`GK = 128`, `emit_eo = 0`). */
+PmStatus pm_m5_encode_postnorm_res_prenorm_i8(PmBatch batch, int n_tok, int dim, int tap_slot, int do_prenorm,
+                                              float post_eps, float pre_eps,
+                                              PmBuffer x_in, PmBuffer w_buf, int64_t post_w_off, int64_t pre_w_off,
+                                              PmBuffer res_in, PmBuffer res_out, PmBuffer taps_b, int64_t taps_off, int64_t taps_cnt,
+                                              PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf);
+
+/* Zero-barrier `simd_max` / `simd_sum` `float4`->`char4` fused interleaved `[gate ; up]` SwiGLU -> `INT8 (GK = 128)`. */
+PmStatus pm_m5_encode_swiglu_f32_i8(PmBatch batch, int ff_blocks, int interleaved_h,
+                                    PmBuffer w13_buf, PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf);
+
 /* ---- SYB-01 (`psionic#1282`): Hardware Copy-Bandwidth & Sustained GEMM Roofline Microprobe ---- */
 typedef struct {
     int     ok;

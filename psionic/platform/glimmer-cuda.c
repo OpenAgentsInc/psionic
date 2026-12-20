@@ -1519,20 +1519,6 @@ static PcStatus gl_launch_q4b_proj(GlMetalEngine *e, PcBuffer w_buf, const GlTen
         };
         return pc_launch_groups(e->kernels[K_Q4B_DP4A_1], groups, 256, args, 8, e->stream);
     }
-    if (n_tok <= 8) {
-        int r_tiles = (rows + 15) / 16;
-        int t_tiles = (n_tok + 7) / 8;
-        PcArg args[9] = {
-            arg_i(rows), arg_i(cols), arg_i(n_tok),
-            arg_v(w_buf, (int64_t)wt->offset, (int64_t)rows * bpr * 4),
-            arg_v(w_buf, (int64_t)wt->ds_off, (int64_t)rows * bpr),
-            arg_v(e->act_qs_buf, 0, (int64_t)x_blocks * 8),
-            arg_v(e->act_ds_buf, 0, x_blocks),
-            arg_v(e->act_sum_buf, 0, x_blocks),
-            arg_v(out_f32, 0, (int64_t)n_tok * rows)
-        };
-        return pc_launch_groups(e->kernels[K_Q4B_DP4A_B8], (int64_t)r_tiles * t_tiles, 256, args, 9, e->stream);
-    }
     PcArg a_dx[4] = {
         arg_i(x_blocks),
         arg_v(e->act_qs_buf, 0, (int64_t)x_blocks * 8),
@@ -1934,8 +1920,6 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         gl_metal_close(e);
         return NULL;
     }
-    e->df_logit_scale = e->logit_scale;
-    e->df_logit_softcap = e->logit_softcap;
 
     e->n_swa_layers = 0;
     e->n_global_layers = 0;
@@ -2706,7 +2690,6 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
     int K = (e->dflash_ready && e->draft_k > 0) ? e->draft_k : 0;
     if (K > 15) K = 15;
-    if (K > 7 && e->last_spec_accepted >= 0 && e->last_spec_accepted <= 1) K = 7;
     if (K > max_new_toks - 1) K = max_new_toks - 1;
     if (K > max_room) K = max_room;
     if (K < 0) K = 0;
@@ -2721,6 +2704,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     }
 
     int B = 1 + K;
+    int df_B = (e->df_block_size > B && e->pos + e->df_block_size <= e->max_seq) ? e->df_block_size : B;
     int D = e->dim;
     int H = e->hidden_dim;
     int QH = e->n_heads;
@@ -2737,8 +2721,8 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     }
 
     e->h_tok[0] = in_tok;
-    for (int i = 1; i < B; i++) e->h_tok[i] = (uint32_t)e->df_mask_tok;
-    if (pc_upload(e->tok_buf, e->h_tok, (size_t)B * sizeof(uint32_t), e->stream) != PC_OK) goto fail_spec;
+    for (int i = 1; i < df_B; i++) e->h_tok[i] = (uint32_t)e->df_mask_tok;
+    if (pc_upload(e->tok_buf, e->h_tok, (size_t)df_B * sizeof(uint32_t), e->stream) != PC_OK) goto fail_spec;
 
     if (!greedy) {
         uint64_t local_rng = 0xfeedfacecafebeefULL;
@@ -2750,34 +2734,34 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     {
         PcArg a_emb[6] = {
             arg_i(D), arg_i(0 /* apply_rms=0 on DFlash-2 */), arg_f(e->rms_eps),
-            arg_v(e->tok_buf, 0, B),
+            arg_v(e->tok_buf, 0, df_B),
             arg_t_u32(e->trunk_buf, &e->tok_embd),
-            arg_v(e->df_h_buf, 0, (int64_t)B * D)
+            arg_v(e->df_h_buf, 0, (int64_t)df_B * D)
         };
-        if (pc_launch_groups(e->kernels[K_EMBED_Q4K_RMS], B, 256, a_emb, 6, e->stream) != PC_OK) goto fail_spec;
+        if (pc_launch_groups(e->kernels[K_EMBED_Q4K_RMS], df_B, 256, a_emb, 6, e->stream) != PC_OK) goto fail_spec;
 
-        int conv_items = (B * D + 255) / 256;
-        int conv_blocks = B * (D >> 5);
+        int conv_items = (df_B * D + 255) / 256;
+        int conv_blocks = df_B * (D >> 5);
         int df_qkv_dim = q_dim + 2 * df_kv_dim;
         int w13_dim = 2 * H;
-        int64_t df_qk_groups = ((int64_t)B * (QH + DF_KVH) + 3) / 4;
-        int df_halves = (B + 7) / 8;
+        int64_t df_qk_groups = ((int64_t)df_B * (QH + DF_KVH) + 3) / 4;
+        int df_halves = (df_B + 7) / 8;
 
         for (int dl = 0; dl < 5; dl++) {
             const GlDFlashLayer *L = &e->df_layers[dl];
 
             if (gl_launch_rmsnorm_i8(e, e->df_h_buf, 0, e->df_buf, &L->attn_norm,
-                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PC_OK) goto fail_spec;
+                                     df_B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PC_OK) goto fail_spec;
 
-            if (gl_launch_bf16_proj(e, e->df_buf, &L->attn_conv_proj, 1664, D, B,
+            if (gl_launch_bf16_proj(e, e->df_buf, &L->attn_conv_proj, 1664, D, df_B,
                                     e->u_buf, e->df_dyn_buf) != PC_OK) goto fail_spec;
             {
                 PcArg a_c0[13] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* emit_i8 */),
-                    arg_v(e->u_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* emit_i8 */),
+                    arg_v(e->u_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
                     arg_v(e->u_buf, 0, 1),
                     arg_v(e->act_qs_buf, 0, (int64_t)conv_blocks * 8),
                     arg_v(e->act_ds_buf, 0, conv_blocks),
@@ -2786,17 +2770,17 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                 if (pc_launch_groups(e->kernels[K_DFLASH_CONV2], conv_items, 128, a_c0, 13, e->stream) != PC_OK) goto fail_spec;
             }
 
-            if (gl_launch_q4b_proj(e, e->df_buf, &L->attn_qkv, df_qkv_dim, D, B, e->qkvg_buf) != PC_OK) goto fail_spec;
+            if (gl_launch_q4b_proj(e, e->df_buf, &L->attn_qkv, df_qkv_dim, D, df_B, e->qkvg_buf) != PC_OK) goto fail_spec;
             {
                 PcArg a_qk[22] = {
-                    arg_i(B), arg_i(QH), arg_i(DF_KVH),
+                    arg_i(df_B), arg_i(QH), arg_i(DF_KVH),
                     arg_i(df_qkv_dim), arg_i(0), arg_i(q_dim), arg_i(q_dim + df_kv_dim),
                     arg_i(e->pos), arg_i(2 /* NEOX */), arg_i(1), arg_i(e->swa_cap), arg_i(0 /* store_kv=0 */),
                     arg_f(e->rms_eps), arg_f(e->rope_theta),
-                    arg_v(e->qkvg_buf, 0, (int64_t)B * df_qkv_dim),
-                    arg_v(e->q_buf, 0, (int64_t)B * q_dim),
-                    arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
-                    arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
+                    arg_v(e->qkvg_buf, 0, (int64_t)df_B * df_qkv_dim),
+                    arg_v(e->q_buf, 0, (int64_t)df_B * q_dim),
+                    arg_v(e->df_k_buf, 0, (int64_t)df_B * df_kv_dim),
+                    arg_v(e->df_v_buf, 0, (int64_t)df_B * df_kv_dim),
                     arg_t_f32(e->df_buf, &L->attn_q_norm),
                     arg_t_f32(e->df_buf, &L->attn_k_norm),
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
@@ -2807,28 +2791,28 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
             {
                 PcArg a_da[10] = {
-                    arg_i(B), arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap),
-                    arg_v(e->q_buf, 0, (int64_t)B * q_dim),
-                    arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
-                    arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
+                    arg_i(df_B), arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap),
+                    arg_v(e->q_buf, 0, (int64_t)df_B * q_dim),
+                    arg_v(e->df_k_buf, 0, (int64_t)df_B * df_kv_dim),
+                    arg_v(e->df_v_buf, 0, (int64_t)df_B * df_kv_dim),
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->v_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
-                    arg_v(e->attn_out_buf, 0, (int64_t)B * q_dim)
+                    arg_v(e->attn_out_buf, 0, (int64_t)df_B * q_dim)
                 };
                 if (pc_launch_groups(e->kernels[K_DFLASH_ATTN_BLOCK_CUDA], (int64_t)df_halves * 8, 128, a_da, 10, e->stream) != PC_OK) {
                     goto fail_spec;
                 }
             }
-            if (gl_launch_quant_i8(e, e->attn_out_buf, 0, B, q_dim) != PC_OK) goto fail_spec;
-            if (gl_launch_q4b_proj(e, e->df_buf, &L->attn_output, D, q_dim, B, e->wo_buf) != PC_OK) goto fail_spec;
+            if (gl_launch_quant_i8(e, e->attn_out_buf, 0, df_B, q_dim) != PC_OK) goto fail_spec;
+            if (gl_launch_q4b_proj(e, e->df_buf, &L->attn_output, D, q_dim, df_B, e->wo_buf) != PC_OK) goto fail_spec;
             {
                 PcArg a_c1[13] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
-                    arg_v(e->wo_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
+                    arg_v(e->wo_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_qs_buf, 0, 1),
                     arg_v(e->act_ds_buf, 0, 1),
                     arg_v(e->act_sum_buf, 0, 1)
@@ -2837,17 +2821,17 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
             }
 
             if (gl_launch_rmsnorm_i8(e, e->ffn_in_buf, 0, e->df_buf, &L->ffn_norm,
-                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PC_OK) goto fail_spec;
+                                     df_B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PC_OK) goto fail_spec;
 
-            if (gl_launch_bf16_proj(e, e->df_buf, &L->ffn_conv_proj, 1664, D, B,
+            if (gl_launch_bf16_proj(e, e->df_buf, &L->ffn_conv_proj, 1664, D, df_B,
                                     e->u_buf, e->df_dyn_buf) != PC_OK) goto fail_spec;
             {
                 PcArg a_fc0[13] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* emit_i8 */),
-                    arg_v(e->u_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* emit_i8 */),
+                    arg_v(e->u_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
                     arg_v(e->u_buf, 0, 1),
                     arg_v(e->act_qs_buf, 0, (int64_t)conv_blocks * 8),
                     arg_v(e->act_ds_buf, 0, conv_blocks),
@@ -2856,12 +2840,12 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                 if (pc_launch_groups(e->kernels[K_DFLASH_CONV2], conv_items, 128, a_fc0, 13, e->stream) != PC_OK) goto fail_spec;
             }
 
-            if (gl_launch_q4b_proj(e, e->df_buf, &L->ffn_13, w13_dim, D, B, e->w13_buf) != PC_OK) goto fail_spec;
+            if (gl_launch_q4b_proj(e, e->df_buf, &L->ffn_13, w13_dim, D, df_B, e->w13_buf) != PC_OK) goto fail_spec;
             {
-                int ff_blocks = B * (H >> 5);
+                int ff_blocks = df_B * (H >> 5);
                 PcArg a_sw[7] = {
                     arg_i(ff_blocks), arg_i(H /* interleaved_h */),
-                    arg_v(e->w13_buf, 0, (int64_t)B * w13_dim),
+                    arg_v(e->w13_buf, 0, (int64_t)df_B * w13_dim),
                     arg_v(e->w13_buf, 0, 1),
                     arg_v(e->act_qs_buf, 0, (int64_t)ff_blocks * 8),
                     arg_v(e->act_ds_buf, 0, ff_blocks),
@@ -2871,15 +2855,15 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                     goto fail_spec;
                 }
             }
-            if (gl_launch_q4b_proj(e, e->df_buf, &L->ffn_down, D, H, B, e->ffn_down_buf) != PC_OK) goto fail_spec;
+            if (gl_launch_q4b_proj(e, e->df_buf, &L->ffn_down, D, H, df_B, e->ffn_down_buf) != PC_OK) goto fail_spec;
             {
                 PcArg a_fc1[13] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
-                    arg_v(e->ffn_down_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
+                    arg_v(e->ffn_down_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_qs_buf, 0, 1),
                     arg_v(e->act_ds_buf, 0, 1),
                     arg_v(e->act_sum_buf, 0, 1)

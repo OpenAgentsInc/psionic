@@ -1683,7 +1683,7 @@ int main(int argc, char **argv) {
             if (use_spec_cli) {
                 ctx_s32.reserve(prompt_toks.size() + (size_t)cli_max_tokens + 16);
                 for (uint32_t pt : prompt_toks) {
-                    ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM) ? -1 : (int32_t)pt);
+                    ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM || pt >= 200000u) ? -1 : (int32_t)pt);
                 }
                 int32_t dummy = 0;
                 coax_rv_s32 vtok = { ctx_s32.data(), (int64_t)ctx_s32.size() };
@@ -1707,7 +1707,7 @@ int main(int argc, char **argv) {
                 uint32_t ext_drafts[127] = {0};
                 int n_ext = 0;
                 if (use_spec_cli && rem > 1) {
-                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM || cur_tok >= 200000u) ? -1 : (int32_t)cur_tok);
                     int32_t dummy = 0, out8[8] = {0};
                     coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };
                     coax_rv_s32 vws  = { &dummy, 0 };
@@ -1719,28 +1719,44 @@ int main(int argc, char **argv) {
                         coax_t_Q4NgramProposal pr2 = q4_ngram_propose(vctx, vws, vk, vr, ng_cap, 8, false, vo);
                         if (pr2.count > 0 && pr2.matched_n >= 4) pr = pr2;
                     }
+                    int exact_m = 0;
+                    if (pr.count > 0) {
+                        int64_t ci = (int64_t)ctx_s32.size() - 1;
+                        int64_t si = pr.match_pos;
+                        int64_t slim = (int64_t)ctx_s32.size() - 1;
+                        while (exact_m < 64 && ci >= 0 && si >= 0 && si < slim) {
+                            int32_t cv = ctx_s32[(size_t)ci];
+                            int32_t sv = ctx_s32[(size_t)si];
+                            if (cv < 0 || sv < 0 || cv != sv) break;
+                            exact_m++;
+                            ci--;
+                            si--;
+                        }
+                    }
                     bool allow_ng = (pr.count > 0) &&
-                        (pr.matched_n >= 4 || (!cinfo.dflash_ready && ng_cooldown == 0));
+                        (cinfo.dflash_ready ? (ng_cooldown == 0 && exact_m >= 16 && pr.unique)
+                                            : (ng_cooldown == 0));
                     if (allow_ng) {
-                        int cap_ext = (pr.matched_n >= 4) ? 127 : 15;
+                        int cap_ext = (exact_m >= 16) ? 63 : 15;
                         int max_ext = std::min(cap_ext, rem - 1);
                         int64_t mpos = pr.match_pos;
                         int64_t lim = (int64_t)ctx_s32.size() - 1;
                         while (n_ext < max_ext && mpos + 1 + n_ext < lim) {
                             int32_t tk = ctx_s32[(size_t)(mpos + 1 + n_ext)];
-                            if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM) break;
+                            if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM || tk >= 200000) break;
                             ext_drafts[n_ext++] = (uint32_t)tk;
                         }
                         if (n_ext > 15 && n_ext < 36) n_ext = 15;
-                        if (n_ext < 4 && n_ext < rem - 1) n_ext = 0;
+                        int min_need = cinfo.dflash_ready ? 12 : 4;
+                        if (n_ext < min_need && n_ext < rem - 1) n_ext = 0;
                     }
                     ctx_s32.pop_back();
                 }
                 if (n_ext > 0) {
                     n_new = gl_metal_step_ext_drafts(eng, cur_tok, ext_drafts, n_ext, cli_temp, 0, 1.0f, 0.005f,
                                                      &rng, out_toks, &acc, &step_gs, err, sizeof(err));
-                    if (acc <= 1 && n_ext >= 4) ng_cooldown = 2;
-                    else if (acc >= 4) ng_cooldown = 0;
+                    if (acc <= 4) ng_cooldown = cinfo.dflash_ready ? 8 : 2;
+                    else ng_cooldown = 0;
                 } else
 #endif
                 {
@@ -1774,10 +1790,10 @@ int main(int argc, char **argv) {
                 }
 #if defined(GL_HAS_COAX_CONFIG)
                 if (use_spec_cli) {
-                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                    ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM || cur_tok >= 200000u) ? -1 : (int32_t)cur_tok);
                     for (int j = 0; j < committed_from_out; j++) {
                         uint32_t ot = out_toks[j];
-                        ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM) ? -1 : (int32_t)ot);
+                        ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM || ot >= 200000u) ? -1 : (int32_t)ot);
                     }
                     int32_t dummy = 0;
                     coax_rv_s32 vtok = { ctx_s32.data(), (int64_t)ctx_s32.size() };
@@ -2818,7 +2834,7 @@ int main(int argc, char **argv) {
                         ng_refs.assign(3 * ng_cap, 0);
                         ctx_s32.reserve(prompt_toks.size() + (size_t)std::min(max_tokens, 4096) + 16);
                         for (uint32_t pt : prompt_toks) {
-                            ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM) ? -1 : (int32_t)pt);
+                            ctx_s32.push_back((pt == GL_TOK_EOT || pt == GL_TOK_EOM || pt == GL_TOK_START || pt == GL_TOK_MESSAGE || pt >= 200000u) ? -1 : (int32_t)pt);
                         }
                         int32_t dummy = 0;
                         coax_rv_s32 vws  = { ws_snap.empty() ? &dummy : ws_snap.data(), (int64_t)ws_snap.size() };
@@ -2848,7 +2864,7 @@ int main(int argc, char **argv) {
                             uint32_t ext_drafts[127] = {0};
                             int n_ext = 0;
                             if (use_spec_req && rem > 1) {
-                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM || cur_tok >= 200000u) ? -1 : (int32_t)cur_tok);
                                 int32_t dummy = 0, out8[8] = {0};
                                 coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };
                                 coax_rv_s32 vws  = { ws_snap.empty() ? &dummy : ws_snap.data(), (int64_t)ws_snap.size() };
@@ -2862,14 +2878,25 @@ int main(int argc, char **argv) {
                                 }
                                 bool allow_ng = false;
                                 if (pr.count > 0) {
+                                    const int32_t *chk_p = pr.from_workspace ? ws_snap.data() : ctx_s32.data();
+                                    int64_t chk_lim = pr.from_workspace ? (int64_t)ws_snap.size() : ((int64_t)ctx_s32.size() - 1);
+                                    int exact_m = 0;
+                                    int64_t ci = (int64_t)ctx_s32.size() - 1;
+                                    int64_t si = pr.match_pos;
+                                    while (exact_m < 64 && ci >= 0 && si >= 0 && si < chk_lim) {
+                                        int32_t cv = ctx_s32[(size_t)ci];
+                                        int32_t sv = chk_p[(size_t)si];
+                                        if (cv < 0 || sv < 0 || cv != sv) break;
+                                        exact_m++;
+                                        ci--;
+                                        si--;
+                                    }
                                     if (!rinfo.dflash_ready) {
                                         allow_ng = (ng_cooldown == 0 || ng_streak > 0);
                                     } else if (ng_streak > 0) {
-                                        allow_ng = (pr.matched_n >= 3);
+                                        allow_ng = (exact_m >= 8 && pr.unique);
                                     } else if (ng_cooldown == 0) {
-                                        allow_ng = pr.from_workspace
-                                            ? (pr.matched_n >= 4 || (pr.matched_n == 3 && pr.unique))
-                                            : (pr.matched_n >= 5 || (pr.matched_n >= 4 && pr.unique));
+                                        allow_ng = (exact_m >= 16 && pr.unique);
                                     }
                                 }
                                 if (allow_ng) {
@@ -2880,11 +2907,11 @@ int main(int argc, char **argv) {
                                     int64_t mpos = pr.match_pos;
                                     while (n_ext < max_ext && mpos + 1 + n_ext < src_lim) {
                                         int32_t tk = src_p[mpos + 1 + n_ext];
-                                        if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM) break;
+                                        if (tk < 0 || tk == (int32_t)GL_TOK_EOT || tk == (int32_t)GL_TOK_EOM || tk >= 200000) break;
                                         ext_drafts[n_ext++] = (uint32_t)tk;
                                     }
                                     if (ng_streak == 0 && n_ext > 15) n_ext = 15;
-                                    int min_need = rinfo.dflash_ready ? 4 : 2;
+                                    int min_need = rinfo.dflash_ready ? 12 : 2;
                                     if (n_ext < min_need && n_ext < rem - 1) n_ext = 0;
                                 }
                                 ctx_s32.pop_back();
@@ -2899,12 +2926,12 @@ int main(int argc, char **argv) {
                                 } else if (acc >= 8) {
                                     ng_streak = 0;
                                     ng_cooldown = 0;
-                                } else if (acc <= 3) {
+                                } else if (acc <= 4) {
                                     ng_streak = 0;
-                                    ng_cooldown = rinfo.dflash_ready ? 4 : 2;
+                                    ng_cooldown = rinfo.dflash_ready ? 8 : 2;
                                 } else {
                                     ng_streak = 0;
-                                    ng_cooldown = rinfo.dflash_ready ? 1 : 0;
+                                    ng_cooldown = rinfo.dflash_ready ? 2 : 0;
                                 }
                             } else
 #endif
@@ -2955,10 +2982,10 @@ int main(int argc, char **argv) {
                             }
 #if defined(GL_HAS_COAX_CONFIG)
                             if (use_spec_req) {
-                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM) ? -1 : (int32_t)cur_tok);
+                                ctx_s32.push_back((cur_tok == GL_TOK_EOT || cur_tok == GL_TOK_EOM || cur_tok >= 200000u) ? -1 : (int32_t)cur_tok);
                                 for (int j = 0; j < committed_from_out; j++) {
                                     uint32_t ot = out_toks[j];
-                                    ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM) ? -1 : (int32_t)ot);
+                                    ctx_s32.push_back((ot == GL_TOK_EOT || ot == GL_TOK_EOM || ot >= 200000u) ? -1 : (int32_t)ot);
                                 }
                                 int32_t dummy = 0;
                                 coax_rv_s32 vctx = { ctx_s32.data(), (int64_t)ctx_s32.size() };

@@ -1166,6 +1166,11 @@ static PmStatus gl_launch_i4b_proj(GlMetalEngine *e, PmBatch batch,
         };
         return pm_launch(batch, e->kernels[K_GEMV_I4B], (rows + 7) / 8, 128, 128, args, 9);
     }
+    if (n_tok >= 2 && n_tok <= 32 && e->m5_prefill_ok && (cols & 127) == 0) {
+        return pm_m5_encode_mm_i8_i4_gk128(batch, rows, cols, n_tok,
+                                           w_buf, (int64_t)wt->offset, (int64_t)wt->ds_off, (int64_t)wt->mn_off,
+                                           e->act_qs_buf, e->act_ds_buf, e->act_sum_buf, out_f32);
+    }
     int r_tiles = (rows + 63) / 64;
     PmArg args[10] = {
         arg_i(rows), arg_i(cols), arg_i(n_tok),
@@ -1252,6 +1257,13 @@ static PmStatus gl_launch_postnorm_res_prenorm_i8(GlMetalEngine *e, PmBatch batc
     int64_t taps_off = (tap_slot >= 0 && e->taps_f32_buf) ? taps_byte_off : 0;
     int64_t taps_cnt = (tap_slot >= 0 && e->taps_f32_buf) ? (int64_t)n_tok * 5 * dim : 1;
     const GlTensor *pw = do_prenorm ? pre_w : post_w;
+    if (!emit_eo && e->m5_prefill_ok && (dim & 127) == 0) {
+        return pm_m5_encode_postnorm_res_prenorm_i8(batch, n_tok, dim, tap_slot, do_prenorm,
+                                                    e->post_rms_eps, e->rms_eps,
+                                                    x_in, e->trunk_buf, (int64_t)post_w->offset, (int64_t)pw->offset,
+                                                    res_in, res_out, taps_b, taps_off, taps_cnt,
+                                                    e->act_qs_buf, e->act_ds_buf, e->act_sum_buf);
+    }
     PmArg args[16] = {
         arg_i(dim), arg_i(tap_slot), arg_i(do_prenorm), arg_i(emit_eo),
         arg_f(e->post_rms_eps), arg_f(e->rms_eps),
@@ -1413,15 +1425,15 @@ static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
         int n_splits = 1;
         if (n_tok == 1 && max_keys > 64) {
             n_splits = (max_keys >= 4096) ? GL_ATTN_SPLITS : ((max_keys >= 512) ? 8 : 4);
-        } else if (n_tok > 1 && n_tok <= 16 && max_keys > 64) {
-            n_splits = (max_keys >= 4096) ? GL_ATTN_SPLITS : ((max_keys >= 1024) ? 8 : ((max_keys > 256) ? 4 : 2));
+        } else if (n_tok > 1 && n_tok <= 16 && max_keys >= 512) {
+            n_splits = (max_keys >= 8192) ? 8 : ((max_keys >= 2048) ? 4 : 2);
         } else if (n_tok > 16 && n_tok <= 32 && max_keys >= 512) {
             n_splits = 2;
         }
         int n_pairs = (n_tok + 1) / 2;
         int q_blocks = n_tok * (q_dim >> 7);
         int fuse_i8 = (n_splits > 1 || n_tok > 1) ? 1 : 0;
-        if (n_tok <= 16 && n_splits > 1) {
+        if (n_tok == 1 && n_splits > 1) {
             PmArg a_dg[15] = {
                 arg_i(n_tok), arg_i(n_splits),
                 arg_i(qkvg_dim), arg_i(gate_off),
@@ -1492,17 +1504,24 @@ static PmStatus gl_encode_trunk(GlMetalEngine *e, PmBatch batch,
         {
             int ff_blocks = n_tok * (H >> 7);
             int emit_eo = (n_tok == 1) ? 1 : 0;
-            PmArg a_sw[9] = {
-                arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(emit_eo),
-                arg_v(e->w13_buf, 0, (int64_t)n_tok * w13_dim),
-                arg_v(e->w13_buf, 0, 1),
-                arg_v(e->act_qs_buf, 0, (int64_t)n_tok * H),
-                arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)ff_blocks * 32 : 8),
-                arg_v(e->act_ds_buf, 0, ff_blocks),
-                arg_v(e->act_sum_buf, 0, ff_blocks)
-            };
-            if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 1) / 2, 128, 128, a_sw, 9) != PM_OK) {
-                return PM_DEVICE;
+            if (!emit_eo && e->m5_prefill_ok && (H & 127) == 0) {
+                if (pm_m5_encode_swiglu_f32_i8(batch, ff_blocks, H, e->w13_buf,
+                                               e->act_qs_buf, e->act_ds_buf, e->act_sum_buf) != PM_OK) {
+                    return PM_DEVICE;
+                }
+            } else {
+                PmArg a_sw[9] = {
+                    arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(emit_eo),
+                    arg_v(e->w13_buf, 0, (int64_t)n_tok * w13_dim),
+                    arg_v(e->w13_buf, 0, 1),
+                    arg_v(e->act_qs_buf, 0, (int64_t)n_tok * H),
+                    arg_v(e->act_eo_buf, 0, emit_eo ? (int64_t)ff_blocks * 32 : 8),
+                    arg_v(e->act_ds_buf, 0, ff_blocks),
+                    arg_v(e->act_sum_buf, 0, ff_blocks)
+                };
+                if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 7) / 8, 256, 256, a_sw, 9) != PM_OK) {
+                    return PM_DEVICE;
+                }
             }
         }
         if (gl_launch_i4b_proj(e, batch, e->trunk_buf, &L->ffn_down, D, H, n_tok, e->ffn_down_buf) != PM_OK) return PM_DEVICE;
@@ -1840,8 +1859,6 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         gl_metal_close(e);
         return NULL;
     }
-    e->df_logit_scale = e->logit_scale;
-    e->df_logit_softcap = e->logit_softcap;
 
     e->n_swa_layers = 0;
     e->n_global_layers = 0;
@@ -2575,7 +2592,6 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
     int K = (e->dflash_ready && e->draft_k > 0) ? e->draft_k : 0;
     if (K > 15) K = 15;
-    if (K > 7 && e->last_spec_accepted >= 0 && e->last_spec_accepted <= 1) K = 7;
     if (K > max_new_toks - 1) K = max_new_toks - 1;
     if (K > max_room) K = max_room;
     if (K < 0) K = 0;
@@ -2591,6 +2607,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     }
 
     int B = 1 + K;
+    int df_B = (e->df_block_size > B && e->pos + e->df_block_size <= e->max_seq) ? e->df_block_size : B;
     int D = e->dim;
     int H = e->hidden_dim;
     int QH = e->n_heads;
@@ -2611,19 +2628,19 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     {
         uint32_t *tptr = (uint32_t *)pm_contents(e->tok_buf);
         tptr[0] = in_tok;
-        for (int i = 1; i < B; i++) tptr[i] = (uint32_t)e->df_mask_tok;
+        for (int i = 1; i < df_B; i++) tptr[i] = (uint32_t)e->df_mask_tok;
 
         /* Embed noise block via trunk token_embd (`apply_rms = 0` on DFlash-2!) */
         PmArg a_emb[6] = {
             arg_i(D), arg_i(0), arg_f(e->rms_eps),
-            arg_v(e->tok_buf, 0, B),
+            arg_v(e->tok_buf, 0, df_B),
             arg_t_u32(e->trunk_buf, &e->tok_embd),
-            arg_v(e->df_h_buf, 0, (int64_t)B * D)
+            arg_v(e->df_h_buf, 0, (int64_t)df_B * D)
         };
-        if (pm_launch(batch, e->kernels[K_EMBED_Q4K_RMS], B, 256, 256, a_emb, 6) != PM_OK) goto fail_spec;
+        if (pm_launch(batch, e->kernels[K_EMBED_Q4K_RMS], df_B, 256, 256, a_emb, 6) != PM_OK) goto fail_spec;
 
-        int conv_items = (B * D + 255) / 256;
-        int conv_blocks = B * (D >> 7);
+        int conv_items = (df_B * D + 255) / 256;
+        int conv_blocks = df_B * (D >> 7);
         int df_qkv_dim = q_dim + 2 * df_kv_dim;
         int w13_dim = 2 * H;
         for (int dl = 0; dl < 5; dl++) {
@@ -2631,20 +2648,20 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
             /* attn_norm -> u_buf (F32 for BF16 attn_conv_proj) */
             if (gl_launch_rmsnorm_i8(e, batch, e->df_h_buf, 0, e->df_buf, &L->attn_norm,
-                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
+                                     df_B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
 
             /* attn_conv_proj [D -> 1664] + fused conv2 side=0 -> INT8 */
-            if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->attn_conv_proj, 1664, D, B,
+            if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->attn_conv_proj, 1664, D, df_B,
                                     e->u_buf, e->df_dyn_buf) != PM_OK) goto fail_spec;
             {
                 PmArg a_c0[13] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* emit_i8 */),
-                    arg_v(e->u_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0 /* add_res */), arg_i(1 /* emit_i8 */),
+                    arg_v(e->u_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
                     arg_v(e->u_buf, 0, 1),
-                    arg_v(e->act_qs_buf, 0, (int64_t)B * D),
+                    arg_v(e->act_qs_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_ds_buf, 0, conv_blocks),
                     arg_v(e->act_sum_buf, 0, conv_blocks)
                 };
@@ -2652,40 +2669,40 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
             }
 
             /* Fused [Q ; K ; V] (`[6144, 6656]`) + QK-norm + NEOX RoPE (store_kv = 0 -> df_k_buf / df_v_buf) */
-            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_qkv, df_qkv_dim, D, B, e->qkvg_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_qkv, df_qkv_dim, D, df_B, e->qkvg_buf) != PM_OK) goto fail_spec;
             {
                 PmArg a_qk[22] = {
-                    arg_i(B), arg_i(QH), arg_i(DF_KVH),
+                    arg_i(df_B), arg_i(QH), arg_i(DF_KVH),
                     arg_i(df_qkv_dim), arg_i(0), arg_i(q_dim), arg_i(q_dim + df_kv_dim),
                     arg_i(e->pos), arg_i(2 /* NEOX */), arg_i(1), arg_i(e->swa_cap), arg_i(0 /* store_kv=0 */),
                     arg_f(e->rms_eps), arg_f(e->rope_theta),
-                    arg_v(e->qkvg_buf, 0, (int64_t)B * df_qkv_dim),
-                    arg_v(e->q_buf, 0, (int64_t)B * q_dim),
-                    arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
-                    arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
+                    arg_v(e->qkvg_buf, 0, (int64_t)df_B * df_qkv_dim),
+                    arg_v(e->q_buf, 0, (int64_t)df_B * q_dim),
+                    arg_v(e->df_k_buf, 0, (int64_t)df_B * df_kv_dim),
+                    arg_v(e->df_v_buf, 0, (int64_t)df_B * df_kv_dim),
                     arg_t_f32(e->df_buf, &L->attn_q_norm),
                     arg_t_f32(e->df_buf, &L->attn_k_norm),
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->v_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim)
                 };
-                if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)B * (QH + DF_KVH), 32, 128, a_qk, 22) != PM_OK) {
+                if (pm_launch(batch, e->kernels[K_QKNORM_ROPE_KV], (int64_t)df_B * (QH + DF_KVH), 32, 128, a_qk, 22) != PM_OK) {
                     goto fail_spec;
                 }
             }
 
             /* M5 `am_matmul_f16_tile` Non-causal SWA-2048 block attention + fused INT8 + wo + conv2 side=1 + residual */
             {
-                int df_q_blocks = B * (q_dim >> 7);
-                int df_halves = (B + 7) / 8;
+                int df_q_blocks = df_B * (q_dim >> 7);
+                int df_halves = (df_B + 7) / 8;
                 PmArg a_da[14] = {
-                    arg_i(B), arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap), arg_i(1 /* emit_i8 */),
-                    arg_v(e->q_buf, 0, (int64_t)B * q_dim),
-                    arg_v(e->df_k_buf, 0, (int64_t)B * df_kv_dim),
-                    arg_v(e->df_v_buf, 0, (int64_t)B * df_kv_dim),
+                    arg_i(df_B), arg_i(e->pos), arg_i(e->swa_window), arg_i(e->swa_cap), arg_i(1 /* emit_i8 */),
+                    arg_v(e->q_buf, 0, (int64_t)df_B * q_dim),
+                    arg_v(e->df_k_buf, 0, (int64_t)df_B * df_kv_dim),
+                    arg_v(e->df_v_buf, 0, (int64_t)df_B * df_kv_dim),
                     arg_v(e->k_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->v_df_buf, dl * df_layer_bytes, (int64_t)e->swa_cap * df_kv_dim),
                     arg_v(e->attn_out_buf, 0, 1),
-                    arg_v(e->act_qs_buf, 0, (int64_t)B * q_dim),
+                    arg_v(e->act_qs_buf, 0, (int64_t)df_B * q_dim),
                     arg_v(e->act_ds_buf, 0, df_q_blocks),
                     arg_v(e->act_sum_buf, 0, df_q_blocks)
                 };
@@ -2693,15 +2710,15 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                     goto fail_spec;
                 }
             }
-            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_output, D, q_dim, B, e->wo_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->attn_output, D, q_dim, df_B, e->wo_buf) != PM_OK) goto fail_spec;
             {
                 PmArg a_c1[13] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
-                    arg_v(e->wo_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
+                    arg_v(e->wo_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->attn_conv_base),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_qs_buf, 0, 1),
                     arg_v(e->act_ds_buf, 0, 1),
                     arg_v(e->act_sum_buf, 0, 1)
@@ -2711,50 +2728,57 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
 
             /* ffn_norm -> ffn_conv_proj -> fused conv2 side=0 -> INT8 -> fused [w1 ; w3] -> SwiGLU -> ffn_down -> conv2 side=1 + residual */
             if (gl_launch_rmsnorm_i8(e, batch, e->ffn_in_buf, 0, e->df_buf, &L->ffn_norm,
-                                     B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
+                                     df_B, D, 1 /* write_f32 */, 0 /* emit_i8 */, e->rms_eps) != PM_OK) goto fail_spec;
 
-            if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->ffn_conv_proj, 1664, D, B,
+            if (gl_launch_bf16_proj(e, batch, e->df_buf, &L->ffn_conv_proj, 1664, D, df_B,
                                     e->u_buf, e->df_dyn_buf) != PM_OK) goto fail_spec;
             {
                 PmArg a_fc0[13] = {
-                    arg_i(B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* emit_i8 */),
-                    arg_v(e->u_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(0 /* side=0 */), arg_i(0), arg_i(1 /* emit_i8 */),
+                    arg_v(e->u_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
                     arg_v(e->u_buf, 0, 1),
-                    arg_v(e->act_qs_buf, 0, (int64_t)B * D),
+                    arg_v(e->act_qs_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_ds_buf, 0, conv_blocks),
                     arg_v(e->act_sum_buf, 0, conv_blocks)
                 };
                 if (pm_launch(batch, e->kernels[K_DFLASH_CONV2], conv_items, 128, 128, a_fc0, 13) != PM_OK) goto fail_spec;
             }
 
-            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_13, w13_dim, D, B, e->w13_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_13, w13_dim, D, df_B, e->w13_buf) != PM_OK) goto fail_spec;
             {
-                int ff_blocks = B * (H >> 7);
-                PmArg a_sw[9] = {
-                    arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(0 /* emit_eo */),
-                    arg_v(e->w13_buf, 0, (int64_t)B * w13_dim),
-                    arg_v(e->w13_buf, 0, 1),
-                    arg_v(e->act_qs_buf, 0, (int64_t)B * H),
-                    arg_v(e->act_eo_buf, 0, 8),
-                    arg_v(e->act_ds_buf, 0, ff_blocks),
-                    arg_v(e->act_sum_buf, 0, ff_blocks)
-                };
-                if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 1) / 2, 128, 128, a_sw, 9) != PM_OK) {
-                    goto fail_spec;
+                int ff_blocks = df_B * (H >> 7);
+                if (e->m5_prefill_ok && (H & 127) == 0) {
+                    if (pm_m5_encode_swiglu_f32_i8(batch, ff_blocks, H, e->w13_buf,
+                                                   e->act_qs_buf, e->act_ds_buf, e->act_sum_buf) != PM_OK) {
+                        goto fail_spec;
+                    }
+                } else {
+                    PmArg a_sw[9] = {
+                        arg_i(ff_blocks), arg_i(H /* interleaved_h */), arg_i(0 /* emit_eo */),
+                        arg_v(e->w13_buf, 0, (int64_t)df_B * w13_dim),
+                        arg_v(e->w13_buf, 0, 1),
+                        arg_v(e->act_qs_buf, 0, (int64_t)df_B * H),
+                        arg_v(e->act_eo_buf, 0, 8),
+                        arg_v(e->act_ds_buf, 0, ff_blocks),
+                        arg_v(e->act_sum_buf, 0, ff_blocks)
+                    };
+                    if (pm_launch(batch, e->kernels[K_SWIGLU_F32_I8], (ff_blocks + 7) / 8, 256, 256, a_sw, 9) != PM_OK) {
+                        goto fail_spec;
+                    }
                 }
             }
-            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_down, D, H, B, e->ffn_down_buf) != PM_OK) goto fail_spec;
+            if (gl_launch_i4b_proj(e, batch, e->df_buf, &L->ffn_down, D, H, df_B, e->ffn_down_buf) != PM_OK) goto fail_spec;
             {
                 PmArg a_fc1[13] = {
-                    arg_i(B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
-                    arg_v(e->ffn_down_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_dyn_buf, 0, (int64_t)B * 1664),
+                    arg_i(df_B), arg_i(D), arg_i(1 /* side=1 */), arg_i(1 /* add_res */), arg_i(0 /* emit_i8 */),
+                    arg_v(e->ffn_down_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_dyn_buf, 0, (int64_t)df_B * 1664),
                     arg_t_f32(e->df_buf, &L->ffn_conv_base),
-                    arg_v(e->ffn_in_buf, 0, (int64_t)B * D),
-                    arg_v(e->df_h_buf, 0, (int64_t)B * D),
+                    arg_v(e->ffn_in_buf, 0, (int64_t)df_B * D),
+                    arg_v(e->df_h_buf, 0, (int64_t)df_B * D),
                     arg_v(e->act_qs_buf, 0, 1),
                     arg_v(e->act_ds_buf, 0, 1),
                     arg_v(e->act_sum_buf, 0, 1)

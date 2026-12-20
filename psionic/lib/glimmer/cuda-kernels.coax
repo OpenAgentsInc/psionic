@@ -790,10 +790,10 @@ gl_q4b_dp4a_b8 :: (
             r  := r_cta + wp * 2 + 1;
             t  := t0 + dt;
             if r < rows && t < n_tok {
-                s: f32 = 0.0f32;
-                wb := wp * 32;
-                for j: 0..<32 { s += sh_red[(wb + j) * 8 + dt]; }
-                out_f32[t * rows + r] = s;
+            s: f32 = 0.0f32;
+            wb := wp * 32;
+            for j: 0..<32 { s += sh_red[(wb + j) * 8 + dt]; }
+            out_f32[t * rows + r] = s;
             }
         }
     }
@@ -1093,17 +1093,18 @@ gl_mma_i4b_32x64 :: (
     }
 }
 
-// High-occupancy `BM = 32` rows x `BN = 16` tokens x `BK = 32` cols TensorCore speculative GEMM (`9 <= n_tok <= 16`)!
-// `128` threads (`4` warps = `2` row-warps x `2` token-warps, `11.5 KiB` smem -> `6+` CTAs/SM!) unpack `32` `Q4B` rows
-// with `0` idle unpack lanes and compute exact `32 x 16` with `4x` fewer MMA ops than `32x64`!
+// High-occupancy `BM = 32` rows x `BN = 16` tokens x `BK = 128` cols TensorCore speculative GEMM (`2 <= n_tok <= 16`)!
+// `128` threads (`32` rows x `4` threads/row) load `4` contiguous `16-byte` `Q4B` blocks (`64B` = `2` full GDDR7 sectors/row,
+// `100%` sector utilization, `0` duplicate reads!) via `cu_ldg_cs_u32x4` and execute `4` `K=32` MMA pairs per barrier!
 // pc_launch_groups: groups = ((rows + 31) / 32) * ((n_tok + 15) / 16), threads = 128
 gl_mma_i4b_64x16 :: (
     item: int, rows: int, cols: int, n_tok: int,
     w_u32: []u32, w_dm: []u32,
     x_bf16_u32: []u32, out_f32: []f32
 ) #export_c #effects(all) {
-    sm_a: [640]u32 = ---;
-    sm_b: [320]u32 = ---;
+    sm_a: [2560]u32 = ---;
+    sm_b0: [640]u32 = ---;
+    sm_b1: [640]u32 = ---;
     fa0:  [512]u32 = ---; fa1: [512]u32 = ---;
     fb0:  [256]u32 = ---; fb1: [256]u32 = ---;
     fc0:  [512]f32 = ---;
@@ -1115,6 +1116,7 @@ gl_mma_i4b_64x16 :: (
     r0 := rt * 32;
     t0 := tt * 16;
     blocks32 := cols >> 5;
+    steps4   := (blocks32 + 3) >> 2;
     x_stride4 := blocks32 * 4;
 
     for thread: 0..<GL_NT128 {
@@ -1122,62 +1124,97 @@ gl_mma_i4b_64x16 :: (
         fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
     }
 
-    for blk: 0..<blocks32 {
+    for st4: 0..<steps4 {
         for thread: 0..<GL_NT128 {
-            sub4 := thread & 3;
+            sub4  := thread & 3;
             r_loc := thread >> 2;
-            r := r0 + r_loc;
-            p0: u32 = 0; p1: u32 = 0; p2: u32 = 0; p3: u32 = 0;
-            if r < rows {
+            r     := r0 + r_loc;
+            blk   := st4 * 4 + sub4;
+            if r < rows && blk < blocks32 {
                 dblk := r * blocks32 + blk;
-                dm := w_dm[dblk];
-                dw := cu_f16_to_f32(dm & 65535);
-                wm := cu_f16_to_f32(dm >> 16);
+                qw: [4]u32;
+                cu_ldg_cs_u32x4(w_u32, dblk, qw[..]);
+                dm  := w_dm[dblk];
+                dw  := cu_f16_to_f32(dm & 65535);
+                wm  := cu_f16_to_f32(dm >> 16);
                 off := -8.0f32 * dw - wm;
-                qpair := (sub4 & 1) * 2;
-                nsh   := cast(u32)((sub4 >> 1) * 4);
-                qw0   := w_u32[dblk * 4 + qpair]     >> nsh;
-                qw1   := w_u32[dblk * 4 + qpair + 1] >> nsh;
-                p0 = gl_fast_pack2_bf16(dw * f32(qw0 & 15) + off,         dw * f32((qw0 >> 8) & 15) + off);
-                p1 = gl_fast_pack2_bf16(dw * f32((qw0 >> 16) & 15) + off, dw * f32((qw0 >> 24) & 15) + off);
-                p2 = gl_fast_pack2_bf16(dw * f32(qw1 & 15) + off,         dw * f32((qw1 >> 8) & 15) + off);
-                p3 = gl_fast_pack2_bf16(dw * f32((qw1 >> 16) & 15) + off, dw * f32((qw1 >> 24) & 15) + off);
+                q0 := qw[0]; q1 := qw[1]; q2 := qw[2]; q3 := qw[3];
+                sm_a[thread * 20 + 0]  = gl_fast_pack2_bf16(dw * f32(q0 & 15) + off,         dw * f32((q0 >> 8) & 15) + off);
+                sm_a[thread * 20 + 1]  = gl_fast_pack2_bf16(dw * f32((q0 >> 16) & 15) + off, dw * f32((q0 >> 24) & 15) + off);
+                sm_a[thread * 20 + 2]  = gl_fast_pack2_bf16(dw * f32(q1 & 15) + off,         dw * f32((q1 >> 8) & 15) + off);
+                sm_a[thread * 20 + 3]  = gl_fast_pack2_bf16(dw * f32((q1 >> 16) & 15) + off, dw * f32((q1 >> 24) & 15) + off);
+                sm_a[thread * 20 + 5]  = gl_fast_pack2_bf16(dw * f32(q2 & 15) + off,         dw * f32((q2 >> 8) & 15) + off);
+                sm_a[thread * 20 + 6]  = gl_fast_pack2_bf16(dw * f32((q2 >> 16) & 15) + off, dw * f32((q2 >> 24) & 15) + off);
+                sm_a[thread * 20 + 7]  = gl_fast_pack2_bf16(dw * f32(q3 & 15) + off,         dw * f32((q3 >> 8) & 15) + off);
+                sm_a[thread * 20 + 8]  = gl_fast_pack2_bf16(dw * f32((q3 >> 16) & 15) + off, dw * f32((q3 >> 24) & 15) + off);
+                q0h := q0 >> 4; q1h := q1 >> 4; q2h := q2 >> 4; q3h := q3 >> 4;
+                sm_a[thread * 20 + 10] = gl_fast_pack2_bf16(dw * f32(q0h & 15) + off,         dw * f32((q0h >> 8) & 15) + off);
+                sm_a[thread * 20 + 11] = gl_fast_pack2_bf16(dw * f32((q0h >> 16) & 15) + off, dw * f32((q0h >> 24) & 15) + off);
+                sm_a[thread * 20 + 12] = gl_fast_pack2_bf16(dw * f32(q1h & 15) + off,         dw * f32((q1h >> 8) & 15) + off);
+                sm_a[thread * 20 + 13] = gl_fast_pack2_bf16(dw * f32((q1h >> 16) & 15) + off, dw * f32((q1h >> 24) & 15) + off);
+                sm_a[thread * 20 + 15] = gl_fast_pack2_bf16(dw * f32(q2h & 15) + off,         dw * f32((q2h >> 8) & 15) + off);
+                sm_a[thread * 20 + 16] = gl_fast_pack2_bf16(dw * f32((q2h >> 16) & 15) + off, dw * f32((q2h >> 24) & 15) + off);
+                sm_a[thread * 20 + 17] = gl_fast_pack2_bf16(dw * f32(q3h & 15) + off,         dw * f32((q3h >> 8) & 15) + off);
+                sm_a[thread * 20 + 18] = gl_fast_pack2_bf16(dw * f32((q3h >> 16) & 15) + off, dw * f32((q3h >> 24) & 15) + off);
+            } else {
+                sm_a[thread * 20 + 0]  = 0; sm_a[thread * 20 + 1]  = 0; sm_a[thread * 20 + 2]  = 0; sm_a[thread * 20 + 3]  = 0;
+                sm_a[thread * 20 + 5]  = 0; sm_a[thread * 20 + 6]  = 0; sm_a[thread * 20 + 7]  = 0; sm_a[thread * 20 + 8]  = 0;
+                sm_a[thread * 20 + 10] = 0; sm_a[thread * 20 + 11] = 0; sm_a[thread * 20 + 12] = 0; sm_a[thread * 20 + 13] = 0;
+                sm_a[thread * 20 + 15] = 0; sm_a[thread * 20 + 16] = 0; sm_a[thread * 20 + 17] = 0; sm_a[thread * 20 + 18] = 0;
             }
-            sm_a[thread * 5 + 0] = p0; sm_a[thread * 5 + 1] = p1;
-            sm_a[thread * 5 + 2] = p2; sm_a[thread * 5 + 3] = p3;
 
-            if thread < 64 {
-                tk_loc := thread >> 2;
-                tka := t0 + tk_loc;
-                if tka < n_tok {
+            {
+                tk0 := t0 + (thread >> 4);
+                c0  := thread & 15;
+                bx0 := st4 * 4 + (c0 >> 2);
+                if tk0 < n_tok && bx0 < blocks32 {
                     bx: [4]u32;
-                    cu_ldg_u32x4(x_bf16_u32, tka * x_stride4 + blk * 4 + sub4, bx[..]);
-                    sm_b[thread * 5 + 0] = bx[0]; sm_b[thread * 5 + 1] = bx[1];
-                    sm_b[thread * 5 + 2] = bx[2]; sm_b[thread * 5 + 3] = bx[3];
+                    cu_ldg_u32x4(x_bf16_u32, tk0 * x_stride4 + bx0 * 4 + (c0 & 3), bx[..]);
+                    sm_b0[thread * 5 + 0] = bx[0]; sm_b0[thread * 5 + 1] = bx[1];
+                    sm_b0[thread * 5 + 2] = bx[2]; sm_b0[thread * 5 + 3] = bx[3];
                 } else {
-                    sm_b[thread * 5 + 0] = 0; sm_b[thread * 5 + 1] = 0;
-                    sm_b[thread * 5 + 2] = 0; sm_b[thread * 5 + 3] = 0;
+                    sm_b0[thread * 5 + 0] = 0; sm_b0[thread * 5 + 1] = 0;
+                    sm_b0[thread * 5 + 2] = 0; sm_b0[thread * 5 + 3] = 0;
+                }
+                tk1 := t0 + 8 + (thread >> 4);
+                if tk1 < n_tok && bx0 < blocks32 {
+                    bx: [4]u32;
+                    cu_ldg_u32x4(x_bf16_u32, tk1 * x_stride4 + bx0 * 4 + (c0 & 3), bx[..]);
+                    sm_b1[thread * 5 + 0] = bx[0]; sm_b1[thread * 5 + 1] = bx[1];
+                    sm_b1[thread * 5 + 2] = bx[2]; sm_b1[thread * 5 + 3] = bx[3];
+                } else {
+                    sm_b1[thread * 5 + 0] = 0; sm_b1[thread * 5 + 1] = 0;
+                    sm_b1[thread * 5 + 2] = 0; sm_b1[thread * 5 + 3] = 0;
                 }
             }
         }
 
-        for thread: 0..<GL_NT128 {
-            warp := thread >> 5; lane := thread & 31;
-            warp_m := warp >> 1; warp_n := warp & 1;
-            g := lane >> 2;      t := lane & 3;
-            rl := warp_m * 16 + g; rh := rl + 8;
+        for sub: 0..<4 {
+            for thread: 0..<GL_NT128 {
+                warp := thread >> 5; lane := thread & 31;
+                warp_m := warp >> 1; warp_n := warp & 1;
+                g := lane >> 2;      t := lane & 3;
+                rl := warp_m * 16 + g; rh := rl + 8;
+                ao_l := rl * 80 + sub * 20 + t;
+                ao_h := rh * 80 + sub * 20 + t;
 
-            fa0[thread * 4 + 0] = sm_a[rl * 20 + 0 + t];  fa0[thread * 4 + 1] = sm_a[rh * 20 + 0 + t];
-            fa0[thread * 4 + 2] = sm_a[rl * 20 + 5 + t];  fa0[thread * 4 + 3] = sm_a[rh * 20 + 5 + t];
-            fa1[thread * 4 + 0] = sm_a[rl * 20 + 10 + t]; fa1[thread * 4 + 1] = sm_a[rh * 20 + 10 + t];
-            fa1[thread * 4 + 2] = sm_a[rl * 20 + 15 + t]; fa1[thread * 4 + 3] = sm_a[rh * 20 + 15 + t];
+                fa0[thread * 4 + 0] = sm_a[ao_l + 0];  fa0[thread * 4 + 1] = sm_a[ao_h + 0];
+                fa0[thread * 4 + 2] = sm_a[ao_l + 5];  fa0[thread * 4 + 3] = sm_a[ao_h + 5];
+                fa1[thread * 4 + 0] = sm_a[ao_l + 10]; fa1[thread * 4 + 1] = sm_a[ao_h + 10];
+                fa1[thread * 4 + 2] = sm_a[ao_l + 15]; fa1[thread * 4 + 3] = sm_a[ao_h + 15];
 
-            bo := (warp_n * 8 + g) * 20 + t;
-            fb0[thread * 2 + 0] = sm_b[bo + 0];  fb0[thread * 2 + 1] = sm_b[bo + 5];
-            fb1[thread * 2 + 0] = sm_b[bo + 10]; fb1[thread * 2 + 1] = sm_b[bo + 15];
+                bo := g * 80 + sub * 20 + t;
+                if warp_n == 0 {
+                    fb0[thread * 2 + 0] = sm_b0[bo + 0];  fb0[thread * 2 + 1] = sm_b0[bo + 5];
+                    fb1[thread * 2 + 0] = sm_b0[bo + 10]; fb1[thread * 2 + 1] = sm_b0[bo + 15];
+                } else {
+                    fb0[thread * 2 + 0] = sm_b1[bo + 0];  fb0[thread * 2 + 1] = sm_b1[bo + 5];
+                    fb1[thread * 2 + 0] = sm_b1[bo + 10]; fb1[thread * 2 + 1] = sm_b1[bo + 15];
+                }
+            }
+            cu_mma_bf16_16x8x16(fa0[..], fb0[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1[..], fc0[..]);
         }
-        cu_mma_bf16_16x8x16(fa0[..], fb0[..], fc0[..]);
-        cu_mma_bf16_16x8x16(fa1[..], fb1[..], fc0[..]);
     }
 
     for thread: 0..<GL_NT128 {
