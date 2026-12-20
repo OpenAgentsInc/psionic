@@ -85,6 +85,101 @@ gl_s8x4_from_u4x4 :: (u: u32) -> u32 #effects(computes, traps) {
     return b7 | (n3 * cast(u32)0xf8);
 }
 
+// Unpack 4 consecutive low-to-high nibbles in low 16 bits of `h_in` into `s8x4` (`(q - 8) in [-8..+7]`).
+gl_fq4_lo16_to_s8x4 :: (h_in: u32) -> u32 #effects(computes, traps) {
+    h := h_in & cast(u32)0xffff;
+    t := (h | (h << 8)) & cast(u32)0x00ff00ff;
+    u := (t | (t << 4)) & cast(u32)0x0f0f0f0f;
+    return gl_s8x4_from_u4x4(u);
+}
+
+gl_rtne_int :: (v: f32) -> int #effects(computes, traps) {
+    vc := ifx v > 65536.0f32 then 65536.0f32 else ifx v < -65536.0f32 then -65536.0f32 else v;
+    f := floor(vc);
+    rem := vc - f;
+    qi := cast(int)f;
+    if rem > 0.5f32 || (rem == 0.5f32 && (qi & 1) != 0) { qi += 1; }
+    return qi;
+}
+
+gl_rtne_s8 :: (v: f32) -> s32 #effects(computes, traps) {
+    q := gl_rtne_int(v);
+    if q > 127 { return 127; }
+    if q < -127 { return -127; }
+    return cast(s32)q;
+}
+
+gl_rtne_u4 :: (v: f32) -> u32 #effects(computes, traps) {
+    q := gl_rtne_int(v);
+    if q >= 15 { return 15; }
+    if q <= 0 { return 0; }
+    return cast(u32)q;
+}
+
+gl_nvfp4_e2m1 :: (nib: u32) -> f32 #effects(computes) {
+    mag := nib & 7;
+    v: f32 = 0.0f32;
+    if mag == 1 { v = 0.5f32; }
+    else if mag == 2 { v = 1.0f32; }
+    else if mag == 3 { v = 1.5f32; }
+    else if mag == 4 { v = 2.0f32; }
+    else if mag == 5 { v = 3.0f32; }
+    else if mag == 6 { v = 4.0f32; }
+    else if mag == 7 { v = 6.0f32; }
+    return ifx (nib & 8) != 0 then -v else v;
+}
+
+gl_to_nvfp4_e2m1 :: (x: f32) -> u32 #effects(reads, writes, traps) {
+    bits := f32_bits(x);
+    if (bits & cast(u32)0x7fffffff) > cast(u32)0x7f800000 { return 0; }
+    sign := (bits >> 28) & 8;
+    mag := f32_from_bits(bits & cast(u32)0x7fffffff);
+    if mag <= 0.25f32 { return sign; }
+    if mag < 0.75f32 { return sign | 1; }
+    if mag <= 1.25f32 { return sign | 2; }
+    if mag < 1.75f32 { return sign | 3; }
+    if mag <= 2.5f32 { return sign | 4; }
+    if mag < 3.5f32 { return sign | 5; }
+    if mag <= 5.0f32 { return sign | 6; }
+    return sign | 7;
+}
+
+gl_nvfp4_ue4m3 :: (code: u32) -> f32 #effects(reads, writes, traps) {
+    c := code & 127;
+    if c == 127 { return 0.0f32; }
+    e := (c >> 3) & 15;
+    m := c & 7;
+    if e == 0 {
+        if m == 0 { return 0.0f32; }
+        return f32(m) * 0.001953125f32;
+    }
+    return f32_from_bits(((e + 120) << 23) | (m << 20));
+}
+
+gl_to_nvfp4_ue4m3 :: (x: f32) -> u32 #effects(reads, writes, traps) {
+    bits := f32_bits(x);
+    if (bits & cast(u32)0x7fffffff) > cast(u32)0x7f800000 { return 0; }
+    if x >= 448.0f32 { return 0x7e; }
+    if x <= 0.0009765625f32 { return 0; }
+    if x < 0.015625f32 {
+        scaled := x * 512.0f32;
+        q := cast(u32)scaled;
+        rem := scaled - f32(q);
+        if rem > 0.5f32 || (rem == 0.5f32 && (q & 1) != 0) { q += 1; }
+        return q;
+    }
+    e32 := (bits >> 23) & 255;
+    m23 := bits & 0x7fffff;
+    exp4 := e32 - 120;
+    m3 := m23 >> 20;
+    rem20 := m23 - (m3 << 20);
+    if rem20 > 0x80000 || (rem20 == 0x80000 && (m3 & 1) != 0) {
+        m3 += 1;
+        if m3 >= 8 { m3 = 0; exp4 += 1; }
+    }
+    return (exp4 << 3) | m3;
+}
+
 gl_sigmoid :: (x: f32) -> f32 #effects(computes) {
     if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
     e := exp(x);
@@ -102,11 +197,46 @@ gl_tanh :: (x: f32) -> f32 #effects(computes) {
     return (e2 - 1.0f32) / (e2 + 1.0f32);
 }
 
+// Zero-stack-frame `< 1 ULP` quadrant-reduced `sin`/`cos` via FP64 `pi/2` reduction
+// (avoids CUDA `libdevice` `__internal_trig_reduction_slowpathf` 32-byte local stack frame on `sm_89`).
+gl_trig_sin_poly :: (r: f32) -> f32 #effects(computes) {
+    r2 := r * r;
+    p := ((2.75573192e-6f32 * r2 - 1.98412698e-4f32) * r2 + 8.33333333e-3f32) * r2 - 1.66666667e-1f32;
+    return r + r * r2 * p;
+}
+
+gl_trig_cos_poly :: (r: f32) -> f32 #effects(computes) {
+    r2 := r * r;
+    p := ((2.48015873e-5f32 * r2 - 1.38888889e-3f32) * r2 + 4.16666667e-2f32) * r2 - 5.0e-1f32;
+    return 1.0f32 + r2 * p;
+}
+
+gl_sin_fast :: (x: f32) -> f32 #effects(computes, traps) {
+    xd := f64(x);
+    qf := xd * 0.63661977236758134308;
+    qi := cast(int)(ifx qf >= 0.0 then qf + 0.5 else qf - 0.5);
+    r  := f32(xd - f64(qi) * 1.57079632679489661923);
+    q  := qi & 3;
+    if q == 0 { return gl_trig_sin_poly(r); }
+    if q == 1 { return gl_trig_cos_poly(r); }
+    if q == 2 { return -gl_trig_sin_poly(r); }
+    return -gl_trig_cos_poly(r);
+}
+
+gl_cos_fast :: (x: f32) -> f32 #effects(computes, traps) {
+    xd := f64(x);
+    qf := xd * 0.63661977236758134308;
+    qi := cast(int)(ifx qf >= 0.0 then qf + 0.5 else qf - 0.5);
+    r  := f32(xd - f64(qi) * 1.57079632679489661923);
+    q  := qi & 3;
+    if q == 0 { return gl_trig_cos_poly(r); }
+    if q == 1 { return -gl_trig_sin_poly(r); }
+    if q == 2 { return -gl_trig_cos_poly(r); }
+    return gl_trig_sin_poly(r);
+}
+
 gl_byte_u32 :: (wd: u32, idx: int) -> u32 #effects(all) {
-    if idx == 0 { return wd & 255; }
-    if idx == 1 { return (wd >> 8) & 255; }
-    if idx == 2 { return (wd >> 16) & 255; }
-    return (wd >> 24) & 255;
+    return (wd >> cast(u32)(idx * 8)) & 255;
 }
 
 gl_q4k_sc_mb_hdr :: (ib32: int, w1: u32, w2: u32, w3: u32) -> u32 #effects(all) {
@@ -1227,6 +1357,716 @@ gl_mma_i4b_64x16 :: (
     }
 }
 
+// ---- 5d. Direct BF16 Activation Writers & Native `4.50 bpw` `Q4KS` (`m16k256`) Warp-Register TensorCore GEMMs ----
+// pc_launch_groups: groups = (n_pairs + 255) / 256, threads = 256
+gl_pack_f32_bf16 :: (
+    item: int, n_pairs: int, x_f32: []f32, x_bf16_u32: []u32
+) #export_c #effects(all) {
+    base := item * 256;
+    for thread: 0..<GL_NT256 {
+        idx := base + thread;
+        if idx < n_pairs {
+            x_bf16_u32[idx] = gl_fast_pack2_bf16(x_f32[idx * 2 + 0], x_f32[idx * 2 + 1]);
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_rmsnorm_f32_bf16 :: (
+    item: int, dim: int, has_w: int, write_f32: int, emit_bf16: int, eps: f32,
+    x_in: []f32, norm_w: []f32, out_f32: []f32, x_bf16_u32: []u32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_v: [256]f32 = ---;
+    base := item * dim;
+    steps := (dim + 255) >> 8;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for k: 0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x_in[base + c];
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for k: 0..<steps {
+        c0 := k * 256;
+        for thread: 0..<GL_NT256 {
+            tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv_rms := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            c := c0 + thread;
+            y: f32 = 0.0f32;
+            if c < dim {
+                y = x_in[base + c] * inv_rms * (ifx has_w != 0 then norm_w[c] else 1.0f32);
+                if write_f32 != 0 { out_f32[base + c] = y; }
+            }
+            sh_v[thread] = y;
+        }
+        if emit_bf16 != 0 {
+            for thread: 0..<GL_NT256 {
+                if thread < 128 {
+                    c := c0 + thread * 2;
+                    if c < dim {
+                        x_bf16_u32[(base + c) >> 1] = gl_fast_pack2_bf16(sh_v[thread * 2 + 0], sh_v[thread * 2 + 1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_postnorm_res_prenorm_bf16 :: (
+    item: int, dim: int, tap_slot: int, do_prenorm: int,
+    post_eps: f32, pre_eps: f32,
+    x_in: []f32, post_w: []f32, res_in: []f32, res_out: []f32, taps_f32: []f32, pre_w: []f32,
+    x_bf16_u32: []u32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_v: [256]f32 = ---;
+    base := item * dim;
+    steps := (dim + 255) >> 8;
+    enc_dim := 5 * dim;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for k: 0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x_in[base + c];
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        tot_post := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+        inv_post := 1.0f32 / sqrt(tot_post / f32(dim) + post_eps);
+        ss_pre: f32 = 0.0f32;
+        for k: 0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                r := res_in[base + c] + x_in[base + c] * inv_post * post_w[c];
+                res_out[base + c] = r;
+                if tap_slot >= 0 {
+                    taps_f32[item * enc_dim + tap_slot * dim + c] = r;
+                }
+                ss_pre += r * r;
+            }
+        }
+        part[thread] = ss_pre;
+    }
+    if do_prenorm != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for k: 0..<steps {
+            c0 := k * 256;
+            for thread: 0..<GL_NT256 {
+                tot_pre := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+                inv_pre := 1.0f32 / sqrt(tot_pre / f32(dim) + pre_eps);
+                c := c0 + thread;
+                y: f32 = 0.0f32;
+                if c < dim {
+                    y = res_out[base + c] * inv_pre * pre_w[c];
+                }
+                sh_v[thread] = y;
+            }
+            for thread: 0..<GL_NT256 {
+                if thread < 128 {
+                    c := c0 + thread * 2;
+                    if c < dim {
+                        x_bf16_u32[(base + c) >> 1] = gl_fast_pack2_bf16(sh_v[thread * 2 + 0], sh_v[thread * 2 + 1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Zero-smem, zero-barrier fused `SwiGLU(gate, up) -> BF16` (`[w1 ; w3]` interleaved).
+// pc_launch_groups: groups = (n_pairs + 255) / 256, threads = 256
+gl_swiglu_f32_bf16 :: (
+    item: int, n_pairs: int, interleaved_h: int,
+    gate_in: []f32, x_bf16_u32: []u32
+) #export_c #effects(all) {
+    base := item * 256;
+    for thread: 0..<GL_NT256 {
+        pi := base + thread;
+        if pi < n_pairs {
+            gi0 := pi * 2;
+            ti := gi0 / interleaved_h;
+            ri := gi0 - ti * interleaved_h;
+            ib := ti * (2 * interleaved_h) + ri;
+            v0 := gl_silu(gate_in[ib + 0]) * gate_in[ib + interleaved_h + 0];
+            v1 := gl_silu(gate_in[ib + 1]) * gate_in[ib + interleaved_h + 1];
+            x_bf16_u32[pi] = gl_fast_pack2_bf16(v0, v1);
+        }
+    }
+}
+
+// Zero-smem, zero-barrier DFlash-2 2-Tap Grouped Convolution (`side = 0 -> BF16`, `side = 1 + res -> F32`).
+// pc_launch_groups: groups = (n_tok * dim + 255) / 256, threads = 128
+gl_dflash_conv2_bf16 :: (
+    item: int, n_tok: int, dim: int, side: int, add_res: int, emit_bf16: int,
+    hidden_in: []f32, dyn_in: []f32, base_w: []f32, res_in: []f32,
+    out_f32: []f32, x_bf16_u32: []u32
+) #export_c #effects(all) {
+    tot := n_tok * dim;
+    n_groups := dim >> 4;
+    dyn_stride := n_groups * 4;
+    side_dyn_off := side * (n_groups * 2);
+    side_base_off := side * (dim * 2);
+    base := item * 256;
+
+    for thread: 0..<GL_NT128 {
+        idx0 := base + thread * 2;
+        if idx0 < tot {
+            t := idx0 / dim;
+            ch0 := idx0 - t * dim;
+            ch1 := ch0 + 1;
+            grp0 := ch0 >> 4;
+            grp1 := ch1 >> 4;
+            db := t * dyn_stride + side_dyn_off;
+            a0 := (dyn_in[db + grp0] + base_w[side_base_off + ch0]) * hidden_in[idx0];
+            a1 := (dyn_in[db + grp1] + base_w[side_base_off + ch1]) * hidden_in[idx0 + 1];
+            if t >= 1 {
+                a0 += (dyn_in[db + n_groups + grp0] + base_w[side_base_off + dim + ch0]) * hidden_in[(t - 1) * dim + ch0];
+                a1 += (dyn_in[db + n_groups + grp1] + base_w[side_base_off + dim + ch1]) * hidden_in[(t - 1) * dim + ch1];
+            }
+            if add_res != 0 {
+                a0 += res_in[idx0];
+                a1 += res_in[idx0 + 1];
+            }
+            if emit_bf16 != 0 {
+                x_bf16_u32[idx0 >> 1] = gl_fast_pack2_bf16(a0, a1);
+            } else {
+                out_f32[idx0] = a0;
+                out_f32[idx0 + 1] = a1;
+            }
+        }
+    }
+}
+
+gl_dot8_q4ks_bf16 :: (qw: u32, dl: f32, neg_ml: f32, x0: u32, x1: u32, x2: u32, x3: u32) -> f32 #effects(reads, writes, traps) {
+    p0 := gl_fast_pack2_bf16(dl * f32(qw & 15) + neg_ml,         dl * f32((qw >> 4) & 15) + neg_ml);
+    p1 := gl_fast_pack2_bf16(dl * f32((qw >> 8) & 15) + neg_ml,  dl * f32((qw >> 12) & 15) + neg_ml);
+    p2 := gl_fast_pack2_bf16(dl * f32((qw >> 16) & 15) + neg_ml, dl * f32((qw >> 20) & 15) + neg_ml);
+    p3 := gl_fast_pack2_bf16(dl * f32((qw >> 24) & 15) + neg_ml, dl * f32((qw >> 28) & 15) + neg_ml);
+    acc := f32_from_bits(p0 << 16) * f32_from_bits(x0 << 16) + f32_from_bits(p0 & cast(u32)0xffff0000) * f32_from_bits(x0 & cast(u32)0xffff0000);
+    acc += f32_from_bits(p1 << 16) * f32_from_bits(x1 << 16) + f32_from_bits(p1 & cast(u32)0xffff0000) * f32_from_bits(x1 & cast(u32)0xffff0000);
+    acc += f32_from_bits(p2 << 16) * f32_from_bits(x2 << 16) + f32_from_bits(p2 & cast(u32)0xffff0000) * f32_from_bits(x2 & cast(u32)0xffff0000);
+    acc += f32_from_bits(p3 << 16) * f32_from_bits(x3 << 16) + f32_from_bits(p3 & cast(u32)0xffff0000) * f32_from_bits(x3 & cast(u32)0xffff0000);
+    return acc;
+}
+
+gl_out_mma_strided_pair :: (
+    rl: int, rh: int, rows: int, out_row_off: int, out_stride: int, tk0: int, n_tok: int,
+    c0: f32, c1: f32, c2: f32, c3: f32, out_f32: []f32
+) #effects(reads, writes, traps) {
+    tk1 := tk0 + 1;
+    if rl < rows {
+        grl := out_row_off + rl;
+        if tk0 < n_tok { out_f32[tk0 * out_stride + grl] = c0; }
+        if tk1 < n_tok { out_f32[tk1 * out_stride + grl] = c1; }
+    }
+    if rh < rows {
+        grh := out_row_off + rh;
+        if tk0 < n_tok { out_f32[tk0 * out_stride + grh] = c2; }
+        if tk1 < n_tok { out_f32[tk1 * out_stride + grh] = c3; }
+    }
+}
+
+// `4.50 bpw` `Q4KS` (`m16k256`) Coalesced `T = 1` GEMV (`64` rows/CTA = `4` warps, `1 KiB` smem, `1` barrier).
+// pc_launch_groups: groups = (rows + 63) / 64, threads = 128
+gl_gemv_q4ks_bf16 :: (
+    item: int, rows: int, cols: int, out_row_off: int,
+    w_qs_u32: []u32, w_hdr_u32: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_gemv_q4ks_bf16, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    sh_red_l: [128]f32 = ---;
+    sh_red_h: [128]f32 = ---;
+    r_cta := item * 64;
+    if rows <= 0 || cols <= 0 || r_cta >= rows { return; }
+    sb_cols := cols >> 8;
+    m_tiles16 := (rows + 15) >> 4;
+
+    for thread: 0..<GL_NT128 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        g := lane >> 2;
+        t := lane & 3;
+        mt := item * 4 + warp;
+        rl := mt * 16 + g;
+        rh := rl + 8;
+        acc_l: f32 = 0.0f32;
+        acc_h: f32 = 0.0f32;
+        if mt < m_tiles16 {
+            for sb: 0..<sb_cols {
+                st_idx := mt * sb_cols + sb;
+                hl: [4]u32;
+                cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + g, hl[..]);
+                dl_base := cu_f16_to_f32(hl[0] & 65535);
+                ml_base := cu_f16_to_f32(hl[0] >> 16);
+
+                hh: [4]u32;
+                dh_base: f32 = 0.0f32;
+                mh_base: f32 = 0.0f32;
+                if rh < rows {
+                    cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + 8 + g, hh[..]);
+                    dh_base = cu_f16_to_f32(hh[0] & 65535);
+                    mh_base = cu_f16_to_f32(hh[0] >> 16);
+                }
+
+                for p: 0..<4 {
+                    qw: [4]u32;
+                    cu_ldg_cs_u32x4(w_qs_u32, (st_idx * 4 + p) * 32 + lane, qw[..]);
+                    xb0 := sb * 128 + p * 32 + t;
+                    x0a := x_bf16_u32[xb0 + 0];  x1a := x_bf16_u32[xb0 + 4];
+                    x2a := x_bf16_u32[xb0 + 8];  x3a := x_bf16_u32[xb0 + 12];
+                    x0b := x_bf16_u32[xb0 + 16]; x1b := x_bf16_u32[xb0 + 20];
+                    x2b := x_bf16_u32[xb0 + 24]; x3b := x_bf16_u32[xb0 + 28];
+
+                    ib0 := p * 2;
+                    ib1 := ib0 + 1;
+                    if rl < rows {
+                        sm0 := gl_q4k_sc_mb_hdr(ib0, hl[1], hl[2], ifx ib0 < 4 then 0 else hl[3]);
+                        sm1 := gl_q4k_sc_mb_hdr(ib1, hl[1], hl[2], ifx ib1 < 4 then 0 else hl[3]);
+                        acc_l += gl_dot8_q4ks_bf16(qw[0], dl_base * f32(sm0 & 255), -ml_base * f32(sm0 >> 8), x0a, x1a, x2a, x3a);
+                        acc_l += gl_dot8_q4ks_bf16(qw[2], dl_base * f32(sm1 & 255), -ml_base * f32(sm1 >> 8), x0b, x1b, x2b, x3b);
+                    }
+                    if rh < rows {
+                        sh0 := gl_q4k_sc_mb_hdr(ib0, hh[1], hh[2], ifx ib0 < 4 then 0 else hh[3]);
+                        sh1 := gl_q4k_sc_mb_hdr(ib1, hh[1], hh[2], ifx ib1 < 4 then 0 else hh[3]);
+                        acc_h += gl_dot8_q4ks_bf16(qw[1], dh_base * f32(sh0 & 255), -mh_base * f32(sh0 >> 8), x0a, x1a, x2a, x3a);
+                        acc_h += gl_dot8_q4ks_bf16(qw[3], dh_base * f32(sh1 & 255), -mh_base * f32(sh1 >> 8), x0b, x1b, x2b, x3b);
+                    }
+                }
+            }
+        }
+        sh_red_l[thread] = acc_l;
+        sh_red_h[thread] = acc_h;
+    }
+    for thread: 0..<GL_NT128 {
+        if (thread & 3) == 0 {
+            warp := thread >> 5;
+            g := (thread & 31) >> 2;
+            rl := (item * 4 + warp) * 16 + g;
+            rh := rl + 8;
+            if rl < rows {
+                out_f32[out_row_off + rl] = sh_red_l[thread] + sh_red_l[thread + 1] + sh_red_l[thread + 2] + sh_red_l[thread + 3];
+            }
+            if rh < rows {
+                out_f32[out_row_off + rh] = sh_red_h[thread] + sh_red_h[thread + 1] + sh_red_h[thread + 2] + sh_red_h[thread + 3];
+            }
+        }
+    }
+}
+
+gl_deq2_q4ks :: (q: u32, sh: u32, dl: f32, ml: f32) -> u32 #effects(reads, writes, traps) {
+    return gl_fast_pack2_bf16(dl * f32((q >> sh) & 15) + ml, dl * f32((q >> (sh + 4)) & 15) + ml);
+}
+
+// `4.50 bpw` `Q4KS` (`m16k256`) Software-Pipelined Zero-`sm_a` Warp-Register TensorCore GEMM (`BM = 64 x BN = 16`, `8.5 KiB` smem, `10` barriers/256-col!).
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 15) / 16), threads = 128
+gl_mma_q4ks_64x16 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_qs_u32: []u32, w_hdr_u32: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_mma_q4ks_64x16, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    sm_b:  [2176]u32 = ---;
+    d_l:   [128]f32 = ---; dm_l: [128]f32 = ---;
+    h1_l:  [128]u32 = ---; h2_l: [128]u32 = ---; h3_l: [128]u32 = ---;
+    d_h:   [128]f32 = ---; dm_h: [128]f32 = ---;
+    h1_h:  [128]u32 = ---; h2_h: [128]u32 = ---; h3_h: [128]u32 = ---;
+    qwa0:  [128]u32 = ---; qwa1: [128]u32 = ---; qwa2: [128]u32 = ---; qwa3: [128]u32 = ---;
+    qwb0:  [128]u32 = ---; qwb1: [128]u32 = ---; qwb2: [128]u32 = ---; qwb3: [128]u32 = ---;
+    fa0:   [512]u32 = ---; fa1:  [512]u32 = ---; fa2:  [512]u32 = ---; fa3:  [512]u32 = ---;
+    fb0a:  [256]u32 = ---; fb1a: [256]u32 = ---; fb2a: [256]u32 = ---; fb3a: [256]u32 = ---;
+    fb0b:  [256]u32 = ---; fb1b: [256]u32 = ---; fb2b: [256]u32 = ---; fb3b: [256]u32 = ---;
+    fc0:   [512]f32 = ---; fc1:  [512]f32 = ---;
+
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tok { return; }
+    m_tiles16 := (rows + 15) >> 4;
+    sb_cols := cols >> 8;
+    x_stride4 := cols >> 3;
+
+    for thread: 0..<GL_NT128 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32; fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+        fc1[thread * 4 + 0] = 0.0f32; fc1[thread * 4 + 1] = 0.0f32; fc1[thread * 4 + 2] = 0.0f32; fc1[thread * 4 + 3] = 0.0f32;
+    }
+
+    for sb: 0..<sb_cols {
+        for thread: 0..<GL_NT128 {
+            tk_loc := thread >> 3;
+            sub8 := thread & 7;
+            tka := t0 + tk_loc;
+            for p_ld: 0..<4 {
+                if tka < n_tok {
+                    bx: [4]u32;
+                    cu_ldg_u32x4(x_bf16_u32, tka * x_stride4 + (sb * 4 + p_ld) * 8 + sub8, bx[..]);
+                    sm_b[thread * 17 + p_ld * 4 + 0] = bx[0]; sm_b[thread * 17 + p_ld * 4 + 1] = bx[1];
+                    sm_b[thread * 17 + p_ld * 4 + 2] = bx[2]; sm_b[thread * 17 + p_ld * 4 + 3] = bx[3];
+                } else {
+                    sm_b[thread * 17 + p_ld * 4 + 0] = 0; sm_b[thread * 17 + p_ld * 4 + 1] = 0;
+                    sm_b[thread * 17 + p_ld * 4 + 2] = 0; sm_b[thread * 17 + p_ld * 4 + 3] = 0;
+                }
+            }
+            warp := thread >> 5;
+            lane := thread & 31;
+            g := lane >> 2;
+            mt := rt * 4 + warp;
+            rl := r0 + warp * 16 + g;
+            rh := rl + 8;
+            st_idx := mt * sb_cols + sb;
+            if rl < rows {
+                hl: [4]u32;
+                cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + g, hl[..]);
+                d_l[thread] = cu_f16_to_f32(hl[0] & 65535);
+                dm_l[thread] = cu_f16_to_f32(hl[0] >> 16);
+                h1_l[thread] = hl[1]; h2_l[thread] = hl[2]; h3_l[thread] = hl[3];
+            } else {
+                d_l[thread] = 0.0f32; dm_l[thread] = 0.0f32;
+                h1_l[thread] = 0; h2_l[thread] = 0; h3_l[thread] = 0;
+            }
+            if rh < rows {
+                hh: [4]u32;
+                cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + 8 + g, hh[..]);
+                d_h[thread] = cu_f16_to_f32(hh[0] & 65535);
+                dm_h[thread] = cu_f16_to_f32(hh[0] >> 16);
+                h1_h[thread] = hh[1]; h2_h[thread] = hh[2]; h3_h[thread] = hh[3];
+            } else {
+                d_h[thread] = 0.0f32; dm_h[thread] = 0.0f32;
+                h1_h[thread] = 0; h2_h[thread] = 0; h3_h[thread] = 0;
+            }
+            if mt < m_tiles16 {
+                qa: [4]u32; qb: [4]u32;
+                cu_ldg_cs_u32x4(w_qs_u32, (st_idx * 4 + 0) * 32 + lane, qa[..]);
+                cu_ldg_cs_u32x4(w_qs_u32, (st_idx * 4 + 1) * 32 + lane, qb[..]);
+                qwa0[thread] = qa[0]; qwa1[thread] = qa[1]; qwa2[thread] = qa[2]; qwa3[thread] = qa[3];
+                qwb0[thread] = qb[0]; qwb1[thread] = qb[1]; qwb2[thread] = qb[2]; qwb3[thread] = qb[3];
+            } else {
+                qwa0[thread] = 0; qwa1[thread] = 0; qwa2[thread] = 0; qwa3[thread] = 0;
+                qwb0[thread] = 0; qwb1[thread] = 0; qwb2[thread] = 0; qwb3[thread] = 0;
+            }
+        }
+
+        for hp: 0..<2 {
+            pa := hp * 2;
+            pb := pa + 1;
+
+            for thread: 0..<GL_NT128 {
+                warp := thread >> 5;
+                lane := thread & 31;
+                g := lane >> 2;
+                t := lane & 3;
+                mt := rt * 4 + warp;
+                ql0 := qwa0[thread]; qh0 := qwa1[thread]; ql1 := qwa2[thread]; qh1 := qwa3[thread];
+                if hp == 0 && mt < m_tiles16 {
+                    qn: [4]u32;
+                    cu_ldg_cs_u32x4(w_qs_u32, ((mt * sb_cols + sb) * 4 + 2) * 32 + lane, qn[..]);
+                    qwa0[thread] = qn[0]; qwa1[thread] = qn[1]; qwa2[thread] = qn[2]; qwa3[thread] = qn[3];
+                }
+                ib0 := pa * 2; ib1 := ib0 + 1;
+                h3l := ifx ib0 < 4 then 0 else h3_l[thread];
+                h3h := ifx ib0 < 4 then 0 else h3_h[thread];
+                sml0 := gl_q4k_sc_mb_hdr(ib0, h1_l[thread], h2_l[thread], h3l);
+                smh0 := gl_q4k_sc_mb_hdr(ib0, h1_h[thread], h2_h[thread], h3h);
+                sml1 := gl_q4k_sc_mb_hdr(ib1, h1_l[thread], h2_l[thread], h3l);
+                smh1 := gl_q4k_sc_mb_hdr(ib1, h1_h[thread], h2_h[thread], h3h);
+                dll0 := d_l[thread] * f32(sml0 & 255); mll0 := -dm_l[thread] * f32(sml0 >> 8);
+                dlh0 := d_h[thread] * f32(smh0 & 255); mlh0 := -dm_h[thread] * f32(smh0 >> 8);
+                dll1 := d_l[thread] * f32(sml1 & 255); mll1 := -dm_l[thread] * f32(sml1 >> 8);
+                dlh1 := d_h[thread] * f32(smh1 & 255); mlh1 := -dm_h[thread] * f32(smh1 >> 8);
+
+                fa0[thread * 4 + 0] = gl_deq2_q4ks(ql0, 0,  dll0, mll0); fa0[thread * 4 + 1] = gl_deq2_q4ks(qh0, 0,  dlh0, mlh0);
+                fa0[thread * 4 + 2] = gl_deq2_q4ks(ql0, 8,  dll0, mll0); fa0[thread * 4 + 3] = gl_deq2_q4ks(qh0, 8,  dlh0, mlh0);
+                fa1[thread * 4 + 0] = gl_deq2_q4ks(ql0, 16, dll0, mll0); fa1[thread * 4 + 1] = gl_deq2_q4ks(qh0, 16, dlh0, mlh0);
+                fa1[thread * 4 + 2] = gl_deq2_q4ks(ql0, 24, dll0, mll0); fa1[thread * 4 + 3] = gl_deq2_q4ks(qh0, 24, dlh0, mlh0);
+
+                fa2[thread * 4 + 0] = gl_deq2_q4ks(ql1, 0,  dll1, mll1); fa2[thread * 4 + 1] = gl_deq2_q4ks(qh1, 0,  dlh1, mlh1);
+                fa2[thread * 4 + 2] = gl_deq2_q4ks(ql1, 8,  dll1, mll1); fa2[thread * 4 + 3] = gl_deq2_q4ks(qh1, 8,  dlh1, mlh1);
+                fa3[thread * 4 + 0] = gl_deq2_q4ks(ql1, 16, dll1, mll1); fa3[thread * 4 + 1] = gl_deq2_q4ks(qh1, 16, dlh1, mlh1);
+                fa3[thread * 4 + 2] = gl_deq2_q4ks(ql1, 24, dll1, mll1); fa3[thread * 4 + 3] = gl_deq2_q4ks(qh1, 24, dlh1, mlh1);
+
+                bo0 := (g * 8) * 17 + pa * 4 + t;
+                bo1 := bo0 + 1088;
+                fb0a[thread * 2 + 0] = sm_b[bo0 + 0];   fb0a[thread * 2 + 1] = sm_b[bo0 + 17];
+                fb1a[thread * 2 + 0] = sm_b[bo0 + 34];  fb1a[thread * 2 + 1] = sm_b[bo0 + 51];
+                fb2a[thread * 2 + 0] = sm_b[bo0 + 68];  fb2a[thread * 2 + 1] = sm_b[bo0 + 85];
+                fb3a[thread * 2 + 0] = sm_b[bo0 + 102]; fb3a[thread * 2 + 1] = sm_b[bo0 + 119];
+
+                fb0b[thread * 2 + 0] = sm_b[bo1 + 0];   fb0b[thread * 2 + 1] = sm_b[bo1 + 17];
+                fb1b[thread * 2 + 0] = sm_b[bo1 + 34];  fb1b[thread * 2 + 1] = sm_b[bo1 + 51];
+                fb2b[thread * 2 + 0] = sm_b[bo1 + 68];  fb2b[thread * 2 + 1] = sm_b[bo1 + 85];
+                fb3b[thread * 2 + 0] = sm_b[bo1 + 102]; fb3b[thread * 2 + 1] = sm_b[bo1 + 119];
+            }
+            cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa2[..], fb2a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa3[..], fb3a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa0[..], fb0b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa2[..], fb2b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa3[..], fb3b[..], fc1[..]);
+
+            for thread: 0..<GL_NT128 {
+                warp := thread >> 5;
+                lane := thread & 31;
+                g := lane >> 2;
+                t := lane & 3;
+                mt := rt * 4 + warp;
+                ql0 := qwb0[thread]; qh0 := qwb1[thread]; ql1 := qwb2[thread]; qh1 := qwb3[thread];
+                if hp == 0 && mt < m_tiles16 {
+                    qn: [4]u32;
+                    cu_ldg_cs_u32x4(w_qs_u32, ((mt * sb_cols + sb) * 4 + 3) * 32 + lane, qn[..]);
+                    qwb0[thread] = qn[0]; qwb1[thread] = qn[1]; qwb2[thread] = qn[2]; qwb3[thread] = qn[3];
+                }
+                ib0 := pb * 2; ib1 := ib0 + 1;
+                h3l := ifx ib0 < 4 then 0 else h3_l[thread];
+                h3h := ifx ib0 < 4 then 0 else h3_h[thread];
+                sml0 := gl_q4k_sc_mb_hdr(ib0, h1_l[thread], h2_l[thread], h3l);
+                smh0 := gl_q4k_sc_mb_hdr(ib0, h1_h[thread], h2_h[thread], h3h);
+                sml1 := gl_q4k_sc_mb_hdr(ib1, h1_l[thread], h2_l[thread], h3l);
+                smh1 := gl_q4k_sc_mb_hdr(ib1, h1_h[thread], h2_h[thread], h3h);
+                dll0 := d_l[thread] * f32(sml0 & 255); mll0 := -dm_l[thread] * f32(sml0 >> 8);
+                dlh0 := d_h[thread] * f32(smh0 & 255); mlh0 := -dm_h[thread] * f32(smh0 >> 8);
+                dll1 := d_l[thread] * f32(sml1 & 255); mll1 := -dm_l[thread] * f32(sml1 >> 8);
+                dlh1 := d_h[thread] * f32(smh1 & 255); mlh1 := -dm_h[thread] * f32(smh1 >> 8);
+
+                fa0[thread * 4 + 0] = gl_deq2_q4ks(ql0, 0,  dll0, mll0); fa0[thread * 4 + 1] = gl_deq2_q4ks(qh0, 0,  dlh0, mlh0);
+                fa0[thread * 4 + 2] = gl_deq2_q4ks(ql0, 8,  dll0, mll0); fa0[thread * 4 + 3] = gl_deq2_q4ks(qh0, 8,  dlh0, mlh0);
+                fa1[thread * 4 + 0] = gl_deq2_q4ks(ql0, 16, dll0, mll0); fa1[thread * 4 + 1] = gl_deq2_q4ks(qh0, 16, dlh0, mlh0);
+                fa1[thread * 4 + 2] = gl_deq2_q4ks(ql0, 24, dll0, mll0); fa1[thread * 4 + 3] = gl_deq2_q4ks(qh0, 24, dlh0, mlh0);
+
+                fa2[thread * 4 + 0] = gl_deq2_q4ks(ql1, 0,  dll1, mll1); fa2[thread * 4 + 1] = gl_deq2_q4ks(qh1, 0,  dlh1, mlh1);
+                fa2[thread * 4 + 2] = gl_deq2_q4ks(ql1, 8,  dll1, mll1); fa2[thread * 4 + 3] = gl_deq2_q4ks(qh1, 8,  dlh1, mlh1);
+                fa3[thread * 4 + 0] = gl_deq2_q4ks(ql1, 16, dll1, mll1); fa3[thread * 4 + 1] = gl_deq2_q4ks(qh1, 16, dlh1, mlh1);
+                fa3[thread * 4 + 2] = gl_deq2_q4ks(ql1, 24, dll1, mll1); fa3[thread * 4 + 3] = gl_deq2_q4ks(qh1, 24, dlh1, mlh1);
+
+                bo0 := (g * 8) * 17 + pb * 4 + t;
+                bo1 := bo0 + 1088;
+                fb0a[thread * 2 + 0] = sm_b[bo0 + 0];   fb0a[thread * 2 + 1] = sm_b[bo0 + 17];
+                fb1a[thread * 2 + 0] = sm_b[bo0 + 34];  fb1a[thread * 2 + 1] = sm_b[bo0 + 51];
+                fb2a[thread * 2 + 0] = sm_b[bo0 + 68];  fb2a[thread * 2 + 1] = sm_b[bo0 + 85];
+                fb3a[thread * 2 + 0] = sm_b[bo0 + 102]; fb3a[thread * 2 + 1] = sm_b[bo0 + 119];
+
+                fb0b[thread * 2 + 0] = sm_b[bo1 + 0];   fb0b[thread * 2 + 1] = sm_b[bo1 + 17];
+                fb1b[thread * 2 + 0] = sm_b[bo1 + 34];  fb1b[thread * 2 + 1] = sm_b[bo1 + 51];
+                fb2b[thread * 2 + 0] = sm_b[bo1 + 68];  fb2b[thread * 2 + 1] = sm_b[bo1 + 85];
+                fb3b[thread * 2 + 0] = sm_b[bo1 + 102]; fb3b[thread * 2 + 1] = sm_b[bo1 + 119];
+            }
+            cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa2[..], fb2a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa3[..], fb3a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa0[..], fb0b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa2[..], fb2b[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa3[..], fb3b[..], fc1[..]);
+        }
+    }
+
+    for thread: 0..<GL_NT128 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        g := lane >> 2;
+        t := lane & 3;
+        rl := r0 + warp * 16 + g;
+        rh := rl + 8;
+        tk_b := t0 + t * 2;
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 0, n_tok, fc0[thread * 4 + 0], fc0[thread * 4 + 1], fc0[thread * 4 + 2], fc0[thread * 4 + 3], out_f32);
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 8, n_tok, fc1[thread * 4 + 0], fc1[thread * 4 + 1], fc1[thread * 4 + 2], fc1[thread * 4 + 3], out_f32);
+    }
+}
+
+// `4.50 bpw` `Q4KS` (`m16k256`) Barrier-Fused Zero-`sm_a`, L2-Reuse (`rt`-major) Prefill GEMM (`BM = 64 x BN = 64`, `10 KiB` smem, `16` barriers/256-col!).
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 63) / 64), threads = 256
+gl_mma_q4ks_64x64 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_qs_u32: []u32, w_hdr_u32: []u32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_mma_q4ks_64x64, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    sm_b:  [2560]u32 = ---;
+    d_l:   [256]f32  = ---; dm_l: [256]f32 = ---;
+    h1_l:  [256]u32  = ---; h2_l: [256]u32 = ---; h3_l: [256]u32 = ---;
+    d_h:   [256]f32  = ---; dm_h: [256]f32 = ---;
+    h1_h:  [256]u32  = ---; h2_h: [256]u32 = ---; h3_h: [256]u32 = ---;
+    qw0:   [256]u32  = ---; qw1:  [256]u32 = ---; qw2:  [256]u32 = ---; qw3: [256]u32 = ---;
+    fa0:   [1024]u32 = ---; fa1:  [1024]u32 = ---;
+    fb0a:  [512]u32  = ---; fb0b: [512]u32  = ---;
+    fb1a:  [512]u32  = ---; fb1b: [512]u32  = ---;
+    fb2a:  [512]u32  = ---; fb2b: [512]u32  = ---;
+    fb3a:  [512]u32  = ---; fb3b: [512]u32  = ---;
+    fc0:   [1024]f32 = ---; fc1:  [1024]f32 = ---;
+    fc2:   [1024]f32 = ---; fc3:  [1024]f32 = ---;
+
+    if rows <= 0 || cols <= 0 || n_tok <= 0 { return; }
+    ttiles := (n_tok + 63) >> 6;
+    tt := item % ttiles;
+    rt := item / ttiles;
+    r0 := rt * 64;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tok { return; }
+    m_tiles16 := (rows + 15) >> 4;
+    sb_cols := cols >> 8;
+    x_stride4 := cols >> 3;
+
+    for thread: 0..<GL_NT256 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32; fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+        fc1[thread * 4 + 0] = 0.0f32; fc1[thread * 4 + 1] = 0.0f32; fc1[thread * 4 + 2] = 0.0f32; fc1[thread * 4 + 3] = 0.0f32;
+        fc2[thread * 4 + 0] = 0.0f32; fc2[thread * 4 + 1] = 0.0f32; fc2[thread * 4 + 2] = 0.0f32; fc2[thread * 4 + 3] = 0.0f32;
+        fc3[thread * 4 + 0] = 0.0f32; fc3[thread * 4 + 1] = 0.0f32; fc3[thread * 4 + 2] = 0.0f32; fc3[thread * 4 + 3] = 0.0f32;
+    }
+
+    for sb: 0..<sb_cols {
+        for p: 0..<4 {
+            for thread: 0..<GL_NT256 {
+                for u: 0..<2 {
+                    q_lin := thread * 2 + u;
+                    tk_loc := q_lin >> 3;
+                    q8 := q_lin & 7;
+                    tka := t0 + tk_loc;
+                    if tka < n_tok {
+                        bx: [4]u32;
+                        cu_ldg_u32x4(x_bf16_u32, tka * x_stride4 + (sb * 4 + p) * 8 + q8, bx[..]);
+                        sm_b[thread * 10 + u * 5 + 0] = bx[0]; sm_b[thread * 10 + u * 5 + 1] = bx[1];
+                        sm_b[thread * 10 + u * 5 + 2] = bx[2]; sm_b[thread * 10 + u * 5 + 3] = bx[3];
+                    } else {
+                        sm_b[thread * 10 + u * 5 + 0] = 0; sm_b[thread * 10 + u * 5 + 1] = 0;
+                        sm_b[thread * 10 + u * 5 + 2] = 0; sm_b[thread * 10 + u * 5 + 3] = 0;
+                    }
+                }
+                warp := thread >> 5;
+                lane := thread & 31;
+                warp_m := warp & 3;
+                mt := rt * 4 + warp_m;
+                st_idx := mt * sb_cols + sb;
+                if p == 0 {
+                    g := lane >> 2;
+                    rl := r0 + warp_m * 16 + g;
+                    rh := rl + 8;
+                    if rl < rows {
+                        hl: [4]u32;
+                        cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + g, hl[..]);
+                        d_l[thread] = cu_f16_to_f32(hl[0] & 65535);
+                        dm_l[thread] = cu_f16_to_f32(hl[0] >> 16);
+                        h1_l[thread] = hl[1]; h2_l[thread] = hl[2]; h3_l[thread] = hl[3];
+                    } else {
+                        d_l[thread] = 0.0f32; dm_l[thread] = 0.0f32;
+                        h1_l[thread] = 0; h2_l[thread] = 0; h3_l[thread] = 0;
+                    }
+                    if rh < rows {
+                        hh: [4]u32;
+                        cu_ldg_cs_u32x4(w_hdr_u32, st_idx * 16 + 8 + g, hh[..]);
+                        d_h[thread] = cu_f16_to_f32(hh[0] & 65535);
+                        dm_h[thread] = cu_f16_to_f32(hh[0] >> 16);
+                        h1_h[thread] = hh[1]; h2_h[thread] = hh[2]; h3_h[thread] = hh[3];
+                    } else {
+                        d_h[thread] = 0.0f32; dm_h[thread] = 0.0f32;
+                        h1_h[thread] = 0; h2_h[thread] = 0; h3_h[thread] = 0;
+                    }
+                }
+                if mt < m_tiles16 {
+                    qw: [4]u32;
+                    cu_ldg_cs_u32x4(w_qs_u32, (st_idx * 4 + p) * 32 + lane, qw[..]);
+                    qw0[thread] = qw[0]; qw1[thread] = qw[1]; qw2[thread] = qw[2]; qw3[thread] = qw[3];
+                } else {
+                    qw0[thread] = 0; qw1[thread] = 0; qw2[thread] = 0; qw3[thread] = 0;
+                }
+            }
+
+            for sub: 0..<2 {
+                ib := p * 2 + sub;
+                for thread: 0..<GL_NT256 {
+                    warp := thread >> 5;
+                    lane := thread & 31;
+                    warp_n := warp >> 2;
+                    g := lane >> 2;
+                    t := lane & 3;
+                    ql := ifx sub == 0 then qw0[thread] else qw2[thread];
+                    qh := ifx sub == 0 then qw1[thread] else qw3[thread];
+                    sml := gl_q4k_sc_mb_hdr(ib, h1_l[thread], h2_l[thread], ifx ib < 4 then 0 else h3_l[thread]);
+                    smh := gl_q4k_sc_mb_hdr(ib, h1_h[thread], h2_h[thread], ifx ib < 4 then 0 else h3_h[thread]);
+                    dll := d_l[thread] * f32(sml & 255); mll := -dm_l[thread] * f32(sml >> 8);
+                    dlh := d_h[thread] * f32(smh & 255); mlh := -dm_h[thread] * f32(smh >> 8);
+
+                    fa0[thread * 4 + 0] = gl_deq2_q4ks(ql, 0,  dll, mll); fa0[thread * 4 + 1] = gl_deq2_q4ks(qh, 0,  dlh, mlh);
+                    fa0[thread * 4 + 2] = gl_deq2_q4ks(ql, 8,  dll, mll); fa0[thread * 4 + 3] = gl_deq2_q4ks(qh, 8,  dlh, mlh);
+                    fa1[thread * 4 + 0] = gl_deq2_q4ks(ql, 16, dll, mll); fa1[thread * 4 + 1] = gl_deq2_q4ks(qh, 16, dlh, mlh);
+                    fa1[thread * 4 + 2] = gl_deq2_q4ks(ql, 24, dll, mll); fa1[thread * 4 + 3] = gl_deq2_q4ks(qh, 24, dlh, mlh);
+
+                    bo0 := (warp_n * 32 + g) * 40 + sub * 20 + t;
+                    bo1 := bo0 + 320;
+                    bo2 := bo0 + 640;
+                    bo3 := bo0 + 960;
+                    fb0a[thread * 2 + 0] = sm_b[bo0 + 0];  fb0a[thread * 2 + 1] = sm_b[bo0 + 5];
+                    fb0b[thread * 2 + 0] = sm_b[bo0 + 10]; fb0b[thread * 2 + 1] = sm_b[bo0 + 15];
+                    fb1a[thread * 2 + 0] = sm_b[bo1 + 0];  fb1a[thread * 2 + 1] = sm_b[bo1 + 5];
+                    fb1b[thread * 2 + 0] = sm_b[bo1 + 10]; fb1b[thread * 2 + 1] = sm_b[bo1 + 15];
+                    fb2a[thread * 2 + 0] = sm_b[bo2 + 0];  fb2a[thread * 2 + 1] = sm_b[bo2 + 5];
+                    fb2b[thread * 2 + 0] = sm_b[bo2 + 10]; fb2b[thread * 2 + 1] = sm_b[bo2 + 15];
+                    fb3a[thread * 2 + 0] = sm_b[bo3 + 0];  fb3a[thread * 2 + 1] = sm_b[bo3 + 5];
+                    fb3b[thread * 2 + 0] = sm_b[bo3 + 10]; fb3b[thread * 2 + 1] = sm_b[bo3 + 15];
+                }
+                cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+                cu_mma_bf16_16x8x16(fa1[..], fb0b[..], fc0[..]);
+                cu_mma_bf16_16x8x16(fa0[..], fb1a[..], fc1[..]);
+                cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+                cu_mma_bf16_16x8x16(fa0[..], fb2a[..], fc2[..]);
+                cu_mma_bf16_16x8x16(fa1[..], fb2b[..], fc2[..]);
+                cu_mma_bf16_16x8x16(fa0[..], fb3a[..], fc3[..]);
+                cu_mma_bf16_16x8x16(fa1[..], fb3b[..], fc3[..]);
+            }
+        }
+    }
+
+    for thread: 0..<GL_NT256 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        warp_m := warp & 3;
+        warp_n := warp >> 2;
+        g := lane >> 2;
+        t := lane & 3;
+        rl := r0 + warp_m * 16 + g;
+        rh := rl + 8;
+        tk_b := t0 + warp_n * 32 + t * 2;
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 0,  n_tok, fc0[thread * 4 + 0], fc0[thread * 4 + 1], fc0[thread * 4 + 2], fc0[thread * 4 + 3], out_f32);
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 8,  n_tok, fc1[thread * 4 + 0], fc1[thread * 4 + 1], fc1[thread * 4 + 2], fc1[thread * 4 + 3], out_f32);
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 16, n_tok, fc2[thread * 4 + 0], fc2[thread * 4 + 1], fc2[thread * 4 + 2], fc2[thread * 4 + 3], out_f32);
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 24, n_tok, fc3[thread * 4 + 0], fc3[thread * 4 + 1], fc3[thread * 4 + 2], fc3[thread * 4 + 3], out_f32);
+    }
+}
+
 // ---- 6. BF16 Projections for DFlash-2 (`attn_conv_proj`, `ffn_conv_proj`, `selector_hidden`) ----
 // pc_launch_warps: warps = rows, block = 128 (`T = 1` BF16 GEMV)
 gl_gemv_bf16 :: (
@@ -1354,7 +2194,10 @@ gl_qknorm_rope_kv :: (
     k_cache_bf16: []u16, v_cache_bf16: []u16
 ) #export_c #effects(all) {
     sh_h: [512]f32 = ---;
+    sh_kh: [512]f32 = ---;
+    sh_vk: [512]f32 = ---;
     sh_inv: [4]f32 = ---;
+    sh_qsc: [32]u32 = ---;
     tot_h := n_head + n_head_kv;
     tot_items := n_tok * tot_h;
 
@@ -1435,11 +2278,11 @@ gl_qknorm_rope_kv :: (
 
             if rope_mode == 1 {
                 ang0 := f32(pos) * exp(-log(rope_theta) * (f32(d0) * (1.0f32 / 128.0f32)));
-                c0 := cos(ang0); s0 := sin(ang0);
+                c0 := gl_cos_fast(ang0); s0 := gl_sin_fast(ang0);
                 r0 := v0 * c0 - v1 * s0;
                 r1 := v0 * s0 + v1 * c0;
                 ang1 := f32(pos) * exp(-log(rope_theta) * (f32(d0 + 2) * (1.0f32 / 128.0f32)));
-                c1 := cos(ang1); s1 := sin(ang1);
+                c1 := gl_cos_fast(ang1); s1 := gl_sin_fast(ang1);
                 r2 := v2 * c1 - v3 * s1;
                 r3 := v2 * s1 + v3 * c1;
                 v0 = r0; v1 = r1; v2 = r2; v3 = r3;
@@ -1455,19 +2298,25 @@ gl_qknorm_rope_kv :: (
                 a2 := f32(pos) * exp(-log(rope_theta) * (f32(pair_base + 2) * (1.0f32 / 64.0f32)));
                 a3 := f32(pos) * exp(-log(rope_theta) * (f32(pair_base + 3) * (1.0f32 / 64.0f32)));
                 if lane < 16 {
-                    v0 = v0 * cos(a0) - p0 * sin(a0);
-                    v1 = v1 * cos(a1) - p1 * sin(a1);
-                    v2 = v2 * cos(a2) - p2 * sin(a2);
-                    v3 = v3 * cos(a3) - p3 * sin(a3);
+                    v0 = v0 * gl_cos_fast(a0) - p0 * gl_sin_fast(a0);
+                    v1 = v1 * gl_cos_fast(a1) - p1 * gl_sin_fast(a1);
+                    v2 = v2 * gl_cos_fast(a2) - p2 * gl_sin_fast(a2);
+                    v3 = v3 * gl_cos_fast(a3) - p3 * gl_sin_fast(a3);
                 } else {
-                    v0 = p0 * sin(a0) + v0 * cos(a0);
-                    v1 = p1 * sin(a1) + v1 * cos(a1);
-                    v2 = p2 * sin(a2) + v2 * cos(a2);
-                    v3 = p3 * sin(a3) + v3 * cos(a3);
+                    v0 = p0 * gl_sin_fast(a0) + v0 * gl_cos_fast(a0);
+                    v1 = p1 * gl_sin_fast(a1) + v1 * gl_cos_fast(a1);
+                    v2 = p2 * gl_sin_fast(a2) + v2 * gl_cos_fast(a2);
+                    v3 = p3 * gl_sin_fast(a3) + v3 * gl_cos_fast(a3);
                 }
             }
 
-            if is_k == 0 && n_head > 0 {
+            if is_k != 0 && store_kv >= 2 {
+                vb_s := t * qkv_stride + v_off + kh * 128 + d0;
+                sh_kh[thread * 4 + 0] = v0;            sh_kh[thread * 4 + 1] = v1;
+                sh_kh[thread * 4 + 2] = v2;            sh_kh[thread * 4 + 3] = v3;
+                sh_vk[thread * 4 + 0] = qkv_in[vb_s + 0]; sh_vk[thread * 4 + 1] = qkv_in[vb_s + 1];
+                sh_vk[thread * 4 + 2] = qkv_in[vb_s + 2]; sh_vk[thread * 4 + 3] = qkv_in[vb_s + 3];
+            } else if is_k == 0 && n_head > 0 {
                 gqa := n_head / n_head_kv;
                 kv_q := h_idx / gqa;
                 sub_q := h_idx - kv_q * gqa;
@@ -1480,7 +2329,7 @@ gl_qknorm_rope_kv :: (
                 vb_src := t * qkv_stride + v_off + kh * 128 + d0;
                 vv0 := qkv_in[vb_src + 0]; vv1 := qkv_in[vb_src + 1];
                 vv2 := qkv_in[vb_src + 2]; vv3 := qkv_in[vb_src + 3];
-                if store_kv != 0 {
+                if store_kv == 1 {
                     cb := slot * kv_stride + kh * 128 + d0;
                     k_cache_bf16[cb + 0] = gl_to_bf16(v0);
                     k_cache_bf16[cb + 1] = gl_to_bf16(v1);
@@ -1504,6 +2353,143 @@ gl_qknorm_rope_kv :: (
             }
         }
     }
+
+    if store_kv == 2 {
+        // Hybrid NVFP4 1x16 unit-scale Global KV store: 36 u16/head (32 u16 E2M1 + 4 u16 UE4M3 scales)
+        for thread: 0..<GL_NT128 {
+            if thread < 32 {
+                sub := thread >> 3;
+                blk := thread & 7;
+                hi := item * 4 + sub;
+                ksb: u32 = 0; vsb: u32 = 0;
+                if hi < tot_items && (hi % tot_h) >= n_head {
+                    kmx: f32 = 0.0f32; vmx: f32 = 0.0f32;
+                    sb := sub * 128 + blk * 16;
+                    for j: 0..<16 {
+                        ak := abs(sh_kh[sb + j]); if ak > kmx { kmx = ak; }
+                        av := abs(sh_vk[sb + j]); if av > vmx { vmx = av; }
+                    }
+                    ksb = gl_to_nvfp4_ue4m3(kmx * (1.0f32 / 6.0f32));
+                    vsb = gl_to_nvfp4_ue4m3(vmx * (1.0f32 / 6.0f32));
+                }
+                sh_qsc[thread] = ksb | (vsb << 8);
+            }
+        }
+        for thread: 0..<GL_NT128 {
+            sub := thread >> 5;
+            lane := thread & 31;
+            hi := item * 4 + sub;
+            if hi < tot_items {
+                t := hi / tot_h;
+                h_idx := hi - t * tot_h;
+                if h_idx >= n_head {
+                    kh := h_idx - n_head;
+                    pos := pos0 + t;
+                    slot := ifx is_swa > 0 then (pos % kv_cap) else pos;
+                    cb := (slot * n_head_kv + kh) * 36;
+                    blk := lane >> 2;
+                    kvs := sh_qsc[sub * 8 + blk];
+                    ksc := gl_nvfp4_ue4m3(kvs & 255);
+                    vsc := gl_nvfp4_ue4m3((kvs >> 8) & 255);
+                    kinv := ifx ksc > 0.0f32 then (1.0f32 / ksc) else 0.0f32;
+                    vinv := ifx vsc > 0.0f32 then (1.0f32 / vsc) else 0.0f32;
+                    hb := sub * 128 + lane * 4;
+                    kq := gl_to_nvfp4_e2m1(sh_kh[hb + 0] * kinv) |
+                          (gl_to_nvfp4_e2m1(sh_kh[hb + 1] * kinv) << 4) |
+                          (gl_to_nvfp4_e2m1(sh_kh[hb + 2] * kinv) << 8) |
+                          (gl_to_nvfp4_e2m1(sh_kh[hb + 3] * kinv) << 12);
+                    vq := gl_to_nvfp4_e2m1(sh_vk[hb + 0] * vinv) |
+                          (gl_to_nvfp4_e2m1(sh_vk[hb + 1] * vinv) << 4) |
+                          (gl_to_nvfp4_e2m1(sh_vk[hb + 2] * vinv) << 8) |
+                          (gl_to_nvfp4_e2m1(sh_vk[hb + 3] * vinv) << 12);
+                    k_cache_bf16[cb + lane] = cast(u16)kq;
+                    v_cache_bf16[cb + lane] = cast(u16)vq;
+                    if lane < 4 {
+                        s0 := sh_qsc[sub * 8 + lane * 2 + 0];
+                        s1 := sh_qsc[sub * 8 + lane * 2 + 1];
+                        k_cache_bf16[cb + 32 + lane] = cast(u16)((s0 & 255) | ((s1 & 255) << 8));
+                        v_cache_bf16[cb + 32 + lane] = cast(u16)(((s0 >> 8) & 255) | (((s1 >> 8) & 255) << 8));
+                    }
+                }
+            }
+        }
+    } else if store_kv == 3 {
+        // Hybrid fractional_q4 (gs=32) Global KV store: 40 u16/head (32 u16 uint4 + 4*(fp16 scale, fp16 offset))
+        for thread: 0..<GL_NT128 {
+            if thread < 16 {
+                sub := thread >> 2;
+                g4  := thread & 3;
+                hi  := item * 4 + sub;
+                kso: u32 = 0; vso: u32 = 0;
+                if hi < tot_items && (hi % tot_h) >= n_head {
+                    sb := sub * 128 + g4 * 32;
+                    klo := sh_kh[sb]; khi := klo;
+                    vlo := sh_vk[sb]; vhi := vlo;
+                    for j: 1..<32 {
+                        kv := sh_kh[sb + j]; if kv < klo { klo = kv; } if kv > khi { khi = kv; }
+                        vv := sh_vk[sb + j]; if vv < vlo { vlo = vv; } if vv > vhi { vhi = vv; }
+                    }
+                    kspan := ifx khi > klo then (khi - klo) else abs(khi);
+                    vspan := ifx vhi > vlo then (vhi - vlo) else abs(vhi);
+                    ksc_r := kspan * (1.0f32 / 15.0f32);
+                    vsc_r := vspan * (1.0f32 / 15.0f32);
+                    ksc_h := gl_to_f16(ifx ksc_r > 5.9604645e-8f32 then ksc_r else 5.9604645e-8f32);
+                    vsc_h := gl_to_f16(ifx vsc_r > 5.9604645e-8f32 then vsc_r else 5.9604645e-8f32);
+                    ksc := gl_fp16(ksc_h);
+                    vsc := gl_fp16(vsc_h);
+                    ko_r := ifx ksc > 0.0f32 then (klo / ksc) else 0.0f32;
+                    vo_r := ifx vsc > 0.0f32 then (vlo / vsc) else 0.0f32;
+                    ko_c := ifx ko_r > 65504.0f32 then 65504.0f32 else ifx ko_r < -65504.0f32 then -65504.0f32 else ko_r;
+                    vo_c := ifx vo_r > 65504.0f32 then 65504.0f32 else ifx vo_r < -65504.0f32 then -65504.0f32 else vo_r;
+                    kso = cast(u32)ksc_h | (cast(u32)gl_to_f16(ko_c) << 16);
+                    vso = cast(u32)vsc_h | (cast(u32)gl_to_f16(vo_c) << 16);
+                }
+                sh_qsc[thread * 2 + 0] = kso;
+                sh_qsc[thread * 2 + 1] = vso;
+            }
+        }
+        for thread: 0..<GL_NT128 {
+            sub := thread >> 5;
+            lane := thread & 31;
+            hi := item * 4 + sub;
+            if hi < tot_items {
+                t := hi / tot_h;
+                h_idx := hi - t * tot_h;
+                if h_idx >= n_head {
+                    kh := h_idx - n_head;
+                    pos := pos0 + t;
+                    slot := ifx is_swa > 0 then (pos % kv_cap) else pos;
+                    cb := (slot * n_head_kv + kh) * 40;
+                    g4 := lane >> 3;
+                    kso := sh_qsc[(sub * 4 + g4) * 2 + 0];
+                    vso := sh_qsc[(sub * 4 + g4) * 2 + 1];
+                    ksc := cu_f16_to_f32(kso & 65535); koff := cu_f16_to_f32(kso >> 16);
+                    vsc := cu_f16_to_f32(vso & 65535); voff := cu_f16_to_f32(vso >> 16);
+                    kinv := ifx ksc > 0.0f32 then (1.0f32 / ksc) else 0.0f32;
+                    vinv := ifx vsc > 0.0f32 then (1.0f32 / vsc) else 0.0f32;
+                    hb := sub * 128 + lane * 4;
+                    kq := gl_rtne_u4(sh_kh[hb + 0] * kinv - koff) |
+                          (gl_rtne_u4(sh_kh[hb + 1] * kinv - koff) << 4) |
+                          (gl_rtne_u4(sh_kh[hb + 2] * kinv - koff) << 8) |
+                          (gl_rtne_u4(sh_kh[hb + 3] * kinv - koff) << 12);
+                    vq := gl_rtne_u4(sh_vk[hb + 0] * vinv - voff) |
+                          (gl_rtne_u4(sh_vk[hb + 1] * vinv - voff) << 4) |
+                          (gl_rtne_u4(sh_vk[hb + 2] * vinv - voff) << 8) |
+                          (gl_rtne_u4(sh_vk[hb + 3] * vinv - voff) << 12);
+                    k_cache_bf16[cb + lane] = cast(u16)kq;
+                    v_cache_bf16[cb + lane] = cast(u16)vq;
+                    if lane < 4 {
+                        ks_g := sh_qsc[(sub * 4 + lane) * 2 + 0];
+                        vs_g := sh_qsc[(sub * 4 + lane) * 2 + 1];
+                        k_cache_bf16[cb + 32 + lane * 2 + 0] = cast(u16)(ks_g & 65535);
+                        k_cache_bf16[cb + 32 + lane * 2 + 1] = cast(u16)(ks_g >> 16);
+                        v_cache_bf16[cb + 32 + lane * 2 + 0] = cast(u16)(vs_g & 65535);
+                        v_cache_bf16[cb + 32 + lane * 2 + 1] = cast(u16)(vs_g >> 16);
+                    }
+                }
+            }
+        }
+    }
 }
 
 gl_sraw_idx :: (r: int, col: int) -> int #effects(computes, traps) {
@@ -1520,11 +2506,11 @@ gl_sraw_idx :: (r: int, col: int) -> int #effects(computes, traps) {
 
 gl_out_pair :: (
     rl: int, rh: int, m_rows: int, tq0: int, kv_h: int,
-    d0: int, n_splits: int, sp: int, has_kv: int,
+    d0: int, n_splits: int, sp: int, has_kv: int, emit_bf16: int,
     qkv_stride: int, gate_off: int,
     l_rl: f32, l_rh: f32, m_rl: f32, m_rh: f32, write_ml: int,
     v0: f32, v1: f32, v2: f32, v3: f32,
-    gate_in: []f32, part_out: []f32, part_ml: []f32, out_f32: []f32
+    gate_in: []f32, part_out: []f32, part_ml: []f32, out_f32: []f32, x_bf16_u32: []u32
 ) #effects(all) {
     if rl < m_rows {
         tq := tq0 + (rl >> 4);
@@ -1533,8 +2519,14 @@ gl_out_pair :: (
             inv := ifx has_kv != 0 && l_rl > 0.0f32 then (1.0f32 / l_rl) else 0.0f32;
             gb := tq * qkv_stride + gate_off + hq * 128 + d0;
             ob := (tq * 32 + hq) * 128 + d0;
-            out_f32[ob + 0] = (ifx has_kv != 0 then v0 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 0]);
-            out_f32[ob + 1] = (ifx has_kv != 0 then v1 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 1]);
+            y0 := (ifx has_kv != 0 then v0 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 0]);
+            y1 := (ifx has_kv != 0 then v1 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 1]);
+            if emit_bf16 != 0 {
+                x_bf16_u32[ob >> 1] = gl_fast_pack2_bf16(y0, y1);
+            } else {
+                out_f32[ob + 0] = y0;
+                out_f32[ob + 1] = y1;
+            }
         } else {
             hi := tq * 32 + hq;
             ab := (hi * n_splits + sp) * 128 + d0;
@@ -1554,8 +2546,14 @@ gl_out_pair :: (
             inv := ifx has_kv != 0 && l_rh > 0.0f32 then (1.0f32 / l_rh) else 0.0f32;
             gb := tq * qkv_stride + gate_off + hq * 128 + d0;
             ob := (tq * 32 + hq) * 128 + d0;
-            out_f32[ob + 0] = (ifx has_kv != 0 then v2 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 0]);
-            out_f32[ob + 1] = (ifx has_kv != 0 then v3 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 1]);
+            y2 := (ifx has_kv != 0 then v2 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 0]);
+            y3 := (ifx has_kv != 0 then v3 else 0.0f32) * inv * gl_sigmoid(gate_in[gb + 1]);
+            if emit_bf16 != 0 {
+                x_bf16_u32[ob >> 1] = gl_fast_pack2_bf16(y2, y3);
+            } else {
+                out_f32[ob + 0] = y2;
+                out_f32[ob + 1] = y3;
+            }
         } else {
             hi := tq * 32 + hq;
             ab := (hi * n_splits + sp) * 128 + d0;
@@ -1574,9 +2572,9 @@ gl_out_pair :: (
 // pc_launch_groups: groups = ((n_tok + 1) / 2) * 2 * n_splits, threads = 128
 gl_attn_trunk_flash_cuda :: (
     item: int, n_tok: int, n_splits: int, qkv_stride: int, gate_off: int,
-    pos0: int, is_swa: int, swa_win: int, kv_cap: int,
+    pos0: int, is_swa: int, swa_win: int, kv_cap: int, emit_bf16: int,
     q_bf16: []u16, k_cache_bf16: []u16, v_cache_bf16: []u16, gate_in: []f32,
-    part_out: []f32, part_ml: []f32, out_f32: []f32
+    part_out: []f32, part_ml: []f32, out_f32: []f32, x_bf16_u32: []u32
 ) #export_c #effects(all) {
     sm_q: [2048]u32 = ---;
     sm_kv: [2176]u32 = ---;
@@ -1605,8 +2603,8 @@ gl_attn_trunk_flash_cuda :: (
         m_rows := ifx has_t1 != 0 then 32 else 16;
         pos_q0 := pos0 + tq0;
         pos_q1 := pos_q0 + has_t1;
-        kp_lo0 := ifx is_swa != 0 && pos_q0 >= swa_win then (pos_q0 - swa_win + 1) else 0;
-        kp_lo1 := ifx is_swa != 0 && pos_q1 >= swa_win then (pos_q1 - swa_win + 1) else 0;
+        kp_lo0 := ifx is_swa > 0 && pos_q0 >= swa_win then (pos_q0 - swa_win + 1) else 0;
+        kp_lo1 := ifx is_swa > 0 && pos_q1 >= swa_win then (pos_q1 - swa_win + 1) else 0;
 
         kt_first := kp_lo0 >> 5;
         kt_end := (pos_q1 >> 5) + 1;
@@ -1656,9 +2654,27 @@ gl_attn_trunk_flash_cuda :: (
                     c2 := idx2 & 63;
                     if kr < nk {
                         kp := k_base + kr;
-                        slot := ifx is_swa != 0 then (kp % kv_cap) else kp;
-                        kb := slot * 256 + kv_h * 128 + c2 * 2;
-                        sm_kv[thread * 16 + u] = cast(u32)k_cache_bf16[kb] | (cast(u32)k_cache_bf16[kb + 1] << 16);
+                        if is_swa == -1 {
+                            hb := (kp * 2 + kv_h) * 36;
+                            qw := cast(u32)k_cache_bf16[hb + (c2 >> 1)];
+                            np := (qw >> cast(u32)((c2 & 1) * 8)) & 255;
+                            blk16 := c2 >> 3;
+                            sw2 := cast(u32)k_cache_bf16[hb + 32 + (blk16 >> 1)];
+                            sc := gl_nvfp4_ue4m3((sw2 >> cast(u32)((blk16 & 1) * 8)) & 255);
+                            sm_kv[thread * 16 + u] = gl_fast_pack2_bf16(gl_nvfp4_e2m1(np & 15) * sc, gl_nvfp4_e2m1(np >> 4) * sc);
+                        } else if is_swa == -2 {
+                            hb := (kp * 2 + kv_h) * 40;
+                            qw := cast(u32)k_cache_bf16[hb + (c2 >> 1)];
+                            np := (qw >> cast(u32)((c2 & 1) * 8)) & 255;
+                            g4 := c2 >> 4;
+                            sc := cu_f16_to_f32(cast(u32)k_cache_bf16[hb + 32 + g4 * 2 + 0]);
+                            off := cu_f16_to_f32(cast(u32)k_cache_bf16[hb + 32 + g4 * 2 + 1]);
+                            sm_kv[thread * 16 + u] = gl_fast_pack2_bf16((f32(np & 15) + off) * sc, (f32(np >> 4) + off) * sc);
+                        } else {
+                            slot := ifx is_swa > 0 then (kp % kv_cap) else kp;
+                            kb := slot * 256 + kv_h * 128 + c2 * 2;
+                            sm_kv[thread * 16 + u] = cast(u32)k_cache_bf16[kb] | (cast(u32)k_cache_bf16[kb + 1] << 16);
+                        }
                     } else {
                         sm_kv[thread * 16 + u] = 0;
                     }
@@ -1775,13 +2791,49 @@ gl_attn_trunk_flash_cuda :: (
                     v0: u16 = 0; v1: u16 = 0;
                     if kr0 < nk {
                         kp0 := k_base + kr0;
-                        sl0 := ifx is_swa != 0 then (kp0 % kv_cap) else kp0;
-                        v0 = v_cache_bf16[sl0 * 256 + kv_h * 128 + thread];
+                        if is_swa == -1 {
+                            hb0 := (kp0 * 2 + kv_h) * 36;
+                            qw0 := cast(u32)v_cache_bf16[hb0 + (thread >> 2)];
+                            nib0 := (qw0 >> cast(u32)((thread & 3) * 4)) & 15;
+                            b16_0 := thread >> 4;
+                            sw0 := cast(u32)v_cache_bf16[hb0 + 32 + (b16_0 >> 1)];
+                            sc0 := gl_nvfp4_ue4m3((sw0 >> cast(u32)((b16_0 & 1) * 8)) & 255);
+                            v0 = gl_to_bf16(gl_nvfp4_e2m1(nib0) * sc0);
+                        } else if is_swa == -2 {
+                            hb0 := (kp0 * 2 + kv_h) * 40;
+                            qw0 := cast(u32)v_cache_bf16[hb0 + (thread >> 2)];
+                            nib0 := (qw0 >> cast(u32)((thread & 3) * 4)) & 15;
+                            g4_0 := thread >> 5;
+                            sc0 := cu_f16_to_f32(cast(u32)v_cache_bf16[hb0 + 32 + g4_0 * 2 + 0]);
+                            off0 := cu_f16_to_f32(cast(u32)v_cache_bf16[hb0 + 32 + g4_0 * 2 + 1]);
+                            v0 = gl_to_bf16((f32(nib0) + off0) * sc0);
+                        } else {
+                            sl0 := ifx is_swa > 0 then (kp0 % kv_cap) else kp0;
+                            v0 = v_cache_bf16[sl0 * 256 + kv_h * 128 + thread];
+                        }
                     }
                     if kr1 < nk {
                         kp1 := k_base + kr1;
-                        sl1 := ifx is_swa != 0 then (kp1 % kv_cap) else kp1;
-                        v1 = v_cache_bf16[sl1 * 256 + kv_h * 128 + thread];
+                        if is_swa == -1 {
+                            hb1 := (kp1 * 2 + kv_h) * 36;
+                            qw1 := cast(u32)v_cache_bf16[hb1 + (thread >> 2)];
+                            nib1 := (qw1 >> cast(u32)((thread & 3) * 4)) & 15;
+                            b16_1 := thread >> 4;
+                            sw1 := cast(u32)v_cache_bf16[hb1 + 32 + (b16_1 >> 1)];
+                            sc1 := gl_nvfp4_ue4m3((sw1 >> cast(u32)((b16_1 & 1) * 8)) & 255);
+                            v1 = gl_to_bf16(gl_nvfp4_e2m1(nib1) * sc1);
+                        } else if is_swa == -2 {
+                            hb1 := (kp1 * 2 + kv_h) * 40;
+                            qw1 := cast(u32)v_cache_bf16[hb1 + (thread >> 2)];
+                            nib1 := (qw1 >> cast(u32)((thread & 3) * 4)) & 15;
+                            g4_1 := thread >> 5;
+                            sc1 := cu_f16_to_f32(cast(u32)v_cache_bf16[hb1 + 32 + g4_1 * 2 + 0]);
+                            off1 := cu_f16_to_f32(cast(u32)v_cache_bf16[hb1 + 32 + g4_1 * 2 + 1]);
+                            v1 = gl_to_bf16((f32(nib1) + off1) * sc1);
+                        } else {
+                            sl1 := ifx is_swa > 0 then (kp1 % kv_cap) else kp1;
+                            v1 = v_cache_bf16[sl1 * 256 + kv_h * 128 + thread];
+                        }
                     }
                     sm_kv[thread * 17 + kp2] = cast(u32)v0 | (cast(u32)v1 << 16);
                 }
@@ -1831,23 +2883,24 @@ gl_attn_trunk_flash_cuda :: (
             l_rl := l_row[rl]; l_rh := l_row[rh];
             m_rl := m_row[rl]; m_rh := m_row[rh];
             w_ml := ifx warp_n == 0 && t == 0 then 1 else 0;
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 0,  n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, w_ml, fo0[thread * 4 + 0], fo0[thread * 4 + 1], fo0[thread * 4 + 2], fo0[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 8,  n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo1[thread * 4 + 0], fo1[thread * 4 + 1], fo1[thread * 4 + 2], fo1[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 16, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo2[thread * 4 + 0], fo2[thread * 4 + 1], fo2[thread * 4 + 2], fo2[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 24, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo3[thread * 4 + 0], fo3[thread * 4 + 1], fo3[thread * 4 + 2], fo3[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 32, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo4[thread * 4 + 0], fo4[thread * 4 + 1], fo4[thread * 4 + 2], fo4[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 40, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo5[thread * 4 + 0], fo5[thread * 4 + 1], fo5[thread * 4 + 2], fo5[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 48, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo6[thread * 4 + 0], fo6[thread * 4 + 1], fo6[thread * 4 + 2], fo6[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
-            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 56, n_splits, sp, has_kv, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo7[thread * 4 + 0], fo7[thread * 4 + 1], fo7[thread * 4 + 2], fo7[thread * 4 + 3], gate_in, part_out, part_ml, out_f32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 0,  n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, w_ml, fo0[thread * 4 + 0], fo0[thread * 4 + 1], fo0[thread * 4 + 2], fo0[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 8,  n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo1[thread * 4 + 0], fo1[thread * 4 + 1], fo1[thread * 4 + 2], fo1[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 16, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo2[thread * 4 + 0], fo2[thread * 4 + 1], fo2[thread * 4 + 2], fo2[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 24, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo3[thread * 4 + 0], fo3[thread * 4 + 1], fo3[thread * 4 + 2], fo3[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 32, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo4[thread * 4 + 0], fo4[thread * 4 + 1], fo4[thread * 4 + 2], fo4[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 40, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo5[thread * 4 + 0], fo5[thread * 4 + 1], fo5[thread * 4 + 2], fo5[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 48, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo6[thread * 4 + 0], fo6[thread * 4 + 1], fo6[thread * 4 + 2], fo6[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
+            gl_out_pair(rl, rh, m_rows, tq0, kv_h, d_base + 56, n_splits, sp, has_kv, emit_bf16, qkv_stride, gate_off, l_rl, l_rh, m_rl, m_rh, 0,    fo7[thread * 4 + 0], fo7[thread * 4 + 1], fo7[thread * 4 + 2], fo7[thread * 4 + 3], gate_in, part_out, part_ml, out_f32, x_bf16_u32);
         }
     }
 }
 
-// ---- 8b. Multi-Token Split-K Reduction + Fused Sigmoid Output Gate (`4` heads/CTA) ----
+// ---- 8b. Multi-Token Split-K Reduction + Optional Fused Sigmoid Gate + Optional BF16 Emit (`4` heads/CTA) ----
 // pc_launch_groups: groups = (n_tok * n_head + 3) / 4, threads = 128
 gl_attn_trunk_reduce :: (
     item: int, n_tok: int, n_head: int, n_splits: int, qkv_stride: int, gate_off: int,
-    part_out: []f32, part_ml: []f32, gate_in: []f32, out_f32: []f32
+    has_gate: int, emit_bf16: int,
+    part_out: []f32, part_ml: []f32, gate_in: []f32, out_f32: []f32, x_bf16_u32: []u32
 ) #export_c #effects(all) {
     tot_h := n_tok * n_head;
     for thread: 0..<GL_NT128 {
@@ -1882,10 +2935,23 @@ gl_attn_trunk_reduce :: (
             inv := ifx l > 0.0f32 then (1.0f32 / l) else 0.0f32;
             ob := hi * 128 + d0;
             gb := tq * qkv_stride + gate_off + hq * 128 + d0;
-            out_f32[ob + 0] = a0 * inv * gl_sigmoid(gate_in[gb + 0]);
-            out_f32[ob + 1] = a1 * inv * gl_sigmoid(gate_in[gb + 1]);
-            out_f32[ob + 2] = a2 * inv * gl_sigmoid(gate_in[gb + 2]);
-            out_f32[ob + 3] = a3 * inv * gl_sigmoid(gate_in[gb + 3]);
+            g0 := ifx has_gate != 0 then gl_sigmoid(gate_in[gb + 0]) else 1.0f32;
+            g1 := ifx has_gate != 0 then gl_sigmoid(gate_in[gb + 1]) else 1.0f32;
+            g2 := ifx has_gate != 0 then gl_sigmoid(gate_in[gb + 2]) else 1.0f32;
+            g3 := ifx has_gate != 0 then gl_sigmoid(gate_in[gb + 3]) else 1.0f32;
+            y0 := a0 * inv * g0;
+            y1 := a1 * inv * g1;
+            y2 := a2 * inv * g2;
+            y3 := a3 * inv * g3;
+            if emit_bf16 != 0 {
+                x_bf16_u32[ob >> 1] = gl_fast_pack2_bf16(y0, y1);
+                x_bf16_u32[(ob + 2) >> 1] = gl_fast_pack2_bf16(y2, y3);
+            } else {
+                out_f32[ob + 0] = y0;
+                out_f32[ob + 1] = y1;
+                out_f32[ob + 2] = y2;
+                out_f32[ob + 3] = y3;
+            }
         }
     }
 }
@@ -1985,32 +3051,72 @@ gl_dflash_conv2 :: (
 
 gl_df_out_pair :: (
     rl: int, rh: int, m_rows: int, t0: int, kv_h: int, d0: int,
-    l_rl: f32, l_rh: f32, v0: f32, v1: f32, v2: f32, v3: f32, out_f32: []f32
+    n_splits: int, sp: int, has_kv: int, emit_bf16: int,
+    l_rl: f32, l_rh: f32, m_rl: f32, m_rh: f32, write_ml: int,
+    v0: f32, v1: f32, v2: f32, v3: f32,
+    part_out: []f32, part_ml: []f32, out_f32: []f32, x_bf16_u32: []u32
 ) #effects(all) {
     if rl < m_rows {
         bt_q := t0 + (rl >> 2);
         hq := kv_h * 4 + (rl & 3);
-        inv := ifx l_rl > 0.0f32 then (1.0f32 / l_rl) else 0.0f32;
-        ob := (bt_q * 32 + hq) * 128 + d0;
-        out_f32[ob + 0] = v0 * inv;
-        out_f32[ob + 1] = v1 * inv;
+        if n_splits == 1 {
+            inv := ifx has_kv != 0 && l_rl > 0.0f32 then (1.0f32 / l_rl) else 0.0f32;
+            ob := (bt_q * 32 + hq) * 128 + d0;
+            y0 := (ifx has_kv != 0 then v0 else 0.0f32) * inv;
+            y1 := (ifx has_kv != 0 then v1 else 0.0f32) * inv;
+            if emit_bf16 != 0 {
+                x_bf16_u32[ob >> 1] = gl_fast_pack2_bf16(y0, y1);
+            } else {
+                out_f32[ob + 0] = y0;
+                out_f32[ob + 1] = y1;
+            }
+        } else {
+            hi := bt_q * 32 + hq;
+            ab := (hi * n_splits + sp) * 128 + d0;
+            part_out[ab + 0] = ifx has_kv != 0 then v0 else 0.0f32;
+            part_out[ab + 1] = ifx has_kv != 0 then v1 else 0.0f32;
+            if write_ml != 0 {
+                mlb := (hi * n_splits + sp) * 2;
+                part_ml[mlb + 0] = ifx has_kv != 0 then m_rl else GL_NEG_INF;
+                part_ml[mlb + 1] = ifx has_kv != 0 then l_rl else 0.0f32;
+            }
+        }
     }
     if rh < m_rows {
         bt_q := t0 + (rh >> 2);
         hq := kv_h * 4 + (rh & 3);
-        inv := ifx l_rh > 0.0f32 then (1.0f32 / l_rh) else 0.0f32;
-        ob := (bt_q * 32 + hq) * 128 + d0;
-        out_f32[ob + 0] = v2 * inv;
-        out_f32[ob + 1] = v3 * inv;
+        if n_splits == 1 {
+            inv := ifx has_kv != 0 && l_rh > 0.0f32 then (1.0f32 / l_rh) else 0.0f32;
+            ob := (bt_q * 32 + hq) * 128 + d0;
+            y2 := (ifx has_kv != 0 then v2 else 0.0f32) * inv;
+            y3 := (ifx has_kv != 0 then v3 else 0.0f32) * inv;
+            if emit_bf16 != 0 {
+                x_bf16_u32[ob >> 1] = gl_fast_pack2_bf16(y2, y3);
+            } else {
+                out_f32[ob + 0] = y2;
+                out_f32[ob + 1] = y3;
+            }
+        } else {
+            hi := bt_q * 32 + hq;
+            ab := (hi * n_splits + sp) * 128 + d0;
+            part_out[ab + 0] = ifx has_kv != 0 then v2 else 0.0f32;
+            part_out[ab + 1] = ifx has_kv != 0 then v3 else 0.0f32;
+            if write_ml != 0 {
+                mlb := (hi * n_splits + sp) * 2;
+                part_ml[mlb + 0] = ifx has_kv != 0 then m_rh else GL_NEG_INF;
+                part_ml[mlb + 1] = ifx has_kv != 0 then l_rh else 0.0f32;
+            }
+        }
     }
 }
 
-// ---- 9b. TensorCore (`cu_mma_bf16_16x8x16`) DFlash-2 Non-Causal Block SWA-2048 Attention (`[ctx] U [noise_block]`) ----
-// pc_launch_groups: groups = ((n_tok + 7) / 8) * 8, threads = 128
+// ---- 9b. TensorCore (`cu_mma_bf16_16x8x16`) DFlash-2 Split-K Non-Causal Block SWA-2048 Attention (`[ctx] U [noise_block]`) ----
+// pc_launch_groups: groups = ((n_tok + 7) / 8) * 8 * n_splits, threads = 128
 gl_dflash_attn_block_cuda :: (
-    item: int, n_tok: int, pos0: int, swa_win: int, kv_cap: int,
+    item: int, n_tok: int, n_splits: int, pos0: int, swa_win: int, kv_cap: int, emit_bf16: int,
     q_bf16: []u16, k_blk_bf16: []u16, v_blk_bf16: []u16,
-    k_cache_bf16: []u16, v_cache_bf16: []u16, out_f32: []f32
+    k_cache_bf16: []u16, v_cache_bf16: []u16,
+    part_out: []f32, part_ml: []f32, out_f32: []f32, x_bf16_u32: []u32
 ) #export_c #effects(all) {
     sm_q: [2048]u32 = ---;
     sm_kv: [2176]u32 = ---;
@@ -2027,8 +3133,11 @@ gl_dflash_attn_block_cuda :: (
     fo0: [512]f32 = ---; fo1: [512]f32 = ---; fo2: [512]f32 = ---; fo3: [512]f32 = ---;
     fo4: [512]f32 = ---; fo5: [512]f32 = ---; fo6: [512]f32 = ---; fo7: [512]f32 = ---;
 
-    half_idx := item >> 3;
-    kv_h := item & 7;
+    sp_tot := 8 * n_splits;
+    half_idx := item / sp_tot;
+    rem := item - half_idx * sp_tot;
+    kv_h := rem / n_splits;
+    sp := rem - kv_h * n_splits;
     t0 := half_idx * 8;
 
     if t0 < n_tok {
@@ -2066,9 +3175,16 @@ gl_dflash_attn_block_cuda :: (
         pos_q_first := pos0 + t0;
         kp_lo_min := ifx pos_q_first >= swa_win then (pos_q_first - swa_win + 1) else 0;
         if pos0 > kp_lo_min {
-            did_ctx = 1;
-            kt_lo := kp_lo_min >> 5;
-            kt_hi := ((pos0 - 1) >> 5) + 1;
+            kt_all_lo := kp_lo_min >> 5;
+            kt_all_hi := ((pos0 - 1) >> 5) + 1;
+            n_kt := kt_all_hi - kt_all_lo;
+            kt_per := (n_kt + n_splits - 1) / n_splits;
+            kt_lo := kt_all_lo + sp * kt_per;
+            kt_hi_raw := kt_lo + kt_per;
+            kt_hi := ifx kt_hi_raw < kt_all_hi then kt_hi_raw else kt_all_hi;
+            if kt_lo < kt_hi {
+                did_ctx = 1;
+            }
             for kt: kt_lo..<kt_hi {
                 k_base := kt * 32;
                 nk := ifx k_base + 32 <= pos0 then 32 else (pos0 - k_base);
@@ -2237,167 +3353,170 @@ gl_dflash_attn_block_cuda :: (
             }
         }
 
-        // Part 2: Non-causal full visibility across all `n_tok` (`<= 16`) noise-block positions `0..<n_tok`
-        for thread: 0..<GL_NT128 {
-            for u: 0..<4 { fs0[thread * 4 + u] = 0.0f32; fs1[thread * 4 + u] = 0.0f32; }
-            for u: 0..<16 {
-                idx2 := thread * 16 + u;
-                kr := idx2 >> 6;
-                c2 := idx2 & 63;
-                if kr < n_tok {
-                    kb := kr * 1024 + kv_h * 128 + c2 * 2;
-                    sm_kv[thread * 16 + u] = cast(u32)k_blk_bf16[kb] | (cast(u32)k_blk_bf16[kb + 1] << 16);
-                } else {
-                    sm_kv[thread * 16 + u] = 0;
+        // Part 2: Non-causal full visibility across all `n_tok` (`<= 16`) noise-block positions `0..<n_tok` (handled on final split `sp == n_splits - 1`)
+        if sp == n_splits - 1 {
+            for thread: 0..<GL_NT128 {
+                for u: 0..<4 { fs0[thread * 4 + u] = 0.0f32; fs1[thread * 4 + u] = 0.0f32; }
+                for u: 0..<16 {
+                    idx2 := thread * 16 + u;
+                    kr := idx2 >> 6;
+                    c2 := idx2 & 63;
+                    if kr < n_tok {
+                        kb := kr * 1024 + kv_h * 128 + c2 * 2;
+                        sm_kv[thread * 16 + u] = cast(u32)k_blk_bf16[kb] | (cast(u32)k_blk_bf16[kb + 1] << 16);
+                    } else {
+                        sm_kv[thread * 16 + u] = 0;
+                    }
                 }
             }
-        }
 
-        for dk: 0..<8 {
+            for dk: 0..<8 {
+                for thread: 0..<GL_NT128 {
+                    warp := thread >> 5; lane := thread & 31;
+                    warp_m := warp & 1; warp_n := warp >> 1;
+                    g := lane >> 2; t := lane & 3;
+                    rl := warp_m * 16 + g; rh := rl + 8;
+                    kn0 := warp_n * 16 + g; kn1 := kn0 + 8;
+                    c_off := dk * 8 + t;
+                    fa0[thread * 4 + 0] = sm_q[rl * 64 + c_off];
+                    fa0[thread * 4 + 1] = sm_q[rh * 64 + c_off];
+                    fa0[thread * 4 + 2] = sm_q[rl * 64 + c_off + 4];
+                    fa0[thread * 4 + 3] = sm_q[rh * 64 + c_off + 4];
+                    fb0[thread * 2 + 0] = sm_kv[kn0 * 64 + c_off];
+                    fb0[thread * 2 + 1] = sm_kv[kn0 * 64 + c_off + 4];
+                    fb1[thread * 2 + 0] = sm_kv[kn1 * 64 + c_off];
+                    fb1[thread * 2 + 1] = sm_kv[kn1 * 64 + c_off + 4];
+                }
+                cu_mma_bf16_16x8x16(fa0[..], fb0[..], fs0[..]);
+                cu_mma_bf16_16x8x16(fa0[..], fb1[..], fs1[..]);
+            }
+
             for thread: 0..<GL_NT128 {
-                warp := thread >> 5; lane := thread & 31;
-                warp_m := warp & 1; warp_n := warp >> 1;
-                g := lane >> 2; t := lane & 3;
-                rl := warp_m * 16 + g; rh := rl + 8;
-                kn0 := warp_n * 16 + g; kn1 := kn0 + 8;
-                c_off := dk * 8 + t;
-                fa0[thread * 4 + 0] = sm_q[rl * 64 + c_off];
-                fa0[thread * 4 + 1] = sm_q[rh * 64 + c_off];
-                fa0[thread * 4 + 2] = sm_q[rl * 64 + c_off + 4];
-                fa0[thread * 4 + 3] = sm_q[rh * 64 + c_off + 4];
-                fb0[thread * 2 + 0] = sm_kv[kn0 * 64 + c_off];
-                fb0[thread * 2 + 1] = sm_kv[kn0 * 64 + c_off + 4];
-                fb1[thread * 2 + 0] = sm_kv[kn1 * 64 + c_off];
-                fb1[thread * 2 + 1] = sm_kv[kn1 * 64 + c_off + 4];
+                s_raw[thread * 8 + 0] = fs0[thread * 4 + 0];
+                s_raw[thread * 8 + 1] = fs0[thread * 4 + 1];
+                s_raw[thread * 8 + 2] = fs0[thread * 4 + 2];
+                s_raw[thread * 8 + 3] = fs0[thread * 4 + 3];
+                s_raw[thread * 8 + 4] = fs1[thread * 4 + 0];
+                s_raw[thread * 8 + 5] = fs1[thread * 4 + 1];
+                s_raw[thread * 8 + 6] = fs1[thread * 4 + 2];
+                s_raw[thread * 8 + 7] = fs1[thread * 4 + 3];
             }
-            cu_mma_bf16_16x8x16(fa0[..], fb0[..], fs0[..]);
-            cu_mma_bf16_16x8x16(fa0[..], fb1[..], fs1[..]);
-        }
 
-        for thread: 0..<GL_NT128 {
-            s_raw[thread * 8 + 0] = fs0[thread * 4 + 0];
-            s_raw[thread * 8 + 1] = fs0[thread * 4 + 1];
-            s_raw[thread * 8 + 2] = fs0[thread * 4 + 2];
-            s_raw[thread * 8 + 3] = fs0[thread * 4 + 3];
-            s_raw[thread * 8 + 4] = fs1[thread * 4 + 0];
-            s_raw[thread * 8 + 5] = fs1[thread * 4 + 1];
-            s_raw[thread * 8 + 6] = fs1[thread * 4 + 2];
-            s_raw[thread * 8 + 7] = fs1[thread * 4 + 3];
-        }
-
-        for thread: 0..<GL_NT128 {
-            r := thread >> 2;
-            c0 := (thread & 3) * 8;
-            pos_q_r := pos0 + t0 + (r >> 2);
-            kp_lo_r := ifx pos_q_r >= swa_win then (pos_q_r - swa_win + 1) else 0;
-            mx: f32 = GL_NEG_INF;
-            for j: 0..<8 {
-                bt := c0 + j;
-                valid := r < m_rows && bt < n_tok && (pos0 + bt) >= kp_lo_r;
-                v := ifx valid then s_raw[gl_sraw_idx(r, c0 + j)] else GL_NEG_INF;
-                if v > mx { mx = v; }
+            for thread: 0..<GL_NT128 {
+                r := thread >> 2;
+                c0 := (thread & 3) * 8;
+                pos_q_r := pos0 + t0 + (r >> 2);
+                kp_lo_r := ifx pos_q_r >= swa_win then (pos_q_r - swa_win + 1) else 0;
+                mx: f32 = GL_NEG_INF;
+                for j: 0..<8 {
+                    bt := c0 + j;
+                    valid := r < m_rows && bt < n_tok && (pos0 + bt) >= kp_lo_r;
+                    v := ifx valid then s_raw[gl_sraw_idx(r, c0 + j)] else GL_NEG_INF;
+                    if v > mx { mx = v; }
+                }
+                sub_v[thread] = mx;
             }
-            sub_v[thread] = mx;
-        }
 
-        for thread: 0..<GL_NT128 {
-            if thread < 32 {
-                mx := sub_v[thread * 4 + 0];
-                t1 := sub_v[thread * 4 + 1]; if t1 > mx { mx = t1; }
-                t2 := sub_v[thread * 4 + 2]; if t2 > mx { mx = t2; }
-                t3 := sub_v[thread * 4 + 3]; if t3 > mx { mx = t3; }
-                m_old := m_row[thread];
-                l_old := l_row[thread];
-                m_new := ifx mx > m_old then mx else m_old;
-                al := ifx l_old == 0.0f32 then 0.0f32 else ifx m_new > m_old then exp(m_old - m_new) else 1.0f32;
-                m_row[thread] = m_new;
-                al_row[thread] = al;
-            }
-        }
-
-        for thread: 0..<GL_NT128 {
-            r := thread >> 2;
-            cg := thread & 3;
-            c0 := cg * 8;
-            pos_q_r := pos0 + t0 + (r >> 2);
-            kp_lo_r := ifx pos_q_r >= swa_win then (pos_q_r - swa_win + 1) else 0;
-            m_new := m_row[r];
-            ls: f32 = 0.0f32;
-            for j2: 0..<4 {
-                bt0 := c0 + j2 * 2; bt1 := bt0 + 1;
-                val0 := r < m_rows && bt0 < n_tok && (pos0 + bt0) >= kp_lo_r;
-                val1 := r < m_rows && bt1 < n_tok && (pos0 + bt1) >= kp_lo_r;
-                w0 := ifx val0 then exp(s_raw[gl_sraw_idx(r, c0 + j2 * 2)] - m_new) else 0.0f32;
-                w1 := ifx val1 then exp(s_raw[gl_sraw_idx(r, c0 + j2 * 2 + 1)] - m_new) else 0.0f32;
-                p_bf16[thread * 4 + j2] = gl_pack2_bf16(w0, w1);
-                ls += w0 + w1;
-            }
-            sub_v[thread] = ls;
-
-            if did_ctx != 0 {
-                warp := thread >> 5; lane := thread & 31;
-                warp_m := warp & 1; g := lane >> 2;
-                rl := warp_m * 16 + g; rh := rl + 8;
-                al_l := al_row[rl]; al_h := al_row[rh];
-                if al_l != 1.0f32 || al_h != 1.0f32 {
-                    fo0[thread * 4 + 0] *= al_l; fo0[thread * 4 + 1] *= al_l; fo0[thread * 4 + 2] *= al_h; fo0[thread * 4 + 3] *= al_h;
-                    fo1[thread * 4 + 0] *= al_l; fo1[thread * 4 + 1] *= al_l; fo1[thread * 4 + 2] *= al_h; fo1[thread * 4 + 3] *= al_h;
-                    fo2[thread * 4 + 0] *= al_l; fo2[thread * 4 + 1] *= al_l; fo2[thread * 4 + 2] *= al_h; fo2[thread * 4 + 3] *= al_h;
-                    fo3[thread * 4 + 0] *= al_l; fo3[thread * 4 + 1] *= al_l; fo3[thread * 4 + 2] *= al_h; fo3[thread * 4 + 3] *= al_h;
-                    fo4[thread * 4 + 0] *= al_l; fo4[thread * 4 + 1] *= al_l; fo4[thread * 4 + 2] *= al_h; fo4[thread * 4 + 3] *= al_h;
-                    fo5[thread * 4 + 0] *= al_l; fo5[thread * 4 + 1] *= al_l; fo5[thread * 4 + 2] *= al_h; fo5[thread * 4 + 3] *= al_h;
-                    fo6[thread * 4 + 0] *= al_l; fo6[thread * 4 + 1] *= al_l; fo6[thread * 4 + 2] *= al_h; fo6[thread * 4 + 3] *= al_h;
-                    fo7[thread * 4 + 0] *= al_l; fo7[thread * 4 + 1] *= al_l; fo7[thread * 4 + 2] *= al_h; fo7[thread * 4 + 3] *= al_h;
+            for thread: 0..<GL_NT128 {
+                if thread < 32 {
+                    mx := sub_v[thread * 4 + 0];
+                    t1 := sub_v[thread * 4 + 1]; if t1 > mx { mx = t1; }
+                    t2 := sub_v[thread * 4 + 2]; if t2 > mx { mx = t2; }
+                    t3 := sub_v[thread * 4 + 3]; if t3 > mx { mx = t3; }
+                    m_old := m_row[thread];
+                    l_old := l_row[thread];
+                    m_new := ifx mx > m_old then mx else m_old;
+                    al := ifx l_old == 0.0f32 then 0.0f32 else ifx m_new > m_old then exp(m_old - m_new) else 1.0f32;
+                    m_row[thread] = m_new;
+                    al_row[thread] = al;
                 }
             }
-        }
 
-        for thread: 0..<GL_NT128 {
-            if thread < 32 {
-                ls_tot := sub_v[thread * 4 + 0] + sub_v[thread * 4 + 1] + sub_v[thread * 4 + 2] + sub_v[thread * 4 + 3];
-                l_row[thread] = l_row[thread] * al_row[thread] + ls_tot;
-            }
-            for kp2: 0..<16 {
-                kr0 := kp2 * 2; kr1 := kr0 + 1;
-                v0 := ifx kr0 < n_tok then v_blk_bf16[kr0 * 1024 + kv_h * 128 + thread] else 0;
-                v1 := ifx kr1 < n_tok then v_blk_bf16[kr1 * 1024 + kv_h * 128 + thread] else 0;
-                sm_kv[thread * 17 + kp2] = cast(u32)v0 | (cast(u32)v1 << 16);
-            }
-        }
+            for thread: 0..<GL_NT128 {
+                r := thread >> 2;
+                cg := thread & 3;
+                c0 := cg * 8;
+                pos_q_r := pos0 + t0 + (r >> 2);
+                kp_lo_r := ifx pos_q_r >= swa_win then (pos_q_r - swa_win + 1) else 0;
+                m_new := m_row[r];
+                ls: f32 = 0.0f32;
+                for j2: 0..<4 {
+                    bt0 := c0 + j2 * 2; bt1 := bt0 + 1;
+                    val0 := r < m_rows && bt0 < n_tok && (pos0 + bt0) >= kp_lo_r;
+                    val1 := r < m_rows && bt1 < n_tok && (pos0 + bt1) >= kp_lo_r;
+                    w0 := ifx val0 then exp(s_raw[gl_sraw_idx(r, c0 + j2 * 2)] - m_new) else 0.0f32;
+                    w1 := ifx val1 then exp(s_raw[gl_sraw_idx(r, c0 + j2 * 2 + 1)] - m_new) else 0.0f32;
+                    p_bf16[thread * 4 + j2] = gl_pack2_bf16(w0, w1);
+                    ls += w0 + w1;
+                }
+                sub_v[thread] = ls;
 
-        for thread: 0..<GL_NT128 {
-            warp := thread >> 5; lane := thread & 31;
-            warp_m := warp & 1; g := lane >> 2; t := lane & 3;
-            rl := warp_m * 16 + g; rh := rl + 8;
-            fa0[thread * 4 + 0] = p_bf16[rl * 16 + t];
-            fa0[thread * 4 + 1] = p_bf16[rh * 16 + t];
-            fa0[thread * 4 + 2] = p_bf16[rl * 16 + 4 + t];
-            fa0[thread * 4 + 3] = p_bf16[rh * 16 + 4 + t];
-            fa1[thread * 4 + 0] = p_bf16[rl * 16 + 8 + t];
-            fa1[thread * 4 + 1] = p_bf16[rh * 16 + 8 + t];
-            fa1[thread * 4 + 2] = p_bf16[rl * 16 + 12 + t];
-            fa1[thread * 4 + 3] = p_bf16[rh * 16 + 12 + t];
-        }
-        for ds: 0..<8 {
+                if did_ctx != 0 {
+                    warp := thread >> 5; lane := thread & 31;
+                    warp_m := warp & 1; g := lane >> 2;
+                    rl := warp_m * 16 + g; rh := rl + 8;
+                    al_l := al_row[rl]; al_h := al_row[rh];
+                    if al_l != 1.0f32 || al_h != 1.0f32 {
+                        fo0[thread * 4 + 0] *= al_l; fo0[thread * 4 + 1] *= al_l; fo0[thread * 4 + 2] *= al_h; fo0[thread * 4 + 3] *= al_h;
+                        fo1[thread * 4 + 0] *= al_l; fo1[thread * 4 + 1] *= al_l; fo1[thread * 4 + 2] *= al_h; fo1[thread * 4 + 3] *= al_h;
+                        fo2[thread * 4 + 0] *= al_l; fo2[thread * 4 + 1] *= al_l; fo2[thread * 4 + 2] *= al_h; fo2[thread * 4 + 3] *= al_h;
+                        fo3[thread * 4 + 0] *= al_l; fo3[thread * 4 + 1] *= al_l; fo3[thread * 4 + 2] *= al_h; fo3[thread * 4 + 3] *= al_h;
+                        fo4[thread * 4 + 0] *= al_l; fo4[thread * 4 + 1] *= al_l; fo4[thread * 4 + 2] *= al_h; fo4[thread * 4 + 3] *= al_h;
+                        fo5[thread * 4 + 0] *= al_l; fo5[thread * 4 + 1] *= al_l; fo5[thread * 4 + 2] *= al_h; fo5[thread * 4 + 3] *= al_h;
+                        fo6[thread * 4 + 0] *= al_l; fo6[thread * 4 + 1] *= al_l; fo6[thread * 4 + 2] *= al_h; fo6[thread * 4 + 3] *= al_h;
+                        fo7[thread * 4 + 0] *= al_l; fo7[thread * 4 + 1] *= al_l; fo7[thread * 4 + 2] *= al_h; fo7[thread * 4 + 3] *= al_h;
+                    }
+                }
+            }
+
+            for thread: 0..<GL_NT128 {
+                if thread < 32 {
+                    ls_tot := sub_v[thread * 4 + 0] + sub_v[thread * 4 + 1] + sub_v[thread * 4 + 2] + sub_v[thread * 4 + 3];
+                    l_row[thread] = l_row[thread] * al_row[thread] + ls_tot;
+                }
+                for kp2: 0..<16 {
+                    kr0 := kp2 * 2; kr1 := kr0 + 1;
+                    v0 := ifx kr0 < n_tok then v_blk_bf16[kr0 * 1024 + kv_h * 128 + thread] else 0;
+                    v1 := ifx kr1 < n_tok then v_blk_bf16[kr1 * 1024 + kv_h * 128 + thread] else 0;
+                    sm_kv[thread * 17 + kp2] = cast(u32)v0 | (cast(u32)v1 << 16);
+                }
+            }
+
             for thread: 0..<GL_NT128 {
                 warp := thread >> 5; lane := thread & 31;
-                warp_n := warp >> 1; g := lane >> 2; t := lane & 3;
-                d_col := warp_n * 64 + ds * 8 + g;
-                fb0[thread * 2 + 0] = sm_kv[d_col * 17 + t];
-                fb0[thread * 2 + 1] = sm_kv[d_col * 17 + 4 + t];
-                fb1[thread * 2 + 0] = sm_kv[d_col * 17 + 8 + t];
-                fb1[thread * 2 + 1] = sm_kv[d_col * 17 + 12 + t];
+                warp_m := warp & 1; g := lane >> 2; t := lane & 3;
+                rl := warp_m * 16 + g; rh := rl + 8;
+                fa0[thread * 4 + 0] = p_bf16[rl * 16 + t];
+                fa0[thread * 4 + 1] = p_bf16[rh * 16 + t];
+                fa0[thread * 4 + 2] = p_bf16[rl * 16 + 4 + t];
+                fa0[thread * 4 + 3] = p_bf16[rh * 16 + 4 + t];
+                fa1[thread * 4 + 0] = p_bf16[rl * 16 + 8 + t];
+                fa1[thread * 4 + 1] = p_bf16[rh * 16 + 8 + t];
+                fa1[thread * 4 + 2] = p_bf16[rl * 16 + 12 + t];
+                fa1[thread * 4 + 3] = p_bf16[rh * 16 + 12 + t];
             }
-            if ds == 0 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo0[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo0[..]); }
-            else if ds == 1 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo1[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo1[..]); }
-            else if ds == 2 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo2[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo2[..]); }
-            else if ds == 3 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo3[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo3[..]); }
-            else if ds == 4 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo4[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo4[..]); }
-            else if ds == 5 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo5[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo5[..]); }
-            else if ds == 6 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo6[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo6[..]); }
-            else { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo7[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo7[..]); }
+            for ds: 0..<8 {
+                for thread: 0..<GL_NT128 {
+                    warp := thread >> 5; lane := thread & 31;
+                    warp_n := warp >> 1; g := lane >> 2; t := lane & 3;
+                    d_col := warp_n * 64 + ds * 8 + g;
+                    fb0[thread * 2 + 0] = sm_kv[d_col * 17 + t];
+                    fb0[thread * 2 + 1] = sm_kv[d_col * 17 + 4 + t];
+                    fb1[thread * 2 + 0] = sm_kv[d_col * 17 + 8 + t];
+                    fb1[thread * 2 + 1] = sm_kv[d_col * 17 + 12 + t];
+                }
+                if ds == 0 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo0[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo0[..]); }
+                else if ds == 1 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo1[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo1[..]); }
+                else if ds == 2 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo2[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo2[..]); }
+                else if ds == 3 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo3[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo3[..]); }
+                else if ds == 4 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo4[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo4[..]); }
+                else if ds == 5 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo5[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo5[..]); }
+                else if ds == 6 { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo6[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo6[..]); }
+                else { cu_mma_bf16_16x8x16(fa0[..], fb0[..], fo7[..]); cu_mma_bf16_16x8x16(fa1[..], fb1[..], fo7[..]); }
+            }
         }
 
+        has_df_kv := ifx did_ctx != 0 || sp == n_splits - 1 then 1 else 0;
         for thread: 0..<GL_NT128 {
             warp := thread >> 5; lane := thread & 31;
             warp_m := warp & 1; warp_n := warp >> 1;
@@ -2405,14 +3524,16 @@ gl_dflash_attn_block_cuda :: (
             rl := warp_m * 16 + g; rh := rl + 8;
             d_base := warp_n * 64 + t * 2;
             l_rl := l_row[rl]; l_rh := l_row[rh];
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 0,  l_rl, l_rh, fo0[thread * 4 + 0], fo0[thread * 4 + 1], fo0[thread * 4 + 2], fo0[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 8,  l_rl, l_rh, fo1[thread * 4 + 0], fo1[thread * 4 + 1], fo1[thread * 4 + 2], fo1[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 16, l_rl, l_rh, fo2[thread * 4 + 0], fo2[thread * 4 + 1], fo2[thread * 4 + 2], fo2[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 24, l_rl, l_rh, fo3[thread * 4 + 0], fo3[thread * 4 + 1], fo3[thread * 4 + 2], fo3[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 32, l_rl, l_rh, fo4[thread * 4 + 0], fo4[thread * 4 + 1], fo4[thread * 4 + 2], fo4[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 40, l_rl, l_rh, fo5[thread * 4 + 0], fo5[thread * 4 + 1], fo5[thread * 4 + 2], fo5[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 48, l_rl, l_rh, fo6[thread * 4 + 0], fo6[thread * 4 + 1], fo6[thread * 4 + 2], fo6[thread * 4 + 3], out_f32);
-            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 56, l_rl, l_rh, fo7[thread * 4 + 0], fo7[thread * 4 + 1], fo7[thread * 4 + 2], fo7[thread * 4 + 3], out_f32);
+            m_rl := m_row[rl]; m_rh := m_row[rh];
+            w_ml := ifx warp_n == 0 && t == 0 then 1 else 0;
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 0,  n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, w_ml, fo0[thread * 4 + 0], fo0[thread * 4 + 1], fo0[thread * 4 + 2], fo0[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 8,  n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo1[thread * 4 + 0], fo1[thread * 4 + 1], fo1[thread * 4 + 2], fo1[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 16, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo2[thread * 4 + 0], fo2[thread * 4 + 1], fo2[thread * 4 + 2], fo2[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 24, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo3[thread * 4 + 0], fo3[thread * 4 + 1], fo3[thread * 4 + 2], fo3[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 32, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo4[thread * 4 + 0], fo4[thread * 4 + 1], fo4[thread * 4 + 2], fo4[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 40, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo5[thread * 4 + 0], fo5[thread * 4 + 1], fo5[thread * 4 + 2], fo5[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 48, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo6[thread * 4 + 0], fo6[thread * 4 + 1], fo6[thread * 4 + 2], fo6[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
+            gl_df_out_pair(rl, rh, m_rows, t0, kv_h, d_base + 56, n_splits, sp, has_df_kv, emit_bf16, l_rl, l_rh, m_rl, m_rh, 0,    fo7[thread * 4 + 0], fo7[thread * 4 + 1], fo7[thread * 4 + 2], fo7[thread * 4 + 3], part_out, part_ml, out_f32, x_bf16_u32);
         }
     }
 }
@@ -2537,10 +3658,12 @@ gl_dflash_chain_select :: (
         }
         for b: 1..<b_len {
             for thread: 0..<GL_NT256 {
-                pred_tok := cast(int)sh_pred[thread];
+                pred_raw := cast(int)sh_pred[thread];
+                pred_tok := ifx (pred_raw >= 0 && pred_raw * 256 + 255 < e_pred_bf16.count) then pred_raw else 0;
                 k := thread >> 4;
                 sub := thread & 15;
-                cid := cast(int)top_ids[b * 16 + k];
+                cid_raw := cast(int)top_ids[b * 16 + k];
+                cid := ifx (cid_raw >= 0 && cid_raw * 256 + 255 < e_succ_bf16.count) then cid_raw else 0;
                 acc: f32 = 0.0f32;
                 for j: 0..<16 {
                     r := sub * 16 + j;
@@ -2695,17 +3818,18 @@ gl_dflash_chain_select :: (
     }
     for i: 0..<12288 { gate_f[i] = f32(((i * 23 + 9) % 37) - 18) * 0.05f32; }
 
+    out_bf16: [6144]u32;
     for itm: 0..<4 {
-        gl_attn_trunk_flash_cuda(itm, 3, 1, 4096, 0, 62, 1, 6, 64,
-            q_bf[..], k_c[..], v_c[..], gate_f[..], p_out[..], p_ml[..], out_sp1[..]);
+        gl_attn_trunk_flash_cuda(itm, 3, 1, 4096, 0, 62, 1, 6, 64, 0,
+            q_bf[..], k_c[..], v_c[..], gate_f[..], p_out[..], p_ml[..], out_sp1[..], out_bf16[..]);
     }
 
     for itm: 0..<8 {
-        gl_attn_trunk_flash_cuda(itm, 3, 2, 4096, 0, 62, 1, 6, 64,
-            q_bf[..], k_c[..], v_c[..], gate_f[..], p_out[..], p_ml[..], out_sp2[..]);
+        gl_attn_trunk_flash_cuda(itm, 3, 2, 4096, 0, 62, 1, 6, 64, 0,
+            q_bf[..], k_c[..], v_c[..], gate_f[..], p_out[..], p_ml[..], out_sp2[..], out_bf16[..]);
     }
     for itm: 0..<24 {
-        gl_attn_trunk_reduce(itm, 3, 32, 2, 4096, 0, p_out[..], p_ml[..], gate_f[..], out_sp2[..]);
+        gl_attn_trunk_reduce(itm, 3, 32, 2, 4096, 0, 1, 0, p_out[..], p_ml[..], gate_f[..], out_sp2[..], out_bf16[..]);
     }
 
     for tq: 0..<3 {
@@ -2755,7 +3879,16 @@ gl_dflash_chain_select :: (
         df_kb[i] = gl_to_bf16(f32(((i * 31 + 9) % 59) - 29) * 0.03f32);
         df_vb[i] = gl_to_bf16(f32(((i * 19 + 4) % 41) - 20) * 0.02f32);
     }
-    gl_dflash_attn_block_cuda(0, 3, 33, 4, 32, dq_bf[..], df_kb[..], df_vb[..], df_kc[..], df_vc[..], df_out[..]);
+    df_out_sp3: [12288]f32;
+    df_pout: [36864]f32;
+    df_pml:  [576]f32;
+    gl_dflash_attn_block_cuda(0, 3, 1, 33, 4, 32, 0, dq_bf[..], df_kb[..], df_vb[..], df_kc[..], df_vc[..], df_pout[..], df_pml[..], df_out[..], out_bf16[..]);
+    for sp: 0..<3 {
+        gl_dflash_attn_block_cuda(sp, 3, 3, 33, 4, 32, 0, dq_bf[..], df_kb[..], df_vb[..], df_kc[..], df_vc[..], df_pout[..], df_pml[..], df_out_sp3[..], out_bf16[..]);
+    }
+    for itm: 0..<24 {
+        gl_attn_trunk_reduce(itm, 3, 32, 3, 0, 0, 0, 0, df_pout[..], df_pml[..], gate_f[..], df_out_sp3[..], out_bf16[..]);
+    }
     for bt_q: 0..<3 {
         pos_q := 33 + bt_q;
         kp_lo := pos_q - 4 + 1;
@@ -2799,6 +3932,7 @@ gl_dflash_chain_select :: (
             ob := (bt_q * 32 + hq) * 128;
             for d: 0..<128 {
                 #assert abs(df_out[ob + d] - (acc_d[d] / l)) < 3e-3f32;
+                #assert abs(df_out_sp3[ob + d] - (acc_d[d] / l)) < 3e-3f32;
             }
         }
     }
@@ -2861,4 +3995,1343 @@ gl_dflash_chain_select :: (
     #assert rt_canary_check_f32(out_pad[..], 4, need) == -1;
     gl_rt_mma_bf16_32x16(0, rows, cols, ntok, w_bf[..], x_f[..], ref_out[0..<need]);
     #assert rt_diff_f32(out_pad[4..<4 + need], ref_out[0..<need], 32, 2e-3f32, 2e-3f32).ok;
+}
+
+#forall "gl_sin_fast & gl_cos_fast match IEEE-754 sin/cos within 2e-7 across 32K RoPE range" k: 0..<256 {
+    ang := f32(k * 131 - 16384) * 1.97f32;
+    #assert abs(gl_sin_fast(ang) - sin(ang)) < 2e-7f32;
+    #assert abs(gl_cos_fast(ang) - cos(ang)) < 2e-7f32;
+}
+
+#forall "Glimmer CUDA 4.50 bpw Q4KS (gemv_1, mma_64x16, mma_64x64) & direct BF16 epilogue ragged parity" s_idx: 0..<8 #steps 300000000 {
+    seed := cast(u64)(s_idx * 262139 + 73);
+    rows := 1 + cast(int)(seed % 35);
+    ntok := 1 + cast(int)((seed >> 6) % 19);
+    cols := 256 * (1 + (s_idx % 5));
+    roff := 3;
+    ostride := rows + 5;
+    w_qs:  [7680]u32;
+    w_hdr: [960]u32;
+    x_bf:  [12800]u32;
+    out_a: [1600]f32;
+    out_r: [1600]f32;
+
+    for i: 0..<7680 {
+        b0 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 0);
+        b1 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 1);
+        b2 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 2);
+        b3 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 3);
+        w_qs[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for st: 0..<240 {
+        d_h := gl_to_f16(0.01f32 + 0.004f32 * f32(st % 7));
+        m_h := gl_to_f16(0.02f32 + 0.003f32 * f32(st % 5));
+        w_hdr[st * 4 + 0] = cast(u32)d_h | (cast(u32)m_h << 16);
+        w_hdr[st * 4 + 1] = 0x95847362 ^ cast(u32)(st * 17);
+        w_hdr[st * 4 + 2] = 0xa7b6c5d4 ^ cast(u32)(st * 31);
+        w_hdr[st * 4 + 3] = 0x3f2e1d4c ^ cast(u32)(st * 13);
+    }
+    for i: 0..<12800 {
+        f0 := rt_adv_f32(seed ^ 0x77, i * 2 + 0) * 0.05f32;
+        f1 := rt_adv_f32(seed ^ 0x77, i * 2 + 1) * 0.05f32;
+        x_bf[i] = gl_pack2_bf16(f0, f1);
+    }
+
+    span1 := roff + rows;
+    rt_canary_fill_f32(out_a[..]);
+    rt_canary_fill_f32(out_r[..]);
+    gl_gemv_q4ks_bf16(0, rows, cols, roff, w_qs[..], w_hdr[..], x_bf[..], out_a[4..<4 + span1]);
+    gl_rt_gemv_q4ks_bf16(0, rows, cols, roff, w_qs[..], w_hdr[..], x_bf[..], out_r[4..<4 + span1]);
+    #assert rt_canary_check_f32(out_a[..], 4 + roff, rows) == -1;
+    #assert rt_diff_f32(out_a[4 + roff..<4 + roff + rows], out_r[4 + roff..<4 + roff + rows], 32, 2e-3f32, 2e-3f32).ok;
+
+    span_n := ntok * ostride;
+    for i: 0..<1600 { out_a[i] = -777.0f32; out_r[i] = -777.0f32; }
+    rt64 := (rows + 63) >> 6;
+    nt16 := (ntok + 15) >> 4;
+    for itm: 0..<(rt64 * nt16) {
+        gl_mma_q4ks_64x16(itm, rows, cols, ntok, roff, ostride, w_qs[..], w_hdr[..], x_bf[..], out_a[0..<span_n]);
+        gl_rt_mma_q4ks_64x16(itm, rows, cols, ntok, roff, ostride, w_qs[..], w_hdr[..], x_bf[..], out_r[0..<span_n]);
+    }
+    for t: 0..<ntok {
+        #assert out_a[t * ostride + 0] == -777.0f32 && out_a[t * ostride + roff + rows] == -777.0f32;
+        #assert rt_diff_f32(out_a[t * ostride + roff..<t * ostride + roff + rows], out_r[t * ostride + roff..<t * ostride + roff + rows], 32, 2e-3f32, 2e-3f32).ok;
+    }
+
+    for i: 0..<1600 { out_a[i] = -555.0f32; out_r[i] = -555.0f32; }
+    gl_mma_q4ks_64x64(0, rows, cols, ntok, roff, ostride, w_qs[..], w_hdr[..], x_bf[..], out_a[0..<span_n]);
+    gl_rt_mma_q4ks_64x64(0, rows, cols, ntok, roff, ostride, w_qs[..], w_hdr[..], x_bf[..], out_r[0..<span_n]);
+    for t: 0..<ntok {
+        #assert out_a[t * ostride + 0] == -555.0f32 && out_a[t * ostride + roff + rows] == -555.0f32;
+        #assert rt_diff_f32(out_a[t * ostride + roff..<t * ostride + roff + rows], out_r[t * ostride + roff..<t * ostride + roff + rows], 32, 2e-3f32, 2e-3f32).ok;
+    }
+
+    // SwiGLU -> BF16 & RMSNorm -> BF16 parity
+    sw_in: [128]f32;
+    sw_bf: [32]u32;
+    nw:    [64]f32;
+    rm_out:[64]f32;
+    rm_bf: [32]u32;
+    for i: 0..<128 { sw_in[i] = f32((i % 23) - 11) * 0.15f32; }
+    for i: 0..<64  { nw[i] = 0.8f32 + 0.01f32 * f32(i % 9); }
+    gl_swiglu_f32_bf16(0, 32, 32, sw_in[..], sw_bf[..]);
+    y0_ref := gl_silu(sw_in[0]) * sw_in[32];
+    #assert abs(f32_from_bits(sw_bf[0] << 16) - y0_ref) < 2e-2f32;
+    gl_rmsnorm_f32_bf16(0, 64, 1, 1, 1, 1e-5f32, sw_in[0..<64], nw[..], rm_out[..], rm_bf[..]);
+    #assert abs(f32_from_bits(rm_bf[0] << 16) - rm_out[0]) < 2e-2f32;
+}
+
+// =========================================================================
+// 12. Stage 1 (`NVFP4` SM120a + ViT Embed Inject), Stage 2 (`fractional_q4` W4A8),
+//     and Stage 3 (`BF16` Embed + `PG15A` Surgical LoRA) Kernels
+// =========================================================================
+
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_embed_nvfp4_rmsnorm :: (
+    item: int, dim: int, apply_rms: int, eps: f32,
+    tok_ids: []u32, w_nvfp4: []u32, w_scales: []u32, w_row_s2: []f32, out_f32: []f32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    tok := cast(int)tok_ids[item];
+    n_k64 := dim >> 6;
+    qwords := dim >> 3;
+    s2 := w_row_s2[tok];
+    o_base := item * dim;
+    steps := (dim + 255) >> 8;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for st: 0..<steps {
+            c := st * 256 + thread;
+            if c < dim {
+                k64 := c >> 6;
+                b16 := (c >> 4) & 3;
+                ws4 := w_scales[tok * n_k64 + k64];
+                sw := gl_nvfp4_ue4m3((ws4 >> cast(u32)(b16 * 8)) & 255);
+                qw := w_nvfp4[tok * qwords + (c >> 3)];
+                nib := (qw >> cast(u32)((c & 7) * 4)) & 15;
+                v := gl_nvfp4_e2m1(nib) * sw * s2;
+                out_f32[o_base + c] = v;
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    if apply_rms != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            for st: 0..<steps {
+                c := st * 256 + thread;
+                if c < dim { out_f32[o_base + c] = out_f32[o_base + c] * inv; }
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_embed_fq4_rmsnorm :: (
+    item: int, dim: int, apply_rms: int, eps: f32,
+    tok_ids: []u32, w_packed_u32: []u32, w_so_u32: []u32, out_f32: []f32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    tok := cast(int)tok_ids[item];
+    ng := dim >> 8;
+    qwords := dim >> 3;
+    o_base := item * dim;
+    steps := (dim + 255) >> 8;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for st: 0..<steps {
+            c := st * 256 + thread;
+            if c < dim {
+                so := w_so_u32[tok * ng + st];
+                sw := cu_f16_to_f32(so & 65535);
+                ow := cu_f16_to_f32(so >> 16);
+                qw := w_packed_u32[tok * qwords + (c >> 3)];
+                nib := (qw >> cast(u32)((c & 7) * 4)) & 15;
+                v := (f32(nib) + ow) * sw;
+                out_f32[o_base + c] = v;
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    if apply_rms != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            for st: 0..<steps {
+                c := st * 256 + thread;
+                if c < dim { out_f32[o_base + c] = out_f32[o_base + c] * inv; }
+            }
+        }
+    }
+}
+
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_embed_bf16_rmsnorm :: (
+    item: int, dim: int, apply_rms: int, eps: f32,
+    tok_ids: []u32, w_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    tok := cast(int)tok_ids[item];
+    half_dim := dim >> 1;
+    o_base := item * dim;
+    steps := (dim + 255) >> 8;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for st: 0..<steps {
+            c := st * 256 + thread;
+            if c < dim {
+                wp := w_bf16_u32[tok * half_dim + (c >> 1)];
+                v := ifx (c & 1) == 0 then f32_from_bits(wp << 16) else f32_from_bits(wp & cast(u32)0xffff0000);
+                out_f32[o_base + c] = v;
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    if apply_rms != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            for st: 0..<steps {
+                c := st * 256 + thread;
+                if c < dim { out_f32[o_base + c] = out_f32[o_base + c] * inv; }
+            }
+        }
+    }
+}
+
+// Injects post-`perception_emb_norm` ViT embeddings at `<|patch|>` / `<|video|>` token slots (`vis_pos_map[item] >= 0`).
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_inject_vision_embeds :: (
+    item: int, dim: int,
+    vis_pos_map: []s32, vis_embeds_f32: []f32, h_inout_f32: []f32
+) #export_c #effects(all) {
+    vi := cast(int)vis_pos_map[item];
+    if vi >= 0 {
+        steps := (dim + 255) >> 8;
+        src := vi * dim;
+        dst := item * dim;
+        for thread: 0..<GL_NT256 {
+            for st: 0..<steps {
+                c := st * 256 + thread;
+                if c < dim {
+                    h_inout_f32[dst + c] = vis_embeds_f32[src + c];
+                }
+            }
+        }
+    }
+}
+
+// Fused RMSNorm -> optional F32 + optional BF16 + optional dynamic `1x16` NVFP4 (`input_scale`).
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_rmsnorm_f32_nvfp4 :: (
+    item: int, dim: int, has_w: int, write_f32: int, emit_bf16: int, emit_nvfp4: int,
+    eps: f32, input_scale: f32,
+    x_in: []f32, norm_w: []f32, out_f32: []f32, out_bf16_u32: []u32,
+    x_nvfp4: []u32, x_scales: []u32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_v: [256]f32 = ---;
+    sh_sb: [16]u32 = ---;
+    base := item * dim;
+    half_dim := dim >> 1;
+    n_k64 := dim >> 6;
+    qwords := dim >> 3;
+    steps := (dim + 255) >> 8;
+    gs := ifx input_scale > 0.0f32 then input_scale else 1.0f32;
+    inv_gs := 1.0f32 / gs;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for st: 0..<steps {
+            c := st * 256 + thread;
+            if c < dim {
+                v := x_in[base + c];
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for st: 0..<steps {
+        c0 := st * 256;
+        for thread: 0..<GL_NT256 {
+            tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv_rms := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            c := c0 + thread;
+            y: f32 = 0.0f32;
+            if c < dim {
+                y = x_in[base + c] * inv_rms * (ifx has_w != 0 then norm_w[c] else 1.0f32);
+                if write_f32 != 0 { out_f32[base + c] = y; }
+            }
+            sh_v[thread] = y;
+        }
+        if emit_bf16 != 0 {
+            for thread: 0..<GL_NT256 {
+                if thread < 128 && (c0 + thread * 2) < dim {
+                    out_bf16_u32[item * half_dim + (c0 >> 1) + thread] = gl_fast_pack2_bf16(sh_v[thread * 2], sh_v[thread * 2 + 1]);
+                }
+            }
+        }
+        if emit_nvfp4 != 0 {
+            for thread: 0..<GL_NT256 {
+                if thread < 16 {
+                    mx: f32 = 0.0f32;
+                    sb := thread * 16;
+                    for j: 0..<16 {
+                        av := abs(sh_v[sb + j]);
+                        if av > mx { mx = av; }
+                    }
+                    sh_sb[thread] = gl_to_nvfp4_ue4m3(mx * inv_gs * (1.0f32 / 6.0f32));
+                }
+            }
+            for thread: 0..<GL_NT256 {
+                if thread < 32 {
+                    b16 := thread >> 1;
+                    c_base := c0 + thread * 8;
+                    if c_base < dim {
+                        sc := gl_nvfp4_ue4m3(sh_sb[b16]) * gs;
+                        inv_s := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                        lb := thread * 8;
+                        wd: u32 = 0;
+                        for j: 0..<8 {
+                            wd |= gl_to_nvfp4_e2m1(sh_v[lb + j] * inv_s) << cast(u32)(j * 4);
+                        }
+                        x_nvfp4[item * qwords + (c0 >> 3) + thread] = wd;
+                    }
+                }
+                if thread < 4 {
+                    k64 := st * 4 + thread;
+                    if k64 < n_k64 {
+                        b4 := thread * 4;
+                        x_scales[item * n_k64 + k64] = sh_sb[b4 + 0] | (sh_sb[b4 + 1] << 8) | (sh_sb[b4 + 2] << 16) | (sh_sb[b4 + 3] << 24);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fused `SwiGLU(gate, up) -> 1x16 NVFP4` (`input_scale` of `down_proj`).
+// pc_launch_groups: groups = (n_k64 + 3) / 4, threads = 256
+gl_swiglu_f32_nvfp4 :: (
+    item: int, n_k64: int, interleaved_h: int, input_scale: f32,
+    gate_in: []f32, up_in: []f32, x_nvfp4: []u32, x_scales: []u32
+) #export_c #effects(all) {
+    sh_v: [256]f32 = ---;
+    sh_sb: [16]u32 = ---;
+    k64_0 := item * 4;
+    tot_elem := n_k64 * 64;
+    base := k64_0 * 64;
+    gs := ifx input_scale > 0.0f32 then input_scale else 1.0f32;
+    inv_gs := 1.0f32 / gs;
+
+    for thread: 0..<GL_NT256 {
+        gi := base + thread;
+        v: f32 = 0.0f32;
+        if gi < tot_elem {
+            if interleaved_h > 0 {
+                ti := gi / interleaved_h;
+                ri := gi - ti * interleaved_h;
+                ib := ti * (2 * interleaved_h) + ri;
+                v = gl_silu(gate_in[ib]) * gate_in[ib + interleaved_h];
+            } else {
+                v = gl_silu(gate_in[gi]) * up_in[gi];
+            }
+        }
+        sh_v[thread] = v;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 16 {
+            mx: f32 = 0.0f32;
+            sb := thread * 16;
+            for j: 0..<16 {
+                av := abs(sh_v[sb + j]);
+                if av > mx { mx = av; }
+            }
+            sh_sb[thread] = gl_to_nvfp4_ue4m3(mx * inv_gs * (1.0f32 / 6.0f32));
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 32 {
+            k64 := k64_0 + (thread >> 3);
+            if k64 < n_k64 {
+                b16 := thread >> 1;
+                sc := gl_nvfp4_ue4m3(sh_sb[b16]) * gs;
+                inv_s := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                lb := thread * 8;
+                wd: u32 = 0;
+                for j: 0..<8 {
+                    wd |= gl_to_nvfp4_e2m1(sh_v[lb + j] * inv_s) << cast(u32)(j * 4);
+                }
+                x_nvfp4[k64_0 * 8 + thread] = wd;
+            }
+        }
+        if thread < 4 {
+            k64 := k64_0 + thread;
+            if k64 < n_k64 {
+                b4 := thread * 4;
+                x_scales[k64] = sh_sb[b4 + 0] | (sh_sb[b4 + 1] << 8) | (sh_sb[b4 + 2] << 16) | (sh_sb[b4 + 3] << 24);
+            }
+        }
+    }
+}
+
+gl_nvfp4_dot64 :: (
+    w_nvfp4: []u32, w_scales: []u32, wb: int, ws_idx: int,
+    x_nvfp4: []u32, x_scales: []u32, xb: int, xs_idx: int
+) -> f32 #effects(reads, writes, traps) {
+    ws4 := w_scales[ws_idx];
+    xs4 := x_scales[xs_idx];
+    tot: f32 = 0.0f32;
+    for b: 0..<4 {
+        sw := gl_nvfp4_ue4m3((ws4 >> cast(u32)(b * 8)) & 255);
+        sx := gl_nvfp4_ue4m3((xs4 >> cast(u32)(b * 8)) & 255);
+        w0 := w_nvfp4[wb + b * 2 + 0];
+        w1 := w_nvfp4[wb + b * 2 + 1];
+        x0 := x_nvfp4[xb + b * 2 + 0];
+        x1 := x_nvfp4[xb + b * 2 + 1];
+        d: f32 = 0.0f32;
+        for j: 0..<8 {
+            sh := cast(u32)(j * 4);
+            d += gl_nvfp4_e2m1(w0 >> sh) * gl_nvfp4_e2m1(x0 >> sh);
+            d += gl_nvfp4_e2m1(w1 >> sh) * gl_nvfp4_e2m1(x1 >> sh);
+        }
+        tot += d * (sw * sx);
+    }
+    return tot;
+}
+
+// Blackwell `SM120a` `W4A4` NVFP4 GEMM (`64` rows x `16` tokens, `128` threads).
+// Specialized in `glimmer-cuda-build.sh` on `OA_SM120A_ENABLED` to `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`.
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 15) / 16), threads = 128
+gl_nvfp4_w4a4_gemm_16 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_nvfp4: []u32, w_scales: []u32, w_row_s2: []f32,
+    x_nvfp4: []u32, x_scales: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_nvfp4_w4a4_gemm_16, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 || (cols & 63) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tok { return; }
+    n_k64 := cols >> 6;
+    qwords := cols >> 3;
+
+    for thread: 0..<GL_NT128 {
+        rl := thread >> 1;
+        half := thread & 1;
+        r := r0 + rl;
+        if r < rows {
+            s2 := w_row_s2[r];
+            for s: 0..<8 {
+                tk := t0 + half * 8 + s;
+                if tk < n_tok {
+                    acc: f32 = 0.0f32;
+                    for k64: 0..<n_k64 {
+                        acc += gl_nvfp4_dot64(w_nvfp4, w_scales, r * qwords + k64 * 8, r * n_k64 + k64,
+                                              x_nvfp4, x_scales, tk * qwords + k64 * 8, tk * n_k64 + k64);
+                    }
+                    out_f32[tk * out_stride + out_row_off + r] = acc * s2;
+                }
+            }
+        }
+    }
+}
+
+// Blackwell `SM120a` `W4A4` NVFP4 GEMM (`64` rows x `64` tokens, `128` threads).
+// Specialized in `glimmer-cuda-build.sh` on `OA_SM120A_ENABLED` to double-buffered `m16n8k64` Tensor Core MMA.
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 63) / 64), threads = 128
+gl_nvfp4_w4a4_gemm_64 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_nvfp4: []u32, w_scales: []u32, w_row_s2: []f32,
+    x_nvfp4: []u32, x_scales: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_nvfp4_w4a4_gemm_64, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 || (cols & 63) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tok { return; }
+    n_k64 := cols >> 6;
+    qwords := cols >> 3;
+
+    for thread: 0..<GL_NT128 {
+        rl := thread >> 1;
+        half := thread & 1;
+        r := r0 + rl;
+        if r < rows {
+            s2 := w_row_s2[r];
+            for s: 0..<32 {
+                tk := t0 + half * 32 + s;
+                if tk < n_tok {
+                    acc: f32 = 0.0f32;
+                    for k64: 0..<n_k64 {
+                        acc += gl_nvfp4_dot64(w_nvfp4, w_scales, r * qwords + k64 * 8, r * n_k64 + k64,
+                                              x_nvfp4, x_scales, tk * qwords + k64 * 8, tk * n_k64 + k64);
+                    }
+                    out_f32[tk * out_stride + out_row_off + r] = acc * s2;
+                }
+            }
+        }
+    }
+}
+
+gl_nvfp4_u32_dot8_bf16 :: (qw: u32, sw: f32, x0: u32, x1: u32, x2: u32, x3: u32) -> f32 #effects(reads, writes, traps) {
+    p0 := gl_fast_pack2_bf16(gl_nvfp4_e2m1(qw & 15) * sw,        gl_nvfp4_e2m1((qw >> 4) & 15) * sw);
+    p1 := gl_fast_pack2_bf16(gl_nvfp4_e2m1((qw >> 8) & 15) * sw,  gl_nvfp4_e2m1((qw >> 12) & 15) * sw);
+    p2 := gl_fast_pack2_bf16(gl_nvfp4_e2m1((qw >> 16) & 15) * sw, gl_nvfp4_e2m1((qw >> 20) & 15) * sw);
+    p3 := gl_fast_pack2_bf16(gl_nvfp4_e2m1((qw >> 24) & 15) * sw, gl_nvfp4_e2m1((qw >> 28) & 15) * sw);
+    d := f32_from_bits(p0 << 16) * f32_from_bits(x0 << 16) + f32_from_bits(p0 & cast(u32)0xffff0000) * f32_from_bits(x0 & cast(u32)0xffff0000);
+    d += f32_from_bits(p1 << 16) * f32_from_bits(x1 << 16) + f32_from_bits(p1 & cast(u32)0xffff0000) * f32_from_bits(x1 & cast(u32)0xffff0000);
+    d += f32_from_bits(p2 << 16) * f32_from_bits(x2 << 16) + f32_from_bits(p2 & cast(u32)0xffff0000) * f32_from_bits(x2 & cast(u32)0xffff0000);
+    d += f32_from_bits(p3 << 16) * f32_from_bits(x3 << 16) + f32_from_bits(p3 & cast(u32)0xffff0000) * f32_from_bits(x3 & cast(u32)0xffff0000);
+    return d;
+}
+
+// Coalesced `T = 1` `NVFP4` `W4A16` GEMV (`64` rows/CTA = `8` warps x `8` rows/warp, `128`-byte coalesced weight reads).
+// pc_launch_groups: groups = (rows + 63) / 64, threads = 256
+gl_nvfp4_w4a16_gemv :: (
+    item: int, rows: int, cols: int, out_row_off: int,
+    w_nvfp4: []u32, w_scales: []u32, w_row_s2: []f32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_nvfp4_w4a16_gemv, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    sh_red: [2048]f32 = ---;
+    if rows <= 0 || cols <= 0 || (cols & 63) != 0 { return; }
+    r_cta := item * 64;
+    if r_cta >= rows { return; }
+    qwords := cols >> 3;
+    n_k64 := cols >> 6;
+    steps := (qwords + 31) >> 5;
+
+    for thread: 0..<GL_NT256 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        rb := r_cta + warp * 8;
+        a0: f32 = 0.0f32; a1: f32 = 0.0f32; a2: f32 = 0.0f32; a3: f32 = 0.0f32;
+        a4: f32 = 0.0f32; a5: f32 = 0.0f32; a6: f32 = 0.0f32; a7: f32 = 0.0f32;
+        for st: 0..<steps {
+            w_idx := st * 32 + lane;
+            if w_idx < qwords {
+                k64 := w_idx >> 3;
+                b16 := (w_idx >> 1) & 3;
+                sh8 := cast(u32)(b16 * 8);
+                xb := w_idx * 4;
+                x0 := x_bf16_u32[xb + 0]; x1 := x_bf16_u32[xb + 1];
+                x2 := x_bf16_u32[xb + 2]; x3 := x_bf16_u32[xb + 3];
+                if rb + 0 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 0) * n_k64 + k64] >> sh8) & 255); a0 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 0) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 1 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 1) * n_k64 + k64] >> sh8) & 255); a1 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 1) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 2 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 2) * n_k64 + k64] >> sh8) & 255); a2 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 2) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 3 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 3) * n_k64 + k64] >> sh8) & 255); a3 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 3) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 4 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 4) * n_k64 + k64] >> sh8) & 255); a4 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 4) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 5 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 5) * n_k64 + k64] >> sh8) & 255); a5 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 5) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 6 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 6) * n_k64 + k64] >> sh8) & 255); a6 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 6) * qwords + w_idx], sw, x0, x1, x2, x3); }
+                if rb + 7 < rows { sw := gl_nvfp4_ue4m3((w_scales[(rb + 7) * n_k64 + k64] >> sh8) & 255); a7 += gl_nvfp4_u32_dot8_bf16(w_nvfp4[(rb + 7) * qwords + w_idx], sw, x0, x1, x2, x3); }
+            }
+        }
+        sh_red[thread * 8 + 0] = a0; sh_red[thread * 8 + 1] = a1; sh_red[thread * 8 + 2] = a2; sh_red[thread * 8 + 3] = a3;
+        sh_red[thread * 8 + 4] = a4; sh_red[thread * 8 + 5] = a5; sh_red[thread * 8 + 6] = a6; sh_red[thread * 8 + 7] = a7;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 64 {
+            r := r_cta + thread;
+            if r < rows {
+                wp := thread >> 3;
+                kr := thread & 7;
+                s: f32 = 0.0f32;
+                for j: 0..<32 { s += sh_red[(wp * 32 + j) * 8 + kr]; }
+                out_f32[out_row_off + r] = s * w_row_s2[r];
+            }
+        }
+    }
+}
+
+// TensorCore (`cu_mma_bf16_16x8x16`) `NVFP4` `W4A16` GEMM (`BM = 64 x BN = 16`, `128` threads).
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 15) / 16), threads = 128
+gl_nvfp4_w4a16_mma_16 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_nvfp4: []u32, w_scales: []u32, w_row_s2: []f32,
+    x_bf16_u32: []u32, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_nvfp4_w4a16_mma_16, ulp = 32, abs_tol = 2e-3, rel_tol = 2e-3) {
+    sm_w:  [512]u32 = ---;
+    sm_ws: [64]u32  = ---;
+    sm_b:  [640]u32 = ---;
+    fa0:   [512]u32 = ---; fa1: [512]u32 = ---;
+    fb0a:  [256]u32 = ---; fb0b: [256]u32 = ---;
+    fb1a:  [256]u32 = ---; fb1b: [256]u32 = ---;
+    fc0:   [512]f32 = ---; fc1: [512]f32 = ---;
+
+    if rows <= 0 || cols <= 0 || n_tok <= 0 || (cols & 63) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tok { return; }
+    n_k64 := cols >> 6;
+    qwords := cols >> 3;
+    half_cols := cols >> 1;
+
+    for thread: 0..<GL_NT128 {
+        fc0[thread * 4 + 0] = 0.0f32; fc0[thread * 4 + 1] = 0.0f32; fc0[thread * 4 + 2] = 0.0f32; fc0[thread * 4 + 3] = 0.0f32;
+        fc1[thread * 4 + 0] = 0.0f32; fc1[thread * 4 + 1] = 0.0f32; fc1[thread * 4 + 2] = 0.0f32; fc1[thread * 4 + 3] = 0.0f32;
+    }
+
+    for k64: 0..<n_k64 {
+        for thread: 0..<GL_NT128 {
+            for u: 0..<4 {
+                idx := thread * 4 + u;
+                rl := idx >> 3;
+                w8 := idx & 7;
+                gr := r0 + rl;
+                sm_w[thread * 4 + u] = ifx gr < rows then w_nvfp4[gr * qwords + k64 * 8 + w8] else 0;
+            }
+            if thread < 64 {
+                grs := r0 + thread;
+                sm_ws[thread] = ifx grs < rows then w_scales[grs * n_k64 + k64] else 0;
+            }
+            tk_loc := thread >> 3;
+            sub8 := thread & 7;
+            tka := t0 + tk_loc;
+            if tka < n_tok {
+                bx: [4]u32;
+                cu_ldg_u32x4(x_bf16_u32, (tka * half_cols + k64 * 32) / 4 + sub8, bx[..]);
+                sm_b[thread * 5 + 0] = bx[0];
+                sm_b[thread * 5 + 1] = bx[1];
+                sm_b[thread * 5 + 2] = bx[2];
+                sm_b[thread * 5 + 3] = bx[3];
+            } else {
+                sm_b[thread * 5 + 0] = 0;
+                sm_b[thread * 5 + 1] = 0;
+                sm_b[thread * 5 + 2] = 0;
+                sm_b[thread * 5 + 3] = 0;
+            }
+        }
+        for sub32: 0..<2 {
+            for thread: 0..<GL_NT128 {
+                warp := thread >> 5;
+                lane := thread & 31;
+                g := lane >> 2;
+                t := lane & 3;
+                rl := warp * 16 + g;
+                rh := rl + 8;
+                wsl := sm_ws[rl];
+                wsh := sm_ws[rh];
+                b0_idx := sub32 * 2 + 0;
+                b1_idx := sub32 * 2 + 1;
+                swl0 := gl_nvfp4_ue4m3((wsl >> cast(u32)(b0_idx * 8)) & 255);
+                swh0 := gl_nvfp4_ue4m3((wsh >> cast(u32)(b0_idx * 8)) & 255);
+                swl1 := gl_nvfp4_ue4m3((wsl >> cast(u32)(b1_idx * 8)) & 255);
+                swh1 := gl_nvfp4_ue4m3((wsh >> cast(u32)(b1_idx * 8)) & 255);
+                wl0 := sm_w[rl * 8 + sub32 * 4 + 0]; wh0 := sm_w[rh * 8 + sub32 * 4 + 0];
+                wl1 := sm_w[rl * 8 + sub32 * 4 + 1]; wh1 := sm_w[rh * 8 + sub32 * 4 + 1];
+                wl2 := sm_w[rl * 8 + sub32 * 4 + 2]; wh2 := sm_w[rh * 8 + sub32 * 4 + 2];
+                wl3 := sm_w[rl * 8 + sub32 * 4 + 3]; wh3 := sm_w[rh * 8 + sub32 * 4 + 3];
+                sh := cast(u32)(t * 8);
+
+                fa0[thread * 4 + 0] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wl0 >> sh) & 15) * swl0, gl_nvfp4_e2m1((wl0 >> (sh + 4)) & 15) * swl0);
+                fa0[thread * 4 + 1] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wh0 >> sh) & 15) * swh0, gl_nvfp4_e2m1((wh0 >> (sh + 4)) & 15) * swh0);
+                fa0[thread * 4 + 2] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wl1 >> sh) & 15) * swl0, gl_nvfp4_e2m1((wl1 >> (sh + 4)) & 15) * swl0);
+                fa0[thread * 4 + 3] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wh1 >> sh) & 15) * swh0, gl_nvfp4_e2m1((wh1 >> (sh + 4)) & 15) * swh0);
+
+                fa1[thread * 4 + 0] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wl2 >> sh) & 15) * swl1, gl_nvfp4_e2m1((wl2 >> (sh + 4)) & 15) * swl1);
+                fa1[thread * 4 + 1] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wh2 >> sh) & 15) * swh1, gl_nvfp4_e2m1((wh2 >> (sh + 4)) & 15) * swh1);
+                fa1[thread * 4 + 2] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wl3 >> sh) & 15) * swl1, gl_nvfp4_e2m1((wl3 >> (sh + 4)) & 15) * swl1);
+                fa1[thread * 4 + 3] = gl_fast_pack2_bf16(gl_nvfp4_e2m1((wh3 >> sh) & 15) * swh1, gl_nvfp4_e2m1((wh3 >> (sh + 4)) & 15) * swh1);
+
+                bo0 := (g * 8 + sub32 * 4) * 5 + t;
+                bo1 := ((g + 8) * 8 + sub32 * 4) * 5 + t;
+                fb0a[thread * 2 + 0] = sm_b[bo0 + 0];  fb0a[thread * 2 + 1] = sm_b[bo0 + 5];
+                fb0b[thread * 2 + 0] = sm_b[bo0 + 10]; fb0b[thread * 2 + 1] = sm_b[bo0 + 15];
+                fb1a[thread * 2 + 0] = sm_b[bo1 + 0];  fb1a[thread * 2 + 1] = sm_b[bo1 + 5];
+                fb1b[thread * 2 + 0] = sm_b[bo1 + 10]; fb1b[thread * 2 + 1] = sm_b[bo1 + 15];
+            }
+            cu_mma_bf16_16x8x16(fa0[..], fb0a[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb0b[..], fc0[..]);
+            cu_mma_bf16_16x8x16(fa0[..], fb1a[..], fc1[..]);
+            cu_mma_bf16_16x8x16(fa1[..], fb1b[..], fc1[..]);
+        }
+    }
+
+    for thread: 0..<GL_NT128 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        g := lane >> 2;
+        t := lane & 3;
+        rl := r0 + warp * 16 + g;
+        rh := rl + 8;
+        s2l := ifx rl < rows then w_row_s2[rl] else 0.0f32;
+        s2h := ifx rh < rows then w_row_s2[rh] else 0.0f32;
+        tk_b := t0 + t * 2;
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 0, n_tok,
+            fc0[thread * 4 + 0] * s2l, fc0[thread * 4 + 1] * s2l, fc0[thread * 4 + 2] * s2h, fc0[thread * 4 + 3] * s2h, out_f32);
+        gl_out_mma_strided_pair(rl, rh, rows, out_row_off, out_stride, tk_b + 8, n_tok,
+            fc1[thread * 4 + 0] * s2l, fc1[thread * 4 + 1] * s2l, fc1[thread * 4 + 2] * s2h, fc1[thread * 4 + 3] * s2h, out_f32);
+    }
+}
+
+// ---- Stage 2: Native `fractional_q4` (`gs = 256` `W4A8` dynamic per-token symmetric INT8 `[-127, 127]`) ----
+
+// Fused RMSNorm -> optional F32 + dynamic per-token symmetric INT8 (`[-127, 127]`, `rtne`) + per-256-col `s32` sum.
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_rmsnorm_f32_i8_fq4 :: (
+    item: int, dim: int, has_w: int, write_f32: int, emit_i8: int, eps: f32,
+    x_in: []f32, norm_w: []f32, out_f32: []f32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_meta: [2]f32 = ---;
+    sh_q: [256]s32 = ---;
+    sh_s: [8]s32 = ---;
+    base := item * dim;
+    ng := dim >> 8;
+    x_qw := dim >> 2;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for g: 0..<ng {
+            v := x_in[base + g * 256 + thread];
+            ss += v * v;
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+        inv_rms := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        mx: f32 = 0.0f32;
+        for g: 0..<ng {
+            c := g * 256 + thread;
+            y := x_in[base + c] * inv_rms * (ifx has_w != 0 then norm_w[c] else 1.0f32);
+            if write_f32 != 0 { out_f32[base + c] = y; }
+            av := abs(y);
+            if av > mx { mx = av; }
+        }
+        part[thread] = mx;
+    }
+    if emit_i8 != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                wm: f32 = 0.0f32;
+                for j: 0..<32 {
+                    v := part[thread * 32 + j];
+                    if v > wm { wm = v; }
+                }
+                wpart[thread] = wm;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            if thread == 0 {
+                gmx: f32 = wpart[0];
+                for j: 1..<8 { if wpart[j] > gmx { gmx = wpart[j]; } }
+                raw_sc := gmx * (1.0f32 / 127.0f32);
+                sc_h := gl_to_f16(ifx raw_sc > 5.9604645e-8f32 then raw_sc else 5.9604645e-8f32);
+                x_row_sc[item] = sc_h;
+                sc := gl_fp16(sc_h);
+                sh_meta[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+            }
+            if thread == 1 {
+                ss_tot: f32 = 0.0f32;
+                for c: 0..<dim {
+                    vv := x_in[base + c];
+                    ss_tot += vv * vv;
+                }
+                sh_meta[thread] = 1.0f32 / sqrt(ss_tot / f32(dim) + eps);
+            }
+        }
+        for g: 0..<ng {
+            for thread: 0..<GL_NT256 {
+                c := g * 256 + thread;
+                inv_sc := sh_meta[0];
+                y := ifx write_f32 != 0 then out_f32[base + c] else (x_in[base + c] * sh_meta[1] * (ifx has_w != 0 then norm_w[c] else 1.0f32));
+                sh_q[thread] = gl_rtne_s8(y * inv_sc);
+            }
+            for thread: 0..<GL_NT256 {
+                if thread < 64 {
+                    b4 := thread * 4;
+                    x_i8_u32[item * x_qw + g * 64 + thread] = gl_pack4_s32(sh_q[b4 + 0], sh_q[b4 + 1], sh_q[b4 + 2], sh_q[b4 + 3]);
+                }
+                if thread < 8 {
+                    ws: s32 = 0;
+                    for j: 0..<32 { ws += sh_q[thread * 32 + j]; }
+                    sh_s[thread] = ws;
+                }
+            }
+            for thread: 0..<GL_NT256 {
+                if thread == 0 {
+                    x_sum_s32[item * ng + g] = sh_s[0] + sh_s[1] + sh_s[2] + sh_s[3] + sh_s[4] + sh_s[5] + sh_s[6] + sh_s[7];
+                }
+            }
+        }
+    }
+}
+
+// Standalone dynamic per-token symmetric INT8 (`[-127, 127]`, `rtne`) quantizer (`o_proj` input).
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_quant_f32_i8_fq4 :: (
+    item: int, cols: int,
+    x_f32: []f32, x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_meta: [2]f32 = ---;
+    sh_q: [256]s32 = ---;
+    sh_s: [8]s32 = ---;
+    base := item * cols;
+    ng := cols >> 8;
+    x_qw := cols >> 2;
+
+    for thread: 0..<GL_NT256 {
+        mx: f32 = 0.0f32;
+        for g: 0..<ng {
+            av := abs(x_f32[base + g * 256 + thread]);
+            if av > mx { mx = av; }
+        }
+        part[thread] = mx;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            wm: f32 = 0.0f32;
+            for j: 0..<32 { if part[thread * 32 + j] > wm { wm = part[thread * 32 + j]; } }
+            wpart[thread] = wm;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        if thread == 0 {
+            gmx: f32 = wpart[0];
+            for j: 1..<8 { if wpart[j] > gmx { gmx = wpart[j]; } }
+            raw_sc := gmx * (1.0f32 / 127.0f32);
+            sc_h := gl_to_f16(ifx raw_sc > 5.9604645e-8f32 then raw_sc else 5.9604645e-8f32);
+            x_row_sc[item] = sc_h;
+            sc := gl_fp16(sc_h);
+            sh_meta[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+        }
+    }
+    for g: 0..<ng {
+        for thread: 0..<GL_NT256 {
+            sh_q[thread] = gl_rtne_s8(x_f32[base + g * 256 + thread] * sh_meta[0]);
+        }
+        for thread: 0..<GL_NT256 {
+            if thread < 64 {
+                b4 := thread * 4;
+                x_i8_u32[item * x_qw + g * 64 + thread] = gl_pack4_s32(sh_q[b4 + 0], sh_q[b4 + 1], sh_q[b4 + 2], sh_q[b4 + 3]);
+            }
+            if thread < 8 {
+                ws: s32 = 0;
+                for j: 0..<32 { ws += sh_q[thread * 32 + j]; }
+                sh_s[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            if thread == 0 {
+                x_sum_s32[item * ng + g] = sh_s[0] + sh_s[1] + sh_s[2] + sh_s[3] + sh_s[4] + sh_s[5] + sh_s[6] + sh_s[7];
+            }
+        }
+    }
+}
+
+// Fused `SwiGLU(gate, up)` -> dynamic per-token symmetric INT8 (`[-127, 127]`, `rtne`) + per-256-col `s32` sum.
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_swiglu_f32_i8_fq4 :: (
+    item: int, hidden_dim: int, interleaved: int,
+    gate_in: []f32, up_in: []f32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_meta: [2]f32 = ---;
+    sh_q: [256]s32 = ---;
+    sh_s: [8]s32 = ---;
+    ng := hidden_dim >> 8;
+    x_qw := hidden_dim >> 2;
+    g_base := ifx interleaved != 0 then (item * 2 * hidden_dim) else (item * hidden_dim);
+    u_base := ifx interleaved != 0 then (g_base + hidden_dim) else (item * hidden_dim);
+
+    for thread: 0..<GL_NT256 {
+        mx: f32 = 0.0f32;
+        for g: 0..<ng {
+            c := g * 256 + thread;
+            u := ifx interleaved != 0 then gate_in[u_base + c] else up_in[u_base + c];
+            v := gl_silu(gate_in[g_base + c]) * u;
+            av := abs(v);
+            if av > mx { mx = av; }
+        }
+        part[thread] = mx;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            wm: f32 = 0.0f32;
+            for j: 0..<32 { if part[thread * 32 + j] > wm { wm = part[thread * 32 + j]; } }
+            wpart[thread] = wm;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        if thread == 0 {
+            gmx: f32 = wpart[0];
+            for j: 1..<8 { if wpart[j] > gmx { gmx = wpart[j]; } }
+            raw_sc := gmx * (1.0f32 / 127.0f32);
+            sc_h := gl_to_f16(ifx raw_sc > 5.9604645e-8f32 then raw_sc else 5.9604645e-8f32);
+            x_row_sc[item] = sc_h;
+            sc := gl_fp16(sc_h);
+            sh_meta[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+        }
+    }
+    for g: 0..<ng {
+        for thread: 0..<GL_NT256 {
+            c := g * 256 + thread;
+            u := ifx interleaved != 0 then gate_in[u_base + c] else up_in[u_base + c];
+            v := gl_silu(gate_in[g_base + c]) * u;
+            sh_q[thread] = gl_rtne_s8(v * sh_meta[0]);
+        }
+        for thread: 0..<GL_NT256 {
+            if thread < 64 {
+                b4 := thread * 4;
+                x_i8_u32[item * x_qw + g * 64 + thread] = gl_pack4_s32(sh_q[b4 + 0], sh_q[b4 + 1], sh_q[b4 + 2], sh_q[b4 + 3]);
+            }
+            if thread < 8 {
+                ws: s32 = 0;
+                for j: 0..<32 { ws += sh_q[thread * 32 + j]; }
+                sh_s[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            if thread == 0 {
+                x_sum_s32[item * ng + g] = sh_s[0] + sh_s[1] + sh_s[2] + sh_s[3] + sh_s[4] + sh_s[5] + sh_s[6] + sh_s[7];
+            }
+        }
+    }
+}
+
+gl_fq4_dp4a8 :: (wp: u32, xp0: u32, xp1: u32) -> s32 #effects(all) {
+    wl := gl_fq4_lo16_to_s8x4(wp & 65535);
+    wh := gl_fq4_lo16_to_s8x4(wp >> 16);
+    return cu_dp4a(wh, xp1, cu_dp4a(wl, xp0, 0));
+}
+
+// Coalesced `T = 1` `fractional_q4` `W4A8` GEMV (`64` rows/CTA = `8` warps x `8` rows/warp, `128`-byte coalesced reads, `1` FP32 scale per 256 cols!).
+// pc_launch_groups: groups = (rows + 63) / 64, threads = 256
+gl_fq4_w4a8_gemv :: (
+    item: int, rows: int, cols: int, out_row_off: int,
+    w_packed_u32: []u32, w_so_u32: []u32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_fq4_w4a8_gemv, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
+    sh_red: [2048]f32 = ---;
+    if rows <= 0 || cols <= 0 || (cols & 255) != 0 { return; }
+    r_cta := item * 64;
+    if r_cta >= rows { return; }
+    ng := cols >> 8;
+    w_qw := cols >> 3;
+    sx := gl_fp16(x_row_sc[0]);
+
+    for thread: 0..<GL_NT256 {
+        warp := thread >> 5;
+        lane := thread & 31;
+        rb := r_cta + warp * 8;
+        a0: f32 = 0.0f32; a1: f32 = 0.0f32; a2: f32 = 0.0f32; a3: f32 = 0.0f32;
+        a4: f32 = 0.0f32; a5: f32 = 0.0f32; a6: f32 = 0.0f32; a7: f32 = 0.0f32;
+        for g: 0..<ng {
+            xp0 := x_i8_u32[g * 64 + lane * 2 + 0];
+            xp1 := x_i8_u32[g * 64 + lane * 2 + 1];
+            xs_part := ifx lane == 0 then f32(x_sum_s32[g]) else 0.0f32;
+            w_idx := g * 32 + lane;
+            if rb + 0 < rows { so := w_so_u32[(rb + 0) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a0 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 0) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 1 < rows { so := w_so_u32[(rb + 1) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a1 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 1) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 2 < rows { so := w_so_u32[(rb + 2) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a2 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 2) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 3 < rows { so := w_so_u32[(rb + 3) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a3 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 3) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 4 < rows { so := w_so_u32[(rb + 4) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a4 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 4) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 5 < rows { so := w_so_u32[(rb + 5) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a5 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 5) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 6 < rows { so := w_so_u32[(rb + 6) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a6 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 6) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+            if rb + 7 < rows { so := w_so_u32[(rb + 7) * ng + g]; sw := cu_f16_to_f32(so & 65535); ow := cu_f16_to_f32(so >> 16); a7 += sw * (f32(gl_fq4_dp4a8(w_packed_u32[(rb + 7) * w_qw + w_idx], xp0, xp1)) + (ow + 8.0f32) * xs_part); }
+        }
+        sh_red[thread * 8 + 0] = a0; sh_red[thread * 8 + 1] = a1; sh_red[thread * 8 + 2] = a2; sh_red[thread * 8 + 3] = a3;
+        sh_red[thread * 8 + 4] = a4; sh_red[thread * 8 + 5] = a5; sh_red[thread * 8 + 6] = a6; sh_red[thread * 8 + 7] = a7;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 64 {
+            r := r_cta + thread;
+            if r < rows {
+                wp := thread >> 3;
+                kr := thread & 7;
+                s: f32 = 0.0f32;
+                for j: 0..<32 { s += sh_red[(wp * 32 + j) * 8 + kr]; }
+                out_f32[out_row_off + r] = s * sx;
+            }
+        }
+    }
+}
+
+// `SM80 / SM89 / SM120` INT8 Tensor Core (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`) `W4A8` GEMM (`64` rows x `16` tokens, `128` threads).
+// Specialized in `glimmer-cuda-build.sh` on `__CUDA_ARCH__ >= 800` to native `s32.s8.s8.s32` Tensor Core MMA (`389 TOPS` on RTX 4080!).
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 15) / 16), threads = 128
+gl_fq4_w4a8_mma_16 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_packed_u32: []u32, w_so_u32: []u32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16, out_f32: []f32
+) #export_c #effects(all) #ref_of(gl_rt_fq4_w4a8_mma_16, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 || (cols & 255) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tok { return; }
+    ng := cols >> 8;
+    w_qw := cols >> 3;
+    x_qw := cols >> 2;
+
+    for thread: 0..<GL_NT128 {
+        rl := thread >> 1;
+        half := thread & 1;
+        r := r0 + rl;
+        if r < rows {
+            for s: 0..<8 {
+                tk := t0 + half * 8 + s;
+                if tk < n_tok {
+                    sx := gl_fp16(x_row_sc[tk]);
+                    acc: f32 = 0.0f32;
+                    for g: 0..<ng {
+                        so := w_so_u32[r * ng + g];
+                        sw := cu_f16_to_f32(so & 65535);
+                        ow := cu_f16_to_f32(so >> 16);
+                        dot: s32 = 0;
+                        for w8: 0..<32 {
+                            wp := w_packed_u32[r * w_qw + g * 32 + w8];
+                            xp0 := x_i8_u32[tk * x_qw + g * 64 + w8 * 2 + 0];
+                            xp1 := x_i8_u32[tk * x_qw + g * 64 + w8 * 2 + 1];
+                            dot += gl_fq4_dp4a8(wp, xp0, xp1);
+                        }
+                        acc += sw * (f32(dot) + (ow + 8.0f32) * f32(x_sum_s32[tk * ng + g]));
+                    }
+                    out_f32[tk * out_stride + out_row_off + r] = acc * sx;
+                }
+            }
+        }
+    }
+}
+
+// `SM80 / SM89 / SM120` INT8 Tensor Core (`m16n8k32.s32.s8.s8.s32`) `W4A8` Prefill GEMM (`64` rows x `64` tokens, `128` threads).
+// pc_launch_groups: groups = ((rows + 63) / 64) * ((n_tok + 63) / 64), threads = 128
+gl_fq4_w4a8_mma_64 :: (
+    item: int, rows: int, cols: int, n_tok: int, out_row_off: int, out_stride: int,
+    w_packed_u32: []u32, w_so_u32: []u32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16, out_f32: []f32
+) #export_c #effects(all) {
+    if rows <= 0 || cols <= 0 || n_tok <= 0 || (cols & 255) != 0 { return; }
+    rtiles := (rows + 63) >> 6;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 64;
+    t0 := tt * 64;
+    if r0 >= rows || t0 >= n_tok { return; }
+    ng := cols >> 8;
+    w_qw := cols >> 3;
+    x_qw := cols >> 2;
+
+    for thread: 0..<GL_NT128 {
+        rl := thread >> 1;
+        half := thread & 1;
+        r := r0 + rl;
+        if r < rows {
+            for s: 0..<32 {
+                tk := t0 + half * 32 + s;
+                if tk < n_tok {
+                    sx := gl_fp16(x_row_sc[tk]);
+                    acc: f32 = 0.0f32;
+                    for g: 0..<ng {
+                        so := w_so_u32[r * ng + g];
+                        sw := cu_f16_to_f32(so & 65535);
+                        ow := cu_f16_to_f32(so >> 16);
+                        dot: s32 = 0;
+                        for w8: 0..<32 {
+                            wp := w_packed_u32[r * w_qw + g * 32 + w8];
+                            xp0 := x_i8_u32[tk * x_qw + g * 64 + w8 * 2 + 0];
+                            xp1 := x_i8_u32[tk * x_qw + g * 64 + w8 * 2 + 1];
+                            dot += gl_fq4_dp4a8(wp, xp0, xp1);
+                        }
+                        acc += sw * (f32(dot) + (ow + 8.0f32) * f32(x_sum_s32[tk * ng + g]));
+                    }
+                    out_f32[tk * out_stride + out_row_off + r] = acc * sx;
+                }
+            }
+        }
+    }
+}
+
+// ---- Stage 3: Surgical LoRA (`PG15A`) Rank-`R` (`R <= 64`) Up-Projection Add (`out += scale * B @ (A @ x)`) ----
+// pc_launch_groups: groups = ((rows + 127) / 128) * ((n_tok + 15) / 16), threads = 128
+gl_lora_up_add_bf16 :: (
+    item: int, rows: int, rank: int, n_tok: int, out_row_off: int, out_stride: int, lora_scale: f32,
+    b_bf16_u32: []u32, ax_f32: []f32, out_f32: []f32
+) #export_c #effects(all) {
+    sm_ax: [1024]f32 = ---;
+    if rows <= 0 || rank <= 0 || rank > 64 || n_tok <= 0 { return; }
+    rtiles := (rows + 127) >> 7;
+    rt := item % rtiles;
+    tt := item / rtiles;
+    r0 := rt * 128;
+    t0 := tt * 16;
+    if r0 >= rows || t0 >= n_tok { return; }
+    half_r := rank >> 1;
+
+    for thread: 0..<GL_NT128 {
+        for u: 0..<8 {
+            idx := thread * 8 + u;
+            tl := idx >> 6;
+            rk := idx & 63;
+            sm_ax[thread * 8 + u] = ifx (t0 + tl < n_tok && rk < rank) then ax_f32[(t0 + tl) * rank + rk] else 0.0f32;
+        }
+    }
+    for thread: 0..<GL_NT128 {
+        r := r0 + thread;
+        if r < rows {
+            nt_loc := ifx t0 + 16 <= n_tok then 16 else (n_tok - t0);
+            for tl: 0..<nt_loc {
+                acc: f32 = 0.0f32;
+                for p2: 0..<half_r {
+                    bp := b_bf16_u32[r * half_r + p2];
+                    b0 := f32_from_bits(bp << 16);
+                    b1 := f32_from_bits(bp & cast(u32)0xffff0000);
+                    acc += b0 * sm_ax[tl * 64 + p2 * 2 + 0] + b1 * sm_ax[tl * 64 + p2 * 2 + 1];
+                }
+                out_f32[(t0 + tl) * out_stride + out_row_off + r] += acc * lora_scale;
+            }
+        }
+    }
+}
+
+#test "Glimmer Stage 1-3 NVFP4 W4A4/W4A16, fractional_q4 W4A8, hybrid NVFP4 & fq4 Global KV, ViT inject & LoRA parity" #steps 400000000 {
+    // 1. NVFP4 W4A4 & W4A16 parity (`rows = 19, cols = 128, n_tok = 5`)
+    rows := 19;
+    cols := 128;
+    ntok := 5;
+    roff := 2;
+    ostride := 24;
+    w_nv: [320]u32;
+    w_sc: [40]u32;
+    w_s2: [20]f32;
+    x_in: [640]f32;
+    nw:   [128]f32;
+    rm_f: [640]f32;
+    x_bf: [320]u32;
+    x_nv: [80]u32;
+    x_sc: [10]u32;
+    out_a:[160]f32;
+    out_r:[160]f32;
+
+    seed: u64 = 0x7193a5b1c3d70911;
+    for i: 0..<320 {
+        b0 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 0);
+        b1 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 1);
+        b2 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 2);
+        b3 := cast(u32)rt_adv_u4_pair(seed, i * 4 + 3);
+        w_nv[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for i: 0..<40 { w_sc[i] = 0x383a3432 ^ cast(u32)((i * 7) & 3); }
+    for i: 0..<20 { w_s2[i] = 0.002f32 + 0.0003f32 * f32(i % 7); }
+    for i: 0..<640 { x_in[i] = f32(((i * 17 + 5) % 43) - 21) * 0.12f32; }
+    for i: 0..<128 { nw[i] = 0.9f32 + 0.02f32 * f32(i % 9); }
+
+    for t: 0..<ntok {
+        gl_rmsnorm_f32_nvfp4(t, cols, 1, 1, 1, 1, 1e-5f32, 0.05f32, x_in[..], nw[..], rm_f[..], x_bf[..], x_nv[..], x_sc[..]);
+    }
+    for i: 0..<160 { out_a[i] = -333.0f32; out_r[i] = -333.0f32; }
+    gl_nvfp4_w4a4_gemm_16(0, rows, cols, ntok, roff, ostride, w_nv[..], w_sc[..], w_s2[..], x_nv[..], x_sc[..], out_a[..]);
+    gl_rt_nvfp4_w4a4_gemm_16(0, rows, cols, ntok, roff, ostride, w_nv[..], w_sc[..], w_s2[..], x_nv[..], x_sc[..], out_r[..]);
+    for t: 0..<ntok {
+        #assert out_a[t * ostride] == -333.0f32 && out_a[t * ostride + roff + rows] == -333.0f32;
+        #assert rt_diff_f32(out_a[t * ostride + roff..<t * ostride + roff + rows], out_r[t * ostride + roff..<t * ostride + roff + rows], 16, 1e-4f32, 1e-4f32).ok;
+    }
+
+    for i: 0..<160 { out_a[i] = -444.0f32; }
+    gl_nvfp4_w4a4_gemm_64(0, rows, cols, ntok, roff, ostride, w_nv[..], w_sc[..], w_s2[..], x_nv[..], x_sc[..], out_a[..]);
+    for t: 0..<ntok {
+        #assert rt_diff_f32(out_a[t * ostride + roff..<t * ostride + roff + rows], out_r[t * ostride + roff..<t * ostride + roff + rows], 16, 1e-4f32, 1e-4f32).ok;
+    }
+
+    for i: 0..<160 { out_a[i] = -222.0f32; out_r[i] = -222.0f32; }
+    gl_nvfp4_w4a16_mma_16(0, rows, cols, ntok, roff, ostride, w_nv[..], w_sc[..], w_s2[..], x_bf[..], out_a[..]);
+    gl_rt_nvfp4_w4a16_mma_16(0, rows, cols, ntok, roff, ostride, w_nv[..], w_sc[..], w_s2[..], x_bf[..], out_r[..]);
+    for t: 0..<ntok {
+        #assert rt_diff_f32(out_a[t * ostride + roff..<t * ostride + roff + rows], out_r[t * ostride + roff..<t * ostride + roff + rows], 32, 2e-3f32, 2e-3f32).ok;
+    }
+    out_v1: [32]f32; ref_v1: [32]f32;
+    gl_nvfp4_w4a16_gemv(0, rows, cols, roff, w_nv[..], w_sc[..], w_s2[..], x_bf[..], out_v1[..]);
+    gl_rt_nvfp4_w4a16_gemv(0, rows, cols, roff, w_nv[..], w_sc[..], w_s2[..], x_bf[..], ref_v1[..]);
+    #assert rt_diff_f32(out_v1[roff..<roff + rows], ref_v1[roff..<roff + rows], 32, 2e-3f32, 2e-3f32).ok;
+
+    // 2. fractional_q4 (`gs=256` `W4A8`) parity (`rows = 17, cols = 256, n_tok = 3`)
+    fq_w:  [640]u32;
+    fq_so: [20]u32;
+    fq_x:  [768]f32;
+    fq_nw: [256]f32;
+    fq_rm: [768]f32;
+    fq_xi: [192]u32;
+    fq_xs: [3]s32;
+    fq_xsc:[3]u16;
+    for i: 0..<640 {
+        b0 := cast(u32)rt_adv_u4_pair(seed ^ 0x33, i * 4 + 0);
+        b1 := cast(u32)rt_adv_u4_pair(seed ^ 0x33, i * 4 + 1);
+        b2 := cast(u32)rt_adv_u4_pair(seed ^ 0x33, i * 4 + 2);
+        b3 := cast(u32)rt_adv_u4_pair(seed ^ 0x33, i * 4 + 3);
+        fq_w[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    for i: 0..<20 {
+        fq_so[i] = cast(u32)gl_to_f16(0.02f32 + 0.003f32 * f32(i % 5)) | (cast(u32)gl_to_f16(-7.3f32 + 0.2f32 * f32(i % 7)) << 16);
+    }
+    for i: 0..<768 { fq_x[i] = f32(((i * 23 + 3) % 59) - 29) * 0.09f32; }
+    for i: 0..<256 { fq_nw[i] = 1.0f32 + 0.01f32 * f32(i % 11); }
+    for t: 0..<3 {
+        gl_rmsnorm_f32_i8_fq4(t, 256, 1, 1, 1, 1e-5f32, fq_x[..], fq_nw[..], fq_rm[..], fq_xi[..], fq_xs[..], fq_xsc[..]);
+    }
+    for i: 0..<160 { out_a[i] = 0.0f32; out_r[i] = 0.0f32; }
+    gl_fq4_w4a8_mma_16(0, 17, 256, 3, 2, 24, fq_w[..], fq_so[..], fq_xi[..], fq_xs[..], fq_xsc[..], out_a[..]);
+    gl_rt_fq4_w4a8_mma_16(0, 17, 256, 3, 2, 24, fq_w[..], fq_so[..], fq_xi[..], fq_xs[..], fq_xsc[..], out_r[..]);
+    for t: 0..<3 {
+        #assert rt_diff_f32(out_a[t * 24 + 2..<t * 24 + 19], out_r[t * 24 + 2..<t * 24 + 19], 16, 1e-3f32, 1e-3f32).ok;
+    }
+    gl_fq4_w4a8_gemv(0, 17, 256, 2, fq_w[..], fq_so[..], fq_xi[..], fq_xs[..], fq_xsc[..], out_v1[..]);
+    gl_rt_fq4_w4a8_gemv(0, 17, 256, 2, fq_w[..], fq_so[..], fq_xi[..], fq_xs[..], fq_xsc[..], ref_v1[..]);
+    #assert rt_diff_f32(out_v1[2..<19], ref_v1[2..<19], 16, 1e-3f32, 1e-3f32).ok;
+
+    // 3. Hybrid NVFP4 (`store_kv=2, is_swa=-1`) & fractional_q4 (`store_kv=3, is_swa=-2`) Global KV round-trip parity vs BF16
+    qkv_in: [9216]f32;
+    q_bf:   [8192]u16;
+    k_tmp:  [512]u16;
+    v_tmp:  [512]u16;
+    qn_w:   [128]f32;
+    kn_w:   [128]f32;
+    kc_bf:  [512]u16; vc_bf:  [512]u16;
+    kc_nv:  [144]u16; vc_nv:  [144]u16;
+    kc_fq:  [160]u16; vc_fq:  [160]u16;
+    gate_z: [8192]f32;
+    p_out:  [8192]f32;
+    p_ml:   [128]f32;
+    att_bf: [8192]f32;
+    att_nv: [8192]f32;
+    att_fq: [8192]f32;
+    att_u32:[4096]u32;
+
+    for i: 0..<9216 { qkv_in[i] = f32(((i * 19 + 7) % 37) - 18) * 0.08f32; }
+    for i: 0..<128  { qn_w[i] = 3.87f32; kn_w[i] = 1.0f32; }
+    for i: 0..<8192 { gate_z[i] = 0.5f32; }
+    for itm: 0..<17 {
+        gl_qknorm_rope_kv(itm, 2, 32, 2, 4608, 0, 4096, 4352, 0, 0, 0, 8, 1, 1e-5f32, 500000.0f32, qkv_in[..], q_bf[..], k_tmp[..], v_tmp[..], qn_w[..], kn_w[..], kc_bf[..], vc_bf[..]);
+        gl_qknorm_rope_kv(itm, 2, 32, 2, 4608, 0, 4096, 4352, 0, 0, 0, 8, 2, 1e-5f32, 500000.0f32, qkv_in[..], q_bf[..], k_tmp[..], v_tmp[..], qn_w[..], kn_w[..], kc_nv[..], vc_nv[..]);
+        gl_qknorm_rope_kv(itm, 2, 32, 2, 4608, 0, 4096, 4352, 0, 0, 0, 8, 3, 1e-5f32, 500000.0f32, qkv_in[..], q_bf[..], k_tmp[..], v_tmp[..], qn_w[..], kn_w[..], kc_fq[..], vc_fq[..]);
+    }
+    for itm: 0..<2 {
+        gl_attn_trunk_flash_cuda(itm, 2, 1, 4096, 0, 0, 0,  2048, 8, 0, q_bf[..], kc_bf[..], vc_bf[..], gate_z[..], p_out[..], p_ml[..], att_bf[..], att_u32[..]);
+        gl_attn_trunk_flash_cuda(itm, 2, 1, 4096, 0, 0, -1, 2048, 8, 0, q_bf[..], kc_nv[..], vc_nv[..], gate_z[..], p_out[..], p_ml[..], att_nv[..], att_u32[..]);
+        gl_attn_trunk_flash_cuda(itm, 2, 1, 4096, 0, 0, -2, 2048, 8, 0, q_bf[..], kc_fq[..], vc_fq[..], gate_z[..], p_out[..], p_ml[..], att_fq[..], att_u32[..]);
+    }
+    // Verify direct K & V round-trip accuracy AND exact bit-for-bit match of FlashAttention's on-the-fly dequantizer
+    kc_fq_deq: [512]u16; vc_fq_deq: [512]u16;
+    kc_nv_deq: [512]u16; vc_nv_deq: [512]u16;
+    att_fq_ref:[8192]f32;
+    att_nv_ref:[8192]f32;
+    for kp: 0..<2 {
+        for kh: 0..<2 {
+            hb_fq := (kp * 2 + kh) * 40;
+            hb_nv := (kp * 2 + kh) * 36;
+            for d: 0..<128 {
+                qw_k := cast(u32)kc_fq[hb_fq + (d >> 2)];
+                qw_v := cast(u32)vc_fq[hb_fq + (d >> 2)];
+                qk := f32((qw_k >> cast(u32)((d & 3) * 4)) & 15);
+                qv := f32((qw_v >> cast(u32)((d & 3) * 4)) & 15);
+                g4 := d >> 5;
+                k_deq := (qk + cu_f16_to_f32(cast(u32)kc_fq[hb_fq + 32 + g4 * 2 + 1])) * cu_f16_to_f32(cast(u32)kc_fq[hb_fq + 32 + g4 * 2 + 0]);
+                v_deq := (qv + cu_f16_to_f32(cast(u32)vc_fq[hb_fq + 32 + g4 * 2 + 1])) * cu_f16_to_f32(cast(u32)vc_fq[hb_fq + 32 + g4 * 2 + 0]);
+                #assert abs(k_deq - gl_bf16(kc_bf[kp * 256 + kh * 128 + d])) < 0.13f32;
+                #assert abs(v_deq - gl_bf16(vc_bf[kp * 256 + kh * 128 + d])) < 0.11f32;
+                kc_fq_deq[kp * 256 + kh * 128 + d] = gl_to_bf16(k_deq);
+                vc_fq_deq[kp * 256 + kh * 128 + d] = gl_to_bf16(v_deq);
+
+                nw_k := cast(u32)kc_nv[hb_nv + (d >> 2)];
+                nw_v := cast(u32)vc_nv[hb_nv + (d >> 2)];
+                nk := (nw_k >> cast(u32)((d & 3) * 4)) & 15;
+                nv := (nw_v >> cast(u32)((d & 3) * 4)) & 15;
+                b16 := d >> 4;
+                sk_w := cast(u32)kc_nv[hb_nv + 32 + (b16 >> 1)];
+                sv_w := cast(u32)vc_nv[hb_nv + 32 + (b16 >> 1)];
+                sk := gl_nvfp4_ue4m3((sk_w >> cast(u32)((b16 & 1) * 8)) & 255);
+                sv := gl_nvfp4_ue4m3((sv_w >> cast(u32)((b16 & 1) * 8)) & 255);
+                kc_nv_deq[kp * 256 + kh * 128 + d] = gl_to_bf16(gl_nvfp4_e2m1(nk) * sk);
+                vc_nv_deq[kp * 256 + kh * 128 + d] = gl_to_bf16(gl_nvfp4_e2m1(nv) * sv);
+            }
+        }
+    }
+    for itm: 0..<2 {
+        gl_attn_trunk_flash_cuda(itm, 2, 1, 4096, 0, 0, 0, 2048, 8, 0, q_bf[..], kc_fq_deq[..], vc_fq_deq[..], gate_z[..], p_out[..], p_ml[..], att_fq_ref[..], att_u32[..]);
+        gl_attn_trunk_flash_cuda(itm, 2, 1, 4096, 0, 0, 0, 2048, 8, 0, q_bf[..], kc_nv_deq[..], vc_nv_deq[..], gate_z[..], p_out[..], p_ml[..], att_nv_ref[..], att_u32[..]);
+    }
+    for i: 0..<8192 {
+        #assert abs(att_fq[i] - att_fq_ref[i]) < 1e-6f32;
+        #assert abs(att_nv[i] - att_nv_ref[i]) < 1e-6f32;
+    }
+
+    // 4. ViT embed inject & LoRA up-add parity
+    vmap := [2]s32.[-1, 0];
+    vemb: [256]f32;
+    hbuf: [512]f32;
+    for i: 0..<256 { vemb[i] = 7.25f32; }
+    for i: 0..<512 { hbuf[i] = 1.5f32; }
+    gl_inject_vision_embeds(0, 256, vmap[..], vemb[..], hbuf[..]);
+    gl_inject_vision_embeds(1, 256, vmap[..], vemb[..], hbuf[..]);
+    #assert hbuf[0] == 1.5f32 && hbuf[256] == 7.25f32 && hbuf[511] == 7.25f32;
+
+    lb_u32: [32]u32;
+    lax:    [8]f32;
+    lout:   [8]f32;
+    for i: 0..<32 { lb_u32[i] = gl_pack2_bf16(0.5f32, -0.25f32); }
+    for i: 0..<8  { lax[i] = 2.0f32; lout[i] = 10.0f32; }
+    gl_lora_up_add_bf16(0, 8, 8, 1, 0, 8, 0.5f32, lb_u32[..], lax[..], lout[..]);
+    // 4 pairs of (0.5*2 + -0.25*2) = 4 * 0.5 = 2.0; * 0.5 = +1.0 -> 11.0
+    #assert abs(lout[0] - 11.0f32) < 1e-4f32 && abs(lout[7] - 11.0f32) < 1e-4f32;
 }

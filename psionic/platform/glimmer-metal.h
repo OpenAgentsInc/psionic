@@ -12,13 +12,15 @@ extern "C" {
 typedef struct GlMetalEngine GlMetalEngine;
 
 typedef struct {
-    const char *model_path;     /* path to Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf */
-    const char *dflash_path;    /* optional path to dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or directory) */
-    const char *mmproj_path;    /* optional path to mmproj-Muse-Glimmer-1.5-30B-INT4.gguf */
-    const char *kernels_path;   /* optional path to glimmer-kernels.metal (auto-discovered if NULL) */
+    const char *model_path;     /* path to GGUF or Safetensors checkpoint file/directory */
+    const char *dflash_path;    /* optional path to DFlash-2 GGUF or Safetensors file/directory */
+    const char *mmproj_path;    /* optional path to mmproj-*.gguf or Safetensors directory */
+    const char *lora_path;      /* optional path to PG15A surgical LoRA safetensors file/directory */
+    const char *kernels_path;   /* optional path to glimmer-kernels.metal / .ptxb (auto-discovered if NULL) */
     int max_seq;                /* max context length for Global KV cache (default 32768) */
-    int prefill_chunk;          /* max tokens per prefill Metal batch (default 256) */
+    int prefill_chunk;          /* max tokens per prefill batch (default 512) */
     int draft_k;                /* DFlash-2 draft tokens per step: -1 = auto (15 if dflash loaded), 0 = off, 1..15 */
+    int global_kv_mode;         /* 0 = auto (bf16/f16 on Q4_K/BF16, nvfp4 on NVFP4, fq4 on INT4), 1 = bf16/f16, 2 = nvfp4, 3 = fq4 */
     int verbose;                /* log load/timing diagnostics to stderr */
 } GlMetalConfig;
 
@@ -38,6 +40,9 @@ typedef struct {
     int dflash_ready;
     int draft_k;
     int vision_ready;
+    int lora_ready;
+    int weight_mode;            /* 0 = gguf_q4k, 1 = nvfp4, 2 = fq4, 3 = bf16 */
+    int global_kv_mode;         /* 0 = bf16/f16, 1 = nvfp4, 2 = fq4_gs32 */
     int64_t weights_bytes;
     int64_t state_bytes;
 } GlMetalInfo;
@@ -74,6 +79,18 @@ int            gl_metal_forward(GlMetalEngine *eng, const uint32_t *toks, int n_
 int            gl_metal_forward_cb(GlMetalEngine *eng, const uint32_t *toks, int n_tok,
                                    int want_logits, GlProgressCb cb, void *cb_ctx,
                                    double *gpu_sec_out, char *err, size_t err_cap);
+int            gl_metal_forward_vision_cb(GlMetalEngine *eng, const uint32_t *toks, int n_tok,
+                                          const int32_t *vis_pos_map, const float *vis_embeds_f32,
+                                          int n_vis_toks, int want_logits,
+                                          GlProgressCb cb, void *cb_ctx,
+                                          double *gpu_sec_out, char *err, size_t err_cap);
+int            gl_metal_encode_image_uri(GlMetalEngine *eng, const char *uri, size_t uri_len,
+                                         float **out_embeds_f32, int *out_n_tokens,
+                                         char *err, size_t err_cap);
+int            gl_metal_encode_video_uri(GlMetalEngine *eng, const char *uri, size_t uri_len,
+                                         float **out_embeds_f32, int *out_n_groups, int *out_toks_per_group,
+                                         double *out_group_times_sec, int max_groups,
+                                         char *err, size_t err_cap);
 
 const float   *gl_metal_logits(const GlMetalEngine *eng);
 

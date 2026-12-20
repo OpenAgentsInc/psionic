@@ -48,14 +48,22 @@ extern "C" {
 #endif
 
 /* ---- Muse Glimmer 1.5 (`inkling2` / `o200k`) Special Token IDs ------------ */
-#define GL_TOK_BOS      200000u /* <|begin_of_text|> */
-#define GL_TOK_EOS      200001u /* <|end_of_text|> */
-#define GL_TOK_EOM      200007u /* <|eom|> */
-#define GL_TOK_EOT      200008u /* <|eot|> */
-#define GL_TOK_PAD      200018u /* <|finetune_right_pad|> */
-#define GL_TOK_START    200022u /* <|start|> */
-#define GL_TOK_MESSAGE  200023u /* <|message|> */
-#define GL_TOK_MASK     201818u /* DFlash-2 mask token */
+#define GL_TOK_BOS       200000u /* <|begin_of_text|> */
+#define GL_TOK_EOS       200001u /* <|end_of_text|> */
+#define GL_TOK_EOM       200007u /* <|eom|> */
+#define GL_TOK_EOT       200008u /* <|eot|> */
+#define GL_TOK_PAD       200018u /* <|finetune_right_pad|> */
+#define GL_TOK_START     200022u /* <|start|> */
+#define GL_TOK_MESSAGE   200023u /* <|message|> */
+#define GL_TOK_IMG_START 200080u /* <|image_start|> */
+#define GL_TOK_IMG_END   200081u /* <|image_end|> */
+#define GL_TOK_VID_START 200082u /* <|vid_start|> */
+#define GL_TOK_VID_END   200083u /* <|vid_end|> */
+#define GL_TOK_VID_SEP   200087u /* <|vid_frame_separator|> */
+#define GL_TOK_IMAGE     200090u /* <|image|> */
+#define GL_TOK_VIDEO     200091u /* <|video|> */
+#define GL_TOK_PATCH     200092u /* <|patch|> */
+#define GL_TOK_MASK      201818u /* DFlash-2 mask token */
 
 static volatile sig_atomic_t g_gl_stop = 0;
 static void gl_on_signal(int sig) { (void)sig; g_gl_stop = 1; }
@@ -692,18 +700,290 @@ static std::string gl_current_date_ymd(void) {
     return buf;
 }
 
+/* ---- Multimodal Vision Embedding LRU & Collision-Proof Prefix Spans ------ */
+struct GlVisSpan {
+    uint32_t start_pos = 0;
+    uint32_t end_pos   = 0;
+    uint64_t uri_hash  = 0;
+};
+
+struct GlPromptVision {
+    std::vector<int32_t>   pos_map;
+    std::vector<float>     embeds_f32;
+    int                    n_vis_toks = 0;
+    std::vector<GlVisSpan> spans;
+    std::string            err_msg;
+    bool                   failed = false;
+};
+
+struct GlVisionCacheEntry {
+    uint64_t            hash = 0;
+    size_t              uri_len = 0;
+    std::string         uri_sig;
+    bool                is_video = false;
+    int                 n_tokens = 0;
+    int                 n_groups = 0;
+    int                 toks_per_group = 0;
+    std::vector<double> group_times;
+    std::vector<float>  embeds_f32;
+    uint64_t            last_used = 0;
+};
+
+struct GlVisionCache {
+    std::mutex                      mu;
+    std::vector<GlVisionCacheEntry> entries;
+    uint64_t                        clock = 1;
+};
+
+static uint64_t gl_fnv1a64(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::string gl_uri_sig(const std::string &u) {
+    if (u.size() <= 256) return u;
+    return u.substr(0, 128) + "|" + u.substr(u.size() - 128);
+}
+
+static std::string gl_base64_encode(const uint8_t *src, size_t len) {
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)src[i + 1] << 8;
+        if (i + 2 < len) v |= (uint32_t)src[i + 2];
+        out.push_back(kB64[(v >> 18) & 63]);
+        out.push_back(kB64[(v >> 12) & 63]);
+        out.push_back((i + 1 < len) ? kB64[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < len) ? kB64[v & 63] : '=');
+    }
+    return out;
+}
+
+static bool gl_file_to_data_uri(const std::string &path_or_uri, bool is_video, std::string &out_uri, std::string &err_out) {
+    if (path_or_uri.compare(0, 5, "data:") == 0) {
+        out_uri = path_or_uri;
+        return true;
+    }
+    std::string path = path_or_uri;
+    if (path.compare(0, 7, "file://") == 0) path = path.substr(7);
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) {
+        err_out = "cannot open media file: " + path;
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 48 * 1024 * 1024) {
+        fclose(f);
+        err_out = "media file empty or exceeds 48 MiB: " + path;
+        return false;
+    }
+    std::vector<uint8_t> buf((size_t)sz);
+    size_t nr = fread(buf.data(), 1, (size_t)sz, f);
+    fclose(f);
+    if (nr != (size_t)sz) {
+        err_out = "short read on media file: " + path;
+        return false;
+    }
+    const char *mime = is_video ? "application/octet-stream" : "image/png";
+    if (!is_video && nr >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) mime = "image/jpeg";
+    else if (is_video && nr >= 10 && memcmp(buf.data(), "YUV4MPEG2 ", 10) == 0) mime = "video/yuv4mpeg2";
+    else if (is_video && nr >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) mime = "video/x-mjpeg";
+    out_uri = std::string("data:") + mime + ";base64," + gl_base64_encode(buf.data(), nr);
+    return true;
+}
+
+static bool gl_extract_media_part(const GlJVal &part, bool &is_video_out, std::string &uri_out) {
+    const GlJVal *pt = part.get("type");
+    if (!pt || pt->type != GLJ_STR) return false;
+    const std::string &t = pt->sval;
+    if (t == "image_url" || t == "input_image" || t == "image") {
+        is_video_out = false;
+        if (const GlJVal *iv = part.get("image_url")) {
+            if (iv->type == GLJ_STR) uri_out = iv->sval;
+            else if (iv->type == GLJ_OBJ) uri_out = iv->str_or("url", iv->str_or("uri", ""));
+        }
+        if (uri_out.empty()) {
+            if (const GlJVal *uv = part.get("url")) { if (uv->type == GLJ_STR) uri_out = uv->sval; }
+        }
+        if (uri_out.empty()) {
+            if (const GlJVal *sv = part.get("source")) {
+                if (sv->type == GLJ_OBJ) {
+                    std::string d = sv->str_or("data", "");
+                    std::string mt = sv->str_or("media_type", "image/png");
+                    if (!d.empty()) uri_out = (d.compare(0, 5, "data:") == 0) ? d : ("data:" + mt + ";base64," + d);
+                }
+            }
+        }
+        if (uri_out.empty()) {
+            std::string d = part.str_or("data", "");
+            if (!d.empty()) uri_out = (d.compare(0, 5, "data:") == 0) ? d : ("data:image/png;base64," + d);
+        }
+        return true;
+    }
+    if (t == "video_url" || t == "input_video" || t == "video") {
+        is_video_out = true;
+        if (const GlJVal *vv = part.get("video_url")) {
+            if (vv->type == GLJ_STR) uri_out = vv->sval;
+            else if (vv->type == GLJ_OBJ) uri_out = vv->str_or("url", vv->str_or("uri", ""));
+        }
+        if (uri_out.empty()) {
+            if (const GlJVal *uv = part.get("url")) { if (uv->type == GLJ_STR) uri_out = uv->sval; }
+        }
+        if (uri_out.empty()) {
+            std::string d = part.str_or("data", "");
+            if (!d.empty()) uri_out = (d.compare(0, 5, "data:") == 0) ? d : ("data:application/octet-stream;base64," + d);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool gl_messages_have_media(const GlJVal *messages) {
+    if (!messages || messages->type != GLJ_ARR) return false;
+    for (const auto &m : messages->arr) {
+        const GlJVal *c = m.get("content");
+        if (!c || c->type != GLJ_ARR) continue;
+        for (const auto &part : c->arr) {
+            bool is_vid = false;
+            std::string u;
+            if (gl_extract_media_part(part, is_vid, u)) return true;
+        }
+    }
+    return false;
+}
+
+/* Clamp token LCP `lcp` so two distinct images/videos with identical `<|patch|>`/`<|video|>`
+   counts never collide in KV cache, and `lcp` never splits inside a media token block. */
+static size_t gl_vis_clamp_lcp(const std::vector<GlVisSpan> &cached_spans,
+                               const std::vector<GlVisSpan> &req_spans,
+                               size_t lcp) {
+    if (cached_spans.empty() && req_spans.empty()) return lcp;
+    size_t ci = 0, ri = 0;
+    while (ci < cached_spans.size() || ri < req_spans.size()) {
+        uint32_t cs = (ci < cached_spans.size()) ? cached_spans[ci].start_pos : 0xFFFFFFFFu;
+        uint32_t rs = (ri < req_spans.size())    ? req_spans[ri].start_pos    : 0xFFFFFFFFu;
+        uint32_t mn = std::min(cs, rs);
+        if (mn >= lcp) break;
+        if (ci >= cached_spans.size() || ri >= req_spans.size() ||
+            cached_spans[ci].start_pos != req_spans[ri].start_pos ||
+            cached_spans[ci].end_pos   != req_spans[ri].end_pos ||
+            cached_spans[ci].uri_hash  != req_spans[ri].uri_hash) {
+            return (size_t)mn;
+        }
+        if (lcp < cached_spans[ci].end_pos) {
+            return (size_t)cached_spans[ci].start_pos;
+        }
+        ci++;
+        ri++;
+    }
+    return lcp;
+}
+
+static bool gl_encode_media_cached(
+    GlMetalEngine *eng,
+    GlVisionCache *vcache,
+    bool is_video,
+    const std::string &uri,
+    GlVisionCacheEntry &out_entry,
+    std::string &err_out
+) {
+    if (uri.empty()) {
+        err_out = "empty image/video URI in content part";
+        return false;
+    }
+    uint64_t h = gl_fnv1a64(uri.data(), uri.size());
+    std::string sig = gl_uri_sig(uri);
+    if (vcache) {
+        std::lock_guard<std::mutex> lk(vcache->mu);
+        for (auto &e : vcache->entries) {
+            if (e.is_video == is_video && e.hash == h && e.uri_len == uri.size() && e.uri_sig == sig) {
+                e.last_used = ++vcache->clock;
+                out_entry = e;
+                return true;
+            }
+        }
+    }
+    GlMetalInfo minfo;
+    gl_metal_info(eng, &minfo);
+    int dim = (minfo.dim > 0) ? minfo.dim : 6656;
+    char verr[512] = {0};
+    float *raw_emb = nullptr;
+    GlVisionCacheEntry fresh;
+    fresh.hash = h;
+    fresh.uri_len = uri.size();
+    fresh.uri_sig = std::move(sig);
+    fresh.is_video = is_video;
+    if (!is_video) {
+        int n_tok = 0;
+        if (gl_metal_encode_image_uri(eng, uri.data(), uri.size(), &raw_emb, &n_tok, verr, sizeof(verr)) != 0 || !raw_emb || n_tok <= 0) {
+            if (raw_emb) free(raw_emb);
+            err_out = verr[0] ? std::string(verr) : "ViT-G/14 image encode failed";
+            return false;
+        }
+        fresh.n_tokens = n_tok;
+        fresh.embeds_f32.assign(raw_emb, raw_emb + (size_t)n_tok * (size_t)dim);
+        free(raw_emb);
+    } else {
+        int n_grp = 0, tpg = 0;
+        double gtimes[64] = {0};
+        if (gl_metal_encode_video_uri(eng, uri.data(), uri.size(), &raw_emb, &n_grp, &tpg, gtimes, 64, verr, sizeof(verr)) != 0 || !raw_emb || n_grp <= 0 || tpg <= 0) {
+            if (raw_emb) free(raw_emb);
+            err_out = verr[0] ? std::string(verr) : "ViT-G/14 video encode failed";
+            return false;
+        }
+        fresh.n_groups = n_grp;
+        fresh.toks_per_group = tpg;
+        fresh.n_tokens = n_grp * tpg;
+        fresh.group_times.assign(gtimes, gtimes + n_grp);
+        fresh.embeds_f32.assign(raw_emb, raw_emb + (size_t)fresh.n_tokens * (size_t)dim);
+        free(raw_emb);
+    }
+    out_entry = fresh;
+    if (vcache) {
+        std::lock_guard<std::mutex> lk(vcache->mu);
+        while (vcache->entries.size() >= 4) {
+            size_t vic = 0;
+            for (size_t i = 1; i < vcache->entries.size(); i++) {
+                if (vcache->entries[i].last_used < vcache->entries[vic].last_used) vic = i;
+            }
+            vcache->entries.erase(vcache->entries.begin() + (ptrdiff_t)vic);
+        }
+        fresh.last_used = ++vcache->clock;
+        vcache->entries.push_back(std::move(fresh));
+    }
+    return true;
+}
+
 static size_t gl_build_atem_prompt(
-    const GlMetalEngine *eng,
+    GlMetalEngine *eng,
     const GlJVal *messages,
     const GlJVal *tools,
     const GlJVal *response_format,
     const std::string &reasoning_effort,
     std::vector<uint32_t> &out,
     GlToolSchemaMap &schemas_out,
-    bool system_only = false
+    bool system_only = false,
+    GlVisionCache *vcache = nullptr,
+    GlPromptVision *vis_out = nullptr
 ) {
     out.clear();
     schemas_out.clear();
+    if (vis_out) {
+        vis_out->pos_map.clear();
+        vis_out->embeds_f32.clear();
+        vis_out->n_vis_toks = 0;
+        vis_out->spans.clear();
+        vis_out->err_msg.clear();
+        vis_out->failed = false;
+    }
 
     size_t rest_start = 0;
     std::string instructions;
@@ -761,6 +1041,73 @@ static size_t gl_build_atem_prompt(
     if (system_only) return static_prefix_len;
 
     std::string conv;
+    auto flush_conv = [&]() {
+        if (!conv.empty()) {
+            gl_append_tokens(eng, conv, out);
+            conv.clear();
+        }
+    };
+    auto append_content_mm = [&](const GlJVal *content) {
+        if (!content || content->type == GLJ_NULL) return;
+        if (content->type != GLJ_ARR) {
+            conv += gl_render_content(content);
+            return;
+        }
+        for (const auto &part : content->arr) {
+            bool is_vid = false;
+            std::string media_uri;
+            if (gl_extract_media_part(part, is_vid, media_uri)) {
+                if (!vis_out) continue;
+                GlVisionCacheEntry ve;
+                std::string verr;
+                if (!gl_encode_media_cached(eng, vcache, is_vid, media_uri, ve, verr)) {
+                    vis_out->failed = true;
+                    vis_out->err_msg = verr;
+                    return;
+                }
+                flush_conv();
+                if (vis_out->pos_map.size() < out.size()) vis_out->pos_map.resize(out.size(), -1);
+                uint32_t span_start = (uint32_t)out.size();
+                int base_vi = vis_out->n_vis_toks;
+                if (!is_vid) {
+                    out.push_back(GL_TOK_IMG_START);
+                    vis_out->pos_map.push_back(-1);
+                    for (int k = 0; k < ve.n_tokens; k++) {
+                        out.push_back(GL_TOK_PATCH);
+                        vis_out->pos_map.push_back(base_vi + k);
+                    }
+                    out.push_back(GL_TOK_IMG_END);
+                    vis_out->pos_map.push_back(-1);
+                } else {
+                    out.push_back(GL_TOK_VID_START);
+                    vis_out->pos_map.push_back(-1);
+                    for (int g = 0; g < ve.n_groups; g++) {
+                        char tlabel[48];
+                        snprintf(tlabel, sizeof(tlabel), "Time: %.1fs", ve.group_times[(size_t)g]);
+                        gl_append_tokens(eng, tlabel, out);
+                        vis_out->pos_map.resize(out.size(), -1);
+                        for (int k = 0; k < ve.toks_per_group; k++) {
+                            out.push_back(GL_TOK_VIDEO);
+                            vis_out->pos_map.push_back(base_vi + g * ve.toks_per_group + k);
+                        }
+                        out.push_back((g + 1 < ve.n_groups) ? GL_TOK_VID_SEP : GL_TOK_VID_END);
+                        vis_out->pos_map.push_back(-1);
+                    }
+                }
+                vis_out->embeds_f32.insert(vis_out->embeds_f32.end(), ve.embeds_f32.begin(), ve.embeds_f32.end());
+                vis_out->n_vis_toks += ve.n_tokens;
+                vis_out->spans.push_back({span_start, (uint32_t)out.size(), ve.hash});
+                continue;
+            }
+            const GlJVal *pt = part.get("type");
+            if (pt && pt->type == GLJ_STR &&
+                (pt->sval == "text" || pt->sval == "input_text" || pt->sval == "output_text")) {
+                const GlJVal *tx = part.get("text");
+                if (tx && tx->type == GLJ_STR) conv += gl_esc(tx->sval);
+            }
+        }
+    };
+
     if (messages && messages->type == GLJ_ARR) {
         const auto &arr = messages->arr;
         for (size_t i = rest_start; i < arr.size(); i++) {
@@ -784,7 +1131,9 @@ static size_t gl_build_atem_prompt(
                 if (rt && rt->type == GLJ_BOOL && rt->bval && ts && ts->type == GLJ_STR && !ts->sval.empty()) {
                     conv += "[" + gl_esc_header(ts->sval) + "] ";
                 }
-                conv += gl_render_content(m.get("content")) + "<|eot|>";
+                append_content_mm(m.get("content"));
+                if (vis_out && vis_out->failed) return static_prefix_len;
+                conv += "<|eot|>";
             } else if (role == "tool") {
                 std::string tname;
                 if (const GlJVal *nv = m.get("name")) {
@@ -813,8 +1162,10 @@ static size_t gl_build_atem_prompt(
                     }
                 }
                 if (tname.empty()) tname = "tool";
-                conv += "<|start|>tool " + gl_esc_header(tname) + "<|message|><tool_output name=\"" + gl_esc_attr(tname) + "\">\n"
-                      + gl_render_content(m.get("content")) + "\n</tool_output><|eot|>";
+                conv += "<|start|>tool " + gl_esc_header(tname) + "<|message|><tool_output name=\"" + gl_esc_attr(tname) + "\">\n";
+                append_content_mm(m.get("content"));
+                if (vis_out && vis_out->failed) return static_prefix_len;
+                conv += "\n</tool_output><|eot|>";
             } else if (role == "assistant") {
                 const GlJVal *rc = m.get("reasoning_content");
                 if (!rc || rc->type != GLJ_STR || rc->sval.empty()) rc = m.get("reasoning");
@@ -858,6 +1209,9 @@ static size_t gl_build_atem_prompt(
     }
     conv += "<|start|>assistant";
     gl_append_tokens(eng, conv, out);
+    if (vis_out && vis_out->n_vis_toks > 0) {
+        vis_out->pos_map.resize(out.size(), -1);
+    }
     return static_prefix_len;
 }
 
@@ -1500,8 +1854,8 @@ int main(int argc, char **argv) {
 #endif
     GlMetalConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.max_seq = 32768;
-    cfg.prefill_chunk = 512;
+    cfg.max_seq = 0;
+    cfg.prefill_chunk = 0;
     cfg.draft_k = -1;
     cfg.verbose = 1;
 
@@ -1509,28 +1863,62 @@ int main(int argc, char **argv) {
     int port = 8096;
     std::string model_id = "local/muse-glimmer-1.5";
     std::string cli_prompt;
+    std::vector<std::string> cli_images;
+    std::vector<std::string> cli_videos;
     std::string default_effort = "high";
     int cli_max_tokens = 256;
     float cli_temp = 0.0f;
     bool no_dflash = false;
+    bool no_mmproj = false;
+    bool zdr_mode = false;
     int64_t parent_pid = 0;
+
+    auto parse_global_kv_str = [](const char *s) -> int {
+        if (!s || !s[0] || strcmp(s, "auto") == 0) return 0;
+        if (strcmp(s, "bf16") == 0 || strcmp(s, "f16") == 0 || strcmp(s, "fp16") == 0) return 1;
+        if (strcmp(s, "nvfp4") == 0) return 2;
+        if (strcmp(s, "fq4") == 0 || strcmp(s, "fractional_q4") == 0 || strcmp(s, "int4") == 0) return 3;
+        return -1;
+    };
+
+    if (const char *em = getenv("PSIONIC_GLIMMER_MODEL"))     { if (em[0]) cfg.model_path  = em; }
+    if (const char *ed = getenv("PSIONIC_GLIMMER_DFLASH"))    { if (ed[0]) cfg.dflash_path = ed; }
+    if (const char *ev = getenv("PSIONIC_GLIMMER_MMPROJ"))    { if (ev[0]) cfg.mmproj_path = ev; }
+    if (const char *el = getenv("PSIONIC_GLIMMER_LORA"))      { if (el[0]) cfg.lora_path   = el; }
+    if (const char *ek = getenv("PSIONIC_GLIMMER_GLOBAL_KV")) {
+        int kv_m = parse_global_kv_str(ek);
+        if (kv_m >= 0) cfg.global_kv_mode = kv_m;
+    }
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if ((strcmp(a, "--model") == 0 || strcmp(a, "-m") == 0) && i + 1 < argc) cfg.model_path = argv[++i];
         else if ((strcmp(a, "--dflash2") == 0 || strcmp(a, "--dflash") == 0) && i + 1 < argc) cfg.dflash_path = argv[++i];
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) cfg.mmproj_path = argv[++i];
+        else if (strcmp(a, "--no-mmproj") == 0) no_mmproj = true;
+        else if (strcmp(a, "--lora") == 0 && i + 1 < argc) cfg.lora_path = argv[++i];
+        else if (strcmp(a, "--global-kv") == 0 && i + 1 < argc) {
+            int kv_m = parse_global_kv_str(argv[++i]);
+            if (kv_m < 0) {
+                fprintf(stderr, "error: invalid --global-kv '%s' (expected auto|bf16|nvfp4|fq4)\n", argv[i]);
+                return 2;
+            }
+            cfg.global_kv_mode = kv_m;
+        }
         else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) cfg.kernels_path = argv[++i];
         else if (strcmp(a, "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if ((strcmp(a, "--port") == 0 || strcmp(a, "-p") == 0) && i + 1 < argc) port = atoi(argv[++i]);
         else if ((strcmp(a, "--max-seq") == 0 || strcmp(a, "--max-ctx") == 0 || strcmp(a, "--ctx-size") == 0) && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
-        else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) { (void)argv[++i]; /* single-slot Metal engine */ }
+        else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) { (void)argv[++i]; /* single-slot engine */ }
         else if (strcmp(a, "--auto-prefix-cache") == 0) { /* enabled by default */ }
+        else if (strcmp(a, "--zdr") == 0 || strcmp(a, "--confidential") == 0) { zdr_mode = true; }
         else if (strcmp(a, "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk = atoi(argv[++i]);
         else if (strcmp(a, "--draft-k") == 0 && i + 1 < argc) cfg.draft_k = atoi(argv[++i]);
         else if (strcmp(a, "--no-dflash") == 0) { no_dflash = true; cfg.draft_k = 0; }
         else if (strcmp(a, "--model-id") == 0 && i + 1 < argc) model_id = argv[++i];
         else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) cli_prompt = argv[++i];
+        else if (strcmp(a, "--image") == 0 && i + 1 < argc) cli_images.push_back(argv[++i]);
+        else if (strcmp(a, "--video") == 0 && i + 1 < argc) cli_videos.push_back(argv[++i]);
         else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) cli_max_tokens = atoi(argv[++i]);
         else if (strcmp(a, "--temp") == 0 && i + 1 < argc) cli_temp = (float)atof(argv[++i]);
         else if (strcmp(a, "--effort") == 0 && i + 1 < argc) default_effort = argv[++i];
@@ -1550,22 +1938,28 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             fprintf(stderr,
                 "Usage: psionic-glimmer-serve --model PATH [options]\n"
-                "  --model PATH        Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or model directory)\n"
-                "  --dflash2 PATH      dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (or directory)\n"
-                "  --mmproj PATH       Optional mmproj-Muse-Glimmer-1.5-30B-INT4.gguf\n"
+                "  --model PATH        Muse-Glimmer-1.5 GGUF file or Safetensors directory (Q4_K / NVFP4 / INT4 / BF16)\n"
+                "  --dflash2 PATH      DFlash-2 assistant GGUF file or Safetensors directory\n"
+                "  --mmproj PATH       Optional mmproj-Muse-Glimmer-1.5-30B-INT4.gguf (auto-discovered if adjacent)\n"
+                "  --no-mmproj         Disable automatic adjacent mmproj discovery\n"
+                "  --lora PATH         Optional PG15A surgical LoRA safetensors file/directory\n"
+                "  --global-kv MODE    Global KV cache format: auto|bf16|nvfp4|fq4 (default auto)\n"
                 "  --kernels PATH      Path to glimmer-kernels.metal / glimmer-kernels-cuda.ptxb\n"
                 "  --host ADDR         Bind host (default 127.0.0.1)\n"
                 "  --port PORT         Bind port (default 8096)\n"
                 "  --parent-pid PID    Exit cleanly when parent process PID exits\n"
                 "  --max-seq N         Max Global KV context length (default 32768)\n"
                 "  --max-ctx N         Alias for --max-seq\n"
-                "  --max-slots N       Slot cap (single-slot Metal engine; accepts 1)\n"
+                "  --max-slots N       Slot cap (single-slot engine; accepts 1)\n"
                 "  --auto-prefix-cache Enable automatic system+turn KV prefix cache\n"
-                "  --prefill-chunk N   Prefill batch size (default 256)\n"
+                "  --zdr               Zero-data-retention confidential serving mode\n"
+                "  --prefill-chunk N   Prefill batch size (default 256/512)\n"
                 "  --draft-k N         DFlash-2 draft tokens per step 0..15 (default auto=15)\n"
                 "  --no-dflash         Disable DFlash-2 speculative decoding\n"
                 "  --model-id ID       Served model ID (default local/muse-glimmer-1.5)\n"
                 "  --prompt TEXT       Run one-shot CLI generation and exit\n"
+                "  --image PATH|URI    Attach image file or data: URI for --prompt (repeatable)\n"
+                "  --video PATH|URI    Attach YUV4MPEG2/MJPEG video file or data: URI for --prompt (repeatable)\n"
                 "  --max-tokens N      Max tokens for --prompt (default 256)\n"
                 "  --temp F            Temperature for --prompt (default 0.0 greedy)\n"
                 "  --effort LEVEL      Default reasoning effort: low|medium|high|xhigh (default high)\n"
@@ -1578,6 +1972,7 @@ int main(int argc, char **argv) {
     }
 
     static char resolved_model[1024];
+    static char resolved_mmproj[1024];
     if (!cfg.model_path || !cfg.model_path[0]) {
         const char *home = getenv("HOME");
         if (home && home[0]) {
@@ -1591,12 +1986,39 @@ int main(int argc, char **argv) {
     } else {
         struct stat st;
         if (stat(cfg.model_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-            snprintf(resolved_model, sizeof(resolved_model),
-                     "%s/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", cfg.model_path);
-            cfg.model_path = resolved_model;
+            char st_idx[1024], st_one[1024], gguf_cand[1024];
+            snprintf(st_idx, sizeof(st_idx), "%s/model.safetensors.index.json", cfg.model_path);
+            snprintf(st_one, sizeof(st_one), "%s/model.safetensors", cfg.model_path);
+            snprintf(gguf_cand, sizeof(gguf_cand), "%s/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", cfg.model_path);
+            struct stat st2;
+            if (stat(st_idx, &st2) != 0 && stat(st_one, &st2) != 0 && stat(gguf_cand, &st2) == 0) {
+                snprintf(resolved_model, sizeof(resolved_model), "%s", gguf_cand);
+                cfg.model_path = resolved_model;
+            }
         }
     }
     if (no_dflash) cfg.dflash_path = nullptr;
+    if (no_mmproj) {
+        cfg.mmproj_path = nullptr;
+    } else if (!cfg.mmproj_path || !cfg.mmproj_path[0]) {
+        /* Auto-discover adjacent mmproj-Muse-Glimmer-1.5-30B-INT4.gguf when loading GGUF */
+        struct stat st_m;
+        if (stat(cfg.model_path, &st_m) == 0 && !S_ISDIR(st_m.st_mode)) {
+            const char *slash = strrchr(cfg.model_path, '/');
+            if (slash) {
+                size_t dlen = (size_t)(slash - cfg.model_path);
+                if (dlen + 48 < sizeof(resolved_mmproj)) {
+                    memcpy(resolved_mmproj, cfg.model_path, dlen);
+                    snprintf(resolved_mmproj + dlen, sizeof(resolved_mmproj) - dlen,
+                             "/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf");
+                    struct stat st_mm;
+                    if (stat(resolved_mmproj, &st_mm) == 0 && S_ISREG(st_mm.st_mode)) {
+                        cfg.mmproj_path = resolved_mmproj;
+                    }
+                }
+            }
+        }
+    }
 
     PsionicParentWatch parent_watch;
     memset(&parent_watch, 0, sizeof(parent_watch));
@@ -1611,6 +2033,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Pre-read any CLI --image / --video files into base64 data: URIs before entering sandbox */
+    std::vector<std::string> cli_image_uris;
+    std::vector<std::string> cli_video_uris;
+    for (const auto &ip : cli_images) {
+        std::string u, e;
+        if (!gl_file_to_data_uri(ip, false, u, e)) {
+            psionic_parent_watch_stop(&parent_watch);
+            fprintf(stderr, "error: %s\n", e.c_str());
+            return 2;
+        }
+        cli_image_uris.push_back(std::move(u));
+    }
+    for (const auto &vp : cli_videos) {
+        std::string u, e;
+        if (!gl_file_to_data_uri(vp, true, u, e)) {
+            psionic_parent_watch_stop(&parent_watch);
+            fprintf(stderr, "error: %s\n", e.c_str());
+            return 2;
+        }
+        cli_video_uris.push_back(std::move(u));
+    }
+
     char err[512] = {0};
     GlMetalEngine *eng = gl_metal_open(&cfg, err, sizeof(err));
     if (!eng) {
@@ -1618,6 +2062,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: gl_metal_open failed: %s\n", err);
         return 1;
     }
+    {
+        GlMetalInfo open_info;
+        gl_metal_info(eng, &open_info);
+        if (open_info.max_seq > 0) cfg.max_seq = open_info.max_seq;
+    }
+    GlVisionCache vision_cache;
 
     /* One-shot CLI mode */
     if (!cli_prompt.empty()) {
@@ -1626,17 +2076,60 @@ int main(int argc, char **argv) {
         GlJVal umsg;
         umsg.type = GLJ_OBJ;
         GlJVal r_val; r_val.type = GLJ_STR; r_val.sval = "user";
-        GlJVal c_val; c_val.type = GLJ_STR; c_val.sval = cli_prompt;
+        GlJVal c_val;
+        if (cli_image_uris.empty() && cli_video_uris.empty()) {
+            c_val.type = GLJ_STR;
+            c_val.sval = cli_prompt;
+        } else {
+            c_val.type = GLJ_ARR;
+            for (const auto &iu : cli_image_uris) {
+                GlJVal p; p.type = GLJ_OBJ;
+                GlJVal t; t.type = GLJ_STR; t.sval = "image_url";
+                GlJVal uo; uo.type = GLJ_OBJ;
+                GlJVal us; us.type = GLJ_STR; us.sval = iu;
+                uo.obj.emplace_back("url", std::move(us));
+                p.obj.emplace_back("type", std::move(t));
+                p.obj.emplace_back("image_url", std::move(uo));
+                c_val.arr.push_back(std::move(p));
+            }
+            for (const auto &vu : cli_video_uris) {
+                GlJVal p; p.type = GLJ_OBJ;
+                GlJVal t; t.type = GLJ_STR; t.sval = "video_url";
+                GlJVal uo; uo.type = GLJ_OBJ;
+                GlJVal us; us.type = GLJ_STR; us.sval = vu;
+                uo.obj.emplace_back("url", std::move(us));
+                p.obj.emplace_back("type", std::move(t));
+                p.obj.emplace_back("video_url", std::move(uo));
+                c_val.arr.push_back(std::move(p));
+            }
+            GlJVal tp; tp.type = GLJ_OBJ;
+            GlJVal tt; tt.type = GLJ_STR; tt.sval = "text";
+            GlJVal tx; tx.type = GLJ_STR; tx.sval = cli_prompt;
+            tp.obj.emplace_back("type", std::move(tt));
+            tp.obj.emplace_back("text", std::move(tx));
+            c_val.arr.push_back(std::move(tp));
+        }
         umsg.obj.emplace_back("role", std::move(r_val));
         umsg.obj.emplace_back("content", std::move(c_val));
         msgs_arr.arr.push_back(std::move(umsg));
 
         std::vector<uint32_t> prompt_toks;
         GlToolSchemaMap schemas;
-        gl_build_atem_prompt(eng, &msgs_arr, nullptr, nullptr, default_effort, prompt_toks, schemas);
+        GlPromptVision cli_vis;
+        gl_build_atem_prompt(eng, &msgs_arr, nullptr, nullptr, default_effort, prompt_toks, schemas,
+                             false, &vision_cache, &cli_vis);
+        if (cli_vis.failed) {
+            fprintf(stderr, "error: vision encode failed: %s\n", cli_vis.err_msg.c_str());
+            gl_metal_close(eng);
+            return 1;
+        }
 
         double pf0 = gl_now_ms(), gsec = 0.0;
-        if (gl_metal_forward(eng, prompt_toks.data(), (int)prompt_toks.size(), 1, &gsec, err, sizeof(err)) != 0) {
+        const int32_t *vpm = (cli_vis.n_vis_toks > 0) ? cli_vis.pos_map.data() : nullptr;
+        const float *veb = (cli_vis.n_vis_toks > 0) ? cli_vis.embeds_f32.data() : nullptr;
+        if (gl_metal_forward_vision_cb(eng, prompt_toks.data(), (int)prompt_toks.size(),
+                                       vpm, veb, cli_vis.n_vis_toks,
+                                       1, nullptr, nullptr, &gsec, err, sizeof(err)) != 0) {
             fprintf(stderr, "error: prefill failed: %s\n", err);
             gl_metal_close(eng);
             return 1;
@@ -1879,19 +2372,30 @@ int main(int argc, char **argv) {
     {
         GlMetalInfo boot_info;
         gl_metal_info(eng, &boot_info);
-        fprintf(stderr, "[glimmer] listening on http://%s:%d/v1 (model=%s, max_seq=%d, dflash=%s, draft_k=%d)\n",
-                host.c_str(), bound_port, model_id.c_str(), boot_info.max_seq,
-                boot_info.dflash_ready ? "ready" : "off", boot_info.draft_k);
+        const char *wm_s = (boot_info.weight_mode == 1) ? "nvfp4"
+                         : (boot_info.weight_mode == 2) ? "fq4"
+                         : (boot_info.weight_mode == 3) ? "bf16" : "q4_k";
+        const char *kv_s = (boot_info.global_kv_mode == 1) ? "nvfp4"
+                         : (boot_info.global_kv_mode == 2) ? "fq4_gs32" : "bf16";
+        fprintf(stderr,
+                "[glimmer] listening on http://%s:%d/v1 (model=%s, weights=%s, glb_kv=%s, max_seq=%d, dflash=%s, draft_k=%d, vision=%s, lora=%s, zdr=%s)\n",
+                host.c_str(), bound_port, model_id.c_str(), wm_s, kv_s, boot_info.max_seq,
+                boot_info.dflash_ready ? "ready" : "off", boot_info.draft_k,
+                boot_info.vision_ready ? "ready" : "off",
+                boot_info.lora_ready ? "ready" : "off",
+                zdr_mode ? "true" : "false");
     }
 
     struct GlSnapLruEntry {
-        GlStateSnap          *snap;
-        std::vector<uint32_t> tokens;
-        uint64_t              last_used;
-        size_t                approx_bytes;
+        GlStateSnap           *snap;
+        std::vector<uint32_t>  tokens;
+        std::vector<GlVisSpan> vis_spans;
+        uint64_t               last_used;
+        size_t                 approx_bytes;
     };
     std::mutex infer_mu;
-    std::vector<uint32_t> cached_tokens;
+    std::vector<uint32_t>  cached_tokens;
+    std::vector<GlVisSpan> cached_vis_spans;
     std::vector<GlSnapLruEntry> snap_lru;
     uint64_t snap_lru_clock = 1;
     std::atomic<uint64_t> req_seq{1};
@@ -1899,6 +2403,14 @@ int main(int argc, char **argv) {
     std::atomic<uint64_t> cache_dev_hits{0};
     std::atomic<uint64_t> cache_dev_toks{0};
     std::atomic<uint64_t> cache_evictions{0};
+
+    auto slice_vis_spans = [](const std::vector<GlVisSpan> &src, size_t n_toks) {
+        std::vector<GlVisSpan> out;
+        for (const auto &sp : src) {
+            if (sp.end_pos <= n_toks) out.push_back(sp);
+        }
+        return out;
+    };
 
     struct GlCorpusEntry {
         std::string          corpus_id;
@@ -1920,11 +2432,13 @@ int main(int argc, char **argv) {
         }
     };
 
-    auto snap_lru_put = [&](const uint32_t *toks_ptr, size_t n_toks) {
+    auto snap_lru_put = [&](const uint32_t *toks_ptr, size_t n_toks, const std::vector<GlVisSpan> &req_spans) {
         if (!toks_ptr || n_toks == 0 || gl_metal_pos(eng) != (int)n_toks) return;
+        std::vector<GlVisSpan> p_spans = slice_vis_spans(req_spans, n_toks);
         for (auto &ent : snap_lru) {
             if (ent.tokens.size() == n_toks &&
-                memcmp(ent.tokens.data(), toks_ptr, n_toks * sizeof(uint32_t)) == 0) {
+                memcmp(ent.tokens.data(), toks_ptr, n_toks * sizeof(uint32_t)) == 0 &&
+                gl_vis_clamp_lcp(ent.vis_spans, p_spans, n_toks) == n_toks) {
                 ent.last_used = ++snap_lru_clock;
                 return;
             }
@@ -1953,18 +2467,22 @@ int main(int argc, char **argv) {
         GlSnapLruEntry ne;
         ne.snap = ns;
         ne.tokens.assign(toks_ptr, toks_ptr + n_toks);
+        ne.vis_spans = std::move(p_spans);
         ne.last_used = ++snap_lru_clock;
         ne.approx_bytes = approx;
         snap_lru.push_back(std::move(ne));
     };
 
-    auto snap_lru_best = [&](const std::vector<uint32_t> &ptoks, size_t max_len) -> GlSnapLruEntry * {
+    auto snap_lru_best = [&](const std::vector<uint32_t> &ptoks,
+                             const std::vector<GlVisSpan> &req_spans,
+                             size_t max_len) -> GlSnapLruEntry * {
         GlSnapLruEntry *best = nullptr;
         for (auto &ent : snap_lru) {
             size_t elen = ent.tokens.size();
             if (elen == 0 || elen > max_len || elen > ptoks.size()) continue;
             if (best && elen <= best->tokens.size()) continue;
-            if (memcmp(ptoks.data(), ent.tokens.data(), elen * sizeof(uint32_t)) == 0) {
+            if (memcmp(ptoks.data(), ent.tokens.data(), elen * sizeof(uint32_t)) == 0 &&
+                gl_vis_clamp_lcp(ent.vis_spans, req_spans, elen) == elen) {
                 best = &ent;
             }
         }
@@ -2033,11 +2551,18 @@ int main(int argc, char **argv) {
                 return;
             }
 
-            if (method == "GET" && (path == "/health" || path == "/v1/health")) {
+            if (method == "GET" && (path == "/health" || path == "/v1/health" || path == "/healthz")) {
                 GlMetalInfo info;
                 gl_metal_info(eng, &info);
+                const char *wm_s = (info.weight_mode == 1) ? "nvfp4"
+                                 : (info.weight_mode == 2) ? "fq4"
+                                 : (info.weight_mode == 3) ? "bf16" : "q4_k";
+                const char *kv_s = (info.global_kv_mode == 1) ? "nvfp4"
+                                 : (info.global_kv_mode == 2) ? "fq4_gs32" : "bf16";
                 int live_inf = psionic_abort_reg_in_flight(&abort_reg);
                 int draining = psionic_abort_reg_draining(&abort_reg);
+                int act_slots = live_inf > 0 ? 1 : 0;
+                int queued_reqs = live_inf > 1 ? (live_inf - 1) : 0;
                 int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
                 PsionicResidencySnapshot rsnap;
                 psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
@@ -2045,12 +2570,19 @@ int main(int argc, char **argv) {
                 (void)psionic_format_residency_fields_json(rfields, sizeof(rfields), live_inf, draining, &rsnap);
                 std::string esc_model;
                 glj_escape(esc_model, model_id);
-                char hbuf[896];
+                char hbuf[1280];
                 snprintf(hbuf, sizeof(hbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"model\":\"%s\",\"model_id\":\"%s\","
-                    "\"dflash_ready\":%s,\"draft_k\":%d,\"max_ctx\":%d,\"max_slots\":1%s}",
+                    "\"weight_mode\":\"%s\",\"global_kv_mode\":\"%s\","
+                    "\"dflash_ready\":%s,\"draft_k\":%d,\"vision_ready\":%s,\"lora_ready\":%s,"
+                    "\"zdr\":%s,\"active_slots\":%d,\"queued_requests\":%d,"
+                    "\"max_ctx\":%d,\"max_slots\":1%s}",
                     esc_model.c_str(), esc_model.c_str(),
-                    info.dflash_ready ? "true" : "false", info.draft_k, info.max_seq, rfields);
+                    wm_s, kv_s,
+                    info.dflash_ready ? "true" : "false", info.draft_k,
+                    info.vision_ready ? "true" : "false", info.lora_ready ? "true" : "false",
+                    zdr_mode ? "true" : "false", act_slots, queued_reqs,
+                    info.max_seq, rfields);
                 gl_http_send_json(cfd, 200, "OK", hbuf);
                 close(cfd);
                 return;
@@ -2110,38 +2642,55 @@ int main(int argc, char **argv) {
                 char syb_fields[1536];
                 (void)psionic_format_server_info_syb_fields_json(
                     syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
+                const char *wm_s = (info.weight_mode == 1) ? "nvfp4"
+                                 : (info.weight_mode == 2) ? "fq4"
+                                 : (info.weight_mode == 3) ? "bf16" : "q4_k";
+                const char *kv_s = (info.global_kv_mode == 1) ? "nvfp4"
+                                 : (info.global_kv_mode == 2) ? "fq4_gs32" : "bf16";
+                std::string lora_path_json = "null";
+                std::string lora_id_json = "null";
+                if (info.lora_ready && cfg.lora_path && cfg.lora_path[0]) {
+                    lora_path_json = glj_quote(cfg.lora_path);
+                    lora_id_json = "\"pg15a-surgical\"";
+                }
                 int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);
                 std::string esc_model;
                 glj_escape(esc_model, model_id);
-                char pbuf[6144];
+                char pbuf[6656];
                 snprintf(pbuf, sizeof(pbuf),
-                    "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-glimmer-v1\","
+                    "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-glimmer-v2\","
                     "\"psionic_wire_versions\":[1,2],"
                     "\"backend\":\"%s\",\"active_backend\":\"%s\","
                     "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"muse-glimmer-1.5\",\"architecture\":\"muse-glimmer\","
+                    "\"weight_mode\":\"%s\",\"global_kv_mode\":\"%s\","
                     "\"weights_sha256\":\"ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91\","
-                    "\"manifest_root\":null,\"lora_manifest_root\":null,\"active_lora_id\":null,\"active_lora_path\":null,"
-                    "\"max_ctx\":%d,\"kv_dtype\":\"bf16\",\"mtp_ready\":false,\"dflash_ready\":%s,\"draft_k\":%d,"
+                    "\"manifest_root\":null,\"lora_manifest_root\":null,\"lora_ready\":%s,\"active_lora_id\":%s,\"active_lora_path\":%s,"
+                    "\"max_ctx\":%d,\"kv_dtype\":\"%s\",\"mtp_ready\":false,\"dflash_ready\":%s,\"draft_k\":%d,"
                     "\"vision_ready\":%s,\"template_sha256\":null,\"chat_template_override\":null,"
                     "\"thinking_control\":\"reasoning_effort\",\"max_slots\":1,\"supports_tools\":true,"
-                    "\"decoder_harness\":true,\"zdr\":false,\"cache_ttl_sec\":0,\"disk_cache_encrypted\":false,"
+                    "\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":0,\"disk_cache_encrypted\":false,"
                     "\"gpu_allocated_mb\":%lld,\"ple_mmap_mb\":0,\"estimated_device_inf_mb\":%lld,\"estimated_host_inf_mb\":0,"
                     "\"default_generation_settings\":{\"n_ctx\":%d,\"max_ctx\":%d},"
                     "\"capacities\":{\"max_ctx\":%d,\"max_slots\":1,\"kv_cache_tokens\":%d,"
                     "\"qsa_slots\":0,\"gdn_slots\":0,\"swa_slots\":1,\"prefix_slots\":4},"
                     "\"capabilities\":{\"strict_tools\":false,\"structural_tag\":false,\"external_corpus\":true,"
                     "\"prefix_prewarm\":true,\"max_new_tokens_zero\":true,\"responses_api\":false,\"health_generate\":true,"
-                    "\"tiered_cache_telemetry\":true,\"vision\":%s,\"speculative_decoding\":%s},"
+                    "\"tiered_cache_telemetry\":true,\"vision\":%s,\"video\":%s,\"lora\":%s,\"speculative_decoding\":%s},"
                     "\"cache_stats\":{\"device_hits\":%llu,\"host_hits\":0,\"l3_hits\":0,"
                     "\"device_tokens\":%llu,\"host_tokens\":0,\"l3_tokens\":0,"
                     "\"evictions\":%llu,\"num_retractions_total\":0}%s}",
                     bk_str, act_bk, esc_model.c_str(), esc_model.c_str(),
-                    info.max_seq, info.dflash_ready ? "true" : "false", info.draft_k,
+                    wm_s, kv_s,
+                    info.lora_ready ? "true" : "false", lora_id_json.c_str(), lora_path_json.c_str(),
+                    info.max_seq, kv_s, info.dflash_ready ? "true" : "false", info.draft_k,
                     info.vision_ready ? "true" : "false",
+                    zdr_mode ? "true" : "false",
                     (long long)alloc_mb, (long long)alloc_mb,
                     info.max_seq, info.max_seq,
                     info.max_seq, info.max_seq,
                     info.vision_ready ? "true" : "false",
+                    info.vision_ready ? "true" : "false",
+                    info.lora_ready ? "true" : "false",
                     info.dflash_ready ? "true" : "false",
                     (unsigned long long)cache_dev_hits.load(std::memory_order_relaxed),
                     (unsigned long long)cache_dev_toks.load(std::memory_order_relaxed),
@@ -2206,6 +2755,7 @@ int main(int argc, char **argv) {
                         } else {
                             gl_metal_reset(eng);
                             cached_tokens.clear();
+                            cached_vis_spans.clear();
                         }
                         if (prc == 0) gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                         infer_mu.unlock();
@@ -2240,13 +2790,24 @@ int main(int argc, char **argv) {
             if (method == "GET" && (path == "/v1/models" || path == "/models")) {
                 GlMetalInfo info;
                 gl_metal_info(eng, &info);
+                const char *wm_s = (info.weight_mode == 1) ? "nvfp4"
+                                 : (info.weight_mode == 2) ? "fq4"
+                                 : (info.weight_mode == 3) ? "bf16" : "q4_k";
+                const char *kv_s = (info.global_kv_mode == 1) ? "nvfp4"
+                                 : (info.global_kv_mode == 2) ? "fq4_gs32" : "bf16";
+                const char *mods = info.vision_ready ? "[\"text\",\"image\",\"video\"]" : "[\"text\"]";
                 std::string esc_model;
                 glj_escape(esc_model, model_id);
-                char mbuf[512];
+                char mbuf[768];
                 snprintf(mbuf, sizeof(mbuf),
                     "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-                    "\"owned_by\":\"meta-models\",\"context_window\":%d}]}",
-                    esc_model.c_str(), info.max_seq);
+                    "\"owned_by\":\"meta-models\",\"context_window\":%d,"
+                    "\"weight_mode\":\"%s\",\"global_kv_mode\":\"%s\","
+                    "\"vision_ready\":%s,\"lora_ready\":%s,\"modalities\":%s}]}",
+                    esc_model.c_str(), info.max_seq, wm_s, kv_s,
+                    info.vision_ready ? "true" : "false",
+                    info.lora_ready ? "true" : "false",
+                    mods);
                 gl_http_send_json(cfd, 200, "OK", mbuf);
                 close(cfd);
                 return;
@@ -2285,13 +2846,17 @@ int main(int argc, char **argv) {
                 if (const GlJVal *ev = root.get("reasoning_effort")) {
                     if (ev->type == GLJ_STR && !ev->sval.empty()) effort = ev->sval;
                 }
+                bool pw_has_media = !sys_only && gl_messages_have_media(msgs);
                 std::vector<uint32_t> prompt_toks;
                 GlToolSchemaMap req_schemas;
-                (void)gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only);
-                if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
-                    gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid prewarm prefix\"}}");
-                    close(cfd);
-                    return;
+                GlPromptVision pw_vis;
+                if (!pw_has_media) {
+                    (void)gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only);
+                    if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                        gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid prewarm prefix\"}}");
+                        close(cfd);
+                        return;
+                    }
                 }
                 double t0 = gl_now_ms();
                 int cached_hit = 0;
@@ -2307,29 +2872,45 @@ int main(int argc, char **argv) {
                         close(cfd);
                         return;
                     }
+                    if (pw_has_media) {
+                        (void)gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas,
+                                                   sys_only, &vision_cache, &pw_vis);
+                        if (pw_vis.failed || prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                            std::string emsg;
+                            glj_escape(emsg, pw_vis.failed ? pw_vis.err_msg : "invalid prewarm prefix");
+                            gl_http_send_json(cfd, 400, "Bad Request",
+                                              "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + emsg + "\"}}");
+                            close(cfd);
+                            return;
+                        }
+                    }
                     if (!cached_tokens.empty()) {
                         size_t max_lcp = std::min(cached_tokens.size(), prompt_toks.size());
                         size_t lcp = 0;
                         while (lcp < max_lcp && cached_tokens[lcp] == prompt_toks[lcp]) lcp++;
+                        lcp = gl_vis_clamp_lcp(cached_vis_spans, pw_vis.spans, lcp);
                         int cur_pos = gl_metal_pos(eng);
                         if (lcp > 0 && cur_pos == (int)cached_tokens.size() && (cur_pos - (int)lcp) <= 2048) {
                             if ((int)lcp < cur_pos) {
                                 gl_metal_rewind_within_swa(eng, (int)lcp);
                                 cached_tokens.resize(lcp);
+                                cached_vis_spans = slice_vis_spans(cached_vis_spans, lcp);
                             }
                             if (gl_metal_pos(eng) == (int)lcp) cached_hit = (int)lcp;
                         }
                     }
-                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, prompt_toks.size())) {
+                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, pw_vis.spans, prompt_toks.size())) {
                         if ((int)best->tokens.size() > cached_hit && gl_metal_snap_restore(eng, best->snap) == 0) {
                             best->last_used = ++snap_lru_clock;
                             cached_hit = (int)best->tokens.size();
                             cached_tokens = best->tokens;
+                            cached_vis_spans = best->vis_spans;
                         }
                     }
                     if (cached_hit == 0) {
                         gl_metal_reset(eng);
                         cached_tokens.clear();
+                        cached_vis_spans.clear();
                     }
                     if (cached_hit > 0) {
                         cache_dev_hits.fetch_add(1, std::memory_order_relaxed);
@@ -2339,18 +2920,23 @@ int main(int argc, char **argv) {
                     if (to_prefill > 0) {
                         PrefillPingCtx pctx{cfd, false, true};
                         double gsec = 0.0;
-                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, 0,
-                                                  prefill_ping, &pctx, &gsec, perr, sizeof(perr));
+                        const int32_t *vpm = (pw_vis.n_vis_toks > 0) ? (pw_vis.pos_map.data() + cached_hit) : nullptr;
+                        const float *veb = (pw_vis.n_vis_toks > 0) ? pw_vis.embeds_f32.data() : nullptr;
+                        frc = gl_metal_forward_vision_cb(eng, prompt_toks.data() + cached_hit, to_prefill,
+                                                         vpm, veb, pw_vis.n_vis_toks, 0,
+                                                         prefill_ping, &pctx, &gsec, perr, sizeof(perr));
                         if (frc == 0) {
                             gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                             cached_tokens = prompt_toks;
-                            snap_lru_put(prompt_toks.data(), prompt_toks.size());
+                            cached_vis_spans = pw_vis.spans;
+                            snap_lru_put(prompt_toks.data(), prompt_toks.size(), pw_vis.spans);
                         } else {
                             gl_metal_reset(eng);
                             cached_tokens.clear();
+                            cached_vis_spans.clear();
                         }
                     } else {
-                        snap_lru_put(prompt_toks.data(), prompt_toks.size());
+                        snap_lru_put(prompt_toks.data(), prompt_toks.size(), pw_vis.spans);
                     }
                 }
                 if (frc != 0) {
@@ -2373,8 +2959,13 @@ int main(int argc, char **argv) {
                     std::lock_guard<std::mutex> lock(infer_mu);
                     gl_metal_reset(eng);
                     cached_tokens.clear();
+                    cached_vis_spans.clear();
                     for (auto &ent : snap_lru) gl_metal_snap_free(ent.snap);
                     snap_lru.clear();
+                }
+                {
+                    std::lock_guard<std::mutex> vlk(vision_cache.mu);
+                    vision_cache.entries.clear();
                 }
                 gl_http_send_json(cfd, 200, "OK", "{\"ok\":true,\"flushed\":true}");
                 close(cfd);
@@ -2473,6 +3064,11 @@ int main(int argc, char **argv) {
                 bool is_file_path = false;
                 if (const GlJVal *fp = root.get("file_path")) {
                     if (fp->type == GLJ_STR && !fp->sval.empty()) {
+                        if (zdr_mode) {
+                            gl_http_send_json(cfd, 403, "Forbidden", "{\"error\":{\"message\":\"file_path forbidden in --zdr mode\"}}");
+                            close(cfd);
+                            return;
+                        }
                         FILE *f = fopen(fp->sval.c_str(), "rb");
                         if (!f) {
                             gl_http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"cannot read file_path\"}}");
@@ -2683,15 +3279,19 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+                bool req_has_media = !sys_only_zero && gl_messages_have_media(msgs);
                 std::vector<uint32_t> prompt_toks;
                 GlToolSchemaMap req_schemas;
-                size_t static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only_zero);
-
-                if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
-                    gl_http_send_json(cfd, 400, "Bad Request",
-                        "{\"error\":{\"message\":\"prompt empty or exceeds max_seq (" + std::to_string(cfg.max_seq) + ")\"}}");
-                    close(cfd);
-                    return;
+                GlPromptVision req_vis;
+                size_t static_prefix_len = 0;
+                if (!req_has_media) {
+                    static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas, sys_only_zero);
+                    if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                        gl_http_send_json(cfd, 400, "Bad Request",
+                            "{\"error\":{\"message\":\"prompt empty or exceeds max_seq (" + std::to_string(cfg.max_seq) + ")\"}}");
+                        close(cfd);
+                        return;
+                    }
                 }
 
                 char crid[PSIONIC_ABORT_REQ_ID_MAX];
@@ -2702,6 +3302,24 @@ int main(int argc, char **argv) {
                     close(cfd);
                     return;
                 }
+                if (req_has_media) {
+                    static_prefix_len = gl_build_atem_prompt(eng, msgs, tools, resp_fmt, effort, prompt_toks, req_schemas,
+                                                             sys_only_zero, &vision_cache, &req_vis);
+                    if (req_vis.failed) {
+                        std::string emsg;
+                        glj_escape(emsg, req_vis.err_msg);
+                        gl_http_send_json(cfd, 400, "Bad Request",
+                            "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + emsg + "\"}}");
+                        close(cfd);
+                        return;
+                    }
+                    if (prompt_toks.empty() || (int)prompt_toks.size() + 1 >= cfg.max_seq) {
+                        gl_http_send_json(cfd, 400, "Bad Request",
+                            "{\"error\":{\"message\":\"prompt empty or exceeds max_seq (" + std::to_string(cfg.max_seq) + ")\"}}");
+                        close(cfd);
+                        return;
+                    }
+                }
 
                 size_t max_match = (max_tokens == 0) ? prompt_toks.size() : (prompt_toks.size() - 1);
                 int cached_hit = 0;
@@ -2709,11 +3327,13 @@ int main(int argc, char **argv) {
                     size_t max_lcp = std::min(cached_tokens.size(), max_match);
                     size_t lcp = 0;
                     while (lcp < max_lcp && cached_tokens[lcp] == prompt_toks[lcp]) lcp++;
+                    lcp = gl_vis_clamp_lcp(cached_vis_spans, req_vis.spans, lcp);
                     int cur_pos = gl_metal_pos(eng);
                     if (lcp > 0 && cur_pos == (int)cached_tokens.size() && (cur_pos - (int)lcp) <= 2048) {
                         if ((int)lcp < cur_pos) {
                             gl_metal_rewind_within_swa(eng, (int)lcp);
                             cached_tokens.resize(lcp);
+                            cached_vis_spans = slice_vis_spans(cached_vis_spans, lcp);
                         }
                         if (gl_metal_pos(eng) == (int)lcp) {
                             cached_hit = (int)lcp;
@@ -2721,11 +3341,12 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (cache_prompt) {
-                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, max_match)) {
+                    if (GlSnapLruEntry *best = snap_lru_best(prompt_toks, req_vis.spans, max_match)) {
                         if ((int)best->tokens.size() > cached_hit && gl_metal_snap_restore(eng, best->snap) == 0) {
                             best->last_used = ++snap_lru_clock;
                             cached_hit = (int)best->tokens.size();
                             cached_tokens = best->tokens;
+                            cached_vis_spans = best->vis_spans;
                         }
                     }
                 }
@@ -2736,6 +3357,7 @@ int main(int argc, char **argv) {
                     if (!cached_tokens.empty()) cache_evictions.fetch_add(1, std::memory_order_relaxed);
                     gl_metal_reset(eng);
                     cached_tokens.clear();
+                    cached_vis_spans.clear();
                 }
 
                 uint64_t rnum = req_seq.fetch_add(1);
@@ -2762,30 +3384,37 @@ int main(int argc, char **argv) {
                 PrefillPingCtx pctx{cfd, stream, true, 0, grand_to_prefill, cached_hit};
                 int frc = 0;
                 int want_logits = (max_tokens > 0) ? 1 : 0;
+                const float *veb = (req_vis.n_vis_toks > 0) ? req_vis.embeds_f32.data() : nullptr;
 
                 if (cache_prompt && cached_hit < (int)static_prefix_len &&
                     static_prefix_len >= 128 && static_prefix_len < prompt_toks.size()) {
                     prefill_ping(0, grand_to_prefill, &pctx);
                     int pre_n = (int)static_prefix_len - cached_hit;
-                    frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, pre_n, 0,
-                                              prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                    const int32_t *vpm0 = (req_vis.n_vis_toks > 0) ? (req_vis.pos_map.data() + cached_hit) : nullptr;
+                    frc = gl_metal_forward_vision_cb(eng, prompt_toks.data() + cached_hit, pre_n,
+                                                     vpm0, veb, req_vis.n_vis_toks, 0,
+                                                     prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     if (frc == 0) {
-                        snap_lru_put(prompt_toks.data(), static_prefix_len);
+                        snap_lru_put(prompt_toks.data(), static_prefix_len, req_vis.spans);
                         pctx.base_done = pre_n;
-                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + static_prefix_len,
-                                                  (int)(prompt_toks.size() - static_prefix_len), want_logits,
-                                                  prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                        const int32_t *vpm1 = (req_vis.n_vis_toks > 0) ? (req_vis.pos_map.data() + static_prefix_len) : nullptr;
+                        frc = gl_metal_forward_vision_cb(eng, prompt_toks.data() + static_prefix_len,
+                                                         (int)(prompt_toks.size() - static_prefix_len),
+                                                         vpm1, veb, req_vis.n_vis_toks, want_logits,
+                                                         prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     }
                 } else {
                     int to_prefill = (int)prompt_toks.size() - cached_hit;
                     if (to_prefill > 0) {
                         prefill_ping(0, to_prefill, &pctx);
-                        frc = gl_metal_forward_cb(eng, prompt_toks.data() + cached_hit, to_prefill, want_logits,
-                                                  prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
+                        const int32_t *vpm = (req_vis.n_vis_toks > 0) ? (req_vis.pos_map.data() + cached_hit) : nullptr;
+                        frc = gl_metal_forward_vision_cb(eng, prompt_toks.data() + cached_hit, to_prefill,
+                                                         vpm, veb, req_vis.n_vis_toks, want_logits,
+                                                         prefill_ping, &pctx, &gsec, req_err, sizeof(req_err));
                     }
                 }
                 if (frc == 0 && cache_prompt && max_tokens == 0) {
-                    snap_lru_put(prompt_toks.data(), prompt_toks.size());
+                    snap_lru_put(prompt_toks.data(), prompt_toks.size(), req_vis.spans);
                 }
                 if (frc != 0) {
                     if (frc == -1) {
@@ -2797,14 +3426,17 @@ int main(int argc, char **argv) {
                     }
                     gl_metal_reset(eng);
                     cached_tokens.clear();
+                    cached_vis_spans.clear();
                     close(cfd);
                     return;
                 }
                 gpu_step_heartbeat.fetch_add(1, std::memory_order_relaxed);
                 if (cache_prompt) {
                     cached_tokens = prompt_toks;
+                    cached_vis_spans = req_vis.spans;
                 } else {
                     cached_tokens.clear();
+                    cached_vis_spans.clear();
                 }
                 double ttft_ms = gl_now_ms() - pf0;
 
@@ -2946,6 +3578,7 @@ int main(int argc, char **argv) {
                             if (n_new <= 0) {
                                 gl_metal_reset(eng);
                                 cached_tokens.clear();
+                                cached_vis_spans.clear();
                                 break;
                             }
                             gsec += step_gs;
@@ -3004,6 +3637,7 @@ int main(int argc, char **argv) {
                 if (!cached_tokens.empty() && (int)cached_tokens.size() != gl_metal_pos(eng)) {
                     gl_metal_reset(eng);
                     cached_tokens.clear();
+                    cached_vis_spans.clear();
                 }
                 double dec_ms = gl_now_ms() - dec0;
                 double tok_s = em.completion_tokens > 0 ? (double)em.completion_tokens * 1000.0 / (dec_ms > 0.01 ? dec_ms : 0.01) : 0.0;

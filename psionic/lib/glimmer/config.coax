@@ -13,6 +13,52 @@ GlStatus :: enum u8 {
     bad_dflash;
     bad_budget;
     bad_effort;
+    bad_nvfp4;
+    bad_vision;
+    bad_fq4;
+}
+
+GlFq4TensorSpec :: struct {
+    rows:          int;
+    cols:          int;
+    packed_cols:   int;
+    scale_cols:    int;
+    group_size:    int;
+    kv_group_size: int;
+    act_bits:      int;
+    act_clamp:     int;
+}
+
+GlNvfp4TensorSpec :: struct {
+    rows:            int;
+    cols:            int;
+    packed_cols:     int;
+    scale_cols:      int;
+    block_size:      int;
+    has_input_scale: int;
+    weight_scale_2:  f32;
+    input_scale:     f32;
+}
+
+GlVisionConfig :: struct {
+    n_layers:               int;
+    dim:                    int;
+    hidden_dim:             int;
+    n_heads:                int;
+    head_dim:               int;
+    patch_size:             int;
+    patch_temporal:         int;
+    merge_size:             int;
+    pos_emb_side:           int;
+    sparse_factor:          int;
+    use_ij_pos_encoding:    int;
+    video_compression_ratio:int;
+    adapter_hidden:         int;
+    proj_dim:               int;
+    max_image_tokens:       int;
+    max_video_frame_tokens: int;
+    rope_theta:             f32;
+    ln_eps:                 f32;
 }
 
 GlConfig :: struct {
@@ -221,6 +267,145 @@ GlMemoryBudget :: struct {
     #assert gl_state_budget(c, 1, 2048, 1048577).status == GlStatus.bad_budget;
     #assert gl_state_budget(c, -1, 2048, 4096).status == GlStatus.bad_budget;
     #assert gl_state_budget(c, 2, 2048, 4096).status == GlStatus.bad_budget;
+
+    // Hybrid NVFP4 global KV budget: 13 Global layers @ 32768 slots * (2 KV * (64B E2M1 + 8B UE4M3) * 2) = 288 B/slot = 122,683,392 B
+    b_nv := gl_state_budget_kv(c, 1, 2048, 32768, 1);
+    #assert b_nv.status == GlStatus.ok;
+    #assert b_nv.swa_kv_bytes == 81788928;
+    #assert b_nv.global_kv_bytes == 122683392;
+    #assert b_nv.dflash_kv_bytes == 41943040;
+    #assert b_nv.total_state_bytes == 246415360;
+    #assert gl_state_budget_kv(c, 1, 2048, 32768, 0).global_kv_bytes == 436207616;
+    // Hybrid fractional_q4 (gs=32) global KV budget: 13 * 32768 * (2 KV * (64B q4 + 16B fp16 scale+offset) * 2) = 320 B/slot = 136,314,880 B
+    b_fq4 := gl_state_budget_kv(c, 1, 2048, 32768, 2);
+    #assert b_fq4.status == GlStatus.ok;
+    #assert b_fq4.global_kv_bytes == 136314880;
+    #assert b_fq4.total_state_bytes == 260046848;
+    #assert gl_state_budget_kv(c, 1, 2048, 32768, -1).status == GlStatus.bad_budget;
+    #assert gl_state_budget_kv(c, 1, 2048, 32768, 3).status == GlStatus.bad_budget;
+    #assert gl_state_budget_kv(bad, 1, 2048, 4096, 1).status == GlStatus.bad_rope;
+
+    // fractional_q4 (INT4w / INT8a / gs=32 global KV) tensor spec admission
+    fq_ok := GlFq4TensorSpec.{
+        rows = 8704, cols = 6656, packed_cols = 3328, scale_cols = 26,
+        group_size = 256, kv_group_size = 32, act_bits = 8, act_clamp = 127
+    };
+    #assert gl_admit_fq4_tensor(fq_ok) == GlStatus.ok;
+    fq_min := GlFq4TensorSpec.{
+        rows = 16, cols = 256, packed_cols = 128, scale_cols = 1,
+        group_size = 256, kv_group_size = 32, act_bits = 8, act_clamp = 127
+    };
+    #assert gl_admit_fq4_tensor(fq_min) == GlStatus.ok;
+    fbad := fq_ok; fbad.group_size = 128; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.kv_group_size = 64; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.act_bits = 4; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.act_clamp = 128; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.rows = 15; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.rows = 33; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.cols = 0; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.cols = 512 + 128; fbad.packed_cols = 320; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.packed_cols = 3327; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+    fbad = fq_ok; fbad.scale_cols = 25; #assert gl_admit_fq4_tensor(fbad) == GlStatus.bad_fq4;
+
+    // NVFP4 tensor spec admission (1x16 E2M1 + FP8 E4M3 block scale + FP32 weight_scale_2 + optional MLP input_scale)
+    nv_qkvg := GlNvfp4TensorSpec.{
+        rows = 8704, cols = 6656, packed_cols = 3328, scale_cols = 416,
+        block_size = 16, has_input_scale = 0, weight_scale_2 = 0.0000752f32, input_scale = 0.0f32
+    };
+    #assert gl_admit_nvfp4_tensor(nv_qkvg) == GlStatus.ok;
+    nv_mlp := GlNvfp4TensorSpec.{
+        rows = 39936, cols = 6656, packed_cols = 3328, scale_cols = 416,
+        block_size = 16, has_input_scale = 1, weight_scale_2 = 0.0000777f32, input_scale = 0.04557f32
+    };
+    #assert gl_admit_nvfp4_tensor(nv_mlp) == GlStatus.ok;
+    nv_min := GlNvfp4TensorSpec.{
+        rows = 64, cols = 64, packed_cols = 32, scale_cols = 4,
+        block_size = 16, has_input_scale = 1, weight_scale_2 = 16.0f32, input_scale = 256.0f32
+    };
+    #assert gl_admit_nvfp4_tensor(nv_min) == GlStatus.ok;
+
+    nbad := nv_qkvg; nbad.block_size = 32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.rows = 48; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.rows = 65; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.cols = 32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.cols = 96; nbad.packed_cols = 48; nbad.scale_cols = 6; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.packed_cols = 3327; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.scale_cols = 415; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.weight_scale_2 = 0.0f32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.weight_scale_2 = 16.5f32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.has_input_scale = -1; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_qkvg; nbad.has_input_scale = 2; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_mlp; nbad.input_scale = 0.0f32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+    nbad = nv_mlp; nbad.input_scale = 256.5f32; #assert gl_admit_nvfp4_tensor(nbad) == GlStatus.bad_nvfp4;
+
+    // ViT-G/14 50-layer perception encoder + 3-layer GELU adapter admission
+    vc := gl_default_vision_config();
+    #assert vc.n_layers == 50 && vc.dim == 1536 && vc.hidden_dim == 8960;
+    #assert vc.n_heads == 16 && vc.head_dim == 96 && vc.patch_size == 14 && vc.patch_temporal == 2 && vc.merge_size == 2;
+    #assert vc.pos_emb_side == 32 && vc.sparse_factor == 4 && vc.use_ij_pos_encoding == 1 && vc.video_compression_ratio == 4;
+    #assert vc.adapter_hidden == 4096 && vc.proj_dim == 6656 && vc.max_image_tokens == 4096 && vc.max_video_frame_tokens == 256;
+    #assert gl_admit_vision_config(vc, 6656) == GlStatus.ok;
+
+    vc_min := GlVisionConfig.{
+        n_layers = 2, dim = 64, hidden_dim = 64, n_heads = 1, head_dim = 64,
+        patch_size = 2, patch_temporal = 1, merge_size = 2, pos_emb_side = 4, sparse_factor = 2,
+        use_ij_pos_encoding = 0, video_compression_ratio = 1, adapter_hidden = 64, proj_dim = 256,
+        max_image_tokens = 16, max_video_frame_tokens = 4, rope_theta = 1000.0f32, ln_eps = 0.01f32
+    };
+    #assert gl_admit_vision_config(vc_min, 256) == GlStatus.ok;
+    vc_h4 := vc_min; vc_h4.n_heads = 16; vc_h4.head_dim = 4;
+    #assert gl_admit_vision_config(vc_h4, 256) == GlStatus.ok;
+    vc_max := vc; vc_max.n_layers = 64; vc_max.pos_emb_side = 128; vc_max.patch_size = 64; vc_max.max_video_frame_tokens = 4096;
+    #assert gl_admit_vision_config(vc_max, 6656) == GlStatus.ok;
+
+    vbad := vc; vbad.n_layers = 1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.n_layers = 65; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.sparse_factor = 1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.pos_emb_side = 3; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.pos_emb_side = 129; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.dim = 60; vbad.n_heads = 15; vbad.head_dim = 4; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.n_heads = 0; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.dim = 64; vbad.n_heads = 32; vbad.head_dim = 2; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.dim = 96; vbad.n_heads = 16; vbad.head_dim = 6; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.head_dim = 64; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.hidden_dim = 1535; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.patch_size = 1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.patch_size = 65; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.patch_temporal = 0; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.patch_temporal = 3; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.merge_size = 1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.use_ij_pos_encoding = -1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.use_ij_pos_encoding = 2; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.video_compression_ratio = 2; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.video_compression_ratio = 1; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.adapter_hidden = 63; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.proj_dim = 4096; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc_min; vbad.proj_dim = 128; #assert gl_admit_vision_config(vbad, 128) == GlStatus.bad_vision;
+    vbad = vc; vbad.max_image_tokens = 15; vbad.max_video_frame_tokens = 4; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.max_video_frame_tokens = 3; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.max_video_frame_tokens = 4097; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.rope_theta = 999.0f32; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.ln_eps = 0.0f32; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+    vbad = vc; vbad.ln_eps = 0.02f32; #assert gl_admit_vision_config(vbad, 6656) == GlStatus.bad_vision;
+
+    v_glb := 0;
+    v_win := 0;
+    for il:0..<50 {
+        lk := gl_vision_layer_kind(il, 50, 4);
+        if lk == 1 {
+            v_glb += 1;
+            #assert il == 49 || ((il + 1) % 4) == 0;
+        } else {
+            #assert lk == 0;
+            v_win += 1;
+            #assert il != 49 && ((il + 1) % 4) != 0;
+        }
+    }
+    #assert v_glb == 13 && v_win == 37;
+    #assert gl_vision_layer_kind(-1, 50, 4) == -1 && gl_vision_layer_kind(50, 50, 4) == -1;
+    #assert gl_vision_layer_kind(3, 3, 4) == -1;
+    #assert gl_vision_layer_kind(0, 1, 2) == -1 && gl_vision_layer_kind(0, 50, 1) == -1;
+    #assert gl_vision_layer_kind(0, 2, 2) == 0 && gl_vision_layer_kind(1, 2, 2) == 1;
 }
 
 gl_default_config :: () -> GlConfig #export_c #effects() {
@@ -341,22 +526,27 @@ gl_reasoning_strength :: (effort_code:int) -> int #export_c #effects() {
     return -1;
 }
 
-gl_state_budget :: (c:GlConfig, has_dflash:int, swa_cap:int, max_seq:int) -> GlMemoryBudget #export_c #effects(all) {
+gl_state_budget_kv :: (c:GlConfig, has_dflash:int, swa_cap:int, max_seq:int, global_kv_mode:int) -> GlMemoryBudget #export_c #effects(all) {
     r:GlMemoryBudget;
     st := gl_admit_config(c);
     if st != GlStatus.ok {
         r.status = st;
         return r;
     }
-    if (has_dflash != 0 && has_dflash != 1) || swa_cap < c.swa_window || max_seq < swa_cap || max_seq > 1048576 {
+    if (has_dflash != 0 && has_dflash != 1) || global_kv_mode < 0 || global_kv_mode > 2 || swa_cap < c.swa_window || max_seq < swa_cap || max_seq > 1048576 {
         r.status = GlStatus.bad_budget;
         return r;
     }
     n_global := c.n_layers / c.swa_period;
     n_swa := c.n_layers - n_global;
-    kv_slot_bytes := cast(s64)(c.n_kv_heads * c.head_dim * 2 * 2);
-    swa_bytes := cast(s64)n_swa * cast(s64)swa_cap * kv_slot_bytes;
-    glb_bytes := cast(s64)n_global * cast(s64)max_seq * kv_slot_bytes;
+    swa_slot_bytes := cast(s64)(c.n_kv_heads * c.head_dim * 2 * 2);
+    glb_slot_bytes := ifx global_kv_mode == 1
+        then cast(s64)(c.n_kv_heads * ((c.head_dim / 2) + (c.head_dim / 16)) * 2)
+        else ifx global_kv_mode == 2
+        then cast(s64)(c.n_kv_heads * ((c.head_dim / 2) + (c.head_dim / 32) * 4) * 2)
+        else swa_slot_bytes;
+    swa_bytes := cast(s64)n_swa * cast(s64)swa_cap * swa_slot_bytes;
+    glb_bytes := cast(s64)n_global * cast(s64)max_seq * glb_slot_bytes;
     df_bytes:s64 = 0;
     if has_dflash == 1 {
         df_slot_bytes := cast(s64)(8 * c.head_dim * 2 * 2);
@@ -369,4 +559,98 @@ gl_state_budget :: (c:GlConfig, has_dflash:int, swa_cap:int, max_seq:int) -> GlM
     r.dflash_kv_bytes = df_bytes;
     r.total_state_bytes = swa_bytes + glb_bytes + df_bytes;
     return r;
+}
+
+gl_state_budget :: (c:GlConfig, has_dflash:int, swa_cap:int, max_seq:int) -> GlMemoryBudget #export_c #effects(all) {
+    return gl_state_budget_kv(c, has_dflash, swa_cap, max_seq, 0);
+}
+
+gl_admit_nvfp4_tensor :: (s:GlNvfp4TensorSpec) -> GlStatus #export_c #effects(all) {
+    if s.block_size != 16 || s.rows < 64 || (s.rows % 16) != 0 || s.cols < 64 || (s.cols % 64) != 0 {
+        return GlStatus.bad_nvfp4;
+    }
+    if s.packed_cols != (s.cols / 2) || s.scale_cols != (s.cols / 16) {
+        return GlStatus.bad_nvfp4;
+    }
+    if !(s.weight_scale_2 > 0.0f32 && s.weight_scale_2 <= 16.0f32) {
+        return GlStatus.bad_nvfp4;
+    }
+    if s.has_input_scale < 0 || s.has_input_scale > 1 {
+        return GlStatus.bad_nvfp4;
+    }
+    if s.has_input_scale == 1 && !(s.input_scale > 0.0f32 && s.input_scale <= 256.0f32) {
+        return GlStatus.bad_nvfp4;
+    }
+    return GlStatus.ok;
+}
+
+gl_default_vision_config :: () -> GlVisionConfig #export_c #effects() {
+    return GlVisionConfig.{
+        n_layers = 50,
+        dim = 1536,
+        hidden_dim = 8960,
+        n_heads = 16,
+        head_dim = 96,
+        patch_size = 14,
+        patch_temporal = 2,
+        merge_size = 2,
+        pos_emb_side = 32,
+        sparse_factor = 4,
+        use_ij_pos_encoding = 1,
+        video_compression_ratio = 4,
+        adapter_hidden = 4096,
+        proj_dim = 6656,
+        max_image_tokens = 4096,
+        max_video_frame_tokens = 256,
+        rope_theta = 10000.0f32,
+        ln_eps = 1e-5f32
+    };
+}
+
+gl_admit_vision_config :: (vc:GlVisionConfig, trunk_dim:int) -> GlStatus #export_c #effects(all) {
+    if vc.n_layers < 2 || vc.n_layers > 64 || vc.sparse_factor < 2 || vc.pos_emb_side < 4 || vc.pos_emb_side > 128 {
+        return GlStatus.bad_vision;
+    }
+    if vc.dim < 64 || vc.head_dim < 4 || (vc.head_dim % 4) != 0 || vc.dim != vc.n_heads * vc.head_dim {
+        return GlStatus.bad_vision;
+    }
+    if vc.hidden_dim < vc.dim || vc.patch_size < 2 || vc.patch_size > 64 || (vc.patch_temporal != 1 && vc.patch_temporal != 2) || vc.merge_size != 2 {
+        return GlStatus.bad_vision;
+    }
+    if (vc.use_ij_pos_encoding != 0 && vc.use_ij_pos_encoding != 1) || (vc.video_compression_ratio != 1 && vc.video_compression_ratio != 4) {
+        return GlStatus.bad_vision;
+    }
+    if vc.use_ij_pos_encoding == 1 && vc.video_compression_ratio != 4 {
+        return GlStatus.bad_vision;
+    }
+    if vc.adapter_hidden < 64 || vc.proj_dim != trunk_dim || trunk_dim < 256 {
+        return GlStatus.bad_vision;
+    }
+    if vc.max_image_tokens < 16 || vc.max_video_frame_tokens < 4 || vc.max_video_frame_tokens > vc.max_image_tokens {
+        return GlStatus.bad_vision;
+    }
+    if !(vc.rope_theta >= 1000.0f32) || !(vc.ln_eps > 0.0f32 && vc.ln_eps <= 0.01f32) {
+        return GlStatus.bad_vision;
+    }
+    return GlStatus.ok;
+}
+
+gl_vision_layer_kind :: (il:int, n_layers:int, sparse_factor:int) -> int #export_c #effects(all) {
+    if il < 0 || il >= n_layers || n_layers < 2 || sparse_factor < 2 {
+        return -1;
+    }
+    return ifx (il == (n_layers - 1) || ((il + 1) % sparse_factor) == 0) then 1 else 0;
+}
+
+gl_admit_fq4_tensor :: (s:GlFq4TensorSpec) -> GlStatus #export_c #effects(all) {
+    if s.group_size != 256 || s.kv_group_size != 32 || s.act_bits != 8 || s.act_clamp != 127 {
+        return GlStatus.bad_fq4;
+    }
+    if s.rows < 16 || (s.rows % 16) != 0 || s.cols < 256 || (s.cols % 256) != 0 {
+        return GlStatus.bad_fq4;
+    }
+    if s.packed_cols != (s.cols / 2) || s.scale_cols != (s.cols / 256) {
+        return GlStatus.bad_fq4;
+    }
+    return GlStatus.ok;
 }

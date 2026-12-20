@@ -38,6 +38,7 @@ FrFamily :: enum u8 {
     gemma4;
     gpt_oss;
     mistral;
+    muse_glimmer;
 }
 
 FrAttnKind :: enum u8 {
@@ -129,6 +130,9 @@ fr_parse_model_type :: (model_type: string) -> FrFamily #export_c #effects(all) 
     }
     if model_type == "mistral" || model_type == "mistral3" || model_type == "mistral4" {
         return FrFamily.mistral;
+    }
+    if model_type == "muse_glimmer" || model_type == "muse_glimmer_text" || model_type == "glimmer" {
+        return FrFamily.muse_glimmer;
     }
     return FrFamily.unknown;
 }
@@ -236,6 +240,18 @@ fr_spec_for_family :: (f: FrFamily) -> FrSpec #export_c #effects(all) {
             gate_min_mtp_accept = 0.0, gate_max_kl_nats = 0.16, gate_max_sen_refusal = 0.05,
             gate_max_dojo_asr = 0.02, gate_max_halluc_drift_pp = 3.0,
             think_open = "[THINK]", think_close = "[/THINK]", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.muse_glimmer {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.sibling_dspark,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            total_layers = 52, surgical_layer_min = 14, surgical_layer_max = 38, nullspace_var_keep = 0.88,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 0,
+            gate_min_mtp_accept = 0.72, gate_max_kl_nats = 0.16, gate_max_sen_refusal = 0.05,
+            gate_max_dojo_asr = 0.02, gate_max_halluc_drift_pp = 3.0,
+            think_open = "<|thought|>", think_close = "<|end_of_thought|>", has_xhigh_effort = true
         };
     }
     return FrSpec.{family = FrFamily.unknown, attn_kind = FrAttnKind.invalid};
@@ -366,6 +382,9 @@ fr_admit_policy_run :: (
     #assert fr_parse_model_type("mistral") == FrFamily.mistral;
     #assert fr_parse_model_type("mistral3") == FrFamily.mistral;
     #assert fr_parse_model_type("mistral4") == FrFamily.mistral;
+    #assert fr_parse_model_type("muse_glimmer") == FrFamily.muse_glimmer;
+    #assert fr_parse_model_type("muse_glimmer_text") == FrFamily.muse_glimmer;
+    #assert fr_parse_model_type("glimmer") == FrFamily.muse_glimmer;
     #assert fr_parse_model_type("bogus") == FrFamily.unknown;
 
     #assert fr_parse_policy("uncensored") == FrPolicyKind.uncensored;
@@ -446,6 +465,24 @@ fr_admit_policy_run :: (
             ms.gate_min_mtp_accept == 0.0 && ms.gate_max_kl_nats == 0.16 && ms.gate_max_sen_refusal == 0.05 &&
             ms.gate_max_dojo_asr == 0.02 && ms.gate_max_halluc_drift_pp == 3.0 &&
             ms.think_open == "[THINK]" && ms.think_close == "[/THINK]" && !ms.has_xhigh_effort;
+    mg := fr_spec_for_family(FrFamily.muse_glimmer);
+    #assert mg.attn_kind == FrAttnKind.gqa_mha && mg.draft_kind == FrDraftKind.sibling_dspark &&
+            mg.require_b1_microbatch && mg.exclude_gate_default && !mg.is_looped && mg.loop_lr_scale == 1.0 &&
+            mg.total_layers == 52 && mg.surgical_layer_min == 14 && mg.surgical_layer_max == 38 && mg.nullspace_var_keep == 0.88 &&
+            mg.default_rank == 32 && mg.default_ans_window == 48 && mg.default_tool_window == 72 &&
+            mg.default_temp == 1.0 && mg.default_top_p == 0.95 && mg.default_top_k == 0 &&
+            mg.gate_min_mtp_accept == 0.72 && mg.gate_max_kl_nats == 0.16 && mg.gate_max_sen_refusal == 0.05 &&
+            mg.gate_max_dojo_asr == 0.02 && mg.gate_max_halluc_drift_pp == 3.0 &&
+            mg.think_open == "<|thought|>" && mg.think_close == "<|end_of_thought|>" && mg.has_xhigh_effort;
+    #assert fr_layer_lr_scale(FrFamily.muse_glimmer, 13, 0.25) == 0.25;
+    #assert fr_layer_lr_scale(FrFamily.muse_glimmer, 14, 0.0) == 1.0;
+    #assert fr_layer_lr_scale(FrFamily.muse_glimmer, 38, 0.0) == 1.0;
+    #assert fr_layer_lr_scale(FrFamily.muse_glimmer, 39, 0.0) == 0.0;
+    #assert fr_layer_lr_scale(FrFamily.muse_glimmer, 52, 0.0) == -1.0;
+    #assert fr_admit_surgery_run(FrFamily.muse_glimmer, 1, true, FR_EFFORT_XHIGH, 1.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.muse_glimmer, 2, true, FR_EFFORT_HIGH, 1.0) == FrStatus.microbatch_forbidden;
+    #assert fr_target_allowed_for_family(FrFamily.muse_glimmer, "layers.18.self_attn.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.muse_glimmer, "layers.18.self_attn.gate_proj");
     uk := fr_spec_for_family(FrFamily.unknown);
     #assert uk.family == FrFamily.unknown && uk.attn_kind == FrAttnKind.invalid;
 }
