@@ -7894,7 +7894,7 @@ static inline int q4_drafter_active_t1(const Qwen4Session *s) {
 
 static inline int q4_skip_drafter_on_step(const Qwen4Session *s, int n_tokens, int save_ring) {
     if (!s) return 1;
-    if (n_tokens == 1 && !save_ring && s->spec_bypass_drafter) return 1;
+    if (!save_ring && s->spec_bypass_drafter && (n_tokens == 1 || s->draft_k_default <= 0)) return 1;
     if (s->prefill_skip_drafter_chunk) return 1;
     return 0;
 }
@@ -22478,27 +22478,32 @@ int qwen4_step_mtp_slots(Qwen4Session **slots,
 
         int do_rb       = (term_slot < K) ? 1 : 0;
         int has_ple_buf = (hp->n_ple > 0 && sj->d_ple_conv_hist && sj->d_ring_ple_conv_hist) ? 1 : 0;
-        int64_t tot_com = hc_dim + (do_rb ? ((int64_t)sj->n_recr_trunk * ch_elems + (has_ple_buf ? ple_elems : 0)) : 0);
-        PcBuffer ple_rv = has_ple_buf ? sj->d_ring_ple_conv_hist : sj->d_mtp_h_nextn;
-        PcBuffer ple_ov = has_ple_buf ? sj->d_ple_conv_hist      : sj->d_mtp_h_nextn;
+        int64_t hc_copy = (sj->d_mtp_h_nextn != 0 && sj->d_ring_trunk_hc != 0) ? hc_dim : 0;
+        PcBuffer h_nx_v = (sj->d_mtp_h_nextn != 0) ? sj->d_mtp_h_nextn : s->d_logits;
+        PcBuffer r_hc_v = (sj->d_ring_trunk_hc != 0) ? sj->d_ring_trunk_hc : s->d_logits;
+        int64_t tot_com = hc_copy + (do_rb ? ((int64_t)sj->n_recr_trunk * ch_elems + (has_ple_buf ? ple_elems : 0)) : 0);
+        PcBuffer ple_rv = has_ple_buf ? sj->d_ring_ple_conv_hist : h_nx_v;
+        PcBuffer ple_ov = has_ple_buf ? sj->d_ple_conv_hist      : h_nx_v;
         int64_t  ple_rc = has_ple_buf ? ((int64_t)Q4_RING_SLOTS * ple_elems) : 1;
         int64_t  ple_oc = has_ple_buf ? ple_elems : 1;
-        PcArg acom[21] = {
-            a_int(hc_dim), a_int(0), a_int(do_rb), a_int(term_slot), a_int(term_slot),
-            a_int(sj->n_recr_trunk), a_int(Q4_RING_SLOTS), a_int(has_ple_buf),
-            a_int(0), a_int(ch_elems), a_int(ple_elems),
-            a_view(sj->d_ring_trunk_hc,      0, (int64_t)Q4_VERIFY_SLOTS * hc_dim),
-            a_view(sj->d_mtp_h_nextn,        0, hc_dim),
-            a_view(sj->d_logits,             0, 1),
-            a_view(sj->d_logits,             0, 1),
-            a_view(sj->d_logits,             0, 1),
-            a_view(sj->d_logits,             0, 1),
-            a_view(sj->d_ring_gdn_conv_hist, 0, (int64_t)sj->n_recr_trunk * Q4_RING_SLOTS * ch_elems),
-            a_view(sj->d_gdn_conv_hist,      0, (int64_t)sj->n_recr_trunk * ch_elems),
-            a_view(ple_rv,                   0, ple_rc),
-            a_view(ple_ov,                   0, ple_oc)
-        };
-        if (q4_call(sj, Q4K_MTP_COMMIT_STATE, (tot_com + 1023) / 1024, 21, acom)) return -1;
+        if (tot_com > 0) {
+            PcArg acom[21] = {
+                a_int(hc_copy), a_int(0), a_int(do_rb), a_int(term_slot), a_int(term_slot),
+                a_int(sj->n_recr_trunk), a_int(Q4_RING_SLOTS), a_int(has_ple_buf),
+                a_int(0), a_int(ch_elems), a_int(ple_elems),
+                a_view(r_hc_v,                   0, (hc_copy > 0) ? ((int64_t)Q4_VERIFY_SLOTS * hc_dim) : 1),
+                a_view(h_nx_v,                   0, (hc_copy > 0) ? hc_dim : 1),
+                a_view(s->d_logits,              0, 1),
+                a_view(s->d_logits,              0, 1),
+                a_view(s->d_logits,              0, 1),
+                a_view(s->d_logits,              0, 1),
+                a_view(sj->d_ring_gdn_conv_hist, 0, (int64_t)sj->n_recr_trunk * Q4_RING_SLOTS * ch_elems),
+                a_view(sj->d_gdn_conv_hist,      0, (int64_t)sj->n_recr_trunk * ch_elems),
+                a_view(ple_rv,                   0, ple_rc),
+                a_view(ple_ov,                   0, ple_oc)
+            };
+            if (q4_call(sj, Q4K_MTP_COMMIT_STATE, (tot_com + 1023) / 1024, 21, acom)) return -1;
+        }
 
         if (sj->mtp_loaded && sj->mtp_pos == P_before[j] - 1) {
             if (a >= 1) {

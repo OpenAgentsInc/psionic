@@ -8320,7 +8320,7 @@ static void q4_batch_worker_step(ServerState *sv) {
 #ifdef QWEN4_HAS_COAX_BUNDLE
         k2d_bucket = (int)q4_k2d_cell_index((int64_t)eff_c, (int64_t)max_dec_ctx);
         if (sv->drafter_mode == 0 && gdec.status == COAX_ScStatus_ok &&
-            (gdec.drafter == COAX_ScGpuDrafter_dflash2 || gdec.drafter == COAX_ScGpuDrafter_mtp)) {
+            gdec.drafter != COAX_ScGpuDrafter_off && gdec.k > 0) {
             coax_v_t_Q4K2dCell kv = { sv->k2d_cells, 16 };
             coax_t_Q4K2dDrafterKind dkind = (gdec.drafter == COAX_ScGpuDrafter_dflash2)
                 ? COAX_Q4K2dDrafterKind_dflash2 : COAX_Q4K2dDrafterKind_mtp;
@@ -8592,6 +8592,14 @@ static void q4_batch_worker_step(ServerState *sv) {
                 ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_MTP, mean_dk, mean_acc, step_ms, 0.0);
                 q4_atomic_store_int(&sv->last_spec_source, (int)PS_SPEC_MTP);
                 q4_atomic_store_int(&sv->last_spec_k, dk);
+#ifdef QWEN4_HAS_COAX_BUNDLE
+                if (sv->drafter_mode == 0 && mean_dk >= 0 && mean_dk <= 7) {
+                    coax_v_t_Q4K2dCell kv = { sv->k2d_cells, 16 };
+                    (void)q4_k2d_observe(kv, (int64_t)eff_c, (int64_t)max_dec_ctx, mean_dk, mean_acc, step_ms);
+                }
+#endif
+            } else {
+                for (int j = 0; j < n_dec; j++) qwen4_session_set_spec_bypass(dec_sess[j], 1);
             }
         }
 
