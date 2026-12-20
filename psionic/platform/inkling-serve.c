@@ -7180,10 +7180,10 @@ static void conn_thread(void *arg) {
                 ? ((ibg->weights_mb + ibg->kv_cache_mb + ibg->scratchpad_mb) * 1048576LL) : 0LL;
             PsionicResidencySnapshot rsnap;
             psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
-            char syb_fields[640];
+            char syb_fields[1536];
             (void)psionic_format_server_info_syb_fields_json(
                 syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
-            char si_tail[2480];
+            char si_tail[4096];
             snprintf(si_tail, sizeof(si_tail),
                      "\",\"model_family\":\"inkling2_loop\",\"max_ctx\":%d,\"max_slots\":%d,\"zdr\":%s,\"roofline\":%s%s}",
                      sv->max_ctx, max_slots_now, sv->zdr_mode ? "true" : "false", rf_json, syb_fields);
@@ -7496,6 +7496,10 @@ PSIONIC_SEC_UNUSED static int run_probe_roofline(const char *gguf_path, int max_
     }
     buf_adds(&b, ",\"roofline\":");
     buf_adds(&b, rf_obj);
+    char spill_obj[192] = "null";
+    (void)psionic_format_spill_summary_json_obj(spill_obj, sizeof(spill_obj));
+    buf_adds(&b, ",\"kernel_spill_summary\":");
+    buf_adds(&b, spill_obj);
     buf_adds(&b, "}\n");
     if (b.data && b.len > 0) { fwrite(b.data, 1, b.len, stdout); fflush(stdout); }
     buf_free(&b);

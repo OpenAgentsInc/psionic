@@ -162,11 +162,22 @@ ps_sb_contains_ascii :: (hay: string, needle: string) -> bool #effects(reads, tr
   return false;
 }
 
+ps_sb_count_slashes :: (s: string) -> int #effects(reads, traps) #stack_bound(2048) {
+  n := 0;
+  for i: 0..<s.count {
+    if s[i] == '/' { n += 1; }
+  }
+  return n;
+}
+
 // Broad multi-user / scratch parent directories that must NEVER be admitted as
 // whole-directory subpaths when a model file lives directly inside them.
+// Includes macOS per-UID $TMPDIR / Darwin user scratch roots (/var/folders/<b1>/<b2>/<kind>
+// and /private/var/folders/<b1>/<b2>/<kind>) while permitting dedicated subdirectories beneath them.
 ps_sb_is_broad_dir :: (dir: string, home: string) -> bool #export_c #effects(reads, traps) #stack_bound(4096) {
   if dir.count == 0 || dir[0] != '/' { return true; } // mutant: equivalent (for count==1, dir is either "/" which returns true below or non-'/' which returns true via dir[0] != '/')
   d := ps_sb_trim_trailing_slashes(dir);
+  if ps_sb_contains_ascii(d, "//") { return true; }
   if d == "/" || d == "/tmp" || d == "/private/tmp" ||
      d == "/var" || d == "/private/var" ||
      d == "/var/tmp" || d == "/private/var/tmp" ||
@@ -174,6 +185,12 @@ ps_sb_is_broad_dir :: (dir: string, home: string) -> bool #export_c #effects(rea
      d == "/etc" || d == "/private/etc" ||
      d == "/proc" || d == "/sys" || d == "/dev" {
     return true;
+  }
+  if ps_sb_has_subpath_prefix(d, "/var/folders") {
+    return ps_sb_count_slashes(d) <= 5;
+  }
+  if ps_sb_has_subpath_prefix(d, "/private/var/folders") {
+    return ps_sb_count_slashes(d) <= 6;
   }
   if d == ps_sb_trim_trailing_slashes(home) { return true; }
   return false;
@@ -185,6 +202,7 @@ ps_sb_is_sensitive_path :: (path: string, home: string) -> bool #export_c #effec
   if path.count == 0 || path[0] != '/' { return true; }
   if ps_sb_has_nul_or_dotdot(path) { return true; }
   p := ps_sb_trim_trailing_slashes(path);
+  if ps_sb_contains_ascii(p, "//") { return true; }
   if ps_sb_contains_ascii(p, "/proc/self/mem") || ps_sb_contains_ascii(p, "/proc/thread-self/mem") {
     return true;
   }
@@ -292,11 +310,26 @@ ps_sb_admit_trap_denial :: (denied: bool, err_no: s32) -> bool #export_c #pure #
   #assert !ps_sb_is_broad_dir("/m", home);
   #assert !ps_sb_is_broad_dir("/Users/alice/.openagents/models/qwen4", home);
   #assert !ps_sb_is_broad_dir("/tmp/psionic-test-1234/models", "");
+  #assert ps_sb_is_broad_dir("/var/folders", home);
+  #assert ps_sb_is_broad_dir("/var/folders/zz", home);
+  #assert ps_sb_is_broad_dir("/var/folders/zz/abc123", home);
+  #assert ps_sb_is_broad_dir("/var/folders/zz/abc123/T", home);
+  #assert ps_sb_is_broad_dir("/var//folders/zz//abc123///T/", home);
+  #assert !ps_sb_is_broad_dir("/var/folders/zz/abc123/T/sub", home);
+  #assert !ps_sb_is_broad_dir("/var/foldersx", home);
+  #assert ps_sb_is_broad_dir("/private/var/folders", home);
+  #assert ps_sb_is_broad_dir("/private/var/folders/zz/abc123", home);
+  #assert ps_sb_is_broad_dir("/private/var/folders/zz/abc123/T", home);
+  #assert ps_sb_is_broad_dir("/private//var/folders/zz//abc123///T/", home);
+  #assert !ps_sb_is_broad_dir("/private/var/folders/zz/abc123/T/sub", home);
+  #assert !ps_sb_is_broad_dir("/private/var/foldersx", home);
 
   #assert ps_sb_is_sensitive_path("", home);
   #assert ps_sb_is_sensitive_path("a", home);
   #assert ps_sb_is_sensitive_path("models/qwen4", home);
+  #assert ps_sb_trim_trailing_slashes("//") == "/";
   #assert !ps_sb_is_sensitive_path("/", home);
+  #assert !ps_sb_is_sensitive_path("///", home);
   #assert !ps_sb_is_sensitive_path("/", "/");
   #assert ps_sb_is_sensitive_path("/h", "/h");
   #assert !ps_sb_is_sensitive_path("/h/models", "/h");
@@ -304,6 +337,7 @@ ps_sb_admit_trap_denial :: (denied: bool, err_no: s32) -> bool #export_c #pure #
   #assert ps_sb_is_sensitive_path("/models/..", home);
   #assert ps_sb_is_sensitive_path("/../models", home);
   #assert ps_sb_is_sensitive_path("/proc/self/mem", home);
+  #assert ps_sb_is_sensitive_path("/proc//self/mem", home);
   #assert ps_sb_is_sensitive_path("/proc/thread-self/mem", home);
   #assert ps_sb_is_sensitive_path("/Users/alice/.ssh", home);
   #assert ps_sb_is_sensitive_path("/Users/alice/.ssh/id_ed25519", home);
@@ -325,11 +359,15 @@ ps_sb_admit_trap_denial :: (denied: bool, err_no: s32) -> bool #export_c #pure #
 
   #assert ps_sb_admit_model_dir("/Users/alice/.openagents/models/qwen4", home);
   #assert ps_sb_admit_model_dir("/Users/alice/.openagents/models/qwen4/", home);
+  #assert ps_sb_admit_model_dir("/private/var/folders/zz/abc123/T/qwen4-model", home);
   #assert !ps_sb_admit_model_dir("/tmp", home);
+  #assert !ps_sb_admit_model_dir("/private/var/folders/zz/abc123/T", home);
   #assert !ps_sb_admit_model_dir("/Users/alice/.ssh", home);
 
   #assert ps_sb_admit_cache_dir("/Users/alice/.openagents/cache/psionic-kernels", home);
   #assert ps_sb_admit_cache_dir("/tmp/psionic-kcache-99", home);
+  #assert ps_sb_admit_cache_dir("/private/var/folders/zz/abc123/T/sb_kcache", home);
+  #assert !ps_sb_admit_cache_dir("/private/var/folders/zz/abc123/T", home);
   #assert !ps_sb_admit_cache_dir("/Users/alice", home);
   #assert !ps_sb_admit_cache_dir("/Users/alice/.openagents/desktop/credentials", home);
   #assert !ps_sb_admit_cache_dir("/proc/self/mem", home);

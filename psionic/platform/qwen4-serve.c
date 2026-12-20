@@ -6760,7 +6760,7 @@ static void handle_props(ServerState *sv, int fd) {
         q4_kernel_cache_telemetry(&kc_hit, &kc_ms);
         PsionicResidencySnapshot rsnap;
         psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, alloc_mb * 1048576LL, &rsnap);
-        char syb_fields[640];
+        char syb_fields[1536];
         int sn = psionic_format_server_info_syb_fields_json(
             syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
         if (sn > 0) buf_add(&b, syb_fields, (size_t)sn);
@@ -16806,7 +16806,9 @@ static void q4_print_usage(FILE *out, const char *argv0) {
         } else {
             buf_adds(&rb, "null");
         }
-        buf_addf(&rb, ",\"roofline\":%s}\n", rf_obj);
+        char spill_obj[192] = "null";
+        (void)psionic_format_spill_summary_json_obj(spill_obj, sizeof(spill_obj));
+        buf_addf(&rb, ",\"roofline\":%s,\"kernel_spill_summary\":%s}\n", rf_obj, spill_obj);
         if (rb.data) fwrite(rb.data, 1, rb.len, stdout);
         buf_free(&rb);
         return 0;

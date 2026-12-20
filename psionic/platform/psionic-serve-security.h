@@ -786,6 +786,11 @@ PSIONIC_SEC_UNUSED static void psionic_extract_client_req_id(const char *hdr, si
     }
 }
 
+PSIONIC_SEC_UNUSED static int psionic_clamp_snprintf_(int n, size_t cap) {
+    if (n < 0 || cap == 0) return 0;
+    return ((size_t)n < cap) ? n : (int)(cap - 1u);
+}
+
 PSIONIC_SEC_UNUSED static int psionic_format_abort_response_json(char *out, size_t cap,
                                                                  int aborted,
                                                                  int in_flight_requests,
@@ -795,14 +800,15 @@ PSIONIC_SEC_UNUSED static int psionic_format_abort_response_json(char *out, size
     int64_t gpu_b = res ? res->gpu_resident_bytes : 0;
     int64_t anon_b = res ? res->host_anon_bytes : 0;
     int64_t peak_b = res ? res->peak_footprint_bytes : 0;
-    return snprintf(out, cap,
-                    "{\"ok\":true,\"aborted\":%d,\"in_flight_requests\":%d,\"draining\":%s,"
-                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
-                    ",\"peak_footprint_bytes\":%" PRId64 "}",
-                    aborted >= 0 ? aborted : 0,
-                    in_flight_requests >= 0 ? in_flight_requests : 0,
-                    draining ? "true" : "false",
-                    gpu_b, anon_b, peak_b);
+    int n = snprintf(out, cap,
+                     "{\"ok\":true,\"aborted\":%d,\"in_flight_requests\":%d,\"draining\":%s,"
+                     "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                     ",\"peak_footprint_bytes\":%" PRId64 "}",
+                     aborted >= 0 ? aborted : 0,
+                     in_flight_requests >= 0 ? in_flight_requests : 0,
+                     draining ? "true" : "false",
+                     gpu_b, anon_b, peak_b);
+    return psionic_clamp_snprintf_(n, cap);
 }
 
 PSIONIC_SEC_UNUSED static int psionic_format_residency_fields_json(char *out, size_t cap,
@@ -813,13 +819,14 @@ PSIONIC_SEC_UNUSED static int psionic_format_residency_fields_json(char *out, si
     int64_t gpu_b = res ? res->gpu_resident_bytes : 0;
     int64_t anon_b = res ? res->host_anon_bytes : 0;
     int64_t peak_b = res ? res->peak_footprint_bytes : 0;
-    return snprintf(out, cap,
-                    ",\"in_flight_requests\":%d,\"draining\":%s,"
-                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
-                    ",\"peak_footprint_bytes\":%" PRId64,
-                    in_flight_requests >= 0 ? in_flight_requests : 0,
-                    draining ? "true" : "false",
-                    gpu_b, anon_b, peak_b);
+    int n = snprintf(out, cap,
+                     ",\"in_flight_requests\":%d,\"draining\":%s,"
+                     "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                     ",\"peak_footprint_bytes\":%" PRId64,
+                     in_flight_requests >= 0 ? in_flight_requests : 0,
+                     draining ? "true" : "false",
+                     gpu_b, anon_b, peak_b);
+    return psionic_clamp_snprintf_(n, cap);
 }
 
 /* ============================================================================
@@ -855,6 +862,69 @@ PSIONIC_SEC_UNUSED static int psionic_cache_timeout_fallbacks_count_(void) {
 #else
     return 0;
 #endif
+}
+
+typedef struct {
+    int  total_kernels;
+    int  spilling_kernels;
+    int  waived_kernels;
+    int  unwaived_spilling_kernels;
+    int  max_regs;
+    int  aux_field_0;
+    int  aux_field_1;
+    int  total_spill_stores_bytes;
+    int  total_spill_loads_bytes;
+    int  total_stack_frame_bytes;
+    int  first_bad_regs;
+    int  first_bad_spill_stores;
+    int  first_bad_spill_loads;
+    int  first_bad_stack_frame;
+    char first_bad_kernel[128];
+} PsionicHostSpillSummaryRaw_;
+
+PSIONIC_SEC_UNUSED static int psionic_format_spill_summary_json_obj(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    PsionicHostSpillSummaryRaw_ cur;
+    memset(&cur, 0, sizeof(cur));
+#if defined(__APPLE__) || defined(__linux__)
+    typedef void (*ps_get_spill_fn)(PsionicHostSpillSummaryRaw_ *);
+    static pthread_mutex_t s_sp_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int s_sp_probed = 0;
+    static ps_get_spill_fn s_pm_sp = NULL;
+    static ps_get_spill_fn s_pc_sp = NULL;
+    pthread_mutex_lock(&s_sp_mu);
+    if (!s_sp_probed) {
+        s_sp_probed = 1;
+        void *self_h = dlopen(NULL, RTLD_LAZY);
+        if (self_h) {
+            s_pm_sp = (ps_get_spill_fn)dlsym(self_h, "pm_get_spill_summary");
+            s_pc_sp = (ps_get_spill_fn)dlsym(self_h, "pc_get_spill_summary");
+        }
+    }
+    ps_get_spill_fn f_pm = s_pm_sp, f_pc = s_pc_sp;
+    pthread_mutex_unlock(&s_sp_mu);
+    if (f_pm) {
+        PsionicHostSpillSummaryRaw_ tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        f_pm(&tmp);
+        if (tmp.total_kernels > 0) cur = tmp;
+    }
+    if (cur.total_kernels == 0 && f_pc) {
+        PsionicHostSpillSummaryRaw_ tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        f_pc(&tmp);
+        if (tmp.total_kernels > 0) cur = tmp;
+    }
+#endif
+    int n = snprintf(out, cap,
+                     "{\"total_kernels\":%d,\"spilling_kernels\":%d,\"waived_kernels\":%d,"
+                     "\"unwaived_spills\":%d,\"max_regs\":%d}",
+                     cur.total_kernels >= 0 ? cur.total_kernels : 0,
+                     cur.spilling_kernels >= 0 ? cur.spilling_kernels : 0,
+                     cur.waived_kernels >= 0 ? cur.waived_kernels : 0,
+                     cur.unwaived_spilling_kernels >= 0 ? cur.unwaived_spilling_kernels : 0,
+                     cur.max_regs >= 0 ? cur.max_regs : 0);
+    return psionic_clamp_snprintf_(n, cap);
 }
 
 #ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
@@ -905,13 +975,15 @@ PSIONIC_SEC_UNUSED static int psionic_format_sandbox_field_json(char *out, size_
     int conf = psionic_atomic_load_i32(&st->confined) != 0 ? 1 : 0;
     const char *mech = st->mechanism[0] ? st->mechanism : "none";
     if (st->trust_manifest_sha256[0]) {
-        return snprintf(out, cap,
-                        ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":\"%s\"}",
-                        conf ? "true" : "false", mech, st->trust_manifest_sha256);
+        int n = snprintf(out, cap,
+                         ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":\"%s\"}",
+                         conf ? "true" : "false", mech, st->trust_manifest_sha256);
+        return psionic_clamp_snprintf_(n, cap);
     }
-    return snprintf(out, cap,
-                    ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":null}",
-                    conf ? "true" : "false", mech);
+    int n = snprintf(out, cap,
+                     ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":null}",
+                     conf ? "true" : "false", mech);
+    return psionic_clamp_snprintf_(n, cap);
 }
 
 PSIONIC_SEC_UNUSED static int psionic_sandbox_has_trap_flag(int argc, char **argv) {
@@ -924,8 +996,37 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_has_trap_flag(int argc, char **arg
 
 #if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
 
+PSIONIC_SEC_UNUSED static int psionic_sb_count_nonempty_segs_(const char *s, size_t len) {
+    int segs = 0;
+    int in_seg = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '/') {
+            in_seg = 0;
+        } else if (!in_seg) {
+            segs++;
+            in_seg = 1;
+        }
+    }
+    return segs;
+}
+
 PSIONIC_SEC_UNUSED static int psionic_sb_admit_dir_(const char *dir_str, const char *home_str, int is_cache) {
     if (!dir_str || !dir_str[0]) return 0;
+    size_t dlen = strlen(dir_str);
+    while (dlen > 1u && dir_str[dlen - 1u] == '/') dlen--;
+    const char *td_env = getenv("TMPDIR");
+    if (td_env && td_env[0]) {
+        char td_real[PATH_MAX];
+        td_real[0] = '\0';
+        if (!realpath(td_env, td_real) && td_env[0] == '/' && strlen(td_env) < PATH_MAX) {
+            memcpy(td_real, td_env, strlen(td_env) + 1u);
+        }
+        if (td_real[0]) {
+            size_t tlen = strlen(td_real);
+            while (tlen > 1u && td_real[tlen - 1u] == '/') tlen--;
+            if (dlen == tlen && memcmp(dir_str, td_real, dlen) == 0) return 0;
+        }
+    }
 #ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
     const char *h = home_str ? home_str : "";
     coax_string c_dir  = { dir_str, (int64_t)strlen(dir_str) };
@@ -934,9 +1035,20 @@ PSIONIC_SEC_UNUSED static int psionic_sb_admit_dir_(const char *dir_str, const c
                     : (ps_sb_admit_model_dir(c_dir, c_home) ? 1 : 0);
 #else
     (void)is_cache;
-    if (dir_str[0] != '/' || strcmp(dir_str, "/") == 0 ||
-        strcmp(dir_str, "/tmp") == 0 || strcmp(dir_str, "/private/tmp") == 0 ||
+    if (dir_str[0] != '/' || (dlen == 1u && dir_str[0] == '/') ||
+        (dlen == 4u && memcmp(dir_str, "/tmp", 4u) == 0) ||
+        (dlen == 12u && memcmp(dir_str, "/private/tmp", 12u) == 0) ||
         strstr(dir_str, "/proc/self/mem") != NULL || strstr(dir_str, "/.ssh") != NULL) {
+        return 0;
+    }
+    if (dlen >= 12u && memcmp(dir_str, "/var/folders", 12u) == 0 &&
+        (dlen == 12u || dir_str[12] == '/') &&
+        psionic_sb_count_nonempty_segs_(dir_str, dlen) <= 5) {
+        return 0;
+    }
+    if (dlen >= 20u && memcmp(dir_str, "/private/var/folders", 20u) == 0 &&
+        (dlen == 20u || dir_str[20] == '/') &&
+        psionic_sb_count_nonempty_segs_(dir_str, dlen) <= 6) {
         return 0;
     }
     if (home_str && home_str[0] && strcmp(dir_str, home_str) == 0) return 0;
@@ -1170,9 +1282,13 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_enter_sidecar(const char *primary_
     }
     params[pi] = NULL;
 
-    /* Pre-warm Metal residency & cache-timeout symbol probes BEFORE entering Seatbelt. */
+    /* Pre-warm Metal residency, spill summary & cache-timeout symbol probes BEFORE entering Seatbelt. */
     (void)psionic_macos_metal_allocated_bytes();
     (void)psionic_cache_timeout_fallbacks_count_();
+    {
+        char warm_sp[192];
+        (void)psionic_format_spill_summary_json_obj(warm_sp, sizeof(warm_sp));
+    }
 
     char *sb_err = NULL;
     int rc = sandbox_init_with_parameters(profile, 0, params, &sb_err);
@@ -1188,6 +1304,10 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_enter_sidecar(const char *primary_
     const char *mech = coax_sandbox_mechanism();
 #elif defined(__linux__)
     (void)psionic_cache_timeout_fallbacks_count_();
+    {
+        char warm_sp[192];
+        (void)psionic_format_spill_summary_json_obj(warm_sp, sizeof(warm_sp));
+    }
     int ll_active = 0;
     long abi = syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);
     if (abi > 0) {
@@ -1199,20 +1319,22 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_enter_sidecar(const char *primary_
             if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "landlock_create_ruleset failed (errno=%d)", errno);
             return -1;
         }
+        const int allow_rw = (cache_real[0] != '\0') ? 1 : 0;
         static const char *const k_sys_ro[] = {
             "/usr", "/lib", "/lib64", "/etc/alternatives",
             "/proc/self/statm", "/proc/self/fdinfo",
-            "/dev/urandom", "/dev/null"
+            "/dev/urandom"
         };
         int rule_err = 0;
         for (size_t i = 0; i < sizeof(k_sys_ro) / sizeof(k_sys_ro[0]); i++) {
             if (psionic_linux_landlock_add_path_(rfd, handled, k_sys_ro[i], 0, 0) != 0) { rule_err = errno; break; }
         }
+        if (!rule_err && psionic_linux_landlock_add_path_(rfd, handled, "/dev/null", allow_rw, 0) != 0) rule_err = errno;
         if (!rule_err && model_dir[0]  && psionic_linux_landlock_add_path_(rfd, handled, model_dir, 0, 1)  != 0) rule_err = errno;
         if (!rule_err && model_file[0] && psionic_linux_landlock_add_path_(rfd, handled, model_file, 0, 1) != 0) rule_err = errno;
         if (!rule_err && aux_dir[0]    && psionic_linux_landlock_add_path_(rfd, handled, aux_dir, 0, 1)    != 0) rule_err = errno;
         if (!rule_err && aux_file[0]   && psionic_linux_landlock_add_path_(rfd, handled, aux_file, 0, 1)   != 0) rule_err = errno;
-        if (!rule_err && cache_real[0] && psionic_linux_landlock_add_path_(rfd, handled, cache_real, 1, 1) != 0) rule_err = errno;
+        if (!rule_err && allow_rw      && psionic_linux_landlock_add_path_(rfd, handled, cache_real, 1, 1) != 0) rule_err = errno;
         if (rule_err || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
             syscall(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) {
             int e = rule_err ? rule_err : errno;
@@ -1228,7 +1350,7 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_enter_sidecar(const char *primary_
         return -1;
     }
 
-    if (coax_seccomp_enter(COAX_SANDBOX_MODE_TRAP_EPERM) != 0) {
+    if (coax_seccomp_enter_with_rw(COAX_SANDBOX_MODE_TRAP_EPERM, cache_real[0] != '\0' ? 1 : 0) != 0) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "seccomp-bpf TSYNC install failed (errno=%d)", errno);
         return -1;
     }
@@ -1498,6 +1620,67 @@ PSIONIC_SEC_UNUSED static int psionic_sandbox_run_trap_selftest(const char *side
     (void)rmdir(root_dir);
 
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && rep_len > 0) {
+        /* BUG-C3-08 regression: verify single-file model directly inside $TMPDIR (/tmp)
+           confines to MODEL_FILE literal and denies sibling secret in $TMPDIR! */
+        const char *base_tmp = getenv("TMPDIR");
+        if (!base_tmp || !base_tmp[0]) base_tmp = "/tmp";
+        char td_mfile[PATH_MAX], td_sfile[PATH_MAX];
+        size_t bl = strlen(base_tmp);
+        while (bl > 1u && base_tmp[bl - 1u] == '/') bl--;
+        snprintf(td_mfile, sizeof(td_mfile), "%.*s/psionic-trap-m-%d.gguf", (int)bl, base_tmp, (int)getpid());
+        snprintf(td_sfile, sizeof(td_sfile), "%.*s/psionic-trap-s-%d.txt",  (int)bl, base_tmp, (int)getpid());
+        int f_tm = open(td_mfile, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        int f_ts = open(td_sfile, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        int td_setup = (f_tm >= 0 && f_ts >= 0 &&
+                        write(f_tm, "GGUF_SINGLE_OK", 14) == 14 &&
+                        write(f_ts, "SIBLING_SECRET", 14) == 14);
+        if (f_tm >= 0) close(f_tm);
+        if (f_ts >= 0) close(f_ts);
+        if (td_setup) {
+            pid_t pid2 = fork();
+            if (pid2 == 0) {
+                char sb_err2[256] = {0};
+                if (psionic_sandbox_enter_sidecar(td_mfile, NULL, NULL, sb_err2, sizeof(sb_err2)) != 0) {
+                    fprintf(stderr, "[%s] $TMPDIR single-file enter failed: %s\n",
+                            sidecar_label ? sidecar_label : "psionic-serve", sb_err2);
+                    _exit(21);
+                }
+                int mfd = open(td_mfile, O_RDONLY);
+                if (mfd < 0) {
+                    fprintf(stderr, "[%s] $TMPDIR single-file model read failed (errno=%d)\n",
+                            sidecar_label ? sidecar_label : "psionic-serve", errno);
+                    _exit(22);
+                }
+                close(mfd);
+                errno = 0;
+                int sfd = open(td_sfile, O_RDONLY);
+                int serr = errno;
+                if (sfd >= 0) close(sfd);
+                if (!psionic_sb_admit_trap_errno_(sfd < 0, serr)) {
+                    fprintf(stderr, "[%s] $TMPDIR sibling secret NOT kernel-denied (fd=%d errno=%d)\n",
+                            sidecar_label ? sidecar_label : "psionic-serve", sfd, serr);
+                    _exit(23);
+                }
+                _exit(0);
+            }
+            int st2 = 0;
+            if (pid2 > 0) (void)waitpid(pid2, &st2, 0);
+            (void)unlink(td_mfile);
+            (void)unlink(td_sfile);
+            if (pid2 < 0 || !(WIFEXITED(st2) && WEXITSTATUS(st2) == 0)) {
+#ifdef SIGSYS
+                if (!(pid2 > 0 && WIFSIGNALED(st2) && WTERMSIG(st2) == SIGSYS))
+#endif
+                {
+                    fprintf(stderr, "[%s] --test-confinement-trap $TMPDIR sibling isolation FAILED (status=0x%x)\n",
+                            sidecar_label ? sidecar_label : "psionic-serve", st2);
+                    return 1;
+                }
+            }
+        } else {
+            (void)unlink(td_mfile);
+            (void)unlink(td_sfile);
+        }
         fwrite(rep_buf, 1, rep_len, stdout);
         fflush(stdout);
         return 0;
@@ -1531,20 +1714,27 @@ PSIONIC_SEC_UNUSED static int psionic_format_server_info_syb_fields_json(char *o
     int64_t peak_b = res ? res->peak_footprint_bytes : 0;
     double cms = (compile_ms >= 0.0) ? compile_ms : 0.0;
     int kcache_fb = psionic_cache_timeout_fallbacks_count_();
+    char spill_obj[192];
+    spill_obj[0] = '\0';
+    (void)psionic_format_spill_summary_json_obj(spill_obj, sizeof(spill_obj));
     char sb_field[256];
     sb_field[0] = '\0';
     (void)psionic_format_sandbox_field_json(sb_field, sizeof(sb_field));
-    return snprintf(out, cap,
-                    ",\"in_flight_requests\":%d,\"draining\":%s,"
-                    "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
-                    ",\"peak_footprint_bytes\":%" PRId64
-                    ",\"kernel_cache_hit\":%s,\"compile_ms\":%.3f"
-                    ",\"kernel_cache_timeout_fallbacks\":%d%s",
-                    in_flight_requests >= 0 ? in_flight_requests : 0,
-                    draining ? "true" : "false",
-                    gpu_b, anon_b, peak_b,
-                    kernel_cache_hit ? "true" : "false",
-                    cms, kcache_fb, sb_field);
+    int n = snprintf(out, cap,
+                     ",\"in_flight_requests\":%d,\"draining\":%s,"
+                     "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
+                     ",\"peak_footprint_bytes\":%" PRId64
+                     ",\"kernel_cache_hit\":%s,\"compile_ms\":%.3f"
+                     ",\"kernel_cache_timeout_fallbacks\":%d"
+                     ",\"kernel_spill_summary\":%s%s",
+                     in_flight_requests >= 0 ? in_flight_requests : 0,
+                     draining ? "true" : "false",
+                     gpu_b, anon_b, peak_b,
+                     kernel_cache_hit ? "true" : "false",
+                     cms, kcache_fb,
+                     spill_obj[0] ? spill_obj : "null",
+                     sb_field);
+    return psionic_clamp_snprintf_(n, cap);
 }
 
 #ifndef PSIONIC_SERVE_RESIDENCY_ONLY

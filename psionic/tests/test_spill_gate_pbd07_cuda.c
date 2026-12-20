@@ -249,6 +249,35 @@ int main(int argc, char **argv) {
         CHECK(pc_verify_ptxas_log_zero_spill(k_hot_spill, strlen(k_hot_spill), 1, &csum) == PC_COMPILE);
         CHECK(csum.first_bad_regs == 128 && csum.first_bad_spill_stores == 32 && csum.first_bad_spill_loads == 48);
         CHECK(strstr(pc_log(), "(kernel=q4_synth_hot_spill, regs=128, spill_stores=32, spill_loads=48, stack_frame=16)") != NULL);
+
+        /* BUG-C3-07 regression: 3x 999999999 int32 overflow & >=10-digit / leading-zero spill counts
+           MUST saturate cleanly to INT32_MAX with zero signed-int UB and fail strict_gate=1 in lockstep! */
+        static const char *k_ovf_spill =
+            "ptxas info    : Compiling entry function 'q4_hot_overflow_kernel' for 'sm_90a'\n"
+            "    999999999 bytes spill stores, 999999999 bytes spill stores, 999999999 bytes spill stores\n"
+            "ptxas info    : Used 64 registers, 4096 bytes smem\n";
+        CHECK(pc_verify_ptxas_log_zero_spill(k_ovf_spill, strlen(k_ovf_spill), 1, &csum) == PC_COMPILE);
+        CHECK(csum.unwaived_spilling_kernels == 1 && csum.first_bad_spill_stores == 2147483647 &&
+              csum.total_spill_stores_bytes == 2147483647);
+        CHECK(ksp_parse_ptxas_log(1, 1,
+                                  (coax_rv_u8){(const uint8_t *)k_ovf_spill, (int64_t)strlen(k_ovf_spill)},
+                                  (coax_v_s64){ksum, 15},
+                                  (coax_v_u8){kbad, 128}) == false);
+        CHECK(ksum[3] == csum.unwaived_spilling_kernels && ksum[7] == csum.total_spill_stores_bytes &&
+              ksum[11] == csum.first_bad_spill_stores);
+
+        static const char *k_leading_zero_spill =
+            "ptxas info    : Compiling entry function 'q4_hot_leading_zero_spill' for 'sm_90a'\n"
+            "    0000000004 bytes spill stores, 1000000000 bytes spill loads, 0 bytes stack frame\n"
+            "ptxas info    : Used 64 registers, 4096 bytes smem\n";
+        CHECK(pc_verify_ptxas_log_zero_spill(k_leading_zero_spill, strlen(k_leading_zero_spill), 1, &csum) == PC_COMPILE);
+        CHECK(csum.unwaived_spilling_kernels == 1 && csum.first_bad_spill_stores == 4 &&
+              csum.first_bad_spill_loads == 1000000000);
+        CHECK(ksp_parse_ptxas_log(1, 1,
+                                  (coax_rv_u8){(const uint8_t *)k_leading_zero_spill, (int64_t)strlen(k_leading_zero_spill)},
+                                  (coax_v_s64){ksum, 15},
+                                  (coax_v_u8){kbad, 128}) == false);
+        CHECK(ksum[11] == 4 && ksum[12] == 1000000000);
     }
 
     /* 2. Live mock-CUDA driver runtime CU_JIT_LOG_VERBOSE spill gate & bounded 500ms manifest.lock fail-open! */

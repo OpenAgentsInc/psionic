@@ -22,6 +22,7 @@ KSP_METAL_GPR_CEILING        :: 126;
 KSP_METAL_VEC4_GPR_CEILING   :: 124;
 KSP_METAL_ABI_SLOT_BYTES     :: 16;
 KSP_PTXAS_SUMMARY_LEN        :: 15;
+KSP_SAT_I32_MAX              :: 2147483647;
 
 KSP_DECISION_PASS                :: 0;
 KSP_DECISION_WAIVED              :: 1;
@@ -278,12 +279,23 @@ KspWaiver :: struct {
   suf_idx0 := [11] u8.[55, 32, 114, 101, 103, 105, 115, 116, 101, 114, 115]; // "7 registers"
   #assert ksp_sum_uint_before(suf_idx0[..], " registers") == 7;
 
-  // Token boundary check: "x99 registers" or "1234567890 bytes smem" (10 digits) ignored cleanly
+  // Token boundary & >=10-digit / leading-zero / int32-saturation checks (BUG-C3-07):
+  // "x99 registers" / "_8" ignored cleanly; "1234567890 bytes smem" parsed as 1234567890;
+  // "0000000004 bytes spill stores", "1000000000 bytes spill loads", and 3x 999999999 fail strict gate!
   tok_s := "Compiling entry function 'k_tok'\nx99 registers, _8 bytes spill stores, 9 bytes spill loads, 0 bytes stack frame, 1234567890 bytes smem, 999999999 bytes cmem[0], 0 registers\n";
   tl: [256] u8;
   for i: 0..<tok_s.count { tl[i] = tok_s[i]; }
   #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, tl[0..<tok_s.count], sum[..], bad_k[..]);
-  #assert sum[4] == 0 && sum[5] == 0 && sum[6] == 999999999 && sum[7] == 0 && sum[8] == 9;
+  #assert sum[4] == 0 && sum[5] == 1234567890 && sum[6] == 999999999 && sum[7] == 0 && sum[8] == 9;
+
+  lz_s := "Compiling entry function 'q4_hot_lz'\n0000000004 bytes spill stores, 0000000000 bytes stack frame, 2147483647 bytes smem, 2147483648 bytes cmem[0]\nCompiling entry function 'q4_hot_ovf'\n999999999 bytes spill stores, 999999999 bytes spill stores, 999999999 bytes spill stores\n9999999999999999999999 bytes spill loads, 1500000000 bytes stack frame\nCompiling entry function 'q4_hot_ovf2'\n1500000000 bytes stack frame\n";
+  lzb: [512] u8;
+  for i: 0..<lz_s.count { lzb[i] = lz_s[i]; }
+  #assert !ksp_parse_ptxas_log(KSP_POLICY_VERSION, 1, lzb[0..<lz_s.count], sum[..], bad_k[..]);
+  #assert sum[0] == 3 && sum[1] == 3 && sum[3] == 3;
+  #assert sum[5] == 2147483647 && sum[6] == 2147483647;
+  #assert sum[7] == 2147483647 && sum[8] == 2147483647 && sum[9] == 2147483647;
+  #assert sum[11] == 4 && sum[12] == 0 && sum[13] == 0;
 
   big_sum: [16] int;
   big_bk: [129] u8;
@@ -544,6 +556,11 @@ ksp_find_after_str :: (line: [] const u8, needle: string) -> int #effects(comput
   return -1;
 }
 
+ksp_sat_i32 :: (x: int) -> int #effects(computes) {
+  if x > KSP_SAT_I32_MAX { return KSP_SAT_I32_MAX; } // mutant: equivalent (at x == KSP_SAT_I32_MAX both branches return KSP_SAT_I32_MAX)
+  return x;
+}
+
 ksp_sum_uint_before :: (line: [] const u8, suffix: string) -> int #effects(computes, reads, traps) {
   if line.count <= suffix.count { return 0; } // mutant: equivalent (at line.count == suffix.count limit is 1 and 1..<1 executes 0 iterations)
   limit := line.count - suffix.count + 1;
@@ -560,14 +577,13 @@ ksp_sum_uint_before :: (line: [] const u8, suffix: string) -> int #effects(compu
       while start > 0 && line[start - 1] >= 48 && line[start - 1] <= 57 {
         start -= 1;
       }
-      ndig := i - start;
       boundary_ok := start == 0 || !ksp_is_ident_byte(line[start - 1]); // mutant: equivalent (at start > 0 while-loop already stopped at non-digit, and start == 0 short-circuits bounds)
-      if ndig >= 1 && ndig <= 9 && boundary_ok {
+      if i > start && boundary_ok { // mutant: equivalent (at i == start range start..<i executes 0 iterations and adds 0)
         v := 0;
         for k: start..<i {
-          v = v * 10 + cast(int)(line[k] - 48);
+          v = ksp_sat_i32(v * 10 + cast(int)(line[k] - 48));
         }
-        sum += v;
+        sum = ksp_sat_i32(sum + v);
       }
     }
   }
@@ -589,9 +605,9 @@ ksp_flush_ptxas_entry :: (
   if regs > out_summary[4] { out_summary[4] = regs; }     // mutant: equivalent (at regs == out_summary[4] max stays unchanged)
   if smem > out_summary[5] { out_summary[5] = smem; }     // mutant: equivalent (at smem == out_summary[5] max stays unchanged)
   if cmem > out_summary[6] { out_summary[6] = cmem; }     // mutant: equivalent (at cmem == out_summary[6] max stays unchanged)
-  out_summary[7] += stores_b;
-  out_summary[8] += loads_b;
-  out_summary[9] += stack_b;
+  out_summary[7] = ksp_sat_i32(out_summary[7] + stores_b);
+  out_summary[8] = ksp_sat_i32(out_summary[8] + loads_b);
+  out_summary[9] = ksp_sat_i32(out_summary[9] + stack_b);
 
   verd: [2] int;
   _ := ksp_evaluate_kernel_spill(KSP_POLICY_VERSION, 0, cur_name, regs, stores_b, loads_b, stack_b, verd[..]); // mutant: equivalent (ksp_flush_ptxas_entry consumes verd[0..1], which do not depend on strict_gate)
@@ -673,12 +689,12 @@ ksp_parse_ptxas_log :: (
       cur_stores = 0;
       cur_loads = 0;
     } else if have_cur {
-      cur_stack  += ksp_sum_uint_before(line, " bytes stack frame");
-      cur_stores += ksp_sum_uint_before(line, " bytes spill stores");
-      cur_loads  += ksp_sum_uint_before(line, " bytes spill loads");
-      cur_regs   += ksp_sum_uint_before(line, " registers");
-      cur_smem   += ksp_sum_uint_before(line, " bytes smem");
-      cur_cmem   += ksp_sum_uint_before(line, " bytes cmem");
+      cur_stack  = ksp_sat_i32(cur_stack  + ksp_sum_uint_before(line, " bytes stack frame"));
+      cur_stores = ksp_sat_i32(cur_stores + ksp_sum_uint_before(line, " bytes spill stores"));
+      cur_loads  = ksp_sat_i32(cur_loads  + ksp_sum_uint_before(line, " bytes spill loads"));
+      cur_regs   = ksp_sat_i32(cur_regs   + ksp_sum_uint_before(line, " registers"));
+      cur_smem   = ksp_sat_i32(cur_smem   + ksp_sum_uint_before(line, " bytes smem"));
+      cur_cmem   = ksp_sat_i32(cur_cmem   + ksp_sum_uint_before(line, " bytes cmem"));
       lmem := ksp_sum_uint_before(line, " bytes lmem");
       if cur_stack == 0 && lmem > 0 { // mutant: equivalent (when lmem == 0 assigning cur_stack = 0 is a no-op)
         cur_stack = lmem;

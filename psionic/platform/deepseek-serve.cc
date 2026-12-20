@@ -1865,7 +1865,7 @@ static void ds_handle_server_info(DsServerCtx &s, int cfd) {
 #endif
     PsionicResidencySnapshot rsnap;
     psionic_sample_residency_with_peak(&s.abort_reg.peak_footprint_bytes, (int64_t)est.gpu_total_alloc_bytes, &rsnap);
-    char syb_fields[400];
+    char syb_fields[1536];
     int sn = psionic_format_server_info_syb_fields_json(
         syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
     if (sn > 0 && !body.empty() && body.back() == '}') {

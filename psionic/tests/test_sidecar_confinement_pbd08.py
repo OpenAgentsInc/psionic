@@ -610,7 +610,11 @@ def verify_sandbox_artifacts(build_dir: str, stem: str) -> str:
     for fa in trust_doc.get("foreign_assumptions") or []:
         assert fa.get("syscalls") is not None, f"unannotated #foreign {fa.get('name')} in {trust_p}"
 
-    assert expected_sha in open(seccomp_p, "r", encoding="utf-8").read(), f"sha missing in {seccomp_p}"
+    seccomp_txt = open(seccomp_p, "r", encoding="utf-8").read()
+    assert expected_sha in seccomp_txt, f"sha missing in {seccomp_p}"
+    assert "coax_seccomp_filter_eperm_ro_" in seccomp_txt and "coax_seccomp_enter_with_rw" in seccomp_txt, (
+        f"missing _ro_ seccomp-bpf filter or coax_seccomp_enter_with_rw in {seccomp_p}"
+    )
     sb_txt = open(sb_p, "r", encoding="utf-8").read()
     assert expected_sha in sb_txt, f"sha missing in {sb_p}"
     assert '(param "MODEL_DIR")' in sb_txt and '(param "KERNEL_CACHE_DIR")' in sb_txt, f"params missing in {sb_p}"
@@ -649,6 +653,10 @@ def verify_server_info_attestation(base_url: str, expected_sha: str) -> dict:
         )
         assert int(info.get("gpu_resident_bytes", 0)) > 0, f"expected gpu_resident_bytes > 0: {info}"
         assert int(info.get("kernel_cache_timeout_fallbacks", -1)) == 0, f"unexpected cache timeout fallbacks: {info}"
+        kss = info.get("kernel_spill_summary")
+        assert isinstance(kss, dict), f"missing kernel_spill_summary on {route}: {info}"
+        for kf in ("total_kernels", "spilling_kernels", "waived_kernels", "unwaived_spills", "max_regs"):
+            assert kf in kss and isinstance(kss[kf], int) and kss[kf] >= 0, f"bad kernel_spill_summary.{kf}: {kss}"
     return info
 
 
@@ -743,6 +751,13 @@ def run_live_inkling(build_dir: str, tmp_root: str, expected_sha: str) -> None:
         try:
             wait_healthy(base_url, proc)
             info = verify_server_info_attestation(base_url, expected_sha)
+            if sys.platform == "darwin":
+                assert info["kernel_spill_summary"]["total_kernels"] > 0, (
+                    f"expected populated Metal PSKCACH1 kernel_spill_summary on pass {pass_idx + 1}: {info}"
+                )
+                assert info["kernel_spill_summary"]["unwaived_spills"] == 0, (
+                    f"expected 0 unwaived_spills on pass {pass_idx + 1}: {info}"
+                )
             if pass_idx == 1 and sys.platform == "darwin":
                 assert info.get("kernel_cache_hit") is True, f"expected warm PSKCACH1 hit on pass 2: {info}"
             st, chat = http_req(
@@ -800,6 +815,10 @@ def run_live_glimmer(build_dir: str, tmp_root: str, expected_sha: str) -> None:
     try:
         wait_healthy(base_url, proc)
         info = verify_server_info_attestation(base_url, expected_sha)
+        if sys.platform == "darwin":
+            assert info["kernel_spill_summary"]["total_kernels"] > 0 and info["kernel_spill_summary"]["unwaived_spills"] == 0, (
+                f"expected populated Glimmer kernel_spill_summary: {info}"
+            )
         st, chat = http_req(
             f"{base_url}/v1/chat/completions",
             method="POST",
@@ -874,6 +893,10 @@ def run_live_qwen4(build_dir: str, tmp_root: str, expected_sha: str) -> None:
     try:
         wait_healthy(base_url, proc, timeout=60.0)
         info = verify_server_info_attestation(base_url, expected_sha)
+        if sys.platform == "darwin":
+            assert info["kernel_spill_summary"]["total_kernels"] > 0 and info["kernel_spill_summary"]["unwaived_spills"] == 0, (
+                f"expected populated Qwen4 kernel_spill_summary: {info}"
+            )
 
         # 1. Live confined Metal 4 inference request #1
         st, chat = http_req(

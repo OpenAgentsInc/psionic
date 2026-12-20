@@ -5796,7 +5796,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
             if (kc_ms_si <= 0.0 && eng.last_xla_compile_s > 0.0) kc_ms_si = eng.last_xla_compile_s * 1000.0;
             PsionicResidencySnapshot rsnap_si;
             psionic_sample_residency_with_peak(&eng.abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap_si);
-            char syb_fields_si[400];
+            char syb_fields_si[1536];
             int sn_si = psionic_format_server_info_syb_fields_json(
                 syb_fields_si, sizeof(syb_fields_si), live_inf_si, drain_si ? 1 : 0, &rsnap_si, kc_hit_si, kc_ms_si);
             if (sn_si > 0 && !body_si.empty() && body_si.back() == '}') {

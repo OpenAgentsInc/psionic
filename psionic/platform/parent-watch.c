@@ -201,8 +201,6 @@ typedef struct PsionicParentWatchImpl {
     void               *user_ctx;
     int                 listen_fd;
     int                 bound_port;
-    int                 has_listener_thread;
-    pthread_t           listener_thread;
     char                wake_host[64];
 } PsionicParentWatchImpl;
 

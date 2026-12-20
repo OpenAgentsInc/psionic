@@ -1977,7 +1977,7 @@ int main(int argc, char **argv) {
                 int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
                 PsionicResidencySnapshot rsnap;
                 psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
-                char syb_fields[640];
+                char syb_fields[1536];
                 (void)psionic_format_server_info_syb_fields_json(
                     syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
                 int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);

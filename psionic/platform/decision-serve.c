@@ -2082,7 +2082,7 @@ static void handle_client(NdServerCtx *ctx, int fd) {
         int draining = psionic_abort_reg_draining(&ctx->abort_reg);
         PsionicResidencySnapshot rsnap;
         psionic_sample_residency_with_peak(&ctx->abort_reg.peak_footprint_bytes, 0, &rsnap);
-        char syb_fields[640];
+        char syb_fields[1536];
         (void)psionic_format_server_info_syb_fields_json(
             syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, 0, eng->compile_ms);
         StrBuf b = {0};

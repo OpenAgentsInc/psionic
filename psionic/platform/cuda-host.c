@@ -1479,6 +1479,13 @@ static int pc_is_ident_char(unsigned char b) {
     return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_';
 }
 
+static int pc_sat_add_i32(int a, int b) {
+    uint64_t ua = a > 0 ? (uint64_t)a : 0ULL;
+    uint64_t ub = b > 0 ? (uint64_t)b : 0ULL;
+    uint64_t s = ua + ub;
+    return s > 0x7fffffffULL ? 0x7fffffff : (int)s;
+}
+
 static int pc_sum_uint_before(const char *line, size_t len, const char *suffix) {
     size_t slen = strlen(suffix);
     if (len <= slen) return 0;
@@ -1487,12 +1494,14 @@ static int pc_sum_uint_before(const char *line, size_t len, const char *suffix) 
         if (memcmp(line + i, suffix, slen) == 0) {
             size_t start = i;
             while (start > 0 && line[start - 1] >= '0' && line[start - 1] <= '9') start--;
-            size_t ndig = i - start;
             int b_ok = (start == 0) || !pc_is_ident_char((unsigned char)line[start - 1]);
-            if (ndig >= 1u && ndig <= 9u && b_ok) {
-                int v = 0;
-                for (size_t k = start; k < i; k++) v = v * 10 + (int)(line[k] - '0');
-                sum += v;
+            if (i > start && b_ok) {
+                uint64_t v = 0ULL;
+                for (size_t k = start; k < i; k++) {
+                    v = v * 10ULL + (uint64_t)(unsigned char)(line[k] - '0');
+                    if (v > 0x7fffffffULL) v = 0x7fffffffULL;
+                }
+                sum = pc_sat_add_i32(sum, (int)v);
             }
         }
     }
@@ -1505,9 +1514,9 @@ static void pc_flush_ptxas_entry(const char *kname, size_t klen, int regs, int s
     if (regs > sum->max_regs) sum->max_regs = regs;
     if (smem > sum->max_smem_bytes) sum->max_smem_bytes = smem;
     if (cmem > sum->max_cmem_bytes) sum->max_cmem_bytes = cmem;
-    sum->total_spill_stores_bytes += stores_b;
-    sum->total_spill_loads_bytes  += loads_b;
-    sum->total_stack_frame_bytes  += stack_b;
+    sum->total_spill_stores_bytes = pc_sat_add_i32(sum->total_spill_stores_bytes, stores_b);
+    sum->total_spill_loads_bytes  = pc_sat_add_i32(sum->total_spill_loads_bytes,  loads_b);
+    sum->total_stack_frame_bytes  = pc_sat_add_i32(sum->total_stack_frame_bytes,  stack_b);
 
     int eff = stores_b > loads_b ? stores_b : loads_b;
     if (stack_b > eff) eff = stack_b;
@@ -1578,13 +1587,13 @@ PcStatus pc_verify_ptxas_log_zero_spill(const char *log_text, size_t log_len,
             have_cur = 1;
             cur_regs = 0; cur_smem = 0; cur_cmem = 0; cur_stack = 0; cur_stores = 0; cur_loads = 0;
         } else if (have_cur) {
-            cur_stack  += pc_sum_uint_before(line, len, " bytes stack frame");
-            cur_stores += pc_sum_uint_before(line, len, " bytes spill stores");
-            cur_loads  += pc_sum_uint_before(line, len, " bytes spill loads");
-            cur_regs   += pc_sum_uint_before(line, len, " registers");
-            cur_smem   += pc_sum_uint_before(line, len, " bytes smem");
-            cur_cmem   += pc_sum_uint_before(line, len, " bytes cmem");
-            int lmem    = pc_sum_uint_before(line, len, " bytes lmem");
+            cur_stack  = pc_sat_add_i32(cur_stack,  pc_sum_uint_before(line, len, " bytes stack frame"));
+            cur_stores = pc_sat_add_i32(cur_stores, pc_sum_uint_before(line, len, " bytes spill stores"));
+            cur_loads  = pc_sat_add_i32(cur_loads,  pc_sum_uint_before(line, len, " bytes spill loads"));
+            cur_regs   = pc_sat_add_i32(cur_regs,   pc_sum_uint_before(line, len, " registers"));
+            cur_smem   = pc_sat_add_i32(cur_smem,   pc_sum_uint_before(line, len, " bytes smem"));
+            cur_cmem   = pc_sat_add_i32(cur_cmem,   pc_sum_uint_before(line, len, " bytes cmem"));
+            int lmem   = pc_sum_uint_before(line, len, " bytes lmem");
             if (cur_stack == 0 && lmem > 0) cur_stack = lmem;
         }
         pos = line_end + 1u;

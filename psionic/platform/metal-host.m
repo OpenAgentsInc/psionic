@@ -170,6 +170,7 @@ typedef struct {
     double lib_compile_ms;
     int lib_ms_pending;
     int archive_from_disk;
+    int is_internal;
 } PmModuleImpl;
 
 static void pm_query_host_metrics(int64_t *out_ram, int64_t *out_wired, int64_t *out_comp, int64_t *out_disk_free);
@@ -903,7 +904,12 @@ static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size
                                         bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:open_tmp]];
                                         NSError *aerr = nil;
                                         arch = [device newBinaryArchiveWithDescriptor:bad error:&aerr];
-                                        if (arch) m->archive_from_disk = 1;
+                                        if (arch) {
+                                            m->archive_from_disk = 1;
+                                            if (!m->is_internal && !pm_strict_spill_gate_enabled()) {
+                                                (void)pm_verify_archive_zero_spill(payload, plen, 0, NULL);
+                                            }
+                                        }
                                     }
                                     unlink(open_tmp);
                                 }
@@ -996,6 +1002,9 @@ static void pm_kc_save_archive_atomic(PmModuleImpl *m, id<MTLBinaryArchive> arch
         return;
     }
 
+    if (!m->is_internal && !pm_strict_spill_gate_enabled()) {
+        (void)pm_verify_archive_zero_spill(payload, plen, 0, NULL);
+    }
     uint8_t psha[32], hdr[PM_KC_HDR_TOTAL];
     pm_sha256_oneshot(payload, plen, psha);
     pm_kc_seal_header(m->arch_code, m->driver_stamp, (uint64_t)plen, m->identity_key32, psha, hdr);
@@ -1079,6 +1088,13 @@ static uint32_t pm_fb_read_field(const uint8_t *md, size_t md_len, size_t t0, si
     if (width == 1u) return (uint32_t)p[0];
     if (width == 2u) return (uint32_t)pm_rd_u16_le(p);
     return pm_rd_u32_le(p);
+}
+
+static int pm_sat_add_i32(int a, int b) {
+    uint64_t ua = a > 0 ? (uint64_t)a : 0ULL;
+    uint64_t ub = b > 0 ? (uint64_t)b : 0ULL;
+    uint64_t s = ua + ub;
+    return s > 0x7fffffffULL ? 0x7fffffff : (int)s;
 }
 
 PmStatus pm_verify_archive_zero_spill(const void *archive_bytes, size_t archive_len,
@@ -1241,9 +1257,9 @@ PmStatus pm_verify_archive_zero_spill(const void *archive_bytes, size_t archive_
 
         sum.total_kernels++;
         if (regs > sum.max_regs) sum.max_regs = regs;
-        sum.total_spill_stores_bytes += spill_stores;
-        sum.total_spill_loads_bytes  += spill_loads;
-        sum.total_stack_frame_bytes  += stack_frame;
+        sum.total_spill_stores_bytes = pm_sat_add_i32(sum.total_spill_stores_bytes, spill_stores);
+        sum.total_spill_loads_bytes  = pm_sat_add_i32(sum.total_spill_loads_bytes,  spill_loads);
+        sum.total_stack_frame_bytes  = pm_sat_add_i32(sum.total_stack_frame_bytes,  stack_frame);
 
         int eff = spill_stores > spill_loads ? spill_stores : spill_loads;
         if (stack_frame > eff) eff = stack_frame;
@@ -1285,7 +1301,7 @@ PmStatus pm_verify_archive_zero_spill(const void *archive_bytes, size_t archive_
     return PM_OK;
 }
 
-static PmStatus compile_impl(const char *source, size_t length, const char *name, int fast_math, PmModule *module, double *seconds) {
+static PmStatus compile_impl(const char *source, size_t length, const char *name, int fast_math, int is_internal, PmModule *module, double *seconds) {
     @autoreleasepool {
         if (!device) return PM_ABSENT;
         int purge_arenas = 0;
@@ -1332,6 +1348,7 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
         PmModuleImpl *m = (PmModuleImpl *)calloc(1, sizeof *m);
         if (!m) return PM_MEMORY;
         m->lib = (__bridge_retained void *)library;
+        m->is_internal = is_internal ? 1 : 0;
         pm_kc_prepare_module_cache(m, source, length, fast_math, lang_ver);
         double elapsed_s = now() - t0;
         m->lib_compile_ms = elapsed_s * 1000.0;
@@ -1339,7 +1356,9 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
         if (purge_arenas && !m->archive_from_disk) {
             (void)malloc_zone_pressure_relief(NULL, 0);
         }
-        pm_record_compile_telemetry(m->archive_from_disk, m->lib_compile_ms, workers);
+        if (!m->is_internal) {
+            pm_record_compile_telemetry(m->archive_from_disk, m->lib_compile_ms, workers);
+        }
         *module = m;
         if (seconds) *seconds = elapsed_s;
         return PM_OK;
@@ -1347,11 +1366,11 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
 }
 
 PmStatus pm_compile(const char *source, size_t length, const char *name, PmModule *module, double *seconds) {
-    return compile_impl(source, length, name, 0, module, seconds);
+    return compile_impl(source, length, name, 0, 0, module, seconds);
 }
 
 PmStatus pm_compile_fast(const char *source, size_t length, const char *name, PmModule *module, double *seconds) {
-    return compile_impl(source, length, name, 1, module, seconds);
+    return compile_impl(source, length, name, 1, 0, module, seconds);
 }
 
 typedef struct {
@@ -1451,9 +1470,9 @@ static PmStatus build_one_kernel(PmModuleImpl *m, const char *name, int allow_ar
     return PM_OK;
 }
 
-static PmStatus pm_audit_descriptors_spill(NSArray *descs, PmKernel *kernels, int count) {
+static PmStatus pm_audit_descriptors_spill(NSArray *descs, PmKernel *kernels, int count, int force_advisory) {
     int strict = pm_strict_spill_gate_enabled();
-    if (!strict && !pm_spill_audit_enabled()) return PM_OK;
+    if (!strict && !force_advisory && !pm_spill_audit_enabled()) return PM_OK;
     MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
     NSError *err = nil;
     id<MTLBinaryArchive> audit_arch = [device newBinaryArchiveWithDescriptor:bad error:&err];
@@ -1517,8 +1536,8 @@ PmStatus pm_kernel(PmModule module, const char *name, PmKernel *kernel) {
         if (workers <= 1) pthread_mutex_lock(&pm_compile_serial_mu);
         PmStatus st = build_one_kernel(m, name, 1, kernel, &desc, &hit);
         if (workers <= 1) pthread_mutex_unlock(&pm_compile_serial_mu);
-        if (st == PM_OK && desc && pm_spill_audit_enabled()) {
-            PmStatus gst = pm_audit_descriptors_spill(@[ desc ], kernel, 1);
+        if (st == PM_OK && desc && !m->is_internal && pm_spill_audit_enabled()) {
+            PmStatus gst = pm_audit_descriptors_spill(@[ desc ], kernel, 1, 0);
             if (gst != PM_OK) {
                 pm_kernel_free(*kernel);
                 *kernel = NULL;
@@ -1536,7 +1555,7 @@ PmStatus pm_kernel(PmModule module, const char *name, PmKernel *kernel) {
         double k_ms = (now() - t0) * 1000.0;
         double base_ms = m->lib_ms_pending ? m->lib_compile_ms : 0.0;
         m->lib_ms_pending = 0;
-        if (st == PM_OK) pm_record_compile_telemetry(hit, base_ms + k_ms, workers);
+        if (st == PM_OK && !m->is_internal) pm_record_compile_telemetry(hit, base_ms + k_ms, workers);
         return st;
     }
 }
@@ -1631,8 +1650,8 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
             if (first_idx >= 0) note("pm_kernels_batch failed at %s: %s", names[first_idx], prev_err);
             return first_err;
         }
-        if (audit_spills && descs) {
-            PmStatus gst = pm_audit_descriptors_spill(descs, out_kernels, count);
+        if (!m->is_internal && audit_spills && descs) {
+            PmStatus gst = pm_audit_descriptors_spill(descs, out_kernels, count, 0);
             if (gst != PM_OK) {
                 for (int i = 0; i < count; i++) { pm_kernel_free(out_kernels[i]); out_kernels[i] = NULL; }
                 return gst;
@@ -1660,7 +1679,9 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
         double pso_ms = (now() - t0) * 1000.0;
         double base_ms = m->lib_ms_pending ? m->lib_compile_ms : 0.0;
         m->lib_ms_pending = 0;
-        pm_record_compile_telemetry(all_hit, base_ms + pso_ms, workers);
+        if (!m->is_internal) {
+            pm_record_compile_telemetry(all_hit, base_ms + pso_ms, workers);
+        }
         return PM_OK;
     }
 }
@@ -4590,7 +4611,7 @@ static PmStatus pm_m5_get_kernel_locked(int idx, PmKernel *out_k) {
     if (!pm_m5_module) {
         double csec = 0.0;
         PmStatus cst = compile_impl(PM_M5_MSL_SOURCE, sizeof(PM_M5_MSL_SOURCE) - 1,
-                                    "pm_m5_tensorops", 0, &pm_m5_module, &csec);
+                                    "pm_m5_tensorops", 0, 1, &pm_m5_module, &csec);
         if (cst != PM_OK) return cst;
     }
     PmKernel k = NULL;
@@ -4610,7 +4631,7 @@ static PmStatus pm_m5_ensure_selftest_kernels_locked(double *compile_ms_out) {
     if (!pm_m5_module) {
         double csec = 0.0;
         PmStatus st = compile_impl(PM_M5_MSL_SOURCE, sizeof(PM_M5_MSL_SOURCE) - 1,
-                                   "pm_m5_tensorops", 0, &pm_m5_module, &csec);
+                                   "pm_m5_tensorops", 0, 1, &pm_m5_module, &csec);
         if (st != PM_OK) return st;
     }
     static const int st_idxs[6] = {
@@ -5448,7 +5469,7 @@ PmStatus pm_probe_roofline(PmRooflineProbe *out) {
                 rdesc.computeFunction = fn;
                 PmKernelImpl rk = { (__bridge void *)pso, pso.maxTotalThreadsPerThreadgroup, pso.staticThreadgroupMemoryLength, "" };
                 PmKernel rkp = &rk;
-                (void)pm_audit_descriptors_spill(@[ rdesc ], &rkp, 1);
+                (void)pm_audit_descriptors_spill(@[ rdesc ], &rkp, 1, 1);
                 const size_t ab_bytes = 8192ULL * 8192ULL * sizeof(uint16_t);
                 const size_t c_bytes  = 8192ULL * 8192ULL * sizeof(float);
                 id<MTLBuffer> bA = [device newBufferWithLength:ab_bytes options:opts];

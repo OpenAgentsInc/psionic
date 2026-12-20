@@ -10355,11 +10355,11 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         double kc_ms = pt_last_compile_ms();
         PsionicResidencySnapshot rsnap;
         psionic_sample_residency_with_peak(&rt->abort_reg.peak_footprint_bytes, hu > 0 ? hu : 0, &rsnap);
-        char syb_fields[400];
+        char syb_fields[1536];
         (void)psionic_format_server_info_syb_fields_json(
             syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
         std::string esc_m = json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size());
-        char pbuf[2048];
+        char pbuf[4096];
         snprintf(pbuf, sizeof(pbuf),
             "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-qwen4-tpu-serve\","
             "\"psionic_wire_versions\":[1,2],"
