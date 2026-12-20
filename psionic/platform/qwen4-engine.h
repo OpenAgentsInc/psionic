@@ -35,6 +35,7 @@ typedef struct {
     int         layer_start;      /* Mode S2 partial-layer split start [0..n_layer), 0 = start */
     int         layer_end;        /* Mode S2 partial-layer split end (0 = full n_layer) */
     const char *safetensors_bundle_dir; /* RC-06 pre-swizzled Hopper-FP8 / Blackwell-NVFP4 bundle dir */
+    int         prefill_profile;  /* SYB-08: 0 = exact ("exact-qualification"), 1 = fast-int8 ("workstation-lossy-prefill-int8") */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -184,6 +185,20 @@ int                      qwen4_session_mtp_ready(const Qwen4Session *s);
 int                      qwen4_session_dflash_ready(const Qwen4Session *s);
 int                      qwen4_session_vision_ready(const Qwen4Session *s);
 uint64_t                 qwen4_session_full_vocab_d2h_count(const Qwen4Session *s);
+
+/* SYB-04 (`psionic#1284`) & SYB-08 (`psionic#1287`) backend hooks:
+   - qwen4_session_set_spec_bypass(s, 1) enforces 0.0 ms drafter GPU/host bypass when k == 0.
+   - qwen4_session_verify_prefill_attn_fallbacks(s) reports any T=2..8 verify fallback to prefill attention (must be 0).
+   - qwen4_session_set_prefill_profile(s, profile) selects 0=exact ("exact-qualification") or 1=fast-int8 ("workstation-lossy-prefill-int8").
+   - qwen4_session_kernel_cache_telemetry(s, ...) exposes SYB-07 persistent binary-cache hit, compile_ms, and compile_workers. */
+void                     qwen4_session_set_spec_bypass(Qwen4Session *s, int bypass_drafter);
+uint64_t                 qwen4_session_verify_prefill_attn_fallbacks(const Qwen4Session *s);
+void                     qwen4_session_set_prefill_profile(Qwen4Session *s, int prefill_profile);
+int                      qwen4_session_get_prefill_profile(const Qwen4Session *s);
+void                     qwen4_session_kernel_cache_telemetry(const Qwen4Session *s,
+                                                              int *out_cache_hit,
+                                                              double *out_compile_ms,
+                                                              int *out_compile_workers);
 
 typedef struct {
     int      max_tokens;

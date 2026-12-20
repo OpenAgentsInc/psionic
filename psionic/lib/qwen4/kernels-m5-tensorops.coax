@@ -1863,7 +1863,13 @@ q4k_qsa_dense_m5 :: (
         kt_hi := ifx kt_hi_raw < n_kt then kt_hi_raw else n_kt;
         q_off := ((hk * n_tok + tq) * 8) * 256;
 
-        for thread:0..<Q4_NT128 { m_out[thread] = Q4_NEG_INF; l_out[thread] = 0.0f32; }
+        for thread:0..<Q4_NT128 {
+            m_out[thread] = Q4_NEG_INF;
+            l_out[thread] = 0.0f32;
+            s_tg[thread * 2 + 0] = 0.0f32;
+            s_tg[thread * 2 + 1] = 0.0f32;
+            for u:0..<16 { o_tg[u * 128 + thread] = 0.0f32; }
+        }
 
         for kt:kt_lo..<kt_hi {
             k_base := kt * 32;
@@ -1930,7 +1936,7 @@ q4k_qsa_dense_m5 :: (
 
 // M5 Neural Accelerator (`am_matmul_f16_tile`, `10.5 KiB` SRAM = `3` TGs/core, `128`-lane softmax) 1-Query Sparse-512 QSA (`items = n_tok * 2 * n_splits`).
 q4k_qsa_sparse8_mask_m5 :: (
-    item:int, n_tok:int, pos_base:int, n_splits:int,
+    item:int, n_tok:int, pos_base:int, n_splits:int, mask_words:int,
     q_f16:[]u16, k_f16:[]u16, v_f16:[]u16, sel_mask:[]u32,
     split_ml_out:[]f32, split_acc_out:[]f32
 ) #export_c #effects(all) {
@@ -1955,13 +1961,20 @@ q4k_qsa_sparse8_mask_m5 :: (
         kt_hi_raw := kt_lo + kt_per;
         kt_hi := ifx kt_hi_raw < n_kt then kt_hi_raw else n_kt;
         q_off := ((hk * n_tok + tq) * 8) * 256;
-        m_base := tq * 64;
+        m_base := tq * mask_words;
 
-        for thread:0..<Q4_NT128 { m_out[thread] = Q4_NEG_INF; l_out[thread] = 0.0f32; }
+        for thread:0..<Q4_NT128 {
+            m_out[thread] = Q4_NEG_INF;
+            l_out[thread] = 0.0f32;
+            s_tg[thread * 2 + 0] = 0.0f32;
+            s_tg[thread * 2 + 1] = 0.0f32;
+            for u:0..<16 { o_tg[u * 128 + thread] = 0.0f32; }
+        }
 
         did_write := false;
         for kt:kt_lo..<kt_hi {
-            q_byte := (sel_mask[m_base + (kt >> 2)] >> cast(u32)((kt & 3) * 8)) & 255;
+            w_idx := kt >> 2;
+            q_byte := ifx w_idx < mask_words then ((sel_mask[m_base + w_idx] >> cast(u32)((kt & 3) * 8)) & 255) else cast(u32)0;
             k_base := kt * 32;
             if q_byte != 0 && k_base <= pos_q {
                 nk := ifx k_base + 32 <= cnt then 32 else (cnt - k_base);
@@ -2024,6 +2037,133 @@ q4k_qsa_sparse8_mask_m5 :: (
                 hq := hk * 8 + r;
                 abase := ((tq * 16 + hq) * n_splits + sp) * 256;
                 split_acc_out[abase + d] = ifx did_write then o_tg[idx] else 0.0f32;
+            }
+            if (thread & 15) == 0 {
+                hq := hk * 8 + (thread >> 4);
+                mlb := ((tq * 16 + hq) * n_splits + sp) * 2;
+                split_ml_out[mlb + 0] = m_out[thread];
+                split_ml_out[mlb + 1] = l_out[thread];
+            }
+        }
+    }
+}
+
+// M5 Neural Accelerator (`am_matmul_f16_tile`, `18.6 KiB` SRAM = `2` TGs/core, `128`-lane softmax) Compacted Gather Sparse-512 QSA (`items = n_tok * 2 * n_splits`).
+// Gathers `16` selected tokens per tile directly from `(k_f16, v_f16)` via `sel_idx` (`<= 129` tiles even at `128K` ctx -> `O(1)` sparse attention!).
+q4k_qsa_sparse_gather_m5 :: (
+    item:int, n_tok:int, n_splits:int, sel_stride:int,
+    q_f16:[]u16, k_f16:[]u16, v_f16:[]u16,
+    sel_idx:[]u32, sel_counts:[]u32,
+    split_ml_out:[]f32, split_acc_out:[]f32
+) #export_c #effects(all) {
+    kv_tg:[4096]u16 = ---;
+    o_tg:[2048]f32 = ---;
+    s_tg:[256]f32 = ---;
+    p_tg:[256]u16 = ---;
+    m_out:[128]f32 = ---;
+    l_out:[128]f32 = ---;
+    sh_pos:[16]u32 = ---;
+
+    hk_splits := 2 * n_splits;
+    tq := q4_udiv(item, hk_splits);
+    rem := q4_umod(item, hk_splits);
+    hk := q4_udiv(rem, n_splits);
+    sp := q4_umod(rem, n_splits);
+
+    if tq < n_tok {
+        sc := cast(int)sel_counts[tq];
+        n_st := (sc + 15) >> 4;
+        st_per := q4_udiv(n_st + n_splits - 1, n_splits);
+        st_lo := sp * st_per;
+        st_hi_raw := st_lo + st_per;
+        st_hi := ifx st_hi_raw < n_st then st_hi_raw else n_st;
+        q_off := ((hk * n_tok + tq) * 8) * 256;
+        sbase := tq * sel_stride;
+
+        for thread:0..<Q4_NT128 {
+            m_out[thread] = Q4_NEG_INF;
+            l_out[thread] = 0.0f32;
+            s_tg[thread * 2 + 0] = 0.0f32;
+            s_tg[thread * 2 + 1] = 0.0f32;
+            for u:0..<16 { o_tg[u * 128 + thread] = 0.0f32; }
+        }
+
+        for st_i:st_lo..<st_hi {
+            k0 := st_i * 16;
+            nk := ifx k0 + 16 <= sc then 16 else (sc - k0);
+            for thread:0..<Q4_NT128 {
+                if thread < 16 {
+                    sh_pos[thread] = ifx thread < nk then sel_idx[sbase + k0 + thread] else cast(u32)0;
+                }
+            }
+            for thread:0..<Q4_NT128 {
+                for u:0..<32 {
+                    idx := u * 128 + thread;
+                    r := idx >> 8;
+                    d := idx & 255;
+                    kv_tg[u * 128 + thread] = ifx r < nk then k_f16[(cast(int)sh_pos[r] * 2 + hk) * 256 + d] else 0;
+                }
+            }
+            am_matmul_f16_tile(128, 8, 32, 8, nk, 256, q_off, 256, 0, 256, 0, 32, 2, q_f16[..], kv_tg[..], s_tg[..]);
+            for thread:0..<Q4_NT128 {
+                c0 := (thread & 15) * 2;
+                c1 := c0 + 1;
+                v0 := ifx c0 < nk then s_tg[thread * 2 + 0] else Q4_NEG_INF;
+                v1 := ifx c1 < nk then s_tg[thread * 2 + 1] else Q4_NEG_INF;
+                mx := ifx v0 > v1 then v0 else v1;
+                t8 := am_simd_xor_f32(mx, 8); if t8 > mx { mx = t8; }
+                t4 := am_simd_xor_f32(mx, 4); if t4 > mx { mx = t4; }
+                t2 := am_simd_xor_f32(mx, 2); if t2 > mx { mx = t2; }
+                t1 := am_simd_xor_f32(mx, 1); if t1 > mx { mx = t1; }
+                m_old := m_out[thread]; l_old := l_out[thread];
+                m_new := ifx mx > m_old then mx else m_old;
+                al := ifx l_old == 0.0f32 then 0.0f32 else exp(m_old - m_new);
+                w0 := ifx c0 < nk then exp(v0 - m_new) else 0.0f32;
+                w1 := ifx c1 < nk then exp(v1 - m_new) else 0.0f32;
+                p_tg[thread * 2 + 0] = am_to_f16(w0);
+                p_tg[thread * 2 + 1] = am_to_f16(w1);
+                ls := w0 + w1;
+                ls += am_simd_xor_f32(ls, 8);
+                ls += am_simd_xor_f32(ls, 4);
+                ls += am_simd_xor_f32(ls, 2);
+                ls += am_simd_xor_f32(ls, 1);
+                m_out[thread] = m_new;
+                l_out[thread] = l_old * al + ls;
+                s_tg[thread * 2 + 0] = al;
+            }
+            if st_i > st_lo {
+                for thread:0..<Q4_NT128 {
+                    for u:0..<16 {
+                        li := thread * 16 + u;
+                        o_tg[thread * 16 + u] = o_tg[thread * 16 + u] * s_tg[(li >> 8) * 32];
+                    }
+                }
+            }
+            for thread:0..<Q4_NT128 {
+                for u:0..<32 {
+                    idx := u * 128 + thread;
+                    r := idx >> 8;
+                    d := idx & 255;
+                    kv_tg[u * 128 + thread] = ifx r < nk then v_f16[(cast(int)sh_pos[r] * 2 + hk) * 256 + d] else 0;
+                }
+            }
+            fl := ifx st_i == st_lo then 0 else 4;
+            for d64:0..<4 {
+                am_matmul_f16_tile(128, 8, 64, 8, 64, nk, 0, 32, d64 * 64, 256, d64 * 64, 256, fl, p_tg[..], kv_tg[..], o_tg[..]);
+            }
+        }
+        for thread:0..<Q4_NT128 {
+            for u:0..<16 {
+                idx := u * 128 + thread;
+                r := idx >> 8;
+                d := idx & 255;
+                hq := hk * 8 + r;
+                abase := ((tq * 16 + hq) * n_splits + sp) * 256;
+                if st_lo < st_hi {
+                    split_acc_out[abase + d] = o_tg[idx];
+                } else {
+                    split_acc_out[abase + d] = 0.0f32;
+                }
             }
             if (thread & 15) == 0 {
                 hq := hk * 8 + (thread >> 4);
@@ -2624,4 +2764,34 @@ q4k_gdn_wy_scan64_m5 :: (
         q4k_cvt_tf32_f16_rows_bits(m, 4, 16, xb_nf[..], xh_nf[..], xs_nf[..], xf_nf[..]);
         #assert xf_nf[m] == 1;
     }
+}
+
+#test "SYB-08 q4k_qsa_sparse_gather_m5 matches q4k_qsa_sparse8_mask_m5 on gathered block" #steps 80000000 {
+    q_f16:[4096]u16;
+    k_f16:[4096]u16;
+    v_f16:[4096]u16;
+    sel_idx:[64]u32;
+    sel_counts:[1]u32;
+    sel_mask:[64]u32;
+    ml_g:[32]f32;
+    acc_g:[4096]f32;
+    ml_m:[32]f32;
+    acc_m:[4096]f32;
+
+    for i:0..<4096 {
+        q_f16[i] = am_to_f16(cast(f32)((i * 7 + 3) % 19 - 9) * 0.03125f32);
+        k_f16[i] = am_to_f16(cast(f32)((i * 11 + 5) % 23 - 11) * 0.0625f32);
+        v_f16[i] = am_to_f16(cast(f32)((i * 13 + 1) % 17 - 8) * 0.0625f32);
+    }
+    for i:0..<64 { sel_mask[i] = 0; sel_idx[i] = 0; }
+    // Block 0 (tokens 0..3) at pos 7: gathered into kv_tg[0..3] matches mask bit 0 on real/CPU lanes.
+    sel_counts[0] = 4;
+    sel_mask[0] = 1;
+    for o:0..<4 { sel_idx[o] = cast(u32)o; }
+    for item_i:0..<2 {
+        q4k_qsa_sparse_gather_m5(item_i, 1, 1, 64, q_f16[..], k_f16[..], v_f16[..], sel_idx[..], sel_counts[..], ml_g[..], acc_g[..]);
+        q4k_qsa_sparse8_mask_m5(item_i, 1, 7, 1, 64, q_f16[..], k_f16[..], v_f16[..], sel_mask[..], ml_m[..], acc_m[..]);
+    }
+    for i:0..<32 { #assert abs(ml_g[i] - ml_m[i]) < 1.0e-5f32; }
+    for i:0..<4096 { #assert abs(acc_g[i] - acc_m[i]) < 1.0e-5f32; }
 }

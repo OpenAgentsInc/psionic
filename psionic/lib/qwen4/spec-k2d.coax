@@ -1,0 +1,373 @@
+// SYB-04 (`psionic#1284`): `#authority` 2D `(N_bucket, ctx_bucket)` speculative draft-depth
+// controller backed by `draft-length.coax` (`dl_choose`, `dl_never`, `dl_calibrate`).
+#load "../draft-length.coax";
+#authority;
+
+Q4_K2D_N_BUCKETS   :: 4;
+Q4_K2D_CTX_BUCKETS :: 4;
+Q4_K2D_CELLS       :: 16;
+Q4_K2D_MAX_K       :: 7;
+Q4_K2D_PROBE_MASK  :: 255; // 1 / 256 = 0.390625% (< 0.5% exploration budget)
+Q4_K2D_DECAY_LIMIT :: 256;
+
+Q4K2dStatus :: enum u8 {
+    ok;
+    capacity;
+    bad_arg;
+}
+
+Q4K2dDrafterKind :: enum u8 {
+    none;
+    mtp;
+    dflash2;
+}
+
+Q4K2dCell :: struct {
+    reached:[7]int;
+    accepted:[7]int;
+    cost_ms:[8]f64;
+    steps:int;
+    last_k:int;
+}
+
+Q4K2dDecision :: struct {
+    status:Q4K2dStatus;
+    k:int;
+    cell_idx:int;
+    n_bucket:int;
+    ctx_bucket:int;
+    is_probe:bool;
+    bypass_drafter:bool;
+    expected_tokens:f64;
+    expected_rate:f64;
+}
+
+q4_k2d_slots_bucket :: (active_slots:int)->int #export_c #effects(all) {
+    if active_slots<=1 {return 0;}
+    if active_slots==2 {return 1;}
+    if active_slots<=4 {return 2;}
+    return 3;
+}
+
+q4_k2d_ctx_bucket :: (ctx_tokens:int)->int #export_c #effects(all) {
+    if ctx_tokens<16384 {return 0;}
+    if ctx_tokens<65536 {return 1;}
+    if ctx_tokens<=131072 {return 2;}
+    return 3;
+}
+
+q4_k2d_cell_index :: (active_slots:int,ctx_tokens:int)->int #export_c #effects(all) {
+    return q4_k2d_slots_bucket(active_slots)*Q4_K2D_CTX_BUCKETS+q4_k2d_ctx_bucket(ctx_tokens);
+}
+
+q4_k2d_init_grid :: (cells:[]Q4K2dCell,base_step_ms:f64)->Q4K2dStatus #export_c #effects(all) {
+    if cells.count<Q4_K2D_CELLS {return Q4K2dStatus.capacity;}
+    if !(base_step_ms-base_step_ms==0.0 && base_step_ms>0.0) {return Q4K2dStatus.bad_arg;}
+    for nb:0..<Q4_K2D_N_BUCKETS {
+        for cb:0..<Q4_K2D_CTX_BUCKETS {
+            idx:=nb*Q4_K2D_CTX_BUCKETS+cb;
+            c0:=base_step_ms*(1.0+0.25*cast(f64)nb+0.35*cast(f64)cb);
+            high_load:=(nb>=2 || cb>=2);
+            cell:=Q4K2dCell.{steps=0,last_k=0};
+            cell.cost_ms[0]=c0;
+            for k:1..<Q4_K2D_MAX_K+1 {
+                slope:=ifx high_load then 0.55 else 0.14;
+                draft_ovh:=ifx high_load then 0.35*c0 else 0.16*c0;
+                cell.cost_ms[k]=c0+draft_ovh+slope*c0*cast(f64)k;
+            }
+            for j:0..<Q4_K2D_MAX_K {
+                cell.reached[j]=4;
+                cell.accepted[j]=ifx high_load then 1 else (ifx j<3 then 3 else 2);
+            }
+            cells[idx]=cell;
+        }
+    }
+    return Q4K2dStatus.ok;
+}
+
+q4_k2d_is_candidate :: (kind:Q4K2dDrafterKind,k:int)->bool #export_c #effects(all) {
+    if k==0 {return true;}
+    if kind==Q4K2dDrafterKind.dflash2 {
+        return k==1 || k==2 || k==4 || k==7;
+    }
+    if kind==Q4K2dDrafterKind.mtp {
+        return k>=1 && k<=3;
+    }
+    return false;
+}
+
+q4_k2d_choose :: (
+    cells:[]Q4K2dCell,
+    kind:Q4K2dDrafterKind,
+    max_k:int,
+    active_slots:int,
+    ctx_tokens:int
+)->Q4K2dDecision #export_c #effects(all) {
+    if cells.count<Q4_K2D_CELLS {
+        return Q4K2dDecision.{status=Q4K2dStatus.capacity,bypass_drafter=true};
+    }
+    nb:=q4_k2d_slots_bucket(active_slots);
+    cb:=q4_k2d_ctx_bucket(ctx_tokens);
+    idx:=nb*Q4_K2D_CTX_BUCKETS+cb;
+    c0:=cells[idx].cost_ms[0];
+    if !(c0-c0==0.0 && c0>0.0) {
+        return Q4K2dDecision.{status=Q4K2dStatus.bad_arg,bypass_drafter=true};
+    }
+    if kind==Q4K2dDrafterKind.none || max_k<=0 {
+        cells[idx].steps+=1;
+        cells[idx].last_k=0;
+        return Q4K2dDecision.{
+            status=Q4K2dStatus.ok,
+            k=0,
+            cell_idx=idx,
+            n_bucket=nb,
+            ctx_bucket=cb,
+            is_probe=false,
+            bypass_drafter=true,
+            expected_tokens=1.0,
+            expected_rate=1.0/c0
+        };
+    }
+    k_lim:=ifx kind==Q4K2dDrafterKind.mtp then 3 else Q4_K2D_MAX_K;
+    cap:=ifx max_k<k_lim then max_k else k_lim; // mutant: equivalent (equal values yield cap == k_lim)
+
+    acc:[7]f64;
+    if dl_calibrate(cells[idx].reached[0..<cap],cells[idx].accepted[0..<cap],acc[0..<cap])!=DlStatus.ok {
+        return Q4K2dDecision.{status=Q4K2dStatus.bad_arg,bypass_drafter=true};
+    }
+    raw:=dl_choose(acc[0..<cap],cells[idx].cost_ms[0..<cap+1]);
+    if raw.status!=DlStatus.ok {
+        return Q4K2dDecision.{status=Q4K2dStatus.bad_arg,bypass_drafter=true};
+    }
+
+    best_k:=0;
+    best_exp:=1.0;
+    best_rate:=1.0/c0;
+    if !dl_never(cells[idx].cost_ms[0..<cap+1]) { // mutant: equivalent (when dl_never holds, every k>=1 has ek/cost[k] <= 1/c0 == best_rate)
+        for k:1..<cap+1 {
+            if q4_k2d_is_candidate(kind,k) {
+                ek:=dl_expected(acc[0..<cap],k);
+                rk:=ek/cells[idx].cost_ms[k];
+                if rk>best_rate {
+                    best_k=k;
+                    best_exp=ek;
+                    best_rate=rk;
+                }
+            }
+        }
+    }
+
+    step_no:=cells[idx].steps+1;
+    cells[idx].steps=step_no;
+    probe:=false;
+    if best_k==0 && (step_no&Q4_K2D_PROBE_MASK)==0 {
+        best_k=1;
+        best_exp=dl_expected(acc[0..<cap],1);
+        best_rate=best_exp/cells[idx].cost_ms[1];
+        probe=true;
+    }
+    cells[idx].last_k=best_k;
+    return Q4K2dDecision.{
+        status=Q4K2dStatus.ok,
+        k=best_k,
+        cell_idx=idx,
+        n_bucket=nb,
+        ctx_bucket=cb,
+        is_probe=probe,
+        bypass_drafter=(best_k==0),
+        expected_tokens=best_exp,
+        expected_rate=best_rate
+    };
+}
+
+q4_k2d_observe :: (
+    cells:[]Q4K2dCell,
+    active_slots:int,
+    ctx_tokens:int,
+    drafted_k:int,
+    accepted_k:int,
+    elapsed_ms:f64
+)->Q4K2dStatus #export_c #effects(all) {
+    if cells.count<Q4_K2D_CELLS {return Q4K2dStatus.capacity;}
+    if drafted_k<0 || drafted_k>Q4_K2D_MAX_K || accepted_k<0 || accepted_k>drafted_k {
+        return Q4K2dStatus.bad_arg;
+    }
+    if !(elapsed_ms-elapsed_ms==0.0 && elapsed_ms>0.0) {
+        return Q4K2dStatus.bad_arg;
+    }
+    idx:=q4_k2d_cell_index(active_slots,ctx_tokens);
+    old_c:=cells[idx].cost_ms[drafted_k];
+    cells[idx].cost_ms[drafted_k]=0.8*old_c+0.2*elapsed_ms;
+
+    for j:0..<drafted_k {
+        if j<=accepted_k {
+            if cells[idx].reached[j]>=Q4_K2D_DECAY_LIMIT {
+                cells[idx].reached[j]=cells[idx].reached[j]/2;
+                cells[idx].accepted[j]=cells[idx].accepted[j]/2;
+            }
+            cells[idx].reached[j]+=1;
+            if j<accepted_k {
+                cells[idx].accepted[j]+=1;
+            }
+        }
+    }
+    return Q4K2dStatus.ok;
+}
+
+#test "SYB-04 2D (N_bucket, ctx_bucket) priors, candidate sets, tie-break, k=0 bypass, EWMA/decay, and 1/256 probe" {
+    #assert q4_k2d_slots_bucket(0)==0 && q4_k2d_slots_bucket(1)==0;
+    #assert q4_k2d_slots_bucket(2)==1;
+    #assert q4_k2d_slots_bucket(3)==2 && q4_k2d_slots_bucket(4)==2;
+    #assert q4_k2d_slots_bucket(5)==3 && q4_k2d_slots_bucket(8)==3;
+
+    #assert q4_k2d_ctx_bucket(0)==0 && q4_k2d_ctx_bucket(16383)==0;
+    #assert q4_k2d_ctx_bucket(16384)==1 && q4_k2d_ctx_bucket(65535)==1;
+    #assert q4_k2d_ctx_bucket(65536)==2 && q4_k2d_ctx_bucket(131072)==2;
+    #assert q4_k2d_ctx_bucket(131073)==3 && q4_k2d_ctx_bucket(262144)==3;
+    #assert q4_k2d_cell_index(1,4096)==0 && q4_k2d_cell_index(2,20000)==5 && q4_k2d_cell_index(4,131072)==10 && q4_k2d_cell_index(8,200000)==15;
+
+    for k:0..<9 {
+        #assert q4_k2d_is_candidate(Q4K2dDrafterKind.none,k)==(k==0);
+        #assert q4_k2d_is_candidate(Q4K2dDrafterKind.mtp,k)==(k>=0 && k<=3);
+        #assert q4_k2d_is_candidate(Q4K2dDrafterKind.dflash2,k)==(k==0 || k==1 || k==2 || k==4 || k==7);
+    }
+    #assert !q4_k2d_is_candidate(Q4K2dDrafterKind.mtp,-1) && !q4_k2d_is_candidate(Q4K2dDrafterKind.dflash2,-1);
+
+    cells:[16]Q4K2dCell;
+    cells[0].last_k=9;
+    #assert q4_k2d_init_grid(cells[0..<15],10.0)==Q4K2dStatus.capacity;
+    #assert q4_k2d_init_grid(cells[..],0.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_init_grid(cells[..],-1.0)==Q4K2dStatus.bad_arg;
+    zero:=0.0;
+    #assert q4_k2d_init_grid(cells[..],zero/zero)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_init_grid(cells[..],10.0)==Q4K2dStatus.ok;
+
+    // Verify exact cold-start priors across all 16 (nb, cb) cells:
+    for nb:0..<4 {
+        for cb:0..<4 {
+            idx:=nb*4+cb;
+            c0:=10.0*(1.0+0.25*cast(f64)nb+0.35*cast(f64)cb);
+            hl:=(nb>=2 || cb>=2);
+            #assert cells[idx].steps==0 && cells[idx].last_k==0;
+            #assert abs(cells[idx].cost_ms[0]-c0)<1e-12;
+            for k:1..<8 {
+                sl:=ifx hl then 0.55 else 0.14;
+                ov:=ifx hl then 0.35*c0 else 0.16*c0;
+                #assert abs(cells[idx].cost_ms[k]-(c0+ov+sl*c0*cast(f64)k))<1e-12;
+            }
+            for j:0..<7 {
+                #assert cells[idx].reached[j]==4;
+                #assert cells[idx].accepted[j]==(ifx hl then 1 else (ifx j<3 then 3 else 2));
+            }
+        }
+    }
+
+    // max_k == 1 selects k == 1 when k == 1 beats k == 0, and verifies exact expected_tokens & expected_rate:
+    d_k1:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.dflash2,1,1,4096);
+    #assert d_k1.status==Q4K2dStatus.ok && d_k1.k==1 && !d_k1.bypass_drafter && !d_k1.is_probe;
+    #assert abs(d_k1.expected_tokens-(1.0+4.0/6.0))<1e-12;
+    #assert abs(d_k1.expected_rate-(d_k1.expected_tokens/cells[0].cost_ms[1]))<1e-12;
+
+    // On conservative cold prior, DFlash2 picks k == 2; once high k=7 acceptance is observed, DFlash2 picks k == 7 while MTP caps at k == 3!
+    d_cold:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.dflash2,7,1,4096);
+    #assert d_cold.status==Q4K2dStatus.ok && (d_cold.k==2 || d_cold.k==4) && !d_cold.bypass_drafter;
+    cells[4].cost_ms[0]=10.0;
+    for k:1..<8 {cells[4].cost_ms[k]=10.5+0.5*cast(f64)k;}
+    for j:0..<7 {cells[4].reached[j]=16;cells[4].accepted[j]=15;}
+    d_df7:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.dflash2,8,2,4096);
+    #assert d_df7.status==Q4K2dStatus.ok && d_df7.k==7 && !d_df7.bypass_drafter && d_df7.cell_idx==4 && cells[4].steps==1;
+    cells[4].cost_ms[4]=0.0; // MTP cap == 3 must ignore cost_ms[4]!
+    d_mtp3:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,8,2,4096);
+    #assert d_mtp3.status==Q4K2dStatus.ok && d_mtp3.k==3 && !d_mtp3.bypass_drafter && d_mtp3.cell_idx==4 && cells[4].steps==2;
+    cells[4].cost_ms[4]=12.5;
+
+    // Explicit max_k == 0 or DrafterKind.none forces k == 0, is_probe == false, bypass_drafter == true, steps += 1, last_k == 0:
+    cells[0].steps=255;
+    cells[0].last_k=7;
+    d_off:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.dflash2,0,1,4096);
+    #assert d_off.status==Q4K2dStatus.ok && d_off.k==0 && !d_off.is_probe && d_off.bypass_drafter && d_off.expected_tokens==1.0 && d_off.expected_rate==1.0/cells[0].cost_ms[0] && cells[0].steps==256 && cells[0].last_k==0;
+    cells[0].steps=255;
+    d_none:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.none,7,1,4096);
+    #assert d_none.status==Q4K2dStatus.ok && d_none.k==0 && !d_none.is_probe && d_none.bypass_drafter && cells[0].steps==256 && cells[0].last_k==0;
+
+    // Non-positive or infinite c0 rejected even when max_k == 0:
+    cells[2].cost_ms[0]=0.0;
+    #assert q4_k2d_choose(cells[..],Q4K2dDrafterKind.none,0,1,70000).status==Q4K2dStatus.bad_arg;
+    cells[2].cost_ms[0]=-1.0;
+    #assert q4_k2d_choose(cells[..],Q4K2dDrafterKind.none,0,1,70000).status==Q4K2dStatus.bad_arg;
+    cells[2].cost_ms[0]=1.0/zero;
+    #assert q4_k2d_choose(cells[..],Q4K2dDrafterKind.none,0,1,70000).status==Q4K2dStatus.bad_arg;
+    cells[2].cost_ms[0]=10.0;
+
+    // Exact tie at rate == 1/c0 keeps shortest k == 0:
+    cells[1].steps=0;
+    cells[1].cost_ms[0]=10.0;
+    for j:0..<7 {cells[1].reached[j]=0;cells[1].accepted[j]=0;}
+    cells[1].cost_ms[1]=15.0;
+    cells[1].cost_ms[2]=30.0;
+    d_tie:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,20000);
+    #assert d_tie.status==Q4K2dStatus.ok && d_tie.k==0 && d_tie.bypass_drafter && d_tie.cell_idx==1;
+
+    // Error returns always set bypass_drafter == true:
+    d_cap:=q4_k2d_choose(cells[0..<15],Q4K2dDrafterKind.dflash2,7,1,4096);
+    #assert d_cap.status==Q4K2dStatus.capacity && d_cap.bypass_drafter;
+    cells[2].cost_ms[0]=0.0;
+    d_b0:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,70000);
+    #assert d_b0.status==Q4K2dStatus.bad_arg && d_b0.bypass_drafter;
+    cells[2].cost_ms[0]=-5.0;
+    #assert q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,70000).status==Q4K2dStatus.bad_arg;
+    cells[2].cost_ms[0]=zero/zero;
+    d_bnan:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,70000);
+    #assert d_bnan.status==Q4K2dStatus.bad_arg && d_bnan.bypass_drafter;
+    cells[2].cost_ms[0]=10.0;cells[2].accepted[0]=99;cells[2].reached[0]=1;
+    d_bcal:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,70000);
+    #assert d_bcal.status==Q4K2dStatus.bad_arg && d_bcal.bypass_drafter;
+    cells[2].accepted[0]=1;cells[2].reached[0]=2;cells[2].cost_ms[1]=0.0;
+    d_bcost:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.mtp,2,1,70000);
+    #assert d_bcost.status==Q4K2dStatus.bad_arg && d_bcost.bypass_drafter;
+
+    // Exact EWMA cost update, conditional prefix reach/accept updates, and 256->128 decay:
+    #assert q4_k2d_init_grid(cells[..],10.0)==Q4K2dStatus.ok;
+    c_prev:=cells[0].cost_ms[3];
+    #assert q4_k2d_observe(cells[..],1,4096,3,1,25.0)==Q4K2dStatus.ok;
+    #assert abs(cells[0].cost_ms[3]-(0.8*c_prev+0.2*25.0))<1e-12;
+    // With drafted_k == 3 and accepted_k == 1: j=0 accepted (reached: 4->5, accepted: 3->4),
+    // j=1 rejected (reached: 4->5, accepted stays 3), j=2 never reached (reached stays 4, accepted stays 3)!
+    #assert cells[0].reached[0]==5 && cells[0].accepted[0]==4;
+    #assert cells[0].reached[1]==5 && cells[0].accepted[1]==3;
+    #assert cells[0].reached[2]==4 && cells[0].accepted[2]==3;
+
+    // Exact decay boundary at reached == 255 (no decay -> 256) vs reached == 256 (halves 256->128 then +1 -> 129):
+    cells[0].reached[0]=255;cells[0].accepted[0]=200;
+    #assert q4_k2d_observe(cells[..],1,4096,1,1,12.0)==Q4K2dStatus.ok;
+    #assert cells[0].reached[0]==256 && cells[0].accepted[0]==201;
+    #assert q4_k2d_observe(cells[..],1,4096,1,1,12.0)==Q4K2dStatus.ok;
+    #assert cells[0].reached[0]==129 && cells[0].accepted[0]==101;
+
+    // Adverse cell (N=4, ctx=131072 -> idx 10) collapses to k = 0 and fires 1/256 probe on step 256:
+    for _:0..<24 {
+        #assert q4_k2d_observe(cells[..],4,131072,0,0,18.0)==Q4K2dStatus.ok;
+        #assert q4_k2d_observe(cells[..],4,131072,7,0,95.0)==Q4K2dStatus.ok;
+        #assert q4_k2d_observe(cells[..],4,131072,1,0,38.0)==Q4K2dStatus.ok;
+    }
+    for step_i:1..<257 {
+        dp:=q4_k2d_choose(cells[..],Q4K2dDrafterKind.dflash2,7,4,131072);
+        if step_i<256 {
+            #assert !dp.is_probe && dp.k==0 && dp.bypass_drafter && cells[10].last_k==0 && cells[10].steps==step_i;
+        } else {
+            #assert dp.is_probe && dp.k==1 && !dp.bypass_drafter && cells[10].last_k==1 && cells[10].steps==256;
+            acc0:=cast(f64)(cells[10].accepted[0]+1)/cast(f64)(cells[10].reached[0]+2);
+            #assert abs(dp.expected_tokens-(1.0+acc0))<1e-12;
+            #assert abs(dp.expected_rate-(dp.expected_tokens/cells[10].cost_ms[1]))<1e-12;
+        }
+    }
+
+    #assert q4_k2d_observe(cells[0..<15],1,4096,1,1,12.0)==Q4K2dStatus.capacity;
+    #assert q4_k2d_observe(cells[..],1,4096,-1,0,12.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,8,0,12.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,2,-1,12.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,2,3,12.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,2,1,0.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,2,1,-1.0)==Q4K2dStatus.bad_arg;
+    #assert q4_k2d_observe(cells[..],1,4096,2,1,zero/zero)==Q4K2dStatus.bad_arg;
+}

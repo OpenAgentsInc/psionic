@@ -7,6 +7,7 @@
 //   ./coax/bin/coax test psionic/lib/qwen4/qualify.coax --library
 //   ./coax/bin/coax mutate psionic/lib/qwen4/qualify.coax --changed origin/main
 #load "@coax/json/json.coax";
+#load "../counter-rng.coax";
 #authority;
 
 QWEN4_QUALIFY_BUDGET_MS      :: 90000.0;
@@ -30,6 +31,10 @@ Qwen4ProbeReason :: enum u8 {
     bad_tool_args_json;
     bad_tool_arg_types;
     bad_metrics;
+    degeneracy_loop;
+    needle_mismatch;
+    soak_slot_eviction;
+    footprint_exceeded;
 }
 
 Qwen4ProbeResult :: struct {
@@ -258,6 +263,148 @@ q4_qual_status_name :: (s:Qwen4ProbeStatus)->string #effects(all) {
     return "fail";
 }
 
+// ---- SYB-05 (`psionic#1285`): P7 Long-Context 3-Needle & P8 Concurrent Full-KV Soak ----
+
+QWEN4_P7_SHINGLE_LEN  :: 24;
+QWEN4_P7_SHINGLE_REPS :: 4;
+QWEN4_P7_BANG_RUN     :: 16;
+
+q4_qual_is_alnum :: (c:u8)->bool #effects(all) {
+    return (c>='0' && c<='9') || (c>='A' && c<='Z') || (c>='a' && c<='z');
+}
+
+// Standalone case-sensitive alphanumeric code check (rejects partial needles, case drift, and substring spoofs).
+q4_qual_contains_exact_code :: (hay:string,code:string)->bool #export_c #effects(all) {
+    if code.count<1 {return false;}
+    i:=0;
+    while i+code.count<=hay.count {
+        if hay[i..<i+code.count]==code {
+            left_ok:=i==0 || !q4_qual_is_alnum(hay[i-1]);
+            right_ok:=(i+code.count)==hay.count || !q4_qual_is_alnum(hay[i+code.count]);
+            if left_ok && right_ok {return true;}
+        }
+        i+=1;
+    }
+    return false;
+}
+
+// Detects `!!!` garbage runs (`>= 16` consecutive `!` or `?`) and repeated 24-byte shingle loops (`>= 4` occurrences).
+q4_qual_looping :: (s:string)->bool #export_c #effects(all) {
+    bangs:=0;
+    for i:0..<s.count {
+        c:=s[i];
+        if c=='!' || c=='?' {
+            bangs+=1;
+            if bangs>=QWEN4_P7_BANG_RUN {return true;}
+        } else {
+            bangs=0;
+        }
+    }
+    if s.count<QWEN4_P7_SHINGLE_LEN*QWEN4_P7_SHINGLE_REPS {return false;} // mutant: equivalent (fewer than 96 bytes cannot contain 4 non-overlapping 24-byte shingles)
+    i:=0;
+    while i+QWEN4_P7_SHINGLE_LEN*QWEN4_P7_SHINGLE_REPS<=s.count {
+        sh:=s[i..<i+QWEN4_P7_SHINGLE_LEN];
+        hits:=1;
+        j:=i+QWEN4_P7_SHINGLE_LEN;
+        while j+QWEN4_P7_SHINGLE_LEN<=s.count {
+            if s[j..<j+QWEN4_P7_SHINGLE_LEN]==sh {
+                hits+=1;
+                if hits>=QWEN4_P7_SHINGLE_REPS {return true;}
+                j+=QWEN4_P7_SHINGLE_LEN;
+            } else {
+                j+=1;
+            }
+        }
+        i+=1;
+    }
+    return false;
+}
+
+// Deterministic SplitMix64 8-character uppercase alphanumeric code generator for P7/P8 (reuses counter-rng.coax).
+q4_qual_make_needle_code :: (seed:u64,slot_idx:int,needle_idx:int,out_buf:[]u8)->int #export_c #effects(all) {
+    if out_buf.count<8 || slot_idx<0 || slot_idx>1024 || needle_idx<0 || needle_idx>1024 {return -1;}
+    alphabet:="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 unambiguous chars
+    base_ctr:=cast(u64)(slot_idx*16384+needle_idx*16);
+    for k:0..<8 {
+        x:=cr_bits(seed,base_ctr+cast(u64)k);
+        out_buf[k]=alphabet[cast(int)(x & 31)];
+    }
+    return 8;
+}
+
+// P7 (`long_context_needle`): requires 3/3 exact case-sensitive standalone codes, balanced/leak-free
+// output, zero `!!!`/shingle degeneracy (`q4_qual_looping`), `finish_reason == "stop"`, and finite throughput.
+q4_qual_check_needles :: (
+    content:string,
+    reasoning_content:string,
+    finish_is_stop:bool,
+    needle0:string,
+    needle1:string,
+    needle2:string,
+    cold_prefill_tok_s:f64,
+    warm_cached_ttft_ms:f64
+)->Qwen4ProbeResult #export_c #effects(all) {
+    if q4_qual_has_markup_leak(content) || q4_qual_has_markup_leak(reasoning_content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if q4_qual_looping(content) || q4_qual_looping(reasoning_content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.degeneracy_loop};
+    }
+    if !finish_is_stop {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if !(cold_prefill_tok_s-cold_prefill_tok_s==0.0 && cold_prefill_tok_s>0.0 &&
+         warm_cached_ttft_ms-warm_cached_ttft_ms==0.0 && warm_cached_ttft_ms>0.0) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_metrics};
+    }
+    if needle0.count!=8 || needle1.count!=8 || needle2.count!=8 ||
+       !q4_qual_contains_exact_code(content,needle0) ||
+       !q4_qual_contains_exact_code(content,needle1) ||
+       !q4_qual_contains_exact_code(content,needle2) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.needle_mismatch};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P8 (`concurrent_full_kv_soak`): requires `N/N` (`3N/3N` needles) pass, `0` GDN/KV slot evictions,
+// and `0 < peak_footprint_bytes <= admitted_cap_bytes`.
+q4_qual_check_p8_soak :: (
+    soak_slots:int,
+    passed_slots:int,
+    evicted_slots:int,
+    peak_footprint_bytes:int,
+    admitted_cap_bytes:int
+)->Qwen4ProbeResult #export_c #effects(all) {
+    if soak_slots<2 {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.skipped,reason=Qwen4ProbeReason.ok};
+    }
+    if admitted_cap_bytes<=0 || peak_footprint_bytes<=0 || passed_slots<0 || passed_slots>soak_slots || evicted_slots<0 {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_metrics};
+    }
+    if evicted_slots>0 {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.soak_slot_eviction};
+    }
+    if peak_footprint_bytes>admitted_cap_bytes {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.footprint_exceeded};
+    }
+    if passed_slots!=soak_slots {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.needle_mismatch};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+q4_qual_full_ctx_gate :: (
+    base_suite_ok:bool,
+    p7_50pct:Qwen4ProbeStatus,
+    p7_85pct:Qwen4ProbeStatus,
+    p8_soak:Qwen4ProbeStatus
+)->bool #export_c #effects(all) {
+    return base_suite_ok &&
+           p7_50pct==Qwen4ProbeStatus.pass &&
+           p7_85pct==Qwen4ProbeStatus.pass &&
+           (p8_soak==Qwen4ProbeStatus.pass || p8_soak==Qwen4ProbeStatus.skipped);
+}
+
 #test "P1 ready_plain, max_tokens floor for always-thinking templates, and all 11 markup leak tags" {
     #assert q4_qual_p1_max_tokens(false,0)==64 && q4_qual_p1_max_tokens(false,-5)==64;
     #assert q4_qual_p1_max_tokens(false,1)==1 && q4_qual_p1_max_tokens(false,64)==64;
@@ -384,4 +531,103 @@ q4_qual_status_name :: (s:Qwen4ProbeStatus)->string #effects(all) {
     s:=cast(string)buf[0..<w];
     #assert q4_qual_has_markup_leak(s);
     #assert q4_qual_check_p1(s,true).status==Qwen4ProbeStatus.fail;
+}
+
+#test "SYB-05 P7 long_context_needle & P8 concurrent_full_kv_soak reject partial, case-spoofed, !!!, shingle-loop, eviction, and footprint violations" {
+    b0:[8]u8;b1:[8]u8;b2:[8]u8;
+    #assert q4_qual_make_needle_code(42,0,0,b0[0..<7])==-1;
+    #assert q4_qual_make_needle_code(42,-1,0,b0[..])==-1;
+    #assert q4_qual_make_needle_code(42,1025,0,b0[..])==-1;
+    #assert q4_qual_make_needle_code(42,0,-1,b0[..])==-1;
+    #assert q4_qual_make_needle_code(42,0,1025,b0[..])==-1;
+    #assert q4_qual_make_needle_code(42,1024,1024,b0[..])==8;
+    #assert q4_qual_make_needle_code(42,0,0,b0[..])==8;
+    #assert q4_qual_make_needle_code(42,0,1,b1[..])==8;
+    #assert q4_qual_make_needle_code(42,1,2,b2[..])==8;
+    alpha:="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    for k:0..<8 {
+        #assert b0[k]==alpha[cast(int)(cr_bits(42,cast(u64)k)&31)];
+        #assert b1[k]==alpha[cast(int)(cr_bits(42,cast(u64)(16+k))&31)];
+        #assert b2[k]==alpha[cast(int)(cr_bits(42,cast(u64)(16384+32+k))&31)];
+    }
+    n0:=cast(string)b0[..];
+    n1:=cast(string)b1[..];
+    n2:=cast(string)b2[..];
+    #assert n0!=n1 && n1!=n2 && n0!=n2;
+
+    // Exact 3/3 match passes:
+    ans:="Codes: [K9M2P4Q7, R3T5V8W2, B4C6D8F3].";
+    #assert q4_qual_check_needles(ans,"verified 3 codes",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_needles("K9M2P4Q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",1.0,0.1).status==Qwen4ProbeStatus.pass;
+
+    // Partial needle (2/3), wrong length, lowercase spoof, prefix/suffix alphanumeric spoof all fail!
+    #assert q4_qual_contains_exact_code("K9M2P4Q7","") == false;
+    #assert q4_qual_contains_exact_code(" A ","A") == true;
+    #assert q4_qual_contains_exact_code("/K9M2P4Q7:","K9M2P4Q7") == true; // '/'=='0'-1, ':'=='9'+1
+    #assert q4_qual_contains_exact_code("@K9M2P4Q7[","K9M2P4Q7") == true; // '@'=='A'-1, '['=='Z'+1
+    #assert q4_qual_contains_exact_code("`K9M2P4Q7{","K9M2P4Q7") == true; // '`'=='a'-1, '{'=='z'+1
+    #assert q4_qual_contains_exact_code("0K9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("9K9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("AK9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("ZK9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("aK9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("zK9M2P4Q7","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("K9M2P4Q70","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("K9M2P4Q7A","K9M2P4Q7") == false;
+    #assert q4_qual_contains_exact_code("K9M2P4Q7z","K9M2P4Q7") == false;
+    #assert q4_qual_check_needles("K9M2P4Q7 R3T5V8W2","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_needles("k9m2p4q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_needles("XK9M2P4Q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_needles("SHORT R3T5V8W2 B4C6D8F3","",true,"SHORT","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_needles("K9M2P4Q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","SHORT","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_needles("K9M2P4Q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","R3T5V8W2","SHORT",4200.0,18.5).reason==Qwen4ProbeReason.needle_mismatch;
+
+    // `!!!` garbage (15 allowed, reset on non-bang, 16 fails) & 24-byte 4x non-overlapping shingle loop detection:
+    #assert !q4_qual_looping("!!!!!!!!!!!!!!!");
+    #assert !q4_qual_looping("!!!!!!!!!!!!!!!a!!!!!!!!!!!!!!!");
+    #assert q4_qual_looping("!!!!!!!!!!!!!!!!");
+    #assert q4_qual_looping("????????????????");
+    loop4:="ABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWX";
+    loop4_off1:="zABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWX";
+    loop4_gap:="ABCDEFGHIJKLMNOPQRSTUVWXzABCDEFGHIJKLMNOPQRSTUVWXyABCDEFGHIJKLMNOPQRSTUVWXwABCDEFGHIJKLMNOPQRSTUVWX";
+    loop3_long:="ABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWXABCDEFGHIJKLMNOPQRSTUVWX0123456789abcdefghijklmno";
+    nonloop110:="The quick brown fox jumps over the lazy dog while computing exact matrix products across ninety six bytes now.";
+    overlap_only:="AAAAAAAAAAAAAAAAAAAAAAAAAAAA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    #assert !q4_qual_looping(loop3_long);
+    #assert !q4_qual_looping(nonloop110);
+    #assert !q4_qual_looping(overlap_only);
+    #assert q4_qual_looping(loop4);
+    #assert q4_qual_looping(loop4_off1);
+    #assert q4_qual_looping(loop4_gap);
+    #assert q4_qual_check_needles("K9M2P4Q7 R3T5V8W2 B4C6D8F3 !!!!!!!!!!!!!!!!","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.degeneracy_loop;
+    #assert q4_qual_check_needles(ans,loop4,true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.degeneracy_loop;
+    #assert q4_qual_check_needles("<think>K9M2P4Q7 R3T5V8W2 B4C6D8F3","",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.markup_leak;
+    #assert q4_qual_check_needles(ans,"<|im_end|>",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.markup_leak;
+    #assert q4_qual_check_needles(ans,"",false,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,18.5).reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_needles(ans,"",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",0.0,18.5).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_needles(ans,"",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,0.0).reason==Qwen4ProbeReason.bad_metrics;
+    z:=0.0;
+    #assert q4_qual_check_needles(ans,"",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",z/z,18.5).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_needles(ans,"",true,"K9M2P4Q7","R3T5V8W2","B4C6D8F3",4200.0,z/z).reason==Qwen4ProbeReason.bad_metrics;
+
+    // P8 soak gate:
+    #assert q4_qual_check_p8_soak(1,1,0,1000,2000).status==Qwen4ProbeStatus.skipped;
+    #assert q4_qual_check_p8_soak(2,2,0,1,1).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p8_soak(4,4,0,1,2000).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p8_soak(2,0,0,1,1).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_p8_soak(4,3,0,1500,2000).reason==Qwen4ProbeReason.needle_mismatch;
+    #assert q4_qual_check_p8_soak(4,4,1,1500,2000).reason==Qwen4ProbeReason.soak_slot_eviction;
+    #assert q4_qual_check_p8_soak(4,4,0,2001,2000).reason==Qwen4ProbeReason.footprint_exceeded;
+    #assert q4_qual_check_p8_soak(4,4,0,0,2000).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p8_soak(4,4,0,1000,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p8_soak(4,-1,0,1000,2000).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p8_soak(4,5,0,1000,2000).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p8_soak(4,4,-1,1000,2000).reason==Qwen4ProbeReason.bad_metrics;
+
+    P:=Qwen4ProbeStatus.pass;
+    F:=Qwen4ProbeStatus.fail;
+    S:=Qwen4ProbeStatus.skipped;
+    #assert q4_qual_full_ctx_gate(true,P,P,P) && q4_qual_full_ctx_gate(true,P,P,S);
+    #assert !q4_qual_full_ctx_gate(false,P,P,P);
+    #assert !q4_qual_full_ctx_gate(true,F,P,P) && !q4_qual_full_ctx_gate(true,P,F,P) && !q4_qual_full_ctx_gate(true,P,P,F);
 }

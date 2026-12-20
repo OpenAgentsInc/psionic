@@ -22380,3 +22380,227 @@ q4_gumbel_s1 :: (
         #assert out_id[0] >= 0 && out_id[0] < 65 && fb[0] == 0;
     }
 }
+
+// ---- SYB-08 (`psionic#1287`): Orthogonal 32-Point Walsh-Hadamard + Dynamic INT8 dp4a Prefill Kernels ----
+
+q4_hadamard32_quant_q8_1 :: (
+    item:int, total_blocks:int, x:[]f32, gate_ctrl:[]s32, qs_out:[]u32, dm_out:[]u32
+) #export_c #effects(all) {
+    sh_a:[256]f32 = ---;
+    sh_b:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    if gate_ctrl.count > 0 && gate_ctrl[0] == 0 {
+        if item == 0 {
+            for thread:0..<Q4_T256 {
+                if thread == 0 { dm_out[0] = cast(u32)0xffffffff; }
+            }
+        }
+        return;
+    }
+    blk_base := item * 8;
+    tot_elem := total_blocks * 32;
+    e_base := blk_base * 32;
+    inv_sqrt32 := 0.17677669529663689f32;
+
+    rad := cast(u32)0x5F987C71;
+    for thread:0..<Q4_T256 {
+        gi := e_base + thread;
+        xv := ifx gi < tot_elem then x[gi] else 0.0f32;
+        sh_a[thread] = ifx ((rad >> cast(u32)(thread & 31)) & 1) != 0 then -xv else xv;
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 1];
+        sh_b[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 2];
+        sh_a[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 4];
+        sh_b[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 8];
+        sh_a[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 16];
+        sh_b[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 8 {
+            gb := blk_base + thread;
+            sb := thread * 32;
+            if gb < total_blocks {
+                m:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_b[sb + j]); if a > m { m = a; } }
+                d16 := q4_f32_to_fp16(m * (1.0f32 / 127.0f32));
+                sc := q4_fp16(cast(u32)d16);
+                inv_d := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                sh_inv[thread] = inv_d;
+                sq:s32 = 0;
+                for j:0..<32 {
+                    qw := q4_pack_s8x4_f32(sh_b[sb + j], 0.0f32, 0.0f32, 0.0f32, inv_d);
+                    sq += cu_dp4a(qw, 0x00000001, 0);
+                }
+                dm_out[gb] = cast(u32)d16 | ((cast,trunc(u32)sq & 0xffff) << 16);
+            } else {
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 64 {
+            blk := blk_base + (thread >> 3);
+            sub := thread & 7;
+            if blk < total_blocks {
+                sb := (thread >> 3) * 32 + sub * 4;
+                inv_d := sh_inv[thread >> 3];
+                qs_out[blk * 8 + sub] = q4_pack_s8x4_f32(sh_b[sb + 0], sh_b[sb + 1], sh_b[sb + 2], sh_b[sb + 3], inv_d);
+            }
+        }
+    }
+}
+
+q4_hadamard32_bf16_dp4a_gemm :: (
+    item:int, rows:int, cols:int, n_tok:int, scale_out:f32, add_out:int,
+    w_bf16_u32:[]u32, x_qs:[]u32, x_dm:[]u32, out:[]f32
+) #export_c #effects(all) {
+    sh_wa:[256]f32 = ---;
+    sh_wb:[256]f32 = ---;
+    sh_wq:[64]u32 = ---;
+    sh_wd:[8]f32 = ---;
+    sh_winv:[8]f32 = ---;
+    sh_xq:[128]u32 = ---;
+    sh_xd:[16]f32 = ---;
+    sh_acc:[128]f32 = ---;
+    r_tiles := (rows + 7) >> 3;
+    t0 := (item / r_tiles) * 16;
+    r0 := (item % r_tiles) * 8;
+    n_kblk := cols >> 5;
+    w_u32_stride := cols >> 1;
+    inv_sqrt32 := 0.17677669529663689f32;
+
+    for thread:0..<Q4_T256 {
+        if thread < 128 {
+            sh_acc[thread] = 0.0f32;
+        }
+    }
+
+    for kb:0..<n_kblk {
+        for thread:0..<Q4_T256 {
+            wr_l := thread >> 5;
+            wc_l := thread & 31;
+            gr := r0 + wr_l;
+            wd_u := ifx gr < rows then w_bf16_u32[gr * w_u32_stride + kb * 16 + (wc_l >> 1)] else cast(u32)0;
+            wv := ifx (thread & 1) == 0 then f32_from_bits(wd_u << 16) else f32_from_bits(wd_u & 0xffff0000);
+            sh_wa[thread] = ifx ((cast(u32)0x5F987C71 >> cast(u32)wc_l) & 1) != 0 then -wv else wv;
+
+            if thread < 128 {
+                tr := thread >> 3;
+                wr := thread & 7;
+                gt_l := t0 + tr;
+                xb := gt_l * n_kblk + kb;
+                sh_xq[thread] = ifx gt_l < n_tok then x_qs[xb * 8 + wr] else cast(u32)0;
+            }
+            if thread < 16 {
+                gt_d := t0 + thread;
+                xbd := gt_d * n_kblk + kb;
+                sh_xd[thread] = ifx gt_d < n_tok then q4_fp16(x_dm[xbd] & 0xffff) else 0.0f32;
+            }
+        }
+        for thread:0..<Q4_T256 {
+            u := sh_wa[thread]; v := sh_wa[thread ^ 1];
+            sh_wb[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+        }
+        for thread:0..<Q4_T256 {
+            u := sh_wb[thread]; v := sh_wb[thread ^ 2];
+            sh_wa[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+        }
+        for thread:0..<Q4_T256 {
+            u := sh_wa[thread]; v := sh_wa[thread ^ 4];
+            sh_wb[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+        }
+        for thread:0..<Q4_T256 {
+            u := sh_wb[thread]; v := sh_wb[thread ^ 8];
+            sh_wa[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+        }
+        for thread:0..<Q4_T256 {
+            u := sh_wa[thread]; v := sh_wa[thread ^ 16];
+            sh_wb[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+        }
+        for thread:0..<Q4_T256 {
+            if thread < 8 {
+                sb := thread * 32;
+                m:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_wb[sb + j]); if a > m { m = a; } }
+                d16 := q4_f32_to_fp16(m * (1.0f32 / 127.0f32));
+                sc := q4_fp16(cast(u32)d16);
+                sh_wd[thread] = sc;
+                sh_winv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+            }
+        }
+        for thread:0..<Q4_T256 {
+            if thread < 64 {
+                wr := thread >> 3;
+                sub := thread & 7;
+                o4 := wr * 32 + sub * 4;
+                inv := sh_winv[wr];
+                sh_wq[thread] = q4_pack_s8x4_f32(sh_wb[o4 + 0], sh_wb[o4 + 1], sh_wb[o4 + 2], sh_wb[o4 + 3], inv);
+            }
+        }
+        for thread:0..<Q4_T256 {
+            if thread < 128 {
+                tr := thread >> 3;
+                wr := thread & 7;
+                isum:s32 = 0;
+                for sub:0..<8 {
+                    isum = cu_dp4a(sh_xq[tr * 8 + sub], sh_wq[wr * 8 + sub], isum);
+                }
+                sh_acc[thread] = sh_acc[thread] + f32(isum) * (sh_xd[tr] * sh_wd[wr]);
+            }
+        }
+    }
+
+    for thread:0..<Q4_T256 {
+        if thread < 128 {
+            tr := thread >> 3;
+            wr := thread & 7;
+            gt := t0 + tr;
+            gr_o := r0 + wr;
+            if gt < n_tok && gr_o < rows {
+                oi := gt * rows + gr_o;
+                val := sh_acc[thread] * scale_out;
+                out[oi] = ifx add_out != 0 then (out[oi] + val) else val;
+            }
+        }
+    }
+}
+
+#test "SYB-08 CUDA q4_hadamard32_quant_q8_1 + q4_hadamard32_bf16_dp4a_gemm parity" {
+    x_f:[64]f32;
+    w_f:[64]f32;
+    w_u32:[32]u32;
+    gate:[1]s32 = [1]s32.[1];
+    for i:0..<64 {
+        x_f[i] = ifx (i & 31) == 5 then 24.0f32 else (f32((i % 7) - 3) * 0.25f32);
+        w_f[i] = f32((i % 5) - 2) * 0.5f32;
+    }
+    for i:0..<32 {
+        lo := f32_bits(w_f[i * 2 + 0]) >> 16;
+        hi := f32_bits(w_f[i * 2 + 1]) >> 16;
+        w_u32[i] = lo | (hi << 16);
+    }
+    xq:[16]u32; xdm:[2]u32;
+    out:[4]f32;
+    q4_hadamard32_quant_q8_1(0, 2, x_f[..], gate[..], xq[..], xdm[..]);
+    q4_hadamard32_bf16_dp4a_gemm(0, 2, 32, 2, 1.0f32, 0, w_u32[..], xq[..], xdm[..], out[..]);
+    for t:0..<2 {
+        for r:0..<2 {
+            ref_v:f32 = 0.0f32;
+            for c:0..<32 { ref_v += x_f[t * 32 + c] * w_f[r * 32 + c]; }
+            #assert abs(out[t * 2 + r] - ref_v) < 0.25f32;
+        }
+    }
+}

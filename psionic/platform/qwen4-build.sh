@@ -95,6 +95,8 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/responses/store-policy.coax";
 #load "$repo/psionic/lib/roofline-ceiling.coax";
 #load "$repo/psionic/lib/qwen4/dvocab-policy.coax";
+#load "$repo/psionic/lib/qwen4/spec-k2d.coax";
+#load "$repo/psionic/lib/qwen4/prefill-profile.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
@@ -118,6 +120,8 @@ psionic_coax_sandbox "$out" "psionic-qwen4-serve" "$coax" "${coax_pkg[@]}" --lib
   "$repo/psionic/lib/batch-coax.coax" \
   "$repo/psionic/lib/roofline-ceiling.coax" \
   "$repo/psionic/lib/qwen4/dvocab-policy.coax" \
+  "$repo/psionic/lib/qwen4/spec-k2d.coax" \
+  "$repo/psionic/lib/qwen4/prefill-profile.coax" \
   "$repo/psionic/lib/exec-call-decode-policy.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 psionic_copy_trust_receipt "$out/psionic-qwen4-serve.trust.json" "$out/psionic-qwen4-cli.trust.json"

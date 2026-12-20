@@ -18779,7 +18779,7 @@ q4k_qsa_score_blocks_mma :: (
 // Cooperative `64`-word (`2048`-block) bitmask builder from `sel_idx` (`2` global loads/thread instead of `16x` redundant `512`-entry scans inside `sparse8_mma`!).
 // Launch items = n_tok, lanes = 256, block = 256.
 q4k_qsa_build_mask :: (
-    item:int, n_tok:int, pos_base:int, disable_qsa:int, sel_stride:int,
+    item:int, n_tok:int, pos_base:int, disable_qsa:int, sel_stride:int, mask_words:int,
     sel_idx:[]u32, sel_counts:[]u32, sel_mask_out:[]u32
 ) #export_c #effects(all) {
     sh_blk:[512]u32 = ---;
@@ -18796,26 +18796,29 @@ q4k_qsa_build_mask :: (
                 sh_blk[thread * 2 + 1] = ifx (thread * 2 + 1) < n_full then (sel_idx[sbase + (thread * 2 + 1) * 4] >> 2) else 0xffffffff;
             }
         }
+        w_steps := (mask_words + 255) >> 8;
         for thread:0..<Q4_NT256 {
-            if thread < 64 {
-                w := thread;
-                m:u32 = 0;
-                if use_dense {
-                    if w * 32 <= n_cb { m = 0xffffffff; }
-                } else {
-                    b_lo := w * 32;
-                    b_hi := b_lo + 32;
-                    for bi:0..<n_full {
-                        blk := cast(int)sh_blk[bi];
-                        if blk >= b_lo && blk < b_hi {
-                            m = m | (cast(u32)1 << cast(u32)(blk - b_lo));
+            for ws:0..<w_steps {
+                w := ws * 256 + thread;
+                if w < mask_words {
+                    m:u32 = 0;
+                    if use_dense {
+                        if w * 32 <= n_cb { m = 0xffffffff; }
+                    } else {
+                        b_lo := w * 32;
+                        b_hi := b_lo + 32;
+                        for bi:0..<n_full {
+                            blk := cast(int)sh_blk[bi];
+                            if blk >= b_lo && blk < b_hi {
+                                m = m | (cast(u32)1 << cast(u32)(blk - b_lo));
+                            }
+                        }
+                        if (sc & 3) != 0 && n_cb >= b_lo && n_cb < b_hi {
+                            m = m | (cast(u32)1 << cast(u32)(n_cb - b_lo));
                         }
                     }
-                    if (sc & 3) != 0 && n_cb >= b_lo && n_cb < b_hi {
-                        m = m | (cast(u32)1 << cast(u32)(n_cb - b_lo));
-                    }
+                    sel_mask_out[item * mask_words + w] = m;
                 }
-                sel_mask_out[item * 64 + w] = m;
             }
         }
     }
@@ -19120,7 +19123,7 @@ q4k_qsa_sparse8_mask_mma :: (
     sel_cnt[0] = 17; // 4 full blocks + 1 tail token (pos_q = 2060 -> n_cb = 515)
     mask_out:[64]u32;
     for i:0..<64 { mask_out[i] = 0; }
-    q4k_qsa_build_mask(0, 1, 2060, 0, 24, sel_idx[..], sel_cnt[..], mask_out[..]);
+    q4k_qsa_build_mask(0, 1, 2060, 0, 24, 64, sel_idx[..], sel_cnt[..], mask_out[..]);
     #assert mask_out[0] == ((cast(u32)1) | (cast(u32)1 << 31));
     #assert mask_out[1] == cast(u32)1;
     #assert mask_out[16] == ((cast(u32)1 << 1) | (cast(u32)1 << 3));
@@ -20886,4 +20889,284 @@ q4k_gumbel_s1 :: (
     } else {
         #assert out[0] < 65 && fb[0] == 0;
     }
+}
+
+// ---- SYB-08 (`psionic#1287`): Orthogonal 32-Point Walsh-Hadamard + Dynamic INT8 Prefill Kernels ----
+
+q4k_hadamard32_block :: (sh_v:[]f32, sb:int) #effects(all) {
+    // 5-stage normalized Sylvester Walsh-Hadamard transform: H_32 / sqrt(32), self-inverse & orthogonal.
+    for st:0..<5 {
+        d := 1 << st;
+        for j:0..<32 {
+            if (j & d) == 0 {
+                a := sh_v[sb + j];
+                b := sh_v[sb + j + d];
+                sh_v[sb + j]     = a + b;
+                sh_v[sb + j + d] = a - b;
+            }
+        }
+    }
+    inv_sqrt32 := 0.17677669529663689f32;
+    for j:0..<32 {
+        sh_v[sb + j] = sh_v[sb + j] * inv_sqrt32;
+    }
+}
+
+q4k_hadamard32_quant_f32_q8_1 :: (
+    item:int, n_blocks:int, write_sum:int, x_f32:[]f32, x_qs:[]s8, x_ds:[]u16, x_sum:[]f32
+) #export_c #effects(all) {
+    sh_a:[256]f32 = ---;
+    sh_b:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    sh_sc:[8]f32 = ---;
+    sh_q:[256]s32 = ---;
+    blk0 := item * 8;
+    tot_elem := n_blocks * 32;
+    base := blk0 * 32;
+    inv_sqrt32 := 0.17677669529663689f32;
+
+    rad := cast(u32)0x5F987C71;
+    for thread:0..<Q4_NT256 {
+        gi := base + thread;
+        xv := ifx gi < tot_elem then x_f32[gi] else 0.0f32;
+        sh_a[thread] = ifx ((rad >> cast(u32)(thread & 31)) & 1) != 0 then -xv else xv;
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 1];
+        sh_b[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 2];
+        sh_a[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 4];
+        sh_b[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 8];
+        sh_a[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 16];
+        sh_b[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            sb := thread * 32;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_b[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_sc[thread] = sc;
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                x_ds[gb] = sc_u16;
+            } else {
+                sh_sc[thread] = 0.0f32;
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        gi := base + thread;
+        qi := q4_round_s8_i(sh_b[thread] * sh_inv[thread >> 5]);
+        sh_q[thread] = cast(s32)qi;
+        if gi < tot_elem { x_qs[gi] = cast,trunc(s8)qi; }
+    }
+    if write_sum != 0 {
+        for thread:0..<Q4_NT256 {
+            if thread < 8 {
+                gb := blk0 + thread;
+                if gb < n_blocks {
+                    sb := thread * 32;
+                    sq:s32 = 0;
+                    for j:0..<32 { sq += sh_q[sb + j]; }
+                    x_sum[gb] = f32(sq) * sh_sc[thread];
+                }
+            }
+        }
+    }
+}
+
+q4k_hadamard32_bf16_to_q8s :: (
+    item:int, n_blocks:int, w_bf16_u32:[]u32, qs_out:[]s8, ds_out:[]u16
+) #export_c #effects(all) {
+    sh_a:[256]f32 = ---;
+    sh_b:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    blk0 := item * 8;
+    tot_u32 := n_blocks * 16;
+    tot_elem := n_blocks * 32;
+    u_base := blk0 * 16;
+    e_base := blk0 * 32;
+    inv_sqrt32 := 0.17677669529663689f32;
+
+    rad := cast(u32)0x5F987C71;
+    for thread:0..<Q4_NT256 {
+        ui := u_base + (thread >> 1);
+        wd := ifx ui < tot_u32 then w_bf16_u32[ui] else cast(u32)0;
+        wv := ifx (thread & 1) == 0 then f32_from_bits(wd << 16) else f32_from_bits(wd & 0xffff0000);
+        sh_a[thread] = ifx ((rad >> cast(u32)(thread & 31)) & 1) != 0 then -wv else wv;
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 1];
+        sh_b[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 2];
+        sh_a[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 4];
+        sh_b[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 8];
+        sh_a[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 16];
+        sh_b[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            sb := thread * 32;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_b[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                ds_out[gb] = sc_u16;
+            } else {
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        gi := e_base + thread;
+        qi := q4_round_s8_i(sh_b[thread] * sh_inv[thread >> 5]);
+        if gi < tot_elem { qs_out[gi] = cast,trunc(s8)qi; }
+    }
+}
+
+q4k_hadamard32_q8s_to_q8s :: (
+    item:int, n_blocks:int, w_qs_in:[]s8, w_ds_in:[]u16, qs_out:[]s8, ds_out:[]u16
+) #export_c #effects(all) {
+    sh_a:[256]f32 = ---;
+    sh_b:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    blk0 := item * 8;
+    tot_elem := n_blocks * 32;
+    e_base := blk0 * 32;
+    inv_sqrt32 := 0.17677669529663689f32;
+
+    for thread:0..<Q4_NT256 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            sh_inv[thread] = ifx gb < n_blocks then q4_f16(cast(u32)w_ds_in[gb]) else 0.0f32;
+        }
+    }
+    rad := cast(u32)0x5F987C71;
+    for thread:0..<Q4_NT256 {
+        gi := e_base + thread;
+        qv := ifx gi < tot_elem then f32(cast(int)w_qs_in[gi]) else 0.0f32;
+        wv := qv * sh_inv[thread >> 5];
+        sh_a[thread] = ifx ((rad >> cast(u32)(thread & 31)) & 1) != 0 then -wv else wv;
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 1];
+        sh_b[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 2];
+        sh_a[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 4];
+        sh_b[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 8];
+        sh_a[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_NT256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 16];
+        sh_b[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 8 {
+            gb := blk0 + thread;
+            sb := thread * 32;
+            if gb < n_blocks {
+                amax:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_b[sb + j]); if a > amax { amax = a; } }
+                sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+                sc := q4_f16(cast(u32)sc_u16);
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                ds_out[gb] = sc_u16;
+            } else {
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        gi := e_base + thread;
+        qi := q4_round_s8_i(sh_b[thread] * sh_inv[thread >> 5]);
+        if gi < tot_elem { qs_out[gi] = cast,trunc(s8)qi; }
+    }
+}
+
+#test "SYB-08 Walsh-Hadamard H_32 involution, outlier flattening, and INT8 inner-product parity" {
+    v:[32]f32;
+    for i:0..<32 { v[i] = 0.0f32; }
+    v[0] = 64.0f32;
+    q4k_hadamard32_block(v[..], 0);
+    // Single spike 64.0 spreads uniformly to 64 / sqrt(32) = 11.313708 across all 32 lanes!
+    for i:0..<32 {
+        d := abs(v[i]) - 11.3137085f32;
+        #assert d > -1e-4f32 && d < 1e-4f32;
+    }
+    // Self-inverse: applying H_32 again recovers exact [64, 0, ..., 0]
+    q4k_hadamard32_block(v[..], 0);
+    #assert abs(v[0] - 64.0f32) < 1e-4f32;
+    for i:1..<32 { #assert abs(v[i]) < 1e-5f32; }
+
+    // Outlier channel inner product with BF16 weight + F32 activation in Hadamard INT8 domain:
+    x_f:[32]f32;
+    w_f:[32]f32;
+    w_u32:[16]u32;
+    ref_dot:f32 = 0.0f32;
+    for i:0..<32 {
+        x_f[i] = ifx i == 3 then 32.0f32 else (f32((i % 7) - 3) * 0.25f32);
+        w_f[i] = f32((i % 5) - 2) * 0.5f32;
+        ref_dot += x_f[i] * w_f[i];
+    }
+    for i:0..<16 {
+        lo := f32_bits(w_f[i * 2 + 0]) >> 16;
+        hi := f32_bits(w_f[i * 2 + 1]) >> 16;
+        w_u32[i] = lo | (hi << 16);
+    }
+    xq:[32]s8; xds:[1]u16; xsm:[1]f32;
+    wq:[32]s8; wds:[1]u16;
+    q4k_hadamard32_quant_f32_q8_1(0, 1, 1, x_f[..], xq[..], xds[..], xsm[..]);
+    q4k_hadamard32_bf16_to_q8s(0, 1, w_u32[..], wq[..], wds[..]);
+    isum:s32 = 0;
+    for i:0..<32 { isum += cast(s32)xq[i] * cast(s32)wq[i]; }
+    approx := f32(isum) * q4_f16(cast(u32)xds[0]) * q4_f16(cast(u32)wds[0]);
+    #assert abs(approx - ref_dot) < 0.2f32;
+
+    // Q8S-to-Q8S Hadamard rotation preserves inner product with rotated activation:
+    wq_in:[32]s8; wds_in:[1]u16;
+    wds_in[0] = am_to_f16(1.0f32 / 127.0f32);
+    for i:0..<32 { wq_in[i] = cast,trunc(s8)q4_round_s8_i(w_f[i] * 127.0f32); }
+    wq2:[32]s8; wds2:[1]u16;
+    q4k_hadamard32_q8s_to_q8s(0, 1, wq_in[..], wds_in[..], wq2[..], wds2[..]);
+    isum2:s32 = 0;
+    for i:0..<32 { isum2 += cast(s32)xq[i] * cast(s32)wq2[i]; }
+    approx2 := f32(isum2) * q4_f16(cast(u32)xds[0]) * q4_f16(cast(u32)wds2[0]);
+    #assert abs(approx2 - ref_dot) < 0.25f32;
 }

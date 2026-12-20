@@ -1,0 +1,177 @@
+// SYB-08 (`psionic#1287`): `#authority` namespace & quality admission for opt-in
+// Hadamard-rotated INT8/FP8 fast prefill (`"workstation-lossy-prefill-int8"`,
+// `--prefill-profile fast-int8`) with 100% bit-exact lossless decode (`T = 1..8`)
+// and profile-salted G1/G2/L3 prefix-cache isolation.
+#authority;
+
+Q4_PREFILL_EXACT_NS       :: "exact-qualification";
+Q4_PREFILL_LOSSY_INT8_NS  :: "workstation-lossy-prefill-int8";
+Q4_PREFILL_MAX_MEAN_KL    :: 0.02;
+Q4_PREFILL_MIN_TOP1_AGREE :: 0.97;
+Q4_PREFILL_MAX_REGRET     :: 0.05;
+Q4_PREFILL_MIN_CHUNK_M    :: 64;
+Q4_PREFILL_FAST_SALT_XOR  :: 0x5359423038494e54; // "SYB08INT" domain separator
+
+Q4PrefillProfile :: enum u8 {
+    exact;
+    fast_int8;
+}
+
+Q4PrefillAdmitStatus :: enum u8 {
+    ok;
+    refused_exact_qualification;
+    kl_exceeded;
+    agreement_low;
+    router_regret_exceeded;
+    weight_duplication_forbidden;
+    bad_metrics;
+}
+
+Q4PrefillQualReceipt :: struct {
+    profile:Q4PrefillProfile;
+    exact_qualification_requested:bool;
+    mean_kl:f64;
+    top1_agreement:f64;
+    near_tie_router_regret:f64;
+    extra_weight_vram_bytes:int;
+    p2_p3_tool_parity:bool;
+    p7_needle_parity:bool;
+}
+
+q4_prefill_finite :: (x:f64)->bool #effects(computes) {
+    return x-x==0.0;
+}
+
+q4_admit_prefill_profile :: (r:Q4PrefillQualReceipt)->Q4PrefillAdmitStatus #export_c #effects(all) {
+    if r.profile==Q4PrefillProfile.exact {
+        if r.extra_weight_vram_bytes!=0 {
+            return Q4PrefillAdmitStatus.weight_duplication_forbidden;
+        }
+        return Q4PrefillAdmitStatus.ok;
+    }
+    if r.exact_qualification_requested {
+        return Q4PrefillAdmitStatus.refused_exact_qualification;
+    }
+    if !q4_prefill_finite(r.mean_kl) || r.mean_kl<0.0 ||
+       !q4_prefill_finite(r.top1_agreement) || r.top1_agreement>1.0 ||
+       !q4_prefill_finite(r.near_tie_router_regret) || r.near_tie_router_regret<0.0 ||
+       r.extra_weight_vram_bytes<0 || !r.p2_p3_tool_parity || !r.p7_needle_parity {
+        return Q4PrefillAdmitStatus.bad_metrics;
+    }
+    if r.extra_weight_vram_bytes>0 {
+        return Q4PrefillAdmitStatus.weight_duplication_forbidden;
+    }
+    if r.mean_kl>Q4_PREFILL_MAX_MEAN_KL {
+        return Q4PrefillAdmitStatus.kl_exceeded;
+    }
+    if r.top1_agreement<Q4_PREFILL_MIN_TOP1_AGREE {
+        return Q4PrefillAdmitStatus.agreement_low;
+    }
+    if r.near_tie_router_regret>Q4_PREFILL_MAX_REGRET {
+        return Q4PrefillAdmitStatus.router_regret_exceeded;
+    }
+    return Q4PrefillAdmitStatus.ok;
+}
+
+// True ONLY for `M >= 64` prefill chunks under `fast_int8`; NEVER true for `T = 1..8`
+// decode or DFlash2 / MTP speculative verification (`is_decode_or_verify == true`).
+q4_prefill_use_hadamard_int8 :: (
+    profile:Q4PrefillProfile,
+    n_tokens:int,
+    is_decode_or_verify:bool
+)->bool #export_c #effects(all) {
+    if profile!=Q4PrefillProfile.fast_int8 {return false;}
+    if is_decode_or_verify {return false;}
+    return n_tokens>=Q4_PREFILL_MIN_CHUNK_M;
+}
+
+// Domain-separates prefix-cache `salt_id` by `prefill_profile` so `"fast-int8"`
+// KV/GDN snapshots never hit or overwrite `"exact"` snapshots.
+q4_prefill_profile_mix_salt :: (base_salt:u64,profile:Q4PrefillProfile)->u64 #export_c #effects(all) {
+    if profile==Q4PrefillProfile.exact {return base_salt;}
+    return base_salt ^ Q4_PREFILL_FAST_SALT_XOR;
+}
+
+q4_prefill_profile_namespace :: (profile:Q4PrefillProfile)->string #export_c #effects(all) {
+    if profile==Q4PrefillProfile.fast_int8 {return Q4_PREFILL_LOSSY_INT8_NS;}
+    return Q4_PREFILL_EXACT_NS;
+}
+
+#test "SYB-08 prefill profile admission, exact-qualification refusal, decode protection, and cache salt isolation" {
+    ex:=Q4PrefillQualReceipt.{
+        profile=Q4PrefillProfile.exact,
+        exact_qualification_requested=true,
+        mean_kl=0.0,
+        top1_agreement=1.0,
+        near_tie_router_regret=0.0,
+        extra_weight_vram_bytes=0,
+        p2_p3_tool_parity=true,
+        p7_needle_parity=true
+    };
+    #assert q4_admit_prefill_profile(ex)==Q4PrefillAdmitStatus.ok;
+    #assert q4_prefill_profile_namespace(Q4PrefillProfile.exact)=="exact-qualification";
+    #assert q4_prefill_profile_namespace(Q4PrefillProfile.fast_int8)=="workstation-lossy-prefill-int8";
+
+    ex_dup:=ex;ex_dup.extra_weight_vram_bytes=1;
+    #assert q4_admit_prefill_profile(ex_dup)==Q4PrefillAdmitStatus.weight_duplication_forbidden;
+
+    fast_ok:=Q4PrefillQualReceipt.{
+        profile=Q4PrefillProfile.fast_int8,
+        exact_qualification_requested=false,
+        mean_kl=0.02,
+        top1_agreement=0.97,
+        near_tie_router_regret=0.05,
+        extra_weight_vram_bytes=0,
+        p2_p3_tool_parity=true,
+        p7_needle_parity=true
+    };
+    #assert q4_admit_prefill_profile(fast_ok)==Q4PrefillAdmitStatus.ok;
+
+    fast_zero:=fast_ok;fast_zero.mean_kl=0.0;fast_zero.top1_agreement=1.0;fast_zero.near_tie_router_regret=0.0;
+    #assert q4_admit_prefill_profile(fast_zero)==Q4PrefillAdmitStatus.ok;
+
+    // Exact-qualification refusal:
+    bad:=fast_ok;bad.exact_qualification_requested=true;
+    #assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.refused_exact_qualification;
+
+    // Quality & zero-VRAM-duplication boundaries:
+    bad=fast_ok;bad.mean_kl=0.020001;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.kl_exceeded;
+    bad=fast_ok;bad.top1_agreement=0.969999;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.agreement_low;
+    bad=fast_ok;bad.near_tie_router_regret=0.050001;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.router_regret_exceeded;
+    bad=fast_ok;bad.extra_weight_vram_bytes=1;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.weight_duplication_forbidden;
+    bad=fast_ok;bad.extra_weight_vram_bytes=4096;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.weight_duplication_forbidden;
+    bad=fast_ok;bad.extra_weight_vram_bytes=-1;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.mean_kl=-0.001;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.top1_agreement=1.001;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.near_tie_router_regret=-0.001;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.p2_p3_tool_parity=false;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.p7_needle_parity=false;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    z:=0.0;
+    bad=fast_ok;bad.mean_kl=z/z;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.top1_agreement=z/z;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+    bad=fast_ok;bad.near_tie_router_regret=z/z;#assert q4_admit_prefill_profile(bad)==Q4PrefillAdmitStatus.bad_metrics;
+
+    // Decode & <64-row chunks never use lossy prefill:
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.exact,64,false);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.exact,4096,false);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,1,false);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,8,false);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,63,false);
+    #assert q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,64,false);
+    #assert q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,4096,false);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,64,true);
+    #assert !q4_prefill_use_hadamard_int8(Q4PrefillProfile.fast_int8,4096,true);
+
+    // Prefix-cache salt isolation:
+    #assert q4_prefill_profile_mix_salt(0,Q4PrefillProfile.exact)==0;
+    #assert q4_prefill_profile_mix_salt(0,Q4PrefillProfile.fast_int8)==(cast(u64)0x5359423038494e54);
+    #assert q4_prefill_profile_mix_salt(0x12345678,Q4PrefillProfile.exact)==(cast(u64)0x12345678);
+    #assert q4_prefill_profile_mix_salt(0x12345678,Q4PrefillProfile.fast_int8)==((cast(u64)0x12345678)^(cast(u64)0x5359423038494e54));
+}
+
+#forall "decode and speculative verify never enter lossy Hadamard INT8 regardless of profile or n_tokens" p_idx:0..<2,m:0..<129,dec_i:0..<2 {
+    prof:=ifx p_idx==0 then Q4PrefillProfile.exact else Q4PrefillProfile.fast_int8;
+    is_dec:=(dec_i!=0);
+    use_h:=q4_prefill_use_hadamard_int8(prof,m,is_dec);
+    #assert use_h==(prof==Q4PrefillProfile.fast_int8 && !is_dec && m>=64);
+}
