@@ -9496,11 +9496,11 @@ extern "C" __global__ OA_LB(256, 2) void q4_moe_gu_q4_dp4a(int64_t coax_items, i
   if (cta_nt <= 0) return;
   int n_sub8 = fine16 ? 1 : (fast_t64 ? 8 : (preq8 ? 4 : 2));
   int k_start = fine16 ? (warp >> 1) : 0, k_step = fine16 ? 2 : 1;
-  int blk_step = fast_t64 ? 4 : 8, sm_xq_str = fast_t64 ? 34 : 68, sm_xs_str = fast_t64 ? 4 : 8;
+  int blk_step = fast_t64 ? 4 : 8, sm_xq_str = fast_t64 ? 36 : 68, sm_xs_str = fast_t64 ? 4 : 8;
   int blocks32 = (int)(l_cols >> 5), half_cols = (int)(l_cols >> 1), u4_row = blocks32 * 2;
   int64_t rl = r0 + g, rh = rl + 8;
   const uint32_t *qs_base = l_qs.data + l_q_blk_off * 8;
-  __shared__ __align__(16) uint32_t sm_xq_raw[32 * 68];
+  __shared__ __align__(16) uint32_t sm_xq_raw[64 * 36];
   __shared__ float    sm_xs_raw[32 * 8];
   __shared__ float    sm_red[2][2][32][4];
   const float *pre_sc = preq8 ? reinterpret_cast<const float *>(l_x_bf16.data + l_n_tokens * (int64_t)blocks32 * 8) : nullptr;
