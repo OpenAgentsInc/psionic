@@ -2337,7 +2337,19 @@ q4_exec_xml_skip_plan :: (acc: string, out_buf: [] u8) -> int #export_c #effects
   #assert q4_parse_authenticated_tool_span("\n<function=>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
   #assert q4_parse_authenticated_tool_span("\n<function=>\n<function=a>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
   #assert q4_parse_authenticated_tool_span("\n<function=   >\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=\t\r\n >\n<parameter=command>\nls\n</parameter>\n</function>\n", tools, jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n", tools, jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
   #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", tools, jnodes[..], cbuf[0..<4], span[..]) == Q4P_ERR_CAP;
+
+  // Nested 248058 inside 248058..248059 & ENDOFTEXT (248044) is_stop=true transition
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK && st[0].in_tool_span;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_ACCUM_TOOL && st[0].in_tool_span;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_CLOSE, false, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_CLOSE_TOOL && !st[0].in_tool_span;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_NUM_BASE_TOKENS, true, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_STOP && st[0].phase == Q4P_PHASE_STOP;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_STOP && st[0].phase == Q4P_PHASE_STOP;
 
   // CRLF + multiple typed params (quoted "3" coerces ONLY if td[0] wasn't clobbered by vnodes!) + embedded "</function>\n</tool_call>" inside parameter value!
   tools_multi := "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"properties\":{\"timeout\":{\"type\":\"integer\"},\"retries\":{\"type\":\"integer\"},\"command\":{\"type\":\"string\"}}}}}]";

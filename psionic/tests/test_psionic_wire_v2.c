@@ -69,11 +69,16 @@ static void b64_encode_small(const uint8_t *in, size_t len, char *out) {
 static int build_synthetic_tiktoken_file(const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
-    char b64[16];
+    char b64[1024];
+    uint8_t bad512[512];
+    memset(bad512, 0x80u, sizeof(bad512));
     for (int r = 0; r < QWEN4_NUM_BASE_TOKENS; r++) {
         if (r < 256) {
             uint8_t b = (r == 198) ? (uint8_t)'\n' : ((r == '\n') ? (uint8_t)198 : (uint8_t)r);
             b64_encode_small(&b, 1, b64);
+        } else if (r == 301) {
+            /* 512-byte invalid-UTF-8 base token expanding to 1536 UTF-8 replacement bytes (C3-01) */
+            b64_encode_small(bad512, sizeof(bad512), b64);
         } else {
             uint8_t seq[4] = {
                 0x80u,
@@ -240,6 +245,8 @@ int                       qwen4_session_open_slot(Qwen4Session *primary, int slo
     if (err && err_bytes > 0) snprintf(err, err_bytes, "mock");
     return -1;
 }
+int                       qwen4_step_slots(Qwen4Session **sl, const int32_t *t, int n) { (void)sl; (void)t; (void)n; return -1; }
+int                       qwen4_peek_argmax(const Qwen4Session *s, int32_t *out_tok)   { (void)s; (void)out_tok; return 0; }
 
 int qwen4_session_load_lora(Qwen4Session *s, const char *p, const char *id, float sc, char *e, size_t eb) {
     (void)s; (void)p; (void)id; (void)sc; snprintf(e, eb, "disabled"); return -1;
@@ -534,6 +541,97 @@ static int run_adversarial_corpus_suite(const Qwen4Tokenizer *tok, const char *l
         qwen4_stream_parser_free(&sp);
     }
 
+    /* 1D. C3-01 & C3-03 regressions:
+           - C3-01: 512-byte invalid-UTF-8 base token (1536 replacement bytes) without stack OOB
+           - C3-03a: malformed 248058..248059 followed by valid 248058..248059
+           - C3-03b: nested 248058 inside 248058..248059
+           - C3-03c: whitespace-only <function=   > inside 248058..248059
+           - C3-03d: QWEN4_TOK_ENDOFTEXT (248044) stop-token truncation parity */
+    {
+        char err[256] = {0};
+        /* C3-01 (run when synthetic token 301 has length 512) */
+        if (tok->tok_len[301] == 512u) {
+            int32_t ids_oob[4] = { QWEN4_TOK_THINK_OPEN, QWEN4_TOK_THINK_CLOSE, 301, QWEN4_TOK_IM_END };
+            CHECK(verify_stream_vs_posthoc_parity(tok, ids_oob, 4, QWEN4_PARSE_ADAPTIVE, 1, tools_json, 0, 2) == 0);
+        }
+
+        /* C3-03a..c: both streaming and post-hoc return QWEN4_ERR_FORMAT */
+        for (int sub = 0; sub < 3; sub++) {
+            int32_t ids[512];
+            int n = 0;
+            if (sub == 0) {
+                ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                CHECK(append_base_tokens(tok, "not valid xml", ids, 512, &n) == 0);
+                ids[n++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+                ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                CHECK(append_base_tokens(tok, "\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n", ids, 512, &n) == 0);
+                ids[n++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+            } else if (sub == 1) {
+                ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                CHECK(append_base_tokens(tok, "\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n", ids, 512, &n) == 0);
+                ids[n++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+            } else {
+                ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                CHECK(append_base_tokens(tok, "\n<function=   >\n<parameter=command>\nls\n</parameter>\n</function>\n", ids, 512, &n) == 0);
+                ids[n++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+            }
+            ids[n++] = QWEN4_TOK_IM_END;
+
+            Qwen4ParsedMessage pm = {0};
+            int p_rc = qwen4_parse_assistant_ids(tok, ids, (size_t)n, tools_json, strlen(tools_json), &pm, err, sizeof(err));
+            CHECK(p_rc == QWEN4_ERR_FORMAT);
+            qwen4_parsed_message_free(&pm);
+
+            Qwen4StreamParser sp;
+            CHECK(qwen4_stream_parser_init(&sp, QWEN4_PARSE_OFF, tools_json, strlen(tools_json)) == QWEN4_OK);
+            int s_rc = QWEN4_OK;
+            for (int i = 0; i < n; i++) {
+                Qwen4ParseDelta d = {0};
+                int rc = qwen4_stream_parser_push_token(&sp, tok, ids[i], &d, err, sizeof(err));
+                if (rc != QWEN4_OK) { s_rc = rc; break; }
+            }
+            CHECK(s_rc == QWEN4_ERR_FORMAT);
+            qwen4_stream_parser_free(&sp);
+        }
+
+        /* C3-03d: QWEN4_TOK_ENDOFTEXT (248044) truncates trailing tokens in both streaming & post-hoc */
+        {
+            int32_t ids[256];
+            int n = 0;
+            ids[n++] = QWEN4_TOK_THINK_OPEN;
+            CHECK(append_base_tokens(tok, "Plan.", ids, 256, &n) == 0);
+            ids[n++] = QWEN4_TOK_THINK_CLOSE;
+            CHECK(append_base_tokens(tok, "hello", ids, 256, &n) == 0);
+            ids[n++] = QWEN4_TOK_ENDOFTEXT;
+            CHECK(append_base_tokens(tok, "TRAILING", ids, 256, &n) == 0);
+            ids[n++] = QWEN4_TOK_TOOL_CALL_OPEN;
+            CHECK(append_base_tokens(tok, "\n<function=bash>\n<parameter=command>\nid\n</parameter>\n</function>\n", ids, 256, &n) == 0);
+            ids[n++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+
+            Qwen4ParsedMessage pm = {0};
+            CHECK(qwen4_parse_assistant_ids(tok, ids, (size_t)n, tools_json, strlen(tools_json), &pm, err, sizeof(err)) == QWEN4_OK);
+            CHECK(pm.n_tool_calls == 0 && pm.has_content && strcmp(pm.content, "hello") == 0);
+            qwen4_parsed_message_free(&pm);
+
+            Qwen4StreamParser sp;
+            CHECK(qwen4_stream_parser_init(&sp, QWEN4_PARSE_ADAPTIVE, tools_json, strlen(tools_json)) == QWEN4_OK);
+            Buf sc = {0};
+            int scalls = 0;
+            for (int i = 1; i < n; i++) {
+                Qwen4ParseDelta d = {0};
+                CHECK(qwen4_stream_parser_push_token(&sp, tok, ids[i], &d, err, sizeof(err)) == QWEN4_OK);
+                if (d.content_len > 0) buf_add(&sc, d.content, d.content_len);
+                scalls += (int)d.n_calls;
+            }
+            Qwen4ParseDelta dfin = {0};
+            CHECK(qwen4_stream_parser_finish(&sp, &dfin, err, sizeof(err)) == QWEN4_OK);
+            CHECK(scalls == 0 && sc.len == 5 && memcmp(sc.data, "hello", 5) == 0);
+            buf_free(&sc);
+            qwen4_stream_parser_free(&sp);
+        }
+    }
+
     fprintf(stderr, "  [PASS] Adversarial base-token corpus & 100%% qwen4_parse_assistant_tokens parity (%s)\n", label);
     return 0;
 }
@@ -790,6 +888,43 @@ static int run_qwen4_serve_wire_v2_tests(const char *tik_path) {
         CHECK(strstr(eos_resp.data, ",\"eos_fallback\":true}\n\n") != NULL);
         CHECK(strstr(eos_resp.data, "\"stop_detail\":\"grammar_eos_fallback\"") != NULL);
         buf_free(&eos_resp);
+
+        /* 2H. R4-03: /v1/responses streaming & non-streaming also surface stop_detail: "grammar_eos_fallback" */
+        const char *resp_eos_sse =
+            "{\"input\":\"emit json\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
+            "\"stream\":true,\"max_output_tokens\":16,\"store\":false,\"decoder_harness\":\"off\"}";
+        Buf r_eos_sse = {0};
+        CHECK(http_raw_exchange(port, "POST", "/v1/responses", "X-Psionic-Wire: v2\r\n", resp_eos_sse, &st, &r_eos_sse) == 0);
+        CHECK(st == 200);
+        CHECK(strstr(r_eos_sse.data, "\"stop_detail\":\"grammar_eos_fallback\"") != NULL);
+        buf_free(&r_eos_sse);
+
+        const char *resp_eos_json =
+            "{\"input\":\"emit json\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
+            "\"stream\":false,\"max_output_tokens\":16,\"store\":false,\"decoder_harness\":\"off\"}";
+        Buf r_eos_json = {0};
+        CHECK(http_raw_exchange(port, "POST", "/v1/responses", "X-Psionic-Wire: v2\r\n", resp_eos_json, &st, &r_eos_json) == 0);
+        CHECK(st == 200);
+        CHECK(strstr(r_eos_json.data, "\"stop_detail\":\"grammar_eos_fallback\"") != NULL);
+        buf_free(&r_eos_json);
+
+        /* 2I. R4-02: sample_filtered_token respects mask_indent/neg_bias & records eos_fallback when 0 unmasked remain */
+        for (int i = 0; i < QWEN4_VOCAB_SIZE; i++) sess->logits[i] = -3.0e38f;
+        sess->logits[QWEN4_TOK_TOOL_CALL_OPEN] = 20.0f;
+        sess->logits[32] = 10.0f;
+        uint8_t *im_mask = (uint8_t *)calloc(QWEN4_VOCAB_SIZE, 1u);
+        CHECK(im_mask != NULL);
+        im_mask[32] = 1u;
+        Qwen4SampleParams sp_filt;
+        memset(&sp_filt, 0, sizeof(sp_filt));
+        sp_filt.mask_indent = 1;
+        sp_filt.space_only_mask = im_mask;
+        uint64_t rng_f = 123ULL;
+        (void)qwen4_session_consume_eos_fallback(sess);
+        int32_t ftok = sample_filtered_token(sess, &sp_filt, &rng_f, 1);
+        CHECK(ftok == QWEN4_TOK_IM_END);
+        CHECK(qwen4_session_consume_eos_fallback(sess) == 1);
+        free(im_mask);
     }
 
     q4_atomic_store_int(&sv.stop_flag, 1);

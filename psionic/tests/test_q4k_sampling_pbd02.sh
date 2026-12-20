@@ -14,9 +14,11 @@ coax_pkg=(--pkg "coax=$coax_lib")
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/psionic-pbd02-test.XXXXXX")"
 chmod 700 "$work"
-mkdir -p "$work/kcache"
-chmod 700 "$work/kcache"
-export PSIONIC_KERNEL_CACHE_DIR="$work/kcache"
+if [[ -z "${PSIONIC_KERNEL_CACHE_DIR:-}" ]]; then
+  mkdir -p "$work/kcache"
+  chmod 700 "$work/kcache"
+  export PSIONIC_KERNEL_CACHE_DIR="$work/kcache"
+fi
 srv_pid=""
 cleanup() {
   if [[ -n "$srv_pid" ]] && kill -0 "$srv_pid" 2>/dev/null; then
@@ -165,7 +167,7 @@ try:
     base = f"http://127.0.0.1:{port}"
     ready = False
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 30.0:
+    while time.monotonic() - t0 < 90.0:
         if proc.poll() is not None:
             log_f.flush()
             raise SystemExit(f"psionic-qwen4-serve exited early ({proc.returncode}):\n" + open(log_path).read())
@@ -178,7 +180,7 @@ try:
         except Exception:
             select.select([], [], [], 0.05)
     if not ready:
-        raise SystemExit("psionic-qwen4-serve /health did not become ready within 30s")
+        raise SystemExit("psionic-qwen4-serve /health did not become ready within 90s")
 
     def post_json(payload):
         req = urllib.request.Request(

@@ -924,22 +924,29 @@ static bool gl_parse_atem_xml(
 
     size_t inv = xml.find("<atem:invoke");
     size_t scan_pos = 0;
+    size_t scan_end = xml.size();
     if (inv != std::string::npos) {
         size_t gt = xml.find('>', inv);
-        if (gt != std::string::npos) {
-            std::string tag = xml.substr(inv, gt - inv);
-            size_t np = tag.find("name=");
-            if (np != std::string::npos && np + 5 < tag.size()) {
-                char q = tag[np + 5];
-                if (q == '"' || q == '\'') {
-                    size_t eq = tag.find(q, np + 6);
-                    if (eq != std::string::npos) {
-                        out_name = gl_unesc_attr(tag.substr(np + 6, eq - (np + 6)));
-                    }
+        if (gt == std::string::npos) return false;
+        size_t ie = xml.find("</atem:invoke>", gt + 1);
+        if (ie == std::string::npos) return false;
+        std::string tag = xml.substr(inv, gt - inv);
+        size_t np = tag.find("name=");
+        if (np != std::string::npos && np + 5 < tag.size()) {
+            char q = tag[np + 5];
+            if (q == '"' || q == '\'') {
+                size_t eq = tag.find(q, np + 6);
+                if (eq != std::string::npos) {
+                    out_name = gl_unesc_attr(tag.substr(np + 6, eq - (np + 6)));
                 }
             }
-            scan_pos = gt + 1;
         }
+        scan_pos = gt + 1;
+        scan_end = ie;
+    } else if (xml.find('<') != std::string::npos &&
+               xml.find("</atem:function_calls>") == std::string::npos &&
+               xml.find("</atem:parameter>") == std::string::npos) {
+        return false;
     }
     if (out_name.empty()) {
         if (!fallback_recipient.empty() && fallback_recipient != "tool" &&
@@ -958,11 +965,11 @@ static bool gl_parse_atem_xml(
     bool first = true;
     const std::string open_pfx = "<atem:parameter";
     const std::string close_tag = "</atem:parameter>";
-    while (scan_pos < xml.size()) {
+    while (scan_pos < scan_end) {
         size_t ps = xml.find(open_pfx, scan_pos);
-        if (ps == std::string::npos) break;
+        if (ps == std::string::npos || ps >= scan_end) break;
         size_t pgt = xml.find('>', ps + open_pfx.size());
-        if (pgt == std::string::npos) break;
+        if (pgt == std::string::npos || pgt >= scan_end) return false;
         std::string ptag = xml.substr(ps, pgt - ps);
         std::string pname;
         size_t np = ptag.find("name=");
@@ -977,7 +984,8 @@ static bool gl_parse_atem_xml(
         }
         size_t val_start = pgt + 1;
         size_t pe = xml.find(close_tag, val_start);
-        std::string pval = (pe == std::string::npos) ? xml.substr(val_start) : xml.substr(val_start, pe - val_start);
+        if (pe == std::string::npos || pe > scan_end) return false;
+        std::string pval = xml.substr(val_start, pe - val_start);
         if (!pname.empty()) {
             uint32_t tbits = GL_PT_UNKNOWN;
             if (param_types) {
@@ -988,7 +996,6 @@ static bool gl_parse_atem_xml(
             first = false;
             args += glj_quote(pname) + ":" + gl_coerce_param_json(pval, tbits);
         }
-        if (pe == std::string::npos) break;
         scan_pos = pe + close_tag.size();
     }
     args.push_back('}');
@@ -1399,8 +1406,13 @@ struct GlAtemEmitter {
         if (cached_tokens < 0) cached_tokens = 0;
         if (num_retractions < 0) num_retractions = 0;
         flush_utf8_for_state();
-        if (state == ST_BODY_TOOL && !cur_tool_xml.empty()) flush_tool_xml();
-        const char *fr = !all_tools.empty() ? "tool_calls" : finish_reason;
+        if (state == ST_BODY_TOOL) {
+            /* Unclosed tool block at generation end (e.g. max_tokens "length"): never emit
+               truncated tool XML as an executable OpenAI tool_call! */
+            cur_tool_xml.clear();
+            cur_recipient.clear();
+        }
+        const char *fr = (!all_tools.empty() && strcmp(finish_reason, "length") != 0) ? "tool_calls" : finish_reason;
         double prefill_tps = (prompt_tokens - cached_tokens) > 0
             ? (double)(prompt_tokens - cached_tokens) * 1000.0 / (ttft_ms > 0.01 ? ttft_ms : 0.01)
             : 0.0;

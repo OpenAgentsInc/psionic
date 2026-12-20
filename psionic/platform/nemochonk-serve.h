@@ -954,6 +954,123 @@ static int nc_parse_query_int(const std::string &query, const char *key, int def
 }
 
 /* ---- Streaming Mistral v15 Output State Machine -------------------------- */
+static bool nc_skip_json_value(const std::string &s, size_t &i, int depth);
+
+static bool nc_skip_json_string(const std::string &s, size_t &i) {
+    if (i >= s.size() || s[i] != '"') return false;
+    i++;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i++];
+        if (c == '"') return true;
+        if (c < 0x20u) return false;
+        if (c == '\\') {
+            if (i >= s.size()) return false;
+            char esc = s[i++];
+            if (esc == 'u') {
+                if (i + 4 > s.size()) return false;
+                for (int k = 0; k < 4; k++) {
+                    if (!isxdigit((unsigned char)s[i + (size_t)k])) return false;
+                }
+                i += 4;
+            } else if (esc != '"' && esc != '\\' && esc != '/' &&
+                       esc != 'b' && esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+static void nc_skip_json_ws(const std::string &s, size_t &i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+}
+
+static bool nc_skip_json_value(const std::string &s, size_t &i, int depth) {
+    if (depth > 64) return false;
+    nc_skip_json_ws(s, i);
+    if (i >= s.size()) return false;
+    char c = s[i];
+    if (c == '"') return nc_skip_json_string(s, i);
+    if (c == '{') {
+        i++;
+        nc_skip_json_ws(s, i);
+        if (i < s.size() && s[i] == '}') { i++; return true; }
+        while (true) {
+            nc_skip_json_ws(s, i);
+            if (!nc_skip_json_string(s, i)) return false;
+            nc_skip_json_ws(s, i);
+            if (i >= s.size() || s[i] != ':') return false;
+            i++;
+            if (!nc_skip_json_value(s, i, depth + 1)) return false;
+            nc_skip_json_ws(s, i);
+            if (i >= s.size()) return false;
+            if (s[i] == '}') { i++; return true; }
+            if (s[i] != ',') return false;
+            i++;
+        }
+    }
+    if (c == '[') {
+        i++;
+        nc_skip_json_ws(s, i);
+        if (i < s.size() && s[i] == ']') { i++; return true; }
+        while (true) {
+            if (!nc_skip_json_value(s, i, depth + 1)) return false;
+            nc_skip_json_ws(s, i);
+            if (i >= s.size()) return false;
+            if (s[i] == ']') { i++; return true; }
+            if (s[i] != ',') return false;
+            i++;
+        }
+    }
+    if (c == 't') {
+        if (s.compare(i, 4, "true") != 0) return false;
+        i += 4;
+        return true;
+    }
+    if (c == 'f') {
+        if (s.compare(i, 5, "false") != 0) return false;
+        i += 5;
+        return true;
+    }
+    if (c == 'n') {
+        if (s.compare(i, 4, "null") != 0) return false;
+        i += 4;
+        return true;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (c == '-') { i++; if (i >= s.size()) return false; }
+        if (s[i] == '0') {
+            i++;
+        } else if (s[i] >= '1' && s[i] <= '9') {
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+        } else {
+            return false;
+        }
+        if (i < s.size() && s[i] == '.') {
+            i++;
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            i++;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) i++;
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool nc_is_valid_json_object(const std::string &s) {
+    size_t i = 0;
+    nc_skip_json_ws(s, i);
+    if (i >= s.size() || s[i] != '{') return false;
+    if (!nc_skip_json_value(s, i, 0)) return false;
+    nc_skip_json_ws(s, i);
+    return i == s.size();
+}
+
 struct NcToolCall {
     std::string id;
     std::string name;
@@ -1050,6 +1167,12 @@ struct NcChatEmitter {
         size_t idx = all_tools.size();
         std::string tid = cur_tool_id.empty() ? ("call_nc_" + std::to_string(idx)) : cur_tool_id;
         std::string args = cur_tool_args.empty() ? "{}" : cur_tool_args;
+        if (!nc_is_valid_json_object(args)) {
+            cur_tool_name.clear();
+            cur_tool_id.clear();
+            cur_tool_args.clear();
+            return;
+        }
         all_tools.push_back({tid, cur_tool_name, args});
         if (stream && client_alive) {
             if (wire_v2 && authenticated_close) {
@@ -1182,8 +1305,12 @@ struct NcChatEmitter {
         if (cached_tokens < 0) cached_tokens = 0;
         if (num_retractions < 0) num_retractions = 0;
         flush_utf8_for_mode();
-        if (!cur_tool_name.empty()) flush_pending_tool();
-        const char *fr = !all_tools.empty() ? "tool_calls" : finish_reason;
+        /* Unclosed tool call at generation end (e.g. max_tokens "length" without NC_TOK_EOS):
+           never flush truncated arguments as an executable OpenAI tool_call! */
+        cur_tool_name.clear();
+        cur_tool_id.clear();
+        cur_tool_args.clear();
+        const char *fr = (!all_tools.empty() && strcmp(finish_reason, "length") != 0) ? "tool_calls" : finish_reason;
         if (stream) {
             if (!client_alive) return;
             char tail[1536];

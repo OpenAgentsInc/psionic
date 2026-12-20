@@ -310,6 +310,78 @@ int main() {
         fprintf(stderr, "  [PASS] nemochonk-serve.h Tekken v15 token-ID auth & PsionicWire v2 SSE\n");
     }
 
+    /* C3-02: Truncated max_tokens ("length") tool calls NEVER flush partial arguments or clobber finish_reason */
+    {
+        GlMetalEngine eng;
+        GlToolSchemaMap schemas;
+        schemas["bash"]["command"] = GL_PT_STR;
+
+        int sv[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        std::string out;
+        std::thread reader([&]() { out = read_all_fd(sv[1]); });
+
+        GlAtemEmitter em;
+        em.client_fd = sv[0];
+        em.stream = true;
+        em.wire_v2 = true;
+        em.req_id = "chatcmpl-gl-trunc";
+        em.model_name = "muse-glimmer-test";
+        em.created = 1700000000;
+        em.schemas = &schemas;
+        em.state = GlAtemEmitter::ST_HEADER;
+        em.begin_sse();
+        push_ascii_base_gl(em, &eng, "assistant to=bash");
+        CHECK(!em.on_token(GL_TOK_MESSAGE, &eng));
+        push_ascii_base_gl(em, &eng,
+            "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+            "<atem:parameter name=\"command\">echo truncated");
+        em.finish("length", 16, 0, 1.0, 1.0, 50.0, 1.0, 0);
+        close(sv[0]);
+        reader.join();
+        close(sv[1]);
+
+        CHECK(em.all_tools.empty());
+        CHECK(out.find("\"tool_calls\"") == std::string::npos);
+        CHECK(out.find("\"finish_reason\":\"length\"") != std::string::npos);
+    }
+    {
+        NcTekkenTokenizer tok;
+        tok.num_special = 1000;
+        tok.vocab_size = 2048;
+        tok.id_to_bytes.resize(2048);
+        for (int b = 0; b < 256; b++) tok.id_to_bytes[1000 + b] = std::string(1, (char)(unsigned char)b);
+
+        int sv[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        std::string out;
+        std::thread reader([&]() { out = read_all_fd(sv[1]); });
+
+        NcChatEmitter em;
+        em.client_fd = sv[0];
+        em.stream = true;
+        em.wire_v2 = true;
+        em.req_id = "chatcmpl-nc-trunc";
+        em.model_name = "nemochonk-test";
+        em.created = 1700000000;
+        em.begin_sse();
+        CHECK(!em.on_token(NC_TOK_TOOL_CALLS, tok));
+        for (unsigned char c : std::string("bash")) (void)em.on_token(1000u + c, tok);
+        CHECK(!em.on_token(NC_TOK_CALL_ID, tok));
+        for (unsigned char c : std::string("call_trunc1")) (void)em.on_token(1000u + c, tok);
+        CHECK(!em.on_token(NC_TOK_ARGS, tok));
+        for (unsigned char c : std::string("{\"command\":\"echo partial")) (void)em.on_token(1000u + c, tok);
+        em.finish("length", 16, 0, 1.0, 1.0, 50.0, 0);
+        close(sv[0]);
+        reader.join();
+        close(sv[1]);
+
+        CHECK(em.all_tools.empty());
+        CHECK(out.find("\"tool_calls\"") == std::string::npos);
+        CHECK(out.find("\"finish_reason\":\"length\"") != std::string::npos);
+        fprintf(stderr, "  [PASS] C3-02 truncated max_tokens tool_call suppression verified for Glimmer & NemoChonk\n");
+    }
+
     fprintf(stderr, "ALL test_psionic_wire_v2_sidecars C++17 CHECKS PASSED!\n");
     return 0;
 }

@@ -2622,7 +2622,7 @@ int qwen4_stream_parser_push_token(Qwen4StreamParser *sp, const Qwen4Tokenizer *
         out_delta->phase_seq = tout.seq;
     }
 
-    char ubuf[1024];
+    char ubuf[2048];
 
     /* If a structural special-token delimiter closes or leaves a phase while incomplete
        UTF-8 prefix bytes are buffered, flush U+FFFD into the departing phase so token-by-token
@@ -2630,6 +2630,7 @@ int qwen4_stream_parser_push_token(Qwen4StreamParser *sp, const Qwen4Tokenizer *
     if (sp->utf8.pending_len > 0 &&
         (tout.phase_changed || tout.disp == Q4P_DISP_CLOSE_TOOL || tout.disp == Q4P_DISP_CLOSE_EXEC)) {
         size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
+        if (flen > sizeof(ubuf)) flen = sizeof(ubuf);
         size_t flush_off = sp->acc_len;
         int rc = qwen4_sp_append(sp, ubuf, flen);
         if (rc != QWEN4_OK) return rc;
@@ -2668,6 +2669,7 @@ int qwen4_stream_parser_push_token(Qwen4StreamParser *sp, const Qwen4Tokenizer *
         const uint8_t *raw = tok->arena + tok->tok_off[token_id];
         size_t rlen = tok->tok_len[token_id];
         size_t ulen = qwen4_utf8_decoder_push(&sp->utf8, raw, rlen, 0, ubuf, sizeof(ubuf));
+        if (ulen > sizeof(ubuf)) ulen = sizeof(ubuf);
         size_t off = sp->acc_len;
         int rc = qwen4_sp_append(sp, ubuf, ulen);
         if (rc != QWEN4_OK) return rc;
@@ -2714,7 +2716,8 @@ int qwen4_stream_parser_push_token(Qwen4StreamParser *sp, const Qwen4Tokenizer *
             sp->emitted_calls++;
             out_delta->calls = sp->delta_calls;
             out_delta->n_calls = 1u;
-        } else if (drc != QWEN4_ERR_FORMAT) {
+        } else {
+            out_delta->incomplete = sp->incomplete;
             return drc;
         }
         out_delta->incomplete = sp->incomplete;
@@ -2740,6 +2743,7 @@ int qwen4_stream_parser_finish(Qwen4StreamParser *sp, Qwen4ParseDelta *out_delta
         if (sp->utf8.pending_len > 0 && sp->phase != QWEN4_PHASE_STOP) {
             char ubuf[16];
             size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
+            if (flen > sizeof(ubuf)) flen = sizeof(ubuf);
             size_t off = sp->acc_len;
             int rc = qwen4_sp_append(sp, ubuf, flen);
             if (rc != QWEN4_OK) return rc;
@@ -2766,6 +2770,7 @@ int qwen4_stream_parser_finish(Qwen4StreamParser *sp, Qwen4ParseDelta *out_delta
     if (sp->utf8.pending_len > 0) {
         char ubuf[16];
         size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
+        if (flen > sizeof(ubuf)) flen = sizeof(ubuf);
         int rc = qwen4_sp_append(sp, ubuf, flen);
         if (rc != QWEN4_OK) return rc;
     }
@@ -2843,10 +2848,10 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
     }
     memset(out_msg, 0, sizeof(*out_msg));
 
-    /* Truncate at first <|im_end|> (248046) if present. */
+    /* Truncate at first stop token (<|im_end|> 248046 or <|endoftext|> 248044) if present. */
     size_t n = n_ids;
     for (size_t i = 0; i < n_ids; i++) {
-        if (ids[i] == QWEN4_TOK_IM_END) {
+        if (qwen4_tokenizer_is_stop(tok, ids[i])) {
             n = i;
             break;
         }
@@ -2922,20 +2927,21 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
             return QWEN4_ERR_FORMAT;
         }
 
-        /* Delegate parameter parsing + optional JSON-Schema coercion to tool-parse.coax
-           using a synthetic non-empty placeholder function name if raw name is whitespace-only,
-           while preserving exact raw `name` for encoding_qwen4.py parity. */
-        const char *fn_for_schema = inner + name_off;
-        size_t fn_for_schema_len = name_len;
-        int all_ws = 1;
-        for (size_t k = 0; k < name_len; k++) {
-            unsigned char c = (unsigned char)fn_for_schema[k];
-            if (c != ' ' && !(c >= 9 && c <= 13)) { all_ws = 0; break; }
+        /* Trim ASCII whitespace on function name and reject empty/whitespace-only names
+           so qwen4_parse_assistant_ids and qwen4_stream_parser_push_token agree 100%. */
+        size_t a = 0, b = name_len;
+        while (a < b && ((unsigned char)inner[name_off + a] == ' ' ||
+                         ((unsigned char)inner[name_off + a] >= 9u && (unsigned char)inner[name_off + a] <= 13u))) a++;
+        while (b > a && ((unsigned char)inner[name_off + b - 1u] == ' ' ||
+                         ((unsigned char)inner[name_off + b - 1u] >= 9u && (unsigned char)inner[name_off + b - 1u] <= 13u))) b--;
+        if (a >= b) {
+            free(inner);
+            qwen4_parsed_message_free(out_msg);
+            qwen4_set_err(err, err_cap, "invalid tool-call function/parameter markup");
+            return QWEN4_ERR_FORMAT;
         }
-        if (all_ws) {
-            fn_for_schema = "_";
-            fn_for_schema_len = 1;
-        }
+        const char *fn_for_schema = inner + name_off + a;
+        size_t fn_for_schema_len = b - a;
 
         size_t wrap_len = 11u + fn_for_schema_len + 2u + body_len + 12u;
         char *wrap = (char *)malloc(wrap_len + 1u);
@@ -2982,27 +2988,15 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
             out_msg->tool_calls = ntc;
         }
 
-        char *raw_name = (char *)malloc(name_len + 1u);
+        char *raw_name = (char *)malloc(fn_for_schema_len + 1u);
         if (!raw_name) {
             free(args_copy);
             free(inner);
             qwen4_parsed_message_free(out_msg);
             return QWEN4_ERR_OOM;
         }
-        if (all_ws) {
-            memcpy(raw_name, inner + name_off, name_len);
-            raw_name[name_len] = '\0';
-        } else {
-            /* Trim ASCII whitespace on non-empty function names so qwen4_parse_assistant_ids
-               and qwen4_stream_parser_push_token agree 100% bit-for-bit. */
-            size_t a = 0, b = name_len;
-            while (a < b && ((unsigned char)inner[name_off + a] == ' ' ||
-                             ((unsigned char)inner[name_off + a] >= 9u && (unsigned char)inner[name_off + a] <= 13u))) a++;
-            while (b > a && ((unsigned char)inner[name_off + b - 1u] == ' ' ||
-                             ((unsigned char)inner[name_off + b - 1u] >= 9u && (unsigned char)inner[name_off + b - 1u] <= 13u))) b--;
-            memcpy(raw_name, inner + name_off + a, b - a);
-            raw_name[b - a] = '\0';
-        }
+        memcpy(raw_name, fn_for_schema, fn_for_schema_len);
+        raw_name[fn_for_schema_len] = '\0';
 
         out_msg->tool_calls[out_msg->n_tool_calls].name = raw_name;
         out_msg->tool_calls[out_msg->n_tool_calls].arguments_json = args_copy;

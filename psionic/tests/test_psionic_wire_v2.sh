@@ -13,9 +13,11 @@ fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/psionic-pbd01a-test.XXXXXX")"
 chmod 700 "$work"
-mkdir -p "$work/kcache"
-chmod 700 "$work/kcache"
-export PSIONIC_KERNEL_CACHE_DIR="$work/kcache"
+if [[ -z "${PSIONIC_KERNEL_CACHE_DIR:-}" ]]; then
+  mkdir -p "$work/kcache"
+  chmod 700 "$work/kcache"
+  export PSIONIC_KERNEL_CACHE_DIR="$work/kcache"
+fi
 
 q4_pid=""
 gl_pid=""
@@ -241,7 +243,8 @@ def parse_oa_decoder_frames(raw_sse):
 
 try:
     ready = False
-    for _ in range(600):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 120.0:
         if proc.poll() is not None:
             break
         try:

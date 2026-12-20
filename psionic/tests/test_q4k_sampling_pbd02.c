@@ -575,8 +575,8 @@ static int run_10k_kernel_parity_suite(const char *metal_src_path) {
         float *lg = (float *)pm_contents(b_logits);
         const int V_dv = 40960;
         const int nb_dv = 160;
-        for (int m = 0; m < 3; m++) {
-            float fill = (m == 0) ? -INFINITY : ((m == 1) ? -3.0e38f : NAN);
+        for (int m = 0; m < 4; m++) {
+            float fill = (m == 0) ? -INFINITY : ((m == 1) ? -3.0e38f : ((m == 2) ? NAN : INFINITY));
             for (int i = 0; i < V_dv; i++) lg[i] = fill;
 
             /* Metal q4k_argmax_s1 + s2 */
@@ -644,6 +644,68 @@ static int run_10k_kernel_parity_suite(const char *metal_src_path) {
                                          vs32(ctrl, 24), vf32(fstate, 8), vu32(&st_fb, 1));
                 CHECK(ctrl[9] == (int32_t)EOS_ID && ctrl[0] == 0 && st_fb == 1u);
             }
+        }
+
+        /* 2b. C3-05 (huge |z| at inv_temp=1e34 & 1-ULP at 2^36) and C3-06 (Metal 4 subnormal FLT_TRUE_MIN FTZ immunity) */
+        for (int hc = 0; hc < 3; hc++) {
+            const int V_h = 1024, nb_h = 8;
+            float inv_t = (hc < 2) ? 1.0e34f : 1.0f;
+            int win_tok = (hc == 0) ? 42 : ((hc == 1) ? 511 : 777);
+            for (int i = 0; i < V_h; i++) {
+                lg[i] = (hc == 0) ? 1.0f : ((hc == 1) ? 1.0e35f : 68719476736.0f);
+            }
+            lg[win_tok] = (hc == 0) ? 50.0f : ((hc == 1) ? 3.4028234e38f : 68719484928.0f);
+
+            PmBatch b = NULL;
+            double gs = 0.0;
+            CHECK(pm_begin(&b) == PM_OK);
+            PmArg g1[11] = { p_i(1), p_i(V_h), p_i(nb_h), p_f(inv_t), p_f(-1.5e38f),
+                             p_i(123), p_i(456), p_i(7), p_v(b_logits, V_h), p_v(b_pval, nb_h), p_v(b_pidx, nb_h) };
+            PmArg g2[8] = { p_i(1), p_i(V_h), p_i(nb_h), p_u32(EOS_ID), p_v(b_pval, nb_h), p_v(b_pidx, nb_h), p_v(b_out, 1), p_v(b_fb, 1) };
+            CHECK(pm_launch(b, k_gumbel_s1, nb_h, 256, 256, g1, 11) == PM_OK);
+            pm_barrier(b);
+            CHECK(pm_launch(b, k_argmax_s2, 1, 1, 32, g2, 8) == PM_OK);
+            CHECK(pm_wait(b, &gs) == PM_OK);
+            CHECK(((uint32_t *)pm_contents(b_out))[0] == (uint32_t)win_tok && ((uint32_t *)pm_contents(b_fb))[0] == 0u);
+
+            for (int b_i = 0; b_i < nb_h; b_i++) {
+                c_q4_gumbel_s1(b_i, 1, V_h, nb_h, 0, inv_t, -1.5e38f, 123, 456, 7,
+                               vf32(lg, V_h), vf32(cu_pval, nb_h), vs32(cu_pidx, nb_h), vf32(cu_psum, nb_h));
+            }
+            int32_t cu_t = -1; float cu_p = 0.0f; uint32_t cu_f = 1u;
+            c_q4_argmax_conf_s2(0, 1, V_h, nb_h, 0, EOS_ID, vf32(cu_pval, nb_h), vs32(cu_pidx, nb_h),
+                                vf32(cu_psum, nb_h), vu32(dv_ptr, 1), vs32(&cu_t, 1), vf32(&cu_p, 1), vu32(&cu_f, 1));
+            CHECK(cu_t == win_tok && cu_f == 0u);
+        }
+
+        /* Subnormal FLT_TRUE_MIN (0x00000001) > 0.0f / -0.0f on Metal 4 argmax_s1 & argmax_conf_s1 */
+        {
+            const int V_s = 1024, nb_s = 8, win_s = 613;
+            for (int i = 0; i < V_s; i++) lg[i] = (i & 1) ? -0.0f : 0.0f;
+            lg[win_s] = bits_to_f32(1u);
+
+            PmBatch b = NULL;
+            double gs = 0.0;
+            CHECK(pm_begin(&b) == PM_OK);
+            PmArg a1[6] = { p_i(1), p_i(V_s), p_i(nb_s), p_v(b_logits, V_s), p_v(b_pval, nb_s), p_v(b_pidx, nb_s) };
+            PmArg a2[8] = { p_i(1), p_i(V_s), p_i(nb_s), p_u32(EOS_ID), p_v(b_pval, nb_s), p_v(b_pidx, nb_s), p_v(b_out, 1), p_v(b_fb, 1) };
+            CHECK(pm_launch(b, k_argmax_s1, nb_s, 256, 256, a1, 6) == PM_OK);
+            pm_barrier(b);
+            CHECK(pm_launch(b, k_argmax_s2, 1, 1, 32, a2, 8) == PM_OK);
+            CHECK(pm_wait(b, &gs) == PM_OK);
+            CHECK(((uint32_t *)pm_contents(b_out))[0] == (uint32_t)win_s && ((uint32_t *)pm_contents(b_fb))[0] == 0u);
+
+            ((uint32_t *)pm_contents(b_out))[0] = 0u;
+            CHECK(pm_begin(&b) == PM_OK);
+            PmArg c1[7] = { p_i(1), p_i(V_s), p_i(nb_s), p_v(b_logits, V_s), p_v(b_pval, nb_s), p_v(b_pidx, nb_s), p_v(b_psum, nb_s) };
+            PmArg c2[12] = { p_i(1), p_i(V_s), p_i(nb_s), p_i(0), p_u32(EOS_ID),
+                             p_v(b_pval, nb_s), p_v(b_pidx, nb_s), p_v(b_psum, nb_s),
+                             p_v(b_dvocab, 1), p_v(b_out, 1), p_v(b_prob, 1), p_v(b_fb, 1) };
+            CHECK(pm_launch(b, k_conf_s1, nb_s, 256, 256, c1, 7) == PM_OK);
+            pm_barrier(b);
+            CHECK(pm_launch(b, k_conf_s2, 1, 256, 256, c2, 12) == PM_OK);
+            CHECK(pm_wait(b, &gs) == PM_OK);
+            CHECK(((uint32_t *)pm_contents(b_out))[0] == (uint32_t)win_s && ((uint32_t *)pm_contents(b_fb))[0] == 0u);
         }
     }
 

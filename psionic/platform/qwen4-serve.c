@@ -3950,6 +3950,52 @@ static int parse_request_tool_choice(const char *body, const char *body_end,
     return 0;
 }
 
+#include "qwen4-session.h"
+
+static int g_q4_weak_eos_fb = 0;
+Q4_WEAK_HOOK int qwen4_session_consume_eos_fallback(Qwen4Session *s) {
+    (void)s;
+    int v = g_q4_weak_eos_fb;
+    g_q4_weak_eos_fb = 0;
+    return v;
+}
+Q4_WEAK_HOOK void qwen4_session_record_eos_fallback(Qwen4Session *s) {
+    (void)s;
+    g_q4_weak_eos_fb = 1;
+}
+
+static inline int q4_cd_is_unmasked_logit(float v) {
+#ifdef QWEN4_HAS_COAX_BUNDLE
+    return q4_cd_logit_is_unmasked(v) != 0;
+#else
+    return isfinite(v) && v > -1.5e38f;
+#endif
+}
+
+static inline float q4_cd_adjust_logit(float v, int i, int nv, const Qwen4SampleParams *sp_cfg) {
+    if (!sp_cfg || !q4_cd_is_unmasked_logit(v)) return v;
+    if (sp_cfg->close_bias_val != 0.0f && sp_cfg->close_bias_tok == (int32_t)i && i < nv) {
+        v += sp_cfg->close_bias_val;
+    }
+    if (sp_cfg->n_neg_bias > 0 && sp_cfg->neg_bias_toks && sp_cfg->neg_bias_vals) {
+        for (int nb = 0; nb < sp_cfg->n_neg_bias; nb++) {
+            if (sp_cfg->neg_bias_toks[nb] == (int32_t)i) {
+                v += sp_cfg->neg_bias_vals[nb];
+                break;
+            }
+        }
+    }
+    if ((sp_cfg->presence_penalty != 0.0f || sp_cfg->frequency_penalty != 0.0f) &&
+        sp_cfg->n_recent_tokens > 0 && sp_cfg->recent_tokens) {
+        int cnt = 0;
+        for (int r = 0; r < sp_cfg->n_recent_tokens; r++) {
+            if (sp_cfg->recent_tokens[r] == (int32_t)i) cnt++;
+        }
+        if (cnt > 0) v -= sp_cfg->presence_penalty + sp_cfg->frequency_penalty * (float)cnt;
+    }
+    return v;
+}
+
 static int32_t sample_filtered_token(Qwen4Session *s, const Qwen4SampleParams *sp_cfg,
                                      uint64_t *rng_state, int suppress_tool_call) {
     int32_t tok_id = qwen4_sample(s, sp_cfg, rng_state);
@@ -3957,16 +4003,62 @@ static int32_t sample_filtered_token(Qwen4Session *s, const Qwen4SampleParams *s
 
     const float *lg = qwen4_logits(s);
     int n_vocab = qwen4_session_vocab_size(s);
-    if (!lg || n_vocab <= 0) return QWEN4_TOK_IM_END;
+    if (!lg || n_vocab <= 0) {
+        qwen4_session_record_eos_fallback(s);
+        return QWEN4_TOK_IM_END;
+    }
 
-    int32_t best_id = QWEN4_TOK_IM_END;
-    float best_val = -1e30f;
+    float temp = sp_cfg ? sp_cfg->temperature : 0.0f;
+    float min_p = sp_cfg ? sp_cfg->min_p : 0.0f;
+    const int has_im = (sp_cfg && sp_cfg->mask_indent && sp_cfg->space_only_mask);
+
+    int32_t best_id = -1;
+    float best_val = -3.0e38f;
     for (int i = 0; i < n_vocab; i++) {
         if (i == QWEN4_TOK_TOOL_CALL_OPEN) continue;
-        if (lg[i] > best_val) {
-            best_val = lg[i];
+        if (has_im && sp_cfg->space_only_mask[i]) continue;
+        float v = q4_cd_adjust_logit(lg[i], i, n_vocab, sp_cfg);
+        if (!q4_cd_is_unmasked_logit(v)) continue;
+        if (best_id < 0 || v > best_val) {
+            best_val = v;
             best_id = (int32_t)i;
         }
+    }
+    if (best_id < 0) {
+        qwen4_session_record_eos_fallback(s);
+        return QWEN4_TOK_IM_END;
+    }
+    if (temp <= 1e-6f || !rng_state || (sp_cfg && sp_cfg->top_k == 1)) {
+        return best_id;
+    }
+
+    float cutoff = -3.0e38f;
+    if (min_p > 0.0f && min_p < 1.0f) {
+        cutoff = best_val + temp * logf(min_p);
+    }
+    double sum = 0.0;
+    for (int i = 0; i < n_vocab; i++) {
+        if (i == QWEN4_TOK_TOOL_CALL_OPEN) continue;
+        if (has_im && sp_cfg->space_only_mask[i]) continue;
+        float v = q4_cd_adjust_logit(lg[i], i, n_vocab, sp_cfg);
+        if (!q4_cd_is_unmasked_logit(v) || v < cutoff) continue;
+        sum += exp((double)(v - best_val) / (double)temp);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) return best_id;
+
+    uint64_t x = *rng_state;
+    if (x == 0) x = 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *rng_state = x;
+    double r = ((double)((x * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0)) * sum;
+    double acc = 0.0;
+    for (int i = 0; i < n_vocab; i++) {
+        if (i == QWEN4_TOK_TOOL_CALL_OPEN) continue;
+        if (has_im && sp_cfg->space_only_mask[i]) continue;
+        float v = q4_cd_adjust_logit(lg[i], i, n_vocab, sp_cfg);
+        if (!q4_cd_is_unmasked_logit(v) || v < cutoff) continue;
+        acc += exp((double)(v - best_val) / (double)temp);
+        if (r <= acc) return (int32_t)i;
     }
     return best_id;
 }
@@ -5109,52 +5201,6 @@ static int q4_cd_advance_token(Q4ConstrainedCtx *cd, int32_t tok_id) {
         return 1;
     }
     return 0;
-}
-
-#include "qwen4-session.h"
-
-static int g_q4_weak_eos_fb = 0;
-Q4_WEAK_HOOK int qwen4_session_consume_eos_fallback(Qwen4Session *s) {
-    (void)s;
-    int v = g_q4_weak_eos_fb;
-    g_q4_weak_eos_fb = 0;
-    return v;
-}
-Q4_WEAK_HOOK void qwen4_session_record_eos_fallback(Qwen4Session *s) {
-    (void)s;
-    g_q4_weak_eos_fb = 1;
-}
-
-static inline int q4_cd_is_unmasked_logit(float v) {
-#ifdef QWEN4_HAS_COAX_BUNDLE
-    return q4_cd_logit_is_unmasked(v) != 0;
-#else
-    return isfinite(v) && v > -1.5e38f;
-#endif
-}
-
-static inline float q4_cd_adjust_logit(float v, int i, int nv, const Qwen4SampleParams *sp_cfg) {
-    if (!sp_cfg || !q4_cd_is_unmasked_logit(v)) return v;
-    if (sp_cfg->close_bias_val != 0.0f && sp_cfg->close_bias_tok == (int32_t)i && i < nv) {
-        v += sp_cfg->close_bias_val;
-    }
-    if (sp_cfg->n_neg_bias > 0 && sp_cfg->neg_bias_toks && sp_cfg->neg_bias_vals) {
-        for (int nb = 0; nb < sp_cfg->n_neg_bias; nb++) {
-            if (sp_cfg->neg_bias_toks[nb] == (int32_t)i) {
-                v += sp_cfg->neg_bias_vals[nb];
-                break;
-            }
-        }
-    }
-    if ((sp_cfg->presence_penalty != 0.0f || sp_cfg->frequency_penalty != 0.0f) &&
-        sp_cfg->n_recent_tokens > 0 && sp_cfg->recent_tokens) {
-        int cnt = 0;
-        for (int r = 0; r < sp_cfg->n_recent_tokens; r++) {
-            if (sp_cfg->recent_tokens[r] == (int32_t)i) cnt++;
-        }
-        if (cnt > 0) v -= sp_cfg->presence_penalty + sp_cfg->frequency_penalty * (float)cnt;
-    }
-    return v;
 }
 
 static int32_t q4_sample_constrained(Q4ConstrainedCtx *cd, Qwen4Session *s,
@@ -11332,6 +11378,12 @@ static void handle_inference(ServerState *sv, int fd,
                         }
                     }
                 } else if (dh_ctx.active && dh_burst_act == 2 && sp.phase == 1 && !think_close_forced) {
+                    if (stream && wire_v2) {
+                        if (send_oa_decoder_harness(fd, 2, "loop_detected", 0, "think_loop_budget_exhausted") < 0) {
+                            client_aborted = 1;
+                            break;
+                        }
+                    }
                     think_close_forced = 1;
                     saw_post_think_nl = 1;
                     forced_head = 0;
@@ -11675,8 +11727,9 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_add_json_str(&fin, req_id, strlen(req_id));
                 buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fin, ",\"store\":%s,\"output\":%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
+                buf_addf(&fin, ",\"store\":%s%s,\"output\":%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
                          (resp_ex.will_store && !sv->zdr_mode) ? "true" : "false",
+                         stop_detail_kv,
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data,
                          usage_json.data, meta_json.data, metrics_json.data);
                 q4_dh_append_json_field(&fin, &dh_ctx);
@@ -11721,8 +11774,8 @@ static void handle_inference(ServerState *sv, int fd,
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data);
                 buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
                 if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-                buf_addf(&out, ",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&out, "%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
+                         stop_detail_kv, usage_json.data, meta_json.data, metrics_json.data);
                 q4_dh_append_json_field(&out, &dh_ctx);
                 q4_exec_append_spans_field(&out, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
@@ -13631,6 +13684,9 @@ static int run_qualification_suite_ex(ServerState *sv, int full_ctx, int soak_sl
     return suite_ok ? 0 : 1;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static int run_qualification_suite(ServerState *sv, Buf *out_json) {
     return run_qualification_suite_ex(sv, sv->qualify_full_ctx, sv->qualify_soak_slots, out_json);
 }
