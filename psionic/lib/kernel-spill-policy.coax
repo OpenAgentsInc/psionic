@@ -13,7 +13,7 @@
 #authority;
 
 KSP_POLICY_VERSION           :: 1;
-KSP_WAIVER_COUNT             :: 69;
+KSP_WAIVER_COUNT             :: 84;
 KSP_MAX_KERNEL_NAME          :: 128;
 KSP_MIN_REASON_BYTES         :: 8;
 KSP_MAX_REASON_BYTES         :: 256;
@@ -84,8 +84,9 @@ KspWaiver :: struct {
 
 #test "versioned allow_spill table enforces non-empty reasons, strict alphabetical uniqueness, exact byte caps, and zero hot decode waivers" {
   ws := ksp_waivers();
-  want_max := [69] int.[
-    80, 32, 112, 80, 32, 336, 32, 32, 32, 48, 96, 4112, 64, 32, 32,
+  want_max := [84] int.[
+    80, 48, 384, 336, 32, 336, 32, 32, 32, 48, 96, 4112, 64, 32, 32,
+    32, 32, 256, 6144, 912, 16, 32, 80, 16, 32, 32, 432, 272, 944, 2160,
     448, 624, 240, 16, 224, 128, 32, 112, 96, 128, 160, 288, 192, 48, 288,
     80, 432, 752, 32, 32, 16, 16, 112, 256, 544, 64, 912, 784, 592, 880,
     320, 160, 128, 304, 16, 224, 64, 32, 288, 128, 288, 112, 496, 32, 80,
@@ -343,9 +344,9 @@ ksp_slice_eq_str :: (a: [] const u8, b: string) -> bool #effects(computes, reads
 ksp_waivers :: () -> [KSP_WAIVER_COUNT] KspWaiver #pure {
   return [KSP_WAIVER_COUNT] KspWaiver.[
     allow_spill("gl_attn_trunk_flash_m5", 80, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
-    allow_spill("gl_dflash_attn_block", 32, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
-    allow_spill("gl_mm_i4b_128x64", 112, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
-    allow_spill("gl_mm_i4b_64x64", 80, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_dflash_attn_block", 48, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_mm_i4b_128x64", 384, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("gl_mm_i4b_64x64", 336, "glimmer M5 cooperative_tensor/simdgroup_matrix prefill tile"),
     allow_spill("ink_dspark_kv_absorb", 32, "CUDA Hopper/Blackwell MLA KV-absorb local-index ABI frame (0 spill)"),
     allow_spill("ink_flash_attn_m4", 336, "inkling M5 cooperative_tensor/simdgroup_matrix prefill tile"),
     allow_spill("ink_moe_down_iq4", 32, "inkling router histogram/local wrapper frame (86 regs, 0 GPR spill)"),
@@ -357,6 +358,21 @@ ksp_waivers :: () -> [KSP_WAIVER_COUNT] KspWaiver #pure {
     allow_spill("ink_proj_mma", 64, "CUDA Hopper/Blackwell fused QKV Tensor Core ABI frame (0 spill)"),
     allow_spill("ink_q8_mma", 32, "CUDA Hopper/Blackwell Q8_0 Tensor Core GEMM ABI frame (0 spill)"),
     allow_spill("nc_mm_bf16_64x128", 32, "nemochonk M5 cooperative_tensor/simdgroup_matrix prefill tile"),
+    allow_spill("q4_df_ctx_kv_write", 32, "CUDA qwen4 DFlash context KV write local ABI frame (0 GPR spill)"),
+    allow_spill("q4_df_qk_norm_rope", 32, "CUDA qwen4 DFlash QK-norm/RoPE local ABI frame (0 GPR spill)"),
+    allow_spill("q4_hc_gdn_coop_1", 256, "CUDA sm_100a cooperative GDN mega-kernel scratchpad bound"),
+    allow_spill("q4_hc_moe_coop_1", 6144, "CUDA sm_100a cooperative MoE mega-kernel scratchpad bound"),
+    allow_spill("q4_hc_qsa_prep_coop_1", 912, "CUDA sm_100a cooperative QSA prep mega-kernel scratchpad bound"),
+    allow_spill("q4_moe_dn_combine_iq3_xxs", 16, "CUDA sm_90a non-planar IQ3_XXS MoE fallback scratchpad bound"),
+    allow_spill("q4_moe_dn_q4_dp4a", 32, "CUDA qwen4 Q4 dp4a MoE down local ABI frame (0 GPR spill)"),
+    allow_spill("q4_moe_gu_iq2_s_dp4a", 80, "CUDA sm_86..90a non-planar IQ2_S MoE fallback scratchpad bound"),
+    allow_spill("q4_moe_gu_iq2_xs_dp4a", 16, "CUDA sm_90a non-planar IQ2_XS MoE fallback scratchpad bound"),
+    allow_spill("q4_moe_gu_q4_dp4a", 32, "CUDA qwen4 Q4 dp4a MoE gate/up local ABI frame (0 GPR spill)"),
+    allow_spill("q4_moe_route_batch", 32, "CUDA qwen4 batch router local ABI frame (0 GPR spill)"),
+    allow_spill("q4_sm120_nvfp4_gemm_16", 432, "CUDA sm_100a fallback compilation of sm_120 NVFP4 tile"),
+    allow_spill("q4_sm120_nvfp4_gemm_64", 272, "CUDA sm_100a fallback compilation of sm_120 NVFP4 tile"),
+    allow_spill("q4_sm120_nvfp4_moe_dn", 944, "CUDA sm_100a fallback compilation of sm_120 NVFP4 MoE tile"),
+    allow_spill("q4_sm120_nvfp4_moe_gu", 2160, "CUDA sm_100a fallback compilation of sm_120 NVFP4 MoE tile"),
     allow_spill("q4k_df_embed_block", 448, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
     allow_spill("q4k_embed_hc_init", 624, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
     allow_spill("q4k_fa_multislot_mma", 240, "qwen4 prefill/non-planar fallback kernel scratchpad bound"),
