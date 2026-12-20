@@ -1,0 +1,389 @@
+// Sidecar steady-state `#boundary;` syscall capability manifest & `#authority;`
+// confinement admission policy for `psionic-{qwen4,glimmer,inkling,decision,nemochonk}-serve`
+// (`OpenAgentsInc/psionic#1292` / `PBD-08`, paired with `OpenAgentsInc/coax#32`).
+//
+// Kept strictly separate from pure-verifier TCB modules (`constrained-decode.coax`,
+// `gguf-admit.coax`, `tensor-manifest*.coax`, `cache-security.coax`, and
+// `kernel-spill-policy.coax`), which maintain `foreign_count == 0`.
+#boundary;
+#authority;
+
+// ---- Steady-state post-init host capability declarations (`#syscalls(...)`) ----
+//
+// Phase 1 (Init) maps weights, warms `PSKCACH1` binary kernel caches, initializes
+// Metal 4 / CUDA / TPU contexts, starts parent-watch, and `bind()`+`listen()`s on
+// `127.0.0.1:<port>`. Phase 2 (Lockdown) installs the compiler-emitted Landlock +
+// `seccomp-bpf` (`linux-x86_64`, `linux-aarch64`) or Seatbelt (`darwin-arm64`)
+// profile derived from the transitive closure below:
+//   - ZERO `execve`, `execveat`, `posix_spawn`, `fork`, `vfork`, `ptrace`, `kill`, `tkill`
+//   - ZERO `socket`, `socketpair`, `bind`, `listen`, `connect` (no new/outbound sockets)
+//   - Bounded `KERNEL_CACHE_DIR` RW syscalls confined by Landlock / Seatbelt strictly
+//     to admitted cache directories (`MODEL_DIR` remains strictly read-only, and
+//     `PROT_EXEC` remains blocked on `mmap`/`mprotect`).
+
+ps_sb_cap_model_ro :: ()
+  #foreign
+  #effects(foreign, io, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    open, openat, openat2,
+    pread64, pread, readv, preadv,
+    stat, lstat, fstatat, fstatat64, statx,
+    access, faccessat, readlink, readlinkat, getdents64, getcwd
+  );
+
+ps_sb_cap_gpu_vm :: ()
+  #foreign
+  #effects(foreign, io, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    ioctl, fcntl,
+    mmap, mprotect, mremap, mlock, munlock,
+    dup, dup2, dup3
+  );
+
+ps_sb_cap_loopback_http :: ()
+  #foreign
+  #effects(foreign, io, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    accept, accept4,
+    recvfrom, recvmsg, sendto, sendmsg,
+    setsockopt, getsockopt, getsockname, getpeername, shutdown
+  );
+
+ps_sb_cap_event_runtime :: ()
+  #foreign
+  #effects(foreign, io, clock, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    poll, ppoll, select, pselect6,
+    epoll_create1, epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2,
+    kqueue, kevent, kevent64, kevent_qos, kevent_id,
+    pipe, pipe2, eventfd2, timerfd_create, timerfd_settime, timerfd_gettime,
+    nanosleep, clock_nanosleep, futex_waitv,
+    getrandom, getentropy,
+    rt_sigaction, sigaction, sched_getaffinity,
+    getrlimit, prlimit64, uname, sysinfo, proc_info,
+    geteuid, getuid, getegid, getgid
+  );
+
+ps_sb_cap_worker_threads :: ()
+  #foreign
+  #effects(foreign, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    clone, clone3,
+    bsdthread_create, bsdthread_register, workq_open,
+    arch_prctl
+  );
+
+ps_sb_cap_cache_rw :: ()
+  #foreign
+  #effects(foreign, io, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    pwrite64, pwritev,
+    mkdir, mkdirat, rename, renameat, renameat2, unlink, unlinkat,
+    fsync, fdatasync, ftruncate, flock
+  );
+
+ps_sb_cap_confinement_init :: ()
+  #foreign
+  #effects(foreign, reads, writes)
+  #stack_bound(4096)
+  #syscalls(
+    prctl, seccomp,
+    landlock_create_ruleset, landlock_add_rule, landlock_restrict_self,
+    __mac_syscall
+  );
+
+ps_serve_steady_state_boundary :: (probe_only: bool) -> bool #export_c #effects(all) #stack_bound(32768) {
+  if !probe_only { // mutant: equivalent (static #foreign capability anchor; invoking unlinked OS syscall stubs inside the pure Coax check evaluator traps by design)
+    ps_sb_cap_model_ro(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_gpu_vm(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_loopback_http(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_event_runtime(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_worker_threads(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_cache_rw(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+    ps_sb_cap_confinement_init(); // mutant: equivalent (static #foreign reachability edge for coax.trust.v1 & --emit-sandbox)
+  }
+  return probe_only;
+}
+
+// ---- `#authority;` Path, Digest & Trap-Errno Admission Policies ----
+
+PS_SB_ERRNO_EPERM  :: cast(s32) 1;
+PS_SB_ERRNO_EACCES :: cast(s32) 13;
+
+ps_sb_trim_trailing_slashes :: (p: string) -> string #effects(reads, traps) #stack_bound(2048) {
+  end := p.count;
+  while end > 1 && p[end - 1] == '/' {
+    end -= 1;
+  }
+  return p[0..<end];
+}
+
+ps_sb_has_nul_or_dotdot :: (p: string) -> bool #effects(reads, traps) #stack_bound(2048) {
+  n := p.count;
+  for i: 0..<n {
+    if p[i] == 0 { return true; }
+    at_seg_start := i == 0 || p[i - 1] == '/';
+    if at_seg_start && p[i] == '.' && i + 1 < n && p[i + 1] == '.' {
+      if i + 2 == n || p[i + 2] == '/' {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ps_sb_has_subpath_prefix :: (full: string, prefix: string) -> bool #effects(reads, traps) #stack_bound(2048) {
+  if prefix.count == 0 || full.count < prefix.count { return false; }
+  for i: 0..<prefix.count {
+    if full[i] != prefix[i] { return false; }
+  }
+  return full.count == prefix.count || full[prefix.count] == '/';
+}
+
+ps_sb_contains_ascii :: (hay: string, needle: string) -> bool #effects(reads, traps) #stack_bound(2048) {
+  if needle.count == 0 || hay.count < needle.count { return false; }
+  limit := hay.count - needle.count + 1;
+  for i: 0..<limit {
+    matched := true;
+    for j: 0..<needle.count {
+      if hay[i + j] != needle[j] {
+        matched = false;
+        break;
+      }
+    }
+    if matched { return true; }
+  }
+  return false;
+}
+
+// Broad multi-user / scratch parent directories that must NEVER be admitted as
+// whole-directory subpaths when a model file lives directly inside them.
+ps_sb_is_broad_dir :: (dir: string, home: string) -> bool #export_c #effects(reads, traps) #stack_bound(4096) {
+  if dir.count == 0 || dir[0] != '/' { return true; } // mutant: equivalent (for count==1, dir is either "/" which returns true below or non-'/' which returns true via dir[0] != '/')
+  d := ps_sb_trim_trailing_slashes(dir);
+  if d == "/" || d == "/tmp" || d == "/private/tmp" ||
+     d == "/var" || d == "/private/var" ||
+     d == "/var/tmp" || d == "/private/var/tmp" ||
+     d == "/Users" || d == "/home" ||
+     d == "/etc" || d == "/private/etc" ||
+     d == "/proc" || d == "/sys" || d == "/dev" {
+    return true;
+  }
+  if d == ps_sb_trim_trailing_slashes(home) { return true; }
+  return false;
+}
+
+// Sensitive credential / process-memory paths that must NEVER be admitted into
+// Landlock or Seatbelt model/cache allowances.
+ps_sb_is_sensitive_path :: (path: string, home: string) -> bool #export_c #effects(reads, traps) #stack_bound(4096) {
+  if path.count == 0 || path[0] != '/' { return true; }
+  if ps_sb_has_nul_or_dotdot(path) { return true; }
+  p := ps_sb_trim_trailing_slashes(path);
+  if ps_sb_contains_ascii(p, "/proc/self/mem") || ps_sb_contains_ascii(p, "/proc/thread-self/mem") {
+    return true;
+  }
+  if ps_sb_contains_ascii(p, "/.ssh") || ps_sb_contains_ascii(p, "/.aws") ||
+     ps_sb_contains_ascii(p, "/.gnupg") || ps_sb_contains_ascii(p, "/.kube") ||
+     ps_sb_contains_ascii(p, "/.docker") || ps_sb_contains_ascii(p, "/.netrc") ||
+     ps_sb_contains_ascii(p, "/.npmrc") || ps_sb_contains_ascii(p, "/.pypirc") ||
+     ps_sb_contains_ascii(p, "/.cargo/credentials") {
+    return true;
+  }
+  if ps_sb_contains_ascii(p, "/.openagents/") && ps_sb_contains_ascii(p, "/credentials") {
+    return true;
+  }
+  if home.count > 1 && p == ps_sb_trim_trailing_slashes(home) {
+    return true;
+  }
+  return false;
+}
+
+ps_sb_admit_model_dir :: (model_dir: string, home: string) -> bool #export_c #effects(reads, traps) #stack_bound(8192) {
+  if ps_sb_is_broad_dir(model_dir, home) { return false; }
+  if ps_sb_is_sensitive_path(model_dir, home) { return false; }
+  return true;
+}
+
+ps_sb_admit_cache_dir :: (cache_dir: string, home: string) -> bool #export_c #effects(reads, traps) #stack_bound(8192) {
+  if ps_sb_is_broad_dir(cache_dir, home) { return false; }
+  if ps_sb_is_sensitive_path(cache_dir, home) { return false; }
+  return true;
+}
+
+ps_sb_admit_hex64 :: (sha: string) -> bool #export_c #effects(reads, traps) #stack_bound(2048) {
+  if sha.count != 64 { return false; }
+  for i: 0..<64 {
+    c := sha[i];
+    is_num := c >= '0' && c <= '9';
+    is_hex := c >= 'a' && c <= 'f';
+    if !is_num && !is_hex { return false; }
+  }
+  return true;
+}
+
+ps_sb_admit_mechanism :: (mech: string) -> bool #export_c #effects(reads) #stack_bound(2048) {
+  return mech == "seatbelt" || mech == "landlock+seccomp-bpf" || mech == "seccomp-bpf";
+}
+
+ps_sb_admit_trap_denial :: (denied: bool, err_no: s32) -> bool #export_c #pure #stack_bound(2048) {
+  if !denied { return false; }
+  return err_no == PS_SB_ERRNO_EPERM || err_no == PS_SB_ERRNO_EACCES;
+}
+
+// ---- Exhaustive `#authority;` Checks ----
+
+#test "steady-state boundary probe anchor" {
+  #assert ps_serve_steady_state_boundary(true);
+}
+
+#test "dotdot and NUL scanner covers segment starts, ends, single dots, and leading NUL" {
+  #assert !ps_sb_has_nul_or_dotdot("");
+  #assert !ps_sb_has_nul_or_dotdot("/");
+  #assert !ps_sb_has_nul_or_dotdot(".");
+  #assert !ps_sb_has_nul_or_dotdot("/.");
+  #assert !ps_sb_has_nul_or_dotdot("/models/.");
+  #assert !ps_sb_has_nul_or_dotdot("/models/a.");
+  #assert !ps_sb_has_nul_or_dotdot("/models/.a");
+  #assert !ps_sb_has_nul_or_dotdot("/models/..hidden");
+  #assert !ps_sb_has_nul_or_dotdot("/models/a..b/c");
+  #assert !ps_sb_has_nul_or_dotdot("/ .. /x");
+  #assert ps_sb_has_nul_or_dotdot("..");
+  #assert ps_sb_has_nul_or_dotdot("../models");
+  #assert ps_sb_has_nul_or_dotdot("/..");
+  #assert ps_sb_has_nul_or_dotdot("/../models");
+  #assert ps_sb_has_nul_or_dotdot("/models/..");
+  #assert ps_sb_has_nul_or_dotdot("/models/../secret");
+
+  nul0 := [2] u8.[0, 'a'];
+  nul4 := [8] u8.['/', 'm', 'o', 'd', 0, 'a', 'b', 'c'];
+  #assert ps_sb_has_nul_or_dotdot(cast(string) nul0[..]);
+  #assert ps_sb_has_nul_or_dotdot(cast(string) nul4[..]);
+}
+
+#test "broad and sensitive directory classification rejects unsafe roots and credential paths" {
+  home := "/Users/alice";
+  #assert ps_sb_is_broad_dir("", home);
+  #assert ps_sb_is_broad_dir("a", home);
+  #assert ps_sb_is_broad_dir("relative/models", home);
+  #assert ps_sb_is_broad_dir("/", home);
+  #assert ps_sb_is_broad_dir("///", home);
+  #assert ps_sb_is_broad_dir("/tmp", home);
+  #assert ps_sb_is_broad_dir("/tmp/", home);
+  #assert ps_sb_is_broad_dir("/private/tmp", home);
+  #assert ps_sb_is_broad_dir("/var", home);
+  #assert ps_sb_is_broad_dir("/private/var", home);
+  #assert ps_sb_is_broad_dir("/var/tmp", home);
+  #assert ps_sb_is_broad_dir("/private/var/tmp", home);
+  #assert ps_sb_is_broad_dir("/Users", home);
+  #assert ps_sb_is_broad_dir("/home", home);
+  #assert ps_sb_is_broad_dir("/etc", home);
+  #assert ps_sb_is_broad_dir("/private/etc", home);
+  #assert ps_sb_is_broad_dir("/proc", home);
+  #assert ps_sb_is_broad_dir("/sys", home);
+  #assert ps_sb_is_broad_dir("/dev", home);
+  #assert ps_sb_is_broad_dir("/Users/alice", home);
+  #assert ps_sb_is_broad_dir("/Users/alice/", "/Users/alice///");
+  #assert !ps_sb_is_broad_dir("/m", home);
+  #assert !ps_sb_is_broad_dir("/Users/alice/.openagents/models/qwen4", home);
+  #assert !ps_sb_is_broad_dir("/tmp/psionic-test-1234/models", "");
+
+  #assert ps_sb_is_sensitive_path("", home);
+  #assert ps_sb_is_sensitive_path("a", home);
+  #assert ps_sb_is_sensitive_path("models/qwen4", home);
+  #assert !ps_sb_is_sensitive_path("/", home);
+  #assert !ps_sb_is_sensitive_path("/", "/");
+  #assert ps_sb_is_sensitive_path("/h", "/h");
+  #assert !ps_sb_is_sensitive_path("/h/models", "/h");
+  #assert ps_sb_is_sensitive_path("/Users/alice/../bob/models", home);
+  #assert ps_sb_is_sensitive_path("/models/..", home);
+  #assert ps_sb_is_sensitive_path("/../models", home);
+  #assert ps_sb_is_sensitive_path("/proc/self/mem", home);
+  #assert ps_sb_is_sensitive_path("/proc/thread-self/mem", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.ssh", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.ssh/id_ed25519", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.aws/credentials", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.gnupg", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.kube/config", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.docker/config.json", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.netrc", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.npmrc", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.pypirc", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.cargo/credentials.toml", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice/.openagents/psionic-code/credentials.json", home);
+  #assert !ps_sb_is_sensitive_path("/Users/alice/.openagents/cache/psionic-kernels", home);
+  #assert ps_sb_is_sensitive_path("/Users/alice", home);
+  #assert !ps_sb_is_sensitive_path("/Users/alice", "relative");
+
+  nul_buf := [8] u8.['/', 'm', 'o', 'd', 0, 'a', 'b', 'c'];
+  #assert ps_sb_is_sensitive_path(cast(string) nul_buf[..], home);
+
+  #assert ps_sb_admit_model_dir("/Users/alice/.openagents/models/qwen4", home);
+  #assert ps_sb_admit_model_dir("/Users/alice/.openagents/models/qwen4/", home);
+  #assert !ps_sb_admit_model_dir("/tmp", home);
+  #assert !ps_sb_admit_model_dir("/Users/alice/.ssh", home);
+
+  #assert ps_sb_admit_cache_dir("/Users/alice/.openagents/cache/psionic-kernels", home);
+  #assert ps_sb_admit_cache_dir("/tmp/psionic-kcache-99", home);
+  #assert !ps_sb_admit_cache_dir("/Users/alice", home);
+  #assert !ps_sb_admit_cache_dir("/Users/alice/.openagents/desktop/credentials", home);
+  #assert !ps_sb_admit_cache_dir("/proc/self/mem", home);
+}
+
+#test "subpath and ascii substring helpers handle exact boundaries" {
+  #assert !ps_sb_has_subpath_prefix("/abc", "");
+  #assert !ps_sb_has_subpath_prefix("a", "/a");
+  #assert !ps_sb_has_subpath_prefix("xa", "/");
+  #assert !ps_sb_has_subpath_prefix("xabc", "/abc");
+  #assert ps_sb_has_subpath_prefix("/", "/");
+  #assert !ps_sb_has_subpath_prefix("/ab", "/abc");
+  #assert !ps_sb_has_subpath_prefix("/xbc", "/abc");
+  #assert !ps_sb_has_subpath_prefix("/axc", "/abc");
+  #assert ps_sb_has_subpath_prefix("/abc", "/abc");
+  #assert ps_sb_has_subpath_prefix("/abc/def", "/abc");
+  #assert !ps_sb_has_subpath_prefix("/abcdef", "/abc");
+
+  #assert !ps_sb_contains_ascii("abc", "");
+  #assert ps_sb_contains_ascii("a", "a");
+  #assert !ps_sb_contains_ascii("b", "a");
+  #assert !ps_sb_contains_ascii("ab", "abc");
+  #assert ps_sb_contains_ascii("abc", "abc");
+  #assert ps_sb_contains_ascii("xxabc", "abc");
+  #assert ps_sb_contains_ascii("abcxx", "abc");
+  #assert !ps_sb_contains_ascii("abxbc", "abc");
+  #assert !ps_sb_contains_ascii("abab", "abc");
+}
+
+#test "trust manifest hex64, mechanism, and kernel trap errno admission" {
+  valid_sha := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  #assert ps_sb_admit_hex64(valid_sha);
+  #assert !ps_sb_admit_hex64("");
+  #assert !ps_sb_admit_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde");
+  #assert !ps_sb_admit_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0");
+  #assert !ps_sb_admit_hex64("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef");
+  #assert !ps_sb_admit_hex64("/123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  #assert !ps_sb_admit_hex64(":123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  #assert !ps_sb_admit_hex64("`123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  #assert !ps_sb_admit_hex64("g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+  #assert ps_sb_admit_mechanism("seatbelt");
+  #assert ps_sb_admit_mechanism("landlock+seccomp-bpf");
+  #assert ps_sb_admit_mechanism("seccomp-bpf");
+  #assert !ps_sb_admit_mechanism("");
+  #assert !ps_sb_admit_mechanism("none");
+  #assert !ps_sb_admit_mechanism("unsupported");
+
+  #assert ps_sb_admit_trap_denial(true, 1);
+  #assert ps_sb_admit_trap_denial(true, 13);
+  #assert !ps_sb_admit_trap_denial(false, 1);
+  #assert !ps_sb_admit_trap_denial(false, 13);
+  #assert !ps_sb_admit_trap_denial(true, 0);
+  #assert !ps_sb_admit_trap_denial(true, 2);
+  #assert !ps_sb_admit_trap_denial(true, 12);
+  #assert !ps_sb_admit_trap_denial(true, 14);
+}

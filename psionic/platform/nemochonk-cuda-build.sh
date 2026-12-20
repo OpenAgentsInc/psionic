@@ -55,8 +55,8 @@ out="${1:-$repo/psionic/build-nemochonk}"
 mkdir -p "$out/obj"
 
 if [[ "$coax" == "skip" ]]; then
-  [[ -s "$out/nemochonk-kernels-cuda.cu" && -s "$out/obj/nemochonk-config-gen.c" && -s "$out/obj/nemochonk-config-gen.h" ]] || {
-    echo "nemochonk-cuda-build.sh: COAX=skip requires pre-emitted $out/nemochonk-kernels-cuda.cu and $out/obj/nemochonk-config-gen.{c,h}" >&2
+  [[ -s "$out/nemochonk-kernels-cuda.cu" && -s "$out/obj/nemochonk-config-gen.c" && -s "$out/obj/nemochonk-config-gen.h" && -s "$out/obj/serve-boundary.c" && -s "$out/obj/serve-boundary.h" && -s "$out/psionic-nemochonk-serve.seccomp.h" ]] || {
+    echo "nemochonk-cuda-build.sh: COAX=skip requires pre-emitted $out/nemochonk-kernels-cuda.cu, $out/obj/{nemochonk-config-gen,serve-boundary}.{c,h}, and $out/psionic-nemochonk-serve.seccomp.h" >&2
     exit 1
   }
 else
@@ -76,7 +76,9 @@ else
   pids=()
   psionic_coax_emit "$out/nemochonk-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/nemochonk/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/nemochonk-kernels-cuda.cu" & pids+=($!)
   psionic_coax_emit "$out/nemochonk-config.notes.jsonl" "$coax" c "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/nemochonk-config-gen.h" > "$out/obj/nemochonk-config-gen.c" & pids+=($!)
-  psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- "$repo/psionic/lib/nemochonk/config.coax" & pids+=($!)
+  psionic_coax_sandbox "$out" "psionic-nemochonk-serve" "$coax" "${coax_pkg[@]}" --library -- \
+    "$repo/psionic/lib/nemochonk/config.coax" \
+    "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
   for p in "${pids[@]}"; do wait "$p"; done
 fi
 
@@ -100,14 +102,15 @@ fi
 
 pids=()
 "$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/nemochonk-config-gen.c" -o "$out/obj/nemochonk-config.o" & pids+=($!)
+"$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-cuda.o" & pids+=($!)
-"$cxx" "${cxxflags[@]}" -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
+"$cxx" "${cxxflags[@]}" -I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-nemochonk-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -c "$here/nemochonk-cuda.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
-"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/parent-watch.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+"$cxx" -O3 "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-cuda.o" "$out/obj/nemochonk-config.o" "$out/obj/serve-boundary.o" "$out/obj/parent-watch.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
   "${compat_ldflags[@]}" -ldl -lpthread -lm -o "$out/psionic-nemochonk-serve"
 
 ptx_bundle="${PTX_BUNDLE:-auto}"

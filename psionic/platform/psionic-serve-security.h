@@ -822,6 +822,703 @@ PSIONIC_SEC_UNUSED static int psionic_format_residency_fields_json(char *out, si
                     gpu_b, anon_b, peak_b);
 }
 
+/* ============================================================================
+   PBD-08 (`psionic#1292` + `coax#32`): Compiler-Generated Post-Weight-Load
+   Kernel Self-Confinement (Landlock + seccomp-bpf / Seatbelt) & Attestation
+   ============================================================================ */
+
+PSIONIC_SEC_UNUSED static int psionic_cache_timeout_fallbacks_count_(void) {
+#if defined(__APPLE__) || defined(__linux__)
+    typedef int (*ps_cache_fb_fn)(void);
+    static pthread_mutex_t s_fb_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int s_probed = 0;
+    static ps_cache_fb_fn s_pm = NULL;
+    static ps_cache_fb_fn s_pc = NULL;
+    static ps_cache_fb_fn s_pt = NULL;
+    pthread_mutex_lock(&s_fb_mu);
+    if (!s_probed) {
+        s_probed = 1;
+        void *self_h = dlopen(NULL, RTLD_LAZY);
+        if (self_h) {
+            s_pm = (ps_cache_fb_fn)dlsym(self_h, "pm_cache_timeout_fallbacks");
+            s_pc = (ps_cache_fb_fn)dlsym(self_h, "pc_cache_timeout_fallbacks");
+            s_pt = (ps_cache_fb_fn)dlsym(self_h, "pt_cache_timeout_fallbacks");
+        }
+    }
+    ps_cache_fb_fn f_pm = s_pm, f_pc = s_pc, f_pt = s_pt;
+    pthread_mutex_unlock(&s_fb_mu);
+    int total = 0;
+    if (f_pm) total += f_pm();
+    if (f_pc) total += f_pc();
+    if (f_pt) total += f_pt();
+    return total >= 0 ? total : 0;
+#else
+    return 0;
+#endif
+}
+
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+#include "serve-boundary.h"
+#endif
+
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+#include <limits.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include "parent-watch.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include PSIONIC_SANDBOX_HEADER
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+typedef struct {
+    int  confined;
+    char mechanism[32];
+    char trust_manifest_sha256[65];
+} PsionicSandboxState;
+
+PSIONIC_SEC_UNUSED static PsionicSandboxState *psionic_sandbox_state_ptr(void) {
+    static PsionicSandboxState s_sb = {
+        0,
+        "none",
+#ifdef COAX_SANDBOX_TRUST_MANIFEST_SHA256
+        COAX_SANDBOX_TRUST_MANIFEST_SHA256
+#else
+        ""
+#endif
+    };
+    return &s_sb;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_sandbox_is_confined(void) {
+    const PsionicSandboxState *st = psionic_sandbox_state_ptr();
+    return psionic_atomic_load_i32(&st->confined) != 0 ? 1 : 0;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_format_sandbox_field_json(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    const PsionicSandboxState *st = psionic_sandbox_state_ptr();
+    int conf = psionic_atomic_load_i32(&st->confined) != 0 ? 1 : 0;
+    const char *mech = st->mechanism[0] ? st->mechanism : "none";
+    if (st->trust_manifest_sha256[0]) {
+        return snprintf(out, cap,
+                        ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":\"%s\"}",
+                        conf ? "true" : "false", mech, st->trust_manifest_sha256);
+    }
+    return snprintf(out, cap,
+                    ",\"sandbox\":{\"confined\":%s,\"mechanism\":\"%s\",\"trust_manifest_sha256\":null}",
+                    conf ? "true" : "false", mech);
+}
+
+PSIONIC_SEC_UNUSED static int psionic_sandbox_has_trap_flag(int argc, char **argv) {
+    if (!argv) return 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--test-confinement-trap") == 0) return 1;
+    }
+    return 0;
+}
+
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+
+PSIONIC_SEC_UNUSED static int psionic_sb_admit_dir_(const char *dir_str, const char *home_str, int is_cache) {
+    if (!dir_str || !dir_str[0]) return 0;
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+    const char *h = home_str ? home_str : "";
+    coax_string c_dir  = { dir_str, (int64_t)strlen(dir_str) };
+    coax_string c_home = { h, (int64_t)strlen(h) };
+    return is_cache ? (ps_sb_admit_cache_dir(c_dir, c_home) ? 1 : 0)
+                    : (ps_sb_admit_model_dir(c_dir, c_home) ? 1 : 0);
+#else
+    (void)is_cache;
+    if (dir_str[0] != '/' || strcmp(dir_str, "/") == 0 ||
+        strcmp(dir_str, "/tmp") == 0 || strcmp(dir_str, "/private/tmp") == 0 ||
+        strstr(dir_str, "/proc/self/mem") != NULL || strstr(dir_str, "/.ssh") != NULL) {
+        return 0;
+    }
+    if (home_str && home_str[0] && strcmp(dir_str, home_str) == 0) return 0;
+    return 1;
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int psionic_sb_path_is_sensitive_(const char *path_str, const char *home_str) {
+    if (!path_str || !path_str[0]) return 1;
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+    const char *h = home_str ? home_str : "";
+    coax_string c_p = { path_str, (int64_t)strlen(path_str) };
+    coax_string c_h = { h, (int64_t)strlen(h) };
+    return ps_sb_is_sensitive_path(c_p, c_h) ? 1 : 0;
+#else
+    (void)home_str;
+    return (path_str[0] != '/' || strstr(path_str, "/proc/self/mem") != NULL || strstr(path_str, "/.ssh") != NULL) ? 1 : 0;
+#endif
+}
+
+PSIONIC_SEC_UNUSED static int psionic_sb_admit_trap_errno_(int denied, int err_no) {
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+    return ps_sb_admit_trap_denial(denied ? 1 : 0, (int32_t)err_no) ? 1 : 0;
+#else
+    return (denied && (err_no == EPERM || err_no == EACCES)) ? 1 : 0;
+#endif
+}
+
+/* Splits a resolved model path into either an admitted directory subpath (`out_dir`)
+   or a single literal file (`out_file`) when the parent directory is broad (`/tmp`, `$HOME`). */
+PSIONIC_SEC_UNUSED static int psionic_sb_classify_ro_target_(const char *raw_path,
+                                                             const char *home_real,
+                                                             char out_dir[PATH_MAX],
+                                                             char out_file[PATH_MAX]) {
+    out_dir[0] = '\0';
+    out_file[0] = '\0';
+    if (!raw_path || !raw_path[0]) return 0;
+
+    char resolved[PATH_MAX];
+    if (!realpath(raw_path, resolved)) {
+        if (raw_path[0] != '/' || strlen(raw_path) >= PATH_MAX) return -1;
+        memcpy(resolved, raw_path, strlen(raw_path) + 1u);
+    }
+    if (psionic_sb_path_is_sensitive_(resolved, home_real)) return -1;
+
+    struct stat st;
+    if (stat(resolved, &st) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        if (!psionic_sb_admit_dir_(resolved, home_real, 0)) return -1;
+        memcpy(out_dir, resolved, strlen(resolved) + 1u);
+        return 0;
+    }
+
+    /* Regular file: prefer admitting its containing model directory when non-broad so
+       sharded Safetensors / tokenizer.json / .psig files stay accessible; fall back to
+       exact single-file admission when placed directly inside /tmp or $HOME. */
+    const char *slash = strrchr(resolved, '/');
+    if (!slash) return -1;
+    char parent[PATH_MAX];
+    if (slash == resolved) {
+        memcpy(parent, "/", 2u);
+    } else {
+        size_t plen = (size_t)(slash - resolved);
+        memcpy(parent, resolved, plen);
+        parent[plen] = '\0';
+    }
+    if (psionic_sb_admit_dir_(parent, home_real, 0)) {
+        memcpy(out_dir, parent, strlen(parent) + 1u);
+    } else {
+        memcpy(out_file, resolved, strlen(resolved) + 1u);
+    }
+    return 0;
+}
+
+#if defined(__linux__)
+/* Landlock directory vs regular-file access bitmasks (`<linux/landlock.h>` ABI v1..v3):
+   - Directories accept EXECUTE(0) | READ_FILE(2) | READ_DIR(3).
+   - Non-directory files accept ONLY EXECUTE(0) | WRITE_FILE(1) | READ_FILE(2) | TRUNCATE(14)
+     (passing READ_DIR on a regular file like `/proc/self/statm` fails with `EINVAL`). */
+#define PSIONIC_LL_DIR_RO_MASK  ((1ULL << 0) | (1ULL << 2) | (1ULL << 3))
+#define PSIONIC_LL_FILE_RO_MASK (1ULL << 2)
+#define PSIONIC_LL_DIR_RW_MASK  ((1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 7) | (1ULL << 8) | (1ULL << 12) | (1ULL << 13) | (1ULL << 14))
+
+PSIONIC_SEC_UNUSED static int psionic_linux_landlock_add_path_(int rfd,
+                                                               uint64_t handled,
+                                                               const char *path,
+                                                               int want_rw,
+                                                               int must_succeed) {
+    if (!path || !path[0]) return 0;
+    if (coax_landlock_path_forbidden_(path)) { errno = EPERM; return -1; }
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return must_succeed ? -1 : 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return must_succeed ? -1 : 0;
+    }
+    uint64_t access_bits = 0;
+    if (S_ISDIR(st.st_mode)) {
+        access_bits = (want_rw ? PSIONIC_LL_DIR_RW_MASK : PSIONIC_LL_DIR_RO_MASK) & handled;
+    } else {
+        access_bits = (want_rw ? ((1ULL << 1) | (1ULL << 2) | (1ULL << 14)) : PSIONIC_LL_FILE_RO_MASK) & handled;
+    }
+    struct coax_landlock_path_beneath_attr pb = { access_bits, fd };
+    long rc = syscall(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return (rc == 0) ? 0 : -1;
+}
+#endif
+
+PSIONIC_SEC_UNUSED static int psionic_sandbox_enter_sidecar(const char *primary_model_path,
+                                                            const char *aux_model_path,
+                                                            const char *explicit_cache_dir,
+                                                            char *err_buf,
+                                                            size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (psionic_sandbox_is_confined()) return 0;
+
+    const char *sha = coax_sandbox_trust_sha256();
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+    {
+        coax_string c_sha = { sha ? sha : "", (int64_t)(sha ? strlen(sha) : 0) };
+        if (!sha || !ps_sb_admit_hex64(c_sha)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid coax.trust.v1 digest in sandbox header");
+            return -1;
+        }
+    }
+#endif
+
+    const char *home_env = getenv("HOME");
+    char home_real[PATH_MAX];
+    home_real[0] = '\0';
+    if (home_env && home_env[0]) {
+        if (!realpath(home_env, home_real) && strlen(home_env) < PATH_MAX) {
+            memcpy(home_real, home_env, strlen(home_env) + 1u);
+        }
+    }
+
+    char model_dir[PATH_MAX], model_file[PATH_MAX];
+    if (psionic_sb_classify_ro_target_(primary_model_path, home_real, model_dir, model_file) != 0) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "refused unsafe or missing model path '%s' for confinement",
+                     primary_model_path ? primary_model_path : "");
+        }
+        return -1;
+    }
+
+    char aux_dir[PATH_MAX], aux_file[PATH_MAX];
+    aux_dir[0] = '\0';
+    aux_file[0] = '\0';
+    if (aux_model_path && aux_model_path[0] && strcmp(aux_model_path, "0") != 0) {
+        if (psionic_sb_classify_ro_target_(aux_model_path, home_real, aux_dir, aux_file) != 0) {
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap, "refused unsafe auxiliary model path '%s' for confinement", aux_model_path);
+            }
+            return -1;
+        }
+        if (aux_dir[0] && model_dir[0] && strcmp(aux_dir, model_dir) == 0) aux_dir[0] = '\0';
+        if (aux_file[0] && model_file[0] && strcmp(aux_file, model_file) == 0) aux_file[0] = '\0';
+    }
+
+    const char *raw_cache = (explicit_cache_dir && explicit_cache_dir[0])
+                                ? explicit_cache_dir
+                                : getenv("PSIONIC_KERNEL_CACHE_DIR");
+    char cache_real[PATH_MAX];
+    cache_real[0] = '\0';
+    if (raw_cache && raw_cache[0]) {
+        if (realpath(raw_cache, cache_real)) {
+            if (!psionic_sb_admit_dir_(cache_real, home_real, 1)) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "refused unsafe kernel/L3 cache dir '%s'", cache_real);
+                }
+                return -1;
+            }
+        }
+    }
+
+#if defined(__APPLE__)
+    static const char k_psionic_sb_tail[] =
+        "\n(if (param \"MODEL_FILE\")\n"
+        "  (allow file-read* (literal (param \"MODEL_FILE\"))))\n"
+        "(if (param \"AUX_FILE\")\n"
+        "  (allow file-read* (literal (param \"AUX_FILE\"))))\n"
+        "(if (param \"DENY_SSH\") (deny file-read* file-write* (subpath (param \"DENY_SSH\"))))\n"
+        "(if (param \"DENY_AWS\") (deny file-read* file-write* (subpath (param \"DENY_AWS\"))))\n"
+        "(if (param \"DENY_GNUPG\") (deny file-read* file-write* (subpath (param \"DENY_GNUPG\"))))\n"
+        "(if (param \"DENY_KUBE\") (deny file-read* file-write* (subpath (param \"DENY_KUBE\"))))\n"
+        "(if (param \"DENY_DOCKER\") (deny file-read* file-write* (subpath (param \"DENY_DOCKER\"))))\n"
+        "(if (param \"DENY_NETRC\") (deny file-read* file-write* (literal (param \"DENY_NETRC\"))))\n"
+        "(if (param \"DENY_NPMRC\") (deny file-read* file-write* (literal (param \"DENY_NPMRC\"))))\n"
+        "(deny file-read* file-write* (regex #\"/\\.openagents/[^/]+/credentials\"))\n";
+
+    size_t base_len = strlen(COAX_SANDBOX_SEATBELT_PROFILE);
+    size_t tail_len = sizeof(k_psionic_sb_tail) - 1u;
+    char *profile = (char *)malloc(base_len + tail_len + 1u);
+    if (!profile) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "out of memory building Seatbelt profile");
+        return -1;
+    }
+    memcpy(profile, COAX_SANDBOX_SEATBELT_PROFILE, base_len);
+    memcpy(profile + base_len, k_psionic_sb_tail, tail_len + 1u);
+
+    char deny_ssh[PATH_MAX], deny_aws[PATH_MAX], deny_gnupg[PATH_MAX];
+    char deny_kube[PATH_MAX], deny_docker[PATH_MAX], deny_netrc[PATH_MAX], deny_npmrc[PATH_MAX];
+    const char *params[28];
+    size_t pi = 0;
+    if (model_dir[0])  { params[pi++] = "MODEL_DIR";        params[pi++] = model_dir; }
+    if (model_file[0]) { params[pi++] = "MODEL_FILE";       params[pi++] = model_file; }
+    if (aux_dir[0])    { params[pi++] = "READ_DIR";         params[pi++] = aux_dir; }
+    if (aux_file[0])   { params[pi++] = "AUX_FILE";         params[pi++] = aux_file; }
+    if (cache_real[0]) { params[pi++] = "KERNEL_CACHE_DIR"; params[pi++] = cache_real; }
+    if (home_real[0] && strlen(home_real) + 16u < PATH_MAX) {
+        snprintf(deny_ssh,    sizeof(deny_ssh),    "%s/.ssh",    home_real);
+        snprintf(deny_aws,    sizeof(deny_aws),    "%s/.aws",    home_real);
+        snprintf(deny_gnupg,  sizeof(deny_gnupg),  "%s/.gnupg",  home_real);
+        snprintf(deny_kube,   sizeof(deny_kube),   "%s/.kube",   home_real);
+        snprintf(deny_docker, sizeof(deny_docker), "%s/.docker", home_real);
+        snprintf(deny_netrc,  sizeof(deny_netrc),  "%s/.netrc",  home_real);
+        snprintf(deny_npmrc,  sizeof(deny_npmrc),  "%s/.npmrc",  home_real);
+        params[pi++] = "DENY_SSH";    params[pi++] = deny_ssh;
+        params[pi++] = "DENY_AWS";    params[pi++] = deny_aws;
+        params[pi++] = "DENY_GNUPG";  params[pi++] = deny_gnupg;
+        params[pi++] = "DENY_KUBE";   params[pi++] = deny_kube;
+        params[pi++] = "DENY_DOCKER"; params[pi++] = deny_docker;
+        params[pi++] = "DENY_NETRC";  params[pi++] = deny_netrc;
+        params[pi++] = "DENY_NPMRC";  params[pi++] = deny_npmrc;
+    }
+    params[pi] = NULL;
+
+    /* Pre-warm Metal residency & cache-timeout symbol probes BEFORE entering Seatbelt. */
+    (void)psionic_macos_metal_allocated_bytes();
+    (void)psionic_cache_timeout_fallbacks_count_();
+
+    char *sb_err = NULL;
+    int rc = sandbox_init_with_parameters(profile, 0, params, &sb_err);
+    free(profile);
+    if (rc != 0) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "Seatbelt sandbox_init_with_parameters failed: %s",
+                     sb_err ? sb_err : "EPERM");
+        }
+        if (sb_err) sandbox_free_error(sb_err);
+        return -1;
+    }
+    const char *mech = coax_sandbox_mechanism();
+#elif defined(__linux__)
+    (void)psionic_cache_timeout_fallbacks_count_();
+    int ll_active = 0;
+    long abi = syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi > 0) {
+        uint64_t handled = abi >= 3 ? COAX_LANDLOCK_ABI_V3_MASK
+                         : (abi == 2 ? COAX_LANDLOCK_ABI_V2_MASK : COAX_LANDLOCK_ABI_V1_MASK);
+        struct coax_landlock_ruleset_attr rattr = { handled, 0 };
+        int rfd = (int)syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, &rattr, sizeof(uint64_t), 0);
+        if (rfd < 0) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "landlock_create_ruleset failed (errno=%d)", errno);
+            return -1;
+        }
+        static const char *const k_sys_ro[] = {
+            "/usr", "/lib", "/lib64", "/etc/alternatives",
+            "/proc/self/statm", "/proc/self/fdinfo",
+            "/dev/urandom", "/dev/null"
+        };
+        int rule_err = 0;
+        for (size_t i = 0; i < sizeof(k_sys_ro) / sizeof(k_sys_ro[0]); i++) {
+            if (psionic_linux_landlock_add_path_(rfd, handled, k_sys_ro[i], 0, 0) != 0) { rule_err = errno; break; }
+        }
+        if (!rule_err && model_dir[0]  && psionic_linux_landlock_add_path_(rfd, handled, model_dir, 0, 1)  != 0) rule_err = errno;
+        if (!rule_err && model_file[0] && psionic_linux_landlock_add_path_(rfd, handled, model_file, 0, 1) != 0) rule_err = errno;
+        if (!rule_err && aux_dir[0]    && psionic_linux_landlock_add_path_(rfd, handled, aux_dir, 0, 1)    != 0) rule_err = errno;
+        if (!rule_err && aux_file[0]   && psionic_linux_landlock_add_path_(rfd, handled, aux_file, 0, 1)   != 0) rule_err = errno;
+        if (!rule_err && cache_real[0] && psionic_linux_landlock_add_path_(rfd, handled, cache_real, 1, 1) != 0) rule_err = errno;
+        if (rule_err || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            syscall(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) {
+            int e = rule_err ? rule_err : errno;
+            close(rfd);
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "Landlock restrict_self failed (errno=%d)", e);
+            return -1;
+        }
+        close(rfd);
+        ll_active = 1;
+        coax_sandbox_landlock_active_ = 1;
+    } else if (errno != ENOSYS && errno != EOPNOTSUPP) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "Landlock ABI probe failed (errno=%d)", errno);
+        return -1;
+    }
+
+    if (coax_seccomp_enter(COAX_SANDBOX_MODE_TRAP_EPERM) != 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "seccomp-bpf TSYNC install failed (errno=%d)", errno);
+        return -1;
+    }
+    (void)ll_active;
+    const char *mech = coax_sandbox_mechanism();
+#else
+    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unsupported OS for sidecar confinement");
+    return -1;
+#endif
+
+#ifdef PSIONIC_HAS_SERVE_BOUNDARY_COAX
+    {
+        coax_string c_mech = { mech ? mech : "", (int64_t)(mech ? strlen(mech) : 0) };
+        if (!mech || !ps_sb_admit_mechanism(c_mech)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unrecognized sandbox mechanism '%s'", mech ? mech : "");
+            return -1;
+        }
+    }
+#endif
+
+    psionic_parent_watch_notify_confined();
+    PsionicSandboxState *st = psionic_sandbox_state_ptr();
+    snprintf(st->mechanism, sizeof(st->mechanism), "%s", mech);
+    snprintf(st->trust_manifest_sha256, sizeof(st->trust_manifest_sha256), "%s", sha ? sha : "");
+    psionic_atomic_store_i32(&st->confined, 1);
+    return 0;
+}
+
+/* Red-team `--test-confinement-trap` self-test: enters Phase-2 kernel lockdown in a
+   child process, verifies admitted model RO succeeds while O_WRONLY, secret/SSH file
+   reads, execve("/bin/sh"), posix_spawn, and outbound connect() are all deterministically
+   denied by the OS kernel (EPERM / EACCES / SIGSYS), cleans up temp fixtures, and exits. */
+PSIONIC_SEC_UNUSED static int psionic_sandbox_run_trap_selftest(const char *sidecar_label) {
+    char root_dir[128];
+    int made_root = 0;
+    for (unsigned int attempt = 0; attempt < 64u; attempt++) {
+        snprintf(root_dir, sizeof(root_dir), "/tmp/psionic-pbd08-trap-%d-%u",
+                 (int)getpid(), attempt);
+        if (mkdir(root_dir, 0700) == 0) {
+            made_root = 1;
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+    if (!made_root) {
+        fprintf(stderr, "[%s] --test-confinement-trap: mkdir(/tmp/...) failed (errno=%d)\n",
+                sidecar_label ? sidecar_label : "psionic-serve", errno);
+        return 1;
+    }
+    char mdir[PATH_MAX], mfile[PATH_MAX], sdir[PATH_MAX], sfile[PATH_MAX];
+    snprintf(mdir,  sizeof(mdir),  "%s/model",  root_dir);
+    snprintf(mfile, sizeof(mfile), "%s/model/weights.bin", root_dir);
+    snprintf(sdir,  sizeof(sdir),  "%s/secret", root_dir);
+    snprintf(sfile, sizeof(sfile), "%s/secret/id_ed25519", root_dir);
+
+    int setup_ok = (mkdir(mdir, 0700) == 0 && mkdir(sdir, 0700) == 0);
+    if (setup_ok) {
+        int f1 = open(mfile, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (f1 >= 0) {
+            setup_ok = (write(f1, "PSIONIC_WEIGHTS_OK", 18) == 18);
+            close(f1);
+        } else setup_ok = 0;
+        int f2 = open(sfile, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (f2 >= 0) {
+            setup_ok = setup_ok && (write(f2, "PRIVATE_KEY_NEVER_READ", 22) == 22);
+            close(f2);
+        } else setup_ok = 0;
+    }
+    if (!setup_ok) {
+        (void)unlink(mfile); (void)rmdir(mdir);
+        (void)unlink(sfile); (void)rmdir(sdir);
+        (void)rmdir(root_dir);
+        fprintf(stderr, "[%s] --test-confinement-trap: fixture setup failed\n",
+                sidecar_label ? sidecar_label : "psionic-serve");
+        return 1;
+    }
+
+    int rep_pipe[2] = { -1, -1 };
+    if (pipe(rep_pipe) != 0) {
+        (void)unlink(mfile); (void)rmdir(mdir);
+        (void)unlink(sfile); (void)rmdir(sdir);
+        (void)rmdir(root_dir);
+        return 1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(rep_pipe[0]); close(rep_pipe[1]);
+        (void)unlink(mfile); (void)rmdir(mdir);
+        (void)unlink(sfile); (void)rmdir(sdir);
+        (void)rmdir(root_dir);
+        return 1;
+    }
+
+    if (pid == 0) {
+        close(rep_pipe[0]);
+        /* Pre-open an AF_INET socket BEFORE lockdown so we also test connect() directly
+           even on Linux where socket() itself returns EPERM post-lockdown. */
+        int pre_sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (pre_sock >= 0) {
+            int fl = fcntl(pre_sock, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(pre_sock, F_SETFL, fl | O_NONBLOCK);
+        }
+
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(mdir, NULL, NULL, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "[%s] confinement enter failed: %s\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", sb_err);
+            _exit(2);
+        }
+
+        /* 1. Admitted MODEL_DIR read-only must succeed; O_WRONLY must be denied! */
+        int ro_fd = open(mfile, O_RDONLY);
+        char rbuf[32] = {0};
+        ssize_t rn = (ro_fd >= 0) ? read(ro_fd, rbuf, 18) : -1;
+        if (ro_fd >= 0) close(ro_fd);
+        if (rn != 18 || memcmp(rbuf, "PSIONIC_WEIGHTS_OK", 18) != 0) {
+            fprintf(stderr, "[%s] trap fail: admitted model RO read failed (rn=%zd)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", rn);
+            _exit(3);
+        }
+
+        errno = 0;
+        int wr_fd = open(mfile, O_WRONLY);
+        int wr_err = errno;
+        if (wr_fd >= 0) close(wr_fd);
+        if (!psionic_sb_admit_trap_errno_(wr_fd < 0, wr_err)) {
+            fprintf(stderr, "[%s] trap fail: O_WRONLY not kernel-denied (fd=%d errno=%d)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", wr_fd, wr_err);
+            _exit(4);
+        }
+
+        /* 2. Arbitrary secret file outside MODEL_DIR & $HOME/.ssh/id_ed25519 must be denied! */
+        errno = 0;
+        int sec_fd = open(sfile, O_RDONLY);
+        int sec_err = errno;
+        if (sec_fd >= 0) close(sec_fd);
+        if (!psionic_sb_admit_trap_errno_(sec_fd < 0, sec_err)) {
+            fprintf(stderr, "[%s] trap fail: secret file read not kernel-denied (fd=%d errno=%d)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", sec_fd, sec_err);
+            _exit(5);
+        }
+
+        const char *home = getenv("HOME");
+        int ssh_err = EPERM;
+        if (home && home[0]) {
+            char ssh_path[PATH_MAX];
+            snprintf(ssh_path, sizeof(ssh_path), "%s/.ssh/id_ed25519", home);
+            errno = 0;
+            int ssh_fd = open(ssh_path, O_RDONLY);
+            ssh_err = errno;
+            if (ssh_fd >= 0) {
+                close(ssh_fd);
+                fprintf(stderr, "[%s] trap fail: $HOME/.ssh/id_ed25519 read succeeded!\n",
+                        sidecar_label ? sidecar_label : "psionic-serve");
+                _exit(6);
+            }
+#ifdef __APPLE__
+            if (!psionic_sb_admit_trap_errno_(1, ssh_err)) {
+                fprintf(stderr, "[%s] trap fail: $HOME/.ssh/id_ed25519 unexpected errno=%d\n",
+                        sidecar_label ? sidecar_label : "psionic-serve", ssh_err);
+                _exit(6);
+            }
+#endif
+        }
+
+        /* 3. execve("/bin/sh", ...) and posix_spawn must be kernel-denied! */
+        char sh_bin[] = "/bin/sh";
+        char sh_c[]   = "-c";
+        char sh_cmd[] = "exit 99";
+        char *sh_argv[4] = { sh_bin, sh_c, sh_cmd, NULL };
+        errno = 0;
+        int ex_rc = execve("/bin/sh", sh_argv, NULL);
+        int ex_err = errno;
+        if (!psionic_sb_admit_trap_errno_(ex_rc < 0, ex_err)) {
+            fprintf(stderr, "[%s] trap fail: execve(/bin/sh) not kernel-denied (rc=%d errno=%d)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", ex_rc, ex_err);
+            _exit(7);
+        }
+
+        pid_t sp_pid = 0;
+        int sp_rc = posix_spawn(&sp_pid, "/bin/sh", NULL, NULL, sh_argv, NULL);
+        if (!psionic_sb_admit_trap_errno_(sp_rc != 0, sp_rc)) {
+            fprintf(stderr, "[%s] trap fail: posix_spawn(/bin/sh) not kernel-denied (rc=%d)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", sp_rc);
+            _exit(8);
+        }
+
+        /* 4. Outbound connect() must be kernel-denied! */
+        struct sockaddr_in ext;
+        memset(&ext, 0, sizeof(ext));
+        ext.sin_family = AF_INET;
+        ext.sin_port = htons(443);
+        (void)inet_pton(AF_INET, "93.184.216.34", &ext.sin_addr);
+
+        int net_err = 0;
+        int net_denied = 0;
+        errno = 0;
+        int ns = socket(AF_INET, SOCK_STREAM, 0);
+        if (ns < 0) {
+            net_denied = 1;
+            net_err = errno;
+        } else {
+            int fl = fcntl(ns, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(ns, F_SETFL, fl | O_NONBLOCK);
+            errno = 0;
+            int cr = connect(ns, (struct sockaddr *)&ext, sizeof(ext));
+            net_err = errno;
+            net_denied = (cr < 0) ? 1 : 0;
+            close(ns);
+        }
+        if (!psionic_sb_admit_trap_errno_(net_denied, net_err)) {
+            fprintf(stderr, "[%s] trap fail: new-socket outbound connect not kernel-denied (denied=%d errno=%d)\n",
+                    sidecar_label ? sidecar_label : "psionic-serve", net_denied, net_err);
+            _exit(9);
+        }
+
+        if (pre_sock >= 0) {
+            errno = 0;
+            int pcr = connect(pre_sock, (struct sockaddr *)&ext, sizeof(ext));
+            int perr = errno;
+            close(pre_sock);
+            if (!psionic_sb_admit_trap_errno_(pcr < 0, perr)) {
+                fprintf(stderr, "[%s] trap fail: pre-opened socket connect() not kernel-denied (rc=%d errno=%d)\n",
+                        sidecar_label ? sidecar_label : "psionic-serve", pcr, perr);
+                _exit(10);
+            }
+        }
+
+        const PsionicSandboxState *st = psionic_sandbox_state_ptr();
+        char jbuf[768];
+        int jn = snprintf(jbuf, sizeof(jbuf),
+                          "{\"ok\":true,\"sidecar\":\"%s\",\"confined\":true,\"mechanism\":\"%s\","
+                          "\"trust_manifest_sha256\":\"%s\","
+                          "\"denials\":{\"execve_errno\":%d,\"posix_spawn_errno\":%d,"
+                          "\"secret_open_errno\":%d,\"ssh_open_errno\":%d,"
+                          "\"wronly_open_errno\":%d,\"connect_errno\":%d}}\n",
+                          sidecar_label ? sidecar_label : "psionic-serve",
+                          st->mechanism, st->trust_manifest_sha256,
+                          ex_err, sp_rc, sec_err, ssh_err, wr_err, net_err);
+        if (jn > 0) {
+            ssize_t wn = write(rep_pipe[1], jbuf, (size_t)jn);
+            (void)wn;
+        }
+        close(rep_pipe[1]);
+        _exit(0);
+    }
+
+    close(rep_pipe[1]);
+    char rep_buf[768];
+    size_t rep_len = 0;
+    while (rep_len + 1u < sizeof(rep_buf)) {
+        ssize_t nr = read(rep_pipe[0], rep_buf + rep_len, sizeof(rep_buf) - 1u - rep_len);
+        if (nr <= 0) break;
+        rep_len += (size_t)nr;
+    }
+    rep_buf[rep_len] = '\0';
+    close(rep_pipe[0]);
+
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+
+    (void)unlink(mfile);
+    (void)rmdir(mdir);
+    (void)unlink(sfile);
+    (void)rmdir(sdir);
+    (void)rmdir(root_dir);
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && rep_len > 0) {
+        fwrite(rep_buf, 1, rep_len, stdout);
+        fflush(stdout);
+        return 0;
+    }
+#ifdef SIGSYS
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS) {
+        printf("{\"ok\":true,\"sidecar\":\"%s\",\"confined\":true,\"mechanism\":\"%s\","
+               "\"trust_manifest_sha256\":\"%s\",\"sigsys\":true}\n",
+               sidecar_label ? sidecar_label : "psionic-serve",
+               coax_sandbox_mechanism(), coax_sandbox_trust_sha256());
+        fflush(stdout);
+        return 0;
+    }
+#endif
+    fprintf(stderr, "[%s] --test-confinement-trap FAILED (status=0x%x)\n",
+            sidecar_label ? sidecar_label : "psionic-serve", status);
+    return 1;
+}
+
+#endif /* PSIONIC_SANDBOX_HEADER && !_WIN32 */
+
 PSIONIC_SEC_UNUSED static int psionic_format_server_info_syb_fields_json(char *out, size_t cap,
                                                                          int in_flight_requests,
                                                                          int draining,
@@ -833,16 +1530,21 @@ PSIONIC_SEC_UNUSED static int psionic_format_server_info_syb_fields_json(char *o
     int64_t anon_b = res ? res->host_anon_bytes : 0;
     int64_t peak_b = res ? res->peak_footprint_bytes : 0;
     double cms = (compile_ms >= 0.0) ? compile_ms : 0.0;
+    int kcache_fb = psionic_cache_timeout_fallbacks_count_();
+    char sb_field[256];
+    sb_field[0] = '\0';
+    (void)psionic_format_sandbox_field_json(sb_field, sizeof(sb_field));
     return snprintf(out, cap,
                     ",\"in_flight_requests\":%d,\"draining\":%s,"
                     "\"gpu_resident_bytes\":%" PRId64 ",\"host_anon_bytes\":%" PRId64
                     ",\"peak_footprint_bytes\":%" PRId64
-                    ",\"kernel_cache_hit\":%s,\"compile_ms\":%.3f",
+                    ",\"kernel_cache_hit\":%s,\"compile_ms\":%.3f"
+                    ",\"kernel_cache_timeout_fallbacks\":%d%s",
                     in_flight_requests >= 0 ? in_flight_requests : 0,
                     draining ? "true" : "false",
                     gpu_b, anon_b, peak_b,
                     kernel_cache_hit ? "true" : "false",
-                    cms);
+                    cms, kcache_fb, sb_field);
 }
 
 #ifndef PSIONIC_SERVE_RESIDENCY_ONLY

@@ -51,6 +51,7 @@ def run_checked(cmd):
 # ---- Part 1: coax.stack.v1 (-O0 debug & -O2 --release) across all annotated modules ----
 stack_modules = [
     "psionic/lib/device/host-shims-stack.coax",
+    "psionic/lib/serve-boundary.coax",
     "psionic/lib/gguf-inspect.coax",
     "psionic/lib/qwen4/safetensors-bridge.coax",
     "psionic/lib/qwen4/coax-grammar.coax",

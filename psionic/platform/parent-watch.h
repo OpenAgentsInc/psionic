@@ -55,6 +55,11 @@ int psionic_parent_watch_triggered(const PsionicParentWatch *pw);
    zero-initialized `PsionicParentWatch`. */
 void psionic_parent_watch_stop(PsionicParentWatch *pw);
 
+/* Notify parent-watch that Phase-2 OS kernel confinement (Seatbelt / seccomp-bpf)
+   is active so listener wakeup relies strictly on `shutdown(listen_fd, SHUT_RDWR)`
+   + `pthread_kill(..., SIGTERM)` without invoking `socket()` or `connect()`. */
+void psionic_parent_watch_notify_confined(void);
+
 #ifdef __cplusplus
 }
 #endif

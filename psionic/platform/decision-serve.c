@@ -2082,7 +2082,7 @@ static void handle_client(NdServerCtx *ctx, int fd) {
         int draining = psionic_abort_reg_draining(&ctx->abort_reg);
         PsionicResidencySnapshot rsnap;
         psionic_sample_residency_with_peak(&ctx->abort_reg.peak_footprint_bytes, 0, &rsnap);
-        char syb_fields[400];
+        char syb_fields[640];
         (void)psionic_format_server_info_syb_fields_json(
             syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, 0, eng->compile_ms);
         StrBuf b = {0};
@@ -2209,6 +2209,11 @@ static void nd_on_parent_exit(int64_t pid, void *ctx) {
 }
 
 int main(int argc, char **argv) {
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    if (psionic_sandbox_has_trap_flag(argc, argv)) {
+        return psionic_sandbox_run_trap_selftest("psionic-decision-serve");
+    }
+#endif
     const char *model_dir = NULL;
     const char *shader_path = NULL;
     const char *host = "127.0.0.1";
@@ -2256,12 +2261,19 @@ int main(int argc, char **argv) {
     }
     if (show_help || !model_dir) {
         fprintf(show_help ? stdout : stderr,
-                "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--parent-pid PID] [--quant bf16|q8_0|q4_0|fp8|nvfp4] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu]\n");
+                "usage: psionic-decision-serve --model-dir DIR [--host 127.0.0.1] [--port 8094] [--parent-pid PID] [--quant bf16|q8_0|q4_0|fp8|nvfp4] [--layout state_sees_own_question|state_sees_no_questions|state_sees_all_questions] [--shader FILE] [--cpu] [--test-confinement-trap]\n");
         return show_help ? 0 : 2;
     }
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_sig;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; /* Wake poll()/accept() immediately on SIGTERM/SIGINT */
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
     signal(SIGPIPE, SIG_IGN);
 
     PsionicParentWatch parent_watch;
@@ -2317,6 +2329,19 @@ int main(int argc, char **argv) {
         }
     }
     psionic_parent_watch_set_listener(&parent_watch, sfd, host, bound_port);
+
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    {
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(model_dir, shader_path, NULL, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "psionic-decision-serve: post-init confinement failed: %s\n", sb_err);
+            psionic_parent_watch_stop(&parent_watch);
+            close(sfd);
+            engine_close(&eng);
+            return 1;
+        }
+    }
+#endif
 
     NdServerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));

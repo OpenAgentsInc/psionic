@@ -62,7 +62,7 @@ pids=()
 psionic_coax_emit "$out/inkling-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
 psionic_coax_emit "$out/inkling-coax-bundle.notes.jsonl" "$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
 psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
-psionic_coax_trust "$out/psionic-inkling-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+psionic_coax_sandbox "$out" "psionic-inkling-serve" "$coax" "${coax_pkg[@]}" --library -- \
   "$repo/psionic/lib/inkling/json-schema.coax" \
   "$repo/psionic/lib/tensor-manifest-pq.coax" \
   "$repo/psionic/lib/inkling-loop.coax" \
@@ -2123,17 +2123,18 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-metal.c" -o "$out/obj/inkling-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
-/usr/bin/clang -std=c11 "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-inkling-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-cli.c" -o "$out/obj/inkling-cli.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
+  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/serve-boundary.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   -framework Metal -framework Foundation -framework Accelerate -lm -lpthread -o "$out/psionic-inkling-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \

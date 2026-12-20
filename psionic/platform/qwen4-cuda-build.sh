@@ -12038,8 +12038,8 @@ if [ "$ptx_bundle" = "only" ]; then
 fi
 
 if [[ "$coax" == "skip" ]]; then
-  [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" ]] || {
-    echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}" >&2
+  [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" && -s "$out/obj/serve-boundary.c" && -s "$out/obj/serve-boundary.h" ]] || {
+    echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{qwen4-coax-bundle,batch-coax,serve-boundary}.{c,h}" >&2
     exit 1
   }
 else
@@ -12080,7 +12080,7 @@ EOF
   psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
   q4_exe=""
   if [ "$target" = windows ]; then q4_exe=".exe"; fi
-  psionic_coax_trust "$out/psionic-qwen4-serve$q4_exe.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  psionic_coax_sandbox "$out" "psionic-qwen4-serve$q4_exe" "$coax" "${coax_pkg[@]}" --library -- \
     "$repo/psionic/lib/qwen4/gguf-admit.coax" \
     "$repo/psionic/lib/qwen4/qualify.coax" \
     "$repo/psionic/lib/qwen4/chat-encode.coax" \
@@ -12159,6 +12159,7 @@ fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
+"$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o"
 
 core_objs=("$out/obj/cuda-host.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-breakable-graph.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
 if [[ "$target" != "windows" && "$(uname -s)" == "Linux" ]]; then
@@ -12180,8 +12181,12 @@ fi
 
 built_bins=()
 if [[ -f "$here/qwen4-serve.c" ]]; then
-  "$cc" "${cflags[@]}" -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o"
-  "$cc" "${core_objs[@]}" "$out/obj/qwen4-serve.o" ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-qwen4-serve$exe"
+  q4_sb_flags=()
+  if [ "$target" != windows ]; then
+    q4_sb_flags=(-I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-qwen4-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1)
+  fi
+  "$cc" "${cflags[@]}" ${q4_sb_flags[@]+"${q4_sb_flags[@]}"} -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o"
+  "$cc" "${core_objs[@]}" "$out/obj/serve-boundary.o" "$out/obj/qwen4-serve.o" ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-qwen4-serve$exe"
   built_bins+=("$out/psionic-qwen4-serve$exe")
 fi
 

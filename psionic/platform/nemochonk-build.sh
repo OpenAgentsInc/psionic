@@ -71,7 +71,7 @@ pids=()
 { printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/nemochonk-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/nemochonk/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/nemochonk-kernels.metal" & pids+=($!)
 psionic_coax_header "$coax" "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" -o "$out/obj/nemochonk-config-gen.h" & pids+=($!)
 psionic_coax_emit "$out/nemochonk-config.notes.jsonl" "$coax" lib "$repo/psionic/lib/nemochonk/config.coax" "${coax_pkg[@]}" --release -o "$out/obj/nemochonk-config.o" & pids+=($!)
-psionic_coax_trust "$out/psionic-nemochonk-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+psionic_coax_sandbox "$out" "psionic-nemochonk-serve" "$coax" "${coax_pkg[@]}" --library -- \
   "$repo/psionic/lib/nemochonk/config.coax" \
   "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
@@ -89,13 +89,14 @@ fi
 
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$out/obj" -I"$here" -c "$here/nemochonk-metal.c" -o "$out/obj/nemochonk-metal.o" & pids+=($!)
-/usr/bin/clang++ -x c++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -DNC_METAL_SERVE_ONLY -I"$out/obj" -I"$here" -c "$here/nemochonk-metal.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
+/usr/bin/clang++ -x c++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -DNC_METAL_SERVE_ONLY -DPSIONIC_SANDBOX_HEADER=\"psionic-nemochonk-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -I"$out" -I"$out/obj" -I"$here" -c "$here/nemochonk-metal.c" -o "$out/obj/nemochonk-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 /usr/bin/clang++ -mmacosx-version-min=15.0 -Wl,-w -O3 \
-  "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-metal.o" "$out/obj/nemochonk-config.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
+  "$out/obj/nemochonk-serve.o" "$out/obj/nemochonk-metal.o" "$out/obj/nemochonk-config.o" "$out/obj/serve-boundary.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-nemochonk-serve"
 /usr/bin/strip -x "$out/psionic-nemochonk-serve"
 

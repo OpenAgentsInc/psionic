@@ -80,6 +80,14 @@ if [[ ${#only[@]} -eq 1 && ( ${only[0]} == spill-gate || ${only[0]} == pbd07 ) ]
     COAX="$coax" psionic/tests/test_kernel_cache_syb07.sh
     exit 0
 fi
+if [[ ${#only[@]} -eq 1 && ( ${only[0]} == confinement || ${only[0]} == pbd08 ) ]]; then
+    run_pure_verifier_trust_gate
+    "$coax" test psionic/lib/serve-boundary.coax --library --pkg coax=coax/lib
+    "$coax" test psionic/lib/serve-boundary.coax --library --pkg coax=coax/lib --release
+    "$coax" mutate psionic/lib/serve-boundary.coax --library --pkg coax=coax/lib --root-only --jobs "$jobs"
+    COAX="$coax" psionic/tests/test_sidecar_confinement_pbd08.sh
+    exit 0
+fi
 if [[ ${#only[@]} -eq 0 ]]; then
     run_pure_verifier_trust_gate
     COAX="$coax" psionic/tests/check_stack_bounds.sh

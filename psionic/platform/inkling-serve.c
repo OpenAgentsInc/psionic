@@ -7180,7 +7180,7 @@ static void conn_thread(void *arg) {
                 ? ((ibg->weights_mb + ibg->kv_cache_mb + ibg->scratchpad_mb) * 1048576LL) : 0LL;
             PsionicResidencySnapshot rsnap;
             psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
-            char syb_fields[400];
+            char syb_fields[640];
             (void)psionic_format_server_info_syb_fields_json(
                 syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
             char si_tail[2480];
@@ -7520,6 +7520,11 @@ static void ink_on_parent_exit(int64_t pid, void *ctx) {
 }
 
 int main(int argc, char **argv) {
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    if (psionic_sandbox_has_trap_flag(argc, argv)) {
+        return psionic_sandbox_run_trap_selftest("psionic-inkling-serve");
+    }
+#endif
     const char *gguf = NULL;
     const char *metal = NULL;
     const char *lora = getenv("INK_LORA");
@@ -7651,8 +7656,9 @@ int main(int argc, char **argv) {
     }
     if (show_help) {
         fprintf(stdout, "usage: %s --probe-hw\n"
-                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--parent-pid PID] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
+                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--parent-pid PID] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4] [--test-confinement-trap]\n"
                         "  --probe-hw print hardware capability JSON to stdout and exit 0.\n"
+                        "  --test-confinement-trap run post-init OS confinement red-team self-test and exit.\n"
                         "  --kernels  the engine's kernels: inkling-kernels.metal, inkling-kernels-cuda.ptxb, or inkling-kernels-cuda.cu (--metal is the same option).\n"
                         "             Default: that file in this program's directory.\n", argv[0], argv[0]);
         return 0;
@@ -8005,9 +8011,35 @@ int main(int argc, char **argv) {
     if (listen(srv, 32) != 0) {
         sock_error("listen"); sock_close(srv); vocab_table_free(&sv); ink_close(sv.sess); ink_cond_destroy(&sv.telem_cv); ink_mutex_destroy(&sv.telem_mu); ink_mutex_destroy(&sv.sess_mu); ink_mutex_destroy(&sv.state_mu); return 1;
     }
+    int bound_port = port;
+    {
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof bound;
+        if (getsockname(srv, (struct sockaddr *)&bound, &blen) == 0) {
+            bound_port = (int)ntohs(bound.sin_port);
+        }
+    }
     stop_signals(srv);
-    psionic_parent_watch_set_listener(&parent_watch, srv, host, port);
-    fprintf(stderr, "[psionic-inkling-serve] listening on http://%s:%d (%s, ctx=%d)\n", host, port, sv.engine, sv.max_ctx);
+    psionic_parent_watch_set_listener(&parent_watch, srv, host, bound_port);
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    {
+        const char *aux_ro = (lora && lora[0]) ? lora : ((vision_path && vision_path[0]) ? vision_path : workspace_index_dir);
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(gguf, aux_ro, l3_cache_dir, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] post-init confinement failed: %s\n", sb_err);
+            psionic_parent_watch_stop(&parent_watch);
+            sock_close_listener(srv);
+            vocab_table_free(&sv);
+            ink_close(sv.sess);
+            ink_cond_destroy(&sv.telem_cv);
+            ink_mutex_destroy(&sv.telem_mu);
+            ink_mutex_destroy(&sv.sess_mu);
+            ink_mutex_destroy(&sv.state_mu);
+            return 1;
+        }
+    }
+#endif
+    fprintf(stderr, "[psionic-inkling-serve] listening on http://%s:%d (%s, ctx=%d)\n", host, bound_port, sv.engine, sv.max_ctx);
     fflush(stderr);
 
     while (!g_stop) {

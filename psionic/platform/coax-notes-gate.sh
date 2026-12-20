@@ -357,6 +357,10 @@ arith_list = [
 ]
 eq_list = [eq_by_key[k] for k in sorted(eq_by_key)]
 wrapping = any(s.get("arithmetic") == "wrapping" for s in sources) or bool(arith_list)
+syscalls_union = sorted(
+    {sc for d in docs for sc in (d.get("allowed_syscalls_union") or [])}
+    | {sc for fa in foreign_list for sc in (fa.get("syscalls") or [])}
+)
 
 merged = {
     "schema": "coax.trust.v1",
@@ -365,6 +369,7 @@ merged = {
     "roots": roots,
     "sources": sources,
     "foreign_assumptions": foreign_list,
+    "allowed_syscalls_union": syscalls_union,
     "unsafe_blocks": unsafe_blocks,
     "arithmetic_exemptions": arith_list,
     "equivalent_mutants": eq_list,
@@ -385,6 +390,109 @@ with open(out_path, "w", encoding="utf-8") as out_fp:
 PY
   mv "$trust_file.tmp.$$" "$trust_file"
   rm -rf "$tmp_dir"
+}
+
+# Synthesize deterministic compiler-generated sidecar confinement artifacts
+# (<stem>.trust.json, <stem>.sandbox.json, <stem>.seccomp.h, <stem>.sb, plus
+# $out_dir/obj/serve-boundary.{c,h}) from psionic/lib/serve-boundary.coax and
+# the sidecar's Coax TCB units, binding trust_manifest_sha256 to <stem>.trust.json.
+psionic_coax_sandbox() {
+  local out_dir="$1"
+  local stem="$2"
+  local coax_bin="$3"
+  shift 3
+  mkdir -p "$out_dir/obj"
+
+  local deps_flags=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    deps_flags+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  local units=("$@")
+  local gate_repo_phys
+  gate_repo_phys="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+  local boundary_unit="$gate_repo_phys/psionic/lib/serve-boundary.coax"
+
+  local has_boundary=0
+  local u
+  for u in ${units[@]+"${units[@]}"}; do
+    if [[ "$u" -ef "$boundary_unit" || "$u" == */psionic/lib/serve-boundary.coax || "$u" == psionic/lib/serve-boundary.coax ]]; then
+      has_boundary=1
+      break
+    fi
+  done
+  if [[ "$has_boundary" -eq 0 ]]; then
+    units=("$boundary_unit" ${units[@]+"${units[@]}"})
+  fi
+
+  local cold_flags=()
+  if psionic_coax_is_cold; then
+    export COAX_CHECK_CACHE=0
+    cold_flags+=(--no-check-cache)
+  fi
+
+  # 1. Emit merged, path-scrubbed coax.trust.v1 receipt (<stem>.trust.json) across all units.
+  psionic_coax_trust "$out_dir/${stem}.trust.json" "$coax_bin" ${deps_flags[@]+"${deps_flags[@]}"} -- "${units[@]}"
+
+  # 2. Emit #authority serve-boundary.{c,h} + compiler-synthesized <stem>.{sandbox.json,seccomp.h,sb}.
+  "$coax_bin" c "$boundary_unit" ${deps_flags[@]+"${deps_flags[@]}"} --release --library \
+    --header "$out_dir/obj/serve-boundary.h" \
+    -o "$out_dir/obj/serve-boundary.raw.c" \
+    ${cold_flags[@]+"${cold_flags[@]}"}
+  {
+    cat "$out_dir/obj/serve-boundary.raw.c"
+    cat <<'SB_STUBS_EOF'
+void ps_sb_cap_model_ro(void) {}
+void ps_sb_cap_gpu_vm(void) {}
+void ps_sb_cap_loopback_http(void) {}
+void ps_sb_cap_event_runtime(void) {}
+void ps_sb_cap_worker_threads(void) {}
+void ps_sb_cap_cache_rw(void) {}
+void ps_sb_cap_confinement_init(void) {}
+SB_STUBS_EOF
+  } > "$out_dir/obj/serve-boundary.c"
+  rm -f "$out_dir/obj/serve-boundary.raw.c"
+
+  "$coax_bin" check "$boundary_unit" ${deps_flags[@]+"${deps_flags[@]}"} \
+    -o "$stem" --emit-sandbox "$out_dir" \
+    ${cold_flags[@]+"${cold_flags[@]}"}
+
+  # 3. Verify zero unannotated #foreign declarations in sibling Coax units and bind
+  #    trust_manifest_sha256 in <stem>.{sandbox.json,seccomp.h,sb} to sha256(<stem>.trust.json).
+  local trust_sha
+  trust_sha="$(psionic_sha256_file "$out_dir/${stem}.trust.json")"
+  python3 - "$out_dir/${stem}.trust.json" "$out_dir/${stem}.sandbox.json" "$out_dir/${stem}.seccomp.h" "$out_dir/${stem}.sb" "$trust_sha" <<'PY'
+import json, re, sys
+
+trust_path, sb_json_path, seccomp_h_path, sb_path, trust_sha = sys.argv[1:6]
+assert len(trust_sha) == 64 and all(c in "0123456789abcdef" for c in trust_sha), f"invalid trust sha256: {trust_sha}"
+
+trust_doc = json.load(open(trust_path, "r", encoding="utf-8"))
+sb_doc = json.load(open(sb_json_path, "r", encoding="utf-8"))
+
+for fa in trust_doc.get("foreign_assumptions") or []:
+    assert fa.get("syscalls") is not None, f"foreign assumption {fa.get('name')} missing syscalls"
+assert (trust_doc.get("allowed_syscalls_union") or []) == (sb_doc.get("allowed_syscalls_union") or []), (
+    f"syscall union mismatch between {trust_path} and {sb_json_path}"
+)
+
+old_sha = sb_doc["trust_manifest_sha256"]
+sb_doc["trust_manifest_sha256"] = trust_sha
+with open(sb_json_path, "w", encoding="utf-8") as fp:
+    json.dump(sb_doc, fp, separators=(",", ":"))
+    fp.write("\n")
+
+h_txt = open(seccomp_h_path, "r", encoding="utf-8").read()
+assert old_sha in h_txt, f"expected {old_sha} in {seccomp_h_path}"
+h_txt = h_txt.replace(old_sha, trust_sha)
+open(seccomp_h_path, "w", encoding="utf-8").write(h_txt)
+
+sb_txt = open(sb_path, "r", encoding="utf-8").read()
+assert old_sha in sb_txt, f"expected {old_sha} in {sb_path}"
+sb_txt = sb_txt.replace(old_sha, trust_sha)
+open(sb_path, "w", encoding="utf-8").write(sb_txt)
+PY
 }
 
 psionic_copy_trust_receipt() {

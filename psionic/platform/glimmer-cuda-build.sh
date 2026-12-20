@@ -55,8 +55,8 @@ out="${1:-$repo/psionic/build-glimmer}"
 mkdir -p "$out/obj"
 
 if [[ "$coax" == "skip" ]]; then
-  [[ -s "$out/glimmer-kernels-cuda.cu" && -s "$out/obj/glimmer-config-gen.c" && -s "$out/obj/glimmer-config-gen.h" ]] || {
-    echo "glimmer-cuda-build.sh: COAX=skip requires pre-emitted $out/glimmer-kernels-cuda.cu and $out/obj/glimmer-config-gen.{c,h}" >&2
+  [[ -s "$out/glimmer-kernels-cuda.cu" && -s "$out/obj/glimmer-config-gen.c" && -s "$out/obj/glimmer-config-gen.h" && -s "$out/obj/serve-boundary.c" && -s "$out/obj/serve-boundary.h" && -s "$out/psionic-glimmer-serve.seccomp.h" ]] || {
+    echo "glimmer-cuda-build.sh: COAX=skip requires pre-emitted $out/glimmer-kernels-cuda.cu, $out/obj/{glimmer-config-gen,serve-boundary}.{c,h}, and $out/psionic-glimmer-serve.seccomp.h" >&2
     exit 1
   }
 else
@@ -82,9 +82,10 @@ EOF
   pids=()
   psionic_coax_emit "$out/glimmer-kernels-cuda.notes.jsonl" "$coax" cuda "$repo/psionic/lib/glimmer/cuda-kernels.coax" "${coax_pkg[@]}" --release > "$out/glimmer-kernels-cuda.cu" & pids+=($!)
   psionic_coax_emit "$out/glimmer-config.notes.jsonl" "$coax" c "$gl_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/glimmer-config-gen.h" > "$out/obj/glimmer-config-gen.c" & pids+=($!)
-  psionic_coax_trust "$out/psionic-glimmer-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  psionic_coax_sandbox "$out" "psionic-glimmer-serve" "$coax" "${coax_pkg[@]}" --library -- \
     "$repo/psionic/lib/glimmer/config.coax" \
-    "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" & pids+=($!)
+    "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
+    "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
   for p in "${pids[@]}"; do wait "$p"; done
 fi
 
@@ -108,14 +109,15 @@ fi
 
 pids=()
 "$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/glimmer-config-gen.c" -o "$out/obj/glimmer-config.o" & pids+=($!)
+"$cc" -std=c11 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-host.c" -o "$out/obj/cuda-host.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/cuda-cc-worker.c" -o "$out/obj/cuda-cc-worker.o" & pids+=($!)
 "$cc" "${cflags[@]}" -c "$here/glimmer-cuda.c" -o "$out/obj/glimmer-cuda.o" & pids+=($!)
-"$cxx" "${cxxflags[@]}" -c "$here/glimmer-cuda.c" -o "$out/obj/glimmer-serve.o" & pids+=($!)
+"$cxx" "${cxxflags[@]}" -I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-glimmer-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -c "$here/glimmer-cuda.c" -o "$out/obj/glimmer-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
-"$cxx" -O3 "$out/obj/glimmer-serve.o" "$out/obj/glimmer-cuda.o" "$out/obj/glimmer-config.o" "$out/obj/parent-watch.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
+"$cxx" -O3 "$out/obj/glimmer-serve.o" "$out/obj/glimmer-cuda.o" "$out/obj/glimmer-config.o" "$out/obj/serve-boundary.o" "$out/obj/parent-watch.o" "$out/obj/cuda-cc-worker.o" "$out/obj/cuda-host.o" "${compat_objs[@]}" \
   "${compat_ldflags[@]}" -ldl -lpthread -lm -o "$out/psionic-glimmer-serve"
 
 ptx_bundle="${PTX_BUNDLE:-auto}"

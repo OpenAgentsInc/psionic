@@ -1412,6 +1412,11 @@ static bool nc_resolve_model_defaults(
 #ifndef NEMOCHONK_SERVE_NO_MAIN
 /* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
 int main(int argc, char **argv) {
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    if (psionic_sandbox_has_trap_flag(argc, argv)) {
+        return psionic_sandbox_run_trap_selftest("psionic-nemochonk-serve");
+    }
+#endif
     NcMetalConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.max_seq = 32768;
@@ -1486,7 +1491,8 @@ int main(int argc, char **argv) {
                 "  --prompt TEXT       Run one-shot CLI generation and exit\n"
                 "  --max-tokens N      Max tokens for --prompt (default 256)\n"
                 "  --temp F            Temperature for --prompt (default 0.0 greedy)\n"
-                "  --effort LEVEL      Default reasoning effort: low|high|max|none (default high)\n");
+                "  --effort LEVEL      Default reasoning effort: low|high|max|none (default high)\n"
+                "  --test-confinement-trap  Run post-init OS confinement red-team self-test and exit\n");
             return 0;
         }
     }
@@ -1652,9 +1658,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* HTTP Server mode */
-    signal(SIGINT, nc_on_signal);
-    signal(SIGTERM, nc_on_signal);
+    /* HTTP Server mode (use sigaction without SA_RESTART so SIGTERM wakes accept() immediately) */
+    {
+        struct sigaction sa_stop;
+        memset(&sa_stop, 0, sizeof(sa_stop));
+        sa_stop.sa_handler = nc_on_signal;
+        sigemptyset(&sa_stop.sa_mask);
+        sa_stop.sa_flags = 0;
+        sigaction(SIGINT, &sa_stop, nullptr);
+        sigaction(SIGTERM, &sa_stop, nullptr);
+    }
     signal(SIGPIPE, SIG_IGN);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1675,9 +1688,29 @@ int main(int argc, char **argv) {
     if (listen(lfd, 16) != 0) {
         perror("listen"); psionic_parent_watch_stop(&parent_watch); close(lfd); nc_metal_close(eng); return 1;
     }
-    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), port);
+    int bound_port = port;
+    {
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0) {
+            bound_port = (int)ntohs(bound.sin_port);
+        }
+    }
+    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), bound_port);
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    {
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(cfg.model_dir, cfg.kernels_path, nullptr, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "error: post-init confinement failed: %s\n", sb_err);
+            psionic_parent_watch_stop(&parent_watch);
+            close(lfd);
+            nc_metal_close(eng);
+            return 1;
+        }
+    }
+#endif
     fprintf(stderr, "[nemochonk] listening on http://%s:%d/v1 (model=%s, max_seq=%d)\n",
-            host.c_str(), port, model_id.c_str(), cfg.max_seq);
+            host.c_str(), bound_port, model_id.c_str(), cfg.max_seq);
 
     std::mutex infer_mu;
     std::vector<uint32_t> cached_tokens;
@@ -1817,7 +1850,7 @@ int main(int argc, char **argv) {
                 int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
                 PsionicResidencySnapshot rsnap;
                 psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
-                char syb_fields[400];
+                char syb_fields[640];
                 (void)psionic_format_server_info_syb_fields_json(
                     syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
                 int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);

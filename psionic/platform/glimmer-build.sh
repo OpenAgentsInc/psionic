@@ -78,7 +78,7 @@ pids=()
 { printf '#pragma METAL fp contract(fast)\n'; psionic_coax_emit "$out/glimmer-kernels.notes.jsonl" "$coax" metal-compute "$repo/psionic/lib/glimmer/metal-kernels.coax" "${coax_pkg[@]}" --release; } > "$out/glimmer-kernels.metal" & pids+=($!)
 psionic_coax_header "$coax" "$gl_bundle" "${coax_pkg[@]}" -o "$out/obj/glimmer-config-gen.h" & pids+=($!)
 psionic_coax_emit "$out/glimmer-config.notes.jsonl" "$coax" lib "$gl_bundle" "${coax_pkg[@]}" --release -o "$out/obj/glimmer-config.o" & pids+=($!)
-psionic_coax_trust "$out/psionic-glimmer-serve.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+psionic_coax_sandbox "$out" "psionic-glimmer-serve" "$coax" "${coax_pkg[@]}" --library -- \
   "$repo/psionic/lib/glimmer/config.coax" \
   "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
   "$repo/psionic/lib/kernel-spill-policy.coax" & pids+=($!)
@@ -97,13 +97,14 @@ fi
 
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$here" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -I"$out/obj" -I"$here" -c "$here/glimmer-metal.c" -o "$out/obj/glimmer-metal.o" & pids+=($!)
-/usr/bin/clang++ -x c++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -DGL_METAL_SERVE_ONLY -I"$out/obj" -I"$here" -c "$here/glimmer-metal.c" -o "$out/obj/glimmer-serve.o" & pids+=($!)
+/usr/bin/clang++ -x c++ -std=c++17 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror -DGL_METAL_SERVE_ONLY -DPSIONIC_SANDBOX_HEADER=\"psionic-glimmer-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -I"$out" -I"$out/obj" -I"$here" -c "$here/glimmer-metal.c" -o "$out/obj/glimmer-serve.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 /usr/bin/clang++ -mmacosx-version-min=15.0 -Wl,-w -O3 \
-  "$out/obj/glimmer-serve.o" "$out/obj/glimmer-metal.o" "$out/obj/glimmer-config.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
+  "$out/obj/glimmer-serve.o" "$out/obj/glimmer-metal.o" "$out/obj/glimmer-config.o" "$out/obj/serve-boundary.o" "$out/obj/parent-watch.o" "$out/obj/metal-host.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-glimmer-serve"
 /usr/bin/strip -x "$out/psionic-glimmer-serve"
 

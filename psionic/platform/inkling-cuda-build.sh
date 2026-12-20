@@ -11416,8 +11416,8 @@ if [ "$ptx_bundle" = "only" ]; then
 fi
 
 if [[ "$coax" == "skip" ]]; then
-  [[ -s "$out/obj/json-schema.c" && -s "$out/obj/json-schema.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" ]] || {
-    echo "inkling-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{json-schema,batch-coax}.{c,h}" >&2
+  [[ -s "$out/obj/json-schema.c" && -s "$out/obj/json-schema.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" && -s "$out/obj/serve-boundary.c" && -s "$out/obj/serve-boundary.h" ]] || {
+    echo "inkling-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{json-schema,batch-coax,serve-boundary}.{c,h}" >&2
     exit 1
   }
 else
@@ -11434,13 +11434,14 @@ EOF
   psionic_coax_emit "$out/batch-coax.notes.jsonl" "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
   ink_exe=""
   if [ "$target" = windows ]; then ink_exe=".exe"; fi
-  psionic_coax_trust "$out/psionic-inkling-serve$ink_exe.trust.json" "$coax" "${coax_pkg[@]}" --library -- \
+  psionic_coax_sandbox "$out" "psionic-inkling-serve$ink_exe" "$coax" "${coax_pkg[@]}" --library -- \
     "$repo/psionic/lib/inkling/json-schema.coax" \
     "$repo/psionic/lib/tensor-manifest-pq.coax" \
     "$repo/psionic/lib/inkling-loop.coax" \
     "$repo/psionic/lib/qwen4/ngram-ast-draft.coax" \
     "$repo/psionic/lib/qwen4/tool-parse.coax" \
     "$repo/psionic/lib/roofline-ceiling.coax" \
+    "$repo/psionic/lib/kernel-spill-policy.coax" \
     "$repo/psionic/lib/batch-coax.coax"
   psionic_copy_trust_receipt "$out/psionic-inkling-serve$ink_exe.trust.json" "$out/psionic-inkling-cli$ink_exe.trust.json"
 fi
@@ -11473,6 +11474,7 @@ fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
+"$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/serve-boundary.c" -o "$out/obj/serve-boundary.o"
 "$cc" "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o"
 "$cc" "${cflags[@]}" -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o"
 "$cc" "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o"
@@ -11480,9 +11482,13 @@ fi
 for unit in cuda-host inkling-gguf inkling-safetensors psionic-image-io inkling-vision inkling-vision-serve psionic-sgmv-lora l3-cache inkling-cuda inkling-cli; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
-"$cc" "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o"
+ink_sb_flags=()
+if [ "$target" != windows ]; then
+  ink_sb_flags=(-I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-inkling-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1)
+fi
+"$cc" "${cflags[@]}" ${ink_sb_flags[@]+"${ink_sb_flags[@]}"} -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o"
 
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" "${compat_objs[@]}" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-image-io.o" "$out/obj/inkling-vision.o" "$out/obj/inkling-vision-serve.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/serve-boundary.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/parent-watch.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" "${compat_objs[@]}" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-serve$exe"
 "$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-safetensors.o" "$out/obj/psionic-sgmv-lora.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" "${compat_objs[@]}" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-cli$exe"

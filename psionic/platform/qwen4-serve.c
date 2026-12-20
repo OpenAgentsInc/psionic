@@ -1449,6 +1449,9 @@ struct ServerState {
 #endif
     int                   corpus_load_active;
     int                   corpus_loader_joinable;
+    int                   corpus_worker_running;
+    int                   corpus_worker_stop;
+    int                   corpus_worker_has_job;
     Q4AtomicInt           corpus_loader_done;
     Q4AtomicInt           corpus_stage_ready;
     int                   corpus_committed;
@@ -6621,7 +6624,7 @@ static void handle_props(ServerState *sv, int fd) {
         q4_kernel_cache_telemetry(&kc_hit, &kc_ms);
         PsionicResidencySnapshot rsnap;
         psionic_sample_residency_with_peak(&sv->abort_reg.peak_footprint_bytes, alloc_mb * 1048576LL, &rsnap);
-        char syb_fields[400];
+        char syb_fields[640];
         int sn = psionic_format_server_info_syb_fields_json(
             syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
         if (sn > 0) buf_add(&b, syb_fields, (size_t)sn);
@@ -12133,6 +12136,33 @@ static DWORD WINAPI q4_corpus_loader_entry(LPVOID arg) {
     q4_mutex_unlock(&sv->corpus_mu);
     return 0;
 }
+static DWORD WINAPI q4_corpus_persistent_worker_entry(LPVOID arg) {
+    ServerState *sv = (ServerState *)arg;
+    for (;;) {
+        q4_mutex_lock(&sv->corpus_mu);
+        while (!sv->corpus_worker_stop && !sv->corpus_worker_has_job) {
+            SleepConditionVariableCS(&sv->corpus_cv, &sv->corpus_mu, 50);
+        }
+        if (sv->corpus_worker_stop && !sv->corpus_worker_has_job) {
+            q4_mutex_unlock(&sv->corpus_mu);
+            break;
+        }
+        Q4CorpusLoadJob *job = sv->corpus_pending;
+        sv->corpus_worker_has_job = 0;
+        q4_mutex_unlock(&sv->corpus_mu);
+        if (job) q4_corpus_run_load_job(job);
+        q4_mutex_lock(&sv->corpus_mu);
+        if (job && job->http_status == 200) {
+            q4_atomic_store_int(&sv->corpus_stage_ready, 1);
+        } else {
+            sv->corpus_committed = 1;
+        }
+        q4_atomic_store_int(&sv->corpus_loader_done, 1);
+        WakeAllConditionVariable(&sv->corpus_cv);
+        q4_mutex_unlock(&sv->corpus_mu);
+    }
+    return 0;
+}
 #else
 static void *q4_corpus_loader_entry(void *arg) {
     Q4CorpusLoadJob *job = (Q4CorpusLoadJob *)arg;
@@ -12149,7 +12179,58 @@ static void *q4_corpus_loader_entry(void *arg) {
     q4_mutex_unlock(&sv->corpus_mu);
     return NULL;
 }
+static void *q4_corpus_persistent_worker_entry(void *arg) {
+    ServerState *sv = (ServerState *)arg;
+    for (;;) {
+        q4_mutex_lock(&sv->corpus_mu);
+        while (!sv->corpus_worker_stop && !sv->corpus_worker_has_job) {
+            pthread_cond_wait(&sv->corpus_cv, &sv->corpus_mu);
+        }
+        if (sv->corpus_worker_stop && !sv->corpus_worker_has_job) {
+            q4_mutex_unlock(&sv->corpus_mu);
+            break;
+        }
+        Q4CorpusLoadJob *job = sv->corpus_pending;
+        sv->corpus_worker_has_job = 0;
+        q4_mutex_unlock(&sv->corpus_mu);
+        if (job) q4_corpus_run_load_job(job);
+        q4_mutex_lock(&sv->corpus_mu);
+        if (job && job->http_status == 200) {
+            q4_atomic_store_int(&sv->corpus_stage_ready, 1);
+        } else {
+            sv->corpus_committed = 1;
+        }
+        q4_atomic_store_int(&sv->corpus_loader_done, 1);
+        pthread_cond_broadcast(&sv->corpus_cv);
+        q4_mutex_unlock(&sv->corpus_mu);
+    }
+    return NULL;
+}
 #endif
+
+PSIONIC_SEC_UNUSED static int q4_corpus_start_persistent_worker(ServerState *sv) {
+    if (!sv || !sv->ext_corpus_ready) return -1;
+    q4_mutex_lock(&sv->corpus_mu);
+    if (sv->corpus_worker_running) {
+        q4_mutex_unlock(&sv->corpus_mu);
+        return 0;
+    }
+    sv->corpus_worker_stop = 0;
+    sv->corpus_worker_has_job = 0;
+    int ok = 0;
+#ifdef _WIN32
+    sv->corpus_loader_th = CreateThread(NULL, 0, q4_corpus_persistent_worker_entry, sv, 0, NULL);
+    if (sv->corpus_loader_th) ok = 1;
+#else
+    if (q4_pthread_create_bounded(&sv->corpus_loader_th, 0, Q4_SERVE_AUX_STACK_BYTES,
+                                  q4_corpus_persistent_worker_entry, sv) == 0) {
+        ok = 1;
+    }
+#endif
+    if (ok) sv->corpus_worker_running = 1;
+    q4_mutex_unlock(&sv->corpus_mu);
+    return ok ? 0 : -1;
+}
 
 static void handle_corpus_add(ServerState *sv, int fd, const char *body, size_t body_len) {
     const char *end = body + body_len;
@@ -12361,16 +12442,26 @@ static void handle_corpus_add(ServerState *sv, int fd, const char *body, size_t 
     q4_atomic_store_int(&sv->corpus_stage_ready, 0);
 
     int spawned = 0;
+    if (sv->corpus_worker_running) {
+        sv->corpus_worker_has_job = 1;
 #ifdef _WIN32
-    sv->corpus_loader_th = CreateThread(NULL, 0, q4_corpus_loader_entry, job, 0, NULL);
-    if (sv->corpus_loader_th) { spawned = 1; sv->corpus_loader_joinable = 1; }
+        WakeAllConditionVariable(&sv->corpus_cv);
 #else
-    if (q4_pthread_create_bounded(&sv->corpus_loader_th, 0, Q4_SERVE_AUX_STACK_BYTES,
-                                  q4_corpus_loader_entry, job) == 0) {
-        spawned = 1;
-        sv->corpus_loader_joinable = 1;
-    }
+        pthread_cond_broadcast(&sv->corpus_cv);
 #endif
+        spawned = 1;
+    } else {
+#ifdef _WIN32
+        sv->corpus_loader_th = CreateThread(NULL, 0, q4_corpus_loader_entry, job, 0, NULL);
+        if (sv->corpus_loader_th) { spawned = 1; sv->corpus_loader_joinable = 1; }
+#else
+        if (q4_pthread_create_bounded(&sv->corpus_loader_th, 0, Q4_SERVE_AUX_STACK_BYTES,
+                                      q4_corpus_loader_entry, job) == 0) {
+            spawned = 1;
+            sv->corpus_loader_joinable = 1;
+        }
+#endif
+    }
     if (!spawned) {
         sv->corpus_pending = NULL;
         sv->corpus_load_active = 0;
@@ -15146,10 +15237,20 @@ static void q4_server_destroy_state(ServerState *sv) {
             sv->vision_cache_data[s] = NULL;
         }
     }
-    /* Join any pending background external-corpus loader thread BEFORE freeing corpora or tokenizer! */
+    /* Join persistent or pending background external-corpus loader thread BEFORE freeing corpora or tokenizer! */
     if (sv->ext_corpus_ready) {
         q4_mutex_lock(&sv->corpus_mu);
         int do_join = sv->corpus_loader_joinable;
+        if (sv->corpus_worker_running) {
+            sv->corpus_worker_stop = 1;
+            sv->corpus_worker_running = 0;
+            do_join = 1;
+#ifdef _WIN32
+            WakeAllConditionVariable(&sv->corpus_cv);
+#else
+            pthread_cond_broadcast(&sv->corpus_cv);
+#endif
+        }
         sv->corpus_loader_joinable = 0;
         q4_mutex_unlock(&sv->corpus_mu);
         if (do_join) {
@@ -15563,12 +15664,17 @@ static void q4_print_usage(FILE *out, const char *argv0) {
             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
             "[--ctx-size N] [--draft-k 2] [--dflash2 <dir>] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
             "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
-            "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
-            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw] [--probe-roofline [--json]]\n",
-            argv0);
-}
+             "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
+             "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw] [--probe-roofline [--json]] [--test-confinement-trap]\n",
+             argv0);
+ }
 
-int main(int argc, char **argv) {
+ int main(int argc, char **argv) {
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    if (psionic_sandbox_has_trap_flag(argc, argv)) {
+        return psionic_sandbox_run_trap_selftest("psionic-qwen4-serve");
+    }
+#endif
     const char *model_path = NULL;
     const char *bundle_dir = NULL;
 #ifdef __APPLE__
@@ -16140,8 +16246,15 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigint);
 #else
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, on_sigint);
-    signal(SIGTERM, on_sigint);
+    {
+        struct sigaction sa_stop;
+        memset(&sa_stop, 0, sizeof(sa_stop));
+        sa_stop.sa_handler = on_sigint;
+        sigemptyset(&sa_stop.sa_mask);
+        sa_stop.sa_flags = 0; /* Wake poll()/accept() immediately on SIGTERM/SIGINT */
+        sigaction(SIGINT, &sa_stop, NULL);
+        sigaction(SIGTERM, &sa_stop, NULL);
+    }
 #endif
 
     Q4ParentWatchCtx pw_ctx;
@@ -16666,6 +16779,37 @@ int main(int argc, char **argv) {
     pw_ctx.sv = &sv;
     q4_mutex_unlock(&pw_ctx.mu);
     psionic_parent_watch_set_listener(&parent_watch, lfd, host, bound_port);
+
+    if (q4_corpus_start_persistent_worker(&sv) != 0) {
+        fprintf(stderr, "psionic-qwen4-serve: failed to pre-start persistent /v1/corpus worker thread\n");
+        psionic_parent_watch_stop(&parent_watch);
+        q4_mutex_destroy(&pw_ctx.mu);
+        q4_sock_close(lfd);
+        q4_server_destroy_state(&sv);
+        qwen4_session_close(sess);
+        return 1;
+    }
+
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    {
+        const char *ro_primary = (bundle_dir && bundle_dir[0]) ? bundle_dir : model_path;
+        const char *ro_aux = (lora_path && lora_path[0]) ? lora_path
+                           : ((mmproj_path && mmproj_path[0]) ? mmproj_path
+                           : ((dflash_dir && dflash_dir[0]) ? dflash_dir : mtp_path));
+        const char *rw_cache = (l3_cache_dir && l3_cache_dir[0]) ? l3_cache_dir
+                             : ((prefix_cache_dir && prefix_cache_dir[0]) ? prefix_cache_dir : capture_dir);
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(ro_primary, ro_aux, rw_cache, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "psionic-qwen4-serve: post-init confinement failed: %s\n", sb_err);
+            psionic_parent_watch_stop(&parent_watch);
+            q4_mutex_destroy(&pw_ctx.mu);
+            q4_sock_close(lfd);
+            q4_server_destroy_state(&sv);
+            qwen4_session_close(sess);
+            return 1;
+        }
+    }
+#endif
 
     fprintf(stderr, "[psionic-qwen4-serve] listening on http://%s:%d | model=%s | ctx=%d | batch_slots=%d | prefix_slots=%d | mtp=%d (K=%d) | vision=%d | gpu_mb=%" PRId64 " | ple_mmap_mb=%" PRId64 "\n",
             host, bound_port, sv.model_id, sv.max_ctx, sv.max_slots, sv.prefix_slots,

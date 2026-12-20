@@ -111,7 +111,18 @@ static int pw_query_bound_port(int listen_fd) {
     return 0;
 }
 
-static void pw_poke_listener(int listen_fd, const char *wake_host, int bound_port) {
+#ifndef _WIN32
+static _Atomic int g_pw_confined = 0;
+#endif
+
+static void pw_poke_listener(int listen_fd,
+                             const char *wake_host,
+                             int bound_port
+#ifndef _WIN32
+                             , int has_listener_tid,
+                             pthread_t listener_tid
+#endif
+) {
 #ifdef _WIN32
     if (listen_fd >= 0) {
         (void)shutdown((SOCKET)(uintptr_t)listen_fd, SD_BOTH);
@@ -142,6 +153,12 @@ static void pw_poke_listener(int listen_fd, const char *wake_host, int bound_por
 #else
     if (listen_fd >= 0) {
         (void)shutdown(listen_fd, SHUT_RDWR);
+    }
+    if (atomic_load_explicit(&g_pw_confined, memory_order_acquire) != 0) {
+        if (has_listener_tid) {
+            (void)pthread_kill(listener_tid, SIGTERM);
+        }
+        return;
     }
     if (bound_port > 0 && bound_port <= 65535) {
         int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -184,6 +201,8 @@ typedef struct PsionicParentWatchImpl {
     void               *user_ctx;
     int                 listen_fd;
     int                 bound_port;
+    int                 has_listener_thread;
+    pthread_t           listener_thread;
     char                wake_host[64];
 } PsionicParentWatchImpl;
 
@@ -352,7 +371,13 @@ void psionic_parent_watch_stop(PsionicParentWatch *pw) {
     pw->started = 0;
 }
 
+void psionic_parent_watch_notify_confined(void) {}
+
 #else /* POSIX (__APPLE__, __linux__, etc.) */
+
+void psionic_parent_watch_notify_confined(void) {
+    atomic_store_explicit(&g_pw_confined, 1, memory_order_release);
+}
 
 typedef struct PsionicParentWatchImpl {
     pthread_mutex_t     mu;
@@ -365,6 +390,8 @@ typedef struct PsionicParentWatchImpl {
     void               *user_ctx;
     int                 listen_fd;
     int                 bound_port;
+    int                 has_listener_thread;
+    pthread_t           listener_thread;
     char                wake_host[64];
     int                 stop_pipe[2];
 #if defined(__APPLE__)
@@ -472,11 +499,13 @@ static void pw_fire_exit(PsionicParentWatch *pw, PsionicParentWatchImpl *impl) {
     pthread_mutex_lock(&impl->mu);
     int lfd = impl->listen_fd;
     int port = impl->bound_port;
+    int has_ltid = impl->has_listener_thread;
+    pthread_t ltid = impl->listener_thread;
     char host[64];
     memcpy(host, impl->wake_host, sizeof(host));
     pthread_mutex_unlock(&impl->mu);
-    if (lfd >= 0 || port > 0) {
-        pw_poke_listener(lfd, host, port);
+    if (lfd >= 0 || port > 0 || has_ltid) {
+        pw_poke_listener(lfd, host, port, has_ltid, ltid);
     }
 }
 
@@ -769,12 +798,14 @@ void psionic_parent_watch_set_listener(PsionicParentWatch *pw,
     pthread_mutex_lock(&impl->mu);
     impl->listen_fd = listen_fd;
     impl->bound_port = eff_port;
+    impl->listener_thread = pthread_self();
+    impl->has_listener_thread = 1;
     memcpy(impl->wake_host, host, sizeof(host));
     int already = atomic_load_explicit(&impl->triggered, memory_order_acquire);
     pthread_mutex_unlock(&impl->mu);
 
     if (already) {
-        pw_poke_listener(listen_fd, host, eff_port);
+        pw_poke_listener(listen_fd, host, eff_port, 1, pthread_self());
     }
 }
 
@@ -792,6 +823,7 @@ void psionic_parent_watch_stop(PsionicParentWatch *pw) {
     pthread_mutex_lock(&impl->mu);
     impl->listen_fd = -1;
     impl->bound_port = 0;
+    impl->has_listener_thread = 0;
     pthread_mutex_unlock(&impl->mu);
 
     atomic_store_explicit(&impl->stop_requested, 1, memory_order_release);

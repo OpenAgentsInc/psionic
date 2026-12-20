@@ -1481,6 +1481,11 @@ struct GlAtemEmitter {
 #ifndef GLIMMER_SERVE_NO_MAIN
 /* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
 int main(int argc, char **argv) {
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    if (psionic_sandbox_has_trap_flag(argc, argv)) {
+        return psionic_sandbox_run_trap_selftest("psionic-glimmer-serve");
+    }
+#endif
     GlMetalConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.max_seq = 32768;
@@ -1551,7 +1556,8 @@ int main(int argc, char **argv) {
                 "  --prompt TEXT       Run one-shot CLI generation and exit\n"
                 "  --max-tokens N      Max tokens for --prompt (default 256)\n"
                 "  --temp F            Temperature for --prompt (default 0.0 greedy)\n"
-                "  --effort LEVEL      Default reasoning effort: low|medium|high|xhigh (default high)\n");
+                "  --effort LEVEL      Default reasoning effort: low|medium|high|xhigh (default high)\n"
+                "  --test-confinement-trap  Run post-init OS confinement red-team self-test and exit\n");
             return 0;
         } else {
             fprintf(stderr, "error: unknown option '%s' (use --help)\n", a);
@@ -1820,12 +1826,33 @@ int main(int argc, char **argv) {
     if (listen(lfd, 16) != 0) {
         perror("listen"); psionic_parent_watch_stop(&parent_watch); close(lfd); gl_metal_close(eng); return 1;
     }
-    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), port);
+    int bound_port = port;
+    {
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0) {
+            bound_port = (int)ntohs(bound.sin_port);
+        }
+    }
+    psionic_parent_watch_set_listener(&parent_watch, lfd, host.c_str(), bound_port);
+#if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
+    {
+        const char *aux_ro = (cfg.dflash_path && cfg.dflash_path[0]) ? cfg.dflash_path : cfg.mmproj_path;
+        char sb_err[256] = {0};
+        if (psionic_sandbox_enter_sidecar(cfg.model_path, aux_ro, nullptr, sb_err, sizeof(sb_err)) != 0) {
+            fprintf(stderr, "error: post-init confinement failed: %s\n", sb_err);
+            psionic_parent_watch_stop(&parent_watch);
+            close(lfd);
+            gl_metal_close(eng);
+            return 1;
+        }
+    }
+#endif
     {
         GlMetalInfo boot_info;
         gl_metal_info(eng, &boot_info);
         fprintf(stderr, "[glimmer] listening on http://%s:%d/v1 (model=%s, max_seq=%d, dflash=%s, draft_k=%d)\n",
-                host.c_str(), port, model_id.c_str(), boot_info.max_seq,
+                host.c_str(), bound_port, model_id.c_str(), boot_info.max_seq,
                 boot_info.dflash_ready ? "ready" : "off", boot_info.draft_k);
     }
 
@@ -2052,7 +2079,7 @@ int main(int argc, char **argv) {
                 int64_t fb_gpu = (int64_t)(info.weights_bytes + info.state_bytes);
                 PsionicResidencySnapshot rsnap;
                 psionic_sample_residency_with_peak(&abort_reg.peak_footprint_bytes, fb_gpu, &rsnap);
-                char syb_fields[400];
+                char syb_fields[640];
                 (void)psionic_format_server_info_syb_fields_json(
                     syb_fields, sizeof(syb_fields), live_inf, draining, &rsnap, kc_hit, kc_ms);
                 int64_t alloc_mb = fb_gpu / (1024LL * 1024LL);
