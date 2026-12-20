@@ -927,7 +927,7 @@ gl_attn_trunk_flash_m5 :: (
                 l_row[thread] = 0.0f32;
                 al_row[thread] = 0.0f32;
             }
-            o_tg[thread] = 0.0f32;
+            for u:0..<32 { o_tg[thread * 32 + u] = 0.0f32; }
             s_tg[thread] = 0.0f32;
         }
 
@@ -1453,7 +1453,7 @@ gl_dflash_attn_block :: (
                 l_row[thread] = 0.0f32;
                 al_row[thread] = 0.0f32;
             }
-            o_tg[thread] = 0.0f32;
+            for u:0..<32 { o_tg[thread * 32 + u] = 0.0f32; }
             s_tg[thread] = 0.0f32;
         }
 

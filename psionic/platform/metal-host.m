@@ -3367,7 +3367,20 @@ enum {
     PM_M5_K_I8_I4_32X64 = 42,
     PM_M5_K_POSTNORM_I8 = 43,
     PM_M5_K_SWIGLU_I8 = 44,
-    PM_M5_K_COUNT = 45
+    PM_M5_K_GEMV_I8_I4_TM64 = 45,
+    PM_M5_K_I8_I4_8X32_TM64 = 46,
+    PM_M5_K_I8_I4_16X32_TM64 = 47,
+    PM_M5_K_I8_I4_16X64_TM64 = 48,
+    PM_M5_K_I8_I4_32X64_TM64 = 49,
+    PM_M5_K_I8_I4_64X64_TM64 = 50,
+    PM_M5_K_CVT_F32_BF16 = 51,
+    PM_M5_K_BF16_16X32_TM32 = 52,
+    PM_M5_K_ATTN_TRUNK_FA2 = 53,
+    PM_M5_K_DFLASH_ATTN_FA2 = 54,
+    PM_M5_K_DFLASH_ATTN_REDUCE = 55,
+    PM_M5_K_ATTN_TRUNK_REDUCE = 56,
+    PM_M5_K_LOGITS_TOPK = 57,
+    PM_M5_K_COUNT = 58
 };
 
 static const char *const PM_M5_KERNEL_NAMES[PM_M5_K_COUNT] = {
@@ -3383,7 +3396,12 @@ static const char *const PM_M5_KERNEL_NAMES[PM_M5_K_COUNT] = {
     "pm_m5_mm_i4b_16",   "pm_m5_mm_i4b_32",   "pm_m5_mm_i4b_64",   "pm_m5_mm_i4b_128",
     "pm_m5_ref_bf16_32", "pm_m5_ref_q8s_32",  "pm_m5_ref_q4k_32",  "pm_m5_ref_q6k_32",  "pm_m5_ref_q4s4_32",
     "pm_m5_mm_i8_i4_8x64", "pm_m5_mm_i8_i4_16x64", "pm_m5_mm_i8_i4_16x64_fast",
-    "pm_m5_mm_i8_i4_32x64", "pm_m5_postnorm_res_prenorm_i8", "pm_m5_swiglu_f32_i8"
+    "pm_m5_mm_i8_i4_32x64", "pm_m5_postnorm_res_prenorm_i8", "pm_m5_swiglu_f32_i8",
+    "pm_m5_gemv_i8_i4_tm64", "pm_m5_mm_i8_i4_8x32_tm64", "pm_m5_mm_i8_i4_16x32_tm64",
+    "pm_m5_mm_i8_i4_16x64_tm64", "pm_m5_mm_i8_i4_32x64_tm64", "pm_m5_mm_i8_i4_64x64_tm64",
+    "pm_m5_cvt_f32_bf16", "pm_m5_mm_bf16_16x32_tm32",
+    "pm_m5_attn_trunk_fa2", "pm_m5_dflash_attn_fa2", "pm_m5_dflash_attn_reduce",
+    "pm_m5_attn_trunk_reduce", "pm_m5_logits_softcap_topk"
 };
 
 static const char PM_M5_MSL_SOURCE[] =
@@ -4529,6 +4547,1082 @@ static const char PM_M5_MSL_SOURCE[] =
 "        a.x_sum[gb] = sc * sq;\n"
 "    }\n"
 "}\n"
+"struct PmM5I8I4TmArgs {\n"
+"    int64_t items;\n"
+"    int64_t rows;\n"
+"    int64_t cols;\n"
+"    int64_t n_tok;\n"
+"    device const uchar *wq;  int64_t wq_cnt;\n"
+"    device const half2 *wdm; int64_t wdm_cnt;\n"
+"    device const char  *xq;  int64_t xq_cnt;\n"
+"    device const half  *xd;  int64_t xd_cnt;\n"
+"    device const float *xs;  int64_t xs_cnt;\n"
+"    device float       *out; int64_t out_cnt;\n"
+"};\n"
+"kernel void pm_m5_gemv_i8_i4_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols;\n"
+"    const int r = int(tgid) * 8 + int(tid >> 4u);\n"
+"    if (r >= rows) return;\n"
+"    const int kp = int(tid & 15u), rt64 = r >> 6, r_in = r & 63, n_grp = cols >> 7;\n"
+"    const device uchar *wq_row = a.wq + (int64_t)rt64 * n_grp * 4096 + r_in * 16 + kp;\n"
+"    const device half2 *wdm_row = a.wdm + (int64_t)rt64 * n_grp * 64 + r_in;\n"
+"    float acc = 0.0f;\n"
+"    for (int g = 0; g < n_grp; ++g) {\n"
+"        const device uchar *wb = wq_row + g * 4096;\n"
+"        const device char2 *xp = (const device char2 *)(a.xq + g * 128 + kp * 2);\n"
+"        uchar b0 = wb[0], b1 = wb[1024], b2 = wb[2048], b3 = wb[3072];\n"
+"        char2 x0 = xp[0], x1 = xp[16], x2 = xp[32], x3 = xp[48];\n"
+"        int lo0 = int(as_type<char>(uchar(b0 << 4u))) >> 4, hi0 = int(as_type<char>(b0)) >> 4;\n"
+"        int lo1 = int(as_type<char>(uchar(b1 << 4u))) >> 4, hi1 = int(as_type<char>(b1)) >> 4;\n"
+"        int lo2 = int(as_type<char>(uchar(b2 << 4u))) >> 4, hi2 = int(as_type<char>(b2)) >> 4;\n"
+"        int lo3 = int(as_type<char>(uchar(b3 << 4u))) >> 4, hi3 = int(as_type<char>(b3)) >> 4;\n"
+"        int isum = int(x0.x)*lo0 + int(x0.y)*hi0 + int(x1.x)*lo1 + int(x1.y)*hi1 +\n"
+"                   int(x2.x)*lo2 + int(x2.y)*hi2 + int(x3.x)*lo3 + int(x3.y)*hi3;\n"
+"        isum += simd_shuffle_xor(isum, 1u);\n"
+"        isum += simd_shuffle_xor(isum, 2u);\n"
+"        isum += simd_shuffle_xor(isum, 4u);\n"
+"        isum += simd_shuffle_xor(isum, 8u);\n"
+"        half2 dm = wdm_row[g * 64];\n"
+"        acc = fma(-a.xs[g], float(dm.y), fma(float(isum), float(a.xd[g]) * float(dm.x), acc));\n"
+"    }\n"
+"    if (kp == 0) a.out[r] = acc;\n"
+"}\n"
+"kernel void pm_m5_mm_i8_i4_8x32_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols, n_tok = (int)a.n_tok;\n"
+"    const int rt64 = int(tgid >> 1u), half_r = int(tgid & 1u), r0 = rt64 * 64 + half_r * 32;\n"
+"    if (r0 >= rows) return;\n"
+"    const int n_grp = cols >> 7;\n"
+"    constexpr auto d0 = matmul2d_descriptor(8, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto da = matmul2d_descriptor(8, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d0, execution_simdgroups<2>> op0;\n"
+"    matmul2d<da, execution_simdgroups<2>> opa;\n"
+"    using TX = tensor<device int8_t, extents<int32_t, 32, 8>, tensor_inline>;\n"
+"    using TW = tensor<device int4b_format, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    auto fsum = op0.template get_destination_cooperative_tensor<TX, TW, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 4; ++i) fsum[i] = 0.0f;\n"
+"    int dr0 = fsum.get_multidimensional_index(uint16_t(0))[0];\n"
+"    int dt0 = fsum.get_multidimensional_index(uint16_t(0))[1];\n"
+"    int dtc = min(dt0, n_tok - 1);\n"
+"    const device int8_t *xq = (const device int8_t *)a.xq;\n"
+"    const device uchar  *wq_tile = a.wq + (int64_t)rt64 * n_grp * 4096 + half_r * 512;\n"
+"    const device half2  *wdm_tile = a.wdm + (int64_t)rt64 * n_grp * 64 + half_r * 32 + dr0;\n"
+"    const device half   *xd0 = a.xd + (int64_t)dtc * n_grp;\n"
+"    const device float  *xs0 = a.xs + (int64_t)dtc * n_grp;\n"
+"    for (int g = 0; g < n_grp; ++g) {\n"
+"        auto ct = op0.template get_destination_cooperative_tensor<TX, TW, int32_t>();\n"
+"        const device int8_t *xb = xq + g * 128;\n"
+"        const device uchar  *wb = wq_tile + g * 4096;\n"
+"        TX X0((device int8_t *)xb,        extents<int32_t, 32, 8>(),  array<int32_t, 2>({1, cols}));\n"
+"        TW W0((device uchar *)wb,         extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X1((device int8_t *)(xb + 32), extents<int32_t, 32, 8>(),  array<int32_t, 2>({1, cols}));\n"
+"        TW W1((device uchar *)(wb + 1024),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X2((device int8_t *)(xb + 64), extents<int32_t, 32, 8>(),  array<int32_t, 2>({1, cols}));\n"
+"        TW W2((device uchar *)(wb + 2048),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X3((device int8_t *)(xb + 96), extents<int32_t, 32, 8>(),  array<int32_t, 2>({1, cols}));\n"
+"        TW W3((device uchar *)(wb + 3072),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"        op0.run(X0, W0, ct); opa.run(X1, W1, ct); opa.run(X2, W2, ct); opa.run(X3, W3, ct);\n"
+"        const device half2 *mp = wdm_tile + g * 64;\n"
+"        float dx = float(xd0[g]), xsv = xs0[g];\n"
+"        fsum[0] = fma(-xsv, float(mp[0].y), fma(float(ct[0]), dx * float(mp[0].x), fsum[0]));\n"
+"        fsum[1] = fma(-xsv, float(mp[1].y), fma(float(ct[1]), dx * float(mp[1].x), fsum[1]));\n"
+"        fsum[2] = fma(-xsv, float(mp[2].y), fma(float(ct[2]), dx * float(mp[2].x), fsum[2]));\n"
+"        fsum[3] = fma(-xsv, float(mp[3].y), fma(float(ct[3]), dx * float(mp[3].x), fsum[3]));\n"
+"    }\n"
+"    if (n_tok == 8) {\n"
+"        tensor<device float, extents<int32_t, 32, 8>, tensor_inline> tC(a.out + r0, extents<int32_t, 32, 8>(), array<int32_t, 2>({1, rows}));\n"
+"        fsum.store(tC);\n"
+"    } else if (dt0 < n_tok) {\n"
+"        device float *dp = a.out + (int64_t)dt0 * rows + r0 + dr0;\n"
+"        dp[0] = fsum[0]; dp[1] = fsum[1]; dp[2] = fsum[2]; dp[3] = fsum[3];\n"
+"    }\n"
+"}\n"
+"kernel void pm_m5_mm_i8_i4_16x32_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols, n_tok = (int)a.n_tok;\n"
+"    const int rt64 = int(tgid >> 1u), half_r = int(tgid & 1u), r0 = rt64 * 64 + half_r * 32;\n"
+"    if (r0 >= rows) return;\n"
+"    const int n_grp = cols >> 7;\n"
+"    constexpr auto d0 = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto da = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d0, execution_simdgroups<2>> op0;\n"
+"    matmul2d<da, execution_simdgroups<2>> opa;\n"
+"    using TX = tensor<device int8_t, extents<int32_t, 32, 16>, tensor_inline>;\n"
+"    using TW = tensor<device int4b_format, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    auto fsum = op0.template get_destination_cooperative_tensor<TX, TW, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 8; ++i) fsum[i] = 0.0f;\n"
+"    int dr0 = fsum.get_multidimensional_index(uint16_t(0))[0];\n"
+"    int dt0 = fsum.get_multidimensional_index(uint16_t(0))[1];\n"
+"    int dt1 = fsum.get_multidimensional_index(uint16_t(4))[1];\n"
+"    int dtc0 = min(dt0, n_tok - 1), dtc1 = min(dt1, n_tok - 1);\n"
+"    const device int8_t *xq = (const device int8_t *)a.xq;\n"
+"    const device uchar  *wq_tile = a.wq + (int64_t)rt64 * n_grp * 4096 + half_r * 512;\n"
+"    const device half2  *wdm_tile = a.wdm + (int64_t)rt64 * n_grp * 64 + half_r * 32 + dr0;\n"
+"    const device half   *xd0 = a.xd + (int64_t)dtc0 * n_grp, *xd1 = a.xd + (int64_t)dtc1 * n_grp;\n"
+"    const device float  *xs0 = a.xs + (int64_t)dtc0 * n_grp, *xs1 = a.xs + (int64_t)dtc1 * n_grp;\n"
+"        for (int g = 0; g < n_grp; ++g) {\n"
+"            auto ct = op0.template get_destination_cooperative_tensor<TX, TW, int32_t>();\n"
+"            const device int8_t *xb = xq + g * 128;\n"
+"            const device uchar  *wb = wq_tile + g * 4096;\n"
+"            TX X0((device int8_t *)xb,        extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"            TW W0((device uchar *)wb,         extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"            TX X1((device int8_t *)(xb + 32), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"            TW W1((device uchar *)(wb + 1024),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"            TX X2((device int8_t *)(xb + 64), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"            TW W2((device uchar *)(wb + 2048),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"            TX X3((device int8_t *)(xb + 96), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"            TW W3((device uchar *)(wb + 3072),extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"            op0.run(X0, W0, ct); opa.run(X1, W1, ct); opa.run(X2, W2, ct); opa.run(X3, W3, ct);\n"
+"            const device half2 *mp = wdm_tile + g * 64;\n"
+"            float dw0 = float(mp[0].x), dw1 = float(mp[1].x), dw2 = float(mp[2].x), dw3 = float(mp[3].x);\n"
+"            float wm0 = float(mp[0].y), wm1 = float(mp[1].y), wm2 = float(mp[2].y), wm3 = float(mp[3].y);\n"
+"            float dxa = float(xd0[g]), xsa = xs0[g], dxb = float(xd1[g]), xsb = xs1[g];\n"
+"            fsum[0] = fma(-xsa, wm0, fma(float(ct[0]), dxa * dw0, fsum[0]));\n"
+"            fsum[1] = fma(-xsa, wm1, fma(float(ct[1]), dxa * dw1, fsum[1]));\n"
+"            fsum[2] = fma(-xsa, wm2, fma(float(ct[2]), dxa * dw2, fsum[2]));\n"
+"            fsum[3] = fma(-xsa, wm3, fma(float(ct[3]), dxa * dw3, fsum[3]));\n"
+"            fsum[4] = fma(-xsb, wm0, fma(float(ct[4]), dxb * dw0, fsum[4]));\n"
+"            fsum[5] = fma(-xsb, wm1, fma(float(ct[5]), dxb * dw1, fsum[5]));\n"
+"            fsum[6] = fma(-xsb, wm2, fma(float(ct[6]), dxb * dw2, fsum[6]));\n"
+"            fsum[7] = fma(-xsb, wm3, fma(float(ct[7]), dxb * dw3, fsum[7]));\n"
+"        }\n"
+"    if (n_tok == 16) {\n"
+"        tensor<device float, extents<int32_t, 32, 16>, tensor_inline> tC(a.out + r0, extents<int32_t, 32, 16>(), array<int32_t, 2>({1, rows}));\n"
+"        fsum.store(tC);\n"
+"    } else {\n"
+"        if (dt0 < n_tok) { device float *d0p = a.out + (int64_t)dt0 * rows + r0 + dr0; d0p[0]=fsum[0]; d0p[1]=fsum[1]; d0p[2]=fsum[2]; d0p[3]=fsum[3]; }\n"
+"        if (dt1 < n_tok) { device float *d1p = a.out + (int64_t)dt1 * rows + r0 + dr0; d1p[0]=fsum[4]; d1p[1]=fsum[5]; d1p[2]=fsum[6]; d1p[3]=fsum[7]; }\n"
+"    }\n"
+"}\n"
+"kernel void pm_m5_mm_i8_i4_16x64_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols, n_tok = (int)a.n_tok;\n"
+"    const int rt64 = int(tgid), r0 = rt64 * 64;\n"
+"    if (r0 >= rows) return;\n"
+"    const int n_grp = cols >> 7;\n"
+"    constexpr auto d0 = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto da = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d0, execution_simdgroups<4>> op0;\n"
+"    matmul2d<da, execution_simdgroups<4>> opa;\n"
+"    using TX = tensor<device int8_t, extents<int32_t, 32, 16>, tensor_inline>;\n"
+"    using TW = tensor<device int4b_format, extents<int32_t, 32, 64>, tensor_inline>;\n"
+"    auto fsum = op0.template get_destination_cooperative_tensor<TX, TW, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 8; ++i) fsum[i] = 0.0f;\n"
+"    int dr0 = fsum.get_multidimensional_index(uint16_t(0))[0];\n"
+"    int dt0 = fsum.get_multidimensional_index(uint16_t(0))[1];\n"
+"    int dt1 = fsum.get_multidimensional_index(uint16_t(4))[1];\n"
+"    int dtc0 = min(dt0, n_tok - 1), dtc1 = min(dt1, n_tok - 1);\n"
+"    const device int8_t *xq = (const device int8_t *)a.xq;\n"
+"    const device uchar  *wq_tile = a.wq + (int64_t)rt64 * n_grp * 4096;\n"
+"    const device half2  *wdm_tile = a.wdm + (int64_t)rt64 * n_grp * 64 + dr0;\n"
+"    const device half   *xd0 = a.xd + (int64_t)dtc0 * n_grp, *xd1 = a.xd + (int64_t)dtc1 * n_grp;\n"
+"    const device float  *xs0 = a.xs + (int64_t)dtc0 * n_grp, *xs1 = a.xs + (int64_t)dtc1 * n_grp;\n"
+"    for (int g = 0; g < n_grp; ++g) {\n"
+"        auto ct = op0.template get_destination_cooperative_tensor<TX, TW, int32_t>();\n"
+"        const device int8_t *xb = xq + g * 128;\n"
+"        const device uchar  *wb = wq_tile + g * 4096;\n"
+"        TX X0((device int8_t *)xb,        extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W0((device uchar *)wb,         extents<int32_t, 32, 64>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X1((device int8_t *)(xb + 32), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W1((device uchar *)(wb + 1024),extents<int32_t, 32, 64>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X2((device int8_t *)(xb + 64), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W2((device uchar *)(wb + 2048),extents<int32_t, 32, 64>(), array<int32_t, 2>({1, 32}));\n"
+"        TX X3((device int8_t *)(xb + 96), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W3((device uchar *)(wb + 3072),extents<int32_t, 32, 64>(), array<int32_t, 2>({1, 32}));\n"
+"        op0.run(X0, W0, ct); opa.run(X1, W1, ct); opa.run(X2, W2, ct); opa.run(X3, W3, ct);\n"
+"        const device half2 *mp = wdm_tile + g * 64;\n"
+"        float dw0 = float(mp[0].x), dw1 = float(mp[1].x), dw2 = float(mp[2].x), dw3 = float(mp[3].x);\n"
+"        float wm0 = float(mp[0].y), wm1 = float(mp[1].y), wm2 = float(mp[2].y), wm3 = float(mp[3].y);\n"
+"        float dxa = float(xd0[g]), xsa = xs0[g], dxb = float(xd1[g]), xsb = xs1[g];\n"
+"        fsum[0] = fma(-xsa, wm0, fma(float(ct[0]), dxa * dw0, fsum[0]));\n"
+"        fsum[1] = fma(-xsa, wm1, fma(float(ct[1]), dxa * dw1, fsum[1]));\n"
+"        fsum[2] = fma(-xsa, wm2, fma(float(ct[2]), dxa * dw2, fsum[2]));\n"
+"        fsum[3] = fma(-xsa, wm3, fma(float(ct[3]), dxa * dw3, fsum[3]));\n"
+"        fsum[4] = fma(-xsb, wm0, fma(float(ct[4]), dxb * dw0, fsum[4]));\n"
+"        fsum[5] = fma(-xsb, wm1, fma(float(ct[5]), dxb * dw1, fsum[5]));\n"
+"        fsum[6] = fma(-xsb, wm2, fma(float(ct[6]), dxb * dw2, fsum[6]));\n"
+"        fsum[7] = fma(-xsb, wm3, fma(float(ct[7]), dxb * dw3, fsum[7]));\n"
+"    }\n"
+"    if (n_tok == 16) {\n"
+"        tensor<device float, extents<int32_t, 64, 16>, tensor_inline> tC(a.out + r0, extents<int32_t, 64, 16>(), array<int32_t, 2>({1, rows}));\n"
+"        fsum.store(tC);\n"
+"    } else {\n"
+"        if (dt0 < n_tok) { device float *d0p = a.out + (int64_t)dt0 * rows + r0 + dr0; d0p[0]=fsum[0]; d0p[1]=fsum[1]; d0p[2]=fsum[2]; d0p[3]=fsum[3]; }\n"
+"        if (dt1 < n_tok) { device float *d1p = a.out + (int64_t)dt1 * rows + r0 + dr0; d1p[0]=fsum[4]; d1p[1]=fsum[5]; d1p[2]=fsum[6]; d1p[3]=fsum[7]; }\n"
+"    }\n"
+"}\n"
+"template <int SUB_M>\n"
+"static inline void pm_m5_mm_i8_i4_pf_tm64_impl(constant PmM5I8I4TmArgs &a, uint tgid) {\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols, n_tok = (int)a.n_tok;\n"
+"    const int t_tiles = (n_tok + SUB_M - 1) / SUB_M;\n"
+"    const int rt = int(tgid / (uint)t_tiles), r0 = rt * 64;\n"
+"    const int t0 = int(tgid % (uint)t_tiles) * SUB_M;\n"
+"    if (t0 >= n_tok || r0 >= rows) return;\n"
+"    const int nt = min(SUB_M, n_tok - t0), n_grp = cols >> 7;\n"
+"    constexpr int NB = SUB_M >> 3;\n"
+"    constexpr auto d0 = matmul2d_descriptor(SUB_M, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto da = matmul2d_descriptor(SUB_M, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d0, execution_simdgroups<4>> op0;\n"
+"    matmul2d<da, execution_simdgroups<4>> opa;\n"
+"    using TX = tensor<device int8_t, extents<int32_t, 32, SUB_M>, tensor_inline>;\n"
+"    using TW = tensor<device int4b_format, extents<int32_t, 32, 64>, tensor_inline>;\n"
+"    auto fsum = op0.template get_destination_cooperative_tensor<TX, TW, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < uint16_t(NB * 4); ++i) fsum[i] = 0.0f;\n"
+"    int rb[NB], tb[NB], dtc[NB];\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (int b = 0; b < NB; ++b) {\n"
+"        auto ix = fsum.get_multidimensional_index(uint16_t(b * 4));\n"
+"        rb[b] = ix[0]; tb[b] = ix[1]; dtc[b] = min(ix[1], nt - 1);\n"
+"    }\n"
+"    const device uchar *wq_tile = a.wq + (int64_t)rt * n_grp * 4096;\n"
+"    const device half2 *wdm_base = a.wdm + (int64_t)rt * n_grp * 64;\n"
+"    for (int g = 0; g < n_grp; ++g) {\n"
+"        auto ct = op0.template get_destination_cooperative_tensor<TX, TW, int32_t>();\n"
+"        const device int8_t *xb = (const device int8_t *)(a.xq + (int64_t)t0 * cols + g * 128);\n"
+"        const device uchar  *wb = wq_tile + g * 4096;\n"
+"        TX X0((device int8_t *)xb,        extents<int32_t, 32, SUB_M>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W0((device uchar *)wb,         extents<int32_t, 32, 64>(),    array<int32_t, 2>({1, 32}));\n"
+"        TX X1((device int8_t *)(xb + 32), extents<int32_t, 32, SUB_M>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W1((device uchar *)(wb + 1024),extents<int32_t, 32, 64>(),    array<int32_t, 2>({1, 32}));\n"
+"        TX X2((device int8_t *)(xb + 64), extents<int32_t, 32, SUB_M>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W2((device uchar *)(wb + 2048),extents<int32_t, 32, 64>(),    array<int32_t, 2>({1, 32}));\n"
+"        TX X3((device int8_t *)(xb + 96), extents<int32_t, 32, SUB_M>(), array<int32_t, 2>({1, cols}));\n"
+"        TW W3((device uchar *)(wb + 3072),extents<int32_t, 32, 64>(),    array<int32_t, 2>({1, 32}));\n"
+"        op0.run(X0, W0, ct); opa.run(X1, W1, ct); opa.run(X2, W2, ct); opa.run(X3, W3, ct);\n"
+"        const device half2 *mp_g = wdm_base + g * 64;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (int b = 0; b < NB; ++b) {\n"
+"            const device half2 *mp = mp_g + rb[b];\n"
+"            int64_t xo = (int64_t)(t0 + dtc[b]) * n_grp + g;\n"
+"            float dx = float(a.xd[xo]), xsv = a.xs[xo];\n"
+"            fsum[b*4+0] = fma(-xsv, float(mp[0].y), fma(float(ct[b*4+0]), dx * float(mp[0].x), fsum[b*4+0]));\n"
+"            fsum[b*4+1] = fma(-xsv, float(mp[1].y), fma(float(ct[b*4+1]), dx * float(mp[1].x), fsum[b*4+1]));\n"
+"            fsum[b*4+2] = fma(-xsv, float(mp[2].y), fma(float(ct[b*4+2]), dx * float(mp[2].x), fsum[b*4+2]));\n"
+"            fsum[b*4+3] = fma(-xsv, float(mp[3].y), fma(float(ct[b*4+3]), dx * float(mp[3].x), fsum[b*4+3]));\n"
+"        }\n"
+"    }\n"
+"    if (nt == SUB_M) {\n"
+"        tensor<device float, extents<int32_t, 64, SUB_M>, tensor_inline> tC(a.out + (int64_t)t0 * rows + r0, extents<int32_t, 64, SUB_M>(), array<int32_t, 2>({1, rows}));\n"
+"        fsum.store(tC);\n"
+"    } else {\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (int b = 0; b < NB; ++b) {\n"
+"            if (tb[b] < nt) {\n"
+"                device float *dp = a.out + (int64_t)(t0 + tb[b]) * rows + r0 + rb[b];\n"
+"                dp[0] = fsum[b*4+0]; dp[1] = fsum[b*4+1]; dp[2] = fsum[b*4+2]; dp[3] = fsum[b*4+3];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n"
+"kernel void pm_m5_mm_i8_i4_32x64_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid < a.items) pm_m5_mm_i8_i4_pf_tm64_impl<32>(a, tgid);\n"
+"}\n"
+"kernel void pm_m5_mm_i8_i4_64x64_tm64(constant PmM5I8I4TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid < a.items) pm_m5_mm_i8_i4_pf_tm64_impl<64>(a, tgid);\n"
+"}\n"
+"struct PmM5CvtBf16Args {\n"
+"    int64_t items;\n"
+"    int64_t count4;\n"
+"    device const float4 *src; int64_t src_cnt;\n"
+"    device bfloat       *dst; int64_t dst_cnt;\n"
+"};\n"
+"kernel void pm_m5_cvt_f32_bf16(constant PmM5CvtBf16Args &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    int64_t idx = (int64_t)tgid * 128 + (int64_t)tid;\n"
+"    if (idx < a.count4) {\n"
+"        float4 v = a.src[idx];\n"
+"        device bfloat *d = a.dst + idx * 4;\n"
+"        d[0] = bfloat(v.x); d[1] = bfloat(v.y); d[2] = bfloat(v.z); d[3] = bfloat(v.w);\n"
+"    }\n"
+"}\n"
+"struct PmM5Bf16TmArgs {\n"
+"    int64_t items;\n"
+"    int64_t rows;\n"
+"    int64_t cols;\n"
+"    int64_t n_tok;\n"
+"    device const bfloat *w;   int64_t w_cnt;\n"
+"    device const bfloat *xb;  int64_t xb_cnt;\n"
+"    device float        *out; int64_t out_cnt;\n"
+"};\n"
+"kernel void pm_m5_mm_bf16_16x32_tm32(constant PmM5Bf16TmArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors; (void)tid;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int rows = (int)a.rows, cols = (int)a.cols, n_tok = (int)a.n_tok;\n"
+"    const int r_tiles = rows >> 5;\n"
+"    const int t0 = int(tgid / (uint)r_tiles) * 16, rt32 = int(tgid % (uint)r_tiles), r0 = rt32 * 32;\n"
+"    if (t0 >= n_tok || r0 >= rows) return;\n"
+"    const int nt = min(16, n_tok - t0), k_tiles = cols >> 5;\n"
+"    constexpr auto d0 = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto da = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d0, execution_simdgroups<2>> op0;\n"
+"    matmul2d<da, execution_simdgroups<2>> opa;\n"
+"    using TX = tensor<device bfloat, extents<int32_t, 32, 16>, tensor_inline>;\n"
+"    using TW = tensor<device bfloat, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    auto cT = op0.template get_destination_cooperative_tensor<TX, TW, float>();\n"
+"    const device bfloat *x_base = a.xb + (int64_t)t0 * cols;\n"
+"    const device bfloat *w_tile = a.w + (int64_t)rt32 * k_tiles * 1024;\n"
+"    { TX X0((device bfloat *)x_base, extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"      TW W0((device bfloat *)w_tile, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"      op0.run(X0, W0, cT); }\n"
+"    for (int s = 1; s < k_tiles; ++s) {\n"
+"        TX Xs((device bfloat *)(x_base + s * 32), extents<int32_t, 32, 16>(), array<int32_t, 2>({1, cols}));\n"
+"        TW Ws((device bfloat *)(w_tile + s * 1024), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"        opa.run(Xs, Ws, cT);\n"
+"    }\n"
+"    if (nt == 16) {\n"
+"        tensor<device float, extents<int32_t, 32, 16>, tensor_inline> tC(a.out + (int64_t)t0 * rows + r0, extents<int32_t, 32, 16>(), array<int32_t, 2>({1, rows}));\n"
+"        cT.store(tC);\n"
+"    } else {\n"
+"        int dr0 = cT.get_multidimensional_index(uint16_t(0))[0];\n"
+"        int dt0 = cT.get_multidimensional_index(uint16_t(0))[1];\n"
+"        int dt1 = cT.get_multidimensional_index(uint16_t(4))[1];\n"
+"        if (dt0 < nt) { device float *d0p = a.out + (int64_t)(t0 + dt0) * rows + r0 + dr0; d0p[0]=cT[0]; d0p[1]=cT[1]; d0p[2]=cT[2]; d0p[3]=cT[3]; }\n"
+"        if (dt1 < nt) { device float *d1p = a.out + (int64_t)(t0 + dt1) * rows + r0 + dr0; d1p[0]=cT[4]; d1p[1]=cT[5]; d1p[2]=cT[6]; d1p[3]=cT[7]; }\n"
+"    }\n"
+"}\n"
+"static inline float4 pm_m5_sig4(float4 x) {\n"
+"    return select(exp(x) / (1.0f + exp(x)), 1.0f / (1.0f + exp(-x)), x >= 0.0f);\n"
+"}\n"
+"static inline int4 pm_m5_round_s8_4(float4 z) {\n"
+"    return clamp(int4(select(z - 0.5f, z + 0.5f, z >= 0.0f)), -127, 127);\n"
+"}\n"
+"static inline float pm_m5_amax16(float4 a, float4 b, float4 c, float4 d) {\n"
+"    float4 m = fmax(fmax(fabs(a), fabs(b)), fmax(fabs(c), fabs(d)));\n"
+"    return fmax(fmax(m.x, m.y), fmax(m.z, m.w));\n"
+"}\n"
+"struct PmM5AttnTrunkArgs {\n"
+"    int64_t items;\n"
+"    int64_t n_tok, n_splits, qkv_stride, gate_off, pos0, is_swa, swa_win, kv_cap, emit_i8;\n"
+"    device const half  *q_f16;    int64_t q_cnt;\n"
+"    device const half  *k_cache;  int64_t k_cnt;\n"
+"    device const half  *v_cache;  int64_t v_cnt;\n"
+"    device const float *gate_in;  int64_t gate_cnt;\n"
+"    device float       *part_out; int64_t po_cnt;\n"
+"    device float       *part_ml;  int64_t pm_cnt;\n"
+"    device float       *out_f32;  int64_t out_cnt;\n"
+"    device char        *x_qs;     int64_t xq_cnt;\n"
+"    device ushort      *x_ds;     int64_t xd_cnt;\n"
+"    device float       *x_sum;    int64_t xs_cnt;\n"
+"};\n"
+"kernel void pm_m5_attn_trunk_fa2(constant PmM5AttnTrunkArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int n_tok = (int)a.n_tok, n_splits = (int)a.n_splits, pos0 = (int)a.pos0;\n"
+"    const int is_swa = (int)a.is_swa, swa_win = (int)a.swa_win, kv_cap = (int)a.kv_cap;\n"
+"    const int kv_splits = 2 * n_splits;\n"
+"    const int pair = int(tgid) / kv_splits, rem = int(tgid) - pair * kv_splits;\n"
+"    const int kv_h = rem / n_splits, sp = rem - kv_h * n_splits;\n"
+"    const int tq0 = pair * 2;\n"
+"    if (tq0 >= n_tok) return;\n"
+"    const int has_t1 = (tq0 + 1 < n_tok) ? 1 : 0;\n"
+"    const int m_rows = has_t1 ? 32 : 16;\n"
+"    const int pos_q0 = pos0 + tq0, pos_q1 = pos_q0 + has_t1;\n"
+"    const int kp_lo0 = (is_swa != 0 && pos_q0 >= swa_win) ? (pos_q0 - swa_win + 1) : 0;\n"
+"    const int kp_lo1 = (is_swa != 0 && pos_q1 >= swa_win) ? (pos_q1 - swa_win + 1) : 0;\n"
+"    const int kt_first = kp_lo0 >> 5, kt_end = (pos_q1 >> 5) + 1;\n"
+"    const int n_kt = kt_end - kt_first, kt_per = (n_kt + n_splits - 1) / n_splits;\n"
+"    const int kt_lo = kt_first + sp * kt_per, kt_hi = min(kt_lo + kt_per, kt_end);\n"
+"    threadgroup half  q_tg[32 * 128];\n"
+"    threadgroup half  p_tg[32 * 32];\n"
+"    threadgroup float row_max_p[64], row_sum_p[64], m_row[32], l_row[32], al_row[32];\n"
+"    const device half4 *q_src = (const device half4 *)(a.q_f16 + ((int64_t)(kv_h * n_tok + tq0) * 16) * 128);\n"
+"    threadgroup half4 *q_dst = (threadgroup half4 *)q_tg;\n"
+"    for (uint u = tid; u < 1024u; u += 128u) q_dst[u] = (has_t1 != 0 || u < 512u) ? q_src[u] : half4(0.0h);\n"
+"    if (tid < 32u) { m_row[tid] = -3.0e38f; l_row[tid] = 0.0f; al_row[tid] = 0.0f; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    constexpr auto d_qk0 = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto d_qka = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    constexpr auto d_pv  = matmul2d_descriptor(32, 64, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d_qk0, execution_simdgroups<4>> qk0;\n"
+"    matmul2d<d_qka, execution_simdgroups<4>> qka;\n"
+"    matmul2d<d_pv,  execution_simdgroups<4>> pv;\n"
+"    using TQ = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TK = tensor<device half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TP = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TV = tensor<device half, extents<int32_t, 64, 32>, tensor_inline>;\n"
+"    auto cO0 = pv.template get_destination_cooperative_tensor<TP, TV, float>();\n"
+"    auto cO1 = pv.template get_destination_cooperative_tensor<TP, TV, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 16; ++i) { cO0[i] = 0.0f; cO1[i] = 0.0f; }\n"
+"    TQ Q0(q_tg + 0,  extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q1(q_tg + 32, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q2(q_tg + 64, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q3(q_tg + 96, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TP P0(p_tg,      extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"    const uint sg = tid >> 5u, lane = tid & 31u;\n"
+"    const int r0 = cO0.get_multidimensional_index(uint16_t(0))[1];\n"
+"    const int r1 = cO0.get_multidimensional_index(uint16_t(4))[1];\n"
+"    const int c0_b = cO0.get_multidimensional_index(uint16_t(0))[0];\n"
+"    const int pq0 = (r0 < 16) ? pos_q0 : pos_q1, kl0 = (r0 < 16) ? kp_lo0 : kp_lo1;\n"
+"    const int pq1 = (r1 < 16) ? pos_q0 : pos_q1, kl1 = (r1 < 16) ? kp_lo0 : kp_lo1;\n"
+"    for (int kt = kt_lo; kt < kt_hi; ++kt) {\n"
+"        int k_base = kt * 32;\n"
+"        int slot0 = (is_swa != 0) ? (k_base % kv_cap) : k_base;\n"
+"        const device half *kp = a.k_cache + (int64_t)slot0 * 256 + kv_h * 128;\n"
+"        auto cS = qk0.template get_destination_cooperative_tensor<TQ, TK, float>();\n"
+"        TK K0((device half *)(kp + 0),  extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        TK K1((device half *)(kp + 32), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        TK K2((device half *)(kp + 64), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        TK K3((device half *)(kp + 96), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        qk0.run(Q0, K0, cS); qka.run(Q1, K1, cS); qka.run(Q2, K2, cS); qka.run(Q3, K3, cS);\n"
+"        float m0 = -3.0e38f, m1 = -3.0e38f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int gk0 = k_base + cS.get_multidimensional_index(i)[0];\n"
+"            float v0 = (r0 < m_rows && gk0 >= kl0 && gk0 <= pq0) ? cS[i] : -3.0e38f;\n"
+"            cS[i] = v0; m0 = fmax(m0, v0);\n"
+"            int gk1 = k_base + cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float v1 = (r1 < m_rows && gk1 >= kl1 && gk1 <= pq1) ? cS[i + 4] : -3.0e38f;\n"
+"            cS[i + 4] = v1; m1 = fmax(m1, v1);\n"
+"        }\n"
+"        m0 = fmax(m0, simd_shuffle_xor(m0, 1u)); m0 = fmax(m0, simd_shuffle_xor(m0, 8u));\n"
+"        m1 = fmax(m1, simd_shuffle_xor(m1, 1u)); m1 = fmax(m1, simd_shuffle_xor(m1, 8u));\n"
+"        if ((lane & 9u) == 0u) { row_max_p[r0 * 2 + int(sg & 1u)] = m0; row_max_p[r1 * 2 + int(sg & 1u)] = m1; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) {\n"
+"            float mx = fmax(row_max_p[tid * 2], row_max_p[tid * 2 + 1]);\n"
+"            float mo = m_row[tid], lo = l_row[tid];\n"
+"            float mn = fmax(mx, mo);\n"
+"            float al = (lo == 0.0f) ? 0.0f : ((mn > mo) ? exp(mo - mn) : 1.0f);\n"
+"            m_row[tid] = mn; al_row[tid] = al;\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float mn0 = m_row[r0], mn1 = m_row[r1], s0 = 0.0f, s1 = 0.0f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int c0i = cS.get_multidimensional_index(i)[0];\n"
+"            float w0 = (cS[i] > -1.0e37f) ? exp(cS[i] - mn0) : 0.0f;\n"
+"            p_tg[r0 * 32 + c0i] = half(w0); s0 += w0;\n"
+"            int c1i = cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float w1 = (cS[i + 4] > -1.0e37f) ? exp(cS[i + 4] - mn1) : 0.0f;\n"
+"            p_tg[r1 * 32 + c1i] = half(w1); s1 += w1;\n"
+"        }\n"
+"        s0 += simd_shuffle_xor(s0, 1u); s0 += simd_shuffle_xor(s0, 8u);\n"
+"        s1 += simd_shuffle_xor(s1, 1u); s1 += simd_shuffle_xor(s1, 8u);\n"
+"        if ((lane & 9u) == 0u) { row_sum_p[r0 * 2 + int(sg & 1u)] = s0; row_sum_p[r1 * 2 + int(sg & 1u)] = s1; }\n"
+"        if (kt > kt_lo) {\n"
+"            float al0 = al_row[r0], al1 = al_row[r1];\n"
+"            if (al0 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[c]*=al0; cO0[8+c]*=al0; cO1[c]*=al0; cO1[8+c]*=al0; } }\n"
+"            if (al1 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[4+c]*=al1; cO0[12+c]*=al1; cO1[4+c]*=al1; cO1[12+c]*=al1; } }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) l_row[tid] = l_row[tid] * al_row[tid] + row_sum_p[tid * 2] + row_sum_p[tid * 2 + 1];\n"
+"        const device half *vp = a.v_cache + (int64_t)slot0 * 256 + kv_h * 128;\n"
+"        TV V0((device half *)(vp + 0),  extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        TV V1((device half *)(vp + 64), extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 256}));\n"
+"        pv.run(P0, V0, cO0); pv.run(P0, V1, cO1);\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    }\n"
+"    if (n_splits > 1) {\n"
+"        if (r0 < m_rows) {\n"
+"            int tq = tq0 + (r0 >> 4), hq = kv_h * 16 + (r0 & 15), hi = tq * 32 + hq;\n"
+"            device float *po = a.part_out + ((int64_t)hi * n_splits + sp) * 128;\n"
+"            float z = (kt_lo < kt_hi) ? 1.0f : 0.0f;\n"
+"            *(device float4 *)(po + c0_b)      = float4(cO0[0], cO0[1], cO0[2], cO0[3]) * z;\n"
+"            *(device float4 *)(po + 32 + c0_b) = float4(cO0[8], cO0[9], cO0[10], cO0[11]) * z;\n"
+"            *(device float4 *)(po + 64 + c0_b) = float4(cO1[0], cO1[1], cO1[2], cO1[3]) * z;\n"
+"            *(device float4 *)(po + 96 + c0_b) = float4(cO1[8], cO1[9], cO1[10], cO1[11]) * z;\n"
+"        }\n"
+"        if (r1 < m_rows) {\n"
+"            int tq = tq0 + (r1 >> 4), hq = kv_h * 16 + (r1 & 15), hi = tq * 32 + hq;\n"
+"            device float *po = a.part_out + ((int64_t)hi * n_splits + sp) * 128;\n"
+"            float z = (kt_lo < kt_hi) ? 1.0f : 0.0f;\n"
+"            *(device float4 *)(po + c0_b)      = float4(cO0[4], cO0[5], cO0[6], cO0[7]) * z;\n"
+"            *(device float4 *)(po + 32 + c0_b) = float4(cO0[12], cO0[13], cO0[14], cO0[15]) * z;\n"
+"            *(device float4 *)(po + 64 + c0_b) = float4(cO1[4], cO1[5], cO1[6], cO1[7]) * z;\n"
+"            *(device float4 *)(po + 96 + c0_b) = float4(cO1[12], cO1[13], cO1[14], cO1[15]) * z;\n"
+"        }\n"
+"        if (tid < uint(m_rows)) {\n"
+"            int tq = tq0 + int(tid >> 4u), hq = kv_h * 16 + int(tid & 15u), hi = tq * 32 + hq;\n"
+"            int64_t mlb = ((int64_t)hi * n_splits + sp) * 2;\n"
+"            a.part_ml[mlb + 0] = (kt_lo < kt_hi) ? m_row[tid] : -3.0e38f;\n"
+"            a.part_ml[mlb + 1] = (kt_lo < kt_hi) ? l_row[tid] : 0.0f;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    const int qkv_stride = (int)a.qkv_stride, gate_off = (int)a.gate_off;\n"
+"    float4 y0a = float4(0.0f), y0b = float4(0.0f), y0c = float4(0.0f), y0d = float4(0.0f);\n"
+"    float4 y1a = float4(0.0f), y1b = float4(0.0f), y1c = float4(0.0f), y1d = float4(0.0f);\n"
+"    int hi0 = 0, hi1 = 0;\n"
+"    if (r0 < m_rows) {\n"
+"        int tq = tq0 + (r0 >> 4), hq = kv_h * 16 + (r0 & 15); hi0 = tq * 32 + hq;\n"
+"        float inv = (kt_lo < kt_hi && l_row[r0] > 0.0f) ? (1.0f / l_row[r0]) : 0.0f;\n"
+"        const device float *gp = a.gate_in + (int64_t)tq * qkv_stride + gate_off + hq * 128;\n"
+"        y0a = float4(cO0[0], cO0[1], cO0[2], cO0[3])     * inv * pm_m5_sig4(*(const device float4 *)(gp + c0_b));\n"
+"        y0b = float4(cO0[8], cO0[9], cO0[10], cO0[11])   * inv * pm_m5_sig4(*(const device float4 *)(gp + 32 + c0_b));\n"
+"        y0c = float4(cO1[0], cO1[1], cO1[2], cO1[3])     * inv * pm_m5_sig4(*(const device float4 *)(gp + 64 + c0_b));\n"
+"        y0d = float4(cO1[8], cO1[9], cO1[10], cO1[11])   * inv * pm_m5_sig4(*(const device float4 *)(gp + 96 + c0_b));\n"
+"    }\n"
+"    if (r1 < m_rows) {\n"
+"        int tq = tq0 + (r1 >> 4), hq = kv_h * 16 + (r1 & 15); hi1 = tq * 32 + hq;\n"
+"        float inv = (kt_lo < kt_hi && l_row[r1] > 0.0f) ? (1.0f / l_row[r1]) : 0.0f;\n"
+"        const device float *gp = a.gate_in + (int64_t)tq * qkv_stride + gate_off + hq * 128;\n"
+"        y1a = float4(cO0[4], cO0[5], cO0[6], cO0[7])     * inv * pm_m5_sig4(*(const device float4 *)(gp + c0_b));\n"
+"        y1b = float4(cO0[12], cO0[13], cO0[14], cO0[15]) * inv * pm_m5_sig4(*(const device float4 *)(gp + 32 + c0_b));\n"
+"        y1c = float4(cO1[4], cO1[5], cO1[6], cO1[7])     * inv * pm_m5_sig4(*(const device float4 *)(gp + 64 + c0_b));\n"
+"        y1d = float4(cO1[12], cO1[13], cO1[14], cO1[15]) * inv * pm_m5_sig4(*(const device float4 *)(gp + 96 + c0_b));\n"
+"    }\n"
+"    if (a.emit_i8 == 0) {\n"
+"        if (r0 < m_rows) {\n"
+"            device float *op = a.out_f32 + (int64_t)hi0 * 128;\n"
+"            *(device float4 *)(op + c0_b) = y0a; *(device float4 *)(op + 32 + c0_b) = y0b;\n"
+"            *(device float4 *)(op + 64 + c0_b) = y0c; *(device float4 *)(op + 96 + c0_b) = y0d;\n"
+"        }\n"
+"        if (r1 < m_rows) {\n"
+"            device float *op = a.out_f32 + (int64_t)hi1 * 128;\n"
+"            *(device float4 *)(op + c0_b) = y1a; *(device float4 *)(op + 32 + c0_b) = y1b;\n"
+"            *(device float4 *)(op + 64 + c0_b) = y1c; *(device float4 *)(op + 96 + c0_b) = y1d;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    float am0 = pm_m5_amax16(y0a, y0b, y0c, y0d), am1 = pm_m5_amax16(y1a, y1b, y1c, y1d);\n"
+"    am0 = fmax(am0, simd_shuffle_xor(am0, 1u)); am0 = fmax(am0, simd_shuffle_xor(am0, 8u));\n"
+"    am1 = fmax(am1, simd_shuffle_xor(am1, 1u)); am1 = fmax(am1, simd_shuffle_xor(am1, 8u));\n"
+"    if ((lane & 9u) == 0u) { row_max_p[r0 * 2 + int(sg & 1u)] = am0; row_max_p[r1 * 2 + int(sg & 1u)] = am1; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (tid < uint(m_rows)) {\n"
+"        float amax = fmax(row_max_p[tid * 2], row_max_p[tid * 2 + 1]);\n"
+"        half sc_h = half(amax * (1.0f / 127.0f));\n"
+"        al_row[tid] = float(sc_h);\n"
+"        int tq = tq0 + int(tid >> 4u), hq = kv_h * 16 + int(tid & 15u);\n"
+"        a.x_ds[tq * 32 + hq] = as_type<ushort>(sc_h);\n"
+"    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float isc0 = (r0 < m_rows && al_row[r0] > 0.0f) ? (1.0f / al_row[r0]) : 0.0f;\n"
+"    float isc1 = (r1 < m_rows && al_row[r1] > 0.0f) ? (1.0f / al_row[r1]) : 0.0f;\n"
+"    int4 q0a = pm_m5_round_s8_4(y0a * isc0), q0b = pm_m5_round_s8_4(y0b * isc0), q0c = pm_m5_round_s8_4(y0c * isc0), q0d = pm_m5_round_s8_4(y0d * isc0);\n"
+"    int4 q1a = pm_m5_round_s8_4(y1a * isc1), q1b = pm_m5_round_s8_4(y1b * isc1), q1c = pm_m5_round_s8_4(y1c * isc1), q1d = pm_m5_round_s8_4(y1d * isc1);\n"
+"    if (r0 < m_rows) {\n"
+"        device char *qp = a.x_qs + (int64_t)hi0 * 128;\n"
+"        *(device char4 *)(qp + c0_b) = char4(q0a); *(device char4 *)(qp + 32 + c0_b) = char4(q0b);\n"
+"        *(device char4 *)(qp + 64 + c0_b) = char4(q0c); *(device char4 *)(qp + 96 + c0_b) = char4(q0d);\n"
+"    }\n"
+"    if (r1 < m_rows) {\n"
+"        device char *qp = a.x_qs + (int64_t)hi1 * 128;\n"
+"        *(device char4 *)(qp + c0_b) = char4(q1a); *(device char4 *)(qp + 32 + c0_b) = char4(q1b);\n"
+"        *(device char4 *)(qp + 64 + c0_b) = char4(q1c); *(device char4 *)(qp + 96 + c0_b) = char4(q1d);\n"
+"    }\n"
+"    int4 s0v = q0a + q0b + q0c + q0d, s1v = q1a + q1b + q1c + q1d;\n"
+"    float sq0 = float(s0v.x + s0v.y + s0v.z + s0v.w), sq1 = float(s1v.x + s1v.y + s1v.z + s1v.w);\n"
+"    sq0 += simd_shuffle_xor(sq0, 1u); sq0 += simd_shuffle_xor(sq0, 8u);\n"
+"    sq1 += simd_shuffle_xor(sq1, 1u); sq1 += simd_shuffle_xor(sq1, 8u);\n"
+"    if ((lane & 9u) == 0u) { row_sum_p[r0 * 2 + int(sg & 1u)] = sq0; row_sum_p[r1 * 2 + int(sg & 1u)] = sq1; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (tid < uint(m_rows)) {\n"
+"        int tq = tq0 + int(tid >> 4u), hq = kv_h * 16 + int(tid & 15u);\n"
+"        a.x_sum[tq * 32 + hq] = al_row[tid] * (row_sum_p[tid * 2] + row_sum_p[tid * 2 + 1]);\n"
+"    }\n"
+"}\n"
+"struct PmM5DFlashAttnArgs {\n"
+"    int64_t items;\n"
+"    int64_t n_tok, n_splits, pos0, swa_win, kv_cap, emit_i8;\n"
+"    device const half *q_f16;    int64_t q_cnt;\n"
+"    device const half *k_blk;    int64_t kb_cnt;\n"
+"    device const half *v_blk;    int64_t vb_cnt;\n"
+"    device const half *k_cache;  int64_t kc_cnt;\n"
+"    device const half *v_cache;  int64_t vc_cnt;\n"
+"    device float      *part_out; int64_t po_cnt;\n"
+"    device float      *part_ml;  int64_t pm_cnt;\n"
+"    device float      *out_f32;  int64_t out_cnt;\n"
+"    device char       *x_qs;     int64_t xq_cnt;\n"
+"    device ushort     *x_ds;     int64_t xd_cnt;\n"
+"    device float      *x_sum;    int64_t xs_cnt;\n"
+"};\n"
+"kernel void pm_m5_dflash_attn_fa2(constant PmM5DFlashAttnArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int n_tok = (int)a.n_tok, n_splits = (int)a.n_splits, pos0 = (int)a.pos0;\n"
+"    const int swa_win = (int)a.swa_win, kv_cap = (int)a.kv_cap;\n"
+"    const int kv_splits = 8 * n_splits;\n"
+"    const int half_idx = int(tgid) / kv_splits, rem = int(tgid) - half_idx * kv_splits;\n"
+"    const int kv_h = rem / n_splits, sp = rem - kv_h * n_splits;\n"
+"    const int t0 = half_idx * 8;\n"
+"    if (t0 >= n_tok) return;\n"
+"    const int m_toks = min(8, n_tok - t0), m_rows = m_toks * 4;\n"
+"    const int kp_lo0 = (pos0 + t0 >= swa_win) ? (pos0 + t0 - swa_win + 1) : 0;\n"
+"    const int kt_first = kp_lo0 >> 5, kt_end = (kp_lo0 < pos0) ? ((pos0 + 31) >> 5) : kt_first;\n"
+"    const int n_kt = kt_end - kt_first, kt_per = (n_kt + n_splits - 1) / n_splits;\n"
+"    const int kt_lo = kt_first + sp * kt_per, kt_hi = min(kt_lo + kt_per, kt_end);\n"
+"    threadgroup half  q_tg[32 * 128];\n"
+"    threadgroup half  p_tg[32 * 32];\n"
+"    threadgroup float row_max_p[64], row_sum_p[64], m_row[32], l_row[32], al_row[32];\n"
+"    const device half4 *q_src = (const device half4 *)(a.q_f16 + ((int64_t)(kv_h * n_tok + t0) * 4) * 128);\n"
+"    threadgroup half4 *q_dst = (threadgroup half4 *)q_tg;\n"
+"    for (uint u = tid; u < 1024u; u += 128u) q_dst[u] = (int(u) < m_rows * 32) ? q_src[u] : half4(0.0h);\n"
+"    if (tid < 32u) { m_row[tid] = -3.0e38f; l_row[tid] = 0.0f; al_row[tid] = 0.0f; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    constexpr auto d_qk0 = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);\n"
+"    constexpr auto d_qka = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    constexpr auto d_pv  = matmul2d_descriptor(32, 64, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+"    matmul2d<d_qk0, execution_simdgroups<4>> qk0;\n"
+"    matmul2d<d_qka, execution_simdgroups<4>> qka;\n"
+"    matmul2d<d_pv,  execution_simdgroups<4>> pv;\n"
+"    using TQ = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TK = tensor<device half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TP = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;\n"
+"    using TV = tensor<device half, extents<int32_t, 64, 32>, tensor_inline>;\n"
+"    auto cO0 = pv.template get_destination_cooperative_tensor<TP, TV, float>();\n"
+"    auto cO1 = pv.template get_destination_cooperative_tensor<TP, TV, float>();\n"
+"    #pragma clang loop unroll(full)\n"
+"    for (uint16_t i = 0; i < 16; ++i) { cO0[i] = 0.0f; cO1[i] = 0.0f; }\n"
+"    TQ Q0(q_tg + 0,  extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q1(q_tg + 32, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q2(q_tg + 64, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TQ Q3(q_tg + 96, extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 128}));\n"
+"    TP P0(p_tg,      extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 32}));\n"
+"    const uint sg = tid >> 5u, lane = tid & 31u;\n"
+"    const int r0 = cO0.get_multidimensional_index(uint16_t(0))[1];\n"
+"    const int r1 = cO0.get_multidimensional_index(uint16_t(4))[1];\n"
+"    const int c0_b = cO0.get_multidimensional_index(uint16_t(0))[0];\n"
+"    const int pq0 = pos0 + t0 + (r0 >> 2), kl0 = (pq0 >= swa_win) ? (pq0 - swa_win + 1) : 0;\n"
+"    const int pq1 = pos0 + t0 + (r1 >> 2), kl1 = (pq1 >= swa_win) ? (pq1 - swa_win + 1) : 0;\n"
+"    bool has_acc = false;\n"
+"    for (int kt = kt_lo; kt < kt_hi; ++kt) {\n"
+"        int k_base = kt * 32, slot0 = k_base % kv_cap;\n"
+"        const device half *kp = a.k_cache + (int64_t)slot0 * 1024 + kv_h * 128;\n"
+"        auto cS = qk0.template get_destination_cooperative_tensor<TQ, TK, float>();\n"
+"        TK K0((device half *)(kp + 0),  extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K1((device half *)(kp + 32), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K2((device half *)(kp + 64), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K3((device half *)(kp + 96), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        qk0.run(Q0, K0, cS); qka.run(Q1, K1, cS); qka.run(Q2, K2, cS); qka.run(Q3, K3, cS);\n"
+"        float m0 = -3.0e38f, m1 = -3.0e38f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int gk0 = k_base + cS.get_multidimensional_index(i)[0];\n"
+"            float v0 = (r0 < m_rows && gk0 >= kl0 && gk0 < pos0) ? cS[i] : -3.0e38f;\n"
+"            cS[i] = v0; m0 = fmax(m0, v0);\n"
+"            int gk1 = k_base + cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float v1 = (r1 < m_rows && gk1 >= kl1 && gk1 < pos0) ? cS[i + 4] : -3.0e38f;\n"
+"            cS[i + 4] = v1; m1 = fmax(m1, v1);\n"
+"        }\n"
+"        m0 = fmax(m0, simd_shuffle_xor(m0, 1u)); m0 = fmax(m0, simd_shuffle_xor(m0, 8u));\n"
+"        m1 = fmax(m1, simd_shuffle_xor(m1, 1u)); m1 = fmax(m1, simd_shuffle_xor(m1, 8u));\n"
+"        if ((lane & 9u) == 0u) { row_max_p[r0 * 2 + int(sg & 1u)] = m0; row_max_p[r1 * 2 + int(sg & 1u)] = m1; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) {\n"
+"            float mx = fmax(row_max_p[tid * 2], row_max_p[tid * 2 + 1]);\n"
+"            float mo = m_row[tid], lo = l_row[tid], mn = fmax(mx, mo);\n"
+"            m_row[tid] = mn; al_row[tid] = (lo == 0.0f) ? 0.0f : ((mn > mo) ? exp(mo - mn) : 1.0f);\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float mn0 = m_row[r0], mn1 = m_row[r1], s0 = 0.0f, s1 = 0.0f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int c0i = cS.get_multidimensional_index(i)[0];\n"
+"            float w0 = (cS[i] > -1.0e37f) ? exp(cS[i] - mn0) : 0.0f;\n"
+"            p_tg[r0 * 32 + c0i] = half(w0); s0 += w0;\n"
+"            int c1i = cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float w1 = (cS[i + 4] > -1.0e37f) ? exp(cS[i + 4] - mn1) : 0.0f;\n"
+"            p_tg[r1 * 32 + c1i] = half(w1); s1 += w1;\n"
+"        }\n"
+"        s0 += simd_shuffle_xor(s0, 1u); s0 += simd_shuffle_xor(s0, 8u);\n"
+"        s1 += simd_shuffle_xor(s1, 1u); s1 += simd_shuffle_xor(s1, 8u);\n"
+"        if ((lane & 9u) == 0u) { row_sum_p[r0 * 2 + int(sg & 1u)] = s0; row_sum_p[r1 * 2 + int(sg & 1u)] = s1; }\n"
+"        if (has_acc) {\n"
+"            float al0 = al_row[r0], al1 = al_row[r1];\n"
+"            if (al0 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[c]*=al0; cO0[8+c]*=al0; cO1[c]*=al0; cO1[8+c]*=al0; } }\n"
+"            if (al1 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[4+c]*=al1; cO0[12+c]*=al1; cO1[4+c]*=al1; cO1[12+c]*=al1; } }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) l_row[tid] = l_row[tid] * al_row[tid] + row_sum_p[tid * 2] + row_sum_p[tid * 2 + 1];\n"
+"        const device half *vp = a.v_cache + (int64_t)slot0 * 1024 + kv_h * 128;\n"
+"        TV V0((device half *)(vp + 0),  extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TV V1((device half *)(vp + 64), extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        pv.run(P0, V0, cO0); pv.run(P0, V1, cO1);\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        has_acc = true;\n"
+"    }\n"
+"    if (sp == n_splits - 1) {\n"
+"        const device half *kp = a.k_blk + kv_h * 128;\n"
+"        auto cS = qk0.template get_destination_cooperative_tensor<TQ, TK, float>();\n"
+"        TK K0((device half *)(kp + 0),  extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K1((device half *)(kp + 32), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K2((device half *)(kp + 64), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TK K3((device half *)(kp + 96), extents<int32_t, 32, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        qk0.run(Q0, K0, cS); qka.run(Q1, K1, cS); qka.run(Q2, K2, cS); qka.run(Q3, K3, cS);\n"
+"        float m0 = -3.0e38f, m1 = -3.0e38f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int bt0 = cS.get_multidimensional_index(i)[0];\n"
+"            float v0 = (r0 < m_rows && bt0 < n_tok && (pos0 + bt0) >= kl0) ? cS[i] : -3.0e38f;\n"
+"            cS[i] = v0; m0 = fmax(m0, v0);\n"
+"            int bt1 = cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float v1 = (r1 < m_rows && bt1 < n_tok && (pos0 + bt1) >= kl1) ? cS[i + 4] : -3.0e38f;\n"
+"            cS[i + 4] = v1; m1 = fmax(m1, v1);\n"
+"        }\n"
+"        m0 = fmax(m0, simd_shuffle_xor(m0, 1u)); m0 = fmax(m0, simd_shuffle_xor(m0, 8u));\n"
+"        m1 = fmax(m1, simd_shuffle_xor(m1, 1u)); m1 = fmax(m1, simd_shuffle_xor(m1, 8u));\n"
+"        if ((lane & 9u) == 0u) { row_max_p[r0 * 2 + int(sg & 1u)] = m0; row_max_p[r1 * 2 + int(sg & 1u)] = m1; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) {\n"
+"            float mx = fmax(row_max_p[tid * 2], row_max_p[tid * 2 + 1]);\n"
+"            float mo = m_row[tid], lo = l_row[tid], mn = fmax(mx, mo);\n"
+"            m_row[tid] = mn; al_row[tid] = (lo == 0.0f) ? 0.0f : ((mn > mo) ? exp(mo - mn) : 1.0f);\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float mn0 = m_row[r0], mn1 = m_row[r1], s0 = 0.0f, s1 = 0.0f;\n"
+"        #pragma clang loop unroll(full)\n"
+"        for (uint16_t i = 0; i < 4; ++i) {\n"
+"            int c0i = cS.get_multidimensional_index(i)[0];\n"
+"            float w0 = (cS[i] > -1.0e37f) ? exp(cS[i] - mn0) : 0.0f;\n"
+"            p_tg[r0 * 32 + c0i] = half(w0); s0 += w0;\n"
+"            int c1i = cS.get_multidimensional_index(uint16_t(i + 4u))[0];\n"
+"            float w1 = (cS[i + 4] > -1.0e37f) ? exp(cS[i + 4] - mn1) : 0.0f;\n"
+"            p_tg[r1 * 32 + c1i] = half(w1); s1 += w1;\n"
+"        }\n"
+"        s0 += simd_shuffle_xor(s0, 1u); s0 += simd_shuffle_xor(s0, 8u);\n"
+"        s1 += simd_shuffle_xor(s1, 1u); s1 += simd_shuffle_xor(s1, 8u);\n"
+"        if ((lane & 9u) == 0u) { row_sum_p[r0 * 2 + int(sg & 1u)] = s0; row_sum_p[r1 * 2 + int(sg & 1u)] = s1; }\n"
+"        if (has_acc) {\n"
+"            float al0 = al_row[r0], al1 = al_row[r1];\n"
+"            if (al0 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[c]*=al0; cO0[8+c]*=al0; cO1[c]*=al0; cO1[8+c]*=al0; } }\n"
+"            if (al1 != 1.0f) { for (uint16_t c=0; c<4; ++c) { cO0[4+c]*=al1; cO0[12+c]*=al1; cO1[4+c]*=al1; cO1[12+c]*=al1; } }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid < 32u) l_row[tid] = l_row[tid] * al_row[tid] + row_sum_p[tid * 2] + row_sum_p[tid * 2 + 1];\n"
+"        const device half *vp = a.v_blk + kv_h * 128;\n"
+"        TV V0((device half *)(vp + 0),  extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        TV V1((device half *)(vp + 64), extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 1024}));\n"
+"        pv.run(P0, V0, cO0); pv.run(P0, V1, cO1);\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        has_acc = true;\n"
+"    }\n"
+"    if (n_splits > 1) {\n"
+"        if (r0 < m_rows) {\n"
+"            int tq = t0 + (r0 >> 2), hq = kv_h * 4 + (r0 & 3), hi = tq * 32 + hq;\n"
+"            device float *po = a.part_out + ((int64_t)hi * n_splits + sp) * 128;\n"
+"            float z = has_acc ? 1.0f : 0.0f;\n"
+"            *(device float4 *)(po + c0_b)      = float4(cO0[0], cO0[1], cO0[2], cO0[3]) * z;\n"
+"            *(device float4 *)(po + 32 + c0_b) = float4(cO0[8], cO0[9], cO0[10], cO0[11]) * z;\n"
+"            *(device float4 *)(po + 64 + c0_b) = float4(cO1[0], cO1[1], cO1[2], cO1[3]) * z;\n"
+"            *(device float4 *)(po + 96 + c0_b) = float4(cO1[8], cO1[9], cO1[10], cO1[11]) * z;\n"
+"        }\n"
+"        if (r1 < m_rows) {\n"
+"            int tq = t0 + (r1 >> 2), hq = kv_h * 4 + (r1 & 3), hi = tq * 32 + hq;\n"
+"            device float *po = a.part_out + ((int64_t)hi * n_splits + sp) * 128;\n"
+"            float z = has_acc ? 1.0f : 0.0f;\n"
+"            *(device float4 *)(po + c0_b)      = float4(cO0[4], cO0[5], cO0[6], cO0[7]) * z;\n"
+"            *(device float4 *)(po + 32 + c0_b) = float4(cO0[12], cO0[13], cO0[14], cO0[15]) * z;\n"
+"            *(device float4 *)(po + 64 + c0_b) = float4(cO1[4], cO1[5], cO1[6], cO1[7]) * z;\n"
+"            *(device float4 *)(po + 96 + c0_b) = float4(cO1[12], cO1[13], cO1[14], cO1[15]) * z;\n"
+"        }\n"
+"        if (tid < uint(m_rows)) {\n"
+"            int tq = t0 + int(tid >> 2u), hq = kv_h * 4 + int(tid & 3u), hi = tq * 32 + hq;\n"
+"            int64_t mlb = ((int64_t)hi * n_splits + sp) * 2;\n"
+"            a.part_ml[mlb + 0] = has_acc ? m_row[tid] : -3.0e38f;\n"
+"            a.part_ml[mlb + 1] = has_acc ? l_row[tid] : 0.0f;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    float inv0 = (r0 < m_rows && has_acc && l_row[r0] > 0.0f) ? (1.0f / l_row[r0]) : 0.0f;\n"
+"    float inv1 = (r1 < m_rows && has_acc && l_row[r1] > 0.0f) ? (1.0f / l_row[r1]) : 0.0f;\n"
+"    float4 y0a = float4(cO0[0], cO0[1], cO0[2], cO0[3]) * inv0, y0b = float4(cO0[8], cO0[9], cO0[10], cO0[11]) * inv0;\n"
+"    float4 y0c = float4(cO1[0], cO1[1], cO1[2], cO1[3]) * inv0, y0d = float4(cO1[8], cO1[9], cO1[10], cO1[11]) * inv0;\n"
+"    float4 y1a = float4(cO0[4], cO0[5], cO0[6], cO0[7]) * inv1, y1b = float4(cO0[12], cO0[13], cO0[14], cO0[15]) * inv1;\n"
+"    float4 y1c = float4(cO1[4], cO1[5], cO1[6], cO1[7]) * inv1, y1d = float4(cO1[12], cO1[13], cO1[14], cO1[15]) * inv1;\n"
+"    int hi0 = (t0 + (r0 >> 2)) * 32 + kv_h * 4 + (r0 & 3);\n"
+"    int hi1 = (t0 + (r1 >> 2)) * 32 + kv_h * 4 + (r1 & 3);\n"
+"    if (a.emit_i8 == 0) {\n"
+"        if (r0 < m_rows) {\n"
+"            device float *op = a.out_f32 + (int64_t)hi0 * 128;\n"
+"            *(device float4 *)(op + c0_b) = y0a; *(device float4 *)(op + 32 + c0_b) = y0b;\n"
+"            *(device float4 *)(op + 64 + c0_b) = y0c; *(device float4 *)(op + 96 + c0_b) = y0d;\n"
+"        }\n"
+"        if (r1 < m_rows) {\n"
+"            device float *op = a.out_f32 + (int64_t)hi1 * 128;\n"
+"            *(device float4 *)(op + c0_b) = y1a; *(device float4 *)(op + 32 + c0_b) = y1b;\n"
+"            *(device float4 *)(op + 64 + c0_b) = y1c; *(device float4 *)(op + 96 + c0_b) = y1d;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    float am0 = pm_m5_amax16(y0a, y0b, y0c, y0d), am1 = pm_m5_amax16(y1a, y1b, y1c, y1d);\n"
+"    am0 = fmax(am0, simd_shuffle_xor(am0, 1u)); am0 = fmax(am0, simd_shuffle_xor(am0, 8u));\n"
+"    am1 = fmax(am1, simd_shuffle_xor(am1, 1u)); am1 = fmax(am1, simd_shuffle_xor(am1, 8u));\n"
+"    if ((lane & 9u) == 0u) { row_max_p[r0 * 2 + int(sg & 1u)] = am0; row_max_p[r1 * 2 + int(sg & 1u)] = am1; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (tid < uint(m_rows)) {\n"
+"        float amax = fmax(row_max_p[tid * 2], row_max_p[tid * 2 + 1]);\n"
+"        half sc_h = half(amax * (1.0f / 127.0f));\n"
+"        al_row[tid] = float(sc_h);\n"
+"        int tq = t0 + int(tid >> 2u), hq = kv_h * 4 + int(tid & 3u);\n"
+"        a.x_ds[tq * 32 + hq] = as_type<ushort>(sc_h);\n"
+"    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float isc0 = (r0 < m_rows && al_row[r0] > 0.0f) ? (1.0f / al_row[r0]) : 0.0f;\n"
+"    float isc1 = (r1 < m_rows && al_row[r1] > 0.0f) ? (1.0f / al_row[r1]) : 0.0f;\n"
+"    int4 q0a = pm_m5_round_s8_4(y0a * isc0), q0b = pm_m5_round_s8_4(y0b * isc0), q0c = pm_m5_round_s8_4(y0c * isc0), q0d = pm_m5_round_s8_4(y0d * isc0);\n"
+"    int4 q1a = pm_m5_round_s8_4(y1a * isc1), q1b = pm_m5_round_s8_4(y1b * isc1), q1c = pm_m5_round_s8_4(y1c * isc1), q1d = pm_m5_round_s8_4(y1d * isc1);\n"
+"    if (r0 < m_rows) {\n"
+"        device char *qp = a.x_qs + (int64_t)hi0 * 128;\n"
+"        *(device char4 *)(qp + c0_b) = char4(q0a); *(device char4 *)(qp + 32 + c0_b) = char4(q0b);\n"
+"        *(device char4 *)(qp + 64 + c0_b) = char4(q0c); *(device char4 *)(qp + 96 + c0_b) = char4(q0d);\n"
+"    }\n"
+"    if (r1 < m_rows) {\n"
+"        device char *qp = a.x_qs + (int64_t)hi1 * 128;\n"
+"        *(device char4 *)(qp + c0_b) = char4(q1a); *(device char4 *)(qp + 32 + c0_b) = char4(q1b);\n"
+"        *(device char4 *)(qp + 64 + c0_b) = char4(q1c); *(device char4 *)(qp + 96 + c0_b) = char4(q1d);\n"
+"    }\n"
+"    int4 s0v = q0a + q0b + q0c + q0d, s1v = q1a + q1b + q1c + q1d;\n"
+"    float sq0 = float(s0v.x + s0v.y + s0v.z + s0v.w), sq1 = float(s1v.x + s1v.y + s1v.z + s1v.w);\n"
+"    sq0 += simd_shuffle_xor(sq0, 1u); sq0 += simd_shuffle_xor(sq0, 8u);\n"
+"    sq1 += simd_shuffle_xor(sq1, 1u); sq1 += simd_shuffle_xor(sq1, 8u);\n"
+"    if ((lane & 9u) == 0u) { row_sum_p[r0 * 2 + int(sg & 1u)] = sq0; row_sum_p[r1 * 2 + int(sg & 1u)] = sq1; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (tid < uint(m_rows)) {\n"
+"        int tq = t0 + int(tid >> 2u), hq = kv_h * 4 + int(tid & 3u);\n"
+"        a.x_sum[tq * 32 + hq] = al_row[tid] * (row_sum_p[tid * 2] + row_sum_p[tid * 2 + 1]);\n"
+"    }\n"
+"}\n"
+"struct PmM5DFlashReduceArgs {\n"
+"    int64_t items;\n"
+"    int64_t tot_h, n_splits, emit_i8;\n"
+"    device const float *part_out; int64_t po_cnt;\n"
+"    device const float *part_ml;  int64_t pm_cnt;\n"
+"    device float       *out_f32;  int64_t out_cnt;\n"
+"    device char        *x_qs;     int64_t xq_cnt;\n"
+"    device ushort      *x_ds;     int64_t xd_cnt;\n"
+"    device float       *x_sum;    int64_t xs_cnt;\n"
+"};\n"
+"kernel void pm_m5_dflash_attn_reduce(constant PmM5DFlashReduceArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    int item = int(tgid * 4u + (tid >> 5u));\n"
+"    if ((int64_t)item >= a.tot_h) return;\n"
+"    const int n_splits = (int)a.n_splits;\n"
+"    const uint lane = tid & 31u;\n"
+"    const int d0 = int(lane) * 4;\n"
+"    float m = -3.0e38f;\n"
+"    for (int sp = 0; sp < n_splits; ++sp) m = fmax(m, a.part_ml[(item * n_splits + sp) * 2]);\n"
+"    float l = 0.0f;\n"
+"    float4 acc = float4(0.0f);\n"
+"    for (int sp = 0; sp < n_splits; ++sp) {\n"
+"        int idx = item * n_splits + sp;\n"
+"        float ls = a.part_ml[idx * 2 + 1];\n"
+"        if (ls > 0.0f) {\n"
+"            float al = exp(a.part_ml[idx * 2] - m);\n"
+"            l += ls * al;\n"
+"            acc = fma(*(const device float4 *)(a.part_out + (int64_t)idx * 128 + d0), al, acc);\n"
+"        }\n"
+"    }\n"
+"    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;\n"
+"    float4 y = acc * inv;\n"
+"    if (a.emit_i8 == 0) {\n"
+"        *(device float4 *)(a.out_f32 + (int64_t)item * 128 + d0) = y;\n"
+"        return;\n"
+"    }\n"
+"    float lmax = fmax(fmax(fabs(y.x), fabs(y.y)), fmax(fabs(y.z), fabs(y.w)));\n"
+"    float amax = simd_max(lmax);\n"
+"    half sc_h = half(amax * (1.0f / 127.0f));\n"
+"    float sc = float(sc_h), inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;\n"
+"    int4 qi = pm_m5_round_s8_4(y * inv_s);\n"
+"    *(device char4 *)(a.x_qs + (int64_t)item * 128 + d0) = char4(qi);\n"
+"    float sq = simd_sum(float(qi.x + qi.y + qi.z + qi.w));\n"
+"    if (lane == 0u) { a.x_ds[item] = as_type<ushort>(sc_h); a.x_sum[item] = sc * sq; }\n"
+"}\n"
+"struct PmM5TrunkReduceArgs {\n"
+"    int64_t items;\n"
+"    int64_t tot_h, n_splits, qkv_stride, gate_off, emit_i8;\n"
+"    device const float *part_out; int64_t po_cnt;\n"
+"    device const float *part_ml;  int64_t pm_cnt;\n"
+"    device const float *gate_in;  int64_t gate_cnt;\n"
+"    device float       *out_f32;  int64_t out_cnt;\n"
+"    device char        *x_qs;     int64_t xq_cnt;\n"
+"    device ushort      *x_ds;     int64_t xd_cnt;\n"
+"    device float       *x_sum;    int64_t xs_cnt;\n"
+"};\n"
+"kernel void pm_m5_attn_trunk_reduce(constant PmM5TrunkReduceArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    int item = int(tgid * 4u + (tid >> 5u));\n"
+"    if ((int64_t)item >= a.tot_h) return;\n"
+"    const int n_splits = (int)a.n_splits, qkv_stride = (int)a.qkv_stride, gate_off = (int)a.gate_off;\n"
+"    const int tq = item >> 5, hq = item & 31;\n"
+"    const uint lane = tid & 31u;\n"
+"    const int d0 = int(lane) * 4;\n"
+"    float m = -3.0e38f;\n"
+"    for (int sp = 0; sp < n_splits; ++sp) m = fmax(m, a.part_ml[(item * n_splits + sp) * 2]);\n"
+"    float l = 0.0f;\n"
+"    float4 acc = float4(0.0f);\n"
+"    for (int sp = 0; sp < n_splits; ++sp) {\n"
+"        int idx = item * n_splits + sp;\n"
+"        float ls = a.part_ml[idx * 2 + 1];\n"
+"        if (ls > 0.0f) {\n"
+"            float al = exp(a.part_ml[idx * 2] - m);\n"
+"            l += ls * al;\n"
+"            acc = fma(*(const device float4 *)(a.part_out + (int64_t)idx * 128 + d0), al, acc);\n"
+"        }\n"
+"    }\n"
+"    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;\n"
+"    float4 g = pm_m5_sig4(*(const device float4 *)(a.gate_in + (int64_t)tq * qkv_stride + gate_off + hq * 128 + d0));\n"
+"    float4 y = acc * inv * g;\n"
+"    if (a.emit_i8 == 0) {\n"
+"        *(device float4 *)(a.out_f32 + (int64_t)item * 128 + d0) = y;\n"
+"        return;\n"
+"    }\n"
+"    float lmax = fmax(fmax(fabs(y.x), fabs(y.y)), fmax(fabs(y.z), fabs(y.w)));\n"
+"    float amax = simd_max(lmax);\n"
+"    half sc_h = half(amax * (1.0f / 127.0f));\n"
+"    float sc = float(sc_h), inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;\n"
+"    int4 qi = pm_m5_round_s8_4(y * inv_s);\n"
+"    *(device char4 *)(a.x_qs + (int64_t)item * 128 + d0) = char4(qi);\n"
+"    float sq = simd_sum(float(qi.x + qi.y + qi.z + qi.w));\n"
+"    if (lane == 0u) { a.x_ds[item] = as_type<ushort>(sc_h); a.x_sum[item] = sc * sq; }\n"
+"}\n"
+"static inline float pm_m5_softcap1(float x, float scale, float softcap, float inv_cap) {\n"
+"    float z = x * scale;\n"
+"    if (softcap <= 0.0f) return z;\n"
+"    float a = z * inv_cap;\n"
+"    float e2 = exp(-2.0f * fabs(a));\n"
+"    float t = (1.0f - e2) / (1.0f + e2);\n"
+"    return softcap * ((a >= 0.0f) ? t : -t);\n"
+"}\n"
+"static inline void pm_m5_ins_top4(float v, uint id, thread float &bv0, thread uint &bi0,\n"
+"        thread float &bv1, thread uint &bi1, thread float &bv2, thread uint &bi2, thread float &bv3, thread uint &bi3) {\n"
+"    if (v > bv0) { bv3=bv2; bi3=bi2; bv2=bv1; bi2=bi1; bv1=bv0; bi1=bi0; bv0=v; bi0=id; }\n"
+"    else if (v > bv1) { bv3=bv2; bi3=bi2; bv2=bv1; bi2=bi1; bv1=v; bi1=id; }\n"
+"    else if (v > bv2) { bv3=bv2; bi3=bi2; bv2=v; bi2=id; }\n"
+"    else if (v > bv3) { bv3=v; bi3=id; }\n"
+"}\n"
+"struct PmM5LogitsTopKArgs {\n"
+"    int64_t items;\n"
+"    int64_t vocab_size, top_k, write_logits;\n"
+"    float   logit_scale; uint _p0;\n"
+"    float   softcap;     uint _p1;\n"
+"    device float *logits;   int64_t lg_cnt;\n"
+"    device uint  *top_ids;  int64_t ti_cnt;\n"
+"    device float *top_vals; int64_t tv_cnt;\n"
+"};\n"
+"kernel void pm_m5_logits_softcap_topk(constant PmM5LogitsTopKArgs &a [[buffer(0)]], device atomic_uint *coax_errors [[buffer(1)]],\n"
+"        uint tid [[thread_index_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]]) {\n"
+"    (void)coax_errors;\n"
+"    if ((int64_t)tgid >= a.items) return;\n"
+"    const int vs = (int)a.vocab_size, vs4 = vs >> 2;\n"
+"    const int k_lim = clamp((int)a.top_k, 1, 16);\n"
+"    const float scale = a.logit_scale, softcap = a.softcap;\n"
+"    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;\n"
+"    device float *row = a.logits + (int64_t)tgid * vs;\n"
+"    device float4 *row4 = (device float4 *)row;\n"
+"    const uint sg = tid >> 5u, lane = tid & 31u;\n"
+"    threadgroup float grp_v[16];\n"
+"    threadgroup uint  grp_i[16];\n"
+"    threadgroup int   grp_t[16];\n"
+"    if (a.write_logits == 0 && k_lim == 1) {\n"
+"        float bv = -3.0e38f; uint bi = 0u;\n"
+"        for (int i = int(tid); i < vs4; i += 256) {\n"
+"            float4 v = row4[i];\n"
+"            float mx = fmax(fmax(v.x, v.y), fmax(v.z, v.w));\n"
+"            if (mx > bv) {\n"
+"                uint b = uint(i * 4);\n"
+"                if (v.x > bv) { bv = v.x; bi = b; }\n"
+"                if (v.y > bv) { bv = v.y; bi = b + 1u; }\n"
+"                if (v.z > bv) { bv = v.z; bi = b + 2u; }\n"
+"                if (v.w > bv) { bv = v.w; bi = b + 3u; }\n"
+"            }\n"
+"        }\n"
+"        for (int c = (vs4 * 4) + int(tid); c < vs; c += 256) {\n"
+"            float v = row[c]; if (v > bv) { bv = v; bi = uint(c); }\n"
+"        }\n"
+"        for (uint off = 16u; off > 0u; off >>= 1u) {\n"
+"            float ov = simd_shuffle_xor(bv, off); uint oi = simd_shuffle_xor(bi, off);\n"
+"            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }\n"
+"        }\n"
+"        if (lane == 0u) { grp_v[sg] = bv; grp_i[sg] = bi; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (tid == 0u) {\n"
+"            float wv = grp_v[0]; uint wi = grp_i[0];\n"
+"            for (int w = 1; w < 8; ++w) {\n"
+"                if (grp_v[w] > wv || (grp_v[w] == wv && grp_i[w] < wi)) { wv = grp_v[w]; wi = grp_i[w]; }\n"
+"            }\n"
+"            a.top_ids[tgid * 16u] = wi;\n"
+"            a.top_vals[tgid * 16u] = pm_m5_softcap1(wv, scale, softcap, inv_cap);\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    float bv0 = -3.0e38f, bv1 = -3.0e38f, bv2 = -3.0e38f, bv3 = -3.0e38f;\n"
+"    uint  bi0 = 0u,       bi1 = 0u,       bi2 = 0u,       bi3 = 0u;\n"
+"    if (a.write_logits == 0) {\n"
+"        for (int i = int(tid); i < vs4; i += 256) {\n"
+"            float4 v = row4[i];\n"
+"            if (fmax(fmax(v.x, v.y), fmax(v.z, v.w)) <= bv3) continue;\n"
+"            uint b = uint(i * 4);\n"
+"            pm_m5_ins_top4(v.x, b,      bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(v.y, b + 1u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(v.z, b + 2u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(v.w, b + 3u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"        }\n"
+"        for (int c = (vs4 * 4) + int(tid); c < vs; c += 256) {\n"
+"            pm_m5_ins_top4(row[c], uint(c), bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"        }\n"
+"        if (bv0 > -1.0e37f) bv0 = pm_m5_softcap1(bv0, scale, softcap, inv_cap);\n"
+"        if (bv1 > -1.0e37f) bv1 = pm_m5_softcap1(bv1, scale, softcap, inv_cap);\n"
+"        if (bv2 > -1.0e37f) bv2 = pm_m5_softcap1(bv2, scale, softcap, inv_cap);\n"
+"        if (bv3 > -1.0e37f) bv3 = pm_m5_softcap1(bv3, scale, softcap, inv_cap);\n"
+"    } else {\n"
+"        for (int i = int(tid); i < vs4; i += 256) {\n"
+"            float4 v = row4[i];\n"
+"            float4 y = float4(pm_m5_softcap1(v.x, scale, softcap, inv_cap),\n"
+"                              pm_m5_softcap1(v.y, scale, softcap, inv_cap),\n"
+"                              pm_m5_softcap1(v.z, scale, softcap, inv_cap),\n"
+"                              pm_m5_softcap1(v.w, scale, softcap, inv_cap));\n"
+"            row4[i] = y;\n"
+"            if (fmax(fmax(y.x, y.y), fmax(y.z, y.w)) <= bv3) continue;\n"
+"            uint b = uint(i * 4);\n"
+"            pm_m5_ins_top4(y.x, b,      bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(y.y, b + 1u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(y.z, b + 2u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"            pm_m5_ins_top4(y.w, b + 3u, bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"        }\n"
+"        for (int c = (vs4 * 4) + int(tid); c < vs; c += 256) {\n"
+"            float y = pm_m5_softcap1(row[c], scale, softcap, inv_cap);\n"
+"            row[c] = y;\n"
+"            pm_m5_ins_top4(y, uint(c), bv0, bi0, bv1, bi1, bv2, bi2, bv3, bi3);\n"
+"        }\n"
+"    }\n"
+"    int p = 0;\n"
+"    for (int rk = 0; rk < k_lim; ++rk) {\n"
+"        float cv = (p == 0) ? bv0 : ((p == 1) ? bv1 : ((p == 2) ? bv2 : ((p == 3) ? bv3 : -3.0e38f)));\n"
+"        uint  ci = (p == 0) ? bi0 : ((p == 1) ? bi1 : ((p == 2) ? bi2 : bi3));\n"
+"        int   ct_id = int(tid);\n"
+"        for (uint off = 16u; off > 0u; off >>= 1u) {\n"
+"            float ov = simd_shuffle_xor(cv, off);\n"
+"            uint  oi = simd_shuffle_xor(ci, off);\n"
+"            int   ot = simd_shuffle_xor(ct_id, off);\n"
+"            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; ct_id = ot; }\n"
+"        }\n"
+"        int bank = (rk & 1) * 8;\n"
+"        if (lane == 0u) { grp_v[bank + int(sg)] = cv; grp_i[bank + int(sg)] = ci; grp_t[bank + int(sg)] = ct_id; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float wv = grp_v[bank]; uint wi = grp_i[bank]; int wt = grp_t[bank];\n"
+"        for (int w = 1; w < 8; ++w) {\n"
+"            float v = grp_v[bank + w]; uint id = grp_i[bank + w];\n"
+"            if (v > wv || (v == wv && id < wi)) { wv = v; wi = id; wt = grp_t[bank + w]; }\n"
+"        }\n"
+"        if (tid == 0u) { a.top_ids[tgid * 16u + uint(rk)] = wi; a.top_vals[tgid * 16u + uint(rk)] = wv; }\n"
+"        if (int(tid) == wt) ++p;\n"
+"    }\n"
+"}\n"
 "#endif\n";
 
 static pthread_mutex_t pm_m5_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4792,10 +5886,10 @@ PmStatus pm_m5_encode_mm_i8_i4_gk128(PmBatch batch, int rows, int cols, int n_to
         note("pm_m5_encode_mm_i8_i4_gk128: malformed arguments");
         return PM_ARGUMENT;
     }
-    int sub_m = (n_tok >= 32) ? 32 : ((n_tok <= 8) ? 8 : 16);
+    int sub_m = (n_tok > 16) ? 32 : ((n_tok <= 8) ? 8 : 16);
     int kidx = (sub_m == 32)
         ? PM_M5_K_I8_I4_32X64
-        : ((sub_m == 16 && (rows & 63) == 0)
+        : ((sub_m == 16 && n_tok <= 16 && (rows & 63) == 0)
             ? PM_M5_K_I8_I4_16X64_FAST
             : ((sub_m == 8) ? PM_M5_K_I8_I4_8X64 : PM_M5_K_I8_I4_16X64));
     PmKernel kern = pm_m5_kernels[kidx];
@@ -4822,6 +5916,313 @@ PmStatus pm_m5_encode_mm_i8_i4_gk128(PmBatch batch, int rows, int cols, int n_to
         { PM_ARG_VIEW, 0,     0.0, out_f32_buf, 0,      (int64_t)n_tok * rows }
     };
     return pm_launch(batch, kern, items, 128, 128, args, 10);
+}
+
+PmStatus pm_m5_prewarm_glimmer_tm64(void) {
+    if (!pm_m5_tensorops_verified()) return PM_DEVICE;
+    pthread_mutex_lock(&pm_m5_mu);
+    static const int slots[15] = {
+        PM_M5_K_POSTNORM_I8, PM_M5_K_SWIGLU_I8,
+        PM_M5_K_GEMV_I8_I4_TM64, PM_M5_K_I8_I4_8X32_TM64,
+        PM_M5_K_I8_I4_16X32_TM64, PM_M5_K_I8_I4_16X64_TM64,
+        PM_M5_K_I8_I4_32X64_TM64, PM_M5_K_I8_I4_64X64_TM64,
+        PM_M5_K_CVT_F32_BF16, PM_M5_K_BF16_16X32_TM32,
+        PM_M5_K_ATTN_TRUNK_FA2, PM_M5_K_DFLASH_ATTN_FA2,
+        PM_M5_K_DFLASH_ATTN_REDUCE, PM_M5_K_ATTN_TRUNK_REDUCE,
+        PM_M5_K_LOGITS_TOPK
+    };
+    const char *names[15];
+    int need_slots[15];
+    PmKernel outs[15];
+    int need = 0;
+    for (int i = 0; i < 15; i++) {
+        int sl = slots[i];
+        if (!pm_m5_kernels[sl]) {
+            names[need] = PM_M5_KERNEL_NAMES[sl];
+            need_slots[need] = sl;
+            need++;
+        }
+    }
+    PmStatus st = PM_OK;
+    if (need > 0 && pm_m5_module) {
+        st = pm_kernels_batch(pm_m5_module, names, need, outs);
+        if (st == PM_OK) {
+            for (int i = 0; i < need; i++) pm_m5_kernels[need_slots[i]] = outs[i];
+        }
+    }
+    pthread_mutex_unlock(&pm_m5_mu);
+    return st;
+}
+
+PmStatus pm_m5_encode_attn_trunk_fa2(PmBatch batch, int n_tok, int n_splits,
+                                     int qkv_stride, int gate_off,
+                                     int pos0, int is_swa, int swa_win, int kv_cap, int emit_i8,
+                                     PmBuffer q_f16_buf,
+                                     PmBuffer k_cbuf, int64_t kv_byte_off, int64_t kv_f16_elems,
+                                     PmBuffer v_cbuf,
+                                     PmBuffer gate_f32_buf,
+                                     PmBuffer part_out_buf, PmBuffer part_ml_buf,
+                                     PmBuffer out_f32_buf,
+                                     PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf) {
+    PmKernel kern = pm_m5_kernels[PM_M5_K_ATTN_TRUNK_FA2];
+    PmKernel k_rd = pm_m5_kernels[PM_M5_K_ATTN_TRUNK_REDUCE];
+    if (!kern || (n_splits > 1 && !k_rd)) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus s1 = kern ? PM_OK : pm_m5_get_kernel_locked(PM_M5_K_ATTN_TRUNK_FA2, &kern);
+        PmStatus s2 = (s1 == PM_OK && n_splits > 1 && !k_rd) ? pm_m5_get_kernel_locked(PM_M5_K_ATTN_TRUNK_REDUCE, &k_rd) : s1;
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (s2 != PM_OK) return s2;
+    }
+    int n_pairs = (n_tok + 1) >> 1;
+    int64_t items = (int64_t)n_pairs * 2 * n_splits;
+    int q_dim = 32 * 128;
+    int q_blocks = n_tok * 32;
+    int fuse_i8 = (n_splits == 1 && emit_i8) ? 1 : 0;
+    PmArg args[19] = {
+        { PM_ARG_INT,  n_tok,      0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  n_splits,   0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  qkv_stride, 0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  gate_off,   0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  pos0,       0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  is_swa,     0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  swa_win,    0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  kv_cap,     0.0, NULL,         0,           0 },
+        { PM_ARG_INT,  fuse_i8,    0.0, NULL,         0,           0 },
+        { PM_ARG_VIEW, 0,          0.0, q_f16_buf,    0,           (int64_t)n_tok * q_dim },
+        { PM_ARG_VIEW, 0,          0.0, k_cbuf,       kv_byte_off, kv_f16_elems },
+        { PM_ARG_VIEW, 0,          0.0, v_cbuf,       kv_byte_off, kv_f16_elems },
+        { PM_ARG_VIEW, 0,          0.0, gate_f32_buf, 0,           (int64_t)n_tok * qkv_stride },
+        { PM_ARG_VIEW, 0,          0.0, part_out_buf, 0,           n_splits > 1 ? (int64_t)n_tok * 32 * n_splits * 128 : 1 },
+        { PM_ARG_VIEW, 0,          0.0, part_ml_buf,  0,           n_splits > 1 ? (int64_t)n_tok * 32 * n_splits * 2 : 1 },
+        { PM_ARG_VIEW, 0,          0.0, out_f32_buf,  0,           (n_splits == 1 && !fuse_i8) ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,          0.0, xq_buf,       0,           fuse_i8 ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,          0.0, xd_buf,       0,           fuse_i8 ? q_blocks : 1 },
+        { PM_ARG_VIEW, 0,          0.0, xs_buf,       0,           fuse_i8 ? q_blocks : 1 }
+    };
+    PmStatus st = pm_launch(batch, kern, items, 128, 128, args, 19);
+    if (st != PM_OK || n_splits <= 1) return st;
+
+    pm_barrier(batch);
+    int tot_h = n_tok * 32;
+    PmArg rargs[12] = {
+        { PM_ARG_INT,  tot_h,      0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  n_splits,   0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  qkv_stride, 0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  gate_off,   0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  emit_i8,    0.0, NULL,         0, 0 },
+        { PM_ARG_VIEW, 0,          0.0, part_out_buf, 0, (int64_t)tot_h * n_splits * 128 },
+        { PM_ARG_VIEW, 0,          0.0, part_ml_buf,  0, (int64_t)tot_h * n_splits * 2 },
+        { PM_ARG_VIEW, 0,          0.0, gate_f32_buf, 0, (int64_t)n_tok * qkv_stride },
+        { PM_ARG_VIEW, 0,          0.0, out_f32_buf,  0, emit_i8 ? 1 : (int64_t)n_tok * q_dim },
+        { PM_ARG_VIEW, 0,          0.0, xq_buf,       0, emit_i8 ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,          0.0, xd_buf,       0, emit_i8 ? q_blocks : 1 },
+        { PM_ARG_VIEW, 0,          0.0, xs_buf,       0, emit_i8 ? q_blocks : 1 }
+    };
+    return pm_launch(batch, k_rd, (tot_h + 3) >> 2, 128, 128, rargs, 12);
+}
+
+PmStatus pm_m5_encode_dflash_attn_fa2(PmBatch batch, int n_tok, int n_splits,
+                                      int pos0, int swa_win, int kv_cap, int emit_i8,
+                                      PmBuffer q_f16_buf, PmBuffer k_blk_buf, PmBuffer v_blk_buf,
+                                      PmBuffer k_df_buf, int64_t df_kv_byte_off, int64_t df_kv_f16_elems,
+                                      PmBuffer v_df_buf,
+                                      PmBuffer part_out_buf, PmBuffer part_ml_buf,
+                                      PmBuffer out_f32_buf,
+                                      PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf) {
+    PmKernel k_fa = pm_m5_kernels[PM_M5_K_DFLASH_ATTN_FA2];
+    PmKernel k_rd = pm_m5_kernels[PM_M5_K_DFLASH_ATTN_REDUCE];
+    if (!k_fa || (n_splits > 1 && !k_rd)) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus s1 = k_fa ? PM_OK : pm_m5_get_kernel_locked(PM_M5_K_DFLASH_ATTN_FA2, &k_fa);
+        PmStatus s2 = (s1 == PM_OK && n_splits > 1 && !k_rd) ? pm_m5_get_kernel_locked(PM_M5_K_DFLASH_ATTN_REDUCE, &k_rd) : s1;
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (s2 != PM_OK) return s2;
+    }
+    int n_halves = (n_tok + 7) >> 3;
+    int64_t items = (int64_t)n_halves * 8 * n_splits;
+    int q_dim = 32 * 128, df_kv_dim = 8 * 128, q_blocks = n_tok * 32;
+    int fuse_i8 = (n_splits == 1 && emit_i8) ? 1 : 0;
+    PmArg args[17] = {
+        { PM_ARG_INT,  n_tok,    0.0, NULL,         0,              0 },
+        { PM_ARG_INT,  n_splits, 0.0, NULL,         0,              0 },
+        { PM_ARG_INT,  pos0,     0.0, NULL,         0,              0 },
+        { PM_ARG_INT,  swa_win,  0.0, NULL,         0,              0 },
+        { PM_ARG_INT,  kv_cap,   0.0, NULL,         0,              0 },
+        { PM_ARG_INT,  fuse_i8,  0.0, NULL,         0,              0 },
+        { PM_ARG_VIEW, 0,        0.0, q_f16_buf,    0,              (int64_t)n_tok * q_dim },
+        { PM_ARG_VIEW, 0,        0.0, k_blk_buf,    0,              (int64_t)32 * df_kv_dim },
+        { PM_ARG_VIEW, 0,        0.0, v_blk_buf,    0,              (int64_t)32 * df_kv_dim },
+        { PM_ARG_VIEW, 0,        0.0, k_df_buf,     df_kv_byte_off, df_kv_f16_elems },
+        { PM_ARG_VIEW, 0,        0.0, v_df_buf,     df_kv_byte_off, df_kv_f16_elems },
+        { PM_ARG_VIEW, 0,        0.0, part_out_buf, 0,              n_splits > 1 ? (int64_t)n_tok * 32 * n_splits * 128 : 1 },
+        { PM_ARG_VIEW, 0,        0.0, part_ml_buf,  0,              n_splits > 1 ? (int64_t)n_tok * 32 * n_splits * 2 : 1 },
+        { PM_ARG_VIEW, 0,        0.0, out_f32_buf,  0,              (n_splits == 1 && !fuse_i8) ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,        0.0, xq_buf,       0,              fuse_i8 ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,        0.0, xd_buf,       0,              fuse_i8 ? q_blocks : 1 },
+        { PM_ARG_VIEW, 0,        0.0, xs_buf,       0,              fuse_i8 ? q_blocks : 1 }
+    };
+    PmStatus st = pm_launch(batch, k_fa, items, 128, 128, args, 17);
+    if (st != PM_OK || n_splits <= 1) return st;
+
+    pm_barrier(batch);
+    int tot_h = n_tok * 32;
+    PmArg rargs[9] = {
+        { PM_ARG_INT,  tot_h,    0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  n_splits, 0.0, NULL,         0, 0 },
+        { PM_ARG_INT,  emit_i8,  0.0, NULL,         0, 0 },
+        { PM_ARG_VIEW, 0,        0.0, part_out_buf, 0, (int64_t)tot_h * n_splits * 128 },
+        { PM_ARG_VIEW, 0,        0.0, part_ml_buf,  0, (int64_t)tot_h * n_splits * 2 },
+        { PM_ARG_VIEW, 0,        0.0, out_f32_buf,  0, emit_i8 ? 1 : (int64_t)n_tok * q_dim },
+        { PM_ARG_VIEW, 0,        0.0, xq_buf,       0, emit_i8 ? (int64_t)n_tok * q_dim : 1 },
+        { PM_ARG_VIEW, 0,        0.0, xd_buf,       0, emit_i8 ? q_blocks : 1 },
+        { PM_ARG_VIEW, 0,        0.0, xs_buf,       0, emit_i8 ? q_blocks : 1 }
+    };
+    return pm_launch(batch, k_rd, (tot_h + 3) >> 2, 128, 128, rargs, 9);
+}
+
+PmStatus pm_m5_encode_mm_i8_i4_tm64_off(PmBatch batch, int rows, int cols, int n_tok,
+                                        PmBuffer w_buf, int64_t wq_off, int64_t wdm_off,
+                                        PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
+                                        PmBuffer out_f32_buf, int64_t out_byte_off) {
+    if (!batch || !w_buf || !xq_buf || !xd_buf || !xs_buf || !out_f32_buf ||
+        rows <= 0 || (rows & 63) != 0 || cols < 128 || (cols & 127) != 0 || n_tok <= 0) {
+        note("pm_m5_encode_mm_i8_i4_tm64: malformed arguments (rows=%d cols=%d n_tok=%d)", rows, cols, n_tok);
+        return PM_ARGUMENT;
+    }
+    int kidx = 0, lanes = 128, sub_m = 64;
+    int64_t items = 0;
+    if (n_tok <= 8) {
+        kidx = PM_M5_K_I8_I4_8X32_TM64;
+        lanes = 64; sub_m = 8;
+        items = rows >> 5;
+    } else if (n_tok <= 16 && rows <= 16384) {
+        kidx = PM_M5_K_I8_I4_16X32_TM64;
+        lanes = 64; sub_m = 16;
+        items = rows >> 5;
+    } else if (n_tok <= 16) {
+        kidx = PM_M5_K_I8_I4_16X64_TM64;
+        lanes = 128; sub_m = 16;
+        items = rows >> 6;
+    } else if (n_tok <= 32) {
+        kidx = PM_M5_K_I8_I4_32X64_TM64;
+        lanes = 128; sub_m = 32;
+        items = (int64_t)((n_tok + 31) >> 5) * (int64_t)(rows >> 6);
+    } else {
+        kidx = PM_M5_K_I8_I4_64X64_TM64;
+        lanes = 128; sub_m = 64;
+        items = (int64_t)((n_tok + 63) >> 6) * (int64_t)(rows >> 6);
+    }
+    PmKernel kern = pm_m5_kernels[kidx];
+    if (!kern) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus kst = pm_m5_get_kernel_locked(kidx, &kern);
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (kst != PM_OK) return kst;
+    }
+    int bpr128 = cols >> 7;
+    int pad_m = ((n_tok + sub_m - 1) / sub_m) * sub_m;
+    PmArg args[9] = {
+        { PM_ARG_INT,  rows,  0.0, NULL,        0,            0 },
+        { PM_ARG_INT,  cols,  0.0, NULL,        0,            0 },
+        { PM_ARG_INT,  n_tok, 0.0, NULL,        0,            0 },
+        { PM_ARG_VIEW, 0,     0.0, w_buf,       wq_off,       (int64_t)rows * (cols >> 1) },
+        { PM_ARG_VIEW, 0,     0.0, w_buf,       wdm_off,      (int64_t)rows * bpr128 },
+        { PM_ARG_VIEW, 0,     0.0, xq_buf,      0,            (int64_t)pad_m * cols },
+        { PM_ARG_VIEW, 0,     0.0, xd_buf,      0,            (int64_t)n_tok * bpr128 },
+        { PM_ARG_VIEW, 0,     0.0, xs_buf,      0,            (int64_t)n_tok * bpr128 },
+        { PM_ARG_VIEW, 0,     0.0, out_f32_buf, out_byte_off, (int64_t)n_tok * rows }
+    };
+    return pm_launch(batch, kern, items, lanes, lanes, args, 9);
+}
+
+PmStatus pm_m5_encode_mm_i8_i4_tm64(PmBatch batch, int rows, int cols, int n_tok,
+                                    PmBuffer w_buf, int64_t wq_off, int64_t wdm_off,
+                                    PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
+                                    PmBuffer out_f32_buf) {
+    return pm_m5_encode_mm_i8_i4_tm64_off(batch, rows, cols, n_tok, w_buf, wq_off, wdm_off,
+                                          xq_buf, xd_buf, xs_buf, out_f32_buf, 0);
+}
+
+PmStatus pm_m5_encode_cvt_f32_bf16(PmBatch batch, int n_tok, int cols, PmBuffer x_f32_buf, PmBuffer xb_tmp_buf) {
+    if (!batch || !x_f32_buf || !xb_tmp_buf || cols < 32 || (cols & 31) != 0 || n_tok <= 0) return PM_ARGUMENT;
+    PmKernel k_cvt = pm_m5_kernels[PM_M5_K_CVT_F32_BF16];
+    if (!k_cvt) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus st = pm_m5_get_kernel_locked(PM_M5_K_CVT_F32_BF16, &k_cvt);
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (st != PM_OK) return st;
+    }
+    int64_t tot = (int64_t)n_tok * cols;
+    int64_t count4 = tot >> 2;
+    PmArg cargs[3] = {
+        { PM_ARG_INT,  count4, 0.0, NULL,       0, 0 },
+        { PM_ARG_VIEW, 0,      0.0, x_f32_buf,  0, count4 },
+        { PM_ARG_VIEW, 0,      0.0, xb_tmp_buf, 0, tot }
+    };
+    return pm_launch(batch, k_cvt, (count4 + 127) >> 7, 128, 128, cargs, 3);
+}
+
+PmStatus pm_m5_encode_mm_bf16_tm32_raw(PmBatch batch, int rows, int cols, int n_tok,
+                                       PmBuffer w_buf, int64_t w_off,
+                                       PmBuffer xb_tmp_buf, PmBuffer out_f32_buf) {
+    if (!batch || !w_buf || !xb_tmp_buf || !out_f32_buf ||
+        rows <= 0 || (rows & 31) != 0 || cols < 32 || (cols & 31) != 0 || n_tok <= 0) return PM_ARGUMENT;
+    PmKernel k_mm = pm_m5_kernels[PM_M5_K_BF16_16X32_TM32];
+    if (!k_mm) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus st = pm_m5_get_kernel_locked(PM_M5_K_BF16_16X32_TM32, &k_mm);
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (st != PM_OK) return st;
+    }
+    int pad_m = ((n_tok + 15) >> 4) << 4;
+    int64_t items = (int64_t)((n_tok + 15) >> 4) * (int64_t)(rows >> 5);
+    PmArg args[6] = {
+        { PM_ARG_INT,  rows,  0.0, NULL,        0,     0 },
+        { PM_ARG_INT,  cols,  0.0, NULL,        0,     0 },
+        { PM_ARG_INT,  n_tok, 0.0, NULL,        0,     0 },
+        { PM_ARG_VIEW, 0,     0.0, w_buf,       w_off, (int64_t)rows * cols },
+        { PM_ARG_VIEW, 0,     0.0, xb_tmp_buf,  0,     (int64_t)pad_m * cols },
+        { PM_ARG_VIEW, 0,     0.0, out_f32_buf, 0,     (int64_t)n_tok * rows }
+    };
+    return pm_launch(batch, k_mm, items, 64, 64, args, 6);
+}
+
+PmStatus pm_m5_encode_mm_bf16_tm32(PmBatch batch, int rows, int cols, int n_tok,
+                                   PmBuffer w_buf, int64_t w_off,
+                                   PmBuffer x_f32_buf, PmBuffer xb_tmp_buf, PmBuffer out_f32_buf) {
+    if (!batch || !w_buf || !x_f32_buf || !xb_tmp_buf || !out_f32_buf ||
+        rows <= 0 || (rows & 31) != 0 || cols < 32 || (cols & 31) != 0 || n_tok <= 0) {
+        note("pm_m5_encode_mm_bf16_tm32: malformed arguments");
+        return PM_ARGUMENT;
+    }
+    PmStatus cst = pm_m5_encode_cvt_f32_bf16(batch, n_tok, cols, x_f32_buf, xb_tmp_buf);
+    if (cst != PM_OK) return cst;
+    pm_barrier(batch);
+    return pm_m5_encode_mm_bf16_tm32_raw(batch, rows, cols, n_tok, w_buf, w_off, xb_tmp_buf, out_f32_buf);
+}
+
+PmStatus pm_m5_encode_logits_softcap_topk(PmBatch batch, int n_tok, int vocab_size, int top_k, int write_logits,
+                                          float logit_scale, float softcap,
+                                          PmBuffer logits_buf, PmBuffer top_ids_buf, PmBuffer top_vals_buf) {
+    if (!batch || !logits_buf || !top_ids_buf || !top_vals_buf || n_tok <= 0 || vocab_size <= 0) return PM_ARGUMENT;
+    PmKernel kern = pm_m5_kernels[PM_M5_K_LOGITS_TOPK];
+    if (!kern) {
+        pthread_mutex_lock(&pm_m5_mu);
+        PmStatus st = pm_m5_get_kernel_locked(PM_M5_K_LOGITS_TOPK, &kern);
+        pthread_mutex_unlock(&pm_m5_mu);
+        if (st != PM_OK) return st;
+    }
+    PmArg args[8] = {
+        { PM_ARG_INT,  vocab_size,          0.0,                 NULL,         0, 0 },
+        { PM_ARG_INT,  top_k,               0.0,                 NULL,         0, 0 },
+        { PM_ARG_INT,  write_logits,        0.0,                 NULL,         0, 0 },
+        { PM_ARG_F32,  0,                   (double)logit_scale, NULL,         0, 0 },
+        { PM_ARG_F32,  0,                   (double)softcap,     NULL,         0, 0 },
+        { PM_ARG_VIEW, 0,                   0.0,                 logits_buf,   0, (int64_t)n_tok * vocab_size },
+        { PM_ARG_VIEW, 0,                   0.0,                 top_ids_buf,  0, (int64_t)n_tok * 16 },
+        { PM_ARG_VIEW, 0,                   0.0,                 top_vals_buf, 0, (int64_t)n_tok * 16 }
+    };
+    return pm_launch(batch, kern, n_tok, 256, 256, args, 8);
 }
 
 PmStatus pm_m5_encode_postnorm_res_prenorm_i8(PmBatch batch, int n_tok, int dim, int tap_slot, int do_prenorm,

@@ -208,6 +208,55 @@ PmStatus pm_m5_encode_mm_i8_i4_gk128(PmBatch batch, int rows, int cols, int n_to
                                      PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
                                      PmBuffer out_f32_buf);
 
+/* Tile-major `[rt64, n_grp, sub4, 64, 16B]` + `half2(dw, wm)` M5 `int8 * int4b_format` (`n_tok >= 1`, `500+ GB/s` decode / `74+ TFLOPS` prefill). */
+PmStatus pm_m5_encode_mm_i8_i4_tm64(PmBatch batch, int rows, int cols, int n_tok,
+                                    PmBuffer w_buf, int64_t wq_off, int64_t wdm_off,
+                                    PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
+                                    PmBuffer out_f32_buf);
+PmStatus pm_m5_encode_mm_i8_i4_tm64_off(PmBatch batch, int rows, int cols, int n_tok,
+                                        PmBuffer w_buf, int64_t wq_off, int64_t wdm_off,
+                                        PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf,
+                                        PmBuffer out_f32_buf, int64_t out_byte_off);
+
+/* Tile-major `[rt32, k32, 32, 32]` M5 `bfloat * bfloat` `matmul2d(16, 32, 32)` (`execution_simdgroups<2>`, `0` barriers, `0` SRAM). */
+PmStatus pm_m5_encode_cvt_f32_bf16(PmBatch batch, int n_tok, int cols, PmBuffer x_f32_buf, PmBuffer xb_tmp_buf);
+PmStatus pm_m5_encode_mm_bf16_tm32_raw(PmBatch batch, int rows, int cols, int n_tok,
+                                       PmBuffer w_buf, int64_t w_off,
+                                       PmBuffer xb_tmp_buf, PmBuffer out_f32_buf);
+PmStatus pm_m5_encode_mm_bf16_tm32(PmBatch batch, int rows, int cols, int n_tok,
+                                   PmBuffer w_buf, int64_t w_off,
+                                   PmBuffer x_f32_buf, PmBuffer xb_tmp_buf, PmBuffer out_f32_buf);
+
+/* Vectorized `float4` + monotonicity-pruned `simd_max` tournament top-K (`K = 1` or `K <= 16`, `192 B` SRAM). */
+PmStatus pm_m5_encode_logits_softcap_topk(PmBatch batch, int n_tok, int vocab_size, int top_k, int write_logits,
+                                          float logit_scale, float softcap,
+                                          PmBuffer logits_buf, PmBuffer top_ids_buf, PmBuffer top_vals_buf);
+
+/* Prewarm all Glimmer M5 tile-major `tm64`/`tm32` + FA2 pipelines in one batch at startup. */
+PmStatus pm_m5_prewarm_glimmer_tm64(void);
+
+/* Native M5 register-resident cooperative-tensor GQA FlashAttention-2 (`11.6 KiB` SRAM, `0` `o_tg`, `maxTotalThreads=1024`). */
+PmStatus pm_m5_encode_attn_trunk_fa2(PmBatch batch, int n_tok, int n_splits,
+                                     int qkv_stride, int gate_off,
+                                     int pos0, int is_swa, int swa_win, int kv_cap, int emit_i8,
+                                     PmBuffer q_f16_buf,
+                                     PmBuffer k_cbuf, int64_t kv_byte_off, int64_t kv_f16_elems,
+                                     PmBuffer v_cbuf,
+                                     PmBuffer gate_f32_buf,
+                                     PmBuffer part_out_buf, PmBuffer part_ml_buf,
+                                     PmBuffer out_f32_buf,
+                                     PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf);
+
+/* Native M5 multi-split register-resident DFlash-2 SWA + non-causal block FlashAttention-2 (`64–128` CTAs across all 40 M5 cores). */
+PmStatus pm_m5_encode_dflash_attn_fa2(PmBatch batch, int n_tok, int n_splits,
+                                      int pos0, int swa_win, int kv_cap, int emit_i8,
+                                      PmBuffer q_f16_buf, PmBuffer k_blk_buf, PmBuffer v_blk_buf,
+                                      PmBuffer k_df_buf, int64_t df_kv_byte_off, int64_t df_kv_f16_elems,
+                                      PmBuffer v_df_buf,
+                                      PmBuffer part_out_buf, PmBuffer part_ml_buf,
+                                      PmBuffer out_f32_buf,
+                                      PmBuffer xq_buf, PmBuffer xd_buf, PmBuffer xs_buf);
+
 /* Zero-loop-barrier `simd_sum` / `simd_max` `float4`->`char4` fused postnorm + residual + tap + prenorm (`GK = 128`, `emit_eo = 0`). */
 PmStatus pm_m5_encode_postnorm_res_prenorm_i8(PmBatch batch, int n_tok, int dim, int tap_slot, int do_prenorm,
                                               float post_eps, float pre_eps,
