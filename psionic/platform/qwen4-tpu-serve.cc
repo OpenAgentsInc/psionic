@@ -9486,16 +9486,32 @@ static bool send_all(int fd, const char *data, size_t len) {
     return true;
 }
 
-static void send_http_json(int fd, int code, const char *status, const std::string &json) {
-    char hdr[512];
+static void send_http_json_ex(int fd, int code, const char *status, const std::string &json, bool wire_v2) {
+    char hdr[640];
     int hl = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt, X-Psionic-Wire\r\n"
+        "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+        "%s"
         "Content-Length: %zu\r\n"
-        "Connection: close\r\n\r\n", code, status, json.size());
+        "Connection: close\r\n\r\n",
+        code, status,
+        wire_v2 ? "X-Psionic-Wire: v2\r\n" : "",
+        json.size());
     send_all(fd, hdr, (size_t)hl);
     send_all(fd, json.data(), json.size());
+}
+
+static void send_http_json(int fd, int code, const char *status, const std::string &json) {
+    send_http_json_ex(fd, code, status, json, false);
+}
+
+static bool tpu_request_wants_wire_v2(const std::string &raw_hdrs) {
+    std::string val;
+    if (!tpu_extract_http_header(raw_hdrs, "X-Psionic-Wire", val)) return false;
+    return val.size() == 2 && (val[0] == 'v' || val[0] == 'V') && val[1] == '2';
 }
 
 static int tpu_oaci_parse_cache_policy(const std::string &s) {
@@ -10217,7 +10233,8 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt, X-Psionic-Wire\r\n"
+            "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, opt_resp, strlen(opt_resp));
         ::close(cfd);
@@ -10345,6 +10362,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         char pbuf[2048];
         snprintf(pbuf, sizeof(pbuf),
             "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-qwen4-tpu-serve\","
+            "\"psionic_wire_versions\":[1,2],"
             "\"backend\":\"psionic-tpu\",\"active_backend\":\"tpu\","
             "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"qwen4exp\","
             "\"max_ctx\":%d,\"max_slots\":%d,\"dflash_ready\":%s,\"zdr\":%s,"
@@ -10741,13 +10759,25 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         long long created = (long long)time(nullptr);
         std::string model_esc = json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size());
 
+        const bool wire_v2 = tpu_request_wants_wire_v2(raw_hdrs);
+
         if (stream) {
-            const char *sse_hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
+            const char *sse_hdr = wire_v2
+                ? "HTTP/1.1 200 OK\r\n"
+                  "Content-Type: text/event-stream\r\n"
+                  "Cache-Control: no-cache\r\n"
+                  "Access-Control-Allow-Origin: *\r\n"
+                  "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt, X-Psionic-Wire\r\n"
+                  "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+                  "X-Psionic-Wire: v2\r\n"
+                  "Connection: close\r\n\r\n"
+                : "HTTP/1.1 200 OK\r\n"
+                  "Content-Type: text/event-stream\r\n"
+                  "Cache-Control: no-cache\r\n"
+                  "Access-Control-Allow-Origin: *\r\n"
+                  "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt, X-Psionic-Wire\r\n"
+                  "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+                  "Connection: close\r\n\r\n";
             send_all(cfd, sse_hdr, strlen(sse_hdr));
         }
 
@@ -10760,6 +10790,28 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
                                            d.calls[i].arguments_json ? d.calls[i].arguments_json : "{}");
                 }
                 return true;
+            }
+            if (wire_v2 && d.phase_changed) {
+                char pcomment[224];
+                int pn = snprintf(pcomment, sizeof(pcomment),
+                    ": oa-decoder {\"type\":\"phase\",\"from\":\"%s\",\"to\":\"%s\",\"token_id\":%d,\"seq\":%lld}\n\n",
+                    qwen4_phase_name(d.from_phase), qwen4_phase_name(d.to_phase),
+                    (int)d.phase_token_id, (long long)d.phase_seq);
+                if (pn > 0 && !send_all(cfd, pcomment, (size_t)pn)) return false;
+            }
+            if (wire_v2 && d.n_calls > 0) {
+                for (size_t i = 0; i < d.n_calls; i++) {
+                    size_t cidx = all_calls.size() + i;
+                    const char *nm = d.calls[i].name ? d.calls[i].name : "";
+                    const char *ar = d.calls[i].arguments_json ? d.calls[i].arguments_json : "{}";
+                    std::string tcomment = ": oa-decoder {\"type\":\"tool_call\",\"index\":" +
+                        std::to_string(cidx) + ",\"id\":\"call_" + std::to_string(cidx) +
+                        "\",\"name\":\"" + json_escape(nm, strlen(nm)) +
+                        "\",\"arguments_json\":\"" + json_escape(ar, strlen(ar)) +
+                        "\",\"complete\":true,\"open_token_id\":" + std::to_string((int)d.calls[i].open_token_id) +
+                        ",\"close_token_id\":" + std::to_string((int)d.calls[i].close_token_id) + "}\n\n";
+                    if (!send_all(cfd, tcomment.data(), tcomment.size())) return false;
+                }
             }
             if (d.reasoning_len == 0 && d.content_len == 0 && d.n_calls == 0) return true;
             std::string chunk = "data: {\"id\":\"" + req->req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
@@ -10822,7 +10874,6 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             }
             for (int32_t tid : batch_toks) {
                 out_tok_count++;
-                if (qwen4_tokenizer_is_stop(&rt->eng->tok, tid)) continue;
                 Qwen4ParseDelta d{};
                 char perr[128] = {0};
                 if (qwen4_stream_parser_push_token(&sp, &rt->eng->tok, tid, &d, perr, sizeof(perr)) == QWEN4_OK) {
@@ -10853,8 +10904,8 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
 
         const char *tier_str = (req->prefix_tier == TPU_PFX_G1) ? "g1" : ((req->prefix_tier == TPU_PFX_G2) ? "g2" : "miss");
         std::string exec_spans_field;
+        std::vector<PsExecSpan> spans_copy;
         {
-            std::vector<PsExecSpan> spans_copy;
             {
                 std::lock_guard<std::mutex> lk(req->mu);
                 spans_copy = req->exec_spans;
@@ -10872,6 +10923,17 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         }
 
         if (stream && client_ok) {
+            if (wire_v2) {
+                for (const auto &espn : spans_copy) {
+                    if (!espn.valid) continue;
+                    bool eok = (espn.trap == PS_EXEC_TRAP_OK && espn.exit_code == 0);
+                    char ecomment[128];
+                    int ecn = snprintf(ecomment, sizeof(ecomment),
+                        ": oa-decoder {\"type\":\"exec_vm\",\"receipt_id\":\"exec_%02d\",\"ok\":%s}\n\n",
+                        espn.call_index + 1, eok ? "true" : "false");
+                    if (ecn > 0) send_all(cfd, ecomment, (size_t)ecn);
+                }
+            }
             rt->prom.inc_req(req->failed ? 2 : 0);
             char endbuf[1024];
             snprintf(endbuf, sizeof(endbuf),
@@ -10921,7 +10983,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
                     "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                     ",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" +
                     msg_json + ",\"finish_reason\":\"" + fin + "\"}]," + metrics_buf + exec_spans_field + "}";
-                send_http_json(cfd, 200, "OK", full_resp);
+                send_http_json_ex(cfd, 200, "OK", full_resp, wire_v2);
             }
         }
         ::close(cfd);

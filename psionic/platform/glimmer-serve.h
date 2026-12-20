@@ -1015,20 +1015,58 @@ static bool gl_http_send_str(int fd, const std::string &s) {
     return gl_http_send_all(fd, s.data(), s.size());
 }
 
-static void gl_http_send_json(int fd, int code, const char *status, const std::string &body) {
-    char hdr[512];
+static void gl_http_send_json_ex(int fd, int code, const char *status, const std::string &body, bool wire_v2) {
+    char hdr[640];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+        "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+        "%s"
         "Connection: close\r\n\r\n",
-        code, status, body.size());
+        code, status, body.size(),
+        wire_v2 ? "X-Psionic-Wire: v2\r\n" : "");
     gl_http_send_all(fd, hdr, (size_t)n);
     gl_http_send_str(fd, body);
 }
 
-static bool gl_http_read_request(int fd, std::string &method, std::string &path, std::string &query, std::string &body) {
+static void gl_http_send_json(int fd, int code, const char *status, const std::string &body) {
+    gl_http_send_json_ex(fd, code, status, body, false);
+}
+
+static bool gl_http_extract_header(const std::string &hdrs, const char *name, std::string &out) {
+    out.clear();
+    if (!name || !*name) return false;
+    size_t nlen = strlen(name);
+    size_t pos = 0;
+    while (pos < hdrs.size()) {
+        size_t eol = hdrs.find("\r\n", pos);
+        if (eol == std::string::npos) eol = hdrs.size();
+        if (eol > pos + nlen && hdrs[pos + nlen] == ':' &&
+            strncasecmp(hdrs.c_str() + pos, name, nlen) == 0) {
+            size_t v0 = pos + nlen + 1;
+            while (v0 < eol && (hdrs[v0] == ' ' || hdrs[v0] == '\t')) v0++;
+            size_t v1 = eol;
+            while (v1 > v0 && (hdrs[v1 - 1] == ' ' || hdrs[v1 - 1] == '\t')) v1--;
+            out = hdrs.substr(v0, v1 - v0);
+            return true;
+        }
+        if (eol == hdrs.size()) break;
+        pos = eol + 2;
+    }
+    return false;
+}
+
+static bool gl_request_wants_wire_v2(const std::string &raw_hdrs) {
+    std::string val;
+    if (!gl_http_extract_header(raw_hdrs, "X-Psionic-Wire", val)) return false;
+    return val.size() == 2 && (val[0] == 'v' || val[0] == 'V') && val[1] == '2';
+}
+
+static bool gl_http_read_request(int fd, std::string &method, std::string &path,
+                                 std::string &query, std::string &raw_hdrs, std::string &body) {
     std::string raw;
     raw.reserve(8192);
     char buf[4096];
@@ -1067,6 +1105,7 @@ static bool gl_http_read_request(int fd, std::string &method, std::string &path,
     } else {
         query.clear();
     }
+    raw_hdrs = raw.substr(0, hdr_end);
     body = raw.substr(hdr_end + 4, content_len);
     return true;
 }
@@ -1100,11 +1139,14 @@ struct GlToolCall {
 struct GlAtemEmitter {
     int client_fd = -1;
     bool stream = false;
+    bool wire_v2 = false;
     bool client_alive = true;
     std::string req_id;
     std::string model_name;
     long created = 0;
     const GlToolSchemaMap *schemas = nullptr;
+    const char *wire_phase = "raw_start";
+    int64_t wire_seq = 0;
 
     enum State {
         ST_HEADER = 0,     /* right after `<|start|>assistant` or `<|start|>` */
@@ -1131,17 +1173,40 @@ struct GlAtemEmitter {
 
     void begin_sse() {
         if (!stream) return;
-        const char *hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
+        const char *hdr = wire_v2
+            ? "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream\r\n"
+              "Cache-Control: no-cache\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+              "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+              "X-Psionic-Wire: v2\r\n"
+              "Connection: close\r\n\r\n"
+            : "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream\r\n"
+              "Cache-Control: no-cache\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+              "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+              "Connection: close\r\n\r\n";
         if (!gl_http_send_all(client_fd, hdr, strlen(hdr))) client_alive = false;
         std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":"
             + std::to_string(created) + ",\"model\":\"" + model_name
             + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
         if (client_alive && !gl_http_send_str(client_fd, ev)) client_alive = false;
+    }
+
+    void emit_oa_phase(const char *to_phase, uint32_t token_id) {
+        if (strcmp(wire_phase, to_phase) == 0) return;
+        const char *from_p = wire_phase;
+        wire_phase = to_phase;
+        wire_seq++;
+        if (!stream || !client_alive || !wire_v2) return;
+        char note[224];
+        int n = snprintf(note, sizeof(note),
+            ": oa-decoder {\"type\":\"phase\",\"from\":\"%s\",\"to\":\"%s\",\"token_id\":%u,\"seq\":%lld}\n\n",
+            from_p, to_phase, token_id, (long long)wire_seq);
+        if (n > 0 && !gl_http_send_all(client_fd, note, (size_t)n)) client_alive = false;
     }
 
     void emit_sse_delta(const char *field, const std::string &text) {
@@ -1159,7 +1224,7 @@ struct GlAtemEmitter {
         if (!gl_http_send_str(client_fd, ev)) client_alive = false;
     }
 
-    void flush_tool_xml() {
+    void flush_tool_xml(bool authenticated_close = false, uint32_t close_tid = GL_TOK_EOM) {
         if (cur_tool_xml.empty() && cur_recipient.empty()) return;
         std::string fn_name, args_json;
         static const GlToolSchemaMap empty_map;
@@ -1168,21 +1233,38 @@ struct GlAtemEmitter {
             std::string tid = "call_gl_" + std::to_string(idx);
             all_tools.push_back({tid, fn_name, args_json});
             if (stream && client_alive) {
-                std::string ev;
-                ev.reserve(fn_name.size() + args_json.size() + 300);
-                ev += "data: {\"id\":\""; ev += req_id;
-                ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
-                ev += std::to_string(created);
-                ev += ",\"model\":\""; ev += model_name;
-                ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":";
-                ev += std::to_string(idx);
-                ev += ",\"id\":\""; glj_escape(ev, tid);
-                ev += "\",\"type\":\"function\",\"function\":{\"name\":\"";
-                glj_escape(ev, fn_name);
-                ev += "\",\"arguments\":\"";
-                glj_escape(ev, args_json);
-                ev += "\"}}]},\"finish_reason\":null}]}\n\n";
-                if (!gl_http_send_str(client_fd, ev)) client_alive = false;
+                if (wire_v2 && authenticated_close) {
+                    std::string dc;
+                    dc.reserve(fn_name.size() + args_json.size() + 192);
+                    dc += ": oa-decoder {\"type\":\"tool_call\",\"index\":";
+                    dc += std::to_string(idx);
+                    dc += ",\"id\":\""; glj_escape(dc, tid);
+                    dc += "\",\"name\":\""; glj_escape(dc, fn_name);
+                    dc += "\",\"arguments_json\":\""; glj_escape(dc, args_json);
+                    dc += "\",\"complete\":true,\"open_token_id\":";
+                    dc += std::to_string((unsigned)GL_TOK_MESSAGE);
+                    dc += ",\"close_token_id\":";
+                    dc += std::to_string((unsigned)close_tid);
+                    dc += "}\n\n";
+                    if (!gl_http_send_str(client_fd, dc)) client_alive = false;
+                }
+                if (client_alive) {
+                    std::string ev;
+                    ev.reserve(fn_name.size() + args_json.size() + 300);
+                    ev += "data: {\"id\":\""; ev += req_id;
+                    ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    ev += std::to_string(created);
+                    ev += ",\"model\":\""; ev += model_name;
+                    ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":";
+                    ev += std::to_string(idx);
+                    ev += ",\"id\":\""; glj_escape(ev, tid);
+                    ev += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    glj_escape(ev, fn_name);
+                    ev += "\",\"arguments\":\"";
+                    glj_escape(ev, args_json);
+                    ev += "\"}}]},\"finish_reason\":null}]}\n\n";
+                    if (!gl_http_send_str(client_fd, ev)) client_alive = false;
+                }
             }
         }
         cur_tool_xml.clear();
@@ -1219,12 +1301,13 @@ struct GlAtemEmitter {
         else if (state == ST_BODY_TOOL) cur_tool_xml += tail;
     }
 
-    bool enter_body_from_header() {
+    bool enter_body_from_header(uint32_t msg_tid) {
         std::string h = gl_trim(hdr_buf);
         hdr_buf.clear();
         /* Guard against model attempting to step into non-assistant turn after EOM */
         if ((h.rfind("tool", 0) == 0 && (h.size() == 4 || h[4] == ' ')) ||
             h == "user" || h == "system" || h == "developer") {
+            emit_oa_phase("stop", msg_tid);
             return true;
         }
         std::string recip = "user";
@@ -1237,12 +1320,15 @@ struct GlAtemEmitter {
         cur_recipient = recip;
         if (recip == "self") {
             state = ST_BODY_SELF;
+            emit_oa_phase("think", msg_tid);
         } else if (recip == "commentary" || recip == "user") {
             if (!all_content.empty()) need_content_sep = true;
             state = ST_BODY_CONTENT;
+            emit_oa_phase("content", msg_tid);
         } else {
             cur_tool_xml.clear();
             state = ST_BODY_TOOL;
+            emit_oa_phase("tool_call", msg_tid);
         }
         return false;
     }
@@ -1250,19 +1336,20 @@ struct GlAtemEmitter {
     bool on_token(uint32_t tid, const GlMetalEngine *eng) {
         if (tid == GL_TOK_EOT || tid == GL_TOK_EOS) {
             flush_utf8_for_state();
-            if (state == ST_BODY_TOOL) flush_tool_xml();
+            if (state == ST_BODY_TOOL) flush_tool_xml(true, tid);
+            emit_oa_phase("stop", tid);
             return true;
         }
         completion_tokens++;
         if (tid == GL_TOK_EOM) {
             flush_utf8_for_state();
-            if (state == ST_BODY_TOOL) flush_tool_xml();
+            if (state == ST_BODY_TOOL) flush_tool_xml(true, tid);
             state = ST_WAIT_START;
             return false;
         }
         if (tid == GL_TOK_START) {
             flush_utf8_for_state();
-            if (state == ST_BODY_TOOL) flush_tool_xml();
+            if (state == ST_BODY_TOOL) flush_tool_xml(true, tid);
             hdr_buf.clear();
             state = ST_HEADER;
             return false;
@@ -1270,7 +1357,7 @@ struct GlAtemEmitter {
         if (tid == GL_TOK_MESSAGE) {
             flush_utf8_for_state();
             if (state == ST_HEADER) {
-                if (enter_body_from_header()) return true;
+                if (enter_body_from_header(tid)) return true;
             }
             return false;
         }
@@ -1289,6 +1376,7 @@ struct GlAtemEmitter {
                 std::string saved = std::move(hdr_buf);
                 hdr_buf.clear();
                 state = ST_BODY_CONTENT;
+                wire_phase = "content";
                 append_content_chunk(saved);
             }
         } else if (state == ST_BODY_SELF) {
@@ -1385,11 +1473,12 @@ struct GlAtemEmitter {
                 prefill_tps, decode_ms, decode_ms,
                 decode_tok_s, decode_tok_s, decode_tok_s, avg_accept);
             out += ubuf;
-            gl_http_send_json(client_fd, 200, "OK", out);
+            gl_http_send_json_ex(client_fd, 200, "OK", out, wire_v2);
         }
     }
 };
 
+#ifndef GLIMMER_SERVE_NO_MAIN
 /* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
 int main(int argc, char **argv) {
     GlMetalConfig cfg;
@@ -1870,8 +1959,8 @@ int main(int argc, char **argv) {
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         std::thread([&, cfd]() {
-            std::string method, path, query, body;
-            if (!gl_http_read_request(cfd, method, path, query, body)) {
+            std::string method, path, query, raw_hdrs, body;
+            if (!gl_http_read_request(cfd, method, path, query, raw_hdrs, body)) {
                 close(cfd);
                 return;
             }
@@ -1881,7 +1970,8 @@ int main(int argc, char **argv) {
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+                    "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
                     "Connection: close\r\n\r\n";
                 gl_http_send_all(cfd, cors, strlen(cors));
                 close(cfd);
@@ -1971,6 +2061,7 @@ int main(int argc, char **argv) {
                 char pbuf[4608];
                 snprintf(pbuf, sizeof(pbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-glimmer-v1\","
+                    "\"psionic_wire_versions\":[1,2],"
                     "\"backend\":\"%s\",\"active_backend\":\"%s\","
                     "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"muse-glimmer-1.5\",\"architecture\":\"muse-glimmer\","
                     "\"weights_sha256\":\"ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91\","
@@ -2596,6 +2687,7 @@ int main(int argc, char **argv) {
                 GlAtemEmitter em;
                 em.client_fd = cfd;
                 em.stream = stream;
+                em.wire_v2 = gl_request_wants_wire_v2(raw_hdrs);
                 em.req_id = "chatcmpl-gl-" + std::to_string(rnum);
                 psionic_abort_tls_set_req_id(em.req_id.c_str());
                 em.model_name = req_model;
@@ -2871,5 +2963,6 @@ int main(int argc, char **argv) {
     gl_metal_close(eng);
     return 0;
 }
+#endif /* GLIMMER_SERVE_NO_MAIN */
 
 #endif /* PSIONIC_GLIMMER_SERVE_H */

@@ -49,6 +49,8 @@ extern "C" {
 #define QWEN4_TOK_TTS_TEXT_EOD      248074 /* <tts_text_eod> */
 #define QWEN4_TOK_TTS_TEXT_BOS_SGL  248075 /* <tts_text_bos_single> */
 #define QWEN4_TOK_AUDIO_PAD         248076 /* <|audio_pad|> */
+#define QWEN4_TOK_EXEC_CALL_OPEN    248078 /* <exec_call> */
+#define QWEN4_TOK_EXEC_CALL_CLOSE   248079 /* </exec_call> */
 
 #define QWEN4_IGNORE_INDEX          (-100)
 
@@ -68,6 +70,14 @@ extern "C" {
 #define QWEN4_PARSE_OFF             1 /* <think></think> was prefilled in generation prompt */
 #define QWEN4_PARSE_RAW             2 /* unprefilled assistant body (decides whether <think> starts) */
 #define QWEN4_PARSE_NO_TOOLS        4 /* flag: keep literal <tool_call> in content (no tool extraction) */
+
+/* Token-ID-authenticated streaming phase codes matching tool-parse.coax (PBD-01a). */
+#define QWEN4_PHASE_RAW_START       0
+#define QWEN4_PHASE_THINK           1
+#define QWEN4_PHASE_CONTENT         2
+#define QWEN4_PHASE_TOOL_CALL       3
+#define QWEN4_PHASE_EXEC_CALL       4
+#define QWEN4_PHASE_STOP            5
 
 /* Return codes (0 = success, negative = error). */
 #define QWEN4_OK                    0
@@ -139,8 +149,10 @@ typedef struct {
 } Qwen4EncodedSegment;
 
 typedef struct {
-    char *name;
-    char *arguments_json;
+    char   *name;
+    char   *arguments_json;
+    int32_t open_token_id;
+    int32_t close_token_id;
 } Qwen4ToolCall;
 
 /* Non-owning view into Qwen4StreamParser's internal buffers valid until the next push/finish/free. */
@@ -152,6 +164,14 @@ typedef struct {
     const Qwen4ToolCall *calls;
     size_t               n_calls;
     int                  incomplete;
+    int                  phase_changed;
+    int                  from_phase;
+    int                  to_phase;
+    int32_t              phase_token_id;
+    int64_t              phase_seq;
+    int                  exec_closed;
+    int32_t              exec_open_token_id;
+    int32_t              exec_close_token_id;
 } Qwen4ParseDelta;
 
 typedef struct {
@@ -172,6 +192,10 @@ typedef struct {
     Qwen4ToolCall   *delta_calls;
     size_t           delta_calls_len;
     size_t           delta_calls_cap;
+    int64_t          tok_seq;
+    int              tok_in_tool_span;
+    int              tok_mode_active;
+    size_t           tok_span_start;
 } Qwen4StreamParser;
 
 typedef struct {
@@ -245,6 +269,7 @@ int  qwen4_encode_chat_tokens(const Qwen4Tokenizer *tok,
                               int *out_effort, char *err, size_t err_cap);
 
 /* --- Streaming think + XML <tool_call> parser (backed by #authority tool-parse.coax) --- */
+const char *qwen4_phase_name(int phase);
 size_t qwen4_partial_open_suffix(const char *s, size_t len, size_t from, const char *tag);
 
 int  qwen4_stream_parser_init(Qwen4StreamParser *sp, int parse_mode,
@@ -264,6 +289,11 @@ int  qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
                                const char *tools_json, size_t tools_len,
                                Qwen4ParsedMessage *out_msg,
                                char *err, size_t err_cap);
+int  qwen4_parse_assistant_tokens(const Qwen4Tokenizer *tok,
+                                  const int32_t *ids, size_t n_ids,
+                                  const char *tools_json, size_t tools_len,
+                                  Qwen4ParsedMessage *out_msg,
+                                  char *err, size_t err_cap);
 void qwen4_parsed_message_free(Qwen4ParsedMessage *msg);
 
 #ifdef __cplusplus

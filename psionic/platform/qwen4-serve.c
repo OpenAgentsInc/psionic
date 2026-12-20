@@ -696,7 +696,9 @@ static int write_all(int fd, const void *buf, size_t len) {
 static Q4_THREAD_LOCAL char g_tls_cors_origin[256];
 
 #define Q4_CORS_ALLOW_HEADERS \
-    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort, X-Mesh-Request-Tier, X-Mesh-Scope, X-Oaci-Version, X-Oaci-Request-Id, X-Oaci-Blind-Route, X-Psionic-Compute-Logits, X-Psionic-Hsm-Receipt"
+    "Content-Type, Authorization, X-Psionic-Wire, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort, X-Mesh-Request-Tier, X-Mesh-Scope, X-Oaci-Version, X-Oaci-Request-Id, X-Oaci-Blind-Route, X-Psionic-Compute-Logits, X-Psionic-Hsm-Receipt"
+
+#define Q4_CORS_EXPOSE_HEADERS "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
 
 static int send_bin_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
                             const void *data, size_t data_len) {
@@ -708,6 +710,7 @@ static int send_bin_resp_ex(int fd, int status, const char *reason, const char *
                       "Content-Type: application/octet-stream\r\n"
                       "%s"
                       "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
+                      Q4_CORS_EXPOSE_HEADERS
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "%s"
                       "Content-Length: %zu\r\n"
@@ -728,6 +731,7 @@ static int send_json_resp_ex(int fd, int status, const char *reason, const char 
                       "Content-Type: application/json; charset=utf-8\r\n"
                       "%s"
                       "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
+                      Q4_CORS_EXPOSE_HEADERS
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "%s"
                       "Content-Length: %zu\r\n"
@@ -1025,22 +1029,103 @@ static int  q4_async_sse_finish_and_stop(int fd, int send_done_marker) {
 }
 #endif
 
-static int send_sse_headers(int fd) {
+static int send_sse_headers_ex(int fd, int wire_v2) {
     char cors_hdr[320];
     psionic_format_cors_headers(g_tls_cors_origin, cors_hdr, sizeof(cors_hdr));
-    char hdr[768];
+    char hdr[896];
     int hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\n"
                       "Content-Type: text/event-stream; charset=utf-8\r\n"
                       "Cache-Control: no-cache\r\n"
                       "%s"
                       "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
+                      Q4_CORS_EXPOSE_HEADERS
+                      "%s"
                       "Connection: close\r\n\r\n",
-                      cors_hdr);
+                      cors_hdr,
+                      wire_v2 ? "X-Psionic-Wire: v2\r\n" : "");
     if (hn < 0 || (size_t)hn >= sizeof(hdr)) return -1;
     int rc = write_all(fd, hdr, (size_t)hn);
     if (rc == 0) q4_async_sse_start(fd, NULL);
     return rc;
+}
+
+static int send_sse_headers(int fd) {
+    return send_sse_headers_ex(fd, 0);
+}
+
+static int send_sse_oa_decoder(int fd, const char *compact_json) {
+    if (!compact_json || !compact_json[0]) return 0;
+    Buf b = {0};
+    buf_addf(&b, ": oa-decoder %s\n\n", compact_json);
+#ifndef _WIN32
+    if (g_tls_sse_writer && g_tls_sse_writer->fd == fd) {
+        int rc = q4_async_sse_enqueue_raw(g_tls_sse_writer, b.data, b.len);
+        buf_free(&b);
+        return rc;
+    }
+#endif
+    int rc = write_all(fd, b.data, b.len);
+    buf_free(&b);
+    return rc;
+}
+
+static int send_oa_decoder_phase(int fd, int from_phase, int to_phase, int32_t token_id, int64_t seq) {
+    char jbuf[192];
+    int n = snprintf(jbuf, sizeof(jbuf),
+                     "{\"type\":\"phase\",\"from\":\"%s\",\"to\":\"%s\",\"token_id\":%d,\"seq\":%" PRId64 "}",
+                     qwen4_phase_name(from_phase), qwen4_phase_name(to_phase),
+                     (int)token_id, seq);
+    if (n <= 0 || (size_t)n >= sizeof(jbuf)) return -1;
+    return send_sse_oa_decoder(fd, jbuf);
+}
+
+static int send_oa_decoder_tool_call(int fd, int idx, const char *call_id,
+                                     const Qwen4ToolCall *tc) {
+    if (!tc || !tc->name || !tc->arguments_json) return 0;
+    Buf jb = {0};
+    buf_addf(&jb, "{\"type\":\"tool_call\",\"index\":%d,\"id\":", idx);
+    buf_add_json_str(&jb, call_id ? call_id : "", call_id ? strlen(call_id) : 0u);
+    buf_adds(&jb, ",\"name\":");
+    buf_add_json_str(&jb, tc->name, strlen(tc->name));
+    buf_adds(&jb, ",\"arguments_json\":");
+    buf_add_json_str(&jb, tc->arguments_json, strlen(tc->arguments_json));
+    buf_addf(&jb, ",\"complete\":true,\"open_token_id\":%d,\"close_token_id\":%d}",
+             (int)tc->open_token_id, (int)tc->close_token_id);
+    int rc = send_sse_oa_decoder(fd, jb.data ? jb.data : "");
+    buf_free(&jb);
+    return rc;
+}
+
+static int send_oa_decoder_harness(int fd, int tier, const char *action,
+                                   int retracted_tokens, const char *reason) {
+    Buf jb = {0};
+    buf_addf(&jb, "{\"type\":\"harness\",\"tier\":%d,\"action\":", tier);
+    buf_add_json_str(&jb, action ? action : "loop_detected", action ? strlen(action) : 13u);
+    buf_addf(&jb, ",\"retracted_tokens\":%d,\"reason\":", retracted_tokens);
+    buf_add_json_str(&jb, reason ? reason : "", reason ? strlen(reason) : 0u);
+    buf_adds(&jb, "}");
+    int rc = send_sse_oa_decoder(fd, jb.data ? jb.data : "");
+    buf_free(&jb);
+    return rc;
+}
+
+static int send_oa_decoder_exec_vm(int fd, int call_index, int ok) {
+    char jbuf[128];
+    int n = snprintf(jbuf, sizeof(jbuf),
+                     "{\"type\":\"exec_vm\",\"receipt_id\":\"exec_%02d\",\"ok\":%s}",
+                     call_index + 1, ok ? "true" : "false");
+    if (n <= 0 || (size_t)n >= sizeof(jbuf)) return -1;
+    return send_sse_oa_decoder(fd, jbuf);
+}
+
+static int send_oa_decoder_grammar(int fd, int jump_forward_tokens, int eos_fallback) {
+    char jbuf[128];
+    int n = snprintf(jbuf, sizeof(jbuf),
+                     "{\"type\":\"grammar\",\"jump_forward_tokens\":%d,\"eos_fallback\":%s}",
+                     jump_forward_tokens, eos_fallback ? "true" : "false");
+    if (n <= 0 || (size_t)n >= sizeof(jbuf)) return -1;
+    return send_sse_oa_decoder(fd, jbuf);
 }
 
 static int send_sse_event(int fd, const char *event_name, const char *json_data) {
@@ -1714,6 +1799,7 @@ Q4_WEAK_HOOK void ps_zero_slot_kv_and_act(Qwen4Session *s) {
 }
 #endif /* QWEN4_CUSTOM_TIER_HOOKS */
 
+#ifndef QWEN4_CUSTOM_HARNESS_HOOKS
 Q4_WEAK_HOOK int qwen4_peek_step_signals(const Qwen4Session *s, int32_t close_tok_id, Qwen4StepSignals *out) {
     (void)s; (void)close_tok_id;
     if (out) memset(out, 0, sizeof(*out));
@@ -1740,6 +1826,7 @@ Q4_WEAK_HOOK int qwen4_harness_ckpt_restore(Qwen4Session *s, int slot, int *out_
 Q4_WEAK_HOOK void qwen4_harness_ckpt_clear(Qwen4Session *s) {
     (void)s;
 }
+#endif /* QWEN4_CUSTOM_HARNESS_HOOKS */
 
 #ifndef QWEN4_CUSTOM_L3_HOOKS
 Q4_WEAK_HOOK void qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv) {
@@ -3671,6 +3758,12 @@ static size_t parse_content_length(const char *hdr, size_t hdr_len) {
     char buf[64];
     if (!parse_http_header(hdr, hdr_len, "Content-Length", buf, sizeof(buf))) return 0;
     return (size_t)strtoull(buf, NULL, 10);
+}
+
+static int request_wants_wire_v2(const char *hdr, size_t hdr_len) {
+    char val[32];
+    if (!parse_http_header(hdr, hdr_len, "X-Psionic-Wire", val, sizeof(val))) return 0;
+    return (strcasecmp(val, "v2") == 0) ? 1 : 0;
 }
 
 static int request_wants_fail_fast(const ServerState *sv, const char *hdr, size_t hdr_len,
@@ -6482,7 +6575,7 @@ static void handle_props(ServerState *sv, int fd) {
         (void)psionic_roofline_format_json_obj(roofline_json, sizeof(roofline_json),
                                                &sv->roofline_hw, &rcomp, obs_milli);
     }
-    buf_addf(&b, ",\"max_slots\":%d,\"supports_tools\":%s,\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
+    buf_addf(&b, ",\"psionic_wire_versions\":[1,2],\"max_slots\":%d,\"supports_tools\":%s,\"decoder_harness\":true,\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,"
                  "\"responses_store\":%s,\"responses_compact\":%s,\"responses_store_mib\":%d,"
                  "\"gpu_allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"estimated_device_inf_mb\":%" PRId64 ",\"estimated_host_inf_mb\":%" PRId64
@@ -6868,8 +6961,13 @@ static int parse_tri_bool(const char *obj, const char *end, const char *key) {
     return QWEN4_TRI_NONE;
 }
 
-static int emit_chat_sse_delta(int fd, const char *req_id, const char *model_id, int64_t created,
-                               const Qwen4ParseDelta *d, int *io_tool_idx) {
+static int emit_chat_sse_delta_ex(int fd, const char *req_id, const char *model_id, int64_t created,
+                                  const Qwen4ParseDelta *d, int *io_tool_idx, int wire_v2) {
+    if (wire_v2 && d->phase_changed) {
+        if (send_oa_decoder_phase(fd, d->from_phase, d->to_phase, d->phase_token_id, d->phase_seq) < 0) {
+            return -1;
+        }
+    }
     if (d->reasoning_len > 0 || d->content_len > 0) {
         Buf ev = {0};
         buf_adds(&ev, "{\"id\":");
@@ -6897,6 +6995,9 @@ static int emit_chat_sse_delta(int fd, const char *req_id, const char *model_id,
         int tidx = (*io_tool_idx)++;
         char call_id[48];
         snprintf(call_id, sizeof(call_id), "call_%s_%d", req_id + 9, tidx);
+        if (wire_v2) {
+            if (send_oa_decoder_tool_call(fd, tidx, call_id, &d->calls[i]) < 0) return -1;
+        }
         Buf ev = {0};
         buf_adds(&ev, "{\"id\":");
         buf_add_json_str(&ev, req_id, strlen(req_id));
@@ -6916,7 +7017,12 @@ static int emit_chat_sse_delta(int fd, const char *req_id, const char *model_id,
     return 0;
 }
 
-static int emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelta *d, int *io_tool_idx) {
+static int emit_resp_sse_delta_ex(int fd, const char *req_id, const Qwen4ParseDelta *d, int *io_tool_idx, int wire_v2) {
+    if (wire_v2 && d->phase_changed) {
+        if (send_oa_decoder_phase(fd, d->from_phase, d->to_phase, d->phase_token_id, d->phase_seq) < 0) {
+            return -1;
+        }
+    }
     if (d->reasoning_len > 0) {
         Buf ev = {0};
         buf_adds(&ev, "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":");
@@ -6940,6 +7046,9 @@ static int emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelta
         char call_id[80];
         const char *id_stem = (strncmp(req_id, "resp_", 5) == 0 || strncmp(req_id, "resp-", 5) == 0) ? (req_id + 5) : req_id;
         snprintf(call_id, sizeof(call_id), "call_%s_%d", id_stem, tidx);
+        if (wire_v2) {
+            if (send_oa_decoder_tool_call(fd, tidx, call_id, &d->calls[i]) < 0) return -1;
+        }
         Buf ev = {0};
         buf_adds(&ev, "{\"type\":\"response.function_call_arguments.done\",\"call_id\":");
         buf_add_json_str(&ev, call_id, strlen(call_id));
@@ -6951,6 +7060,22 @@ static int emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelta
         int rc = send_sse_event(fd, "response.function_call_arguments.done", ev.data);
         buf_free(&ev);
         if (rc < 0) return -1;
+    }
+    return 0;
+}
+
+static int q4_push_stop_delta(int fd, int stream, int is_responses, int wire_v2,
+                              Qwen4StreamParser *sp, const Qwen4Tokenizer *tok, int32_t stop_tok,
+                              const char *req_id, const char *model_id, int64_t created,
+                              int *io_tool_idx, Buf *full_reason, Buf *full_content) {
+    char perr[128] = {0};
+    Qwen4ParseDelta d = {0};
+    if (qwen4_stream_parser_push_token(sp, tok, stop_tok, &d, perr, sizeof(perr)) != QWEN4_OK) return 0;
+    if (d.reasoning_len > 0) buf_add(full_reason, d.reasoning, d.reasoning_len);
+    if (d.content_len > 0) buf_add(full_content, d.content, d.content_len);
+    if (stream) {
+        return is_responses ? emit_resp_sse_delta_ex(fd, req_id, &d, io_tool_idx, wire_v2)
+                            : emit_chat_sse_delta_ex(fd, req_id, model_id, created, &d, io_tool_idx, wire_v2);
     }
     return 0;
 }
@@ -8764,9 +8889,10 @@ static void handle_inference_batched(ServerState *sv, int fd,
     int pf_acct = 1;
     q4_atomic_add_i64(&sv->prefill_queue_toks, (int64_t)pp->n_ids);
 
+    const int wire_v2 = request_wants_wire_v2(hdr, hdr_len);
     int client_aborted = 0;
     if (stream) {
-        if (send_sse_headers(fd) < 0) {
+        if (send_sse_headers_ex(fd, wire_v2) < 0) {
             ps_batch_cancel(sv->batch_sched, ticket);
             client_aborted = 1;
         }
@@ -8837,8 +8963,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
             qwen4_stream_parser_push_token(&sp, tok, ev.token_id, &d, perr, sizeof(perr));
             record_parsed_delta(&d, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
             if (stream) {
-                int er = is_responses ? emit_resp_sse_delta(fd, req_id, &d, &tool_idx)
-                                      : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &d, &tool_idx);
+                int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &d, &tool_idx, wire_v2)
+                                      : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &d, &tool_idx, wire_v2);
                 if (er < 0 || q4_sock_disconnected(fd)) {
                     ps_batch_cancel(sv->batch_sched, ticket);
                     client_aborted = 1;
@@ -8848,7 +8974,20 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 tool_idx += (int)d.n_calls;
             }
         }
-        if (ev.finish == PS_FINISH_STOP) { if (max_tok > 0) hit_stop = 1; break; }
+        if (ev.finish == PS_FINISH_STOP) {
+            if (max_tok > 0) {
+                hit_stop = 1;
+                int32_t st_tok = (ev.token_id >= 0 && qwen4_tokenizer_is_stop(tok, ev.token_id))
+                                     ? ev.token_id
+                                     : tok->eos_id;
+                if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, st_tok,
+                                       req_id, sv->model_id, created, &tool_idx,
+                                       &full_reason, &full_content) < 0) {
+                    client_aborted = 1;
+                }
+            }
+            break;
+        }
         if (ev.finish != PS_FINISH_NONE) break;
         if (n_gen >= max_tok) {
             ps_batch_cancel(sv->batch_sched, ticket);
@@ -8908,8 +9047,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
         qwen4_stream_parser_finish(&sp, &dfin, perr, sizeof(perr));
         record_parsed_delta(&dfin, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
         if (stream) {
-            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dfin, &tool_idx)
-                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dfin, &tool_idx);
+            int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &dfin, &tool_idx, wire_v2)
+                                  : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &dfin, &tool_idx, wire_v2);
             if (er < 0) client_aborted = 1;
         } else {
             tool_idx += (int)dfin.n_calls;
@@ -8950,6 +9089,17 @@ static void handle_inference_batched(ServerState *sv, int fd,
                  "\"mtpActive\":false,\"draftK\":0,\"avgAccept\":0.000,\"xmlSkippedTokens\":0,\"visionTokens\":0,\"maxSlots\":%d}",
                  ttft_ms, prefill_ms, decode_ms, tok_per_s, sv->max_slots);
         if (stream) {
+            if (wire_v2) {
+                if (b_retr > 0) {
+                    (void)send_oa_decoder_harness(fd, 3, "gdn_rollback", b_retr, "slot_retraction");
+                }
+                for (int ei = 0; ei < n_batch_exec_spans; ei++) {
+                    if (batch_exec_spans[ei].valid) {
+                        int eok = (batch_exec_spans[ei].trap == PS_EXEC_TRAP_OK && batch_exec_spans[ei].exit_code == 0);
+                        (void)send_oa_decoder_exec_vm(fd, batch_exec_spans[ei].call_index, eok);
+                    }
+                }
+            }
             Buf fin = {0};
             if (is_responses) {
                 buf_adds(&fin, "{\"type\":\"response.completed\",\"response\":{\"id\":");
@@ -9019,7 +9169,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 q4_exec_append_spans_field(&out, batch_exec_spans, n_batch_exec_spans, exec_vm_en);
                 buf_adds(&out, "}");
             }
-            send_json_resp(fd, 200, "OK", out.data, out.len);
+            send_json_resp_ex(fd, 200, "OK", wire_v2 ? "X-Psionic-Wire: v2\r\n" : NULL, out.data, out.len);
             buf_free(&out);
         }
         buf_free(&resp_out_items);
@@ -9982,10 +10132,11 @@ static void handle_inference(ServerState *sv, int fd,
     int to_prefill = (imgs.count > 0) ? pp.n_ids : (pp.n_ids - cached_toks);
     if (to_prefill < 0) to_prefill = 0;
 
+    const int wire_v2 = request_wants_wire_v2(hdr, hdr_len);
     int client_aborted = 0;
     const char *blabel = backend_label_str(sv->backend_name);
     if (stream) {
-        if (send_sse_headers(fd) < 0) client_aborted = 1;
+        if (send_sse_headers_ex(fd, wire_v2) < 0) client_aborted = 1;
         char init_detail[192];
         if (!client_aborted && to_prefill == 0) {
             snprintf(init_detail, sizeof(init_detail), "%d prompt tokens cached · %s", cached_toks, blabel);
@@ -10381,6 +10532,11 @@ static void handle_inference(ServerState *sv, int fd,
 
         if (!cur_is_forced && qwen4_tokenizer_is_stop(tok, cur_tok)) {
             hit_stop = 1;
+            if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, cur_tok,
+                                   req_id, sv->model_id, created, &tool_idx,
+                                   &full_reason, &full_content) < 0) {
+                client_aborted = 1;
+            }
             break;
         }
         gen_ids[n_gen] = cur_tok;
@@ -10400,8 +10556,8 @@ static void handle_inference(ServerState *sv, int fd,
         }
         record_parsed_delta(&d, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
         if (stream) {
-            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &d, &tool_idx)
-                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &d, &tool_idx);
+            int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &d, &tool_idx, wire_v2)
+                                  : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &d, &tool_idx, wire_v2);
             if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
         } else {
             tool_idx += (int)d.n_calls;
@@ -10411,9 +10567,11 @@ static void handle_inference(ServerState *sv, int fd,
 
         /* Tier 2 / Tier 3 in-decoder harness observation on committed token (psionic#1263 / #1264) */
         if (dh_ctx.active && !cur_is_forced) {
+            int64_t prev_bias_cnt = dh_ctx.st.bias_count;
             int dh_act = q4_dh_on_token(&dh_ctx, sv, sv->sess, cur_tok, phase_before_cur == 1);
             if (dh_act == 1 && dh_ctx.has_ckpt && phase_before_cur == 1) {
                 /* Tier-3 bit-exact transactional rollback across all 5 subsystems (GDN + QSA + PLE + MTP/DFlash) */
+                int retracted_toks = n_gen - dh_ctx.ckpt_n_gen;
                 int32_t fail_toks[16];
                 int n_fail = 0;
                 for (int fi = dh_ctx.ckpt_n_gen; fi < n_gen && n_fail < 16; fi++) {
@@ -10433,6 +10591,14 @@ static void handle_inference(ServerState *sv, int fd,
                     coax_v_t_Q4DhState st_v = { &dh_ctx.st, 1 };
                     coax_rv_s32 ft_rv = { fail_toks, (int64_t)n_fail };
                     q4_dh_record_rollback(st_v, dh_ctx.ckpt_dh_step, ft_rv);
+                    if (stream && wire_v2) {
+                        if (send_oa_decoder_harness(fd, 3, "gdn_rollback",
+                                                    retracted_toks > 0 ? retracted_toks : 0,
+                                                    "ngram_repeat") < 0) {
+                            client_aborted = 1;
+                            break;
+                        }
+                    }
                     const char *cue = "\n[Loop detected — taking a different approach.]\n";
                     size_t n_cue = 0;
                     if (qwen4_tokenize_segment(tok, cue, strlen(cue), 0, forced_q, 64, &n_cue) == QWEN4_OK && n_cue > 0) {
@@ -10447,6 +10613,12 @@ static void handle_inference(ServerState *sv, int fd,
                 }
             } else if (dh_act == 2 && phase_before_cur == 1 && !think_close_forced) {
                 /* Rollback budget exhausted on looping <think>: close cleanly instead of spinning */
+                if (stream && wire_v2) {
+                    if (send_oa_decoder_harness(fd, 2, "loop_detected", 0, "think_loop_budget_exhausted") < 0) {
+                        client_aborted = 1;
+                        break;
+                    }
+                }
                 think_close_forced = 1;
                 saw_post_think_nl = 1;
                 forced_head = 0;
@@ -10459,6 +10631,11 @@ static void handle_inference(ServerState *sv, int fd,
                 cur_lp = 0.0f;
                 cur_has_lp = 1;
                 continue;
+            } else if (stream && wire_v2 && dh_ctx.st.bias_count > prev_bias_cnt) {
+                if (send_oa_decoder_harness(fd, 2, "negative_bias", 0, "ngram_repeat") < 0) {
+                    client_aborted = 1;
+                    break;
+                }
             }
         }
 
@@ -10490,12 +10667,20 @@ static void handle_inference(ServerState *sv, int fd,
                         record_parsed_delta(&dr, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
                                             &full_reason, &full_content, &full_tools);
                         if (stream) {
-                            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dr, &tool_idx)
-                                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dr, &tool_idx);
+                            int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &dr, &tool_idx, wire_v2)
+                                                  : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &dr, &tool_idx, wire_v2);
                             if (er < 0) { client_aborted = 1; break; }
                         }
                     }
                     (void)ps_exec_slot_finish_inject(single_ec, sp_start, n_gen);
+                    if (stream && wire_v2 && single_ec->n_spans > 0) {
+                        const PsExecSpan *espn = &single_ec->spans[single_ec->n_spans - 1];
+                        int eok = (espn->trap == PS_EXEC_TRAP_OK && espn->exit_code == 0);
+                        if (send_oa_decoder_exec_vm(fd, espn->call_index, eok) < 0) {
+                            client_aborted = 1;
+                            break;
+                        }
+                    }
                     if (client_aborted || ebatch_n <= 0) break;
                     if (q4_exec_prefill(sv, ebatch, ebatch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
                     if (stepped_ids && (size_t)(n_stepped + ebatch_n) <= step_cap) {
@@ -10511,6 +10696,14 @@ static void handle_inference(ServerState *sv, int fd,
                     continue;
                 } else {
                     (void)ps_exec_slot_finish_inject(single_ec, n_gen, n_gen + 1);
+                    if (stream && wire_v2 && single_ec->n_spans > 0) {
+                        const PsExecSpan *espn = &single_ec->spans[single_ec->n_spans - 1];
+                        int eok = (espn->trap == PS_EXEC_TRAP_OK && espn->exit_code == 0);
+                        if (send_oa_decoder_exec_vm(fd, espn->call_index, eok) < 0) {
+                            client_aborted = 1;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -10562,6 +10755,11 @@ static void handle_inference(ServerState *sv, int fd,
                     if (qwen4_tokenizer_is_stop(tok, jf_ids[k])) {
                         jf_stop = 1;
                         hit_stop = 1;
+                        if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, jf_ids[k],
+                                               req_id, sv->model_id, created, &tool_idx,
+                                               &full_reason, &full_content) < 0) {
+                            client_aborted = 1;
+                        }
                         break;
                     }
                     if (n_gen >= max_tok) break;
@@ -10575,8 +10773,8 @@ static void handle_inference(ServerState *sv, int fd,
                     record_parsed_delta(&dj, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
                                         &full_reason, &full_content, &full_tools);
                     if (stream) {
-                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dj, &tool_idx)
-                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dj, &tool_idx);
+                        int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &dj, &tool_idx, wire_v2)
+                                              : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &dj, &tool_idx, wire_v2);
                         if (er < 0) { client_aborted = 1; break; }
                     } else {
                         tool_idx += (int)dj.n_calls;
@@ -10619,11 +10817,18 @@ static void handle_inference(ServerState *sv, int fd,
                 batch[0] = cur_tok;
                 int batch_n = 1;
                 int inj_stop = 0;
+                PsExecScanEvent inj_ec_ev = PS_EXEC_EV_NONE;
+                int32_t inj_ec_last_tok = cur_tok;
                 for (int k = 0; k < n_inj; k++) {
                     batch[batch_n++] = inj_ids[k];
                     if (qwen4_tokenizer_is_stop(tok, inj_ids[k])) {
                         inj_stop = 1;
                         hit_stop = 1;
+                        if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, inj_ids[k],
+                                               req_id, sv->model_id, created, &tool_idx,
+                                               &full_reason, &full_content) < 0) {
+                            client_aborted = 1;
+                        }
                         break;
                     }
                     if (n_gen >= max_tok) break;
@@ -10636,14 +10841,92 @@ static void handle_inference(ServerState *sv, int fd,
                     record_parsed_delta(&ds, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
                                         &full_reason, &full_content, &full_tools);
                     if (stream) {
-                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &ds, &tool_idx)
-                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &ds, &tool_idx);
+                        int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &ds, &tool_idx, wire_v2)
+                                              : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &ds, &tool_idx, wire_v2);
                         if (er < 0) { client_aborted = 1; break; }
                     } else {
                         tool_idx += (int)ds.n_calls;
                     }
+                    if (single_ec && single_ec->policy.enable_exec_vm) {
+                        inj_ec_ev = q4_exec_feed_token(tok, single_ec, inj_ids[k]);
+                        if (q4_exec_event_triggers_vm(inj_ec_ev)) {
+                            inj_ec_last_tok = inj_ids[k];
+                            break;
+                        }
+                    }
                 }
                 if (client_aborted) break;
+                if (single_ec && single_ec->policy.enable_exec_vm && q4_exec_event_triggers_vm(inj_ec_ev)) {
+                    if (batch_n > 1) {
+                        if (q4_exec_prefill(sv, batch, batch_n - 1, 0, seq) != 0) { decode_exec_err = 1; break; }
+                        if (stepped_ids && (size_t)(n_stepped + batch_n - 1) <= step_cap) {
+                            memcpy(stepped_ids + n_stepped, batch, (size_t)(batch_n - 1) * sizeof(int32_t));
+                            n_stepped += (batch_n - 1);
+                        }
+                    }
+                    ps_exec_eval_call_sync(&single_ec->policy, single_ec->call_buf, single_ec->call_len,
+                                           q4_exec_forced_trap_for_event(inj_ec_ev), &single_ec->last_result);
+                    int32_t ret_ids[512];
+                    int32_t ebatch[513];
+                    size_t n_ret_ids = 0;
+                    int ebatch_n = (int)q4_exec_tokenize_merged_inject(
+                        tok, inj_ec_last_tok,
+                        single_ec->last_result.result_xml, single_ec->last_result.result_xml_len,
+                        ret_ids, 512, &n_ret_ids, ebatch, 513);
+                    if (n_ret_ids > 0 && ebatch_n > 0 && (int)(n_gen + (int)n_ret_ids) <= max_tok &&
+                        qwen4_session_pos(sv->sess) + ebatch_n + 2 <= sess_max_ctx) {
+                        int sp_start = n_gen;
+                        for (size_t rk = 0; rk < n_ret_ids; rk++) {
+                            gen_ids[n_gen] = ret_ids[rk];
+                            if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 1; }
+                            n_gen++;
+                            Qwen4ParseDelta dr = {0};
+                            qwen4_stream_parser_push_token(&sp, tok, ret_ids[rk], &dr, err, sizeof(err));
+                            record_parsed_delta(&dr, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
+                                                &full_reason, &full_content, &full_tools);
+                            if (stream) {
+                                int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &dr, &tool_idx, wire_v2)
+                                                      : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &dr, &tool_idx, wire_v2);
+                                if (er < 0) { client_aborted = 1; break; }
+                            }
+                        }
+                        (void)ps_exec_slot_finish_inject(single_ec, sp_start, n_gen);
+                        if (stream && wire_v2 && single_ec->n_spans > 0) {
+                            const PsExecSpan *espn = &single_ec->spans[single_ec->n_spans - 1];
+                            int eok = (espn->trap == PS_EXEC_TRAP_OK && espn->exit_code == 0);
+                            if (send_oa_decoder_exec_vm(fd, espn->call_index, eok) < 0) {
+                                client_aborted = 1;
+                                break;
+                            }
+                        }
+                        if (client_aborted || ebatch_n <= 0) break;
+                        if (q4_exec_prefill(sv, ebatch, ebatch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
+                        if (stepped_ids && (size_t)(n_stepped + ebatch_n) <= step_cap) {
+                            memcpy(stepped_ids + n_stepped, ebatch, (size_t)ebatch_n * sizeof(int32_t));
+                            n_stepped += ebatch_n;
+                        }
+                    } else {
+                        if (q4_exec_step(sv, inj_ec_last_tok, 1, seq) != 0) { decode_exec_err = 1; break; }
+                        if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) stepped_ids[n_stepped++] = inj_ec_last_tok;
+                        (void)ps_exec_slot_finish_inject(single_ec, n_gen, n_gen + 1);
+                        if (stream && wire_v2 && single_ec->n_spans > 0) {
+                            const PsExecSpan *espn = &single_ec->spans[single_ec->n_spans - 1];
+                            int eok = (espn->trap == PS_EXEC_TRAP_OK && espn->exit_code == 0);
+                            if (send_oa_decoder_exec_vm(fd, espn->call_index, eok) < 0) {
+                                client_aborted = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (n_gen >= max_tok) break;
+                    cur_is_forced = 0;
+                    sp_cfg.recent_tokens = gen_ids;
+                    sp_cfg.n_recent_tokens = n_gen;
+                    cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                    cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+                    cur_has_lp = (gen_lps != NULL) ? 1 : 0;
+                    continue;
+                }
                 if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) { decode_exec_err = 1; break; }
                 if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
                     memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
@@ -10772,7 +11055,16 @@ static void handle_inference(ServerState *sv, int fd,
                 int stop_in_acc = 0;
                 int dh_burst_act = 0;
                 for (int a = 0; a < na && n_gen < max_tok; a++) {
-                    if (qwen4_tokenizer_is_stop(tok, acc[a])) { hit_stop = 1; stop_in_acc = 1; break; }
+                    if (qwen4_tokenizer_is_stop(tok, acc[a])) {
+                        hit_stop = 1;
+                        stop_in_acc = 1;
+                        if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, acc[a],
+                                               req_id, sv->model_id, created, &tool_idx,
+                                               &full_reason, &full_content) < 0) {
+                            client_aborted = 1;
+                        }
+                        break;
+                    }
                     gen_ids[n_gen] = acc[a];
                     if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
                     n_gen++;
@@ -10789,8 +11081,8 @@ static void handle_inference(ServerState *sv, int fd,
                     record_parsed_delta(&da, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
                                         &full_reason, &full_content, &full_tools);
                     if (stream) {
-                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &da, &tool_idx)
-                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
+                        int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &da, &tool_idx, wire_v2)
+                                              : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &da, &tool_idx, wire_v2);
                         if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
                     } else {
                         tool_idx += (int)da.n_calls;
@@ -10798,6 +11090,7 @@ static void handle_inference(ServerState *sv, int fd,
                 }
                 if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
                 if (dh_ctx.active && dh_burst_act == 1 && dh_ctx.has_ckpt && sp.phase == 1) {
+                    int retracted_burst = n_gen - dh_ctx.ckpt_n_gen;
                     int32_t fail_toks[16];
                     int n_fail = 0;
                     for (int fi = dh_ctx.ckpt_n_gen; fi < n_gen && n_fail < 16; fi++) {
@@ -10810,6 +11103,14 @@ static void handle_inference(ServerState *sv, int fd,
                         n_stepped = rest_pos;
                         n_gen = dh_ctx.ckpt_n_gen;
                         reasoning_toks = dh_ctx.ckpt_reason_toks;
+                        if (stream && wire_v2) {
+                            if (send_oa_decoder_harness(fd, 3, "gdn_rollback",
+                                                        retracted_burst > 0 ? retracted_burst : 0,
+                                                        "ngram_repeat") < 0) {
+                                client_aborted = 1;
+                                break;
+                            }
+                        }
                         if (full_reason.data && dh_ctx.ckpt_reason_len <= full_reason.len) {
                             full_reason.len = dh_ctx.ckpt_reason_len;
                             full_reason.data[full_reason.len] = '\0';
@@ -10939,8 +11240,8 @@ static void handle_inference(ServerState *sv, int fd,
         record_parsed_delta(&dfin, (int)sp.phase, seq, is_responses ? req_id : NULL, tool_idx, &reasoning_toks,
                             &full_reason, &full_content, &full_tools);
         if (stream) {
-            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dfin, &tool_idx)
-                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dfin, &tool_idx);
+            int er = is_responses ? emit_resp_sse_delta_ex(fd, req_id, &dfin, &tool_idx, wire_v2)
+                                  : emit_chat_sse_delta_ex(fd, req_id, sv->model_id, created, &dfin, &tool_idx, wire_v2);
             if (er < 0) client_aborted = 1;
         } else {
             tool_idx += (int)dfin.n_calls;
@@ -11148,6 +11449,11 @@ static void handle_inference(ServerState *sv, int fd,
                  cd_ctx.decode_steps);
 
         if (stream) {
+            if (wire_v2) {
+                if (cd_ctx.mode != Q4_CD_OFF || cd_ctx.jump_tokens > 0 || req_eos_fallback != 0) {
+                    (void)send_oa_decoder_grammar(fd, cd_ctx.jump_tokens, req_eos_fallback != 0);
+                }
+            }
             Buf fin = {0};
             if (is_responses) {
                 buf_adds(&fin, "{\"type\":\"response.completed\",\"response\":{\"id\":");
@@ -11231,7 +11537,7 @@ static void handle_inference(ServerState *sv, int fd,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
                 buf_adds(&out, "}");
             }
-            send_json_resp(fd, 200, "OK", out.data, out.len);
+            send_json_resp_ex(fd, 200, "OK", wire_v2 ? "X-Psionic-Wire: v2\r\n" : NULL, out.data, out.len);
             buf_free(&out);
         }
 

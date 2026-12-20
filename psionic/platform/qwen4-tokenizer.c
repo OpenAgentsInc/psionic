@@ -77,19 +77,42 @@ typedef struct {
     int64_t err;
 } qwen4_coax_step_out;
 
-typedef struct { qwen4_coax_jvnode      *data; int64_t count; } qwen4_v_jvnode;
-typedef struct { qwen4_coax_seg         *data; int64_t count; } qwen4_v_seg;
-typedef struct { qwen4_coax_call_span   *data; int64_t count; } qwen4_v_call_span;
-typedef struct { qwen4_coax_parse_state *data; int64_t count; } qwen4_v_parse_state;
-typedef struct { qwen4_coax_step_out    *data; int64_t count; } qwen4_v_step_out;
-typedef struct { uint8_t                *data; int64_t count; } qwen4_v_u8;
-typedef struct { int64_t                *data; int64_t count; } qwen4_v_s64;
+typedef struct {
+    int64_t phase;
+    int64_t seq;
+    _Bool   in_tool_span;
+    _Bool   incomplete;
+    _Bool   no_tools;
+} qwen4_coax_token_state;
+
+typedef struct {
+    int64_t disp;
+    int64_t from_phase;
+    int64_t to_phase;
+    int64_t token_id;
+    int64_t seq;
+    int64_t open_token_id;
+    int64_t close_token_id;
+    _Bool   phase_changed;
+} qwen4_coax_token_step_out;
+
+typedef struct { qwen4_coax_jvnode         *data; int64_t count; } qwen4_v_jvnode;
+typedef struct { qwen4_coax_seg            *data; int64_t count; } qwen4_v_seg;
+typedef struct { qwen4_coax_call_span      *data; int64_t count; } qwen4_v_call_span;
+typedef struct { qwen4_coax_parse_state    *data; int64_t count; } qwen4_v_parse_state;
+typedef struct { qwen4_coax_step_out       *data; int64_t count; } qwen4_v_step_out;
+typedef struct { qwen4_coax_token_state    *data; int64_t count; } qwen4_v_token_state;
+typedef struct { qwen4_coax_token_step_out *data; int64_t count; } qwen4_v_token_step_out;
+typedef struct { uint8_t                   *data; int64_t count; } qwen4_v_u8;
+typedef struct { int64_t                   *data; int64_t count; } qwen4_v_s64;
 
 _Static_assert(sizeof(qwen4_coax_jvnode) == 64, "JvNode ABI layout");
 _Static_assert(sizeof(qwen4_coax_seg) == 24, "Q4Seg ABI layout");
 _Static_assert(sizeof(qwen4_coax_call_span) == 32, "Q4ToolCallSpan ABI layout");
 _Static_assert(sizeof(qwen4_coax_parse_state) == 40, "Q4ParseState ABI layout");
 _Static_assert(sizeof(qwen4_coax_step_out) == 48, "Q4StepOut ABI layout");
+_Static_assert(sizeof(qwen4_coax_token_state) == 24, "Q4TokenStreamState ABI layout");
+_Static_assert(sizeof(qwen4_coax_token_step_out) == 64, "Q4TokenStepOut ABI layout");
 
 extern int64_t q4_normalize_thinking(int64_t enable_mode, qwen4_coax_str effort);
 extern int64_t q4_chat_encode_json(
@@ -117,6 +140,19 @@ extern int64_t q4_parse_step(
     qwen4_v_call_span out_calls,
     qwen4_v_u8 out_call_bytes,
     qwen4_v_step_out out_step);
+extern int64_t q4_token_stream_init(qwen4_v_token_state st, int64_t mode);
+extern int64_t q4_token_stream_step(
+    qwen4_v_token_state st,
+    int64_t token_id,
+    _Bool is_stop,
+    qwen4_v_token_step_out out);
+extern int64_t q4_token_stream_finish(qwen4_v_token_state st);
+extern int64_t q4_parse_authenticated_tool_span(
+    qwen4_coax_str inner,
+    qwen4_coax_str tools_json,
+    qwen4_v_jvnode jnodes,
+    qwen4_v_u8 out_call_bytes,
+    qwen4_v_call_span out_span);
 
 /* Coax error constants from chat-encode.coax & tool-parse.coax. */
 enum {
@@ -132,10 +168,22 @@ enum {
 };
 
 enum {
-    Q4P_OK       = 0,
-    Q4P_ERR_MODE = 1,
-    Q4P_ERR_JSON = 2,
-    Q4P_ERR_CAP  = 3
+    Q4P_OK         = 0,
+    Q4P_ERR_MODE   = 1,
+    Q4P_ERR_JSON   = 2,
+    Q4P_ERR_CAP    = 3,
+    Q4P_ERR_FORMAT = 5
+};
+
+enum {
+    Q4P_DISP_NONE         = 0,
+    Q4P_DISP_EMIT_THINK   = 1,
+    Q4P_DISP_EMIT_CONTENT = 2,
+    Q4P_DISP_ACCUM_TOOL   = 3,
+    Q4P_DISP_CLOSE_TOOL   = 4,
+    Q4P_DISP_ACCUM_EXEC   = 5,
+    Q4P_DISP_CLOSE_EXEC   = 6,
+    Q4P_DISP_STOP         = 7
 };
 
 /* ==========================================================================
@@ -2259,6 +2307,18 @@ int qwen4_encode_chat_tokens(const Qwen4Tokenizer *tok,
  * Streaming <think> + XML <tool_call> parser (backed by tool-parse.coax)
  * ========================================================================== */
 
+const char *qwen4_phase_name(int phase) {
+    switch (phase) {
+        case QWEN4_PHASE_RAW_START: return "raw_start";
+        case QWEN4_PHASE_THINK:     return "think";
+        case QWEN4_PHASE_CONTENT:   return "content";
+        case QWEN4_PHASE_TOOL_CALL: return "tool_call";
+        case QWEN4_PHASE_EXEC_CALL: return "exec_call";
+        case QWEN4_PHASE_STOP:      return "stop";
+        default:                    return "content";
+    }
+}
+
 size_t qwen4_partial_open_suffix(const char *s, size_t len, size_t from, const char *tag) {
     if (!s || !tag || from >= len) return 0;
     qwen4_coax_str cs = { s, (int64_t)len };
@@ -2282,7 +2342,11 @@ int qwen4_stream_parser_init(Qwen4StreamParser *sp, int parse_mode,
     qwen4_coax_parse_state st;
     memset(&st, 0, sizeof(st));
     qwen4_v_parse_state vst = { &st, 1 };
-    if (q4_parse_init(vst, (int64_t)parse_mode) != Q4P_OK) {
+    qwen4_coax_token_state tst;
+    memset(&tst, 0, sizeof(tst));
+    qwen4_v_token_state vtst = { &tst, 1 };
+    if (q4_parse_init(vst, (int64_t)parse_mode) != Q4P_OK ||
+        q4_token_stream_init(vtst, (int64_t)parse_mode) != Q4P_OK) {
         return QWEN4_ERR_ARG;
     }
     sp->phase = st.phase;
@@ -2291,6 +2355,10 @@ int qwen4_stream_parser_init(Qwen4StreamParser *sp, int parse_mode,
     sp->emitted_calls = st.emitted_calls;
     sp->incomplete = st.incomplete ? 1 : 0;
     sp->no_tools = st.no_tools ? 1 : 0;
+    sp->tok_seq = tst.seq;
+    sp->tok_in_tool_span = tst.in_tool_span ? 1 : 0;
+    sp->tok_mode_active = 0;
+    sp->tok_span_start = 0;
     qwen4_utf8_decoder_init(&sp->utf8);
 
     if (tools_json && tools_len > 0) {
@@ -2406,6 +2474,8 @@ static int qwen4_sp_step(Qwen4StreamParser *sp, int is_final,
                     ag[al] = '\0';
                     sp->delta_calls[i].name = nm;
                     sp->delta_calls[i].arguments_json = ag;
+                    sp->delta_calls[i].open_token_id = QWEN4_TOK_TOOL_CALL_OPEN;
+                    sp->delta_calls[i].close_token_id = QWEN4_TOK_TOOL_CALL_CLOSE;
                     sp->delta_calls_len++;
                 }
             }
@@ -2438,9 +2508,73 @@ static int qwen4_sp_step(Qwen4StreamParser *sp, int is_final,
     return QWEN4_ERR_NOSPC;
 }
 
+static int qwen4_decode_auth_span_coax(const char *inner, size_t inner_len,
+                                       const char *tools_json, size_t tools_len,
+                                       void **io_jnodes, size_t *io_jnodes_cap,
+                                       char **out_name, char **out_args,
+                                       char *err, size_t err_cap) {
+    size_t need_jnodes = (tools_len + inner_len) / 2u + 256u;
+    size_t cbyte_cap = inner_len * 2u + 512u;
+
+    for (int attempt = 0; attempt < 6; attempt++) {
+        if (*io_jnodes_cap < need_jnodes) {
+            void *nj = realloc(*io_jnodes, need_jnodes * sizeof(qwen4_coax_jvnode));
+            if (!nj) return QWEN4_ERR_OOM;
+            *io_jnodes = nj;
+            *io_jnodes_cap = need_jnodes;
+        }
+        uint8_t *cbytes = (uint8_t *)malloc(cbyte_cap);
+        if (!cbytes) return QWEN4_ERR_OOM;
+
+        qwen4_coax_call_span span;
+        memset(&span, 0, sizeof(span));
+        qwen4_coax_str c_inner = { inner ? inner : "", (int64_t)inner_len };
+        qwen4_coax_str c_tools = { tools_json ? tools_json : "", (int64_t)tools_len };
+        qwen4_v_jvnode vjn = { (qwen4_coax_jvnode *)*io_jnodes, (int64_t)*io_jnodes_cap };
+        qwen4_v_u8 vcb = { cbytes, (int64_t)cbyte_cap };
+        qwen4_v_call_span vsp = { &span, 1 };
+
+        int64_t rc = q4_parse_authenticated_tool_span(c_inner, c_tools, vjn, vcb, vsp);
+        if (rc == Q4P_OK) {
+            size_t nl = (size_t)span.name_len;
+            size_t al = (size_t)span.args_len;
+            char *nm = (char *)malloc(nl + 1u);
+            char *ag = (char *)malloc(al + 1u);
+            if (!nm || !ag) {
+                free(nm); free(ag); free(cbytes);
+                return QWEN4_ERR_OOM;
+            }
+            memcpy(nm, cbytes + span.name_off, nl);
+            nm[nl] = '\0';
+            memcpy(ag, cbytes + span.args_off, al);
+            ag[al] = '\0';
+            free(cbytes);
+            *out_name = nm;
+            *out_args = ag;
+            return QWEN4_OK;
+        }
+
+        free(cbytes);
+        if (rc == Q4P_ERR_FORMAT) {
+            qwen4_set_err(err, err_cap, "invalid tool-call function/parameter markup");
+            return QWEN4_ERR_FORMAT;
+        }
+        if (rc == Q4P_ERR_JSON && *io_jnodes_cap > tools_len + 512u) {
+            qwen4_set_err(err, err_cap, "invalid tools JSON in Qwen4StreamParser");
+            return QWEN4_ERR_JSON;
+        }
+        need_jnodes *= 2u;
+        cbyte_cap *= 2u;
+    }
+
+    qwen4_set_err(err, err_cap, "Qwen4StreamParser exceeded capacity limits");
+    return QWEN4_ERR_NOSPC;
+}
+
 int qwen4_stream_parser_push_text(Qwen4StreamParser *sp, const char *text, size_t text_len,
                                   Qwen4ParseDelta *out_delta, char *err, size_t err_cap) {
     if (!sp || (!text && text_len > 0) || !out_delta) return QWEN4_ERR_ARG;
+    sp->tok_mode_active = 0;
     int rc = qwen4_sp_append(sp, text, text_len);
     if (rc != QWEN4_OK) return rc;
     return qwen4_sp_step(sp, 0, out_delta, err, err_cap);
@@ -2454,34 +2588,181 @@ int qwen4_stream_parser_push_token(Qwen4StreamParser *sp, const Qwen4Tokenizer *
     }
     qwen4_clear_delta_calls(sp);
     memset(out_delta, 0, sizeof(*out_delta));
+    sp->tok_mode_active = 1;
 
-    if (qwen4_tokenizer_is_stop(tok, token_id)) {
+    int64_t prev_phase = sp->phase;
+    int prev_in_tool = sp->tok_in_tool_span;
+
+    qwen4_coax_token_state tst;
+    tst.phase = sp->phase;
+    tst.seq = sp->tok_seq;
+    tst.in_tool_span = sp->tok_in_tool_span != 0;
+    tst.incomplete = sp->incomplete != 0;
+    tst.no_tools = sp->no_tools != 0;
+
+    qwen4_coax_token_step_out tout;
+    memset(&tout, 0, sizeof(tout));
+    qwen4_v_token_state vtst = { &tst, 1 };
+    qwen4_v_token_step_out vout = { &tout, 1 };
+
+    int is_stop = qwen4_tokenizer_is_stop(tok, token_id);
+    int64_t trc = q4_token_stream_step(vtst, (int64_t)token_id, is_stop != 0, vout);
+    if (trc != Q4P_OK) return QWEN4_ERR_ARG;
+
+    sp->phase = tst.phase;
+    sp->tok_seq = tst.seq;
+    sp->tok_in_tool_span = tst.in_tool_span ? 1 : 0;
+    sp->incomplete = tst.incomplete ? 1 : 0;
+
+    if (tout.phase_changed) {
+        out_delta->phase_changed = 1;
+        out_delta->from_phase = (int)tout.from_phase;
+        out_delta->to_phase = (int)tout.to_phase;
+        out_delta->phase_token_id = (int32_t)tout.token_id;
+        out_delta->phase_seq = tout.seq;
+    }
+
+    char ubuf[1024];
+
+    /* If a structural special-token delimiter closes or leaves a phase while incomplete
+       UTF-8 prefix bytes are buffered, flush U+FFFD into the departing phase so token-by-token
+       streaming matches qwen4_parse_assistant_ids / qwen4_tokenizer_decode bit-for-bit. */
+    if (sp->utf8.pending_len > 0 &&
+        (tout.phase_changed || tout.disp == Q4P_DISP_CLOSE_TOOL || tout.disp == Q4P_DISP_CLOSE_EXEC)) {
+        size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
+        size_t flush_off = sp->acc_len;
+        int rc = qwen4_sp_append(sp, ubuf, flen);
+        if (rc != QWEN4_OK) return rc;
+        if (prev_phase == QWEN4_PHASE_THINK) {
+            out_delta->reasoning = (sp->acc ? sp->acc : "") + flush_off;
+            out_delta->reasoning_len = flen;
+        } else if (prev_phase == QWEN4_PHASE_CONTENT) {
+            out_delta->content = (sp->acc ? sp->acc : "") + flush_off;
+            out_delta->content_len = flen;
+        }
+    }
+
+    if (tout.phase_changed && tout.to_phase == QWEN4_PHASE_CONTENT && tout.from_phase == QWEN4_PHASE_THINK) {
+        sp->content_base = (int64_t)sp->acc_len;
+        sp->cursor = (int64_t)sp->acc_len;
+        out_delta->incomplete = sp->incomplete;
         return QWEN4_OK;
     }
 
-    const uint8_t *raw = tok->arena + tok->tok_off[token_id];
-    size_t rlen = tok->tok_len[token_id];
-    char ubuf[1024];
+    if ((tout.phase_changed && tout.to_phase == QWEN4_PHASE_TOOL_CALL) ||
+        (!tout.phase_changed && !prev_in_tool && sp->tok_in_tool_span)) {
+        if (tout.phase_changed && tout.to_phase == QWEN4_PHASE_TOOL_CALL) {
+            sp->cursor = (int64_t)sp->acc_len;
+        }
+        int rc = qwen4_sp_append(sp, "<tool_call>", 11u);
+        if (rc != QWEN4_OK) return rc;
+        sp->tok_span_start = sp->acc_len;
+        out_delta->incomplete = sp->incomplete;
+        return QWEN4_OK;
+    }
 
-    if (token_id < QWEN4_NUM_BASE_TOKENS) {
+    if (tout.disp == Q4P_DISP_EMIT_THINK ||
+        tout.disp == Q4P_DISP_EMIT_CONTENT ||
+        tout.disp == Q4P_DISP_ACCUM_TOOL ||
+        tout.disp == Q4P_DISP_ACCUM_EXEC) {
+        const uint8_t *raw = tok->arena + tok->tok_off[token_id];
+        size_t rlen = tok->tok_len[token_id];
         size_t ulen = qwen4_utf8_decoder_push(&sp->utf8, raw, rlen, 0, ubuf, sizeof(ubuf));
+        size_t off = sp->acc_len;
         int rc = qwen4_sp_append(sp, ubuf, ulen);
         if (rc != QWEN4_OK) return rc;
-    } else {
-        if (sp->utf8.pending_len > 0) {
-            size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
-            int rc = qwen4_sp_append(sp, ubuf, flen);
-            if (rc != QWEN4_OK) return rc;
+        if (tout.disp == Q4P_DISP_EMIT_THINK) {
+            out_delta->reasoning = (sp->acc ? sp->acc : "") + off;
+            out_delta->reasoning_len = ulen;
+        } else if (tout.disp == Q4P_DISP_EMIT_CONTENT) {
+            out_delta->content = (sp->acc ? sp->acc : "") + off;
+            out_delta->content_len = ulen;
+        } else if (tout.disp == Q4P_DISP_ACCUM_TOOL) {
+            sp->cursor = sp->cursor; /* keep first <tool_call> cursor for q4_xml_skip_plan */
         }
-        int rc = qwen4_sp_append(sp, (const char *)raw, rlen);
-        if (rc != QWEN4_OK) return rc;
+        out_delta->incomplete = sp->incomplete;
+        return QWEN4_OK;
     }
-    return qwen4_sp_step(sp, 0, out_delta, err, err_cap);
+
+    if (tout.disp == Q4P_DISP_CLOSE_TOOL) {
+        const char *inner_ptr = (sp->acc ? sp->acc : "") + sp->tok_span_start;
+        size_t inner_len = (sp->acc_len >= sp->tok_span_start) ? (sp->acc_len - sp->tok_span_start) : 0u;
+        char *nm = NULL;
+        char *ag = NULL;
+        int drc = qwen4_decode_auth_span_coax(inner_ptr, inner_len,
+                                              sp->tools_json, sp->tools_len,
+                                              &sp->jnodes_buf, &sp->jnodes_cap,
+                                              &nm, &ag, err, err_cap);
+        int arc = qwen4_sp_append(sp, "</tool_call>", 12u);
+        if (arc != QWEN4_OK) {
+            free(nm); free(ag);
+            return arc;
+        }
+        sp->tok_span_start = sp->acc_len;
+        if (drc == QWEN4_OK) {
+            if (sp->delta_calls_cap < 1u) {
+                Qwen4ToolCall *ndc = (Qwen4ToolCall *)realloc(sp->delta_calls, sizeof(Qwen4ToolCall));
+                if (!ndc) { free(nm); free(ag); return QWEN4_ERR_OOM; }
+                sp->delta_calls = ndc;
+                sp->delta_calls_cap = 1u;
+            }
+            sp->delta_calls[0].name = nm;
+            sp->delta_calls[0].arguments_json = ag;
+            sp->delta_calls[0].open_token_id = (int32_t)tout.open_token_id;
+            sp->delta_calls[0].close_token_id = (int32_t)tout.close_token_id;
+            sp->delta_calls_len = 1u;
+            sp->emitted_calls++;
+            out_delta->calls = sp->delta_calls;
+            out_delta->n_calls = 1u;
+        } else if (drc != QWEN4_ERR_FORMAT) {
+            return drc;
+        }
+        out_delta->incomplete = sp->incomplete;
+        return QWEN4_OK;
+    }
+
+    if (tout.disp == Q4P_DISP_CLOSE_EXEC) {
+        out_delta->exec_closed = 1;
+        out_delta->exec_open_token_id = (int32_t)tout.open_token_id;
+        out_delta->exec_close_token_id = (int32_t)tout.close_token_id;
+    }
+
+    out_delta->incomplete = sp->incomplete;
+    return QWEN4_OK;
 }
 
 int qwen4_stream_parser_finish(Qwen4StreamParser *sp, Qwen4ParseDelta *out_delta,
                                char *err, size_t err_cap) {
     if (!sp || !out_delta) return QWEN4_ERR_ARG;
+    if (sp->tok_mode_active) {
+        qwen4_clear_delta_calls(sp);
+        memset(out_delta, 0, sizeof(*out_delta));
+        if (sp->utf8.pending_len > 0 && sp->phase != QWEN4_PHASE_STOP) {
+            char ubuf[16];
+            size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
+            size_t off = sp->acc_len;
+            int rc = qwen4_sp_append(sp, ubuf, flen);
+            if (rc != QWEN4_OK) return rc;
+            if (sp->phase == QWEN4_PHASE_THINK) {
+                out_delta->reasoning = (sp->acc ? sp->acc : "") + off;
+                out_delta->reasoning_len = flen;
+            } else if (sp->phase == QWEN4_PHASE_CONTENT) {
+                out_delta->content = (sp->acc ? sp->acc : "") + off;
+                out_delta->content_len = flen;
+            }
+        }
+        qwen4_coax_token_state tst;
+        tst.phase = sp->phase;
+        tst.seq = sp->tok_seq;
+        tst.in_tool_span = sp->tok_in_tool_span != 0;
+        tst.incomplete = sp->incomplete != 0;
+        tst.no_tools = sp->no_tools != 0;
+        qwen4_v_token_state vtst = { &tst, 1 };
+        (void)q4_token_stream_finish(vtst);
+        sp->incomplete = tst.incomplete ? 1 : 0;
+        out_delta->incomplete = sp->incomplete;
+        return QWEN4_OK;
+    }
     if (sp->utf8.pending_len > 0) {
         char ubuf[16];
         size_t flen = qwen4_utf8_decoder_push(&sp->utf8, NULL, 0, 1, ubuf, sizeof(ubuf));
@@ -2656,7 +2937,7 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
             fn_for_schema_len = 1;
         }
 
-        size_t wrap_len = 23u + fn_for_schema_len + 2u + body_len + 25u;
+        size_t wrap_len = 11u + fn_for_schema_len + 2u + body_len + 12u;
         char *wrap = (char *)malloc(wrap_len + 1u);
         if (!wrap) {
             free(inner);
@@ -2664,34 +2945,36 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
             return QWEN4_ERR_OOM;
         }
         size_t w = 0;
-        memcpy(wrap + w, "<tool_call>\n<function=", 22); w += 22;
+        memcpy(wrap + w, "\n<function=", 11); w += 11;
         memcpy(wrap + w, fn_for_schema, fn_for_schema_len); w += fn_for_schema_len;
         memcpy(wrap + w, ">\n", 2); w += 2;
         memcpy(wrap + w, inner + body_off, body_len); w += body_len;
-        memcpy(wrap + w, "</function>\n</tool_call>", 24); w += 24;
+        memcpy(wrap + w, "</function>\n", 12); w += 12;
         wrap[w] = '\0';
 
-        Qwen4StreamParser sp;
-        rc = qwen4_stream_parser_init(&sp, QWEN4_PARSE_OFF, tools_json, tools_len);
-        if (rc != QWEN4_OK) {
-            free(wrap); free(inner); qwen4_parsed_message_free(out_msg);
-            return rc;
-        }
-        Qwen4ParseDelta delta;
-        rc = qwen4_stream_parser_push_text(&sp, wrap, w, &delta, err, err_cap);
+        void *jnodes_buf = NULL;
+        size_t jnodes_cap = 0;
+        char *parsed_name = NULL;
+        char *args_copy = NULL;
+        rc = qwen4_decode_auth_span_coax(wrap, w, tools_json, tools_len,
+                                         &jnodes_buf, &jnodes_cap,
+                                         &parsed_name, &args_copy, err, err_cap);
+        free(jnodes_buf);
         free(wrap);
-        if (rc != QWEN4_OK || delta.n_calls != 1) {
-            qwen4_stream_parser_free(&sp);
+        if (rc != QWEN4_OK) {
+            free(parsed_name);
+            free(args_copy);
             free(inner);
             qwen4_parsed_message_free(out_msg);
-            return rc != QWEN4_OK ? rc : QWEN4_ERR_FORMAT;
+            return rc;
         }
+        free(parsed_name);
 
         if (out_msg->n_tool_calls >= cap) {
             cap *= 2u;
             Qwen4ToolCall *ntc = (Qwen4ToolCall *)realloc(out_msg->tool_calls, cap * sizeof(Qwen4ToolCall));
             if (!ntc) {
-                qwen4_stream_parser_free(&sp);
+                free(args_copy);
                 free(inner);
                 qwen4_parsed_message_free(out_msg);
                 return QWEN4_ERR_OOM;
@@ -2700,23 +2983,33 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
         }
 
         char *raw_name = (char *)malloc(name_len + 1u);
-        char *args_copy = (char *)malloc(strlen(delta.calls[0].arguments_json) + 1u);
-        if (!raw_name || !args_copy) {
-            free(raw_name); free(args_copy);
-            qwen4_stream_parser_free(&sp);
+        if (!raw_name) {
+            free(args_copy);
             free(inner);
             qwen4_parsed_message_free(out_msg);
             return QWEN4_ERR_OOM;
         }
-        memcpy(raw_name, inner + name_off, name_len);
-        raw_name[name_len] = '\0';
-        strcpy(args_copy, delta.calls[0].arguments_json);
+        if (all_ws) {
+            memcpy(raw_name, inner + name_off, name_len);
+            raw_name[name_len] = '\0';
+        } else {
+            /* Trim ASCII whitespace on non-empty function names so qwen4_parse_assistant_ids
+               and qwen4_stream_parser_push_token agree 100% bit-for-bit. */
+            size_t a = 0, b = name_len;
+            while (a < b && ((unsigned char)inner[name_off + a] == ' ' ||
+                             ((unsigned char)inner[name_off + a] >= 9u && (unsigned char)inner[name_off + a] <= 13u))) a++;
+            while (b > a && ((unsigned char)inner[name_off + b - 1u] == ' ' ||
+                             ((unsigned char)inner[name_off + b - 1u] >= 9u && (unsigned char)inner[name_off + b - 1u] <= 13u))) b--;
+            memcpy(raw_name, inner + name_off + a, b - a);
+            raw_name[b - a] = '\0';
+        }
 
         out_msg->tool_calls[out_msg->n_tool_calls].name = raw_name;
         out_msg->tool_calls[out_msg->n_tool_calls].arguments_json = args_copy;
+        out_msg->tool_calls[out_msg->n_tool_calls].open_token_id = QWEN4_TOK_TOOL_CALL_OPEN;
+        out_msg->tool_calls[out_msg->n_tool_calls].close_token_id = QWEN4_TOK_TOOL_CALL_CLOSE;
         out_msg->n_tool_calls++;
 
-        qwen4_stream_parser_free(&sp);
         free(inner);
 
         size_t next_pos = n;
@@ -2727,4 +3020,12 @@ int qwen4_parse_assistant_ids(const Qwen4Tokenizer *tok,
     }
 
     return QWEN4_OK;
+}
+
+int qwen4_parse_assistant_tokens(const Qwen4Tokenizer *tok,
+                                 const int32_t *ids, size_t n_ids,
+                                 const char *tools_json, size_t tools_len,
+                                 Qwen4ParsedMessage *out_msg,
+                                 char *err, size_t err_cap) {
+    return qwen4_parse_assistant_ids(tok, ids, n_ids, tools_json, tools_len, out_msg, err, err_cap);
 }

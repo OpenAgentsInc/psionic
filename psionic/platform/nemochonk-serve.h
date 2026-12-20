@@ -838,20 +838,58 @@ static bool nc_http_send_str(int fd, const std::string &s) {
     return nc_http_send_all(fd, s.data(), s.size());
 }
 
-static void nc_http_send_json(int fd, int code, const char *status, const std::string &body) {
-    char hdr[512];
+static void nc_http_send_json_ex(int fd, int code, const char *status, const std::string &body, bool wire_v2) {
+    char hdr[640];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+        "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+        "%s"
         "Connection: close\r\n\r\n",
-        code, status, body.size());
+        code, status, body.size(),
+        wire_v2 ? "X-Psionic-Wire: v2\r\n" : "");
     nc_http_send_all(fd, hdr, (size_t)n);
     nc_http_send_str(fd, body);
 }
 
-static bool nc_http_read_request(int fd, std::string &method, std::string &path, std::string &query, std::string &body) {
+static void nc_http_send_json(int fd, int code, const char *status, const std::string &body) {
+    nc_http_send_json_ex(fd, code, status, body, false);
+}
+
+static bool nc_http_extract_header(const std::string &hdrs, const char *name, std::string &out) {
+    out.clear();
+    if (!name || !*name) return false;
+    size_t nlen = strlen(name);
+    size_t pos = 0;
+    while (pos < hdrs.size()) {
+        size_t eol = hdrs.find("\r\n", pos);
+        if (eol == std::string::npos) eol = hdrs.size();
+        if (eol > pos + nlen && hdrs[pos + nlen] == ':' &&
+            strncasecmp(hdrs.c_str() + pos, name, nlen) == 0) {
+            size_t v0 = pos + nlen + 1;
+            while (v0 < eol && (hdrs[v0] == ' ' || hdrs[v0] == '\t')) v0++;
+            size_t v1 = eol;
+            while (v1 > v0 && (hdrs[v1 - 1] == ' ' || hdrs[v1 - 1] == '\t')) v1--;
+            out = hdrs.substr(v0, v1 - v0);
+            return true;
+        }
+        if (eol == hdrs.size()) break;
+        pos = eol + 2;
+    }
+    return false;
+}
+
+static bool nc_request_wants_wire_v2(const std::string &raw_hdrs) {
+    std::string val;
+    if (!nc_http_extract_header(raw_hdrs, "X-Psionic-Wire", val)) return false;
+    return val.size() == 2 && (val[0] == 'v' || val[0] == 'V') && val[1] == '2';
+}
+
+static bool nc_http_read_request(int fd, std::string &method, std::string &path,
+                                 std::string &query, std::string &raw_hdrs, std::string &body) {
     std::string raw;
     raw.reserve(8192);
     char buf[4096];
@@ -891,6 +929,7 @@ static bool nc_http_read_request(int fd, std::string &method, std::string &path,
     } else {
         query.clear();
     }
+    raw_hdrs = raw.substr(0, hdr_end);
     body = raw.substr(hdr_end + 4, content_len);
     return true;
 }
@@ -924,10 +963,13 @@ struct NcToolCall {
 struct NcChatEmitter {
     int client_fd = -1;
     bool stream = false;
+    bool wire_v2 = false;
     bool client_alive = true;
     std::string req_id;
     std::string model_name;
     long created = 0;
+    const char *wire_phase = "content";
+    int64_t wire_seq = 0;
 
     enum Mode { MODE_CONTENT = 0, MODE_THINK, MODE_TOOL_NAME, MODE_TOOL_CALLID, MODE_TOOL_ARGS };
     Mode mode = MODE_CONTENT;
@@ -946,17 +988,40 @@ struct NcChatEmitter {
 
     void begin_sse() {
         if (!stream) return;
-        const char *hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
+        const char *hdr = wire_v2
+            ? "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream\r\n"
+              "Cache-Control: no-cache\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+              "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+              "X-Psionic-Wire: v2\r\n"
+              "Connection: close\r\n\r\n"
+            : "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream\r\n"
+              "Cache-Control: no-cache\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+              "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
+              "Connection: close\r\n\r\n";
         if (!nc_http_send_all(client_fd, hdr, strlen(hdr))) client_alive = false;
         std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":"
             + std::to_string(created) + ",\"model\":\"" + model_name
             + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
         if (client_alive && !nc_http_send_str(client_fd, ev)) client_alive = false;
+    }
+
+    void emit_oa_phase(const char *to_phase, uint32_t token_id) {
+        if (strcmp(wire_phase, to_phase) == 0) return;
+        const char *from_p = wire_phase;
+        wire_phase = to_phase;
+        wire_seq++;
+        if (!stream || !client_alive || !wire_v2) return;
+        char note[224];
+        int n = snprintf(note, sizeof(note),
+            ": oa-decoder {\"type\":\"phase\",\"from\":\"%s\",\"to\":\"%s\",\"token_id\":%u,\"seq\":%lld}\n\n",
+            from_p, to_phase, token_id, (long long)wire_seq);
+        if (n > 0 && !nc_http_send_all(client_fd, note, (size_t)n)) client_alive = false;
     }
 
     void emit_sse_delta(const char *field, const std::string &text) {
@@ -974,30 +1039,51 @@ struct NcChatEmitter {
         if (!nc_http_send_str(client_fd, ev)) client_alive = false;
     }
 
-    void flush_pending_tool() {
-        if (cur_tool_name.empty()) return;
+    void flush_pending_tool(bool authenticated_close = false, uint32_t close_tid = NC_TOK_EOS) {
+        /* Trim trailing whitespace from tool name */
+        while (!cur_tool_name.empty() && isspace((unsigned char)cur_tool_name.back())) cur_tool_name.pop_back();
+        if (cur_tool_name.empty()) {
+            cur_tool_id.clear();
+            cur_tool_args.clear();
+            return;
+        }
         size_t idx = all_tools.size();
         std::string tid = cur_tool_id.empty() ? ("call_nc_" + std::to_string(idx)) : cur_tool_id;
         std::string args = cur_tool_args.empty() ? "{}" : cur_tool_args;
-        /* Trim trailing whitespace from tool name */
-        while (!cur_tool_name.empty() && isspace((unsigned char)cur_tool_name.back())) cur_tool_name.pop_back();
         all_tools.push_back({tid, cur_tool_name, args});
         if (stream && client_alive) {
-            std::string ev;
-            ev.reserve(cur_tool_name.size() + args.size() + 300);
-            ev += "data: {\"id\":\""; ev += req_id;
-            ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
-            ev += std::to_string(created);
-            ev += ",\"model\":\""; ev += model_name;
-            ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":";
-            ev += std::to_string(idx);
-            ev += ",\"id\":\""; ncj_escape(ev, tid);
-            ev += "\",\"type\":\"function\",\"function\":{\"name\":\"";
-            ncj_escape(ev, cur_tool_name);
-            ev += "\",\"arguments\":\"";
-            ncj_escape(ev, args);
-            ev += "\"}}]},\"finish_reason\":null}]}\n\n";
-            if (!nc_http_send_str(client_fd, ev)) client_alive = false;
+            if (wire_v2 && authenticated_close) {
+                std::string dc;
+                dc.reserve(cur_tool_name.size() + args.size() + 192);
+                dc += ": oa-decoder {\"type\":\"tool_call\",\"index\":";
+                dc += std::to_string(idx);
+                dc += ",\"id\":\""; ncj_escape(dc, tid);
+                dc += "\",\"name\":\""; ncj_escape(dc, cur_tool_name);
+                dc += "\",\"arguments_json\":\""; ncj_escape(dc, args);
+                dc += "\",\"complete\":true,\"open_token_id\":";
+                dc += std::to_string((unsigned)NC_TOK_TOOL_CALLS);
+                dc += ",\"close_token_id\":";
+                dc += std::to_string((unsigned)close_tid);
+                dc += "}\n\n";
+                if (!nc_http_send_str(client_fd, dc)) client_alive = false;
+            }
+            if (client_alive) {
+                std::string ev;
+                ev.reserve(cur_tool_name.size() + args.size() + 300);
+                ev += "data: {\"id\":\""; ev += req_id;
+                ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                ev += std::to_string(created);
+                ev += ",\"model\":\""; ev += model_name;
+                ev += "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":";
+                ev += std::to_string(idx);
+                ev += ",\"id\":\""; ncj_escape(ev, tid);
+                ev += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                ncj_escape(ev, cur_tool_name);
+                ev += "\",\"arguments\":\"";
+                ncj_escape(ev, args);
+                ev += "\"}}]},\"finish_reason\":null}]}\n\n";
+                if (!nc_http_send_str(client_fd, ev)) client_alive = false;
+            }
         }
         cur_tool_name.clear();
         cur_tool_id.clear();
@@ -1018,38 +1104,42 @@ struct NcChatEmitter {
         if (tid == NC_TOK_EOS) {
             flush_utf8_for_mode();
             if (mode == MODE_TOOL_ARGS || mode == MODE_TOOL_NAME || mode == MODE_TOOL_CALLID) {
-                flush_pending_tool();
+                flush_pending_tool(true, tid);
             }
+            emit_oa_phase("stop", tid);
             return true;
         }
         completion_tokens++;
         if (tid == NC_TOK_THINK) {
             flush_utf8_for_mode();
             mode = MODE_THINK;
+            emit_oa_phase("think", tid);
             return false;
         }
         if (tid == NC_TOK_END_THINK) {
             flush_utf8_for_mode();
             mode = MODE_CONTENT;
+            emit_oa_phase("content", tid);
             return false;
         }
         if (tid == NC_TOK_TOOL_CALLS) {
             flush_utf8_for_mode();
             if (mode == MODE_TOOL_ARGS || mode == MODE_TOOL_NAME || mode == MODE_TOOL_CALLID) {
-                flush_pending_tool();
+                flush_pending_tool(true, tid);
             }
             mode = MODE_TOOL_NAME;
             cur_tool_name.clear();
             cur_tool_id.clear();
             cur_tool_args.clear();
+            emit_oa_phase("tool_call", tid);
             return false;
         }
-        if (tid == NC_TOK_CALL_ID) {
+        if (tid == NC_TOK_CALL_ID && mode == MODE_TOOL_NAME) {
             flush_utf8_for_mode();
             mode = MODE_TOOL_CALLID;
             return false;
         }
-        if (tid == NC_TOK_ARGS) {
+        if (tid == NC_TOK_ARGS && (mode == MODE_TOOL_NAME || mode == MODE_TOOL_CALLID)) {
             flush_utf8_for_mode();
             mode = MODE_TOOL_ARGS;
             return false;
@@ -1155,7 +1245,7 @@ struct NcChatEmitter {
                 num_retractions, cached_tokens, cached_tokens,
                 ttft_ms, ttft_ms, decode_ms, decode_tok_s);
             out += ubuf;
-            nc_http_send_json(client_fd, 200, "OK", out);
+            nc_http_send_json_ex(client_fd, 200, "OK", out, wire_v2);
         }
     }
 };
@@ -1319,6 +1409,7 @@ static bool nc_resolve_model_defaults(
 #endif
 }
 
+#ifndef NEMOCHONK_SERVE_NO_MAIN
 /* ---- Main Entry Point (CLI --prompt OR OpenAI HTTP Server) --------------- */
 int main(int argc, char **argv) {
     NcMetalConfig cfg;
@@ -1638,8 +1729,8 @@ int main(int argc, char **argv) {
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         std::thread([&, cfd]() {
-            std::string method, path, query, body;
-            if (!nc_http_read_request(cfd, method, path, query, body)) {
+            std::string method, path, query, raw_hdrs, body;
+            if (!nc_http_read_request(cfd, method, path, query, raw_hdrs, body)) {
                 close(cfd);
                 return;
             }
@@ -1649,7 +1740,8 @@ int main(int argc, char **argv) {
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Wire\r\n"
+                    "Access-Control-Expose-Headers: X-Psionic-Wire\r\n"
                     "Connection: close\r\n\r\n";
                 nc_http_send_all(cfd, cors, strlen(cors));
                 close(cfd);
@@ -1737,6 +1829,7 @@ int main(int argc, char **argv) {
                 char pbuf[12800];
                 snprintf(pbuf, sizeof(pbuf),
                     "{\"ok\":true,\"status\":\"ok\",\"engine_build\":\"psionic-nemochonk-v1\","
+                    "\"psionic_wire_versions\":[1,2],"
                     "\"backend\":\"%s\",\"active_backend\":\"%s\","
                     "\"model\":\"%s\",\"model_id\":\"%s\",\"model_family\":\"nemochonk\",\"architecture\":\"nemochonk\","
                     "\"weights_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\","
@@ -1958,6 +2051,7 @@ int main(int argc, char **argv) {
                 NcChatEmitter em;
                 em.client_fd = cfd;
                 em.stream = stream;
+                em.wire_v2 = nc_request_wants_wire_v2(raw_hdrs);
                 em.req_id = "chatcmpl-nc-" + std::to_string(rnum);
                 psionic_abort_tls_set_req_id(em.req_id.c_str());
                 em.model_name = req_model;
@@ -2090,5 +2184,6 @@ int main(int argc, char **argv) {
     nc_metal_close(eng);
     return 0;
 }
+#endif /* NEMOCHONK_SERVE_NO_MAIN */
 
 #endif /* PSIONIC_NEMOCHONK_SERVE_H */

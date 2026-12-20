@@ -16,6 +16,7 @@ Q4P_ERR_MODE        :: 1;
 Q4P_ERR_JSON        :: 2;
 Q4P_ERR_CAP         :: 3;
 Q4P_ERR_TOOL_CHOICE :: 4;
+Q4P_ERR_FORMAT      :: 5;
 
 Q4_TC_AUTO     :: 0;
 Q4_TC_NONE     :: 1;
@@ -30,6 +31,28 @@ Q4P_PHASE_RAW_START :: 0;
 Q4P_PHASE_THINK     :: 1;
 Q4P_PHASE_CONTENT   :: 2;
 Q4P_PHASE_TOOLS     :: 3;
+Q4P_PHASE_EXEC      :: 4;
+Q4P_PHASE_STOP      :: 5;
+
+Q4_VOCAB_SIZE          :: 248320;
+Q4_NUM_BASE_TOKENS     :: 248044;
+Q4_TOK_ENDOFTEXT       :: 248044;
+Q4_TOK_IM_END          :: 248046;
+Q4_TOK_TOOL_CALL_OPEN  :: 248058;
+Q4_TOK_TOOL_CALL_CLOSE :: 248059;
+Q4_TOK_THINK_OPEN      :: 248068;
+Q4_TOK_THINK_CLOSE     :: 248069;
+Q4_TOK_EXEC_CALL_OPEN  :: 248078;
+Q4_TOK_EXEC_CALL_CLOSE :: 248079;
+
+Q4P_DISP_NONE         :: 0;
+Q4P_DISP_EMIT_THINK   :: 1;
+Q4P_DISP_EMIT_CONTENT :: 2;
+Q4P_DISP_ACCUM_TOOL   :: 3;
+Q4P_DISP_CLOSE_TOOL   :: 4;
+Q4P_DISP_ACCUM_EXEC   :: 5;
+Q4P_DISP_CLOSE_EXEC   :: 6;
+Q4P_DISP_STOP         :: 7;
 
 Q4P_SK_NONE    :: 0;
 Q4P_SK_STRING  :: 1;
@@ -73,6 +96,25 @@ Q4ToolChoicePlan :: struct {
   status: int;
   mode: int;
   fn_len: int;
+}
+
+Q4TokenStreamState :: struct {
+  phase: int;
+  seq: int;
+  in_tool_span: bool;
+  incomplete: bool;
+  no_tools: bool;
+}
+
+Q4TokenStepOut :: struct {
+  disp: int;
+  from_phase: int;
+  to_phase: int;
+  token_id: int;
+  seq: int;
+  open_token_id: int;
+  close_token_id: int;
+  phase_changed: bool;
 }
 
 // Format a parsed Jv node identically to Python json.dumps(v, ensure_ascii=False).
@@ -777,6 +819,239 @@ q4_parse_step :: (
     st[0].incomplete = true;
   }
 
+  return Q4P_OK;
+}
+
+q4p_starts_with :: (s: string, pre: string) -> bool #effects(all) {
+  if s.count < pre.count { return false; }
+  return s[0..<pre.count] == pre;
+}
+
+q4p_ends_with :: (s: string, suf: string) -> bool #effects(all) {
+  if s.count < suf.count { return false; }
+  return s[s.count - suf.count..<s.count] == suf;
+}
+
+q4p_emit_transition :: (
+  st: [] Q4TokenStreamState,
+  to_phase: int,
+  disp: int,
+  out: [] Q4TokenStepOut
+) #effects(all) {
+  from_p := st[0].phase;
+  st[0].phase = to_phase;
+  st[0].seq += 1;
+  out[0].disp = disp;
+  out[0].from_phase = from_p;
+  out[0].to_phase = to_phase;
+  out[0].seq = st[0].seq;
+  out[0].phase_changed = true;
+}
+
+// Initialize token-ID-authenticated streaming state (#authority, PBD-01a).
+q4_token_stream_init :: (st: [] Q4TokenStreamState, mode: int) -> int #export_c #effects(all) {
+  if st.count < 1 { return Q4P_ERR_CAP; }
+  no_tools := mode >= Q4P_FLAG_NO_TOOLS;
+  base := ifx no_tools then mode - Q4P_FLAG_NO_TOOLS else mode;
+  if base == Q4P_MODE_ADAPTIVE {
+    st[0] = Q4TokenStreamState.{phase = Q4P_PHASE_THINK, no_tools = no_tools};
+    return Q4P_OK;
+  }
+  if base == Q4P_MODE_OFF {
+    st[0] = Q4TokenStreamState.{phase = Q4P_PHASE_CONTENT, no_tools = no_tools};
+    return Q4P_OK;
+  }
+  if base == Q4P_MODE_RAW {
+    st[0] = Q4TokenStreamState.{phase = Q4P_PHASE_RAW_START, no_tools = no_tools};
+    return Q4P_OK;
+  }
+  st[0] = Q4TokenStreamState.{};
+  return Q4P_ERR_MODE;
+}
+
+// Advance token-ID-authenticated streaming state by one vocabulary token (#authority, PBD-01a).
+// Base BPE tokens (0 <= token_id < Q4_NUM_BASE_TOKENS) NEVER trigger structural phase transitions.
+q4_token_stream_step :: (
+  st: [] Q4TokenStreamState,
+  token_id: int,
+  is_stop: bool,
+  out: [] Q4TokenStepOut
+) -> int #export_c #effects(all) {
+  if st.count < 1 || out.count < 1 { return Q4P_ERR_CAP; }
+  out[0] = Q4TokenStepOut.{token_id = token_id};
+  if token_id < 0 || token_id >= Q4_VOCAB_SIZE { return Q4P_ERR_MODE; }
+
+  ph := st[0].phase;
+  if ph == Q4P_PHASE_STOP {
+    out[0].disp = Q4P_DISP_STOP;
+    return Q4P_OK;
+  }
+
+  if token_id < Q4_NUM_BASE_TOKENS {
+    if ph == Q4P_PHASE_RAW_START {
+      st[0].phase = Q4P_PHASE_CONTENT;
+      out[0].disp = Q4P_DISP_EMIT_CONTENT;
+      return Q4P_OK;
+    }
+    if ph == Q4P_PHASE_THINK {
+      out[0].disp = Q4P_DISP_EMIT_THINK;
+      return Q4P_OK;
+    }
+    if ph == Q4P_PHASE_CONTENT {
+      out[0].disp = Q4P_DISP_EMIT_CONTENT;
+      return Q4P_OK;
+    }
+    if ph == Q4P_PHASE_TOOLS {
+      out[0].disp = ifx st[0].in_tool_span then Q4P_DISP_ACCUM_TOOL else Q4P_DISP_NONE;
+      return Q4P_OK;
+    }
+    out[0].disp = Q4P_DISP_ACCUM_EXEC;
+    return Q4P_OK;
+  }
+
+  if is_stop || token_id == Q4_TOK_IM_END || token_id == Q4_TOK_ENDOFTEXT {
+    if ph == Q4P_PHASE_THINK || st[0].in_tool_span || ph == Q4P_PHASE_EXEC {
+      st[0].incomplete = true;
+    }
+    st[0].in_tool_span = false;
+    q4p_emit_transition(st, Q4P_PHASE_STOP, Q4P_DISP_STOP, out);
+    return Q4P_OK;
+  }
+
+  if ph == Q4P_PHASE_RAW_START {
+    if token_id == Q4_TOK_THINK_OPEN {
+      q4p_emit_transition(st, Q4P_PHASE_THINK, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    if token_id == Q4_TOK_TOOL_CALL_OPEN && !st[0].no_tools {
+      st[0].in_tool_span = true;
+      q4p_emit_transition(st, Q4P_PHASE_TOOLS, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    if token_id == Q4_TOK_EXEC_CALL_OPEN && !st[0].no_tools {
+      q4p_emit_transition(st, Q4P_PHASE_EXEC, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    st[0].phase = Q4P_PHASE_CONTENT;
+    out[0].disp = Q4P_DISP_EMIT_CONTENT;
+    return Q4P_OK;
+  }
+
+  if ph == Q4P_PHASE_THINK {
+    if token_id == Q4_TOK_THINK_CLOSE {
+      q4p_emit_transition(st, Q4P_PHASE_CONTENT, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    out[0].disp = Q4P_DISP_EMIT_THINK;
+    return Q4P_OK;
+  }
+
+  if ph == Q4P_PHASE_CONTENT {
+    if token_id == Q4_TOK_TOOL_CALL_OPEN && !st[0].no_tools {
+      st[0].in_tool_span = true;
+      q4p_emit_transition(st, Q4P_PHASE_TOOLS, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    if token_id == Q4_TOK_EXEC_CALL_OPEN && !st[0].no_tools {
+      q4p_emit_transition(st, Q4P_PHASE_EXEC, Q4P_DISP_NONE, out);
+      return Q4P_OK;
+    }
+    out[0].disp = Q4P_DISP_EMIT_CONTENT;
+    return Q4P_OK;
+  }
+
+  if ph == Q4P_PHASE_TOOLS {
+    if st[0].in_tool_span {
+      if token_id == Q4_TOK_TOOL_CALL_CLOSE {
+        st[0].in_tool_span = false;
+        out[0].disp = Q4P_DISP_CLOSE_TOOL;
+        out[0].open_token_id = Q4_TOK_TOOL_CALL_OPEN;
+        out[0].close_token_id = token_id;
+        return Q4P_OK;
+      }
+      out[0].disp = Q4P_DISP_ACCUM_TOOL;
+      return Q4P_OK;
+    }
+    if token_id == Q4_TOK_TOOL_CALL_OPEN {
+      st[0].in_tool_span = true;
+    }
+    return Q4P_OK;
+  }
+
+  if token_id == Q4_TOK_EXEC_CALL_CLOSE {
+    out[0].open_token_id = Q4_TOK_EXEC_CALL_OPEN;
+    out[0].close_token_id = token_id;
+    q4p_emit_transition(st, Q4P_PHASE_CONTENT, Q4P_DISP_CLOSE_EXEC, out);
+    return Q4P_OK;
+  }
+  out[0].disp = Q4P_DISP_ACCUM_EXEC;
+  return Q4P_OK;
+}
+
+// Mark end-of-generation without stop token on token-ID-authenticated stream (#authority).
+q4_token_stream_finish :: (st: [] Q4TokenStreamState) -> int #export_c #effects(all) {
+  if st.count < 1 { return Q4P_ERR_CAP; }
+  if st[0].phase == Q4P_PHASE_THINK || st[0].in_tool_span || st[0].phase == Q4P_PHASE_EXEC {
+    st[0].incomplete = true;
+  }
+  return Q4P_OK;
+}
+
+// Parse one inner `<function=NAME>\n...\n</function>\n` body strictly inside an
+// authenticated `Q4_TOK_TOOL_CALL_OPEN .. Q4_TOK_TOOL_CALL_CLOSE` token span (#authority).
+q4_parse_authenticated_tool_span :: (
+  inner: string,
+  tools_json: string,
+  jnodes: [] JvNode,
+  out_call_bytes: [] u8,
+  out_span: [] Q4ToolCallSpan
+) -> int #export_c #effects(all) {
+  if out_span.count < 1 { return Q4P_ERR_CAP; }
+  out_span[0] = Q4ToolCallSpan.{};
+
+  has_tools := false;
+  td: [1] Jv;
+  used_nodes: int;
+  if tools_json.count > 0 {
+    if !jv_parse(td[..], tools_json, jnodes) { return Q4P_ERR_JSON; }
+    used_nodes = td[0].count;
+    tk := jv_kind(td[0], 0);
+    if tk == JV_ARRAY { has_tools = jv_len(td[0], 0) > 0; } // mutant: equivalent (when jv_len == 0, td.nodes[0].first == -1 so q4p_find_properties returns -1 either way)
+    else if tk != JV_NULL { return Q4P_ERR_JSON; }
+  }
+  vnodes := jnodes[used_nodes..<jnodes.count];
+
+  p: int;
+  if q4p_starts_with(inner, "\n<function=") {
+    p = 11;
+  } else if q4p_starts_with(inner, "\r\n<function=") {
+    p = 12;
+  } else {
+    return Q4P_ERR_FORMAT;
+  }
+
+  close_len: int;
+  if q4p_ends_with(inner, "</function>\n") {
+    close_len = 12;
+  } else if q4p_ends_with(inner, "</function>\r\n") {
+    close_len = 13;
+  } else {
+    return Q4P_ERR_FORMAT;
+  }
+
+  tail := inner.count - close_len;
+  mid := inner[p..<tail];
+  rel_body: [1] int;
+  gt_rel := q4p_find_crlf(mid, 0, ">", "", rel_body[..]);
+  if gt_rel == -1 { return Q4P_ERR_FORMAT; }
+
+  trimmed_name := q4p_trim_ascii(mid[0..<gt_rel]);
+  if trimmed_name.count == 0 { return Q4P_ERR_FORMAT; }
+
+  ob: [1] Jo;
+  jo_start(ob[..], out_call_bytes);
+  q4p_decode_call(trimmed_name, mid[rel_body[0]..<mid.count], td[0], has_tools, vnodes, ob[..], out_span);
+  if ob[0].bad { return Q4P_ERR_CAP; }
   return Q4P_OK;
 }
 
@@ -1851,4 +2126,223 @@ q4_exec_xml_skip_plan :: (acc: string, out_buf: [] u8) -> int #export_c #effects
   #assert q4_exec_xml_skip_plan("<exec_call name=\"sum\">1+2</exec_", out[0..<4]) == -Q4P_ERR_CAP;
   n = q4_exec_xml_skip_plan("<exec_call name=\"a\">1</exec_call><exec_call", out[..]);
   #assert n == 7 && cast(string) out[0..<n] == " name=\"";
+}
+
+#forall "base BPE tokens (< Q4_NUM_BASE_TOKENS) never enter or exit THINK, TOOLS, EXEC, or STOP" slot: 0..<512 {
+  // Sample dense low IDs (0..255) and upper base-token boundary window (247788..248043)
+  tid := ifx slot < 256 then slot else (Q4_NUM_BASE_TOKENS - 512 + slot);
+  #assert tid >= 0 && tid < Q4_NUM_BASE_TOKENS;
+
+  st: [1] Q4TokenStreamState;
+  out: [1] Q4TokenStepOut;
+
+  // 1. In THINK: never exits THINK (even if caller passes is_stop=true)
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_THINK && !out[0].phase_changed && out[0].disp == Q4P_DISP_EMIT_THINK;
+
+  // 2. In CONTENT: never enters THINK, TOOLS, EXEC, or STOP
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_CONTENT && !out[0].phase_changed && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+
+  // 3. In RAW_START: resolves directly to CONTENT without entering THINK/TOOLS/EXEC/STOP or firing phase_changed
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_CONTENT && !out[0].phase_changed && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+
+  // 4. Inside authenticated TOOLS span: never closes span or exits TOOLS
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_TOOLS && st[0].in_tool_span && !out[0].phase_changed && out[0].disp == Q4P_DISP_ACCUM_TOOL;
+
+  // 5. Between parallel TOOLS spans: never exits TOOLS or emits content
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_CLOSE, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_TOOLS && !st[0].in_tool_span && !out[0].phase_changed && out[0].disp == Q4P_DISP_NONE;
+
+  // 6. Inside authenticated EXEC span: never closes span or exits EXEC
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], tid, true, out[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_EXEC && !out[0].phase_changed && out[0].disp == Q4P_DISP_ACCUM_EXEC;
+}
+
+#test "q4_token_stream_* & q4_parse_authenticated_tool_span full boundary and mutation coverage" {
+  st: [1] Q4TokenStreamState;
+  out: [1] Q4TokenStepOut;
+
+  // Prefix/suffix helpers exact boundary checks
+  #assert q4p_starts_with("abc", "abc");
+  #assert q4p_starts_with("abcd", "abc");
+  #assert !q4p_starts_with("ab", "abc");
+  #assert !q4p_starts_with("xbc", "abc");
+  #assert q4p_ends_with("abc", "abc");
+  #assert q4p_ends_with("zabc", "abc");
+  #assert !q4p_ends_with("bc", "abc");
+  #assert !q4p_ends_with("abx", "abc");
+
+  // Capacity & mode validation (including zeroing st[0] on invalid mode)
+  #assert q4_token_stream_init(st[0..<0], Q4P_MODE_ADAPTIVE) == Q4P_ERR_CAP;
+  #assert q4_token_stream_finish(st[0..<0]) == Q4P_ERR_CAP;
+  #assert q4_token_stream_step(st[0..<0], 0, false, out[..]) == Q4P_ERR_CAP;
+  #assert q4_token_stream_step(st[..], 0, false, out[0..<0]) == Q4P_ERR_CAP;
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert q4_token_stream_init(st[..], -1) == Q4P_ERR_MODE && st[0].phase == 0 && !st[0].no_tools;
+  #assert q4_token_stream_init(st[..], 3) == Q4P_ERR_MODE;
+  #assert q4_token_stream_init(st[..], 7) == Q4P_ERR_MODE;
+
+  // Init modes + NO_TOOLS flag
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_THINK && !st[0].no_tools && st[0].seq == 0 && !st[0].incomplete;
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_THINK && st[0].no_tools;
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_CONTENT && st[0].no_tools;
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_RAW_START && st[0].no_tools;
+
+  // Vocab ID bounds (-1, 0, Q4_VOCAB_SIZE - 1, Q4_VOCAB_SIZE)
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], -1, false, out[..]) == Q4P_ERR_MODE;
+  #assert q4_token_stream_step(st[..], Q4_VOCAB_SIZE, false, out[..]) == Q4P_ERR_MODE;
+  #assert q4_token_stream_step(st[..], 0, false, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_EMIT_CONTENT && out[0].token_id == 0;
+  #assert q4_token_stream_step(st[..], Q4_VOCAB_SIZE - 1, false, out[..]) == Q4P_OK && out[0].disp == Q4P_DISP_EMIT_CONTENT && !out[0].phase_changed;
+
+  // Full lifecycle: RAW_START -> THINK -> CONTENT -> EXEC -> CONTENT -> TOOLS (parallel x2) -> STOP
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_THINK_OPEN, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_RAW_START && out[0].to_phase == Q4P_PHASE_THINK && out[0].seq == 1 && out[0].disp == Q4P_DISP_NONE && out[0].token_id == Q4_TOK_THINK_OPEN;
+  // Non-THINK_CLOSE special token inside THINK stays in THINK
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_THINK && out[0].disp == Q4P_DISP_EMIT_THINK;
+  // Close THINK
+  #assert q4_token_stream_step(st[..], Q4_TOK_THINK_CLOSE, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_THINK && out[0].to_phase == Q4P_PHASE_CONTENT && out[0].seq == 2 && out[0].disp == Q4P_DISP_NONE;
+  // Stray THINK_CLOSE in CONTENT emits content without transition
+  #assert q4_token_stream_step(st[..], Q4_TOK_THINK_CLOSE, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_CONTENT && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+  // Open & close EXEC_CALL
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_CONTENT && out[0].to_phase == Q4P_PHASE_EXEC && out[0].seq == 3 && out[0].disp == Q4P_DISP_NONE;
+  #assert q4_token_stream_step(st[..], 248060, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_ACCUM_EXEC;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_CLOSE, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_EXEC && out[0].to_phase == Q4P_PHASE_CONTENT && out[0].seq == 4 && out[0].disp == Q4P_DISP_CLOSE_EXEC && out[0].open_token_id == Q4_TOK_EXEC_CALL_OPEN && out[0].close_token_id == Q4_TOK_EXEC_CALL_CLOSE;
+  // Open first TOOL_CALL
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_CONTENT && out[0].to_phase == Q4P_PHASE_TOOLS && out[0].seq == 5 && out[0].disp == Q4P_DISP_NONE && st[0].in_tool_span;
+  // Non-close special token inside TOOL_CALL accumulates
+  #assert q4_token_stream_step(st[..], 248060, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_ACCUM_TOOL;
+  // Close first TOOL_CALL
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_CLOSE, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_CLOSE_TOOL && out[0].open_token_id == Q4_TOK_TOOL_CALL_OPEN && out[0].close_token_id == Q4_TOK_TOOL_CALL_CLOSE && !st[0].in_tool_span;
+  // Non-open special token between tool calls is ignored
+  #assert q4_token_stream_step(st[..], 248060, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_NONE && !st[0].in_tool_span;
+  // Open second parallel TOOL_CALL and close it
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_NONE && st[0].in_tool_span;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_CLOSE, false, out[..]) == Q4P_OK;
+  #assert out[0].disp == Q4P_DISP_CLOSE_TOOL && out[0].open_token_id == Q4_TOK_TOOL_CALL_OPEN && out[0].close_token_id == Q4_TOK_TOOL_CALL_CLOSE;
+  // Stop on IM_END (complete!)
+  #assert q4_token_stream_step(st[..], Q4_TOK_IM_END, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_TOOLS && out[0].to_phase == Q4P_PHASE_STOP && out[0].seq == 6 && out[0].disp == Q4P_DISP_STOP && !st[0].incomplete;
+  // Stepping after STOP stays STOP without incrementing seq
+  #assert q4_token_stream_step(st[..], 65, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && out[0].disp == Q4P_DISP_STOP && st[0].seq == 6;
+
+  // RAW_START direct entries (TOOL_CALL_OPEN, EXEC_CALL_OPEN, NO_TOOLS, and non-delimiter special)
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_RAW_START && out[0].to_phase == Q4P_PHASE_TOOLS && out[0].disp == Q4P_DISP_NONE && st[0].in_tool_span;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert out[0].phase_changed && out[0].from_phase == Q4P_PHASE_RAW_START && out[0].to_phase == Q4P_PHASE_EXEC && out[0].disp == Q4P_DISP_NONE;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_CONTENT && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_RAW + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_CONTENT && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF + Q4P_FLAG_NO_TOOLS) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_CONTENT && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert !out[0].phase_changed && st[0].phase == Q4P_PHASE_CONTENT && out[0].disp == Q4P_DISP_EMIT_CONTENT;
+
+  // Stop token variants (ENDOFTEXT 248044, custom special stop via is_stop=true) & incomplete detection
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_ENDOFTEXT, false, out[..]) == Q4P_OK;
+  #assert out[0].disp == Q4P_DISP_STOP && st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], 248077, true, out[..]) == Q4P_OK;
+  #assert out[0].disp == Q4P_DISP_STOP && st[0].incomplete && !st[0].in_tool_span;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_IM_END, false, out[..]) == Q4P_OK;
+  #assert out[0].disp == Q4P_DISP_STOP && st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_IM_END, false, out[..]) == Q4P_OK;
+  #assert out[0].disp == Q4P_DISP_STOP && !st[0].incomplete;
+
+  // Finish incomplete vs complete across phases
+  #assert q4_token_stream_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert q4_token_stream_finish(st[..]) == Q4P_OK && st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_finish(st[..]) == Q4P_OK && !st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_finish(st[..]) == Q4P_OK && st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_TOOL_CALL_CLOSE, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_finish(st[..]) == Q4P_OK && !st[0].incomplete;
+
+  #assert q4_token_stream_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_token_stream_step(st[..], Q4_TOK_EXEC_CALL_OPEN, false, out[..]) == Q4P_OK;
+  #assert q4_token_stream_finish(st[..]) == Q4P_OK && st[0].incomplete;
+
+  // q4_parse_authenticated_tool_span tests (including embedded literal "</function>\n</tool_call>" inside parameter!)
+  jnodes: [256] JvNode;
+  cbuf: [1024] u8;
+  span: [1] Q4ToolCallSpan;
+  tools := "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}}}]";
+
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", tools, jnodes[..], cbuf[..], span[0..<0]) == Q4P_ERR_CAP;
+  #assert q4_parse_authenticated_tool_span("\n<function=a>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_OK;
+  #assert span[0].name_len == 1 && cast(string) cbuf[span[0].name_off..<span[0].name_off + 1] == "a";
+  #assert q4_parse_authenticated_tool_span("\r\n<function=b>\r\n</function>\r\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_OK;
+  #assert span[0].name_len == 1 && cast(string) cbuf[span[0].name_off..<span[0].name_off + 1] == "b";
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", "{", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_JSON && span[0].name_len == 0;
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", "{}", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_JSON;
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", "null", jnodes[..], cbuf[..], span[..]) == Q4P_OK && span[0].name_len == 4;
+  #assert q4_parse_authenticated_tool_span("<function=bash>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=bash</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\r\n<function=bash</function>\r\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=>\n<function=a>\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=   >\n</function>\n", "", jnodes[..], cbuf[..], span[..]) == Q4P_ERR_FORMAT;
+  #assert q4_parse_authenticated_tool_span("\n<function=bash>\n</function>\n", tools, jnodes[..], cbuf[0..<4], span[..]) == Q4P_ERR_CAP;
+
+  // CRLF + multiple typed params (quoted "3" coerces ONLY if td[0] wasn't clobbered by vnodes!) + embedded "</function>\n</tool_call>" inside parameter value!
+  tools_multi := "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"properties\":{\"timeout\":{\"type\":\"integer\"},\"retries\":{\"type\":\"integer\"},\"command\":{\"type\":\"string\"}}}}}]";
+  tricky := "\r\n<function= bash >\r\n<parameter=timeout>\r\n[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]\r\n</parameter>\r\n<parameter=retries>\r\n\"3\"\r\n</parameter>\r\n<parameter=command>\r\necho '</function>\n</tool_call>'\r\n</parameter>\r\n</function>\r\n";
+  #assert q4_parse_authenticated_tool_span(tricky, tools_multi, jnodes[..], cbuf[..], span[..]) == Q4P_OK;
+  #assert cast(string) cbuf[span[0].name_off..<span[0].name_off + span[0].name_len] == "bash";
+  #assert cast(string) cbuf[span[0].args_off..<span[0].args_off + span[0].args_len] == "{\"timeout\": \"[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]\", \"retries\": 3, \"command\": \"echo '</function>\\n</tool_call>'\"}";
 }
