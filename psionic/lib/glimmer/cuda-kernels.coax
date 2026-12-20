@@ -3538,14 +3538,15 @@ gl_dflash_attn_block_cuda :: (
     }
 }
 
-// ---- 10. Single-Pass Logit Scale + Tanh Softcap + Parallel 256-Thread Top-K (`K = 1` or `K = 16`) ----
+// ---- 10. Single-Pass Logit Scale + Tanh Softcap + Parallel 256-Thread Top-K (`K = 1..128`) ----
+// When `top_k <= 16`, writes `top_ids` / `top_vals` at row stride `16`; when `top_k > 16`, writes at row stride `128`.
 // pc_launch_groups: groups = n_tok, threads = 256
 gl_logits_softcap_topk :: (
     item: int, vocab_size: int, top_k: int, write_logits: int, logit_scale: f32, softcap: f32,
     logits_inout: []f32, top_ids: []u32, top_vals: []f32
 ) #export_c #effects(all) {
-    sh_v0: [256]f32 = ---; sh_v1: [256]f32 = ---; sh_v2: [256]f32 = ---; sh_v3: [256]f32 = ---;
-    sh_i0: [256]u32 = ---; sh_i1: [256]u32 = ---; sh_i2: [256]u32 = ---; sh_i3: [256]u32 = ---;
+    sh_v: [2048]f32 = ---;
+    sh_i: [2048]u32 = ---;
     sh_ptr: [256]s32 = ---;
     red_v: [256]f32 = ---;
     red_i: [256]u32 = ---;
@@ -3556,11 +3557,13 @@ gl_logits_softcap_topk :: (
     base := item * vocab_size;
     steps := (vocab_size + 255) >> 8;
     inv_cap := ifx softcap > 0.0f32 then (1.0f32 / softcap) else 0.0f32;
-    k_lim := ifx top_k <= 1 then 1 else (ifx top_k <= 16 then top_k else 16);
+    k_lim := ifx top_k <= 1 then 1 else (ifx top_k <= 128 then top_k else 128);
+    out_stride := ifx top_k <= 16 then 16 else 128;
 
     for thread: 0..<GL_NT256 {
-        bv0: f32 = GL_NEG_INF; bv1: f32 = GL_NEG_INF; bv2: f32 = GL_NEG_INF; bv3: f32 = GL_NEG_INF;
-        bi0: u32 = 0;          bi1: u32 = 0;          bi2: u32 = 0;          bi3: u32 = 0;
+        bv: [8]f32;
+        bi: [8]u32;
+        for m: 0..<8 { bv[m] = GL_NEG_INF; bi[m] = 0; }
         for st: 0..<steps {
             v := st * 256 + thread;
             if v < vocab_size {
@@ -3569,37 +3572,35 @@ gl_logits_softcap_topk :: (
                 if write_logits != 0 {
                     logits_inout[base + v] = y;
                 }
-                vu := cast(u32)v;
-                if y > bv0 {
-                    bv3 = bv2; bi3 = bi2; bv2 = bv1; bi2 = bi1; bv1 = bv0; bi1 = bi0; bv0 = y; bi0 = vu;
-                } else if y > bv1 {
-                    bv3 = bv2; bi3 = bi2; bv2 = bv1; bi2 = bi1; bv1 = y; bi1 = vu;
-                } else if y > bv2 {
-                    bv3 = bv2; bi3 = bi2; bv2 = y; bi2 = vu;
-                } else if y > bv3 {
-                    bv3 = y; bi3 = vu;
+                if y > bv[7] {
+                    vu := cast(u32)v;
+                    bv[7] = y;
+                    bi[7] = vu;
+                    for step: 0..<7 {
+                        ins := 7 - step;
+                        if bv[ins] > bv[ins - 1] {
+                            tv := bv[ins - 1]; ti := bi[ins - 1];
+                            bv[ins - 1] = bv[ins]; bi[ins - 1] = bi[ins];
+                            bv[ins] = tv; bi[ins] = ti;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        sh_v0[thread] = bv0; sh_i0[thread] = bi0;
-        sh_v1[thread] = bv1; sh_i1[thread] = bi1;
-        sh_v2[thread] = bv2; sh_i2[thread] = bi2;
-        sh_v3[thread] = bv3; sh_i3[thread] = bi3;
+        for m: 0..<8 {
+            sh_v[m * 256 + thread] = bv[m];
+            sh_i[m * 256 + thread] = bi[m];
+        }
         sh_ptr[thread] = 0;
     }
 
     for rk: 0..<k_lim {
         for thread: 0..<GL_NT256 {
-            p := sh_ptr[thread];
-            cv := ifx p == 0 then sh_v0[thread]
-                  else ifx p == 1 then sh_v1[thread]
-                  else ifx p == 2 then sh_v2[thread]
-                  else ifx p == 3 then sh_v3[thread]
-                  else GL_NEG_INF;
-            ci := ifx p == 0 then sh_i0[thread]
-                  else ifx p == 1 then sh_i1[thread]
-                  else ifx p == 2 then sh_i2[thread]
-                  else sh_i3[thread];
+            p := cast(int)sh_ptr[thread];
+            cv := ifx p < 8 then sh_v[p * 256 + thread] else GL_NEG_INF;
+            ci := ifx p < 8 then sh_i[p * 256 + thread] else 0;
             red_v[thread] = cv;
             red_i[thread] = ci;
         }
@@ -3631,8 +3632,8 @@ gl_logits_softcap_topk :: (
                 }
             }
             if thread == 0 {
-                top_ids[item * 16 + rk] = wi;
-                top_vals[item * 16 + rk] = wv;
+                top_ids[item * out_stride + rk] = wi;
+                top_vals[item * out_stride + rk] = wv;
             }
             sh_ptr[thread] = ifx cast(s32)thread == wln then (sh_ptr[thread] + 1) else sh_ptr[thread];
         }
@@ -4722,6 +4723,7 @@ gl_rmsnorm_f32_i8_fq4 :: (
     part: [256]f32 = ---;
     wpart: [8]f32 = ---;
     sh_meta: [2]f32 = ---;
+    sh_inv_p: [1]f32 = ---;
     sh_q: [256]s32 = ---;
     sh_s: [8]s32 = ---;
     base := item * dim;
@@ -4743,9 +4745,11 @@ gl_rmsnorm_f32_i8_fq4 :: (
             wpart[thread] = ws;
         }
     }
+    sh_inv: [1]f32 = ---;
     for thread: 0..<GL_NT256 {
         tot := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
         inv_rms := 1.0f32 / sqrt(tot / f32(dim) + eps);
+        if thread == 0 { sh_inv[thread] = inv_rms; }
         mx: f32 = 0.0f32;
         for g: 0..<ng {
             c := g * 256 + thread;
@@ -4778,12 +4782,7 @@ gl_rmsnorm_f32_i8_fq4 :: (
                 sh_meta[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
             }
             if thread == 1 {
-                ss_tot: f32 = 0.0f32;
-                for c: 0..<dim {
-                    vv := x_in[base + c];
-                    ss_tot += vv * vv;
-                }
-                sh_meta[thread] = 1.0f32 / sqrt(ss_tot / f32(dim) + eps);
+                sh_meta[thread] = sh_inv[0];
             }
         }
         for g: 0..<ng {
@@ -4822,6 +4821,7 @@ gl_quant_f32_i8_fq4 :: (
     part: [256]f32 = ---;
     wpart: [8]f32 = ---;
     sh_meta: [2]f32 = ---;
+    sh_inv_p: [1]f32 = ---;
     sh_q: [256]s32 = ---;
     sh_s: [8]s32 = ---;
     base := item * cols;
@@ -4887,6 +4887,7 @@ gl_swiglu_f32_i8_fq4 :: (
     part: [256]f32 = ---;
     wpart: [8]f32 = ---;
     sh_meta: [2]f32 = ---;
+    sh_inv_p: [1]f32 = ---;
     sh_q: [256]s32 = ---;
     sh_s: [8]s32 = ---;
     ng := hidden_dim >> 8;
@@ -5334,4 +5335,273 @@ gl_lora_up_add_bf16 :: (
     gl_lora_up_add_bf16(0, 8, 8, 1, 0, 8, 0.5f32, lb_u32[..], lax[..], lout[..]);
     // 4 pairs of (0.5*2 + -0.25*2) = 4 * 0.5 = 2.0; * 0.5 = +1.0 -> 11.0
     #assert abs(lout[0] - 11.0f32) < 1e-4f32 && abs(lout[7] - 11.0f32) < 1e-4f32;
+
+    // 5. Fused postnorm_res_prenorm_nvfp4, postnorm_res_prenorm_fq4, and top-64 logits_softcap_topk parity
+    pn_xin: [256]f32; pn_pw: [256]f32; pn_rin: [256]f32; pn_prw: [256]f32;
+    pn_rout1: [256]f32; pn_rout2: [256]f32; pn_taps: [1280]f32;
+    pn_bf: [128]u32; pn_nv: [32]u32; pn_nvsc: [4]u32;
+    pn_nv_ref: [32]u32; pn_nvsc_ref: [4]u32; pn_rmf: [256]f32;
+    pn_fqi: [64]u32; pn_fqs: [1]s32; pn_fqsc: [1]u16;
+    pn_fqi_ref: [64]u32; pn_fqs_ref: [1]s32; pn_fqsc_ref: [1]u16;
+    for i: 0..<256 {
+        pn_xin[i] = f32((i % 19) - 9) * 0.25f32;
+        pn_pw[i]  = 0.8f32 + f32(i & 7) * 0.05f32;
+        pn_rin[i] = f32((i % 13) - 6) * 0.15f32;
+        pn_prw[i] = 0.9f32 + f32(i & 3) * 0.1f32;
+    }
+    gl_postnorm_res_prenorm_bf16(0, 256, -1, 0, 1e-5f32, 1e-5f32, pn_xin[..], pn_pw[..], pn_rin[..], pn_rout1[..], pn_taps[..], pn_prw[..], pn_bf[..]);
+    gl_rmsnorm_f32_nvfp4(0, 256, 1, 0, 0, 1, 1e-5f32, 0.05f32, pn_rout1[..], pn_prw[..], pn_rmf[..], pn_bf[..], pn_nv_ref[..], pn_nvsc_ref[..]);
+    gl_postnorm_res_prenorm_nvfp4(0, 256, -1, 1, 0, 1, 1e-5f32, 1e-5f32, 0.05f32, pn_xin[..], pn_pw[..], pn_rin[..], pn_rout2[..], pn_taps[..], pn_prw[..], pn_bf[..], pn_nv[..], pn_nvsc[..]);
+    for i: 0..<32 { #assert pn_nv[i] == pn_nv_ref[i]; }
+    for i: 0..<4  { #assert pn_nvsc[i] == pn_nvsc_ref[i]; }
+
+    gl_rmsnorm_f32_i8_fq4(0, 256, 1, 0, 1, 1e-5f32, pn_rout1[..], pn_prw[..], pn_rmf[..], pn_fqi_ref[..], pn_fqs_ref[..], pn_fqsc_ref[..]);
+    gl_postnorm_res_prenorm_fq4(0, 256, -1, 1, 1e-5f32, 1e-5f32, pn_xin[..], pn_pw[..], pn_rin[..], pn_rout2[..], pn_taps[..], pn_prw[..], pn_fqi[..], pn_fqs[..], pn_fqsc[..]);
+    for i: 0..<64 { #assert pn_fqi[i] == pn_fqi_ref[i]; }
+    #assert pn_fqs[0] == pn_fqs_ref[0] && pn_fqsc[0] == pn_fqsc_ref[0];
+
+    tk_lg: [512]f32;
+    tk_ids: [128]u32;
+    tk_vals: [128]f32;
+    for i: 0..<512 { tk_lg[i] = f32(i) * 0.01f32; }
+    gl_logits_softcap_topk(0, 512, 64, 0, 1.0f32, 0.0f32, tk_lg[..], tk_ids[..], tk_vals[..]);
+    #assert tk_ids[0] == 511 && tk_ids[1] == 510 && tk_ids[63] == 448;
+}
+
+// Fused PostNorm + Residual Add + Optional Tap + PreNorm -> optional BF16 + optional dynamic `1x16` NVFP4 (`input_scale`).
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_postnorm_res_prenorm_nvfp4 :: (
+    item: int, dim: int, tap_slot: int, do_prenorm: int, emit_bf16: int, emit_nvfp4: int,
+    post_eps: f32, pre_eps: f32, input_scale: f32,
+    x_in: []f32, post_w: []f32, res_in: []f32, res_out: []f32, taps_f32: []f32, pre_w: []f32,
+    x_bf16_u32: []u32, x_nvfp4: []u32, x_scales: []u32
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_v: [256]f32 = ---;
+    sh_sb: [16]u32 = ---;
+    base := item * dim;
+    half_dim := dim >> 1;
+    n_k64 := dim >> 6;
+    qwords := dim >> 3;
+    steps := (dim + 255) >> 8;
+    enc_dim := 5 * dim;
+    gs := ifx input_scale > 0.0f32 then input_scale else 1.0f32;
+    inv_gs := 1.0f32 / gs;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for k: 0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                v := x_in[base + c];
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        tot_post := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+        inv_post := 1.0f32 / sqrt(tot_post / f32(dim) + post_eps);
+        ss_pre: f32 = 0.0f32;
+        for k: 0..<steps {
+            c := k * 256 + thread;
+            if c < dim {
+                r := res_in[base + c] + x_in[base + c] * inv_post * post_w[c];
+                res_out[base + c] = r;
+                if tap_slot >= 0 {
+                    taps_f32[item * enc_dim + tap_slot * dim + c] = r;
+                }
+                ss_pre += r * r;
+            }
+        }
+        part[thread] = ss_pre;
+    }
+    if do_prenorm != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for st: 0..<steps {
+            c0 := st * 256;
+            for thread: 0..<GL_NT256 {
+                tot_pre := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+                inv_pre := 1.0f32 / sqrt(tot_pre / f32(dim) + pre_eps);
+                c := c0 + thread;
+                y: f32 = 0.0f32;
+                if c < dim {
+                    y = res_out[base + c] * inv_pre * pre_w[c];
+                }
+                sh_v[thread] = y;
+            }
+            if emit_bf16 != 0 {
+                for thread: 0..<GL_NT256 {
+                    if thread < 128 && (c0 + thread * 2) < dim {
+                        x_bf16_u32[item * half_dim + (c0 >> 1) + thread] = gl_fast_pack2_bf16(sh_v[thread * 2], sh_v[thread * 2 + 1]);
+                    }
+                }
+            }
+            if emit_nvfp4 != 0 {
+                for thread: 0..<GL_NT256 {
+                    if thread < 16 {
+                        mx: f32 = 0.0f32;
+                        sb := thread * 16;
+                        for j: 0..<16 {
+                            av := abs(sh_v[sb + j]);
+                            if av > mx { mx = av; }
+                        }
+                        sh_sb[thread] = gl_to_nvfp4_ue4m3(mx * inv_gs * (1.0f32 / 6.0f32));
+                    }
+                }
+                for thread: 0..<GL_NT256 {
+                    if thread < 32 {
+                        b16 := thread >> 1;
+                        c_base := c0 + thread * 8;
+                        if c_base < dim {
+                            sc := gl_nvfp4_ue4m3(sh_sb[b16]) * gs;
+                            inv_s := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                            lb := thread * 8;
+                            wd: u32 = 0;
+                            for j: 0..<8 {
+                                wd |= gl_to_nvfp4_e2m1(sh_v[lb + j] * inv_s) << cast(u32)(j * 4);
+                            }
+                            x_nvfp4[item * qwords + (c0 >> 3) + thread] = wd;
+                        }
+                    }
+                    if thread < 4 {
+                        k64 := st * 4 + thread;
+                        if k64 < n_k64 {
+                            b4 := thread * 4;
+                            x_scales[item * n_k64 + k64] = sh_sb[b4 + 0] | (sh_sb[b4 + 1] << 8) | (sh_sb[b4 + 2] << 16) | (sh_sb[b4 + 3] << 24);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fused PostNorm + Residual Add + Optional Tap + PreNorm -> dynamic symmetric INT8 (`[-127, 127]`, `rtne`) + per-256-col `s32` sum.
+// pc_launch_groups: groups = n_tok, threads = 256
+gl_postnorm_res_prenorm_fq4 :: (
+    item: int, dim: int, tap_slot: int, do_prenorm: int,
+    post_eps: f32, pre_eps: f32,
+    x_in: []f32, post_w: []f32, res_in: []f32, res_out: []f32, taps_f32: []f32, pre_w: []f32,
+    x_i8_u32: []u32, x_sum_s32: []s32, x_row_sc: []u16
+) #export_c #effects(all) {
+    part: [256]f32 = ---;
+    wpart: [8]f32 = ---;
+    sh_meta: [2]f32 = ---;
+    sh_inv_p: [1]f32 = ---;
+    sh_q: [256]s32 = ---;
+    sh_s: [8]s32 = ---;
+    base := item * dim;
+    ng := dim >> 8;
+    x_qw := dim >> 2;
+    enc_dim := 5 * dim;
+
+    for thread: 0..<GL_NT256 {
+        ss: f32 = 0.0f32;
+        for g: 0..<ng {
+            v := x_in[base + g * 256 + thread];
+            ss += v * v;
+        }
+        part[thread] = ss;
+    }
+    for thread: 0..<GL_NT256 {
+        if thread < 8 {
+            ws: f32 = 0.0f32;
+            for j: 0..<32 { ws += part[thread * 32 + j]; }
+            wpart[thread] = ws;
+        }
+    }
+    for thread: 0..<GL_NT256 {
+        tot_post := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+        inv_post := 1.0f32 / sqrt(tot_post / f32(dim) + post_eps);
+        ss_pre: f32 = 0.0f32;
+        for g: 0..<ng {
+            c := g * 256 + thread;
+            r := res_in[base + c] + x_in[base + c] * inv_post * post_w[c];
+            res_out[base + c] = r;
+            if tap_slot >= 0 {
+                taps_f32[item * enc_dim + tap_slot * dim + c] = r;
+            }
+            ss_pre += r * r;
+        }
+        part[thread] = ss_pre;
+    }
+    if do_prenorm != 0 {
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                ws: f32 = 0.0f32;
+                for j: 0..<32 { ws += part[thread * 32 + j]; }
+                wpart[thread] = ws;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            tot_pre := wpart[0] + wpart[1] + wpart[2] + wpart[3] + wpart[4] + wpart[5] + wpart[6] + wpart[7];
+            inv_pre := 1.0f32 / sqrt(tot_pre / f32(dim) + pre_eps);
+            if thread == 0 { sh_inv_p[thread] = inv_pre; }
+            mx: f32 = 0.0f32;
+            for g: 0..<ng {
+                c := g * 256 + thread;
+                av := abs(res_out[base + c] * inv_pre * pre_w[c]);
+                if av > mx { mx = av; }
+            }
+            part[thread] = mx;
+        }
+        for thread: 0..<GL_NT256 {
+            if thread < 8 {
+                wm: f32 = 0.0f32;
+                for j: 0..<32 { if part[thread * 32 + j] > wm { wm = part[thread * 32 + j]; } }
+                wpart[thread] = wm;
+            }
+        }
+        for thread: 0..<GL_NT256 {
+            if thread == 0 {
+                gmx: f32 = wpart[0];
+                for j: 1..<8 { if wpart[j] > gmx { gmx = wpart[j]; } }
+                raw_sc := gmx * (1.0f32 / 127.0f32);
+                sc_h := gl_to_f16(ifx raw_sc > 5.9604645e-8f32 then raw_sc else 5.9604645e-8f32);
+                x_row_sc[item] = sc_h;
+                sc := gl_fp16(sc_h);
+                sh_meta[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+            }
+            if thread == 1 {
+                sh_meta[thread] = sh_inv_p[0];
+            }
+        }
+        for g: 0..<ng {
+            for thread: 0..<GL_NT256 {
+                c := g * 256 + thread;
+                sh_q[thread] = gl_rtne_s8(res_out[base + c] * sh_meta[1] * pre_w[c] * sh_meta[0]);
+            }
+            for thread: 0..<GL_NT256 {
+                if thread < 64 {
+                    b4 := thread * 4;
+                    x_i8_u32[item * x_qw + g * 64 + thread] = gl_pack4_s32(sh_q[b4 + 0], sh_q[b4 + 1], sh_q[b4 + 2], sh_q[b4 + 3]);
+                }
+                if thread < 8 {
+                    ws: s32 = 0;
+                    for j: 0..<32 { ws += sh_q[thread * 32 + j]; }
+                    sh_s[thread] = ws;
+                }
+            }
+            for thread: 0..<GL_NT256 {
+                if thread == 0 {
+                    x_sum_s32[item * ng + g] = sh_s[0] + sh_s[1] + sh_s[2] + sh_s[3] + sh_s[4] + sh_s[5] + sh_s[6] + sh_s[7];
+                }
+            }
+        }
+    }
 }

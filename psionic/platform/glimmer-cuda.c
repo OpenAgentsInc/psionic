@@ -87,6 +87,8 @@ enum {
     K_FQ4_W4A8_MMA64,
     K_MMA_BF16_64X64,
     K_LORA_UP_ADD_BF16,
+    K_POSTNORM_RES_PRENORM_NVFP4,
+    K_POSTNORM_RES_PRENORM_FQ4,
     K_COUNT
 };
 
@@ -126,7 +128,9 @@ static const char *const k_gl_kernel_names[K_COUNT] = {
     "gl_fq4_w4a8_mma_16",
     "gl_fq4_w4a8_mma_64",
     "gl_mma_bf16_64x64",
-    "gl_lora_up_add_bf16"
+    "gl_lora_up_add_bf16",
+    "gl_postnorm_res_prenorm_nvfp4",
+    "gl_postnorm_res_prenorm_fq4"
 };
 
 /* Portable IEEE-754 binary16 <-> binary32 helpers (zero ARM-only __fp16 dependency). */
@@ -315,8 +319,9 @@ struct GlMetalEngine {
     int       global_kv_mode;
     int       verbose;
     void     *vision_ptr;
-    const uint16_t *vis_w_keys[256];
-    PcBuffer  vis_w_bufs[256];
+    const void *vis_w_keys[512];
+    size_t    vis_w_sizes[512];
+    PcBuffer  vis_w_bufs[512];
     int       vis_w_count;
     int       vis_w_cache_ok;
     void     *lora_ptr;
@@ -442,6 +447,7 @@ struct GlMetalEngine {
     /* Pinned host buffers (`pc_host_alloc`, CC/TDX/SEV bounce-safe) */
     uint32_t *h_tok;
     uint32_t *h_top_ids;
+    float    *h_top_vals;
     uint32_t *h_df_top_ids;
     float    *h_df_urand;
     float    *h_df_qprobs;
@@ -456,6 +462,7 @@ struct GlMetalEngine {
     int last_spec_accepted;
     int logits_row;
     int gpu_argmax_valid;
+    int gpu_topk_n;
 };
 
 /* ---- File mmap & binary slurp helpers ---- */
@@ -2442,7 +2449,7 @@ static PcStatus gl_launch_q4ks_proj_slice(GlMetalEngine *e, PcBuffer w_buf, cons
     int64_t out_cnt = (int64_t)n_tok * out_stride;
 
     if (wt->type == GL_DTYPE_NVFP4_W4A4) {
-        int r_tiles = (rows + 63) / 64;
+        int r_tiles64 = (rows + 63) / 64;
         int64_t qs_cnt = (int64_t)(wt->nbytes / 4ull);
         int64_t sc_cnt = (int64_t)rows * (cols / 64);
         PcArg args[11] = {
@@ -2455,27 +2462,17 @@ static PcStatus gl_launch_q4ks_proj_slice(GlMetalEngine *e, PcBuffer w_buf, cons
             arg_v(out_f32, 0, out_cnt)
         };
         if (n_tok <= 16) {
-            return pc_launch_groups(e->kernels[K_NVFP4_W4A4_16], (int64_t)r_tiles * ((n_tok + 15) / 16), 128, args, 11, e->stream);
+            int r_tiles16 = (rows <= 8704) ? ((rows + 15) / 16) : ((rows + 31) / 32);
+            return pc_launch_groups(e->kernels[K_NVFP4_W4A4_16], (int64_t)r_tiles16 * ((n_tok + 15) / 16), 128, args, 11, e->stream);
         }
-        return pc_launch_groups(e->kernels[K_NVFP4_W4A4_64], (int64_t)r_tiles * ((n_tok + 63) / 64), 128, args, 11, e->stream);
+        return pc_launch_groups(e->kernels[K_NVFP4_W4A4_64], (int64_t)r_tiles64 * ((n_tok + 63) / 64), 128, args, 11, e->stream);
     }
 
     if (wt->type == GL_DTYPE_NVFP4_W4A16) {
-        int r_tiles = (rows + 63) / 64;
         int64_t qs_cnt = (int64_t)(wt->nbytes / 4ull);
         int64_t sc_cnt = (int64_t)rows * (cols / 64);
         int64_t x_cnt  = ((int64_t)n_tok * cols) >> 1;
-        if (n_tok == 1) {
-            PcArg args[8] = {
-                arg_i(rows), arg_i(cols), arg_i(out_row_off),
-                arg_v(w_buf, (int64_t)wt->offset, qs_cnt),
-                arg_v(w_buf, (int64_t)wt->ds_off, sc_cnt),
-                arg_v(w_buf, (int64_t)wt->mn_off, rows),
-                arg_v(e->act_bf16_buf, 0, x_cnt),
-                arg_v(out_f32, 0, out_row_off + rows)
-            };
-            return pc_launch_groups(e->kernels[K_NVFP4_W4A16_GEMV], r_tiles, 256, args, 8, e->stream);
-        }
+        int r_tiles16 = (rows <= 8704) ? ((rows + 15) / 16) : ((rows + 31) / 32);
         PcArg args[10] = {
             arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(out_row_off), arg_i(out_stride),
             arg_v(w_buf, (int64_t)wt->offset, qs_cnt),
@@ -2484,27 +2481,15 @@ static PcStatus gl_launch_q4ks_proj_slice(GlMetalEngine *e, PcBuffer w_buf, cons
             arg_v(e->act_bf16_buf, 0, x_cnt),
             arg_v(out_f32, 0, out_cnt)
         };
-        return pc_launch_groups(e->kernels[K_NVFP4_W4A16_MMA16], (int64_t)r_tiles * ((n_tok + 15) / 16), 128, args, 10, e->stream);
+        return pc_launch_groups(e->kernels[K_NVFP4_W4A16_MMA16], (int64_t)r_tiles16 * ((n_tok + 15) / 16), 128, args, 10, e->stream);
     }
 
     if (wt->type == GL_DTYPE_FQ4) {
-        int r_tiles = (rows + 63) / 64;
+        int r_tiles64 = (rows + 63) / 64;
         int ng = cols >> 8;
         int64_t qs_cnt = (int64_t)(wt->nbytes / 4ull);
         int64_t so_cnt = (int64_t)(wt->mn_off / 4ull);
         int64_t x_cnt  = ((int64_t)n_tok * cols) >> 2;
-        if (n_tok == 1) {
-            PcArg args[9] = {
-                arg_i(rows), arg_i(cols), arg_i(out_row_off),
-                arg_v(w_buf, (int64_t)wt->offset, qs_cnt),
-                arg_v(w_buf, (int64_t)wt->ds_off, so_cnt),
-                arg_v(e->act_fq4_i8_buf, 0, x_cnt),
-                arg_v(e->act_fq4_sum_buf, 0, ng),
-                arg_v(e->act_fq4_sc_buf, 0, 1),
-                arg_v(out_f32, 0, out_row_off + rows)
-            };
-            return pc_launch_groups(e->kernels[K_FQ4_W4A8_GEMV], r_tiles, 256, args, 9, e->stream);
-        }
         PcArg args[11] = {
             arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(out_row_off), arg_i(out_stride),
             arg_v(w_buf, (int64_t)wt->offset, qs_cnt),
@@ -2515,9 +2500,10 @@ static PcStatus gl_launch_q4ks_proj_slice(GlMetalEngine *e, PcBuffer w_buf, cons
             arg_v(out_f32, 0, out_cnt)
         };
         if (n_tok <= 16) {
-            return pc_launch_groups(e->kernels[K_FQ4_W4A8_MMA16], (int64_t)r_tiles * ((n_tok + 15) / 16), 128, args, 11, e->stream);
+            int r_tiles16 = (rows <= 8704) ? ((rows + 15) / 16) : ((rows + 31) / 32);
+            return pc_launch_groups(e->kernels[K_FQ4_W4A8_MMA16], (int64_t)r_tiles16 * ((n_tok + 15) / 16), 128, args, 11, e->stream);
         }
-        return pc_launch_groups(e->kernels[K_FQ4_W4A8_MMA64], (int64_t)r_tiles * ((n_tok + 63) / 64), 128, args, 11, e->stream);
+        return pc_launch_groups(e->kernels[K_FQ4_W4A8_MMA64], (int64_t)r_tiles64 * ((n_tok + 63) / 64), 128, args, 11, e->stream);
     }
 
     if (wt->type == GL_DTYPE_BF16) {
@@ -2579,15 +2565,6 @@ static PcStatus gl_launch_q4ks_proj(GlMetalEngine *e, PcBuffer w_buf, const GlTe
 static PcStatus gl_launch_bf16_proj(GlMetalEngine *e, PcBuffer w_buf, const GlTensor *wt,
                                     int rows, int cols, int n_tok,
                                     PcBuffer x_f32, PcBuffer out_f32) {
-    if (n_tok == 1) {
-        PcArg args[5] = {
-            arg_i(rows), arg_i(cols),
-            arg_t_u32(w_buf, wt),
-            arg_v(x_f32, 0, cols),
-            arg_v(out_f32, 0, rows)
-        };
-        return pc_launch_warps(e->kernels[K_GEMV_BF16], rows, 128, args, 5, e->stream);
-    }
     int r_tiles = (rows + 31) / 32;
     int t_tiles = (n_tok + 15) / 16;
     PcArg args[6] = {
@@ -2630,6 +2607,59 @@ static PcStatus gl_launch_postnorm_res_prenorm_bf16(GlMetalEngine *e,
         arg_v(e->act_bf16_buf, 0, do_prenorm ? n_pairs : 1)
     };
     return pc_launch_groups(e->kernels[K_POSTNORM_RES_PRENORM_BF16], n_tok, 256, args, 12, e->stream);
+}
+
+static PcStatus gl_launch_postnorm_res_prenorm_nvfp4(GlMetalEngine *e,
+                                                     PcBuffer x_in, const GlTensor *post_w,
+                                                     PcBuffer res_in, PcBuffer res_out,
+                                                     int tap_slot, int64_t taps_byte_off,
+                                                     int do_prenorm, const GlTensor *pre_w,
+                                                     float input_scale, int n_tok, int dim) {
+    PcBuffer taps_b = e->taps_f32_buf ? e->taps_f32_buf : res_out;
+    int64_t taps_off = (tap_slot >= 0 && e->taps_f32_buf) ? taps_byte_off : 0;
+    int64_t taps_cnt = (tap_slot >= 0 && e->taps_f32_buf) ? (int64_t)n_tok * 5 * dim : 1;
+    const GlTensor *pw = do_prenorm ? pre_w : post_w;
+    PcArg args[17] = {
+        arg_i(dim), arg_i(tap_slot), arg_i(do_prenorm), arg_i(0 /* emit_bf16 */), arg_i(do_prenorm /* emit_nvfp4 */),
+        arg_f(e->post_rms_eps), arg_f(e->rms_eps), arg_f(input_scale > 0.0f ? input_scale : 1.0f),
+        arg_v(x_in, 0, (int64_t)n_tok * dim),
+        arg_t_f32(e->trunk_buf, post_w),
+        arg_v(res_in, 0, (int64_t)n_tok * dim),
+        arg_v(res_out, 0, (int64_t)n_tok * dim),
+        arg_v(taps_b, taps_off, taps_cnt),
+        arg_t_f32(e->trunk_buf, pw),
+        arg_v(e->act_bf16_buf, 0, 1),
+        arg_v(e->act_nvfp4_buf, 0, do_prenorm ? (((int64_t)n_tok * dim) >> 3) : 1),
+        arg_v(e->act_nvfp4_sc_buf, 0, do_prenorm ? (((int64_t)n_tok * dim) >> 6) : 1)
+    };
+    return pc_launch_groups(e->kernels[K_POSTNORM_RES_PRENORM_NVFP4], n_tok, 256, args, 17, e->stream);
+}
+
+static PcStatus gl_launch_postnorm_res_prenorm_fq4(GlMetalEngine *e,
+                                                   PcBuffer x_in, const GlTensor *post_w,
+                                                   PcBuffer res_in, PcBuffer res_out,
+                                                   int tap_slot, int64_t taps_byte_off,
+                                                   int do_prenorm, const GlTensor *pre_w,
+                                                   int n_tok, int dim) {
+    PcBuffer taps_b = e->taps_f32_buf ? e->taps_f32_buf : res_out;
+    int64_t taps_off = (tap_slot >= 0 && e->taps_f32_buf) ? taps_byte_off : 0;
+    int64_t taps_cnt = (tap_slot >= 0 && e->taps_f32_buf) ? (int64_t)n_tok * 5 * dim : 1;
+    const GlTensor *pw = do_prenorm ? pre_w : post_w;
+    int ng = dim >> 8;
+    PcArg args[14] = {
+        arg_i(dim), arg_i(tap_slot), arg_i(do_prenorm),
+        arg_f(e->post_rms_eps), arg_f(e->rms_eps),
+        arg_v(x_in, 0, (int64_t)n_tok * dim),
+        arg_t_f32(e->trunk_buf, post_w),
+        arg_v(res_in, 0, (int64_t)n_tok * dim),
+        arg_v(res_out, 0, (int64_t)n_tok * dim),
+        arg_v(taps_b, taps_off, taps_cnt),
+        arg_t_f32(e->trunk_buf, pw),
+        arg_v(e->act_fq4_i8_buf, 0, do_prenorm ? (((int64_t)n_tok * dim) >> 2) : 1),
+        arg_v(e->act_fq4_sum_buf, 0, do_prenorm ? ((int64_t)n_tok * ng) : 1),
+        arg_v(e->act_fq4_sc_buf, 0, do_prenorm ? n_tok : 1)
+    };
+    return pc_launch_groups(e->kernels[K_POSTNORM_RES_PRENORM_FQ4], n_tok, 256, args, 14, e->stream);
 }
 
 static inline int gl_glb_u16_per_head(const GlMetalEngine *e) {
@@ -2857,11 +2887,10 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         if (pc_launch_groups(e->kernels[K_QKNORM_ROPE_KV], qk_groups, 128, a_qk, 22, e->stream) != PC_OK) return PC_DRIVER;
 
         int max_keys = swa ? ((pos0 + n_tok < e->swa_window) ? (pos0 + n_tok) : e->swa_window) : (pos0 + n_tok);
+        int split_keys = swa ? ((pos0 + 1 < e->swa_window) ? (pos0 + 1) : e->swa_window) : (pos0 + 1);
         int n_splits = 1;
-        if (n_tok == 1 && max_keys > 64) {
-            n_splits = (max_keys >= 8192) ? GL_ATTN_SPLITS : ((max_keys >= 2048) ? 16 : ((max_keys >= 512) ? 8 : 4));
-        } else if (n_tok > 1 && n_tok <= 16 && max_keys > 64) {
-            n_splits = (max_keys >= 8192) ? GL_ATTN_SPLITS : ((max_keys >= 2048) ? 16 : ((max_keys >= 1024) ? 8 : ((max_keys > 256) ? 4 : 2)));
+        if (n_tok <= 16 && split_keys > 64) {
+            n_splits = (split_keys >= 8192) ? GL_ATTN_SPLITS : ((split_keys >= 2048) ? 16 : ((split_keys >= 512) ? 8 : 4));
         } else if (n_tok > 16 && n_tok <= 32 && max_keys >= 512) {
             n_splits = 2;
         }
@@ -2913,7 +2942,14 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         }
 
         int need_ffn_u = (lp && lp->layer_has_ffn13[il]) ? 1 : 0;
-        if (e->weight_mode == GL_WMODE_NVFP4) {
+        if (e->weight_mode == GL_WMODE_NVFP4 && !need_ffn_u) {
+            if (gl_launch_postnorm_res_prenorm_nvfp4(e, e->wo_buf, &L->post_attn_norm,
+                                                     e->h_buf, e->ffn_in_buf, -1, 0,
+                                                     1 /* do_prenorm */, &L->ffn_norm,
+                                                     e->layer_ffn13_in_scale[il], n_tok, D) != PC_OK) {
+                return PC_DRIVER;
+            }
+        } else if (e->weight_mode == GL_WMODE_NVFP4) {
             if (gl_launch_postnorm_res_prenorm_bf16(e, e->wo_buf, &L->post_attn_norm,
                                                     e->h_buf, e->ffn_in_buf, -1, 0,
                                                     0, &L->ffn_norm, n_tok, D) != PC_OK ||
@@ -2921,7 +2957,13 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
                                         n_tok, D, need_ffn_u, e->rms_eps, e->layer_ffn13_in_scale[il]) != PC_OK) {
                 return PC_DRIVER;
             }
-        } else if (e->weight_mode == GL_WMODE_FQ4 || need_ffn_u) {
+        } else if (e->weight_mode == GL_WMODE_FQ4 && !need_ffn_u) {
+            if (gl_launch_postnorm_res_prenorm_fq4(e, e->wo_buf, &L->post_attn_norm,
+                                                   e->h_buf, e->ffn_in_buf, -1, 0,
+                                                   1 /* do_prenorm */, &L->ffn_norm, n_tok, D) != PC_OK) {
+                return PC_DRIVER;
+            }
+        } else if (need_ffn_u) {
             if (gl_launch_postnorm_res_prenorm_bf16(e, e->wo_buf, &L->post_attn_norm,
                                                     e->h_buf, e->ffn_in_buf, -1, 0,
                                                     0, &L->ffn_norm, n_tok, D) != PC_OK ||
@@ -2956,7 +2998,13 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         if (il + 1 < e->n_layers) {
             int next_tap = record_taps ? gl_tap_slot_of(e, il + 1) : -1;
             int next_need_u = (lp && lp->layer_has_qkv[il + 1]) ? 1 : 0;
-            if (e->weight_mode == GL_WMODE_FQ4 || next_need_u) {
+            if (e->weight_mode == GL_WMODE_FQ4 && !next_need_u) {
+                if (gl_launch_postnorm_res_prenorm_fq4(e, e->ffn_down_buf, &L->post_ffw_norm,
+                                                       e->ffn_in_buf, e->h_buf, next_tap, taps_byte_off,
+                                                       1 /* do_prenorm */, &e->layers[il + 1].attn_norm, n_tok, D) != PC_OK) {
+                    return PC_DRIVER;
+                }
+            } else if (next_need_u) {
                 if (gl_launch_postnorm_res_prenorm_bf16(e, e->ffn_down_buf, &L->post_ffw_norm,
                                                         e->ffn_in_buf, e->h_buf, next_tap, taps_byte_off,
                                                         0, &e->layers[il + 1].attn_norm, n_tok, D) != PC_OK ||
@@ -2973,11 +3021,9 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         } else {
             int fuse_out_norm = (logits_mode == 2) || (logits_mode == 1 && n_tok == 1);
             if (e->weight_mode == GL_WMODE_FQ4 && fuse_out_norm) {
-                if (gl_launch_postnorm_res_prenorm_bf16(e, e->ffn_down_buf, &L->post_ffw_norm,
-                                                        e->ffn_in_buf, e->h_buf, -1, 0,
-                                                        0, &e->output_norm, n_tok, D) != PC_OK ||
-                    gl_launch_rmsnorm_bf16(e, e->h_buf, 0, e->trunk_buf, &e->output_norm,
-                                           n_tok, D, 0, 1 /* emit_act */, e->rms_eps) != PC_OK) {
+                if (gl_launch_postnorm_res_prenorm_fq4(e, e->ffn_down_buf, &L->post_ffw_norm,
+                                                       e->ffn_in_buf, e->h_buf, -1, 0,
+                                                       1 /* do_prenorm */, &e->output_norm, n_tok, D) != PC_OK) {
                     return PC_DRIVER;
                 }
             } else {
@@ -2989,6 +3035,9 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         }
     }
 
+    int top_k_gpu = (write_logits < 0) ? (-write_logits) : 1;
+    int top_stride = (top_k_gpu <= 16) ? 16 : 128;
+    int wl_flag = (write_logits > 0) ? 1 : 0;
     if (logits_mode == 1) {
         if (n_tok > 1) {
             int64_t last_f32_off = (int64_t)(n_tok - 1) * D * 4;
@@ -2997,19 +3046,19 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         }
         if (gl_launch_q4ks_proj(e, e->trunk_buf, &e->output, e->vocab_size, D, 1, e->logits_buf) != PC_OK) return PC_DRIVER;
         PcArg a_lg[8] = {
-            arg_i(e->vocab_size), arg_i(1), arg_i(write_logits), arg_f(e->logit_scale), arg_f(e->logit_softcap),
+            arg_i(e->vocab_size), arg_i(top_k_gpu), arg_i(wl_flag), arg_f(e->logit_scale), arg_f(e->logit_softcap),
             arg_v(e->logits_buf, 0, e->vocab_size),
-            arg_v(e->top_ids_buf, 0, 16),
-            arg_v(e->top_vals_buf, 0, 16)
+            arg_v(e->top_ids_buf, 0, top_stride),
+            arg_v(e->top_vals_buf, 0, top_stride)
         };
         if (pc_launch_groups(e->kernels[K_LOGITS_SOFTCAP_TOPK], 1, 256, a_lg, 8, e->stream) != PC_OK) return PC_DRIVER;
     } else if (logits_mode == 2) {
         if (gl_launch_q4ks_proj(e, e->trunk_buf, &e->output, e->vocab_size, D, n_tok, e->logits_buf) != PC_OK) return PC_DRIVER;
         PcArg a_lg[8] = {
-            arg_i(e->vocab_size), arg_i(1), arg_i(write_logits), arg_f(e->logit_scale), arg_f(e->logit_softcap),
+            arg_i(e->vocab_size), arg_i(top_k_gpu), arg_i(wl_flag), arg_f(e->logit_scale), arg_f(e->logit_softcap),
             arg_v(e->logits_buf, 0, (int64_t)n_tok * e->vocab_size),
-            arg_v(e->top_ids_buf, 0, (int64_t)n_tok * 16),
-            arg_v(e->top_vals_buf, 0, (int64_t)n_tok * 16)
+            arg_v(e->top_ids_buf, 0, (int64_t)n_tok * top_stride),
+            arg_v(e->top_vals_buf, 0, (int64_t)n_tok * top_stride)
         };
         if (pc_launch_groups(e->kernels[K_LOGITS_SOFTCAP_TOPK], n_tok, 256, a_lg, 8, e->stream) != PC_OK) return PC_DRIVER;
     }
@@ -3116,15 +3165,14 @@ static PcStatus gl_encode_trunk_super(GlMetalEngine *e, int pos0, int total_tok)
             if (gl_launch_q4ks_proj(e, e->trunk_buf, &L->attn_output, D, q_dim, s_tok, e->wo_buf) != PC_OK) return PC_DRIVER;
 
             if (e->weight_mode == GL_WMODE_NVFP4) {
-                if (gl_launch_postnorm_res_prenorm_bf16(e, e->wo_buf, &L->post_attn_norm,
-                                                        h_slice, e->ffn_in_buf, -1, 0, 0, &L->ffn_norm, s_tok, D) != PC_OK ||
-                    gl_launch_rmsnorm_nvfp4(e, e->ffn_in_buf, 0, e->trunk_buf, &L->ffn_norm,
-                                            s_tok, D, 0, e->rms_eps, e->layer_ffn13_in_scale[il]) != PC_OK) return PC_DRIVER;
+                if (gl_launch_postnorm_res_prenorm_nvfp4(e, e->wo_buf, &L->post_attn_norm,
+                                                         h_slice, e->ffn_in_buf, -1, 0,
+                                                         1 /* do_prenorm */, &L->ffn_norm,
+                                                         e->layer_ffn13_in_scale[il], s_tok, D) != PC_OK) return PC_DRIVER;
             } else if (is_fq4) {
-                if (gl_launch_postnorm_res_prenorm_bf16(e, e->wo_buf, &L->post_attn_norm,
-                                                        h_slice, e->ffn_in_buf, -1, 0, 0, &L->ffn_norm, s_tok, D) != PC_OK ||
-                    gl_launch_rmsnorm_bf16(e, e->ffn_in_buf, 0, e->trunk_buf, &L->ffn_norm,
-                                           s_tok, D, 0, 1, e->rms_eps) != PC_OK) return PC_DRIVER;
+                if (gl_launch_postnorm_res_prenorm_fq4(e, e->wo_buf, &L->post_attn_norm,
+                                                       h_slice, e->ffn_in_buf, -1, 0,
+                                                       1 /* do_prenorm */, &L->ffn_norm, s_tok, D) != PC_OK) return PC_DRIVER;
             } else {
                 if (gl_launch_postnorm_res_prenorm_bf16(e, e->wo_buf, &L->post_attn_norm,
                                                         h_slice, e->ffn_in_buf, -1, 0,
@@ -3524,7 +3572,9 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
     ALLOC_BUF(e->h_buf, super_B * D * 4u);
     ALLOC_BUF(e->u_buf, (B > GL_MAX_SPEC_B ? B : GL_MAX_SPEC_B) * D * 4u);
     ALLOC_BUF(e->act_bf16_buf, act_bf16_bytes);
-    (void)pc_stream_pin_l2(e->stream, e->act_bf16_buf, act_bf16_bytes, 1.0f);
+    if (e->weight_mode != GL_WMODE_FQ4) {
+        (void)pc_stream_pin_l2(e->stream, e->act_bf16_buf, act_bf16_bytes, 1.0f);
+    }
     if (e->weight_mode == GL_WMODE_NVFP4) {
         ALLOC_BUF(e->act_nvfp4_buf, B * (H / 2u));
         ALLOC_BUF(e->act_nvfp4_sc_buf, B * (H / 16u));
@@ -3534,6 +3584,9 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         ALLOC_BUF(e->act_fq4_i8_buf, B * fq_cols);
         ALLOC_BUF(e->act_fq4_sum_buf, B * (fq_cols / 256u) * 4u);
         ALLOC_BUF(e->act_fq4_sc_buf, B * 2u);
+        if (e->weight_mode == GL_WMODE_FQ4) {
+            (void)pc_stream_pin_l2(e->stream, e->act_fq4_i8_buf, B * fq_cols, 1.0f);
+        }
     }
     ALLOC_BUF(e->vis_map_buf, super_B * 4u);
     ALLOC_BUF(e->qkvg_buf, B * max_qkvg * 4u);
@@ -3582,11 +3635,12 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
         ALLOC_HOST(e->h_df_qprobs, float, GL_MAX_SPEC_B * 16u * 4u);
     }
 
-    ALLOC_BUF(e->top_ids_buf, GL_MAX_SPEC_B * 16u * 4u);
-    ALLOC_BUF(e->top_vals_buf, GL_MAX_SPEC_B * 16u * 4u);
+    ALLOC_BUF(e->top_ids_buf, GL_MAX_SPEC_B * 128u * 4u);
+    ALLOC_BUF(e->top_vals_buf, GL_MAX_SPEC_B * 128u * 4u);
 
     ALLOC_HOST(e->h_tok, uint32_t, super_B * 4u);
-    ALLOC_HOST(e->h_top_ids, uint32_t, GL_MAX_SPEC_B * 16u * 4u);
+    ALLOC_HOST(e->h_top_ids, uint32_t, GL_MAX_SPEC_B * 128u * 4u);
+    ALLOC_HOST(e->h_top_vals, float, GL_MAX_SPEC_B * 128u * 4u);
     ALLOC_HOST(e->h_logits, float, GL_MAX_SPEC_B * (size_t)e->vocab_size * 4u);
 #undef ALLOC_HOST
 #undef ALLOC_BUF
@@ -3914,6 +3968,7 @@ void gl_metal_close(GlMetalEngine *e) {
     FREE_HOST(e->h_host_layers);
     FREE_HOST(e->h_lookup_pinned);
     FREE_HOST(e->h_logits);
+    FREE_HOST(e->h_top_vals);
     FREE_HOST(e->h_top_ids);
     FREE_HOST(e->h_tok);
     FREE_HOST(e->h_df_qprobs);
@@ -3931,6 +3986,7 @@ void gl_metal_close(GlMetalEngine *e) {
     for (int vi = 0; vi < e->vis_w_count; vi++) {
         FREE_BUF(e->vis_w_bufs[vi]);
         e->vis_w_keys[vi] = NULL;
+        e->vis_w_sizes[vi] = 0;
     }
     e->vis_w_count = 0;
     FREE_BUF(e->lora_ax_buf);
@@ -4261,7 +4317,7 @@ int gl_metal_forward_vision_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok
                 return -1;
             }
         } else {
-            if (gl_encode_trunk_ex(e, c_pos0, chunk, has_vis_chunk, n_vis_chunk, need_df, 0, lmode, lmode /* write_logits */) != PC_OK) {
+            if (gl_encode_trunk_ex(e, c_pos0, chunk, has_vis_chunk, n_vis_chunk, need_df, 0, lmode, lmode ? -128 : 0) != PC_OK) {
                 free(chunk_vmap);
                 if (err) snprintf(err, err_cap, "CUDA trunk encode failed: %s", pc_log());
                 return -1;
@@ -4276,10 +4332,10 @@ int gl_metal_forward_vision_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok
             }
         }
         if (lmode) {
-            if (pc_download(e->h_top_ids, e->top_ids_buf, 16u * sizeof(uint32_t), e->stream) != PC_OK ||
-                pc_download(e->h_logits, e->logits_buf, (size_t)e->vocab_size * sizeof(float), e->stream) != PC_OK) {
+            if (pc_download(e->h_top_ids, e->top_ids_buf, 128u * sizeof(uint32_t), e->stream) != PC_OK ||
+                pc_download(e->h_top_vals, e->top_vals_buf, 128u * sizeof(float), e->stream) != PC_OK) {
                 free(chunk_vmap);
-                if (err) snprintf(err, err_cap, "CUDA forward logits download failed: %s", pc_log());
+                if (err) snprintf(err, err_cap, "CUDA forward topk download failed: %s", pc_log());
                 return -1;
             }
         }
@@ -4301,8 +4357,9 @@ int gl_metal_forward_vision_cb(GlMetalEngine *e, const uint32_t *toks, int n_tok
 
     free(chunk_vmap);
     e->logits_row = 0;
-    e->h_logits_synced_rows = want_logits ? 1 : 0;
+    e->h_logits_synced_rows = 0;
     e->gpu_argmax_valid = want_logits ? 1 : 0;
+    e->gpu_topk_n = want_logits ? 128 : 0;
     e->last_spec_accepted = -1;
     return 0;
 }
@@ -4333,7 +4390,7 @@ static void gl_cuda_vis_ctx_free(GlCudaVisGemmCtx *vc) {
     memset(vc, 0, sizeof(*vc));
 }
 
-static int gl_vis_cuda_gemm_cb(void *backend_ctx, int rows, int cols, int n_tok,
+static int gl_vis_cuda_gemm_cb(void *backend_ctx, const void *w_key, int rows, int cols, int n_tok,
                                const uint16_t *w_bf16_host, const float *x_f32, float *out_f32) {
     GlCudaVisGemmCtx *vc = (GlCudaVisGemmCtx *)backend_ctx;
     if (!vc || !vc->eng || (cols & 31) != 0) return -1;
@@ -4342,14 +4399,19 @@ static int gl_vis_cuda_gemm_cb(void *backend_ctx, int rows, int cols, int n_tok,
     size_t x_elems = (size_t)n_tok * (size_t)cols;
     size_t y_elems = (size_t)n_tok * (size_t)rows;
     PcBuffer w_dev = 0;
-    if (e->vis_w_cache_ok) {
+    if (e->vis_w_cache_ok && w_key) {
         for (int vi = 0; vi < e->vis_w_count; vi++) {
-            if (e->vis_w_keys[vi] == w_bf16_host) { w_dev = e->vis_w_bufs[vi]; break; }
+            if (e->vis_w_keys[vi] == w_key && e->vis_w_sizes[vi] == w_bytes) {
+                w_dev = e->vis_w_bufs[vi];
+                break;
+            }
         }
-        if (!w_dev && e->vis_w_count < 256) {
+        if (!w_dev && !w_bf16_host) return -1;
+        if (!w_dev && w_bf16_host && e->vis_w_count < 512) {
             PcBuffer nb = 0;
             if (pc_alloc(w_bytes, &nb) == PC_OK && gl_upload_staged(nb, w_bf16_host, w_bytes, e->stream) == 0) {
-                e->vis_w_keys[e->vis_w_count] = w_bf16_host;
+                e->vis_w_keys[e->vis_w_count] = w_key;
+                e->vis_w_sizes[e->vis_w_count] = w_bytes;
                 e->vis_w_bufs[e->vis_w_count] = nb;
                 e->vis_w_count++;
                 w_dev = nb;
@@ -4360,6 +4422,7 @@ static int gl_vis_cuda_gemm_cb(void *backend_ctx, int rows, int cols, int n_tok,
         }
     }
     if (!w_dev) {
+        if (!w_bf16_host) return -1;
         if (w_bytes > vc->w_cap_bytes) {
             if (vc->w_bf16_buf) { pc_free(vc->w_bf16_buf); vc->w_bf16_buf = 0; }
             if (pc_alloc(w_bytes, &vc->w_bf16_buf) != PC_OK) return -1;
@@ -4579,23 +4642,80 @@ static int gl_build_filtered_dist(const float *logits, int vocab_size,
     return keep;
 }
 
+static int gl_build_filtered_dist_topk(const uint32_t *top_ids, const float *top_vals, int avail_k,
+                                       float temperature, int top_k, float top_p, float min_p,
+                                       GlCand *cands, int max_cands) {
+    int K = (top_k > 0 && top_k < max_cands) ? top_k : 64;
+    if (K > max_cands) K = max_cands;
+    if (K > avail_k) K = avail_k;
+    int count = 0;
+    for (int i = 0; i < K; i++) {
+        if (top_vals[i] <= -1e29f) break;
+        cands[count].id = top_ids[i];
+        cands[count].logit = top_vals[i];
+        cands[count].prob = 0.0f;
+        count++;
+    }
+    if (count == 0) return 0;
+
+    float inv_t = 1.0f / (temperature > 1e-5f ? temperature : 1e-5f);
+    float max_l = cands[0].logit;
+    float sum = 0.0f;
+    for (int i = 0; i < count; i++) {
+        float p = expf((cands[i].logit - max_l) * inv_t);
+        cands[i].prob = p;
+        sum += p;
+    }
+    float inv_s = sum > 0.0f ? (1.0f / sum) : 1.0f;
+    for (int i = 0; i < count; i++) cands[i].prob *= inv_s;
+
+    int keep = count;
+    if (min_p > 0.0f) {
+        float thresh = cands[0].prob * min_p;
+        for (int i = 1; i < keep; i++) {
+            if (cands[i].prob < thresh) { keep = i; break; }
+        }
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        for (int i = 0; i < keep; i++) {
+            cum += cands[i].prob;
+            if (cum >= top_p) { keep = i + 1; break; }
+        }
+    }
+    float rsum = 0.0f;
+    for (int i = 0; i < keep; i++) rsum += cands[i].prob;
+    float rinv = rsum > 0.0f ? (1.0f / rsum) : 1.0f;
+    for (int i = 0; i < keep; i++) cands[i].prob *= rinv;
+    return keep;
+}
+
 uint32_t gl_metal_sample(const GlMetalEngine *e, float temperature, int top_k,
                          float top_p, float min_p, uint64_t *rng_state) {
     if (!e) return 0;
+    int t_stride = (e->gpu_topk_n > 16) ? 128 : 16;
     if (temperature <= 0.0f && e->gpu_argmax_valid) {
-        return e->h_top_ids[e->logits_row * 16];
-    }
-    const float *logits = gl_metal_logits(e);
-    if (temperature <= 0.0f) {
-        uint32_t best_i = 0;
-        float best_v = logits[0];
-        for (int v = 1; v < e->vocab_size; v++) {
-            if (logits[v] > best_v) { best_v = logits[v]; best_i = (uint32_t)v; }
-        }
-        return best_i;
+        return e->h_top_ids[e->logits_row * t_stride];
     }
     GlCand cands[128];
-    int n = gl_build_filtered_dist(logits, e->vocab_size, temperature, top_k, top_p, min_p, cands, 128);
+    int n = 0;
+    int req_k = (top_k > 0 && top_k < 128) ? top_k : 64;
+    if (temperature > 0.0f && e->gpu_topk_n >= req_k) {
+        n = gl_build_filtered_dist_topk(e->h_top_ids + e->logits_row * 128,
+                                        e->h_top_vals + e->logits_row * 128,
+                                        e->gpu_topk_n, temperature, top_k, top_p, min_p, cands, 128);
+    } else {
+        const float *logits = gl_metal_logits(e);
+        if (temperature <= 0.0f) {
+            uint32_t best_i = 0;
+            float best_v = logits[0];
+            for (int v = 1; v < e->vocab_size; v++) {
+                if (logits[v] > best_v) { best_v = logits[v]; best_i = (uint32_t)v; }
+            }
+            return best_i;
+        }
+        n = gl_build_filtered_dist(logits, e->vocab_size, temperature, top_k, top_p, min_p, cands, 128);
+    }
     if (n <= 0) return 0;
     uint64_t local_rng = 0x123456789abcdef0ULL;
     double u = gl_rng_u01(rng_state ? rng_state : &local_rng);
@@ -4863,16 +4983,18 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
             if (pc_launch_groups(e->kernels[K_DFLASH_CHAIN_SELECT], 1, 256, a_cs, 11, e->stream) != PC_OK) goto fail_spec;
         }
 
+        int tk_gpu = greedy ? 1 : ((top_k > 0 && top_k < 128) ? (top_k < 17 ? 64 : top_k) : 64);
+        int tk_stride = greedy ? 16 : 128;
         if (gl_encode_trunk(e, e->pos, B, 1 /* record_taps */, 0, 2 /* all B logits */,
-                            greedy ? 0 : 1 /* write_logits */) != PC_OK) goto fail_spec;
+                            greedy ? 0 : -tk_gpu) != PC_OK) goto fail_spec;
 
         if (pc_download(e->h_tok, e->tok_buf, (size_t)B * sizeof(uint32_t), e->stream) != PC_OK ||
-            pc_download(e->h_top_ids, e->top_ids_buf, (size_t)B * 16u * sizeof(uint32_t), e->stream) != PC_OK) goto fail_spec;
+            pc_download(e->h_top_ids, e->top_ids_buf, (size_t)B * (size_t)tk_stride * sizeof(uint32_t), e->stream) != PC_OK) goto fail_spec;
 
         if (!greedy) {
-            if (pc_download(e->h_df_top_ids, e->df_top_ids_buf, (size_t)B * 16u * sizeof(uint32_t), e->stream) != PC_OK ||
-                pc_download(e->h_df_qprobs, e->df_qprobs_buf, (size_t)K * 16u * sizeof(float), e->stream) != PC_OK ||
-                pc_download(e->h_logits, e->logits_buf, (size_t)B * (size_t)e->vocab_size * sizeof(float), e->stream) != PC_OK) {
+            if (pc_download(e->h_top_vals, e->top_vals_buf, (size_t)B * 128u * sizeof(float), e->stream) != PC_OK ||
+                pc_download(e->h_df_top_ids, e->df_top_ids_buf, (size_t)B * 16u * sizeof(uint32_t), e->stream) != PC_OK ||
+                pc_download(e->h_df_qprobs, e->df_qprobs_buf, (size_t)K * 16u * sizeof(float), e->stream) != PC_OK) {
                 goto fail_spec;
             }
         }
@@ -4886,11 +5008,12 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
     }
 
     {
+        int tk_gpu = greedy ? 1 : ((top_k > 0 && top_k < 128) ? (top_k < 17 ? 64 : top_k) : 64);
         uint32_t drafts[16];
         for (int i = 0; i < K; i++) drafts[i] = e->h_tok[1 + i];
 
-        const uint32_t *v_top_ids = e->h_top_ids;
-        const float    *v_logits  = e->h_logits;
+        const uint32_t *v_top_ids  = e->h_top_ids;
+        const float    *v_top_vals = e->h_top_vals;
         int a = 0;
         uint32_t bonus_tok = 0;
         uint64_t local_rng = 0x0ddc0ffeebadf00dULL;
@@ -4912,8 +5035,8 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
         } else {
             GlCand p_cands[128];
             for (int i = 0; i < K; i++) {
-                const float *row_logits = v_logits + (size_t)i * (size_t)e->vocab_size;
-                int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands, 128);
+                int np = gl_build_filtered_dist_topk(v_top_ids + (size_t)i * 128u, v_top_vals + (size_t)i * 128u,
+                                                     tk_gpu, temperature, top_k, top_p, min_p, p_cands, 128);
                 uint32_t di = drafts[i];
                 float p_d = 0.0f;
                 for (int j = 0; j < np; j++) {
@@ -4953,15 +5076,15 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                             if (u <= 0.0) { bonus_tok = p_cands[j].id; break; }
                         }
                     } else {
-                        bonus_tok = (np > 0) ? p_cands[0].id : v_top_ids[i * 16];
+                        bonus_tok = (np > 0) ? p_cands[0].id : v_top_ids[i * 128];
                     }
                     break;
                 }
             }
             if (a == K) {
-                const float *row_logits = v_logits + (size_t)K * (size_t)e->vocab_size;
                 GlCand p_cands_last[128];
-                int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands_last, 128);
+                int np = gl_build_filtered_dist_topk(v_top_ids + (size_t)K * 128u, v_top_vals + (size_t)K * 128u,
+                                                     tk_gpu, temperature, top_k, top_p, min_p, p_cands_last, 128);
                 if (np > 0) {
                     double u = gl_rng_u01(rp);
                     bonus_tok = p_cands_last[0].id;
@@ -4970,7 +5093,7 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
                         if (u <= 0.0) { bonus_tok = p_cands_last[j].id; break; }
                     }
                 } else {
-                    bonus_tok = v_top_ids[K * 16];
+                    bonus_tok = v_top_ids[K * 128];
                 }
             }
         }
@@ -4981,8 +5104,9 @@ int gl_metal_step_spec(GlMetalEngine *e, uint32_t in_tok, int max_new_toks,
         e->last_spec_accepted = a;
         e->pos += 1 + a;
         e->logits_row = a;
-        e->h_logits_synced_rows = greedy ? 0 : B;
-        e->gpu_argmax_valid = greedy;
+        e->h_logits_synced_rows = 0;
+        e->gpu_argmax_valid = 1;
+        e->gpu_topk_n = greedy ? 1 : tk_gpu;
         if (accepted_out) *accepted_out = a;
         return 1 + a;
     }
@@ -5046,18 +5170,20 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
             return -1;
         }
     }
+    int tk_gpu = greedy ? 1 : ((top_k > 0 && top_k < 128) ? (top_k < 17 ? 64 : top_k) : 64);
+    int tk_stride = greedy ? 16 : 128;
     if (gl_encode_trunk(e, e->pos, B, e->dflash_ready ? 1 : 0 /* record_taps */, taps_row_off,
-                        2 /* all B logits */, greedy ? 0 : 1 /* write_logits */) != PC_OK) {
+                        2 /* all B logits */, greedy ? 0 : -tk_gpu) != PC_OK) {
         if (err) snprintf(err, err_cap, "ext_drafts trunk encode failed: %s", pc_log());
         return -1;
     }
-    if (pc_download(e->h_top_ids, e->top_ids_buf, (size_t)B * 16u * sizeof(uint32_t), e->stream) != PC_OK) {
+    if (pc_download(e->h_top_ids, e->top_ids_buf, (size_t)B * (size_t)tk_stride * sizeof(uint32_t), e->stream) != PC_OK) {
         if (err) snprintf(err, err_cap, "ext_drafts top_ids download failed: %s", pc_log());
         return -1;
     }
     if (!greedy) {
-        if (pc_download(e->h_logits, e->logits_buf, (size_t)B * (size_t)e->vocab_size * sizeof(float), e->stream) != PC_OK) {
-            if (err) snprintf(err, err_cap, "ext_drafts logits download failed: %s", pc_log());
+        if (pc_download(e->h_top_vals, e->top_vals_buf, (size_t)B * 128u * sizeof(float), e->stream) != PC_OK) {
+            if (err) snprintf(err, err_cap, "ext_drafts top_vals download failed: %s", pc_log());
             return -1;
         }
     }
@@ -5071,8 +5197,8 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
         e->pending_inject_n = 0;
     }
 
-    const uint32_t *v_top_ids = e->h_top_ids;
-    const float    *v_logits  = e->h_logits;
+    const uint32_t *v_top_ids  = e->h_top_ids;
+    const float    *v_top_vals = e->h_top_vals;
     int a = 0;
     uint32_t bonus_tok = 0;
     uint64_t local_rng = 0x0ddc0ffeebadf00dULL;
@@ -5094,8 +5220,8 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
     } else {
         GlCand p_cands[128];
         for (int i = 0; i < K; i++) {
-            const float *row_logits = v_logits + (size_t)i * (size_t)e->vocab_size;
-            int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands, 128);
+            int np = gl_build_filtered_dist_topk(v_top_ids + (size_t)i * 128u, v_top_vals + (size_t)i * 128u,
+                                                 tk_gpu, temperature, top_k, top_p, min_p, p_cands, 128);
             uint32_t di = ext_drafts[i];
             float p_d = 0.0f;
             for (int j = 0; j < np; j++) {
@@ -5117,15 +5243,15 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
                         if (u <= 0.0) { bonus_tok = p_cands[j].id; break; }
                     }
                 } else {
-                    bonus_tok = (np > 0) ? p_cands[0].id : v_top_ids[i * 16];
+                    bonus_tok = (np > 0) ? p_cands[0].id : v_top_ids[i * 128];
                 }
                 break;
             }
         }
         if (a == K) {
-            const float *row_logits = v_logits + (size_t)K * (size_t)e->vocab_size;
             GlCand p_cands_last[128];
-            int np = gl_build_filtered_dist(row_logits, e->vocab_size, temperature, top_k, top_p, min_p, p_cands_last, 128);
+            int np = gl_build_filtered_dist_topk(v_top_ids + (size_t)K * 128u, v_top_vals + (size_t)K * 128u,
+                                                 tk_gpu, temperature, top_k, top_p, min_p, p_cands_last, 128);
             if (np > 0) {
                 double u = gl_rng_u01(rp);
                 bonus_tok = p_cands_last[0].id;
@@ -5134,7 +5260,7 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
                     if (u <= 0.0) { bonus_tok = p_cands_last[j].id; break; }
                 }
             } else {
-                bonus_tok = v_top_ids[K * 16];
+                bonus_tok = v_top_ids[K * 128];
             }
         }
     }
@@ -5153,8 +5279,9 @@ int gl_metal_step_ext_drafts(GlMetalEngine *e, uint32_t in_tok,
     e->last_spec_accepted = a;
     e->pos += 1 + a;
     e->logits_row = a;
-    e->h_logits_synced_rows = greedy ? 0 : B;
-    e->gpu_argmax_valid = greedy;
+    e->h_logits_synced_rows = 0;
+    e->gpu_argmax_valid = 1;
+    e->gpu_topk_n = greedy ? 1 : tk_gpu;
     if (accepted_out) *accepted_out = a;
     return 1 + a;
 }

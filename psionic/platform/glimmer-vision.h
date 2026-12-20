@@ -67,7 +67,7 @@ typedef struct {
     float       fc2_b[GL_VIS_DIM];
 } GlVisLayer;
 
-typedef int (*GlVisGemmFn)(void *backend_ctx, int rows, int cols, int n_tok,
+typedef int (*GlVisGemmFn)(void *backend_ctx, const void *w_key, int rows, int cols, int n_tok,
                            const uint16_t *w_bf16_host, const float *x_f32, float *out_f32);
 
 typedef struct {
@@ -553,6 +553,16 @@ static void *gl_vis_unpack_worker(void *arg) {
 static int gl_vis_linear_run(const GlVisWeight *w, const float *bias, int n_tok,
                              const float *x_f32, float *out_f32, uint16_t *w_stage,
                              GlVisGemmFn gemm_fn, void *backend_ctx) {
+    if (gemm_fn && w->w_ptr &&
+        gemm_fn(backend_ctx, w->w_ptr, w->rows, w->cols, n_tok, NULL, x_f32, out_f32) == 0) {
+        if (bias) {
+            for (int t = 0; t < n_tok; t++) {
+                float *yt = out_f32 + (size_t)t * (size_t)w->rows;
+                for (int r = 0; r < w->rows; r++) yt[r] += bias[r];
+            }
+        }
+        return 0;
+    }
     const uint16_t *w_bf16 = w_stage;
     if (w->kind == GL_VT_BF16 && w->unperm_heads == 0) {
         w_bf16 = (const uint16_t *)w->w_ptr;
@@ -571,7 +581,7 @@ static int gl_vis_linear_run(const GlVisWeight *w, const float *bias, int n_tok,
         gl_vis_unpack_worker(&tasks[0]);
         for (int i = 1; i < nth; i++) pthread_join(th[i], NULL);
     }
-    if (gemm_fn && gemm_fn(backend_ctx, w->rows, w->cols, n_tok, w_bf16, x_f32, out_f32) == 0) {
+    if (gemm_fn && gemm_fn(backend_ctx, w->w_ptr, w->rows, w->cols, n_tok, w_bf16, x_f32, out_f32) == 0) {
         /* GPU/AMX GEMM succeeded */
     } else {
         for (int t = 0; t < n_tok; t++) {

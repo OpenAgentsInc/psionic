@@ -3562,10 +3562,11 @@ static void gl_metal_vis_ctx_free(GlMetalVisGemmCtx *vc) {
     memset(vc, 0, sizeof(*vc));
 }
 
-static int gl_vis_metal_gemm_cb(void *backend_ctx, int rows, int cols, int n_tok,
+static int gl_vis_metal_gemm_cb(void *backend_ctx, const void *w_key, int rows, int cols, int n_tok,
                                 const uint16_t *w_bf16_host, const float *x_f32, float *out_f32) {
+    (void)w_key;
     GlMetalVisGemmCtx *vc = (GlMetalVisGemmCtx *)backend_ctx;
-    if (!vc || !vc->eng || (cols & 31) != 0) return -1;
+    if (!vc || !vc->eng || !w_bf16_host || (cols & 31) != 0) return -1;
     GlMetalEngine *e = vc->eng;
     size_t w_bytes = (size_t)rows * (size_t)cols * sizeof(uint16_t);
     size_t x_bytes = (size_t)n_tok * (size_t)cols * sizeof(float);
