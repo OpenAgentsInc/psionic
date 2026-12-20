@@ -22532,20 +22532,22 @@ q4_gumbel_s1 :: (
 q4_hadamard32_quant_q8_1 :: (
     item:int, total_blocks:int, x:[]f32, gate_ctrl:[]s32, qs_out:[]u32, dm_out:[]u32
 ) #export_c #effects(all) {
-    if item < 0 || item >= 4194304 || total_blocks <= 0 || total_blocks > 33554432 { return; }
+    preq8_f32 := ifx total_blocks < 0 then 1 else 0;
+    abs_blocks := ifx total_blocks < 0 then -total_blocks else total_blocks;
+    if item < 0 || item >= 4194304 || abs_blocks <= 0 || abs_blocks > 33554432 { return; }
     sh_a:[256]f32 = ---;
     sh_b:[256]f32 = ---;
     sh_inv:[8]f32 = ---;
     if gate_ctrl.count > 0 && gate_ctrl[0] == 0 {
         if item == 0 {
             for thread:0..<Q4_T256 {
-                if thread == 0 { dm_out[0] = cast(u32)0xffffffff; }
+                if thread == 0 { dm_out[0] = ifx preq8_f32 != 0 then cast(u32)0 else cast(u32)0xffffffff; }
             }
         }
         return;
     }
     blk_base := (item & 4194303) * 8;
-    tb_b := ifx total_blocks <= 33554432 then total_blocks else 33554432;
+    tb_b := ifx abs_blocks <= 33554432 then abs_blocks else 33554432;
     tot_elem := tb_b * 32;
     e_base := blk_base * 32;
     inv_sqrt32 := 0.17677669529663689f32;
@@ -22583,16 +22585,109 @@ q4_hadamard32_quant_q8_1 :: (
             if gb < tb_b {
                 m:f32 = 0.0f32;
                 for j:0..<32 { a := abs(sh_b[sb + j]); if a > m { m = a; } }
+                if preq8_f32 != 0 {
+                    sc := m * (1.0f32 / 127.0f32);
+                    inv_d := ifx m > 0.0f32 then (127.0f32 / m) else 0.0f32;
+                    sh_inv[thread] = inv_d;
+                    dm_out[gb] = f32_bits(sc);
+                } else {
+                    d16 := q4_f32_to_fp16(m * (1.0f32 / 127.0f32));
+                    sc := q4_fp16(cast(u32)d16);
+                    inv_d := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                    sh_inv[thread] = inv_d;
+                    sq:s32 = 0;
+                    for j:0..<32 {
+                        qw := q4_pack_s8x4_f32(sh_b[sb + j], 0.0f32, 0.0f32, 0.0f32, inv_d);
+                        sq += cu_dp4a(qw, 0x00000001, 0);
+                    }
+                    dm_out[gb] = cast(u32)d16 | ((cast,trunc(u32)sq & 0xffff) << 16);
+                }
+            } else {
+                sh_inv[thread] = 0.0f32;
+            }
+        }
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 64 {
+            blk := blk_base + (thread >> 3);
+            sub := thread & 7;
+            if blk < tb_b {
+                sb := (thread >> 3) * 32 + sub * 4;
+                inv_d := sh_inv[thread >> 3];
+                qs_out[blk * 8 + sub] = q4_pack_s8x4_f32(sh_b[sb + 0], sh_b[sb + 1], sh_b[sb + 2], sh_b[sb + 3], inv_d);
+            }
+        }
+    }
+}
+
+q4_hadamard32_mxfp8_q8s :: (
+    item:int, rows:int, cols_arg:int, w_mxfp8:[]u32, w_scales:[]u32, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    swz64 := ifx cols_arg < 0 then 1 else 0;
+    cols := ifx cols_arg < 0 then -cols_arg else cols_arg;
+    if item < 0 || item >= 4194304 || rows <= 0 || rows > 65536 || cols <= 0 || cols > 65536 || (cols & 127) != 0 { return; }
+    sh_a:[256]f32 = ---;
+    sh_b:[256]f32 = ---;
+    sh_inv:[8]f32 = ---;
+    rows_b := ifx rows <= 65536 then rows else 65536;
+    cols_b := ifx cols <= 65536 then cols else 65536;
+    bpr := (cols_b >> 5) & 2047;
+    bpr_pos := ifx bpr >= 1 then bpr else 1;
+    n_k128 := (cols_b >> 7) & 511;
+    u4_per_row := (cols_b >> 4) & 4095;
+    tb_b := rows_b * bpr_pos;
+    blk_base := (item & 4194303) * 8;
+    inv_sqrt32 := 0.17677669529663689f32;
+    rad := cast(u32)0x5F987C71;
+
+    for thread:0..<Q4_T256 {
+        gb := blk_base + (thread >> 5);
+        lane := thread & 31;
+        wv:f32 = 0.0f32;
+        if gb < tb_b {
+            r := gb / bpr_pos;
+            b_col := gb % bpr_pos;
+            ws4 := w_scales[r * n_k128 + (b_col >> 2)];
+            sw := q4_ue8m0_to_f32((ws4 >> cast(u32)((b_col & 3) * 8)) & 255);
+            u32_col := b_col * 8 + (lane >> 2);
+            u4_col := u32_col >> 2;
+            u4_off := ifx swz64 != 0 then ((((r >> 6) * (u4_per_row >> 2) + (u4_col >> 2)) << 8) | ((r & 63) << 2) | ((u4_col & 3) ^ (((r & 63) >> 1) & 3))) else (r * u4_per_row + u4_col);
+            ww := w_mxfp8[(u4_off << 2) | (u32_col & 3)];
+            wv = q4_fp8_e4m3_to_f32((ww >> cast(u32)((lane & 3) * 8)) & 255) * sw;
+        }
+        sh_a[thread] = ifx ((rad >> cast(u32)lane) & 1) != 0 then -wv else wv;
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 1];
+        sh_b[thread] = ifx (thread & 1) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 2];
+        sh_a[thread] = ifx (thread & 2) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 4];
+        sh_b[thread] = ifx (thread & 4) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_b[thread]; v := sh_b[thread ^ 8];
+        sh_a[thread] = ifx (thread & 8) == 0 then (u + v) else (v - u);
+    }
+    for thread:0..<Q4_T256 {
+        u := sh_a[thread]; v := sh_a[thread ^ 16];
+        sh_b[thread] = (ifx (thread & 16) == 0 then (u + v) else (v - u)) * inv_sqrt32;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 8 {
+            gb := blk_base + thread;
+            sb := thread * 32;
+            if gb < tb_b {
+                m:f32 = 0.0f32;
+                for j:0..<32 { a := abs(sh_b[sb + j]); if a > m { m = a; } }
                 d16 := q4_f32_to_fp16(m * (1.0f32 / 127.0f32));
                 sc := q4_fp16(cast(u32)d16);
-                inv_d := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
-                sh_inv[thread] = inv_d;
-                sq:s32 = 0;
-                for j:0..<32 {
-                    qw := q4_pack_s8x4_f32(sh_b[sb + j], 0.0f32, 0.0f32, 0.0f32, inv_d);
-                    sq += cu_dp4a(qw, 0x00000001, 0);
-                }
-                dm_out[gb] = cast(u32)d16 | ((cast,trunc(u32)sq & 0xffff) << 16);
+                sh_inv[thread] = ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                ds_out[gb] = d16;
             } else {
                 sh_inv[thread] = 0.0f32;
             }
@@ -22754,6 +22849,46 @@ q4_hadamard32_bf16_dp4a_gemm :: (
             ref_v:f32 = 0.0f32;
             for c:0..<32 { ref_v += x_f[t * 32 + c] * w_f[r * 32 + c]; }
             #assert abs(out[t * 2 + r] - ref_v) < 0.25f32;
+        }
+    }
+
+    // Also verify MXFP8 -> Hadamard-32 Q8S + preq8 FP32-scale Hadamard-32 activation quant parity (`rows = 2, cols = 128`).
+    mx_x:[256]f32;
+    mx_w:[256]f32;
+    mx_wu32:[64]u32;
+    mx_ws:[2]u32;
+    for i:0..<256 {
+        mx_x[i] = ifx (i & 31) == 3 then 12.0f32 else (f32((i % 7) - 3) * 0.25f32);
+        mx_w[i] = f32((i % 5) - 2) * 0.5f32;
+    }
+    mx_ws[0] = 0x7f7f7f7f;
+    mx_ws[1] = 0x7f7f7f7f;
+    for u:0..<64 {
+        b0 := q4_f32_to_fp8_e4m3(mx_w[u * 4 + 0]);
+        b1 := q4_f32_to_fp8_e4m3(mx_w[u * 4 + 1]);
+        b2 := q4_f32_to_fp8_e4m3(mx_w[u * 4 + 2]);
+        b3 := q4_f32_to_fp8_e4m3(mx_w[u * 4 + 3]);
+        mx_wu32[u] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    w_qs:[64]u32; w_ds:[8]u16;
+    x_qs2:[64]u32; x_sc2:[8]u32;
+    q4_hadamard32_mxfp8_q8s(0, 2, 128, mx_wu32[..], mx_ws[..], w_qs[..], w_ds[..]);
+    q4_hadamard32_quant_q8_1(0, -8, mx_x[..], gate[..], x_qs2[..], x_sc2[..]);
+    for t:0..<2 {
+        for r:0..<2 {
+            ref_m:f32 = 0.0f32;
+            got_m:f32 = 0.0f32;
+            for c:0..<128 { ref_m += mx_x[t * 128 + c] * mx_w[r * 128 + c]; }
+            for b:0..<4 {
+                wb := r * 4 + b;
+                xb := t * 4 + b;
+                dw := q4_fp16(cast(u32)w_ds[wb]);
+                dx := f32_from_bits(x_sc2[xb]);
+                dp:s32 = 0;
+                for s:0..<8 { dp = cu_dp4a(w_qs[wb * 8 + s], x_qs2[xb * 8 + s], dp); }
+                got_m += f32(dp) * (dw * dx);
+            }
+            #assert abs(got_m - ref_m) < 0.6f32;
         }
     }
 }
