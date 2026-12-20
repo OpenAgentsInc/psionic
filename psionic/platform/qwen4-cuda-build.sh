@@ -3906,7 +3906,7 @@ sm120_replacements = {
 #endif
 }""",
 
-"q4_sm120_mxfp8_gemm_32": r"""extern "C" __global__ OA_LB(256, 3) void q4_sm120_mxfp8_gemm_32(int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_n_tokens, float l_scale_out, int64_t l_add_out, coax_v_u32 l_w_mxfp8, coax_v_u32 l_w_scales, coax_v_u32 l_x_mxfp8, coax_v_u32 l_x_scales, coax_v_f32 l_out) {
+"q4_sm120_mxfp8_gemm_32": r"""extern "C" __global__ OA_LB(256, 2) void q4_sm120_mxfp8_gemm_32(int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_n_tokens, float l_scale_out, int64_t l_add_out, coax_v_u32 l_w_mxfp8, coax_v_u32 l_w_scales, coax_v_u32 l_x_mxfp8, coax_v_u32 l_x_scales, coax_v_f32 l_out) {
 #if OA_SM120A_ENABLED
   int w_swz64 = 0, m128 = 0, fast_128 = 0;
   if (l_cols < 0) { l_cols = -l_cols; w_swz64 = 1; }
@@ -9477,7 +9477,7 @@ extern "C" __global__ OA_LB(256, 2) void q4_moe_gu_q4_dp4a(int64_t coax_items, i
   }
 }""",
 
-"q4_mma_bf16_q8s": r"""extern "C" __global__ OA_LB(128, 6) void q4_mma_bf16_q8s(int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_n_tokens, int64_t l_q_blk_off, float l_scale_out, coax_v_u32 l_qs, coax_v_u16 l_ds, coax_v_u32 l_x_bf16, coax_v_f32 l_out) {
+"q4_mma_bf16_q8s": r"""extern "C" __global__ OA_LB(128, 4) void q4_mma_bf16_q8s(int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_n_tokens, int64_t l_q_blk_off, float l_scale_out, coax_v_u32 l_qs, coax_v_u16 l_ds, coax_v_u32 l_x_bf16, coax_v_f32 l_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   int fine16 = 0, preq8 = 0, fast_t64 = 0;
   if (l_rows < 0) { l_rows = -l_rows; fine16 = 1; }
@@ -9642,7 +9642,7 @@ extern "C" __global__ OA_LB(256, 2) void q4_moe_gu_q4_dp4a(int64_t coax_items, i
   __ORIGINAL_BODY__
 }""",
 
-"q4_qsa_score_blocks_nb16": r"""extern "C" __global__ OA_LB(128, 6) void q4_qsa_score_blocks_nb16(int64_t coax_items, int64_t l_n_q, int64_t l_btiles, int64_t l_score_stride, int64_t l_past_len, int64_t l_n_idx_heads, int64_t l_idx_dim, coax_v_f32 l_q_idx, coax_v_u16 l_idx_k_pool_cache, coax_v_f32 l_scores_out) {
+"q4_qsa_score_blocks_nb16": r"""extern "C" __global__ OA_LB(128, 4) void q4_qsa_score_blocks_nb16(int64_t coax_items, int64_t l_n_q, int64_t l_btiles, int64_t l_score_stride, int64_t l_past_len, int64_t l_n_idx_heads, int64_t l_idx_dim, coax_v_f32 l_q_idx, coax_v_u16 l_idx_k_pool_cache, coax_v_f32 l_scores_out) {
 #if OA_SM120A_ENABLED || OA_SM90A_ENABLED
   if (l_n_idx_heads == -4 && l_idx_dim == 128) {
     int64_t item = (int64_t)blockIdx.x;
