@@ -15,6 +15,7 @@
 // Checks:
 //   ./coax/bin/coax test psionic/lib/post-train/contaminate.coax
 //   ./coax/bin/coax mutate psionic/lib/post-train/contaminate.coax --changed origin/main
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 CT_MAX_SLUG         :: 128;
@@ -777,4 +778,852 @@ ct_direct_13gram_hash :: (words: [] const u64, start: int) -> u64 #effects(all) 
     #assert ct_register_ngrams(tled, CtSuite.OaDesktopBench, bench_prompt, scratch[0..<2]).status == CtRegStatus.capacity;
     #assert ct_register_ngrams(tled, CtSuite.OaDesktopBench, "", scratch[..]).status == CtRegStatus.invalid_input;
     #assert ct_register_ngrams(bad_led, CtSuite.OaDesktopBench, bench_prompt, scratch[..]).status == CtRegStatus.invalid_input;
+}
+
+// ===========================================================================
+// Zealot v1 Stage-0 3-Layer ExposureLedger Gate (openagents#14998 / Ch 247)
+//   Layer 1: Exact 32-byte SHA-256 document/file digest match
+//   Layer 2: 64-band 13-gram MinHash LSH similarity (Jaccard >= 0.50 -> reject)
+//   Layer 3: Normalized repo remote URL (`owner/repo`) + commit/ancestry SHA
+// Covers: TB 2.0 (104), TB 4.1 (tb41_dev / tb41_confirm / tb41_vault),
+//         SWE-bench Verified, SWE-bench Pro, LiveCodeBench, SciCode,
+//         CyberGym, and internal OpenAgents `evals/`.
+// ===========================================================================
+
+CT_SHA256_BYTES     :: 32;
+CT_SHA256_HEX       :: 64;
+CT_MINHASH_BANDS    :: 64;
+CT_MINHASH_MAX_U64  :: cast(u64) 0xffffffffffffffff;
+CT_MIX_GAMMA        :: cast(u64) 0x9e3779b97f4a7c15;
+CT_MIX_C1           :: cast(u64) 0xbf58476d1ce4e5b9;
+CT_MIX_C2           :: cast(u64) 0x94d049bb133111eb;
+
+CtZealotSuite :: enum u8 {
+    TerminalBench2_0;
+    TerminalBench4_1_Dev;
+    TerminalBench4_1_Confirm;
+    TerminalBench4_1_Vault;
+    SweBenchVerified;
+    SweBenchPro;
+    LiveCodeBench;
+    SciCode;
+    CyberGym;
+    OaEvals;
+}
+
+// Zero value is InvalidInput so uninitialized results fail closed.
+CtZealotVerdict :: enum u8 {
+    InvalidInput;
+    Clean;
+    ExactSha256Overlap;
+    MinHashJaccardOverlap;
+    RepoOverlap;
+    CommitOverlap;
+}
+
+CtSha256Entry :: struct {
+    suite: CtZealotSuite;
+    digest: [CT_SHA256_BYTES] u8;
+}
+
+CtMinHashEntry :: struct {
+    suite: CtZealotSuite;
+    ngram_count: int;
+    sig: [CT_MINHASH_BANDS] u64;
+}
+
+CtZealotRepoEntry :: struct {
+    suite: CtZealotSuite;
+    slug_len: int;
+    slug: [CT_MAX_SLUG] u8;
+}
+
+CtZealotCommitEntry :: struct {
+    suite: CtZealotSuite;
+    sha_len: int;
+    sha: [CT_MAX_SHA_HEX] u8;
+}
+
+CtZealotLedger :: struct {
+    sha256s: [] CtSha256Entry;
+    sha256_count: int;
+    minhashes: [] CtMinHashEntry;
+    minhash_count: int;
+    repos: [] CtZealotRepoEntry;
+    repo_count: int;
+    commits: [] CtZealotCommitEntry;
+    commit_count: int;
+}
+
+CtZealotRegResult :: struct {
+    status: CtRegStatus;
+    ledger: CtZealotLedger;
+    added: int;
+}
+
+CtZealotAuditResult :: struct {
+    verdict: CtZealotVerdict;
+    matched_suite: CtZealotSuite;
+    matched_index: int;
+    max_minhash_hits: int;
+    candidate_ngrams: int;
+}
+
+ct_zealot_suite_name :: (suite: CtZealotSuite) -> string #export_c #effects(all) {
+    if suite == CtZealotSuite.TerminalBench2_0 { return "Terminal-Bench 2.0"; }
+    if suite == CtZealotSuite.TerminalBench4_1_Dev { return "Terminal-Bench 4.1 (tb41_dev)"; }
+    if suite == CtZealotSuite.TerminalBench4_1_Confirm { return "Terminal-Bench 4.1 (tb41_confirm)"; }
+    if suite == CtZealotSuite.TerminalBench4_1_Vault { return "Terminal-Bench 4.1 (tb41_vault)"; }
+    if suite == CtZealotSuite.SweBenchVerified { return "SWE-bench Verified"; }
+    if suite == CtZealotSuite.SweBenchPro { return "SWE-bench Pro"; }
+    if suite == CtZealotSuite.LiveCodeBench { return "LiveCodeBench"; }
+    if suite == CtZealotSuite.SciCode { return "SciCode"; }
+    if suite == CtZealotSuite.CyberGym { return "CyberGym"; }
+    return "evals/";
+}
+
+ct_zealot_suite_parse :: (name: string, out_suite: [] CtZealotSuite) -> bool #export_c #effects(all) {
+    if out_suite.count < 1 { return false; }
+    if name == "Terminal-Bench 2.0" { out_suite[0] = CtZealotSuite.TerminalBench2_0; return true; }
+    if name == "Terminal-Bench 4.1 (tb41_dev)" { out_suite[0] = CtZealotSuite.TerminalBench4_1_Dev; return true; }
+    if name == "Terminal-Bench 4.1 (tb41_confirm)" { out_suite[0] = CtZealotSuite.TerminalBench4_1_Confirm; return true; }
+    if name == "Terminal-Bench 4.1 (tb41_vault)" { out_suite[0] = CtZealotSuite.TerminalBench4_1_Vault; return true; }
+    if name == "SWE-bench Verified" { out_suite[0] = CtZealotSuite.SweBenchVerified; return true; }
+    if name == "SWE-bench Pro" { out_suite[0] = CtZealotSuite.SweBenchPro; return true; }
+    if name == "LiveCodeBench" { out_suite[0] = CtZealotSuite.LiveCodeBench; return true; }
+    if name == "SciCode" { out_suite[0] = CtZealotSuite.SciCode; return true; }
+    if name == "CyberGym" { out_suite[0] = CtZealotSuite.CyberGym; return true; }
+    if name == "evals/" { out_suite[0] = CtZealotSuite.OaEvals; return true; }
+    return false;
+}
+
+ct_sha256_text :: (text: string, out_digest: [] u8) -> bool #export_c #effects(all) {
+    if out_digest.count < CT_SHA256_BYTES { return false; }
+    d := S_hash(text);
+    if d.error != 0 { return false; } // mutant: equivalent (text.count <= int max < 2^61-1)
+    for w: 0..<8 {
+        word := d.words[w];
+        out_digest[4 * w] = cast(u8) (word >> 24);
+        out_digest[4 * w + 1] = cast(u8) ((word >> 16) & 255);
+        out_digest[4 * w + 2] = cast(u8) ((word >> 8) & 255);
+        out_digest[4 * w + 3] = cast(u8) (word & 255);
+    }
+    return true;
+}
+
+ct_hex_nibble :: (v: u8) -> u8 #effects(all) {
+    return ifx v < 10 then ('0' + v) else ('a' + (v - 10));
+}
+
+ct_bytes32_to_hex :: (digest: [] const u8, out_hex: [] u8) -> bool #export_c #effects(all) {
+    if digest.count < CT_SHA256_BYTES || out_hex.count < CT_SHA256_HEX { return false; }
+    for i: 0..<CT_SHA256_BYTES {
+        b := digest[i];
+        out_hex[2 * i] = ct_hex_nibble(b >> 4);
+        out_hex[2 * i + 1] = ct_hex_nibble(b & 15);
+    }
+    return true;
+}
+
+ct_minhash_permute :: (h64: u64, band: int) -> u64 #effects(all) {
+    z := add_wrap(h64, mul_wrap(cast(u64)(band + 1), CT_MIX_GAMMA));
+    z = mul_wrap(z ^ (z >> 30), CT_MIX_C1);
+    z = mul_wrap(z ^ (z >> 27), CT_MIX_C2);
+    return z ^ (z >> 31);
+}
+
+// Compute 64-band 13-gram MinHash signature over normalized words in `text`.
+// Returns number of 13-grams observed (`>= 0`), or `-1` on invalid input / short buffer.
+ct_minhash_signature :: (text: string, out_sig: [] u64) -> int #export_c #effects(all) {
+    if out_sig.count < CT_MINHASH_BANDS || !ct_text_valid(text) { return -1; }
+    for b: 0..<CT_MINHASH_BANDS { out_sig[b] = CT_MINHASH_MAX_U64; }
+    r: [1] CtRoller;
+    r[0] = ct_roller_init();
+    cur: [1] int;
+    th: [1] u64;
+    emitted := 0;
+    while ct_next_word_hash(text, cur[..], th[..]) {
+        if ct_roller_push(r[..], th[0]) {
+            emitted += 1;
+            gh := r[0].roll;
+            for b: 0..<CT_MINHASH_BANDS {
+                ph := ct_minhash_permute(gh, b);
+                if ph < out_sig[b] { out_sig[b] = ph; } // mutant: equivalent (ph == out_sig[b] writes identical value)
+            }
+        }
+    }
+    return emitted;
+}
+
+ct_minhash_band_hits :: (sig_a: [] const u64, sig_b: [] const u64) -> int #export_c #effects(all) {
+    if sig_a.count < CT_MINHASH_BANDS || sig_b.count < CT_MINHASH_BANDS { return -1; }
+    hits := 0;
+    for b: 0..<CT_MINHASH_BANDS {
+        if sig_a[b] == sig_b[b] { hits += 1; }
+    }
+    return hits;
+}
+
+// Exact integer predicate for MinHash Jaccard >= 0.50 (hits in [32, 64]).
+ct_minhash_jaccard_at_least_half :: (hits: int) -> bool #export_c #effects(all) {
+    return hits >= CT_MINHASH_BANDS / 2 && hits <= CT_MINHASH_BANDS;
+}
+
+ct_zealot_ledger_valid :: (led: CtZealotLedger) -> bool #effects(all) {
+    return led.sha256_count >= 0 && led.sha256_count <= led.sha256s.count &&
+           led.minhash_count >= 0 && led.minhash_count <= led.minhashes.count &&
+           led.repo_count >= 0 && led.repo_count <= led.repos.count &&
+           led.commit_count >= 0 && led.commit_count <= led.commits.count;
+}
+
+ct_zealot_open_ledger :: (
+    sha256s: [] CtSha256Entry,
+    minhashes: [] CtMinHashEntry,
+    repos: [] CtZealotRepoEntry,
+    commits: [] CtZealotCommitEntry
+) -> CtZealotLedger #export_c #effects(all) {
+    return CtZealotLedger.{
+        sha256s = sha256s,
+        minhashes = minhashes,
+        repos = repos,
+        commits = commits
+    };
+}
+
+// Register a benchmark document into Layer 1 (exact SHA-256) and Layer 2 (13-gram MinHash).
+ct_zealot_register_document :: (
+    led: CtZealotLedger,
+    suite: CtZealotSuite,
+    doc_text: string
+) -> CtZealotRegResult #export_c #effects(all) {
+    if !ct_zealot_ledger_valid(led) || !ct_text_valid(doc_text) {
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    dig: [CT_SHA256_BYTES] u8;
+    if !ct_sha256_text(doc_text, dig[..]) { // mutant: equivalent (dig is [32] u8)
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    sig: [CT_MINHASH_BANDS] u64;
+    ng := ct_minhash_signature(doc_text, sig[..]);
+
+    has_sha := false;
+    for i: 0..<led.sha256_count {
+        if ct_bytes_eq(led.sha256s[i].digest[..], dig[..]) {
+            has_sha = true;
+            break;
+        }
+    }
+    need_sha := ifx has_sha then 0 else 1;
+
+    need_mh := 0;
+    if ng > 0 {
+        has_mh := false;
+        for m: 0..<led.minhash_count {
+            if ct_minhash_band_hits(led.minhashes[m].sig[..], sig[..]) == CT_MINHASH_BANDS {
+                has_mh = true;
+                break;
+            }
+        }
+        if !has_mh { need_mh = 1; }
+    }
+
+    if led.sha256_count + need_sha > led.sha256s.count ||
+       led.minhash_count + need_mh > led.minhashes.count {
+        return CtZealotRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+
+    next := led;
+    added := 0;
+    if need_sha == 1 {
+        next.sha256s[next.sha256_count] = CtSha256Entry.{suite = suite, digest = dig};
+        next.sha256_count += 1;
+        added += 1;
+    }
+    if need_mh == 1 {
+        next.minhashes[next.minhash_count] = CtMinHashEntry.{suite = suite, ngram_count = ng, sig = sig};
+        next.minhash_count += 1;
+        added += 1;
+    }
+    return CtZealotRegResult.{status = CtRegStatus.ok, ledger = next, added = added};
+}
+
+ct_zealot_register_repo :: (
+    led: CtZealotLedger,
+    suite: CtZealotSuite,
+    raw_repo: string
+) -> CtZealotRegResult #export_c #effects(all) {
+    if !ct_zealot_ledger_valid(led) {
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    norm: [CT_MAX_SLUG] u8;
+    slen := ct_normalize_repo_slug(raw_repo, norm[..]);
+    if slen == -1 {
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    for i: 0..<led.repo_count {
+        e := led.repos[i];
+        if ct_bytes_eq(e.slug[0..<e.slug_len], norm[0..<slen]) {
+            return CtZealotRegResult.{status = CtRegStatus.ok, ledger = led, added = 0};
+        }
+    }
+    if led.repo_count == led.repos.count {
+        return CtZealotRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+    next := led;
+    next.repos[led.repo_count] = CtZealotRepoEntry.{suite = suite, slug_len = slen, slug = norm};
+    next.repo_count += 1;
+    return CtZealotRegResult.{status = CtRegStatus.ok, ledger = next, added = 1};
+}
+
+ct_zealot_register_commit :: (
+    led: CtZealotLedger,
+    suite: CtZealotSuite,
+    raw_sha: string
+) -> CtZealotRegResult #export_c #effects(all) {
+    if !ct_zealot_ledger_valid(led) {
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    norm: [CT_MAX_SHA_HEX] u8;
+    hlen := ct_normalize_commit_sha(raw_sha, norm[..]);
+    if hlen == -1 {
+        return CtZealotRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    for i: 0..<led.commit_count {
+        e := led.commits[i];
+        if ct_bytes_eq(e.sha[0..<e.sha_len], norm[0..<hlen]) {
+            return CtZealotRegResult.{status = CtRegStatus.ok, ledger = led, added = 0};
+        }
+    }
+    if led.commit_count == led.commits.count {
+        return CtZealotRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+    next := led;
+    next.commits[led.commit_count] = CtZealotCommitEntry.{suite = suite, sha_len = hlen, sha = norm};
+    next.commit_count += 1;
+    return CtZealotRegResult.{status = CtRegStatus.ok, ledger = next, added = 1};
+}
+
+// 3-Layer Zealot ExposureLedger Gate:
+//   - Optional repo/commit metadata: empty string `""` means unattributed log/doc;
+//     any non-empty repo/commit string MUST normalize cleanly or fail closed (`InvalidInput`).
+//   - Layer 1: Exact SHA-256 document match -> `ExactSha256Overlap`
+//   - Layer 3: Repo URL/slug or commit/ancestry SHA overlap -> `RepoOverlap` / `CommitOverlap`
+//   - Layer 2: 64-band 13-gram MinHash `Jaccard >= 0.50` (`hits >= 32`) -> `MinHashJaccardOverlap`
+ct_zealot_check_candidate :: (
+    led: CtZealotLedger,
+    candidate_repo: string,
+    candidate_commit: string,
+    ancestry_commits: [] const string,
+    candidate_text: string
+) -> CtZealotAuditResult #export_c #effects(all) {
+    if !ct_zealot_ledger_valid(led) || !ct_text_valid(candidate_text) {
+        return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+    }
+
+    cand_slug: [CT_MAX_SLUG] u8;
+    has_repo := candidate_repo.count > 0;
+    slen: int;
+    if has_repo {
+        slen = ct_normalize_repo_slug(candidate_repo, cand_slug[..]);
+        if slen == -1 {
+            return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+        }
+    }
+
+    cand_sha: [CT_MAX_SHA_HEX] u8;
+    has_commit := candidate_commit.count > 0;
+    hlen: int;
+    if has_commit {
+        hlen = ct_normalize_commit_sha(candidate_commit, cand_sha[..]);
+        if hlen == -1 {
+            return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+        }
+    }
+
+    for a: 0..<ancestry_commits.count {
+        anc_tmp: [CT_MAX_SHA_HEX] u8;
+        if ct_normalize_commit_sha(ancestry_commits[a], anc_tmp[..]) == -1 {
+            return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+        }
+    }
+
+    // Layer 1: Exact 32-byte SHA-256 digest match.
+    dig: [CT_SHA256_BYTES] u8;
+    _ = ct_sha256_text(candidate_text, dig[..]);
+    for s: 0..<led.sha256_count {
+        se := led.sha256s[s];
+        if ct_bytes_eq(se.digest[..], dig[..]) {
+            return CtZealotAuditResult.{
+                verdict = CtZealotVerdict.ExactSha256Overlap,
+                matched_suite = se.suite,
+                matched_index = s
+            };
+        }
+    }
+
+    // Layer 3a: Repository slug match (`owner/repo`).
+    if has_repo {
+        for r: 0..<led.repo_count {
+            re := led.repos[r];
+            if ct_bytes_eq(re.slug[0..<re.slug_len], cand_slug[0..<slen]) {
+                return CtZealotAuditResult.{
+                    verdict = CtZealotVerdict.RepoOverlap,
+                    matched_suite = re.suite,
+                    matched_index = r
+                };
+            }
+        }
+    }
+
+    // Layer 3b: Commit SHA & commit ancestry match.
+    if has_commit {
+        for c: 0..<led.commit_count {
+            ce := led.commits[c];
+            if ct_sha_prefix_overlap(cand_sha[..], hlen, ce.sha[..], ce.sha_len) {
+                return CtZealotAuditResult.{
+                    verdict = CtZealotVerdict.CommitOverlap,
+                    matched_suite = ce.suite,
+                    matched_index = c
+                };
+            }
+        }
+    }
+    for a: 0..<ancestry_commits.count {
+        anc_sha: [CT_MAX_SHA_HEX] u8;
+        alen := ct_normalize_commit_sha(ancestry_commits[a], anc_sha[..]);
+        for c: 0..<led.commit_count {
+            ce := led.commits[c];
+            if ct_sha_prefix_overlap(anc_sha[..], alen, ce.sha[..], ce.sha_len) {
+                return CtZealotAuditResult.{
+                    verdict = CtZealotVerdict.CommitOverlap,
+                    matched_suite = ce.suite,
+                    matched_index = c
+                };
+            }
+        }
+    }
+
+    // Layer 2: 64-band 13-gram MinHash LSH similarity (`Jaccard >= 0.50`).
+    sig: [CT_MINHASH_BANDS] u64;
+    ng := ct_minhash_signature(candidate_text, sig[..]);
+    best_hits := 0;
+    if ng >= 1 { // mutant: equivalent (ng == 0 leaves sig = all UINT64_MAX with 0 hits against hashed entries)
+        for m: 0..<led.minhash_count {
+            hits := ct_minhash_band_hits(led.minhashes[m].sig[..], sig[..]);
+            if hits > best_hits { best_hits = hits; } // mutant: equivalent (hits == best_hits assigns identical value)
+            if ct_minhash_jaccard_at_least_half(hits) {
+                return CtZealotAuditResult.{
+                    verdict = CtZealotVerdict.MinHashJaccardOverlap,
+                    matched_suite = led.minhashes[m].suite,
+                    matched_index = m,
+                    max_minhash_hits = hits,
+                    candidate_ngrams = ng
+                };
+            }
+        }
+    }
+
+    return CtZealotAuditResult.{
+        verdict = CtZealotVerdict.Clean,
+        matched_index = -1,
+        max_minhash_hits = best_hits,
+        candidate_ngrams = ng
+    };
+}
+
+ct_put_le32_u8 :: (buf: [] u8, at: int, val: int) #effects(all) {
+    u := cast(u32) val;
+    buf[at] = cast(u8) (u & 255);
+    buf[at + 1] = cast(u8) ((u >> 8) & 255);
+    buf[at + 2] = cast(u8) ((u >> 16) & 255);
+    buf[at + 3] = cast(u8) ((u >> 24) & 255);
+}
+
+ct_put_le64_u8 :: (buf: [] u8, at: int, val: u64) #effects(all) {
+    for i: 0..<8 {
+        buf[at + i] = cast(u8) ((val >> cast(u64)(8 * i)) & 255);
+    }
+}
+
+// Compute cryptographic SHA-256 content-proof receipt hex (64 lowercase hex chars)
+// over a validated `CtZealotLedger` and shard scan counts. Refuses (`false`) if
+// `leaked_docs != 0`, counts are invalid, or output buffer `< 64` bytes.
+ct_zealot_sign_receipt :: (
+    led: CtZealotLedger,
+    docs_scanned: int,
+    docs_rejected: int,
+    leaked_docs: int,
+    out_hex64: [] u8
+) -> bool #export_c #effects(all) {
+    if !ct_zealot_ledger_valid(led) { return false; }
+    if docs_scanned < 1 || docs_rejected < 0 || docs_rejected > docs_scanned || leaked_docs != 0 {
+        return false;
+    }
+    st: [SHA_STATE_BYTES] u8;
+    if sha256_init(st[..]) != SHA_OK { return false; } // mutant: equivalent (st is 112B)
+    hdr: [28] u8;
+    hdr[0] = 'Z'; hdr[1] = 'L'; hdr[2] = 'R'; hdr[3] = '1';
+    ct_put_le32_u8(hdr[..], 4, led.sha256_count);
+    ct_put_le32_u8(hdr[..], 8, led.minhash_count);
+    ct_put_le32_u8(hdr[..], 12, led.repo_count);
+    ct_put_le32_u8(hdr[..], 16, led.commit_count);
+    ct_put_le32_u8(hdr[..], 20, docs_scanned);
+    ct_put_le32_u8(hdr[..], 24, docs_rejected);
+    if sha256_update_checked(st[..], hdr[..], false) != SHA_OK { return false; } // mutant: equivalent (112B state + 28B stack view always return SHA_OK)
+
+    tag_buf: [8] u8;
+    sha_copy: [CT_SHA256_BYTES] u8;
+    for i: 0..<led.sha256_count {
+        tag_buf[0] = cast(u8) led.sha256s[i].suite;
+        sha_copy = led.sha256s[i].digest;
+        if sha256_update_checked(st[..], tag_buf[0..<1], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 1B slice)
+        if sha256_update_checked(st[..], sha_copy[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 32B slice)
+    }
+    sig_bytes: [8] u8;
+    for m: 0..<led.minhash_count {
+        tag_buf[0] = cast(u8) led.minhashes[m].suite;
+        ct_put_le32_u8(tag_buf[..], 4, led.minhashes[m].ngram_count);
+        if sha256_update_checked(st[..], tag_buf[0..<8], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+        for b: 0..<CT_MINHASH_BANDS {
+            ct_put_le64_u8(sig_bytes[..], 0, led.minhashes[m].sig[b]);
+            if sha256_update_checked(st[..], sig_bytes[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+        }
+    }
+    slug_copy: [CT_MAX_SLUG] u8;
+    for r: 0..<led.repo_count {
+        re := led.repos[r];
+        if re.slug_len < 3 || re.slug_len > CT_MAX_SLUG { return false; }
+        tag_buf[0] = cast(u8) re.suite;
+        ct_put_le32_u8(tag_buf[..], 4, re.slug_len);
+        slug_copy = re.slug;
+        if sha256_update_checked(st[..], tag_buf[0..<8], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+        if sha256_update_checked(st[..], slug_copy[0..<re.slug_len], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + <=128B slice)
+    }
+    commit_copy: [CT_MAX_SHA_HEX] u8;
+    for c: 0..<led.commit_count {
+        ce := led.commits[c];
+        if ce.sha_len < CT_MIN_SHA_HEX || ce.sha_len > CT_MAX_SHA_HEX { return false; }
+        tag_buf[0] = cast(u8) ce.suite;
+        ct_put_le32_u8(tag_buf[..], 4, ce.sha_len);
+        commit_copy = ce.sha;
+        if sha256_update_checked(st[..], tag_buf[0..<8], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+        if sha256_update_checked(st[..], commit_copy[0..<ce.sha_len], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + <=40B slice)
+    }
+    dig: [CT_SHA256_BYTES] u8;
+    if sha256_final_checked(st[..], dig[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 32B dig)
+    return ct_bytes32_to_hex(dig[..], out_hex64);
+}
+
+#test "Zealot 10-suite names, SHA-256 hex helpers, and 64-band MinHash Jaccard >= 0.50 boundaries" {
+    names := [10] string.[
+        "Terminal-Bench 2.0",
+        "Terminal-Bench 4.1 (tb41_dev)",
+        "Terminal-Bench 4.1 (tb41_confirm)",
+        "Terminal-Bench 4.1 (tb41_vault)",
+        "SWE-bench Verified",
+        "SWE-bench Pro",
+        "LiveCodeBench",
+        "SciCode",
+        "CyberGym",
+        "evals/"
+    ];
+    parsed: [1] CtZealotSuite;
+    for idx: 0..<10 {
+        parsed[0] = ifx idx == 0 then CtZealotSuite.OaEvals else CtZealotSuite.TerminalBench2_0;
+        #assert ct_zealot_suite_parse(names[idx], parsed[..]);
+        #assert cast(int) (cast(u8) parsed[0]) == idx;
+        #assert ct_zealot_suite_name(parsed[0]) == names[idx];
+    }
+    #assert !ct_zealot_suite_parse("unknown", parsed[..]);
+    #assert !ct_zealot_suite_parse("evals/", parsed[0..<0]);
+
+    dig: [32] u8;
+    hex: [64] u8;
+    #assert !ct_sha256_text("abc", dig[0..<31]);
+    #assert ct_sha256_text("abc", dig[..]);
+    #assert !ct_bytes32_to_hex(dig[0..<31], hex[..]);
+    #assert !ct_bytes32_to_hex(dig[..], hex[0..<63]);
+    #assert ct_bytes32_to_hex(dig[..], hex[..]);
+    #assert cast(string) hex[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    all_nibs: [32] u8;
+    for i: 0..<16 { all_nibs[i] = cast(u8) ((i << 4) | (15 - i)); }
+    #assert ct_bytes32_to_hex(all_nibs[..], hex[..]) && hex[0] == '0' && hex[1] == 'f' && hex[18] == '9' && hex[19] == '6' && hex[20] == 'a' && hex[30] == 'f' && hex[31] == '0';
+
+    #assert !ct_minhash_jaccard_at_least_half(-1);
+    #assert !ct_minhash_jaccard_at_least_half(0);
+    #assert !ct_minhash_jaccard_at_least_half(31);
+    #assert ct_minhash_jaccard_at_least_half(32);
+    #assert ct_minhash_jaccard_at_least_half(64);
+    #assert !ct_minhash_jaccard_at_least_half(65);
+
+    sig_a: [64] u64;
+    sig_b: [64] u64;
+    #assert ct_minhash_signature("hello world", sig_a[0..<63]) == -1;
+    #assert ct_minhash_signature("", sig_a[..]) == -1;
+    #assert ct_minhash_signature("short doc under thirteen words", sig_a[..]) == 0 && sig_a[0] == CT_MINHASH_MAX_U64 && sig_a[63] == CT_MINHASH_MAX_U64;
+    exact13 := "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13";
+    #assert ct_minhash_signature(exact13, sig_a[..]) == 1 && sig_a[0] != CT_MINHASH_MAX_U64 && sig_a[63] != CT_MINHASH_MAX_U64;
+    #assert ct_minhash_band_hits(sig_a[0..<63], sig_b[..]) == -1;
+    #assert ct_minhash_band_hits(sig_a[..], sig_b[0..<63]) == -1;
+
+    // Exact SplitMix64 avalanche reference oracle & LE32/LE64 byte writers
+    h_in := cast(u64) 0x0123456789abcdef;
+    z0 := add_wrap(h_in, CT_MIX_GAMMA);
+    z0 = mul_wrap(z0 ^ (z0 >> 30), CT_MIX_C1);
+    z0 = mul_wrap(z0 ^ (z0 >> 27), CT_MIX_C2);
+    z0 = z0 ^ (z0 >> 31);
+    #assert ct_minhash_permute(h_in, 0) == z0;
+    #assert ct_minhash_permute(h_in, 1) != z0;
+    #assert ct_minhash_permute(h_in ^ 1, 0) != z0;
+
+    le_buf: [12] u8;
+    ct_put_le32_u8(le_buf[..], 2, 0x12345678);
+    #assert le_buf[2] == 0x78 && le_buf[3] == 0x56 && le_buf[4] == 0x34 && le_buf[5] == 0x12;
+    ct_put_le64_u8(le_buf[..], 4, cast(u64) 0x0102030405060708);
+    #assert le_buf[4] == 8 && le_buf[5] == 7 && le_buf[6] == 6 && le_buf[7] == 5 && le_buf[8] == 4 && le_buf[9] == 3 && le_buf[10] == 2 && le_buf[11] == 1;
+}
+
+#test "Zealot 3-layer ExposureLedger rejects planted exact SHA-256, MinHash Jaccard >= 0.50, and repo/commit ancestry leaks and signs 0-leak receipt" #steps 80000000 {
+    shas: [4] CtSha256Entry;
+    mhs: [4] CtMinHashEntry;
+    repos: [4] CtZealotRepoEntry;
+    commits: [4] CtZealotCommitEntry;
+    led := ct_zealot_open_ledger(shas[..], mhs[..], repos[..], commits[..]);
+
+    // Benchmark Doc 0 (20 words -> exact 8 distinct 13-grams): TB 4.1 confirm
+    doc0 := "alpha01 bravo02 charlie03 delta04 echo05 foxtrot06 golf07 hotel08 india09 juliet10 kilo11 lima12 mike13 november14 oscar15 papa16 quebec17 romeo18 sierra19 tango20";
+    reg0 := ct_zealot_register_document(led, CtZealotSuite.TerminalBench4_1_Confirm, doc0);
+    #assert reg0.status == CtRegStatus.ok && reg0.added == 2 && reg0.ledger.sha256_count == 1 && reg0.ledger.minhash_count == 1 && reg0.ledger.minhashes[0].ngram_count == 8;
+    // Duplicate document registration adds 0 entries cleanly.
+    reg0_dup := ct_zealot_register_document(reg0.ledger, CtZealotSuite.TerminalBench4_1_Vault, doc0);
+    #assert reg0_dup.status == CtRegStatus.ok && reg0_dup.added == 0 && reg0_dup.ledger.sha256_count == 1 && reg0_dup.ledger.minhash_count == 1;
+
+    // Short benchmark doc (< 13 words -> SHA-256 only, 0 MinHash entry added)
+    short_doc := "exact short साइबर cybergym flag token";
+    reg_short := ct_zealot_register_document(reg0.ledger, CtZealotSuite.CyberGym, short_doc);
+    #assert reg_short.status == CtRegStatus.ok && reg_short.added == 1 && reg_short.ledger.sha256_count == 2 && reg_short.ledger.minhash_count == 1;
+
+    // Second long doc for index=1 MinHash coverage
+    doc1 := "zeta01 yankee02 xray03 whiskey04 victor05 uniform06 tango99 sierra98 romeo97 quebec96 papa95 oscar94 november93 mike92 lima91 kilo90 juliet89 india88 hotel87 golf86";
+    reg1 := ct_zealot_register_document(reg_short.ledger, CtZealotSuite.LiveCodeBench, doc1);
+    #assert reg1.status == CtRegStatus.ok && reg1.added == 2 && reg1.ledger.sha256_count == 3 && reg1.ledger.minhash_count == 2;
+
+    // Register repos & commits
+    rr0 := ct_zealot_register_repo(reg1.ledger, CtZealotSuite.TerminalBench4_1_Dev, "https://github.com/Harbor-Framework/Terminal-Bench.git");
+    #assert rr0.status == CtRegStatus.ok && rr0.added == 1;
+    rr0_dup := ct_zealot_register_repo(rr0.ledger, CtZealotSuite.TerminalBench2_0, "harbor-framework/terminal-bench");
+    #assert rr0_dup.status == CtRegStatus.ok && rr0_dup.added == 0;
+    rr1 := ct_zealot_register_repo(rr0.ledger, CtZealotSuite.SweBenchPro, "sympy/sympy");
+    #assert rr1.status == CtRegStatus.ok && rr1.added == 1 && rr1.ledger.repo_count == 2;
+
+    rc0 := ct_zealot_register_commit(rr1.ledger, CtZealotSuite.TerminalBench4_1_Vault, "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440");
+    #assert rc0.status == CtRegStatus.ok && rc0.added == 1;
+    rc0_dup := ct_zealot_register_commit(rc0.ledger, CtZealotSuite.TerminalBench4_1_Vault, "4070D6CEF56A7D20CB5DC98D5E10ADA88A6B9440");
+    #assert rc0_dup.status == CtRegStatus.ok && rc0_dup.added == 0;
+    rc1 := ct_zealot_register_commit(rc0.ledger, CtZealotSuite.SciCode, "feedface112233");
+    #assert rc1.status == CtRegStatus.ok && rc1.added == 1 && rc1.ledger.commit_count == 2;
+    active := rc1.ledger;
+
+    no_anc: [1] string;
+    empty_anc := no_anc[0..<0];
+
+    // 1. Planted Exact SHA-256 leak (matches index 0 and index 1)
+    ex0 := ct_zealot_check_candidate(active, "", "", empty_anc, doc0);
+    #assert ex0.verdict == CtZealotVerdict.ExactSha256Overlap && ex0.matched_suite == CtZealotSuite.TerminalBench4_1_Confirm && ex0.matched_index == 0;
+    ex1 := ct_zealot_check_candidate(active, "clean/repo", "1234567", empty_anc, short_doc);
+    #assert ex1.verdict == CtZealotVerdict.ExactSha256Overlap && ex1.matched_suite == CtZealotSuite.CyberGym && ex1.matched_index == 1;
+
+    // 2. Planted Near-Duplicate 13-gram MinHash leak (different SHA-256 via trailing edit, Jaccard >= 0.50 -> reject!)
+    near0 := "alpha01 bravo02 charlie03 delta04 echo05 foxtrot06 golf07 hotel08 india09 juliet10 kilo11 lima12 mike13 november14 oscar15 papa16 quebec17 romeo18 sierra19 EXTRA_TAIL";
+    mh0 := ct_zealot_check_candidate(active, "", "", empty_anc, near0);
+    #assert mh0.verdict == CtZealotVerdict.MinHashJaccardOverlap && mh0.matched_suite == CtZealotSuite.TerminalBench4_1_Confirm && mh0.matched_index == 0 && mh0.max_minhash_hits >= 32;
+
+    near1 := "PREFIX_NEW zeta01 yankee02 xray03 whiskey04 victor05 uniform06 tango99 sierra98 romeo97 quebec96 papa95 oscar94 november93 mike92 lima91 kilo90 juliet89 india88 hotel87";
+    mh1 := ct_zealot_check_candidate(active, "clean/repo", "abcdef1", empty_anc, near1);
+    #assert mh1.verdict == CtZealotVerdict.MinHashJaccardOverlap && mh1.matched_suite == CtZealotSuite.LiveCodeBench && mh1.matched_index == 1 && mh1.max_minhash_hits >= 32;
+
+    // Low-overlap candidate (< 0.50 Jaccard: shares 1 13-gram out of many) passes Clean!
+    low_ov := "alpha01 bravo02 charlie03 delta04 echo05 foxtrot06 golf07 hotel08 india09 juliet10 kilo11 lima12 mike13 u01 u02 u03 u04 u05 u06 u07 u08 u09 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20 u21 u22 u23 u24 u25";
+    low_res := ct_zealot_check_candidate(active, "openagentsinc/psionic", "abcdef1234567", empty_anc, low_ov);
+    #assert low_res.verdict == CtZealotVerdict.Clean && low_res.matched_index == -1 && low_res.max_minhash_hits < 32 && low_res.candidate_ngrams > 10;
+
+    // 3. Planted Repo & Commit / Ancestry leaks
+    rp0 := ct_zealot_check_candidate(active, "git@github.com:harbor-framework/terminal-bench.git", "", empty_anc, "clean standalone text");
+    #assert rp0.verdict == CtZealotVerdict.RepoOverlap && rp0.matched_suite == CtZealotSuite.TerminalBench4_1_Dev && rp0.matched_index == 0;
+    rp1 := ct_zealot_check_candidate(active, "https://github.com/SymPy/SymPy/", "1234567", empty_anc, "clean standalone text");
+    #assert rp1.verdict == CtZealotVerdict.RepoOverlap && rp1.matched_suite == CtZealotSuite.SweBenchPro && rp1.matched_index == 1;
+
+    cm0 := ct_zealot_check_candidate(active, "fork/other", "4070d6cef5", empty_anc, "clean standalone text");
+    #assert cm0.verdict == CtZealotVerdict.CommitOverlap && cm0.matched_suite == CtZealotSuite.TerminalBench4_1_Vault && cm0.matched_index == 0;
+    cm1 := ct_zealot_check_candidate(active, "", "feedface112233445566", empty_anc, "clean standalone text");
+    #assert cm1.verdict == CtZealotVerdict.CommitOverlap && cm1.matched_suite == CtZealotSuite.SciCode && cm1.matched_index == 1;
+    anc0_list := [1] string.["4070d6cef5"];
+    cma0 := ct_zealot_check_candidate(active, "fork/other", "99887766", anc0_list[..], "clean standalone text");
+    #assert cma0.verdict == CtZealotVerdict.CommitOverlap && cma0.matched_suite == CtZealotSuite.TerminalBench4_1_Vault && cma0.matched_index == 0;
+    anc_list := [2] string.["11223344", "feedface11"];
+    cma := ct_zealot_check_candidate(active, "fork/other", "99887766", anc_list[..], "clean standalone text");
+    #assert cma.verdict == CtZealotVerdict.CommitOverlap && cma.matched_suite == CtZealotSuite.SciCode && cma.matched_index == 1;
+
+    // Clean unattributed, attributed, & 13-word (`ng == 1`) candidates
+    cl0 := ct_zealot_check_candidate(active, "", "", empty_anc, "completely unrelated coax compiler rmsnorm backward kernel test");
+    #assert cl0.verdict == CtZealotVerdict.Clean && cl0.matched_index == -1 && cl0.max_minhash_hits == 0 && cl0.candidate_ngrams == 0;
+    cl13 := ct_zealot_check_candidate(active, "", "", empty_anc, "u01 u02 u03 u04 u05 u06 u07 u08 u09 u10 u11 u12 u13");
+    #assert cl13.verdict == CtZealotVerdict.Clean && cl13.matched_index == -1 && cl13.candidate_ngrams == 1;
+
+    // InvalidInput paths fail closed with matched_index == -1 (including 1-char repo/commit)
+    inv_r1 := ct_zealot_check_candidate(active, "x", "", empty_anc, "x");
+    #assert inv_r1.verdict == CtZealotVerdict.InvalidInput && inv_r1.matched_index == -1;
+    inv_c1 := ct_zealot_check_candidate(active, "", "x", empty_anc, "x");
+    #assert inv_c1.verdict == CtZealotVerdict.InvalidInput && inv_c1.matched_index == -1;
+    bad_anc := [1] string.["bad_anc"];
+    inv_a1 := ct_zealot_check_candidate(active, "", "", bad_anc[..], "x");
+    #assert inv_a1.verdict == CtZealotVerdict.InvalidInput && inv_a1.matched_index == -1;
+    inv_e1 := ct_zealot_check_candidate(active, "", "", empty_anc, "");
+    #assert inv_e1.verdict == CtZealotVerdict.InvalidInput && inv_e1.matched_index == -1;
+
+    bad_led := active; bad_led.sha256_count = -1;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput && ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").matched_index == -1;
+    bad_led = active; bad_led.sha256_count = 5;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.minhash_count = -1;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.minhash_count = 5;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.repo_count = -1;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.repo_count = 5;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.commit_count = -1;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+    bad_led = active; bad_led.commit_count = 5;
+    #assert ct_zealot_check_candidate(bad_led, "", "", empty_anc, "x").verdict == CtZealotVerdict.InvalidInput;
+
+    // Registration error & exact capacity boundaries (including 13-word `ng == 1` doc)
+    #assert ct_zealot_register_document(bad_led, CtZealotSuite.OaEvals, "x").status == CtRegStatus.invalid_input;
+    #assert ct_zealot_register_document(active, CtZealotSuite.OaEvals, "").status == CtRegStatus.invalid_input;
+    #assert ct_zealot_register_repo(bad_led, CtZealotSuite.OaEvals, "a/b").status == CtRegStatus.invalid_input;
+    #assert ct_zealot_register_repo(active, CtZealotSuite.OaEvals, "bad").status == CtRegStatus.invalid_input;
+    #assert ct_zealot_register_commit(bad_led, CtZealotSuite.OaEvals, "1234567").status == CtRegStatus.invalid_input;
+    #assert ct_zealot_register_commit(active, CtZealotSuite.OaEvals, "bad").status == CtRegStatus.invalid_input;
+
+    s1: [1] CtSha256Entry; m1: [1] CtMinHashEntry; r1: [1] CtZealotRepoEntry; c1: [1] CtZealotCommitEntry;
+    tled := ct_zealot_open_ledger(s1[..], m1[..], r1[..], c1[..]);
+    doc13 := "n01 n02 n03 n04 n05 n06 n07 n08 n09 n10 n11 n12 n13";
+    tled = ct_zealot_register_document(tled, CtZealotSuite.OaEvals, doc13).ledger;
+    #assert tled.sha256_count == 1 && tled.minhash_count == 1;
+    // Exact `ng == 1` MinHash overlap (trailing space alters SHA-256 while preserving the single 13-gram!)
+    mh13 := ct_zealot_check_candidate(tled, "", "", empty_anc, "n01 n02 n03 n04 n05 n06 n07 n08 n09 n10 n11 n12 n13 ");
+    #assert mh13.verdict == CtZealotVerdict.MinHashJaccardOverlap && mh13.candidate_ngrams == 1 && mh13.max_minhash_hits == 64;
+    #assert ct_zealot_register_document(tled, CtZealotSuite.OaEvals, doc1).status == CtRegStatus.capacity;
+    s2: [2] CtSha256Entry; m2: [2] CtMinHashEntry;
+    tled2 := ct_zealot_open_ledger(s2[..], m2[..], r1[..], c1[..]);
+    tled2 = ct_zealot_register_document(tled2, CtZealotSuite.OaEvals, doc0).ledger;
+    tled2_ok := ct_zealot_register_document(tled2, CtZealotSuite.OaEvals, doc1);
+    #assert tled2_ok.status == CtRegStatus.ok && tled2_ok.ledger.sha256_count == 2 && tled2_ok.ledger.minhash_count == 2;
+    tled_mcap := ct_zealot_open_ledger(s2[..], m1[..], r1[..], c1[..]);
+    tled_mcap = ct_zealot_register_document(tled_mcap, CtZealotSuite.OaEvals, doc0).ledger;
+    #assert ct_zealot_register_document(tled_mcap, CtZealotSuite.OaEvals, doc1).status == CtRegStatus.capacity && tled_mcap.sha256_count == 1;
+    tled = ct_zealot_register_repo(tled, CtZealotSuite.SweBenchVerified, "a/b").ledger;
+    #assert ct_zealot_register_repo(tled, CtZealotSuite.OaEvals, "c/d").status == CtRegStatus.capacity;
+    tled = ct_zealot_register_commit(tled, CtZealotSuite.CyberGym, "1234567").ledger;
+    #assert ct_zealot_register_commit(tled, CtZealotSuite.OaEvals, "7654321").status == CtRegStatus.capacity;
+
+    // Signed receipt verification: check EVERY hashed byte & boundary!
+    hex_a: [64] u8;
+    hex_b: [64] u8;
+    #assert ct_zealot_sign_receipt(active, 1, 0, 0, hex_a[..]);
+    #assert ct_zealot_sign_receipt(active, 100, 4, 0, hex_a[..]);
+    #assert ct_zealot_sign_receipt(active, 100, 4, 0, hex_b[..]);
+    #assert cast(string) hex_a[..] == cast(string) hex_b[..];
+    // Independent byte-exact SHA-256 verification on empty ledger `ZLR1` header + zero-capacity register!
+    empty_led := ct_zealot_open_ledger(shas[0..<0], mhs[0..<0], repos[0..<0], commits[0..<0]);
+    #assert ct_zealot_register_document(empty_led, CtZealotSuite.OaEvals, "x").status == CtRegStatus.capacity;
+    #assert ct_zealot_sign_receipt(empty_led, 0x01020304, 0x00010203, 0, hex_b[..]);
+    want_hdr := [28] u8.['Z', 'L', 'R', '1', 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 4,3,2,1, 3,2,1,0];
+    want_hex: [64] u8;
+    _ = S_hex(S_hash(cast(string) want_hdr[..]), want_hex[..]);
+    #assert cast(string) hex_b[..] == cast(string) want_hex[..];
+
+    // Independent byte-exact SHA-256 verification on populated 4-table `tled` (`607` bytes total)!
+    tled.minhashes[0].suite = CtZealotSuite.SciCode;
+    #assert ct_zealot_sign_receipt(tled, 10, 2, 0, hex_b[..]);
+    stream607: [607] u8;
+    for z: 0..<607 { stream607[z] = 0; }
+    stream607[0] = 'Z'; stream607[1] = 'L'; stream607[2] = 'R'; stream607[3] = '1';
+    stream607[4] = 1; stream607[8] = 1; stream607[12] = 1; stream607[16] = 1; stream607[20] = 10; stream607[24] = 2;
+    p6 := 28;
+    stream607[p6] = cast(u8) tled.sha256s[0].suite; p6 += 1;
+    for k: 0..<32 { stream607[p6 + k] = tled.sha256s[0].digest[k]; } p6 += 32;
+    stream607[p6] = cast(u8) tled.minhashes[0].suite; stream607[p6 + 4] = cast(u8) tled.minhashes[0].ngram_count; p6 += 8;
+    for b: 0..<64 {
+        v64 := tled.minhashes[0].sig[b];
+        for kb: 0..<8 { stream607[p6 + kb] = cast(u8) ((v64 >> cast(u64)(8 * kb)) & 255); }
+        p6 += 8;
+    }
+    stream607[p6] = cast(u8) tled.repos[0].suite; stream607[p6 + 4] = 3; p6 += 8;
+    stream607[p6] = 'a'; stream607[p6 + 1] = '/'; stream607[p6 + 2] = 'b'; p6 += 3;
+    stream607[p6] = cast(u8) tled.commits[0].suite; stream607[p6 + 4] = 7; p6 += 8;
+    for k: 0..<7 { stream607[p6 + k] = ("1234567")[k]; } p6 += 7;
+    #assert p6 == 607;
+    _ = S_hex(S_hash(cast(string) stream607[..]), want_hex[..]);
+    #assert cast(string) hex_b[..] == cast(string) want_hex[..];
+
+    // Mutating any single field in `active` mutates `hex_b` vs `hex_a`!
+    m_led := active; m_led.sha256_count = 2;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.sha256s[0].suite = CtZealotSuite.OaEvals;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.sha256s[0].digest[0] ^= 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.minhash_count = 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.minhashes[0].suite = CtZealotSuite.OaEvals;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.minhashes[0].ngram_count += 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.minhashes[0].sig[0] ^= 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.repo_count = 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.repos[0].suite = CtZealotSuite.OaEvals;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.repos[0].slug[0] ^= 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.repos[0].slug_len = 3;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.repos[0].slug_len = 128;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]);
+    m_led = active; m_led.commit_count = 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.commits[0].suite = CtZealotSuite.OaEvals;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.commits[0].sha[0] ^= 1;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.commits[0].sha_len = 7;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]) && cast(string) hex_b[..] != cast(string) hex_a[..];
+    m_led = active; m_led.commits[0].sha_len = 40;
+    #assert ct_zealot_sign_receipt(m_led, 100, 4, 0, hex_b[..]);
+    #assert ct_zealot_sign_receipt(active, 101, 4, 0, hex_b[..]) && cast(string) hex_a[..] != cast(string) hex_b[..];
+    #assert ct_zealot_sign_receipt(active, 100, 0, 0, hex_b[..]) && cast(string) hex_a[..] != cast(string) hex_b[..];
+    #assert ct_zealot_sign_receipt(active, 100, 100, 0, hex_b[..]) && cast(string) hex_a[..] != cast(string) hex_b[..];
+    #assert !ct_zealot_sign_receipt(active, 100, 4, 1, hex_b[..]);
+    #assert !ct_zealot_sign_receipt(active, 100, 4, -1, hex_b[..]);
+    #assert !ct_zealot_sign_receipt(active, 0, 0, 0, hex_b[..]);
+    #assert !ct_zealot_sign_receipt(active, 10, -1, 0, hex_b[..]);
+    #assert !ct_zealot_sign_receipt(active, 10, 11, 0, hex_b[..]);
+    #assert !ct_zealot_sign_receipt(active, 10, 1, 0, hex_b[0..<63]);
+    #assert !ct_zealot_sign_receipt(bad_led, 10, 1, 0, hex_b[..]);
+
+    orig_rlen := active.repos[0].slug_len;
+    orig_clen := active.commits[0].sha_len;
+    mut_led := active; mut_led.repos[0].slug_len = 2;
+    #assert !ct_zealot_sign_receipt(mut_led, 10, 1, 0, hex_b[..]);
+    mut_led.repos[0].slug_len = 129;
+    #assert !ct_zealot_sign_receipt(mut_led, 10, 1, 0, hex_b[..]);
+    mut_led.repos[0].slug_len = orig_rlen;
+    mut_led.commits[0].sha_len = 6;
+    #assert !ct_zealot_sign_receipt(mut_led, 10, 1, 0, hex_b[..]);
+    mut_led.commits[0].sha_len = 41;
+    #assert !ct_zealot_sign_receipt(mut_led, 10, 1, 0, hex_b[..]);
+    mut_led.commits[0].sha_len = orig_clen;
 }

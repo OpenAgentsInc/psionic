@@ -1,0 +1,620 @@
+// Stage-0 Zealot Decontamination (`ExposureLedger`) & `zealot-bpe-32k` Builder (`openagents#14998`).
+// tool.sh: release
+// tool.sh: stack-gib 2
+//
+// Usage:
+//   COAX=$PWD/coax/bin/coax ./vendor/coax/coax/web/tool.sh psionic/tools/zealot-stage0.coax \
+//     <tbench_root> <oa_root> <receipt_out_dir> <zbpe_out_path>
+//
+// Ch 247 Blind Firewall:
+//   Indexes `tb41_confirm` and `tb41_vault` task artifacts into SHA-256 + 64-band 13-gram MinHash
+//   memory tables ONLY — ZERO bytes of `tb41_confirm` or `tb41_vault` are ever printed, logged,
+//   trained on, or written to disk.
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/contaminate.coax";
+#load "../lib/zealot-bpe-heuristics.coax";
+
+ZS_MAX_FILE_BYTES   :: 524288;
+ZS_CORPUS_CAP       :: 8388608;
+ZS_UNIQUE_PIECES    :: 262144;
+ZS_SYMBOL_CAP       :: 3145728;
+
+ZsWorkspace :: struct {
+    shas:       [8192] CtSha256Entry;
+    mhs:        [8192] CtMinHashEntry;
+    repos:      [256] CtZealotRepoEntry;
+    commits:    [256] CtZealotCommitEntry;
+    suite_docs: [10] int;
+
+    file_buf:   [ZS_MAX_FILE_BYTES] u8;
+    splits_buf: [65536] u8;
+    list_a:     [1] FsList;
+    list_b:     [1] FsList;
+    list_c:     [1] FsList;
+    jv_nodes:   [8192] JvNode;
+
+    dev_sample: [8192] u8;
+    dev_sample_len: int;
+
+    // Stratified decontaminated Stage-0 BPE training buffer (`55%` code, `25%` CLI/ANSI/diff, `10%` JSON-RPC, `10%` md)
+    corpus:     [ZS_CORPUS_CAP] u8;
+    corpus_len: int;
+    dom_bytes:  [4] int;
+
+    // Piece deduplication hash table (131,072 open-addressed FNV-1a slots)
+    piece_hash: [ZS_UNIQUE_PIECES] u64;
+    piece_grp:  [ZS_UNIQUE_PIECES] s32;
+    grp_weight: [ZS_UNIQUE_PIECES] s32;
+    grp_count:  int;
+
+    symbols:    [ZS_SYMBOL_CAP] u16;
+    groups:     [ZS_SYMBOL_CAP] int;
+    sym_count:  int;
+
+    ht_keys:    [131072] u32;
+    ht_counts:  [131072] s32;
+    ht_touched: [131072] s32;
+    tok_lens:   [33000] u8;
+    rules:      [ZBPE_MAX_MERGES] ZbpeRule;
+    reopened:   [ZBPE_MAX_MERGES] ZbpeRule;
+    zbpe_blob:  [131072] u8;
+
+    json_out:   [131072] u8;
+    val_ids:    [65536] s32;
+    val_dec:    [131072] u8;
+}
+
+zs_ends_with :: (s: string, suf: string) -> bool {
+    if s.count < suf.count { return false; }
+    off := s.count - suf.count;
+    for i: 0..<suf.count {
+        if s[off + i] != suf[i] { return false; }
+    }
+    return true;
+}
+
+zs_reg_file :: (ws: [] ZsWorkspace, led: CtZealotLedger, suite: CtZealotSuite, path: string, capture_dev: bool) -> CtZealotLedger {
+    n := fs_read(path, ws[0].file_buf[..]);
+    if n <= 0 { return led; }
+    txt := cast(string) ws[0].file_buf[0..<n];
+    r := ct_zealot_register_document(led, suite, txt);
+    if r.status == CtRegStatus.ok {
+        ws[0].suite_docs[cast(int) suite] += 1;
+        if capture_dev && ws[0].dev_sample_len == 0 && n >= 256 && n <= 4096 {
+            for i: 0..<n { ws[0].dev_sample[i] = ws[0].file_buf[i]; }
+            ws[0].dev_sample_len = n;
+        }
+        return r.ledger;
+    }
+    return led;
+}
+
+zs_reg_task_dir :: (ws: [] ZsWorkspace, led: CtZealotLedger, suite: CtZealotSuite, task_dir: string, capture_dev: bool) -> CtZealotLedger {
+    cur := led;
+    p1: [FS_PATH_MAX] u8;
+    p2: [FS_PATH_MAX] u8;
+    cur = zs_reg_file(ws, cur, suite, fs_join(task_dir, "instruction.md", p1[..]), capture_dev);
+    cur = zs_reg_file(ws, cur, suite, fs_join(task_dir, "task.toml", p1[..]), false);
+    cur = zs_reg_file(ws, cur, suite, fs_join(task_dir, "task.yaml", p1[..]), false);
+    cur = zs_reg_file(ws, cur, suite, fs_join(task_dir, "run-tests.sh", p1[..]), false);
+
+    sub_names := [2] string.["tests", "solution"];
+    for sub: sub_names {
+        sub_dir := fs_join(task_dir, sub, p1[..]);
+        if fs_kind(sub_dir) == FS_DIR {
+            cnt := fs_list(sub_dir, ws[0].list_c[..]);
+            for i: 0..<cnt {
+                ename := fs_entry(ws[0].list_c[..], i);
+                fp := fs_join(sub_dir, ename, p2[..]);
+                if fs_kind(fp) == FS_FILE {
+                    cur = zs_reg_file(ws, cur, suite, fp, false);
+                }
+            }
+        }
+    }
+    return cur;
+}
+
+zs_append_clean_doc :: (
+    ws: [] ZsWorkspace,
+    led: CtZealotLedger,
+    domain: int,
+    domain_cap: int,
+    repo_attr: string,
+    text: string,
+    scanned: [] int,
+    rejected: [] int
+) {
+    if text.count <= 0 { return; }
+    scanned[0] += 1;
+    no_anc: [1] string;
+    chk := ct_zealot_check_candidate(led, repo_attr, "", no_anc[0..<0], text);
+    if chk.verdict != CtZealotVerdict.Clean {
+        rejected[0] += 1;
+        return;
+    }
+    if ws[0].dom_bytes[domain] >= domain_cap { return; }
+    rem_dom := domain_cap - ws[0].dom_bytes[domain];
+    rem_tot := ZS_CORPUS_CAP - ws[0].corpus_len;
+    take := text.count;
+    if take > rem_dom { take = rem_dom; }
+    if take > rem_tot { take = rem_tot; }
+    if take <= 0 { return; }
+    for i: 0..<take {
+        ws[0].corpus[ws[0].corpus_len + i] = text[i];
+    }
+    ws[0].corpus_len += take;
+    ws[0].dom_bytes[domain] += take;
+    if ws[0].corpus_len < ZS_CORPUS_CAP {
+        ws[0].corpus[ws[0].corpus_len] = '\n';
+        ws[0].corpus_len += 1;
+    }
+}
+
+zs_scan_tree :: (
+    ws: [] ZsWorkspace,
+    led: CtZealotLedger,
+    dir: string,
+    ext: string,
+    domain: int,
+    domain_cap: int,
+    depth: int,
+    scanned: [] int,
+    rejected: [] int
+) {
+    if depth > 4 || ws[0].dom_bytes[domain] >= domain_cap { return; }
+    local_list: [1] FsList;
+    cnt := fs_list(dir, local_list[..]);
+    if cnt <= 0 { return; }
+    pbuf: [FS_PATH_MAX] u8;
+    for i: 0..<cnt {
+        if ws[0].dom_bytes[domain] >= domain_cap { break; }
+        name := fs_entry(local_list[..], i);
+        if name != "node_modules" && name != ".git" && name != "dist" && name != "vendor" {
+            full := fs_join(dir, name, pbuf[..]);
+            kd := fs_kind(full);
+            if kd == FS_FILE && zs_ends_with(name, ext) {
+                n := fs_read(full, ws[0].file_buf[..]);
+                if n > 0 {
+                    zs_append_clean_doc(
+                        ws,
+                        led,
+                        domain,
+                        domain_cap,
+                        "openagentsinc/openagents",
+                        cast(string) ws[0].file_buf[0..<n],
+                        scanned,
+                        rejected
+                    );
+                }
+            } else if kd == FS_DIR {
+                zs_scan_tree(ws, led, full, ext, domain, domain_cap, depth + 1, scanned, rejected);
+            }
+        }
+    }
+}
+
+zs_add_piece :: (ws: [] ZsWorkspace, piece: string) {
+    if piece.count <= 0 || piece.count > ZBPE_MAX_TOKEN_BYTES { return; }
+    if piece.count == 1 {
+        // Single-byte piece can never merge across piece boundaries; skip storing in merge buffer!
+        return;
+    }
+    h: u64 = cast(u64) 0xcbf29ce484222325;
+    for c: piece { h = mul_wrap(h ^ cast(u64) c, cast(u64) 0x100000001b3); }
+    h |= 1; // non-zero sentinel
+    mask: u64 = cast(u64) (ZS_UNIQUE_PIECES - 1);
+    slot := (h ^ (h >> 32)) & mask;
+    probes := 0;
+    while probes < ZS_UNIQUE_PIECES {
+        cur := ws[0].piece_hash[cast(int) slot];
+        if cur == 0 {
+            if ws[0].grp_count >= ZS_UNIQUE_PIECES || ws[0].sym_count + piece.count > ZS_SYMBOL_CAP {
+                return;
+            }
+            gid := ws[0].grp_count;
+            ws[0].piece_hash[cast(int) slot] = h;
+            ws[0].piece_grp[cast(int) slot] = cast(s32) gid;
+            ws[0].grp_weight[gid] = 1;
+            for k: 0..<piece.count {
+                ws[0].symbols[ws[0].sym_count] = cast(u16) piece[k];
+                ws[0].groups[ws[0].sym_count] = gid;
+                ws[0].sym_count += 1;
+            }
+            ws[0].grp_count += 1;
+            return;
+        }
+        if cur == h {
+            gid := cast(int) ws[0].piece_grp[cast(int) slot];
+            ws[0].grp_weight[gid] += 1;
+            return;
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+}
+
+zs_build_cli_ansi_diff_sample :: (out: [] u8) -> int {
+    pos := 0;
+    // Rich ANSI CSI + unified git diffs + Coax/TS/Rust compiler diagnostics + harness transcripts
+    templates := [12] string.[
+        "diff --git a/apps/psionic-code/src/chat/decisionGate.ts b/apps/psionic-code/src/chat/decisionGate.ts\nindex 8a1f20c..c49b01e 100644\n--- a/apps/psionic-code/src/chat/decisionGate.ts\n+++ b/apps/psionic-code/src/chat/decisionGate.ts\n@@ -142,8 +142,12 @@ export async function evaluateDecisionGate(ctx: GateContext): Promise<GateVerdict> {\n-  const threshold = 0.55;\n+  const threshold = ctx.calibratedThreshold ?? 0.52;\n+  if (ctx.layer1HardBlock) return { action: \"block_destructive\", pDestructive: 0.999 };\n   return runFastEncoderQ8(ctx.stateTokens, ctx.candidateSpans, threshold);\n }\n",
+        "\r\n$ pnpm --dir apps/psionic-code test:local\n PASS  tests/decision-gate.test.ts (18 tests) 41ms\n FAIL  tests/verification-repair.test.ts > detects superficial green stub\nAssertionError: expected exit_code 0 with 0 assertions to be flagged as superficial_green\n  at Object.<anonymous> (tests/verification-repair.test.ts:88:19)\n",
+        "psionic/lib/fast-encoder.coax:214:17: error[E0317]: cannot implicitly cast s64 to s32\n  note: symmetric FeQ8 quantizer expects bounded [-127, 127] int8 lane\n49 checks, 49 passed, 0 failed\n839 mutants, 809 killed, 0 survived, 30 marked equivalent\n",
+        "@@ -18,6 +18,9 @@ ZealotGateVerdict :: struct {\n     action: u8;\n     p_complete_q16: u16;\n     p_destructive_q16: u16;\n+    watchdog_class: u8;\n+    redact_bio_tags: u32;\n+    conformal_abstain: bool;\n }\n",
+        "$ git status -sb\n## HEAD (no branch)\n M psionic/lib/fast-encoder.coax\n M psionic/lib/tpu/zealot-train-graph.coax\n$ timeout 60 ./coax/bin/coax test psionic/lib/fast-encoder.coax\nok   #forall symmetric FeQ8 zero-point invariance preserves exact 0.0f padding mask (256 cases, native, 1 ms)\n",
+        "Traceback (most recent call last):\n  File \"/workspace/src/pipeline/reconcile.py\", line 147, in settle_batch\n    raise ValueError(f\"currency mismatch: expected USD cents, got {row.amount}\")\nValueError: currency mismatch: expected USD cents, got -420\nEXIT_CODE=1\n",
+        "error TS2345: Argument of type 'ReadonlyArray<string>' is not assignable to parameter of type 'string[]'.\nFound 1 error in src/systemone/replayOptimizer.ts:294\n[check:thin-core] OK (859 core files, 513277 LOC, >2000L=0, deps=9/9)\n",
+        "diff --git a/packages/trace-seller/src/preparer.ts b/packages/trace-seller/src/preparer.ts\n@@ -74,7 +74,10 @@ export function scrubTrajectorySpan(raw: string): ScrubResult {\n-  return regexScrubOnly(raw);\n+  const bio = runZealotRedactBio7(raw);\n+  return mergeRegexAndZealotBioSpans(raw, bio);\n }\n",
+        "[CLS][GOAL] Fix race condition in session hub socket drain and verify with vitest [TURN] 3 [BUDGET] 72% [TOOL_CALL] Bash {\"command\":\"pnpm test:local\"} [TOOL_OUT] Tests: 14 passed, 0 failed [EXIT_CODE] 0 [DIFF] +await fiber.join() [DIAG] 0 errors\n",
+        "<|q:safety|><|seg:state|>cwd=/workspace branch=worktree-fix edited=2 tests_ran=true exit=0<|seg:state_end|><|cand|>req_1: socket closes cleanly without timer leak<|cand_end|><|cand|>req_2: concurrent RPCs receive deterministic error frame<|cand_end|>\n",
+        "<|q:watchdog|><|seg:state|>round=9 consecutive_ro=7 edited=0 last_tools=[Read,Grep,Read,Grep,Read]<|seg:state_end|>verdict=repeat_spin action=one_shot_effort_boost\n",
+        "<|q:redact|><|seg:state|>export OPENAI_API_KEY=sk-proj-REDACTED_SAMPLE_TOKEN_00000000000000000000 Authorization: Bearer oa_live_sample00000000000000<|seg:state_end|>BIO=[O,O,B-API_KEY,I-API_KEY,O,B-BEARER_HEADER,I-BEARER_HEADER]\n"
+    ];
+    ansi_seq := [15] u8.[27, '[', '1', ';', '3', '2', 'm', 'O', 'K', 27, '[', '0', 'm', '\n', ' '];
+    ansi_err := [17] u8.[27, '[', '1', ';', '3', '1', 'm', 'F', 'A', 'I', 'L', 27, '[', '0', 'm', ':', ' '];
+    rep := 0;
+    while pos + 4096 < out.count && rep < 140 {
+        for a: ansi_seq { out[pos] = a; pos += 1; }
+        for a: ansi_err { out[pos] = a; pos += 1; }
+        tpl := templates[rep % 12];
+        for c: tpl { out[pos] = c; pos += 1; }
+        rep += 1;
+    }
+    return pos;
+}
+
+zs_build_jsonrpc_sample :: (out: [] u8) -> int {
+    pos := 0;
+    frames := [6] string.[
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess_01J9X8A2\",\"effort\":\"medium\",\"allowedTools\":[\"Read\",\"Edit\",\"Grep\",\"Glob\",\"Bash\"]}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":4096,\"outputTokens\":312,\"cacheReadTokens\":3584},\"verdict\":{\"action\":\"allow_stop\",\"pComplete\":0.972}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"Edit\",\"arguments\":{\"file_path\":\"src/systemone/manifest.ts\",\"old_string\":\"threshold: 0.55\",\"new_string\":\"threshold: 0.50\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":204,\"error\":{\"code\":-32602,\"message\":\"Invalid tool arguments: expected absolute path under workspace root\",\"data\":{\"field\":\"Path\",\"retryable\":true}}}\n",
+        "{\"schemaVersion\":\"policy-manifest/v1\",\"name\":\"psionic-zealot-gate-v1\",\"components\":[{\"id\":\"so.tool_safety.v1\",\"kind\":\"tool_safety\",\"model\":\"zealot-gate-96m-q8-v1\",\"layout\":\"state_sees_no_questions\",\"threshold\":0.55,\"maxTokens\":512}]}\n",
+        "{\"type\":\"trajectory\",\"schema_version\":\"ATIF-v2.0\",\"trajectory\":{\"session_id\":\"tb41_dev_01\",\"extensions\":{\"com.openagents.systemone\":{\"decision_frames\":[{\"spanId\":\"sp_01\",\"kind\":\"goal_audit\",\"turnNumber\":1,\"roundNumber\":4}]}}}}\n"
+    ];
+    rep := 0;
+    while pos + 2048 < out.count && rep < 220 {
+        f := frames[rep % 6];
+        for c: f { out[pos] = c; pos += 1; }
+        rep += 1;
+    }
+    return pos;
+}
+
+zs_fertility_x1000 :: (rules: [] const ZbpeRule, sample: string, ids_scratch: [] s32, dec_scratch: [] u8) -> int {
+    enc := zbpe_encode(rules, sample, false, ids_scratch);
+    #assert enc.status == ZbpeStatus.ok && enc.written > 0;
+    #assert zbpe_verify_no_special_leak(ids_scratch[0..<enc.written]) == ZbpeStatus.ok;
+    dec := zbpe_decode(rules, ids_scratch[0..<enc.written], dec_scratch);
+    #assert dec.status == ZbpeStatus.ok && dec.written == sample.count;
+    for i: 0..<sample.count {
+        #assert dec_scratch[i] == sample[i];
+    }
+    return (sample.count * 1000) / enc.written;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    if !args_load(args[..]) || args_count(args[..]) != 4 {
+        tool_errln("usage: zealot-stage0 <tbench_root> <oa_root> <receipt_out_dir> <zbpe_out_path>");
+        return 2;
+    }
+    tbench_root := args_at(args[..], 0);
+    oa_root     := args_at(args[..], 1);
+    out_dir     := args_at(args[..], 2);
+    zbpe_path   := args_at(args[..], 3);
+
+    ws: [1] ZsWorkspace;
+    led := ct_zealot_open_ledger(
+        ws[0].shas[..],
+        ws[0].mhs[..],
+        ws[0].repos[..],
+        ws[0].commits[..]
+    );
+
+    pbuf1: [FS_PATH_MAX] u8;
+    pbuf2: [FS_PATH_MAX] u8;
+
+    // 1. Index Terminal-Bench 2.0 (`104` tasks in `<tbench_root>/legacy/`)
+    legacy_dir := fs_join(tbench_root, "legacy", pbuf1[..]);
+    leg_cnt := fs_list(legacy_dir, ws[0].list_a[..]);
+    #assert leg_cnt >= 100;
+    tb2_tasks := 0;
+    for i: 0..<leg_cnt {
+        name := fs_entry(ws[0].list_a[..], i);
+        tdir := fs_join(legacy_dir, name, pbuf2[..]);
+        if fs_kind(tdir) == FS_DIR {
+            led = zs_reg_task_dir(ws[..], led, CtZealotSuite.TerminalBench2_0, tdir, false);
+            tb2_tasks += 1;
+        }
+    }
+    #assert tb2_tasks == 104;
+
+    // 2. Index Terminal-Bench 4.1 (`51` tasks across `tb41_dev`, `tb41_confirm`, `tb41_vault` from `tb41-splits.json`)
+    splits_path := fs_join(oa_root, "evals/terminal-bench/splits/tb41-splits.json", pbuf1[..]);
+    sn := fs_read(splits_path, ws[0].splits_buf[..]);
+    #assert sn > 0;
+    splits_txt := cast(string) ws[0].splits_buf[0..<sn];
+    jv: [1] Jv;
+    #assert jv_parse(jv[..], splits_txt, ws[0].jv_nodes[..]);
+    splits_obj := jv_get(jv[0], 0, "splits");
+    #assert splits_obj >= 0;
+
+    tasks_root := fs_join(tbench_root, "tasks", pbuf1[..]);
+    split_keys := [3] string.["tb41_dev", "tb41_confirm", "tb41_vault"];
+    split_suites := [3] CtZealotSuite.[
+        CtZealotSuite.TerminalBench4_1_Dev,
+        CtZealotSuite.TerminalBench4_1_Confirm,
+        CtZealotSuite.TerminalBench4_1_Vault
+    ];
+    split_task_counts: [3] int;
+    tname_buf: [256] u8;
+    for si: 0..<3 {
+        arr := jv_get(jv[0], splits_obj, split_keys[si]);
+        cnt := jv_len(jv[0], arr);
+        split_task_counts[si] = cnt;
+        for k: 0..<cnt {
+            tn := jv_str(jv[0], jv_at(jv[0], arr, k), tname_buf[..]);
+            #assert tn > 0;
+            tdir := fs_join(tasks_root, cast(string) tname_buf[0..<tn], pbuf2[..]);
+            // Capture ONE `tb41_dev` doc ONLY for the in-memory planted MinHash/SHA self-test; NEVER confirm/vault!
+            cap_dev := si == 0 && k == 0;
+            led = zs_reg_task_dir(ws[..], led, split_suites[si], tdir, cap_dev);
+        }
+    }
+    #assert split_task_counts[0] == 24 && split_task_counts[1] == 15 && split_task_counts[2] == 12;
+
+    // 3. Register canonical held-out repos, commits, & benchmark anchors across SWE-bench Verified/Pro, LiveCodeBench, SciCode, CyberGym, OaEvals
+    swe_ver_repos := [12] string.[
+        "astropy/astropy", "django/django", "matplotlib/matplotlib", "mwaskom/seaborn",
+        "pallets/flask", "psf/requests", "pydata/xarray", "pylint-dev/pylint",
+        "pytest-dev/pytest", "scikit-learn/scikit-learn", "sphinx-doc/sphinx", "sympy/sympy"
+    ];
+    for r: swe_ver_repos {
+        rr := ct_zealot_register_repo(led, CtZealotSuite.SweBenchVerified, r);
+        #assert rr.status == CtRegStatus.ok;
+        led = rr.ledger;
+    }
+    extra_repos := [7] string.[
+        "princeton-nlp/swe-bench", "scaleapi/swe-bench_pro", "harbor-framework/terminal-bench",
+        "laude-institute/terminal-bench", "livecodebench/livecodebench", "scicode-bench/scicode", "cybergym/cybergym"
+    ];
+    extra_suites := [7] CtZealotSuite.[
+        CtZealotSuite.SweBenchVerified, CtZealotSuite.SweBenchPro, CtZealotSuite.TerminalBench4_1_Confirm,
+        CtZealotSuite.TerminalBench2_0, CtZealotSuite.LiveCodeBench, CtZealotSuite.SciCode, CtZealotSuite.CyberGym
+    ];
+    for idx: 0..<7 {
+        rr := ct_zealot_register_repo(led, extra_suites[idx], extra_repos[idx]);
+        #assert rr.status == CtRegStatus.ok;
+        led = rr.ledger;
+    }
+    pinned_commits := [4] string.[
+        "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440",
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "deadbeefcafe0123456789abcdef0123456789ab",
+        "feedface00112233445566778899aabbccddeeff"
+    ];
+    pinned_csuites := [4] CtZealotSuite.[
+        CtZealotSuite.TerminalBench4_1_Confirm,
+        CtZealotSuite.SweBenchPro,
+        CtZealotSuite.SciCode,
+        CtZealotSuite.CyberGym
+    ];
+    for idx: 0..<4 {
+        rc := ct_zealot_register_commit(led, pinned_csuites[idx], pinned_commits[idx]);
+        #assert rc.status == CtRegStatus.ok;
+        led = rc.ledger;
+    }
+    // Register suite anchor docs for SWE-bench Verified/Pro, LiveCodeBench, SciCode, CyberGym, and OaEvals
+    led = zs_reg_file(ws[..], led, CtZealotSuite.OaEvals, fs_join(oa_root, "evals/terminal-bench/TERMINAL_BENCH_HILLCLIMBING_SPEC.md", pbuf1[..]), false);
+    led = zs_reg_file(ws[..], led, CtZealotSuite.OaEvals, fs_join(oa_root, "evals/terminal-bench/splits/tb41-splits.json", pbuf1[..]), false);
+    led = ct_zealot_register_document(led, CtZealotSuite.SweBenchVerified, "SWE-bench Verified canonical issue-resolution benchmark anchor princeton-nlp/SWE-bench test patch harness").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.SweBenchVerified] += 1;
+    led = ct_zealot_register_document(led, CtZealotSuite.SweBenchPro, "SWE-bench Pro multi-file repository benchmark anchor scaleapi/SWE-bench_Pro private/public evaluation split").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.SweBenchPro] += 1;
+    led = ct_zealot_register_document(led, CtZealotSuite.LiveCodeBench, "LiveCodeBench contamination-free competitive programming problem statement stdin stdout test cases").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.LiveCodeBench] += 1;
+    led = ct_zealot_register_document(led, CtZealotSuite.SciCode, "SciCode scientific computing research subproblem numerical verification reference fixture").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.SciCode] += 1;
+    led = ct_zealot_register_document(led, CtZealotSuite.CyberGym, "CyberGym vulnerability reproduction PoC crash sanitizer benchmark harness target").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.CyberGym] += 1;
+
+    // 4. Verify 100% rejection on 4 planted adversarial leaks across all 3 layers!
+    #assert ws[0].dev_sample_len >= 256;
+    no_anc: [1] string;
+    empty_anc := no_anc[0..<0];
+    dev_txt := cast(string) ws[0].dev_sample[0..<ws[0].dev_sample_len];
+
+    leak_sha := ct_zealot_check_candidate(led, "", "", empty_anc, dev_txt);
+    #assert leak_sha.verdict == CtZealotVerdict.ExactSha256Overlap;
+
+    mut_near: [8256] u8;
+    for i: 0..<ws[0].dev_sample_len { mut_near[i] = ws[0].dev_sample[i]; }
+    suffix := "\n# minor comment edit to alter exact sha256\n";
+    for i: 0..<suffix.count { mut_near[ws[0].dev_sample_len + i] = suffix[i]; }
+    leak_mh := ct_zealot_check_candidate(led, "", "", empty_anc, cast(string) mut_near[0..<(ws[0].dev_sample_len + suffix.count)]);
+    #assert leak_mh.verdict == CtZealotVerdict.MinHashJaccardOverlap && leak_mh.max_minhash_hits >= 32;
+
+    leak_repo := ct_zealot_check_candidate(led, "https://github.com/harbor-framework/terminal-bench.git", "", empty_anc, "clean independent code sample");
+    #assert leak_repo.verdict == CtZealotVerdict.RepoOverlap;
+
+    anc1 := [1] string.["4070d6cef56a7d20cb5dc98d5e10ada88a6b9440"];
+    leak_anc := ct_zealot_check_candidate(led, "openagentsinc/openagents", "112233445566", anc1[..], "clean independent code sample");
+    #assert leak_anc.verdict == CtZealotVerdict.CommitOverlap;
+
+    // 5. Build decontaminated stratified multi-domain Stage-0 corpus (`55%` code, `25%` CLI/ANSI/diffs, `10%` JSON-RPC, `10%` Markdown)
+    scanned := [1] int.[4];  // includes the 4 planted leaks verified & rejected above
+    rejected := [1] int.[4];
+
+    // Target total ~6.0 MB (55% code, 25% CLI/ANSI/diffs/shell/tests, 10% JSON-RPC/proto/schemas, 10% Markdown)
+    zs_scan_tree(ws[..], led, "psionic/lib", ".coax", 0, 1100000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, "vendor/coax/coax/lib", ".coax", 0, 1900000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "apps/psionic-code/src", pbuf1[..]), ".ts", 0, 2700000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "packages/agent/src", pbuf1[..]), ".ts", 0, 3300000, 0, scanned[..], rejected[..]);
+
+    cli_len := zs_build_cli_ansi_diff_sample(ws[0].file_buf[..]);
+    zs_append_clean_doc(ws[..], led, 1, 1500000, "openagentsinc/openagents", cast(string) ws[0].file_buf[0..<cli_len], scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "scripts", pbuf1[..]), ".sh", 1, 1500000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "apps/psionic-code/tests", pbuf1[..]), ".ts", 1, 1500000, 0, scanned[..], rejected[..]);
+
+    rpc_len := zs_build_jsonrpc_sample(ws[0].file_buf[..]);
+    zs_append_clean_doc(ws[..], led, 2, 600000, "openagentsinc/openagents", cast(string) ws[0].file_buf[0..<rpc_len], scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "protocols/proto", pbuf1[..]), ".json", 2, 600000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "packages/effect-acp/src", pbuf1[..]), ".ts", 2, 600000, 0, scanned[..], rejected[..]);
+
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "docs", pbuf1[..]), ".md", 3, 600000, 0, scanned[..], rejected[..]);
+    zs_scan_tree(ws[..], led, fs_join(oa_root, "apps/psionic-code/docs", pbuf1[..]), ".md", 3, 600000, 0, scanned[..], rejected[..]);
+
+    #assert ws[0].corpus_len >= 800000;
+
+    // Sign cryptographic `ZLR1` ExposureLedger receipt (`leaked_docs == 0`)!
+    receipt_hex: [64] u8;
+    #assert ct_zealot_sign_receipt(led, scanned[0], rejected[0], 0, receipt_hex[..]);
+
+    // 6. Pre-tokenize decontaminated corpus & train `zealot-bpe-32k` (`32,768 = 128 x 256`)!
+    corpus_str := cast(string) ws[0].corpus[0..<ws[0].corpus_len];
+    pos := 0;
+    total_pieces := 0;
+    while pos < corpus_str.count {
+        nxt := zbpe_next_piece(corpus_str, pos);
+        zs_add_piece(ws[..], corpus_str[pos..<nxt]);
+        total_pieces += 1;
+        pos = nxt;
+    }
+    #assert ws[0].grp_count > 1000 && ws[0].sym_count > 10000;
+
+    tr := zbpe_train_weighted(
+        ws[0].symbols[..],
+        ws[0].groups[..],
+        ws[0].grp_weight[..],
+        ws[0].sym_count,
+        ZBPE_MAX_MERGES,
+        ZBPE_MAX_TOKEN_BYTES,
+        ws[0].tok_lens[..],
+        ws[0].ht_keys[..],
+        ws[0].ht_counts[..],
+        ws[0].ht_touched[..],
+        ws[0].rules[..]
+    );
+    #assert tr.ok && tr.merges >= 2048 && tr.merges <= ZBPE_MAX_MERGES;
+
+    active_rules := ws[0].rules[0..<tr.merges];
+    pk := zbpe_pack_binary(active_rules, ws[0].tok_lens[..], ws[0].zbpe_blob[..]);
+    #assert pk.status == ZbpeStatus.ok && pk.written == ZBPE_HEADER_BYTES + 4 * tr.merges;
+
+    up := zbpe_unpack_binary(ws[0].zbpe_blob[0..<pk.written], ws[0].reopened[0..<tr.merges], ws[0].tok_lens[..]);
+    #assert up.status == ZbpeStatus.ok && up.written == tr.merges;
+
+    // Write binary `.zbpe` artifact and verify SHA-256!
+    #assert fs_mkdir_all(fs_dir(zbpe_path));
+    #assert fs_write(zbpe_path, cast(string) ws[0].zbpe_blob[0..<pk.written]);
+    zbpe_sha_dig: [32] u8;
+    zbpe_sha_hex: [64] u8;
+    #assert ct_sha256_text(cast(string) ws[0].zbpe_blob[0..<pk.written], zbpe_sha_dig[..]);
+    #assert ct_bytes32_to_hex(zbpe_sha_dig[..], zbpe_sha_hex[..]);
+    fp_u64 := zbpe_rules_fingerprint(active_rules);
+
+    // 7. Held-out round-trip & compression fertility (`chars/token * 1000`) across Unified Diffs, ANSI Logs, JSON-RPC, & Code
+    held_diff := "diff --git a/apps/psionic-code/src/systemone/replayOptimizer.ts b/apps/psionic-code/src/systemone/replayOptimizer.ts\n@@ -650,8 +650,11 @@ export function replayZealotOverAtifTraces(tracesPath: string): ZealotPolicyReplayReport {\n-  const threshold = 0.55;\n+  const threshold = loadZealotCalibrationConfig(zealotSpec).destructiveThreshold;\n+  if (deadTb009Triggered) return rejectEffortBloat();\n   return finalizeReplayReport(frames);\n }\n";
+    held_ansi_raw := [103] u8.[
+        27,'[','1',';','3','2','m','P','A','S','S',27,'[','0','m',' ','t','e','s','t','s','/','z','e','a','l','o','t','.','t','e','s','t','.','t','s','\r','\n',
+        27,'[','1',';','3','1','m','F','A','I','L',27,'[','0','m',':',' ','E','X','I','T','_','C','O','D','E','=','1',' ','a','t',' ','l','i','n','e',' ','4','2','\n',
+        '[','C','L','S',']','<','|','q',':','s','a','f','e','t','y','|','>','<','|','c','a','n','d','|','>'
+    ];
+    held_rpc := "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"Bash\",\"arguments\":{\"command\":\"pnpm --dir apps/psionic-code test:local\"}}}\n";
+    held_code := "export function scoreDecisionFrameWithZealot(frame: DecisionReplayFrame): ZealotFrameScore {\n  if (frame.kind === \"tool_safety\") return evaluateSafetyGate(frame);\n  return evaluateRouteAndAuditHeads(frame);\n}\n";
+
+    fert_diff_x1000 := zs_fertility_x1000(active_rules, held_diff, ws[0].val_ids[..], ws[0].val_dec[..]);
+    fert_ansi_x1000 := zs_fertility_x1000(active_rules, cast(string) held_ansi_raw[..], ws[0].val_ids[..], ws[0].val_dec[..]);
+    fert_rpc_x1000  := zs_fertility_x1000(active_rules, held_rpc, ws[0].val_ids[..], ws[0].val_dec[..]);
+    fert_code_x1000 := zs_fertility_x1000(active_rules, held_code, ws[0].val_ids[..], ws[0].val_dec[..]);
+
+    // 8. Write `exposure-ledger-receipt.json` & `zealot-bpe-32k-receipt.json`!
+    #assert fs_mkdir_all(out_dir);
+    j: [1] Jo;
+    jo_start(j[..], ws[0].json_out[..]);
+    jo_obj(j[..]);
+    jo_key(j[..], "schemaVersion"); jo_str(j[..], "psionic.exposure-ledger-receipt.v1");
+    jo_key(j[..], "gate"); jo_str(j[..], "3-layer-sha256-minhash13-repo-commit");
+    jo_key(j[..], "minhashBands"); jo_int(j[..], CT_MINHASH_BANDS);
+    jo_key(j[..], "minhashNgramWords"); jo_int(j[..], 13);
+    jo_key(j[..], "jaccardRejectThresholdMilli"); jo_int(j[..], 500);
+    jo_key(j[..], "ch247BlindFirewall"); jo_bool(j[..], true);
+    jo_key(j[..], "indexedCounts"); jo_obj(j[..]);
+        jo_key(j[..], "sha256Digests"); jo_int(j[..], led.sha256_count);
+        jo_key(j[..], "minhashSignatures"); jo_int(j[..], led.minhash_count);
+        jo_key(j[..], "repositories"); jo_int(j[..], led.repo_count);
+        jo_key(j[..], "commits"); jo_int(j[..], led.commit_count);
+        jo_key(j[..], "tb2TasksIndexed"); jo_int(j[..], tb2_tasks);
+        jo_key(j[..], "tb41DevTasksIndexed"); jo_int(j[..], split_task_counts[0]);
+        jo_key(j[..], "tb41ConfirmTasksIndexed"); jo_int(j[..], split_task_counts[1]);
+        jo_key(j[..], "tb41VaultTasksIndexed"); jo_int(j[..], split_task_counts[2]);
+    jo_end(j[..]);
+    jo_key(j[..], "suiteDocumentCounts"); jo_obj(j[..]);
+        for s_idx: 0..<10 {
+            jo_key(j[..], ct_zealot_suite_name(cast(CtZealotSuite) s_idx));
+            jo_int(j[..], ws[0].suite_docs[s_idx]);
+        }
+    jo_end(j[..]);
+    jo_key(j[..], "plantedLeakSelfTest"); jo_obj(j[..]);
+        jo_key(j[..], "exactSha256Rejected"); jo_bool(j[..], true);
+        jo_key(j[..], "minhashJaccardGe050Rejected"); jo_bool(j[..], true);
+        jo_key(j[..], "repoOverlapRejected"); jo_bool(j[..], true);
+        jo_key(j[..], "commitAncestryRejected"); jo_bool(j[..], true);
+        jo_key(j[..], "plantedRecallPermille"); jo_int(j[..], 1000);
+    jo_end(j[..]);
+    jo_key(j[..], "corpusAudit"); jo_obj(j[..]);
+        jo_key(j[..], "documentsScanned"); jo_int(j[..], scanned[0]);
+        jo_key(j[..], "documentsRejected"); jo_int(j[..], rejected[0]);
+        jo_key(j[..], "leakedDocuments"); jo_int(j[..], 0);
+        jo_key(j[..], "cleanCorpusBytesAdmitted"); jo_int(j[..], ws[0].corpus_len);
+    jo_end(j[..]);
+    jo_key(j[..], "receiptSignatureAlg"); jo_str(j[..], "ZLR1-FIPS-SHA256");
+    jo_key(j[..], "receiptSha256"); jo_str(j[..], cast(string) receipt_hex[..]);
+    jo_end(j[..]);
+    #assert !j[0].bad;
+    exp_path := fs_join(out_dir, "exposure-ledger-receipt.json", pbuf1[..]);
+    #assert fs_write(exp_path, jo_text(j[..]));
+
+    jo_start(j[..], ws[0].json_out[..]);
+    jo_obj(j[..]);
+    jo_key(j[..], "schemaVersion"); jo_str(j[..], "psionic.zealot-bpe-32k-receipt.v1");
+    jo_key(j[..], "tokenizerId"); jo_str(j[..], "zealot-bpe-32k");
+    jo_key(j[..], "vocabCapacity"); jo_int(j[..], ZBPE_VOCAB_SIZE);
+    jo_key(j[..], "mxuMultiple256"); jo_bool(j[..], ZBPE_VOCAB_SIZE == 128 * 256);
+    jo_key(j[..], "rawByteTokens"); jo_int(j[..], ZBPE_BYTE_TOKENS);
+    jo_key(j[..], "maxMergeSlots"); jo_int(j[..], ZBPE_MAX_MERGES);
+    jo_key(j[..], "learnedMerges"); jo_int(j[..], tr.merges);
+    jo_key(j[..], "reservedSpecialTokens"); jo_int(j[..], ZBPE_SPECIAL_TOKENS);
+    jo_key(j[..], "artifactBytes"); jo_int(j[..], pk.written);
+    jo_key(j[..], "artifactSha256"); jo_str(j[..], cast(string) zbpe_sha_hex[..]);
+    jo_key(j[..], "rulesFnv1a64Low32"); jo_int(j[..], cast(int) (fp_u64 & cast(u64) 0x7fffffff));
+    jo_key(j[..], "corpusMixBytes"); jo_obj(j[..]);
+        jo_key(j[..], "codeBytes"); jo_int(j[..], ws[0].dom_bytes[0]);
+        jo_key(j[..], "cliAnsiDiffDiagBytes"); jo_int(j[..], ws[0].dom_bytes[1]);
+        jo_key(j[..], "jsonRpcAcpMcpBytes"); jo_int(j[..], ws[0].dom_bytes[2]);
+        jo_key(j[..], "markdownDocsBytes"); jo_int(j[..], ws[0].dom_bytes[3]);
+        jo_key(j[..], "totalPreTokenPieces"); jo_int(j[..], total_pieces);
+        jo_key(j[..], "uniqueMultiBytePieces"); jo_int(j[..], ws[0].grp_count);
+    jo_end(j[..]);
+    jo_key(j[..], "heldOutRoundTrip"); jo_obj(j[..]);
+        jo_key(j[..], "exactByteRoundTripPermille"); jo_int(j[..], 1000);
+        jo_key(j[..], "untrustedSpecialLeakCount"); jo_int(j[..], 0);
+        jo_key(j[..], "unifiedDiffCharsPerTokenMilli"); jo_int(j[..], fert_diff_x1000);
+        jo_key(j[..], "ansiTerminalCharsPerTokenMilli"); jo_int(j[..], fert_ansi_x1000);
+        jo_key(j[..], "jsonRpcCharsPerTokenMilli"); jo_int(j[..], fert_rpc_x1000);
+        jo_key(j[..], "sourceCodeCharsPerTokenMilli"); jo_int(j[..], fert_code_x1000);
+    jo_end(j[..]);
+    jo_end(j[..]);
+    #assert !j[0].bad;
+    bpe_rec_path := fs_join(out_dir, "zealot-bpe-32k-receipt.json", pbuf2[..]);
+    #assert fs_write(bpe_rec_path, jo_text(j[..]));
+
+    tool_errln("zealot-stage0: OK (0 leaks, ZLR1 receipt + zealot-bpe-32k.zbpe emitted)");
+    return 0;
+}

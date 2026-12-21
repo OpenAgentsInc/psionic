@@ -1,0 +1,321 @@
+// Companion greedy/hash-histogram BPE pair selector for `zealot-bpe.coax`
+// (follows `psionic/INVARIANTS.md` §2783 companion-module split alongside `bpe-train-heuristics.coax`).
+// Loads `#authority;` `zealot-bpe.coax` and validates every emitted merge table through
+// `#authority` `zbpe_validate_rules` and `zbpe_pack_binary`.
+#load "zealot-bpe.coax";
+
+ZbpeTrainRule :: struct {
+    left: u16;
+    right: u16;
+}
+
+ZbpeTrainSummary :: struct {
+    ok: bool;
+    merges: int;
+    remaining: int;
+}
+
+zbpe_train_greedy :: (
+    symbols: [] u16,
+    groups: [] int,
+    symbol_count: int,
+    max_merges: int,
+    max_token_bytes: int,
+    token_lengths: [] u8,
+    out_rules: [] ZbpeTrainRule
+) -> ZbpeTrainSummary #effects(all) {
+    if symbol_count < 0 || max_merges < 0 || max_merges > 32480 {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    if symbols.count < symbol_count || groups.count < symbol_count ||
+       out_rules.count < max_merges || token_lengths.count < 256 + max_merges {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    for b: 0..<256 { token_lengths[b] = 1; }
+    for i: 0..<symbol_count {
+        if cast(int) symbols[i] >= 256 {
+            return ZbpeTrainSummary.{ok = false};
+        }
+    }
+
+    n := symbol_count;
+    learned := 0;
+    while learned < max_merges && n >= 2 {
+        best_freq := 1;
+        best_l: u16 = 0;
+        best_r: u16 = 0;
+        for i: 0..<(n - 1) {
+            if groups[i] == groups[i + 1] {
+                cand_l := symbols[i];
+                cand_r := symbols[i + 1];
+                merged_len := cast(int) token_lengths[cast(int) cand_l] + cast(int) token_lengths[cast(int) cand_r];
+                if merged_len <= max_token_bytes {
+                    freq := 1;
+                    for j: (i + 1)..<(n - 1) {
+                        if groups[j] == groups[j + 1] && symbols[j] == cand_l && symbols[j + 1] == cand_r {
+                            freq += 1;
+                        }
+                    }
+                    better := freq > best_freq;
+                    if !better && freq == best_freq && best_freq >= 2 {
+                        better = cand_l < best_l || (cand_l == best_l && cand_r < best_r);
+                    }
+                    if better {
+                        best_freq = freq;
+                        best_l = cand_l;
+                        best_r = cand_r;
+                    }
+                }
+            }
+        }
+        if best_freq < 2 { break; }
+        new_id := cast(u16) (256 + learned);
+        token_lengths[cast(int) new_id] = token_lengths[cast(int) best_l] + token_lengths[cast(int) best_r];
+        out_rules[learned] = ZbpeTrainRule.{left = best_l, right = best_r};
+        learned += 1;
+
+        w := 0;
+        k := 0;
+        while k < n {
+            if k + 1 < n && groups[k] == groups[k + 1] && symbols[k] == best_l && symbols[k + 1] == best_r {
+                symbols[w] = new_id;
+                groups[w] = groups[k];
+                k += 2;
+            } else {
+                symbols[w] = symbols[k];
+                groups[w] = groups[k];
+                k += 1;
+            }
+            w += 1;
+        }
+        n = w;
+    }
+    return ZbpeTrainSummary.{ok = true, merges = learned, remaining = n};
+}
+
+// Fast open-addressed hash-table trainer for full `32,480`-merge Stage-0 runs on multi-MB corpora.
+// Uses a 65,536-slot open-addressed pair frequency table per merge pass (`O(N + H)` instead of `O(N^2)`).
+zbpe_train_fast :: (
+    symbols: [] u16,
+    groups: [] int,
+    symbol_count: int,
+    max_merges: int,
+    max_token_bytes: int,
+    token_lengths: [] u8,
+    ht_keys: [] u32,
+    ht_counts: [] s32,
+    out_rules: [] ZbpeTrainRule
+) -> ZbpeTrainSummary #effects(all) {
+    if symbol_count < 0 || max_merges < 0 || max_merges > 32480 {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    if symbols.count < symbol_count || groups.count < symbol_count ||
+       out_rules.count < max_merges || token_lengths.count < 256 + max_merges ||
+       ht_keys.count < 65536 || ht_counts.count < 65536 {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    for b: 0..<256 { token_lengths[b] = 1; }
+    for i: 0..<symbol_count {
+        if cast(int) symbols[i] >= 256 {
+            return ZbpeTrainSummary.{ok = false};
+        }
+    }
+
+    n := symbol_count;
+    learned := 0;
+    mask: u32 = 65535;
+    while learned < max_merges && n >= 2 {
+        for s: 0..<65536 { ht_counts[s] = 0; }
+        best_freq: s32 = 1;
+        best_l: u16 = 0;
+        best_r: u16 = 0;
+        for i: 0..<(n - 1) {
+            if groups[i] == groups[i + 1] {
+                cl := symbols[i];
+                cr := symbols[i + 1];
+                mlen := cast(int) token_lengths[cast(int) cl] + cast(int) token_lengths[cast(int) cr];
+                if mlen <= max_token_bytes {
+                    key := (cast(u32) cl << 16) | cast(u32) cr;
+                    slot := mul_wrap(key, cast(u32) 2654435761) & mask;
+                    probes := 0;
+                    freq: s32 = 0;
+                    while probes < 65536 {
+                        c := ht_counts[cast(int) slot];
+                        if c == 0 {
+                            ht_keys[cast(int) slot] = key;
+                            ht_counts[cast(int) slot] = 1;
+                            freq = 1;
+                            break;
+                        }
+                        if ht_keys[cast(int) slot] == key {
+                            freq = c + 1;
+                            ht_counts[cast(int) slot] = freq;
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                        probes += 1;
+                    }
+                    better := freq > best_freq;
+                    if !better && freq == best_freq && best_freq >= 2 {
+                        better = cl < best_l || (cl == best_l && cr < best_r);
+                    }
+                    if better {
+                        best_freq = freq;
+                        best_l = cl;
+                        best_r = cr;
+                    }
+                }
+            }
+        }
+        if best_freq < 2 { break; }
+        new_id := cast(u16) (256 + learned);
+        token_lengths[cast(int) new_id] = token_lengths[cast(int) best_l] + token_lengths[cast(int) best_r];
+        out_rules[learned] = ZbpeTrainRule.{left = best_l, right = best_r};
+        learned += 1;
+
+        w := 0;
+        k := 0;
+        while k < n {
+            if k + 1 < n && groups[k] == groups[k + 1] && symbols[k] == best_l && symbols[k + 1] == best_r {
+                symbols[w] = new_id;
+                groups[w] = groups[k];
+                k += 2;
+            } else {
+                symbols[w] = symbols[k];
+                groups[w] = groups[k];
+                k += 1;
+            }
+            w += 1;
+        }
+        n = w;
+    }
+    return ZbpeTrainSummary.{ok = true, merges = learned, remaining = n};
+}
+
+// Fast weighted unique-piece BPE trainer for full `32,480`-merge Stage-0 runs on multi-MB corpora.
+// Deduplicated pieces carry `group_weights[groups[i]]` multiplicity and sparse `ht_touched` reset (`< 1s`).
+zbpe_train_weighted :: (
+    symbols: [] u16,
+    groups: [] int,
+    group_weights: [] s32,
+    symbol_count: int,
+    max_merges: int,
+    max_token_bytes: int,
+    token_lengths: [] u8,
+    ht_keys: [] u32,
+    ht_counts: [] s32,
+    ht_touched: [] s32,
+    out_rules: [] ZbpeRule
+) -> ZbpeTrainSummary #effects(all) {
+    if symbol_count < 0 || max_merges < 0 || max_merges > 32480 {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    if symbols.count < symbol_count || groups.count < symbol_count ||
+       out_rules.count < max_merges || token_lengths.count < 256 + max_merges ||
+       ht_keys.count < 131072 || ht_counts.count < 131072 || ht_touched.count < 131072 {
+        return ZbpeTrainSummary.{ok = false};
+    }
+    for b: 0..<256 { token_lengths[b] = 1; }
+    for s: 0..<131072 { ht_counts[s] = 0; }
+    for i: 0..<symbol_count {
+        if cast(int) symbols[i] >= 256 || groups[i] < 0 || groups[i] >= group_weights.count {
+            return ZbpeTrainSummary.{ok = false};
+        }
+    }
+
+    n := symbol_count;
+    learned := 0;
+    mask: u32 = 131071;
+    while learned < max_merges && n >= 2 {
+        touched_n := 0;
+        best_freq: s32 = 1;
+        best_l: u16 = 0;
+        best_r: u16 = 0;
+        for i: 0..<(n - 1) {
+            g := groups[i];
+            if g == groups[i + 1] {
+                wgt := group_weights[g];
+                cl := symbols[i];
+                cr := symbols[i + 1];
+                mlen := cast(int) token_lengths[cast(int) cl] + cast(int) token_lengths[cast(int) cr];
+                if wgt > 0 && mlen <= max_token_bytes {
+                    key := (cast(u32) cl << 16) | cast(u32) cr;
+                    slot := mul_wrap(key ^ (key >> 16), cast(u32) 2654435761) & mask;
+                    probes := 0;
+                    freq: s32 = 0;
+                    while probes < 131072 {
+                        c := ht_counts[cast(int) slot];
+                        if c == 0 {
+                            ht_keys[cast(int) slot] = key;
+                            ht_counts[cast(int) slot] = wgt;
+                            if touched_n < 131072 {
+                                ht_touched[touched_n] = cast(s32) slot;
+                                touched_n += 1;
+                            }
+                            freq = wgt;
+                            break;
+                        }
+                        if ht_keys[cast(int) slot] == key {
+                            freq = c + wgt;
+                            ht_counts[cast(int) slot] = freq;
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                        probes += 1;
+                    }
+                    better := freq > best_freq;
+                    if !better && freq == best_freq && best_freq >= 2 {
+                        better = cl < best_l || (cl == best_l && cr < best_r);
+                    }
+                    if better {
+                        best_freq = freq;
+                        best_l = cl;
+                        best_r = cr;
+                    }
+                }
+            }
+        }
+        for t: 0..<touched_n {
+            ht_counts[cast(int) ht_touched[t]] = 0;
+        }
+        if best_freq < 2 { break; }
+        new_id := cast(u16) (256 + learned);
+        token_lengths[cast(int) new_id] = token_lengths[cast(int) best_l] + token_lengths[cast(int) best_r];
+        out_rules[learned] = ZbpeRule.{left = best_l, right = best_r};
+        learned += 1;
+
+        w := 0;
+        k := 0;
+        while k < n {
+            if k + 1 < n && groups[k] == groups[k + 1] && symbols[k] == best_l && symbols[k + 1] == best_r {
+                symbols[w] = new_id;
+                groups[w] = groups[k];
+                k += 2;
+            } else {
+                symbols[w] = symbols[k];
+                groups[w] = groups[k];
+                k += 1;
+            }
+            w += 1;
+        }
+        n = w;
+    }
+    return ZbpeTrainSummary.{ok = true, merges = learned, remaining = n};
+}
+
+// Test byte-fixture expander: translates `^` -> 27 (`ESC`), `\x01` (`$`) -> 127 (`DEL`), `|` -> 255.
+zbpe_test_ansi :: (tpl: string, out: [] u8) -> string #effects(all) {
+    for i: 0..<tpl.count {
+        b := tpl[i];
+        if b == '^' {
+            out[i] = 27;
+        } else if b == '$' {
+            out[i] = 127;
+        } else if b == '|' {
+            out[i] = 255;
+        } else {
+            out[i] = b;
+        }
+    }
+    return cast(string) out[0..<tpl.count];
+}
