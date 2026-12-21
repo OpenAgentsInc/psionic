@@ -1183,7 +1183,7 @@ static PcStatus ds_pf_bg_body(PcStream st, void *raw) {
 
         if (gl->has_engram) {
             size_t row_b    = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
-            size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+            size_t slot_off = ds_engram_slot_off(eng, l);
             int64_t total_rows = (int64_t)c_len * 24;
             DsGpuArg dargs[5] = {
                 dsg_arg_int(total_rows), dsg_arg_int(cfg->engram_qtype),
@@ -1399,13 +1399,10 @@ DsStatus ds_engine_prefill(DsEngine *eng,
     const char *no_pf_g = getenv("DS_NO_PREFILL_GRAPH");
     DsCudaGraphSidecar *sc = ds_cuda_find_sidecar(eng);
 
-    int engram_lo = 0, engram_hi = 0, any_tp_ep = 0;
+    int engram_cnt = 0, any_tp_ep = 0;
     for (int l = 0; l < cfg->layers; l++) {
         if (eng->layers[l].tp_ep_active) any_tp_ep = 1;
-        if (eng->layers[l].has_engram) {
-            if (l < 10) engram_lo++;
-            else engram_hi++;
-        }
+        if (eng->layers[l].has_engram) engram_cnt++;
     }
     int skip_would_activate = 0;
     if (enable_prompt_skip && eng->seq_len == 0) {
@@ -1426,7 +1423,7 @@ DsStatus ds_engine_prefill(DsEngine *eng,
                   cfg->role != DS_ROLE_PREFILL_L20 && cfg->role != DS_ROLE_PP_STAGE &&
                   eng->has_embed && eng->has_readout &&
                   eng->layer_start == 0 && eng->layer_end == cfg->layers &&
-                  engram_lo <= 1 && engram_hi <= 1 && n_tokens >= 8) ? 1 : 0;
+                  engram_cnt <= 4 && n_tokens >= 8) ? 1 : 0;
     if (!can_bg) {
         return ds_core_engine_prefill(eng, token_ids, n_tokens, enable_prompt_skip, out_last_logits);
     }
@@ -1451,6 +1448,9 @@ DsStatus ds_engine_prefill(DsEngine *eng,
         int start_pos = eng->seq_len;
         if (c_len > cfg->max_chunk) c_len = cfg->max_chunk;
         last_chunk_len = c_len;
+        if (c_off_tok > 0 && eng->pin_engram_pkt) {
+            if (dsg_sync(eng->stream) != DS_OK) return DS_ERR_DEVICE;
+        }
 
         if (dsg_upload(eng->tok_ids_buf, 0, token_ids + c_off_tok,
                        (size_t)c_len * sizeof(int32_t), eng->stream) != DS_OK) {

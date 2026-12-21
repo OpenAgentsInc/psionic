@@ -1197,7 +1197,7 @@ DsStatus ds_engine_zero_zdr(DsEngine *eng) {
         dsg_zero_buf(eng->attn_scores_work_buf, mc * (size_t)c->q_heads * max_attend * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->attn_out_buf, mc * (size_t)c->q_heads * (size_t)c->head_dim * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->branch_buf, mc * dim * sizeof(float), eng->stream) != DS_OK ||
-        dsg_zero_buf(eng->engram_pkt_buf, mc * 24u * 264u, eng->stream) != DS_OK ||
+        dsg_zero_buf(eng->engram_pkt_buf, 4u * mc * 24u * 264u, eng->stream) != DS_OK ||
         dsg_zero_buf(eng->engram_rows_f32_buf, mc * 6144u * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->engram_kv_buf, mc * 5u * dim * sizeof(float), eng->stream) != DS_OK ||
         dsg_zero_buf(eng->shared_g_buf, mc * (size_t)c->shared_inter * sizeof(float), eng->stream) != DS_OK ||
@@ -1254,7 +1254,7 @@ DsStatus ds_engine_zero_zdr(DsEngine *eng) {
     ds_host_secure_zero(eng->h_disp_wt, max_disp * sizeof(float));
     ds_host_secure_zero(eng->h_disp_slot, max_disp * sizeof(int32_t));
     ds_host_secure_zero(eng->h_tok_map, max_disp * sizeof(int32_t));
-    ds_host_secure_zero(eng->h_engram_pkt, mc * 24u * 264u);
+    ds_host_secure_zero(eng->h_engram_pkt, 4u * mc * 24u * 264u);
     ds_host_secure_zero(eng->h_pp_engram_rows, mc * 24u * sizeof(int32_t));
     if (eng->h_cpu_norm) ds_host_secure_zero(eng->h_cpu_norm, mc * dim * sizeof(float));
     if (eng->h_cpu_part) ds_host_secure_zero(eng->h_cpu_part, max_disp * dim * sizeof(float));
@@ -1931,7 +1931,7 @@ DsStatus ds_engine_open(
             ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->attn_out_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->branch_buf) != DS_OK ||
             ds_alloc_tracked(eng, 16u, 0, &eng->step_pos_buf) != DS_OK ||
-            ds_alloc_tracked(eng, 2u * mc * 24u * 264u, 0, &eng->engram_pkt_buf) != DS_OK ||
+            ds_alloc_tracked(eng, 4u * mc * 24u * 264u, 0, &eng->engram_pkt_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 6144u * sizeof(float), 0, &eng->engram_rows_f32_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * 5u * dim * sizeof(float), 0, &eng->engram_kv_buf) != DS_OK ||
             ds_alloc_tracked(eng, mc * (size_t)cfg->shared_inter * sizeof(float), 0, &eng->shared_g_buf) != DS_OK ||
@@ -1980,7 +1980,7 @@ DsStatus ds_engine_open(
         if (eng->h_miss_w_cap < 64u) eng->h_miss_w_cap = 64u;
         eng->h_miss_w  = (uint8_t *)dsg_host_alloc(eng->h_miss_w_cap, &eng->pin_miss_w);
         eng->h_miss_sc = (uint8_t *)dsg_host_alloc(64u, &eng->pin_miss_sc);
-        eng->h_engram_pkt = (uint8_t *)dsg_host_alloc(2u * mc * 24u * 264u, &eng->pin_engram_pkt);
+        eng->h_engram_pkt = (uint8_t *)dsg_host_alloc(4u * mc * 24u * 264u, &eng->pin_engram_pkt);
         eng->h_step_pos = (int32_t *)dsg_host_alloc(512u, &eng->pin_step_pos);
         eng->h_pp_engram_rows = (int32_t *)calloc(mc * 24u, sizeof(int32_t));
         eng->h_cpu_norm = (float *)dsg_host_alloc(mc * dim * sizeof(float), &eng->pin_cpu_norm);
@@ -2233,6 +2233,14 @@ static void ds_compute_engram_rows24_span(
     }
 }
 
+static inline size_t ds_engram_slot_off(const DsEngine *eng, int l) {
+    size_t ord = 0u;
+    for (int el = 0; el < l && el < eng->cfg.layers; el++) {
+        if (eng->layers[el].has_engram) ord++;
+    }
+    return (ord % 4u) * (size_t)eng->cfg.max_chunk * 24u * 264u;
+}
+
 static DsStatus ds_upload_engram_packet_for_layer(
     DsEngine *eng,
     int l,
@@ -2245,7 +2253,7 @@ static DsStatus ds_upload_engram_packet_for_layer(
     const DsModelConfig *cfg = &eng->cfg;
     DsGpuLayer *gl = &eng->layers[l];
     size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
-    size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+    size_t slot_off = ds_engram_slot_off(eng, l);
     int32_t local_rows[64 * 24];
     const int32_t *rows_ptr = gl->override_engram_rows24;
     int t, b;
@@ -3270,7 +3278,7 @@ static DsStatus ds_run_layer_span_ex(
     /* 1. Optional Host-Mmap 24-Row Engram Gather + Decode + Signed-Sqrt 4-Stream Gate! */
     if (gl->has_engram) {
         size_t row_b = (cfg->engram_qtype == DS_QT_Q6_K) ? 210u : 264u;
-        size_t slot_off = ((l >= 10) ? 1u : 0u) * (size_t)cfg->max_chunk * 24u * 264u;
+        size_t slot_off = ds_engram_slot_off(eng, l);
         {
             int64_t total_rows = (int64_t)n_sub * 24;
             DsGpuArg args[5];
@@ -3806,7 +3814,12 @@ static DsStatus ds_run_layers_fast(
     int *n_used_decode
 ) {
     const DsModelConfig *cfg = &eng->cfg;
-    int can_graph = (dsg_supports_graph_capture() && eng->all_layers_vram && n_tokens >= 1 && n_tokens <= DS_MAX_SPEC_TOK) ? 1 : 0;
+    int engram_cnt = 0;
+    for (int el = eng->layer_start; el < eng->layer_end; el++) {
+        if (eng->layers[el].has_engram) engram_cnt++;
+    }
+    int can_graph = (dsg_supports_graph_capture() && eng->all_layers_vram && engram_cnt <= 4 &&
+                     n_tokens >= 1 && n_tokens <= DS_MAX_SPEC_TOK) ? 1 : 0;
     int l;
     DsStatus st;
 
@@ -4120,6 +4133,10 @@ DsStatus ds_engine_prefill(
         int l;
         if (c_len > cfg->max_chunk) c_len = cfg->max_chunk;
         last_chunk_len = c_len;
+        if (c_off_tok > 0 && eng->pin_engram_pkt) {
+            st = dsg_sync(eng->stream);
+            if (st != DS_OK) return st;
+        }
 
         st = dsg_upload(eng->tok_ids_buf, 0, token_ids + c_off_tok, (size_t)c_len * sizeof(int32_t), eng->stream);
         if (st != DS_OK) return st;

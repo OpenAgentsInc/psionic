@@ -53,11 +53,13 @@ else
   [[ "${SANITIZE:-1}" == "1" ]] && san_flags=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
   export ASAN_OPTIONS="protect_shadow_gap=0:detect_leaks=0"
   export LD_LIBRARY_PATH="/run/opengl-driver/lib:${LD_LIBRARY_PATH:-}"
-  ${CC:-cc} -std=c11 -O3 -Wall -Wextra -Werror "${san_flags[@]}" \
+  ${CC:-cc} -std=c11 -O3 -fopenmp -Wall -Wextra -Werror "${san_flags[@]}" \
     -Ipsionic/platform -I"$out_dir/build/obj" \
     psionic/tests/deepseek_gpu_test.c \
     "$out_dir/build/obj/deepseek-cuda.o" \
     "$out_dir/build/obj/deepseek-ds5-coax.o" \
+    "$out_dir/build/obj/cuda-breakable-graph.o" \
+    "$out_dir/build/obj/cuda-cc-worker.o" \
     "$out_dir/build/obj/cuda-host.o" \
     -ldl -lm -lpthread \
     -o "$out_dir/build/deepseek_gpu_test"
@@ -282,8 +284,12 @@ while b"data: " not in buf:
     buf += chunk
 sock.close()
 
-# Query /health — single-threaded accept loop guarantees abort completed before /health is served!
+# Query /health once the non-blocking health probe sees in_flight_requests == 0 (s.gpu_mu released)
+abort_deadline = time.monotonic() + 5.0
 st, h = get_json("/health")
+while h.get("in_flight_requests", 0) > 0 and time.monotonic() < abort_deadline:
+    time.sleep(0.01)
+    st, h = get_json("/health")
 assert st == 200
 assert h["prefix_cache_hits"] >= 1, f"expected prefix_cache_hits >= 1, got {h}"
 assert h["aborted_requests"] >= 1, f"expected aborted_requests >= 1, got {h}"
