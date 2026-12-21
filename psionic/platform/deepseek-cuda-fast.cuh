@@ -1242,26 +1242,36 @@ static __device__ __forceinline__ void ds_fast_indexer_score_grouped(
     }
     __syncthreads();
 
-    uint16_t *w_kv = sh_kv + sg * 128;
-    int row_stride = n_chunks * 8;
-    for (int row = chunk * 8 + sg; row < max_vis; row += row_stride) {
-        if (lane < 16) {
-            int j0 = lane << 3;
-            size_t at = (size_t)row * 128u + (size_t)j0;
-            uint32_t pw = __ldg(reinterpret_cast<const uint32_t *>(key_data + (at >> 1)));
-            float sc = ds_fast_ue8m0(__ldg(&key_scales[at >> 5]));
-            float u[8];
-            ds_fp4x8_decode(pw, sc, u);
+    __shared__ uint16_t sh_kv4[4 * 8 * 128];
+    (void)sh_kv;
+    uint16_t *w_kv0 = sh_kv4 + sg * 512;
+    uint16_t *w_kv1 = w_kv0 + 128;
+    uint16_t *w_kv2 = w_kv0 + 256;
+    uint16_t *w_kv3 = w_kv0 + 384;
+    int row_stride4 = n_chunks * 32;
+    for (int row0 = chunk * 32 + sg * 4; row0 < max_vis; row0 += row_stride4) {
+        if (row0 + 3 < max_vis) {
+            int sub_r = lane >> 4;
+            int j0    = (lane & 15) << 3;
             #pragma unroll
-            for (int m = 0; m < 8; m++) w_kv[j0 + m] = ds_fast_f32_to_bf16(u[m]);
-        }
-        __syncwarp();
-        for (int qi = 0; qi < nq; qi++) {
-            int vis_q = (pos0 + q0 + qi + 1) / ratio;
-            if (row < vis_q) {
+            for (int pair = 0; pair < 2; pair++) {
+                int r_idx = pair * 2 + sub_r;
+                size_t at = (size_t)(row0 + r_idx) * 128u + (size_t)j0;
+                uint32_t pw = __ldg(reinterpret_cast<const uint32_t *>(key_data + (at >> 1)));
+                float sc = ds_fast_ue8m0(__ldg(&key_scales[at >> 5]));
+                float u[8];
+                ds_fp4x8_decode(pw, sc, u);
+                uint16_t *dst_kv = w_kv0 + r_idx * 128 + j0;
+                #pragma unroll
+                for (int m = 0; m < 8; m++) dst_kv[m] = ds_fast_f32_to_bf16(u[m]);
+            }
+            __syncwarp();
+            for (int qi = 0; qi < nq; qi++) {
+                int vis_q = (pos0 + q0 + qi + 1) / ratio;
+                if (row0 >= vis_q) continue;
                 const uint32_t *qp = sh_q_fp4 + qi * 512 + lane * 16;
-                const uint8_t *qs = sh_qsc + qi * 128 + lane * 4;
-                float sum = 0.0f;
+                const uint8_t  *qs = sh_qsc + qi * 128 + lane * 4;
+                float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
                 for (int c8 = 0; c8 < 16; c8++) {
                     float qsc = ds_fast_ue8m0(qs[c8 >> 2]);
                     float qu[8];
@@ -1269,17 +1279,68 @@ static __device__ __forceinline__ void ds_fast_indexer_score_grouped(
                     int jb = c8 << 3;
                     #pragma unroll
                     for (int m = 0; m < 8; m++) {
-                        sum += ds_fast_bf16_round_f32(qu[m]) * ds_fast_bf16_to_f32(w_kv[jb + m]);
+                        float qf = ds_fast_bf16_round_f32(qu[m]);
+                        sum0 += qf * ds_fast_bf16_to_f32(w_kv0[jb + m]);
+                        sum1 += qf * ds_fast_bf16_to_f32(w_kv1[jb + m]);
+                        sum2 += qf * ds_fast_bf16_to_f32(w_kv2[jb + m]);
+                        sum3 += qf * ds_fast_bf16_to_f32(w_kv3[jb + m]);
                     }
                 }
-                float dot_bf = ds_fast_bf16_round_f32(sum);
-                float pos_dot = (dot_bf > 0.0f) ? dot_bf : 0.0f;
-                float prod_bf = ds_fast_bf16_round_f32(pos_dot * ds_fast_bf16_to_f32(sh_iw[qi * 32 + lane]));
-                float tot = ds_warp_sum(prod_bf);
-                if (lane == 0) scores_out[(size_t)(q0 + qi) * (size_t)comp_cap + (size_t)row] = ds_fast_bf16_round_f32(tot);
+                float w_scale = ds_fast_bf16_to_f32(sh_iw[qi * 32 + lane]);
+                size_t out_b  = (size_t)(q0 + qi) * (size_t)comp_cap + (size_t)row0;
+                float sums[4] = { sum0, sum1, sum2, sum3 };
+                #pragma unroll
+                for (int r_idx = 0; r_idx < 4; r_idx++) {
+                    if (row0 + r_idx < vis_q) {
+                        float dot_bf = ds_fast_bf16_round_f32(sums[r_idx]);
+                        float pos_dot = (dot_bf > 0.0f) ? dot_bf : 0.0f;
+                        float prod_bf = ds_fast_bf16_round_f32(pos_dot * w_scale);
+                        float tot = ds_warp_sum(prod_bf);
+                        if (lane == 0) scores_out[out_b + (size_t)r_idx] = ds_fast_bf16_round_f32(tot);
+                    }
+                }
             }
+            __syncwarp();
+            continue;
         }
-        __syncwarp();
+        for (int r_idx = 0; r_idx < 4 && row0 + r_idx < max_vis; r_idx++) {
+            int row = row0 + r_idx;
+            if (lane < 16) {
+                int j0 = lane << 3;
+                size_t at = (size_t)row * 128u + (size_t)j0;
+                uint32_t pw = __ldg(reinterpret_cast<const uint32_t *>(key_data + (at >> 1)));
+                float sc = ds_fast_ue8m0(__ldg(&key_scales[at >> 5]));
+                float u[8];
+                ds_fp4x8_decode(pw, sc, u);
+                #pragma unroll
+                for (int m = 0; m < 8; m++) w_kv0[j0 + m] = ds_fast_f32_to_bf16(u[m]);
+            }
+            __syncwarp();
+            for (int qi = 0; qi < nq; qi++) {
+                int vis_q = (pos0 + q0 + qi + 1) / ratio;
+                if (row < vis_q) {
+                    const uint32_t *qp = sh_q_fp4 + qi * 512 + lane * 16;
+                    const uint8_t *qs = sh_qsc + qi * 128 + lane * 4;
+                    float sum = 0.0f;
+                    for (int c8 = 0; c8 < 16; c8++) {
+                        float qsc = ds_fast_ue8m0(qs[c8 >> 2]);
+                        float qu[8];
+                        ds_fp4x8_decode(qp[c8], qsc, qu);
+                        int jb = c8 << 3;
+                        #pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            sum += ds_fast_bf16_round_f32(qu[m]) * ds_fast_bf16_to_f32(w_kv0[jb + m]);
+                        }
+                    }
+                    float dot_bf = ds_fast_bf16_round_f32(sum);
+                    float pos_dot = (dot_bf > 0.0f) ? dot_bf : 0.0f;
+                    float prod_bf = ds_fast_bf16_round_f32(pos_dot * ds_fast_bf16_to_f32(sh_iw[qi * 32 + lane]));
+                    float tot = ds_warp_sum(prod_bf);
+                    if (lane == 0) scores_out[(size_t)(q0 + qi) * (size_t)comp_cap + (size_t)row] = ds_fast_bf16_round_f32(tot);
+                }
+            }
+            __syncwarp();
+        }
     }
 }
 
@@ -1786,6 +1847,7 @@ extern "C" __global__ OA_LB(256, 4) void ds_cuda_ring_reduce_scatter_bf16(
     if ((int64_t)blockIdx.x >= coax_items) return;
     int W = (int)l_world_size;
     int r = (int)l_rank;
+    int mode = (int)(l_step_round_bf16 & 255);
     size_t n_el = (size_t)l_n_elems;
     if (W < 1 || r < 0 || r >= W || n_el == 0u) return;
     const uint64_t *ptrs = reinterpret_cast<const uint64_t *>(l_peer_ptrs.data);
@@ -1801,7 +1863,7 @@ extern "C" __global__ OA_LB(256, 4) void ds_cuda_ring_reduce_scatter_bf16(
             uint16_t acc_bf[8] = {0,0,0,0,0,0,0,0};
             float acc_f[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
             for (int s = 0; s < W; s++) {
-                int peer = (r + 1 + s) % W;
+                int peer = (mode == 2) ? (int)(((uint64_t)l_step_round_bf16 >> (8 + 4 * s)) & 15u) : ((r + 1 + s) % W);
                 const uint16_t *sp = reinterpret_cast<const uint16_t *>(ptrs[peer]) + base;
                 uint4 wv = *reinterpret_cast<const uint4 *>(sp);
                 uint16_t pv[8] = {
@@ -1812,14 +1874,14 @@ extern "C" __global__ OA_LB(256, 4) void ds_cuda_ring_reduce_scatter_bf16(
                 };
                 #pragma unroll
                 for (int k = 0; k < 8; k++) {
-                    if (l_step_round_bf16 != 0) {
+                    if (mode != 0) {
                         acc_bf[k] = (s == 0) ? pv[k] : ds_fast_f32_to_bf16(ds_fast_bf16_to_f32(acc_bf[k]) + ds_fast_bf16_to_f32(pv[k]));
                     } else {
                         acc_f[k] += ds_fast_bf16_to_f32(pv[k]);
                     }
                 }
             }
-            if (l_step_round_bf16 == 0) {
+            if (mode == 0) {
                 #pragma unroll
                 for (int k = 0; k < 8; k++) acc_bf[k] = ds_fast_f32_to_bf16(acc_f[k]);
             }
@@ -1835,10 +1897,10 @@ extern "C" __global__ OA_LB(256, 4) void ds_cuda_ring_reduce_scatter_bf16(
     }
 
     for (size_t i = tid_all; i < n_el; i += stride) {
-        if (l_step_round_bf16 != 0) {
+        if (mode != 0) {
             uint16_t acc = 0u;
             for (int s = 0; s < W; s++) {
-                int peer = (r + 1 + s) % W;
+                int peer = (mode == 2) ? (int)(((uint64_t)l_step_round_bf16 >> (8 + 4 * s)) & 15u) : ((r + 1 + s) % W);
                 const uint16_t *sp = reinterpret_cast<const uint16_t *>(ptrs[peer]);
                 uint16_t pv = sp[slice_off + i];
                 acc = (s == 0) ? pv : ds_fast_f32_to_bf16(ds_fast_bf16_to_f32(acc) + ds_fast_bf16_to_f32(pv));

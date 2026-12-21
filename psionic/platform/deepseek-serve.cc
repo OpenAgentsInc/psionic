@@ -1310,6 +1310,8 @@ DsStatus ds_engine_configure_moe_tp_ep(
     const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc
 );
 void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint64_t *out_ep);
+void ds_engine_set_ep_switch_tokens(DsEngine *eng, int ep_switch_tokens);
+void ds_set_1271_bench_mode(int disable_grouped_idx, int disable_grouped_woa);
 DsStatus ds_verify_ring_reduce_scatter_parity(
     int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
     void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
@@ -1321,6 +1323,7 @@ DsStatus ds_engine_verify_startup_ring_parity(
     DsRingParityResult *out_res
 );
 DsStatus ds_engine_self_test_1271_gpu(DsEngine *eng);
+DsStatus ds_engine_bench_1271_micro(DsEngine *eng, int reps);
 DsStatus ds_engine_eval_moe_ffn_sublayer(
     DsEngine *eng, int layer_idx, const float *sub_in_f32, int n_tok, float *branch_out_f32
 );
@@ -1420,6 +1423,9 @@ extern "C" DsStatus ds_cuda_verify_post_close_and_bg_cap(
     const DsEngine *eng_ref, uint64_t prev_ref_rpp, uint64_t prev_ref_fin,
     const DsModelConfig *cfg, const DsModelWeights *weights,
     const void *kernel_image, size_t kernel_image_bytes
+);
+extern "C" DsStatus ds_cuda_multigpu_ring_parity_and_bench(
+    const void *kernel_image, size_t kernel_image_bytes, int run_bench
 );
 #endif
 
@@ -1709,8 +1715,484 @@ static int ds_run_self_test_1271(const uint8_t *kern_data, size_t kern_len) {
         }
     }
 
+#if !defined(__APPLE__)
+    if (ds_cuda_multigpu_ring_parity_and_bench(kern_data, kern_len, 0) != DS_OK) {
+        fprintf(stderr, "self-test-1271: live multi-GPU NVLink+NCCL ring parity failed: %s\n", ds_last_error());
+        return 1;
+    }
+#endif
+
     printf("SELF_TEST_1271_OK backend=%s grouped_indexer=0ulp strided_wo_a=0ulp tp_ep=ok ring_probe=ok\n",
            ds_backend_name());
+    fflush(stdout);
+    return 0;
+}
+
+static double ds_median_vec(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    return (n & 1u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+}
+
+static int ds_run_bench_1271(const uint8_t *kern_data, size_t kern_len) {
+    const int reps = 7;
+    size_t vram_total = 0;
+    int is_unified = 0;
+    (void)ds_query_device_vram_bytes(&vram_total, &is_unified);
+    size_t vram_free = ds_gpu_vram_free_bytes();
+    size_t eff_vram = (vram_free > 0) ? vram_free : vram_total;
+    bool full_1214 = (!is_unified && eff_vram >= (size_t)26ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    printf("BENCH_1271_START backend=%s vram_free_gib=%.2f full_1214_shapes=%d reps=%d\n",
+           ds_backend_name(), (double)eff_vram / (1024.0 * 1024.0 * 1024.0), full_1214 ? 1 : 0, reps);
+    fflush(stdout);
+
+    /* 1. Microbenchmarks A (Grouped Verify Indexer) & B (Strided Token-Major `wo_a`) on full 1214 shapes. */
+    {
+        DsSmokeArena micro_arena;
+        micro_arena.init(1024, DS_ROLE_COLOCATED, 1024);
+        DsEngine *eng_m = NULL;
+        if (ds_engine_open(&micro_arena.cfg, &micro_arena.w, kern_data, kern_len, &eng_m) != DS_OK) {
+            fprintf(stderr, "bench-1271: micro engine open failed: %s\n", ds_last_error());
+            return 1;
+        }
+        DsStatus mst = ds_engine_bench_1271_micro(eng_m, reps);
+        ds_engine_close(eng_m);
+        if (mst != DS_OK) {
+            fprintf(stderr, "bench-1271: micro benchmark failed: %s\n", ds_last_error());
+            return 1;
+        }
+    }
+
+    /* 2. Bench 1271-C: Adaptive TP <-> EP MoE Dispatch (`W=4` shard derived losslessly from EP MXFP4). */
+    {
+        DsModelConfig mcfg;
+        ds_default_v41_1214_topology(&mcfg);
+        mcfg.layers = 2;
+        mcfg.layer_start = 0;
+        mcfg.layer_end = 2;
+        mcfg.dim = full_1214 ? 5120 : 1024;
+        mcfg.q_heads = full_1214 ? 64 : 8;
+        mcfg.head_dim = full_1214 ? 512 : 128;
+        mcfg.q_lora_rank = 0;
+        mcfg.has_kv_norm = 0;
+        mcfg.o_groups = 0;
+        mcfg.o_lora_rank = 0;
+        mcfg.idx_uses_qrn = 0;
+        mcfg.use_shared_idx_owners = 0;
+        mcfg.n_experts = full_1214 ? 384 : 32;
+        mcfg.top_k = 6;
+        mcfg.inter = full_1214 ? 2304 : 512;
+        mcfg.shared_inter = mcfg.inter;
+        mcfg.vocab = 1024;
+        mcfg.max_seq = 512;
+        mcfg.max_chunk = 64;
+        mcfg.vram_slots_per_layer = mcfg.n_experts;
+        for (int i = 0; i < DS_MAX_LAYERS; i++) { mcfg.ratios[i] = 0; mcfg.kv_owner_of_layer[i] = -1; mcfg.index_owner_of_layer[i] = -1; }
+        for (int i = 0; i < DS_ENGRAM_LAYERS; i++) mcfg.engram_layers[i] = -1;
+
+        size_t q8_dim_rb = ds_quant_row_bytes(DS_QT_Q8_0, mcfg.dim);
+        size_t max_cols  = (size_t)(mcfg.q_heads * mcfg.head_dim > mcfg.inter ? mcfg.q_heads * mcfg.head_dim : mcfg.inter);
+        if ((size_t)mcfg.dim > max_cols) max_cols = (size_t)mcfg.dim;
+        size_t max_rows  = (size_t)(mcfg.q_heads * mcfg.head_dim > mcfg.dim ? mcfg.q_heads * mcfg.head_dim : mcfg.dim);
+        if ((size_t)mcfg.inter > max_rows) max_rows = (size_t)mcfg.inter;
+        size_t q8_wide_rb = ds_quant_row_bytes(DS_QT_Q8_0, (int)max_cols);
+        std::vector<uint8_t> trunk_q8(max_rows * q8_wide_rb, 0);
+        std::vector<uint8_t> embed_q8((size_t)mcfg.vocab * q8_dim_rb, 0);
+        std::vector<uint16_t> norm_bf16((size_t)mcfg.dim, ds_f32_to_bf16_host(1.0f));
+        std::vector<float> hc_fn(24u * 4u * (size_t)mcfg.dim, 0.001f);
+        std::vector<float> hc_scale = { 0.05f, 0.05f, 0.05f };
+        std::vector<float> hc_base(24u, 0.0f);
+        std::vector<float> sink_f32((size_t)mcfg.q_heads, -0.5f);
+        std::vector<uint16_t> router_bf16((size_t)mcfg.n_experts * (size_t)mcfg.dim);
+        for (size_t i = 0; i < router_bf16.size(); i++) {
+            router_bf16[i] = ds_f32_to_bf16_host(0.25f * sinf((float)(i + 5u) * 0.13f));
+        }
+        std::vector<float> router_bias((size_t)mcfg.n_experts, 0.0f);
+
+        size_t w1_b = (size_t)mcfg.inter * (size_t)(mcfg.dim / 2);
+        size_t w2_b = (size_t)mcfg.dim * (size_t)(mcfg.inter / 2);
+        size_t estride = 2u * w1_b + w2_b;
+        size_t w1_s = (size_t)mcfg.inter * (size_t)(mcfg.dim / 32);
+        size_t w2_s = (size_t)mcfg.dim * (size_t)(mcfg.inter / 32);
+        size_t sstride = 2u * w1_s + w2_s;
+        std::vector<uint8_t> exp_w((size_t)mcfg.n_experts * estride, 0x5au);
+        std::vector<uint8_t> exp_s((size_t)mcfg.n_experts * sstride, 124u);
+
+        DsModelWeights mw;
+        memset(&mw, 0, sizeof(mw));
+        mw.embed = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+        mw.final_norm_bf16 = norm_bf16.data();
+        mw.lm_head = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+        for (int l = 0; l < mcfg.layers; l++) {
+            DsLayerWeights &lw = mw.layers[l];
+            lw.hc_attn_fn = hc_fn.data(); lw.hc_attn_scale = hc_scale.data(); lw.hc_attn_base = hc_base.data();
+            lw.hc_ffn_fn  = hc_fn.data(); lw.hc_ffn_scale  = hc_scale.data(); lw.hc_ffn_base  = hc_base.data();
+            lw.attn_norm_bf16 = norm_bf16.data();
+            lw.wq  = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.wkv = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.wo  = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.attn_sink_f32 = sink_f32.data();
+            lw.ffn_norm_bf16 = norm_bf16.data();
+            lw.shared_w1 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.shared_w3 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.shared_w2 = { DS_QT_Q8_0, trunk_q8.data(), trunk_q8.size(), NULL, 0 };
+            lw.has_moe = (l == 1) ? 1 : 0;
+            if (lw.has_moe) {
+                lw.router_gate = { DS_QT_BF16, router_bf16.data(), router_bf16.size() * 2u, NULL, 0 };
+                lw.router_bias_f32 = router_bias.data();
+                lw.qtype_routed_gu = DS_QT_FP4_UE8M0;
+                lw.qtype_routed_dn = DS_QT_FP4_UE8M0;
+                lw.expert_stride_bytes = estride;
+                lw.expert_scale_stride = sstride;
+                lw.w3_byte_off = w1_b; lw.w3_scale_off = w1_s;
+                lw.w2_byte_off = 2u * w1_b; lw.w2_scale_off = 2u * w1_s;
+                lw.host_experts_w = exp_w.data();
+                lw.host_experts_sc = exp_s.data();
+            }
+        }
+
+        const int W = 4, ep_per = mcfg.n_experts / W;
+        const uint8_t *ep_w[4], *ep_s[4];
+        for (int r = 0; r < W; r++) {
+            ep_w[r] = exp_w.data() + (size_t)(r * ep_per) * estride;
+            ep_s[r] = exp_s.data() + (size_t)(r * ep_per) * sstride;
+        }
+        DsEngine *eng_moe = NULL;
+        if (ds_engine_open(&mcfg, &mw, kern_data, kern_len, &eng_moe) != DS_OK ||
+            ds_engine_configure_moe_tp_ep(eng_moe, 1, W, 0, 8, ep_w, ep_s) != DS_OK) {
+            fprintf(stderr, "bench-1271: MoE TP/EP engine init failed: %s\n", ds_last_error());
+            ds_engine_close(eng_moe);
+            return 1;
+        }
+
+        printf("\n=== [Bench 1271-C] Adaptive TP<->EP MoE Sublayer (`dim=%d, inter=%d, experts=%d, top_k=%d, W=4`) ===\n",
+               mcfg.dim, mcfg.inter, mcfg.n_experts, mcfg.top_k);
+        printf("n_sub | adaptive_pick | ep_only_us | tp_only_us | adaptive_us | vs_ep_only | vs_tp_only\n");
+        printf("------+---------------+------------+------------+-------------+------------+-----------\n");
+
+        std::vector<float> sub_in(64u * (size_t)mcfg.dim);
+        std::vector<float> br_out(64u * (size_t)mcfg.dim, 0.0f);
+        for (size_t i = 0; i < sub_in.size(); i++) sub_in[i] = 0.4f * sinf((float)((i % 2039u) + 3u) * 0.031f);
+
+        const int batch_nts[6] = { 1, 4, 8, 16, 32, 64 };
+        for (int bi = 0; bi < 6; bi++) {
+            int nt = batch_nts[bi];
+            int iters = (nt <= 8) ? 20 : 10;
+            std::vector<double> v_ep, v_tp, v_ad;
+            for (int wv = -1; wv < reps; wv++) {
+                ds_engine_set_ep_switch_tokens(eng_moe, 0); /* EP-only */
+                double t0 = ds_mono_ms() * 1e3;
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_engine_eval_moe_ffn_sublayer(eng_moe, 1, sub_in.data(), nt, br_out.data());
+                }
+                double dt_ep = (ds_mono_ms() * 1e3 - t0) / (double)iters;
+
+                ds_engine_set_ep_switch_tokens(eng_moe, 1024); /* TP-only */
+                t0 = ds_mono_ms() * 1e3;
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_engine_eval_moe_ffn_sublayer(eng_moe, 1, sub_in.data(), nt, br_out.data());
+                }
+                double dt_tp = (ds_mono_ms() * 1e3 - t0) / (double)iters;
+
+                ds_engine_set_ep_switch_tokens(eng_moe, 8); /* Adaptive (TP <= 8, EP > 8) */
+                t0 = ds_mono_ms() * 1e3;
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_engine_eval_moe_ffn_sublayer(eng_moe, 1, sub_in.data(), nt, br_out.data());
+                }
+                double dt_ad = (ds_mono_ms() * 1e3 - t0) / (double)iters;
+
+                if (wv >= 0) { v_ep.push_back(dt_ep); v_tp.push_back(dt_tp); v_ad.push_back(dt_ad); }
+            }
+            double m_ep = ds_median_vec(v_ep);
+            double m_tp = ds_median_vec(v_tp);
+            double m_ad = ds_median_vec(v_ad);
+            const char *pick = (nt <= 8) ? "TP (<=8)" : "EP (>8) ";
+            printf("%5d | %-13s | %10.1f | %10.1f | %11.1f | %9.2fx | %8.2fx\n",
+                   nt, pick, m_ep, m_tp, m_ad,
+                   (m_ad > 0.0) ? (m_ep / m_ad) : 0.0,
+                   (m_ad > 0.0) ? (m_tp / m_ad) : 0.0);
+        }
+        ds_engine_close(eng_moe);
+    }
+
+    /* 3. Bench 1271-D: Full-Dimension 1214 Engine Verify (`n_sub=4, 6`) & Prefill (`1024` tok @ `ctx=2048..3072`). */
+    {
+        DsModelConfig ecfg;
+        ds_default_v41_1214_topology(&ecfg);
+        ecfg.layers = 8;
+        ecfg.layer_start = 0;
+        ecfg.layer_end = 8;
+        ecfg.dim = full_1214 ? 5120 : 1024;
+        ecfg.q_heads = full_1214 ? 64 : 8;
+        ecfg.head_dim = full_1214 ? 512 : 128;
+        ecfg.rope_dim = 64;
+        ecfg.q_lora_rank = full_1214 ? 1280 : 256;
+        ecfg.has_kv_norm = 1;
+        ecfg.o_groups = 8;
+        ecfg.o_lora_rank = full_1214 ? 1024 : 128;
+        ecfg.idx_heads = 32;
+        ecfg.idx_dim = 128;
+        ecfg.idx_uses_qrn = 1;
+        ecfg.use_shared_idx_owners = 0; /* run sparse indexer on every consumer layer L2..L7 */
+        ecfg.n_experts = full_1214 ? 64 : 16;
+        ecfg.top_k = 6;
+        ecfg.inter = full_1214 ? 2304 : 512;
+        ecfg.shared_inter = ecfg.inter;
+        ecfg.vocab = full_1214 ? 129280 : 4096;
+        ecfg.max_seq = 4096;
+        ecfg.max_chunk = 64;
+        ecfg.vram_slots_per_layer = ecfg.n_experts;
+        for (int i = 0; i < DS_MAX_LAYERS; i++) {
+            ecfg.ratios[i] = (i >= 2) ? 1 : 0;
+            ecfg.kv_owner_of_layer[i] = (i >= 2) ? 0 : -1;
+            ecfg.index_owner_of_layer[i] = -1;
+        }
+        ecfg.kv_sources[0] = 2; ecfg.kv_sources[1] = 2; ecfg.kv_sources[2] = 2; ecfg.kv_sources[3] = 2;
+        ecfg.candidate_source = 39;
+        for (int i = 0; i < DS_ENGRAM_LAYERS; i++) ecfg.engram_layers[i] = -1;
+
+        size_t max_r = (size_t)(ecfg.q_heads * ecfg.head_dim);
+        size_t max_c = (size_t)(ecfg.o_groups * ecfg.o_lora_rank);
+        if ((size_t)ecfg.dim > max_c) max_c = (size_t)ecfg.dim;
+        if (max_r > max_c) max_c = max_r;
+        std::vector<uint8_t> fp8_w(max_r * max_c, 0x3cu);
+        std::vector<uint8_t> fp8_s(((max_r + 31u) / 32u) * ((max_c + 31u) / 32u), 123u);
+        size_t q8_dim_rb = ds_quant_row_bytes(DS_QT_Q8_0, ecfg.dim);
+        std::vector<uint8_t> embed_q8((size_t)ecfg.vocab * q8_dim_rb, 0);
+        {
+            std::vector<float> rf((size_t)ecfg.dim, 0.0f);
+            for (int v = 0; v < 256 && v < ecfg.vocab; v++) {
+                for (int j = 0; j < ecfg.dim; j++) rf[(size_t)j] = 0.02f * sinf((float)(v * 11 + j * 3 + 1) * 0.021f);
+                ds_pack_q8_0_row(rf.data(), ecfg.dim, embed_q8.data() + (size_t)v * q8_dim_rb);
+            }
+        }
+        std::vector<uint16_t> norm_bf16(max_r, ds_f32_to_bf16_host(1.0f));
+        std::vector<uint16_t> wk_bf16((size_t)ecfg.idx_dim * (size_t)ecfg.head_dim, ds_f32_to_bf16_host(0.0625f));
+        std::vector<float> hc_fn(24u * 4u * (size_t)ecfg.dim, 0.001f);
+        std::vector<float> hc_scale = { 0.05f, 0.05f, 0.05f };
+        std::vector<float> hc_base(24u, 0.0f);
+        std::vector<float> sink_f32((size_t)ecfg.q_heads, -0.5f);
+        std::vector<uint16_t> router_bf16((size_t)ecfg.n_experts * (size_t)ecfg.dim, ds_f32_to_bf16_host(0.05f));
+        std::vector<float> router_bias((size_t)ecfg.n_experts, 0.0f);
+
+        size_t w1_b = (size_t)ecfg.inter * (size_t)(ecfg.dim / 2);
+        size_t w2_b = (size_t)ecfg.dim * (size_t)(ecfg.inter / 2);
+        size_t estride = 2u * w1_b + w2_b;
+        size_t w1_s = (size_t)ecfg.inter * (size_t)(ecfg.dim / 32);
+        size_t w2_s = (size_t)ecfg.dim * (size_t)(ecfg.inter / 32);
+        size_t sstride = 2u * w1_s + w2_s;
+        std::vector<uint8_t> exp_w((size_t)ecfg.n_experts * estride, 0x5au);
+        std::vector<uint8_t> exp_s((size_t)ecfg.n_experts * sstride, 123u);
+
+        DsQuantMatrix m_fp8 = { DS_QT_FP8_UE8M0, fp8_w.data(), fp8_w.size(), fp8_s.data(), fp8_s.size() };
+        DsModelWeights ew;
+        memset(&ew, 0, sizeof(ew));
+        ew.embed = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+        ew.final_norm_bf16 = norm_bf16.data();
+        ew.lm_head = { DS_QT_Q8_0, embed_q8.data(), embed_q8.size(), NULL, 0 };
+        for (int l = 0; l < ecfg.layers; l++) {
+            DsLayerWeights &lw = ew.layers[l];
+            lw.hc_attn_fn = hc_fn.data(); lw.hc_attn_scale = hc_scale.data(); lw.hc_attn_base = hc_base.data();
+            lw.hc_ffn_fn  = hc_fn.data(); lw.hc_ffn_scale  = hc_scale.data(); lw.hc_ffn_base  = hc_base.data();
+            lw.attn_norm_bf16 = norm_bf16.data();
+            lw.wq_a = m_fp8; lw.q_norm_bf16 = norm_bf16.data(); lw.wq_b = m_fp8;
+            lw.wkv  = m_fp8; lw.kv_norm_bf16 = norm_bf16.data();
+            lw.wo_a = m_fp8; lw.wo_b = m_fp8;
+            lw.attn_sink_f32 = sink_f32.data();
+            lw.is_kv_owner = (l == 2) ? 1 : 0;
+            if (lw.is_kv_owner) {
+                lw.comp_wkv = m_fp8; lw.comp_wgate = m_fp8;
+                lw.comp_norm_bf16 = norm_bf16.data();
+                lw.idx_wk_bf16 = wk_bf16.data();
+                lw.idx_knorm_bf16 = norm_bf16.data();
+            }
+            lw.has_indexer = (l >= 2) ? 1 : 0;
+            if (lw.has_indexer) {
+                lw.idx_wq = m_fp8;
+                lw.idx_ww = m_fp8;
+            }
+            lw.ffn_norm_bf16 = norm_bf16.data();
+            lw.shared_w1 = m_fp8; lw.shared_w3 = m_fp8; lw.shared_w2 = m_fp8;
+            lw.has_moe = (l >= 1) ? 1 : 0;
+            if (lw.has_moe) {
+                lw.router_gate = { DS_QT_BF16, router_bf16.data(), router_bf16.size() * 2u, NULL, 0 };
+                lw.router_bias_f32 = router_bias.data();
+                lw.qtype_routed_gu = DS_QT_FP4_UE8M0;
+                lw.qtype_routed_dn = DS_QT_FP4_UE8M0;
+                lw.expert_stride_bytes = estride; lw.expert_scale_stride = sstride;
+                lw.w3_byte_off = w1_b; lw.w3_scale_off = w1_s;
+                lw.w2_byte_off = 2u * w1_b; lw.w2_scale_off = 2u * w1_s;
+                lw.host_experts_w = exp_w.data(); lw.host_experts_sc = exp_s.data();
+            }
+        }
+
+        ds_set_1271_bench_mode(1, 1);
+        DsEngine *eng_ctl = NULL;
+        DsStatus s_ctl = ds_engine_open(&ecfg, &ew, kern_data, kern_len, &eng_ctl);
+        ds_set_1271_bench_mode(0, 0);
+        DsEngine *eng_cnd = NULL;
+        DsStatus s_cnd = ds_engine_open(&ecfg, &ew, kern_data, kern_len, &eng_cnd);
+        if (s_ctl != DS_OK || s_cnd != DS_OK) {
+            fprintf(stderr, "bench-1271: full-1214 engine open failed: %s\n", ds_last_error());
+            ds_engine_close(eng_ctl);
+            ds_engine_close(eng_cnd);
+            return 1;
+        }
+
+        const int seed_ctx = 2048;
+        std::vector<int32_t> prompt_toks((size_t)(seed_ctx + 1024));
+        for (size_t i = 0; i < prompt_toks.size(); i++) prompt_toks[i] = (int32_t)((i * 7u + 3u) % 251u);
+        std::vector<float> lg_ctl((size_t)ecfg.vocab, 0.0f), lg_cnd((size_t)ecfg.vocab, 0.0f);
+
+        ds_set_1271_bench_mode(1, 1);
+        if (ds_engine_prefill(eng_ctl, prompt_toks.data(), seed_ctx, 0, lg_ctl.data()) != DS_OK) {
+            fprintf(stderr, "bench-1271: ctl seed prefill failed: %s\n", ds_last_error());
+            ds_engine_close(eng_ctl); ds_engine_close(eng_cnd); return 1;
+        }
+        ds_set_1271_bench_mode(0, 0);
+        if (ds_engine_prefill(eng_cnd, prompt_toks.data(), seed_ctx, 0, lg_cnd.data()) != DS_OK) {
+            fprintf(stderr, "bench-1271: cand seed prefill failed: %s\n", ds_last_error());
+            ds_engine_close(eng_ctl); ds_engine_close(eng_cnd); return 1;
+        }
+        if (memcmp(lg_ctl.data(), lg_cnd.data(), lg_ctl.size() * sizeof(float)) != 0) {
+            fprintf(stderr, "bench-1271: 2048-tok seed prefill 0-ULP logit mismatch!\n");
+            ds_engine_close(eng_ctl); ds_engine_close(eng_cnd); return 1;
+        }
+
+        DsSnapshot *snap_ctl = NULL, *snap_cnd = NULL;
+        if (ds_snapshot_create(eng_ctl, &snap_ctl) != DS_OK ||
+            ds_snapshot_create(eng_cnd, &snap_cnd) != DS_OK ||
+            ds_engine_save_snapshot(eng_ctl, snap_ctl) != DS_OK ||
+            ds_engine_save_snapshot(eng_cnd, snap_cnd) != DS_OK) {
+            fprintf(stderr, "bench-1271: snapshot save failed\n");
+            ds_snapshot_free(snap_ctl); ds_snapshot_free(snap_cnd);
+            ds_engine_close(eng_ctl); ds_engine_close(eng_cnd);
+            return 1;
+        }
+
+        printf("\n=== [Bench 1271-D] Full-Dimension 1214 GPU Engine Verify & Prefill (`%dL, dim=%d, vocab=%d, ctx=2048`) ===\n",
+               ecfg.layers, ecfg.dim, ecfg.vocab);
+        printf("workload                       | parity | ctl_pre_ms | cand_ms    | ctl_post_ms | cand_tok_s  | speedup\n");
+        printf("-------------------------------+--------+------------+------------+-------------+-------------+--------\n");
+
+        const int draft_ks[2] = { 3, 5 }; /* n_sub = 4 and n_sub = 6 verify steps */
+        for (int ki = 0; ki < 2; ki++) {
+            int dk = draft_ks[ki];
+            int n_sub = dk + 1;
+            int32_t draft_ids[5] = { 11, 22, 33, 44, 55 };
+            int32_t em_ctl[DS_MAX_SPEC_TOK] = {0}, em_cnd[DS_MAX_SPEC_TOK] = {0};
+            int nem_ctl = 0, nem_cnd = 0;
+
+            (void)ds_engine_restore_snapshot(eng_ctl, snap_ctl);
+            (void)ds_engine_restore_snapshot(eng_cnd, snap_cnd);
+            ds_set_1271_bench_mode(1, 1);
+            (void)ds_engine_speculative_step(eng_ctl, 7, draft_ids, dk, em_ctl, &nem_ctl, lg_ctl.data());
+            ds_set_1271_bench_mode(0, 0);
+            (void)ds_engine_speculative_step(eng_cnd, 7, draft_ids, dk, em_cnd, &nem_cnd, lg_cnd.data());
+            if (nem_ctl != nem_cnd || memcmp(lg_ctl.data(), lg_cnd.data(), lg_ctl.size() * sizeof(float)) != 0) {
+                fprintf(stderr, "bench-1271: verify k=%d 0-ULP mismatch!\n", dk);
+                ds_snapshot_free(snap_ctl); ds_snapshot_free(snap_cnd);
+                ds_engine_close(eng_ctl); ds_engine_close(eng_cnd);
+                return 1;
+            }
+
+            const int steps_per_wave = full_1214 ? 6 : 2;
+            std::vector<double> v_pre, v_cnd, v_pst;
+            for (int wv = -1; wv < reps; wv++) {
+                (void)ds_engine_restore_snapshot(eng_ctl, snap_ctl);
+                ds_set_1271_bench_mode(1, 1);
+                double t0 = ds_mono_ms();
+                for (int s = 0; s < steps_per_wave; s++) {
+                    (void)ds_engine_speculative_step(eng_ctl, (int32_t)(7 + s), draft_ids, dk, em_ctl, &nem_ctl, lg_ctl.data());
+                }
+                double dt_pre = (ds_mono_ms() - t0) / (double)steps_per_wave;
+
+                (void)ds_engine_restore_snapshot(eng_cnd, snap_cnd);
+                ds_set_1271_bench_mode(0, 0);
+                t0 = ds_mono_ms();
+                for (int s = 0; s < steps_per_wave; s++) {
+                    (void)ds_engine_speculative_step(eng_cnd, (int32_t)(7 + s), draft_ids, dk, em_cnd, &nem_cnd, lg_cnd.data());
+                }
+                double dt_cnd = (ds_mono_ms() - t0) / (double)steps_per_wave;
+
+                (void)ds_engine_restore_snapshot(eng_ctl, snap_ctl);
+                ds_set_1271_bench_mode(1, 1);
+                t0 = ds_mono_ms();
+                for (int s = 0; s < steps_per_wave; s++) {
+                    (void)ds_engine_speculative_step(eng_ctl, (int32_t)(7 + s), draft_ids, dk, em_ctl, &nem_ctl, lg_ctl.data());
+                }
+                double dt_pst = (ds_mono_ms() - t0) / (double)steps_per_wave;
+
+                if (wv >= 0) { v_pre.push_back(dt_pre); v_cnd.push_back(dt_cnd); v_pst.push_back(dt_pst); }
+            }
+            double m_pre = ds_median_vec(v_pre), m_cnd = ds_median_vec(v_cnd), m_pst = ds_median_vec(v_pst);
+            double ctl_ref = (m_pre > m_pst) ? m_pre : m_pst;
+            double v_tps = (m_cnd > 0.0) ? ((double)n_sub * 1000.0 / m_cnd) : 0.0;
+            char lbl[48];
+            snprintf(lbl, sizeof(lbl), "spec_verify k=%d (n_sub=%d)", dk, n_sub);
+            printf("%-30s | 0-ULP  | %10.3f | %10.3f | %11.3f | %11.1f | %5.2fx\n",
+                   lbl, m_pre, m_cnd, m_pst, v_tps, (m_cnd > 0.0) ? (ctl_ref / m_cnd) : 0.0);
+        }
+
+        /* Chunked prefill from ctx=2048 */
+        {
+            const int pf_len = full_1214 ? 1024 : 256;
+            std::vector<double> v_pre, v_cnd, v_pst;
+            for (int wv = -1; wv < reps; wv++) {
+                (void)ds_engine_restore_snapshot(eng_ctl, snap_ctl);
+                ds_set_1271_bench_mode(1, 1);
+                double t0 = ds_mono_ms();
+                (void)ds_engine_prefill(eng_ctl, prompt_toks.data() + seed_ctx, pf_len, 0, lg_ctl.data());
+                double dt_pre = ds_mono_ms() - t0;
+
+                (void)ds_engine_restore_snapshot(eng_cnd, snap_cnd);
+                ds_set_1271_bench_mode(0, 0);
+                t0 = ds_mono_ms();
+                (void)ds_engine_prefill(eng_cnd, prompt_toks.data() + seed_ctx, pf_len, 0, lg_cnd.data());
+                double dt_cnd = ds_mono_ms() - t0;
+
+                if (wv == -1 && memcmp(lg_ctl.data(), lg_cnd.data(), lg_ctl.size() * sizeof(float)) != 0) {
+                    fprintf(stderr, "bench-1271: 1024-tok prefill 0-ULP mismatch!\n");
+                    ds_snapshot_free(snap_ctl); ds_snapshot_free(snap_cnd);
+                    ds_engine_close(eng_ctl); ds_engine_close(eng_cnd);
+                    return 1;
+                }
+
+                (void)ds_engine_restore_snapshot(eng_ctl, snap_ctl);
+                ds_set_1271_bench_mode(1, 1);
+                t0 = ds_mono_ms();
+                (void)ds_engine_prefill(eng_ctl, prompt_toks.data() + seed_ctx, pf_len, 0, lg_ctl.data());
+                double dt_pst = ds_mono_ms() - t0;
+
+                if (wv >= 0) { v_pre.push_back(dt_pre); v_cnd.push_back(dt_cnd); v_pst.push_back(dt_pst); }
+            }
+            double m_pre = ds_median_vec(v_pre), m_cnd = ds_median_vec(v_cnd), m_pst = ds_median_vec(v_pst);
+            double ctl_ref = (m_pre > m_pst) ? m_pre : m_pst;
+            double pf_tps = (m_cnd > 0.0) ? ((double)pf_len * 1000.0 / m_cnd) : 0.0;
+            char pf_lbl[48];
+            snprintf(pf_lbl, sizeof(pf_lbl), "prefill %dt (from ctx=2048)", pf_len);
+            printf("%-30s | 0-ULP  | %10.3f | %10.3f | %11.3f | %11.1f | %5.2fx\n",
+                   pf_lbl, m_pre, m_cnd, m_pst, pf_tps,
+                   (m_cnd > 0.0) ? (ctl_ref / m_cnd) : 0.0);
+        }
+
+        ds_set_1271_bench_mode(0, 0);
+        ds_snapshot_free(snap_ctl);
+        ds_snapshot_free(snap_cnd);
+        ds_engine_close(eng_ctl);
+        ds_engine_close(eng_cnd);
+    }
+
+#if !defined(__APPLE__)
+    if (ds_cuda_multigpu_ring_parity_and_bench(kern_data, kern_len, 1) != DS_OK) {
+        fprintf(stderr, "bench-1271: multi-GPU NVLink+NCCL benchmark failed: %s\n", ds_last_error());
+        return 1;
+    }
+#endif
+
+    printf("\nBENCH_1271_OK backend=%s\n", ds_backend_name());
     fflush(stdout);
     return 0;
 }
@@ -1976,6 +2458,7 @@ int main(int argc, char **argv) {
     bool test_cc_off = false;
     bool exit_after_ring_test = false;
     bool self_test_1271 = false;
+    bool bench_1271 = false;
     bool disable_custom_ar = false;
     int ep_size_arg = 1;
     int tp_size_arg = 1;
@@ -2044,6 +2527,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--test-cc-off") == 0) test_cc_off = true;
         else if (strcmp(argv[i], "--exit-after-ring-test") == 0) exit_after_ring_test = true;
         else if (strcmp(argv[i], "--self-test-1271") == 0) self_test_1271 = true;
+        else if (strcmp(argv[i], "--bench-1271") == 0) bench_1271 = true;
         else if (strcmp(argv[i], "--disable-custom-all-reduce") == 0) disable_custom_ar = true;
         else if (strcmp(argv[i], "--ep-size") == 0 && i + 1 < argc) ep_size_arg = atoi(argv[++i]);
         else if (strcmp(argv[i], "--tp-size") == 0 && i + 1 < argc) tp_size_arg = atoi(argv[++i]);
@@ -2088,9 +2572,10 @@ int main(int argc, char **argv) {
     (void)exit_after_ring_test;
     if (max_slots < 1) max_slots = 4;
     if (max_slots > 64) max_slots = 64;
-    if (self_test_1271) {
+    if (self_test_1271 || bench_1271) {
         if (!kernels_path) {
-            fprintf(stderr, "psionic-deepseek-serve: --self-test-1271 requires --kernels <path>\n");
+            fprintf(stderr, "psionic-deepseek-serve: %s requires --kernels <path>\n",
+                    bench_1271 ? "--bench-1271" : "--self-test-1271");
             return 2;
         }
         std::string kb;
@@ -2102,7 +2587,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "psionic-deepseek-serve: ds_gpu_prewarm(%s) failed: %s\n", ds_backend_name(), ds_last_error());
             return 1;
         }
-        return ds_run_self_test_1271((const uint8_t *)kb.data(), kb.size());
+        if (self_test_1271) {
+            int rc = ds_run_self_test_1271((const uint8_t *)kb.data(), kb.size());
+            if (rc != 0 || !bench_1271) return rc;
+        }
+        return ds_run_bench_1271((const uint8_t *)kb.data(), kb.size());
     }
     if (dspark_conf < 0.0f) dspark_conf = (pp_stage >= 0) ? 0.35f : (confidential_maya ? 0.50f : 0.45f);
 

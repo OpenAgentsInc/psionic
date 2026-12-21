@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #endif
@@ -133,6 +134,14 @@ static const int G_DSK_THREADS[DSK_COUNT] = {
 };
 
 static char g_ds_err[512];
+static int  g_ds_1271_disable_grouped_idx = 0;
+static int  g_ds_1271_disable_grouped_woa = 0;
+
+void ds_set_1271_bench_mode(int disable_grouped_idx, int disable_grouped_woa);
+void ds_set_1271_bench_mode(int disable_grouped_idx, int disable_grouped_woa) {
+    g_ds_1271_disable_grouped_idx = disable_grouped_idx ? 1 : 0;
+    g_ds_1271_disable_grouped_woa = disable_grouped_woa ? 1 : 0;
+}
 
 static void ds_set_err(const char *fmt, ...) {
     va_list ap;
@@ -837,20 +846,37 @@ static DsStatus ds_launch_grouped_wo_a_strided(
         int64_t row_groups = (int64_t)o_groups * rg_per_grp;
         int64_t tiles = (n_tok + 7) / 8;
         int64_t items = row_groups * tiles;
+        int use_unstrided_stage = (g_ds_1271_disable_grouped_woa && n_tok >= 2 &&
+                                   eng->q_in_buf != (DsGpuBuf)0 && out_buf != eng->q_in_buf &&
+                                   (size_t)n_tok * (size_t)rows <=
+                                       (size_t)eng->cfg.max_chunk * (size_t)(eng->cfg.q_heads * eng->cfg.head_dim)) ? 1 : 0;
+        DsGpuBuf k_out = use_unstrided_stage ? eng->q_in_buf : out_buf;
+        int k_stride = use_unstrided_stage ? rows : eff_out_stride;
         DsGpuArg args[11];
         args[0]  = dsg_arg_int(o_groups);
         args[1]  = dsg_arg_int(o_lora);
         args[2]  = dsg_arg_int(g_dim);
         args[3]  = dsg_arg_int(n_tok);
-        args[4]  = dsg_arg_int(eff_out_stride);
+        args[4]  = dsg_arg_int(k_stride);
         args[5]  = dsg_arg_int(wo_a->qtype);
         args[6]  = dsg_arg_view(wo_a->w_buf, 0, wo_a->w_u16_count);
         args[7]  = dsg_arg_view(wo_a->sc_buf, 0, wo_a->sc_u8_count);
         args[8]  = dsg_arg_view(eng->grids_buf, 0, 4384);
         args[9]  = dsg_arg_view(xin, 0, (int64_t)n_tok * in_stride);
-        args[10] = dsg_arg_view(out_buf, 0, (int64_t)n_tok * eff_out_stride);
-        return dsg_launch(eng->stream, eng->kernels[DSK_GROUPED_WO_A], items,
-                          G_DSK_THREADS[DSK_GROUPED_WO_A], args, 11);
+        args[10] = dsg_arg_view(k_out, 0, (int64_t)n_tok * k_stride);
+        st = dsg_launch(eng->stream, eng->kernels[DSK_GROUPED_WO_A], items,
+                        G_DSK_THREADS[DSK_GROUPED_WO_A], args, 11);
+        if (st != DS_OK || !use_unstrided_stage) return st;
+        if (eff_out_stride == rows) {
+            return dsg_copy_d2d(out_buf, 0, k_out, 0, (size_t)n_tok * (size_t)rows * sizeof(float), eng->stream);
+        }
+        for (int t = 0; t < n_tok; t++) {
+            st = dsg_copy_d2d(out_buf, (size_t)t * (size_t)eff_out_stride * sizeof(float),
+                              k_out, (size_t)t * (size_t)rows * sizeof(float),
+                              (size_t)rows * sizeof(float), eng->stream);
+            if (st != DS_OK) return st;
+        }
+        return DS_OK;
     }
 }
 
@@ -3555,10 +3581,12 @@ static DsStatus ds_run_layer_span_ex(
                 args[11] = dsg_arg_view(ko->key_scales, 0, (int64_t)ko->comp_cap * (cfg->idx_dim / 32));
                 args[12] = dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap);
                 args[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
-                if (n_sub >= 2 && cfg->idx_heads <= 32 && cfg->idx_heads * cfg->idx_dim <= 4096 &&
-                    (cfg->idx_dim & 31) == 0 && cfg->idx_dim <= 128) {
+                if (!g_ds_1271_disable_grouped_idx && n_sub >= 2 && cfg->idx_heads <= 32 &&
+                    cfg->idx_heads * cfg->idx_dim <= 4096 && (cfg->idx_dim & 31) == 0 && cfg->idx_dim <= 128 &&
+                    (dsg_cuda_fast_tiling() || n_sub >= 128)) {
                     int64_t n_grp = ((int64_t)n_sub + 7) / 8;
-                    int64_t idx_items = dsg_cuda_fast_tiling() ? (n_grp * 32) : n_grp;
+                    int64_t chunks_per_grp = (n_grp <= 1) ? 128 : ((n_grp <= 2) ? 64 : 32);
+                    int64_t idx_items = dsg_cuda_fast_tiling() ? (n_grp * chunks_per_grp) : n_grp;
                     st = dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], idx_items,
                                     G_DSK_THREADS[DSK_INDEXER_SCORE_GROUPED], args, 14);
                 } else {
@@ -6493,6 +6521,7 @@ DsStatus ds_engine_configure_moe_tp_ep(
     const uint8_t *const *ep_shard_w, const uint8_t *const *ep_shard_sc
 );
 void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint64_t *out_ep);
+void ds_engine_set_ep_switch_tokens(DsEngine *eng, int ep_switch_tokens);
 DsStatus ds_verify_ring_reduce_scatter_parity(
     int rank, int world_size, int max_slot, int cols, int disable_custom_ring,
     void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
@@ -6504,6 +6533,7 @@ DsStatus ds_engine_verify_startup_ring_parity(
     DsRingParityResult *out_res
 );
 DsStatus ds_engine_self_test_1271_gpu(DsEngine *eng);
+DsStatus ds_engine_bench_1271_micro(DsEngine *eng, int reps);
 DsStatus ds_engine_eval_moe_ffn_sublayer(
     DsEngine *eng, int layer_idx, const float *sub_in_f32, int n_tok, float *branch_out_f32
 );
@@ -6685,6 +6715,11 @@ void ds_engine_get_moe_tp_ep_counts(const DsEngine *eng, uint64_t *out_tp, uint6
     if (out_ep) *out_ep = eng ? eng->ep_moe_dispatches : 0ULL;
 }
 
+void ds_engine_set_ep_switch_tokens(DsEngine *eng, int ep_switch_tokens) {
+    if (!eng) return;
+    eng->ep_switch_tokens = (ep_switch_tokens >= 0) ? ep_switch_tokens : 8;
+}
+
 static int ds_verify_ring_one_shape(
     int rank, int world_size, int rows, int cols,
     void *cb_ctx, DsRingReduceScatterFn custom_ring_fn, DsRingReduceScatterFn nccl_fn,
@@ -6803,6 +6838,13 @@ static int ds_live_custom_ring_cb(
     if (dsg_launch(c->eng->stream, c->eng->ring_rs_kernel, items, 256, args, 6) != DS_OK ||
         dsg_download(recv_bf16, c->recv_custom_buf, 0, recv_el * sizeof(uint16_t), c->eng->stream) != DS_OK ||
         dsg_sync(c->eng->stream) != DS_OK) return -1;
+    /* Post-barrier so no peer overwrites `send_buf` before all ranks finish NVLink ring reads. */
+    if (c->nccl_comm) {
+        int32_t zero_i = 0;
+        if (dsg_upload(c->ar_i32_buf, 0, &zero_i, sizeof(zero_i), c->eng->stream) != DS_OK ||
+            dsg_nccl_all_reduce_max_i32(c->nccl_comm, c->ar_i32_buf, c->eng->stream) != DS_OK ||
+            dsg_sync(c->eng->stream) != DS_OK) return -1;
+    }
     return 0;
 }
 
@@ -7171,6 +7213,299 @@ DsStatus ds_engine_eval_moe_ffn_sublayer(
     st = dsg_download(branch_out_f32, eng->branch_buf, 0, (size_t)n_tok * (size_t)dim * sizeof(float), eng->stream);
     if (st != DS_OK) return st;
     return dsg_sync(eng->stream);
+}
+
+static double ds_core_mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static double ds_core_median_us(double *vals, int n) {
+    if (n <= 0) return 0.0;
+    for (int i = 0; i < n - 1; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (vals[j] < vals[i]) {
+                double t = vals[i];
+                vals[i] = vals[j];
+                vals[j] = t;
+            }
+        }
+    }
+    return (n & 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+}
+
+/* Runs serialized interleaved `ctl -> cand -> ctl` (`reps >= 6`, warmup discarded, P50 medians)
+   microbenchmarks on full DeepSeek-V4.1 1214 shapes (`idx_heads=32, idx_dim=128` and
+   `o_groups=8, o_lora=1024, g_dim=4096, FP8_UE8M0`), verifying 0-ULP parity before every row. */
+DsStatus ds_engine_bench_1271_micro(DsEngine *eng, int reps) {
+    if (!eng) return DS_ERR_ARG;
+    if (reps < 6) reps = 7;
+    if (reps > 15) reps = 15;
+
+    printf("\n=== [Bench 1271-A] Grouped Multi-Query Verify Indexer (`idx_heads=32, idx_dim=128, rope_dim=64`) ===\n");
+    printf("shape                          | parity | ctl_pre_us | cand_us    | ctl_post_us | speedup\n");
+    printf("-------------------------------+--------+------------+------------+-------------+--------\n");
+    {
+        const int idx_heads = 32, idx_dim = 128, rope_dim = 64, max_nt = 64, max_cap = 4096;
+        size_t cs_cnt = 4224u * (size_t)rope_dim;
+        size_t iq_cnt = (size_t)max_nt * (size_t)(idx_heads * idx_dim);
+        size_t iw_cnt = (size_t)max_nt * (size_t)idx_heads;
+        size_t kd_cnt = (size_t)max_cap * (size_t)(idx_dim / 2);
+        size_t ks_cnt = (size_t)max_cap * (size_t)(idx_dim / 32);
+        size_t sc_cnt = (size_t)max_nt * (size_t)max_cap;
+
+        float *h_cs = (float *)malloc(cs_cnt * sizeof(float));
+        float *h_iq = (float *)malloc(iq_cnt * sizeof(float));
+        float *h_iw = (float *)malloc(iw_cnt * sizeof(float));
+        uint8_t *h_kd = (uint8_t *)malloc(kd_cnt);
+        uint8_t *h_ks = (uint8_t *)malloc(ks_cnt);
+        float *h_ref = (float *)malloc(sc_cnt * sizeof(float));
+        float *h_grp = (float *)malloc(sc_cnt * sizeof(float));
+        if (!h_cs || !h_iq || !h_iw || !h_kd || !h_ks || !h_ref || !h_grp) {
+            free(h_cs); free(h_iq); free(h_iw); free(h_kd); free(h_ks); free(h_ref); free(h_grp);
+            return DS_ERR_MEMORY;
+        }
+        for (size_t i = 0; i < cs_cnt; i++) {
+            float ang = (float)((i >> 1) + 1u) * 0.017f;
+            h_cs[i] = ((i & 1u) == 0u) ? cosf(ang) : sinf(ang);
+        }
+        for (size_t i = 0; i < iq_cnt; i++) h_iq[i] = 1.4f * sinf((float)(i + 3u) * 0.053f);
+        for (size_t i = 0; i < iw_cnt; i++) h_iw[i] = 0.2f + 0.12f * (float)(i % 9u);
+        for (size_t i = 0; i < kd_cnt; i++) h_kd[i] = (uint8_t)((i * 53u + 17u) & 255u);
+        for (size_t i = 0; i < ks_cnt; i++) h_ks[i] = (uint8_t)(124u + (i % 6u));
+
+        DsGpuBuf d_cs = (DsGpuBuf)0, d_iq = (DsGpuBuf)0, d_iw = (DsGpuBuf)0;
+        DsGpuBuf d_kd = (DsGpuBuf)0, d_ks = (DsGpuBuf)0, d_ref = (DsGpuBuf)0, d_grp = (DsGpuBuf)0;
+        int ok = (dsg_alloc(cs_cnt * sizeof(float), &d_cs) == DS_OK &&
+                  dsg_alloc(iq_cnt * sizeof(float), &d_iq) == DS_OK &&
+                  dsg_alloc(iw_cnt * sizeof(float), &d_iw) == DS_OK &&
+                  dsg_alloc(kd_cnt, &d_kd) == DS_OK &&
+                  dsg_alloc(ks_cnt, &d_ks) == DS_OK &&
+                  dsg_alloc(sc_cnt * sizeof(float), &d_ref) == DS_OK &&
+                  dsg_alloc(sc_cnt * sizeof(float), &d_grp) == DS_OK &&
+                  dsg_upload(d_cs, 0, h_cs, cs_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_iq, 0, h_iq, iq_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_iw, 0, h_iw, iw_cnt * sizeof(float), eng->stream) == DS_OK &&
+                  dsg_upload(d_kd, 0, h_kd, kd_cnt, eng->stream) == DS_OK &&
+                  dsg_upload(d_ks, 0, h_ks, ks_cnt, eng->stream) == DS_OK &&
+                  dsg_sync(eng->stream) == DS_OK);
+
+        const int caps[2]   = { 2048, 4096 };
+        const int ratios[2] = { 2, 1 };
+        const int nts[3]    = { 4, 8, 64 };
+        for (int ci = 0; ok && ci < 2; ci++) {
+            int comp_cap = caps[ci];
+            int ratio = ratios[ci];
+            for (int ti = 0; ok && ti < 3; ti++) {
+                int nt = nts[ti];
+                int pos_base = 4096 - nt;
+                size_t cur_sc = (size_t)nt * (size_t)comp_cap;
+                (void)dsg_zero_buf(d_ref, cur_sc * sizeof(float), eng->stream);
+                (void)dsg_zero_buf(d_grp, cur_sc * sizeof(float), eng->stream);
+
+                DsGpuArg a1[14], ag[14];
+                a1[0] = dsg_arg_int(nt); a1[1] = dsg_arg_int(pos_base); a1[2] = dsg_arg_int(ratio);
+                a1[3] = dsg_arg_int(idx_heads); a1[4] = dsg_arg_int(idx_dim); a1[5] = dsg_arg_int(rope_dim);
+                a1[6] = dsg_arg_int(comp_cap);
+                a1[7] = dsg_arg_view(d_cs, 0, (int64_t)cs_cnt);
+                a1[8] = dsg_arg_view(d_iq, 0, (int64_t)nt * idx_heads * idx_dim);
+                a1[9] = dsg_arg_view(d_iw, 0, (int64_t)nt * idx_heads);
+                a1[10] = dsg_arg_view(d_kd, 0, (int64_t)((size_t)comp_cap * (size_t)(idx_dim / 2)));
+                a1[11] = dsg_arg_view(d_ks, 0, (int64_t)((size_t)comp_cap * (size_t)(idx_dim / 32)));
+                a1[12] = dsg_arg_view(d_ref, 0, (int64_t)cur_sc);
+                a1[13] = dsg_arg_view(eng->step_pos_buf, 0, 4);
+                memcpy(ag, a1, sizeof(a1));
+                ag[12] = dsg_arg_view(d_grp, 0, (int64_t)cur_sc);
+
+                int64_t it1 = dsg_cuda_fast_tiling() ? ((int64_t)nt * 16) : (int64_t)nt;
+                int64_t n_grp = ((int64_t)nt + 7) / 8;
+                int64_t chunks_per_grp = (n_grp <= 1) ? 128 : ((n_grp <= 2) ? 64 : 32);
+                int64_t itg = dsg_cuda_fast_tiling() ? (n_grp * chunks_per_grp) : n_grp;
+
+                if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], it1, 256, a1, 14) != DS_OK ||
+                    dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], itg, 256, ag, 14) != DS_OK ||
+                    dsg_download(h_ref, d_ref, 0, cur_sc * sizeof(float), eng->stream) != DS_OK ||
+                    dsg_download(h_grp, d_grp, 0, cur_sc * sizeof(float), eng->stream) != DS_OK ||
+                    dsg_sync(eng->stream) != DS_OK) {
+                    ok = 0; break;
+                }
+                if (memcmp(h_ref, h_grp, cur_sc * sizeof(float)) != 0) {
+                    ds_set_err("bench-1271 indexer 0-ULP mismatch at comp_cap=%d n_sub=%d", comp_cap, nt);
+                    ok = 0; break;
+                }
+
+                int iters = dsg_cuda_fast_tiling() ? ((nt <= 8) ? 50 : 20) : 4;
+                double t_pre[16], t_cnd[16], t_pst[16];
+                for (int w = -1; w < reps; w++) {
+                    double t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        (void)dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], it1, 256, a1, 14);
+                    }
+                    (void)dsg_sync(eng->stream);
+                    double dt_pre = (ds_core_mono_us() - t0) / (double)iters;
+
+                    t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        (void)dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], itg, 256, ag, 14);
+                    }
+                    (void)dsg_sync(eng->stream);
+                    double dt_cnd = (ds_core_mono_us() - t0) / (double)iters;
+
+                    t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        (void)dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], it1, 256, a1, 14);
+                    }
+                    (void)dsg_sync(eng->stream);
+                    double dt_pst = (ds_core_mono_us() - t0) / (double)iters;
+
+                    if (w >= 0) { t_pre[w] = dt_pre; t_cnd[w] = dt_cnd; t_pst[w] = dt_pst; }
+                }
+                double m_pre = ds_core_median_us(t_pre, reps);
+                double m_cnd = ds_core_median_us(t_cnd, reps);
+                double m_pst = ds_core_median_us(t_pst, reps);
+                double ctl_ref = (m_pre > m_pst) ? m_pre : m_pst;
+                char lbl[48];
+                snprintf(lbl, sizeof(lbl), "kv_cap=%-4d ratio=%d n_sub=%-2d", comp_cap, ratio, nt);
+                printf("%-30s | 0-ULP  | %10.2f | %10.2f | %11.2f | %5.2fx\n",
+                       lbl, m_pre, m_cnd, m_pst, (m_cnd > 0.0) ? (ctl_ref / m_cnd) : 0.0);
+            }
+        }
+        dsg_free(d_cs); dsg_free(d_iq); dsg_free(d_iw); dsg_free(d_kd); dsg_free(d_ks); dsg_free(d_ref); dsg_free(d_grp);
+        free(h_cs); free(h_iq); free(h_iw); free(h_kd); free(h_ks); free(h_ref); free(h_grp);
+        if (!ok) return DS_ERR_ADMIT;
+    }
+
+    printf("\n=== [Bench 1271-B] Strided Token-Major `wo_a` (`o_groups=8, o_lora=1024, g_dim=4096, FP8_UE8M0`) ===\n");
+    printf("shape                          | parity | ctl_pre_us | cand_us    | ctl_post_us | speedup\n");
+    printf("-------------------------------+--------+------------+------------+-------------+--------\n");
+    {
+        const int o_groups = 8, o_lora = 1024, g_dim = 4096, max_nt = 64;
+        const int rows = o_groups * o_lora;         /* 8192 */
+        const int out_stride = rows + 256;          /* 8448 strided token-major */
+        const int in_stride = o_groups * g_dim;     /* 32768 */
+        size_t w_bytes = (size_t)rows * (size_t)g_dim;
+        size_t sc_cnt  = ((size_t)rows / 32u) * ((size_t)g_dim / 32u);
+        size_t x_cnt   = (size_t)max_nt * (size_t)in_stride;
+        size_t pk_cnt  = (size_t)max_nt * (size_t)rows;
+        size_t st_cnt  = (size_t)max_nt * (size_t)out_stride;
+
+        uint8_t *h_w = (uint8_t *)malloc(w_bytes);
+        uint8_t *h_s = (uint8_t *)malloc(sc_cnt);
+        float   *h_x = (float *)malloc(x_cnt * sizeof(float));
+        float   *h_ctl = (float *)malloc(st_cnt * sizeof(float));
+        float   *h_cnd = (float *)malloc(st_cnt * sizeof(float));
+        if (!h_w || !h_s || !h_x || !h_ctl || !h_cnd) {
+            free(h_w); free(h_s); free(h_x); free(h_ctl); free(h_cnd);
+            return DS_ERR_MEMORY;
+        }
+        for (size_t i = 0; i < w_bytes; i++) h_w[i] = (uint8_t)((i * 37u + 13u) & 127u);
+        for (size_t i = 0; i < sc_cnt; i++) h_s[i] = (uint8_t)(123u + (i % 4u));
+        for (size_t i = 0; i < x_cnt; i++) h_x[i] = 0.5f * cosf((float)((i % 4093u) + 3u) * 0.019f);
+
+        DsGpuMat mw;
+        memset(&mw, 0, sizeof(mw));
+        mw.qtype = DS_QT_FP8_UE8M0;
+        mw.w_u16_count = (int64_t)(w_bytes / 2u);
+        mw.sc_u8_count = (int64_t)sc_cnt;
+        DsGpuBuf d_x = (DsGpuBuf)0, d_pk = (DsGpuBuf)0, d_ctl = (DsGpuBuf)0, d_cnd = (DsGpuBuf)0;
+        DsGpuBuf saved_act_q = eng->act_q_buf;
+        DsGpuBuf bench_act_q = (DsGpuBuf)0;
+        int ok = (dsg_alloc(w_bytes, &mw.w_buf) == DS_OK &&
+                  dsg_alloc(sc_cnt, &mw.sc_buf) == DS_OK &&
+                  dsg_alloc(x_cnt * sizeof(float), &d_x) == DS_OK &&
+                  dsg_alloc(x_cnt * sizeof(float), &bench_act_q) == DS_OK &&
+                  dsg_alloc(pk_cnt * sizeof(float), &d_pk) == DS_OK &&
+                  dsg_alloc(st_cnt * sizeof(float), &d_ctl) == DS_OK &&
+                  dsg_alloc(st_cnt * sizeof(float), &d_cnd) == DS_OK &&
+                  dsg_upload(mw.w_buf, 0, h_w, w_bytes, eng->stream) == DS_OK &&
+                  dsg_upload(mw.sc_buf, 0, h_s, sc_cnt, eng->stream) == DS_OK &&
+                  dsg_upload(d_x, 0, h_x, x_cnt * sizeof(float), eng->stream) == DS_OK);
+        if (ok) {
+            eng->act_q_buf = bench_act_q;
+            int64_t qblks = (int64_t)max_nt * (int64_t)(in_stride / 32);
+            ok = (ds_launch_quantize_act_fp8(eng, qblks, d_x, 0, (int64_t)x_cnt) == DS_OK &&
+                  dsg_sync(eng->stream) == DS_OK);
+        }
+
+        const int nts[3] = { 4, 8, 64 };
+        for (int ti = 0; ok && ti < 3; ti++) {
+            int nt = nts[ti];
+            size_t cur_st_b = (size_t)nt * (size_t)out_stride * sizeof(float);
+            (void)dsg_zero_buf(d_ctl, cur_st_b, eng->stream);
+            (void)dsg_zero_buf(d_cnd, cur_st_b, eng->stream);
+
+            /* Verify 0-ULP parity between packed + strided scatter (`ctl`) and direct strided (`cand`). */
+            ds_set_1271_bench_mode(0, 0);
+            if (ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, nt, rows, d_x, d_pk, 1) != DS_OK) { ok = 0; break; }
+            for (int t = 0; t < nt; t++) {
+                if (dsg_copy_d2d(d_ctl, (size_t)t * (size_t)out_stride * sizeof(float),
+                                 d_pk, (size_t)t * (size_t)rows * sizeof(float),
+                                 (size_t)rows * sizeof(float), eng->stream) != DS_OK) { ok = 0; break; }
+            }
+            if (!ok ||
+                ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, nt, out_stride, d_x, d_cnd, 1) != DS_OK ||
+                dsg_download(h_ctl, d_ctl, 0, cur_st_b, eng->stream) != DS_OK ||
+                dsg_download(h_cnd, d_cnd, 0, cur_st_b, eng->stream) != DS_OK ||
+                dsg_sync(eng->stream) != DS_OK) { ok = 0; break; }
+            if (memcmp(h_ctl, h_cnd, cur_st_b) != 0) {
+                ds_set_err("bench-1271 strided wo_a 0-ULP mismatch at n_sub=%d", nt);
+                ok = 0; break;
+            }
+
+            int iters = (nt <= 8) ? 40 : 20;
+            double t_pre[16], t_cnd[16], t_pst[16];
+            for (int w = -1; w < reps; w++) {
+                double t0 = ds_core_mono_us();
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, nt, rows, d_x, d_pk, 1);
+                    for (int t = 0; t < nt; t++) {
+                        (void)dsg_copy_d2d(d_ctl, (size_t)t * (size_t)out_stride * sizeof(float),
+                                           d_pk, (size_t)t * (size_t)rows * sizeof(float),
+                                           (size_t)rows * sizeof(float), eng->stream);
+                    }
+                }
+                (void)dsg_sync(eng->stream);
+                double dt_pre = (ds_core_mono_us() - t0) / (double)iters;
+
+                t0 = ds_core_mono_us();
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, nt, out_stride, d_x, d_cnd, 1);
+                }
+                (void)dsg_sync(eng->stream);
+                double dt_cnd = (ds_core_mono_us() - t0) / (double)iters;
+
+                t0 = ds_core_mono_us();
+                for (int it = 0; it < iters; it++) {
+                    (void)ds_launch_grouped_wo_a_strided(eng, &mw, o_groups, o_lora, g_dim, nt, rows, d_x, d_pk, 1);
+                    for (int t = 0; t < nt; t++) {
+                        (void)dsg_copy_d2d(d_ctl, (size_t)t * (size_t)out_stride * sizeof(float),
+                                           d_pk, (size_t)t * (size_t)rows * sizeof(float),
+                                           (size_t)rows * sizeof(float), eng->stream);
+                    }
+                }
+                (void)dsg_sync(eng->stream);
+                double dt_pst = (ds_core_mono_us() - t0) / (double)iters;
+
+                if (w >= 0) { t_pre[w] = dt_pre; t_cnd[w] = dt_cnd; t_pst[w] = dt_pst; }
+            }
+            double m_pre = ds_core_median_us(t_pre, reps);
+            double m_cnd = ds_core_median_us(t_cnd, reps);
+            double m_pst = ds_core_median_us(t_pst, reps);
+            double ctl_ref = (m_pre > m_pst) ? m_pre : m_pst;
+            char lbl[48];
+            snprintf(lbl, sizeof(lbl), "wo_a[8x1024x4096] n_sub=%-2d", nt);
+            printf("%-30s | 0-ULP  | %10.2f | %10.2f | %11.2f | %5.2fx\n",
+                   lbl, m_pre, m_cnd, m_pst, (m_cnd > 0.0) ? (ctl_ref / m_cnd) : 0.0);
+        }
+        eng->act_q_buf = saved_act_q;
+        dsg_free(mw.w_buf); dsg_free(mw.sc_buf); dsg_free(d_x); dsg_free(bench_act_q);
+        dsg_free(d_pk); dsg_free(d_ctl); dsg_free(d_cnd);
+        free(h_w); free(h_s); free(h_x); free(h_ctl); free(h_cnd);
+        if (!ok) return DS_ERR_ADMIT;
+    }
+    fflush(stdout);
+    return DS_OK;
 }
 
 #endif /* PSIONIC_DEEPSEEK_GPU_CORE_H */

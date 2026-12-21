@@ -1082,9 +1082,18 @@ static PcStatus ds_pf_bg_eager_attn(PcStream st, void *raw) {
             dsg_arg_view(eng->scores_buf, 0, (int64_t)n_sub * ko->comp_cap),
             dsg_arg_view(eng->step_pos_buf, 0, 4)
         };
-        int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
-        if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
-                       G_DSK_THREADS[DSK_INDEXER_SCORE], sargs, 14) != DS_OK) return PC_DRIVER;
+        if (!g_ds_1271_disable_grouped_idx && n_sub >= 2 && cfg->idx_heads <= 32 &&
+            cfg->idx_heads * cfg->idx_dim <= 4096 && (cfg->idx_dim & 31) == 0 && cfg->idx_dim <= 128) {
+            int64_t n_grp = ((int64_t)n_sub + 7) / 8;
+            int64_t chunks_per_grp = (n_grp <= 1) ? 128 : ((n_grp <= 2) ? 64 : 32);
+            int64_t idx_items = dsg_cuda_fast_tiling() ? (n_grp * chunks_per_grp) : n_grp;
+            if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE_GROUPED], idx_items,
+                           G_DSK_THREADS[DSK_INDEXER_SCORE_GROUPED], sargs, 14) != DS_OK) return PC_DRIVER;
+        } else {
+            int64_t idx_items = dsg_cuda_fast_tiling() ? ((int64_t)n_sub * 16) : (int64_t)n_sub;
+            if (dsg_launch(eng->stream, eng->kernels[DSK_INDEXER_SCORE], idx_items,
+                           G_DSK_THREADS[DSK_INDEXER_SCORE], sargs, 14) != DS_OK) return PC_DRIVER;
+        }
         DsGpuArg kargs[16] = {
             dsg_arg_int(n_sub), dsg_arg_int(pos_base), dsg_arg_int(ratio),
             dsg_arg_int(prod_cand), dsg_arg_int(use_cand),
@@ -1827,3 +1836,749 @@ DsStatus ds_cuda_verify_post_close_and_bg_cap(
     pthread_mutex_unlock(&g_ds_bg_mu);
     return ost;
 }
+
+DsStatus ds_cuda_multigpu_ring_parity_and_bench(const void *kernel_image, size_t kernel_image_bytes, int run_bench);
+
+#if defined(__linux__)
+typedef struct {
+    char internal[128];
+} DsNcclUniqueId;
+
+typedef struct {
+    void *cuda_lib;
+    void *cudart_lib;
+    void *nccl_lib;
+    int (*cuInit)(unsigned);
+    int (*cuDeviceGetCount)(int *);
+    int (*cuDeviceGet)(int *, int);
+    int (*cuDeviceGetName)(char *, int, int);
+    int (*cuDeviceGetAttribute)(int *, int, int);
+    int (*cuDevicePrimaryCtxRetain)(void **, int);
+    int (*cuDevicePrimaryCtxRelease)(int);
+    int (*cuCtxSetCurrent)(void *);
+    int (*cuDeviceCanAccessPeer)(int *, int, int);
+    int (*cuCtxEnablePeerAccess)(void *, unsigned);
+    int (*cuMemAlloc)(uint64_t *, size_t);
+    int (*cuMemFree)(uint64_t);
+    int (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, void *);
+    int (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, void *);
+    int (*cuStreamCreate)(void **, unsigned);
+    int (*cuStreamSynchronize)(void *);
+    int (*cuStreamDestroy)(void *);
+    int (*cuStreamWaitEvent)(void *, void *, unsigned);
+    int (*cuEventCreate)(void **, unsigned);
+    int (*cuEventRecord)(void *, void *);
+    int (*cuEventDestroy)(void *);
+    int (*cuModuleLoadDataEx)(void **, const void *, unsigned, void *, void **);
+    int (*cuModuleUnload)(void *);
+    int (*cuModuleGetFunction)(void **, void *, const char *);
+    int (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
+    int (*cudaSetDevice)(int);
+    int (*ncclGetVersion)(int *);
+    int (*ncclGetUniqueId)(DsNcclUniqueId *);
+    int (*ncclGroupStart)(void);
+    int (*ncclGroupEnd)(void);
+    int (*ncclCommInitRank)(void **, int, DsNcclUniqueId, int);
+    int (*ncclCommDestroy)(void *);
+    int (*ncclReduceScatter)(const void *, void *, size_t, int, int, void *, void *);
+    int (*ncclAllReduce)(const void *, void *, size_t, int, int, void *, void *);
+    const char *(*ncclGetErrorString)(int);
+} DsMgpuSyms;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             target;
+    int             arrived;
+    int             epoch;
+} DsMgpuBarrier;
+
+static void ds_mgpu_barrier_init(DsMgpuBarrier *b, int target) {
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->target  = target;
+    b->arrived = 0;
+    b->epoch   = 0;
+}
+
+static void ds_mgpu_barrier_destroy(DsMgpuBarrier *b) {
+    pthread_cond_destroy(&b->cv);
+    pthread_mutex_destroy(&b->mu);
+}
+
+static void ds_mgpu_barrier_wait(DsMgpuBarrier *b) {
+    pthread_mutex_lock(&b->mu);
+    int ep = b->epoch;
+    if (++b->arrived >= b->target) {
+        b->arrived = 0;
+        b->epoch++;
+        pthread_cond_broadcast(&b->cv);
+    } else {
+        while (b->epoch == ep) {
+            pthread_cond_wait(&b->cv, &b->mu);
+        }
+    }
+    pthread_mutex_unlock(&b->mu);
+}
+
+static uint32_t ds_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t ds_rd_u64_le(const uint8_t *p) {
+    return (uint64_t)ds_rd_u32_le(p) | ((uint64_t)ds_rd_u32_le(p + 4) << 32);
+}
+
+static const void *ds_ptxb_pick_slice(const uint8_t *img, size_t len, int dev_sm, int *out_is_cubin) {
+    if (!img || len < PC_PTXB_HEADER_LEN || memcmp(img, PC_PTXB_MAGIC, PC_PTXB_MAGIC_LEN) != 0) return NULL;
+    uint32_t count = ds_rd_u32_le(img + 8);
+    if (count == 0 || count > PC_PTXB_MAX_COUNT || len < PC_PTXB_HEADER_LEN + (size_t)count * PC_PTXB_ENTRY_LEN) return NULL;
+    const void *best_ptx = NULL;
+    uint32_t best_ptx_sm = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = img + PC_PTXB_HEADER_LEN + (size_t)i * PC_PTXB_ENTRY_LEN;
+        uint32_t sm    = ds_rd_u32_le(e + 0);
+        uint32_t flags = ds_rd_u32_le(e + 4);
+        uint64_t off   = ds_rd_u64_le(e + 8);
+        uint64_t blen  = ds_rd_u64_le(e + 16);
+        if (off > len || blen > len - off) continue;
+        if (flags == PC_PTXB_FLAG_CUBIN && sm == (uint32_t)dev_sm) {
+            if (out_is_cubin) *out_is_cubin = 1;
+            return img + off;
+        }
+        if (flags == PC_PTXB_FLAG_PTX && sm <= (uint32_t)dev_sm && sm >= best_ptx_sm && off + blen < len) {
+            best_ptx    = img + off;
+            best_ptx_sm = sm;
+        }
+    }
+    if (out_is_cubin) *out_is_cubin = 0;
+    return best_ptx;
+}
+
+static int ds_load_mgpu_syms(DsMgpuSyms *s) {
+    memset(s, 0, sizeof(*s));
+    const char *cu_paths[] = { "libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1" };
+    for (size_t i = 0; i < sizeof(cu_paths) / sizeof(cu_paths[0]) && !s->cuda_lib; i++) {
+        s->cuda_lib = dlopen(cu_paths[i], RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!s->cuda_lib) return 0;
+    const char *rt_paths[] = { "libcudart.so.12", "/usr/local/cuda/lib64/libcudart.so.12", "libcudart.so" };
+    for (size_t i = 0; i < sizeof(rt_paths) / sizeof(rt_paths[0]) && !s->cudart_lib; i++) {
+        s->cudart_lib = dlopen(rt_paths[i], RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (s->cudart_lib) *(void **)(&s->cudaSetDevice) = dlsym(s->cudart_lib, "cudaSetDevice");
+
+    #define DS_LD_CU(field, name) do { \
+        *(void **)(&s->field) = dlsym(s->cuda_lib, name); \
+        if (!s->field) return 0; \
+    } while (0)
+    DS_LD_CU(cuInit,                 "cuInit");
+    DS_LD_CU(cuDeviceGetCount,       "cuDeviceGetCount");
+    DS_LD_CU(cuDeviceGet,            "cuDeviceGet");
+    DS_LD_CU(cuDeviceGetName,        "cuDeviceGetName");
+    DS_LD_CU(cuDeviceGetAttribute,   "cuDeviceGetAttribute");
+    DS_LD_CU(cuDevicePrimaryCtxRetain,"cuDevicePrimaryCtxRetain");
+    *(void **)(&s->cuDevicePrimaryCtxRelease) = dlsym(s->cuda_lib, "cuDevicePrimaryCtxRelease_v2");
+    if (!s->cuDevicePrimaryCtxRelease) *(void **)(&s->cuDevicePrimaryCtxRelease) = dlsym(s->cuda_lib, "cuDevicePrimaryCtxRelease");
+    if (!s->cuDevicePrimaryCtxRelease) return 0;
+    DS_LD_CU(cuCtxSetCurrent,        "cuCtxSetCurrent");
+    DS_LD_CU(cuDeviceCanAccessPeer,  "cuDeviceCanAccessPeer");
+    DS_LD_CU(cuCtxEnablePeerAccess,  "cuCtxEnablePeerAccess");
+    DS_LD_CU(cuMemAlloc,             "cuMemAlloc_v2");
+    DS_LD_CU(cuMemFree,              "cuMemFree_v2");
+    DS_LD_CU(cuMemcpyHtoDAsync,      "cuMemcpyHtoDAsync_v2");
+    DS_LD_CU(cuMemcpyDtoHAsync,      "cuMemcpyDtoHAsync_v2");
+    DS_LD_CU(cuStreamCreate,         "cuStreamCreate");
+    DS_LD_CU(cuStreamSynchronize,    "cuStreamSynchronize");
+    DS_LD_CU(cuStreamDestroy,        "cuStreamDestroy_v2");
+    DS_LD_CU(cuStreamWaitEvent,      "cuStreamWaitEvent");
+    DS_LD_CU(cuEventCreate,          "cuEventCreate");
+    DS_LD_CU(cuEventRecord,          "cuEventRecord");
+    DS_LD_CU(cuEventDestroy,         "cuEventDestroy_v2");
+    DS_LD_CU(cuModuleLoadDataEx,     "cuModuleLoadDataEx");
+    DS_LD_CU(cuModuleUnload,         "cuModuleUnload");
+    DS_LD_CU(cuModuleGetFunction,    "cuModuleGetFunction");
+    DS_LD_CU(cuLaunchKernel,         "cuLaunchKernel");
+    #undef DS_LD_CU
+
+    s->nccl_lib = ds_get_nccl_handle();
+    if (!s->nccl_lib) return 1; /* CUDA loaded; caller checks nccl_lib */
+    *(void **)(&s->ncclGetVersion)     = dlsym(s->nccl_lib, "ncclGetVersion");
+    *(void **)(&s->ncclGetUniqueId)    = dlsym(s->nccl_lib, "ncclGetUniqueId");
+    *(void **)(&s->ncclGroupStart)     = dlsym(s->nccl_lib, "ncclGroupStart");
+    *(void **)(&s->ncclGroupEnd)       = dlsym(s->nccl_lib, "ncclGroupEnd");
+    *(void **)(&s->ncclCommInitRank)   = dlsym(s->nccl_lib, "ncclCommInitRank");
+    *(void **)(&s->ncclCommDestroy)    = dlsym(s->nccl_lib, "ncclCommDestroy");
+    *(void **)(&s->ncclReduceScatter)  = dlsym(s->nccl_lib, "ncclReduceScatter");
+    *(void **)(&s->ncclAllReduce)      = dlsym(s->nccl_lib, "ncclAllReduce");
+    *(void **)(&s->ncclGetErrorString) = dlsym(s->nccl_lib, "ncclGetErrorString");
+    if (!s->ncclGetUniqueId || !s->ncclGroupStart || !s->ncclGroupEnd ||
+        !s->ncclCommInitRank || !s->ncclCommDestroy || !s->ncclReduceScatter || !s->ncclAllReduce) {
+        s->nccl_lib = NULL;
+    }
+    return 1;
+}
+
+typedef struct {
+    const DsMgpuSyms *syms;
+    DsMgpuBarrier    *bar;
+    int               W;
+    int               max_slot;
+    int               cols;
+    int               probe_mode; /* 0: exact ring, 1: FP32/1-row mismatch, 2: rank-(W-1) max_slot mismatch */
+    int               cycle_idx;  /* 0..5 directed K_4 cycle selector when W==4 */
+    void             *ctx[8];
+    void             *stream[8];
+    void             *k_ring[8];
+    void             *comm[8];
+    uint64_t          d_send[8];
+    uint64_t          d_recv_custom[8];
+    uint64_t          d_recv_nccl[8];
+    uint64_t          d_peer_ptrs[8];
+    uint64_t          d_ar_i32[8];
+} DsMgpuWorld;
+
+typedef struct {
+    DsMgpuWorld       *w;
+    int                rank;
+    DsStatus           st;
+    DsRingParityResult res;
+} DsMgpuRankTask;
+
+static int64_t ds_encode_ring_step_mode(int W, int rank, int cycle_idx, int force_fp32) {
+    if (force_fp32) return 0;
+    if (W != 4 || cycle_idx <= 0 || cycle_idx >= 6) return 1;
+    static const int k4_cycles[6][4] = {
+        { 0, 1, 2, 3 },
+        { 0, 1, 3, 2 },
+        { 0, 2, 1, 3 },
+        { 0, 2, 3, 1 },
+        { 0, 3, 1, 2 },
+        { 0, 3, 2, 1 }
+    };
+    const int *cyc = k4_cycles[cycle_idx];
+    int pos = 0;
+    for (int i = 0; i < 4; i++) {
+        if (cyc[i] == rank) { pos = i; break; }
+    }
+    uint64_t nib = 0ULL;
+    for (int s = 0; s < 4; s++) {
+        uint64_t peer = (uint64_t)cyc[(pos + 1 + s) & 3];
+        nib |= (peer & 15ULL) << (8 + 4 * s);
+    }
+    return (int64_t)(2ULL | nib);
+}
+
+static int ds_mgpu_launch_ring_kernel(
+    const DsMgpuSyms *syms, void *k_fn, void *stream,
+    int rank, int W, size_t recv_el, int64_t step_mode,
+    uint64_t d_peer_ptrs, uint64_t d_dst
+) {
+    int64_t items = (int64_t)((recv_el + 2047u) / 2048u);
+    if (items < 1) items = 1;
+    if (items > 128) items = 128;
+    int64_t a_items = items;
+    int64_t a_nel   = (int64_t)recv_el;
+    int64_t a_rank  = (int64_t)rank;
+    int64_t a_w     = (int64_t)W;
+    int64_t a_mode  = step_mode;
+    struct { uint64_t data; int64_t count; } v_ptrs = { d_peer_ptrs, (int64_t)((size_t)W * sizeof(uint64_t)) };
+    struct { uint64_t data; int64_t count; } v_dst  = { d_dst, (int64_t)recv_el };
+    void *params[7] = { &a_items, &a_nel, &a_rank, &a_w, &a_mode, &v_ptrs, &v_dst };
+    return syms->cuLaunchKernel(k_fn, (unsigned)items, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL);
+}
+
+static int ds_mgpu_custom_ring_cb(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    DsMgpuRankTask *t = (DsMgpuRankTask *)vctx;
+    DsMgpuWorld *w = t->w;
+    const DsMgpuSyms *s = w->syms;
+    size_t send_b  = (size_t)world_size * (size_t)rows * (size_t)cols * sizeof(uint16_t);
+    size_t recv_el = (size_t)rows * (size_t)cols;
+    if (s->cuCtxSetCurrent(w->ctx[rank]) != 0) return -1;
+    if (s->cudaSetDevice) (void)s->cudaSetDevice(rank);
+    if (s->cuMemcpyHtoDAsync(w->d_send[rank], send_bf16, send_b, w->stream[rank]) != 0 ||
+        s->cuStreamSynchronize(w->stream[rank]) != 0) return -1;
+    ds_mgpu_barrier_wait(w->bar);
+
+    int force_fp32 = (w->probe_mode == 1 && world_size >= 4) ? 1 : 0;
+    int64_t step_mode = ds_encode_ring_step_mode(world_size, rank, w->cycle_idx, force_fp32);
+    if (ds_mgpu_launch_ring_kernel(s, w->k_ring[rank], w->stream[rank], rank, world_size,
+                                   recv_el, step_mode, w->d_peer_ptrs[rank], w->d_recv_custom[rank]) != 0 ||
+        s->cuMemcpyDtoHAsync(recv_bf16, w->d_recv_custom[rank], recv_el * sizeof(uint16_t), w->stream[rank]) != 0 ||
+        s->cuStreamSynchronize(w->stream[rank]) != 0) {
+        ds_mgpu_barrier_wait(w->bar);
+        return -1;
+    }
+    ds_mgpu_barrier_wait(w->bar);
+
+    if (w->probe_mode == 1 && world_size < 4 && rank == (world_size - 1)) {
+        recv_bf16[0] ^= 1u; /* 1-ULP fault on W=2 (where 2-summand addition is associative) */
+    } else if (w->probe_mode == 2 && rank == (world_size - 1) && rows == w->max_slot) {
+        recv_bf16[recv_el - 1u] ^= 1u; /* single-rank max_slot-only 1-ULP fault */
+    }
+    return 0;
+}
+
+static int ds_mgpu_nccl_rs_cb(
+    void *vctx, int rank, int world_size, int rows, int cols,
+    const uint16_t *send_bf16, uint16_t *recv_bf16
+) {
+    DsMgpuRankTask *t = (DsMgpuRankTask *)vctx;
+    DsMgpuWorld *w = t->w;
+    const DsMgpuSyms *s = w->syms;
+    size_t send_b  = (size_t)world_size * (size_t)rows * (size_t)cols * sizeof(uint16_t);
+    size_t recv_el = (size_t)rows * (size_t)cols;
+    if (s->cuCtxSetCurrent(w->ctx[rank]) != 0) return -1;
+    if (s->cudaSetDevice) (void)s->cudaSetDevice(rank);
+    if (s->cuMemcpyHtoDAsync(w->d_send[rank], send_bf16, send_b, w->stream[rank]) != 0 ||
+        s->ncclReduceScatter((const void *)(uintptr_t)w->d_send[rank],
+                             (void *)(uintptr_t)w->d_recv_nccl[rank],
+                             recv_el, 9 /* ncclBfloat16 */, 0 /* ncclSum */,
+                             w->comm[rank], w->stream[rank]) != 0 ||
+        s->cuMemcpyDtoHAsync(recv_bf16, w->d_recv_nccl[rank], recv_el * sizeof(uint16_t), w->stream[rank]) != 0 ||
+        s->cuStreamSynchronize(w->stream[rank]) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int ds_mgpu_allreduce_max_cb(void *vctx, int rank, int world_size, int local_val, int *out_max) {
+    (void)world_size;
+    DsMgpuRankTask *t = (DsMgpuRankTask *)vctx;
+    DsMgpuWorld *w = t->w;
+    const DsMgpuSyms *s = w->syms;
+    int32_t v = (int32_t)local_val;
+    if (s->cuCtxSetCurrent(w->ctx[rank]) != 0) return -1;
+    if (s->cudaSetDevice) (void)s->cudaSetDevice(rank);
+    if (s->cuMemcpyHtoDAsync(w->d_ar_i32[rank], &v, sizeof(v), w->stream[rank]) != 0 ||
+        s->ncclAllReduce((const void *)(uintptr_t)w->d_ar_i32[rank],
+                         (void *)(uintptr_t)w->d_ar_i32[rank],
+                         1u, 2 /* ncclInt32 */, 2 /* ncclMax */,
+                         w->comm[rank], w->stream[rank]) != 0 ||
+        s->cuMemcpyDtoHAsync(&v, w->d_ar_i32[rank], sizeof(v), w->stream[rank]) != 0 ||
+        s->cuStreamSynchronize(w->stream[rank]) != 0) {
+        return -1;
+    }
+    *out_max = (int)v;
+    return 0;
+}
+
+static void *ds_mgpu_rank_worker(void *arg) {
+    DsMgpuRankTask *t = (DsMgpuRankTask *)arg;
+    DsMgpuWorld *w = t->w;
+    if (w->syms->cuCtxSetCurrent(w->ctx[t->rank]) != 0) {
+        t->st = DS_ERR_DEVICE;
+        return NULL;
+    }
+    if (w->syms->cudaSetDevice) (void)w->syms->cudaSetDevice(t->rank);
+    t->st = ds_verify_ring_reduce_scatter_parity(
+        t->rank, w->W, w->max_slot, w->cols, 0, t,
+        ds_mgpu_custom_ring_cb, ds_mgpu_nccl_rs_cb, ds_mgpu_allreduce_max_cb, &t->res
+    );
+    return NULL;
+}
+
+static DsStatus ds_run_mgpu_probe_once(DsMgpuWorld *w, DsRingParityResult out_res[8]) {
+    DsMgpuRankTask tasks[8];
+    pthread_t th[8];
+    memset(tasks, 0, sizeof(tasks));
+    for (int r = 0; r < w->W; r++) {
+        tasks[r].w    = w;
+        tasks[r].rank = r;
+        tasks[r].st   = DS_ERR_DEVICE;
+        if (pthread_create(&th[r], NULL, ds_mgpu_rank_worker, &tasks[r]) != 0) {
+            for (int k = 0; k < r; k++) (void)pthread_join(th[k], NULL);
+            return DS_ERR_DEVICE;
+        }
+    }
+    DsStatus first_err = DS_OK;
+    for (int r = 0; r < w->W; r++) {
+        (void)pthread_join(th[r], NULL);
+        if (tasks[r].st != DS_OK && first_err == DS_OK) first_err = tasks[r].st;
+        out_res[r] = tasks[r].res;
+    }
+    return first_err;
+}
+
+static DsStatus ds_cuda_run_mgpu_world(
+    const DsMgpuSyms *s, const uint8_t *kern_img, size_t kern_len,
+    int W, int nccl_ver, int run_bench
+) {
+    const int cols = 5120;
+    const int max_bench_rows = 64;
+    int dev[8] = {0};
+    void *ctx[8] = {0};
+    int ctx_retained[8] = {0};
+    void *mod[8] = {0};
+    void *ev_ready[8] = {0};
+    void *ev_done[8] = {0};
+    DsMgpuWorld world;
+    DsMgpuBarrier bar;
+    memset(&world, 0, sizeof(world));
+    world.syms = s;
+    world.bar  = &bar;
+    world.W    = W;
+    world.cols = cols;
+    ds_mgpu_barrier_init(&bar, W);
+
+    DsStatus rc = DS_OK;
+    int p2p_all = 1;
+    char gpu0_name[128] = {0};
+    int maj0 = 0, min0 = 0;
+
+    for (int r = 0; r < W; r++) {
+        if (s->cuDeviceGet(&dev[r], r) != 0 ||
+            s->cuDevicePrimaryCtxRetain(&ctx[r], dev[r]) != 0) {
+            ds_set_err("cuDevicePrimaryCtxRetain(gpu=%d) failed", r);
+            rc = DS_ERR_DEVICE;
+            goto cleanup;
+        }
+        ctx_retained[r] = 1;
+        world.ctx[r] = ctx[r];
+        if (r == 0) {
+            (void)s->cuDeviceGetName(gpu0_name, (int)sizeof(gpu0_name), dev[0]);
+            (void)s->cuDeviceGetAttribute(&maj0, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev[0]);
+            (void)s->cuDeviceGetAttribute(&min0, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev[0]);
+        }
+    }
+
+    for (int r = 0; r < W; r++) {
+        if (s->cuCtxSetCurrent(ctx[r]) != 0) { rc = DS_ERR_DEVICE; goto cleanup; }
+        for (int p = 0; p < W; p++) {
+            if (r == p) continue;
+            int can = 0;
+            if (s->cuDeviceCanAccessPeer(&can, dev[r], dev[p]) != 0 || !can) {
+                p2p_all = 0;
+            } else {
+                int prc = s->cuCtxEnablePeerAccess(ctx[p], 0u);
+                if (prc != 0 && prc != 704 /* CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED */) {
+                    p2p_all = 0;
+                }
+            }
+        }
+    }
+    if (!p2p_all) {
+        ds_set_err("NVLink/PCIe P2P access unavailable across W=%d CUDA GPUs", W);
+        rc = DS_ERR_ADMIT;
+        goto cleanup;
+    }
+
+    {
+        DsNcclUniqueId uid;
+        memset(&uid, 0, sizeof(uid));
+        if (s->ncclGetUniqueId(&uid) != 0 || s->ncclGroupStart() != 0) {
+            ds_set_err("ncclGetUniqueId/ncclGroupStart failed");
+            rc = DS_ERR_DEVICE;
+            goto cleanup;
+        }
+        for (int r = 0; r < W; r++) {
+            (void)s->cuCtxSetCurrent(ctx[r]);
+            if (s->cudaSetDevice) (void)s->cudaSetDevice(r);
+            if (s->ncclCommInitRank(&world.comm[r], W, uid, r) != 0) {
+                rc = DS_ERR_DEVICE;
+            }
+        }
+        if (s->ncclGroupEnd() != 0 || rc != DS_OK) {
+            ds_set_err("ncclCommInitRank(W=%d) failed", W);
+            rc = DS_ERR_DEVICE;
+            goto cleanup;
+        }
+    }
+
+    {
+        size_t send_cap_b = (size_t)W * (size_t)max_bench_rows * (size_t)cols * sizeof(uint16_t);
+        size_t recv_cap_b = (size_t)max_bench_rows * (size_t)cols * sizeof(uint16_t);
+        for (int r = 0; r < W; r++) {
+            int maj = 0, min = 0, is_cubin = 0;
+            (void)s->cuCtxSetCurrent(ctx[r]);
+            if (s->cudaSetDevice) (void)s->cudaSetDevice(r);
+            (void)s->cuDeviceGetAttribute(&maj, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev[r]);
+            (void)s->cuDeviceGetAttribute(&min, PC_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev[r]);
+            const void *slice = ds_ptxb_pick_slice(kern_img, kern_len, maj * 10 + min, &is_cubin);
+            if (!slice ||
+                s->cuModuleLoadDataEx(&mod[r], slice, 0u, NULL, NULL) != 0 ||
+                s->cuModuleGetFunction(&world.k_ring[r], mod[r], "ds_cuda_ring_reduce_scatter_bf16") != 0 ||
+                s->cuStreamCreate(&world.stream[r], 0u) != 0 ||
+                s->cuEventCreate(&ev_ready[r], 2u /* CU_EVENT_DISABLE_TIMING */) != 0 ||
+                s->cuEventCreate(&ev_done[r], 2u /* CU_EVENT_DISABLE_TIMING */) != 0 ||
+                s->cuMemAlloc(&world.d_send[r], send_cap_b) != 0 ||
+                s->cuMemAlloc(&world.d_recv_custom[r], recv_cap_b) != 0 ||
+                s->cuMemAlloc(&world.d_recv_nccl[r], recv_cap_b) != 0 ||
+                s->cuMemAlloc(&world.d_peer_ptrs[r], (size_t)W * sizeof(uint64_t)) != 0 ||
+                s->cuMemAlloc(&world.d_ar_i32[r], 16u) != 0) {
+                ds_set_err("multi-GPU resource init failed on rank %d", r);
+                rc = DS_ERR_DEVICE;
+                goto cleanup;
+            }
+        }
+        for (int r = 0; r < W; r++) {
+            (void)s->cuCtxSetCurrent(ctx[r]);
+            if (s->cuMemcpyHtoDAsync(world.d_peer_ptrs[r], world.d_send, (size_t)W * sizeof(uint64_t), world.stream[r]) != 0 ||
+                s->cuStreamSynchronize(world.stream[r]) != 0) {
+                rc = DS_ERR_DEVICE;
+                goto cleanup;
+            }
+        }
+    }
+
+    printf("  [multi-gpu-1271] W=%d nccl_version=%d p2p_nvlink=1 gpu='%s' (sm_%d%d)\n",
+           W, nccl_ver, gpu0_name, maj0, min0);
+
+    /* 1. Startup bit-identical parity probe at max_slot = 16 and max_slot = 64 (cols = 5120). */
+    {
+        const int slots[2] = { 16, 64 };
+        int best_cycle = 0;
+        for (int si = 0; si < 2; si++) {
+            world.max_slot   = slots[si];
+            world.probe_mode = 0;
+            world.cycle_idx  = best_cycle;
+            DsRingParityResult rres[8];
+            if (ds_run_mgpu_probe_once(&world, rres) != DS_OK) {
+                ds_set_err("live ring parity probe failed (W=%d, max_slot=%d)", W, slots[si]);
+                rc = DS_ERR_DEVICE;
+                goto cleanup;
+            }
+            if (W == 4 && rres[0].global_max_mismatches > 0 && si == 0) {
+                for (int cyc = 1; cyc < 6; cyc++) {
+                    world.cycle_idx = cyc;
+                    DsRingParityResult cand_res[8];
+                    if (ds_run_mgpu_probe_once(&world, cand_res) == DS_OK &&
+                        cand_res[0].global_max_mismatches == 0) {
+                        best_cycle = cyc;
+                        memcpy(rres, cand_res, sizeof(rres));
+                        break;
+                    }
+                }
+            }
+            printf("  [multi-gpu-1271] W=%d cols=%d max_slot=%d: mismatches_1row=%d mismatches_max_slot=%d "
+                   "global_max=%d custom_ring=%d nccl_fallback=%d cycle=%d\n",
+                   W, cols, slots[si], rres[0].mismatches_1row, rres[0].mismatches_max_slot,
+                   rres[0].global_max_mismatches, rres[0].custom_ring_enabled, rres[0].fallback_to_nccl, best_cycle);
+            if (W == 2) {
+                for (int r = 0; r < W; r++) {
+                    if (rres[r].mismatches_1row != 0 || rres[r].mismatches_max_slot != 0 ||
+                        !rres[r].custom_ring_enabled || rres[r].fallback_to_nccl) {
+                        ds_set_err("W=2 live NVLink custom ring vs NCCL parity failed on rank %d", r);
+                        rc = DS_ERR_ADMIT;
+                        goto cleanup;
+                    }
+                }
+            } else {
+                int expect_en = (rres[0].global_max_mismatches == 0) ? 1 : 0;
+                for (int r = 0; r < W; r++) {
+                    if (rres[r].custom_ring_enabled != expect_en || rres[r].fallback_to_nccl != (1 - expect_en)) {
+                        ds_set_err("W=%d inconsistent cross-rank fallback decision on rank %d", W, r);
+                        rc = DS_ERR_ADMIT;
+                        goto cleanup;
+                    }
+                }
+            }
+        }
+
+        /* 2. Live mismatch injection -> verify unanimous NCCL fallback across all physical GPUs! */
+        for (int fmode = 1; fmode <= 2; fmode++) {
+            world.max_slot   = 16;
+            world.probe_mode = fmode;
+            world.cycle_idx  = best_cycle;
+            DsRingParityResult fres[8];
+            if (ds_run_mgpu_probe_once(&world, fres) != DS_OK) {
+                ds_set_err("live ring fault-injection mode=%d failed (W=%d)", fmode, W);
+                rc = DS_ERR_DEVICE;
+                goto cleanup;
+            }
+            for (int r = 0; r < W; r++) {
+                if (fres[r].custom_ring_enabled != 0 || fres[r].fallback_to_nccl != 1 || fres[r].global_max_mismatches <= 0) {
+                    ds_set_err("W=%d fault mode=%d failed to trigger unanimous NCCL fallback on rank %d", W, fmode, r);
+                    rc = DS_ERR_ADMIT;
+                    goto cleanup;
+                }
+            }
+            if (fmode == 2 && fres[0].mismatches_1row == 0 && fres[0].mismatches_max_slot == 0 &&
+                fres[W - 1].mismatches_max_slot > 0) {
+                printf("  [multi-gpu-1271] W=%d fault_mode=max_slot_rank%d: local_r0=0 local_r%d=%d -> unanimous nccl_fallback=1\n",
+                       W, W - 1, W - 1, fres[W - 1].mismatches_max_slot);
+            } else if (fmode == 1) {
+                printf("  [multi-gpu-1271] W=%d fault_mode=order_sensitive_1row: global_mismatches=%d -> unanimous nccl_fallback=1\n",
+                       W, fres[0].global_max_mismatches);
+            }
+        }
+
+        /* 3. Serialized interleaved `ctl (ncclReduceScatter) -> cand (NVLink ring) -> ctl` latency & BW. */
+        if (run_bench) {
+            const int b_rows[5] = { 1, 4, 8, 16, 64 };
+            const int reps = 7;
+            const int iters = 200;
+            printf("\n=== [Bench 1271-E (W=%d GPUs)] Multi-GPU NVLink Custom Ring vs `ncclReduceScatter` (`cols=%d` BF16) ===\n",
+                   W, cols);
+            printf("rows | send_per_gpu | ctl_pre_us | cand_us    | ctl_post_us | speedup | cand_busbw_gbs\n");
+            printf("-----+--------------+------------+------------+-------------+---------+---------------\n");
+
+            /* Seed valid BF16 data into d_send[0..W-1] once before timing. */
+            size_t full_el = (size_t)W * (size_t)max_bench_rows * (size_t)cols;
+            uint16_t *h_seed = (uint16_t *)malloc(full_el * sizeof(uint16_t));
+            if (h_seed) {
+                for (int r = 0; r < W; r++) {
+                    ds_fill_ring_parity_probe_bf16(h_seed, r, W, max_bench_rows, cols);
+                    (void)s->cuCtxSetCurrent(ctx[r]);
+                    (void)s->cuMemcpyHtoDAsync(world.d_send[r], h_seed, full_el * sizeof(uint16_t), world.stream[r]);
+                    (void)s->cuStreamSynchronize(world.stream[r]);
+                }
+                free(h_seed);
+            }
+
+            for (int bi = 0; bi < 5; bi++) {
+                int rows = b_rows[bi];
+                size_t recv_el = (size_t)rows * (size_t)cols;
+                double t_pre[8], t_cnd[8], t_pst[8];
+
+                for (int wv = -1; wv < reps; wv++) {
+                    /* Wave leg 1: ctl_pre (`ncclReduceScatter`) */
+                    for (int r = 0; r < W; r++) { (void)s->cuCtxSetCurrent(ctx[r]); (void)s->cuStreamSynchronize(world.stream[r]); }
+                    double t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        (void)s->ncclGroupStart();
+                        for (int r = 0; r < W; r++) {
+                            (void)s->cuCtxSetCurrent(ctx[r]);
+                            if (s->cudaSetDevice) (void)s->cudaSetDevice(r);
+                            (void)s->ncclReduceScatter((const void *)(uintptr_t)world.d_send[r],
+                                                       (void *)(uintptr_t)world.d_recv_nccl[r],
+                                                       recv_el, 9, 0, world.comm[r], world.stream[r]);
+                        }
+                        (void)s->ncclGroupEnd();
+                    }
+                    for (int r = 0; r < W; r++) { (void)s->cuCtxSetCurrent(ctx[r]); (void)s->cuStreamSynchronize(world.stream[r]); }
+                    double dt_pre = (ds_core_mono_us() - t0) / (double)iters;
+
+                    /* Wave leg 2: cand (cross-GPU CUevent sync + `ds_cuda_ring_reduce_scatter_bf16`) */
+                    t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        for (int r = 0; r < W; r++) {
+                            (void)s->cuCtxSetCurrent(ctx[r]);
+                            (void)s->cuEventRecord(ev_ready[r], world.stream[r]);
+                        }
+                        for (int r = 0; r < W; r++) {
+                            (void)s->cuCtxSetCurrent(ctx[r]);
+                            for (int p = 0; p < W; p++) {
+                                if (p != r) (void)s->cuStreamWaitEvent(world.stream[r], ev_ready[p], 0u);
+                            }
+                            int64_t smode = ds_encode_ring_step_mode(W, r, best_cycle, 0);
+                            (void)ds_mgpu_launch_ring_kernel(s, world.k_ring[r], world.stream[r], r, W,
+                                                             recv_el, smode, world.d_peer_ptrs[r], world.d_recv_custom[r]);
+                            (void)s->cuEventRecord(ev_done[r], world.stream[r]);
+                        }
+                        for (int r = 0; r < W; r++) {
+                            (void)s->cuCtxSetCurrent(ctx[r]);
+                            for (int p = 0; p < W; p++) {
+                                if (p != r) (void)s->cuStreamWaitEvent(world.stream[r], ev_done[p], 0u);
+                            }
+                        }
+                    }
+                    for (int r = 0; r < W; r++) { (void)s->cuCtxSetCurrent(ctx[r]); (void)s->cuStreamSynchronize(world.stream[r]); }
+                    double dt_cnd = (ds_core_mono_us() - t0) / (double)iters;
+
+                    /* Wave leg 3: ctl_post (`ncclReduceScatter`) */
+                    t0 = ds_core_mono_us();
+                    for (int it = 0; it < iters; it++) {
+                        (void)s->ncclGroupStart();
+                        for (int r = 0; r < W; r++) {
+                            (void)s->cuCtxSetCurrent(ctx[r]);
+                            if (s->cudaSetDevice) (void)s->cudaSetDevice(r);
+                            (void)s->ncclReduceScatter((const void *)(uintptr_t)world.d_send[r],
+                                                       (void *)(uintptr_t)world.d_recv_nccl[r],
+                                                       recv_el, 9, 0, world.comm[r], world.stream[r]);
+                        }
+                        (void)s->ncclGroupEnd();
+                    }
+                    for (int r = 0; r < W; r++) { (void)s->cuCtxSetCurrent(ctx[r]); (void)s->cuStreamSynchronize(world.stream[r]); }
+                    double dt_pst = (ds_core_mono_us() - t0) / (double)iters;
+
+                    if (wv >= 0) { t_pre[wv] = dt_pre; t_cnd[wv] = dt_cnd; t_pst[wv] = dt_pst; }
+                }
+                double m_pre = ds_core_median_us(t_pre, reps);
+                double m_cnd = ds_core_median_us(t_cnd, reps);
+                double m_pst = ds_core_median_us(t_pst, reps);
+                double ctl_ref = (m_pre > m_pst) ? m_pre : m_pst;
+                double send_bytes = (double)((size_t)W * recv_el * sizeof(uint16_t));
+                /* Standard NCCL ReduceScatter busBW = algBW * (W - 1) / W = (W - 1) * recv_bytes / time */
+                double bus_gbs = (m_cnd > 0.0)
+                    ? (((double)(W - 1) * (double)(recv_el * sizeof(uint16_t))) / (m_cnd * 1e3))
+                    : 0.0;
+                char sz_s[24];
+                snprintf(sz_s, sizeof(sz_s), "%.1f KiB", send_bytes / 1024.0);
+                printf("%4d | %12s | %10.2f | %10.2f | %11.2f | %6.2fx | %10.2f GB/s\n",
+                       rows, sz_s, m_pre, m_cnd, m_pst, (m_cnd > 0.0) ? (ctl_ref / m_cnd) : 0.0, bus_gbs);
+            }
+        }
+    }
+
+cleanup:
+    for (int r = 0; r < W; r++) {
+        if (ctx_retained[r]) {
+            (void)s->cuCtxSetCurrent(ctx[r]);
+            if (s->cudaSetDevice) (void)s->cudaSetDevice(r);
+            if (world.comm[r]) (void)s->ncclCommDestroy(world.comm[r]);
+            if (ev_ready[r]) (void)s->cuEventDestroy(ev_ready[r]);
+            if (ev_done[r]) (void)s->cuEventDestroy(ev_done[r]);
+            if (world.stream[r]) (void)s->cuStreamDestroy(world.stream[r]);
+            if (world.d_send[r]) (void)s->cuMemFree(world.d_send[r]);
+            if (world.d_recv_custom[r]) (void)s->cuMemFree(world.d_recv_custom[r]);
+            if (world.d_recv_nccl[r]) (void)s->cuMemFree(world.d_recv_nccl[r]);
+            if (world.d_peer_ptrs[r]) (void)s->cuMemFree(world.d_peer_ptrs[r]);
+            if (world.d_ar_i32[r]) (void)s->cuMemFree(world.d_ar_i32[r]);
+            if (mod[r]) (void)s->cuModuleUnload(mod[r]);
+            (void)s->cuDevicePrimaryCtxRelease(dev[r]);
+        }
+    }
+    if (s->cudaSetDevice) (void)s->cudaSetDevice(0);
+    {
+        PcDeviceInfo restore_info;
+        (void)pc_open(&restore_info);
+    }
+    ds_mgpu_barrier_destroy(&bar);
+    fflush(stdout);
+    return rc;
+}
+
+DsStatus ds_cuda_multigpu_ring_parity_and_bench(const void *kernel_image, size_t kernel_image_bytes, int run_bench) {
+    DsMgpuSyms syms;
+    int req = 0;
+    const char *req_ev = getenv("DS_REQUIRE_MULTIGPU_NCCL");
+    if (req_ev && req_ev[0] && strcmp(req_ev, "0") != 0) req = 1;
+
+    if (!ds_load_mgpu_syms(&syms) || syms.cuInit(0) != 0) {
+        if (req) { ds_set_err("CUDA driver symbols unavailable for multi-GPU test"); return DS_ERR_ABSENT; }
+        return DS_OK;
+    }
+    int ndev = 0;
+    if (syms.cuDeviceGetCount(&ndev) != 0 || ndev < 2 || !syms.nccl_lib) {
+        printf("  [multi-gpu-1271] skipped live NVLink+NCCL probe (cuda_devices=%d, libnccl=%d)\n",
+               ndev, syms.nccl_lib ? 1 : 0);
+        fflush(stdout);
+        if (req) {
+            ds_set_err("DS_REQUIRE_MULTIGPU_NCCL=1 refused: cuda_devices=%d libnccl=%d", ndev, syms.nccl_lib ? 1 : 0);
+            return DS_ERR_ABSENT;
+        }
+        return DS_OK;
+    }
+    int nccl_ver = 0;
+    if (syms.ncclGetVersion) (void)syms.ncclGetVersion(&nccl_ver);
+
+    DsStatus st = ds_cuda_run_mgpu_world(&syms, (const uint8_t *)kernel_image, kernel_image_bytes, 2, nccl_ver, run_bench);
+    if (st != DS_OK) return st;
+    if (ndev >= 4) {
+        st = ds_cuda_run_mgpu_world(&syms, (const uint8_t *)kernel_image, kernel_image_bytes, 4, nccl_ver, run_bench);
+        if (st != DS_OK) return st;
+    }
+    return DS_OK;
+}
+#else
+DsStatus ds_cuda_multigpu_ring_parity_and_bench(const void *kernel_image, size_t kernel_image_bytes, int run_bench) {
+    (void)kernel_image;
+    (void)kernel_image_bytes;
+    (void)run_bench;
+    return DS_OK;
+}
+#endif
