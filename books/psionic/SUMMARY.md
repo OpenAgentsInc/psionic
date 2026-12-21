@@ -369,6 +369,31 @@
 - [293. Five-dimensional parallelism and fused training kernels](ch293-five-dimensional-parallelism-and-training-kernels.md) — design draft
 - [294. Pretraining evaluation, interpretability and automated ML research](ch294-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
 
+**XXXI. Deep pretraining data, tokenization and conditional memory**
+
+- [295. MinHash, LSH and semantic deduplication at trillion-token scale](ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) — design draft
+- [296. Quality classifiers, perplexity filtering and decontamination forensics](ch296-quality-classifiers-perplexity-filtering-and-decontamination.md) — design draft
+- [297. DoReMi, RegMix, annealing curricula and online batch selection](ch297-doremi-regmix-annealing-and-online-batch-selection.md) — design draft
+- [298. BPE, Unigram LM, SuperBPE and byte-latent dynamic patching](ch298-bpe-unigram-superbpe-and-byte-latent-patching.md) — design draft
+- [299. Hashed n-gram embeddings and Engram conditional memory](ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md) — design draft
+
+**XXXII. Frontier architectures, optimizers and narrow-precision numerics**
+
+- [300. Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)](ch300-multi-head-latent-attention-and-native-sparse-attention.md) — design draft
+- [301. Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory](ch301-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md) — design draft
+- [302. Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion](ch302-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md) — design draft
+- [303. Muon, Shampoo, SOAP and second-order preconditioning](ch303-muon-shampoo-soap-and-second-order-preconditioning.md) — design draft
+- [304. μP, CompleteP, WSD schedules and critical batch-size transfer](ch304-mup-completep-wsd-schedules-and-critical-batch-size.md) — design draft
+- [305. FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics](ch305-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) — design draft
+
+**XXXIII. Scaling laws, 5D parallelism, fused kernels and closed-loop R&D**
+
+- [306. IsoFLOP parabolas, over-training and MoE scaling laws](ch306-isoflop-parabolas-overtraining-and-moe-scaling-laws.md) — design draft
+- [307. Downstream benchmark predictability and pretraining vs. test-time compute](ch307-downstream-predictability-and-pretraining-vs-test-time-compute.md) — design draft
+- [308. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) — design draft
+- [309. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
+- [310. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
+
 Proposed: [full table of contents and prerequisites](PLAN.md), from early
 Elephant/Mammoth through gpt-oss, Mistral and DeepSeek, nanochat
 pretraining/post-training, NVIDIA retrieval, vision, motion, speech, scientific
@@ -379,7 +404,7 @@ engineering from scratch.
 Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code
 (200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the
 [introduction](README.md) table gives each one's exact status. Small-robot
-chapters 256 and 260–265 and frontier-pretraining chapters 285–294 remain
+chapters 256 and 260–265 and frontier-pretraining chapters 285–310 remain
 design drafts.
 Earlier chapter status rows retain their runnable scopes.
 The physics engine and spacecraft chapters

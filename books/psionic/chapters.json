@@ -6779,6 +6779,267 @@
       "source": [],
       "qualified_targets": [],
       "adopted_by": []
+    },
+    {
+      "number": 295,
+      "title": "MinHash, LSH and semantic deduplication at trillion-token scale",
+      "file": "ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        54,
+        55,
+        120,
+        285
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 296,
+      "title": "Quality classifiers, perplexity filtering and decontamination forensics",
+      "file": "ch296-quality-classifiers-perplexity-filtering-and-decontamination.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        120,
+        285,
+        295
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 297,
+      "title": "DoReMi, RegMix, annealing curricula and online batch selection",
+      "file": "ch297-doremi-regmix-annealing-and-online-batch-selection.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        108,
+        286,
+        295,
+        296
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 298,
+      "title": "BPE, Unigram LM, SuperBPE and byte-latent dynamic patching",
+      "file": "ch298-bpe-unigram-superbpe-and-byte-latent-patching.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        52,
+        123,
+        287
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 299,
+      "title": "Hashed n-gram embeddings and Engram conditional memory",
+      "file": "ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        94,
+        287,
+        297,
+        298
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 300,
+      "title": "Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)",
+      "file": "ch300-multi-head-latent-attention-and-native-sparse-attention.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        41,
+        62,
+        288
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 301,
+      "title": "Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory",
+      "file": "ch301-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        42,
+        275,
+        277,
+        288
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 302,
+      "title": "Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion",
+      "file": "ch302-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        61,
+        87,
+        267,
+        282,
+        289
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 303,
+      "title": "Muon, Shampoo, SOAP and second-order preconditioning",
+      "file": "ch303-muon-shampoo-soap-and-second-order-preconditioning.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        124,
+        290
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 304,
+      "title": "μP, CompleteP, WSD schedules and critical batch-size transfer",
+      "file": "ch304-mup-completep-wsd-schedules-and-critical-batch-size.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        124,
+        290,
+        303
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 305,
+      "title": "FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics",
+      "file": "ch305-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        60,
+        82,
+        266,
+        291,
+        304
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 306,
+      "title": "IsoFLOP parabolas, over-training and MoE scaling laws",
+      "file": "ch306-isoflop-parabolas-overtraining-and-moe-scaling-laws.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        292,
+        298,
+        302,
+        304,
+        305
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 307,
+      "title": "Downstream benchmark predictability and pretraining vs. test-time compute",
+      "file": "ch307-downstream-predictability-and-pretraining-vs-test-time-compute.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        292,
+        302,
+        306
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 308,
+      "title": "FSDP2, Tensor, Context, DualPipe and Expert Parallelism",
+      "file": "ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        132,
+        133,
+        134,
+        135,
+        293,
+        302,
+        305
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 309,
+      "title": "FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability",
+      "file": "ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        41,
+        122,
+        272,
+        293,
+        298,
+        308
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 310,
+      "title": "BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D",
+      "file": "ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        119,
+        248,
+        249,
+        294,
+        296,
+        306,
+        307,
+        309
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
     }
   ]
 }
