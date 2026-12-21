@@ -123,6 +123,23 @@ int            gl_metal_step_ext_drafts(GlMetalEngine *eng, uint32_t in_tok,
    appears at index `keep_accepted` (`0 <= keep_accepted < accepted`) before `bonus_tok`. */
 void           gl_metal_trim_spec(GlMetalEngine *eng, int keep_accepted);
 
+/* Optional surgical layer-activation probe (`PG15A` `#14850` harvest/solver; NULL during normal serving). */
+typedef void (*GlLayerProbeCb)(
+    int il,
+    const float *u_in_6656,
+    const float *qkvg_8704,
+    const float *attn_gated_4096,
+    const float *wo_6656,
+    const float *post_attn_w_6656,
+    void *user_ctx);
+
+void           gl_metal_set_layer_probe(GlMetalEngine *eng, GlLayerProbeCb cb, void *user_ctx);
+
+/* Optional GPU forward-progress callback invoked after each completed ViT-G/14 GEMM so
+   `/health_generate` tracks genuine GPU forward steps during multi-second vision/video encoding. */
+typedef void (*GlVisionProgressCb)(void *user_ctx);
+void           gl_metal_set_vision_progress_cb(GlMetalEngine *eng, GlVisionProgressCb cb, void *user_ctx);
+
 #ifdef __cplusplus
 }
 #endif

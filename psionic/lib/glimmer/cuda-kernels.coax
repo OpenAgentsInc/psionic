@@ -5605,3 +5605,33 @@ gl_postnorm_res_prenorm_fq4 :: (
         }
     }
 }
+
+#test "Glimmer Stage 3 (#14850) BF16 golden KL & top-1 parity reference twin" {
+    ref_l:  [64]f32;
+    same_l: [64]f32;
+    near_l: [64]f32;
+    bad_l:  [64]f32;
+    for i: 0..<64 {
+        v := f32((i * 13) % 29 - 14) * 0.25f32;
+        ref_l[i] = v;
+        same_l[i] = v + 3.5f32; // shift-invariant softmax
+        near_l[i] = v + f32((i & 1) * 2 - 1) * 0.01f32;
+        bad_l[i] = -v;
+    }
+    ref_l[19] = 6.0f32;
+    same_l[19] = 9.5f32;
+    near_l[19] = 5.99f32;
+    bad_l[19] = -6.0f32;
+
+    kl: [1]f64;
+    t1: [1]int;
+    gl_rt_kl_top1_row(ref_l[..], same_l[..], 64, kl[..], t1[..]);
+    #assert kl[0] < 1.0e-12 && t1[0] == 1;
+
+    gl_rt_kl_top1_row(ref_l[..], near_l[..], 64, kl[..], t1[..]);
+    #assert kl[0] >= 0.0 && kl[0] < 0.001 && t1[0] == 1;
+
+    gl_rt_kl_top1_row(ref_l[..], bad_l[..], 64, kl[..], t1[..]);
+    #assert kl[0] > 2.0 && t1[0] == 0;
+}
+

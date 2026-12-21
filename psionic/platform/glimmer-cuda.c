@@ -327,6 +327,10 @@ struct GlMetalEngine {
     void     *lora_ptr;
     PcBuffer  lora_buf;
     PcBuffer  lora_ax_buf;
+    GlLayerProbeCb probe_cb;
+    void     *probe_ctx;
+    GlVisionProgressCb vis_progress_cb;
+    void     *vis_progress_ctx;
     float     layer_ffn13_in_scale[GL_MAX_LAYERS];
     float     layer_down_in_scale[GL_MAX_LAYERS];
 
@@ -2839,7 +2843,7 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
             }
         }
     }
-    int l0_need_u = (lp && lp->layer_has_qkv[0]) ? 1 : 0;
+    int l0_need_u = (e->probe_cb != NULL || (lp && lp->layer_has_qkv[0])) ? 1 : 0;
     if (gl_launch_rmsnorm_bf16(e, e->h_buf, 0, e->trunk_buf, &e->layers[0].attn_norm,
                                n_tok, D, l0_need_u, 1 /* emit_act */, e->rms_eps) != PC_OK) return PC_DRIVER;
 
@@ -2894,7 +2898,7 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
         } else if (n_tok > 16 && n_tok <= 32 && max_keys >= 512) {
             n_splits = 2;
         }
-        int need_o_f32 = (e->weight_mode == GL_WMODE_FQ4 || (lp && lp->layer_has_o[il])) ? 1 : 0;
+        int need_o_f32 = (e->probe_cb != NULL || e->weight_mode == GL_WMODE_FQ4 || (lp && lp->layer_has_o[il])) ? 1 : 0;
         {
             int attn_emit_bf16 = (!need_o_f32 && n_splits == 1) ? 1 : 0;
             int attn_bf16_pairs = (n_tok * q_dim) >> 1;
@@ -2939,6 +2943,27 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
             if (gl_launch_lora_slot_cuda(e, &lp->slots[il][GL_LORA_O], n_tok, e->attn_out_buf, 0, D, e->wo_buf) != PC_OK) {
                 return PC_DRIVER;
             }
+        }
+        if (e->probe_cb != NULL && il >= 14 && il <= 38) {
+            float *pbuf = (float *)malloc((size_t)(D + qkvg_dim + q_dim + D + D) * sizeof(float));
+            if (!pbuf) return PC_DRIVER;
+            float *p_u  = pbuf;
+            float *p_qk = p_u + D;
+            float *p_at = p_qk + qkvg_dim;
+            float *p_wo = p_at + q_dim;
+            float *p_pw = p_wo + D;
+            int64_t last_t = (int64_t)(n_tok - 1);
+            if (pc_download(p_u,  e->u_buf        + (PcBuffer)(last_t * D * 4),        (size_t)D * 4u,        e->stream) != PC_OK ||
+                pc_download(p_qk, e->qkvg_buf     + (PcBuffer)(last_t * qkvg_dim * 4), (size_t)qkvg_dim * 4u, e->stream) != PC_OK ||
+                pc_download(p_at, e->attn_out_buf + (PcBuffer)(last_t * q_dim * 4),    (size_t)q_dim * 4u,    e->stream) != PC_OK ||
+                pc_download(p_wo, e->wo_buf       + (PcBuffer)(last_t * D * 4),        (size_t)D * 4u,        e->stream) != PC_OK ||
+                pc_download(p_pw, e->trunk_buf    + (PcBuffer)L->post_attn_norm.offset,(size_t)D * 4u,        e->stream) != PC_OK ||
+                pc_sync_stream(e->stream) != PC_OK) {
+                free(pbuf);
+                return PC_DRIVER;
+            }
+            e->probe_cb(il, p_u, p_qk, p_at, p_wo, p_pw, e->probe_ctx);
+            free(pbuf);
         }
 
         int need_ffn_u = (lp && lp->layer_has_ffn13[il]) ? 1 : 0;
@@ -2997,7 +3022,7 @@ static PcStatus gl_encode_trunk_ex(GlMetalEngine *e, int pos0, int n_tok,
 
         if (il + 1 < e->n_layers) {
             int next_tap = record_taps ? gl_tap_slot_of(e, il + 1) : -1;
-            int next_need_u = (lp && lp->layer_has_qkv[il + 1]) ? 1 : 0;
+            int next_need_u = (e->probe_cb != NULL || (lp && lp->layer_has_qkv[il + 1])) ? 1 : 0;
             if (e->weight_mode == GL_WMODE_FQ4 && !next_need_u) {
                 if (gl_launch_postnorm_res_prenorm_fq4(e, e->ffn_down_buf, &L->post_ffw_norm,
                                                        e->ffn_in_buf, e->h_buf, next_tap, taps_byte_off,
@@ -4102,6 +4127,18 @@ int gl_metal_pos(const GlMetalEngine *e) {
     return e ? e->pos : 0;
 }
 
+void gl_metal_set_layer_probe(GlMetalEngine *e, GlLayerProbeCb cb, void *user_ctx) {
+    if (!e) return;
+    e->probe_cb = cb;
+    e->probe_ctx = user_ctx;
+}
+
+void gl_metal_set_vision_progress_cb(GlMetalEngine *e, GlVisionProgressCb cb, void *user_ctx) {
+    if (!e) return;
+    e->vis_progress_cb = cb;
+    e->vis_progress_ctx = user_ctx;
+}
+
 void gl_metal_rewind_within_swa(GlMetalEngine *e, int new_pos) {
     if (!e || new_pos < 0 || new_pos > e->pos) return;
     int safe_rewind = e->swa_cap - e->swa_window;
@@ -4463,6 +4500,7 @@ static int gl_vis_cuda_gemm_cb(void *backend_ctx, const void *w_key, int rows, i
     };
     if (pc_launch_groups(e->kernels[K_MMA_BF16_64X64], (int64_t)r_tiles * t_tiles, 256, a_mm, 6, e->stream) != PC_OK) return -1;
     if (gl_download_staged(out_f32, vc->y_f32_buf, y_elems * sizeof(float), e->stream) != 0) return -1;
+    if (e->vis_progress_cb) e->vis_progress_cb(e->vis_progress_ctx);
     return 0;
 }
 

@@ -607,3 +607,47 @@ gl_rt_fq4_w4a8_mma_16 :: (
     tt := item / rtiles;
     gl_rt_fq4_w4a8_tile(rt * 64, 64, tt * 16, 16, rows, cols, n_tok, out_row_off, out_stride, w_packed_u32, w_so_u32, x_i8_u32, x_sum_s32, x_row_sc, out_f32);
 }
+
+// ---- 9. Stage 3 (`#14850`) Full-Vocab BF16 Golden KL & Top-1 Reference Twin ----
+
+gl_rt_kl_top1_row :: (
+    ref_logits: []f32, cand_logits: []f32, vocab_size: int,
+    out_kl_nats: []f64, out_top1_match: []int
+) #effects(reads, writes, traps) {
+    if vocab_size <= 0 || ref_logits.count < vocab_size || cand_logits.count < vocab_size {
+        out_kl_nats[0] = 1.0e9;
+        out_top1_match[0] = 0;
+        return;
+    }
+    rmax := f64(ref_logits[0]);
+    cmax := f64(cand_logits[0]);
+    r_arg := 0;
+    c_arg := 0;
+    for i: 1..<vocab_size {
+        rv := f64(ref_logits[i]);
+        cv := f64(cand_logits[i]);
+        if rv > rmax { rmax = rv; r_arg = i; }
+        if cv > cmax { cmax = cv; c_arg = i; }
+    }
+    rsum := 0.0;
+    csum := 0.0;
+    for i: 0..<vocab_size {
+        rsum += exp(f64(ref_logits[i]) - rmax);
+        csum += exp(f64(cand_logits[i]) - cmax);
+    }
+    log_zr := rmax + log(rsum);
+    log_zc := cmax + log(csum);
+    kl := 0.0;
+    for i: 0..<vocab_size {
+        log_p := f64(ref_logits[i]) - log_zr;
+        log_q := f64(cand_logits[i]) - log_zc;
+        p := exp(log_p);
+        if p > 0.0 {
+            kl += p * (log_p - log_q);
+        }
+    }
+    if kl < 0.0 && kl > -1.0e-12 { kl = 0.0; }
+    out_kl_nats[0] = kl;
+    out_top1_match[0] = ifx r_arg == c_arg then 1 else 0;
+}
+

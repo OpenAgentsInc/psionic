@@ -4,6 +4,7 @@
 #define PSIONIC_GLIMMER_SERVE_H
 
 #include "glimmer-metal.h"
+#include "glimmer-qz-pg15a.h"
 #include "parent-watch.h"
 #define PSIONIC_SERVE_RESIDENCY_ONLY 1
 #include "psionic-serve-security.h"
@@ -1313,6 +1314,20 @@ static bool gl_parse_atem_xml(
 
     const std::unordered_map<std::string, uint32_t> *param_types = nullptr;
     auto sit = schemas.find(out_name);
+    if (sit == schemas.end() && !schemas.empty()) {
+        size_t dot = out_name.rfind('.');
+        if (dot != std::string::npos && dot + 1 < out_name.size()) {
+            std::string lhs = out_name.substr(0, dot);
+            std::string rhs = out_name.substr(dot + 1);
+            if (lhs == rhs || lhs == "functions" || lhs == "tool" || lhs == "tools" || lhs == "default") {
+                auto sit2 = schemas.find(rhs);
+                if (sit2 != schemas.end()) {
+                    out_name = rhs;
+                    sit = sit2;
+                }
+            }
+        }
+    }
     if (sit != schemas.end()) param_types = &sit->second;
 
     std::string args = "{";
@@ -1872,6 +1887,9 @@ int main(int argc, char **argv) {
     bool no_mmproj = false;
     bool zdr_mode = false;
     int64_t parent_pid = 0;
+    std::string qz_dump_path;
+    std::string build_pg15a_dir;
+    double pg15a_scale = 0.72;
 
     auto parse_global_kv_str = [](const char *s) -> int {
         if (!s || !s[0] || strcmp(s, "auto") == 0) return 0;
@@ -1922,6 +1940,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) cli_max_tokens = atoi(argv[++i]);
         else if (strcmp(a, "--temp") == 0 && i + 1 < argc) cli_temp = (float)atof(argv[++i]);
         else if (strcmp(a, "--effort") == 0 && i + 1 < argc) default_effort = argv[++i];
+        else if (strcmp(a, "--qz-dump") == 0 && i + 1 < argc) qz_dump_path = argv[++i];
+        else if (strcmp(a, "--build-pg15a") == 0 && i + 1 < argc) build_pg15a_dir = argv[++i];
+        else if (strcmp(a, "--pg15a-scale") == 0 && i + 1 < argc) pg15a_scale = atof(argv[++i]);
         else if (strcmp(a, "--quiet") == 0) cfg.verbose = 0;
         else if (strcmp(a, "--parent-pid") == 0 && i + 1 < argc) {
             if (psionic_parent_watch_parse_pid(argv[++i], &parent_pid) != 0) {
@@ -1963,6 +1984,9 @@ int main(int argc, char **argv) {
                 "  --max-tokens N      Max tokens for --prompt (default 256)\n"
                 "  --temp F            Temperature for --prompt (default 0.0 greedy)\n"
                 "  --effort LEVEL      Default reasoning effort: low|medium|high|xhigh (default high)\n"
+                "  --qz-dump PATH      Write 64-position full-202K-vocab GLQZ v1 golden logit dump and exit\n"
+                "  --build-pg15a DIR   Harvest 5-domain Null(U_0.88) + build PG15A L14..L38 LoRA in DIR and exit\n"
+                "  --pg15a-scale F     Gain multiplier for --build-pg15a (default 1.0)\n"
                 "  --test-confinement-trap  Run post-init OS confinement red-team self-test and exit\n");
             return 0;
         } else {
@@ -2067,6 +2091,20 @@ int main(int argc, char **argv) {
         gl_metal_info(eng, &open_info);
         if (open_info.max_seq > 0) cfg.max_seq = open_info.max_seq;
     }
+
+    if (!qz_dump_path.empty()) {
+        int rc = gl_run_qz_dump(eng, qz_dump_path.c_str());
+        gl_metal_close(eng);
+        psionic_parent_watch_stop(&parent_watch);
+        return rc;
+    }
+    if (!build_pg15a_dir.empty()) {
+        int rc = gl_run_build_pg15a(eng, build_pg15a_dir.c_str(), pg15a_scale);
+        gl_metal_close(eng);
+        psionic_parent_watch_stop(&parent_watch);
+        return rc;
+    }
+
     GlVisionCache vision_cache;
 
     /* One-shot CLI mode */
@@ -2400,6 +2438,13 @@ int main(int argc, char **argv) {
     uint64_t snap_lru_clock = 1;
     std::atomic<uint64_t> req_seq{1};
     std::atomic<uint64_t> gpu_step_heartbeat{0};
+    gl_metal_set_vision_progress_cb(
+        eng,
+        [](void *ctx) {
+            if (ctx) static_cast<std::atomic<uint64_t> *>(ctx)->fetch_add(1, std::memory_order_relaxed);
+        },
+        &gpu_step_heartbeat
+    );
     std::atomic<uint64_t> cache_dev_hits{0};
     std::atomic<uint64_t> cache_dev_toks{0};
     std::atomic<uint64_t> cache_evictions{0};
@@ -2496,6 +2541,7 @@ int main(int argc, char **argv) {
         int base_done = 0;
         int grand_total = 0;
         int cached_hit = 0;
+        std::atomic<uint64_t> *hb = nullptr;
     };
     PsionicAbortRegistry abort_reg;
     psionic_abort_reg_init(&abort_reg);
@@ -2508,6 +2554,9 @@ int main(int argc, char **argv) {
     auto prefill_ping = [](int done, int total, void *vctx) -> int {
         if (g_gl_stop || psionic_abort_tls_should_abort()) return 1;
         PrefillPingCtx *ctx = (PrefillPingCtx *)vctx;
+        if (done > 0 && ctx->hb) {
+            ctx->hb->fetch_add(1, std::memory_order_relaxed);
+        }
         if (!ctx->stream) return 0;
         int rep_done = ctx->base_done + done;
         int rep_tot = (ctx->grand_total > 0) ? ctx->grand_total : total;
@@ -2918,7 +2967,7 @@ int main(int argc, char **argv) {
                     }
                     int to_prefill = (int)prompt_toks.size() - cached_hit;
                     if (to_prefill > 0) {
-                        PrefillPingCtx pctx{cfd, false, true};
+                        PrefillPingCtx pctx{cfd, false, true, 0, to_prefill, cached_hit, &gpu_step_heartbeat};
                         double gsec = 0.0;
                         const int32_t *vpm = (pw_vis.n_vis_toks > 0) ? (pw_vis.pos_map.data() + cached_hit) : nullptr;
                         const float *veb = (pw_vis.n_vis_toks > 0) ? pw_vis.embeds_f32.data() : nullptr;
@@ -3381,7 +3430,7 @@ int main(int argc, char **argv) {
                 char req_err[512] = {0};
                 double pf0 = gl_now_ms(), gsec = 0.0;
                 int grand_to_prefill = (int)prompt_toks.size() - cached_hit;
-                PrefillPingCtx pctx{cfd, stream, true, 0, grand_to_prefill, cached_hit};
+                PrefillPingCtx pctx{cfd, stream, true, 0, grand_to_prefill, cached_hit, &gpu_step_heartbeat};
                 int frc = 0;
                 int want_logits = (max_tokens > 0) ? 1 : 0;
                 const float *veb = (req_vis.n_vis_toks > 0) ? req_vis.embeds_f32.data() : nullptr;

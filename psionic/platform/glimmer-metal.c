@@ -227,6 +227,10 @@ struct GlMetalEngine {
     void     *lora_ptr;
     PmBuffer  lora_buf;
     PmBuffer  lora_ax_buf;
+    GlLayerProbeCb probe_cb;
+    void     *probe_ctx;
+    GlVisionProgressCb vis_progress_cb;
+    void     *vis_progress_ctx;
     PmBuffer  vis_map_buf;
     PmBuffer  vis_emb_buf;
     int       vis_emb_cap_toks;
@@ -3334,6 +3338,18 @@ int gl_metal_pos(const GlMetalEngine *e) {
     return e ? e->pos : 0;
 }
 
+void gl_metal_set_layer_probe(GlMetalEngine *e, GlLayerProbeCb cb, void *user_ctx) {
+    if (!e) return;
+    e->probe_cb = cb;
+    e->probe_ctx = user_ctx;
+}
+
+void gl_metal_set_vision_progress_cb(GlMetalEngine *e, GlVisionProgressCb cb, void *user_ctx) {
+    if (!e) return;
+    e->vis_progress_cb = cb;
+    e->vis_progress_ctx = user_ctx;
+}
+
 void gl_metal_rewind_within_swa(GlMetalEngine *e, int new_pos) {
     if (!e || new_pos < 0 || new_pos > e->pos) return;
     int safe_rewind = e->swa_cap - e->swa_window;
@@ -3615,6 +3631,7 @@ static int gl_vis_metal_gemm_cb(void *backend_ctx, const void *w_key, int rows, 
     double gs = 0.0;
     if (pm_wait(batch, &gs) != PM_OK) return -1;
     memcpy(out_f32, pm_contents(vc->y_buf), y_bytes);
+    if (e->vis_progress_cb) e->vis_progress_cb(e->vis_progress_ctx);
     return 0;
 }
 

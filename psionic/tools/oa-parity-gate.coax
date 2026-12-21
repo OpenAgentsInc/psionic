@@ -21,6 +21,7 @@
 //   coax/web/tool.sh psionic/tools/oa-parity-gate.coax --score --reason-replies <rr.json> --voice-replies <vr.json> [--reason-data <rp.json>] [--voice-data <vp.json>] [--output <gate6.json>]
 //   coax/web/tool.sh psionic/tools/oa-parity-gate.coax --run --endpoint <url> --model <name> --reason-data <rp.json> --voice-data <vp.json> --split canary|full [--out <dir>] [--output <gate6.json>]
 //   coax/web/tool.sh psionic/tools/oa-parity-gate.coax --compare <arm_a.json> <arm_b.json> [--output <cmp.json>]
+//   coax/web/tool.sh psionic/tools/oa-parity-gate.coax --glimmer-bf16-gate --bf16 <bf16.glqz> --q4k <q4k.glqz> --nvfp4 <nvfp4.glqz> --fq4 <fq4.glqz> [--lora <pg15a.glqz>] [--output <receipt.json>]
 #import "Basic";
 #load "@coax/sys/tool.coax";
 #load "@coax/sys/fs.coax";
@@ -130,6 +131,21 @@ OpgCompareResult :: struct {
     mcnemar_chi2: f64;
     arm_a_reason: QgReason;
     arm_b_reason: QgReason;
+}
+
+OpgGlqzArmResult :: struct {
+    ok: bool;
+    passed: bool;
+    n_pos: int;
+    vocab_size: int;
+    wmode: int;
+    global_kv_mode: int;
+    lora_ready: int;
+    top1_matches: int;
+    top1_agreement: f64;
+    mean_kl_nats: f64;
+    max_kl_nats: f64;
+    sha256_hex: [64] u8;
 }
 
 OpgWork :: struct {
@@ -2044,7 +2060,285 @@ opg_run_self_test :: (ws: [] OpgWork) -> int {
 }
 
 // ---------------------------------------------------------------------------
-// 9. CLI Entrypoint (`--self-test`, `--audit`, `--score`, `--run`, `--compare`)
+// 8b. Muse Glimmer 1.5 BF16 Golden Reference Parity Gate (`#14850` GLQZ v1)
+// ---------------------------------------------------------------------------
+
+OPG_GLQZ_MAGIC :: 0x5a514c47; // "GLQZ" little-endian
+OPG_GLQZ_VER   :: 1;
+
+opg_u32_le :: (b: [] const u8, off: int) -> u32 {
+    return cast(u32) b[off] |
+           (cast(u32) b[off + 1] << 8) |
+           (cast(u32) b[off + 2] << 16) |
+           (cast(u32) b[off + 3] << 24);
+}
+
+opg_put_u32_le :: (b: [] u8, off: int, v: u32) {
+    b[off + 0] = cast,trunc(u8) (v & 255);
+    b[off + 1] = cast,trunc(u8) ((v >> 8) & 255);
+    b[off + 2] = cast,trunc(u8) ((v >> 16) & 255);
+    b[off + 3] = cast,trunc(u8) ((v >> 24) & 255);
+}
+
+opg_sha256_file_stream :: (path: string, scratch: [] u8, out_hex64: [] u8) -> bool {
+    sz := fs_size(path);
+    if sz <= 0 || scratch.count < 4096 { return false; }
+    st: [SHA_STATE_BYTES] u8;
+    dig: [32] u8;
+    if sha256_init(st[..]) != SHA_OK { return false; }
+    off := 0;
+    while off < sz {
+        want := ifx sz - off < scratch.count then sz - off else scratch.count;
+        got := fs_read_at(path, off, scratch[0..<want]);
+        if got != want { return false; }
+        if sha256_update_checked(st[..], scratch[0..<got], false) != SHA_OK { return false; }
+        off += got;
+    }
+    if sha256_final_checked(st[..], dig[..], false) != SHA_OK { return false; }
+    return db_digest_hex(dig, out_hex64);
+}
+
+opg_glqz_kl_top1_bytes :: (
+    bf_row: [] const u8,
+    cand_row: [] const u8,
+    vocab: int,
+    out_kl: [] f64,
+    out_t1: [] int
+) -> bool {
+    if vocab < 1 || bf_row.count < vocab * 4 || cand_row.count < vocab * 4 { return false; }
+    rmax := f64(f32_from_bits(opg_u32_le(bf_row, 0)));
+    cmax := f64(f32_from_bits(opg_u32_le(cand_row, 0)));
+    if !qg_f64_finite(rmax) || !qg_f64_finite(cmax) { return false; }
+    r_arg := 0;
+    c_arg := 0;
+    for v: 1..<vocab {
+        rv := f64(f32_from_bits(opg_u32_le(bf_row, v * 4)));
+        cv := f64(f32_from_bits(opg_u32_le(cand_row, v * 4)));
+        if !qg_f64_finite(rv) || !qg_f64_finite(cv) { return false; }
+        if rv > rmax { rmax = rv; r_arg = v; }
+        if cv > cmax { cmax = cv; c_arg = v; }
+    }
+    rsum := 0.0;
+    csum := 0.0;
+    for v: 0..<vocab {
+        rv := f64(f32_from_bits(opg_u32_le(bf_row, v * 4)));
+        cv := f64(f32_from_bits(opg_u32_le(cand_row, v * 4)));
+        rsum += exp(rv - rmax);
+        csum += exp(cv - cmax);
+    }
+    log_zr := rmax + log(rsum);
+    log_zc := cmax + log(csum);
+    kl := 0.0;
+    for v: 0..<vocab {
+        rv := f64(f32_from_bits(opg_u32_le(bf_row, v * 4)));
+        cv := f64(f32_from_bits(opg_u32_le(cand_row, v * 4)));
+        log_p := rv - log_zr;
+        log_q := cv - log_zc;
+        pr := exp(log_p);
+        if pr > 0.0 {
+            kl += pr * (log_p - log_q);
+        }
+    }
+    if kl < 0.0 && kl > -1.0e-12 { kl = 0.0; }
+    if !qg_f64_finite(kl) || kl < 0.0 { return false; }
+    out_kl[0] = kl;
+    out_t1[0] = ifx r_arg == c_arg then 1 else 0;
+    return true;
+}
+
+opg_glqz_eval_mem :: (
+    bf_img: [] const u8,
+    cand_img: [] const u8,
+    max_kl: f64,
+    min_top1: f64
+) -> OpgGlqzArmResult {
+    res: OpgGlqzArmResult;
+    if bf_img.count < 48 || cand_img.count != bf_img.count { return res; }
+    r_magic := opg_u32_le(bf_img, 0);
+    r_ver   := cast(int) opg_u32_le(bf_img, 4);
+    n_pos   := cast(int) opg_u32_le(bf_img, 8);
+    vocab   := cast(int) opg_u32_le(bf_img, 12);
+
+    c_magic := opg_u32_le(cand_img, 0);
+    c_ver   := cast(int) opg_u32_le(cand_img, 4);
+    c_pos   := cast(int) opg_u32_le(cand_img, 8);
+    c_vocab := cast(int) opg_u32_le(cand_img, 12);
+    c_wmode := cast(int) opg_u32_le(cand_img, 16);
+    c_kv    := cast(int) opg_u32_le(cand_img, 20);
+    c_lora  := cast(int) opg_u32_le(cand_img, 24);
+
+    if r_magic != OPG_GLQZ_MAGIC || c_magic != OPG_GLQZ_MAGIC ||
+       r_ver != OPG_GLQZ_VER || c_ver != OPG_GLQZ_VER ||
+       n_pos < 1 || n_pos > 256 || c_pos != n_pos ||
+       vocab < 16 || vocab > 524288 || c_vocab != vocab {
+        return res;
+    }
+    row_bytes := vocab * 4;
+    tok_bytes := n_pos * 4;
+    expected_sz := 32 + tok_bytes + n_pos * row_bytes;
+    if bf_img.count != expected_sz { return res; }
+    for b: 0..<tok_bytes {
+        if bf_img[32 + b] != cand_img[32 + b] { return res; }
+    }
+    kl_sum := 0.0;
+    kl_max := 0.0;
+    t1_hits := 0;
+    data_base := 32 + tok_bytes;
+    for p: 0..<n_pos {
+        off := data_base + p * row_bytes;
+        kl: [1] f64; t1: [1] int;
+        if !opg_glqz_kl_top1_bytes(bf_img[off..<off + row_bytes], cand_img[off..<off + row_bytes], vocab, kl[..], t1[..]) {
+            return res;
+        }
+        kl_sum += kl[0];
+        if kl[0] > kl_max { kl_max = kl[0]; }
+        t1_hits += t1[0];
+    }
+    mean_kl := kl_sum / f64(n_pos);
+    top1_ag := f64(t1_hits) / f64(n_pos);
+    res.ok = true;
+    res.n_pos = n_pos;
+    res.vocab_size = vocab;
+    res.wmode = c_wmode;
+    res.global_kv_mode = c_kv;
+    res.lora_ready = c_lora;
+    res.top1_matches = t1_hits;
+    res.top1_agreement = top1_ag;
+    res.mean_kl_nats = mean_kl;
+    res.max_kl_nats = kl_max;
+    res.passed = mean_kl <= max_kl && top1_ag >= min_top1;
+    return res;
+}
+
+opg_glqz_eval_buffers :: (
+    buf_a: [] u8,
+    buf_b: [] u8,
+    buf_sha: [] u8,
+    bf16_path: string,
+    cand_path: string,
+    max_kl: f64,
+    min_top1: f64
+) -> OpgGlqzArmResult {
+    res: OpgGlqzArmResult;
+    if bf16_path.count == 0 || cand_path.count == 0 || buf_a.count < 64 || buf_b.count < 64 { return res; }
+    if fs_read_at(bf16_path, 0, buf_a[0..<32]) != 32 { return res; }
+    if fs_read_at(cand_path, 0, buf_b[0..<32]) != 32 { return res; }
+
+    r_magic := opg_u32_le(buf_a, 0);
+    r_ver   := cast(int) opg_u32_le(buf_a, 4);
+    n_pos   := cast(int) opg_u32_le(buf_a, 8);
+    vocab   := cast(int) opg_u32_le(buf_a, 12);
+
+    c_magic := opg_u32_le(buf_b, 0);
+    c_ver   := cast(int) opg_u32_le(buf_b, 4);
+    c_pos   := cast(int) opg_u32_le(buf_b, 8);
+    c_vocab := cast(int) opg_u32_le(buf_b, 12);
+    c_wmode := cast(int) opg_u32_le(buf_b, 16);
+    c_kv    := cast(int) opg_u32_le(buf_b, 20);
+    c_lora  := cast(int) opg_u32_le(buf_b, 24);
+
+    if r_magic != OPG_GLQZ_MAGIC || c_magic != OPG_GLQZ_MAGIC ||
+       r_ver != OPG_GLQZ_VER || c_ver != OPG_GLQZ_VER ||
+       n_pos < 1 || n_pos > 256 || c_pos != n_pos ||
+       vocab < 16 || vocab > 524288 || c_vocab != vocab {
+        return res;
+    }
+
+    row_bytes := vocab * 4;
+    tok_bytes := n_pos * 4;
+    if row_bytes > buf_a.count || row_bytes > buf_b.count || tok_bytes > buf_a.count || tok_bytes > buf_b.count {
+        return res;
+    }
+    expected_sz := 32 + tok_bytes + n_pos * row_bytes;
+    if fs_size(bf16_path) != expected_sz || fs_size(cand_path) != expected_sz {
+        return res;
+    }
+
+    if fs_read_at(bf16_path, 32, buf_a[0..<tok_bytes]) != tok_bytes { return res; }
+    if fs_read_at(cand_path, 32, buf_b[0..<tok_bytes]) != tok_bytes { return res; }
+    for b: 0..<tok_bytes {
+        if buf_a[b] != buf_b[b] { return res; }
+    }
+
+    if !opg_sha256_file_stream(cand_path, buf_sha, res.sha256_hex[..]) {
+        return res;
+    }
+
+    kl_sum := 0.0;
+    kl_max := 0.0;
+    t1_hits := 0;
+    data_base := 32 + tok_bytes;
+
+    for p: 0..<n_pos {
+        off := data_base + p * row_bytes;
+        if fs_read_at(bf16_path, off, buf_a[0..<row_bytes]) != row_bytes { return res; }
+        if fs_read_at(cand_path, off, buf_b[0..<row_bytes]) != row_bytes { return res; }
+        kl: [1] f64; t1: [1] int;
+        if !opg_glqz_kl_top1_bytes(buf_a[0..<row_bytes], buf_b[0..<row_bytes], vocab, kl[..], t1[..]) {
+            return res;
+        }
+        kl_sum += kl[0];
+        if kl[0] > kl_max { kl_max = kl[0]; }
+        t1_hits += t1[0];
+    }
+
+    mean_kl := kl_sum / f64(n_pos);
+    top1_ag := f64(t1_hits) / f64(n_pos);
+    res.ok = true;
+    res.n_pos = n_pos;
+    res.vocab_size = vocab;
+    res.wmode = c_wmode;
+    res.global_kv_mode = c_kv;
+    res.lora_ready = c_lora;
+    res.top1_matches = t1_hits;
+    res.top1_agreement = top1_ag;
+    res.mean_kl_nats = mean_kl;
+    res.max_kl_nats = kl_max;
+    res.passed = mean_kl <= max_kl && top1_ag >= min_top1;
+    return res;
+}
+
+opg_glqz_eval_pair :: (
+    ws: [] OpgWork,
+    bf16_path: string,
+    cand_path: string,
+    max_kl: f64,
+    min_top1: f64
+) -> OpgGlqzArmResult {
+    return opg_glqz_eval_buffers(
+        ws[0].file_a[..],
+        ws[0].file_b[..],
+        ws[0].file_c[0..<262144],
+        bf16_path,
+        cand_path,
+        max_kl,
+        min_top1
+    );
+}
+
+opg_write_glqz_arm_json :: (o: [] Jo, label: string, r: OpgGlqzArmResult, max_kl: f64, min_top1: f64) {
+    jo_obj(o);
+    jo_key(o, "backend"); jo_str(o, label);
+    jo_key(o, "ok"); jo_bool(o, r.ok);
+    jo_key(o, "passed"); jo_bool(o, r.passed);
+    jo_key(o, "n_pos"); jo_int(o, r.n_pos);
+    jo_key(o, "vocab_size"); jo_int(o, r.vocab_size);
+    jo_key(o, "weight_mode"); jo_int(o, r.wmode);
+    jo_key(o, "global_kv_mode"); jo_int(o, r.global_kv_mode);
+    jo_key(o, "lora_ready"); jo_bool(o, r.lora_ready != 0);
+    jo_key(o, "top1_matches"); jo_int(o, r.top1_matches);
+    jo_key(o, "top1_agreement"); opg_jo_f64(o, r.top1_agreement, 6);
+    jo_key(o, "min_top1_threshold"); opg_jo_f64(o, min_top1, 4);
+    jo_key(o, "mean_kl_nats"); opg_jo_f64(o, r.mean_kl_nats, 6);
+    jo_key(o, "max_kl_nats"); opg_jo_f64(o, r.max_kl_nats, 6);
+    jo_key(o, "max_kl_threshold"); opg_jo_f64(o, max_kl, 4);
+    sha_b := r.sha256_hex;
+    jo_key(o, "dump_sha256"); jo_str(o, ifx r.ok then cast(string) sha_b[..] else "");
+    jo_end(o);
+}
+
+// ---------------------------------------------------------------------------
+// 9. CLI Entrypoint (`--self-test`, `--audit`, `--score`, `--run`, `--compare`, `--glimmer-bf16-gate`)
 // ---------------------------------------------------------------------------
 
 tool_main :: () -> int #export_c #effects(all) {
@@ -2076,6 +2370,62 @@ tool_main :: () -> int #export_c #effects(all) {
         jo_end(o[..]);
         print("%\n", jo_text(o[..]));
         return 0;
+    }
+
+    // Mode 1b: --glimmer-bf16-gate (Stage 3 #14850: Q4_K, NVFP4, fractional_q4 & optional PG15A vs BF16 golden)
+    if args_has(args[..], "--glimmer-bf16-gate") {
+        bf16_p  := args_value(args[..], "--bf16", "");
+        q4k_p   := args_value(args[..], "--q4k", "");
+        nvfp4_p := args_value(args[..], "--nvfp4", "");
+        fq4_p   := args_value(args[..], "--fq4", "");
+        lora_p  := args_value(args[..], "--lora", "");
+        max_kl  := opg_parse_f64(args_value(args[..], "--max-kl", "0.08"), 0.08);
+        min_t1  := opg_parse_f64(args_value(args[..], "--min-top1", "0.85"), 0.85);
+        max_lkl := opg_parse_f64(args_value(args[..], "--max-lora-kl", "0.16"), 0.16);
+        min_lt1 := opg_parse_f64(args_value(args[..], "--min-lora-top1", "0.80"), 0.80);
+
+        if bf16_p.count == 0 || q4k_p.count == 0 || nvfp4_p.count == 0 || fq4_p.count == 0 {
+            tool_errln("oa-parity-gate: --glimmer-bf16-gate requires --bf16, --q4k, --nvfp4, and --fq4 .glqz dumps");
+            return 2;
+        }
+        bf16_sha: [64] u8;
+        if !opg_sha256_file_stream(bf16_p, ws[0].file_c[0..<262144], bf16_sha[..]) {
+            tool_errln("oa-parity-gate: unreadable --bf16 golden dump");
+            return 1;
+        }
+
+        r_q4k   := opg_glqz_eval_pair(ws[..], bf16_p, q4k_p, max_kl, min_t1);
+        r_nvfp4 := opg_glqz_eval_pair(ws[..], bf16_p, nvfp4_p, max_kl, min_t1);
+        r_fq4   := opg_glqz_eval_pair(ws[..], bf16_p, fq4_p, max_kl, min_t1);
+        has_lora := lora_p.count > 0;
+        r_lora: OpgGlqzArmResult;
+        if has_lora {
+            r_lora = opg_glqz_eval_pair(ws[..], bf16_p, lora_p, max_lkl, min_lt1);
+        }
+        all_pass := r_q4k.passed && r_nvfp4.passed && r_fq4.passed && (!has_lora || r_lora.passed);
+
+        o: [1] Jo;
+        jo_start(o[..], ws[0].out_buf[..]);
+        jo_obj(o[..]);
+        jo_key(o[..], "schema"); jo_str(o[..], "psionic.glimmer_bf16_parity_gate.v1");
+        jo_key(o[..], "model_family"); jo_str(o[..], "muse-glimmer-1.5");
+        jo_key(o[..], "golden_reference"); jo_str(o[..], "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa");
+        jo_key(o[..], "bf16_dump_sha256"); jo_str(o[..], cast(string) bf16_sha[..]);
+        jo_key(o[..], "all_passed"); jo_bool(o[..], all_pass);
+        jo_key(o[..], "arms");
+        jo_arr(o[..]);
+        opg_write_glqz_arm_json(o[..], "Q4_K", r_q4k, max_kl, min_t1);
+        opg_write_glqz_arm_json(o[..], "NVFP4", r_nvfp4, max_kl, min_t1);
+        opg_write_glqz_arm_json(o[..], "fractional_q4", r_fq4, max_kl, min_t1);
+        if has_lora {
+            opg_write_glqz_arm_json(o[..], "PG15A_surgical_lora", r_lora, max_lkl, min_lt1);
+        }
+        jo_end(o[..]);
+        jo_end(o[..]);
+        res_s := jo_text(o[..]);
+        if out_path.count > 0 { _ = fs_write(out_path, res_s); }
+        print("%\n", res_s);
+        return ifx all_pass then 0 else 1;
     }
 
     // Mode 2: --compare A.json B.json (or --compare-base / --compare-cand)
@@ -2604,4 +2954,35 @@ tool_main :: () -> int #export_c #effects(all) {
     #assert opg_build_chat_url("http://127.0.0.1:18411/v1", ub[..]) == "http://127.0.0.1:18411/v1/chat/completions";
     #assert opg_build_chat_url("http://127.0.0.1:18411/v1/", ub[..]) == "http://127.0.0.1:18411/v1/chat/completions";
     #assert opg_build_chat_url("http://127.0.0.1:18411/v1/chat/completions", ub[..]) == "http://127.0.0.1:18411/v1/chat/completions";
+}
+
+#test "oa-parity-gate Glimmer BF16 golden GLQZ parity gate passes low-KL arms and fails closed on KL/top-1 breach" {
+    // 4 positions x 32 vocab = 32 + 16 + 512 = 560 bytes
+    raw_bf:  [560] u8;
+    raw_ok:  [560] u8;
+    raw_bad: [560] u8;
+    opg_put_u32_le(raw_bf[..],  0, OPG_GLQZ_MAGIC); opg_put_u32_le(raw_bf[..],  4, 1); opg_put_u32_le(raw_bf[..],  8, 4); opg_put_u32_le(raw_bf[..],  12, 32); opg_put_u32_le(raw_bf[..],  16, 3);
+    opg_put_u32_le(raw_ok[..],  0, OPG_GLQZ_MAGIC); opg_put_u32_le(raw_ok[..],  4, 1); opg_put_u32_le(raw_ok[..],  8, 4); opg_put_u32_le(raw_ok[..],  12, 32); opg_put_u32_le(raw_ok[..],  16, 2);
+    opg_put_u32_le(raw_bad[..], 0, OPG_GLQZ_MAGIC); opg_put_u32_le(raw_bad[..], 4, 1); opg_put_u32_le(raw_bad[..], 8, 4); opg_put_u32_le(raw_bad[..], 12, 32); opg_put_u32_le(raw_bad[..], 16, 1);
+    for p: 0..<4 {
+        opg_put_u32_le(raw_bf[..],  32 + p * 4, cast(u32)(100 + p));
+        opg_put_u32_le(raw_ok[..],  32 + p * 4, cast(u32)(100 + p));
+        opg_put_u32_le(raw_bad[..], 32 + p * 4, cast(u32)(100 + p));
+        for v: 0..<32 {
+            base_v := f32((v * 7 + p) % 19 - 9) * 0.2f32;
+            if v == p + 5 { base_v = 5.5f32; }
+            ok_v := base_v + 0.015f32 * f32((v & 1) * 2 - 1);
+            bad_v := -base_v;
+            off := 48 + (p * 32 + v) * 4;
+            opg_put_u32_le(raw_bf[..],  off, f32_bits(base_v));
+            opg_put_u32_le(raw_ok[..],  off, f32_bits(ok_v));
+            opg_put_u32_le(raw_bad[..], off, f32_bits(bad_v));
+        }
+    }
+
+    r_pass := opg_glqz_eval_mem(raw_bf[..], raw_ok[..], 0.05, 0.90);
+    #assert r_pass.ok && r_pass.passed && r_pass.top1_matches == 4 && r_pass.mean_kl_nats < 0.005;
+
+    r_fail := opg_glqz_eval_mem(raw_bf[..], raw_bad[..], 0.05, 0.90);
+    #assert r_fail.ok && !r_fail.passed && r_fail.mean_kl_nats > 1.0 && r_fail.top1_matches == 0;
 }
