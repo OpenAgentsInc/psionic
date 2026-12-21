@@ -1605,27 +1605,27 @@ gl_attn_trunk_decode_gqa :: (
                 sub0 := (sg & 3) * 4;
                 pos_q := pos0 + tq;
                 kp_lo := ifx is_swa > 0 && pos_q >= swa_win then (pos_q - swa_win + 1) else 0;
-                n_keys := pos_q + 1 - kp_lo;
-                k_per := (n_keys + n_splits - 1) / n_splits;
+                k_per := (pos_q + 1 - kp_lo + n_splits - 1) / n_splits;
                 s_lo := kp_lo + sp * k_per;
-                s_hi_raw := s_lo + k_per;
-                s_hi := ifx s_hi_raw < pos_q + 1 then s_hi_raw else (pos_q + 1);
+                s_hi := ifx s_lo + k_per < pos_q + 1 then (s_lo + k_per) else (pos_q + 1);
 
                 q_row0 := (kv_h * n_tok + tq) * 16 + sub0;
-                qb0 := (q_row0 + 0) * 64 + lane * 2;
-                qb1 := (q_row0 + 1) * 64 + lane * 2;
-                qb2 := (q_row0 + 2) * 64 + lane * 2;
-                qb3 := (q_row0 + 3) * 64 + lane * 2;
-
-                qu00 := q_f16_u32[qb0]; qu01 := q_f16_u32[qb0 + 1];
-                qu10 := q_f16_u32[qb1]; qu11 := q_f16_u32[qb1 + 1];
-                qu20 := q_f16_u32[qb2]; qu21 := q_f16_u32[qb2 + 1];
-                qu30 := q_f16_u32[qb3]; qu31 := q_f16_u32[qb3 + 1];
-
-                q00 := am_f16(qu00 & 65535); q01 := am_f16(qu00 >> 16); q02 := am_f16(qu01 & 65535); q03 := am_f16(qu01 >> 16);
-                q10 := am_f16(qu10 & 65535); q11 := am_f16(qu10 >> 16); q12 := am_f16(qu11 & 65535); q13 := am_f16(qu11 >> 16);
-                q20 := am_f16(qu20 & 65535); q21 := am_f16(qu20 >> 16); q22 := am_f16(qu21 & 65535); q23 := am_f16(qu21 >> 16);
-                q30 := am_f16(qu30 & 65535); q31 := am_f16(qu30 >> 16); q32 := am_f16(qu31 & 65535); q33 := am_f16(qu31 >> 16);
+                q00 := am_f16(q_f16_u32[(q_row0 + 0) * 64 + lane * 2] & 65535);
+                q01 := am_f16(q_f16_u32[(q_row0 + 0) * 64 + lane * 2] >> 16);
+                q02 := am_f16(q_f16_u32[(q_row0 + 0) * 64 + lane * 2 + 1] & 65535);
+                q03 := am_f16(q_f16_u32[(q_row0 + 0) * 64 + lane * 2 + 1] >> 16);
+                q10 := am_f16(q_f16_u32[(q_row0 + 1) * 64 + lane * 2] & 65535);
+                q11 := am_f16(q_f16_u32[(q_row0 + 1) * 64 + lane * 2] >> 16);
+                q12 := am_f16(q_f16_u32[(q_row0 + 1) * 64 + lane * 2 + 1] & 65535);
+                q13 := am_f16(q_f16_u32[(q_row0 + 1) * 64 + lane * 2 + 1] >> 16);
+                q20 := am_f16(q_f16_u32[(q_row0 + 2) * 64 + lane * 2] & 65535);
+                q21 := am_f16(q_f16_u32[(q_row0 + 2) * 64 + lane * 2] >> 16);
+                q22 := am_f16(q_f16_u32[(q_row0 + 2) * 64 + lane * 2 + 1] & 65535);
+                q23 := am_f16(q_f16_u32[(q_row0 + 2) * 64 + lane * 2 + 1] >> 16);
+                q30 := am_f16(q_f16_u32[(q_row0 + 3) * 64 + lane * 2] & 65535);
+                q31 := am_f16(q_f16_u32[(q_row0 + 3) * 64 + lane * 2] >> 16);
+                q32 := am_f16(q_f16_u32[(q_row0 + 3) * 64 + lane * 2 + 1] & 65535);
+                q33 := am_f16(q_f16_u32[(q_row0 + 3) * 64 + lane * 2 + 1] >> 16);
 
                 m0:f32 = GL_NEG_INF; l0:f32 = 0.0f32; a00:f32 = 0.0f32; a01:f32 = 0.0f32; a02:f32 = 0.0f32; a03:f32 = 0.0f32;
                 m1:f32 = GL_NEG_INF; l1:f32 = 0.0f32; a10:f32 = 0.0f32; a11:f32 = 0.0f32; a12:f32 = 0.0f32; a13:f32 = 0.0f32;
@@ -1633,37 +1633,16 @@ gl_attn_trunk_decode_gqa :: (
                 m3:f32 = GL_NEG_INF; l3:f32 = 0.0f32; a30:f32 = 0.0f32; a31:f32 = 0.0f32; a32:f32 = 0.0f32; a33:f32 = 0.0f32;
 
                 kv_base_h := kv_h * 64 + lane * 2;
-                g32_ln := lane >> 3;
-                pair_ln := lane >> 1;
-                hi_half := cast(u32)((lane & 1) * 16);
                 for step:s_lo..<s_hi {
                     slot := ifx is_swa > 0 then (step % kv_cap) else step;
-                    k0:f32 = 0.0f32; k1:f32 = 0.0f32; k2:f32 = 0.0f32; k3:f32 = 0.0f32;
-                    v0:f32 = 0.0f32; v1:f32 = 0.0f32; v2:f32 = 0.0f32; v3:f32 = 0.0f32;
-                    if is_swa == -2 {
-                        hb32 := slot * 40 + kv_h * 20;
-                        kp := (k_cache_u32[hb32 + pair_ln] >> hi_half) & 65535;
-                        kso := k_cache_u32[hb32 + 16 + g32_ln];
-                        ksc := am_f16(kso & 65535); kow := am_f16(kso >> 16);
-                        k0 = (f32(kp & 15)         + kow) * ksc;
-                        k1 = (f32((kp >> 4) & 15)  + kow) * ksc;
-                        k2 = (f32((kp >> 8) & 15)  + kow) * ksc;
-                        k3 = (f32((kp >> 12) & 15) + kow) * ksc;
-
-                        vp := (v_cache_u32[hb32 + pair_ln] >> hi_half) & 65535;
-                        vso := v_cache_u32[hb32 + 16 + g32_ln];
-                        vsc := am_f16(vso & 65535); vow := am_f16(vso >> 16);
-                        v0 = (f32(vp & 15)         + vow) * vsc;
-                        v1 = (f32((vp >> 4) & 15)  + vow) * vsc;
-                        v2 = (f32((vp >> 8) & 15)  + vow) * vsc;
-                        v3 = (f32((vp >> 12) & 15) + vow) * vsc;
-                    } else {
-                        kb := slot * 128 + kv_base_h;
-                        ku0 := k_cache_u32[kb]; ku1 := k_cache_u32[kb + 1];
-                        k0 = am_f16(ku0 & 65535); k1 = am_f16(ku0 >> 16); k2 = am_f16(ku1 & 65535); k3 = am_f16(ku1 >> 16);
-                        vu0 := v_cache_u32[kb]; vu1 := v_cache_u32[kb + 1];
-                        v0 = am_f16(vu0 & 65535); v1 = am_f16(vu0 >> 16); v2 = am_f16(vu1 & 65535); v3 = am_f16(vu1 >> 16);
-                    }
+                    k0 := ifx is_swa == -2 then (f32(((k_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16)) & 15)) + am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(k_cache_u32[slot * 128 + kv_base_h] & 65535);
+                    k1 := ifx is_swa == -2 then (f32(((k_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 4)) & 15)) + am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(k_cache_u32[slot * 128 + kv_base_h] >> 16);
+                    k2 := ifx is_swa == -2 then (f32(((k_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 8)) & 15)) + am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(k_cache_u32[slot * 128 + kv_base_h + 1] & 65535);
+                    k3 := ifx is_swa == -2 then (f32(((k_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 12)) & 15)) + am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(k_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(k_cache_u32[slot * 128 + kv_base_h + 1] >> 16);
+                    v0 := ifx is_swa == -2 then (f32(((v_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16)) & 15)) + am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(v_cache_u32[slot * 128 + kv_base_h] & 65535);
+                    v1 := ifx is_swa == -2 then (f32(((v_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 4)) & 15)) + am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(v_cache_u32[slot * 128 + kv_base_h] >> 16);
+                    v2 := ifx is_swa == -2 then (f32(((v_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 8)) & 15)) + am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(v_cache_u32[slot * 128 + kv_base_h + 1] & 65535);
+                    v3 := ifx is_swa == -2 then (f32(((v_cache_u32[slot * 40 + kv_h * 20 + (lane >> 1)] >> cast(u32)((lane & 1) * 16 + 12)) & 15)) + am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] >> 16)) * am_f16(v_cache_u32[slot * 40 + kv_h * 20 + 16 + (lane >> 3)] & 65535) else am_f16(v_cache_u32[slot * 128 + kv_base_h + 1] >> 16);
 
                     dot0 := am_simd_sum(q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3);
                     dot1 := am_simd_sum(q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3);

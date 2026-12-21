@@ -12,7 +12,7 @@ repo="$(cd "$here/../.." && pwd -P)"
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
   wt_main="$(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
-  for cand in "$repo" "$repo/vendor/coax" ${wt_main:+"$wt_main" "$wt_main/vendor/coax"} "$repo/.." "$repo/../.."; do
+  for cand in "$repo" "$repo/vendor/coax" ${wt_main:+"$wt_main" "$wt_main/vendor/coax"} "$repo/../coax" "$repo/.." "$repo/../.."; do
     [[ -d "$cand/coax" ]] || continue
     cand_abs="$(cd "$cand" && pwd -P)"
     prov="$cand_abs/coax/provenance.sh"
