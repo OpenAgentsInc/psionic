@@ -12,7 +12,8 @@
 #        PTX_BUNDLE=1 psionic/platform/inkling-cuda-build.sh [OUT_DIR]
 #        PTX_BUNDLE=only psionic/platform/inkling-cuda-build.sh [OUT_DIR]
 #        TARGET=windows CC=x86_64-w64-mingw32-gcc psionic/platform/inkling-cuda-build.sh [OUT_DIR]
-# Env:   PTX_ARCHES="75 80 89 90 100 120" (filtered to virtual arches supported by host nvcc)
+# Env:   PTX_ARCHES="75 80 86 89 90 100 103 120" (filtered to virtual arches supported by host nvcc)
+#        CUBIN_ARCHES="75 80 86 89 90 100 103 120" (native ELF CUBIN slices assembled via ptxas for zero PTX JIT)
 #        NVCC=/path/to/nvcc
 #        LDFLAGS is passed to the link, for a toolchain whose libraries are not on its default path.
 set -euo pipefail
@@ -11247,7 +11248,7 @@ PY
 
   local supported_list=""
   supported_list="$("$nvcc_bin" --list-gpu-arch 2>/dev/null || true)"
-  local requested="${PTX_ARCHES:-75 80 89 90 100 120}"
+  local requested="${PTX_ARCHES:-75 80 86 89 90 100 103 120}"
   local arches=()
   local probe_cu="$out/obj/arch-probe.cu"
   printf '__global__ void oa_probe(void) {}\n' > "$probe_cu"
@@ -11269,28 +11270,21 @@ PY
   fi
 
   local pids=()
-  local ptx_args=()
+  local bundle_args=()
   for sm in "${arches[@]}"; do
     local ptx_file="$out/obj/inkling-kernels-sm${sm}.ptx"
     local arch_flag="compute_${sm}"
-    if [ "$sm" = "120" ]; then
-      local p120="$out/obj/ink-probe-120a.cu"
-      printf '__global__ void ink_p120(void) {}\n' > "$p120"
-      if "$nvcc_bin" "${nvcc_flags[@]}" -arch="compute_120a" "$p120" -o "$out/obj/ink-probe-120a.ptx" >/dev/null 2>&1; then
-        arch_flag="compute_120a"
+    if [ "$sm" = "90" ] || [ "$sm" = "100" ] || [ "$sm" = "103" ] || [ "$sm" = "120" ]; then
+      local pa="$out/obj/ink-probe-${sm}a.cu"
+      printf '__global__ void ink_p%s(void) {}\n' "$sm" > "$pa"
+      if "$nvcc_bin" "${nvcc_flags[@]}" -arch="compute_${sm}a" "$pa" -o "$out/obj/ink-probe-${sm}a.ptx" >/dev/null 2>&1; then
+        arch_flag="compute_${sm}a"
       fi
-      rm -f "$p120" "$out/obj/ink-probe-120a.ptx"
-    elif [ "$sm" = "90" ]; then
-      local p90="$out/obj/ink-probe-90a.cu"
-      printf '__global__ void ink_p90(void) {}\n' > "$p90"
-      if "$nvcc_bin" "${nvcc_flags[@]}" -arch="compute_90a" "$p90" -o "$out/obj/ink-probe-90a.ptx" >/dev/null 2>&1; then
-        arch_flag="compute_90a"
-      fi
-      rm -f "$p90" "$out/obj/ink-probe-90a.ptx"
+      rm -f "$pa" "$out/obj/ink-probe-${sm}a.ptx"
     fi
     "$nvcc_bin" "${nvcc_flags[@]}" -Xptxas -v -arch="${arch_flag}" "$nvcc_src" -o "$ptx_file" > "$out/obj/inkling-ptxas-sm${sm}.log" 2>&1 &
     pids+=($!)
-    ptx_args+=("${sm}:${ptx_file}")
+    bundle_args+=("ptx:${sm}:${ptx_file}")
   done
   local failed=0
   for p in "${pids[@]}"; do
@@ -11301,22 +11295,52 @@ PY
     exit 1
   fi
 
-  # Verify real SASS assembly via ptxas on sm_90a and sm_120a: require 0 B stack frame & 0 B spills on every kernel!
+  # Assemble native ELF SASS CUBIN slices for zero driver PTX JIT (CUDA_DISABLE_PTX_JIT=1)
+  # and verify kernel-spill-policy v1 on sm_90a / sm_120a.
   local ptxas_bin="${nvcc_root}/bin/ptxas"
   if [ ! -x "$ptxas_bin" ] && command -v ptxas >/dev/null 2>&1; then
     ptxas_bin="$(command -v ptxas)"
   fi
   if [ -x "$ptxas_bin" ]; then
+    local req_cubin="${CUBIN_ARCHES:-75 80 86 89 90 100 103 120}"
+    local cubin_pids=()
+    local cubin_sms=()
+    for csm in $req_cubin; do
+      local ptx_f="$out/obj/inkling-kernels-sm${csm}.ptx"
+      if [ -f "$ptx_f" ]; then
+        local gpu_arch="sm_${csm}"
+        if grep -q "\.target sm_${csm}a" "$ptx_f" 2>/dev/null; then
+          gpu_arch="sm_${csm}a"
+        fi
+        local ptxas_log="$out/obj/inkling-ptxas-sm${csm}.log"
+        local cubin_f="$out/obj/inkling-kernels-sm${csm}.cubin"
+        "$ptxas_bin" -v --gpu-name="$gpu_arch" "$ptx_f" -o "$cubin_f" > "$ptxas_log" 2>&1 &
+        cubin_pids+=($!)
+        cubin_sms+=("$csm")
+      fi
+    done
+    local cfailed=0
+    for cp in "${cubin_pids[@]}"; do
+      if ! wait "$cp"; then cfailed=1; fi
+    done
+    if [ "$cfailed" -ne 0 ]; then
+      echo "inkling-cuda-build.sh: ptxas native CUBIN assembly failed" >&2
+      exit 1
+    fi
+    for csm in "${cubin_sms[@]}"; do
+      local cubin_f="$out/obj/inkling-kernels-sm${csm}.cubin"
+      if [ -s "$cubin_f" ]; then
+        bundle_args+=("cubin:${csm}:${cubin_f}")
+      fi
+    done
     for check_sm in 90 120; do
       local ptx_f="$out/obj/inkling-kernels-sm${check_sm}.ptx"
-      if [ -f "$ptx_f" ]; then
+      local ptxas_log="$out/obj/inkling-ptxas-sm${check_sm}.log"
+      if [ -f "$ptx_f" ] && [ -s "$ptxas_log" ]; then
         local gpu_arch="sm_${check_sm}"
         if grep -q "\.target sm_${check_sm}a" "$ptx_f" 2>/dev/null; then
           gpu_arch="sm_${check_sm}a"
         fi
-        local ptxas_log="$out/obj/inkling-ptxas-sm${check_sm}.log"
-        "$ptxas_bin" -v --gpu-name="$gpu_arch" "$ptx_f" -o "$out/obj/inkling-kernels-sm${check_sm}.cubin" > "$ptxas_log" 2>&1
-        rm -f "$out/obj/inkling-kernels-sm${check_sm}.cubin"
         python3 - "$gpu_arch" "$ptxas_log" "$repo/psionic/lib/kernel-spill-policy.coax" << 'PY'
 import re, sys
 arch, log_path, policy_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -11360,20 +11384,23 @@ PY
   fi
 
   # Pack little-endian PSPTX1 v1 multi-arch bundle (see psionic/platform/cuda-host.h).
-  python3 - "$bundle_out" "${ptx_args[@]}" << 'PY'
+  python3 - "$bundle_out" "${bundle_args[@]}" << 'PY'
 import hashlib, os, struct, sys
 
 out_path = sys.argv[1]
 items = []
 for spec in sys.argv[2:]:
-    sm_str, ptx_path = spec.split(":", 1)
+    kind, sm_str, img_path = spec.split(":", 2)
     sm = int(sm_str)
-    with open(ptx_path, "rb") as f:
-        data = f.read().rstrip(b"\x00")
+    flags = 1 if kind == "cubin" else 0
+    with open(img_path, "rb") as f:
+        data = f.read()
+    if flags == 0:
+        data = data.rstrip(b"\x00")
     if not data:
-        raise SystemExit(f"empty PTX image for sm_{sm}: {ptx_path}")
-    items.append((sm, data, hashlib.sha256(data).digest()))
-items.sort(key=lambda x: x[0])
+        raise SystemExit(f"empty {kind} image for sm_{sm}: {img_path}")
+    items.append((flags, sm, data, hashlib.sha256(data).digest()))
+items.sort(key=lambda x: (x[1], -x[0]))
 
 header_size = 16
 entry_size = 56
@@ -11383,15 +11410,18 @@ offset = (offset + 7) & ~7
 table = bytearray()
 payloads = bytearray()
 cur = offset
-for sm, data, digest in items:
+for flags, sm, data, digest in items:
     pad = ((cur + 7) & ~7) - cur
     if pad:
         payloads.extend(b"\x00" * pad)
         cur += pad
-    table.extend(struct.pack("<IIQQ32s", sm, 0, cur, len(data), digest))
+    table.extend(struct.pack("<IIQQ32s", sm, flags, cur, len(data), digest))
     payloads.extend(data)
-    payloads.append(0)  # mandatory NUL terminator for cuModuleLoadDataEx()
-    cur += len(data) + 1
+    if flags == 0:
+        payloads.append(0)  # mandatory NUL terminator for cuModuleLoadDataEx()
+        cur += len(data) + 1
+    else:
+        cur += len(data)
 
 head_pad = offset - (header_size + len(table))
 tmp_path = out_path + f".tmp.{os.getpid()}"
@@ -11403,9 +11433,9 @@ with open(tmp_path, "wb") as f:
     f.write(payloads)
 os.replace(tmp_path, out_path)
 
-arch_summary = ", ".join(f"sm_{sm}({len(d) // 1024}KB)" for sm, d, _ in items)
+arch_summary = ", ".join(f"{'cubin' if fl == 1 else 'ptx'}:sm_{sm}({len(d) // 1024}KB)" for fl, sm, d, _ in items)
 total_bytes = os.path.getsize(out_path)
-print(f"packed {out_path} ({total_bytes} bytes, {len(items)} arches: {arch_summary})")
+print(f"packed {out_path} ({total_bytes} bytes, {len(items)} slices: {arch_summary})")
 PY
 }
 

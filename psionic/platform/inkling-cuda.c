@@ -4246,26 +4246,12 @@ typedef int (*InkCuDeviceGetAttrFn)(int *pi, int attrib, int dev);
 
 static int ink_detect_cuda_cc_enabled(void) {
     const char *env_cc = getenv("INK_CC_MODE");
-    if (env_cc && *env_cc) return atoi(env_cc) != 0;
-#if !defined(_WIN32)
-    void *nvml = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (nvml) {
-        typedef int (*NvmlInitFn)(void);
-        typedef struct { unsigned int cc_feature; unsigned int dev_tools; unsigned int env; } NvmlCcState;
-        typedef int (*NvmlGetCcFn)(NvmlCcState *);
-        void *s_init = dlsym(nvml, "nvmlInit_v2");
-        void *s_cc   = dlsym(nvml, "nvmlSystemGetConfComputeState");
-        if (s_init && s_cc) {
-            NvmlInitFn fn_init = NULL;
-            NvmlGetCcFn fn_cc = NULL;
-            memcpy(&fn_init, &s_init, sizeof fn_init);
-            memcpy(&fn_cc, &s_cc, sizeof fn_cc);
-            NvmlCcState st = {0, 0, 0};
-            if (fn_init() == 0 && fn_cc(&st) == 0 && st.cc_feature != 0) return 1;
-        }
+    if (env_cc && *env_cc) {
+        int forced = 0;
+        if (pc_parse_cc_override(env_cc, &forced) == 1) return forced;
+        return atoi(env_cc) != 0;
     }
-#endif
-    return 0;
+    return pc_is_confidential_compute();
 }
 
 static void ink_cuda_pin_l2_persisting_window(InkSession *s, const PcDeviceInfo *info, size_t hot_bytes) {
@@ -6461,6 +6447,11 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
         free(src);
         if (cs != PC_OK) {
             snprintf(err, err_bytes, "compile %s: %s", kernel_path, pc_log());
+            free(ablate_host);
+            ink_close(s); return 1;
+        }
+        if (pc_verify_no_ptx_jit() != PC_OK) {
+            snprintf(err, err_bytes, "CUDA PTX JIT guard failed (%s): %s", kernel_path, pc_log());
             free(ablate_host);
             ink_close(s); return 1;
         }
@@ -12050,6 +12041,11 @@ int ink_test_quant_kernels(const char *kernel_path, char *err, size_t err_bytes)
     PcStatus st = pc_compile_bytes(src, src_len, "inkling_quant_test", &mod, &compile_s);
     free(src);
     if (st != PC_OK) { snprintf(err, err_bytes, "compile %s: %s", kernel_path, pc_log()); return 1; }
+    if (pc_verify_no_ptx_jit() != PC_OK) {
+        snprintf(err, err_bytes, "CUDA PTX JIT guard failed (%s): %s", kernel_path, pc_log());
+        (void)pc_unload(mod);
+        return 1;
+    }
 
     int rc = 1;
     PcStream stream = NULL;

@@ -3515,6 +3515,15 @@ GlMetalEngine *gl_metal_open(const GlMetalConfig *cfg, char *err, size_t err_cap
     free(ksrc);
     if (cst != PC_OK) {
         if (err) snprintf(err, err_cap, "CUDA kernel load/compile failed (%s): %s", kpath, pc_log());
+        if (has_df_st) gl_st_close(&df_st);
+        if (has_trunk_st) gl_st_close(&trunk_st);
+        gl_metal_close(e);
+        return NULL;
+    }
+    if (pc_verify_no_ptx_jit() != PC_OK) {
+        if (err) snprintf(err, err_cap, "CUDA PTX JIT guard failed (%s): %s", kpath, pc_log());
+        if (has_df_st) gl_st_close(&df_st);
+        if (has_trunk_st) gl_st_close(&trunk_st);
         gl_metal_close(e);
         return NULL;
     }
