@@ -22,11 +22,12 @@ are now Parts IV and V of the Metaverse Engine book.
 
 ## Start here
 
-- **Navigating 284 chapters (Core ML & Executor Spine vs. Model Targets Appendix):**
+- **Navigating 294 chapters (Core ML & Executor Spine vs. Model Targets Appendix):**
   Start with the **Core ML & Executor Spine** (Parts I–V, X–XII, XX, XXII–XXIV,
-  and XXVIII: tensors, inference primitives, decision services, Pylons, autodiff,
-  exact compiled weight executors, hybrid routing, live Bitcoin settlement, and
-  Byzantine-safe decentralized training). Treat individual model-architecture
+  XXVIII, and XXX: tensors, inference primitives, decision services, Pylons,
+  autodiff, exact compiled weight executors, hybrid routing, live Bitcoin
+  settlement, Byzantine-safe decentralized training, and frontier pretraining
+  engineering from scratch). Treat individual model-architecture
   parts (Parts VI–IX, XIII–XVIII, Part XXVII Inkling 2 Mini, and Part XXIX
   Olmicro) as a **Model Targets & Open-Science Training Appendix**—read the
   target you are running, training, or extending.
@@ -413,6 +414,24 @@ run examples directly without the check command.
 | [282. Extend Olmicro: depth looping, MoE upcycling and ultra-long context](ch282-extend-olmicro-beyond-its-baseline.md) | Partly implemented: olmicro-extend-v1, #authority binary64 CPU looped super-block slot/identity, Branch-Train-MiX top-k MoE upcycling & collapse gate, Q8_0 KV & 1M residency planner (live trained extensions remain) | `#authority` looped super-block slot indexer & zero-init identity, Branch-Train-MiX top-k MoE upcycling & `> 90%` collapse refusal, symmetric Q8_0 KV roundtrip, and 1M hybrid SWA/global residency planner (`4.56 GiB` on 2.7B); live trained extensions remain. |
 | [283. Exact compiled cores and weight-space surgery on Olmicro](ch283-exact-cores-and-weight-space-surgery-on-olmicro.md) | Partly implemented: olmicro-surgery-v1, #authority binary64 CPU beta>1 emergence scan, reversible base-bound head clamping, range-checked exact-core seam & H2_ROUTING_ONLY tamper guard (live 1,707-checkpoint traces & grafted training remain) | `#authority` `beta > 1` emergence scan, base-bound reversible causal clamping with control-patch enforcement, range-checked exact-core dispatch seam, and `H2_ROUTING_ONLY` 1-ULP frozen-core tamper guard; live checkpoint traces and grafted training remain. |
 | [284. Ship local Olmicro specialists, FIM and speculative drafters](ch284-ship-local-olmicro-specialists-and-drafters.md) | Partly implemented: olmicro-ship-v1, #authority speculative/FIM/shipping + live RTX 4080 K=4 bit-exact GDN rollback on 275M-base (live FIM serving & Desktop integration remain) | `#authority` speculative breakeven gate, GDN rollback, residual distribution, FIM boundary, shipping manifest, and live RTX 4080 `K=4` speculative GDN rollback (`0.000000e+00` bit-exact on `275M-base`); live FIM serving and Desktop integration remain. |
+| [285. Pretraining corpora, deduplication and quality filtering](ch285-pretraining-corpora-deduplication-and-filtering.md) | Unimplemented: design draft | WARC HTML/math/code extraction, PII & toxicity filtering, exact + MinHash/LSH & semantic clustering dedup, fastText/perplexity filtering, benchmark decontamination, and OCR/PDF multimodal corpus assembly. |
+| [286. Data mixtures, curricula and packed sequences](ch286-data-mixtures-curricula-and-packed-sequences.md) | Unimplemented: design draft | Automated domain mixtures (DoReMi/RegMix), mid-training/cooldown annealing, synthetic rephrasing, FIM & repo-graph packing, cross-document attention masking, context curricula, multi-epoch/multilingual schedules, continual replay, and RHO-LOSS online batch selection. |
+| [287. Modern tokenizers, superwords and n-gram embeddings](ch287-modern-tokenizers-superwords-and-ngram-embeddings.md) | Unimplemented: design draft | Byte-level BPE, Unigram LM/SentencePiece, WordPiece, vocab scaling, regex & digit splitting, SuperBPE multi-word merging, byte-latent patching (BLT/H-Net/MegaByte), hashed n-gram/Engram lookup tables, embedding tying, BPE-dropout, control tokens, cross-lingual fertility, and vocabulary surgery. |
+| [288. Attention variants, SSM hybrids and long-context positioning](ch288-attention-variants-ssm-hybrids-and-long-context.md) | Unimplemented: design draft | GQA/MQA, Multi-Head Latent Attention (MLA), sliding-window + global hybrids, Native Sparse Attention (NSA), linear-attention/SSM hybrids (Gated DeltaNet, Mamba-2, RWKV), RoPE/YaRN/NTK, ALiBi/NoPE, YOCO/CLA KV sharing, Differential Attention, ResFormer value residuals, attention sinks, TTT layers, and Titans memory. |
+| [289. Sparse MoE routing, multi-token prediction and depth architectures](ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md) | Unimplemented: design draft | Fine-grained + shared sparse MoE, auxiliary-loss-free bias load balancing, Mixture-of-Depths (MoD), Multi-Token Prediction (MTP), looped/recurrent depth, masked & block-diffusion LMs, QK-Norm, Peri-LN/mHC, SwiGLU/GeGLU, logit soft-capping, z-loss, depth init, parallel blocks, early-fusion multimodal, and low-rank bottlenecks. |
+| [290. Optimizers, hyperparameter transfer and learning-rate schedules](ch290-optimizers-hyperparameter-transfer-and-lr-schedules.md) | Unimplemented: design draft | Decoupled AdamW, Lion, Sophia, Muon (Newton-Schulz), Distributed Shampoo/SOAP, Adafactor, Schedule-Free, K-FAC, Cosine vs. WSD schedules, muP & CompleteP transfer, independent weight decay, critical batch-size warmup, EMA/SWA/model soups, and spectral regularization. |
+| [291. Low-precision pretraining and training stability](ch291-low-precision-pretraining-and-training-stability.md) | Unimplemented: design draft | FP8 (E4M3/E5M2 delayed vs. block-wise scaling), FP4/NVFP4/MXFP4 with Random Hadamard Transforms, BF16/FP8 stochastic rounding, adaptive gradient clipping, spike-skip & EMA rollback, loss-spike norm telemetry, QAT for INT4/FP4 deployment, and 2:4 structured sparsity. |
+| [292. Scaling laws, isoFLOP curves and compute allocation](ch292-scaling-laws-isoflop-and-compute-allocation.md) | Unimplemented: design draft | Kaplan vs. Chinchilla, isoFLOP parabola extrapolation, broken scaling laws, inference-optimal over-training, MoE sparsity/granularity laws, data-constrained multi-epoch laws, vocab & precision scaling, downstream BPB predictability, optimal LR/`B_crit`, synthetic collapse bounds, pretraining vs. test-time compute, and context scaling. |
+| [293. Five-dimensional parallelism and fused training kernels](ch293-five-dimensional-parallelism-and-training-kernels.md) | Unimplemented: design draft | ZeRO-1/2/3 & FSDP2, Megatron TP/SP, Pipeline Parallelism (1F1B/DualPipe/ZeroBubble), Context Parallelism (Ring/Ulysses), Expert Parallelism all-to-all dispatch, FlashAttention-3/4, chunked fused linear cross-entropy, selective activation checkpointing, Triton/CUTLASS epilogues, NCCL tuning, elastic async checkpointing, straggler/SDC detection, and DiLoCo clusters. |
+| [294. Pretraining evaluation, interpretability and automated ML research](ch294-pretraining-evaluation-interpretability-and-automated-rd.md) | Unimplemented: design draft | Tokenizer-invariant bits-per-byte (BPB) harnesses, statistical benchmark contamination detection, Sparse Autoencoders (SAEs) & cross-checkpoint circuit tracing, capability elicitation, speculative drafter co-training (Medusa/EAGLE/DFlash) & KV compression, autonomous ML/kernel evolutionary loops, synthetic evals, reward-hacking audits, and weak-to-strong generalization. |
+
+Part XXX ([chapters 285–294](ch285-pretraining-corpora-deduplication-and-filtering.md))
+specifies Psionic's complete open-science frontier pretraining handbook as
+design drafts — covering pretraining corpora and curricula, modern tokenizers
+and hashed n-gram/Engram embeddings, attention/SSM hybrids, sparse MoE and MTP,
+Muon/SOAP/$\mu$P/CompleteP optimization, FP8/FP4 stability, isoFLOP scaling
+laws, 5D parallelism and fused training kernels, and tokenizer-invariant BPB
+evaluation, SAEs, and verifier-gated autonomous ML/kernel research.
 
 Part XXIX ([chapters 275–284](ch275-olmicro-architecture-and-pinning.md),
 specified in [the Olmicro target document](../../psionic/docs/targets/olmicro.md) and

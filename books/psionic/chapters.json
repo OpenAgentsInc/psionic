@@ -6604,6 +6604,181 @@
         "cuda"
       ],
       "adopted_by": []
+    },
+    {
+      "number": 285,
+      "title": "Pretraining corpora, deduplication and quality filtering",
+      "file": "ch285-pretraining-corpora-deduplication-and-filtering.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        54,
+        55,
+        120,
+        122
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 286,
+      "title": "Data mixtures, curricula and packed sequences",
+      "file": "ch286-data-mixtures-curricula-and-packed-sequences.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        108,
+        120,
+        122,
+        285
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 287,
+      "title": "Modern tokenizers, superwords and n-gram embeddings",
+      "file": "ch287-modern-tokenizers-superwords-and-ngram-embeddings.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        52,
+        94,
+        123,
+        285
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 288,
+      "title": "Attention variants, SSM hybrids and long-context positioning",
+      "file": "ch288-attention-variants-ssm-hybrids-and-long-context.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        41,
+        42,
+        62,
+        277
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 289,
+      "title": "Sparse MoE routing, multi-token prediction and depth architectures",
+      "file": "ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        61,
+        87,
+        267,
+        282,
+        288
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 290,
+      "title": "Optimizers, hyperparameter transfer and learning-rate schedules",
+      "file": "ch290-optimizers-hyperparameter-transfer-and-lr-schedules.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        124,
+        128,
+        278
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 291,
+      "title": "Low-precision pretraining and training stability",
+      "file": "ch291-low-precision-pretraining-and-training-stability.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        60,
+        82,
+        124,
+        266,
+        278,
+        290
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 292,
+      "title": "Scaling laws, isoFLOP curves and compute allocation",
+      "file": "ch292-scaling-laws-isoflop-and-compute-allocation.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        128,
+        278,
+        286,
+        289,
+        290,
+        291
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 293,
+      "title": "Five-dimensional parallelism and fused training kernels",
+      "file": "ch293-five-dimensional-parallelism-and-training-kernels.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        41,
+        122,
+        132,
+        133,
+        134,
+        135,
+        272,
+        280,
+        289
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 294,
+      "title": "Pretraining evaluation, interpretability and automated ML research",
+      "file": "ch294-pretraining-evaluation-interpretability-and-automated-rd.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        75,
+        102,
+        119,
+        248,
+        249,
+        283,
+        285,
+        287,
+        292,
+        293
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
     }
   ]
 }

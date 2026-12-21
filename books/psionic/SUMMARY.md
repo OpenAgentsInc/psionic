@@ -356,16 +356,31 @@
 - [283. Exact compiled cores and weight-space surgery on Olmicro](ch283-exact-cores-and-weight-space-surgery-on-olmicro.md) — partly implemented
 - [284. Ship local Olmicro specialists, FIM and speculative drafters](ch284-ship-local-olmicro-specialists-and-drafters.md) — partly implemented
 
+**XXX. Frontier pretraining engineering from scratch**
+
+- [285. Pretraining corpora, deduplication and quality filtering](ch285-pretraining-corpora-deduplication-and-filtering.md) — design draft
+- [286. Data mixtures, curricula and packed sequences](ch286-data-mixtures-curricula-and-packed-sequences.md) — design draft
+- [287. Modern tokenizers, superwords and n-gram embeddings](ch287-modern-tokenizers-superwords-and-ngram-embeddings.md) — design draft
+- [288. Attention variants, SSM hybrids and long-context positioning](ch288-attention-variants-ssm-hybrids-and-long-context.md) — design draft
+- [289. Sparse MoE routing, multi-token prediction and depth architectures](ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md) — design draft
+- [290. Optimizers, hyperparameter transfer and learning-rate schedules](ch290-optimizers-hyperparameter-transfer-and-lr-schedules.md) — design draft
+- [291. Low-precision pretraining and training stability](ch291-low-precision-pretraining-and-training-stability.md) — design draft
+- [292. Scaling laws, isoFLOP curves and compute allocation](ch292-scaling-laws-isoflop-and-compute-allocation.md) — design draft
+- [293. Five-dimensional parallelism and fused training kernels](ch293-five-dimensional-parallelism-and-training-kernels.md) — design draft
+- [294. Pretraining evaluation, interpretability and automated ML research](ch294-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
+
 Proposed: [full table of contents and prerequisites](PLAN.md), from early
 Elephant/Mammoth through gpt-oss, Mistral and DeepSeek, nanochat
 pretraining/post-training, NVIDIA retrieval, vision, motion, speech, scientific
 ML, world generation, robot policies, production
 hosting, inference across a mesh, Inkling 2 Mini, decentralized Pylon
-training, and Olmicro hybrid training/swarm extensions.
+training, Olmicro hybrid training/swarm extensions, and frontier pretraining
+engineering from scratch.
 Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code
 (200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the
 [introduction](README.md) table gives each one's exact status. Small-robot
-chapters 256 and 260–265 remain design drafts.
+chapters 256 and 260–265 and frontier-pretraining chapters 285–294 remain
+design drafts.
 Earlier chapter status rows retain their runnable scopes.
 The physics engine and spacecraft chapters
 are in the Metaverse Engine book.
