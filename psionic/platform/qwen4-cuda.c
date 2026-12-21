@@ -8455,6 +8455,7 @@ static int q4_launch_shexp_gu(Qwen4Session *s, const Q4GpuTensor *w_gate, const 
     }
 
     if (w_gate->qtype == w_up->qtype && w_gate->row_bytes == w_up->row_bytes &&
+        w_gate->dev && w_up->dev &&
         (cols & 255) == 0 && (w_gate->row_bytes & 1) == 0 &&
         (w_gate->qtype == QWEN4_GGML_Q4_S4 || w_gate->qtype == QWEN4_GGML_Q8_0 ||
          w_gate->qtype == QWEN4_GGML_Q4_K  || w_gate->qtype == QWEN4_GGML_Q4_0)) {
@@ -8987,7 +8988,7 @@ static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x,
         }
     }
 
-    if (W->qtype == QWEN4_GGML_BF16 && (cols & 255) == 0 && W->row_bytes == cols * 2 &&
+    if (W->qtype == QWEN4_GGML_BF16 && W->dev && (cols & 255) == 0 && W->row_bytes == cols * 2 &&
         scale_out == 1.0f && add_out == 0 && s->cur_gate_ctrl == s->d_always_one) {
         return q4_launch_proj_bf16_buf(s, rows, cols, 0, W->dev, W->u16_count / 2,
                                        d_x, x_byte_off, d_out, out_byte_off, n_tokens);
@@ -9007,7 +9008,7 @@ static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x,
         }
     }
 
-    if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one &&
+    if (s->use_mma_bf16 && W->dev && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one &&
         q4_qtype_mma_supported(W->qtype)) {
         int64_t x_u32_base = 0;
         if (q4_ensure_x_bf16(s, d_x, x_byte_off, cols, n_tokens, &x_u32_base) == 0) {
@@ -9061,7 +9062,7 @@ static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x,
     }
 
     Q4KId dp_kid = q4_dp4a_kid_for_qtype(W->qtype);
-    if (dp_kid != Q4K_COUNT && (cols & 255) == 0 && (W->row_bytes & 1) == 0) {
+    if (dp_kid != Q4K_COUNT && W->dev && (cols & 255) == 0 && (W->row_bytes & 1) == 0) {
         int64_t x_blk_base = 0;
         if (q4_ensure_x_q8(s, d_x, x_byte_off, cols, n_tokens, &x_blk_base) == 0) {
             return q4_launch_dp4a_with_q8(s, dp_kid, W, s->d_x_q8_qs, s->d_x_q8_dm, x_blk_base,
@@ -10576,7 +10577,7 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
     }
 
     if (kv_only && qkv_merged && !s->has_legacy_lora_binds && !q4_sgmv_hooks_active(s) &&
-        (L->attn_qkv.is_q8s || L->attn_qkv.is_fp8 || L->attn_qkv.is_mxfp8 || (L->attn_qkv.row_bytes & 1) == 0)) {
+        (L->attn_qkv.is_q8s || L->attn_qkv.is_fp8 || L->attn_qkv.is_mxfp8 || (L->attn_qkv.dev && (L->attn_qkv.row_bytes & 1) == 0))) {
         Q4GpuTensor kv_sub = L->attn_qkv;
         if (L->attn_qkv.is_q8s) {
             kv_sub.q8s_blk_off = L->attn_qkv.q8s_blk_off + (int64_t)q_gate_dim * (L->attn_qkv.cols >> 5);
@@ -10613,6 +10614,9 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
                                     n_tokens, (int)n_embd, (int)kv_dim, (int)q_stride, (int)v_off, 1, 1.0f)) return 1;
         }
     } else if (!kv_only && n_tokens <= 8 && !s->has_legacy_lora_binds &&
+               L->attn_q.dev && L->attn_k.dev && L->attn_v.dev &&
+               !(s->use_sm120_nvfp4 && (L->attn_q.is_mxfp8 || L->attn_q.is_nvfp4)) &&
+               !(s->use_sm90_fp8 && L->attn_q.is_fp8) &&
                L->attn_q.qtype == QWEN4_GGML_Q4_S4 && L->attn_k.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_v.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_q.rows == q_gate_dim && L->attn_k.rows == kv_dim && L->attn_v.rows == kv_dim &&
@@ -16999,7 +17003,8 @@ int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
     memset(sl->verify_graph_res_hc, 0, sizeof(sl->verify_graph_res_hc));
     memset(sl->mtp_init_graphs, 0, sizeof(sl->mtp_init_graphs));
     memset(sl->draft_graphs, 0, sizeof(sl->draft_graphs));
-    if (primary->dflash_ready && !primary->dflash_slot_claimed) {
+    if (primary->dflash_ready && !primary->dflash_slot_claimed &&
+        (slot_max_ctx <= 0 || slot_max_ctx >= 256)) {
         sl->dflash_ready = 1;
         primary->dflash_slot_claimed = 1;
     } else {
@@ -17492,6 +17497,9 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
                                     n_slots, (int)n_embd, (int)kv_dim, (int)q_stride, (int)v_off, 0, 1.0f)) return 1;
         }
     } else if (n_slots <= 8 && !s->has_legacy_lora_binds &&
+               L->attn_q.dev && L->attn_k.dev && L->attn_v.dev &&
+               !(s->use_sm120_nvfp4 && (L->attn_q.is_mxfp8 || L->attn_q.is_nvfp4)) &&
+               !(s->use_sm90_fp8 && L->attn_q.is_fp8) &&
                L->attn_q.qtype == QWEN4_GGML_Q4_S4 && L->attn_k.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_v.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_q.rows == q_gate_dim && L->attn_k.rows == kv_dim && L->attn_v.rows == kv_dim &&
@@ -20009,15 +20017,17 @@ static int qwen4_step_mtp_dflash(Qwen4Session *s,
         int64_t ch_elems  = 8192LL * 3LL;
         int64_t ple_elems = hp->hc_dim * 9LL;
         int64_t tot_commit = (int64_t)s->n_recr_trunk * ch_elems + (has_ple_buf ? ple_elems : 0);
-        PcBuffer ple_ring_v = has_ple_buf ? s->d_ring_ple_conv_hist : s->d_mtp_h_nextn;
-        PcBuffer ple_out_v  = has_ple_buf ? s->d_ple_conv_hist      : s->d_mtp_h_nextn;
+        PcBuffer h_next_v   = (s->d_mtp_h_nextn != 0) ? s->d_mtp_h_nextn : s->d_logits;
+        PcBuffer r_hc_v     = (s->d_ring_trunk_hc != 0) ? s->d_ring_trunk_hc : s->d_logits;
+        PcBuffer ple_ring_v = has_ple_buf ? s->d_ring_ple_conv_hist : h_next_v;
+        PcBuffer ple_out_v  = has_ple_buf ? s->d_ple_conv_hist      : h_next_v;
         int64_t  ple_ring_c = has_ple_buf ? ((int64_t)Q4_RING_SLOTS * ple_elems) : 1;
         int64_t  ple_out_c  = has_ple_buf ? ple_elems : 1;
         PcArg acom[21] = {
             a_int(0), a_int(0), a_int(1), a_int(a), a_int(a),
             a_int(s->n_recr_trunk), a_int(Q4_RING_SLOTS), a_int(has_ple_buf),
             a_int(0), a_int(ch_elems), a_int(ple_elems),
-            a_view(s->d_ring_trunk_hc, 0, 1), a_view(s->d_mtp_h_nextn, 0, 1),
+            a_view(r_hc_v, 0, 1), a_view(h_next_v, 0, 1),
             a_view(s->d_logits, 0, 1), a_view(s->d_logits, 0, 1),
             a_view(s->d_logits, 0, 1), a_view(s->d_logits, 0, 1),
             a_view(s->d_ring_gdn_conv_hist, 0, (int64_t)s->n_recr_trunk * Q4_RING_SLOTS * ch_elems),
@@ -21383,6 +21393,9 @@ static int q4_run_qsa_slots_verify(Qwen4Session *s, const Q4CudaLayer *L, int il
                                     T_tot, (int)n_embd, (int)kv_dim, (int)q_stride, (int)v_off, 0, 1.0f)) return 1;
         }
     } else if (T_tot <= 8 && !s->has_legacy_lora_binds &&
+               L->attn_q.dev && L->attn_k.dev && L->attn_v.dev &&
+               !(s->use_sm120_nvfp4 && (L->attn_q.is_mxfp8 || L->attn_q.is_nvfp4)) &&
+               !(s->use_sm90_fp8 && L->attn_q.is_fp8) &&
                L->attn_q.qtype == QWEN4_GGML_Q4_S4 && L->attn_k.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_v.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_q.rows == q_gate_dim && L->attn_k.rows == kv_dim && L->attn_v.rows == kv_dim &&
