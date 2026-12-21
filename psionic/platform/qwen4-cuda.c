@@ -728,7 +728,7 @@ static const int g_q4_kthreads[Q4K_COUNT] = {
     256, /* q4_spec_reject_s2 */
     128, /* q4_lora_a_bf16 */
     128, /* q4_lora_b_bf16 */
-    256, /* q4_hc_combine_norm_gate */
+    512, /* q4_hc_combine_norm_gate */
     1024,/* q4_route_permute_prepare */
     256, /* q4_moe_finalize_warp_per_token */
     256, /* q4_gumbel_s1 */
@@ -1068,6 +1068,7 @@ struct Qwen4Session {
     PcBuffer          d_hc_lo;         /* float [Q4_MAX_BATCH * hc_lowrank] */
     PcBuffer          d_hc_inject;     /* float [Q4_MAX_BATCH * hc] */
     PcBuffer          d_hc_inject_b;   /* float [Q4_MAX_BATCH * hc] */
+    PcBuffer          d_hc_cng_cnt;    /* uint32 [Q4_MAX_BATCH + 16] last-arriver counters for 4-CTA hc_combine_norm_gate */
     PcBuffer          d_hc_gate;       /* float [Q4_MAX_BATCH * hc_dim] */
     PcBuffer          d_cur;           /* float [Q4_MAX_BATCH * n_embd] */
     PcBuffer          d_sub_out;       /* float [Q4_MAX_BATCH * n_embd] */
@@ -4936,6 +4937,7 @@ void qwen4_session_close(Qwen4Session *s) {
     Q4_FREE_DEV(d_hc_lo);
     Q4_FREE_DEV(d_hc_inject);
     Q4_FREE_DEV(d_hc_inject_b);
+    Q4_FREE_DEV(d_hc_cng_cnt);
     Q4_FREE_DEV(d_hc_gate);
     Q4_FREE_DEV(d_cur);
     Q4_FREE_DEV(d_sub_out);
@@ -7439,6 +7441,12 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     Q4_ALLOC_SCR(d_hc_lo,         B * hc_lr * sizeof(float));
     Q4_ALLOC_SCR(d_hc_inject,     B * hc * sizeof(float));
     Q4_ALLOC_SCR(d_hc_inject_b,   B * hc * sizeof(float));
+    Q4_ALLOC_SCR(d_hc_cng_cnt,    (B + 16ULL) * sizeof(uint32_t));
+    if (pc_fill(s->d_hc_cng_cnt, 0, (int64_t)(B + 16ULL), s->stream) != PC_OK) {
+        snprintf(s->error, sizeof(s->error), "failed zeroing d_hc_cng_cnt");
+        qwen4_session_close(s);
+        return 1;
+    }
     Q4_ALLOC_SCR(d_hc_gate,       B * hc_dim * sizeof(float));
     Q4_ALLOC_SCR(d_cur,           B * n_embd * sizeof(float));
     Q4_ALLOC_SCR(d_sub_out,       B * n_embd * sizeof(float));
@@ -9279,6 +9287,21 @@ static int q4_flush_pending_moe_combine(Qwen4Session *s) {
     int64_t n_used   = hp->n_expert_used;
     int64_t max_act  = (int64_t)pm.n_tokens * n_used;
     int64_t comb_grp = (int64_t)pm.n_tokens * ((n_embd + 255) / 256);
+    if (pm.save_ring_hc && s->d_ring_trunk_hc && n_used == 8 && hc == 4) {
+        PcArg acr[12] = {
+            a_int(pm.n_tokens), a_int(n_embd), a_int(pm.has_shexp), a_int(pm.scale_is_prob), a_int(pm.save_ring_hc),
+            a_view(s->d_moe_wts,       0, max_act),
+            a_view(s->d_moe_slot_out,  0, max_act * n_embd),
+            a_view(s->d_shexp_inpg,    0, pm.n_tokens),
+            a_view(pm.d_sh_out ? pm.d_sh_out : s->d_shexp_out, pm.sh_boff, (int64_t)pm.n_tokens * n_embd),
+            a_view(pm.d_inj_ffn,       0, (int64_t)pm.n_tokens * hc),
+            a_view(pm.d_res_cur,       0, (int64_t)pm.n_tokens * hc_dim),
+            a_view(s->d_ring_trunk_hc, 0, (int64_t)Q4_VERIFY_SLOTS * hc_dim)
+        };
+        if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, comb_grp, 12, acr)) return 1;
+        s->ring_hc_written = 1;
+        return 0;
+    }
     PcArg acomb[12] = {
         a_int(pm.n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
         a_int(pm.has_shexp), a_int(pm.scale_is_prob),
@@ -9511,8 +9534,10 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                 if (q4_call(s, Q4K_MOE_HC_COMBINE_NORM, fast_tok_comb ? (int64_t)n_tokens : ((int64_t)n_tokens * hc), 20, amn)) return 1;
             } else {
                 if (s->pend_moe_comb.active && q4_flush_pending_moe_combine(s)) return 1;
-                PcBuffer inj_in = apply_prev_combine ? d_prev_inj       : s->d_hc_inject;
-                PcBuffer blk_in = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
+                PcBuffer inj_out_g = d_inj_out ? d_inj_out : s->d_hc_inject;
+                PcBuffer inj_in    = apply_prev_combine ? d_prev_inj
+                                   : ((inj_out_g == s->d_hc_inject && s->d_hc_inject_b) ? s->d_hc_inject_b : s->d_hc_inject);
+                PcBuffer blk_in    = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
                 if (!use_fp8_hc && !use_mma_hc && n_embd == 2048 && hc == 4 &&
                     (!has_inject || merged_q8s || !w_inj || !w_inj->present || w_inj->is_q8s) &&
                     !getenv("QWEN4_NO_HC_GATE_FUSE")) {
@@ -9521,15 +9546,15 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                                                  : (has_nx_inj ? w_inj->q8s_blk_off : 0);
                     float nx_sc = has_nx_inj ? ((merged_q8s ? w_down_inj->pre_scaled_inv_hc : w_inj->pre_scaled_inv_hc) ? 1.0f : (1.0f / (float)hc)) : 0.25f;
                     int fg = (apply_prev_combine ? 3 : 0) | (has_nx_inj << 2) | 8 | (2 << 5);
-                    PcBuffer inj_out_g = d_inj_out ? d_inj_out : s->d_hc_inject;
+                    int use_4cta_cng = (s->d_hc_cng_cnt && s->d_hc_gate) ? 1 : 0;
                     PcArg acng[20] = {
-                        a_int(n_tokens), a_int(fg), a_int(nx_boff), a_f32(hp->rms_eps), a_f32(nx_sc),
+                        a_int(use_4cta_cng ? -n_tokens : n_tokens), a_int(fg), a_int(nx_boff), a_f32(hp->rms_eps), a_f32(nx_sc),
                         a_view(gctrl,            0, 1),
                         a_view(inj_in,           0, (int64_t)n_tokens * hc),
                         a_view(blk_in,           0, (int64_t)n_tokens * n_embd),
+                        use_4cta_cng ? a_view(s->d_hc_gate,    0, (int64_t)n_tokens * hc_dim) : a_view(s->d_always_one, 0, 1),
                         a_view(s->d_always_one,  0, 1),
-                        a_view(s->d_always_one,  0, 1),
-                        a_view(s->d_always_one,  0, 1),
+                        use_4cta_cng ? a_view(s->d_hc_cng_cnt, 0, (int64_t)n_tokens + 4)      : a_view(s->d_always_one, 0, 1),
                         a_view(res_cur,          0, (int64_t)n_tokens * hc_dim),
                         a_view(d_w_norm,         0, hc_dim),
                         a_view(s->d_always_one,  0, 1),
@@ -9540,7 +9565,7 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                         a_view(s->d_xn_q8_dm,    0, xn_blks),
                         a_view(inj_out_g,        0, (int64_t)n_tokens * hc)
                     };
-                    if (q4_call(s, Q4K_HC_COMBINE_NORM_GATE, n_tokens, 20, acng)) return 1;
+                    if (q4_call(s, Q4K_HC_COMBINE_NORM_GATE, use_4cta_cng ? ((int64_t)n_tokens * hc) : (int64_t)n_tokens, 20, acng)) return 1;
                     gate_already_done = 1;
                 } else if (n_embd == 2048) {
                     int fast_tok_n512 = (use_fp8_hc && hc == 4 && s->cur_gate_ctrl == s->d_always_one) ? 1 : 0;
@@ -9866,10 +9891,14 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
     if (!has_hc_lora && n_embd == 2048 && hc == 4 && lr == 256 && !getenv("QWEN4_NO_HC_GATE_FUSE")) {
         int merged_bf = (has_inject && w_down_inj && w_down_inj->present && w_down_inj->rows == 260 && w_down_inj->cols == 8192 &&
                          !w_down_inj->host_offload && w_down_inj->dev &&
+                         !w_down_inj->is_mxfp8 && !w_down_inj->is_nvfp4 && !w_down_inj->is_fp8 &&
+                         (n_tokens <= 3 || w_down_inj->pre_scaled_inv_hc) &&
                          (w_down_inj->qtype == QWEN4_GGML_BF16 || w_down_inj->qtype == QWEN4_GGML_F32)) ? 1 : 0;
         int split_bf  = (!merged_bf && w_down && w_down->present &&
+                         !w_down->is_mxfp8 && !w_down->is_nvfp4 && !w_down->is_fp8 &&
                          (!has_inject || !w_inj || !w_inj->present ||
                           (w_inj->rows == 4 && w_inj->cols == 8192 && !w_inj->host_offload && w_inj->dev &&
+                           !w_inj->is_mxfp8 && !w_inj->is_nvfp4 && !w_inj->is_fp8 &&
                            (w_inj->qtype == QWEN4_GGML_BF16 || w_inj->qtype == QWEN4_GGML_F32)))) ? 1 : 0;
         if (merged_bf || split_bf) {
             if (s->d_hc_xn == s->x_q8_ready_buf) s->x_q8_ready_buf = 0;
@@ -9894,9 +9923,10 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
             float nx_sc    = has_nx_inj ? (w_nx->pre_scaled_inv_hc ? 1.0f : inv_hc) : inv_hc;
             int fg         = (apply_prev_combine ? 3 : 0) | (has_nx_inj << 2) | (w_mode << 5);
             PcBuffer gctrl     = s->cur_gate_ctrl ? s->cur_gate_ctrl : s->d_always_one;
-            PcBuffer inj_in    = apply_prev_combine ? d_prev_inj       : s->d_hc_inject;
-            PcBuffer blk_in    = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
             PcBuffer inj_out_g = d_inj_out ? d_inj_out : s->d_hc_inject;
+            PcBuffer inj_in    = apply_prev_combine ? d_prev_inj
+                               : ((inj_out_g == s->d_hc_inject && s->d_hc_inject_b) ? s->d_hc_inject_b : s->d_hc_inject);
+            PcBuffer blk_in    = apply_prev_combine ? d_prev_block_out : s->d_sub_out;
             PcArg acng[20] = {
                 a_int(n_tokens), a_int(fg), a_int(nx_off), a_f32(hp->rms_eps), a_f32(nx_sc),
                 a_view(gctrl,            0, 1),

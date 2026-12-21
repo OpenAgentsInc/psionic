@@ -10360,6 +10360,366 @@ extern "C" __global__ OA_LB(256, 2) void q4_moe_gu_q4_dp4a(int64_t coax_items, i
   __ORIGINAL_BODY__
 #endif
 }""",
+
+"q4_hc_combine_norm_gate": r"""static __device__ __forceinline__ float oa_cng_f16_to_f32(uint16_t h) {
+  float r;
+  asm("cvt.f32.f16 %0, %1;\n" : "=f"(r) : "h"(h));
+  return r;
+}
+extern "C" __global__ OA_LB(512, 2) void q4_hc_combine_norm_gate(int64_t coax_items, int64_t l_n_tok, int64_t l_flags, int64_t l_next_w_blk_off, float l_eps, float l_next_w_scale, coax_v_s32 l_gate_ctrl, coax_v_f32 l_gate_in, coax_v_f32 l_block_out, coax_v_f32 l_normed_prev, coax_v_f32 l_w_inj_prev_f32, coax_v_u32 l_w_inj_prev_u32, coax_v_f32 l_res_hc_inout, coax_v_f32 l_w_norm, coax_v_f32 l_next_w_f32, coax_v_u32 l_next_w_u32, coax_v_u16 l_next_w_ds, coax_v_f32 l_xn_out, coax_v_u32 l_xn_qs_out, coax_v_u32 l_xn_dm_out, coax_v_f32 l_gate_out) {
+  if (l_gate_ctrl.count > 0 && l_gate_ctrl.data[0] == 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0 && ((l_flags >> 3) & 1) != 0) {
+      l_xn_dm_out.data[0] = 0xffffffffu;
+    }
+    return;
+  }
+  __shared__ __align__(16) uint32_t sh_xqs[2048];
+  __shared__ uint16_t sh_xd16[256];
+  __shared__ float    sm_w[4][16];
+  __shared__ float    sm_gin[4];
+  __shared__ uint32_t sh_last;
+  float *sh_f = reinterpret_cast<float *>(sh_xqs);
+
+  if (l_n_tok < 0) {
+    const int64_t nt    = -l_n_tok;
+    const int64_t total = nt * 4;
+    const int64_t item  = (int64_t)blockIdx.x;
+    if (item >= coax_items || item >= total) return;
+    const int tid        = (int)threadIdx.x;
+    const int sg         = tid >> 5;
+    const int lane       = tid & 31;
+    const int sub        = tid & 7;
+    const int d4         = tid * 4;
+    const int64_t m      = item >> 2;
+    const int s          = (int)(item & 3);
+    const int apply_comb = (int)(l_flags & 1);
+    const int has_nx_inj = (int)((l_flags >> 2) & 1);
+    const int emit_q8    = (int)((l_flags >> 3) & 1);
+    const int64_t base   = item * 2048, bbase = m * 2048, wbase = (int64_t)s * 2048;
+
+    float4 rv = *reinterpret_cast<const float4 *>(&l_res_hc_inout.data[base + d4]);
+    if (apply_comb != 0) {
+      float isc = 2.0f * coax_p_q4_sigmoid(__ldg(&l_gate_in.data[item]));
+      float4 bv = __ldg(reinterpret_cast<const float4 *>(&l_block_out.data[bbase + d4]));
+      rv.x += isc * bv.x; rv.y += isc * bv.y; rv.z += isc * bv.z; rv.w += isc * bv.w;
+      *reinterpret_cast<float4 *>(&l_res_hc_inout.data[base + d4]) = rv;
+    }
+    float ss = coax_p_q4_warp_sum_f32(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w);
+    if (lane == 0) sm_w[0][sg] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 16; w++) tot += sm_w[0][w];
+    float inv = rsqrtf(tot * (1.0f / 2048.0f) + l_eps);
+    float4 wn = __ldg(reinterpret_cast<const float4 *>(&l_w_norm.data[wbase + d4]));
+    float n0 = rv.x * inv * wn.x, n1 = rv.y * inv * wn.y, n2 = rv.z * inv * wn.z, n3 = rv.w * inv * wn.w;
+    *reinterpret_cast<float4 *>(&l_xn_out.data[base + d4]) = make_float4(n0, n1, n2, n3);
+
+    int l_blk = tid >> 3;
+    int64_t g_blk = item * 64 + l_blk;
+    float am = fmaxf(fmaxf(fabsf(n0), fabsf(n1)), fmaxf(fabsf(n2), fabsf(n3)));
+    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+    float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    uint32_t qw = coax_p_q4_pack_s8x4_f32(n0, n1, n2, n3, inv_d);
+    uint16_t d16 = coax_p_q4_f32_to_fp16(am * (1.0f / 127.0f));
+    if (has_nx_inj != 0) {
+      sh_xqs[tid] = qw;
+      if (sub == 0) sh_xd16[l_blk] = d16;
+    }
+    if (emit_q8 != 0) {
+      l_xn_qs_out.data[g_blk * 8 + sub] = qw;
+      int sq = __dp4a((int)qw, 0x01010101, 0);
+      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
+      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+      if (sub == 0) l_xn_dm_out.data[g_blk] = (uint32_t)d16 | (((uint32_t)sq & 0xFFFFu) << 16);
+    }
+    if (has_nx_inj == 0) return;
+    __syncthreads();
+
+    const int r     = tid >> 7;
+    const int t128  = tid & 127;
+    const int sg4   = t128 >> 5;
+    const int b_rel = lane >> 1;
+    const int half  = lane & 1;
+    const int st16  = s * 4 + sg4;
+    const int blk_s = sg4 * 16 + b_rel;
+    const int blk_l = st16 * 16 + b_rel;
+    const uint4 *qs4  = reinterpret_cast<const uint4 *>(l_next_w_u32.data);
+    const uint4 *xqs4 = reinterpret_cast<const uint4 *>(sh_xqs);
+    const int64_t dbase = l_next_w_blk_off + (int64_t)r * 256;
+    float dw = oa_cng_f16_to_f32(__ldg(&l_next_w_ds.data[dbase + blk_l]));
+    float dx = oa_cng_f16_to_f32(sh_xd16[blk_s]);
+    uint4 wv = __ldg(&qs4[(dbase + st16 * 16) * 2 + lane]);
+    uint4 xv = xqs4[blk_s * 2 + half];
+    int dp = __dp4a((int)wv.x, (int)xv.x, 0);
+    dp = __dp4a((int)wv.y, (int)xv.y, dp);
+    dp = __dp4a((int)wv.z, (int)xv.z, dp);
+    dp = __dp4a((int)wv.w, (int)xv.w, dp);
+    float2 *part_base = reinterpret_cast<float2 *>(&l_normed_prev.data[m * 4096]);
+    __stcg(&part_base[s * 512 + tid], make_float2(dw * dx, (float)dp));
+    __syncthreads();
+    if (tid == 0) {
+      uint32_t prev;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+      asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;\n" : "=r"(prev) : "l"(&l_w_inj_prev_u32.data[m]) : "memory");
+#else
+      __threadfence();
+      prev = atomicAdd(&l_w_inj_prev_u32.data[m], 1u);
+#endif
+      sh_last = ((prev & 3u) == 3u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!sh_last) return;
+
+    float2 p0 = __ldcg(&part_base[0 * 512 + tid]);
+    float2 p1 = __ldcg(&part_base[1 * 512 + tid]);
+    float2 p2 = __ldcg(&part_base[2 * 512 + tid]);
+    float2 p3 = __ldcg(&part_base[3 * 512 + tid]);
+    float acc = 0.0f;
+    acc += p0.x * p0.y;
+    acc += p1.x * p1.y;
+    acc += p2.x * p2.y;
+    acc += p3.x * p3.y;
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 16);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    if (lane == 0) sm_w[r][sg4] = acc;
+    __syncthreads();
+    if (tid < 4) {
+      float raw_inj = sm_w[tid][0] + sm_w[tid][1] + sm_w[tid][2] + sm_w[tid][3];
+      l_gate_out.data[m * 4 + tid] = l_next_w_scale * raw_inj;
+    }
+    return;
+  }
+
+  const int64_t m = (int64_t)blockIdx.x;
+  if (m >= coax_items || m >= l_n_tok) return;
+  const int tid        = (int)threadIdx.x;
+  const int sg         = tid >> 5;
+  const int lane       = tid & 31;
+  const int sub        = tid & 7;
+  const int d4         = tid * 4;
+  const int apply_comb = (int)(l_flags & 1);
+  const int has_gin    = (int)((l_flags >> 1) & 1);
+  const int has_nx_inj = (int)((l_flags >> 2) & 1);
+  const int emit_q8    = (int)((l_flags >> 3) & 1);
+  const int w_mode     = (int)((l_flags >> 5) & 3);
+  const int prev_bf16  = (int)((l_flags >> 7) & 1);
+  const int need_q8    = (emit_q8 != 0 || (has_nx_inj != 0 && w_mode == 2)) ? 1 : 0;
+
+  if (apply_comb != 0 && has_gin == 0) {
+    const int r = tid >> 7, t128 = tid & 127;
+    const float *np = &l_normed_prev.data[m * 8192];
+    float acc = 0.0f;
+    for (int st = 0; st < 8; st++) {
+      int col0 = (st * 128 + t128) * 8;
+      if (prev_bf16 != 0) {
+        const uint32_t *wp = &l_w_inj_prev_u32.data[(int64_t)r * 4096 + (col0 >> 1)];
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+          uint32_t u = __ldg(&wp[p]);
+          acc += __uint_as_float(u << 16) * np[col0 + p * 2 + 0];
+          acc += __uint_as_float(u & 0xFFFF0000u) * np[col0 + p * 2 + 1];
+        }
+      } else {
+        const float *wp = &l_w_inj_prev_f32.data[(int64_t)r * 8192 + col0];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc += __ldg(&wp[k]) * np[col0 + k];
+      }
+    }
+    sh_f[tid] = acc;
+    __syncthreads();
+    if (tid < 32) {
+      int rr = tid >> 3, gg = tid & 7;
+      float ps = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 16; j++) ps += sh_f[rr * 128 + gg * 16 + j];
+      sm_w[rr][gg] = ps;
+    }
+    __syncthreads();
+    if (tid < 4) {
+      float tot = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 8; j++) tot += sm_w[tid][j];
+      sm_gin[tid] = tot * 0.25f;
+    }
+    __syncthreads();
+  }
+
+  if (need_q8 != 0) {
+    float4 bv = (apply_comb != 0)
+      ? __ldg(reinterpret_cast<const float4 *>(&l_block_out.data[m * 2048 + d4]))
+      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 rv[4];
+    #pragma unroll
+    for (int s = 0; s < 4; s++) {
+      int64_t it = m * 4 + s, base = it * 2048;
+      float4 r = *reinterpret_cast<const float4 *>(&l_res_hc_inout.data[base + d4]);
+      if (apply_comb != 0) {
+        float gin_v = (has_gin != 0) ? __ldg(&l_gate_in.data[it]) : sm_gin[s];
+        float isc = 2.0f * coax_p_q4_sigmoid(gin_v);
+        r.x += isc * bv.x; r.y += isc * bv.y; r.z += isc * bv.z; r.w += isc * bv.w;
+        *reinterpret_cast<float4 *>(&l_res_hc_inout.data[base + d4]) = r;
+      }
+      rv[s] = r;
+      float ss = coax_p_q4_warp_sum_f32(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+      if (lane == 0) sm_w[s][sg] = ss;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int s = 0; s < 4; s++) {
+      int64_t it = m * 4 + s, base = it * 2048, wbase = (int64_t)s * 2048;
+      float tot = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < 16; w++) tot += sm_w[s][w];
+      float inv = rsqrtf(tot * (1.0f / 2048.0f) + l_eps);
+      float4 wn = __ldg(reinterpret_cast<const float4 *>(&l_w_norm.data[wbase + d4]));
+      float n0 = rv[s].x * inv * wn.x, n1 = rv[s].y * inv * wn.y, n2 = rv[s].z * inv * wn.z, n3 = rv[s].w * inv * wn.w;
+      *reinterpret_cast<float4 *>(&l_xn_out.data[base + d4]) = make_float4(n0, n1, n2, n3);
+      int l_blk = s * 64 + (tid >> 3);
+      int64_t g_blk = it * 64 + (tid >> 3);
+      float am = fmaxf(fmaxf(fabsf(n0), fabsf(n1)), fmaxf(fabsf(n2), fabsf(n3)));
+      am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+      am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+      am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+      float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+      uint32_t qw = coax_p_q4_pack_s8x4_f32(n0, n1, n2, n3, inv_d);
+      uint16_t d16 = coax_p_q4_f32_to_fp16(am * (1.0f / 127.0f));
+      if (has_nx_inj != 0 && w_mode == 2) {
+        sh_xqs[s * 512 + tid] = qw;
+        if (sub == 0) sh_xd16[l_blk] = d16;
+      }
+      if (emit_q8 != 0) {
+        l_xn_qs_out.data[g_blk * 8 + sub] = qw;
+        int sq = __dp4a((int)qw, 0x01010101, 0);
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+        if (sub == 0) l_xn_dm_out.data[g_blk] = (uint32_t)d16 | (((uint32_t)sq & 0xFFFFu) << 16);
+      }
+    }
+    if (has_nx_inj == 0) return;
+    __syncthreads();
+    if (w_mode == 2) {
+      const int r     = tid >> 7;
+      const int t128  = tid & 127;
+      const int sg4   = t128 >> 5;
+      const int b_rel = lane >> 1;
+      const int half  = lane & 1;
+      const uint4 *qs4  = reinterpret_cast<const uint4 *>(l_next_w_u32.data);
+      const uint4 *xqs4 = reinterpret_cast<const uint4 *>(sh_xqs);
+      const int64_t dbase = l_next_w_blk_off + (int64_t)r * 256;
+      float acc = 0.0f;
+      #pragma unroll
+      for (int s4 = 0; s4 < 4; s4++) {
+        int st16  = s4 * 4 + sg4;
+        int blk_l = st16 * 16 + b_rel;
+        float dw = oa_cng_f16_to_f32(__ldg(&l_next_w_ds.data[dbase + blk_l]));
+        float dx = oa_cng_f16_to_f32(sh_xd16[blk_l]);
+        uint4 wv = __ldg(&qs4[(dbase + st16 * 16) * 2 + lane]);
+        uint4 xv = xqs4[blk_l * 2 + half];
+        int dp = __dp4a((int)wv.x, (int)xv.x, 0);
+        dp = __dp4a((int)wv.y, (int)xv.y, dp);
+        dp = __dp4a((int)wv.z, (int)xv.z, dp);
+        dp = __dp4a((int)wv.w, (int)xv.w, dp);
+        acc += (dw * dx) * (float)dp;
+      }
+      acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 16);
+      acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+      acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+      acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+      acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+      if (lane == 0) sm_w[r][sg4] = acc;
+      __syncthreads();
+      if (tid < 4) {
+        float raw_inj = sm_w[tid][0] + sm_w[tid][1] + sm_w[tid][2] + sm_w[tid][3];
+        l_gate_out.data[m * 4 + tid] = l_next_w_scale * raw_inj;
+      }
+      return;
+    }
+  } else {
+    const int s_loc = tid >> 8, t256 = tid & 255;
+    for (int h = 0; h < 2; h++) {
+      int c = h * 2 + s_loc;
+      int64_t it = m * 4 + c, base = it * 2048, bbase = m * 2048, wbase = (int64_t)c * 2048;
+      float gin_v = (apply_comb != 0) ? ((has_gin != 0) ? __ldg(&l_gate_in.data[it]) : sm_gin[c]) : 0.0f;
+      float isc = (apply_comb != 0) ? (2.0f * coax_p_q4_sigmoid(gin_v)) : 0.0f;
+      float s_sq = 0.0f;
+      #pragma unroll
+      for (int k = 0; k < 8; k++) {
+        int i = k * 256 + t256;
+        float rv_i = l_res_hc_inout.data[base + i];
+        if (apply_comb != 0) {
+          rv_i += isc * __ldg(&l_block_out.data[bbase + i]);
+          l_res_hc_inout.data[base + i] = rv_i;
+        }
+        s_sq += rv_i * rv_i;
+      }
+      sh_f[tid] = s_sq;
+      __syncthreads();
+      if (t256 < 16) {
+        float ps = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) ps += sh_f[s_loc * 256 + t256 * 16 + j];
+        sm_w[s_loc][t256] = ps;
+      }
+      __syncthreads();
+      float tot = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 16; j++) tot += sm_w[s_loc][j];
+      float inv = 1.0f / sqrtf(tot / 2048.0f + l_eps);
+      #pragma unroll
+      for (int k = 0; k < 8; k++) {
+        int i = k * 256 + t256;
+        l_xn_out.data[base + i] = l_res_hc_inout.data[base + i] * inv * __ldg(&l_w_norm.data[wbase + i]);
+      }
+      if (h == 0) __syncthreads();
+    }
+    if (has_nx_inj == 0) return;
+    __syncthreads();
+  }
+
+  const int r = tid >> 7, t128 = tid & 127;
+  const float *xn_m = &l_xn_out.data[m * 8192];
+  float acc = 0.0f;
+  for (int st = 0; st < 8; st++) {
+    int col0 = (st * 128 + t128) * 8;
+    if (w_mode == 1) {
+      const uint32_t *wp = &l_next_w_u32.data[l_next_w_blk_off + (int64_t)r * 4096 + (col0 >> 1)];
+      #pragma unroll
+      for (int p = 0; p < 4; p++) {
+        uint32_t u = __ldg(&wp[p]);
+        acc += __uint_as_float(u << 16) * xn_m[col0 + p * 2 + 0];
+        acc += __uint_as_float(u & 0xFFFF0000u) * xn_m[col0 + p * 2 + 1];
+      }
+    } else {
+      const float *wp = &l_next_w_f32.data[l_next_w_blk_off + (int64_t)r * 8192 + col0];
+      #pragma unroll
+      for (int k = 0; k < 8; k++) acc += __ldg(&wp[k]) * xn_m[col0 + k];
+    }
+  }
+  sh_f[tid] = acc;
+  __syncthreads();
+  if (tid < 32) {
+    int rr = tid >> 3, gg = tid & 7;
+    float ps = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) ps += sh_f[rr * 128 + gg * 16 + j];
+    sm_w[rr][gg] = ps;
+  }
+  __syncthreads();
+  if (tid < 4) {
+    float tot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) tot += sm_w[tid][j];
+    l_gate_out.data[m * 4 + tid] = tot * l_next_w_scale;
+  }
+}""",
 }
 
 oa_coop_helpers = r"""
