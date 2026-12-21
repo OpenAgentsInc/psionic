@@ -7595,11 +7595,6 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         s->d_logits_cap_rows = Q4_VERIFY_SLOTS;
         Q4_ALLOC_SCR(d_logits, (size_t)Q4_VERIFY_SLOTS * (size_t)hp->n_vocab * sizeof(float));
     }
-    if (s->use_cuda_graph) {
-        PcBreakableConfig bg_cfg;
-        pc_breakable_default_config(&bg_cfg);
-        (void)pc_breakable_create(&bg_cfg, &s->prefill_breakable_graph);
-    }
     Q4_ALLOC_SCR(d_slot_ptrs,     Q4_RC03_TOTAL_B);
     Q4_ALLOC_SCR(d_rej_bmax,      (size_t)Q4_VERIFY_SLOTS * 32ULL * sizeof(float));
     Q4_ALLOC_SCR(d_rej_bsum,      (size_t)Q4_VERIFY_SLOTS * 32ULL * sizeof(float));
@@ -7756,6 +7751,11 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
 
     const char *graph_env = getenv("QWEN4_CUDA_GRAPH");
     s->use_cuda_graph = (s->offloaded_moe_layers == 0 && (!graph_env || atoi(graph_env) != 0)) ? 1 : 0;
+    if (s->use_cuda_graph && !s->prefill_breakable_graph) {
+        PcBreakableConfig bg_cfg;
+        pc_breakable_default_config(&bg_cfg);
+        (void)pc_breakable_create(&bg_cfg, &s->prefill_breakable_graph);
+    }
     s->slot_lora_mode = Q4_SLOT_LORA_DEFAULT;
     s->slot_lora_id[0] = '\0';
     s->slot_lora_scale = 1.0f;
