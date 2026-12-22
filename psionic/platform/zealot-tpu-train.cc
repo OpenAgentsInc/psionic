@@ -1264,7 +1264,7 @@ static bool run_tpu_eval_on_zbin(
     ecfg.rope_theta = rope_theta;
     ecfg.donate_state = false;
 
-    std::vector<uint8_t> mlir(196608);
+    std::vector<uint8_t> mlir(2097152);
     coax_t_ZealotEmitResult er = tpu_zealot_emit_eval_module(
         coax_v_u8{mlir.data(), (int64_t)mlir.size()}, ecfg
     );
@@ -1410,7 +1410,7 @@ static bool run_ch325_preflight_gate(
     {
         coax_t_TpuZealotTrainCfg ecfg = pcfg;
         ecfg.num_replicas = 1; ecfg.donate_state = false;
-        std::vector<uint8_t> mlir(196608);
+        std::vector<uint8_t> mlir(2097152);
         coax_t_ZealotEmitResult er = tpu_zealot_emit_eval_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, ecfg);
         if (er.status != COAX_ZealotEmitStatus_ok) return false;
         PtExecutable ex = NULL; double cs = 0.0;
@@ -1500,7 +1500,7 @@ static bool run_ch325_preflight_gate(
     }
 
     /* 2, 3, 4, 5. Compile multi-replica step module: check DP distinct data, uneven-mask global grad norm vs 1-rep, and bit-exact resume! */
-    std::vector<uint8_t> mlir_dp(196608);
+    std::vector<uint8_t> mlir_dp(2097152);
     coax_t_ZealotEmitResult er_dp = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir_dp.data(), (int64_t)mlir_dp.size()}, pcfg);
     if (er_dp.status != COAX_ZealotEmitStatus_ok) return false;
     TpuTrainSession sess_dp;
@@ -1533,7 +1533,7 @@ static bool run_ch325_preflight_gate(
         cfg1.num_replicas = 1;
         cfg1.batch_per_rep = pcfg.num_replicas * pcfg.batch_per_rep;
         cfg1.mask_budget = pcfg.num_replicas * pcfg.mask_budget;
-        std::vector<uint8_t> mlir_1(196608);
+        std::vector<uint8_t> mlir_1(2097152);
         coax_t_ZealotEmitResult er_1 = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir_1.data(), (int64_t)mlir_1.size()}, cfg1);
         TpuTrainSession sess1;
         sess1.cfg = cfg1;
@@ -1676,7 +1676,7 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
     cfg.batch_per_rep = 4; cfg.micro_batch = 2; cfg.seq_len = 64; cfg.mask_budget = 32; cfg.window = 32;
     if (!tpu_zealot_cfg_valid(cfg)) { fprintf(stderr, "FAIL: cfg_valid\n"); return 1; }
 
-    std::vector<uint8_t> mlir(196608);
+    std::vector<uint8_t> mlir(2097152);
     coax_t_ZealotEmitResult er = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, cfg);
     if (er.status != COAX_ZealotEmitStatus_ok) { fprintf(stderr, "FAIL: emit mlir\n"); return 1; }
 
@@ -1975,7 +1975,7 @@ int main(int argc, char **argv) {
     }
 
     /* Compile whole-step StableHLO graph `@psionic_zealot_pretrain_step`! */
-    std::vector<uint8_t> mlir(196608);
+    std::vector<uint8_t> mlir(2097152);
     coax_t_ZealotEmitResult er = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, cfg);
     if (er.status != COAX_ZealotEmitStatus_ok) {
         fprintf(stderr, "ERROR: StableHLO emit failed (status=%u)\n", (unsigned)er.status);
