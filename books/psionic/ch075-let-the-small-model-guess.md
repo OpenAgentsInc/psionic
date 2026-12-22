@@ -171,4 +171,7 @@ state the outcome rather than assuming a speedup. The target batch is one in
 this scalar implementation: there is no batched evaluation saving to offset
 the draft and replay costs. A batched target backend must be measured separately
 before claiming a useful crossover. Larger K alone does not create that backend.
-GPU speculation, multi-request batching and snapshot compression remain open.
+GPU speculation, multi-request batching and snapshot compression remain open;
+for parallel block-diffusion drafting (`DFlash-2`), compacted draft vocabularies,
+`SuffixDrafter`, and online 2D `(K, B)` speculation control, see
+[chapter 322](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md).

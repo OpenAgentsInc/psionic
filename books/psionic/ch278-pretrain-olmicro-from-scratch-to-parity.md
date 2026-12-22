@@ -432,4 +432,4 @@ gated GQA) from scratch on real Coax source text with Coax `#authority`
 - For the broader frontier pretraining design drafts extending Olmicro's hybrid
   stack across data deduplication, SuperBPE/Engram, MLA/NSA, WY Gated DeltaNet
   & Titans, aux-loss-free MoE/mHC, Muon/SOAP/CompleteP, FP8/NVFP4 stability,
-  isoFLOP scaling, and 5D parallelism, see [Parts XXX–XXXIV (chapters 285–320)](ch285-pretraining-corpora-deduplication-and-filtering.md).
+  isoFLOP scaling, and 5D parallelism, see [Parts XXX–XXXIV (chapters 288–320)](ch288-pretraining-corpora-deduplication-and-filtering.md).

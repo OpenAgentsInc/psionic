@@ -1,8 +1,12 @@
 # 271. Run Inkling 2 Mini in OpenAgents Desktop
 
 Part XXVII culminates in making Inkling 2 Mini a first-class, selectable `$0.00`
-local model inside OpenAgents Desktop (`apps/openagents-desktop/` across macOS
-Metal 4, Linux Vulkan/CUDA, and Windows Win32/CUDA `#14046`), backed by the
+local model across OpenAgents client surfaces—currently staged as a pinned
+native sidecar in **Psionic Code** (`apps/psionic-code/`) and **OpenAgents
+Desktop** (`apps/desktop/`, Electron + `@openagentsinc/agent` via
+`apps/desktop/script/stage-psionic.ts`), and originally qualified in the
+November `#14046`/`#14116` native Desktop receipt (`apps/openagents-desktop/`,
+since retired in favor of the unified TypeScript/Effect host)—backed by the
 native Metal 4 and CUDA runtimes ([chapter 269](ch269-inkling-2-mini-on-metal.md))
 and the `/v1/responses` + strict JSON-schema server
 ([chapter 270](ch270-tool-calls-and-responses-for-inkling-2-mini.md)).
@@ -11,26 +15,17 @@ and the `/v1/responses` + strict JSON-schema server
   [`psionic/lib/inkling-desktop.coax`](../../psionic/lib/inkling-desktop.coax)
 - Runnable verification example:
   [`psionic/examples/inkling-desktop.coax`](../../psionic/examples/inkling-desktop.coax)
-- OpenAgents Desktop integration:
-  - Unified Desktop build (`apps/openagents-desktop/build.sh` `#14116`, with `--minimal` accepted as the default compatibility alias and clean staging `.app` assembly so retired `mcworker` / `inky` / `flawedworker` binaries never linger):
-    `apps/openagents-desktop/build.sh`,
-    [`psionic/platform/inkling-build.sh`](../../psionic/platform/inkling-build.sh)
-  - Composer model picker, multi-variant GGUF/Maple catalog (`#14028`, `feff1652bc`), Linux/Windows variant picker (`3c3a222ce2`), and `--model inkling-2-mini` launch support:
-    `apps/openagents-desktop/page/models.coax`,
-    `apps/openagents-desktop/page/layout/conversation.coax`,
-    `apps/openagents-desktop/desktop-core.coax`,
-    `apps/openagents-desktop/host-core.coax`,
-    `apps/openagents-desktop/Window.swift`
-  - Verified Local Models downloader & SHA-256 store (`~/.openagents/models/inkling-2-mini/`):
-    `apps/openagents-desktop/LocalModels.swift`,
-    `apps/openagents-desktop/host-main.c`
-  - Resident 32K-context Psionic Metal/CUDA server lifecycle, cloud-first `$0.00` local tier onboarding (`#14072`, `#14087`), and bundled `oa-worker` (`coax-libs/agent/runtime/oa-worker.coax` on `coax-libs/agent/core/`) routing:
-    `apps/openagents-desktop/Window+Dialogs.swift`,
-    `apps/openagents-desktop/Window+Runs.swift`,
-    `apps/openagents-desktop/page/usage.coax`,
-    [`coax-libs/agent/runtime/oa-worker.coax`](https://github.com/OpenAgentsInc/openagents/blob/main/coax-libs/agent/runtime/oa-worker.coax),
-    [`coax-libs/agent/core/core.coax`](https://github.com/OpenAgentsInc/openagents/blob/main/coax-libs/agent/core/core.coax),
-    `apps/openagents-desktop/AppDelegate.swift`
+- Host integration & retained qualification lineage:
+  - Native sidecar build: [`psionic/platform/inkling-build.sh`](../../psionic/platform/inkling-build.sh)
+    and [`psionic/platform/inkling-cuda-build.sh`](../../psionic/platform/inkling-cuda-build.sh)
+    emitting `psionic-inkling-serve` + `inkling-kernels.metal` / `.ptxb` (staged
+    into modern `apps/psionic-code` and `apps/desktop`, and verified at load
+    time with signed per-tensor manifests in [chapter 327](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md)).
+  - Retained November `#14028`/`#14116` Desktop qualification records
+    (historical pre-extraction `apps/openagents-desktop/` host paths preserved
+    below for provenance): composer model picker, verified `~/.openagents/models/inkling-2-mini/`
+    streaming SHA-256 downloader, and resident `32K`-context `127.0.0.1:18794`
+    lifecycle.
 
 ```shell
 $ coax run psionic/examples/inkling-desktop.coax

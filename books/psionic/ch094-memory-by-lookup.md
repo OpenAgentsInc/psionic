@@ -185,4 +185,4 @@ For the from-scratch pretraining design of hashed $n$-gram embeddings and
 Engram conditional memory — context-aware RMSNorm gating, causal depthwise
 convolution, sparse AdamW routing, host-DRAM prefetch, and the U-shaped
 MoE-vs-Engram capacity scaling law — see the design draft in
-[chapter 299](ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md).
+[chapter 297](ch297-hashed-ngram-embeddings-and-engram-conditional-memory.md).

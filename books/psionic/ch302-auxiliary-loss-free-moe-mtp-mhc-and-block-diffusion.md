@@ -1,7 +1,7 @@
 # 302. Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion
 
 > **Status: unimplemented — design draft.** This chapter deepens
-> [chapter 289](ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md)
+> [chapter 301](ch301-sparse-moe-routing-multi-token-and-recurrent-depth.md)
 > into exact failure modes of classic MoE auxiliary losses vs. bias-updated
 > aux-loss-free routing, fine-grained + shared MoE capacity equations,
 > Mixture-of-Depths static routing, sequential Multi-Token Prediction (MTP)
@@ -48,7 +48,7 @@ weight**:
    *sequence-level* balance guard ($\alpha_{\text{seq}} = 10^{-4}$) so no
    individual sequence collapses onto a single expert during inference.
 
-**Node-limited routing (for Expert Parallelism, [chapter 308](ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md)):**
+**Node-limited routing (for Expert Parallelism, [chapter 311](ch311-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md)):**
 Group the $E$ experts across $N_{\text{nodes}}$ nodes; select only the top-$M$
 nodes (e.g. $M = 4$) by sum of top-2 expert affinities per node, then pick
 top-$K$ experts strictly within those $M$ nodes — putting a hard mathematical

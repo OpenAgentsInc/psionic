@@ -204,8 +204,8 @@ The [transcript](../../psionic/fixtures/bpe-train.out) is exact in debug and rel
 [The verification record](https://github.com/OpenAgentsInc/openagents/blob/main/docs/verification/psionic-ch77-2026-10-30.md)
 names the passing checks and fixture identities. No training, encoding,
 persistence or verification step opens or queries the GPU. The design drafts in
-[chapter 287](ch287-modern-tokenizers-superwords-and-ngram-embeddings.md) and
-[chapter 298](ch298-bpe-unigram-superbpe-and-byte-latent-patching.md) specify
+[chapter 295](ch295-modern-tokenizers-superwords-and-ngram-embeddings.md) and
+[chapter 296](ch296-bpe-unigram-superbpe-and-byte-latent-patching.md) specify
 linear-time priority-queue BPE, Unigram LM/SentencePiece, SuperBPE superword
 merging, byte-latent dynamic patching (BLT/H-Net), vocabulary-size compute
 scaling (`32k→256k`), and FOCUS vocabulary surgery.

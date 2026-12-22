@@ -877,4 +877,7 @@ in the interpreter, and compare against references in
 - **Time.** First audio and real time are counted in transforms, not
   measured on a named host.
 - **Incremental text.** The whole text is phonemized before the first
-  block; a language model's answer arriving word by word is not handled.
+  block; a language model's answer arriving word by word is not handled. For
+  learned dual-autoregressive multi-codebook `RVQ` conversational speech (`CSM` +
+  `Mimi`), prosodic `SmartTurn` end-of-turn gating, and streaming multilingual
+  `Cohere-ASR`, see [chapter 326](ch326-conversational-audio-csm-rvq-and-multilingual-asr.md).

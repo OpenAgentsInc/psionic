@@ -1934,7 +1934,7 @@
     },
     {
       "number": 89,
-      "title": "DeepSeek\u2019s front door",
+      "title": "DeepSeek’s front door",
       "file": "ch089-deepseeks-front-door.md",
       "status": "implemented",
       "profile": "original V4.1 text tokenizer and bounded recipe/stream",
@@ -6443,7 +6443,7 @@
       "title": "Pretrain Olmicro from scratch to parity",
       "file": "ch278-pretrain-olmicro-from-scratch-to-parity.md",
       "status": "partly implemented",
-      "profile": "olmicro-optim-v1, #authority SkipStepAdamW + live RTX 4080 from-scratch hybrid pretraining, NaN recovery & bit-exact resume (24 TB Dolma 3 HSDP & V2\u2013V8 parity remain)",
+      "profile": "olmicro-optim-v1, #authority SkipStepAdamW + live RTX 4080 from-scratch hybrid pretraining, NaN recovery & bit-exact resume (24 TB Dolma 3 HSDP & V2–V8 parity remain)",
       "depends_on": [
         122,
         128,
@@ -6607,8 +6607,49 @@
     },
     {
       "number": 285,
+      "title": "Scaling laws, isoFLOP curves and compute allocation",
+      "file": "ch285-scaling-laws-isoflop-and-compute-allocation.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        128,
+        278
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 286,
+      "title": "IsoFLOP parabolas, over-training and MoE scaling laws",
+      "file": "ch286-isoflop-parabolas-overtraining-and-moe-scaling-laws.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        285
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 287,
+      "title": "Downstream benchmark predictability and pretraining vs. test-time compute",
+      "file": "ch287-downstream-predictability-and-pretraining-vs-test-time-compute.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        285,
+        286
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 288,
       "title": "Pretraining corpora, deduplication and quality filtering",
-      "file": "ch285-pretraining-corpora-deduplication-and-filtering.md",
+      "file": "ch288-pretraining-corpora-deduplication-and-filtering.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
@@ -6622,41 +6663,150 @@
       "adopted_by": []
     },
     {
-      "number": 286,
+      "number": 289,
+      "title": "MinHash, LSH and semantic deduplication at trillion-token scale",
+      "file": "ch289-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        54,
+        55,
+        120,
+        288
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 290,
+      "title": "Quality classifiers, perplexity filtering and decontamination forensics",
+      "file": "ch290-quality-classifiers-perplexity-filtering-and-decontamination.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        120,
+        288,
+        289
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 291,
+      "title": "Synthetic pretraining corpora, formal verifiers and collapse-free loops",
+      "file": "ch291-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        286,
+        288,
+        289,
+        290
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 292,
+      "title": "Code and math pretraining: execution traces, git histories and formal corpora",
+      "file": "ch292-code-and-math-pretraining-execution-traces-and-formal-corpora.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        288,
+        290,
+        291
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 293,
       "title": "Data mixtures, curricula and packed sequences",
-      "file": "ch286-data-mixtures-curricula-and-packed-sequences.md",
+      "file": "ch293-data-mixtures-curricula-and-packed-sequences.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
         108,
         120,
         122,
-        285
+        288
       ],
       "source": [],
       "qualified_targets": [],
       "adopted_by": []
     },
     {
-      "number": 287,
+      "number": 294,
+      "title": "DoReMi, RegMix, annealing curricula and online batch selection",
+      "file": "ch294-doremi-regmix-annealing-and-online-batch-selection.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        108,
+        289,
+        290,
+        293
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 295,
       "title": "Modern tokenizers, superwords and n-gram embeddings",
-      "file": "ch287-modern-tokenizers-superwords-and-ngram-embeddings.md",
+      "file": "ch295-modern-tokenizers-superwords-and-ngram-embeddings.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
         52,
         94,
         123,
-        285
+        288
       ],
       "source": [],
       "qualified_targets": [],
       "adopted_by": []
     },
     {
-      "number": 288,
+      "number": 296,
+      "title": "BPE, Unigram LM, SuperBPE and byte-latent dynamic patching",
+      "file": "ch296-bpe-unigram-superbpe-and-byte-latent-patching.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        52,
+        123,
+        295
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 297,
+      "title": "Hashed n-gram embeddings and Engram conditional memory",
+      "file": "ch297-hashed-ngram-embeddings-and-engram-conditional-memory.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        94,
+        294,
+        295,
+        296
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 298,
       "title": "Attention variants, SSM hybrids and long-context positioning",
-      "file": "ch288-attention-variants-ssm-hybrids-and-long-context.md",
+      "file": "ch298-attention-variants-ssm-hybrids-and-long-context.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
@@ -6670,188 +6820,14 @@
       "adopted_by": []
     },
     {
-      "number": 289,
-      "title": "Sparse MoE routing, multi-token prediction and depth architectures",
-      "file": "ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        61,
-        87,
-        267,
-        282,
-        288
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 290,
-      "title": "Optimizers, hyperparameter transfer and learning-rate schedules",
-      "file": "ch290-optimizers-hyperparameter-transfer-and-lr-schedules.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        124,
-        128,
-        278
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 291,
-      "title": "Low-precision pretraining and training stability",
-      "file": "ch291-low-precision-pretraining-and-training-stability.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        60,
-        82,
-        124,
-        266,
-        278,
-        290
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 292,
-      "title": "Scaling laws, isoFLOP curves and compute allocation",
-      "file": "ch292-scaling-laws-isoflop-and-compute-allocation.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        128,
-        278,
-        286,
-        289,
-        290,
-        291
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 293,
-      "title": "Five-dimensional parallelism and fused training kernels",
-      "file": "ch293-five-dimensional-parallelism-and-training-kernels.md",
+      "number": 299,
+      "title": "Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)",
+      "file": "ch299-multi-head-latent-attention-and-native-sparse-attention.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
         41,
-        122,
-        132,
-        133,
-        134,
-        135,
-        272,
-        280,
-        289
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 294,
-      "title": "Pretraining evaluation, interpretability and automated ML research",
-      "file": "ch294-pretraining-evaluation-interpretability-and-automated-rd.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        75,
-        102,
-        119,
-        248,
-        249,
-        283,
-        285,
-        287,
-        292,
-        293
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 295,
-      "title": "MinHash, LSH and semantic deduplication at trillion-token scale",
-      "file": "ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        54,
-        55,
-        120,
-        285
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 296,
-      "title": "Quality classifiers, perplexity filtering and decontamination forensics",
-      "file": "ch296-quality-classifiers-perplexity-filtering-and-decontamination.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        120,
-        285,
-        295
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 297,
-      "title": "DoReMi, RegMix, annealing curricula and online batch selection",
-      "file": "ch297-doremi-regmix-annealing-and-online-batch-selection.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        108,
-        286,
-        295,
-        296
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 298,
-      "title": "BPE, Unigram LM, SuperBPE and byte-latent dynamic patching",
-      "file": "ch298-bpe-unigram-superbpe-and-byte-latent-patching.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        52,
-        123,
-        287
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 299,
-      "title": "Hashed n-gram embeddings and Engram conditional memory",
-      "file": "ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        94,
-        287,
-        297,
+        62,
         298
       ],
       "source": [],
@@ -6860,14 +6836,15 @@
     },
     {
       "number": 300,
-      "title": "Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)",
-      "file": "ch300-multi-head-latent-attention-and-native-sparse-attention.md",
+      "title": "Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory",
+      "file": "ch300-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        41,
-        62,
-        288
+        42,
+        275,
+        277,
+        298
       ],
       "source": [],
       "qualified_targets": [],
@@ -6875,15 +6852,16 @@
     },
     {
       "number": 301,
-      "title": "Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory",
-      "file": "ch301-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md",
+      "title": "Sparse MoE routing, multi-token prediction and depth architectures",
+      "file": "ch301-sparse-moe-routing-multi-token-and-recurrent-depth.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        42,
-        275,
-        277,
-        288
+        61,
+        87,
+        267,
+        282,
+        298
       ],
       "source": [],
       "qualified_targets": [],
@@ -6900,7 +6878,7 @@
         87,
         267,
         282,
-        289
+        301
       ],
       "source": [],
       "qualified_targets": [],
@@ -6908,13 +6886,16 @@
     },
     {
       "number": 303,
-      "title": "Muon, Shampoo, SOAP and second-order preconditioning",
-      "file": "ch303-muon-shampoo-soap-and-second-order-preconditioning.md",
+      "title": "Multimodal early-fusion: native vision, audio and interleaved pretraining",
+      "file": "ch303-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        124,
-        290
+        146,
+        288,
+        298,
+        301,
+        302
       ],
       "source": [],
       "qualified_targets": [],
@@ -6922,14 +6903,14 @@
     },
     {
       "number": 304,
-      "title": "μP, CompleteP, WSD schedules and critical batch-size transfer",
-      "file": "ch304-mup-completep-wsd-schedules-and-critical-batch-size.md",
+      "title": "Optimizers, hyperparameter transfer and learning-rate schedules",
+      "file": "ch304-optimizers-hyperparameter-transfer-and-lr-schedules.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
         124,
-        290,
-        303
+        128,
+        278
       ],
       "source": [],
       "qualified_targets": [],
@@ -6937,15 +6918,12 @@
     },
     {
       "number": 305,
-      "title": "FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics",
-      "file": "ch305-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md",
+      "title": "Muon, Shampoo, SOAP and second-order preconditioning",
+      "file": "ch305-muon-shampoo-soap-and-second-order-preconditioning.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        60,
-        82,
-        266,
-        291,
+        124,
         304
       ],
       "source": [],
@@ -6954,14 +6932,12 @@
     },
     {
       "number": 306,
-      "title": "IsoFLOP parabolas, over-training and MoE scaling laws",
-      "file": "ch306-isoflop-parabolas-overtraining-and-moe-scaling-laws.md",
+      "title": "μP, CompleteP, WSD schedules and critical batch-size transfer",
+      "file": "ch306-mup-completep-wsd-schedules-and-critical-batch-size.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        292,
-        298,
-        302,
+        124,
         304,
         305
       ],
@@ -6971,32 +6947,12 @@
     },
     {
       "number": 307,
-      "title": "Downstream benchmark predictability and pretraining vs. test-time compute",
-      "file": "ch307-downstream-predictability-and-pretraining-vs-test-time-compute.md",
+      "title": "Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload",
+      "file": "ch307-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        292,
-        302,
-        306
-      ],
-      "source": [],
-      "qualified_targets": [],
-      "adopted_by": []
-    },
-    {
-      "number": 308,
-      "title": "FSDP2, Tensor, Context, DualPipe and Expert Parallelism",
-      "file": "ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md",
-      "status": "design draft",
-      "profile": null,
-      "depends_on": [
-        132,
-        133,
-        134,
-        135,
-        293,
-        302,
+        124,
         305
       ],
       "source": [],
@@ -7004,17 +6960,34 @@
       "adopted_by": []
     },
     {
-      "number": 309,
-      "title": "FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability",
-      "file": "ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md",
+      "number": 308,
+      "title": "Low-precision pretraining and training stability",
+      "file": "ch308-low-precision-pretraining-and-training-stability.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        41,
-        122,
-        272,
-        293,
-        298,
+        60,
+        82,
+        124,
+        266,
+        278,
+        304
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 309,
+      "title": "FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics",
+      "file": "ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        60,
+        82,
+        266,
+        306,
         308
       ],
       "source": [],
@@ -7023,19 +6996,20 @@
     },
     {
       "number": 310,
-      "title": "BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D",
-      "file": "ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md",
+      "title": "Five-dimensional parallelism and fused training kernels",
+      "file": "ch310-five-dimensional-parallelism-and-training-kernels.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        119,
-        248,
-        249,
-        294,
-        296,
-        306,
-        307,
-        309
+        41,
+        122,
+        132,
+        133,
+        134,
+        135,
+        272,
+        280,
+        301
       ],
       "source": [],
       "qualified_targets": [],
@@ -7043,16 +7017,18 @@
     },
     {
       "number": 311,
-      "title": "Synthetic pretraining corpora, formal verifiers and collapse-free loops",
-      "file": "ch311-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md",
+      "title": "FSDP2, Tensor, Context, DualPipe and Expert Parallelism",
+      "file": "ch311-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        285,
-        286,
-        295,
-        296,
-        306
+        132,
+        133,
+        134,
+        135,
+        302,
+        309,
+        310
       ],
       "source": [],
       "qualified_targets": [],
@@ -7060,15 +7036,16 @@
     },
     {
       "number": 312,
-      "title": "Code and math pretraining: execution traces, git histories and formal corpora",
-      "file": "ch312-code-and-math-pretraining-execution-traces-and-formal-corpora.md",
+      "title": "FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability",
+      "file": "ch312-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        285,
-        286,
+        41,
+        122,
+        272,
         296,
-        297,
+        310,
         311
       ],
       "source": [],
@@ -7077,16 +7054,14 @@
     },
     {
       "number": 313,
-      "title": "Multimodal early-fusion: native vision, audio and interleaved pretraining",
-      "file": "ch313-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md",
+      "title": "Million-token training systems: varlen load balancing, activation offload and CP+PP",
+      "file": "ch313-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        146,
-        285,
-        288,
-        289,
-        302
+        294,
+        311,
+        312
       ],
       "source": [],
       "qualified_targets": [],
@@ -7094,16 +7069,16 @@
     },
     {
       "number": 314,
-      "title": "Mid-training engineering: 1M context extension, capability injection and model soups",
-      "file": "ch314-mid-training-annealing-long-context-extension-and-checkpoint-merging.md",
+      "title": "Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal",
+      "file": "ch314-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        279,
-        281,
-        297,
-        301,
-        304,
+        269,
+        299,
+        302,
+        309,
+        311,
         312
       ],
       "source": [],
@@ -7112,16 +7087,17 @@
     },
     {
       "number": 315,
-      "title": "Model upcycling: dense-to-MoE, depth/width growth and architecture distillation",
-      "file": "ch315-model-upcycling-width-depth-growth-and-architecture-distillation.md",
+      "title": "Mid-training engineering: 1M context extension, capability injection and model soups",
+      "file": "ch315-mid-training-annealing-long-context-extension-and-checkpoint-merging.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        255,
-        282,
+        279,
+        281,
+        292,
+        294,
         300,
-        301,
-        302
+        306
       ],
       "source": [],
       "qualified_targets": [],
@@ -7129,15 +7105,16 @@
     },
     {
       "number": 316,
-      "title": "Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload",
-      "file": "ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md",
+      "title": "Model upcycling: dense-to-MoE, depth/width growth and architecture distillation",
+      "file": "ch316-model-upcycling-width-depth-growth-and-architecture-distillation.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        124,
-        303,
-        305,
-        308
+        255,
+        282,
+        299,
+        300,
+        302
       ],
       "source": [],
       "qualified_targets": [],
@@ -7145,15 +7122,21 @@
     },
     {
       "number": 317,
-      "title": "Million-token training systems: varlen load balancing, activation offload and CP+PP",
-      "file": "ch317-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md",
+      "title": "Pretraining evaluation, interpretability and automated ML research",
+      "file": "ch317-pretraining-evaluation-interpretability-and-automated-rd.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        297,
-        308,
-        309,
-        314
+        75,
+        102,
+        119,
+        248,
+        249,
+        283,
+        285,
+        288,
+        295,
+        310
       ],
       "source": [],
       "qualified_targets": [],
@@ -7161,17 +7144,19 @@
     },
     {
       "number": 318,
-      "title": "Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal",
-      "file": "ch318-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md",
+      "title": "BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D",
+      "file": "ch318-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md",
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        269,
-        300,
-        302,
-        305,
-        308,
-        309
+        119,
+        248,
+        249,
+        286,
+        287,
+        290,
+        312,
+        317
       ],
       "source": [],
       "qualified_targets": [],
@@ -7188,9 +7173,9 @@
         122,
         132,
         273,
-        297,
-        305,
-        317
+        294,
+        309,
+        313
       ],
       "source": [],
       "qualified_targets": [],
@@ -7203,26 +7188,190 @@
       "status": "design draft",
       "profile": null,
       "depends_on": [
-        285,
-        298,
+        286,
+        287,
+        288,
+        291,
+        292,
+        296,
+        297,
         299,
         300,
-        301,
         302,
-        303,
-        304,
         305,
         306,
-        307,
-        308,
         309,
-        310,
         311,
         312,
+        313,
         314,
-        317,
+        315,
         318,
         319
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 321,
+      "title": "Qwen4-35B-A3B: 4-stream Hyper-Connections, zero-VRAM PLE, QSA sparse attention and 5-subsystem rollback",
+      "file": "ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        11,
+        86,
+        93,
+        94,
+        276,
+        297,
+        299,
+        300,
+        302
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 322,
+      "title": "Parallel block-diffusion speculative decoding: DFlash-2, SuffixDrafter and 2D speculation control",
+      "file": "ch322-parallel-block-diffusion-dflash2-and-speculation-control.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        75,
+        76,
+        87,
+        102,
+        302,
+        318,
+        321
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 323,
+      "title": "Muse-Glimmer-1.5 and PG15A surgical null-space weight editing",
+      "file": "ch323-glimmer-and-pg15a-surgical-null-space-lora.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        50,
+        119,
+        140,
+        241,
+        253,
+        255,
+        283,
+        322
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 324,
+      "title": "Whole-program Cloud TPU compilers: Coax to StableHLO, OpenXLA PJRT and Ergo 1.1T",
+      "file": "ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        6,
+        33,
+        38,
+        60,
+        61,
+        183,
+        311,
+        314,
+        322
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 325,
+      "title": "Frontier post-training at scale: GSPO with MoE Routing Replay, ATIF sandboxes and MOPD distillation",
+      "file": "ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        136,
+        138,
+        139,
+        140,
+        141,
+        242,
+        247,
+        274,
+        281,
+        321,
+        324
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 326,
+      "title": "Conversational audio and streaming multilingual ASR: CSM dual-AR RVQ and Cohere-ASR",
+      "file": "ch326-conversational-audio-csm-rvq-and-multilingual-asr.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        151,
+        153,
+        154,
+        155,
+        184,
+        185,
+        216,
+        303
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 327,
+      "title": "Signed tensor manifests, post-quantum model provenance and confidential TEE serving",
+      "file": "ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        7,
+        22,
+        49,
+        194,
+        195,
+        238
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 328,
+      "title": "Deterministic Wasm execution in weights and clean-room training provenance",
+      "file": "ch328-deterministic-wasm-in-weights-and-clean-room-provenance.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        59,
+        123,
+        226,
+        229,
+        231,
+        234,
+        236,
+        247,
+        290,
+        296
       ],
       "source": [],
       "qualified_targets": [],

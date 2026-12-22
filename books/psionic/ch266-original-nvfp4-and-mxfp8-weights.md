@@ -20,7 +20,7 @@ coax/bin/coax run psionic/examples/original-nvfp4-mxfp8.coax
 coax/bin/coax test psionic/lib/inkling-weights.coax
 ```
 
-```jai
+```text
 NVFP4: 16 packed bytes + 2 E4M3 scales (global 0.5) -> 32 f32 values
 NVFP4 block 0: 0.0, 0.25, 3.0, -3.0
 NVFP4 block 1: 0.0, 0.5, 6.0, -6.0
@@ -28,6 +28,28 @@ MXFP8: 32 E4M3 bytes + 1 UE8M0 scale (2^1) -> 32 f32 values
 MXFP8 values: 0.0, 0.00390625, 3.0, -896.0
 layer format check: layer 0 NVFP4, layer 20 MXFP8
 ```
+
+## Worked bit-level calculation
+
+Before running the program, work out four representative elements by hand so the
+output transcript has an independent check:
+
+1. **`NVFP4` nibble table (`E2M1`, 4 bits = 1 sign + 2-bit exponent + 1-bit mantissa, bias `1`):**
+   - Unsigned codes `0..7` map to `[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]`; codes `8..15` negate them (`8 -> -0.0`, `15 -> -6.0`).
+   - Byte `0x10` holds low nibble `0` (`0.0`) at index `0` and high nibble `1` (`0.5`) at index `1`.
+   - Byte `0xfe` (byte `7` of block `0`) holds low nibble `0xe = 14` (`-4.0`) at index `14` and high nibble `0xf = 15` (`-6.0`) at index `15`.
+2. **Block `0` vs. Block `1` fractional `E4M3` scales + `FP32` global scale:**
+   - Global scale word `0x3f000000` is exact IEEE binary32 `0.5`.
+   - Block `0` scale `0x38` (`exp = 7`, `mant = 0`) is exact `E4M3` `1.0`, so index `1` evaluates to `0.5 * 1.0 * 0.5 = 0.25` and index `15` evaluates to `-6.0 * 1.0 * 0.5 = -3.0`.
+   - Block `1` scale `0x40` (`exp = 8`, `mant = 0`) is exact `E4M3` `2.0`, doubling every output: `0.5`, `6.0`, and `-6.0`.
+3. **`MXFP8` micro-block (`32` `E4M3FN` codes + `1` `UE8M0` power-of-two scale):**
+   - `mx_scales[0] = 128` encodes $2^{128 - 127} = 2^1 = 2.0$.
+   - `mx_data[0] = 0x00 -> 0.0 * 2 = 0.0`.
+   - `mx_data[1] = 0x01` (smallest positive `E4M3` subnormal $2^{-9} = 1/512$) $\times 2 = 2^{-8} = 0.00390625$.
+   - `mx_data[2] = 0x3c` (`1.5`) $\times 2 = 3.0$.
+   - `mx_data[3] = 0xfe` (largest finite negative `E4M3FN` `-448.0`; `0xff` is NaN and refused!) $\times 2 = -896.0$.
+
+Unlike OCP `MXFP4` ([chapter 60](ch060-original-mxfp4-weights.md)), whose `UE8M0` block scale jumps by factors of $2\times$ across `32` weights, `NVFP4` pairs `16`-element blocks with **fractional `E4M3` scales** (`8` mantissa steps per octave), cutting quantization MSE on middle MoE layers while reserving `MXFP8` (`8.25` bits/weight) for the outlier-sensitive final four trunk layers (`layers 20..23`). See [Appendix A](appendix-a-formats-and-numerics.md) and [Chapter 309](ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) for pretraining numerics.
 
 ## NVFP4 micro-blocks
 

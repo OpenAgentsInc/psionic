@@ -556,7 +556,7 @@ network: width 4, 3 Fourier layers, 6 modes, projection 16; 11789 parameters
   epoch 150: loss 0.00004202
   epoch 200: loss 0.00003846
   epoch 250: loss 0.00003371
-  epoch 299: loss 0.00003083
+  epoch 297: loss 0.00003083
 training relative L2 at 16 x 16: mean 0.0127
 held-out (seeds 3000 to 3063) relative L2 at 16 x 16: mean 0.0164, worst 0.0313
 same weights at 32 x 32: mean 0.0685, worst 0.0841

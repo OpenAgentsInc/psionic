@@ -8,8 +8,35 @@ MoE runner from [chapter 267](ch267-a-looped-moe-transformer.md) in
 [`psionic/examples/inkling-cpu.coax`](../../psionic/examples/inkling-cpu.coax).
 
 CPU execution is not the interactive target—it is the bit-auditable reference
-that Metal kernels in [chapter 269](ch269-inkling-2-mini-on-metal.md) must
-match.
+that Metal 4 and CUDA kernels in [chapter 269](ch269-inkling-2-mini-on-metal.md)
+must match.
+
+## Effective depth vs. parameter storage in looped MoE
+
+A conventional dense or sparse transformer ties **parameter storage** to
+**sequential compute depth**: doubling depth from `24` to `48` layers doubles
+model bytes on disk and in HBM. Inkling 2 Mini (`26.4B` total / `3.4B` active)
+decouples the two by partitioning its `24` stored transformer blocks into three
+stages:
+
+1. **Prelude (`prelude_layers`):** Executed once on raw token embeddings to
+   assemble local syntactic and positional representations.
+2. **Recurrent middle loop (`loop_layers × loop_count`):** The middle MoE
+   blocks execute **`loop_count = 3` sequential passes** (or variable loop
+   depths in `varloop` checkpoints), feeding pass $r$'s hidden output back into
+   the first loop block for pass $r + 1$—expanding `24` stored blocks (`6 + 12 + 6`
+   in the toy admission example, or `2 + 18×3 + 4 = 60` effective passes in the
+   pinned `varloop` family) without adding a single byte of model weights!
+3. **Postlude (`postlude_layers`):** Executed once after the final loop pass to
+   project latent iterative reasoning state into output vocabulary logits.
+
+**Critical KV-cache invariant:** Although loop weights are shared across passes
+$r \in \{0, 1, 2\}$, **their key/value projections are distinct per pass**! The
+KV cache must therefore allocate `prelude_layers + loop_layers * loop_count + postlude_layers`
+independent layer-pass slots (`6 + 36 + 6 = 48` slots in the example's `spec`,
+or `1 + 1×3 + 1 = 5` slots in the `4`-dim trace below) rather than overwriting
+`24` slots in place. Overwriting loop KV slots across passes corrupts causal
+prefix attention on token `t + 1`.
 
 ```shell
 $ coax run psionic/examples/inkling-cpu.coax

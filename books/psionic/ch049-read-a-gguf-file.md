@@ -119,4 +119,7 @@ No downloaded scripts are executed and no model decision runs.
 Malformed checks cover every shorter owned header prefix, 61 independently
 patched wire fields, duplicates, maximum budgets, aliasing, nested arrays,
 and exact boundary products. The [verification record](https://github.com/OpenAgentsInc/openagents/blob/main/docs/verification/psionic-ch33-2026-10-30.md)
-reports the focused debug/release, native, sanitizer and mutation results.
+reports the focused debug/release, native, sanitizer and mutation results. For
+per-tensor cryptographic authentication (`psionic-tensor-manifest-v1`), hybrid
+post-quantum signatures (`ML-DSA-65` / `SLH-DSA`), and tensor-level delta sync
+over GGUF v3 and Safetensors, see [chapter 327](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md).

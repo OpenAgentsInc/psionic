@@ -220,6 +220,8 @@ has the commands and results.
 
 The interpreter is the reference, not the model. Chapter 227 replaces its
 memory with an attention read; chapter 228 adds arithmetic and branches as
-feed-forward layers; chapter 229 compiles a program into weights. Every later
-chapter in this part is judged by one test: does it reproduce this
+feed-forward layers; chapter 229 compiles a program into weights (and
+[chapter 328](ch328-deterministic-wasm-in-weights-and-clean-room-provenance.md)
+extends compiled weight execution to deterministic WebAssembly `Wasm` modules).
+Every later chapter in this part is judged by one test: does it reproduce this
 interpreter's digest, bit for bit?

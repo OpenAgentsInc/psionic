@@ -1,9 +1,12 @@
 # Contents
 
-- [Introduction](README.md)
+- [Psionic: ML From Scratch](README.md)
+- [Foreword](foreword.md)
+- [Introduction: Architecture of Psionic](introduction.md)
+- [Reading paths and track guide](reading-paths.md)
 - [Full table of contents and prerequisites](PLAN.md)
 
-**I. Small numbers, real contracts**
+## I. Small numbers, real contracts
 
 - [1. Learning a number](ch001-learning-a-number.md)
 - [2. Shapes and storage](ch002-shapes-and-storage.md)
@@ -12,7 +15,7 @@
 - [5. A standard library of tensor operators](ch005-a-standard-library-of-tensor-operators.md)
 - [6. One tensor, several devices and dtypes](ch006-one-tensor-several-devices-and-dtypes.md)
 
-**II. Open weights early: Elephant and Mammoth**
+## II. Open weights early: Elephant and Mammoth
 
 - [7. Reading original weights](ch007-reading-original-weights.md)
 - [8. Models travel between frameworks](ch008-models-travel-between-frameworks.md)
@@ -26,7 +29,7 @@
 - [16. Are the probabilities any good?](ch016-are-the-probabilities-any-good.md)
 - [17. Qualify honestly](ch017-qualify-honestly.md)
 
-**III. A live decision API**
+## III. A live decision API
 
 - [18. Time a decision](ch018-time-a-decision.md)
 - [19. Keep the model resident](ch019-keep-the-model-resident.md)
@@ -35,7 +38,7 @@
 - [22. Run it live](ch022-run-it-live.md)
 - [23. Make the numbers move](ch023-make-the-numbers-move.md)
 
-**IV. A first mesh of Pylons**
+## IV. A first mesh of Pylons
 
 - [24. A Pylon answers decisions](ch024-a-pylon-answers-decisions.md) — first mesh chapter
 - [25. The API fans out](ch025-the-api-fans-out.md)
@@ -45,7 +48,7 @@
 - [29. A guard asks a Pylon](ch029-a-guard-asks-a-pylon.md) — partly implemented
 - 30–32: moved to Everglade, chapters 34–36
 
-**V. Make execution measurable, parallel and portable**
+## V. Make execution measurable, parallel and portable
 
 - [33. Measure the work and plan the memory](ch033-measure-the-work-and-plan-the-memory.md) — partly implemented
 - [34. Benchmark against llama.cpp and cuBLAS](ch034-benchmark-against-llama-cpp-and-cublas.md) — partly implemented
@@ -67,7 +70,7 @@
 - [50. Quantized weights and caches](ch050-quantized-weights-and-caches.md) — partly implemented
 - [51. K-quants and lattice quants](ch051-k-quants-and-lattice-quants.md) — partly implemented
 
-**VI. Useful inference beyond decisions**
+## VI. Useful inference beyond decisions
 
 - [52. Tokenizers and chat templates](ch052-tokenizers-and-chat-templates.md)
 - [53. Choosing the next token](ch053-choosing-the-next-token.md) — partly implemented
@@ -78,7 +81,7 @@
 - [58. Continue a passage](ch058-continue-a-passage.md)
 - [59. Run in the browser](ch059-run-in-the-browser.md) — partly implemented
 
-**VII. An open reasoning model: gpt-oss**
+## VII. An open reasoning model: gpt-oss
 
 - [60. Original MXFP4 weights](ch060-original-mxfp4-weights.md) — first gpt-oss branch chapter
 - [61. A few experts, then a router](ch061-a-few-experts-then-a-router.md)
@@ -102,7 +105,7 @@
 - [79. Serve Responses](ch079-serve-responses.md)
 - [80. Two models, one card](ch080-two-models-one-card.md)
 
-**VIII. Mistral models, from Ministral to Le Chonk**
+## VIII. Mistral models, from Ministral to Le Chonk
 
 - [81. Execute Ministral 4](ch081-execute-ministral-4.md) — partly implemented
 - [82. Original FP8 weights](ch082-original-fp8-weights.md) — partly implemented
@@ -112,7 +115,7 @@
 - [86. Sparse attention and shared layers](ch086-sparse-attention-and-shared-layers.md) — partly implemented
 - [87. The model's own draft head](ch087-the-models-own-draft-head.md) — partly implemented
 
-**IX. DeepSeek, natively**
+## IX. DeepSeek, natively
 
 - [88. Execute a DeepSeek R1 distill](ch088-execute-a-deepseek-r1-distill.md)
 - [89. DeepSeek’s front door](ch089-deepseeks-front-door.md)
@@ -130,7 +133,7 @@
 - [101. Maya's recipe: V4.1 Flash on one card](ch101-mayas-recipe-v41-flash-on-one-card.md) — partly implemented
 - [102. Verify drafts by expected gain](ch102-verify-drafts-by-expected-gain.md) — partly implemented
 
-**X. Learn with the operations we already own**
+## X. Learn with the operations we already own
 
 - [103. Learning with arrays](ch103-learning-with-arrays.md) — first learning chapter
 - [104. Gradients as a program](ch104-gradients-as-a-program.md)
@@ -150,7 +153,7 @@
 - [118. One trainer for every model](ch118-one-trainer-for-every-model.md) — partly implemented
 - [119. Change an activation, change the answer](ch119-change-an-activation-change-the-answer.md)
 
-**XI. Data, tokenizers, state and optimization**
+## XI. Data, tokenizers, state and optimization
 
 - [120. Data and resumable state](ch120-data-and-resumable-state.md)
 - [121. Feed the accelerator](ch121-feed-the-accelerator.md) — partly implemented
@@ -159,7 +162,7 @@
 - [124. AdamW, Muon and explicit precision](ch124-adamw-and-explicit-precision.md)
 - [125. Execute the pinned nanochat GPT](ch125-execute-the-pinned-nanochat-gpt.md)
 
-**XII. Rebuild nanochat, then extend the training pipeline**
+## XII. Rebuild nanochat, then extend the training pipeline
 
 - [126. Execute nanochat exactly](ch126-execute-nanochat-exactly.md) — partly implemented
 - [127. Differentiate nanochat](ch127-differentiate-nanochat.md)
@@ -178,7 +181,7 @@
 - [140. Post-train a decision model](ch140-post-train-a-decision-model.md) — partly implemented
 - [141. Distill Mammoth into Elephant](ch141-distill-mammoth-into-elephant.md) — partly implemented
 
-**XIII. Images become features and latent representations**
+## XIII. Images become features and latent representations
 
 - [142. Pixels, convolutions and patches](ch142-pixels-convolutions-and-patches.md) — partly implemented
 - [143. Elephant and Mammoth see](ch143-elephant-and-mammoth-see.md) — partly implemented
@@ -186,14 +189,14 @@
 - [145. Compress and reconstruct an image](ch145-compress-and-reconstruct-an-image.md) — partly implemented
 - [146. Noise, diffusion and flow](ch146-noise-diffusion-and-flow.md)
 
-**XIV. Motion for Metaverse**
+## XIV. Motion for Metaverse
 
 - [147. Poses have conventions](ch147-poses-have-conventions.md)
 - [148. Motion tokens become poses](ch148-motion-tokens-become-poses.md) — partly implemented
 - [149. Execute MotionBricks](ch149-execute-motionbricks.md) — partly implemented
 - 150: moved to Metaverse Engine, chapter 104
 
-**XV. Audio becomes words, and words become audio**
+## XV. Audio becomes words, and words become audio
 
 - [151. Waveforms and spectral features](ch151-waveforms-and-spectral-features.md) — partly implemented
 - [152. A speech encoder](ch152-a-speech-encoder.md) — partly implemented
@@ -201,7 +204,7 @@
 - [154. Transcribe while someone speaks](ch154-transcribe-while-someone-speaks.md)
 - [155. Speak the answer](ch155-speak-the-answer.md) — partly implemented
 
-**XVI. Fields, geometry and physical prediction**
+## XVI. Fields, geometry and physical prediction
 
 - [156. A spectral neural operator](ch156-a-spectral-neural-operator.md)
 - [157. Learn Darcy flow](ch157-learn-darcy-flow.md)
@@ -210,13 +213,13 @@
 - [160. Execute DoMINO](ch160-execute-domino.md) — partly implemented
 - [161. Forecast on a sphere](ch161-forecast-on-a-sphere.md) — partly implemented
 
-**XVII. More sequence architectures**
+## XVII. More sequence architectures
 
 - [162. A recurrence you can inspect](ch162-a-recurrence-you-can-inspect.md)
 - [163. Execute Nemotron Nano](ch163-execute-nemotron-nano.md) — partly implemented
 - [164. Execute Nemotron Lightning](ch164-execute-nemotron-lightning.md) — partly implemented
 
-**XVIII. World models and embodied policies**
+## XVIII. World models and embodied policies
 
 - [165. Sequences of observations](ch165-sequences-of-observations.md) — partly implemented
 - [166. One complete Cosmos3-Edge path](ch166-one-complete-cosmos3-edge-path.md) — partly implemented
@@ -226,7 +229,7 @@
 - [170. Close the simulated control loop](ch170-close-the-simulated-control-loop.md) — genuine GR00T/Panda SDK evaluation plus a first 9-action neural prefix with owned controller samples and exact physics replay
 - [171. Learn a gait in many worlds](ch171-learn-a-gait-in-many-worlds.md) — runnable GAE/Gaussian and scalar-LQR PPO; all three 512-batch continuations meet fixed goals, gait planned
 
-**XIX. Host inference in production**
+## XIX. Host inference in production
 
 - [172. Benchmark a service, not a kernel](ch172-benchmark-a-service-not-a-kernel.md) — first production-hosting chapter
 - [173. Serve a model with an honest capability](ch173-serve-a-model-with-an-honest-capability.md) — partly implemented
@@ -243,7 +246,7 @@
 - [184. A pipeline of models](ch184-a-pipeline-of-models.md) — partly implemented
 - [185. A decision model steers voice](ch185-a-decision-model-steers-voice.md) — partly implemented
 
-**XX. Inference across a mesh**
+## XX. Inference across a mesh
 
 - [186. Split a model into stages](ch186-split-a-model-into-stages.md) — partly implemented
 - [187. Stage packages](ch187-stage-packages.md) — partly implemented
@@ -260,11 +263,11 @@
 - [198. Mistral Large 4 across a mesh](ch198-mistral-large-4-across-a-mesh.md) — partly implemented
 - [199. Le Chonk across a mesh](ch199-le-chonk-across-a-mesh.md) — partly implemented
 
-**XXI. Serving a harness**
+## XXI. Serving a harness
 
 - 200–214, 251, 252: moved to [Coder: Coding Agents From Scratch](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md), chapters 1–8 and 14–22
 
-**XXII. Decisions in production**
+## XXII. Decisions in production
 
 - [215. Fit our own calibration, and refuse a stale one](ch215-fit-our-own-calibration.md)
 - [216. Thresholds from written costs](ch216-thresholds-from-written-costs.md)
@@ -278,7 +281,7 @@
 - [224. Shadow a new model, then promote it](ch224-shadow-a-new-model-then-promote-it.md)
 - [225. Learn which model to call](ch225-learn-which-model-to-call.md)
 
-**XXIII. Programs compiled into weights**
+## XXIII. Programs compiled into weights
 
 - [226. A machine whose state is a trace](ch226-a-machine-whose-state-is-a-trace.md)
 - [227. Attention as exact memory](ch227-attention-as-exact-memory.md)
@@ -294,7 +297,7 @@
 - [237. Composable weight modules](ch237-composable-weight-modules.md)
 - [238. Pay for verified work](ch238-pay-for-verified-work.md)
 
-**XXIV. Measure, then improve**
+## XXIV. Measure, then improve
 
 - [239. A suite is three digests](ch239-a-suite-is-three-digests.md)
 - [240. How far a metric moves by itself](ch240-how-far-a-metric-moves-by-itself.md)
@@ -309,13 +312,13 @@
 - [249. An agent optimizes a Psionic kernel](ch249-an-agent-optimizes-a-psionic-kernel.md)
 - [250. Can someone use Psionic instead of PyTorch?](ch250-can-someone-use-psionic-instead-of-pytorch.md) — partly implemented
 
-**XXV. Weight-space programming**
+## XXV. Weight-space programming
 
 - [253. Read and repair a model's weights](ch253-read-and-repair-a-models-weights.md)
 - [254. Write a network from a specification](ch254-write-a-network-from-a-specification.md)
 - [255. Edit an original language model](ch255-edit-an-original-language-model.md)
 
-**XXVI. Build and teach a small robot**
+## XXVI. Build and teach a small robot
 
 - [256. Build and teach a small robot](ch256-build-and-teach-a-small-robot.md) — design draft
 - [257. A robot description becomes an experiment](ch257-a-robot-description-becomes-an-experiment.md)
@@ -328,7 +331,7 @@
 - [264. Run the policy on a real robot](ch264-run-the-policy-on-a-real-robot.md) — design draft
 - [265. A course, a flock and a repeatable result](ch265-a-course-a-flock-and-a-repeatable-result.md) — design draft
 
-**XXVII. Looped transformers: Inkling 2 Mini**
+## XXVII. Looped transformers: Inkling 2 Mini
 
 - [266. Original NVFP4 and MXFP8 weights](ch266-original-nvfp4-and-mxfp8-weights.md)
 - [267. A looped MoE transformer](ch267-a-looped-moe-transformer.md)
@@ -337,13 +340,13 @@
 - [270. Tool calls and Responses for Inkling 2 Mini](ch270-tool-calls-and-responses-for-inkling-2-mini.md)
 - [271. Run Inkling 2 Mini in OpenAgents Desktop](ch271-run-inkling-2-mini-in-openagents-desktop.md)
 
-**XXVIII. Decentralized training on Pylons**
+## XXVIII. Decentralized training on Pylons
 
 - [272. Bounded training windows and Local-SGD / DiLoCo](ch272-bounded-training-windows-and-diloco.md)
 - [273. Six-tier Byzantine verification for public training](ch273-byzantine-verification-for-public-training.md)
 - [274. The Quarantine Optimizer and atomic lineage rollback](ch274-the-quarantine-optimizer.md)
 
-**XXIX. Open hybrid models from scratch: Olmicro**
+## XXIX. Open hybrid models from scratch: Olmicro
 
 - [275. Olmicro architecture, pins and tokenizer](ch275-olmicro-architecture-and-pinning.md)
 - [276. Execute Olmicro on CPU, Metal and CUDA](ch276-execute-olmicro-on-cpu-metal-and-cuda.md)
@@ -356,69 +359,82 @@
 - [283. Exact compiled cores and weight-space surgery on Olmicro](ch283-exact-cores-and-weight-space-surgery-on-olmicro.md) — partly implemented
 - [284. Ship local Olmicro specialists, FIM and speculative drafters](ch284-ship-local-olmicro-specialists-and-drafters.md) — partly implemented
 
-**XXX. Frontier pretraining engineering from scratch**
+## XXX. Scaling laws and pretraining economics
 
-- [285. Pretraining corpora, deduplication and quality filtering](ch285-pretraining-corpora-deduplication-and-filtering.md) — design draft
-- [286. Data mixtures, curricula and packed sequences](ch286-data-mixtures-curricula-and-packed-sequences.md) — design draft
-- [287. Modern tokenizers, superwords and n-gram embeddings](ch287-modern-tokenizers-superwords-and-ngram-embeddings.md) — design draft
-- [288. Attention variants, SSM hybrids and long-context positioning](ch288-attention-variants-ssm-hybrids-and-long-context.md) — design draft
-- [289. Sparse MoE routing, multi-token prediction and depth architectures](ch289-sparse-moe-routing-multi-token-and-recurrent-depth.md) — design draft
-- [290. Optimizers, hyperparameter transfer and learning-rate schedules](ch290-optimizers-hyperparameter-transfer-and-lr-schedules.md) — design draft
-- [291. Low-precision pretraining and training stability](ch291-low-precision-pretraining-and-training-stability.md) — design draft
-- [292. Scaling laws, isoFLOP curves and compute allocation](ch292-scaling-laws-isoflop-and-compute-allocation.md) — design draft
-- [293. Five-dimensional parallelism and fused training kernels](ch293-five-dimensional-parallelism-and-training-kernels.md) — design draft
-- [294. Pretraining evaluation, interpretability and automated ML research](ch294-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
+- [285. Scaling laws, isoFLOP curves and compute allocation](ch285-scaling-laws-isoflop-and-compute-allocation.md) — design draft
+- [286. IsoFLOP parabolas, over-training and MoE scaling laws](ch286-isoflop-parabolas-overtraining-and-moe-scaling-laws.md) — design draft
+- [287. Downstream benchmark predictability and pretraining vs. test-time compute](ch287-downstream-predictability-and-pretraining-vs-test-time-compute.md) — design draft
 
-**XXXI. Deep pretraining data, tokenization and conditional memory**
+## XXXI. Pretraining corpora, synthesis, mixtures and curricula
 
-- [295. MinHash, LSH and semantic deduplication at trillion-token scale](ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) — design draft
-- [296. Quality classifiers, perplexity filtering and decontamination forensics](ch296-quality-classifiers-perplexity-filtering-and-decontamination.md) — design draft
-- [297. DoReMi, RegMix, annealing curricula and online batch selection](ch297-doremi-regmix-annealing-and-online-batch-selection.md) — design draft
-- [298. BPE, Unigram LM, SuperBPE and byte-latent dynamic patching](ch298-bpe-unigram-superbpe-and-byte-latent-patching.md) — design draft
-- [299. Hashed n-gram embeddings and Engram conditional memory](ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md) — design draft
+- [288. Pretraining corpora, deduplication and quality filtering](ch288-pretraining-corpora-deduplication-and-filtering.md) — design draft
+- [289. MinHash, LSH and semantic deduplication at trillion-token scale](ch289-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) — design draft
+- [290. Quality classifiers, perplexity filtering and decontamination forensics](ch290-quality-classifiers-perplexity-filtering-and-decontamination.md) — design draft
+- [291. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch291-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) — design draft
+- [292. Code and math pretraining: execution traces, git histories and formal corpora](ch292-code-and-math-pretraining-execution-traces-and-formal-corpora.md) — design draft
+- [293. Data mixtures, curricula and packed sequences](ch293-data-mixtures-curricula-and-packed-sequences.md) — design draft
+- [294. DoReMi, RegMix, annealing curricula and online batch selection](ch294-doremi-regmix-annealing-and-online-batch-selection.md) — design draft
 
-**XXXII. Frontier architectures, optimizers and narrow-precision numerics**
+## XXXII. Tokenization, byte-latent patching and conditional memory
 
-- [300. Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)](ch300-multi-head-latent-attention-and-native-sparse-attention.md) — design draft
-- [301. Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory](ch301-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md) — design draft
+- [295. Modern tokenizers, superwords and n-gram embeddings](ch295-modern-tokenizers-superwords-and-ngram-embeddings.md) — design draft
+- [296. BPE, Unigram LM, SuperBPE and byte-latent dynamic patching](ch296-bpe-unigram-superbpe-and-byte-latent-patching.md) — design draft
+- [297. Hashed n-gram embeddings and Engram conditional memory](ch297-hashed-ngram-embeddings-and-engram-conditional-memory.md) — design draft
+
+## XXXIII. Frontier architectures: attention, hybrids, sparse MoE and multimodality
+
+- [298. Attention variants, SSM hybrids and long-context positioning](ch298-attention-variants-ssm-hybrids-and-long-context.md) — design draft
+- [299. Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)](ch299-multi-head-latent-attention-and-native-sparse-attention.md) — design draft
+- [300. Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory](ch300-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md) — design draft
+- [301. Sparse MoE routing, multi-token prediction and depth architectures](ch301-sparse-moe-routing-multi-token-and-recurrent-depth.md) — design draft
 - [302. Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion](ch302-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md) — design draft
-- [303. Muon, Shampoo, SOAP and second-order preconditioning](ch303-muon-shampoo-soap-and-second-order-preconditioning.md) — design draft
-- [304. μP, CompleteP, WSD schedules and critical batch-size transfer](ch304-mup-completep-wsd-schedules-and-critical-batch-size.md) — design draft
-- [305. FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics](ch305-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) — design draft
+- [303. Multimodal early-fusion: native vision, audio and interleaved pretraining](ch303-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) — design draft
 
-**XXXIII. Scaling laws, 5D parallelism, fused kernels and closed-loop R&D**
+## XXXIV. Optimizers, hyperparameter transfer and narrow-precision numerics
 
-- [306. IsoFLOP parabolas, over-training and MoE scaling laws](ch306-isoflop-parabolas-overtraining-and-moe-scaling-laws.md) — design draft
-- [307. Downstream benchmark predictability and pretraining vs. test-time compute](ch307-downstream-predictability-and-pretraining-vs-test-time-compute.md) — design draft
-- [308. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) — design draft
-- [309. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
-- [310. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
+- [304. Optimizers, hyperparameter transfer and learning-rate schedules](ch304-optimizers-hyperparameter-transfer-and-lr-schedules.md) — design draft
+- [305. Muon, Shampoo, SOAP and second-order preconditioning](ch305-muon-shampoo-soap-and-second-order-preconditioning.md) — design draft
+- [306. μP, CompleteP, WSD schedules and critical batch-size transfer](ch306-mup-completep-wsd-schedules-and-critical-batch-size.md) — design draft
+- [307. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch307-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) — design draft
+- [308. Low-precision pretraining and training stability](ch308-low-precision-pretraining-and-training-stability.md) — design draft
+- [309. FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics](ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) — design draft
 
-**XXXIV. Synthesis, upcycling, hardware co-design and the flagship blueprint**
+## XXXV. Distributed training systems, fused kernels and silicon co-design
 
-- [311. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch311-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) — design draft
-- [312. Code and math pretraining: execution traces, git histories and formal corpora](ch312-code-and-math-pretraining-execution-traces-and-formal-corpora.md) — design draft
-- [313. Multimodal early-fusion: native vision, audio and interleaved pretraining](ch313-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) — design draft
-- [314. Mid-training engineering: 1M context extension, capability injection and model soups](ch314-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) — design draft
-- [315. Model upcycling: dense-to-MoE, depth/width growth and architecture distillation](ch315-model-upcycling-width-depth-growth-and-architecture-distillation.md) — design draft
-- [316. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) — design draft
-- [317. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch317-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) — design draft
-- [318. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch318-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) — design draft
+- [310. Five-dimensional parallelism and fused training kernels](ch310-five-dimensional-parallelism-and-training-kernels.md) — design draft
+- [311. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch311-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) — design draft
+- [312. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch312-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
+- [313. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch313-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) — design draft
+- [314. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch314-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) — design draft
+
+## XXXVI. Mid-training, upcycling, forensics and the flagship blueprint
+
+- [315. Mid-training engineering: 1M context extension, capability injection and model soups](ch315-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) — design draft
+- [316. Model upcycling: dense-to-MoE, depth/width growth and architecture distillation](ch316-model-upcycling-width-depth-growth-and-architecture-distillation.md) — design draft
+- [317. Pretraining evaluation, interpretability and automated ML research](ch317-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
+- [318. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch318-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
 - [319. Pretraining forensics: silent bugs, bitwise determinism and post-mortem playbooks](ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md) — design draft
 - [320. End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship](ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md) — design draft
 
-Proposed: [full table of contents and prerequisites](PLAN.md), from early
-Elephant/Mammoth through gpt-oss, Mistral and DeepSeek, nanochat
-pretraining/post-training, NVIDIA retrieval, vision, motion, speech, scientific
-ML, world generation, robot policies, production
-hosting, inference across a mesh, Inkling 2 Mini, decentralized Pylon
-training, Olmicro hybrid training/swarm extensions, and frontier pretraining
-engineering from scratch.
-Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code
-(200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the
-[introduction](README.md) table gives each one's exact status. Small-robot
-chapters 256 and 260–265 and frontier-pretraining chapters 285–320 remain
-design drafts.
-Earlier chapter status rows retain their runnable scopes.
-The physics engine and spacecraft chapters
-are in the Metaverse Engine book.
+## XXXVII. Frontier production engines, Cloud TPUs, scale post-training and security
+
+- [321. Qwen4-35B-A3B: 4-stream Hyper-Connections, zero-VRAM PLE, QSA sparse attention and 5-subsystem rollback](ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md) — design draft
+- [322. Parallel block-diffusion speculative decoding: DFlash-2, SuffixDrafter and 2D speculation control](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md) — design draft
+- [323. Muse-Glimmer-1.5 and PG15A surgical null-space weight editing](ch323-glimmer-and-pg15a-surgical-null-space-lora.md) — design draft
+- [324. Whole-program Cloud TPU compilers: Coax to StableHLO, OpenXLA PJRT and Ergo 1.1T](ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md) — design draft
+- [325. Frontier post-training at scale: GSPO with MoE Routing Replay, ATIF sandboxes and MOPD distillation](ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md) — design draft
+- [326. Conversational audio and streaming multilingual ASR: CSM dual-AR RVQ and Cohere-ASR](ch326-conversational-audio-csm-rvq-and-multilingual-asr.md) — design draft
+- [327. Signed tensor manifests, post-quantum model provenance and confidential TEE serving](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md) — design draft
+- [328. Deterministic Wasm execution in weights and clean-room training provenance](ch328-deterministic-wasm-in-weights-and-clean-room-provenance.md) — design draft
+
+## Appendices
+
+- [A. Floating-point, block-scaled and quantized formats](appendix-a-formats-and-numerics.md)
+- [B. Hardware roofline and backend reference](appendix-b-hardware-and-backends.md)
+- [C. Pinned model targets and production engines](appendix-c-model-and-engine-catalog.md)
+- [D. Glossary of ML, pretraining and Psionic terms](appendix-d-glossary.md)
+- [E. Specifications, verification records and sources](appendix-e-sources.md)
+
+See [Reading paths and track guide](reading-paths.md) for curated routes by goal and [Full table of contents and prerequisites](PLAN.md) for the complete dependency map across all 37 parts and 328 chapters.
+Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code (30–32 moved to Everglade, 150 moved to Metaverse Engine, and 200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the [status table](README.md) gives each chapter's exact qualified scope.
+Small-robot chapters 256 and 260–265, frontier-pretraining chapters 285–320, and frontier-engine/TPU/post-training/security chapters 321–328 are design drafts.
