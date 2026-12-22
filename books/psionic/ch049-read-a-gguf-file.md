@@ -122,4 +122,4 @@ and exact boundary products. The [verification record](https://github.com/OpenAg
 reports the focused debug/release, native, sanitizer and mutation results. For
 per-tensor cryptographic authentication (`psionic-tensor-manifest-v1`), hybrid
 post-quantum signatures (`ML-DSA-65` / `SLH-DSA`), and tensor-level delta sync
-over GGUF v3 and Safetensors, see [chapter 327](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md).
+over GGUF v3 and Safetensors, see [chapter 333](ch333-signed-tensor-manifests-post-quantum-and-tee-serving.md).

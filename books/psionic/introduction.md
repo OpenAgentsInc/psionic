@@ -45,49 +45,51 @@ Two design decisions shape the entire book:
 
 ## The seven architectural layers of Psionic
 
-Across **328 chapters in 37 parts** (plus **five reference appendices**), the
+Across **334 chapters in 37 parts** (plus **five reference appendices**), the
 book constructs seven interlocking layers:
 
 ```text
   ┌─────────────────────────────────────────────────────────────────────────┐
   │ 7. Multimodal, Voice, Scientific ML & Embodied Robotics                 │
-  │    Vision/Diffusion (XIII) · Motion (XIV) · Speech/CSM/ASR (XV, 326)    │
+  │    Vision/Diffusion (XIII) · Motion (XIV) · Speech/CSM/ASR (XV, 332)    │
   │    Neural PDEs/Geometry (XVI) · World Models, GR00T & Microduck (XVIII, │
-  │    XXVI) · Native Early-Fusion Multimodal Pretraining (303)             │
+  │    XXVI) · Native Early-Fusion Multimodal & FAST Action Tokens (306)    │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 6. Post-Training, Evaluation Science, Weight Surgery & Exact Compilers  │
   │    SFT/CPT/DPO/RLVR/LoRA (XII) · Exact Compiled Weight Programs & Wasm  │
-  │    (XXIII, 328) · Three-Digest Suites, Noise Floors & Auto-R&D (XXIV)   │
-  │    Weight-Space Surgery & PG15A Null(U) LoRA (XXV, 323) · Scale TPU     │
-  │    GSPO + Keep Routing, ATIF Sandboxes & MOPD Distillation (325)        │
+  │    (XXIII, 334) · Three-Digest Suites, Noise Floors & Auto-R&D (XXIV)   │
+  │    Weight-Space Surgery & PG15A Null(U) LoRA (XXV, 329) · Scale TPU     │
+  │    GSPO + Keep Routing, ATIF Sandboxes & MOPD Distillation (331)        │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 5. Frontier Pretraining Engineering & Decentralized Swarms              │
   │    Autodiff, IR Transforms & Trainers (X–XII) · Byzantine DiLoCo &      │
   │    Quarantine Optimizer (XXVIII) · Olmicro From Scratch (XXIX)          │
-  │    Scaling Laws (XXX) · Trillion-Token Data, Dedup, Synthesis & DoReMi  │
-  │    (XXXI) · SuperBPE, BLT & Engram Memory (XXXII) · MLA, NSA, DeltaNet, │
-  │    TTT, Aux-Free MoE & mHC (XXXIII) · Muon, SOAP, CompleteP, WSD, FP8 & │
-  │    NVFP4 (XXXIV) · 5D/USP Parallelism & Silicon Co-Design (XXXV) ·      │
-  │    Mid-Training, Upcycling, 15 Silent-Bug Traps & G0–G6 Runbook (XXXVI) │
+  │    Scaling Laws (XXX) · Trillion-Token Data, Attribution, UniMax &      │
+  │    DoReMi (XXXI) · SuperBPE, BLT & Engram Memory (XXXII) · MLA, NSA,    │
+  │    GDN/TTT, Latent-Thought/JEPA, Aux-Free MoE & mHC (XXXIII) ·Rotational│
+  │    Equilibrium, Muon/SOAP, CompleteP, FP8/NVFP4, BitNet & MatFormer     │
+  │    (XXXIV) · 5D/USP Parallelism, Fabrics/Feistel & Silicon Co-Design    │
+  │    (XXXV) · Mid-Training, Minitron/NAS, 25 Silent-Bug Traps & G0–G6     │
+  │    Flagship Runbook (XXXVI)                                             │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 4. Production Serving, Typed Decisions, Pylon Mesh & Sovereign Security │
   │    System One /v1/systemone & Protobuf (III) · Nostr Pylon Mesh (IV)    │
   │    Continuous Batching, Paged KV & Disaggregation (XIX) · Pipeline/MoE  │
   │    Mesh Stages (XX) · Calibration, Cost Thresholds & Routers (XXII)     │
-  │    Signed Tensor Manifests, Post-Quantum ML-DSA/SLH-DSA & TEEs (327)    │
+  │    Signed Tensor Manifests, Post-Quantum ML-DSA/SLH-DSA & TEEs (333)    │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 3. Native Open-Weight Model Engines & Speculative Decoders              │
   │    Elephant & Mammoth (II) · Retrieval & Browser Wasm (VI) · gpt-oss    │
   │    MXFP4 (VII) · Mistral FP8/MLA/Sparse (VIII) · DeepSeek V2/V4.1 &     │
   │    Maya-S (IX) · Inkling 2 Mini Looped NVFP4/MXFP8 (XXVII) · Olmicro    │
-  │    (XXIX) · Qwen4-35B-A3B PLE/QSA/MTP (321) · DFlash-2 Block Diffusion  │
-  │    (322) · Muse-Glimmer-1.5 (323) · Amazon-FMR/Ergo 1.1T (324)          │
+  │    (XXIX) · Qwen4-35B-A3B PLE/QSA/MTP (327) · DFlash-2 Block Diffusion  │
+  │    (328) · Muse-Glimmer-1.5 (329) · Amazon-FMR/Ergo 1.1T (330)          │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 2. Portable Compiler, Kernel & Multi-Silicon Lowering                   │
   │    Roofline & Multi-Core Deterministic Trees (33–35) · Coax Compute     │
   │    Subset, Tensor IR, Specialization & Fusion (37–43) · Apple Metal 4   │
   │    Cooperative TensorOps · NVIDIA CUDA PTX/MMA · Cloud TPU StableHLO +  │
-  │    OpenXLA PJRT (324) · GGUF, INT8, K-Quants, IQ Lattices & NVFP4       │
+  │    OpenXLA PJRT (330) · GGUF, INT8, K-Quants, IQ Lattices & NVFP4       │
   ├─────────────────────────────────────────────────────────────────────────┤
   │ 1. Numerical, Storage & Verification Foundations                        │
   │    Scalar Learning (1) · Bounded Shapes & Strided Views (2–3) ·         │
@@ -157,9 +159,9 @@ places Psionic's design choices in context:
 | System | Where it shines | How Psionic differs |
 | --- | --- | --- |
 | **PyTorch + vLLM / Megatron-LM** | Huge operator ecosystem, Python ergonomics, broad third-party model zoo. | Psionic ships **zero Python** at train or serve time, eliminates C++/Python binding seams, snapshots all 5 hybrid recurrent/conv/KV subsystems atomically (where KV-only caches break on Gated DeltaNet + PLE hybrids), and mutation-tests admission/math policies in `#authority` Coax. ([Chapter 250](ch250-can-someone-use-psionic-instead-of-pytorch.md) audits exact operator/workflow parity.) |
-| **JAX / Pallas / MaxText** | Whole-program XLA SPMD functional transformations on Cloud TPUs. | Psionic emits deterministic `StableHLO` MLIR directly from `#authority` Coax into `libtpu.so`'s OpenXLA `PJRT` C API ([Chapter 324](ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md)) with zero Python/JAX runtime overhead, while sharing the same Coax model specs with imperative Metal 4 and CUDA engines. |
-| **`llama.cpp` / GGML** | Lightweight C/C++ local quantized GGUF inference across consumer hardware. | Psionic reads GGUF v3 ([Chapter 49](ch049-read-a-gguf-file.md)) and benchmarks directly against `llama.cpp` ([Chapter 34](ch034-benchmark-against-llama-cpp-and-cublas.md)), but extends to full reverse-mode autodiff, pretraining, RLVR post-training, Cloud TPUs, post-quantum signed tensor manifests ([Chapter 327](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md)), and generated Coax GPU kernels (`zero` hand-written `.metal`/`.cu` in pure-Coax engines). |
-| **Candle / Burn / Tinygrad** | Minimalist non-C++ tensor graphs and educational readability. | Psionic pairs minimalist from-scratch clarity with production 30B–1.1T serving (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5`, `DeepSeek-V4.1`, `Ergo 1.1T`), `DFlash-2` parallel block-diffusion speculation, `Null(U)` surgical weight editing, and a 36-chapter frontier pretraining handbook. |
+| **JAX / Pallas / MaxText** | Whole-program XLA SPMD functional transformations on Cloud TPUs. | Psionic emits deterministic `StableHLO` MLIR directly from `#authority` Coax into `libtpu.so`'s OpenXLA `PJRT` C API ([Chapter 330](ch330-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md)) with zero Python/JAX runtime overhead, while sharing the same Coax model specs with imperative Metal 4 and CUDA engines. |
+| **`llama.cpp` / GGML** | Lightweight C/C++ local quantized GGUF inference across consumer hardware. | Psionic reads GGUF v3 ([Chapter 49](ch049-read-a-gguf-file.md)) and benchmarks directly against `llama.cpp` ([Chapter 34](ch034-benchmark-against-llama-cpp-and-cublas.md)), but extends to full reverse-mode autodiff, pretraining, RLVR post-training, Cloud TPUs, post-quantum signed tensor manifests ([Chapter 333](ch333-signed-tensor-manifests-post-quantum-and-tee-serving.md)), and generated Coax GPU kernels (`zero` hand-written `.metal`/`.cu` in pure-Coax engines). |
+| **Candle / Burn / Tinygrad** | Minimalist non-C++ tensor graphs and educational readability. | Psionic pairs minimalist from-scratch clarity with production 30B–1.1T serving (`Qwen4-35B-A3B`, `Muse-Glimmer-1.5`, `DeepSeek-V4.1`, `Ergo 1.1T`), `DFlash-2` parallel block-diffusion speculation, `Null(U)` surgical weight editing, and a 42-chapter frontier pretraining handbook. |
 
 ## Conventions used in this book
 

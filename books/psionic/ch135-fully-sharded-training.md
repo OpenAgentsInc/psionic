@@ -669,4 +669,4 @@ their output.
   closed forms of their collectives.
 - [Chapter 134](ch134-data-parallel-training.md): the micro-batch split
   and the chain.
-- Frontier distributed systems design drafts: [chapter 311](ch311-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) (5D FSDP2/HSDP, TP+SP, ZeroBubble/DualPipe PP, Zigzag Ring/Ulysses CP and DeepEP) and [chapter 312](ch312-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) (FlashAttention-3/4, chunked fused linear cross-entropy, async checkpoints and matmul SDC canaries).
+- Frontier distributed systems design drafts: [chapter 316](ch316-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) (5D FSDP2/HSDP, TP+SP, ZeroBubble/DualPipe PP, Zigzag Ring/Ulysses CP and DeepEP) and [chapter 317](ch317-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) (FlashAttention-3/4, chunked fused linear cross-entropy, async checkpoints and matmul SDC canaries).

@@ -661,4 +661,4 @@ answers, CSV, blind-pair mapping and provider accounting. It checks arithmetic
 and records; it cannot prove that a villain's line is compelling. For mid-layer
 Gram-Schmidt `Null(U)` surgical LoRA (`PG15A` on `Muse-Glimmer-1.5-30B`) with
 full-vocabulary `GLQZ` `BF16` golden KL parity gates, see
-[chapter 323](ch323-glimmer-and-pg15a-surgical-null-space-lora.md).
+[chapter 329](ch329-glimmer-and-pg15a-surgical-null-space-lora.md).

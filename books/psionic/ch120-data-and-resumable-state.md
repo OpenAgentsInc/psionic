@@ -359,4 +359,4 @@ The file is `#authority`: every procedure runs in a check, and
 
 - [Chapter plan](PLAN.md)
 - [nanochat target notes](../../psionic/docs/targets/nanochat.md)
-- Frontier pretraining data design drafts: [chapter 289](ch289-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) (MinHash/LSH and spherical $K$-means SemDeDup), [chapter 290](ch290-quality-classifiers-perplexity-filtering-and-decontamination.md) (quality classifiers, KenLM perplexity filtering and decontamination forensics), and [chapter 294](ch294-doremi-regmix-annealing-and-online-batch-selection.md) (DoReMi, RegMix, annealing curricula and RHO-LOSS).
+- Frontier pretraining data design drafts: [chapter 289](ch289-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) (MinHash/LSH and spherical $K$-means SemDeDup), [chapter 290](ch290-quality-classifiers-perplexity-filtering-and-decontamination.md) (quality classifiers, KenLM perplexity filtering and decontamination forensics), and [chapter 296](ch296-doremi-regmix-annealing-and-online-batch-selection.md) (DoReMi, RegMix, annealing curricula and RHO-LOSS).

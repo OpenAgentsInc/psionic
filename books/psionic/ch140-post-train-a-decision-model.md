@@ -426,4 +426,4 @@ The unit's checks, before the implementation in the
   [example](../../psionic/examples/post-train-decision.coax)
 - For Cloud TPU scale post-training (`GSPO` with MoE Routing Replay, `ATIF`
   sandbox pools, and multi-teacher `MOPD` distillation), see
-  [chapter 325](ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md).
+  [chapter 331](ch331-post-training-at-scale-gspo-routing-replay-and-mopd.md).

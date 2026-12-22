@@ -880,4 +880,4 @@ in the interpreter, and compare against references in
   block; a language model's answer arriving word by word is not handled. For
   learned dual-autoregressive multi-codebook `RVQ` conversational speech (`CSM` +
   `Mimi`), prosodic `SmartTurn` end-of-turn gating, and streaming multilingual
-  `Cohere-ASR`, see [chapter 326](ch326-conversational-audio-csm-rvq-and-multilingual-asr.md).
+  `Cohere-ASR`, see [chapter 332](ch332-conversational-audio-csm-rvq-and-multilingual-asr.md).

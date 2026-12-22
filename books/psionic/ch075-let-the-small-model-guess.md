@@ -174,4 +174,4 @@ before claiming a useful crossover. Larger K alone does not create that backend.
 GPU speculation, multi-request batching and snapshot compression remain open;
 for parallel block-diffusion drafting (`DFlash-2`), compacted draft vocabularies,
 `SuffixDrafter`, and online 2D `(K, B)` speculation control, see
-[chapter 322](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md).
+[chapter 328](ch328-parallel-block-diffusion-dflash2-and-speculation-control.md).

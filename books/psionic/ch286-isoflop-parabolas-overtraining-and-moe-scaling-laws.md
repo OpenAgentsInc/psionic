@@ -28,7 +28,7 @@ noise. **IsoFLOP profiling** separates the problem cleanly into two well-posed
    $C_i \in \{10^{18}, 3\cdot 10^{18}, 10^{19}, 3\cdot 10^{19}, 10^{20}, 3\cdot 10^{20}\}$
    FLOPs (total sweep cost `< 2%` of a $10^{23}$-FLOP target run!).
 2. **Hold every nuisance variable strictly invariant:**
-   - Use $\mu$P / CompleteP ([chapter 306](ch306-mup-completep-wsd-schedules-and-critical-batch-size.md))
+   - Use $\mu$P / CompleteP ([chapter 310](ch310-mup-completep-wsd-schedules-and-critical-batch-size.md))
      so every $(N, D)$ point sits at its true optimal learning rate!
    - Use **exact FLOP accounting** $C = 6 N_{\text{non-emb}} D + 6 V d D + 12 L n_h d_h T D$
      (Kaplan's classic `0.73 / 0.27` vs. Chinchilla's `0.50 / 0.50` gap came
@@ -107,7 +107,7 @@ serving latency and cluster power for every subsequent user turn!
      as $N_{\text{eff}}(N, P, D) = N \cdot \left(1 - e^{-P / \gamma_P}\right)$
      while extreme over-training ($D / N \gg 200$) increases weight entropy and
      makes models *more* sensitive to post-training quantization — explaining why
-     over-trained models need cooldown QAT ([chapter 309](ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md))!
+     over-trained models need cooldown QAT ([chapter 313](ch313-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md))!
 4. **Broken Neural Scaling Laws (BNSL) & Synthetic Collapse Bounds:**
    - Use BNSL smooth piecewise power laws whenever curves cross a regime
      boundary (vocab saturation, long-context RoPE transition, data wall).

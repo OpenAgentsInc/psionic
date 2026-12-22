@@ -2,8 +2,8 @@
 
 Psionic compiles and executes models across five hardware backend families from
 one checked Coax codebase. Use this reference alongside [Chapter 33](ch033-measure-the-work-and-plan-the-memory.md),
-[Chapter 37](ch037-a-coax-compute-subset.md), [Chapter 314](ch314-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md),
-and [Chapter 324](ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md).
+[Chapter 37](ch037-a-coax-compute-subset.md), [Chapter 320](ch320-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md),
+and [Chapter 330](ch330-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md).
 
 ## 1. Compiler Lowering and Host Boundary Matrix
 
@@ -34,7 +34,7 @@ Let $\mathcal{R} = \text{Peak TFLOP/s} \div \text{HBM Bandwidth (TB/s)}$ denote 
 
 ---
 
-## 3. Ten Non-Negotiable Shape & Kernel Hygiene Rules ([Chapter 314](ch314-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md))
+## 3. Ten Non-Negotiable Shape & Kernel Hygiene Rules ([Chapter 320](ch320-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md))
 
 1. **Head dimension $d_h \in \{128, 256\}$:** Matches FlashAttention-3/4 TMA shared-memory bank widths, Hopper WGMMA, Blackwell TMEM, and TPU `256×256` MXU lanes without masked register waste.
 2. **Hidden & FFN dimensions divisible by `256 × TP`:** Prevents unaligned Tensor Core / MXU tail tiles and `128 B` HBM cache-line splits.

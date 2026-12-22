@@ -49,7 +49,7 @@ output transcript has an independent check:
    - `mx_data[2] = 0x3c` (`1.5`) $\times 2 = 3.0$.
    - `mx_data[3] = 0xfe` (largest finite negative `E4M3FN` `-448.0`; `0xff` is NaN and refused!) $\times 2 = -896.0$.
 
-Unlike OCP `MXFP4` ([chapter 60](ch060-original-mxfp4-weights.md)), whose `UE8M0` block scale jumps by factors of $2\times$ across `32` weights, `NVFP4` pairs `16`-element blocks with **fractional `E4M3` scales** (`8` mantissa steps per octave), cutting quantization MSE on middle MoE layers while reserving `MXFP8` (`8.25` bits/weight) for the outlier-sensitive final four trunk layers (`layers 20..23`). See [Appendix A](appendix-a-formats-and-numerics.md) and [Chapter 309](ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) for pretraining numerics.
+Unlike OCP `MXFP4` ([chapter 60](ch060-original-mxfp4-weights.md)), whose `UE8M0` block scale jumps by factors of $2\times$ across `32` weights, `NVFP4` pairs `16`-element blocks with **fractional `E4M3` scales** (`8` mantissa steps per octave), cutting quantization MSE on middle MoE layers while reserving `MXFP8` (`8.25` bits/weight) for the outlier-sensitive final four trunk layers (`layers 20..23`). See [Appendix A](appendix-a-formats-and-numerics.md) and [Chapter 313](ch313-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) for pretraining numerics.
 
 ## NVFP4 micro-blocks
 

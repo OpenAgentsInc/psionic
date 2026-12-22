@@ -512,5 +512,5 @@ records the checks, mutation and native evidence. For large-scale pretraining
 extensions — Moonlight RMS-matched Muon, Distributed Shampoo and SOAP,
 $\mu$P/CompleteP width-and-depth transfer, WSD schedules, and FP8/NVFP4
 Hadamard + Philox stochastic-rounding stability — see the design drafts in
-[chapters 305–305](ch305-muon-shampoo-soap-and-second-order-preconditioning.md)
-and [chapter 307](ch307-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md).
+[chapters 309–310](ch309-muon-shampoo-soap-and-second-order-preconditioning.md)
+and [chapter 311](ch311-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md).

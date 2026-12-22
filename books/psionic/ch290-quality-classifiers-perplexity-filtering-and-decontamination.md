@@ -67,7 +67,7 @@ Two classifier architectures complement each other at web scale:
    non-academic domains. Instead, partition the corpus into **calibrated quality
    tiers** (`Q5` top 5%, `Q4` 5–15%, `Q3` 15–35%, `Q2` 35–65%, `Q1` bottom 35%)
    stored as separate addressable shard pools so
-   [chapter 294](ch294-doremi-regmix-annealing-and-online-batch-selection.md)
+   [chapter 296](ch296-doremi-regmix-annealing-and-online-batch-selection.md)
    can train broadly on `Q2–Q5` in Stage 1 and anneal sharply onto `Q4–Q5`
    during WSD cooldown.
 

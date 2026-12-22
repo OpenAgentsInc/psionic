@@ -20,7 +20,7 @@ and the `/v1/responses` + strict JSON-schema server
     and [`psionic/platform/inkling-cuda-build.sh`](../../psionic/platform/inkling-cuda-build.sh)
     emitting `psionic-inkling-serve` + `inkling-kernels.metal` / `.ptxb` (staged
     into modern `apps/psionic-code` and `apps/desktop`, and verified at load
-    time with signed per-tensor manifests in [chapter 327](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md)).
+    time with signed per-tensor manifests in [chapter 333](ch333-signed-tensor-manifests-post-quantum-and-tee-serving.md)).
   - Retained November `#14028`/`#14116` Desktop qualification records
     (historical pre-extraction `apps/openagents-desktop/` host paths preserved
     below for provenance): composer model picker, verified `~/.openagents/models/inkling-2-mini/`

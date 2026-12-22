@@ -90,7 +90,7 @@ pretraining FLOPs $C_{\text{train}}$:
   base coverage; modeled via beta-binomial heterogeneity across prompts).
 - **Sequential test-time scaling (long Chain-of-Thought / iterative refinement):**
   Letting the model spend $T_{\text{think}}$ reasoning tokens (or $R$ looped
-  recurrent passes, [chapter 302](ch302-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md))
+  recurrent passes, [chapter 304](ch304-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md))
   follows a log-linear accuracy gain $\text{Acc}(T_{\text{think}}) \approx a + b \log T_{\text{think}}$
   up to the model's context/verification ceiling.
 - **Joint optimization theorem (when small + search beats giant + greedy):**

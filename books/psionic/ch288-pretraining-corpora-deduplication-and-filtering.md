@@ -133,7 +133,7 @@ filters isolate high-signal training documents:
   (fastText) or distilled small transformer encoders scored on synthetic
   rubric labels (`0..5`). Instead of a single brittle hard threshold, calibrate
   **score-stratified buckets** (top 10%, 10–30%, 30–60%) so
-  [chapter 293](ch293-data-mixtures-curricula-and-packed-sequences.md) can
+  [chapter 295](ch295-data-mixtures-curricula-and-packed-sequences.md) can
   anneal toward the top decile during cooldown without starving token volume
   during early Stage 1.
 - **Perplexity-based filtering (KenLM / small reference LM):**
@@ -179,7 +179,7 @@ processes PDFs into interleaved text-and-image sequences:
 - **Interleaved image-text serialization:** Keep high-resolution figure crops
   (diagrams, plots, charts) anchored in exact reading order with `<image_id>`
   tokens pointing to content-addressed image tiles, plus bounding-box and DPI
-  metadata so [chapter 301](ch301-sparse-moe-routing-multi-token-and-recurrent-depth.md)'s
+  metadata so [chapter 303](ch303-sparse-moe-routing-multi-token-and-recurrent-depth.md)'s
   early-fusion multimodal models can consume interleaved page sequences natively.
 
 ## Acceptance checks and independent evidence

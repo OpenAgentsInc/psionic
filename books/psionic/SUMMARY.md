@@ -365,67 +365,73 @@
 - [286. IsoFLOP parabolas, over-training and MoE scaling laws](ch286-isoflop-parabolas-overtraining-and-moe-scaling-laws.md) — design draft
 - [287. Downstream benchmark predictability and pretraining vs. test-time compute](ch287-downstream-predictability-and-pretraining-vs-test-time-compute.md) — design draft
 
-## XXXI. Pretraining corpora, synthesis, mixtures and curricula
+## XXXI. Pretraining corpora, attribution, multilingual, synthesis and curricula
 
 - [288. Pretraining corpora, deduplication and quality filtering](ch288-pretraining-corpora-deduplication-and-filtering.md) — design draft
 - [289. MinHash, LSH and semantic deduplication at trillion-token scale](ch289-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md) — design draft
 - [290. Quality classifiers, perplexity filtering and decontamination forensics](ch290-quality-classifiers-perplexity-filtering-and-decontamination.md) — design draft
-- [291. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch291-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) — design draft
-- [292. Code and math pretraining: execution traces, git histories and formal corpora](ch292-code-and-math-pretraining-execution-traces-and-formal-corpora.md) — design draft
-- [293. Data mixtures, curricula and packed sequences](ch293-data-mixtures-curricula-and-packed-sequences.md) — design draft
-- [294. DoReMi, RegMix, annealing curricula and online batch selection](ch294-doremi-regmix-annealing-and-online-batch-selection.md) — design draft
+- [291. Data attribution, influence functions, memorization physics and grokking](ch291-data-attribution-influence-memorization-and-grokking.md) — design draft
+- [292. Multilingual, cross-script, structured-table and temporal pretraining](ch292-multilingual-cross-script-structured-and-temporal-pretraining.md) — design draft
+- [293. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch293-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) — design draft
+- [294. Code and math pretraining: execution traces, git histories and formal corpora](ch294-code-and-math-pretraining-execution-traces-and-formal-corpora.md) — design draft
+- [295. Data mixtures, curricula and packed sequences](ch295-data-mixtures-curricula-and-packed-sequences.md) — design draft
+- [296. DoReMi, RegMix, annealing curricula and online batch selection](ch296-doremi-regmix-annealing-and-online-batch-selection.md) — design draft
 
 ## XXXII. Tokenization, byte-latent patching and conditional memory
 
-- [295. Modern tokenizers, superwords and n-gram embeddings](ch295-modern-tokenizers-superwords-and-ngram-embeddings.md) — design draft
-- [296. BPE, Unigram LM, SuperBPE and byte-latent dynamic patching](ch296-bpe-unigram-superbpe-and-byte-latent-patching.md) — design draft
-- [297. Hashed n-gram embeddings and Engram conditional memory](ch297-hashed-ngram-embeddings-and-engram-conditional-memory.md) — design draft
+- [297. Modern tokenizers, superwords and n-gram embeddings](ch297-modern-tokenizers-superwords-and-ngram-embeddings.md) — design draft
+- [298. BPE, Unigram LM, SuperBPE and byte-latent dynamic patching](ch298-bpe-unigram-superbpe-and-byte-latent-patching.md) — design draft
+- [299. Hashed n-gram embeddings and Engram conditional memory](ch299-hashed-ngram-embeddings-and-engram-conditional-memory.md) — design draft
 
-## XXXIII. Frontier architectures: attention, hybrids, sparse MoE and multimodality
+## XXXIII. Frontier architectures: attention, hybrids, latent thought, MoE and multimodality
 
-- [298. Attention variants, SSM hybrids and long-context positioning](ch298-attention-variants-ssm-hybrids-and-long-context.md) — design draft
-- [299. Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)](ch299-multi-head-latent-attention-and-native-sparse-attention.md) — design draft
-- [300. Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory](ch300-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md) — design draft
-- [301. Sparse MoE routing, multi-token prediction and depth architectures](ch301-sparse-moe-routing-multi-token-and-recurrent-depth.md) — design draft
-- [302. Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion](ch302-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md) — design draft
-- [303. Multimodal early-fusion: native vision, audio and interleaved pretraining](ch303-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) — design draft
+- [300. Attention variants, SSM hybrids and long-context positioning](ch300-attention-variants-ssm-hybrids-and-long-context.md) — design draft
+- [301. Multi-Head Latent Attention (MLA) and Native Sparse Attention (NSA)](ch301-multi-head-latent-attention-and-native-sparse-attention.md) — design draft
+- [302. Gated DeltaNet, SSM hybrids, TTT layers and Titans neural memory](ch302-gated-deltanet-ssm-hybrids-ttt-and-titans-memory.md) — design draft
+- [303. Sparse MoE routing, multi-token prediction and depth architectures](ch303-sparse-moe-routing-multi-token-and-recurrent-depth.md) — design draft
+- [304. Auxiliary-loss-free MoE, Multi-Token Prediction, mHC and block diffusion](ch304-auxiliary-loss-free-moe-mtp-mhc-and-block-diffusion.md) — design draft
+- [305. Latent-thought recurrence, patch autoregression, JEPAs and denoising](ch305-latent-thought-patch-autoregression-jepas-and-objectives.md) — design draft
+- [306. Multimodal early-fusion: native vision, video, audio and action tokens](ch306-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) — design draft
 
-## XXXIV. Optimizers, hyperparameter transfer and narrow-precision numerics
+## XXXIV. Initialization, optimizers, transfer, narrow precision, BitNet and MatFormer
 
-- [304. Optimizers, hyperparameter transfer and learning-rate schedules](ch304-optimizers-hyperparameter-transfer-and-lr-schedules.md) — design draft
-- [305. Muon, Shampoo, SOAP and second-order preconditioning](ch305-muon-shampoo-soap-and-second-order-preconditioning.md) — design draft
-- [306. μP, CompleteP, WSD schedules and critical batch-size transfer](ch306-mup-completep-wsd-schedules-and-critical-batch-size.md) — design draft
-- [307. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch307-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) — design draft
-- [308. Low-precision pretraining and training stability](ch308-low-precision-pretraining-and-training-stability.md) — design draft
-- [309. FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics](ch309-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) — design draft
+- [307. Initialization geometry, rotational equilibrium, warmup and sharpness](ch307-initialization-rotational-equilibrium-warmup-and-sharpness.md) — design draft
+- [308. Optimizers, hyperparameter transfer and learning-rate schedules](ch308-optimizers-hyperparameter-transfer-and-lr-schedules.md) — design draft
+- [309. Muon, Shampoo, SOAP and second-order preconditioning](ch309-muon-shampoo-soap-and-second-order-preconditioning.md) — design draft
+- [310. μP, CompleteP, WSD schedules and critical batch-size transfer](ch310-mup-completep-wsd-schedules-and-critical-batch-size.md) — design draft
+- [311. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch311-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) — design draft
+- [312. Low-precision pretraining and training stability](ch312-low-precision-pretraining-and-training-stability.md) — design draft
+- [313. FP8, FP4 Hadamard rotation, stochastic rounding and loss-spike forensics](ch313-fp8-fp4-hadamard-stochastic-rounding-and-spike-forensics.md) — design draft
+- [314. Ternary 1.58-bit BitNet, Matryoshka elastic and subspace pretraining](ch314-ternary-bitnet-matryoshka-elastic-and-subspace-pretraining.md) — design draft
 
-## XXXV. Distributed training systems, fused kernels and silicon co-design
+## XXXV. Distributed parallelism, datacenter fabrics, streaming I/O and silicon co-design
 
-- [310. Five-dimensional parallelism and fused training kernels](ch310-five-dimensional-parallelism-and-training-kernels.md) — design draft
-- [311. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch311-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) — design draft
-- [312. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch312-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
-- [313. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch313-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) — design draft
-- [314. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch314-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) — design draft
+- [315. Five-dimensional parallelism and fused training kernels](ch315-five-dimensional-parallelism-and-training-kernels.md) — design draft
+- [316. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch316-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) — design draft
+- [317. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch317-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
+- [318. Datacenter fabrics, collectives, streaming shuffle and thermal/power ops](ch318-datacenter-fabrics-collectives-streaming-io-and-power-ops.md) — design draft
+- [319. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch319-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) — design draft
+- [320. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch320-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) — design draft
 
-## XXXVI. Mid-training, upcycling, forensics and the flagship blueprint
+## XXXVI. Mid-training, Minitron/NAS, evaluation, forensics and the flagship blueprint
 
-- [315. Mid-training engineering: 1M context extension, capability injection and model soups](ch315-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) — design draft
-- [316. Model upcycling: dense-to-MoE, depth/width growth and architecture distillation](ch316-model-upcycling-width-depth-growth-and-architecture-distillation.md) — design draft
-- [317. Pretraining evaluation, interpretability and automated ML research](ch317-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
-- [318. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch318-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
-- [319. Pretraining forensics: silent bugs, bitwise determinism and post-mortem playbooks](ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md) — design draft
-- [320. End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship](ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md) — design draft
+- [321. Mid-training engineering: 1M context extension, capability injection and model soups](ch321-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) — design draft
+- [322. Model upcycling, structured Minitron pruning, NAS and distillation](ch322-model-upcycling-width-depth-growth-and-architecture-distillation.md) — design draft
+- [323. Pretraining evaluation, interpretability and automated ML research](ch323-pretraining-evaluation-interpretability-and-automated-rd.md) — design draft
+- [324. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch324-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
+- [325. Pretraining forensics: 25 silent bugs, telemetry triage and replay](ch325-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md) — design draft
+- [326. End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship](ch326-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md) — design draft
 
 ## XXXVII. Frontier production engines, Cloud TPUs, scale post-training and security
 
-- [321. Qwen4-35B-A3B: Hyper-Connections, zero-VRAM PLE, QSA and 5-subsystem rollback](ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md) — design draft
-- [322. Parallel block-diffusion decoding: DFlash-2, SuffixDrafter and 2D control](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md) — design draft
-- [323. Muse-Glimmer-1.5 and PG15A surgical null-space weight editing](ch323-glimmer-and-pg15a-surgical-null-space-lora.md) — design draft
-- [324. Whole-program Cloud TPU compilers: Coax to StableHLO, OpenXLA PJRT and Ergo 1.1T](ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md) — design draft
-- [325. Scale post-training: GSPO, MoE Routing Replay, ATIF sandboxes and MOPD](ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md) — design draft
-- [326. Conversational audio and streaming multilingual ASR: CSM dual-AR RVQ and Cohere-ASR](ch326-conversational-audio-csm-rvq-and-multilingual-asr.md) — design draft
-- [327. Signed tensor manifests, post-quantum model provenance and confidential TEE serving](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md) — design draft
-- [328. Deterministic Wasm execution in weights and clean-room training provenance](ch328-deterministic-wasm-in-weights-and-clean-room-provenance.md) — design draft
+- [327. Qwen4-35B-A3B: Hyper-Connections, zero-VRAM PLE, QSA and 5-subsystem rollback](ch327-qwen4-hyper-connections-ple-qsa-and-rollback.md) — design draft
+- [328. Parallel block-diffusion decoding: DFlash-2, SuffixDrafter and 2D control](ch328-parallel-block-diffusion-dflash2-and-speculation-control.md) — design draft
+- [329. Muse-Glimmer-1.5 and PG15A surgical null-space weight editing](ch329-glimmer-and-pg15a-surgical-null-space-lora.md) — design draft
+- [330. Whole-program Cloud TPU compilers: Coax to StableHLO, OpenXLA PJRT and Ergo 1.1T](ch330-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md) — design draft
+- [331. Scale post-training: GSPO, MoE Routing Replay, ATIF sandboxes and MOPD](ch331-post-training-at-scale-gspo-routing-replay-and-mopd.md) — design draft
+- [332. Conversational audio and streaming multilingual ASR: CSM dual-AR RVQ and Cohere-ASR](ch332-conversational-audio-csm-rvq-and-multilingual-asr.md) — design draft
+- [333. Signed tensor manifests, post-quantum model provenance and confidential TEE serving](ch333-signed-tensor-manifests-post-quantum-and-tee-serving.md) — design draft
+- [334. Deterministic Wasm execution in weights and clean-room training provenance](ch334-deterministic-wasm-in-weights-and-clean-room-provenance.md) — design draft
 
 ## Appendices
 
@@ -435,6 +441,6 @@
 - [D. Glossary of ML, pretraining and Psionic terms](appendix-d-glossary.md)
 - [E. Specifications, verification records and sources](appendix-e-sources.md)
 
-See [Reading paths and track guide](reading-paths.md) for curated routes by goal and [Full table of contents and prerequisites](PLAN.md) for the complete dependency map across all 37 parts and 328 chapters.
+See [Reading paths and track guide](reading-paths.md) for curated routes by goal and [Full table of contents and prerequisites](PLAN.md) for the complete dependency map across all 37 parts and 334 chapters.
 Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code (30–32 moved to Everglade, 150 moved to Metaverse Engine, and 200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the [status table](README.md) gives each chapter's exact qualified scope.
-Small-robot chapters 256 and 260–265, frontier-pretraining chapters 285–320, and frontier-engine/TPU/post-training/security chapters 321–328 are design drafts.
+Small-robot chapters 256 and 260–265, frontier-pretraining chapters 285–326, and frontier-engine/TPU/post-training/security chapters 327–334 are design drafts.

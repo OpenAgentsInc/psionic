@@ -123,7 +123,7 @@ Modern pretraining extends $(N, D)$ into a multi-dimensional Pareto frontier:
   size scales as $B^*(C) \propto C^{\beta_B}$ ($\beta_B \approx 0.25$–$0.35$)
   and optimal AdamW learning rate scales as $\eta^*(N, D) \propto N^{-a_\eta} D^{-b_\eta}$
   (or remains width/depth-invariant under $\mu$P/CompleteP in
-  [chapter 304](ch304-optimizers-hyperparameter-transfer-and-lr-schedules.md)
+  [chapter 308](ch308-optimizers-hyperparameter-transfer-and-lr-schedules.md)
   while decaying modestly with horizon $D$).
 - **Predicting downstream benchmarks from pretraining loss:** Fit a two-step
   bridge: (1) predict target-task **bits-per-byte (BPB)** on curated task-family
