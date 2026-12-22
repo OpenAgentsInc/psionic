@@ -835,7 +835,7 @@ static void pm_kc_prepare_module_cache(PmModuleImpl *m, const char *source, size
     m->driver_stamp = pm_fnv1a64(drv_str);
 
     const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
-    if (!cid || !cid[0]) cid = "coax0-0.53.0";
+    if (!cid || !cid[0]) cid = "coax0-0.54.2";
     const char *dname = (device.name && device.name.UTF8String) ? device.name.UTF8String : "metal";
     char arch_str[192], tk_str[48], opt_str[96];
     snprintf(arch_str, sizeof arch_str, "apple_family_%d:%s", apple_fam, dname);

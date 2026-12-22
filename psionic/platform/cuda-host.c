@@ -1675,7 +1675,7 @@ static int pc_jit_cubin_cache_spec(const uint8_t *ptx_bytes, size_t ptx_len,
     char dir[768];
     if (!pc_cache_dir(dir, sizeof dir)) return 0;
     const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
-    if (!cid || !cid[0]) cid = "coax0-0.53.0";
+    if (!cid || !cid[0]) cid = "coax0-0.54.2";
     uint8_t ptx_sha[32];
     pc_sha256(ptx_bytes, ptx_len, ptx_sha);
     int sm = g.major * 10 + g.minor;
@@ -2060,7 +2060,7 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     int has_cache = 0;
     if (pc_cache_dir(dir, sizeof dir)) {
         const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
-        if (!cid || !cid[0]) cid = "coax0-0.53.0";
+        if (!cid || !cid[0]) cid = "coax0-0.54.2";
         uint8_t src_sha[32];
         pc_sha256((const uint8_t *)source, length, src_sha);
         char hex64[65];

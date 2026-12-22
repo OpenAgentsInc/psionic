@@ -2277,7 +2277,7 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
         char dir[512];
         if (pt_kc_cache_dir(dir, sizeof dir)) {
             const char *cid = getenv("PSIONIC_COAX_COMPILER_ID");
-            if (!cid || !cid[0]) cid = "coax0-0.53.0";
+            if (!cid || !cid[0]) cid = "coax0-0.54.2";
             char topo_desc[224], abi_fp[256], plugin_tag[128];
             snprintf(topo_desc, sizeof topo_desc, "kind=%.96s;global=%zu;local=%zu;proc=%d/%d",
                      g_tpu.device_kind[0] ? g_tpu.device_kind : "tpu",
