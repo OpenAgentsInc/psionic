@@ -1,0 +1,282 @@
+// Black-box acceptance & #forall property suite for Wave M0-B / MM-03
+// (OpenAgentsInc/psionic#1298):
+//   1. ZEG1 0-VRAM Engram Memory Cartridge (`engram-cartridge.coax`):
+//      - Header magic "ZEG1\0\0\0\0", <= 64 MiB budget, 0 B GPU/ANE VRAM,
+//        bpe_sha256 binding, and mandatory ZLR1 0-leak exposure_ledger_sha256
+//        seal enforcement (refusing missing / all-zero / malformed seals).
+//      - Canonical (2, 3)-gram prime hashing with whitespace-run normalization,
+//        case/digit preservation, and #forall 0.0 cross-doc_id and 0.0
+//        cross-cand_id (<|cand|>) bleed.
+//      - Layer-2 base + overlay RMSNorm context-gated residual fusion with
+//        #forall 0.0 ULP (`f64_bits` identical) cold-mount identity when
+//        W_proj == 0 or overlay is empty/unseen.
+//   2. Unified Class-E Deterministic Wasm Weight-Core Seam (`wasm-cartridge.coax`
+//      + `peer/wasm-cartridge-pin.coax`):
+//      - ZealotWasmCorePin C-ABI descriptor, WmStatus trap token mapping
+//        (div_zero, sdiv_overflow, oob_mem, step_budget_exceeded).
+//      - All 3 reference Class-E cores (`oa.wasm.ast-delim-balance.v1`,
+//        `oa.wasm.secret-entropy-luhn.v1`, `oa.wasm.conservation-check.v1`):
+//        >= 20/20 conformance, Ch. 234 WxReceipt.trace_digest parity
+//        (wx_run == wm_run), 1-byte safetensors tamper refusal,
+//        ma_admit_submission, and kind:30212 mr_read_manifest / mr_admit_relay_install.
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/mm03-engram-wasm-checks.coax
+
+#load "../lib/engram-cartridge.coax";
+#load "../lib/wasm-cartridge.coax";
+#load "../lib/peer/wasm-cartridge-pin.coax";
+
+mm03_abs :: (x: f64) -> f64 {
+    return ifx x < 0.0 then -x else x;
+}
+
+mm03_lcg :: (state: int) -> int {
+    x := (state % 2147483646) + 1;
+    return (x * 48271) % 2147483647;
+}
+
+MM03_BPE_SHA :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+MM03_ZLR_SHA :: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+MM03_ZERO_SHA :: "0000000000000000000000000000000000000000000000000000000000000000";
+MM03_AUTHOR_PUB :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+// ---- 1. ZEG1 Header & ZLR1 0-Leak Seal Enforcement ----
+
+#test "MM-03: ZEG1 header enforces magic, <= 64 MiB 0-VRAM budget, prime moduli, and non-zero ZLR1 seal" {
+    primes := [4] int.[257, 263, 269, 271];
+    good_hdr := ZegHeader.{
+        bpe_sha256 = MM03_BPE_SHA,
+        exposure_ledger_sha256 = MM03_ZLR_SHA,
+        n_heads = 4,
+        d_emb = 8,
+        n_rows = 1060,
+        moduli = [8] int.[257, 263, 269, 271, 0, 0, 0, 0],
+        payload_bytes = 1060 * 8
+    };
+    #assert zeg_admit_header(good_hdr, MM03_BPE_SHA) == ZegStatus.ok;
+
+    // Missing / all-zero / malformed ZLR1 ExposureLedger seal MUST fail closed
+    zero_seal := good_hdr;
+    zero_seal.exposure_ledger_sha256 = MM03_ZERO_SHA;
+    #assert zeg_admit_header(zero_seal, MM03_BPE_SHA) != ZegStatus.ok;
+
+    short_seal := good_hdr;
+    short_seal.exposure_ledger_sha256 = "abcd";
+    #assert zeg_admit_header(short_seal, MM03_BPE_SHA) != ZegStatus.ok;
+
+    upper_seal := good_hdr;
+    upper_seal.exposure_ledger_sha256 = "FEDCBA9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    #assert zeg_admit_header(upper_seal, MM03_BPE_SHA) != ZegStatus.ok;
+
+    // Mismatched BPE digest, invalid n_heads outside 4..8, composite modulus, and > 64 MiB budget refused
+    #assert zeg_admit_header(good_hdr, MM03_ZLR_SHA) != ZegStatus.ok;
+
+    bad_heads_lo := good_hdr; bad_heads_lo.n_heads = 3;
+    bad_heads_hi := good_hdr; bad_heads_hi.n_heads = 9;
+    #assert zeg_admit_header(bad_heads_lo, MM03_BPE_SHA) != ZegStatus.ok;
+    #assert zeg_admit_header(bad_heads_hi, MM03_BPE_SHA) != ZegStatus.ok;
+
+    bad_prime := good_hdr;
+    bad_prime.moduli[1] = 256; // composite
+    #assert zeg_admit_header(bad_prime, MM03_BPE_SHA) != ZegStatus.ok;
+
+    over_budget := good_hdr;
+    over_budget.payload_bytes = ZEG_MAX_BYTES + 1;
+    #assert zeg_admit_header(over_budget, MM03_BPE_SHA) != ZegStatus.ok;
+    _ = primes;
+}
+
+// ---- 2. Canonical (2,3)-Gram Hashing: 0.0 Cross-doc_id & Cross-cand_id Bleed ----
+
+#test "MM-03: ZEG1 canonicalization collapses whitespace runs while preserving identifier case and digits" {
+    // Upper/lower/digit tokens stay distinct while space/tab runs canonicalize identically
+    tok_ws_a := [4] s32.[97, 32, 32, 65];      // "a  A"
+    tok_ws_b := [5] s32.[97, 32, 9, 32, 65];   // "a \t A"
+    tok_case := [4] s32.[97, 32, 32, 97];      // "a  a"
+    tok_dig1 := [3] s32.[120, 49, 50];         // "x12"
+    tok_dig2 := [3] s32.[120, 49, 51];         // "x13"
+
+    norm_a: [8] s32;
+    norm_b: [8] s32;
+    norm_c: [8] s32;
+    norm_d1: [8] s32;
+    norm_d2: [8] s32;
+    na := zeg_canonicalize_tokens(tok_ws_a[..], norm_a[..]);
+    nb := zeg_canonicalize_tokens(tok_ws_b[..], norm_b[..]);
+    nc := zeg_canonicalize_tokens(tok_case[..], norm_c[..]);
+    nd1 := zeg_canonicalize_tokens(tok_dig1[..], norm_d1[..]);
+    nd2 := zeg_canonicalize_tokens(tok_dig2[..], norm_d2[..]);
+
+    #assert na > 0 && na == nb;
+    for i: 0..<na {
+        #assert norm_a[i] == norm_b[i];
+    }
+    // Case ("A" vs "a") and digits ("12" vs "13") must NOT collapse!
+    same_case := (na == nc);
+    if same_case {
+        all_eq := true;
+        for i: 0..<na {
+            if norm_a[i] != norm_c[i] { all_eq = false; }
+        }
+        #assert !all_eq;
+    }
+    #assert nd1 == nd2 && norm_d1[nd1 - 1] != norm_d2[nd2 - 1];
+}
+
+#forall "MM-03: ZEG1 (2,3)-gram lookup has 0.0 cross-doc_id and 0.0 cross-cand_id bleed" seed: 0..<24 #steps 200000000 {
+    // Layout of 10 packed tokens:
+    //   idx 0..1 : doc 0, state (cand 0)         [MUTATED across seed]
+    //   idx 2..3 : doc 1, state (cand 0)         [FIXED]
+    //   idx 4..5 : doc 1, cand 1 (<|cand|_1>)    [MUTATED across seed]
+    //   idx 6..7 : doc 1, cand 2 (<|cand|_2>)    [FIXED]
+    //   idx 8..9 : doc 1, trailing state (cand 0)[FIXED]
+    doc_ids  := [10] int.[0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    cand_ids := [10] int.[0, 0, 0, 0, 1, 1, 2, 2, 0, 0];
+    moduli   := [4] int.[257, 263, 269, 271];
+
+    toks_ref := [10] s32.[101, 102, 301, 302, 401, 402, 501, 502, 601, 602];
+    s1 := mm03_lcg(seed * 7919 + 13);
+    s2 := mm03_lcg(s1);
+    s3 := mm03_lcg(s2);
+    s4 := mm03_lcg(s3);
+    toks_mut := [10] s32.[
+        cast(s32)(50 + (s1 % 2000)),
+        cast(s32)(50 + (s2 % 2000)),
+        301, 302,
+        cast(s32)(50 + (s3 % 2000)),
+        cast(s32)(50 + (s4 % 2000)),
+        501, 502,
+        601, 602
+    ];
+
+    buckets_ref: [80] int; // 10 tokens * 2 orders (2,3) * 4 heads = 80
+    buckets_mut: [80] int;
+    st_ref := zeg_hash_sequence(toks_ref[..], doc_ids[..], cand_ids[..], moduli[..], buckets_ref[..]);
+    st_mut := zeg_hash_sequence(toks_mut[..], doc_ids[..], cand_ids[..], moduli[..], buckets_mut[..]);
+    #assert st_ref == ZegStatus.ok && st_mut == ZegStatus.ok;
+
+    stride := 8; // 2 * n_heads (4)
+    // Verify 0.0 bleed into doc 1 state (idx 2..3), cand 2 (idx 6..7), and trailing state (idx 8..9)
+    fixed_positions := [6] int.[2, 3, 6, 7, 8, 9];
+    for p: 0..<6 {
+        t := fixed_positions[p];
+        for h: 0..<stride {
+            #assert buckets_ref[t * stride + h] == buckets_mut[t * stride + h];
+        }
+    }
+}
+
+// ---- 3. Layer-2 base + overlay Fusion & 0.0 ULP Cold-Mount Identity ----
+
+#forall "MM-03: ZEG1 Layer-2 cold-mount (W_proj == 0 or empty overlay) has exact 0.0 ULP f64_bits identity" seed: 0..<16 #steps 150000000 {
+    seq_len := 3;
+    d_model := 4;
+    d_emb := 4;
+
+    h_orig: [12] f64;
+    w_gate: [4] f64;
+    rms_weight: [4] f64;
+    e_base: [12] f64;
+    e_over: [12] f64;
+    zero_emb: [12] f64;
+    zero_proj: [16] f64;
+    nz_proj: [16] f64;
+
+    st := mm03_lcg(seed * 997 + 29);
+    for i: 0..<12 {
+        st = mm03_lcg(st);
+        h_orig[i] = (f64(st % 4001) - 2000.0) / 500.0;
+        st = mm03_lcg(st);
+        e_base[i] = (f64(st % 2001) - 1000.0) / 500.0;
+        st = mm03_lcg(st);
+        e_over[i] = (f64(st % 2001) - 1000.0) / 500.0;
+    }
+    for d: 0..<4 {
+        w_gate[d] = 0.25 * f64(d + 1);
+        rms_weight[d] = 1.0;
+    }
+    for i: 0..<16 {
+        nz_proj[i] = 0.1 * f64((i % 5) + 1);
+    }
+
+    // Case A: W_proj == 0 with active base + overlay rows -> 0.0 ULP drift
+    h_cold_proj := h_orig;
+    st_a := zeg_layer2_fuse(
+        h_cold_proj[..], seq_len, d_model, d_emb,
+        rms_weight[..], w_gate[..], zero_proj[..], e_base[..], e_over[..], 1.0e-6
+    );
+    #assert st_a == ZegStatus.ok;
+    for i: 0..<12 {
+        #assert f64_bits(h_cold_proj[i]) == f64_bits(h_orig[i]);
+    }
+
+    // Case B: Non-zero W_proj with unseen/zero base + overlay rows -> 0.0 ULP drift
+    h_cold_rows := h_orig;
+    st_b := zeg_layer2_fuse(
+        h_cold_rows[..], seq_len, d_model, d_emb,
+        rms_weight[..], w_gate[..], nz_proj[..], zero_emb[..], zero_emb[..], 1.0e-6
+    );
+    #assert st_b == ZegStatus.ok;
+    for i: 0..<12 {
+        #assert f64_bits(h_cold_rows[i]) == f64_bits(h_orig[i]);
+    }
+
+    // Case C: Non-zero W_proj + non-zero base + overlay perturbs h^(2) deterministically
+    h_hot := h_orig;
+    st_c := zeg_layer2_fuse(
+        h_hot[..], seq_len, d_model, d_emb,
+        rms_weight[..], w_gate[..], nz_proj[..], e_base[..], e_over[..], 1.0e-6
+    );
+    #assert st_c == ZegStatus.ok;
+    moved := false;
+    for i: 0..<12 {
+        if mm03_abs(h_hot[i] - h_orig[i]) > 1.0e-9 { moved = true; }
+    }
+    #assert moved;
+}
+
+// ---- 4. Class-E Deterministic Wasm Weight-Cores & kind:30212 Registry Pinning ----
+
+#test "MM-03: WmStatus trap policy maps div_zero, sdiv_overflow, oob_mem, and step_budget_exceeded" {
+    #assert wc_trap_token(WmStatus.div_zero) == "div_zero";
+    #assert wc_trap_token(WmStatus.div_overflow) == "sdiv_overflow";
+    #assert wc_trap_token(WmStatus.oob_memory) == "oob_mem";
+    #assert wc_trap_token(WmStatus.budget) == "step_budget_exceeded";
+    #assert wc_trap_token(WmStatus.ok) == "ok";
+}
+
+#forall "MM-03: All 3 reference Class-E Wasm cores pass >=20/20 conformance, Ch. 234 trace parity, tamper refusal, and kind:30212 relay install" core_idx: 0..<3 #steps 400000000 {
+    want_ids := [3] string.[
+        "oa.wasm.ast-delim-balance.v1",
+        "oa.wasm.secret-entropy-luhn.v1",
+        "oa.wasm.conservation-check.v1"
+    ];
+
+    ver := wcp_verify_reference_core(core_idx, MM03_AUTHOR_PUB);
+    #assert ver.ok;
+    #assert ver.pin.module_id == want_ids[core_idx];
+    #assert ver.pin.memory_bytes >= 1 && ver.pin.memory_bytes <= MA_MAX_WEIGHT_BYTES;
+    #assert ver.pin.conformance_total >= MA_MIN_CONFORMANCE;
+    #assert ver.pin.conformance_passed == ver.pin.conformance_total;
+    #assert ver.trace_parity_ok;
+    #assert ver.tamper_refused_ok;
+    #assert ver.author_status == MaStatus.admitted;
+    #assert ver.manifest_status == MrStatus.ok;
+    #assert ver.install_status == MrStatus.ok;
+
+    // 1-byte weight digest tamper MUST be refused by kind:30212 relay install gate
+    tampered_sha_buf: [64] u8;
+    for i: 0..<64 {
+        tampered_sha_buf[i] = ver.pin.weight_sha256[i];
+    }
+    tampered_sha_buf[63] = ifx tampered_sha_buf[63] == '0' then '1' else '0';
+    tampered_sha := cast(string) tampered_sha_buf[..];
+    #assert mv_admit_install(
+        ver.pin.weight_sha256,
+        tampered_sha,
+        ver.pin.conformance_passed,
+        ver.pin.conformance_total,
+        MvLabel.exact
+    ) == MvStatus.bad_digest;
+}

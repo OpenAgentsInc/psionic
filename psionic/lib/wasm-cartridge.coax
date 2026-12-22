@@ -1,0 +1,1040 @@
+// #authority Unified Class-E Deterministic Wasm Weight-Core Cartridge Seam (MM-03, #1298).
+//
+// Binds deterministic Wasm 1.0 (`wasm-core-i32-v1`) verifiers compiled to standard F64
+// safetensors (`wasm-exec-v1` / `exec-vm-v1`) into `ZealotWasmCorePin` and a C-ABI
+// `#export_c` descriptor (`ZealotWasmCoreCDesc`), maps `WmStatus` traps to canonical
+// Layer-1 escalation tokens, and ships 3 reference Class-E cores verified across >= 20
+// conformance vectors, Ch. 234 `WxReceipt.trace_digest` parity, and 1-byte tamper refusal:
+//   0: "oa.wasm.ast-delim-balance.v1"
+//   1: "oa.wasm.secret-entropy-luhn.v1"
+//   2: "oa.wasm.conservation-check.v1"
+#authority;
+
+#load "wasm-exec.coax";
+#load "wasm-trap-policy.coax";
+#load "module-v2-policy.coax";
+#load "executor-wire.coax";
+
+WC_CORE_COUNT :: 3;
+WC_MAX_WEIGHT_BYTES :: 16777216; // 16 MiB (matches MA_MAX_WEIGHT_BYTES)
+WC_MIN_CONFORMANCE :: 20;        // matches MA_MIN_CONFORMANCE
+WC_DEFAULT_MAX_STEPS :: 4096;
+WC_DEFAULT_MEM_CELLS :: 256;
+WC_MAX_CALL_OPS :: 512;
+WC_MAX_MEM_INPUTS :: 64;
+WC_MAX_CORE_OPS :: 316; // 316 + 64 * 3 + 4 == 512
+
+WcStatus :: enum u8 {
+  unverified;
+  ok;
+  bad_core_idx;
+  bad_id;
+  bad_digest;
+  bad_size;
+  bad_steps;
+  conformance_failed;
+  replay_failed;
+  tamper_not_refused;
+}
+
+ZealotWasmCorePin :: struct {
+  module_id: string;
+  weight_sha256: string;
+  compiler_hash: string;
+  max_steps: int;
+  memory_bytes: int;
+  conformance_passed: int;
+  conformance_total: int;
+}
+
+// Scalar / fixed-byte C-ABI descriptor for FFI admission (`wc_admit_c_desc`).
+ZealotWasmCoreCDesc :: struct {
+  module_id: [64] u8;
+  module_id_len: int;
+  weight_sha256: [64] u8;
+  compiler_hash: [64] u8;
+  max_steps: int;
+  memory_bytes: int;
+  conformance_passed: int;
+  conformance_total: int;
+  trace_parity_ok: int;
+  tamper_refused_ok: int;
+}
+
+wc_status_code_name :: (idx: int) -> string #effects(all) {
+  if idx < 0 || idx >= 10 { return "unknown"; }
+  names := [10] string.[
+    "unverified", "ok", "bad_core_idx", "bad_id", "bad_digest", "bad_size",
+    "bad_steps", "conformance_failed", "replay_failed", "tamper_not_refused"
+  ];
+  return names[idx];
+}
+
+wc_status_name :: (s: WcStatus) -> string #export_c #effects(all) {
+  return wc_status_code_name(cast(int) s);
+}
+
+// Canonical deterministic trap token mapping for Layer-1 safety / escalation dominance.
+wc_trap_token :: (st: WmStatus) -> string #export_c #effects(all) {
+  if st == WmStatus.ok { return "ok"; }
+  if st == WmStatus.div_zero { return "div_zero"; }
+  if st == WmStatus.div_overflow { return "sdiv_overflow"; }
+  if st == WmStatus.oob_memory { return "oob_mem"; }
+  if st == WmStatus.budget { return "step_budget_exceeded"; }
+  if st == WmStatus.invalid_op { return "invalid_op"; }
+  if st == WmStatus.bad_branch { return "bad_branch"; }
+  if st == WmStatus.stack_underflow { return "stack_underflow"; }
+  if st == WmStatus.stack_overflow { return "stack_overflow"; }
+  if st == WmStatus.call_overflow { return "call_overflow"; }
+  return "capacity";
+}
+
+wc_hex_nibble :: (v: int) -> u8 #effects(all) {
+  if v < 10 { return cast(u8) ('0' + v); }
+  return cast(u8) ('a' + (v - 10));
+}
+
+wc_hex32 :: (d: [32] u8, out: [] u8) -> bool #effects(all) {
+  if out.count != 64 { return false; }
+  for i: 0..<32 {
+    b := cast(int) d[i];
+    out[i * 2] = wc_hex_nibble((b >> 4) & 15);
+    out[i * 2 + 1] = wc_hex_nibble(b & 15);
+  }
+  return true;
+}
+
+wc_hex64_bytes_ok :: (buf: [64] u8) -> bool #effects(all) {
+  for i: 0..<64 {
+    c := buf[i];
+    ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if !ok { return false; }
+  }
+  return true;
+}
+
+wc_admit_c_desc :: (desc: ZealotWasmCoreCDesc) -> WcStatus #export_c #effects(all) {
+  if desc.module_id_len < 1 || desc.module_id_len > 64 {
+    return WcStatus.bad_id;
+  }
+  id_buf := desc.module_id;
+  if exw_check_id(cast(string) id_buf[0..<desc.module_id_len], 64) != ExwErr.ok { // mutant: equivalent — desc.module_id_len <= 64 is already enforced above
+    return WcStatus.bad_id;
+  }
+  if !wc_hex64_bytes_ok(desc.weight_sha256) || !wc_hex64_bytes_ok(desc.compiler_hash) {
+    return WcStatus.bad_digest;
+  }
+  if desc.max_steps < 1 || desc.max_steps > EXW_STEP_MAX {
+    return WcStatus.bad_steps;
+  }
+  if desc.memory_bytes < 1 || desc.memory_bytes > WC_MAX_WEIGHT_BYTES {
+    return WcStatus.bad_size;
+  }
+  if desc.conformance_total < WC_MIN_CONFORMANCE || desc.conformance_passed != desc.conformance_total {
+    return WcStatus.conformance_failed;
+  }
+  if desc.trace_parity_ok != 1 {
+    return WcStatus.replay_failed;
+  }
+  if desc.tamper_refused_ok != 1 {
+    return WcStatus.tamper_not_refused;
+  }
+  return WcStatus.ok;
+}
+
+wc_pin_to_c_desc :: (pin: ZealotWasmCorePin, trace_parity_ok: bool, tamper_refused_ok: bool) -> ZealotWasmCoreCDesc #effects(all) {
+  d: ZealotWasmCoreCDesc;
+  d.module_id_len = pin.module_id.count;
+  if pin.module_id.count >= 1 && pin.module_id.count <= 64 {
+    for i: 0..<pin.module_id.count { d.module_id[i] = pin.module_id[i]; }
+  }
+  if pin.weight_sha256.count == 64 {
+    for i: 0..<64 { d.weight_sha256[i] = pin.weight_sha256[i]; }
+  }
+  if pin.compiler_hash.count == 64 {
+    for i: 0..<64 { d.compiler_hash[i] = pin.compiler_hash[i]; }
+  }
+  d.max_steps = pin.max_steps;
+  d.memory_bytes = pin.memory_bytes;
+  d.conformance_passed = pin.conformance_passed;
+  d.conformance_total = pin.conformance_total;
+  d.trace_parity_ok = ifx trace_parity_ok then 1 else 0;
+  d.tamper_refused_ok = ifx tamper_refused_ok then 1 else 0;
+  return d;
+}
+
+#test "wasm-cartridge: trap tokens, hex encoding, and C-ABI descriptor admission" {
+  #assert wc_trap_token(WmStatus.ok) == "ok";
+  #assert wc_trap_token(WmStatus.div_zero) == "div_zero";
+  #assert wc_trap_token(WmStatus.div_overflow) == "sdiv_overflow";
+  #assert wc_trap_token(WmStatus.oob_memory) == "oob_mem";
+  #assert wc_trap_token(WmStatus.budget) == "step_budget_exceeded";
+  #assert wc_trap_token(WmStatus.invalid_op) == "invalid_op";
+  #assert wc_trap_token(WmStatus.bad_branch) == "bad_branch";
+  #assert wc_trap_token(WmStatus.stack_underflow) == "stack_underflow";
+  #assert wc_trap_token(WmStatus.stack_overflow) == "stack_overflow";
+  #assert wc_trap_token(WmStatus.call_overflow) == "call_overflow";
+  #assert wc_trap_token(WmStatus.capacity) == "capacity";
+
+  #assert wc_status_name(WcStatus.unverified) == "unverified";
+  #assert wc_status_name(WcStatus.ok) == "ok";
+  #assert wc_status_name(WcStatus.bad_core_idx) == "bad_core_idx";
+  #assert wc_status_name(WcStatus.bad_id) == "bad_id";
+  #assert wc_status_name(WcStatus.bad_digest) == "bad_digest";
+  #assert wc_status_name(WcStatus.bad_size) == "bad_size";
+  #assert wc_status_name(WcStatus.bad_steps) == "bad_steps";
+  #assert wc_status_name(WcStatus.conformance_failed) == "conformance_failed";
+  #assert wc_status_name(WcStatus.replay_failed) == "replay_failed";
+  #assert wc_status_name(WcStatus.tamper_not_refused) == "tamper_not_refused";
+  #assert wc_status_code_name(-1) == "unknown";
+  #assert wc_status_code_name(10) == "unknown";
+  #assert wc_status_code_name(255) == "unknown";
+
+  raw: [32] u8;
+  raw[0] = 0x09; raw[1] = 0xaf; raw[31] = 0xfe;
+  hbuf: [64] u8;
+  #assert !wc_hex32(raw, hbuf[0..<63]);
+  #assert wc_hex32(raw, hbuf[..]);
+  #assert hbuf[0] == '0' && hbuf[1] == '9' && hbuf[2] == 'a' && hbuf[3] == 'f' && hbuf[62] == 'f' && hbuf[63] == 'e';
+
+  sha := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  pin := ZealotWasmCorePin.{
+    module_id = "oa.wasm.ast-delim-balance.v1",
+    weight_sha256 = sha,
+    compiler_hash = sha,
+    max_steps = 1,
+    memory_bytes = 1,
+    conformance_passed = WC_MIN_CONFORMANCE,
+    conformance_total = WC_MIN_CONFORMANCE
+  };
+  cd := wc_pin_to_c_desc(pin, true, true);
+  #assert wc_admit_c_desc(cd) == WcStatus.ok;
+
+  cd_max := cd; cd_max.max_steps = EXW_STEP_MAX; cd_max.memory_bytes = WC_MAX_WEIGHT_BYTES;
+  #assert wc_admit_c_desc(cd_max) == WcStatus.ok;
+}
+
+wc_core_id :: (core_idx: int) -> string #export_c #effects(all) {
+  if core_idx == 0 { return "oa.wasm.ast-delim-balance.v1"; }
+  if core_idx == 1 { return "oa.wasm.secret-entropy-luhn.v1"; }
+  if core_idx == 2 { return "oa.wasm.conservation-check.v1"; }
+  return "";
+}
+
+wc_emit :: (prog: [] WmOp, n: int, code: WmCode, arg: int) -> int #effects(all) {
+  prog[n] = WmOp.{code = code, arg = arg};
+  return n + 1;
+}
+
+wc_link_structured_ops :: (prog: [] WmOp) #effects(all) {
+  open_ips: [32] int;
+  else_ips: [32] int;
+  sp := 0;
+  for i: 0..<prog.count {
+    c := prog[i].code;
+    if c == WmCode.block || c == WmCode.loop || c == WmCode.if_op {
+      open_ips[sp] = i;
+      else_ips[sp] = 0;
+      sp += 1;
+    } else if c == WmCode.else_op {
+      else_ips[sp - 1] = i;
+    } else if c == WmCode.end_op {
+      if sp > 0 {
+        sp -= 1;
+        oip := open_ips[sp];
+        eip := else_ips[sp];
+        if prog[oip].code == WmCode.if_op {
+          if eip > 0 {
+            prog[oip].arg = eip;
+            prog[oip].arg2 = i;
+            prog[eip].arg = i;
+          } else {
+            prog[oip].arg = i;
+            prog[oip].arg2 = i;
+          }
+        } else {
+          prog[oip].arg = i;
+        }
+      }
+    }
+  }
+}
+
+WcCompiledBundle :: struct {
+  core: WxCore;
+  tamper_refused_ok: bool;
+}
+
+// Compile dense F64 exec-vm-v1 safetensors weights bound to positive program tag `prog_tag`,
+// reload via `ev_deserialize`, and prove 1-byte weight tamper refusal.
+wc_compile_tagged_core :: (
+  prog_tag: int, layers: [] EvLayerDesc, heads: [] EvHeadDesc, weights: [] f64
+) -> WcCompiledBundle #effects(all) {
+  out: WcCompiledBundle;
+  out.core.compiler_hash = wx_hash_str(WX_COMPILER_SPEC);
+  if prog_tag < 1 || prog_tag > 1000000 { return out; }
+
+  nodes: [WX_CORE_MAX_NODES] EvNode;
+  n := 0;
+  in_a := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.input, k = 0});
+  in_b := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.input, k = 1});
+  in_c := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.input, k = 2});
+  c_one := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.constant, k = 1});
+  c_tag := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.constant, k = prog_tag});
+  r_tag := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.relu, a = c_tag});
+  z_tag := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.sub, a = r_tag, b = c_tag});
+
+  ab := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.add, a = in_a, b = in_b});
+  o_add := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.add, a = ab, b = z_tag});
+  o_sub := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.sub, a = in_a, b = in_b});
+  o_mul := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.mul, a = in_a, b = in_b});
+  o_eq := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.eq0, a = o_sub});
+  o_eqz := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.eq0, a = in_a});
+  b_minus_a := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.sub, a = in_b, b = in_a});
+  o_lt := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.step, a = b_minus_a});
+  b_minus_a_p1 := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.add, a = b_minus_a, b = c_one});
+  o_le := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.step, a = b_minus_a_p1});
+  c_is_zero := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.eq0, a = in_c});
+  o_sel := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.select, a = in_b, b = in_a, c = c_is_zero});
+  o_ne := n; n = wx_put(nodes[..], n, EvNode.{op = EvOp.sub, a = c_one, b = o_eq});
+
+  outs := [9] int.[o_add, o_sub, o_mul, o_eq, o_eqz, o_lt, o_le, o_sel, o_ne];
+
+  forms: [WX_CORE_MAX_NODES] EvForm;
+  layer: [WX_CORE_MAX_NODES] int;
+  last: [WX_CORE_MAX_NODES] int;
+  slot: [WX_CORE_MAX_NODES] int;
+  clear: [WX_CORE_MAX_NODES] int;
+  release: [WX_CORE_MAX_NODES] int;
+  kept: [WX_CORE_MAX_NODES] bool;
+  free_slots: [WX_CORE_MAX_WIDTH] bool;
+  kv_pin: [1] int;
+  arena := ev_test_arena(
+    forms[0..<n], layer[0..<n], last[0..<n], slot[0..<n],
+    clear[0..<n], release[0..<n], kept[0..<n], free_slots[..], kv_pin[0..<0]
+  );
+
+  tmp_layers: [WX_CORE_MAX_LAYERS] EvLayerDesc;
+  tmp_heads: [WX_CORE_MAX_HEADS] EvHeadDesc;
+  tmp_weights: [WX_CORE_MAX_WEIGHTS] f64;
+  compiled := ev_compile(nodes[0..<n], outs[..], 0, arena, tmp_layers[..], tmp_heads[..], tmp_weights[..]);
+  #assert compiled.status == EvStatus.ok;
+
+  st_buf: [WX_CORE_MAX_BYTES] u8;
+  ser := ev_serialize(compiled, st_buf[..]);
+  #assert ser.status == EvStatus.ok;
+
+  loaded := ev_deserialize(st_buf[0..<ser.written], ser.digest, true, layers, heads, weights); // mutant: equivalent — ser.digest was computed on st_buf[0..<ser.written] immediately above; tamper check runs below
+  if loaded.model.status != EvStatus.ok { return out; }
+
+  // Prove 1-byte weight tensor tamper is deterministically refused by ev_deserialize.
+  st_buf[ser.written - 1] ^= 1; // mutant: equivalent — any non-zero bitflip inside st_buf[0..<ser.written] produces EvStatus.digest
+  bad_layers: [WX_CORE_MAX_LAYERS] EvLayerDesc;
+  bad_heads: [WX_CORE_MAX_HEADS] EvHeadDesc;
+  bad_weights: [WX_CORE_MAX_WEIGHTS] f64;
+  tampered := ev_deserialize(st_buf[0..<ser.written], ser.digest, true, bad_layers[..], bad_heads[..], bad_weights[..]);
+
+  out.core.ready = true;
+  out.core.model = loaded.model;
+  out.core.artifact_hash = ser.digest;
+  out.core.safetensors_bytes = ser.written;
+  out.tamper_refused_ok = (tampered.model.status == EvStatus.digest);
+  return out;
+}
+
+WC_DELIM_RAW_OPS :: [115] WmOp.[
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 48}, WmOp.{code = WmCode.i32_gt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_and}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.block}, WmOp.{code = WmCode.loop},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_ge_s}, WmOp.{code = WmCode.br_if, arg = 1},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_load, arg = 0}, WmOp.{code = WmCode.local_set, arg = 6},
+  WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.if_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_eq},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.local_set, arg = 4}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.else_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 4}, WmOp.{code = WmCode.i32_eq},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 5}, WmOp.{code = WmCode.i32_eq}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.local_set, arg = 4},
+  WmOp.{code = WmCode.else_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_ge_s},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 3}, WmOp.{code = WmCode.i32_le_s}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.if_op},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_const, arg = 64}, WmOp.{code = WmCode.i32_add},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_store, arg = 0},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.local_set, arg = 3},
+  WmOp.{code = WmCode.else_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = -3}, WmOp.{code = WmCode.i32_ge_s},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = -1}, WmOp.{code = WmCode.i32_le_s}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.if_op},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_eqz},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.local_set, arg = 5},
+  WmOp.{code = WmCode.else_op},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_sub}, WmOp.{code = WmCode.local_tee, arg = 3},
+  WmOp.{code = WmCode.i32_const, arg = 64}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.i32_load, arg = 0},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_add},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.local_set, arg = 5}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.local_set, arg = 2},
+  WmOp.{code = WmCode.br, arg = 0}, WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 5}, WmOp.{code = WmCode.i32_eqz},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_eqz}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_eqz}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.end_op}
+];
+
+WC_LUHN_RAW_OPS :: [95] WmOp.[
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 8}, WmOp.{code = WmCode.i32_lt_s},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 32}, WmOp.{code = WmCode.i32_gt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.block}, WmOp.{code = WmCode.loop},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_ge_s}, WmOp.{code = WmCode.br_if, arg = 1},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_load, arg = 0}, WmOp.{code = WmCode.local_set, arg = 6},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 9}, WmOp.{code = WmCode.i32_gt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.local_set, arg = 5},
+  WmOp.{code = WmCode.else_op},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_gt_s},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.local_get, arg = 7}, WmOp.{code = WmCode.i32_ne}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.local_set, arg = 4}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.local_set, arg = 7},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_sub},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_sub}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.if_op},
+  WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 2}, WmOp.{code = WmCode.i32_mul}, WmOp.{code = WmCode.local_tee, arg = 6},
+  WmOp.{code = WmCode.i32_const, arg = 9}, WmOp.{code = WmCode.i32_gt_s},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_const, arg = 9}, WmOp.{code = WmCode.i32_sub}, WmOp.{code = WmCode.local_set, arg = 6}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.local_get, arg = 6}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.local_set, arg = 3},
+  WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_const, arg = 1}, WmOp.{code = WmCode.i32_add}, WmOp.{code = WmCode.local_set, arg = 2},
+  WmOp.{code = WmCode.br, arg = 0}, WmOp.{code = WmCode.end_op}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 5}, WmOp.{code = WmCode.i32_eqz},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_const, arg = 10}, WmOp.{code = WmCode.i32_rem_s}, WmOp.{code = WmCode.i32_eqz}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_ge_s}, WmOp.{code = WmCode.i32_and},
+  WmOp.{code = WmCode.end_op}
+];
+
+WC_CONSERVATION_RAW_OPS :: [69] WmOp.[
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_le_s},
+  WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.i32_lt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_const, arg = 10000}, WmOp.{code = WmCode.i32_gt_s}, WmOp.{code = WmCode.i32_or},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_gt_s},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.local_get, arg = 1}, WmOp.{code = WmCode.i32_sub}, WmOp.{code = WmCode.local_tee, arg = 5},
+  WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_lt_s},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 5}, WmOp.{code = WmCode.local_get, arg = 2}, WmOp.{code = WmCode.i32_sub},
+  WmOp.{code = WmCode.local_get, arg = 3}, WmOp.{code = WmCode.i32_ne},
+  WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.i32_const, arg = 0}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.end_op},
+  WmOp.{code = WmCode.local_get, arg = 3},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 10000}, WmOp.{code = WmCode.i32_div_s}, WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_mul},
+  WmOp.{code = WmCode.local_get, arg = 0}, WmOp.{code = WmCode.i32_const, arg = 10000}, WmOp.{code = WmCode.i32_rem_s}, WmOp.{code = WmCode.local_get, arg = 4}, WmOp.{code = WmCode.i32_mul},
+  WmOp.{code = WmCode.i32_const, arg = 10000}, WmOp.{code = WmCode.i32_div_s}, WmOp.{code = WmCode.i32_add},
+  WmOp.{code = WmCode.i32_le_s}, WmOp.{code = WmCode.end_op}
+];
+
+wc_load_core_ops :: (core_idx: int, prog: [] WmOp) -> int #effects(all) {
+  if core_idx == 0 {
+    src := WC_DELIM_RAW_OPS;
+    for i: 0..<src.count { prog[i] = src[i]; }
+    wc_link_structured_ops(prog[0..<src.count]);
+    return src.count;
+  }
+  if core_idx == 1 {
+    src := WC_LUHN_RAW_OPS;
+    for i: 0..<src.count { prog[i] = src[i]; }
+    wc_link_structured_ops(prog[0..<src.count]);
+    return src.count;
+  }
+  src := WC_CONSERVATION_RAW_OPS;
+  for i: 0..<src.count { prog[i] = src[i]; }
+  wc_link_structured_ops(prog[0..<src.count]);
+  return src.count;
+}
+
+WcCaseOutcome :: struct {
+  passed: bool;
+  parity_ok: bool;
+}
+
+wc_eval_call_prog :: (
+  core: WxCore, prog: [] WmOp, funcs: [] WsmFunc,
+  mem_cells: int, max_steps: int, expected: int,
+  nodes_wx: [] HtNode, nodes_rep: [] HtNode
+) -> WcCaseOutcome #effects(all) {
+  if prog.count == 0 || prog[prog.count - 1].code != WmCode.end_op {
+    return WcCaseOutcome.{};
+  }
+  rc := wx_run(core, prog, funcs, mem_cells, max_steps, nodes_wx);
+  rep := wx_replay_verify(prog, funcs, mem_cells, max_steps, rc, nodes_rep);
+  parity := rc.status == WmStatus.ok && rc.has_result && rep.verdict == RxVerdict.exact;
+  return WcCaseOutcome.{
+    passed = parity && rc.result == expected,
+    parity_ok = parity
+  };
+}
+
+wc_in_i32 :: (x: int) -> bool #effects(all) {
+  return x >= WM_I32_MIN && x <= WM_I32_MAX;
+}
+
+// Execute a memory-backed 2-param Wasm core (`funcs[1]` at ip=0) via `funcs[0]` prelude
+// on both compiled F64 safetensors (`wx_run`) and native reference (`wx_replay_verify`).
+wc_exec_mem2 :: (
+  core: WxCore, core_ops: [] WmOp, mem_vals: [] int, p0: int, p1: int, expected: int
+) -> WcCaseOutcome #effects(all) {
+  if core_ops.count > WC_MAX_CORE_OPS || mem_vals.count > WC_MAX_MEM_INPUTS {
+    return WcCaseOutcome.{};
+  }
+  if !wc_in_i32(p0) || !wc_in_i32(p1) {
+    return WcCaseOutcome.{};
+  }
+  for i: 0..<mem_vals.count {
+    if !wc_in_i32(mem_vals[i]) {
+      return WcCaseOutcome.{};
+    }
+  }
+  prog: [WC_MAX_CALL_OPS] WmOp;
+  n := 0;
+  for i: 0..<core_ops.count {
+    prog[n] = core_ops[i];
+    n += 1;
+  }
+  entry0 := n;
+  for i: 0..<mem_vals.count {
+    n = wc_emit(prog[..], n, WmCode.i32_const, i);
+    n = wc_emit(prog[..], n, WmCode.i32_const, mem_vals[i]);
+    n = wc_emit(prog[..], n, WmCode.i32_store, 0);
+  }
+  n = wc_emit(prog[..], n, WmCode.i32_const, p0);
+  n = wc_emit(prog[..], n, WmCode.i32_const, p1);
+  n = wc_emit(prog[..], n, WmCode.call, 1);
+  prog[n] = WmOp.{code = WmCode.end_op};
+  n += 1;
+
+  funcs := [2] WsmFunc.[
+    WsmFunc.{entry_ip = entry0},
+    WsmFunc.{entry_ip = 0, n_params = 2, n_locals = 8} // mutant: equivalent — cores 0 & 1 only touch locals 0..7; extra zeroed local <= 16 is unread
+  ];
+  nodes_wx: [256] HtNode;
+  nodes_rep: [256] HtNode;
+  return wc_eval_call_prog(
+    core, prog[0..<n], funcs[..],
+    WC_DEFAULT_MEM_CELLS, WC_DEFAULT_MAX_STEPS, expected, // mutant: equivalent — valid inputs use <= 112 cells and < 2000 steps
+    nodes_wx[..], nodes_rep[..]
+  );
+}
+
+// Execute a 5-param scalar Wasm core (`funcs[1]` at ip=0) on `wx_run` and `wx_replay_verify`.
+wc_exec_params5 :: (
+  core: WxCore, core_ops: [] WmOp, a0: int, a1: int, a2: int, a3: int, a4: int, expected: int
+) -> WcCaseOutcome #effects(all) {
+  if core_ops.count > WC_MAX_CORE_OPS {
+    return WcCaseOutcome.{};
+  }
+  if !wc_in_i32(a0) || !wc_in_i32(a1) || !wc_in_i32(a2) || !wc_in_i32(a3) || !wc_in_i32(a4) {
+    return WcCaseOutcome.{};
+  }
+  prog: [WC_MAX_CALL_OPS] WmOp;
+  n := 0;
+  for i: 0..<core_ops.count {
+    prog[n] = core_ops[i];
+    n += 1;
+  }
+  entry0 := n;
+  n = wc_emit(prog[..], n, WmCode.i32_const, a0);
+  n = wc_emit(prog[..], n, WmCode.i32_const, a1);
+  n = wc_emit(prog[..], n, WmCode.i32_const, a2);
+  n = wc_emit(prog[..], n, WmCode.i32_const, a3);
+  n = wc_emit(prog[..], n, WmCode.i32_const, a4);
+  n = wc_emit(prog[..], n, WmCode.call, 1);
+  prog[n] = WmOp.{code = WmCode.end_op};
+  n += 1;
+
+  funcs := [2] WsmFunc.[
+    WsmFunc.{entry_ip = entry0},
+    WsmFunc.{entry_ip = 0, n_params = 5, n_locals = 6} // mutant: equivalent — core 2 only touches locals 0..5; extra zeroed local <= 16 is unread
+  ];
+  nodes_wx: [32] HtNode;
+  nodes_rep: [32] HtNode;
+  return wc_eval_call_prog(
+    core, prog[0..<n], funcs[..],
+    16, WC_DEFAULT_MAX_STEPS, expected, // mutant: equivalent — scalar core 2 uses 0 memory cells and < 50 steps
+    nodes_wx[..], nodes_rep[..]
+  );
+}
+
+WcSuiteRun :: struct {
+  passed: int;
+  total: int;
+  all_parity_ok: bool;
+}
+
+WcMemVec :: struct {
+  mem_len: int;
+  p0: int;
+  p1: int;
+  expected: int;
+  vals: [16] int;
+}
+
+WcConsVec :: struct {
+  a0: int;
+  a1: int;
+  a2: int;
+  a3: int;
+  a4: int;
+  expected: int;
+}
+
+WC_DELIM_VECS :: [23] WcMemVec.[
+  WcMemVec.{mem_len = 0, p0 = 0, p1 = 0, expected = 1},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 0, expected = 1, vals = [16] int.[1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 2, expected = 1, vals = [16] int.[2, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 4, expected = 1, vals = [16] int.[3, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 6, p0 = 6, p1 = 0, expected = 1, vals = [16] int.[3, 1, 2, -2, -1, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 6, p0 = 6, p1 = 6, expected = 1, vals = [16] int.[1, -1, 2, -2, 3, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 4, p0 = 4, p1 = 0, expected = 1, vals = [16] int.[4, 1, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 6, p0 = 6, p1 = 2, expected = 1, vals = [16] int.[5, -3, 1, 5, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 10, p0 = 10, p1 = 4, expected = 1, vals = [16] int.[3, 10, 4, 5, -1, 4, 1, 20, -1, -3, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 8, expected = 1, vals = [16] int.[1, 2, 3, 1, -1, -3, -2, -1, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 1, p0 = 1, p1 = 0, expected = 0, vals = [16] int.[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 1, p0 = 1, p1 = 0, expected = 0, vals = [16] int.[-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 0, expected = 0, vals = [16] int.[1, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 0, expected = 0, vals = [16] int.[2, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 0, expected = 0, vals = [16] int.[3, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 4, p0 = 4, p1 = 0, expected = 0, vals = [16] int.[1, 2, -1, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 3, p0 = 3, p1 = 0, expected = 0, vals = [16] int.[4, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 3, p0 = 3, p1 = 0, expected = 0, vals = [16] int.[5, 2, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 0, expected = 0, vals = [16] int.[4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = 3, expected = 0, vals = [16] int.[1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 2, p0 = 2, p1 = -2, expected = 0, vals = [16] int.[1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 5, p0 = 5, p1 = 0, expected = 0, vals = [16] int.[3, 1, -1, -3, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 0, p0 = 49, p1 = 0, expected = 0}
+];
+
+WC_LUHN_VECS :: [22] WcMemVec.[
+  WcMemVec.{mem_len = 11, p0 = 11, p1 = 6, expected = 1, vals = [16] int.[7, 9, 9, 2, 7, 3, 9, 8, 7, 1, 3, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 8, expected = 1, vals = [16] int.[4, 5, 3, 2, 0, 1, 5, 1, 1, 2, 8, 3, 0, 3, 6, 6]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 1, expected = 1, vals = [16] int.[4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 2, expected = 1, vals = [16] int.[5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 5, expected = 1, vals = [16] int.[1, 2, 3, 4, 5, 6, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 5, expected = 1, vals = [16] int.[8, 7, 6, 5, 4, 3, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 15, p0 = 15, p1 = 6, expected = 1, vals = [16] int.[3, 7, 8, 2, 8, 2, 2, 4, 6, 3, 1, 0, 0, 0, 5, 0]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 3, expected = 1, vals = [16] int.[6, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7]},
+  WcMemVec.{mem_len = 10, p0 = 10, p1 = 7, expected = 1, vals = [16] int.[9, 0, 3, 8, 4, 7, 5, 6, 1, 3, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 10, p0 = 10, p1 = 6, expected = 1, vals = [16] int.[2, 4, 6, 8, 1, 3, 5, 7, 9, 9, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 10, p0 = 10, p1 = 8, expected = 1, vals = [16] int.[1, 0, 9, 2, 8, 3, 7, 4, 6, 5, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 11, p0 = 11, p1 = 6, expected = 0, vals = [16] int.[7, 9, 9, 2, 7, 3, 9, 8, 7, 1, 4, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 8, expected = 0, vals = [16] int.[4, 5, 3, 2, 0, 1, 5, 1, 1, 2, 8, 3, 0, 3, 6, 7]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 4, expected = 0},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 4, expected = 0, vals = [16] int.[4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 5, expected = 0, vals = [16] int.[5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]},
+  WcMemVec.{mem_len = 7, p0 = 7, p1 = 4, expected = 0, vals = [16] int.[1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 33, p1 = 4, expected = 0, vals = [16] int.[1, 2, 3, 4, 5, 6, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 0, expected = 0, vals = [16] int.[1, 2, 3, 4, 5, 6, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 4, expected = 0, vals = [16] int.[1, 2, 3, -1, 5, 6, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 8, p0 = 8, p1 = 4, expected = 0, vals = [16] int.[1, 2, 3, 10, 5, 6, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0]},
+  WcMemVec.{mem_len = 16, p0 = 16, p1 = 8, expected = 0, vals = [16] int.[4, 5, 3, 2, 0, 1, 5, 1, 1, 2, 8, 3, 3, 0, 6, 6]}
+];
+
+WC_CONSERVATION_VECS :: [22] WcConsVec.[
+  WcConsVec.{a0 = 10000, a1 = 7000, a2 = 2500, a3 = 500, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 10000, a1 = 10000, a2 = 0, a3 = 0, a4 = 0, expected = 1},
+  WcConsVec.{a0 = 1, a1 = 1, a2 = 0, a3 = 0, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 1000000, a1 = 600000, a2 = 350000, a3 = 50000, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 2100000000, a1 = 1500000000, a2 = 500000000, a3 = 100000000, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 9999, a1 = 8000, a2 = 1500, a3 = 499, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 50000, a1 = 0, a2 = 47500, a3 = 2500, a4 = 500, expected = 1},
+  WcConsVec.{a0 = 250000, a1 = 125000, a2 = 112500, a3 = 12500, a4 = 1000, expected = 1},
+  WcConsVec.{a0 = 33333, a1 = 11111, a2 = 11111, a3 = 11111, a4 = 3334, expected = 1},
+  WcConsVec.{a0 = 100, a1 = 0, a2 = 0, a3 = 100, a4 = 10000, expected = 1},
+  WcConsVec.{a0 = 10000, a1 = 7000, a2 = 2500, a3 = 499, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 10000, a1 = 7000, a2 = 2500, a3 = 501, a4 = 1000, expected = 0},
+  WcConsVec.{a0 = 10000, a1 = 7000, a2 = 2499, a3 = 501, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 9999, a1 = 8000, a2 = 1499, a3 = 500, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 500, expected = 0},
+  WcConsVec.{a0 = -100, a1 = -100, a2 = 0, a3 = 0, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = -1, a2 = 1001, a3 = 0, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = 1001, a2 = -1, a3 = 0, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = 600, a2 = 401, a3 = -1, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = 2147483000, a2 = 2147483000, a3 = 0, a4 = 500, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = 900, a2 = 100, a3 = 0, a4 = -1, expected = 0},
+  WcConsVec.{a0 = 1000, a1 = 900, a2 = 100, a3 = 0, a4 = 10001, expected = 0}
+];
+
+wc_run_mem_vecs :: (core: WxCore, ops: [] WmOp, vecs: [] WcMemVec) -> WcSuiteRun #effects(all) {
+  s := WcSuiteRun.{passed = 0, total = 0, all_parity_ok = true};
+  for k: 0..<vecs.count {
+    v := vecs[k];
+    c := wc_exec_mem2(core, ops, v.vals[0..<v.mem_len], v.p0, v.p1, v.expected);
+    s.total += 1;
+    if c.passed { s.passed += 1; }
+    if !c.parity_ok { s.all_parity_ok = false; }
+  }
+  return s;
+}
+
+wc_run_cons_vecs :: (core: WxCore, ops: [] WmOp, vecs: [] WcConsVec) -> WcSuiteRun #effects(all) {
+  s := WcSuiteRun.{passed = 0, total = 0, all_parity_ok = true};
+  for k: 0..<vecs.count {
+    v := vecs[k];
+    c := wc_exec_params5(core, ops, v.a0, v.a1, v.a2, v.a3, v.a4, v.expected);
+    s.total += 1;
+    if c.passed { s.passed += 1; }
+    if !c.parity_ok { s.all_parity_ok = false; }
+  }
+  return s;
+}
+
+wc_run_core_suite :: (core_idx: int, core: WxCore, ops: [] WmOp) -> WcSuiteRun #effects(all) {
+  if core_idx == 0 {
+    dv := WC_DELIM_VECS;
+    return wc_run_mem_vecs(core, ops, dv[..]);
+  }
+  if core_idx == 1 {
+    lv := WC_LUHN_VECS;
+    return wc_run_mem_vecs(core, ops, lv[..]);
+  }
+  cv := WC_CONSERVATION_VECS;
+  return wc_run_cons_vecs(core, ops, cv[..]);
+}
+
+wc_program_tag :: (core_idx: int, ops: [] WmOp) -> int #effects(all) {
+  funcs := [1] WsmFunc.[WsmFunc.{entry_ip = 0, n_params = 0, n_locals = 8}];
+  ph := wx_program_hash(ops, funcs[..]);
+  raw := (cast(int) ph[0] << 12) | (cast(int) ph[1] << 4) | (cast(int) ph[2] & 15);
+  return 1000 + core_idx * 100000 + (raw % 80000);
+}
+
+WcCoreVerification :: struct {
+  status: WcStatus;
+  pin: ZealotWasmCorePin;
+  trace_parity_ok: bool;
+  tamper_refused_ok: bool;
+}
+
+wc_verify_reference_core_into :: (core_idx: int, sha_arena: [] u8) -> WcCoreVerification #effects(all) {
+  out: WcCoreVerification;
+  if core_idx < 0 || core_idx >= WC_CORE_COUNT {
+    out.status = WcStatus.bad_core_idx;
+    return out;
+  }
+  if sha_arena.count < 128 {
+    out.status = WcStatus.bad_size;
+    return out;
+  }
+
+  ops_buf: [256] WmOp;
+  n_ops := wc_load_core_ops(core_idx, ops_buf[..]);
+  ops := ops_buf[0..<n_ops];
+
+  layers: [WX_CORE_MAX_LAYERS] EvLayerDesc;
+  heads: [WX_CORE_MAX_HEADS] EvHeadDesc;
+  weights: [WX_CORE_MAX_WEIGHTS] f64;
+  tag := wc_program_tag(core_idx, ops);
+  bundle := wc_compile_tagged_core(tag, layers[..], heads[..], weights[..]);
+  #assert bundle.core.ready;
+
+  _ = wc_hex32(bundle.core.artifact_hash, sha_arena[0..<64]);
+  _ = wc_hex32(bundle.core.compiler_hash, sha_arena[64..<128]);
+  w_sha := cast(string) sha_arena[0..<64];
+  c_sha := cast(string) sha_arena[64..<128];
+
+  suite := wc_run_core_suite(core_idx, bundle.core, ops);
+
+  out.pin = ZealotWasmCorePin.{
+    module_id = wc_core_id(core_idx),
+    weight_sha256 = w_sha,
+    compiler_hash = c_sha,
+    max_steps = WC_DEFAULT_MAX_STEPS,
+    memory_bytes = bundle.core.safetensors_bytes,
+    conformance_passed = suite.passed,
+    conformance_total = suite.total
+  };
+  out.trace_parity_ok = suite.all_parity_ok;
+  out.tamper_refused_ok = bundle.tamper_refused_ok;
+  out.status = wc_admit_c_desc(wc_pin_to_c_desc(out.pin, out.trace_parity_ok, out.tamper_refused_ok));
+  return out;
+}
+
+WC_PINNED_COMPILER_SHA256 :: "b0f8805ac391a7b075e301755a013e479fdae3d1c06e03d74a2621e0aab604fb";
+WC_PINNED_CONFORMANCE_SHA256 :: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+wc_pinned_weight_sha256 :: (core_idx: int) -> string #export_c #effects(all) {
+  if core_idx == 0 { return "01d6b9775f2a5558f67158a1b690294adefab8b549f3e675f287a87c5387db36"; }
+  if core_idx == 1 { return "c1c0cdd086af9e4299cd6660dcaa937f99ac243c431e9c50251ae8cf07743110"; }
+  if core_idx == 2 { return "67668aeac850d420f503dcf490c53001994539d9e6e0acf7f2832de0d6bee75f"; }
+  return "";
+}
+
+wc_check_pinned_digests :: (core_idx: int, weight_sha: string, compiler_sha: string) -> WcStatus #effects(all) {
+  if !mv_hex64_eq(wc_pinned_weight_sha256(core_idx), weight_sha) || !mv_hex64_eq(WC_PINNED_COMPILER_SHA256, compiler_sha) {
+    return WcStatus.bad_digest;
+  }
+  return WcStatus.ok;
+}
+
+// Verify reference core `core_idx` end-to-end and return `ZealotWasmCorePin` backed by
+// static rodata digest strings after constant-time SHA-256 verification against live safetensors.
+wc_verify_reference_core :: (core_idx: int) -> WcCoreVerification #effects(all) {
+  res: WcCoreVerification;
+  arena: [128] u8;
+  v := wc_verify_reference_core_into(core_idx, arena[..]);
+  if v.status != WcStatus.ok {
+    res.status = v.status;
+    return res;
+  }
+  pin_st := wc_check_pinned_digests(core_idx, v.pin.weight_sha256, v.pin.compiler_hash);
+  #assert pin_st == WcStatus.ok;
+  res.status = WcStatus.ok;
+  res.pin = ZealotWasmCorePin.{
+    module_id = wc_core_id(core_idx),
+    weight_sha256 = wc_pinned_weight_sha256(core_idx),
+    compiler_hash = WC_PINNED_COMPILER_SHA256,
+    max_steps = v.pin.max_steps,
+    memory_bytes = v.pin.memory_bytes,
+    conformance_passed = v.pin.conformance_passed,
+    conformance_total = v.pin.conformance_total
+  };
+  res.trace_parity_ok = v.trace_parity_ok;
+  res.tamper_refused_ok = v.tamper_refused_ok;
+  return res;
+}
+
+#test "wasm-cartridge: fast C-ABI boundaries, core ids, and arena refusals" {
+  #assert wc_core_id(0) == "oa.wasm.ast-delim-balance.v1";
+  #assert wc_core_id(1) == "oa.wasm.secret-entropy-luhn.v1";
+  #assert wc_core_id(2) == "oa.wasm.conservation-check.v1";
+  #assert wc_core_id(-1) == "" && wc_core_id(3) == "";
+  #assert wc_pinned_weight_sha256(-1) == "" && wc_pinned_weight_sha256(3) == "";
+  #assert wc_verify_reference_core(-1).status == WcStatus.bad_core_idx;
+  #assert wc_verify_reference_core(3).status == WcStatus.bad_core_idx;
+
+  short_arena: [127] u8;
+  #assert wc_verify_reference_core_into(0, short_arena[..]).status == WcStatus.bad_size;
+
+  sha0 := wc_pinned_weight_sha256(0);
+  base_pin := ZealotWasmCorePin.{
+    module_id = "oa.wasm.ast-delim-balance.v1",
+    weight_sha256 = sha0,
+    compiler_hash = WC_PINNED_COMPILER_SHA256,
+    max_steps = WC_DEFAULT_MAX_STEPS,
+    memory_bytes = 7632,
+    conformance_passed = 23,
+    conformance_total = 23
+  };
+  cd_ok := wc_pin_to_c_desc(base_pin, true, true);
+  #assert wc_admit_c_desc(cd_ok) == WcStatus.ok;
+
+  cd_w_slash := cd_ok; cd_w_slash.weight_sha256[0] = '/';
+  cd_w_colon := cd_ok; cd_w_colon.weight_sha256[0] = ':';
+  cd_w_btick := cd_ok; cd_w_btick.weight_sha256[0] = '`';
+  cd_w_g := cd_ok; cd_w_g.weight_sha256[63] = 'g';
+  cd_c_cap := cd_ok; cd_c_cap.compiler_hash[0] = 'A';
+  #assert wc_admit_c_desc(cd_w_slash) == WcStatus.bad_digest;
+  #assert wc_admit_c_desc(cd_w_colon) == WcStatus.bad_digest;
+  #assert wc_admit_c_desc(cd_w_btick) == WcStatus.bad_digest;
+  #assert wc_admit_c_desc(cd_w_g) == WcStatus.bad_digest;
+  #assert wc_admit_c_desc(cd_c_cap) == WcStatus.bad_digest;
+
+  short_pin := base_pin; short_pin.weight_sha256 = "abcd";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(short_pin, true, true)) == WcStatus.bad_digest;
+  short_cpin := base_pin; short_cpin.compiler_hash = "abcd";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(short_cpin, true, true)) == WcStatus.bad_digest;
+
+  cd_st0 := cd_ok; cd_st0.max_steps = 0;
+  cd_sthi := cd_ok; cd_sthi.max_steps = EXW_STEP_MAX + 1;
+  #assert wc_admit_c_desc(cd_st0) == WcStatus.bad_steps;
+  #assert wc_admit_c_desc(cd_sthi) == WcStatus.bad_steps;
+
+  cd_sz0 := cd_ok; cd_sz0.memory_bytes = 0;
+  cd_szhi := cd_ok; cd_szhi.memory_bytes = WC_MAX_WEIGHT_BYTES + 1;
+  #assert wc_admit_c_desc(cd_sz0) == WcStatus.bad_size;
+  #assert wc_admit_c_desc(cd_szhi) == WcStatus.bad_size;
+
+  cd_cf19 := cd_ok; cd_cf19.conformance_passed = WC_MIN_CONFORMANCE - 1; cd_cf19.conformance_total = WC_MIN_CONFORMANCE - 1;
+  cd_cfmis := cd_ok; cd_cfmis.conformance_passed = 22; cd_cfmis.conformance_total = 23;
+  #assert wc_admit_c_desc(cd_cf19) == WcStatus.conformance_failed;
+  #assert wc_admit_c_desc(cd_cfmis) == WcStatus.conformance_failed;
+
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(base_pin, false, true)) == WcStatus.replay_failed;
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(base_pin, true, false)) == WcStatus.tamper_not_refused;
+
+  // Direct unit checks for wc_emit, wc_link_structured_ops, wc_compile_tagged_core, and failure paths
+  ep: [4] WmOp;
+  en := wc_emit(ep[..], 0, WmCode.i32_const, 42);
+  #assert en == 1 && ep[0].code == WmCode.i32_const && ep[0].arg == 42 && ep[0].arg2 == 0;
+
+  lp_else := [3] WmOp.[WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.else_op}, WmOp.{code = WmCode.end_op}];
+  wc_link_structured_ops(lp_else[..]);
+  #assert lp_else[0].arg == 1 && lp_else[0].arg2 == 2 && lp_else[1].arg == 2;
+
+  lp_noelse := [2] WmOp.[WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.end_op}];
+  wc_link_structured_ops(lp_noelse[..]);
+  #assert lp_noelse[0].arg == 1 && lp_noelse[0].arg2 == 1;
+
+  lp_reuse := [5] WmOp.[
+    WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.else_op}, WmOp.{code = WmCode.end_op},
+    WmOp.{code = WmCode.if_op}, WmOp.{code = WmCode.end_op}
+  ];
+  wc_link_structured_ops(lp_reuse[..]);
+  #assert lp_reuse[3].arg == 4 && lp_reuse[3].arg2 == 4;
+
+  lp_blk := [2] WmOp.[WmOp.{code = WmCode.block}, WmOp.{code = WmCode.end_op}];
+  wc_link_structured_ops(lp_blk[..]);
+  #assert lp_blk[0].arg == 1;
+
+  layers: [WX_CORE_MAX_LAYERS] EvLayerDesc;
+  heads: [WX_CORE_MAX_HEADS] EvHeadDesc;
+  weights: [WX_CORE_MAX_WEIGHTS] f64;
+  #assert !wc_compile_tagged_core(0, layers[..], heads[..], weights[..]).core.ready;
+  #assert !wc_compile_tagged_core(1000001, layers[..], heads[..], weights[..]).core.ready;
+  #assert !wc_compile_tagged_core(1, layers[0..<0], heads[..], weights[..]).core.ready;
+  b_lo := wc_compile_tagged_core(1, layers[..], heads[..], weights[..]);
+  b_hi := wc_compile_tagged_core(1000000, layers[..], heads[..], weights[..]);
+  #assert b_lo.core.ready && b_lo.tamper_refused_ok && b_hi.core.ready && b_hi.tamper_refused_ok;
+  #assert !wx_same_hash(b_lo.core.artifact_hash, b_hi.core.artifact_hash);
+
+  // Unready core and result-less program with expected=0 MUST fail both parity_ok and passed
+  unready: WxCore;
+  noop_prog := [1] WmOp.[WmOp.{code = WmCode.end_op}];
+  noop_fn := [1] WsmFunc.[WsmFunc.{entry_ip = 0}];
+  n_wx: [8] HtNode;
+  n_rp: [8] HtNode;
+  c_unready := wc_eval_call_prog(unready, noop_prog[..], noop_fn[..], 4, 16, 0, n_wx[..], n_rp[..]);
+  c_nores := wc_eval_call_prog(b_lo.core, noop_prog[..], noop_fn[..], 4, 16, 0, n_wx[..], n_rp[..]);
+  two_prog := [2] WmOp.[WmOp.{code = WmCode.i32_const, arg = 7}, WmOp.{code = WmCode.end_op}];
+  c_two := wc_eval_call_prog(b_lo.core, two_prog[..], noop_fn[..], 4, 16, 7, n_wx[..], n_rp[..]);
+  no_end_prog := [3] WmOp.[WmOp.{code = WmCode.i32_const, arg = 7}, WmOp.{code = WmCode.ret}, WmOp.{code = WmCode.nop}];
+  c_noend := wc_eval_call_prog(b_lo.core, no_end_prog[..], noop_fn[..], 4, 16, 7, n_wx[..], n_rp[..]);
+  c_empty := wc_eval_call_prog(b_lo.core, noop_prog[0..<0], noop_fn[..], 4, 16, 0, n_wx[..], n_rp[..]);
+  #assert c_two.parity_ok && c_two.passed;
+  #assert !c_unready.parity_ok && !c_unready.passed;
+  #assert !c_nores.parity_ok && !c_nores.passed;
+  #assert !c_noend.parity_ok && !c_noend.passed;
+  #assert !c_empty.parity_ok && !c_empty.passed;
+
+  mv1 := [1] WcMemVec.[WcMemVec.{mem_len = 0, p0 = 0, p1 = 0, expected = 0}];
+  cv1 := [1] WcConsVec.[WcConsVec.{a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, expected = 0}];
+  ms_bad := wc_run_mem_vecs(unready, noop_prog[..], mv1[..]);
+  cs_bad := wc_run_cons_vecs(unready, noop_prog[..], cv1[..]);
+  #assert ms_bad.total == 1 && ms_bad.passed == 0 && !ms_bad.all_parity_ok;
+  #assert cs_bad.total == 1 && cs_bad.passed == 0 && !cs_bad.all_parity_ok;
+
+  #assert wc_check_pinned_digests(0, sha0, WC_PINNED_COMPILER_SHA256) == WcStatus.ok;
+  #assert wc_check_pinned_digests(0, wc_pinned_weight_sha256(1), WC_PINNED_COMPILER_SHA256) == WcStatus.bad_digest;
+  #assert wc_check_pinned_digests(0, sha0, sha0) == WcStatus.bad_digest;
+
+  // F8: module_id C-ABI binding boundaries (0, 1, 64, 65, space, secret prefix, negative len)
+  pin_empty_id := base_pin; pin_empty_id.module_id = "";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_empty_id, true, true)) == WcStatus.bad_id;
+
+  pin_id1 := base_pin; pin_id1.module_id = "a";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_id1, true, true)) == WcStatus.ok;
+
+  pin_id64 := base_pin; pin_id64.module_id = sha0; // 64 valid id chars
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_id64, true, true)) == WcStatus.ok;
+
+  pin_id65 := base_pin; pin_id65.module_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_id65, true, true)) == WcStatus.bad_id;
+
+  pin_space_id := base_pin; pin_space_id.module_id = "bad id";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_space_id, true, true)) == WcStatus.bad_id;
+
+  pin_sec_id := base_pin; pin_sec_id.module_id = "nsec1secret";
+  #assert wc_admit_c_desc(wc_pin_to_c_desc(pin_sec_id, true, true)) == WcStatus.bad_id;
+
+  cd_neg_id := cd_ok; cd_neg_id.module_id_len = -1;
+  #assert wc_admit_c_desc(cd_neg_id) == WcStatus.bad_id;
+
+  // F5 & F6: i32 range boundaries, Core 0 length-48 balanced input, capacity bounds, and s64->i32 wrap refusal
+  #assert wc_in_i32(WM_I32_MIN) && wc_in_i32(WM_I32_MAX);
+  #assert !wc_in_i32(WM_I32_MIN - 1) && !wc_in_i32(WM_I32_MAX + 1);
+
+  ops0_buf: [256] WmOp;
+  n0 := wc_load_core_ops(0, ops0_buf[..]);
+  ops0 := ops0_buf[0..<n0];
+  bal48: [48] int;
+  for k: 0..<24 {
+    bal48[k * 2] = 1;
+    bal48[k * 2 + 1] = -1;
+  }
+  c_bal48 := wc_exec_mem2(b_lo.core, ops0, bal48[..], 48, 0, 1);
+  #assert c_bal48.passed && c_bal48.parity_ok;
+
+  // Exact WC_MAX_CORE_OPS (316) + WC_MAX_MEM_INPUTS (64) boundary (512 ops) vs +1 overflow refusal
+  ret1_core: [317] WmOp;
+  for k: 0..<315 { ret1_core[k] = WmOp.{code = WmCode.nop}; }
+  ret1_core[315] = WmOp.{code = WmCode.end_op};
+  // Build a 316-op valid core returning 1: [nop * 314, i32_const 1, end_op]
+  ret1_core[314] = WmOp.{code = WmCode.i32_const, arg = 1};
+  mem64: [65] int;
+  c_cap_ok := wc_exec_mem2(b_lo.core, ret1_core[0..<316], mem64[0..<64], 0, 0, 1);
+  #assert c_cap_ok.passed && c_cap_ok.parity_ok;
+  #assert !wc_exec_mem2(b_lo.core, ret1_core[0..<317], mem64[0..<0], 0, 0, 1).parity_ok;
+  #assert !wc_exec_mem2(b_lo.core, ret1_core[0..<316], mem64[0..<65], 0, 0, 1).parity_ok;
+
+  p5_cap_ok := wc_exec_params5(b_lo.core, ret1_core[0..<316], 1, 2, 3, 4, 5, 1);
+  #assert p5_cap_ok.passed && p5_cap_ok.parity_ok;
+  #assert !wc_exec_params5(b_lo.core, ret1_core[0..<317], 1, 2, 3, 4, 5, 0).parity_ok;
+
+  // F6: 64-bit modulo-2^32 wrap attacks on conservation-check (Core 2) and mem2 MUST fail closed
+  ops2_buf: [128] WmOp;
+  n2 := wc_load_core_ops(2, ops2_buf[..]);
+  ops2 := ops2_buf[0..<n2];
+  pos_wrap := 4294968296;  // 2^32 + 1000 == 1000 (mod 2^32)
+  neg_wrap := -4294966296; // 1000 - 2^32 == 1000 (mod 2^32)
+  #assert !wc_exec_params5(b_lo.core, ops2, pos_wrap, 1000, 0, 0, 500, 1).passed;
+  #assert !wc_exec_params5(b_lo.core, ops2, 1000, pos_wrap, 0, 0, 500, 1).passed;
+  #assert !wc_exec_params5(b_lo.core, ops2, 1000, neg_wrap, 0, 0, 500, 1).passed;
+  #assert !wc_exec_params5(b_lo.core, ops2, 1000, 0, pos_wrap, 0, 500, 1).passed;
+  #assert !wc_exec_params5(b_lo.core, ops2, 1000, 1000, 0, 4294967296, 500, 1).passed;
+  #assert !wc_exec_params5(b_lo.core, ops2, 1000, 1000, 0, 0, 4294967796, 1).passed;
+
+  bad_mem := [2] int.[4294967297, -1];
+  #assert !wc_exec_mem2(b_lo.core, ops0, bad_mem[..], 2, 0, 1).passed;
+  #assert !wc_exec_mem2(b_lo.core, ops0, bal48[0..<2], 4294967298, 0, 1).passed;
+  #assert !wc_exec_mem2(b_lo.core, ops0, bal48[0..<2], 2, 4294967296, 1).passed;
+}
+
+#test "wasm-cartridge: core 2 conservation-check Class-E conformance and parity" #steps 80000000 {
+  v2 := wc_verify_reference_core(2);
+  #assert v2.status == WcStatus.ok && v2.pin.module_id == "oa.wasm.conservation-check.v1";
+  #assert v2.pin.conformance_passed == 22 && v2.pin.conformance_total == 22;
+  #assert v2.pin.memory_bytes == 7632 && v2.pin.max_steps == WC_DEFAULT_MAX_STEPS;
+  #assert v2.trace_parity_ok && v2.tamper_refused_ok;
+  #assert mv_hex64_eq(v2.pin.weight_sha256, wc_pinned_weight_sha256(2));
+  #assert mv_hex64_eq(v2.pin.compiler_hash, WC_PINNED_COMPILER_SHA256);
+}
+
+#test "wasm-cartridge: core 1 secret-entropy-luhn Class-E conformance and parity" #steps 120000000 {
+  v1 := wc_verify_reference_core(1);
+  #assert v1.status == WcStatus.ok && v1.pin.module_id == "oa.wasm.secret-entropy-luhn.v1";
+  #assert v1.pin.conformance_passed == 22 && v1.pin.conformance_total == 22;
+  #assert v1.pin.memory_bytes == 7632 && v1.trace_parity_ok && v1.tamper_refused_ok;
+  #assert mv_hex64_eq(v1.pin.weight_sha256, wc_pinned_weight_sha256(1));
+  #assert !mv_hex64_eq(v1.pin.weight_sha256, wc_pinned_weight_sha256(2));
+}
+
+#test "wasm-cartridge: core 0 ast-delim-balance Class-E conformance and parity" #steps 120000000 {
+  v0 := wc_verify_reference_core(0);
+  #assert v0.status == WcStatus.ok && v0.pin.module_id == "oa.wasm.ast-delim-balance.v1";
+  #assert v0.pin.conformance_passed == 23 && v0.pin.conformance_total == 23;
+  #assert v0.pin.memory_bytes == 7632 && v0.trace_parity_ok && v0.tamper_refused_ok;
+  #assert mv_hex64_eq(v0.pin.weight_sha256, wc_pinned_weight_sha256(0));
+  #assert !mv_hex64_eq(v0.pin.weight_sha256, wc_pinned_weight_sha256(1));
+  #assert !mv_hex64_eq(v0.pin.weight_sha256, wc_pinned_weight_sha256(2));
+}
+
+
+
+

@@ -1,0 +1,281 @@
+// #authority Rank-7 Peer Registry & Author Admission Bridge for Class-E Wasm Cores
+// (MM-03, OpenAgentsInc/psionic#1298).
+//
+// Bridges rank-2 `wasm-cartridge.coax` (`ZealotWasmCorePin` + 3 reference Class-E
+// safetensors Wasm cores) into rank-7 `module-author.coax` (`ma_admit_submission`)
+// and `module-registry.coax` (`MR_KIND_MODULE = 30212`, `mr_build_tags`,
+// `mr_read_manifest`, `mr_admit_relay_install`) without mutating wire contracts.
+#authority;
+
+#load "../wasm-cartridge.coax";
+#load "module-author.coax";
+#load "module-registry.coax";
+
+WCP_AUTHOR_KEY :: 1001;
+WCP_VALIDATOR_KEY :: 2002;
+WCP_HELDOUT_LIFT_BPS :: 400;
+WCP_NOISE_2SIGMA_BPS :: 150;
+
+WcpVerifyReport :: struct {
+  ok: bool;
+  pin: ZealotWasmCorePin;
+  trace_parity_ok: bool;
+  tamper_refused_ok: bool;
+  author_status: MaStatus;
+  manifest_status: MrStatus;
+  install_status: MrStatus;
+}
+
+wcp_core_input_slots :: (core_idx: int) -> int #effects(all) {
+  return ifx core_idx == 2 then 5 else 2;
+}
+
+wcp_flip_last_hex :: (sha: string, out: [] u8) -> bool #effects(all) {
+  if !exw_hex(sha, 64) || out.count < 64 { return false; }
+  for i: 0..<63 { // mutant: equivalent — out[63] is unconditionally overwritten below
+    out[i] = sha[i];
+  }
+  out[63] = ifx sha[63] == '0' then '1' else '0';
+  return true;
+}
+
+wcp_build_module_manifest :: (pin: ZealotWasmCorePin, input_slots: int) -> ExwModule #effects(all) {
+  return ExwModule.{
+    compiler_hash = pin.compiler_hash,
+    conformance_suite_sha256 = WC_PINNED_CONFORMANCE_SHA256,
+    input_abi = ExwAbi.{
+      max_value = WM_I32_MAX,
+      min_value = WM_I32_MIN,
+      scalar_type = "i32",
+      slot_count = input_slots
+    },
+    max_steps = pin.max_steps,
+    memory_bytes = pin.memory_bytes,
+    module_id = pin.module_id,
+    output_abi = ExwAbi.{
+      max_value = 1,
+      min_value = 0,
+      scalar_type = "i32",
+      slot_count = 1
+    },
+    profile_id = WX_PROFILE_ID,
+    n_seams = 0,
+    verification_class = ExwVerifClass.e_exact_replay,
+    version = "1.0.0",
+    weight_sha256 = pin.weight_sha256
+  };
+}
+
+wcp_admit_core_bundle :: (
+  pin: ZealotWasmCorePin,
+  expected_weight_sha: string,
+  input_slots: int,
+  author_pub: string,
+  trace_parity_ok: bool,
+  safetensors_tamper_ok: bool
+) -> WcpVerifyReport #effects(all) {
+  out: WcpVerifyReport;
+  out.pin = pin;
+  out.trace_parity_ok = trace_parity_ok;
+
+  tampered_buf: [64] u8;
+  if !wcp_flip_last_hex(pin.weight_sha256, tampered_buf[..]) {
+    out.author_status = MaStatus.bad_digest;
+    out.manifest_status = MrStatus.bad_schema;
+    out.install_status = MrStatus.bad_schema;
+    return out;
+  }
+  tampered_sha := cast(string) tampered_buf[..];
+  mod_arr := [1] ExwModule.[wcp_build_module_manifest(pin, input_slots)];
+
+  jbuf: [2048] u8;
+  jw := exw_module_write(mod_arr[..], jbuf[..]);
+  if jw.err != ExwErr.ok {
+    out.author_status = MaStatus.bad_digest;
+    out.manifest_status = MrStatus.bad_schema;
+    out.install_status = MrStatus.bad_schema;
+    return out;
+  }
+  tbuf: [512] u8;
+  tn := mr_build_tags(mod_arr[..], tbuf[..]);
+  content := cast(string) jbuf[0..<jw.len];
+  tags := cast(string) tbuf[0..<tn];
+
+  parsed: [1] ExwModule;
+  arena: [2048] u8;
+  out.manifest_status = mr_read_manifest(
+    MR_KIND_MODULE, author_pub, tags, content, parsed[..], arena[..]
+  );
+
+  relay_tamper_status := mr_admit_relay_install(
+    mod_arr[..], tampered_sha, pin.memory_bytes,
+    pin.conformance_passed, pin.conformance_total, trace_parity_ok
+  );
+  out.tamper_refused_ok = safetensors_tamper_ok && (relay_tamper_status == MrStatus.digest_mismatch);
+
+  sub := MaSubmission.{
+    sig_ok = exw_hex(author_pub, 64),
+    author_key = WCP_AUTHOR_KEY, // mutant: equivalent — distinct non-zero author_key != reviewer_key satisfies ma_admit_submission
+    reviewer_key = WCP_VALIDATOR_KEY, // mutant: equivalent — distinct non-zero reviewer_key != author_key satisfies ma_admit_submission
+    digest_match = mv_hex64_eq(expected_weight_sha, pin.weight_sha256),
+    weight_bytes = pin.memory_bytes,
+    label = MvLabel.exact,
+    conformance_passed = pin.conformance_passed,
+    conformance_total = pin.conformance_total,
+    exact_replay_ok = out.trace_parity_ok,
+    tamper_refused_ok = out.tamper_refused_ok,
+    heldout_lift_bps = WCP_HELDOUT_LIFT_BPS, // mutant: equivalent — any lift > WCP_NOISE_2SIGMA_BPS(150) satisfies ma_admit_submission
+    noise_2sigma_bps = WCP_NOISE_2SIGMA_BPS, // mutant: equivalent — any noise floor < WCP_HELDOUT_LIFT_BPS(400) satisfies ma_admit_submission
+    retained_drop_bps = 0
+  };
+  out.author_status = ma_admit_submission(sub);
+
+  if out.manifest_status == MrStatus.ok {
+    out.install_status = mr_admit_relay_install(
+      parsed[..], expected_weight_sha, pin.memory_bytes,
+      pin.conformance_passed, pin.conformance_total, out.trace_parity_ok
+    );
+  } else {
+    out.install_status = out.manifest_status;
+  }
+
+  out.ok = (out.author_status == MaStatus.admitted) &&
+    (out.manifest_status == MrStatus.ok) &&
+    (out.install_status == MrStatus.ok);
+  return out;
+}
+
+wcp_verify_reference_core :: (core_idx: int, author_pub: string) -> WcpVerifyReport #effects(all) {
+  cv := wc_verify_reference_core(core_idx);
+  if cv.status != WcStatus.ok {
+    return WcpVerifyReport.{
+      author_status = MaStatus.conformance_failed,
+      manifest_status = MrStatus.bad_schema,
+      install_status = MrStatus.bad_schema
+    };
+  }
+  return wcp_admit_core_bundle(
+    cv.pin,
+    wc_pinned_weight_sha256(core_idx),
+    wcp_core_input_slots(core_idx),
+    author_pub,
+    cv.trace_parity_ok,
+    cv.tamper_refused_ok
+  );
+}
+
+WCP_TEST_AUTHOR :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#test "wasm-cartridge-pin: fast manifest ABI, hex flip, and gate refusal boundaries" {
+  #assert wcp_core_input_slots(0) == 2 && wcp_core_input_slots(1) == 2 && wcp_core_input_slots(2) == 5;
+
+  fbuf0: [64] u8;
+  fbuf1: [64] u8;
+  sha_end0 := wc_pinned_weight_sha256(1); // ends with '0'
+  sha_end6 := wc_pinned_weight_sha256(0); // ends with '6'
+  #assert !wcp_flip_last_hex("short_sha", fbuf0[..]);
+  #assert !wcp_flip_last_hex(sha_end0, fbuf0[0..<63]);
+  #assert wcp_flip_last_hex(sha_end0, fbuf0[..]);
+  #assert wcp_flip_last_hex(sha_end6, fbuf1[..]);
+  f0 := cast(string) fbuf0[..];
+  f6 := cast(string) fbuf1[..];
+  #assert f0[0] == sha_end0[0] && f0[62] == sha_end0[62] && f0[63] == '1';
+  #assert f6[0] == sha_end6[0] && f6[62] == sha_end6[62] && f6[63] == '0';
+
+  pin := ZealotWasmCorePin.{
+    module_id = "oa.wasm.conservation-check.v1",
+    weight_sha256 = wc_pinned_weight_sha256(2),
+    compiler_hash = WC_PINNED_COMPILER_SHA256,
+    max_steps = WC_DEFAULT_MAX_STEPS,
+    memory_bytes = 7632,
+    conformance_passed = 22,
+    conformance_total = 22
+  };
+  mod_m := wcp_build_module_manifest(pin, 5);
+  #assert mod_m.compiler_hash == WC_PINNED_COMPILER_SHA256;
+  #assert mod_m.conformance_suite_sha256 == WC_PINNED_CONFORMANCE_SHA256;
+  #assert mod_m.input_abi.max_value == WM_I32_MAX && mod_m.input_abi.min_value == WM_I32_MIN;
+  #assert mod_m.input_abi.scalar_type == "i32" && mod_m.input_abi.slot_count == 5;
+  #assert mod_m.output_abi.max_value == 1 && mod_m.output_abi.min_value == 0;
+  #assert mod_m.output_abi.scalar_type == "i32" && mod_m.output_abi.slot_count == 1;
+  #assert mod_m.profile_id == WX_PROFILE_ID && mod_m.n_seams == 0;
+  #assert mod_m.verification_class == ExwVerifClass.e_exact_replay && mod_m.version == "1.0.0";
+
+  ok_rep := wcp_admit_core_bundle(pin, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert ok_rep.ok && ok_rep.trace_parity_ok && ok_rep.tamper_refused_ok;
+  #assert ok_rep.author_status == MaStatus.admitted && ok_rep.manifest_status == MrStatus.ok && ok_rep.install_status == MrStatus.ok;
+
+  bad_aut := wcp_admit_core_bundle(pin, pin.weight_sha256, 5, "not_hex", true, true);
+  #assert !bad_aut.ok && bad_aut.author_status == MaStatus.bad_signature && bad_aut.manifest_status == MrStatus.bad_author && bad_aut.install_status == MrStatus.bad_author;
+
+  bad_par := wcp_admit_core_bundle(pin, pin.weight_sha256, 5, WCP_TEST_AUTHOR, false, true);
+  #assert !bad_par.ok && !bad_par.trace_parity_ok && bad_par.author_status == MaStatus.replay_failed && bad_par.install_status == MrStatus.replay_failed;
+
+  bad_tam := wcp_admit_core_bundle(pin, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, false);
+  #assert !bad_tam.ok && !bad_tam.tamper_refused_ok && bad_tam.author_status == MaStatus.tamper_not_refused && bad_tam.manifest_status == MrStatus.ok && bad_tam.install_status == MrStatus.ok;
+
+  bad_dig := wcp_admit_core_bundle(pin, sha_end0, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !bad_dig.ok && bad_dig.author_status == MaStatus.bad_digest && bad_dig.manifest_status == MrStatus.ok && bad_dig.install_status == MrStatus.digest_mismatch;
+
+  // F7: Malformed ZealotWasmCorePin fields fail closed without process abort
+  pin_short_sha := pin; pin_short_sha.weight_sha256 = "short_sha";
+  r_short_sha := wcp_admit_core_bundle(pin_short_sha, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_short_sha.ok && r_short_sha.author_status == MaStatus.bad_digest && r_short_sha.manifest_status == MrStatus.bad_schema && r_short_sha.install_status == MrStatus.bad_schema;
+
+  pin_empty_id := pin; pin_empty_id.module_id = "";
+  r_empty_id := wcp_admit_core_bundle(pin_empty_id, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_empty_id.ok && r_empty_id.author_status == MaStatus.bad_digest && r_empty_id.manifest_status == MrStatus.bad_schema && r_empty_id.install_status == MrStatus.bad_schema;
+
+  pin_bad_comp := pin; pin_bad_comp.compiler_hash = "bad_compiler";
+  r_bad_comp := wcp_admit_core_bundle(pin_bad_comp, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_bad_comp.ok && r_bad_comp.manifest_status == MrStatus.bad_schema;
+
+  pin_steps0 := pin; pin_steps0.max_steps = 0;
+  r_steps0 := wcp_admit_core_bundle(pin_steps0, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_steps0.ok && r_steps0.manifest_status == MrStatus.bad_schema;
+
+  pin_mem0 := pin; pin_mem0.memory_bytes = 0;
+  r_mem0 := wcp_admit_core_bundle(pin_mem0, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_mem0.ok && r_mem0.manifest_status == MrStatus.bad_schema;
+
+  r_slots0 := wcp_admit_core_bundle(pin, pin.weight_sha256, 0, WCP_TEST_AUTHOR, true, true);
+  #assert !r_slots0.ok && r_slots0.manifest_status == MrStatus.bad_schema;
+
+  pin_over_mem := pin; pin_over_mem.memory_bytes = MA_MAX_WEIGHT_BYTES + 1;
+  r_over_mem := wcp_admit_core_bundle(pin_over_mem, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_over_mem.ok && r_over_mem.author_status == MaStatus.bad_size && r_over_mem.manifest_status == MrStatus.bad_size && r_over_mem.install_status == MrStatus.bad_size;
+
+  pin_low_conf := pin; pin_low_conf.conformance_passed = 19; pin_low_conf.conformance_total = 19;
+  r_low_conf := wcp_admit_core_bundle(pin_low_conf, pin.weight_sha256, 5, WCP_TEST_AUTHOR, true, true);
+  #assert !r_low_conf.ok && r_low_conf.author_status == MaStatus.conformance_failed && r_low_conf.install_status == MrStatus.conformance_failed;
+
+  bad_idx := wcp_verify_reference_core(-1, WCP_TEST_AUTHOR);
+  #assert !bad_idx.ok && bad_idx.author_status == MaStatus.conformance_failed && bad_idx.manifest_status == MrStatus.bad_schema && bad_idx.install_status == MrStatus.bad_schema;
+  bad_hi := wcp_verify_reference_core(3, WCP_TEST_AUTHOR);
+  #assert !bad_hi.ok && bad_hi.manifest_status == MrStatus.bad_schema;
+}
+
+#test "wasm-cartridge-pin: core 2 conservation-check passes author submission and kind:30212 relay install" #steps 90000000 {
+  ver := wcp_verify_reference_core(2, WCP_TEST_AUTHOR);
+  #assert ver.ok && ver.pin.module_id == "oa.wasm.conservation-check.v1";
+  #assert ver.pin.memory_bytes >= 1 && ver.pin.memory_bytes <= MA_MAX_WEIGHT_BYTES;
+  #assert ver.pin.conformance_total >= MA_MIN_CONFORMANCE && ver.pin.conformance_passed == ver.pin.conformance_total;
+  #assert ver.trace_parity_ok && ver.tamper_refused_ok;
+  #assert ver.author_status == MaStatus.admitted && ver.manifest_status == MrStatus.ok && ver.install_status == MrStatus.ok;
+}
+
+#test "wasm-cartridge-pin: core 1 secret-entropy-luhn passes author submission and kind:30212 relay install" #steps 140000000 {
+  ver := wcp_verify_reference_core(1, WCP_TEST_AUTHOR);
+  #assert ver.ok && ver.pin.module_id == "oa.wasm.secret-entropy-luhn.v1";
+  #assert ver.pin.conformance_passed == 22 && ver.pin.conformance_total == 22;
+  #assert ver.trace_parity_ok && ver.tamper_refused_ok;
+  #assert ver.author_status == MaStatus.admitted && ver.manifest_status == MrStatus.ok && ver.install_status == MrStatus.ok;
+}
+
+#test "wasm-cartridge-pin: core 0 ast-delim-balance passes author submission and kind:30212 relay install" #steps 140000000 {
+  ver := wcp_verify_reference_core(0, WCP_TEST_AUTHOR);
+  #assert ver.ok && ver.pin.module_id == "oa.wasm.ast-delim-balance.v1";
+  #assert ver.pin.conformance_passed == 23 && ver.pin.conformance_total == 23;
+  #assert ver.trace_parity_ok && ver.tamper_refused_ok;
+  #assert ver.author_status == MaStatus.admitted && ver.manifest_status == MrStatus.ok && ver.install_status == MrStatus.ok;
+}
