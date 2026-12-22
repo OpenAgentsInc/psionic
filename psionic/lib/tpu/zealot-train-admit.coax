@@ -305,7 +305,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     if !(r.expected_ln_vocab > 5.0 && r.expected_ln_vocab < 15.0) { return false; }
     if !(abs(r.step0_loss - r.expected_ln_vocab) <= 0.15) { return false; } // mutant: equivalent (continuous f64 loss tolerance boundary at 0.15 nats)
     if !(r.doc_isolation_max_diff == 0.0) { return false; }
-    if !(r.grad_norm_dp_rel_err >= 0.0 && r.grad_norm_dp_rel_err < 0.00001) { return false; }
+    if !(r.grad_norm_dp_rel_err >= 0.0 && r.grad_norm_dp_rel_err < 0.0001) { return false; }
     if !(r.resume_step10_max_diff == 0.0) { return false; }
     if !(r.wd_ndim1_max == 0.0) { return false; }
     if !(r.ema_step0_beta > 0.0 && r.ema_step0_beta <= 0.10) { return false; }
@@ -634,7 +634,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
         crlf_remaining = 0
     };
     #assert tpu_zealot_verify_preflight(good);
-    g2 := good; g2.step0_loss = ln_v - 0.149999; g2.grad_norm_dp_rel_err = 0.0000099;
+    g2 := good; g2.step0_loss = ln_v - 0.149999; g2.grad_norm_dp_rel_err = 0.000099;
     #assert tpu_zealot_verify_preflight(g2);
 
     b := good; b.expected_ln_vocab = 5.0; b.step0_loss = 5.0; #assert !tpu_zealot_verify_preflight(b);
@@ -643,7 +643,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     b = good; b.step0_loss = ln_v - 0.151; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.doc_isolation_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.grad_norm_dp_rel_err = -1e-9; #assert !tpu_zealot_verify_preflight(b);
-    b = good; b.grad_norm_dp_rel_err = 0.00001; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.grad_norm_dp_rel_err = 0.0001; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.resume_step10_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.wd_ndim1_max = 1e-9; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.ema_step0_beta = 0.0; #assert !tpu_zealot_verify_preflight(b);

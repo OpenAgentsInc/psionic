@@ -1193,8 +1193,15 @@ struct TpuTrainSession {
                 &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av,
                 &b_tok, &b_doc, &b_pos, &b_mp, &b_mt, &b_mv, &b_hp
             };
+            /* When `donate_state` is true, `pt_execute_replicated_async` swaps donated outputs
+               into `args[0..4]` in-place and NULLs `outputs[0..4]`, so pass NULL for `0..4`! */
             PtReplicatedBuffer *outs[6] = {
-                &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av, &b_met
+                cfg.donate_state ? NULL : &d_w_tr,
+                cfg.donate_state ? NULL : &d_mom,
+                cfg.donate_state ? NULL : &d_w_hd,
+                cfg.donate_state ? NULL : &d_am,
+                cfg.donate_state ? NULL : &d_av,
+                &b_met
             };
             PtDonationPair dons[5] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}};
             int64_t non_don[7] = {5, 6, 7, 8, 9, 10, 11};
