@@ -15,7 +15,9 @@
 #load "executor-settlement.coax";
 
 MA_MIN_CONFORMANCE :: 20;
-MA_MAX_WEIGHT_BYTES :: 16777216; // 16 MiB per single compiled weight module
+MA_MAX_WEIGHT_BYTES :: 16777216; // 16 MiB per single compiled weight module / ZCT1 cartridge
+MA_MAX_ENGRAM_BYTES :: 67108864; // 64 MiB per ZEG1 memory engram overlay
+MA_MODULAR_ID_MAX   :: 64;
 
 MaStatus :: enum u8 {
   admitted;
@@ -28,6 +30,18 @@ MaStatus :: enum u8 {
   replay_failed;
   tamper_not_refused;
   insufficient_lift;
+  bad_class;
+  bad_module_id;
+  bad_trunk_pin;
+  bad_bpe_pin;
+  bad_exposure_seal;
+  bad_license;
+  teacher_fence_failed;
+  nullspace_exceeded;
+  calibration_failed;
+  quarantine_failed;
+  bleed_detected;
+  revoked;
 }
 
 MaSubmission :: struct {
@@ -46,17 +60,24 @@ MaSubmission :: struct {
   retained_drop_bps: int;
 }
 
-ma_status_name :: (s: MaStatus) -> string #effects(all) {
-  if s == MaStatus.admitted { return "admitted"; }
-  if s == MaStatus.bad_signature { return "bad_signature"; }
-  if s == MaStatus.self_review { return "self_review"; }
-  if s == MaStatus.bad_digest { return "bad_digest"; }
-  if s == MaStatus.bad_size { return "bad_size"; }
-  if s == MaStatus.not_class_e { return "not_class_e"; }
-  if s == MaStatus.conformance_failed { return "conformance_failed"; }
-  if s == MaStatus.replay_failed { return "replay_failed"; }
-  if s == MaStatus.tamper_not_refused { return "tamper_not_refused"; }
-  return "insufficient_lift";
+MA_STATUS_NAMES :: [22] string.[
+  "admitted", "bad_signature", "self_review", "bad_digest", "bad_size",
+  "not_class_e", "conformance_failed", "replay_failed", "tamper_not_refused",
+  "insufficient_lift", "bad_class", "bad_module_id", "bad_trunk_pin",
+  "bad_bpe_pin", "bad_exposure_seal", "bad_license", "teacher_fence_failed",
+  "nullspace_exceeded", "calibration_failed", "quarantine_failed",
+  "bleed_detected", "revoked"
+];
+
+ma_status_code_name :: (code: int) -> string #export_c #effects(all) {
+  if code < 0 { return "unknown"; }
+  if code >= 22 { return "unknown"; }
+  names := MA_STATUS_NAMES;
+  return names[code];
+}
+
+ma_status_name :: (s: MaStatus) -> string #export_c #effects(all) {
+  return ma_status_code_name(cast(int) s);
 }
 
 // Fail-closed third-party compiled module admission check.
@@ -116,6 +137,139 @@ ma_admit_three_leg_royalty :: (
     return ES_REFUSE_BAD_INPUT;
   }
   return ma_admit_author_payout(sub, pol, st, author_sat, utc_day, already_paid);
+}
+
+// ============================================================================
+// MM-06 (`openagents#15010`): 3-Class Modular Author Submission & Payout Gate
+// ============================================================================
+
+MaModularSubmission :: struct {
+  sig_ok: bool;
+  author_key: int;
+  reviewer_key: int;
+  module_id: string;
+  spec: MvModularSpec;
+  computed_weight_sha256: string;
+  actual_blob_bytes: int;
+  expected_trunk_sha256: string;
+  expected_bpe_sha256: string;
+  tamper_refused_ok: bool;
+  revoked_module_id: string;
+  revoked_weight_sha256: string;
+}
+
+ma_id_first_ok :: (c: u8) -> bool #effects(all) {
+  if c >= 'a' && c <= 'z' { return true; }
+  if c >= '0' && c <= '9' { return true; }
+  return false;
+}
+
+ma_id_rest_ok :: (c: u8) -> bool #effects(all) {
+  if ma_id_first_ok(c) { return true; }
+  if c == '.' { return true; }
+  if c == '_' { return true; }
+  if c == '-' { return true; }
+  if c == ':' { return true; }
+  return false;
+}
+
+MA_SECRET_PREFIXES :: [6] string.["lnbc", "lntb", "lnsb", "nsec1", "xprv", "tprv"];
+
+ma_has_secret_prefix :: (s: string) -> bool #effects(all) {
+  prefs := MA_SECRET_PREFIXES;
+  for p: prefs {
+    if s.count >= p.count && s[0..<p.count] == p { return true; }
+  }
+  return false;
+}
+
+ma_module_id_ok :: (s: string) -> bool #export_c #effects(all) {
+  if s.count < 1 { return false; }
+  if s.count > MA_MODULAR_ID_MAX { return false; }
+  if !ma_id_first_ok(s[0]) { return false; }
+  for c: s {
+    if !ma_id_rest_ok(c) { return false; }
+  }
+  if ma_has_secret_prefix(s) { return false; }
+  return true;
+}
+
+MA_POLICY_MAP :: [16] MaStatus.[
+  MaStatus.admitted,
+  MaStatus.bad_class,
+  MaStatus.bad_size,
+  MaStatus.bad_digest,
+  MaStatus.bad_trunk_pin,
+  MaStatus.bad_bpe_pin,
+  MaStatus.bad_exposure_seal,
+  MaStatus.bad_license,
+  MaStatus.teacher_fence_failed,
+  MaStatus.conformance_failed,
+  MaStatus.replay_failed,
+  MaStatus.nullspace_exceeded,
+  MaStatus.calibration_failed,
+  MaStatus.quarantine_failed,
+  MaStatus.bleed_detected,
+  MaStatus.insufficient_lift
+];
+
+ma_from_modular_policy_code :: (code: int) -> MaStatus #export_c #effects(all) {
+  if code < 0 { return MaStatus.bad_class; }
+  if code >= 16 { return MaStatus.bad_class; }
+  mapped := MA_POLICY_MAP;
+  return mapped[code];
+}
+
+ma_from_modular_policy :: (st: MvModularStatus) -> MaStatus #export_c #effects(all) {
+  return ma_from_modular_policy_code(cast(int) st);
+}
+
+ma_admit_modular_submission :: (sub: MaModularSubmission) -> MaStatus #export_c #effects(all) {
+  if !sub.sig_ok { return MaStatus.bad_signature; }
+  if sub.author_key == 0 { return MaStatus.self_review; }
+  if sub.reviewer_key == 0 { return MaStatus.self_review; }
+  if sub.author_key == sub.reviewer_key { return MaStatus.self_review; }
+  if !ma_module_id_ok(sub.module_id) { return MaStatus.bad_module_id; }
+  pst := mv_admit_modular_spec(sub.spec);
+  if pst != MvModularStatus.ok { return ma_from_modular_policy(pst); }
+  if sub.revoked_module_id == sub.module_id { return MaStatus.revoked; }
+  if mv_hex64_eq(sub.spec.weight_sha256, sub.revoked_weight_sha256) { return MaStatus.revoked; }
+  if sub.actual_blob_bytes != sub.spec.weight_bytes { return MaStatus.bad_size; }
+  if !mv_hex64_eq(sub.spec.weight_sha256, sub.computed_weight_sha256) { return MaStatus.bad_digest; }
+  if !sub.tamper_refused_ok { return MaStatus.tamper_not_refused; }
+  if sub.spec.module_class == MvModularClass.calibrated_cartridge {
+    if !mv_hex64_eq(sub.spec.parent_trunk_sha256, sub.expected_trunk_sha256) { return MaStatus.bad_trunk_pin; }
+    if !mv_hex64_eq(sub.spec.bpe_sha256, sub.expected_bpe_sha256) { return MaStatus.bad_bpe_pin; }
+  }
+  if sub.spec.module_class == MvModularClass.memory_engram {
+    if !mv_hex64_eq(sub.spec.bpe_sha256, sub.expected_bpe_sha256) { return MaStatus.bad_bpe_pin; }
+  }
+  return MaStatus.admitted;
+}
+
+ma_payout_bounds_ok :: (pol: EsPolicy, st: EsPeriodState) -> bool #effects(all) {
+  if st.utc_day < 0 { return false; }
+  if st.pubkey_spent_sat < 0 { return false; }
+  if st.pubkey_spent_sat > ES_MAX_SAT { return false; }
+  if st.global_spent_sat < 0 { return false; }
+  if st.global_spent_sat > ES_MAX_SAT { return false; }
+  if pol.per_payout_cap_sat < 0 { return false; }
+  if pol.per_payout_cap_sat > ES_MAX_SAT { return false; }
+  if pol.per_pubkey_daily_cap_sat < 0 { return false; }
+  if pol.per_pubkey_daily_cap_sat > ES_MAX_SAT { return false; }
+  if pol.global_daily_cap_sat < 0 { return false; }
+  if pol.global_daily_cap_sat > ES_MAX_SAT { return false; }
+  return true;
+}
+
+ma_admit_modular_author_payout :: (
+  sub: MaModularSubmission, pol: EsPolicy, st: EsPeriodState,
+  amount_sat: int, utc_day: int, already_paid: bool
+) -> int #export_c #effects(all) {
+  if !ma_payout_bounds_ok(pol, st) { return ES_REFUSE_BAD_INPUT; }
+  if ma_admit_modular_submission(sub) != MaStatus.admitted { return ES_WITHHOLD_FAILED; }
+  req := ma_build_payout_request(amount_sat, utc_day, already_paid);
+  return es_admit_payout(pol, st, req);
 }
 
 #test "module-author: #authority third-party Class-E admission & payout gate (#13955)" {
@@ -194,4 +348,135 @@ ma_admit_three_leg_royalty :: (
   #assert ma_admit_three_leg_royalty(good, pol, st, 11, 22, 750, 200, 51, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
   #assert ma_admit_three_leg_royalty(good, pol, st, 11, 22, 750, 200, 50, 500, 20778, true) == ES_REFUSE_DUPLICATE;
   #assert ma_admit_three_leg_royalty(b_lift, pol, st, 11, 22, 750, 200, 50, 500, 20778, false) == ES_WITHHOLD_FAILED;
+}
+
+#test "module-author: MM-06 3-class modular submission, host pin, revocation & payout gate (#15010)" {
+  #assert ma_status_name(MaStatus.bad_class) == "bad_class";
+  #assert ma_status_name(MaStatus.bad_module_id) == "bad_module_id";
+  #assert ma_status_name(MaStatus.bad_trunk_pin) == "bad_trunk_pin";
+  #assert ma_status_name(MaStatus.bad_bpe_pin) == "bad_bpe_pin";
+  #assert ma_status_name(MaStatus.bad_exposure_seal) == "bad_exposure_seal";
+  #assert ma_status_name(MaStatus.bad_license) == "bad_license";
+  #assert ma_status_name(MaStatus.teacher_fence_failed) == "teacher_fence_failed";
+  #assert ma_status_name(MaStatus.nullspace_exceeded) == "nullspace_exceeded";
+  #assert ma_status_name(MaStatus.calibration_failed) == "calibration_failed";
+  #assert ma_status_name(MaStatus.quarantine_failed) == "quarantine_failed";
+  #assert ma_status_name(MaStatus.bleed_detected) == "bleed_detected";
+  #assert ma_status_name(MaStatus.revoked) == "revoked";
+  #assert ma_status_code_name(-1) == "unknown" && ma_status_code_name(0) == "admitted" && ma_status_code_name(21) == "revoked" && ma_status_code_name(22) == "unknown";
+  #assert ma_from_modular_policy_code(-1) == MaStatus.bad_class && ma_from_modular_policy_code(0) == MaStatus.admitted && ma_from_modular_policy_code(15) == MaStatus.insufficient_lift && ma_from_modular_policy_code(16) == MaStatus.bad_class;
+
+  #assert ma_from_modular_policy(MvModularStatus.ok) == MaStatus.admitted;
+  #assert ma_from_modular_policy(MvModularStatus.bad_class) == MaStatus.bad_class;
+  #assert ma_from_modular_policy(MvModularStatus.bad_size) == MaStatus.bad_size;
+  #assert ma_from_modular_policy(MvModularStatus.bad_digest) == MaStatus.bad_digest;
+  #assert ma_from_modular_policy(MvModularStatus.bad_trunk_pin) == MaStatus.bad_trunk_pin;
+  #assert ma_from_modular_policy(MvModularStatus.bad_bpe_pin) == MaStatus.bad_bpe_pin;
+  #assert ma_from_modular_policy(MvModularStatus.bad_exposure_seal) == MaStatus.bad_exposure_seal;
+  #assert ma_from_modular_policy(MvModularStatus.bad_license) == MaStatus.bad_license;
+  #assert ma_from_modular_policy(MvModularStatus.teacher_fence_failed) == MaStatus.teacher_fence_failed;
+  #assert ma_from_modular_policy(MvModularStatus.conformance_failed) == MaStatus.conformance_failed;
+  #assert ma_from_modular_policy(MvModularStatus.replay_failed) == MaStatus.replay_failed;
+  #assert ma_from_modular_policy(MvModularStatus.nullspace_exceeded) == MaStatus.nullspace_exceeded;
+  #assert ma_from_modular_policy(MvModularStatus.calibration_failed) == MaStatus.calibration_failed;
+  #assert ma_from_modular_policy(MvModularStatus.quarantine_failed) == MaStatus.quarantine_failed;
+  #assert ma_from_modular_policy(MvModularStatus.bleed_detected) == MaStatus.bleed_detected;
+  #assert ma_from_modular_policy(MvModularStatus.insufficient_lift) == MaStatus.insufficient_lift;
+
+  // Module ID boundaries: first char, rest chars, 1..64 length, and secret prefixes
+  #assert !ma_module_id_ok("") && ma_module_id_ok("a") && ma_module_id_ok("z") && ma_module_id_ok("0") && ma_module_id_ok("9");
+  #assert !ma_module_id_ok("`a") && !ma_module_id_ok("{a") && !ma_module_id_ok("/a") && !ma_module_id_ok(":a") && !ma_module_id_ok(".abc");
+  #assert ma_module_id_ok("a.b_c-d:9") && !ma_module_id_ok("a/b") && !ma_module_id_ok("a;b") && !ma_module_id_ok("a,b");
+  id64 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  id65 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  #assert ma_module_id_ok(id64) && !ma_module_id_ok(id65);
+  #assert ma_module_id_ok("lnb") && !ma_module_id_ok("lnbc") && !ma_module_id_ok("lntb") && !ma_module_id_ok("lnsb");
+  #assert ma_module_id_ok("nsec") && !ma_module_id_ok("nsec1") && !ma_module_id_ok("xprv") && !ma_module_id_ok("tprv");
+
+  h1 := "1111111111111111111111111111111111111111111111111111111111111111";
+  h2 := "2222222222222222222222222222222222222222222222222222222222222222";
+  h3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  h4 := "4444444444444444444444444444444444444444444444444444444444444444";
+
+  // Class-E modular submission (+ author_key/reviewer_key == 1, -1 boundaries)
+  se := MaModularSubmission.{
+    sig_ok = true, author_key = 1, reviewer_key = 2, module_id = "oa.wasm.conservation-check.v1",
+    spec = MvModularSpec.{
+      module_class = MvModularClass.exact, weight_bytes = 7632, weight_sha256 = h1,
+      license_spdx = "Apache-2.0", compiler_hash = h2, conformance_passed = 22,
+      conformance_total = 22, replay_verified = true
+    },
+    computed_weight_sha256 = h1, actual_blob_bytes = 7632, tamper_refused_ok = true
+  };
+  #assert ma_admit_modular_submission(se) == MaStatus.admitted;
+  se_swap := se; se_swap.author_key = -1; se_swap.reviewer_key = 1;
+  #assert ma_admit_modular_submission(se_swap) == MaStatus.admitted;
+  se_neg := se; se_neg.author_key = 2; se_neg.reviewer_key = -1;
+  #assert ma_admit_modular_submission(se_neg) == MaStatus.admitted;
+
+  b := se; b.sig_ok = false; #assert ma_admit_modular_submission(b) == MaStatus.bad_signature;
+  b = se; b.author_key = 0; #assert ma_admit_modular_submission(b) == MaStatus.self_review;
+  b = se; b.reviewer_key = 0; #assert ma_admit_modular_submission(b) == MaStatus.self_review;
+  b = se; b.reviewer_key = 1; #assert ma_admit_modular_submission(b) == MaStatus.self_review;
+  b = se; b.module_id = ""; #assert ma_admit_modular_submission(b) == MaStatus.bad_module_id;
+  b = se; b.spec.module_class = MvModularClass.unspecified; #assert ma_admit_modular_submission(b) == MaStatus.bad_class;
+  b = se; b.revoked_module_id = se.module_id; #assert ma_admit_modular_submission(b) == MaStatus.revoked;
+  b = se; b.revoked_weight_sha256 = h1; #assert ma_admit_modular_submission(b) == MaStatus.revoked;
+  b = se; b.actual_blob_bytes = 7631; #assert ma_admit_modular_submission(b) == MaStatus.bad_size;
+  b = se; b.computed_weight_sha256 = h2; #assert ma_admit_modular_submission(b) == MaStatus.bad_digest;
+  b = se; b.tamper_refused_ok = false; #assert ma_admit_modular_submission(b) == MaStatus.tamper_not_refused;
+
+  // Class-C ZCT1 modular submission + host trunk/BPE pin checks
+  sc := MaModularSubmission.{
+    sig_ok = true, author_key = 10, reviewer_key = 20, module_id = "oa.zealot.select.v1",
+    spec = MvModularSpec.{
+      module_class = MvModularClass.calibrated_cartridge, weight_bytes = 4194304,
+      weight_sha256 = h1, parent_trunk_sha256 = h2, bpe_sha256 = h3, exposure_ledger_sha256 = h4,
+      license_spdx = "Apache-2.0", teacher_fence_clean = true,
+      nullspace_resid_ppb = 40, ece_bps = 85, loco_ci95_lower_bps = 120,
+      restraint_spurious = 0, retained_drop_bps = 0, high_effort_ro_bps = 1800
+    },
+    computed_weight_sha256 = h1, actual_blob_bytes = 4194304,
+    expected_trunk_sha256 = h2, expected_bpe_sha256 = h3, tamper_refused_ok = true
+  };
+  #assert ma_admit_modular_submission(sc) == MaStatus.admitted;
+  bc := sc; bc.expected_trunk_sha256 = h4; #assert ma_admit_modular_submission(bc) == MaStatus.bad_trunk_pin;
+  bc = sc; bc.expected_bpe_sha256 = h4; #assert ma_admit_modular_submission(bc) == MaStatus.bad_bpe_pin;
+
+  // Class-M ZEG1 modular submission (up to 64 MiB) + host BPE pin & payout gate
+  sm := MaModularSubmission.{
+    sig_ok = true, author_key = 10, reviewer_key = 20, module_id = "oa.engram.workspace.v1",
+    spec = MvModularSpec.{
+      module_class = MvModularClass.memory_engram, weight_bytes = MA_MAX_ENGRAM_BYTES,
+      weight_sha256 = h1, bpe_sha256 = h3, exposure_ledger_sha256 = h4,
+      license_spdx = "MIT", cross_cand_bleed_ppb = 0, recall_or_bpb_lift_bps = 95
+    },
+    computed_weight_sha256 = h1, actual_blob_bytes = MA_MAX_ENGRAM_BYTES,
+    expected_bpe_sha256 = h3, tamper_refused_ok = true
+  };
+  #assert ma_admit_modular_submission(sm) == MaStatus.admitted;
+  bm := sm; bm.expected_bpe_sha256 = h2; #assert ma_admit_modular_submission(bm) == MaStatus.bad_bpe_pin;
+
+  pol := EsPolicy.{owner_armed = true, per_payout_cap_sat = 1000, per_pubkey_daily_cap_sat = 5000, global_daily_cap_sat = 20000};
+  st := EsPeriodState.{utc_day = 20778, global_spent_sat = 0, pubkey_spent_sat = 0};
+  #assert ma_admit_modular_author_payout(sc, pol, st, 500, 20778, false) == ES_RELEASE;
+  #assert ma_admit_modular_author_payout(sc, pol, st, 500, 20778, true) == ES_REFUSE_DUPLICATE;
+  #assert ma_admit_modular_author_payout(bm, pol, st, 500, 20778, false) == ES_WITHHOLD_FAILED;
+
+  // F4: s64 daily spend & policy cap overflow / negative guards
+  uncapped := EsPolicy.{owner_armed = true};
+  #assert ma_admit_modular_author_payout(sc, uncapped, EsPeriodState.{utc_day = 0, global_spent_sat = ES_MAX_SAT, pubkey_spent_sat = ES_MAX_SAT}, 500, 20778, false) == ES_RELEASE;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, per_payout_cap_sat = ES_MAX_SAT, per_pubkey_daily_cap_sat = ES_MAX_SAT, global_daily_cap_sat = ES_MAX_SAT}, st, 500, 20778, false) == ES_RELEASE;
+  #assert ma_admit_modular_author_payout(sc, pol, EsPeriodState.{utc_day = -1}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, pol, EsPeriodState.{utc_day = 20778, pubkey_spent_sat = -1}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, uncapped, EsPeriodState.{utc_day = 20778, pubkey_spent_sat = ES_MAX_SAT + 1}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, pol, EsPeriodState.{utc_day = 20778, pubkey_spent_sat = 9223372036854775807}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, pol, EsPeriodState.{utc_day = 20778, global_spent_sat = -1}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, uncapped, EsPeriodState.{utc_day = 20778, global_spent_sat = ES_MAX_SAT + 1}, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, per_payout_cap_sat = -1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, per_payout_cap_sat = ES_MAX_SAT + 1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, per_pubkey_daily_cap_sat = -1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, per_pubkey_daily_cap_sat = ES_MAX_SAT + 1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, global_daily_cap_sat = -1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
+  #assert ma_admit_modular_author_payout(sc, EsPolicy.{owner_armed = true, global_daily_cap_sat = ES_MAX_SAT + 1}, st, 500, 20778, false) == ES_REFUSE_BAD_INPUT;
 }

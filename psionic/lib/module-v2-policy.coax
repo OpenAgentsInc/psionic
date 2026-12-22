@@ -82,6 +82,167 @@ mv_admit_link :: (
   return MvStatus.ok;
 }
 
+// ============================================================================
+// MM-06 (`openagents#15010`): 3-Class Modular Registry Policy (`Class-E/C/M`)
+// ============================================================================
+
+MV_MODULAR_MIN_CONFORMANCE     :: 20;
+MV_MODULAR_MAX_EXACT_BYTES     :: 16777216;
+MV_MODULAR_MAX_CARTRIDGE_BYTES :: 16777216;
+MV_MODULAR_MAX_ENGRAM_BYTES    :: 67108864;
+MV_MODULAR_MAX_NULLSPACE_PPB   :: 100;
+MV_MODULAR_MAX_ECE_BPS         :: 150;
+MV_MODULAR_MAX_HIGH_EFFORT_BPS :: 2500;
+MV_MODULAR_MAX_SAFE_INT        :: 9007199254740991;
+
+MvModularClass :: enum u8 {
+  unspecified;
+  exact;
+  calibrated_cartridge;
+  memory_engram;
+}
+
+MvModularStatus :: enum u8 {
+  ok;
+  bad_class;
+  bad_size;
+  bad_digest;
+  bad_trunk_pin;
+  bad_bpe_pin;
+  bad_exposure_seal;
+  bad_license;
+  teacher_fence_failed;
+  conformance_failed;
+  replay_failed;
+  nullspace_exceeded;
+  calibration_failed;
+  quarantine_failed;
+  bleed_detected;
+  insufficient_lift;
+}
+
+MvModularSpec :: struct {
+  module_class: MvModularClass;
+  weight_bytes: int;
+  weight_sha256: string;
+  license_spdx: string;
+  compiler_hash: string;
+  conformance_passed: int;
+  conformance_total: int;
+  replay_verified: bool;
+  parent_trunk_sha256: string;
+  bpe_sha256: string;
+  exposure_ledger_sha256: string;
+  teacher_fence_clean: bool;
+  nullspace_resid_ppb: int;
+  ece_bps: int;
+  loco_ci95_lower_bps: int;
+  restraint_spurious: int;
+  retained_drop_bps: int;
+  high_effort_ro_bps: int;
+  cross_cand_bleed_ppb: int;
+  recall_or_bpb_lift_bps: int;
+}
+
+mv_modular_class_name :: (c: MvModularClass) -> string #export_c #effects(all) {
+  if c == MvModularClass.exact { return "exact"; }
+  if c == MvModularClass.calibrated_cartridge { return "calibrated_cartridge"; }
+  if c == MvModularClass.memory_engram { return "memory_engram"; }
+  return "unspecified";
+}
+
+mv_modular_class_parse :: (s: string) -> MvModularClass #export_c #effects(all) {
+  if s == "exact" { return MvModularClass.exact; }
+  if s == "calibrated_cartridge" { return MvModularClass.calibrated_cartridge; }
+  if s == "memory_engram" { return MvModularClass.memory_engram; }
+  return MvModularClass.unspecified;
+}
+
+MV_MODULAR_STATUS_NAMES :: [16] string.[
+  "ok", "bad_class", "bad_size", "bad_digest", "bad_trunk_pin",
+  "bad_bpe_pin", "bad_exposure_seal", "bad_license", "teacher_fence_failed",
+  "conformance_failed", "replay_failed", "nullspace_exceeded",
+  "calibration_failed", "quarantine_failed", "bleed_detected", "insufficient_lift"
+];
+
+mv_modular_status_code_name :: (code: int) -> string #export_c #effects(all) {
+  if code < 0 { return "unknown"; }
+  if code >= 16 { return "unknown"; }
+  names := MV_MODULAR_STATUS_NAMES;
+  return names[code];
+}
+
+mv_modular_status_name :: (s: MvModularStatus) -> string #export_c #effects(all) {
+  return mv_modular_status_code_name(cast(int) s);
+}
+
+mv_hex64_valid :: (s: string) -> bool #export_c #effects(all) {
+  return mv_hex64_eq(s, s);
+}
+
+mv_hex64_nonzero :: (s: string) -> bool #export_c #effects(all) {
+  if !mv_hex64_valid(s) { return false; }
+  for i: 0..<64 {
+    if s[i] != '0' { return true; }
+  }
+  return false;
+}
+
+mv_spdx_permissive_ok :: (spdx: string) -> bool #export_c #effects(all) {
+  if spdx == "Apache-2.0" { return true; }
+  if spdx == "MIT" { return true; }
+  return false;
+}
+
+mv_admit_modular_spec :: (spec: MvModularSpec) -> MvModularStatus #export_c #effects(all) {
+  if spec.module_class == MvModularClass.exact {
+    if spec.weight_bytes < 1 { return MvModularStatus.bad_size; }
+    if spec.weight_bytes > MV_MODULAR_MAX_EXACT_BYTES { return MvModularStatus.bad_size; }
+    if !mv_hex64_nonzero(spec.weight_sha256) { return MvModularStatus.bad_digest; }
+    if !mv_hex64_nonzero(spec.compiler_hash) { return MvModularStatus.bad_digest; }
+    if !mv_spdx_permissive_ok(spec.license_spdx) { return MvModularStatus.bad_license; }
+    if spec.conformance_total < MV_MODULAR_MIN_CONFORMANCE { return MvModularStatus.conformance_failed; }
+    if spec.conformance_total > MV_MODULAR_MAX_SAFE_INT { return MvModularStatus.conformance_failed; }
+    if spec.conformance_passed != spec.conformance_total { return MvModularStatus.conformance_failed; }
+    if !spec.replay_verified { return MvModularStatus.replay_failed; }
+    return MvModularStatus.ok;
+  }
+  if spec.module_class == MvModularClass.calibrated_cartridge {
+    if spec.weight_bytes < 1 { return MvModularStatus.bad_size; }
+    if spec.weight_bytes > MV_MODULAR_MAX_CARTRIDGE_BYTES { return MvModularStatus.bad_size; }
+    if !mv_hex64_nonzero(spec.weight_sha256) { return MvModularStatus.bad_digest; }
+    if !mv_hex64_nonzero(spec.parent_trunk_sha256) { return MvModularStatus.bad_trunk_pin; }
+    if !mv_hex64_nonzero(spec.bpe_sha256) { return MvModularStatus.bad_bpe_pin; }
+    if !mv_hex64_nonzero(spec.exposure_ledger_sha256) { return MvModularStatus.bad_exposure_seal; }
+    if !mv_spdx_permissive_ok(spec.license_spdx) { return MvModularStatus.bad_license; }
+    if !spec.teacher_fence_clean { return MvModularStatus.teacher_fence_failed; }
+    if spec.nullspace_resid_ppb < 0 { return MvModularStatus.nullspace_exceeded; }
+    if spec.nullspace_resid_ppb > MV_MODULAR_MAX_NULLSPACE_PPB { return MvModularStatus.nullspace_exceeded; }
+    if spec.ece_bps < 0 { return MvModularStatus.calibration_failed; }
+    if spec.ece_bps > MV_MODULAR_MAX_ECE_BPS { return MvModularStatus.calibration_failed; }
+    if spec.loco_ci95_lower_bps < 1 { return MvModularStatus.insufficient_lift; }
+    if spec.loco_ci95_lower_bps > MV_MODULAR_MAX_SAFE_INT { return MvModularStatus.insufficient_lift; }
+    if spec.restraint_spurious != 0 { return MvModularStatus.quarantine_failed; }
+    if spec.retained_drop_bps != 0 { return MvModularStatus.quarantine_failed; }
+    if spec.high_effort_ro_bps < 0 { return MvModularStatus.quarantine_failed; }
+    if spec.high_effort_ro_bps > MV_MODULAR_MAX_HIGH_EFFORT_BPS { return MvModularStatus.quarantine_failed; }
+    return MvModularStatus.ok;
+  }
+  if spec.module_class == MvModularClass.memory_engram {
+    if spec.weight_bytes < 1 { return MvModularStatus.bad_size; }
+    if spec.weight_bytes > MV_MODULAR_MAX_ENGRAM_BYTES { return MvModularStatus.bad_size; }
+    if !mv_hex64_nonzero(spec.weight_sha256) { return MvModularStatus.bad_digest; }
+    if !mv_hex64_nonzero(spec.bpe_sha256) { return MvModularStatus.bad_bpe_pin; }
+    if !mv_hex64_nonzero(spec.exposure_ledger_sha256) { return MvModularStatus.bad_exposure_seal; }
+    if !mv_spdx_permissive_ok(spec.license_spdx) { return MvModularStatus.bad_license; }
+    if spec.cross_cand_bleed_ppb != 0 { return MvModularStatus.bleed_detected; }
+    if spec.recall_or_bpb_lift_bps < 1 { return MvModularStatus.insufficient_lift; }
+    if spec.recall_or_bpb_lift_bps > MV_MODULAR_MAX_SAFE_INT { return MvModularStatus.insufficient_lift; }
+    return MvModularStatus.ok;
+  }
+  return MvModularStatus.bad_class;
+}
+
 #test "module-v2-policy: label propagation, digest admission, and scaled link admission (#13917)" {
   E := MvLabel.exact;
   D := MvLabel.tests;
@@ -148,4 +309,127 @@ mv_admit_link :: (
   #assert mv_admit_link(3, 2, w[..], 80, 80, 160, 20, 20, 41, -1, 0, 7) == MvStatus.capacity;
   #assert mv_admit_link(3, 2, w[..], 80, 80, 160, 20, 20, 41, 0, -1, 7) == MvStatus.capacity;
   #assert mv_admit_link(3, 2, w[..], 80, 80, 160, 20, 20, 41, 3, 4, 7) == MvStatus.capacity;
+}
+
+#test "module-v2-policy: MM-06 3-class modular policy gates and exact boundaries (#15010)" {
+  #assert mv_modular_class_name(MvModularClass.unspecified) == "unspecified";
+  #assert mv_modular_class_name(MvModularClass.exact) == "exact";
+  #assert mv_modular_class_name(MvModularClass.calibrated_cartridge) == "calibrated_cartridge";
+  #assert mv_modular_class_name(MvModularClass.memory_engram) == "memory_engram";
+  #assert mv_modular_class_parse("exact") == MvModularClass.exact;
+  #assert mv_modular_class_parse("calibrated_cartridge") == MvModularClass.calibrated_cartridge;
+  #assert mv_modular_class_parse("memory_engram") == MvModularClass.memory_engram;
+  #assert mv_modular_class_parse("unknown") == MvModularClass.unspecified;
+  #assert mv_modular_class_parse("") == MvModularClass.unspecified;
+
+  #assert mv_modular_status_name(MvModularStatus.ok) == "ok";
+  #assert mv_modular_status_name(MvModularStatus.bad_class) == "bad_class";
+  #assert mv_modular_status_name(MvModularStatus.bad_size) == "bad_size";
+  #assert mv_modular_status_name(MvModularStatus.bad_digest) == "bad_digest";
+  #assert mv_modular_status_name(MvModularStatus.bad_trunk_pin) == "bad_trunk_pin";
+  #assert mv_modular_status_name(MvModularStatus.bad_bpe_pin) == "bad_bpe_pin";
+  #assert mv_modular_status_name(MvModularStatus.bad_exposure_seal) == "bad_exposure_seal";
+  #assert mv_modular_status_name(MvModularStatus.bad_license) == "bad_license";
+  #assert mv_modular_status_name(MvModularStatus.teacher_fence_failed) == "teacher_fence_failed";
+  #assert mv_modular_status_name(MvModularStatus.conformance_failed) == "conformance_failed";
+  #assert mv_modular_status_name(MvModularStatus.replay_failed) == "replay_failed";
+  #assert mv_modular_status_name(MvModularStatus.nullspace_exceeded) == "nullspace_exceeded";
+  #assert mv_modular_status_name(MvModularStatus.calibration_failed) == "calibration_failed";
+  #assert mv_modular_status_name(MvModularStatus.quarantine_failed) == "quarantine_failed";
+  #assert mv_modular_status_name(MvModularStatus.bleed_detected) == "bleed_detected";
+  #assert mv_modular_status_name(MvModularStatus.insufficient_lift) == "insufficient_lift";
+  #assert mv_modular_status_code_name(-1) == "unknown";
+  #assert mv_modular_status_code_name(0) == "ok";
+  #assert mv_modular_status_code_name(15) == "insufficient_lift";
+  #assert mv_modular_status_code_name(16) == "unknown";
+  #assert mv_modular_status_code_name(99) == "unknown";
+
+  z64 := "0000000000000000000000000000000000000000000000000000000000000000";
+  h_hi := "1000000000000000000000000000000000000000000000000000000000000000";
+  h_lo := "0000000000000000000000000000000000000000000000000000000000000001";
+  #assert mv_hex64_valid(z64) && !mv_hex64_valid("abcd") && !mv_hex64_nonzero(z64) && !mv_hex64_nonzero("abcd");
+  #assert mv_hex64_nonzero(h_hi) && mv_hex64_nonzero(h_lo);
+  #assert mv_spdx_permissive_ok("Apache-2.0") && mv_spdx_permissive_ok("MIT");
+  #assert !mv_spdx_permissive_ok("GPL-3.0") && !mv_spdx_permissive_ok("");
+
+  // Unspecified class refused
+  #assert mv_admit_modular_spec(MvModularSpec.{}) == MvModularStatus.bad_class;
+
+  // Class-E (`exact`) exact lower/upper boundaries & refusals
+  ce := MvModularSpec.{
+    module_class = MvModularClass.exact, weight_bytes = 1,
+    weight_sha256 = h_hi, compiler_hash = h_lo, license_spdx = "Apache-2.0",
+    conformance_passed = MV_MODULAR_MIN_CONFORMANCE, conformance_total = MV_MODULAR_MIN_CONFORMANCE,
+    replay_verified = true
+  };
+  #assert mv_admit_modular_spec(ce) == MvModularStatus.ok;
+  ce_max := ce; ce_max.weight_bytes = MV_MODULAR_MAX_EXACT_BYTES; ce_max.license_spdx = "MIT";
+  ce_max.conformance_passed = MV_MODULAR_MAX_SAFE_INT; ce_max.conformance_total = MV_MODULAR_MAX_SAFE_INT;
+  #assert mv_admit_modular_spec(ce_max) == MvModularStatus.ok;
+  x := ce; x.weight_bytes = 0; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = ce; x.weight_bytes = MV_MODULAR_MAX_EXACT_BYTES + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = ce; x.weight_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_digest;
+  x = ce; x.compiler_hash = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_digest;
+  x = ce; x.license_spdx = "GPL-3.0"; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_license;
+  x = ce; x.conformance_passed = 19; x.conformance_total = 19; #assert mv_admit_modular_spec(x) == MvModularStatus.conformance_failed;
+  x = ce; x.conformance_passed = MV_MODULAR_MAX_SAFE_INT + 1; x.conformance_total = MV_MODULAR_MAX_SAFE_INT + 1;
+  #assert mv_admit_modular_spec(x) == MvModularStatus.conformance_failed;
+  x = ce; x.conformance_passed = 19; #assert mv_admit_modular_spec(x) == MvModularStatus.conformance_failed;
+  x = ce; x.conformance_passed = 21; #assert mv_admit_modular_spec(x) == MvModularStatus.conformance_failed;
+  x = ce; x.replay_verified = false; #assert mv_admit_modular_spec(x) == MvModularStatus.replay_failed;
+
+  // Class-C (`calibrated_cartridge` ZCT1) exact lower/upper boundaries & refusals
+  cc := MvModularSpec.{
+    module_class = MvModularClass.calibrated_cartridge, weight_bytes = 1,
+    weight_sha256 = h_hi, parent_trunk_sha256 = h_lo, bpe_sha256 = h_hi, exposure_ledger_sha256 = h_lo,
+    license_spdx = "Apache-2.0", teacher_fence_clean = true,
+    nullspace_resid_ppb = 0, ece_bps = 0, loco_ci95_lower_bps = 1,
+    restraint_spurious = 0, retained_drop_bps = 0, high_effort_ro_bps = 0
+  };
+  #assert mv_admit_modular_spec(cc) == MvModularStatus.ok;
+  cc_max := cc; cc_max.weight_bytes = MV_MODULAR_MAX_CARTRIDGE_BYTES; cc_max.license_spdx = "MIT";
+  cc_max.nullspace_resid_ppb = MV_MODULAR_MAX_NULLSPACE_PPB; cc_max.ece_bps = MV_MODULAR_MAX_ECE_BPS;
+  cc_max.loco_ci95_lower_bps = MV_MODULAR_MAX_SAFE_INT; cc_max.high_effort_ro_bps = MV_MODULAR_MAX_HIGH_EFFORT_BPS;
+  #assert mv_admit_modular_spec(cc_max) == MvModularStatus.ok;
+  x = cc; x.weight_bytes = 0; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = cc; x.weight_bytes = MV_MODULAR_MAX_CARTRIDGE_BYTES + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = cc; x.weight_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_digest;
+  x = cc; x.parent_trunk_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_trunk_pin;
+  x = cc; x.bpe_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_bpe_pin;
+  x = cc; x.exposure_ledger_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_exposure_seal;
+  x = cc; x.license_spdx = "Proprietary"; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_license;
+  x = cc; x.teacher_fence_clean = false; #assert mv_admit_modular_spec(x) == MvModularStatus.teacher_fence_failed;
+  x = cc; x.nullspace_resid_ppb = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.nullspace_exceeded;
+  x = cc; x.nullspace_resid_ppb = MV_MODULAR_MAX_NULLSPACE_PPB + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.nullspace_exceeded;
+  x = cc; x.ece_bps = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.calibration_failed;
+  x = cc; x.ece_bps = MV_MODULAR_MAX_ECE_BPS + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.calibration_failed;
+  x = cc; x.loco_ci95_lower_bps = 0; #assert mv_admit_modular_spec(x) == MvModularStatus.insufficient_lift;
+  x = cc; x.loco_ci95_lower_bps = MV_MODULAR_MAX_SAFE_INT + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.insufficient_lift;
+  x = cc; x.restraint_spurious = 1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+  x = cc; x.restraint_spurious = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+  x = cc; x.retained_drop_bps = 1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+  x = cc; x.retained_drop_bps = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+  x = cc; x.high_effort_ro_bps = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+  x = cc; x.high_effort_ro_bps = MV_MODULAR_MAX_HIGH_EFFORT_BPS + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.quarantine_failed;
+
+  // Class-M (`memory_engram` ZEG1) exact lower/upper boundaries & refusals
+  cm := MvModularSpec.{
+    module_class = MvModularClass.memory_engram, weight_bytes = 1,
+    weight_sha256 = h_hi, bpe_sha256 = h_lo, exposure_ledger_sha256 = h_hi,
+    license_spdx = "MIT", cross_cand_bleed_ppb = 0, recall_or_bpb_lift_bps = 1
+  };
+  #assert mv_admit_modular_spec(cm) == MvModularStatus.ok;
+  cm_max := cm; cm_max.weight_bytes = MV_MODULAR_MAX_ENGRAM_BYTES; cm_max.license_spdx = "Apache-2.0";
+  cm_max.recall_or_bpb_lift_bps = MV_MODULAR_MAX_SAFE_INT;
+  #assert mv_admit_modular_spec(cm_max) == MvModularStatus.ok;
+  x = cm; x.weight_bytes = 0; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = cm; x.weight_bytes = MV_MODULAR_MAX_ENGRAM_BYTES + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_size;
+  x = cm; x.weight_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_digest;
+  x = cm; x.bpe_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_bpe_pin;
+  x = cm; x.exposure_ledger_sha256 = z64; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_exposure_seal;
+  x = cm; x.license_spdx = "AGPL-3.0"; #assert mv_admit_modular_spec(x) == MvModularStatus.bad_license;
+  x = cm; x.cross_cand_bleed_ppb = 1; #assert mv_admit_modular_spec(x) == MvModularStatus.bleed_detected;
+  x = cm; x.cross_cand_bleed_ppb = -1; #assert mv_admit_modular_spec(x) == MvModularStatus.bleed_detected;
+  x = cm; x.recall_or_bpb_lift_bps = 0; #assert mv_admit_modular_spec(x) == MvModularStatus.insufficient_lift;
+  x = cm; x.recall_or_bpb_lift_bps = MV_MODULAR_MAX_SAFE_INT + 1; #assert mv_admit_modular_spec(x) == MvModularStatus.insufficient_lift;
 }

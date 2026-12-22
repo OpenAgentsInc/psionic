@@ -7,12 +7,17 @@
 // SHA-256 weight verification and bit-exact replay admission before installing locally.
 //   coax/bin/coax test psionic/lib/peer/module-registry.coax
 //   coax/bin/coax mutate psionic/lib/peer/module-registry.coax --root-only
-#load "../executor-wire.coax";
 #load "module-author.coax";
+#load "../executor-wire.coax";
+#load "../zealot-cartridge.coax";
+#load "../engram-cartridge.coax";
 #authority;
 
 MR_KIND_MODULE :: 30212;
+MR_KIND_REVOCATION :: 3185;
 MR_TAG_TOPIC :: "oa:module-manifest:v1";
+MR_MODULAR_SCHEMA :: "openagents.executor.modular-manifest.v1";
+MR_MODULAR_VERSION_MAX :: 32;
 
 MrStatus :: enum u8 {
   ok;
@@ -26,15 +31,43 @@ MrStatus :: enum u8 {
   conformance_failed;
   replay_failed;
   capacity;
+  bad_class;
+  bad_btmh;
+  bad_module_id;
+  bad_tags;
+  bad_trunk_pin;
+  bad_bpe_pin;
+  bad_exposure_seal;
+  bad_license;
+  teacher_fence_failed;
+  nullspace_exceeded;
+  calibration_failed;
+  quarantine_failed;
+  bleed_detected;
+  insufficient_lift;
+  revoked;
+  bad_blob;
+}
+
+MR_STATUS_NAMES :: [27] string.[
+  "ok", "bad_kind", "bad_author", "bad_schema", "bad_d_tag",
+  "not_class_e", "bad_size", "digest_mismatch", "conformance_failed",
+  "replay_failed", "capacity", "bad_class", "bad_btmh", "bad_module_id",
+  "bad_tags", "bad_trunk_pin", "bad_bpe_pin", "bad_exposure_seal",
+  "bad_license", "teacher_fence_failed", "nullspace_exceeded",
+  "calibration_failed", "quarantine_failed", "bleed_detected",
+  "insufficient_lift", "revoked", "bad_blob"
+];
+
+mr_status_code_name :: (code: int) -> string #export_c #effects(all) {
+  if code < 0 { return "unknown"; }
+  if code >= 27 { return "unknown"; }
+  names := MR_STATUS_NAMES;
+  return names[code];
 }
 
 mr_status_name :: (s: MrStatus) -> string #export_c #effects(all) {
-  names := [11] string.[
-    "ok", "bad_kind", "bad_author", "bad_schema", "bad_d_tag",
-    "not_class_e", "bad_size", "digest_mismatch", "conformance_failed",
-    "replay_failed", "capacity"
-  ];
-  return names[cast(int) s];
+  return mr_status_code_name(cast(int) s);
 }
 
 // Build canonical NIP-01 tags JSON for a kind 30212 ExwModule manifest:
@@ -134,6 +167,539 @@ mr_contains :: (hay: string, needle: string) -> bool #effects(all) {
 
 mr_query_matches :: (module_id: string, weight_sha256: string, query: string) -> bool #export_c #effects(all) {
   return mr_contains(module_id, query) || mr_contains(weight_sha256, query);
+}
+
+// ============================================================================
+// MM-06 (`openagents#15010`): 3-Class `openagents.executor.modular-manifest.v1`
+// Registry (`kind:30212`), BEP-52 `btmh_sha256`, `ZCT1`/`ZEG1` Blobs & `kind:3185`
+// ============================================================================
+
+MrModularManifest :: struct {
+  module_id: string;
+  version: string;
+  module_class: MvModularClass;
+  license_spdx: string;
+  weight_bytes: int;
+  weight_sha256: string;
+  btmh_sha256: string;
+  compiler_hash: string;
+  conformance_passed: int;
+  conformance_total: int;
+  replay_verified: bool;
+  parent_trunk_sha256: string;
+  bpe_sha256: string;
+  exposure_ledger_sha256: string;
+  teacher_fence_clean: bool;
+  nullspace_resid_ppb: int;
+  ece_bps: int;
+  loco_ci95_lower_bps: int;
+  restraint_spurious: int;
+  retained_drop_bps: int;
+  high_effort_ro_bps: int;
+  cross_cand_bleed_ppb: int;
+  recall_or_bpb_lift_bps: int;
+}
+
+MrRevocation :: struct {
+  kind: int;
+  signer_pubkey: string;
+  module_id: string;
+  weight_sha256: string;
+}
+
+mr_manifest_to_spec :: (m: MrModularManifest) -> MvModularSpec #export_c #effects(all) {
+  return MvModularSpec.{
+    module_class = m.module_class,
+    weight_bytes = m.weight_bytes,
+    weight_sha256 = m.weight_sha256,
+    license_spdx = m.license_spdx,
+    compiler_hash = m.compiler_hash,
+    conformance_passed = m.conformance_passed,
+    conformance_total = m.conformance_total,
+    replay_verified = m.replay_verified,
+    parent_trunk_sha256 = m.parent_trunk_sha256,
+    bpe_sha256 = m.bpe_sha256,
+    exposure_ledger_sha256 = m.exposure_ledger_sha256,
+    teacher_fence_clean = m.teacher_fence_clean,
+    nullspace_resid_ppb = m.nullspace_resid_ppb,
+    ece_bps = m.ece_bps,
+    loco_ci95_lower_bps = m.loco_ci95_lower_bps,
+    restraint_spurious = m.restraint_spurious,
+    retained_drop_bps = m.retained_drop_bps,
+    high_effort_ro_bps = m.high_effort_ro_bps,
+    cross_cand_bleed_ppb = m.cross_cand_bleed_ppb,
+    recall_or_bpb_lift_bps = m.recall_or_bpb_lift_bps
+  };
+}
+
+MR_POLICY_MAP :: [16] MrStatus.[
+  MrStatus.ok,
+  MrStatus.bad_class,
+  MrStatus.bad_size,
+  MrStatus.digest_mismatch,
+  MrStatus.bad_trunk_pin,
+  MrStatus.bad_bpe_pin,
+  MrStatus.bad_exposure_seal,
+  MrStatus.bad_license,
+  MrStatus.teacher_fence_failed,
+  MrStatus.conformance_failed,
+  MrStatus.replay_failed,
+  MrStatus.nullspace_exceeded,
+  MrStatus.calibration_failed,
+  MrStatus.quarantine_failed,
+  MrStatus.bleed_detected,
+  MrStatus.insufficient_lift
+];
+
+mr_from_modular_policy_code :: (code: int) -> MrStatus #export_c #effects(all) {
+  if code < 0 { return MrStatus.bad_class; }
+  if code >= 16 { return MrStatus.bad_class; }
+  mapped := MR_POLICY_MAP;
+  return mapped[code];
+}
+
+mr_from_modular_policy :: (st: MvModularStatus) -> MrStatus #effects(all) {
+  return mr_from_modular_policy_code(cast(int) st);
+}
+
+mr_validate_modular_manifest :: (m: [] MrModularManifest) -> MrStatus #export_c #effects(all) {
+  if m.count < 1 { return MrStatus.bad_schema; }
+  x := m[0];
+  if !ma_module_id_ok(x.module_id) { return MrStatus.bad_module_id; }
+  if exw_check_id(x.version, MR_MODULAR_VERSION_MAX) != ExwErr.ok { return MrStatus.bad_schema; }
+  if !mv_hex64_nonzero(x.btmh_sha256) { return MrStatus.bad_btmh; }
+  return mr_from_modular_policy(mv_admit_modular_spec(mr_manifest_to_spec(x)));
+}
+
+mr_write_modular_manifest :: (m: [] MrModularManifest, out: [] u8) -> ExwOut #export_c #effects(all) {
+  if mr_validate_modular_manifest(m) != MrStatus.ok { return ExwOut.{err = ExwErr.invariant}; }
+  x := m[0];
+  c := x.module_class;
+  o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
+  if c != MvModularClass.exact {
+    jo_key(o[..], "bpe_sha256"); jo_str(o[..], x.bpe_sha256);
+  }
+  jo_key(o[..], "btmh_sha256"); jo_str(o[..], x.btmh_sha256);
+  if c == MvModularClass.exact {
+    jo_key(o[..], "compiler_hash"); jo_str(o[..], x.compiler_hash);
+    jo_key(o[..], "conformance_passed"); jo_int(o[..], x.conformance_passed);
+    jo_key(o[..], "conformance_total"); jo_int(o[..], x.conformance_total);
+  } else if c == MvModularClass.calibrated_cartridge {
+    jo_key(o[..], "ece_bps"); jo_int(o[..], x.ece_bps);
+    jo_key(o[..], "exposure_ledger_sha256"); jo_str(o[..], x.exposure_ledger_sha256);
+    jo_key(o[..], "high_effort_ro_bps"); jo_int(o[..], x.high_effort_ro_bps);
+  } else {
+    jo_key(o[..], "cross_cand_bleed_ppb"); jo_int(o[..], 0);
+    jo_key(o[..], "exposure_ledger_sha256"); jo_str(o[..], x.exposure_ledger_sha256);
+  }
+  jo_key(o[..], "license_spdx"); jo_str(o[..], x.license_spdx);
+  if c == MvModularClass.calibrated_cartridge {
+    jo_key(o[..], "loco_ci95_lower_bps"); jo_int(o[..], x.loco_ci95_lower_bps);
+  }
+  jo_key(o[..], "module_class"); jo_str(o[..], mv_modular_class_name(c));
+  jo_key(o[..], "module_id"); jo_str(o[..], x.module_id);
+  if c == MvModularClass.exact {
+    jo_key(o[..], "replay_verified"); jo_bool(o[..], true);
+  } else if c == MvModularClass.calibrated_cartridge {
+    jo_key(o[..], "nullspace_resid_ppb"); jo_int(o[..], x.nullspace_resid_ppb);
+    jo_key(o[..], "parent_trunk_sha256"); jo_str(o[..], x.parent_trunk_sha256);
+    jo_key(o[..], "restraint_spurious"); jo_int(o[..], 0);
+    jo_key(o[..], "retained_drop_bps"); jo_int(o[..], 0);
+  } else {
+    jo_key(o[..], "recall_or_bpb_lift_bps"); jo_int(o[..], x.recall_or_bpb_lift_bps);
+  }
+  jo_key(o[..], "schema"); jo_str(o[..], MR_MODULAR_SCHEMA);
+  if c == MvModularClass.calibrated_cartridge {
+    jo_key(o[..], "teacher_fence_clean"); jo_bool(o[..], true);
+  }
+  jo_key(o[..], "version"); jo_str(o[..], x.version);
+  jo_key(o[..], "weight_bytes"); jo_int(o[..], x.weight_bytes);
+  jo_key(o[..], "weight_sha256"); jo_str(o[..], x.weight_sha256);
+  jo_end(o[..]);
+  return exw_finish(o[..]);
+}
+
+mr_build_modular_tags :: (m: [] MrModularManifest, out: [] u8) -> int #export_c #effects(all) {
+  if mr_validate_modular_manifest(m) != MrStatus.ok { return -1; }
+  x := m[0];
+  cname := mv_modular_class_name(x.module_class);
+  o: [1] Jo; jo_start(o[..], out); jo_arr(o[..]);
+  jo_arr(o[..]); jo_str(o[..], "d"); jo_str(o[..], x.module_id); jo_end(o[..]);
+  jo_arr(o[..]); jo_str(o[..], "t"); jo_str(o[..], MR_TAG_TOPIC); jo_end(o[..]);
+  jo_arr(o[..]); jo_str(o[..], "class"); jo_str(o[..], cname); jo_end(o[..]);
+  jo_arr(o[..]); jo_str(o[..], "x"); jo_str(o[..], x.weight_sha256); jo_end(o[..]);
+  jo_arr(o[..]); jo_str(o[..], "btmh"); jo_str(o[..], x.btmh_sha256); jo_end(o[..]);
+  jo_end(o[..]);
+  if o[0].bad { return -1; }
+  return o[0].n;
+}
+
+mr_str_node_eq :: (v: Jv, node: int, want: string) -> bool #effects(all) {
+  sb: [64] u8;
+  sn := js_string(v, node, sb[..]);
+  if sn != want.count { return false; }
+  for j: 0..<want.count {
+    if sb[j] != want[j] { return false; }
+  }
+  return true;
+}
+
+mr_find_unique_tag :: (v: Jv, key: string) -> int #effects(all) {
+  found := -1;
+  n := jv_len(v, 0);
+  for i: 0..<n {
+    row := jv_at(v, 0, i);
+    if jv_kind(v, row) != JV_ARRAY { continue; }
+    if jv_len(v, row) < 2 { continue; }
+    if mr_str_node_eq(v, jv_at(v, row, 0), key) {
+      if found != -1 { return -2; }
+      found = jv_at(v, row, 1);
+    }
+  }
+  return found;
+}
+
+mr_unique_tag_eq :: (v: Jv, key: string, want: string) -> bool #effects(all) {
+  return mr_str_node_eq(v, mr_find_unique_tag(v, key), want);
+}
+
+mr_has_topic_tag :: (v: Jv, topic: string) -> bool #effects(all) {
+  n := jv_len(v, 0);
+  for i: 0..<n {
+    row := jv_at(v, 0, i);
+    if jv_kind(v, row) != JV_ARRAY { continue; }
+    if jv_len(v, row) < 2 { continue; }
+    if mr_str_node_eq(v, jv_at(v, row, 0), "t") {
+      if mr_str_node_eq(v, jv_at(v, row, 1), topic) { return true; }
+    }
+  }
+  return false;
+}
+
+mr_parse_class_node :: (v: Jv, node: int) -> MvModularClass #effects(all) {
+  if mr_str_node_eq(v, node, "exact") { return MvModularClass.exact; }
+  if mr_str_node_eq(v, node, "calibrated_cartridge") { return MvModularClass.calibrated_cartridge; }
+  if mr_str_node_eq(v, node, "memory_engram") { return MvModularClass.memory_engram; }
+  return MvModularClass.unspecified;
+}
+
+mr_read_int_checked :: (v: Jv, key: string, ok: [] bool) -> int #effects(all) {
+  val := exw_sint(v, 0, key);
+  if val < -EXW_INT_MAX { ok[0] = false; }
+  if val > EXW_INT_MAX { ok[0] = false; }
+  return val;
+}
+
+mr_read_bool_checked :: (v: Jv, key: string, ok: [] bool) -> bool #effects(all) {
+  b := exw_bool(v, 0, key);
+  if !b.ok { ok[0] = false; }
+  return b.val;
+}
+
+mr_read_str_checked :: (v: Jv, key: string, a: [] ExwArena, ok: [] bool) -> string #effects(all) {
+  node := jv_get(v, 0, key);
+  if jv_kind(v, node) != JV_STRING { ok[0] = false; return ""; }
+  return exw_str_node(v, node, a);
+}
+
+MR_KEYS_EXACT :: [12] string.[
+  "btmh_sha256", "compiler_hash", "conformance_passed", "conformance_total",
+  "license_spdx", "module_class", "module_id", "replay_verified",
+  "schema", "version", "weight_bytes", "weight_sha256"
+];
+
+MR_KEYS_CARTRIDGE :: [18] string.[
+  "bpe_sha256", "btmh_sha256", "ece_bps", "exposure_ledger_sha256",
+  "high_effort_ro_bps", "license_spdx", "loco_ci95_lower_bps", "module_class",
+  "module_id", "nullspace_resid_ppb", "parent_trunk_sha256", "restraint_spurious",
+  "retained_drop_bps", "schema", "teacher_fence_clean", "version",
+  "weight_bytes", "weight_sha256"
+];
+
+MR_KEYS_ENGRAM :: [12] string.[
+  "bpe_sha256", "btmh_sha256", "cross_cand_bleed_ppb", "exposure_ledger_sha256",
+  "license_spdx", "module_class", "module_id", "recall_or_bpb_lift_bps",
+  "schema", "version", "weight_bytes", "weight_sha256"
+];
+
+mr_check_class_fields :: (v: Jv, mcls: MvModularClass) -> bool #effects(all) {
+  if mcls == MvModularClass.exact {
+    ke := MR_KEYS_EXACT;
+    return js_fields(v, 0, ke[..]);
+  }
+  if mcls == MvModularClass.calibrated_cartridge {
+    kc := MR_KEYS_CARTRIDGE;
+    return js_fields(v, 0, kc[..]);
+  }
+  km := MR_KEYS_ENGRAM;
+  return js_fields(v, 0, km[..]);
+}
+
+mr_read_modular_manifest :: (
+  kind: int,
+  author_pubkey: string,
+  tags_json: string,
+  content: string,
+  out_mod: [] MrModularManifest,
+  arena: [] u8
+) -> MrStatus #export_c #effects(all) {
+  if kind != MR_KIND_MODULE { return MrStatus.bad_kind; }
+  if !mv_hex64_nonzero(author_pubkey) { return MrStatus.bad_author; }
+  if out_mod.count < 1 { return MrStatus.capacity; }
+  if content.count > EXW_JSON_MAX { return MrStatus.bad_schema; }
+  d: [1] Jv; nodes: [128] JvNode;
+  if !jv_parse(d[..], content, nodes[..]) { return MrStatus.bad_schema; }
+  v := d[0];
+  if exw_has_forbidden_key(v, 0) { return MrStatus.bad_schema; }
+  if !mr_str_node_eq(v, jv_get(v, 0, "schema"), MR_MODULAR_SCHEMA) { return MrStatus.bad_schema; }
+  mcls := mr_parse_class_node(v, jv_get(v, 0, "module_class"));
+  if mcls == MvModularClass.unspecified { return MrStatus.bad_class; }
+  if !mr_check_class_fields(v, mcls) { return MrStatus.bad_schema; }
+  a := [1] ExwArena.[ExwArena.{buf = arena}];
+  ok := [1] bool.[true];
+  next := MrModularManifest.{
+    module_class = mcls,
+    module_id = mr_read_str_checked(v, "module_id", a[..], ok[..]),
+    version = mr_read_str_checked(v, "version", a[..], ok[..]),
+    license_spdx = mr_read_str_checked(v, "license_spdx", a[..], ok[..]),
+    weight_bytes = mr_read_int_checked(v, "weight_bytes", ok[..]),
+    weight_sha256 = mr_read_str_checked(v, "weight_sha256", a[..], ok[..]),
+    btmh_sha256 = mr_read_str_checked(v, "btmh_sha256", a[..], ok[..])
+  };
+  if mcls == MvModularClass.exact {
+    next.compiler_hash = mr_read_str_checked(v, "compiler_hash", a[..], ok[..]);
+    next.conformance_passed = mr_read_int_checked(v, "conformance_passed", ok[..]);
+    next.conformance_total = mr_read_int_checked(v, "conformance_total", ok[..]);
+    next.replay_verified = mr_read_bool_checked(v, "replay_verified", ok[..]);
+  } else if mcls == MvModularClass.calibrated_cartridge {
+    next.parent_trunk_sha256 = mr_read_str_checked(v, "parent_trunk_sha256", a[..], ok[..]);
+    next.bpe_sha256 = mr_read_str_checked(v, "bpe_sha256", a[..], ok[..]);
+    next.exposure_ledger_sha256 = mr_read_str_checked(v, "exposure_ledger_sha256", a[..], ok[..]);
+    next.teacher_fence_clean = mr_read_bool_checked(v, "teacher_fence_clean", ok[..]);
+    next.nullspace_resid_ppb = mr_read_int_checked(v, "nullspace_resid_ppb", ok[..]);
+    next.ece_bps = mr_read_int_checked(v, "ece_bps", ok[..]);
+    next.loco_ci95_lower_bps = mr_read_int_checked(v, "loco_ci95_lower_bps", ok[..]);
+    next.restraint_spurious = mr_read_int_checked(v, "restraint_spurious", ok[..]);
+    next.retained_drop_bps = mr_read_int_checked(v, "retained_drop_bps", ok[..]);
+    next.high_effort_ro_bps = mr_read_int_checked(v, "high_effort_ro_bps", ok[..]);
+  } else {
+    next.bpe_sha256 = mr_read_str_checked(v, "bpe_sha256", a[..], ok[..]);
+    next.exposure_ledger_sha256 = mr_read_str_checked(v, "exposure_ledger_sha256", a[..], ok[..]);
+    next.cross_cand_bleed_ppb = mr_read_int_checked(v, "cross_cand_bleed_ppb", ok[..]);
+    next.recall_or_bpb_lift_bps = mr_read_int_checked(v, "recall_or_bpb_lift_bps", ok[..]);
+  }
+  if !ok[0] { return MrStatus.bad_schema; }
+  if a[0].bad { return MrStatus.capacity; }
+  tmp := [1] MrModularManifest.[next];
+  vst := mr_validate_modular_manifest(tmp[..]);
+  if vst != MrStatus.ok { return vst; }
+  if tags_json.count > EXW_JSON_MAX { return MrStatus.bad_tags; }
+  td: [1] Jv; tnodes: [256] JvNode;
+  if !jv_parse(td[..], tags_json, tnodes[..]) { return MrStatus.bad_tags; }
+  if jv_kind(td[0], 0) != JV_ARRAY { return MrStatus.bad_tags; }
+  if !mr_unique_tag_eq(td[0], "d", next.module_id) { return MrStatus.bad_d_tag; }
+  if !mr_has_topic_tag(td[0], MR_TAG_TOPIC) { return MrStatus.bad_tags; }
+  if !mr_unique_tag_eq(td[0], "class", mv_modular_class_name(next.module_class)) { return MrStatus.bad_tags; }
+  if !mr_unique_tag_eq(td[0], "x", next.weight_sha256) { return MrStatus.bad_tags; }
+  if !mr_unique_tag_eq(td[0], "btmh", next.btmh_sha256) { return MrStatus.bad_tags; }
+  out_mod[0] = next;
+  return MrStatus.ok;
+}
+
+mr_admit_revocation_event :: (
+  kind: int,
+  signer_pubkey: string,
+  author_pubkey: string,
+  curator_pubkey: string,
+  tags_json: string,
+  out_rev: [] MrRevocation,
+  arena: [] u8
+) -> MrStatus #export_c #effects(all) {
+  if kind != MR_KIND_REVOCATION { return MrStatus.bad_kind; }
+  if !mv_hex64_nonzero(signer_pubkey) { return MrStatus.bad_author; }
+  by_author := mv_hex64_eq(signer_pubkey, author_pubkey);
+  by_curator := mv_hex64_eq(signer_pubkey, curator_pubkey);
+  if !by_author {
+    if !by_curator { return MrStatus.bad_author; }
+  }
+  if out_rev.count < 1 { return MrStatus.capacity; }
+  if tags_json.count > EXW_JSON_MAX { return MrStatus.bad_tags; }
+  d: [1] Jv; nodes: [256] JvNode;
+  if !jv_parse(d[..], tags_json, nodes[..]) { return MrStatus.bad_tags; }
+  if jv_kind(d[0], 0) != JV_ARRAY { return MrStatus.bad_tags; }
+  a := [1] ExwArena.[ExwArena.{buf = arena}];
+  spk := "";
+  if js_copy(arena, signer_pubkey) == 64 {
+    a[0].n = 64;
+    spk = cast(string) arena[0..<64];
+  } else {
+    a[0].bad = true;
+  }
+  dnode := mr_find_unique_tag(d[0], "d");
+  mid := "";
+  if dnode != -1 {
+    if jv_kind(d[0], dnode) != JV_STRING { return MrStatus.bad_tags; }
+    mid = exw_str_node(d[0], dnode, a[..]);
+    if a[0].bad { return MrStatus.capacity; }
+    if !ma_module_id_ok(mid) { return MrStatus.bad_module_id; }
+  }
+  xnode := mr_find_unique_tag(d[0], "x");
+  wsha := "";
+  if xnode != -1 {
+    if jv_kind(d[0], xnode) != JV_STRING { return MrStatus.bad_tags; }
+    wsha = exw_str_node(d[0], xnode, a[..]);
+    if a[0].bad { return MrStatus.capacity; }
+    if !mv_hex64_nonzero(wsha) { return MrStatus.digest_mismatch; }
+  }
+  if dnode == -1 {
+    if xnode == -1 { return MrStatus.bad_tags; }
+  }
+  out_rev[0] = MrRevocation.{
+    kind = MR_KIND_REVOCATION,
+    signer_pubkey = spk,
+    module_id = mid,
+    weight_sha256 = wsha
+  };
+  return MrStatus.ok;
+}
+
+mr_revocation_matches :: (m: MrModularManifest, rev: MrRevocation) -> bool #export_c #effects(all) {
+  if rev.kind != MR_KIND_REVOCATION { return false; }
+  if ma_module_id_ok(rev.module_id) {
+    if rev.module_id == m.module_id { return true; }
+  }
+  if mv_hex64_nonzero(rev.weight_sha256) {
+    if mv_hex64_eq(m.weight_sha256, rev.weight_sha256) { return true; }
+  }
+  return false;
+}
+
+mr_verify_zct1_modular_blob :: (
+  m: [] MrModularManifest,
+  trunk_spec: FeZealotSpec,
+  blob: [] const u8
+) -> MrStatus #export_c #effects(all) {
+  st := mr_validate_modular_manifest(m);
+  if st != MrStatus.ok { return st; }
+  x := m[0];
+  if x.module_class != MvModularClass.calibrated_cartridge { return MrStatus.bad_class; }
+  if blob.count != x.weight_bytes { return MrStatus.bad_size; }
+  sha_hex: [64] u8;
+  _ = S_hex(S_hash(cast(string) blob), sha_hex[..]);
+  if !mv_hex64_eq(x.weight_sha256, cast(string) sha_hex[..]) { return MrStatus.digest_mismatch; }
+  tr32: [32] u8;
+  bpe32: [32] u8;
+  _ = zc_hex64_to_bytes32(x.parent_trunk_sha256, tr32[..]);
+  _ = zc_hex64_to_bytes32(x.bpe_sha256, bpe32[..]);
+  cart: [1] ZealotCartridgeV1;
+  zst := zc_admit_cartridge(blob, trunk_spec, tr32, bpe32, cart[..]);
+  if zst != ZcStatus.ok { return MrStatus.bad_blob; }
+  cid := cast(string) cart[0].cartridge_id[0..<cart[0].cartridge_id_len];
+  if cid != x.module_id { return MrStatus.bad_module_id; }
+  exp_hex: [64] u8;
+  _ = zc_bytes32_to_hex64(cart[0].exposure_ledger_sha256, exp_hex[..]);
+  if !mv_hex64_eq(x.exposure_ledger_sha256, cast(string) exp_hex[..]) { return MrStatus.bad_exposure_seal; }
+  lic := cast(string) cart[0].license_spdx[0..<cart[0].license_len];
+  if lic != x.license_spdx { return MrStatus.bad_license; }
+  return MrStatus.ok;
+}
+
+mr_verify_zeg1_modular_blob :: (
+  m: [] MrModularManifest,
+  blob: [] const u8
+) -> MrStatus #export_c #effects(all) {
+  st := mr_validate_modular_manifest(m);
+  if st != MrStatus.ok { return st; }
+  x := m[0];
+  if x.module_class != MvModularClass.memory_engram { return MrStatus.bad_class; }
+  if blob.count != x.weight_bytes { return MrStatus.bad_size; }
+  sha_hex: [64] u8;
+  _ = S_hex(S_hash(cast(string) blob), sha_hex[..]);
+  if !mv_hex64_eq(x.weight_sha256, cast(string) sha_hex[..]) { return MrStatus.digest_mismatch; }
+  if blob.count < ZEG_HEADER_BYTES { return MrStatus.bad_blob; }
+  for i: 0..<8 {
+    if blob[i] != ZEG_MAGIC[i] { return MrStatus.bad_blob; }
+  }
+  for i: 120..<128 {
+    if blob[i] != 0 { return MrStatus.bad_blob; }
+  }
+  bpe_raw: [32] u8;
+  seal_raw: [32] u8;
+  for i: 0..<32 {
+    bpe_raw[i] = blob[8 + i];
+    seal_raw[i] = blob[40 + i];
+  }
+  bpe_hex: [64] u8;
+  seal_hex: [64] u8;
+  _ = zc_bytes32_to_hex64(bpe_raw, bpe_hex[..]);
+  _ = zc_bytes32_to_hex64(seal_raw, seal_hex[..]);
+  n_heads := cast(int) zc_get_u32_le(blob, 72);
+  d_emb := cast(int) zc_get_u32_le(blob, 76);
+  n_rows := cast(int) zc_get_u32_le(blob, 80);
+  payload_bytes := cast(int) zc_get_u32_le(blob, 84);
+  mods: [8] int;
+  for h: 0..<8 {
+    mods[h] = cast(int) zc_get_u32_le(blob, 88 + 4 * h);
+  }
+  hdr := ZegHeader.{
+    bpe_sha256 = cast(string) bpe_hex[..],
+    exposure_ledger_sha256 = cast(string) seal_hex[..],
+    n_heads = n_heads,
+    d_emb = d_emb,
+    n_rows = n_rows,
+    moduli = mods,
+    payload_bytes = payload_bytes
+  };
+  zst := zeg_admit_header(hdr, x.bpe_sha256);
+  if zst == ZegStatus.bad_bpe_digest { return MrStatus.bad_bpe_pin; }
+  if zst != ZegStatus.ok { return MrStatus.bad_blob; }
+  if !mv_hex64_eq(x.exposure_ledger_sha256, hdr.exposure_ledger_sha256) { return MrStatus.bad_exposure_seal; }
+  for h: n_heads..<8 {
+    if mods[h] != 0 { return MrStatus.bad_blob; }
+  }
+  total := zeg_binary_bytes(n_rows, d_emb);
+  if blob.count != total { return MrStatus.bad_blob; }
+  for r: 0..<n_rows {
+    sc := f32_from_bits(zc_get_u32_le(blob, ZEG_HEADER_BYTES + 4 * r));
+    if !zeg_f32_finite_nonneg(sc) { return MrStatus.bad_blob; }
+  }
+  code_base := ZEG_HEADER_BYTES + 4 * n_rows;
+  n_codes := n_rows * d_emb;
+  for i: 0..<n_codes {
+    if blob[code_base + i] == 128 { return MrStatus.bad_blob; }
+  }
+  return MrStatus.ok;
+}
+
+mr_admit_modular_install :: (
+  m: [] MrModularManifest,
+  computed_weight_sha256: string,
+  blob_bytes: int,
+  expected_trunk_sha256: string,
+  expected_bpe_sha256: string,
+  runtime_verified: bool,
+  revocations: [] const MrRevocation
+) -> MrStatus #export_c #effects(all) {
+  st := mr_validate_modular_manifest(m);
+  if st != MrStatus.ok { return st; }
+  x := m[0];
+  for i: 0..<revocations.count {
+    if mr_revocation_matches(x, revocations[i]) { return MrStatus.revoked; }
+  }
+  if blob_bytes != x.weight_bytes { return MrStatus.bad_size; }
+  if !mv_hex64_eq(x.weight_sha256, computed_weight_sha256) { return MrStatus.digest_mismatch; }
+  if x.module_class == MvModularClass.calibrated_cartridge {
+    if !mv_hex64_eq(x.parent_trunk_sha256, expected_trunk_sha256) { return MrStatus.bad_trunk_pin; }
+    if !mv_hex64_eq(x.bpe_sha256, expected_bpe_sha256) { return MrStatus.bad_bpe_pin; }
+  }
+  if x.module_class == MvModularClass.memory_engram {
+    if !mv_hex64_eq(x.bpe_sha256, expected_bpe_sha256) { return MrStatus.bad_bpe_pin; }
+  }
+  if !runtime_verified {
+    if x.module_class == MvModularClass.exact { return MrStatus.replay_failed; }
+    return MrStatus.bad_blob;
+  }
+  return MrStatus.ok;
 }
 
 MR_T_SHA :: "1111111111111111111111111111111111111111111111111111111111111111";
@@ -239,4 +805,424 @@ MR_T_AUT :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   #assert mr_query_matches("oa-exec-patch-rebase", MR_T_SHA, "11111111");
   #assert !mr_query_matches("oa-exec-patch-rebase", MR_T_SHA, "semver");
   #assert !mr_query_matches("abc", "def", "abcd");
+}
+
+#test "module-registry: MM-06 3-class JCS manifest codec, RFC 8785 key order, tags & refusals (#15010)" {
+  #assert mr_status_name(MrStatus.bad_class) == "bad_class" && mr_status_name(MrStatus.bad_btmh) == "bad_btmh";
+  #assert mr_status_name(MrStatus.bad_module_id) == "bad_module_id" && mr_status_name(MrStatus.bad_tags) == "bad_tags";
+  #assert mr_status_name(MrStatus.bad_trunk_pin) == "bad_trunk_pin" && mr_status_name(MrStatus.bad_bpe_pin) == "bad_bpe_pin";
+  #assert mr_status_name(MrStatus.bad_exposure_seal) == "bad_exposure_seal" && mr_status_name(MrStatus.bad_license) == "bad_license";
+  #assert mr_status_name(MrStatus.teacher_fence_failed) == "teacher_fence_failed" && mr_status_name(MrStatus.nullspace_exceeded) == "nullspace_exceeded";
+  #assert mr_status_name(MrStatus.calibration_failed) == "calibration_failed" && mr_status_name(MrStatus.quarantine_failed) == "quarantine_failed";
+  #assert mr_status_name(MrStatus.bleed_detected) == "bleed_detected" && mr_status_name(MrStatus.insufficient_lift) == "insufficient_lift";
+  #assert mr_status_name(MrStatus.revoked) == "revoked" && mr_status_name(MrStatus.bad_blob) == "bad_blob";
+  #assert mr_status_code_name(-1) == "unknown" && mr_status_code_name(0) == "ok" && mr_status_code_name(26) == "bad_blob" && mr_status_code_name(27) == "unknown";
+  #assert mr_from_modular_policy_code(-1) == MrStatus.bad_class && mr_from_modular_policy_code(0) == MrStatus.ok && mr_from_modular_policy_code(15) == MrStatus.insufficient_lift && mr_from_modular_policy_code(16) == MrStatus.bad_class;
+
+  #assert mr_from_modular_policy(MvModularStatus.ok) == MrStatus.ok;
+  #assert mr_from_modular_policy(MvModularStatus.bad_class) == MrStatus.bad_class;
+  #assert mr_from_modular_policy(MvModularStatus.bad_size) == MrStatus.bad_size;
+  #assert mr_from_modular_policy(MvModularStatus.bad_digest) == MrStatus.digest_mismatch;
+  #assert mr_from_modular_policy(MvModularStatus.bad_trunk_pin) == MrStatus.bad_trunk_pin;
+  #assert mr_from_modular_policy(MvModularStatus.bad_bpe_pin) == MrStatus.bad_bpe_pin;
+  #assert mr_from_modular_policy(MvModularStatus.bad_exposure_seal) == MrStatus.bad_exposure_seal;
+  #assert mr_from_modular_policy(MvModularStatus.bad_license) == MrStatus.bad_license;
+  #assert mr_from_modular_policy(MvModularStatus.teacher_fence_failed) == MrStatus.teacher_fence_failed;
+  #assert mr_from_modular_policy(MvModularStatus.conformance_failed) == MrStatus.conformance_failed;
+  #assert mr_from_modular_policy(MvModularStatus.replay_failed) == MrStatus.replay_failed;
+  #assert mr_from_modular_policy(MvModularStatus.nullspace_exceeded) == MrStatus.nullspace_exceeded;
+  #assert mr_from_modular_policy(MvModularStatus.calibration_failed) == MrStatus.calibration_failed;
+  #assert mr_from_modular_policy(MvModularStatus.quarantine_failed) == MrStatus.quarantine_failed;
+  #assert mr_from_modular_policy(MvModularStatus.bleed_detected) == MrStatus.bleed_detected;
+  #assert mr_from_modular_policy(MvModularStatus.insufficient_lift) == MrStatus.insufficient_lift;
+
+  h3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  h4 := "4444444444444444444444444444444444444444444444444444444444444444";
+  h5 := "5555555555555555555555555555555555555555555555555555555555555555";
+  z64 := "0000000000000000000000000000000000000000000000000000000000000000";
+
+  me := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.wasm.ast-delim-balance.v1", version = "1.0.0",
+    module_class = MvModularClass.exact, license_spdx = "Apache-2.0",
+    weight_bytes = 8192, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    compiler_hash = h3, conformance_passed = 23, conformance_total = 23, replay_verified = true
+  }];
+  mc := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.zealot.select.v1", version = "1.0.0",
+    module_class = MvModularClass.calibrated_cartridge, license_spdx = "Apache-2.0",
+    weight_bytes = 4194304, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    parent_trunk_sha256 = h3, bpe_sha256 = h4, exposure_ledger_sha256 = h5,
+    teacher_fence_clean = true, nullspace_resid_ppb = 42, ece_bps = 90,
+    loco_ci95_lower_bps = EXW_INT_MAX, restraint_spurious = 0, retained_drop_bps = 0, high_effort_ro_bps = 1500
+  }];
+  mm := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.engram.workspace.v1", version = "1.2.0",
+    module_class = MvModularClass.memory_engram, license_spdx = "MIT",
+    weight_bytes = 33554432, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    bpe_sha256 = h4, exposure_ledger_sha256 = h5,
+    cross_cand_bleed_ppb = 0, recall_or_bpb_lift_bps = 180
+  }];
+
+  #assert mr_validate_modular_manifest(me[0..<0]) == MrStatus.bad_schema;
+  sp_chk := mr_manifest_to_spec(MrModularManifest.{restraint_spurious = 7, retained_drop_bps = 8, cross_cand_bleed_ppb = 9});
+  #assert sp_chk.restraint_spurious == 7 && sp_chk.retained_drop_bps == 8 && sp_chk.cross_cand_bleed_ppb == 9;
+  bv := me; bv[0].module_id = ""; #assert mr_validate_modular_manifest(bv[..]) == MrStatus.bad_module_id;
+  bv = me; bv[0].version = ""; #assert mr_validate_modular_manifest(bv[..]) == MrStatus.bad_schema;
+  bv = me; bv[0].version = "12345678901234567890123456789012"; #assert mr_validate_modular_manifest(bv[..]) == MrStatus.ok;
+  bv = me; bv[0].version = "123456789012345678901234567890123"; #assert mr_validate_modular_manifest(bv[..]) == MrStatus.bad_schema;
+  jb: [2048] u8; tb: [512] u8; out: [1] MrModularManifest; arena: [2048] u8;
+  jd: [1] Jv; jn: [128] JvNode;
+  bv = me; bv[0].btmh_sha256 = z64; #assert mr_validate_modular_manifest(bv[..]) == MrStatus.bad_btmh;
+  #assert mr_write_modular_manifest(bv[..], jb[..]).err == ExwErr.invariant;
+
+  // Write canonical JCS, verify sorted keys, build canonical kind:30212 tags, and read back all 3 classes
+
+  we := mr_write_modular_manifest(me[..], jb[..]);
+  #assert we.err == ExwErr.ok && mr_write_modular_manifest(me[..], jb[0..<10]).err == ExwErr.truncated;
+  ce_json := cast(string) jb[0..<we.len];
+  #assert ce_json == "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":23,\"conformance_total\":23,\"license_spdx\":\"Apache-2.0\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.ast-delim-balance.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":8192,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  #assert jv_parse(jd[..], ce_json, jn[..]) && exw_keys_sorted(jd[0], 0);
+  tne := mr_build_modular_tags(me[..], tb[..]);
+  #assert tne > 0 && mr_build_modular_tags(me[0..<0], tb[..]) == -1 && mr_build_modular_tags(me[..], tb[0..<10]) == -1;
+  te_json := cast(string) tb[0..<tne];
+  #assert te_json == "[[\"d\",\"oa.wasm.ast-delim-balance.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]";
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ce_json, out[..], arena[..]) == MrStatus.ok;
+  #assert out[0].module_id == me[0].module_id && out[0].compiler_hash == h3 && out[0].conformance_passed == 23 && out[0].replay_verified;
+
+  wc := mr_write_modular_manifest(mc[..], jb[..]);
+  #assert wc.err == ExwErr.ok;
+  cc_json := cast(string) jb[0..<wc.len];
+  #assert cc_json == "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ece_bps\":90,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"high_effort_ro_bps\":1500,\"license_spdx\":\"Apache-2.0\",\"loco_ci95_lower_bps\":9007199254740991,\"module_class\":\"calibrated_cartridge\",\"module_id\":\"oa.zealot.select.v1\",\"nullspace_resid_ppb\":42,\"parent_trunk_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"restraint_spurious\":0,\"retained_drop_bps\":0,\"schema\":\"openagents.executor.modular-manifest.v1\",\"teacher_fence_clean\":true,\"version\":\"1.0.0\",\"weight_bytes\":4194304,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  #assert jv_parse(jd[..], cc_json, jn[..]) && exw_keys_sorted(jd[0], 0);
+  tnc := mr_build_modular_tags(mc[..], tb[..]);
+  tc_json := cast(string) tb[0..<tnc];
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tc_json, cc_json, out[..], arena[..]) == MrStatus.ok;
+  #assert out[0].module_class == MvModularClass.calibrated_cartridge && out[0].ece_bps == 90 && out[0].nullspace_resid_ppb == 42 && out[0].loco_ci95_lower_bps == EXW_INT_MAX && out[0].high_effort_ro_bps == 1500;
+
+  wm := mr_write_modular_manifest(mm[..], jb[..]);
+  #assert wm.err == ExwErr.ok;
+  cm_json := cast(string) jb[0..<wm.len];
+  #assert cm_json == "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"cross_cand_bleed_ppb\":0,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"license_spdx\":\"MIT\",\"module_class\":\"memory_engram\",\"module_id\":\"oa.engram.workspace.v1\",\"recall_or_bpb_lift_bps\":180,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.2.0\",\"weight_bytes\":33554432,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  #assert jv_parse(jd[..], cm_json, jn[..]) && exw_keys_sorted(jd[0], 0);
+  tnm := mr_build_modular_tags(mm[..], tb[..]);
+  tm_json := cast(string) tb[0..<tnm];
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, cm_json, out[..], arena[..]) == MrStatus.ok;
+  #assert out[0].module_class == MvModularClass.memory_engram && out[0].recall_or_bpb_lift_bps == 180 && out[0].license_spdx == "MIT";
+
+  // Exhaustive mr_read_modular_manifest refusal paths
+  #assert mr_read_modular_manifest(30210, MR_T_AUT, tm_json, cm_json, out[..], arena[..]) == MrStatus.bad_kind;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, z64, tm_json, cm_json, out[..], arena[..]) == MrStatus.bad_author;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, cm_json, out[0..<0], arena[..]) == MrStatus.capacity;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, cm_json, out[..], arena[0..<8]) == MrStatus.capacity;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{bad", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "[]", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"nsec\":\"x\",\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"schema\":1}", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"schema\":\"wrong\"}", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"module_class\":1,\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_class;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"module_class\":\"bogus\",\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_class;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"module_class\":\"exact\",\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"module_class\":\"calibrated_cartridge\",\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, tm_json, "{\"module_class\":\"memory_engram\",\"schema\":\"openagents.executor.modular-manifest.v1\"}", out[..], arena[..]) == MrStatus.bad_schema;
+}
+
+#test "module-registry: MM-06 JSON bounds, tag pins, kind:3185 revocation & install gate (#15010)" {
+  h3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  h4 := "4444444444444444444444444444444444444444444444444444444444444444";
+  h5 := "5555555555555555555555555555555555555555555555555555555555555555";
+  cur := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  stranger := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+  z64 := "0000000000000000000000000000000000000000000000000000000000000000";
+
+  me := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.wasm.luhn.v1", version = "1.0.0",
+    module_class = MvModularClass.exact, license_spdx = "Apache-2.0",
+    weight_bytes = 4096, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    compiler_hash = h3, conformance_passed = 20, conformance_total = 20, replay_verified = true
+  }];
+  jb: [2048] u8; tb: [512] u8; out: [1] MrModularManifest; arena: [2048] u8;
+  we := mr_write_modular_manifest(me[..], jb[..]);
+  ce_json := cast(string) jb[0..<we.len];
+  tne := mr_build_modular_tags(me[..], tb[..]);
+  te_json := cast(string) tb[0..<tne];
+
+  // Non-zero / false JSON policy field decoding checks across exact, calibrated_cartridge, and memory_engram
+  bad_rep := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":false,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  bad_tf := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ece_bps\":90,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"high_effort_ro_bps\":1500,\"license_spdx\":\"Apache-2.0\",\"loco_ci95_lower_bps\":10,\"module_class\":\"calibrated_cartridge\",\"module_id\":\"oa.zealot.select.v1\",\"nullspace_resid_ppb\":42,\"parent_trunk_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"restraint_spurious\":0,\"retained_drop_bps\":0,\"schema\":\"openagents.executor.modular-manifest.v1\",\"teacher_fence_clean\":false,\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  bad_rs := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ece_bps\":90,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"high_effort_ro_bps\":1500,\"license_spdx\":\"Apache-2.0\",\"loco_ci95_lower_bps\":10,\"module_class\":\"calibrated_cartridge\",\"module_id\":\"oa.zealot.select.v1\",\"nullspace_resid_ppb\":42,\"parent_trunk_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"restraint_spurious\":1,\"retained_drop_bps\":0,\"schema\":\"openagents.executor.modular-manifest.v1\",\"teacher_fence_clean\":true,\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  bad_rd := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ece_bps\":90,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"high_effort_ro_bps\":1500,\"license_spdx\":\"Apache-2.0\",\"loco_ci95_lower_bps\":10,\"module_class\":\"calibrated_cartridge\",\"module_id\":\"oa.zealot.select.v1\",\"nullspace_resid_ppb\":42,\"parent_trunk_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"restraint_spurious\":0,\"retained_drop_bps\":1,\"schema\":\"openagents.executor.modular-manifest.v1\",\"teacher_fence_clean\":true,\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  bad_bl := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"cross_cand_bleed_ppb\":1,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"license_spdx\":\"MIT\",\"module_class\":\"memory_engram\",\"module_id\":\"oa.engram.workspace.v1\",\"recall_or_bpb_lift_bps\":180,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.2.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_rep, out[..], arena[..]) == MrStatus.replay_failed;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_tf, out[..], arena[..]) == MrStatus.teacher_fence_failed;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_rs, out[..], arena[..]) == MrStatus.quarantine_failed;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_rd, out[..], arena[..]) == MrStatus.quarantine_failed;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_bl, out[..], arena[..]) == MrStatus.bleed_detected;
+  ext_e := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"extra\":1,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  ext_c := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ece_bps\":90,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"extra\":1,\"high_effort_ro_bps\":1500,\"license_spdx\":\"Apache-2.0\",\"loco_ci95_lower_bps\":10,\"module_class\":\"calibrated_cartridge\",\"module_id\":\"oa.zealot.select.v1\",\"nullspace_resid_ppb\":42,\"parent_trunk_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"restraint_spurious\":0,\"retained_drop_bps\":0,\"schema\":\"openagents.executor.modular-manifest.v1\",\"teacher_fence_clean\":true,\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  ext_m := "{\"bpe_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"cross_cand_bleed_ppb\":0,\"exposure_ledger_sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"extra\":1,\"license_spdx\":\"MIT\",\"module_class\":\"memory_engram\",\"module_id\":\"oa.engram.workspace.v1\",\"recall_or_bpb_lift_bps\":180,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.2.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ext_e, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ext_c, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ext_m, out[..], arena[..]) == MrStatus.bad_schema;
+
+  // Type, duplicate, extra-key, and int-overflow (-EXW_INT_MAX-1, EXW_INT_MAX+1, -EXW_INT_MAX) checks
+  bad_str := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":123,\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  bad_bool := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":1,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  ovf_hi := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":9007199254740992,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  ovf_lo := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":-9007199254740992,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  neg_lim := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"weight_bytes\":-9007199254740991,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  dup_key := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"exact\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.v1\",\"version\":\"1.0.0\",\"version\":\"1.0.0\",\"weight_bytes\":4096}";
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_str, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, bad_bool, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ovf_hi, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, ovf_lo, out[..], arena[..]) == MrStatus.bad_schema;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, neg_lim, out[..], arena[..]) == MrStatus.bad_size;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, dup_key, out[..], arena[..]) == MrStatus.bad_schema;
+
+  // Tag validation: t at index 0 & index n-1, \uXXXX unescaping (F2), duplicate singleton pin rejection (F3), >64 JvNodes, junk rows skipped
+  t_first := "[[\"t\",\"oa:module-manifest:v1\"],[\"d\",\"oa.wasm.luhn.v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]";
+  t_last := "[[\"d\",\"oa.wasm.luhn.v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"],[\"t\",\"oa:module-manifest:v1\"]]";
+  noisy_tags := "[1,[\"only\"],[1,\"x\"],[\"dd\",\"wrong\"],[\"xtmh\",\"wrong\"],[\"btmx\",\"wrong\"],[\"t\",2],[\"t\",\"oa:module-manifest:v2\"],[\"t\",\"za:module-manifest:v1\"],[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]";
+  esc_tags := "[[\"\\u0064\",\"oa.wasm.\\u006cuhn.v1\"],[\"\\u0074\",\"oa:module-manifest:\\u00761\"],[\"cl\\u0061ss\",\"ex\\u0061ct\"],[\"\\u0078\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"\\u0062tmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]";
+  esc_content := "{\"btmh_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"compiler_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"conformance_passed\":20,\"conformance_total\":20,\"license_spdx\":\"MIT\",\"module_class\":\"ex\\u0061ct\",\"module_id\":\"oa.wasm.luhn.v1\",\"replay_verified\":true,\"schema\":\"openagents.executor.modular-manifest.\\u00761\",\"version\":\"1.0.0\",\"weight_bytes\":4096,\"weight_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+  shadow_tags := "[[\"\\u0064\",\"../evil-victim\"],[\"\\u0078\",\"9999999999999999999999999999999999999999999999999999999999999999\"],[\"\\u0062tmh\",\"9999999999999999999999999999999999999999999999999999999999999999\"],[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]";
+  many_tags := "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"],[\"r\",\"u1\"],[\"r\",\"u2\"],[\"r\",\"u3\"],[\"r\",\"u4\"],[\"r\",\"u5\"],[\"r\",\"u6\"],[\"r\",\"u7\"],[\"r\",\"u8\"],[\"r\",\"u9\"],[\"r\",\"u10\"],[\"r\",\"u11\"],[\"r\",\"u12\"],[\"r\",\"u13\"],[\"r\",\"u14\"],[\"r\",\"u15\"],[\"r\",\"u16\"],[\"r\",\"u17\"],[\"r\",\"u18\"],[\"r\",\"u19\"],[\"r\",\"u20\"]]";
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, t_first, ce_json, out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, t_last, ce_json, out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, noisy_tags, ce_json, out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, esc_tags, esc_content, out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, many_tags, ce_json, out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, shadow_tags, ce_json, out[..], arena[..]) == MrStatus.bad_d_tag;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_d_tag;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "bad", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "{}", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"other\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_d_tag;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",123]]", ce_json, out[..], arena[..]) == MrStatus.bad_d_tag;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"memory_engram\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"3333333333333333333333333333333333333333333333333333333333333333\"],[\"btmh\",\"2222222222222222222222222222222222222222222222222222222222222222\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, "[[\"d\",\"oa.wasm.luhn.v1\"],[\"t\",\"oa:module-manifest:v1\"],[\"class\",\"exact\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"btmh\",\"3333333333333333333333333333333333333333333333333333333333333333\"]]", ce_json, out[..], arena[..]) == MrStatus.bad_tags;
+
+  // kind:3185 revocation admission & matching (author, curator, unauthorized, d-only, x-only, both)
+  rv: [2] MrRevocation; r_arena: [256] u8;
+  #assert mr_admit_revocation_event(30212, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[..], r_arena[..]) == MrStatus.bad_kind;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, z64, z64, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[..], r_arena[..]) == MrStatus.bad_author;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, stranger, MR_T_AUT, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[..], r_arena[..]) == MrStatus.bad_author;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[0..<0], r_arena[..]) == MrStatus.capacity;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "bad", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "{\"a\":[]}", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"t\",\"none\"]]", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",1]]", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"x\",1]]", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",\"bad/id\"]]", rv[..], r_arena[..]) == MrStatus.bad_module_id;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"x\",\"bad\"]]", rv[..], r_arena[..]) == MrStatus.digest_mismatch;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[..], r_arena[0..<32]) == MrStatus.capacity;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"d\",\"oa.wasm.luhn.v1\"]]", rv[..], r_arena[0..<78]) == MrStatus.capacity;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, cur, "[[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"]]", rv[..], r_arena[0..<127]) == MrStatus.capacity;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, cur, MR_T_AUT, cur, "[[\"\\u0064\",\"../evil-traversal\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"]]", rv[..], r_arena[..]) == MrStatus.bad_module_id;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, cur, MR_T_AUT, cur, "[[\"d\",\"oa.a.v1\"],[\"d\",\"oa.a.v1\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"]]", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, cur, MR_T_AUT, cur, "[[\"d\",\"oa.a.v1\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"]]", rv[..], r_arena[..]) == MrStatus.bad_tags;
+  mut_aut: [64] u8; _ = js_copy(mut_aut[..], MR_T_AUT);
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, cast(string) mut_aut[..], MR_T_AUT, cur, "[1,[\"d\",\"oa.other.v1\"]]", rv[0..<1], r_arena[0..<75]) == MrStatus.ok;
+  mut_aut[0] = 'f';
+  #assert rv[0].kind == MR_KIND_REVOCATION && rv[0].signer_pubkey == MR_T_AUT && rv[0].module_id == "oa.other.v1" && rv[0].weight_sha256 == "";
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, cur, MR_T_AUT, cur, "[[\"\\u0078\",\"1111111111111111111111111111111111111111111111111111111111111111\"]]", rv[1..<2], r_arena[128..<256]) == MrStatus.ok;
+  #assert rv[1].kind == MR_KIND_REVOCATION && rv[1].signer_pubkey == cur && rv[1].module_id == "" && rv[1].weight_sha256 == MR_T_SHA;
+  #assert !mr_revocation_matches(MrModularManifest.{weight_sha256 = z64}, MrRevocation.{kind = MR_KIND_REVOCATION, weight_sha256 = z64});
+  #assert !mr_revocation_matches(me[0], MrRevocation.{kind = 30212, module_id = me[0].module_id});
+  #assert mr_revocation_matches(me[0], MrRevocation.{kind = MR_KIND_REVOCATION, module_id = me[0].module_id});
+  #assert mr_revocation_matches(me[0], rv[1]) && !mr_revocation_matches(me[0], rv[0]);
+
+  // mr_admit_modular_install across Class-E, Class-C, Class-M + revocations & runtime_verified
+  #assert mr_admit_modular_install(me[0..<0], MR_T_SHA, 4096, "", "", true, rv[0..<0]) == MrStatus.bad_schema;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA, 4096, "", "", true, rv[0..<1]) == MrStatus.ok;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA, 4096, "", "", true, rv[1..<2]) == MrStatus.revoked;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA, 4096, "", "", true, rv[..]) == MrStatus.revoked;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA, 4095, "", "", true, rv[0..<0]) == MrStatus.bad_size;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA2, 4096, "", "", true, rv[0..<0]) == MrStatus.digest_mismatch;
+  #assert mr_admit_modular_install(me[..], MR_T_SHA, 4096, "", "", false, rv[0..<0]) == MrStatus.replay_failed;
+
+  mc := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.zealot.gate.v1", version = "1.0.0",
+    module_class = MvModularClass.calibrated_cartridge, license_spdx = "Apache-2.0",
+    weight_bytes = 2048, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    parent_trunk_sha256 = h3, bpe_sha256 = h4, exposure_ledger_sha256 = h5,
+    teacher_fence_clean = true, nullspace_resid_ppb = 10, ece_bps = 50,
+    loco_ci95_lower_bps = 100, restraint_spurious = 0, retained_drop_bps = 0, high_effort_ro_bps = 800
+  }];
+  #assert mr_admit_modular_install(mc[..], MR_T_SHA, 2048, h3, h4, true, rv[0..<0]) == MrStatus.ok;
+  #assert mr_admit_modular_install(mc[..], MR_T_SHA, 2048, h5, h4, true, rv[0..<0]) == MrStatus.bad_trunk_pin;
+  #assert mr_admit_modular_install(mc[..], MR_T_SHA, 2048, h3, h5, true, rv[0..<0]) == MrStatus.bad_bpe_pin;
+  #assert mr_admit_modular_install(mc[..], MR_T_SHA, 2048, h3, h4, false, rv[0..<0]) == MrStatus.bad_blob;
+
+  mm := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.engram.repo.v1", version = "1.0.0",
+    module_class = MvModularClass.memory_engram, license_spdx = "MIT",
+    weight_bytes = 4096, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    bpe_sha256 = h4, exposure_ledger_sha256 = h5,
+    cross_cand_bleed_ppb = 0, recall_or_bpb_lift_bps = 50
+  }];
+  #assert mr_admit_modular_install(mm[..], MR_T_SHA, 4096, "", h4, true, rv[0..<0]) == MrStatus.ok;
+  #assert mr_admit_modular_install(mm[..], MR_T_SHA, 4096, "", h5, true, rv[0..<0]) == MrStatus.bad_bpe_pin;
+  #assert mr_admit_modular_install(mm[..], MR_T_SHA, 4096, "", h4, false, rv[0..<0]) == MrStatus.bad_blob;
+}
+
+#test "module-registry: MM-06 real ZCT1 and ZEG1 modular blob verification & tamper refusals (#15010)" {
+  tr_hex := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  bpe_hex := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  zlr_hex := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+  alt_hex := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+  btmh_hex := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+  // 1. Pack real ZCT1 cartridge & verify mr_verify_zct1_modular_blob
+  mspec := FeZealotSpec.{vocab_size = 16, d_model = 8, n_layers = 4, n_heads = 2, n_kv_heads = 1, d_head = 4, d_ff = 8, window = 2, rope_theta = 10000.0, eps = 1e-6};
+  tr32: [32] u8; bpe32: [32] u8; zlr32: [32] u8;
+  _ = zc_hex64_to_bytes32(tr_hex, tr32[..]);
+  _ = zc_hex64_to_bytes32(bpe_hex, bpe32[..]);
+  _ = zc_hex64_to_bytes32(zlr_hex, zlr32[..]);
+  empty_l: [1] int; empty_t: [1] ZcLoraTarget;
+  cal := ZcCalibration.{t_cal = 1.25, q_alpha = 0.002, max_readonly_high_effort_rate = 0.20};
+  // k_prefix=2, no LoRA, fixed_cls=3 -> f32_cnt = 2+3+3 = 8, code_cnt = 16+24 = 40, tot = 256 + 32 + 40 = 328
+  f8 := [8] f32.[0.25, 0.25, 0.25, 0.25, 0.25, 0.1, -0.1, 0.0];
+  c40: [40] s8;
+  for i: 0..<40 { c40[i] = cast(s8)((i % 9) - 4); }
+  zct: [328] u8;
+  #assert zc_pack_cartridge("oa.zealot.gate.v1", mspec, tr32, bpe32, zlr32, "Apache-2.0", 2, empty_l[0..<0], empty_t[0..<0], empty_l[0..<0], ZcHeadKind.fixed_cls, 3, cal, f8[..], c40[..], zct[..]) == ZcStatus.ok;
+  sha_buf: [64] u8;
+  _ = S_hex(S_hash(cast(string) zct[..]), sha_buf[..]);
+  mc := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.zealot.gate.v1", version = "1.0.0",
+    module_class = MvModularClass.calibrated_cartridge, license_spdx = "Apache-2.0",
+    weight_bytes = 328, weight_sha256 = cast(string) sha_buf[..], btmh_sha256 = btmh_hex,
+    parent_trunk_sha256 = tr_hex, bpe_sha256 = bpe_hex, exposure_ledger_sha256 = zlr_hex,
+    teacher_fence_clean = true, nullspace_resid_ppb = 25, ece_bps = 80,
+    loco_ci95_lower_bps = 150, restraint_spurious = 0, retained_drop_bps = 0, high_effort_ro_bps = 900
+  }];
+  #assert mr_verify_zct1_modular_blob(mc[..], mspec, zct[..]) == MrStatus.ok;
+  #assert mr_verify_zct1_modular_blob(mc[0..<0], mspec, zct[..]) == MrStatus.bad_schema;
+  #assert mr_verify_zct1_modular_blob(mc[..], mspec, zct[0..<327]) == MrStatus.bad_size;
+
+  zct_tam := zct; zct_tam[327] ^= 1;
+  #assert mr_verify_zct1_modular_blob(mc[..], mspec, zct_tam[..]) == MrStatus.digest_mismatch;
+
+  me_wrong := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.wasm.x.v1", version = "1.0.0", module_class = MvModularClass.exact,
+    license_spdx = "Apache-2.0", weight_bytes = 328, weight_sha256 = cast(string) sha_buf[..],
+    btmh_sha256 = btmh_hex, compiler_hash = alt_hex, conformance_passed = 20, conformance_total = 20, replay_verified = true
+  }];
+  #assert mr_verify_zct1_modular_blob(me_wrong[..], mspec, zct[..]) == MrStatus.bad_class;
+
+  mc_id := mc; mc_id[0].module_id = "oa.zealot.other.v1";
+  #assert mr_verify_zct1_modular_blob(mc_id[..], mspec, zct[..]) == MrStatus.bad_module_id;
+  mc_seal := mc; mc_seal[0].exposure_ledger_sha256 = alt_hex;
+  #assert mr_verify_zct1_modular_blob(mc_seal[..], mspec, zct[..]) == MrStatus.bad_exposure_seal;
+  mc_lic := mc; mc_lic[0].license_spdx = "MIT";
+  #assert mr_verify_zct1_modular_blob(mc_lic[..], mspec, zct[..]) == MrStatus.bad_license;
+  mc_tr := mc; mc_tr[0].parent_trunk_sha256 = alt_hex;
+  #assert mr_verify_zct1_modular_blob(mc_tr[..], mspec, zct[..]) == MrStatus.bad_blob;
+
+  // 2. Pack real ZEG1 Engrams (4-head & 8-head) & verify mr_verify_zeg1_modular_blob
+  zhdr := ZegHeader.{
+    bpe_sha256 = bpe_hex, exposure_ledger_sha256 = zlr_hex,
+    n_heads = 4, d_emb = 2, n_rows = 20,
+    moduli = [8] int.[5, 5, 5, 5, 0, 0, 0, 0], payload_bytes = 40
+  };
+  zcodes: [40] s8; zscales: [20] f32;
+  for r: 0..<20 { zscales[r] = 0.3 + 0.05 * f32(r); zcodes[2 * r] = 1; zcodes[2 * r + 1] = -2; }
+  zcodes[0] = -127; zcodes[39] = 127;
+  zeg: [249] u8;
+  #assert zeg_encode_binary(zhdr, bpe_hex, zcodes[..], zscales[..], zeg[0..<248]) == ZegStatus.ok;
+  zsha: [64] u8;
+  _ = S_hex(S_hash(cast(string) zeg[0..<248]), zsha[..]);
+  mm := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.engram.repo.v1", version = "1.0.0",
+    module_class = MvModularClass.memory_engram, license_spdx = "MIT",
+    weight_bytes = 248, weight_sha256 = cast(string) zsha[..], btmh_sha256 = btmh_hex,
+    bpe_sha256 = bpe_hex, exposure_ledger_sha256 = zlr_hex,
+    cross_cand_bleed_ppb = 0, recall_or_bpb_lift_bps = 110
+  }];
+  #assert mr_verify_zeg1_modular_blob(mm[..], zeg[0..<248]) == MrStatus.ok;
+  #assert mr_verify_zeg1_modular_blob(mm[0..<0], zeg[0..<248]) == MrStatus.bad_schema;
+  #assert mr_verify_zeg1_modular_blob(mc[..], zct[..]) == MrStatus.bad_class;
+  #assert mr_verify_zeg1_modular_blob(mm[..], zeg[0..<247]) == MrStatus.bad_size;
+
+  zeg_tam := zeg; zeg_tam[247] ^= 1;
+  #assert mr_verify_zeg1_modular_blob(mm[..], zeg_tam[0..<248]) == MrStatus.digest_mismatch;
+
+  // 8-head ZEG1 acceptance (verifies moduli[0..7] loop end)
+  zh8 := ZegHeader.{bpe_sha256 = bpe_hex, exposure_ledger_sha256 = zlr_hex, n_heads = 8, d_emb = 1, n_rows = 24, moduli = [8] int.[3, 3, 3, 3, 3, 3, 3, 3], payload_bytes = 24};
+  c24: [24] s8; s24: [24] f32; w248: [248] u8;
+  #assert zeg_encode_binary(zh8, bpe_hex, c24[..], s24[..], w248[..]) == ZegStatus.ok;
+  s8_sha: [64] u8; _ = S_hex(S_hash(cast(string) w248[..]), s8_sha[..]);
+  mm8 := mm; mm8[0].weight_sha256 = cast(string) s8_sha[..];
+  #assert mr_verify_zeg1_modular_blob(mm8[..], w248[..]) == MrStatus.ok;
+
+  // Short (<128B) & exact 128B header boundary, magic[0/7], reserved[120/127], bpe[0/31], seal[0/31], bad heads, trailing mod[4/7], extra byte, -0.0f scale[0/19], -128 code[0/39]
+  ms := mm; ms[0].weight_bytes = 127; _ = S_hex(S_hash(cast(string) zeg[0..<127]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], zeg[0..<127]) == MrStatus.bad_blob;
+  wb := zeg; wb[8] ^= 1; ms = mm; ms[0].weight_bytes = 128; _ = S_hex(S_hash(cast(string) wb[0..<128]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<128]) == MrStatus.bad_bpe_pin;
+
+  wb = zeg; wb[0] = 'X'; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms = mm; ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[7] = 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[120] = 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[127] = 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[8] ^= 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_bpe_pin;
+  wb = zeg; wb[39] ^= 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_bpe_pin;
+  wb = zeg; wb[40] ^= 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_exposure_seal;
+  wb = zeg; wb[71] ^= 1; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_exposure_seal;
+  wb = zeg; zc_put_u32_le(wb[..], 72, cast(u32) 3); _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; zc_put_u32_le(wb[..], 88 + 16, cast(u32) 3); _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; zc_put_u32_le(wb[..], 88 + 28, cast(u32) 3); _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+
+  wb = zeg; ms = mm; ms[0].weight_bytes = 249; _ = S_hex(S_hash(cast(string) wb[..]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[..]) == MrStatus.bad_blob;
+
+  wb = zeg; zc_put_u32_le(wb[..], 128, cast(u32) 0x80000000); _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms = mm; ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; zc_put_u32_le(wb[..], 128 + 19 * 4, cast(u32) 0x80000000); _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[208] = 128; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+  wb = zeg; wb[247] = 128; _ = S_hex(S_hash(cast(string) wb[0..<248]), zsha[..]); ms[0].weight_sha256 = cast(string) zsha[..];
+  #assert mr_verify_zeg1_modular_blob(ms[..], wb[0..<248]) == MrStatus.bad_blob;
+}
+
+#test "module-registry: MM-06 EXW_JSON_MAX 65536 exact ceiling (#15010)" {
+  h3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  me := [1] MrModularManifest.[MrModularManifest.{
+    module_id = "oa.wasm.luhn.v1", version = "1.0.0",
+    module_class = MvModularClass.exact, license_spdx = "Apache-2.0",
+    weight_bytes = 4096, weight_sha256 = MR_T_SHA, btmh_sha256 = MR_T_SHA2,
+    compiler_hash = h3, conformance_passed = 20, conformance_total = 20, replay_verified = true
+  }];
+  jb: [2048] u8; tb: [512] u8; out: [1] MrModularManifest; arena: [2048] u8;
+  we := mr_write_modular_manifest(me[..], jb[..]);
+  tne := mr_build_modular_tags(me[..], tb[..]);
+  te_json := cast(string) tb[0..<tne];
+  pad: [65537] u8;
+  for i: 0..<65537 { pad[i] = ' '; }
+  for i: 0..<we.len { pad[i] = jb[i]; }
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, cast(string) pad[0..<EXW_JSON_MAX], out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, te_json, cast(string) pad[..], out[..], arena[..]) == MrStatus.bad_schema;
+  for i: 0..<65537 { pad[i] = ' '; }
+  for i: 0..<tne { pad[i] = tb[i]; }
+  rv: [1] MrRevocation; r_arena: [256] u8;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, cast(string) pad[0..<EXW_JSON_MAX], cast(string) jb[0..<we.len], out[..], arena[..]) == MrStatus.ok;
+  #assert mr_read_modular_manifest(MR_KIND_MODULE, MR_T_AUT, cast(string) pad[..], cast(string) jb[0..<we.len], out[..], arena[..]) == MrStatus.bad_tags;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, MR_T_AUT, cast(string) pad[0..<EXW_JSON_MAX], rv[..], r_arena[..]) == MrStatus.ok;
+  #assert mr_admit_revocation_event(MR_KIND_REVOCATION, MR_T_AUT, MR_T_AUT, MR_T_AUT, cast(string) pad[..], rv[..], r_arena[..]) == MrStatus.bad_tags;
 }
