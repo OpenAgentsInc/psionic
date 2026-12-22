@@ -137,6 +137,47 @@ HybridBlockSchedule :: struct {
 }
 ```
 
+## 5. Exact Coax WY unit-lower-triangular solver and TTT `grad-of-grad` math
+
+Inside every Gated DeltaNet chunk of length $C = 64$, inverting $I + T$ (where
+$T_{ij} = \beta_i \exp(\gamma_i - \gamma_j)(k_i^\top k_j)$ for $i > j$ and `0`
+for $i \le j$) requires **zero pivots and zero divisions** because the diagonal
+of $I + T$ is identically `1.0`! Writing $A = (I + T)^{-1}$, $(I + T) A = I$
+gives the exact register/SRAM forward substitution (which on GPU tiles further
+into four `16×16` Tensor Core sub-blocks via block-recursive inversion):
+
+$$A_{ii} = 1, \qquad A_{ij} = -\sum_{m=j}^{i-1} T_{im} A_{mj} \quad (i > j)$$
+
+```jai
+// Exact C x C unit lower-triangular inverse A = (I + T)^-1 for WY Gated DeltaNet.
+wy_invert_unit_tril :: (t_strict_low: []f32, c: int, a_out: []f32) {
+    for i: 0..<c {
+        for j: 0..<c { a_out[i * c + j] = ifx i == j then 1.0 else 0.0; }
+        for j: 0..<i {
+            acc: f32 = 0.0;
+            for m: j..<i {
+                acc += t_strict_low[i * c + m] * a_out[m * c + j];
+            }
+            a_out[i * c + j] = -acc;
+        }
+    }
+}
+```
+
+**Outer-loop backpropagation through TTT / Titans inner-loop SGD (`grad-of-grad`):**
+For linear TTT ($f(k; W) = W k$) over a mini-batch chunk $K, V \in \mathbb{R}^{b \times d}$
+starting from chunk state $W_0$:
+1. Inner residual: $R = K W_0^\top - V \in \mathbb{R}^{b \times d}$ (since
+   $\nabla_W \frac{1}{2}\|W k_i - v_i\|_2^2 = (W k_i - v_i) k_i^\top$).
+2. Parallel intra-chunk causal output for queries $Q \in \mathbb{R}^{b \times d}$
+   with per-token inner step sizes $\eta \in \mathbb{R}^b$:
+   $$O = Q W_0^\top - \left(\left(Q K^\top\right) \odot M_{\text{causal}}\right) \operatorname{diag}(\eta) R, \qquad W_1 = W_0 - R^\top \operatorname{diag}(\eta) K$$
+   Notice the miracle: **in the dual form, $O$ and $W_1$ are pure matrix
+   multiplications** in $(Q, K, V, W_0, \eta)$! Outer-loop backprop requires no
+   exotic higher-order autograd engine — standard reverse-mode GEMM derivatives
+   with respect to $R, Q, K, V, W_0, \eta$ compute the exact Hessian-vector
+   products automatically in `O(b d^2)` FLOPs!
+
 ## Acceptance checks and independent evidence
 
 - **WY chunkwise forward & backward exactness:** Gated DeltaNet chunkwise

@@ -7040,6 +7040,193 @@
       "source": [],
       "qualified_targets": [],
       "adopted_by": []
+    },
+    {
+      "number": 311,
+      "title": "Synthetic pretraining corpora, formal verifiers and collapse-free loops",
+      "file": "ch311-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        285,
+        286,
+        295,
+        296,
+        306
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 312,
+      "title": "Code and math pretraining: execution traces, git histories and formal corpora",
+      "file": "ch312-code-and-math-pretraining-execution-traces-and-formal-corpora.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        285,
+        286,
+        296,
+        297,
+        311
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 313,
+      "title": "Multimodal early-fusion: native vision, audio and interleaved pretraining",
+      "file": "ch313-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        146,
+        285,
+        288,
+        289,
+        302
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 314,
+      "title": "Mid-training engineering: 1M context extension, capability injection and model soups",
+      "file": "ch314-mid-training-annealing-long-context-extension-and-checkpoint-merging.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        279,
+        281,
+        297,
+        301,
+        304,
+        312
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 315,
+      "title": "Model upcycling: dense-to-MoE, depth/width growth and architecture distillation",
+      "file": "ch315-model-upcycling-width-depth-growth-and-architecture-distillation.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        255,
+        282,
+        300,
+        301,
+        302
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 316,
+      "title": "Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload",
+      "file": "ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        124,
+        303,
+        305,
+        308
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 317,
+      "title": "Million-token training systems: varlen load balancing, activation offload and CP+PP",
+      "file": "ch317-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        297,
+        308,
+        309,
+        314
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 318,
+      "title": "Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal",
+      "file": "ch318-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        269,
+        300,
+        302,
+        305,
+        308,
+        309
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 319,
+      "title": "Pretraining forensics: silent bugs, bitwise determinism and post-mortem playbooks",
+      "file": "ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        120,
+        122,
+        132,
+        273,
+        297,
+        305,
+        317
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
+    },
+    {
+      "number": 320,
+      "title": "End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship",
+      "file": "ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md",
+      "status": "design draft",
+      "profile": null,
+      "depends_on": [
+        285,
+        298,
+        299,
+        300,
+        301,
+        302,
+        303,
+        304,
+        305,
+        306,
+        307,
+        308,
+        309,
+        310,
+        311,
+        312,
+        314,
+        317,
+        318,
+        319
+      ],
+      "source": [],
+      "qualified_targets": [],
+      "adopted_by": []
     }
   ]
 }

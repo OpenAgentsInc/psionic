@@ -144,6 +144,77 @@ checkpoint forensics**:
      tokens (`K = 20%`) of held-out benchmarks vs. freshly authored post-cutoff
      canaries; statistically elevated Min-K%++ scores flag residual leakage.
 
+## 6. Worked Kneser-Ney perplexity and contamination permutation math
+
+**Why Kneser-Ney beats raw MLE $n$-gram counts for perplexity filtering:**
+Consider the word `"Francisco"`, which occurs 100 times in a corpus — almost
+exclusively inside `"San Francisco"`. Raw unigram MLE assigns `"Francisco"` a
+high unigram backoff probability, falsely rewarding broken text like `"the
+Francisco"`. **Interpolated Kneser-Ney** backs off not to raw token frequency,
+but to **continuation fertility** — how many *distinct left contexts* $N_{1+}(\cdot, w)$
+precede $w$:
+
+$$P_{\text{KN}}(w_t \mid w_{t-1}) = \frac{\max(c(w_{t-1}, w_t) - D,\; 0)}{c(w_{t-1})} + \lambda(w_{t-1})\, P_{\text{cont}}(w_t), \qquad P_{\text{cont}}(w_t) = \frac{N_{1+}(\cdot, w_t)}{\sum_{v} N_{1+}(\cdot, v)}$$
+
+Worked 2-gram check ($D = 0.75$, 10 distinct bigram types total):
+- Suppose $c(\text{in}) = 20$, $c(\text{in}, \text{Francisco}) = 0$, and
+  $N_{1+}(\text{in}, \cdot) = 4$ distinct continuations follow `"in"`, so
+  backoff weight $\lambda(\text{in}) = \frac{0.75 \times 4}{20} = 0.15$.
+- `"Francisco"` appears 100 times, all after `"San"` ($N_{1+}(\cdot, \text{Francisco}) = 1$),
+  so $P_{\text{cont}}(\text{Francisco}) = 1 / 10 = 0.10$ and
+  $P_{\text{KN}}(\text{Francisco} \mid \text{in}) = 0 + 0.15 \times 0.10 = 0.015$.
+- Contrast `"London"` appearing 20 times across 6 distinct predecessors
+  ($N_{1+}(\cdot, \text{London}) = 6$): $P_{\text{cont}}(\text{London}) = 0.60$ and
+  $P_{\text{KN}}(\text{London} \mid \text{in}) = 0.090$ — `6x` higher despite
+  `5x` lower raw count!
+
+**Fast hashed $n$-gram quality scorer (DCLM fastText inference in Coax):**
+
+```jai
+// Score tokenized words + hashed bigrams/trigrams in O(T * d) with zero heap allocs.
+fasttext_quality_score :: (
+    word_ids: []u32,
+    emb: []f32,          // [bucket_count * dim]
+    out_w: []f32,        // [dim] linear rubric head
+    bucket_count: u64,
+    dim: int
+) -> f32 {
+    avg: [128]f32;
+    for k: 0..<dim { avg[k] = 0.0; }
+    count := 0;
+    for t: 0..<word_ids.count {
+        // Unigram + hashed bigram
+        b0 := u64(word_ids[t]) % bucket_count;
+        row0 := int(b0) * dim;
+        for k: 0..<dim { avg[k] += emb[row0 + k]; }
+        count += 1;
+        if t + 1 < word_ids.count {
+            h := (u64(word_ids[t]) * 116049371 + u64(word_ids[t + 1])) % bucket_count;
+            row1 := int(h) * dim;
+            for k: 0..<dim { avg[k] += emb[row1 + k]; }
+            count += 1;
+        }
+    }
+    if count == 0 { return 0.0; }
+    inv := 1.0 / f32(count);
+    dot: f32 = 0.0;
+    for k: 0..<dim { dot += (avg[k] * inv) * out_w[k]; }
+    return dot;
+}
+```
+
+**Exact option-permutation exchangeability test for benchmark leakage:**
+Given an $M$-question 4-choice benchmark ($4! = 24$ option permutations per
+question), let $\ell_q^{(0)}$ be the checkpoint's log-likelihood of the
+published canonical text of question $q$, and $\ell_q^{(1)}, \dots, \ell_q^{(23)}$
+be the log-likelihoods of the 23 non-canonical option orderings (holding text
+bytes strictly equal!). Under the null hypothesis of **zero verbatim benchmark
+file memorization**, the canonical ordering's rank $R_q \in \{1, \dots, 24\}$ is
+uniform ($\mathbb{E}[R_q] = 12.5$, $\text{Var}(R_q) = (24^2 - 1)/12 = 47.917$).
+Across $M = 200$ questions, standardized statistic
+$Z = \frac{\sum_{q=1}^M (12.5 - R_q)}{\sqrt{200 \times 47.917}}$ follows
+$\mathcal{N}(0, 1)$: even **15%** leaked items shifts $Z > 4.2$ ($p < 1.3 \times 10^{-5}$)!
+
 ## Acceptance checks and independent evidence
 
 - **Classifier calibration & ROC:** On a held-out human-rubric test set of

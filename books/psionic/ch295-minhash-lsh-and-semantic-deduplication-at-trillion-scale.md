@@ -150,6 +150,82 @@ epoch, deduplicate the incoming dump *against* the frozen historical index
 first, and then deduplicate internally among the surviving fresh documents.
 Record the exact parent-index SHA-256 chain in the shard manifest.
 
+## 6. Worked hand example and Coax LSH kernel
+
+Walk a tiny 2-band, 2-row ($b = 2, r = 2, m = 4$) MinHash over prime $p = 31$
+on two 4-shingle documents sharing 3 shingles ($|A \cap B| = 3, |A \cup B| = 5$,
+true Jaccard $J = 3 / 5 = 0.60$):
+
+- Shingle IDs: $S(A) = \{2, 5, 9, 14\}$, $S(B) = \{2, 5, 9, 20\}$.
+- Four hash functions $h_i(x) = (a_i x + b_i) \bmod 31$ with
+  $(a, b) \in \{(3, 1), (7, 4), (11, 2), (5, 9)\}$:
+  - $h_1$: $S(A) \mapsto \{7, 16, 28, 12\} \implies \min = 7$;
+    $S(B) \mapsto \{7, 16, 28, 29\} \implies \min = 7$ (**match**).
+  - $h_2$: $S(A) \mapsto \{18, 8, 5, 9\} \implies \min = 5$;
+    $S(B) \mapsto \{18, 8, 5, 20\} \implies \min = 5$ (**match**).
+  - $h_3$: $S(A) \mapsto \{24, 26, 8, 1\} \implies \min = 1$;
+    $S(B) \mapsto \{24, 26, 8, 5\} \implies \min = 5$ (differ: $x = 14$ won in $A$).
+  - $h_4$: $S(A) \mapsto \{19, 3, 23, 17\} \implies \min = 3$;
+    $S(B) \mapsto \{19, 3, 23, 16\} \implies \min = 3$ (**match**).
+- Signatures: $\text{sig}(A) = [7, 5 \mid 1, 3]$ and
+  $\text{sig}(B) = [7, 5 \mid 5, 3]$.
+  - **Band 0** (`[7, 5]` vs. `[7, 5]`): **collides!** Emits candidate edge $(A, B)$.
+  - **Band 1** (`[1, 3]` vs. `[5, 3]`): misses.
+  - Analytical candidate probability at $J = 0.6$:
+    $1 - (1 - 0.6^2)^2 = 1 - 0.64^2 = 0.5904$. Exact Jaccard verification on the
+    emitted pair $(A, B)$ then measures $3 / 5 = 0.60$ directly.
+
+Fast branchless Mersenne-prime $p = 2^{61} - 1$ reduction in Coax avoids hardware
+64-bit integer division completely:
+
+```jai
+MERSENNE_61 :: 2305843009213693951; // (1 << 61) - 1
+
+// Exact (a * x + b) mod (2^61 - 1) using 128-bit shift-and-add folding.
+uhash_m61 :: (a: u64, b: u64, x: u64) -> u64 {
+    prod_lo, prod_hi := mul128(a, x);
+    // Fold high bits: 2^61 == 1 (mod 2^61 - 1)
+    lo := (prod_lo & MERSENNE_61) + ((prod_lo >> 61) | (prod_hi << 3));
+    if lo >= MERSENNE_61 { lo -= MERSENNE_61; }
+    lo += b;
+    if lo >= MERSENNE_61 { lo -= MERSENNE_61; }
+    return lo;
+}
+
+// Compute b band keys from shingle hashes in one streaming pass.
+minhash_bands :: (shingles: []u64, a: []u64, b_off: []u64, bands: int, rows: int, out_bands: []u64) {
+    m := bands * rows;
+    mins: [256]u64;
+    for i: 0..<m { mins[i] = 0xffff_ffff_ffff_ffff; }
+    for s_idx: 0..<shingles.count {
+        x := shingles[s_idx] & MERSENNE_61;
+        for i: 0..<m {
+            h := uhash_m61(a[i], b_off[i], x);
+            if h < mins[i] { mins[i] = h; }
+        }
+    }
+    for band: 0..<bands {
+        // Mix r row minimums into one 64-bit band bucket key
+        acc: u64 = 0x9e3779b97f4a7c15 ^ u64(band);
+        for r: 0..<rows {
+            v := mins[band * rows + r];
+            acc ^= v + 0x9e3779b97f4a7c15 + (acc << 6) + (acc >> 2);
+        }
+        out_bands[band] = acc;
+    }
+}
+```
+
+### Storage and I/O budget for a `100 TB` (`50B`-document) crawl
+
+| Stage | Bytes / doc | Total footprint (`50B` docs) | Peak RAM / worker | Bottleneck |
+| :--- | :---: | :---: | :---: | :--- |
+| Raw compressed WARC / Parquet | `~2,000 B` | `100 TB` | `2 GB` stream | Sequential NVMe/object read |
+| Pass 1 (`14` band tuples `(u64, u64)`) | `224 B` | `11.2 TB` (`4,096` buckets) | `4 GB` write buffers | Hash-partitioned NVMe write |
+| Pass 2 (bucket sort + star edges) | `~24 B` | `~1.2 TB` (`2.7 GB`/bucket) | `8 GB` radix sort | Embarrassingly parallel per bucket |
+| Pass 3 (`Hash-to-Min` 8 rounds) | `16 B` | `800 GB` active edges | `16 GB` | Sequential shuffle I/O |
+| Pass 4 (survivor bitset scan) | `1 bit` | **`6.25 GB` total!** | `6.25 GB` pinned | Pure sequential read/write |
+
 ## Acceptance checks and independent evidence
 
 - **MinHash unbiasedness proof check:** Over 10,000 synthetic document pairs

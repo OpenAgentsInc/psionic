@@ -203,4 +203,9 @@ psionic/check.sh --only bpe-train --jobs 8
 The [transcript](../../psionic/fixtures/bpe-train.out) is exact in debug and release.
 [The verification record](https://github.com/OpenAgentsInc/openagents/blob/main/docs/verification/psionic-ch77-2026-10-30.md)
 names the passing checks and fixture identities. No training, encoding,
-persistence or verification step opens or queries the GPU.
+persistence or verification step opens or queries the GPU. The design drafts in
+[chapter 287](ch287-modern-tokenizers-superwords-and-ngram-embeddings.md) and
+[chapter 298](ch298-bpe-unigram-superbpe-and-byte-latent-patching.md) specify
+linear-time priority-queue BPE, Unigram LM/SentencePiece, SuperBPE superword
+merging, byte-latent dynamic patching (BLT/H-Net), vocabulary-size compute
+scaling (`32k→256k`), and FOCUS vocabulary surgery.

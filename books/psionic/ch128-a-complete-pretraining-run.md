@@ -653,3 +653,4 @@ their scripts. Mutation of `pretrain.coax` leaves no survivors.
 
 - [Chapter plan](PLAN.md)
 - [nanochat target notes](../../psionic/docs/targets/nanochat.md)
+- Frontier pretraining design drafts: [Parts XXX–XXXIV (chapters 285–320)](ch285-pretraining-corpora-deduplication-and-filtering.md), covering varlen intra-document packing ([297](ch297-doremi-regmix-annealing-and-online-batch-selection.md)), isoFLOP and inference-optimal over-training laws ([306](ch306-isoflop-parabolas-overtraining-and-moe-scaling-laws.md)), silent-bug forensics ([319](ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md)), and the end-to-end proxy-to-flagship blueprint ([320](ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md)).

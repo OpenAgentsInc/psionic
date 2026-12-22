@@ -142,6 +142,69 @@ SpikeRecoveryPolicy :: struct {
   slightly so mask flips stabilize cleanly), unlocking Blackwell/Hopper `2x`
   sparse Tensor Core throughput at `< 1%` accuracy drop.
 
+## 6. Exact Coax Philox stochastic rounding and 16-point Walsh-Hadamard kernels
+
+Both core primitives of narrow-precision pretraining — stateless counter-based
+stochastic rounding (`FP32 → BF16`) and in-register orthogonal outlier rotation
+(`FWHT-16`) — take under 40 lines of pure integer/float arithmetic with zero
+lookup tables:
+
+```jai
+// Stateless 4-round Philox-2x32 counter PRNG returning 32 uniform random bits
+// keyed deterministically by (global_step, elem_linear_idx).
+philox_u32 :: (step: u64, idx: u64) -> u32 {
+    lo := u32(idx & 0xffff_ffff);
+    hi := u32((idx >> 32) ^ (step * 0x9e3779b97f4a7c15));
+    k0 := u32(step & 0xffff_ffff);
+    for r: 0..<6 {
+        prod := u64(lo) * 0xD2511F53;
+        new_lo := u32(prod >> 32) ^ hi ^ k0;
+        hi = u32(prod & 0xffff_ffff);
+        lo = new_lo;
+        k0 += 0x9E3779B9;
+    }
+    return lo;
+}
+
+// Unbiased FP32 -> BF16 stochastic rounding (preserves NaN/Inf, exact E[SR(x)] == x).
+sr_f32_to_bf16_bits :: (x_bits: u32, rand_u16: u16) -> u16 {
+    exp_mask: u32 = 0x7f80_0000;
+    if (x_bits & exp_mask) == exp_mask {
+        // Inf or NaN: preserve payload without wrapping into negative zero!
+        return u16((x_bits >> 16) | (ifx (x_bits & 0x007f_ffff) != 0 then 1 else 0));
+    }
+    rounded := x_bits + u32(rand_u16);
+    return u16(rounded >> 16);
+}
+
+// In-place normalized 16-element Fast Walsh-Hadamard Transform (Q^T Q == I):
+// 4 butterfly stages = 64 add/subs, 16 sign flips, 16 * 0.25 exact exponent scales.
+rht16_inplace :: (x: *[16]f32, sign_mask: u16) {
+    for i: 0..<16 {
+        if ((sign_mask >> i) & 1) != 0 { (<<x)[i] = -(<<x)[i]; }
+    }
+    stride := 1;
+    while stride < 16 {
+        i := 0;
+        while i < 16 {
+            for j: 0..<stride {
+                u := (<<x)[i + j];
+                v := (<<x)[i + j + stride];
+                (<<x)[i + j]          = u + v;
+                (<<x)[i + j + stride] = u - v;
+            }
+            i += stride * 2;
+        }
+        stride *= 2;
+    }
+    for i: 0..<16 { (<<x)[i] *= 0.25; } // 1 / sqrt(16) == 0.25 (exact IEEE exponent -2!)
+}
+```
+
+Notice why `B = 16` (`NVFP4`) and `B = 64` are uniquely clean in floating point:
+$1 / \sqrt{16} = 0.25 = 2^{-2}$ and $1 / \sqrt{64} = 0.125 = 2^{-3}$ are **exact
+powers of two** — scaling introduces **zero mantissa rounding error**!
+
 ## Acceptance checks and independent evidence
 
 - **Block-FP8 & RHT-FP4 numerical proof:** On a synthetic `4096×4096` GEMM

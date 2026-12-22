@@ -508,4 +508,9 @@ printed different losses
 Coax's CPU intrinsics now use fixed kernels too (#12917); this chapter keeps
 its original bounded math profile and recording.
 [The verification record](https://github.com/OpenAgentsInc/openagents/blob/main/docs/verification/psionic-ch124-muon-2026-10-31.md)
-records the checks, mutation and native evidence.
+records the checks, mutation and native evidence. For large-scale pretraining
+extensions — Moonlight RMS-matched Muon, Distributed Shampoo and SOAP,
+$\mu$P/CompleteP width-and-depth transfer, WSD schedules, and FP8/NVFP4
+Hadamard + Philox stochastic-rounding stability — see the design drafts in
+[chapters 303–305](ch303-muon-shampoo-soap-and-second-order-preconditioning.md)
+and [chapter 316](ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md).

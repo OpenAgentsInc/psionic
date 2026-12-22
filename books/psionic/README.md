@@ -22,9 +22,9 @@ are now Parts IV and V of the Metaverse Engine book.
 
 ## Start here
 
-- **Navigating 310 chapters (Core ML & Executor Spine vs. Model Targets Appendix):**
+- **Navigating 320 chapters (Core ML & Executor Spine vs. Model Targets Appendix):**
   Start with the **Core ML & Executor Spine** (Parts I–V, X–XII, XX, XXII–XXIV,
-  XXVIII, and XXX–XXXIII: tensors, inference primitives, decision services, Pylons,
+  XXVIII, and XXX–XXXIV: tensors, inference primitives, decision services, Pylons,
   autodiff, exact compiled weight executors, hybrid routing, live Bitcoin
   settlement, Byzantine-safe decentralized training, and frontier pretraining
   engineering from scratch). Treat individual model-architecture
@@ -440,18 +440,32 @@ run examples directly without the check command.
 | [308. FSDP2, Tensor, Context, DualPipe and Expert Parallelism](ch308-fsdp2-tensor-context-dualpipe-and-expert-parallelism.md) | Unimplemented: design draft | Exact per-GPU HBM and collective-volume equations across FSDP2/HSDP, Megatron TP+SP, Pipeline 1F1B/ZeroBubble ($B+W$ split)/DualPipe bidirectional overlap, Zigzag Ring Attention vs. DeepSpeed Ulysses/USP, DeepEP asymmetric-SM all-to-all dispatch, and a 5D cluster placement solver. |
 | [309. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) | Unimplemented: design draft | Online softmax forward/backward tiling + Hopper/Blackwell TMA warp-group ping-pong for FlashAttention-3/4, chunked fused linear cross-entropy backward derivation, selective activation checkpointing, Triton/CUTLASS epilogue fusion, NCCL NVLS tuning, `< 2s` host-DRAM async checkpoints, straggler histograms, matmul SDC canaries, and DiLoCo WAN islands. |
 | [310. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) | Unimplemented: design draft | Tokenizer-invariant 8-bucket BPB evaluation, permutation/Min-K%++ contamination audits, TopK & JumpReLU SAEs + cross-checkpoint circuit tracing, EAGLE-3 & DFlash parallel block-diffusion drafters + 4-bit KV co-design, procedural IRT benchmarks, Goodhart/weak-to-strong audits, and 4-level parity + interleaved `ctl→cand→ctl` autonomous ML/kernel research loops. |
+| [311. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch311-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) | Unimplemented: design draft | Source-grounded WRAP/Nemotron rephrasing, knowledge-graph/persona textbook synthesis, compiler/Lean/SymPy verifier gating, exact synthesis-vs-training FLOP break-even economics, and collapse-free human-accumulation bounds + diversity entropy gates. |
+| [312. Code and math pretraining: execution traces, git histories and formal corpora](ch312-code-and-math-pretraining-execution-traces-and-formal-corpora.md) | Unimplemented: design draft | LSP/AST call-graph repository maps, git commit-diff and PR-review state transitions, interpreter execution-trace world modeling, multi-file arXiv LaTeX macro expansion, and Lean 4 formal proof pairing. |
+| [313. Multimodal early-fusion: native vision, audio and interleaved pretraining](ch313-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) | Unimplemented: design draft | Native-resolution patch stems vs. VQ/Transfusion hybrids, 3D M-RoPE (reducing bit-for-bit to 1D RoPE on text), Mixture-of-Transformers (MoT) modality-routed weights + QK-Norm stability, Mimi/SoundStream RVQ dual-AR speech+text interleaving, and modality loss balancing. |
+| [314. Mid-training engineering: 1M context extension, capability injection and model soups](ch314-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) | Unimplemented: design draft | Progressive `8k→64k→256k→1M` ABF/YaRN context rungs, RULER multi-hop long-range synthesis, cooldown reasoning/tool-schema pre-seeding, and multi-branch WSD cooldown merging via linear, SLERP, and TIES/DARE model soups. |
+| [315. Model upcycling: dense-to-MoE, depth/width growth and architecture distillation](ch315-model-upcycling-width-depth-growth-and-architecture-distillation.md) | Unimplemented: design draft | Fine-grained + shared sparse MoE upcycling, antisymmetric function-preserving width/depth expansion (Net2Net/LiGO/Depth-Up-Scaling), activation-weighted SVD MHA→MLA surgery, and 3-stage MOHAWK/RADLADS attention→Gated DeltaNet distillation in `< 3%` FLOPs. |
+| [316. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) | Unimplemented: design draft | Block-128 FP8/unsigned-UF8 and 4-bit factored AdamW moments (`5.8x–11.6x` HBM reduction), whole-matrix owner sharding for distributed Muon and async-`eigh` SOAP, multi-tensor fused kernels, and zero-stall PCIe Gen5 / NVLink-C2C CPU optimizer offloading. |
+| [317. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch317-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) | Unimplemented: design draft | Quadratic-cost LPT + per-document Zigzag DP/CP load balancing (`<= 5%` skew), 2D Unified Sequence Parallelism (`USP = intra-node Ulysses × inter-node Ring`), LIFO host-DRAM activation offloading, and exact global valid-token gradient denominators. |
+| [318. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch318-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) | Unimplemented: design draft | Silicon ridge points and 10 shape-alignment invariants (`d_h = 128`, `256 · TP` MXU/TCGen05 multiples, `128 · TP` padded vocab, MoE tile floors) across H100/H200, Blackwell B200/RTX PRO 6000 (`NVFP4`+TMEM), Cloud TPU `v6e` (`256×256` MXU+ICI), and Apple M5 Max Metal 4. |
+| [319. Pretraining forensics: silent bugs, bitwise determinism and post-mortem playbooks](ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md) | Unimplemented: design draft | Catalog and automated step-0/step-2 traps for the 15 deadliest silent pretraining bugs (label shifts, norm WD, cross-doc bleed, per-rank masked denominators, BF16 `pos > 256` RoPE truncation, `TP` grad-norm double counting, resume replay), plus bitwise-deterministic reduction trees. |
+| [320. End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship](ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md) | Unimplemented: design draft | Complete synthesis runbook: canonical SuperBPE + Engram + MLA/Gated-DeltaNet + aux-loss-free MoE + CompleteP/Muon + FP8/NVFP4 architecture, `12%` 4-rung proxy ladder (`30M→2.5B`) + `88%` flagship budget split, and seven machine-checked Go/No-Go gates (`G0`–`G6`). |
 
-Parts XXX–XXXIII ([chapters 285–310](ch285-pretraining-corpora-deduplication-and-filtering.md))
-specify Psionic's complete open-science frontier pretraining handbook as
-design drafts — starting with the 10-chapter architectural overview in Part XXX
-([285–294](ch285-pretraining-corpora-deduplication-and-filtering.md)) and expanding
-into 16 deep-dive mathematical, algorithmic, and systems chapters across Parts
-XXXI–XXXIII ([295–310](ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md))
+Parts XXX–XXXIV ([chapters 285–320](ch285-pretraining-corpora-deduplication-and-filtering.md))
+specify Psionic's 36-chapter open-science frontier pretraining handbook as
+design drafts — progressing from the 10-chapter architectural overview in Part
+XXX ([285–294](ch285-pretraining-corpora-deduplication-and-filtering.md)) through
+26 deep-dive mathematical, algorithmic, and systems chapters across Parts
+XXXI–XXXIV ([295–320](ch295-minhash-lsh-and-semantic-deduplication-at-trillion-scale.md))
 covering deduplication, quality filtering, DoReMi/RegMix/RHO-LOSS, SuperBPE/BLT,
 Engram hashed n-gram memory, MLA/NSA, Gated DeltaNet/TTT/Titans, aux-loss-free
 MoE/MTP/mHC/block diffusion, Muon/SOAP, $\mu$P/CompleteP/WSD, FP8/FP4 Hadamard
 & spike forensics, isoFLOP scaling laws, 5D parallelism/DualPipe, FlashAttention-3/4
-& SDC canaries, and BPB/SAE/DFlash/autonomous ML research loops.
+& SDC canaries, BPB/SAE/DFlash/auto-ML R&D, verifier-gated synthetic loops,
+execution-trace code/math corpora, native multimodal early-fusion, `1M`
+mid-training & model soups, upcycling & MOHAWK distillation, 8-bit/offloaded
+optimizer internals, million-token `USP` systems, Hopper/Blackwell/TPU/Metal
+co-design, the 15 silent-bug forensic traps, and the `G0`–`G6` flagship runbook.
 
 Part XXIX ([chapters 275–284](ch275-olmicro-architecture-and-pinning.md),
 specified in [the Olmicro target document](../../psionic/docs/targets/olmicro.md) and

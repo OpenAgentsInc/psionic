@@ -394,6 +394,19 @@
 - [309. FlashAttention-3/4, chunked cross-entropy, GEMM epilogues and fleet reliability](ch309-flashattention-chunked-ce-gemm-epilogues-and-fleet-reliability.md) — design draft
 - [310. BPB harnesses, SAE circuits, speculative drafters and autonomous ML R&D](ch310-bpb-harnesses-sae-circuits-drafters-and-autonomous-ml-rd.md) — design draft
 
+**XXXIV. Synthesis, upcycling, hardware co-design and the flagship blueprint**
+
+- [311. Synthetic pretraining corpora, formal verifiers and collapse-free loops](ch311-synthetic-pretraining-corpora-verifiers-and-collapse-free-loops.md) — design draft
+- [312. Code and math pretraining: execution traces, git histories and formal corpora](ch312-code-and-math-pretraining-execution-traces-and-formal-corpora.md) — design draft
+- [313. Multimodal early-fusion: native vision, audio and interleaved pretraining](ch313-multimodal-early-fusion-vision-audio-and-interleaved-pretraining.md) — design draft
+- [314. Mid-training engineering: 1M context extension, capability injection and model soups](ch314-mid-training-annealing-long-context-extension-and-checkpoint-merging.md) — design draft
+- [315. Model upcycling: dense-to-MoE, depth/width growth and architecture distillation](ch315-model-upcycling-width-depth-growth-and-architecture-distillation.md) — design draft
+- [316. Optimizer internals: 8-bit/FP4 moments, sharded Muon/SOAP and zero-stall offload](ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md) — design draft
+- [317. Million-token training systems: varlen load balancing, activation offload and CP+PP](ch317-long-context-systems-varlen-packing-kv-offload-and-million-token-training.md) — design draft
+- [318. Hardware-aware architecture co-design across Hopper, Blackwell, Cloud TPU and Apple Metal](ch318-hardware-aware-architecture-co-design-for-hopper-blackwell-tpu-and-metal.md) — design draft
+- [319. Pretraining forensics: silent bugs, bitwise determinism and post-mortem playbooks](ch319-pretraining-forensics-silent-bugs-determinism-and-reproducibility-audits.md) — design draft
+- [320. End-to-end frontier pretraining blueprint: from 100M proxy ladder to flagship](ch320-end-to-end-frontier-pretraining-blueprint-from-100m-proxy-to-flagship.md) — design draft
+
 Proposed: [full table of contents and prerequisites](PLAN.md), from early
 Elephant/Mammoth through gpt-oss, Mistral and DeepSeek, nanochat
 pretraining/post-training, NVIDIA retrieval, vision, motion, speech, scientific
@@ -404,7 +417,7 @@ engineering from scratch.
 Chapters 1–199, 215–250, 253–255, 257–259, and 266–284 have runnable code
 (200–214 and 251–252 moved to [Coder](https://github.com/OpenAgentsInc/openagents/blob/main/books/coder/SUMMARY.md)); the
 [introduction](README.md) table gives each one's exact status. Small-robot
-chapters 256 and 260–265 and frontier-pretraining chapters 285–310 remain
+chapters 256 and 260–265 and frontier-pretraining chapters 285–320 remain
 design drafts.
 Earlier chapter status rows retain their runnable scopes.
 The physics engine and spacecraft chapters

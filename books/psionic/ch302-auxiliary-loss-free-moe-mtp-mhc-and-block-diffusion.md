@@ -149,6 +149,63 @@ enable parallel multi-token generation and arbitrary-order infilling:
    unmasking of `4–8` high-confidence tokens per forward step via confidence-ordered
    remasking!).
 
+## 6. Worked aux-loss failure example, mHC Sinkhorn Coax kernel & block-diffusion sampler
+
+**Concrete 2-expert counterexample showing why classic $\mathcal{L}_{\text{aux}}$ corrupts specialization:**
+Suppose a corpus is `80%` English prose and `20%` formal math, and a 2-expert
+`top-1` layer has cleanly specialized Expert 1 to prose and Expert 2 to math.
+- Optimal semantic routing assigns $f_1 = 0.80, P_1 = 0.80$ and
+  $f_2 = 0.20, P_2 = 0.20$.
+- Classic auxiliary loss evaluates $2 \cdot (0.80^2 + 0.20^2) = 2 \cdot 0.68 = \mathbf{1.36}$
+  (vs. minimum `1.00` at `50/50`), applying a perpetual nonzero gradient
+  $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial z_1} > 0$ that **forces
+  30% of English prose tokens into the math expert** on every step!
+- Under **aux-loss-free bias routing**, only the non-differentiable selection
+  threshold $b_2 - b_1$ shifts gently until Expert 2 handles rarer literary/structured
+  prose alongside math (`50/50` hardware load), while the **combining gate
+  $g_{t,i}$ and router weights $e_i$ suffer zero auxiliary gradient distortion**!
+
+**4-lane Manifold Hyper-Connection (mHC) Sinkhorn-Knopp projection in Coax:**
+
+```jai
+// Projects unconstrained 4x4 logits onto the Birkhoff polytope of doubly
+// stochastic matrices (row sums == 1, col sums == 1, ||P||_2 <= 1).
+sinkhorn_birkhoff_4x4 :: (logits: [16]f32, iters: int, out_p: *[16]f32) {
+    m_max: f32 = logits[0];
+    for i: 1..<16 { if logits[i] > m_max { m_max = logits[i]; } }
+    p: [16]f32;
+    for i: 0..<16 { p[i] = exp(logits[i] - m_max) + 1.0e-12; }
+    for step: 0..<iters {
+        // Row normalization
+        for r: 0..<4 {
+            rs := p[r*4+0] + p[r*4+1] + p[r*4+2] + p[r*4+3];
+            inv := 1.0 / rs;
+            for c: 0..<4 { p[r*4+c] *= inv; }
+        }
+        // Column normalization
+        for c: 0..<4 {
+            cs := p[0*4+c] + p[1*4+c] + p[2*4+c] + p[3*4+c];
+            inv := 1.0 / cs;
+            for r: 0..<4 { p[r*4+c] *= inv; }
+        }
+    }
+    <<out_p = p;
+}
+```
+
+**Confidence-ordered parallel unmasking for Block Diffusion (`B = 16`):**
+Within block $b$ initialized to `16` `<MASK>` tokens (conditioning on exact
+cached KV from blocks `< b`):
+1. Run 1 bidirectional forward pass over the `16`-token block to obtain
+   predictive distributions $p_\theta(x^{(i)} \mid x_{\text{masked}})$ and
+   top-1 confidences $c_i = \max_v p_\theta(v \mid x_{\text{masked}})$ at all
+   remaining masked positions.
+2. Unmask **all** positions with $c_i \ge \tau_{\text{conf}}$ (e.g. `0.90`), or
+   at least the top-$k$ (`k = 2..4`) highest-confidence positions if none exceed
+   $\tau_{\text{conf}}$ — resolving easy syntax tokens in parallel (`3–5` steps
+   total for a `16`-token block!) before committing the finished block into the
+   causal KV cache.
+
 ## Acceptance checks and independent evidence
 
 - **Aux-loss-free MoE balance & zero-gradient bias:** Verify `∂L / ∂b_i == 0`

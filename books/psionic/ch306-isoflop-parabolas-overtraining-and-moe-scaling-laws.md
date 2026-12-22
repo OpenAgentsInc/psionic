@@ -120,6 +120,64 @@ serving latency and cluster power for every subsequent user turn!
      (compiler / math proof checker) shifts the irreducible floor $E$ strictly
      *downward*!
 
+## 4. Worked lifecycle over-training table and Coax isoFLOP fitter
+
+Suppose symmetric Chinchilla exponents $\alpha = \beta = 0.5$ ($D_{\text{chin}}^* = 20 N$),
+training hardware MFU = `45%`, and memory-bound decode hardware utilization is
+`3x` costlier per FLOP than dense prefill/training ($c_{\text{serve}} / c_{\text{train}} \approx 3.0 \implies$
+effective inference FLOP weight `1.0` vs. training `1.0` in $6 N D_{\text{train}} + 6 N D_{\text{inf}}$).
+Compare Chinchilla-optimal vs. lifecycle-optimal $(N, D_{\text{train}})$ to hit
+the **exact same target validation loss** across lifetime served volume
+$D_{\text{inf}}$:
+
+| Lifetime Served Tokens $D_{\text{inf}}$ | Chinchilla Choice ($20\,\text{tok/P}$) | Lifecycle-Optimal Choice | Over-Training Ratio ($D/N$) | Total Train+Serve Cost Savings |
+| :--- | :---: | :---: | :---: | :---: |
+| `0` (benchmark paper only) | `70B` @ `1.4T` tok | `70B` @ `1.4T` tok | `20x` | `0%` (baseline) |
+| `5T` tokens (`~1` month prod) | `70B` @ `1.4T` tok | `36B` @ `2.7T` tok | `75x` | **`34%` cheaper** |
+| `50T` tokens (flagship API) | `70B` @ `1.4T` tok | `19B` @ `5.2T` tok | `274x` | **`68%` cheaper** |
+| `500T` tokens (edge + local fleet) | `70B` @ `1.4T` tok | **`9B` @ `11.0T` tok** | **`1,220x`** | **`85%` cheaper + fits 1 laptop GPU!** |
+
+```jai
+// Exact closed-form ordinary-least-squares parabola fit y = a*x^2 + b*x + c
+// over x_i = ln(N_i), returning ln(N*) = -b / (2a) and minimum loss L* = c - b^2/(4a),
+// refusing non-convex (a <= 0) or unbracketed fits!
+fit_isoflop_parabola :: (ln_n: []f64, loss: []f64, out_ln_n_star: *f64, out_l_star: *f64) -> bool {
+    m := ln_n.count;
+    if m < 4 || loss.count != m { return false; }
+    // Center x around mean for numerical conditioning of normal equations
+    x_mean: f64 = 0.0;
+    x_min := ln_n[0];
+    x_max := ln_n[0];
+    for i: 0..<m {
+        x_mean += ln_n[i];
+        if ln_n[i] < x_min { x_min = ln_n[i]; }
+        if ln_n[i] > x_max { x_max = ln_n[i]; }
+    }
+    x_mean /= f64(m);
+    s0 := f64(m); s1 := 0.0; s2 := 0.0; s3 := 0.0; s4 := 0.0;
+    sy := 0.0; sxy := 0.0; sx2y := 0.0;
+    for i: 0..<m {
+        u := ln_n[i] - x_mean;
+        u2 := u * u;
+        s1 += u; s2 += u2; s3 += u2 * u; s4 += u2 * u2;
+        sy += loss[i]; sxy += u * loss[i]; sx2y += u2 * loss[i];
+    }
+    // 3x3 Cramer's rule on symmetric moment matrix [[s4, s3, s2], [s3, s2, s1], [s2, s1, s0]]
+    det := s4*(s2*s0 - s1*s1) - s3*(s3*s0 - s1*s2) + s2*(s3*s1 - s2*s2);
+    if abs(det) < 1.0e-18 { return false; }
+    a := (sx2y*(s2*s0 - s1*s1) - s3*(sxy*s0 - s1*sy) + s2*(sxy*s1 - s2*sy)) / det;
+    b := (s4*(sxy*s0 - s1*sy) - sx2y*(s3*s0 - s1*s2) + s2*(s3*sy - sxy*s2)) / det;
+    c := (s4*(s2*sy - sxy*s1) - s3*(s3*sy - sxy*s2) + sx2y*(s3*s1 - s2*s2)) / det;
+    if a <= 1.0e-6 { return false; } // must be strictly convex upward!
+    u_star := -b / (2.0 * a);
+    n_star := x_mean + u_star;
+    if n_star <= x_min || n_star >= x_max { return false; } // must lie strictly inside bracket!
+    <<out_ln_n_star = n_star;
+    <<out_l_star    = c - (b * b) / (4.0 * a);
+    return true;
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **Held-out 10x compute extrapolation:** Fitting isoFLOP parabolas on tiers

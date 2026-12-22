@@ -110,6 +110,44 @@ pretraining FLOPs $C_{\text{train}}$:
 | Coding / math / formal verification | **Yes (exact)** | Search depth + base support | Medium-large pretrained base (`30B–100B` MoE) + heavy RLVR & test-time search |
 | Long-document synthesis (`128k–1M`) | Partial | KV bandwidth & retrieval | Hybrid SSM+MLA base + mid-training long-ctx curriculum |
 
+## 5. Worked emergence calculation & unbiased Chen `pass@k` estimator
+
+**Why smooth BPB looks like "sudden emergence" on exact-match benchmarks:**
+Suppose 5-digit multiplication requires predicting $m = 6$ answer digits
+correctly in sequence, and a family of models improves per-digit bits-per-token
+smoothly by `0.35` bits every `10x` in compute:
+
+| Compute $C$ | Per-digit NLL (nats) | Per-digit prob $e^{-\text{NLL}}$ | Exact 6-digit accuracy $e^{-6 \cdot \text{NLL}}$ | Naive conclusion vs. reality |
+| :---: | :---: | :---: | :---: | :--- |
+| $10^{19}$ | `1.20` | `30.1%` | **`0.07%`** | Looks "completely flat at zero" |
+| $10^{20}$ | `0.95` | `38.7%` | **`0.33%`** | Still looks "zero" on a 200-item test! |
+| $10^{21}$ | `0.70` | `49.7%` | **`1.50%`** | Faint stirrings |
+| $10^{22}$ | `0.45` | `63.8%` | **`6.72%`** | "Inflection point!" |
+| $10^{23}$ | `0.20` | `81.9%` | **`30.12%`** | "Sudden emergent jump!" |
+| $10^{24}$ | `0.08` | `92.3%` | **`61.88%`** | Smooth exponential of linear NLL all along! |
+
+Measuring continuous solution NLL/BPB sees the exact `-0.25` nat/decade slope
+already at $10^{19}$–$10^{20}$ FLOPs — 4 orders of magnitude before exact match
+visibly moves!
+
+**Unbiased `pass@k` estimator in Coax (never compute $1 - (1 - c/n)^k$!):**
+Given $n \ge k$ independent rollout samples on a problem of which $c$ pass the
+verifier, the plug-in estimate $1 - (1 - c/n)^k$ has severe positive finite-sample
+bias. Use the exact unbiased hypergeometric estimator
+$1 - \binom{n - c}{k} / \binom{n}{k}$ computed in overflow-free product form:
+
+```jai
+pass_at_k_unbiased :: (n: int, c: int, k: int) -> f64 {
+    if n < k || k <= 0 || c < 0 || c > n { return 0.0; }
+    if n - c < k { return 1.0; }
+    prod: f64 = 1.0;
+    for i: 0..<k {
+        prod *= f64(n - c - i) / f64(n - i);
+    }
+    return 1.0 - prod;
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **Two-stage prediction error:** Fitting Stage 1 (`C → L_f`) on `10M–300M`

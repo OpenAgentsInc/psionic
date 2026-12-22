@@ -141,6 +141,78 @@ PackedSequenceBatch :: struct {
   $\mathcal{L}_{\text{irr}}$) — frequently yielding `1.3x–1.8x` faster
   convergence per backward token!
 
+## 6. Worked DoReMi step, RHO-LOSS table and Coax varlen packer
+
+**Worked 3-domain DoReMi update (why subtracting $\mathcal{L}_{\text{ref}}$ is essential):**
+Suppose we mix 3 domains at step $t$ with current weights
+$\alpha^{(t)} = (0.60, 0.25, 0.15)$ across `(Web, Code, Math)`, step size
+$\eta_\alpha = 1.0$, and smoothing floor $c = 0.03$:
+
+| Domain $k$ | $\alpha_k^{(t)}$ | Proxy loss $\mathcal{L}_k(\theta_t)$ | Ref loss $\mathcal{L}_k(\theta_{\text{ref}})$ | Excess $e_k = \max(0, \Delta)$ | $\tilde{\alpha}_k = \alpha_k e^{\eta_\alpha e_k}$ | Normalized $\alpha_k^{(t+1)}$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Web` (noisy!) | `0.60` | `3.10` | `3.15` | **`0.00`** | `0.6000` | **`0.464`** ($\downarrow$) |
+| `Code` | `0.25` | `1.45` | `1.15` | **`0.30`** | `0.3375` | **`0.265`** ($\uparrow$) |
+| `Math` | `0.15` | `2.20` | `1.55` | **`0.65`** | `0.2873` | **`0.271`** ($\uparrow\uparrow$) |
+
+Notice what would have happened *without* $\mathcal{L}_{\text{ref}}$: noisy
+`Web` has the highest raw loss (`3.10` vs. `1.45` on `Code`) and would have
+captured `> 80%` of the mixture! Subtracting irreducible reference entropy
+isolates **excess learnable gap**, automatically shifting weight from saturated
+`Web` (`0.60 → 0.464`) into under-learned `Math` (`0.15 → 0.271`).
+
+**Worked 4-token RHO-LOSS selection (`k = 2`, selecting top 2 of 4 tokens):**
+- Token A (`"the"`): $\mathcal{L}_{\text{train}} = 0.2$, $\mathcal{L}_{\text{irr}} = 0.2 \implies \text{RHO} = 0.0$ *(already learned — skip)*.
+- Token B (random UUID `"f83a"`): $\mathcal{L}_{\text{train}} = 6.8$, $\mathcal{L}_{\text{irr}} = 6.7 \implies \text{RHO} = 0.1$ *(irreducible noise — skip!)*.
+- Token C (carry digit `"4"` in `17*8=136` step): $\mathcal{L}_{\text{train}} = 2.9$, $\mathcal{L}_{\text{irr}} = 0.1 \implies \text{RHO} = \mathbf{2.8}$ *(select!)*.
+- Token D (API identifier `cu_seqlens`): $\mathcal{L}_{\text{train}} = 3.4$, $\mathcal{L}_{\text{irr}} = 0.5 \implies \text{RHO} = \mathbf{2.9}$ *(select!)*.
+
+**Deterministic First-Fit-Decreasing (FFD) varlen packer in Coax:**
+
+```jai
+// Packs documents <= seq_len into fixed-length rows with zero cross-doc bleed,
+// emitting exact per-token pos_ids (resetting at 0 per doc) and cu_seqlens.
+pack_ffd_row :: (
+    docs: [][]u32,       // pre-sorted descending by length, each <= seq_len
+    used: []bool,
+    seq_len: int,
+    pad_id: u32,
+    out_tokens: []u32,   // [seq_len]
+    out_pos: []u32,      // [seq_len]
+    out_mask: []u8,      // [seq_len]
+    out_cu: []u32        // [max_docs_per_row + 1], returns doc_count + 1
+) -> int {
+    cursor := 0;
+    n_docs := 0;
+    out_cu[0] = 0;
+    for i: 0..<docs.count {
+        if used[i] { continue; }
+        dlen := docs[i].count;
+        if dlen == 0 || cursor + dlen > seq_len { continue; }
+        used[i] = true;
+        for t: 0..<dlen {
+            out_tokens[cursor + t] = docs[i][t];
+            out_pos[cursor + t]    = u32(t);             // critical: reset RoPE at doc start!
+            out_mask[cursor + t]   = u8(ifx t > 0 then 1 else 0); // BOS predicts nothing prior
+        }
+        cursor += dlen;
+        n_docs += 1;
+        out_cu[n_docs] = u32(cursor);
+        if cursor == seq_len { break; }
+    }
+    // Pad any tiny tail (< 0.5% with FFD) as a masked dummy span
+    if cursor < seq_len {
+        for t: cursor..<seq_len {
+            out_tokens[t] = pad_id;
+            out_pos[t]    = 0;
+            out_mask[t]   = 0;
+        }
+        n_docs += 1;
+        out_cu[n_docs] = u32(seq_len);
+    }
+    return n_docs;
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **DoReMi & RegMix proxy sanity:** On a 6-domain synthetic mixture containing

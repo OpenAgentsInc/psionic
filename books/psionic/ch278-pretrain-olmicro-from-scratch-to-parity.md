@@ -429,3 +429,7 @@ gated GQA) from scratch on real Coax source text with Coax `#authority`
   training loops (`psionic/lib/olmicro-pretrain.coax`), close gates V2–V7
   against `allenai/olmicro-275m-base`, and record a real Stage 1 pretraining
   receipt with hardware, wall time, tokens/s, skip counts, and validation loss.
+- For the broader frontier pretraining design drafts extending Olmicro's hybrid
+  stack across data deduplication, SuperBPE/Engram, MLA/NSA, WY Gated DeltaNet
+  & Titans, aux-loss-free MoE/mHC, Muon/SOAP/CompleteP, FP8/NVFP4 stability,
+  isoFLOP scaling, and 5D parallelism, see [Parts XXX–XXXIV (chapters 285–320)](ch285-pretraining-corpora-deduplication-and-filtering.md).

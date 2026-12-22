@@ -136,6 +136,46 @@ $\eta \propto \sqrt{B}$ under AdamW while $B \le B_{\text{crit}}$).
 spaced across cooldown (**model soup**) — to cancel mini-batch stochastic
 oscillations at zero extra training FLOPs.
 
+## 6. Worked proxy-to-flagship CompleteP table and Coax coordinate check
+
+Suppose our proxy model has base width $d_0 = 256$, base depth $L_0 = 8$, head
+dim $d_h = 64$, tuned base values $\eta_{\text{base}} = 4 \times 10^{-3}$,
+$\sigma_{\text{base}} = 0.02$, $\epsilon_{\text{base}} = 10^{-8}$, and
+independent decay $\lambda_{\text{indep}} = 4 \times 10^{-4}$. Transferring
+zero-shot (`α = 1.0` CompleteP) to a **`32x` wider, `8x` deeper** flagship
+($d = 8{,}192, m = 32$; $L = 64, \ell_m = 8$):
+
+| Parameter / Rule | Proxy (`256d, 8L`) | Target (`8192d, 64L`) | Formula (`m = 32, l_m = 8, α = 1.0`) |
+| :--- | :---: | :---: | :--- |
+| Embedding init $\sigma_E$ & LR $\eta_E$ | `0.02` / `4.0e-3` | **`0.02` / `4.0e-3`** | Invariant (`Θ(1)`) |
+| Hidden matrix init $\sigma_W$ | `0.02` | **`0.003536`** | $\sigma_{\text{base}} / \sqrt{32}$ |
+| Hidden matrix AdamW LR $\eta_W$ | `4.0e-3` | **`1.25e-4`** | $\eta_{\text{base}} / 32 \cdot 8^0$ |
+| Residual branch multiplier | `1.0` | **`0.125`** | $\ell_m^{-1} = 1 / 8$ |
+| RMSNorm gain LR $\eta_{\text{LN}}$ | `4.0e-3` | **`4.0e-3`** | $\eta_{\text{base}} \cdot \ell_m^{0}$ |
+| Output head $W_{\text{out}}$ init & LR | `0.0` / `4.0e-3` | **`0.0` / `1.25e-4`** | Zero init + $\eta_{\text{base}} / 32$ |
+| AdamW denominator $\epsilon$ | `1.0e-8` | **`3.91e-11`** | $\epsilon_{\text{base}} / (32 \times 8)$ |
+| Independent decay $\lambda_{\text{indep}}$ | `4.0e-4` | **`4.0e-4`** | Strictly decoupled from $1/m$ LR! |
+
+```jai
+// Automated Coordinate Check gate: refuses a model config if per-layer feature
+// update RMS ||h_step1 - h_step0||_RMS drifts > tol_ratio across widths m_1 vs m_2.
+verify_coordinate_invariance :: (
+    rms_delta_narrow: []f32,   // [num_probe_layers] at width d_0
+    rms_delta_wide:   []f32,   // [num_probe_layers] at width m * d_0
+    max_ratio:        f32      // e.g. 1.25
+) -> bool {
+    if rms_delta_narrow.count != rms_delta_wide.count { return false; }
+    for l: 0..<rms_delta_narrow.count {
+        a := rms_delta_narrow[l];
+        b := rms_delta_wide[l];
+        if a <= 0.0 || b <= 0.0 { return false; }
+        ratio := ifx a > b then a / b else b / a;
+        if ratio > max_ratio { return false; }
+    }
+    return true;
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **Coordinate check (the gold-standard $\mu$P/CompleteP unit test):** Log

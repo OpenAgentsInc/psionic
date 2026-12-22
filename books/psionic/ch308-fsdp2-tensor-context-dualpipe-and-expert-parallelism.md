@@ -130,6 +130,31 @@ ParallelismPlan5D :: struct {
 }
 ```
 
+## 6. Two worked production cluster placements (`70B` Dense & `671B` MoE)
+
+### Case A — `70B` Dense (`80L, d=8192, GQA-8, T=8192`) on `256 × H100 80GB` (`32` nodes × `8` NVLink GPUs)
+- **Static state (`16 N`):** `1,120 GB` total.
+- **Bad placement (`TP = 8, PP = 1, FSDP = 32` across IB):** `TP = 8` eats intra-node
+  NVLink on every layer while `FSDP = 32` streams `420 GB` per step over
+  inter-node IB — workable only at large micro-batch accumulation.
+- **Clean 3D/HSDP placement (`TP = 4` intra-node, `PP = 4` ZeroBubble across
+  nodes, `DP/ZeRO-1 = 16`, `b = 1`, `M = 32` micro-batches, global batch `4.2M` tok):**
+  - Model params per stage (`70B / 16` = `4.38B`): `8.75 GB` BF16 weights +
+    `8.75 GB` grads + `(12 × 4.38B / 16) = 3.28 GB` ZeRO-1 sharded FP32 master/moments
+    = **`20.8 GB` static HBM/GPU**.
+  - Activations (`20` layers/stage, `TP+SP = 4`, SAC `~12 b T d / TP` = `0.20 GB/layer`,
+    `P = 4` in-flight 1F1B micro-batches): `4 × 20 × 0.20 GB` = **`16.0 GB` activation HBM/GPU**.
+  - **Total peak HBM:** **`~39 GB / 80 GB`** (plenty of headroom for chunked CE & NCCL buffers; `ZeroBubble` keeps pipeline waste `< 3%`, sustaining **`52%–56%` MFU**!).
+
+### Case B — `671B` MoE (`37B` active, `61L`, MLA `d_c=512`, `256` routed + `1` shared, `top-8`) on `2,048 × H800/H100`
+- **Placement (`TP = 1`, `PP = 16` DualPipe, `EP = 64` across 8 nodes w/ `M = 4` node-limited routing, `DP = 128` ZeRO-1):**
+  - Why **`TP = 1`**?! Because MLA shrinks KV projections and fine-grained
+    `EP = 64` already shards the massive MoE FFN (`256 / 64 = 4` experts/GPU!),
+    eliminating intra-layer `TP` `AllReduce` stalls completely!
+  - **DualPipe (`PP = 16`):** Overlaps `EP = 64` InfiniBand `AllToAll` dispatch/combine
+    100% behind the opposite-direction micro-batch's attention + MLA GEMMs,
+    cutting exposed communication to near zero!
+
 ## Acceptance checks and independent evidence
 
 - **Analytical HBM & comm solver accuracy:** Predicted peak HBM and exposed

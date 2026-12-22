@@ -128,6 +128,64 @@ beating dense perplexity!).
   $c_t^{KV,(1)}$ directly!), consistently cutting validation loss by `~0.01–0.02`
   nats.
 
+## 5. Hardware roofline analysis: why MLA and NSA unlock Tensor Cores in decode
+
+On an NVIDIA H100 SXM (`989 TFLOPS` BF16 Tensor Core, `3.35 TB/s` HBM3), the
+**machine ridge point** is $989 / 3.35 \approx \mathbf{295\text{ FLOPs/byte}}$.
+Any attention kernel whose arithmetic intensity falls below `295 FLOPs/byte` is
+starved on HBM bandwidth!
+
+In autoregressive decode (1 query token per sequence, $T$ cached KV tokens):
+- **Standard MHA (`n_kv = n_h`):** Reads $4 n_h d_h T$ bytes of KV cache to
+  perform $4 n_h d_h T$ FLOPs ($Q K^\top$ + $P V$). Arithmetic intensity =
+  **`1.0 FLOP/byte` (`0.34%` of H100 Tensor Core peak!)** regardless of batch
+  size $B$ because every sequence has its own distinct KV history!
+- **GQA-8 (`n_kv = n_h / 8`):** Shares each KV head across $g = 8$ query heads
+  in registers → intensity rises `8x` to **`8.0 FLOP/byte`** (`2.7%` peak).
+- **Absorbed MLA (`d_c = 512, d_r = 64, n_h = 128`):** All `128` query heads
+  share the **single** `576`-element latent vector $[c_s^{KV} \| k_s^R]$ in
+  shared memory! Each `1,152`-byte latent read fuels $4 \times 128 \times 576 = 294{,}912$
+  FLOPs → arithmetic intensity jumps to **`256 FLOPs/byte` (`~87%` of the H100
+  ridge point — `256x` higher Tensor Core utilization than MHA!)**!
+- **NSA in long prefill/decode (`GQA group g = 16`):** Sharing selected
+  `64`-token blocks across all `16` query heads inside a GQA group yields a
+  dense `[16, 64] × [64, 128]` Tensor Core MMA tile per selected block while
+  skipping `95%+` of unchosen HBM blocks.
+
+```jai
+// Absorbed MLA single-token decode kernel sketch (per sequence, shared c_kv across n_h heads):
+// q_nope: [n_h, d_c] (already pre-multiplied by W_UK^T!), q_rope: [n_h, d_r]
+// kv_cache_c: [T, d_c], kv_cache_r: [T, d_r]
+mla_absorbed_decode_ref :: (
+    q_nope: []f32, q_rope: []f32,
+    kv_c: []f32,   kv_r: []f32,
+    n_h: int, d_c: int, d_r: int, seq_len: int, scale: f32,
+    out_latent: []f32 // [n_h, d_c], then multiplied once by absorbed W_O * W_UV
+) {
+    for h: 0..<n_h {
+        m_max: f32 = -1.0e30;
+        l_sum: f32 = 0.0;
+        for c: 0..<d_c { out_latent[h * d_c + c] = 0.0; }
+        for s: 0..<seq_len {
+            dot: f32 = 0.0;
+            for c: 0..<d_c { dot += q_nope[h * d_c + c] * kv_c[s * d_c + c]; }
+            for r: 0..<d_r { dot += q_rope[h * d_r + r] * kv_r[s * d_r + r]; }
+            score := dot * scale;
+            m_new := ifx score > m_max then score else m_max;
+            alpha := exp(m_max - m_new);
+            p     := exp(score - m_new);
+            l_sum = alpha * l_sum + p;
+            for c: 0..<d_c {
+                out_latent[h * d_c + c] = alpha * out_latent[h * d_c + c] + p * kv_c[s * d_c + c];
+            }
+            m_max = m_new;
+        }
+        inv_l := 1.0 / l_sum;
+        for c: 0..<d_c { out_latent[h * d_c + c] *= inv_l; }
+    }
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **MLA train-vs-absorbed exact equivalence:** On random weights and length-512

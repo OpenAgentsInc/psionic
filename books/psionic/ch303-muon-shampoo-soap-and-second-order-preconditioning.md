@@ -133,6 +133,36 @@ at `< 5%` wall-clock overhead when `eigh` runs asynchronously across DP ranks!
   $y_t = (1 - \beta) z_t + \beta x_t$ (`x_t` is evaluated at validation/save
   time; zero extra memory beyond AdamW).
 
+## 4. Worked Newton-Schulz singular-value trajectory & distributed TP/FSDP2 Muon
+
+Trace the exact scalar polynomial $f(x) = 3.4445 x - 4.7750 x^3 + 2.0315 x^5$
+across `5` iterations starting from five normalized singular values
+$\sigma_0 \in \{10^{-3}, 10^{-2}, 0.10, 0.50, 0.99\}$ (comparing against classic
+cubic $g(x) = 1.5 x - 0.5 x^3$):
+
+| Initial $\sigma_0$ | Step 1 | Step 2 | Step 3 | Step 4 | **Step 5 (Quintic)** | Classic Cubic @ Step 5 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.001` | `0.0034` | `0.0119` | `0.0409` | `0.1376` | **`0.4220`** | `0.0076` (`55x` weaker!) |
+| `0.010` | `0.0344` | `0.1166` | `0.3659` | `0.8672` | **`0.7138`** | `0.0759` (`9.4x` weaker!) |
+| `0.100` | `0.3397` | `0.8342` | `0.7062` | `0.8588` | **`0.7087`** | `0.6565` |
+| `0.500` | `1.1893` | `0.9037` | `0.7850` | `0.8406` | **`0.7279`** | `0.9999` |
+| `0.990` | `0.7007` | `0.8559` | `0.7107` | `0.8598` | **`0.7080`** | `1.0000` |
+
+Every singular value from `0.01` up to `0.99` is compressed from a `99x` dynamic
+range into a tight **`[0.708, 0.728]` band (`< 3%` spread!)** in just 5 BF16
+steps!
+
+**Critical distributed trap — Muon under Tensor Parallelism (`TP`) and `FSDP2`:**
+Unlike elementwise AdamW (which commutes with arbitrary parameter slicing!),
+$\operatorname{NS}_5(B_t)$ is a **non-elementwise matrix function**:
+$\operatorname{NS}_5([B_1 \mid B_2]) \ne [\operatorname{NS}_5(B_1) \mid \operatorname{NS}_5(B_2)]$!
+Running Newton-Schulz independently on `TP`-sliced column shards changes the
+singular spectrum and degrades loss! Instead, shard **whole matrices across DP
+ranks** (or run a fast intra-node NVLink `AllGather` of the `TP` slices of
+$\tilde{B}_t$ on the owning DP rank, compute `NS_5` once on the full `m × n`
+matrix in BF16, and slice the orthogonal update back to `TP` shards — detailed
+further in [chapter 316](ch316-optimizer-internals-sharded-states-fp8-moments-and-async-cpu-offload.md)).
+
 ## Acceptance checks and independent evidence
 
 - **Muon Newton-Schulz spectrum & symmetry:** Across 100 random rectangular

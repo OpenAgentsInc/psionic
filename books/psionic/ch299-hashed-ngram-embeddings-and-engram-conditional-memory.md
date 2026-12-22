@@ -137,6 +137,70 @@ $\rho = P_{\text{MoE}} / P_{\text{sparse}} \in [0, 1]$:
   long-context retrieval (because attention heads stop spending capacity on
   local entity stitching), and code/API symbol accuracy.
 
+## 6. Grounding in Psionic's `deepseek-engram-lookup-v1` and exact backward pass
+
+Psionic already ships the verified inference lookup half of Engram in
+[chapter 94](ch094-memory-by-lookup.md) (`deepseek-engram-lookup-v1` on
+DeepSeek V4.1 Flash):
+- **Canonical map:** Compresses `129,280` raw BPE IDs via NFKC → NFD → mark
+  stripping → lowercasing into **exact `99,092` equivalence classes** (authenticated
+  by SHA-256 `c60a8632...`).
+- **24-head prime layout:** `8` heads × `{2, 3, 4}`-grams = `24` bucket ranges
+  per Engram layer (layers `1` and `14`), using 48 distinct primes starting
+  above `16,000,000` (`384,006,168` rows at layer 1; `384,016,682` rows at
+  layer 14).
+- **Row storage (`101.38 GB` per layer, `6,336 B` read per token):** Each row
+  stores `256` FP8 codes + `8` `UE8M0` scales (`1` scale per `32` elements =
+  `264` bytes/row). One token touches only `24 × 264 = 6,336` bytes per layer!
+- **Dead-position history masking (`EgHistory`):** Masked or pre-BOS positions
+  emit compressed pad ID `2` for itself and all older lookback slots so padding
+  and document boundaries never contaminate hash buckets.
+
+**Deriving the exact training backward pass for gated Engram:**
+During pretraining, store master Engram tables in BF16 (or FP8+UE8M0 forward
+shadow synced from sharded FP32/BF16 master shards on touched rows). Given
+upstream residual gradient $g_y = \partial \mathcal{L} / \partial h_t' \in \mathbb{R}^d$:
+
+1. Backprop through causal depthwise `Conv1D` + `SiLU` skip to obtain
+   $g_{\tilde{v}, t} = \partial \mathcal{L} / \partial \tilde{v}_t \in \mathbb{R}^d$,
+   where $\tilde{v}_t = \alpha_t v_t$ and
+   $\alpha_t = \sigma(s_t)$ with $s_t = \frac{\hat{h}_t^\top \hat{k}_t}{\sqrt{d}}$
+   ($\hat{h}_t = \text{RMSNorm}(h_t)$, $\hat{k}_t = \text{RMSNorm}(k_t)$).
+2. **Value & gate scalar gradients:**
+   $$g_{v,t} = \alpha_t\, g_{\tilde{v}, t}, \qquad g_{\alpha, t} = g_{\tilde{v}, t}^\top v_t, \qquad g_{s, t} = g_{\alpha, t}\, \alpha_t (1 - \alpha_t)$$
+3. **Trunk hidden-state & key gradients (via `RMSNorm_bwd`):**
+   $$g_{\hat{h}, t} = \frac{g_{s,t}}{\sqrt{d}}\, \hat{k}_t, \qquad g_{\hat{k}, t} = \frac{g_{s,t}}{\sqrt{d}}\, \hat{h}_t$$
+   $$\frac{\partial \mathcal{L}}{\partial h_t} = g_y + \text{RMSNormBwd}(h_t, g_{\hat{h}, t}), \qquad g_{k, t} = \text{RMSNormBwd}(k_t, g_{\hat{k}, t})$$
+4. **Projection & sparse bucket scatter-add:**
+   $$dW_V \mathrel{+}= \sum_t g_{v,t} e_t^\top, \qquad dW_K \mathrel{+}= \sum_t g_{k,t} e_t^\top, \qquad g_{e, t} = W_V^\top g_{v,t} + W_K^\top g_{k,t}$$
+   Partition $g_{e, t} \in \mathbb{R}^{24 \cdot d_{\text{head}}}$ into its 24
+   head slices $g_{e, t, m} \in \mathbb{R}^{d_{\text{head}}}$ ($m = 0..23$),
+   deduplicate touched `(bucket_id)` keys across the micro-batch via GPU radix
+   sort + segmented sum, and apply **sparse AdamW** strictly to the unique
+   touched row IDs!
+
+```jai
+// Exact RMSNorm backward helper used on both h_t and k_t branches of Engram gate:
+// y = x * rrms * weight  =>  dx = rrms * (dy*w - y_unweighted * mean(dy*w * y_unweighted))
+rmsnorm_bwd :: (x: []f32, weight: []f32, dy: []f32, eps: f32, dx: []f32, dw: []f32) {
+    d := x.count;
+    ms: f32 = 0.0;
+    for i: 0..<d { ms += x[i] * x[i]; }
+    rrms := 1.0 / sqrt(ms / f32(d) + eps);
+    dot: f32 = 0.0;
+    for i: 0..<d {
+        x_hat := x[i] * rrms;
+        dw[i] += dy[i] * x_hat;
+        dot   += (dy[i] * weight[i]) * x_hat;
+    }
+    mean_dot := dot / f32(d);
+    for i: 0..<d {
+        x_hat := x[i] * rrms;
+        dx[i] = rrms * (dy[i] * weight[i] - x_hat * mean_dot);
+    }
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **Document-boundary & canonicalizer exactness:** On a packed multi-document

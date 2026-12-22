@@ -161,6 +161,70 @@ BytePatchBoundarySpec :: struct {
   3. Warm-start embeddings for `1B–5B` tokens (freezing or `0.1x`-scaling trunk
      LR for the first `200` steps) before full continued pretraining.
 
+## 7. Worked vocabulary-FLOP trade-off and doubly-linked BPE merge engine
+
+**Quantitative trade-off across $V \in \{32\text{k}, 128\text{k}, 256\text{k}\}$ at fixed raw byte budget (`1 TB` = $10^{12}$ UTF-8 bytes):**
+
+| Model Scale | $V$ | Bytes/tok $\rho(V)$ | Tokens $D$ (`1 TB`) | Trunk $6 N_{\text{tr}} D$ | Head+Emb $6 V d D$ | Total Train PFLOPs | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Small (`150M`, $d=768$)** | `32k` | `3.70` | `270B` | `243` | `40` | **`283`** | **Optimal** (`256k` wastes `2.0x` FLOPs on head!) |
+| **Small (`150M`, $d=768$)** | `256k` | `4.60` | `217B` | `195` | **`256`** | `451` | Head larger than trunk — over-parameterized |
+| **Medium (`8B`, $d=4096$)** | `128k` | `4.30` | `233B` | `11,184` | `733` | **`11,917`** | **Sweet spot** (`14%` fewer decode steps vs `32k`) |
+| **Frontier (`70B`, $d=8192$)** | `32k` | `3.70` | `270B` | `113,400` | `433` | `113,833` | Leaves `20%` sequence-compression speedup on table |
+| **Frontier (`70B`, $d=8192$)** | `256k` | `4.60` | `217B` | **`91,140`** | `2,786` | **`93,926`** | **Saves `17.5%` total training FLOPs + `20%` decode latency!** |
+
+Notice the striking result on the `70B` row: raising $V$ from `32k` to `256k`
+adds `2.35 PFLOPs` of output-head compute while **saving `22.26 PFLOPs` of
+trunk compute** because `1 TB` of text compresses from `270B` tokens down to
+`217B` tokens!
+
+**Core doubly-linked in-place BPE merge update in Coax:**
+
+```jai
+WordNode :: struct {
+    sym:  u32;
+    prev: i32;   // -1 at start of word
+    next: i32;   // -1 at end of word
+}
+
+// Merge all left-to-right disjoint occurrences of (left_id, right_id) -> new_id
+// inside one unique word of multiplicity word_freq, emitting pair-count deltas.
+merge_word_nodes :: (
+    nodes: []WordNode,
+    word_freq: i64,
+    left_id: u32,
+    right_id: u32,
+    new_id: u32,
+    on_delta: (a: u32, b: u32, delta: i64) -> void
+) {
+    cur: i32 = 0;
+    while cur >= 0 {
+        nxt := nodes[cur].next;
+        if nxt >= 0 && nodes[cur].sym == left_id && nodes[nxt].sym == right_id {
+            prv := nodes[cur].prev;
+            nnx := nodes[nxt].next;
+            if prv >= 0 {
+                on_delta(nodes[prv].sym, left_id, -word_freq);
+                on_delta(nodes[prv].sym, new_id,  +word_freq);
+            }
+            if nnx >= 0 {
+                on_delta(right_id, nodes[nnx].sym, -word_freq);
+                on_delta(new_id,   nodes[nnx].sym, +word_freq);
+            }
+            // Splice cur + nxt -> cur holding new_id
+            nodes[cur].sym  = new_id;
+            nodes[cur].next = nnx;
+            if nnx >= 0 { nodes[nnx].prev = cur; }
+            nodes[nxt].prev = -1;
+            nodes[nxt].next = -1;
+            cur = nnx; // advance past merged pair (disjoint left-to-right rule!)
+        } else {
+            cur = nxt;
+        }
+    }
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **Linear-time BPE bit-parity:** Priority-queue BPE matches a naive $O(V N)$

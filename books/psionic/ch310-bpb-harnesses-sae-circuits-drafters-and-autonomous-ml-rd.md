@@ -151,6 +151,57 @@ ExperimentLedgerEntry :: struct {
 }
 ```
 
+## 6. Exact lossless speculative rejection sampling & TopK SAE Coax routines
+
+Why does speculative decoding (Medusa, EAGLE-3, and Psionic's shipped `DFlash2`
+parallel block-diffusion drafter) preserve the **exact mathematical output
+distribution** $p(x)$ of the target model even at non-zero sampling temperature
+$T > 0$?
+
+Given draft distribution $q(x)$ and target distribution $p(x)$ at a drafted
+position where $x_{\text{draft}} \sim q(\cdot)$:
+1. Accept $x_{\text{draft}}$ with probability $\min\!\left(1,\; \frac{p(x_{\text{draft}})}{q(x_{\text{draft}})}\right)$.
+2. On the first rejected position, sample a replacement token $x'$ strictly from
+   the **normalized positive residual distribution** $p_{\text{res}}(x) = \frac{\max(0,\; p(x) - q(x))}{\sum_v \max(0,\; p(v) - q(v))}$!
+
+**One-line exactness proof:** Total probability of emitting any token $x$ is:
+$$\Pr(\text{emit } x) = q(x) \min\!\left(1, \frac{p(x)}{q(x)}\right) + \left(1 - \sum_v \min(q(v), p(v))\right) \frac{\max(0, p(x) - q(x))}{\sum_v \max(0, p(v) - q(v))} = \min(q(x), p(x)) + \max(0, p(x) - q(x)) = p(x)$$
+*(Because $\sum_v (p(v) - \min(q(v), p(v))) = 1 - \sum_v \min(q(v), p(v))$, the
+two denominators cancel identically!)*
+
+```jai
+// Exact lossless speculative verification step for 1 drafted token x_draft ~ q:
+// returns accepted=true if kept, else samples exact replacement from max(0, p - q).
+speculative_verify_one :: (
+    p: []f32, q: []f32, x_draft: int, u_accept: f32, u_resample: f32, out_tok: *int
+) -> bool {
+    vocab := p.count;
+    qd := q[x_draft];
+    pd := p[x_draft];
+    if qd > 0.0 && u_accept * qd <= pd {
+        <<out_tok = x_draft;
+        return true;
+    }
+    res_sum: f32 = 0.0;
+    for v: 0..<vocab {
+        diff := p[v] - q[v];
+        if diff > 0.0 { res_sum += diff; }
+    }
+    target_cdf := u_resample * res_sum;
+    acc: f32 = 0.0;
+    chosen := vocab - 1;
+    for v: 0..<vocab {
+        diff := p[v] - q[v];
+        if diff > 0.0 {
+            acc += diff;
+            if acc >= target_cdf { chosen = v; break; }
+        }
+    }
+    <<out_tok = chosen;
+    return false;
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **BPB cross-tokenizer invariance:** Uniform random byte predictor scores

@@ -138,6 +138,90 @@ SdcCanaryReceipt :: struct {
 }
 ```
 
+## 5. Exact Coax chunked fused linear cross-entropy (`O(1)` logit memory)
+
+Below is the exact reference algorithm for chunked fused linear cross-entropy
+(including optional softmax **z-loss** $\lambda_z \text{lse}^2$), accumulating
+exact loss, `dH`, and `dW_out` in tile chunks of `C` tokens without ever
+allocating the `[N, V]` logit matrix:
+
+```jai
+// Exact forward + backward linear cross-entropy + z-loss over hidden states
+// H: [N, d] and LM head W: [V, d] using only a tiny [chunk_tok, V] scratch tile!
+chunked_linear_ce_fwd_bwd :: (
+    h: []f32,          // [n_tok * d]
+    w: []f32,          // [vocab * d]
+    targets: []i32,    // [n_tok], -1 = masked/ignored token
+    z_loss_alpha: f32,
+    n_tok: int, d: int, vocab: int, chunk_tok: int,
+    dh: []f32,         // [n_tok * d] output gradient
+    dw: []f32,         // [vocab * d] accumulated weight gradient
+     scratch_z: []f32  // [chunk_tok * vocab] reusable SRAM/HBM tile
+) -> f64 {
+    valid_count := 0;
+    for t: 0..<n_tok { if targets[t] >= 0 { valid_count += 1; } }
+    if valid_count == 0 { return 0.0; }
+    inv_n := 1.0 / f32(valid_count);
+    total_ce: f64 = 0.0;
+
+    t0 := 0;
+    while t0 < n_tok {
+        c_len := ifx t0 + chunk_tok <= n_tok then chunk_tok else (n_tok - t0);
+        // 1. Tile GEMM: Z_c = H_c * W^T  ([c_len, d] x [d, vocab] -> [c_len, vocab])
+        for r: 0..<c_len {
+            h_row := (t0 + r) * d;
+            for v: 0..<vocab {
+                w_row := v * d;
+                dot: f32 = 0.0;
+                for k: 0..<d { dot += h[h_row + k] * w[w_row + k]; }
+                scratch_z[r * vocab + v] = dot;
+            }
+        }
+        // 2. Online row-wise LSE, CE + z-loss, and in-place dZ_c overwrite!
+        for r: 0..<c_len {
+            y := targets[t0 + r];
+            z_row := r * vocab;
+            if y < 0 {
+                for v: 0..<vocab { scratch_z[z_row + v] = 0.0; }
+                continue;
+            }
+            m_max := scratch_z[z_row];
+            for v: 1..<vocab { if scratch_z[z_row + v] > m_max { m_max = scratch_z[z_row + v]; } }
+            sum_exp: f32 = 0.0;
+            for v: 0..<vocab { sum_exp += exp(scratch_z[z_row + v] - m_max); }
+            lse := m_max + log(sum_exp);
+            total_ce += f64(lse - scratch_z[z_row + int(y)]);
+            // d(CE + alpha * lse^2)/dz_v = inv_n * ((1 + 2*alpha*lse)*softmax_v - 1[v==y])
+            z_scale := 1.0 + 2.0 * z_loss_alpha * lse;
+            for v: 0..<vocab {
+                p := exp(scratch_z[z_row + v] - lse);
+                grad := p * z_scale - (ifx v == int(y) then 1.0 else 0.0);
+                scratch_z[z_row + v] = grad * inv_n;
+            }
+        }
+        // 3. Backward GEMMs: dH_c = dZ_c * W  and  dW += dZ_c^T * H_c
+        for r: 0..<c_len {
+            dh_row := (t0 + r) * d;
+            z_row  := r * vocab;
+            for k: 0..<d {
+                acc: f32 = 0.0;
+                for v: 0..<vocab { acc += scratch_z[z_row + v] * w[v * d + k]; }
+                dh[dh_row + k] = acc;
+            }
+            for v: 0..<vocab {
+                dz := scratch_z[z_row + v];
+                if dz == 0.0 { continue; }
+                w_row := v * d;
+                h_row := (t0 + r) * d;
+                for k: 0..<d { dw[w_row + k] += dz * h[h_row + k]; }
+            }
+        }
+        t0 += c_len;
+    }
+    return total_ce / f64(valid_count);
+}
+```
+
 ## Acceptance checks and independent evidence
 
 - **FlashAttention-3 online softmax parity:** Tiled `B_r=128, B_c=128` forward
