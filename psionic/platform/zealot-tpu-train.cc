@@ -1987,37 +1987,57 @@ int main(int argc, char **argv) {
     }
 
     HostModelState st;
-    init_zealot_stiefel_kosson(cfg, 0x202612210001293ULL, st);
+    if (!init_trunk_ckpt.empty() || !resume_ckpt.empty()) {
+        st.allocate(cfg);
+    } else {
+        init_zealot_stiefel_kosson(cfg, 0x202612210001293ULL, st);
+    }
     int64_t adam_step_offset = 0;
     if (!init_trunk_ckpt.empty()) {
-        if (!load_checkpoint(init_trunk_ckpt, st, true)) {
+        if (!load_checkpoint(init_trunk_ckpt, st, mode != "eval")) {
             fprintf(stderr, "ERROR: failed to load init trunk checkpoint '%s'\n", init_trunk_ckpt.c_str());
             return 1;
         }
         adam_step_offset = st.step;
         st.step = 0; /* Stage-2 starts its own decay step counter 0..total_steps */
-        fprintf(stderr, "[ckpt] Initialized trunk + warm optimizer state from '%s' (adam_offset=%lld)\n",
-                init_trunk_ckpt.c_str(), (long long)adam_step_offset);
+        if (node_id == 0) {
+            fprintf(stderr, "[ckpt] Initialized trunk + warm optimizer state from '%s' (adam_offset=%lld)\n",
+                    init_trunk_ckpt.c_str(), (long long)adam_step_offset);
+        }
     }
     if (!resume_ckpt.empty()) {
-        if (!load_checkpoint(resume_ckpt, st, true)) {
+        if (!load_checkpoint(resume_ckpt, st, mode != "eval")) {
             fprintf(stderr, "ERROR: failed to resume from checkpoint '%s'\n", resume_ckpt.c_str());
             return 1;
         }
-        fprintf(stderr, "[ckpt] Resumed at step %lld (ema_loss=%.5f)\n", (long long)st.step, st.ema_loss);
+        if (node_id == 0) {
+            fprintf(stderr, "[ckpt] Resumed at step %lld (ema_loss=%.5f)\n", (long long)st.step, st.ema_loss);
+        }
     }
 
     if (mode == "eval") {
-        EvalMetrics ec1{}, eh5{}, eh1{}, eh2{}, eh4{};
-        if (sh_vcode.base) run_tpu_eval_on_zbin(sh_vcode, st, 1024, cfg.window, cfg.rope_theta, 32, ec1);
-        if (sh_vh512.base) run_tpu_eval_on_zbin(sh_vh512, st,  512, cfg.window, cfg.rope_theta, 32, eh5);
-        if (sh_vh1k.base)  run_tpu_eval_on_zbin(sh_vh1k,  st, 1024, cfg.window, cfg.rope_theta, 32, eh1);
-        if (sh_vh2k.base)  run_tpu_eval_on_zbin(sh_vh2k,  st, 2048, cfg.window, cfg.rope_theta, 32, eh2);
-        if (sh_vh4k.base)  run_tpu_eval_on_zbin(sh_vh4k,  st, 4096, cfg.window, cfg.rope_theta, 32, eh4);
-        printf("{\"code1k_nll\":%.6f,\"h512_nll\":%.6f,\"h1k_nll\":%.6f,\"h2k_nll\":%.6f,\"h4k_nll\":%.6f,"
-               "\"h4k_ppl\":%.4f,\"exit_code_acc\":%.4f,\"diag_acc\":%.4f}\n",
-               ec1.mean_nll, eh5.mean_nll, eh1.mean_nll, eh2.mean_nll, eh4.mean_nll,
-               eh4.ppl, eh4.exit_code_acc, eh4.diag_acc);
+        if (node_id == 0) {
+            EvalMetrics ec1{}, eh5{}, eh1{}, eh2{}, eh4{};
+            if (sh_vcode.base) run_tpu_eval_on_zbin(sh_vcode, st, 1024, cfg.window, cfg.rope_theta, 32, ec1);
+            if (sh_vh512.base) run_tpu_eval_on_zbin(sh_vh512, st,  512, cfg.window, cfg.rope_theta, 32, eh5);
+            if (sh_vh1k.base)  run_tpu_eval_on_zbin(sh_vh1k,  st, 1024, cfg.window, cfg.rope_theta, 32, eh1);
+            if (sh_vh2k.base)  run_tpu_eval_on_zbin(sh_vh2k,  st, 2048, cfg.window, cfg.rope_theta, 32, eh2);
+            if (sh_vh4k.base)  run_tpu_eval_on_zbin(sh_vh4k,  st, 4096, cfg.window, cfg.rope_theta, 32, eh4);
+            printf("{\"code1k_nll\":%.6f,\"h512_nll\":%.6f,\"h1k_nll\":%.6f,\"h2k_nll\":%.6f,\"h4k_nll\":%.6f,"
+                   "\"h4k_ppl\":%.4f,\"exit_code_acc\":%.4f,\"diag_acc\":%.4f}\n",
+                   ec1.mean_nll, eh5.mean_nll, eh1.mean_nll, eh2.mean_nll, eh4.mean_nll,
+                   eh4.ppl, eh4.exit_code_acc, eh4.diag_acc);
+            fflush(stdout);
+            if (num_nodes > 1) {
+                (void)pt_coord_put("zealot/eval_done", "1", 1);
+                usleep(1000000);
+            }
+        } else if (num_nodes > 1) {
+            void *dv = NULL;
+            size_t dl = 0;
+            (void)pt_coord_get("zealot/eval_done", 300000, &dv, &dl);
+            if (dv) free(dv);
+        }
         pt_close();
         return 0;
     }
