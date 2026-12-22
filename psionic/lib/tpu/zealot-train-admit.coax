@@ -85,7 +85,8 @@ tpu_zealot_is_global_layer :: (layer: int) -> bool #export_c #effects(all) {
 
 tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
     if c.num_replicas != 1 && c.num_replicas != 2 && c.num_replicas != 4 &&
-       c.num_replicas != 8 && c.num_replicas != 16 && c.num_replicas != 32 {
+       c.num_replicas != 8 && c.num_replicas != 16 && c.num_replicas != 32 &&
+       c.num_replicas != 64 && c.num_replicas != 128 && c.num_replicas != 256 {
         return false;
     }
     if c.batch_per_rep < 1 || c.batch_per_rep > 4096 { return false; }
@@ -322,7 +323,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     #assert tpu_zealot_is_global_layer(3) && tpu_zealot_is_global_layer(7) && tpu_zealot_is_global_layer(11) && tpu_zealot_is_global_layer(15);
 
     // Exact lower & upper accepted endpoints for EVERY field in `TpuZealotTrainCfg`!
-    for r_ok: [6] int.[1, 2, 4, 8, 16, 32] {
+    for r_ok: [9] int.[1, 2, 4, 8, 16, 32, 64, 128, 256] {
         cr := c1; cr.num_replicas = r_ok;
         #assert tpu_zealot_cfg_valid(cr);
     }
@@ -333,7 +334,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     };
     #assert tpu_zealot_cfg_valid(c_min);
     c_max := TpuZealotTrainCfg.{
-        num_replicas = 32, batch_per_rep = 4096, micro_batch = 4096, seq_len = 8192, mask_budget = 4096 * 8192,
+        num_replicas = 256, batch_per_rep = 4096, micro_batch = 4096, seq_len = 8192, mask_budget = 4096 * 8192,
         vocab_size = 262144, d_model = 4096, n_layers = 64, n_heads = 32, n_kv_heads = 32,
         d_head = 128, d_ff = 16384, window = 8192, rope_theta = 1000000
     };
@@ -341,6 +342,7 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
 
     // Exact off-by-one rejections for EVERY field!
     bad := c1; bad.num_replicas = 3; #assert !tpu_zealot_cfg_valid(bad) && tpu_zealot_tokens_per_step(bad) == 0;
+    bad = c1; bad.num_replicas = 512; #assert !tpu_zealot_cfg_valid(bad);
     bad = c_min; bad.batch_per_rep = 0; #assert !tpu_zealot_cfg_valid(bad);
     bad = c_max; bad.batch_per_rep = 4097; bad.micro_batch = 4097; bad.mask_budget = 16; #assert !tpu_zealot_cfg_valid(bad);
     bad = c1; bad.micro_batch = 0; #assert !tpu_zealot_cfg_valid(bad);

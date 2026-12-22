@@ -1121,11 +1121,24 @@ static bool export_bf16_safetensors(
 struct TpuTrainSession {
     coax_t_TpuZealotTrainCfg cfg{};
     size_t ndev = 0;
+    std::vector<int> replica_map;
     PtExecutable step_exec = NULL;
     PtReplicatedBuffer d_w_tr{}, d_mom{}, d_w_hd{}, d_am{}, d_av{};
 
     bool upload_state(const HostModelState &st) {
-        ndev = (size_t)cfg.num_replicas;
+        int local_cnt = pt_addressable_device_count();
+        ndev = std::min<size_t>((size_t)cfg.num_replicas, (size_t)std::max(1, local_cnt));
+        replica_map.assign(ndev, 0);
+        size_t rcnt = 0;
+        if (step_exec && pt_executable_replica_map(step_exec, replica_map.data(), ndev, &rcnt) == PT_OK && rcnt >= ndev) {
+            /* XLA logical replica IDs populated */
+        } else {
+            for (size_t d = 0; d < ndev; d++) {
+                int did = (int)d;
+                if (pt_device_id((int)d, &did) != PT_OK) did = (int)d;
+                replica_map[d] = did;
+            }
+        }
         int64_t d_tr[2]  = {st.L, st.PL};
         int64_t d_mm[2]  = {st.L, st.M2D};
         int64_t d_hd[1]  = {st.NH};
@@ -1705,11 +1718,29 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
     return 0;
 }
 
-static void sync_dir_to_gcs_async(const std::string &local_dir, const std::string &gcs_uri) {
+static void sync_dir_to_gcs(const std::string &local_dir, const std::string &gcs_uri, const std::string &metrics_file, const std::string &gcs_prefix, const std::string &step_tag_str, bool async_bg) {
     if (gcs_uri.empty()) return;
-    std::string cmd = "gcloud storage cp -r \"" + local_dir + "\" \"" + gcs_uri + "/\" >/dev/null 2>&1 &";
+    std::string cmd = "(gcloud storage cp \"" + local_dir + "\"/* \"" + gcs_uri + "/\"";
+    if (!metrics_file.empty() && !gcs_prefix.empty()) {
+        cmd += " && gcloud storage cp \"" + metrics_file + "\" \"" + gcs_prefix + "/metrics.jsonl\"";
+    }
+    if (!step_tag_str.empty() && !gcs_prefix.empty()) {
+        cmd += " && printf '%s\\n' \"" + step_tag_str + "\" | gcloud storage cp - \"" + gcs_prefix + "/latest-step.txt\"";
+    }
+    cmd += ") >/dev/null 2>&1";
+    if (async_bg) cmd += " &";
     int rc = system(cmd.c_str());
     (void)rc;
+}
+
+static void prune_local_checkpoint(const std::string &out_dir, int64_t old_step, int64_t total_steps) {
+    if (old_step <= 0 || old_step == 40000 || old_step == total_steps) return;
+    char tag[64];
+    snprintf(tag, sizeof(tag), "/step-%06lld", (long long)old_step);
+    std::string d = out_dir + tag;
+    unlink((d + "/zealot-state.bin").c_str());
+    unlink((d + "/manifest.json").c_str());
+    rmdir(d.c_str());
 }
 
 int main(int argc, char **argv) {
@@ -1748,6 +1779,10 @@ int main(int argc, char **argv) {
     double wd_emb        = 0.01;
     bool run_preflight   = true;
     bool preflight_only  = false;
+    int node_id          = 0;
+    int num_nodes        = 1;
+    std::string coord_host = "127.0.0.1";
+    int coord_port       = 8476;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -1757,6 +1792,10 @@ int main(int argc, char **argv) {
         else if (a == "--eval-only") mode = "eval";
         else if (a == "--preflight-only") { preflight_only = true; run_preflight = true; }
         else if (a == "--no-preflight") run_preflight = false;
+        else if (a == "--node-id") node_id = atoi(next().c_str());
+        else if (a == "--num-nodes") num_nodes = atoi(next().c_str());
+        else if (a == "--coord-host") coord_host = next();
+        else if (a == "--coord-port") coord_port = atoi(next().c_str());
         else if (a == "--stage") stage = atoi(next().c_str());
         else if (a == "--zbpe") zbpe_path = next();
         else if (a == "--ledger-zli") zli_path = next();
@@ -1904,13 +1943,22 @@ int main(int argc, char **argv) {
     }
 
     PtDeviceInfo dinfo{};
-    if (pt_open(&dinfo) != PT_OK) {
-        fprintf(stderr, "ERROR: pt_open failed: %s\n", pt_log());
+    PtDistributedConfig dcfg{};
+    dcfg.node_id = node_id;
+    dcfg.num_nodes = num_nodes;
+    dcfg.coord_host = coord_host.c_str();
+    dcfg.coord_port = coord_port;
+    if (pt_open_distributed(&dcfg, &dinfo) != PT_OK) {
+        fprintf(stderr, "ERROR: pt_open_distributed(node=%d/%d) failed: %s\n", node_id, num_nodes, pt_log());
         return 1;
     }
-    fprintf(stderr, "[tpu] Opened %s (%d addressable devices, kind=%s, HBM=%.2f GiB/dev)\n",
-            dinfo.platform_name, dinfo.num_addressable_devices, dinfo.device_kind,
-            (double)dinfo.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
+    fprintf(stderr, "[tpu] node=%d/%d opened %s (%d local / %d global devices, kind=%s, HBM=%.2f GiB/dev)\n",
+            node_id, num_nodes, dinfo.platform_name, dinfo.num_addressable_devices, dinfo.num_devices,
+            dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
+    if (num_nodes > 1 && !preflight_only && run_preflight) {
+        fprintf(stderr, "[tpu] Multi-host pod (%d nodes): single-host Ch. 325 preflight runs prior to pod launch; skipping inline single-dev probe.\n", num_nodes);
+        run_preflight = false;
+    }
 
     MappedZbin sh_train, sh_vcode, sh_vcli, sh_vh512, sh_vh1k, sh_vh2k, sh_vh4k;
     if (!sh_train.open_mmap(train_zbin)) {
@@ -1990,21 +2038,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ERROR: PJRT compile failed: %s\n", pt_log());
         return 1;
     }
-    fprintf(stderr, "[tpu] Compiled in %.2f s; uploading FP32 master weights & Dion3/AdamW state...\n", compile_sec);
+    fprintf(stderr, "[tpu] node %d compiled in %.2f s; uploading FP32 master weights & Dion3/AdamW state...\n", node_id, compile_sec);
     if (!sess.upload_state(st)) {
-        fprintf(stderr, "ERROR: initial HBM upload failed\n");
+        fprintf(stderr, "ERROR: initial HBM upload failed on node %d\n", node_id);
         return 1;
     }
+    {
+        fprintf(stderr, "[tpu] node %d/%d local_devs=%zu replica_map=[", node_id, num_nodes, sess.ndev);
+        for (size_t d = 0; d < sess.ndev; d++) fprintf(stderr, "%s%d", d ? " " : "", sess.replica_map[d]);
+        fprintf(stderr, "]\n");
+        fflush(stderr);
+    }
 
-    /* Double-buffered multithreaded Feistel batch prefetch across `num_replicas`! */
+    /* Double-buffered multithreaded Feistel batch prefetch across local addressable replicas! */
     const uint64_t run_seed = (stage == 2) ? 0x202612210001294ULL : 0x202612210001293ULL;
-    std::vector<ReplicaBatch> cur_batches((size_t)cfg.num_replicas), nxt_batches((size_t)cfg.num_replicas);
+    std::vector<ReplicaBatch> cur_batches(sess.ndev), nxt_batches(sess.ndev);
     auto fill_all_replicas = [&](int64_t s_idx, std::vector<ReplicaBatch> &dst) {
         std::vector<std::thread> workers;
-        workers.reserve((size_t)cfg.num_replicas);
-        for (int64_t r = 0; r < cfg.num_replicas; r++) {
-            workers.emplace_back([&, r, s_idx]() {
-                fill_replica_batch(sh_train, cfg, s_idx, r, run_seed, dst[(size_t)r]);
+        workers.reserve(sess.ndev);
+        for (size_t d = 0; d < sess.ndev; d++) {
+            int64_t global_r = (int64_t)sess.replica_map[d];
+            workers.emplace_back([&, d, global_r, s_idx]() {
+                fill_replica_batch(sh_train, cfg, s_idx, global_r, run_seed, dst[d]);
             });
         }
         for (auto &th : workers) th.join();
@@ -2013,7 +2068,7 @@ int main(int argc, char **argv) {
     if (st.step < total_steps) fill_all_replicas(st.step, cur_batches);
 
     std::string metrics_path = out_dir + "/metrics.jsonl";
-    FILE *mfg = fopen(metrics_path.c_str(), "ab");
+    FILE *mfg = (node_id == 0) ? fopen(metrics_path.c_str(), "ab") : NULL;
     int64_t skipped_steps = 0;
     const int64_t toks_per_step = tpu_zealot_tokens_per_step(cfg);
     double t_start = now_sec();
@@ -2060,9 +2115,12 @@ int main(int argc, char **argv) {
             double b_tok = ((double)st.step * (double)toks_per_step) * 1e-9;
             t_win = t_now;
 
-            fprintf(stderr, "[step %6lld/%lld | %.2fB tok] loss=%.4f ema=%.4f gnorm=%.4f lr_m=%.5f step=%.1fms (%.2fM tok/s) skip=%lld\n",
-                    (long long)st.step, (long long)total_steps, b_tok,
-                    met[0], st.ema_loss, met[2], lr_m, step_ms, tok_s * 1e-6, (long long)skipped_steps);
+            if (node_id == 0 || st.step == 1 || st.step == total_steps) {
+                fprintf(stderr, "[node %d | step %6lld/%lld | %.2fB tok] loss=%.4f ema=%.4f gnorm=%.4f lr_m=%.5f step=%.1fms (%.2fM tok/s) skip=%lld\n",
+                        node_id, (long long)st.step, (long long)total_steps, b_tok,
+                        met[0], st.ema_loss, met[2], lr_m, step_ms, tok_s * 1e-6, (long long)skipped_steps);
+                fflush(stderr);
+            }
             if (mfg) {
                 fprintf(mfg, "{\"step\":%lld,\"tokensBillion\":%.4f,\"loss\":%.6f,\"emaLoss\":%.6f,\"gradNorm\":%.6f,"
                              "\"lrMuon\":%.6f,\"stepMs\":%.2f,\"tokensPerSec\":%.0f,\"skippedSteps\":%lld}\n",
@@ -2071,10 +2129,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        bool must_eval = (eval_every > 0 && (st.step % eval_every) == 0) ||
-                         (stage == 1 && st.step == 40000) || (st.step == total_steps);
-        bool must_save = (save_every > 0 && (st.step % save_every) == 0) ||
-                         (stage == 1 && st.step == 40000) || (st.step == total_steps);
+        bool must_eval = (node_id == 0) && ((eval_every > 0 && (st.step % eval_every) == 0) ||
+                         (stage == 1 && st.step == 40000) || (st.step == total_steps));
+        bool must_save = (node_id == 0) && ((save_every > 0 && (st.step % save_every) == 0) ||
+                         (stage == 1 && st.step == 40000) || (st.step == total_steps));
 
         if (must_eval || must_save) {
             /* Synchronously download device state BEFORE updating EMA or saving (Ch. 325 Bug #25: zero torn saves!) */
@@ -2106,15 +2164,20 @@ int main(int argc, char **argv) {
             if (save_checkpoint(ck_dir, st, true, bpe.sha256_hex, exp.zli_sha256_hex, ck_sha)) {
                 write_file_atomic(out_dir + "/latest-checkpoint.txt", ck_dir.data(), ck_dir.size());
                 fprintf(stderr, "[ckpt] Saved %s (sha256=%s)\n", ck_dir.c_str(), ck_sha);
-                /* Always mirror milestone checkpoints (`40000`, `total_steps`, or every `2500` steps) + rolling `latest` to GCS */
-                if (!gcs_prefix.empty() && (st.step == 40000 || st.step == total_steps || (st.step % 2500) == 0)) {
-                    sync_dir_to_gcs_async(ck_dir, gcs_prefix + step_tag);
+                fflush(stderr);
+                if (save_every > 0 && st.step > 2 * save_every) {
+                    prune_local_checkpoint(out_dir, st.step - 2 * save_every, total_steps);
+                }
+                /* Mirror every saved checkpoint + metrics + latest-step.txt to GCS; block synchronously on 40000 & total_steps! */
+                if (!gcs_prefix.empty()) {
+                    bool is_milestone = (st.step == 40000 || st.step == total_steps);
+                    sync_dir_to_gcs(ck_dir, gcs_prefix + step_tag, metrics_path, gcs_prefix, step_tag + 1, !is_milestone);
                 }
             }
         }
     }
 
-    if (!export_v1_dir.empty() && st.step == total_steps) {
+    if (node_id == 0 && !export_v1_dir.empty() && st.step == total_steps) {
         sess.download_state(st);
         char st_sha[65] = {};
         /* Export decayed final weights `st.w_tr` / `st.w_hd` as frozen BF16 `zealot-base-96m-v1`! */
@@ -2142,9 +2205,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[export] Archived frozen zealot-base-96m-v1 at '%s' (BF16 sha256=%s, F32 sha256=%s)\n",
                 export_v1_dir.c_str(), st_sha, f32_sha);
         if (!gcs_prefix.empty()) {
-            std::string sync_cmd = "gcloud storage cp -r \"" + export_v1_dir + "\" \"" + gcs_prefix + "/zealot-base-96m-v1\"";
+            std::string sync_cmd = "gcloud storage cp -r \"" + export_v1_dir + "\"/* \"" + gcs_prefix + "/zealot-base-96m-v1/\"";
             int rc = system(sync_cmd.c_str());
             (void)rc;
+        }
+    }
+
+    if (num_nodes > 1 && !g_stop_requested) {
+        if (node_id == 0) {
+            (void)pt_coord_put("zealot/run_done", "1", 1);
+            usleep(1000000); /* allow peer workers to read barrier before kv_server closes */
+        } else {
+            void *dv = NULL;
+            size_t dl = 0;
+            (void)pt_coord_get("zealot/run_done", 300000, &dv, &dl);
+            if (dv) free(dv);
         }
     }
 
