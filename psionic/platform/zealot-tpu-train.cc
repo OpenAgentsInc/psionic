@@ -867,33 +867,40 @@ static void init_zealot_stiefel_kosson(const coax_t_TpuZealotTrainCfg &cfg, uint
     for (int64_t i = 0; i < V * D; i++) st.w_hd[(size_t)(V * D + D + i)] = (float)(box_muller_norm(&rng) * sig_unemb);
 
     /* 2. Kosson Rotational Equilibrium `omega* = 0.2 * sqrt(lr / (2 * wd)) = 0.2` on input projections,
-          and CompleteP `1 / (L * sqrt(fan_in))` on residual branch projections (`w_o`, `w_ff_down`)! */
+          and CompleteP `1 / (L * sqrt(fan_in))` on residual branch projections (`w_o`, `w_ff_down`)!
+          Parallelized deterministically across all `L` layers with per-layer SplitMix64 stream keys. */
     double rms_in     = 1.0 / sqrt((double)D);
     double rms_wo     = 1.0 / ((double)L * sqrt((double)D));
     double rms_ffdown = 1.0 / ((double)L * sqrt((double)F));
 
-    std::vector<double> x64, y64, a64, b64;
+    std::vector<std::thread> init_workers;
+    init_workers.reserve((size_t)L);
     for (int64_t l = 0; l < L; l++) {
-        float *wl = st.w_tr.data() + l * st.PL;
-        int64_t o = 0;
-        for (int64_t i = 0; i < D; i++)  wl[o++] = 1.0f; /* rms_attn */
-        for (int64_t i = 0; i < D; i++)  wl[o++] = 1.0f; /* rms_ffn */
-        for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_q */
-        for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_k */
-        wl[o++] = 0.1f;                                  /* x0_alpha */
-        wl[o++] = 0.0f;                                  /* pad */
+        init_workers.emplace_back([&, l]() {
+            uint64_t l_rng = (seed ^ 0x243f6a8885a308d3ULL) + (uint64_t)(l + 1) * 0x9e3779b97f4a7c15ULL;
+            std::vector<double> x64, y64, a64, b64;
+            float *wl = st.w_tr.data() + l * st.PL;
+            int64_t o = 0;
+            for (int64_t i = 0; i < D; i++)  wl[o++] = 1.0f; /* rms_attn */
+            for (int64_t i = 0; i < D; i++)  wl[o++] = 1.0f; /* rms_ffn */
+            for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_q */
+            for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_k */
+            wl[o++] = 0.1f;                                  /* x0_alpha */
+            wl[o++] = 0.0f;                                  /* pad */
 
-        /* Per-Head Stiefel init on every [HD, D] Q/K/V head slice! */
-        for (int64_t h = 0; h < H + 2 * HKV; h++) {
-            stiefel_init_matrix(wl + o, HD, D, rms_in, &rng, x64, y64, a64, b64);
-            o += HD * D;
-        }
-        stiefel_init_matrix(wl + o, D, D, rms_wo, &rng, x64, y64, a64, b64);     o += D * D;
-        stiefel_init_matrix(wl + o, H, D, rms_in, &rng, x64, y64, a64, b64);     o += H * D;
-        stiefel_init_matrix(wl + o, F, D, rms_in, &rng, x64, y64, a64, b64);     o += F * D;
-        stiefel_init_matrix(wl + o, F, D, rms_in, &rng, x64, y64, a64, b64);     o += F * D;
-        stiefel_init_matrix(wl + o, D, F, rms_ffdown, &rng, x64, y64, a64, b64); o += D * F;
+            /* Per-Head Stiefel init on every [HD, D] Q/K/V head slice! */
+            for (int64_t h = 0; h < H + 2 * HKV; h++) {
+                stiefel_init_matrix(wl + o, HD, D, rms_in, &l_rng, x64, y64, a64, b64);
+                o += HD * D;
+            }
+            stiefel_init_matrix(wl + o, D, D, rms_wo, &l_rng, x64, y64, a64, b64);     o += D * D;
+            stiefel_init_matrix(wl + o, H, D, rms_in, &l_rng, x64, y64, a64, b64);     o += H * D;
+            stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
+            stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
+            stiefel_init_matrix(wl + o, D, F, rms_ffdown, &l_rng, x64, y64, a64, b64); o += D * F;
+        });
     }
+    for (auto &th : init_workers) th.join();
     st.w_tr_ema = st.w_tr;
     st.w_hd_ema = st.w_hd;
     st.step = 0;
@@ -1694,7 +1701,8 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
 static void sync_dir_to_gcs_async(const std::string &local_dir, const std::string &gcs_uri) {
     if (gcs_uri.empty()) return;
     std::string cmd = "gcloud storage cp -r \"" + local_dir + "\" \"" + gcs_uri + "/\" >/dev/null 2>&1 &";
-    (void)system(cmd.c_str());
+    int rc = system(cmd.c_str());
+    (void)rc;
 }
 
 int main(int argc, char **argv) {
@@ -2128,7 +2136,8 @@ int main(int argc, char **argv) {
                 export_v1_dir.c_str(), st_sha, f32_sha);
         if (!gcs_prefix.empty()) {
             std::string sync_cmd = "gcloud storage cp -r \"" + export_v1_dir + "\" \"" + gcs_prefix + "/zealot-base-96m-v1\"";
-            (void)system(sync_cmd.c_str());
+            int rc = system(sync_cmd.c_str());
+            (void)rc;
         }
     }
 

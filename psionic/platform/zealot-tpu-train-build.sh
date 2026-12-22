@@ -54,12 +54,12 @@ elif [ "$(uname -s)" = "Linux" ]; then
 fi
 
 echo "[build] Compiling Coax #authority bundle + C11 PJRT host..."
-"$CC" -O2 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$OUT_DIR/zealot-train-coax.c" -o "$OUT_DIR/zealot-train-coax.o"
+"$CC" -O3 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$OUT_DIR/zealot-train-coax.c" -o "$OUT_DIR/zealot-train-coax.o"
 "$CC" -O2 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/tpu-host.c" -o "$OUT_DIR/tpu-host.o"
 "$CC" -O2 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/tpu-gcs-peer.c" -o "$OUT_DIR/tpu-gcs-peer.o"
 
 echo "[build] Linking $OUT_BIN..."
-"$CXX" -O2 -std=c++14 $OMP_FLAGS -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+"$CXX" -O3 -std=c++14 $OMP_FLAGS -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
   -I"$OUT_DIR" -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/zealot-tpu-train.cc" \
   "$OUT_DIR/zealot-train-coax.o" \
