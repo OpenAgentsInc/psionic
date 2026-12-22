@@ -1,4 +1,4 @@
-# 325. Frontier post-training at scale: GSPO with MoE Routing Replay, ATIF sandboxes and MOPD distillation
+# 325. Scale post-training: GSPO, MoE Routing Replay, ATIF sandboxes and MOPD
 
 > **Status: unimplemented — design draft.**
 

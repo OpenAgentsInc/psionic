@@ -418,11 +418,11 @@
 
 ## XXXVII. Frontier production engines, Cloud TPUs, scale post-training and security
 
-- [321. Qwen4-35B-A3B: 4-stream Hyper-Connections, zero-VRAM PLE, QSA sparse attention and 5-subsystem rollback](ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md) — design draft
-- [322. Parallel block-diffusion speculative decoding: DFlash-2, SuffixDrafter and 2D speculation control](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md) — design draft
+- [321. Qwen4-35B-A3B: Hyper-Connections, zero-VRAM PLE, QSA and 5-subsystem rollback](ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md) — design draft
+- [322. Parallel block-diffusion decoding: DFlash-2, SuffixDrafter and 2D control](ch322-parallel-block-diffusion-dflash2-and-speculation-control.md) — design draft
 - [323. Muse-Glimmer-1.5 and PG15A surgical null-space weight editing](ch323-glimmer-and-pg15a-surgical-null-space-lora.md) — design draft
 - [324. Whole-program Cloud TPU compilers: Coax to StableHLO, OpenXLA PJRT and Ergo 1.1T](ch324-cloud-tpu-stablehlo-pjrt-and-ergo-1t.md) — design draft
-- [325. Frontier post-training at scale: GSPO with MoE Routing Replay, ATIF sandboxes and MOPD distillation](ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md) — design draft
+- [325. Scale post-training: GSPO, MoE Routing Replay, ATIF sandboxes and MOPD](ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md) — design draft
 - [326. Conversational audio and streaming multilingual ASR: CSM dual-AR RVQ and Cohere-ASR](ch326-conversational-audio-csm-rvq-and-multilingual-asr.md) — design draft
 - [327. Signed tensor manifests, post-quantum model provenance and confidential TEE serving](ch327-signed-tensor-manifests-post-quantum-and-tee-serving.md) — design draft
 - [328. Deterministic Wasm execution in weights and clean-room training provenance](ch328-deterministic-wasm-in-weights-and-clean-room-provenance.md) — design draft

@@ -1,4 +1,4 @@
-# 322. Parallel block-diffusion speculative decoding: DFlash-2, SuffixDrafter and 2D speculation control
+# 322. Parallel block-diffusion decoding: DFlash-2, SuffixDrafter and 2D control
 
 > **Status: unimplemented — design draft.**
 

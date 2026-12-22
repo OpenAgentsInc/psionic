@@ -7215,7 +7215,7 @@
     },
     {
       "number": 321,
-      "title": "Qwen4-35B-A3B: 4-stream Hyper-Connections, zero-VRAM PLE, QSA sparse attention and 5-subsystem rollback",
+      "title": "Qwen4-35B-A3B: Hyper-Connections, zero-VRAM PLE, QSA and 5-subsystem rollback",
       "file": "ch321-qwen4-hyper-connections-ple-qsa-and-rollback.md",
       "status": "design draft",
       "profile": null,
@@ -7236,7 +7236,7 @@
     },
     {
       "number": 322,
-      "title": "Parallel block-diffusion speculative decoding: DFlash-2, SuffixDrafter and 2D speculation control",
+      "title": "Parallel block-diffusion decoding: DFlash-2, SuffixDrafter and 2D control",
       "file": "ch322-parallel-block-diffusion-dflash2-and-speculation-control.md",
       "status": "design draft",
       "profile": null,
@@ -7296,7 +7296,7 @@
     },
     {
       "number": 325,
-      "title": "Frontier post-training at scale: GSPO with MoE Routing Replay, ATIF sandboxes and MOPD distillation",
+      "title": "Scale post-training: GSPO, MoE Routing Replay, ATIF sandboxes and MOPD",
       "file": "ch325-post-training-at-scale-gspo-routing-replay-and-mopd.md",
       "status": "design draft",
       "profile": null,

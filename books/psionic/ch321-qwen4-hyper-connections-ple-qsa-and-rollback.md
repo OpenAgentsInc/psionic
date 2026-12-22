@@ -1,4 +1,4 @@
-# 321. Qwen4-35B-A3B: 4-stream Hyper-Connections, zero-VRAM PLE, QSA sparse attention and 5-subsystem rollback
+# 321. Qwen4-35B-A3B: Hyper-Connections, zero-VRAM PLE, QSA and 5-subsystem rollback
 
 > **Status: unimplemented — design draft.**
 
