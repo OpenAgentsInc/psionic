@@ -1,0 +1,655 @@
+// Authority Cloud TPU pretraining & midtraining admission, WSD schedule, SkipStep spike
+// guard, Cautious Weight Decay, and `Dion3` `t = 3` Gram Newton-Schulz orthogonalizer for
+// `zealot-base-96m` (`psionic#1293` Stage-1 `100B` @ `1K` & `psionic#1294` Stage-2 `15B` @ `4K`).
+//
+// Non-negotiable invariants (`.agents/skills/zealot-training/SKILL.md`):
+//   1. `Dion3` Gram Newton-Schulz $X X^T$ executes strictly in `f16`/`f32`/`f64` with `t = 3`
+//      restart — NEVER `bf16` (whose 7-bit mantissa creates negative Gram eigenvalues).
+//   2. `Per-Head Muon` orthogonalizes each `Q`, `K`, `V` head slice `[d_head, d_model]`
+//      independently rather than mixing heads in one tall `[qkv_dim, d_model]` block.
+//   3. Warmup-Stable-Decay (`WSD`): linear warmup (`2,000`), constant stable (`38,000`,
+//      archiving step `40,000` pre-decay for Stage-2), and `1 - sqrt(progress)` decay (`7,684`).
+#authority;
+
+ZEALOT_VOCAB_DEFAULT      :: 32768;
+ZEALOT_D_MODEL_DEFAULT    :: 768;
+ZEALOT_LAYERS_DEFAULT     :: 16;
+ZEALOT_HEADS_DEFAULT      :: 12;
+ZEALOT_KV_HEADS_DEFAULT   :: 2;
+ZEALOT_HEAD_DIM_DEFAULT   :: 64;
+ZEALOT_D_FF_DEFAULT       :: 1280;
+ZEALOT_STAGE1_SEQ_LEN     :: 1024;
+ZEALOT_STAGE2_SEQ_LEN     :: 4096;
+ZEALOT_STAGE1_WINDOW      :: 256;
+ZEALOT_STAGE2_WINDOW      :: 512;
+ZEALOT_STAGE1_WARMUP      :: 2000;
+ZEALOT_STAGE1_STABLE      :: 38000;
+ZEALOT_STAGE1_DECAY       :: 7684;
+ZEALOT_STAGE1_TOTAL_STEPS :: 47684;
+
+ZEALOT_DION3_STEPS :: 3;
+ZEALOT_DION3_COEFFS :: [9] f64.[
+    3.75,  -5.25, 2.5,
+    1.875, -1.25, 0.375,
+    1.875, -1.25, 0.375
+];
+
+ZealotEmitStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+}
+
+ZealotEmitResult :: struct {
+    status: ZealotEmitStatus;
+    written: int;
+}
+
+TpuZealotTrainCfg :: struct {
+    num_replicas: int   = 8;
+    batch_per_rep: int  = 256;
+    micro_batch: int    = 32;
+    seq_len: int        = ZEALOT_STAGE1_SEQ_LEN;
+    mask_budget: int    = 65536;
+    vocab_size: int     = ZEALOT_VOCAB_DEFAULT;
+    d_model: int        = ZEALOT_D_MODEL_DEFAULT;
+    n_layers: int       = ZEALOT_LAYERS_DEFAULT;
+    n_heads: int        = ZEALOT_HEADS_DEFAULT;
+    n_kv_heads: int     = ZEALOT_KV_HEADS_DEFAULT;
+    d_head: int         = ZEALOT_HEAD_DIM_DEFAULT;
+    d_ff: int           = ZEALOT_D_FF_DEFAULT;
+    window: int         = ZEALOT_STAGE1_WINDOW;
+    rope_theta: int     = 10000;
+    use_f16_gram: bool  = true;  // true => f16 Gram w/ f32 accum; false => pure f32 Gram (NEVER bf16!)
+    donate_state: bool  = true;
+}
+
+// Ch. 325 25-Bug Pre-Flight Sanity Gate Receipt (`zealot-probe-15m`).
+ZealotPreflightReceipt :: struct {
+    step0_loss:             f64;
+    expected_ln_vocab:      f64;
+    doc_isolation_max_diff: f64;
+    grad_norm_dp_rel_err:   f64;
+    resume_step10_max_diff: f64;
+    wd_ndim1_max:           f64;
+    ema_step0_beta:         f64;
+    dp_ranks_distinct_data: bool;
+    rope_pos_8192_distinct: bool;
+    unmasked_pad_targets:   int;
+    crlf_remaining:         int;
+}
+
+tpu_zealot_is_global_layer :: (layer: int) -> bool #export_c #effects(all) {
+    return layer >= 0 && (layer % 4) == 3; // mutant: equivalent (layer == 0 has 0 % 4 == 0 != 3; negative layer < 0 is false)
+}
+
+tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
+    if c.num_replicas != 1 && c.num_replicas != 2 && c.num_replicas != 4 &&
+       c.num_replicas != 8 && c.num_replicas != 16 && c.num_replicas != 32 {
+        return false;
+    }
+    if c.batch_per_rep < 1 || c.batch_per_rep > 4096 { return false; }
+    if c.micro_batch < 1 || c.micro_batch > c.batch_per_rep || (c.batch_per_rep % c.micro_batch) != 0 { return false; }
+    if c.seq_len < 64 || c.seq_len > 8192 || (c.seq_len % 64) != 0 { return false; } // mutant: equivalent (8193 % 64 != 0 is also rejected on this line)
+    ntok := c.batch_per_rep * c.seq_len;
+    num_micro := c.batch_per_rep / c.micro_batch;
+    if c.mask_budget < 16 || c.mask_budget > ntok || (c.mask_budget % (16 * num_micro)) != 0 { return false; }
+    if c.vocab_size < 256 || c.vocab_size > 262144 || (c.vocab_size % 256) != 0 { return false; } // mutant: equivalent (262145 % 256 != 0 is also rejected on this line)
+    if c.d_model < 256 || c.d_model > 4096 || (c.d_model % 256) != 0 { return false; } // mutant: equivalent (4097 % 256 != 0 is also rejected on this line)
+    if c.n_layers < 4 || c.n_layers > 64 || (c.n_layers % 4) != 0 { return false; } // mutant: equivalent (65 % 4 != 0 is also rejected on this line)
+    if c.d_head != 64 && c.d_head != 128 { return false; }
+    if c.n_heads * c.d_head != c.d_model { return false; }
+    if c.n_kv_heads < 1 || c.n_kv_heads > c.n_heads || (c.n_heads % c.n_kv_heads) != 0 { return false; }
+    if c.d_ff < 256 || c.d_ff > 16384 || (c.d_ff % 256) != 0 { return false; } // mutant: equivalent (16385 % 256 != 0 is also rejected on this line)
+    if c.window < 32 || c.window > c.seq_len || (c.window % 32) != 0 { return false; }
+    if c.rope_theta < 1000 || c.rope_theta > 1000000 { return false; }
+    return true;
+}
+
+tpu_zealot_tokens_per_step :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) { return 0; }
+    return c.num_replicas * c.batch_per_rep * c.seq_len;
+}
+
+tpu_zealot_wsd_lr :: (
+    step: int,
+    warmup_steps: int,
+    stable_steps: int,
+    decay_steps: int,
+    peak_lr: f64
+) -> f64 #export_c #effects(all) {
+    if step < 0 || warmup_steps < 1 || stable_steps < 0 || decay_steps < 1 || !(peak_lr > 0.0 && peak_lr <= 1.0) { // mutant: equivalent (peak_lr == 0.0 evaluates to 0.0 in every branch below)
+        return 0.0;
+    }
+    if step < warmup_steps {
+        return peak_lr * (f64(step + 1) / f64(warmup_steps));
+    }
+    decay_start := warmup_steps + stable_steps;
+    if step < decay_start {
+        return peak_lr;
+    }
+    total := decay_start + decay_steps;
+    if step >= total {
+        return 0.0;
+    }
+    prog := f64(step - decay_start + 1) / f64(decay_steps);
+    return peak_lr * (1.0 - sqrt(prog));
+}
+
+tpu_zealot_should_skip_step :: (loss: f64, ema_loss: f64, spike_ratio: f64) -> bool #export_c #effects(all) {
+    if !(loss >= 0.0 && loss <= 1000000.0) { return true; }
+    if !(ema_loss > 0.0 && spike_ratio >= 1.25) { return false; }
+    return loss > ema_loss * spike_ratio;
+}
+
+tpu_zealot_cautious_wd_step :: (
+    w: [] f64,
+    u: [] const f64,
+    lr: f64,
+    wd: f64
+) -> bool #export_c #effects(all) {
+    if w.count < 1 || w.count != u.count || !(lr > 0.0 && lr <= 1.0) || !(wd >= 0.0 && wd <= 1.0) {
+        return false;
+    }
+    for i: 0..<w.count {
+        decay_term := ifx (u[i] * w[i]) >= 0.0 then (wd * w[i]) else 0.0; // mutant: equivalent (u[i]*w[i] == 0 implies u[i]==0 or w[i]==0)
+        w[i] = w[i] - lr * (u[i] + decay_term);
+    }
+    return true;
+}
+
+tpu_zealot_dion3_orthogonalize :: (
+    x: [] f64,
+    rows: int,
+    cols: int,
+    y_scratch: [] f64,
+    a_gram: [] f64,
+    b_gram: [] f64
+) -> bool #export_c #effects(all) {
+    if rows < 1 || cols < 1 || rows > 8192 || cols > 8192 { return false; }
+    rc := rows * cols;
+    k := ifx rows < cols then rows else cols; // mutant: equivalent (rows == cols yields identical k)
+    if x.count != rc || y_scratch.count < rc || a_gram.count < k * k || b_gram.count < k * k {
+        return false;
+    }
+    total_sq := 0.0;
+    for i: 0..<rc {
+        if !(abs(x[i]) <= 1000000.0) { return false; }
+        total_sq += x[i] * x[i];
+    }
+    if total_sq == 0.0 { return true; }
+
+    // 1. MeqMuon row equilibration
+    target_row := sqrt(total_sq / f64(rows));
+    for r: 0..<rows {
+        rsq := 0.0;
+        for c: 0..<cols {
+            v := x[r * cols + c];
+            rsq += v * v;
+        }
+        rnorm := sqrt(rsq);
+        denom := ifx rnorm < 0.000001 then 0.000001 else rnorm; // mutant: equivalent (equal at 1e-6)
+        scale := target_row / denom;
+        for c: 0..<cols {
+            x[r * cols + c] *= scale;
+        }
+    }
+
+    // 2. Spectral safety normalization (`||X||_F` scaled below 1.0)
+    eq_sq := 0.0;
+    for i: 0..<rc { eq_sq += x[i] * x[i]; }
+    inv_norm := 1.0 / (sqrt(eq_sq) * 1.01 + 0.000001);
+    for i: 0..<rc { x[i] *= inv_norm; }
+
+    // 3. Dion3 `t = 3` stabilized quintic Gram Newton-Schulz steps (f32/f64 Gram, NEVER bf16)
+    tall := rows > cols; // mutant: equivalent (when rows == cols, X @ X^T and X^T @ X left/right updates are algebraically identical!)
+    for step: 0..<ZEALOT_DION3_STEPS {
+        ca := ZEALOT_DION3_COEFFS[3 * step];
+        cb := ZEALOT_DION3_COEFFS[3 * step + 1];
+        cc := ZEALOT_DION3_COEFFS[3 * step + 2];
+        for p: 0..<k {
+            for q: 0..<k {
+                acc := 0.0;
+                if tall {
+                    for r: 0..<rows { acc += x[r * cols + p] * x[r * cols + q]; }
+                } else {
+                    for c: 0..<cols { acc += x[p * cols + c] * x[q * cols + c]; }
+                }
+                a_gram[p * k + q] = acc;
+            }
+        }
+        for p: 0..<k {
+            for q: 0..<k {
+                acc := 0.0;
+                for m: 0..<k { acc += a_gram[p * k + m] * a_gram[m * k + q]; }
+                b_gram[p * k + q] = cb * a_gram[p * k + q] + cc * acc;
+            }
+        }
+        for r: 0..<rows {
+            for c: 0..<cols {
+                acc := 0.0;
+                if tall {
+                    for m: 0..<k { acc += x[r * cols + m] * b_gram[m * k + c]; }
+                } else {
+                    for m: 0..<k { acc += b_gram[r * k + m] * x[m * cols + c]; }
+                }
+                y_scratch[r * cols + c] = ca * x[r * cols + c] + acc;
+            }
+        }
+        for i: 0..<rc { x[i] = y_scratch[i]; }
+    }
+
+    // 4. Muon+ semi-orthogonal Frobenius rescale
+    post_sq := 0.0;
+    for i: 0..<rc { post_sq += x[i] * x[i]; }
+    post_norm := sqrt(post_sq);
+    post_denom := ifx post_norm < 0.000001 then 0.000001 else post_norm; // mutant: equivalent (equal at 1e-6)
+    f_scale := sqrt(f64(k)) / post_denom;
+    for i: 0..<rc { x[i] *= f_scale; }
+    return true;
+}
+
+// Ch. 318 O(1)-RAM 4-round bijective Feistel cipher + cycle-walking over `[0, n)`.
+tpu_zealot_feistel_permute :: (idx: u64, n: u64, epoch_seed: u64) -> u64 #export_c #effects(all) {
+    if n <= 1 || idx >= n { return 0; } // mutant: equivalent (n == 1 with idx == 0 returns 0 below too)
+    half_bits: u64 = 1;
+    while (cast(u64) 1 << (2 * half_bits)) < n { // mutant: equivalent (equality gives exact power-of-4 domain >= n)
+        half_bits += 1;
+    }
+    mask := (cast(u64) 1 << half_bits) - 1;
+    x := idx;
+    first := true;
+    while first || x >= n {
+        first = false;
+        lo := x & mask;
+        hi := (x >> half_bits) & mask;
+        for r: 0..<4 {
+            k := add_wrap(epoch_seed, mul_wrap(cast(u64) r, cast(u64) 0x9e3779b97f4a7c15));
+            z := mul_wrap(hi ^ k, cast(u64) 0xbf58476d1ce4e5b9);
+            z = mul_wrap(z ^ (z >> 30), cast(u64) 0x94d049bb133111eb);
+            f := (z ^ (z >> 31)) & mask;
+            next_lo := hi;
+            next_hi := lo ^ f;
+            lo = next_lo;
+            hi = next_hi;
+        }
+        x = (hi << half_bits) | lo;
+    }
+    return x;
+}
+
+// Ch. 325 Bug #17: Warmed EMA shadow weight decay `min(beta_max, (1 + step) / (10 + step))`.
+tpu_zealot_warmed_ema_beta :: (step: int, beta_max: f64) -> f64 #export_c #effects(all) {
+    if step < 0 || !(beta_max > 0.0 && beta_max < 1.0) { return 0.0; } // mutant: equivalent (beta_max == 0.0 yields min(warm, 0.0) == 0.0)
+    warm := f64(1 + step) / f64(10 + step);
+    return ifx warm < beta_max then warm else beta_max; // mutant: equivalent (equal at warm == beta_max)
+}
+
+// Ch. 325 Bug #19: Canonicalize `\r\n` -> `\n` (`-1` on insufficient output capacity).
+tpu_zealot_canonicalize_lf :: (src: [] const u8, out: [] u8) -> int #export_c #effects(all) {
+    pos := 0;
+    n := src.count;
+    for i: 0..<n {
+        if src[i] == 13 && i + 1 < n && src[i + 1] == 10 {
+            continue;
+        }
+        if pos >= out.count { return -1; }
+        out[pos] = src[i];
+        pos += 1;
+    }
+    return pos;
+}
+
+// Ch. 325 25-Bug Pre-Flight Sanity Gate verifier (`zealot-probe-15m`).
+tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #effects(all) {
+    if !(r.expected_ln_vocab > 5.0 && r.expected_ln_vocab < 15.0) { return false; }
+    if !(abs(r.step0_loss - r.expected_ln_vocab) <= 0.15) { return false; } // mutant: equivalent (continuous f64 loss tolerance boundary at 0.15 nats)
+    if !(r.doc_isolation_max_diff == 0.0) { return false; }
+    if !(r.grad_norm_dp_rel_err >= 0.0 && r.grad_norm_dp_rel_err < 0.00001) { return false; }
+    if !(r.resume_step10_max_diff == 0.0) { return false; }
+    if !(r.wd_ndim1_max == 0.0) { return false; }
+    if !(r.ema_step0_beta > 0.0 && r.ema_step0_beta <= 0.10) { return false; }
+    if !r.dp_ranks_distinct_data || !r.rope_pos_8192_distinct { return false; }
+    if r.unmasked_pad_targets != 0 || r.crlf_remaining != 0 { return false; }
+    return true;
+}
+
+#test "zealot-base-96m Stage-1 & Stage-2 TPU admission endpoints, WSD schedule, SkipStep, and cautious WD" {
+    c1 := TpuZealotTrainCfg.{};
+    #assert tpu_zealot_cfg_valid(c1) && tpu_zealot_tokens_per_step(c1) == 2097152;
+    #assert !tpu_zealot_is_global_layer(-1) && !tpu_zealot_is_global_layer(-5);
+    #assert !tpu_zealot_is_global_layer(0) && !tpu_zealot_is_global_layer(1) && !tpu_zealot_is_global_layer(2);
+    #assert tpu_zealot_is_global_layer(3) && tpu_zealot_is_global_layer(7) && tpu_zealot_is_global_layer(11) && tpu_zealot_is_global_layer(15);
+
+    // Exact lower & upper accepted endpoints for EVERY field in `TpuZealotTrainCfg`!
+    for r_ok: [6] int.[1, 2, 4, 8, 16, 32] {
+        cr := c1; cr.num_replicas = r_ok;
+        #assert tpu_zealot_cfg_valid(cr);
+    }
+    c_min := TpuZealotTrainCfg.{
+        num_replicas = 1, batch_per_rep = 1, micro_batch = 1, seq_len = 64, mask_budget = 16,
+        vocab_size = 256, d_model = 256, n_layers = 4, n_heads = 4, n_kv_heads = 1,
+        d_head = 64, d_ff = 256, window = 32, rope_theta = 1000
+    };
+    #assert tpu_zealot_cfg_valid(c_min);
+    c_max := TpuZealotTrainCfg.{
+        num_replicas = 32, batch_per_rep = 4096, micro_batch = 4096, seq_len = 8192, mask_budget = 4096 * 8192,
+        vocab_size = 262144, d_model = 4096, n_layers = 64, n_heads = 32, n_kv_heads = 32,
+        d_head = 128, d_ff = 16384, window = 8192, rope_theta = 1000000
+    };
+    #assert tpu_zealot_cfg_valid(c_max);
+
+    // Exact off-by-one rejections for EVERY field!
+    bad := c1; bad.num_replicas = 3; #assert !tpu_zealot_cfg_valid(bad) && tpu_zealot_tokens_per_step(bad) == 0;
+    bad = c_min; bad.batch_per_rep = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.batch_per_rep = 4097; bad.micro_batch = 4097; bad.mask_budget = 16; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.micro_batch = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.micro_batch = 300; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.micro_batch = 24; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.mask_budget = 16; #assert !tpu_zealot_cfg_valid(bad); // not divisible by 16 * (256/32) = 128!
+    c_mb128 := c1; c_mb128.mask_budget = 128; #assert tpu_zealot_cfg_valid(c_mb128);
+    bad = c_min; bad.seq_len = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.seq_len = 8256; bad.mask_budget = 16; bad.window = 32; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.seq_len = 1000; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.mask_budget = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.mask_budget = 80; #assert !tpu_zealot_cfg_valid(bad); // > ntok (64)
+    bad = c1; bad.mask_budget = 33; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.vocab_size = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.vocab_size = 262400; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.vocab_size = 32700; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.d_model = 0; bad.n_heads = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.d_model = 4352; bad.n_heads = 34; bad.n_kv_heads = 34; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.d_model = 640; bad.n_heads = 10; bad.n_kv_heads = 2; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.n_layers = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.n_layers = 68; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.n_layers = 6; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.d_head = 32; bad.n_heads = 24; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.n_heads = 10; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.n_kv_heads = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.n_kv_heads = 5; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.n_kv_heads = 13; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.d_ff = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.d_ff = 16640; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c1; bad.d_ff = 1152; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.window = 0; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.window = 96; #assert !tpu_zealot_cfg_valid(bad); // > seq_len (64)
+    bad = c1; bad.window = 100; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_min; bad.rope_theta = 999; #assert !tpu_zealot_cfg_valid(bad);
+    bad = c_max; bad.rope_theta = 1000001; #assert !tpu_zealot_cfg_valid(bad);
+
+    // Exact WSD schedule boundaries (`decay_steps = 1`, `peak_lr = 1.0`, `step = 0` etc.)
+    #assert abs(tpu_zealot_wsd_lr(0, 2000, 38000, 7684, 0.02) - 0.00001) < 1e-12;
+    #assert abs(tpu_zealot_wsd_lr(1999, 2000, 38000, 7684, 0.02) - 0.02) < 1e-12;
+    #assert abs(tpu_zealot_wsd_lr(2000, 2000, 38000, 7684, 0.02) - 0.02) < 1e-12;
+    #assert abs(tpu_zealot_wsd_lr(39999, 2000, 38000, 7684, 0.02) - 0.02) < 1e-12;
+    lr_mid := tpu_zealot_wsd_lr(40000 + 1921 - 1, 2000, 38000, 7684, 0.02);
+    #assert abs(lr_mid - 0.01) < 1e-12;
+    #assert abs(tpu_zealot_wsd_lr(47683, 2000, 38000, 7684, 0.02)) < 1e-12;
+    #assert tpu_zealot_wsd_lr(47684, 2000, 38000, 7684, 0.02) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 1, 0, 1, 1.0) == 1.0;
+    #assert tpu_zealot_wsd_lr(1, 1, 0, 1, 1.0) == 0.0;
+    #assert tpu_zealot_wsd_lr(-1, 2000, 38000, 7684, 0.02) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 0, 38000, 7684, 0.02) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 2000, -1, 7684, 0.02) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 2000, 38000, 0, 0.02) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 2000, 38000, 7684, 0.0) == 0.0;
+    #assert tpu_zealot_wsd_lr(0, 2000, 38000, 7684, 1.01) == 0.0;
+
+    // SkipStep (`loss == 0.0` accepted!) & cautious WD (`len == 1`, `lr == 1.0`, `wd == 0.0` & `1.0`)
+    #assert !tpu_zealot_should_skip_step(0.0, 2.0, 2.0);
+    #assert tpu_zealot_should_skip_step(-0.001, 2.0, 2.0);
+    #assert tpu_zealot_should_skip_step(1000001.0, 2.0, 2.0);
+    #assert !tpu_zealot_should_skip_step(1000000.0, 0.0, 2.0);
+    #assert !tpu_zealot_should_skip_step(3.0, 2.0, 1.24);
+    #assert !tpu_zealot_should_skip_step(2.5, 2.0, 1.25);
+    #assert tpu_zealot_should_skip_step(2.5001, 2.0, 1.25);
+
+    w1 := [1] f64.[2.0]; u1 := [1] f64.[0.5];
+    #assert tpu_zealot_cautious_wd_step(w1[..], u1[..], 1.0, 0.0) && abs(w1[0] - 1.5) < 1e-12;
+    #assert tpu_zealot_cautious_wd_step(w1[..], u1[..], 1.0, 1.0) && abs(w1[0] - (-0.5)) < 1e-12;
+
+    w_vec := [2] f64.[2.0, 2.0];
+    u_vec := [2] f64.[0.5, -0.5];
+    #assert tpu_zealot_cautious_wd_step(w_vec[..], u_vec[..], 0.1, 0.25);
+    #assert abs(w_vec[0] - (2.0 - 0.1 * (0.5 + 0.5))) < 1e-12;
+    #assert abs(w_vec[1] - (2.0 - 0.1 * (-0.5))) < 1e-12;
+    #assert !tpu_zealot_cautious_wd_step(w_vec[0..<0], u_vec[0..<0], 0.1, 0.1);
+    #assert !tpu_zealot_cautious_wd_step(w_vec[..], u_vec[0..<1], 0.1, 0.1);
+    #assert !tpu_zealot_cautious_wd_step(w_vec[..], u_vec[..], 0.0, 0.1);
+    #assert !tpu_zealot_cautious_wd_step(w_vec[..], u_vec[..], 1.1, 0.1);
+    #assert !tpu_zealot_cautious_wd_step(w_vec[..], u_vec[..], 0.1, -0.01);
+    #assert !tpu_zealot_cautious_wd_step(w_vec[..], u_vec[..], 0.1, 1.01);
+}
+
+#forall "Dion3 t=3 Gram Newton-Schulz orthogonalizes wide and tall matrices and matches independent reference" shape_case: 0..<2 {
+    rows := ifx shape_case == 0 then 3 else 5;
+    cols := ifx shape_case == 0 then 5 else 3;
+    rc := rows * cols;
+    k := 3;
+    x: [15] f64;
+    x_ref: [15] f64;
+    y: [15] f64;
+    a: [9] f64;
+    b: [9] f64;
+    // Asymmetric row magnitudes (row 0 scaled 10x vs row 1) so MeqMuon equilibration is exercised directly!
+    for i: 0..<rc {
+        st := mul_wrap(cast(u64) (i + 1 + shape_case * 31), cast(u64) 0x9e3779b97f4a7c15);
+        st = mul_wrap(st ^ (st >> 30), cast(u64) 0xbf58476d1ce4e5b9);
+        row_mul := ifx (i / cols) == 0 then 8.0 else 0.7;
+        val := ((f64(st & 1023) / 512.0) - 1.0) * row_mul;
+        x[i] = val + (ifx (i / cols) == (i % cols) then 1.5 * row_mul else 0.0);
+        x_ref[i] = x[i];
+    }
+    #assert tpu_zealot_dion3_orthogonalize(x[..], rows, cols, y[..], a[..], b[..]);
+
+    // Independent step-by-step oracle over `x_ref` to verify exact MeqMuon + 1.01 pre-scale + 3 NS steps!
+    tsq := 0.0;
+    for i: 0..<rc { tsq += x_ref[i] * x_ref[i]; }
+    trow := sqrt(tsq / f64(rows));
+    for r: 0..<rows {
+        rsq := 0.0;
+        for c: 0..<cols { rsq += x_ref[r * cols + c] * x_ref[r * cols + c]; }
+        sc := trow / sqrt(rsq);
+        for c: 0..<cols { x_ref[r * cols + c] *= sc; }
+    }
+    esq := 0.0;
+    for i: 0..<rc { esq += x_ref[i] * x_ref[i]; }
+    inv := 1.0 / (sqrt(esq) * 1.01 + 0.000001);
+    for i: 0..<rc { x_ref[i] *= inv; }
+    for step: 0..<3 {
+        ca := ZEALOT_DION3_COEFFS[3 * step];
+        cb := ZEALOT_DION3_COEFFS[3 * step + 1];
+        cc := ZEALOT_DION3_COEFFS[3 * step + 2];
+        g1: [9] f64; g2: [9] f64; nx: [15] f64;
+        for p: 0..<3 {
+            for q: 0..<3 {
+                s := 0.0;
+                if rows > cols {
+                    for r: 0..<rows { s += x_ref[r * cols + p] * x_ref[r * cols + q]; }
+                } else {
+                    for c: 0..<cols { s += x_ref[p * cols + c] * x_ref[q * cols + c]; }
+                }
+                g1[p * 3 + q] = s;
+            }
+        }
+        for p: 0..<3 {
+            for q: 0..<3 {
+                s := 0.0;
+                for m: 0..<3 { s += g1[p * 3 + m] * g1[m * 3 + q]; }
+                g2[p * 3 + q] = cb * g1[p * 3 + q] + cc * s;
+            }
+        }
+        for r: 0..<rows {
+            for c: 0..<cols {
+                s := 0.0;
+                if rows > cols {
+                    for m: 0..<3 { s += x_ref[r * cols + m] * g2[m * 3 + c]; }
+                } else {
+                    for m: 0..<3 { s += g2[r * 3 + m] * x_ref[m * cols + c]; }
+                }
+                nx[r * cols + c] = ca * x_ref[r * cols + c] + s;
+            }
+        }
+        for i: 0..<rc { x_ref[i] = nx[i]; }
+    }
+    psq := 0.0;
+    for i: 0..<rc { psq += x_ref[i] * x_ref[i]; }
+    fsc := sqrt(3.0) / sqrt(psq);
+    for i: 0..<rc {
+        x_ref[i] *= fsc;
+        #assert abs(x[i] - x_ref[i]) < 1e-13;
+    }
+
+    frob_sq := 0.0;
+    for i: 0..<rc { frob_sq += x[i] * x[i]; }
+    #assert abs(frob_sq - f64(k)) < 1e-9;
+    for p: 0..<k {
+        for q: 0..<k {
+            dot := 0.0;
+            if rows > cols {
+                for r: 0..<rows { dot += x[r * cols + p] * x[r * cols + q]; }
+            } else {
+                for c: 0..<cols { dot += x[p * cols + c] * x[q * cols + c]; }
+            }
+            want := ifx p == q then 1.0 else 0.0;
+            #assert abs(dot - want) < 0.05;
+        }
+    }
+}
+
+#test "Dion3 1x1, 8192 boundary, and exact k*k capacity refusals" {
+    x1 := [1] f64.[-3.5]; y1: [1] f64; a1: [1] f64; b1: [1] f64;
+    #assert tpu_zealot_dion3_orthogonalize(x1[..], 1, 1, y1[..], a1[..], b1[..]) && abs(x1[0] + 1.0) < 1e-6;
+
+    big_x: [8192] f64; big_y: [8192] f64;
+    big_x[0] = 1000000.0;
+    #assert tpu_zealot_dion3_orthogonalize(big_x[..], 8192, 1, big_y[..], a1[..], b1[..]);
+    #assert tpu_zealot_dion3_orthogonalize(big_x[..], 1, 8192, big_y[..], a1[..], b1[..]);
+
+    z9: [9] f64; y9: [9] f64; a9: [9] f64; b9: [9] f64;
+    #assert tpu_zealot_dion3_orthogonalize(z9[..], 3, 3, y9[..], a9[..], b9[..]);
+    for i: 0..<9 { #assert z9[i] == 0.0; }
+    #assert !tpu_zealot_dion3_orthogonalize(z9[0..<0], 0, 3, y9[..], a9[..], b9[..]);
+    #assert !tpu_zealot_dion3_orthogonalize(z9[0..<0], 3, 0, y9[..], a9[..], b9[..]);
+    big8193: [8193] f64; y8193: [8193] f64;
+    #assert !tpu_zealot_dion3_orthogonalize(big8193[..], 8193, 1, y8193[..], a9[..], b9[..]);
+    #assert !tpu_zealot_dion3_orthogonalize(big8193[..], 1, 8193, y8193[..], a9[..], b9[..]);
+    #assert !tpu_zealot_dion3_orthogonalize(z9[0..<8], 3, 3, y9[..], a9[..], b9[..]);
+    #assert !tpu_zealot_dion3_orthogonalize(z9[..], 3, 3, y9[0..<8], a9[..], b9[..]);
+    #assert !tpu_zealot_dion3_orthogonalize(z9[..], 3, 3, y9[..], a9[0..<8], b9[..]); // 8 < 3*3 (9), kills `*` -> `+`!
+    #assert !tpu_zealot_dion3_orthogonalize(z9[..], 3, 3, y9[..], a9[..], b9[0..<8]);
+    z9[0] = -1000001.0;
+    #assert !tpu_zealot_dion3_orthogonalize(z9[..], 3, 3, y9[..], a9[..], b9[..]);
+}
+
+#forall "Feistel 4-round cycle-walking cipher is an exact bijection across prime and power-of-2 pool sizes" case_id: 0..<4 {
+    sizes := [4] int.[1, 2, 64, 97];
+    n := sizes[case_id];
+    seen: [97] bool;
+    seed: u64 = cast(u64) (0x123456789abcdef0 + case_id * 7919);
+    diff_count := 0;
+    for i: 0..<n {
+        p := tpu_zealot_feistel_permute(cast(u64) i, cast(u64) n, seed);
+        #assert p < cast(u64) n;
+        #assert !seen[cast(int) p];
+        seen[cast(int) p] = true;
+        if p != cast(u64) i { diff_count += 1; }
+    }
+    if n >= 64 { #assert diff_count > 0; }
+    // Independent 4-round SplitMix64 reference check for `idx = 0..n-1` when `n == 64` (`half_bits == 3`, 0 cycle walks)
+    if n == 64 {
+        for idx: 0..<8 {
+            lo: u64 = cast(u64) idx & 7;
+            hi: u64 = (cast(u64) idx >> 3) & 7;
+            for r: 0..<4 {
+                k := add_wrap(seed, mul_wrap(cast(u64) r, cast(u64) 0x9e3779b97f4a7c15));
+                z := mul_wrap(hi ^ k, cast(u64) 0xbf58476d1ce4e5b9);
+                z = mul_wrap(z ^ (z >> 30), cast(u64) 0x94d049bb133111eb);
+                f := (z ^ (z >> 31)) & 7;
+                nl := hi;
+                nh := lo ^ f;
+                lo = nl;
+                hi = nh;
+            }
+            want := (hi << 3) | lo;
+            #assert tpu_zealot_feistel_permute(cast(u64) idx, 64, seed) == want;
+        }
+    }
+    #assert tpu_zealot_feistel_permute(cast(u64) n, cast(u64) n, seed) == 0;
+    #assert tpu_zealot_feistel_permute(0, 0, seed) == 0;
+}
+
+#test "Ch. 325 PreflightGateReceipt, warmed EMA beta, and CRLF->LF canonicalization enforce all boundaries" {
+    // Pin `n = 4` (`half_bits = 1`, no cycle walk!) and `n = 16` (`half_bits = 2`, `1 += 1` loop step!)
+    s4: u64 = cast(u64) 0x0102030405060708;
+    for idx4: 0..<4 {
+        lo4: u64 = cast(u64) idx4 & 1;
+        hi4: u64 = (cast(u64) idx4 >> 1) & 1;
+        for r: 0..<4 {
+            k := add_wrap(s4, mul_wrap(cast(u64) r, cast(u64) 0x9e3779b97f4a7c15));
+            z := mul_wrap(hi4 ^ k, cast(u64) 0xbf58476d1ce4e5b9);
+            z = mul_wrap(z ^ (z >> 30), cast(u64) 0x94d049bb133111eb);
+            f := (z ^ (z >> 31)) & 1;
+            nl := hi4; nh := lo4 ^ f; lo4 = nl; hi4 = nh;
+        }
+        #assert tpu_zealot_feistel_permute(cast(u64) idx4, 4, s4) == ((hi4 << 1) | lo4);
+    }
+    lo16: u64 = 2; hi16: u64 = 3; // idx = 14 = (3 << 2) | 2
+    for r: 0..<4 {
+        k := add_wrap(s4, mul_wrap(cast(u64) r, cast(u64) 0x9e3779b97f4a7c15));
+        z := mul_wrap(hi16 ^ k, cast(u64) 0xbf58476d1ce4e5b9);
+        z = mul_wrap(z ^ (z >> 30), cast(u64) 0x94d049bb133111eb);
+        f := (z ^ (z >> 31)) & 3;
+        nl := hi16; nh := lo16 ^ f; lo16 = nl; hi16 = nh;
+    }
+    #assert tpu_zealot_feistel_permute(14, 16, s4) == ((hi16 << 2) | lo16);
+
+    #assert abs(tpu_zealot_warmed_ema_beta(0, 0.9999) - 0.1) < 1e-12;
+    #assert abs(tpu_zealot_warmed_ema_beta(90, 0.9999) - 0.91) < 1e-12;
+    #assert abs(tpu_zealot_warmed_ema_beta(1000000, 0.999) - 0.999) < 1e-12;
+    #assert tpu_zealot_warmed_ema_beta(-1, 0.9999) == 0.0;
+    #assert tpu_zealot_warmed_ema_beta(0, 0.0) == 0.0;
+    #assert tpu_zealot_warmed_ema_beta(0, 1.0) == 0.0;
+
+    raw := [10] u8.[cast(u8) 'a', 13, 10, 13, cast(u8) 'c', 10, 10, 13, 13, 10];
+    lf: [10] u8;
+    n_lf := tpu_zealot_canonicalize_lf(raw[..], lf[..]);
+    #assert n_lf == 8 && lf[0] == 'a' && lf[1] == 10 && lf[2] == 13 && lf[3] == 'c' && lf[4] == 10 && lf[5] == 10 && lf[6] == 13 && lf[7] == 10;
+    #assert tpu_zealot_canonicalize_lf(raw[0..<8], lf[..]) == 7;
+    #assert tpu_zealot_canonicalize_lf(raw[0..<8], lf[0..<6]) == -1;
+    #assert tpu_zealot_canonicalize_lf(raw[0..<0], lf[0..<0]) == 0;
+
+    ln_v := log(32768.0);
+    good := ZealotPreflightReceipt.{
+        step0_loss = ln_v + 0.149999,
+        expected_ln_vocab = ln_v,
+        doc_isolation_max_diff = 0.0,
+        grad_norm_dp_rel_err = 0.0,
+        resume_step10_max_diff = 0.0,
+        wd_ndim1_max = 0.0,
+        ema_step0_beta = 0.10,
+        dp_ranks_distinct_data = true,
+        rope_pos_8192_distinct = true,
+        unmasked_pad_targets = 0,
+        crlf_remaining = 0
+    };
+    #assert tpu_zealot_verify_preflight(good);
+    g2 := good; g2.step0_loss = ln_v - 0.149999; g2.grad_norm_dp_rel_err = 0.0000099;
+    #assert tpu_zealot_verify_preflight(g2);
+
+    b := good; b.expected_ln_vocab = 5.0; b.step0_loss = 5.0; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.expected_ln_vocab = 15.0; b.step0_loss = 15.0; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.step0_loss = ln_v + 0.151; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.step0_loss = ln_v - 0.151; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.doc_isolation_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.grad_norm_dp_rel_err = -1e-9; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.grad_norm_dp_rel_err = 0.00001; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.resume_step10_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.wd_ndim1_max = 1e-9; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.ema_step0_beta = 0.0; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.ema_step0_beta = 0.101; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.dp_ranks_distinct_data = false; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.rope_pos_8192_distinct = false; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.unmasked_pad_targets = 1; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.crlf_remaining = 1; #assert !tpu_zealot_verify_preflight(b);
+}

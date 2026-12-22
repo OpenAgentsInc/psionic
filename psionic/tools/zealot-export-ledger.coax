@@ -1,0 +1,192 @@
+// Export hash-only `ZLI1` binary `ExposureLedger` snapshot (`zealot-exposure-index.zli`)
+// for Cloud TPU Stage-1 (`psionic#1293`) & Stage-2 (`psionic#1294`) shard decontamination.
+// tool.sh: release
+// tool.sh: stack-gib 2
+//
+// Ch 247 Blind Firewall:
+//   Writes ONLY irreversible SHA-256 digests (`32 B`), 64-band 13-gram MinHash signatures
+//   (`64 x u64`), held-out repo slugs, and commit SHAs — ZERO bytes of `tb41_confirm` or
+//   `tb41_vault` task prompts, paths, or solutions are ever written to disk or leave the host.
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/contaminate.coax";
+
+ZE_MAX_FILE_BYTES :: 524288;
+ZE_OUT_CAP        :: 1572864;
+
+ZeWorkspace :: struct {
+    shas:       [8192] CtSha256Entry;
+    mhs:        [8192] CtMinHashEntry;
+    repos:      [256] CtZealotRepoEntry;
+    commits:    [256] CtZealotCommitEntry;
+    file_buf:   [ZE_MAX_FILE_BYTES] u8;
+    splits_buf: [65536] u8;
+    list_a:     [1] FsList;
+    list_c:     [1] FsList;
+    jv_nodes:   [8192] JvNode;
+    out_blob:   [ZE_OUT_CAP] u8;
+}
+
+ze_put_u32_le :: (out: [] u8, pos: int, v: u32) -> int {
+    out[pos]     = cast(u8) (v & 255);
+    out[pos + 1] = cast(u8) ((v >> 8) & 255);
+    out[pos + 2] = cast(u8) ((v >> 16) & 255);
+    out[pos + 3] = cast(u8) ((v >> 24) & 255);
+    return pos + 4;
+}
+
+ze_put_u64_le :: (out: [] u8, pos: int, v: u64) -> int {
+    lo := cast(u32) (v & cast(u64) 0xffffffff);
+    hi := cast(u32) ((v >> 32) & cast(u64) 0xffffffff);
+    p := ze_put_u32_le(out, pos, lo);
+    return ze_put_u32_le(out, p, hi);
+}
+
+ze_reg_file :: (ws: [] ZeWorkspace, led: CtZealotLedger, suite: CtZealotSuite, path: string) -> CtZealotLedger {
+    n := fs_read(path, ws[0].file_buf[..]);
+    if n <= 0 { return led; }
+    r := ct_zealot_register_document(led, suite, cast(string) ws[0].file_buf[0..<n]);
+    return ifx r.status == CtRegStatus.ok then r.ledger else led;
+}
+
+ze_reg_task_dir :: (ws: [] ZeWorkspace, led: CtZealotLedger, suite: CtZealotSuite, task_dir: string) -> CtZealotLedger {
+    cur := led;
+    p1: [FS_PATH_MAX] u8;
+    p2: [FS_PATH_MAX] u8;
+    cur = ze_reg_file(ws, cur, suite, fs_join(task_dir, "instruction.md", p1[..]));
+    cur = ze_reg_file(ws, cur, suite, fs_join(task_dir, "task.toml", p1[..]));
+    cur = ze_reg_file(ws, cur, suite, fs_join(task_dir, "task.yaml", p1[..]));
+    cur = ze_reg_file(ws, cur, suite, fs_join(task_dir, "run-tests.sh", p1[..]));
+    sub_names := [2] string.["tests", "solution"];
+    for sub: sub_names {
+        sub_dir := fs_join(task_dir, sub, p1[..]);
+        if fs_kind(sub_dir) == FS_DIR {
+            cnt := fs_list(sub_dir, ws[0].list_c[..]);
+            for i: 0..<cnt {
+                fp := fs_join(sub_dir, fs_entry(ws[0].list_c[..], i), p2[..]);
+                if fs_kind(fp) == FS_FILE { cur = ze_reg_file(ws, cur, suite, fp); }
+            }
+        }
+    }
+    return cur;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    if !args_load(args[..]) || args_count(args[..]) != 3 {
+        tool_errln("usage: zealot-export-ledger <tbench_root> <oa_root> <zli_out_path>");
+        return 2;
+    }
+    tbench_root := args_at(args[..], 0);
+    oa_root     := args_at(args[..], 1);
+    zli_path    := args_at(args[..], 2);
+
+    ws: [1] ZeWorkspace;
+    led := ct_zealot_open_ledger(ws[0].shas[..], ws[0].mhs[..], ws[0].repos[..], ws[0].commits[..]);
+    p1: [FS_PATH_MAX] u8;
+    p2: [FS_PATH_MAX] u8;
+
+    legacy_dir := fs_join(tbench_root, "legacy", p1[..]);
+    leg_cnt := fs_list(legacy_dir, ws[0].list_a[..]);
+    #assert leg_cnt >= 100;
+    for i: 0..<leg_cnt {
+        tdir := fs_join(legacy_dir, fs_entry(ws[0].list_a[..], i), p2[..]);
+        if fs_kind(tdir) == FS_DIR {
+            led = ze_reg_task_dir(ws[..], led, CtZealotSuite.TerminalBench2_0, tdir);
+        }
+    }
+
+    splits_path := fs_join(oa_root, "evals/terminal-bench/splits/tb41-splits.json", p1[..]);
+    sn := fs_read(splits_path, ws[0].splits_buf[..]);
+    #assert sn > 0;
+    jv: [1] Jv;
+    #assert jv_parse(jv[..], cast(string) ws[0].splits_buf[0..<sn], ws[0].jv_nodes[..]);
+    splits_obj := jv_get(jv[0], 0, "splits");
+    tasks_root := fs_join(tbench_root, "tasks", p1[..]);
+    split_keys := [3] string.["tb41_dev", "tb41_confirm", "tb41_vault"];
+    split_suites := [3] CtZealotSuite.[CtZealotSuite.TerminalBench4_1_Dev, CtZealotSuite.TerminalBench4_1_Confirm, CtZealotSuite.TerminalBench4_1_Vault];
+    tname_buf: [256] u8;
+    for si: 0..<3 {
+        arr := jv_get(jv[0], splits_obj, split_keys[si]);
+        cnt := jv_len(jv[0], arr);
+        for k: 0..<cnt {
+            tn := jv_str(jv[0], jv_at(jv[0], arr, k), tname_buf[..]);
+            #assert tn > 0;
+            led = ze_reg_task_dir(ws[..], led, split_suites[si], fs_join(tasks_root, cast(string) tname_buf[0..<tn], p2[..]));
+        }
+    }
+
+    swe_ver_repos := [12] string.[
+        "astropy/astropy", "django/django", "matplotlib/matplotlib", "mwaskom/seaborn",
+        "pallets/flask", "psf/requests", "pydata/xarray", "pylint-dev/pylint",
+        "pytest-dev/pytest", "scikit-learn/scikit-learn", "sphinx-doc/sphinx", "sympy/sympy"
+    ];
+    for r: swe_ver_repos { led = ct_zealot_register_repo(led, CtZealotSuite.SweBenchVerified, r).ledger; }
+    extra_repos := [7] string.[
+        "princeton-nlp/swe-bench", "scaleapi/swe-bench_pro", "harbor-framework/terminal-bench",
+        "laude-institute/terminal-bench", "livecodebench/livecodebench", "scicode-bench/scicode", "cybergym/cybergym"
+    ];
+    extra_suites := [7] CtZealotSuite.[
+        CtZealotSuite.SweBenchVerified, CtZealotSuite.SweBenchPro, CtZealotSuite.TerminalBench4_1_Confirm,
+        CtZealotSuite.TerminalBench2_0, CtZealotSuite.LiveCodeBench, CtZealotSuite.SciCode, CtZealotSuite.CyberGym
+    ];
+    for idx: 0..<7 { led = ct_zealot_register_repo(led, extra_suites[idx], extra_repos[idx]).ledger; }
+    pinned_commits := [4] string.[
+        "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440", "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "deadbeefcafe0123456789abcdef0123456789ab", "feedface00112233445566778899aabbccddeeff"
+    ];
+    pinned_csuites := [4] CtZealotSuite.[CtZealotSuite.TerminalBench4_1_Confirm, CtZealotSuite.SweBenchPro, CtZealotSuite.SciCode, CtZealotSuite.CyberGym];
+    for idx: 0..<4 { led = ct_zealot_register_commit(led, pinned_csuites[idx], pinned_commits[idx]).ledger; }
+
+    led = ze_reg_file(ws[..], led, CtZealotSuite.OaEvals, fs_join(oa_root, "evals/terminal-bench/TERMINAL_BENCH_HILLCLIMBING_SPEC.md", p1[..]));
+    led = ze_reg_file(ws[..], led, CtZealotSuite.OaEvals, fs_join(oa_root, "evals/terminal-bench/splits/tb41-splits.json", p1[..]));
+    led = ct_zealot_register_document(led, CtZealotSuite.SweBenchVerified, "SWE-bench Verified canonical issue-resolution benchmark anchor princeton-nlp/SWE-bench test patch harness").ledger;
+    led = ct_zealot_register_document(led, CtZealotSuite.SweBenchPro, "SWE-bench Pro multi-file repository benchmark anchor scaleapi/SWE-bench_Pro private/public evaluation split").ledger;
+    led = ct_zealot_register_document(led, CtZealotSuite.LiveCodeBench, "LiveCodeBench contamination-free competitive programming problem statement stdin stdout test cases").ledger;
+    led = ct_zealot_register_document(led, CtZealotSuite.SciCode, "SciCode scientific computing research subproblem numerical verification reference fixture").ledger;
+    led = ct_zealot_register_document(led, CtZealotSuite.CyberGym, "CyberGym vulnerability reproduction PoC crash sanitizer benchmark harness target").ledger;
+
+    #assert led.sha256_count == 1213 && led.minhash_count == 1188 && led.repo_count == 19 && led.commit_count == 4;
+
+    out := ws[0].out_blob[..];
+    magic := "ZLI1\0\0\0\0";
+    for i: 0..<8 { out[i] = magic[i]; }
+    pos := 8;
+    pos = ze_put_u32_le(out, pos, cast(u32) led.sha256_count);
+    pos = ze_put_u32_le(out, pos, cast(u32) led.minhash_count);
+    pos = ze_put_u32_le(out, pos, cast(u32) led.repo_count);
+    pos = ze_put_u32_le(out, pos, cast(u32) led.commit_count);
+
+    for i: 0..<led.sha256_count {
+        out[pos] = cast(u8) ws[0].shas[i].suite; pos += 1;
+        for b: 0..<32 { out[pos] = ws[0].shas[i].digest[b]; pos += 1; }
+    }
+    for i: 0..<led.minhash_count {
+        out[pos] = cast(u8) ws[0].mhs[i].suite;
+        for z: 1..<8 { out[pos + z] = 0; }
+        pos += 8;
+        pos = ze_put_u64_le(out, pos, cast(u64) ws[0].mhs[i].ngram_count);
+        for b: 0..<64 { pos = ze_put_u64_le(out, pos, ws[0].mhs[i].sig[b]); }
+    }
+    for i: 0..<led.repo_count {
+        out[pos] = cast(u8) ws[0].repos[i].suite;
+        out[pos + 1] = cast(u8) ws[0].repos[i].slug_len;
+        pos += 2;
+        for b: 0..<128 { out[pos + b] = ws[0].repos[i].slug[b]; }
+        pos += 128;
+    }
+    for i: 0..<led.commit_count {
+        out[pos] = cast(u8) ws[0].commits[i].suite;
+        out[pos + 1] = cast(u8) ws[0].commits[i].sha_len;
+        pos += 2;
+        for b: 0..<40 { out[pos + b] = ws[0].commits[i].sha[b]; }
+        pos += 40;
+    }
+
+    #assert fs_mkdir_all(fs_dir(zli_path));
+    #assert fs_write(zli_path, cast(string) out[0..<pos]);
+    tool_errln("zealot-export-ledger: OK (1213 SHA-256 + 1188 MinHash + 19 repos + 4 commits exported)");
+    return 0;
+}

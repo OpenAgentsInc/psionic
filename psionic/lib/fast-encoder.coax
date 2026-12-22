@@ -630,3 +630,893 @@ fe_status_name :: (s:FeStatus)->string #effects(all) {
         "a row with no spread","refused by the int8 product","no such engine","engine not built here"];
     return names[cast(int)s];
 }
+
+// ============================================================================
+// Zealot v1 (`zealot-base-96m` / `zealot-gate-96m-q8-v1`, psionic#1293 & #1295)
+// ============================================================================
+// Hardware-aligned bidirectional specialist encoder extending `fast-encoder.coax`
+// while keeping every Chapter 222 `fe-tiny-v1` listing & test bit-identical:
+//   - `vocab_size = 32,768` (`128 x 256`), `d_model = 768` (`3 x 256`), `n_layers = 16`,
+//     `n_heads = 12`, `n_kv_heads = 2` (`d_kv = 128`, fused `W_qkv [1024, 768]`),
+//     `d_ff = 1,280` (`5 x 256` SwiGLU `W_gate, W_up, W_down`, zero bias) -> `94.75M`
+//     params, `95.05 MB <= 96.6 MB` symmetric `FeZealotQ8` (`0` zero-offsets array!).
+//   - Zero-safe symmetric `[-127, 127]` `FeZealotQ8` quantizer: all-zero rows/blocks
+//     encode cleanly as `(codes = 0, scale = 0.0)` and round-trip to exact `0.0`.
+//   - Pre-RMSNorm (`eps = 1e-6`), `QK-RMSNorm`, 1D `RoPE` (`theta = 10,000 -> 50,000`),
+//     `3:1` local/global bidirectional attention (`{3, 7, 11, 15}` global + `W = 256 -> 512`),
+//     `x0` token-embedding value skip, per-head Sigmoid Attention Output Gate, unpadded
+//     varlen `cu_seqlens`, and `state_sees_no_questions` `<|cand|>` non-leakage + RoPE reset.
+
+FE_ZEALOT_VOCAB          :: 32768;
+FE_ZEALOT_D_MODEL        :: 768;
+FE_ZEALOT_LAYERS         :: 16;
+FE_ZEALOT_HEADS          :: 12;
+FE_ZEALOT_KV_HEADS       :: 2;
+FE_ZEALOT_D_HEAD         :: 64;
+FE_ZEALOT_D_FF           :: 1280;
+FE_ZEALOT_STAGE1_WINDOW  :: 256;
+FE_ZEALOT_STAGE2_WINDOW  :: 512;
+FE_ZEALOT_MAX_BYTES_DISK :: 100000000;
+FE_ZEALOT_COREML_BUCKETS :: [5] int.[256, 512, 1024, 2048, 4096];
+
+FeZealotEngine :: enum u8 {
+    none;
+    reference_f64;
+    q8_simd;
+    coreml_ane;
+}
+
+FeZealotChoice :: struct {
+    status: FeStatus;
+    engine: FeZealotEngine;
+}
+
+FeZealotSpec :: struct {
+    vocab_size: int = FE_ZEALOT_VOCAB;
+    d_model: int    = FE_ZEALOT_D_MODEL;
+    n_layers: int   = FE_ZEALOT_LAYERS;
+    n_heads: int    = FE_ZEALOT_HEADS;
+    n_kv_heads: int = FE_ZEALOT_KV_HEADS;
+    d_head: int     = FE_ZEALOT_D_HEAD;
+    d_ff: int       = FE_ZEALOT_D_FF;
+    window: int     = FE_ZEALOT_STAGE1_WINDOW;
+    rope_theta: f64 = 10000.0;
+    eps: f64        = 0.000001;
+}
+
+fe_zealot_spec_valid :: (s: FeZealotSpec) -> bool #export_c #effects(all) {
+    if s.vocab_size < 16 || s.vocab_size > 262144 { return false; }
+    if s.d_head < 4 || s.d_head > 256 || (s.d_head % 2) != 0 { return false; } // mutant: equivalent (257 % 2 != 0 is also rejected on this line)
+    if s.n_heads > 128 { return false; }
+    if s.d_model != s.n_heads * s.d_head { return false; }
+    if s.n_kv_heads < 1 || s.n_kv_heads > s.n_heads || (s.n_heads % s.n_kv_heads) != 0 { return false; }
+    if s.n_layers < 1 || s.n_layers > 64 { return false; }
+    if s.d_ff < 8 || s.d_ff > 16384 { return false; }
+    if s.window < 1 || s.window > 8192 { return false; }
+    if !(s.rope_theta >= 100.0 && s.rope_theta <= 1000000.0) { return false; }
+    if !(s.eps >= 1e-12 && s.eps <= 0.01) { return false; }
+    return true;
+}
+
+fe_zealot_is_global_layer :: (layer: int) -> bool #export_c #effects(all) {
+    if layer < 3 { return false; }
+    return (layer % 4) == 3;
+}
+
+fe_zealot_layer_params :: (s: FeZealotSpec) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) { return 0; }
+    kv_dim := s.n_kv_heads * s.d_head;
+    qkv_w := (s.d_model + 2 * kv_dim) * s.d_model;
+    out_w := s.d_model * s.d_model;
+    attn_gate_w := s.n_heads * s.d_model;
+    ffn_w := 3 * s.d_ff * s.d_model;
+    norms_and_x0 := 2 * s.d_model + 2 * s.d_head + 2;
+    return qkv_w + out_w + attn_gate_w + ffn_w + norms_and_x0;
+}
+
+fe_zealot_param_count :: (s: FeZealotSpec, head_rows: int) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) || head_rows < 1 || head_rows > 1024 { return 0; }
+    emb := s.vocab_size * s.d_model;
+    trunk := s.n_layers * fe_zealot_layer_params(s);
+    final_norm_and_heads := s.d_model + head_rows * s.d_model;
+    return emb + trunk + final_norm_and_heads;
+}
+
+// Symmetric per-row `FeZealotQ8` disk footprint (`s8` codes + `f32` per-row scale, ZERO `offsets[]`!):
+fe_zealot_q8_bytes :: (s: FeZealotSpec, head_rows: int) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) || head_rows < 1 || head_rows > 1024 { return 0; }
+    emb_bytes := s.vocab_size * s.d_model + 4 * s.vocab_size;
+    kv_dim := s.n_kv_heads * s.d_head;
+    layer_rows := (s.d_model + 2 * kv_dim) + s.d_model + s.n_heads + 2 * s.d_ff + s.d_model;
+    layer_codes := ((s.d_model + 2 * kv_dim) + s.d_model + s.n_heads + 2 * s.d_ff) * s.d_model + s.d_model * s.d_ff;
+    layer_norm_f32 := 4 * (2 * s.d_model + 2 * s.d_head + 2);
+    trunk_bytes := s.n_layers * (layer_codes + 4 * layer_rows + layer_norm_f32);
+    head_bytes := 4 * (s.d_model + head_rows * s.d_model);
+    return 64 + emb_bytes + trunk_bytes + head_bytes; // 64B header + symmetric payload
+}
+
+fe_zealot_engine_name :: (e: FeZealotEngine) -> string #export_c #effects(all) {
+    names := [4] string.["none", "fe-f64-reference-v1", "zealot-q8-simd-v1", "zealot-coreml-ane-v1"];
+    return names[cast(int) e];
+}
+
+fe_zealot_select_engine :: (name: string, coreml_available: bool) -> FeZealotChoice #export_c #effects(all) {
+    if name == "fe-f64-reference-v1" {
+        return FeZealotChoice.{status = FeStatus.ok, engine = FeZealotEngine.reference_f64};
+    }
+    if name == "zealot-q8-simd-v1" {
+        return FeZealotChoice.{status = FeStatus.ok, engine = FeZealotEngine.q8_simd};
+    }
+    if name == "zealot-coreml-ane-v1" {
+        if !coreml_available {
+            return FeZealotChoice.{status = FeStatus.unavailable, engine = FeZealotEngine.none};
+        }
+        return FeZealotChoice.{status = FeStatus.ok, engine = FeZealotEngine.coreml_ane};
+    }
+    return FeZealotChoice.{status = FeStatus.engine, engine = FeZealotEngine.none};
+}
+
+// Public `CoreML.framework` power-of-two bucket selector (`256 / 512 / 1024 / 2048 / 4096`).
+fe_zealot_coreml_bucket :: (token_count: int) -> int #export_c #effects(all) {
+    if token_count < 1 { return 0; }
+    for b: FE_ZEALOT_COREML_BUCKETS {
+        if token_count <= b { return b; }
+    }
+    return 0;
+}
+
+// Zero-safe symmetric `[-127, 127]` `s8` quantizer: all-zero rows/blocks produce
+// `(codes = 0, out_scale[0] = 0.0f)` instead of failing on zero variance!
+fe_zealot_quantize_sym_row :: (
+    row: [] const f64,
+    out_codes: [] s8,
+    out_scale: [] f32
+) -> FeStatus #export_c #effects(all) {
+    n := row.count;
+    if n < 1 || out_codes.count != n || out_scale.count < 1 {
+        return FeStatus.storage;
+    }
+    amax := 0.0;
+    for v: row {
+        if !(abs(v) <= 1000000.0) { return FeStatus.number; }
+        av := abs(v);
+        if av > amax { amax = av; } // mutant: equivalent (av == amax assigns identical amax)
+    }
+    if amax == 0.0 {
+        out_scale[0] = 0.0;
+        for i: 0..<n { out_codes[i] = 0; }
+        return FeStatus.ok;
+    }
+    sc := f32(amax / 127.0);
+    if !(f64(sc) > 0.0) {
+        out_scale[0] = 0.0;
+        for i: 0..<n { out_codes[i] = 0; }
+        return FeStatus.ok;
+    }
+    out_scale[0] = sc;
+    inv := 1.0 / f64(sc);
+    for i: 0..<n {
+        scaled := row[i] * inv;
+        clamped := ifx scaled > 127.0 then 127.0 else (ifx scaled < -127.0 then -127.0 else scaled); // mutant: equivalent (boundary equals +-127.0)
+        q := int8_nearest(clamped);
+        out_codes[i] = cast(s8) q;
+    }
+    return FeStatus.ok;
+}
+
+fe_zealot_dequantize_sym_row :: (
+    codes: [] const s8,
+    scale: f32,
+    out_row: [] f64
+) -> FeStatus #export_c #effects(all) {
+    if codes.count < 1 || out_row.count != codes.count { return FeStatus.storage; }
+    for c: codes {
+        if c == -128 { return FeStatus.int8; }
+    }
+    sc := f64(scale);
+    if !(abs(sc) <= 1000000.0) { return FeStatus.number; }
+    for i: 0..<codes.count {
+        out_row[i] = f64(codes[i]) * sc;
+    }
+    return FeStatus.ok;
+}
+
+// Dynamic symmetric `s8 x s8 -> s32` dot product (`zealot-q8-simd-v1` lane math).
+fe_zealot_dot_q8_sym :: (
+    w_codes: [] const s8,
+    w_scale: f32,
+    x_row: [] const f64,
+    x_codes_scratch: [] s8,
+    out_val: [] f64
+) -> FeStatus #export_c #effects(all) {
+    n := w_codes.count;
+    if x_codes_scratch.count < n || out_val.count < 1 {
+        return FeStatus.storage;
+    }
+    for wc: w_codes {
+        if wc == -128 { return FeStatus.int8; }
+    }
+    x_sc: [1] f32;
+    qst := fe_zealot_quantize_sym_row(x_row, x_codes_scratch[0..<n], x_sc[..]);
+    if qst != FeStatus.ok { return qst; }
+    acc: s64 = 0;
+    for i: 0..<n {
+        acc += cast(s64) w_codes[i] * cast(s64) x_codes_scratch[i];
+    }
+    out_val[0] = f64(acc) * f64(w_scale) * f64(x_sc[0]);
+    return FeStatus.ok;
+}
+
+fe_zealot_rmsnorm :: (x: [] const f64, gamma: [] const f64, eps: f64, out: [] f64) -> bool #export_c #effects(all) {
+    n := x.count;
+    if n < 1 || gamma.count != n || out.count != n || !(eps > 0.0) { return false; }
+    msq := 0.0;
+    for v: x { msq += v * v; }
+    inv := 1.0 / sqrt(msq / f64(n) + eps);
+    for i: 0..<n {
+        out[i] = x[i] * inv * gamma[i];
+    }
+    return true;
+}
+
+fe_zealot_silu :: (z: f64) -> f64 #export_c #effects(all) {
+    if z >= 0.0 { // mutant: equivalent (at z == 0.0 both branches evaluate to 0.0 / 2.0 == 0.0)
+        return z / (1.0 + exp(-z));
+    }
+    ez := exp(z);
+    return (z * ez) / (1.0 + ez);
+}
+
+fe_zealot_sigmoid :: (z: f64) -> f64 #export_c #effects(all) {
+    if z >= 0.0 { // mutant: equivalent (at z == 0.0 both branches evaluate to 0.5)
+        return 1.0 / (1.0 + exp(-z));
+    }
+    ez := exp(z);
+    return ez / (1.0 + ez);
+}
+
+fe_zealot_rope_inplace :: (vec: [] f64, pos: int, theta: f64) -> bool #export_c #effects(all) {
+    d := vec.count;
+    if d < 2 || (d % 2) != 0 || pos < 0 || !(theta >= 100.0) { return false; }
+    half := d / 2;
+    for k: 0..<half {
+        exponent := f64(2 * k) / f64(d);
+        angle := f64(pos) / pow(theta, exponent);
+        cs := cos(angle);
+        sn := sin(angle);
+        v0 := vec[2 * k];
+        v1 := vec[2 * k + 1];
+        vec[2 * k]     = v0 * cs - v1 * sn;
+        vec[2 * k + 1] = v0 * sn + v1 * cs;
+    }
+    return true;
+}
+
+// Exact `cu_seqlens` document isolation + `state_sees_no_questions` `<|cand|>` mask:
+//   - `cand_id[i] == 0` => STATE token (`0..<state_len`); `cand_id[i] > 0` => candidate span `m >= 1`.
+//   - Cross-document attention (`doc_id[i] != doc_id[j]`) is ALWAYS blocked.
+//   - STATE tokens attend ONLY to STATE tokens (`cand_id[i] == 0 => cand_id[j] == 0`).
+//   - Candidate `m > 0` attends to STATE (`cand_id[j] == 0`) OR its own candidate (`cand_id[j] == m`),
+//     NEVER to sibling candidates `m' != m`!
+//   - On local sliding-window layers (`!fe_zealot_is_global_layer(layer)`), same-segment keys must
+//     satisfy `|rope_pos[i] - rope_pos[j]| <= window`, while `<|cand|_m>` queries always retain
+//     visibility of the global caste prefix (`j < 5 && cand_id[j] == 0`) plus window keys.
+fe_zealot_mask_allows :: (
+    layer: int,
+    window: int,
+    doc_i: int,
+    doc_j: int,
+    cand_i: int,
+    cand_j: int,
+    pos_i: int,
+    pos_j: int
+) -> bool #export_c #effects(all) {
+    if doc_i != doc_j { return false; }
+    if cand_j != 0 && cand_j != cand_i { return false; }
+    if fe_zealot_is_global_layer(layer) { return true; }
+    if cand_i > 0 && cand_j == 0 && pos_j < 5 { return true; }
+    diff := ifx pos_i >= pos_j then (pos_i - pos_j) else (pos_j - pos_i); // mutant: equivalent (pos_i == pos_j gives 0)
+    return diff <= window;
+}
+
+// Effective RoPE position for `state_sees_no_questions`:
+//   - STATE token (`cand_id == 0`): `offset_in_doc` (`0..<state_len`)
+//   - `<|cand|_m>` token (`cand_id > 0`): `state_len + offset_in_cand` (order-invariant across `m`!).
+fe_zealot_cand_rope_pos :: (cand_id: int, state_len: int, offset: int) -> int #export_c #effects(all) {
+    if state_len < 0 || offset < 0 { return -1; }
+    return ifx cand_id == 0 then offset else (state_len + offset);
+}
+
+// Single-layer `zealot-base-96m` block over `t` varlen/candidate tokens (supports both
+// `fe-f64-reference-v1` and `zealot-q8-simd-v1`, exercising `QK-RMSNorm`, 1D `RoPE`,
+// `x0` value skip, per-head Sigmoid Attention Output Gate, and `SwiGLU`):
+fe_zealot_block_forward :: (
+    spec: FeZealotSpec,
+    layer: int,
+    x_in: [] const f64,
+    x0_emb: [] const f64,
+    doc_ids: [] const int,
+    cand_ids: [] const int,
+    rope_pos: [] const int,
+    rms_attn: [] const f64,
+    rms_q: [] const f64,
+    rms_k: [] const f64,
+    w_q: [] const f64,
+    w_k: [] const f64,
+    w_v: [] const f64,
+    w_o: [] const f64,
+    w_gate_attn: [] const f64,
+    x0_alpha: f64,
+    rms_ffn: [] const f64,
+    w_ff_gate: [] const f64,
+    w_ff_up: [] const f64,
+    w_ff_down: [] const f64,
+    x_out: [] f64
+) -> FeStatus #export_c #effects(all) {
+    if !fe_zealot_spec_valid(spec) || layer < 0 || layer >= spec.n_layers {
+        return FeStatus.storage;
+    }
+    t := doc_ids.count;
+    d := spec.d_model;
+    kv_dim := spec.n_kv_heads * spec.d_head;
+    if t < 1 || t > 64 || d > 64 || spec.d_ff > 128 { return FeStatus.tokens; } // mutant: equivalent (d == n_heads * d_head with even d_head is always even, never 65)
+    if x_in.count != t * d || x0_emb.count != t * d || x_out.count != t * d ||
+       cand_ids.count != t || rope_pos.count != t {
+        return FeStatus.storage;
+    }
+    if rms_attn.count != d || rms_q.count != spec.d_head || rms_k.count != spec.d_head ||
+       w_q.count != d * d || w_k.count != kv_dim * d || w_v.count != kv_dim * d ||
+       w_o.count != d * d || w_gate_attn.count != spec.n_heads * d ||
+       rms_ffn.count != d || w_ff_gate.count != spec.d_ff * d ||
+       w_ff_up.count != spec.d_ff * d || w_ff_down.count != d * spec.d_ff {
+        return FeStatus.storage;
+    }
+
+    h_norm: [4096] f64;
+    q_buf:  [4096] f64;
+    k_buf:  [4096] f64;
+    v_buf:  [4096] f64;
+    head_tmp: [64] f64;
+    normed_hd: [64] f64;
+
+    for i: 0..<t {
+        if rope_pos[i] < 0 { return FeStatus.id; }
+        _ = fe_zealot_rmsnorm(x_in[i * d..<(i + 1) * d], rms_attn, spec.eps, h_norm[i * d..<(i + 1) * d]);
+        for r: 0..<d {
+            acc := 0.0;
+            for c: 0..<d { acc += w_q[r * d + c] * h_norm[i * d + c]; }
+            q_buf[i * d + r] = acc;
+        }
+        for r: 0..<kv_dim {
+            ak := 0.0;
+            av := 0.0;
+            for c: 0..<d {
+                hv := h_norm[i * d + c];
+                ak += w_k[r * d + c] * hv;
+                av += w_v[r * d + c] * hv;
+            }
+            k_buf[i * kv_dim + r] = ak;
+            // `x0` token-embedding value skip (`McRole.x0`) preserves lexical identity for BIO & pointer heads!
+            v_buf[i * kv_dim + r] = av + x0_alpha * x0_emb[i * d + r];
+        }
+        for h: 0..<spec.n_heads {
+            off := i * d + h * spec.d_head;
+            _ = fe_zealot_rmsnorm(q_buf[off..<off + spec.d_head], rms_q, spec.eps, normed_hd[0..<spec.d_head]);
+            _ = fe_zealot_rope_inplace(normed_hd[0..<spec.d_head], rope_pos[i], spec.rope_theta);
+            for c: 0..<spec.d_head { q_buf[off + c] = normed_hd[c]; }
+        }
+        for kh: 0..<spec.n_kv_heads {
+            off := i * kv_dim + kh * spec.d_head;
+            _ = fe_zealot_rmsnorm(k_buf[off..<off + spec.d_head], rms_k, spec.eps, head_tmp[0..<spec.d_head]);
+            _ = fe_zealot_rope_inplace(head_tmp[0..<spec.d_head], rope_pos[i], spec.rope_theta);
+            for c: 0..<spec.d_head { k_buf[off + c] = head_tmp[c]; }
+        }
+    }
+
+    att_cat: [4096] f64;
+    scores: [64] f64;
+    keep_j: [64] bool;
+    scale := 1.0 / sqrt(f64(spec.d_head));
+    heads_per_kv := spec.n_heads / spec.n_kv_heads;
+
+    for i: 0..<t {
+        for h: 0..<spec.n_heads {
+            kh := h / heads_per_kv;
+            for j: 0..<t {
+                allow := fe_zealot_mask_allows(
+                    layer, spec.window, doc_ids[i], doc_ids[j], cand_ids[i], cand_ids[j], rope_pos[i], rope_pos[j]
+                );
+                keep_j[j] = allow;
+                if allow {
+                    dot := 0.0;
+                    for c: 0..<spec.d_head {
+                        dot += q_buf[i * d + h * spec.d_head + c] * k_buf[j * kv_dim + kh * spec.d_head + c];
+                    }
+                    scores[j] = dot * scale;
+                }
+            }
+            // Self-key `j == i` is always unmasked (`doc_i == doc_i`, `cand_i == cand_i`, `diff == 0 <= window`).
+            top := scores[i];
+            for j: 0..<t {
+                if keep_j[j] && scores[j] > top { // mutant: equivalent (scores[j] == top assigns identical top)
+                    top = scores[j];
+                }
+            }
+            denom := 0.0;
+            for j: 0..<t {
+                if keep_j[j] {
+                    scores[j] = exp(scores[j] - top);
+                    denom += scores[j];
+                }
+            }
+            // Per-head Sigmoid Attention Output Gate $\sigma(w_{\text{gate}, h} \cdot h_{\text{norm}, i})$
+            g_dot := 0.0;
+            for c: 0..<d { g_dot += w_gate_attn[h * d + c] * h_norm[i * d + c]; }
+            gate := fe_zealot_sigmoid(g_dot);
+            for c: 0..<spec.d_head {
+                acc := 0.0;
+                for j: 0..<t {
+                    if keep_j[j] {
+                        acc += scores[j] * v_buf[j * kv_dim + kh * spec.d_head + c];
+                    }
+                }
+                att_cat[i * d + h * spec.d_head + c] = gate * (acc / denom);
+            }
+        }
+    }
+
+    // Output projection + residual 1, then Pre-RMSNorm + SwiGLU FFN + residual 2
+    x_mid: [64] f64;
+    ff_norm: [64] f64;
+    ff_act: [128] f64;
+    for i: 0..<t {
+        for r: 0..<d {
+            ao := 0.0;
+            for c: 0..<d { ao += w_o[r * d + c] * att_cat[i * d + c]; }
+            x_mid[r] = x_in[i * d + r] + ao;
+        }
+        _ = fe_zealot_rmsnorm(x_mid[0..<d], rms_ffn, spec.eps, ff_norm[0..<d]);
+        for f_idx: 0..<spec.d_ff {
+            ag := 0.0;
+            au := 0.0;
+            for c: 0..<d {
+                fn := ff_norm[c];
+                ag += w_ff_gate[f_idx * d + c] * fn;
+                au += w_ff_up[f_idx * d + c] * fn;
+            }
+            ff_act[f_idx] = fe_zealot_silu(ag) * au;
+        }
+        for r: 0..<d {
+            ad := 0.0;
+            for f_idx: 0..<spec.d_ff { ad += w_ff_down[r * spec.d_ff + f_idx] * ff_act[f_idx]; }
+            x_out[i * d + r] = x_mid[r] + ad;
+        }
+    }
+    return FeStatus.ok;
+}
+
+#test "zealot-base-96m exact parameter & symmetric FeQ8 <= 96.6 MB budget, engine selection, and CoreML buckets" {
+    s96 := FeZealotSpec.{};
+    #assert fe_zealot_spec_valid(s96);
+    // 25,165,824 emb + 16 * 4,336,258 trunk + heads = ~94.75M params, ~95.09 MB symmetric FeQ8 (<= 96.6 MB!)
+    #assert fe_zealot_layer_params(s96) == 4336258;
+    #assert fe_zealot_param_count(s96, 1) == 94547488;
+    #assert fe_zealot_param_count(s96, 1024) == 95333152;
+    #assert fe_zealot_q8_bytes(s96, 1) == 95091648;
+    #assert fe_zealot_q8_bytes(s96, 1024) == 98234304;
+    params := fe_zealot_param_count(s96, 32);
+    q8_b   := fe_zealot_q8_bytes(s96, 32);
+    #assert params == 94571296;
+    #assert q8_b == 95186880 && q8_b <= 96600000 && q8_b <= FE_ZEALOT_MAX_BYTES_DISK;
+
+    // Also validate 4-KV-head variant (`97.7M` params, `<= 100 MB` disk)
+    s_kv4 := FeZealotSpec.{n_kv_heads = 4};
+    #assert fe_zealot_spec_valid(s_kv4) && fe_zealot_q8_bytes(s_kv4, 32) <= FE_ZEALOT_MAX_BYTES_DISK;
+
+    // Exact accepted lower & upper boundary specs
+    #assert fe_zealot_spec_valid(FeZealotSpec.{vocab_size = 16, d_model = 4, n_layers = 1, n_heads = 1, n_kv_heads = 1, d_head = 4, d_ff = 8, window = 1, rope_theta = 100.0, eps = 1e-12});
+    #assert fe_zealot_spec_valid(FeZealotSpec.{vocab_size = 262144, d_model = 128 * 256, n_layers = 64, n_heads = 128, n_kv_heads = 128, d_head = 256, d_ff = 16384, window = 8192, rope_theta = 1000000.0, eps = 0.01});
+
+    // Invalid spec & head_rows refusals (with d_model matched so d_head/n_heads guards are isolated)
+    bad := s96; bad.vocab_size = 15; #assert !fe_zealot_spec_valid(bad) && fe_zealot_layer_params(bad) == 0 && fe_zealot_param_count(bad, 8) == 0 && fe_zealot_q8_bytes(bad, 8) == 0;
+    bad = s96; bad.vocab_size = 262145; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_head = 2; bad.d_model = 12 * 2; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_head = 258; bad.d_model = 12 * 258; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_head = 63; bad.d_model = 12 * 63; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_heads = 0; bad.d_model = 0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_heads = 129; bad.n_kv_heads = 1; bad.d_model = 129 * 64; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_model = 512; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_kv_heads = 0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_kv_heads = 5; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_kv_heads = 13; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_layers = 0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.n_layers = 65; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_ff = 7; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.d_ff = 16385; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.window = 0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.window = 8193; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.rope_theta = 99.0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.rope_theta = 1000001.0; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.eps = 1e-13; #assert !fe_zealot_spec_valid(bad);
+    bad = s96; bad.eps = 0.02; #assert !fe_zealot_spec_valid(bad);
+    #assert fe_zealot_param_count(s96, 0) == 0 && fe_zealot_param_count(s96, 1025) == 0;
+    #assert fe_zealot_q8_bytes(s96, 0) == 0 && fe_zealot_q8_bytes(s96, 1025) == 0;
+
+    // Engine selection & CoreML buckets
+    #assert fe_zealot_engine_name(FeZealotEngine.none) == "none";
+    #assert fe_zealot_engine_name(FeZealotEngine.reference_f64) == "fe-f64-reference-v1";
+    #assert fe_zealot_engine_name(FeZealotEngine.q8_simd) == "zealot-q8-simd-v1";
+    #assert fe_zealot_engine_name(FeZealotEngine.coreml_ane) == "zealot-coreml-ane-v1";
+    #assert fe_zealot_select_engine("fe-f64-reference-v1", false).engine == FeZealotEngine.reference_f64;
+    #assert fe_zealot_select_engine("zealot-q8-simd-v1", false).engine == FeZealotEngine.q8_simd;
+    #assert fe_zealot_select_engine("zealot-coreml-ane-v1", false).status == FeStatus.unavailable;
+    #assert fe_zealot_select_engine("zealot-coreml-ane-v1", true).engine == FeZealotEngine.coreml_ane;
+    #assert fe_zealot_select_engine("unknown-engine", true).status == FeStatus.engine;
+
+    #assert fe_zealot_coreml_bucket(0) == 0 && fe_zealot_coreml_bucket(-1) == 0 && fe_zealot_coreml_bucket(4097) == 0;
+    #assert fe_zealot_coreml_bucket(1) == 256 && fe_zealot_coreml_bucket(256) == 256 && fe_zealot_coreml_bucket(257) == 512;
+    #assert fe_zealot_coreml_bucket(512) == 512 && fe_zealot_coreml_bucket(513) == 1024 && fe_zealot_coreml_bucket(1024) == 1024;
+    #assert fe_zealot_coreml_bucket(1025) == 2048 && fe_zealot_coreml_bucket(2048) == 2048 && fe_zealot_coreml_bucket(2049) == 4096 && fe_zealot_coreml_bucket(4096) == 4096;
+}
+
+#forall "zero-safe symmetric FeZealotQ8 quantizes all-zero and non-zero rows within half-step and matches reference dot" case_id: 0..<16 {
+    row: [16] f64;
+    codes: [16] s8;
+    sc: [1] f32;
+    deq: [16] f64;
+    if case_id == 0 {
+        for i: 0..<16 { row[i] = 0.0; codes[i] = 7; }
+        sc[0] = 3.0;
+        #assert fe_zealot_quantize_sym_row(row[..], codes[..], sc[..]) == FeStatus.ok;
+        #assert sc[0] == 0.0;
+        #assert fe_zealot_dequantize_sym_row(codes[..], sc[0], deq[..]) == FeStatus.ok;
+        for i: 0..<16 { #assert codes[i] == 0 && deq[i] == 0.0; }
+    } else {
+        for i: 0..<16 {
+            row[i] = fe_unit(case_id * 32 + i) * (0.25 * f64(case_id));
+        }
+        #assert fe_zealot_quantize_sym_row(row[..], codes[..], sc[..]) == FeStatus.ok;
+        #assert sc[0] > 0.0;
+        #assert fe_zealot_dequantize_sym_row(codes[..], sc[0], deq[..]) == FeStatus.ok;
+        for i: 0..<16 {
+            #assert abs(deq[i] - row[i]) <= f64(sc[0]) * 0.5001;
+        }
+    }
+    x: [16] f64;
+    xc: [16] s8;
+    q_dot: [1] f64;
+    for i: 0..<16 { x[i] = fe_unit(500 + case_id * 16 + i); }
+    #assert fe_zealot_dot_q8_sym(codes[..], sc[0], x[..], xc[..], q_dot[..]) == FeStatus.ok;
+    ref_dot := 0.0;
+    slack := 0.0;
+    for i: 0..<16 {
+        ref_dot += row[i] * x[i];
+        slack += abs(row[i]) / 127.0 * 1.01 + f64(sc[0]) * 0.51 * abs(x[i]);
+    }
+    #assert abs(q_dot[0] - ref_dot) <= slack + 1e-6;
+}
+
+#test "zealot-base-96m block enforces cu_seqlens isolation, <|cand|> order invariance, x0 skip, and Sigmoid gate" {
+    // Symmetric Q8 exact 1-element, boundary `1e6`, f32 subnormal underflow, zero-scale, and refusal paths
+    r1 := [1] f64.[254.0];
+    c1: [1] s8; s1_one: [1] f32; d1: [1] f64; xc1: [1] s8; v1_one: [1] f64;
+    #assert fe_zealot_quantize_sym_row(r1[..], c1[..], s1_one[..]) == FeStatus.ok && c1[0] == 127 && abs(f64(s1_one[0]) - 2.0) < 1e-6;
+    #assert fe_zealot_dequantize_sym_row(c1[..], s1_one[0], d1[..]) == FeStatus.ok && abs(d1[0] - 254.0) < 1e-5;
+    x1_one := [1] f64.[12.7];
+    #assert fe_zealot_dot_q8_sym(c1[..], 0.5, x1_one[..], xc1[..], v1_one[..]) == FeStatus.ok && abs(v1_one[0] - (127.0 * 127.0 * 0.5 * f64(f32(12.7 / 127.0)))) < 1e-6;
+    r_bound := [1] f64.[1000000.0];
+    #assert fe_zealot_quantize_sym_row(r_bound[..], c1[..], s1_one[..]) == FeStatus.ok;
+    #assert fe_zealot_dequantize_sym_row(c1[..], 1000000.0, d1[..]) == FeStatus.ok;
+    sub_row := [2] f64.[1e-100, -1e-100];
+    sub_c := [2] s8.[9, -9];
+    sub_s := [1] f32.[5.0];
+    #assert fe_zealot_quantize_sym_row(sub_row[..], sub_c[..], sub_s[..]) == FeStatus.ok && sub_s[0] == 0.0 && sub_c[0] == 0 && sub_c[1] == 0;
+
+    r4 := [4] f64.[0.0, 0.5, -0.5, 1.0];
+    c4: [4] s8; s1: [1] f32; d4: [4] f64; xc4: [4] s8; v1: [1] f64;
+    #assert fe_zealot_quantize_sym_row(r4[0..<0], c4[0..<0], s1[..]) == FeStatus.storage;
+    #assert fe_zealot_quantize_sym_row(r4[..], c4[0..<3], s1[..]) == FeStatus.storage;
+    #assert fe_zealot_quantize_sym_row(r4[..], c4[..], s1[0..<0]) == FeStatus.storage;
+    r4[0] = 1000001.0;
+    #assert fe_zealot_quantize_sym_row(r4[..], c4[..], s1[..]) == FeStatus.number;
+    r4[0] = 0.0;
+    #assert fe_zealot_dequantize_sym_row(c4[0..<0], 1.0, d4[0..<0]) == FeStatus.storage;
+    #assert fe_zealot_dequantize_sym_row(c4[..], 1.0, d4[0..<3]) == FeStatus.storage;
+    #assert fe_zealot_dequantize_sym_row(c4[..], 1000001.0, d4[..]) == FeStatus.number;
+    c4[2] = -128;
+    #assert fe_zealot_dequantize_sym_row(c4[..], 1.0, d4[..]) == FeStatus.int8;
+    #assert fe_zealot_dot_q8_sym(c4[..], 1.0, r4[..], xc4[..], v1[..]) == FeStatus.int8;
+    c4[2] = 0;
+    #assert fe_zealot_dot_q8_sym(c4[0..<0], 1.0, r4[0..<0], xc4[..], v1[..]) == FeStatus.storage;
+    #assert fe_zealot_dot_q8_sym(c4[..], 1.0, r4[0..<3], xc4[..], v1[..]) == FeStatus.storage;
+    #assert fe_zealot_dot_q8_sym(c4[..], 1.0, r4[..], xc4[0..<3], v1[..]) == FeStatus.storage;
+    #assert fe_zealot_dot_q8_sym(c4[..], 1.0, r4[..], xc4[..], v1[0..<0]) == FeStatus.storage;
+    r4[1] = -1000001.0;
+    #assert fe_zealot_dot_q8_sym(c4[..], 1.0, r4[..], xc4[..], v1[..]) == FeStatus.number;
+    r4[1] = 0.5;
+    zero4 := [4] f64.[0.0, 0.0, 0.0, 0.0];
+    c4[0] = 10;
+    v1[0] = 77.0;
+    #assert fe_zealot_dot_q8_sym(c4[..], 0.5, zero4[..], xc4[..], v1[..]) == FeStatus.ok && v1[0] == 0.0;
+    v1[0] = 88.0;
+    #assert fe_zealot_dot_q8_sym(c4[..], 0.0, r4[..], xc4[..], v1[..]) == FeStatus.ok && v1[0] == 0.0;
+
+    // RMSNorm, SiLU, Sigmoid, RoPE, mask, & RoPE reset primitives
+    nx1 := [1] f64.[0.5]; ng1 := [1] f64.[2.0]; nout1: [1] f64;
+    #assert fe_zealot_rmsnorm(nx1[..], ng1[..], 0.75, nout1[..]) && abs(nout1[0] - 1.0) < 1e-12;
+    nx := [4] f64.[3.0, -3.0, 3.0, -3.0];
+    ng := [4] f64.[2.0, 0.5, 1.0, -1.0];
+    nout: [4] f64;
+    #assert fe_zealot_rmsnorm(nx[..], ng[..], 0.0, nout[..]) == false;
+    #assert fe_zealot_rmsnorm(nx[0..<0], ng[0..<0], 1e-6, nout[0..<0]) == false;
+    #assert fe_zealot_rmsnorm(nx[..], ng[0..<3], 1e-6, nout[..]) == false;
+    #assert fe_zealot_rmsnorm(nx[..], ng[..], 1e-6, nout[0..<3]) == false;
+    #assert fe_zealot_rmsnorm(nx[..], ng[..], 1e-12, nout[..]);
+    #assert abs(nout[0] - 2.0) < 1e-9 && abs(nout[1] + 0.5) < 1e-9 && abs(nout[3] - 1.0) < 1e-9;
+
+    #assert fe_zealot_silu(0.0) == 0.0;
+    #assert abs(fe_zealot_silu(1.25) - (1.25 / (1.0 + exp(-1.25)))) < 1e-15;
+    #assert abs(fe_zealot_silu(-1.25) - (-1.25 * exp(-1.25) / (1.0 + exp(-1.25)))) < 1e-15;
+    #assert abs(fe_zealot_sigmoid(0.0) - 0.5) < 1e-15 && abs(fe_zealot_sigmoid(2.0) + fe_zealot_sigmoid(-2.0) - 1.0) < 1e-15;
+
+    rv2 := [2] f64.[1.5, -0.5];
+    #assert fe_zealot_rope_inplace(rv2[..], 2, 100.0);
+    #assert abs(rv2[0] - (1.5 * cos(2.0) - (-0.5) * sin(2.0))) < 1e-14;
+    #assert abs(rv2[1] - (1.5 * sin(2.0) + (-0.5) * cos(2.0))) < 1e-14;
+    rv := [4] f64.[1.2, -0.7, 0.9, 1.4];
+    #assert !fe_zealot_rope_inplace(rv[0..<1], 0, 10000.0);
+    #assert !fe_zealot_rope_inplace(rv[0..<3], 0, 10000.0);
+    #assert !fe_zealot_rope_inplace(rv[..], -1, 10000.0);
+    #assert !fe_zealot_rope_inplace(rv[..], 0, 99.0);
+    #assert fe_zealot_rope_inplace(rv[..], 0, 100.0) && rv[0] == 1.2 && rv[1] == -0.7 && rv[2] == 0.9 && rv[3] == 1.4;
+    #assert fe_zealot_rope_inplace(rv[..], 3, 100.0);
+    #assert abs(rv[0] - (1.2 * cos(3.0) - (-0.7) * sin(3.0))) < 1e-14;
+    #assert abs(rv[1] - (1.2 * sin(3.0) + (-0.7) * cos(3.0))) < 1e-14;
+    #assert abs(rv[2] - (0.9 * cos(0.3) - 1.4 * sin(0.3))) < 1e-14;
+    #assert abs(rv[3] - (0.9 * sin(0.3) + 1.4 * cos(0.3))) < 1e-14;
+
+    #assert !fe_zealot_is_global_layer(-1) && !fe_zealot_is_global_layer(0) && !fe_zealot_is_global_layer(2) && fe_zealot_is_global_layer(3);
+    #assert fe_zealot_is_global_layer(7) && !fe_zealot_is_global_layer(8) && fe_zealot_is_global_layer(15);
+    #assert !fe_zealot_mask_allows(3, 4, 0, 1, 0, 0, 0, 0); // cross-doc blocked even on global layer!
+    #assert !fe_zealot_mask_allows(3, 4, 0, 0, 0, 1, 0, 2); // STATE never sees candidate!
+    #assert fe_zealot_mask_allows(3, 4, 0, 0, 1, 0, 10, 0); // candidate sees STATE!
+    #assert !fe_zealot_mask_allows(3, 4, 0, 0, 1, 2, 10, 10); // candidate 1 never sees candidate 2!
+    #assert fe_zealot_mask_allows(0, 2, 0, 0, 1, 0, 20, 4) && !fe_zealot_mask_allows(0, 2, 0, 0, 1, 0, 20, 5); // caste prefix pos < 5 kept
+    #assert fe_zealot_mask_allows(0, 2, 0, 0, 0, 0, 5, 3) && !fe_zealot_mask_allows(0, 2, 0, 0, 0, 0, 5, 2);
+    #assert fe_zealot_mask_allows(0, 2, 0, 0, 0, 0, 3, 5) && !fe_zealot_mask_allows(0, 2, 0, 0, 0, 0, 2, 5);
+    #assert fe_zealot_cand_rope_pos(0, 0, 0) == 0 && fe_zealot_cand_rope_pos(1, 0, 0) == 0;
+    #assert fe_zealot_cand_rope_pos(0, 10, 3) == 3 && fe_zealot_cand_rope_pos(2, 10, 3) == 13;
+    #assert fe_zealot_cand_rope_pos(0, -1, 0) == -1 && fe_zealot_cand_rope_pos(0, 10, -1) == -1;
+
+    // Micro `FeZealotSpec` (`d_model=16, n_heads=4, n_kv_heads=2, d_head=4, d_ff=16, n_layers=4`)
+    mspec := FeZealotSpec.{vocab_size = 32, d_model = 16, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    #assert fe_zealot_spec_valid(mspec);
+
+    // 6 tokens: STATE (`0, 1` in doc 0), CAND 1 (`2` in doc 0), CAND 2 (`3` in doc 0), plus DOC 1 (`4, 5`)!
+    t := 6;
+    d := 16;
+    kvd := 8;
+    x_in: [96] f64;
+    x0:   [96] f64;
+    for i: 0..<96 {
+        x_in[i] = fe_unit(100 + i) * 0.5;
+        x0[i]   = fe_unit(300 + i) * 0.3;
+    }
+    docs  := [6] int.[0, 0, 0, 0, 1, 1];
+    cands := [6] int.[0, 0, 1, 2, 0, 0];
+    rpos  := [6] int.[0, 1, 2, 2, 0, 1]; // notice BOTH cand 1 and cand 2 reset RoPE pos to `state_len == 2`!
+
+    rms_a: [16] f64; rms_f: [16] f64; rms_q: [4] f64; rms_k: [4] f64;
+    for i: 0..<16 { rms_a[i] = 1.0 + 0.05 * f64(i % 3); rms_f[i] = 0.9 + 0.07 * f64(i % 5); }
+    for i: 0..<4  { rms_q[i] = 0.85 + 0.1 * f64(i); rms_k[i] = 1.15 - 0.06 * f64(i); }
+    wq: [256] f64; wk: [128] f64; wv: [128] f64; wo: [256] f64; wg_att: [64] f64;
+    wfg: [256] f64; wfu: [256] f64; wfd: [256] f64;
+    for i: 0..<256 {
+        wq[i] = fe_unit(1000 + i) * 0.2;
+        wo[i] = fe_unit(1300 + i) * 0.2;
+        wfg[i] = fe_unit(1600 + i) * 0.2;
+        wfu[i] = fe_unit(1900 + i) * 0.2;
+        wfd[i] = fe_unit(2200 + i) * 0.2;
+    }
+    for i: 0..<128 { wk[i] = fe_unit(2500 + i) * 0.2; wv[i] = fe_unit(2700 + i) * 0.2; }
+    for i: 0..<64  { wg_att[i] = fe_unit(2900 + i) * 0.4; }
+
+    out_a: [96] f64;
+    out_b: [96] f64;
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_in[..], x0[..], docs[..], cands[..], rpos[..],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_a[..]
+    ) == FeStatus.ok;
+
+    // 0. Independent step-by-step reference verification of `out_a[0..<96]`
+    ref_hn: [96] f64; ref_q: [96] f64; ref_k: [48] f64; ref_v: [48] f64;
+    for i: 0..<t {
+        msq := 0.0;
+        for c: 0..<d { msq += x_in[i * d + c] * x_in[i * d + c]; }
+        inv := 1.0 / sqrt(msq / f64(d) + mspec.eps);
+        for c: 0..<d { ref_hn[i * d + c] = x_in[i * d + c] * inv * rms_a[c]; }
+        for r: 0..<d {
+            s := 0.0;
+            for c: 0..<d { s += wq[r * d + c] * ref_hn[i * d + c]; }
+            ref_q[i * d + r] = s;
+        }
+        for r: 0..<kvd {
+            sk := 0.0; sv := 0.0;
+            for c: 0..<d { sk += wk[r * d + c] * ref_hn[i * d + c]; sv += wv[r * d + c] * ref_hn[i * d + c]; }
+            ref_k[i * kvd + r] = sk;
+            ref_v[i * kvd + r] = sv + 0.25 * x0[i * d + r];
+        }
+        for h: 0..<4 {
+            off := i * d + h * 4;
+            qh: [4] f64;
+            _ = fe_zealot_rmsnorm(ref_q[off..<off + 4], rms_q[..], mspec.eps, qh[..]);
+            _ = fe_zealot_rope_inplace(qh[..], rpos[i], mspec.rope_theta);
+            for c: 0..<4 { ref_q[off + c] = qh[c]; }
+        }
+        for kh: 0..<2 {
+            off := i * kvd + kh * 4;
+            kh_v: [4] f64;
+            _ = fe_zealot_rmsnorm(ref_k[off..<off + 4], rms_k[..], mspec.eps, kh_v[..]);
+            _ = fe_zealot_rope_inplace(kh_v[..], rpos[i], mspec.rope_theta);
+            for c: 0..<4 { ref_k[off + c] = kh_v[c]; }
+        }
+    }
+    for i: 0..<t {
+        att_i: [16] f64;
+        for h: 0..<4 {
+            kh := h / 2;
+            sc_v: [6] f64; ok_j: [6] bool;
+            for j: 0..<t {
+                ok_j[j] = fe_zealot_mask_allows(3, mspec.window, docs[i], docs[j], cands[i], cands[j], rpos[i], rpos[j]);
+                if ok_j[j] {
+                    dt := 0.0;
+                    for c: 0..<4 { dt += ref_q[i * d + h * 4 + c] * ref_k[j * kvd + kh * 4 + c]; }
+                    sc_v[j] = dt * 0.5;
+                }
+            }
+            mx := sc_v[i];
+            for j: 0..<t { if ok_j[j] && sc_v[j] > mx { mx = sc_v[j]; } }
+            dn := 0.0;
+            for j: 0..<t { if ok_j[j] { sc_v[j] = exp(sc_v[j] - mx); dn += sc_v[j]; } }
+            gd := 0.0;
+            for c: 0..<d { gd += wg_att[h * d + c] * ref_hn[i * d + c]; }
+            gt := 1.0 / (1.0 + exp(-gd));
+            for c: 0..<4 {
+                sm := 0.0;
+                for j: 0..<t { if ok_j[j] { sm += sc_v[j] * ref_v[j * kvd + kh * 4 + c]; } }
+                att_i[h * 4 + c] = gt * (sm / dn);
+            }
+        }
+        xm: [16] f64; fn_v: [16] f64; fa_v: [16] f64;
+        for r: 0..<d {
+            ao := 0.0;
+            for c: 0..<d { ao += wo[r * d + c] * att_i[c]; }
+            xm[r] = x_in[i * d + r] + ao;
+        }
+        _ = fe_zealot_rmsnorm(xm[..], rms_f[..], mspec.eps, fn_v[..]);
+        for f_idx: 0..<16 {
+            ag := 0.0; au := 0.0;
+            for c: 0..<d { ag += wfg[f_idx * d + c] * fn_v[c]; au += wfu[f_idx * d + c] * fn_v[c]; }
+            fa_v[f_idx] = fe_zealot_silu(ag) * au;
+        }
+        for r: 0..<d {
+            ad := 0.0;
+            for f_idx: 0..<16 { ad += wfd[r * 16 + f_idx] * fa_v[f_idx]; }
+            #assert abs(out_a[i * d + r] - (xm[r] + ad)) < 1e-12;
+        }
+    }
+
+    // Large-logit softmax numerical-stability check (`exp(score - top)` prevents `+Inf` overflow)
+    rms_q_hi := [4] f64.[30.0, 30.0, 30.0, 30.0];
+    rms_k_hi := [4] f64.[30.0, 30.0, 30.0, 30.0];
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_in[..], x0[..], docs[..], cands[..], rpos[..],
+        rms_a[..], rms_q_hi[..], rms_k_hi[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]
+    ) == FeStatus.ok;
+    for idx: 0..<96 { #assert abs(out_b[idx]) < 1e6; }
+
+    // Boundary acceptance (`t = 1`, `t = 64`, `d = 64`, `d_ff = 128`) & size refusals
+    #assert fe_zealot_block_forward(
+        mspec, 0, x_in[0..<16], x0[0..<16], docs[0..<1], cands[0..<1], rpos[0..<1],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_b[0..<16]
+    ) == FeStatus.ok;
+    spec64 := FeZealotSpec.{vocab_size = 32, d_model = 64, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 16, d_ff = 128, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    z_x64: [4096] f64; z_o64: [4096] f64; z_d64: [64] int; z_rm64: [64] f64; z_rq16: [16] f64;
+    z_w64: [4096] f64; z_wkv64: [2048] f64; z_wg64: [256] f64; z_wff64: [8192] f64;
+    for idx: 0..<64 { z_rm64[idx] = 1.0; }
+    for idx: 0..<16 { z_rq16[idx] = 1.0; }
+    #assert fe_zealot_block_forward(
+        spec64, 0, z_x64[..], z_x64[..], z_d64[..], z_d64[..], z_d64[..],
+        z_rm64[..], z_rq16[..], z_rq16[..], z_w64[..], z_wkv64[..], z_wkv64[..], z_w64[..], z_wg64[..], 0.0,
+        z_rm64[..], z_wff64[..], z_wff64[..], z_wff64[..], z_o64[..]
+    ) == FeStatus.ok;
+    spec_bad_d := spec64; spec_bad_d.d_head = 18; spec_bad_d.d_model = 72;
+    #assert fe_zealot_block_forward(spec_bad_d, 0, z_x64[..], z_x64[..], z_d64[..], z_d64[..], z_d64[..], z_rm64[..], z_rq16[..], z_rq16[..], z_w64[..], z_wkv64[..], z_wkv64[..], z_w64[..], z_wg64[..], 0.0, z_rm64[..], z_wff64[..], z_wff64[..], z_wff64[..], z_o64[..]) == FeStatus.tokens;
+    spec_bad_ff := spec64; spec_bad_ff.d_ff = 129;
+    #assert fe_zealot_block_forward(spec_bad_ff, 0, z_x64[..], z_x64[..], z_d64[..], z_d64[..], z_d64[..], z_rm64[..], z_rq16[..], z_rq16[..], z_w64[..], z_wkv64[..], z_wkv64[..], z_w64[..], z_wg64[..], 0.0, z_rm64[..], z_wff64[..], z_wff64[..], z_wff64[..], z_o64[..]) == FeStatus.tokens;
+
+    // 1. Mutating DOC 1 (`tokens 4, 5`) leaves DOC 0 (`tokens 0..3`) bit-for-bit identical (`cu_seqlens` isolation)!
+    x_doc1_mut := x_in;
+    for c: 0..<16 { x_doc1_mut[4 * 16 + c] += 9.5; x_doc1_mut[5 * 16 + c] -= 7.5; }
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_doc1_mut[..], x0[..], docs[..], cands[..], rpos[..],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]
+    ) == FeStatus.ok;
+    for i: 0..<(4 * 16) { #assert out_a[i] == out_b[i]; }
+    #assert out_a[4 * 16] != out_b[4 * 16];
+
+    // 1b. Varlen `cu_seqlens` packed `[doc0, doc1]` matches standalone single-item `doc0` and `doc1` (`< 1e-14 << 1e-5`)!
+    out_doc0: [64] f64;
+    out_doc1: [32] f64;
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_in[0..<64], x0[0..<64], docs[0..<4], cands[0..<4], rpos[0..<4],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_doc0[..]
+    ) == FeStatus.ok;
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_in[64..<96], x0[64..<96], docs[4..<6], cands[4..<6], rpos[4..<6],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_doc1[..]
+    ) == FeStatus.ok;
+    for i: 0..<64 { #assert abs(out_a[i] - out_doc0[i]) < 1e-14; }
+    for i: 0..<32 { #assert abs(out_a[64 + i] - out_doc1[i]) < 1e-14; }
+
+    // 2. Swapping CAND 1 (`idx 2`) and CAND 2 (`idx 3`) leaves STATE (`0, 1`) bit-identical AND swaps `out[2]` <-> `out[3]`!
+    x_swap := x_in;
+    x0_swap := x0;
+    for c: 0..<16 {
+        x_swap[2 * 16 + c] = x_in[3 * 16 + c];
+        x_swap[3 * 16 + c] = x_in[2 * 16 + c];
+        x0_swap[2 * 16 + c] = x0[3 * 16 + c];
+        x0_swap[3 * 16 + c] = x0[2 * 16 + c];
+    }
+    #assert fe_zealot_block_forward(
+        mspec, 3, x_swap[..], x0_swap[..], docs[..], cands[..], rpos[..],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]
+    ) == FeStatus.ok;
+    for i: 0..<(2 * 16) { #assert out_a[i] == out_b[i]; }
+    for c: 0..<16 {
+        #assert abs(out_a[2 * 16 + c] - out_b[3 * 16 + c]) < 1e-14;
+        #assert abs(out_a[3 * 16 + c] - out_b[2 * 16 + c]) < 1e-14;
+    }
+
+    // 3. `x0` value skip (`x0_alpha = 0.0` vs `0.25`) changes outputs deterministically!
+    #assert fe_zealot_block_forward(
+        mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..],
+        rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.0,
+        rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]
+    ) == FeStatus.ok;
+    #assert out_a[0] != out_b[0];
+
+    // 4. Storage, layer, token, and negative rope_pos refusal paths
+    #assert fe_zealot_block_forward(mspec, -1, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 4, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(FeZealotSpec.{}, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.tokens;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[0..<0], cands[0..<0], rpos[0..<0], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.tokens;
+    big_docs: [65] int;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], big_docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.tokens;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[0..<95], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[0..<95], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[0..<5], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[0..<5], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[0..<95]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[0..<15], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[0..<3], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[0..<3], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[0..<255], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[0..<127], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[0..<127], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[0..<255], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[0..<63], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[0..<15], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[0..<255], wfu[..], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[0..<255], wfd[..], out_b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[0..<255], out_b[..]) == FeStatus.storage;
+    rpos[2] = -1;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.id;
+}
