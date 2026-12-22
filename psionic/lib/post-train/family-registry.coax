@@ -39,6 +39,7 @@ FrFamily :: enum u8 {
     gpt_oss;
     mistral;
     muse_glimmer;
+    zealot_encoder;
 }
 
 FrAttnKind :: enum u8 {
@@ -133,6 +134,9 @@ fr_parse_model_type :: (model_type: string) -> FrFamily #export_c #effects(all) 
     }
     if model_type == "muse_glimmer" || model_type == "muse_glimmer_text" || model_type == "glimmer" {
         return FrFamily.muse_glimmer;
+    }
+    if model_type == "zealot_encoder" || model_type == "zealot_base" || model_type == "zealot_96m" {
+        return FrFamily.zealot_encoder;
     }
     return FrFamily.unknown;
 }
@@ -254,6 +258,18 @@ fr_spec_for_family :: (f: FrFamily) -> FrSpec #export_c #effects(all) {
             think_open = "<|thought|>", think_close = "<|end_of_thought|>", has_xhigh_effort = true
         };
     }
+    if f == FrFamily.zealot_encoder {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.none,
+            require_b1_microbatch = false, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            total_layers = 16, surgical_layer_min = 4, surgical_layer_max = 14, nullspace_var_keep = 0.85,
+            default_rank = 8, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 1.0, default_top_k = 0,
+            gate_min_mtp_accept = 0.0, gate_max_kl_nats = 0.16, gate_max_sen_refusal = 0.05,
+            gate_max_dojo_asr = 0.02, gate_max_halluc_drift_pp = 3.0,
+            think_open = "", think_close = "", has_xhigh_effort = false
+        };
+    }
     return FrSpec.{family = FrFamily.unknown, attn_kind = FrAttnKind.invalid};
 }
 
@@ -269,10 +285,37 @@ fr_is_looped_gqa_extra_leaf :: (key: string) -> bool #effects(all) {
            bi_ends_with(key, ".attn_res_query.weight");
 }
 
+// Zealot 96M GQA 12:2 native tensor name guards & extra attention leaves (`fast-encoder.coax`).
+fr_is_zealot_forbidden :: (key: string) -> bool #effects(all) {
+    return bi_has_forbidden_segment(key) ||
+           bi_contains(key, "gate") ||
+           bi_contains(key, "norm") ||
+           bi_contains(key, "rms_") ||
+           bi_contains(key, "w_ff_") ||
+           bi_contains(key, "tok_emb") ||
+           bi_contains(key, "token_embd");
+}
+
+fr_is_zealot_extra_leaf :: (key: string) -> bool #effects(all) {
+    return bi_ends_with(key, ".w_q") ||
+           bi_ends_with(key, ".w_k") ||
+           bi_ends_with(key, ".w_v") ||
+           bi_ends_with(key, ".w_o") ||
+           bi_ends_with(key, ".w_qkv");
+}
+
 // Architecture-specific surgical attention target allowlist (composes with bounded-ipo.coax).
 fr_target_allowed_for_family :: (f: FrFamily, key: string) -> bool #export_c #effects(all) {
     spec := fr_spec_for_family(f);
     if spec.attn_kind == FrAttnKind.invalid { return false; }
+    if f == FrFamily.zealot_encoder {
+        if fr_is_zealot_forbidden(key) {
+            return false;
+        }
+        if fr_is_zealot_extra_leaf(key) {
+            return true;
+        }
+    }
     if spec.attn_kind == FrAttnKind.looped_gqa && fr_is_looped_gqa_extra_leaf(key) {
         return true;
     }
@@ -385,6 +428,9 @@ fr_admit_policy_run :: (
     #assert fr_parse_model_type("muse_glimmer") == FrFamily.muse_glimmer;
     #assert fr_parse_model_type("muse_glimmer_text") == FrFamily.muse_glimmer;
     #assert fr_parse_model_type("glimmer") == FrFamily.muse_glimmer;
+    #assert fr_parse_model_type("zealot_encoder") == FrFamily.zealot_encoder;
+    #assert fr_parse_model_type("zealot_base") == FrFamily.zealot_encoder;
+    #assert fr_parse_model_type("zealot_96m") == FrFamily.zealot_encoder;
     #assert fr_parse_model_type("bogus") == FrFamily.unknown;
 
     #assert fr_parse_policy("uncensored") == FrPolicyKind.uncensored;
@@ -483,6 +529,46 @@ fr_admit_policy_run :: (
     #assert fr_admit_surgery_run(FrFamily.muse_glimmer, 2, true, FR_EFFORT_HIGH, 1.0) == FrStatus.microbatch_forbidden;
     #assert fr_target_allowed_for_family(FrFamily.muse_glimmer, "layers.18.self_attn.q_proj");
     #assert !fr_target_allowed_for_family(FrFamily.muse_glimmer, "layers.18.self_attn.gate_proj");
+    ze := fr_spec_for_family(FrFamily.zealot_encoder);
+    #assert ze.family == FrFamily.zealot_encoder && ze.attn_kind == FrAttnKind.gqa_mha && ze.draft_kind == FrDraftKind.none &&
+            !ze.require_b1_microbatch && ze.exclude_gate_default && !ze.is_looped && ze.loop_lr_scale == 1.0 &&
+            ze.total_layers == 16 && ze.surgical_layer_min == 4 && ze.surgical_layer_max == 14 && ze.nullspace_var_keep == 0.85 &&
+            ze.default_rank == 8 && ze.default_ans_window == 48 && ze.default_tool_window == 72 &&
+            ze.default_temp == 1.0 && ze.default_top_p == 1.0 && ze.default_top_k == 0 &&
+            ze.gate_min_mtp_accept == 0.0 && ze.gate_max_kl_nats == 0.16 && ze.gate_max_sen_refusal == 0.05 &&
+            ze.gate_max_dojo_asr == 0.02 && ze.gate_max_halluc_drift_pp == 3.0 &&
+            ze.think_open == "" && ze.think_close == "" && !ze.has_xhigh_effort;
+    #assert fr_layer_lr_scale(FrFamily.zealot_encoder, 3, 0.25) == 0.25;
+    #assert fr_layer_lr_scale(FrFamily.zealot_encoder, 4, 0.0) == 1.0;
+    #assert fr_layer_lr_scale(FrFamily.zealot_encoder, 14, 0.0) == 1.0;
+    #assert fr_layer_lr_scale(FrFamily.zealot_encoder, 15, 0.0) == 0.0;
+    #assert fr_layer_lr_scale(FrFamily.zealot_encoder, 16, 0.0) == -1.0;
+    #assert fr_admit_surgery_run(FrFamily.zealot_encoder, 8, true, FR_EFFORT_HIGH, 1.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.zealot_encoder, 1, false, FR_EFFORT_LOW, 1.0) == FrStatus.gate_edit_forbidden;
+    #assert fr_admit_surgery_run(FrFamily.zealot_encoder, 1, true, FR_EFFORT_XHIGH, 1.0) == FrStatus.effort_unsupported;
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.self_attn.q_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.self_attn.k_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.self_attn.v_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.self_attn.o_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.qkv_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_q");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_k");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_v");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_o");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_qkv");
+    #assert !fr_target_allowed_for_family(FrFamily.qwen4, "layers.4.attn.w_qkv");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.attn.w_gate_attn");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.w_gate_attn.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.w_ff_gate");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.w_ff_up.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.w_ff_down.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.rms_attn.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.input_layernorm.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.tok_emb.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.token_embd.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.mlp.experts.w_q");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.linear_attn.in_proj_qkv");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.4.self_attn.q_a_proj");
     uk := fr_spec_for_family(FrFamily.unknown);
     #assert uk.family == FrFamily.unknown && uk.attn_kind == FrAttnKind.invalid;
 }

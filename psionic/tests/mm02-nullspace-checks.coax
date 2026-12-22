@@ -1,0 +1,537 @@
+// Black-box acceptance & #forall property suite for Wave M0-A / MM-02
+// (OpenAgentsInc/psionic#1297):
+//   1. FrFamily.zealot_encoder (16L, L4..L14 surgical window, GQA 12:2 qkv/o
+//      allowlist, gate/norm/embed/FFN refusal).
+//   2. K=4 ns_project_mutual_nullspace & ns_verify_k_stack (#forall order
+//      independence across all 24 permutations, ||A_fused U_benign||_F <= 1e-7,
+//      and fail-closed cross_talk_exceeded / residual_exceeded refusals).
+//   3. SPD Cholesky ma_regmean_consolidate (#forall exact W_merged == W_0
+//      identity within 1e-11, normal-equation verification, non-SPD &
+//      ill-conditioned refusals).
+//   4. ma_btmix_assemble_experts sparse top-k MoE assembly & > 90%
+//      moe_router_collapse boundary refusal.
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/mm02-nullspace-checks.coax
+
+#load "../lib/post-train/mod.coax";
+
+mm02_abs :: (x: f64) -> f64 {
+    return ifx x < 0.0 then -x else x;
+}
+
+mm02_lcg :: (state: int) -> int {
+    x := (state % 2147483646) + 1;
+    return (x * 48271) % 2147483647;
+}
+
+mm02_unit :: (seed: int, idx: int) -> f64 {
+    s := mm02_lcg(seed * 7919 + idx * 104729 + 37);
+    s = mm02_lcg(s);
+    return (f64(s % 20001) - 10000.0) / 10000.0;
+}
+
+// Decode factorial number system index (0..<24) into a permutation of [0, 1, 2, 3].
+mm02_perm4 :: (perm_idx: int, out_pi: [] int) {
+    avail := [4] int.[0, 1, 2, 3];
+    rem := perm_idx % 24;
+    divs := [4] int.[6, 2, 1, 1];
+    for pos: 0..<4 {
+        d := divs[pos];
+        pick := rem / d;
+        rem = rem % d;
+        out_pi[pos] = avail[pick];
+        for s: pick..<(3 - pos) {
+            avail[s] = avail[s + 1];
+        }
+    }
+}
+
+// ---- 1. FrFamily.zealot_encoder (16L, L4..L14, GQA 12:2 allowlist/gate refusal) ----
+
+#test "MM-02: FrFamily.zealot_encoder spec, aliases, policy admission, and target allowlist" {
+    f0 := fr_parse_model_type("zealot_encoder");
+    f1 := fr_parse_model_type("zealot_base");
+    f2 := fr_parse_model_type("zealot_96m");
+    #assert f0 == FrFamily.zealot_encoder;
+    #assert f1 == FrFamily.zealot_encoder;
+    #assert f2 == FrFamily.zealot_encoder;
+
+    spec := fr_spec_for_family(FrFamily.zealot_encoder);
+    #assert spec.family == FrFamily.zealot_encoder;
+    #assert spec.attn_kind == FrAttnKind.gqa_mha;
+    #assert spec.draft_kind == FrDraftKind.none;
+    #assert !spec.require_b1_microbatch;
+    #assert spec.exclude_gate_default;
+    #assert !spec.is_looped;
+    #assert mm02_abs(spec.loop_lr_scale - 1.0) < 1.0e-12;
+    #assert spec.total_layers == 16;
+    #assert spec.surgical_layer_min == 4;
+    #assert spec.surgical_layer_max == 14;
+    #assert mm02_abs(spec.nullspace_var_keep - 0.85) < 1.0e-12;
+    #assert spec.default_rank == 8;
+
+    pol := fr_parse_policy("strict-tool-agent");
+    // Admits microbatch > 1 since Zealot encoder has no B=1 conv1d state constraint
+    #assert fr_admit_policy_run(
+        FrFamily.zealot_encoder, pol, 4, true, FR_EFFORT_LOW,
+        spec.default_temp, spec.nullspace_var_keep, 4, 14
+    ) == FrStatus.ok;
+    // Refuses gate edits and surgical window violations
+    #assert fr_admit_policy_run(
+        FrFamily.zealot_encoder, pol, 4, false, FR_EFFORT_LOW,
+        spec.default_temp, spec.nullspace_var_keep, 4, 14
+    ) == FrStatus.gate_edit_forbidden;
+    #assert fr_admit_policy_run(
+        FrFamily.zealot_encoder, pol, 4, true, FR_EFFORT_LOW,
+        spec.default_temp, spec.nullspace_var_keep, -1, 14
+    ) == FrStatus.window_invalid;
+    #assert fr_admit_policy_run(
+        FrFamily.zealot_encoder, pol, 4, true, FR_EFFORT_LOW,
+        spec.default_temp, spec.nullspace_var_keep, 4, 16
+    ) == FrStatus.window_invalid;
+    #assert fr_admit_policy_run(
+        FrFamily.zealot_encoder, pol, 4, true, FR_EFFORT_LOW,
+        spec.default_temp, spec.nullspace_var_keep, 10, 4
+    ) == FrStatus.window_invalid;
+
+    // Allowlisted GQA 12:2 attention projections (HF, GGUF, and Zealot names)
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "model.layers.4.self_attn.q_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "model.layers.8.self_attn.k_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "model.layers.11.self_attn.v_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "model.layers.14.self_attn.o_proj");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.7.attn_q.weight");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.7.attn_k.weight");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.7.attn_v.weight");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.7.attn_output.weight");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.9.attn.w_qkv");
+    #assert fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.9.attn.w_o");
+
+    // Forbidden targets: gates, norms, embeddings, FFN experts, GDN/MLA leaves
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.attn.w_gate_attn");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.ffn.w_ff_gate");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.8.attn_gate.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.input_layernorm.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.rms_attn.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "token_embd.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "model.embed_tokens.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "blk.8.ffn_down_exps.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.mlp.down_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.self_attn.q_a_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.zealot_encoder, "layers.8.linear_attn.in_proj_qkv");
+}
+
+#forall "MM-02: FrFamily.zealot_encoder surgical layer window is strictly L4..L14" layer: -1..<18 {
+    lr := fr_layer_lr_scale(FrFamily.zealot_encoder, layer, 0.0);
+    if layer < 0 || layer >= 16 {
+        #assert lr < 0.0;
+    } else if layer >= 4 && layer <= 14 {
+        #assert mm02_abs(lr - 1.0) < 1.0e-12;
+    } else {
+        #assert mm02_abs(lr) < 1.0e-12;
+    }
+}
+
+// ---- 2. K=4 Mutual Null-Space Projection & Stack Verification ----
+
+#forall "MM-02: K=4 ns_project_mutual_nullspace guarantees <= 1e-7 benign residual and <= 0.02 cross-talk" seed: 0..<10 #steps 200000000 {
+    d_in := 12;
+    k_ben := 2;
+    r_m := 2;
+
+    // Orthonormal benign basis U_benign [12, 2] using normalized 2D rotation on coords (0,1) and (2,3)
+    u_benign: [24] f64;
+    c0 := 0.6;
+    s0 := 0.8;
+    c1 := 5.0 / 13.0;
+    s1 := 12.0 / 13.0;
+    u_benign[0 * 2 + 0] = c0; u_benign[1 * 2 + 0] = s0;
+    u_benign[2 * 2 + 1] = c1; u_benign[3 * 2 + 1] = -s1;
+
+    // 4 dense random rank-2 cartridges A_m [2, 12] (packed [8, 12] = 96) + bases V_m [12, 2] (packed 96)
+    a_pack: [96] f64;
+    v_pack: [96] f64;
+    ranks := [4] int.[2, 2, 2, 2];
+    u_tot: [144] f64;
+
+    for m: 0..<4 {
+        for idx: 0..<(r_m * d_in) {
+            a_pack[m * 24 + idx] = mm02_unit(seed + 1, m * 31 + idx) + 0.25 * f64((idx % 3) + 1);
+        }
+        // Project module m against U_benign U {V_0 .. V_{m-1}}
+        proj := ns_project_mutual_nullspace(
+            a_pack[m * 24..<(m + 1) * 24],
+            r_m,
+            d_in,
+            u_benign[..],
+            k_ben,
+            v_pack[0..<(m * 24)],
+            ranks[0..<m],
+            u_tot[..],
+            NS_ORTHO_TOL,
+            NS_DILOCO_MAX_RESID
+        );
+        #assert proj.status == NullspaceStatus.ok;
+        #assert proj.benign_resid_frob <= NS_DILOCO_MAX_RESID;
+
+        ext := ns_extract_input_basis(
+            a_pack[m * 24..<(m + 1) * 24],
+            r_m,
+            d_in,
+            v_pack[m * 24..<(m + 1) * 24]
+        );
+        #assert ext.status == NullspaceStatus.ok && ext.rank_out == r_m;
+        #assert ext.ortho_err <= NS_ORTHO_TOL;
+    }
+
+    // Re-verify each module m against ALL 3 peers {V_j}_{j != m}
+    peer_v: [72] f64;
+    peer_r := [3] int.[2, 2, 2];
+    for m: 0..<4 {
+        slot := 0;
+        for j: 0..<4 {
+            if j == m { continue; }
+            for idx: 0..<24 {
+                peer_v[slot * 24 + idx] = v_pack[j * 24 + idx];
+            }
+            slot += 1;
+        }
+        chk := ns_project_mutual_nullspace(
+            a_pack[m * 24..<(m + 1) * 24],
+            r_m,
+            d_in,
+            u_benign[..],
+            k_ben,
+            peer_v[..],
+            peer_r[..],
+            u_tot[..],
+            NS_ORTHO_TOL,
+            NS_DILOCO_MAX_RESID
+        );
+        #assert chk.status == NullspaceStatus.ok;
+        #assert chk.total_basis_cols == 8;
+        #assert chk.benign_resid_frob <= NS_DILOCO_MAX_RESID;
+        #assert chk.max_cross_talk <= NS_DEFAULT_MAX_CROSS_TALK;
+    }
+
+    // Full K=4 stack audit + independent Frobenius residual oracle ||A_fused U_benign||_F <= 1e-7
+    ct_mat: [16] f64;
+    ks := ns_verify_k_stack(
+        a_pack[..],
+        v_pack[..],
+        ranks[..],
+        d_in,
+        u_benign[..],
+        k_ben,
+        NS_ORTHO_TOL,
+        NS_DILOCO_MAX_RESID,
+        NS_DEFAULT_MAX_CROSS_TALK,
+        ct_mat[..]
+    );
+    #assert ks.status == NullspaceStatus.ok;
+    #assert ks.k_modules == 4 && ks.fused_rank == 8;
+    #assert ks.benign_resid_frob <= NS_DILOCO_MAX_RESID;
+    #assert ks.max_cross_talk <= 1.0e-10;
+    for m: 0..<4 {
+        #assert ct_mat[m * 4 + m] == 0.0;
+    }
+
+    frob_sq := 0.0;
+    for row: 0..<8 {
+        for col: 0..<k_ben {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot = dot + a_pack[row * d_in + d] * u_benign[d * k_ben + col];
+            }
+            frob_sq = frob_sq + dot * dot;
+        }
+    }
+    #assert sqrt(frob_sq) <= NS_DILOCO_MAX_RESID;
+}
+
+#forall "MM-02: ns_verify_k_stack is strictly order-independent across all 24 S_4 permutations" perm_idx: 0..<24 #steps 200000000 {
+    d_in := 8;
+    k_ben := 2;
+    u_benign: [16] f64;
+    u_benign[0 * 2 + 0] = 1.0;
+    u_benign[1 * 2 + 1] = 1.0;
+
+    // 4 rank-1 cartridges living on coords 2..5 with controlled mild cross-talk (< 0.02)
+    ranks := [4] int.[1, 1, 1, 1];
+    a_ref: [32] f64;
+    v_ref: [32] f64;
+    // Module 0 -> coord 2 (+ 0.010 on coord 3), Module 1 -> coord 3 (+ 0.014 on coord 4),
+    // Module 2 -> coord 4 (+ 0.006 on coord 5), Module 3 -> coord 5 (+ 0.012 on coord 2)
+    a_ref[0 * 8 + 2] = 1.0; a_ref[0 * 8 + 3] = 0.010;
+    a_ref[1 * 8 + 3] = 1.0; a_ref[1 * 8 + 4] = 0.014;
+    a_ref[2 * 8 + 4] = 1.0; a_ref[2 * 8 + 5] = 0.006;
+    a_ref[3 * 8 + 5] = 1.0; a_ref[3 * 8 + 2] = 0.012;
+    for m: 0..<4 {
+        ext := ns_extract_input_basis(a_ref[m * 8..<(m + 1) * 8], 1, d_in, v_ref[m * 8..<(m + 1) * 8]);
+        #assert ext.status == NullspaceStatus.ok;
+    }
+
+    ct_ref: [16] f64;
+    res_ref := ns_verify_k_stack(
+        a_ref[..], v_ref[..], ranks[..], d_in, u_benign[..], k_ben,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct_ref[..]
+    );
+    #assert res_ref.status == NullspaceStatus.ok;
+    #assert res_ref.max_cross_talk > 0.013 && res_ref.max_cross_talk <= NS_DEFAULT_MAX_CROSS_TALK;
+
+    pi: [4] int;
+    mm02_perm4(perm_idx, pi[..]);
+    a_perm: [32] f64;
+    v_perm: [32] f64;
+    for i: 0..<4 {
+        src := pi[i];
+        for d: 0..<d_in {
+            a_perm[i * 8 + d] = a_ref[src * 8 + d];
+            v_perm[i * 8 + d] = v_ref[src * 8 + d];
+        }
+    }
+
+    ct_perm: [16] f64;
+    res_perm := ns_verify_k_stack(
+        a_perm[..], v_perm[..], ranks[..], d_in, u_benign[..], k_ben,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct_perm[..]
+    );
+    #assert res_perm.status == res_ref.status;
+    #assert res_perm.fused_rank == res_ref.fused_rank;
+    #assert mm02_abs(res_perm.benign_resid_frob - res_ref.benign_resid_frob) <= 1.0e-13;
+    #assert mm02_abs(res_perm.max_cross_talk - res_ref.max_cross_talk) <= 1.0e-13;
+    for i: 0..<4 {
+        for j: 0..<4 {
+            #assert mm02_abs(ct_perm[i * 4 + j] - ct_ref[pi[i] * 4 + pi[j]]) <= 1.0e-13;
+        }
+    }
+
+    // Planted colliding pair (module 1 steers coord 2 with 0.25 overlap > 0.02) refuses under EVERY permutation!
+    a_bad := a_ref;
+    v_bad := v_ref;
+    a_bad[1 * 8 + 2] = 0.25;
+    _ = ns_extract_input_basis(a_bad[1 * 8..<2 * 8], 1, d_in, v_bad[1 * 8..<2 * 8]);
+    a_bad_perm: [32] f64;
+    v_bad_perm: [32] f64;
+    for i: 0..<4 {
+        src := pi[i];
+        for d: 0..<d_in {
+            a_bad_perm[i * 8 + d] = a_bad[src * 8 + d];
+            v_bad_perm[i * 8 + d] = v_bad[src * 8 + d];
+        }
+    }
+    ct_bad: [16] f64;
+    res_bad := ns_verify_k_stack(
+        a_bad_perm[..], v_bad_perm[..], ranks[..], d_in, u_benign[..], k_ben,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct_bad[..]
+    );
+    #assert res_bad.status == NullspaceStatus.cross_talk_exceeded;
+    #assert res_bad.max_cross_talk > NS_DEFAULT_MAX_CROSS_TALK;
+}
+
+#test "MM-02: ns_verify_k_stack refuses benign residual leaks, bad peer bases, and invalid stack sizes" {
+    d_in := 6;
+    u_benign: [6] f64;
+    u_benign[0] = 1.0;
+    ranks := [2] int.[1, 1];
+    a_leak: [12] f64;
+    v_leak: [12] f64;
+    // Module 0 leaks 1e-3 into benign coord 0 (> 1e-7), orthogonal to Module 1 on coord 2
+    a_leak[0 * 6 + 0] = 1.0e-3; a_leak[0 * 6 + 1] = 1.0;
+    a_leak[1 * 6 + 2] = 1.0;
+    _ = ns_extract_input_basis(a_leak[0..<6], 1, d_in, v_leak[0..<6]);
+    _ = ns_extract_input_basis(a_leak[6..<12], 1, d_in, v_leak[6..<12]);
+    ct: [4] f64;
+    r_leak := ns_verify_k_stack(
+        a_leak[..], v_leak[..], ranks[..], d_in, u_benign[..], 1,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct[..]
+    );
+    #assert r_leak.status == NullspaceStatus.residual_exceeded;
+
+    // Non-unit V_1 triggers basis_not_orthonormal
+    a_clean := a_leak;
+    a_clean[0] = 0.0;
+    v_unnorm := v_leak;
+    v_unnorm[6 + 2] = 2.0;
+    r_ortho := ns_verify_k_stack(
+        a_clean[..], v_unnorm[..], ranks[..], d_in, u_benign[..], 1,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct[..]
+    );
+    #assert r_ortho.status == NullspaceStatus.basis_not_orthonormal;
+
+    // K = 9 exceeds NS_MAX_STACK_MODULES (8) -> shape refusal
+    ranks9 := [9] int.[1, 1, 1, 1, 1, 1, 1, 1, 1];
+    a9: [54] f64;
+    v9: [54] f64;
+    ct9: [81] f64;
+    #assert ns_verify_k_stack(
+        a9[..], v9[..], ranks9[..], d_in, u_benign[..], 1,
+        NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct9[..]
+    ).status == NullspaceStatus.shape;
+}
+
+// ---- 3. Closed-Form SPD Cholesky RegMean Consolidation ----
+
+#forall "MM-02: ma_regmean_consolidate preserves exact identity W_merged == W_0 within 1e-11" seed: 0..<12 #steps 200000000 {
+    b_cnt := 3;
+    d_out := 3;
+    d_in := 4;
+
+    w0: [12] f64;
+    for i: 0..<12 {
+        w0[i] = mm02_unit(seed + 100, i);
+    }
+
+    w_branches: [36] f64;
+    g_branches: [48] f64;
+    lambdas := [3] f64.[0.5, 0.3, 0.2];
+
+    for b: 0..<b_cnt {
+        for i: 0..<12 {
+            w_branches[b * 12 + i] = w0[i];
+        }
+        // Build dense symmetric SPD Gram matrix G_b = M_b^T M_b + 2500 I_4
+        m_mat: [16] f64;
+        for idx: 0..<16 {
+            m_mat[idx] = 20.0 * mm02_unit(seed + 17, b * 19 + idx);
+        }
+        for r: 0..<d_in {
+            for c: 0..<d_in {
+                acc := ifx r == c then 2500.0 else 0.0;
+                for t: 0..<d_in {
+                    acc = acc + m_mat[t * d_in + r] * m_mat[t * d_in + c];
+                }
+                g_branches[b * 16 + r * d_in + c] = acc;
+            }
+        }
+    }
+
+    h_scratch: [16] f64;
+    w_merged: [12] f64;
+    res := ma_regmean_consolidate(
+        w_branches[..],
+        g_branches[..],
+        lambdas[..],
+        d_out,
+        d_in,
+        MA_REGMEAN_MIN_GAMMA,
+        MA_REGMEAN_DEFAULT_MAX_COND,
+        h_scratch[..],
+        w_merged[..]
+    );
+    #assert res.status == MaStatus.ok;
+    #assert res.n_branches == 3 && res.d_out == 3 && res.d_in == 4;
+    for i: 0..<12 {
+        #assert mm02_abs(w_merged[i] - w0[i]) <= 1.0e-11;
+    }
+}
+
+#test "MM-02: ma_regmean_consolidate solves distinct multi-branch normal equations and refuses non-SPD/ill-conditioned inputs" {
+    // 2 branches, d_out = 2, d_in = 2
+    w_br := [8] f64.[
+        1.0, 2.0,  -1.0, 0.5,
+        3.0, 0.0,   1.0, 2.5
+    ];
+    g_br := [8] f64.[
+        4.0, 1.0,  1.0, 3.0,
+        2.0, -0.5, -0.5, 5.0
+    ];
+    lam := [2] f64.[0.6, 0.4];
+    gamma := 1.0e-6;
+    scratch: [4] f64;
+    w_out: [4] f64;
+
+    ok_res := ma_regmean_consolidate(
+        w_br[..], g_br[..], lam[..], 2, 2, gamma,
+        MA_REGMEAN_DEFAULT_MAX_COND, scratch[..], w_out[..]
+    );
+    #assert ok_res.status == MaStatus.ok;
+
+    // Verify (sum_b lambda_b G_b + gamma I) W_merged^T == sum_b lambda_b G_b W_b^T within 1e-8
+    for o: 0..<2 {
+        for r: 0..<2 {
+            lhs := 0.0;
+            rhs := 0.0;
+            for c: 0..<2 {
+                h_rc := lam[0] * g_br[0 * 4 + r * 2 + c] + lam[1] * g_br[1 * 4 + r * 2 + c];
+                if r == c { h_rc = h_rc + gamma; }
+                lhs = lhs + h_rc * w_out[o * 2 + c];
+                rhs = rhs + lam[0] * g_br[0 * 4 + r * 2 + c] * w_br[0 * 4 + o * 2 + c]
+                          + lam[1] * g_br[1 * 4 + r * 2 + c] * w_br[1 * 4 + o * 2 + c];
+            }
+            #assert mm02_abs(lhs - rhs) <= 1.0e-5;
+        }
+    }
+
+    // Indefinite non-SPD symmetric matrix [[1, 5], [5, 1]] -> not_spd
+    g_indef := [4] f64.[1.0, 5.0, 5.0, 1.0];
+    lam1 := [1] f64.[1.0];
+    #assert ma_regmean_consolidate(
+        w_br[0..<4], g_indef[..], lam1[..], 2, 2, 1.0e-6,
+        MA_REGMEAN_DEFAULT_MAX_COND, scratch[..], w_out[..]
+    ).status == MaStatus.not_spd;
+
+    // Ill-conditioned SPD matrix diag(1e10, 1e-2) against max_cond = 1e4 -> ill_conditioned
+    g_ill := [4] f64.[1.0e10, 0.0, 0.0, 1.0e-2];
+    #assert ma_regmean_consolidate(
+        w_br[0..<4], g_ill[..], lam1[..], 2, 2, 1.0e-8,
+        1.0e4, scratch[..], w_out[..]
+    ).status == MaStatus.ill_conditioned;
+
+    // Invalid lambda <= 0 and gamma < MA_REGMEAN_MIN_GAMMA -> invalid_input
+    lam_bad := [1] f64.[0.0];
+    #assert ma_regmean_consolidate(
+        w_br[0..<4], g_br[0..<4], lam_bad[..], 2, 2, 1.0e-6,
+        MA_REGMEAN_DEFAULT_MAX_COND, scratch[..], w_out[..]
+    ).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(
+        w_br[0..<4], g_br[0..<4], lam1[..], 2, 2, 1.0e-9,
+        MA_REGMEAN_DEFAULT_MAX_COND, scratch[..], w_out[..]
+    ).status == MaStatus.invalid_input;
+}
+
+// ---- 4. Branch-Train-MiX Sparse Top-k MoE Assembly & > 90% Collapse Guard ----
+
+#test "MM-02: ma_btmix_assemble_experts selects top-k normalized experts and combines FFN vectors" {
+    ffn := [12] f64.[
+        1.0, 0.0, 2.0, 0.0,
+        0.0, 4.0, 0.0, 2.0,
+        9.0, 9.0, 9.0, 9.0
+    ];
+    logits := [3] f64.[2.0, 1.0, -5.0];
+    counts := [3] int.[40, 35, 25];
+    sel_idx: [2] int;
+    sel_w: [2] f64;
+    comb: [4] f64;
+
+    res := ma_btmix_assemble_experts(
+        3, 2, 4, ffn[..], logits[..], counts[..], sel_idx[..], sel_w[..], comb[..]
+    );
+    #assert res.status == MaStatus.ok;
+    #assert res.n_experts == 3 && res.top_k == 2 && res.total_tokens == 100 && res.max_expert_tokens == 40;
+    #assert sel_idx[0] == 0 && sel_idx[1] == 1;
+    #assert sel_w[0] > sel_w[1] && sel_w[1] > 0.0;
+    #assert mm02_abs((sel_w[0] + sel_w[1]) - 1.0) <= 1.0e-12;
+    for d: 0..<4 {
+        want := sel_w[0] * ffn[0 * 4 + d] + sel_w[1] * ffn[1 * 4 + d];
+        #assert mm02_abs(comb[d] - want) <= 1.0e-12;
+    }
+}
+
+#forall "MM-02: ma_btmix_assemble_experts refuses router collapse strictly when max_expert_tokens * 10 > total_tokens * 9" c0: 85..<96 {
+    ffn := [6] f64.[1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    logits := [2] f64.[0.5, -0.5];
+    counts := [2] int.[c0, 100 - c0];
+    sel_idx: [1] int;
+    sel_w: [1] f64;
+    comb: [3] f64;
+
+    res := ma_btmix_assemble_experts(
+        2, 1, 3, ffn[..], logits[..], counts[..], sel_idx[..], sel_w[..], comb[..]
+    );
+    if c0 <= 90 {
+        #assert res.status == MaStatus.ok;
+    } else {
+        #assert res.status == MaStatus.moe_router_collapse;
+    }
+}

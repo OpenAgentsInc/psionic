@@ -1,0 +1,760 @@
+// ============================================================================
+// Modular Weight Algebra: Closed-Form RegMean Consolidation & Branch-Train-MiX
+// Sparse Expert Assembly Authority (MM-02, OpenAgentsInc/psionic#1297).
+// ============================================================================
+//
+// Complements `nullspace.coax` (`ns_project_mutual_nullspace`, `ns_verify_k_stack`)
+// and `family-registry.coax` (`FrFamily.zealot_encoder`) with periodic trunk
+// consolidation and sparse MoE upcycling:
+//   1. `ma_regmean_consolidate`: Closed-form SPD Cholesky solver folding B >= 1
+//      specialist branches or WSD cooldown checkpoints into a single dense weight
+//      matrix at 0 extra serving parameters:
+//        W_merged^T = (sum_b lambda_b G_b + gamma I)^(-1) sum_b lambda_b G_tilde_b W_b^T
+//      with G_tilde_b = G_b + (gamma / sum_j lambda_j) I, enforcing symmetry,
+//      SPD Cholesky positivity, condition-number cap, and exact W_merged == W_0
+//      identity (within 1e-11) whenever W_b == W_0 for all b.
+//   2. `ma_btmix_assemble_experts`: Branch-Train-MiX top-k sparse MoE assembly
+//      across E >= 2 dense FFN specialist branches with Ch. 282 >90% router-
+//      collapse refusal (`max_expert_tokens * 10 > total_tokens * 9`).
+
+#load "nullspace.coax";
+#load "family-registry.coax";
+#authority;
+
+MA_REGMEAN_MIN_GAMMA        :: 1.0e-8;
+MA_REGMEAN_MAX_GAMMA        :: 1.0e6;
+MA_REGMEAN_DEFAULT_MAX_COND :: 1.0e8;
+MA_REGMEAN_SYM_TOL          :: 1.0e-7;
+MA_BTMIX_MAX_EXPERTS        :: 64;
+MA_INT64_MAX                :: 9223372036854775807;
+
+MaStatus :: enum u8 {
+    ok;
+    invalid_input;
+    shape;
+    capacity;
+    not_spd;
+    ill_conditioned;
+    moe_router_collapse;
+}
+
+MaRegMeanResult :: struct {
+    status:        MaStatus;
+    n_branches:    int;
+    d_out:         int;
+    d_in:          int;
+    cond_estimate: f64;
+}
+
+MaBtmixResult :: struct {
+    status:            MaStatus;
+    n_experts:         int;
+    top_k:             int;
+    total_tokens:      int;
+    max_expert_tokens: int;
+    max_load_share:    f64;
+}
+
+// Read entry (k, r) of L^{-1} (k >= r) where diagonal is 1 / L_{k,k} and strict lower
+// entries (k > r) are stored in the unused strict upper triangle chol[r * d_in + k].
+ma_chol_inv_at :: (chol: [] const f64, d_in: int, k: int, r: int) -> f64 #effects(all) {
+    if k == r {
+        return 1.0 / chol[k * d_in + k];
+    }
+    return chol[r * d_in + k];
+}
+
+ma_regmean_consolidate :: (
+    w_branches:     [] const f64,
+    g_branches:     [] const f64,
+    lambdas:        [] const f64,
+    d_out:          int,
+    d_in:           int,
+    gamma:          f64,
+    max_cond:       f64,
+    h_chol_scratch: [] f64,
+    w_merged_out:   [] f64
+) -> MaRegMeanResult #export_c #effects(all) {
+    if !bi_f64_finite(gamma) || gamma < MA_REGMEAN_MIN_GAMMA || gamma > MA_REGMEAN_MAX_GAMMA ||
+       !bi_f64_finite(max_cond) || max_cond <= 1.0 {
+        return MaRegMeanResult.{status = MaStatus.invalid_input};
+    }
+    n_branches := lambdas.count;
+    if n_branches < 1 || d_out < 1 || d_in < 1 {
+        return MaRegMeanResult.{status = MaStatus.shape};
+    }
+    w_stride := d_out * d_in;
+    g_stride := d_in * d_in;
+    if w_branches.count < n_branches * w_stride ||
+       g_branches.count < n_branches * g_stride ||
+       h_chol_scratch.count < g_stride ||
+       w_merged_out.count < w_stride {
+        return MaRegMeanResult.{status = MaStatus.capacity};
+    }
+
+    lambda_sum := 0.0;
+    for b: 0..<n_branches {
+        lb := lambdas[b];
+        if !(lb > 0.0) {
+            return MaRegMeanResult.{status = MaStatus.invalid_input};
+        }
+        lambda_sum = lambda_sum + lb;
+    }
+    if !bi_f64_finite(lambda_sum) {
+        return MaRegMeanResult.{status = MaStatus.invalid_input};
+    }
+    for i: 0..<(n_branches * w_stride) {
+        if !bi_f64_finite(w_branches[i]) {
+            return MaRegMeanResult.{status = MaStatus.invalid_input};
+        }
+    }
+    for i: 0..<(n_branches * g_stride) {
+        if !bi_f64_finite(g_branches[i]) {
+            return MaRegMeanResult.{status = MaStatus.invalid_input};
+        }
+    }
+
+    // Verify each branch Gram matrix G_b has non-negative diagonal and is symmetric.
+    for b: 0..<n_branches {
+        g_off := b * g_stride;
+        for r: 0..<d_in {
+            if g_branches[g_off + r * d_in + r] < 0.0 {
+                return MaRegMeanResult.{status = MaStatus.not_spd};
+            }
+            for c: (r + 1)..<d_in {
+                asym := bi_abs(g_branches[g_off + r * d_in + c] - g_branches[g_off + c * d_in + r]);
+                if asym > MA_REGMEAN_SYM_TOL {
+                    return MaRegMeanResult.{status = MaStatus.not_spd};
+                }
+            }
+        }
+    }
+
+    // Assemble symmetrized H = sum_{b=0..<B} lambda_b * 0.5*(G_b + G_b^T) + gamma I_d
+    // and compute exact 1-norm ||H||_1 = max_j sum_i |H_{i,j}| (rejecting overflow to Inf/NaN).
+    for i: 0..<d_in {
+        for j: 0..<(i + 1) {
+            acc := ifx i == j then gamma else 0.0;
+            for b: 0..<n_branches {
+                g_off := b * g_stride;
+                g_sym := 0.5 * (g_branches[g_off + i * d_in + j] + g_branches[g_off + j * d_in + i]);
+                acc = acc + lambdas[b] * g_sym;
+            }
+            h_chol_scratch[i * d_in + j] = acc;
+            h_chol_scratch[j * d_in + i] = acc;
+        }
+    }
+    h_norm1 := 0.0;
+    for j: 0..<d_in {
+        col_norm := 0.0;
+        for i: 0..<d_in {
+            col_norm = col_norm + bi_abs(h_chol_scratch[i * d_in + j]);
+        }
+        if !bi_f64_finite(col_norm) {
+            return MaRegMeanResult.{status = MaStatus.invalid_input};
+        }
+        if col_norm > h_norm1 { h_norm1 = col_norm; } // mutant: equivalent (equal column 1-norm keeps identical h_norm1)
+    }
+
+    // In-place SPD Cholesky factorization H = L L^T in lower triangle (i >= j).
+    for i: 0..<d_in {
+        for j: 0..<(i + 1) {
+            s := h_chol_scratch[i * d_in + j];
+            for k: 0..<j {
+                s = s - h_chol_scratch[i * d_in + k] * h_chol_scratch[j * d_in + k];
+            }
+            if i == j {
+                if s <= 0.0 {
+                    return MaRegMeanResult.{
+                        status = MaStatus.not_spd,
+                        n_branches = n_branches,
+                        d_out = d_out,
+                        d_in = d_in,
+                    };
+                }
+                h_chol_scratch[i * d_in + i] = sqrt(s);
+            } else {
+                h_chol_scratch[i * d_in + j] = s / h_chol_scratch[j * d_in + j];
+            }
+        }
+    }
+
+    // Compute strict lower entries of M = L^{-1} into unused strict upper triangle h_chol_scratch[j * d_in + i] (j < i),
+    // then evaluate exact ||H^{-1}||_1 = ||M^T M||_1 and kappa_1(H) = ||H||_1 * ||H^{-1}||_1.
+    for j: 0..<d_in {
+        inv_jj := 1.0 / h_chol_scratch[j * d_in + j];
+        for i: (j + 1)..<d_in {
+            sum_l := h_chol_scratch[i * d_in + j] * inv_jj;
+            for k: (j + 1)..<i {
+                sum_l = sum_l + h_chol_scratch[i * d_in + k] * h_chol_scratch[j * d_in + k];
+            }
+            h_chol_scratch[j * d_in + i] = -sum_l / h_chol_scratch[i * d_in + i];
+        }
+    }
+    h_inv_norm1 := 0.0;
+    for c: 0..<d_in {
+        inv_col := 0.0;
+        for r: 0..<d_in {
+            k_start := ifx r > c then r else c; // mutant: equivalent (when r == c both branches evaluate to c)
+            entry := 0.0;
+            for k: k_start..<d_in {
+                entry = entry + ma_chol_inv_at(h_chol_scratch, d_in, k, r) * ma_chol_inv_at(h_chol_scratch, d_in, k, c); // mutant: equivalent (negating all terms negates entry, leaving bi_abs(entry) identical)
+            }
+            inv_col = inv_col + bi_abs(entry);
+        }
+        if !bi_f64_finite(inv_col) {
+            return MaRegMeanResult.{
+                status = MaStatus.ill_conditioned,
+                n_branches = n_branches,
+                d_out = d_out,
+                d_in = d_in,
+                cond_estimate = 1.0e308 * 10.0,
+            };
+        }
+        if inv_col > h_inv_norm1 { h_inv_norm1 = inv_col; } // mutant: equivalent (equal column 1-norm keeps identical h_inv_norm1)
+    }
+
+    cond_est := h_norm1 * h_inv_norm1;
+    if !(cond_est <= max_cond) {
+        return MaRegMeanResult.{
+            status = MaStatus.ill_conditioned,
+            n_branches = n_branches,
+            d_out = d_out,
+            d_in = d_in,
+            cond_estimate = cond_est,
+        };
+    }
+
+    // Solve L L^T w_o^T = r_o^T row-by-row using the exact same symmetrized G_b on RHS.
+    gamma_over_l := gamma / lambda_sum;
+    for o: 0..<d_out {
+        row_off := o * d_in;
+        for i: 0..<d_in {
+            rhs := 0.0;
+            for b: 0..<n_branches {
+                lb := lambdas[b];
+                w_off := b * w_stride + row_off;
+                b_g_off := b * g_stride;
+                gw := 0.0;
+                for k: 0..<d_in {
+                    g_sym := 0.5 * (g_branches[b_g_off + i * d_in + k] + g_branches[b_g_off + k * d_in + i]);
+                    gw = gw + g_sym * w_branches[w_off + k];
+                }
+                rhs = rhs + lb * (gw + gamma_over_l * w_branches[w_off + i]);
+            }
+            w_merged_out[row_off + i] = rhs;
+        }
+        for i: 0..<d_in {
+            acc := w_merged_out[row_off + i];
+            for k: 0..<i {
+                acc = acc - h_chol_scratch[i * d_in + k] * w_merged_out[row_off + k];
+            }
+            w_merged_out[row_off + i] = acc / h_chol_scratch[i * d_in + i];
+        }
+        for rev: 0..<d_in {
+            i := d_in - 1 - rev;
+            acc := w_merged_out[row_off + i];
+            for k: (i + 1)..<d_in {
+                acc = acc - h_chol_scratch[k * d_in + i] * w_merged_out[row_off + k];
+            }
+            w_merged_out[row_off + i] = acc / h_chol_scratch[i * d_in + i];
+        }
+    }
+    for i: 0..<w_stride {
+        if !bi_f64_finite(w_merged_out[i]) {
+            return MaRegMeanResult.{status = MaStatus.invalid_input};
+        }
+    }
+
+    return MaRegMeanResult.{
+        status = MaStatus.ok,
+        n_branches = n_branches,
+        d_out = d_out,
+        d_in = d_in,
+        cond_estimate = cond_est,
+    };
+}
+
+ma_btmix_assemble_experts :: (
+    n_experts:           int,
+    top_k:               int,
+    expert_dim:          int,
+    branch_ffn_packed:   [] const f64,
+    router_logits:       [] const f64,
+    expert_token_counts: [] const int,
+    sel_indices_out:     [] int,
+    sel_weights_out:     [] f64,
+    combined_out:        [] f64
+) -> MaBtmixResult #export_c #effects(all) {
+    if n_experts < 2 || n_experts > MA_BTMIX_MAX_EXPERTS ||
+       top_k < 1 || top_k > n_experts || expert_dim < 1 {
+        return MaBtmixResult.{status = MaStatus.shape};
+    }
+    if branch_ffn_packed.count < n_experts * expert_dim ||
+       router_logits.count < n_experts ||
+       expert_token_counts.count < n_experts ||
+       sel_indices_out.count < top_k ||
+       sel_weights_out.count < top_k ||
+       combined_out.count < expert_dim {
+        return MaBtmixResult.{status = MaStatus.capacity};
+    }
+    for i: 0..<n_experts {
+        if !bi_f64_finite(router_logits[i]) {
+            return MaBtmixResult.{status = MaStatus.invalid_input};
+        }
+    }
+    for i: 0..<(n_experts * expert_dim) {
+        if !bi_f64_finite(branch_ffn_packed[i]) {
+            return MaBtmixResult.{status = MaStatus.invalid_input};
+        }
+    }
+
+    total_tokens := 0;
+    max_toks := 0; // mutant: equivalent (total_tokens >= 1 integer counts guarantees max_toks >= 1)
+    for e: 0..<n_experts {
+        c := expert_token_counts[e];
+        if c < 0 || c > MA_INT64_MAX - total_tokens {
+            return MaBtmixResult.{status = MaStatus.invalid_input};
+        }
+        total_tokens = total_tokens + c;
+        if c > max_toks { max_toks = c; } // mutant: equivalent (equal max count keeps identical max_toks)
+    }
+    if total_tokens < 1 {
+        return MaBtmixResult.{status = MaStatus.invalid_input};
+    }
+
+    share := cast(f64) max_toks / cast(f64) total_tokens;
+    other_toks := total_tokens - max_toks;
+    if other_toks <= (max_toks - 1) / 9 {
+        return MaBtmixResult.{
+            status = MaStatus.moe_router_collapse,
+            n_experts = n_experts,
+            top_k = top_k,
+            total_tokens = total_tokens,
+            max_expert_tokens = max_toks,
+            max_load_share = share,
+        };
+    }
+
+    // Select top-k distinct experts (lowest-index tie-break) + selected-only softmax.
+    for s: 0..<top_k {
+        best_e := -1;
+        best_v := 0.0;
+        for e: 0..<n_experts {
+            used := false;
+            for p: 0..<s {
+                if sel_indices_out[p] == e { used = true; }
+            }
+            if !used && (best_e < 0 || router_logits[e] > best_v) {
+                best_e = e;
+                best_v = router_logits[e];
+            }
+        }
+        sel_indices_out[s] = best_e;
+        sel_weights_out[s] = best_v;
+    }
+
+    max_l := sel_weights_out[0];
+    sum_w := 0.0;
+    for s: 0..<top_k {
+        sel_weights_out[s] = exp(sel_weights_out[s] - max_l);
+        sum_w = sum_w + sel_weights_out[s];
+    }
+    for s: 0..<top_k {
+        sel_weights_out[s] = sel_weights_out[s] / sum_w;
+    }
+    for j: 0..<expert_dim {
+        acc := 0.0;
+        for s: 0..<top_k {
+            acc = acc + sel_weights_out[s] * branch_ffn_packed[sel_indices_out[s] * expert_dim + j];
+        }
+        combined_out[j] = acc;
+    }
+
+    return MaBtmixResult.{
+        status = MaStatus.ok,
+        n_experts = n_experts,
+        top_k = top_k,
+        total_tokens = total_tokens,
+        max_expert_tokens = max_toks,
+        max_load_share = share,
+    };
+}
+
+// ============================================================================
+// #test & #forall verification (targeting 0 surviving mutants)
+// ============================================================================
+
+#test "ma_regmean_consolidate solves closed-form SPD Cholesky system and refuses non-SPD / ill-conditioned inputs" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+
+    // 1. 2-branch 2x3 non-diagonal SPD Gram system verified against exact normal equations H W^T = R!
+    w_br := [12] f64.[
+        1.5, -0.5,  2.0,
+       -1.0,  3.0,  0.25,
+        0.5,  2.5, -1.5,
+        2.0, -0.75, 1.25,
+    ];
+    g_br := [18] f64.[
+        4.0, 1.0, 0.5,
+        1.0, 3.0, 0.2,
+        0.5, 0.2, 2.5,
+        2.0, 0.4, 0.1,
+        0.4, 5.0, 0.8,
+        0.1, 0.8, 3.5,
+    ];
+    lam := [2] f64.[0.6, 0.4];
+    gamma := 1.0e-4;
+    scratch: [9] f64;
+    w_out: [6] f64;
+    rm := ma_regmean_consolidate(w_br[..], g_br[..], lam[..], 2, 3, gamma, MA_REGMEAN_DEFAULT_MAX_COND, scratch[..], w_out[..]);
+    #assert rm.status == MaStatus.ok && rm.n_branches == 2 && rm.d_out == 2 && rm.d_in == 3 && rm.cond_estimate > 1.0 && rm.cond_estimate < 10.0;
+
+    // Verify exact normal-equation residual ||(sum lambda_b G_b + gamma I) W_out^T - R||_max < 1e-12
+    for o: 0..<2 {
+        for i: 0..<3 {
+            lhs := 0.0;
+            for k: 0..<3 {
+                h_ik := ifx i == k then gamma else 0.0;
+                h_ik = h_ik + lam[0] * g_br[i * 3 + k] + lam[1] * g_br[9 + i * 3 + k];
+                lhs = lhs + h_ik * w_out[o * 3 + k];
+            }
+            rhs := 0.0;
+            for b: 0..<2 {
+                gw := 0.0;
+                for k: 0..<3 {
+                    gw = gw + g_br[b * 9 + i * 3 + k] * w_br[b * 6 + o * 3 + k];
+                }
+                rhs = rhs + lam[b] * (gw + (gamma / 1.0) * w_br[b * 6 + o * 3 + i]);
+            }
+            #assert bi_abs(lhs - rhs) < 1.0e-12;
+        }
+    }
+
+    // 2. Decreasing diagonal in H exercises min_diag update on i > 0; increasing diagonal exercises max_diag update on i > 0!
+    g_dec := [4] f64.[100.0, 0.0, 0.0, 1.0];
+    g_inc := [4] f64.[1.0, 0.0, 0.0, 100.0];
+    w_1x2 := [2] f64.[2.0, -3.0];
+    lam1 := [1] f64.[1.0];
+    sc4: [4] f64;
+    wo2: [2] f64;
+    rm_dec := ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, MA_REGMEAN_MIN_GAMMA, 200.0, sc4[..], wo2[..]);
+    rm_inc := ma_regmean_consolidate(w_1x2[..], g_inc[..], lam1[..], 1, 2, MA_REGMEAN_MIN_GAMMA, 200.0, sc4[..], wo2[..]);
+    #assert rm_dec.status == MaStatus.ok && bi_abs(rm_dec.cond_estimate - 100.0) < 1.0e-5;
+    #assert rm_inc.status == MaStatus.ok && bi_abs(rm_inc.cond_estimate - 100.0) < 1.0e-5;
+
+    // Exact gamma boundaries (1e-8 and 1e6), PSD rank-deficient G_b == 0, and exact max_cond boundary!
+    g_zero := [4] f64.[0.0, 0.0, 0.0, 0.0];
+    rm_gmax := ma_regmean_consolidate(w_1x2[..], g_zero[..], lam1[..], 1, 2, MA_REGMEAN_MAX_GAMMA, 1.0001, sc4[..], wo2[..]);
+    #assert rm_gmax.status == MaStatus.ok && bi_abs(wo2[0] - 2.0) < 1.0e-12 && bi_abs(wo2[1] - (-3.0)) < 1.0e-12;
+
+    g_cond := [4] f64.[99.0, 0.0, 0.0, 0.0]; // with gamma = 1.0 -> diag(100, 1) -> cond_estimate == 100.0 exactly!
+    #assert ma_regmean_consolidate(w_1x2[..], g_cond[..], lam1[..], 1, 2, 1.0, 100.0, sc4[..], wo2[..]).status == MaStatus.ok;
+    wo_guard := [2] f64.[77.0, 88.0];
+    rm_ill := ma_regmean_consolidate(w_1x2[..], g_cond[..], lam1[..], 1, 2, 1.0, 99.9, sc4[..], wo_guard[..]);
+    #assert rm_ill.status == MaStatus.ill_conditioned && bi_abs(rm_ill.cond_estimate - 100.0) < 1.0e-12;
+    #assert wo_guard[0] == 77.0 && wo_guard[1] == 88.0;
+
+    // 2b. Exact d_in == 1 boundary on ma_regmean_consolidate
+    w_1x1 := [1] f64.[3.5];
+    g_1x1 := [1] f64.[2.0];
+    sc1: [1] f64;
+    wo1: [1] f64;
+    rm_1x1 := ma_regmean_consolidate(w_1x1[..], g_1x1[..], lam1[..], 1, 1, 1.0e-6, 1.0e8, sc1[..], wo1[..]);
+    #assert rm_1x1.status == MaStatus.ok && bi_abs(wo1[0] - 3.5) < 1.0e-12;
+
+    // 3. Non-SPD refusals: negative diagonal, asymmetric G_b (at r=0,c=1 and r=1,c=2), exact Schur pivot s == 0, and s < 0!
+    g_neg_d := [4] f64.[1.0, 0.0, 0.0, -0.01];
+    #assert ma_regmean_consolidate(w_1x2[..], g_neg_d[..], lam1[..], 1, 2, 1.0, 1.0e8, sc4[..], wo_guard[..]).status == MaStatus.not_spd;
+    g_asym_ok := [4] f64.[2.0, 1.0e-7, 0.0, 2.0];
+    #assert ma_regmean_consolidate(w_1x2[..], g_asym_ok[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.ok;
+    g_asym_bad := [4] f64.[2.0, 2.0e-7, 0.0, 2.0];
+    #assert ma_regmean_consolidate(w_1x2[..], g_asym_bad[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo_guard[..]).status == MaStatus.not_spd;
+    // 3x3 asymmetry strictly at (r=1, c=2) vs (c=2, r=1)
+    g_asym_3x3 := [9] f64.[
+        2.0, 0.0, 0.0,
+        0.0, 2.0, 5.0e-7,
+        0.0, 0.0, 2.0,
+    ];
+    w_1x3 := [3] f64.[1.0, 2.0, 3.0];
+    sc9_t: [9] f64;
+    wo3_t: [3] f64;
+    #assert ma_regmean_consolidate(w_1x3[..], g_asym_3x3[..], lam1[..], 1, 3, 1.0e-6, 1.0e8, sc9_t[..], wo3_t[..]).status == MaStatus.not_spd;
+    // Exact Schur complement s == 0.0: G = [[3, 4], [4, 3]] + 1.0 * I = [[4, 4], [4, 4]] -> s = 4 - 2*2 == 0.0 -> not_spd!
+    g_schur_zero := [4] f64.[3.0, 4.0, 4.0, 3.0];
+    #assert ma_regmean_consolidate(w_1x2[..], g_schur_zero[..], lam1[..], 1, 2, 1.0, 1.0e8, sc4[..], wo_guard[..]).status == MaStatus.not_spd;
+    g_indef := [4] f64.[1.0, 2.0, 2.0, 1.0]; // positive diag & symmetric, but det((1+1e-6)^2 - 4) < 0 -> Schur pivot < 0!
+    #assert ma_regmean_consolidate(w_1x2[..], g_indef[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo_guard[..]).status == MaStatus.not_spd;
+    #assert wo_guard[0] == 77.0 && wo_guard[1] == 88.0;
+
+    // 4. Invalid inputs, shapes, and capacities
+    empty_f: [1] f64;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 0.99e-8, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 1.01e6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, nan, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, nan, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], empty_f[0..<0], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.shape;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 0, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.shape;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 0, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.shape;
+    #assert ma_regmean_consolidate(w_1x2[0..<1], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.capacity;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[0..<3], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.capacity;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[0..<3], wo2[..]).status == MaStatus.capacity;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[0..<1]).status == MaStatus.capacity;
+    lam_z := [1] f64.[0.0];
+    lam_01 := [2] f64.[0.0, 1.0];
+    lam_nan := [1] f64.[nan];
+    lam_inf := [1] f64.[inf];
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam_z[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_br[0..<4], g_br[0..<8], lam_01[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam_nan[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_1x2[..], g_dec[..], lam_inf[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    w_bad0 := w_1x2; w_bad0[0] = nan;
+    #assert ma_regmean_consolidate(w_bad0[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo_guard[..]).status == MaStatus.invalid_input;
+    #assert wo_guard[0] == 77.0 && wo_guard[1] == 88.0;
+    w_bad := w_1x2; w_bad[1] = inf;
+    #assert ma_regmean_consolidate(w_bad[..], g_dec[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    g_bad0 := g_dec; g_bad0[0] = -inf;
+    #assert ma_regmean_consolidate(w_1x2[..], g_bad0[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+    g_bad := g_dec; g_bad[3] = nan;
+    #assert ma_regmean_consolidate(w_1x2[..], g_bad[..], lam1[..], 1, 2, 1.0e-6, 1.0e8, sc4[..], wo2[..]).status == MaStatus.invalid_input;
+}
+
+#forall "ma_regmean_consolidate preserves exact base weight identity W_merged == W_0 within 1e-11 when W_b == W_0 for all branches" v0: -4..<5, v1: -4..<5, l_idx: 1..<4 {
+    w0 := [6] f64.[
+        cast(f64)v0 * 0.75, cast(f64)v1 * (-0.5), 1.25,
+       -0.8,                cast(f64)(v0 + v1) * 0.3, -2.1,
+    ];
+    // 3 branches with identical W_b == W_0 but distinct anisotropic correlated SPD Gram matrices & lambdas!
+    w_all: [18] f64;
+    for b: 0..<3 {
+        for i: 0..<6 { w_all[b * 6 + i] = w0[i]; }
+    }
+    g_all := [27] f64.[
+        5.0, 1.2, 0.3,   1.2, 4.0, 0.5,   0.3, 0.5, 2.0,
+        2.0, -0.6, 0.4, -0.6, 6.0, 0.7,   0.4, 0.7, 3.0,
+        3.5, 0.2, -0.5,  0.2, 2.5, 0.1,  -0.5, 0.1, 4.5,
+    ];
+    lams := [3] f64.[cast(f64)l_idx * 0.5, 0.7, 1.3];
+    sc9: [9] f64;
+    w_merged: [6] f64;
+    res := ma_regmean_consolidate(
+        w_all[..], g_all[..], lams[..], 2, 3, 1.0e-5, MA_REGMEAN_DEFAULT_MAX_COND, sc9[..], w_merged[..]
+    );
+    #assert res.status == MaStatus.ok && res.n_branches == 3;
+    for i: 0..<6 {
+        #assert bi_abs(w_merged[i] - w0[i]) <= 1.0e-11;
+    }
+}
+
+#test "ma_btmix_assemble_experts upcycles sparse top-k FFN specialists and enforces <= 90% router-collapse guard" {
+    nan := 0.0 / 0.0;
+
+    // 1. Dense-clone init equivalence: 4 identical specialist branches reproduce dense FFN output for any top-k & logits!
+    ffn_clone := [12] f64.[
+        1.5, -2.0, 0.75,
+        1.5, -2.0, 0.75,
+        1.5, -2.0, 0.75,
+        1.5, -2.0, 0.75,
+    ];
+    logits4 := [4] f64.[0.2, 1.9, -0.4, 1.9]; // tie between expert 1 and expert 3 -> lowest-index tie-break picks [1, 3]!
+    toks_ok := [4] int.[10, 90, 0, 0];        // exact 90/100 == 90% boundary passes!
+    s_idx: [4] int;
+    s_w: [4] f64;
+    comb: [3] f64;
+    bt_eq := ma_btmix_assemble_experts(4, 2, 3, ffn_clone[..], logits4[..], toks_ok[..], s_idx[..], s_w[..], comb[..]);
+    #assert bt_eq.status == MaStatus.ok && bt_eq.n_experts == 4 && bt_eq.top_k == 2 &&
+            bt_eq.total_tokens == 100 && bt_eq.max_expert_tokens == 90 && bi_abs(bt_eq.max_load_share - 0.90) < 1.0e-12;
+    #assert s_idx[0] == 1 && s_idx[1] == 3 && bi_abs(s_w[0] - 0.5) < 1.0e-12 && bi_abs(s_w[1] - 0.5) < 1.0e-12;
+    #assert bi_abs(comb[0] - 1.5) < 1.0e-12 && bi_abs(comb[1] - (-2.0)) < 1.0e-12 && bi_abs(comb[2] - 0.75) < 1.0e-12;
+
+    // 2. Distinct specialist branches with negative logits + 3-expert top-2 weighted combination
+    ffn_div := [6] f64.[
+        2.0, 0.0,
+        0.0, 4.0,
+        6.0, 8.0,
+    ];
+    logits3 := [3] f64.[-3.0, -1.0, -2.0]; // selects expert 1 (-1.0) and expert 2 (-2.0)
+    toks3 := [3] int.[20, 45, 35];
+    bt_div := ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks3[..], s_idx[..], s_w[..], comb[..]);
+    w1_want := 1.0 / (1.0 + exp(-1.0));
+    w2_want := exp(-1.0) / (1.0 + exp(-1.0));
+    #assert bt_div.status == MaStatus.ok && s_idx[0] == 1 && s_idx[1] == 2;
+    #assert bi_abs(comb[0] - 6.0 * w2_want) < 1.0e-12 && bi_abs(comb[1] - (4.0 * w1_want + 8.0 * w2_want)) < 1.0e-12;
+
+    // 2b. Expert 0 strictly highest + large-magnitude shifted softmax stability (600.0 vs 599.0 overflows exp(x + max_l)!)
+    logits_big0 := [3] f64.[600.0, 599.0, -10.0];
+    bt_big0 := ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits_big0[..], toks3[..], s_idx[..], s_w[..], comb[..]);
+    #assert bt_big0.status == MaStatus.ok && s_idx[0] == 0 && s_idx[1] == 1;
+    #assert bi_abs(comb[0] - 2.0 * w1_want) < 1.0e-12 && bi_abs(comb[1] - 4.0 * w2_want) < 1.0e-12;
+
+    // 3. Router collapse (> 90%, e.g. 91/100 and total_tokens == 1 -> [1, 0]) refuses without mutating combined_out!
+    toks_col := [4] int.[5, 91, 2, 2];
+    comb_guard := [3] f64.[11.0, 22.0, 33.0];
+    toks_one := [2] int.[1, 0];
+    #assert ma_btmix_assemble_experts(2, 1, 2, ffn_div[0..<4], logits_big0[0..<2], toks_one[..], s_idx[..], s_w[..], comb_guard[..]).status == MaStatus.moe_router_collapse;
+    bt_col := ma_btmix_assemble_experts(4, 2, 3, ffn_clone[..], logits4[..], toks_col[..], s_idx[..], s_w[..], comb_guard[..]);
+    #assert bt_col.status == MaStatus.moe_router_collapse && bt_col.total_tokens == 100 &&
+            bt_col.max_expert_tokens == 91 && bi_abs(bt_col.max_load_share - 0.91) < 1.0e-12;
+    #assert comb_guard[0] == 11.0 && comb_guard[1] == 22.0 && comb_guard[2] == 33.0;
+
+    // 4. Boundary & error checks: n_experts == 2, n_experts == 64, top_k == 1, top_k == n_experts, shape/capacity/NaN/counts
+    ffn64: [64] f64;
+    log64: [64] f64;
+    tok64: [64] int;
+    idx64: [64] int;
+    w64:   [64] f64;
+    out1:  [1] f64;
+    for e: 0..<64 { ffn64[e] = 1.0; tok64[e] = 1; }
+    #assert ma_btmix_assemble_experts(64, 64, 1, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.ok;
+    #assert ma_btmix_assemble_experts(2, 1, 1, ffn64[0..<2], log64[0..<2], tok64[0..<2], idx64[0..<1], w64[0..<1], out1[..]).status == MaStatus.ok;
+
+    #assert ma_btmix_assemble_experts(1, 1, 1, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.shape;
+    #assert ma_btmix_assemble_experts(65, 1, 1, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.shape;
+    #assert ma_btmix_assemble_experts(2, 0, 1, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.shape;
+    #assert ma_btmix_assemble_experts(2, 3, 1, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.shape;
+    #assert ma_btmix_assemble_experts(2, 1, 0, ffn64[..], log64[..], tok64[..], idx64[..], w64[..], out1[..]).status == MaStatus.shape;
+
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[0..<5], logits3[..], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.capacity;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[0..<2], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.capacity;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks3[0..<2], s_idx[..], s_w[..], comb[..]).status == MaStatus.capacity;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks3[..], s_idx[0..<1], s_w[..], comb[..]).status == MaStatus.capacity;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks3[..], s_idx[..], s_w[0..<1], comb[..]).status == MaStatus.capacity;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks3[..], s_idx[..], s_w[..], comb[0..<1]).status == MaStatus.capacity;
+
+    log_nan0 := logits3; log_nan0[0] = nan;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], log_nan0[..], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+    log_nan := logits3; log_nan[2] = nan;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], log_nan[..], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+    ffn_nan0 := ffn_div; ffn_nan0[0] = nan;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_nan0[..], logits3[..], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+    ffn_nan := ffn_div; ffn_nan[5] = nan;
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_nan[..], logits3[..], toks3[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+    toks_neg := [3] int.[10, -1, 10];
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks_neg[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+    toks_zero := [3] int.[0, 0, 0];
+    #assert ma_btmix_assemble_experts(3, 2, 2, ffn_div[..], logits3[..], toks_zero[..], s_idx[..], s_w[..], comb[..]).status == MaStatus.invalid_input;
+}
+
+#test "Gate 2 Challenger regressions: off-diagonal kappa_1(H), <= 1e-7 asymmetry W_0 identity, RegMean Inf/NaN, and BTMiX s64 overflow (MM-02)" {
+    // Challenger Bug 3A: Off-diagonal ill-conditioned PSD G = [[1, 1e4], [1e4, 1e8]] + 1e-8 I (true kappa ~ 1e16 >> 2.0)
+    w_3a := [2] f64.[1.0, -1.0];
+    g_3a := [4] f64.[1.0, 1.0e4, 1.0e4, 1.0e8];
+    lam1 := [1] f64.[1.0];
+    sc4: [4] f64;
+    wo2 := [2] f64.[55.0, 66.0];
+    rm_3a := ma_regmean_consolidate(w_3a[..], g_3a[..], lam1[..], 1, 2, 1.0e-8, 2.0, sc4[..], wo2[..]);
+    #assert rm_3a.status == MaStatus.ill_conditioned && rm_3a.cond_estimate > 1.0e15 && wo2[0] == 55.0;
+
+    // Challenger Bug 3B: Identical branches W_0 = W_1 = [1, 1] on rank-1 x = [1, 1e7 + 0.3] refuses as ill_conditioned (> 1e8)
+    w_3b := [4] f64.[1.0, 1.0, 1.0, 1.0];
+    m_val := 1.0e7 + 0.3;
+    g_3b := [8] f64.[1.0, m_val, m_val, m_val * m_val,  1.0, m_val, m_val, m_val * m_val];
+    lam2 := [2] f64.[0.5, 0.5];
+    rm_3b := ma_regmean_consolidate(w_3b[..], g_3b[..], lam2[..], 1, 2, 1.0e-8, MA_REGMEAN_DEFAULT_MAX_COND, sc4[..], wo2[..]);
+    #assert rm_3b.status == MaStatus.ill_conditioned && rm_3b.cond_estimate > MA_REGMEAN_DEFAULT_MAX_COND;
+
+    // Also test 3x3 correlated inverse (exercises inner k loop in M = L^{-1} on j=0, i=2, k=1!)
+    g_3x3_corr := [9] f64.[
+        4.0, 2.0, 1.0,
+        2.0, 5.0, 2.0,
+        1.0, 2.0, 6.0,
+    ];
+    w_3x3_0 := [3] f64.[1.0, -2.0, 3.0];
+    sc9: [9] f64;
+    wo3: [3] f64;
+    // Exact H = [[4, 2, 1], [2, 5, 2], [1, 2, 6]]: ||H||_1 = max(7, 9, 9) = 9.0.
+    // det(H) = 4*(30-4) - 2*(12-2) + 1*(4-5) = 104 - 20 - 1 = 83.
+    // Cofactors of col 0: C00 = 26, C10 = -10, C20 = -1 -> sum |H^{-1}_{:,0}| = 37/83;
+    // col 1: C01 = -10, C11 = 23, C21 = -6 -> sum = 39/83;
+    // col 2: C02 = -1, C12 = -6, C22 = 16 -> sum = 23/83.
+    // Exact ||H^{-1}||_1 = 39/83 => exact kappa_1(H) = 9 * 39 / 83 = 351.0 / 83.0!
+    rm_3c := ma_regmean_consolidate(w_3x3_0[..], g_3x3_corr[..], lam1[..], 1, 3, MA_REGMEAN_MIN_GAMMA, 100.0, sc9[..], wo3[..]);
+    #assert rm_3c.status == MaStatus.ok && bi_abs(rm_3c.cond_estimate - (351.0 / 83.0)) < 1.0e-6;
+
+    // Challenger Bug 4: Admitted <= 1e-7 Gram asymmetry preserves exact W_merged == W_0 within 1e-11!
+    w_4 := [2] f64.[1.0, 1.0];
+    g_4 := [4] f64.[1.0e-7, 5.0e-8, -5.0e-8, 1.0e-7];
+    wo_4: [2] f64;
+    rm_4 := ma_regmean_consolidate(w_4[..], g_4[..], lam1[..], 1, 2, 1.0e-8, MA_REGMEAN_DEFAULT_MAX_COND, sc4[..], wo_4[..]);
+    #assert rm_4.status == MaStatus.ok && bi_abs(wo_4[0] - 1.0) <= 1.0e-11 && bi_abs(wo_4[1] - 1.0) <= 1.0e-11;
+    // Also check distinct W_b with <= 1e-7 asymmetry matches symmetrized normal equations!
+    w_4d := [4] f64.[1.0, 3.0,  -2.0, 5.0];
+    g_4d := [8] f64.[2.0, 5.0e-8, -5.0e-8, 3.0,   4.0, -4.0e-8, 4.0e-8, 2.0];
+    rm_4d := ma_regmean_consolidate(w_4d[..], g_4d[..], lam2[..], 1, 2, 1.0e-6, MA_REGMEAN_DEFAULT_MAX_COND, sc4[..], wo_4[..]);
+    #assert rm_4d.status == MaStatus.ok && bi_abs(wo_4[0] - (-3.0 + 1.0e-6 * (-0.5)) / (3.0 + 1.0e-6)) < 1.0e-12;
+
+    // Challenger Bug 5A: Finite overflow in H, lambda_sum, cond_est, and w_merged_out fails closed!
+    w_5a := [1] f64.[1.0];
+    g_5a := [1] f64.[1.0e308];
+    lam_5a := [1] f64.[2.0];
+    sc1: [1] f64;
+    wo1 := [1] f64.[42.0];
+    #assert ma_regmean_consolidate(w_5a[..], g_5a[..], lam_5a[..], 1, 1, 1.0, MA_REGMEAN_DEFAULT_MAX_COND, sc1[..], wo1[..]).status == MaStatus.invalid_input;
+    #assert wo1[0] == 42.0;
+    // lambda_sum overflow (two lambdas of 1e308)
+    lam_ovf := [2] f64.[1.0e308, 1.0e308];
+    w_2x1 := [2] f64.[1.0, 1.0];
+    g_2x1 := [2] f64.[1.0, 1.0];
+    #assert ma_regmean_consolidate(w_2x1[..], g_2x1[..], lam_ovf[..], 1, 1, 1.0, MA_REGMEAN_DEFAULT_MAX_COND, sc1[..], wo1[..]).status == MaStatus.invalid_input;
+    // cond_est overflow (+Inf) -> ill_conditioned
+    g_cond_inf := [4] f64.[1.0e200, 0.0, 0.0, 0.0];
+    lam_tiny := [1] f64.[1.0e100]; // H = diag(1e300, 1e-8) -> h_norm1 = 1e300, h_inv_norm1 = 1e8 -> cond_est = +Inf!
+    #assert ma_regmean_consolidate(w_4[..], g_cond_inf[..], lam_tiny[..], 1, 2, 1.0e-8, 1.0e300, sc4[..], wo2[..]).status == MaStatus.ill_conditioned;
+    // RHS gw overflow when H is finite (w = [1e308], g = [10.0], lam = [1.0]) -> invalid_input (Check index 0 and index 1)
+    w_rhs_ovf0 := [2] f64.[1.0e308, 1.0];
+    w_rhs_ovf1 := [2] f64.[1.0, 1.0e308];
+    g_ten := [1] f64.[10.0];
+    wo2_out: [2] f64;
+    #assert ma_regmean_consolidate(w_rhs_ovf0[..], g_ten[..], lam1[..], 2, 1, 1.0, 1.0e8, sc1[..], wo2_out[..]).status == MaStatus.invalid_input;
+    #assert ma_regmean_consolidate(w_rhs_ovf1[..], g_ten[..], lam1[..], 2, 1, 1.0, 1.0e8, sc1[..], wo2_out[..]).status == MaStatus.invalid_input;
+
+    // Challenger Bug 5B: BTMiX s64 overflow on [10^18, 1] and total_tokens > INT64_MAX!
+    ffn2 := [2] f64.[1.0, 2.0];
+    log2 := [2] f64.[0.5, -0.5];
+    sidx1: [1] int;
+    sw1: [1] f64;
+    comb1 := [1] f64.[99.0];
+    cnt_5b := [2] int.[1000000000000000000, 1];
+    res_5b := ma_btmix_assemble_experts(2, 1, 1, ffn2[..], log2[..], cnt_5b[..], sidx1[..], sw1[..], comb1[..]);
+    #assert res_5b.status == MaStatus.moe_router_collapse && comb1[0] == 99.0;
+
+    // Exact 9/10 (ok) vs 10/11 (moe_router_collapse) and exact total_tokens == MA_INT64_MAX vs +1 overflow!
+    cnt_9_1 := [2] int.[9, 1];
+    cnt_10_1 := [2] int.[10, 1];
+    #assert ma_btmix_assemble_experts(2, 1, 1, ffn2[..], log2[..], cnt_9_1[..], sidx1[..], sw1[..], comb1[..]).status == MaStatus.ok;
+    #assert ma_btmix_assemble_experts(2, 1, 1, ffn2[..], log2[..], cnt_10_1[..], sidx1[..], sw1[..], comb1[..]).status == MaStatus.moe_router_collapse;
+    half_max := MA_INT64_MAX / 2;
+    cnt_max_ok := [2] int.[half_max, MA_INT64_MAX - half_max];
+    cnt_max_ovf := [2] int.[half_max + 1, MA_INT64_MAX - half_max];
+    #assert ma_btmix_assemble_experts(2, 1, 1, ffn2[..], log2[..], cnt_max_ok[..], sidx1[..], sw1[..], comb1[..]).status == MaStatus.ok;
+    #assert ma_btmix_assemble_experts(2, 1, 1, ffn2[..], log2[..], cnt_max_ovf[..], sidx1[..], sw1[..], comb1[..]).status == MaStatus.invalid_input;
+
+    // Challenger Round-2 regression: 44x44 Wilkinson-style SPD matrix where L_{i,i}=1, L_{i,i-1}=-2^25 (i=1..42),
+    // L_{43,41}=+1, L_{43,42}=-1 overflows M=L^{-1} to M[41,0]=+Inf, M[42,0]=+Inf, M[43,0]=NaN (poisoning inv_col=NaN
+    // across all 44 columns). Must fail closed with MaStatus.ill_conditioned (+Inf cond_estimate) without touching output!
+    l44: [1936] f64;
+    for i: 0..<44 { l44[i * 44 + i] = 1.0; }
+    for i: 1..<43 { l44[i * 44 + (i - 1)] = -33554432.0; }
+    l44[43 * 44 + 41] = 1.0;
+    l44[43 * 44 + 42] = -1.0;
+    g44: [1936] f64;
+    for r: 0..<44 {
+        for c: 0..<44 {
+            acc := ifx r == c then -1.0 else 0.0;
+            k_lim := ifx r < c then r + 1 else c + 1;
+            for k: 0..<k_lim {
+                acc = acc + l44[r * 44 + k] * l44[c * 44 + k];
+            }
+            g44[r * 44 + c] = acc;
+        }
+    }
+    w44: [44] f64;
+    wo44: [44] f64;
+    for i: 0..<44 { w44[i] = 1.0; wo44[i] = 77.0; }
+    sc44: [1936] f64;
+    rm44 := ma_regmean_consolidate(w44[..], g44[..], lam1[..], 1, 44, 1.0, MA_REGMEAN_DEFAULT_MAX_COND, sc44[..], wo44[..]);
+    #assert rm44.status == MaStatus.ill_conditioned && rm44.n_branches == 1 && rm44.d_out == 1 && rm44.d_in == 44;
+    #assert !bi_f64_finite(rm44.cond_estimate) && rm44.cond_estimate > 0.0 && wo44[0] == 77.0 && wo44[43] == 77.0;
+}

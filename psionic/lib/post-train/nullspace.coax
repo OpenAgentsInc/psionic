@@ -38,6 +38,10 @@ NS_DILOCO_VAR_KEEP     :: 0.88;
 NS_DILOCO_VAR_KEEP_BPS :: 8800;
 NS_DILOCO_MAX_RESID    :: 1.0e-7;
 NS_DILOCO_SITES_40L    :: 80;
+NS_DEFAULT_MAX_CROSS_TALK :: 0.02;
+NS_CROSS_TALK_EPS         :: 1.0e-12;
+NS_MAX_STACK_MODULES      :: 8;
+NS_MGS_RANK_TOL           :: 1.0e-9;
 
 NullspaceStatus :: enum u8 {
     ok;
@@ -49,6 +53,7 @@ NullspaceStatus :: enum u8 {
     basis_not_orthonormal;
     residual_exceeded;
     target_forbidden;
+    cross_talk_exceeded;
 }
 
 NullspaceSiteGroup :: enum u8 {
@@ -79,8 +84,36 @@ NullspaceComposeResult :: struct {
     ortho_err:         f64;
 }
 
+NullspaceBasisExtractResult :: struct {
+    status:    NullspaceStatus;
+    rank_out:  int;
+    ortho_err: f64;
+}
+
+NullspaceMutualResult :: struct {
+    status:            NullspaceStatus;
+    total_basis_cols:  int;
+    benign_resid_frob: f64;
+    total_resid_frob:  f64;
+    max_cross_talk:    f64;
+    ortho_err:         f64;
+}
+
+NullspaceKStackResult :: struct {
+    status:            NullspaceStatus;
+    k_modules:         int;
+    fused_rank:        int;
+    benign_resid_frob: f64;
+    max_cross_talk:    f64;
+    ortho_err:         f64;
+}
+
 ns_is_finite :: (x: f64) -> bool #effects(all) {
     return x == x && x > -1.0e300 && x < 1.0e300;
+}
+
+ns_nonneg_finite :: (sq: f64) -> bool #effects(all) {
+    return bi_f64_finite(sq) && sq >= 0.0;
 }
 
 ns_is_lower_hex_64 :: (s: string) -> bool #effects(all) {
@@ -426,6 +459,459 @@ ns_verify_80_site_summary :: (
         return NullspaceStatus.residual_exceeded;
     }
     return NullspaceStatus.ok;
+}
+
+// ---- 8. K-Module Mutual Null-Space Orthogonality & Cross-Talk Gate (MM-02, psionic#1297) ----
+
+// Exact Frobenius orthonormality error ||B^T B - I_cols||_F for row-major [d_in, cols].
+ns_basis_ortho_frob_err :: (basis: [] const f64, d_in: int, cols: int) -> f64 #effects(all) {
+    sq_sum := 0.0;
+    for c1: 0..<cols {
+        for c2: 0..<cols {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot = dot + basis[d * cols + c1] * basis[d * cols + c2];
+            }
+            want := ifx c1 == c2 then 1.0 else 0.0;
+            diff := dot - want;
+            sq_sum = sq_sum + diff * diff;
+        }
+    }
+    if !ns_is_finite(sq_sum) {
+        return 1.0e300;
+    }
+    return sqrt(sq_sum);
+}
+
+// Squared Frobenius norm ||A_m B||_F^2 where A_m is [r_m, d_in] and B is [d_in, cols] row-major.
+ns_proj_frob_sq :: (
+    a_mat:  [] const f64,
+    a_off:  int,
+    r_m:    int,
+    d_in:   int,
+    basis:  [] const f64,
+    b_off:  int,
+    cols:   int
+) -> f64 #effects(all) {
+    sq_sum := 0.0;
+    for row: 0..<r_m {
+        r_base := a_off + row * d_in;
+        for c: 0..<cols {
+            acc := 0.0;
+            for d: 0..<d_in {
+                acc = acc + a_mat[r_base + d] * basis[b_off + d * cols + c]; // mutant: equivalent (negating all terms negates acc, leaving acc*acc identical)
+            }
+            sq_sum = sq_sum + acc * acc;
+        }
+    }
+    return sq_sum;
+}
+
+// Two-pass Modified Gram-Schmidt with re-orthogonalization appending candidate vector
+// cand[c_off + d * c_step] into row-major workspace q_mat [d_in, stride] at column k_cur.
+ns_mgs_try_append :: (
+    q_mat:  [] f64,
+    d_in:   int,
+    stride: int,
+    k_cur:  int,
+    cand:   [] const f64,
+    c_step: int,
+    c_off:  int
+) -> int #effects(all) {
+    for d: 0..<d_in {
+        q_mat[d * stride + k_cur] = cand[c_off + d * c_step];
+    }
+    for t: 0..<k_cur {
+        alpha := 0.0;
+        for d: 0..<d_in {
+            alpha = alpha + q_mat[d * stride + t] * q_mat[d * stride + k_cur];
+        }
+        for d: 0..<d_in {
+            q_mat[d * stride + k_cur] = q_mat[d * stride + k_cur] - alpha * q_mat[d * stride + t];
+        }
+    }
+    for t: 0..<k_cur {
+        alpha := 0.0;
+        for d: 0..<d_in {
+            alpha = alpha + q_mat[d * stride + t] * q_mat[d * stride + k_cur];
+        }
+        for d: 0..<d_in {
+            q_mat[d * stride + k_cur] = q_mat[d * stride + k_cur] - alpha * q_mat[d * stride + t];
+        }
+    }
+    norm_sq := 0.0;
+    for d: 0..<d_in {
+        v := q_mat[d * stride + k_cur];
+        norm_sq = norm_sq + v * v;
+    }
+    norm := sqrt(norm_sq);
+    if norm <= NS_MGS_RANK_TOL {
+        return k_cur;
+    }
+    inv_norm := 1.0 / norm;
+    for d: 0..<d_in {
+        q_mat[d * stride + k_cur] = q_mat[d * stride + k_cur] * inv_norm;
+    }
+    return k_cur + 1;
+}
+
+// Extract compact orthonormal right-singular/input basis V_m [d_in, rank_out] row-major
+// spanning rowspan(A_m) via two-pass Modified Gram-Schmidt with re-orthogonalization.
+ns_extract_input_basis :: (
+    a_mat: [] const f64,
+    r_m:   int,
+    d_in:  int,
+    v_out: [] f64
+) -> NullspaceBasisExtractResult #export_c #effects(all) {
+    if r_m < 1 || r_m > BI_MAX_RANK || r_m > d_in {
+        return NullspaceBasisExtractResult.{status = NullspaceStatus.shape};
+    }
+    if a_mat.count < r_m * d_in || v_out.count < d_in * r_m {
+        return NullspaceBasisExtractResult.{status = NullspaceStatus.capacity};
+    }
+    a_sq_check := 0.0;
+    for i: 0..<(r_m * d_in) {
+        v := a_mat[i];
+        a_sq_check = a_sq_check + v * v;
+    }
+    if !ns_nonneg_finite(a_sq_check) {
+        return NullspaceBasisExtractResult.{status = NullspaceStatus.invalid_input};
+    }
+    k_tot := 0;
+    for row: 0..<r_m {
+        k_tot = ns_mgs_try_append(v_out, d_in, r_m, k_tot, a_mat, 1, row * d_in);
+    }
+    for d: 1..<d_in {
+        for c: 0..<k_tot {
+            v_out[d * k_tot + c] = v_out[d * r_m + c];
+        }
+    }
+    o_err := ns_basis_ortho_frob_err(v_out, d_in, k_tot);
+    return NullspaceBasisExtractResult.{
+        status = NullspaceStatus.ok,
+        rank_out = k_tot,
+        ortho_err = o_err,
+    };
+}
+
+// Construct U_total^(m) = orth(U_benign U_{j != m} V_j) via deterministic two-pass MGS
+// with re-orthogonalization (verifying ||U_benign^T U_benign - I||_F <= ortho_tol and
+// ||V_j^T V_j - I||_F <= ortho_tol), project A_m <- A_m - (A_m U_total^(m))(U_total^(m))^T,
+// and enforce ||A_m U_total^(m)||_F <= max_resid_frob.
+ns_project_mutual_nullspace :: (
+    a_io:           [] f64,
+    r_m:            int,
+    d_in:           int,
+    u_benign:       [] const f64,
+    k_benign:       int,
+    peer_v_packed:  [] const f64,
+    peer_ranks:     [] const int,
+    u_total_out:    [] f64,
+    ortho_tol:      f64,
+    max_resid_frob: f64
+) -> NullspaceMutualResult #export_c #effects(all) {
+    if !ns_is_finite(ortho_tol) || ortho_tol <= 0.0 ||
+       !ns_is_finite(max_resid_frob) || max_resid_frob <= 0.0 {
+        return NullspaceMutualResult.{status = NullspaceStatus.invalid_input};
+    }
+    n_peers := peer_ranks.count;
+    if r_m < 1 || r_m > BI_MAX_RANK ||
+       k_benign < 1 || k_benign > d_in || k_benign > BI_MAX_NULLSPACE_K ||
+       n_peers >= NS_MAX_STACK_MODULES {
+        return NullspaceMutualResult.{status = NullspaceStatus.shape};
+    }
+    peer_cols_sum := 0;
+    for j: 0..<n_peers {
+        rj := peer_ranks[j];
+        if rj < 0 || rj > BI_MAX_RANK || rj > d_in {
+            return NullspaceMutualResult.{status = NullspaceStatus.shape};
+        }
+        peer_cols_sum = peer_cols_sum + rj;
+    }
+    max_cols := k_benign + peer_cols_sum;
+    if a_io.count < r_m * d_in ||
+       u_benign.count < d_in * k_benign ||
+       peer_v_packed.count < d_in * peer_cols_sum ||
+       u_total_out.count < d_in * max_cols {
+        return NullspaceMutualResult.{status = NullspaceStatus.capacity};
+    }
+    a_in_sq := 0.0;
+    for i: 0..<(r_m * d_in) {
+        v := a_io[i];
+        a_in_sq = a_in_sq + v * v;
+    }
+    u_in_sq := 0.0;
+    for i: 0..<(d_in * k_benign) {
+        v := u_benign[i];
+        u_in_sq = u_in_sq + v * v;
+    }
+    p_in_sq := 0.0;
+    for i: 0..<(d_in * peer_cols_sum) {
+        v := peer_v_packed[i];
+        p_in_sq = p_in_sq + v * v;
+    }
+    if !ns_nonneg_finite(a_in_sq) ||
+       !ns_nonneg_finite(u_in_sq) ||
+       !ns_nonneg_finite(p_in_sq) {
+        return NullspaceMutualResult.{status = NullspaceStatus.invalid_input};
+    }
+
+    // Verify input basis orthonormality before mutating a_io or u_total_out.
+    max_in_ortho := ns_basis_ortho_frob_err(u_benign, d_in, k_benign);
+    v_off := 0;
+    for j: 0..<n_peers {
+        rj := peer_ranks[j];
+        vj_err := ns_basis_ortho_frob_err(peer_v_packed[v_off..<v_off + d_in * rj], d_in, rj);
+        if vj_err > max_in_ortho { max_in_ortho = vj_err; } // mutant: equivalent (equal error keeps identical max_in_ortho)
+        v_off = v_off + d_in * rj;
+    }
+    if max_in_ortho > ortho_tol {
+        return NullspaceMutualResult.{
+            status = NullspaceStatus.basis_not_orthonormal,
+            ortho_err = max_in_ortho,
+        };
+    }
+
+    // Two-pass MGS union over U_benign followed by V_0 .. V_{n_peers - 1}.
+    k_tot := 0;
+    for c: 0..<k_benign {
+        k_tot = ns_mgs_try_append(u_total_out, d_in, max_cols, k_tot, u_benign, k_benign, c);
+    }
+    v_off = 0;
+    for j: 0..<n_peers {
+        rj := peer_ranks[j];
+        for c: 0..<rj {
+            k_tot = ns_mgs_try_append(u_total_out, d_in, max_cols, k_tot, peer_v_packed, rj, v_off + c);
+        }
+        v_off = v_off + d_in * rj;
+    }
+    for d: 1..<d_in {
+        for c: 0..<k_tot {
+            u_total_out[d * k_tot + c] = u_total_out[d * max_cols + c];
+        }
+    }
+
+    // Two-pass projection A_m <- A_m - (A_m U_total^(m))(U_total^(m))^T across 0..<k_tot
+    // so adapters inside span(U_benign U V_peers) leave ~1e-28 dust without inflating cross-talk.
+    for row: 0..<r_m {
+        a_base := row * d_in;
+        for c: 0..<k_tot {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot = dot + a_io[a_base + d] * u_total_out[d * k_tot + c];
+            }
+            for d: 0..<d_in {
+                a_io[a_base + d] = a_io[a_base + d] - dot * u_total_out[d * k_tot + c];
+            }
+        }
+        for c: 0..<k_tot {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot = dot + a_io[a_base + d] * u_total_out[d * k_tot + c];
+            }
+            for d: 0..<d_in {
+                a_io[a_base + d] = a_io[a_base + d] - dot * u_total_out[d * k_tot + c];
+            }
+        }
+    }
+
+    u_tot_ortho := ns_basis_ortho_frob_err(u_total_out, d_in, k_tot);
+    tot_resid := sqrt(ns_proj_frob_sq(a_io, 0, r_m, d_in, u_total_out, 0, k_tot));
+    ben_resid := sqrt(ns_proj_frob_sq(a_io, 0, r_m, d_in, u_benign, 0, k_benign));
+
+    a_norm_sq := 0.0;
+    for i: 0..<(r_m * d_in) {
+        a_norm_sq = a_norm_sq + a_io[i] * a_io[i];
+    }
+    denom := sqrt(a_norm_sq) + NS_CROSS_TALK_EPS;
+    max_ct := 0.0;
+    v_off = 0;
+    for j: 0..<n_peers {
+        rj := peer_ranks[j];
+        proj_sq := ns_proj_frob_sq(a_io, 0, r_m, d_in, peer_v_packed, v_off, rj);
+        if !ns_is_finite(proj_sq) {
+            return NullspaceMutualResult.{status = NullspaceStatus.invalid_input};
+        }
+        ct_j := sqrt(proj_sq) / denom;
+        if ct_j > max_ct { max_ct = ct_j; } // mutant: equivalent (equal cross-talk keeps identical max_ct)
+        v_off = v_off + d_in * rj;
+    }
+
+    if tot_resid > max_resid_frob {
+        return NullspaceMutualResult.{
+            status = NullspaceStatus.residual_exceeded,
+            total_basis_cols = k_tot,
+            benign_resid_frob = ben_resid,
+            total_resid_frob = tot_resid,
+            max_cross_talk = max_ct,
+            ortho_err = u_tot_ortho,
+        };
+    }
+    return NullspaceMutualResult.{
+        status = NullspaceStatus.ok,
+        total_basis_cols = k_tot,
+        benign_resid_frob = ben_resid,
+        total_resid_frob = tot_resid,
+        max_cross_talk = max_ct,
+        ortho_err = u_tot_ortho,
+    };
+}
+
+// Verify K <= 8 stacked cartridges with order-independent pairwise cross-talk matrix
+// C_{m, m'} = ||A_m V_{m'}||_F / (||A_m||_F + 1e-12) <= max_cross_talk and fused benign
+// residual ||A_fused U_benign||_F <= max_resid_frob.
+ns_verify_k_stack :: (
+    a_packed:       [] const f64,
+    v_packed:       [] const f64,
+    ranks:          [] const int,
+    d_in:           int,
+    u_benign:       [] const f64,
+    k_benign:       int,
+    ortho_tol:      f64,
+    max_resid_frob: f64,
+    max_cross_talk: f64,
+    cross_talk_out: [] f64
+) -> NullspaceKStackResult #export_c #effects(all) {
+    if !ns_is_finite(ortho_tol) || ortho_tol <= 0.0 ||
+       !ns_is_finite(max_resid_frob) || max_resid_frob <= 0.0 ||
+       !ns_is_finite(max_cross_talk) || max_cross_talk < 0.0 {
+        return NullspaceKStackResult.{status = NullspaceStatus.invalid_input};
+    }
+    k_mod := ranks.count;
+    if k_mod < 1 || k_mod > NS_MAX_STACK_MODULES ||
+       k_benign < 1 || k_benign > d_in || k_benign > BI_MAX_NULLSPACE_K {
+        return NullspaceKStackResult.{status = NullspaceStatus.shape};
+    }
+    fused_rank := 0;
+    a_offs: [NS_MAX_STACK_MODULES] int;
+    v_offs: [NS_MAX_STACK_MODULES] int;
+    for m: 0..<k_mod {
+        rm := ranks[m];
+        if rm < 1 || rm > BI_MAX_RANK || rm > d_in {
+            return NullspaceKStackResult.{status = NullspaceStatus.shape};
+        }
+        a_offs[m] = fused_rank * d_in;
+        v_offs[m] = d_in * fused_rank;
+        fused_rank = fused_rank + rm;
+    }
+    total_elems := fused_rank * d_in;
+    if a_packed.count < total_elems ||
+       v_packed.count < total_elems ||
+       u_benign.count < d_in * k_benign ||
+       cross_talk_out.count < k_mod * k_mod {
+        return NullspaceKStackResult.{status = NullspaceStatus.capacity};
+    }
+    a_all_sq := 0.0;
+    v_all_sq := 0.0;
+    for i: 0..<total_elems {
+        av := a_packed[i];
+        vv := v_packed[i];
+        a_all_sq = a_all_sq + av * av;
+        v_all_sq = v_all_sq + vv * vv;
+    }
+    u_all_sq := 0.0;
+    for i: 0..<(d_in * k_benign) {
+        uv := u_benign[i];
+        u_all_sq = u_all_sq + uv * uv;
+    }
+    if !ns_nonneg_finite(a_all_sq) ||
+       !ns_nonneg_finite(v_all_sq) ||
+       !ns_nonneg_finite(u_all_sq) {
+        return NullspaceKStackResult.{status = NullspaceStatus.invalid_input};
+    }
+
+    max_ortho := ns_basis_ortho_frob_err(u_benign, d_in, k_benign);
+    for m: 0..<k_mod {
+        rm := ranks[m];
+        vo := v_offs[m];
+        vm_err := ns_basis_ortho_frob_err(v_packed[vo..<vo + d_in * rm], d_in, rm);
+        if vm_err > max_ortho { max_ortho = vm_err; } // mutant: equivalent (equal error keeps identical max_ortho)
+    }
+    if max_ortho > ortho_tol {
+        return NullspaceKStackResult.{
+            status = NullspaceStatus.basis_not_orthonormal,
+            k_modules = k_mod,
+            fused_rank = fused_rank,
+            ortho_err = max_ortho,
+        };
+    }
+
+    max_ct := 0.0;
+    mod_resid_sq: [NS_MAX_STACK_MODULES] f64;
+    for m: 0..<k_mod {
+        rm := ranks[m];
+        ao := a_offs[m];
+        a_norm_sq := 0.0;
+        for i: 0..<(rm * d_in) {
+            v := a_packed[ao + i];
+            a_norm_sq = a_norm_sq + v * v;
+        }
+        denom := sqrt(a_norm_sq) + NS_CROSS_TALK_EPS;
+        for mp: 0..<k_mod {
+            if mp == m {
+                cross_talk_out[m * k_mod + mp] = 0.0;
+            } else {
+                rmp := ranks[mp];
+                proj_sq := ns_proj_frob_sq(a_packed, ao, rm, d_in, v_packed, v_offs[mp], rmp);
+                if !ns_is_finite(proj_sq) {
+                    return NullspaceKStackResult.{status = NullspaceStatus.invalid_input};
+                }
+                c_val := sqrt(proj_sq) / denom;
+                cross_talk_out[m * k_mod + mp] = c_val;
+                if c_val > max_ct { max_ct = c_val; } // mutant: equivalent (equal cross-talk keeps identical max_ct)
+            }
+        }
+        ben_sq_m := ns_proj_frob_sq(a_packed, ao, rm, d_in, u_benign, 0, k_benign);
+        if !ns_is_finite(ben_sq_m) {
+            return NullspaceKStackResult.{status = NullspaceStatus.invalid_input};
+        }
+        mod_resid_sq[m] = ben_sq_m;
+    }
+
+    // Sort per-module squared benign residuals ascending so ||A_fused U_benign||_F is 0-ULP permutation-invariant.
+    for i: 1..<k_mod {
+        key_sq := mod_resid_sq[i];
+        j := i;
+        while j > 0 && mod_resid_sq[j - 1] > key_sq { // mutant: equivalent (swapping equal elements is a no-op)
+            mod_resid_sq[j] = mod_resid_sq[j - 1];
+            j = j - 1;
+        }
+        mod_resid_sq[j] = key_sq;
+    }
+    resid_sq_sum := 0.0;
+    for m: 0..<k_mod {
+        resid_sq_sum = resid_sq_sum + mod_resid_sq[m];
+    }
+    ben_resid := sqrt(resid_sq_sum);
+
+    if max_ct > max_cross_talk {
+        return NullspaceKStackResult.{
+            status = NullspaceStatus.cross_talk_exceeded,
+            k_modules = k_mod,
+            fused_rank = fused_rank,
+            benign_resid_frob = ben_resid,
+            max_cross_talk = max_ct,
+            ortho_err = max_ortho,
+        };
+    }
+    if ben_resid > max_resid_frob {
+        return NullspaceKStackResult.{
+            status = NullspaceStatus.residual_exceeded,
+            k_modules = k_mod,
+            fused_rank = fused_rank,
+            benign_resid_frob = ben_resid,
+            max_cross_talk = max_ct,
+            ortho_err = max_ortho,
+        };
+    }
+    return NullspaceKStackResult.{
+        status = NullspaceStatus.ok,
+        k_modules = k_mod,
+        fused_rank = fused_rank,
+        benign_resid_frob = ben_resid,
+        max_cross_talk = max_ct,
+        ortho_err = max_ortho,
+    };
 }
 
 // ============================================================================
@@ -790,4 +1276,596 @@ ns_verify_80_site_summary :: (
     #assert ns_verify_80_site_summary(80, 8800, 0.0, nan) == NullspaceStatus.invalid_input;
     #assert ns_verify_80_site_summary(80, 8800, NS_ORTHO_TOL + 1.0e-6, 0.0) == NullspaceStatus.basis_not_orthonormal;
     #assert ns_verify_80_site_summary(80, 8800, 0.0, NS_DILOCO_MAX_RESID + 1.0e-8) == NullspaceStatus.residual_exceeded;
+}
+
+#test "ns_extract_input_basis and ns_project_mutual_nullspace enforce 2-pass MGS mutual Null(U) (MM-02)" #steps 80000000 {
+    nan := 0.0 / 0.0;
+    // 1. Two-pass MGS re-orthogonalization kills Kahan cancellation (1-pass leaves 7e-9 ortho error; 2-pass < 1e-15).
+    kahan_a := [6] f64.[
+        1.0, 1.0e-8, 0.0,
+        1.0, 0.0,    1.0e-8,
+    ];
+    kahan_v: [6] f64;
+    ex_k := ns_extract_input_basis(kahan_a[..], 2, 3, kahan_v[..]);
+    #assert ex_k.status == NullspaceStatus.ok && ex_k.rank_out == 2 && ex_k.ortho_err < 1.0e-14;
+    // Verify extracted V spans rowspan(A): ||A - (A V) V^T||_F < 1e-14
+    kv_proj := ns_proj_frob_sq(kahan_a[..], 0, 2, 3, kahan_v[..], 0, 2);
+    ka_sq := 0.0;
+    for i: 0..<6 { ka_sq = ka_sq + kahan_a[i] * kahan_a[i]; }
+    #assert bi_abs(kv_proj - ka_sq) < 1.0e-13;
+
+    // Rank-deficient / dependent row & exact NS_MGS_RANK_TOL boundary (1e-9 dropped, 2e-9 kept)
+    // Also test r_m=3 -> k_tot=2 compaction with non-zero entries at d=1 for both c=0 and c=1!
+    dep_a3 := [9] f64.[
+        0.6, 0.8,  0.0,
+        0.0, 0.0,  0.0,
+        0.8, -0.6, 0.0,
+    ];
+    dep_v9: [9] f64;
+    ex_d3 := ns_extract_input_basis(dep_a3[..], 3, 3, dep_v9[..]);
+    #assert ex_d3.status == NullspaceStatus.ok && ex_d3.rank_out == 2 && ex_d3.ortho_err < 1.0e-14;
+    #assert bi_abs(dep_v9[0] - 0.6) < 1.0e-14 && bi_abs(dep_v9[1] - 0.8) < 1.0e-14;
+    #assert bi_abs(dep_v9[2] - 0.8) < 1.0e-14 && bi_abs(dep_v9[3] - (-0.6)) < 1.0e-14;
+
+    dep_a := [6] f64.[
+        1.0, 0.0, 0.0,
+        0.0, 1.0e-9, 0.0,
+    ];
+    dep_v: [6] f64;
+    ex_d := ns_extract_input_basis(dep_a[..], 2, 3, dep_v[..]);
+    #assert ex_d.status == NullspaceStatus.ok && ex_d.rank_out == 1 && ex_d.ortho_err < 1.0e-15;
+    #assert bi_abs(dep_v[0] - 1.0) < 1.0e-15 && bi_abs(dep_v[1]) < 1.0e-15 && bi_abs(dep_v[2]) < 1.0e-15;
+
+    // d_in == 1 exact boundary
+    one_a := [1] f64.[2.0];
+    one_v: [1] f64;
+    ex_1 := ns_extract_input_basis(one_a[..], 1, 1, one_v[..]);
+    #assert ex_1.status == NullspaceStatus.ok && ex_1.rank_out == 1 && bi_abs(one_v[0] - 1.0) < 1.0e-15;
+
+    keep_a := [6] f64.[
+        1.0, 0.0, 0.0,
+        0.0, 2.0e-9, 0.0,
+    ];
+    ex_kp := ns_extract_input_basis(keep_a[..], 2, 3, dep_v[..]);
+    #assert ex_kp.status == NullspaceStatus.ok && ex_kp.rank_out == 2 && ex_kp.ortho_err < 1.0e-15;
+
+    zero_a := [3] f64.[0.0, 0.0, 0.0];
+    ex_z := ns_extract_input_basis(zero_a[..], 1, 3, dep_v[..]);
+    #assert ex_z.status == NullspaceStatus.ok && ex_z.rank_out == 0 && ex_z.ortho_err == 0.0;
+
+    // Error & boundary checks for ns_extract_input_basis
+    #assert ns_extract_input_basis(kahan_a[..], 0, 3, kahan_v[..]).status == NullspaceStatus.shape;
+    #assert ns_extract_input_basis(kahan_a[..], 129, 200, kahan_v[..]).status == NullspaceStatus.shape;
+    #assert ns_extract_input_basis(kahan_a[..], 1, 0, kahan_v[..]).status == NullspaceStatus.shape;
+    #assert ns_extract_input_basis(kahan_a[..], 4, 3, kahan_v[..]).status == NullspaceStatus.shape;
+    #assert ns_extract_input_basis(kahan_a[0..<5], 2, 3, kahan_v[..]).status == NullspaceStatus.capacity;
+    #assert ns_extract_input_basis(kahan_a[..], 2, 3, kahan_v[0..<5]).status == NullspaceStatus.capacity;
+    bad_a := kahan_a; bad_a[5] = nan;
+    #assert ns_extract_input_basis(bad_a[..], 2, 3, kahan_v[..]).status == NullspaceStatus.invalid_input;
+    bad_a0 := kahan_a; bad_a0[0] = nan;
+    #assert ns_extract_input_basis(bad_a0[..], 2, 3, kahan_v[..]).status == NullspaceStatus.invalid_input;
+    // Exact r_m == d_in and r_m == 128 boundary
+    id2 := [4] f64.[1.0, 0.0, 0.0, 1.0];
+    v2_out: [4] f64;
+    #assert ns_extract_input_basis(id2[..], 2, 2, v2_out[..]).status == NullspaceStatus.ok;
+    z128_mat: [16384] f64;
+    v128_out: [16384] f64;
+    #assert ns_extract_input_basis(z128_mat[..], 128, 128, v128_out[..]).status == NullspaceStatus.ok;
+
+    // 2. Kahan unit-vector pair inside ns_project_mutual_nullspace proves 2-pass MGS union ortho_err < 1e-14.
+    u_kah := [3] f64.[1.0, 1.0e-8, 0.0];
+    v_kah := [3] f64.[1.0, 0.0, 1.0e-8];
+    pr_one := [1] int.[1];
+    a_kah := [3] f64.[4.0, -2.0, 3.0];
+    ut_kah: [6] f64;
+    pm_kah := ns_project_mutual_nullspace(
+        a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+    );
+    #assert pm_kah.status == NullspaceStatus.ok && pm_kah.total_basis_cols == 2 &&
+            pm_kah.ortho_err < 1.0e-14 && pm_kah.benign_resid_frob <= 1.0e-14 &&
+            pm_kah.total_resid_frob <= 1.0e-14 && pm_kah.max_cross_talk <= 1.0e-14;
+
+    // Zero peers (n_peers == 0) reduces cleanly to benign-only projection; n_peers == 7 (max K=8) succeeds!
+    empty_ranks: [1] int;
+    empty_v: [1] f64;
+    a_p0 := [3] f64.[2.0, 1.0, -3.0];
+    pm0 := ns_project_mutual_nullspace(
+        a_p0[..], 1, 3, u_kah[..], 1, empty_v[0..<0], empty_ranks[0..<0], ut_kah[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+    );
+    #assert pm0.status == NullspaceStatus.ok && pm0.total_basis_cols == 1 && pm0.max_cross_talk == 0.0;
+
+    // 7 peers in d_in = 9 (1 benign + 7 peers = 8 cols, leaving 1 free dim for A_7)
+    u9 := [9] f64.[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    v7: [63] f64;
+    r7 := [7] int.[1, 1, 1, 1, 1, 1, 1];
+    for j: 0..<7 { v7[j * 9 + (j + 1)] = 1.0; }
+    a9 := [9] f64.[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    ut9: [72] f64;
+    pm7 := ns_project_mutual_nullspace(a9[..], 1, 9, u9[..], 1, v7[..], r7[..], ut9[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID);
+    #assert pm7.status == NullspaceStatus.ok && pm7.total_basis_cols == 8 && bi_abs(a9[8] - 9.0) < 1.0e-14;
+    for d: 0..<8 { #assert bi_abs(a9[d]) < 1.0e-14; }
+
+    // Dependent peer column (max_cols=3 -> k_tot=2 with non-zero entries at d=1 for both c=0 and c=1!)
+    u_c2 := [6] f64.[
+        0.6,  0.8,
+        0.8, -0.6,
+        0.0,  0.0,
+    ];
+    v_dup := [3] f64.[0.6, 0.8, 0.0];
+    a_dup := [3] f64.[2.0, 3.0, 5.0];
+    ut_c2: [9] f64;
+    pm_dup := ns_project_mutual_nullspace(a_dup[..], 1, 3, u_c2[..], 2, v_dup[..], pr_one[..], ut_c2[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID);
+    #assert pm_dup.status == NullspaceStatus.ok && pm_dup.total_basis_cols == 2;
+    #assert bi_abs(ut_c2[2] - 0.8) < 1.0e-14 && bi_abs(ut_c2[3] - (-0.6)) < 1.0e-14;
+    #assert bi_abs(a_dup[0]) < 1.0e-14 && bi_abs(a_dup[1]) < 1.0e-14 && bi_abs(a_dup[2] - 5.0) < 1.0e-14;
+
+    // d_in == 1 exact boundary on ns_project_mutual_nullspace
+    u1_d1 := [1] f64.[1.0];
+    a1_d1 := [1] f64.[4.0];
+    ut1_d1: [1] f64;
+    #assert ns_project_mutual_nullspace(a1_d1[..], 1, 1, u1_d1[..], 1, empty_v[0..<0], empty_ranks[0..<0], ut1_d1[..], NS_ORTHO_TOL, 1.0e-7).status == NullspaceStatus.ok;
+    #assert bi_abs(a1_d1[0]) < 1.0e-14;
+
+    // Exercise post-projection max_cross_talk denom (+ NS_CROSS_TALK_EPS, /, a_io[0], and multi-peer v_off)
+    // using lax ortho_tol = 1.1 with sub-rank-tol peer columns so post-projection residual on V_0, V_1 is exact!
+    u_lax := [3] f64.[0.0, 1.0, 0.0];
+    v_lax2 := [6] f64.[
+        0.0, 0.0, 0.5e-9,
+        0.0, 0.0, 1.0e-9,
+    ];
+    pr_two := [2] int.[1, 1];
+    a_tiny := [3] f64.[3.0e-12, 0.0, 4.0e-12]; // ||a_io||_F == 5e-12 -> denom == 6e-12!
+    ut_lax: [9] f64;
+    pm_ct := ns_project_mutual_nullspace(a_tiny[..], 1, 3, u_lax[..], 1, v_lax2[..], pr_two[..], ut_lax[..], 1.1, 1.0);
+    want_ct := (4.0e-12 * 1.0e-9) / (5.0e-12 + NS_CROSS_TALK_EPS);
+    #assert pm_ct.status == NullspaceStatus.ok && bi_abs(pm_ct.max_cross_talk - want_ct) < 1.0e-22;
+    // Also exercise j == 0 being the larger cross-talk peer
+    v_lax2_rev := [6] f64.[
+        0.0, 0.0, 1.0e-9,
+        0.0, 0.0, 0.5e-9,
+    ];
+    a_tiny2 := [3] f64.[3.0e-12, 0.0, 4.0e-12];
+    pm_ct0 := ns_project_mutual_nullspace(a_tiny2[..], 1, 3, u_lax[..], 1, v_lax2_rev[..], pr_two[..], ut_lax[..], 1.1, 1.0);
+    #assert pm_ct0.status == NullspaceStatus.ok && bi_abs(pm_ct0.max_cross_talk - want_ct) < 1.0e-22;
+
+    // Residual exceeded & exact residual boundary on ns_project_mutual_nullspace
+    // (Use slightly skew u_s3 with ortho_tol = 0.1? Wait: MGS normalizes u_total_out, so use asymmetric 1e14 vector!)
+    s3 := 1.0 / sqrt(3.0);
+    u_s3 := [3] f64.[s3, s3, s3];
+    a_huge := [3] f64.[1.0e20, 2.3e20, 5.7e20];
+    ut3: [3] f64;
+    pm_re := ns_project_mutual_nullspace(a_huge[..], 1, 3, u_s3[..], 1, empty_v[0..<0], empty_ranks[0..<0], ut3[..], NS_ORTHO_TOL, 1.0e-7);
+    #assert pm_re.status == NullspaceStatus.residual_exceeded && pm_re.total_resid_frob > 1.0e-7;
+    a_huge2 := [3] f64.[1.0e20, 2.3e20, 5.7e20];
+    pm_req := ns_project_mutual_nullspace(a_huge2[..], 1, 3, u_s3[..], 1, empty_v[0..<0], empty_ranks[0..<0], ut3[..], NS_ORTHO_TOL, pm_re.total_resid_frob);
+    #assert pm_req.status == NullspaceStatus.ok;
+
+    // Error & boundary branches for ns_project_mutual_nullspace
+    r8_too_many := [8] int.[1, 1, 1, 1, 1, 1, 1, 1];
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 0.0, 1.0e-4).status == NullspaceStatus.invalid_input;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], nan, 1.0e-4).status == NullspaceStatus.invalid_input;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 0.0).status == NullspaceStatus.invalid_input;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, nan).status == NullspaceStatus.invalid_input;
+    #assert ns_project_mutual_nullspace(a_kah[..], 0, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 129, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 0, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 0, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 4, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 130, u_kah[..], 129, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 9, u9[..], 1, v7[..], r8_too_many[..], ut9[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    pr_neg := [1] int.[-1];
+    pr_z := [1] int.[0];
+    pr_big := [1] int.[129];
+    pr_gt_d := [1] int.[4];
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_neg[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, empty_v[0..<0], pr_z[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.ok;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 200, u_kah[..], 1, v_kah[..], pr_big[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_gt_d[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.shape;
+    #assert ns_project_mutual_nullspace(a_kah[0..<2], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.capacity;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[0..<2], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.capacity;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[0..<2], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.capacity;
+    #assert ns_project_mutual_nullspace(a_kah[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[0..<5], 1.0e-5, 1.0e-4).status == NullspaceStatus.capacity;
+
+    // Exact boundary r_m == 128, k_benign == 128, peer_ranks[0] == 128 (decoupled so each is <= 128^3/2 ops)
+    a128_m: [16384] f64;
+    u128_1: [128] f64;
+    u128_1[0] = 1.0;
+    u128_b: [16384] f64;
+    for i: 0..<128 { u128_b[i * 128 + i] = 1.0; }
+    ut16k: [16512] f64;
+    pr128 := [1] int.[128];
+    #assert ns_project_mutual_nullspace(a128_m[..], 128, 128, u128_1[..], 1, empty_v[0..<0], empty_ranks[0..<0], ut16k[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.ok;
+    #assert ns_project_mutual_nullspace(a128_m[0..<128], 1, 128, u128_b[..], 128, empty_v[0..<0], empty_ranks[0..<0], ut16k[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.ok;
+    #assert ns_project_mutual_nullspace(a128_m[0..<128], 1, 128, u128_1[..], 1, u128_b[..], pr128[..], ut16k[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.ok;
+
+    // NaN checks (at index 0 and tail) & non-orthonormal u_benign / peer V_0 & V_1 without mutating a_io
+    a_orig := [3] f64.[3.0, 4.0, 5.0];
+    a_n0 := a_orig; a_n0[0] = nan;
+    #assert ns_project_mutual_nullspace(a_n0[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+    a_n := a_orig; a_n[2] = nan;
+    #assert ns_project_mutual_nullspace(a_n[..], 1, 3, u_kah[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+    u_n0 := u_kah; u_n0[0] = nan;
+    #assert ns_project_mutual_nullspace(a_orig[..], 1, 3, u_n0[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+    u_n := u_kah; u_n[2] = nan;
+    #assert ns_project_mutual_nullspace(a_orig[..], 1, 3, u_n[..], 1, v_kah[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+    v_n0 := v_kah; v_n0[0] = nan;
+    #assert ns_project_mutual_nullspace(a_orig[..], 1, 3, u_kah[..], 1, v_n0[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+    v_n := v_kah; v_n[2] = nan;
+    #assert ns_project_mutual_nullspace(a_orig[..], 1, 3, u_kah[..], 1, v_n[..], pr_one[..], ut_kah[..], 1.0e-5, 1.0e-4).status == NullspaceStatus.invalid_input;
+
+    u_bad_norm := [3] f64.[2.0, 0.0, 0.0];
+    a_keep := a_orig;
+    #assert ns_project_mutual_nullspace(a_keep[..], 1, 3, u_bad_norm[..], 1, v_kah[..], pr_one[..], ut_kah[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.basis_not_orthonormal;
+    #assert a_keep[0] == 3.0 && a_keep[1] == 4.0 && a_keep[2] == 5.0;
+    v_bad_norm := [3] f64.[0.0, 1.5, 0.0];
+    // Exact ortho_tol == 1.25 passes; 1.24 fails; also test 2 peers where peer 0 is ok and peer 1 is non-orthonormal!
+    v_two_bad1 := [6] f64.[
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.5,
+    ];
+    ut_two: [9] f64;
+    #assert ns_project_mutual_nullspace(a_keep[..], 1, 3, u_kah[..], 1, v_two_bad1[..], pr_two[..], ut_two[..], 1.24, 1.0e-4).status == NullspaceStatus.basis_not_orthonormal;
+    #assert ns_project_mutual_nullspace(a_keep[..], 1, 3, u_kah[..], 1, v_bad_norm[..], pr_one[..], ut_kah[..], 1.24, 1.0e-4).status == NullspaceStatus.basis_not_orthonormal;
+    #assert a_keep[0] == 3.0;
+    #assert ns_project_mutual_nullspace(a_keep[..], 1, 3, u_kah[..], 1, v_bad_norm[..], pr_one[..], ut_kah[..], 1.25, 1.0).status == NullspaceStatus.ok;
+}
+
+#test "ns_verify_k_stack enforces pairwise cross-talk bounds, K=1..8, and 0-ULP permutation invariance (MM-02)" #steps 80000000 {
+    nan := 0.0 / 0.0;
+    empty_ranks: [1] int;
+    pr_z := [1] int.[0];
+    pr_big := [1] int.[129];
+    pr_gt_d := [1] int.[4];
+    pr128 := [1] int.[128];
+    a128_m: [16384] f64;
+    u128_1: [128] f64;
+    u128_1[0] = 1.0;
+    u128_b: [16384] f64;
+    for i: 0..<128 { u128_b[i * 128 + i] = 1.0; }
+
+    // 3. ns_verify_k_stack: exact cross-talk formula, boundaries, K=1..8, and ascending-sort 0-ULP invariance!
+    // Check 1-ULP sensitivity: 1 module of 1.0 + 4 modules of 1.05e-8 (square 1.1025e-16 < 2^-53).
+    // Ascending sum (4 * 1.1025e-16) + 1.0 = 1.0 + 2 * 2^-52 -> sqrt == 1.0 + 2^-52 > 1.0,
+    // whereas descending (((1.0 + 1.1025e-16) + ...) == 1.0!
+    eps_sub := 1.05e-8;
+    u6 := [6] f64.[1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    a_ord1 := [30] f64.[
+        1.0,     2.0, 0.0, 0.0, 0.0, 0.0,
+        eps_sub, 0.0, 3.0, 0.0, 0.0, 0.0,
+        eps_sub, 0.0, 0.0, 4.0, 0.0, 0.0,
+        eps_sub, 0.0, 0.0, 0.0, 5.0, 0.0,
+        eps_sub, 0.0, 0.0, 0.0, 0.0, 6.0,
+    ];
+    v_ord1 := [30] f64.[
+        0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    r_ord := [5] int.[1, 1, 1, 1, 1];
+    ct5: [25] f64;
+    ks1 := ns_verify_k_stack(a_ord1[..], v_ord1[..], r_ord[..], 6, u6[..], 1, NS_ORTHO_TOL, 2.0, 0.0, ct5[..]);
+    #assert ks1.status == NullspaceStatus.ok && ks1.k_modules == 5 && ks1.fused_rank == 5 && ks1.benign_resid_frob > 1.0;
+    a_ord2 := [30] f64.[
+        eps_sub, 0.0, 3.0, 0.0, 0.0, 0.0,
+        eps_sub, 0.0, 0.0, 4.0, 0.0, 0.0,
+        eps_sub, 0.0, 0.0, 0.0, 5.0, 0.0,
+        eps_sub, 0.0, 0.0, 0.0, 0.0, 6.0,
+        1.0,     2.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    v_ord2 := [30] f64.[
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    ct5b: [25] f64;
+    ks2 := ns_verify_k_stack(a_ord2[..], v_ord2[..], r_ord[..], 6, u6[..], 1, NS_ORTHO_TOL, 2.0, 0.0, ct5b[..]);
+    #assert f64_bits(ks1.benign_resid_frob) == f64_bits(ks2.benign_resid_frob);
+
+    u4 := [4] f64.[1.0, 0.0, 0.0, 0.0];
+
+    // Exact cross-talk value C_{0,1} = ||A_0 V_1||_F / (||A_0||_F + 1e-12) (with non-zero a_ct[0] and pre-dirty ct2!)
+    u4_last := [4] f64.[0.0, 0.0, 0.0, 1.0];
+    a_ct := [8] f64.[
+        1.0, 0.02, 0.0, 0.0,
+        0.0, 1.0,  0.0, 0.0,
+    ];
+    v_ct := [8] f64.[
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+    ];
+    r2 := [2] int.[1, 1];
+    ct2 := [4] f64.[99.0, 99.0, 99.0, 99.0];
+    want_c01 := 0.02 / (sqrt(1.0 + 0.0004) + NS_CROSS_TALK_EPS);
+    ks_eq := ns_verify_k_stack(a_ct[..], v_ct[..], r2[..], 4, u4_last[..], 1, NS_ORTHO_TOL, 1.0e-7, want_c01, ct2[..]);
+    #assert ks_eq.status == NullspaceStatus.ok && bi_abs(ct2[1] - want_c01) < 1.0e-15 && ct2[0] == 0.0 && ct2[3] == 0.0;
+    ks_gt := ns_verify_k_stack(a_ct[..], v_ct[..], r2[..], 4, u4_last[..], 1, NS_ORTHO_TOL, 1.0e-7, want_c01 * 0.99, ct2[..]);
+    #assert ks_gt.status == NullspaceStatus.cross_talk_exceeded;
+
+    // d_in == 1 exact boundary on ns_verify_k_stack
+    one_d := [1] f64.[1.0];
+    zero_d := [1] f64.[0.0];
+    r1_d1 := [1] int.[1];
+    ct1_d1 := [1] f64.[99.0];
+    #assert ns_verify_k_stack(zero_d[..], one_d[..], r1_d1[..], 1, one_d[..], 1, NS_ORTHO_TOL, 1.0e-7, 0.0, ct1_d1[..]).status == NullspaceStatus.ok && ct1_d1[0] == 0.0;
+
+    // Exact benign_resid == max_resid_frob passes; slightly smaller fails with residual_exceeded
+    a_br := [8] f64.[
+        1.0, 0.0, 0.0, 1.0e-4,
+        0.0, 1.0, 0.0, 0.0,
+    ];
+    #assert ns_verify_k_stack(a_br[..], v_ct[..], r2[..], 4, u4_last[..], 1, NS_ORTHO_TOL, 1.0e-4, NS_DEFAULT_MAX_CROSS_TALK, ct2[..]).status == NullspaceStatus.ok;
+    #assert ns_verify_k_stack(a_br[..], v_ct[..], r2[..], 4, u4_last[..], 1, NS_ORTHO_TOL, 0.99e-4, NS_DEFAULT_MAX_CROSS_TALK, ct2[..]).status == NullspaceStatus.residual_exceeded;
+
+    // K == 1 and K == 8 boundaries
+    r1_only := [1] int.[1];
+    ct1: [1] f64;
+    #assert ns_verify_k_stack(v_ct[0..<4], v_ct[0..<4], r1_only[..], 4, u4_last[..], 1, NS_ORTHO_TOL, 1.0e-7, 0.0, ct1[..]).status == NullspaceStatus.ok;
+    u9_b := [9] f64.[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    av8: [72] f64;
+    r8_ok := [8] int.[1, 1, 1, 1, 1, 1, 1, 1];
+    for m: 0..<8 { av8[m * 9 + (m + 1)] = 1.0; }
+    ct8: [64] f64;
+    ks8 := ns_verify_k_stack(av8[..], av8[..], r8_ok[..], 9, u9_b[..], 1, NS_ORTHO_TOL, 1.0e-7, 0.0, ct8[..]);
+    #assert ks8.status == NullspaceStatus.ok && ks8.k_modules == 8 && ks8.fused_rank == 8 && ks8.max_cross_talk == 0.0;
+
+    // Error & boundary branches for ns_verify_k_stack
+    r9_bad := [9] int.[1, 1, 1, 1, 1, 1, 1, 1, 1];
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 0.0, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, nan, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, 0.0, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, nan, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, -1.0e-9, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, nan, ct2[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], empty_ranks[0..<0], 4, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(av8[..], av8[..], r9_bad[..], 9, u9_b[..], 1, 1.0e-5, 1.0e-4, 0.02, ct8[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 0, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 0, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 5, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 130, u4[..], 129, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], pr_z[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], pr_big[..], 200, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], pr_gt_d[..], 3, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.shape;
+    #assert ns_verify_k_stack(v_ct[0..<7], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.capacity;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[0..<7], r2[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.capacity;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[0..<3], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.capacity;
+    #assert ns_verify_k_stack(v_ct[..], v_ct[..], r2[..], 4, u4[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[0..<3]).status == NullspaceStatus.capacity;
+
+    // Exact k_benign == 128 and ranks[0] == 128 boundary on ns_verify_k_stack
+    r1_128 := [1] int.[1];
+    #assert ns_verify_k_stack(a128_m[..], u128_b[..], pr128[..], 128, u128_1[..], 1, NS_ORTHO_TOL, 1.0e-4, 0.02, ct1[..]).status == NullspaceStatus.ok;
+    #assert ns_verify_k_stack(a128_m[0..<128], u128_1[..], r1_128[..], 128, u128_b[..], 128, NS_ORTHO_TOL, 1.0e-4, 0.02, ct1[..]).status == NullspaceStatus.ok;
+
+    // NaN (at index 0 and tail) & non-orthonormal checks (on V_0, V_1, and U_benign) on ns_verify_k_stack
+    a_ct_n0 := a_ct; a_ct_n0[0] = nan;
+    #assert ns_verify_k_stack(a_ct_n0[..], v_ct[..], r2[..], 4, u4_last[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    a_ct_n := a_ct; a_ct_n[7] = nan;
+    #assert ns_verify_k_stack(a_ct_n[..], v_ct[..], r2[..], 4, u4_last[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    v_ct_n0 := v_ct; v_ct_n0[0] = nan;
+    #assert ns_verify_k_stack(a_ct[..], v_ct_n0[..], r2[..], 4, u4_last[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    v_ct_n := v_ct; v_ct_n[7] = nan;
+    #assert ns_verify_k_stack(a_ct[..], v_ct_n[..], r2[..], 4, u4_last[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    u4_n0 := u4_last; u4_n0[0] = nan;
+    #assert ns_verify_k_stack(a_ct[..], v_ct[..], r2[..], 4, u4_n0[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    u4_n := u4_last; u4_n[3] = nan;
+    #assert ns_verify_k_stack(a_ct[..], v_ct[..], r2[..], 4, u4_n[..], 1, 1.0e-5, 1.0e-4, 0.02, ct2[..]).status == NullspaceStatus.invalid_input;
+    v_ct_bad0 := v_ct; v_ct_bad0[0] = 1.5; // V_0 non-orthonormal
+    #assert ns_verify_k_stack(a_ct[..], v_ct_bad0[..], r2[..], 4, u4_last[..], 1, 1.24, 1.0e-4, 1.0, ct2[..]).status == NullspaceStatus.basis_not_orthonormal;
+    v_ct_bad := v_ct; v_ct_bad[5] = 1.5; // ||V_1^T V_1 - I||_F == 1.25
+    #assert ns_verify_k_stack(a_ct[..], v_ct_bad[..], r2[..], 4, u4_last[..], 1, 1.24, 1.0e-4, 1.0, ct2[..]).status == NullspaceStatus.basis_not_orthonormal;
+    #assert ns_verify_k_stack(a_ct[..], v_ct_bad[..], r2[..], 4, u4_last[..], 1, 1.25, 1.0e-4, 1.0, ct2[..]).status == NullspaceStatus.ok;
+    u4_bad := [4] f64.[0.0, 0.0, 0.0, 2.0];
+    #assert ns_verify_k_stack(a_ct[..], v_ct[..], r2[..], 4, u4_bad[..], 1, NS_ORTHO_TOL, 1.0e-4, 1.0, ct2[..]).status == NullspaceStatus.basis_not_orthonormal;
+}
+
+#forall "mutual cross-talk diagnostics and K-stack verdicts are order-independent across all permutations" s0: -2..<3, s1: -2..<3, perm_idx: 0..<6 {
+    u := [6] f64.[
+        0.6, 0.0, 0.8, 0.0, 0.0, 0.0,
+    ];
+    w0 := cast(f64)(s0 + 3) * 0.25;
+    w1 := cast(f64)s1 * 0.015;
+    a_orig := [18] f64.[
+        0.0, w0,   0.0, w1,  0.1,  0.0,
+        0.0, -w1,  0.0, 1.2, -0.2, 0.0,
+        0.0, 0.05, 0.0, 0.0, 0.3,  0.9,
+    ];
+    v_orig := [18] f64.[
+        0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    perms := [18] int.[
+        0, 1, 2,
+        0, 2, 1,
+        1, 0, 2,
+        1, 2, 0,
+        2, 0, 1,
+        2, 1, 0,
+    ];
+    ranks := [3] int.[1, 1, 1];
+    ct_base: [9] f64;
+    r_base := ns_verify_k_stack(
+        a_orig[..], v_orig[..], ranks[..], 6, u[..], 1, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB, NS_DEFAULT_MAX_CROSS_TALK, ct_base[..]
+    );
+
+    a_perm: [18] f64;
+    v_perm: [18] f64;
+    for i: 0..<3 {
+        src := perms[perm_idx * 3 + i];
+        for d: 0..<6 {
+            a_perm[i * 6 + d] = a_orig[src * 6 + d];
+            v_perm[i * 6 + d] = v_orig[src * 6 + d];
+        }
+    }
+    ct_perm: [9] f64;
+    r_perm := ns_verify_k_stack(
+        a_perm[..], v_perm[..], ranks[..], 6, u[..], 1, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB, NS_DEFAULT_MAX_CROSS_TALK, ct_perm[..]
+    );
+
+    #assert r_perm.status == r_base.status && r_perm.fused_rank == r_base.fused_rank;
+    #assert f64_bits(r_perm.max_cross_talk) == f64_bits(r_base.max_cross_talk);
+    #assert f64_bits(r_perm.benign_resid_frob) == f64_bits(r_base.benign_resid_frob);
+    #assert f64_bits(r_perm.ortho_err) == f64_bits(r_base.ortho_err);
+    for i: 0..<3 {
+        pi := perms[perm_idx * 3 + i];
+        for j: 0..<3 {
+            pj := perms[perm_idx * 3 + j];
+            #assert f64_bits(ct_perm[i * 3 + j]) == f64_bits(ct_base[pi * 3 + pj]);
+        }
+    }
+}
+
+#forall "K=4 mutually projected cartridges satisfy benign residual <= 1e-7 and pairwise cross-talk <= 1e-6" c0: 1..<4, c1: -2..<3, c2: 1..<4 {
+    // 8D input space, 2D rotated orthonormal benign basis U_benign
+    u_ben := [16] f64.[
+        0.6,  0.0,
+        0.8,  0.0,
+        0.0,  0.6,
+        0.0, -0.8,
+        0.0,  0.0,
+        0.0,  0.0,
+        0.0,  0.0,
+        0.0,  0.0,
+    ];
+    f0 := cast(f64)c0 * 0.4;
+    f1 := cast(f64)c1 * 0.3;
+    f2 := cast(f64)c2 * 0.5;
+    // All 4 cartridges start with heavy benign + inter-cartridge collisions across dims 0..7.
+    a_all := [32] f64.[
+        f0,  -f1,  0.7,  0.2,  1.1,  0.3, -0.2,  0.1,
+       -0.5,  f2, -0.4,  0.9,  0.8,  1.2,  0.4, -0.1,
+        0.3,  0.6,  f0, -0.7, -0.6,  0.5,  1.3,  0.2,
+       -f2,   0.4,  0.5,  f1,  0.4, -0.7,  0.6,  1.4,
+    ];
+    v_all: [32] f64;
+    peer_r := [4] int.[1, 1, 1, 1];
+    ut_buf: [64] f64;
+
+    for m: 0..<4 {
+        a_slice := a_all[m * 8..<(m + 1) * 8];
+        pm := ns_project_mutual_nullspace(
+            a_slice, 1, 8, u_ben[..], 2, v_all[0..<m * 8], peer_r[0..<m], ut_buf[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+        );
+        #assert pm.status == NullspaceStatus.ok && pm.total_resid_frob <= NS_DILOCO_MAX_RESID;
+        eb := ns_extract_input_basis(a_slice, 1, 8, v_all[m * 8..<(m + 1) * 8]);
+        #assert eb.status == NullspaceStatus.ok && eb.rank_out == 1;
+    }
+
+    ct4: [16] f64;
+    ks := ns_verify_k_stack(
+        a_all[..], v_all[..], peer_r[..], 8, u_ben[..], 2, NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, 1.0e-6, ct4[..]
+    );
+    #assert ks.status == NullspaceStatus.ok && ks.k_modules == 4 && ks.fused_rank == 4;
+    #assert ks.benign_resid_frob <= 1.0e-7 && ks.max_cross_talk <= 1.0e-6;
+}
+
+#forall "colliding unprojected cartridge pairs fail closed with cross_talk_exceeded" w0: 1..<6, w1: 1..<6, flip: 0..<2 {
+    u := [4] f64.[1.0, 0.0, 0.0, 0.0];
+    sgn := ifx flip == 0 then 1.0 else -1.0;
+    x0 := cast(f64)w0 * 0.5;
+    x1 := sgn * cast(f64)w1 * 0.5;
+    // Both cartridges steer input dim 1 (even if cartridge 0 also touches benign dim 0).
+    a_col := [8] f64.[
+        0.2, x0, 0.1, 0.0,
+        0.0, x1, 0.0, 0.1,
+    ];
+    v_col: [8] f64;
+    e0 := ns_extract_input_basis(a_col[0..<4], 1, 4, v_col[0..<4]);
+    e1 := ns_extract_input_basis(a_col[4..<8], 1, 4, v_col[4..<8]);
+    #assert e0.status == NullspaceStatus.ok && e1.status == NullspaceStatus.ok;
+    r2 := [2] int.[1, 1];
+    ct: [4] f64;
+    ks := ns_verify_k_stack(
+        a_col[..], v_col[..], r2[..], 4, u[..], 1, NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct[..]
+    );
+    #assert ks.status == NullspaceStatus.cross_talk_exceeded && ks.max_cross_talk > NS_DEFAULT_MAX_CROSS_TALK;
+}
+
+#test "Gate 2 Challenger regressions: 1e160 norm-square overflow fail-closed, 2-pass span(U U V) projection, and rank-0 peer (MM-02)" {
+    // Challenger Bug 1A: 1e160 norm-square overflow in ns_verify_k_stack must refuse with invalid_input (never ok / NaN)
+    u_ben := [3] f64.[0.0, 1.0, 0.0];
+    a_pack := [6] f64.[1.0e160, 0.0, 1.0e160,  0.0, 0.0, 1.0];
+    v_pack := [6] f64.[1.0, 0.0, 0.0,          0.0, 0.0, 1.0];
+    ranks := [2] int.[1, 1];
+    ct := [4] f64.[7.0, 7.0, 7.0, 7.0];
+    r1a := ns_verify_k_stack(
+        a_pack[..], v_pack[..], ranks[..], 3, u_ben[..], 1, NS_ORTHO_TOL, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK, ct[..]
+    );
+    #assert r1a.status == NullspaceStatus.invalid_input && ct[1] == 7.0;
+
+    // Also test v_packed overflow (1e160), u_benign overflow (1e160), ortho sq_sum overflow (1e100), and proj_sq / ben_sq_m overflow (1e140 * 1e60)
+    a_ok := [6] f64.[1.0, 0.0, 0.0,  0.0, 0.0, 1.0];
+    v_ovf := [6] f64.[1.0e160, 0.0, 0.0,  0.0, 0.0, 1.0];
+    u_ovf := [3] f64.[0.0, 1.0e160, 0.0];
+    #assert ns_verify_k_stack(a_ok[..], v_ovf[..], ranks[..], 3, u_ben[..], 1, NS_ORTHO_TOL, 1.0e-4, 0.02, ct[..]).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_k_stack(a_ok[..], v_pack[..], ranks[..], 3, u_ovf[..], 1, NS_ORTHO_TOL, 1.0e-4, 0.02, ct[..]).status == NullspaceStatus.invalid_input;
+    v_100 := [6] f64.[1.0e100, 0.0, 0.0,  0.0, 0.0, 1.0];
+    #assert ns_verify_k_stack(a_ok[..], v_100[..], ranks[..], 3, u_ben[..], 1, 1.0e250, 1.0e-4, 0.02, ct[..]).status == NullspaceStatus.basis_not_orthonormal;
+    a_140 := [6] f64.[1.0e140, 0.0, 0.0,  1.0e140, 0.0, 0.0];
+    v_60 := [6] f64.[1.0e60, 0.0, 0.0,  1.0e60, 0.0, 0.0];
+    u_60 := [3] f64.[1.0e60, 0.0, 0.0];
+    #assert ns_verify_k_stack(a_140[..], v_60[..], ranks[..], 3, u_ben[..], 1, 1.0e130, 1.0e-4, 0.02, ct[..]).status == NullspaceStatus.invalid_input;
+    v_orth_60 := [6] f64.[0.0, 1.0, 0.0,  0.0, 0.0, 1.0];
+    #assert ns_verify_k_stack(a_140[..], v_orth_60[..], ranks[..], 3, u_60[..], 1, 1.0e130, 1.0e-4, 0.02, ct[..]).status == NullspaceStatus.invalid_input;
+
+    // Challenger Bug 1B: 1e160 norm-square overflow in ns_extract_input_basis and ns_project_mutual_nullspace
+    a_mat_ovf := [3] f64.[1.0e160, 0.0, 0.0];
+    v_guard := [3] f64.[9.0, 9.0, 9.0];
+    ex1b := ns_extract_input_basis(a_mat_ovf[..], 1, 3, v_guard[..]);
+    #assert ex1b.status == NullspaceStatus.invalid_input && v_guard[0] == 9.0;
+
+    pr1 := [1] int.[1];
+    ut6: [6] f64;
+    #assert ns_project_mutual_nullspace(a_mat_ovf[..], 1, 3, u_ben[..], 1, v_pack[0..<3], pr1[..], ut6[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.invalid_input;
+    a_mut_ok := [3] f64.[1.0, 2.0, 3.0];
+    #assert ns_project_mutual_nullspace(a_mut_ok[..], 1, 3, u_ovf[..], 1, v_pack[0..<3], pr1[..], ut6[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.invalid_input;
+    #assert ns_project_mutual_nullspace(a_mut_ok[..], 1, 3, u_ben[..], 1, v_ovf[0..<3], pr1[..], ut6[..], NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.invalid_input;
+    // Challenger Bug 2: A_m completely inside span(U_benign U V_0) leaves ~0 cross-talk after 2-pass projection,
+    // and rank_out == 0 peer is accepted cleanly by subsequent cartridges!
+    s3 := 1.0 / sqrt(3.0);
+    // Also exercise post-projection proj_sq overflow inside ns_project_mutual_nullspace (lax ortho_tol = 1e130, v = 1e60)
+    u_s3_3 := [3] f64.[s3, s3, s3];
+    v_60_3 := [3] f64.[1.0e60, 1.0e60, 1.0e60];
+    a_140_3 := [3] f64.[1.0e140, 2.0e140, 5.0e140];
+    #assert ns_project_mutual_nullspace(a_140_3[..], 1, 3, u_s3_3[..], 1, v_60_3[..], pr1[..], ut6[..], 1.0e130, 1.0e200).status == NullspaceStatus.invalid_input;
+
+    u_b4 := [4] f64.[0.0, 0.0, 0.0, 1.0];
+    v0_4 := [4] f64.[s3, s3, s3, 0.0];
+    a1_span := [4] f64.[10000.0 * s3, 10000.0 * s3, 10000.0 * s3, 0.0];
+    ut8: [8] f64;
+    pm_span := ns_project_mutual_nullspace(
+        a1_span[..], 1, 4, u_b4[..], 1, v0_4[..], pr1[..], ut8[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+    );
+    #assert pm_span.status == NullspaceStatus.ok && pm_span.total_resid_frob <= NS_DILOCO_MAX_RESID && pm_span.max_cross_talk <= 1.0e-12;
+
+    v1_4: [4] f64;
+    ex_span := ns_extract_input_basis(a1_span[..], 1, 4, v1_4[..]);
+    #assert ex_span.status == NullspaceStatus.ok && ex_span.rank_out == 0;
+
+    // Downstream cartridge m=2 passes peer_ranks = [1, 0] cleanly!
+    pr_10 := [2] int.[1, ex_span.rank_out];
+    a2_4 := [4] f64.[1.0, -2.0, 3.0, 4.0];
+    ut12: [12] f64;
+    pm_m2 := ns_project_mutual_nullspace(
+        a2_4[..], 1, 4, u_b4[..], 1, v0_4[..], pr_10[..], ut12[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+    );
+    #assert pm_m2.status == NullspaceStatus.ok && pm_m2.total_basis_cols == 2 && pm_m2.max_cross_talk <= 1.0e-12;
+
+    // Also verify 2-pass projection on column c == 0 (u_benign = [s3, s3, s3, 0]): 1 pass leaves ~1e-12, 2 passes < 1e-24!
+    a0_span := [4] f64.[10000.0 * s3, 10000.0 * s3, 10000.0 * s3, 0.0];
+    pm_c0 := ns_project_mutual_nullspace(
+        a0_span[..], 1, 4, v0_4[..], 1, u_b4[..], pr1[..], ut8[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID
+    );
+    #assert pm_c0.status == NullspaceStatus.ok && pm_c0.benign_resid_frob < 1.0e-20;
+
+    // Exact zero norm-square boundary (sq == 0.0 with lax ortho_tol = 2.0) on mutual & k_stack
+    z1 := [1] f64.[0.0];
+    ut1: [1] f64;
+    ct1_z: [1] f64;
+    r1_z := [1] int.[1];
+    #assert ns_project_mutual_nullspace(z1[..], 1, 1, z1[..], 1, z1[0..<0], r1_z[0..<0], ut1[..], 2.0, 1.0).status == NullspaceStatus.ok;
+    #assert ns_verify_k_stack(z1[..], z1[..], r1_z[..], 1, z1[..], 1, 2.0, 1.0, 0.0, ct1_z[..]).status == NullspaceStatus.ok;
 }
