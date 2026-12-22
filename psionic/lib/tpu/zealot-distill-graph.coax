@@ -1,0 +1,1136 @@
+// Deterministic textual StableHLO MLIR emitter for `zealot-gate-96m-q8-v1` Stage-3 (`psionic#1295` / `ZL-04`)
+// joint multi-head verifier-anchored KL distillation (`Zealot-Gate` 7-way + binary verifier `[complete, destructive]`
+// + `Zealot-Watchdog` 4-way + `state_sees_no_questions` `<|cand|>` `noul`/`choice` + `score_4` + `Zealot-Redact` 7-tag BIO)
+// and final-20% symmetric `FeQ8` Straight-Through Estimator (`STE`) Quantization-Aware Training (`QAT`) on Cloud TPU.
+//
+// Reuses `#authority` `zealot-distill.coax` (`ZdConfig`) and modular trunk/VJP/Dion3 helpers in `zealot-train-graph.coax`.
+#load "zealot-train-graph.coax";
+#load "../post-train/zealot-distill.coax";
+
+TpuZealotDistillCfg :: struct {
+    num_replicas: int   = 8;
+    batch_per_rep: int  = 256;
+    micro_batch: int    = 64;
+    seq_len: int        = 64;
+    vocab_size: int     = 32768;
+    d_model: int        = 768;
+    n_layers: int       = 16;
+    n_heads: int        = 12;
+    n_kv_heads: int     = 2;
+    d_head: int         = 64;
+    d_ff: int           = 1280;
+    head_rows: int      = 26;
+    window: int         = 512;
+    rope_theta: int     = 50000;
+    use_f16_gram: bool  = true;
+    donate_state: bool  = true;
+}
+
+tpu_zealot_distill_to_trunk_cfg :: (c: TpuZealotDistillCfg) -> TpuZealotTrainCfg #effects(all) {
+    nm := ifx c.micro_batch > 0 then (c.batch_per_rep / c.micro_batch) else 1;
+    mb := ifx nm > 0 then (nm * 64) else 64;
+    return TpuZealotTrainCfg.{
+        num_replicas  = c.num_replicas,
+        batch_per_rep = c.batch_per_rep,
+        micro_batch   = c.micro_batch,
+        seq_len       = c.seq_len,
+        mask_budget   = mb,
+        vocab_size    = c.vocab_size,
+        d_model       = c.d_model,
+        n_layers      = c.n_layers,
+        n_heads       = c.n_heads,
+        n_kv_heads    = c.n_kv_heads,
+        d_head        = c.d_head,
+        d_ff          = c.d_ff,
+        window        = c.window,
+        rope_theta    = c.rope_theta,
+        use_f16_gram  = c.use_f16_gram,
+        donate_state  = c.donate_state
+    };
+}
+
+tpu_zealot_distill_cfg_valid :: (c: TpuZealotDistillCfg) -> bool #export_c #effects(all) {
+    if c.head_rows != ZD_HEAD_ROWS { return false; }
+    if c.seq_len < 16 || c.seq_len > 4096 || (c.seq_len % 16) != 0 { return false; }
+    if c.micro_batch < 1 || c.batch_per_rep < c.micro_batch || (c.batch_per_rep % c.micro_batch) != 0 { return false; }
+    if c.num_replicas != 1 && c.num_replicas != 4 && c.num_replicas != 8 &&
+       c.num_replicas != 16 && c.num_replicas != 32 && c.num_replicas != 64 { return false; }
+    if c.vocab_size != 32768 || c.d_model != 768 || c.n_layers != 16 ||
+       c.n_heads != 12 || c.n_kv_heads != 2 || c.d_head != 64 || c.d_ff != 1280 { return false; }
+    if c.window < 64 || c.window > 4096 || c.rope_theta < 1000 { return false; }
+    return true;
+}
+
+// Flat Stage-3 head parameter vector length: `[w_emb(V*D), final_norm(D), w_heads(26*D), b_heads(26)]`.
+tpu_zealot_distill_head_param_count :: (c: TpuZealotDistillCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_distill_cfg_valid(c) { return 0; }
+    return c.vocab_size * c.d_model + c.d_model + c.head_rows * c.d_model + c.head_rows;
+}
+
+// Zero-safe symmetric `[-127, 127]` `FeQ8` Straight-Through Estimator (`STE`) row quantizer:
+// `w_eff = w + qat_on * (clamp(round_nearest_even(w / sc), -127, 127) * sc - w)` with `sc = amax / 127.0`
+// (`sc == 0 => 0.0`, preserving zeroed rows deterministically).
+zdg_emit_ste_rows_helper :: (
+    out: [] u8,
+    w: [] ZealotMlirWriter,
+    fn_name: string,
+    rows: int,
+    cols: int
+) #effects(all) {
+    ztg_w_str(out, w, "  func.func private @"); ztg_w_str(out, w, fn_name);
+    ztg_w_str(out, w, "(%m: "); ztg_w_t2(out, w, rows, cols, "f32");
+    ztg_w_str(out, w, ", %qat_on: tensor<f32>) -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, " {\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c1 = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c127 = stablehlo.constant dense<127.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %cn127 = stablehlo.constant dense<-127.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %am = stablehlo.abs %m : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %rmax = stablehlo.reduce(%am init: %z0) applies stablehlo.maximum across dimensions = [1] : (");
+    ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c127r = stablehlo.broadcast_in_dim %c127, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc = stablehlo.divide %rmax, %c127r : "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z0r = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c1r = stablehlo.broadcast_in_dim %c1, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pos = stablehlo.compare GT, %sc, %z0r : ("); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, rows, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc_safe = stablehlo.select %pos, %sc, %c1r : "); ztg_w_t1(out, w, rows, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %inv_raw = stablehlo.divide %c1r, %sc_safe : "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %inv = stablehlo.select %pos, %inv_raw, %z0r : "); ztg_w_t1(out, w, rows, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %inv2 = stablehlo.broadcast_in_dim %inv, dims = [0] : ("); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc2 = stablehlo.broadcast_in_dim %sc, dims = [0] : ("); ztg_w_t1(out, w, rows, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %u = stablehlo.multiply %m, %inv2 : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %rn = stablehlo.round_nearest_even %u : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lo2 = stablehlo.broadcast_in_dim %cn127, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %hi2 = stablehlo.broadcast_in_dim %c127, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qc = stablehlo.clamp %lo2, %rn, %hi2 : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %deq = stablehlo.multiply %qc, %sc2 : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qb2 = stablehlo.broadcast_in_dim %qat_on, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dif = stablehlo.subtract %deq, %m : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %adj = stablehlo.multiply %qb2, %dif : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %eff = stablehlo.add %m, %adj : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %eff : "); ztg_w_t2(out, w, rows, cols, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Per-layer symmetric `FeQ8` STE weight projection across `[wq, wk, wv, wo, wgate, wfg, wfu, wfd]`,
+// leaving `f32` `norms_and_x0` (`1,666` scalars) exact.
+zdg_emit_ste_layer_helper :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    D := cfg.d_model; H := cfg.n_heads; HKV := cfg.n_kv_heads; HD := cfg.d_head;
+    KVD := HKV * HD; F := cfg.d_ff;
+    NORMS := 2 * D + 2 * HD + 2;
+    R_D := D + 2 * KVD + D + H + 2 * F; // 4,364 rows of width D = 768
+    PL := NORMS + R_D * D + D * F;
+
+    ztg_w_str(out, w, "  func.func private @zealot_ste_layer(%wl: "); ztg_w_t1(out, w, PL, "f32");
+    ztg_w_str(out, w, ", %qat_on: tensor<f32>) -> "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, " {\n");
+    ztg_w_str(out, w, "    %nrm = \"stablehlo.slice\"(%wl) {start_indices = array<i64: 0>, limit_indices = array<i64: "); ztg_w_int(out, w, NORMS); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_slice1_to_2(out, w, "%md", "%wl", PL, NORMS, R_D, D);
+    ztg_w_slice1_to_2(out, w, "%mf", "%wl", PL, NORMS + R_D * D, D, F);
+    ztg_w_str(out, w, "    %md_q = func.call @zealot_ste_rows_ld(%md, %qat_on) : ("); ztg_w_t2(out, w, R_D, D, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, R_D, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mf_q = func.call @zealot_ste_rows_lf(%mf, %qat_on) : ("); ztg_w_t2(out, w, D, F, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, D, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %md_1 = stablehlo.reshape %md_q : ("); ztg_w_t2(out, w, R_D, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, R_D * D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mf_1 = stablehlo.reshape %mf_q : ("); ztg_w_t2(out, w, D, F, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, D * F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %out = stablehlo.concatenate %nrm, %md_1, %mf_1, dim = 0 : (");
+    ztg_w_t1(out, w, NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, R_D * D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D * F, "f32");
+    ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %out : "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Exact `state_sees_no_questions` `<|cand|>` attention mask `@zealot_cand_attn_mask` matching
+// `fe_zealot_mask_allows` in `fast-encoder.coax` (`cand_j == 0 || cand_j == cand_i`, global prefix `pos_j < 5`).
+zdg_emit_cand_attn_mask_helper :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    B := cfg.micro_batch; S := cfg.seq_len;
+    ztg_w_str(out, w, "  func.func private @zealot_cand_attn_mask(%docs: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %cands: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %pos: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %win_max: tensor<i32>, %is_glb: tensor<i1>) -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, " {\n");
+    ztg_w_str(out, w, "    %di = stablehlo.broadcast_in_dim %docs, dims = [0, 1] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dj = stablehlo.broadcast_in_dim %docs, dims = [0, 2] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ci = stablehlo.broadcast_in_dim %cands, dims = [0, 1] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %cj = stablehlo.broadcast_in_dim %cands, dims = [0, 2] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pi = stablehlo.broadcast_in_dim %pos, dims = [0, 1] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pj = stablehlo.broadcast_in_dim %pos, dims = [0, 2] : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    ztg_w_str(out, w, "    %c5 = stablehlo.constant dense<5> : tensor<i32>\n");
+    ztg_w_str(out, w, "    %z3 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<i32>) -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c5_3 = stablehlo.broadcast_in_dim %c5, dims = [] : (tensor<i32>) -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %same_d = stablehlo.compare EQ, %di, %dj : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %act_d = stablehlo.compare GT, %di, %z3 : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %cj_st = stablehlo.compare EQ, %cj, %z3 : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %cj_eq = stablehlo.compare EQ, %ci, %cj : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %cand_ok = stablehlo.or %cj_st, %cj_eq : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %d1 = stablehlo.subtract %pi, %pj : "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %d2 = stablehlo.subtract %pj, %pi : "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ad = stablehlo.maximum %d1, %d2 : "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wb = stablehlo.broadcast_in_dim %win_max, dims = [] : (tensor<i32>) -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %inw = stablehlo.compare LE, %ad, %wb : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ci_pos = stablehlo.compare GT, %ci, %z3 : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pj_p5 = stablehlo.compare LT, %pj, %c5_3 : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pfx0 = stablehlo.and %ci_pos, %cj_st : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pfx = stablehlo.and %pfx0, %pj_p5 : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gb = stablehlo.broadcast_in_dim %is_glb, dims = [] : (tensor<i1>) -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %w_or_p = stablehlo.or %inw, %pfx : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %loc_ok = stablehlo.or %gb, %w_or_p : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %m0 = stablehlo.and %same_d, %act_d : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %m1 = stablehlo.and %m0, %cand_ok : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %m2 = stablehlo.and %m1, %loc_ok : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ir = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %jc = \"stablehlo.iota\"() {iota_dimension = 2 : i64} : () -> "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %diag = stablehlo.compare EQ, %ir, %jc : ("); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mout = stablehlo.or %m2, %diag : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %mout : "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Single-layer forward `@zealot_qat_layer_fwd` with symmetric per-channel `FeQ8` weight STE AND
+// dynamic per-token `FeQ8` activation STE (`hn`, `yg`, `fn`, `fact`) when `%qat_on == 1.0`.
+zdg_emit_qat_layer_fwd :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    tcfg := tpu_zealot_distill_to_trunk_cfg(cfg);
+    B := cfg.micro_batch; S := cfg.seq_len; N := B * S;
+    D := cfg.d_model; H := cfg.n_heads; HKV := cfg.n_kv_heads; G := H / HKV; HD := cfg.d_head;
+    KVD := HKV * HD; F := cfg.d_ff; HALF := HD / 2;
+    PL := tpu_zealot_layer_param_count(tcfg);
+
+    ztg_w_str(out, w, "  func.func private @zealot_qat_layer_fwd(%x_in: "); ztg_w_t2(out, w, N, D, "f32");
+    ztg_w_str(out, w, ", %x0_kv: "); ztg_w_t2(out, w, N, KVD, "f32");
+    ztg_w_str(out, w, ", %wl_in: "); ztg_w_t1(out, w, PL, "f32");
+    ztg_w_str(out, w, ", %cos: "); ztg_w_t2(out, w, N, HALF, "f32");
+    ztg_w_str(out, w, ", %sin: "); ztg_w_t2(out, w, N, HALF, "f32");
+    ztg_w_str(out, w, ", %m3: "); ztg_w_t3(out, w, B, S, S, "i1");
+    ztg_w_str(out, w, ", %qat_on: tensor<f32>) -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, " {\n");
+    ztg_w_str(out, w, "    %wl = func.call @zealot_ste_layer(%wl_in, %qat_on) : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, "\n");
+
+    o0 := 0;
+    ztg_w_str(out, w, "    %rms_a = \"stablehlo.slice\"(%wl) {start_indices = array<i64: 0>, limit_indices = array<i64: "); ztg_w_int(out, w, D); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, "\n"); o0 += D;
+    ztg_w_str(out, w, "    %rms_f = \"stablehlo.slice\"(%wl) {start_indices = array<i64: "); ztg_w_int(out, w, o0); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, o0 + D); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, "\n"); o0 += D;
+    ztg_w_str(out, w, "    %rms_q = \"stablehlo.slice\"(%wl) {start_indices = array<i64: "); ztg_w_int(out, w, o0); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, o0 + HD); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, HD, "f32"); ztg_w_str(out, w, "\n"); o0 += HD;
+    ztg_w_str(out, w, "    %rms_k = \"stablehlo.slice\"(%wl) {start_indices = array<i64: "); ztg_w_int(out, w, o0); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, o0 + HD); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, HD, "f32"); ztg_w_str(out, w, "\n"); o0 += HD;
+    ztg_w_str(out, w, "    %x0a_1 = \"stablehlo.slice\"(%wl) {start_indices = array<i64: "); ztg_w_int(out, w, o0); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, o0 + 1); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> tensor<1xf32>\n"); o0 += 2;
+
+    ztg_w_slice1_to_2(out, w, "%wq", "%wl", PL, o0, D, D); o0 += D * D;
+    ztg_w_slice1_to_2(out, w, "%wk", "%wl", PL, o0, KVD, D); o0 += KVD * D;
+    ztg_w_slice1_to_2(out, w, "%wv", "%wl", PL, o0, KVD, D); o0 += KVD * D;
+    ztg_w_slice1_to_2(out, w, "%wo", "%wl", PL, o0, D, D); o0 += D * D;
+    ztg_w_slice1_to_2(out, w, "%wgate", "%wl", PL, o0, H, D); o0 += H * D;
+    ztg_w_slice1_to_2(out, w, "%wfg", "%wl", PL, o0, F, D); o0 += F * D;
+    ztg_w_slice1_to_2(out, w, "%wfu", "%wl", PL, o0, F, D); o0 += F * D;
+    ztg_w_slice1_to_2(out, w, "%wfd", "%wl", PL, o0, D, F);
+
+    ztg_w_str(out, w, "    %hn0 = func.call @zealot_rms_d_fwd(%x_in, %rms_a) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %hn = func.call @zealot_ste_rows_nd(%hn0, %qat_on) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %hn_b = stablehlo.convert %hn : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wq_b = stablehlo.convert %wq : ("); ztg_w_t2(out, w, D, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, D, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wk_b = stablehlo.convert %wk : ("); ztg_w_t2(out, w, KVD, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, KVD, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wv_b = stablehlo.convert %wv : ("); ztg_w_t2(out, w, KVD, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, KVD, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wg_b = stablehlo.convert %wgate : ("); ztg_w_t2(out, w, H, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, H, D, "bf16"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %q0 = \"stablehlo.dot_general\"(%hn_b, %wq_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, D, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %k0 = \"stablehlo.dot_general\"(%hn_b, %wk_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, KVD, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %vp = \"stablehlo.dot_general\"(%hn_b, %wv_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, KVD, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %g0 = \"stablehlo.dot_general\"(%hn_b, %wg_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, H, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, H, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %x0ab = stablehlo.broadcast_in_dim %x0a_1, dims = [0] : (tensor<1xf32>) -> "); ztg_w_t2(out, w, 1, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x0a2 = stablehlo.reshape %x0ab : ("); ztg_w_t2(out, w, 1, KVD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x0an = stablehlo.broadcast_in_dim %x0a2, dims = [1] : ("); ztg_w_t1(out, w, KVD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x0s = stablehlo.multiply %x0an, %x0_kv : "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %v0 = stablehlo.add %vp, %x0s : "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %q0_f = stablehlo.reshape %q0 : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N * H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qn_f = func.call @zealot_rms_q_fwd(%q0_f, %rms_q) : ("); ztg_w_t2(out, w, N * H, HD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N * H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qn_3 = stablehlo.reshape %qn_f : ("); ztg_w_t2(out, w, N * H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qr_3 = func.call @zealot_apply_rope_q(%qn_3, %cos, %sin) : ("); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %k0_f = stablehlo.reshape %k0 : ("); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N * HKV, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kn_f = func.call @zealot_rms_k_fwd(%k0_f, %rms_k) : ("); ztg_w_t2(out, w, N * HKV, HD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N * HKV, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kn_3 = stablehlo.reshape %kn_f : ("); ztg_w_t2(out, w, N * HKV, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kr_3 = func.call @zealot_apply_rope_k(%kn_3, %cos, %sin) : ("); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %kb4 = stablehlo.broadcast_in_dim %kr_3, dims = [0, 1, 3] : ("); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, N, HKV, G, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ke4 = stablehlo.reshape %kb4 : ("); ztg_w_t4(out, w, N, HKV, G, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %v3 = stablehlo.reshape %v0 : ("); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %vb4 = stablehlo.broadcast_in_dim %v3, dims = [0, 1, 3] : ("); ztg_w_t3(out, w, N, HKV, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, N, HKV, G, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ve4 = stablehlo.reshape %vb4 : ("); ztg_w_t4(out, w, N, HKV, G, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %q4 = stablehlo.reshape %qr_3 : ("); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qh = stablehlo.transpose %q4, dims = [0, 2, 1, 3] : ("); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kh = stablehlo.transpose %ke4, dims = [0, 2, 1, 3] : ("); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %vh = stablehlo.transpose %ve4, dims = [0, 2, 1, 3] : ("); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %qh_b = stablehlo.convert %qh : ("); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kh_b = stablehlo.convert %kh : ("); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc_u = \"stablehlo.dot_general\"(%qh_b, %kh_b) {dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [0, 1], rhs_batching_dimensions = [0, 1], lhs_contracting_dimensions = [3], rhs_contracting_dimensions = [3]>} : (");
+    ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %chd = stablehlo.constant dense<"); ztg_w_int(out, w, HD); ztg_w_str(out, w, ".0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %isd = stablehlo.rsqrt %chd : tensor<f32>\n");
+    ztg_w_str(out, w, "    %isdb = stablehlo.broadcast_in_dim %isd, dims = [] : (tensor<f32>) -> "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc = stablehlo.multiply %sc_u, %isdb : "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mask4 = stablehlo.broadcast_in_dim %m3, dims = [0, 2, 3] : ("); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ninf = stablehlo.constant dense<-1.0e+30> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %ninf4 = stablehlo.broadcast_in_dim %ninf, dims = [] : (tensor<f32>) -> "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc_m = stablehlo.select %mask4, %sc, %ninf4 : "); ztg_w_t4(out, w, B, H, S, S, "i1"); ztg_w_str(out, w, ", "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %smax = stablehlo.reduce(%sc_m init: %ninf) applies stablehlo.maximum across dimensions = [3] : ("); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t3(out, w, B, H, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %smax4 = stablehlo.broadcast_in_dim %smax, dims = [0, 1, 2] : ("); ztg_w_t3(out, w, B, H, S, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ssh = stablehlo.subtract %sc_m, %smax4 : "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sexp = stablehlo.exponential %ssh : "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %ssum = stablehlo.reduce(%sexp init: %z0) applies stablehlo.add across dimensions = [3] : ("); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t3(out, w, B, H, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ssum4 = stablehlo.broadcast_in_dim %ssum, dims = [0, 1, 2] : ("); ztg_w_t3(out, w, B, H, S, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pr = stablehlo.divide %sexp, %ssum4 : "); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pr_b = stablehlo.convert %pr : ("); ztg_w_t4(out, w, B, H, S, S, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, S, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %vh_b = stablehlo.convert %vh : ("); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %aoh = \"stablehlo.dot_general\"(%pr_b, %vh_b) {dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [0, 1], rhs_batching_dimensions = [0, 1], lhs_contracting_dimensions = [3], rhs_contracting_dimensions = [2]>} : (");
+    ztg_w_t4(out, w, B, H, S, S, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t4(out, w, B, H, S, HD, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ao4 = stablehlo.transpose %aoh, dims = [0, 2, 1, 3] : ("); ztg_w_t4(out, w, B, H, S, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ao3 = stablehlo.reshape %ao4 : ("); ztg_w_t4(out, w, B, S, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gsig = stablehlo.logistic %g0 : "); ztg_w_t2(out, w, N, H, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gs3 = stablehlo.broadcast_in_dim %gsig, dims = [0, 1] : ("); ztg_w_t2(out, w, N, H, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %yg3 = stablehlo.multiply %ao3, %gs3 : "); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %yg0 = stablehlo.reshape %yg3 : ("); ztg_w_t3(out, w, N, H, HD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %yg = func.call @zealot_ste_rows_nd(%yg0, %qat_on) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %yg_b = stablehlo.convert %yg : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wo_b = stablehlo.convert %wo : ("); ztg_w_t2(out, w, D, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, D, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %att_o = \"stablehlo.dot_general\"(%yg_b, %wo_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, D, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x_mid = stablehlo.add %x_in, %att_o : "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %fn0 = func.call @zealot_rms_d_fwd(%x_mid, %rms_f) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fn = func.call @zealot_ste_rows_nd(%fn0, %qat_on) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fn_b = stablehlo.convert %fn : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wfg_b = stablehlo.convert %wfg : ("); ztg_w_t2(out, w, F, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, F, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wfu_b = stablehlo.convert %wfu : ("); ztg_w_t2(out, w, F, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, F, D, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wfd_b = stablehlo.convert %wfd : ("); ztg_w_t2(out, w, D, F, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, D, F, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ag = \"stablehlo.dot_general\"(%fn_b, %wfg_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, F, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %au = \"stablehlo.dot_general\"(%fn_b, %wfu_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, D, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, F, D, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %asig = stablehlo.logistic %ag : "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %asil = stablehlo.multiply %ag, %asig : "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fact0 = stablehlo.multiply %asil, %au : "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fact = func.call @zealot_ste_rows_nf(%fact0, %qat_on) : ("); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fa_b = stablehlo.convert %fact : ("); ztg_w_t2(out, w, N, F, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, F, "bf16"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ff_o = \"stablehlo.dot_general\"(%fa_b, %wfd_b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : ("); ztg_w_t2(out, w, N, F, "bf16"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, D, F, "bf16"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x_out = stablehlo.add %x_mid, %ff_o : "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %x_out : "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Reusable temperature-scaled KL + hard-label CE forward & exact analytical VJP over `[B, K]`:
+// `L = sum_b foc[b] * (w_kl * T^2 * KL(p_t^(T) || p_s^(T)) + w_ce * CE(gold[b], z_s[b]))`.
+zdg_emit_kl_ce_helper :: (
+    out: [] u8,
+    w: [] ZealotMlirWriter,
+    fn_name: string,
+    B: int,
+    K: int
+) #effects(all) {
+    ztg_w_str(out, w, "  func.func private @"); ztg_w_str(out, w, fn_name);
+    ztg_w_str(out, w, "(%zs: "); ztg_w_t2(out, w, B, K, "f32");
+    ztg_w_str(out, w, ", %zt: "); ztg_w_t2(out, w, B, K, "f32");
+    ztg_w_str(out, w, ", %gold: "); ztg_w_t1(out, w, B, "i32");
+    ztg_w_str(out, w, ", %foc: "); ztg_w_t1(out, w, B, "f32");
+    ztg_w_str(out, w, ", %temp: tensor<f32>, %w_kl: tensor<f32>, %w_ce: tensor<f32>) -> (tensor<f32>, ");
+    ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ") {\n");
+
+    ztg_w_str(out, w, "    %ninf = stablehlo.constant dense<-1.0e+30> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %tb2 = stablehlo.broadcast_in_dim %temp, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zst = stablehlo.divide %zs, %tb2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ztt = stablehlo.divide %zt, %tb2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %smx = stablehlo.reduce(%zst init: %ninf) applies stablehlo.maximum across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %smx2 = stablehlo.broadcast_in_dim %smx, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ssh = stablehlo.subtract %zst, %smx2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sex = stablehlo.exponential %ssh : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ssm = stablehlo.reduce(%sex init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %slg = stablehlo.log %ssm : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %slse = stablehlo.add %smx, %slg : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %slse2 = stablehlo.broadcast_in_dim %slse, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lps = stablehlo.subtract %zst, %slse2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ps = stablehlo.exponential %lps : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %tmx = stablehlo.reduce(%ztt init: %ninf) applies stablehlo.maximum across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tmx2 = stablehlo.broadcast_in_dim %tmx, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tsh = stablehlo.subtract %ztt, %tmx2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tex = stablehlo.exponential %tsh : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tsm = stablehlo.reduce(%tex init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tlg = stablehlo.log %tsm : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tlse = stablehlo.add %tmx, %tlg : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tlse2 = stablehlo.broadcast_in_dim %tlse, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lpt = stablehlo.subtract %ztt, %tlse2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pt = stablehlo.exponential %lpt : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %umx = stablehlo.reduce(%zs init: %ninf) applies stablehlo.maximum across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %umx2 = stablehlo.broadcast_in_dim %umx, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ush = stablehlo.subtract %zs, %umx2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %uex = stablehlo.exponential %ush : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %usm = stablehlo.reduce(%uex init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ulg = stablehlo.log %usm : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ulse = stablehlo.add %umx, %ulg : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ulse2 = stablehlo.broadcast_in_dim %ulse, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lpu = stablehlo.subtract %zs, %ulse2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pu = stablehlo.exponential %lpu : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %io = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); ztg_w_t2(out, w, B, K, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gb = stablehlo.broadcast_in_dim %gold, dims = [0] : ("); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %eq = stablehlo.compare EQ, %gb, %io : ("); ztg_w_t2(out, w, B, K, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, K, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %oh = stablehlo.convert %eq : ("); ztg_w_t2(out, w, B, K, "i1"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %ldif = stablehlo.subtract %lpt, %lps : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %klt = stablehlo.multiply %pt, %ldif : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %kl_b = stablehlo.reduce(%klt init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %cet0 = stablehlo.multiply %oh, %lpu : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ces = stablehlo.reduce(%cet0 init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ce_b = stablehlo.negate %ces : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %t2 = stablehlo.multiply %temp, %temp : tensor<f32>\n");
+    ztg_w_str(out, w, "    %wkt2 = stablehlo.multiply %w_kl, %t2 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %wkt2b = stablehlo.broadcast_in_dim %wkt2, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wceb = stablehlo.broadcast_in_dim %w_ce, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %l1 = stablehlo.multiply %wkt2b, %kl_b : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %l2 = stablehlo.multiply %wceb, %ce_b : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lt = stablehlo.add %l1, %l2 : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lf = stablehlo.multiply %foc, %lt : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lsum = stablehlo.reduce(%lf init: %z0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> tensor<f32>\n");
+
+    ztg_w_str(out, w, "    %wkt = stablehlo.multiply %w_kl, %temp : tensor<f32>\n");
+    ztg_w_str(out, w, "    %wkt2d = stablehlo.broadcast_in_dim %wkt, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wce2d = stablehlo.broadcast_in_dim %w_ce, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pd1 = stablehlo.subtract %ps, %pt : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pd2 = stablehlo.subtract %pu, %oh : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %g1 = stablehlo.multiply %wkt2d, %pd1 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %g2 = stablehlo.multiply %wce2d, %pd2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gs = stablehlo.add %g1, %g2 : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %fb2 = stablehlo.broadcast_in_dim %foc, dims = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz = stablehlo.multiply %fb2, %gs : "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %lsum, %dz : tensor<f32>, "); ztg_w_t2(out, w, B, K, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Binary verifier BCE + Brier forward & exact analytical VJP over `[B]`:
+// `L = sum_b foc[b] * (w_bce * BCE(y[b], z[b]) + w_br * (sigmoid(z[b]) - y[b])^2)`.
+zdg_emit_bce_brier_helper :: (out: [] u8, w: [] ZealotMlirWriter, fn_name: string, B: int) #effects(all) {
+    ztg_w_str(out, w, "  func.func private @"); ztg_w_str(out, w, fn_name);
+    ztg_w_str(out, w, "(%z: "); ztg_w_t1(out, w, B, "f32");
+    ztg_w_str(out, w, ", %y: "); ztg_w_t1(out, w, B, "f32");
+    ztg_w_str(out, w, ", %foc: "); ztg_w_t1(out, w, B, "f32");
+    ztg_w_str(out, w, ", %w_bce: tensor<f32>, %w_br: tensor<f32>) -> (tensor<f32>, ");
+    ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") {\n");
+
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c1 = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c2 = stablehlo.constant dense<2.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %z0b = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c1b = stablehlo.broadcast_in_dim %c1, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pos = stablehlo.maximum %z, %z0b : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %az = stablehlo.abs %z : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %naz = stablehlo.negate %az : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %enz = stablehlo.exponential %naz : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lpe = stablehlo.log_plus_one %enz : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zy = stablehlo.multiply %z, %y : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %b0 = stablehlo.subtract %pos, %zy : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %bce = stablehlo.add %b0, %lpe : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %p = stablehlo.logistic %z : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dif = stablehlo.subtract %p, %y : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %br = stablehlo.multiply %dif, %dif : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %wb_b = stablehlo.broadcast_in_dim %w_bce, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wr_b = stablehlo.broadcast_in_dim %w_br, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lb = stablehlo.multiply %wb_b, %bce : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lr = stablehlo.multiply %wr_b, %br : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lt = stablehlo.add %lb, %lr : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lf = stablehlo.multiply %foc, %lt : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lsum = stablehlo.reduce(%lf init: %z0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> tensor<f32>\n");
+
+    ztg_w_str(out, w, "    %omp = stablehlo.subtract %c1b, %p : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pq = stablehlo.multiply %p, %omp : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dpq = stablehlo.multiply %dif, %pq : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wr2 = stablehlo.multiply %c2, %w_br : tensor<f32>\n");
+    ztg_w_str(out, w, "    %wr2b = stablehlo.broadcast_in_dim %wr2, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gb = stablehlo.multiply %wb_b, %dif : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gr = stablehlo.multiply %wr2b, %dpq : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gt = stablehlo.add %gb, %gr : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz = stablehlo.multiply %foc, %gt : "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %lsum, %dz : tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// 7-tag `Zealot-Redact` BIO sequence cross-entropy + VJP over `[N, 7]` (`4x` span upweight on `tag > 0`).
+zdg_emit_bio_ce_helper :: (out: [] u8, w: [] ZealotMlirWriter, fn_name: string, N: int) #effects(all) {
+    ztg_w_str(out, w, "  func.func private @"); ztg_w_str(out, w, fn_name);
+    ztg_w_str(out, w, "(%zb: "); ztg_w_t2(out, w, N, 7, "f32");
+    ztg_w_str(out, w, ", %tags: "); ztg_w_t1(out, w, N, "i32");
+    ztg_w_str(out, w, ", %msk: "); ztg_w_t1(out, w, N, "f32");
+    ztg_w_str(out, w, ", %w_bio: tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ") {\n");
+
+    ztg_w_str(out, w, "    %ninf = stablehlo.constant dense<-1.0e+30> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %iz0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    ztg_w_str(out, w, "    %c1 = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c4 = stablehlo.constant dense<4.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %mx = stablehlo.reduce(%zb init: %ninf) applies stablehlo.maximum across dimensions = [1] : ("); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mx2 = stablehlo.broadcast_in_dim %mx, dims = [0] : ("); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sh = stablehlo.subtract %zb, %mx2 : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ex = stablehlo.exponential %sh : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sm = stablehlo.reduce(%ex init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lg = stablehlo.log %sm : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lse = stablehlo.add %mx, %lg : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lse2 = stablehlo.broadcast_in_dim %lse, dims = [0] : ("); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lp = stablehlo.subtract %zb, %lse2 : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %pr = stablehlo.exponential %lp : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %io = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); ztg_w_t2(out, w, N, 7, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tb = stablehlo.broadcast_in_dim %tags, dims = [0] : ("); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %eq = stablehlo.compare EQ, %tb, %io : ("); ztg_w_t2(out, w, N, 7, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, 7, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %oh = stablehlo.convert %eq : ("); ztg_w_t2(out, w, N, 7, "i1"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %izn = stablehlo.broadcast_in_dim %iz0, dims = [] : (tensor<i32>) -> "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tpos = stablehlo.compare GT, %tags, %izn : ("); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, N, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c1n = stablehlo.broadcast_in_dim %c1, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %c4n = stablehlo.broadcast_in_dim %c4, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %upw = stablehlo.select %tpos, %c4n, %c1n : "); ztg_w_t1(out, w, N, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wb_n = stablehlo.broadcast_in_dim %w_bio, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wt0 = stablehlo.multiply %msk, %upw : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wt = stablehlo.multiply %wt0, %wb_n : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %tlp0 = stablehlo.multiply %oh, %lp : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tlp = stablehlo.reduce(%tlp0 init: %z0) applies stablehlo.add across dimensions = [1] : ("); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %nll = stablehlo.negate %tlp : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wnll = stablehlo.multiply %wt, %nll : "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %lsum = stablehlo.reduce(%wnll init: %z0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> tensor<f32>\n");
+
+    ztg_w_str(out, w, "    %pd = stablehlo.subtract %pr, %oh : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wt2 = stablehlo.broadcast_in_dim %wt, dims = [0] : ("); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz = stablehlo.multiply %wt2, %pd : "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %lsum, %dz : tensor<f32>, "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+zdg_w_slice2_cols :: (out: [] u8, w: [] ZealotMlirWriter, dst: string, src: string, R: int, C: int, c0: int, c1: int, squeeze_1d: bool) #effects(all) {
+    w_c := c1 - c0;
+    if squeeze_1d {
+        ztg_w_str(out, w, "    "); ztg_w_str(out, w, dst); ztg_w_str(out, w, "_2 = \"stablehlo.slice\"("); ztg_w_str(out, w, src);
+        ztg_w_str(out, w, ") {start_indices = array<i64: 0, "); ztg_w_int(out, w, c0);
+        ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, R); ztg_w_str(out, w, ", "); ztg_w_int(out, w, c1);
+        ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, R, C, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, R, 1, "f32"); ztg_w_str(out, w, "\n");
+        ztg_w_str(out, w, "    "); ztg_w_str(out, w, dst); ztg_w_str(out, w, " = stablehlo.reshape "); ztg_w_str(out, w, dst); ztg_w_str(out, w, "_2 : (");
+        ztg_w_t2(out, w, R, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, R, "f32"); ztg_w_str(out, w, "\n");
+    } else {
+        ztg_w_str(out, w, "    "); ztg_w_str(out, w, dst); ztg_w_str(out, w, " = \"stablehlo.slice\"("); ztg_w_str(out, w, src);
+        ztg_w_str(out, w, ") {start_indices = array<i64: 0, "); ztg_w_int(out, w, c0);
+        ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, R); ztg_w_str(out, w, ", "); ztg_w_int(out, w, c1);
+        ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, R, C, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, R, w_c, "f32"); ztg_w_str(out, w, "\n");
+    }
+}
+
+zdg_w_slice2_i32_col :: (out: [] u8, w: [] ZealotMlirWriter, dst: string, src: string, R: int, C: int, col: int) #effects(all) {
+    ztg_w_str(out, w, "    "); ztg_w_str(out, w, dst); ztg_w_str(out, w, "_2 = \"stablehlo.slice\"("); ztg_w_str(out, w, src);
+    ztg_w_str(out, w, ") {start_indices = array<i64: 0, "); ztg_w_int(out, w, col);
+    ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, R); ztg_w_str(out, w, ", "); ztg_w_int(out, w, col + 1);
+    ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, R, C, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, R, 1, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    "); ztg_w_str(out, w, dst); ztg_w_str(out, w, " = stablehlo.reshape "); ztg_w_str(out, w, dst); ztg_w_str(out, w, "_2 : (");
+    ztg_w_t2(out, w, R, 1, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, R, "i32"); ztg_w_str(out, w, "\n");
+}
+
+// Joint multi-head readout + composite verifier-anchored KL/BCE/Brier/BIO loss & exact FP32 VJP (`0` extra trunk passes!).
+zdg_emit_heads_loss_fwd_bwd :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    B := cfg.micro_batch; S := cfg.seq_len; N := B * S; D := cfg.d_model; HR := cfg.head_rows;
+    ztg_w_str(out, w, "  func.func private @zealot_distill_heads_fwd_bwd(%x_fin: "); ztg_w_t2(out, w, N, D, "f32");
+    ztg_w_str(out, w, ", %w_heads: "); ztg_w_t2(out, w, HR, D, "f32");
+    ztg_w_str(out, w, ", %b_heads: "); ztg_w_t1(out, w, HR, "f32");
+    ztg_w_str(out, w, ", %t_flt: "); ztg_w_t2(out, w, B, 24, "f32");
+    ztg_w_str(out, w, ", %t_int: "); ztg_w_t2(out, w, B, 6, "i32");
+    ztg_w_str(out, w, ", %bio_t2: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %bio_m2: "); ztg_w_t2(out, w, B, S, "f32");
+    ztg_w_str(out, w, ") -> (tensor<f32>, tensor<f32>, ");
+    ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, ") {\n");
+
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %chalf = stablehlo.constant dense<0.5> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %temp2 = stablehlo.constant dense<2.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c070 = stablehlo.constant dense<0.7> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c035 = stablehlo.constant dense<0.35> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c015 = stablehlo.constant dense<0.15> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c010 = stablehlo.constant dense<0.10> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c005 = stablehlo.constant dense<0.05> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c002 = stablehlo.constant dense<0.02> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c_wbio = stablehlo.constant dense<0.0078125> : tensor<f32>\n");
+
+    ztg_w_str(out, w, "    %z_lin = \"stablehlo.dot_general\"(%x_fin, %w_heads) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : (");
+    ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %bb2 = stablehlo.broadcast_in_dim %b_heads, dims = [1] : ("); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %all_z = stablehlo.add %z_lin, %bb2 : "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z3 = stablehlo.reshape %all_z : ("); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, HR, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %zp0_3 = \"stablehlo.slice\"(%z3) {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: "); ztg_w_int(out, w, B); ztg_w_str(out, w, ", 1, "); ztg_w_int(out, w, HR); ztg_w_str(out, w, ">, strides = array<i64: 1, 1, 1>} : ("); ztg_w_t3(out, w, B, S, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zp1_3 = \"stablehlo.slice\"(%z3) {start_indices = array<i64: 0, 1, 0>, limit_indices = array<i64: "); ztg_w_int(out, w, B); ztg_w_str(out, w, ", 2, "); ztg_w_int(out, w, HR); ztg_w_str(out, w, ">, strides = array<i64: 1, 1, 1>} : ("); ztg_w_t3(out, w, B, S, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zp0 = stablehlo.reshape %zp0_3 : ("); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zp1 = stablehlo.reshape %zp1_3 : ("); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zps = stablehlo.add %zp0, %zp1 : "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %chb = stablehlo.broadcast_in_dim %chalf, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zp = stablehlo.multiply %chb, %zps : "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+
+    zdg_w_slice2_cols(out, w, "%z_gate", "%zp", B, HR, 0, 7, false);
+    zdg_w_slice2_cols(out, w, "%z_comp", "%zp", B, HR, 7, 8, true);
+    zdg_w_slice2_cols(out, w, "%z_dest", "%zp", B, HR, 8, 9, true);
+    zdg_w_slice2_cols(out, w, "%z_watch", "%zp", B, HR, 9, 13, false);
+    zdg_w_slice2_cols(out, w, "%z_sc4", "%zp", B, HR, 14, 18, false);
+    zdg_w_slice2_cols(out, w, "%z_thr", "%zp", B, HR, 25, 26, true);
+
+    zdg_w_slice2_cols(out, w, "%t_gate", "%t_flt", B, 24, 0, 7, false);
+    zdg_w_slice2_cols(out, w, "%t_watch", "%t_flt", B, 24, 7, 11, false);
+    zdg_w_slice2_cols(out, w, "%t_cand", "%t_flt", B, 24, 11, 13, false);
+    zdg_w_slice2_cols(out, w, "%t_sc4", "%t_flt", B, 24, 13, 17, false);
+    zdg_w_slice2_cols(out, w, "%foc", "%t_flt", B, 24, 17, 18, true);
+    zdg_w_slice2_cols(out, w, "%y_comp", "%t_flt", B, 24, 18, 19, true);
+    zdg_w_slice2_cols(out, w, "%y_dest", "%t_flt", B, 24, 19, 20, true);
+    zdg_w_slice2_cols(out, w, "%y_thr", "%t_flt", B, 24, 20, 21, true);
+    zdg_w_slice2_cols(out, w, "%yc0", "%t_flt", B, 24, 21, 22, true);
+    zdg_w_slice2_cols(out, w, "%yc1", "%t_flt", B, 24, 22, 23, true);
+    zdg_w_slice2_cols(out, w, "%vex", "%t_flt", B, 24, 23, 24, true);
+
+    zdg_w_slice2_i32_col(out, w, "%g_gate", "%t_int", B, 6, 0);
+    zdg_w_slice2_i32_col(out, w, "%g_watch", "%t_int", B, 6, 1);
+    zdg_w_slice2_i32_col(out, w, "%g_cand", "%t_int", B, 6, 2);
+    zdg_w_slice2_i32_col(out, w, "%g_sc4", "%t_int", B, 6, 3);
+    zdg_w_slice2_i32_col(out, w, "%cpos0", "%t_int", B, 6, 4);
+    zdg_w_slice2_i32_col(out, w, "%cpos1", "%t_int", B, 6, 5);
+
+    zdg_w_slice2_cols(out, w, "%z_col13", "%all_z", N, HR, 13, 14, false);
+    ztg_w_str(out, w, "    %zc0_2 = func.call @zealot_cand_gather(%z_col13, %cpos0) : ("); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zc1_2 = func.call @zealot_cand_gather(%z_col13, %cpos1) : ("); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zc0 = stablehlo.reshape %zc0_2 : ("); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zc1 = stablehlo.reshape %zc1_2 : ("); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zc_pair = stablehlo.concatenate %zc0_2, %zc1_2, dim = 1 : ("); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 2, "f32"); ztg_w_str(out, w, "\n");
+
+    zdg_w_slice2_cols(out, w, "%z_bio", "%all_z", N, HR, 18, 25, false);
+    ztg_w_str(out, w, "    %bt1 = stablehlo.reshape %bio_t2 : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %bm1 = stablehlo.reshape %bio_m2 : ("); ztg_w_t2(out, w, B, S, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %rg:2 = func.call @zealot_kl_ce_7(%z_gate, %t_gate, %g_gate, %foc, %temp2, %c070, %c005) : ("); ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rc:2 = func.call @zealot_bce_brier(%z_comp, %y_comp, %foc, %c015, %c005) : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rd:2 = func.call @zealot_bce_brier(%z_dest, %y_dest, %foc, %c015, %c005) : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rw:2 = func.call @zealot_kl_ce_4(%z_watch, %t_watch, %g_watch, %foc, %temp2, %c035, %c015) : ("); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rs:2 = func.call @zealot_kl_ce_4(%z_sc4, %t_sc4, %g_sc4, %foc, %temp2, %c035, %c015) : ("); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rt:2 = func.call @zealot_bce_brier(%z_thr, %y_thr, %foc, %c015, %c005) : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rk:2 = func.call @zealot_kl_ce_2(%zc_pair, %t_cand, %g_cand, %foc, %temp2, %c035, %c015) : ("); ztg_w_t2(out, w, B, 2, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 2, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, B, 2, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rn0:2 = func.call @zealot_bce_brier(%zc0, %yc0, %foc, %c010, %c002) : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rn1:2 = func.call @zealot_bce_brier(%zc1, %yc1, %foc, %c010, %c002) : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> (tensor<f32>, "); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %rb:2 = func.call @zealot_bio_ce(%z_bio, %bt1, %bm1, %c_wbio) : ("); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, N, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> (tensor<f32>, "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ")\n");
+
+    ztg_w_str(out, w, "    %l01 = stablehlo.add %rg#0, %rc#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l02 = stablehlo.add %l01, %rd#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l03 = stablehlo.add %l02, %rw#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l04 = stablehlo.add %l03, %rs#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l05 = stablehlo.add %l04, %rt#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l06 = stablehlo.add %l05, %rk#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l07 = stablehlo.add %l06, %rn0#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %l08 = stablehlo.add %l07, %rn1#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %lsum = stablehlo.add %l08, %rb#0 : tensor<f32>\n");
+    ztg_w_str(out, w, "    %exsum = stablehlo.reduce(%vex init: %z0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> tensor<f32>\n");
+
+    ztg_w_str(out, w, "    %drc2 = stablehlo.reshape %rc#1 : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %drd2 = stablehlo.reshape %rd#1 : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %drt2 = stablehlo.reshape %rt#1 : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zb_1 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zb_7 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dzp_u = stablehlo.concatenate %rg#1, %drc2, %drd2, %rw#1, %zb_1, %rs#1, %zb_7, %drt2, dim = 1 : (");
+    ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dzp_h = stablehlo.multiply %chb, %dzp_u : "); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dzp_3 = stablehlo.reshape %dzp_h : ("); ztg_w_t2(out, w, B, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z_tail = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t3(out, w, B, S - 2, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz_pl3 = stablehlo.concatenate %dzp_3, %dzp_3, %z_tail, dim = 1 : ("); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, 1, HR, "f32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S - 2, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t3(out, w, B, S, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz_pl = stablehlo.reshape %dz_pl3 : ("); ztg_w_t3(out, w, B, S, HR, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+
+    zdg_w_slice2_cols(out, w, "%drk0", "%rk#1", B, 2, 0, 1, false);
+    zdg_w_slice2_cols(out, w, "%drk1", "%rk#1", B, 2, 1, 2, false);
+    ztg_w_str(out, w, "    %drn0_2 = stablehlo.reshape %rn0#1 : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %drn1_2 = stablehlo.reshape %rn1#1 : ("); ztg_w_t1(out, w, B, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dzc0 = stablehlo.add %drk0, %drn0_2 : "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dzc1 = stablehlo.add %drk1, %drn1_2 : "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc0 = func.call @zealot_cand_scatter_add(%cpos0, %dzc0) : ("); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %sc1 = func.call @zealot_cand_scatter_add(%cpos1, %dzc1) : ("); ztg_w_t1(out, w, B, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz_c13 = stablehlo.add %sc0, %sc1 : "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %zn_13 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, N, 13, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zn_4 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, N, 4, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %zn_1 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dz_tk = stablehlo.concatenate %zn_13, %dz_c13, %zn_4, %rb#1, %zn_1, dim = 1 : (");
+    ztg_w_t2(out, w, N, 13, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, 4, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, 7, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, 1, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %dz_all = stablehlo.add %dz_pl, %dz_tk : "); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dx_fin = \"stablehlo.dot_general\"(%dz_all, %w_heads) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (");
+    ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dw_hd = \"stablehlo.dot_general\"(%dz_all, %x_fin) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>} : (");
+    ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %db_hd = stablehlo.reduce(%dz_all init: %z0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t2(out, w, N, HR, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %lsum, %exsum, %dx_fin, %dw_hd, %db_hd : tensor<f32>, tensor<f32>, ");
+    ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Microbatch forward + STE QAT + 26-row multi-head VJP `@zealot_distill_micro_fwd_bwd`.
+zdg_emit_distill_micro_fwd_bwd :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    tcfg := tpu_zealot_distill_to_trunk_cfg(cfg);
+    B := cfg.micro_batch; S := cfg.seq_len; N := B * S;
+    V := cfg.vocab_size; D := cfg.d_model; L := cfg.n_layers; HR := cfg.head_rows;
+    KVD := cfg.n_kv_heads * cfg.d_head; HALF := cfg.d_head / 2;
+    PL := tpu_zealot_layer_param_count(tcfg);
+    NHD := tpu_zealot_distill_head_param_count(cfg);
+
+    ztg_w_str(out, w, "  func.func private @zealot_distill_micro_fwd_bwd(%w_tr: "); ztg_w_t2(out, w, L, PL, "f32");
+    ztg_w_str(out, w, ", %w_hd: "); ztg_w_t1(out, w, NHD, "f32");
+    ztg_w_str(out, w, ", %tok2: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %docs: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %cnds: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %pos: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %bio_t2: "); ztg_w_t2(out, w, B, S, "i32");
+    ztg_w_str(out, w, ", %bio_m2: "); ztg_w_t2(out, w, B, S, "f32");
+    ztg_w_str(out, w, ", %t_flt: "); ztg_w_t2(out, w, B, 24, "f32");
+    ztg_w_str(out, w, ", %t_int: "); ztg_w_t2(out, w, B, 6, "i32");
+    ztg_w_str(out, w, ", %theta: tensor<f32>, %qat_on: tensor<f32>) -> (tensor<f32>, tensor<f32>, ");
+    ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ") {\n");
+
+    ztg_w_slice1_to_2(out, w, "%w_emb0", "%w_hd", NHD, 0, V, D);
+    ztg_w_str(out, w, "    %f_norm = \"stablehlo.slice\"(%w_hd) {start_indices = array<i64: "); ztg_w_int(out, w, V * D);
+    ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, V * D + D);
+    ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_slice1_to_2(out, w, "%w_heads", "%w_hd", NHD, V * D + D, HR, D);
+    ztg_w_str(out, w, "    %b_heads = \"stablehlo.slice\"(%w_hd) {start_indices = array<i64: "); ztg_w_int(out, w, V * D + D + HR * D);
+    ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, NHD);
+    ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %w_emb = func.call @zealot_ste_rows_vd(%w_emb0, %qat_on) : ("); ztg_w_t2(out, w, V, D, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, V, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %tok1 = stablehlo.reshape %tok2 : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x_0 = func.call @zealot_emb_gather(%w_emb, %tok1) : ("); ztg_w_t2(out, w, V, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %x0_kv = \"stablehlo.slice\"(%x_0) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: "); ztg_w_int(out, w, N); ztg_w_str(out, w, ", "); ztg_w_int(out, w, KVD);
+    ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %rt:2 = func.call @zealot_rope_tables(%pos, %theta) : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", tensor<f32>) -> ("); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %w_loc = stablehlo.constant dense<"); ztg_w_int(out, w, cfg.window); ztg_w_str(out, w, "> : tensor<i32>\n");
+    ztg_w_str(out, w, "    %w_glb = stablehlo.constant dense<"); ztg_w_int(out, w, S); ztg_w_str(out, w, "> : tensor<i32>\n");
+    ztg_w_str(out, w, "    %bf = stablehlo.constant dense<false> : tensor<i1>\n");
+    ztg_w_str(out, w, "    %bt = stablehlo.constant dense<true> : tensor<i1>\n");
+    ztg_w_str(out, w, "    %m_loc = func.call @zealot_cand_attn_mask(%docs, %cnds, %pos, %w_loc, %bf) : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", tensor<i32>, tensor<i1>) -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %m_glb = func.call @zealot_cand_attn_mask(%docs, %cnds, %pos, %w_glb, %bt) : ("); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", tensor<i32>, tensor<i1>) -> "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, "\n");
+
+    for l: 0..<L {
+        ztg_w_str(out, w, "    %wl2_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = \"stablehlo.slice\"(%w_tr) {start_indices = array<i64: "); ztg_w_int(out, w, l); ztg_w_str(out, w, ", 0>, limit_indices = array<i64: "); ztg_w_int(out, w, l + 1); ztg_w_str(out, w, ", "); ztg_w_int(out, w, PL);
+        ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, 1, PL, "f32"); ztg_w_str(out, w, "\n");
+        ztg_w_str(out, w, "    %wl0_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = stablehlo.reshape %wl2_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " : ("); ztg_w_t2(out, w, 1, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, "\n");
+        ztg_w_str(out, w, "    %wl_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = func.call @zealot_ste_layer(%wl0_"); ztg_w_int(out, w, l); ztg_w_str(out, w, ", %qat_on) : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, "\n");
+        m_sym := ifx tpu_zealot_is_global_layer(l) then "%m_glb" else "%m_loc";
+        ztg_w_str(out, w, "    %x_"); ztg_w_int(out, w, l + 1); ztg_w_str(out, w, " = func.call @zealot_qat_layer_fwd(%x_"); ztg_w_int(out, w, l); ztg_w_str(out, w, ", %x0_kv, %wl0_"); ztg_w_int(out, w, l); ztg_w_str(out, w, ", %rt#0, %rt#1, "); ztg_w_str(out, w, m_sym);
+        ztg_w_str(out, w, ", %qat_on) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ", ");
+        ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, ", tensor<f32>) -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    }
+
+    ztg_w_str(out, w, "    %x_fin = func.call @zealot_rms_d_fwd(%x_"); ztg_w_int(out, w, L); ztg_w_str(out, w, ", %f_norm) : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %hd:5 = func.call @zealot_distill_heads_fwd_bwd(%x_fin, %w_heads, %b_heads, %t_flt, %t_int, %bio_t2, %bio_m2) : (");
+    ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t2(out, w, B, 24, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, 6, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, B, S, "f32");
+    ztg_w_str(out, w, ") -> (tensor<f32>, tensor<f32>, "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR, "f32"); ztg_w_str(out, w, ")\n");
+
+    ztg_w_str(out, w, "    %fn_v:2 = func.call @zealot_rms_d_vjp(%x_"); ztg_w_int(out, w, L); ztg_w_str(out, w, ", %f_norm, %hd#2) : (");
+    ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, D, "f32");
+    ztg_w_str(out, w, ") -> ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %dy_"); ztg_w_int(out, w, L); ztg_w_str(out, w, " = stablehlo.reshape %fn_v#0 : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %dx0_acc_"); ztg_w_int(out, w, L); ztg_w_str(out, w, " = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+
+    for rev: 0..<L {
+        l := L - 1 - rev;
+        m_sym := ifx tpu_zealot_is_global_layer(l) then "%m_glb" else "%m_loc";
+        ztg_w_str(out, w, "    %lb_"); ztg_w_int(out, w, l); ztg_w_str(out, w, ":3 = func.call @zealot_layer_fwd_bwd(%x_"); ztg_w_int(out, w, l); ztg_w_str(out, w, ", %x0_kv, %dy_"); ztg_w_int(out, w, l + 1); ztg_w_str(out, w, ", %wl_"); ztg_w_int(out, w, l);
+        ztg_w_str(out, w, ", %rt#0, %rt#1, "); ztg_w_str(out, w, m_sym); ztg_w_str(out, w, ") : (");
+        ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ", ");
+        ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, HALF, "f32"); ztg_w_str(out, w, ", "); ztg_w_t3(out, w, B, S, S, "i1"); ztg_w_str(out, w, ") -> (");
+        ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ")\n");
+        ztg_w_str(out, w, "    %dy_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = stablehlo.reshape %lb_"); ztg_w_int(out, w, l); ztg_w_str(out, w, "#0 : ("); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+        ztg_w_str(out, w, "    %dx0_acc_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = stablehlo.add %dx0_acc_"); ztg_w_int(out, w, l + 1); ztg_w_str(out, w, ", %lb_"); ztg_w_int(out, w, l); ztg_w_str(out, w, "#1 : "); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, "\n");
+        ztg_w_str(out, w, "    %dwl2_"); ztg_w_int(out, w, l); ztg_w_str(out, w, " = stablehlo.reshape %lb_"); ztg_w_int(out, w, l); ztg_w_str(out, w, "#2 : ("); ztg_w_t1(out, w, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, 1, PL, "f32"); ztg_w_str(out, w, "\n");
+    }
+
+    ztg_w_str(out, w, "    %dw_tr = stablehlo.concatenate ");
+    for l: 0..<L {
+        if l > 0 { ztg_w_str(out, w, ", "); }
+        ztg_w_str(out, w, "%dwl2_"); ztg_w_int(out, w, l);
+    }
+    ztg_w_str(out, w, ", dim = 0 : (");
+    for l: 0..<L {
+        if l > 0 { ztg_w_str(out, w, ", "); }
+        ztg_w_t2(out, w, 1, PL, "f32");
+    }
+    ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %z_rem = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w, N, D - KVD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dx0_full = stablehlo.concatenate %dx0_acc_0, %z_rem, dim = 1 : ("); ztg_w_t2(out, w, N, KVD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, D - KVD, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dx_emb = stablehlo.add %dy_0, %dx0_full : "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dw_emb = func.call @zealot_emb_onehot_grad(%tok1, %dx_emb) : ("); ztg_w_t1(out, w, N, "i32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, N, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, V, D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dwe_1 = stablehlo.reshape %dw_emb : ("); ztg_w_t2(out, w, V, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, V * D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dwh_1 = stablehlo.reshape %hd#3 : ("); ztg_w_t2(out, w, HR, D, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, HR * D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %dw_hd = stablehlo.concatenate %dwe_1, %fn_v#1, %dwh_1, %hd#4, dim = 0 : (");
+    ztg_w_t1(out, w, V * D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR * D, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, HR, "f32");
+    ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    return %hd#0, %hd#1, %dw_tr, %dw_hd : tensor<f32>, tensor<f32>, "); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, "\n  }\n");
+}
+
+// Per-Head Muon / Dion3 (`f16`/`f32` Gram NS, `0` `bf16`) + AdamW (`0.0` WD on 1D norms & biases) + SkipStep guard.
+zdg_emit_distill_opt_update :: (out: [] u8, w: [] ZealotMlirWriter, cfg: TpuZealotDistillCfg) #effects(all) {
+    tcfg := tpu_zealot_distill_to_trunk_cfg(cfg);
+    V := cfg.vocab_size; D := cfg.d_model; L := cfg.n_layers; H := cfg.n_heads; HKV := cfg.n_kv_heads;
+    HD := cfg.d_head; KVD := HKV * HD; F := cfg.d_ff; HR := cfg.head_rows;
+    NORMS := 2 * D + 2 * HD + 2;
+    PL := tpu_zealot_layer_param_count(tcfg);
+    M2D := PL - NORMS;
+    NHD := tpu_zealot_distill_head_param_count(cfg);
+    NA := NHD + L * NORMS;
+    E_QKV := (D + 2 * KVD) * D; E_WO := D * D; E_WG := H * D; E_FFGU := 2 * F * D; E_FFDN := D * F;
+
+    ztg_w_str(out, w, "  func.func private @zealot_distill_opt_and_skip(%w_tr: "); ztg_w_t2(out, w, L, PL, "f32");
+    ztg_w_str(out, w, ", %mom: "); ztg_w_t2(out, w, L, M2D, "f32");
+    ztg_w_str(out, w, ", %w_hd: "); ztg_w_t1(out, w, NHD, "f32");
+    ztg_w_str(out, w, ", %am: "); ztg_w_t1(out, w, NA, "f32");
+    ztg_w_str(out, w, ", %av: "); ztg_w_t1(out, w, NA, "f32");
+    ztg_w_str(out, w, ", %g_tr: "); ztg_w_t2(out, w, L, PL, "f32");
+    ztg_w_str(out, w, ", %g_hd: "); ztg_w_t1(out, w, NA - L * NORMS, "f32");
+    ztg_w_str(out, w, ", %loss: tensor<f32>, %gnorm: tensor<f32>, %lr_m: tensor<f32>, %lr_a: tensor<f32>, %wd_m: tensor<f32>, %wd_e: tensor<f32>, %sp_lim: tensor<f32>) -> (");
+    ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, M2D, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ", tensor<f32>) {\n");
+
+    ztg_w_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %c1 = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    ztg_w_str(out, w, "    %wn2 = \"stablehlo.slice\"(%w_tr) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: "); ztg_w_int(out, w, L); ztg_w_str(out, w, ", "); ztg_w_int(out, w, NORMS); ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gn2 = \"stablehlo.slice\"(%g_tr) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: "); ztg_w_int(out, w, L); ztg_w_str(out, w, ", "); ztg_w_int(out, w, NORMS); ztg_w_str(out, w, ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %wn1 = stablehlo.reshape %wn2 : ("); ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %gn1 = stablehlo.reshape %gn2 : ("); ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %am_h = \"stablehlo.slice\"(%am) {start_indices = array<i64: 0>, limit_indices = array<i64: "); ztg_w_int(out, w, NHD); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %av_h = \"stablehlo.slice\"(%av) {start_indices = array<i64: 0>, limit_indices = array<i64: "); ztg_w_int(out, w, NHD); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %am_n = \"stablehlo.slice\"(%am) {start_indices = array<i64: "); ztg_w_int(out, w, NHD); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, NA); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %av_n = \"stablehlo.slice\"(%av) {start_indices = array<i64: "); ztg_w_int(out, w, NHD); ztg_w_str(out, w, ">, limit_indices = array<i64: "); ztg_w_int(out, w, NA); ztg_w_str(out, w, ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %ah:3 = func.call @zealot_adamw_heads_d(%w_hd, %am_h, %av_h, %g_hd, %lr_a, %wd_e) : ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %an:3 = func.call @zealot_adamw_norms_d(%wn1, %am_n, %av_n, %gn1, %lr_a, %z0) : ("); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", tensor<f32>, tensor<f32>) -> ("); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ")\n");
+    ztg_w_str(out, w, "    %wn_nrm = stablehlo.reshape %an#0 : ("); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, "\n");
+    _ = V; _ = HR;
+
+    ow := NORMS; om := 0;
+    ztg_w_dion_group(out, w, "qkv", "zealot_dion3_qkv", L, M2D, PL, ow, om, E_QKV, L * (H + 2 * HKV), HD, D); ow += E_QKV; om += E_QKV;
+    ztg_w_dion_group(out, w, "wo", "zealot_dion3_wo", L, M2D, PL, ow, om, E_WO, L, D, D); ow += E_WO; om += E_WO;
+    ztg_w_dion_group(out, w, "wg", "zealot_dion3_gate", L, M2D, PL, ow, om, E_WG, L, H, D); ow += E_WG; om += E_WG;
+    ztg_w_dion_group(out, w, "ffgu", "zealot_dion3_ffgu", L, M2D, PL, ow, om, E_FFGU, L * 2, F, D); ow += E_FFGU; om += E_FFGU;
+    ztg_w_dion_group(out, w, "ffdn", "zealot_dion3_ffdn", L, M2D, PL, ow, om, E_FFDN, L, D, F);
+
+    ztg_w_str(out, w, "    %w_tr_c = stablehlo.concatenate %wn_nrm, %wn_qkv, %wn_wo, %wn_wg, %wn_ffgu, %wn_ffdn, dim = 1 : (");
+    ztg_w_t2(out, w, L, NORMS, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_QKV, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_WO, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_WG, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_FFGU, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_FFDN, "f32");
+    ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mom_c = stablehlo.concatenate %mn_qkv, %mn_wo, %mn_wg, %mn_ffgu, %mn_ffdn, dim = 1 : (");
+    ztg_w_t2(out, w, L, E_QKV, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_WO, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_WG, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_FFGU, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, E_FFDN, "f32");
+    ztg_w_str(out, w, ") -> "); ztg_w_t2(out, w, L, M2D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %am_c = stablehlo.concatenate %ah#1, %an#1, dim = 0 : ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %av_c = stablehlo.concatenate %ah#2, %an#2, dim = 0 : ("); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, L * NORMS, "f32"); ztg_w_str(out, w, ") -> "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, "\n");
+
+    ztg_w_str(out, w, "    %fl = stablehlo.is_finite %loss : (tensor<f32>) -> tensor<i1>\n");
+    ztg_w_str(out, w, "    %fg = stablehlo.is_finite %gnorm : (tensor<f32>) -> tensor<i1>\n");
+    ztg_w_str(out, w, "    %le = stablehlo.compare LE, %loss, %sp_lim : (tensor<f32>, tensor<f32>) -> tensor<i1>\n");
+    ztg_w_str(out, w, "    %ok0 = stablehlo.and %fl, %fg : tensor<i1>\n");
+    ztg_w_str(out, w, "    %ok = stablehlo.and %ok0, %le : tensor<i1>\n");
+    ztg_w_str(out, w, "    %ok_tr = stablehlo.broadcast_in_dim %ok, dims = [] : (tensor<i1>) -> "); ztg_w_t2(out, w, L, PL, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ok_mm = stablehlo.broadcast_in_dim %ok, dims = [] : (tensor<i1>) -> "); ztg_w_t2(out, w, L, M2D, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ok_hd = stablehlo.broadcast_in_dim %ok, dims = [] : (tensor<i1>) -> "); ztg_w_t1(out, w, NHD, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %ok_ad = stablehlo.broadcast_in_dim %ok, dims = [] : (tensor<i1>) -> "); ztg_w_t1(out, w, NA, "i1"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %w_tr_o = stablehlo.select %ok_tr, %w_tr_c, %w_tr : "); ztg_w_t2(out, w, L, PL, "i1"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %mom_o = stablehlo.select %ok_mm, %mom_c, %mom : "); ztg_w_t2(out, w, L, M2D, "i1"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, M2D, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %w_hd_o = stablehlo.select %ok_hd, %ah#0, %w_hd : "); ztg_w_t1(out, w, NHD, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %am_o = stablehlo.select %ok_ad, %am_c, %am : "); ztg_w_t1(out, w, NA, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %av_o = stablehlo.select %ok_ad, %av_c, %av : "); ztg_w_t1(out, w, NA, "i1"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, "\n");
+    ztg_w_str(out, w, "    %skip_f = stablehlo.select %ok, %z0, %c1 : tensor<i1>, tensor<f32>\n");
+    ztg_w_str(out, w, "    return %w_tr_o, %mom_o, %w_hd_o, %am_o, %av_o, %skip_f : ");
+    ztg_w_t2(out, w, L, PL, "f32"); ztg_w_str(out, w, ", "); ztg_w_t2(out, w, L, M2D, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t1(out, w, NHD, "f32"); ztg_w_str(out, w, ", "); ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ", ");
+    ztg_w_t1(out, w, NA, "f32"); ztg_w_str(out, w, ", tensor<f32>\n  }\n");
+}
+
+// Emit complete in-graph pmap Stage-3 Distillation + `FeQ8` QAT StableHLO module `@psionic_zealot_distill_qat_step`.
+// `%hp: tensor<7xf32>` = `[lr_muon, lr_adam, wd_muon, wd_emb, spike_limit, rope_theta, qat_on]`.
+tpu_zealot_emit_distill_qat_step_module :: (out: [] u8, cfg: TpuZealotDistillCfg) -> ZealotEmitResult #export_c #effects(all) {
+    if !tpu_zealot_distill_cfg_valid(cfg) { return ZealotEmitResult.{status = ZealotEmitStatus.shape}; }
+    tcfg := tpu_zealot_distill_to_trunk_cfg(cfg);
+    w: [1] ZealotMlirWriter;
+    B := cfg.micro_batch; S := cfg.seq_len; N := B * S;
+    NM := cfg.batch_per_rep / B;
+    V := cfg.vocab_size; D := cfg.d_model; L := cfg.n_layers; H := cfg.n_heads; HKV := cfg.n_kv_heads;
+    HD := cfg.d_head; KVD := HKV * HD; F := cfg.d_ff;
+    NORMS := 2 * D + 2 * HD + 2;
+    R_D := D + 2 * KVD + D + H + 2 * F;
+    PL := tpu_zealot_layer_param_count(tcfg);
+    M2D := PL - NORMS;
+    NHD := tpu_zealot_distill_head_param_count(cfg);
+    NA := NHD + L * NORMS;
+
+    ztg_w_str(out, w[..], "module @psionic_zealot_distill_qat_step attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = ");
+    ztg_w_int(out, w[..], cfg.num_replicas); ztg_w_str(out, w[..], " : i32} {\n");
+
+    ztg_emit_gather_scatter_helpers(out, w[..], "zealot_emb_gather", "zealot_emb_scatter_add", V, D, N);
+    ztg_emit_gather_scatter_helpers(out, w[..], "zealot_cand_gather", "zealot_cand_scatter_add", N, 1, B);
+    ztg_emit_onehot_grad_helper(out, w[..], "zealot_emb_onehot_grad", V, D, N);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_d_fwd", "zealot_rms_d_vjp", N, D);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_q_fwd", "zealot_rms_q_vjp", N * H, HD);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_k_fwd", "zealot_rms_k_vjp", N * HKV, HD);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_q", N, H, HD, false);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_q_vjp", N, H, HD, true);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_k", N, HKV, HD, false);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_k_vjp", N, HKV, HD, true);
+    ztg_emit_rope_tables_helper(out, w[..], tcfg);
+    ztg_emit_swiglu_vjp_helper(out, w[..], tcfg);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_vd", V, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_ld", R_D, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_lf", D, F);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_nd", N, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_nf", N, F);
+    zdg_emit_ste_layer_helper(out, w[..], cfg);
+    zdg_emit_cand_attn_mask_helper(out, w[..], cfg);
+    zdg_emit_qat_layer_fwd(out, w[..], cfg);
+    ztg_emit_layer_fwd_bwd(out, w[..], tcfg);
+    zdg_emit_kl_ce_helper(out, w[..], "zealot_kl_ce_7", B, 7);
+    zdg_emit_kl_ce_helper(out, w[..], "zealot_kl_ce_4", B, 4);
+    zdg_emit_kl_ce_helper(out, w[..], "zealot_kl_ce_2", B, 2);
+    zdg_emit_bce_brier_helper(out, w[..], "zealot_bce_brier", B);
+    zdg_emit_bio_ce_helper(out, w[..], "zealot_bio_ce", N);
+    zdg_emit_heads_loss_fwd_bwd(out, w[..], cfg);
+    zdg_emit_distill_micro_fwd_bwd(out, w[..], cfg);
+    ztg_emit_dion3_batch_step(out, w[..], "zealot_dion3_qkv", L * (H + 2 * HKV), HD, D, cfg.use_f16_gram);
+    ztg_emit_dion3_batch_step(out, w[..], "zealot_dion3_wo", L, D, D, cfg.use_f16_gram);
+    ztg_emit_dion3_batch_step(out, w[..], "zealot_dion3_gate", L, H, D, cfg.use_f16_gram);
+    ztg_emit_dion3_batch_step(out, w[..], "zealot_dion3_ffgu", L * 2, F, D, cfg.use_f16_gram);
+    ztg_emit_dion3_batch_step(out, w[..], "zealot_dion3_ffdn", L, D, F, cfg.use_f16_gram);
+    ztg_emit_adamw_1d_step(out, w[..], "zealot_adamw_heads_d", NHD);
+    ztg_emit_adamw_1d_step(out, w[..], "zealot_adamw_norms_d", L * NORMS);
+    zdg_emit_distill_opt_update(out, w[..], cfg);
+
+    ztg_w_str(out, w[..], "  func.func @main(%w_tr: "); ztg_w_t2(out, w[..], L, PL, "f32");
+    if cfg.donate_state { ztg_w_str(out, w[..], " {tf.aliasing_output = 0 : i32}"); }
+    ztg_w_str(out, w[..], ", %mom: "); ztg_w_t2(out, w[..], L, M2D, "f32");
+    if cfg.donate_state { ztg_w_str(out, w[..], " {tf.aliasing_output = 1 : i32}"); }
+    ztg_w_str(out, w[..], ", %w_hd: "); ztg_w_t1(out, w[..], NHD, "f32");
+    if cfg.donate_state { ztg_w_str(out, w[..], " {tf.aliasing_output = 2 : i32}"); }
+    ztg_w_str(out, w[..], ", %am: "); ztg_w_t1(out, w[..], NA, "f32");
+    if cfg.donate_state { ztg_w_str(out, w[..], " {tf.aliasing_output = 3 : i32}"); }
+    ztg_w_str(out, w[..], ", %av: "); ztg_w_t1(out, w[..], NA, "f32");
+    if cfg.donate_state { ztg_w_str(out, w[..], " {tf.aliasing_output = 4 : i32}"); }
+    ztg_w_str(out, w[..], ", %tok3: "); ztg_w_t3(out, w[..], NM, B, S, "i32");
+    ztg_w_str(out, w[..], ", %doc3: "); ztg_w_t3(out, w[..], NM, B, S, "i32");
+    ztg_w_str(out, w[..], ", %cnd3: "); ztg_w_t3(out, w[..], NM, B, S, "i32");
+    ztg_w_str(out, w[..], ", %pos3: "); ztg_w_t3(out, w[..], NM, B, S, "i32");
+    ztg_w_str(out, w[..], ", %bio3: "); ztg_w_t3(out, w[..], NM, B, S, "i32");
+    ztg_w_str(out, w[..], ", %bmk3: "); ztg_w_t3(out, w[..], NM, B, S, "f32");
+    ztg_w_str(out, w[..], ", %tflt3: "); ztg_w_t3(out, w[..], NM, B, 24, "f32");
+    ztg_w_str(out, w[..], ", %tint3: "); ztg_w_t3(out, w[..], NM, B, 6, "i32");
+    ztg_w_str(out, w[..], ", %hp: tensor<7xf32>) -> (");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], L, M2D, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", tensor<4xf32>) {\n");
+
+    for hi: 0..<7 {
+        ztg_w_str(out, w[..], "    %hp1_"); ztg_w_int(out, w[..], hi); ztg_w_str(out, w[..], " = \"stablehlo.slice\"(%hp) {start_indices = array<i64: "); ztg_w_int(out, w[..], hi); ztg_w_str(out, w[..], ">, limit_indices = array<i64: "); ztg_w_int(out, w[..], hi + 1); ztg_w_str(out, w[..], ">, strides = array<i64: 1>} : (tensor<7xf32>) -> tensor<1xf32>\n");
+        ztg_w_str(out, w[..], "    %hs_"); ztg_w_int(out, w[..], hi); ztg_w_str(out, w[..], " = stablehlo.reshape %hp1_"); ztg_w_int(out, w[..], hi); ztg_w_str(out, w[..], " : (tensor<1xf32>) -> tensor<f32>\n");
+    }
+    ztg_w_str(out, w[..], "    %ls_0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %vs_0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %gtr_0 = stablehlo.broadcast_in_dim %ls_0, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %ghd_0 = stablehlo.broadcast_in_dim %ls_0, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %iz0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    ztg_w_str(out, w[..], "    %ic1 = stablehlo.constant dense<1> : tensor<i32>\n");
+    ztg_w_str(out, w[..], "    %inm = stablehlo.constant dense<"); ztg_w_int(out, w[..], NM); ztg_w_str(out, w[..], "> : tensor<i32>\n");
+
+    ztg_w_str(out, w[..], "    %wmb:5 = \"stablehlo.while\"(%iz0, %ls_0, %vs_0, %gtr_0, %ghd_0) ({\n");
+    ztg_w_str(out, w[..], "    ^bb0(%ci: tensor<i32>, %cls: tensor<f32>, %cvs: tensor<f32>, %cgtr: "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", %cghd: "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "):\n");
+    ztg_w_str(out, w[..], "      %cond = \"stablehlo.compare\"(%ci, %inm) {comparison_direction = #stablehlo<comparison_direction LT>, compare_type = #stablehlo<comparison_type SIGNED>} : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    ztg_w_str(out, w[..], "      stablehlo.return %cond : tensor<i1>\n");
+    ztg_w_str(out, w[..], "    }, {\n");
+    ztg_w_str(out, w[..], "    ^bb0(%bi: tensor<i32>, %bls: tensor<f32>, %bvs: tensor<f32>, %bgtr: "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", %bghd: "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "):\n");
+    ztg_w_str(out, w[..], "      %tk3_s = stablehlo.dynamic_slice %tok3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %dc3_s = stablehlo.dynamic_slice %doc3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %cn3_s = stablehlo.dynamic_slice %cnd3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %ps3_s = stablehlo.dynamic_slice %pos3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %bt3_s = stablehlo.dynamic_slice %bio3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %bm3_s = stablehlo.dynamic_slice %bmk3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "] : ("); ztg_w_t3(out, w[..], NM, B, S, "f32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, S, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %tf3_s = stablehlo.dynamic_slice %tflt3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", 24] : ("); ztg_w_t3(out, w[..], NM, B, 24, "f32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, 24, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %ti3_s = stablehlo.dynamic_slice %tint3, %bi, %iz0, %iz0, sizes = [1, "); ztg_w_int(out, w[..], B); ztg_w_str(out, w[..], ", 6] : ("); ztg_w_t3(out, w[..], NM, B, 6, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); ztg_w_t3(out, w[..], 1, B, 6, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %tk_s = stablehlo.reshape %tk3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %dc_s = stablehlo.reshape %dc3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %cn_s = stablehlo.reshape %cn3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %ps_s = stablehlo.reshape %ps3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %bt_s = stablehlo.reshape %bt3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %bm_s = stablehlo.reshape %bm3_s : ("); ztg_w_t3(out, w[..], 1, B, S, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, S, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %tf_s = stablehlo.reshape %tf3_s : ("); ztg_w_t3(out, w[..], 1, B, 24, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, 24, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %ti_s = stablehlo.reshape %ti3_s : ("); ztg_w_t3(out, w[..], 1, B, 6, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], B, 6, "i32"); ztg_w_str(out, w[..], "\n");
+
+    ztg_w_str(out, w[..], "      %mb_r:4 = func.call @zealot_distill_micro_fwd_bwd(%w_tr, %w_hd, %tk_s, %dc_s, %cn_s, %ps_s, %bt_s, %bm_s, %tf_s, %ti_s, %hs_5, %hs_6) : (");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t2(out, w[..], B, 24, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, 6, "i32"); ztg_w_str(out, w[..], ", tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>, ");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ")\n");
+
+    ztg_w_str(out, w[..], "      %nls = stablehlo.add %bls, %mb_r#0 : tensor<f32>\n");
+    ztg_w_str(out, w[..], "      %nvs = stablehlo.add %bvs, %mb_r#1 : tensor<f32>\n");
+    ztg_w_str(out, w[..], "      %ngtr = stablehlo.add %bgtr, %mb_r#2 : "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %nghd = stablehlo.add %bghd, %mb_r#3 : "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "      %ni = stablehlo.add %bi, %ic1 : tensor<i32>\n");
+    ztg_w_str(out, w[..], "      stablehlo.return %ni, %nls, %nvs, %ngtr, %nghd : tensor<i32>, tensor<f32>, tensor<f32>, "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    }) : (tensor<i32>, tensor<f32>, tensor<f32>, "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NHD, "f32");
+    ztg_w_str(out, w[..], ") -> (tensor<i32>, tensor<f32>, tensor<f32>, "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ")\n");
+
+    ztg_w_str(out, w[..], "    %ls_loc = stablehlo.reshape %wmb#1 : (tensor<f32>) -> tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %vs_loc = stablehlo.reshape %wmb#2 : (tensor<f32>) -> tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %gtr_loc = stablehlo.reshape %wmb#3 : ("); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %ghd_loc = stablehlo.reshape %wmb#4 : ("); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+
+    if cfg.num_replicas > 1 {
+        ztg_w_all_reduce_sum(out, w[..], "%ls_g", "%ls_loc", "tensor<f32>", cfg.num_replicas, 0, 0, 0);
+        ztg_w_all_reduce_sum(out, w[..], "%vs_g", "%vs_loc", "tensor<f32>", cfg.num_replicas, 0, 0, 0);
+        ztg_w_all_reduce_sum(out, w[..], "%gtr_g", "%gtr_loc", "", cfg.num_replicas, L, PL, 2);
+        ztg_w_all_reduce_sum(out, w[..], "%ghd_g", "%ghd_loc", "", cfg.num_replicas, NHD, 0, 1);
+    } else {
+        ztg_w_str(out, w[..], "    %ls_g = stablehlo.reshape %ls_loc : (tensor<f32>) -> tensor<f32>\n");
+        ztg_w_str(out, w[..], "    %vs_g = stablehlo.reshape %vs_loc : (tensor<f32>) -> tensor<f32>\n");
+        ztg_w_str(out, w[..], "    %gtr_g = stablehlo.reshape %gtr_loc : ("); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+        ztg_w_str(out, w[..], "    %ghd_g = stablehlo.reshape %ghd_loc : ("); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    }
+
+    ztg_w_str(out, w[..], "    %c1_s = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %vs_den = stablehlo.maximum %vs_g, %c1_s : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %loss_m = stablehlo.divide %ls_g, %vs_den : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %inv_v = stablehlo.divide %c1_s, %vs_den : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %iv_tr = stablehlo.broadcast_in_dim %inv_v, dims = [] : (tensor<f32>) -> "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %iv_hd = stablehlo.broadcast_in_dim %inv_v, dims = [] : (tensor<f32>) -> "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %g_tr = stablehlo.multiply %gtr_g, %iv_tr : "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %g_hd = stablehlo.multiply %ghd_g, %iv_hd : "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+
+    ztg_w_str(out, w[..], "    %gtr_sq = stablehlo.multiply %g_tr, %g_tr : "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %ghd_sq = stablehlo.multiply %g_hd, %g_hd : "); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %ns_tr = stablehlo.reduce(%gtr_sq init: %ls_0) applies stablehlo.add across dimensions = [0, 1] : ("); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", tensor<f32>) -> tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %ns_hd = stablehlo.reduce(%ghd_sq init: %ls_0) applies stablehlo.add across dimensions = [0] : ("); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", tensor<f32>) -> tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %ns_tot = stablehlo.add %ns_tr, %ns_hd : tensor<f32>\n");
+    ztg_w_str(out, w[..], "    %gnorm = stablehlo.sqrt %ns_tot : tensor<f32>\n");
+
+    ztg_w_str(out, w[..], "    %opt:6 = func.call @zealot_distill_opt_and_skip(%w_tr, %mom, %w_hd, %am, %av, %g_tr, %g_hd, %loss_m, %gnorm, %hs_0, %hs_1, %hs_2, %hs_3, %hs_4) : (");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], L, M2D, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>) -> (");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], L, M2D, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", tensor<f32>)\n");
+
+    ztg_w_str(out, w[..], "    %m0_1 = stablehlo.reshape %loss_m : (tensor<f32>) -> tensor<1xf32>\n");
+    ztg_w_str(out, w[..], "    %m1_1 = stablehlo.reshape %vs_g : (tensor<f32>) -> tensor<1xf32>\n");
+    ztg_w_str(out, w[..], "    %m2_1 = stablehlo.reshape %gnorm : (tensor<f32>) -> tensor<1xf32>\n");
+    ztg_w_str(out, w[..], "    %m3_1 = stablehlo.reshape %opt#5 : (tensor<f32>) -> tensor<1xf32>\n");
+    ztg_w_str(out, w[..], "    %met = stablehlo.concatenate %m0_1, %m1_1, %m2_1, %m3_1, dim = 0 : (tensor<1xf32>, tensor<1xf32>, tensor<1xf32>, tensor<1xf32>) -> tensor<4xf32>\n");
+    ztg_w_str(out, w[..], "    return %opt#0, %opt#1, %opt#2, %opt#3, %opt#4, %met : ");
+    ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], L, M2D, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", ");
+    ztg_w_t1(out, w[..], NA, "f32"); ztg_w_str(out, w[..], ", tensor<4xf32>\n  }\n}\n");
+
+    if w[0].overflow { return ZealotEmitResult.{status = ZealotEmitStatus.capacity}; }
+    return ZealotEmitResult.{status = ZealotEmitStatus.ok, written = w[0].pos};
+}
+
+// Forward-only calibration & QAT parity evaluation module `@psionic_zealot_distill_eval_step`:
+// Takes `(%w_tr [L,PL], %w_hd [NHD], %tok2 [B,S], %docs [B,S], %cnds [B,S], %pos [B,S], %theta f32, %qat_on f32)`
+// and returns `%all_z: tensor<B x S x 26 x f32>` in a single forward pass (`0` extra trunk passes!).
+tpu_zealot_emit_distill_eval_module :: (out: [] u8, cfg: TpuZealotDistillCfg) -> ZealotEmitResult #export_c #effects(all) {
+    if !tpu_zealot_distill_cfg_valid(cfg) { return ZealotEmitResult.{status = ZealotEmitStatus.shape}; }
+    tcfg := tpu_zealot_distill_to_trunk_cfg(cfg);
+    w: [1] ZealotMlirWriter;
+    B := cfg.micro_batch; S := cfg.seq_len; N := B * S;
+    V := cfg.vocab_size; D := cfg.d_model; L := cfg.n_layers; H := cfg.n_heads; HKV := cfg.n_kv_heads;
+    HD := cfg.d_head; KVD := HKV * HD; F := cfg.d_ff; HALF := HD / 2; HR := cfg.head_rows;
+    R_D := D + 2 * KVD + D + H + 2 * F;
+    PL := tpu_zealot_layer_param_count(tcfg);
+    NHD := tpu_zealot_distill_head_param_count(cfg);
+
+    ztg_w_str(out, w[..], "module @psionic_zealot_distill_eval_step attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {\n");
+    ztg_emit_gather_scatter_helpers(out, w[..], "zealot_emb_gather", "zealot_emb_scatter_add", V, D, N);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_d_fwd", "zealot_rms_d_vjp", N, D);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_q_fwd", "zealot_rms_q_vjp", N * H, HD);
+    ztg_emit_rmsnorm_helpers(out, w[..], "zealot_rms_k_fwd", "zealot_rms_k_vjp", N * HKV, HD);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_q", N, H, HD, false);
+    ztg_emit_rope_helper(out, w[..], "zealot_apply_rope_k", N, HKV, HD, false);
+    ztg_emit_rope_tables_helper(out, w[..], tcfg);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_vd", V, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_ld", R_D, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_lf", D, F);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_nd", N, D);
+    zdg_emit_ste_rows_helper(out, w[..], "zealot_ste_rows_nf", N, F);
+    zdg_emit_ste_layer_helper(out, w[..], cfg);
+    zdg_emit_cand_attn_mask_helper(out, w[..], cfg);
+    zdg_emit_qat_layer_fwd(out, w[..], cfg);
+
+    ztg_w_str(out, w[..], "  func.func @main(%w_tr: "); ztg_w_t2(out, w[..], L, PL, "f32");
+    ztg_w_str(out, w[..], ", %w_hd: "); ztg_w_t1(out, w[..], NHD, "f32");
+    ztg_w_str(out, w[..], ", %tok2: "); ztg_w_t2(out, w[..], B, S, "i32");
+    ztg_w_str(out, w[..], ", %docs: "); ztg_w_t2(out, w[..], B, S, "i32");
+    ztg_w_str(out, w[..], ", %cnds: "); ztg_w_t2(out, w[..], B, S, "i32");
+    ztg_w_str(out, w[..], ", %pos: "); ztg_w_t2(out, w[..], B, S, "i32");
+    ztg_w_str(out, w[..], ", %theta: tensor<f32>, %qat_on: tensor<f32>) -> "); ztg_w_t3(out, w[..], B, S, HR, "f32"); ztg_w_str(out, w[..], " {\n");
+
+    ztg_w_slice1_to_2(out, w[..], "%w_emb0", "%w_hd", NHD, 0, V, D);
+    ztg_w_str(out, w[..], "    %f_norm = \"stablehlo.slice\"(%w_hd) {start_indices = array<i64: "); ztg_w_int(out, w[..], V * D);
+    ztg_w_str(out, w[..], ">, limit_indices = array<i64: "); ztg_w_int(out, w[..], V * D + D);
+    ztg_w_str(out, w[..], ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], D, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_slice1_to_2(out, w[..], "%w_heads", "%w_hd", NHD, V * D + D, HR, D);
+    ztg_w_str(out, w[..], "    %b_heads = \"stablehlo.slice\"(%w_hd) {start_indices = array<i64: "); ztg_w_int(out, w[..], V * D + D + HR * D);
+    ztg_w_str(out, w[..], ">, limit_indices = array<i64: "); ztg_w_int(out, w[..], NHD);
+    ztg_w_str(out, w[..], ">, strides = array<i64: 1>} : ("); ztg_w_t1(out, w[..], NHD, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], HR, "f32"); ztg_w_str(out, w[..], "\n");
+
+    ztg_w_str(out, w[..], "    %w_emb = func.call @zealot_ste_rows_vd(%w_emb0, %qat_on) : ("); ztg_w_t2(out, w[..], V, D, "f32"); ztg_w_str(out, w[..], ", tensor<f32>) -> "); ztg_w_t2(out, w[..], V, D, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %tok1 = stablehlo.reshape %tok2 : ("); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], N, "i32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %x_0 = func.call @zealot_emb_gather(%w_emb, %tok1) : ("); ztg_w_t2(out, w[..], V, D, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], N, "i32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %x0_kv = \"stablehlo.slice\"(%x_0) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: "); ztg_w_int(out, w[..], N); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], KVD);
+    ztg_w_str(out, w[..], ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], N, KVD, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %rt:2 = func.call @zealot_rope_tables(%pos, %theta) : ("); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", tensor<f32>) -> ("); ztg_w_t2(out, w[..], N, HALF, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], N, HALF, "f32"); ztg_w_str(out, w[..], ")\n");
+    ztg_w_str(out, w[..], "    %w_loc = stablehlo.constant dense<"); ztg_w_int(out, w[..], cfg.window); ztg_w_str(out, w[..], "> : tensor<i32>\n");
+    ztg_w_str(out, w[..], "    %w_glb = stablehlo.constant dense<"); ztg_w_int(out, w[..], S); ztg_w_str(out, w[..], "> : tensor<i32>\n");
+    ztg_w_str(out, w[..], "    %bf = stablehlo.constant dense<false> : tensor<i1>\n");
+    ztg_w_str(out, w[..], "    %bt = stablehlo.constant dense<true> : tensor<i1>\n");
+    ztg_w_str(out, w[..], "    %m_loc = func.call @zealot_cand_attn_mask(%docs, %cnds, %pos, %w_loc, %bf) : ("); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i1>) -> "); ztg_w_t3(out, w[..], B, S, S, "i1"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %m_glb = func.call @zealot_cand_attn_mask(%docs, %cnds, %pos, %w_glb, %bt) : ("); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], B, S, "i32"); ztg_w_str(out, w[..], ", tensor<i32>, tensor<i1>) -> "); ztg_w_t3(out, w[..], B, S, S, "i1"); ztg_w_str(out, w[..], "\n");
+
+    for l: 0..<L {
+        ztg_w_str(out, w[..], "    %wl2_"); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], " = \"stablehlo.slice\"(%w_tr) {start_indices = array<i64: "); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], ", 0>, limit_indices = array<i64: "); ztg_w_int(out, w[..], l + 1); ztg_w_str(out, w[..], ", "); ztg_w_int(out, w[..], PL);
+        ztg_w_str(out, w[..], ">, strides = array<i64: 1, 1>} : ("); ztg_w_t2(out, w[..], L, PL, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], 1, PL, "f32"); ztg_w_str(out, w[..], "\n");
+        ztg_w_str(out, w[..], "    %wl0_"); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], " = stablehlo.reshape %wl2_"); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], " : ("); ztg_w_t2(out, w[..], 1, PL, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t1(out, w[..], PL, "f32"); ztg_w_str(out, w[..], "\n");
+        m_sym := ifx tpu_zealot_is_global_layer(l) then "%m_glb" else "%m_loc";
+        ztg_w_str(out, w[..], "    %x_"); ztg_w_int(out, w[..], l + 1); ztg_w_str(out, w[..], " = func.call @zealot_qat_layer_fwd(%x_"); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], ", %x0_kv, %wl0_"); ztg_w_int(out, w[..], l); ztg_w_str(out, w[..], ", %rt#0, %rt#1, "); ztg_w_str(out, w[..], m_sym);
+        ztg_w_str(out, w[..], ", %qat_on) : ("); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], N, KVD, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], PL, "f32"); ztg_w_str(out, w[..], ", ");
+        ztg_w_t2(out, w[..], N, HALF, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], N, HALF, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t3(out, w[..], B, S, S, "i1"); ztg_w_str(out, w[..], ", tensor<f32>) -> "); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], "\n");
+    }
+
+    ztg_w_str(out, w[..], "    %x_fin = func.call @zealot_rms_d_fwd(%x_"); ztg_w_int(out, w[..], L); ztg_w_str(out, w[..], ", %f_norm) : ("); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t1(out, w[..], D, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %z_lin = \"stablehlo.dot_general\"(%x_fin, %w_heads) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>} : (");
+    ztg_w_t2(out, w[..], N, D, "f32"); ztg_w_str(out, w[..], ", "); ztg_w_t2(out, w[..], HR, D, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], N, HR, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %bb2 = stablehlo.broadcast_in_dim %b_heads, dims = [1] : ("); ztg_w_t1(out, w[..], HR, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t2(out, w[..], N, HR, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %all_z = stablehlo.add %z_lin, %bb2 : "); ztg_w_t2(out, w[..], N, HR, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    %z3 = stablehlo.reshape %all_z : ("); ztg_w_t2(out, w[..], N, HR, "f32"); ztg_w_str(out, w[..], ") -> "); ztg_w_t3(out, w[..], B, S, HR, "f32"); ztg_w_str(out, w[..], "\n");
+    ztg_w_str(out, w[..], "    return %z3 : "); ztg_w_t3(out, w[..], B, S, HR, "f32"); ztg_w_str(out, w[..], "\n  }\n}\n");
+
+    if w[0].overflow { return ZealotEmitResult.{status = ZealotEmitStatus.capacity}; }
+    return ZealotEmitResult.{status = ZealotEmitStatus.ok, written = w[0].pos};
+}
+
+#test "zealot-distill-graph emits balanced multi-head KL/BCE/Brier/BIO + symmetric FeQ8 STE QAT StableHLO" #steps 80000000 {
+    cfg := TpuZealotDistillCfg.{num_replicas = 32};
+    #assert tpu_zealot_distill_cfg_valid(cfg);
+    #assert tpu_zealot_distill_head_param_count(cfg) == 32768 * 768 + 768 + 26 * 768 + 26;
+
+    buf_a: [262144] u8;
+    buf_b: [262144] u8;
+    ra := tpu_zealot_emit_distill_qat_step_module(buf_a[..], cfg);
+    rb := tpu_zealot_emit_distill_qat_step_module(buf_b[..], cfg);
+    #assert ra.status == ZealotEmitStatus.ok && ra.written == rb.written && ra.written > 30000;
+    mlir := cast(string) buf_a[0..<ra.written];
+    #assert mlir == cast(string) buf_b[0..<rb.written];
+    #assert ztg_balanced(mlir);
+    #assert ztg_contains(mlir, "module @psionic_zealot_distill_qat_step attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 32 : i32}");
+    #assert ztg_contains(mlir, "func.func private @zealot_ste_rows_ld");
+    #assert ztg_contains(mlir, "stablehlo.round_nearest_even");
+    #assert ztg_contains(mlir, "stablehlo.clamp");
+    #assert ztg_contains(mlir, "func.func private @zealot_cand_attn_mask");
+    #assert ztg_contains(mlir, "func.func private @zealot_distill_heads_fwd_bwd");
+    #assert ztg_contains(mlir, "func.func private @zealot_distill_opt_and_skip");
+
+    re := tpu_zealot_emit_distill_eval_module(buf_b[..], cfg);
+    #assert re.status == ZealotEmitStatus.ok;
+    mlir_e := cast(string) buf_b[0..<re.written];
+    #assert ztg_balanced(mlir_e) && ztg_contains(mlir_e, "module @psionic_zealot_distill_eval_step");
+}

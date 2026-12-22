@@ -1,0 +1,55 @@
+/* Firm reason: 5 (C/ObjC Metal + public CoreML bridge header for psionic-zealot-gate-serve). */
+#ifndef PSIONIC_ZEALOT_GATE_METAL_HOST_H
+#define PSIONIC_ZEALOT_GATE_METAL_HOST_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct ZgMetalEngine ZgMetalEngine;
+
+typedef struct {
+    const float  *norms;     /* [1666]: rms_a[768], rms_f[768], rms_q[64], rms_k[64], x0_alpha[1], pad[1] */
+    const float  *scales;    /* [5132]: wqkv_sc[1024], wo_sc[768], wgate_sc[12], wffgu_sc[2560], wfd_sc[768] */
+    const int8_t *wqkv_i8;   /* [1024, 768] */
+    const int8_t *wo_i8;     /* [768, 768] */
+    const int8_t *wgate_i8;  /* [12, 768] */
+    const int8_t *wffgu_i8;  /* [2560, 768] */
+    const int8_t *wfd_i8;    /* [768, 1280] */
+} ZgMetalLayerView;
+
+ZgMetalEngine *zg_metal_open(const char *shader_path, char *err, size_t errcap);
+void zg_metal_close(ZgMetalEngine *eng);
+const char *zg_metal_device_name(const ZgMetalEngine *eng);
+int zg_coreml_probe_available(void);
+
+int zg_metal_bind_zq8(
+    ZgMetalEngine *eng,
+    uint32_t window,
+    float rope_theta,
+    float eps,
+    const int8_t *emb_codes,      /* [32768, 768] */
+    const float  *emb_scales,     /* [32768] */
+    const ZgMetalLayerView *layers, /* [16] */
+    const float  *final_norm,     /* [768] */
+    const float  *w_heads,        /* [26, 768] */
+    const float  *b_heads,        /* [26] */
+    char *err,
+    size_t errcap
+);
+
+/* Single-command-buffer 16-layer W8A8 FeZealotQ8 forward pass -> out_logits [n_tokens, 26] */
+int zg_metal_forward(
+    ZgMetalEngine *eng,
+    const int32_t *token_ids,
+    const int32_t *doc_ids,
+    const int32_t *cand_ids,
+    const int32_t *rope_pos,
+    int n_tokens,
+    int state_len,
+    float *out_logits,
+    double *out_gpu_ms,
+    char *err,
+    size_t errcap
+);
+
+#endif

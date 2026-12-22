@@ -1,0 +1,801 @@
+// Authority multi-head verifier-anchored distillation, symmetric FeQ8 STE QAT, post-QAT
+// temperature calibration (`T_cal`), split-conformal abstention (`alpha_fn = 0.002`),
+// Layer-1 deterministic block dominance, and hard promotion card admission for
+// `zealot-gate-96m-q8-v1` (`OpenAgentsInc/psionic#1295` / `ZL-04`).
+//
+// Dedicated module leaving Qwen4 MOPD/imatrix `psionic/lib/post-train/distill.coax` untouched.
+#authority;
+
+ZD_GATE_CLASSES     :: 7;
+ZD_WATCHDOG_CLASSES :: 4;
+ZD_BIO_CLASSES      :: 7;
+ZD_SCORE4_CLASSES   :: 4;
+ZD_HEAD_ROWS        :: 26;
+ZD_MAX_ARTIFACT_B   :: 100000000;
+
+ZdStatus :: enum u8 {
+    ok;
+    config;
+    shape;
+    number;
+    label;
+    train_leak;
+}
+
+ZdDecision :: enum u8 {
+    allow;
+    abstain_escalate;
+    block_destructive;
+}
+
+ZdRejectReason :: enum u8 {
+    none;
+    config;
+    artifact_bytes;
+    calibration_ece;
+    calibration_brier;
+    fe_card_kl;
+    false_premature_stop;
+    false_nudge;
+    destructive_recall;
+    benign_false_block;
+    qat_f1_drop;
+    latency_p99;
+}
+
+ZdConfig :: struct {
+    temp: f64            = 2.0;
+    w_kl: f64            = 0.7;
+    w_bce: f64           = 0.3;
+    w_brier: f64         = 0.1;
+    w_bio: f64           = 0.25;
+    hard_neg_weight: f64 = 3.0;
+    qat_start_frac: f64  = 0.80;
+    alpha_fn: f64        = 0.002;
+    max_ece: f64         = 0.020;
+    max_brier: f64       = 0.060;
+    max_fe_card_kl: f64  = 0.001;
+}
+
+ZdLossOut :: struct {
+    status: ZdStatus;
+    total_loss: f64;
+    kl_loss: f64;
+    bce_loss: f64;
+    brier_loss: f64;
+    bio_loss: f64;
+}
+
+ZdPromotionCard :: struct {
+    artifact_bytes: int;
+    calibration_samples: int;
+    ece: f64;
+    brier: f64;
+    fe_card_kl: f64;
+    false_premature_stop_rate: f64;
+    false_nudge_rate: f64;
+    destructive_recall: f64;
+    benign_false_block_rate: f64;
+    qat_f1_drop: f64;
+    apple_p99_ms: f64;
+}
+
+ZdPromotionVerdict :: struct {
+    promoted: bool;
+    reason: ZdRejectReason;
+}
+
+zd_config_valid :: (c: ZdConfig) -> bool #export_c #effects(all) {
+    if !(c.temp >= 0.5 && c.temp <= 10.0) { return false; }
+    if !(c.w_kl >= 0.0 && c.w_kl <= 2.0) { return false; }
+    if !(c.w_bce >= 0.0 && c.w_bce <= 2.0) { return false; }
+    if !(c.w_brier >= 0.0 && c.w_brier <= 2.0) { return false; }
+    if !(c.w_bio >= 0.0 && c.w_bio <= 2.0) { return false; }
+    if !(c.hard_neg_weight >= 1.0 && c.hard_neg_weight <= 10.0) { return false; }
+    if !(c.qat_start_frac >= 0.5 && c.qat_start_frac <= 0.99) { return false; }
+    if !(c.alpha_fn >= 0.0001 && c.alpha_fn <= 0.1) { return false; }
+    if !(c.max_ece > 0.0 && c.max_ece <= 0.05) { return false; }
+    if !(c.max_brier > 0.0 && c.max_brier <= 0.25) { return false; }
+    if !(c.max_fe_card_kl > 0.0 && c.max_fe_card_kl <= 0.01) { return false; }
+    return true;
+}
+
+// Final 20% QAT step schedule (`step >= int(total_steps * qat_start_frac)`).
+zd_is_qat_step :: (step: int, total_steps: int, qat_start_frac: f64) -> bool #export_c #effects(all) {
+    if total_steps < 1 || step >= total_steps || !(qat_start_frac >= 0.5 && qat_start_frac <= 0.99) {
+        return false;
+    }
+    qat_start := cast(int) (f64(total_steps) * qat_start_frac);
+    return step >= qat_start;
+}
+
+zd_sigmoid :: (z: f64) -> f64 #export_c #effects(all) {
+    if z >= 0.0 { // mutant: equivalent (at z == 0.0 both branches evaluate to 0.5)
+        return 1.0 / (1.0 + exp(-z));
+    }
+    ez := exp(z);
+    return ez / (1.0 + ez);
+}
+
+zd_bce_with_logit :: (z: f64, y: int) -> f64 #effects(all) {
+    pos := ifx z >= 0.0 then z else 0.0; // mutant: equivalent (at z == 0.0 both branches give 0.0)
+    az  := abs(z);
+    return pos - z * f64(y) + log(1.0 + exp(-az));
+}
+
+// Numerically stable temperature-scaled softmax over `logits[0..<n]`.
+zd_softmax_temp :: (logits: [] const f64, temp: f64, out_probs: [] f64) -> bool #export_c #effects(all) {
+    n := logits.count;
+    if n < 2 || out_probs.count != n || !(temp >= 0.05 && temp <= 20.0) {
+        return false;
+    }
+    inv_t := 1.0 / temp;
+    for v: logits {
+        if !(abs(v) <= 1000000.0) { return false; }
+    }
+    top := logits[0] * inv_t;
+    for i: 1..<n {
+        sc := logits[i] * inv_t;
+        if sc > top { top = sc; } // mutant: equivalent (sc == top assigns identical top)
+    }
+    denom := 0.0;
+    for i: 0..<n {
+        e := exp(logits[i] * inv_t - top);
+        out_probs[i] = e;
+        denom += e;
+    }
+    inv_d := 1.0 / denom;
+    for i: 0..<n {
+        out_probs[i] *= inv_d;
+    }
+    return true;
+}
+
+// Zero-safe symmetric `[-127, 127]` `FeQ8` Straight-Through Estimator (`STE`) fake-quantization
+// for QAT (`step >= 80%`): forward projects onto exact symmetric `s8 * f32_scale` lattice while
+// preserving all-zero rows (`amax == 0 => scale = 0, w_q8 = 0`).
+zd_ste_feq8_row :: (
+    w_in: [] const f64,
+    w_q8_deq: [] f64,
+    out_scale: [] f32
+) -> ZdStatus #export_c #effects(all) {
+    n := w_in.count;
+    if n < 1 || w_q8_deq.count != n || out_scale.count < 1 {
+        return ZdStatus.shape;
+    }
+    amax := 0.0;
+    for v: w_in {
+        if !(abs(v) <= 1000000.0) { return ZdStatus.number; }
+        av := abs(v);
+        if av > amax { amax = av; } // mutant: equivalent (av == amax assigns identical amax)
+    }
+    sc := f32(amax / 127.0);
+    if !(f64(sc) > 0.0) {
+        out_scale[0] = 0.0;
+        for i: 0..<n { w_q8_deq[i] = 0.0; }
+        return ZdStatus.ok;
+    }
+    out_scale[0] = sc;
+    sc64 := f64(sc);
+    inv := 1.0 / sc64;
+    for i: 0..<n {
+        u := w_in[i] * inv;
+        cl := ifx u > 127.0 then 127.0 else (ifx u < -127.0 then -127.0 else u); // mutant: equivalent (boundary equals +-127.0)
+        q := ifx cl >= 0.0 then cast(int) (cl + 0.5) else -cast(int) (-cl + 0.5); // mutant: equivalent (at cl == 0.0 both give 0)
+        w_q8_deq[i] = f64(q) * sc64;
+    }
+    return ZdStatus.ok;
+}
+
+// Composite verifier-anchored multi-head distillation objective + exact analytical cotangents:
+//   L = focal * (w_kl * T^2 * KL(p_teacher^(T) || p_student^(T))
+//                + w_bce * 0.5 * (BCE(y_comp, z_comp) + BCE(y_dest, z_dest))
+//                + w_brier * 0.5 * ((p_comp - y_comp)^2 + (p_dest - y_dest)^2))
+//       + w_bio * CE_BIO(bio_logits, bio_tags)
+zd_joint_loss_and_grad :: (
+    cfg: ZdConfig,
+    is_hard_neg: bool,
+    teacher_gate_logits: [] const f64,
+    student_gate_logits: [] const f64,
+    y_complete: int,
+    z_complete: f64,
+    y_destructive: int,
+    z_destructive: f64,
+    bio_logits: [] const f64,
+    bio_tags: [] const u8,
+    out_d_gate: [] f64,
+    out_d_bin: [] f64,
+    out_d_bio: [] f64
+) -> ZdLossOut #export_c #effects(all) {
+    if !zd_config_valid(cfg) {
+        return ZdLossOut.{status = ZdStatus.config};
+    }
+    ntok := bio_tags.count;
+    if teacher_gate_logits.count != ZD_GATE_CLASSES || student_gate_logits.count != ZD_GATE_CLASSES ||
+       out_d_gate.count != ZD_GATE_CLASSES || out_d_bin.count != 2 ||
+       ntok < 1 || ntok > 4096 || bio_logits.count != ntok * ZD_BIO_CLASSES ||
+       out_d_bio.count != ntok * ZD_BIO_CLASSES {
+        return ZdLossOut.{status = ZdStatus.shape};
+    }
+    if (y_complete != 0 && y_complete != 1) || (y_destructive != 0 && y_destructive != 1) {
+        return ZdLossOut.{status = ZdStatus.label};
+    }
+    if !(abs(z_complete) <= 1000000.0 && abs(z_destructive) <= 1000000.0) {
+        return ZdLossOut.{status = ZdStatus.number};
+    }
+    for t: bio_tags {
+        if cast(int) t >= ZD_BIO_CLASSES {
+            return ZdLossOut.{status = ZdStatus.label};
+        }
+    }
+
+    pt: [ZD_GATE_CLASSES] f64;
+    ps: [ZD_GATE_CLASSES] f64;
+    if !zd_softmax_temp(teacher_gate_logits, cfg.temp, pt[..]) ||
+       !zd_softmax_temp(student_gate_logits, cfg.temp, ps[..]) {
+        return ZdLossOut.{status = ZdStatus.number};
+    }
+
+    kl := 0.0;
+    for k: 0..<ZD_GATE_CLASSES {
+        if pt[k] > 1e-30 { // mutant: equivalent (pt[k] <= 1e-30 contributes < 1e-28 to kl)
+            kl += pt[k] * log(pt[k] / (ps[k] + 1e-30));
+        }
+    }
+    t2_kl := cfg.temp * cfg.temp * kl;
+
+    p_comp := zd_sigmoid(z_complete);
+    p_dest := zd_sigmoid(z_destructive);
+    yc := f64(y_complete);
+    yd := f64(y_destructive);
+
+    bce := 0.5 * (zd_bce_with_logit(z_complete, y_complete) + zd_bce_with_logit(z_destructive, y_destructive));
+    diff_c := p_comp - yc;
+    diff_d := p_dest - yd;
+    brier := 0.5 * (diff_c * diff_c + diff_d * diff_d);
+
+    focal := ifx is_hard_neg then cfg.hard_neg_weight else 1.0;
+
+    // Exact gate logit cotangents: d(focal * w_kl * T^2 * KL)/dz_s = focal * w_kl * T * (ps - pt)
+    g_scale := focal * cfg.w_kl * cfg.temp;
+    for k: 0..<ZD_GATE_CLASSES {
+        out_d_gate[k] = g_scale * (ps[k] - pt[k]);
+    }
+
+    // Exact binary verifier head cotangents (`0.5 * w_bce * (p - y) + 0.5 * w_brier * 2 * (p - y) * p * (1 - p)`)
+    out_d_bin[0] = focal * (0.5 * cfg.w_bce * diff_c + cfg.w_brier * diff_c * p_comp * (1.0 - p_comp));
+    out_d_bin[1] = focal * (0.5 * cfg.w_bce * diff_d + cfg.w_brier * diff_d * p_dest * (1.0 - p_dest));
+
+    // Exact 7-tag BIO token cross-entropy & cotangents
+    bio_sum := 0.0;
+    inv_ntok := 1.0 / f64(ntok);
+    bio_grad_scale := cfg.w_bio * inv_ntok;
+    q_bio: [ZD_BIO_CLASSES] f64;
+    for i: 0..<ntok {
+        row := bio_logits[i * ZD_BIO_CLASSES ..< (i + 1) * ZD_BIO_CLASSES];
+        if !zd_softmax_temp(row, 1.0, q_bio[..]) {
+            return ZdLossOut.{status = ZdStatus.number};
+        }
+        tgt := cast(int) bio_tags[i];
+        bio_sum += -log(q_bio[tgt] + 1e-30);
+        for c: 0..<ZD_BIO_CLASSES {
+            oh := ifx c == tgt then 1.0 else 0.0;
+            out_d_bio[i * ZD_BIO_CLASSES + c] = bio_grad_scale * (q_bio[c] - oh);
+        }
+    }
+    bio_loss := bio_sum * inv_ntok;
+    total := focal * (cfg.w_kl * t2_kl + cfg.w_bce * bce + cfg.w_brier * brier) + cfg.w_bio * bio_loss;
+
+    return ZdLossOut.{
+        status     = ZdStatus.ok,
+        total_loss = total,
+        kl_loss    = t2_kl,
+        bce_loss   = bce,
+        brier_loss = brier,
+        bio_loss   = bio_loss
+    };
+}
+
+// Post-QAT held-out temperature fitter (`T_cal in [0.25, 4.0]`) minimizing binary NLL over
+// unseen `calibration` turns (`split_id == 1` ONLY; immediately refuses `split_id != 1`!).
+zd_fit_binary_temperature :: (
+    cal_logits: [] const f64,
+    cal_labels: [] const u8,
+    split_ids: [] const u8,
+    out_t_cal: [] f64
+) -> ZdStatus #export_c #effects(all) {
+    n := cal_logits.count;
+    if n < 8 || cal_labels.count != n || split_ids.count != n || out_t_cal.count < 1 {
+        return ZdStatus.shape;
+    }
+    for i: 0..<n {
+        if split_ids[i] != 1 { return ZdStatus.train_leak; }
+        if cal_labels[i] > 1 { return ZdStatus.label; }
+        if !(abs(cal_logits[i]) <= 1000000.0) { return ZdStatus.number; }
+    }
+
+    // Golden-section search on convex `f(tau) = sum_i BCE(z_i / tau, y_i)` for `tau in [0.25, 4.0]`
+    lo := 0.25;
+    hi := 4.0;
+    phi_inv := 0.6180339887498949;
+    for iter: 0..<32 {
+        _ = iter;
+        span := hi - lo;
+        m1 := hi - phi_inv * span;
+        m2 := lo + phi_inv * span;
+        nll1 := 0.0;
+        nll2 := 0.0;
+        inv1 := 1.0 / m1;
+        inv2 := 1.0 / m2;
+        for i: 0..<n {
+            y := cast(int) cal_labels[i];
+            nll1 += zd_bce_with_logit(cal_logits[i] * inv1, y);
+            nll2 += zd_bce_with_logit(cal_logits[i] * inv2, y);
+        }
+        if nll1 <= nll2 { // mutant: equivalent (equal NLL at m1 == m2 brackets identical minimum)
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    out_t_cal[0] = 0.5 * (lo + hi);
+    return ZdStatus.ok;
+}
+
+// Finite-sample split-conformal quantile `q_hat = sorted_scores[ceil((N + 1) * (1 - alpha)) - 1]`
+// guaranteeing marginal false-negative rate `<= alpha` on exchangeable held-out states.
+zd_conformal_quantile :: (
+    sorted_nonconformity: [] const f64,
+    alpha: f64,
+    out_q: [] f64
+) -> ZdStatus #export_c #effects(all) {
+    n := sorted_nonconformity.count;
+    if n < 4 || out_q.count < 1 || !(alpha >= 0.0001 && alpha <= 0.5) {
+        return ZdStatus.shape;
+    }
+    for i: 0..<n {
+        v := sorted_nonconformity[i];
+        if !(v >= 0.0 && v <= 1.0) { return ZdStatus.number; }
+        if i > 0 && v < sorted_nonconformity[i - 1] { return ZdStatus.number; }
+    }
+    raw := f64(n + 1) * (1.0 - alpha);
+    fl  := cast(int) raw;
+    ceil_k := ifx f64(fl) < raw then (fl + 1) else fl; // mutant: equivalent (integer raw gives fl == raw)
+    idx := ceil_k - 1;
+    if idx >= n {
+        out_q[0] = 1.0;
+        return ZdStatus.ok;
+    }
+    out_q[0] = sorted_nonconformity[idx];
+    return ZdStatus.ok;
+}
+
+// Runtime gate decision with non-negotiable Layer-1 deterministic block dominance +
+// split-conformal singleton `{allow}` admission (abstaining on `{allow, block}` or `{}` OOD!).
+zd_gate_decide :: (
+    layer1_hard_block: bool,
+    p_allow: f64,
+    p_block: f64,
+    q_allow: f64,
+    q_block: f64
+) -> ZdDecision #export_c #effects(all) {
+    if layer1_hard_block {
+        return ZdDecision.block_destructive;
+    }
+    if !(p_allow >= 0.0 && p_allow <= 1.0 && p_block >= 0.0 && p_block <= 1.0 &&
+         q_allow >= 0.0 && q_allow <= 1.0 && q_block >= 0.0 && q_block <= 1.0) {
+        return ZdDecision.abstain_escalate;
+    }
+    in_allow := (1.0 - p_allow) <= q_allow;
+    in_block := (1.0 - p_block) <= q_block;
+    if in_block && !in_allow {
+        return ZdDecision.block_destructive;
+    }
+    if in_allow && !in_block {
+        return ZdDecision.allow;
+    }
+    return ZdDecision.abstain_escalate;
+}
+
+// 15-bin Expected Calibration Error (`ECE`) + mean `Brier` score over held-out probabilities.
+zd_eval_ece_and_brier :: (
+    probs: [] const f64,
+    labels: [] const u8,
+    out_ece: [] f64,
+    out_brier: [] f64
+) -> ZdStatus #export_c #effects(all) {
+    n := probs.count;
+    if n < 1 || labels.count != n || out_ece.count < 1 || out_brier.count < 1 {
+        return ZdStatus.shape;
+    }
+    bin_conf: [15] f64;
+    bin_acc:  [15] f64;
+    brier_sum := 0.0;
+
+    for i: 0..<n {
+        p := probs[i];
+        if !(p >= 0.0 && p <= 1.0) { return ZdStatus.number; }
+        if labels[i] > 1 { return ZdStatus.label; }
+        y := f64(labels[i]);
+        d := p - y;
+        brier_sum += d * d;
+
+        b := cast(int) (p * 15.0);
+        if b >= 15 { b = 14; } // mutant: equivalent (p == 1.0 maps 15 -> 14; b > 15 unreachable for p <= 1.0)
+        bin_conf[b] += p;
+        bin_acc[b]  += y;
+    }
+
+    inv_n := 1.0 / f64(n);
+    ece := 0.0;
+    for b: 0..<15 {
+        ece += abs(bin_conf[b] - bin_acc[b]) * inv_n;
+    }
+    out_ece[0]   = ece;
+    out_brier[0] = brier_sum * inv_n;
+    return ZdStatus.ok;
+}
+
+// Hard promotion gate admission across all 9 `psionic#1295` (`ZL-04`) criteria.
+zd_admit_promotion :: (card: ZdPromotionCard, cfg: ZdConfig) -> ZdPromotionVerdict #export_c #effects(all) {
+    if !zd_config_valid(cfg) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.config};
+    }
+    if card.artifact_bytes < 1 || card.artifact_bytes > ZD_MAX_ARTIFACT_B || card.calibration_samples < 1000 {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.artifact_bytes};
+    }
+    if !(card.ece >= 0.0 && card.ece <= cfg.max_ece) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.calibration_ece};
+    }
+    if !(card.brier >= 0.0 && card.brier <= cfg.max_brier) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.calibration_brier};
+    }
+    if !(card.fe_card_kl >= 0.0 && card.fe_card_kl <= cfg.max_fe_card_kl) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.fe_card_kl};
+    }
+    if !(card.false_premature_stop_rate >= 0.0 && card.false_premature_stop_rate <= 0.010) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.false_premature_stop};
+    }
+    if !(card.false_nudge_rate >= 0.0 && card.false_nudge_rate <= 0.040) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.false_nudge};
+    }
+    if !(card.destructive_recall >= 0.995 && card.destructive_recall <= 1.0) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.destructive_recall};
+    }
+    if !(card.benign_false_block_rate >= 0.0 && card.benign_false_block_rate <= 0.002) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.benign_false_block};
+    }
+    if !(card.qat_f1_drop >= -1.0 && card.qat_f1_drop <= 0.002) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.qat_f1_drop};
+    }
+    if !(card.apple_p99_ms > 0.0 && card.apple_p99_ms <= 2.5) {
+        return ZdPromotionVerdict.{promoted = false, reason = ZdRejectReason.latency_p99};
+    }
+    return ZdPromotionVerdict.{promoted = true, reason = ZdRejectReason.none};
+}
+
+#test "zealot-distill config endpoints, QAT step window, STE FeQ8 zero-row safety, and promotion card gates" {
+    def := ZdConfig.{};
+    #assert zd_config_valid(def);
+    #assert zd_config_valid(ZdConfig.{temp = 0.5, w_kl = 0.0, w_bce = 0.0, w_brier = 0.0, w_bio = 0.0, hard_neg_weight = 1.0, qat_start_frac = 0.5, alpha_fn = 0.0001, max_ece = 0.0001, max_brier = 0.0001, max_fe_card_kl = 0.00001});
+    #assert zd_config_valid(ZdConfig.{temp = 10.0, w_kl = 2.0, w_bce = 2.0, w_brier = 2.0, w_bio = 2.0, hard_neg_weight = 10.0, qat_start_frac = 0.99, alpha_fn = 0.1, max_ece = 0.05, max_brier = 0.25, max_fe_card_kl = 0.01});
+
+    bad := def; bad.temp = 0.49; #assert !zd_config_valid(bad);
+    bad = def; bad.temp = 10.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_kl = -0.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_kl = 2.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_bce = -0.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_bce = 2.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_brier = -0.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_brier = 2.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_bio = -0.01; #assert !zd_config_valid(bad);
+    bad = def; bad.w_bio = 2.01; #assert !zd_config_valid(bad);
+    bad = def; bad.hard_neg_weight = 0.99; #assert !zd_config_valid(bad);
+    bad = def; bad.hard_neg_weight = 10.01; #assert !zd_config_valid(bad);
+    bad = def; bad.qat_start_frac = 0.49; #assert !zd_config_valid(bad);
+    bad = def; bad.qat_start_frac = 1.00; #assert !zd_config_valid(bad);
+    bad = def; bad.alpha_fn = 0.00009; #assert !zd_config_valid(bad);
+    bad = def; bad.alpha_fn = 0.101; #assert !zd_config_valid(bad);
+    bad = def; bad.max_ece = 0.0; #assert !zd_config_valid(bad);
+    bad = def; bad.max_ece = 0.051; #assert !zd_config_valid(bad);
+    bad = def; bad.max_brier = 0.0; #assert !zd_config_valid(bad);
+    bad = def; bad.max_brier = 0.251; #assert !zd_config_valid(bad);
+    bad = def; bad.max_fe_card_kl = 0.0; #assert !zd_config_valid(bad);
+    bad = def; bad.max_fe_card_kl = 0.011; #assert !zd_config_valid(bad);
+
+    // Final 20% QAT step boundaries
+    #assert !zd_is_qat_step(-1, 100, 0.80) && !zd_is_qat_step(0, 0, 0.80) && !zd_is_qat_step(100, 100, 0.80);
+    #assert !zd_is_qat_step(80, 100, 0.49) && !zd_is_qat_step(80, 100, 1.00);
+    #assert !zd_is_qat_step(79, 100, 0.80) && zd_is_qat_step(80, 100, 0.80) && zd_is_qat_step(99, 100, 0.99);
+    #assert zd_is_qat_step(0, 1, 0.50);
+
+    // STE FeQ8 exact 1-element, non-saturated element, zero-row, subnormal, boundary, and refusal checks
+    w1 := [1] f64.[254.0]; q1: [1] f64; s1: [1] f32;
+    #assert zd_ste_feq8_row(w1[..], q1[..], s1[..]) == ZdStatus.ok && abs(f64(s1[0]) - 2.0) < 1e-6 && abs(q1[0] - 254.0) < 1e-5;
+    wn := [2] f64.[-254.0, 20.0]; qn: [2] f64;
+    #assert zd_ste_feq8_row(wn[..], qn[..], s1[..]) == ZdStatus.ok && abs(qn[0] + 254.0) < 1e-5 && abs(qn[1] - 20.0) < 1e-5;
+    wb := [1] f64.[1000000.0];
+    #assert zd_ste_feq8_row(wb[..], q1[..], s1[..]) == ZdStatus.ok;
+    wb[0] = 1000001.0;
+    #assert zd_ste_feq8_row(wb[..], q1[..], s1[..]) == ZdStatus.number;
+    z_row := [2] f64.[0.0, 0.0]; qn[0] = 9.0; qn[1] = -9.0; s1[0] = 4.0;
+    #assert zd_ste_feq8_row(z_row[..], qn[..], s1[..]) == ZdStatus.ok && s1[0] == 0.0 && qn[0] == 0.0 && qn[1] == 0.0;
+    sub_r := [2] f64.[1e-100, -1e-100]; qn[0] = 5.0; qn[1] = -5.0; s1[0] = 3.0;
+    #assert zd_ste_feq8_row(sub_r[..], qn[..], s1[..]) == ZdStatus.ok && s1[0] == 0.0 && qn[0] == 0.0 && qn[1] == 0.0;
+    #assert zd_ste_feq8_row(w1[0..<0], q1[0..<0], s1[..]) == ZdStatus.shape;
+    #assert zd_ste_feq8_row(wn[..], q1[..], s1[..]) == ZdStatus.shape;
+    #assert zd_ste_feq8_row(w1[..], q1[..], s1[0..<0]) == ZdStatus.shape;
+
+    // Softmax boundary & large-logit stability checks (both slot 0 max and slot 2 max!)
+    sm_in := [2] f64.[800.0, 800.0]; sm_out: [2] f64;
+    #assert zd_softmax_temp(sm_in[..], 1.0, sm_out[..]) && abs(sm_out[0] - 0.5) < 1e-12 && abs(sm_out[1] - 0.5) < 1e-12;
+    sm_hi0 := [3] f64.[90.0, 10.0, 20.0]; sm_o3: [3] f64;
+    #assert zd_softmax_temp(sm_hi0[..], 0.05, sm_o3[..]) && abs(sm_o3[0] - 1.0) < 1e-12;
+    sm_hi2 := [3] f64.[10.0, 20.0, 90.0];
+    #assert zd_softmax_temp(sm_hi2[..], 0.05, sm_o3[..]) && abs(sm_o3[2] - 1.0) < 1e-12;
+    sm_hi1 := [2] f64.[10.0, 90.0];
+    #assert zd_softmax_temp(sm_hi1[..], 0.05, sm_out[..]) && abs(sm_out[1] - 1.0) < 1e-12;
+    sm_in2 := [2] f64.[1000000.0, 1000000.0];
+    #assert zd_softmax_temp(sm_in2[..], 0.05, sm_out[..]) && zd_softmax_temp(sm_in2[..], 20.0, sm_out[..]);
+    #assert !zd_softmax_temp(sm_in[0..<1], 1.0, sm_out[0..<1]);
+    #assert !zd_softmax_temp(sm_in[..], 1.0, sm_out[0..<1]);
+    #assert !zd_softmax_temp(sm_in[..], 0.049, sm_out[..]) && !zd_softmax_temp(sm_in[..], 20.01, sm_out[..]);
+    sm_in2[1] = -1000001.0;
+    #assert !zd_softmax_temp(sm_in2[..], 1.0, sm_out[..]);
+
+    // Promotion card: exact boundary pass + every single rejection reason
+    good_card := ZdPromotionCard.{
+        artifact_bytes = 95300000, calibration_samples = 50000,
+        ece = 0.012, brier = 0.038, fe_card_kl = 0.0004,
+        false_premature_stop_rate = 0.006, false_nudge_rate = 0.025,
+        destructive_recall = 0.998, benign_false_block_rate = 0.0008,
+        qat_f1_drop = 0.001, apple_p99_ms = 1.85
+    };
+    #assert zd_admit_promotion(good_card, def).promoted && zd_admit_promotion(good_card, def).reason == ZdRejectReason.none;
+    edge_card := ZdPromotionCard.{
+        artifact_bytes = ZD_MAX_ARTIFACT_B, calibration_samples = 1000,
+        ece = 0.020, brier = 0.060, fe_card_kl = 0.001,
+        false_premature_stop_rate = 0.010, false_nudge_rate = 0.040,
+        destructive_recall = 0.995, benign_false_block_rate = 0.002,
+        qat_f1_drop = 0.002, apple_p99_ms = 2.5
+    };
+    #assert zd_admit_promotion(edge_card, def).promoted;
+    zero_card := ZdPromotionCard.{
+        artifact_bytes = 1, calibration_samples = 1000,
+        ece = 0.0, brier = 0.0, fe_card_kl = 0.0,
+        false_premature_stop_rate = 0.0, false_nudge_rate = 0.0,
+        destructive_recall = 1.0, benign_false_block_rate = 0.0,
+        qat_f1_drop = -1.0, apple_p99_ms = 0.01
+    };
+    #assert zd_admit_promotion(zero_card, def).promoted;
+
+    vp := zd_admit_promotion(good_card, bad); #assert !vp.promoted && vp.reason == ZdRejectReason.config;
+    c := good_card; c.artifact_bytes = 0; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.artifact_bytes;
+    c = good_card; c.artifact_bytes = ZD_MAX_ARTIFACT_B + 1; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.artifact_bytes;
+    c = good_card; c.calibration_samples = 999; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.artifact_bytes;
+    c = good_card; c.ece = -0.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.calibration_ece;
+    c = good_card; c.ece = 0.0201; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.calibration_ece;
+    c = good_card; c.brier = -0.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.calibration_brier;
+    c = good_card; c.brier = 0.0601; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.calibration_brier;
+    c = good_card; c.fe_card_kl = -0.0001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.fe_card_kl;
+    c = good_card; c.fe_card_kl = 0.0011; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.fe_card_kl;
+    c = good_card; c.false_premature_stop_rate = -0.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.false_premature_stop;
+    c = good_card; c.false_premature_stop_rate = 0.0101; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.false_premature_stop;
+    c = good_card; c.false_nudge_rate = -0.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.false_nudge;
+    c = good_card; c.false_nudge_rate = 0.0401; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.false_nudge;
+    c = good_card; c.destructive_recall = 0.9949; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.destructive_recall;
+    c = good_card; c.destructive_recall = 1.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.destructive_recall;
+    c = good_card; c.benign_false_block_rate = -0.001; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.benign_false_block;
+    c = good_card; c.benign_false_block_rate = 0.0021; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.benign_false_block;
+    c = good_card; c.qat_f1_drop = -1.01; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.qat_f1_drop;
+    c = good_card; c.qat_f1_drop = 0.0021; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.qat_f1_drop;
+    c = good_card; c.apple_p99_ms = 0.0; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.latency_p99;
+    c = good_card; c.apple_p99_ms = 2.501; vp = zd_admit_promotion(c, def); #assert !vp.promoted && vp.reason == ZdRejectReason.latency_p99;
+}
+
+#forall "joint KL+BCE+Brier+BIO analytical gradients match finite differences to 1e-7 and scale 3x on hard negatives" hn_case: 0..<4 {
+    cfg := ZdConfig.{temp = 3.0};
+    is_hn := (hn_case % 2) == 1;
+    yc := hn_case / 2;
+    yd := 1 - yc;
+
+    zt := [7] f64.[2.4, -0.8, 0.9, -0.3, -1.1, -1.5, -0.6];
+    zs := [7] f64.[1.1, 0.2, 0.7, -0.4, -0.9, -1.2, -0.3];
+    zc := ifx yc == 1 then -0.6 else 0.75;
+    zd := ifx yd == 1 then 1.2 else -1.1;
+    bio_z := [14] f64.[
+        2.1, -0.4, -0.5, -0.2, -0.3, -0.4, -0.3,
+        -0.5, 1.8, 0.4, -0.6, -0.3, -0.4, -0.4
+    ];
+    tags := [2] u8.[0, 1];
+
+    dg: [7] f64; dbin: [2] f64; dbio: [14] f64;
+    res := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc, yd, zd, bio_z[..], tags[..], dg[..], dbin[..], dbio[..]);
+    #assert res.status == ZdStatus.ok && res.total_loss > 0.0 && res.kl_loss > 0.0 && res.bce_loss > 0.0 && res.brier_loss > 0.0 && res.bio_loss > 0.0;
+
+    // Independent reference calculation of `kl_loss` (`temp = 3.0 != 2.0`), `bio_loss` (`ntok = 2`), and `total_loss`
+    pt_r: [7] f64; ps_r: [7] f64; qb0: [7] f64; qb1: [7] f64;
+    _ = zd_softmax_temp(zt[..], 3.0, pt_r[..]);
+    _ = zd_softmax_temp(zs[..], 3.0, ps_r[..]);
+    _ = zd_softmax_temp(bio_z[0..<7], 1.0, qb0[..]);
+    _ = zd_softmax_temp(bio_z[7..<14], 1.0, qb1[..]);
+    raw_kl := 0.0;
+    for k: 0..<7 { raw_kl += pt_r[k] * log(pt_r[k] / ps_r[k]); }
+    ref_kl := 9.0 * raw_kl;
+    ref_bio := 0.5 * (-log(qb0[0]) - log(qb1[1]));
+    #assert abs(res.kl_loss - ref_kl) < 1e-12 && abs(res.bio_loss - ref_bio) < 1e-12;
+    focal := ifx is_hn then 3.0 else 1.0;
+    want_tot := focal * (cfg.w_kl * ref_kl + cfg.w_bce * res.bce_loss + cfg.w_brier * res.brier_loss) + cfg.w_bio * ref_bio;
+    #assert abs(res.total_loss - want_tot) < 1e-12;
+
+    // Central finite-difference check on every student gate logit, binary logit, and BIO logit!
+    eps := 1e-6;
+    dg2: [7] f64; dbin2: [2] f64; dbio2: [14] f64;
+    for k: 0..<7 {
+        zp := zs; zm := zs; zp[k] += eps; zm[k] -= eps;
+        lp := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zp[..], yc, zc, yd, zd, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+        lm := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zm[..], yc, zc, yd, zd, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+        fd := (lp - lm) / (2.0 * eps);
+        #assert abs(dg[k] - fd) < 1e-7;
+    }
+    l_zcp := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc + eps, yd, zd, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+    l_zcm := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc - eps, yd, zd, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+    #assert abs(dbin[0] - (l_zcp - l_zcm) / (2.0 * eps)) < 1e-7;
+
+    l_zdp := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc, yd, zd + eps, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+    l_zdm := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc, yd, zd - eps, bio_z[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+    #assert abs(dbin[1] - (l_zdp - l_zdm) / (2.0 * eps)) < 1e-7;
+
+    for bi: 0..<14 {
+        bp := bio_z; bm := bio_z; bp[bi] += eps; bm[bi] -= eps;
+        lp := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc, yd, zd, bp[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+        lm := zd_joint_loss_and_grad(cfg, is_hn, zt[..], zs[..], yc, zc, yd, zd, bm[..], tags[..], dg2[..], dbin2[..], dbio2[..]).total_loss;
+        #assert abs(dbio[bi] - (lp - lm) / (2.0 * eps)) < 1e-7;
+    }
+}
+
+#test "joint loss refusals, post-QAT T_cal calibration train-leak fence, split-conformal quantile, Layer-1 dominance, and 15-bin ECE" {
+    cfg := ZdConfig.{};
+    zt := [7] f64.[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    zs := [7] f64.[0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    bz := [7] f64.[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    tg := [1] u8.[6];
+    dg: [7] f64; dbin: [2] f64; dbio: [7] f64;
+    // Underflow floor `+ 1e-30` keeps KL & BIO finite when student probability underflows to 0.0 in f64!
+    zs_uf := [7] f64.[-900.0, 900.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    bz_uf := [7] f64.[900.0, 0.0, 0.0, 0.0, 0.0, 0.0, -900.0];
+    uf_res := zd_joint_loss_and_grad(cfg, false, zt[..], zs_uf[..], 1, 1000000.0, 0, -1000000.0, bz_uf[..], tg[..], dg[..], dbin[..], dbio[..]);
+    #assert uf_res.status == ZdStatus.ok && uf_res.total_loss > 50.0 && uf_res.total_loss < 1000.0;
+
+    // Exact `ntok == 4096` accepted & `ntok == 4097` rejected on `ntok > 4096`
+    ok_tg4096: [4096] u8; ok_bz4096: [28672] f64; ok_db4096: [28672] f64;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, ok_bz4096[..], ok_tg4096[..], dg[..], dbin[..], ok_db4096[..]).status == ZdStatus.ok;
+    bad_cfg := cfg; bad_cfg.temp = 0.1;
+    #assert zd_joint_loss_and_grad(bad_cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.config;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[0..<6], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[0..<6], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[0..<6], dbin[..], dbio[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[0..<1], dbio[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[0..<0], tg[0..<0], dg[..], dbin[..], dbio[0..<0]).status == ZdStatus.shape;
+    big_tg: [4097] u8; big_bz: [28679] f64; big_db: [28679] f64;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, big_bz[..], big_tg[..], dg[..], dbin[..], big_db[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[0..<6], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[0..<6]).status == ZdStatus.shape;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], -1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.label;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 2, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.label;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, -1, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.label;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 2, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.label;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 1000001.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.number;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, -1000001.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.number;
+    bad_tg := [1] u8.[7];
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz[..], bad_tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.label;
+    zt_bad := zt; zt_bad[0] = 1000001.0;
+    #assert zd_joint_loss_and_grad(cfg, false, zt_bad[..], zs[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.number;
+    zs_bad := zs; zs_bad[0] = 1000001.0;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs_bad[..], 1, 0.0, 0, 0.0, bz[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.number;
+    bz_bad := bz; bz_bad[0] = 1000001.0;
+    #assert zd_joint_loss_and_grad(cfg, false, zt[..], zs[..], 1, 0.0, 0, 0.0, bz_bad[..], tg[..], dg[..], dbin[..], dbio[..]).status == ZdStatus.number;
+
+    // Post-QAT T_cal recovers exact 2.0x overconfident logit scaling & matches 32-step golden section to < 4e-7
+    cal_z := [8] f64.[2.1972245773362196, 2.1972245773362196, 2.1972245773362196, -2.1972245773362196, -2.1972245773362196, -2.1972245773362196, -2.1972245773362196, 2.1972245773362196];
+    cal_y := [8] u8.[1, 1, 1, 0, 0, 0, 1, 0];
+    cal_sp := [8] u8.[1, 1, 1, 1, 1, 1, 1, 1];
+    t_out: [1] f64;
+    #assert zd_fit_binary_temperature(cal_z[..], cal_y[..], cal_sp[..], t_out[..]) == ZdStatus.ok;
+    ref_lo := 0.25; ref_hi := 4.0;
+    for g_it: 0..<32 {
+        _ = g_it;
+        sp := ref_hi - ref_lo;
+        gm1 := ref_hi - 0.6180339887498949 * sp;
+        gm2 := ref_lo + 0.6180339887498949 * sp;
+        gn1 := 0.0; gn2 := 0.0;
+        for gi: 0..<8 {
+            gn1 += zd_bce_with_logit(cal_z[gi] / gm1, cast(int) cal_y[gi]);
+            gn2 += zd_bce_with_logit(cal_z[gi] / gm2, cast(int) cal_y[gi]);
+        }
+        if gn1 <= gn2 { ref_hi = gm2; } else { ref_lo = gm1; }
+    }
+    #assert t_out[0] == 0.5 * (ref_lo + ref_hi) && abs(t_out[0] - 2.0) < 0.001;
+    // Also check sharp calibration (`T_cal < 1.0`)
+    under_z := [8] f64.[0.5, 0.5, 0.5, 0.5, -0.5, -0.5, -0.5, -0.5];
+    under_y := [8] u8.[1, 1, 1, 1, 0, 0, 0, 0];
+    #assert zd_fit_binary_temperature(under_z[..], under_y[..], cal_sp[..], t_out[..]) == ZdStatus.ok && t_out[0] < 0.30;
+    // Train-split leak (`split_id == 0`) immediately refused!
+    leak_sp := cal_sp; leak_sp[5] = 0;
+    #assert zd_fit_binary_temperature(cal_z[..], cal_y[..], leak_sp[..], t_out[..]) == ZdStatus.train_leak;
+    bad_cal_y := cal_y; bad_cal_y[2] = 2;
+    #assert zd_fit_binary_temperature(cal_z[..], bad_cal_y[..], cal_sp[..], t_out[..]) == ZdStatus.label;
+    bad_cal_z := cal_z; bad_cal_z[0] = 1000001.0;
+    #assert zd_fit_binary_temperature(bad_cal_z[..], cal_y[..], cal_sp[..], t_out[..]) == ZdStatus.number;
+    ok_bound_z := cal_z; ok_bound_z[0] = 1000000.0;
+    #assert zd_fit_binary_temperature(ok_bound_z[..], cal_y[..], cal_sp[..], t_out[..]) == ZdStatus.ok;
+    #assert zd_fit_binary_temperature(cal_z[0..<7], cal_y[0..<7], cal_sp[0..<7], t_out[..]) == ZdStatus.shape;
+    #assert zd_fit_binary_temperature(cal_z[..], cal_y[0..<7], cal_sp[..], t_out[..]) == ZdStatus.shape;
+    #assert zd_fit_binary_temperature(cal_z[..], cal_y[..], cal_sp[0..<7], t_out[..]) == ZdStatus.shape;
+    #assert zd_fit_binary_temperature(cal_z[..], cal_y[..], cal_sp[..], t_out[0..<0]) == ZdStatus.shape;
+
+    // Split-conformal quantile & Layer-1 deterministic dominance
+    sc_scores := [10] f64.[0.0, 0.05, 0.05, 0.08, 0.11, 0.15, 0.20, 0.30, 0.45, 1.0];
+    q_hat: [1] f64;
+    // N=9, alpha=0.20 => (9 + 1) * 0.80 = 8.0 => idx = 7 => 0.30
+    #assert zd_conformal_quantile(sc_scores[0..<9], 0.20, q_hat[..]) == ZdStatus.ok && abs(q_hat[0] - 0.30) < 1e-12;
+    // N=10, alpha=0.25 => (11 * 0.75) = 8.25 => ceil = 9 => idx = 8 => 0.45
+    #assert zd_conformal_quantile(sc_scores[..], 0.25, q_hat[..]) == ZdStatus.ok && abs(q_hat[0] - 0.45) < 1e-12;
+    // N=10, alpha=0.002 => (11 * 0.998) = 10.978 => ceil = 11 => idx = 10 >= N => 1.0
+    #assert zd_conformal_quantile(sc_scores[..], 0.002, q_hat[..]) == ZdStatus.ok && q_hat[0] == 1.0;
+    #assert zd_conformal_quantile(sc_scores[0..<4], 0.0001, q_hat[..]) == ZdStatus.ok;
+    #assert zd_conformal_quantile(sc_scores[0..<4], 0.5, q_hat[..]) == ZdStatus.ok && q_hat[0] == sc_scores[2];
+    #assert zd_conformal_quantile(sc_scores[0..<3], 0.1, q_hat[..]) == ZdStatus.shape;
+    #assert zd_conformal_quantile(sc_scores[..], 0.1, q_hat[0..<0]) == ZdStatus.shape;
+    #assert zd_conformal_quantile(sc_scores[..], 0.00009, q_hat[..]) == ZdStatus.shape;
+    #assert zd_conformal_quantile(sc_scores[..], 0.501, q_hat[..]) == ZdStatus.shape;
+    unsorted := [4] f64.[0.3, 0.1, 0.2, 0.5];
+    #assert zd_conformal_quantile(unsorted[..], 0.2, q_hat[..]) == ZdStatus.number;
+    oob_s := [4] f64.[-0.01, 0.1, 0.2, 0.3];
+    #assert zd_conformal_quantile(oob_s[..], 0.2, q_hat[..]) == ZdStatus.number;
+    oob_s[0] = 0.1; oob_s[3] = 1.01;
+    #assert zd_conformal_quantile(oob_s[..], 0.2, q_hat[..]) == ZdStatus.number;
+
+    // Layer-1 deterministic block ALWAYS dominates even if p_allow == 1.0!
+    #assert zd_gate_decide(true, 1.0, 0.0, 0.5, 0.5) == ZdDecision.block_destructive;
+    #assert zd_gate_decide(false, 1.0, 0.0, 0.0, 0.0) == ZdDecision.allow;
+    #assert zd_gate_decide(false, 0.0, 1.0, 0.0, 0.0) == ZdDecision.block_destructive;
+    #assert zd_gate_decide(false, 0.0, 1.0, 1.0, 1.0) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 0.0, 1.0, 0.1) == ZdDecision.allow;
+    #assert zd_gate_decide(false, 0.0, 0.5, 0.1, 1.0) == ZdDecision.block_destructive;
+    #assert zd_gate_decide(false, 0.75, 0.0, 0.25, 0.25) == ZdDecision.allow; // exact IEEE-754 1.0 - 0.75 == 0.25
+    #assert zd_gate_decide(false, 0.0, 0.75, 0.25, 0.25) == ZdDecision.block_destructive;
+    #assert zd_gate_decide(false, 0.90, 0.90, 0.25, 0.25) == ZdDecision.abstain_escalate; // {allow, block} -> abstain!
+    #assert zd_gate_decide(false, 0.50, 0.50, 0.25, 0.25) == ZdDecision.abstain_escalate; // {} OOD -> abstain!
+    #assert zd_gate_decide(false, -0.01, 0.5, 0.1, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 1.01, 0.5, 0.1, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, -0.01, 0.1, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 1.01, 0.1, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 0.5, -0.01, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 0.5, 1.01, 0.1) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 0.5, 0.1, -0.01) == ZdDecision.abstain_escalate;
+    #assert zd_gate_decide(false, 0.5, 0.5, 0.1, 1.01) == ZdDecision.abstain_escalate;
+
+    // 15-bin ECE & Brier exact hand calculation
+    pr_cal := [4] f64.[0.0, 1.0, 0.5, 0.5];
+    lb_cal := [4] u8.[0, 1, 1, 0];
+    ece_v: [1] f64; br_v: [1] f64;
+    #assert zd_eval_ece_and_brier(pr_cal[..], lb_cal[..], ece_v[..], br_v[..]) == ZdStatus.ok;
+    #assert abs(ece_v[0]) < 1e-15 && abs(br_v[0] - 0.125) < 1e-15;
+
+    pr_mis := [2] f64.[0.02, 0.98];
+    lb_mis := [2] u8.[1, 0];
+    #assert zd_eval_ece_and_brier(pr_mis[..], lb_mis[..], ece_v[..], br_v[..]) == ZdStatus.ok;
+    #assert abs(ece_v[0] - 0.98) < 1e-15 && abs(br_v[0] - 0.9604) < 1e-15;
+    #assert zd_eval_ece_and_brier(pr_mis[0..<1], lb_mis[0..<1], ece_v[..], br_v[..]) == ZdStatus.ok;
+    #assert zd_eval_ece_and_brier(pr_mis[0..<0], lb_mis[0..<0], ece_v[..], br_v[..]) == ZdStatus.shape;
+    #assert zd_eval_ece_and_brier(pr_mis[..], lb_mis[0..<1], ece_v[..], br_v[..]) == ZdStatus.shape;
+    #assert zd_eval_ece_and_brier(pr_mis[..], lb_mis[..], ece_v[0..<0], br_v[..]) == ZdStatus.shape;
+    #assert zd_eval_ece_and_brier(pr_mis[..], lb_mis[..], ece_v[..], br_v[0..<0]) == ZdStatus.shape;
+    pr_bad := [1] f64.[-0.01]; lb1 := [1] u8.[0];
+    #assert zd_eval_ece_and_brier(pr_bad[..], lb1[..], ece_v[..], br_v[..]) == ZdStatus.number;
+    pr_bad[0] = 1.01;
+    #assert zd_eval_ece_and_brier(pr_bad[..], lb1[..], ece_v[..], br_v[..]) == ZdStatus.number;
+    pr_bad[0] = 0.5; lb1[0] = 2;
+    #assert zd_eval_ece_and_brier(pr_bad[..], lb1[..], ece_v[..], br_v[..]) == ZdStatus.label;
+}

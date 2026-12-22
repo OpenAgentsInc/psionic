@@ -29,8 +29,10 @@ if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_B
     "$REPO_ROOT/psionic/lib/zealot-bpe.coax" \
     "$REPO_ROOT/psionic/lib/post-train/contaminate.coax" \
     "$REPO_ROOT/psionic/lib/post-train/pack-doc.coax" \
+    "$REPO_ROOT/psionic/lib/post-train/zealot-distill.coax" \
     "$REPO_ROOT/psionic/lib/tpu/zealot-train-admit.coax" \
-    "$REPO_ROOT/psionic/lib/tpu/zealot-train-graph.coax"
+    "$REPO_ROOT/psionic/lib/tpu/zealot-train-graph.coax" \
+    "$REPO_ROOT/psionic/lib/tpu/zealot-distill-graph.coax"
 fi
 
 if [ "${EMIT_ONLY:-0}" = "1" ]; then
@@ -70,3 +72,16 @@ echo "[build] Linking $OUT_BIN..."
   -o "$OUT_BIN"
 
 echo "[build] Built $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{print $5}'))"
+
+OUT_DISTILL_BIN="${OUT_DISTILL_BIN:-$OUT_DIR/psionic-zealot-tpu-distill}"
+echo "[build] Linking $OUT_DISTILL_BIN..."
+"$CXX" -O3 -std=c++14 $OMP_FLAGS -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+  -I"$OUT_DIR" -I"$SCRIPT_DIR" \
+  "$SCRIPT_DIR/zealot-tpu-distill.cc" \
+  "$OUT_DIR/zealot-train-coax.o" \
+  "$OUT_DIR/tpu-host.o" \
+  "$OUT_DIR/tpu-gcs-peer.o" \
+  "${COMPAT_OBJS[@]}" \
+  "${COMPAT_LDFLAGS[@]}" -lpthread -ldl -lm \
+  -o "$OUT_DISTILL_BIN"
+echo "[build] Built $OUT_DISTILL_BIN ($(ls -lh "$OUT_DISTILL_BIN" | awk '{print $5}'))"

@@ -1,0 +1,15 @@
+// Zero-Python C-ABI bundle for `psionic-zealot-gate-serve` (`psionic#1295` / `ZL-04` & `openagents#15000` / `ZL-05`):
+//   - `fast-encoder.coax`   : `FeZealotSpec`, `fe_zealot_*`, symmetric `FeZealotQ8`
+//   - `zealot-bpe.coax`     : `zealot-bpe-32k` (`32,768` lossless byte BPE + `allow_special = false`)
+//   - `zealot-distill.coax` : `zd_gate_decide` (Layer-1 dominance + split-conformal abstention), `zd_softmax_temp`, `zd_sigmoid`
+#load "../lib/fast-encoder.coax";
+#load "../lib/zealot-bpe.coax";
+#load "../lib/post-train/zealot-distill.coax";
+
+#test "zealot-gate-coax bundles FeZealotQ8, zealot-bpe-32k, and conformal Layer-1 gate authority cleanly" {
+    s96 := FeZealotSpec.{};
+    #assert fe_zealot_spec_valid(s96);
+    #assert fe_zealot_q8_bytes(s96, 27) == 95171520;
+    #assert ZBPE_VOCAB_SIZE == 32768 && ZBPE_ID_CAND == 32757;
+    #assert zd_gate_decide(true, 0.999, 0.0001, 0.05, 0.05) == ZdDecision.block_destructive;
+}

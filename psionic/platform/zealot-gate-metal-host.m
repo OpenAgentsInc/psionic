@@ -1,0 +1,527 @@
+/* Firm reason: 5 (Apple Silicon Metal 4 / 3.1 W8A8 compute host + public CoreML availability probe
+   for psionic-zealot-gate-serve, Issue #1295 / ZL-04; zero private AppleNeuralEngine.framework). */
+#import <CoreML/CoreML.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "zealot-gate-metal-host.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint32_t T, T_pad; } ZgEmbedParams;
+typedef struct { uint32_t T, T_pad; float eps; uint32_t has_res, out_f32_only; } ZgNormI8Params;
+typedef struct { uint32_t T_pad, N, K; } ZgGemmParams;
+typedef struct { uint32_t T, T_pad; float eps, x0_alpha, q_attn_scale; } ZgQkvRopeParams;
+typedef struct { uint32_t T, T_pad, state_len, window, is_global; } ZgAttnParams;
+typedef struct { uint32_t T, T_pad; } ZgSwigluParams;
+
+typedef struct {
+    id<MTLBuffer> rms_a, rms_f, rms_q, rms_k;
+    id<MTLBuffer> wqkv_sc, wo_sc, wgate_sc, wffgu_sc, wfd_sc;
+    id<MTLBuffer> wqkv_i8, wo_i8, wgate_i8, wffgu_i8, wfd_i8;
+    float x0_alpha;
+} ZgLayerBufs;
+
+struct ZgMetalEngine {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> lib;
+    int has_metal4;
+    char dev_name[128];
+
+    id<MTLComputePipelineState> p_embed;
+    id<MTLComputePipelineState> p_res_norm_i8;
+    id<MTLComputePipelineState> p_gemm_m4;
+    id<MTLComputePipelineState> p_gemm_m3;
+    id<MTLComputePipelineState> p_gate12;
+    id<MTLComputePipelineState> p_qkv_rope;
+    id<MTLComputePipelineState> p_attn_m4;
+    id<MTLComputePipelineState> p_attn_m3;
+    id<MTLComputePipelineState> p_quant_h768;
+    id<MTLComputePipelineState> p_swiglu_i8;
+    id<MTLComputePipelineState> p_heads26;
+
+    uint32_t window;
+    float rope_theta;
+    float eps;
+
+    id<MTLBuffer> b_emb_c, b_emb_s, b_inv_freq, b_fnorm, b_wheads, b_bheads;
+    ZgLayerBufs layers[16];
+
+    int cap_tpad;
+    id<MTLBuffer> b_tok, b_doc, b_cnd, b_pos;
+    id<MTLBuffer> b_xh, b_x0kv, b_act768_i8, b_act1280_i8, b_act_sc;
+    id<MTLBuffer> b_qkv_i32, b_res_i32, b_ffgu_i32;
+    id<MTLBuffer> b_gate_sig, b_q_h, b_k_h, b_v_h, b_ogated_h;
+    id<MTLBuffer> b_norm_f32, b_logits;
+};
+
+static void zg_set_err(char *err, size_t cap, const char *msg) {
+    if (err && cap > 0) snprintf(err, cap, "%s", msg ? msg : "metal error");
+}
+
+int zg_coreml_probe_available(void) {
+    @autoreleasepool {
+        return ([MLModel class] != Nil) ? 1 : 0;
+    }
+}
+
+static id<MTLComputePipelineState> zg_make_pipe(
+    id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, int req, char *err, size_t cap
+) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        if (req) zg_set_err(err, cap, [[NSString stringWithFormat:@"missing Metal kernel %@", name] UTF8String]);
+        return nil;
+    }
+    NSError *nsErr = nil;
+    id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&nsErr];
+    if (!ps && req) {
+        zg_set_err(err, cap, nsErr ? [[nsErr localizedDescription] UTF8String] : "pipeline build failed");
+    }
+    return ps;
+}
+
+static id<MTLBuffer> zg_buf_shared_alloc(id<MTLDevice> dev, size_t bytes) {
+    return [dev newBufferWithLength:(bytes ? bytes : 4) options:MTLResourceStorageModeShared];
+}
+
+static id<MTLBuffer> zg_buf_priv_alloc(id<MTLDevice> dev, size_t bytes) {
+    return [dev newBufferWithLength:(bytes ? bytes : 4) options:MTLResourceStorageModePrivate];
+}
+
+static id<MTLBuffer> zg_buf_priv_copy(id<MTLDevice> dev, id<MTLBlitCommandEncoder> blit, const void *src, size_t bytes) {
+    size_t sz = bytes ? bytes : 4;
+    id<MTLBuffer> stg = [dev newBufferWithBytes:src length:sz options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [dev newBufferWithLength:sz options:MTLResourceStorageModePrivate];
+    [blit copyFromBuffer:stg sourceOffset:0 toBuffer:dst destinationOffset:0 size:sz];
+    return dst;
+}
+
+ZgMetalEngine *zg_metal_open(const char *shader_path, char *err, size_t errcap) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { zg_set_err(err, errcap, "no Metal GPU device"); return NULL; }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) { zg_set_err(err, errcap, "cannot create Metal command queue"); return NULL; }
+
+        NSError *nsErr = nil;
+        NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:shader_path]
+                                                  encoding:NSUTF8StringEncoding error:&nsErr];
+        if (!src) {
+            zg_set_err(err, errcap, nsErr ? [[nsErr localizedDescription] UTF8String] : "cannot read zealot-gate-metal.metal");
+            return NULL;
+        }
+
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        int has_m4 = 0;
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+            has_m4 = 1;
+        }
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&nsErr];
+        if (!lib && has_m4) {
+            fprintf(stderr, "[metal] Metal 4 source compile error (falling back to 3.1): %s\n",
+                    nsErr ? [[nsErr localizedDescription] UTF8String] : "unknown");
+            has_m4 = 0;
+            opts.languageVersion = MTLLanguageVersion3_1;
+            nsErr = nil;
+            lib = [dev newLibraryWithSource:src options:opts error:&nsErr];
+        }
+        if (!lib) {
+            zg_set_err(err, errcap, nsErr ? [[nsErr localizedDescription] UTF8String] : "Metal compile failed");
+            return NULL;
+        }
+
+        ZgMetalEngine *eng = (ZgMetalEngine *)calloc(1, sizeof(ZgMetalEngine));
+        if (!eng) { zg_set_err(err, errcap, "oom"); return NULL; }
+        eng->device = dev;
+        eng->queue = q;
+        eng->lib = lib;
+        eng->has_metal4 = has_m4;
+
+        eng->p_embed       = zg_make_pipe(dev, lib, @"zg_embed", 1, err, errcap);
+        eng->p_res_norm_i8 = zg_make_pipe(dev, lib, @"zg_res_rmsnorm_i8", 1, err, errcap);
+        eng->p_gemm_m3     = zg_make_pipe(dev, lib, @"zg_gemm_m3_i8_tiled", 1, err, errcap);
+        eng->p_gate12      = zg_make_pipe(dev, lib, @"zg_gate12_i8", 1, err, errcap);
+        eng->p_qkv_rope    = zg_make_pipe(dev, lib, @"zg_qkv_rmsnorm_rope", 1, err, errcap);
+        eng->p_attn_m3     = zg_make_pipe(dev, lib, @"zg_attn_m3_hd64", 1, err, errcap);
+        eng->p_quant_h768  = zg_make_pipe(dev, lib, @"zg_quant_h768_i8", 1, err, errcap);
+        eng->p_swiglu_i8   = zg_make_pipe(dev, lib, @"zg_swiglu_i32_i8", 1, err, errcap);
+        eng->p_heads26     = zg_make_pipe(dev, lib, @"zg_heads26", 1, err, errcap);
+        if (has_m4) {
+            char m4err[256] = {0};
+            eng->p_gemm_m4 = zg_make_pipe(dev, lib, @"zg_gemm_m4_i8_64x64", 1, m4err, sizeof(m4err));
+            eng->p_attn_m4 = zg_make_pipe(dev, lib, @"zg_attn_flash_m4_hd64", 1, m4err, sizeof(m4err));
+            if (!eng->p_gemm_m4 || !eng->p_attn_m4) {
+                fprintf(stderr, "[metal] Metal 4 pipeline error: %s\n", m4err);
+                eng->has_metal4 = 0;
+            }
+        }
+        snprintf(eng->dev_name, sizeof(eng->dev_name), "%s%s",
+                 [[dev name] UTF8String], eng->has_metal4 ? " (Metal 4 W8A8)" : " (Metal 3.1 W8A8)");
+
+        if (!eng->p_embed || !eng->p_res_norm_i8 || !eng->p_gemm_m3 || !eng->p_gate12 ||
+            !eng->p_qkv_rope || !eng->p_attn_m3 || !eng->p_quant_h768 || !eng->p_swiglu_i8 || !eng->p_heads26) {
+            zg_metal_close(eng);
+            return NULL;
+        }
+        return eng;
+    }
+}
+
+void zg_metal_close(ZgMetalEngine *eng) {
+    if (!eng) return;
+    @autoreleasepool {
+        for (int l = 0; l < 16; l++) {
+            eng->layers[l].rms_a = nil; eng->layers[l].rms_f = nil;
+            eng->layers[l].rms_q = nil; eng->layers[l].rms_k = nil;
+            eng->layers[l].wqkv_sc = nil; eng->layers[l].wo_sc = nil;
+            eng->layers[l].wgate_sc = nil; eng->layers[l].wffgu_sc = nil; eng->layers[l].wfd_sc = nil;
+            eng->layers[l].wqkv_i8 = nil; eng->layers[l].wo_i8 = nil;
+            eng->layers[l].wgate_i8 = nil; eng->layers[l].wffgu_i8 = nil; eng->layers[l].wfd_i8 = nil;
+        }
+        eng->b_emb_c = nil; eng->b_emb_s = nil; eng->b_inv_freq = nil;
+        eng->b_fnorm = nil; eng->b_wheads = nil; eng->b_bheads = nil;
+        eng->b_tok = nil; eng->b_doc = nil; eng->b_cnd = nil; eng->b_pos = nil;
+        eng->b_xh = nil; eng->b_x0kv = nil; eng->b_act768_i8 = nil; eng->b_act1280_i8 = nil; eng->b_act_sc = nil;
+        eng->b_qkv_i32 = nil; eng->b_res_i32 = nil; eng->b_ffgu_i32 = nil;
+        eng->b_gate_sig = nil; eng->b_q_h = nil; eng->b_k_h = nil; eng->b_v_h = nil; eng->b_ogated_h = nil;
+        eng->b_norm_f32 = nil; eng->b_logits = nil;
+        eng->p_embed = nil; eng->p_res_norm_i8 = nil; eng->p_gemm_m4 = nil; eng->p_gemm_m3 = nil;
+        eng->p_gate12 = nil; eng->p_qkv_rope = nil; eng->p_attn_m4 = nil; eng->p_attn_m3 = nil;
+        eng->p_quant_h768 = nil; eng->p_swiglu_i8 = nil; eng->p_heads26 = nil;
+        eng->lib = nil; eng->queue = nil; eng->device = nil;
+        free(eng);
+    }
+}
+
+const char *zg_metal_device_name(const ZgMetalEngine *eng) {
+    return eng ? eng->dev_name : "none";
+}
+
+static int zg_ensure_scratch(ZgMetalEngine *eng, int T_pad) {
+    if (T_pad <= eng->cap_tpad) return 0;
+    int cap = 4096;
+    if (T_pad > cap) cap = (T_pad + 127) & ~127;
+    id<MTLDevice> d = eng->device;
+    eng->b_tok        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
+    eng->b_doc        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
+    eng->b_cnd        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
+    eng->b_pos        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
+    eng->b_xh         = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(uint16_t));
+    eng->b_x0kv       = zg_buf_priv_alloc(d, (size_t)cap * 128 * sizeof(uint16_t));
+    eng->b_act768_i8  = zg_buf_priv_alloc(d, (size_t)cap * 768);
+    eng->b_act1280_i8 = zg_buf_priv_alloc(d, (size_t)cap * 1280);
+    eng->b_act_sc     = zg_buf_priv_alloc(d, (size_t)cap * sizeof(float));
+    eng->b_qkv_i32    = zg_buf_priv_alloc(d, (size_t)cap * 1088 * sizeof(int32_t));
+    eng->b_res_i32    = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(int32_t));
+    eng->b_ffgu_i32   = zg_buf_priv_alloc(d, (size_t)cap * 2560 * sizeof(int32_t));
+    eng->b_gate_sig   = zg_buf_priv_alloc(d, (size_t)cap * 12 * sizeof(uint16_t));
+    eng->b_q_h        = zg_buf_priv_alloc(d, (size_t)12 * cap * 64 * sizeof(uint16_t));
+    eng->b_k_h        = zg_buf_priv_alloc(d, (size_t)2 * cap * 64 * sizeof(uint16_t));
+    eng->b_v_h        = zg_buf_priv_alloc(d, (size_t)2 * cap * 64 * sizeof(uint16_t));
+    eng->b_ogated_h   = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(uint16_t));
+    eng->b_norm_f32   = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(float));
+    eng->b_logits     = zg_buf_shared_alloc(d, (size_t)cap * 26 * sizeof(float));
+    eng->cap_tpad = cap;
+    return 0;
+}
+
+int zg_metal_bind_zq8(
+    ZgMetalEngine *eng,
+    uint32_t window,
+    float rope_theta,
+    float eps,
+    const int8_t *emb_codes,
+    const float  *emb_scales,
+    const ZgMetalLayerView *layers,
+    const float  *final_norm,
+    const float  *w_heads,
+    const float  *b_heads,
+    char *err,
+    size_t errcap
+) {
+    @autoreleasepool {
+        if (!eng) { zg_set_err(err, errcap, "null engine"); return -1; }
+        eng->window = window;
+        eng->rope_theta = rope_theta;
+        eng->eps = eps;
+
+        float inv_f[32];
+        for (int k = 0; k < 32; k++) {
+            inv_f[k] = 1.0f / powf(rope_theta, (float)(2 * k) / 64.0f);
+        }
+        id<MTLDevice> d = eng->device;
+        id<MTLCommandBuffer> bcmd = [eng->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [bcmd blitCommandEncoder];
+        eng->b_emb_c    = zg_buf_priv_copy(d, blit, emb_codes,  32768ULL * 768ULL);
+        eng->b_emb_s    = zg_buf_priv_copy(d, blit, emb_scales, 32768ULL * sizeof(float));
+        eng->b_inv_freq = zg_buf_priv_copy(d, blit, inv_f,      sizeof(inv_f));
+        eng->b_fnorm    = zg_buf_priv_copy(d, blit, final_norm, 768ULL * sizeof(float));
+        eng->b_wheads   = zg_buf_priv_copy(d, blit, w_heads,    26ULL * 768ULL * sizeof(float));
+        eng->b_bheads   = zg_buf_priv_copy(d, blit, b_heads,    26ULL * sizeof(float));
+
+        for (int l = 0; l < 16; l++) {
+            const float *nm = layers[l].norms;
+            const float *sc = layers[l].scales;
+            eng->layers[l].rms_a    = zg_buf_priv_copy(d, blit, nm + 0,    768 * sizeof(float));
+            eng->layers[l].rms_f    = zg_buf_priv_copy(d, blit, nm + 768,  768 * sizeof(float));
+            eng->layers[l].rms_q    = zg_buf_priv_copy(d, blit, nm + 1536, 64 * sizeof(float));
+            eng->layers[l].rms_k    = zg_buf_priv_copy(d, blit, nm + 1600, 64 * sizeof(float));
+            eng->layers[l].x0_alpha = nm[1664];
+
+            float qkvg_sc[1036];
+            memcpy(qkvg_sc, sc + 0, 1024 * sizeof(float));
+            memcpy(qkvg_sc + 1024, sc + 1792, 12 * sizeof(float));
+            eng->layers[l].wqkv_sc  = zg_buf_priv_copy(d, blit, qkvg_sc,   1036 * sizeof(float));
+            eng->layers[l].wo_sc    = zg_buf_priv_copy(d, blit, sc + 1024, 768 * sizeof(float));
+            eng->layers[l].wgate_sc = zg_buf_priv_copy(d, blit, sc + 1792, 12 * sizeof(float));
+            eng->layers[l].wffgu_sc = zg_buf_priv_copy(d, blit, sc + 1804, 2560 * sizeof(float));
+            eng->layers[l].wfd_sc   = zg_buf_priv_copy(d, blit, sc + 4364, 768 * sizeof(float));
+
+            int8_t *qkvg_i8 = (int8_t *)calloc(1088ULL * 768ULL, 1);
+            memcpy(qkvg_i8, layers[l].wqkv_i8, 1024ULL * 768ULL);
+            memcpy(qkvg_i8 + 1024ULL * 768ULL, layers[l].wgate_i8, 12ULL * 768ULL);
+            eng->layers[l].wqkv_i8  = zg_buf_priv_copy(d, blit, qkvg_i8, 1088ULL * 768ULL);
+            free(qkvg_i8);
+            eng->layers[l].wo_i8    = zg_buf_priv_copy(d, blit, layers[l].wo_i8,    768ULL * 768ULL);
+            eng->layers[l].wgate_i8 = zg_buf_priv_copy(d, blit, layers[l].wgate_i8, 12ULL * 768ULL);
+            eng->layers[l].wffgu_i8 = zg_buf_priv_copy(d, blit, layers[l].wffgu_i8, 2560ULL * 768ULL);
+            eng->layers[l].wfd_i8   = zg_buf_priv_copy(d, blit, layers[l].wfd_i8,   768ULL * 1280ULL);
+        }
+        [blit endEncoding];
+        [bcmd commit];
+        [bcmd waitUntilCompleted];
+        return zg_ensure_scratch(eng, 4096);
+    }
+}
+
+static void zg_encode_gemm_i8(
+    ZgMetalEngine *eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> x_i8,
+    id<MTLBuffer> w_i8,
+    id<MTLBuffer> y_i32,
+    uint32_t T_pad,
+    uint32_t N,
+    uint32_t K
+) {
+    ZgGemmParams gp = {T_pad, N, K};
+    if (eng->has_metal4) {
+        [enc setComputePipelineState:eng->p_gemm_m4];
+        [enc setBuffer:x_i8  offset:0 atIndex:0];
+        [enc setBuffer:w_i8  offset:0 atIndex:1];
+        [enc setBuffer:y_i32 offset:0 atIndex:2];
+        [enc setBytes:&gp    length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(N >> 6, T_pad >> 6, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->p_gemm_m3];
+        [enc setBuffer:x_i8  offset:0 atIndex:0];
+        [enc setBuffer:w_i8  offset:0 atIndex:1];
+        [enc setBuffer:y_i32 offset:0 atIndex:2];
+        [enc setBytes:&gp    length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(N >> 6, T_pad >> 5, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+int zg_metal_forward(
+    ZgMetalEngine *eng,
+    const int32_t *token_ids,
+    const int32_t *doc_ids,
+    const int32_t *cand_ids,
+    const int32_t *rope_pos,
+    int n_tokens,
+    int state_len,
+    float *out_logits,
+    double *out_gpu_ms,
+    char *err,
+    size_t errcap
+) {
+    if (!eng || n_tokens < 1 || n_tokens > 4096) {
+        zg_set_err(err, errcap, "invalid token count for single-chunk Metal forward");
+        return -1;
+    }
+    @autoreleasepool {
+        /* Pad T_pad to multiple of 128 so both 64x128 INT8 GEMM and 32x128 FlashAttention tiles are exact! */
+        uint32_t T = (uint32_t)n_tokens;
+        uint32_t T_pad = (T + 127u) & ~127u;
+        zg_ensure_scratch(eng, (int)T_pad);
+
+        int32_t *p_tok = (int32_t *)[eng->b_tok contents];
+        int32_t *p_doc = (int32_t *)[eng->b_doc contents];
+        int32_t *p_cnd = (int32_t *)[eng->b_cnd contents];
+        int32_t *p_pos = (int32_t *)[eng->b_pos contents];
+        memcpy(p_tok, token_ids, T * sizeof(int32_t));
+        memcpy(p_doc, doc_ids,   T * sizeof(int32_t));
+        memcpy(p_cnd, cand_ids,  T * sizeof(int32_t));
+        memcpy(p_pos, rope_pos,  T * sizeof(int32_t));
+        if (T_pad > T) {
+            memset(p_tok + T, 0, (T_pad - T) * sizeof(int32_t));
+            memset(p_doc + T, 0, (T_pad - T) * sizeof(int32_t));
+            memset(p_cnd + T, 0, (T_pad - T) * sizeof(int32_t));
+            memset(p_pos + T, 0, (T_pad - T) * sizeof(int32_t));
+        }
+
+        id<MTLCommandBuffer> cmd = [eng->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        /* 0. Embed */
+        ZgEmbedParams ep = {T, T_pad};
+        [enc setComputePipelineState:eng->p_embed];
+        [enc setBuffer:eng->b_emb_c offset:0 atIndex:0];
+        [enc setBuffer:eng->b_emb_s offset:0 atIndex:1];
+        [enc setBuffer:eng->b_tok   offset:0 atIndex:2];
+        [enc setBuffer:eng->b_xh    offset:0 atIndex:3];
+        [enc setBuffer:eng->b_x0kv  offset:0 atIndex:4];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+        uint32_t emb_th = T_pad * 768u;
+        [enc dispatchThreadgroups:MTLSizeMake((emb_th + 255u) >> 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        const float q_scale = eng->has_metal4 ? (0.125f * 1.4426950408889634f) : 0.125f;
+
+        for (int l = 0; l < 16; l++) {
+            const ZgLayerBufs *lb = &eng->layers[l];
+            /* 1. Fused (prev FFN residual add when l > 0) + rms_a + int8 quant */
+            ZgNormI8Params np1 = {T, T_pad, eng->eps, (l > 0) ? 1u : 0u, 0u};
+            [enc setComputePipelineState:eng->p_res_norm_i8];
+            [enc setBuffer:eng->b_xh        offset:0 atIndex:0];
+            [enc setBuffer:eng->b_res_i32   offset:0 atIndex:1];
+            [enc setBuffer:eng->b_act_sc    offset:0 atIndex:2];
+            [enc setBuffer:(l > 0 ? eng->layers[l - 1].wfd_sc : lb->wfd_sc) offset:0 atIndex:3];
+            [enc setBuffer:lb->rms_a        offset:0 atIndex:4];
+            [enc setBuffer:eng->b_norm_f32  offset:0 atIndex:5];
+            [enc setBuffer:eng->b_act768_i8 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_act_sc    offset:0 atIndex:7];
+            [enc setBytes:&np1 length:sizeof(np1) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(T_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            /* 2. Fused QKVG [T_pad, 1088] INT8 GEMM (includes 12-head Sigmoid gate!) */
+            zg_encode_gemm_i8(eng, enc, eng->b_act768_i8, lb->wqkv_i8, eng->b_qkv_i32, T_pad, 1088u, 768u);
+
+            /* 3. QK-RMSNorm + adjacent-pair 1D RoPE + x0_alpha V-skip + gate12 Sigmoid */
+            ZgQkvRopeParams rp = {T, T_pad, eng->eps, lb->x0_alpha, q_scale};
+            [enc setComputePipelineState:eng->p_qkv_rope];
+            [enc setBuffer:eng->b_qkv_i32  offset:0 atIndex:0];
+            [enc setBuffer:eng->b_act_sc   offset:0 atIndex:1];
+            [enc setBuffer:lb->wqkv_sc     offset:0 atIndex:2];
+            [enc setBuffer:lb->rms_q       offset:0 atIndex:3];
+            [enc setBuffer:lb->rms_k       offset:0 atIndex:4];
+            [enc setBuffer:eng->b_x0kv     offset:0 atIndex:5];
+            [enc setBuffer:eng->b_pos      offset:0 atIndex:6];
+            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:7];
+            [enc setBuffer:eng->b_q_h      offset:0 atIndex:8];
+            [enc setBuffer:eng->b_k_h      offset:0 atIndex:9];
+            [enc setBuffer:eng->b_v_h      offset:0 atIndex:10];
+            [enc setBuffer:eng->b_gate_sig offset:0 atIndex:11];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(2, T_pad, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            /* 4. FlashAttention + Sigmoid Attention Output Gate */
+            uint32_t is_glb = (l >= 3 && (l % 4) == 3) ? 1u : 0u;
+            ZgAttnParams ap = {T, T_pad, (uint32_t)(state_len > 0 ? state_len : 0), eng->window, is_glb};
+            if (eng->has_metal4) {
+                [enc setComputePipelineState:eng->p_attn_m4];
+                [enc setBuffer:eng->b_q_h      offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_h      offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_h      offset:0 atIndex:2];
+                [enc setBuffer:eng->b_gate_sig offset:0 atIndex:3];
+                [enc setBuffer:eng->b_doc      offset:0 atIndex:4];
+                [enc setBuffer:eng->b_cnd      offset:0 atIndex:5];
+                [enc setBuffer:eng->b_pos      offset:0 atIndex:6];
+                [enc setBuffer:eng->b_ogated_h offset:0 atIndex:7];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(12, (T + 31u) >> 5, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->p_attn_m3];
+                [enc setBuffer:eng->b_q_h      offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_h      offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_h      offset:0 atIndex:2];
+                [enc setBuffer:eng->b_gate_sig offset:0 atIndex:3];
+                [enc setBuffer:eng->b_doc      offset:0 atIndex:4];
+                [enc setBuffer:eng->b_cnd      offset:0 atIndex:5];
+                [enc setBuffer:eng->b_pos      offset:0 atIndex:6];
+                [enc setBuffer:eng->b_ogated_h offset:0 atIndex:7];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(12, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+
+            /* 5. Quantize gated attention output -> wo_i8 INT8 GEMM */
+            [enc setComputePipelineState:eng->p_quant_h768];
+            [enc setBuffer:eng->b_ogated_h  offset:0 atIndex:0];
+            [enc setBuffer:eng->b_act768_i8 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_act_sc    offset:0 atIndex:2];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            zg_encode_gemm_i8(eng, enc, eng->b_act768_i8, lb->wo_i8, eng->b_res_i32, T_pad, 768u, 768u);
+
+            /* 6. Fused wo residual add + rms_f + int8 quant -> wffgu_i8 INT8 GEMM */
+            ZgNormI8Params np2 = {T, T_pad, eng->eps, 1u, 0u};
+            [enc setComputePipelineState:eng->p_res_norm_i8];
+            [enc setBuffer:eng->b_xh        offset:0 atIndex:0];
+            [enc setBuffer:eng->b_res_i32   offset:0 atIndex:1];
+            [enc setBuffer:eng->b_act_sc    offset:0 atIndex:2];
+            [enc setBuffer:lb->wo_sc        offset:0 atIndex:3];
+            [enc setBuffer:lb->rms_f        offset:0 atIndex:4];
+            [enc setBuffer:eng->b_norm_f32  offset:0 atIndex:5];
+            [enc setBuffer:eng->b_act768_i8 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_act_sc    offset:0 atIndex:7];
+            [enc setBytes:&np2 length:sizeof(np2) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(T_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            zg_encode_gemm_i8(eng, enc, eng->b_act768_i8, lb->wffgu_i8, eng->b_ffgu_i32, T_pad, 2560u, 768u);
+
+            /* 7. Fused SwiGLU + int8 quant -> wfd_i8 INT8 GEMM */
+            ZgSwigluParams sp = {T, T_pad};
+            [enc setComputePipelineState:eng->p_swiglu_i8];
+            [enc setBuffer:eng->b_ffgu_i32   offset:0 atIndex:0];
+            [enc setBuffer:eng->b_act_sc     offset:0 atIndex:1];
+            [enc setBuffer:lb->wffgu_sc      offset:0 atIndex:2];
+            [enc setBuffer:eng->b_act1280_i8 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_act_sc     offset:0 atIndex:4];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(T_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            zg_encode_gemm_i8(eng, enc, eng->b_act1280_i8, lb->wfd_i8, eng->b_res_i32, T_pad, 768u, 1280u);
+        }
+
+        /* Final layer FFN residual add + final_norm -> FP32 norm_f32 [T, 768] */
+        ZgNormI8Params np_fin = {T, T_pad, eng->eps, 1u, 1u};
+        [enc setComputePipelineState:eng->p_res_norm_i8];
+        [enc setBuffer:eng->b_xh             offset:0 atIndex:0];
+        [enc setBuffer:eng->b_res_i32        offset:0 atIndex:1];
+        [enc setBuffer:eng->b_act_sc         offset:0 atIndex:2];
+        [enc setBuffer:eng->layers[15].wfd_sc offset:0 atIndex:3];
+        [enc setBuffer:eng->b_fnorm          offset:0 atIndex:4];
+        [enc setBuffer:eng->b_norm_f32       offset:0 atIndex:5];
+        [enc setBuffer:eng->b_act768_i8      offset:0 atIndex:6];
+        [enc setBuffer:eng->b_act_sc         offset:0 atIndex:7];
+        [enc setBytes:&np_fin length:sizeof(np_fin) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(T_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        /* 26-row FP32 task heads */
+        [enc setComputePipelineState:eng->p_heads26];
+        [enc setBuffer:eng->b_norm_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_wheads   offset:0 atIndex:1];
+        [enc setBuffer:eng->b_bheads   offset:0 atIndex:2];
+        [enc setBuffer:eng->b_logits   offset:0 atIndex:3];
+        [enc setBytes:&T length:sizeof(T) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(7, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] != MTLCommandBufferStatusCompleted) {
+            zg_set_err(err, errcap, [[cmd error] localizedDescription] ? [[[cmd error] localizedDescription] UTF8String] : "Metal command failed");
+            return -1;
+        }
+        if (out_gpu_ms) {
+            double gs = [cmd GPUStartTime], ge = [cmd GPUEndTime];
+            *out_gpu_ms = (ge > gs && gs > 0.0) ? ((ge - gs) * 1000.0) : 0.0;
+        }
+        memcpy(out_logits, [eng->b_logits contents], (size_t)T * 26ULL * sizeof(float));
+        return 0;
+    }
+}

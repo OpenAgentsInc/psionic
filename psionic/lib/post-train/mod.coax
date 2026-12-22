@@ -19,6 +19,7 @@
 #load "loop-watch.coax";
 #load "family-registry.coax";
 #load "module-algebra.coax";
+#load "zealot-distill.coax";
 #load "layer-check.coax";
 #load "../optim/adamw-bf16-sr.coax";
 #authority;
