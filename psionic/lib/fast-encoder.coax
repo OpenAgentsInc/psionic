@@ -1520,3 +1520,173 @@ fe_zealot_block_forward :: (
     rpos[2] = -1;
     #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg_att[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_b[..]) == FeStatus.id;
 }
+
+// ============================================================================
+// MM-01 (`psionic#1296`): Shared `ZTR1` Trunk Accounting & `MatFormer` Slices
+// ============================================================================
+
+// Nested `MatFormer` SwiGLU FFN prefix sub-slice (`m_g in {d_ff / 2, d_ff}`, e.g. `{640, 1280}`
+// on `zealot-base-96m`) operating over the exact same `ZTR1` `mmap` buffer (`0` extra disk bytes).
+fe_zealot_slice_spec :: (spec: FeZealotSpec, ffn_slice_width: int) -> FeZealotSpec #export_c #effects(all) {
+    invalid := FeZealotSpec.{d_ff = 0};
+    if !fe_zealot_spec_valid(spec) || ffn_slice_width < 8 {
+        return invalid;
+    }
+    is_full := ffn_slice_width == spec.d_ff;
+    is_half := (spec.d_ff % 2) == 0 && ffn_slice_width == (spec.d_ff / 2);
+    if !is_full && !is_half {
+        return invalid;
+    }
+    sliced := spec;
+    sliced.d_ff = ffn_slice_width;
+    return sliced;
+}
+
+// Headless `ZTR1` trunk parameter count (`embeddings + n_layers * layer_params + final_norm`).
+fe_zealot_trunk_params :: (s: FeZealotSpec) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) { return 0; }
+    return s.vocab_size * s.d_model + s.n_layers * fe_zealot_layer_params(s) + s.d_model;
+}
+
+// Exact `ZTR1` (`ZealotTrunkV1`) read-only `mmap` byte footprint (`128B` header + symmetric
+// `s8` codes + `f32` per-row scales + `f32` RMSNorm / `x0_alpha` vectors; `~95.0 MB` on `s96`).
+fe_zealot_trunk_q8_bytes :: (s: FeZealotSpec) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) { return 0; }
+    emb_bytes := s.vocab_size * s.d_model + 4 * s.vocab_size;
+    kv_dim := s.n_kv_heads * s.d_head;
+    layer_rows := (s.d_model + 2 * kv_dim) + s.d_model + s.n_heads + 2 * s.d_ff + s.d_model;
+    layer_codes := ((s.d_model + 2 * kv_dim) + s.d_model + s.n_heads + 2 * s.d_ff) * s.d_model + s.d_model * s.d_ff;
+    layer_norm_f32 := 4 * (2 * s.d_model + 2 * s.d_head + 2);
+    trunk_bytes := s.n_layers * (layer_codes + 4 * layer_rows + layer_norm_f32);
+    return 128 + emb_bytes + trunk_bytes + 4 * s.d_model;
+}
+
+// Strided `MatFormer` block execution over a full-width `ZTR1` FFN weight layout:
+// reads contiguous prefix rows `0..<m_g` of `w_ff_gate` / `w_ff_up` and columns `0..<m_g`
+// inside each `full_d_ff`-wide row of `w_ff_down` (`0` duplicate weight buffers).
+fe_zealot_block_forward_matformer :: (
+    full_spec: FeZealotSpec,
+    ffn_slice_width: int,
+    layer: int,
+    x_in: [] const f64,
+    x0_emb: [] const f64,
+    doc_ids: [] const int,
+    cand_ids: [] const int,
+    rope_pos: [] const int,
+    rms_attn: [] const f64,
+    rms_q: [] const f64,
+    rms_k: [] const f64,
+    w_q: [] const f64,
+    w_k: [] const f64,
+    w_v: [] const f64,
+    w_o: [] const f64,
+    w_gate_attn: [] const f64,
+    x0_alpha: f64,
+    rms_ffn: [] const f64,
+    w_ff_gate_full: [] const f64,
+    w_ff_up_full: [] const f64,
+    w_ff_down_full: [] const f64,
+    x_out: [] f64
+) -> FeStatus #export_c #effects(all) {
+    sliced := fe_zealot_slice_spec(full_spec, ffn_slice_width);
+    if !fe_zealot_spec_valid(sliced) { return FeStatus.storage; }
+    d := full_spec.d_model;
+    full_ff := full_spec.d_ff;
+    if d > 64 { return FeStatus.tokens; } // mutant: equivalent (d == n_heads * d_head with even d_head >= 4 is always even, never 65)
+    if full_ff > 128 { return FeStatus.tokens; }
+    if w_ff_gate_full.count != full_ff * d || w_ff_up_full.count != full_ff * d || w_ff_down_full.count != d * full_ff {
+        return FeStatus.storage;
+    }
+    mg := sliced.d_ff;
+    w_down_sub: [8192] f64;
+    for r: 0..<d {
+        for c: 0..<mg {
+            w_down_sub[r * mg + c] = w_ff_down_full[r * full_ff + c];
+        }
+    }
+    return fe_zealot_block_forward(
+        sliced, layer, x_in, x0_emb, doc_ids, cand_ids, rope_pos,
+        rms_attn, rms_q, rms_k, w_q, w_k, w_v, w_o, w_gate_attn, x0_alpha,
+        rms_ffn, w_ff_gate_full[0..<mg * d], w_ff_up_full[0..<mg * d], w_down_sub[0..<d * mg], x_out
+    );
+}
+
+#test "MatFormer fe_zealot_slice_spec (640/1280) and ZTR1 headless trunk accounting" {
+    s96 := FeZealotSpec.{};
+    s1280 := fe_zealot_slice_spec(s96, 1280);
+    s640  := fe_zealot_slice_spec(s96, 640);
+    #assert fe_zealot_spec_valid(s1280) && s1280.d_ff == 1280 && s1280.d_model == 768 && s1280.n_layers == 16;
+    #assert fe_zealot_spec_valid(s640)  && s640.d_ff == 640   && s640.d_model == 768 && s640.n_layers == 16;
+
+    // Exact ZTR1 trunk parameter & ~95.0 MB disk byte budgets
+    #assert fe_zealot_trunk_params(s1280) == 94546720;
+    #assert fe_zealot_trunk_params(s640)  == 70953760;
+    #assert fe_zealot_trunk_q8_bytes(s96) == 95088640;
+    #assert fe_zealot_trunk_q8_bytes(s96) < 95200000 && fe_zealot_trunk_q8_bytes(s96) > 95000000;
+
+    // Refusal paths on invalid spec, odd d_ff half-slice, < 8 sub-slice, and non-half widths
+    bad_s := s96; bad_s.vocab_size = 0;
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(bad_s, 640)) && fe_zealot_slice_spec(bad_s, 640).d_ff == 0;
+    #assert fe_zealot_trunk_params(bad_s) == 0 && fe_zealot_trunk_q8_bytes(bad_s) == 0;
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 0)) && fe_zealot_slice_spec(s96, 0).d_ff == 0;
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 320));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 639));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 641));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 1279));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, 2560));
+
+    s14 := FeZealotSpec.{vocab_size = 32, d_model = 8, n_layers = 2, n_heads = 2, n_kv_heads = 1, d_head = 4, d_ff = 14, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    #assert fe_zealot_spec_valid(fe_zealot_slice_spec(s14, 14));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s14, 7)); // < 8 refused!
+
+    s17 := s14; s17.d_ff = 17;
+    #assert fe_zealot_spec_valid(fe_zealot_slice_spec(s17, 17));
+    #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s17, 8)); // odd d_ff == 17 has no half-slice!
+
+    // Verify strided MatFormer block execution over a single shared weight buffer:
+    //   1) Full slice (16) matches fe_zealot_block_forward bit-identically.
+    //   2) Half slice (8) is invariant to mutating trailing rows/cols 8..<16 in the shared buffer!
+    mspec := FeZealotSpec.{vocab_size = 32, d_model = 16, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    x_in: [32] f64; x0: [32] f64;
+    for i: 0..<32 { x_in[i] = fe_unit(40 + i) * 0.4; x0[i] = fe_unit(80 + i) * 0.2; }
+    docs := [2] int.[0, 0]; cands := [2] int.[0, 0]; rpos := [2] int.[0, 1];
+    rms_a: [16] f64; rms_f: [16] f64; rms_q := [4] f64.[1.0, 1.0, 1.0, 1.0]; rms_k := [4] f64.[1.0, 1.0, 1.0, 1.0];
+    for i: 0..<16 { rms_a[i] = 1.0; rms_f[i] = 1.0; }
+    wq: [256] f64; wk: [128] f64; wv: [128] f64; wo: [256] f64; wg: [64] f64;
+    wfg: [256] f64; wfu: [256] f64; wfd: [256] f64;
+    for i: 0..<256 { wq[i] = fe_unit(500 + i) * 0.2; wo[i] = fe_unit(800 + i) * 0.2; wfg[i] = fe_unit(1100 + i) * 0.3; wfu[i] = fe_unit(1400 + i) * 0.3; wfd[i] = fe_unit(1700 + i) * 0.3; }
+    for i: 0..<128 { wk[i] = fe_unit(2000 + i) * 0.2; wv[i] = fe_unit(2200 + i) * 0.2; }
+    for i: 0..<64  { wg[i] = fe_unit(2400 + i) * 0.2; }
+
+    out_mono: [32] f64; out_s16: [32] f64; out_s8a: [32] f64; out_s8b: [32] f64;
+    #assert fe_zealot_block_forward(mspec, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_mono[..]) == FeStatus.ok;
+    #assert fe_zealot_block_forward_matformer(mspec, 16, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_s16[..]) == FeStatus.ok;
+    for i: 0..<32 { #assert out_s16[i] == out_mono[i]; }
+
+    #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_s8a[..]) == FeStatus.ok;
+    #assert out_s8a[0] != out_s16[0];
+
+    // Mutate trailing FFN rows/columns 8..<16 in the shared buffers: half-slice `m_g == 8` stays bit-identical!
+    wfg_tail := wfg; wfu_tail := wfu; wfd_tail := wfd;
+    for r: 8..<16 { for c: 0..<16 { wfg_tail[r * 16 + c] = 99.0; wfu_tail[r * 16 + c] = -77.0; } }
+    for r: 0..<16 { for c: 8..<16 { wfd_tail[r * 16 + c] = 55.0; } }
+    #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg_tail[..], wfu_tail[..], wfd_tail[..], out_s8b[..]) == FeStatus.ok;
+    for i: 0..<32 { #assert f64_bits(out_s8a[i]) == f64_bits(out_s8b[i]); }
+
+    // Boundary & storage refusals for fe_zealot_block_forward_matformer
+    #assert fe_zealot_block_forward_matformer(mspec, 12, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_s8b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward_matformer(s96, 640, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[..], out_s8b[..]) == FeStatus.tokens;
+    s_d64_ff128 := FeZealotSpec.{vocab_size = 32, d_model = 64, n_layers = 2, n_heads = 4, n_kv_heads = 2, d_head = 16, d_ff = 128, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    zx: [64] f64; zo: [64] f64; zd := [1] int.[0]; zrm: [64] f64; zrq: [16] f64; zw: [4096] f64; zwkv: [2048] f64; zwg: [256] f64; zwff: [8192] f64;
+    for i: 0..<64 { zrm[i] = 1.0; }
+    for i: 0..<16 { zrq[i] = 1.0; }
+    #assert fe_zealot_block_forward_matformer(s_d64_ff128, 64, 0, zx[..], zx[..], zd[..], zd[..], zd[..], zrm[..], zrq[..], zrq[..], zw[..], zwkv[..], zwkv[..], zw[..], zwg[..], 0.0, zrm[..], zwff[..], zwff[..], zwff[..], zo[..]) == FeStatus.ok;
+    s_ff129 := s_d64_ff128; s_ff129.d_ff = 129;
+    zwff129: [8256] f64;
+    #assert fe_zealot_block_forward_matformer(s_ff129, 129, 0, zx[..], zx[..], zd[..], zd[..], zd[..], zrm[..], zrq[..], zrq[..], zw[..], zwkv[..], zwkv[..], zw[..], zwg[..], 0.0, zrm[..], zwff129[..], zwff129[..], zwff129[..], zo[..]) == FeStatus.tokens;
+    s_d66 := FeZealotSpec.{vocab_size = 32, d_model = 66, n_layers = 2, n_heads = 11, n_kv_heads = 1, d_head = 6, d_ff = 66, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    #assert fe_zealot_block_forward_matformer(s_d66, 66, 0, zx[..], zx[..], zd[..], zd[..], zd[..], zrm[..], zrq[..], zrq[..], zw[..], zwkv[..], zwkv[..], zw[..], zwg[..], 0.0, zrm[..], zwff[..], zwff[..], zwff[..], zo[..]) == FeStatus.tokens;
+    #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[0..<255], wfu[..], wfd[..], out_s8b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[0..<255], wfd[..], out_s8b[..]) == FeStatus.storage;
+    #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[0..<255], out_s8b[..]) == FeStatus.storage;
+}

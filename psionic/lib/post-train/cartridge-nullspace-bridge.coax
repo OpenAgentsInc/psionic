@@ -1,0 +1,298 @@
+// Rank-9 `#authority` bridge binding `MM-01` `ZCT1` `lora_slices` (`zealot-cartridge.coax`)
+// to `MM-02` `FrFamily.zealot_encoder` (`family-registry.coax`) and `ns_verify_k_stack` /
+// `ns_project_mutual_nullspace` (`nullspace.coax`).
+#load "../zealot-cartridge.coax";
+#load "nullspace.coax";
+#load "family-registry.coax";
+#authority;
+
+CnbStackVerdict :: struct {
+    zc_status: ZcStatus;
+    ns_status: NullspaceStatus;
+    active_modules: int;
+    fused_rank: int;
+    benign_resid_frob: f64;
+    max_cross_talk: f64;
+}
+
+// Extract active `ZCT1` LoRA `(A_m, V_m, r_m)` slices at `(layer, target)` across `K <= 8`
+// admitted cartridges, enforce `FrFamily.zealot_encoder` surgical layer bounds on 16L trunks,
+// and verify mutual orthogonality + benign null-space via `ns_verify_k_stack`.
+cnb_verify_cartridge_lora_stack :: (
+    trunk_spec: FeZealotSpec,
+    layer: int,
+    target: ZcLoraTarget,
+    cartridges: [] const ZealotCartridgeV1,
+    cart_bytes_packed: [] const u8,
+    cart_byte_offs: [] const int,
+    u_benign: [] const f64,
+    k_benign: int,
+    max_resid_frob: f64,
+    max_cross_talk: f64
+) -> CnbStackVerdict #export_c #effects(all) {
+    out: CnbStackVerdict;
+    if !fe_zealot_spec_valid(trunk_spec) {
+        out.zc_status = ZcStatus.bad_trunk_spec;
+        return out;
+    }
+    if trunk_spec.d_model > 64 { // mutant: equivalent (d_model == n_heads * d_head with even d_head >= 4 is always even, never 65)
+        out.zc_status = ZcStatus.bad_trunk_spec;
+        return out;
+    }
+    if cast(u32) target >= cast(u32) 2 { return CnbStackVerdict.{zc_status = ZcStatus.bad_lora_site}; } // mutant: equivalent (closed Coax enum ZcLoraTarget is 0..1; guards foreign C callers)
+    if !zc_lora_layer_allowed(layer, trunk_spec.n_layers) {
+        out.zc_status = ZcStatus.bad_lora_site;
+        return out;
+    }
+
+    k_in := cartridges.count;
+    if k_in < 1 || k_in > ZC_MAX_MOUNTED_CARTRIDGES || cart_byte_offs.count != k_in {
+        out.zc_status = ZcStatus.storage;
+        return out;
+    }
+
+    d := trunk_spec.d_model;
+    a_packed: [8192] f64;
+    v_packed: [8192] f64;
+    ranks: [8] int;
+    ct_mat: [64] f64;
+    act := 0;
+    elem_off := 0;
+
+    for m: 0..<k_in {
+        cm := cartridges[m];
+        if cm.d_model != d || cm.vocab_size != trunk_spec.vocab_size {
+            out.zc_status = ZcStatus.trunk_mismatch;
+            return out;
+        }
+        cbase := cart_byte_offs[m];
+        if !zc_cartridge_struct_valid(cm, cbase, cart_bytes_packed.count) {
+            out.zc_status = ZcStatus.storage;
+            return out;
+        }
+        seen_site := false;
+        for s: 0..<cm.n_lora_slices {
+            sl := cm.lora_slices[s];
+            if sl.layer == layer && sl.target == target {
+                if seen_site {
+                    out.zc_status = ZcStatus.bad_lora_site;
+                    return out;
+                }
+                seen_site = true;
+                if sl.rank != 0 {
+                    rk := sl.rank;
+                    for r: 0..<rk {
+                        sc := f64(f32_from_bits(zc_get_u32_le(cart_bytes_packed, cbase + sl.a_scales_off + 4 * r)));
+                        for c: 0..<d {
+                            cd := f64(zc_u8_to_s8(cart_bytes_packed[cbase + sl.a_codes_off + r * d + c]));
+                            a_packed[elem_off + r * d + c] = cd * sc;
+                        }
+                    }
+                    for i: 0..<(d * rk) {
+                        v_packed[elem_off + i] = f64(f32_from_bits(zc_get_u32_le(cart_bytes_packed, cbase + sl.v_f32_off + 4 * i)));
+                    }
+                    ranks[act] = rk;
+                    act += 1;
+                    elem_off += rk * d;
+                }
+            }
+        }
+    }
+
+    if act == 0 {
+        v_packed[0] = 1.0; // mutant: equivalent (any canonical unit vector e_i in 0..<d is orthonormal)
+        r1 := [1] int.[1];
+        ct1: [1] f64;
+        ns_zero := ns_verify_k_stack(
+            a_packed[0..<d], v_packed[0..<d], r1[..], d,
+            u_benign, k_benign, NS_ORTHO_TOL, max_resid_frob, max_cross_talk, ct1[..]
+        );
+        out.ns_status = ns_zero.status;
+        return out;
+    }
+
+    ns_res := ns_verify_k_stack(
+        a_packed[0..<elem_off], v_packed[0..<elem_off], ranks[0..<act], d,
+        u_benign, k_benign, NS_ORTHO_TOL, max_resid_frob, max_cross_talk, ct_mat[0..<(act * act)]
+    );
+    out.ns_status         = ns_res.status;
+    out.active_modules    = act;
+    out.fused_rank        = ns_res.fused_rank;
+    out.benign_resid_frob = ns_res.benign_resid_frob;
+    out.max_cross_talk    = ns_res.max_cross_talk;
+    return out;
+}
+
+#test "ZCT1 lora_slices compose under MM-02 ns_project_mutual_nullspace & ns_verify_k_stack and refuse cross-talk / benign leak" {
+    mspec := FeZealotSpec.{vocab_size = 16, d_model = 16, n_layers = 16, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    tr_sha: [32] u8; bpe_sha: [32] u8; zlr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tr_sha[..]);
+    _ = zc_hex64_to_bytes32("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bpe_sha[..]);
+    _ = zc_hex64_to_bytes32("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", zlr_sha[..]);
+
+    // U_benign `[16, 4]` spans canonical coords `12..15`; Cart 0 `V_0` spans `0..3` (so `v_packed[0] == 1.0`);
+    // Cart 1 `V_1` spans `4..7`; Cart 2 `V_2` spans `8..11` (`act == 3`, `act * act == 9 != act + act`)!
+    u_ben: [64] f64;
+    for r: 0..<16 { for c: 0..<4 { u_ben[r * 4 + c] = ifx r == (12 + c) then 1.0 else 0.0; } }
+
+    ll := [1] int.[4]; // boundary layer 4 in L4..L14 (`FrFamily.zealot_encoder`)
+    lt := [1] ZcLoraTarget.[ZcLoraTarget.w_o];
+    lr := [1] int.[4];
+    cal := ZcCalibration.{t_cal = 1.0, q_alpha = 0.002, max_readonly_high_effort_rate = 0.10};
+
+    tot := zc_cartridge_bytes(mspec, 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2);
+    #assert tot == 784;
+
+    f0: [88] f32; c0: [160] s8;
+    f1: [88] f32; c1: [160] s8;
+    f2: [88] f32; c2: [160] s8;
+
+    // Project `a0_f64` into `Null(U_benign U V_1)` (`coords 0..3`):
+    a0_f64: [64] f64; v1_f64: [64] f64; u_tot: [128] f64; pr1 := [1] int.[4];
+    for r: 0..<4 { a0_f64[r * 16 + r] = 1.0 + 0.2 * f64(r); a0_f64[r * 16 + 4 + r] = 0.5; a0_f64[r * 16 + 12 + r] = 1.0; }
+    for r: 0..<16 { for c: 0..<4 { v1_f64[r * 4 + c] = ifx r == (4 + c) then 1.0 else 0.0; } }
+    mut_res := ns_project_mutual_nullspace(a0_f64[..], 4, 16, u_ben[..], 4, v1_f64[..], pr1[..], u_tot[..], NS_ORTHO_TOL, NS_DILOCO_MAX_RESID);
+    #assert mut_res.status == NullspaceStatus.ok && mut_res.max_cross_talk == 0.0;
+
+    sc1: [1] f32;
+    for r: 0..<4 {
+        _ = fe_zealot_quantize_sym_row(a0_f64[r * 16..<(r + 1) * 16], c0[r * 16..<(r + 1) * 16], sc1[..]);
+        f0[r] = sc1[0];
+        a1_row: [16] f64; a1_row[4 + r] = 1.0;
+        _ = fe_zealot_quantize_sym_row(a1_row[..], c1[r * 16..<(r + 1) * 16], sc1[..]);
+        f1[r] = sc1[0];
+        a2_row: [16] f64; a2_row[8 + r] = 1.0;
+        _ = fe_zealot_quantize_sym_row(a2_row[..], c2[r * 16..<(r + 1) * 16], sc1[..]);
+        f2[r] = sc1[0];
+    }
+    for o: 0..<16 { f0[4 + o] = 0.25f32; c0[64 + o * 4] = 40; f1[4 + o] = 0.25f32; c1[64 + o * 4] = 40; f2[4 + o] = 0.25f32; c2[64 + o * 4] = 40; }
+    for r: 0..<16 {
+        for c: 0..<4 {
+            f0[20 + r * 4 + c] = ifx r == c         then 1.0f32 else 0.0f32;
+            f1[20 + r * 4 + c] = ifx r == (4 + c)   then 1.0f32 else 0.0f32;
+            f2[20 + r * 4 + c] = ifx r == (8 + c)   then 1.0f32 else 0.0f32;
+        }
+    }
+    f0[84] = 0.25f32; c0[128] = 20; f1[84] = 0.25f32; c1[128] = 20; f2[84] = 0.25f32; c2[128] = 20;
+
+    packed: [2352] u8;
+    cart0: [1] ZealotCartridgeV1; cart1: [1] ZealotCartridgeV1; cart2: [1] ZealotCartridgeV1;
+    #assert zc_pack_cartridge("oa.zealot.c0", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2, cal, f0[..], c0[..], packed[0..<784]) == ZcStatus.ok;
+    #assert zc_pack_cartridge("oa.zealot.c1", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2, cal, f1[..], c1[..], packed[784..<1568]) == ZcStatus.ok;
+    #assert zc_pack_cartridge("oa.zealot.c2", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2, cal, f2[..], c2[..], packed[1568..<2352]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(packed[0..<784],    mspec, tr_sha, bpe_sha, cart0[..]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(packed[784..<1568], mspec, tr_sha, bpe_sha, cart1[..]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(packed[1568..<2352], mspec, tr_sha, bpe_sha, cart2[..]) == ZcStatus.ok;
+
+    carts3 := [3] ZealotCartridgeV1.[cart0[0], cart1[0], cart2[0]];
+    offs3  := [3] int.[0, 784, 1568];
+    v_ok := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_ok.zc_status == ZcStatus.ok && v_ok.ns_status == NullspaceStatus.ok && v_ok.active_modules == 3 && v_ok.fused_rank == 12;
+    #assert v_ok.benign_resid_frob == 0.0 && v_ok.max_cross_talk == 0.0;
+
+    // Inactive site (`w_qkv` at layer 4, or boundary layer 14 with 0 slices, or `r == 0` slice) -> `active_modules == 0`, `ok`!
+    v_empty := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_qkv, carts3[..], packed[..], offs3[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_empty.zc_status == ZcStatus.ok && v_empty.ns_status == NullspaceStatus.ok && v_empty.active_modules == 0;
+    v_l14 := cnb_verify_cartridge_lora_stack(mspec, 14, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_l14.zc_status == ZcStatus.ok && v_l14.active_modules == 0;
+
+    lr0 := [1] int.[0]; r0_b: [320] u8; cart_r0: [1] ZealotCartridgeV1; f_r0 := [4] f32.[0.25f32, 0.25f32, 0.0f32, 0.0f32]; c_r0: [32] s8; c_r0[0] = 10;
+    #assert zc_pack_cartridge("oa.zealot.r0", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr0[..], ZcHeadKind.fixed_cls, 2, cal, f_r0[..], c_r0[..], r0_b[..]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(r0_b[..], mspec, tr_sha, bpe_sha, cart_r0[..]) == ZcStatus.ok;
+    o_r0 := [1] int.[0];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 4, 1e-4, 0.02).active_modules == 0;
+
+    // Colliding stack `[cart0, cart0]` has `C_{0,1} == 1.0 > 0.02` -> `cross_talk_exceeded`!
+    carts_col := [2] ZealotCartridgeV1.[cart0[0], cart0[0]];
+    offs_col  := [2] int.[0, 0];
+    v_col := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts_col[..], packed[0..<784], offs_col[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_col.zc_status == ZcStatus.ok && v_col.ns_status == NullspaceStatus.cross_talk_exceeded && v_col.max_cross_talk > 0.99;
+
+    fspec_chk := fr_spec_for_family(FrFamily.zealot_encoder);
+    #assert fspec_chk.surgical_layer_min == ZC_LORA_LAYER_MIN_16L && fspec_chk.surgical_layer_max == ZC_LORA_LAYER_MAX_16L;
+
+    // Benign leak 1: row `r == 0`, col `c == 0` (`u_ben_e0` spans coord 0) -> kills `r: 0->1` and `c: 0->1`!
+    u_ben_e0: [16] f64; u_ben_e0[0] = 1.0;
+    f_leak0 := f0; c_leak0 := c0;
+    for i: 0..<64 { c_leak0[i] = 0; }
+    f_leak0[0] = 0.5f32; f_leak0[1] = 0.0f32; f_leak0[2] = 0.0f32; f_leak0[3] = 0.0f32;
+    c_leak0[0] = 100;
+    leak0_b: [784] u8; cart_leak0: [1] ZealotCartridgeV1; offs1 := [1] int.[0];
+    #assert zc_pack_cartridge("oa.zealot.leak0", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2, cal, f_leak0[..], c_leak0[..], leak0_b[..]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(leak0_b[..], mspec, tr_sha, bpe_sha, cart_leak0[..]) == ZcStatus.ok;
+    v_leak0 := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_leak0[..], leak0_b[..], offs1[..], u_ben_e0[..], 1, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_leak0.zc_status == ZcStatus.ok && v_leak0.ns_status == NullspaceStatus.residual_exceeded && v_leak0.benign_resid_frob > 10.0;
+
+    // Benign leak 2: row `r == 2` (`4 * r == 8 != 4 + r` and `!= 5 * r`, with `f_leak[0..1, 3] == 0.0`) -> kills `4 * r` mutants!
+    f_leak := f0; c_leak := c0;
+    for i: 0..<64 { c_leak[i] = 0; }
+    f_leak[0] = 0.0f32; f_leak[1] = 0.0f32; f_leak[2] = 0.5f32; f_leak[3] = 0.0f32;
+    c_leak[2 * 16 + 12] = 100;
+    leak_b: [784] u8; cart_leak: [1] ZealotCartridgeV1;
+    #assert zc_pack_cartridge("oa.zealot.leak", mspec, tr_sha, bpe_sha, zlr_sha, "Apache-2.0", 0, ll[..], lt[..], lr[..], ZcHeadKind.fixed_cls, 2, cal, f_leak[..], c_leak[..], leak_b[..]) == ZcStatus.ok;
+    #assert zc_admit_cartridge(leak_b[..], mspec, tr_sha, bpe_sha, cart_leak[..]) == ZcStatus.ok;
+    v_leak := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_leak[..], leak_b[..], offs1[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+    #assert v_leak.zc_status == ZcStatus.ok && v_leak.ns_status == NullspaceStatus.residual_exceeded && v_leak.benign_resid_frob > 10.0;
+
+    // Boundary & refusal paths: d_model == 64 (`ok`), d_model <= 64 invalid spec (`d_ff = 0`), s64 overflow on offs,
+    // FAIL-5 act == 0 validation of u_benign / k_benign / thresholds / NS_ORTHO_TOL = 1e-5, and duplicate slice guard!
+    #assert ZC_LORA_ORTHO_TOL == NS_ORTHO_TOL;
+    mspec64 := mspec; mspec64.d_model = 64; mspec64.d_head = 16; mspec64.d_ff = 64;
+    c64: [1] ZealotCartridgeV1;
+    c64[0].d_model = 64; c64[0].vocab_size = 16; c64[0].head_kind = ZcHeadKind.fixed_cls; c64[0].head_rows = 1; c64[0].calibration = cal;
+    c64[0].prefix_scales_off = 256; c64[0].prefix_codes_off = 256; c64[0].head_scales1_off = 256; c64[0].head_scales2_off = 260;
+    c64[0].head_bias_off = 260; c64[0].head_codes1_off = 264; c64[0].head_codes2_off = 328; c64[0].total_bytes = 328;
+    b64: [328] u8;
+    #assert cnb_verify_cartridge_lora_stack(mspec64, 4, ZcLoraTarget.w_o, c64[..], b64[..], o_r0[..], u_ben[..], 1, 1e-4, 0.02).zc_status == ZcStatus.ok;
+    mspec66 := FeZealotSpec.{vocab_size = 16, d_model = 66, n_layers = 16, n_heads = 11, n_kv_heads = 1, d_head = 6, d_ff = 66, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    #assert cnb_verify_cartridge_lora_stack(mspec66, 4, ZcLoraTarget.w_o, c64[..], b64[..], o_r0[..], u_ben[..], 1, 1e-4, 0.02).zc_status == ZcStatus.bad_trunk_spec;
+    mspec_bad_dff := mspec; mspec_bad_dff.d_ff = 0;
+    #assert cnb_verify_cartridge_lora_stack(mspec_bad_dff, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_trunk_spec;
+
+    // FAIL-5: act == 0 still validates u_benign (0.0, 1e160, 5e-5 > 1e-5), k_benign, max_resid_frob, max_cross_talk!
+    u_zero: [64] f64;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_zero[..], 4, 1e-4, 0.02).ns_status == NullspaceStatus.basis_not_orthonormal;
+    u_huge := u_ben; u_huge[0] = 1.0e160;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_huge[..], 4, 1e-4, 0.02).ns_status == NullspaceStatus.invalid_input;
+    u_5e5 := u_ben; u_5e5[12 * 4 + 0] = 1.000025; // |1.000025^2 - 1| = 5e-5 > 1e-5
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_5e5[..], 4, 1e-4, 0.02).ns_status == NullspaceStatus.basis_not_orthonormal;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_5e5[..], 4, 1e-4, 0.02).ns_status == NullspaceStatus.basis_not_orthonormal;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 0, 1e-4, 0.02).ns_status == NullspaceStatus.shape;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 4, 0.0, 0.02).ns_status == NullspaceStatus.invalid_input;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 4, 1e-4, -0.1).ns_status == NullspaceStatus.invalid_input;
+
+    // Duplicate (layer, target) slice on un-admitted struct & s64 overflow on cart_byte_offs:
+    c_dup := cart0; c_dup[0].n_lora_slices = 2; c_dup[0].lora_slices[1] = c_dup[0].lora_slices[0];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, c_dup[..], packed[0..<784], o_r0[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    o_ovf := [1] int.[ZC_S64_MAX];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cart0[..], packed[0..<784], o_ovf[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+
+    carts8 := [8] ZealotCartridgeV1.[cart_r0[0], cart_r0[0], cart_r0[0], cart_r0[0], cart_r0[0], cart_r0[0], cart_r0[0], cart_r0[0]];
+    offs8  := [8] int.[0, 0, 0, 0, 0, 0, 0, 0];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts8[..], r0_b[..], offs8[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.ok;
+    carts9: [9] ZealotCartridgeV1; offs9: [9] int;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts9[..], r0_b[..], offs9[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+
+    #assert cnb_verify_cartridge_lora_stack(mspec, 3, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 15, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    mspec17 := mspec; mspec17.n_layers = 17;
+    #assert cnb_verify_cartridge_lora_stack(mspec17, 3, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.ok;
+    mspec2 := mspec; mspec2.n_layers = 2;
+    #assert cnb_verify_cartridge_lora_stack(mspec2, 1, ZcLoraTarget.w_o, cart_r0[..], r0_b[..], o_r0[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    mspec4 := mspec; mspec4.n_layers = 4;
+    #assert cnb_verify_cartridge_lora_stack(mspec4, 0, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    #assert cnb_verify_cartridge_lora_stack(mspec4, 3, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_lora_site;
+    #assert cnb_verify_cartridge_lora_stack(mspec4, 1, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.ok;
+    #assert cnb_verify_cartridge_lora_stack(mspec4, 2, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.ok;
+    #assert cnb_verify_cartridge_lora_stack(FeZealotSpec.{}, 6, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.bad_trunk_spec;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[0..<0], packed[..], offs3[0..<0], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[0..<1], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+    bad_offs := [3] int.[-1, 784, 1568];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[..], packed[..], bad_offs[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+    bad_offs = [3] int.[0, 784, 1569];
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, carts3[..], packed[..], bad_offs[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.storage;
+    mspec8 := mspec; mspec8.n_heads = 2; mspec8.d_model = 8;
+    #assert cnb_verify_cartridge_lora_stack(mspec8, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.trunk_mismatch;
+    mspec_v := mspec; mspec_v.vocab_size = 32;
+    #assert cnb_verify_cartridge_lora_stack(mspec_v, 4, ZcLoraTarget.w_o, carts3[..], packed[..], offs3[..], u_ben[..], 4, 1e-4, 0.02).zc_status == ZcStatus.trunk_mismatch;
+}

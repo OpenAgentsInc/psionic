@@ -1,0 +1,775 @@
+// Black-box acceptance & #forall property suite for Wave M1 / MM-01
+// (OpenAgentsInc/psionic#1296):
+//   1. ZTR1 (128B) & ZCT1 (256B) binary headers, full 96M layout (~95.09 MB),
+//      Zealot-Select / Zealot-Span 2-8 MB sizing, and zero-row (+0.0f) round-trip.
+//   2. zc_admit_cartridge fail-closed boundary matrix: parent_trunk_sha256,
+//      bpe_sha256, ZLR1 exposure_ledger_sha256 seal, SPDX license allowlist,
+//      -128 Q8 code across all 5 payload matrices, -0.0f / NaN / Inf scales,
+//      t_cal <= 0, max_readonly_high_effort_rate > 0.25, k_prefix > 16,
+//      LoRA L4..L14 & r in {0, 4, 8, 16} <= d_model, orthonormal V_ell, >16 MiB.
+//   3. fe_zealot_slice_spec MatFormer prefix slicing (640 / 1280 on s96; m_g = d_ff/2
+//      & d_ff over the exact same ZTR1 buffer with 0 extra bytes, matching
+//      fe_zealot_block_forward_matformer to max_abs_diff == 0.0 in reference_f64).
+//   4. #forall multi-seed fe_zealot_multi_cartridge_forward exact max_abs_diff == 0.0
+//      (fe-f64-reference-v1) & FE_CARD_KL <= 0.001 (zealot-q8-simd-v1) vs monolithic
+//      FeZealot, plus fused SGMV LoRA cartridge order commutativity.
+//   5. #forall all 24 candidate permutations preserving replay_determinism == 1.0.
+//   6. Zealot-Select & Zealot-Span evaluators + r=8 Null(U) LoRA vs head-only vs
+//      full-trunk fine-tuning accuracy & 0.0 benign drift benchmark.
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/mm01-cartridge-checks.coax
+//   ./coax/bin/coax test psionic/tests/mm01-cartridge-checks.coax --release
+
+#load "../lib/zealot-cartridge.coax";
+#load "../lib/post-train/cartridge-nullspace-bridge.coax";
+
+mm01_abs :: (x: f64) -> f64 {
+    return ifx x < 0.0 then -x else x;
+}
+
+// Factorial number system permutation of [0, 1, 2, 3] for perm_idx in 0..<24.
+mm01_perm4 :: (perm_idx: int, out_pi: [] int) {
+    avail := [4] int.[0, 1, 2, 3];
+    rem := perm_idx % 24;
+    divs := [4] int.[6, 2, 1, 1];
+    for pos: 0..<4 {
+        d := divs[pos];
+        pick := rem / d;
+        rem = rem % d;
+        out_pi[pos] = avail[pick];
+        for s: pick..<(3 - pos) {
+            avail[s] = avail[s + 1];
+        }
+    }
+}
+
+// ---- 1. ZTR1 / ZCT1 Headers, Full-96M 2-8 MB Select/Span Sizing & ZTR1 Refusals ----
+
+#test "MM-01: ZTR1 128B & ZCT1 256B headers, 96M Select/Span 2-8 MB sizing, and zero-row round-trip" {
+    #assert ZC_ZTR1_HEADER_BYTES == 128;
+    #assert ZC_ZCT1_HEADER_BYTES == 256;
+    #assert ZC_MAX_CARTRIDGE_BYTES == 16777216;
+    #assert ZC_SELECT_SPAN_MIN_BYTES == 2000000;
+    #assert ZC_SELECT_SPAN_MAX_BYTES == 8388608;
+
+    s96 := FeZealotSpec.{};
+    lay96 := zc_ztr1_layout(s96);
+    #assert lay96.total_bytes == 95088640;
+    #assert lay96.total_bytes == fe_zealot_trunk_q8_bytes(s96);
+    #assert lay96.f32_offset == 128;
+    #assert (lay96.codes_offset % 64) == 0;
+
+    // Head-only (r=0) and full 22-site r=8 LoRA (L4..L14, w_qkv + w_o) on 96M trunk:
+    el: [1] int;
+    et: [1] ZcLoraTarget;
+    sel_r0 := zc_select_cartridge_bytes(s96, 4, el[0..<0], et[0..<0], el[0..<0]);
+    spn_r0 := zc_span_cartridge_bytes(s96, 4, el[0..<0], et[0..<0], el[0..<0], 512);
+    #assert sel_r0 >= 2000000 && sel_r0 <= 8388608;
+    #assert spn_r0 >= 2000000 && spn_r0 <= 8388608;
+
+    l22: [22] int;
+    t22: [22] ZcLoraTarget;
+    r22_8: [22] int;
+    r22_16: [22] int;
+    for i: 0..<11 {
+        l22[2 * i]      = 4 + i;
+        t22[2 * i]      = ZcLoraTarget.w_qkv;
+        r22_8[2 * i]    = 8;
+        r22_16[2 * i]   = 16;
+
+        l22[2 * i + 1]    = 4 + i;
+        t22[2 * i + 1]    = ZcLoraTarget.w_o;
+        r22_8[2 * i + 1]  = 8;
+        r22_16[2 * i + 1] = 16;
+    }
+    sel_r8 := zc_select_cartridge_bytes(s96, 8, l22[..], t22[..], r22_8[..]);
+    spn_r8 := zc_span_cartridge_bytes(s96, 8, l22[..], t22[..], r22_8[..], 512);
+    #assert sel_r8 > sel_r0 && sel_r8 >= 2000000 && sel_r8 <= 8388608;
+    #assert spn_r8 > spn_r0 && spn_r8 >= 2000000 && spn_r8 <= 8388608;
+
+    // Even maximal 22-site r=16 + 16-prefix stays strictly within 16 MiB MA_MAX_WEIGHT_BYTES:
+    sel_r16 := zc_select_cartridge_bytes(s96, 16, l22[..], t22[..], r22_16[..]);
+    spn_r16 := zc_span_cartridge_bytes(s96, 16, l22[..], t22[..], r22_16[..], 512);
+    #assert sel_r16 > sel_r8 && sel_r16 <= ZC_MAX_CARTRIDGE_BYTES;
+    #assert spn_r16 > spn_r8 && spn_r16 <= ZC_MAX_CARTRIDGE_BYTES;
+
+    // Deterministic micro ZTR1 header inspection + zero-row (+0.0f) round-trip:
+    mspec := FeZealotSpec.{vocab_size = 16, d_model = 8, n_layers = 4, n_heads = 2, n_kv_heads = 1, d_head = 4, d_ff = 8, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; tr_sha: [32] u8;
+    #assert zc_hex64_to_bytes32("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", bpe[..]);
+    #assert zc_hex64_to_bytes32("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", mrk[..]);
+
+    wf64: [4096] f64;
+    ztr:  [8192] u8;
+    #assert zc_build_deterministic_ztr1(mspec, 19, bpe, mrk, wf64[0..<nf64], ztr[0..<mlay.total_bytes]) == ZcStatus.ok;
+    for i: 0..<8 { #assert ztr[i] == ZC_ZTR1_MAGIC[i]; }
+    #assert zc_get_u32_le(ztr[..], 8) == cast(u32) 1;
+    #assert zc_get_u32_le(ztr[..], 128) == cast(u32) 0; // row-0 scale is +0.0f (0x00000000, not 0x80000000)
+    for k: 0..<8 { #assert ztr[mlay.codes_offset + k] == 0; }
+
+    tr_out: [1] ZealotTrunkV1;
+    #assert zc_admit_ztr1(ztr[0..<mlay.total_bytes], tr_out[..], tr_sha[..]) == ZcStatus.ok;
+    #assert zc_bytes32_eq(tr_out[0].bpe_sha256, bpe) && zc_bytes32_eq(tr_out[0].manifest_merkle_root, mrk);
+}
+
+// ---- 2. #forall Surgical LoRA Allowlist (L4..L14 & r in {0,4,8,16}) + 16L ZCT1 Admission ----
+
+#forall "MM-01: 16-layer surgical LoRA allowlist L4..L14 and rank allowlist {0, 4, 8, 16} <= d_model" idx: -4..<24 {
+    want_layer := idx >= 4 && idx <= 14;
+    #assert zc_lora_layer_allowed(idx, 16) == want_layer;
+
+    want_rank16 := idx == 0 || idx == 4 || idx == 8 || idx == 16;
+    #assert zc_lora_rank_allowed(idx, 16) == want_rank16;
+
+    want_rank8 := idx == 0 || idx == 4 || idx == 8;
+    #assert zc_lora_rank_allowed(idx, 8) == want_rank8;
+}
+
+#test "MM-01: 16-layer micro-trunk ZCT1 admission enforces L4..L14 surgical window and rank set" #steps 300000000 {
+    spec16 := FeZealotSpec.{vocab_size = 16, d_model = 16, n_layers = 16, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    tr_sha: [32] u8; bpe_sha: [32] u8; zlr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tr_sha[..]);
+    _ = zc_hex64_to_bytes32("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bpe_sha[..]);
+    _ = zc_hex64_to_bytes32("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", zlr_sha[..]);
+    cal := ZcCalibration.{t_cal = 1.0, q_alpha = 0.002, max_readonly_high_effort_rate = 0.25};
+
+    // Boundary layers L4 and L14 with r=8 on w_qkv and w_o are admitted:
+    ll_ok := [2] int.[4, 14];
+    lt_ok := [2] ZcLoraTarget.[ZcLoraTarget.w_qkv, ZcLoraTarget.w_o];
+    lr_ok := [2] int.[8, 8];
+    nb := zc_cartridge_bytes(spec16, 2, ll_ok[..], lt_ok[..], lr_ok[..], ZcHeadKind.fixed_cls, 3);
+    #assert nb > 256;
+    buf: [8192] u8;
+    out_c: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge(
+        "oa.zealot.l4_l14", spec16, tr_sha, bpe_sha, zlr_sha, 99,
+        2, ll_ok[..], lt_ok[..], lr_ok[..], ZcHeadKind.fixed_cls, 3, cal, buf[0..<nb], out_c[..]
+    ) == ZcStatus.ok;
+
+    // Layers 0, 3, 15, 16 outside L4..L14 are refused both by zc_cartridge_bytes and zc_admit_cartridge:
+    bad_layers := [4] int.[0, 3, 15, 16];
+    for bi: 0..<4 {
+        ll_bad := [2] int.[bad_layers[bi], 14];
+        #assert zc_cartridge_bytes(spec16, 2, ll_bad[..], lt_ok[..], lr_ok[..], ZcHeadKind.fixed_cls, 3) == -1;
+        mut := buf;
+        zc_put_u32_le(mut[..], 256, zc_int_to_u32(bad_layers[bi]));
+        #assert zc_admit_cartridge(mut[0..<nb], spec16, tr_sha, bpe_sha, out_c[..]) == ZcStatus.bad_lora_site;
+    }
+
+    // Ranks 1, 2, 3, 5, 7, 12, 32 are refused with ZcStatus.bad_lora_rank:
+    bad_ranks := [7] int.[1, 2, 3, 5, 7, 12, 32];
+    for ri: 0..<7 {
+        mut := buf;
+        zc_put_u32_le(mut[..], 256 + 8, zc_int_to_u32(bad_ranks[ri]));
+        #assert zc_admit_cartridge(mut[0..<nb], spec16, tr_sha, bpe_sha, out_c[..]) == ZcStatus.bad_lora_rank;
+    }
+}
+
+// ---- 3. Exhaustive zc_admit_cartridge Fail-Closed Security & Calibration Matrix ----
+
+#test "MM-01: zc_admit_cartridge fail-closed checks on digests, ZLR1 seal, SPDX, -128, -0.0f, and calibration" #steps 400000000 {
+    mspec := FeZealotSpec.{vocab_size = 16, d_model = 8, n_layers = 4, n_heads = 2, n_kv_heads = 1, d_head = 4, d_ff = 8, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    tr_sha: [32] u8; bpe_sha: [32] u8; zlr_sha: [32] u8; zero32: [32] u8;
+    _ = zc_hex64_to_bytes32("1111111111111111111111111111111111111111111111111111111111111111", tr_sha[..]);
+    _ = zc_hex64_to_bytes32("2222222222222222222222222222222222222222222222222222222222222222", bpe_sha[..]);
+    _ = zc_hex64_to_bytes32("3333333333333333333333333333333333333333333333333333333333333333", zlr_sha[..]);
+
+    // Use matryoshka_128_splade (head_rows = 8) + k_prefix = 2 + r = 4 LoRA so ALL 5 Q8 matrices
+    // (prefix, lora_a, lora_b, head1, head2) and V_ell + biases are populated!
+    ll := [1] int.[1];
+    lt := [1] ZcLoraTarget.[ZcLoraTarget.w_qkv];
+    lr := [1] int.[4];
+    cal_edge := ZcCalibration.{t_cal = 0.05, q_alpha = 0.0, max_readonly_high_effort_rate = 0.25};
+    nb := zc_cartridge_bytes(mspec, 2, ll[..], lt[..], lr[..], ZcHeadKind.matryoshka_128_splade, 8);
+    #assert nb > 256;
+
+    zct: [4096] u8;
+    cart: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge(
+        "oa.zealot.select:v1", mspec, tr_sha, bpe_sha, zlr_sha, 4242,
+        2, ll[..], lt[..], lr[..], ZcHeadKind.matryoshka_128_splade, 8, cal_edge, zct[0..<nb], cart[..]
+    ) == ZcStatus.ok;
+
+    // 1. parent_trunk_sha256, bpe_sha256, and ZLR1 exposure_ledger_sha256 seal checks
+    mut := zct; mut[80 + 31] ^= 0x01;
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.trunk_mismatch;
+    #assert zc_admit_cartridge(zct[0..<nb], mspec, zero32, bpe_sha, cart[..]) == ZcStatus.trunk_mismatch;
+
+    mut = zct; mut[112 + 31] ^= 0x01;
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bpe_mismatch;
+    #assert zc_admit_cartridge(zct[0..<nb], mspec, tr_sha, zero32, cart[..]) == ZcStatus.bpe_mismatch;
+
+    mut = zct; for i: 0..<32 { mut[144 + i] = 0; }
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_exposure_seal;
+
+    // 2. SPDX license allowlist (Apache-2.0 and MIT only)
+    #assert zc_license_allowed("Apache-2.0") && zc_license_allowed("MIT");
+    #assert !zc_license_allowed("GPL-3.0") && !zc_license_allowed("AGPL-3.0") && !zc_license_allowed("MITNC-1.0") && !zc_license_allowed("Proprietary") && !zc_license_allowed("");
+    mut = zct;
+    zc_put_u32_le(mut[..], 176, cast(u32) 7);
+    bad_lic := "GPL-3.0";
+    for i: 0..<16 { mut[180 + i] = ifx i < 7 then bad_lic[i] else 0; }
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_license;
+
+    // 3. -128 (0x80) int8 code refused in EVERY Q8 section (prefix, lora A, lora B, head1, head2)
+    c0 := cart[0];
+    code_sites := [5] int.[
+        c0.prefix_codes_off,
+        c0.lora_slices[0].a_codes_off,
+        c0.lora_slices[0].b_codes_off,
+        c0.head_codes1_off,
+        c0.head_codes2_off
+    ];
+    for si: 0..<5 {
+        mut = zct;
+        mut[code_sites[si]] = 128; // s8(-128)
+        #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_int8_code;
+    }
+
+    // 4. -0.0f (0x80000000), -1.0f, +Inf, NaN, and >1e6f scale/bias/V_ell refused; nonzero code under +0.0f scale refused
+    bad_f32_bits := [5] u32.[0x80000000, f32_bits(-1.0f32), 0x7f800000, 0x7fc00001, f32_bits(1000001.0f32)];
+    for bi: 0..<5 {
+        mut = zct;
+        zc_put_u32_le(mut[..], c0.lora_slices[0].a_scales_off, bad_f32_bits[bi]);
+        #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_scale;
+    }
+    // Non-zero code under +0.0f scale -> bad_scale
+    mut = zct;
+    zc_put_u32_le(mut[..], c0.head_scales2_off, cast(u32) 0);
+    mut[c0.head_codes2_off] = 1;
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_scale;
+    // -0.0f in head bias -> bad_scale
+    mut = zct;
+    zc_put_u32_le(mut[..], c0.head_bias_off, cast(u32) 0x80000000);
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_scale;
+
+    // 5. Calibration gates: t_cal <= 0, q_alpha outside [0,1], max_readonly_high_effort_rate > 0.25
+    mut = zct; zc_put_u64_le(mut[..], 224, f64_bits(0.0));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+    mut = zct; zc_put_u64_le(mut[..], 224, f64_bits(-0.5));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+    mut = zct; zc_put_u64_le(mut[..], 224, f64_bits(1000.01));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+
+    mut = zct; zc_put_u64_le(mut[..], 232, f64_bits(-0.0001));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+    mut = zct; zc_put_u64_le(mut[..], 232, f64_bits(1.0001));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+
+    mut = zct; zc_put_u64_le(mut[..], 240, f64_bits(0.250001));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+    mut = zct; zc_put_u64_le(mut[..], 240, f64_bits(-0.01));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_calibration;
+    // Exact 0.0 and 0.25 max_readonly_high_effort_rate are valid:
+    mut = zct; zc_put_u64_le(mut[..], 240, f64_bits(0.0));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.ok;
+
+    // 6. Orthonormality violation on V_ell, >16 MiB over_budget, and >S64_MAX overflow
+    mut = zct;
+    zc_put_u32_le(mut[..], c0.lora_slices[0].v_f32_off + 4, f32_bits(0.05f32)); // off-diagonal inner product > 1e-4
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.bad_lora_ortho;
+
+    mut = zct;
+    zc_put_u64_le(mut[..], 248, cast(u64)(ZC_MAX_CARTRIDGE_BYTES + 1));
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.over_budget;
+
+    mut = zct;
+    zc_put_u64_le(mut[..], 248, cast(u64) ZC_S64_MAX + cast(u64) 1);
+    #assert zc_admit_cartridge(mut[0..<nb], mspec, tr_sha, bpe_sha, cart[..]) == ZcStatus.overflow;
+}
+
+// ---- 4. fe_zealot_slice_spec MatFormer Prefix Slicing Over Single ZTR1 Buffer ----
+
+#test "MM-01: fe_zealot_slice_spec MatFormer nested prefix slicing over one shared ZTR1 buffer" #steps 400000000 {
+    s96 := FeZealotSpec.{};
+    s96_full := fe_zealot_slice_spec(s96, 1280);
+    s96_half := fe_zealot_slice_spec(s96, 640);
+    #assert fe_zealot_spec_valid(s96_full) && s96_full.d_ff == 1280;
+    #assert fe_zealot_spec_valid(s96_half) && s96_half.d_ff == 640;
+
+    // Headless ZTR1 trunk: 94,546,720 params @ 1280 vs 70,953,760 @ MatFormer 640 (saving 23,592,960 FFN params, 0 extra disk bytes):
+    p_full := fe_zealot_trunk_params(s96_full);
+    p_half := fe_zealot_trunk_params(s96_half);
+    #assert p_full == 94546720;
+    #assert p_half == 70953760;
+    #assert p_full - p_half == 16 * 3 * 640 * 768;
+
+    bad_widths := [7] int.[-640, 0, 320, 639, 960, 1281, 2560];
+    for i: 0..<7 {
+        #assert !fe_zealot_spec_valid(fe_zealot_slice_spec(s96, bad_widths[i]));
+    }
+
+    // Single micro ZTR1 buffer (d_ff = 16) executed at BOTH m_g = 16 and nested m_g = 8
+    // without repacking, matching layer-by-layer fe_zealot_block_forward_matformer to 0.0 diff!
+    mspec := FeZealotSpec.{vocab_size = 24, d_model = 16, n_layers = 3, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; zlr: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("4444444444444444444444444444444444444444444444444444444444444444", bpe[..]);
+    _ = zc_hex64_to_bytes32("5555555555555555555555555555555555555555555555555555555555555555", mrk[..]);
+    _ = zc_hex64_to_bytes32("6666666666666666666666666666666666666666666666666666666666666666", zlr[..]);
+
+    wf64: [8192] f64;
+    ztr:  [8192] u8;
+    tr_v: [1] ZealotTrunkV1;
+    #assert zc_build_deterministic_ztr1(mspec, 314, bpe, mrk, wf64[0..<nf64], ztr[0..<mlay.total_bytes]) == ZcStatus.ok;
+    #assert zc_admit_ztr1(ztr[0..<mlay.total_bytes], tr_v[..], tr_sha[..]) == ZcStatus.ok;
+
+    el: [1] int; et: [1] ZcLoraTarget;
+    cal := ZcCalibration.{t_cal = 1.0, q_alpha = 0.002, max_readonly_high_effort_rate = 0.10};
+    gb := zc_cartridge_bytes(mspec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 4);
+    gbuf: [2048] u8; gcart: [1] ZealotCartridgeV1; offs1 := [1] int.[0];
+    #assert zc_build_deterministic_cartridge("oa.zealot.gate", mspec, tr_sha, bpe, zlr, 515, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 4, cal, gbuf[0..<gb], gcart[..]) == ZcStatus.ok;
+
+    tids := [4] int.[2, 7, 13, 19];
+    docs := [4] int.[0, 0, 0, 0];
+    cnds := [4] int.[0, 0, 0, 0];
+    rpos := [4] int.[0, 1, 2, 3];
+    h16: [64] f64; h8: [64] f64; x0_out: [64] f64; log16: [4] f64; log8: [4] f64; log8_q8: [4] f64; empty_f: [1] f64;
+
+    // Invalid MatFormer slice width 12 is rejected fail-closed:
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], ztr[0..<mlay.total_bytes], wf64[0..<nf64], 12, tids[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], h8[..], x0_out[..], log8[..]) == ZcStatus.bad_trunk_spec;
+
+    // Full m_g = 16 and nested m_g = 8 over the IDENTICAL ztr[0..<mlay.total_bytes] slice:
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], ztr[0..<mlay.total_bytes], wf64[0..<nf64], 16, tids[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], h16[..], x0_out[..], log16[..]) == ZcStatus.ok;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], ztr[0..<mlay.total_bytes], wf64[0..<nf64], 8, tids[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], h8[..], x0_out[..], log8[..]) == ZcStatus.ok;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], ztr[0..<mlay.total_bytes], empty_f[0..<0], 8, tids[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], h16[..], x0_out[..], log8_q8[..]) == ZcStatus.ok;
+    #assert log16[0] != log8[0];
+
+    // Standalone layer-by-layer fe_zealot_block_forward_matformer at m_g = 8 matches h8 to 0.0 diff:
+    d := mspec.d_model;
+    kv := mspec.n_kv_heads * mspec.d_head;
+    lstride := fe_zealot_layer_params(mspec);
+    d_rows := (d + 2 * kv) + d + mspec.n_heads + 2 * mspec.d_ff;
+    xa: [64] f64; xb: [64] f64; x0_m: [64] f64; h8_mono: [64] f64;
+    for i: 0..<4 {
+        for c: 0..<d {
+            v := wf64[tids[i] * d + c];
+            xa[i * d + c] = v;
+            x0_m[i * d + c] = v;
+        }
+    }
+    for l: 0..<mspec.n_layers {
+        lo := mspec.vocab_size * d + l * lstride;
+        wq_o  := lo;
+        wk_o  := wq_o + d * d;
+        wv_o  := wk_o + kv * d;
+        wo_o  := wv_o + kv * d;
+        wg_o  := wo_o + d * d;
+        wfg_o := wg_o + mspec.n_heads * d;
+        wfu_o := wfg_o + mspec.d_ff * d;
+        wfd_o := wfu_o + mspec.d_ff * d;
+        nm_o  := lo + d_rows * d + d * mspec.d_ff;
+        #assert fe_zealot_block_forward_matformer(
+            mspec, 8, l, xa[..], x0_m[..], docs[..], cnds[..], rpos[..],
+            wf64[nm_o..<nm_o + d], wf64[nm_o + d..<nm_o + d + mspec.d_head], wf64[nm_o + d + mspec.d_head..<nm_o + d + 2 * mspec.d_head],
+            wf64[wq_o..<wk_o], wf64[wk_o..<wv_o], wf64[wv_o..<wo_o],
+            wf64[wo_o..<wg_o], wf64[wg_o..<wfg_o], wf64[nm_o + 2 * d + 2 * mspec.d_head],
+            wf64[nm_o + d + 2 * mspec.d_head..<nm_o + 2 * d + 2 * mspec.d_head],
+            wf64[wfg_o..<wfu_o], wf64[wfu_o..<wfd_o], wf64[wfd_o..<nm_o],
+            xb[..]
+        ) == FeStatus.ok;
+        for idx: 0..<64 { xa[idx] = xb[idx]; }
+    }
+    fin_o := mspec.vocab_size * d + mspec.n_layers * lstride;
+    for i: 0..<4 {
+        _ = fe_zealot_rmsnorm(xa[i * d..<(i + 1) * d], wf64[fin_o..<fin_o + d], mspec.eps, h8_mono[i * d..<(i + 1) * d]);
+    }
+    for idx: 0..<64 { #assert mm01_abs(h8[idx] - h8_mono[idx]) == 0.0; }
+
+    // And Q8 SIMD @ m_g = 8 matches reference_f64 @ m_g = 8 within FE_CARD_KL <= 0.001 across 4 requests:
+    p_ref: [16] f64; p_q8: [16] f64; items4: [4] PqItem;
+    for req: 0..<4 {
+        rt := [4] int.[(req * 3 + 1) % 24, (req * 5 + 4) % 24, (req * 7 + 9) % 24, (req * 11 + 13) % 24];
+        lr_i: [4] f64; lq_i: [4] f64; ht_i: [64] f64; xt_i: [64] f64;
+        #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], ztr[0..<mlay.total_bytes], wf64[0..<nf64], 8, rt[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], ht_i[..], xt_i[..], lr_i[..]) == ZcStatus.ok;
+        #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], ztr[0..<mlay.total_bytes], empty_f[0..<0], 8, rt[..], docs[..], cnds[..], rpos[..], gcart[..], gbuf[0..<gb], offs1[..], ht_i[..], xt_i[..], lq_i[..]) == ZcStatus.ok;
+        zc_softmax_slice(lr_i[..], p_ref[req * 4..<(req + 1) * 4]);
+        zc_softmax_slice(lq_i[..], p_q8[req * 4..<(req + 1) * 4]);
+        items4[req] = PqItem.{kind = QrKind.choice, count = 4, start = req * 4, gold = fe_argmax(lr_i[..], 0, 4), abstain = -1};
+    }
+    card8 := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items4[..], p_ref[..], p_q8[..], mlay.total_bytes);
+    #assert card8.status == QzStatus.ok && card8.kl <= FE_CARD_KL && card8.promoted;
+}
+
+// ---- 5. #forall Multi-Seed f64 0.0 Parity, Q8 KL <= 0.001 & Fused LoRA Commutativity ----
+
+#forall "MM-01: multi-cartridge forward exact f64 0.0 diff vs monolith, Q8 KL <= 0.001, and SGMV commutativity" seed: 0..<6 #steps 500000000 {
+    mspec := FeZealotSpec.{vocab_size = 32, d_model = 16, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; zlr: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("7171717171717171717171717171717171717171717171717171717171717171", bpe[..]);
+    _ = zc_hex64_to_bytes32("8282828282828282828282828282828282828282828282828282828282828282", mrk[..]);
+    _ = zc_hex64_to_bytes32("9393939393939393939393939393939393939393939393939393939393939393", zlr[..]);
+
+    tr_f64: [10240] f64;
+    tr_b:   [10240] u8;
+    tr_v:   [1] ZealotTrunkV1;
+    u_seed := cast(u64)(100 + seed * 37);
+    #assert zc_build_deterministic_ztr1(mspec, u_seed, bpe, mrk, tr_f64[0..<nf64], tr_b[0..<mlay.total_bytes]) == ZcStatus.ok;
+    #assert zc_admit_ztr1(tr_b[0..<mlay.total_bytes], tr_v[..], tr_sha[..]) == ZcStatus.ok;
+
+    el: [1] int; et: [1] ZcLoraTarget;
+    cal := ZcCalibration.{t_cal = 1.15, q_alpha = 0.002, max_readonly_high_effort_rate = 0.20};
+    gb := zc_cartridge_bytes(mspec, 2, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 3);
+    wb := zc_cartridge_bytes(mspec, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, 4);
+    rb := zc_cartridge_bytes(mspec, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, 7);
+
+    packed: [8192] u8;
+    cg: [1] ZealotCartridgeV1; cw: [1] ZealotCartridgeV1; cr: [1] ZealotCartridgeV1;
+    o0 := 0; o1 := gb; o2 := gb + wb; o3 := o2 + rb;
+    #assert zc_build_deterministic_cartridge("oa.zealot.gate", mspec, tr_sha, bpe, zlr, u_seed + 1, 2, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 3, cal, packed[o0..<o1], cg[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.zealot.watch", mspec, tr_sha, bpe, zlr, u_seed + 2, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, 4, cal, packed[o1..<o2], cw[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.zealot.redact", mspec, tr_sha, bpe, zlr, u_seed + 3, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, 7, cal, packed[o2..<o3], cr[..]) == ZcStatus.ok;
+
+    carts3 := [3] ZealotCartridgeV1.[cg[0], cw[0], cr[0]];
+    offs3  := [3] int.[o0, o1, o2];
+    tids := [6] int.[(seed * 3) % 32, (seed * 5 + 1) % 32, (seed * 7 + 2) % 32, (seed * 11 + 3) % 32, (seed * 13 + 4) % 32, (seed * 17 + 5) % 32];
+    docs := [6] int.[0, 0, 0, 0, 0, 0];
+    cnds := [6] int.[0, 0, 1, 2, 3, 4];
+    rpos := [6] int.[0, 1, 2, 2, 2, 2];
+
+    h_f: [96] f64; x_f: [96] f64; l_multi: [49] f64; l_mono: [49] f64; l_q8: [49] f64; empty_f: [1] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], tr_b[0..<mlay.total_bytes], tr_f64[0..<nf64], 16, tids[..], docs[..], cnds[..], rpos[..], carts3[..], packed[0..<o3], offs3[..], h_f[..], x_f[..], l_multi[..]) == ZcStatus.ok;
+    #assert zc_monolithic_gate_watchdog_redact_forward(mspec, tr_f64[0..<nf64], tids[..], docs[..], cnds[..], rpos[..], cg[0], cw[0], cr[0], packed[0..<o3], offs3[..], l_mono[..]) == ZcStatus.ok;
+    for i: 0..<49 {
+        #assert mm01_abs(l_multi[i] - l_mono[i]) == 0.0;
+    }
+
+    // Q8 SIMD vs reference_f64 FE_CARD_KL <= 0.001
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], carts3[..], packed[0..<o3], offs3[..], h_f[..], x_f[..], l_q8[..]) == ZcStatus.ok;
+    p_ref: [49] f64; p_q8: [49] f64; items: [8] PqItem;
+    zc_softmax_slice(l_multi[0..<3], p_ref[0..<3]);
+    zc_softmax_slice(l_q8[0..<3], p_q8[0..<3]);
+    items[0] = PqItem.{kind = QrKind.choice, count = 3, start = 0, gold = fe_argmax(l_multi[..], 0, 3), abstain = -1};
+    zc_softmax_slice(l_multi[3..<7], p_ref[3..<7]);
+    zc_softmax_slice(l_q8[3..<7], p_q8[3..<7]);
+    items[1] = PqItem.{kind = QrKind.choice, count = 4, start = 3, gold = fe_argmax(l_multi[..], 3, 4) - 3, abstain = -1};
+    for tk: 0..<6 {
+        bo := 7 + tk * 7;
+        zc_softmax_slice(l_multi[bo..<bo + 7], p_ref[bo..<bo + 7]);
+        zc_softmax_slice(l_q8[bo..<bo + 7], p_q8[bo..<bo + 7]);
+        items[2 + tk] = PqItem.{kind = QrKind.choice, count = 7, start = bo, gold = fe_argmax(l_multi[..], bo, 7) - bo, abstain = -1};
+    }
+    card := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items[..], p_ref[..], p_q8[..], mlay.total_bytes);
+    #assert card.status == QzStatus.ok && card.kl <= FE_CARD_KL && card.promoted;
+
+    // Fused SGMV LoRA mount-order commutativity for 2 active r=4 cartridges:
+    ll2 := [2] int.[1, 2]; lt2 := [2] ZcLoraTarget.[ZcLoraTarget.w_qkv, ZcLoraTarget.w_o]; lr2 := [2] int.[4, 4];
+    lb := zc_cartridge_bytes(mspec, 0, ll2[..], lt2[..], lr2[..], ZcHeadKind.fixed_cls, 3);
+    lpack: [4096] u8; cl1: [1] ZealotCartridgeV1; cl2: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.lora.a", mspec, tr_sha, bpe, zlr, u_seed + 10, 0, ll2[..], lt2[..], lr2[..], ZcHeadKind.fixed_cls, 3, cal, lpack[0..<lb], cl1[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.lora.b", mspec, tr_sha, bpe, zlr, u_seed + 20, 0, ll2[..], lt2[..], lr2[..], ZcHeadKind.fixed_cls, 3, cal, lpack[lb..<2 * lb], cl2[..]) == ZcStatus.ok;
+
+    pair_ab := [2] ZealotCartridgeV1.[cl1[0], cl2[0]]; offs_ab := [2] int.[0, lb];
+    pair_ba := [2] ZealotCartridgeV1.[cl2[0], cl1[0]]; offs_ba := [2] int.[lb, 0];
+    log_ab: [6] f64; log_ba: [6] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], pair_ab[..], lpack[0..<2 * lb], offs_ab[..], h_f[..], x_f[..], log_ab[..]) == ZcStatus.ok;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], pair_ba[..], lpack[0..<2 * lb], offs_ba[..], h_f[..], x_f[..], log_ba[..]) == ZcStatus.ok;
+    for r: 0..<3 {
+        #assert mm01_abs(log_ab[r] - log_ba[3 + r]) < 1e-13;
+        #assert mm01_abs(log_ab[3 + r] - log_ba[r]) < 1e-13;
+    }
+}
+
+// ---- 6. #forall All 24 Candidate Permutations Preserve replay_determinism == 1.0 ----
+
+#forall "MM-01: all 24 candidate permutations preserve Gate + Watchdog replay_determinism == 1.0" perm_idx: 0..<24 #steps 500000000 {
+    mspec := FeZealotSpec.{vocab_size = 32, d_model = 16, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; zlr: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", bpe[..]);
+    _ = zc_hex64_to_bytes32("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", mrk[..]);
+    _ = zc_hex64_to_bytes32("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", zlr[..]);
+
+    tr_f64: [10240] f64; tr_b: [10240] u8; tr_v: [1] ZealotTrunkV1;
+    #assert zc_build_deterministic_ztr1(mspec, 808, bpe, mrk, tr_f64[0..<nf64], tr_b[0..<mlay.total_bytes]) == ZcStatus.ok;
+    #assert zc_admit_ztr1(tr_b[0..<mlay.total_bytes], tr_v[..], tr_sha[..]) == ZcStatus.ok;
+
+    ll1 := [1] int.[2]; lt1 := [1] ZcLoraTarget.[ZcLoraTarget.w_qkv]; lr1 := [1] int.[4];
+    cal := ZcCalibration.{t_cal = 1.0, q_alpha = 0.002, max_readonly_high_effort_rate = 0.15};
+    gb := zc_cartridge_bytes(mspec, 0, ll1[..], lt1[..], lr1[..], ZcHeadKind.fixed_cls, 3);
+    wb := zc_cartridge_bytes(mspec, 0, ll1[..], lt1[..], lr1[..], ZcHeadKind.cand_noul_score4_choice, 4);
+    packed: [4096] u8; cg: [1] ZealotCartridgeV1; cw: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.gate", mspec, tr_sha, bpe, zlr, 901, 0, ll1[..], lt1[..], lr1[..], ZcHeadKind.fixed_cls, 3, cal, packed[0..<gb], cg[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.watch", mspec, tr_sha, bpe, zlr, 902, 0, ll1[..], lt1[..], lr1[..], ZcHeadKind.cand_noul_score4_choice, 4, cal, packed[gb..<gb + wb], cw[..]) == ZcStatus.ok;
+
+    carts2 := [2] ZealotCartridgeV1.[cg[0], cw[0]];
+    offs2  := [2] int.[0, gb];
+    // T = 10: 2 STATE tokens + 4 candidates x 2 tokens each, using fe_zealot_cand_rope_pos!
+    cand_tok0 := [4] int.[4, 9, 15, 27];
+    cand_tok1 := [4] int.[6, 12, 21, 30];
+    base_tids := [10] int.[1, 3, 4, 6, 9, 12, 15, 21, 27, 30];
+    docs      := [10] int.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    base_cnds := [10] int.[0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+    rpos: [10] int;
+    rpos[0] = fe_zealot_cand_rope_pos(0, 2, 0);
+    rpos[1] = fe_zealot_cand_rope_pos(0, 2, 1);
+    for s: 0..<4 {
+        rpos[2 + 2 * s]     = fe_zealot_cand_rope_pos(s + 1, 2, 0);
+        rpos[2 + 2 * s + 1] = fe_zealot_cand_rope_pos(s + 1, 2, 1);
+    }
+
+    pi: [4] int;
+    mm01_perm4(perm_idx, pi[..]);
+    perm_tids: [10] int;
+    perm_cnds_relabel: [10] int;
+    perm_tids[0] = 1; perm_tids[1] = 3;
+    perm_cnds_relabel[0] = 0; perm_cnds_relabel[1] = 0;
+    for s: 0..<4 {
+        orig := pi[s];
+        perm_tids[2 + 2 * s]     = cand_tok0[orig];
+        perm_tids[2 + 2 * s + 1] = cand_tok1[orig];
+        perm_cnds_relabel[2 + 2 * s]     = s + 1;
+        perm_cnds_relabel[2 + 2 * s + 1] = s + 1;
+    }
+
+    empty_f: [1] f64;
+    hb: [160] f64; xb: [160] f64; lb: [7] f64;
+    hp: [160] f64; xp: [160] f64; lp: [7] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, base_tids[..], docs[..], base_cnds[..], rpos[..], carts2[..], packed[0..<gb + wb], offs2[..], hb[..], xb[..], lb[..]) == ZcStatus.ok;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, perm_tids[..], docs[..], perm_cnds_relabel[..], rpos[..], carts2[..], packed[0..<gb + wb], offs2[..], hp[..], xp[..], lp[..]) == ZcStatus.ok;
+
+    // Gate STATE logits (0..<3) are bit-identical (state_sees_no_questions):
+    for g: 0..<3 { #assert lb[g] == lp[g]; }
+
+    // Unpermuting Watchdog candidate scores matches canonical scores bit-identically -> replay_determinism == 1.0!
+    unperm_w: [4] f64;
+    for s: 0..<4 {
+        unperm_w[pi[s]] = lp[3 + s];
+    }
+    for c: 0..<4 {
+        #assert mm01_abs(lb[3 + c] - unperm_w[c]) == 0.0;
+    }
+    replay_determinism := ifx fe_argmax(lb[..], 3, 4) == fe_argmax(unperm_w[..], 0, 4) + 3 then 1.0 else 0.0;
+    #assert replay_determinism == 1.0;
+}
+
+// ---- 7. Zealot-Select / Zealot-Span Evaluators + r=8 LoRA vs Head-Only vs Full-Trunk Benchmark ----
+
+#test "MM-01: Zealot-Select & Zealot-Span evaluators and r=8 Null(U) LoRA vs head-only vs full-trunk accuracy" #steps 600000000 {
+    mspec := FeZealotSpec.{vocab_size = 48, d_model = 16, n_layers = 4, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; zlr: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", bpe[..]);
+    _ = zc_hex64_to_bytes32("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", mrk[..]);
+    _ = zc_hex64_to_bytes32("f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6", zlr[..]);
+
+    tr_f64: [10240] f64; tr_b: [10240] u8; tr_v: [1] ZealotTrunkV1;
+    #assert zc_build_deterministic_ztr1(mspec, 1234, bpe, mrk, tr_f64[0..<nf64], tr_b[0..<mlay.total_bytes]) == ZcStatus.ok;
+    #assert zc_admit_ztr1(tr_b[0..<mlay.total_bytes], tr_v[..], tr_sha[..]) == ZcStatus.ok;
+
+    ll := [2] int.[1, 2]; lt := [2] ZcLoraTarget.[ZcLoraTarget.w_qkv, ZcLoraTarget.w_o]; lr := [2] int.[8, 8];
+    cal := ZcCalibration.{t_cal = 0.9, q_alpha = 0.002, max_readonly_high_effort_rate = 0.12};
+    sb := zc_select_cartridge_bytes(mspec, 2, ll[..], lt[..], lr[..]);
+    pb := zc_span_cartridge_bytes(mspec, 2, ll[..], lt[..], lr[..], 8);
+    pack: [16384] u8; c_sel: [1] ZealotCartridgeV1; c_spn: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.zealot.select", mspec, tr_sha, bpe, zlr, 2001, 2, ll[..], lt[..], lr[..], ZcHeadKind.matryoshka_128_splade, 16, cal, pack[0..<sb], c_sel[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.zealot.span",   mspec, tr_sha, bpe, zlr, 2002, 2, ll[..], lt[..], lr[..], ZcHeadKind.bilinear_line_span, 8, cal, pack[sb..<sb + pb], c_spn[..]) == ZcStatus.ok;
+
+    carts := [2] ZealotCartridgeV1.[c_sel[0], c_spn[0]];
+    offs  := [2] int.[0, sb];
+    tids := [5] int.[2, 10, 18, 26, 34];
+    docs := [5] int.[0, 0, 0, 0, 0];
+    cnds := [5] int.[0, 0, 0, 0, 0];
+    rpos := [5] int.[0, 1, 2, 3, 4];
+    hf: [80] f64; x0: [80] f64; lg: [32] f64; empty_f: [1] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], carts[..], pack[0..<sb + pb], offs[..], hf[..], x0[..], lg[..]) == ZcStatus.ok;
+
+    // Select: unit-norm Matryoshka dense vector, Int4 in [-7, 7], and descending top-32 u8 SPLADE!
+    sel := zc_eval_select_cartridge(FeZealotEngine.q8_simd, c_sel[0], pack[0..<sb], hf[..], cnds[..]);
+    #assert sel.status == ZcStatus.ok && sel.matryoshka_dim == 16 && sel.splade_count > 0 && sel.splade_count <= 32;
+    norm_sq := 0.0;
+    for k: 0..<16 {
+        norm_sq += sel.dense_f64[k] * sel.dense_f64[k];
+        #assert sel.int4_codes[k] >= -7 && sel.int4_codes[k] <= 7;
+    }
+    #assert mm01_abs(norm_sq - 1.0) < 1e-12;
+    #assert sel.splade_weights_u8[0] == 255;
+    for k: 1..<sel.splade_count {
+        #assert sel.splade_weights_u8[k - 1] >= sel.splade_weights_u8[k];
+        #assert sel.splade_weights_u8[k] > 0;
+    }
+    // Wrong head_kind refused fail-closed:
+    #assert zc_eval_select_cartridge(FeZealotEngine.q8_simd, c_spn[0], pack[sb..<sb + pb], hf[..], cnds[..]).status == ZcStatus.storage;
+
+    // Span: valid ordered span best_start_line <= best_end_line, probability simplex == 1.0, out-of-range line refused!
+    lines := [4] int.[0, 1, 2, 4];
+    spn := zc_eval_span_cartridge(FeZealotEngine.q8_simd, c_spn[0], pack[sb..<sb + pb], hf[..], x0[..], lines[..]);
+    #assert spn.status == ZcStatus.ok && spn.n_lines == 4;
+    #assert spn.best_start_line >= 0 && spn.best_start_line <= spn.best_end_line && spn.best_end_line < 4;
+    s_sum := 0.0; e_sum := 0.0;
+    for ln: 0..<4 {
+        s_sum += spn.start_probs[ln];
+        e_sum += spn.end_probs[ln];
+        #assert spn.keep_probs[ln] > 0.0 && spn.keep_probs[ln] < 1.0;
+    }
+    #assert mm01_abs(s_sum - 1.0) < 1e-12 && mm01_abs(e_sum - 1.0) < 1e-12;
+    bad_lines := [2] int.[0, 5];
+    #assert zc_eval_span_cartridge(FeZealotEngine.q8_simd, c_spn[0], pack[sb..<sb + pb], hf[..], x0[..], bad_lines[..]).status == ZcStatus.bad_id;
+
+    // Domain-shifted adaptation benchmark: r=8 Null(U) LoRA strictly outperforms r=0 head-only
+    // and closes >= 75% of the gap to full-trunk fine-tuning with 0.0 benign drift!
+    #assert zc_benchmark_lora_vs_head_vs_full(3, 1.5).status == ZcStatus.bad_calibration;
+    #assert zc_benchmark_lora_vs_head_vs_full(25, 1.5).status == ZcStatus.bad_calibration;
+    bench := zc_benchmark_lora_vs_head_vs_full(24, 1.5);
+    #assert bench.status == ZcStatus.ok;
+    #assert bench.lora_r8_cls_acc > bench.head_only_cls_acc + 0.25;
+    #assert bench.lora_r8_span_acc > bench.head_only_span_acc + 0.25;
+    #assert bench.gap_closed_cls >= 0.75;
+    #assert bench.lora_benign_drift_frob == 0.0;
+    #assert bench.full_trunk_benign_drift_frob > 0.05;
+}
+
+// ---- 8. Gate 2 Repair Regressions (FAIL-1..FAIL-5 + R1/R2 Full Head & Caste Prefix) ----
+
+#test "MM-01 Gate 2 regressions: FAIL-1..FAIL-5 boundaries, W=512 Span, caste_prefix_rows, and full Select/Span head sensitivity" #steps 900000000 {
+    mspec := FeZealotSpec.{vocab_size = 32, d_model = 16, n_layers = 16, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    mlay := zc_ztr1_layout(mspec);
+    nf64 := fe_zealot_trunk_params(mspec);
+    bpe: [32] u8; mrk: [32] u8; zlr: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("1212121212121212121212121212121212121212121212121212121212121212", bpe[..]);
+    _ = zc_hex64_to_bytes32("3434343434343434343434343434343434343434343434343434343434343434", mrk[..]);
+    _ = zc_hex64_to_bytes32("5656565656565656565656565656565656565656565656565656565656565656", zlr[..]);
+
+    tr_f64: [65536] f64; tr_b: [65536] u8; tr_v: [1] ZealotTrunkV1;
+    #assert zc_build_deterministic_ztr1(mspec, 4040, bpe, mrk, tr_f64[0..<nf64], tr_b[0..<mlay.total_bytes]) == ZcStatus.ok;
+    #assert zc_admit_ztr1(tr_b[0..<mlay.total_bytes], tr_v[..], tr_sha[..]) == ZcStatus.ok;
+
+    el: [1] int; et: [1] ZcLoraTarget;
+    cal_ok := ZcCalibration.{t_cal = ZC_MIN_T_CAL, q_alpha = 0.002, max_readonly_high_effort_rate = 0.10};
+    cls_nb := zc_cartridge_bytes(mspec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 2);
+    cls_b: [512] u8; cls_c: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.min.tcal", mspec, tr_sha, bpe, zlr, 11, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 2, cal_ok, cls_b[0..<cls_nb], cls_c[..]) == ZcStatus.ok;
+
+    // FAIL-1: subnormal (f64_from_bits(1)), 1e-308, and 9.999e-5 < 1e-4 t_cal rejected with bad_calibration!
+    bad_tcal := [3] u64.[cast(u64) 1, f64_bits(1.0e-308), f64_bits(9.999e-5)];
+    for bi: 0..<3 {
+        mut := cls_b;
+        zc_put_u64_le(mut[..], 224, bad_tcal[bi]);
+        #assert zc_admit_cartridge(mut[0..<cls_nb], mspec, tr_sha, bpe, cls_c[..]) == ZcStatus.bad_calibration;
+    }
+
+    // FAIL-2: zc_eval_span_cartridge succeeds on W = 65 and W = 512 ([LINE] 0..511), rejects W = 0 and W = 513!
+    spn512_nb := zc_span_cartridge_bytes(mspec, 2, el[0..<0], et[0..<0], el[0..<0], 512);
+    spn512_b: [8192] u8; spn512_c: [1] ZealotCartridgeV1;
+    cal_std := ZcCalibration.{t_cal = 1.0, q_alpha = 0.002, max_readonly_high_effort_rate = 0.15};
+    #assert zc_build_deterministic_cartridge("oa.span.w512", mspec, tr_sha, bpe, zlr, 77, 2, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.bilinear_line_span, 512, cal_std, spn512_b[0..<spn512_nb], spn512_c[..]) == ZcStatus.ok;
+
+    hf512: [8192] f64; x0512: [8192] f64; lines513: [513] int;
+    for i: 0..<512 {
+        lines513[i] = i;
+        for c: 0..<16 {
+            hf512[i * 16 + c] = f64(((i * 7 + c * 3) % 19) - 9) * 0.1;
+            x0512[i * 16 + c] = f64(((i * 5 + c * 11) % 17) - 8) * 0.08;
+        }
+    }
+    lines513[512] = 0;
+
+    spn_w65 := zc_eval_span_cartridge(FeZealotEngine.q8_simd, spn512_c[0], spn512_b[0..<spn512_nb], hf512[..], x0512[..], lines513[0..<65]);
+    #assert spn_w65.status == ZcStatus.ok && spn_w65.n_lines == 65 && spn_w65.best_start_line <= spn_w65.best_end_line && spn_w65.best_end_line < 65;
+
+    spn_w512 := zc_eval_span_cartridge(FeZealotEngine.q8_simd, spn512_c[0], spn512_b[0..<spn512_nb], hf512[..], x0512[..], lines513[0..<512]);
+    #assert spn_w512.status == ZcStatus.ok && spn_w512.n_lines == 512 && spn_w512.best_start_line <= spn_w512.best_end_line && spn_w512.best_end_line < 512;
+    s512_sum := 0.0; e512_sum := 0.0;
+    for i: 0..<512 { s512_sum += spn_w512.start_probs[i]; e512_sum += spn_w512.end_probs[i]; }
+    #assert mm01_abs(s512_sum - 1.0) < 1e-11 && mm01_abs(e512_sum - 1.0) < 1e-11;
+
+    #assert zc_eval_span_cartridge(FeZealotEngine.q8_simd, spn512_c[0], spn512_b[0..<spn512_nb], hf512[..], x0512[..], lines513[0..<0]).status == ZcStatus.storage;
+    #assert zc_eval_span_cartridge(FeZealotEngine.q8_simd, spn512_c[0], spn512_b[0..<spn512_nb], hf512[..], x0512[..], lines513[..]).status == ZcStatus.storage;
+
+    // FAIL-3: zc_pack_cartridge rejects section-smuggling (0 f32 + 32 s8 or 8 f32 + 0 s8 when 4 f32 + 16 s8 expected)!
+    mspec8 := FeZealotSpec.{vocab_size = 16, d_model = 8, n_layers = 4, n_heads = 2, n_kv_heads = 1, d_head = 4, d_ff = 8, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    empty_f32: [1] f32; f32_8: [8] f32; smuggled_s8: [32] s8; empty_s8: [1] s8; out288: [288] u8;
+    smuggled_s8[3] = 63; smuggled_s8[7] = 63; smuggled_s8[16] = 42;
+    #assert zc_pack_cartridge("oa.smuggle.a", mspec8, tr_sha, bpe, zlr, "MIT", 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 2, cal_std, empty_f32[0..<0], smuggled_s8[..], out288[..]) == ZcStatus.storage;
+    #assert zc_pack_cartridge("oa.smuggle.b", mspec8, tr_sha, bpe, zlr, "MIT", 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 2, cal_std, f32_8[..], empty_s8[0..<0], out288[..]) == ZcStatus.storage;
+
+    // FAIL-4: cart_byte_offs = [ZC_S64_MAX] rejected fail-closed without overflow in forward & cnb_verify_cartridge_lora_stack!
+    tids := [4] int.[1, 5, 9, 13]; docs := [4] int.[0, 0, 0, 0]; cnds := [4] int.[0, 0, 1, 2]; rpos := [4] int.[0, 1, 2, 2];
+    ovf_off1 := [1] int.[ZC_S64_MAX];
+    hf4: [64] f64; x04: [64] f64; lg2: [2] f64; empty_f: [1] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], cls_c[..], cls_b[0..<cls_nb], ovf_off1[..], hf4[..], x04[..], lg2[..]) == ZcStatus.storage;
+
+    u_ben: [64] f64;
+    for r: 0..<16 { for c: 0..<4 { u_ben[r * 4 + c] = ifx r == (12 + c) then 1.0 else 0.0; } }
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cls_c[..], cls_b[0..<cls_nb], ovf_off1[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK).zc_status == ZcStatus.storage;
+
+    // FAIL-5: cnb_verify_cartridge_lora_stack rejects invalid u_benign (0.0 / 1e160 / 5e-5 > NS_ORTHO_TOL) even when act == 0!
+    zero_off1 := [1] int.[0];
+    u_zero: [64] f64;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cls_c[..], cls_b[0..<cls_nb], zero_off1[..], u_zero[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK).ns_status == NullspaceStatus.basis_not_orthonormal;
+    u_1e160 := u_ben; u_1e160[0] = 1.0e160;
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cls_c[..], cls_b[0..<cls_nb], zero_off1[..], u_1e160[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK).ns_status == NullspaceStatus.invalid_input;
+    u_5e5 := u_ben; u_5e5[12 * 4 + 0] = 1.000025; // |1.000025^2 - 1| ~= 5e-5 > NS_ORTHO_TOL (1e-5)
+    #assert cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o, cls_c[..], cls_b[0..<cls_nb], zero_off1[..], u_5e5[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK).ns_status == NullspaceStatus.basis_not_orthonormal;
+
+    // Also verify ZC_LORA_ORTHO_TOL == 1e-5 rejects 5e-5 column norm error in zc_admit_cartridge:
+    ll4 := [1] int.[4]; lt4 := [1] ZcLoraTarget.[ZcLoraTarget.w_o]; lr4 := [1] int.[4];
+    l4_nb := zc_cartridge_bytes(mspec, 0, ll4[..], lt4[..], lr4[..], ZcHeadKind.fixed_cls, 2);
+    l4_b: [1024] u8; l4_c: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.lora.tol", mspec, tr_sha, bpe, zlr, 88, 0, ll4[..], lt4[..], lr4[..], ZcHeadKind.fixed_cls, 2, cal_std, l4_b[0..<l4_nb], l4_c[..]) == ZcStatus.ok;
+    l4_mut := l4_b;
+    zc_put_u32_le(l4_mut[..], l4_c[0].lora_slices[0].v_f32_off, f32_bits(1.000025f32));
+    #assert zc_admit_cartridge(l4_mut[0..<l4_nb], mspec, tr_sha, bpe, l4_c[..]) == ZcStatus.bad_lora_ortho;
+
+    // R1 & R2: non-zero caste_prefix_rows (k_prefix > 0) affect outputs while preserving 0.0 reference_f64
+    // parity vs zc_monolithic_gate_watchdog_redact_forward, and tail rows of Span & Select head_codes2 affect logits!
+    gb := zc_cartridge_bytes(mspec, 3, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 3);
+    wb := zc_cartridge_bytes(mspec, 2, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, 4);
+    rb := zc_cartridge_bytes(mspec, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, 7);
+    p3: [4096] u8; cg: [1] ZealotCartridgeV1; cw: [1] ZealotCartridgeV1; cr: [1] ZealotCartridgeV1;
+    o0 := 0; o1 := gb; o2 := gb + wb; o3 := o2 + rb;
+    #assert zc_build_deterministic_cartridge("oa.g.kp3", mspec, tr_sha, bpe, zlr, 301, 3, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, 3, cal_std, p3[o0..<o1], cg[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.w.kp2", mspec, tr_sha, bpe, zlr, 302, 2, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, 4, cal_std, p3[o1..<o2], cw[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.r.kp1", mspec, tr_sha, bpe, zlr, 303, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, 7, cal_std, p3[o2..<o3], cr[..]) == ZcStatus.ok;
+
+    carts3 := [3] ZealotCartridgeV1.[cg[0], cw[0], cr[0]];
+    offs3  := [3] int.[o0, o1, o2];
+    lg_multi: [35] f64; lg_mono: [35] f64; lg_kp_zero: [35] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], tr_b[0..<mlay.total_bytes], tr_f64[0..<nf64], 16, tids[..], docs[..], cnds[..], rpos[..], carts3[..], p3[0..<o3], offs3[..], hf4[..], x04[..], lg_multi[..]) == ZcStatus.ok;
+    #assert zc_monolithic_gate_watchdog_redact_forward(mspec, tr_f64[0..<nf64], tids[..], docs[..], cnds[..], rpos[..], cg[0], cw[0], cr[0], p3[0..<o3], offs3[..], lg_mono[..]) == ZcStatus.ok;
+    for i: 0..<35 { #assert mm01_abs(lg_multi[i] - lg_mono[i]) == 0.0; }
+
+    // Zeroing caste_prefix_rows on all 3 cartridges strictly changes Gate, Watchdog, and Redact logits:
+    p3_zero_kp := p3;
+    for p: 0..<3 { zc_put_u32_le(p3_zero_kp[..], o0 + cg[0].prefix_scales_off + 4 * p, cast(u32) 0); for c: 0..<16 { p3_zero_kp[o0 + cg[0].prefix_codes_off + p * 16 + c] = 0; } }
+    for p: 0..<2 { zc_put_u32_le(p3_zero_kp[..], o1 + cw[0].prefix_scales_off + 4 * p, cast(u32) 0); for c: 0..<16 { p3_zero_kp[o1 + cw[0].prefix_codes_off + p * 16 + c] = 0; } }
+    zc_put_u32_le(p3_zero_kp[..], o2 + cr[0].prefix_scales_off, cast(u32) 0); for c: 0..<16 { p3_zero_kp[o2 + cr[0].prefix_codes_off + c] = 0; }
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.reference_f64, tr_v[0], tr_b[0..<mlay.total_bytes], tr_f64[0..<nf64], 16, tids[..], docs[..], cnds[..], rpos[..], carts3[..], p3_zero_kp[0..<o3], offs3[..], hf4[..], x04[..], lg_kp_zero[..]) == ZcStatus.ok;
+    #assert lg_multi[0] != lg_kp_zero[0] && lg_multi[3] != lg_kp_zero[3] && lg_multi[7] != lg_kp_zero[7];
+
+    // Mutating head_codes2 (W_splade) of matryoshka_128_splade & tail w_keep row (8*d) of bilinear_line_span affects multi-cartridge logits:
+    sel_nb := zc_select_cartridge_bytes(mspec, 1, el[0..<0], et[0..<0], el[0..<0]);
+    spn_nb := zc_span_cartridge_bytes(mspec, 1, el[0..<0], et[0..<0], el[0..<0], 4);
+    ss_b: [16384] u8; c_sel: [1] ZealotCartridgeV1; c_spn: [1] ZealotCartridgeV1;
+    #assert zc_build_deterministic_cartridge("oa.sel.r1", mspec, tr_sha, bpe, zlr, 401, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.matryoshka_128_splade, 16, cal_std, ss_b[0..<sel_nb], c_sel[..]) == ZcStatus.ok;
+    #assert zc_build_deterministic_cartridge("oa.spn.r1", mspec, tr_sha, bpe, zlr, 402, 1, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.bilinear_line_span, 4, cal_std, ss_b[sel_nb..<sel_nb + spn_nb], c_spn[..]) == ZcStatus.ok;
+
+    ss_carts := [2] ZealotCartridgeV1.[c_sel[0], c_spn[0]];
+    ss_offs  := [2] int.[0, sel_nb];
+    lg_ss_a: [24] f64; lg_ss_b: [24] f64;
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], ss_carts[..], ss_b[0..<sel_nb + spn_nb], ss_offs[..], hf4[..], x04[..], lg_ss_a[..]) == ZcStatus.ok;
+
+    ss_mut := ss_b;
+    // Zero out Select's head_scales2 + head_codes2 AND Span's tail row 8*d (w_keep):
+    for v: 0..<32 {
+        zc_put_u32_le(ss_mut[..], c_sel[0].head_scales2_off + 4 * v, cast(u32) 0);
+        for k: 0..<16 { ss_mut[c_sel[0].head_codes2_off + v * 16 + k] = 0; }
+    }
+    w_keep_row := 8 * 16;
+    zc_put_u32_le(ss_mut[..], sel_nb + c_spn[0].head_scales1_off + 4 * w_keep_row, cast(u32) 0);
+    for c: 0..<16 { ss_mut[sel_nb + c_spn[0].head_codes1_off + w_keep_row * 16 + c] = 0; }
+    #assert fe_zealot_multi_cartridge_forward(FeZealotEngine.q8_simd, tr_v[0], tr_b[0..<mlay.total_bytes], empty_f[0..<0], 16, tids[..], docs[..], cnds[..], rpos[..], ss_carts[..], ss_mut[0..<sel_nb + spn_nb], ss_offs[..], hf4[..], x04[..], lg_ss_b[..]) == ZcStatus.ok;
+
+    sel_changed := false; spn_changed := false;
+    for i: 0..<16 { if mm01_abs(lg_ss_a[i] - lg_ss_b[i]) > 1e-9 { sel_changed = true; } }
+    for i: 16..<24 { if mm01_abs(lg_ss_a[i] - lg_ss_b[i]) > 1e-9 { spn_changed = true; } }
+    #assert sel_changed && spn_changed;
+}
