@@ -118,7 +118,7 @@ tpu_zealot_wsd_lr :: (
     decay_steps: int,
     peak_lr: f64
 ) -> f64 #export_c #effects(all) {
-    if step < 0 || warmup_steps < 1 || stable_steps < 0 || decay_steps < 1 || !(peak_lr > 0.0 && peak_lr <= 1.0) { // mutant: equivalent (peak_lr == 0.0 evaluates to 0.0 in every branch below)
+    if step < 0 || warmup_steps < 0 || stable_steps < 0 || decay_steps < 1 || !(peak_lr > 0.0 && peak_lr <= 1.0) { // mutant: equivalent (peak_lr == 0.0 evaluates to 0.0 in every branch below)
         return 0.0;
     }
     if step < warmup_steps {
@@ -389,7 +389,8 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     #assert tpu_zealot_wsd_lr(0, 1, 0, 1, 1.0) == 1.0;
     #assert tpu_zealot_wsd_lr(1, 1, 0, 1, 1.0) == 0.0;
     #assert tpu_zealot_wsd_lr(-1, 2000, 38000, 7684, 0.02) == 0.0;
-    #assert tpu_zealot_wsd_lr(0, 0, 38000, 7684, 0.02) == 0.0;
+    #assert abs(tpu_zealot_wsd_lr(0, 0, 0, 4, 0.02) - 0.01) < 1e-12;
+    #assert tpu_zealot_wsd_lr(0, -1, 38000, 7684, 0.02) == 0.0;
     #assert tpu_zealot_wsd_lr(0, 2000, -1, 7684, 0.02) == 0.0;
     #assert tpu_zealot_wsd_lr(0, 2000, 38000, 0, 0.02) == 0.0;
     #assert tpu_zealot_wsd_lr(0, 2000, 38000, 7684, 0.0) == 0.0;
