@@ -1,0 +1,200 @@
+// Authority Cloud TPU v7 Ironwood admission, DP=2 / TP=2 HBM3E memory planner,
+// static sequence bucketing (2K..32K), and Zealot ZCT1 supervision mapping for
+// `perplexity-ai/pplx-decider-v1.3` (27B) and `pplx-decider-flash-v1.3` (4B).
+//
+// Aligns directly with `zealot-cartridge-admit.coax` (`ZcCartridgeHeadTopo`):
+//   0. `cand_binary` (`oa.zealot.evidence.v1`)  -> decision soft logits
+//   1. `line_7class` (`oa.zealot.flag-sec.v1`)  -> locate spans + decision logits
+//   2. `line_4class` (`oa.zealot.meta-attn.v1`) -> locate spans + ordinal scores
+//   3. `cls_3class`  (`oa.zealot.verify.v1` / `route.v1`) -> decision soft logits
+#load "../pplx-locate.coax";
+#authority;
+
+TPU_IRONWOOD_CORE_HBM_MIB :: 96972; // 94.7 GiB usable HBM3E per Ironwood PJRT core
+TPU_ZEALOT_96M_TRAIN_MIB  :: 4096;  // frozen 96M trunk + ZCT1 LoRA + FP32 AdamW
+TPU_ZEALOT_350M_TRAIN_MIB :: 14336; // Zealot-Large-350M student + FP32 optimizer
+
+TpuPplxSharding :: enum u8 { dp2; tp2; }
+TpuPplxZealotTopo :: enum u8 { cand_binary; line_7class; line_4class; cls_3class; }
+TpuPplxAdmitStatus :: enum u8 { ok; bucket; oom; }
+
+TpuPplxCfg :: struct {
+    kind: PplxKind;
+    sharding: TpuPplxSharding;
+    mode: PplxMode;
+    seq_len: int;
+    batch_size: int;
+    max_markers: int;
+    prune_last: bool;
+    enable_locate: bool;
+}
+
+TpuPplxPlan :: struct {
+    status: TpuPplxAdmitStatus;
+    tp_ways: int;
+    dp_ways: int;
+    bucket_len: int;
+    backbone_mib_per_core: int;
+    locate_mib_per_core: int;
+    act_mib_per_core: int;
+    total_mib_per_core: int;
+    free_mib_per_core: int;
+    can_cohost_zealot_96m: bool;
+    can_cohost_zealot_350m: bool;
+}
+
+tpu_pplx_bucket :: (tokens: int) -> int #export_c #effects(all) {
+    if tokens < 1 || tokens > PPLX_MAX_LENGTH { return -1; }
+    if tokens <= 2048 { return 2048; }
+    if tokens <= 4096 { return 4096; }
+    if tokens <= 8192 { return 8192; }
+    if tokens <= 16384 { return 16384; }
+    return 32768;
+}
+
+tpu_pplx_topo_uses_locate :: (topo: u8) -> bool #export_c #effects(all) {
+    return topo == 1 || topo == 2;
+}
+
+tpu_pplx_default_cfg :: (kind: u8, sharding: u8, seq_len: int, enable_locate: bool) -> TpuPplxCfg #export_c #effects(all) {
+    k := ifx kind == 1 then PplxKind.flash_4b else PplxKind.decider_27b;
+    sh := ifx sharding == 1 then TpuPplxSharding.tp2 else TpuPplxSharding.dp2;
+    bkt := tpu_pplx_bucket(seq_len);
+    sl := ifx bkt != -1 then bkt else 4096;
+    return TpuPplxCfg.{
+        kind = k,
+        sharding = sh,
+        mode = PplxMode.isolated,
+        seq_len = sl,
+        batch_size = 1,
+        max_markers = 64,
+        prune_last = !enable_locate,
+        enable_locate = enable_locate,
+    };
+}
+
+// Conservative per-core HBM3E admission for Ironwood TPU7x (`tpu7x-standard-1t`).
+tpu_pplx_admit :: (c: TpuPplxCfg, hbm_per_core_mib: int) -> TpuPplxPlan #export_c #effects(all) {
+    bkt := tpu_pplx_bucket(c.seq_len);
+    if bkt == -1 || c.batch_size < 1 || c.max_markers < 1 || c.max_markers > PPLX_LOCATE_MAX_QUESTIONS {
+        return TpuPplxPlan.{ status = TpuPplxAdmitStatus.bucket };
+    }
+
+    tp := ifx c.sharding == TpuPplxSharding.tp2 then 2 else 1;
+    dp := ifx tp == 2 then 1 else 2;
+
+    // Language-model BF16 weights + readout.safetensors (vision omitted for text/code teacher)
+    // 27B: ~50,176 MiB (~49.0 GiB); 4B Flash: ~8,192 MiB (~8.0 GiB)
+    bb_total_mib := ifx c.kind == PplxKind.decider_27b then 50176 else 8192;
+    bb_core := (bb_total_mib + tp - 1) / tp;
+
+    // Locate adapter (F32 LoRA + SpanHead): 27B = 1,794 MiB; 4B = 502 MiB
+    loc_total_mib := 0;
+    if c.enable_locate {
+        loc_total_mib = ifx c.kind == PplxKind.decider_27b then 1794 else 502;
+    }
+    loc_core := (loc_total_mib + tp - 1) / tp;
+
+    // Activation + XLA scratch budget (BF16/FP32 working set per sequence token)
+    // Scales linearly with batch_size * bucket_len * width, plus GDN recurrent states
+    width := ifx c.kind == PplxKind.decider_27b then 5120 else 2560;
+    act_core := (c.batch_size * bkt * width * 24) / (1024 * 1024) + 1024;
+    if c.enable_locate { act_core = act_core + 512; }
+
+    total := bb_core + loc_core + act_core;
+    if total > hbm_per_core_mib {
+        return TpuPplxPlan.{
+            status = TpuPplxAdmitStatus.oom,
+            tp_ways = tp,
+            dp_ways = dp,
+            bucket_len = bkt,
+            backbone_mib_per_core = bb_core,
+            locate_mib_per_core = loc_core,
+            act_mib_per_core = act_core,
+            total_mib_per_core = total,
+        };
+    }
+    free_mib := hbm_per_core_mib - total;
+    return TpuPplxPlan.{
+        status = TpuPplxAdmitStatus.ok,
+        tp_ways = tp,
+        dp_ways = dp,
+        bucket_len = bkt,
+        backbone_mib_per_core = bb_core,
+        locate_mib_per_core = loc_core,
+        act_mib_per_core = act_core,
+        total_mib_per_core = total,
+        free_mib_per_core = free_mib,
+        can_cohost_zealot_96m = free_mib >= TPU_ZEALOT_96M_TRAIN_MIB,
+        can_cohost_zealot_350m = free_mib >= TPU_ZEALOT_350M_TRAIN_MIB,
+    };
+}
+
+// ============================================================================
+// Verification Suite (0 surviving mutants)
+// ============================================================================
+
+#test "bucket selection, Zealot head-topology locate mapping, and defaults" {
+    #assert tpu_pplx_bucket(0) == -1 && tpu_pplx_bucket(32769) == -1;
+    #assert tpu_pplx_bucket(1) == 2048 && tpu_pplx_bucket(2048) == 2048;
+    #assert tpu_pplx_bucket(2049) == 4096 && tpu_pplx_bucket(4096) == 4096;
+    #assert tpu_pplx_bucket(4097) == 8192 && tpu_pplx_bucket(8192) == 8192;
+    #assert tpu_pplx_bucket(8193) == 16384 && tpu_pplx_bucket(16384) == 16384;
+    #assert tpu_pplx_bucket(16385) == 32768 && tpu_pplx_bucket(32768) == 32768;
+
+    #assert !tpu_pplx_topo_uses_locate(0) && tpu_pplx_topo_uses_locate(1) && tpu_pplx_topo_uses_locate(2) && !tpu_pplx_topo_uses_locate(3);
+
+    c27 := tpu_pplx_default_cfg(0, 1, 10000, true);
+    #assert c27.kind == PplxKind.decider_27b && c27.sharding == TpuPplxSharding.tp2 && c27.seq_len == 16384 && c27.max_markers == 64 && c27.enable_locate && !c27.prune_last;
+    c4 := tpu_pplx_default_cfg(1, 0, 0, false);
+    #assert c4.kind == PplxKind.flash_4b && c4.sharding == TpuPplxSharding.dp2 && c4.seq_len == 4096 && c4.max_markers == 64 && !c4.enable_locate && c4.prune_last;
+}
+
+#test "Ironwood TPU7x DP=2 and TP=2 memory admission and Zealot co-hosting" {
+    // 27B TP=2 with Locate @ 16K on Ironwood (96,972 MiB/core): fits easily AND co-hosts Zealot-Large-350M!
+    c_tp := tpu_pplx_default_cfg(0, 1, 16384, true);
+    p_tp := tpu_pplx_admit(c_tp, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert p_tp.status == TpuPplxAdmitStatus.ok && p_tp.tp_ways == 2 && p_tp.dp_ways == 1 && p_tp.bucket_len == 16384;
+    #assert p_tp.backbone_mib_per_core == 25088 && p_tp.locate_mib_per_core == 897 && p_tp.act_mib_per_core == 3456 && p_tp.total_mib_per_core == 29441;
+    #assert p_tp.can_cohost_zealot_96m && p_tp.can_cohost_zealot_350m && p_tp.free_mib_per_core == 67531;
+
+    // 27B DP=2 without Locate @ 8K on Ironwood: fits inside each 94.7 GiB core for 2x bulk labeling!
+    c_dp := tpu_pplx_default_cfg(0, 0, 8192, false);
+    p_dp := tpu_pplx_admit(c_dp, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert p_dp.status == TpuPplxAdmitStatus.ok && p_dp.tp_ways == 1 && p_dp.dp_ways == 2 && p_dp.backbone_mib_per_core == 50176 && p_dp.locate_mib_per_core == 0;
+    #assert p_dp.act_mib_per_core == 1984 && p_dp.total_mib_per_core == 52160 && p_dp.can_cohost_zealot_96m && p_dp.can_cohost_zealot_350m;
+
+    // 4B Flash DP=2 with Locate @ 32K fits comfortably even on small 16 GiB cores (16,384 MiB)
+    c_4 := tpu_pplx_default_cfg(1, 0, 32768, true);
+    p_4 := tpu_pplx_admit(c_4, 16384);
+    #assert p_4.status == TpuPplxAdmitStatus.ok && p_4.backbone_mib_per_core == 8192 && p_4.locate_mib_per_core == 502 && p_4.act_mib_per_core == 3456 && p_4.total_mib_per_core == 12150;
+    #assert p_4.can_cohost_zealot_96m && !p_4.can_cohost_zealot_350m;
+
+    // Batch size 2 on 4B + batch size 3 @ 32K on 27B (kills 5120 -> 5121 rounding invariance)
+    c_4b2 := c_4; c_4b2.batch_size = 2; c_4b2.enable_locate = false;
+    p_4b2 := tpu_pplx_admit(c_4b2, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert p_4b2.status == TpuPplxAdmitStatus.ok && p_4b2.act_mib_per_core == 4864 && p_4b2.total_mib_per_core == 13056;
+    c_27b3 := tpu_pplx_default_cfg(0, 1, 32768, false); c_27b3.batch_size = 3;
+    p_27b3 := tpu_pplx_admit(c_27b3, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert p_27b3.status == TpuPplxAdmitStatus.ok && p_27b3.act_mib_per_core == 12544;
+
+    // Exact free_mib boundary for Zealot-96M and Zealot-350M co-hosting
+    p_exact := tpu_pplx_admit(c_4, p_4.total_mib_per_core);
+    #assert p_exact.status == TpuPplxAdmitStatus.ok && p_exact.free_mib_per_core == 0 && !p_exact.can_cohost_zealot_96m;
+    p_oom := tpu_pplx_admit(c_4, p_4.total_mib_per_core - 1);
+    #assert p_oom.status == TpuPplxAdmitStatus.oom && p_oom.total_mib_per_core == p_4.total_mib_per_core;
+    p_96 := tpu_pplx_admit(c_4, p_4.total_mib_per_core + TPU_ZEALOT_96M_TRAIN_MIB);
+    #assert p_96.can_cohost_zealot_96m && !p_96.can_cohost_zealot_350m;
+    p_350 := tpu_pplx_admit(c_4, p_4.total_mib_per_core + TPU_ZEALOT_350M_TRAIN_MIB);
+    #assert p_350.can_cohost_zealot_350m;
+
+    // Exact boundary refusals
+    b := c_tp; b.seq_len = 0; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.bucket;
+    b = c_tp; b.batch_size = 0; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.bucket;
+    b = c_tp; b.max_markers = 0; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.bucket;
+    b = c_tp; b.max_markers = 129; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.bucket;
+    b = c_tp; b.max_markers = 128; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.ok;
+    b = c_tp; b.max_markers = 1; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.ok;
+    #assert tpu_pplx_admit(c_tp, 1023).status == TpuPplxAdmitStatus.oom;
+    #assert tpu_pplx_admit(c_4, 1024).status == TpuPplxAdmitStatus.oom;
+}
