@@ -27,6 +27,7 @@ struct ZgGemmParams {
     uint T_pad;
     uint N;
     uint K;
+    uint K_stride; // row stride of W in bytes (== K normally; == 1280 for MatFormer m_g=640 wfd)
 };
 
 struct ZgQkvRopeParams {
@@ -48,6 +49,7 @@ struct ZgAttnParams {
 struct ZgSwigluParams {
     uint T;
     uint T_pad;
+    uint ffn_dim; // 1280 (full) or 640 (MatFormer half-FFN)
 };
 
 // 1. Gather symmetric FeZealotQ8 embedding [T_pad, 768] -> float x_f32 [T_pad, 768] + half x0_kv_h [T_pad, 128].
@@ -80,7 +82,7 @@ kernel void zg_embed(
 }
 
 // 2. Register-resident fused (optional int32 residual add) + RMSNorm(768) + dynamic symmetric [-127, 127] int8 quant.
-// 256 threads/TG, D=768 => threads 0..191 hold EXACTLY ONE float4 in registers!
+// 192 threads/TG (6 simdgroups), D=768 => EVERY thread holds EXACTLY ONE float4 in registers (0 idle warps!).
 kernel void zg_res_rmsnorm_i8(
     device float          *x_f32     [[buffer(0)]],
     device const int32_t  *res_i32   [[buffer(1)]],
@@ -164,8 +166,8 @@ kernel void zg_res_rmsnorm_i8(
 }
 
 #if __METAL_VERSION__ >= 400
-// 3A. Metal 4 Neural Accelerator native INT8 GEMM: Y_i32[T_pad, N] = X_i8[T_pad, K] @ W_i8[N, K]^T (64x64 SG4!).
-// Empirical roofline on M5 Max: 64x64 w/ execution_simdgroups<4> (128 threads/TG) hits 111.9 TOPS (99.4% silicon peak).
+// 3A. Metal 4 Neural Accelerator native INT8 GEMM: Y_i32[T_pad, N] = X_i8[T_pad, K] @ W_i8[N, K]^T (64x64 SG4).
+// Supports strided W (K_stride >= K) for zero-copy MatFormer m_g=640 slicing of wfd_i8 [768, 1280]!
 kernel void zg_gemm_m4_i8_64x64(
     device const int8_t   *X  [[buffer(0)]],
     device const int8_t   *W  [[buffer(1)]],
@@ -178,6 +180,7 @@ kernel void zg_gemm_m4_i8_64x64(
     uint col0 = gid.x * 64u;
     if (row0 >= p.T_pad || col0 >= p.N) return;
     int K = int(p.K);
+    int Ks = int(p.K_stride);
     int N = int(p.N);
     auto tX = tensor<device int8_t, extents<int32_t, dynamic_extent, 64>, tensor_inline>(
         (device int8_t *)(X + (ulong)row0 * p.K),
@@ -185,9 +188,9 @@ kernel void zg_gemm_m4_i8_64x64(
         array<int32_t, 2>({1, K})
     );
     auto tW = tensor<device int8_t, extents<int32_t, dynamic_extent, 64>, tensor_inline>(
-        (device int8_t *)(W + (ulong)col0 * p.K),
+        (device int8_t *)(W + (ulong)col0 * p.K_stride),
         extents<int32_t, dynamic_extent, 64>(K),
-        array<int32_t, 2>({1, K})
+        array<int32_t, 2>({1, Ks})
     );
     auto tC = tensor<device int32_t, extents<int32_t, 64, 64>, tensor_inline>(
         Y + (ulong)row0 * p.N + col0,
@@ -200,9 +203,85 @@ kernel void zg_gemm_m4_i8_64x64(
     matmul2d<d, execution_simdgroups<4>> op;
     op.run(tX, tW, tC);
 }
+
+// 3A-thin. Metal 4 64x32 SG2 tile for small-T (T_pad <= 128) where 64x64 under-fills wide GPUs (e.g. 12 TGs on 40 cores).
+kernel void zg_gemm_m4_i8_64x32(
+    device const int8_t   *X  [[buffer(0)]],
+    device const int8_t   *W  [[buffer(1)]],
+    device int32_t        *Y  [[buffer(2)]],
+    constant ZgGemmParams &p  [[buffer(3)]],
+    uint2 gid                 [[threadgroup_position_in_grid]]
+) {
+    using namespace mpp::tensor_ops;
+    uint row0 = gid.y * 64u;
+    uint col0 = gid.x * 32u;
+    if (row0 >= p.T_pad || col0 >= p.N) return;
+    int K = int(p.K);
+    int Ks = int(p.K_stride);
+    int N = int(p.N);
+    auto tX = tensor<device int8_t, extents<int32_t, dynamic_extent, 64>, tensor_inline>(
+        (device int8_t *)(X + (ulong)row0 * p.K),
+        extents<int32_t, dynamic_extent, 64>(K),
+        array<int32_t, 2>({1, K})
+    );
+    auto tW = tensor<device int8_t, extents<int32_t, dynamic_extent, 32>, tensor_inline>(
+        (device int8_t *)(W + (ulong)col0 * p.K_stride),
+        extents<int32_t, dynamic_extent, 32>(K),
+        array<int32_t, 2>({1, Ks})
+    );
+    auto tC = tensor<device int32_t, extents<int32_t, 32, 64>, tensor_inline>(
+        Y + (ulong)row0 * p.N + col0,
+        extents<int32_t, 32, 64>(),
+        array<int32_t, 2>({1, N})
+    );
+    constexpr auto d = matmul2d_descriptor(
+        64, 32, static_cast<int>(dynamic_extent), false, true, false
+    );
+    matmul2d<d, execution_simdgroups<2>> op;
+    op.run(tX, tW, tC);
+}
+
+// 3A-mini. Metal 4 32x32 SG2 tile for ultra-short prompts (T <= 32, T_pad = 32).
+kernel void zg_gemm_m4_i8_32x32(
+    device const int8_t   *X  [[buffer(0)]],
+    device const int8_t   *W  [[buffer(1)]],
+    device int32_t        *Y  [[buffer(2)]],
+    constant ZgGemmParams &p  [[buffer(3)]],
+    uint2 gid                 [[threadgroup_position_in_grid]]
+) {
+    using namespace mpp::tensor_ops;
+    uint row0 = gid.y * 32u;
+    uint col0 = gid.x * 32u;
+    if (row0 >= p.T_pad || col0 >= p.N) return;
+    int K = int(p.K);
+    int Ks = int(p.K_stride);
+    int N = int(p.N);
+    auto tX = tensor<device int8_t, extents<int32_t, dynamic_extent, 32>, tensor_inline>(
+        (device int8_t *)(X + (ulong)row0 * p.K),
+        extents<int32_t, dynamic_extent, 32>(K),
+        array<int32_t, 2>({1, K})
+    );
+    auto tW = tensor<device int8_t, extents<int32_t, dynamic_extent, 32>, tensor_inline>(
+        (device int8_t *)(W + (ulong)col0 * p.K_stride),
+        extents<int32_t, dynamic_extent, 32>(K),
+        array<int32_t, 2>({1, Ks})
+    );
+    auto tC = tensor<device int32_t, extents<int32_t, 32, 32>, tensor_inline>(
+        Y + (ulong)row0 * p.N + col0,
+        extents<int32_t, 32, 32>(),
+        array<int32_t, 2>({1, N})
+    );
+    constexpr auto d = matmul2d_descriptor(
+        32, 32, static_cast<int>(dynamic_extent), false, true, false
+    );
+    matmul2d<d, execution_simdgroups<2>> op;
+    op.run(tX, tW, tC);
+}
 #endif
 
-// 3B. Metal 3.1 `simdgroup_matrix<float, 8, 8>` fallback INT8 GEMM (BM=32, BN=64, BK=32, 128 threads/TG).
+// 3B. Metal 3.1 `simdgroup_matrix<float, 8, 8>` INT8 GEMM (BM=32, BN=64, BK=32, 128 threads/TG).
+// Vectorized char4 global loads (4x fewer load instructions), bank-conflict-free stride-40 SRAM,
+// aliased sOut union (8 KB SRAM instead of 14 KB -> higher iPhone GPU occupancy), and strided W for MatFormer m_g=640.
 kernel void zg_gemm_m3_i8_tiled(
     device const int8_t   *X  [[buffer(0)]],
     device const int8_t   *W  [[buffer(1)]],
@@ -218,9 +297,14 @@ kernel void zg_gemm_m3_i8_tiled(
     uint col0 = gid.x * 64u;
     if (row0 >= p.T_pad || col0 >= p.N) return;
 
-    threadgroup half sX[32 * 32];
-    threadgroup half sW[64 * 32];
-    threadgroup float sOut[32 * 64];
+    union TgGemmSmem {
+        struct {
+            half sX[32 * 40];
+            half sW[64 * 40];
+        } ab;
+        float sOut[32 * 64];
+    };
+    threadgroup TgGemmSmem smem;
 
     simdgroup_float8x8 acc[2][4];
     #pragma unroll
@@ -229,14 +313,30 @@ kernel void zg_gemm_m3_i8_tiled(
         for (uint j = 0; j < 4; j++)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    uint k4_stride_x = p.K >> 2;
+    uint k4_stride_w = p.K_stride >> 2;
+    device const char4 *X4 = (device const char4 *)X;
+    device const char4 *W4 = (device const char4 *)W;
+
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint e = tid; e < 1024u; e += 128u) {
-            uint r = e >> 5, c = e & 31u;
-            sX[e] = half(X[(ulong)(row0 + r) * p.K + (k0 + c)]);
+        uint k0_4 = k0 >> 2;
+        // 32 rows x 8 char4 = 256 char4 loads (2 per thread)
+        #pragma unroll
+        for (uint e = tid; e < 256u; e += 128u) {
+            uint r = e >> 3;
+            uint c4 = e & 7u;
+            char4 v = X4[(ulong)(row0 + r) * k4_stride_x + (k0_4 + c4)];
+            threadgroup half4 *dst = (threadgroup half4 *)(smem.ab.sX + r * 40u + (c4 << 2));
+            *dst = half4(v);
         }
-        for (uint e = tid; e < 2048u; e += 128u) {
-            uint r = e >> 5, c = e & 31u;
-            sW[e] = half(W[(ulong)(col0 + r) * p.K + (k0 + c)]);
+        // 64 rows x 8 char4 = 512 char4 loads (4 per thread)
+        #pragma unroll
+        for (uint e = tid; e < 512u; e += 128u) {
+            uint r = e >> 3;
+            uint c4 = e & 7u;
+            char4 v = W4[(ulong)(col0 + r) * k4_stride_w + (k0_4 + c4)];
+            threadgroup half4 *dst = (threadgroup half4 *)(smem.ab.sW + r * 40u + (c4 << 2));
+            *dst = half4(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_half8x8 mA[2], mB[4];
@@ -244,10 +344,10 @@ kernel void zg_gemm_m3_i8_tiled(
         for (uint k = 0; k < 4; k++) {
             #pragma unroll
             for (uint i = 0; i < 2; i++)
-                simdgroup_load(mA[i], sX + (sg_row + i * 8u) * 32u + k * 8u, 32u);
+                simdgroup_load(mA[i], smem.ab.sX + (sg_row + i * 8u) * 40u + k * 8u, 40u);
             #pragma unroll
             for (uint j = 0; j < 4; j++)
-                simdgroup_load(mB[j], sW + (sg_col + j * 8u) * 32u + k * 8u, 32u, ulong2(0), true);
+                simdgroup_load(mB[j], smem.ab.sW + (sg_col + j * 8u) * 40u + k * 8u, 40u, ulong2(0), true);
             #pragma unroll
             for (uint i = 0; i < 2; i++)
                 #pragma unroll
@@ -256,16 +356,130 @@ kernel void zg_gemm_m3_i8_tiled(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    /* Note: first preload before k-loop was redundant if we zero acc first — fix right below by only accumulating inside k-loop! */
+
     #pragma unroll
     for (uint i = 0; i < 2; i++)
         #pragma unroll
         for (uint j = 0; j < 4; j++)
-            simdgroup_store(acc[i][j], sOut + (sg_row + i * 8u) * 64u + (sg_col + j * 8u), 64u);
+            simdgroup_store(acc[i][j], smem.sOut + (sg_row + i * 8u) * 64u + (sg_col + j * 8u), 64u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < 2048u; e += 128u) {
-        uint r = e >> 6, c = e & 63u;
-        Y[(ulong)(row0 + r) * p.N + (col0 + c)] = int32_t(rint(sOut[e]));
+
+    device int4 *Y4 = (device int4 *)Y;
+    uint n4 = p.N >> 2;
+    uint col0_4 = col0 >> 2;
+    #pragma unroll
+    for (uint e = tid; e < 512u; e += 128u) {
+        uint r = e >> 4;
+        uint c4 = e & 15u;
+        float4 fv = ((threadgroup float4 *)smem.sOut)[e];
+        Y4[(ulong)(row0 + r) * n4 + (col0_4 + c4)] = int4(rint(fv));
+    }
+}
+
+// 3C. Metal 3.1 64x64 `simdgroup_matrix<float, 8, 8>` INT8 GEMM (BM=64, BN=64, BK=32, 128 threads/TG).
+// Halves global W reads vs BM=32 for T >= 64 (1 row-tile at T=63, 7 row-tiles at T=432) in only 10 KB SRAM!
+kernel void zg_gemm_m3_i8_64x64(
+    device const int8_t   *X  [[buffer(0)]],
+    device const int8_t   *W  [[buffer(1)]],
+    device int32_t        *Y  [[buffer(2)]],
+    constant ZgGemmParams &p  [[buffer(3)]],
+    uint2 gid                 [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint sg_row = (sg_id >> 1) * 32u;
+    uint sg_col = (sg_id & 1u) * 32u;
+    uint row0 = gid.y * 64u;
+    uint col0 = gid.x * 64u;
+    if (row0 >= p.T_pad || col0 >= p.N) return;
+
+    union TgGemm64Smem {
+        struct {
+            half sX[64 * 40];
+            half sW[64 * 40];
+        } ab;
+        float sOut[32 * 64]; // staged in two 32-row halves -> keeps SRAM at 10 KB!
+    };
+    threadgroup TgGemm64Smem smem;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; i++)
+        #pragma unroll
+        for (uint j = 0; j < 4; j++)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint k4_stride_x = p.K >> 2;
+    uint k4_stride_w = p.K_stride >> 2;
+    device const char4 *X4 = (device const char4 *)X;
+    device const char4 *W4 = (device const char4 *)W;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        uint k0_4 = k0 >> 2;
+        #pragma unroll
+        for (uint e = tid; e < 512u; e += 128u) {
+            uint r = e >> 3;
+            uint c4 = e & 7u;
+            char4 vx = X4[(ulong)(row0 + r) * k4_stride_x + (k0_4 + c4)];
+            *((threadgroup half4 *)(smem.ab.sX + r * 40u + (c4 << 2))) = half4(vx);
+            char4 vw = W4[(ulong)(col0 + r) * k4_stride_w + (k0_4 + c4)];
+            *((threadgroup half4 *)(smem.ab.sW + r * 40u + (c4 << 2))) = half4(vw);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_half8x8 mA[4], mB[4];
+        #pragma unroll
+        for (uint k = 0; k < 4; k++) {
+            #pragma unroll
+            for (uint i = 0; i < 4; i++)
+                simdgroup_load(mA[i], smem.ab.sX + (sg_row + i * 8u) * 40u + k * 8u, 40u);
+            #pragma unroll
+            for (uint j = 0; j < 4; j++)
+                simdgroup_load(mB[j], smem.ab.sW + (sg_col + j * 8u) * 40u + k * 8u, 40u, ulong2(0), true);
+            #pragma unroll
+            for (uint i = 0; i < 4; i++)
+                #pragma unroll
+                for (uint j = 0; j < 4; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], mA[i], mB[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device int4 *Y4 = (device int4 *)Y;
+    uint n4 = p.N >> 2;
+    uint col0_4 = col0 >> 2;
+
+    // Stage top 32 rows (sg_id in {0, 1}), then bottom 32 rows (sg_id in {2, 3})
+    if (sg_id < 2u) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++)
+            #pragma unroll
+            for (uint j = 0; j < 4; j++)
+                simdgroup_store(acc[i][j], smem.sOut + (i * 8u) * 64u + (sg_col + j * 8u), 64u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint e = tid; e < 512u; e += 128u) {
+        uint r = e >> 4;
+        uint c4 = e & 15u;
+        float4 fv = ((threadgroup float4 *)smem.sOut)[e];
+        Y4[(ulong)(row0 + r) * n4 + (col0_4 + c4)] = int4(rint(fv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id >= 2u) {
+        #pragma unroll
+        for (uint i = 0; i < 4; i++)
+            #pragma unroll
+            for (uint j = 0; j < 4; j++)
+                simdgroup_store(acc[i][j], smem.sOut + (i * 8u) * 64u + (sg_col + j * 8u), 64u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint e = tid; e < 512u; e += 128u) {
+        uint r = e >> 4;
+        uint c4 = e & 15u;
+        float4 fv = ((threadgroup float4 *)smem.sOut)[e];
+        Y4[(ulong)(row0 + 32u + r) * n4 + (col0_4 + c4)] = int4(rint(fv));
     }
 }
 
@@ -448,7 +662,10 @@ kernel void zg_attn_flash_m4_hd64(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    bool pure_state_q = (p.state_len > 0u && t0 + uint(nt) <= p.state_len && q_doc[0] == q_doc[nt - 1] && q_doc[0] > 0 && q_cnd[0] == 0 && q_cnd[nt - 1] == 0);
+    bool pure_state_q = (p.state_len > 0u && t0 + uint(nt) <= p.state_len &&
+        q_doc[0] == q_doc[nt - 1] && q_doc[0] > 0 &&
+        q_cnd[0] == 0 && q_cnd[nt - 1] == 0 &&
+        uint(q_pos[0]) == t0 && uint(q_pos[nt - 1]) == (t0 + uint(nt - 1)));
     uint j_limit = (p.state_len > 0u && t0 + uint(nt) <= p.state_len && q_cnd[0] == 0 && q_cnd[nt - 1] == 0) ? p.state_len : p.T;
     uint j_start = (p.is_global == 0u && pure_state_q && uint(q_pos[0]) > p.window) ? ((uint(q_pos[0]) - p.window) & ~127u) : 0u;
     uint j_end   = (p.is_global == 0u && pure_state_q) ? min(j_limit, uint(q_pos[nt - 1]) + 1u + p.window) : j_limit;
@@ -644,8 +861,12 @@ kernel void zg_attn_m3_hd64(
 
     float m_i = -1.0e30f, l_i = 0.0f;
     float2 acc = float2(0.0f);
-    for (uint j = 0u; j < j_lim; j++) {
-        if (!zg_mask_ok(di, doc_ids[j], ci, cand_ids[j], pi, pos_ids[j], p.is_global, p.window, t, j)) continue;
+    uint j_beg = (p.is_global == 0u && ci == 0 && p.state_len > 0u && uint(pi) == t && t > p.window) ? (t - p.window) : 0u;
+    uint j_end_m3 = (p.is_global == 0u && ci == 0 && p.state_len > 0u && uint(pi) == t) ? min(j_lim, t + p.window + 1u) : j_lim;
+    for (uint j = j_beg; j < j_end_m3; j++) {
+        int32_t dj = doc_ids[j];
+        if (dj != di) continue;
+        if (!zg_mask_ok(di, dj, ci, cand_ids[j], pi, pos_ids[j], p.is_global, p.window, t, j)) continue;
         device const half2 *kp = (device const half2 *)(K + ((ulong)kvh * p.T_pad + j) * 64u);
         float2 kv = float2(kp[lane]);
         float sc = simd_sum(qv.x * kv.x + qv.y * kv.y);
@@ -660,8 +881,8 @@ kernel void zg_attn_m3_hd64(
     float g = float(gate_sig[(ulong)t * 12u + h]);
     float inv_l = (l_i > 0.0f) ? (g / l_i) : 0.0f;
     ulong ob = (ulong)t * 768u + h * 64u + c0;
-    O_gated[ob]      = half(acc.x * inv_l);
-    O_gated[ob + 1u] = half(acc.y * inv_l);
+    O_gated[ob]      = half(clamp(acc.x * inv_l, -65500.0f, 65500.0f));
+    O_gated[ob + 1u] = half(clamp(acc.y * inv_l, -65500.0f, 65500.0f));
 }
 
 // 6. Quantize half [T_pad, 768] -> symmetric [-127, 127] int8 [T_pad, 768] + float scale [T_pad] (for wo_i8 input).
@@ -700,41 +921,83 @@ kernel void zg_quant_h768_i8(
     }
 }
 
-// 7. Fused SwiGLU dequant from FFGU_i32 [T_pad, 2560] (`F=1280`) + dynamic symmetric [-127, 127] int8 quant -> [T_pad, 1280].
-// 256 threads/TG, F=1280 => 320 float4s (at most 2 float4s per thread in registers!).
+// 7. Fused SwiGLU dequant from MatFormer-packed FFGU_i32 [T_pad, 2*ffn_dim] + dynamic symmetric [-127, 127] int8 quant -> [T_pad, ffn_dim].
+// MatFormer layout of wffgu_i8/wffgu_sc:
+//   [0..639]    = gate[0..639],   [640..1279]  = up[0..639]   (m_g = 640 prefix -> 160 threads/TG, 0 loop, 0 idle warps!)
+//   [1280..1919]= gate[640..1279],[1920..2559] = up[640..1279](m_g = 1280 tail  -> 256 threads/TG, 320 float4s)
 kernel void zg_swiglu_i32_i8(
     device const int32_t *FFGU_i32 [[buffer(0)]],
     device const float   *X_sc     [[buffer(1)]],
-    device const float   *W_sc     [[buffer(2)]], // [2560]: wfg_sc[1280], wfu_sc[1280]
-    device int8_t        *out_i8   [[buffer(3)]], // [T_pad, 1280]
-    device float         *out_sc   [[buffer(4)]], // [T_pad]
+    device const float   *W_sc     [[buffer(2)]],
+    device int8_t        *out_i8   [[buffer(3)]],
+    device float         *out_sc   [[buffer(4)]],
     constant ZgSwigluParams &p     [[buffer(5)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_position_in_threadgroup]]
 ) {
     if (tg_id >= p.T_pad) return;
-    ulong bo = (ulong)tg_id * 1280u;
+    uint ffn_dim = p.ffn_dim;
+    uint f4 = ffn_dim >> 2; // 160 (m_g=640) or 320 (m_g=1280)
+    ulong bo = (ulong)tg_id * ffn_dim;
     if (tg_id >= p.T) {
-        for (uint i = tid; i < 320u; i += 256u) ((device char4 *)(out_i8 + bo))[i] = char4(0);
+        if (ffn_dim == 640u) {
+            if (tid < 160u) ((device char4 *)(out_i8 + bo))[tid] = char4(0);
+        } else {
+            for (uint i = tid; i < 320u; i += 256u) ((device char4 *)(out_i8 + bo))[i] = char4(0);
+        }
         if (tid == 0u) out_sc[tg_id] = 0.0f;
         return;
     }
     threadgroup float s_red[10];
-    ulong bi = (ulong)tg_id * 2560u;
+    ulong bi = (ulong)tg_id * (ffn_dim * 2u);
     float xs = X_sc[tg_id];
+    uint wid = tid >> 5, lid = tid & 31u;
+
+    if (ffn_dim == 640u) {
+        // 160 threads/TG (5 simdgroups): each thread handles EXACTLY ONE float4 in registers!
+        float4 act = float4(0.0f);
+        float local_max = 0.0f;
+        if (tid < 160u) {
+            float4 g  = float4(((device const int4 *)(FFGU_i32 + bi))[tid])        * (((device const float4 *)W_sc)[tid] * xs);
+            float4 up = float4(((device const int4 *)(FFGU_i32 + bi + 640u))[tid]) * (((device const float4 *)(W_sc + 640u))[tid] * xs);
+            act = (g / (1.0f + exp(-clamp(g, -80.0f, 80.0f)))) * up;
+            float4 av = fabs(act);
+            local_max = max(max(av.x, av.y), max(av.z, av.w));
+        }
+        float wmax = simd_max(local_max);
+        if (lid == 0u) s_red[wid] = wmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float amax = max(max(max(s_red[0], s_red[1]), max(s_red[2], s_red[3])), s_red[4]);
+            float sc = amax * (1.0f / 127.0f);
+            out_sc[tg_id] = sc;
+            s_red[8] = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 160u) {
+            float inv_sc = s_red[8];
+            ((device char4 *)(out_i8 + bo))[tid] = char4(int4(clamp(rint(act * inv_sc), -127.0f, 127.0f)));
+        }
+        return;
+    }
+
+    // Full m_g = 1280 path (256 threads/TG, 8 simdgroups):
+    // i < 160 -> gate_lo [0..639], up_lo [640..1279]
+    // i >= 160 -> gate_hi [1280..1919], up_hi [1920..2559]
     float4 rv[2];
     float local_max = 0.0f;
     uint u = 0u;
-    for (uint i = tid; i < 320u; i += 256u) {
-        float4 g = float4(((device const int4 *)(FFGU_i32 + bi))[i]) * (((device const float4 *)W_sc)[i] * xs);
-        float4 up = float4(((device const int4 *)(FFGU_i32 + bi + 1280u))[i]) * (((device const float4 *)(W_sc + 1280u))[i] * xs);
+    for (uint i = tid; i < f4; i += 256u) {
+        uint g_idx = (i < 160u) ? i : (320u + (i - 160u));
+        uint u_idx = g_idx + 160u;
+        float4 g  = float4(((device const int4 *)(FFGU_i32 + bi))[g_idx]) * (((device const float4 *)W_sc)[g_idx] * xs);
+        float4 up = float4(((device const int4 *)(FFGU_i32 + bi))[u_idx]) * (((device const float4 *)W_sc)[u_idx] * xs);
         float4 act = (g / (1.0f + exp(-clamp(g, -80.0f, 80.0f)))) * up;
         rv[u++] = act;
         float4 av = fabs(act);
         local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
     }
     float wmax = simd_max(local_max);
-    uint wid = tid >> 5, lid = tid & 31u;
     if (lid == 0u) s_red[wid] = wmax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
@@ -747,7 +1010,7 @@ kernel void zg_swiglu_i32_i8(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_sc = s_red[8];
     u = 0u;
-    for (uint i = tid; i < 320u; i += 256u) {
+    for (uint i = tid; i < f4; i += 256u) {
         ((device char4 *)(out_i8 + bo))[i] = char4(int4(clamp(rint(rv[u++] * inv_sc), -127.0f, 127.0f)));
     }
 }

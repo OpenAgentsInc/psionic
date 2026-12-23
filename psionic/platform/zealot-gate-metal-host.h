@@ -37,7 +37,24 @@ int zg_metal_bind_zq8(
     size_t errcap
 );
 
-/* Single-command-buffer 16-layer W8A8 FeZealotQ8 forward pass -> out_logits [n_tokens, 26] */
+/* Single-command-buffer 16-layer W8A8 FeZealotQ8 forward pass -> out_logits [n_tokens, 26].
+   `ffn_dim` may be 1280 (full) or 640 (MatFormer half-FFN slice, 0 extra disk/VRAM bytes). */
+int zg_metal_forward_ex(
+    ZgMetalEngine *eng,
+    const int32_t *token_ids,
+    const int32_t *doc_ids,
+    const int32_t *cand_ids,
+    const int32_t *rope_pos,
+    int n_tokens,
+    int state_len,
+    int ffn_dim,
+    float *out_logits,
+    double *out_gpu_ms,
+    char *err,
+    size_t errcap
+);
+
+/* Full-width (ffn_dim = 1280) forward pass convenience wrapper. */
 int zg_metal_forward(
     ZgMetalEngine *eng,
     const int32_t *token_ids,
