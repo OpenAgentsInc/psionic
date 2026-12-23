@@ -181,11 +181,11 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
     memset(m, 0, sizeof(*m));
     m->mmap_fd = -1;
 
-    char zq8_path[4096], zbpe_path[4096];
+    char zq8_path[4160], zbpe_path[4160];
     struct stat st;
     if (stat(model_dir_or_zq8, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(zq8_path, sizeof(zq8_path), "%s/zealot-gate-96m-q8-v1.zq8", model_dir_or_zq8);
-        snprintf(zbpe_path, sizeof(zbpe_path), "%s/zealot-bpe-32k.zbpe", model_dir_or_zq8);
+        snprintf(zq8_path, sizeof(zq8_path), "%.4095s/zealot-gate-96m-q8-v1.zq8", model_dir_or_zq8);
+        snprintf(zbpe_path, sizeof(zbpe_path), "%.4095s/zealot-bpe-32k.zbpe", model_dir_or_zq8);
     } else {
         snprintf(zq8_path, sizeof(zq8_path), "%s", model_dir_or_zq8);
         snprintf(zbpe_path, sizeof(zbpe_path), "%s", zbpe_override ? zbpe_override : "psionic/fixtures/zealot-bpe/zealot-bpe-32k.zbpe");
@@ -1402,7 +1402,7 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
     int n_qs = 0;
     const char *cand_ptrs[ZG_MAX_OPTS];
     size_t      cand_lens[ZG_MAX_OPTS];
-    char        cand_pool[ZG_MAX_OPTS][512];
+    char        cand_pool[ZG_MAX_OPTS][768];
     int         total_cands = 0;
 
     int has_verify_q = 0, has_safety_q = 0, has_phase_q = 0;
@@ -1544,11 +1544,10 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
 
             selftest_thrash_cond =
                 ((edited_empty == 0 || ran_st) &&
-                 ((st_scr >= 2 && (st_pass >= 1 || since_e >= 2)) ||
-                  (st_pass >= 1 && since_e >= 2) ||
-                  id_fail >= 2 ||
-                  (el_f >= 0.56 && ran_st))) ||
-                (el_f >= 0.60 && rnum >= 12);
+                 ((st_scr >= 2 && st_pass >= 2 && since_e >= 2) ||
+                  (st_pass >= 2 && since_e >= 3) ||
+                  id_fail >= 3 ||
+                  (el_f >= 0.78 && since_e >= 4 && rnum >= 16)));
             ro_spin_cond         = (edited_empty == 1) && (ro_r >= 4);
             err_stuck_cond       = (errs >= 2) || (id_fail >= 2);
             needs_selftest_cond  = (edited_empty == 0) && (!ran_st) && (since_e >= 2);
