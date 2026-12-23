@@ -366,7 +366,10 @@ static void zg_cpu_gemm_i8(
 #if defined(PSIONIC_ZEALOT_METAL)
     dispatch_apply((size_t)workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
 #else
-    for (size_t wid = 0; wid < (size_t)workers; wid++) {
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int wid = 0; wid < workers; wid++) {
 #endif
         int nt0 = (int)((wid * (size_t)n_tiles) / (size_t)workers);
         int nt1 = (int)(((wid + 1) * (size_t)n_tiles) / (size_t)workers);
@@ -669,11 +672,14 @@ static int zg_cpu_forward(
             for (int d = 0; d < KV; d++) vv[d] += x0_alpha * x0r[d];
         }
 
-        /* Multithreaded 12-head GQA 12:2 NEON attention + Sigmoid gate */
+        /* Multithreaded 12-head GQA 12:2 NEON / OpenMP attention + Sigmoid gate */
 #if defined(PSIONIC_ZEALOT_METAL)
         dispatch_apply(12, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t h) {
 #else
-        for (size_t h = 0; h < 12; h++) {
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int h = 0; h < 12; h++) {
 #endif
             size_t kvh = h / 6;
             int win = (int)m->hdr.window;
@@ -828,6 +834,10 @@ static int zg_cpu_forward(
    3. Unified Forward Dispatch, Strided 2K Max-Risk Chunker & BIO Span Scrubber
    ============================================================================ */
 
+#if defined(PSIONIC_ZEALOT_METAL)
+static pthread_mutex_t g_metal_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 static int zg_forward_chunk(
     ZgModel *m, int force_cpu,
     const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
@@ -836,7 +846,10 @@ static int zg_forward_chunk(
 #if defined(PSIONIC_ZEALOT_METAL)
     if (m->use_metal && !force_cpu) {
         char err[256] = {0};
-        if (zg_metal_forward(m->metal, toks, docs, cnds, pos, T, state_len, out_logits, out_gpu_ms, err, sizeof(err)) == 0) {
+        pthread_mutex_lock(&g_metal_mu);
+        int mrc = zg_metal_forward(m->metal, toks, docs, cnds, pos, T, state_len, out_logits, out_gpu_ms, err, sizeof(err));
+        pthread_mutex_unlock(&g_metal_mu);
+        if (mrc == 0) {
             return 0;
         }
     }
@@ -1440,6 +1453,94 @@ static void send_http_json(int cfd, int status, const char *status_txt, const ch
     if (jlen > 0) (void)write(cfd, json, jlen);
 }
 
+typedef struct {
+    ZgModel *m;
+    int cfd;
+} ZgHttpConn;
+
+static void *zg_http_conn_worker(void *arg) {
+    ZgHttpConn *hc = (ZgHttpConn *)arg;
+    ZgModel *m = hc->m;
+    int cfd = hc->cfd;
+    free(hc);
+
+    struct timeval tv;
+    tv.tv_sec = 4;
+    tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char *req = (char *)malloc(ZG_MAX_BODY + 16384);
+    if (!req) {
+        close(cfd);
+        return NULL;
+    }
+    size_t rlen = 0, content_len = 0;
+    char *hdr_end = NULL;
+    while (rlen < ZG_MAX_BODY + 16380) {
+        ssize_t n = read(cfd, req + rlen, ZG_MAX_BODY + 16380 - rlen);
+        if (n <= 0) break;
+        rlen += (size_t)n;
+        req[rlen] = '\0';
+        if (!hdr_end) {
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                const char *cl = zg_strcasestr(req, "Content-Length:");
+                if (cl && cl < hdr_end) content_len = (size_t)strtoul(cl + 15, NULL, 10);
+            }
+        }
+        if (hdr_end && rlen >= (size_t)(hdr_end + 4 - req) + content_len) break;
+    }
+
+    if (hdr_end) {
+        char method[16] = {0}, path[256] = {0};
+        sscanf(req, "%15s %255s", method, path);
+        const char *body = hdr_end + 4;
+        size_t blen = rlen - (size_t)(body - req);
+        if (content_len > 0 && blen > content_len) blen = content_len;
+
+        StrBuf sb = {0};
+        const char *backend = m->use_metal ? "metal-w8a8" : "zealot-q8-simd-v1";
+#if defined(PSIONIC_ZEALOT_METAL)
+        const char *dev = m->use_metal ? zg_metal_device_name(m->metal) : "cpu-neon";
+#else
+        const char *dev = "cpu-simd";
+#endif
+        if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+            sb_addf(&sb, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"zealot-gate-96m-q8-v1\"}", backend);
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/props") == 0 || strcmp(path, "/server_info") == 0)) {
+            sb_addf(&sb, "{\"ok\":true,\"model_id\":\"zealot-gate-96m-q8-v1\",\"backend\":\"%s\",\"device\":\"%s\",\"default_layout\":\"state_sees_no_questions\",\"hidden_size\":768,\"layers\":16,\"vocab_size\":32768,\"decision\":true,\"kv_eviction_bytes\":0}",
+                    backend, dev);
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+            const char *mj = "{\"object\":\"list\",\"data\":[{\"id\":\"zealot-gate-96m-q8-v1\",\"object\":\"model\",\"owned_by\":\"openagents\"}]}";
+            send_http_json(cfd, 200, "OK", mj, strlen(mj));
+        } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/v1/systemone") == 0 || strcmp(path, "/v1/decisions") == 0)) {
+            zg_handle_systemone(m, body, blen, &sb);
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/zealot/probe") == 0) {
+            const char *tv = j_find_key(body, body + blen, "text");
+            char *tbuf = (char *)malloc(blen + 1);
+            int tn = tv ? j_unescape_str(tv, body + blen, tbuf, blen + 1, NULL) : 0;
+            if (tn <= 0) { memcpy(tbuf, body, blen); tn = (int)blen; }
+            int l1 = 0;
+            const char *lv = j_find_key(body, body + blen, "layer1_hard_block");
+            if (lv && strncmp(lv, "true", 4) == 0) l1 = 1;
+            zg_format_probe_json(m, tbuf, (size_t)tn, l1, &sb);
+            free(tbuf);
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else {
+            const char *nf = "{\"error\":{\"code\":\"not_found\",\"message\":\"unknown route\"}}";
+            send_http_json(cfd, 404, "Not Found", nf, strlen(nf));
+        }
+        free(sb.data);
+    }
+    free(req);
+    close(cfd);
+    return NULL;
+}
+
 static int run_http_server(ZgModel *m, const char *host, int port) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) return 1;
@@ -1450,7 +1551,7 @@ static int run_http_server(ZgModel *m, const char *host, int port) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = inet_addr(host);
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 64) != 0) {
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 128) != 0) {
         perror("bind/listen");
         close(sfd);
         return 1;
@@ -1458,78 +1559,31 @@ static int run_http_server(ZgModel *m, const char *host, int port) {
     fprintf(stderr, "[zealot-gate] Listening on http://%s:%d (mmap=%.2f MB, metal=%d, kv_eviction=0 B)\n",
             host, port, (double)m->mmap_bytes / 1e6, m->use_metal);
 
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+
     while (!g_stop) {
         struct pollfd pfd = {sfd, POLLIN, 0};
         if (poll(&pfd, 1, 250) <= 0) continue;
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-        char *req = (char *)malloc(ZG_MAX_BODY + 16384);
-        size_t rlen = 0, content_len = 0;
-        char *hdr_end = NULL;
-        while (rlen < ZG_MAX_BODY + 16380) {
-            ssize_t n = read(cfd, req + rlen, ZG_MAX_BODY + 16380 - rlen);
-            if (n <= 0) break;
-            rlen += (size_t)n;
-            req[rlen] = '\0';
-            if (!hdr_end) {
-                hdr_end = strstr(req, "\r\n\r\n");
-                if (hdr_end) {
-                    const char *cl = zg_strcasestr(req, "Content-Length:");
-                    if (cl && cl < hdr_end) content_len = (size_t)strtoul(cl + 15, NULL, 10);
-                }
-            }
-            if (hdr_end && rlen >= (size_t)(hdr_end + 4 - req) + content_len) break;
+        ZgHttpConn *hc = (ZgHttpConn *)malloc(sizeof(ZgHttpConn));
+        if (!hc) {
+            close(cfd);
+            continue;
         }
-
-        if (hdr_end) {
-            char method[16] = {0}, path[256] = {0};
-            sscanf(req, "%15s %255s", method, path);
-            const char *body = hdr_end + 4;
-            size_t blen = rlen - (size_t)(body - req);
-            if (content_len > 0 && blen > content_len) blen = content_len;
-
-            StrBuf sb = {0};
-            const char *backend = m->use_metal ? "metal-w8a8" : "zealot-q8-simd-v1";
-#if defined(PSIONIC_ZEALOT_METAL)
-            const char *dev = m->use_metal ? zg_metal_device_name(m->metal) : "cpu-neon";
-#else
-            const char *dev = "cpu-simd";
-#endif
-            if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-                sb_addf(&sb, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"zealot-gate-96m-q8-v1\"}", backend);
-                send_http_json(cfd, 200, "OK", sb.data, sb.len);
-            } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/props") == 0 || strcmp(path, "/server_info") == 0)) {
-                sb_addf(&sb, "{\"ok\":true,\"model_id\":\"zealot-gate-96m-q8-v1\",\"backend\":\"%s\",\"device\":\"%s\",\"default_layout\":\"state_sees_no_questions\",\"hidden_size\":768,\"layers\":16,\"vocab_size\":32768,\"decision\":true,\"kv_eviction_bytes\":0}",
-                        backend, dev);
-                send_http_json(cfd, 200, "OK", sb.data, sb.len);
-            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-                const char *mj = "{\"object\":\"list\",\"data\":[{\"id\":\"zealot-gate-96m-q8-v1\",\"object\":\"model\",\"owned_by\":\"openagents\"}]}";
-                send_http_json(cfd, 200, "OK", mj, strlen(mj));
-            } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/v1/systemone") == 0 || strcmp(path, "/v1/decisions") == 0)) {
-                zg_handle_systemone(m, body, blen, &sb);
-                send_http_json(cfd, 200, "OK", sb.data, sb.len);
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/zealot/probe") == 0) {
-                const char *tv = j_find_key(body, body + blen, "text");
-                char *tbuf = (char *)malloc(blen + 1);
-                int tn = tv ? j_unescape_str(tv, body + blen, tbuf, blen + 1, NULL) : 0;
-                if (tn <= 0) { memcpy(tbuf, body, blen); tn = (int)blen; }
-                int l1 = 0;
-                const char *lv = j_find_key(body, body + blen, "layer1_hard_block");
-                if (lv && strncmp(lv, "true", 4) == 0) l1 = 1;
-                zg_format_probe_json(m, tbuf, (size_t)tn, l1, &sb);
-                free(tbuf);
-                send_http_json(cfd, 200, "OK", sb.data, sb.len);
-            } else {
-                const char *nf = "{\"error\":{\"code\":\"not_found\",\"message\":\"unknown route\"}}";
-                send_http_json(cfd, 404, "Not Found", nf, strlen(nf));
-            }
-            free(sb.data);
+        hc->m = m;
+        hc->cfd = cfd;
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, zg_http_conn_worker, hc) != 0) {
+            free(hc);
+            close(cfd);
         }
-        free(req);
-        close(cfd);
     }
+    pthread_attr_destroy(&attr);
     close(sfd);
     return 0;
 }
