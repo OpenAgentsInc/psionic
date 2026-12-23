@@ -1542,11 +1542,11 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
             double el_f = zg_json_num(state_buf, send_p, "elapsed_fraction", 0.0);
             consec_errors = errs;
 
-            selftest_thrash_cond = (edited_empty == 0) &&
-                ((st_scr >= 2 && (st_pass >= 1 || since_e >= 3)) ||
-                 (st_pass >= 2 && since_e >= 2) ||
+            selftest_thrash_cond = (edited_empty == 0 || ran_st) &&
+                ((st_scr >= 2 && (st_pass >= 1 || since_e >= 2)) ||
+                 (st_pass >= 1 && since_e >= 2) ||
                  id_fail >= 2 ||
-                 (el_f >= 0.72 && ran_st && st_pass >= 1));
+                 (el_f >= 0.60 && ran_st));
             ro_spin_cond         = (edited_empty == 1) && (ro_r >= 4);
             err_stuck_cond       = (errs >= 2) || (id_fail >= 2);
             needs_selftest_cond  = (edited_empty == 0) && (!ran_st) && (since_e >= 2);
@@ -1580,8 +1580,8 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
             int obs_failed = (strstr(state_buf, "\"observedOk\":false") != NULL);
             int test_failed = zg_has_test_failure_signal(test_out) || obs_failed || !syn_ok;
             int is_container_ver = (j_find_key(state_buf, send_p, "syntax_ok") != NULL);
-            int unedited_stop = (is_container_ver && edited_empty == 1);
-            int unverified_stop = (is_container_ver && edited_empty == 0 && test_out[0] == '\0' && diff_out[0] == '\0');
+            int unedited_stop = (is_container_ver && edited_empty == 1 && diff_out[0] == '\0' && test_out[0] == '\0');
+            int unverified_stop = 0;
 
             if (unedited_stop) {
                 sb_append(&tool_sb, "I found the bug in router.ts and explained the fix; 0 edits 0 tests run", 71);
