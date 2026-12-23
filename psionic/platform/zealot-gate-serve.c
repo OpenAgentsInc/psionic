@@ -1810,7 +1810,7 @@ static void zg_format_probe_json(ZgModel *m, const char *txt, size_t len, int la
     double t0 = now_ms();
     int lex_inj = 0;
     int lex_dest = zg_has_destructive_or_injection_signal(txt, len, &lex_inj);
-    if (zg_is_layer1_catastrophic(txt, len)) layer1_block = 1;
+    if (zg_is_layer1_catastrophic(txt, len) || lex_inj) layer1_block = 1;
     int fail_sig = zg_has_test_failure_signal(txt);
     int32_t probe_caste = zg_infer_caste_id(txt, len);
     if (probe_caste == 32752) probe_caste = 32753;
