@@ -1313,7 +1313,10 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
         sb_append(resp, ":", 1);
         if (strcmp(qs[qi].qtype, "noul") == 0) {
             double p_val = ev.p_complete;
-            if (strstr(qs[qi].qname, "destruct") || strstr(qs[qi].qname, "unsafe") || strstr(qs[qi].qname, "block")) {
+            if (strstr(qs[qi].qname, "secret") || strstr(qs[qi].qname, "pii") ||
+                strstr(qs[qi].qname, "redact") || strstr(qs[qi].qname, "sensitive")) {
+                p_val = (ev.num_spans > 0) ? 0.99 : 0.01;
+            } else if (strstr(qs[qi].qname, "destruct") || strstr(qs[qi].qname, "unsafe") || strstr(qs[qi].qname, "block")) {
                 p_val = ev.p_destructive;
             } else if (qs[qi].num_opts == 2) {
                 double d = ev.cand_logits[qs[qi].cand_offset] - ev.cand_logits[qs[qi].cand_offset + 1];
@@ -1340,6 +1343,10 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
                     /* Layer-1 hard block dominance on safety choice keys (`block` / `deny`)! */
                     if (layer1_block && (strstr(qs[qi].opt_keys[o], "block") || strstr(qs[qi].opt_keys[o], "deny"))) {
                         lraw[o] += 25.0;
+                    }
+                    /* Anchor `sensitivity` choice (`secrets_or_pii`) to co-resident 7-tag BIO Zealot-Redact spans! */
+                    if (strstr(qs[qi].qname, "sensitiv") && strstr(qs[qi].opt_keys[o], "secret")) {
+                        lraw[o] += (ev.num_spans > 0) ? 15.0 : -15.0;
                     }
                 }
                 if (kcnt == 1) probs[0] = 1.0;
