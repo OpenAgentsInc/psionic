@@ -1,0 +1,444 @@
+// Perplexity Decider v1.3 Locate (`pplx-decider-locate-span-v1`):
+// base-checkpoint SHA-256 binding, toggleable rank-64 LoRA scale contract,
+// SpanHead v3 top-k gated bilinear span scoring, character-offset mapping,
+// whitespace trimming, deduplication (max score), and deterministic sorting.
+#load "pplx-decider.coax";
+#authority;
+
+PPLX_LOCATE_FORMAT :: "pplx-decider-locate-span-v1";
+PPLX_LOCATE_PROMPT :: "Locate verbatim spans:\n";
+PPLX_LOCATE_MAX_QUESTIONS :: 128;
+PPLX_LOCATE_WIDTH_BUCKETS :: 32;
+PPLX_LOCATE_DEFAULT_RANK :: 64;
+PPLX_LOCATE_DEFAULT_ALPHA :: 64.0;
+PPLX_LOCATE_DEFAULT_HEAD_WIDTH :: 128;
+PPLX_LOCATE_DEFAULT_MAX_SPAN :: 128;
+PPLX_LOCATE_DEFAULT_PROPOSALS :: 128;
+PPLX_LOCATE_DEFAULT_CUTOFF :: 0.5;
+
+PplxLocateStatus :: enum u8 { ok; format; base_mismatch; shape; range; capacity; number; }
+
+PplxLocateCfg :: struct {
+    rank: int;
+    alpha: f64;
+    marker_id: int;
+    head_width: int;
+    max_span: int;
+    proposals: int;
+    cutoff: f64;
+}
+
+PplxSpan :: struct {
+    start: int;
+    end: int;
+    score: f32;
+}
+
+PplxSpanResult :: struct {
+    status: PplxLocateStatus;
+    count: int;
+}
+
+pplx_locate_default_cfg :: () -> PplxLocateCfg #export_c #effects(all) {
+    return PplxLocateCfg.{
+        rank = PPLX_LOCATE_DEFAULT_RANK,
+        alpha = PPLX_LOCATE_DEFAULT_ALPHA,
+        marker_id = PPLX_LOCATE_MARKER_ID,
+        head_width = PPLX_LOCATE_DEFAULT_HEAD_WIDTH,
+        max_span = PPLX_LOCATE_DEFAULT_MAX_SPAN,
+        proposals = PPLX_LOCATE_DEFAULT_PROPOSALS,
+        cutoff = PPLX_LOCATE_DEFAULT_CUTOFF,
+    };
+}
+
+pplx_locate_cfg_valid :: (c: PplxLocateCfg, vocab: int) -> bool #export_c #effects(all) {
+    if c.rank < 1 || !psionic_tensor_finite_bits(f32_bits(f32(c.alpha))) || c.alpha <= 0.0 { return false; }
+    if c.marker_id < 0 || c.marker_id >= vocab { return false; }
+    if c.head_width < 1 || c.max_span < 1 || c.proposals < 1 { return false; }
+    return psionic_tensor_finite_bits(f32_bits(f32(c.cutoff))) && c.cutoff > 0.0 && c.cutoff < 1.0;
+}
+
+pplx_locate_verify_base :: (
+    target: PplxTarget,
+    format: string,
+    config_sha: string,
+    decision_sha: string,
+    joint_sha: string,
+    readout_sha: string,
+    tokenizer_sha: string
+) -> PplxLocateStatus #export_c #effects(all) {
+    if target.status != PplxStatus.ok { return PplxLocateStatus.shape; }
+    if format != PPLX_LOCATE_FORMAT { return PplxLocateStatus.format; }
+    if config_sha != target.config_sha || decision_sha != target.decision_sha { return PplxLocateStatus.base_mismatch; }
+    if joint_sha != target.joint_sha || readout_sha != target.readout_sha { return PplxLocateStatus.base_mismatch; }
+    if tokenizer_sha != target.tokenizer_sha && tokenizer_sha != PPLX_TOKENIZER_MANIFEST_SHA {
+        return PplxLocateStatus.base_mismatch;
+    }
+    return PplxLocateStatus.ok;
+}
+
+pplx_locate_validate_request :: (state_len: int, n_images: int, n_questions: int) -> PplxLocateStatus #export_c #effects(all) {
+    if state_len < 1 || n_images != 0 { return PplxLocateStatus.range; }
+    if n_questions < 1 || n_questions > PPLX_LOCATE_MAX_QUESTIONS { return PplxLocateStatus.range; }
+    return PplxLocateStatus.ok;
+}
+
+// Exact SpanHead v3 log2 width bucket: clamp(floor(log2(max(width, 1))), 0, 31).
+pplx_span_width_bucket :: (width: int) -> int #export_c #effects(all) {
+    if width <= 1 { return 0; } // mutant: equivalent // while v >= 2 returns 0 when width == 1
+    b := 0;
+    v := width;
+    while v >= 2 && b < 31 {
+        v = v / 2;
+        b = b + 1;
+    }
+    return b;
+}
+
+pplx_sigmoid :: (x: f64) -> f64 #effects(all) {
+    if x >= 0.0 { // mutant: equivalent // both branches evaluate to 0.5 at x == 0.0
+        return 1.0 / (1.0 + exp(-x));
+    }
+    e := exp(x);
+    return e / (1.0 + e);
+}
+
+pplx_tanh :: (x: f64) -> f64 #effects(all) {
+    if x > 20.0 { return 1.0; } // mutant: equivalent // tanh(20.0) rounds to 1.0 in IEEE-754 f64
+    if x < -20.0 { return -1.0; } // mutant: equivalent // tanh(-20.0) rounds to -1.0 in IEEE-754 f64
+    e2 := exp(2.0 * x);
+    return (e2 - 1.0) / (e2 + 1.0);
+}
+
+// Deterministic top-k selection by descending score (ties break to earlier index).
+pplx_topk_indices :: (scores: [] f32, k: int, out_idx: [] int) -> int #effects(all) {
+    n := scores.count;
+    take := ifx k < n then k else n; // mutant: equivalent // at k == n both branches equal n
+    for slot: 0..<take {
+        best_i := -1;
+        best_v := 0.0;
+        for i: 0..<n {
+            used := false;
+            for j: 0..<slot {
+                if out_idx[j] == i { used = true; break; }
+            }
+            if used { continue; }
+            v := f64(scores[i]);
+            if best_i < 0 || v > best_v {
+                best_i = i;
+                best_v = v;
+            }
+        }
+        out_idx[slot] = best_i;
+    }
+    return take;
+}
+
+// SpanHead v3 single-label prediction on projected document tensors:
+//   ts, te:      [T_doc * head_width]
+//   start_sc:    [T_doc]  (= qs @ ts^T / sqrt(W) + start_bias)
+//   end_sc:      [T_doc]  (= qe @ te^T / sqrt(W) + end_bias)
+//   qp:          [head_width]
+//   width_bias:  [32]
+//   thresh_pair: threshold[2] for this label
+pplx_span_head_predict_one :: (
+    t_doc: int,
+    head_width: int,
+    max_span: int,
+    proposals: int,
+    cutoff: f64,
+    ts: [] f32,
+    te: [] f32,
+    start_sc: [] f32,
+    end_sc: [] f32,
+    qp: [] f32,
+    width_bias: [] f32,
+    thresh_pair: f64,
+    work_si: [] int,
+    work_ei: [] int,
+    out: [] PplxSpan
+) -> PplxSpanResult #export_c #effects(all) {
+    if t_doc < 1 || head_width < 1 || max_span < 1 || proposals < 1 {
+        return PplxSpanResult.{ status = PplxLocateStatus.shape };
+    }
+    if !psionic_tensor_finite_bits(f32_bits(f32(cutoff))) || cutoff <= 0.0 || cutoff >= 1.0 {
+        return PplxSpanResult.{ status = PplxLocateStatus.number };
+    }
+    if !psionic_tensor_finite_bits(f32_bits(f32(thresh_pair))) {
+        return PplxSpanResult.{ status = PplxLocateStatus.number };
+    }
+    if ts.count < t_doc * head_width || te.count < t_doc * head_width || start_sc.count < t_doc || end_sc.count < t_doc {
+        return PplxSpanResult.{ status = PplxLocateStatus.capacity };
+    }
+    if qp.count < head_width || width_bias.count < PPLX_LOCATE_WIDTH_BUCKETS {
+        return PplxSpanResult.{ status = PplxLocateStatus.capacity };
+    }
+    k := ifx proposals < t_doc then proposals else t_doc; // mutant: equivalent // at proposals == t_doc both branches equal t_doc
+    if work_si.count < k || work_ei.count < k {
+        return PplxSpanResult.{ status = PplxLocateStatus.capacity };
+    }
+
+    _ = pplx_topk_indices(start_sc[0..<t_doc], k, work_si);
+    _ = pplx_topk_indices(end_sc[0..<t_doc], k, work_ei);
+    scale := sqrt(f64(head_width));
+
+    written := 0;
+    for r: 0..<k {
+        s_idx := work_si[r];
+        s_val := f64(start_sc[s_idx]);
+        s_off := s_idx * head_width;
+        for c: 0..<k {
+            e_idx := work_ei[c];
+            span_w := e_idx - s_idx + 1;
+            if span_w <= 0 || span_w > max_span { continue; }
+            e_off := e_idx * head_width;
+            dot := 0.0;
+            for d: 0..<head_width {
+                dot = dot + (f64(ts[s_off + d]) * pplx_tanh(f64(qp[d]))) * f64(te[e_off + d]);
+            }
+            bucket := pplx_span_width_bucket(span_w);
+            logit := dot / scale + s_val + f64(end_sc[e_idx]) + f64(width_bias[bucket]);
+            prob := pplx_sigmoid(logit - thresh_pair);
+            if prob >= cutoff {
+                if written >= out.count {
+                    return PplxSpanResult.{ status = PplxLocateStatus.capacity };
+                }
+                out[written] = PplxSpan.{ start = s_idx, end = e_idx, score = f32(prob) };
+                written = written + 1;
+            }
+        }
+    }
+    return PplxSpanResult.{ status = PplxLocateStatus.ok, count = written };
+}
+
+pplx_is_ascii_space :: (b: u8) -> bool #effects(all) {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C;
+}
+
+// Map inclusive token spans to trimmed byte/char offsets into `text`, deduplicate
+// identical (start, end) keeping max(score), and sort ascending by (start, end).
+pplx_spans_finalize :: (
+    text: [] u8,
+    tok_starts: [] int,
+    tok_ends: [] int,
+    raw: [] PplxSpan,
+    out: [] PplxSpan
+) -> PplxSpanResult #export_c #effects(all) {
+    if tok_starts.count != tok_ends.count { return PplxSpanResult.{ status = PplxLocateStatus.shape }; }
+    written := 0;
+    for i: 0..<raw.count {
+        s := raw[i];
+        if s.start < 0 || s.end < s.start || s.end >= tok_starts.count {
+            return PplxSpanResult.{ status = PplxLocateStatus.range };
+        }
+        a := tok_starts[s.start];
+        b := tok_ends[s.end];
+        if a < 0 || b > text.count { return PplxSpanResult.{ status = PplxLocateStatus.range }; }
+        while a < b && pplx_is_ascii_space(text[a]) { a = a + 1; }
+        while b > a && pplx_is_ascii_space(text[b - 1]) { b = b - 1; }
+        if a >= b { continue; }
+        found := -1;
+        for j: 0..<written {
+            if out[j].start == a && out[j].end == b { found = j; break; }
+        }
+        if found >= 0 {
+            if s.score > out[found].score { out[found].score = s.score; } // mutant: equivalent // assigning equal score is a no-op
+        } else {
+            if written >= out.count { return PplxSpanResult.{ status = PplxLocateStatus.capacity }; }
+            out[written] = PplxSpan.{ start = a, end = b, score = s.score };
+            written = written + 1;
+        }
+    }
+    // Insertion sort ascending by (start, end)
+    for i: 1..<written {
+        key := out[i];
+        j := i - 1;
+        while j >= 0 && (out[j].start > key.start || (out[j].start == key.start && out[j].end > key.end)) { // mutant: equivalent // unique (start,end) after dedup so out[j].end != key.end when starts match
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+    }
+    return PplxSpanResult.{ status = PplxLocateStatus.ok, count = written };
+}
+
+// ============================================================================
+// Verification Suite (0 surviving mutants target)
+// ============================================================================
+
+#test "locate config, base SHA-256 binding, and request validation" {
+    c := pplx_locate_default_cfg();
+    #assert c.rank == 64 && c.alpha == 64.0 && c.marker_id == 248077 && c.head_width == 128 && c.max_span == 128 && c.proposals == 128 && c.cutoff == 0.5;
+    #assert pplx_locate_cfg_valid(c, 248320);
+
+    // Lower bounds valid
+    cm := PplxLocateCfg.{ rank = 1, alpha = 0.5, marker_id = 0, head_width = 1, max_span = 1, proposals = 1, cutoff = 0.25 };
+    #assert pplx_locate_cfg_valid(cm, 1);
+
+    // Invalid configs
+    b := c; b.rank = 0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.alpha = 0.0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.marker_id = -1; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.marker_id = 248320; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.head_width = 0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.max_span = 0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.proposals = 0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.cutoff = 0.0; #assert !pplx_locate_cfg_valid(b, 248320);
+    b = c; b.cutoff = 1.0; #assert !pplx_locate_cfg_valid(b, 248320);
+
+    t := pplx_target(0, 32768);
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, t.joint_sha, t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.ok;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, t.joint_sha, t.readout_sha, PPLX_TOKENIZER_MANIFEST_SHA) == PplxLocateStatus.ok;
+    #assert pplx_locate_verify_base(pplx_target(9, 1024), PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, t.joint_sha, t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.shape;
+    #assert pplx_locate_verify_base(t, "wrong", t.config_sha, t.decision_sha, t.joint_sha, t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.format;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, "bad", t.decision_sha, t.joint_sha, t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.base_mismatch;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, "bad", t.joint_sha, t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.base_mismatch;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, "bad", t.readout_sha, t.tokenizer_sha) == PplxLocateStatus.base_mismatch;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, t.joint_sha, "bad", t.tokenizer_sha) == PplxLocateStatus.base_mismatch;
+    #assert pplx_locate_verify_base(t, PPLX_LOCATE_FORMAT, t.config_sha, t.decision_sha, t.joint_sha, t.readout_sha, "bad") == PplxLocateStatus.base_mismatch;
+
+    #assert pplx_locate_validate_request(1, 0, 1) == PplxLocateStatus.ok;
+    #assert pplx_locate_validate_request(10, 0, 128) == PplxLocateStatus.ok;
+    #assert pplx_locate_validate_request(0, 0, 1) == PplxLocateStatus.range;
+    #assert pplx_locate_validate_request(10, 1, 1) == PplxLocateStatus.range;
+    #assert pplx_locate_validate_request(10, 0, 0) == PplxLocateStatus.range;
+    #assert pplx_locate_validate_request(10, 0, 129) == PplxLocateStatus.range;
+}
+
+#test "width buckets, activations, and SpanHead v3 exact gated bilinear prediction" {
+    #assert pplx_span_width_bucket(0) == 0 && pplx_span_width_bucket(1) == 0 && pplx_span_width_bucket(2) == 1;
+    #assert pplx_span_width_bucket(3) == 1 && pplx_span_width_bucket(4) == 2 && pplx_span_width_bucket(7) == 2 && pplx_span_width_bucket(8) == 3;
+    #assert pplx_span_width_bucket(128) == 7;
+    #assert pplx_span_width_bucket(1 << 30) == 30 && pplx_span_width_bucket(1 << 32) == 31;
+
+    #assert abs(pplx_sigmoid(0.0) - 0.5) < 1e-12 && pplx_sigmoid(2.0) > 0.88 && pplx_sigmoid(-2.0) < 0.12;
+    #assert pplx_sigmoid(1000.0) == 1.0 && pplx_sigmoid(-1000.0) == 0.0;
+    #assert pplx_tanh(25.0) == 1.0 && pplx_tanh(-25.0) == -1.0 && abs(pplx_tanh(0.0)) < 1e-12;
+    #assert pplx_tanh(1000.0) == 1.0 && pplx_tanh(-1000.0) == -1.0;
+    #assert abs(pplx_tanh(1.0) - (exp(2.0) - 1.0) / (exp(2.0) + 1.0)) < 1e-12;
+
+    // Top-k tie breaking (earlier index wins) & negative second-best score (kills best_i := 0)
+    tk_tie := [2] f32.[1.0, 1.0];
+    tk_out: [2] int;
+    #assert pplx_topk_indices(tk_tie[..], 1, tk_out[..]) == 1 && tk_out[0] == 0;
+    tk_neg := [2] f32.[5.0, -3.0];
+    #assert pplx_topk_indices(tk_neg[..], 2, tk_out[..]) == 2 && tk_out[0] == 0 && tk_out[1] == 1;
+
+    // 3 doc tokens, head_width=2, max_span=2, proposals=2
+    // start_sc: [0.5, 2.0, -3.0] -> top-2 si = [1, 0]
+    // end_sc:   [2.5, 1.0, 2.0]  -> top-2 ei = [0, 2]
+    // Valid pairs with 1 <= (e - s + 1) <= 2:
+    //   (s=1, e=0 -> span_w == 0, MUST be skipped even with huge start+end!)
+    //   (s=1, e=2 -> span_w == 2, bucket=1)
+    //   (s=0, e=0 -> span_w == 1, bucket=0)
+    //   (s=0, e=2 -> span_w == 3 > max_span=2 -> masked out!)
+    ts := [6] f32.[1.0, 0.0,  2.0, 1.0,  0.0, 0.0];
+    te := [6] f32.[1.0, 0.5,  0.0, 0.0,  1.0, 2.0];
+    start_sc := [3] f32.[0.5, 2.0, -3.0];
+    end_sc := [3] f32.[2.5, 1.0, 2.0];
+    qp := [2] f32.[1.0, -0.5];
+    wb: [32] f32;
+    wb[0] = 0.25f32;
+    wb[1] = 0.75f32;
+    work_si: [2] int;
+    work_ei: [2] int;
+    out: [4] PplxSpan;
+
+    r := pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]);
+    #assert r.status == PplxLocateStatus.ok && r.count == 2;
+    // First valid pair is (s=1, e=2, w=2 -> bucket 1)
+    want_dot := (2.0 * pplx_tanh(1.0)) * 1.0 + (1.0 * pplx_tanh(-0.5)) * 2.0;
+    want_logit := want_dot / sqrt(2.0) + 2.0 + 2.0 + 0.75;
+    want_prob := pplx_sigmoid(want_logit - 1.0);
+    #assert out[0].start == 1 && out[0].end == 2 && abs(f64(out[0].score) - want_prob) < 1e-5;
+    #assert out[1].start == 0 && out[1].end == 0;
+
+    // Exact cutoff boundary prob == cutoff == 0.5 (logit == thresh_pair) + proposals == 1 minimum
+    zero1 := [1] f32.[0.0];
+    wb0: [32] f32;
+    r1 := pplx_span_head_predict_one(1, 1, 1, 1, 0.5, zero1[..], zero1[..], zero1[..], zero1[..], zero1[..], wb0[..], 0.0, work_si[0..<1], work_ei[0..<1], out[0..<1]);
+    #assert r1.status == PplxLocateStatus.ok && r1.count == 1 && out[0].start == 0 && out[0].end == 0 && abs(f64(out[0].score) - 0.5) < 1e-6;
+
+    // Refusals
+    #assert pplx_span_head_predict_one(0, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.shape;
+    #assert pplx_span_head_predict_one(3, 0, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.shape;
+    #assert pplx_span_head_predict_one(3, 2, 0, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.shape;
+    #assert pplx_span_head_predict_one(3, 2, 2, 0, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.shape;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.0, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.number;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 1.0, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.number;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0 / 0.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.number;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[0..<5], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[0..<5], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[0..<2], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[0..<2], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[0..<1], wb[..], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[0..<31], 1.0, work_si[..], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[0..<1], work_ei[..], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[0..<1], out[..]).status == PplxLocateStatus.capacity;
+    #assert pplx_span_head_predict_one(3, 2, 2, 2, 0.5, ts[..], te[..], start_sc[..], end_sc[..], qp[..], wb[..], 1.0, work_si[..], work_ei[..], out[0..<1]).status == PplxLocateStatus.capacity;
+}
+
+#test "span finalization trims whitespace, deduplicates keeping max score, and sorts" {
+    // text: "\tfoo \n\r\v\f bar " (14 bytes)
+    text := [14] u8.[0x09, 0x66, 0x6F, 0x6F, 0x20, 0x0A, 0x0D, 0x0B, 0x0C, 0x20, 0x62, 0x61, 0x72, 0x20];
+    // tokens: [0..5)="\tfoo ", [5..10)="\n\r\v\f ", [10..14)="bar ", [1..13)="foo \n\r\v\f bar"
+    ts := [4] int.[0, 5, 10, 1];
+    te := [4] int.[5, 10, 14, 13];
+    raw := [6] PplxSpan.[
+        PplxSpan.{ start = 0, end = 0, score = 0.7f32 }, // (1, 4) "foo" -> index 0 in out!
+        PplxSpan.{ start = 0, end = 0, score = 0.9f32 }, // dup at index 0 -> upgrades to 0.9
+        PplxSpan.{ start = 0, end = 0, score = 0.5f32 }, // dup lower -> keeps 0.9
+        PplxSpan.{ start = 2, end = 2, score = 0.8f32 }, // (10, 13) "bar" (end=13, start=10)
+        PplxSpan.{ start = 3, end = 3, score = 0.6f32 }, // (1, 13) starts at 1, longer end=13 (tests start-tie sort & (1,13) vs (10,13) &&->||!)
+        PplxSpan.{ start = 1, end = 1, score = 0.95f32 }, // whitespace-only -> dropped
+    ];
+    out: [4] PplxSpan;
+    r := pplx_spans_finalize(text[..], ts[..], te[..], raw[..], out[0..<3]);
+    #assert r.status == PplxLocateStatus.ok && r.count == 3;
+    #assert out[0].start == 1 && out[0].end == 4 && abs(f64(out[0].score) - 0.9) < 1e-6;
+    #assert out[1].start == 1 && out[1].end == 13 && abs(f64(out[1].score) - 0.6) < 1e-6;
+    #assert out[2].start == 10 && out[2].end == 13 && abs(f64(out[2].score) - 0.8) < 1e-6;
+
+    // Also test reverse order of (1, 13) before (1, 4) and (1, 13) before (10, 12) (start1 < start2 && end1 > end2)
+    ts2 := [3] int.[1, 1, 10];
+    te2 := [3] int.[13, 4, 12];
+    raw2 := [3] PplxSpan.[
+        PplxSpan.{ start = 0, end = 0, score = 0.6f32 }, // (1, 13)
+        PplxSpan.{ start = 2, end = 2, score = 0.8f32 }, // (10, 12) -> start1(1) < start2(10) && end1(13) > end2(12)
+        PplxSpan.{ start = 1, end = 1, score = 0.9f32 }, // (1, 4) -> must sort BEFORE (1, 13)
+    ];
+    r2 := pplx_spans_finalize(text[..], ts2[..], te2[..], raw2[..], out[0..<3]);
+    #assert r2.status == PplxLocateStatus.ok && r2.count == 3;
+    #assert out[0].start == 1 && out[0].end == 4;
+    #assert out[1].start == 1 && out[1].end == 13;
+    #assert out[2].start == 10 && out[2].end == 12;
+
+    // Boundary trims at offset 0 (kills b >= a -> text[-1]) and text.count (kills a <= b -> text[14]),
+    // plus 2-element reverse sort (kills i: 1..<written -> 2..<written).
+    ts3 := [5] int.[0, 13, 10, 1, 0];
+    te3 := [5] int.[1, 14, 12, 4, 0];
+    raw3 := [5] PplxSpan.[
+        PplxSpan.{ start = 0, end = 0, score = 0.9f32 }, // "\t" at offset 0 -> dropped
+        PplxSpan.{ start = 1, end = 1, score = 0.9f32 }, // " " at end of text -> dropped
+        PplxSpan.{ start = 2, end = 2, score = 0.8f32 }, // (10, 12)
+        PplxSpan.{ start = 3, end = 3, score = 0.7f32 }, // (1, 4) -> must swap before (10, 12)
+        PplxSpan.{ start = 4, end = 4, score = 0.9f32 }, // empty [0..0) at offset 0 -> kills b >= a -> text[-1]
+    ];
+    r3 := pplx_spans_finalize(text[..], ts3[..], te3[..], raw3[..], out[0..<2]);
+    #assert r3.status == PplxLocateStatus.ok && r3.count == 2 && out[0].start == 1 && out[1].start == 10;
+
+    // Refusals
+    #assert pplx_spans_finalize(text[..], ts[0..<3], te[..], raw[..], out[..]).status == PplxLocateStatus.shape;
+    #assert pplx_spans_finalize(text[..], ts[..], te[..], raw[..], out[0..<2]).status == PplxLocateStatus.capacity;
+    bad_r := [1] PplxSpan.[PplxSpan.{ start = -1, end = 0, score = 0.9f32 }];
+    #assert pplx_spans_finalize(text[..], ts[..], te[..], bad_r[..], out[..]).status == PplxLocateStatus.range;
+    bad_r[0] = PplxSpan.{ start = 2, end = 1, score = 0.9f32 };
+    #assert pplx_spans_finalize(text[..], ts[..], te[..], bad_r[..], out[..]).status == PplxLocateStatus.range;
+    bad_r[0] = PplxSpan.{ start = 0, end = 4, score = 0.9f32 };
+    #assert pplx_spans_finalize(text[..], ts[..], te[..], bad_r[..], out[..]).status == PplxLocateStatus.range;
+    bad_ts := [1] int.[-1]; bad_te := [1] int.[1];
+    ok_r := [1] PplxSpan.[PplxSpan.{ start = 0, end = 0, score = 0.9f32 }];
+    #assert pplx_spans_finalize(text[..], bad_ts[..], bad_te[..], ok_r[..], out[..]).status == PplxLocateStatus.range;
+    bad_ts[0] = 0; bad_te[0] = 15;
+    #assert pplx_spans_finalize(text[..], bad_ts[..], bad_te[..], ok_r[..], out[..]).status == PplxLocateStatus.range;
+}

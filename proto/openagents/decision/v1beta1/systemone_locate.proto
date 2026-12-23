@@ -1,0 +1,38 @@
+syntax = "proto3";
+package openagents.decision.v1beta1;
+import "openagents/decision/v1alpha1/systemone.proto";
+import "openagents/options/v1alpha1/options.proto";
+
+// Versioned extension of openagents.decision.v1alpha1 adding Perplexity Decider
+// v1.3 (`pplx-decider-v1.3` / `pplx-decider-flash-v1.3`) verbatim span extraction
+// (`locate`), 255-level ordinal scores, raw pre-temperature logits for soft-logit
+// distillation, and `separate` / `isolated` multi-question layouts.
+
+enum ExecutionMode {
+  EXECUTION_MODE_UNSPECIFIED = 0;
+  EXECUTION_MODE_SEPARATE = 1;
+  EXECUTION_MODE_ISOLATED = 2;
+}
+
+message LocateQuestion {
+  optional string instructions = 1 [(openagents.options.v1alpha1.max_bytes) = 4096];
+}
+
+message LocateSpan {
+  optional uint32 start = 1;
+  optional uint32 end = 2;
+  optional string text = 3 [(openagents.options.v1alpha1.max_bytes) = 32768];
+  optional double score = 4;
+}
+
+message LocateAnswer {
+  repeated LocateSpan spans = 1 [(openagents.options.v1alpha1.max_count) = 512];
+}
+
+message ScoreAnswer255 {
+  optional double score = 1;
+  optional double confidence = 2;
+  repeated openagents.decision.v1alpha1.EntryField legend = 3 [(openagents.options.v1alpha1.max_count) = 255];
+  repeated openagents.decision.v1alpha1.Probability probabilities = 4 [(openagents.options.v1alpha1.max_count) = 255];
+  repeated float raw_logits = 5 [(openagents.options.v1alpha1.max_count) = 255];
+}
