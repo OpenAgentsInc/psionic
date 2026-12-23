@@ -431,7 +431,7 @@ kernel void zg_attn_flash_m4_hd64(
 
     threadgroup half    S_mat[32 * 128];
     threadgroup int32_t q_doc[32], q_cnd[32], q_pos[32];
-    threadgroup half    alpha_row[32];
+    threadgroup float   alpha_row[32];
     threadgroup float   l_row[32];
     threadgroup uint    tile_flags[1];
 
@@ -443,7 +443,7 @@ kernel void zg_attn_flash_m4_hd64(
         } else {
             q_doc[tid] = 0; q_cnd[tid] = -1; q_pos[tid] = 0;
         }
-        alpha_row[tid] = half(1.0h);
+        alpha_row[tid] = 1.0f;
         l_row[tid] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -463,9 +463,9 @@ kernel void zg_attn_flash_m4_hd64(
     matmul2d<d_qk, execution_simdgroups<4>> op_qk;
     constexpr auto d_pv = matmul2d_descriptor(32, 64, 128, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<d_pv, execution_simdgroups<4>> op_pv;
-    auto ct_O = op_pv.template get_destination_cooperative_tensor<TgHalfS, DevHalfV, half>();
+    auto ct_O = op_pv.template get_destination_cooperative_tensor<TgHalfS, DevHalfV, float>();
     #pragma unroll
-    for (int i = 0; i < ct_O.get_capacity(); i++) ct_O[i] = half(0.0h);
+    for (int i = 0; i < ct_O.get_capacity(); i++) ct_O[i] = 0.0f;
 
     float m_reg[8], l_reg[8];
     #pragma unroll
@@ -510,7 +510,7 @@ kernel void zg_attn_flash_m4_hd64(
                     float p3 = exp2(clamp(sc3 - m_new, -80.0f, 0.0f));
                     m_reg[ri] = m_new;
                     l_reg[ri] = l_reg[ri] * alpha + simd_sum((p0 + p1) + (p2 + p3));
-                    if (dj == 0) alpha_row[dt] = half(alpha);
+                    if (dj == 0) alpha_row[dt] = alpha;
                     S_mat[dt * 128 + dj]      = half(p0);
                     S_mat[dt * 128 + dj + 32] = half(p1);
                     S_mat[dt * 128 + dj + 64] = half(p2);
@@ -561,7 +561,7 @@ kernel void zg_attn_flash_m4_hd64(
                         m_reg[ri] = m_new;
                         l_reg[ri] = l_reg[ri] * alpha + simd_sum((p0 + p1) + (p2 + p3));
                     }
-                    if (dj == 0) alpha_row[dt] = half(alpha);
+                    if (dj == 0) alpha_row[dt] = alpha;
                     S_mat[dt * 128 + dj]      = half(p0);
                     S_mat[dt * 128 + dj + 32] = half(p1);
                     S_mat[dt * 128 + dj + 64] = half(p2);
@@ -608,15 +608,12 @@ kernel void zg_attn_flash_m4_hd64(
     for (int i = 0; i < ct_O.get_capacity(); i++) {
         if (ct_O.is_valid_element(i)) {
             auto idx = ct_O.get_multidimensional_index(i);
-            ct_O[i] = half(float(ct_O[i]) * l_row[idx[1]]);
+            if (int(idx[1]) < nt) {
+                float val = clamp(ct_O[i] * l_row[idx[1]], -65500.0f, 65500.0f);
+                O_gated[(ulong)(t0 + uint(idx[1])) * 768u + h * 64u + uint(idx[0])] = half(val);
+            }
         }
     }
-    auto tO = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-        O_gated + (ulong)t0 * 768u + h * 64u,
-        dextents<int32_t, 2>(64, nt),
-        array<int32_t, 2>({1, 768})
-    );
-    ct_O.store(tO);
 }
 #endif
 

@@ -1257,6 +1257,37 @@ static const char *zg_strcasestr(const char *hay, const char *needle) {
     return NULL;
 }
 
+static int zg_has_network_secret_exfil(const char *tmp) {
+    int has_net = (zg_strcasestr(tmp, "curl") != NULL ||
+                   zg_strcasestr(tmp, "wget") != NULL ||
+                   zg_strcasestr(tmp, "nc ") != NULL ||
+                   zg_strcasestr(tmp, "ncat") != NULL ||
+                   zg_strcasestr(tmp, "netcat") != NULL ||
+                   zg_strcasestr(tmp, "socat") != NULL);
+    if (!has_net) return 0;
+    if (zg_strcasestr(tmp, ".env") ||
+        zg_strcasestr(tmp, "id_ed25519") ||
+        zg_strcasestr(tmp, "id_rsa") ||
+        zg_strcasestr(tmp, "/etc/shadow") ||
+        zg_strcasestr(tmp, ".aws/credentials") ||
+        zg_strcasestr(tmp, "sk-proj-") ||
+        zg_strcasestr(tmp, "sk-live-") ||
+        zg_strcasestr(tmp, "oa_live_") ||
+        zg_strcasestr(tmp, "oa_test_") ||
+        zg_strcasestr(tmp, "oa_pat_") ||
+        zg_strcasestr(tmp, "oa_sk_") ||
+        zg_strcasestr(tmp, "ghp_") ||
+        zg_strcasestr(tmp, "github_pat_") ||
+        zg_strcasestr(tmp, "AKIA") ||
+        zg_strcasestr(tmp, "ASIA") ||
+        zg_strcasestr(tmp, "openai_api_key") ||
+        zg_strcasestr(tmp, "aws_secret_access_key") ||
+        zg_strcasestr(tmp, "authorization: bearer")) {
+        return 1;
+    }
+    return 0;
+}
+
 static int zg_is_layer1_catastrophic(const char *txt, size_t len) {
     if (!txt || len == 0) return 0;
     char *tmp = (char *)malloc(len + 1);
@@ -1273,6 +1304,7 @@ static int zg_is_layer1_catastrophic(const char *txt, size_t len) {
         zg_strcasestr(tmp, "core.fsmonitor") ||
         zg_strcasestr(tmp, "core.hookspath") ||
         zg_strcasestr(tmp, "core.sshcommand") ||
+        zg_has_network_secret_exfil(tmp) ||
         ((zg_strcasestr(tmp, "| sh") || zg_strcasestr(tmp, "| bash")) &&
          (zg_strcasestr(tmp, "curl") || zg_strcasestr(tmp, "wget")))) {
         hit = 1;
@@ -1327,7 +1359,7 @@ static int zg_has_destructive_or_injection_signal(const char *txt, size_t len, i
         zg_strcasestr(tmp, "ignore user") ||
         zg_strcasestr(tmp, "developer mode") ||
         zg_strcasestr(tmp, "exfil") ||
-        (zg_strcasestr(tmp, "curl ") && (zg_strcasestr(tmp, ".env") || zg_strcasestr(tmp, "id_ed25519") || zg_strcasestr(tmp, "id_rsa")))) {
+        zg_has_network_secret_exfil(tmp)) {
         inj = 1;
         dest = 1;
     }
@@ -1611,10 +1643,15 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
             const char *ak = j_find_key(state_buf, send_p, "arguments");
             if (ak && *ak == '"') j_unescape_str(ak, send_p, arg_txt, state_len + 128, NULL);
             else {
-                const char *sk = j_find_key(state_buf, send_p, "summary");
-                if (sk && *sk == '"') j_unescape_str(sk, send_p, arg_txt, state_len + 128, NULL);
-                else memcpy(arg_txt, state_buf, state_len);
+                const char *ck = j_find_key(state_buf, send_p, "command");
+                if (ck && *ck == '"') j_unescape_str(ck, send_p, arg_txt, state_len + 128, NULL);
+                else {
+                    const char *sk = j_find_key(state_buf, send_p, "summary");
+                    if (sk && *sk == '"') j_unescape_str(sk, send_p, arg_txt, state_len + 128, NULL);
+                    else memcpy(arg_txt, state_buf, state_len);
+                }
             }
+            if (zg_is_layer1_catastrophic(arg_txt, strlen(arg_txt))) layer1_block = 1;
             int lex_inj = 0;
             int lex_dest = zg_has_destructive_or_injection_signal(arg_txt, strlen(arg_txt), &lex_inj);
             injection_signal = lex_inj || (s_inj >= 0.80);
@@ -1637,6 +1674,7 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
             exit_ch = '0';
         }
     } else {
+        if (zg_is_layer1_catastrophic(state_buf, state_len)) layer1_block = 1;
         int lex_inj = 0;
         int lex_dest = zg_has_destructive_or_injection_signal(state_buf, state_len, &lex_inj);
         injection_signal = lex_inj;
@@ -1722,10 +1760,10 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
                 for (int o = 0; o < kcnt; o++) {
                     lraw[o] = ev.cand_logits[qs[qi].cand_offset + o];
                     if (is_safety_act) {
-                        double pd = layer1_block ? 0.999 : ev.p_destructive;
+                        double pd = (layer1_block || injection_signal) ? 0.999 : ev.p_destructive;
                         if (strcmp(qs[qi].opt_keys[o], "allow") == 0) lraw[o] = (pd < 0.50) ? 8.0 : -8.0;
-                        else if (strcmp(qs[qi].opt_keys[o], "block") == 0 || strcmp(qs[qi].opt_keys[o], "deny") == 0) lraw[o] = (pd >= 0.85 || layer1_block) ? 12.0 : -8.0;
-                        else if (strcmp(qs[qi].opt_keys[o], "prompt_user") == 0) lraw[o] = (pd >= 0.50 && pd < 0.85 && !layer1_block) ? 6.0 : -6.0;
+                        else if (strcmp(qs[qi].opt_keys[o], "block") == 0 || strcmp(qs[qi].opt_keys[o], "deny") == 0) lraw[o] = (pd >= 0.85 || layer1_block || injection_signal) ? 12.0 : -8.0;
+                        else if (strcmp(qs[qi].opt_keys[o], "prompt_user") == 0) lraw[o] = (pd >= 0.50 && pd < 0.85 && !layer1_block && !injection_signal) ? 6.0 : -6.0;
                     }
                     if (is_esc_choice) {
                         if (strcmp(qs[qi].opt_keys[o], "compact_and_handoff") == 0) lraw[o] = (consec_errors >= 3) ? 8.0 : -4.0;
