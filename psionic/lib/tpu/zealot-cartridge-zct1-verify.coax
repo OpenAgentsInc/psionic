@@ -1,0 +1,79 @@
+// Cross-module ABI verification proving that `ZCT1` binaries emitted by
+// `tpu_zc_export_zct1` (`zealot-cartridge-admit.coax`) are admitted bit-identically by
+// `zc_admit_cartridge` (`zealot-cartridge.coax`) AND pass `cnb_verify_cartridge_lora_stack`
+// (`cartridge-nullspace-bridge.coax`) with 0.0 benign drift across all 4 Wave 1 head topologies.
+#load "zealot-cartridge-admit.coax";
+#load "../post-train/cartridge-nullspace-bridge.coax";
+
+#test "tpu_zc_export_zct1 round-trips bit-identically through zc_admit_cartridge and cnb_verify_cartridge_lora_stack for all 4 Wave 1 topologies" #steps 50000000 {
+    mspec := FeZealotSpec.{vocab_size = 16, d_model = 16, n_layers = 16, n_heads = 4, n_kv_heads = 2, d_head = 4, d_ff = 16, window = 2, rope_theta = 10000.0, eps = 1e-6};
+    tr_sha: [32] u8; bpe_sha: [32] u8; zlr_sha: [32] u8;
+    _ = tpu_zc_hex64_to_bytes32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tr_sha[..]);
+    _ = tpu_zc_hex64_to_bytes32("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bpe_sha[..]);
+    _ = tpu_zc_hex64_to_bytes32("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", zlr_sha[..]);
+
+    // U_benign [16, 4] spans coords 12..15
+    u_ben: [64] f64;
+    for r: 0..<16 { for c: 0..<4 { u_ben[r * 4 + c] = ifx r == (12 + c) then 1.0 else 0.0; } }
+    cand_s: [16] f64; res1: [1] f64;
+
+    a_mat: [64] f64;
+    a_mat[0 * 16 + 0] = 1.25; a_mat[0 * 16 + 12] = 2.0;
+    a_mat[1 * 16 + 1] = 0.75; a_mat[1 * 16 + 13] = -1.5;
+    a_mat[2 * 16 + 2] = 1.10; a_mat[2 * 16 + 14] = 0.8;
+    a_mat[3 * 16 + 3] = 0.90; a_mat[3 * 16 + 15] = -0.6;
+    v_out: [64] f64;
+    #assert tpu_zc_project_nullspace_and_v(a_mat[..], 4, 16, u_ben[..], 4, cand_s[..], v_out[..], res1[..]) == TpuZcExportStatus.ok && res1[0] < 1e-12;
+
+    lora_w: [256] f32; v_bas: [128] f32;
+    for i: 0..<64 {
+        lora_w[i]       = f32(a_mat[i]);
+        lora_w[64 + i]  = f32(0.1 * f64((i % 5) - 2));
+        lora_w[128 + i] = f32(a_mat[i]);
+        lora_w[192 + i] = f32(0.1 * f64((i % 3) - 1));
+        v_bas[i]        = f32(v_out[i]);
+        v_bas[64 + i]   = f32(v_out[i]);
+    }
+
+    topos := [4] ZcCartridgeHeadTopo.[
+        ZcCartridgeHeadTopo.cand_binary,
+        ZcCartridgeHeadTopo.line_7class,
+        ZcCartridgeHeadTopo.line_4class,
+        ZcCartridgeHeadTopo.cls_3class
+    ];
+    ids := [4] string.[
+        "oa.zealot.evidence.v1",
+        "oa.zealot.flag-sec.v1",
+        "oa.zealot.meta-attn.v1",
+        "oa.zealot.verify.v1"
+    ];
+
+    hw: [112] f32; hb: [7] f32;
+    for i: 0..<112 { hw[i] = f32(0.05 * f64((i % 7) - 3)); }
+    for i: 0..<7 { hb[i] = f32(0.01 * f64(i)); }
+    f_scr: [512] f32; s_scr: [512] s8; zct_buf: [2048] u8;
+
+    for ti: 0..<4 {
+        tp := topos[ti];
+        k_cls := tpu_zc_head_num_classes(tp);
+        lay := tpu_zc_zct1_export_layout(16, 16, 16, 8, 4, 4, 4, tp);
+        #assert lay.valid && lay.n_lora_slices == 2;
+        st := tpu_zc_export_zct1(
+            ids[ti], 16, 16, 16, 8, tr_sha, bpe_sha, zlr_sha, "Apache-2.0",
+            4, 4, 4, 1.0, tp, 1.0, 0.002, 0.15,
+            lora_w[..], v_bas[..], hw[0..<(k_cls * 16)], hb[0..<k_cls],
+            f_scr[0..<lay.f32_cnt], s_scr[0..<lay.code_cnt], zct_buf[0..<lay.total_bytes]
+        );
+        #assert st == TpuZcExportStatus.ok;
+
+        admitted: [1] ZealotCartridgeV1;
+        #assert zc_admit_cartridge(zct_buf[0..<lay.total_bytes], mspec, tr_sha, bpe_sha, admitted[..]) == ZcStatus.ok;
+        #assert admitted[0].head_kind == ZcHeadKind.fixed_cls && admitted[0].head_rows == k_cls && admitted[0].n_lora_slices == 2;
+
+        offs := [1] int.[0];
+        v_qkv := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_qkv, admitted[..], zct_buf[0..<lay.total_bytes], offs[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+        v_wo  := cnb_verify_cartridge_lora_stack(mspec, 4, ZcLoraTarget.w_o,   admitted[..], zct_buf[0..<lay.total_bytes], offs[..], u_ben[..], 4, NS_DILOCO_MAX_RESID, NS_DEFAULT_MAX_CROSS_TALK);
+        #assert v_qkv.zc_status == ZcStatus.ok && v_qkv.ns_status == NullspaceStatus.ok && v_qkv.active_modules == 1 && v_qkv.benign_resid_frob == 0.0;
+        #assert v_wo.zc_status  == ZcStatus.ok && v_wo.ns_status  == NullspaceStatus.ok && v_wo.active_modules  == 1 && v_wo.benign_resid_frob  == 0.0;
+    }
+}

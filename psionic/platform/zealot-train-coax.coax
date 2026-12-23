@@ -6,8 +6,10 @@
 //   - `zealot-bpe.coax`         : `zealot-bpe-32k` (`32,768` lossless byte BPE + `allow_special = false`)
 //   - `contaminate.coax`        : `CtZealotLedger` 3-layer SHA-256 + 64-band 13-gram MinHash + repo/commit gate
 //   - `pack-doc.coax`           : `pd_pack_sequences` unpadded varlen document packer
-//   - `zealot-train-admit.coax` : WSD schedule, SkipStep, Cautious WD, Dion3, Feistel cipher, Ch. 325 PreflightGateReceipt
-//   - `zealot-train-graph.coax` : `@psionic_zealot_pretrain_step` & `@psionic_zealot_eval_step` StableHLO emitters
+//   - `zealot-train-admit.coax`     : WSD schedule, SkipStep, Cautious WD, Dion3, Feistel cipher, Ch. 325 PreflightGateReceipt
+//   - `zealot-train-graph.coax`     : `@psionic_zealot_pretrain_step` & `@psionic_zealot_eval_step` StableHLO emitters
+//   - `zealot-cartridge-admit.coax` : ZCT1 Cartridge LoRA admission, `Null(U_benign)` projection & native `ZCT1` exporter
+//   - `zealot-cartridge-graph.coax` : `@psionic_zealot_cartridge_step` & `@psionic_zealot_cartridge_eval_step` emitters
 #load "../lib/fast-encoder.coax";
 #load "../lib/zealot-bpe.coax";
 #load "../lib/post-train/contaminate.coax";
@@ -15,12 +17,14 @@
 #load "../lib/post-train/zealot-distill.coax";
 #load "../lib/tpu/zealot-train-graph.coax";
 #load "../lib/tpu/zealot-distill-graph.coax";
+#load "../lib/tpu/zealot-cartridge-graph.coax";
 
-#test "zealot-train-coax bundles trunk, BPE, ExposureLedger, varlen packer, admit, distill, and StableHLO emitters without symbol collisions" #steps 80000000 {
+#test "zealot-train-coax bundles trunk, BPE, ExposureLedger, varlen packer, admit, distill, cartridge, and StableHLO emitters without symbol collisions" #steps 120000000 {
     s96 := FeZealotSpec.{};
     cfg := TpuZealotTrainCfg.{};
     dcfg := TpuZealotDistillCfg.{num_replicas = 32};
-    #assert fe_zealot_spec_valid(s96) && tpu_zealot_cfg_valid(cfg) && tpu_zealot_distill_cfg_valid(dcfg);
+    ccfg := TpuZealotCartridgeCfg.{num_replicas = 8, head_topo = ZcCartridgeHeadTopo.line_7class, max_slots = 64};
+    #assert fe_zealot_spec_valid(s96) && tpu_zealot_cfg_valid(cfg) && tpu_zealot_distill_cfg_valid(dcfg) && tpu_zc_cfg_valid(ccfg);
     #assert fe_zealot_layer_params(s96) == tpu_zealot_layer_param_count(cfg);
     #assert ZBPE_VOCAB_SIZE == cfg.vocab_size && ZBPE_ID_MASK == 32739;
 
@@ -29,4 +33,6 @@
     #assert r.status == ZealotEmitStatus.ok && r.written > 25000;
     rd := tpu_zealot_emit_distill_qat_step_module(buf[..], dcfg);
     #assert rd.status == ZealotEmitStatus.ok && rd.written > 30000;
+    rc := tpu_zealot_emit_cartridge_step_module(buf[..], ccfg);
+    #assert rc.status == ZealotEmitStatus.ok && rc.written > 25000;
 }
