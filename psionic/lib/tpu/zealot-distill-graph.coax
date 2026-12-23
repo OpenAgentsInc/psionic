@@ -29,6 +29,7 @@ TpuZealotDistillCfg :: struct {
 tpu_zealot_distill_to_trunk_cfg :: (c: TpuZealotDistillCfg) -> TpuZealotTrainCfg #effects(all) {
     nm := ifx c.micro_batch > 0 then (c.batch_per_rep / c.micro_batch) else 1;
     mb := ifx nm > 0 then (nm * 64) else 64;
+    win := ifx c.window > c.seq_len then c.seq_len else c.window;
     return TpuZealotTrainCfg.{
         num_replicas  = c.num_replicas,
         batch_per_rep = c.batch_per_rep,
@@ -42,7 +43,7 @@ tpu_zealot_distill_to_trunk_cfg :: (c: TpuZealotDistillCfg) -> TpuZealotTrainCfg
         n_kv_heads    = c.n_kv_heads,
         d_head        = c.d_head,
         d_ff          = c.d_ff,
-        window        = c.window,
+        window        = win,
         rope_theta    = c.rope_theta,
         use_f16_gram  = c.use_f16_gram,
         donate_state  = c.donate_state
@@ -51,7 +52,7 @@ tpu_zealot_distill_to_trunk_cfg :: (c: TpuZealotDistillCfg) -> TpuZealotTrainCfg
 
 tpu_zealot_distill_cfg_valid :: (c: TpuZealotDistillCfg) -> bool #export_c #effects(all) {
     if c.head_rows != ZD_HEAD_ROWS { return false; }
-    if c.seq_len < 16 || c.seq_len > 4096 || (c.seq_len % 16) != 0 { return false; }
+    if c.seq_len < 64 || c.seq_len > 4096 || (c.seq_len % 64) != 0 { return false; }
     if c.micro_batch < 1 || c.batch_per_rep < c.micro_batch || (c.batch_per_rep % c.micro_batch) != 0 { return false; }
     if c.num_replicas != 1 && c.num_replicas != 4 && c.num_replicas != 8 &&
        c.num_replicas != 16 && c.num_replicas != 32 && c.num_replicas != 64 { return false; }
@@ -1129,8 +1130,19 @@ tpu_zealot_emit_distill_eval_module :: (out: [] u8, cfg: TpuZealotDistillCfg) ->
     #assert ztg_contains(mlir, "func.func private @zealot_distill_heads_fwd_bwd");
     #assert ztg_contains(mlir, "func.func private @zealot_distill_opt_and_skip");
 
-    re := tpu_zealot_emit_distill_eval_module(buf_b[..], cfg);
+    #assert ztg_contains(mlir, "tensor<16x4336258xf32>");
+    #assert ztg_contains(mlir, "tensor<16x4334592xf32>");
+    #assert !ztg_contains(mlir, "x0x") && !ztg_contains(mlir, "x-") && !ztg_contains(mlir, "tensor<0x") && !ztg_contains(mlir, "tensor<-");
+
+    ecfg := cfg;
+    ecfg.num_replicas = 1;
+    ecfg.batch_per_rep = 250;
+    ecfg.micro_batch = 250;
+    ecfg.donate_state = false;
+    re := tpu_zealot_emit_distill_eval_module(buf_b[..], ecfg);
     #assert re.status == ZealotEmitStatus.ok;
     mlir_e := cast(string) buf_b[0..<re.written];
     #assert ztg_balanced(mlir_e) && ztg_contains(mlir_e, "module @psionic_zealot_distill_eval_step");
+    #assert ztg_contains(mlir_e, "tensor<16x4336258xf32>");
+    #assert !ztg_contains(mlir_e, "x0x") && !ztg_contains(mlir_e, "x-") && !ztg_contains(mlir_e, "tensor<0x") && !ztg_contains(mlir_e, "tensor<-");
 }

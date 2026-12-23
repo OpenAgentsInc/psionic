@@ -210,7 +210,7 @@ static int zg_ensure_scratch(ZgMetalEngine *eng, int T_pad) {
     eng->b_doc        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
     eng->b_cnd        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
     eng->b_pos        = zg_buf_shared_alloc(d, (size_t)cap * sizeof(int32_t));
-    eng->b_xh         = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(uint16_t));
+    eng->b_xh         = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(float));
     eng->b_x0kv       = zg_buf_priv_alloc(d, (size_t)cap * 128 * sizeof(uint16_t));
     eng->b_act768_i8  = zg_buf_priv_alloc(d, (size_t)cap * 768);
     eng->b_act1280_i8 = zg_buf_priv_alloc(d, (size_t)cap * 1280);

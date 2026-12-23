@@ -50,12 +50,12 @@ struct ZgSwigluParams {
     uint T_pad;
 };
 
-// 1. Gather symmetric FeZealotQ8 embedding [T_pad, 768] -> half x_h [T_pad, 768] + half x0_kv_h [T_pad, 128].
+// 1. Gather symmetric FeZealotQ8 embedding [T_pad, 768] -> float x_f32 [T_pad, 768] + half x0_kv_h [T_pad, 128].
 kernel void zg_embed(
     device const int8_t  *emb_codes  [[buffer(0)]],
     device const float   *emb_scales [[buffer(1)]],
     device const int32_t *token_ids  [[buffer(2)]],
-    device half          *x_h        [[buffer(3)]],
+    device float         *x_f32      [[buffer(3)]],
     device half          *x0_kv_h    [[buffer(4)]],
     constant ZgEmbedParams &p        [[buffer(5)]],
     uint gid                         [[thread_position_in_grid]]
@@ -64,25 +64,25 @@ kernel void zg_embed(
     if (gid >= total) return;
     uint t = gid / 768u;
     uint d = gid - t * 768u;
-    half val = half(0.0h);
+    float val = 0.0f;
     if (t < p.T) {
         int32_t tid = token_ids[t];
         if (tid >= 0 && tid < 32768) {
             float sc = emb_scales[tid];
             int8_t qc = emb_codes[(ulong)tid * 768u + d];
-            val = half(float(qc) * sc);
+            val = float(qc) * sc;
         }
     }
-    x_h[gid] = val;
+    x_f32[gid] = val;
     if (d < 128u) {
-        x0_kv_h[(ulong)t * 128u + d] = val;
+        x0_kv_h[(ulong)t * 128u + d] = half(clamp(val, -65500.0f, 65500.0f));
     }
 }
 
 // 2. Register-resident fused (optional int32 residual add) + RMSNorm(768) + dynamic symmetric [-127, 127] int8 quant.
 // 256 threads/TG, D=768 => threads 0..191 hold EXACTLY ONE float4 in registers!
 kernel void zg_res_rmsnorm_i8(
-    device half           *x_h       [[buffer(0)]],
+    device float          *x_f32     [[buffer(0)]],
     device const int32_t  *res_i32   [[buffer(1)]],
     device const float    *res_x_sc  [[buffer(2)]],
     device const float    *res_w_sc  [[buffer(3)]],
@@ -109,14 +109,14 @@ kernel void zg_res_rmsnorm_i8(
     float4 v = float4(0.0f);
     float local_sq = 0.0f;
     if (tid < 192u) {
-        device half4 *x4 = (device half4 *)(x_h + base);
-        v = float4(x4[tid]);
+        device float4 *x4 = (device float4 *)(x_f32 + base);
+        v = x4[tid];
         if (p.has_res != 0u) {
             float rxs = res_x_sc[tg_id];
             int4 r4 = ((device const int4 *)(res_i32 + base))[tid];
             float4 ws4 = ((device const float4 *)res_w_sc)[tid];
             v += float4(r4) * (ws4 * rxs);
-            x4[tid] = half4(v);
+            x4[tid] = v;
         }
         local_sq = dot(v, v);
     }
@@ -295,8 +295,8 @@ kernel void zg_gate12_i8(
     }
     int sum = simd_sum(acc);
     if (lane == 0u) {
-        float g = float(sum) * (act_sc[t] * wgate_sc[h]);
-        gate_sig[(ulong)t * 12u + h] = half(1.0f / (1.0f + fast::exp(-g)));
+        float g = clamp(float(sum) * (act_sc[t] * wgate_sc[h]), -80.0f, 80.0f);
+        gate_sig[(ulong)t * 12u + h] = half(1.0f / (1.0f + exp(-g)));
     }
 }
 
@@ -345,8 +345,8 @@ kernel void zg_qkv_rmsnorm_rope(
     ulong row_in = (ulong)t * 1088u;
     float xs = X_sc[t];
     if (hh < 12u && lane == 0u) {
-        float g = float(QKVG_i32[row_in + 1024u + hh]) * (xs * W_sc[1024u + hh]);
-        gate_sig[(ulong)t * 12u + hh] = half(1.0f / (1.0f + fast::exp(-g)));
+        float g = clamp(float(QKVG_i32[row_in + 1024u + hh]) * (xs * W_sc[1024u + hh]), -80.0f, 80.0f);
+        gate_sig[(ulong)t * 12u + hh] = half(1.0f / (1.0f + exp(-g)));
     }
     uint col = hh * 64u + c0;
     float v0 = float(QKVG_i32[row_in + col])      * (xs * W_sc[col]);
@@ -358,8 +358,8 @@ kernel void zg_qkv_rmsnorm_rope(
         v0 += p.x0_alpha * float(x0_kv_h[x0_idx]);
         v1 += p.x0_alpha * float(x0_kv_h[x0_idx + 1u]);
         ulong o = ((ulong)vh * p.T_pad + t) * 64u + c0;
-        V_out[o]      = half(v0);
-        V_out[o + 1u] = half(v1);
+        V_out[o]      = half(clamp(v0, -65500.0f, 65500.0f));
+        V_out[o + 1u] = half(clamp(v1, -65500.0f, 65500.0f));
         return;
     }
 
@@ -469,7 +469,7 @@ kernel void zg_attn_flash_m4_hd64(
 
     float m_reg[8], l_reg[8];
     #pragma unroll
-    for (int ri = 0; ri < 8; ri++) { m_reg[ri] = -INFINITY; l_reg[ri] = 0.0f; }
+    for (int ri = 0; ri < 8; ri++) { m_reg[ri] = -1.0e30f; l_reg[ri] = 0.0f; }
 
     uint sg = tid >> 5;
     int dj = int(tid & 31u);
@@ -477,7 +477,7 @@ kernel void zg_attn_flash_m4_hd64(
 
     for (uint j0 = j_start; j0 < j_end; j0 += 128u) {
         int nk = int(min(128u, j_limit - j0));
-        bool unmasked_tile = pure_state_q && (nk == 128) &&
+        bool unmasked_tile = pure_state_q && (nt == 32) && (nk == 128) &&
             (doc_ids[j0] == q_doc[0] && doc_ids[j0 + 127u] == q_doc[0]) &&
             ((p.is_global != 0u) ||
              ((uint(q_pos[31]) <= uint(pos_ids[j0]) + p.window) && (uint(pos_ids[j0 + 127u]) <= uint(q_pos[0]) + p.window)));
@@ -502,12 +502,12 @@ kernel void zg_attn_flash_m4_hd64(
                     float tile_max = simd_max(max(max(sc0, sc1), max(sc2, sc3)));
                     float m_old = m_reg[ri];
                     float m_new = max(m_old, tile_max);
-                    float alpha = (m_old > -INFINITY) ? fast::exp2(m_old - m_new) : 0.0f;
+                    float alpha = (m_old > -1.0e29f) ? exp2(clamp(m_old - m_new, -80.0f, 0.0f)) : 0.0f;
                     if (alpha != 1.0f) warp_rescale = true;
-                    float p0 = fast::exp2(sc0 - m_new);
-                    float p1 = fast::exp2(sc1 - m_new);
-                    float p2 = fast::exp2(sc2 - m_new);
-                    float p3 = fast::exp2(sc3 - m_new);
+                    float p0 = exp2(clamp(sc0 - m_new, -80.0f, 0.0f));
+                    float p1 = exp2(clamp(sc1 - m_new, -80.0f, 0.0f));
+                    float p2 = exp2(clamp(sc2 - m_new, -80.0f, 0.0f));
+                    float p3 = exp2(clamp(sc3 - m_new, -80.0f, 0.0f));
                     m_reg[ri] = m_new;
                     l_reg[ri] = l_reg[ri] * alpha + simd_sum((p0 + p1) + (p2 + p3));
                     if (dj == 0) alpha_row[dt] = half(alpha);
@@ -543,21 +543,21 @@ kernel void zg_attn_flash_m4_hd64(
                     bool v2 = (dj + 64 < nk) && zg_mask_ok(di, kd[2], ci, kc[2], pi, kp[2], p.is_global, p.window, ti, j0 + uint(dj + 64));
                     bool v3 = (dj + 96 < nk) && zg_mask_ok(di, kd[3], ci, kc[3], pi, kp[3], p.is_global, p.window, ti, j0 + uint(dj + 96));
 
-                    float sc0 = v0 ? float(S_mat[dt * 128 + dj])      : -INFINITY;
-                    float sc1 = v1 ? float(S_mat[dt * 128 + dj + 32]) : -INFINITY;
-                    float sc2 = v2 ? float(S_mat[dt * 128 + dj + 64]) : -INFINITY;
-                    float sc3 = v3 ? float(S_mat[dt * 128 + dj + 96]) : -INFINITY;
+                    float sc0 = v0 ? float(S_mat[dt * 128 + dj])      : -1.0e30f;
+                    float sc1 = v1 ? float(S_mat[dt * 128 + dj + 32]) : -1.0e30f;
+                    float sc2 = v2 ? float(S_mat[dt * 128 + dj + 64]) : -1.0e30f;
+                    float sc3 = v3 ? float(S_mat[dt * 128 + dj + 96]) : -1.0e30f;
                     float tile_max = simd_max(max(max(sc0, sc1), max(sc2, sc3)));
                     float m_old = m_reg[ri], alpha = 1.0f;
                     float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-                    if (tile_max > -INFINITY) {
+                    if (tile_max > -1.0e29f) {
                         float m_new = max(m_old, tile_max);
-                        alpha = (m_old > -INFINITY) ? fast::exp2(m_old - m_new) : 0.0f;
+                        alpha = (m_old > -1.0e29f) ? exp2(clamp(m_old - m_new, -80.0f, 0.0f)) : 0.0f;
                         if (alpha != 1.0f) warp_rescale = true;
-                        p0 = v0 ? fast::exp2(sc0 - m_new) : 0.0f;
-                        p1 = v1 ? fast::exp2(sc1 - m_new) : 0.0f;
-                        p2 = v2 ? fast::exp2(sc2 - m_new) : 0.0f;
-                        p3 = v3 ? fast::exp2(sc3 - m_new) : 0.0f;
+                        p0 = v0 ? exp2(clamp(sc0 - m_new, -80.0f, 0.0f)) : 0.0f;
+                        p1 = v1 ? exp2(clamp(sc1 - m_new, -80.0f, 0.0f)) : 0.0f;
+                        p2 = v2 ? exp2(clamp(sc2 - m_new, -80.0f, 0.0f)) : 0.0f;
+                        p3 = v3 ? exp2(clamp(sc3 - m_new, -80.0f, 0.0f)) : 0.0f;
                         m_reg[ri] = m_new;
                         l_reg[ri] = l_reg[ri] * alpha + simd_sum((p0 + p1) + (p2 + p3));
                     }
@@ -645,7 +645,7 @@ kernel void zg_attn_m3_hd64(
     int32_t di = doc_ids[t], ci = cand_ids[t], pi = pos_ids[t];
     uint j_lim = (ci == 0 && p.state_len > 0u) ? p.state_len : p.T;
 
-    float m_i = -INFINITY, l_i = 0.0f;
+    float m_i = -1.0e30f, l_i = 0.0f;
     float2 acc = float2(0.0f);
     for (uint j = 0u; j < j_lim; j++) {
         if (!zg_mask_ok(di, doc_ids[j], ci, cand_ids[j], pi, pos_ids[j], p.is_global, p.window, t, j)) continue;
@@ -653,8 +653,8 @@ kernel void zg_attn_m3_hd64(
         float2 kv = float2(kp[lane]);
         float sc = simd_sum(qv.x * kv.x + qv.y * kv.y);
         float nm = max(m_i, sc);
-        float al = (l_i > 0.0f) ? fast::exp(m_i - nm) : 0.0f;
-        float bt = fast::exp(sc - nm);
+        float al = (l_i > 0.0f) ? exp(clamp(m_i - nm, -80.0f, 0.0f)) : 0.0f;
+        float bt = exp(clamp(sc - nm, -80.0f, 0.0f));
         l_i = l_i * al + bt;
         m_i = nm;
         device const half2 *vp = (device const half2 *)(V + ((ulong)kvh * p.T_pad + j) * 64u);
@@ -731,7 +731,7 @@ kernel void zg_swiglu_i32_i8(
     for (uint i = tid; i < 320u; i += 256u) {
         float4 g = float4(((device const int4 *)(FFGU_i32 + bi))[i]) * (((device const float4 *)W_sc)[i] * xs);
         float4 up = float4(((device const int4 *)(FFGU_i32 + bi + 1280u))[i]) * (((device const float4 *)(W_sc + 1280u))[i] * xs);
-        float4 act = (g / (1.0f + fast::exp(-g))) * up;
+        float4 act = (g / (1.0f + exp(-clamp(g, -80.0f, 80.0f)))) * up;
         rv[u++] = act;
         float4 av = fabs(act);
         local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
