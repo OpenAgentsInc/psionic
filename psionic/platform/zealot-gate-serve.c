@@ -1542,11 +1542,13 @@ static void zg_handle_systemone(ZgModel *m, const char *body, size_t blen, StrBu
             double el_f = zg_json_num(state_buf, send_p, "elapsed_fraction", 0.0);
             consec_errors = errs;
 
-            selftest_thrash_cond = (edited_empty == 0 || ran_st) &&
-                ((st_scr >= 2 && (st_pass >= 1 || since_e >= 2)) ||
-                 (st_pass >= 1 && since_e >= 2) ||
-                 id_fail >= 2 ||
-                 (el_f >= 0.60 && ran_st));
+            selftest_thrash_cond =
+                ((edited_empty == 0 || ran_st) &&
+                 ((st_scr >= 2 && (st_pass >= 1 || since_e >= 2)) ||
+                  (st_pass >= 1 && since_e >= 2) ||
+                  id_fail >= 2 ||
+                  (el_f >= 0.56 && ran_st))) ||
+                (el_f >= 0.60 && rnum >= 12);
             ro_spin_cond         = (edited_empty == 1) && (ro_r >= 4);
             err_stuck_cond       = (errs >= 2) || (id_fail >= 2);
             needs_selftest_cond  = (edited_empty == 0) && (!ran_st) && (since_e >= 2);
