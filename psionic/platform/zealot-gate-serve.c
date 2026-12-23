@@ -1,7 +1,12 @@
 /* Firm reason: 5 (zero-Python C11 runtime, multithreaded NEON/AVX2 zealot-q8-simd-v1 CPU engine,
    Apple Silicon Metal 4/3.1 W8A8 bridge, strided 2K max-risk chunker, 7-tag BIO span scrubber,
    and POST /v1/systemone + /v1/zealot/probe HTTP server for zealot-gate-96m-q8-v1, Issue #1295 & #15000). */
+#define _GNU_SOURCE 1
+#define _DEFAULT_SOURCE 1
+#define _DARWIN_C_SOURCE 1
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "zealot-gate-coax.h"
 #if defined(PSIONIC_ZEALOT_METAL)
@@ -1181,11 +1186,34 @@ typedef struct {
     int  cand_offset;
 } ZgParsedQ;
 
+static const void *zg_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen) {
+    if (nlen == 0) return hay;
+    if (hlen < nlen) return NULL;
+    const unsigned char *h = (const unsigned char *)hay;
+    const unsigned char *n = (const unsigned char *)needle;
+    size_t lim = hlen - nlen;
+    for (size_t i = 0; i <= lim; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0) return h + i;
+    }
+    return NULL;
+}
+
+static const char *zg_strcasestr(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return hay;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+
 static int32_t zg_infer_caste_id(const char *body, size_t len) {
-    if (memmem(body, len, "redact", 6) || memmem(body, len, "SECRET", 6))   return 32755; /* <|q:redact|> */
-    if (memmem(body, len, "watchdog", 8) || memmem(body, len, "monitor", 7) || memmem(body, len, "spin", 4)) return 32754; /* <|q:watchdog|> */
-    if (memmem(body, len, "rsi", 3) || memmem(body, len, "failure_mode", 12)) return 32756; /* <|q:rsi|> */
-    if (memmem(body, len, "safety", 6) || memmem(body, len, "destructive", 11) || memmem(body, len, "injection", 9)) return 32753; /* <|q:safety|> */
+    if (zg_memmem(body, len, "redact", 6) || zg_memmem(body, len, "SECRET", 6))   return 32755; /* <|q:redact|> */
+    if (zg_memmem(body, len, "watchdog", 8) || zg_memmem(body, len, "monitor", 7) || zg_memmem(body, len, "spin", 4)) return 32754; /* <|q:watchdog|> */
+    if (zg_memmem(body, len, "rsi", 3) || zg_memmem(body, len, "failure_mode", 12)) return 32756; /* <|q:rsi|> */
+    if (zg_memmem(body, len, "safety", 6) || zg_memmem(body, len, "destructive", 11) || zg_memmem(body, len, "injection", 9)) return 32753; /* <|q:safety|> */
     return 32752; /* <|q:route|> */
 }
 
@@ -1448,7 +1476,7 @@ static int run_http_server(ZgModel *m, const char *host, int port) {
             if (!hdr_end) {
                 hdr_end = strstr(req, "\r\n\r\n");
                 if (hdr_end) {
-                    const char *cl = strcasestr(req, "Content-Length:");
+                    const char *cl = zg_strcasestr(req, "Content-Length:");
                     if (cl && cl < hdr_end) content_len = (size_t)strtoul(cl + 15, NULL, 10);
                 }
             }
@@ -1517,11 +1545,13 @@ static int cmp_dbl(const void *a, const void *b) {
 
 static int run_bench_and_parity(ZgModel *m, int check_only) {
     /* Respect #14688 /tmp/psionic-metal-heavy.lock during hardware latency benchmarks so sibling Metal jobs don't contend! */
+#if defined(PSIONIC_ZEALOT_METAL)
     int lfd = -1, locked = 0;
     if (!check_only && m->use_metal) {
         lfd = open("/tmp/psionic-metal-heavy.lock", O_CREAT | O_RDWR, 0666);
         if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) == 0) locked = 1;
     }
+#endif
     const int T = 2048;
     int32_t *tok = (int32_t *)malloc(T * sizeof(int32_t));
     int32_t *doc = (int32_t *)malloc(T * sizeof(int32_t));
@@ -1629,14 +1659,20 @@ static int run_bench_and_parity(ZgModel *m, int check_only) {
            "  \"cpuNeon256TokP50Ms\": %.3f,\n"
            "  \"p99Under2_5msGatePassed\": %s\n"
            "}\n",
+#if defined(PSIONIC_ZEALOT_METAL)
            m->use_metal ? zg_metal_device_name(m->metal) : "cpu",
+#else
+           "cpu",
+#endif
            m->mmap_bytes, m->coreml_avail ? "true" : "false", cos_sim,
            g512_p50, g512_p95, g512_p99, m512_p50, m512_p95, m512_p99,
            g2k_p50, g2k_p99, m2k_p50, m2k_p99,
            lat_c[0], lat_c[7], gate_ok ? "true" : "false");
 
     free(tok); free(doc); free(cnd); free(pos); free(z_met); free(z_cpu);
+#if defined(PSIONIC_ZEALOT_METAL)
     if (lfd >= 0) { if (locked) (void)flock(lfd, LOCK_UN); close(lfd); }
+#endif
     return gate_ok ? 0 : 1;
 }
 
