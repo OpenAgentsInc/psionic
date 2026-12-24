@@ -102,6 +102,8 @@ typedef struct {
     uint8_t         tok_lens[33000];
     uint32_t        ht_key[131072];
     int32_t         ht_rank[131072];
+    uint8_t         bpe_sha256[32];
+    void           *cartridges;
 
     int             use_metal;
     int             coreml_avail;
@@ -254,6 +256,7 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
     if (!bblob || fread(bblob, 1, (size_t)bsz, bf) != (size_t)bsz) { fclose(bf); free(bblob); return -1; }
     fclose(bf);
 
+    zc_sha256_bytes((coax_rv_u8){bblob, (int64_t)bsz}, (coax_v_u8){m->bpe_sha256, 32});
     coax_t_ZbpeResult up = zbpe_unpack_binary(
         (coax_rv_u8){bblob, (int64_t)bsz},
         (coax_v_t_ZbpeRule){m->rules, 32480},
@@ -2071,6 +2074,8 @@ static void zg_format_probe_json(ZgModel *m, const char *txt, size_t len, int la
     sb_append(resp, "]}", 2);
 }
 
+#include "zealot-gate-cartridge.h"
+
 static void send_http_json(int cfd, int status, const char *status_txt, const char *json, size_t jlen) {
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -2134,7 +2139,29 @@ static void *zg_http_conn_worker(void *arg) {
         const char *dev = "cpu-simd";
 #endif
         if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-            sb_addf(&sb, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"zealot-gate-96m-q8-v1\"}", backend);
+            const ZgCartridgeBank *cb = (const ZgCartridgeBank *)m->cartridges;
+            sb_addf(&sb, "{\"ok\":true,\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"zealot-gate-96m-q8-v1\",\"base_trunk_loaded\":%s,\"cartridge_count\":%d,\"cartridges\":[",
+                    backend, (cb && cb->base_trunk.loaded) ? "true" : "false", cb ? cb->count : 0);
+            if (cb) {
+                for (int ci = 0; ci < cb->count; ci++) sb_addf(&sb, "%s\"%s\"", ci ? "," : "", cb->items[ci].id);
+            }
+            sb_append(&sb, "]}", 2);
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/cartridges") == 0) {
+            const ZgCartridgeBank *cb = (const ZgCartridgeBank *)m->cartridges;
+            if (cb) {
+                zg_format_cartridges_list_json(cb, &sb);
+            } else {
+                sb_append(&sb, "{\"ok\":true,\"base_trunk_loaded\":false,\"cartridge_count\":0,\"cartridges\":[]}", 77);
+            }
+            send_http_json(cfd, 200, "OK", sb.data, sb.len);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/zealot/cartridge") == 0) {
+            const ZgCartridgeBank *cb = (const ZgCartridgeBank *)m->cartridges;
+            if (cb) {
+                zg_handle_cartridge_http(m, cb, body, blen, &sb);
+            } else {
+                sb_append(&sb, "{\"ok\":false,\"error\":\"cartridge_bank_uninitialized\"}", 51);
+            }
             send_http_json(cfd, 200, "OK", sb.data, sb.len);
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/props") == 0 || strcmp(path, "/server_info") == 0)) {
             sb_addf(&sb, "{\"ok\":true,\"model_id\":\"zealot-gate-96m-q8-v1\",\"backend\":\"%s\",\"device\":\"%s\",\"default_layout\":\"state_sees_no_questions\",\"hidden_size\":768,\"layers\":16,\"vocab_size\":32768,\"decision\":true,\"kv_eviction_bytes\":0}",
@@ -2391,20 +2418,31 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
-    const char *model_path = NULL;
-    const char *zbpe_path  = NULL;
-    const char *host       = "127.0.0.1";
-    int port               = 8094;
-    int force_cpu          = 0;
-    int bench_lat          = 0;
-    int bench_speed        = 0;
-    int check_par          = 0;
-    int ffn_dim_cli        = 1280;
-    const char *probe_arg  = NULL;
+    const char *model_path          = NULL;
+    const char *zbpe_path           = NULL;
+    const char *base_trunk_path     = NULL;
+    const char *base_trunk_sha_hex  = NULL;
+    const char *cartridges_dir      = NULL;
+    const char *cartridge_files[8]  = {0};
+    int         n_cartridge_files   = 0;
+    int         no_cartridges       = 0;
+    const char *host                = "127.0.0.1";
+    int port                        = 8094;
+    int force_cpu                   = 0;
+    int bench_lat                   = 0;
+    int bench_speed                 = 0;
+    int check_par                   = 0;
+    int ffn_dim_cli                 = 1280;
+    const char *probe_arg           = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
         else if (strcmp(argv[i], "--zbpe") == 0 && i + 1 < argc) zbpe_path = argv[++i];
+        else if (strcmp(argv[i], "--base-trunk") == 0 && i + 1 < argc) base_trunk_path = argv[++i];
+        else if (strcmp(argv[i], "--base-trunk-sha256") == 0 && i + 1 < argc) base_trunk_sha_hex = argv[++i];
+        else if (strcmp(argv[i], "--cartridges-dir") == 0 && i + 1 < argc) cartridges_dir = argv[++i];
+        else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc && n_cartridge_files < 8) cartridge_files[n_cartridge_files++] = argv[++i];
+        else if (strcmp(argv[i], "--no-cartridges") == 0) no_cartridges = 1;
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ffn-dim") == 0 && i + 1 < argc) ffn_dim_cli = atoi(argv[++i]);
@@ -2428,6 +2466,40 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (ffn_dim_cli == 640 || ffn_dim_cli == 1280) m.default_ffn_dim = ffn_dim_cli;
+
+    ZgCartridgeBank *cart_bank = (ZgCartridgeBank *)calloc(1, sizeof(ZgCartridgeBank));
+    if (cart_bank) {
+        zg_cartridge_bank_init(cart_bank, m.bpe_sha256, base_trunk_sha_hex);
+        if (!no_cartridges) {
+            const char *hm = getenv("HOME");
+            char auto_bt[4096] = {0};
+            if (base_trunk_path && base_trunk_path[0]) {
+                snprintf(auto_bt, sizeof(auto_bt), "%s", base_trunk_path);
+            } else if (hm) {
+                snprintf(auto_bt, sizeof(auto_bt), "%s/.openagents/models/zealot-base-96m-v1/zealot-base-96m-q8-v1.zq8", hm);
+            }
+            if (auto_bt[0] && access(auto_bt, R_OK) == 0) {
+                if (zg_load_base_trunk(&cart_bank->base_trunk, auto_bt) == 0) {
+                    fprintf(stderr, "[zealot-cartridge] Loaded frozen base trunk: %s (%.2f MB)\n",
+                            auto_bt, (double)cart_bank->base_trunk.mmap_bytes / 1e6);
+                }
+            }
+            for (int ci = 0; ci < n_cartridge_files; ci++) {
+                zg_cartridge_mount_file(cart_bank, cartridge_files[ci]);
+            }
+            if (cartridges_dir && cartridges_dir[0]) {
+                zg_cartridge_mount_dir(cart_bank, cartridges_dir);
+            } else if (n_cartridge_files == 0) {
+                char auto_cd[4160];
+                struct stat mst;
+                if (stat(model_path, &mst) == 0 && S_ISDIR(mst.st_mode)) {
+                    snprintf(auto_cd, sizeof(auto_cd), "%.4095s/cartridges-v2-psionic-native", model_path);
+                    if (access(auto_cd, R_OK) == 0) zg_cartridge_mount_dir(cart_bank, auto_cd);
+                }
+            }
+        }
+        m.cartridges = cart_bank;
+    }
 
     int rc = 0;
     if (check_par) rc = run_bench_and_parity(&m, 1);
@@ -2460,6 +2532,7 @@ int main(int argc, char **argv) {
 #if defined(PSIONIC_ZEALOT_METAL)
     if (m.metal) zg_metal_close(m.metal);
 #endif
+    if (cart_bank) { zg_cartridge_bank_free(cart_bank); free(cart_bank); }
     if (m.mmap_base) munmap((void *)m.mmap_base, m.mmap_bytes);
     if (m.mmap_fd >= 0) close(m.mmap_fd);
     return rc;

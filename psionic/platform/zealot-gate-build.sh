@@ -28,6 +28,7 @@ if [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_BIN.trust.json" ]; then
   psionic_coax_trust "$OUT_BIN.trust.json" "$COAX_BIN" --pkg "coax=$COAX_LIB" --library -- \
     "$REPO_ROOT/psionic/lib/fast-encoder.coax" \
     "$REPO_ROOT/psionic/lib/zealot-bpe.coax" \
+    "$REPO_ROOT/psionic/lib/zealot-cartridge.coax" \
     "$REPO_ROOT/psionic/lib/post-train/zealot-distill.coax"
 fi
 
