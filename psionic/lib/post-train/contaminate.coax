@@ -790,13 +790,17 @@ ct_direct_13gram_hash :: (words: [] const u64, start: int) -> u64 #effects(all) 
 //         CyberGym, and internal OpenAgents `evals/`.
 // ===========================================================================
 
-CT_SHA256_BYTES     :: 32;
-CT_SHA256_HEX       :: 64;
-CT_MINHASH_BANDS    :: 64;
-CT_MINHASH_MAX_U64  :: cast(u64) 0xffffffffffffffff;
-CT_MIX_GAMMA        :: cast(u64) 0x9e3779b97f4a7c15;
-CT_MIX_C1           :: cast(u64) 0xbf58476d1ce4e5b9;
-CT_MIX_C2           :: cast(u64) 0x94d049bb133111eb;
+CT_SHA256_BYTES        :: 32;
+CT_SHA256_HEX          :: 64;
+CT_MINHASH_BANDS       :: 64;
+CT_MINHASH_MAX_U64     :: cast(u64) 0xffffffffffffffff;
+CT_MIX_GAMMA           :: cast(u64) 0x9e3779b97f4a7c15;
+CT_MIX_C1              :: cast(u64) 0xbf58476d1ce4e5b9;
+CT_MIX_C2              :: cast(u64) 0x94d049bb133111eb;
+CT_SHINGLE_K           :: 8;
+CT_SHINGLE_MIN_TOKENS  :: 16;
+CT_JUMP_RATIO_MAX      :: 0.95;
+CT_LOSS_MAX_FINITE     :: 1.0e12;
 
 CtZealotSuite :: enum u8 {
     TerminalBench2_0;
@@ -809,6 +813,7 @@ CtZealotSuite :: enum u8 {
     SciCode;
     CyberGym;
     OaEvals;
+    ZealotGateBench;
 }
 
 // Zero value is InvalidInput so uninitialized results fail closed.
@@ -819,6 +824,14 @@ CtZealotVerdict :: enum u8 {
     MinHashJaccardOverlap;
     RepoOverlap;
     CommitOverlap;
+    SubspanContainmentOverlap;
+}
+
+CtTemporalSplit :: enum u8 {
+    RejectInvalid;
+    TrainPrecutoff;
+    ValPrecutoff;
+    ValPostcutoff;
 }
 
 CtSha256Entry :: struct {
@@ -844,6 +857,13 @@ CtZealotCommitEntry :: struct {
     sha: [CT_MAX_SHA_HEX] u8;
 }
 
+CtShingleItemEntry :: struct {
+    suite: CtZealotSuite;
+    token_count: int;
+    shingle_offset: int;
+    shingle_count: int;
+}
+
 CtZealotLedger :: struct {
     sha256s: [] CtSha256Entry;
     sha256_count: int;
@@ -853,6 +873,11 @@ CtZealotLedger :: struct {
     repo_count: int;
     commits: [] CtZealotCommitEntry;
     commit_count: int;
+    shingle_items: [] CtShingleItemEntry;
+    shingle_item_count: int;
+    shingle_hashes: [] u64;
+    shingle_hash_count: int;
+    cand_scratch: [] u64;
 }
 
 CtZealotRegResult :: struct {
@@ -867,6 +892,27 @@ CtZealotAuditResult :: struct {
     matched_index: int;
     max_minhash_hits: int;
     candidate_ngrams: int;
+    max_containment_permille: int;
+}
+
+CtShingle8Roller :: struct {
+    ring: [CT_SHINGLE_K] u64;
+    roll: u64;
+    seen_tokens: int;
+    lead_pow: u64;
+}
+
+CtDecontamBpbReport :: struct {
+    ok: bool;
+    total_items: int;
+    quarantined_items: int;
+    repo_count: int;
+    unfiltered_bpb: f64;
+    unfiltered_ci95_lo: f64;
+    unfiltered_ci95_hi: f64;
+    decontaminated_bpb: f64;
+    decontaminated_ci95_lo: f64;
+    decontaminated_ci95_hi: f64;
 }
 
 ct_zealot_suite_name :: (suite: CtZealotSuite) -> string #export_c #effects(all) {
@@ -879,7 +925,8 @@ ct_zealot_suite_name :: (suite: CtZealotSuite) -> string #export_c #effects(all)
     if suite == CtZealotSuite.LiveCodeBench { return "LiveCodeBench"; }
     if suite == CtZealotSuite.SciCode { return "SciCode"; }
     if suite == CtZealotSuite.CyberGym { return "CyberGym"; }
-    return "evals/";
+    if suite == CtZealotSuite.OaEvals { return "evals/"; }
+    return "ZealotGate-Bench";
 }
 
 ct_zealot_suite_parse :: (name: string, out_suite: [] CtZealotSuite) -> bool #export_c #effects(all) {
@@ -894,6 +941,7 @@ ct_zealot_suite_parse :: (name: string, out_suite: [] CtZealotSuite) -> bool #ex
     if name == "SciCode" { out_suite[0] = CtZealotSuite.SciCode; return true; }
     if name == "CyberGym" { out_suite[0] = CtZealotSuite.CyberGym; return true; }
     if name == "evals/" { out_suite[0] = CtZealotSuite.OaEvals; return true; }
+    if name == "ZealotGate-Bench" { out_suite[0] = CtZealotSuite.ZealotGateBench; return true; }
     return false;
 }
 
@@ -969,11 +1017,133 @@ ct_minhash_jaccard_at_least_half :: (hits: int) -> bool #export_c #effects(all) 
     return hits >= CT_MINHASH_BANDS / 2 && hits <= CT_MINHASH_BANDS;
 }
 
+ct_shingle8_init :: () -> CtShingle8Roller #effects(all) {
+    p: u64 = 1;
+    for k: 0..<(CT_SHINGLE_K - 1) {
+        p = mul_wrap(p, CT_ROLL_BASE);
+    }
+    return CtShingle8Roller.{lead_pow = p};
+}
+
+// Feed one normalized token hash into the 8-token Karp-Rabin roller; returns true
+// once the window holds 8 tokens (`r[0].roll` is the current 64-bit 8-shingle hash).
+ct_shingle8_push :: (r: [] CtShingle8Roller, tok_h: u64) -> bool #effects(all) {
+    slot := r[0].seen_tokens % CT_SHINGLE_K;
+    if r[0].seen_tokens < CT_SHINGLE_K {
+        r[0].ring[slot] = tok_h;
+        r[0].roll = add_wrap(mul_wrap(r[0].roll, CT_ROLL_BASE), tok_h);
+        r[0].seen_tokens += 1;
+        return r[0].seen_tokens == CT_SHINGLE_K;
+    }
+    oldest := r[0].ring[slot];
+    r[0].ring[slot] = tok_h;
+    without_lead := sub_wrap(r[0].roll, mul_wrap(oldest, r[0].lead_pow));
+    r[0].roll = add_wrap(mul_wrap(without_lead, CT_ROLL_BASE), tok_h);
+    r[0].seen_tokens += 1;
+    return true;
+}
+
+ct_sift_down_u64 :: (vals: [] u64, start: int, end_excl: int) #effects(all) {
+    root := start;
+    while 2 * root + 1 < end_excl {
+        left := 2 * root + 1;
+        best := root;
+        if vals[best] < vals[left] { best = left; } // mutant: equivalent (equal u64 swap preserves identical order)
+        right := left + 1;
+        if right < end_excl && vals[best] < vals[right] { best = right; } // mutant: equivalent (equal u64 swap preserves identical order)
+        if best == root { return; }
+        tmp := vals[root];
+        vals[root] = vals[best];
+        vals[best] = tmp;
+        root = best;
+    }
+}
+
+ct_sort_dedup_u64 :: (vals: [] u64, n: int) -> int #effects(all) {
+    if n <= 0 { return 0; }
+    idx := n / 2; // mutant: equivalent (for idx >= n/2, 2*idx + 1 >= n so sift_down is a 0-iteration leaf no-op)
+    while idx > 0 {
+        idx -= 1;
+        ct_sift_down_u64(vals, idx, n);
+    }
+    end_idx := n;
+    while end_idx > 1 { // mutant: equivalent (end_idx == 1 swaps vals[0] with itself and calls sift_down with end_excl == 0)
+        end_idx -= 1;
+        tmp := vals[0];
+        vals[0] = vals[end_idx];
+        vals[end_idx] = tmp;
+        ct_sift_down_u64(vals, 0, end_idx);
+    }
+    write := 1;
+    for i: 1..<n {
+        if vals[i] != vals[write - 1] {
+            vals[write] = vals[i];
+            write += 1;
+        }
+    }
+    return write;
+}
+
+ct_sorted_u64_contains :: (sorted: [] const u64, target: u64) -> bool #effects(all) {
+    lo := 0;
+    hi := sorted.count;
+    while lo < hi {
+        mid := lo + (hi - lo) / 2; // mutant: equivalent (for hi > lo, (hi - lo)/3 stays in [0, hi - lo) preserving exact sorted-search termination and result)
+        v := sorted[mid];
+        if v == target { return true; }
+        if v < target { // mutant: equivalent (v == target already returned true on the line above)
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+// Extract sorted distinct 64-bit Karp-Rabin 8-token shingles from `text` into `out_hashes`
+// and write total normalized token count to `out_tokens[0]`.
+// Returns distinct shingle count (`>= 0`), `-1` on invalid input, or `-2` on capacity overflow.
+ct_extract_distinct_8shingles :: (text: string, out_hashes: [] u64, out_tokens: [] int) -> int #export_c #effects(all) {
+    if !ct_text_valid(text) || out_tokens.count < 1 { return -1; }
+    r: [1] CtShingle8Roller;
+    r[0] = ct_shingle8_init();
+    cur: [1] int;
+    th: [1] u64;
+    toks := 0;
+    raw_n := 0;
+    while ct_next_word_hash(text, cur[..], th[..]) {
+        toks += 1;
+        if ct_shingle8_push(r[..], th[0]) {
+            if raw_n >= out_hashes.count { return -2; }
+            out_hashes[raw_n] = r[0].roll;
+            raw_n += 1;
+        }
+    }
+    out_tokens[0] = toks;
+    return ct_sort_dedup_u64(out_hashes, raw_n);
+}
+
+// Exact integer predicate for asymmetric 8-token shingle containment >= 40% (`hits / total >= 2 / 5`)
+// on evaluation items of length `eval_tokens >= 16`.
+ct_containment_at_least_40pct :: (hits: int, total_distinct: int, eval_tokens: int) -> bool #export_c #effects(all) {
+    if eval_tokens < CT_SHINGLE_MIN_TOKENS || total_distinct < 1 { return false; }
+    if hits < 0 || hits > total_distinct { return false; } // mutant: equivalent (hits == 0 yields 0 >= 2 * total_distinct == false since total_distinct >= 1)
+    return hits * 5 >= total_distinct * 2;
+}
+
 ct_zealot_ledger_valid :: (led: CtZealotLedger) -> bool #effects(all) {
-    return led.sha256_count >= 0 && led.sha256_count <= led.sha256s.count &&
-           led.minhash_count >= 0 && led.minhash_count <= led.minhashes.count &&
-           led.repo_count >= 0 && led.repo_count <= led.repos.count &&
-           led.commit_count >= 0 && led.commit_count <= led.commits.count;
+    if !(led.sha256_count >= 0 && led.sha256_count <= led.sha256s.count &&
+         led.minhash_count >= 0 && led.minhash_count <= led.minhashes.count &&
+         led.repo_count >= 0 && led.repo_count <= led.repos.count &&
+         led.commit_count >= 0 && led.commit_count <= led.commits.count &&
+         led.shingle_item_count >= 0 && led.shingle_item_count <= led.shingle_items.count &&
+         led.shingle_hash_count >= 0 && led.shingle_hash_count <= led.shingle_hashes.count) {
+        return false;
+    }
+    if led.shingle_items.count > 0 && led.cand_scratch.count < 1 {
+        return false;
+    }
+    return true;
 }
 
 ct_zealot_open_ledger :: (
@@ -990,7 +1160,29 @@ ct_zealot_open_ledger :: (
     };
 }
 
-// Register a benchmark document into Layer 1 (exact SHA-256) and Layer 2 (13-gram MinHash).
+ct_zealot_open_ledger_with_shingles :: (
+    sha256s: [] CtSha256Entry,
+    minhashes: [] CtMinHashEntry,
+    repos: [] CtZealotRepoEntry,
+    commits: [] CtZealotCommitEntry,
+    shingle_items: [] CtShingleItemEntry,
+    shingle_hashes: [] u64,
+    cand_scratch: [] u64
+) -> CtZealotLedger #export_c #effects(all) {
+    return CtZealotLedger.{
+        sha256s = sha256s,
+        minhashes = minhashes,
+        repos = repos,
+        commits = commits,
+        shingle_items = shingle_items,
+        shingle_hashes = shingle_hashes,
+        cand_scratch = cand_scratch
+    };
+}
+
+// Register a benchmark document into Layer 1 (exact SHA-256), Layer 2 (13-gram MinHash),
+// and — when shingle tables are attached and `token_count >= 16` — Layer 2b (asymmetric
+// distinct 8-token Karp-Rabin shingles, persisting 0 raw confirm/vault text bytes).
 ct_zealot_register_document :: (
     led: CtZealotLedger,
     suite: CtZealotSuite,
@@ -1027,8 +1219,23 @@ ct_zealot_register_document :: (
         if !has_mh { need_mh = 1; }
     }
 
+    need_sh_item := 0;
+    sh_distinct := 0; // mutant: equivalent (overwritten by ct_extract_distinct_8shingles before need_sh_item == 1)
+    tok_cnt: [1] int;
+    if led.shingle_items.count > 0 && need_sha == 1 {
+        sh_distinct = ct_extract_distinct_8shingles(doc_text, led.cand_scratch, tok_cnt[..]);
+        if sh_distinct == -2 {
+            return CtZealotRegResult.{status = CtRegStatus.capacity, ledger = led};
+        }
+        if tok_cnt[0] >= CT_SHINGLE_MIN_TOKENS { // mutant: equivalent (tok_cnt >= 16 implies >= 9 raw 8-shingles => sh_distinct >= 1)
+            need_sh_item = 1;
+        }
+    }
+
     if led.sha256_count + need_sha > led.sha256s.count ||
-       led.minhash_count + need_mh > led.minhashes.count {
+       led.minhash_count + need_mh > led.minhashes.count ||
+       led.shingle_item_count + need_sh_item > led.shingle_items.count ||
+       (need_sh_item == 1 && led.shingle_hash_count + sh_distinct > led.shingle_hashes.count) {
         return CtZealotRegResult.{status = CtRegStatus.capacity, ledger = led};
     }
 
@@ -1042,6 +1249,21 @@ ct_zealot_register_document :: (
     if need_mh == 1 {
         next.minhashes[next.minhash_count] = CtMinHashEntry.{suite = suite, ngram_count = ng, sig = sig};
         next.minhash_count += 1;
+        added += 1;
+    }
+    if need_sh_item == 1 {
+        off := next.shingle_hash_count;
+        for k: 0..<sh_distinct {
+            next.shingle_hashes[off + k] = led.cand_scratch[k];
+        }
+        next.shingle_items[next.shingle_item_count] = CtShingleItemEntry.{
+            suite = suite,
+            token_count = tok_cnt[0],
+            shingle_offset = off,
+            shingle_count = sh_distinct
+        };
+        next.shingle_item_count += 1;
+        next.shingle_hash_count += sh_distinct;
         added += 1;
     }
     return CtZealotRegResult.{status = CtRegStatus.ok, ledger = next, added = added};
@@ -1223,11 +1445,49 @@ ct_zealot_check_candidate :: (
         }
     }
 
+    // Layer 2b: Asymmetric 8-token rolling Karp-Rabin containment (`>= 40%` of distinct
+    // 8-shingles of any registered eval item with `token_count >= 16`).
+    best_permille := 0;
+    if led.shingle_item_count > 0 {
+        cand_toks: [1] int;
+        cand_sh_n := ct_extract_distinct_8shingles(candidate_text, led.cand_scratch, cand_toks[..]);
+        if cand_sh_n < 0 {
+            return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+        }
+        cand_sorted := led.cand_scratch[0..<cand_sh_n];
+        for idx: 0..<led.shingle_item_count {
+            item := led.shingle_items[idx];
+            if item.shingle_offset < 0 || item.shingle_count < 1 ||
+               item.shingle_offset + item.shingle_count > led.shingle_hash_count {
+                return CtZealotAuditResult.{verdict = CtZealotVerdict.InvalidInput, matched_index = -1};
+            }
+            sh_hits := 0;
+            for k: 0..<item.shingle_count {
+                if ct_sorted_u64_contains(cand_sorted, led.shingle_hashes[item.shingle_offset + k]) {
+                    sh_hits += 1;
+                }
+            }
+            permille := (sh_hits * 1000) / item.shingle_count;
+            if permille > best_permille { best_permille = permille; } // mutant: equivalent (permille == best_permille writes identical value)
+            if ct_containment_at_least_40pct(sh_hits, item.shingle_count, item.token_count) {
+                return CtZealotAuditResult.{
+                    verdict = CtZealotVerdict.SubspanContainmentOverlap,
+                    matched_suite = item.suite,
+                    matched_index = idx,
+                    max_minhash_hits = best_hits,
+                    candidate_ngrams = ng,
+                    max_containment_permille = permille
+                };
+            }
+        }
+    }
+
     return CtZealotAuditResult.{
         verdict = CtZealotVerdict.Clean,
         matched_index = -1,
         max_minhash_hits = best_hits,
-        candidate_ngrams = ng
+        candidate_ngrams = ng,
+        max_containment_permille = best_permille
     };
 }
 
@@ -1309,13 +1569,288 @@ ct_zealot_sign_receipt :: (
         if sha256_update_checked(st[..], tag_buf[0..<8], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
         if sha256_update_checked(st[..], commit_copy[0..<ce.sha_len], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + <=40B slice)
     }
+    if led.shingle_item_count > 0 {
+        ct_put_le32_u8(tag_buf[..], 0, led.shingle_item_count);
+        ct_put_le32_u8(tag_buf[..], 4, led.shingle_hash_count);
+        if sha256_update_checked(st[..], tag_buf[0..<8], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+        sh_hdr: [12] u8;
+        for idx: 0..<led.shingle_item_count {
+            item := led.shingle_items[idx];
+            if item.token_count < CT_SHINGLE_MIN_TOKENS || item.shingle_offset < 0 || item.shingle_count < 1 ||
+               item.shingle_offset + item.shingle_count > led.shingle_hash_count {
+                return false;
+            }
+            sh_hdr[0] = cast(u8) item.suite;
+            ct_put_le32_u8(sh_hdr[..], 4, item.token_count);
+            ct_put_le32_u8(sh_hdr[..], 8, item.shingle_count);
+            if sha256_update_checked(st[..], sh_hdr[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 12B slice)
+            for k: 0..<item.shingle_count {
+                ct_put_le64_u8(sig_bytes[..], 0, led.shingle_hashes[item.shingle_offset + k]);
+                if sha256_update_checked(st[..], sig_bytes[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 8B slice)
+            }
+        }
+    }
     dig: [CT_SHA256_BYTES] u8;
     if sha256_final_checked(st[..], dig[..], false) != SHA_OK { return false; } // mutant: equivalent (valid stack state + 32B dig)
     return ct_bytes32_to_hex(dig[..], out_hex64);
 }
 
-#test "Zealot 10-suite names, SHA-256 hex helpers, and 64-band MinHash Jaccard >= 0.50 boundaries" {
-    names := [10] string.[
+// Chronological repository partition gate (`psionic#1301` `ZP-03` §3):
+//   - `commit_ts <= 0` or `t_cutoff <= 0` -> `RejectInvalid`
+//   - `commit_ts > t_cutoff`              -> `ValPostcutoff` (`0` train leakage)
+//   - `commit_ts <= t_cutoff`             -> `ValPrecutoff` if held-out file, else `TrainPrecutoff`
+ct_assign_temporal_split :: (commit_ts: int, t_cutoff: int, is_heldout_precutoff: bool) -> CtTemporalSplit #export_c #effects(all) {
+    if commit_ts <= 0 || t_cutoff <= 0 { return CtTemporalSplit.RejectInvalid; }
+    if commit_ts > t_cutoff { return CtTemporalSplit.ValPostcutoff; }
+    return ifx is_heldout_precutoff then CtTemporalSplit.ValPrecutoff else CtTemporalSplit.TrainPrecutoff;
+}
+
+// Byte-exact UTF-8 Bits-Per-Byte (`total_nats / (utf8_byte_count * ln(2))`, `-1.0` on invalid input).
+ct_utf8_bpb :: (total_nats: f64, utf8_bytes: int) -> f64 #export_c #effects(all) {
+    if utf8_bytes < 1 || !(total_nats >= 0.0 && total_nats <= CT_LOSS_MAX_FINITE) {
+        return -1.0;
+    }
+    return total_nats / (f64(utf8_bytes) * log(2.0));
+}
+
+ct_sift_down_f64 :: (vals: [] f64, start: int, end_excl: int) #effects(all) {
+    root := start;
+    while 2 * root + 1 < end_excl {
+        left := 2 * root + 1;
+        best := root;
+        if vals[best] < vals[left] { best = left; } // mutant: equivalent (equal f64 swap preserves identical sorted order)
+        right := left + 1;
+        if right < end_excl && vals[best] < vals[right] { best = right; } // mutant: equivalent (equal f64 swap preserves identical sorted order)
+        if best == root { return; }
+        tmp := vals[root];
+        vals[root] = vals[best];
+        vals[best] = tmp;
+        root = best;
+    }
+}
+
+ct_sort_f64 :: (vals: [] f64) #effects(all) {
+    n := vals.count;
+    idx := n / 2; // mutant: equivalent (for idx >= n/2, 2*idx + 1 >= n so sift_down is a 0-iteration leaf no-op)
+    while idx > 0 {
+        idx -= 1;
+        ct_sift_down_f64(vals, idx, n);
+    }
+    end_idx := n;
+    while end_idx > 1 { // mutant: equivalent (end_idx == 1 swaps vals[0] with itself and calls sift_down with end_excl == 0)
+        end_idx -= 1;
+        tmp := vals[0];
+        vals[0] = vals[end_idx];
+        vals[end_idx] = tmp;
+        ct_sift_down_f64(vals, 0, end_idx);
+    }
+}
+
+ct_median_sorted_f64 :: (sorted: [] const f64) -> f64 #effects(all) {
+    n := sorted.count;
+    mid := n / 2;
+    if (n % 2) == 1 {
+        return sorted[mid];
+    }
+    return 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+// Checkpoint-jump dynamic decontamination (`psionic#1301` `ZP-03` §2):
+//   delta_log_loss[i, k] = log(L[i, k] / L[i, k-1]) - median_{j in cat(i)} log(L[j, k] / L[j, k-1])
+// Quarantines (`out_quarantined[i] = 1`) any evaluation item whose category-relative loss
+// drops by `>= 5.0%` (`exp(delta_log_loss[i, k]) <= 0.95`) in any single interval `(k-1, k)`.
+// Returns total quarantined count (`>= 0`), or `-1` on invalid input.
+ct_checkpoint_jump_quarantine :: (
+    loss_matrix: [] const f64,
+    num_checkpoints: int,
+    num_items: int,
+    categories: [] const s32,
+    scratch_ratios: [] f64,
+    scratch_cat: [] f64,
+    out_quarantined: [] u8,
+    out_min_exp_delta: [] f64
+) -> int #export_c #effects(all) {
+    if num_checkpoints < 2 || num_items < 1 { return -1; }
+    if loss_matrix.count != num_checkpoints * num_items ||
+       categories.count != num_items ||
+       scratch_ratios.count < num_items ||
+       scratch_cat.count < num_items ||
+       out_quarantined.count < num_items ||
+       out_min_exp_delta.count < num_items {
+        return -1;
+    }
+    for i: 0..<num_items {
+        if categories[i] < 0 { return -1; }
+        out_quarantined[i] = 0;
+        out_min_exp_delta[i] = 1.0e9;
+    }
+    for idx: 0..<loss_matrix.count {
+        v := loss_matrix[idx];
+        if !(v > 0.0 && v <= CT_LOSS_MAX_FINITE) { return -1; }
+    }
+
+    for k: 1..<num_checkpoints {
+        prev_off := (k - 1) * num_items;
+        curr_off := k * num_items;
+        for i: 0..<num_items {
+            scratch_ratios[i] = log(loss_matrix[curr_off + i] / loss_matrix[prev_off + i]);
+        }
+        for i: 0..<num_items {
+            cat_i := categories[i];
+            cnt := 0;
+            for j: 0..<num_items {
+                if categories[j] == cat_i {
+                    scratch_cat[cnt] = scratch_ratios[j];
+                    cnt += 1;
+                }
+            }
+            ct_sort_f64(scratch_cat[0..<cnt]);
+            med := ct_median_sorted_f64(scratch_cat[0..<cnt]);
+            delta := scratch_ratios[i] - med;
+            rel_factor := exp(delta);
+            if rel_factor < out_min_exp_delta[i] { // mutant: equivalent (rel_factor == out_min_exp_delta[i] stores identical value)
+                out_min_exp_delta[i] = rel_factor;
+            }
+            if rel_factor <= CT_JUMP_RATIO_MAX {
+                out_quarantined[i] = 1;
+            }
+        }
+    }
+
+    q_total := 0;
+    for i: 0..<num_items {
+        if out_quarantined[i] == 1 { q_total += 1; }
+    }
+    return q_total;
+}
+
+ct_splitmix64_step :: (state: [] u64) -> u64 #effects(all) {
+    z := add_wrap(state[0], CT_MIX_GAMMA);
+    state[0] = z;
+    z = mul_wrap(z ^ (z >> 30), CT_MIX_C1);
+    z = mul_wrap(z ^ (z >> 27), CT_MIX_C2);
+    return z ^ (z >> 31);
+}
+
+// Compute byte-exact `unfiltered_bpb` and conservative `decontaminated_bpb` with
+// 95% confidence intervals resampled at the repository cluster level (`0..<repo_count`).
+// `repo_scratch_f64` must have `>= 2 * repo_count` slots; `repo_scratch_i64` must have `>= 2 * repo_count` slots;
+// `boot_unfiltered` and `boot_decontam` must each have `>= num_resamples` (`>= 40`) slots.
+ct_repo_bootstrap_bpb :: (
+    item_nats: [] const f64,
+    item_utf8_bytes: [] const int,
+    item_repo_ids: [] const s32,
+    quarantined: [] const u8,
+    repo_count: int,
+    num_resamples: int,
+    seed: u64,
+    repo_scratch_f64: [] f64,
+    repo_scratch_i64: [] int,
+    boot_unfiltered: [] f64,
+    boot_decontam: [] f64
+) -> CtDecontamBpbReport #export_c #effects(all) {
+    n := item_nats.count;
+    if repo_count < 1 || num_resamples < 40 {
+        return CtDecontamBpbReport.{ok = false};
+    }
+    if item_utf8_bytes.count != n || item_repo_ids.count != n || quarantined.count != n ||
+       repo_scratch_f64.count < 2 * repo_count || repo_scratch_i64.count < 2 * repo_count ||
+       boot_unfiltered.count < num_resamples || boot_decontam.count < num_resamples {
+        return CtDecontamBpbReport.{ok = false};
+    }
+
+    for r: 0..<(2 * repo_count) {
+        repo_scratch_f64[r] = 0.0;
+        repo_scratch_i64[r] = 0;
+    }
+
+    all_nats := 0.0;
+    all_bytes := 0;
+    clean_nats := 0.0;
+    clean_bytes := 0;
+    q_count := 0;
+
+    for i: 0..<n {
+        nats_i := item_nats[i];
+        bytes_i := item_utf8_bytes[i];
+        rid := cast(int) item_repo_ids[i];
+        qflag := quarantined[i];
+        if bytes_i < 1 || rid < 0 || rid >= repo_count || qflag > 1 ||
+           !(nats_i >= 0.0 && nats_i <= CT_LOSS_MAX_FINITE) {
+            return CtDecontamBpbReport.{ok = false};
+        }
+        all_nats += nats_i;
+        all_bytes += bytes_i;
+        repo_scratch_f64[rid] += nats_i;
+        repo_scratch_i64[rid] += bytes_i;
+        if qflag == 0 {
+            clean_nats += nats_i;
+            clean_bytes += bytes_i;
+            repo_scratch_f64[repo_count + rid] += nats_i;
+            repo_scratch_i64[repo_count + rid] += bytes_i;
+        } else {
+            q_count += 1;
+        }
+    }
+
+    if clean_bytes < 1 {
+        return CtDecontamBpbReport.{ok = false};
+    }
+
+    // Require every declared repository `0..<repo_count` to have >= 1 byte so empty ghost repos never divide by zero.
+    for r: 0..<repo_count {
+        if repo_scratch_i64[r] < 1 {
+            return CtDecontamBpbReport.{ok = false};
+        }
+    }
+
+    unfilt_pt := ct_utf8_bpb(all_nats, all_bytes);
+    clean_raw := ct_utf8_bpb(clean_nats, clean_bytes);
+    decont_pt := ifx clean_raw > unfilt_pt then clean_raw else unfilt_pt; // mutant: equivalent (clean_raw == unfilt_pt yields identical value)
+
+    rng: [1] u64;
+    rng[0] = seed;
+    rmod := cast(u64) repo_count;
+    for b: 0..<num_resamples {
+        d_all_n := 0.0;
+        d_all_b := 0;
+        d_cln_n := 0.0;
+        d_cln_b := 0;
+        for k: 0..<repo_count {
+            pick := cast(int) (ct_splitmix64_step(rng[..]) % rmod);
+            d_all_n += repo_scratch_f64[pick];
+            d_all_b += repo_scratch_i64[pick];
+            d_cln_n += repo_scratch_f64[repo_count + pick];
+            d_cln_b += repo_scratch_i64[repo_count + pick];
+        }
+        u_b := ct_utf8_bpb(d_all_n, d_all_b);
+        c_b := ifx d_cln_b > 0 then ct_utf8_bpb(d_cln_n, d_cln_b) else decont_pt;
+        boot_unfiltered[b] = u_b;
+        boot_decontam[b] = ifx c_b > u_b then c_b else u_b; // mutant: equivalent (c_b == u_b yields identical value)
+    }
+
+    ct_sort_f64(boot_unfiltered[0..<num_resamples]);
+    ct_sort_f64(boot_decontam[0..<num_resamples]);
+    tail_k := num_resamples / 40;
+    lo_idx := tail_k;
+    hi_idx := num_resamples - 1 - tail_k;
+
+    return CtDecontamBpbReport.{
+        ok = true,
+        total_items = n,
+        quarantined_items = q_count,
+        repo_count = repo_count,
+        unfiltered_bpb = unfilt_pt,
+        unfiltered_ci95_lo = boot_unfiltered[lo_idx],
+        unfiltered_ci95_hi = boot_unfiltered[hi_idx],
+        decontaminated_bpb = decont_pt,
+        decontaminated_ci95_lo = boot_decontam[lo_idx],
+        decontaminated_ci95_hi = boot_decontam[hi_idx]
+    };
+}
+
+#test "Zealot 11-suite names, SHA-256 hex helpers, and 64-band MinHash Jaccard >= 0.50 boundaries" {
+    names := [11] string.[
         "Terminal-Bench 2.0",
         "Terminal-Bench 4.1 (tb41_dev)",
         "Terminal-Bench 4.1 (tb41_confirm)",
@@ -1325,10 +1860,11 @@ ct_zealot_sign_receipt :: (
         "LiveCodeBench",
         "SciCode",
         "CyberGym",
-        "evals/"
+        "evals/",
+        "ZealotGate-Bench"
     ];
     parsed: [1] CtZealotSuite;
-    for idx: 0..<10 {
+    for idx: 0..<11 {
         parsed[0] = ifx idx == 0 then CtZealotSuite.OaEvals else CtZealotSuite.TerminalBench2_0;
         #assert ct_zealot_suite_parse(names[idx], parsed[..]);
         #assert cast(int) (cast(u8) parsed[0]) == idx;
@@ -1626,4 +2162,615 @@ ct_zealot_sign_receipt :: (
     mut_led.commits[0].sha_len = 41;
     #assert !ct_zealot_sign_receipt(mut_led, 10, 1, 0, hex_b[..]);
     mut_led.commits[0].sha_len = orig_clen;
+}
+
+ct_direct_8shingle_hash :: (words: [] const u64, start: int) -> u64 #effects(all) {
+    acc: u64 = 0;
+    for j: 0..<CT_SHINGLE_K {
+        acc = add_wrap(mul_wrap(acc, CT_ROLL_BASE), words[start + j]);
+    }
+    return acc;
+}
+
+ct_write_numbered_tok :: (buf: [] u8, pos: int, pfx: string, idx: int) -> int #effects(all) {
+    p := pos;
+    for c: pfx { buf[p] = c; p += 1; }
+    d3 := idx / 1000;
+    d2 := (idx / 100) % 10;
+    d1 := (idx / 10) % 10;
+    d0 := idx % 10;
+    buf[p]     = cast(u8) ('0' + d3);
+    buf[p + 1] = cast(u8) ('0' + d2);
+    buf[p + 2] = cast(u8) ('0' + d1);
+    buf[p + 3] = cast(u8) ('0' + d0);
+    buf[p + 4] = ' ';
+    return p + 5;
+}
+
+#forall "rolling 64-bit Karp-Rabin 8-token shingles match direct polynomial oracle across wraparound turns" extra_words: 0..<18 {
+    n_words := CT_SHINGLE_K + extra_words;
+    buf: [256] u8;
+    word_hashes: [32] u64;
+    pos := 0;
+    for w: 0..<n_words {
+        c0 := cast(u8) ('a' + (w % 26));
+        c1 := cast(u8) ('0' + (w / 10));
+        c2 := cast(u8) ('0' + (w % 10));
+        buf[pos] = c0; buf[pos + 1] = '_'; buf[pos + 2] = c1; buf[pos + 3] = c2; buf[pos + 4] = ' ';
+        pos += 5;
+        wbytes := [4] u8.[c0, '_', c1, c2];
+        word_hashes[w] = ct_fnv1a_oracle(wbytes[..]);
+    }
+    sh_out: [32] u64;
+    tok_cnt: [1] int;
+    dist := ct_extract_distinct_8shingles(cast(string) buf[0..<pos], sh_out[..], tok_cnt[..]);
+    #assert tok_cnt[0] == n_words && dist == extra_words + 1;
+    for k: 0..<dist {
+        want := ct_direct_8shingle_hash(word_hashes[..], k);
+        #assert ct_sorted_u64_contains(sh_out[0..<dist], want);
+    }
+    for k: 1..<dist {
+        #assert sh_out[k - 1] < sh_out[k];
+    }
+}
+
+#test "ZP-03 8-token containment boundaries, ledger validation, and ZLR1 shingle receipt" #steps 16000000 {
+    // 1. Exact boundary checks for sort/dedup, binary search, and 40% / len>=16 predicate
+    arr0: [1] u64;
+    #assert ct_sort_dedup_u64(arr0[..], 0) == 0 && ct_sort_dedup_u64(arr0[..], -1) == 0;
+    arr1 := [1] u64.[42];
+    #assert ct_sort_dedup_u64(arr1[..], 1) == 1 && arr1[0] == 42;
+    arr2 := [2] u64.[9, 3];
+    #assert ct_sort_dedup_u64(arr2[..], 2) == 2 && arr2[0] == 3 && arr2[1] == 9;
+    arr4_asc := [4] u64.[1, 2, 3, 4];
+    #assert ct_sort_dedup_u64(arr4_asc[..], 4) == 4 && arr4_asc[0] == 1 && arr4_asc[1] == 2 && arr4_asc[2] == 3 && arr4_asc[3] == 4;
+    arr5_asc := [5] u64.[1, 2, 5, 3, 4];
+    #assert ct_sort_dedup_u64(arr5_asc[..], 5) == 5 && arr5_asc[0] == 1 && arr5_asc[1] == 2 && arr5_asc[2] == 3 && arr5_asc[3] == 4 && arr5_asc[4] == 5;
+    arr6_mix := [6] u64.[60, 10, 50, 20, 40, 30];
+    #assert ct_sort_dedup_u64(arr6_mix[..], 6) == 6 && arr6_mix[0] == 10 && arr6_mix[1] == 20 && arr6_mix[2] == 30 && arr6_mix[3] == 40 && arr6_mix[4] == 50 && arr6_mix[5] == 60;
+    arr6_trap := [6] u64.[9, 1, 5, 2, 8, 0];
+    #assert ct_sort_dedup_u64(arr6_trap[..], 6) == 6 && arr6_trap[0] == 0 && arr6_trap[1] == 1 && arr6_trap[2] == 2 && arr6_trap[3] == 5 && arr6_trap[4] == 8 && arr6_trap[5] == 9;
+    sd_u := [5] u64.[10, 1, 5, 2, 8];
+    ct_sift_down_u64(sd_u[..], 1, 5);
+    #assert sd_u[1] == 8 && sd_u[2] == 5 && sd_u[4] == 1;
+    arr_dup := [7] u64.[50, 10, 30, 10, 40, 20, 30];
+    nd := ct_sort_dedup_u64(arr_dup[..], 7);
+    #assert nd == 5;
+    #assert arr_dup[0] == 10 && arr_dup[1] == 20 && arr_dup[2] == 30 && arr_dup[3] == 40 && arr_dup[4] == 50;
+    s5 := arr_dup[0..<5];
+    #assert !ct_sorted_u64_contains(s5[0..<0], 10);
+    #assert !ct_sorted_u64_contains(s5, 5) && !ct_sorted_u64_contains(s5, 15) && !ct_sorted_u64_contains(s5, 25);
+    #assert !ct_sorted_u64_contains(s5, 35) && !ct_sorted_u64_contains(s5, 45) && !ct_sorted_u64_contains(s5, 55);
+    for idx: 0..<5 { #assert ct_sorted_u64_contains(s5, s5[idx]); }
+    s4 := arr_dup[0..<4];
+    #assert !ct_sorted_u64_contains(s4, 5) && !ct_sorted_u64_contains(s4, 25) && !ct_sorted_u64_contains(s4, 45);
+    for idx: 0..<4 { #assert ct_sorted_u64_contains(s4, s4[idx]); }
+
+    #assert !ct_containment_at_least_40pct(8, 8, 15);
+    #assert ct_containment_at_least_40pct(8, 8, 16);
+    #assert !ct_containment_at_least_40pct(0, 0, 16);
+    #assert !ct_containment_at_least_40pct(0, -1, 16);
+    #assert ct_containment_at_least_40pct(1, 1, 16);
+    #assert !ct_containment_at_least_40pct(-1, 5, 16);
+    #assert !ct_containment_at_least_40pct(6, 5, 16);
+    #assert !ct_containment_at_least_40pct(1, 5, 16);
+    #assert ct_containment_at_least_40pct(2, 5, 16);
+    #assert !ct_containment_at_least_40pct(9, 25, 32);
+    #assert ct_containment_at_least_40pct(10, 25, 32);
+
+    sh_tmp: [4] u64;
+    tc_tmp: [1] int;
+    #assert ct_extract_distinct_8shingles("", sh_tmp[..], tc_tmp[..]) == -1;
+    #assert ct_extract_distinct_8shingles("ok", sh_tmp[..], tc_tmp[0..<0]) == -1;
+    #assert ct_extract_distinct_8shingles("a b c d e f g", sh_tmp[..], tc_tmp[..]) == 0 && tc_tmp[0] == 7;
+    #assert ct_extract_distinct_8shingles("a b c d e f g h i j k l", sh_tmp[0..<4], tc_tmp[..]) == -2;
+    rep_doc := "x1 x2 x3 x4 x5 x6 x7 x8 x1 x2 x3 x4 x5 x6 x7 x8";
+    rep_sh: [16] u64;
+    rep_d := ct_extract_distinct_8shingles(rep_doc, rep_sh[..], tc_tmp[..]);
+    #assert tc_tmp[0] == 16 && rep_d == 8;
+
+    eval_buf: [512] u8;
+    tchk_end := ct_write_numbered_tok(eval_buf[..], 0, "tk_", 1000);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_1000 ";
+    tchk_end = ct_write_numbered_tok(eval_buf[..], 0, "tk_", 100);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_0100 ";
+    tchk_end = ct_write_numbered_tok(eval_buf[..], 0, "tk_", 10);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_0010 ";
+    ep := 0;
+    for t: 0..<32 {
+        ep = ct_write_numbered_tok(eval_buf[..], ep, "evsnip_", t);
+    }
+    eval_32 := cast(string) eval_buf[0..<ep];
+
+    shas: [4] CtSha256Entry;
+    mhs: [4] CtMinHashEntry;
+    repos: [2] CtZealotRepoEntry;
+    commits: [2] CtZealotCommitEntry;
+    sh_items: [3] CtShingleItemEntry;
+    sh_hashes: [128] u64;
+    cand_scr: [256] u64;
+
+    led := ct_zealot_open_ledger_with_shingles(
+        shas[..], mhs[..], repos[..], commits[..], sh_items[..], sh_hashes[..], cand_scr[..]
+    );
+    short15 := "s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15";
+    rs15 := ct_zealot_register_document(led, CtZealotSuite.CyberGym, short15);
+    #assert rs15.status == CtRegStatus.ok && rs15.ledger.shingle_item_count == 0;
+    other16 := "oth00 oth01 oth02 oth03 oth04 oth05 oth06 oth07 oth08 oth09 oth10 oth11 oth12 oth13 oth14 oth15";
+    ro16 := ct_zealot_register_document(rs15.ledger, CtZealotSuite.LiveCodeBench, other16);
+    #assert ro16.status == CtRegStatus.ok && ro16.ledger.shingle_item_count == 1 && ro16.ledger.shingle_items[0].shingle_count == 9;
+    re32 := ct_zealot_register_document(ro16.ledger, CtZealotSuite.TerminalBench4_1_Confirm, eval_32);
+    #assert re32.status == CtRegStatus.ok && re32.added == 3;
+    active := re32.ledger;
+    #assert active.shingle_item_count == 2 && active.shingle_items[1].token_count == 32 && active.shingle_items[1].shingle_count == 25;
+
+    no_anc: [1] string;
+    empty_anc := no_anc[0..<0];
+
+    // 36% partial overlap (16 shared tokens = 9 / 25 = 360 permille < 400 permille) passes Clean!
+    sub36_buf: [512] u8;
+    p36 := 0;
+    for t: 0..<16 { p36 = ct_write_numbered_tok(sub36_buf[..], p36, "evsnip_", t); }
+    for t: 0..<24 { p36 = ct_write_numbered_tok(sub36_buf[..], p36, "cleanw_", t); }
+    aud_36 := ct_zealot_check_candidate(active, "", "", empty_anc, cast(string) sub36_buf[0..<p36]);
+    #assert aud_36.verdict == CtZealotVerdict.Clean && aud_36.max_containment_permille == 360;
+
+    // Exact 40% overlap (17 shared tokens = 10 / 25 = 400 permille >= 400 permille) -> SubspanContainmentOverlap!
+    sub40_buf: [512] u8;
+    p40 := 0;
+    for t: 0..<17 { p40 = ct_write_numbered_tok(sub40_buf[..], p40, "evsnip_", t); }
+    for t: 0..<24 { p40 = ct_write_numbered_tok(sub40_buf[..], p40, "cleanw_", t); }
+    aud_40 := ct_zealot_check_candidate(active, "", "", empty_anc, cast(string) sub40_buf[0..<p40]);
+    #assert aud_40.verdict == CtZealotVerdict.SubspanContainmentOverlap && aud_40.matched_suite == CtZealotSuite.TerminalBench4_1_Confirm && aud_40.matched_index == 1 && aud_40.max_containment_permille == 400;
+
+    // Candidate repeating a single 8-shingle 10 times STILL has only 1 / 25 = 40 permille (< 40%) -> Clean!
+    rep_cand_buf: [2048] u8;
+    pr := 0;
+    for r: 0..<10 {
+        for t: 0..<8 { pr = ct_write_numbered_tok(rep_cand_buf[..], pr, "evsnip_", t); }
+        pr = ct_write_numbered_tok(rep_cand_buf[..], pr, "sepbrk_", r);
+    }
+    aud_rep := ct_zealot_check_candidate(active, "", "", empty_anc, cast(string) rep_cand_buf[0..<pr]);
+    #assert aud_rep.verdict == CtZealotVerdict.Clean && aud_rep.max_containment_permille == 40;
+    // Short (< 8 tokens -> cand_sh_n == 0) clean candidate returns Clean, not InvalidInput!
+    aud_short5 := ct_zealot_check_candidate(active, "", "", empty_anc, "short five token clean text");
+    #assert aud_short5.verdict == CtZealotVerdict.Clean && aud_short5.max_containment_permille == 0;
+    // Minimal 1-slot cand_scratch succeeds on an 8-token candidate (`cand_sh_n == 1`)!
+    led_scr1 := ct_zealot_open_ledger_with_shingles(
+        shas[..], mhs[..], repos[..], commits[..], sh_items[..], sh_hashes[..], cand_scr[0..<1]
+    );
+    #assert ct_zealot_register_document(led_scr1, CtZealotSuite.CyberGym, "w1 w2 w3 w4 w5 w6 w7 w8").status == CtRegStatus.ok;
+
+    // Independent byte-exact SHA-256 verification on shingle-enabled ZLR1 stream!
+    shas_z: [1] CtSha256Entry; mhs_z: [1] CtMinHashEntry; repos_z: [1] CtZealotRepoEntry; commits_z: [1] CtZealotCommitEntry;
+    si_z: [1] CtShingleItemEntry; sh_z: [16] u64; scr_z: [32] u64;
+    zled := ct_zealot_open_ledger_with_shingles(shas_z[..], mhs_z[..], repos_z[..], commits_z[..], si_z[..], sh_z[..], scr_z[..]);
+    zled = ct_zealot_register_document(zled, CtZealotSuite.ZealotGateBench, other16).ledger;
+    #assert zled.shingle_item_count == 1 && zled.shingle_hash_count == 9;
+    hex_zo: [64] u8;
+    want_zo: [64] u8;
+    #assert ct_zealot_sign_receipt(zled, 7, 1, 0, hex_zo[..]);
+    // 28 (hdr) + 33 (1 sha) + 520 (1 mh) + 8 (shingle counts) + 12 (item hdr) + 72 (9 * 8B hashes) = 673 bytes
+    stream673: [673] u8;
+    for z: 0..<673 { stream673[z] = 0; }
+    stream673[0] = 'Z'; stream673[1] = 'L'; stream673[2] = 'R'; stream673[3] = '1';
+    stream673[4] = 1; stream673[8] = 1; stream673[20] = 7; stream673[24] = 1;
+    pz := 28;
+    stream673[pz] = cast(u8) zled.sha256s[0].suite; pz += 1;
+    for k: 0..<32 { stream673[pz + k] = zled.sha256s[0].digest[k]; } pz += 32;
+    stream673[pz] = cast(u8) zled.minhashes[0].suite; stream673[pz + 4] = cast(u8) zled.minhashes[0].ngram_count; pz += 8;
+    for b: 0..<64 {
+        v64 := zled.minhashes[0].sig[b];
+        for kb: 0..<8 { stream673[pz + kb] = cast(u8) ((v64 >> cast(u64)(8 * kb)) & 255); }
+        pz += 8;
+    }
+    stream673[pz] = 1; stream673[pz + 4] = 9; pz += 8;
+    stream673[pz] = cast(u8) zled.shingle_items[0].suite;
+    stream673[pz + 4] = 16;
+    stream673[pz + 8] = 9;
+    pz += 12;
+    for k: 0..<9 {
+        sv := zled.shingle_hashes[k];
+        for kb: 0..<8 { stream673[pz + kb] = cast(u8) ((sv >> cast(u64)(8 * kb)) & 255); }
+        pz += 8;
+    }
+    #assert pz == 673;
+    _ = S_hex(S_hash(cast(string) stream673[..]), want_zo[..]);
+    #assert cast(string) hex_zo[..] == cast(string) want_zo[..];
+
+    // Signed ZLR1 receipt commits to shingle tables and rejects corrupted shingle metadata
+    // (Restore `orig_it0` / `orig_it1` / `orig_h0` after each in-place slice mutation!)
+    orig_it0 := active.shingle_items[0];
+    orig_it1 := active.shingle_items[1];
+    orig_h0  := active.shingle_hashes[0];
+    hex_s1: [64] u8;
+    hex_s2: [64] u8;
+    #assert ct_zealot_sign_receipt(active, 50, 2, 0, hex_s1[..]);
+    mut_s := active; mut_s.shingle_items[1].suite = CtZealotSuite.ZealotGateBench;
+    #assert ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]) && cast(string) hex_s1[..] != cast(string) hex_s2[..];
+    active.shingle_items[1] = orig_it1;
+    mut_s = active; mut_s.shingle_items[1].token_count = 33;
+    #assert ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]) && cast(string) hex_s1[..] != cast(string) hex_s2[..];
+    active.shingle_items[1] = orig_it1;
+    mut_s = active; mut_s.shingle_hashes[0] ^= 1;
+    #assert ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]) && cast(string) hex_s1[..] != cast(string) hex_s2[..];
+    active.shingle_hashes[0] = orig_h0;
+    mut_s = active; mut_s.shingle_item_count = 1;
+    #assert ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]) && cast(string) hex_s1[..] != cast(string) hex_s2[..];
+    mut_s = active; mut_s.shingle_hash_count -= 1;
+    #assert !ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]);
+    mut_s = active; mut_s.shingle_items[0].token_count = 15;
+    #assert !ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]);
+    active.shingle_items[0] = orig_it0;
+    mut_s = active; mut_s.shingle_items[0].shingle_offset = -1;
+    #assert !ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]);
+    active.shingle_items[0] = orig_it0;
+    mut_s = active; mut_s.shingle_items[0].shingle_count = 0;
+    #assert !ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]);
+    active.shingle_items[0] = orig_it0;
+    mut_s = active; mut_s.shingle_items[0].shingle_count = 1;
+    #assert ct_zealot_sign_receipt(mut_s, 50, 2, 0, hex_s2[..]);
+    active.shingle_items[0] = orig_it0;
+
+    // Ledger validity, overflow, & invalid item slice fail-closed checks
+    bad_l := active; bad_l.shingle_item_count = -1;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    bad_l = active; bad_l.shingle_item_count = 4;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    bad_l = active; bad_l.shingle_hash_count = -1;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    bad_l = active; bad_l.shingle_hash_count = 129;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    bad_l = active; bad_l.cand_scratch = cand_scr[0..<0];
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    si_one: [1] CtShingleItemEntry;
+    bad_si1 := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], si_one[..], sh_hashes[..], cand_scr[0..<0]);
+    #assert ct_zealot_check_candidate(bad_si1, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    overflow20 := "ov00 ov01 ov02 ov03 ov04 ov05 ov06 ov07 ov08 ov09 ov10 ov11 ov12 ov13 ov14 ov15 ov16 ov17 ov18 ov19";
+    bad_l = active; bad_l.cand_scratch = cand_scr[0..<5];
+    aud_ov := ct_zealot_check_candidate(bad_l, "", "", empty_anc, overflow20);
+    #assert aud_ov.verdict == CtZealotVerdict.InvalidInput && aud_ov.matched_index == -1;
+    #assert ct_zealot_register_document(bad_l, CtZealotSuite.OaEvals, overflow20).status == CtRegStatus.capacity;
+    bad_l = active; bad_l.shingle_items[0].shingle_offset = -1;
+    aud_neg_off := ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok");
+    #assert aud_neg_off.verdict == CtZealotVerdict.InvalidInput && aud_neg_off.matched_index == -1;
+    active.shingle_items[0] = orig_it0;
+    bad_l = active; bad_l.shingle_items[0].shingle_count = 0;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    active.shingle_items[0] = orig_it0;
+    bad_l = active; bad_l.shingle_items[0].shingle_count = 1;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.Clean;
+    active.shingle_items[0] = orig_it0;
+    bad_l = active; bad_l.shingle_items[1].shingle_count = 200;
+    #assert ct_zealot_check_candidate(bad_l, "", "", empty_anc, "ok").verdict == CtZealotVerdict.InvalidInput;
+    active.shingle_items[1] = orig_it1;
+
+    // Shingle item & shingle hash capacity limits during registration (including exact 9-hash fit!)
+    si1: [1] CtShingleItemEntry; sh9: [9] u64; sh10: [10] u64;
+    exact_fit := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], si1[..], sh9[..], cand_scr[..]);
+    #assert ct_zealot_register_document(exact_fit, CtZealotSuite.OaEvals, other16).status == CtRegStatus.ok;
+    cap_led := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], si1[..], sh_hashes[..], cand_scr[..]);
+    cap_led = ct_zealot_register_document(cap_led, CtZealotSuite.OaEvals, other16).ledger;
+    #assert ct_zealot_register_document(cap_led, CtZealotSuite.OaEvals, eval_32).status == CtRegStatus.capacity;
+    si2: [2] CtShingleItemEntry;
+    cap_led2 := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], si2[..], sh10[..], cand_scr[..]);
+    cap_led2 = ct_zealot_register_document(cap_led2, CtZealotSuite.OaEvals, other16).ledger;
+    #assert ct_zealot_register_document(cap_led2, CtZealotSuite.OaEvals, eval_32).status == CtRegStatus.capacity;
+}
+
+#test "ZP-03 planted 32-token eval snippet inside 2000-token clean file is rejected despite whole-doc Jaccard < 0.05" #steps 32000000 {
+    eval_buf: [512] u8;
+    tchk_end := ct_write_numbered_tok(eval_buf[..], 0, "tk_", 1000);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_1000 ";
+    tchk_end = ct_write_numbered_tok(eval_buf[..], 0, "tk_", 100);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_0100 ";
+    tchk_end = ct_write_numbered_tok(eval_buf[..], 0, "tk_", 10);
+    #assert cast(string) eval_buf[0..<tchk_end] == "tk_0010 ";
+    ep := 0;
+    for t: 0..<32 {
+        ep = ct_write_numbered_tok(eval_buf[..], ep, "evsnip_", t);
+    }
+    eval_32 := cast(string) eval_buf[0..<ep];
+
+    cand_buf: [24576] u8;
+    cp := 0;
+    for t: 0..<984 { cp = ct_write_numbered_tok(cand_buf[..], cp, "clnpre_", t); }
+    for t: 0..<32  { cp = ct_write_numbered_tok(cand_buf[..], cp, "evsnip_", t); }
+    for t: 0..<984 { cp = ct_write_numbered_tok(cand_buf[..], cp, "clnsuf_", t); }
+    planted_2000 := cast(string) cand_buf[0..<cp];
+
+    shas: [2] CtSha256Entry;
+    mhs: [2] CtMinHashEntry;
+    repos: [1] CtZealotRepoEntry;
+    commits: [1] CtZealotCommitEntry;
+    sh_items: [2] CtShingleItemEntry;
+    sh_hashes: [64] u64;
+    cand_scr: [2048] u64;
+
+    led := ct_zealot_open_ledger_with_shingles(
+        shas[..], mhs[..], repos[..], commits[..], sh_items[..], sh_hashes[..], cand_scr[..]
+    );
+    active := ct_zealot_register_document(led, CtZealotSuite.TerminalBench4_1_Confirm, eval_32).ledger;
+    no_anc: [1] string;
+    aud_planted := ct_zealot_check_candidate(active, "permissive/thirdparty", "abcdef1234567", no_anc[0..<0], planted_2000);
+    #assert aud_planted.verdict == CtZealotVerdict.SubspanContainmentOverlap;
+    #assert aud_planted.matched_suite == CtZealotSuite.TerminalBench4_1_Confirm;
+    #assert aud_planted.matched_index == 0;
+    #assert aud_planted.max_containment_permille == 1000;
+    #assert aud_planted.max_minhash_hits <= 3 && aud_planted.candidate_ngrams == 1988;
+}
+
+#test "ZP-03 planted -7.5% checkpoint-jump quarantine, 95% repo-bootstrap CIs, T_cutoff split, and UTF-8 BPB" #steps 4000000 {
+    // 1. Chronological T_cutoff split & byte-exact UTF-8 BPB
+    #assert ct_assign_temporal_split(0, 1700000000, false) == CtTemporalSplit.RejectInvalid;
+    #assert ct_assign_temporal_split(-5, 1700000000, false) == CtTemporalSplit.RejectInvalid;
+    #assert ct_assign_temporal_split(1700000000, 0, false) == CtTemporalSplit.RejectInvalid;
+    #assert ct_assign_temporal_split(1700000000, -1, false) == CtTemporalSplit.RejectInvalid;
+    #assert ct_assign_temporal_split(1, 1, false) == CtTemporalSplit.TrainPrecutoff;
+    #assert ct_assign_temporal_split(1700000000, 1700000000, false) == CtTemporalSplit.TrainPrecutoff;
+    #assert ct_assign_temporal_split(1700000000, 1700000000, true) == CtTemporalSplit.ValPrecutoff;
+    #assert ct_assign_temporal_split(1700000001, 1700000000, false) == CtTemporalSplit.ValPostcutoff;
+    #assert ct_assign_temporal_split(1700000001, 1700000000, true) == CtTemporalSplit.ValPostcutoff;
+
+    #assert ct_utf8_bpb(0.0, 100) == 0.0;
+    #assert abs(ct_utf8_bpb(100.0 * log(2.0), 100) - 1.0) < 1e-12;
+    #assert abs(ct_utf8_bpb(250.0 * log(2.0), 100) - 2.5) < 1e-12;
+    #assert ct_utf8_bpb(-0.001, 100) == -1.0;
+    #assert ct_utf8_bpb(1.0, 0) == -1.0;
+    #assert ct_utf8_bpb(1.0, -1) == -1.0;
+    #assert ct_utf8_bpb(CT_LOSS_MAX_FINITE, 1) > 0.0;
+    #assert ct_utf8_bpb(CT_LOSS_MAX_FINITE * 2.0, 1) == -1.0;
+
+    even0: [1] f64;
+    ct_sort_f64(even0[0..<0]);
+    asc4 := [4] f64.[1.0, 2.0, 3.0, 4.0];
+    ct_sort_f64(asc4[..]);
+    #assert asc4[0] == 1.0 && asc4[1] == 2.0 && asc4[2] == 3.0 && asc4[3] == 4.0;
+    asc5 := [5] f64.[1.0, 2.0, 5.0, 3.0, 4.0];
+    ct_sort_f64(asc5[..]);
+    #assert asc5[0] == 1.0 && asc5[1] == 2.0 && asc5[2] == 3.0 && asc5[3] == 4.0 && asc5[4] == 5.0;
+    mix6 := [6] f64.[6.0, 1.0, 5.0, 2.0, 4.0, 3.0];
+    ct_sort_f64(mix6[..]);
+    #assert mix6[0] == 1.0 && mix6[1] == 2.0 && mix6[2] == 3.0 && mix6[3] == 4.0 && mix6[4] == 5.0 && mix6[5] == 6.0;
+    trap6 := [6] f64.[9.0, 1.0, 5.0, 2.0, 8.0, 0.0];
+    ct_sort_f64(trap6[..]);
+    #assert trap6[0] == 0.0 && trap6[1] == 1.0 && trap6[2] == 2.0 && trap6[3] == 5.0 && trap6[4] == 8.0 && trap6[5] == 9.0;
+    sd_f := [5] f64.[10.0, 1.0, 5.0, 2.0, 8.0];
+    ct_sift_down_f64(sd_f[..], 1, 5);
+    #assert sd_f[1] == 8.0 && sd_f[2] == 5.0 && sd_f[4] == 1.0;
+    even4 := [4] f64.[4.0, 1.0, 3.0, 2.0];
+    ct_sort_f64(even4[..]);
+    #assert even4[0] == 1.0 && even4[1] == 2.0 && even4[2] == 3.0 && even4[3] == 4.0;
+    #assert abs(ct_median_sorted_f64(even4[..]) - 2.5) < 1e-12;
+    #assert abs(ct_median_sorted_f64(even4[0..<3]) - 2.0) < 1e-12;
+    #assert abs(ct_median_sorted_f64(even4[0..<1]) - 1.0) < 1e-12;
+
+    // 2. Planted checkpoint-jump test:
+    //    6 eval bins across 2 categories (cat 0: items 0..3; cat 1: items 4..5) over K = 3 checkpoints.
+    //    Interval c0 -> c1: all clean (-0.5% drop in cat 0, -1.0% drop in cat 1).
+    //    Interval c1 -> c2:
+    //      - Cat 0 clean items (0, 1, 3) have -0.5% drop (factor 0.995), item 2 has PLANTED -7.5% drop
+    //        (factor 0.925; category median is (log(0.995) + log(0.995))/2 = log(0.995);
+    //         exp(delta_log_loss) = 0.925 / 0.995 = 0.929648 <= 0.95 -> QUARANTINED!).
+    //      - Cat 1 items (4, 5): item 4 has -4.9% vs median 0.0 (0.951 > 0.95 -> Clean), item 5 has 0.0% -> Clean!
+    losses := [18] f64.[
+        // c0 (distinct baseline magnitudes 2.0, 4.0, 8.0, 16.0 so curr/prev != curr*prev!):
+        2.000, 4.000, 8.000, 16.000,  3.000, 6.000,
+        // c1:
+        1.990, 3.980, 7.960, 15.920,  2.970, 5.940,
+        // c2 (item 2 drops -7.5%: 7.960 * 0.925; items 0,1,3 have distinct clean factors 0.985, 0.995, 1.005):
+        1.990 * 0.985, 3.980 * 0.995, 7.960 * 0.925, 15.920 * 1.005,  2.970 * 0.976, 5.940 * 1.024
+    ];
+    cats := [6] s32.[0, 0, 0, 0, 1, 1];
+    s_rat: [6] f64;
+    s_cat: [6] f64;
+    quar: [6] u8;
+    min_exp: [6] f64;
+
+    q_cnt := ct_checkpoint_jump_quarantine(
+        losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]
+    );
+    #assert q_cnt == 1;
+    #assert quar[0] == 0 && quar[1] == 0 && quar[2] == 1 && quar[3] == 0 && quar[4] == 0 && quar[5] == 0;
+    want_med0 := 0.5 * (log(0.985) + log(0.995));
+    #assert abs(min_exp[2] - exp(log(0.925) - want_med0)) < 1e-12;
+    #assert min_exp[0] > 0.99 && min_exp[4] > 0.95;
+
+    // 1-item valid trajectory returns 0 quarantined
+    one_loss := [2] f64.[2.0, 1.5];
+    one_cat  := [1] s32.[0];
+    #assert ct_checkpoint_jump_quarantine(one_loss[..], 2, 1, one_cat[..], s_rat[0..<1], s_cat[0..<1], quar[0..<1], min_exp[0..<1]) == 0;
+
+    // Exact 0.95 boundary (`exp(log(0.95) - log(1.0)) == 0.95 <= 0.95` quarantined vs `0.9501` clean!)
+    bnd_loss := [6] f64.[1.0, 1.0, 1.0,  0.95, 1.0, 1.0];
+    bnd_cats := [3] s32.[0, 0, 0];
+    #assert ct_checkpoint_jump_quarantine(bnd_loss[..], 2, 3, bnd_cats[..], s_rat[0..<3], s_cat[0..<3], quar[0..<3], min_exp[0..<3]) == 1;
+    #assert quar[0] == 1 && quar[1] == 0 && quar[2] == 0;
+    bnd_loss[3] = 0.9501;
+    #assert ct_checkpoint_jump_quarantine(bnd_loss[..], 2, 3, bnd_cats[..], s_rat[0..<3], s_cat[0..<3], quar[0..<3], min_exp[0..<3]) == 0;
+
+    // Validation error refusals on ct_checkpoint_jump_quarantine
+    #assert ct_checkpoint_jump_quarantine(losses[..], 1, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[0..<0], 2, 0, cats[0..<0], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[0..<17], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, cats[0..<5], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, cats[..], s_rat[0..<5], s_cat[..], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, cats[..], s_rat[..], s_cat[0..<5], quar[..], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[0..<5], min_exp[..]) == -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[0..<5]) == -1;
+    bad_cats := cats; bad_cats[2] = -1;
+    #assert ct_checkpoint_jump_quarantine(losses[..], 3, 6, bad_cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    bad_losses := losses; bad_losses[0] = 0.0;
+    #assert ct_checkpoint_jump_quarantine(bad_losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+    bad_losses = losses; bad_losses[5] = CT_LOSS_MAX_FINITE;
+    #assert ct_checkpoint_jump_quarantine(bad_losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) >= 0;
+    bad_losses[5] = CT_LOSS_MAX_FINITE * 2.0;
+    #assert ct_checkpoint_jump_quarantine(bad_losses[..], 3, 6, cats[..], s_rat[..], s_cat[..], quar[..], min_exp[..]) == -1;
+
+    // Direct SplitMix64 PRNG oracle check
+    sm_st := [1] u64.[cast(u64) 0x0123456789abcdef];
+    sm_want := add_wrap(cast(u64) 0x0123456789abcdef, CT_MIX_GAMMA);
+    sm_want = mul_wrap(sm_want ^ (sm_want >> 30), CT_MIX_C1);
+    sm_want = mul_wrap(sm_want ^ (sm_want >> 27), CT_MIX_C2);
+    sm_want = sm_want ^ (sm_want >> 31);
+    #assert ct_splitmix64_step(sm_st[..]) == sm_want;
+
+    // 3. Repository-level 95% bootstrap CIs on unfiltered_bpb vs conservative decontaminated_bpb!
+    //    6 items across 3 repositories (repo 0: items 0,1; repo 1: items 2[quarantined],3; repo 2: items 4,5)
+    item_nats := [6] f64.[
+        132.0 * log(2.0), 138.0 * log(2.0),
+        20.0 * log(2.0),  140.0 * log(2.0), // item 2 memorized (0.20 BPB), item 3 clean (1.40 BPB)
+        150.0 * log(2.0), 160.0 * log(2.0)
+    ];
+    item_bytes := [6] int.[100, 100, 100, 100, 100, 100];
+    repo_ids   := [6] s32.[0, 0, 1, 1, 2, 2];
+    q_flags    := [6] u8.[0, 0, 1, 0, 0, 0];
+    r_f64 := [6] f64.[99999.0, 99999.0, 99999.0, 99999.0, 99999.0, 99999.0];
+    r_i64 := [6] int.[99999, 99999, 99999, 99999, 99999, 99999];
+    b_unf: [80] f64;
+    b_dec: [80] f64;
+    for z: 0..<80 { b_unf[z] = -999.0; b_dec[z] = -999.0; }
+
+    rep := ct_repo_bootstrap_bpb(
+        item_nats[..], item_bytes[..], repo_ids[..], q_flags[..],
+        3, 80, cast(u64) 0x20261225, r_f64[..], r_i64[..], b_unf[..], b_dec[..]
+    );
+    #assert rep.ok && rep.total_items == 6 && rep.quarantined_items == 1 && rep.repo_count == 3;
+    #assert abs(rep.unfiltered_bpb - (740.0 / 600.0)) < 1e-12;
+    #assert abs(rep.decontaminated_bpb - 1.44) < 1e-12;
+    #assert rep.decontaminated_bpb > rep.unfiltered_bpb;
+    #assert rep.unfiltered_ci95_lo >= 0.80 - 1e-12 && rep.unfiltered_ci95_lo < rep.unfiltered_bpb - 0.15;
+    #assert rep.unfiltered_bpb < rep.unfiltered_ci95_hi && rep.unfiltered_ci95_hi <= 1.55 + 1e-12;
+    #assert rep.decontaminated_ci95_lo >= 1.35 - 1e-12 && rep.decontaminated_ci95_lo < rep.decontaminated_bpb - 0.04;
+    #assert rep.decontaminated_bpb < rep.decontaminated_ci95_hi && rep.decontaminated_ci95_hi <= 1.55 + 1e-12;
+    #assert rep.unfiltered_ci95_lo == b_unf[2] && rep.unfiltered_ci95_hi == b_unf[77];
+    #assert rep.decontaminated_ci95_lo == b_dec[2] && rep.decontaminated_ci95_hi == b_dec[77];
+    #assert b_unf[0] >= 0.80 - 1e-12 && b_unf[0] <= b_unf[1] && b_dec[0] >= 1.35 - 1e-12 && b_dec[0] <= b_dec[1];
+    #assert b_dec[0] < b_dec[79] && b_unf[0] < b_unf[79];
+
+    // 10-repository fine-grained order-statistic check (`tail_k = 80 / 40 = 2`, `hi_idx = 77`)
+    n10 := [10] f64.[1.01, 1.03, 1.07, 1.13, 1.29, 1.41, 1.53, 1.67, 1.83, 2.11];
+    b10 := [10] int.[1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    r10 := [10] s32.[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    q10 := [10] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    rf20: [20] f64;
+    ri20: [20] int;
+    rep10 := ct_repo_bootstrap_bpb(
+        n10[..], b10[..], r10[..], q10[..], 10, 80, cast(u64) 0x517cc1b7, rf20[..], ri20[..], b_unf[..], b_dec[..]
+    );
+    #assert rep10.ok && b_unf[1] < b_unf[2] && b_unf[2] < b_unf[3] && b_unf[76] < b_unf[77] && b_unf[77] < b_unf[78];
+    #assert rep10.unfiltered_ci95_lo == b_unf[2] && rep10.unfiltered_ci95_hi == b_unf[77];
+
+    // Deterministic replay with identical seed vs distinct CI with altered seed!
+    rep_same := ct_repo_bootstrap_bpb(
+        item_nats[..], item_bytes[..], repo_ids[..], q_flags[..],
+        3, 80, cast(u64) 0x20261225, r_f64[..], r_i64[..], b_unf[..], b_dec[..]
+    );
+    #assert rep_same.unfiltered_ci95_lo == rep.unfiltered_ci95_lo && rep_same.decontaminated_ci95_hi == rep.decontaminated_ci95_hi;
+    b_unf2: [80] f64;
+    b_dec2: [80] f64;
+    rep_diff_seed := ct_repo_bootstrap_bpb(
+        item_nats[..], item_bytes[..], repo_ids[..], q_flags[..],
+        3, 80, cast(u64) 0x99887766, r_f64[..], r_i64[..], b_unf2[..], b_dec2[..]
+    );
+    #assert rep_diff_seed.ok;
+    diff_draws := 0;
+    for k: 0..<80 { if b_unf2[k] != b_unf[k] { diff_draws += 1; } }
+    #assert diff_draws > 0;
+
+    // Single-repo (`repo_count == 1`), `bytes == 1`, `nats == 0.0`, and `nats == CT_LOSS_MAX_FINITE` exact boundaries!
+    n1 := [1] f64.[CT_LOSS_MAX_FINITE];
+    b1 := [1] int.[1];
+    rid1 := [1] s32.[0];
+    q1 := [1] u8.[0];
+    rep_one := ct_repo_bootstrap_bpb(
+        n1[..], b1[..], rid1[..], q1[..], 1, 40, cast(u64) 1, r_f64[0..<2], r_i64[0..<2], b_unf[0..<40], b_dec[0..<40]
+    );
+    #assert rep_one.ok && rep_one.repo_count == 1 && rep_one.total_items == 1 && rep_one.unfiltered_bpb > 0.0;
+    n0_ok := [1] f64.[0.0];
+    rep_zero := ct_repo_bootstrap_bpb(
+        n0_ok[..], b1[..], rid1[..], q1[..], 1, 40, cast(u64) 1, r_f64[0..<2], r_i64[0..<2], b_unf[0..<40], b_dec[0..<40]
+    );
+    #assert rep_zero.ok && rep_zero.unfiltered_bpb == 0.0 && rep_zero.decontaminated_bpb == 0.0;
+
+    rep_10q := rep10;
+    _ = rep_10q;
+    // Verify b_unf[0] & b_dec[0] are sorted even when draw 0 is NOT minimum:
+    for z: 1..<80 { #assert b_unf[z - 1] <= b_unf[z] && b_dec[z - 1] <= b_dec[z]; }
+    // Also test 10-repo quarantined case where b_dec[0] must be sorted from draw 0:
+    n10_desc := [10] f64.[2.11, 1.83, 1.67, 1.53, 1.41, 1.29, 1.13, 1.07, 1.03, 1.01];
+    rep10_d := ct_repo_bootstrap_bpb(
+        n10_desc[..], b10[..], r10[..], q10[..], 10, 80, cast(u64) 1, rf20[..], ri20[..], b_unf[..], b_dec[..]
+    );
+    #assert rep10_d.ok;
+    for z: 1..<80 { #assert b_unf[z - 1] <= b_unf[z] && b_dec[z - 1] <= b_dec[z]; }
+
+    // 2-item single-repo (`repo_count == 1`, `d_all_b == 2`, `d_cln_b == 1`) exact accumulator check!
+    n2_r1 := [2] f64.[0.0, 2.0 * log(2.0)];
+    b2_r1 := [2] int.[1, 1];
+    r2_r1 := [2] s32.[0, 0];
+    q2_r1 := [2] u8.[1, 0];
+    rep_2r1 := ct_repo_bootstrap_bpb(
+        n2_r1[..], b2_r1[..], r2_r1[..], q2_r1[..], 1, 40, cast(u64) 3, r_f64[0..<2], r_i64[0..<2], b_unf[0..<40], b_dec[0..<40]
+    );
+    #assert rep_2r1.ok && abs(rep_2r1.unfiltered_ci95_lo - 1.0) < 1e-12 && abs(rep_2r1.decontaminated_ci95_lo - 2.0) < 1e-12;
+
+    // 3-repo `d_cln_b == 0` vs `d_cln_b == 1` exact boundary (`1.5`, `4.0`, and `decont_pt = 2.75`)!
+    n3_b := [3] f64.[4.0 * log(2.0), 1.5 * log(2.0), 0.1 * log(2.0)];
+    b3_b := [3] int.[1, 1, 1];
+    r3_b := [3] s32.[0, 1, 2];
+    q3_b := [3] u8.[0, 0, 1];
+    rep_3b := ct_repo_bootstrap_bpb(
+        n3_b[..], b3_b[..], r3_b[..], q3_b[..], 3, 80, cast(u64) 7, r_f64[..], r_i64[..], b_unf[..], b_dec[..]
+    );
+    #assert rep_3b.ok && rep_3b.decontaminated_ci95_lo >= 1.5 - 1e-12;
+    cnt_275 := 0;
+    for z: 0..<80 { if abs(b_dec[z] - 2.75) < 1e-9 { cnt_275 += 1; } }
+    // Only `(2,2,2)` (`d_cln_b == 0`) or `(0,1,2)` (`d_cln_b == 2`, `(4+1.5)/2 = 2.75`) equal 2.75 (`7/27` ~ 21 draws; if `d_cln_b > 1`, `(0,2,2)` & `(1,2,2)` add +18 draws!)
+    #assert cnt_275 >= 1 && cnt_275 <= 28;
+
+    q_repo1 := [6] u8.[0, 0, 1, 1, 0, 0]; // repo 1 completely quarantined (`d_cln_b == 0` when all 3 draws pick repo 1!)
+    rep_r1q := ct_repo_bootstrap_bpb(
+        item_nats[..], item_bytes[..], repo_ids[..], q_repo1[..],
+        3, 80, cast(u64) 7, r_f64[..], r_i64[..], b_unf[..], b_dec[..]
+    );
+    #assert rep_r1q.ok && rep_r1q.quarantined_items == 2 && abs(rep_r1q.decontaminated_bpb - 1.45) < 1e-12 && rep_r1q.decontaminated_ci95_lo >= 1.35 - 1e-12;
+
+    // Conservative clamp when quarantined item had HIGHER loss than clean items (`clean_raw < unfilt_pt`)
+    hi_q_nats := item_nats; hi_q_nats[2] = 500.0 * log(2.0);
+    rep_cons := ct_repo_bootstrap_bpb(
+        hi_q_nats[..], item_bytes[..], repo_ids[..], q_flags[..],
+        3, 40, cast(u64) 99, r_f64[..], r_i64[..], b_unf[..], b_dec[..]
+    );
+    #assert rep_cons.ok && abs(rep_cons.decontaminated_bpb - rep_cons.unfiltered_bpb) < 1e-12;
+
+    // Bootstrap invalid-input & fail-closed checks
+    #assert !ct_repo_bootstrap_bpb(item_nats[0..<0], item_bytes[0..<0], repo_ids[0..<0], q_flags[0..<0], 1, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 0, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 39, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[0..<5], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[0..<5], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[0..<5], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[0..<5], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[0..<5], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[0..<39], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[0..<39]).ok;
+    bad_b := item_bytes; bad_b[0] = 0;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], bad_b[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    bad_r := repo_ids; bad_r[0] = -1;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], bad_r[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    bad_r[0] = 3;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], bad_r[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    bad_q := q_flags; bad_q[0] = 2;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], bad_q[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    bad_n := item_nats; bad_n[0] = -0.1;
+    #assert !ct_repo_bootstrap_bpb(bad_n[..], item_bytes[..], repo_ids[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    all_q := [6] u8.[1, 1, 1, 1, 1, 1];
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], all_q[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 4, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
+    // Note: resize r_f64/r_i64 to 8 to isolate empty ghost repo check at BOTH r == 3 AND r == 0!
+    r_f64_8: [8] f64; r_i64_8: [8] int;
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], repo_ids[..], q_flags[..], 4, 40, 1, r_f64_8[..], r_i64_8[..], b_unf[..], b_dec[..]).ok;
+    ghost0_repos := [6] s32.[1, 1, 1, 1, 2, 2];
+    #assert !ct_repo_bootstrap_bpb(item_nats[..], item_bytes[..], ghost0_repos[..], q_flags[..], 3, 40, 1, r_f64[..], r_i64[..], b_unf[..], b_dec[..]).ok;
 }

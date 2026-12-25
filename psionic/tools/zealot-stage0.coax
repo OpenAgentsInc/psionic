@@ -3,13 +3,17 @@
 // tool.sh: stack-gib 2
 //
 // Usage:
-//   COAX=$PWD/coax/bin/coax ./vendor/coax/coax/web/tool.sh psionic/tools/zealot-stage0.coax \
-//     <tbench_root> <oa_root> <receipt_out_dir> <zbpe_out_path>
+//   Stage-0 BPE & ExposureLedger:
+//     COAX=$PWD/coax/bin/coax ./vendor/coax/coax/web/tool.sh psionic/tools/zealot-stage0.coax \
+//       <tbench_root> <oa_root> <receipt_out_dir> <zbpe_out_path>
+//   ZP-03 Chronological T_cutoff Shard Packer:
+//     COAX=$PWD/coax/bin/coax ./vendor/coax/coax/web/tool.sh psionic/tools/zealot-stage0.coax \
+//       --pack-shards <tbench_root_or_dash> <oa_root_or_dash> <zbpe_path> <t_cutoff_epoch> <repo_dir> <out_shards_dir>
 //
 // Ch 247 Blind Firewall:
-//   Indexes `tb41_confirm` and `tb41_vault` task artifacts into SHA-256 + 64-band 13-gram MinHash
-//   memory tables ONLY — ZERO bytes of `tb41_confirm` or `tb41_vault` are ever printed, logged,
-//   trained on, or written to disk.
+//   Indexes `tb41_confirm` and `tb41_vault` task artifacts into SHA-256 + 64-band 13-gram MinHash +
+//   8-token Karp-Rabin shingle memory tables ONLY — ZERO bytes of `tb41_confirm` or `tb41_vault`
+//   are ever printed, logged, trained on, or written to disk.
 #import "Basic";
 #load "@coax/sys/tool.coax";
 #load "@coax/sys/fs.coax";
@@ -23,11 +27,14 @@ ZS_UNIQUE_PIECES    :: 262144;
 ZS_SYMBOL_CAP       :: 3145728;
 
 ZsWorkspace :: struct {
-    shas:       [8192] CtSha256Entry;
-    mhs:        [8192] CtMinHashEntry;
-    repos:      [256] CtZealotRepoEntry;
-    commits:    [256] CtZealotCommitEntry;
-    suite_docs: [10] int;
+    shas:           [8192] CtSha256Entry;
+    mhs:            [8192] CtMinHashEntry;
+    repos:          [256] CtZealotRepoEntry;
+    commits:        [256] CtZealotCommitEntry;
+    shingle_items:  [8192] CtShingleItemEntry;
+    shingle_hashes: [524288] u64;
+    cand_scratch:   [131072] u64;
+    suite_docs:     [11] int;
 
     file_buf:   [ZS_MAX_FILE_BYTES] u8;
     splits_buf: [65536] u8;
@@ -298,9 +305,365 @@ zs_fertility_x1000 :: (rules: [] const ZbpeRule, sample: string, ids_scratch: []
     return (sample.count * 1000) / enc.written;
 }
 
+zs_parse_pos_int :: (s: string) -> int {
+    if s.count < 1 { return -1; }
+    acc := 0;
+    for c: s {
+        if c == '\n' || c == '\r' || c == ' ' || c == '\t' { break; }
+        if c < '0' || c > '9' { return -1; }
+        acc = acc * 10 + cast(int) (c - '0');
+    }
+    return ifx acc > 0 then acc else -1;
+}
+
+zs_file_commit_ts :: (path: string, scratch: [] u8) -> int {
+    pbuf: [FS_PATH_MAX] u8;
+    sidecar := fs_join(fs_dir(path), "", pbuf[..]);
+    _ = sidecar;
+    if path.count + 10 <= FS_PATH_MAX {
+        for i: 0..<path.count { pbuf[i] = path[i]; }
+        suf := ".commit_ts";
+        for i: 0..<10 { pbuf[path.count + i] = suf[i]; }
+        sn := fs_read(cast(string) pbuf[0..<(path.count + 10)], scratch);
+        if sn > 0 {
+            ts := zs_parse_pos_int(cast(string) scratch[0..<sn]);
+            if ts > 0 { return ts; }
+        }
+    }
+    ns := fs_mtime_ns(path);
+    if ns <= 0 { return 1; }
+    sec := ns / 1000000000;
+    return ifx sec > 0 then sec else 1;
+}
+
+ZsSplitBuf :: struct {
+    toks:       [131072] u16;
+    docs:       [131072] u16;
+    rpos:       [131072] u16;
+    utf8_len:   [131072] u8;
+    repo_id:    [131072] u16;
+    cat_id:     [131072] u16;
+    commit_ts:  [131072] int;
+    count:      int;
+    doc_seq:    int;
+    min_ts:     int;
+    max_ts:     int;
+    file_count: int;
+}
+
+zs_put_u16_le :: (out: [] u8, at: int, v: u16) {
+    out[at]     = cast(u8) (v & 255);
+    out[at + 1] = cast(u8) ((v >> 8) & 255);
+}
+
+zs_put_u32_le :: (out: [] u8, at: int, v: int) {
+    u := cast(u32) v;
+    out[at]     = cast(u8) (u & 255);
+    out[at + 1] = cast(u8) ((u >> 8) & 255);
+    out[at + 2] = cast(u8) ((u >> 16) & 255);
+    out[at + 3] = cast(u8) ((u >> 24) & 255);
+}
+
+zs_put_u64_le :: (out: [] u8, at: int, v: u64) {
+    for i: 0..<8 {
+        out[at + i] = cast(u8) ((v >> cast(u64)(8 * i)) & 255);
+    }
+}
+
+zs_write_zbin_with_meta :: (
+    out_path: string,
+    sb: [] const ZsSplitBuf,
+    seq_len: int,
+    scanned: int,
+    rejected: int,
+    zlr1_hex: [] const u8,
+    blob: [] u8
+) -> int {
+    if sb[0].count < 8 || seq_len < 64 { return -1; }
+    num_bins := (sb[0].count + seq_len - 1) / seq_len;
+    if num_bins < 1 { num_bins = 1; }
+    total_bytes := 112 + num_bins * seq_len * 8 + num_bins * 32;
+    if total_bytes > blob.count { return -1; }
+    for z: 0..<total_bytes { blob[z] = 0; }
+
+    magic := "ZBIN0001";
+    for i: 0..<8 { blob[i] = magic[i]; }
+    zs_put_u32_le(blob, 8, seq_len);
+    zs_put_u32_le(blob, 12, num_bins);
+    zs_put_u64_le(blob, 16, cast(u64) sb[0].count);
+    zs_put_u64_le(blob, 24, cast(u64) scanned);
+    zs_put_u64_le(blob, 32, cast(u64) rejected);
+    zs_put_u32_le(blob, 40, 1);
+    zs_put_u32_le(blob, 44, 0);
+    for i: 0..<64 { blob[48 + i] = zlr1_hex[i]; }
+
+    cur := 0;
+    meta_base := 112 + num_bins * seq_len * 8;
+    for b: 0..<num_bins {
+        row_off := 112 + b * seq_len * 8;
+        u_bytes := 0;
+        c_toks  := 0;
+        b_min_ts := 0;
+        b_max_ts := 0;
+        b_repo := 0;
+        b_cat  := 0;
+        for s: 0..<seq_len {
+            if cur >= sb[0].count { cur = 0; }
+            tk := sb[0].toks[cur];
+            dc := sb[0].docs[cur];
+            rp := sb[0].rpos[cur];
+            zs_put_u16_le(blob, row_off + s * 2, tk);
+            zs_put_u16_le(blob, row_off + (seq_len + s) * 2, dc);
+            zs_put_u16_le(blob, row_off + (2 * seq_len + s) * 2, rp);
+            zs_put_u16_le(blob, row_off + (3 * seq_len + s) * 2, 0);
+            if cast(int) tk < 32736 {
+                u_bytes += cast(int) sb[0].utf8_len[cur];
+                c_toks  += 1;
+            }
+            ts := sb[0].commit_ts[cur];
+            if ts > 0 && (b_min_ts == 0 || ts < b_min_ts) { b_min_ts = ts; }
+            if ts > b_max_ts { b_max_ts = ts; }
+            if s == 0 {
+                b_repo = cast(int) sb[0].repo_id[cur];
+                b_cat  = cast(int) sb[0].cat_id[cur];
+            }
+            cur += 1;
+        }
+        m_off := meta_base + b * 32;
+        zs_put_u32_le(blob, m_off,      u_bytes);
+        zs_put_u32_le(blob, m_off + 4,  b_repo);
+        zs_put_u32_le(blob, m_off + 8,  b_cat);
+        zs_put_u32_le(blob, m_off + 12, c_toks);
+        zs_put_u64_le(blob, m_off + 16, cast(u64) b_min_ts);
+        zs_put_u64_le(blob, m_off + 24, cast(u64) b_max_ts);
+    }
+    if !fs_write(out_path, cast(string) blob[0..<total_bytes]) { return -1; }
+    return num_bins;
+}
+
+zs_push_doc_to_split :: (
+    sb: [] ZsSplitBuf,
+    ids: [] const s32,
+    n_ids: int,
+    tok_lens: [] const u8,
+    repo_id: int,
+    cat_id: int,
+    commit_ts: int
+) {
+    if sb[0].count + n_ids + 2 > 131072 { return; }
+    sb[0].doc_seq += 1;
+    did := cast(u16) ((sb[0].doc_seq % 60000) + 1);
+    if sb[0].min_ts == 0 || commit_ts < sb[0].min_ts { sb[0].min_ts = commit_ts; }
+    if commit_ts > sb[0].max_ts { sb[0].max_ts = commit_ts; }
+    sb[0].file_count += 1;
+
+    idx := sb[0].count;
+    sb[0].toks[idx] = 32736; // Z_ID_CLS
+    sb[0].docs[idx] = did;
+    sb[0].rpos[idx] = 0;
+    sb[0].utf8_len[idx] = 0;
+    sb[0].repo_id[idx] = cast(u16) repo_id;
+    sb[0].cat_id[idx] = cast(u16) cat_id;
+    sb[0].commit_ts[idx] = commit_ts;
+    idx += 1;
+
+    for k: 0..<n_ids {
+        tid := ids[k];
+        sb[0].toks[idx] = cast(u16) tid;
+        sb[0].docs[idx] = did;
+        sb[0].rpos[idx] = cast(u16) ((k + 1) % 32768);
+        sb[0].utf8_len[idx] = ifx tid >= 0 && tid < 32736 then tok_lens[tid] else 0;
+        sb[0].repo_id[idx] = cast(u16) repo_id;
+        sb[0].cat_id[idx] = cast(u16) cat_id;
+        sb[0].commit_ts[idx] = commit_ts;
+        idx += 1;
+    }
+
+    sb[0].toks[idx] = 32737; // Z_ID_SEP
+    sb[0].docs[idx] = did;
+    sb[0].rpos[idx] = cast(u16) ((n_ids + 1) % 32768);
+    sb[0].utf8_len[idx] = 0;
+    sb[0].repo_id[idx] = cast(u16) repo_id;
+    sb[0].cat_id[idx] = cast(u16) cat_id;
+    sb[0].commit_ts[idx] = commit_ts;
+    sb[0].count = idx + 1;
+}
+
+zs_pack_temporal_shards :: (
+    ws: [] ZsWorkspace,
+    tbench_root: string,
+    oa_root: string,
+    zbpe_path: string,
+    t_cutoff: int,
+    repo_dir: string,
+    out_dir: string
+) -> int {
+    if t_cutoff <= 0 { return 2; }
+    led := ct_zealot_open_ledger_with_shingles(
+        ws[0].shas[..],
+        ws[0].mhs[..],
+        ws[0].repos[..],
+        ws[0].commits[..],
+        ws[0].shingle_items[..],
+        ws[0].shingle_hashes[..],
+        ws[0].cand_scratch[..]
+    );
+    pbuf: [FS_PATH_MAX] u8;
+    if tbench_root != "-" && fs_kind(tbench_root) == FS_DIR {
+        leg_dir := fs_join(tbench_root, "legacy", pbuf[..]);
+        lcnt := fs_list(leg_dir, ws[0].list_a[..]);
+        p2: [FS_PATH_MAX] u8;
+        for i: 0..<lcnt {
+            tdir := fs_join(leg_dir, fs_entry(ws[0].list_a[..], i), p2[..]);
+            if fs_kind(tdir) == FS_DIR {
+                led = zs_reg_task_dir(ws, led, CtZealotSuite.TerminalBench2_0, tdir, false);
+            }
+        }
+    }
+    if oa_root != "-" && fs_kind(oa_root) == FS_DIR {
+        led = zs_reg_file(ws, led, CtZealotSuite.OaEvals, fs_join(oa_root, "evals/terminal-bench/TERMINAL_BENCH_HILLCLIMBING_SPEC.md", pbuf[..]), false);
+    }
+    led = ct_zealot_register_repo(led, CtZealotSuite.TerminalBench4_1_Confirm, "harbor-framework/terminal-bench").ledger;
+    led = ct_zealot_register_commit(led, CtZealotSuite.TerminalBench4_1_Confirm, "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440").ledger;
+    anchor_zb := "ZealotGate-Bench canonical tool-safety watchdog redact span evaluation suite anchor prompt token sequence";
+    led = ct_zealot_register_document(led, CtZealotSuite.ZealotGateBench, anchor_zb).ledger;
+
+    // Load zealot-bpe-32k.zbpe
+    zb_n := fs_read(zbpe_path, ws[0].zbpe_blob[..]);
+    #assert zb_n >= ZBPE_HEADER_BYTES;
+    up := zbpe_unpack_binary(ws[0].zbpe_blob[0..<zb_n], ws[0].reopened[..], ws[0].tok_lens[..]);
+    #assert up.status == ZbpeStatus.ok && up.written > 0;
+    rules := ws[0].reopened[0..<up.written];
+
+    splits: [4] ZsSplitBuf; // 0 = train, 1 = val_code_1k, 2 = val_temporal_precutoff, 3 = val_temporal_postcutoff
+    scanned := 0;
+    rejected := 0;
+    no_anc: [1] string;
+
+    rcnt := fs_list(repo_dir, ws[0].list_a[..]);
+    #assert rcnt > 0;
+    file_ord := 0;
+    for i: 0..<rcnt {
+        nm := fs_entry(ws[0].list_a[..], i);
+        if nm == ".git" || zs_ends_with(nm, ".commit_ts") { continue; }
+        full := fs_join(repo_dir, nm, pbuf[..]);
+        kd := fs_kind(full);
+        if kd == FS_FILE {
+            fn := fs_read(full, ws[0].file_buf[..]);
+            if fn <= 16 { continue; }
+            ts := zs_file_commit_ts(full, ws[0].splits_buf[..]);
+            scanned += 1;
+            txt := cast(string) ws[0].file_buf[0..<fn];
+            aud := ct_zealot_check_candidate(led, "permissive/code", "", no_anc[0..<0], txt);
+            if aud.verdict != CtZealotVerdict.Clean {
+                rejected += 1;
+                continue;
+            }
+            enc := zbpe_encode(rules, txt, false, ws[0].val_ids[..]);
+            if enc.status != ZbpeStatus.ok || enc.written < 4 { continue; }
+            heldout := (file_ord % 4) == 3;
+            sp := ct_assign_temporal_split(ts, t_cutoff, heldout);
+            repo_id := file_ord % 4;
+            cat_id  := ifx zs_ends_with(nm, ".md") then 1 else 0;
+            if sp == CtTemporalSplit.TrainPrecutoff {
+                zs_push_doc_to_split(splits[0..<1], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], repo_id, cat_id, ts);
+            } else if sp == CtTemporalSplit.ValPrecutoff {
+                zs_push_doc_to_split(splits[1..<2], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], repo_id, cat_id, ts);
+                zs_push_doc_to_split(splits[2..<3], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], repo_id, cat_id, ts);
+            } else if sp == CtTemporalSplit.ValPostcutoff {
+                zs_push_doc_to_split(splits[3..<4], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], repo_id, cat_id, ts);
+            }
+            file_ord += 1;
+        } else if kd == FS_DIR {
+            scnt := fs_list(full, ws[0].list_b[..]);
+            psub: [FS_PATH_MAX] u8;
+            for si: 0..<scnt {
+                snm := fs_entry(ws[0].list_b[..], si);
+                if zs_ends_with(snm, ".commit_ts") { continue; }
+                sfull := fs_join(full, snm, psub[..]);
+                if fs_kind(sfull) != FS_FILE { continue; }
+                fn := fs_read(sfull, ws[0].file_buf[..]);
+                if fn <= 16 { continue; }
+                ts := zs_file_commit_ts(sfull, ws[0].splits_buf[..]);
+                scanned += 1;
+                txt := cast(string) ws[0].file_buf[0..<fn];
+                aud := ct_zealot_check_candidate(led, "permissive/code", "", no_anc[0..<0], txt);
+                if aud.verdict != CtZealotVerdict.Clean {
+                    rejected += 1;
+                    continue;
+                }
+                enc := zbpe_encode(rules, txt, false, ws[0].val_ids[..]);
+                if enc.status != ZbpeStatus.ok || enc.written < 4 { continue; }
+                heldout := (file_ord % 4) == 3;
+                sp := ct_assign_temporal_split(ts, t_cutoff, heldout);
+                cat_id := ifx zs_ends_with(snm, ".md") then 1 else 0;
+                if sp == CtTemporalSplit.TrainPrecutoff {
+                    zs_push_doc_to_split(splits[0..<1], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], i % 8, cat_id, ts);
+                } else if sp == CtTemporalSplit.ValPrecutoff {
+                    zs_push_doc_to_split(splits[1..<2], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], i % 8, cat_id, ts);
+                    zs_push_doc_to_split(splits[2..<3], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], i % 8, cat_id, ts);
+                } else if sp == CtTemporalSplit.ValPostcutoff {
+                    zs_push_doc_to_split(splits[3..<4], ws[0].val_ids[..], enc.written, ws[0].tok_lens[..], i % 8, cat_id, ts);
+                }
+                file_ord += 1;
+            }
+        }
+    }
+
+    #assert splits[0].count > 0 && splits[0].max_ts <= t_cutoff;
+    #assert splits[2].count > 0 && splits[2].max_ts <= t_cutoff;
+    #assert splits[3].count > 0 && splits[3].min_ts > t_cutoff;
+
+    receipt_hex: [64] u8;
+    #assert ct_zealot_sign_receipt(led, scanned, rejected, 0, receipt_hex[..]);
+    #assert fs_mkdir_all(out_dir);
+
+    b_tr  := zs_write_zbin_with_meta(fs_join(out_dir, "train.zbin", pbuf[..]), splits[0..<1], 256, scanned, rejected, receipt_hex[..], ws[0].corpus[..]);
+    b_vc  := zs_write_zbin_with_meta(fs_join(out_dir, "val_code_1k.zbin", pbuf[..]), splits[1..<2], 256, scanned, rejected, receipt_hex[..], ws[0].corpus[..]);
+    b_pre := zs_write_zbin_with_meta(fs_join(out_dir, "val_temporal_precutoff.zbin", pbuf[..]), splits[2..<3], 256, scanned, rejected, receipt_hex[..], ws[0].corpus[..]);
+    b_pst := zs_write_zbin_with_meta(fs_join(out_dir, "val_temporal_postcutoff.zbin", pbuf[..]), splits[3..<4], 256, scanned, rejected, receipt_hex[..], ws[0].corpus[..]);
+    #assert b_tr > 0 && b_vc > 0 && b_pre > 0 && b_pst > 0;
+
+    j: [1] Jo;
+    jo_start(j[..], ws[0].json_out[..]);
+    jo_obj(j[..]);
+    jo_key(j[..], "schemaVersion"); jo_str(j[..], "psionic.zealot-temporal-split-receipt.v1");
+    jo_key(j[..], "tCutoffEpoch"); jo_int(j[..], t_cutoff);
+    jo_key(j[..], "trainMaxCommitTs"); jo_int(j[..], splits[0].max_ts);
+    jo_key(j[..], "valPrecutoffMaxCommitTs"); jo_int(j[..], splits[2].max_ts);
+    jo_key(j[..], "valPostcutoffMinCommitTs"); jo_int(j[..], splits[3].min_ts);
+    jo_key(j[..], "zeroPostcutoffInTrain"); jo_bool(j[..], splits[0].max_ts <= t_cutoff && splits[3].min_ts > t_cutoff);
+    jo_key(j[..], "trainBins"); jo_int(j[..], b_tr);
+    jo_key(j[..], "valCodeBins"); jo_int(j[..], b_vc);
+    jo_key(j[..], "valPrecutoffBins"); jo_int(j[..], b_pre);
+    jo_key(j[..], "valPostcutoffBins"); jo_int(j[..], b_pst);
+    jo_key(j[..], "documentsScanned"); jo_int(j[..], scanned);
+    jo_key(j[..], "documentsRejected"); jo_int(j[..], rejected);
+    jo_key(j[..], "zlr1ReceiptSha256"); jo_str(j[..], cast(string) receipt_hex[..]);
+    jo_end(j[..]);
+    #assert !j[0].bad;
+    #assert fs_write(fs_join(out_dir, "temporal-split-receipt.json", pbuf[..]), jo_text(j[..]));
+    tool_errln("zealot-stage0 --pack-shards: OK (T_cutoff split verified, 0 post-cutoff leakage)");
+    return 0;
+}
+
 tool_main :: () -> int #export_c #effects(all) {
     args: [1] Args;
-    if !args_load(args[..]) || args_count(args[..]) != 4 {
+    if !args_load(args[..]) { return 2; }
+    if args_count(args[..]) == 7 && args_at(args[..], 0) == "--pack-shards" {
+        ws_p: [1] ZsWorkspace;
+        t_cut := zs_parse_pos_int(args_at(args[..], 4));
+        return zs_pack_temporal_shards(
+            ws_p[..],
+            args_at(args[..], 1),
+            args_at(args[..], 2),
+            args_at(args[..], 3),
+            t_cut,
+            args_at(args[..], 5),
+            args_at(args[..], 6)
+        );
+    }
+    if args_count(args[..]) != 4 {
         tool_errln("usage: zealot-stage0 <tbench_root> <oa_root> <receipt_out_dir> <zbpe_out_path>");
         return 2;
     }
@@ -310,11 +673,14 @@ tool_main :: () -> int #export_c #effects(all) {
     zbpe_path   := args_at(args[..], 3);
 
     ws: [1] ZsWorkspace;
-    led := ct_zealot_open_ledger(
+    led := ct_zealot_open_ledger_with_shingles(
         ws[0].shas[..],
         ws[0].mhs[..],
         ws[0].repos[..],
-        ws[0].commits[..]
+        ws[0].commits[..],
+        ws[0].shingle_items[..],
+        ws[0].shingle_hashes[..],
+        ws[0].cand_scratch[..]
     );
 
     pbuf1: [FS_PATH_MAX] u8;
@@ -423,8 +789,10 @@ tool_main :: () -> int #export_c #effects(all) {
     ws[0].suite_docs[cast(int) CtZealotSuite.SciCode] += 1;
     led = ct_zealot_register_document(led, CtZealotSuite.CyberGym, "CyberGym vulnerability reproduction PoC crash sanitizer benchmark harness target").ledger;
     ws[0].suite_docs[cast(int) CtZealotSuite.CyberGym] += 1;
+    led = ct_zealot_register_document(led, CtZealotSuite.ZealotGateBench, "ZealotGate-Bench canonical tool-safety watchdog redact span evaluation suite anchor prompt token sequence").ledger;
+    ws[0].suite_docs[cast(int) CtZealotSuite.ZealotGateBench] += 1;
 
-    // 4. Verify 100% rejection on 4 planted adversarial leaks across all 3 layers!
+    // 4. Verify 100% rejection on 5 planted adversarial leaks across all 4 layers (SHA-256, MinHash >= 0.50, 8-token containment >= 0.40, Repo, Commit)!
     #assert ws[0].dev_sample_len >= 256;
     no_anc: [1] string;
     empty_anc := no_anc[0..<0];
@@ -440,6 +808,23 @@ tool_main :: () -> int #export_c #effects(all) {
     leak_mh := ct_zealot_check_candidate(led, "", "", empty_anc, cast(string) mut_near[0..<(ws[0].dev_sample_len + suffix.count)]);
     #assert leak_mh.verdict == CtZealotVerdict.MinHashJaccardOverlap && leak_mh.max_minhash_hits >= 32;
 
+    // Planted 32-token eval snippet embedded inside a 2,000-token clean file (`Jaccard < 0.05`, 8-token containment >= 40%)!
+    sub_cand: [32768] u8;
+    sp_pos := 0;
+    for w_i: 0..<984 {
+        sp_pos = ct_write_numbered_tok(sub_cand[..], sp_pos, "zsclnpre_", w_i);
+    }
+    snip_len := ifx ws[0].dev_sample_len < 512 then ws[0].dev_sample_len else 512;
+    for b_i: 0..<snip_len { sub_cand[sp_pos] = ws[0].dev_sample[b_i]; sp_pos += 1; }
+    sub_cand[sp_pos] = ' '; sp_pos += 1;
+    for w_i: 0..<984 {
+        sp_pos = ct_write_numbered_tok(sub_cand[..], sp_pos, "zsclnsuf_", w_i);
+    }
+    // Also register the exact snippet if dev_sample was > 512B so >= 40% of its shingles are guaranteed inside sub_cand!
+    led_sub := ct_zealot_register_document(led, CtZealotSuite.TerminalBench4_1_Dev, cast(string) ws[0].dev_sample[0..<snip_len]).ledger;
+    leak_sub := ct_zealot_check_candidate(led_sub, "", "", empty_anc, cast(string) sub_cand[0..<sp_pos]);
+    #assert leak_sub.verdict == CtZealotVerdict.SubspanContainmentOverlap && leak_sub.max_minhash_hits < 32;
+
     leak_repo := ct_zealot_check_candidate(led, "https://github.com/harbor-framework/terminal-bench.git", "", empty_anc, "clean independent code sample");
     #assert leak_repo.verdict == CtZealotVerdict.RepoOverlap;
 
@@ -448,8 +833,8 @@ tool_main :: () -> int #export_c #effects(all) {
     #assert leak_anc.verdict == CtZealotVerdict.CommitOverlap;
 
     // 5. Build decontaminated stratified multi-domain Stage-0 corpus (`55%` code, `25%` CLI/ANSI/diffs, `10%` JSON-RPC, `10%` Markdown)
-    scanned := [1] int.[4];  // includes the 4 planted leaks verified & rejected above
-    rejected := [1] int.[4];
+    scanned := [1] int.[5];  // includes the 5 planted leaks verified & rejected above
+    rejected := [1] int.[5];
 
     // Target total ~6.0 MB (55% code, 25% CLI/ANSI/diffs/shell/tests, 10% JSON-RPC/proto/schemas, 10% Markdown)
     zs_scan_tree(ws[..], led, "psionic/lib", ".coax", 0, 1100000, 0, scanned[..], rejected[..]);
@@ -540,14 +925,18 @@ tool_main :: () -> int #export_c #effects(all) {
     jo_start(j[..], ws[0].json_out[..]);
     jo_obj(j[..]);
     jo_key(j[..], "schemaVersion"); jo_str(j[..], "psionic.exposure-ledger-receipt.v1");
-    jo_key(j[..], "gate"); jo_str(j[..], "3-layer-sha256-minhash13-repo-commit");
+    jo_key(j[..], "gate"); jo_str(j[..], "4-layer-sha256-minhash13-shingle8-repo-commit");
     jo_key(j[..], "minhashBands"); jo_int(j[..], CT_MINHASH_BANDS);
     jo_key(j[..], "minhashNgramWords"); jo_int(j[..], 13);
     jo_key(j[..], "jaccardRejectThresholdMilli"); jo_int(j[..], 500);
+    jo_key(j[..], "shingleTokens"); jo_int(j[..], CT_SHINGLE_K);
+    jo_key(j[..], "shingleContainmentThresholdMilli"); jo_int(j[..], 400);
     jo_key(j[..], "ch247BlindFirewall"); jo_bool(j[..], true);
     jo_key(j[..], "indexedCounts"); jo_obj(j[..]);
         jo_key(j[..], "sha256Digests"); jo_int(j[..], led.sha256_count);
         jo_key(j[..], "minhashSignatures"); jo_int(j[..], led.minhash_count);
+        jo_key(j[..], "shingleItems"); jo_int(j[..], led.shingle_item_count);
+        jo_key(j[..], "shingleHashes"); jo_int(j[..], led.shingle_hash_count);
         jo_key(j[..], "repositories"); jo_int(j[..], led.repo_count);
         jo_key(j[..], "commits"); jo_int(j[..], led.commit_count);
         jo_key(j[..], "tb2TasksIndexed"); jo_int(j[..], tb2_tasks);
@@ -556,7 +945,7 @@ tool_main :: () -> int #export_c #effects(all) {
         jo_key(j[..], "tb41VaultTasksIndexed"); jo_int(j[..], split_task_counts[2]);
     jo_end(j[..]);
     jo_key(j[..], "suiteDocumentCounts"); jo_obj(j[..]);
-        for s_idx: 0..<10 {
+        for s_idx: 0..<11 {
             jo_key(j[..], ct_zealot_suite_name(cast(CtZealotSuite) s_idx));
             jo_int(j[..], ws[0].suite_docs[s_idx]);
         }
@@ -564,6 +953,7 @@ tool_main :: () -> int #export_c #effects(all) {
     jo_key(j[..], "plantedLeakSelfTest"); jo_obj(j[..]);
         jo_key(j[..], "exactSha256Rejected"); jo_bool(j[..], true);
         jo_key(j[..], "minhashJaccardGe050Rejected"); jo_bool(j[..], true);
+        jo_key(j[..], "subspanContainmentGe040Rejected"); jo_bool(j[..], true);
         jo_key(j[..], "repoOverlapRejected"); jo_bool(j[..], true);
         jo_key(j[..], "commitAncestryRejected"); jo_bool(j[..], true);
         jo_key(j[..], "plantedRecallPermille"); jo_int(j[..], 1000);

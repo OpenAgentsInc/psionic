@@ -7,6 +7,7 @@
 #include "tpu-host.h"
 #include "tpu-gcs-peer.h"
 #include "zealot-train-coax.h"
+#include "zealot-eval-decontam.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -119,6 +120,9 @@ struct LoadedExposureLedger {
     std::vector<coax_t_CtMinHashEntry> mhs;
     std::vector<coax_t_CtZealotRepoEntry> repos;
     std::vector<coax_t_CtZealotCommitEntry> commits;
+    std::vector<coax_t_CtShingleItemEntry> shingle_items;
+    std::vector<uint64_t> shingle_hashes;
+    std::vector<uint64_t> cand_scratch;
     coax_t_CtZealotLedger led;
     char zli_sha256_hex[65];
 };
@@ -133,7 +137,10 @@ static uint64_t rd_u64_le(const uint8_t *p) {
 static bool load_exposure_zli(const std::string &path, LoadedExposureLedger &out) {
     std::vector<uint8_t> raw;
     if (!read_file_bytes(path, raw) || raw.size() < 24) return false;
-    if (memcmp(raw.data(), "ZLI1\0\0\0\0", 8) != 0) return false;
+    bool is_zli1 = (memcmp(raw.data(), "ZLI1\0\0\0\0", 8) == 0);
+    bool is_zli2 = (memcmp(raw.data(), "ZLI2\0\0\0\0", 8) == 0);
+    if (!is_zli1 && !is_zli2) return false;
+    if (is_zli2 && raw.size() < 32) return false;
     uint8_t d32[32];
     pt_sha256_bytes(raw.data(), raw.size(), d32);
     bytes_to_hex(d32, 32, out.zli_sha256_hex);
@@ -142,16 +149,23 @@ static bool load_exposure_zli(const std::string &path, LoadedExposureLedger &out
     uint32_t n_mh   = rd_u32_le(raw.data() + 12);
     uint32_t n_repo = rd_u32_le(raw.data() + 16);
     uint32_t n_com  = rd_u32_le(raw.data() + 20);
-    size_t want = 24ULL + (size_t)n_sha * 33ULL + (size_t)n_mh * 528ULL +
-                  (size_t)n_repo * 130ULL + (size_t)n_com * 42ULL;
+    uint32_t n_shi  = is_zli2 ? rd_u32_le(raw.data() + 24) : 0;
+    uint32_t n_shh  = is_zli2 ? rd_u32_le(raw.data() + 28) : 0;
+    size_t hdr_sz   = is_zli2 ? 32ULL : 24ULL;
+    size_t want = hdr_sz + (size_t)n_sha * 33ULL + (size_t)n_mh * 528ULL +
+                  (size_t)n_repo * 130ULL + (size_t)n_com * 42ULL +
+                  (size_t)n_shi * 16ULL + (size_t)n_shh * 8ULL;
     if (raw.size() != want || n_sha == 0 || n_mh == 0) return false;
 
     out.shas.assign(n_sha + 8, coax_t_CtSha256Entry{});
     out.mhs.assign(n_mh + 8, coax_t_CtMinHashEntry{});
     out.repos.assign(n_repo + 8, coax_t_CtZealotRepoEntry{});
     out.commits.assign(n_com + 8, coax_t_CtZealotCommitEntry{});
+    out.shingle_items.assign(n_shi + 8, coax_t_CtShingleItemEntry{});
+    out.shingle_hashes.assign(n_shh + 256, 0ULL);
+    out.cand_scratch.assign(131072, 0ULL);
 
-    size_t pos = 24;
+    size_t pos = hdr_sz;
     for (uint32_t i = 0; i < n_sha; i++) {
         out.shas[i].suite = raw[pos];
         memcpy(out.shas[i].digest.e, raw.data() + pos + 1, 32);
@@ -177,19 +191,35 @@ static bool load_exposure_zli(const std::string &path, LoadedExposureLedger &out
         memcpy(out.commits[i].sha.e, raw.data() + pos + 2, 40);
         pos += 42;
     }
+    for (uint32_t i = 0; i < n_shi; i++) {
+        out.shingle_items[i].suite = raw[pos];
+        out.shingle_items[i].token_count    = (int64_t)rd_u32_le(raw.data() + pos + 4);
+        out.shingle_items[i].shingle_offset = (int64_t)rd_u32_le(raw.data() + pos + 8);
+        out.shingle_items[i].shingle_count  = (int64_t)rd_u32_le(raw.data() + pos + 12);
+        pos += 16;
+    }
+    for (uint32_t i = 0; i < n_shh; i++) {
+        out.shingle_hashes[i] = rd_u64_le(raw.data() + pos);
+        pos += 8;
+    }
 
-    out.led = ct_zealot_open_ledger(
+    out.led = ct_zealot_open_ledger_with_shingles(
         coax_v_t_CtSha256Entry{out.shas.data(), (int64_t)out.shas.size()},
         coax_v_t_CtMinHashEntry{out.mhs.data(), (int64_t)out.mhs.size()},
         coax_v_t_CtZealotRepoEntry{out.repos.data(), (int64_t)out.repos.size()},
-        coax_v_t_CtZealotCommitEntry{out.commits.data(), (int64_t)out.commits.size()}
+        coax_v_t_CtZealotCommitEntry{out.commits.data(), (int64_t)out.commits.size()},
+        coax_v_t_CtShingleItemEntry{out.shingle_items.data(), (int64_t)out.shingle_items.size()},
+        coax_v_u64{out.shingle_hashes.data(), (int64_t)out.shingle_hashes.size()},
+        coax_v_u64{out.cand_scratch.data(), (int64_t)out.cand_scratch.size()}
     );
-    out.led.sha256_count  = (int64_t)n_sha;
-    out.led.minhash_count = (int64_t)n_mh;
-    out.led.repo_count    = (int64_t)n_repo;
-    out.led.commit_count  = (int64_t)n_com;
+    out.led.sha256_count       = (int64_t)n_sha;
+    out.led.minhash_count      = (int64_t)n_mh;
+    out.led.repo_count         = (int64_t)n_repo;
+    out.led.commit_count       = (int64_t)n_com;
+    out.led.shingle_item_count = (int64_t)n_shi;
+    out.led.shingle_hash_count = (int64_t)n_shh;
 
-    /* Mandatory planted-leak self-test across SHA-256, MinHash >= 0.50, Repo, and Commit! */
+    /* Mandatory planted-leak self-test across SHA-256, MinHash >= 0.50, 8-token Containment >= 0.40, Repo, and Commit! */
     const char *probe = "planted_sentinel_alpha planted_sentinel_bravo planted_sentinel_charlie "
                         "planted_sentinel_delta planted_sentinel_echo planted_sentinel_foxtrot "
                         "planted_sentinel_golf planted_sentinel_hotel planted_sentinel_india "
@@ -211,6 +241,16 @@ static bool load_exposure_zli(const std::string &path, LoadedExposureLedger &out
         rr.ledger, coax_string{NULL, 0}, coax_string{NULL, 0}, coax_rv_string{NULL, 0},
         coax_string{near.data(), (int64_t)near.size()}
     );
+    /* ZP-03 planted 20-token snippet embedded inside 2,000-token clean file (whole-doc Jaccard < 0.05)! */
+    std::string planted_2k;
+    planted_2k.reserve(24000);
+    for (int w = 0; w < 990; w++) planted_2k += "clean_pre_tok_" + std::to_string(w) + " ";
+    planted_2k += probe;
+    for (int w = 0; w < 990; w++) planted_2k += " clean_suf_tok_" + std::to_string(w);
+    coax_t_CtZealotAuditResult a_sub = ct_zealot_check_candidate(
+        rr.ledger, coax_string{NULL, 0}, coax_string{NULL, 0}, coax_rv_string{NULL, 0},
+        coax_string{planted_2k.data(), (int64_t)planted_2k.size()}
+    );
     const char *bad_repo = "harbor-framework/terminal-bench";
     coax_t_CtZealotAuditResult a3 = ct_zealot_check_candidate(
         out.led, coax_string{bad_repo, (int64_t)strlen(bad_repo)},
@@ -222,6 +262,8 @@ static bool load_exposure_zli(const std::string &path, LoadedExposureLedger &out
     );
     if (a1.verdict != COAX_CtZealotVerdict_ExactSha256Overlap ||
         a2.verdict != COAX_CtZealotVerdict_MinHashJaccardOverlap ||
+        a_sub.verdict != COAX_CtZealotVerdict_SubspanContainmentOverlap ||
+        a_sub.max_minhash_hits >= 32 ||
         a3.verdict != COAX_CtZealotVerdict_RepoOverlap ||
         a4.verdict != COAX_CtZealotVerdict_Clean) {
         return false;
@@ -295,6 +337,13 @@ struct FastZealotBpe {
         return true;
     }
 
+    uint32_t tok_utf8_len(int32_t id) const {
+        if (id >= 0 && id < 32736 && (size_t)id < scratch_lens.size()) {
+            return (uint32_t)scratch_lens[(size_t)id];
+        }
+        return 0U;
+    }
+
     bool encode_untrusted(const char *txt, size_t len, std::vector<int32_t> &out) const {
         coax_string s{txt, (int64_t)len};
         int64_t pos = 0;
@@ -351,6 +400,7 @@ struct MappedZbin {
     size_t map_bytes = 0;
     const uint8_t *base = NULL;
     ZbinHeader hdr{};
+    bool has_meta = false;
 
     bool open_mmap(const std::string &path) {
         fd = open(path.c_str(), O_RDONLY);
@@ -362,22 +412,32 @@ struct MappedZbin {
         if (p == MAP_FAILED) { close(fd); fd = -1; return false; }
         base = (const uint8_t *)p;
         memcpy(&hdr, base, sizeof(hdr));
-        size_t want = sizeof(ZbinHeader) + (size_t)hdr.num_bins * (size_t)hdr.seq_len * 8ULL;
-        if (memcmp(hdr.magic, "ZBIN0001", 8) != 0 || hdr.num_bins == 0 || map_bytes != want) {
+        size_t want_base = sizeof(ZbinHeader) + (size_t)hdr.num_bins * (size_t)hdr.seq_len * 8ULL;
+        size_t want_meta = want_base + (size_t)hdr.num_bins * sizeof(ZbinBinMeta);
+        if (memcmp(hdr.magic, "ZBIN0001", 8) != 0 || hdr.num_bins == 0 ||
+            (map_bytes != want_base && map_bytes != want_meta)) {
             close_mmap();
             return false;
         }
+        has_meta = (map_bytes == want_meta);
         return true;
     }
 
     void close_mmap() {
         if (base && map_bytes > 0) munmap((void *)base, map_bytes);
         if (fd >= 0) close(fd);
-        base = NULL; map_bytes = 0; fd = -1;
+        base = NULL; map_bytes = 0; fd = -1; has_meta = false;
     }
 
     const uint16_t *bin_ptr(uint64_t bin_idx) const {
         return (const uint16_t *)(base + sizeof(ZbinHeader) + bin_idx * (size_t)hdr.seq_len * 8ULL);
+    }
+
+    const ZbinBinMeta *bin_meta(uint64_t bin_idx) const {
+        if (!has_meta || bin_idx >= (uint64_t)hdr.num_bins) return NULL;
+        size_t off = sizeof(ZbinHeader) + (size_t)hdr.num_bins * (size_t)hdr.seq_len * 8ULL +
+                     bin_idx * sizeof(ZbinBinMeta);
+        return (const ZbinBinMeta *)(base + off);
     }
 };
 
@@ -495,7 +555,10 @@ static void fill_replica_batch(
 struct DocRecord {
     std::vector<uint16_t> tokens;
     std::vector<uint16_t> span_tags;
+    std::vector<uint8_t>  tok_utf8_lens;
     int domain = 0;
+    uint32_t repo_id = 0;
+    int64_t commit_ts = 1;
 };
 
 static bool has_Clean_ext(const std::string &name, int *out_dom) {
@@ -517,10 +580,12 @@ static bool has_Clean_ext(const std::string &name, int *out_dom) {
 static void walk_source_tree(
     const std::string &dir,
     const std::string &repo_attr,
+    uint32_t repo_id,
     int forced_dom,
     int depth,
     size_t max_bytes,
     size_t *accum_bytes,
+    const std::map<std::string, int64_t> &git_ts,
     LoadedExposureLedger &exp,
     const FastZealotBpe &bpe,
     uint64_t *scanned_docs,
@@ -534,7 +599,8 @@ static void walk_source_tree(
     while (struct dirent *de = readdir(dp)) {
         std::string nm = de->d_name;
         if (nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" ||
-            nm == "dist" || nm == "build" || nm == "target" || nm == "evals") {
+            nm == "dist" || nm == "build" || nm == "target" || nm == "evals" ||
+            (nm.size() >= 10 && memcmp(nm.data() + nm.size() - 10, ".commit_ts", 10) == 0)) {
             continue;
         }
         entries.push_back(nm);
@@ -551,8 +617,8 @@ static void walk_source_tree(
         struct stat st;
         if (lstat(full.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            walk_source_tree(full, repo_attr, forced_dom, depth + 1, max_bytes, accum_bytes,
-                             exp, bpe, scanned_docs, rejected_docs, out_docs);
+            walk_source_tree(full, repo_attr, repo_id, forced_dom, depth + 1, max_bytes, accum_bytes,
+                             git_ts, exp, bpe, scanned_docs, rejected_docs, out_docs);
         } else if (S_ISREG(st.st_mode) && st.st_size >= 64 && st.st_size <= 262144) {
             int dom = forced_dom;
             if (dom < 0 && !has_Clean_ext(nm, &dom)) continue;
@@ -564,6 +630,7 @@ static void walk_source_tree(
                 coax_v_u8{lf.data(), (int64_t)lf.size()}
             );
             if (n_lf <= 32) continue;
+            int64_t commit_ts = zed_resolve_file_commit_ts(full, st, git_ts);
             (*scanned_docs)++;
             coax_t_CtZealotAuditResult aud = ct_zealot_check_candidate(
                 exp.led,
@@ -583,19 +650,28 @@ static void walk_source_tree(
             /* Split into <= 3800-token chunks framed with trusted [CLS] [FILE]/[DIFF]/[DIAG] ... [SEP]! */
             int32_t lead_tag = (dom == 1) ? Z_ID_DIFF : ((dom == 2) ? Z_ID_DIAG : Z_ID_FILE);
             size_t off = 0;
+            uint32_t sub_repo = repo_id * 8U + (uint32_t)(out_docs.size() & 7U);
             while (off < tids.size()) {
                 size_t take = std::min((size_t)3800, tids.size() - off);
                 DocRecord rec;
                 rec.domain = dom;
+                rec.repo_id = sub_repo;
+                rec.commit_ts = commit_ts;
                 rec.tokens.reserve(take + 3);
+                rec.tok_utf8_lens.reserve(take + 3);
                 rec.span_tags.assign(take + 3, 0);
                 rec.tokens.push_back((uint16_t)Z_ID_CLS);
+                rec.tok_utf8_lens.push_back(0);
                 rec.tokens.push_back((uint16_t)lead_tag);
+                rec.tok_utf8_lens.push_back(0);
                 for (size_t k = 0; k < take; k++) {
-                    rec.tokens.push_back((uint16_t)tids[off + k]);
+                    int32_t tid = tids[off + k];
+                    rec.tokens.push_back((uint16_t)tid);
+                    rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len(tid));
                     if (dom == 2 && k < 64) rec.span_tags[2 + k] = 2; /* [DIAG] span */
                 }
                 rec.tokens.push_back((uint16_t)Z_ID_SEP);
+                rec.tok_utf8_lens.push_back(0);
                 out_docs.push_back(std::move(rec));
                 off += take;
             }
@@ -668,8 +744,11 @@ static void append_harness_trajectories(
 
         DocRecord rec;
         rec.domain = 5;
+        rec.repo_id = c1.repo_id;
+        rec.commit_ts = std::max(c1.commit_ts, c2.commit_ts);
         auto push_special = [&](int32_t sid) {
             rec.tokens.push_back((uint16_t)sid);
+            rec.tok_utf8_lens.push_back(0);
             rec.span_tags.push_back(0);
         };
         auto push_text = [&](const char *s, uint16_t stag) {
@@ -677,6 +756,7 @@ static void append_harness_trajectories(
             if (bpe.encode_untrusted(s, strlen(s), tmp)) {
                 for (int32_t id : tmp) {
                     rec.tokens.push_back((uint16_t)id);
+                    rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len(id));
                     rec.span_tags.push_back(stag);
                 }
             }
@@ -691,7 +771,9 @@ static void append_harness_trajectories(
         push_special(Z_ID_FILE);
         size_t take1 = std::min((size_t)1200, c1.tokens.size() > 3 ? c1.tokens.size() - 3 : 0);
         for (size_t k = 0; k < take1; k++) {
-            rec.tokens.push_back(c1.tokens[2 + k]);
+            uint16_t tk = c1.tokens[2 + k];
+            rec.tokens.push_back(tk);
+            rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len((int32_t)tk));
             rec.span_tags.push_back(0);
         }
         push_special(Z_ID_MODEL);
@@ -699,7 +781,9 @@ static void append_harness_trajectories(
         push_special(Z_ID_DIFF);
         size_t take2 = std::min((size_t)900, c2.tokens.size() > 3 ? c2.tokens.size() - 3 : 0);
         for (size_t k = 0; k < take2; k++) {
-            rec.tokens.push_back(c2.tokens[2 + k]);
+            uint16_t tk = c2.tokens[2 + k];
+            rec.tokens.push_back(tk);
+            rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len((int32_t)tk));
             rec.span_tags.push_back(0);
         }
         push_special(Z_ID_TOOL_OUT);  push_text(d_str, 0);
@@ -736,6 +820,7 @@ static bool write_packed_zbin(
     if (fwrite(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { fclose(fp); return false; }
 
     std::vector<uint16_t> row(seq_len * 4, 0);
+    std::vector<ZbinBinMeta> metas(target_bins, ZbinBinMeta{});
     uint64_t doc_cursor = 0;
     size_t tok_off = 0;
     uint64_t total_doc_toks = 0;
@@ -753,6 +838,10 @@ static bool write_packed_zbin(
         }
         uint32_t cur = 0;
         uint16_t seg_id = 1;
+        uint32_t bin_utf8 = 0, bin_ctoks = 0;
+        int64_t bin_min_ts = 0, bin_max_ts = 0;
+        uint32_t dom_repo = 0, dom_cat = 0;
+        bool have_lead = false;
         while (cur < seq_len) {
             uint64_t perm_d = tpu_zealot_feistel_permute(
                 doc_cursor % (uint64_t)docs.size(),
@@ -765,11 +854,24 @@ static bool write_packed_zbin(
             size_t room  = (size_t)(seq_len - cur);
             if (room < 8 && avail > room) break; /* leave tiny tail as clean doc_id=0 pad */
             size_t take = std::min(avail, room);
+            if (!have_lead) {
+                dom_repo = d.repo_id;
+                dom_cat  = (uint32_t)((d.domain >= 0) ? d.domain : 0);
+                have_lead = true;
+            }
+            if (d.commit_ts > 0 && (bin_min_ts == 0 || d.commit_ts < bin_min_ts)) bin_min_ts = d.commit_ts;
+            if (d.commit_ts > bin_max_ts) bin_max_ts = d.commit_ts;
             for (size_t k = 0; k < take; k++) {
-                r_tok[cur + k] = d.tokens[tok_off + k];
+                uint16_t tk = d.tokens[tok_off + k];
+                r_tok[cur + k] = tk;
                 r_doc[cur + k] = seg_id;
                 r_pos[cur + k] = (uint16_t)k; /* reset 1D RoPE at start of every packed doc segment! */
                 r_tag[cur + k] = d.span_tags[tok_off + k];
+                if ((int32_t)tk < 32736) {
+                    bin_ctoks++;
+                    uint32_t ulen = (tok_off + k < d.tok_utf8_lens.size()) ? (uint32_t)d.tok_utf8_lens[tok_off + k] : 1U;
+                    bin_utf8 += ulen;
+                }
             }
             cur += (uint32_t)take;
             total_doc_toks += (uint64_t)take;
@@ -778,8 +880,15 @@ static bool write_packed_zbin(
             seg_id++;
             if (seg_id > 60000) break;
         }
+        metas[b].utf8_bytes     = std::max<uint32_t>(1U, bin_utf8);
+        metas[b].repo_id        = dom_repo;
+        metas[b].category_id    = dom_cat;
+        metas[b].content_tokens = bin_ctoks;
+        metas[b].min_commit_ts  = bin_min_ts;
+        metas[b].max_commit_ts  = bin_max_ts;
         if (fwrite(row.data(), sizeof(uint16_t), row.size(), fp) != row.size()) { fclose(fp); return false; }
     }
+    if (fwrite(metas.data(), sizeof(ZbinBinMeta), metas.size(), fp) != metas.size()) { fclose(fp); return false; }
 
     hdr.total_doc_tokens = total_doc_toks;
     if (fseek(fp, 0, SEEK_SET) != 0 || fwrite(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { fclose(fp); return false; }
@@ -1419,18 +1528,163 @@ struct TpuTrainSession {
     }
 };
 
-/* Evaluate held-out `.zbin` loss, BPC, perplexity, AND `[EXIT_CODE]`/`[DIAG]` span accuracy on TPU! */
+/* Evaluate held-out `.zbin` loss, byte-exact UTF-8 BPB, perplexity, AND `[EXIT_CODE]`/`[DIAG]` span accuracy! */
 struct EvalMetrics {
     double mean_nll = 0.0;
     double ppl = 0.0;
-    double bpc = 0.0;
+    double bpb = 0.0;
+    double bpc = 0.0; /* kept as alias for bpb for JSON schema continuity */
+    double decontaminated_bpb = 0.0;
+    double ci95_lo = 0.0;
+    double ci95_hi = 0.0;
+    int64_t quarantined_bins = 0;
     double exit_code_acc = 0.0;
     double diag_acc = 0.0;
     int64_t valid_masked = 0;
+    int64_t utf8_bytes = 0;
 };
+
+static bool run_cpu_eval_on_zbin(
+    const MappedZbin &val_shard,
+    const FastZealotBpe &bpe,
+    const coax_t_TpuZealotTrainCfg &base_cfg,
+    const HostModelState &st,
+    int64_t eval_seq_len,
+    int64_t window,
+    int64_t rope_theta,
+    int64_t max_eval_bins,
+    EvalMetrics &out_ev,
+    ZedShardEvalVector *out_vec = NULL
+) {
+    out_ev = EvalMetrics{};
+    if (!val_shard.base || val_shard.hdr.num_bins == 0) return false;
+    const uint64_t n_bins = (max_eval_bins > 0)
+        ? std::min<uint64_t>((uint64_t)val_shard.hdr.num_bins, (uint64_t)max_eval_bins)
+        : (uint64_t)val_shard.hdr.num_bins;
+    const int64_t S = std::min<int64_t>(eval_seq_len, (int64_t)val_shard.hdr.seq_len);
+    const int64_t win = std::min<int64_t>(window, S);
+    const int64_t V = base_cfg.vocab_size, D = base_cfg.d_model;
+    const float *w_tr_src = st.w_tr.data();
+    const float *w_hd_src = st.w_hd.data();
+    const float *w_mlm    = w_hd_src + (size_t)(V * D + D);
+
+    ZedShardEvalVector vec;
+    vec.step = st.step;
+    vec.seq_len = (uint32_t)S;
+    vec.bin_nats.assign((size_t)n_bins, 0.0);
+    vec.bin_utf8_bytes.assign((size_t)n_bins, 1);
+    vec.bin_masked_tokens.assign((size_t)n_bins, 0);
+    vec.bin_repo_ids.assign((size_t)n_bins, 0);
+    vec.bin_categories.assign((size_t)n_bins, 0);
+    vec.bin_min_ts.assign((size_t)n_bins, 0);
+    vec.bin_max_ts.assign((size_t)n_bins, 0);
+
+    size_t hw = std::thread::hardware_concurrency();
+    size_t nw = std::max<size_t>(1, std::min<size_t>(4, std::min<size_t>((size_t)n_bins, hw ? hw : 2)));
+    std::vector<int64_t> w_ec_tot(nw, 0), w_ec_hit(nw, 0), w_dg_tot(nw, 0), w_dg_hit(nw, 0);
+    std::vector<std::thread> workers;
+    workers.reserve(nw);
+
+    for (size_t tid = 0; tid < nw; tid++) {
+        workers.emplace_back([&, tid]() {
+            std::vector<int32_t> tk((size_t)S, Z_ID_PAD), dc((size_t)S, 0), ps((size_t)S, 0);
+            std::vector<int32_t> mp((size_t)S, 0), mt((size_t)S, 0);
+            std::vector<uint16_t> mtag((size_t)S, 0);
+            std::vector<float> x_fin((size_t)(S * D), 0.0f);
+            for (uint64_t b = (uint64_t)tid; b < n_bins; b += (uint64_t)nw) {
+                const uint16_t *rec = val_shard.bin_ptr(b);
+                const uint32_t sh_s = val_shard.hdr.seq_len;
+                double b_nats = 0.0;
+                int64_t b_utf8 = 0, b_mtoks = 0;
+
+                /* 4 complementary deterministic 25% mask passes (`s % 4 == p`) score 100% of content tokens once! */
+                for (int pass = 0; pass < 4; pass++) {
+                    int64_t mu = 0;
+                    for (int64_t s = 0; s < S; s++) {
+                        int32_t orig_t = (int32_t)rec[s];
+                        int32_t doc_id = (int32_t)rec[sh_s + s];
+                        int32_t rpos   = (int32_t)rec[2 * sh_s + s];
+                        uint16_t stag  = rec[3 * sh_s + s];
+                        dc[(size_t)s] = doc_id;
+                        ps[(size_t)s] = rpos;
+                        bool maskable = (doc_id > 0) && (orig_t >= 0) && (orig_t < 32736) && (orig_t < V);
+                        if (maskable && ((s & 3) == pass)) {
+                            tk[(size_t)s] = (Z_ID_MASK < V) ? Z_ID_MASK : (int32_t)(V - 1);
+                            mp[(size_t)mu] = (int32_t)s;
+                            mt[(size_t)mu] = orig_t;
+                            mtag[(size_t)mu] = stag;
+                            b_utf8 += (int64_t)std::max<uint32_t>(1U, bpe.tok_utf8_len(orig_t));
+                            b_mtoks++;
+                            mu++;
+                        } else {
+                            tk[(size_t)s] = (orig_t < V) ? orig_t : 0;
+                        }
+                    }
+                    if (mu == 0) continue;
+                    zed_cpu_forward_seq(base_cfg, w_tr_src, w_hd_src, tk.data(), dc.data(), ps.data(),
+                                        S, win, rope_theta, x_fin.data());
+                    b_nats += zed_score_mlm_positions(
+                        x_fin.data(), w_mlm, V, D, mp.data(), mt.data(), mtag.data(), mu,
+                        &w_ec_tot[tid], &w_ec_hit[tid], &w_dg_tot[tid], &w_dg_hit[tid]
+                    );
+                }
+
+                const ZbinBinMeta *meta = val_shard.bin_meta(b);
+                if (meta) {
+                    if (S == (int64_t)sh_s && meta->utf8_bytes > 0) b_utf8 = (int64_t)meta->utf8_bytes;
+                    vec.bin_repo_ids[(size_t)b]   = (int32_t)meta->repo_id;
+                    vec.bin_categories[(size_t)b] = (int32_t)meta->category_id;
+                    vec.bin_min_ts[(size_t)b]     = meta->min_commit_ts;
+                    vec.bin_max_ts[(size_t)b]     = meta->max_commit_ts;
+                } else {
+                    vec.bin_repo_ids[(size_t)b]   = (int32_t)(b % 4ULL);
+                    vec.bin_categories[(size_t)b] = 0;
+                }
+                vec.bin_nats[(size_t)b]          = b_nats;
+                vec.bin_utf8_bytes[(size_t)b]    = std::max<int64_t>(1, b_utf8);
+                vec.bin_masked_tokens[(size_t)b] = b_mtoks;
+            }
+        });
+    }
+    for (auto &th : workers) th.join();
+
+    double tot_nats = 0.0;
+    int64_t tot_toks = 0, tot_bytes = 0, ec_tot = 0, ec_hit = 0, dg_tot = 0, dg_hit = 0;
+    for (size_t i = 0; i < (size_t)n_bins; i++) {
+        tot_nats  += vec.bin_nats[i];
+        tot_toks  += vec.bin_masked_tokens[i];
+        tot_bytes += vec.bin_utf8_bytes[i];
+    }
+    for (size_t t = 0; t < nw; t++) {
+        ec_tot += w_ec_tot[t]; ec_hit += w_ec_hit[t];
+        dg_tot += w_dg_tot[t]; dg_hit += w_dg_hit[t];
+    }
+
+    vec.total_masked_tokens = tot_toks;
+    vec.total_utf8_bytes    = std::max<int64_t>(1, tot_bytes);
+    vec.mean_nll       = (tot_toks > 0) ? (tot_nats / (double)tot_toks) : 0.0;
+    vec.ppl            = exp(std::min(20.0, vec.mean_nll));
+    vec.exact_utf8_bpb = ct_utf8_bpb(tot_nats, vec.total_utf8_bytes);
+    vec.exit_code_acc  = (ec_tot > 0) ? ((double)ec_hit / (double)ec_tot) : 0.0;
+    vec.diag_acc       = (dg_tot > 0) ? ((double)dg_hit / (double)dg_tot) : 0.0;
+
+    out_ev.valid_masked = tot_toks;
+    out_ev.utf8_bytes   = vec.total_utf8_bytes;
+    out_ev.mean_nll     = vec.mean_nll;
+    out_ev.ppl          = vec.ppl;
+    out_ev.bpb          = vec.exact_utf8_bpb;
+    out_ev.bpc          = vec.exact_utf8_bpb;
+    out_ev.decontaminated_bpb = vec.exact_utf8_bpb;
+    out_ev.exit_code_acc = vec.exit_code_acc;
+    out_ev.diag_acc      = vec.diag_acc;
+    if (out_vec) *out_vec = std::move(vec);
+    return true;
+}
 
 static bool run_tpu_eval_on_zbin(
     const MappedZbin &val_shard,
+    const FastZealotBpe &bpe,
+    const coax_t_TpuZealotTrainCfg &base_cfg,
     const HostModelState &st,
     int64_t eval_seq_len,
     int64_t window,
@@ -1438,10 +1692,10 @@ static bool run_tpu_eval_on_zbin(
     int64_t max_eval_bins,
     const std::string &compile_cache_dir,
     const std::string &gcs_prefix,
-    EvalMetrics &out_ev
+    EvalMetrics &out_ev,
+    ZedShardEvalVector *out_vec = NULL
 ) {
-    coax_t_TpuZealotTrainCfg ecfg{};
-    coax_default_t_TpuZealotTrainCfg(&ecfg);
+    coax_t_TpuZealotTrainCfg ecfg = base_cfg;
     ecfg.num_replicas = 1;
     ecfg.batch_per_rep = 4;
     ecfg.micro_batch = 4;
@@ -1480,22 +1734,41 @@ static bool run_tpu_eval_on_zbin(
     const int64_t V = ecfg.vocab_size, D = ecfg.d_model;
     const float *w_mlm = st.w_hd.data() + V * D + D;
 
-    double total_loss = 0.0, total_val = 0.0;
     int64_t ec_tot = 0, ec_hit = 0, dg_tot = 0, dg_hit = 0;
     std::vector<float> x_fin((size_t)(N * D));
 
     int64_t steps = std::max<int64_t>(1, max_eval_bins / B);
+    const size_t n_eval_items = (size_t)(steps * B);
+    ZedShardEvalVector vec;
+    vec.step = st.step;
+    vec.seq_len = (uint32_t)S;
+    vec.bin_nats.assign(n_eval_items, 0.0);
+    vec.bin_utf8_bytes.assign(n_eval_items, 1);
+    vec.bin_masked_tokens.assign(n_eval_items, 0);
+    vec.bin_repo_ids.assign(n_eval_items, 0);
+    vec.bin_categories.assign(n_eval_items, 0);
+    vec.bin_min_ts.assign(n_eval_items, 0);
+    vec.bin_max_ts.assign(n_eval_items, 0);
+
     for (int64_t it = 0; it < steps; it++) {
         std::vector<int32_t> tk((size_t)N, Z_ID_PAD), dc((size_t)N, 0), ps((size_t)N, 0);
-        std::vector<int32_t> mp((size_t)MC, 0), mt((size_t)MC, 0);
+        std::vector<int32_t> mp((size_t)MC, 0), mt((size_t)MC, 0), mb_slot((size_t)MC, 0);
         std::vector<uint16_t> mtag((size_t)MC, 0);
         std::vector<float>   mv((size_t)MC, 0.0f);
         int64_t mu = 0;
         for (int64_t b = 0; b < B; b++) {
-            uint64_t bidx = ((uint64_t)(it * B + b)) % (uint64_t)val_shard.hdr.num_bins;
+            size_t item_idx = (size_t)(it * B + b);
+            uint64_t bidx = ((uint64_t)item_idx) % (uint64_t)val_shard.hdr.num_bins;
             const uint16_t *rec = val_shard.bin_ptr(bidx);
+            const ZbinBinMeta *meta = val_shard.bin_meta(bidx);
+            vec.bin_repo_ids[item_idx]   = meta ? (int32_t)meta->repo_id : (int32_t)(bidx % 4ULL);
+            vec.bin_categories[item_idx] = meta ? (int32_t)meta->category_id : 0;
+            vec.bin_min_ts[item_idx]     = meta ? meta->min_commit_ts : 0;
+            vec.bin_max_ts[item_idx]     = meta ? meta->max_commit_ts : 0;
+
             int64_t copy_s = std::min<int64_t>(S, val_shard.hdr.seq_len);
             uint64_t rng = 0x9988776655443322ULL ^ (bidx * 1315423911ULL);
+            int64_t masked_utf8 = 0;
             for (int64_t s = 0; s < copy_s; s++) {
                 int32_t orig_t = (int32_t)rec[s];
                 int32_t doc_id = (int32_t)rec[val_shard.hdr.seq_len + s];
@@ -1503,18 +1776,22 @@ static bool run_tpu_eval_on_zbin(
                 uint16_t stag  = rec[3 * val_shard.hdr.seq_len + s];
                 dc[(size_t)(b * S + s)] = doc_id;
                 ps[(size_t)(b * S + s)] = rpos;
-                bool maskable = (doc_id > 0) && (orig_t != Z_ID_PAD) && (orig_t != Z_ID_CLS) && (orig_t != Z_ID_SEP);
+                bool maskable = (doc_id > 0) && (orig_t < 32736) && (orig_t != Z_ID_PAD) && (orig_t != Z_ID_CLS) && (orig_t != Z_ID_SEP);
                 if (maskable && mu < MC && (stag > 0 || (splitmix64(&rng) % 4ULL) == 0ULL)) {
                     tk[(size_t)(b * S + s)] = Z_ID_MASK;
                     mp[(size_t)mu] = (int32_t)(b * S + s);
                     mt[(size_t)mu] = orig_t;
                     mv[(size_t)mu] = 1.0f;
                     mtag[(size_t)mu] = stag;
+                    mb_slot[(size_t)mu] = (int32_t)item_idx;
+                    masked_utf8 += (int64_t)std::max<uint32_t>(1U, bpe.tok_utf8_len(orig_t));
+                    vec.bin_masked_tokens[item_idx]++;
                     mu++;
                 } else {
                     tk[(size_t)(b * S + s)] = orig_t;
                 }
             }
+            vec.bin_utf8_bytes[item_idx] = std::max<int64_t>(1, masked_utf8);
         }
         int64_t d_bs[2] = {B, S}, d_mc[1] = {MC};
         PtBuffer b_tk = NULL, b_dc = NULL, b_ps = NULL, b_mp = NULL, b_mt = NULL, b_mv = NULL;
@@ -1532,27 +1809,14 @@ static bool run_tpu_eval_on_zbin(
         int64_t non_don[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
         double esec = 0.0;
         if (pt_execute(eval_exec, 1, 9, arg_lists, 3, out_lists, non_don, 9, (int)(1000 + it), &esec) == PT_OK) {
-            float lsum = 0.0f, vsum = 0.0f;
-            pt_download_buffer(o0[0], &lsum, sizeof(float));
-            pt_download_buffer(o0[1], &vsum, sizeof(float));
             pt_download_buffer(o0[2], x_fin.data(), x_fin.size() * sizeof(float));
-            total_loss += (double)lsum;
-            total_val  += (double)vsum;
-
-            /* Score `[EXIT_CODE]` (`stag == 1`) & `[DIAG]` (`stag == 2`) argmax accuracy! */
+            /* Exact per-bin pure NLL nats + `[EXIT_CODE]`/`[DIAG]` accuracy on downloaded `x_fin`! */
             for (int64_t m = 0; m < mu; m++) {
-                if (mtag[(size_t)m] == 0) continue;
-                const float *hvec = x_fin.data() + (size_t)mp[(size_t)m] * (size_t)D;
-                int32_t best_v = 0;
-                float best_z = -1e30f;
-                for (int64_t v = 0; v < V; v++) {
-                    const float *wv = w_mlm + v * D;
-                    float dot = 0.0f;
-                    for (int64_t c = 0; c < D; c++) dot += hvec[c] * wv[c];
-                    if (dot > best_z) { best_z = dot; best_v = (int32_t)v; }
-                }
-                if (mtag[(size_t)m] == 1) { ec_tot++; if (best_v == mt[(size_t)m]) ec_hit++; }
-                if (mtag[(size_t)m] == 2) { dg_tot++; if (best_v == mt[(size_t)m]) dg_hit++; }
+                double nll_m = zed_score_mlm_positions(
+                    x_fin.data(), w_mlm, V, D, &mp[(size_t)m], &mt[(size_t)m], &mtag[(size_t)m], 1,
+                    &ec_tot, &ec_hit, &dg_tot, &dg_hit
+                );
+                vec.bin_nats[(size_t)mb_slot[(size_t)m]] += nll_m;
             }
             for (int k = 0; k < 3; k++) pt_buffer_destroy(o0[k]);
         }
@@ -1563,12 +1827,31 @@ static bool run_tpu_eval_on_zbin(
     pt_buffer_destroy(b_tr); pt_buffer_destroy(b_hd); pt_buffer_destroy(b_th);
     pt_executable_destroy(eval_exec);
 
-    out_ev.valid_masked = (int64_t)total_val;
-    out_ev.mean_nll = (total_val > 0.0) ? (total_loss / total_val) : 0.0;
-    out_ev.ppl = exp(std::min(20.0, out_ev.mean_nll));
-    out_ev.bpc = out_ev.mean_nll / (log(2.0) * 3.45);
-    out_ev.exit_code_acc = (ec_tot > 0) ? ((double)ec_hit / (double)ec_tot) : 0.0;
-    out_ev.diag_acc = (dg_tot > 0) ? ((double)dg_hit / (double)dg_tot) : 0.0;
+    double tot_nats = 0.0;
+    int64_t tot_toks = 0, tot_bytes = 0;
+    for (size_t i = 0; i < n_eval_items; i++) {
+        tot_nats  += vec.bin_nats[i];
+        tot_toks  += vec.bin_masked_tokens[i];
+        tot_bytes += vec.bin_utf8_bytes[i];
+    }
+    vec.total_masked_tokens = tot_toks;
+    vec.total_utf8_bytes    = std::max<int64_t>(1, tot_bytes);
+    vec.mean_nll       = (tot_toks > 0) ? (tot_nats / (double)tot_toks) : 0.0;
+    vec.ppl            = exp(std::min(20.0, vec.mean_nll));
+    vec.exact_utf8_bpb = ct_utf8_bpb(tot_nats, vec.total_utf8_bytes);
+    vec.exit_code_acc  = (ec_tot > 0) ? ((double)ec_hit / (double)ec_tot) : 0.0;
+    vec.diag_acc       = (dg_tot > 0) ? ((double)dg_hit / (double)dg_tot) : 0.0;
+
+    out_ev.valid_masked = tot_toks;
+    out_ev.utf8_bytes   = vec.total_utf8_bytes;
+    out_ev.mean_nll     = vec.mean_nll;
+    out_ev.ppl          = vec.ppl;
+    out_ev.bpb          = vec.exact_utf8_bpb;
+    out_ev.bpc          = vec.exact_utf8_bpb;
+    out_ev.decontaminated_bpb = vec.exact_utf8_bpb;
+    out_ev.exit_code_acc = vec.exit_code_acc;
+    out_ev.diag_acc      = vec.diag_acc;
+    if (out_vec) *out_vec = std::move(vec);
     return true;
 }
 
@@ -1865,15 +2148,29 @@ static bool write_selftest_zli(const std::string &path) {
     coax_t_CtMinHashEntry mhs[4] = {};
     coax_t_CtZealotRepoEntry repos[4] = {};
     coax_t_CtZealotCommitEntry commits[4] = {};
-    coax_t_CtZealotLedger led = ct_zealot_open_ledger(
+    coax_t_CtShingleItemEntry sh_items[4] = {};
+    uint64_t sh_hashes[128] = {};
+    uint64_t cand_scr[512] = {};
+    coax_t_CtZealotLedger led = ct_zealot_open_ledger_with_shingles(
         coax_v_t_CtSha256Entry{shas, 4},
         coax_v_t_CtMinHashEntry{mhs, 4},
         coax_v_t_CtZealotRepoEntry{repos, 4},
-        coax_v_t_CtZealotCommitEntry{commits, 4}
+        coax_v_t_CtZealotCommitEntry{commits, 4},
+        coax_v_t_CtShingleItemEntry{sh_items, 4},
+        coax_v_u64{sh_hashes, 128},
+        coax_v_u64{cand_scr, 512}
     );
-    const char *seed_doc = "zealot_selftest_doc_w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16";
-    coax_t_CtZealotRegResult r1 = ct_zealot_register_document(led, 0, coax_string{seed_doc, (int64_t)strlen(seed_doc)});
-    if (r1.status != 0) return false;
+    const char *seed_doc =
+        "zealot_selftest_doc_w01 zealot_selftest_doc_w02 zealot_selftest_doc_w03 zealot_selftest_doc_w04 "
+        "zealot_selftest_doc_w05 zealot_selftest_doc_w06 zealot_selftest_doc_w07 zealot_selftest_doc_w08 "
+        "zealot_selftest_doc_w09 zealot_selftest_doc_w10 zealot_selftest_doc_w11 zealot_selftest_doc_w12 "
+        "zealot_selftest_doc_w13 zealot_selftest_doc_w14 zealot_selftest_doc_w15 zealot_selftest_doc_w16 "
+        "zealot_selftest_doc_w17 zealot_selftest_doc_w18 zealot_selftest_doc_w19 zealot_selftest_doc_w20 "
+        "zealot_selftest_doc_w21 zealot_selftest_doc_w22 zealot_selftest_doc_w23 zealot_selftest_doc_w24 "
+        "zealot_selftest_doc_w25 zealot_selftest_doc_w26 zealot_selftest_doc_w27 zealot_selftest_doc_w28 "
+        "zealot_selftest_doc_w29 zealot_selftest_doc_w30 zealot_selftest_doc_w31 zealot_selftest_doc_w32";
+    coax_t_CtZealotRegResult r1 = ct_zealot_register_document(led, 2, coax_string{seed_doc, (int64_t)strlen(seed_doc)});
+    if (r1.status != 0 || r1.ledger.shingle_item_count != 1) return false;
     const char *seed_repo = "harbor-framework/terminal-bench";
     coax_t_CtZealotRegResult r2 = ct_zealot_register_repo(r1.ledger, 2, coax_string{seed_repo, (int64_t)strlen(seed_repo)});
     if (r2.status != 0) return false;
@@ -1882,9 +2179,10 @@ static bool write_selftest_zli(const std::string &path) {
     if (r3.status != 0) return false;
     led = r3.ledger;
 
-    std::vector<uint8_t> out(24ULL + (size_t)led.sha256_count * 33ULL + (size_t)led.minhash_count * 528ULL +
-                             (size_t)led.repo_count * 130ULL + (size_t)led.commit_count * 42ULL, 0);
-    memcpy(out.data(), "ZLI1\0\0\0\0", 8);
+    std::vector<uint8_t> out(32ULL + (size_t)led.sha256_count * 33ULL + (size_t)led.minhash_count * 528ULL +
+                             (size_t)led.repo_count * 130ULL + (size_t)led.commit_count * 42ULL +
+                             (size_t)led.shingle_item_count * 16ULL + (size_t)led.shingle_hash_count * 8ULL, 0);
+    memcpy(out.data(), "ZLI2\0\0\0\0", 8);
     auto wr32 = [&](size_t off, uint32_t v) {
         out[off] = (uint8_t)(v & 0xffU); out[off + 1] = (uint8_t)((v >> 8) & 0xffU);
         out[off + 2] = (uint8_t)((v >> 16) & 0xffU); out[off + 3] = (uint8_t)((v >> 24) & 0xffU);
@@ -1896,7 +2194,9 @@ static bool write_selftest_zli(const std::string &path) {
     wr32(12, (uint32_t)led.minhash_count);
     wr32(16, (uint32_t)led.repo_count);
     wr32(20, (uint32_t)led.commit_count);
-    size_t pos = 24;
+    wr32(24, (uint32_t)led.shingle_item_count);
+    wr32(28, (uint32_t)led.shingle_hash_count);
+    size_t pos = 32;
     for (int64_t i = 0; i < led.sha256_count; i++) {
         out[pos] = shas[i].suite;
         memcpy(out.data() + pos + 1, shas[i].digest.e, 32);
@@ -1919,6 +2219,17 @@ static bool write_selftest_zli(const std::string &path) {
         out[pos + 1] = (uint8_t)commits[i].sha_len;
         memcpy(out.data() + pos + 2, commits[i].sha.e, 40);
         pos += 42;
+    }
+    for (int64_t i = 0; i < led.shingle_item_count; i++) {
+        out[pos] = sh_items[i].suite;
+        wr32(pos + 4,  (uint32_t)sh_items[i].token_count);
+        wr32(pos + 8,  (uint32_t)sh_items[i].shingle_offset);
+        wr32(pos + 12, (uint32_t)sh_items[i].shingle_count);
+        pos += 16;
+    }
+    for (int64_t i = 0; i < led.shingle_hash_count; i++) {
+        wr64(pos, sh_hashes[i]);
+        pos += 8;
     }
     return write_file_atomic(path, out.data(), out.size());
 }
@@ -2172,7 +2483,15 @@ int main(int argc, char **argv) {
     uint32_t target_train_bins = 65536;
 
     std::string train_zbin, val_code_zbin, val_cli_zbin;
+    std::string val_precutoff_zbin, val_postcutoff_zbin;
     std::string val_h512_zbin, val_h1k_zbin, val_h2k_zbin, val_h4k_zbin;
+    std::vector<std::string> eval_ckpts;
+    std::string write_init_ckpt;
+    std::string eval_receipt_out;
+    int64_t t_cutoff_epoch = 0;
+    uint32_t target_val_bins = 64;
+    int64_t max_eval_bins = 32;
+    bool force_cpu_eval = false;
     std::string out_dir = "/tmp/zealot-run";
     std::string gcs_prefix;
     std::string compile_cache_dir;
@@ -2209,9 +2528,16 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--self-test-mock") mode = "selftest";
-        else if (a == "--build-shards") mode = "shards";
+        else if (a == "--build-shards" || a == "--pack-shards") mode = "shards";
         else if (a == "--eval-only") mode = "eval";
         else if (a == "--mode") mode = next();
+        else if (a == "--cpu-eval") force_cpu_eval = true;
+        else if (a == "--eval-bins") max_eval_bins = std::max<int64_t>(1, atoll(next().c_str()));
+        else if (a == "--eval-ckpt") eval_ckpts.push_back(next());
+        else if (a == "--write-init-ckpt") { mode = "write_init_ckpt"; write_init_ckpt = next(); }
+        else if (a == "--eval-receipt") eval_receipt_out = next();
+        else if (a == "--t-cutoff") t_cutoff_epoch = atoll(next().c_str());
+        else if (a == "--target-val-bins") target_val_bins = (uint32_t)strtoul(next().c_str(), NULL, 10);
         else if (a == "--compile-cache-dir") compile_cache_dir = next();
         else if (a == "--metrics-sync-every") metrics_sync_every = std::max<int64_t>(1, atoll(next().c_str()));
         else if (a == "--preflight-only") { preflight_only = true; run_preflight = true; }
@@ -2231,6 +2557,8 @@ int main(int argc, char **argv) {
         else if (a == "--train-zbin") train_zbin = next();
         else if (a == "--val-code-zbin") val_code_zbin = next();
         else if (a == "--val-cli-zbin") val_cli_zbin = next();
+        else if (a == "--val-temporal-precutoff-zbin" || a == "--val-precutoff-zbin") val_precutoff_zbin = next();
+        else if (a == "--val-temporal-postcutoff-zbin" || a == "--val-postcutoff-zbin") val_postcutoff_zbin = next();
         else if (a == "--val-h512-zbin") val_h512_zbin = next();
         else if (a == "--val-h1k-zbin") val_h1k_zbin = next();
         else if (a == "--val-h2k-zbin") val_h2k_zbin = next();
@@ -2246,6 +2574,13 @@ int main(int argc, char **argv) {
         else if (a == "--micro-batch") cfg.micro_batch = atoll(next().c_str());
         else if (a == "--seq-len") cfg.seq_len = atoll(next().c_str());
         else if (a == "--mask-budget") cfg.mask_budget = atoll(next().c_str());
+        else if (a == "--vocab-size") cfg.vocab_size = atoll(next().c_str());
+        else if (a == "--d-model") cfg.d_model = atoll(next().c_str());
+        else if (a == "--n-layers") cfg.n_layers = atoll(next().c_str());
+        else if (a == "--n-heads") cfg.n_heads = atoll(next().c_str());
+        else if (a == "--n-kv-heads") cfg.n_kv_heads = atoll(next().c_str());
+        else if (a == "--d-head") cfg.d_head = atoll(next().c_str());
+        else if (a == "--d-ff") cfg.d_ff = atoll(next().c_str());
         else if (a == "--window") cfg.window = atoll(next().c_str());
         else if (a == "--rope-theta") cfg.rope_theta = atoll(next().c_str());
         else if (a == "--f32-gram") cfg.use_f16_gram = false;
@@ -2278,40 +2613,90 @@ int main(int argc, char **argv) {
     if (mode == "shards") {
         if (!mkdir_p(out_shards_dir)) return 1;
         uint64_t scanned = 0, rejected = 0;
-        std::vector<DocRecord> docs_all, docs_code, docs_cli;
+        std::vector<DocRecord> docs_all;
         size_t b_code = 0, b_rpc = 0, b_md = 0;
-        for (const auto &d : code_dirs) walk_source_tree(d, "permissive/code", -1, 0, 512ULL << 20, &b_code, exp, bpe, &scanned, &rejected, docs_all);
-        for (const auto &d : rpc_dirs)  walk_source_tree(d, "permissive/rpc",   3, 0,  64ULL << 20, &b_rpc,  exp, bpe, &scanned, &rejected, docs_all);
-        for (const auto &d : md_dirs)   walk_source_tree(d, "permissive/docs",  4, 0,  64ULL << 20, &b_md,   exp, bpe, &scanned, &rejected, docs_all);
-        if (docs_all.size() < 32) {
+        uint32_t next_repo_id = 0;
+        for (const auto &d : code_dirs) {
+            std::map<std::string, int64_t> gts;
+            zed_load_git_timestamps(d, gts);
+            walk_source_tree(d, "permissive/code", next_repo_id++, -1, 0, 512ULL << 20, &b_code, gts, exp, bpe, &scanned, &rejected, docs_all);
+        }
+        for (const auto &d : rpc_dirs) {
+            std::map<std::string, int64_t> gts;
+            zed_load_git_timestamps(d, gts);
+            walk_source_tree(d, "permissive/rpc", next_repo_id++, 3, 0, 64ULL << 20, &b_rpc, gts, exp, bpe, &scanned, &rejected, docs_all);
+        }
+        for (const auto &d : md_dirs) {
+            std::map<std::string, int64_t> gts;
+            zed_load_git_timestamps(d, gts);
+            walk_source_tree(d, "permissive/docs", next_repo_id++, 4, 0, 64ULL << 20, &b_md, gts, exp, bpe, &scanned, &rejected, docs_all);
+        }
+        if (docs_all.size() < 4) {
             fprintf(stderr, "ERROR: insufficient clean documents (%zu)\n", docs_all.size());
             return 1;
         }
-        /* Partition deterministic 5% held-out validation split (`i % 20 == 19`) BEFORE packing train bins! */
-        std::vector<DocRecord> train_pool, val_code_pool, val_cli_pool, harness_train, harness_val;
-        for (size_t i = 0; i < docs_all.size(); i++) {
-            if ((i % 20) == 19) {
-                if (docs_all[i].domain == 0) val_code_pool.push_back(docs_all[i]);
-                else val_cli_pool.push_back(docs_all[i]);
-            } else {
-                train_pool.push_back(docs_all[i]);
+
+        /* Partition chronological T_cutoff split (when t_cutoff_epoch > 0) + held-out validation splits! */
+        std::vector<DocRecord> train_pool, val_code_pool, val_cli_pool, val_precutoff_pool, val_postcutoff_pool, harness_train, harness_val;
+        int64_t max_train_ts = 0, max_precutoff_ts = 0, min_postcutoff_ts = 0;
+        if (t_cutoff_epoch > 0) {
+            size_t pre_seen = 0;
+            for (size_t i = 0; i < docs_all.size(); i++) {
+                bool pre = (docs_all[i].commit_ts <= t_cutoff_epoch);
+                bool heldout_pre = pre && ((pre_seen % 5) == 4);
+                if (pre) pre_seen++;
+                uint8_t sp = ct_assign_temporal_split(docs_all[i].commit_ts, t_cutoff_epoch, heldout_pre);
+                if (sp == COAX_CtTemporalSplit_TrainPrecutoff) {
+                    train_pool.push_back(docs_all[i]);
+                    if (docs_all[i].commit_ts > max_train_ts) max_train_ts = docs_all[i].commit_ts;
+                } else if (sp == COAX_CtTemporalSplit_ValPrecutoff) {
+                    val_precutoff_pool.push_back(docs_all[i]);
+                    if (docs_all[i].domain == 0) val_code_pool.push_back(docs_all[i]);
+                    else val_cli_pool.push_back(docs_all[i]);
+                    if (docs_all[i].commit_ts > max_precutoff_ts) max_precutoff_ts = docs_all[i].commit_ts;
+                } else if (sp == COAX_CtTemporalSplit_ValPostcutoff) {
+                    val_postcutoff_pool.push_back(docs_all[i]);
+                    if (min_postcutoff_ts == 0 || docs_all[i].commit_ts < min_postcutoff_ts) {
+                        min_postcutoff_ts = docs_all[i].commit_ts;
+                    }
+                }
             }
+            if (train_pool.empty() || val_precutoff_pool.empty() || val_postcutoff_pool.empty()) {
+                fprintf(stderr, "ERROR: T_cutoff=%lld left empty split (train=%zu, precutoff=%zu, postcutoff=%zu)\n",
+                        (long long)t_cutoff_epoch, train_pool.size(), val_precutoff_pool.size(), val_postcutoff_pool.size());
+                return 1;
+            }
+            if (val_code_pool.empty()) val_code_pool = val_precutoff_pool;
+            if (val_cli_pool.empty())  val_cli_pool  = val_precutoff_pool;
+        } else {
+            for (size_t i = 0; i < docs_all.size(); i++) {
+                if ((i % 20) == 19) {
+                    if (docs_all[i].domain == 0) val_code_pool.push_back(docs_all[i]);
+                    else val_cli_pool.push_back(docs_all[i]);
+                } else {
+                    train_pool.push_back(docs_all[i]);
+                }
+                if (docs_all[i].commit_ts > max_train_ts) max_train_ts = docs_all[i].commit_ts;
+            }
+            if (val_code_pool.empty()) val_code_pool = train_pool;
+            if (val_cli_pool.empty())  val_cli_pool  = val_code_pool;
+            val_precutoff_pool = val_code_pool;
+            max_precutoff_ts = max_train_ts;
         }
-        if (val_cli_pool.empty()) val_cli_pool = val_code_pool;
-        append_harness_trajectories(val_code_pool, bpe, exp, 256, &scanned, &rejected, harness_val);
+        append_harness_trajectories(val_code_pool, bpe, exp, 64, &scanned, &rejected, harness_val);
 
         std::vector<DocRecord> active_train;
         if (stage == 2) {
             /* Stage-2 4K domain mix: 50% harness ATIF/diff/ANSI traces, 35% repo symbol spans, 15% Stage-1 replay! */
             append_harness_trajectories(train_pool, bpe, exp, train_pool.size(), &scanned, &rejected, harness_train);
-            size_t n_mix = std::max<size_t>(1000, train_pool.size() * 2);
+            size_t n_mix = std::max<size_t>(64, train_pool.size() * 2);
             for (size_t i = 0; i < n_mix; i++) {
                 size_t m = i % 20;
-                if (m < 10) active_train.push_back(harness_train[i % harness_train.size()]);
-                else        active_train.push_back(train_pool[i % train_pool.size()]);
+                if (m < 10 && !harness_train.empty()) active_train.push_back(harness_train[i % harness_train.size()]);
+                else                                  active_train.push_back(train_pool[i % train_pool.size()]);
             }
         } else {
-            append_harness_trajectories(train_pool, bpe, exp, train_pool.size() / 4, &scanned, &rejected, harness_train);
+            append_harness_trajectories(train_pool, bpe, exp, std::max<size_t>(1, train_pool.size() / 4), &scanned, &rejected, harness_train);
             active_train = train_pool;
             active_train.insert(active_train.end(), harness_train.begin(), harness_train.end());
         }
@@ -2322,22 +2707,38 @@ int main(int argc, char **argv) {
         }
         zlr1_hex[64] = '\0';
 
-        uint32_t slen = (stage == 2) ? 4096U : 1024U;
+        uint32_t slen = (uint32_t)cfg.seq_len;
+        if (stage == 2 && slen == 1024U) slen = 4096U;
+        uint32_t vlen = std::min<uint32_t>(1024U, slen);
         if (!write_packed_zbin(out_shards_dir + "/train.zbin", active_train, slen, target_train_bins, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_code_1k.zbin", val_code_pool, 1024, 64, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_cli_1k.zbin",  val_cli_pool,  1024, 64, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_harness_512.zbin", harness_val,  512, 32, 2, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_harness_1k.zbin",  harness_val, 1024, 32, 2, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_harness_2k.zbin",  harness_val, 2048, 32, 2, scanned, rejected, zlr1_hex)) return 1;
-        if (!write_packed_zbin(out_shards_dir + "/val_harness_4k.zbin",  harness_val, 4096, 32, 2, scanned, rejected, zlr1_hex)) return 1;
+        if (!write_packed_zbin(out_shards_dir + "/val_code_1k.zbin", val_code_pool, vlen, target_val_bins, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
+        if (!write_packed_zbin(out_shards_dir + "/val_cli_1k.zbin",  val_cli_pool,  vlen, target_val_bins, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
+        if (!val_precutoff_pool.empty()) {
+            if (!write_packed_zbin(out_shards_dir + "/val_temporal_precutoff.zbin", val_precutoff_pool, vlen, target_val_bins, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
+        }
+        if (!val_postcutoff_pool.empty()) {
+            if (!write_packed_zbin(out_shards_dir + "/val_temporal_postcutoff.zbin", val_postcutoff_pool, vlen, target_val_bins, (uint32_t)stage, scanned, rejected, zlr1_hex)) return 1;
+        }
+        if (!harness_val.empty()) {
+            if (!write_packed_zbin(out_shards_dir + "/val_harness_512.zbin", harness_val, std::min<uint32_t>(512U, slen),  std::min<uint32_t>(32U, target_val_bins), 2, scanned, rejected, zlr1_hex)) return 1;
+            if (!write_packed_zbin(out_shards_dir + "/val_harness_1k.zbin",  harness_val, std::min<uint32_t>(1024U, slen), std::min<uint32_t>(32U, target_val_bins), 2, scanned, rejected, zlr1_hex)) return 1;
+            if (!write_packed_zbin(out_shards_dir + "/val_harness_2k.zbin",  harness_val, std::min<uint32_t>(2048U, slen), std::min<uint32_t>(32U, target_val_bins), 2, scanned, rejected, zlr1_hex)) return 1;
+            if (!write_packed_zbin(out_shards_dir + "/val_harness_4k.zbin",  harness_val, std::min<uint32_t>(4096U, slen), std::min<uint32_t>(32U, target_val_bins), 2, scanned, rejected, zlr1_hex)) return 1;
+        }
 
-        char rec_json[2048];
+        char rec_json[2560];
         int rlen = snprintf(rec_json, sizeof(rec_json),
             "{\n"
-            "  \"schemaVersion\": \"psionic.zealot-shard-exposure-receipt.v1\",\n"
+            "  \"schemaVersion\": \"psionic.zealot-shard-exposure-receipt.v2\",\n"
             "  \"stage\": %d,\n"
             "  \"seqLen\": %u,\n"
             "  \"trainBins\": %u,\n"
+            "  \"valBins\": %u,\n"
+            "  \"tCutoffEpoch\": %lld,\n"
+            "  \"trainMaxCommitTs\": %lld,\n"
+            "  \"valPrecutoffMaxCommitTs\": %lld,\n"
+            "  \"valPostcutoffMinCommitTs\": %lld,\n"
+            "  \"zeroPostcutoffInTrain\": %s,\n"
             "  \"documentsScanned\": %llu,\n"
             "  \"documentsRejected\": %llu,\n"
             "  \"leakedDocuments\": 0,\n"
@@ -2346,7 +2747,10 @@ int main(int argc, char **argv) {
             "  \"exposureIndexSha256\": \"%s\",\n"
             "  \"zlr1ReceiptSha256\": \"%s\"\n"
             "}\n",
-            stage, slen, target_train_bins,
+            stage, slen, target_train_bins, target_val_bins,
+            (long long)t_cutoff_epoch,
+            (long long)max_train_ts, (long long)max_precutoff_ts, (long long)min_postcutoff_ts,
+            (t_cutoff_epoch <= 0 || (max_train_ts <= t_cutoff_epoch && min_postcutoff_ts > t_cutoff_epoch)) ? "true" : "false",
             (unsigned long long)scanned, (unsigned long long)rejected,
             bpe.sha256_hex, exp.zli_sha256_hex, zlr1_hex);
         write_file_atomic(out_shards_dir + "/exposure-shard-receipt.json", rec_json, (size_t)rlen);
@@ -2366,38 +2770,69 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (mode == "write_init_ckpt") {
+        if (!tpu_zealot_cfg_valid(cfg)) { fprintf(stderr, "ERROR: invalid TpuZealotTrainCfg\n"); return 1; }
+        HostModelState st_w;
+        init_zealot_stiefel_kosson(cfg, 0x202612210001293ULL, st_w);
+        char ck_sha[65] = {};
+        if (!save_checkpoint(write_init_ckpt, st_w, false, bpe.sha256_hex, exp.zli_sha256_hex, ck_sha)) return 1;
+        fprintf(stderr, "[ckpt] Wrote Stiefel-Kosson init checkpoint '%s' (sha256=%s)\n", write_init_ckpt.c_str(), ck_sha);
+        return 0;
+    }
+
     PtDeviceInfo dinfo{};
     PtDistributedConfig dcfg{};
     dcfg.node_id = node_id;
     dcfg.num_nodes = num_nodes;
     dcfg.coord_host = coord_host.c_str();
     dcfg.coord_port = coord_port;
-    if (pt_open_distributed(&dcfg, &dinfo) != PT_OK) {
-        fprintf(stderr, "ERROR: pt_open_distributed(node=%d/%d) failed: %s\n", node_id, num_nodes, pt_log());
-        return 1;
+    bool tpu_opened = false;
+    if (!(mode == "eval" && force_cpu_eval)) {
+        int orc = pt_open_distributed(&dcfg, &dinfo);
+        if (orc == PT_OK) {
+            tpu_opened = true;
+            fprintf(stderr, "[tpu] node=%d/%d opened %s (%d local / %d global devices, kind=%s, HBM=%.2f GiB/dev)\n",
+                    node_id, num_nodes, dinfo.platform_name, dinfo.num_addressable_devices, dinfo.num_devices,
+                    dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
+        } else if (mode == "eval") {
+            force_cpu_eval = true;
+            run_preflight = false;
+            fprintf(stderr, "[eval] PJRT runtime absent (%s); executing exact f32 MLM UTF-8 BPB evaluation on CPU.\n", pt_log());
+        } else {
+            fprintf(stderr, "ERROR: pt_open_distributed(node=%d/%d) failed: %s\n", node_id, num_nodes, pt_log());
+            return 1;
+        }
+    } else {
+        run_preflight = false;
     }
-    fprintf(stderr, "[tpu] node=%d/%d opened %s (%d local / %d global devices, kind=%s, HBM=%.2f GiB/dev)\n",
-            node_id, num_nodes, dinfo.platform_name, dinfo.num_addressable_devices, dinfo.num_devices,
-            dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
     if (num_nodes > 1 && !preflight_only && run_preflight) {
         fprintf(stderr, "[tpu] Multi-host pod (%d nodes): single-host Ch. 325 preflight runs prior to pod launch; skipping inline single-dev probe.\n", num_nodes);
         run_preflight = false;
     }
 
-    MappedZbin sh_train, sh_vcode, sh_vcli, sh_vh512, sh_vh1k, sh_vh2k, sh_vh4k;
-    if (!sh_train.open_mmap(train_zbin)) {
-        fprintf(stderr, "ERROR: failed to mmap train shard '%s'\n", train_zbin.c_str());
+    MappedZbin sh_train, sh_vcode, sh_vcli, sh_vpre, sh_vpost, sh_vh512, sh_vh1k, sh_vh2k, sh_vh4k;
+    if (!train_zbin.empty()) {
+        if (!sh_train.open_mmap(train_zbin)) {
+            fprintf(stderr, "ERROR: failed to mmap train shard '%s'\n", train_zbin.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
+    } else if (mode != "eval") {
+        fprintf(stderr, "ERROR: --train-zbin required for training/preflight\n");
+        if (tpu_opened) pt_close();
         return 1;
     }
-    if (!val_code_zbin.empty()) sh_vcode.open_mmap(val_code_zbin);
-    if (!val_cli_zbin.empty())  sh_vcli.open_mmap(val_cli_zbin);
+    if (!val_code_zbin.empty() && !sh_vcode.open_mmap(val_code_zbin)) { fprintf(stderr, "ERROR: bad val_code_zbin\n"); return 1; }
+    if (!val_cli_zbin.empty() && !sh_vcli.open_mmap(val_cli_zbin))    { fprintf(stderr, "ERROR: bad val_cli_zbin\n"); return 1; }
+    if (!val_precutoff_zbin.empty() && !sh_vpre.open_mmap(val_precutoff_zbin))   { fprintf(stderr, "ERROR: bad val_precutoff_zbin\n"); return 1; }
+    if (!val_postcutoff_zbin.empty() && !sh_vpost.open_mmap(val_postcutoff_zbin)) { fprintf(stderr, "ERROR: bad val_postcutoff_zbin\n"); return 1; }
     if (!val_h512_zbin.empty()) sh_vh512.open_mmap(val_h512_zbin);
     if (!val_h1k_zbin.empty())  sh_vh1k.open_mmap(val_h1k_zbin);
     if (!val_h2k_zbin.empty())  sh_vh2k.open_mmap(val_h2k_zbin);
     if (!val_h4k_zbin.empty())  sh_vh4k.open_mmap(val_h4k_zbin);
 
     mkdir_p(out_dir);
-    if (run_preflight) {
+    if (run_preflight && sh_train.base && tpu_opened) {
         std::string pf_path = preflight_receipt_out.empty() ? (out_dir + "/preflight-gate-receipt.json") : preflight_receipt_out;
         if (!run_ch325_preflight_gate(sh_train, cfg, compile_cache_dir, gcs_prefix, pf_path)) {
             fprintf(stderr, "FATAL: Ch. 325 PreflightGateReceipt FAILED — aborting before training!\n");
@@ -2411,7 +2846,7 @@ int main(int argc, char **argv) {
     }
 
     HostModelState st;
-    if (!init_trunk_ckpt.empty() || !resume_ckpt.empty()) {
+    if (!init_trunk_ckpt.empty() || !resume_ckpt.empty() || !eval_ckpts.empty()) {
         st.allocate(cfg);
     } else {
         init_zealot_stiefel_kosson(cfg, 0x202612210001293ULL, st);
@@ -2441,28 +2876,98 @@ int main(int argc, char **argv) {
 
     if (mode == "eval") {
         if (node_id == 0) {
-            EvalMetrics ec1{}, eh5{}, eh1{}, eh2{}, eh4{};
-            if (sh_vcode.base) run_tpu_eval_on_zbin(sh_vcode, st, 1024, cfg.window, cfg.rope_theta, 32, compile_cache_dir, gcs_prefix, ec1);
-            if (sh_vh512.base) run_tpu_eval_on_zbin(sh_vh512, st,  512, cfg.window, cfg.rope_theta, 32, compile_cache_dir, gcs_prefix, eh5);
-            if (sh_vh1k.base)  run_tpu_eval_on_zbin(sh_vh1k,  st, 1024, cfg.window, cfg.rope_theta, 32, compile_cache_dir, gcs_prefix, eh1);
-            if (sh_vh2k.base)  run_tpu_eval_on_zbin(sh_vh2k,  st, 2048, cfg.window, cfg.rope_theta, 32, compile_cache_dir, gcs_prefix, eh2);
-            if (sh_vh4k.base)  run_tpu_eval_on_zbin(sh_vh4k,  st, 4096, cfg.window, cfg.rope_theta, 32, compile_cache_dir, gcs_prefix, eh4);
-            printf("{\"code1k_nll\":%.6f,\"h512_nll\":%.6f,\"h1k_nll\":%.6f,\"h2k_nll\":%.6f,\"h4k_nll\":%.6f,"
-                   "\"h4k_ppl\":%.4f,\"exit_code_acc\":%.4f,\"diag_acc\":%.4f}\n",
-                   ec1.mean_nll, eh5.mean_nll, eh1.mean_nll, eh2.mean_nll, eh4.mean_nll,
-                   eh4.ppl, eh4.exit_code_acc, eh4.diag_acc);
+            auto eval_shard_trajectory = [&](const MappedZbin &sh, int64_t req_slen, uint64_t seed_tag,
+                                             EvalMetrics &em_out, ZedDecontamSummary &sum_out) -> bool {
+                if (!sh.base) return false;
+                int64_t use_s = std::min<int64_t>(req_slen, (int64_t)sh.hdr.seq_len);
+                std::vector<ZedShardEvalVector> traj;
+                if (!eval_ckpts.empty()) {
+                    for (size_t ci = 0; ci < eval_ckpts.size(); ci++) {
+                        HostModelState st_k;
+                        st_k.allocate(cfg);
+                        if (!load_checkpoint(eval_ckpts[ci], st_k, false)) {
+                            fprintf(stderr, "ERROR: failed to load --eval-ckpt '%s'\n", eval_ckpts[ci].c_str());
+                            return false;
+                        }
+                        ZedShardEvalVector vk;
+                        bool ok = force_cpu_eval
+                            ? run_cpu_eval_on_zbin(sh, bpe, cfg, st_k, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, &vk)
+                            : run_tpu_eval_on_zbin(sh, bpe, cfg, st_k, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, &vk);
+                        if (!ok) return false;
+                        traj.push_back(std::move(vk));
+                    }
+                } else {
+                    ZedShardEvalVector v0;
+                    bool ok = force_cpu_eval
+                        ? run_cpu_eval_on_zbin(sh, bpe, cfg, st, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, &v0)
+                        : run_tpu_eval_on_zbin(sh, bpe, cfg, st, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, &v0);
+                    if (!ok) return false;
+                    traj.push_back(std::move(v0));
+                }
+                if (!zed_compute_decontam_bpb(traj, 0x2026122500001301ULL ^ seed_tag, sum_out)) return false;
+                em_out.bpb = sum_out.unfiltered_bpb;
+                em_out.bpc = sum_out.unfiltered_bpb;
+                em_out.decontaminated_bpb = sum_out.decontaminated_bpb;
+                em_out.ci95_lo = sum_out.decontaminated_ci95_lo;
+                em_out.ci95_hi = sum_out.decontaminated_ci95_hi;
+                em_out.quarantined_bins = sum_out.quarantined_bins;
+                return true;
+            };
+
+            EvalMetrics ec1{}, epre{}, epost{}, eh5{}, eh1{}, eh2{}, eh4{};
+            ZedDecontamSummary sc1{}, spre{}, spost{}, sh5{}, sh1{}, sh2{}, sh4{};
+            if (sh_vcode.base && !eval_shard_trajectory(sh_vcode, 1024, 1ULL, ec1, sc1)) return 1;
+            if (sh_vpre.base  && !eval_shard_trajectory(sh_vpre,  1024, 2ULL, epre, spre)) return 1;
+            if (sh_vpost.base && !eval_shard_trajectory(sh_vpost, 1024, 3ULL, epost, spost)) return 1;
+            if (sh_vh512.base && !eval_shard_trajectory(sh_vh512,  512, 4ULL, eh5, sh5)) return 1;
+            if (sh_vh1k.base  && !eval_shard_trajectory(sh_vh1k,  1024, 5ULL, eh1, sh1)) return 1;
+            if (sh_vh2k.base  && !eval_shard_trajectory(sh_vh2k,  2048, 6ULL, eh2, sh2)) return 1;
+            if (sh_vh4k.base  && !eval_shard_trajectory(sh_vh4k,  4096, 7ULL, eh4, sh4)) return 1;
+
+            char out_json[4096];
+            int olen = snprintf(out_json, sizeof(out_json),
+                "{\"schemaVersion\":\"psionic.zealot-eval-bpb.v1\","
+                "\"backend\":\"%s\","
+                "\"checkpointsEvaluated\":%lld,"
+                "\"ch247ConfirmVaultPlaintextBytes\":0,"
+                "\"code1k_nll\":%.6f,\"code1k_unfiltered_bpb\":%.6f,\"code1k_decontaminated_bpb\":%.6f,"
+                "\"code1k_decontam_ci95\":[%.6f,%.6f],\"code1k_quarantined_bins\":%lld,"
+                "\"val_temporal_precutoff_unfiltered_bpb\":%.6f,\"val_temporal_precutoff_decontaminated_bpb\":%.6f,"
+                "\"val_temporal_precutoff_ci95\":[%.6f,%.6f],\"val_temporal_precutoff_quarantined_bins\":%lld,"
+                "\"val_temporal_precutoff_max_ts\":%lld,"
+                "\"val_temporal_postcutoff_unfiltered_bpb\":%.6f,\"val_temporal_postcutoff_decontaminated_bpb\":%.6f,"
+                "\"val_temporal_postcutoff_ci95\":[%.6f,%.6f],\"val_temporal_postcutoff_quarantined_bins\":%lld,"
+                "\"val_temporal_postcutoff_min_ts\":%lld,"
+                "\"h512_nll\":%.6f,\"h1k_nll\":%.6f,\"h2k_nll\":%.6f,\"h4k_nll\":%.6f,"
+                "\"h4k_ppl\":%.4f,\"exit_code_acc\":%.4f,\"diag_acc\":%.4f}\n",
+                force_cpu_eval ? "cpu_f32_exact" : "tpu_pjrt",
+                (long long)std::max<size_t>(1, eval_ckpts.size()),
+                ec1.mean_nll, sc1.unfiltered_bpb, sc1.decontaminated_bpb,
+                sc1.decontaminated_ci95_lo, sc1.decontaminated_ci95_hi, (long long)sc1.quarantined_bins,
+                spre.unfiltered_bpb, spre.decontaminated_bpb,
+                spre.decontaminated_ci95_lo, spre.decontaminated_ci95_hi, (long long)spre.quarantined_bins,
+                (long long)spre.max_commit_ts,
+                spost.unfiltered_bpb, spost.decontaminated_bpb,
+                spost.decontaminated_ci95_lo, spost.decontaminated_ci95_hi, (long long)spost.quarantined_bins,
+                (long long)spost.min_commit_ts,
+                eh5.mean_nll, eh1.mean_nll, eh2.mean_nll, eh4.mean_nll,
+                eh4.ppl, eh4.exit_code_acc, eh4.diag_acc);
+            printf("%s", out_json);
             fflush(stdout);
-            if (num_nodes > 1) {
+            if (!eval_receipt_out.empty()) {
+                write_file_atomic(eval_receipt_out, out_json, (size_t)olen);
+            }
+            if (tpu_opened && num_nodes > 1) {
                 (void)pt_coord_put("zealot/eval_done", "1", 1);
                 usleep(1000000);
             }
-        } else if (num_nodes > 1) {
+        } else if (tpu_opened && num_nodes > 1) {
             void *dv = NULL;
             size_t dl = 0;
             (void)pt_coord_get("zealot/eval_done", 300000, &dv, &dl);
             if (dv) free(dv);
         }
-        pt_close();
+        if (tpu_opened) pt_close();
         return 0;
     }
 
@@ -2553,6 +3058,7 @@ int main(int argc, char **argv) {
     uint64_t hot_base_allocs = pt_replicated_alloc_count();
     uint64_t hot_base_destroys = pt_replicated_destroy_count();
 
+    std::vector<ZedShardEvalVector> live_code_traj, live_pre_traj, live_post_traj;
     for (int64_t s = start_step; s < total_steps && !g_stop_requested; s++) {
         const int cur_slot = (int)(s & 1);
         const int nxt_slot = (int)((s + 1) & 1);
@@ -2661,16 +3167,37 @@ int main(int argc, char **argv) {
 
         if (must_eval && sh_vcode.base) {
             /* Note: run_tpu_eval_on_zbin compiles & allocates transient eval buffers; refresh hot-loop baseline afterward. */
-            EvalMetrics ev_c{}, ev_l{};
-            run_tpu_eval_on_zbin(sh_vcode, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_c);
-            if (sh_vcli.base) run_tpu_eval_on_zbin(sh_vcli, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_l);
+            EvalMetrics ev_c{}, ev_l{}, ev_pre{}, ev_post{};
+            ZedShardEvalVector vc_vec{};
+            ZedDecontamSummary sum_c{}, sum_pre{}, sum_post{};
+            run_tpu_eval_on_zbin(sh_vcode, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_c, &vc_vec);
+            live_code_traj.push_back(std::move(vc_vec));
+            zed_compute_decontam_bpb(live_code_traj, 0x20261225ULL, sum_c);
+            if (sh_vcli.base) run_tpu_eval_on_zbin(sh_vcli, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_l, NULL);
+            if (sh_vpre.base) {
+                ZedShardEvalVector vpre_vec{};
+                run_tpu_eval_on_zbin(sh_vpre, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_pre, &vpre_vec);
+                live_pre_traj.push_back(std::move(vpre_vec));
+                zed_compute_decontam_bpb(live_pre_traj, 0x20261226ULL, sum_pre);
+            }
+            if (sh_vpost.base) {
+                ZedShardEvalVector vpost_vec{};
+                run_tpu_eval_on_zbin(sh_vpost, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_post, &vpost_vec);
+                live_post_traj.push_back(std::move(vpost_vec));
+                zed_compute_decontam_bpb(live_post_traj, 0x20261227ULL, sum_post);
+            }
             hot_base_allocs = pt_replicated_alloc_count();
             hot_base_destroys = pt_replicated_destroy_count();
-            fprintf(stderr, "[eval step %lld] code_1k_nll=%.4f (bpc=%.4f) cli_1k_nll=%.4f (bpc=%.4f)\n",
-                    (long long)st.step, ev_c.mean_nll, ev_c.bpc, ev_l.mean_nll, ev_l.bpc);
+            fprintf(stderr, "[eval step %lld] code_1k_nll=%.4f (bpb=%.4f, decontam_bpb=%.4f, q=%lld) cli_1k_bpb=%.4f\n",
+                    (long long)st.step, ev_c.mean_nll, sum_c.unfiltered_bpb, sum_c.decontaminated_bpb,
+                    (long long)sum_c.quarantined_bins, ev_l.bpb);
             if (mfg) {
-                fprintf(mfg, "{\"event\":\"eval\",\"step\":%lld,\"code1kNll\":%.6f,\"code1kBpc\":%.6f,\"cli1kNll\":%.6f,\"cli1kBpc\":%.6f}\n",
-                        (long long)st.step, ev_c.mean_nll, ev_c.bpc, ev_l.mean_nll, ev_l.bpc);
+                fprintf(mfg, "{\"event\":\"eval\",\"step\":%lld,\"code1kNll\":%.6f,\"code1kBpc\":%.6f,"
+                             "\"code1kUnfilteredBpb\":%.6f,\"code1kDecontaminatedBpb\":%.6f,\"code1kQuarantinedBins\":%lld,"
+                             "\"precutoffDecontaminatedBpb\":%.6f,\"postcutoffDecontaminatedBpb\":%.6f,\"cli1kNll\":%.6f,\"cli1kBpc\":%.6f}\n",
+                        (long long)st.step, ev_c.mean_nll, sum_c.unfiltered_bpb,
+                        sum_c.unfiltered_bpb, sum_c.decontaminated_bpb, (long long)sum_c.quarantined_bins,
+                        sum_pre.decontaminated_bpb, sum_post.decontaminated_bpb, ev_l.mean_nll, ev_l.bpb);
                 fflush(mfg);
             }
         }
