@@ -67,6 +67,8 @@ struct PJRT_Executable {
     size_t mlir_len;
     int is_add;
     int is_ici;
+    int is_zealot_train;
+    int is_zealot_distill;
     int has_alias;
     int has_unpinned_4d_u8;
     size_t num_params;
@@ -179,6 +181,8 @@ static void set_default_row_major_layout(PtMemoryLayout *l, size_t num_dims) {
 static void mock_populate_exec_metadata(struct PJRT_Executable *ex) {
     ex->is_add = strstr(ex->mlir, "stablehlo.add") != NULL;
     ex->is_ici = strstr(ex->mlir, "psionic_tpu_ici_gate") != NULL;
+    ex->is_zealot_train = strstr(ex->mlir, "module @psionic_zealot_pretrain_step") != NULL;
+    ex->is_zealot_distill = strstr(ex->mlir, "module @psionic_zealot_distill_qat_step") != NULL;
     ex->has_alias = strstr(ex->mlir, "tf.aliasing_output") != NULL;
     ex->has_unpinned_4d_u8 = 0;
     ex->num_params = 0;
@@ -407,9 +411,11 @@ static PJRT_Error *mock_client_create(PJRT_Client_Create_Args *a) {
     const char *mode = getenv("OA_MOCK_PJRT_BAD_ABI");
     /* v7x-4 exposes 8 PJRT addressable devices (2 per chip, 96 GiB HBM each). */
     c->num_devices = (mode && strcmp(mode, "no_devices") == 0) ? 0 : 8;
+    const char *kind_ov = getenv("OA_MOCK_PJRT_DEVICE_KIND");
+    const char *use_kind = (kind_ov && kind_ov[0]) ? kind_ov : "TPU v7x (mock)";
     for (size_t i = 0; i < 8; i++) {
         c->devices[i].desc.id = (int)(node_id * 8 + (int64_t)i);
-        snprintf(c->devices[i].desc.kind, sizeof c->devices[i].desc.kind, "TPU v7x (mock)");
+        snprintf(c->devices[i].desc.kind, sizeof c->devices[i].desc.kind, "%s", use_kind);
         c->devices[i].bytes_in_use = 0;
         c->devices[i].bytes_limit = 94LL * 1024LL * 1024LL * 1024LL;
         c->device_ptrs[i] = &c->devices[i];
@@ -447,7 +453,8 @@ static PJRT_Error *mock_client_platform_version(PJRT_Client_PlatformVersion_Args
     if (!a || a->struct_size < PJRT_Client_PlatformVersion_Args_STRUCT_SIZE || !a->client) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad PlatformVersion args");
     }
-    a->platform_version = "mock-libtpu-0.120";
+    const char *ver_ov = getenv("OA_MOCK_PJRT_PLATFORM_VERSION");
+    a->platform_version = (ver_ov && ver_ov[0]) ? ver_ov : "mock-libtpu-0.120";
     a->platform_version_size = strlen(a->platform_version);
     return NULL;
 }
@@ -825,6 +832,10 @@ static PJRT_Error *mock_exec_deserialize(PJRT_Executable_DeserializeAndLoad_Args
     if (!a || a->struct_size < PJRT_Executable_DeserializeAndLoad_Args_STRUCT_SIZE || !a->client) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad DeserializeAndLoad args");
     }
+    const char *rej = getenv("OA_MOCK_PJRT_REJECT_DESERIALIZE");
+    if (rej && strcmp(rej, "1") == 0) {
+        return mock_err(PJRT_Error_Code_FAILED_PRECONDITION, "PJRT driver version mismatch");
+    }
     if (!a->serialized_executable || a->serialized_executable_size < 16 ||
         memcmp(a->serialized_executable, "PSPJRT1", 8) != 0) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "corrupt serialized PJRT payload");
@@ -1009,6 +1020,76 @@ static PJRT_Error *mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args *
         }
         free(sum_buf);
         free(gat_buf);
+        return NULL;
+    }
+
+    /* C-API mock stub for @psionic_zealot_pretrain_step (12 args) and @psionic_zealot_distill_qat_step (14 args):
+       validates non-deleted ring inputs, simulates donated [0..4] state updates + SkipStep (hp[4]) guard,
+       and populates output [5] (tensor<4xf32> metrics). Not a numerical StableHLO evaluator. */
+    if ((a->executable->inner.is_zealot_train && a->num_args == 12) ||
+        (a->executable->inner.is_zealot_distill && a->num_args == 14)) {
+        size_t nd = a->num_devices;
+        double tok_sig = 0.0;
+        for (size_t d = 0; d < nd; d++) {
+            for (size_t k = 0; k < a->num_args; k++) {
+                PJRT_Buffer *b = a->argument_lists[d][k];
+                if (!b || b->deleted) {
+                    return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "NULL or deleted Zealot step input buffer");
+                }
+            }
+            PJRT_Buffer *b_tok = a->argument_lists[d][5];
+            size_t n_tok = b_tok->byte_size / sizeof(int32_t);
+            const int32_t *pt = (const int32_t *)b_tok->data;
+            size_t lim = n_tok < 16 ? n_tok : 16;
+            for (size_t i = 0; i < lim; i++) tok_sig += (double)(pt[i] & 0xff);
+        }
+        PJRT_Buffer *b_hp0 = a->argument_lists[0][a->num_args - 1];
+        if (b_hp0->byte_size < 6 * sizeof(float)) {
+            return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "Zealot hp buffer too small");
+        }
+        const float *hp = (const float *)b_hp0->data;
+        float lr_m = hp[0], lr_a = hp[1], sp_lim = hp[4];
+        const float *w0 = (const float *)a->argument_lists[0][0]->data;
+        float mock_loss = (float)(2.5 + 0.0005 * (tok_sig / (double)nd)) + 0.01f * (w0[0] >= 0.0f ? w0[0] : -w0[0]);
+        float valid_cnt = 32.0f * (float)nd;
+        float grad_norm = (float)(0.5 + 0.0002 * (tok_sig / (double)nd));
+        int skip = !(mock_loss >= 0.0f && mock_loss <= 1.0e6f) || (sp_lim > 0.0f && mock_loss > sp_lim);
+
+        int64_t met_dims[1] = {4};
+        for (size_t d = 0; d < nd; d++) {
+            for (size_t s_idx = 0; s_idx < 5; s_idx++) {
+                PJRT_Buffer *src = a->argument_lists[d][s_idx];
+                PJRT_Buffer *dst = mock_alloc_buf(src->device, src->dtype, src->dims, src->num_dims, src->byte_size);
+                if (!dst) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+                if (src->byte_size > 0) memcpy(dst->data, src->data, src->byte_size);
+                if (!skip && src->dtype == PJRT_Buffer_Type_F32) {
+                    size_t nf = src->byte_size / sizeof(float);
+                    size_t upd_n = nf < 64 ? nf : 64;
+                    float *df = (float *)dst->data;
+                    float rate = (s_idx <= 1) ? lr_m : lr_a;
+                    for (size_t i = 0; i < upd_n; i++) {
+                        df[i] -= rate * 0.001f * (float)(i + 1) * grad_norm;
+                    }
+                }
+                if (a->executable->inner.has_alias && !mock_is_non_donatable(a->options, (int64_t)s_idx)) {
+                    src->device->bytes_in_use -= (int64_t)src->byte_size;
+                    src->deleted = 1;
+                }
+                a->output_lists[d][s_idx] = dst;
+            }
+            struct PJRT_Device *dev = a->argument_lists[d][0]->device;
+            PJRT_Buffer *o_met = mock_alloc_buf(dev, PJRT_Buffer_Type_F32, met_dims, 1, 4 * sizeof(float));
+            if (!o_met) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+            float met_vals[4] = {mock_loss, valid_cnt, grad_norm, skip ? 1.0f : 0.0f};
+            memcpy(o_met->data, met_vals, sizeof met_vals);
+            a->output_lists[d][5] = o_met;
+            if (a->device_complete_events) {
+                PJRT_Event *ev = (PJRT_Event *)calloc(1, sizeof *ev);
+                if (!ev) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+                ev->ready = 0;
+                a->device_complete_events[d] = ev;
+            }
+        }
         return NULL;
     }
 

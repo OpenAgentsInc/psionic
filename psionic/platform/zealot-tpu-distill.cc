@@ -629,7 +629,8 @@ static bool run_50k_calibration_and_promotion(
     const coax_t_TpuZealotDistillCfg &base_cfg,
     const DistillHostState &st,
     const std::string &out_dir,
-    const std::string &zbpe_path
+    const std::string &zbpe_path,
+    const std::string &compile_cache_dir
 ) {
     coax_t_TpuZealotDistillCfg ecfg = base_cfg;
     ecfg.num_replicas = 1;
@@ -643,7 +644,10 @@ static bool run_50k_calibration_and_promotion(
 
     PtExecutable eval_exec = NULL;
     double cs = 0.0;
-    if (pt_compile_mlir_pmap((const char *)mlir.data(), (size_t)er.written, 1, &eval_exec, &cs) != PT_OK) {
+    bool ehit = false;
+    if (pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)er.written, 1,
+                                       compile_cache_dir.empty() ? NULL : compile_cache_dir.c_str(),
+                                       &eval_exec, &ehit, &cs) != PT_OK) {
         fprintf(stderr, "[cal] eval compile failed: %s\n", pt_log());
         return false;
     }
@@ -873,6 +877,166 @@ static bool run_50k_calibration_and_promotion(
     return verd.promoted;
 }
 
+struct InputDeviceSlot {
+    PtReplicatedBuffer b_tok{}, b_doc{}, b_cnd{}, b_pos{}, b_bio{}, b_bmk{}, b_tflt{}, b_tint{}, b_hp{}, b_met{};
+    std::vector<const void *> p_tk, p_dc, p_cn, p_ps, p_bi, p_bm, p_tf, p_ti;
+    std::vector<PtEvent> h2d_events;
+    std::vector<PtEvent> exec_events;
+    bool exec_inflight = false;
+};
+
+struct TpuDistillSession {
+    coax_t_TpuZealotDistillCfg cfg{};
+    size_t ndev = 0;
+    PtExecutable step_exec = NULL;
+    PtReplicatedBuffer d_w_tr{}, d_mom{}, d_w_hd{}, d_am{}, d_av{};
+    InputDeviceSlot ring[2];
+    bool rings_allocated = false;
+
+    bool init_rings() {
+        if (rings_allocated) return true;
+        for (int k = 0; k < 2; k++) {
+            InputDeviceSlot &sl = ring[k];
+            if (pt_replicated_alloc(ndev, &sl.b_tok)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_doc)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_cnd)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_pos)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_bio)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_bmk)  != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_tflt) != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_tint) != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_hp)   != PT_OK ||
+                pt_replicated_alloc(ndev, &sl.b_met)  != PT_OK) {
+                return false;
+            }
+            sl.p_tk.assign(ndev, NULL); sl.p_dc.assign(ndev, NULL);
+            sl.p_cn.assign(ndev, NULL); sl.p_ps.assign(ndev, NULL);
+            sl.p_bi.assign(ndev, NULL); sl.p_bm.assign(ndev, NULL);
+            sl.p_tf.assign(ndev, NULL); sl.p_ti.assign(ndev, NULL);
+            sl.h2d_events.assign(ndev * 9, NULL);
+            sl.exec_events.assign(ndev, NULL);
+            sl.exec_inflight = false;
+        }
+        rings_allocated = true;
+        return true;
+    }
+
+    void await_slot_h2d(int slot) {
+        InputDeviceSlot &sl = ring[slot & 1];
+        for (size_t i = 0; i < sl.h2d_events.size(); i++) {
+            if (sl.h2d_events[i]) {
+                pt_event_await(sl.h2d_events[i]);
+                pt_event_destroy(sl.h2d_events[i]);
+                sl.h2d_events[i] = NULL;
+            }
+        }
+    }
+
+    bool await_slot_exec(int slot, float *out_metrics_opt) {
+        InputDeviceSlot &sl = ring[slot & 1];
+        bool ok = true;
+        if (sl.exec_inflight) {
+            for (size_t d = 0; d < sl.exec_events.size(); d++) {
+                if (sl.exec_events[d]) {
+                    if (pt_event_await(sl.exec_events[d]) != PT_OK) ok = false;
+                    pt_event_destroy(sl.exec_events[d]);
+                    sl.exec_events[d] = NULL;
+                }
+            }
+            sl.exec_inflight = false;
+        }
+        if (ok && out_metrics_opt) {
+            if (!sl.b_met.dev || !sl.b_met.dev[0] ||
+                pt_download_buffer(sl.b_met.dev[0], out_metrics_opt, 4 * sizeof(float)) != PT_OK) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    bool upload_state(const DistillHostState &st) {
+        int64_t d_tr[2] = {st.L, st.PL}, d_mm[2] = {st.L, st.M2D}, d_hd[1] = {st.NHD}, d_ad[1] = {st.NA};
+        return pt_upload_replicated(ndev, st.w_tr.data(), PJRT_Buffer_Type_F32, d_tr, 2, &d_w_tr) == PT_OK &&
+               pt_upload_replicated(ndev, st.mom.data(),  PJRT_Buffer_Type_F32, d_mm, 2, &d_mom) == PT_OK &&
+               pt_upload_replicated(ndev, st.w_hd.data(), PJRT_Buffer_Type_F32, d_hd, 1, &d_w_hd) == PT_OK &&
+               pt_upload_replicated(ndev, st.am.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_am) == PT_OK &&
+               pt_upload_replicated(ndev, st.av.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_av) == PT_OK &&
+               init_rings();
+    }
+
+    bool download_weights(DistillHostState &st) {
+        await_slot_h2d(0); await_slot_h2d(1);
+        if (!await_slot_exec(0, NULL) || !await_slot_exec(1, NULL)) return false;
+        return pt_download_buffer(d_w_tr.dev[0], st.w_tr_ema.data(), st.w_tr_ema.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_w_hd.dev[0], st.w_hd_ema.data(), st.w_hd_ema.size() * sizeof(float)) == PT_OK;
+    }
+
+    void destroy_state() {
+        await_slot_h2d(0); await_slot_h2d(1);
+        (void)await_slot_exec(0, NULL);
+        (void)await_slot_exec(1, NULL);
+        if (rings_allocated) {
+            for (int k = 0; k < 2; k++) {
+                InputDeviceSlot &sl = ring[k];
+                pt_replicated_destroy(&sl.b_tok);  pt_replicated_destroy(&sl.b_doc);
+                pt_replicated_destroy(&sl.b_cnd);  pt_replicated_destroy(&sl.b_pos);
+                pt_replicated_destroy(&sl.b_bio);  pt_replicated_destroy(&sl.b_bmk);
+                pt_replicated_destroy(&sl.b_tflt); pt_replicated_destroy(&sl.b_tint);
+                pt_replicated_destroy(&sl.b_hp);   pt_replicated_destroy(&sl.b_met);
+            }
+            rings_allocated = false;
+        }
+        pt_replicated_destroy(&d_w_tr); pt_replicated_destroy(&d_mom);
+        pt_replicated_destroy(&d_w_hd); pt_replicated_destroy(&d_am); pt_replicated_destroy(&d_av);
+    }
+
+    bool stage_slot_async(int slot, const std::vector<DistillReplicaBatch> &batches, const float hp[7]) {
+        if (!rings_allocated) return false;
+        InputDeviceSlot &sl = ring[slot & 1];
+        if (!await_slot_exec(slot, NULL)) return false;
+        await_slot_h2d(slot);
+
+        const int64_t B = cfg.micro_batch, S = cfg.seq_len, NM = cfg.batch_per_rep / B;
+        for (size_t d = 0; d < ndev; d++) {
+            sl.p_tk[d] = batches[d].tok.data();  sl.p_dc[d] = batches[d].doc.data();
+            sl.p_cn[d] = batches[d].cnd.data();  sl.p_ps[d] = batches[d].pos.data();
+            sl.p_bi[d] = batches[d].bio.data();  sl.p_bm[d] = batches[d].bmk.data();
+            sl.p_tf[d] = batches[d].tflt.data(); sl.p_ti[d] = batches[d].tint.data();
+        }
+        int64_t d3s[3] = {NM, B, S}, d3f[3] = {NM, B, 24}, d3i[3] = {NM, B, 6}, dhp[1] = {7};
+        PtEvent *ev = sl.h2d_events.data();
+        return pt_stage_sharded_async(ndev, sl.p_tk.data(), PJRT_Buffer_Type_S32, d3s, 3, &sl.b_tok,  ev + 0 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_dc.data(), PJRT_Buffer_Type_S32, d3s, 3, &sl.b_doc,  ev + 1 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_cn.data(), PJRT_Buffer_Type_S32, d3s, 3, &sl.b_cnd,  ev + 2 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_ps.data(), PJRT_Buffer_Type_S32, d3s, 3, &sl.b_pos,  ev + 3 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_bi.data(), PJRT_Buffer_Type_S32, d3s, 3, &sl.b_bio,  ev + 4 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_bm.data(), PJRT_Buffer_Type_F32, d3s, 3, &sl.b_bmk,  ev + 5 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_tf.data(), PJRT_Buffer_Type_F32, d3f, 3, &sl.b_tflt, ev + 6 * ndev) == PT_OK &&
+               pt_stage_sharded_async(ndev, sl.p_ti.data(), PJRT_Buffer_Type_S32, d3i, 3, &sl.b_tint, ev + 7 * ndev) == PT_OK &&
+               pt_stage_replicated_async(ndev, hp,          PJRT_Buffer_Type_F32, dhp, 1, &sl.b_hp,   ev + 8 * ndev) == PT_OK;
+    }
+
+    bool launch_slot_async(int slot, int launch_id) {
+        if (!rings_allocated) return false;
+        InputDeviceSlot &sl = ring[slot & 1];
+        await_slot_h2d(slot);
+        if (!await_slot_exec(slot, NULL)) return false;
+
+        PtReplicatedBuffer *args[14] = {
+            &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av,
+            &sl.b_tok, &sl.b_doc, &sl.b_cnd, &sl.b_pos, &sl.b_bio, &sl.b_bmk, &sl.b_tflt, &sl.b_tint, &sl.b_hp
+        };
+        PtReplicatedBuffer *outs[6] = {NULL, NULL, NULL, NULL, NULL, &sl.b_met};
+        PtDonationPair dons[5] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}};
+        int64_t non_don[9] = {5, 6, 7, 8, 9, 10, 11, 12, 13};
+        if (pt_execute_replicated_async(step_exec, ndev, 14, args, 6, outs, dons, 5, non_don, 9, launch_id, sl.exec_events.data()) != PT_OK) {
+            return false;
+        }
+        sl.exec_inflight = true;
+        return true;
+    }
+};
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -880,12 +1044,16 @@ int main(int argc, char **argv) {
     coax_t_TpuZealotDistillCfg cfg{};
     coax_default_t_TpuZealotDistillCfg(&cfg);
     std::string init_trunk_ckpt, shards_dir, out_dir = "/tmp/zealot-gate-q8", gcs_prefix;
+    std::string compile_cache_dir;
+    if (const char *env_cc = getenv("PSIONIC_COMPILE_CACHE_DIR")) {
+        if (env_cc[0]) compile_cache_dir = env_cc;
+    }
     std::string zbpe_path = "psionic/fixtures/zealot-bpe/zealot-bpe-32k.zbpe";
     std::string export_untrained_dir;
     bool self_test = false;
     int node_id = 0, num_nodes = 1, coord_port = 8476;
     std::string coord_host = "127.0.0.1";
-    int64_t total_steps = 1500, warmup_steps = 100, log_every = 25;
+    int64_t total_steps = 1500, warmup_steps = 100, log_every = 25, metrics_sync_every = 10;
     double peak_lr_muon = 0.004, peak_lr_adam = 0.0002;
 
     for (int i = 1; i < argc; i++) {
@@ -897,6 +1065,8 @@ int main(int argc, char **argv) {
         else if (a == "--shards-dir") shards_dir = next();
         else if (a == "--out-dir") out_dir = next();
         else if (a == "--gcs-prefix") gcs_prefix = next();
+        else if (a == "--compile-cache-dir") compile_cache_dir = next();
+        else if (a == "--metrics-sync-every") metrics_sync_every = std::max<int64_t>(1, atoll(next().c_str()));
         else if (a == "--zbpe") zbpe_path = next();
         else if (a == "--node-id") node_id = atoi(next().c_str());
         else if (a == "--num-nodes") num_nodes = atoi(next().c_str());
@@ -915,7 +1085,88 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> mlir(2097152);
         coax_t_ZealotEmitResult er = tpu_zealot_emit_distill_qat_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, cfg);
         if (er.status != COAX_ZealotEmitStatus_ok) return 1;
-        fprintf(stderr, "[distill-self-test] OK (emitted %lld B StableHLO)\n", (long long)er.written);
+
+        PtDeviceInfo dinfo{};
+        if (pt_open(&dinfo) == PT_OK) {
+            pt_reset_zp01_counters();
+            std::string cdir = "/tmp/zp01-distill-selftest-" + std::to_string((long)getpid());
+            coax_t_TpuZealotDistillCfg pcfg = cfg;
+            pcfg.num_replicas = 4; pcfg.batch_per_rep = 2; pcfg.micro_batch = 2;
+            coax_t_ZealotEmitResult per = tpu_zealot_emit_distill_qat_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, pcfg);
+            if (per.status != COAX_ZealotEmitStatus_ok) return 1;
+
+            PtExecutable ex = NULL;
+            bool hit = true;
+            if (pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)per.written, 4, cdir.c_str(), &ex, &hit, NULL) != PT_OK || hit) return 1;
+            pt_executable_destroy(ex);
+            ex = NULL;
+            if (pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)per.written, 4, cdir.c_str(), &ex, &hit, NULL) != PT_OK || !hit) return 1;
+
+            DistillHostState dst_st{};
+            dst_st.L = 2; dst_st.PL = 1024; dst_st.M2D = 512; dst_st.NHD = 4096; dst_st.NA = 5120;
+            dst_st.w_tr.assign((size_t)(dst_st.L * dst_st.PL), 0.01f);
+            dst_st.mom.assign((size_t)(dst_st.L * dst_st.M2D), 0.0f);
+            dst_st.w_hd.assign((size_t)dst_st.NHD, 0.01f);
+            dst_st.am.assign((size_t)dst_st.NA, 0.0f);
+            dst_st.av.assign((size_t)dst_st.NA, 0.0f);
+            dst_st.w_tr_ema = dst_st.w_tr;
+            dst_st.w_hd_ema = dst_st.w_hd;
+
+            TpuDistillSession dsess;
+            dsess.cfg = pcfg;
+            dsess.ndev = 4;
+            dsess.step_exec = ex;
+            if (!dsess.upload_state(dst_st)) return 1;
+
+            auto make_db = [&](int64_t s_i, std::vector<DistillReplicaBatch> &out) {
+                out.resize(4);
+                for (size_t r = 0; r < 4; r++) {
+                    out[r].tok.assign(128, (int32_t)((s_i + (int64_t)r + 3) & 63));
+                    out[r].doc.assign(128, 1); out[r].cnd.assign(128, 0); out[r].pos.assign(128, 0);
+                    out[r].bio.assign(128, 0); out[r].bmk.assign(128, 1.0f);
+                    out[r].tflt.assign(48, 0.0f); out[r].tint.assign(12, 0);
+                }
+            };
+            std::vector<DistillReplicaBatch> cb, nb;
+            make_db(0, cb);
+            float hp[7] = {0.004f, 0.0002f, 0.01f, 0.01f, 50.0f, 50000.0f, 0.0f};
+            if (!dsess.stage_slot_async(0, cb, hp)) return 1;
+            dsess.await_slot_h2d(0);
+
+            uint64_t a0 = pt_replicated_alloc_count(), d0 = pt_replicated_destroy_count();
+            for (int64_t s = 0; s < 12; s++) {
+                int cur_sl = (int)(s & 1), nxt_sl = (int)((s + 1) & 1);
+                if (!dsess.launch_slot_async(cur_sl, (int)(600 + s))) return 1;
+                if (s + 1 < 12) {
+                    make_db(s + 1, nb);
+                    if (!dsess.stage_slot_async(nxt_sl, nb, hp)) return 1;
+                    dsess.await_slot_h2d(nxt_sl);
+                    cb.swap(nb);
+                }
+                if (((s + 1) % 10) == 0 || (s + 1) == 12) {
+                    float met[4] = {};
+                    if (!dsess.await_slot_exec(cur_sl, met)) return 1;
+                }
+                if (s >= 1 && (pt_replicated_alloc_count() != a0 || pt_replicated_destroy_count() != d0)) {
+                    fprintf(stderr, "FAIL: distill hot-loop alloc/destroy violation\n");
+                    return 1;
+                }
+            }
+            if (!dsess.download_weights(dst_st)) return 1;
+            dsess.destroy_state();
+            pt_executable_destroy(ex);
+
+            uint8_t k32[32] = {}; char khex[65] = {};
+            if (pt_compute_exec_cache_key((const char *)mlir.data(), (size_t)per.written, 4, k32, khex) == PT_OK) {
+                std::string bp = cdir + "/" + khex + ".pjrt";
+                unlink(bp.c_str());
+                unlink((bp + ".sha256").c_str());
+            }
+            unlink((cdir + "/manifest.lock").c_str());
+            rmdir(cdir.c_str());
+            pt_close();
+        }
+        fprintf(stderr, "[distill-self-test] OK (emitted %lld B StableHLO, ZP-01 ring_hot_allocs=0)\n", (long long)er.written);
         return 0;
     }
 
@@ -959,8 +1210,11 @@ int main(int argc, char **argv) {
     coax_t_ZealotEmitResult er = tpu_zealot_emit_distill_qat_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, cfg);
     PtExecutable step_exec = NULL;
     double csec = 0.0;
+    bool step_hit = false;
     if (er.status != COAX_ZealotEmitStatus_ok ||
-        pt_compile_mlir_pmap((const char *)mlir.data(), (size_t)er.written, (int)cfg.num_replicas, &step_exec, &csec) != PT_OK) {
+        pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)er.written, (int)cfg.num_replicas,
+                                       compile_cache_dir.empty() ? NULL : compile_cache_dir.c_str(),
+                                       &step_exec, &step_hit, &csec) != PT_OK) {
         fprintf(stderr, "ERROR: compile distill step failed: %s\n", pt_log());
         return 1;
     }
@@ -972,15 +1226,15 @@ int main(int argc, char **argv) {
         for (size_t d = 0; d < ndev; d++) replica_map[d] = (int)(node_id * ndev + d);
     }
 
-    int64_t d_tr[2] = {st.L, st.PL}, d_mm[2] = {st.L, st.M2D}, d_hd[1] = {st.NHD}, d_ad[1] = {st.NA};
-    PtReplicatedBuffer d_w_tr{}, d_mom{}, d_w_hd{}, d_am{}, d_av{};
-    pt_upload_replicated(ndev, st.w_tr.data(), PJRT_Buffer_Type_F32, d_tr, 2, &d_w_tr);
-    pt_upload_replicated(ndev, st.mom.data(),  PJRT_Buffer_Type_F32, d_mm, 2, &d_mom);
-    pt_upload_replicated(ndev, st.w_hd.data(), PJRT_Buffer_Type_F32, d_hd, 1, &d_w_hd);
-    pt_upload_replicated(ndev, st.am.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_am);
-    pt_upload_replicated(ndev, st.av.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_av);
+    TpuDistillSession dsess;
+    dsess.cfg = cfg;
+    dsess.ndev = ndev;
+    dsess.step_exec = step_exec;
+    if (!dsess.upload_state(st)) {
+        fprintf(stderr, "ERROR: distill upload_state/init_rings failed\n");
+        return 1;
+    }
 
-    const int64_t B = cfg.micro_batch, S = cfg.seq_len, NM = cfg.batch_per_rep / B;
     int64_t stable_steps = (int64_t)(total_steps * 0.70) - warmup_steps;
     int64_t decay_steps  = total_steps - warmup_steps - stable_steps;
     double ema_loss = 3.0;
@@ -996,75 +1250,88 @@ int main(int argc, char **argv) {
         }
         for (auto &t : ths) t.join();
     };
-    fill_all(0, cur_b);
+    auto build_hp = [&](int64_t s_i, float out_hp[7]) {
+        bool is_qat = zd_is_qat_step(s_i, total_steps, 0.80);
+        double lr_m = tpu_zealot_wsd_lr(s_i, warmup_steps, stable_steps, decay_steps, peak_lr_muon);
+        double lr_a = tpu_zealot_wsd_lr(s_i, warmup_steps, stable_steps, decay_steps, peak_lr_adam);
+        double t_bc = (double)(s_i + 1);
+        float lr_a_bc = (float)(lr_a * sqrt(1.0 - pow(0.95, t_bc)) / std::max(1e-8, 1.0 - pow(0.9, t_bc)));
+        out_hp[0] = (float)lr_m;
+        out_hp[1] = lr_a_bc;
+        out_hp[2] = 0.01f;
+        out_hp[3] = 0.01f;
+        out_hp[4] = 50.0f; /* In-graph SkipStep active every step! */
+        out_hp[5] = (float)cfg.rope_theta;
+        out_hp[6] = is_qat ? 1.0f : 0.0f;
+    };
+
+    if (total_steps > 0) {
+        fill_all(0, cur_b);
+        float hp0[7] = {};
+        build_hp(0, hp0);
+        if (!dsess.stage_slot_async(0, cur_b, hp0)) {
+            fprintf(stderr, "FATAL: initial distill ring[0] stage failed\n");
+            return 1;
+        }
+        dsess.await_slot_h2d(0);
+    }
     double t_win = now_sec();
+    float last_met[4] = {3.0f, 0.0f, 0.0f, 0.0f};
+    uint64_t hot_base_allocs = pt_replicated_alloc_count();
+    uint64_t hot_base_destroys = pt_replicated_destroy_count();
 
     for (int64_t s = 0; s < total_steps && !g_stop_req; s++) {
-        std::thread pf;
-        if (s + 1 < total_steps) pf = std::thread([&, s]() { fill_all(s + 1, nxt_b); });
-
+        const int cur_slot = (int)(s & 1);
+        const int nxt_slot = (int)((s + 1) & 1);
+        const int64_t next_step = s + 1;
         bool is_qat = zd_is_qat_step(s, total_steps, 0.80);
-        double lr_m = tpu_zealot_wsd_lr(s, warmup_steps, stable_steps, decay_steps, peak_lr_muon);
-        double lr_a = tpu_zealot_wsd_lr(s, warmup_steps, stable_steps, decay_steps, peak_lr_adam);
-        double t_bc = (double)(s + 1);
-        float lr_a_bc = (float)(lr_a * sqrt(1.0 - pow(0.95, t_bc)) / std::max(1e-8, 1.0 - pow(0.9, t_bc)));
-        float hp[7] = {(float)lr_m, lr_a_bc, 0.01f, 0.01f, 50.0f, (float)cfg.rope_theta, is_qat ? 1.0f : 0.0f};
+        bool must_log  = (log_every > 0 && (next_step % log_every) == 0) || next_step == total_steps;
+        bool must_sync = (metrics_sync_every <= 1) ||
+                         (metrics_sync_every > 0 && (next_step % metrics_sync_every) == 0) ||
+                         must_log || (next_step == total_steps) || g_stop_req;
 
-        std::vector<const void *> p_tk(ndev), p_dc(ndev), p_cn(ndev), p_ps(ndev), p_bi(ndev), p_bm(ndev), p_tf(ndev), p_ti(ndev);
-        for (size_t d = 0; d < ndev; d++) {
-            p_tk[d] = cur_b[d].tok.data(); p_dc[d] = cur_b[d].doc.data();
-            p_cn[d] = cur_b[d].cnd.data(); p_ps[d] = cur_b[d].pos.data();
-            p_bi[d] = cur_b[d].bio.data(); p_bm[d] = cur_b[d].bmk.data();
-            p_tf[d] = cur_b[d].tflt.data(); p_ti[d] = cur_b[d].tint.data();
-        }
-        int64_t d3s[3] = {NM, B, S}, d3f[3] = {NM, B, 24}, d3i[3] = {NM, B, 6}, dhp[1] = {7};
-        PtReplicatedBuffer b_tk{}, b_dc{}, b_cn{}, b_ps{}, b_bi{}, b_bm{}, b_tf{}, b_ti{}, b_hp{}, b_met{};
-        pt_upload_sharded(ndev, p_tk.data(), PJRT_Buffer_Type_S32, d3s, 3, &b_tk);
-        pt_upload_sharded(ndev, p_dc.data(), PJRT_Buffer_Type_S32, d3s, 3, &b_dc);
-        pt_upload_sharded(ndev, p_cn.data(), PJRT_Buffer_Type_S32, d3s, 3, &b_cn);
-        pt_upload_sharded(ndev, p_ps.data(), PJRT_Buffer_Type_S32, d3s, 3, &b_ps);
-        pt_upload_sharded(ndev, p_bi.data(), PJRT_Buffer_Type_S32, d3s, 3, &b_bi);
-        pt_upload_sharded(ndev, p_bm.data(), PJRT_Buffer_Type_F32, d3s, 3, &b_bm);
-        pt_upload_sharded(ndev, p_tf.data(), PJRT_Buffer_Type_F32, d3f, 3, &b_tf);
-        pt_upload_sharded(ndev, p_ti.data(), PJRT_Buffer_Type_S32, d3i, 3, &b_ti);
-        pt_upload_replicated(ndev, hp, PJRT_Buffer_Type_F32, dhp, 1, &b_hp);
-        pt_replicated_alloc(ndev, &b_met);
-
-        PtReplicatedBuffer *args[14] = {
-            &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av,
-            &b_tk, &b_dc, &b_cn, &b_ps, &b_bi, &b_bm, &b_tf, &b_ti, &b_hp
-        };
-        PtReplicatedBuffer *outs[6] = {NULL, NULL, NULL, NULL, NULL, &b_met};
-        PtDonationPair dons[5] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}};
-        int64_t non_don[9] = {5, 6, 7, 8, 9, 10, 11, 12, 13};
-        std::vector<PtEvent> evs(ndev, NULL);
-        if (pt_execute_replicated_async(step_exec, ndev, 14, args, 6, outs, dons, 5, non_don, 9, (int)(500 + s), evs.data()) != PT_OK) {
-            if (pf.joinable()) pf.join();
+        if (!dsess.launch_slot_async(cur_slot, (int)(500 + s))) {
             fprintf(stderr, "FATAL: distill step %lld failed: %s\n", (long long)s, pt_log());
             return 1;
         }
-        for (size_t d = 0; d < ndev; d++) if (evs[d]) { pt_event_await(evs[d]); pt_event_destroy(evs[d]); }
-        float met[4] = {};
-        pt_download_buffer(b_met.dev[0], met, sizeof(met));
 
-        pt_replicated_destroy(&b_tk); pt_replicated_destroy(&b_dc); pt_replicated_destroy(&b_cn);
-        pt_replicated_destroy(&b_ps); pt_replicated_destroy(&b_bi); pt_replicated_destroy(&b_bm);
-        pt_replicated_destroy(&b_tf); pt_replicated_destroy(&b_ti); pt_replicated_destroy(&b_hp);
-        pt_replicated_destroy(&b_met);
+        if (next_step < total_steps && !g_stop_req) {
+            fill_all(next_step, nxt_b);
+            float hp_nxt[7] = {};
+            build_hp(next_step, hp_nxt);
+            if (!dsess.stage_slot_async(nxt_slot, nxt_b, hp_nxt)) {
+                fprintf(stderr, "FATAL: distill step %lld ring[%d] stage failed\n", (long long)next_step, nxt_slot);
+                return 1;
+            }
+            dsess.await_slot_h2d(nxt_slot);
+            cur_b.swap(nxt_b);
+        }
 
-        if (pf.joinable()) pf.join();
-        cur_b.swap(nxt_b);
+        if (must_sync) {
+            if (!dsess.await_slot_exec(cur_slot, last_met)) {
+                fprintf(stderr, "FATAL: distill step %lld metrics sync failed\n", (long long)s);
+                return 1;
+            }
+            if (last_met[3] <= 0.5f) {
+                ema_loss = (s == 0) ? (double)last_met[0] : (0.98 * ema_loss + 0.02 * (double)last_met[0]);
+            }
+        }
 
-        ema_loss = (s == 0) ? (double)met[0] : (0.98 * ema_loss + 0.02 * (double)met[0]);
-        if ((s + 1) % log_every == 0 || s + 1 == total_steps) {
+        if (s >= 1 && (pt_replicated_alloc_count() != hot_base_allocs ||
+                       pt_replicated_destroy_count() != hot_base_destroys)) {
+            fprintf(stderr, "FATAL: ZP-01 distill hot-loop PJRT ring violation at step %lld\n", (long long)s);
+            return 1;
+        }
+
+        if (must_log) {
             double dt = (now_sec() - t_win) / (double)log_every;
             t_win = now_sec();
             if (node_id == 0) {
                 fprintf(stderr, "[distill] step %lld/%lld qat=%d loss=%.5f ema=%.5f gnorm=%.4f ms=%.1f\n",
-                        (long long)(s + 1), (long long)total_steps, is_qat ? 1 : 0, met[0], ema_loss, met[2], dt * 1000.0);
+                        (long long)next_step, (long long)total_steps, is_qat ? 1 : 0, last_met[0], ema_loss, last_met[2], dt * 1000.0);
                 if (mfg) {
                     fprintf(mfg, "{\"step\":%lld,\"qat\":%s,\"loss\":%.6f,\"emaLoss\":%.6f,\"gradNorm\":%.6f,\"stepMs\":%.2f}\n",
-                            (long long)(s + 1), is_qat ? "true" : "false", met[0], ema_loss, met[2], dt * 1000.0);
+                            (long long)next_step, is_qat ? "true" : "false", last_met[0], ema_loss, last_met[2], dt * 1000.0);
                     fflush(mfg);
                 }
             }
@@ -1072,15 +1339,13 @@ int main(int argc, char **argv) {
     }
     if (mfg) fclose(mfg);
 
-    pt_download_buffer(d_w_tr.dev[0], st.w_tr_ema.data(), st.w_tr_ema.size() * sizeof(float));
-    pt_download_buffer(d_w_hd.dev[0], st.w_hd_ema.data(), st.w_hd_ema.size() * sizeof(float));
-    pt_replicated_destroy(&d_w_tr); pt_replicated_destroy(&d_mom);
-    pt_replicated_destroy(&d_w_hd); pt_replicated_destroy(&d_am); pt_replicated_destroy(&d_av);
+    dsess.download_weights(st);
+    dsess.destroy_state();
     pt_executable_destroy(step_exec);
 
     int rc = 0;
     if (node_id == 0) {
-        if (!run_50k_calibration_and_promotion(cal_shard, cfg, st, out_dir, zbpe_path)) {
+        if (!run_50k_calibration_and_promotion(cal_shard, cfg, st, out_dir, zbpe_path, compile_cache_dir)) {
             fprintf(stderr, "ERROR: 50k calibration / promotion gate failed!\n");
             rc = 1;
         }

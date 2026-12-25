@@ -1485,8 +1485,37 @@ PtStatus pt_buffer_destroy(PtBuffer buffer) {
     return pt_consume_error(g_tpu.api->PJRT_Buffer_Destroy(&da), "PJRT_Buffer_Destroy", PT_DEVICE);
 }
 
+static uint64_t pt_g_replicated_alloc_calls = 0;
+static uint64_t pt_g_replicated_destroy_calls = 0;
+static uint64_t pt_g_pjrt_compile_calls = 0;
+static uint64_t pt_g_pjrt_deserialize_calls = 0;
+
+uint64_t pt_replicated_alloc_count(void) {
+    return __atomic_load_n(&pt_g_replicated_alloc_calls, __ATOMIC_RELAXED);
+}
+
+uint64_t pt_replicated_destroy_count(void) {
+    return __atomic_load_n(&pt_g_replicated_destroy_calls, __ATOMIC_RELAXED);
+}
+
+uint64_t pt_pjrt_compile_count(void) {
+    return __atomic_load_n(&pt_g_pjrt_compile_calls, __ATOMIC_RELAXED);
+}
+
+uint64_t pt_pjrt_deserialize_count(void) {
+    return __atomic_load_n(&pt_g_pjrt_deserialize_calls, __ATOMIC_RELAXED);
+}
+
+void pt_reset_zp01_counters(void) {
+    __atomic_store_n(&pt_g_replicated_alloc_calls, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&pt_g_replicated_destroy_calls, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&pt_g_pjrt_compile_calls, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&pt_g_pjrt_deserialize_calls, 0ULL, __ATOMIC_RELAXED);
+}
+
 PtStatus pt_replicated_alloc(size_t num_devices, PtReplicatedBuffer *out) {
     if (!out || num_devices == 0) return PT_ARGUMENT;
+    __atomic_add_fetch(&pt_g_replicated_alloc_calls, 1ULL, __ATOMIC_RELAXED);
     out->num_devices = 0;
     out->dev = (PtBuffer *)calloc(num_devices, sizeof(PtBuffer));
     if (!out->dev) return PT_MEMORY;
@@ -1495,6 +1524,7 @@ PtStatus pt_replicated_alloc(size_t num_devices, PtReplicatedBuffer *out) {
 }
 
 PtStatus pt_replicated_destroy(PtReplicatedBuffer *buf) {
+    __atomic_add_fetch(&pt_g_replicated_destroy_calls, 1ULL, __ATOMIC_RELAXED);
     if (!buf) return PT_OK;
     PtStatus first_err = PT_OK;
     if (buf->dev) {
@@ -1601,6 +1631,95 @@ PtStatus pt_upload_sharded(size_t num_devices, const void *const *host_shards,
                            PJRT_Buffer_Type dtype, const int64_t *dims,
                            size_t num_dims, PtReplicatedBuffer *out) {
     return pt_upload_sharded_with_layout(num_devices, host_shards, dtype, dims, num_dims, NULL, out);
+}
+
+PtStatus pt_stage_replicated_async(size_t num_devices, const void *host_data,
+                                   PJRT_Buffer_Type dtype, const int64_t *dims,
+                                   size_t num_dims, PtReplicatedBuffer *dst,
+                                   PtEvent *out_events) {
+    if (!g_tpu.ready) return PT_ABSENT;
+    if (!dst || !dst->dev || dst->num_devices < num_devices || !host_data ||
+        num_devices == 0 || num_devices > g_tpu.num_addressable_devices) {
+        return PT_ARGUMENT;
+    }
+    if (out_events) {
+        for (size_t d = 0; d < num_devices; d++) out_events[d] = NULL;
+    }
+
+    PtEvent stack_events[16];
+    PtEvent *events = out_events ? out_events
+                                 : (num_devices <= 16 ? stack_events : (PtEvent *)calloc(num_devices, sizeof(PtEvent)));
+    if (!events) return PT_MEMORY;
+    if (!out_events && num_devices <= 16) memset(stack_events, 0, num_devices * sizeof(PtEvent));
+
+    PtStatus st = PT_OK;
+    size_t started = 0;
+    for (size_t d = 0; d < num_devices; d++) {
+        if (dst->dev[d]) {
+            PtStatus dst_err = pt_buffer_destroy(dst->dev[d]);
+            dst->dev[d] = NULL;
+            if (dst_err != PT_OK) { st = dst_err; break; }
+        }
+        st = pt_upload_buffer_start_with_layout((int)d, host_data, dtype, dims, num_dims,
+                                                NULL, &dst->dev[d], &events[d]);
+        if (st != PT_OK) break;
+        started = d + 1;
+    }
+    if (!out_events || st != PT_OK) {
+        for (size_t d = 0; d < started; d++) {
+            PtStatus ev_st = pt_await_and_destroy_event(events[d], "StageReplicated event");
+            events[d] = NULL;
+            if (st == PT_OK && ev_st != PT_OK) st = ev_st;
+        }
+    }
+    if (!out_events && events != stack_events) free(events);
+    return st;
+}
+
+PtStatus pt_stage_sharded_async(size_t num_devices, const void *const *host_shards,
+                                PJRT_Buffer_Type dtype, const int64_t *dims,
+                                size_t num_dims, PtReplicatedBuffer *dst,
+                                PtEvent *out_events) {
+    if (!g_tpu.ready) return PT_ABSENT;
+    if (!dst || !dst->dev || dst->num_devices < num_devices || !host_shards ||
+        num_devices == 0 || num_devices > g_tpu.num_addressable_devices) {
+        return PT_ARGUMENT;
+    }
+    for (size_t d = 0; d < num_devices; d++) {
+        if (!host_shards[d]) return PT_ARGUMENT;
+    }
+    if (out_events) {
+        for (size_t d = 0; d < num_devices; d++) out_events[d] = NULL;
+    }
+
+    PtEvent stack_events[16];
+    PtEvent *events = out_events ? out_events
+                                 : (num_devices <= 16 ? stack_events : (PtEvent *)calloc(num_devices, sizeof(PtEvent)));
+    if (!events) return PT_MEMORY;
+    if (!out_events && num_devices <= 16) memset(stack_events, 0, num_devices * sizeof(PtEvent));
+
+    PtStatus st = PT_OK;
+    size_t started = 0;
+    for (size_t d = 0; d < num_devices; d++) {
+        if (dst->dev[d]) {
+            PtStatus dst_err = pt_buffer_destroy(dst->dev[d]);
+            dst->dev[d] = NULL;
+            if (dst_err != PT_OK) { st = dst_err; break; }
+        }
+        st = pt_upload_buffer_start_with_layout((int)d, host_shards[d], dtype, dims, num_dims,
+                                                NULL, &dst->dev[d], &events[d]);
+        if (st != PT_OK) break;
+        started = d + 1;
+    }
+    if (!out_events || st != PT_OK) {
+        for (size_t d = 0; d < started; d++) {
+            PtStatus ev_st = pt_await_and_destroy_event(events[d], "StageSharded event");
+            events[d] = NULL;
+            if (st == PT_OK && ev_st != PT_OK) st = ev_st;
+        }
+    }
+    if (!out_events && events != stack_events) free(events);
+    return st;
 }
 
 /* ---- SYB-07 (`psionic#1286`): PSKCACH1 Authenticated PJRT Binary Cache & Low-RAM Compile Guard ---- */
@@ -2358,6 +2477,7 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
     ca.compile_options = (const char *)compile_options;
     ca.compile_options_size = compile_options_len;
 
+    __atomic_add_fetch(&pt_g_pjrt_compile_calls, 1ULL, __ATOMIC_RELAXED);
     PtStatus st = pt_consume_error(g_tpu.api->PJRT_Client_Compile(&ca), "PJRT_Client_Compile", PT_COMPILE);
     free(code_copy);
     if (st != PT_OK || !ca.executable) {
@@ -2646,6 +2766,348 @@ PtStatus pt_compile_mlir_pmap_ordered(const char *mlir_code, size_t mlir_len,
 PtStatus pt_compile_mlir_pmap(const char *mlir_code, size_t mlir_len,
                               int num_replicas, PtExecutable *out_exec, double *seconds) {
     return pt_compile_mlir_pmap_ordered(mlir_code, mlir_len, num_replicas, NULL, 0, out_exec, seconds);
+}
+
+static int pt_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static void pt_format_hex32(const uint8_t d32[32], char out_hex64[65]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex64[i * 2]     = hex[d32[i] >> 4];
+        out_hex64[i * 2 + 1] = hex[d32[i] & 15u];
+    }
+    out_hex64[64] = '\0';
+}
+
+PtStatus pt_compute_exec_cache_key(const char *mlir_code, size_t mlir_len,
+                                   int num_replicas, uint8_t out_key32[32],
+                                   char out_hex64[65]) {
+    if (!g_tpu.ready) return PT_ABSENT;
+    if (!mlir_code || mlir_len == 0 || !out_key32 || num_replicas < 1 || num_replicas > 4096) {
+        return PT_ARGUMENT;
+    }
+    PtSha256Ctx ctx;
+    pt_sha256_init(&ctx);
+    pt_sha256_update(&ctx, "psionic.pjrt.exec.v1", 20u);
+    pt_sha256_update(&ctx, mlir_code, mlir_len);
+    pt_sha256_update(&ctx, g_tpu.platform_version, strlen(g_tpu.platform_version));
+    pt_sha256_update(&ctx, g_tpu.device_kind, strlen(g_tpu.device_kind));
+    uint8_t rep_le[8];
+    pt_wr_u64_le(rep_le, (uint64_t)(int64_t)num_replicas);
+    pt_sha256_update(&ctx, rep_le, 8u);
+    pt_sha256_final(&ctx, out_key32);
+    if (out_hex64) pt_format_hex32(out_key32, out_hex64);
+    return PT_OK;
+}
+
+static uint8_t *pt_exec_cache_read_verified(const char *bin_path, const char *sha_path,
+                                            size_t *out_len) {
+    if (out_len) *out_len = 0;
+    int bypass = 0;
+    int lfd = pt_kc_lock_manifest(bin_path, 0, &bypass);
+    if (lfd < 0 && !bypass) return NULL;
+
+    int sfd = open(sha_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) {
+        pt_kc_unlock_manifest(lfd);
+        return NULL;
+    }
+    char sha_txt[160];
+    ssize_t sn = 0;
+    for (;;) {
+        sn = read(sfd, sha_txt, sizeof sha_txt);
+        if (sn < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(sfd);
+    if (sn < 64) {
+        pt_kc_unlock_manifest(lfd);
+        pt_note("exec cache sidecar truncated: %s", sha_path);
+        return NULL;
+    }
+    uint8_t want_sha[32];
+    for (int i = 0; i < 32; i++) {
+        int hi = pt_hex_nibble(sha_txt[i * 2]);
+        int lo = pt_hex_nibble(sha_txt[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            pt_kc_unlock_manifest(lfd);
+            pt_note("exec cache sidecar malformed hex: %s", sha_path);
+            return NULL;
+        }
+        want_sha[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    int fd = open(bin_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        pt_kc_unlock_manifest(lfd);
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || (uint64_t)st.st_size > PT_KC_MAX_PAYLOAD) {
+        close(fd);
+        pt_kc_unlock_manifest(lfd);
+        pt_note("exec cache payload invalid size: %s", bin_path);
+        return NULL;
+    }
+    size_t total = (size_t)st.st_size;
+    uint8_t *blob = (uint8_t *)malloc(total);
+    if (!blob) {
+        close(fd);
+        pt_kc_unlock_manifest(lfd);
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < total) {
+        ssize_t r = read(fd, blob + got, total - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    pt_kc_unlock_manifest(lfd);
+    if (got != total) {
+        free(blob);
+        pt_note("exec cache short read: %s", bin_path);
+        return NULL;
+    }
+
+    uint8_t actual_sha[32];
+    pt_sha256_oneshot(blob, total, actual_sha);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= actual_sha[i] ^ want_sha[i];
+    if (diff != 0) {
+        free(blob);
+        pt_note("exec cache SHA-256 mismatch (fail-closed recompile): %s", bin_path);
+        return NULL;
+    }
+    if (out_len) *out_len = total;
+    return blob;
+}
+
+static int pt_write_atomic_raw(const char *dst_path, const void *data, size_t len) {
+    uint32_t seq = __atomic_add_fetch(&pt_g_kcache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    size_t plen = strlen(dst_path);
+    char *tmp = (char *)malloc(plen + 48u);
+    if (!tmp) return 0;
+    snprintf(tmp, plen + 48u, "%s.tmp.%d.%u", dst_path, (int)getpid(), seq);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        free(tmp);
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    size_t wr = 0;
+    int ok = 1;
+    while (wr < len) {
+        ssize_t w = write(fd, p + wr, len - wr);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        wr += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, dst_path) != 0) {
+        unlink(tmp);
+        free(tmp);
+        return 0;
+    }
+    free(tmp);
+    return 1;
+}
+
+static void pt_exec_cache_write_atomic(const char *bin_path, const char *sha_path,
+                                       const char *key_hex64,
+                                       const uint8_t *payload, size_t plen) {
+    if (!bin_path || !sha_path || !payload || plen == 0 || (uint64_t)plen > PT_KC_MAX_PAYLOAD) {
+        return;
+    }
+    int bypass = 0;
+    int lfd = pt_kc_lock_manifest(bin_path, 1, &bypass);
+    if (lfd < 0) return;
+
+    uint8_t psha[32];
+    char psha_hex[65];
+    pt_sha256_oneshot(payload, plen, psha);
+    pt_format_hex32(psha, psha_hex);
+
+    char sidecar[160];
+    int slen = snprintf(sidecar, sizeof sidecar, "%s  %s.pjrt\n", psha_hex, key_hex64);
+    if (slen > 0 && (size_t)slen < sizeof sidecar) {
+        if (pt_write_atomic_raw(bin_path, payload, plen)) {
+            if (!pt_write_atomic_raw(sha_path, sidecar, (size_t)slen)) {
+                unlink(bin_path);
+            }
+        }
+    }
+    pt_kc_unlock_manifest(lfd);
+}
+
+static PtStatus pt_compile_mlir_pmap_direct(const char *mlir_code, size_t mlir_len,
+                                            int num_replicas, PtExecutable *out_exec) {
+    int64_t local_ids[64];
+    const int64_t *use_ids = NULL;
+    size_t use_n = 0;
+    if ((size_t)num_replicas <= g_tpu.num_addressable_devices && (size_t)num_replicas <= 64) {
+        for (int i = 0; i < num_replicas; i++) {
+            int did = i;
+            if (pt_device_id(i, &did) == PT_OK) local_ids[i] = (int64_t)did;
+            else local_ids[i] = (int64_t)i;
+        }
+        use_ids = local_ids;
+        use_n = (size_t)num_replicas;
+    }
+    PtCompileOptions opts = {
+        .num_replicas = num_replicas,
+        .num_partitions = 1,
+        .use_spmd_partitioning = false,
+        .device_ids = use_ids,
+        .num_device_ids = use_n
+    };
+    uint8_t *pb = (uint8_t *)malloc(4352u);
+    if (!pb) return PT_MEMORY;
+    size_t pb_len = 0;
+    PtStatus os = pt_serialize_compile_options(&opts, pb, 4352u, &pb_len);
+    if (os != PT_OK) {
+        free(pb);
+        return os;
+    }
+
+    int purge_arenas = 0;
+    int workers = pt_kc_compute_workers(&purge_arenas);
+    if (workers <= 1) pthread_mutex_lock(&pt_compile_serial_mu);
+
+    char *code_copy = (char *)malloc(mlir_len + 1u);
+    if (!code_copy) {
+        if (workers <= 1) pthread_mutex_unlock(&pt_compile_serial_mu);
+        free(pb);
+        return PT_MEMORY;
+    }
+    memcpy(code_copy, mlir_code, mlir_len);
+    code_copy[mlir_len] = '\0';
+
+    PJRT_Program prog;
+    memset(&prog, 0, sizeof prog);
+    prog.struct_size = PJRT_Program_STRUCT_SIZE;
+    prog.code = code_copy;
+    prog.code_size = mlir_len;
+    prog.format = "mlir";
+    prog.format_size = 4;
+
+    PJRT_Client_Compile_Args ca;
+    memset(&ca, 0, sizeof ca);
+    ca.struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE;
+    ca.client = g_tpu.client;
+    ca.program = &prog;
+    ca.compile_options = (const char *)pb;
+    ca.compile_options_size = pb_len;
+
+    __atomic_add_fetch(&pt_g_pjrt_compile_calls, 1ULL, __ATOMIC_RELAXED);
+    PtStatus st = pt_consume_error(g_tpu.api->PJRT_Client_Compile(&ca), "PJRT_Client_Compile", PT_COMPILE);
+    free(code_copy);
+    free(pb);
+    if (workers <= 1) pthread_mutex_unlock(&pt_compile_serial_mu);
+    if (purge_arenas) pt_purge_compiler_arenas();
+
+    if (st != PT_OK || !ca.executable) {
+        if (st == PT_OK) {
+            pt_note("PJRT_Client_Compile returned NULL executable");
+            return PT_COMPILE;
+        }
+        return st;
+    }
+    *out_exec = ca.executable;
+    return PT_OK;
+}
+
+PtStatus pt_compile_or_load_cached_pmap(const char *mlir_code, size_t mlir_len,
+                                        int num_replicas, const char *cache_dir,
+                                        PtExecutable *out_exec, bool *out_cache_hit,
+                                        double *seconds) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (!g_tpu.ready) return PT_ABSENT;
+    if (!mlir_code || mlir_len == 0 || !out_exec || num_replicas < 1 || num_replicas > 4096) {
+        return PT_ARGUMENT;
+    }
+    *out_exec = NULL;
+
+    if (!cache_dir || !cache_dir[0]) {
+        PtStatus st = pt_compile_mlir_pmap(mlir_code, mlir_len, num_replicas, out_exec, seconds);
+        if (st == PT_OK && out_cache_hit) *out_cache_hit = (pt_last_kernel_cache_hit() != 0);
+        return st;
+    }
+
+    double began = pt_seconds();
+    uint8_t key32[32];
+    char hex64[65];
+    PtStatus kst = pt_compute_exec_cache_key(mlir_code, mlir_len, num_replicas, key32, hex64);
+    if (kst != PT_OK) return kst;
+
+    size_t dlen = strlen(cache_dir);
+    while (dlen > 1 && cache_dir[dlen - 1] == '/') dlen--;
+    if (dlen == 0 || dlen > 512u) return PT_ARGUMENT;
+
+    char *dir_clean = (char *)malloc(dlen + 1u);
+    char *bin_path  = (char *)malloc(dlen + 96u);
+    char *sha_path  = (char *)malloc(dlen + 104u);
+    if (!dir_clean || !bin_path || !sha_path) {
+        free(dir_clean); free(bin_path); free(sha_path);
+        return PT_MEMORY;
+    }
+    memcpy(dir_clean, cache_dir, dlen);
+    dir_clean[dlen] = '\0';
+    snprintf(bin_path, dlen + 96u, "%s/%s.pjrt", dir_clean, hex64);
+    snprintf(sha_path, dlen + 104u, "%s/%s.pjrt.sha256", dir_clean, hex64);
+
+    int dir_ok = pt_kc_mkdir_p_0700(dir_clean) && pt_kc_can_serialize();
+    if (dir_ok) {
+        size_t ser_len = 0;
+        uint8_t *ser_bytes = pt_exec_cache_read_verified(bin_path, sha_path, &ser_len);
+        if (ser_bytes) {
+            PtExecutable loaded = NULL;
+            PtStatus dst = pt_executable_deserialize_and_load(ser_bytes, ser_len, &loaded, NULL);
+            free(ser_bytes);
+            if (dst == PT_OK && loaded) {
+                double elapsed = pt_seconds() - began;
+                pt_record_compile_telemetry(1, elapsed * 1000.0, 1);
+                if (out_cache_hit) *out_cache_hit = true;
+                if (seconds) *seconds = elapsed;
+                *out_exec = loaded;
+                free(dir_clean); free(bin_path); free(sha_path);
+                return PT_OK;
+            }
+            pt_note("exec cache deserialize rejected by PJRT driver (fail-closed recompile): %s", bin_path);
+        }
+    }
+
+    PtExecutable compiled = NULL;
+    PtStatus cst = pt_compile_mlir_pmap_direct(mlir_code, mlir_len, num_replicas, &compiled);
+    if (cst != PT_OK) {
+        if (seconds) *seconds = pt_seconds() - began;
+        free(dir_clean); free(bin_path); free(sha_path);
+        return cst;
+    }
+
+    if (dir_ok) {
+        uint8_t *ser_out = NULL;
+        size_t ser_sz = 0;
+        if (pt_executable_serialize(compiled, &ser_out, &ser_sz) == PT_OK && ser_out && ser_sz > 0) {
+            pt_exec_cache_write_atomic(bin_path, sha_path, hex64, ser_out, ser_sz);
+            free(ser_out);
+        }
+    }
+
+    double elapsed = pt_seconds() - began;
+    pt_record_compile_telemetry(0, elapsed * 1000.0, 1);
+    if (out_cache_hit) *out_cache_hit = false;
+    if (seconds) *seconds = elapsed;
+    *out_exec = compiled;
+    free(dir_clean); free(bin_path); free(sha_path);
+    return PT_OK;
 }
 
 static PtStatus pt_get_raw_executable(PtExecutable exec, PJRT_Executable **out_raw) {
@@ -2956,6 +3418,7 @@ PtStatus pt_executable_deserialize_and_load(const uint8_t *bytes, size_t len,
     da.serialized_executable = (const char *)bytes;
     da.serialized_executable_size = len;
 
+    __atomic_add_fetch(&pt_g_pjrt_deserialize_calls, 1ULL, __ATOMIC_RELAXED);
     PJRT_Error_Code code = PJRT_Error_Code_OK;
     PtStatus st = pt_consume_error_code(g_tpu.api->PJRT_Executable_DeserializeAndLoad(&da),
                                         "PJRT_Executable_DeserializeAndLoad", PT_COMPILE, &code);

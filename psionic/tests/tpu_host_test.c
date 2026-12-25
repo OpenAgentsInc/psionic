@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                               \
     do {                                                                          \
@@ -567,6 +569,190 @@ int main(int argc, char **argv) {
         CHECK(pt_buffer_destroy(cb) == PT_OK);
         CHECK(pt_close() == PT_OK);
         unsetenv("OA_MOCK_PJRT_BAD_ABI");
+    }
+
+    /* 9. ZP-01 (psionic#1299): Deterministic psionic.pjrt.exec.v1 cache (.pjrt + .sha256 sidecar,
+          fail-closed fallback on corruption/truncation/driver-mismatch) & 0-alloc ring staging! */
+    {
+        char cdir[256], key_a[65], key_b[65], key_ver[65], key_kind[65], bin_p[384], sha_p[396];
+        uint8_t raw_k[32];
+        snprintf(cdir, sizeof cdir, "/tmp/zp01-host-cache-%d", (int)getpid());
+
+        static const char cache_mlir[] =
+            "module @zp01_cache_test attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 4 : i32} {\n"
+            "  func.func @main(%acc: tensor<4xf32> {tf.aliasing_output = 0 : i32}, %inc: tensor<4xf32>) -> tensor<4xf32> {\n"
+            "    %0 = stablehlo.add %acc, %inc : tensor<4xf32>\n"
+            "    return %0 : tensor<4xf32>\n"
+            "  }\n"
+            "}\n";
+
+        CHECK(setenv("OA_LIBTPU_PATH", mock_lib, 1) == 0);
+        CHECK(pt_open(&info) == PT_OK);
+        CHECK(pt_compute_exec_cache_key(cache_mlir, strlen(cache_mlir), 4, raw_k, key_a) == PT_OK);
+        CHECK(pt_compute_exec_cache_key(cache_mlir, strlen(cache_mlir), 8, raw_k, key_b) == PT_OK);
+        CHECK(strcmp(key_a, key_b) != 0); /* num_replicas_le64 included in SHA-256 */
+
+        CHECK(pt_close() == PT_OK);
+        CHECK(setenv("OA_MOCK_PJRT_PLATFORM_VERSION", "mock-libtpu-0.121", 1) == 0);
+        CHECK(pt_open(&info) == PT_OK);
+        CHECK(pt_compute_exec_cache_key(cache_mlir, strlen(cache_mlir), 4, raw_k, key_ver) == PT_OK);
+        CHECK(strcmp(key_a, key_ver) != 0); /* platform_version included in SHA-256 */
+        CHECK(pt_close() == PT_OK);
+        unsetenv("OA_MOCK_PJRT_PLATFORM_VERSION");
+
+        CHECK(setenv("OA_MOCK_PJRT_DEVICE_KIND", "TPU v6e (mock)", 1) == 0);
+        CHECK(pt_open(&info) == PT_OK);
+        CHECK(pt_compute_exec_cache_key(cache_mlir, strlen(cache_mlir), 4, raw_k, key_kind) == PT_OK);
+        CHECK(strcmp(key_a, key_kind) != 0); /* device_kind included in SHA-256 */
+        CHECK(pt_close() == PT_OK);
+        unsetenv("OA_MOCK_PJRT_DEVICE_KIND");
+
+        CHECK(pt_open(&info) == PT_OK);
+        pt_reset_zp01_counters();
+
+        /* Cold compile -> writes <key>.pjrt and <key>.pjrt.sha256 atomically. */
+        PtExecutable cex = NULL;
+        bool chit = true;
+        double csec = -1.0;
+        CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, &csec) == PT_OK);
+        CHECK(cex != NULL && !chit && csec >= 0.0);
+        CHECK(pt_pjrt_compile_count() == 1 && pt_pjrt_deserialize_count() == 0);
+        CHECK(pt_executable_destroy(cex) == PT_OK);
+
+        snprintf(bin_p, sizeof bin_p, "%s/%s.pjrt", cdir, key_a);
+        snprintf(sha_p, sizeof sha_p, "%s/%s.pjrt.sha256", cdir, key_a);
+        struct stat bst = {0}, sst = {0};
+        CHECK(stat(bin_p, &bst) == 0 && bst.st_size > 16);
+        CHECK(stat(sha_p, &sst) == 0 && sst.st_size >= 64);
+
+        /* Warm reload -> cache hit, 0 PJRT_Client_Compile calls! */
+        cex = NULL;
+        chit = false;
+        CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, &csec) == PT_OK);
+        CHECK(cex != NULL && chit);
+        CHECK(pt_pjrt_compile_count() == 1 && pt_pjrt_deserialize_count() == 1);
+
+        /* Verify 0-alloc double-buffered ring staging & execution on the cached executable! */
+        PtReplicatedBuffer r_acc = {0}, r_out = {0}, r_inc[2] = {{0}, {0}};
+        PtEvent h2d_ev[2][4] = {{0}, {0}}, ex_ev[2][4] = {{0}, {0}};
+        float init_v[4] = {2.0f, 4.0f, 6.0f, 8.0f};
+        CHECK(pt_upload_replicated(4, init_v, PJRT_Buffer_Type_F32, dims4, 1, &r_acc) == PT_OK);
+        CHECK(pt_replicated_alloc(4, &r_out) == PT_OK);
+        CHECK(pt_replicated_alloc(4, &r_inc[0]) == PT_OK);
+        CHECK(pt_replicated_alloc(4, &r_inc[1]) == PT_OK);
+
+        float host_sh[2][4][4];
+        const void *sh_ptrs[2][4];
+        for (int sl = 0; sl < 2; sl++) {
+            for (int d = 0; d < 4; d++) sh_ptrs[sl][d] = host_sh[sl][d];
+        }
+        for (int d = 0; d < 4; d++) {
+            for (int i = 0; i < 4; i++) host_sh[0][d][i] = 1.0f;
+        }
+        CHECK(pt_stage_sharded_async(4, sh_ptrs[0], PJRT_Buffer_Type_F32, dims4, 1, &r_inc[0], h2d_ev[0]) == PT_OK);
+        for (int d = 0; d < 4; d++) { CHECK(pt_event_await(h2d_ev[0][d]) == PT_OK); CHECK(pt_event_destroy(h2d_ev[0][d]) == PT_OK); h2d_ev[0][d] = NULL; }
+
+        uint64_t alloc0 = pt_replicated_alloc_count();
+        uint64_t destroy0 = pt_replicated_destroy_count();
+        PtDonationPair don0[1] = {{0, 0}};
+        int64_t non_don1[1] = {1};
+        for (int s = 0; s < 10; s++) {
+            int cur = s & 1, nxt = (s + 1) & 1;
+            PtReplicatedBuffer *args2[2] = {&r_acc, &r_inc[cur]};
+            PtReplicatedBuffer *outs1[1] = {&r_out};
+            CHECK(pt_execute_replicated_async(cex, 4, 2, args2, 1, outs1, don0, 1, non_don1, 1, 500 + s, ex_ev[cur]) == PT_OK);
+            if (s + 1 < 10) {
+                for (int d = 0; d < 4; d++) {
+                    if (ex_ev[nxt][d]) {
+                        CHECK(pt_event_await(ex_ev[nxt][d]) == PT_OK);
+                        CHECK(pt_event_destroy(ex_ev[nxt][d]) == PT_OK);
+                        ex_ev[nxt][d] = NULL;
+                    }
+                    for (int i = 0; i < 4; i++) host_sh[nxt][d][i] = 1.0f;
+                }
+                CHECK(pt_stage_sharded_async(4, sh_ptrs[nxt], PJRT_Buffer_Type_F32, dims4, 1, &r_inc[nxt], h2d_ev[nxt]) == PT_OK);
+                for (int d = 0; d < 4; d++) {
+                    CHECK(pt_event_await(h2d_ev[nxt][d]) == PT_OK);
+                    CHECK(pt_event_destroy(h2d_ev[nxt][d]) == PT_OK);
+                    h2d_ev[nxt][d] = NULL;
+                }
+            }
+            CHECK(pt_replicated_alloc_count() == alloc0);
+            CHECK(pt_replicated_destroy_count() == destroy0);
+        }
+        for (int sl = 0; sl < 2; sl++) {
+            for (int d = 0; d < 4; d++) {
+                if (ex_ev[sl][d]) { CHECK(pt_event_await(ex_ev[sl][d]) == PT_OK); CHECK(pt_event_destroy(ex_ev[sl][d]) == PT_OK); }
+            }
+        }
+        float final_v[4] = {0};
+        CHECK(pt_download_buffer(r_acc.dev[0], final_v, sizeof final_v) == PT_OK);
+        for (int i = 0; i < 4; i++) CHECK(fabsf(final_v[i] - (init_v[i] + 10.0f)) < 1e-5f);
+        CHECK(pt_replicated_destroy(&r_acc) == PT_OK);
+        CHECK(pt_replicated_destroy(&r_out) == PT_OK);
+        CHECK(pt_replicated_destroy(&r_inc[0]) == PT_OK);
+        CHECK(pt_replicated_destroy(&r_inc[1]) == PT_OK);
+        CHECK(pt_executable_destroy(cex) == PT_OK);
+
+        /* (a) 1-byte payload corruption -> SHA-256 mismatch -> fail-closed recompile (0 deserialize calls!) + auto-heal! */
+        {
+            FILE *fp = fopen(bin_p, "r+b");
+            CHECK(fp != NULL);
+            uint8_t b0 = 0;
+            CHECK(fread(&b0, 1, 1, fp) == 1);
+            b0 ^= 0xffu;
+            CHECK(fseek(fp, 0, SEEK_SET) == 0 && fwrite(&b0, 1, 1, fp) == 1);
+            fclose(fp);
+
+            uint64_t comp_b = pt_pjrt_compile_count(), des_b = pt_pjrt_deserialize_count();
+            CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, NULL) == PT_OK);
+            CHECK(!chit && pt_pjrt_compile_count() == comp_b + 1 && pt_pjrt_deserialize_count() == des_b);
+            CHECK(pt_executable_destroy(cex) == PT_OK);
+
+            /* Subsequent call hits healed cache! */
+            CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, NULL) == PT_OK);
+            CHECK(chit && pt_pjrt_compile_count() == comp_b + 1 && pt_pjrt_deserialize_count() == des_b + 1);
+            CHECK(pt_executable_destroy(cex) == PT_OK);
+        }
+
+        /* (b) Truncated payload -> fail-closed recompile! */
+        {
+            CHECK(truncate(bin_p, 5) == 0);
+            uint64_t comp_b = pt_pjrt_compile_count(), des_b = pt_pjrt_deserialize_count();
+            CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, NULL) == PT_OK);
+            CHECK(!chit && pt_pjrt_compile_count() == comp_b + 1 && pt_pjrt_deserialize_count() == des_b);
+            CHECK(pt_executable_destroy(cex) == PT_OK);
+        }
+
+        /* (c) Corrupted .sha256 sidecar -> fail-closed recompile! */
+        {
+            FILE *fp = fopen(sha_p, "wb");
+            CHECK(fp != NULL);
+            CHECK(fwrite("deadbeef\n", 1, 9, fp) == 9);
+            fclose(fp);
+            uint64_t comp_b = pt_pjrt_compile_count(), des_b = pt_pjrt_deserialize_count();
+            CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, NULL) == PT_OK);
+            CHECK(!chit && pt_pjrt_compile_count() == comp_b + 1 && pt_pjrt_deserialize_count() == des_b);
+            CHECK(pt_executable_destroy(cex) == PT_OK);
+        }
+
+        /* (d) PJRT driver version check rejects deserialize -> fail-closed recompile! */
+        {
+            CHECK(setenv("OA_MOCK_PJRT_REJECT_DESERIALIZE", "1", 1) == 0);
+            uint64_t comp_b = pt_pjrt_compile_count(), des_b = pt_pjrt_deserialize_count();
+            CHECK(pt_compile_or_load_cached_pmap(cache_mlir, strlen(cache_mlir), 4, cdir, &cex, &chit, NULL) == PT_OK);
+            CHECK(!chit && pt_pjrt_compile_count() == comp_b + 1 && pt_pjrt_deserialize_count() == des_b + 1);
+            CHECK(pt_executable_destroy(cex) == PT_OK);
+            unsetenv("OA_MOCK_PJRT_REJECT_DESERIALIZE");
+        }
+
+        CHECK(pt_close() == PT_OK);
+        char lock_p[384];
+        snprintf(lock_p, sizeof lock_p, "%s/manifest.lock", cdir);
+        unlink(bin_p);
+        unlink(sha_p);
+        unlink(lock_p);
+        rmdir(cdir);
     }
 
     printf("tpu-host PJRT C ABI test PASS: vendored pjrt_c_api.h + layouts extension, zero-copy layout upload, async pipelined execute, TCP KV coordinator, Coax admission(TP=8) + pmap StableHLO verified\n");

@@ -189,6 +189,20 @@ PtStatus pt_upload_sharded_with_layout(size_t num_devices, const void *const *ho
                                        size_t num_dims, const PtMemoryLayout *device_layout,
                                        PtReplicatedBuffer *out);
 
+/* ZP-01 (`psionic#1299`): Stage host buffers into a persistent pre-allocated
+   PtReplicatedBuffer (`dst` allocated once via pt_replicated_alloc) with zero
+   per-step pt_replicated_alloc / pt_replicated_destroy calls. When `out_events`
+   is non-NULL (`[num_devices]`), returns H2D host-buffer completion events for
+   overlapped DMA staging while the companion ring slot executes on MXU. */
+PtStatus pt_stage_replicated_async(size_t num_devices, const void *host_data,
+                                   PJRT_Buffer_Type dtype, const int64_t *dims,
+                                   size_t num_dims, PtReplicatedBuffer *dst,
+                                   PtEvent *out_events);
+PtStatus pt_stage_sharded_async(size_t num_devices, const void *const *host_shards,
+                                PJRT_Buffer_Type dtype, const int64_t *dims,
+                                size_t num_dims, PtReplicatedBuffer *dst,
+                                PtEvent *out_events);
+
 /* Compile textual/bytecode StableHLO MLIR (format = "mlir"), serialize for disk
    cache, deserialize+load without recompiling, and inspect compiled parameter
    layouts, memory stats, optimized HLO, and logical replica assignments. */
@@ -209,6 +223,17 @@ PtStatus pt_build_topology_device_ids(int tp_ways, int64_t *out_ids, size_t cap,
 PtStatus pt_executable_serialize(PtExecutable exec, uint8_t **out_bytes, size_t *out_len);
 PtStatus pt_executable_deserialize_and_load(const uint8_t *bytes, size_t len,
                                             PtExecutable *out_exec, double *seconds);
+/* ZP-01 (`psionic#1299`): Deterministic PJRT executable disk cache keyed by
+   SHA256("psionic.pjrt.exec.v1" || mlir_bytes || platform_version || device_kind || num_replicas_le64)
+   stored atomically (.tmp -> rename + .sha256 sidecar) under `cache_dir`, failing closed to a
+   fresh XLA compile if absent, truncated, SHA-256-mismatched, or rejected by PJRT deserialize. */
+PtStatus pt_compute_exec_cache_key(const char *mlir_code, size_t mlir_len,
+                                   int num_replicas, uint8_t out_key32[32],
+                                   char out_hex64[65]);
+PtStatus pt_compile_or_load_cached_pmap(const char *mlir_code, size_t mlir_len,
+                                        int num_replicas, const char *cache_dir,
+                                        PtExecutable *out_exec, bool *out_cache_hit,
+                                        double *seconds);
 PtStatus pt_executable_get_parameter_layouts(PtExecutable exec, PtMemoryLayout *out_layouts,
                                              size_t cap, size_t *out_count);
 PtStatus pt_executable_get_compiled_memory_stats(PtExecutable exec,
@@ -267,6 +292,13 @@ int    pt_last_compile_workers(void);
 
 /* ---- PBD-07 (`psionic#1291`): Bounded 120s Fail-Open PSKCACH1 Cache Lock ---- */
 int    pt_cache_timeout_fallbacks(void);
+
+/* ---- ZP-01 (`psionic#1299`): Ring Allocation & Compile Telemetry Counters ---- */
+uint64_t pt_replicated_alloc_count(void);
+uint64_t pt_replicated_destroy_count(void);
+uint64_t pt_pjrt_compile_count(void);
+uint64_t pt_pjrt_deserialize_count(void);
+void     pt_reset_zp01_counters(void);
 
 /* Static stack-frame upper bounds (bytes, verified via -fstack-usage with zero
    VLAs/alloca; mirrored in psionic/lib/device/host-shims-stack.coax).
