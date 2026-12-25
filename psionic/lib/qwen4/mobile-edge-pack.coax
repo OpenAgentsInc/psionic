@@ -1,0 +1,136 @@
+// Compact 0.6B-4B Mobile Edge Decoder Pack Estimator (`PQ4A` / `IQ4_NL` / `Q8_0`)
+// with CPU-Lazy-mmap Per-Layer Embeddings (`ple_mmap_bytes` -> 0 wired GPU bytes)
+// and <= 45% Jetsam - 256 MiB Unified Memory Admission (#15081).
+//
+// Checks:
+//   ./vendor/coax/coax/bin/coax test vendor/psionic/psionic/lib/qwen4/mobile-edge-pack.coax --library
+//   ./vendor/coax/coax/bin/coax mutate vendor/psionic/psionic/lib/qwen4/mobile-edge-pack.coax --changed origin/main
+#load "memory-budget.coax";
+#load "ple.coax";
+#authority;
+
+Q4_MOBILE_EDGE_MIN_RESERVE_BYTES :: 268435456; // 256 MiB mandatory reserve
+Q4_MOBILE_EDGE_MIN_JETSAM_BYTES  :: 805306368; // 768 MiB floor
+
+Q4MobileEdgeVerdict :: struct #persisted {
+  admitted: bool;
+  device_gpu_bytes: int;
+  ple_cpu_mmap_bytes: int;
+  safe_jetsam_budget_bytes: int;
+}
+
+q4_mobile_edge_estimate :: (
+  trunk_gpu_bytes: int,
+  ple_mmap_bytes: int,
+  ctx_tokens: int,
+  kv_dtype: int,
+  n_layers: int,
+  n_head_kv: int,
+  head_dim: int,
+  n_embd: int,
+  n_vocab: int
+) -> Qwen4MemEstimate #export_c #effects(all) {
+  has_ple := ple_mmap_bytes > 0;
+  spec := Qwen4MemEstimateSpec.{
+    trunk_gpu_bytes = trunk_gpu_bytes,
+    ple_mmap_bytes = ple_mmap_bytes,
+    ctx_tokens = ctx_tokens,
+    n_seqs = 1,
+    kv_dtype = kv_dtype,
+    full_attn_layers = n_layers,
+    n_head_kv = n_head_kv,
+    key_length = head_dim,
+    value_length = head_dim,
+    ple_enabled = has_ple,
+    ple_conv_kernel = ifx has_ple then 4 else 0, // mutant: equivalent // ignored by q4_mem_estimate when !ple_enabled
+    ple_ngram_size = ifx has_ple then 3 else 0,  // mutant: equivalent // ignored by q4_mem_estimate when !ple_enabled
+    n_embd = n_embd,
+    n_vocab = n_vocab,
+    hc_count = 1,
+    prefill_chunk = 128,
+    host_overhead_bytes = 16 * QWEN4_MIB_BYTES,
+    is_integrated_unified = true
+  };
+  return q4_mem_estimate(spec);
+}
+
+q4_mobile_edge_admit :: (
+  est: Qwen4MemEstimate,
+  available_jetsam_bytes: int,
+  working_set_bytes: int
+) -> Q4MobileEdgeVerdict #export_c #effects(traps) {
+  rejected := Q4MobileEdgeVerdict.{};
+  if est.status != Qwen4MemCalcStatus.ok { return rejected; }
+  if available_jetsam_bytes < Q4_MOBILE_EDGE_MIN_JETSAM_BYTES
+    || working_set_bytes < Q4_MOBILE_EDGE_MIN_JETSAM_BYTES
+    || available_jetsam_bytes > 1099511627776
+    || working_set_bytes > 1099511627776
+  {
+    return rejected;
+  }
+  jetsam_45 := (available_jetsam_bytes * 45) / 100;
+  cap := ifx working_set_bytes < jetsam_45 then working_set_bytes else jetsam_45; // mutant: equivalent // equal when working_set_bytes == jetsam_45
+  safe_budget := cap - Q4_MOBILE_EDGE_MIN_RESERVE_BYTES;
+  // unified_inf_bytes includes GPU trunk + KV + scratch + host_overhead, EXCLUDING ple_mmap_bytes!
+  if est.unified_inf_bytes > safe_budget { return rejected; }
+  return Q4MobileEdgeVerdict.{
+    admitted = true,
+    device_gpu_bytes = est.unified_inf_bytes,
+    ple_cpu_mmap_bytes = est.ple_mmap_bytes,
+    safe_jetsam_budget_bytes = safe_budget
+  };
+}
+
+#test "q4_mobile_edge_estimate keeps ple_mmap_bytes out of wired GPU memory and enforces <= 45% Jetsam" {
+  ple_cfg := Q4PleHashConfig.{
+    ngram_size = 3,
+    heads_per_ngram = 4,
+    eos_token_id = 1,
+    image_token_id = 2,
+    vocab_size = 151936
+  };
+  #assert q4_ple_hash_valid(ple_cfg) && q4_ple_n_heads(ple_cfg) == 8;
+
+  trunk := 512 * QWEN4_MIB_BYTES;
+  ple_bytes := 1536 * QWEN4_MIB_BYTES;
+  est_no_ple := q4_mobile_edge_estimate(trunk, 0, 2048, QWEN4_KV_Q8_0, 24, 2, 128, 1024, 151936);
+  est_ple_1 := q4_mobile_edge_estimate(trunk, 1, 2048, QWEN4_KV_Q8_0, 24, 2, 128, 1024, 151936);
+  est_ple := q4_mobile_edge_estimate(trunk, ple_bytes, 2048, QWEN4_KV_Q8_0, 24, 2, 128, 1024, 151936);
+
+  #assert est_no_ple.status == Qwen4MemCalcStatus.ok && est_ple.status == Qwen4MemCalcStatus.ok && est_ple_1.status == Qwen4MemCalcStatus.ok;
+  #assert est_ple_1.recurrent_gpu_bytes == 36864;
+  #assert est_no_ple.weights_gpu_bytes == trunk && est_ple.weights_gpu_bytes == trunk;
+  #assert est_no_ple.ple_mmap_bytes == 0 && est_no_ple.recurrent_gpu_bytes == 0;
+  #assert est_no_ple.scratchpad_gpu_bytes == 16336384;
+  #assert est_no_ple.unified_inf_bytes == est_no_ple.device_inf_bytes + est_no_ple.host_overhead_bytes;
+  #assert est_ple.ple_mmap_bytes == ple_bytes;
+  #assert est_ple.recurrent_gpu_bytes == 36864;
+  #assert est_ple.host_inf_bytes == ple_bytes + 16 * QWEN4_MIB_BYTES;
+
+  v_ok := q4_mobile_edge_admit(est_ple, 4294967296, 3221225472);
+  #assert v_ok.admitted;
+  #assert v_ok.ple_cpu_mmap_bytes == ple_bytes;
+  #assert v_ok.device_gpu_bytes == est_ple.unified_inf_bytes;
+  #assert v_ok.safe_jetsam_budget_bytes == 1664299827;
+
+  v_small := q4_mobile_edge_admit(est_ple, 1610612736, 1610612736);
+  #assert !v_small.admitted && v_small.device_gpu_bytes == 0 && v_small.ple_cpu_mmap_bytes == 0 && v_small.safe_jetsam_budget_bytes == 0;
+
+  need_cap := est_no_ple.unified_inf_bytes + Q4_MOBILE_EDGE_MIN_RESERVE_BYTES;
+  v_exact := q4_mobile_edge_admit(est_no_ple, 8589934592, need_cap);
+  #assert v_exact.admitted && v_exact.safe_jetsam_budget_bytes == est_no_ple.unified_inf_bytes;
+  v_over := q4_mobile_edge_admit(est_no_ple, 8589934592, need_cap - 1);
+  #assert !v_over.admitted;
+
+  bad_est := q4_mobile_edge_estimate(-1, 0, 2048, QWEN4_KV_Q8_0, 24, 2, 128, 1024, 151936);
+  #assert bad_est.status == Qwen4MemCalcStatus.bad_shape;
+  #assert !q4_mobile_edge_admit(bad_est, 4294967296, 3221225472).admitted;
+
+  tiny_est := q4_mobile_edge_estimate(1048576, 0, 64, QWEN4_KV_Q4_0, 1, 1, 64, 64, 1024);
+  #assert !q4_mobile_edge_admit(tiny_est, Q4_MOBILE_EDGE_MIN_JETSAM_BYTES - 1, 3221225472).admitted;
+  #assert !q4_mobile_edge_admit(tiny_est, 4294967296, Q4_MOBILE_EDGE_MIN_JETSAM_BYTES - 1).admitted;
+  #assert !q4_mobile_edge_admit(tiny_est, 1099511627777, 3221225472).admitted;
+  #assert !q4_mobile_edge_admit(tiny_est, 4294967296, 1099511627777).admitted;
+  #assert q4_mobile_edge_admit(tiny_est, Q4_MOBILE_EDGE_MIN_JETSAM_BYTES, Q4_MOBILE_EDGE_MIN_JETSAM_BYTES).admitted;
+  #assert q4_mobile_edge_admit(tiny_est, 1099511627776, 1099511627776).admitted;
+}
