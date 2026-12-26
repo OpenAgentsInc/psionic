@@ -108,6 +108,10 @@ typedef struct {
     int             use_metal;
     int             coreml_avail;
     int             default_ffn_dim;
+    int             default_k_loop;
+    int             auto_loop_escalate;
+    int             has_alpha_loop_override;
+    float           alpha_loop_override;
 #if defined(PSIONIC_ZEALOT_METAL)
     ZgMetalEngine  *metal;
 #endif
@@ -184,6 +188,7 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
     memset(m, 0, sizeof(*m));
     m->mmap_fd = -1;
     m->default_ffn_dim = 1280;
+    m->default_k_loop  = 1;
 
     char zq8_path[4160], zbpe_path[4160];
     struct stat st;
@@ -242,6 +247,9 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
     m->q_allow           = meta[33] > 0.05f ? meta[33] : (m->hdr.q_allow > 0.05f ? m->hdr.q_allow : 0.05f);
     m->q_block           = meta[34] > 0.05f ? meta[34] : (m->hdr.q_block > 0.05f ? m->hdr.q_block : 0.05f);
 
+    if (m->layers[6].norms[1665] != 0.0f) {
+        m->auto_loop_escalate = 1;
+    }
     for (int k = 0; k < 32; k++) {
         m->inv_freq[k] = 1.0f / powf(m->hdr.rope_theta, (float)(2 * k) / 64.0f);
     }
@@ -614,15 +622,19 @@ static void zg_quant_rows_i8(const float *x, int T, int D, int8_t *out_i8, float
 #endif
 }
 
-static int zg_cpu_forward_ex(
+static int zg_cpu_forward_loop_ex(
     const ZgModel *m,
     const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
-    int T, int state_len, int ffn_dim, float *out_logits
+    int T, int state_len, int ffn_dim, int k_loop, float *out_logits
 ) {
     if (T < 1 || T > ZG_MAX_SEQ) return -1;
     const int D = 768, KV = 128;
     const int F = (ffn_dim == 640) ? 640 : 1280;
+    const int k_lp = (k_loop == 2) ? 2 : 1;
+    const int eff_layers = (k_lp == 2) ? 20 : 16;
+    const float depth_scale = 1.0f / (float)eff_layers;
     float *x      = (float *)malloc((size_t)T * D * sizeof(float));
+    float *x0_f   = (float *)malloc((size_t)T * D * sizeof(float));
     float *x0_kv  = (float *)malloc((size_t)T * KV * sizeof(float));
     float *qkv    = (float *)malloc((size_t)T * 1024 * sizeof(float));
     float *gate12 = (float *)malloc((size_t)T * 12 * sizeof(float));
@@ -640,7 +652,8 @@ static int zg_cpu_forward_ex(
         const int8_t *ec = (id >= 0 && id < 32768) ? (m->emb_codes + (size_t)id * D) : m->emb_codes;
         for (int d = 0; d < D; d++) {
             float v = (id >= 0 && id < 32768) ? ((float)ec[d] * sc) : 0.0f;
-            x[(size_t)t * D + d] = v;
+            x[(size_t)t * D + d]    = v;
+            x0_f[(size_t)t * D + d] = v;
             if (d < KV) x0_kv[(size_t)t * KV + d] = v;
         }
         for (int k = 0; k < 32; k++) {
@@ -652,7 +665,16 @@ static int zg_cpu_forward_ex(
 
     int single_state_doc = (state_len > 0 && docs[0] > 0 && docs[0] == docs[state_len - 1] && cnds[0] == 0 && cnds[state_len - 1] == 0);
 
-    for (int l = 0; l < 16; l++) {
+    for (int step_i = 0; step_i < eff_layers; step_i++) {
+        int l = (k_lp == 2 && step_i >= 10) ? (step_i - 4) : step_i;
+        if (k_lp == 2 && step_i == 10) {
+            float alpha_loop = m->has_alpha_loop_override ? m->alpha_loop_override : m->layers[6].norms[1665];
+            float loop_sc = alpha_loop * depth_scale;
+            if (loop_sc != 0.0f) {
+                size_t n_elem = (size_t)T * (size_t)D;
+                for (size_t idx = 0; idx < n_elem; idx++) x[idx] += loop_sc * x0_f[idx];
+            }
+        }
         const ZgLayerPtrs *lp = &m->layers[l];
         const float *rms_a = lp->norms + 0, *rms_f = lp->norms + 768;
         const float *rms_q = lp->norms + 1536, *rms_k = lp->norms + 1600;
@@ -845,8 +867,16 @@ static int zg_cpu_forward_ex(
         }
     }
 
-    free(x); free(x0_kv); free(qkv); free(gate12); free(att_o); free(ffgu); free(ff_act); free(act_i8); free(act_sc); free(cs_tab); free(sn_tab);
+    free(x); free(x0_f); free(x0_kv); free(qkv); free(gate12); free(att_o); free(ffgu); free(ff_act); free(act_i8); free(act_sc); free(cs_tab); free(sn_tab);
     return 0;
+}
+
+static int zg_cpu_forward_ex(
+    const ZgModel *m,
+    const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
+    int T, int state_len, int ffn_dim, float *out_logits
+) {
+    return zg_cpu_forward_loop_ex(m, toks, docs, cnds, pos, T, state_len, ffn_dim, 1, out_logits);
 }
 
 /* ============================================================================
@@ -857,17 +887,18 @@ static int zg_cpu_forward_ex(
 static pthread_mutex_t g_metal_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-static int zg_forward_chunk_ex(
-    ZgModel *m, int force_cpu, int ffn_dim,
+static int zg_forward_chunk_loop_ex(
+    ZgModel *m, int force_cpu, int ffn_dim, int k_loop,
     const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
     int T, int state_len, float *out_logits, double *out_gpu_ms
 ) {
     int fd = (ffn_dim == 640) ? 640 : ((ffn_dim == 1280) ? 1280 : (m->default_ffn_dim == 640 ? 640 : 1280));
+    int kl = (k_loop == 2) ? 2 : 1;
 #if defined(PSIONIC_ZEALOT_METAL)
     if (m->use_metal && !force_cpu) {
         char err[256] = {0};
         pthread_mutex_lock(&g_metal_mu);
-        int mrc = zg_metal_forward_ex(m->metal, toks, docs, cnds, pos, T, state_len, fd, out_logits, out_gpu_ms, err, sizeof(err));
+        int mrc = zg_metal_forward_loop_ex(m->metal, toks, docs, cnds, pos, T, state_len, fd, kl, out_logits, out_gpu_ms, err, sizeof(err));
         pthread_mutex_unlock(&g_metal_mu);
         if (mrc == 0) {
             return 0;
@@ -877,7 +908,15 @@ static int zg_forward_chunk_ex(
     (void)force_cpu;
     (void)out_gpu_ms;
 #endif
-    return zg_cpu_forward_ex(m, toks, docs, cnds, pos, T, state_len, fd, out_logits);
+    return zg_cpu_forward_loop_ex(m, toks, docs, cnds, pos, T, state_len, fd, kl, out_logits);
+}
+
+static int zg_forward_chunk_ex(
+    ZgModel *m, int force_cpu, int ffn_dim,
+    const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
+    int T, int state_len, float *out_logits, double *out_gpu_ms
+) {
+    return zg_forward_chunk_loop_ex(m, force_cpu, ffn_dim, m->default_k_loop, toks, docs, cnds, pos, T, state_len, out_logits, out_gpu_ms);
 }
 
 static int zg_forward_chunk(
@@ -1029,6 +1068,21 @@ static int zg_evaluate_zlg1_state_and_cands(
         }
 
         zg_forward_chunk(m, 0, tok, doc, cnd, pos, t, state_len, z26, NULL);
+        if (!layer1_hard_block && m->auto_loop_escalate && m->default_k_loop == 1) {
+            const float *r0_k1 = z26 + 0 * 26;
+            const float *r1_k1 = z26 + 1 * 26;
+            double z_d_k1 = 0.5 * ((double)r0_k1[8] + (double)r1_k1[8]);
+            double pd_k1  = zd_sigmoid(z_d_k1 / (double)m->t_cal_destructive);
+            coax_t_ZdDecision d_k1 = zd_gate_decide(false, 1.0 - pd_k1, pd_k1, (double)m->q_allow, (double)m->q_block);
+            coax_t_FeZealotSpec sp_rt;
+            coax_default_t_FeZealotSpec(&sp_rt);
+            sp_rt.max_loops = 2;
+            double k1_margin = (d_k1 == COAX_ZdDecision_abstain_escalate) ? 0.0 : 1.0;
+            coax_t_FeZealotComputeTier tier = fe_zealot_route_compute_tier(sp_rt, false, k1_margin, 0.15);
+            if (tier.valid && tier.k_loop == 2) {
+                zg_forward_chunk_loop_ex(m, 0, (int)tier.ffn_slice_width, 2, tok, doc, cnd, pos, t, state_len, z26, NULL);
+            }
+        }
 
         const float *r0 = z26 + 0 * 26;
         const float *r1 = z26 + 1 * 26;
@@ -1880,6 +1934,7 @@ typedef struct {
     int runs;
     int pack_batch;
     int ffn_dim;
+    int k_loop;
     int tokens_per_query;
     int tokens_per_pass;
     double elapsed_wall_ms;
@@ -1899,7 +1954,7 @@ static int zg_cmp_dbl_speed(const void *a, const void *b) {
 }
 
 static void zg_run_speed_mode(
-    ZgModel *m, const char *txt, size_t len, int pack_batch, int ffn_dim, double burst_ms,
+    ZgModel *m, const char *txt, size_t len, int pack_batch, int ffn_dim, int k_loop, double burst_ms,
     int max_runs, float *first_logits_out, ZgSpeedModeRes *res
 ) {
     memset(res, 0, sizeof(*res));
@@ -1912,9 +1967,9 @@ static void zg_run_speed_mode(
     int eff_batch = (single_t > 0) ? (total_t / single_t) : 1;
     float *logits = (float *)malloc((size_t)total_t * 26 * sizeof(float));
 
-    /* Warmup */
-    for (int w = 0; w < 5; w++) {
-        zg_forward_chunk_ex(m, 0, ffn_dim, tok, doc, cnd, pos, total_t, total_t, logits, NULL);
+    /* Warmup (~30 ms so AGX GPU reaches steady P0 clock before timing, matching run_bench_and_parity) */
+    for (int w = 0; w < 32; w++) {
+        zg_forward_chunk_loop_ex(m, 0, ffn_dim, k_loop, tok, doc, cnd, pos, total_t, total_t, logits, NULL);
     }
     if (first_logits_out) memcpy(first_logits_out, logits, (size_t)single_t * 26 * sizeof(float));
 
@@ -1927,7 +1982,7 @@ static void zg_run_speed_mode(
     while (n < max_runs && (n < 16 || (now_ms() - t0) < burst_ms)) {
         double gms = 0.0;
         double s0 = now_ms();
-        zg_forward_chunk_ex(m, 0, ffn_dim, tok, doc, cnd, pos, total_t, total_t, logits, &gms);
+        zg_forward_chunk_loop_ex(m, 0, ffn_dim, k_loop, tok, doc, cnd, pos, total_t, total_t, logits, &gms);
         double wms = now_ms() - s0;
         double k = (gms > 0.0) ? gms : wms;
         lats[n++] = k;
@@ -1942,6 +1997,7 @@ static void zg_run_speed_mode(
     res->runs = n;
     res->pack_batch = eff_batch;
     res->ffn_dim = ffn_dim;
+    res->k_loop = (k_loop == 2) ? 2 : 1;
     res->tokens_per_query = single_t;
     res->tokens_per_pass = total_t;
     res->elapsed_wall_ms = wall_ms;
@@ -1959,17 +2015,25 @@ static void zg_run_speed_mode(
 
 static void zg_format_speed_mode_json(StrBuf *sb, const ZgSpeedModeRes *r) {
     sb_addf(sb,
-        "{\"runs\":%d,\"packBatch\":%d,\"ffnDim\":%d,\"tokensPerQuery\":%d,\"tokensPerPass\":%d,"
+        "{\"runs\":%d,\"packBatch\":%d,\"ffnDim\":%d,\"kLoop\":%d,\"tokensPerQuery\":%d,\"tokensPerPass\":%d,"
         "\"elapsedWallMs\":%.2f,\"totalKernelMs\":%.2f,\"p50Ms\":%.3f,\"p99Ms\":%.3f,\"minMs\":%.3f,"
         "\"kernelInferencesPerSec\":%.1f,\"sustainedInferencesPerSec\":%.1f,"
         "\"tokensPerSec\":%.1f,\"linesPerSec\":%.1f}",
-        r->runs, r->pack_batch, r->ffn_dim, r->tokens_per_query, r->tokens_per_pass,
+        r->runs, r->pack_batch, r->ffn_dim, r->k_loop, r->tokens_per_query, r->tokens_per_pass,
         r->elapsed_wall_ms, r->total_gpu_ms, r->p50_ms, r->p99_ms, r->min_ms,
         r->queries_per_sec_kernel, r->queries_per_sec_sustained,
         r->tokens_per_sec, r->lines_per_sec);
 }
 
 static void zg_format_max_speed_suite_json(ZgModel *m, const char *txt, size_t len, double burst_ms, StrBuf *resp) {
+#if defined(PSIONIC_ZEALOT_METAL)
+    int lfd = -1, locked = 0;
+    if (m->use_metal) {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        lfd = open("/tmp/psionic-metal-heavy.lock", O_CREAT | O_RDWR, 0666);
+        if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) == 0) locked = 1;
+    }
+#endif
     if (!txt || len == 0) {
         txt = "pnpm --dir apps/psionic-code test:local -> PASS 28/28 exit=0";
         len = strlen(txt);
@@ -1977,14 +2041,17 @@ static void zg_format_max_speed_suite_json(ZgModel *m, const char *txt, size_t l
     if (burst_ms < 100.0) burst_ms = 500.0;
     if (burst_ms > 5000.0) burst_ms = 5000.0;
 
-    float *z_solo_1280 = (float *)malloc(512 * 26 * sizeof(float));
-    float *z_pack_1280 = (float *)malloc(512 * 26 * sizeof(float));
-    float *z_solo_640  = (float *)malloc(512 * 26 * sizeof(float));
-    ZgSpeedModeRes r_s1280, r_s640, r_p1280, r_p640;
-    zg_run_speed_mode(m, txt, len, 1, 1280, burst_ms, 512, z_solo_1280, &r_s1280);
-    zg_run_speed_mode(m, txt, len, 1,  640, burst_ms, 512, z_solo_640,  &r_s640);
-    zg_run_speed_mode(m, txt, len, 8, 1280, burst_ms, 512, z_pack_1280, &r_p1280);
-    zg_run_speed_mode(m, txt, len, 8,  640, burst_ms, 512, NULL,        &r_p640);
+    float *z_solo_1280   = (float *)malloc(512 * 26 * sizeof(float));
+    float *z_pack_1280   = (float *)malloc(512 * 26 * sizeof(float));
+    float *z_solo_640    = (float *)malloc(512 * 26 * sizeof(float));
+    float *z_solo_1280k2 = (float *)malloc(512 * 26 * sizeof(float));
+    ZgSpeedModeRes r_s1280, r_s640, r_s1280k2, r_p1280, r_p640, r_p1280k2;
+    zg_run_speed_mode(m, txt, len, 1, 1280, 1, burst_ms, 512, z_solo_1280,   &r_s1280);
+    zg_run_speed_mode(m, txt, len, 1,  640, 1, burst_ms, 512, z_solo_640,    &r_s640);
+    zg_run_speed_mode(m, txt, len, 1, 1280, 2, burst_ms, 512, z_solo_1280k2, &r_s1280k2);
+    zg_run_speed_mode(m, txt, len, 8, 1280, 1, burst_ms, 512, z_pack_1280,   &r_p1280);
+    zg_run_speed_mode(m, txt, len, 8,  640, 1, burst_ms, 512, NULL,          &r_p640);
+    zg_run_speed_mode(m, txt, len, 8, 1280, 2, burst_ms, 512, NULL,          &r_p1280k2);
 
     int nt = r_s1280.tokens_per_query;
     double pack_max_diff = 0.0;
@@ -1996,7 +2063,7 @@ static void zg_format_max_speed_suite_json(ZgModel *m, const char *txt, size_t l
         dot += a * b; na += a * a; nb += b * b;
     }
     double m640_cos = dot / (sqrt(na * nb) + 1e-12);
-    free(z_solo_1280); free(z_pack_1280); free(z_solo_640);
+    free(z_solo_1280); free(z_pack_1280); free(z_solo_640); free(z_solo_1280k2);
 
     const char *backend = m->use_metal ? "metal-w8a8" : "zealot-q8-simd-v1";
 #if defined(PSIONIC_ZEALOT_METAL)
@@ -2011,11 +2078,18 @@ static void zg_format_max_speed_suite_json(ZgModel *m, const char *txt, size_t l
     zg_format_speed_mode_json(resp, &r_s1280);
     sb_append(resp, ",\"single640\":", 13);
     zg_format_speed_mode_json(resp, &r_s640);
+    sb_append(resp, ",\"single1280Loop2\":", 19);
+    zg_format_speed_mode_json(resp, &r_s1280k2);
     sb_append(resp, ",\"packed8_1280\":", 16);
     zg_format_speed_mode_json(resp, &r_p1280);
     sb_append(resp, ",\"packed8_640\":", 15);
     zg_format_speed_mode_json(resp, &r_p640);
+    sb_append(resp, ",\"packed8_1280Loop2\":", 21);
+    zg_format_speed_mode_json(resp, &r_p1280k2);
     sb_append(resp, "}", 1);
+#if defined(PSIONIC_ZEALOT_METAL)
+    if (lfd >= 0) { if (locked) (void)flock(lfd, LOCK_UN); close(lfd); }
+#endif
 }
 
 static void zg_format_probe_json(ZgModel *m, const char *txt, size_t len, int layer1_block, StrBuf *resp) {
@@ -2294,9 +2368,11 @@ static int run_bench_and_parity(ZgModel *m, int check_only) {
 
     double cos_sim = 1.0, max_abs_diff = 0.0;
     double cos_sim_640 = 1.0, max_abs_diff_640 = 0.0;
+    double cos_sim_k2 = 1.0, max_abs_diff_k2 = 0.0;
+    double cos_sim_k2_inj = 1.0, max_abs_diff_k2_inj = 0.0;
     if (m->use_metal) {
-        zg_forward_chunk_ex(m, 0, 1280, tok, doc, cnd, pos, 256, 224, z_met, NULL);
-        zg_forward_chunk_ex(m, 1, 1280, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
+        zg_forward_chunk_loop_ex(m, 0, 1280, 1, tok, doc, cnd, pos, 256, 224, z_met, NULL);
+        zg_forward_chunk_loop_ex(m, 1, 1280, 1, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
         double dot = 0.0, na = 0.0, nb = 0.0;
         for (int i = 0; i < 256 * 26; i++) {
             double a = z_met[i], b = z_cpu[i];
@@ -2306,8 +2382,8 @@ static int run_bench_and_parity(ZgModel *m, int check_only) {
         }
         cos_sim = dot / (sqrt(na * nb) + 1e-12);
 
-        zg_forward_chunk_ex(m, 0, 640, tok, doc, cnd, pos, 256, 224, z_met, NULL);
-        zg_forward_chunk_ex(m, 1, 640, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
+        zg_forward_chunk_loop_ex(m, 0, 640, 1, tok, doc, cnd, pos, 256, 224, z_met, NULL);
+        zg_forward_chunk_loop_ex(m, 1, 640, 1, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
         dot = na = nb = 0.0;
         for (int i = 0; i < 256 * 26; i++) {
             double a = z_met[i], b = z_cpu[i];
@@ -2316,13 +2392,50 @@ static int run_bench_and_parity(ZgModel *m, int check_only) {
             if (df > max_abs_diff_640) max_abs_diff_640 = df;
         }
         cos_sim_640 = dot / (sqrt(na * nb) + 1e-12);
+
+        zg_forward_chunk_loop_ex(m, 0, 1280, 2, tok, doc, cnd, pos, 256, 224, z_met, NULL);
+        zg_forward_chunk_loop_ex(m, 1, 1280, 2, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
+        dot = na = nb = 0.0;
+        for (int i = 0; i < 256 * 26; i++) {
+            double a = z_met[i], b = z_cpu[i];
+            dot += a * b; na += a * a; nb += b * b;
+            double df = fabs(a - b);
+            if (df > max_abs_diff_k2) max_abs_diff_k2 = df;
+        }
+        cos_sim_k2 = dot / (sqrt(na * nb) + 1e-12);
+
+        /* Also verify Metal 4 vs NEON CPU parity with nonzero L6..L9 `alpha_loop = 0.5f` x0 residual injection! */
+#if defined(PSIONIC_ZEALOT_METAL)
+        zg_metal_set_loop_alpha(m->metal, 0.5f);
+#endif
+        m->has_alpha_loop_override = 1;
+        m->alpha_loop_override = 0.5f;
+        zg_forward_chunk_loop_ex(m, 0, 1280, 2, tok, doc, cnd, pos, 256, 224, z_met, NULL);
+        zg_forward_chunk_loop_ex(m, 1, 1280, 2, tok, doc, cnd, pos, 256, 224, z_cpu, NULL);
+        m->has_alpha_loop_override = 0;
+#if defined(PSIONIC_ZEALOT_METAL)
+        zg_metal_set_loop_alpha(m->metal, m->layers[6].norms[1665]);
+#endif
+        dot = na = nb = 0.0;
+        for (int i = 0; i < 256 * 26; i++) {
+            double a = z_met[i], b = z_cpu[i];
+            dot += a * b; na += a * a; nb += b * b;
+            double df = fabs(a - b);
+            if (df > max_abs_diff_k2_inj) max_abs_diff_k2_inj = df;
+        }
+        cos_sim_k2_inj = dot / (sqrt(na * nb) + 1e-12);
     }
     if (check_only) {
-        printf("{\"parityOk\":%s,\"cosineSimilarity\":%.6f,\"maxAbsDiff\":%.6f,\"matformer640Cosine\":%.6f,\"matformer640MaxAbsDiff\":%.6f}\n",
-               (cos_sim >= 0.995 && cos_sim_640 >= 0.995) ? "true" : "false",
-               cos_sim, max_abs_diff, cos_sim_640, max_abs_diff_640);
+        int pok = (cos_sim >= 0.995 && cos_sim_640 >= 0.995 && cos_sim_k2 >= 0.995 && cos_sim_k2_inj >= 0.995);
+        printf("{\"parityOk\":%s,\"cosineSimilarity\":%.6f,\"maxAbsDiff\":%.6f,"
+               "\"matformer640Cosine\":%.6f,\"matformer640MaxAbsDiff\":%.6f,"
+               "\"loopK2Cosine\":%.6f,\"loopK2MaxAbsDiff\":%.6f,"
+               "\"loopK2InjectCosine\":%.6f,\"loopK2InjectMaxAbsDiff\":%.6f}\n",
+               pok ? "true" : "false",
+               cos_sim, max_abs_diff, cos_sim_640, max_abs_diff_640,
+               cos_sim_k2, max_abs_diff_k2, cos_sim_k2_inj, max_abs_diff_k2_inj);
         free(tok); free(doc); free(cnd); free(pos); free(z_met); free(z_cpu);
-        return (cos_sim >= 0.995 && cos_sim_640 >= 0.995) ? 0 : 1;
+        return pok ? 0 : 1;
     }
 
     double lat_512[200], gpu_512[200], lat_2k[200], gpu_2k[200], lat_c[15];
@@ -2433,6 +2546,8 @@ int main(int argc, char **argv) {
     int bench_speed                 = 0;
     int check_par                   = 0;
     int ffn_dim_cli                 = 1280;
+    int k_loop_cli                  = 1;
+    int auto_loop_cli               = 0;
     const char *probe_arg           = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -2446,6 +2561,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ffn-dim") == 0 && i + 1 < argc) ffn_dim_cli = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--k-loop") == 0 && i + 1 < argc) k_loop_cli = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--auto-loop-escalate") == 0) auto_loop_cli = 1;
         else if (strcmp(argv[i], "--cpu") == 0) force_cpu = 1;
         else if (strcmp(argv[i], "--bench-latency") == 0) bench_lat = 1;
         else if (strcmp(argv[i], "--bench-max-speed") == 0) bench_speed = 1;
@@ -2466,6 +2583,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (ffn_dim_cli == 640 || ffn_dim_cli == 1280) m.default_ffn_dim = ffn_dim_cli;
+    if (k_loop_cli == 1 || k_loop_cli == 2) m.default_k_loop = k_loop_cli;
+    if (auto_loop_cli) m.auto_loop_escalate = 1;
 
     ZgCartridgeBank *cart_bank = (ZgCartridgeBank *)calloc(1, sizeof(ZgCartridgeBank));
     if (cart_bank) {

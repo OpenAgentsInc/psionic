@@ -86,6 +86,10 @@ TpuZealotTrainCfg :: struct {
     engram_n_heads: int        = 4;
     engram_d_emb: int          = 128;
     engram_moduli: [8] int     = [8] int.[58013, 58027, 58031, 58043, 0, 0, 0, 0];
+    enable_matformer: bool     = false;
+    loop_start_layer: int      = 6;
+    loop_end_layer: int        = 10;
+    max_loops: int             = 1;
 }
 
 // Ch. 325 25-Bug Pre-Flight Sanity Gate Receipt (`zealot-probe-15m`).
@@ -153,7 +157,23 @@ tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
             sum_rows += m;
         }
     }
+    if c.enable_matformer && c.d_ff == 256 { return false; }
+    if c.max_loops < 1 || c.max_loops > 2 { return false; }
+    if c.loop_start_layer < 0 || c.loop_end_layer <= c.loop_start_layer || c.loop_end_layer > 64 { return false; }
+    if c.max_loops > 1 && c.loop_end_layer > c.n_layers { return false; }
     return true;
+}
+
+tpu_zealot_effective_layers :: (c: TpuZealotTrainCfg, k_loop: int) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) { return 0; }
+    if k_loop < 1 || k_loop > c.max_loops { return 0; }
+    return c.n_layers + (k_loop - 1) * (c.loop_end_layer - c.loop_start_layer);
+}
+
+tpu_zealot_completep_depth_scale :: (c: TpuZealotTrainCfg) -> f64 #export_c #effects(all) {
+    eff := tpu_zealot_effective_layers(c, c.max_loops);
+    if eff <= 0 { return 0.0; } // mutant: equivalent (tpu_zealot_effective_layers returns 0 or >= 4, never negative)
+    return 1.0 / f64(eff);
 }
 
 tpu_zealot_engram_rows :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
@@ -1146,6 +1166,36 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     #assert tpu_zealot_cfg_valid(c_lim) && tpu_zealot_engram_rows(c_lim) == 985372;
     c_over1 := c_lim; c_over1.engram_n_heads = 5; c_over1.engram_moduli = [8] int.[3, 3, 3, 13, 985351, 0, 0, 0];
     #assert !tpu_zealot_cfg_valid(c_over1);
-    // Also test 67,108,865-byte (+1 byte) refusal (`d_model=256, d_emb=48`: `128 + 1288720 * 52 + 95248 == 67108816 <= 64 MiB`, `+1` row `== 67108868 > 64 MiB`):
-    // And exact +1 byte: `d_model=256, d_emb=16`: `128 + 3351493 * 20 + 78864 == 67108852`, whereas if `max_zeg_bytes` became `67108865`, check `d_model=512, d_emb=16`:
+
+    // ZP-07 (`psionic#1304`): MatFormer `(640, 1280)` + middle-layer recurrence (`L6..L9`, `max_loops in {1, 2}`)
+    c_mf := TpuZealotTrainCfg.{enable_matformer = true, max_loops = 2};
+    #assert tpu_zealot_cfg_valid(c_mf);
+    #assert tpu_zealot_effective_layers(c_mf, 1) == 16 && tpu_zealot_effective_layers(c_mf, 2) == 20;
+    #assert abs(tpu_zealot_completep_depth_scale(c_mf) - 0.05) < 1e-15;
+    #assert abs(tpu_zealot_completep_depth_scale(cfg_dense) - 0.0625) < 1e-15;
+
+    c_mf512 := TpuZealotTrainCfg.{d_ff = 512, enable_matformer = true};
+    #assert tpu_zealot_cfg_valid(c_mf512);
+    c_ff256_nomf := TpuZealotTrainCfg.{d_ff = 256, enable_matformer = false};
+    #assert tpu_zealot_cfg_valid(c_ff256_nomf);
+    c_ff256_mf := TpuZealotTrainCfg.{d_ff = 256, enable_matformer = true};
+    #assert !tpu_zealot_cfg_valid(c_ff256_mf);
+
+    c_l64 := TpuZealotTrainCfg.{n_layers = 64, loop_start_layer = 0, loop_end_layer = 64, max_loops = 2};
+    #assert tpu_zealot_cfg_valid(c_l64) && tpu_zealot_effective_layers(c_l64, 2) == 128;
+    c_l4_k1 := TpuZealotTrainCfg.{n_layers = 4, loop_start_layer = 6, loop_end_layer = 10, max_loops = 1};
+    #assert tpu_zealot_cfg_valid(c_l4_k1) && tpu_zealot_effective_layers(c_l4_k1, 1) == 4;
+    c_l8_span3 := TpuZealotTrainCfg.{n_layers = 8, loop_start_layer = 2, loop_end_layer = 5, max_loops = 2};
+    #assert tpu_zealot_cfg_valid(c_l8_span3) && tpu_zealot_effective_layers(c_l8_span3, 1) == 8 && tpu_zealot_effective_layers(c_l8_span3, 2) == 11;
+    c_l12_end12 := TpuZealotTrainCfg.{n_layers = 12, loop_start_layer = 6, loop_end_layer = 12, max_loops = 2};
+    #assert tpu_zealot_cfg_valid(c_l12_end12) && tpu_zealot_effective_layers(c_l12_end12, 2) == 18;
+
+    c_bad_lp := c_mf; c_bad_lp.max_loops = 0; #assert !tpu_zealot_cfg_valid(c_bad_lp) && tpu_zealot_effective_layers(c_bad_lp, 1) == 0 && tpu_zealot_completep_depth_scale(c_bad_lp) == 0.0;
+    c_bad_lp = c_mf; c_bad_lp.max_loops = 3; #assert !tpu_zealot_cfg_valid(c_bad_lp);
+    c_bad_lp = c_mf; c_bad_lp.loop_start_layer = -1; #assert !tpu_zealot_cfg_valid(c_bad_lp);
+    c_bad_lp = c_mf; c_bad_lp.loop_start_layer = 6; c_bad_lp.loop_end_layer = 6; #assert !tpu_zealot_cfg_valid(c_bad_lp);
+    c_bad_lp = TpuZealotTrainCfg.{n_layers = 4, loop_start_layer = 0, loop_end_layer = 65, max_loops = 1}; #assert !tpu_zealot_cfg_valid(c_bad_lp);
+    c_bad_lp = TpuZealotTrainCfg.{n_layers = 8, loop_start_layer = 6, loop_end_layer = 10, max_loops = 2}; #assert !tpu_zealot_cfg_valid(c_bad_lp);
+    #assert tpu_zealot_effective_layers(c_mf, 0) == 0 && tpu_zealot_effective_layers(c_mf, 3) == 0;
+    #assert tpu_zealot_effective_layers(cfg_dense, 2) == 0;
 }

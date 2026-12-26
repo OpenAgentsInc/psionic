@@ -183,7 +183,7 @@ static inline double zed_score_mlm_positions(
 /* Single-sequence exact CPU `f32` forward pass for `zealot-base-96m` (`@psionic_zealot_eval_step` 1:1):
    `QK-RMSNorm`, adjacent-pair 1D `RoPE`, `x0` value skip, `cu_seqlens` + `3:1` local/global mask,
    per-head Sigmoid Attention Output Gate, and `SwiGLU` FFN -> `x_fin [S, D]`. */
-static inline void zed_cpu_forward_seq(
+static inline void zed_cpu_forward_seq_tier(
     const coax_t_TpuZealotTrainCfg &cfg,
     const float *w_tr,
     const float *w_hd,
@@ -193,11 +193,14 @@ static inline void zed_cpu_forward_seq(
     int64_t S,
     int64_t window,
     int64_t rope_theta,
+    int64_t eval_ff_width,
+    int64_t eval_k_loop,
     float *x_fin_out
 ) {
     const int64_t V = cfg.vocab_size, D = cfg.d_model, L = cfg.n_layers;
     const int64_t H = cfg.n_heads, HKV = cfg.n_kv_heads, HD = cfg.d_head;
     const int64_t KVD = HKV * HD, F = cfg.d_ff, HALF = HD / 2;
+    const int64_t F_use = (eval_ff_width > 0 && eval_ff_width <= F) ? eval_ff_width : F;
     const int64_t G = H / HKV;
     const int64_t PL = tpu_zealot_layer_param_count(cfg);
     const float *w_emb  = w_hd;
@@ -236,6 +239,7 @@ static inline void zed_cpu_forward_seq(
         }
     }
 
+    std::vector<float> x_emb = x_cur;
     std::vector<float> hn((size_t)(S_act * D));
     std::vector<float> q_buf((size_t)(S_act * D));
     std::vector<float> k_buf((size_t)(S_act * KVD));
@@ -248,7 +252,26 @@ static inline void zed_cpu_forward_seq(
     std::vector<float> x_mid((size_t)D), ff_n((size_t)D), ff_act((size_t)F);
     const float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
 
-    for (int64_t l = 0; l < L; l++) {
+    const int64_t L_s = cfg.loop_start_layer, L_e = cfg.loop_end_layer;
+    const bool use_k2 = (eval_k_loop == 2 && cfg.max_loops >= 2 && L_s >= 0 && L_e > L_s && L_e <= L);
+    std::vector<int64_t> l_sched;
+    std::vector<uint8_t> l_inject;
+    for (int64_t l = 0; l < (use_k2 ? L_e : L); l++) { l_sched.push_back(l); l_inject.push_back(0); }
+    if (use_k2) {
+        for (int64_t l = L_s; l < L_e; l++) { l_sched.push_back(l); l_inject.push_back(l == L_s ? 1 : 0); }
+        for (int64_t l = L_e; l < L; l++)   { l_sched.push_back(l); l_inject.push_back(0); }
+    }
+    const float loop_inj_scale = use_k2
+        ? (w_tr[(size_t)(L_s * PL + 2 * D + 2 * HD + 1)] / (float)(L + (L_e - L_s)))
+        : 0.0f;
+
+    for (size_t step_i = 0; step_i < l_sched.size(); step_i++) {
+        const int64_t l = l_sched[step_i];
+        if (l_inject[step_i]) {
+            for (size_t idx = 0; idx < x_cur.size(); idx++) {
+                x_cur[idx] += loop_inj_scale * x_emb[idx];
+            }
+        }
         const float *wl = w_tr + (size_t)(l * PL);
         int64_t o = 0;
         const float *rms_a = wl + o; o += D;
@@ -378,7 +401,7 @@ static inline void zed_cpu_forward_seq(
                 x_mid[(size_t)r] = xi[r] + ao;
             }
             zed_rmsnorm_f32(x_mid.data(), rms_f, D, ff_n.data());
-            for (int64_t f = 0; f < F; f++) {
+            for (int64_t f = 0; f < F_use; f++) {
                 const float *wfgr = wfg + (size_t)(f * D);
                 const float *wfur = wfu + (size_t)(f * D);
                 float ag = 0.0f, au = 0.0f;
@@ -393,7 +416,7 @@ static inline void zed_cpu_forward_seq(
             for (int64_t r = 0; r < D; r++) {
                 const float *wfdr = wfd + (size_t)(r * F);
                 float ad = 0.0f;
-                for (int64_t f = 0; f < F; f++) ad += wfdr[f] * ff_act[(size_t)f];
+                for (int64_t f = 0; f < F_use; f++) ad += wfdr[f] * ff_act[(size_t)f];
                 xo[r] = x_mid[(size_t)r] + ad;
             }
         }
@@ -401,7 +424,7 @@ static inline void zed_cpu_forward_seq(
 
         /* ZP-06 (`psionic#1303`): Layer-2 prime-hashed `(2, 3)`-gram Engram conditional memory fusion
            (`@zealot_engram_l2_fwd` 1:1, clamping `t-1`/`t-2` across `doc_id` and `<|cand|>` boundaries). */
-        if (cfg.enable_engram_layer2 && l == 2) {
+        if (cfg.enable_engram_layer2 && l == 2 && step_i == 2) {
             const int64_t K_eng = cfg.engram_n_heads;
             const int64_t E_eng = cfg.engram_d_emb;
             const int64_t R_eng = tpu_zealot_engram_rows(cfg);
@@ -472,6 +495,21 @@ static inline void zed_cpu_forward_seq(
     if (S_act < S) {
         memset(x_fin_out + (size_t)(S_act * D), 0, (size_t)((S - S_act) * D) * sizeof(float));
     }
+}
+
+static inline void zed_cpu_forward_seq(
+    const coax_t_TpuZealotTrainCfg &cfg,
+    const float *w_tr,
+    const float *w_hd,
+    const int32_t *tok,
+    const int32_t *doc,
+    const int32_t *pos,
+    int64_t S,
+    int64_t window,
+    int64_t rope_theta,
+    float *x_fin_out
+) {
+    zed_cpu_forward_seq_tier(cfg, w_tr, w_hd, tok, doc, pos, S, window, rope_theta, cfg.d_ff, 1, x_fin_out);
 }
 
 /* Aggregate `K >= 1` checkpoint `ZedShardEvalVector` evaluations into `#authority`

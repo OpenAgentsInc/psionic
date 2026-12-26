@@ -1079,6 +1079,10 @@ int main(int argc, char **argv) {
         else if (a == "--warmup-steps") warmup_steps = atoll(next().c_str());
         else if (a == "--peak-lr-muon") peak_lr_muon = atof(next().c_str());
         else if (a == "--peak-lr-adam") peak_lr_adam = atof(next().c_str());
+        else if (a == "--enable-matformer") cfg.enable_matformer = true;
+        else if (a == "--max-loops") cfg.max_loops = atoll(next().c_str());
+        else if (a == "--loop-start-layer") cfg.loop_start_layer = atoll(next().c_str());
+        else if (a == "--loop-end-layer") cfg.loop_end_layer = atoll(next().c_str());
     }
 
     if (self_test) {
@@ -1155,6 +1159,36 @@ int main(int argc, char **argv) {
             if (!dsess.download_weights(dst_st)) return 1;
             dsess.destroy_state();
             pt_executable_destroy(ex);
+
+            /* ZP-07 Mock-PJRT Distill+QAT Check (`enable_matformer = true`, `max_loops = 2`, `0` hot-loop allocs) */
+            coax_t_TpuZealotDistillCfg z7d = pcfg;
+            z7d.enable_matformer = true;
+            z7d.max_loops = 2;
+            coax_t_ZealotEmitResult z7er = tpu_zealot_emit_distill_qat_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, z7d);
+            if (z7er.status != COAX_ZealotEmitStatus_ok) return 1;
+            PtExecutable z7ex = NULL;
+            if (pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)z7er.written, 4, NULL, &z7ex, NULL, NULL) != PT_OK) return 1;
+            TpuDistillSession z7sess;
+            z7sess.cfg = z7d; z7sess.ndev = 4; z7sess.step_exec = z7ex;
+            if (!z7sess.upload_state(dst_st)) return 1;
+            if (!z7sess.stage_slot_async(0, cb, hp)) return 1;
+            z7sess.await_slot_h2d(0);
+            uint64_t za0 = pt_replicated_alloc_count(), zd0 = pt_replicated_destroy_count();
+            for (int64_t s = 0; s < 4; s++) {
+                int c_sl = (int)(s & 1), n_sl = (int)((s + 1) & 1);
+                if (!z7sess.launch_slot_async(c_sl, (int)(700 + s))) return 1;
+                if (s + 1 < 4) {
+                    make_db(s + 1, nb);
+                    if (!z7sess.stage_slot_async(n_sl, nb, hp)) return 1;
+                    z7sess.await_slot_h2d(n_sl);
+                    cb.swap(nb);
+                }
+                float met[4] = {};
+                if (!z7sess.await_slot_exec(c_sl, met)) return 1;
+                if (s >= 1 && (pt_replicated_alloc_count() != za0 || pt_replicated_destroy_count() != zd0)) return 1;
+            }
+            z7sess.destroy_state();
+            pt_executable_destroy(z7ex);
 
             uint8_t k32[32] = {}; char khex[65] = {};
             if (pt_compute_exec_cache_key((const char *)mlir.data(), (size_t)per.written, 4, k32, khex) == PT_OK) {

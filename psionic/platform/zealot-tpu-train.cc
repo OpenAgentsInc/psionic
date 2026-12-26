@@ -1298,9 +1298,11 @@ static void init_zealot_stiefel_kosson(const coax_t_TpuZealotTrainCfg &cfg, uint
     /* 2. Kosson Rotational Equilibrium `omega* = 0.2 * sqrt(lr / (2 * wd)) = 0.2` on input projections,
           and CompleteP `1 / (L * sqrt(fan_in))` on residual branch projections (`w_o`, `w_ff_down`)!
           Parallelized deterministically across all `L` layers with per-layer SplitMix64 stream keys. */
+    double depth_sc   = tpu_zealot_completep_depth_scale(cfg);
+    if (depth_sc <= 0.0) depth_sc = 1.0 / (double)L;
     double rms_in     = 1.0 / sqrt((double)D);
-    double rms_wo     = 1.0 / ((double)L * sqrt((double)D));
-    double rms_ffdown = 1.0 / ((double)L * sqrt((double)F));
+    double rms_wo     = depth_sc / sqrt((double)D);
+    double rms_ffdown = depth_sc / sqrt((double)(cfg.enable_matformer ? (F / 2) : F));
 
     std::vector<std::thread> init_workers;
     init_workers.reserve((size_t)L);
@@ -1315,7 +1317,7 @@ static void init_zealot_stiefel_kosson(const coax_t_TpuZealotTrainCfg &cfg, uint
             for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_q */
             for (int64_t i = 0; i < HD; i++) wl[o++] = 1.0f; /* rms_k */
             wl[o++] = 0.1f;                                  /* x0_alpha */
-            wl[o++] = 0.0f;                                  /* pad */
+            wl[o++] = 0.0f;                                  /* alpha_loop (zero-init at l == loop_start_layer) */
 
             /* Per-Head Stiefel init on every [HD, D] Q/K/V head slice! */
             for (int64_t h = 0; h < H + 2 * HKV; h++) {
@@ -1324,9 +1326,27 @@ static void init_zealot_stiefel_kosson(const coax_t_TpuZealotTrainCfg &cfg, uint
             }
             stiefel_init_matrix(wl + o, D, D, rms_wo, &l_rng, x64, y64, a64, b64);     o += D * D;
             stiefel_init_matrix(wl + o, H, D, rms_in, &l_rng, x64, y64, a64, b64);     o += H * D;
-            stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
-            stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
-            stiefel_init_matrix(wl + o, D, F, rms_ffdown, &l_rng, x64, y64, a64, b64); o += D * F;
+            if (cfg.enable_matformer) {
+                const int64_t FH = F / 2;
+                stiefel_init_matrix(wl + o,          FH, D, rms_in, &l_rng, x64, y64, a64, b64);
+                stiefel_init_matrix(wl + o + FH * D, FH, D, rms_in, &l_rng, x64, y64, a64, b64);
+                o += F * D;
+                stiefel_init_matrix(wl + o,          FH, D, rms_in, &l_rng, x64, y64, a64, b64);
+                stiefel_init_matrix(wl + o + FH * D, FH, D, rms_in, &l_rng, x64, y64, a64, b64);
+                o += F * D;
+                std::vector<float> fd0((size_t)(D * FH)), fd1((size_t)(D * FH));
+                stiefel_init_matrix(fd0.data(), D, FH, rms_ffdown, &l_rng, x64, y64, a64, b64);
+                stiefel_init_matrix(fd1.data(), D, FH, rms_ffdown, &l_rng, x64, y64, a64, b64);
+                for (int64_t r = 0; r < D; r++) {
+                    memcpy(wl + o + r * F,      fd0.data() + r * FH, (size_t)FH * sizeof(float));
+                    memcpy(wl + o + r * F + FH, fd1.data() + r * FH, (size_t)FH * sizeof(float));
+                }
+                o += D * F;
+            } else {
+                stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
+                stiefel_init_matrix(wl + o, F, D, rms_in, &l_rng, x64, y64, a64, b64);     o += F * D;
+                stiefel_init_matrix(wl + o, D, F, rms_ffdown, &l_rng, x64, y64, a64, b64); o += D * F;
+            }
         });
     }
     for (auto &th : init_workers) th.join();
@@ -3477,6 +3497,69 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             pt_executable_destroy(eex);
         }
 
+        /* ZP-07 Mock-PJRT Session Check (`enable_matformer = true`, `max_loops = 2`, `d_ff = 512`):
+           14-arg dual-slice `(256, 512)` self-distillation + looped middle recurrence + split Dion3 (`0` hot-loop allocs)! */
+        {
+            coax_t_TpuZealotTrainCfg z7cfg = pcfg;
+            z7cfg.d_ff = 512;
+            z7cfg.n_layers = 4;
+            z7cfg.enable_matformer = true;
+            z7cfg.loop_start_layer = 1;
+            z7cfg.loop_end_layer   = 3;
+            z7cfg.max_loops        = 2;
+            if (!tpu_zealot_cfg_valid(z7cfg)) { fprintf(stderr, "FAIL: ZP-07 z7cfg invalid\n"); return 1; }
+            std::vector<uint8_t> mlir_z7(524288);
+            coax_t_ZealotEmitResult z7er = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir_z7.data(), (int64_t)mlir_z7.size()}, z7cfg);
+            if (z7er.status != COAX_ZealotEmitStatus_ok) { fprintf(stderr, "FAIL: ZP-07 emit failed\n"); return 1; }
+            PtExecutable z7ex = NULL;
+            if (pt_compile_or_load_cached_pmap((const char *)mlir_z7.data(), (size_t)z7er.written, (int)z7cfg.num_replicas, NULL, &z7ex, NULL, NULL) != PT_OK) {
+                fprintf(stderr, "FAIL: ZP-07 mock compile failed: %s\n", pt_log());
+                return 1;
+            }
+            HostModelState st_z7;
+            init_zealot_stiefel_kosson(z7cfg, 107ULL, st_z7);
+            TpuTrainSession s_z7;
+            s_z7.cfg = z7cfg;
+            s_z7.step_exec = z7ex;
+            if (!s_z7.upload_state(st_z7)) return 1;
+            std::vector<ReplicaBatch> zb0, zb1;
+            make_step_batches(0, s_z7.ndev, zb0);
+            float hp_z0[8] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)z7cfg.rope_theta, 0.0f, 100.0f};
+            if (!s_z7.stage_batches_async(0, zb0) || !s_z7.stage_hp_async(0, hp_z0)) return 1;
+            s_z7.await_slot_h2d(0);
+            uint64_t za0 = pt_replicated_alloc_count(), zd0 = pt_replicated_destroy_count();
+            for (int64_t s = 0; s < 4; s++) {
+                int c_sl = (int)(s & 1), n_sl = (int)((s + 1) & 1);
+                if (!s_z7.launch_slot_async(c_sl, (int)(800 + s))) return 1;
+                if (s + 1 < 4) {
+                    make_step_batches(s + 1, s_z7.ndev, zb1);
+                    if (!s_z7.stage_batches_async(n_sl, zb1) || !s_z7.stage_hp_async(n_sl, hp_z0)) return 1;
+                    s_z7.await_slot_h2d(n_sl);
+                    zb0.swap(zb1);
+                }
+                float met[4] = {};
+                if (!s_z7.await_slot_exec(c_sl, met)) return 1;
+                if (s >= 1 && !TpuTrainSession::verify_zero_hot_allocs(za0, zd0, s)) return 1;
+            }
+            /* Verify CPU tier evaluator on `[256, k=1]`, `[512, k=1]`, and `[512, k=2]` */
+            st_z7.w_tr[(size_t)(z7cfg.loop_start_layer * st_z7.PL + 2 * z7cfg.d_model + 2 * z7cfg.d_head + 1)] = 0.25f;
+            std::vector<float> o_half((size_t)(z7cfg.seq_len * z7cfg.d_model)), o_k1((size_t)(z7cfg.seq_len * z7cfg.d_model)), o_k2((size_t)(z7cfg.seq_len * z7cfg.d_model));
+            zed_cpu_forward_seq_tier(z7cfg, st_z7.w_tr.data(), st_z7.w_hd.data(), zb0[0].tokens.data(), zb0[0].docs.data(), zb0[0].pos.data(), z7cfg.seq_len, z7cfg.window, z7cfg.rope_theta, 256, 1, o_half.data());
+            zed_cpu_forward_seq_tier(z7cfg, st_z7.w_tr.data(), st_z7.w_hd.data(), zb0[0].tokens.data(), zb0[0].docs.data(), zb0[0].pos.data(), z7cfg.seq_len, z7cfg.window, z7cfg.rope_theta, 512, 1, o_k1.data());
+            zed_cpu_forward_seq_tier(z7cfg, st_z7.w_tr.data(), st_z7.w_hd.data(), zb0[0].tokens.data(), zb0[0].docs.data(), zb0[0].pos.data(), z7cfg.seq_len, z7cfg.window, z7cfg.rope_theta, 512, 2, o_k2.data());
+            double d_hk = 0.0, d_k12 = 0.0;
+            for (size_t i = 0; i < o_k1.size(); i++) {
+                d_hk  = std::max(d_hk,  fabs((double)o_half[i] - (double)o_k1[i]));
+                d_k12 = std::max(d_k12, fabs((double)o_k2[i]   - (double)o_k1[i]));
+            }
+            if (!(d_hk > 1.0e-5 && d_k12 > 1.0e-5 && std::isfinite(d_hk) && std::isfinite(d_k12))) {
+                fprintf(stderr, "FAIL: ZP-07 tier eval delta check failed (d_hk=%e d_k12=%e)\n", d_hk, d_k12);
+                return 1;
+            }
+            s_z7.destroy_state();
+            pt_executable_destroy(z7ex);
+        }
+
         pt_executable_destroy(pex);
         pt_executable_destroy(ex);
         pt_close();
@@ -3817,6 +3900,10 @@ int main(int argc, char **argv) {
         else if (a == "--log-every") log_every = atoll(next().c_str());
         else if (a == "--peak-lr-muon") peak_lr_muon = atof(next().c_str());
         else if (a == "--peak-lr-adam") peak_lr_adam = atof(next().c_str());
+        else if (a == "--enable-matformer") cfg.enable_matformer = true;
+        else if (a == "--max-loops") cfg.max_loops = atoll(next().c_str());
+        else if (a == "--loop-start-layer") cfg.loop_start_layer = atoll(next().c_str());
+        else if (a == "--loop-end-layer") cfg.loop_end_layer = atoll(next().c_str());
         else if (a == "--enable-engram-layer2") cfg.enable_engram_layer2 = true;
         else if (a == "--engram-heads") cfg.engram_n_heads = atoll(next().c_str());
         else if (a == "--engram-d-emb") cfg.engram_d_emb = atoll(next().c_str());

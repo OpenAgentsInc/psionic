@@ -657,6 +657,9 @@ FE_ZEALOT_D_FF           :: 1280;
 FE_ZEALOT_STAGE1_WINDOW  :: 256;
 FE_ZEALOT_STAGE2_WINDOW  :: 512;
 FE_ZEALOT_MAX_BYTES_DISK :: 100000000;
+FE_ZEALOT_LOOP_START_DEFAULT :: 6;
+FE_ZEALOT_LOOP_END_DEFAULT   :: 10;
+FE_ZEALOT_MAX_LOOPS_LIMIT    :: 2;
 FE_ZEALOT_COREML_BUCKETS :: [5] int.[256, 512, 1024, 2048, 4096];
 
 FeZealotEngine :: enum u8 {
@@ -672,16 +675,19 @@ FeZealotChoice :: struct {
 }
 
 FeZealotSpec :: struct {
-    vocab_size: int = FE_ZEALOT_VOCAB;
-    d_model: int    = FE_ZEALOT_D_MODEL;
-    n_layers: int   = FE_ZEALOT_LAYERS;
-    n_heads: int    = FE_ZEALOT_HEADS;
-    n_kv_heads: int = FE_ZEALOT_KV_HEADS;
-    d_head: int     = FE_ZEALOT_D_HEAD;
-    d_ff: int       = FE_ZEALOT_D_FF;
-    window: int     = FE_ZEALOT_STAGE1_WINDOW;
-    rope_theta: f64 = 10000.0;
-    eps: f64        = 0.000001;
+    vocab_size: int       = FE_ZEALOT_VOCAB;
+    d_model: int          = FE_ZEALOT_D_MODEL;
+    n_layers: int         = FE_ZEALOT_LAYERS;
+    n_heads: int          = FE_ZEALOT_HEADS;
+    n_kv_heads: int       = FE_ZEALOT_KV_HEADS;
+    d_head: int           = FE_ZEALOT_D_HEAD;
+    d_ff: int             = FE_ZEALOT_D_FF;
+    window: int           = FE_ZEALOT_STAGE1_WINDOW;
+    rope_theta: f64       = 10000.0;
+    eps: f64              = 0.000001;
+    loop_start_layer: int = FE_ZEALOT_LOOP_START_DEFAULT;
+    loop_end_layer: int   = FE_ZEALOT_LOOP_END_DEFAULT;
+    max_loops: int        = 1;
 }
 
 fe_zealot_spec_valid :: (s: FeZealotSpec) -> bool #export_c #effects(all) {
@@ -695,6 +701,9 @@ fe_zealot_spec_valid :: (s: FeZealotSpec) -> bool #export_c #effects(all) {
     if s.window < 1 || s.window > 8192 { return false; }
     if !(s.rope_theta >= 100.0 && s.rope_theta <= 1000000.0) { return false; }
     if !(s.eps >= 1e-12 && s.eps <= 0.01) { return false; }
+    if s.max_loops < 1 || s.max_loops > FE_ZEALOT_MAX_LOOPS_LIMIT { return false; }
+    if s.loop_start_layer < 0 || s.loop_end_layer <= s.loop_start_layer || s.loop_end_layer > 64 { return false; }
+    if s.max_loops == FE_ZEALOT_MAX_LOOPS_LIMIT && s.loop_end_layer > s.n_layers { return false; }
     return true;
 }
 
@@ -1689,4 +1698,150 @@ fe_zealot_block_forward_matformer :: (
     #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[0..<255], wfu[..], wfd[..], out_s8b[..]) == FeStatus.storage;
     #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[0..<255], wfd[..], out_s8b[..]) == FeStatus.storage;
     #assert fe_zealot_block_forward_matformer(mspec, 8, 0, x_in[..], x0[..], docs[..], cands[..], rpos[..], rms_a[..], rms_q[..], rms_k[..], wq[..], wk[..], wv[..], wo[..], wg[..], 0.25, rms_f[..], wfg[..], wfu[..], wfd[0..<255], out_s8b[..]) == FeStatus.storage;
+}
+
+// ============================================================================
+// ZP-07 (`psionic#1304`): Weight-Tied Middle-Layer Recurrence (`L6..L9`, `0 B` Disk)
+// & Dynamic Test-Time Compute Routing (`[640,k=1]`, `[1280,k=1]`, `[1280,k=2]`)
+// ============================================================================
+
+FeZealotComputeTier :: struct {
+    ffn_slice_width: int;
+    k_loop: int;
+    valid: bool;
+}
+
+fe_zealot_effective_layers :: (s: FeZealotSpec, k_loop: int) -> int #export_c #effects(all) {
+    if !fe_zealot_spec_valid(s) || k_loop < 1 || k_loop > s.max_loops { return 0; }
+    span := s.loop_end_layer - s.loop_start_layer;
+    return s.n_layers + (k_loop - 1) * span;
+}
+
+fe_zealot_completep_depth_scale :: (s: FeZealotSpec) -> f64 #export_c #effects(all) {
+    eff := fe_zealot_effective_layers(s, s.max_loops);
+    if eff <= 0 { return 0.0; } // mutant: equivalent (fe_zealot_effective_layers returns 0 or >= 1, never negative)
+    return 1.0 / f64(eff);
+}
+
+fe_zealot_loop_inject :: (
+    h_cur: [] const f64,
+    x0_emb: [] const f64,
+    alpha_loop: f64,
+    depth_scale: f64,
+    h_out: [] f64
+) -> FeStatus #export_c #effects(all) {
+    n := h_cur.count;
+    if n < 1 || x0_emb.count != n || h_out.count != n { return FeStatus.storage; }
+    if !(abs(alpha_loop) <= 1000000.0) || !(depth_scale >= 0.0 && depth_scale <= 1.0) {
+        return FeStatus.number;
+    }
+    gate := alpha_loop * depth_scale;
+    for i: 0..<n {
+        hv := h_cur[i];
+        xv := x0_emb[i];
+        if !(abs(hv) <= 1000000.0) || !(abs(xv) <= 1000000.0) { return FeStatus.number; }
+        h_out[i] = hv + gate * xv;
+    }
+    return FeStatus.ok;
+}
+
+fe_zealot_route_compute_tier :: (
+    full_spec: FeZealotSpec,
+    is_obvious_readonly: bool,
+    k1_conformal_margin: f64,
+    uncertain_band_halfwidth: f64
+) -> FeZealotComputeTier #export_c #effects(all) {
+    bad: FeZealotComputeTier;
+    if (full_spec.d_ff % 2) != 0 { return bad; }
+    half_spec := fe_zealot_slice_spec(full_spec, full_spec.d_ff / 2);
+    if !fe_zealot_spec_valid(half_spec) { return bad; }
+    if !(abs(k1_conformal_margin) <= 1000000.0) ||
+       !(uncertain_band_halfwidth >= 0.0 && uncertain_band_halfwidth <= 1.0) {
+        return bad;
+    }
+    if abs(k1_conformal_margin) <= uncertain_band_halfwidth {
+        return FeZealotComputeTier.{
+            ffn_slice_width = full_spec.d_ff,
+            k_loop          = full_spec.max_loops,
+            valid           = true
+        };
+    }
+    if is_obvious_readonly {
+        return FeZealotComputeTier.{
+            ffn_slice_width = half_spec.d_ff,
+            k_loop          = 1,
+            valid           = true
+        };
+    }
+    return FeZealotComputeTier.{
+        ffn_slice_width = full_spec.d_ff,
+        k_loop          = 1,
+        valid           = true
+    };
+}
+
+#test "ZP-07: middle-layer recurrence (L6..L9, k_loop in {1,2}, 0 B extra disk), CompleteP depth scale, loop injection, and 3-tier compute router" {
+    s96 := FeZealotSpec.{max_loops = 2};
+    #assert fe_zealot_spec_valid(s96);
+    #assert s96.loop_start_layer == 6 && s96.loop_end_layer == 10 && s96.max_loops == 2;
+    #assert fe_zealot_effective_layers(s96, 1) == 16 && fe_zealot_effective_layers(s96, 2) == 20;
+    #assert abs(fe_zealot_completep_depth_scale(s96) - 0.05) < 1e-15;
+    #assert abs(fe_zealot_completep_depth_scale(FeZealotSpec.{max_loops = 1}) - 0.0625) < 1e-15;
+
+    // 0 B extra disk weights: ZTR1 and FeZealotQ8 byte sizes are bit-identically unchanged!
+    #assert fe_zealot_trunk_q8_bytes(s96) == 95088640 && fe_zealot_trunk_q8_bytes(s96) <= 96500000;
+    #assert fe_zealot_q8_bytes(s96, 32) == 95186880 && fe_zealot_q8_bytes(s96, 32) <= 96500000;
+    s640_loop := fe_zealot_slice_spec(s96, 640);
+    #assert fe_zealot_spec_valid(s640_loop) && s640_loop.max_loops == 2 && fe_zealot_effective_layers(s640_loop, 2) == 20;
+
+    // Boundary & refusal coverage on loop_start_layer, loop_end_layer, max_loops, and effective_layers
+    #assert fe_zealot_spec_valid(FeZealotSpec.{n_layers = 64, loop_start_layer = 0, loop_end_layer = 64, max_loops = 2});
+    #assert fe_zealot_spec_valid(FeZealotSpec.{n_layers = 10, loop_start_layer = 6, loop_end_layer = 10, max_loops = 2});
+    #assert fe_zealot_spec_valid(FeZealotSpec.{n_layers = 4, loop_start_layer = 6, loop_end_layer = 10, max_loops = 1});
+    s_span3 := FeZealotSpec.{n_layers = 8, loop_start_layer = 2, loop_end_layer = 5, max_loops = 2};
+    #assert fe_zealot_effective_layers(s_span3, 1) == 8 && fe_zealot_effective_layers(s_span3, 2) == 11;
+    bad_specs := [6] FeZealotSpec.[
+        FeZealotSpec.{max_loops = 0},
+        FeZealotSpec.{max_loops = 3},
+        FeZealotSpec.{loop_start_layer = -1, max_loops = 2},
+        FeZealotSpec.{loop_start_layer = 6, loop_end_layer = 6, max_loops = 2},
+        FeZealotSpec.{n_layers = 64, loop_start_layer = 0, loop_end_layer = 65, max_loops = 1},
+        FeZealotSpec.{n_layers = 8, loop_start_layer = 6, loop_end_layer = 10, max_loops = 2}
+    ];
+    for si: 0..<6 { #assert !fe_zealot_spec_valid(bad_specs[si]); }
+    #assert fe_zealot_effective_layers(bad_specs[0], 1) == 0 && fe_zealot_completep_depth_scale(bad_specs[0]) == 0.0;
+    #assert fe_zealot_effective_layers(s96, 0) == 0 && fe_zealot_effective_layers(s96, 3) == 0 && fe_zealot_effective_layers(FeZealotSpec.{max_loops = 1}, 2) == 0;
+
+    // Loop residual injection `h_in^{(k)} = h^{(k)} + (alpha_loop * depth_scale) * x0_emb`
+    h_in := [4] f64.[1.0, -2.0, 0.5, 1000000.0]; x0_in := [4] f64.[4.0, 8.0, -10.0, -1000000.0]; h_out: [4] f64;
+    #assert fe_zealot_loop_inject(h_in[..], x0_in[..], 2.0, 0.05, h_out[..]) == FeStatus.ok;
+    #assert abs(h_out[0] - 1.4) < 1e-12 && abs(h_out[1] + 1.2) < 1e-12 && abs(h_out[2] + 0.5) < 1e-12 && abs(h_out[3] - 900000.0) < 1e-9;
+    #assert fe_zealot_loop_inject(h_in[..], x0_in[..], 0.0, 0.0, h_out[..]) == FeStatus.ok && h_out[0] == 1.0 && h_out[1] == -2.0;
+    #assert fe_zealot_loop_inject(h_in[..], x0_in[..], -1000000.0, 1.0, h_out[..]) == FeStatus.ok;
+    #assert fe_zealot_loop_inject(h_in[0..<1], x0_in[0..<1], 2.0, 0.05, h_out[0..<1]) == FeStatus.ok && abs(h_out[0] - 1.4) < 1e-12;
+    #assert fe_zealot_loop_inject(h_in[0..<0], x0_in[0..<0], 1.0, 0.05, h_out[0..<0]) == FeStatus.storage;
+    #assert fe_zealot_loop_inject(h_in[..], x0_in[0..<3], 1.0, 0.05, h_out[..]) == FeStatus.storage;
+    #assert fe_zealot_loop_inject(h_in[..], x0_in[..], 1.0, 0.05, h_out[0..<3]) == FeStatus.storage;
+    bad_al := [4] f64.[1000001.0, -1000001.0, 1.0, 1.0]; bad_ds := [4] f64.[0.05, 0.05, -0.001, 1.001];
+    for bi: 0..<4 { #assert fe_zealot_loop_inject(h_in[..], x0_in[..], bad_al[bi], bad_ds[bi], h_out[..]) == FeStatus.number; }
+    for sgn: 0..<2 {
+        v_bad := ifx sgn == 0 then 1000001.0 else -1000001.0;
+        hb := h_in; hb[2] = v_bad; xb := x0_in; xb[1] = v_bad;
+        #assert fe_zealot_loop_inject(hb[..], x0_in[..], 1.0, 0.05, h_out[..]) == FeStatus.number;
+        #assert fe_zealot_loop_inject(h_in[..], xb[..], 1.0, 0.05, h_out[..]) == FeStatus.number;
+    }
+
+    // Dynamic 3-tier test-time compute routing: `[640, k=1]`, `[1280, k=1]`, `[1280, k=2]`
+    ro_v := [7] bool.[true, false, true, false, false, true, false];
+    mg_v := [7] f64.[0.151, -0.151, 0.15, -0.15, 0.0, 1000000.0, -1000000.0];
+    bw_v := [7] f64.[0.15, 0.15, 0.15, 0.15, 0.0, 1.0, 1.0];
+    ew_v := [7] int.[640, 1280, 1280, 1280, 1280, 640, 1280];
+    ek_v := [7] int.[1, 1, 2, 2, 2, 1, 1];
+    for ri: 0..<7 {
+        tr := fe_zealot_route_compute_tier(s96, ro_v[ri], mg_v[ri], bw_v[ri]);
+        #assert tr.valid && tr.ffn_slice_width == ew_v[ri] && tr.k_loop == ek_v[ri];
+    }
+    #assert !fe_zealot_route_compute_tier(FeZealotSpec.{d_ff = 17}, true, 0.5, 0.1).valid;
+    #assert !fe_zealot_route_compute_tier(FeZealotSpec.{d_ff = 14}, true, 0.5, 0.1).valid;
+    for bi: 0..<4 { #assert !fe_zealot_route_compute_tier(s96, true, bad_al[bi], bad_ds[bi]).valid; }
 }
