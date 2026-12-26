@@ -6,11 +6,14 @@
 #define _POSIX_C_SOURCE 200809L
 #include "zealot-cartridge.h"
 #include <arm_neon.h>
+#include <dirent.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -665,7 +668,8 @@ static inline float32x4_t zb_silu_mul_f32x4(float32x4_t g, float32x4_t u) {
     return vmulq_f32(vmulq_f32(g, u), r);
 }
 
-/* Fused 2x16 ARM64 i8mm MatFormer SwiGLU over 128B-cacheline-disjoint `x_kblk` activations. */
+/* Strip-mined 6x16 + 4x16 ARM64 i8mm MatFormer SwiGLU over 128B-cacheline-disjoint `x_kblk` activations:
+   cuts `x_kblk` activation loads by 33% (`6` rows per pass vs `2`) and writes contiguous `vst1q_f32` vectors. */
 static void zb_tile_swiglu_2x16_kblk_i8mm(
     const int8_t * restrict wg_codes, const float * restrict wg_scales,
     const int8_t * restrict wu_codes, const float * restrict wu_scales,
@@ -673,56 +677,108 @@ static void zb_tile_swiglu_2x16_kblk_i8mm(
     const int8_t * restrict x_kblk, const float * restrict x_sc,
     float * restrict ff_act
 ) {
-    for (int r = r0; r < r1; r += 2) {
-        const int8_t *wg0 = wg_codes + (size_t)(r + 0) * ZB_D, *wg1 = wg_codes + (size_t)(r + 1) * ZB_D;
-        const int8_t *wu0 = wu_codes + (size_t)(r + 0) * ZB_D, *wu1 = wu_codes + (size_t)(r + 1) * ZB_D;
-        int32x4_t g0 = vdupq_n_s32(0), g1 = vdupq_n_s32(0), g2 = vdupq_n_s32(0), g3 = vdupq_n_s32(0);
-        int32x4_t g4 = vdupq_n_s32(0), g5 = vdupq_n_s32(0), g6 = vdupq_n_s32(0), g7 = vdupq_n_s32(0);
-        int32x4_t u0 = vdupq_n_s32(0), u1 = vdupq_n_s32(0), u2 = vdupq_n_s32(0), u3 = vdupq_n_s32(0);
-        int32x4_t u4 = vdupq_n_s32(0), u5 = vdupq_n_s32(0), u6 = vdupq_n_s32(0), u7 = vdupq_n_s32(0);
+    _Alignas(64) float g_tmp[16 * 6];
+    int r = r0;
+    for (; r + 6 <= r1; r += 6) {
+        zb_tile_gemm_6x16_kblk_i8mm(wg_codes, wg_scales, r, r + 6, ZB_D, ZB_D, x_kblk, x_sc, g_tmp, 6, -r);
+        const int8_t *wr0 = wu_codes + (size_t)(r + 0) * ZB_D, *wr1 = wu_codes + (size_t)(r + 1) * ZB_D;
+        const int8_t *wr2 = wu_codes + (size_t)(r + 2) * ZB_D, *wr3 = wu_codes + (size_t)(r + 3) * ZB_D;
+        const int8_t *wr4 = wu_codes + (size_t)(r + 4) * ZB_D, *wr5 = wu_codes + (size_t)(r + 5) * ZB_D;
+        int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+        int32x4_t c04 = vdupq_n_s32(0), c05 = vdupq_n_s32(0), c06 = vdupq_n_s32(0), c07 = vdupq_n_s32(0);
+        int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0), c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+        int32x4_t c14 = vdupq_n_s32(0), c15 = vdupq_n_s32(0), c16 = vdupq_n_s32(0), c17 = vdupq_n_s32(0);
+        int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0), c22 = vdupq_n_s32(0), c23 = vdupq_n_s32(0);
+        int32x4_t c24 = vdupq_n_s32(0), c25 = vdupq_n_s32(0), c26 = vdupq_n_s32(0), c27 = vdupq_n_s32(0);
         const int8_t *xb = x_kblk;
         for (int k = 0; k < ZB_D; k += 64, xb += 1024) {
             for (int sub = 0; sub < 4; sub++) {
                 int kk = k + sub * 16;
                 const int8_t *xp = xb + sub * 32;
-                int8x16_t rg0 = vld1q_s8(wg0 + kk), rg1 = vld1q_s8(wg1 + kk);
-                int8x16_t ru0 = vld1q_s8(wu0 + kk), ru1 = vld1q_s8(wu1 + kk);
-                int8x16_t ag_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(rg0), vreinterpretq_s64_s8(rg1)));
-                int8x16_t ag_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(rg0), vreinterpretq_s64_s8(rg1)));
-                int8x16_t au_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(ru0), vreinterpretq_s64_s8(ru1)));
-                int8x16_t au_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(ru0), vreinterpretq_s64_s8(ru1)));
+                int8x16_t v0 = vld1q_s8(wr0 + kk), v1 = vld1q_s8(wr1 + kk);
+                int8x16_t v2 = vld1q_s8(wr2 + kk), v3 = vld1q_s8(wr3 + kk);
+                int8x16_t v4 = vld1q_s8(wr4 + kk), v5 = vld1q_s8(wr5 + kk);
+                int8x16_t a0_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v0), vreinterpretq_s64_s8(v1)));
+                int8x16_t a0_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v0), vreinterpretq_s64_s8(v1)));
+                int8x16_t a1_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v2), vreinterpretq_s64_s8(v3)));
+                int8x16_t a1_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v2), vreinterpretq_s64_s8(v3)));
+                int8x16_t a2_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v4), vreinterpretq_s64_s8(v5)));
+                int8x16_t a2_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v4), vreinterpretq_s64_s8(v5)));
                 int8x16_t bl, bh;
-                bl = vld1q_s8(xp +   0); bh = vld1q_s8(xp +  16); g0 = vmmlaq_s32(g0, ag_lo, bl); u0 = vmmlaq_s32(u0, au_lo, bl); g0 = vmmlaq_s32(g0, ag_hi, bh); u0 = vmmlaq_s32(u0, au_hi, bh);
-                bl = vld1q_s8(xp + 128); bh = vld1q_s8(xp + 144); g1 = vmmlaq_s32(g1, ag_lo, bl); u1 = vmmlaq_s32(u1, au_lo, bl); g1 = vmmlaq_s32(g1, ag_hi, bh); u1 = vmmlaq_s32(u1, au_hi, bh);
-                bl = vld1q_s8(xp + 256); bh = vld1q_s8(xp + 272); g2 = vmmlaq_s32(g2, ag_lo, bl); u2 = vmmlaq_s32(u2, au_lo, bl); g2 = vmmlaq_s32(g2, ag_hi, bh); u2 = vmmlaq_s32(u2, au_hi, bh);
-                bl = vld1q_s8(xp + 384); bh = vld1q_s8(xp + 400); g3 = vmmlaq_s32(g3, ag_lo, bl); u3 = vmmlaq_s32(u3, au_lo, bl); g3 = vmmlaq_s32(g3, ag_hi, bh); u3 = vmmlaq_s32(u3, au_hi, bh);
-                bl = vld1q_s8(xp + 512); bh = vld1q_s8(xp + 528); g4 = vmmlaq_s32(g4, ag_lo, bl); u4 = vmmlaq_s32(u4, au_lo, bl); g4 = vmmlaq_s32(g4, ag_hi, bh); u4 = vmmlaq_s32(u4, au_hi, bh);
-                bl = vld1q_s8(xp + 640); bh = vld1q_s8(xp + 656); g5 = vmmlaq_s32(g5, ag_lo, bl); u5 = vmmlaq_s32(u5, au_lo, bl); g5 = vmmlaq_s32(g5, ag_hi, bh); u5 = vmmlaq_s32(u5, au_hi, bh);
-                bl = vld1q_s8(xp + 768); bh = vld1q_s8(xp + 784); g6 = vmmlaq_s32(g6, ag_lo, bl); u6 = vmmlaq_s32(u6, au_lo, bl); g6 = vmmlaq_s32(g6, ag_hi, bh); u6 = vmmlaq_s32(u6, au_hi, bh);
-                bl = vld1q_s8(xp + 896); bh = vld1q_s8(xp + 912); g7 = vmmlaq_s32(g7, ag_lo, bl); u7 = vmmlaq_s32(u7, au_lo, bl); g7 = vmmlaq_s32(g7, ag_hi, bh); u7 = vmmlaq_s32(u7, au_hi, bh);
+                bl = vld1q_s8(xp +   0); bh = vld1q_s8(xp +  16); c00 = vmmlaq_s32(c00, a0_lo, bl); c10 = vmmlaq_s32(c10, a1_lo, bl); c20 = vmmlaq_s32(c20, a2_lo, bl); c00 = vmmlaq_s32(c00, a0_hi, bh); c10 = vmmlaq_s32(c10, a1_hi, bh); c20 = vmmlaq_s32(c20, a2_hi, bh);
+                bl = vld1q_s8(xp + 128); bh = vld1q_s8(xp + 144); c01 = vmmlaq_s32(c01, a0_lo, bl); c11 = vmmlaq_s32(c11, a1_lo, bl); c21 = vmmlaq_s32(c21, a2_lo, bl); c01 = vmmlaq_s32(c01, a0_hi, bh); c11 = vmmlaq_s32(c11, a1_hi, bh); c21 = vmmlaq_s32(c21, a2_hi, bh);
+                bl = vld1q_s8(xp + 256); bh = vld1q_s8(xp + 272); c02 = vmmlaq_s32(c02, a0_lo, bl); c12 = vmmlaq_s32(c12, a1_lo, bl); c22 = vmmlaq_s32(c22, a2_lo, bl); c02 = vmmlaq_s32(c02, a0_hi, bh); c12 = vmmlaq_s32(c12, a1_hi, bh); c22 = vmmlaq_s32(c22, a2_hi, bh);
+                bl = vld1q_s8(xp + 384); bh = vld1q_s8(xp + 400); c03 = vmmlaq_s32(c03, a0_lo, bl); c13 = vmmlaq_s32(c13, a1_lo, bl); c23 = vmmlaq_s32(c23, a2_lo, bl); c03 = vmmlaq_s32(c03, a0_hi, bh); c13 = vmmlaq_s32(c13, a1_hi, bh); c23 = vmmlaq_s32(c23, a2_hi, bh);
+                bl = vld1q_s8(xp + 512); bh = vld1q_s8(xp + 528); c04 = vmmlaq_s32(c04, a0_lo, bl); c14 = vmmlaq_s32(c14, a1_lo, bl); c24 = vmmlaq_s32(c24, a2_lo, bl); c04 = vmmlaq_s32(c04, a0_hi, bh); c14 = vmmlaq_s32(c14, a1_hi, bh); c24 = vmmlaq_s32(c24, a2_hi, bh);
+                bl = vld1q_s8(xp + 640); bh = vld1q_s8(xp + 656); c05 = vmmlaq_s32(c05, a0_lo, bl); c15 = vmmlaq_s32(c15, a1_lo, bl); c25 = vmmlaq_s32(c25, a2_lo, bl); c05 = vmmlaq_s32(c05, a0_hi, bh); c15 = vmmlaq_s32(c15, a1_hi, bh); c25 = vmmlaq_s32(c25, a2_hi, bh);
+                bl = vld1q_s8(xp + 768); bh = vld1q_s8(xp + 784); c06 = vmmlaq_s32(c06, a0_lo, bl); c16 = vmmlaq_s32(c16, a1_lo, bl); c26 = vmmlaq_s32(c26, a2_lo, bl); c06 = vmmlaq_s32(c06, a0_hi, bh); c16 = vmmlaq_s32(c16, a1_hi, bh); c26 = vmmlaq_s32(c26, a2_hi, bh);
+                bl = vld1q_s8(xp + 896); bh = vld1q_s8(xp + 912); c07 = vmmlaq_s32(c07, a0_lo, bl); c17 = vmmlaq_s32(c17, a1_lo, bl); c27 = vmmlaq_s32(c27, a2_lo, bl); c07 = vmmlaq_s32(c07, a0_hi, bh); c17 = vmmlaq_s32(c17, a1_hi, bh); c27 = vmmlaq_s32(c27, a2_hi, bh);
             }
         }
-        float gs0 = wg_scales[r + 0], gs1 = wg_scales[r + 1], us0 = wu_scales[r + 0], us1 = wu_scales[r + 1];
-        float32x4_t vgs = {gs0, gs0, gs1, gs1};
-        float32x4_t vus = {us0, us0, us1, us1};
-        int32x4_t gv_arr[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
-        int32x4_t uv_arr[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
+        int32x4_t m0[8] = {c00, c01, c02, c03, c04, c05, c06, c07};
+        int32x4_t m1[8] = {c10, c11, c12, c13, c14, c15, c16, c17};
+        int32x4_t m2[8] = {c20, c21, c22, c23, c24, c25, c26, c27};
+        float32x4_t vus_lo = vld1q_f32(wu_scales + r);
+        float us4 = wu_scales[r + 4], us5 = wu_scales[r + 5];
         for (int p = 0; p < 8; p++) {
             int t0 = 2 * p, t1 = 2 * p + 1;
-            float32x4_t vxs = {x_sc[t0], x_sc[t1], x_sc[t0], x_sc[t1]};
-            float32x4_t gf = vmulq_f32(vcvtq_f32_s32(gv_arr[p]), vmulq_f32(vgs, vxs));
-            float32x4_t uf = vmulq_f32(vcvtq_f32_s32(uv_arr[p]), vmulq_f32(vus, vxs));
-            float out4[4];
-            vst1q_f32(out4, zb_silu_mul_f32x4(gf, uf));
-            ff_act[t0 * mg + r + 0] = out4[0];
-            ff_act[t1 * mg + r + 0] = out4[1];
-            ff_act[t0 * mg + r + 1] = out4[2];
-            ff_act[t1 * mg + r + 1] = out4[3];
+            float xs0 = x_sc[t0], xs1 = x_sc[t1];
+            float32x4_t u0_lo = vmulq_f32(vmulq_f32(vcvtq_f32_s32(vuzp1q_s32(m0[p], m1[p])), vus_lo), vdupq_n_f32(xs0));
+            float32x4_t u1_lo = vmulq_f32(vmulq_f32(vcvtq_f32_s32(vuzp2q_s32(m0[p], m1[p])), vus_lo), vdupq_n_f32(xs1));
+            vst1q_f32(ff_act + t0 * mg + r, zb_silu_mul_f32x4(vld1q_f32(g_tmp + t0 * 6), u0_lo));
+            vst1q_f32(ff_act + t1 * mg + r, zb_silu_mul_f32x4(vld1q_f32(g_tmp + t1 * 6), u1_lo));
+            int32_t s2[4]; vst1q_s32(s2, m2[p]);
+            float32x4_t gt4 = {g_tmp[t0 * 6 + 4], g_tmp[t0 * 6 + 5], g_tmp[t1 * 6 + 4], g_tmp[t1 * 6 + 5]};
+            float32x4_t ut4 = {(float)s2[0] * us4 * xs0, (float)s2[2] * us5 * xs0, (float)s2[1] * us4 * xs1, (float)s2[3] * us5 * xs1};
+            float o4[4]; vst1q_f32(o4, zb_silu_mul_f32x4(gt4, ut4));
+            ff_act[t0 * mg + r + 4] = o4[0]; ff_act[t0 * mg + r + 5] = o4[1];
+            ff_act[t1 * mg + r + 4] = o4[2]; ff_act[t1 * mg + r + 5] = o4[3];
+        }
+    }
+    for (; r + 4 <= r1; r += 4) {
+        zb_tile_gemm_6x16_kblk_i8mm(wg_codes, wg_scales, r, r + 4, ZB_D, ZB_D, x_kblk, x_sc, g_tmp, 4, -r);
+        const int8_t *wr0 = wu_codes + (size_t)(r + 0) * ZB_D, *wr1 = wu_codes + (size_t)(r + 1) * ZB_D;
+        const int8_t *wr2 = wu_codes + (size_t)(r + 2) * ZB_D, *wr3 = wu_codes + (size_t)(r + 3) * ZB_D;
+        int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+        int32x4_t c04 = vdupq_n_s32(0), c05 = vdupq_n_s32(0), c06 = vdupq_n_s32(0), c07 = vdupq_n_s32(0);
+        int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0), c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+        int32x4_t c14 = vdupq_n_s32(0), c15 = vdupq_n_s32(0), c16 = vdupq_n_s32(0), c17 = vdupq_n_s32(0);
+        const int8_t *xb = x_kblk;
+        for (int k = 0; k < ZB_D; k += 64, xb += 1024) {
+            for (int sub = 0; sub < 4; sub++) {
+                int kk = k + sub * 16;
+                const int8_t *xp = xb + sub * 32;
+                int8x16_t v0 = vld1q_s8(wr0 + kk), v1 = vld1q_s8(wr1 + kk);
+                int8x16_t v2 = vld1q_s8(wr2 + kk), v3 = vld1q_s8(wr3 + kk);
+                int8x16_t a0_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v0), vreinterpretq_s64_s8(v1)));
+                int8x16_t a0_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v0), vreinterpretq_s64_s8(v1)));
+                int8x16_t a1_lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v2), vreinterpretq_s64_s8(v3)));
+                int8x16_t a1_hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v2), vreinterpretq_s64_s8(v3)));
+                int8x16_t bl, bh;
+                bl = vld1q_s8(xp +   0); bh = vld1q_s8(xp +  16); c00 = vmmlaq_s32(c00, a0_lo, bl); c10 = vmmlaq_s32(c10, a1_lo, bl); c00 = vmmlaq_s32(c00, a0_hi, bh); c10 = vmmlaq_s32(c10, a1_hi, bh);
+                bl = vld1q_s8(xp + 128); bh = vld1q_s8(xp + 144); c01 = vmmlaq_s32(c01, a0_lo, bl); c11 = vmmlaq_s32(c11, a1_lo, bl); c01 = vmmlaq_s32(c01, a0_hi, bh); c11 = vmmlaq_s32(c11, a1_hi, bh);
+                bl = vld1q_s8(xp + 256); bh = vld1q_s8(xp + 272); c02 = vmmlaq_s32(c02, a0_lo, bl); c12 = vmmlaq_s32(c12, a1_lo, bl); c02 = vmmlaq_s32(c02, a0_hi, bh); c12 = vmmlaq_s32(c12, a1_hi, bh);
+                bl = vld1q_s8(xp + 384); bh = vld1q_s8(xp + 400); c03 = vmmlaq_s32(c03, a0_lo, bl); c13 = vmmlaq_s32(c13, a1_lo, bl); c03 = vmmlaq_s32(c03, a0_hi, bh); c13 = vmmlaq_s32(c13, a1_hi, bh);
+                bl = vld1q_s8(xp + 512); bh = vld1q_s8(xp + 528); c04 = vmmlaq_s32(c04, a0_lo, bl); c14 = vmmlaq_s32(c14, a1_lo, bl); c04 = vmmlaq_s32(c04, a0_hi, bh); c14 = vmmlaq_s32(c14, a1_hi, bh);
+                bl = vld1q_s8(xp + 640); bh = vld1q_s8(xp + 656); c05 = vmmlaq_s32(c05, a0_lo, bl); c15 = vmmlaq_s32(c15, a1_lo, bl); c05 = vmmlaq_s32(c05, a0_hi, bh); c15 = vmmlaq_s32(c15, a1_hi, bh);
+                bl = vld1q_s8(xp + 768); bh = vld1q_s8(xp + 784); c06 = vmmlaq_s32(c06, a0_lo, bl); c16 = vmmlaq_s32(c16, a1_lo, bl); c06 = vmmlaq_s32(c06, a0_hi, bh); c16 = vmmlaq_s32(c16, a1_hi, bh);
+                bl = vld1q_s8(xp + 896); bh = vld1q_s8(xp + 912); c07 = vmmlaq_s32(c07, a0_lo, bl); c17 = vmmlaq_s32(c17, a1_lo, bl); c07 = vmmlaq_s32(c07, a0_hi, bh); c17 = vmmlaq_s32(c17, a1_hi, bh);
+            }
+        }
+        int32x4_t m0[8] = {c00, c01, c02, c03, c04, c05, c06, c07};
+        int32x4_t m1[8] = {c10, c11, c12, c13, c14, c15, c16, c17};
+        float32x4_t vus = vld1q_f32(wu_scales + r);
+        for (int p = 0; p < 8; p++) {
+            int t0 = 2 * p, t1 = 2 * p + 1;
+            float32x4_t u0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(vuzp1q_s32(m0[p], m1[p])), vus), vdupq_n_f32(x_sc[t0]));
+            float32x4_t u1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(vuzp2q_s32(m0[p], m1[p])), vus), vdupq_n_f32(x_sc[t1]));
+            vst1q_f32(ff_act + t0 * mg + r, zb_silu_mul_f32x4(vld1q_f32(g_tmp + t0 * 4), u0));
+            vst1q_f32(ff_act + t1 * mg + r, zb_silu_mul_f32x4(vld1q_f32(g_tmp + t1 * 4), u1));
         }
     }
 }
 
-#define ZB_STAGES (1 + 8 * ZB_LAYERS + 1)
+#define ZB_STAGES (1 + 8 * ZB_LAYERS + 2)
 
 typedef struct {
     _Alignas(128) _Atomic int claimed;
@@ -741,6 +797,7 @@ typedef struct {
     coax_t_ZealotCartridgeV1 c_watch, c_red, c_spn;
     const uint8_t *m_watch, *m_red, *m_spn;
     double *out_logits;
+    float  *out_h_fin;
     _Alignas(128) _Atomic int cur_stage;
     ZbStageSync st[ZB_STAGES];
     _Alignas(128) _Atomic int job_epoch;
@@ -794,8 +851,10 @@ static void zb_worker_run_job(int wid) {
             else if (sub == 5) n_t = 8;   /* 8 token-pair tiles + direct kblk pack */
             else if (sub == 6) n_t = 12;
             else n_t = 8;                 /* 8 token-pair tiles + direct kblk pack */
+        } else if (s == 1 + 8 * ZB_LAYERS) {
+            n_t = 48;
         } else {
-            n_t = 52;
+            n_t = 8;
         }
 
         int tile = atomic_fetch_add_explicit(&g_pool.st[s].claimed, 1, memory_order_relaxed);
@@ -837,16 +896,19 @@ static void zb_worker_run_job(int wid) {
                 const int gate_off = qkv_rows + ZB_D;
 
                 if (sub == 0) {
-                    if (tile < 2) {
-                        int r0 = ZB_D + tile * 64;
+                    if (tile < 8) {
+                        int r0 = tile * 96;
+                        zb_tile_gemm_6x16_kblk_i8mm(cd_l, sc_l, r0, r0 + 96, ZB_D, ZB_D, x_kblk, x_sc, qkvg_buf, qkvg_stride, 0);
+                    } else if (tile < 10) {
+                        int r0 = ZB_D + (tile - 8) * 64;
                         zb_tile_gemm_6x16_kblk_i8mm(cd_l, sc_l, r0, r0 + 64, ZB_D, ZB_D, x_kblk, x_sc, qkvg_buf, qkvg_stride, 0);
                         for (int ti = 0; ti < t; ti++) {
                             float *kh = qkvg_buf + ti * qkvg_stride + r0;
                             zb_rmsnorm_f32(kh, rms_k, ZB_DH, eps, kh);
                             zb_rope_f32(kh, ZB_DH, (int)g_pool.rpos[ti], g_rope_cos, g_rope_sin);
                         }
-                    } else if (tile < 4) {
-                        int v_idx = tile - 2;
+                    } else {
+                        int v_idx = tile - 10;
                         int r0 = ZB_D + ZB_KV + v_idx * 64;
                         int v_off = v_idx * 64;
                         zb_tile_gemm_6x16_kblk_i8mm(cd_l, sc_l, r0, r0 + 64, ZB_D, ZB_D, x_kblk, x_sc, qkvg_buf, qkvg_stride, 0);
@@ -858,9 +920,6 @@ static void zb_worker_run_job(int wid) {
                         if (v_idx == 0) {
                             zb_tile_gemm_6x16_kblk_i8mm(cd_l + (size_t)gate_off * ZB_D, sc_l + gate_off, 0, ZB_HEADS, ZB_D, ZB_D, x_kblk, x_sc, qkvg_buf, qkvg_stride, qkv_rows);
                         }
-                    } else {
-                        int r0 = (tile - 4) * 96;
-                        zb_tile_gemm_6x16_kblk_i8mm(cd_l, sc_l, r0, r0 + 96, ZB_D, ZB_D, x_kblk, x_sc, qkvg_buf, qkvg_stride, 0);
                     }
                     if (atomic_fetch_add_explicit(&g_pool.st[s].completed, 1, memory_order_acq_rel) == n_t - 1) {
                         atomic_store_explicit(&g_pool.cur_stage, s + 1, memory_order_release);
@@ -1031,6 +1090,7 @@ static void zb_worker_run_job(int wid) {
                             zb_pack_pair_kblk8(x0_q8    + t0 * ZB_D, x0_q8    + t1 * ZB_D, ZB_D, tile, spn_x0_kblk);
                         }
                         if (atomic_fetch_add_explicit(&g_pool.st[s].completed, 1, memory_order_acq_rel) == n_t - 1) {
+                            if (g_pool.out_h_fin) memcpy(g_pool.out_h_fin, h_fin, (size_t)t * ZB_D * sizeof(float));
                             float spool[ZB_D] = {0}; int scnt = 0;
                             for (int i = 0; i < t; i++) if (g_pool.cands[i] == 0) { scnt++; for (int c = 0; c < ZB_D; c++) spool[c] += h_fin[i * ZB_D + c]; }
                             float inv_s = 1.0f / (float)(scnt > 0 ? scnt : 1);
@@ -1041,10 +1101,9 @@ static void zb_worker_run_job(int wid) {
                         }
                     }
                 }
-            } else {
+            } else if (s == 1 + 8 * ZB_LAYERS) {
                 const int spn_stride = 6 * ZB_D + 32;
                 const float *s_sc = (const float *)(g_pool.m_spn + g_pool.c_spn.head_scales1_off);
-                const float *s_bi = (const float *)(g_pool.m_spn + g_pool.c_spn.head_bias_off);
                 const int8_t *s_cd = (const int8_t *)(g_pool.m_spn + g_pool.c_spn.head_codes1_off);
                 if (tile < 12) {
                     int r0 = tile * 128;
@@ -1055,14 +1114,14 @@ static void zb_worker_run_job(int wid) {
                 } else if (tile < 36) {
                     int r0 = (tile - 30) * 128;
                     zb_tile_gemm_8x8_kblk_i8mm(s_cd + (size_t)5376 * ZB_D, s_sc + 5376, r0, r0 + 128, ZB_D, ZB_D, spn_x0_kblk, x0_sc, spn_proj, spn_stride, 5 * ZB_D);
-                } else if (tile < 48) {
-                    int r0 = (tile - 36) * 64;
-                    for (int r = r0; r < r0 + 64; r += 4) {
+                } else if (tile < 44) {
+                    int r0 = (tile - 36) * 96;
+                    for (int r = r0; r < r0 + 96; r += 4) {
                         zb_dot4_q8_neon(s_cd + (size_t)r * ZB_D,          s_sc + r,        q_spn_q8, q_spn_sc, ZB_D, q_s_vec + r);
                         zb_dot4_q8_neon(s_cd + (size_t)(2304 + r) * ZB_D, s_sc + 2304 + r, q_spn_q8, q_spn_sc, ZB_D, q_e_vec + r);
                     }
                 } else {
-                    int cid = tile - 48;
+                    int cid = tile - 44;
                     float cpool[ZB_D] = {0}, ccond[ZB_D]; int ccnt = 0;
                     for (int i = 0; i < t; i++) if (g_pool.cands[i] == cid + 1) { ccnt++; for (int c = 0; c < ZB_D; c++) cpool[c] += h_fin[i * ZB_D + c]; }
                     if (ccnt > 0) {
@@ -1083,30 +1142,37 @@ static void zb_worker_run_job(int wid) {
                     g_pool.out_logits[cid] = 0.25 * sum4 / g_pool.c_watch.calibration.t_cal;
                 }
                 if (atomic_fetch_add_explicit(&g_pool.st[s].completed, 1, memory_order_acq_rel) == n_t - 1) {
-                    const int spn_base = 4 + 7 * t;
-                    const double inv_sq_d = 1.0 / sqrt((double)ZB_D);
-                    float32x4_t vone = vdupq_n_f32(1.0f);
-                    for (int ln = 0; ln < 8; ln++) {
-                        const float *pr = spn_proj + ln * spn_stride;
-                        float kh_act[ZB_D];
-                        int8_t kh_q8[ZB_D];
-                        float kh_sc = 0.0f;
-                        double dot_s = 0.0, dot_e = 0.0;
-                        for (int r = 0; r < ZB_D; r += 4) {
-                            for (int u = 0; u < 4; u++) {
-                                int idx = r + u;
-                                dot_s += (double)q_s_vec[idx] * ((double)pr[idx] + (double)pr[ZB_D + idx]);
-                                dot_e += (double)q_e_vec[idx] * ((double)pr[2 * ZB_D + idx] + (double)pr[3 * ZB_D + idx]);
-                            }
-                            float32x4_t vkh = vaddq_f32(vld1q_f32(pr + 4 * ZB_D + r), vld1q_f32(pr + 5 * ZB_D + r));
-                            vst1q_f32(kh_act + r, zb_silu_mul_f32x4(vkh, vone));
-                        }
-                        zb_quant_acts_neon(kh_act, 1, ZB_D, kh_q8, &kh_sc);
-                        float keep_raw = zb_dot_q8_single_neon(s_cd + (size_t)6144 * ZB_D, s_sc[6144], kh_q8, kh_sc, ZB_D);
-                        double keep_term = 0.25 * ((double)keep_raw + (double)s_bi[2]);
-                        g_pool.out_logits[spn_base + ln]     = (dot_s * inv_sq_d + keep_term + (double)s_bi[0]) / g_pool.c_spn.calibration.t_cal;
-                        g_pool.out_logits[spn_base + 8 + ln] = (dot_e * inv_sq_d + keep_term + (double)s_bi[1]) / g_pool.c_spn.calibration.t_cal;
+                    atomic_store_explicit(&g_pool.cur_stage, s + 1, memory_order_release);
+                }
+            } else {
+                const int spn_stride = 6 * ZB_D + 32;
+                const float *s_sc = (const float *)(g_pool.m_spn + g_pool.c_spn.head_scales1_off);
+                const float *s_bi = (const float *)(g_pool.m_spn + g_pool.c_spn.head_bias_off);
+                const int8_t *s_cd = (const int8_t *)(g_pool.m_spn + g_pool.c_spn.head_codes1_off);
+                const int spn_base = 4 + 7 * t;
+                const double inv_sq_d = 1.0 / sqrt((double)ZB_D);
+                float32x4_t vone = vdupq_n_f32(1.0f);
+                int ln = tile;
+                const float *pr = spn_proj + ln * spn_stride;
+                float kh_act[ZB_D];
+                int8_t kh_q8[ZB_D];
+                float kh_sc = 0.0f;
+                double dot_s = 0.0, dot_e = 0.0;
+                for (int r = 0; r < ZB_D; r += 4) {
+                    for (int u = 0; u < 4; u++) {
+                        int idx = r + u;
+                        dot_s += (double)q_s_vec[idx] * ((double)pr[idx] + (double)pr[ZB_D + idx]);
+                        dot_e += (double)q_e_vec[idx] * ((double)pr[2 * ZB_D + idx] + (double)pr[3 * ZB_D + idx]);
                     }
+                    float32x4_t vkh = vaddq_f32(vld1q_f32(pr + 4 * ZB_D + r), vld1q_f32(pr + 5 * ZB_D + r));
+                    vst1q_f32(kh_act + r, zb_silu_mul_f32x4(vkh, vone));
+                }
+                zb_quant_acts_neon(kh_act, 1, ZB_D, kh_q8, &kh_sc);
+                float keep_raw = zb_dot_q8_single_neon(s_cd + (size_t)6144 * ZB_D, s_sc[6144], kh_q8, kh_sc, ZB_D);
+                double keep_term = 0.25 * ((double)keep_raw + (double)s_bi[2]);
+                g_pool.out_logits[spn_base + ln]     = (dot_s * inv_sq_d + keep_term + (double)s_bi[0]) / g_pool.c_spn.calibration.t_cal;
+                g_pool.out_logits[spn_base + 8 + ln] = (dot_e * inv_sq_d + keep_term + (double)s_bi[1]) / g_pool.c_spn.calibration.t_cal;
+                if (atomic_fetch_add_explicit(&g_pool.st[s].completed, 1, memory_order_acq_rel) == n_t - 1) {
                     atomic_store_explicit(&g_pool.cur_stage, ZB_STAGES, memory_order_release);
                 }
             }
@@ -1134,6 +1200,13 @@ static void *zb_thread_main(void *arg) {
     }
 }
 
+static void zb_shutdown_pool(void) {
+    if (!g_pool_inited) return;
+    atomic_store_explicit(&g_pool.stop, 1, memory_order_release);
+    for (int w = 1; w < ZB_WORKERS; w++) pthread_join(g_threads[w - 1], NULL);
+    g_pool_inited = 0;
+}
+
 static void zb_ensure_pool(void) {
     if (g_pool_inited) return;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1148,6 +1221,57 @@ static void zb_ensure_pool(void) {
     }
     pthread_attr_destroy(&attr);
     g_pool_inited = 1;
+}
+
+/* When `g_pool_inited == 0` (during f64 parity checks), runs single-threaded on `main` so
+   zero worker pthreads spin idle and XNU's process CPU-hog QoS ledger stays 100% clean! */
+static void zb_forward_q8_neon_ex(
+    dispatch_queue_t q,
+    coax_t_ZealotTrunkV1 tr,
+    const uint8_t *tr_mmap,
+    int ffn_slice_width,
+    const int64_t *tids,
+    const int64_t *docs,
+    const int64_t *cands,
+    const int64_t *rpos,
+    int t,
+    coax_t_ZealotCartridgeV1 c_watch, const uint8_t *m_watch,
+    coax_t_ZealotCartridgeV1 c_red,   const uint8_t *m_red,
+    coax_t_ZealotCartridgeV1 c_spn,   const uint8_t *m_spn,
+    double *out_logits,
+    float  *out_h_fin
+) {
+    (void)q; (void)docs;
+    coax_t_FeZealotSpec sliced = fe_zealot_slice_spec(tr.spec, ffn_slice_width);
+    g_pool.tr = tr;
+    g_pool.tr_mmap = tr_mmap;
+    g_pool.mg = (int)sliced.d_ff;
+    g_pool.eps = (float)tr.spec.eps;
+    g_pool.tids = tids;
+    g_pool.cands = cands;
+    g_pool.rpos = rpos;
+    g_pool.t = t;
+    g_pool.c_watch = c_watch; g_pool.m_watch = m_watch;
+    g_pool.c_red   = c_red;   g_pool.m_red   = m_red;
+    g_pool.c_spn   = c_spn;   g_pool.m_spn   = m_spn;
+    g_pool.out_logits = out_logits;
+    g_pool.out_h_fin  = out_h_fin;
+    atomic_store_explicit(&g_pool.cur_stage, 0, memory_order_relaxed);
+    for (int i = 0; i < ZB_STAGES; i++) {
+        atomic_store_explicit(&g_pool.st[i].claimed,   0, memory_order_relaxed);
+        atomic_store_explicit(&g_pool.st[i].completed, 0, memory_order_relaxed);
+    }
+    if (!g_pool_inited) {
+        zb_worker_run_job(0);
+        return;
+    }
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    int next_ep = atomic_load_explicit(&g_pool.job_epoch, memory_order_relaxed) + 1;
+    atomic_store_explicit(&g_pool.job_epoch, next_ep, memory_order_release);
+    zb_worker_run_job(0);
+    while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire) < ZB_WORKERS - 1) {
+        __asm__ volatile("yield" ::: "memory");
+    }
 }
 
 static void zb_forward_q8_neon(
@@ -1165,34 +1289,8 @@ static void zb_forward_q8_neon(
     coax_t_ZealotCartridgeV1 c_spn,   const uint8_t *m_spn,
     double *out_logits
 ) {
-    (void)q; (void)docs;
-    zb_ensure_pool();
-    coax_t_FeZealotSpec sliced = fe_zealot_slice_spec(tr.spec, ffn_slice_width);
-    g_pool.tr = tr;
-    g_pool.tr_mmap = tr_mmap;
-    g_pool.mg = (int)sliced.d_ff;
-    g_pool.eps = (float)tr.spec.eps;
-    g_pool.tids = tids;
-    g_pool.cands = cands;
-    g_pool.rpos = rpos;
-    g_pool.t = t;
-    g_pool.c_watch = c_watch; g_pool.m_watch = m_watch;
-    g_pool.c_red   = c_red;   g_pool.m_red   = m_red;
-    g_pool.c_spn   = c_spn;   g_pool.m_spn   = m_spn;
-    g_pool.out_logits = out_logits;
-    atomic_store_explicit(&g_pool.cur_stage,  0, memory_order_relaxed);
-    for (int i = 0; i < ZB_STAGES; i++) {
-        atomic_store_explicit(&g_pool.st[i].claimed,   0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.st[i].completed, 0, memory_order_relaxed);
-    }
-    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
-
-    int next_ep = atomic_load_explicit(&g_pool.job_epoch, memory_order_relaxed) + 1;
-    atomic_store_explicit(&g_pool.job_epoch, next_ep, memory_order_release);
-    zb_worker_run_job(0);
-    while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire) < ZB_WORKERS - 1) {
-        __asm__ volatile("yield" ::: "memory");
-    }
+    zb_forward_q8_neon_ex(q, tr, tr_mmap, ffn_slice_width, tids, docs, cands, rpos, t,
+                          c_watch, m_watch, c_red, m_red, c_spn, m_spn, out_logits, NULL);
 }
 
 static void zb_rmsnorm_f64(const double *x, const float *gamma, int n, double eps, double *out) {
@@ -1203,7 +1301,7 @@ static void zb_rmsnorm_f64(const double *x, const float *gamma, int n, double ep
 }
 
 /* Exact IEEE-754 f64 reference pass over the dequantized ZTR1 + 3 ZCT1 mmap buffers for qz_card parity. */
-static void zb_forward_f64_ref(
+static void zb_forward_f64_ref_ex(
     coax_t_ZealotTrunkV1 tr,
     const uint8_t *tr_mmap,
     int ffn_slice_width,
@@ -1215,7 +1313,9 @@ static void zb_forward_f64_ref(
     coax_t_ZealotCartridgeV1 c_watch, const uint8_t *m_watch,
     coax_t_ZealotCartridgeV1 c_red,   const uint8_t *m_red,
     coax_t_ZealotCartridgeV1 c_spn,   const uint8_t *m_spn,
-    double *out_logits
+    double *out_logits,
+    double *out_h_fin,
+    double *out_x0_emb
 ) {
     coax_t_FeZealotSpec sliced = fe_zealot_slice_spec(tr.spec, ffn_slice_width);
     const int mg = (int)sliced.d_ff;
@@ -1325,6 +1425,8 @@ static void zb_forward_f64_ref(
     const float *fin_norm = tr_norms + ZB_LAYERS * layer_norms_all;
     double h_fin[ZB_T * ZB_D];
     for (int i = 0; i < t; i++) zb_rmsnorm_f64(x_cur + i * ZB_D, fin_norm, ZB_D, eps, h_fin + i * ZB_D);
+    if (out_h_fin)  memcpy(out_h_fin,  h_fin,  (size_t)t * ZB_D * sizeof(double));
+    if (out_x0_emb) memcpy(out_x0_emb, x0_emb, (size_t)t * ZB_D * sizeof(double));
 
     double state_pool[ZB_D] = {0}; int state_cnt = 0;
     for (int i = 0; i < t; i++) if (cands[i] == 0) { state_cnt++; for (int c = 0; c < ZB_D; c++) state_pool[c] += h_fin[i * ZB_D + c]; }
@@ -1400,14 +1502,263 @@ static void zb_forward_f64_ref(
     }
 }
 
+static void zb_forward_f64_ref(
+    coax_t_ZealotTrunkV1 tr,
+    const uint8_t *tr_mmap,
+    int ffn_slice_width,
+    const int64_t *tids,
+    const int64_t *docs,
+    const int64_t *cands,
+    const int64_t *rpos,
+    int t,
+    coax_t_ZealotCartridgeV1 c_watch, const uint8_t *m_watch,
+    coax_t_ZealotCartridgeV1 c_red,   const uint8_t *m_red,
+    coax_t_ZealotCartridgeV1 c_spn,   const uint8_t *m_spn,
+    double *out_logits
+) {
+    zb_forward_f64_ref_ex(tr, tr_mmap, ffn_slice_width, tids, docs, cands, rpos, t,
+                          c_watch, m_watch, c_red, m_red, c_spn, m_spn, out_logits, NULL, NULL);
+}
+
+/* Evaluate Gate(18) + Watchdog(4) + Redact(7*T) = 134 logits in IEEE-754 f64 over shared (h_fin, x0_emb). */
+static void zb_eval_gwr_f64_from_h(
+    const double *h_fin,
+    const double *x0_emb,
+    const int64_t *cands,
+    int t,
+    coax_t_ZealotCartridgeV1 c_gate,  const uint8_t *m_gate,
+    coax_t_ZealotCartridgeV1 c_watch, const uint8_t *m_watch,
+    coax_t_ZealotCartridgeV1 c_red,   const uint8_t *m_red,
+    double *out_gwr134
+) {
+    double state_pool[ZB_D] = {0}; int state_cnt = 0;
+    for (int i = 0; i < t; i++) if (cands[i] == 0) { state_cnt++; for (int c = 0; c < ZB_D; c++) state_pool[c] += h_fin[i * ZB_D + c]; }
+    for (int c = 0; c < ZB_D; c++) state_pool[c] /= (double)(state_cnt > 0 ? state_cnt : 1);
+
+    double pm_g[ZB_D], pm_w[ZB_D], pm_r[ZB_D], g_cond[ZB_D];
+    zb_compute_caste_bias_f64(m_gate,  c_gate,  pm_g);
+    zb_compute_caste_bias_f64(m_watch, c_watch, pm_w);
+    zb_compute_caste_bias_f64(m_red,   c_red,   pm_r);
+    zb_apply_caste_bias_f64(state_pool, pm_g, g_cond);
+
+    const float  *g_sc = (const float  *)(m_gate + c_gate.head_scales1_off);
+    const float  *g_bi = (const float  *)(m_gate + c_gate.head_bias_off);
+    const int8_t *g_cd = (const int8_t *)(m_gate + c_gate.head_codes1_off);
+    for (int r = 0; r < 18; r++) {
+        out_gwr134[r] = (zb_dot_f64_deq(g_cd + (size_t)r * ZB_D, g_sc[r], g_cond, ZB_D) + (double)g_bi[r]) / c_gate.calibration.t_cal;
+    }
+
+    const float  *w_sc = (const float  *)(m_watch + c_watch.head_scales1_off);
+    const float  *w_bi = (const float  *)(m_watch + c_watch.head_bias_off);
+    const int8_t *w_cd = (const int8_t *)(m_watch + c_watch.head_codes1_off);
+    for (int cid = 0; cid < 4; cid++) {
+        double cpool[ZB_D] = {0}, ccond[ZB_D]; int ccnt = 0;
+        for (int i = 0; i < t; i++) if (cands[i] == cid + 1) { ccnt++; for (int c = 0; c < ZB_D; c++) cpool[c] += h_fin[i * ZB_D + c]; }
+        if (ccnt > 0) for (int c = 0; c < ZB_D; c++) cpool[c] /= (double)ccnt;
+        else memcpy(cpool, state_pool, sizeof(cpool));
+        zb_apply_caste_bias_f64(cpool, pm_w, ccond);
+        double sum4 = 0.0;
+        for (int r = 0; r < 4; r++) sum4 += zb_dot_f64_deq(w_cd + r * ZB_D, w_sc[r], ccond, ZB_D) + (double)w_bi[r];
+        out_gwr134[18 + cid] = 0.25 * sum4 / c_watch.calibration.t_cal;
+    }
+
+    const float  *r_sc = (const float  *)(m_red + c_red.head_scales1_off);
+    const float  *r_bi = (const float  *)(m_red + c_red.head_bias_off);
+    const int8_t *r_cd = (const int8_t *)(m_red + c_red.head_codes1_off);
+    for (int i = 0; i < t; i++) {
+        double h_red_c[ZB_D];
+        zb_apply_caste_bias_f64(h_fin + i * ZB_D, pm_r, h_red_c);
+        for (int b = 0; b < 7; b++) {
+            double dh = zb_dot_f64_deq(r_cd + b * ZB_D,       r_sc[b],     h_red_c,           ZB_D);
+            double dx = zb_dot_f64_deq(r_cd + (7 + b) * ZB_D, r_sc[7 + b], x0_emb + i * ZB_D, ZB_D);
+            out_gwr134[22 + i * 7 + b] = (dh + dx + (double)r_bi[b]) / c_red.calibration.t_cal;
+        }
+    }
+}
+
+/* Direct monolithic ZQ8V0001 IEEE-754 f64 trunk + readout pass over raw ZQ8V0001 mmap bytes! */
+static void zb_forward_monolithic_zq8_f64_one(
+    const uint8_t *zq8_mmap,
+    const int64_t *tids,
+    const int64_t *docs,
+    const int64_t *cands,
+    const int64_t *rpos,
+    int t,
+    coax_t_ZealotCartridgeV1 c_gate,  const uint8_t *m_gate,
+    coax_t_ZealotCartridgeV1 c_watch, const uint8_t *m_watch,
+    coax_t_ZealotCartridgeV1 c_red,   const uint8_t *m_red,
+    double *out_h_zq8,
+    double *out_3mono_q8h_logits134,
+    double *out_raw_f32h_logits134
+) {
+    uint32_t win_u = 0; float theta_f = 0.0f, eps_f = 0.0f;
+    memcpy(&win_u,   zq8_mmap + 40, 4);
+    memcpy(&theta_f, zq8_mmap + 44, 4);
+    memcpy(&eps_f,   zq8_mmap + 48, 4);
+    const int64_t win = (int64_t)win_u;
+    const double theta = (double)theta_f;
+    const double eps   = (double)eps_f;
+
+    const int d_rows = (ZB_D + 2 * ZB_KV) + ZB_D + ZB_HEADS + 2 * ZB_DFF;
+    const int layer_rows_all = d_rows + ZB_D;
+    const size_t layer_codes_all = (size_t)d_rows * ZB_D + (size_t)ZB_D * ZB_DFF;
+    const int layer_norms_all = 2 * ZB_D + 2 * ZB_DH + 2;
+    const int qkv_rows = ZB_D + 2 * ZB_KV;
+
+    const int8_t *emb_codes  = (const int8_t *)(zq8_mmap + 64);
+    const float  *emb_scales = (const float  *)(zq8_mmap + 64 + (size_t)ZB_VOCAB * ZB_D);
+    size_t layers_off = 64 + (size_t)ZB_VOCAB * ZB_D + (size_t)ZB_VOCAB * 4;
+    size_t layer_byte_stride = (size_t)layer_norms_all * 4 + (size_t)layer_rows_all * 4 + layer_codes_all;
+    const float *fin_norm = (const float *)(zq8_mmap + layers_off + (size_t)ZB_LAYERS * layer_byte_stride);
+    const float *w_heads  = fin_norm + ZB_D;
+    const float *meta     = w_heads + 26 * ZB_D;
+
+    double x_cur[ZB_T * ZB_D], x0_emb[ZB_T * ZB_D], h_norm[ZB_T * ZB_D];
+    double qkv_buf[ZB_T * (ZB_D + 2 * ZB_KV)], att_cat[ZB_T * ZB_D], o_out[ZB_T * ZB_D];
+    double ff_norm[ZB_T * ZB_D], ff_act[ZB_T * ZB_DFF], ff_down[ZB_T * ZB_D];
+
+    for (int i = 0; i < t; i++) {
+        int64_t id = tids[i];
+        double sc = (double)emb_scales[id];
+        const int8_t *cd = emb_codes + id * ZB_D;
+        for (int c = 0; c < ZB_D; c++) {
+            double v = (double)cd[c] * sc;
+            x0_emb[i * ZB_D + c] = v;
+            x_cur[i * ZB_D + c]  = v;
+        }
+    }
+
+    for (int l = 0; l < ZB_LAYERS; l++) {
+        const uint8_t *lb   = zq8_mmap + layers_off + (size_t)l * layer_byte_stride;
+        const float   *nm_l = (const float *)lb;
+        const float   *sc_l = (const float *)(lb + (size_t)layer_norms_all * 4);
+        const int8_t  *cd_l = (const int8_t *)(lb + (size_t)(layer_norms_all + layer_rows_all) * 4);
+        /* Note ZQ8V0001 layer norm order: [rms_a(768), rms_f(768), rms_q(64), rms_k(64), x0_alpha, pad] */
+        const float *rms_a = nm_l, *rms_f = nm_l + ZB_D, *rms_q = nm_l + 2 * ZB_D, *rms_k = rms_q + ZB_DH;
+        const double alpha = (double)nm_l[2 * ZB_D + 2 * ZB_DH];
+
+        for (int i = 0; i < t; i++) zb_rmsnorm_f64(x_cur + i * ZB_D, rms_a, ZB_D, eps, h_norm + i * ZB_D);
+        for (int r = 0; r < qkv_rows; r++) {
+            const int8_t *wr = cd_l + (size_t)r * ZB_D;
+            float ws = sc_l[r];
+            for (int i = 0; i < t; i++) qkv_buf[i * qkv_rows + r] = zb_dot_f64_deq(wr, ws, h_norm + i * ZB_D, ZB_D);
+        }
+        for (int i = 0; i < t; i++) {
+            double *qi = qkv_buf + i * qkv_rows, *ki = qi + ZB_D, *vi = ki + ZB_KV;
+            for (int r = 0; r < ZB_KV; r++) vi[r] += alpha * x0_emb[i * ZB_D + r];
+            for (int h = 0; h < ZB_HEADS; h++) {
+                zb_rmsnorm_f64(qi + h * ZB_DH, rms_q, ZB_DH, eps, qi + h * ZB_DH);
+                (void)fe_zealot_rope_inplace((coax_v_f64){qi + h * ZB_DH, ZB_DH}, rpos[i], theta);
+            }
+            for (int kh = 0; kh < ZB_KV_HEADS; kh++) {
+                zb_rmsnorm_f64(ki + kh * ZB_DH, rms_k, ZB_DH, eps, ki + kh * ZB_DH);
+                (void)fe_zealot_rope_inplace((coax_v_f64){ki + kh * ZB_DH, ZB_DH}, rpos[i], theta);
+            }
+        }
+        const int gate_off = qkv_rows + ZB_D;
+        for (int i = 0; i < t; i++) {
+            for (int h = 0; h < ZB_HEADS; h++) {
+                int kh = h / 6;
+                double scores[ZB_T], top = -1e300;
+                uint8_t al[ZB_T];
+                for (int j = 0; j < t; j++) {
+                    al[j] = (uint8_t)fe_zealot_mask_allows(l, win, docs[i], docs[j], cands[i], cands[j], rpos[i], rpos[j]);
+                    if (al[j]) {
+                        double dot = 0.0;
+                        for (int c = 0; c < ZB_DH; c++) dot += qkv_buf[i * qkv_rows + h * ZB_DH + c] * qkv_buf[j * qkv_rows + ZB_D + kh * ZB_DH + c];
+                        scores[j] = dot * 0.125;
+                        if (scores[j] > top) top = scores[j];
+                    }
+                }
+                double denom = 0.0;
+                for (int j = 0; j < t; j++) if (al[j]) { scores[j] = exp(scores[j] - top); denom += scores[j]; }
+                double gd = zb_dot_f64_deq(cd_l + (size_t)(gate_off + h) * ZB_D, sc_l[gate_off + h], h_norm + i * ZB_D, ZB_D);
+                double gt = fe_zealot_sigmoid(gd);
+                for (int c = 0; c < ZB_DH; c++) {
+                    double sm = 0.0;
+                    for (int j = 0; j < t; j++) if (al[j]) sm += scores[j] * qkv_buf[j * qkv_rows + ZB_D + ZB_KV + kh * ZB_DH + c];
+                    att_cat[i * ZB_D + h * ZB_DH + c] = gt * (sm / denom);
+                }
+            }
+        }
+        for (int r = 0; r < ZB_D; r++) {
+            const int8_t *wr = cd_l + (size_t)(qkv_rows + r) * ZB_D;
+            float ws = sc_l[qkv_rows + r];
+            for (int i = 0; i < t; i++) o_out[i * ZB_D + r] = zb_dot_f64_deq(wr, ws, att_cat + i * ZB_D, ZB_D);
+        }
+        for (int idx = 0; idx < t * ZB_D; idx++) x_cur[idx] += o_out[idx];
+
+        for (int i = 0; i < t; i++) zb_rmsnorm_f64(x_cur + i * ZB_D, rms_f, ZB_D, eps, ff_norm + i * ZB_D);
+        const int fg_row0 = gate_off + ZB_HEADS, fu_row0 = fg_row0 + ZB_DFF;
+        for (int f = 0; f < ZB_DFF; f++) {
+            const int8_t *wg = cd_l + (size_t)(fg_row0 + f) * ZB_D, *wu = cd_l + (size_t)(fu_row0 + f) * ZB_D;
+            float sg = sc_l[fg_row0 + f], su = sc_l[fu_row0 + f];
+            for (int i = 0; i < t; i++) {
+                double gv = zb_dot_f64_deq(wg, sg, ff_norm + i * ZB_D, ZB_D);
+                double uv = zb_dot_f64_deq(wu, su, ff_norm + i * ZB_D, ZB_D);
+                ff_act[i * ZB_DFF + f] = fe_zealot_silu(gv) * uv;
+            }
+        }
+        for (int r = 0; r < ZB_D; r++) {
+            const int8_t *wd = cd_l + (size_t)d_rows * ZB_D + (size_t)r * ZB_DFF;
+            float sd = sc_l[d_rows + r];
+            for (int i = 0; i < t; i++) ff_down[i * ZB_D + r] = zb_dot_f64_deq(wd, sd, ff_act + i * ZB_DFF, ZB_DFF);
+        }
+        for (int idx = 0; idx < t * ZB_D; idx++) x_cur[idx] += ff_down[idx];
+    }
+
+    for (int i = 0; i < t; i++) zb_rmsnorm_f64(x_cur + i * ZB_D, fin_norm, ZB_D, eps, out_h_zq8 + i * ZB_D);
+    zb_eval_gwr_f64_from_h(out_h_zq8, x0_emb, cands, t, c_gate, m_gate, c_watch, m_watch, c_red, m_red, out_3mono_q8h_logits134);
+
+    /* Also compute logits using ZQ8V0001's raw unquantized f32 w_heads[26, 768] + meta[0..25] biases! */
+    double state_pool[ZB_D] = {0}; int state_cnt = 0;
+    for (int i = 0; i < t; i++) if (cands[i] == 0) { state_cnt++; for (int c = 0; c < ZB_D; c++) state_pool[c] += out_h_zq8[i * ZB_D + c]; }
+    for (int c = 0; c < ZB_D; c++) state_pool[c] /= (double)(state_cnt > 0 ? state_cnt : 1);
+
+    double t_cand = (double)meta[29] == 0.0 ? 1.0 : (double)meta[29];
+    double t_gate = (double)meta[30] == 0.0 ? 1.0 : (double)meta[30];
+    for (int r = 0; r < 18; r++) {
+        int src_r = (r < 13) ? r : ((r < 17) ? (r + 1) : 25);
+        const float *wr = w_heads + (size_t)src_r * ZB_D;
+        double s = (double)meta[src_r];
+        for (int c = 0; c < ZB_D; c++) s += (double)wr[c] * state_pool[c];
+        out_raw_f32h_logits134[r] = s / t_gate;
+    }
+    const float *w13 = w_heads + 13 * ZB_D;
+    for (int cid = 0; cid < 4; cid++) {
+        double cpool[ZB_D] = {0}; int ccnt = 0;
+        for (int i = 0; i < t; i++) if (cands[i] == cid + 1) { ccnt++; for (int c = 0; c < ZB_D; c++) cpool[c] += out_h_zq8[i * ZB_D + c]; }
+        if (ccnt > 0) for (int c = 0; c < ZB_D; c++) cpool[c] /= (double)ccnt;
+        else memcpy(cpool, state_pool, sizeof(cpool));
+        double s = (double)meta[13];
+        for (int c = 0; c < ZB_D; c++) s += (double)w13[c] * cpool[c];
+        out_raw_f32h_logits134[18 + cid] = s / t_cand;
+    }
+    for (int i = 0; i < t; i++) {
+        for (int b = 0; b < 7; b++) {
+            int src_r = 18 + b;
+            const float *wr = w_heads + (size_t)src_r * ZB_D;
+            double s = (double)meta[src_r];
+            for (int c = 0; c < ZB_D; c++) s += (double)wr[c] * out_h_zq8[i * ZB_D + c];
+            out_raw_f32h_logits134[22 + i * 7 + b] = s;
+        }
+    }
+}
+
 typedef struct {
     coax_t_ZealotTrunkV1 tr;
     const uint8_t *tr_mmap;
+    const uint8_t *zq8_mmap;
     const int64_t (*tids)[ZB_T];
     const int64_t *docs, *cands, *rpos;
-    coax_t_ZealotCartridgeV1 c_watch, c_red, c_spn;
-    const uint8_t *m_watch, *m_red, *m_spn;
+    coax_t_ZealotCartridgeV1 c_gate, c_watch, c_red, c_spn;
+    const uint8_t *m_gate, *m_watch, *m_red, *m_spn;
     double (*l_ref_all)[132];
+    double (*h_ztr_all)[ZB_T * ZB_D];
+    double (*x0_ztr_all)[ZB_T * ZB_D];
+    double (*h_zq8_all)[ZB_T * ZB_D];
+    double (*l_gwr_mono_all)[134];
+    double (*l_gwr_raw_all)[134];
     _Atomic int next_req;
 } ZbRefBatchCtx;
 
@@ -1416,10 +1767,116 @@ static void *zb_ref_worker(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int r;
     while ((r = atomic_fetch_add_explicit(&ctx->next_req, 1, memory_order_relaxed)) < ZB_REQ) {
-        zb_forward_f64_ref(ctx->tr, ctx->tr_mmap, 1280, ctx->tids[r], ctx->docs, ctx->cands, ctx->rpos, ZB_T,
-                           ctx->c_watch, ctx->m_watch, ctx->c_red, ctx->m_red, ctx->c_spn, ctx->m_spn, ctx->l_ref_all[r]);
+        zb_forward_f64_ref_ex(
+            ctx->tr, ctx->tr_mmap, 1280, ctx->tids[r], ctx->docs, ctx->cands, ctx->rpos, ZB_T,
+            ctx->c_watch, ctx->m_watch, ctx->c_red, ctx->m_red, ctx->c_spn, ctx->m_spn,
+            ctx->l_ref_all[r],
+            ctx->h_ztr_all ? ctx->h_ztr_all[r] : NULL,
+            ctx->x0_ztr_all ? ctx->x0_ztr_all[r] : NULL
+        );
+        if (ctx->zq8_mmap) {
+            zb_forward_monolithic_zq8_f64_one(
+                ctx->zq8_mmap, ctx->tids[r], ctx->docs, ctx->cands, ctx->rpos, ZB_T,
+                ctx->c_gate, ctx->m_gate, ctx->c_watch, ctx->m_watch, ctx->c_red, ctx->m_red,
+                ctx->h_zq8_all[r], ctx->l_gwr_mono_all[r], ctx->l_gwr_raw_all[r]
+            );
+        }
     }
     return NULL;
+}
+
+static int zb_cmp_str_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int zb_verify_active8_cartridges(
+    const char *cart_dir,
+    coax_t_FeZealotSpec spec,
+    const uint8_t bpe32[32],
+    uint8_t out_zlr32[32]
+) {
+    DIR *dp = opendir(cart_dir);
+    if (!dp) return 0;
+    char *paths[32];
+    int n_paths = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && n_paths < 32) {
+        size_t nl = strlen(de->d_name);
+        if (de->d_name[0] == '.' || nl < 6 || strcmp(de->d_name + nl - 5, ".zct1") != 0) continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", cart_dir, de->d_name);
+        paths[n_paths++] = strdup(full);
+    }
+    closedir(dp);
+    qsort(paths, (size_t)n_paths, sizeof(char *), zb_cmp_str_ptr);
+
+    coax_a32_u8 a_bpe;
+    memcpy(a_bpe.e, bpe32, 32);
+    int admitted = 0;
+    for (int i = 0; i < n_paths; i++) {
+        MmapFile mf = zb_mmap_readonly(paths[i]);
+        if (mf.size >= 256) {
+            coax_a32_u8 a_parent;
+            memcpy(a_parent.e, mf.ptr + 80, 32);
+            if (admitted == 0 && out_zlr32) memcpy(out_zlr32, mf.ptr + 144, 32);
+            coax_t_ZealotCartridgeV1 vc = {0};
+            if (zc_admit_cartridge((coax_rv_u8){mf.ptr, (int64_t)mf.size}, spec, a_parent, a_bpe, (coax_v_t_ZealotCartridgeV1){&vc, 1}) == COAX_ZcStatus_ok) {
+                admitted++;
+            } else {
+                fprintf(stderr, "zc_admit_cartridge refused active8 cartridge: %s\n", paths[i]);
+            }
+        }
+        zb_munmap_file(&mf);
+        free(paths[i]);
+    }
+    return admitted;
+}
+
+static void zb_write_raw_file(const char *path, const uint8_t *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror("fopen write raw"); exit(5); }
+    if (fwrite(buf, 1, len, f) != len) { perror("fwrite raw"); exit(5); }
+    fclose(f);
+}
+
+static void zb_eval_gate_q8_from_h(
+    const float *h_fin_q8,
+    const int64_t *cands,
+    int t,
+    coax_t_ZealotCartridgeV1 c_gate,
+    const uint8_t *m_gate,
+    double *out_gate18
+) {
+    float spool[ZB_D] = {0}, pm_g[ZB_D], g_cond[ZB_D];
+    int scnt = 0;
+    for (int i = 0; i < t; i++) {
+        if (cands[i] == 0) {
+            scnt++;
+            for (int c = 0; c < ZB_D; c++) spool[c] += h_fin_q8[i * ZB_D + c];
+        }
+    }
+    float inv_s = 1.0f / (float)(scnt > 0 ? scnt : 1);
+    for (int c = 0; c < ZB_D; c++) spool[c] *= inv_s;
+    zb_compute_caste_bias_f32(m_gate, c_gate, pm_g);
+    zb_apply_caste_bias_f32(spool, pm_g, g_cond);
+
+    int8_t g_q8[ZB_D];
+    float g_qsc = 0.0f;
+    zb_quant_acts_neon(g_cond, 1, ZB_D, g_q8, &g_qsc);
+
+    const float  *g_sc = (const float  *)(m_gate + c_gate.head_scales1_off);
+    const float  *g_bi = (const float  *)(m_gate + c_gate.head_bias_off);
+    const int8_t *g_cd = (const int8_t *)(m_gate + c_gate.head_codes1_off);
+    for (int r = 0; r < 18; r++) {
+        float dot = zb_dot_q8_single_neon(g_cd + (size_t)r * ZB_D, g_sc[r], g_q8, g_qsc, ZB_D);
+        out_gate18[r] = ((double)dot + (double)g_bi[r]) / c_gate.calibration.t_cal;
+    }
+}
+
+static void zb_bernoulli2(double z, double *p2) {
+    double s = 1.0 / (1.0 + exp(-z));
+    p2[0] = s;
+    p2[1] = 1.0 - s;
 }
 
 static void zb_softmax(const double *z, int n, double *p) {
@@ -1444,47 +1901,175 @@ static void zb_summary(FILE *o, const char *name, int64_t *x, int n, int64_t lim
             name, n, (long long)p50, (long long)p99, p50 / 1e6, p99 / 1e6, s.mean, s.sd, (long long)limit_ns, p99 < limit_ns ? "true" : "false");
 }
 
+static void zb_dirname(const char *path, char *out, size_t cap) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) { snprintf(out, cap, "."); return; }
+    size_t len = (size_t)(slash - path);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, path, len);
+    out[len] = '\0';
+}
+
 int main(int argc, char **argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: zealot_cartridge_bench MMAP_DIR RECEIPT_JSON RUNS MACHINE [COMMIT]\n");
-        return 2;
+    const char *zq8_path = NULL;
+    const char *zbpe_path = NULL;
+    const char *carts_dir = NULL;
+    const char *dir = NULL;
+    const char *receipt_path = "psionic/fixtures/fast-encoder/receipt-zealot-cartridges-apple-m5-max.json";
+    int runs = 200;
+    const char *machine = "Apple M5 Max (18 cores, macOS)";
+    const char *commit = "HEAD";
+
+    if (argc >= 2 && strncmp(argv[1], "--", 2) == 0) {
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--zq8-path") == 0 && i + 1 < argc) zq8_path = argv[++i];
+            else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) dir = argv[++i];
+            else if (strcmp(argv[i], "--zbpe-path") == 0 && i + 1 < argc) zbpe_path = argv[++i];
+            else if (strcmp(argv[i], "--cartridges-dir") == 0 && i + 1 < argc) carts_dir = argv[++i];
+            else if (strcmp(argv[i], "--receipt-json") == 0 && i + 1 < argc) receipt_path = argv[++i];
+            else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--machine") == 0 && i + 1 < argc) machine = argv[++i];
+            else if (strcmp(argv[i], "--commit") == 0 && i + 1 < argc) commit = argv[++i];
+            else {
+                fprintf(stderr, "unknown or incomplete flag: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        if (!zq8_path || !dir) {
+            fprintf(stderr, "usage: zealot_cartridge_bench --zq8-path PATH --out-dir DIR [--receipt-json JSON] [--runs N] [--machine STR] [--commit SHA]\n");
+            return 2;
+        }
+    } else {
+        if (argc < 5) {
+            fprintf(stderr, "usage: zealot_cartridge_bench MMAP_DIR RECEIPT_JSON RUNS MACHINE [COMMIT]\n"
+                            "   or: zealot_cartridge_bench --zq8-path PATH --out-dir DIR [--receipt-json JSON] [--runs N] [--machine STR] [--commit SHA]\n");
+            return 2;
+        }
+        dir = argv[1];
+        receipt_path = argv[2];
+        runs = atoi(argv[3]);
+        machine = argv[4];
+        commit = argc >= 6 ? argv[5] : "HEAD";
     }
-    const char *dir = argv[1];
-    const char *receipt_path = argv[2];
-    int runs = atoi(argv[3]);
-    const char *machine = argv[4];
-    const char *commit = argc >= 6 ? argv[5] : "HEAD";
     if (runs < 200 || runs > ZB_MAXRUNS) { fprintf(stderr, "runs must be in 200..%d\n", ZB_MAXRUNS); return 2; }
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) { perror("mkdir out-dir"); return 2; }
 
     coax_t_FeZealotSpec spec;
     coax_default_t_FeZealotSpec(&spec);
-    zb_init_rope_tables(spec.rope_theta);
 
-    uint8_t bpe32[32], mrk32[32], zlr32[32], tr_sha32[32];
+    uint8_t bpe32[32], mrk32[32], zlr32[32], tr_sha32[32], zq8_sha32[32] = {0};
     for (int i = 0; i < 32; i++) { bpe32[i] = (uint8_t)(0x10 + i); mrk32[i] = (uint8_t)(0x40 + i); zlr32[i] = (uint8_t)(0x80 + i); }
 
-    char p_ztr[512], p_watch[512], p_red[512], p_sel[512], p_spn[512];
+    char p_ztr[512], p_gate[512], p_watch[512], p_red[512], p_sel[512], p_spn[512];
     snprintf(p_ztr,   sizeof(p_ztr),   "%s/zealot-base-96m-v1.ztr1", dir);
+    snprintf(p_gate,  sizeof(p_gate),  "%s/oa.zealot.gate.v1.zct1", dir);
     snprintf(p_watch, sizeof(p_watch), "%s/oa.zealot.gate-watchdog.v1.zct1", dir);
     snprintf(p_red,   sizeof(p_red),   "%s/oa.zealot.redact-bio.v1.zct1", dir);
     snprintf(p_sel,   sizeof(p_sel),   "%s/oa.zealot.select-splade.v1.zct1", dir);
     snprintf(p_spn,   sizeof(p_spn),   "%s/oa.zealot.span-pointer.v1.zct1", dir);
 
-    zb_write_ztr1_file(p_ztr, spec, bpe32, mrk32);
-    MmapFile mf_ztr = zb_mmap_readonly(p_ztr);
+    MmapFile mf_zq8 = {.fd = -1, .size = 0, .ptr = NULL};
+    MmapFile mf_gate = {.fd = -1, .size = 0, .ptr = NULL};
+    coax_t_ZealotCartridgeV1 c_gate = {0};
+    int active8_admitted = 0;
+    size_t zbpe_bytes_on_disk = 0;
+    size_t zq8_bytes_on_disk = 0;
 
+    if (zq8_path) {
+        char model_dir[512], def_zbpe[640], def_carts[640];
+        zb_dirname(zq8_path, model_dir, sizeof(model_dir));
+        if (!zbpe_path) {
+            snprintf(def_zbpe, sizeof(def_zbpe), "%s/zealot-bpe-32k.zbpe", model_dir);
+            zbpe_path = def_zbpe;
+        }
+        if (!carts_dir) {
+            snprintf(def_carts, sizeof(def_carts), "%s/cartridges-v3.4c-active8", model_dir);
+            carts_dir = def_carts;
+        }
+
+        mf_zq8 = zb_mmap_readonly(zq8_path);
+        zq8_bytes_on_disk = mf_zq8.size;
+        (void)zc_sha256_bytes((coax_rv_u8){mf_zq8.ptr, (int64_t)mf_zq8.size}, (coax_v_u8){zq8_sha32, 32});
+
+        MmapFile mf_zbpe = zb_mmap_readonly(zbpe_path);
+        zbpe_bytes_on_disk = mf_zbpe.size;
+        (void)zc_sha256_bytes((coax_rv_u8){mf_zbpe.ptr, (int64_t)mf_zbpe.size}, (coax_v_u8){bpe32, 32});
+        zb_munmap_file(&mf_zbpe);
+
+        uint32_t win_u = 0; float theta_f = 0.0f, eps_f = 0.0f;
+        memcpy(&win_u,   mf_zq8.ptr + 40, 4);
+        memcpy(&theta_f, mf_zq8.ptr + 44, 4);
+        memcpy(&eps_f,   mf_zq8.ptr + 48, 4);
+        spec.window     = (int64_t)win_u;
+        spec.rope_theta = (double)theta_f;
+        spec.eps        = (double)eps_f;
+
+        active8_admitted = zb_verify_active8_cartridges(carts_dir, spec, bpe32, zlr32);
+        if (active8_admitted != 8) {
+            fprintf(stderr, "expected 8 active8 v3.4c ZCT1 cartridges admitted, got %d\n", active8_admitted);
+            return 5;
+        }
+
+        coax_t_ZealotTrunkV1 lay = zc_ztr1_layout(spec);
+        int64_t gate_nb  = zc_cartridge_bytes(spec, 0, (coax_rv_s64){NULL, 0}, (coax_rv_t_ZcLoraTarget){NULL, 0}, (coax_rv_s64){NULL, 0}, COAX_ZcHeadKind_fixed_cls, 18);
+        int64_t watch_nb = zc_cartridge_bytes(spec, 0, (coax_rv_s64){NULL, 0}, (coax_rv_t_ZcLoraTarget){NULL, 0}, (coax_rv_s64){NULL, 0}, COAX_ZcHeadKind_cand_noul_score4_choice, 4);
+        int64_t red_nb   = zc_cartridge_bytes(spec, 0, (coax_rv_s64){NULL, 0}, (coax_rv_t_ZcLoraTarget){NULL, 0}, (coax_rv_s64){NULL, 0}, COAX_ZcHeadKind_token_bio_7, 7);
+
+        uint8_t *ztr_buf   = (uint8_t *)calloc(1, (size_t)lay.total_bytes);
+        uint8_t *gate_buf  = (uint8_t *)calloc(1, (size_t)gate_nb);
+        uint8_t *watch_buf = (uint8_t *)calloc(1, (size_t)watch_nb);
+        uint8_t *red_buf   = (uint8_t *)calloc(1, (size_t)red_nb);
+        if (!ztr_buf || !gate_buf || !watch_buf || !red_buf) { perror("calloc split"); return 5; }
+
+        coax_a32_u8 a_bpe_in, a_zlr_in;
+        memcpy(a_bpe_in.e, bpe32, 32);
+        memcpy(a_zlr_in.e, zlr32, 32);
+        coax_t_ZealotTrunkV1 tr_split = {0};
+        coax_t_ZealotCartridgeV1 carts_split[3] = {0};
+        if (zc_split_monolithic_q8(
+                (coax_rv_u8){mf_zq8.ptr, (int64_t)mf_zq8.size},
+                a_bpe_in, a_zlr_in,
+                (coax_v_u8){ztr_buf, lay.total_bytes},
+                (coax_v_t_ZealotTrunkV1){&tr_split, 1},
+                (coax_v_u8){tr_sha32, 32},
+                (coax_v_u8){gate_buf, gate_nb},
+                (coax_v_u8){watch_buf, watch_nb},
+                (coax_v_u8){red_buf, red_nb},
+                (coax_v_t_ZealotCartridgeV1){carts_split, 3}
+            ) != COAX_ZcStatus_ok) {
+            fprintf(stderr, "zc_split_monolithic_q8 failed on %s\n", zq8_path);
+            return 5;
+        }
+        zb_write_raw_file(p_ztr,   ztr_buf,   (size_t)lay.total_bytes);
+        zb_write_raw_file(p_gate,  gate_buf,  (size_t)gate_nb);
+        zb_write_raw_file(p_watch, watch_buf, (size_t)watch_nb);
+        zb_write_raw_file(p_red,   red_buf,   (size_t)red_nb);
+        free(ztr_buf);
+        free(gate_buf);
+        free(watch_buf);
+        free(red_buf);
+    } else {
+        zb_write_ztr1_file(p_ztr, spec, bpe32, mrk32);
+    }
+
+    MmapFile mf_ztr = zb_mmap_readonly(p_ztr);
     coax_t_ZealotTrunkV1 tr_v;
     coax_default_t_ZealotTrunkV1(&tr_v);
     if (zc_admit_ztr1((coax_rv_u8){mf_ztr.ptr, (int64_t)mf_ztr.size}, (coax_v_t_ZealotTrunkV1){&tr_v, 1}, (coax_v_u8){tr_sha32, 32}) != COAX_ZcStatus_ok) {
         fprintf(stderr, "zc_admit_ztr1 refused mmap ZTR1\n");
         return 5;
     }
+    spec = tr_v.spec;
+    zb_init_rope_tables(spec.rope_theta);
 
-    zb_write_zct1_file(p_watch, "oa.zealot.gate-watchdog.v1", spec, tr_sha32, bpe32, zlr32, 5, COAX_ZcHeadKind_cand_noul_score4_choice, 4, 3001ull);
-    zb_write_zct1_file(p_red,   "oa.zealot.redact-bio.v1",    spec, tr_sha32, bpe32, zlr32, 1, COAX_ZcHeadKind_token_bio_7,             7, 3002ull);
-    zb_write_zct1_file(p_sel,   "oa.zealot.select-splade.v1", spec, tr_sha32, bpe32, zlr32, 4, COAX_ZcHeadKind_matryoshka_128_splade,   128, 3003ull);
-    zb_write_zct1_file(p_spn,   "oa.zealot.span-pointer.v1",  spec, tr_sha32, bpe32, zlr32, 4, COAX_ZcHeadKind_bilinear_line_span,      512, 3004ull);
+    if (!zq8_path) {
+        zb_write_zct1_file(p_watch, "oa.zealot.gate-watchdog.v1", spec, tr_sha32, bpe32, zlr32, 5, COAX_ZcHeadKind_cand_noul_score4_choice, 4, 3001ull);
+        zb_write_zct1_file(p_red,   "oa.zealot.redact-bio.v1",    spec, tr_sha32, bpe32, zlr32, 1, COAX_ZcHeadKind_token_bio_7,             7, 3002ull);
+    }
+    zb_write_zct1_file(p_sel, "oa.zealot.select-splade.v1", spec, tr_sha32, bpe32, zlr32, 4, COAX_ZcHeadKind_matryoshka_128_splade, 128, 3003ull);
+    zb_write_zct1_file(p_spn, "oa.zealot.span-pointer.v1",  spec, tr_sha32, bpe32, zlr32, 4, COAX_ZcHeadKind_bilinear_line_span,    512, 3004ull);
 
+    if (zq8_path) mf_gate = zb_mmap_readonly(p_gate);
     MmapFile mf_watch = zb_mmap_readonly(p_watch);
     MmapFile mf_red   = zb_mmap_readonly(p_red);
     MmapFile mf_sel   = zb_mmap_readonly(p_sel);
@@ -1494,7 +2079,8 @@ int main(int argc, char **argv) {
     memcpy(a_tr.e, tr_sha32, 32);
     memcpy(a_bpe.e, bpe32, 32);
     coax_t_ZealotCartridgeV1 c_watch = {0}, c_red = {0}, c_sel = {0}, c_spn = {0};
-    if (zc_admit_cartridge((coax_rv_u8){mf_watch.ptr, (int64_t)mf_watch.size}, spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_watch, 1}) != COAX_ZcStatus_ok ||
+    if ((zq8_path && zc_admit_cartridge((coax_rv_u8){mf_gate.ptr, (int64_t)mf_gate.size}, spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_gate, 1}) != COAX_ZcStatus_ok) ||
+        zc_admit_cartridge((coax_rv_u8){mf_watch.ptr, (int64_t)mf_watch.size}, spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_watch, 1}) != COAX_ZcStatus_ok ||
         zc_admit_cartridge((coax_rv_u8){mf_red.ptr,   (int64_t)mf_red.size},   spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_red,   1}) != COAX_ZcStatus_ok ||
         zc_admit_cartridge((coax_rv_u8){mf_sel.ptr,   (int64_t)mf_sel.size},   spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_sel,   1}) != COAX_ZcStatus_ok ||
         zc_admit_cartridge((coax_rv_u8){mf_spn.ptr,   (int64_t)mf_spn.size},   spec, a_tr, a_bpe, (coax_v_t_ZealotCartridgeV1){&c_spn,   1}) != COAX_ZcStatus_ok) {
@@ -1507,7 +2093,7 @@ int main(int argc, char **argv) {
     /* Build ZB_REQ = 32 deterministic (state + 4 <|cand|> spans) turn frames of ZB_T = 16 tokens (8 STATE + 4x2 <|cand|>) */
     int64_t tids[ZB_REQ][ZB_T], docs[ZB_T], cands[ZB_T], rpos[ZB_T];
     for (int i = 0; i < ZB_T; i++) {
-        docs[i] = 0;
+        docs[i] = zq8_path ? 1 : 0;
         if (i < 8) { cands[i] = 0; rpos[i] = i; }
         else { cands[i] = 1 + (i - 8) / 2; rpos[i] = 8 + (i - 8) % 2; }
     }
@@ -1517,17 +2103,44 @@ int main(int argc, char **argv) {
             g_allow_mask[1][i][j] = (uint8_t)fe_zealot_mask_allows(3, spec.window, docs[i], docs[j], cands[i], cands[j], rpos[i], rpos[j]);
         }
     }
-    /* Explicitly verify zero-row PAD token 0 (`codes=0, scale=+0.0f`) round-trips bit-identically in mmap ZTR1 */
-    {
+    /* Explicitly verify zero-row (`codes=0, scale=+0.0f`) round-trips bit-identically in mmap ZTR1/ZCT1 */
+    if (!zq8_path) {
         uint32_t sc0_bits = 0;
         memcpy(&sc0_bits, mf_ztr.ptr + tr_v.f32_offset, 4);
         const int8_t *cd0 = (const int8_t *)(mf_ztr.ptr + tr_v.codes_offset);
         int zero_ok = (sc0_bits == 0u);
         for (int c = 0; c < ZB_D; c++) if (cd0[c] != 0) zero_ok = 0;
         if (!zero_ok) { fprintf(stderr, "zero-row round-trip check failed\n"); return 5; }
+    } else {
+        /* In trained ZQ8V0001 token 0 is byte 0x00; detached oa.zealot.redact-bio.v1 rows 7..13 are exact zero x0 rows */
+        int zero_ok = 1;
+        for (int r = 7; r < 14; r++) {
+            uint32_t sc_bits = 0;
+            memcpy(&sc_bits, mf_red.ptr + c_red.head_scales1_off + (size_t)(4 * r), 4);
+            if (sc_bits != 0u) zero_ok = 0;
+            const int8_t *cdr = (const int8_t *)(mf_red.ptr + c_red.head_codes1_off + (size_t)r * ZB_D);
+            for (int c = 0; c < ZB_D; c++) if (cdr[c] != 0) zero_ok = 0;
+        }
+        if (!zero_ok) { fprintf(stderr, "redact x0 zero-row round-trip check failed\n"); return 5; }
     }
     for (int r = 0; r < ZB_REQ; r++) {
-        for (int i = 0; i < ZB_T; i++) tids[r][i] = (int64_t)(1 + (zb_splitmix(4400ull + (uint64_t)r, (uint64_t)i) % (ZB_VOCAB - 1)));
+        if (zq8_path) {
+            /* Canonical ZLG1 state framing ([CLS], caste, <|seg:state|>, [GOAL], tok, [TOOL_OUT], tok, <|seg:state_end|>, 4x <|cand|>) */
+            tids[r][0] = 32736;
+            tids[r][1] = 32737 + (r % 3);
+            tids[r][2] = 32759;
+            tids[r][3] = 32740;
+            tids[r][4] = (int64_t)(256 + (zb_splitmix(4400ull + (uint64_t)r, 4ull) % 16384));
+            tids[r][5] = 32745;
+            tids[r][6] = (int64_t)(256 + (zb_splitmix(4400ull + (uint64_t)r, 6ull) % 16384));
+            tids[r][7] = 32760;
+            for (int c = 0; c < 4; c++) {
+                tids[r][8 + 2 * c]     = 32757;
+                tids[r][8 + 2 * c + 1] = (int64_t)(256 + (zb_splitmix(5500ull + (uint64_t)r, (uint64_t)c) % 16384));
+            }
+        } else {
+            for (int i = 0; i < ZB_T; i++) tids[r][i] = (int64_t)(1 + (zb_splitmix(4400ull + (uint64_t)r, (uint64_t)i) % (ZB_VOCAB - 1)));
+        }
     }
 
     /* 1. Quality Card (FE_CARD_KL <= 0.001) & <|cand|> permutation determinism across ZB_REQ = 32 frames */
@@ -1538,12 +2151,24 @@ int main(int argc, char **argv) {
     int det_pass = 0;
     double worst_logit_diff = 0.0;
 
-    double l_ref_all[ZB_REQ][132];
+    static double l_ref_all[ZB_REQ][132];
+    static double h_ztr_all[ZB_REQ][ZB_T * ZB_D];
+    static double x0_ztr_all[ZB_REQ][ZB_T * ZB_D];
+    static double h_zq8_all[ZB_REQ][ZB_T * ZB_D];
+    static double l_gwr_mono_all[ZB_REQ][134];
+    static double l_gwr_raw_all[ZB_REQ][134];
     {
         ZbRefBatchCtx rctx = {
-            .tr = tr_v, .tr_mmap = mf_ztr.ptr, .tids = tids, .docs = docs, .cands = cands, .rpos = rpos,
-            .c_watch = c_watch, .c_red = c_red, .c_spn = c_spn,
-            .m_watch = mf_watch.ptr, .m_red = mf_red.ptr, .m_spn = mf_spn.ptr, .l_ref_all = l_ref_all
+            .tr = tr_v, .tr_mmap = mf_ztr.ptr, .zq8_mmap = mf_zq8.ptr,
+            .tids = tids, .docs = docs, .cands = cands, .rpos = rpos,
+            .c_gate = c_gate, .c_watch = c_watch, .c_red = c_red, .c_spn = c_spn,
+            .m_gate = mf_gate.ptr, .m_watch = mf_watch.ptr, .m_red = mf_red.ptr, .m_spn = mf_spn.ptr,
+            .l_ref_all = l_ref_all,
+            .h_ztr_all = zq8_path ? h_ztr_all : NULL,
+            .x0_ztr_all = zq8_path ? x0_ztr_all : NULL,
+            .h_zq8_all = zq8_path ? h_zq8_all : NULL,
+            .l_gwr_mono_all = zq8_path ? l_gwr_mono_all : NULL,
+            .l_gwr_raw_all = zq8_path ? l_gwr_raw_all : NULL
         };
         atomic_init(&rctx.next_req, 0);
         pthread_t rth[8];
@@ -1554,10 +2179,23 @@ int main(int argc, char **argv) {
         for (int w = 0; w < 8; w++) pthread_join(rth[w], NULL);
         pthread_attr_destroy(&rattr);
     }
+
+    double split_f64_trunk_max_diff = 0.0;
+    double split_f64_logits_max_diff = 0.0;
+    double split_q8_vs_raw_worst_diff = 0.0;
+    /* Per-frame GWR distribution slots: 7(gate) + 2(comp) + 2(dest) + 4(watch_s) + 4(score4) + 2(thrash) + 4(cand) + 16*7(bio) = 137 probs, 23 items */
+    const int GWR_PROBS = 137;
+    const int GWR_ITEMS = 23;
+    static double p_gwr_raw[ZB_REQ * 137], p_gwr_q8[ZB_REQ * 137];
+    static coax_t_PqItem gwr_items[ZB_REQ * 23];
+
     for (int r = 0; r < ZB_REQ; r++) {
         const double *l_ref = l_ref_all[r];
         double l_q8[132], l_perm[132];
-        zb_forward_q8_neon(gcd_q, tr_v, mf_ztr.ptr, 1280, tids[r], docs, cands, rpos, ZB_T, c_watch, mf_watch.ptr, c_red, mf_red.ptr, c_spn, mf_spn.ptr, l_q8);
+        float h_fin_q8[ZB_T * ZB_D];
+        zb_forward_q8_neon_ex(gcd_q, tr_v, mf_ztr.ptr, 1280, tids[r], docs, cands, rpos, ZB_T,
+                              c_watch, mf_watch.ptr, c_red, mf_red.ptr, c_spn, mf_spn.ptr,
+                              l_q8, zq8_path ? h_fin_q8 : NULL);
         for (int i = 0; i < L_OUT; i++) {
             double d = fabs(l_q8[i] - l_ref[i]);
             if (d > worst_logit_diff) worst_logit_diff = d;
@@ -1575,6 +2213,53 @@ int main(int argc, char **argv) {
         zb_softmax(l_ref + so + 8, 8, p_ref + base + so + 8); zb_softmax(l_q8 + so + 8, 8, p_q8 + base + so + 8);
         items[ibase + 1 + ZB_T]     = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 8, .start = base + so,     .gold = zb_argmax(l_ref + so, 8),     .abstain = -1};
         items[ibase + 1 + ZB_T + 1] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 8, .start = base + so + 8, .gold = zb_argmax(l_ref + so + 8, 8), .abstain = -1};
+
+        if (zq8_path) {
+            for (int idx = 0; idx < ZB_T * ZB_D; idx++) {
+                double dh = fabs(h_zq8_all[r][idx] - h_ztr_all[r][idx]);
+                if (dh > split_f64_trunk_max_diff) split_f64_trunk_max_diff = dh;
+            }
+            double l_gwr_split_f64[134];
+            zb_eval_gwr_f64_from_h(h_ztr_all[r], x0_ztr_all[r], cands, ZB_T,
+                                   c_gate, mf_gate.ptr, c_watch, mf_watch.ptr, c_red, mf_red.ptr,
+                                   l_gwr_split_f64);
+            for (int i = 0; i < 134; i++) {
+                double dl = fabs(l_gwr_mono_all[r][i] - l_gwr_split_f64[i]);
+                if (dl > split_f64_logits_max_diff) split_f64_logits_max_diff = dl;
+            }
+
+            double l_gwr_q8[134];
+            zb_eval_gate_q8_from_h(h_fin_q8, cands, ZB_T, c_gate, mf_gate.ptr, l_gwr_q8);
+            memcpy(l_gwr_q8 + 18, l_q8,     4 * sizeof(double));
+            memcpy(l_gwr_q8 + 22, l_q8 + 4, (size_t)(7 * ZB_T) * sizeof(double));
+
+            const double *l_raw = l_gwr_raw_all[r];
+            for (int i = 0; i < 134; i++) {
+                double dq = fabs(l_gwr_q8[i] - l_raw[i]);
+                if (dq > split_q8_vs_raw_worst_diff) split_q8_vs_raw_worst_diff = dq;
+            }
+            int pb = r * GWR_PROBS, gi = r * GWR_ITEMS;
+            zb_softmax(l_raw + 0,  7, p_gwr_raw + pb + 0);  zb_softmax(l_gwr_q8 + 0,  7, p_gwr_q8 + pb + 0);
+            gwr_items[gi + 0] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 7, .start = pb + 0, .gold = zb_argmax(l_raw + 0, 7), .abstain = -1};
+            zb_bernoulli2(l_raw[7],  p_gwr_raw + pb + 7);   zb_bernoulli2(l_gwr_q8[7],  p_gwr_q8 + pb + 7);
+            gwr_items[gi + 1] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 2, .start = pb + 7, .gold = zb_argmax(p_gwr_raw + pb + 7, 2), .abstain = -1};
+            zb_bernoulli2(l_raw[8],  p_gwr_raw + pb + 9);   zb_bernoulli2(l_gwr_q8[8],  p_gwr_q8 + pb + 9);
+            gwr_items[gi + 2] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 2, .start = pb + 9, .gold = zb_argmax(p_gwr_raw + pb + 9, 2), .abstain = -1};
+            zb_softmax(l_raw + 9,  4, p_gwr_raw + pb + 11); zb_softmax(l_gwr_q8 + 9,  4, p_gwr_q8 + pb + 11);
+            gwr_items[gi + 3] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 4, .start = pb + 11, .gold = zb_argmax(l_raw + 9, 4), .abstain = -1};
+            zb_softmax(l_raw + 13, 4, p_gwr_raw + pb + 15); zb_softmax(l_gwr_q8 + 13, 4, p_gwr_q8 + pb + 15);
+            gwr_items[gi + 4] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 4, .start = pb + 15, .gold = zb_argmax(l_raw + 13, 4), .abstain = -1};
+            zb_bernoulli2(l_raw[17], p_gwr_raw + pb + 19);  zb_bernoulli2(l_gwr_q8[17], p_gwr_q8 + pb + 19);
+            gwr_items[gi + 5] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 2, .start = pb + 19, .gold = zb_argmax(p_gwr_raw + pb + 19, 2), .abstain = -1};
+            zb_softmax(l_raw + 18, 4, p_gwr_raw + pb + 21); zb_softmax(l_gwr_q8 + 18, 4, p_gwr_q8 + pb + 21);
+            gwr_items[gi + 6] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 4, .start = pb + 21, .gold = zb_argmax(l_raw + 18, 4), .abstain = -1};
+            for (int tk = 0; tk < ZB_T; tk++) {
+                int loff = 22 + tk * 7, poff = 25 + tk * 7;
+                zb_softmax(l_raw + loff, 7, p_gwr_raw + pb + poff);
+                zb_softmax(l_gwr_q8 + loff, 7, p_gwr_q8 + pb + poff);
+                gwr_items[gi + 7 + tk] = (coax_t_PqItem){.kind = COAX_QrKind_choice, .count = 7, .start = pb + poff, .gold = zb_argmax(l_raw + loff, 7), .abstain = -1};
+            }
+        }
 
         /* Reorder <|cand|>_1..4 -> [cand_3, cand_4, cand_1, cand_2] and verify exact invariance */
         int64_t t_perm[ZB_T], c_perm[ZB_T];
@@ -1610,6 +2295,24 @@ int main(int argc, char **argv) {
         (coax_v_f64){p_q8,  ZB_REQ * L_OUT},
         (int64_t)(mf_ztr.size + mf_watch.size + mf_red.size + mf_spn.size)
     );
+    coax_t_QzCard gwr_card = {0};
+    if (zq8_path) {
+        gwr_card = qz_card(
+            (coax_t_QzBound){.kl = 0.001, .agreement = 0.95},
+            (coax_v_t_PqItem){gwr_items, ZB_REQ * GWR_ITEMS},
+            (coax_v_f64){p_gwr_raw, ZB_REQ * GWR_PROBS},
+            (coax_v_f64){p_gwr_q8,  ZB_REQ * GWR_PROBS},
+            (int64_t)(mf_ztr.size + mf_gate.size + mf_watch.size + mf_red.size)
+        );
+    }
+
+    /* Shut down parity worker pool and release monolithic ZQ8V0001 mmap before timing so only ZTR1 + 3 ZCT1 occupy SLC! */
+    zb_shutdown_pool();
+    if (zq8_path) {
+        zb_munmap_file(&mf_zq8);
+    }
+    (void)posix_madvise((void *)mf_ztr.ptr, mf_ztr.size, POSIX_MADV_WILLNEED);
+    zb_ensure_pool();
 
     /* 2. Warm-up + 4x50 block-interleaved (ctl 1280 -> cand 640 -> ctl 1280 -> cand 640) 200-run latency measurements */
     double z_sink[244];
@@ -1639,6 +2342,7 @@ int main(int argc, char **argv) {
     }
 
     /* 3. Domain-shifted adaptation benchmark: head-only vs r=8 Null(U) LoRA vs full-trunk */
+    zb_shutdown_pool();
     coax_t_ZcAdaptationBenchReceipt adapt = zc_benchmark_lora_vs_head_vs_full(24, 1.5);
 
     int64_t p99_1280 = fe_rank((coax_v_s64){ns_1280, runs}, 99);
@@ -1646,10 +2350,23 @@ int main(int argc, char **argv) {
     int64_t p50_1280 = fe_rank((coax_v_s64){ns_1280, runs}, 50);
     int64_t p50_640  = fe_rank((coax_v_s64){ns_640,  runs}, 50);
 
-    uint8_t tr_hex[65] = {0};
-    (void)zc_bytes32_to_hex64(a_tr, (coax_v_u8){tr_hex, 64});
+    uint8_t tr_hex[65] = {0}, bpe_hex[65] = {0}, zq8_hex[65] = {0};
+    (void)zc_bytes32_to_hex64(a_tr,  (coax_v_u8){tr_hex,  64});
+    (void)zc_bytes32_to_hex64(a_bpe, (coax_v_u8){bpe_hex, 64});
+    if (zq8_path) {
+        coax_a32_u8 a_zq8;
+        memcpy(a_zq8.e, zq8_sha32, 32);
+        (void)zc_bytes32_to_hex64(a_zq8, (coax_v_u8){zq8_hex, 64});
+    }
 
-    int all_ok = card.promoted && card.kl <= 0.001 && replay_det == 1.0 &&
+    int split_ok = !zq8_path || (
+        split_f64_trunk_max_diff == 0.0 &&
+        split_f64_logits_max_diff == 0.0 &&
+        gwr_card.promoted && gwr_card.kl <= 0.001 &&
+        active8_admitted == 8
+    );
+
+    int all_ok = split_ok && card.promoted && card.kl <= 0.001 && replay_det == 1.0 &&
                  p99_1280 < 2500000LL && p99_640 < 1100000LL &&
                  mf_sel.size <= 8388608u && mf_spn.size <= 8388608u &&
                  adapt.status == COAX_ZcStatus_ok && adapt.lora_benign_drift_frob == 0.0;
@@ -1662,10 +2379,26 @@ int main(int argc, char **argv) {
     fprintf(o, "  \"engine\": \"zealot-q8-simd-v1 (ARM64 NEON i8mm vmmlaq_s32 + vdotq_s32 + 12-worker non-blocking i8mm tile-DAG)\",\n");
     fprintf(o, "  \"machine\": \"%s\",\n", machine);
     fprintf(o, "  \"commit\": \"%s\",\n", commit);
-    fprintf(o, "  \"checkpoint_provenance\": \"deterministic-synthetic-untrained-ztr1-zct1 (awaiting psionic#1295 zealot-gate-96m-q8-v1 trained weights)\",\n");
+    if (zq8_path) {
+        fprintf(o, "  \"checkpoint_provenance\": \"trained-zealot-gate-96m-q8-v1 (ZQ8V0001 sha256=%s split via #authority zc_split_monolithic_q8 into ZTR1 + Gate/Watchdog/Redact ZCT1)\",\n",
+                (const char *)zq8_hex);
+        fprintf(o, "  \"source_monolithic_zq8\": {\"magic\": \"ZQ8V0001\", \"bytes_on_disk\": %zu, \"sha256\": \"%s\", \"bpe_zbpe_bytes\": %zu, \"bpe_sha256\": \"%s\"},\n",
+                zq8_bytes_on_disk, (const char *)zq8_hex, zbpe_bytes_on_disk, (const char *)bpe_hex);
+        fprintf(o, "  \"mounted_active8_v34c\": {\"admitted_cartridges\": %d, \"expected\": 8, \"lora_layers\": \"L4..L14 (22 slices, r=16)\"},\n",
+                active8_admitted);
+        fprintf(o, "  \"monolithic_vs_split_parity\": {\"f64_trunk_max_abs_diff\": %.17g, \"f64_logits_max_abs_diff\": %.17g, \"q8_simd_vs_raw_f32_heads_card\": {\"items\": %lld, \"agreement\": %.6f, \"agreement_low\": %.6f, \"kl\": %.9g, \"kl_high\": %.9g, \"kl_bound\": 0.001, \"worst_logit_diff\": %.9g, \"promoted\": %s}},\n",
+                split_f64_trunk_max_diff, split_f64_logits_max_diff,
+                (long long)gwr_card.items, gwr_card.agreement, gwr_card.agreement_low,
+                gwr_card.kl, gwr_card.kl_high, split_q8_vs_raw_worst_diff, gwr_card.promoted ? "true" : "false");
+    } else {
+        fprintf(o, "  \"checkpoint_provenance\": \"deterministic-synthetic-untrained-ztr1-zct1\",\n");
+    }
     fprintf(o, "  \"trunk_ztr1\": {\"magic\": \"ZTR1\", \"mmap_shared_readonly\": true, \"bytes_on_disk\": %zu, \"sha256\": \"%s\", \"matformer_extra_disk_bytes\": 0},\n",
             mf_ztr.size, (const char *)tr_hex);
     fprintf(o, "  \"cartridges_zct1\": [\n");
+    if (zq8_path) {
+        fprintf(o, "    {\"id\": \"oa.zealot.gate.v1\", \"head_kind\": \"fixed_cls\", \"bytes_on_disk\": %zu, \"detached_from_zq8\": true},\n", mf_gate.size);
+    }
     fprintf(o, "    {\"id\": \"oa.zealot.gate-watchdog.v1\", \"head_kind\": \"cand_noul_score4_choice\", \"bytes_on_disk\": %zu, \"mounted_in_3stack\": true},\n", mf_watch.size);
     fprintf(o, "    {\"id\": \"oa.zealot.redact-bio.v1\", \"head_kind\": \"token_bio_7\", \"bytes_on_disk\": %zu, \"mounted_in_3stack\": true},\n", mf_red.size);
     fprintf(o, "    {\"id\": \"oa.zealot.span-pointer.v1\", \"head_kind\": \"bilinear_line_span\", \"bytes_on_disk\": %zu, \"mounted_in_3stack\": true},\n", mf_spn.size);
@@ -1686,21 +2419,33 @@ int main(int argc, char **argv) {
     fprintf(o, "  \"gate_verdict\": \"%s\"\n}\n", all_ok ? "met" : "missed");
     fclose(o);
 
-    printf("ZTR1 mmap %.2f MB + 3 ZCT1 cartridges (%.1f KB, %.1f KB, %.2f MB; Select %.2f MB) | card %s (KL=%.6g <= 0.001, agree=%.4f) | replay_det=%.1f | d_ff=1280 P50=%.3f ms P99=%.3f ms (<2.5ms) | m_g=640 P50=%.3f ms P99=%.3f ms (<1.1ms) | LoRA r=8 acc=%.2f vs head=%.2f full=%.2f (drift=%.1g) | verdict=%s\n",
-           mf_ztr.size / 1e6, mf_watch.size / 1e3, mf_red.size / 1e3, mf_spn.size / 1e6, mf_sel.size / 1e6,
-           card.promoted ? "PROMOTED" : "FAILED", card.kl, card.agreement, replay_det,
-           p50_1280 / 1e6, p99_1280 / 1e6, p50_640 / 1e6, p99_640 / 1e6,
-           adapt.lora_r8_cls_acc, adapt.head_only_cls_acc, adapt.full_trunk_cls_acc, adapt.lora_benign_drift_frob,
-           all_ok ? "MET" : "MISSED");
-
-    if (g_pool_inited) {
-        atomic_store_explicit(&g_pool.stop, 1, memory_order_release);
-        for (int w = 1; w < ZB_WORKERS; w++) pthread_join(g_threads[w - 1], NULL);
+    if (zq8_path) {
+        printf("ZQ8V0001 (%s) -> ZTR1 mmap %.2f MB (%s) | f64 trunk_diff=%.17g logit_diff=%.17g | GWR q8_simd vs raw f32 %s (KL=%.6g <= 0.001, agree=%.4f) | active8=%d/8 | 3-stack card %s (KL=%.6g, agree=%.4f) | replay_det=%.1f | d_ff=1280 P50=%.3f ms P99=%.3f ms (<2.5ms) | m_g=640 P50=%.3f ms P99=%.3f ms (<1.1ms) | verdict=%s\n",
+               (const char *)zq8_hex, mf_ztr.size / 1e6, (const char *)tr_hex,
+               split_f64_trunk_max_diff, split_f64_logits_max_diff,
+               gwr_card.promoted ? "PROMOTED" : "FAILED", gwr_card.kl, gwr_card.agreement,
+               active8_admitted,
+               card.promoted ? "PROMOTED" : "FAILED", card.kl, card.agreement, replay_det,
+               p50_1280 / 1e6, p99_1280 / 1e6, p50_640 / 1e6, p99_640 / 1e6,
+               all_ok ? "MET" : "MISSED");
+    } else {
+        printf("ZTR1 mmap %.2f MB + 3 ZCT1 cartridges (%.1f KB, %.1f KB, %.2f MB; Select %.2f MB) | card %s (KL=%.6g <= 0.001, agree=%.4f) | replay_det=%.1f | d_ff=1280 P50=%.3f ms P99=%.3f ms (<2.5ms) | m_g=640 P50=%.3f ms P99=%.3f ms (<1.1ms) | LoRA r=8 acc=%.2f vs head=%.2f full=%.2f (drift=%.1g) | verdict=%s\n",
+               mf_ztr.size / 1e6, mf_watch.size / 1e3, mf_red.size / 1e3, mf_spn.size / 1e6, mf_sel.size / 1e6,
+               card.promoted ? "PROMOTED" : "FAILED", card.kl, card.agreement, replay_det,
+               p50_1280 / 1e6, p99_1280 / 1e6, p50_640 / 1e6, p99_640 / 1e6,
+               adapt.lora_r8_cls_acc, adapt.head_only_cls_acc, adapt.full_trunk_cls_acc, adapt.lora_benign_drift_frob,
+               all_ok ? "MET" : "MISSED");
     }
+
+    zb_shutdown_pool();
     zb_munmap_file(&mf_spn);
     zb_munmap_file(&mf_sel);
     zb_munmap_file(&mf_red);
     zb_munmap_file(&mf_watch);
+    if (zq8_path) {
+        zb_munmap_file(&mf_gate);
+        zb_munmap_file(&mf_zq8);
+    }
     zb_munmap_file(&mf_ztr);
     return all_ok ? 0 : 1;
 }

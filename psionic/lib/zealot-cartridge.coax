@@ -26,6 +26,13 @@ ZC_SPAN_MAX_LINES            :: 512;
 ZC_MIN_T_CAL                 :: 0.0001;  // Safe temperature floor so 1.0 / t_cal <= 1e4 never overflows
 ZC_LORA_ORTHO_TOL            :: 0.00001; // 1.0e-5 == NS_ORTHO_TOL (MM-02 nullspace.coax)
 ZC_S64_MAX                   :: 9223372036854775807;
+ZC_ZQ8_MAGIC                 :: "ZQ8V0001";
+ZC_ZQ8_HEADER_BYTES          :: 64;
+ZC_ZQ8_FILE_HEAD_ROWS        :: 27;
+ZC_ZQ8_TASK_HEAD_ROWS        :: 26;
+ZC_SPLIT_GATE_ROWS           :: 18;
+ZC_SPLIT_WATCH_ROWS          :: 4;
+ZC_SPLIT_REDACT_ROWS         :: 7;
 
 ZcStatus :: enum u8 {
     ok;
@@ -3496,4 +3503,590 @@ zc_benchmark_lora_vs_head_vs_full :: (steps: int, lr: f64) -> ZcAdaptationBenchR
     cv_bad.head_codes2_off = mt - 11; #assert !zc_cartridge_struct_valid(cv_bad, 0, mt);
     cv_bad = cv; cv_bad.head_bias_off = mt - 16; #assert zc_cartridge_struct_valid(cv_bad, 0, mt);
     cv_bad.head_bias_off = mt - 15; #assert !zc_cartridge_struct_valid(cv_bad, 0, mt);
+}
+
+// ============================================================================
+// Increment 6: `#authority` `ZQ8V0001` -> `ZTR1` + `ZCT1` (`Gate+Watchdog+Redact`) Splitter
+// ============================================================================
+
+// Split a monolithic `ZQ8V0001` `FeZealotQ8` checkpoint (`zealot-gate-96m-q8-v1.zq8`, `head_rows == 27`)
+// losslessly into an immutable `ZTR1` trunk (`manifest_merkle_root = SHA256(zq8_bytes)`, permuting
+// `ZQ8V0001` per-layer norms `[rms_a, rms_f, rms_q, rms_k, x0_alpha, pad]` into `ZTR1`'s canonical
+// `[rms_a, rms_q, rms_k, rms_f, x0_alpha, pad]`) plus 3 detached `#authority`-admitted `ZCT1` cartridges:
+//   - `out_cartridges[0]`: `oa.zealot.gate.v1` (`fixed_cls`, `18` STATE rows `[0..12, 14..17, 25]`)
+//   - `out_cartridges[1]`: `oa.zealot.gate-watchdog.v1` (`cand_noul_score4_choice`, `<|cand|>` row `13`)
+//   - `out_cartridges[2]`: `oa.zealot.redact-bio.v1` (`token_bio_7`, `7` BIO rows `18..24` + zero `x0` rows)
+zc_split_monolithic_q8 :: (
+    zq8_bytes: [] const u8,
+    bpe_sha256: [32] u8,
+    exposure_ledger_sha256: [32] u8,
+    out_ztr1_bytes: [] u8,
+    out_trunk: [] ZealotTrunkV1,
+    out_trunk_sha256: [] u8,
+    out_gate_zct1: [] u8,
+    out_watch_zct1: [] u8,
+    out_redact_zct1: [] u8,
+    out_cartridges: [] ZealotCartridgeV1
+) -> ZcStatus #export_c #effects(all) {
+    if zq8_bytes.count < ZC_ZQ8_HEADER_BYTES || out_trunk.count < 1 || out_trunk_sha256.count < 32 || out_cartridges.count < 3 {
+        return ZcStatus.storage;
+    }
+    for i: 0..<8 {
+        if zq8_bytes[i] != ZC_ZQ8_MAGIC[i] { return ZcStatus.bad_magic; }
+    }
+    hdr_hr     := zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 36));
+    theta_bits := zc_get_u32_le(zq8_bytes, 44);
+    eps_bits   := zc_get_u32_le(zq8_bytes, 48);
+    if hdr_hr != ZC_ZQ8_FILE_HEAD_ROWS || !zc_param_bits_valid(theta_bits) || !zc_param_bits_valid(eps_bits) {
+        return ZcStatus.bad_trunk_spec;
+    }
+    spec := FeZealotSpec.{
+        vocab_size = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 8)),
+        d_model    = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 12)),
+        n_layers   = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 16)),
+        n_heads    = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 20)),
+        n_kv_heads = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 24)),
+        d_head     = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 28)),
+        d_ff       = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 32)),
+        window     = zc_u32_to_s32_int(zc_get_u32_le(zq8_bytes, 40)),
+        rope_theta = f64(f32_from_bits(theta_bits)),
+        eps        = f64(f32_from_bits(eps_bits))
+    };
+    if !fe_zealot_spec_valid(spec) { return ZcStatus.bad_trunk_spec; }
+    if spec.d_model < 32 { return ZcStatus.bad_trunk_spec; } // mutant: equivalent (d_model == n_heads * d_head with even d_head >= 4 is always even, never 31)
+    if spec.d_model > 768 { return ZcStatus.bad_trunk_spec; } // mutant: equivalent (d_model == n_heads * d_head with even d_head >= 4 is always even, never 769)
+
+    if !zc_bytes32_nonzero(bpe_sha256) { return ZcStatus.bpe_mismatch; }
+    if !zc_bytes32_nonzero(exposure_ledger_sha256) { return ZcStatus.bad_exposure_seal; }
+
+    expected_zq8 := fe_zealot_q8_bytes(spec, ZC_ZQ8_FILE_HEAD_ROWS);
+    lay := zc_ztr1_layout(spec);
+    el: [1] int;
+    et: [1] ZcLoraTarget;
+    gate_nb   := zc_cartridge_bytes(spec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, ZC_SPLIT_GATE_ROWS);
+    watch_nb  := zc_cartridge_bytes(spec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, ZC_SPLIT_WATCH_ROWS);
+    redact_nb := zc_cartridge_bytes(spec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, ZC_SPLIT_REDACT_ROWS);
+    if zq8_bytes.count != expected_zq8 || out_ztr1_bytes.count != lay.total_bytes ||
+       out_gate_zct1.count != gate_nb || out_watch_zct1.count != watch_nb || out_redact_zct1.count != redact_nb {
+        return ZcStatus.storage;
+    }
+
+    d := spec.d_model;
+    kv_dim := spec.n_kv_heads * spec.d_head;
+    d_rows := (d + 2 * kv_dim) + d + spec.n_heads + 2 * spec.d_ff;
+    layer_rows := d_rows + d;
+    layer_norms := 2 * d + 2 * spec.d_head + 2;
+    layer_codes := d_rows * d + d * spec.d_ff;
+    emb_codes_n := spec.vocab_size * d;
+    emb_scales_b := 4 * spec.vocab_size;
+
+    head_section_off := ZC_ZQ8_HEADER_BYTES + emb_codes_n + emb_scales_b + spec.n_layers * (4 * layer_norms + 4 * layer_rows + layer_codes) + 4 * d;
+    meta_off := head_section_off + 4 * ZC_ZQ8_TASK_HEAD_ROWS * d;
+
+    tc_bits := zc_get_u32_le(zq8_bytes, meta_off + 4 * 29);
+    tg_bits := zc_get_u32_le(zq8_bytes, meta_off + 4 * 30);
+    if !zc_param_bits_valid(tc_bits) || !zc_param_bits_valid(tg_bits) {
+        return ZcStatus.bad_calibration;
+    }
+    raw_tc := f64(f32_from_bits(tc_bits));
+    raw_tg := f64(f32_from_bits(tg_bits));
+    t_cand := ifx raw_tc == 0.0 then 1.0 else raw_tc;
+    t_gate := ifx raw_tg == 0.0 then 1.0 else raw_tg;
+    cal_gate   := ZcCalibration.{t_cal = t_gate, q_alpha = ZC_DEFAULT_ALPHA_FN, max_readonly_high_effort_rate = 0.20};
+    cal_watch  := ZcCalibration.{t_cal = t_cand, q_alpha = ZC_DEFAULT_ALPHA_FN, max_readonly_high_effort_rate = 0.20};
+    cal_redact := ZcCalibration.{t_cal = 1.0,    q_alpha = ZC_DEFAULT_ALPHA_FN, max_readonly_high_effort_rate = 0.20};
+    if !zc_calibration_valid(cal_gate) || !zc_calibration_valid(cal_watch) {
+        return ZcStatus.bad_calibration;
+    }
+
+    q_row: [768] f64;
+    all_sc: [26] f32;
+    all_cd: [19968] s8;
+    all_bi: [26] f32;
+    sc1: [1] f32;
+    for r: 0..<ZC_ZQ8_TASK_HEAD_ROWS {
+        bi_bits := zc_get_u32_le(zq8_bytes, meta_off + 4 * r);
+        if !zc_param_bits_valid(bi_bits) { return ZcStatus.bad_scale; }
+        all_bi[r] = f32_from_bits(bi_bits);
+        row_byte_off := head_section_off + 4 * (r * d);
+        for c: 0..<d {
+            wb := zc_get_u32_le(zq8_bytes, row_byte_off + 4 * c);
+            if !zc_param_bits_valid(wb) { return ZcStatus.bad_scale; }
+            q_row[c] = f64(f32_from_bits(wb));
+        }
+        _ = fe_zealot_quantize_sym_row(q_row[0..<d], all_cd[r * d..<(r + 1) * d], sc1[..]);
+        all_sc[r] = sc1[0];
+    }
+
+    mrk: [32] u8;
+    _ = zc_sha256_bytes(zq8_bytes, mrk[..]);
+    for i: 0..<8 { out_ztr1_bytes[i] = ZC_ZTR1_MAGIC[i]; }
+    zc_put_u32_le(out_ztr1_bytes, 8,  cast(u32) 1);
+    zc_put_u32_le(out_ztr1_bytes, 12, cast(u32) spec.vocab_size);
+    zc_put_u32_le(out_ztr1_bytes, 16, cast(u32) spec.d_model);
+    zc_put_u32_le(out_ztr1_bytes, 20, cast(u32) spec.n_layers);
+    zc_put_u32_le(out_ztr1_bytes, 24, cast(u32) spec.n_heads);
+    zc_put_u32_le(out_ztr1_bytes, 28, cast(u32) spec.n_kv_heads);
+    zc_put_u32_le(out_ztr1_bytes, 32, cast(u32) spec.d_head);
+    zc_put_u32_le(out_ztr1_bytes, 36, cast(u32) spec.d_ff);
+    zc_put_u32_le(out_ztr1_bytes, 40, cast(u32) spec.window);
+    zc_put_u32_le(out_ztr1_bytes, 44, cast(u32) 0);
+    zc_put_u64_le(out_ztr1_bytes, 48, f64_bits(spec.rope_theta));
+    zc_put_u64_le(out_ztr1_bytes, 56, f64_bits(spec.eps));
+    for i: 0..<32 {
+        out_ztr1_bytes[64 + i] = bpe_sha256[i];
+        out_ztr1_bytes[96 + i] = mrk[i];
+    }
+
+    norm_sec_off := lay.f32_offset + 4 * lay.f32_scales_count;
+    cur := ZC_ZQ8_HEADER_BYTES;
+    for i: 0..<emb_codes_n {
+        out_ztr1_bytes[lay.codes_offset + i] = zq8_bytes[cur + i];
+    }
+    cur += emb_codes_n;
+    for i: 0..<emb_scales_b {
+        out_ztr1_bytes[lay.f32_offset + i] = zq8_bytes[cur + i];
+    }
+    cur += emb_scales_b;
+
+    two_dh := 2 * spec.d_head;
+    for l: 0..<spec.n_layers {
+        src_nm := cur;
+        cur += 4 * layer_norms;
+        src_sc := cur;
+        cur += 4 * layer_rows;
+        src_cd := cur;
+        cur += layer_codes;
+
+        dst_nm := norm_sec_off + 4 * (l * layer_norms);
+        for idx: 0..<layer_norms {
+            src_idx := ifx idx < d then idx else (ifx idx < d + two_dh then d + idx else (ifx idx < 2 * d + two_dh then idx - two_dh else idx));
+            zc_put_u32_le(out_ztr1_bytes, dst_nm + 4 * idx, zc_get_u32_le(zq8_bytes, src_nm + 4 * src_idx));
+        }
+
+        dst_sc := lay.f32_offset + 4 * (spec.vocab_size + l * layer_rows);
+        for i: 0..<(4 * layer_rows) {
+            out_ztr1_bytes[dst_sc + i] = zq8_bytes[src_sc + i];
+        }
+        dst_cd := lay.codes_offset + emb_codes_n + l * layer_codes;
+        for i: 0..<layer_codes {
+            out_ztr1_bytes[dst_cd + i] = zq8_bytes[src_cd + i];
+        }
+    }
+
+    dst_fin := norm_sec_off + 4 * (spec.n_layers * layer_norms);
+    for i: 0..<(4 * d) {
+        out_ztr1_bytes[dst_fin + i] = zq8_bytes[cur + i];
+    }
+
+    st_tr := zc_admit_ztr1(out_ztr1_bytes, out_trunk, out_trunk_sha256);
+    if st_tr != ZcStatus.ok { return st_tr; }
+
+    tr_sha_arr: [32] u8;
+    for i: 0..<32 { tr_sha_arr[i] = out_trunk_sha256[i]; }
+    tmp_c: [1] ZealotCartridgeV1;
+
+    f_gate: [36] f32;
+    c_gate: [13824] s8;
+    for r: 0..<ZC_SPLIT_GATE_ROWS {
+        src_r := ifx r < 13 then r else (ifx r < 17 then r + 1 else 25);
+        f_gate[r] = all_sc[src_r];
+        f_gate[ZC_SPLIT_GATE_ROWS + r] = all_bi[src_r];
+        for c: 0..<d {
+            c_gate[r * d + c] = all_cd[src_r * d + c];
+        }
+    }
+    _ = zc_pack_cartridge(
+        "oa.zealot.gate.v1", spec, tr_sha_arr, bpe_sha256, exposure_ledger_sha256, "Apache-2.0",
+        0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, ZC_SPLIT_GATE_ROWS, cal_gate,
+        f_gate[..], c_gate[0..<(ZC_SPLIT_GATE_ROWS * d)], out_gate_zct1
+    );
+    _ = zc_admit_cartridge(out_gate_zct1, spec, tr_sha_arr, bpe_sha256, tmp_c[..]);
+    out_cartridges[0] = tmp_c[0];
+
+    f_watch: [8] f32;
+    c_watch: [3072] s8;
+    for r: 0..<ZC_SPLIT_WATCH_ROWS {
+        f_watch[r] = all_sc[13];
+        f_watch[ZC_SPLIT_WATCH_ROWS + r] = all_bi[13];
+        for c: 0..<d {
+            c_watch[r * d + c] = all_cd[13 * d + c];
+        }
+    }
+    _ = zc_pack_cartridge(
+        "oa.zealot.gate-watchdog.v1", spec, tr_sha_arr, bpe_sha256, exposure_ledger_sha256, "Apache-2.0",
+        0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, ZC_SPLIT_WATCH_ROWS, cal_watch,
+        f_watch[..], c_watch[0..<(ZC_SPLIT_WATCH_ROWS * d)], out_watch_zct1
+    );
+    _ = zc_admit_cartridge(out_watch_zct1, spec, tr_sha_arr, bpe_sha256, tmp_c[..]);
+    out_cartridges[1] = tmp_c[0];
+
+    f_red: [21] f32;
+    c_red: [10752] s8;
+    for r: 0..<ZC_SPLIT_REDACT_ROWS {
+        src_r := 18 + r;
+        f_red[r] = all_sc[src_r];
+        f_red[14 + r] = all_bi[src_r];
+        for c: 0..<d {
+            c_red[r * d + c] = all_cd[src_r * d + c];
+        }
+    }
+    _ = zc_pack_cartridge(
+        "oa.zealot.redact-bio.v1", spec, tr_sha_arr, bpe_sha256, exposure_ledger_sha256, "Apache-2.0",
+        0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, ZC_SPLIT_REDACT_ROWS, cal_redact,
+        f_red[..], c_red[0..<(14 * d)], out_redact_zct1
+    );
+    st_red := zc_admit_cartridge(out_redact_zct1, spec, tr_sha_arr, bpe_sha256, tmp_c[..]);
+    out_cartridges[2] = tmp_c[0];
+    return st_red;
+}
+
+#test "zc_split_monolithic_q8 splits ZQ8V0001 into ZTR1 + Gate/Watchdog/Redact ZCT1 with 0.0 f64 diff and KL <= 0.001" #steps 150000000 {
+    mspec := FeZealotSpec.{
+        vocab_size = 16, d_model = 32, n_layers = 2, n_heads = 8, n_kv_heads = 2,
+        d_head = 4, d_ff = 32, window = 3, rope_theta = f64(50000.0f32), eps = f64(0.000001f32)
+    };
+    zq8_len := fe_zealot_q8_bytes(mspec, ZC_ZQ8_FILE_HEAD_ROWS);
+    lay := zc_ztr1_layout(mspec);
+    el: [1] int; et: [1] ZcLoraTarget;
+    gb := zc_cartridge_bytes(mspec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.fixed_cls, ZC_SPLIT_GATE_ROWS);
+    wb := zc_cartridge_bytes(mspec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.cand_noul_score4_choice, ZC_SPLIT_WATCH_ROWS);
+    rb := zc_cartridge_bytes(mspec, 0, el[0..<0], et[0..<0], el[0..<0], ZcHeadKind.token_bio_7, ZC_SPLIT_REDACT_ROWS);
+
+    bpe: [32] u8; zlr: [32] u8; zero32: [32] u8; zq8_sha: [32] u8; tr_sha: [32] u8;
+    _ = zc_hex64_to_bytes32("ada48017a9beaa5f03a521d2d35fb98757dd5f2d67aa332298a3398312244e99", bpe[..]);
+    _ = zc_hex64_to_bytes32("c3eb2859f7970a5e11223344556677889900aabbccddeeff0011223344556677", zlr[..]);
+
+    zq8: [18432] u8;
+    ztr_gold: [15360] u8;
+    for i: 0..<8 {
+        zq8[i]      = ZC_ZQ8_MAGIC[i];
+        ztr_gold[i] = ZC_ZTR1_MAGIC[i];
+    }
+    zc_put_u32_le(zq8[..], 8,  cast(u32) mspec.vocab_size);
+    zc_put_u32_le(zq8[..], 12, cast(u32) mspec.d_model);
+    zc_put_u32_le(zq8[..], 16, cast(u32) mspec.n_layers);
+    zc_put_u32_le(zq8[..], 20, cast(u32) mspec.n_heads);
+    zc_put_u32_le(zq8[..], 24, cast(u32) mspec.n_kv_heads);
+    zc_put_u32_le(zq8[..], 28, cast(u32) mspec.d_head);
+    zc_put_u32_le(zq8[..], 32, cast(u32) mspec.d_ff);
+    zc_put_u32_le(zq8[..], 36, cast(u32) ZC_ZQ8_FILE_HEAD_ROWS);
+    zc_put_u32_le(zq8[..], 40, cast(u32) mspec.window);
+    zc_put_u32_le(zq8[..], 44, f32_bits(50000.0f32));
+    zc_put_u32_le(zq8[..], 48, f32_bits(0.000001f32));
+    zc_put_u32_le(zq8[..], 52, f32_bits(0.25f32));
+    zc_put_u32_le(zq8[..], 56, f32_bits(0.01f32));
+    zc_put_u32_le(zq8[..], 60, f32_bits(0.02f32));
+
+    zc_put_u32_le(ztr_gold[..], 8,  cast(u32) 1);
+    zc_put_u32_le(ztr_gold[..], 12, cast(u32) mspec.vocab_size);
+    zc_put_u32_le(ztr_gold[..], 16, cast(u32) mspec.d_model);
+    zc_put_u32_le(ztr_gold[..], 20, cast(u32) mspec.n_layers);
+    zc_put_u32_le(ztr_gold[..], 24, cast(u32) mspec.n_heads);
+    zc_put_u32_le(ztr_gold[..], 28, cast(u32) mspec.n_kv_heads);
+    zc_put_u32_le(ztr_gold[..], 32, cast(u32) mspec.d_head);
+    zc_put_u32_le(ztr_gold[..], 36, cast(u32) mspec.d_ff);
+    zc_put_u32_le(ztr_gold[..], 40, cast(u32) mspec.window);
+    zc_put_u32_le(ztr_gold[..], 44, cast(u32) 0);
+    zc_put_u64_le(ztr_gold[..], 48, f64_bits(mspec.rope_theta));
+    zc_put_u64_le(ztr_gold[..], 56, f64_bits(mspec.eps));
+    for i: 0..<32 { ztr_gold[64 + i] = bpe[i]; }
+
+    d := mspec.d_model;
+    kv := mspec.n_kv_heads * mspec.d_head;
+    d_rows := (d + 2 * kv) + d + mspec.n_heads + 2 * mspec.d_ff;
+    l_rows := d_rows + d;
+    l_norms := 2 * d + 2 * mspec.d_head + 2;
+    l_codes := d_rows * d + d * mspec.d_ff;
+    nf64 := fe_zealot_trunk_params(mspec);
+    tr_f64: [13000] f64;
+    norm_sec_off := lay.f32_offset + 4 * lay.f32_scales_count;
+
+    cur := 64;
+    emb_sc_off := cur + mspec.vocab_size * d;
+    row_tmp: [32] f64; c_tmp: [32] s8; s_tmp: [1] f32;
+    for v: 0..<mspec.vocab_size {
+        for c: 0..<d { row_tmp[c] = zc_rand_scaled(710, v * d + c, 0.35); }
+        _ = fe_zealot_quantize_sym_row(row_tmp[..], c_tmp[..], s_tmp[..]);
+        zc_put_u32_le(zq8[..],      emb_sc_off + 4 * v,     f32_bits(s_tmp[0]));
+        zc_put_u32_le(ztr_gold[..], lay.f32_offset + 4 * v, f32_bits(s_tmp[0]));
+        for c: 0..<d {
+            ub := zc_s8_to_u8(c_tmp[c]);
+            zq8[cur + v * d + c] = ub;
+            ztr_gold[lay.codes_offset + v * d + c] = ub;
+            tr_f64[v * d + c] = f64(c_tmp[c]) * f64(s_tmp[0]);
+        }
+    }
+    cur = emb_sc_off + 4 * mspec.vocab_size;
+
+    lstride := fe_zealot_layer_params(mspec);
+    for l: 0..<mspec.n_layers {
+        nm_base := cur; cur += 4 * l_norms;
+        sc_base := cur; cur += 4 * l_rows;
+        cd_base := cur; cur += l_codes;
+        f64_l := mspec.vocab_size * d + l * lstride;
+        f64_nm := f64_l + l_codes;
+        gold_nm := norm_sec_off + 4 * (l * l_norms);
+
+        // ZQ8V0001 layer norm order: [rms_a(d), rms_f(d), rms_q(dh), rms_k(dh), x0_alpha, pad]
+        // ZTR1 layer norm order:     [rms_a(d), rms_q(dh), rms_k(dh), rms_f(d), x0_alpha, pad]
+        for c: 0..<d {
+            va := f32(0.85 + 0.013 * f64(l * 37 + c + 1));
+            vf := f32(0.15 + 0.017 * f64(l * 41 + c + 1));
+            zc_put_u32_le(zq8[..],      nm_base + 4 * c,                              f32_bits(va));
+            zc_put_u32_le(zq8[..],      nm_base + 4 * (d + c),                        f32_bits(vf));
+            zc_put_u32_le(ztr_gold[..], gold_nm + 4 * c,                              f32_bits(va));
+            zc_put_u32_le(ztr_gold[..], gold_nm + 4 * (d + 2 * mspec.d_head + c),     f32_bits(vf));
+            tr_f64[f64_nm + c] = f64(va);
+            tr_f64[f64_nm + d + 2 * mspec.d_head + c] = f64(vf);
+        }
+        for c: 0..<mspec.d_head {
+            vq := f32(1.10 + 0.031 * f64(l * 19 + c + 1));
+            vk := f32(1.35 - 0.023 * f64(l * 23 + c + 1));
+            zc_put_u32_le(zq8[..],      nm_base + 4 * (2 * d + c),                    f32_bits(vq));
+            zc_put_u32_le(zq8[..],      nm_base + 4 * (2 * d + mspec.d_head + c),     f32_bits(vk));
+            zc_put_u32_le(ztr_gold[..], gold_nm + 4 * (d + c),                        f32_bits(vq));
+            zc_put_u32_le(ztr_gold[..], gold_nm + 4 * (d + mspec.d_head + c),         f32_bits(vk));
+            tr_f64[f64_nm + d + c] = f64(vq);
+            tr_f64[f64_nm + d + mspec.d_head + c] = f64(vk);
+        }
+        v_alpha := f32(0.08 + 0.05 * f64(l));
+        v_pad   := f32(0.01 * f64(l + 1));
+        zc_put_u32_le(zq8[..],      nm_base + 4 * (2 * d + 2 * mspec.d_head),     f32_bits(v_alpha));
+        zc_put_u32_le(zq8[..],      nm_base + 4 * (2 * d + 2 * mspec.d_head + 1), f32_bits(v_pad));
+        zc_put_u32_le(ztr_gold[..], gold_nm + 4 * (2 * d + 2 * mspec.d_head),     f32_bits(v_alpha));
+        zc_put_u32_le(ztr_gold[..], gold_nm + 4 * (2 * d + 2 * mspec.d_head + 1), f32_bits(v_pad));
+        tr_f64[f64_nm + 2 * d + 2 * mspec.d_head]     = f64(v_alpha);
+        tr_f64[f64_nm + 2 * d + 2 * mspec.d_head + 1] = f64(v_pad);
+
+        gold_sc := lay.f32_offset + 4 * (mspec.vocab_size + l * l_rows);
+        gold_cd := lay.codes_offset + mspec.vocab_size * d + l * l_codes;
+        for r: 0..<l_rows {
+            for c: 0..<d { row_tmp[c] = zc_rand_scaled(cast(u64)(800 + l * 300 + r), c + 1, 0.22); }
+            _ = fe_zealot_quantize_sym_row(row_tmp[..], c_tmp[..], s_tmp[..]);
+            zc_put_u32_le(zq8[..],      sc_base + 4 * r, f32_bits(s_tmp[0]));
+            zc_put_u32_le(ztr_gold[..], gold_sc + 4 * r, f32_bits(s_tmp[0]));
+            for c: 0..<d {
+                ub := zc_s8_to_u8(c_tmp[c]);
+                zq8[cd_base + r * d + c]      = ub;
+                ztr_gold[gold_cd + r * d + c] = ub;
+                tr_f64[f64_l + r * d + c]     = f64(c_tmp[c]) * f64(s_tmp[0]);
+            }
+        }
+    }
+    fin_f64 := mspec.vocab_size * d + mspec.n_layers * lstride;
+    gold_fin := norm_sec_off + 4 * (mspec.n_layers * l_norms);
+    for c: 0..<d {
+        vfin := f32(0.95 + 0.011 * f64(c + 1));
+        zc_put_u32_le(zq8[..],      cur + 4 * c,      f32_bits(vfin));
+        zc_put_u32_le(ztr_gold[..], gold_fin + 4 * c, f32_bits(vfin));
+        tr_f64[fin_f64 + c] = f64(vfin);
+    }
+    cur += 4 * d;
+
+    head_off := cur;
+    meta_off := head_off + 4 * ZC_ZQ8_TASK_HEAD_ROWS * d;
+    ref_sc: [26] f32;
+    ref_bi: [26] f32;
+    ref_cd: [832] s8;
+    for r: 0..<ZC_ZQ8_TASK_HEAD_ROWS {
+        for c: 0..<d {
+            hw := f32(zc_rand_scaled(cast(u64)(1900 + r * 17), c + 3, 0.19) + 0.02 * f64(r + 1));
+            zc_put_u32_le(zq8[..], head_off + 4 * (r * d + c), f32_bits(hw));
+            row_tmp[c] = f64(hw);
+        }
+        _ = fe_zealot_quantize_sym_row(row_tmp[..], ref_cd[r * d..<(r + 1) * d], s_tmp[..]);
+        ref_sc[r] = s_tmp[0];
+        hb := f32(0.05 * f64(r + 1) - 0.31);
+        ref_bi[r] = hb;
+        zc_put_u32_le(zq8[..], meta_off + 4 * r, f32_bits(hb));
+    }
+    zc_put_u32_le(zq8[..], meta_off + 4 * 29, f32_bits(1.25f32)); // t_cal_cand
+    zc_put_u32_le(zq8[..], meta_off + 4 * 30, f32_bits(0.50f32)); // t_cal_gate
+    #assert meta_off + 4 * d == zq8_len;
+
+    _ = zc_sha256_bytes(zq8[0..<zq8_len], zq8_sha[..]);
+    for i: 0..<32 { ztr_gold[96 + i] = zq8_sha[i]; }
+
+    ztr_out: [15360] u8;
+    pk_out:  [4096] u8;
+    for i: 0..<lay.total_bytes { ztr_out[i] = 255; }
+    for i: 0..<(gb + wb + rb)  { pk_out[i]  = 255; }
+    tr_out: [1] ZealotTrunkV1;
+    carts_out: [3] ZealotCartridgeV1;
+    o0 := 0; o1 := gb; o2 := gb + wb; o3 := o2 + rb;
+
+    #assert zc_split_monolithic_q8(
+        zq8[0..<zq8_len], bpe, zlr,
+        ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..],
+        pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]
+    ) == ZcStatus.ok;
+
+    // 1. Exact byte-for-byte golden verification of ZTR1 (header, emb, 2-layer permuted norms, scales, codes, final_norm)!
+    for i: 0..<lay.total_bytes {
+        #assert ztr_out[i] == ztr_gold[i];
+    }
+    #assert tr_out[0].spec.vocab_size == 16 && tr_out[0].spec.d_model == 32 && tr_out[0].spec.n_layers == 2 &&
+            tr_out[0].spec.n_heads == 8 && tr_out[0].spec.n_kv_heads == 2 && tr_out[0].spec.d_head == 4 &&
+            tr_out[0].spec.d_ff == 32 && tr_out[0].spec.window == 3 &&
+            tr_out[0].spec.rope_theta == mspec.rope_theta && tr_out[0].spec.eps == mspec.eps;
+    #assert zc_bytes32_eq(tr_out[0].bpe_sha256, bpe) && zc_bytes32_eq(tr_out[0].manifest_merkle_root, zq8_sha);
+    for k: 0..<3 {
+        #assert zc_bytes32_eq(carts_out[k].parent_trunk_sha256, tr_sha) &&
+                zc_bytes32_eq(carts_out[k].bpe_sha256, bpe) &&
+                zc_bytes32_eq(carts_out[k].exposure_ledger_sha256, zlr);
+    }
+
+    // 2. Exact row-for-row, scale-for-scale, bias-for-bias, code-for-code verification of all 3 ZCT1 cartridges!
+    #assert carts_out[0].head_kind == ZcHeadKind.fixed_cls && carts_out[0].head_rows == 18 &&
+            carts_out[0].calibration.t_cal == 0.5 && carts_out[0].calibration.q_alpha == ZC_DEFAULT_ALPHA_FN &&
+            carts_out[0].calibration.max_readonly_high_effort_rate == 0.20;
+    #assert carts_out[1].head_kind == ZcHeadKind.cand_noul_score4_choice && carts_out[1].head_rows == 4 &&
+            carts_out[1].calibration.t_cal == 1.25 && carts_out[1].calibration.q_alpha == ZC_DEFAULT_ALPHA_FN &&
+            carts_out[1].calibration.max_readonly_high_effort_rate == 0.20;
+    #assert carts_out[2].head_kind == ZcHeadKind.token_bio_7 && carts_out[2].head_rows == 7 &&
+            carts_out[2].calibration.t_cal == 1.0 && carts_out[2].calibration.q_alpha == ZC_DEFAULT_ALPHA_FN &&
+            carts_out[2].calibration.max_readonly_high_effort_rate == 0.20;
+
+    gate_map := [18] int.[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 25];
+    for r: 0..<18 {
+        sr := gate_map[r];
+        #assert zc_get_u32_le(pk_out[..], o0 + carts_out[0].head_scales1_off + 4 * r) == f32_bits(ref_sc[sr]);
+        #assert zc_get_u32_le(pk_out[..], o0 + carts_out[0].head_bias_off    + 4 * r) == f32_bits(ref_bi[sr]);
+        for c: 0..<d {
+            #assert pk_out[o0 + carts_out[0].head_codes1_off + r * d + c] == zc_s8_to_u8(ref_cd[sr * d + c]);
+        }
+    }
+    for r: 0..<4 {
+        #assert zc_get_u32_le(pk_out[..], o1 + carts_out[1].head_scales1_off + 4 * r) == f32_bits(ref_sc[13]);
+        #assert zc_get_u32_le(pk_out[..], o1 + carts_out[1].head_bias_off    + 4 * r) == f32_bits(ref_bi[13]);
+        for c: 0..<d {
+            #assert pk_out[o1 + carts_out[1].head_codes1_off + r * d + c] == zc_s8_to_u8(ref_cd[13 * d + c]);
+        }
+    }
+    for r: 0..<7 {
+        sr := 18 + r;
+        #assert zc_get_u32_le(pk_out[..], o2 + carts_out[2].head_scales1_off + 4 * r) == f32_bits(ref_sc[sr]);
+        #assert zc_get_u32_le(pk_out[..], o2 + carts_out[2].head_scales1_off + 4 * (7 + r)) == cast(u32) 0;
+        #assert zc_get_u32_le(pk_out[..], o2 + carts_out[2].head_bias_off    + 4 * r) == f32_bits(ref_bi[sr]);
+        for c: 0..<d {
+            #assert pk_out[o2 + carts_out[2].head_codes1_off + r * d + c]       == zc_s8_to_u8(ref_cd[sr * d + c]);
+            #assert pk_out[o2 + carts_out[2].head_codes1_off + (7 + r) * d + c] == 0;
+        }
+    }
+
+    // 3. Exact 0.0 ULP parity in fe-f64-reference-v1 & FE_CARD_KL <= 0.001 in zealot-q8-simd-v1!
+    tids := [3] int.[1, 4, 7];
+    docs := [3] int.[0, 0, 0];
+    cnds := [3] int.[0, 1, 2];
+    rpos := [3] int.[0, 1, 1];
+    offs3 := [3] int.[o0, o1, o2];
+    hf: [96] f64; x0: [96] f64; lg_split_f64: [43] f64; lg_mono_f64: [43] f64; lg_split_q8: [43] f64; empty_f: [1] f64;
+    #assert fe_zealot_multi_cartridge_forward(
+        FeZealotEngine.reference_f64, tr_out[0], ztr_out[0..<lay.total_bytes], empty_f[0..<0], 32,
+        tids[..], docs[..], cnds[..], rpos[..], carts_out[..], pk_out[0..<o3], offs3[..],
+        hf[..], x0[..], lg_split_f64[..]
+    ) == ZcStatus.ok;
+    #assert zc_monolithic_gate_watchdog_redact_forward(
+        mspec, tr_f64[0..<nf64], tids[..], docs[..], cnds[..], rpos[..],
+        carts_out[0], carts_out[1], carts_out[2], pk_out[0..<o3], offs3[..], lg_mono_f64[..]
+    ) == ZcStatus.ok;
+    for i: 0..<43 {
+        #assert abs(lg_split_f64[i] - lg_mono_f64[i]) == 0.0;
+    }
+
+    #assert fe_zealot_multi_cartridge_forward(
+        FeZealotEngine.q8_simd, tr_out[0], ztr_out[0..<lay.total_bytes], empty_f[0..<0], 32,
+        tids[..], docs[..], cnds[..], rpos[..], carts_out[..], pk_out[0..<o3], offs3[..],
+        hf[..], x0[..], lg_split_q8[..]
+    ) == ZcStatus.ok;
+    p_ref: [43] f64; p_q8: [43] f64; items: [5] PqItem;
+    zc_softmax_slice(lg_split_f64[0..<18], p_ref[0..<18]);
+    zc_softmax_slice(lg_split_q8[0..<18],  p_q8[0..<18]);
+    items[0] = PqItem.{kind = QrKind.choice, count = 18, start = 0, gold = fe_argmax(lg_split_f64[..], 0, 18), abstain = -1};
+    zc_softmax_slice(lg_split_f64[18..<22], p_ref[18..<22]);
+    zc_softmax_slice(lg_split_q8[18..<22],  p_q8[18..<22]);
+    items[1] = PqItem.{kind = QrKind.choice, count = 4, start = 18, gold = fe_argmax(lg_split_f64[..], 18, 4) - 18, abstain = -1};
+    for tk: 0..<3 {
+        bo := 22 + tk * 7;
+        zc_softmax_slice(lg_split_f64[bo..<bo + 7], p_ref[bo..<bo + 7]);
+        zc_softmax_slice(lg_split_q8[bo..<bo + 7],  p_q8[bo..<bo + 7]);
+        items[2 + tk] = PqItem.{kind = QrKind.choice, count = 7, start = bo, gold = fe_argmax(lg_split_f64[..], bo, 7) - bo, abstain = -1};
+    }
+    card := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items[..], p_ref[..], p_q8[..], lay.total_bytes);
+    #assert card.status == QzStatus.ok && card.kl <= FE_CARD_KL && card.promoted;
+
+    // Also verify +0.0f calibration temperatures default cleanly to 1.0:
+    zq8_t0 := zq8;
+    zc_put_u32_le(zq8_t0[..], meta_off + 4 * 29, cast(u32) 0);
+    zc_put_u32_le(zq8_t0[..], meta_off + 4 * 30, cast(u32) 0);
+    #assert zc_split_monolithic_q8(
+        zq8_t0[0..<zq8_len], bpe, zlr,
+        ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..],
+        pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]
+    ) == ZcStatus.ok;
+    #assert carts_out[0].calibration.t_cal == 1.0 && carts_out[1].calibration.t_cal == 1.0;
+
+    // Exhaustive fail-closed boundary & corruption matrix on zc_split_monolithic_q8:
+    bad := zq8; bad[0] = 'X';
+    #assert zc_split_monolithic_q8(bad[0..<63], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_magic;
+    bad = zq8; bad[7] = '2';
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_magic;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[0..<0], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[0..<31], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[0..<2]) == ZcStatus.storage;
+
+    bad = zq8; zc_put_u32_le(bad[..], 36, cast(u32) 26);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+    bad = zq8; zc_put_u32_le(bad[..], 36, cast(u32) 28);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+    bad = zq8; zc_put_u32_le(bad[..], 44, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+    bad = zq8; zc_put_u32_le(bad[..], 48, cast(u32) 0x7fc00001);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+    bad = zq8; zc_put_u32_le(bad[..], 8, cast(u32) 15);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+
+    // d_model exact bounds: 30 (< 32 -> bad_trunk_spec), 32 (== 32 -> storage on 64B header), 768 (== 768 -> storage), 770 (> 768 -> bad_trunk_spec):
+    bad = zq8; zc_put_u32_le(bad[..], 12, cast(u32) 30); zc_put_u32_le(bad[..], 20, cast(u32) 5); zc_put_u32_le(bad[..], 24, cast(u32) 1); zc_put_u32_le(bad[..], 28, cast(u32) 6);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+    bad = zq8; zc_put_u32_le(bad[..], 12, cast(u32) 32); zc_put_u32_le(bad[..], 20, cast(u32) 8); zc_put_u32_le(bad[..], 24, cast(u32) 2); zc_put_u32_le(bad[..], 28, cast(u32) 4);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    bad = zq8; zc_put_u32_le(bad[..], 12, cast(u32) 768); zc_put_u32_le(bad[..], 20, cast(u32) 12); zc_put_u32_le(bad[..], 24, cast(u32) 2); zc_put_u32_le(bad[..], 28, cast(u32) 64);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    bad = zq8; zc_put_u32_le(bad[..], 12, cast(u32) 770); zc_put_u32_le(bad[..], 20, cast(u32) 10); zc_put_u32_le(bad[..], 24, cast(u32) 2); zc_put_u32_le(bad[..], 28, cast(u32) 77);
+    #assert zc_split_monolithic_q8(bad[0..<64], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_trunk_spec;
+
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], zero32, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bpe_mismatch;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zero32, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_exposure_seal;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len - 1], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes - 1], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1 - 1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2 - 1], pk_out[o2..<o3], carts_out[..]) == ZcStatus.storage;
+    #assert zc_split_monolithic_q8(zq8[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3 - 1], carts_out[..]) == ZcStatus.storage;
+
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 29, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 30, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 29, f32_bits(-0.5f32));
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 29, f32_bits(1001.0f32));
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 30, f32_bits(-0.5f32));
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 30, f32_bits(1001.0f32));
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_calibration;
+
+    bad = zq8; zc_put_u32_le(bad[..], meta_off, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_scale;
+    bad = zq8; zc_put_u32_le(bad[..], meta_off + 4 * 25, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_scale;
+    bad = zq8; zc_put_u32_le(bad[..], head_off, cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_scale;
+    bad = zq8; zc_put_u32_le(bad[..], head_off + 4 * (25 * d + d - 1), cast(u32) 0x80000000);
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_scale;
+    bad = zq8; bad[64] = 128; // -128 in emb_codes refused by zc_admit_ztr1!
+    #assert zc_split_monolithic_q8(bad[0..<zq8_len], bpe, zlr, ztr_out[0..<lay.total_bytes], tr_out[..], tr_sha[..], pk_out[o0..<o1], pk_out[o1..<o2], pk_out[o2..<o3], carts_out[..]) == ZcStatus.bad_int8_code;
 }
