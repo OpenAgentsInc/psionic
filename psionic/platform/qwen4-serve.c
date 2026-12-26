@@ -1624,6 +1624,29 @@ Q4_WEAK_HOOK void qwen4_session_kernel_cache_telemetry(const Qwen4Session *s,
     if (out_compile_ms) *out_compile_ms = 0.0;
     if (out_compile_workers) *out_compile_workers = 1;
 }
+Q4_WEAK_HOOK int qwen4_session_mount_cartridge(Qwen4Session *s, const char *cartridge_path,
+                                               const char *cartridge_id_opt, char *err, size_t err_bytes) {
+    (void)s; (void)cartridge_path; (void)cartridge_id_opt;
+    if (err && err_bytes > 0) snprintf(err, err_bytes, "cartridge runtime unavailable in mock session");
+    return -1;
+}
+Q4_WEAK_HOOK void qwen4_prewarm_cartridge_dir(const char *cartridge_dir) { (void)cartridge_dir; }
+Q4_WEAK_HOOK void qwen4_session_unmount_cartridge(Qwen4Session *s) { (void)s; }
+Q4_WEAK_HOOK const char *qwen4_session_active_cartridge_id(const Qwen4Session *s) { (void)s; return NULL; }
+Q4_WEAK_HOOK const char *qwen4_session_active_cartridge_path(const Qwen4Session *s) { (void)s; return NULL; }
+Q4_WEAK_HOOK int qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4CartridgeInfo *out) {
+    (void)s;
+    if (out) memset(out, 0, sizeof(*out));
+    return 0;
+}
+Q4_WEAK_HOOK void qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s) { (void)s; }
+Q4_WEAK_HOOK void qwen4_session_begin_dropped_route_phase(Qwen4Session *s, int is_decode_phase) {
+    (void)s; (void)is_decode_phase;
+}
+Q4_WEAK_HOOK void qwen4_session_get_dropped_route_telemetry(Qwen4Session *s, Qwen4DroppedRouteTelemetry *out) {
+    (void)s;
+    if (out) memset(out, 0, sizeof(*out));
+}
 Q4_WEAK_HOOK uint64_t qwen4_vision_encode_count(void) { return 0; }
 Q4_WEAK_HOOK Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) { (void)enc; return NULL; }
 Q4_WEAK_HOOK void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) { (void)wk; }
@@ -1999,6 +2022,8 @@ Q4_WEAK_HOOK uint64_t qwen4_cuda_graph_captures_total(const Qwen4Session *s) {
 static uint64_t compute_tenant_snap_key_hash(const ServerState *sv, uint64_t salt_id,
                                              const int32_t *tokens, int n_tokens) {
     uint64_t base_h = compute_model_snap_hash(sv) ^ salt_id;
+    const char *cid = sv && sv->sess ? qwen4_session_active_cartridge_id(sv->sess) : NULL;
+    if (cid && cid[0]) base_h = fnv1a_bytes(base_h, cid, strlen(cid));
     return fnv1a_bytes(base_h, tokens, (size_t)n_tokens * sizeof(int32_t));
 }
 
@@ -6629,6 +6654,8 @@ static void handle_props(ServerState *sv, int fd) {
     int64_t ple_mb = bg ? bg->ple_mmap_mb : sv->ple_mmap_mb;
     const char *lora_id = got_lock ? qwen4_session_active_lora_id(sv->sess) : NULL;
     const char *lora_path = got_lock ? qwen4_session_active_lora_path(sv->sess) : NULL;
+    const char *cart_id = got_lock ? qwen4_session_active_cartridge_id(sv->sess) : NULL;
+    const char *cart_path = got_lock ? qwen4_session_active_cartridge_path(sv->sess) : NULL;
     coax_t_Qwen4MemEstimate est = compute_session_mem_estimate(sv->sess);
     Qwen4PrefixPoolStats pps;
     memset(&pps, 0, sizeof(pps));
@@ -6675,6 +6702,12 @@ static void handle_props(ServerState *sv, int fd) {
     else buf_adds(&b, "null");
     buf_adds(&b, ",\"active_lora_path\":");
     if (lora_path) buf_add_json_str(&b, lora_path, strlen(lora_path));
+    else buf_adds(&b, "null");
+    buf_adds(&b, ",\"active_cartridge_id\":");
+    if (cart_id) buf_add_json_str(&b, cart_id, strlen(cart_id));
+    else buf_adds(&b, "null");
+    buf_adds(&b, ",\"active_cartridge_path\":");
+    if (cart_path) buf_add_json_str(&b, cart_path, strlen(cart_path));
     else buf_adds(&b, "null");
     buf_addf(&b, ",\"max_ctx\":%d,\"kv_dtype\":\"%s\",\"mtp_ready\":%s,\"dflash_ready\":%s,\"draft_k\":%d,\"vision_ready\":%s,\"template_sha256\":",
              max_ctx_now,
@@ -6896,6 +6929,140 @@ static void handle_health_generate(ServerState *sv, int fd, const char *query_st
         }
         q4_sleep_ms(5);
     }
+}
+
+static void handle_cartridge(ServerState *sv, int fd, const char *method, const char *body, size_t body_len) {
+    const char *end = body ? (body + body_len) : NULL;
+    char *action = (strcmp(method, "GET") == 0) ? NULL : js_get_str_alloc(body, end, "action");
+    char *cpath  = (strcmp(method, "GET") == 0) ? NULL : js_get_str_alloc(body, end, "path");
+    if (!cpath && strcmp(method, "GET") != 0) cpath = js_get_str_alloc(body, end, "cartridge_path");
+    char *cid    = (strcmp(method, "GET") == 0) ? NULL : js_get_str_alloc(body, end, "cartridge_id");
+    if (!cid && strcmp(method, "GET") != 0) cid = js_get_str_alloc(body, end, "id");
+
+    const char *eff_act = (strcmp(method, "GET") == 0)
+                        ? "status"
+                        : ((action && action[0]) ? action : ((cpath && cpath[0]) ? "mount" : "status"));
+
+    if (strcmp(eff_act, "status") == 0) {
+        q4_mutex_lock(&sv->mu);
+        Qwen4CartridgeInfo ci;
+        int has_ci = qwen4_session_cartridge_info(sv->sess, &ci);
+        int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+        q4_mutex_unlock(&sv->mu);
+
+        Buf out = {0};
+        buf_addf(&out, "{\"ok\":true,\"action\":\"status\",\"cartridge_active\":%s,\"active_cartridge_id\":",
+                 (has_ci > 0 && ci.active) ? "true" : "false");
+        if (has_ci > 0 && ci.active && ci.cartridge_id[0]) buf_add_json_str(&out, ci.cartridge_id, strlen(ci.cartridge_id));
+        else buf_adds(&out, "null");
+        buf_adds(&out, ",\"active_cartridge_path\":");
+        if (has_ci > 0 && ci.active && ci.cartridge_path[0]) buf_add_json_str(&out, ci.cartridge_path, strlen(ci.cartridge_path));
+        else buf_adds(&out, "null");
+        if (has_ci > 0 && ci.active) {
+            buf_adds(&out, ",\"profile\":");
+            buf_add_json_str(&out, ci.profile, strlen(ci.profile));
+            buf_addf(&out, ",\"quant_type\":%u,\"logical_channels\":%" PRId64 ",\"padded_channels\":%" PRId64
+                           ",\"pad_ratio\":%.4f,\"shard_bytes\":%" PRId64 ",\"has_shared_down_delta\":%s,\"last_mount_ms\":%.3f",
+                     ci.quant_type, ci.logical_channels, ci.padded_channels, ci.pad_ratio, ci.shard_bytes,
+                     ci.has_shared_down_delta ? "true" : "false", ci.last_mount_ms);
+        }
+        buf_addf(&out, ",\"gpu_allocated_mb\":%" PRId64 "}", alloc_mb);
+        send_json_resp(fd, 200, "OK", out.data, out.len);
+        buf_free(&out);
+        free(action); free(cpath); free(cid);
+        return;
+    }
+
+    if (strcmp(eff_act, "unmount") == 0) {
+        q4_mutex_lock(&sv->mu);
+        double t0 = now_ms();
+        qwen4_session_unmount_cartridge(sv->sess);
+#ifdef QWEN4_HAS_BATCH_SCHEDULER
+        for (int si = 0; si < sv->max_slots; si++) {
+            if (sv->slot_sessions[si] && sv->slot_sessions[si] != sv->sess) {
+                qwen4_session_sync_cartridge_slot(sv->slot_sessions[si], sv->sess);
+            }
+            sv->slot_tokens_len[si] = 0;
+            sv->slot_salt_ids[si] = 0;
+        }
+#endif
+        qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
+        double elapsed = now_ms() - t0;
+        int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+        q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
+        q4_mutex_unlock(&sv->mu);
+
+        Buf out = {0};
+        buf_addf(&out, "{\"ok\":true,\"action\":\"unmount\",\"cartridge_active\":false,\"active_cartridge_id\":null,"
+                       "\"active_cartridge_path\":null,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64 "}",
+                 elapsed, alloc_mb);
+        send_json_resp(fd, 200, "OK", out.data, out.len);
+        buf_free(&out);
+        free(action); free(cpath); free(cid);
+        return;
+    }
+
+    if (strcmp(eff_act, "mount") == 0 || strcmp(eff_act, "load") == 0) {
+        if (!cpath || !cpath[0]) {
+            free(action); free(cpath); free(cid);
+            send_error_json(fd, 400, "Bad Request", "missing 'path' or 'cartridge_path' for Q4C1 mount");
+            return;
+        }
+        q4_mutex_lock(&sv->mu);
+        double t0 = now_ms();
+        char err[512] = {0};
+        int rc = qwen4_session_mount_cartridge(sv->sess, cpath, cid, err, sizeof(err));
+        if (rc == 0) {
+#ifdef QWEN4_HAS_BATCH_SCHEDULER
+            for (int si = 0; si < sv->max_slots; si++) {
+                if (sv->slot_sessions[si] && sv->slot_sessions[si] != sv->sess) {
+                    qwen4_session_sync_cartridge_slot(sv->slot_sessions[si], sv->sess);
+                }
+                sv->slot_tokens_len[si] = 0;
+                sv->slot_salt_ids[si] = 0;
+            }
+#endif
+            qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
+        }
+        double elapsed = now_ms() - t0;
+        if (rc != 0) {
+            q4_mutex_unlock(&sv->mu);
+            Buf eb = {0};
+            buf_adds(&eb, "{\"ok\":false,\"error\":");
+            const char *em = err[0] ? err : "failed to mount Q4C1 cartridge";
+            buf_add_json_str(&eb, em, strlen(em));
+            buf_adds(&eb, "}");
+            send_json_resp(fd, 400, "Bad Request", eb.data, eb.len);
+            buf_free(&eb);
+            free(action); free(cpath); free(cid);
+            return;
+        }
+        Qwen4CartridgeInfo ci;
+        (void)qwen4_session_cartridge_info(sv->sess, &ci);
+        int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+        q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
+        q4_mutex_unlock(&sv->mu);
+
+        Buf out = {0};
+        buf_adds(&out, "{\"ok\":true,\"action\":\"mount\",\"cartridge_active\":true,\"active_cartridge_id\":");
+        buf_add_json_str(&out, ci.cartridge_id, strlen(ci.cartridge_id));
+        buf_adds(&out, ",\"active_cartridge_path\":");
+        buf_add_json_str(&out, ci.cartridge_path, strlen(ci.cartridge_path));
+        buf_adds(&out, ",\"profile\":");
+        buf_add_json_str(&out, ci.profile, strlen(ci.profile));
+        buf_addf(&out, ",\"quant_type\":%u,\"logical_channels\":%" PRId64 ",\"padded_channels\":%" PRId64
+                       ",\"pad_ratio\":%.4f,\"shard_bytes\":%" PRId64 ",\"has_shared_down_delta\":%s,"
+                       "\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64 "}",
+                 ci.quant_type, ci.logical_channels, ci.padded_channels, ci.pad_ratio, ci.shard_bytes,
+                 ci.has_shared_down_delta ? "true" : "false", elapsed, alloc_mb);
+        send_json_resp(fd, 200, "OK", out.data, out.len);
+        buf_free(&out);
+        free(action); free(cpath); free(cid);
+        return;
+    }
+
+    free(action); free(cpath); free(cid);
+    send_error_json(fd, 400, "Bad Request", "unknown /v1/qwen4/cartridge/mount action (expected 'mount', 'unmount', or 'status')");
 }
 
 static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_len) {
@@ -8701,7 +8868,8 @@ static void q4_batch_worker_step(ServerState *sv) {
         int suppress_tc = (uflags & 2u) ? 1 : 0;
 
         if (sv->slot_req_ids[sl] != it->req_id) {
-            if (sv->slot_req_ids[sl] != 0 || qwen4_session_pos(ss) > 0) {
+            if (sv->slot_req_ids[sl] != 0 || qwen4_session_pos(ss) > 0 ||
+                (!cache_prompt && qwen4_session_active_cartridge_id(ss) != NULL)) {
                 q4_reset_slot_session(sv, ss);
             }
             uint64_t rtag = (uint64_t)(uflags >> 4);
@@ -9144,7 +9312,16 @@ static void handle_inference_batched(ServerState *sv, int fd,
     qwen4_stream_parser_init(&sp, parse_mode, tools_buf->data, tools_buf->len);
 
     int32_t *gen_ids = (int32_t *)malloc(((size_t)max_tok + 16u) * sizeof(int32_t));
-    int n_gen = 0, reasoning_toks = 0, tool_idx = 0, hit_stop = 0, exec_err = 0, cached_toks = 0;
+    int n_gen = 0, reasoning_toks = 0, tool_idx = 0, hit_stop = 0, hit_repeat_loop = 0, exec_err = 0, cached_toks = 0;
+    int token_id_closed_think = (pp->effort_code == QWEN4_EFFORT_OFF) ? 1 : 0;
+    int def_rep_abort     = (qwen4_session_active_cartridge_id(sv->sess) != NULL) ? 1 : 0;
+    int repeat_loop_abort = js_get_bool(body, end, "repeat_loop_abort", def_rep_abort);
+    int repeat_ngram_k    = (int)js_get_num(body, end, "repeat_ngram_k", 8.0);
+    int repeat_ngram_min  = (int)js_get_num(body, end, "repeat_ngram_min", 6.0);
+    if (repeat_ngram_k < 4) repeat_ngram_k = 4;
+    if (repeat_ngram_k > 32) repeat_ngram_k = 32;
+    if (repeat_ngram_min < 3) repeat_ngram_min = 3;
+    if (repeat_ngram_min > 16) repeat_ngram_min = 16;
     double ttft_ms = 0.0, prefill_ms = 0.0, t_dec0 = 0.0;
     int64_t prev_ev_ns = 0;
     Buf full_reason = {0}, full_content = {0}, full_tools = {0};
@@ -9181,6 +9358,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 q4_metrics_obs_itl_ms(sv, (double)(ev.event_ns - prev_ev_ns) * 1e-6);
             }
             if (ev.event_ns > 0) prev_ev_ns = ev.event_ns;
+            int phase_before_ev = (int)sp.phase;
+            if (phase_before_ev == 1 && ev.token_id == QWEN4_TOK_THINK_CLOSE) token_id_closed_think = 1;
             gen_ids[n_gen++] = ev.token_id;
             Qwen4ParseDelta d = {0};
             qwen4_stream_parser_push_token(&sp, tok, ev.token_id, &d, perr, sizeof(perr));
@@ -9196,6 +9375,16 @@ static void handle_inference_batched(ServerState *sv, int fd,
             } else {
                 tool_idx += (int)d.n_calls;
             }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+            if (repeat_loop_abort && n_gen >= repeat_ngram_min) {
+                coax_rv_s32 grv = { gen_ids, (int64_t)n_gen };
+                if (q4_repeat_ngram_loop_detect(grv, (int64_t)repeat_ngram_k, (int64_t)repeat_ngram_min)) {
+                    hit_repeat_loop = 1;
+                    ps_batch_cancel(sv->batch_sched, ticket);
+                    break;
+                }
+            }
+#endif
         }
         if (ev.finish == PS_FINISH_STOP) {
             if (max_tok > 0) {
@@ -9290,7 +9479,12 @@ static void handle_inference_batched(ServerState *sv, int fd,
     if (!client_aborted && tok_per_s > 0.0 && sv->max_slots <= 1) {
         q4_atomic_store_i64(&sv->last_c1_milli_tok_s, (int64_t)llround(tok_per_s * 1000.0));
     }
-    const char *finish_reason = client_aborted ? "aborted" : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"));
+    const char *finish_reason = client_aborted ? "aborted"
+                              : (hit_repeat_loop ? "repeat_loop"
+                              : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length")));
+    const char *stop_reason_val = client_aborted ? "aborted"
+                                : (hit_repeat_loop ? "repeat_loop"
+                                : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "eos" : "max_tokens")));
     int has_nonws_content = (full_content.len > 0 && !is_ascii_ws_only(full_content.data, full_content.len));
 
     write_capture_trace_line(sv, req_id, hdr, hdr_len, body, end, is_responses,
@@ -9303,7 +9497,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
                                       0, preserve_thinking, &full_reason, &full_content,
                                       has_nonws_content, &full_tools, tool_idx, max_tok, &resp_out_items);
         }
-        Buf usage_json = {0}, meta_json = {0}, metrics_json = {0};
+        Buf usage_json = {0}, meta_json = {0}, metrics_json = {0}, pstel_json = {0};
         q4_format_usage_and_meta_json(sv, &usage_json, &meta_json, is_responses,
                                       pp->n_ids, n_gen, reasoning_toks,
                                       cached_toks, b_dev_toks, b_host_toks, b_l3_toks, b_retr);
@@ -9311,6 +9505,16 @@ static void handle_inference_batched(ServerState *sv, int fd,
                  "{\"ttftMs\":%.2f,\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"decodeTokPerSec\":%.2f,"
                  "\"mtpActive\":false,\"draftK\":0,\"avgAccept\":0.000,\"xmlSkippedTokens\":0,\"visionTokens\":0,\"maxSlots\":%d}",
                  ttft_ms, prefill_ms, decode_ms, tok_per_s, sv->max_slots);
+        buf_addf(&pstel_json,
+                 "{\"stop_reason\":\"%s\",\"token_id_closed_think\":%s,\"think_close_forced\":false,"
+                 "\"think_close_token_id\":%d,\"cartridge_active\":false,\"cartridge_id\":null,"
+                 "\"dropped_route_mass\":{\"prefill_mean\":0.000000,\"prefill_p95\":0.000000,"
+                 "\"early_think_mean\":0.000000,\"max_layer\":0.000000,\"prefill_tokens\":%d,\"early_think_tokens\":%d}}",
+                 stop_reason_val,
+                 token_id_closed_think ? "true" : "false",
+                 (int)QWEN4_TOK_THINK_CLOSE,
+                 pp->n_ids,
+                 n_gen < 64 ? n_gen : 64);
         if (stream) {
             if (wire_v2) {
                 if (b_retr > 0) {
@@ -9329,10 +9533,11 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 buf_add_json_str(&fin, req_id, strlen(req_id));
                 buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fin, ",\"store\":%s,\"output\":%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
+                buf_addf(&fin, ",\"store\":%s,\"output\":%s,\"stop_reason\":\"%s\",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
                          (resp_ex && resp_ex->will_store && !sv->zdr_mode) ? "true" : "false",
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data,
-                         usage_json.data, meta_json.data, metrics_json.data);
+                         stop_reason_val,
+                         usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_exec_append_spans_field(&fin, batch_exec_spans, n_batch_exec_spans, exec_vm_en);
                 buf_adds(&fin, "}}");
                 send_sse_event(fd, "response.completed", fin.data);
@@ -9350,8 +9555,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 buf_add_json_str(&fin, req_id, strlen(req_id));
                 buf_addf(&fin, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fin, ",\"choices\":[],\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&fin, ",\"choices\":[],\"stop_reason\":\"%s\",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         stop_reason_val, usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_exec_append_spans_field(&fin, batch_exec_spans, n_batch_exec_spans, exec_vm_en);
                 buf_adds(&fin, "}");
                 send_sse_event(fd, NULL, fin.data);
@@ -9370,8 +9575,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data);
                 buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
                 if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-                buf_addf(&out, ",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&out, ",\"stop_reason\":\"%s\",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         stop_reason_val, usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_exec_append_spans_field(&out, batch_exec_spans, n_batch_exec_spans, exec_vm_en);
                 buf_adds(&out, "}");
             } else {
@@ -9387,8 +9592,8 @@ static void handle_inference_batched(ServerState *sv, int fd,
                     buf_add_json_str(&out, full_reason.data, full_reason.len);
                 }
                 if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-                buf_addf(&out, "},\"finish_reason\":\"%s\"}],\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         finish_reason, usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&out, "},\"finish_reason\":\"%s\"}],\"stop_reason\":\"%s\",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         finish_reason, stop_reason_val, usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_exec_append_spans_field(&out, batch_exec_spans, n_batch_exec_spans, exec_vm_en);
                 buf_adds(&out, "}");
             }
@@ -9399,6 +9604,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
         buf_free(&usage_json);
         buf_free(&meta_json);
         buf_free(&metrics_json);
+        buf_free(&pstel_json);
     }
     qwen4_stream_parser_free(&sp);
     buf_free(&full_reason); buf_free(&full_content); buf_free(&full_tools); free(gen_ids);
@@ -10183,7 +10389,12 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
-    if (max_tok > 0 && sv->max_slots > 1 && sv->batch_sched && imgs.count == 0 &&
+    const char *req_cp_v0 = NULL, *req_cp_v1 = NULL;
+    int req_wants_cart = (qwen4_session_active_cartridge_id(sv->sess) != NULL ||
+                          js_obj_get(body, end, "cartridge_path", &req_cp_v0, &req_cp_v1) ||
+                          js_get_num(body, end, "max_dropped_route_mass", 0.0) > 0.0 ||
+                          js_get_bool(body, end, "logprobs", 0));
+    if (!req_wants_cart && max_tok > 0 && sv->max_slots > 1 && sv->batch_sched && imgs.count == 0 &&
         cd_ctx.mode == Q4_CD_OFF && !dh_ctx.active &&
         tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE &&
         sp_cfg.frequency_penalty == 0.0f) {
@@ -10271,6 +10482,45 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     double t_req0 = now_ms();
+    char *req_cart_path = js_get_str_alloc(body, end, "cartridge_path");
+    char *req_cart_id   = js_get_str_alloc(body, end, "cartridge_id");
+    float max_drop_mass = (float)js_get_num(body, end, "max_dropped_route_mass", 0.0);
+    int def_rep_abort     = (qwen4_session_active_cartridge_id(sv->sess) != NULL ||
+                             (req_cart_path && req_cart_path[0])) ? 1 : 0;
+    int repeat_loop_abort = js_get_bool(body, end, "repeat_loop_abort", def_rep_abort);
+    int repeat_ngram_k    = (int)js_get_num(body, end, "repeat_ngram_k", 8.0);
+    int repeat_ngram_min  = (int)js_get_num(body, end, "repeat_ngram_min", 6.0);
+    if (repeat_ngram_k < 4) repeat_ngram_k = 4;
+    if (repeat_ngram_k > 32) repeat_ngram_k = 32;
+    if (repeat_ngram_min < 3) repeat_ngram_min = 3;
+    if (repeat_ngram_min > 16) repeat_ngram_min = 16;
+
+    if (req_cart_path && req_cart_path[0]) {
+        const char *cur_cp = qwen4_session_active_cartridge_path(sv->sess);
+        if (!cur_cp || strcmp(cur_cp, req_cart_path) != 0) {
+            char cerr[512] = {0};
+            if (qwen4_session_mount_cartridge(sv->sess, req_cart_path, req_cart_id, cerr, sizeof(cerr)) != 0) {
+                free(req_cart_path); free(req_cart_id);
+                q4_cd_free(&cd_ctx);
+                q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
+                q4_atomic_store_int(&sv->engine_busy, 0);
+                q4_atomic_store_int(&sv->sv_mu_held, 0);
+                q4_mutex_unlock(&sv->mu);
+                q4_expanded_responses_req_free(&sv->resp_store, &resp_ex);
+                psionic_secure_zero(&req_tc, sizeof(req_tc));
+                prepared_prompt_free(&pp);
+                buf_free(&tools_buf);
+                image_list_free(&imgs);
+                send_error_json(fd, 400, "Bad Request", cerr[0] ? cerr : "failed to mount requested cartridge_path");
+                return;
+            }
+            qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
+        }
+    }
+    free(req_cart_path);
+    free(req_cart_id);
+
+    qwen4_session_reset_dropped_route_telemetry(sv->sess);
     q4_metrics_obs_isl(sv, pp.n_ids);
     Qwen4PrefixPoolStats pre_pps;
     qwen4_prefix_pool_stats(sv->sess, &pre_pps);
@@ -10540,6 +10790,7 @@ static void handle_inference(ServerState *sv, int fd,
         return;
     }
 
+    qwen4_session_begin_dropped_route_phase(sv->sess, 1);
     if (imgs.count == 0) {
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, pp.n_ids);
         q4_ng_auth_rebuild_locked(sv);
@@ -10622,6 +10873,15 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     int n_gen = 0, reasoning_toks = 0, tool_idx = 0, hit_stop = 0, xml_skipped_toks = 0;
+    int hit_repeat_loop = 0, hit_empty_shelf = 0;
+    int token_id_closed_think = (pp.effort_code == 0) ? 1 : 0;
+    if (max_drop_mass > 0.0f) {
+        Qwen4DroppedRouteTelemetry pf_dt;
+        qwen4_session_get_dropped_route_telemetry(sv->sess, &pf_dt);
+        if (pf_dt.active && pf_dt.prefill_tokens > 0 && pf_dt.prefill_mean > max_drop_mass) {
+            hit_empty_shelf = 1;
+        }
+    }
     Buf full_reason = {0}, full_content = {0}, full_tools = {0};
     full_tools.len = 0;
 
@@ -10679,7 +10939,7 @@ static void handle_inference(ServerState *sv, int fd,
         }
     }
 
-    while (!client_aborted && n_gen < max_tok) {
+    while (!client_aborted && !hit_empty_shelf && !hit_repeat_loop && n_gen < max_tok) {
         q4_corpus_poll_commit_locked(sv);
         if (base_spec_ok && !use_mtp && sv->ext_flat_len > 0) use_mtp = 1;
         if (q4_sock_disconnected(fd)) {
@@ -10752,6 +11012,10 @@ static void handle_inference(ServerState *sv, int fd,
             }
         }
 
+        if (cur_tok < 0 || cur_tok >= qwen4_session_vocab_size(sv->sess)) {
+            decode_exec_err = 1;
+            break;
+        }
         if (!cur_is_forced && qwen4_tokenizer_is_stop(tok, cur_tok)) {
             hit_stop = 1;
             if (q4_push_stop_delta(fd, stream, is_responses, wire_v2, &sp, tok, cur_tok,
@@ -10772,6 +11036,9 @@ static void handle_inference(ServerState *sv, int fd,
 
         Qwen4ParseDelta d = {0};
         int phase_before_cur = (int)sp.phase;
+        if (!cur_is_forced && phase_before_cur == 1 && cur_tok == QWEN4_TOK_THINK_CLOSE) {
+            token_id_closed_think = 1;
+        }
         qwen4_stream_parser_push_token(&sp, tok, cur_tok, &d, err, sizeof(err));
         if (cd_ctx.mode != Q4_CD_OFF && phase_before_cur >= 2) {
             (void)q4_cd_advance_token(&cd_ctx, cur_tok);
@@ -10783,6 +11050,23 @@ static void handle_inference(ServerState *sv, int fd,
             if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
         } else {
             tool_idx += (int)d.n_calls;
+        }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+        if (repeat_loop_abort && !cur_is_forced && n_gen >= repeat_ngram_min) {
+            coax_rv_s32 grv = { gen_ids, (int64_t)n_gen };
+            if (q4_repeat_ngram_loop_detect(grv, (int64_t)repeat_ngram_k, (int64_t)repeat_ngram_min)) {
+                hit_repeat_loop = 1;
+                break;
+            }
+        }
+#endif
+        if (max_drop_mass > 0.0f && n_gen == 16) {
+            Qwen4DroppedRouteTelemetry et_dt;
+            qwen4_session_get_dropped_route_telemetry(sv->sess, &et_dt);
+            if (et_dt.active && et_dt.early_think_tokens >= 8 && et_dt.early_think_mean > max_drop_mass) {
+                hit_empty_shelf = 1;
+                break;
+            }
         }
         if (n_gen >= max_tok) break;
         if (q4_sock_disconnected(fd)) { client_aborted = 1; break; }
@@ -11324,6 +11608,9 @@ static void handle_inference(ServerState *sv, int fd,
                     if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
                     n_gen++;
                     int ph_a = (int)sp.phase;
+                    if (ph_a == 1 && acc[a] == QWEN4_TOK_THINK_CLOSE) {
+                        token_id_closed_think = 1;
+                    }
                     Qwen4ParseDelta da = {0};
                     qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
                     if (cd_ctx.mode != Q4_CD_OFF && ph_a >= 2) {
@@ -11342,8 +11629,17 @@ static void handle_inference(ServerState *sv, int fd,
                     } else {
                         tool_idx += (int)da.n_calls;
                     }
+#ifdef QWEN4_HAS_COAX_BUNDLE
+                    if (repeat_loop_abort && n_gen >= repeat_ngram_min) {
+                        coax_rv_s32 grv = { gen_ids, (int64_t)n_gen };
+                        if (q4_repeat_ngram_loop_detect(grv, (int64_t)repeat_ngram_k, (int64_t)repeat_ngram_min)) {
+                            hit_repeat_loop = 1;
+                            break;
+                        }
+                    }
+#endif
                 }
-                if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
+                if (client_aborted || stop_in_acc || hit_repeat_loop || n_gen >= max_tok) break;
                 if (dh_ctx.active && dh_burst_act == 1 && dh_ctx.has_ckpt && sp.phase == 1) {
                     int retracted_burst = n_gen - dh_ctx.ckpt_n_gen;
                     int32_t fail_toks[16];
@@ -11535,10 +11831,25 @@ static void handle_inference(ServerState *sv, int fd,
     int req_eos_fallback = qwen4_session_consume_eos_fallback(sv->sess);
     if (req_eos_fallback) hit_stop = 1;
     const char *finish_reason = client_aborted ? "aborted"
-                                               : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"));
+                              : (hit_repeat_loop ? "repeat_loop"
+                              : (hit_empty_shelf ? "empty_shelf"
+                              : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"))));
+    const char *stop_reason_val = client_aborted ? "aborted"
+                                : (hit_repeat_loop ? "repeat_loop"
+                                : (hit_empty_shelf ? "empty_shelf"
+                                : ((tool_idx > 0) ? "tool_calls"
+                                : (hit_stop ? (req_eos_fallback ? "grammar_eos_fallback" : "eos") : "max_tokens"))));
     const char *stop_detail_kv = (req_eos_fallback && strcmp(finish_reason, "stop") == 0)
                                      ? ",\"stop_detail\":\"grammar_eos_fallback\""
                                      : "";
+
+    Qwen4DroppedRouteTelemetry drop_tel;
+    qwen4_session_get_dropped_route_telemetry(sv->sess, &drop_tel);
+    char active_cid_snap[128] = {0};
+    {
+        const char *acid = qwen4_session_active_cartridge_id(sv->sess);
+        if (acid && acid[0]) snprintf(active_cid_snap, sizeof(active_cid_snap), "%s", acid);
+    }
 
     /* Single coalescing Snapshot-B prefix save per turn (covers prompt-only, completed decode, AND mid-decode abort!):
        - Fast path: when generated tokens already match canonical Qwen4 framing, save `stepped_ids` directly (0 extra GPU ops).
@@ -11723,6 +12034,25 @@ static void handle_inference(ServerState *sv, int fd,
                  cd_ctx.jump_bursts, cd_ctx.dflash_truncs, cd_ctx.dflash_accepted,
                  cd_ctx.decode_steps);
 
+        Buf pstel_json = {0};
+        buf_addf(&pstel_json,
+                 "{\"stop_reason\":\"%s\",\"token_id_closed_think\":%s,\"think_close_forced\":%s,"
+                 "\"think_close_token_id\":%d,\"cartridge_active\":%s,\"cartridge_id\":",
+                 stop_reason_val,
+                 token_id_closed_think ? "true" : "false",
+                 think_close_forced ? "true" : "false",
+                 (int)QWEN4_TOK_THINK_CLOSE,
+                 drop_tel.active ? "true" : "false");
+        if (active_cid_snap[0]) buf_add_json_str(&pstel_json, active_cid_snap, strlen(active_cid_snap));
+        else buf_adds(&pstel_json, "null");
+        buf_addf(&pstel_json,
+                 ",\"dropped_route_mass\":{\"prefill_mean\":%.6f,\"prefill_p95\":%.6f,"
+                 "\"early_think_mean\":%.6f,\"max_layer\":%.6f,\"prefill_tokens\":%d,\"early_think_tokens\":%d}}",
+                 (double)drop_tel.prefill_mean, (double)drop_tel.prefill_p95,
+                 (double)drop_tel.early_think_mean, (double)drop_tel.max_layer,
+                 drop_tel.active ? drop_tel.prefill_tokens : pp.n_ids,
+                 drop_tel.active ? drop_tel.early_think_tokens : (n_gen < 64 ? n_gen : 64));
+
         if (stream) {
             if (wire_v2) {
                 if (cd_ctx.mode != Q4_CD_OFF || cd_ctx.jump_tokens > 0 || req_eos_fallback != 0) {
@@ -11735,11 +12065,12 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_add_json_str(&fin, req_id, strlen(req_id));
                 buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fin, ",\"store\":%s%s,\"output\":%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
+                buf_addf(&fin, ",\"store\":%s,\"stop_reason\":\"%s\"%s,\"output\":%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
                          (resp_ex.will_store && !sv->zdr_mode) ? "true" : "false",
+                         stop_reason_val,
                          stop_detail_kv,
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data,
-                         usage_json.data, meta_json.data, metrics_json.data);
+                         usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_dh_append_json_field(&fin, &dh_ctx);
                 q4_exec_append_spans_field(&fin, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
@@ -11751,8 +12082,8 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_add_json_str(&fchk, req_id, strlen(req_id));
                 buf_addf(&fchk, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
                 buf_add_json_str(&fchk, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fchk, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"%s}]%s}",
-                         finish_reason, stop_detail_kv, stop_detail_kv);
+                buf_addf(&fchk, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"%s}],\"stop_reason\":\"%s\"%s}",
+                         finish_reason, stop_reason_val, stop_detail_kv, stop_reason_val, stop_detail_kv);
                 send_sse_event(fd, NULL, fchk.data);
                 buf_free(&fchk);
 
@@ -11760,8 +12091,8 @@ static void handle_inference(ServerState *sv, int fd,
                 buf_add_json_str(&fin, req_id, strlen(req_id));
                 buf_addf(&fin, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
                 buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-                buf_addf(&fin, ",\"choices\":[],\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&fin, ",\"choices\":[],\"stop_reason\":\"%s\",\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         stop_reason_val, usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_dh_append_json_field(&fin, &dh_ctx);
                 q4_exec_append_spans_field(&fin, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
@@ -11782,8 +12113,8 @@ static void handle_inference(ServerState *sv, int fd,
                          (max_tok == 0 || !resp_out_items.data) ? "[]" : resp_out_items.data);
                 buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
                 if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-                buf_addf(&out, "%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         stop_detail_kv, usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&out, ",\"stop_reason\":\"%s\"%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         stop_reason_val, stop_detail_kv, usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_dh_append_json_field(&out, &dh_ctx);
                 q4_exec_append_spans_field(&out, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
@@ -11806,8 +12137,9 @@ static void handle_inference(ServerState *sv, int fd,
                 if (tool_idx > 0) {
                     buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
                 }
-                buf_addf(&out, "},\"finish_reason\":\"%s\"%s}]%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s",
-                         finish_reason, stop_detail_kv, stop_detail_kv, usage_json.data, meta_json.data, metrics_json.data);
+                buf_addf(&out, "},\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"%s}],\"stop_reason\":\"%s\"%s,\"usage\":%s,\"meta_info\":%s,\"psionic_metrics\":%s,\"psionic_telemetry\":%s",
+                         finish_reason, stop_reason_val, stop_detail_kv, stop_reason_val, stop_detail_kv,
+                         usage_json.data, meta_json.data, metrics_json.data, pstel_json.data);
                 q4_dh_append_json_field(&out, &dh_ctx);
                 q4_exec_append_spans_field(&out, single_ec ? single_ec->spans : NULL,
                                            single_ec ? single_ec->n_spans : 0, exec_vm_en);
@@ -11816,6 +12148,8 @@ static void handle_inference(ServerState *sv, int fd,
             send_json_resp_ex(fd, 200, "OK", wire_v2 ? "X-Psionic-Wire: v2\r\n" : NULL, out.data, out.len);
             buf_free(&out);
         }
+
+        buf_free(&pstel_json);
 
         buf_free(&resp_out_items);
         buf_free(&usage_json);
@@ -15149,7 +15483,7 @@ static void handle_completions(ServerState *sv, int fd,
     }
 
     if (!creq.has_seed) sv->rng_state = rng;
-    if (!creq.cache_prompt && sv->zdr_mode) {
+    if (!creq.cache_prompt && (sv->zdr_mode || qwen4_session_active_cartridge_id(sv->sess) != NULL)) {
         q4_reset_slot_session(sv, sv->sess);
     }
     q4_refresh_pool_snaps_locked(sv);
@@ -15305,6 +15639,11 @@ static void handle_client(ServerState *sv, int fd) {
         handle_abort(sv, fd, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0) {
         handle_lora(sv, fd, req.data + hdr_end, clen);
+    } else if ((strcmp(method, "POST") == 0 || strcmp(method, "GET") == 0) &&
+               (strcmp(path, "/v1/qwen4/cartridge/mount") == 0 ||
+                strcmp(path, "/v1/qwen4/cartridge/status") == 0 ||
+                strcmp(path, "/v1/cartridge") == 0)) {
+        handle_cartridge(sv, fd, method, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/qualify") == 0) {
         handle_qualify(sv, fd, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/completions") == 0) {
@@ -16320,6 +16659,9 @@ static void q4_print_usage(FILE *out, const char *argv0) {
     const char *dflash_dir = NULL;
     const char *mmproj_path = NULL;
     const char *lora_path = NULL;
+    const char *cartridge_path = NULL;
+    const char *cartridge_dir = NULL;
+    int cartridge_only = 0;
     const char *verify_signer = getenv("PSIONIC_VERIFY_SIGNER");
     const char *verify_pq_signer = getenv("PSIONIC_VERIFY_PQ_SIGNER");
     const char *manifest_path = NULL;
@@ -16437,6 +16779,9 @@ static void q4_print_usage(FILE *out, const char *argv0) {
         }
         else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
+        else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) cartridge_path = argv[++i];
+        else if (strcmp(argv[i], "--cartridge-dir") == 0 && i + 1 < argc) cartridge_dir = argv[++i];
+        else if (strcmp(argv[i], "--cartridge-only") == 0) cartridge_only = 1;
         else if (strcmp(argv[i], "--verify-signer") == 0 && i + 1 < argc) verify_signer = argv[++i];
         else if (strcmp(argv[i], "--verify-pq-signer") == 0 && i + 1 < argc) verify_pq_signer = argv[++i];
         else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
@@ -17093,6 +17438,8 @@ static void q4_print_usage(FILE *out, const char *argv0) {
     opts.layer_start = layer_start;
     opts.layer_end = layer_end;
     opts.prefill_profile = prefill_profile;
+    opts.cartridge_path = cartridge_path;
+    opts.cartridge_only = cartridge_only;
 
 #ifdef QWEN4_HAS_COAX_BUNDLE
     {
@@ -17486,12 +17833,18 @@ static void q4_print_usage(FILE *out, const char *argv0) {
         return 1;
     }
 
+    if (cartridge_dir && cartridge_dir[0]) {
+        qwen4_prewarm_cartridge_dir(cartridge_dir);
+    }
+
 #if defined(PSIONIC_SANDBOX_HEADER) && !defined(_WIN32)
     {
         const char *ro_primary = (bundle_dir && bundle_dir[0]) ? bundle_dir : model_path;
-        const char *ro_aux = (lora_path && lora_path[0]) ? lora_path
+        const char *ro_aux = (cartridge_dir && cartridge_dir[0]) ? cartridge_dir
+                           : ((cartridge_path && cartridge_path[0]) ? cartridge_path
+                           : ((lora_path && lora_path[0]) ? lora_path
                            : ((mmproj_path && mmproj_path[0]) ? mmproj_path
-                           : ((dflash_dir && dflash_dir[0]) ? dflash_dir : mtp_path));
+                           : ((dflash_dir && dflash_dir[0]) ? dflash_dir : mtp_path))));
         const char *rw_cache = (l3_cache_dir && l3_cache_dir[0]) ? l3_cache_dir
                              : ((prefix_cache_dir && prefix_cache_dir[0]) ? prefix_cache_dir : capture_dir);
         char sb_err[256] = {0};

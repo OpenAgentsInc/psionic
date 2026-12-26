@@ -36,6 +36,8 @@ typedef struct {
     int         layer_end;        /* Mode S2 partial-layer split end (0 = full n_layer) */
     const char *safetensors_bundle_dir; /* RC-06 pre-swizzled Hopper-FP8 / Blackwell-NVFP4 bundle dir */
     int         prefill_profile;  /* SYB-08: 0 = exact ("exact-qualification"), 1 = fast-int8 ("workstation-lossy-prefill-int8") */
+    const char *cartridge_path;   /* Q4C1 (`psionic#1310`): optionalragged MoE cartridge mounted at open (skips dense 35B MoE VRAM upload) */
+    int         cartridge_only;   /* Q4C1: 1 = skip uploading dense 35B MoE experts to GPU VRAM so 16 GB devices stay <= 7.5 GiB */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -299,6 +301,43 @@ void        qwen4_session_unload_lora(Qwen4Session *s);
 const char *qwen4_session_active_lora_id(const Qwen4Session *s);
 const char *qwen4_session_active_lora_path(const Qwen4Session *s);
 float       qwen4_session_active_lora_scale(const Qwen4Session *s);
+
+/* Q4C1 (`psionic#1310`): Ragged-width 16-channel-tiled sparse MoE cartridge hot-swap & zero-FLOP dropped_route_mass telemetry. */
+typedef struct {
+    float prefill_mean;
+    float prefill_p95;
+    float early_think_mean;
+    float max_layer;
+    int   prefill_tokens;
+    int   early_think_tokens;
+    int   active;
+} Qwen4DroppedRouteTelemetry;
+
+typedef struct {
+    int      active;
+    char     cartridge_id[128];
+    char     cartridge_path[1024];
+    char     profile[32];
+    uint32_t quant_type;
+    int64_t  logical_channels;
+    int64_t  padded_channels;
+    double   pad_ratio;
+    int64_t  shard_bytes;
+    int      has_shared_down_delta;
+    double   last_mount_ms;
+} Qwen4CartridgeInfo;
+
+int         qwen4_session_mount_cartridge(Qwen4Session *s, const char *cartridge_path,
+                                          const char *cartridge_id_opt, char *err, size_t err_bytes);
+void        qwen4_prewarm_cartridge_dir(const char *cartridge_dir);
+void        qwen4_session_unmount_cartridge(Qwen4Session *s);
+void        qwen4_session_sync_cartridge_slot(Qwen4Session *slot, const Qwen4Session *primary);
+const char *qwen4_session_active_cartridge_id(const Qwen4Session *s);
+const char *qwen4_session_active_cartridge_path(const Qwen4Session *s);
+int         qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4CartridgeInfo *out);
+void        qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s);
+void        qwen4_session_begin_dropped_route_phase(Qwen4Session *s, int is_decode_phase);
+void        qwen4_session_get_dropped_route_telemetry(Qwen4Session *s, Qwen4DroppedRouteTelemetry *out);
 
 /* Additive backend diagnostics, quantization unit verification, and multimodal vision accessors. */
 int                       qwen4_test_quant_kernels(const char *kernel_path, char *err, size_t err_bytes);

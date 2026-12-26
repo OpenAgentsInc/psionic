@@ -240,6 +240,300 @@ q4_moe_forward :: (s: Q4MoeShape, tokens: int, w: Q4MoeWeights, x: [] const f32,
     return Q4MoeResult.{written = out_len};
 }
 
+// ---- Q4C1 Ragged-Width 16-Channel-Tiled Sparse MoE Cartridge ABI (`psionic#1310`) ----
+
+Q4C1_TILE_CHANNELS :: 16;
+
+Q4C1MoeRoute :: struct {
+    status: Q4MoeStatus;
+    count: int;
+    ids: [32] int;
+    weights: [32] f32;
+    dropped_route_mass: f32;
+}
+
+Q4C1MoeWeights :: struct {
+    ffn_gate_inp: [] const f32;
+    exp_offsets: [] const int;
+    exp_widths: [] const int;
+    gate_rows: [] const f32;
+    up_rows: [] const f32;
+    down_t_rows: [] const f32;
+    ffn_gate_inp_shexp: [] const f32;
+    ffn_gate_shexp: [] const f32;
+    ffn_up_shexp: [] const f32;
+    ffn_down_shexp: [] const f32;
+    shared_down_delta: [] const f32;
+    has_shared_down_delta: bool;
+}
+
+Q4C1MoeResult :: struct {
+    status: Q4MoeStatus;
+    written: int;
+    mean_dropped_route_mass: f32;
+    max_dropped_route_mass: f32;
+}
+
+q4c1_tile_pad_width :: (width: int) -> int #export_c #effects(computes, traps) {
+    if width < 0 || width > 16384 { return -1; }
+    return ((width + 15) / Q4C1_TILE_CHANNELS) * Q4C1_TILE_CHANNELS;
+}
+
+q4c1_ragged_table_valid :: (s: Q4MoeShape, offsets: [] const int, widths: [] const int, total_padded_slots: int) -> bool #export_c #effects(reads, writes, traps) {
+    if !q4_moe_valid(s) { return false; }
+    if offsets.count != s.n_expert || widths.count != s.n_expert { return false; }
+    cur_off := 0;
+    for e: 0..<s.n_expert {
+        w := widths[e];
+        if w < 0 || w > s.n_ff_exp || offsets[e] != cur_off { return false; }
+        cur_off += ((w + 15) / Q4C1_TILE_CHANNELS) * Q4C1_TILE_CHANNELS;
+    }
+    return cur_off == total_padded_slots;
+}
+
+q4c1_pad_ratio_admit :: (logical_channels: int, padded_slots: int, max_ratio_milli: int) -> bool #export_c #effects(computes, traps) {
+    if logical_channels < 1 || logical_channels > 1073741824 || padded_slots < logical_channels || (padded_slots & 15) != 0 {
+        return false;
+    }
+    if max_ratio_milli < 1000 || max_ratio_milli > 16000 { return false; }
+    return padded_slots * 1000 <= logical_channels * max_ratio_milli;
+}
+
+q4c1_moe_weights_valid :: (s: Q4MoeShape, total_padded_slots: int, w: Q4C1MoeWeights) -> bool #export_c #effects(reads, writes, traps) {
+    if !q4c1_ragged_table_valid(s, w.exp_offsets, w.exp_widths, total_padded_slots) { return false; }
+    rag_mat := total_padded_slots * s.n_embd;
+    sh_mat := s.n_ff_shexp * s.n_embd;
+    delta_ok := ifx w.has_shared_down_delta then (w.shared_down_delta.count == sh_mat) else (w.shared_down_delta.count == 0);
+    return w.ffn_gate_inp.count == s.n_expert * s.n_embd &&
+           w.gate_rows.count == rag_mat &&
+           w.up_rows.count == rag_mat &&
+           w.down_t_rows.count == rag_mat &&
+           w.ffn_gate_inp_shexp.count == s.n_embd &&
+           w.ffn_gate_shexp.count == sh_mat &&
+           w.ffn_up_shexp.count == sh_mat &&
+           w.ffn_down_shexp.count == sh_mat &&
+           delta_ok;
+}
+
+q4c1_moe_route_admitted :: (logits: [] const f32, widths: [] const int, k: int, scale: f32) -> Q4C1MoeRoute #effects(all) {
+    rt := q4_moe_route_admitted(logits, k, scale);
+    res: Q4C1MoeRoute;
+    res.count = rt.count;
+    drop_acc: PsionicAccumulator;
+    inv_scale := 1.0 / f64(scale);
+    for slot: 0..<rt.count {
+        eid := rt.ids[slot];
+        wt := rt.weights[slot];
+        res.ids[slot] = eid;
+        if widths[eid] == 0 {
+            drop_acc = psionic_ops_accumulate(drop_acc, f64(wt) * inv_scale);
+        } else {
+            res.weights[slot] = wt;
+        }
+    }
+    drop_v := psionic_ops_total(drop_acc);
+    res.dropped_route_mass = f32(ifx drop_v > 1.0 then 1.0 else drop_v); // mutant: equivalent (sum of normalized softmax weights is <= 1.0 up to 1-ULP rounding; >= 1.0 vs > 1.0 both yield 1.0f32)
+    return res;
+}
+
+q4c1_moe_route_nofallback :: (logits: [] const f32, widths: [] const int, max_width: int, k: int, scale: f32) -> Q4C1MoeRoute #export_c #effects(all) {
+    if !q4_moe_route_valid(logits.count, k, scale) || widths.count != logits.count || max_width < 1 || max_width > 16384 {
+        return Q4C1MoeRoute.{status = Q4MoeStatus.shape};
+    }
+    for w: widths {
+        if w < 0 || w > max_width { return Q4C1MoeRoute.{status = Q4MoeStatus.shape}; }
+    }
+    if q4_moe_data_status(logits) != Q4MoeStatus.ok { return Q4C1MoeRoute.{status = Q4MoeStatus.number}; }
+    return q4c1_moe_route_admitted(logits, widths, k, scale);
+}
+
+q4c1_moe_matvec_colmajor :: (w_t: [] const f32, width: int, cols: int, h: [] const f32, dst: [] f32) -> bool #effects(all) {
+    for d: 0..<cols {
+        acc: PsionicAccumulator;
+        for c: 0..<width {
+            acc = psionic_ops_accumulate(acc, f64(w_t[c * cols + d]) * f64(h[c]));
+        }
+        if !q4_moe_put(psionic_ops_total(acc), dst, d) { return false; }
+    }
+    return true;
+}
+
+q4c1_moe_forward :: (s: Q4MoeShape, total_padded_slots: int, tokens: int, w: Q4C1MoeWeights,
+        x: [] const f32, out: [] f32, work: [] f32, overlap: bool) -> Q4C1MoeResult #export_c #effects(all) {
+    if !q4_moe_valid(s) || !q4_moe_tokens_valid(tokens) { return Q4C1MoeResult.{status = Q4MoeStatus.shape}; }
+    out_len := tokens * s.n_embd;
+    need_work := q4_moe_work_count(s, tokens) + s.n_embd;
+    if !q4c1_moe_weights_valid(s, total_padded_slots, w) || x.count != out_len || out.count < out_len ||
+            work.count < need_work {
+        return Q4C1MoeResult.{status = Q4MoeStatus.capacity};
+    }
+    if overlap { return Q4C1MoeResult.{status = Q4MoeStatus.alias}; }
+    if q4_moe_data_status(x) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_inp) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_inp_shexp) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_shexp) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_up_shexp) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_down_shexp) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+    if w.has_shared_down_delta && q4_moe_data_status(w.shared_down_delta) != Q4MoeStatus.ok {
+        return Q4C1MoeResult.{status = Q4MoeStatus.number};
+    }
+
+    o1 := s.n_expert;
+    o2 := o1 + s.n_ff_exp;
+    o3 := o2 + s.n_ff_exp;
+    o4 := o3 + s.n_ff_shexp;
+    o5 := o4 + s.n_ff_shexp;
+    o6 := o5 + s.n_embd;
+    o7 := o6 + s.n_embd;
+    o8 := o7 + s.n_embd;
+    o9 := o8 + out_len;
+
+    logits := work[0 ..< o1];
+    exp_g := work[o1 ..< o2];
+    exp_u := work[o2 ..< o3];
+    sh_g := work[o3 ..< o4];
+    sh_u := work[o4 ..< o5];
+    down_tmp := work[o5 ..< o6];
+    delta_tmp := work[o6 ..< o7];
+    moe_tok := work[o7 ..< o8];
+    out_stage := work[o8 ..< o9];
+
+    drop_sum: PsionicAccumulator;
+    max_drop: f32 = 0.0f32;
+
+    for t: 0..<tokens {
+        xt := x[t * s.n_embd ..< (t + 1) * s.n_embd];
+        if !q4_moe_matvec(w.ffn_gate_inp, s.n_expert, s.n_embd, xt, logits) {
+            return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        rt := q4c1_moe_route_admitted(logits, w.exp_widths, s.n_expert_used, s.expert_weights_scale);
+        drop_sum = psionic_ops_accumulate(drop_sum, f64(rt.dropped_route_mass));
+        if rt.dropped_route_mass > max_drop { max_drop = rt.dropped_route_mass; } // mutant: equivalent (when equal, max_drop already holds rt.dropped_route_mass)
+
+        for d: 0..<s.n_embd { moe_tok[d] = 0; }
+        for slot: 0..<rt.count {
+            e := rt.ids[slot];
+            we := w.exp_widths[e];
+            if we > 0 { // mutant: equivalent (when we == 0 all slice lengths and matvec row loops are 0, contributing 0.0 to moe_tok)
+                off := w.exp_offsets[e];
+                ge := w.gate_rows[off * s.n_embd ..< (off + we) * s.n_embd];
+                ue := w.up_rows[off * s.n_embd ..< (off + we) * s.n_embd];
+                dte := w.down_t_rows[off * s.n_embd ..< (off + we) * s.n_embd];
+                if q4_moe_data_status(ge) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+                if q4_moe_data_status(ue) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+                if q4_moe_data_status(dte) != Q4MoeStatus.ok { return Q4C1MoeResult.{status = Q4MoeStatus.number}; }
+                if !q4_moe_matvec(ge, we, s.n_embd, xt, exp_g[0..<we]) {
+                    return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+                if !q4_moe_matvec(ue, we, s.n_embd, xt, exp_u[0..<we]) {
+                    return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+                for i: 0..<we {
+                    gv := f64(exp_g[i]);
+                    silu_g := f32(gv * q4_moe_sigmoid(gv));
+                    if !q4_moe_put(f64(silu_g) * f64(exp_u[i]), exp_g, i) {
+                        return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                    }
+                }
+                if !q4c1_moe_matvec_colmajor(dte, we, s.n_embd, exp_g[0..<we], down_tmp) {
+                    return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+                wt := f64(rt.weights[slot]);
+                for d: 0..<s.n_embd {
+                    if !q4_moe_put(f64(moe_tok[d]) + wt * f64(down_tmp[d]), moe_tok, d) {
+                        return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                    }
+                }
+            }
+        }
+
+        if !q4_moe_matvec(w.ffn_gate_shexp, s.n_ff_shexp, s.n_embd, xt, sh_g) {
+            return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        if !q4_moe_matvec(w.ffn_up_shexp, s.n_ff_shexp, s.n_embd, xt, sh_u) {
+            return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        for i: 0..<s.n_ff_shexp {
+            gv := f64(sh_g[i]);
+            silu_g := f32(gv * q4_moe_sigmoid(gv));
+            if !q4_moe_put(f64(silu_g) * f64(sh_u[i]), sh_g, i) {
+                return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+        }
+        if !q4_moe_matvec(w.ffn_down_shexp, s.n_embd, s.n_ff_shexp, sh_g, down_tmp) {
+            return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        if w.has_shared_down_delta {
+            if !q4_moe_matvec(w.shared_down_delta, s.n_embd, s.n_ff_shexp, sh_g, delta_tmp) {
+                return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+            for d: 0..<s.n_embd {
+                if !q4_moe_put(f64(down_tmp[d]) + f64(delta_tmp[d]), down_tmp, d) {
+                    return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+            }
+        }
+
+        sh_inp_acc: PsionicAccumulator;
+        for d: 0..<s.n_embd {
+            sh_inp_acc = psionic_ops_accumulate(sh_inp_acc, f64(w.ffn_gate_inp_shexp[d]) * f64(xt[d]));
+        }
+        sh_inp_raw := psionic_ops_total(sh_inp_acc);
+        if !psionic_ops_fits_f32(sh_inp_raw) { return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic}; }
+        sh_coeff := f32(q4_moe_sigmoid(f64(f32(sh_inp_raw))));
+
+        for d: 0..<s.n_embd {
+            sh_gated := f32(f64(down_tmp[d]) * f64(sh_coeff));
+            if !q4_moe_put(f64(moe_tok[d]) + f64(sh_gated), out_stage, t * s.n_embd + d) {
+                return Q4C1MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+        }
+    }
+
+    for i: 0..<out_len { out[i] = out_stage[i]; }
+    mean_drop := f32(psionic_ops_total(drop_sum) / f64(tokens));
+    return Q4C1MoeResult.{
+        written = out_len,
+        mean_dropped_route_mass = mean_drop,
+        max_dropped_route_mass = max_drop
+    };
+}
+
+q4_repeat_ngram_loop_detect :: (tokens: [] const s32, ngram_k: int, min_repeats: int) -> bool #export_c #effects(reads, writes, traps) {
+    if ngram_k < 4 || ngram_k > 32 || min_repeats < 3 || min_repeats > 16 { return false; }
+    n := tokens.count;
+    for period: 1..<ngram_k {
+        span := period * min_repeats;
+        if n >= span {
+            base := n - span;
+            same := true;
+            for r: 1..<min_repeats {
+                for j: 0..<period {
+                    if tokens[base + r * period + j] != tokens[base + j] { same = false; }
+                }
+            }
+            if same { return true; }
+        }
+    }
+    win_start := ifx n > 256 then n - 256 else 0; // mutant: equivalent (when n == 256 both branches evaluate to 0)
+    needle := n - ngram_k;
+    hits := 0;
+    pos := win_start;
+    while pos <= needle {
+        eq := true;
+        for j: 0..<ngram_k {
+            if tokens[pos + j] != tokens[needle + j] { eq = false; }
+        }
+        if eq {
+            hits += 1;
+            pos += ngram_k;
+        } else {
+            pos += 1;
+        }
+    }
+    return hits >= min_repeats;
+}
+
 #test "Qwen4-35B-A3B 256-expert top-8 routing and shape admission boundaries hold" {
     q4 := Q4MoeShape.{n_embd = 2048, n_ff_exp = 512, n_ff_shexp = 512, n_expert = 256, n_expert_used = 8, expert_weights_scale = 1.0f32};
     #assert q4_moe_valid(q4) && q4_moe_work_count(q4, 2) == 10496;
@@ -428,4 +722,345 @@ q4_moe_forward :: (s: Q4MoeShape, tokens: int, w: Q4MoeWeights, x: [] const f32,
     #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
 
     for v: out { #assert v == -7; }
+}
+
+#test "Q4C1 16-channel-tiled ragged table, pad_ratio gates, nofallback dropped_route_mass, and 0-ULP dense parity" {
+    #assert q4c1_tile_pad_width(-1) == -1 && q4c1_tile_pad_width(16385) == -1;
+    #assert q4c1_tile_pad_width(0) == 0 && q4c1_tile_pad_width(1) == 16 && q4c1_tile_pad_width(15) == 16;
+    #assert q4c1_tile_pad_width(16) == 16 && q4c1_tile_pad_width(17) == 32 && q4c1_tile_pad_width(16384) == 16384;
+
+    // Pad ratio admission boundaries (6B <= 1.08x = 1080 milli; 0.5% <= 1.25x = 1250 milli)
+    #assert q4c1_pad_ratio_admit(655360, 688128, 1080);
+    #assert q4c1_pad_ratio_admit(1000, 1080, 1000) == false;
+    #assert q4c1_pad_ratio_admit(16000, 17280, 1080); // exact 1.08x boundary
+    #assert !q4c1_pad_ratio_admit(16000, 17296, 1080);
+    #assert q4c1_pad_ratio_admit(26200, 32736, 1250);
+    #assert !q4c1_pad_ratio_admit(26200, 32752, 1250);
+    #assert !q4c1_pad_ratio_admit(0, 16, 16000) && q4c1_pad_ratio_admit(1, 16, 16000);
+    #assert q4c1_pad_ratio_admit(16, 16, 1000) && !q4c1_pad_ratio_admit(1, 16, 999) && !q4c1_pad_ratio_admit(1, 16, 16001);
+    #assert !q4c1_pad_ratio_admit(1073741825, 1073741840, 1080) && q4c1_pad_ratio_admit(1073741824, 1073741824, 1000);
+    #assert !q4c1_pad_ratio_admit(32, 16, 1080) && !q4c1_pad_ratio_admit(16, 17, 2000);
+
+    // Ragged table validation on 4 experts: widths [0, 5, 16, 18] -> caps [0, 16, 16, 32] -> offsets [0, 0, 16, 32], total 64
+    sr := Q4MoeShape.{n_embd = 3, n_ff_exp = 20, n_ff_shexp = 2, n_expert = 4, n_expert_used = 3, expert_weights_scale = 1.5f32};
+    offs := [4] int.[0, 0, 16, 32];
+    wids := [4] int.[0, 5, 16, 18];
+    #assert q4c1_ragged_table_valid(sr, offs[..], wids[..], 64);
+    #assert !q4c1_ragged_table_valid(Q4MoeShape.{}, offs[..], wids[..], 64);
+    #assert !q4c1_ragged_table_valid(sr, offs[0..<3], wids[..], 64);
+    #assert !q4c1_ragged_table_valid(sr, offs[..], wids[0..<3], 64);
+    #assert !q4c1_ragged_table_valid(sr, offs[..], wids[..], -1);
+    #assert !q4c1_ragged_table_valid(sr, offs[..], wids[..], 63);
+    #assert !q4c1_ragged_table_valid(sr, offs[..], wids[..], 80);
+    bad_w := wids; bad_w[0] = -1; #assert !q4c1_ragged_table_valid(sr, offs[..], bad_w[..], 64);
+    bad_w = wids; bad_w[3] = 21; #assert !q4c1_ragged_table_valid(sr, offs[..], bad_w[..], 80);
+    bad_o := offs; bad_o[2] = 17; #assert !q4c1_ragged_table_valid(sr, bad_o[..], wids[..], 64);
+
+    // nofallback routing: dead expert 0 gets weight 0 without survivor renormalization; dropped_route_mass = w_dead / scale
+    l4 := [4] f32.[10.0f32, 10.0f32, 10.0f32, -5.0f32];
+    rn := q4c1_moe_route_nofallback(l4[..], wids[..], 20, 3, 1.5f32);
+    #assert rn.status == Q4MoeStatus.ok && rn.count == 3;
+    #assert rn.ids[0] == 0 && rn.weights[0] == 0.0f32;
+    #assert rn.ids[1] == 1 && abs(rn.weights[1] - 0.5f32) < 0.000002f32;
+    #assert rn.ids[2] == 2 && abs(rn.weights[2] - 0.5f32) < 0.000002f32;
+    #assert abs(rn.dropped_route_mass - (1.0f32 / 3.0f32)) < 0.000002f32;
+
+    // All live experts -> dropped_route_mass == 0.0f32
+    all_live := [4] int.[20, 20, 20, 20];
+    rl := q4c1_moe_route_nofallback(l4[..], all_live[..], 20, 3, 1.5f32);
+    #assert rl.status == Q4MoeStatus.ok && rl.dropped_route_mass == 0.0f32;
+    // All dead experts -> dropped_route_mass == 1.0f32
+    all_dead := [4] int.[0, 0, 0, 0];
+    rd := q4c1_moe_route_nofallback(l4[..], all_dead[..], 20, 3, 1.5f32);
+    #assert rd.status == Q4MoeStatus.ok && abs(rd.dropped_route_mass - 1.0f32) < 0.000002f32;
+
+    // Route validation refusals
+    #assert q4c1_moe_route_nofallback(l4[0..<0], wids[..], 20, 1, 1.0f32).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_route_nofallback(l4[..], wids[0..<3], 20, 2, 1.0f32).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_route_nofallback(l4[..], wids[..], 0, 2, 1.0f32).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_route_nofallback(l4[..], wids[..], 16385, 2, 1.0f32).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_route_nofallback(l4[..], all_live[..], 16384, 2, 1.0f32).status == Q4MoeStatus.ok;
+    one_w := [4] int.[1, 1, 1, 1];
+    #assert q4c1_moe_route_nofallback(l4[..], one_w[..], 1, 2, 1.0f32).status == Q4MoeStatus.ok;
+    #assert q4c1_moe_route_nofallback(l4[..], all_live[..], 20, 1, 1.0f32).status == Q4MoeStatus.ok;
+    #assert q4c1_moe_route_nofallback(l4[..], bad_w[..], 20, 2, 1.0f32).status == Q4MoeStatus.shape;
+    neg_w := wids; neg_w[1] = -1;
+    #assert q4c1_moe_route_nofallback(l4[..], neg_w[..], 20, 2, 1.0f32).status == Q4MoeStatus.shape;
+
+    // Exact 0-ULP parity between q4c1_moe_forward (ragged widths + poisoned padded tail!) and masked dense q4_moe_forward
+    sd := Q4MoeShape.{n_embd = 3, n_ff_exp = 16, n_ff_shexp = 2, n_expert = 3, n_expert_used = 2, expert_weights_scale = 1.25f32};
+    exp_o := [3] int.[0, 0, 16];
+    exp_w := [3] int.[0, 5, 16];
+    tot_p := 32;
+
+    gi: [9] f32 = [9] f32.[3.0f32, 0.5f32, -0.5f32, 2.5f32, -0.25f32, 0.5f32, 2.0f32, 0.25f32, 0.75f32];
+    gis: [3] f32 = [3] f32.[0.5f32, -0.25f32, 0.125f32];
+    gs: [6] f32; us: [6] f32; ds: [6] f32; sdelta: [6] f32; ds_fused: [6] f32;
+    for i: 0..<6 {
+        gs[i] = f32((i * 5 + 1) % 7 - 3) * 0.25f32;
+        us[i] = f32((i * 3 + 2) % 7 - 3) * 0.25f32;
+        ds[i] = f32((i * 7 + 3) % 9 - 4) * 0.125f32;
+        sdelta[i] = f32((i + 1) % 5 - 2) * 0.125f32;
+        ds_fused[i] = ds[i] + sdelta[i];
+    }
+
+    // Build dense masked reference (expert 0 dead = 0s, expert 1 keeps 0..<5, expert 2 keeps 0..<16)
+    d_ge: [144] f32; d_ue: [144] f32; d_de: [144] f32;
+    for i: 0..<144 { d_ge[i] = 0; d_ue[i] = 0; d_de[i] = 0; }
+    // Ragged buffers [32 * 3 = 96] with f32_max poison in expert 1's padded tail rows 5..<16 to prove tail rows are untouched!
+    r_ge: [96] f32; r_ue: [96] f32; r_dte: [96] f32;
+    huge := f32_from_bits(0x7f7fffff);
+    for i: 0..<96 { r_ge[i] = huge; r_ue[i] = huge; r_dte[i] = huge; }
+
+    for e: 1..<3 {
+        we := exp_w[e];
+        off := exp_o[e];
+        for c: 0..<we {
+            for d: 0..<3 {
+                gv := f32(((e * 31 + c * 7 + d) % 13) - 6) * 0.125f32;
+                uv := f32(((e * 19 + c * 5 + d) % 11) - 5) * 0.125f32;
+                dv := f32(((e * 23 + c * 11 + d) % 9) - 4) * 0.125f32;
+                d_ge[(e * 16 + c) * 3 + d] = gv;
+                d_ue[(e * 16 + c) * 3 + d] = uv;
+                d_de[(e * 3 + d) * 16 + c] = dv;
+                r_ge[(off + c) * 3 + d] = gv;
+                r_ue[(off + c) * 3 + d] = uv;
+                r_dte[(off + c) * 3 + d] = dv;
+            }
+        }
+    }
+
+    x_in: [6] f32 = [6] f32.[1.0f32, 0.5f32, -0.25f32, -0.5f32, 0.75f32, 1.25f32];
+    out_dense: [6] f32;
+    out_rag: [6] f32;
+    work_d: [128] f32;
+    work_r: [128] f32;
+
+    wd := Q4MoeWeights.{
+        ffn_gate_inp = gi[..], ffn_gate_exps = d_ge[..], ffn_up_exps = d_ue[..], ffn_down_exps = d_de[..],
+        ffn_gate_inp_shexp = gis[..], ffn_gate_shexp = gs[..], ffn_up_shexp = us[..], ffn_down_shexp = ds_fused[..]
+    };
+    empty_f_buf: [1] f32;
+    empty_f := empty_f_buf[0..<0];
+    wr := Q4C1MoeWeights.{
+        ffn_gate_inp = gi[..], exp_offsets = exp_o[..], exp_widths = exp_w[..],
+        gate_rows = r_ge[..], up_rows = r_ue[..], down_t_rows = r_dte[..],
+        ffn_gate_inp_shexp = gis[..], ffn_gate_shexp = gs[..], ffn_up_shexp = us[..],
+        ffn_down_shexp = ds[..], shared_down_delta = sdelta[..], has_shared_down_delta = true
+    };
+    #assert q4_moe_forward(sd, 2, wd, x_in[..], out_dense[..], work_d[..], false).status == Q4MoeStatus.ok;
+    rr := q4c1_moe_forward(sd, tot_p, 2, wr, x_in[..], out_rag[..], work_r[..], false);
+    #assert rr.status == Q4MoeStatus.ok && rr.written == 6;
+    #assert rr.mean_dropped_route_mass > 0.0f32 && rr.max_dropped_route_mass >= rr.mean_dropped_route_mass;
+    for i: 0..<6 {
+        #assert abs(out_rag[i] - out_dense[i]) < 0.000001f32;
+    }
+    // Pristine ds[] is completely unmutated!
+    for i: 0..<6 {
+        #assert f32_bits(ds[i]) == f32_bits(f32((i * 7 + 3) % 9 - 4) * 0.125f32);
+    }
+
+    // Also verify without shared_down_delta == exact 0-ULP bit-identity to dense q4_moe_forward!
+    wd_nod := wd; wd_nod.ffn_down_shexp = ds[..];
+    wr_nod := wr; wr_nod.shared_down_delta = empty_f; wr_nod.has_shared_down_delta = false;
+    #assert q4_moe_forward(sd, 2, wd_nod, x_in[..], out_dense[..], work_d[..], false).status == Q4MoeStatus.ok;
+    rr_nod := q4c1_moe_forward(sd, tot_p, 2, wr_nod, x_in[..], out_rag[..], work_r[..], false);
+    #assert rr_nod.status == Q4MoeStatus.ok;
+    for i: 0..<6 { #assert f32_bits(out_rag[i]) == f32_bits(out_dense[i]); }
+
+    // Weight & forward refusal coverage on q4c1_moe_weights_valid and q4c1_moe_forward
+    #assert q4c1_moe_weights_valid(sd, tot_p, wr) && q4c1_moe_weights_valid(sd, tot_p, wr_nod);
+    bwr := wr; bwr.shared_down_delta = empty_f; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.shared_down_delta = sdelta[0..<1]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_gate_inp = gi[0..<8]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_gate_inp = gi[..];
+    gi_big := [10] f32.[1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    bwr.ffn_gate_inp = gi_big[..]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.gate_rows = r_ge[0..<95]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.up_rows = r_ue[0..<95]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.down_t_rows = r_dte[0..<95]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_gate_inp_shexp = gis[0..<2]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_gate_shexp = gs[0..<5]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_up_shexp = us[0..<5]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.ffn_down_shexp = ds[0..<5]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+    bwr = wr_nod; bwr.exp_offsets = exp_o[0..<2]; #assert !q4c1_moe_weights_valid(sd, tot_p, bwr);
+
+    need_rw := q4_moe_work_count(sd, 2) + sd.n_embd;
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x_in[..], out_rag[..], work_r[0..<need_rw], false).status == Q4MoeStatus.ok;
+    #assert q4c1_moe_forward(Q4MoeShape.{}, tot_p, 2, wr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_forward(sd, tot_p, 0, wr, x_in[0..<0], out_rag[..], work_r[..], false).status == Q4MoeStatus.shape;
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.capacity;
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x_in[0..<5], out_rag[..], work_r[..], false).status == Q4MoeStatus.capacity;
+    x7 := [7] f32.[1, 1, 1, 1, 1, 1, 1];
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x7[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.capacity;
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x_in[..], out_rag[0..<5], work_r[..], false).status == Q4MoeStatus.capacity;
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x_in[..], out_rag[..], work_r[0..<need_rw - 1], false).status == Q4MoeStatus.capacity;
+    #assert q4c1_moe_forward(sd, tot_p, 2, wr, x_in[..], out_rag[..], work_r[..], true).status == Q4MoeStatus.alias;
+
+    // Arithmetic overflow checks across all projections + shared_down_delta
+    x_huge := [6] f32.[huge, huge, huge, 1, 1, 1];
+    gi_huge := gi; gi_huge[0] = huge; gi_huge[1] = huge;
+    bwr = wr; bwr.ffn_gate_inp = gi_huge[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_huge[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    rge_h := r_ge; rge_h[0] = huge; rge_h[1] = huge;
+    bwr = wr; bwr.gate_rows = rge_h[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    rue_h := r_ue; rue_h[0] = huge; rue_h[1] = huge;
+    bwr = wr; bwr.up_rows = rue_h[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    rge_m := r_ge; rue_m := r_ue; rge_m[0] = 1e25f32; rue_m[0] = 1e25f32;
+    bwr = wr; bwr.gate_rows = rge_m[..]; bwr.up_rows = rue_m[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    rge_10 := r_ge; rge_10[0] = 10.0f32; rdte_m := r_dte; rdte_m[0] = 1e25f32;
+    bwr = wr; bwr.gate_rows = rge_10[..]; bwr.up_rows = rue_m[..]; bwr.down_t_rows = rdte_m[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    // Overflow on routed wt accumulation across 2 live experts (make expert 0 & 1 live width 1 -> total_padded_slots = 32)
+    sd_sc := sd; sd_sc.expert_weights_scale = 4.0f32;
+    exp_o2 := [3] int.[0, 16, 32]; exp_w2 := [3] int.[1, 1, 0];
+    r1_one: [96] f32; r1_dh: [96] f32;
+    for i: 0..<96 { r1_one[i] = 1.0f32; r1_dh[i] = huge; }
+    wr_ov := Q4C1MoeWeights.{
+        ffn_gate_inp = gi[..], exp_offsets = exp_o2[..], exp_widths = exp_w2[..],
+        gate_rows = r1_one[..], up_rows = r1_one[..], down_t_rows = r1_dh[..],
+        ffn_gate_inp_shexp = gis[..], ffn_gate_shexp = gs[..], ffn_up_shexp = us[..],
+        ffn_down_shexp = ds[..], shared_down_delta = empty_f, has_shared_down_delta = false
+    };
+    work_big: [160] f32;
+    #assert q4c1_moe_forward(sd_sc, 32, 2, wr_ov, x_in[..], out_rag[..], work_big[..], false).status == Q4MoeStatus.arithmetic;
+
+    // Shared expert & shared_down_delta overflows
+    gs_h := gs; gs_h[0] = huge; gs_h[1] = huge;
+    bwr = wr; bwr.ffn_gate_shexp = gs_h[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    us_h := us; us_h[0] = huge; us_h[1] = huge;
+    bwr = wr; bwr.ffn_up_shexp = us_h[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    gs_m := gs; us_m := us; gs_m[0] = 1e25f32; us_m[0] = 1e25f32;
+    bwr = wr; bwr.ffn_gate_shexp = gs_m[..]; bwr.ffn_up_shexp = us_m[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    gs_10 := gs; gs_10[0] = 10.0f32; ds_m := ds; ds_m[0] = 1e25f32;
+    bwr = wr; bwr.ffn_gate_shexp = gs_10[..]; bwr.ffn_up_shexp = us_m[..]; bwr.ffn_down_shexp = ds_m[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    sdel_m := sdelta; sdel_m[0] = 1e25f32;
+    bwr = wr; bwr.ffn_gate_shexp = gs_10[..]; bwr.ffn_up_shexp = us_m[..]; bwr.shared_down_delta = sdel_m[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    // Sum of down_tmp + delta_tmp overflow
+    ds_hh := [6] f32.[huge, 0, 0, 0, 0, 0]; sdel_hh := [6] f32.[huge, 0, 0, 0, 0, 0];
+    gs_1 := [6] f32.[10, 0, 0, 0, 0, 0]; us_1 := [6] f32.[1, 0, 0, 0, 0, 0];
+    bwr = wr; bwr.ffn_gate_shexp = gs_1[..]; bwr.ffn_up_shexp = us_1[..]; bwr.ffn_down_shexp = ds_hh[..]; bwr.shared_down_delta = sdel_hh[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    gis_h := [3] f32.[huge, huge, 0];
+    bwr = wr_nod; bwr.ffn_gate_inp_shexp = gis_h[..];
+    #assert q4c1_moe_forward(sd, tot_p, 2, bwr, x_in[..], out_rag[..], work_r[..], false).status == Q4MoeStatus.arithmetic;
+    // Final combine overflow (moe_tok + sh_gated)
+    gis_pos := [3] f32.[20, 0, 0];
+    ew_comb := [3] int.[1, 0, 0];
+    eo_comb := [3] int.[0, 16, 16];
+    wr_comb := wr_ov; wr_comb.exp_offsets = eo_comb[..]; wr_comb.exp_widths = ew_comb[..];
+    wr_comb.gate_rows = r1_one[0..<48]; wr_comb.up_rows = r1_one[0..<48]; wr_comb.down_t_rows = r1_dh[0..<48];
+    wr_comb.ffn_gate_inp_shexp = gis_pos[..]; wr_comb.ffn_gate_shexp = gs_1[..]; wr_comb.ffn_up_shexp = us_1[..]; wr_comb.ffn_down_shexp = ds_hh[..];
+    #assert q4c1_moe_forward(sd, 16, 2, wr_comb, x_in[..], out_rag[..], work_big[..], false).status == Q4MoeStatus.arithmetic;
+
+    // Repeat n-gram & verbatim cycle loop detector
+    ones4 := [4] s32.[1, 1, 1, 1];
+    #assert !q4_repeat_ngram_loop_detect(ones4[..], 3, 3);
+    #assert !q4_repeat_ngram_loop_detect(ones4[..], 33, 3);
+    #assert !q4_repeat_ngram_loop_detect(ones4[..], 4, 2);
+    #assert !q4_repeat_ngram_loop_detect(ones4[..], 4, 17);
+    rep17: [17] s32;
+    for i: 0..<17 { rep17[i] = 7; }
+    #assert q4_repeat_ngram_loop_detect(rep17[0..<16], 4, 16);
+    #assert !q4_repeat_ngram_loop_detect(rep17[0..<15], 4, 16);
+    #assert !q4_repeat_ngram_loop_detect(rep17[..], 4, 17);
+    non_rep3 := [3] s32.[9, 1, 9];
+    #assert !q4_repeat_ngram_loop_detect(non_rep3[..], 4, 3);
+    p32: [96] s32;
+    for r: 0..<3 { for j: 0..<32 { p32[r * 32 + j] = cast(s32)(200 + j); } }
+    #assert q4_repeat_ngram_loop_detect(p32[..], 32, 3);
+    // Overlapping pattern [1,2,3,1, 2,3,1, 2,3,1] must count non-overlapping occurrences (< 3 for k=4) when period=3 is excluded by k=3->invalid / k=5
+    ov9 := [9] s32.[1, 2, 1, 2, 9, 1, 2, 1, 2];
+    #assert !q4_repeat_ngram_loop_detect(ov9[..], 4, 3);
+    // Verbatim period=3 repeated 3x (length 9 < 4 * 3) triggers via period = ngram_k - 1
+    cyc9 := [9] s32.[10, 20, 30, 10, 20, 30, 10, 20, 30];
+    #assert q4_repeat_ngram_loop_detect(cyc9[..], 4, 3);
+    #assert !q4_repeat_ngram_loop_detect(cyc9[0..<8], 4, 3);
+    // Exact period = ngram_k = 4 repeated 3x (length 12 == 4 * 3) triggers via ngram_k loop
+    cyc12 := [12] s32.[10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30, 40];
+    #assert q4_repeat_ngram_loop_detect(cyc12[..], 4, 3);
+    #assert !q4_repeat_ngram_loop_detect(cyc12[0..<11], 4, 3);
+    // Differing only at j == 0 must not match
+    diff0 := [12] s32.[99, 20, 30, 40, 88, 20, 30, 40, 77, 20, 30, 40];
+    #assert !q4_repeat_ngram_loop_detect(diff0[..], 4, 3);
+    // Non-verbatim (interleaved filler) 4-gram repeated 3x in recent 256-token window
+    ng: [20] s32 = [20] s32.[1, 2, 3, 4, 91, 92, 1, 2, 3, 4, 93, 94, 95, 1, 2, 3, 4, 96, 97, 98];
+    #assert !q4_repeat_ngram_loop_detect(ng[..], 4, 3);
+    ng_end: [17] s32 = [17] s32.[1, 2, 3, 4, 91, 92, 1, 2, 3, 4, 93, 94, 95, 1, 2, 3, 4];
+    #assert q4_repeat_ngram_loop_detect(ng_end[..], 4, 3);
+    #assert !q4_repeat_ngram_loop_detect(ng_end[..], 4, 4);
+    #assert !q4_repeat_ngram_loop_detect(ng_end[0..<11], 4, 3);
+    // Occurrence older than 256 tokens falls outside window
+    win300: [300] s32;
+    for i: 0..<300 { win300[i] = cast(s32)(1000 + i); }
+    for j: 0..<4 {
+        win300[10 + j] = cast(s32)(50 + j);
+        win300[150 + j] = cast(s32)(50 + j);
+        win300[296 + j] = cast(s32)(50 + j);
+    }
+    #assert !q4_repeat_ngram_loop_detect(win300[..], 4, 3);
+    for j: 0..<4 { win300[44 + j] = cast(s32)(50 + j); }
+    #assert q4_repeat_ngram_loop_detect(win300[..], 4, 3);
+}
+
+#test "Q4C1 ragged route and forward refuse non-finite NaNs and Inf without writing output" {
+    #assert sqrt(4.0) == 2.0;
+    nan := f32_from_bits(0x7fc00001);
+    sd := Q4MoeShape.{n_embd = 2, n_ff_exp = 16, n_ff_shexp = 1, n_expert = 2, n_expert_used = 2, expert_weights_scale = 1.0f32};
+    eo := [2] int.[0, 16];
+    ew := [2] int.[2, 0];
+    l2 := [2] f32.[nan, 1.0f32];
+    #assert q4c1_moe_route_nofallback(l2[..], ew[..], 16, 2, 1.0f32).status == Q4MoeStatus.number;
+
+    gi := [4] f32.[1, 0, 0, 1];
+    gis := [2] f32.[0.5f32, 0.5f32];
+    gs := [2] f32.[0.5f32, 0.5f32];
+    us := [2] f32.[0.5f32, 0.5f32];
+    ds := [2] f32.[0.5f32, 0.5f32];
+    sdel := [2] f32.[0.25f32, 0.25f32];
+    rg: [32] f32; ru: [32] f32; rdt: [32] f32;
+    for i: 0..<32 { rg[i] = 0.25f32; ru[i] = 0.25f32; rdt[i] = 0.25f32; }
+    // Put NaN in padded tail rows 2..<16 to prove unread tail NaNs do NOT trigger refusal!
+    for i: 4..<32 { rg[i] = nan; ru[i] = nan; rdt[i] = nan; }
+    x := [2] f32.[1.0f32, 0.5f32];
+    out := [2] f32.[-7, -7];
+    wk: [64] f32;
+    wr := Q4C1MoeWeights.{
+        ffn_gate_inp = gi[..], exp_offsets = eo[..], exp_widths = ew[..],
+        gate_rows = rg[..], up_rows = ru[..], down_t_rows = rdt[..],
+        ffn_gate_inp_shexp = gis[..], ffn_gate_shexp = gs[..], ffn_up_shexp = us[..],
+        ffn_down_shexp = ds[..], shared_down_delta = sdel[..], has_shared_down_delta = true
+    };
+    #assert q4c1_moe_forward(sd, 16, 1, wr, x[..], out[..], wk[..], false).status == Q4MoeStatus.ok;
+    out[0] = -7; out[1] = -7;
+
+    xn := [2] f32.[nan, 0.5f32];
+    #assert q4c1_moe_forward(sd, 16, 1, wr, xn[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw := wr; gin := gi; gin[0] = nan; bw.ffn_gate_inp = gin[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; gisn := gis; gisn[0] = nan; bw.ffn_gate_inp_shexp = gisn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; gsn := gs; gsn[0] = nan; bw.ffn_gate_shexp = gsn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; usn := us; usn[0] = nan; bw.ffn_up_shexp = usn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; dsn := ds; dsn[0] = nan; bw.ffn_down_shexp = dsn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; sdn := sdel; sdn[0] = nan; bw.shared_down_delta = sdn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; rgn := rg; rgn[0] = nan; bw.gate_rows = rgn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; run := ru; run[0] = nan; bw.up_rows = run[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    bw = wr; rdtn := rdt; rdtn[0] = nan; bw.down_t_rows = rdtn[..];
+    #assert q4c1_moe_forward(sd, 16, 1, bw, x[..], out[..], wk[..], false).status == Q4MoeStatus.number;
+    #assert out[0] == -7 && out[1] == -7;
 }

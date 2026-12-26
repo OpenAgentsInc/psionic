@@ -10,6 +10,7 @@
 #include "metal-host.h"
 #include "metal-guard.h"
 #include "qwen4-coax-bundle.h"
+#include "qwen4-cartridge.h"
 #include "qwen4-dvocab-table.h"
 #include "psionic-serve-security.h"
 
@@ -190,6 +191,7 @@ typedef struct {
     Q4GpuWeight ffn_up_shexp;
     Q4GpuWeight ffn_gu_shexp_m5;
     Q4GpuWeight ffn_down_shexp;
+    Q4GpuWeight q4c1_down_shexp_fused; /* Non-destructive W_sh + dW_sh overlay; L->ffn_down_shexp stays pristine */
     Q4F32Vec    ffn_gate_inp_shexp;
 
     /* MTP NextN (only on layer il == n_layer) */
@@ -596,6 +598,9 @@ enum {
     K_HADAMARD32_BF16_Q8S,
     K_HADAMARD32_Q8S_Q8S,
     K_M5_QSA_SPARSE_GATHER,
+    K_Q4C1_MOE_ROUTER,
+    K_Q4C1_MOE_UP_GATE,
+    K_Q4C1_MOE_DOWN_SLOT,
     K_COUNT
 };
 
@@ -862,7 +867,10 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_hadamard32_quant_f32_q8_1",
     "q4k_hadamard32_bf16_to_q8s",
     "q4k_hadamard32_q8s_to_q8s",
-    "q4k_qsa_sparse_gather_m5"
+    "q4k_qsa_sparse_gather_m5",
+    "q4k_q4c1_moe_router",
+    "q4k_q4c1_moe_up_gate",
+    "q4k_q4c1_moe_down_slot"
 };
 
 typedef struct {
@@ -1233,6 +1241,27 @@ struct Qwen4Session {
     int               is_slot_clone;
     int               hybrid_ckpt_level;
     int               next_save_hint_set;
+
+    /* Q4C1 (`psionic#1310`): Ragged-width 16-channel-tiled sparse MoE cartridge runtime */
+    int               cartridge_only;
+    int               cartridge_active;
+    Qwen4CartridgeInfo cartridge_info;
+    PmBuffer          q4c1_slab_buf;
+    size_t            q4c1_slab_cap;
+    PmBuffer          q4c1_shexp_buf;
+    PmBuffer          q4c1_offsets_buf;
+    PmBuffer          q4c1_widths_buf;
+    PmBuffer          q4c1_dropped_buf;
+    PmBuffer          q4c1_drop_scr_buf;
+    uint32_t          q4c1_quant_type;
+    int64_t           q4c1_row_bytes;
+    int64_t           q4c1_padded_channels;
+    int64_t           q4c1_layer_slot_start[QWEN4_MAX_LAYERS];
+    int64_t           q4c1_layer_padded_slots[QWEN4_MAX_LAYERS];
+    int32_t           q4c1_layer_max_width[QWEN4_MAX_LAYERS];
+    int               q4c1_drop_in_decode;
+    int               q4c1_drop_prefill_cols;
+    int               q4c1_drop_decode_cols;
     int               next_save_is_fork;
     int               next_save_is_endpoint;
     int               l3_pipelined_in_apply;
@@ -2005,9 +2034,11 @@ static int wrap_gpu_weight_regions(Qwen4Session *s, char *err, size_t err_bytes)
         COLLECT_S4_DENSE(&L->ple_value);
 
         COLLECT_WT(&L->ffn_gate_inp, rt_merged_ok);
-        COLLECT_WT(&L->ffn_gate_exps, is_q4s4_candidate_tensor(&L->ffn_gate_exps, q4_on));
-        COLLECT_WT(&L->ffn_up_exps,   is_q4s4_candidate_tensor(&L->ffn_up_exps, q4_on));
-        COLLECT_WT(&L->ffn_down_exps, is_q4s4_candidate_tensor(&L->ffn_down_exps, q4_on) || is_q6s4_candidate_tensor(&L->ffn_down_exps, q6_moe_on));
+        if (!s->cartridge_only || il >= g->hp.n_layer) {
+            COLLECT_WT(&L->ffn_gate_exps, is_q4s4_candidate_tensor(&L->ffn_gate_exps, q4_on));
+            COLLECT_WT(&L->ffn_up_exps,   is_q4s4_candidate_tensor(&L->ffn_up_exps, q4_on));
+            COLLECT_WT(&L->ffn_down_exps, is_q4s4_candidate_tensor(&L->ffn_down_exps, q4_on) || is_q6s4_candidate_tensor(&L->ffn_down_exps, q6_moe_on));
+        }
         COLLECT_S4_DENSE(&L->ffn_gate_shexp);
         COLLECT_S4_DENSE(&L->ffn_up_shexp);
         COLLECT_S4_DENSE(&L->ffn_down_shexp);
@@ -5509,6 +5540,107 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int has_moe_lora = (b_gate != NULL || b_up != NULL || b_down != NULL);
 
     s->shexp_q8_ntok = 0;
+    if (s->cartridge_active && il >= 0 && il < (int)hp->n_layer) {
+        const Q4GpuWeight *w_rt_q = L->ffn_gate_inp_bf16.present ? &L->ffn_gate_inp_bf16 : &L->ffn_gate_inp;
+        st = encode_linear(s, b, w_rt_q, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0);
+        if (st == PM_OK) st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
+        if (st == PM_OK) st = encode_linear(s, b, &L->ffn_up_shexp,   s->cur_x_buf, 0, s->shexp_up,   0, n_tok, 0);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        int drop_col = -1;
+        if (!s->q4c1_drop_in_decode) {
+            if (s->q4c1_drop_prefill_cols + n_tok <= Q4C1_DROP_CAP_PREFILL) drop_col = s->q4c1_drop_prefill_cols;
+        } else {
+            if (s->q4c1_drop_decode_cols + n_tok <= Q4C1_DROP_CAP_DECODE) drop_col = Q4C1_DROP_CAP_PREFILL + s->q4c1_drop_decode_cols;
+        }
+        PmBuffer drop_buf = (drop_col >= 0 && s->q4c1_dropped_buf) ? s->q4c1_dropped_buf : s->q4c1_drop_scr_buf;
+        int64_t  drop_off = (drop_col >= 0 && s->q4c1_dropped_buf)
+                          ? (((int64_t)il * (int64_t)Q4C1_DROP_STRIDE + (int64_t)drop_col) * 4LL)
+                          : 0LL;
+
+        PmArg a_qrt[12] = {
+            arg_i((int)hp->n_expert), arg_i(n_used), arg_i(dim), arg_f(scale),
+            arg_v32(s->router_logits, 0, (int64_t)n_tok * hp->n_expert),
+            arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+            arg_v32(s->f32_weights_buf, L->ffn_gate_inp_shexp.f32_off, dim),
+            arg_v32(s->q4c1_widths_buf, (int64_t)il * 256LL * 4LL, hp->n_expert),
+            arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->route_wts, 0, total_slots),
+            arg_v32(s->shexp_scale, 0, n_tok),
+            arg_v32(drop_buf, drop_off, n_tok)
+        };
+        st = pm_launch(b, s->kernels[K_Q4C1_MOE_ROUTER], n_tok, 256, 256, a_qrt, 12);
+        if (st != PM_OK) return st;
+
+        PmArg a_qsw[4] = {
+            arg_i(sh_tot),
+            arg_v32(s->shexp_gate, 0, sh_tot),
+            arg_v32(s->shexp_up, 0, sh_tot),
+            arg_v32(s->shexp_swiglu, 0, sh_tot)
+        };
+        st = pm_launch(b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, a_qsw, 4);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        int max_w_il = (s->q4c1_layer_max_width[il] > 0) ? (int)s->q4c1_layer_max_width[il] : 16;
+        if (max_w_il > n_ff_exp) max_w_il = n_ff_exp;
+        int64_t l_slots = s->q4c1_layer_padded_slots[il];
+        int64_t l_start = s->q4c1_layer_slot_start[il];
+        int64_t rb      = s->q4c1_row_bytes;
+        int64_t plane_b = s->q4c1_padded_channels * rb;
+        int64_t l_off_b = l_start * rb;
+        int64_t l_u16   = (l_slots > 0) ? ((l_slots * rb) / 2) : 2;
+
+        if (l_slots > 0) {
+            int gu_items = total_slots * ((max_w_il + 15) / 16);
+            PmArg a_qgu[13] = {
+                arg_i(n_used), arg_i(dim), arg_i(max_w_il),
+                arg_i((int)s->q4c1_quant_type), arg_i((int)s->q4c1_quant_type),
+                arg_v16(s->q4c1_slab_buf, 0LL * plane_b + l_off_b, l_u16),
+                arg_v16(s->q4c1_slab_buf, 1LL * plane_b + l_off_b, l_u16),
+                arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
+                arg_v32(s->q4c1_offsets_buf, (int64_t)il * 256LL * 4LL, hp->n_expert),
+                arg_v32(s->q4c1_widths_buf,  (int64_t)il * 256LL * 4LL, hp->n_expert),
+                arg_v32(s->route_ids, 0, total_slots),
+                arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+                arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * max_w_il)
+            };
+            st = pm_launch(b, s->kernels[K_Q4C1_MOE_UP_GATE], gu_items, 128, 128, a_qgu, 13);
+            if (st != PM_OK) return st;
+        }
+
+        st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
+        if (st != PM_OK) return st;
+        if (L->q4c1_down_shexp_fused.present) {
+            pm_barrier(b);
+            st = encode_linear_raw(s, b, &L->q4c1_down_shexp_fused, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 1);
+            if (st != PM_OK) return st;
+        }
+        pm_barrier(b);
+
+        int dn_items = total_slots * ((dim + 255) / 256);
+        int64_t dnt_off = (l_slots > 0) ? (2LL * plane_b + l_off_b) : 0LL;
+        PmArg a_qdn[11] = {
+            arg_i(n_used), arg_i(dim), arg_i(max_w_il), arg_i((int)s->q4c1_quant_type),
+            arg_v16(s->q4c1_slab_buf, dnt_off, l_u16),
+            arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
+            arg_v32(s->q4c1_offsets_buf, (int64_t)il * 256LL * 4LL, hp->n_expert),
+            arg_v32(s->q4c1_widths_buf,  (int64_t)il * 256LL * 4LL, hp->n_expert),
+            arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * max_w_il),
+            arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
+        };
+        st = pm_launch(b, s->kernels[K_Q4C1_MOE_DOWN_SLOT], dn_items, 32, 32, a_qdn, 11);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        if (il == (int)hp->n_layer - 1 && drop_col >= 0) {
+            if (!s->q4c1_drop_in_decode) s->q4c1_drop_prefill_cols += n_tok;
+            else                         s->q4c1_drop_decode_cols  += n_tok;
+        }
+        goto wave_m5_combine;
+    }
     const int rt_has_lora = has_metal_lora_2d(s, &L->ffn_gate_inp) ||
                             has_metal_lora_2d(s, &L->ffn_gate_inp_bf16);
     const int sh_gu_has_lora = has_metal_lora_2d(s, &L->ffn_gate_shexp) ||
@@ -6304,6 +6436,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     }
 
     /* Wave M5: Fused MoE combine + HC stream injection + optional h_copy + next sublayer's HC RMSNorm! */
+wave_m5_combine:;
     const int do_norm_m5 = (opt_next_norm && opt_next_norm->present) ? 1 : 0;
     const int out_ntok_m5 = norm_last_only ? 1 : n_tok;
     if (!has_moe_lora && n_tok <= 8 && (!do_norm_m5 || out_ntok_m5 <= m4_hc_q8s4_lim(s)) &&
@@ -7666,7 +7799,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     const int can_icb = (!async_ple && !s->load_fence_armed && n_tok == 1 && !has_ov && logits_mode == 1 && !save_verify_ring &&
                          s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
                          !s->is_slot_clone && s->gdn_pend_fold_a == 0 && s->qsa_repool_nb == 0 &&
-                         !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 &&
+                         !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 && !s->cartridge_active &&
                          s->verify_pen_cnt == 0 && (use_icb_env && atoi(use_icb_env) != 0) &&
                          (!no_icb_env || atoi(no_icb_env) == 0) && !getenv("PM_PASS_PROF"));
     if (can_icb) {
@@ -10168,6 +10301,12 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     if (s->draft_k > max_spec_k) s->draft_k = max_spec_k;
     s->spec_bypass_drafter = (s->draft_k <= 0) ? 1 : 0;
     s->prefill_profile = (opts->prefill_profile == 1) ? 1 : 0;
+    {
+        const char *cart_only_env = getenv("QWEN4_CARTRIDGE_ONLY");
+        s->cartridge_only = (opts->cartridge_only ||
+                             (opts->cartridge_path && opts->cartridge_path[0]) ||
+                             (cart_only_env && atoi(cart_only_env) != 0)) ? 1 : 0;
+    }
     s->active_snaps = (int)q4_clamp_prefix_slots((int64_t)opts->prefix_slots);
     {
         int pmax = (opts->prefix_max_tokens > 0) ? opts->prefix_max_tokens : s->max_ctx;
@@ -10322,9 +10461,11 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         bind_err |= fill_f32_vec(s, &LT->ple_conv1d, &fcur, &L->ple_conv1d);
 
         bind_err |= bind_gpu_weight(s, &LT->ffn_gate_inp, &L->ffn_gate_inp);
-        bind_err |= bind_gpu_weight(s, &LT->ffn_gate_exps, &L->ffn_gate_exps);
-        bind_err |= bind_gpu_weight(s, &LT->ffn_up_exps, &L->ffn_up_exps);
-        bind_err |= bind_gpu_weight(s, &LT->ffn_down_exps, &L->ffn_down_exps);
+        if (!s->cartridge_only || il >= (int)s->gguf.hp.n_layer) {
+            bind_err |= bind_gpu_weight(s, &LT->ffn_gate_exps, &L->ffn_gate_exps);
+            bind_err |= bind_gpu_weight(s, &LT->ffn_up_exps, &L->ffn_up_exps);
+            bind_err |= bind_gpu_weight(s, &LT->ffn_down_exps, &L->ffn_down_exps);
+        }
         bind_err |= bind_gpu_weight(s, &LT->ffn_gate_shexp, &L->ffn_gate_shexp);
         bind_err |= bind_gpu_weight(s, &LT->ffn_up_shexp, &L->ffn_up_shexp);
         bind_err |= bind_gpu_weight(s, &LT->ffn_down_shexp, &L->ffn_down_shexp);
@@ -10626,6 +10767,16 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->budget.mmproj_loaded      = s->gguf.has_mmproj;
     s->budget.dflash_loaded      = s->dflash_ready;
 
+    if (opts->cartridge_path && opts->cartridge_path[0]) {
+        if (qwen4_session_mount_cartridge(s, opts->cartridge_path, NULL, err, err_bytes) != 0) {
+            qwen4_session_close(s);
+            return -1;
+        }
+        int64_t cart_mb = (int64_t)((s->q4c1_slab_cap + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+        s->budget.gpu_weights_mb += cart_mb;
+        s->budget.total_gpu_mb   += cart_mb;
+    }
+
     emit_startup_status("Qwen4 35B-A3B ready", "%lld MB GPU · %d ctx · %s K=%d",
                         (long long)s->budget.total_gpu_mb, s->max_ctx,
                         s->dflash_ready ? "DFlash2" : "MTP", s->draft_k);
@@ -10698,6 +10849,13 @@ void qwen4_session_close(Qwen4Session *s) {
         return;
     }
     qwen4_session_unload_lora(s);
+    qwen4_session_unmount_cartridge(s);
+    if (s->q4c1_slab_buf)     { pm_free(s->q4c1_slab_buf);     s->q4c1_slab_buf     = NULL; s->q4c1_slab_cap = 0; }
+    if (s->q4c1_shexp_buf)    { pm_free(s->q4c1_shexp_buf);    s->q4c1_shexp_buf    = NULL; }
+    if (s->q4c1_offsets_buf)  { pm_free(s->q4c1_offsets_buf);  s->q4c1_offsets_buf  = NULL; }
+    if (s->q4c1_widths_buf)   { pm_free(s->q4c1_widths_buf);   s->q4c1_widths_buf   = NULL; }
+    if (s->q4c1_dropped_buf)  { pm_free(s->q4c1_dropped_buf);  s->q4c1_dropped_buf  = NULL; }
+    if (s->q4c1_drop_scr_buf) { pm_free(s->q4c1_drop_scr_buf); s->q4c1_drop_scr_buf = NULL; }
     (void)q4_drain_load_fence(s);
     q4_icb_free_all(s);
     qwen4_harness_ckpt_clear(s);
@@ -10897,7 +11055,7 @@ void ps_zero_slot_kv_and_act(Qwen4Session *s) {
 void qwen4_session_reset(Qwen4Session *s) {
     if (!s) return;
     (void)q4_drain_load_fence(s);
-    if (s->zdr_mode) {
+    if (s->zdr_mode || s->cartridge_active) {
         ps_zero_slot_kv_and_act(s);
     } else if (s->live_tokens && s->live_len > 0) {
         /* non-ZDR fast reset keeps KV lazy; ZDR above wiped everything */
@@ -16934,6 +17092,13 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     }
 
     qwen4_session_unload_lora(s);
+    qwen4_session_unmount_cartridge(s);
+    if (s->q4c1_slab_buf)     { pm_free(s->q4c1_slab_buf);     s->q4c1_slab_buf     = NULL; s->q4c1_slab_cap = 0; }
+    if (s->q4c1_shexp_buf)    { pm_free(s->q4c1_shexp_buf);    s->q4c1_shexp_buf    = NULL; }
+    if (s->q4c1_offsets_buf)  { pm_free(s->q4c1_offsets_buf);  s->q4c1_offsets_buf  = NULL; }
+    if (s->q4c1_widths_buf)   { pm_free(s->q4c1_widths_buf);   s->q4c1_widths_buf   = NULL; }
+    if (s->q4c1_dropped_buf)  { pm_free(s->q4c1_dropped_buf);  s->q4c1_dropped_buf  = NULL; }
+    if (s->q4c1_drop_scr_buf) { pm_free(s->q4c1_drop_scr_buf); s->q4c1_drop_scr_buf = NULL; }
     (void)q4_drain_load_fence(s);
     s->lora_w_buf = w_buf;
     s->lora_r_buf = r_buf;
@@ -16964,6 +17129,221 @@ const char *qwen4_session_active_lora_path(const Qwen4Session *s) {
 
 float qwen4_session_active_lora_scale(const Qwen4Session *s) {
     return (s && s->n_lora_binds > 0) ? s->active_lora_scale : 0.0f;
+}
+
+/* ---- Q4C1 Cartridge Hot-Swap & Zero-FLOP `dropped_route_mass` Telemetry (`psionic#1310`) ---- */
+
+static double q4_metal_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+void qwen4_prewarm_cartridge_dir(const char *cartridge_dir) {
+    q4c1_prewarm_cartridge_dir(cartridge_dir);
+}
+
+void qwen4_session_unmount_cartridge(Qwen4Session *s) {
+    if (!s) return;
+    (void)q4_drain_load_fence(s);
+    int had = s->cartridge_active;
+    for (int il = 0; il < QWEN4_MAX_LAYERS; il++) {
+        memset(&s->layers[il].q4c1_down_shexp_fused, 0, sizeof(s->layers[il].q4c1_down_shexp_fused));
+    }
+    if (s->q4c1_shexp_buf) { pm_free(s->q4c1_shexp_buf); s->q4c1_shexp_buf = NULL; }
+    s->cartridge_active = 0;
+    memset(&s->cartridge_info, 0, sizeof(s->cartridge_info));
+    qwen4_session_reset_dropped_route_telemetry(s);
+    if (had) {
+        q4_icb_invalidate(s);
+        ps_zero_slot_kv_and_act(s);
+        for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
+        qwen4_session_reset(s);
+    }
+}
+
+int qwen4_session_mount_cartridge(Qwen4Session *s, const char *cartridge_path,
+                                  const char *cartridge_id_opt, char *err, size_t err_bytes) {
+    if (err && err_bytes > 0) err[0] = '\0';
+    if (!s || !cartridge_path || !cartridge_path[0]) {
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "missing session or cartridge_path");
+        return -1;
+    }
+    (void)q4_drain_load_fence(s);
+    double t0 = q4_metal_now_ms();
+    Q4C1LoadedCartridge lc;
+    if (q4c1_open_and_admit(cartridge_path, cartridge_id_opt, &s->gguf, &lc, err, err_bytes) != 0) {
+        return -1;
+    }
+
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    for (int64_t il = 0; il < lc.n_layers; il++) {
+        int64_t n_ff_ex = (hp->n_ff_exp_arr[il] > 0) ? hp->n_ff_exp_arr[il] : hp->n_ff_exp;
+        if ((int64_t)lc.layer_max_width[il] > n_ff_ex) {
+            if (err && err_bytes > 0) {
+                snprintf(err, err_bytes, "Q4C1 layer %lld max expert width %d exceeds session scratchpad n_ff_exp %lld",
+                         (long long)il, lc.layer_max_width[il], (long long)n_ff_ex);
+            }
+            q4c1_loaded_cartridge_close(&lc);
+            return -1;
+        }
+    }
+
+    size_t need_slab = (lc.routed_bytes > 64) ? (size_t)lc.routed_bytes : 64u;
+    if (need_slab > s->q4c1_slab_cap || !s->q4c1_slab_buf) {
+        PmBuffer nb = NULL;
+        if (pm_alloc_unset(need_slab, &nb) != PM_OK) {
+            if (err && err_bytes > 0) snprintf(err, err_bytes, "pm_alloc Q4C1 slab (%zu MB) failed", need_slab >> 20);
+            q4c1_loaded_cartridge_close(&lc);
+            return -1;
+        }
+        if (s->q4c1_slab_buf) pm_free(s->q4c1_slab_buf);
+        s->q4c1_slab_buf = nb;
+        s->q4c1_slab_cap = need_slab;
+    }
+
+    size_t dir_i32_b = (size_t)QWEN4_MAX_LAYERS * 256u * sizeof(int32_t);
+    size_t drop_b    = (size_t)QWEN4_MAX_LAYERS * (size_t)Q4C1_DROP_STRIDE * sizeof(float);
+    size_t scr_b     = (size_t)(s->prefill_chunk > 0 ? s->prefill_chunk : QWEN4_PREFILL_CHUNK) * sizeof(float);
+    if (!s->q4c1_offsets_buf  && pm_alloc(dir_i32_b, &s->q4c1_offsets_buf)  != PM_OK) { q4c1_loaded_cartridge_close(&lc); return -1; }
+    if (!s->q4c1_widths_buf   && pm_alloc(dir_i32_b, &s->q4c1_widths_buf)   != PM_OK) { q4c1_loaded_cartridge_close(&lc); return -1; }
+    if (!s->q4c1_dropped_buf  && pm_alloc(drop_b,    &s->q4c1_dropped_buf)  != PM_OK) { q4c1_loaded_cartridge_close(&lc); return -1; }
+    if (!s->q4c1_drop_scr_buf && pm_alloc(scr_b,     &s->q4c1_drop_scr_buf) != PM_OK) { q4c1_loaded_cartridge_close(&lc); return -1; }
+
+    for (int il = 0; il < QWEN4_MAX_LAYERS; il++) {
+        memset(&s->layers[il].q4c1_down_shexp_fused, 0, sizeof(s->layers[il].q4c1_down_shexp_fused));
+    }
+    if (s->q4c1_shexp_buf) { pm_free(s->q4c1_shexp_buf); s->q4c1_shexp_buf = NULL; }
+
+    if (lc.routed_bytes > 0) {
+        memcpy(pm_contents(s->q4c1_slab_buf), lc.map + (size_t)lc.data_offset, (size_t)lc.routed_bytes);
+    }
+    memcpy(pm_contents(s->q4c1_offsets_buf), lc.offsets, dir_i32_b);
+    memcpy(pm_contents(s->q4c1_widths_buf),  lc.widths,  dir_i32_b);
+
+    if (lc.has_shared_down_delta) {
+        int64_t rows = hp->n_embd;
+        int64_t cols = hp->n_ff_shexp;
+        size_t mat_b = (size_t)(rows * cols) * sizeof(uint16_t);
+        size_t tot_b = (size_t)lc.n_layers * mat_b;
+        if (pm_alloc_unset(tot_b, &s->q4c1_shexp_buf) != PM_OK) {
+            q4c1_loaded_cartridge_close(&lc);
+            if (err && err_bytes > 0) snprintf(err, err_bytes, "pm_alloc Q4C1 shared_down_delta failed");
+            return -1;
+        }
+        memcpy(pm_contents(s->q4c1_shexp_buf), lc.map + (size_t)lc.shared_delta_offset, tot_b);
+        for (int64_t il = 0; il < lc.n_layers; il++) {
+            Q4GpuWeight *fw = &s->layers[il].q4c1_down_shexp_fused;
+            memset(fw, 0, sizeof(*fw));
+            fw->buf      = s->q4c1_shexp_buf;
+            fw->byte_off = (int64_t)il * (int64_t)mat_b;
+            fw->nbytes   = (int64_t)mat_b;
+            fw->type     = QWEN4_GGML_BF16;
+            fw->cols     = (int)cols;
+            fw->rows     = (int)rows;
+            fw->present  = 1;
+        }
+    }
+
+    pm_commit_residency();
+
+    s->q4c1_quant_type      = lc.quant_type;
+    s->q4c1_row_bytes       = lc.row_bytes;
+    s->q4c1_padded_channels = lc.padded_channels;
+    memcpy(s->q4c1_layer_slot_start,   lc.layer_slot_start,   sizeof(s->q4c1_layer_slot_start));
+    memcpy(s->q4c1_layer_padded_slots, lc.layer_padded_slots, sizeof(s->q4c1_layer_padded_slots));
+    memcpy(s->q4c1_layer_max_width,    lc.layer_max_width,    sizeof(s->q4c1_layer_max_width));
+
+    double mount_ms = q4_metal_now_ms() - t0;
+    s->cartridge_active = 1;
+    memset(&s->cartridge_info, 0, sizeof(s->cartridge_info));
+    s->cartridge_info.active                = 1;
+    snprintf(s->cartridge_info.cartridge_id,   sizeof(s->cartridge_info.cartridge_id),   "%s", lc.cartridge_id);
+    snprintf(s->cartridge_info.cartridge_path, sizeof(s->cartridge_info.cartridge_path), "%s", lc.dir_path);
+    snprintf(s->cartridge_info.profile,        sizeof(s->cartridge_info.profile),        "%s", lc.profile_name);
+    s->cartridge_info.quant_type            = lc.quant_type;
+    s->cartridge_info.logical_channels      = lc.logical_channels;
+    s->cartridge_info.padded_channels       = lc.padded_channels;
+    s->cartridge_info.pad_ratio             = lc.logical_channels > 0 ? ((double)lc.padded_channels / (double)lc.logical_channels) : 1.0;
+    s->cartridge_info.shard_bytes           = (int64_t)lc.map_bytes;
+    s->cartridge_info.has_shared_down_delta = lc.has_shared_down_delta;
+    s->cartridge_info.last_mount_ms         = mount_ms;
+
+    q4c1_loaded_cartridge_close(&lc);
+    qwen4_session_reset_dropped_route_telemetry(s);
+    q4_icb_invalidate(s);
+    ps_zero_slot_kv_and_act(s);
+    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
+    qwen4_session_reset(s);
+    return 0;
+}
+
+void qwen4_session_sync_cartridge_slot(Qwen4Session *slot, const Qwen4Session *primary) {
+    if (!slot || !primary || slot == primary) return;
+    q4_icb_invalidate(slot);
+    for (int il = 0; il < QWEN4_MAX_LAYERS; il++) {
+        slot->layers[il].q4c1_down_shexp_fused = primary->layers[il].q4c1_down_shexp_fused;
+    }
+    slot->q4c1_slab_buf     = primary->q4c1_slab_buf;
+    slot->q4c1_slab_cap     = primary->q4c1_slab_cap;
+    slot->q4c1_shexp_buf    = primary->q4c1_shexp_buf;
+    slot->q4c1_offsets_buf  = primary->q4c1_offsets_buf;
+    slot->q4c1_widths_buf   = primary->q4c1_widths_buf;
+    slot->q4c1_dropped_buf  = primary->q4c1_dropped_buf;
+    slot->q4c1_drop_scr_buf = primary->q4c1_drop_scr_buf;
+    slot->q4c1_quant_type   = primary->q4c1_quant_type;
+    slot->q4c1_row_bytes    = primary->q4c1_row_bytes;
+    slot->q4c1_padded_channels = primary->q4c1_padded_channels;
+    memcpy(slot->q4c1_layer_slot_start,   primary->q4c1_layer_slot_start,   sizeof(slot->q4c1_layer_slot_start));
+    memcpy(slot->q4c1_layer_padded_slots, primary->q4c1_layer_padded_slots, sizeof(slot->q4c1_layer_padded_slots));
+    memcpy(slot->q4c1_layer_max_width,    primary->q4c1_layer_max_width,    sizeof(slot->q4c1_layer_max_width));
+    slot->cartridge_active  = primary->cartridge_active;
+    slot->cartridge_info    = primary->cartridge_info;
+    qwen4_session_reset_dropped_route_telemetry(slot);
+    ps_zero_slot_kv_and_act(slot);
+    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&slot->snaps[i]);
+    qwen4_session_reset(slot);
+}
+
+const char *qwen4_session_active_cartridge_id(const Qwen4Session *s) {
+    return (s && s->cartridge_active && s->cartridge_info.cartridge_id[0]) ? s->cartridge_info.cartridge_id : NULL;
+}
+
+const char *qwen4_session_active_cartridge_path(const Qwen4Session *s) {
+    return (s && s->cartridge_active && s->cartridge_info.cartridge_path[0]) ? s->cartridge_info.cartridge_path : NULL;
+}
+
+int qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4CartridgeInfo *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!s || !s->cartridge_active) return 0;
+    *out = s->cartridge_info;
+    return 1;
+}
+
+void qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s) {
+    if (!s) return;
+    s->q4c1_drop_in_decode    = 0;
+    s->q4c1_drop_prefill_cols = 0;
+    s->q4c1_drop_decode_cols  = 0;
+}
+
+void qwen4_session_begin_dropped_route_phase(Qwen4Session *s, int is_decode_phase) {
+    if (!s) return;
+    s->q4c1_drop_in_decode = is_decode_phase ? 1 : 0;
+}
+
+void qwen4_session_get_dropped_route_telemetry(Qwen4Session *s, Qwen4DroppedRouteTelemetry *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s || !s->cartridge_active) return;
+    if (!s->q4c1_dropped_buf || (s->q4c1_drop_prefill_cols <= 0 && s->q4c1_drop_decode_cols <= 0)) {
+        out->active = 1;
+        return;
+    }
+    const float *h_drop = (const float *)pm_contents(s->q4c1_dropped_buf);
+    q4c1_compute_dropped_stats(h_drop, (int)s->gguf.hp.n_layer, Q4C1_DROP_STRIDE,
+                               s->q4c1_drop_prefill_cols, s->q4c1_drop_decode_cols, out);
 }
 
 /* ---- RC-09 Metal 4 Megagraph, WY GDN, 512-Bit MoE Dedup & Scaffold/N-gram Exports ---- */

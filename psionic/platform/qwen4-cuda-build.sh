@@ -403,7 +403,7 @@ lb128_4 = {
 }
 lb128_2 = {
     "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64", "q4_gdn_wy_apply64_mma",
-    "q4_mma_bf16_any",
+    "q4_mma_bf16_any", "q4_q4c1_moe_up_gate",
     "q4_sm90_fp8_gemm_dense_128", "q4_sm90_fp8_moe_gu", "q4_sm90_fp8_moe_dn",
     "q4_sm120_nvfp4_gemm_64", "q4_sm120_nvfp4_moe_gu", "q4_sm120_nvfp4_moe_dn",
 }
@@ -425,6 +425,7 @@ lb256 = {
     "q4_spec_reject_s1", "q4_spec_reject_s2",
     "q4_moe_finalize_warp_per_token",
     "q4_hadamard32_quant_q8_1", "q4_hadamard32_bf16_dp4a_gemm", "q4_hadamard32_mxfp8_q8s",
+    "q4_q4c1_moe_router",
 }
 lb256_3 = {
     "q4_hc_moe_coop_1", "q4_hc_qsa_prep_coop_1",
@@ -442,7 +443,7 @@ lb256_2 = {
 }
 lb256_1 = {
     "q4_qsa_flash_tile4", "q4_gdn_fused_1", "q4_df_select_candidates",
-    "q4_moe_gu_any_dp4a", "q4_moe_dn_any_dp4a",
+    "q4_moe_gu_any_dp4a", "q4_moe_dn_any_dp4a", "q4_q4c1_moe_down_accum",
     "q4_sm90_fa3_qsa", "q4_sm120_fa4_qsa", "q4_hc_sublayer_coop_1",
 }
 lb512_2 = {
@@ -459,7 +460,14 @@ lb1024_1 = {
 }
 re_fn = re.compile(r'^extern "C" __global__ void (\w+)\(')
 out = [
-    "#include <stdint.h>\n",
+    "#ifdef __CUDACC_RTC__\n",
+    "typedef signed char int8_t; typedef short int16_t; typedef int int32_t; typedef long long int64_t;\n",
+    "typedef unsigned char uint8_t; typedef unsigned short uint16_t; typedef unsigned int uint32_t; typedef unsigned long long uint64_t;\n",
+    "typedef size_t uintptr_t;\n",
+    "#define INT64_C(x) (x##LL)\n#define UINT64_C(x) (x##ULL)\n#define INT32_C(x) (x)\n#define UINT32_C(x) (x##U)\n",
+    "#define INT64_MIN (-9223372036854775807LL - 1LL)\n#define INT64_MAX (9223372036854775807LL)\n#define UINT64_MAX (18446744073709551615ULL)\n",
+    "#define INT32_MIN (-2147483647 - 1)\n#define INT32_MAX (2147483647)\n#define UINT32_MAX (4294967295U)\n",
+    "#else\n#include <stdint.h>\n#endif\n",
     "#define COAX_DEV_INLINE __forceinline__\n",
     "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860\n",
     "#define OA_LB(N, M) __launch_bounds__(N, M)\n",
@@ -6425,14 +6433,14 @@ extern "C" __global__ OA_LB(128, 4) void q4_dp4a_q8s(int64_t coax_items, int64_t
   #define OA_GDN_PACK4_BF16(a, b, c, d) make_uint2( \
     (uint32_t)coax_p_q4_f32_to_bf16(a) | ((uint32_t)coax_p_q4_f32_to_bf16(b) << 16), \
     (uint32_t)coax_p_q4_f32_to_bf16(c) | ((uint32_t)coax_p_q4_f32_to_bf16(d) << 16))
-  #define OA_GDN_WSUM(v) ({ \
-    float _x = (v); \
-    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 16); \
-    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 8); \
-    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 4); \
-    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 2); \
-    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 1); \
-    _x; })
+  auto OA_GDN_WSUM = [](float _x) -> float {
+    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 16);
+    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 8);
+    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 4);
+    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 2);
+    _x += __shfl_xor_sync(0xFFFFFFFFu, _x, 1);
+    return _x;
+  };
 
   if (l_use_bf16 != 0) {
     uint2 b0 = *reinterpret_cast<const uint2 *>(&l_state_bf16.data[sb + 0 * 128]);
@@ -6543,7 +6551,6 @@ extern "C" __global__ OA_LB(128, 4) void q4_dp4a_q8s(int64_t coax_items, int64_t
   }
   #undef OA_GDN_UNPACK4_BF16
   #undef OA_GDN_PACK4_BF16
-  #undef OA_GDN_WSUM
 }""",
 
 "q4_quantize_any_to_q8s": r"""extern "C" __global__ void q4_quantize_any_to_q8s(int64_t coax_items, int64_t l_total_blocks, int64_t l_qtype, int64_t l_cols, int64_t l_row_bytes, int64_t l_out_blk_off, coax_v_u16 l_w, coax_v_u32 l_grids, coax_v_u32 l_qs_out, coax_v_u16 l_ds_out) {
@@ -12570,6 +12577,23 @@ if [ "$ptx_bundle" = "only" ]; then
   exit 0
 fi
 
+python3 - "$out/qwen4-kernels-cuda.cu" "$out/q4c1-kernels-cuda.cu" << 'PY'
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+first_g = src.find('extern "C"')
+prefix = src[:first_g] if first_g >= 0 else src
+tail = src[first_g:] if first_g >= 0 else ""
+parts = re.split(r'(?=extern "C")', tail)
+kept = [p for p in parts if "q4_q4c1_moe_" in p]
+open(sys.argv[2], "w", encoding="utf-8").write(prefix + "".join(kept))
+PY
+
+if [ "$ptx_bundle" = "q4c1" ]; then
+  build_ptx_bundle "$out/q4c1-kernels-cuda.cu" "$out/q4c1-kernels-cuda.ptxb"
+  echo "built $out/q4c1-kernels-cuda.ptxb and $out/q4c1-kernels-cuda.cu"
+  exit 0
+fi
+
 if [[ "$coax" == "skip" ]]; then
   [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" && -s "$out/obj/serve-boundary.c" && -s "$out/obj/serve-boundary.h" ]] || {
     echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{qwen4-coax-bundle,batch-coax,serve-boundary}.{c,h}" >&2
@@ -12603,6 +12627,7 @@ else
 #load "$repo/psionic/lib/mesh/hybrid-split-moa.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
+#load "$repo/psionic/lib/qwen4/moe.coax";
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
 #load "$repo/psionic/lib/roofline-ceiling.coax";
@@ -12744,6 +12769,9 @@ if [ "$ptx_bundle" = "auto" ]; then
     build_ptx_bundle "$out/qwen4-kernels-cuda.cu" "$out/qwen4-kernels-cuda.ptxb"
     built_bins+=("$out/qwen4-kernels-cuda.ptxb")
   fi
+elif [ "$ptx_bundle" = "q4c1-companion" ]; then
+  build_ptx_bundle "$out/q4c1-kernels-cuda.cu" "$out/q4c1-kernels-cuda.ptxb"
+  built_bins+=("$out/q4c1-kernels-cuda.ptxb")
 elif [ "$ptx_bundle" != "0" ]; then
   build_ptx_bundle "$out/qwen4-kernels-cuda.cu" "$out/qwen4-kernels-cuda.ptxb"
   built_bins+=("$out/qwen4-kernels-cuda.ptxb")

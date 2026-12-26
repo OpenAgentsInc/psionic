@@ -1,6 +1,15 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (93 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (94 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## `Q4C1` ragged-width sparse MoE cartridge ABI (`safetensors-bridge.coax` + `moe.coax`) enforces 16-channel tiling, non-destructive `shared_down_delta` hot-swap, and zero-sync `dropped_route_mass` telemetry (`psionic#1310`)
+
+`psionic/lib/qwen4/{safetensors-bridge,moe}.coax` (`#authority`, `#export_c`, 0 surviving mutants), `psionic/lib/qwen4/{kernels,kernels-cuda}.coax`, `proto/psionic/q4c1-cartridge-v1.json`, and `psionic/platform/qwen4-{cartridge.h,engine.h,metal.c,cuda.c,serve.c,cli.c}` define and serve `openagents.psionic.q4c1-cartridge.v1` ragged sparse MoE cartridges on Qwen4-35B-A3B (`PQ4A`):
+1. **16-channel CSR tiling & fail-closed manifest admission:** Every expert width `widths[l][e] in [0, 512]` is padded to a multiple of `16` channels (`pad_ratio <= 1.08x` on `12.5%` `6B` cuts shrinking `~4.88 GB -> ~2.38 GB`, `<= 1.25x` on `0.5%` diagnostic probes) with `100%` dense surviving rows (`density_gu == density_dn == 1.0`, zero unstructured-zero 4-bit blocks), `ple_enabled == true`, domain-matched `gpull_domain` (`"philosophy"` unconditionally refused), SHA-256-verified `cartridge_manifest.json` + `cartridge.q4c1` against `SHA256SUMS`, and exact `parent_gguf_sha256` match against the loaded parent GGUF header before GPU upload.
+2. **Single-dispatch ragged Metal 4 & CUDA execution + zero-FLOP `dropped_route_mass`:** `q4k_q4c1_moe_{router,up_gate,down_slot}` (Metal 4) and `q4_q4c1_moe_{router,up_gate,down_accum}` (CUDA `.ptxb`, `0` register spills) route top-8 experts without live-channel fallback (`widths[l][e] == 0` stays `0`, zero dummy-row fan-out on `M=1..32`, zero host-device syncs during prefill/decode), recording `dropped_route_mass = 1 - (sum_{live in top8} w_k / sum_{all in top8} w_k)` on-device and exposing `{prefill_mean, prefill_p95, early_think_mean, max_layer}`, token-ID-authenticated `token_id_closed_think` (`248069`), and `q4_repeat_ngram_loop_detect` (`stop_reason: "repeat_loop"`) in `psionic_telemetry`.
+3. **Non-destructive `< 1s` hot-swap (`POST /v1/qwen4/cartridge/mount`):** Base `blk.{l}.ffn_down_shexp` remains immutable in RAM/VRAM; optional `shared_down_delta` (`[40, 2048, 512]` FP16) fuses into a transient side-buffer per mount so swapping `cart_A -> cart_B -> cart_A` reuses the single contiguous GPU cartridge slab (`d_q4c1_slab` / `q4c1_slab_buf`) in `< 1.0 s` without reloading the 40-layer backbone or PLE mmap and restores bit-exact `cart_A` logits.
+
+Check: `./coax/bin/coax test psionic/lib/qwen4/{safetensors-bridge,moe,kernels,kernels-cuda}.coax --pkg coax=coax/lib`, `./coax/bin/coax mutate psionic/lib/qwen4/{safetensors-bridge,moe}.coax --changed origin/main --pkg coax=coax/lib` (0 surviving mutants), `psionic/platform/qwen4-build.sh`, and `PTX_BUNDLE=1 psionic/platform/qwen4-cuda-build.sh`.
 
 ## Dragoon-300M (`dragoon-dq8.coax` + `psionic-dragoon-serve`) enforces fail-closed `DQ8V0001` admission, MatFormer `{1408, 2816}` half-FFN slicing, and anti-hallucination verbatim error grounding
 

@@ -3021,3 +3021,453 @@ q4_plan_native_export_bundle :: (
         #assert !q4_is_surgical_v15_target(k);
     }
 }
+
+// ---- Q4C1 Binary Cartridge Header & Manifest Admission (`psionic#1310`) ----
+
+Q4C1_MAGIC :: "Q4C1\0\0\0\0";
+Q4C1_HEADER_BYTES :: 64;
+Q4C1_FORMAT_VERSION :: 1;
+Q4C1_TILE_WIDTH :: 16;
+
+Q4C1_PROFILE_6B_SPECIALIST :: 1;
+Q4C1_PROFILE_PROBE_0P5     :: 2;
+Q4C1_PROFILE_CUSTOM        :: 3;
+
+Q4C1_MAX_PAD_6B_MILLI      :: 1080;
+Q4C1_MAX_PAD_PROBE_MILLI   :: 1250;
+Q4C1_MAX_PAD_CUSTOM_MILLI  :: 4000;
+
+Q4C1AdmitStatus :: enum u8 {
+    ok;
+    bad_magic;
+    bad_version;
+    bad_hparams;
+    bad_quant;
+    bad_tile;
+    bad_density;
+    bad_structure;
+    bad_pad_ratio;
+    bad_parent_hash;
+    bad_shard_hash;
+    bad_byte_size;
+}
+
+Q4C1Header :: struct {
+    version: int;
+    quant_type: int;
+    n_layers: int;
+    n_embd: int;
+    n_experts: int;
+    n_experts_used: int;
+    tile_channels: int;
+    has_shared_down_delta: bool;
+    logical_channels: int;
+    padded_channels: int;
+    payload_bytes: int;
+}
+
+Q4C1ManifestSpec :: struct {
+    profile: int;
+    density_gu_milli: int;
+    density_dn_milli: int;
+    ple_enabled: bool;
+    dn_out_compressed: bool;
+    gpull_is_hardcoded_philo: bool;
+    parent_sha256: [32] u8;
+    expected_parent_sha256: [32] u8;
+    shard_sha256: [32] u8;
+    computed_shard_sha256: [32] u8;
+    actual_file_bytes: int;
+}
+
+q4c1_put_u32_le :: (buf: [] u8, off: int, val: u32) #effects(reads, writes, traps) {
+    buf[off]     = cast,trunc(u8)(val & cast(u32) 255);
+    buf[off + 1] = cast,trunc(u8)((val >> 8) & cast(u32) 255);
+    buf[off + 2] = cast,trunc(u8)((val >> 16) & cast(u32) 255);
+    buf[off + 3] = cast,trunc(u8)((val >> 24) & cast(u32) 255);
+}
+
+q4c1_get_u32_le :: (buf: [] const u8, off: int) -> u32 #effects(reads, writes, traps) {
+    return cast(u32) buf[off]
+         | (cast(u32) buf[off + 1] << 8)
+         | (cast(u32) buf[off + 2] << 16)
+         | (cast(u32) buf[off + 3] << 24);
+}
+
+q4c1_put_u64_le :: (buf: [] u8, off: int, val: u64) #effects(reads, writes, traps) {
+    q4c1_put_u32_le(buf, off, cast,trunc(u32)(val & cast(u64) 0xffffffff));
+    q4c1_put_u32_le(buf, off + 4, cast,trunc(u32)(val >> 32));
+}
+
+q4c1_get_u64_le :: (buf: [] const u8, off: int) -> u64 #effects(reads, writes, traps) {
+    lo := cast(u64) q4c1_get_u32_le(buf, off);
+    hi := cast(u64) q4c1_get_u32_le(buf, off + 4);
+    return lo | (hi << 32);
+}
+
+q4c1_hash32_valid_and_eq :: (a: [32] u8, b: [32] u8) -> bool #effects(reads, writes, traps) {
+    nz := false;
+    for i: 0..<32 {
+        if a[i] != 0 { nz = true; }
+        if a[i] != b[i] { return false; }
+    }
+    return nz;
+}
+
+q4c1_data_offset :: (n_layers: int, n_experts: int) -> int #export_c #effects(computes, traps) {
+    if n_layers < 1 || n_layers > QWEN4_MAX_LAYERS || n_experts < 1 || n_experts > 512 { return 0; }
+    dir_bytes := n_layers * n_experts * 8;
+    return ((Q4C1_HEADER_BYTES + dir_bytes + 63) / 64) * 64;
+}
+
+q4c1_shard_expected_bytes :: (n_layers: int, n_embd: int, n_experts: int, n_ff_shexp: int,
+        quant_type: int, padded_channels: int, has_shared_down_delta: bool) -> int #export_c #effects(reads, writes, traps) {
+    data_off := q4c1_data_offset(n_layers, n_experts);
+    if data_off == 0 || n_embd < 16 || n_embd > 8192 || padded_channels < 0 || (padded_channels & 15) != 0 {
+        return 0;
+    }
+    if (padded_channels >> 4) > 4194304 { return 0; }
+    row_b := qwen4_ggml_row_bytes(quant_type, n_embd);
+    if row_b == 0 { return 0; }
+    routed_b := padded_channels * 3 * row_b;
+    delta_b := 0;
+    if has_shared_down_delta {
+        if n_ff_shexp < 1 || n_ff_shexp > 16384 { return 0; }
+        delta_b = n_layers * n_ff_shexp * n_embd * 2;
+    }
+    return data_off + routed_b + delta_b;
+}
+
+q4c1_encode_header :: (h: Q4C1Header, out_buf: [] u8) -> bool #export_c #effects(reads, writes, traps) {
+    if out_buf.count < Q4C1_HEADER_BYTES { return false; }
+    if h.version != Q4C1_FORMAT_VERSION || h.quant_type < 0 || h.n_layers < 1 || h.n_layers > QWEN4_MAX_LAYERS {
+        return false;
+    }
+    if h.n_embd < 16 || h.n_embd > 8192 || h.n_experts < 1 || h.n_experts > 512 { return false; }
+    if h.n_experts_used < 1 || h.n_experts_used > 32 || h.n_experts_used > h.n_experts { return false; }
+    if h.tile_channels != Q4C1_TILE_WIDTH || h.logical_channels < 1 || h.padded_channels < h.logical_channels {
+        return false;
+    }
+    if (h.padded_channels & 15) != 0 || h.payload_bytes < 0 { return false; }
+
+    for i: 0..<8 { out_buf[i] = Q4C1_MAGIC[i]; }
+    q4c1_put_u32_le(out_buf, 8, cast(u32) h.version);
+    q4c1_put_u32_le(out_buf, 12, cast(u32) h.quant_type);
+    q4c1_put_u32_le(out_buf, 16, cast(u32) h.n_layers);
+    q4c1_put_u32_le(out_buf, 20, cast(u32) h.n_embd);
+    q4c1_put_u32_le(out_buf, 24, cast(u32) h.n_experts);
+    q4c1_put_u32_le(out_buf, 28, cast(u32) h.n_experts_used);
+    q4c1_put_u32_le(out_buf, 32, cast(u32) h.tile_channels);
+    q4c1_put_u32_le(out_buf, 36, ifx h.has_shared_down_delta then cast(u32) 1 else cast(u32) 0);
+    q4c1_put_u64_le(out_buf, 40, cast(u64) h.logical_channels);
+    q4c1_put_u64_le(out_buf, 48, cast(u64) h.padded_channels);
+    q4c1_put_u64_le(out_buf, 56, cast(u64) h.payload_bytes);
+    return true;
+}
+
+q4c1_decode_header :: (buf: [] const u8, out_h: [] Q4C1Header) -> Q4C1AdmitStatus #export_c #effects(reads, writes, traps) {
+    if buf.count < Q4C1_HEADER_BYTES || out_h.count < 1 { return Q4C1AdmitStatus.bad_byte_size; }
+    for i: 0..<8 {
+        if buf[i] != Q4C1_MAGIC[i] { return Q4C1AdmitStatus.bad_magic; }
+    }
+    ver := cast(int) q4c1_get_u32_le(buf, 8);
+    if ver != Q4C1_FORMAT_VERSION { return Q4C1AdmitStatus.bad_version; }
+    qt := cast(int) q4c1_get_u32_le(buf, 12);
+    nl := cast(int) q4c1_get_u32_le(buf, 16);
+    ne := cast(int) q4c1_get_u32_le(buf, 20);
+    nx := cast(int) q4c1_get_u32_le(buf, 24);
+    nu := cast(int) q4c1_get_u32_le(buf, 28);
+    tc := cast(int) q4c1_get_u32_le(buf, 32);
+    fl := q4c1_get_u32_le(buf, 36);
+    lc_u := q4c1_get_u64_le(buf, 40);
+    pc_u := q4c1_get_u64_le(buf, 48);
+    pb_u := q4c1_get_u64_le(buf, 56);
+
+    if tc != Q4C1_TILE_WIDTH || fl > cast(u32) 1 { return Q4C1AdmitStatus.bad_tile; }
+    if nl < 1 || nl > QWEN4_MAX_LAYERS || ne < 16 || ne > 8192 || nx < 1 || nx > 512 || nu < 1 || nu > 32 || nu > nx {
+        return Q4C1AdmitStatus.bad_hparams;
+    }
+    if qwen4_ggml_row_bytes(qt, ne) == 0 { return Q4C1AdmitStatus.bad_quant; }
+    if lc_u < cast(u64) 1 || pc_u < lc_u || (pc_u & cast(u64) 15) != cast(u64) 0 || (pc_u >> 4) > cast(u64) 4194304 {
+        return Q4C1AdmitStatus.bad_pad_ratio;
+    }
+    if pb_u > cast(u64) QWEN4_MAX_MEMORY_BYTES { return Q4C1AdmitStatus.bad_byte_size; }
+
+    out_h[0] = Q4C1Header.{
+        version = ver,
+        quant_type = qt,
+        n_layers = nl,
+        n_embd = ne,
+        n_experts = nx,
+        n_experts_used = nu,
+        tile_channels = tc,
+        has_shared_down_delta = (fl == cast(u32) 1),
+        logical_channels = cast(int) lc_u,
+        padded_channels = cast(int) pc_u,
+        payload_bytes = cast(int) pb_u
+    };
+    return Q4C1AdmitStatus.ok;
+}
+
+q4c1_admit_cartridge :: (hdr_bytes: [] const u8, hp: Qwen4Hparams, spec: Q4C1ManifestSpec) -> Q4C1AdmitStatus #export_c #effects(reads, writes, traps) {
+    h_arr: [1] Q4C1Header;
+    st := q4c1_decode_header(hdr_bytes, h_arr[..]);
+    if st != Q4C1AdmitStatus.ok { return st; }
+    h := h_arr[0];
+
+    if h.n_layers != hp.n_layer || h.n_embd != hp.n_embd || h.n_experts != hp.n_expert || h.n_experts_used != hp.n_expert_used {
+        return Q4C1AdmitStatus.bad_hparams;
+    }
+    if spec.density_gu_milli != 1000 || spec.density_dn_milli != 1000 {
+        return Q4C1AdmitStatus.bad_density;
+    }
+    if !spec.ple_enabled || spec.dn_out_compressed || spec.gpull_is_hardcoded_philo {
+        return Q4C1AdmitStatus.bad_structure;
+    }
+
+    max_milli: int;
+    if spec.profile == Q4C1_PROFILE_6B_SPECIALIST {
+        max_milli = Q4C1_MAX_PAD_6B_MILLI;
+    } else if spec.profile == Q4C1_PROFILE_PROBE_0P5 {
+        max_milli = Q4C1_MAX_PAD_PROBE_MILLI;
+    } else if spec.profile == Q4C1_PROFILE_CUSTOM {
+        max_milli = Q4C1_MAX_PAD_CUSTOM_MILLI;
+    } else {
+        return Q4C1AdmitStatus.bad_pad_ratio;
+    }
+    if h.padded_channels * 1000 > h.logical_channels * max_milli {
+        return Q4C1AdmitStatus.bad_pad_ratio;
+    }
+
+    if !q4c1_hash32_valid_and_eq(spec.parent_sha256, spec.expected_parent_sha256) {
+        return Q4C1AdmitStatus.bad_parent_hash;
+    }
+    if !q4c1_hash32_valid_and_eq(spec.shard_sha256, spec.computed_shard_sha256) {
+        return Q4C1AdmitStatus.bad_shard_hash;
+    }
+
+    want_total := q4c1_shard_expected_bytes(h.n_layers, h.n_embd, h.n_experts, hp.n_ff_shexp,
+                                            h.quant_type, h.padded_channels, h.has_shared_down_delta);
+    data_off := q4c1_data_offset(h.n_layers, h.n_experts);
+    if spec.actual_file_bytes != want_total || data_off + h.payload_bytes != want_total {
+        return Q4C1AdmitStatus.bad_byte_size;
+    }
+    return Q4C1AdmitStatus.ok;
+}
+
+#test "Q4C1 header codec, 2.38 GB 6B byte accounting, unstructured-zero/PLE/philo-gram refusals, and SHA-256 admission" {
+    hp := qwen4_hparams_35b_a3b();
+    // 40 * 256 * 8 = 81,920 B directory + 64 B header = 81,984 B (already 64-byte aligned!)
+    #assert q4c1_data_offset(40, 256) == 81984;
+    #assert q4c1_data_offset(1, 1) == 128;
+    #assert q4c1_data_offset(0, 256) == 0 && q4c1_data_offset(65, 256) == 0;
+    #assert q4c1_data_offset(40, 0) == 0 && q4c1_data_offset(40, 513) == 0;
+    #assert q4c1_data_offset(64, 512) == 262208;
+
+    // 6B specialist (655,360 logical channels, 688,128 padded @ 1.05x) in Q4_K (1,152 B/row):
+    // 81,984 + 688,128 * 3 * 1,152 = 81,984 + 2,378,170,368 = 2,378,252,352 B (~2.38 GB vs ~4.88 GB bucketed!)
+    want_6b := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 688128, false);
+    #assert want_6b == 2378252352;
+    // With shared_down_delta (40 * 512 * 2048 * 2 = 83,886,080 B):
+    want_6b_sh := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 688128, true);
+    #assert want_6b_sh == 2378252352 + 83886080;
+
+    // Boundary & invalid refusals on q4c1_shard_expected_bytes
+    #assert q4c1_shard_expected_bytes(0, 2048, 256, 512, QWEN4_GGML_Q4_K, 688128, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 15, 256, 512, QWEN4_GGML_F32, 16, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 16, 256, 512, QWEN4_GGML_F32, 16, false) > 0;
+    #assert q4c1_shard_expected_bytes(40, 8192, 256, 512, QWEN4_GGML_F32, 0, false) == 81984;
+    #assert q4c1_shard_expected_bytes(40, 8193, 256, 512, QWEN4_GGML_F32, 16, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, -16, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 17, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 67108864, false) > 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 67108880, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 512, 99, 16, false) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 0, QWEN4_GGML_Q4_K, 16, true) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 16385, QWEN4_GGML_Q4_K, 16, true) == 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 1, QWEN4_GGML_Q4_K, 16, true) > 0;
+    #assert q4c1_shard_expected_bytes(40, 2048, 256, 16384, QWEN4_GGML_Q4_K, 16, true) > 0;
+
+    // Header encode/decode round-trip
+    hdr := Q4C1Header.{
+        version = 1, quant_type = QWEN4_GGML_Q4_K,
+        n_layers = 40, n_embd = 2048, n_experts = 256, n_experts_used = 8,
+        tile_channels = 16, has_shared_down_delta = false,
+        logical_channels = 655360, padded_channels = 688128,
+        payload_bytes = want_6b - 81984
+    };
+    hbuf: [64] u8;
+    #assert q4c1_encode_header(hdr, hbuf[..]);
+    #assert !q4c1_encode_header(hdr, hbuf[0..<63]);
+    bh := hdr; bh.version = 2; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.quant_type = -1; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.quant_type = 0; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_layers = 0; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_layers = 65; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_layers = 1; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_layers = 64; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_embd = 15; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_embd = 8193; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_embd = 16; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_embd = 8192; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts = 0; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts = 513; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts = 1; bh.n_experts_used = 1; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts = 512; bh.n_experts_used = 32; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts_used = 0; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts_used = 33; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.n_experts = 4; bh.n_experts_used = 5; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.tile_channels = 32; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.logical_channels = 0; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.logical_channels = 1; bh.padded_channels = 16; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.logical_channels = 16; bh.padded_channels = 16; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.logical_channels = 32; bh.padded_channels = 16; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.padded_channels = 688129; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.payload_bytes = -1; #assert !q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.payload_bytes = 0; #assert q4c1_encode_header(bh, hbuf[..]);
+    bh = hdr; bh.has_shared_down_delta = true; #assert q4c1_encode_header(bh, hbuf[..]);
+
+    dec_sh: [1] Q4C1Header;
+    #assert q4c1_decode_header(hbuf[..], dec_sh[..]) == Q4C1AdmitStatus.ok && dec_sh[0].has_shared_down_delta;
+
+    #assert q4c1_encode_header(hdr, hbuf[..]);
+    dec: [1] Q4C1Header;
+    #assert q4c1_decode_header(hbuf[..], dec[..]) == Q4C1AdmitStatus.ok;
+    #assert !dec[0].has_shared_down_delta && dec[0].logical_channels == 655360 && dec[0].padded_channels == 688128;
+    #assert q4c1_decode_header(hbuf[0..<63], dec[..]) == Q4C1AdmitStatus.bad_byte_size;
+    #assert q4c1_decode_header(hbuf[..], dec[0..<0]) == Q4C1AdmitStatus.bad_byte_size;
+
+    bad_b := hbuf; bad_b[0] = 'Z'; #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_magic;
+    bad_b = hbuf; bad_b[7] = 1; #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_magic;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 8, 2); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_version;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 32, 8); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_tile;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 36, 2); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_tile;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 16, 0); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 16, 65); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 20, 15); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 20, 8193); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 24, 0); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 24, 513); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 28, 0); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 28, 33); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 24, 4); q4c1_put_u32_le(bad_b[..], 28, 5); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_hparams;
+    bad_b = hbuf; q4c1_put_u32_le(bad_b[..], 12, 99); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_quant;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 40, 0); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_pad_ratio;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 40, 67108865); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_pad_ratio;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 48, 655344); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_pad_ratio;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 48, 67108880); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_pad_ratio;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 48, 688129); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_pad_ratio;
+    bad_b = hbuf; q4c1_put_u64_le(bad_b[..], 56, cast(u64) QWEN4_MAX_MEMORY_BYTES + 1); #assert q4c1_decode_header(bad_b[..], dec[..]) == Q4C1AdmitStatus.bad_byte_size;
+
+    // Decode exact min/max boundaries
+    lim_b := hbuf;
+    q4c1_put_u32_le(lim_b[..], 12, QWEN4_GGML_F32);
+    q4c1_put_u32_le(lim_b[..], 16, 1); q4c1_put_u32_le(lim_b[..], 20, 16);
+    q4c1_put_u32_le(lim_b[..], 24, 1); q4c1_put_u32_le(lim_b[..], 28, 1);
+    q4c1_put_u64_le(lim_b[..], 40, 1); q4c1_put_u64_le(lim_b[..], 48, 16);
+    q4c1_put_u64_le(lim_b[..], 56, cast(u64) QWEN4_MAX_MEMORY_BYTES);
+    #assert q4c1_decode_header(lim_b[..], dec[..]) == Q4C1AdmitStatus.ok;
+    q4c1_put_u32_le(lim_b[..], 16, 64); q4c1_put_u32_le(lim_b[..], 20, 8192);
+    q4c1_put_u32_le(lim_b[..], 24, 512); q4c1_put_u32_le(lim_b[..], 28, 32);
+    q4c1_put_u64_le(lim_b[..], 40, 67108864); q4c1_put_u64_le(lim_b[..], 48, 67108864);
+    #assert q4c1_decode_header(lim_b[..], dec[..]) == Q4C1AdmitStatus.ok;
+
+    // Full cartridge admission check
+    p_hash: [32] u8; s_hash: [32] u8; z_hash: [32] u8;
+    for i: 0..<32 { p_hash[i] = cast,trunc(u8)(i + 1); s_hash[i] = cast,trunc(u8)(0xa0 + i); z_hash[i] = 0; }
+    spec := Q4C1ManifestSpec.{
+        profile = Q4C1_PROFILE_6B_SPECIALIST,
+        density_gu_milli = 1000, density_dn_milli = 1000,
+        ple_enabled = true, dn_out_compressed = false, gpull_is_hardcoded_philo = false,
+        parent_sha256 = p_hash, expected_parent_sha256 = p_hash,
+        shard_sha256 = s_hash, computed_shard_sha256 = s_hash,
+        actual_file_bytes = want_6b
+    };
+    #assert q4c1_admit_cartridge(hbuf[..], hp, spec) == Q4C1AdmitStatus.ok;
+    #assert q4c1_admit_cartridge(hbuf[0..<10], hp, spec) == Q4C1AdmitStatus.bad_byte_size;
+
+    hp_m := hp; hp_m.n_layer = 36; #assert q4c1_admit_cartridge(hbuf[..], hp_m, spec) == Q4C1AdmitStatus.bad_hparams;
+    hp_m = hp; hp_m.n_embd = 1024; #assert q4c1_admit_cartridge(hbuf[..], hp_m, spec) == Q4C1AdmitStatus.bad_hparams;
+    hp_m = hp; hp_m.n_expert = 128; #assert q4c1_admit_cartridge(hbuf[..], hp_m, spec) == Q4C1AdmitStatus.bad_hparams;
+    hp_m = hp; hp_m.n_expert_used = 4; #assert q4c1_admit_cartridge(hbuf[..], hp_m, spec) == Q4C1AdmitStatus.bad_hparams;
+
+    // Refuse CALE-08 unstructured zeros inside dense 4-bit blocks!
+    bs := spec; bs.density_gu_milli = 400; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_density;
+    bs = spec; bs.density_dn_milli = 650; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_density;
+    // Refuse CALE-15 PLE=OFF / DN_out compression & CALE-11 hardcoded philosophy G_pull!
+    bs = spec; bs.ple_enabled = false; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_structure;
+    bs = spec; bs.dn_out_compressed = true; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_structure;
+    bs = spec; bs.gpull_is_hardcoded_philo = true; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_structure;
+
+    // Pad ratio profile gates (1.08x on 6B, 1.25x on probe_0p5, 4.00x on custom)
+    bs = spec; bs.profile = 0; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_pad_ratio;
+    bs = spec; bs.profile = 4; #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_pad_ratio;
+
+    // Exact 1.08x (16000 -> 17280) passes 6B, 17296 fails 6B but passes probe_0p5 (<= 1.25x = 20000), 20016 fails probe_0p5 but passes custom (<= 64000)
+    h108 := hdr; h108.logical_channels = 16000; h108.padded_channels = 17280;
+    w108 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 17280, false);
+    h108.payload_bytes = w108 - 81984;
+    #assert q4c1_encode_header(h108, hbuf[..]);
+    bs = spec; bs.actual_file_bytes = w108;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.ok;
+
+    h109 := h108; h109.padded_channels = 17296;
+    w109 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 17296, false);
+    h109.payload_bytes = w109 - 81984;
+    #assert q4c1_encode_header(h109, hbuf[..]);
+    bs.actual_file_bytes = w109;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_pad_ratio;
+    bs.profile = Q4C1_PROFILE_PROBE_0P5;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.ok;
+
+    h125 := h108; h125.padded_channels = 20000;
+    w125 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 20000, false);
+    h125.payload_bytes = w125 - 81984;
+    #assert q4c1_encode_header(h125, hbuf[..]);
+    bs.actual_file_bytes = w125;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.ok;
+
+    h126 := h108; h126.padded_channels = 20016;
+    w126 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 20016, false);
+    h126.payload_bytes = w126 - 81984;
+    #assert q4c1_encode_header(h126, hbuf[..]);
+    bs.actual_file_bytes = w126;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_pad_ratio;
+    bs.profile = Q4C1_PROFILE_CUSTOM;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.ok;
+
+    h400 := h108; h400.padded_channels = 64000;
+    w400 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 64000, false);
+    h400.payload_bytes = w400 - 81984;
+    #assert q4c1_encode_header(h400, hbuf[..]);
+    bs.actual_file_bytes = w400;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.ok;
+
+    h401 := h108; h401.padded_channels = 64016;
+    w401 := q4c1_shard_expected_bytes(40, 2048, 256, 512, QWEN4_GGML_Q4_K, 64016, false);
+    h401.payload_bytes = w401 - 81984;
+    #assert q4c1_encode_header(h401, hbuf[..]);
+    bs.actual_file_bytes = w401;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_pad_ratio;
+
+    // Parent & shard SHA-256 verification and byte-size checks
+    #assert q4c1_encode_header(hdr, hbuf[..]);
+    bs = spec; bs.parent_sha256 = z_hash; bs.expected_parent_sha256 = z_hash;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_parent_hash;
+    bs = spec; bs.parent_sha256[31] ^= 1;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_parent_hash;
+    bs = spec; bs.shard_sha256 = z_hash; bs.computed_shard_sha256 = z_hash;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_shard_hash;
+    bs = spec; bs.computed_shard_sha256[0] ^= 1;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_shard_hash;
+    bs = spec; bs.actual_file_bytes = want_6b - 1;
+    #assert q4c1_admit_cartridge(hbuf[..], hp, bs) == Q4C1AdmitStatus.bad_byte_size;
+    hdr_bad_pay := hdr; hdr_bad_pay.payload_bytes -= 64;
+    #assert q4c1_encode_header(hdr_bad_pay, hbuf[..]);
+    #assert q4c1_admit_cartridge(hbuf[..], hp, spec) == Q4C1AdmitStatus.bad_byte_size;
+    hp_bad_sh := hp; hp_bad_sh.n_ff_shexp = 0;
+    hdr_sh := hdr; hdr_sh.has_shared_down_delta = true; hdr_sh.payload_bytes = want_6b_sh - 81984;
+    #assert q4c1_encode_header(hdr_sh, hbuf[..]);
+    bs_sh := spec; bs_sh.actual_file_bytes = 0;
+    #assert q4c1_admit_cartridge(hbuf[..], hp_bad_sh, bs_sh) == Q4C1AdmitStatus.bad_byte_size;
+}

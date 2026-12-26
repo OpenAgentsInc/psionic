@@ -92,6 +92,8 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/device/pq-top128-commit.coax";
 #load "$repo/psionic/lib/mesh/hybrid-split-moa.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
+#load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
+#load "$repo/psionic/lib/qwen4/moe.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
 #load "$repo/psionic/lib/roofline-ceiling.coax";
 #load "$repo/psionic/lib/qwen4/dvocab-policy.coax";

@@ -22827,3 +22827,319 @@ q4_hadamard32_bf16_dp4a_gemm :: (
         }
     }
 }
+
+// =========================================================================
+// Q4C1 Ragged-Width 16-Channel-Tiled Sparse MoE Kernels (`psionic#1310`)
+// =========================================================================
+
+// Single-dispatch top-k router + `nofallback` dead-expert zeroing + zero-FLOP `dropped_route_mass`.
+// Launch groups = n_tokens, threads = 256.
+q4_q4c1_moe_router :: (
+    item:int, n_exp:int, n_used:int, scale:f32,
+    logits:[]f32, exp_widths:[]s32,
+    out_ids:[]s32, out_wts:[]f32, out_dropped:[]f32
+) #export_c #effects(all) {
+    if item < 0 || item >= 65536 || n_exp <= 0 || n_exp > 256 || n_used <= 0 || n_used > 32 { return; }
+    scores:[256]f32 = ---;
+    rk_sh:[256]int = ---;
+    chosen:[256]f32 = ---;
+    mid:[16]f32 = ---;
+    top_sh:[1]f32 = ---;
+    drop_sh:[256]f32 = ---;
+    ne_b := n_exp & 511;
+    nu_b := n_used & 63;
+    it_b := item & 65535;
+    lb := it_b * ne_b;
+    ob := it_b * nu_b;
+
+    for thread:0..<Q4_T256 {
+        scores[thread] = ifx thread < ne_b then logits[lb + thread] else Q4_NEG_INF;
+    }
+    for thread:0..<Q4_T256 {
+        rk:int = 1000;
+        if thread < ne_b {
+            me := scores[thread];
+            r:int = 0;
+            for o:0..<ne_b {
+                so := scores[o];
+                if so > me || (so == me && o < thread) { r += 1; }
+            }
+            rk = r;
+        }
+        rk_sh[thread] = rk;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 1 {
+            mx:f32 = Q4_NEG_INF;
+            for o:0..<ne_b {
+                if scores[o] > mx { mx = scores[o]; }
+            }
+            top_sh[thread] = mx;
+        }
+    }
+    for thread:0..<Q4_T256 {
+        chosen[thread] = ifx thread < ne_b && rk_sh[thread] < nu_b then exp(scores[thread] - top_sh[0]) else 0.0f32;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 16 {
+            s:f32 = 0.0f32;
+            for j:0..<16 { s += chosen[thread * 16 + j]; }
+            mid[thread] = s;
+        }
+    }
+    for thread:0..<Q4_T256 {
+        dp:f32 = 0.0f32;
+        if thread < ne_b {
+            rk := rk_sh[thread] & 511;
+            if rk < nu_b {
+                ssum:f32 = 0.0f32;
+                for j:0..<16 { ssum += mid[j]; }
+                prob := chosen[thread] / ssum;
+                we := cast(int)exp_widths[thread];
+                out_ids[ob + rk] = cast(s32)thread;
+                if we <= 0 {
+                    out_wts[ob + rk] = 0.0f32;
+                    dp = prob;
+                } else {
+                    out_wts[ob + rk] = prob * scale;
+                }
+            }
+        }
+        drop_sh[thread] = dp;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 1 {
+            dsum:f32 = 0.0f32;
+            for s:0..<ne_b { dsum += drop_sh[s]; }
+            out_dropped[it_b] = ifx dsum > 1.0f32 then 1.0f32 else dsum;
+        }
+    }
+}
+
+// Single-dispatch ragged `[gate; up]` + SwiGLU over 16-channel CSR tiles (`0` dummy rows, `0` prefill CPU sync).
+// Launch groups = n_tokens * n_used * ((max_ff_exp + 15) / 16), threads = 128.
+q4_q4c1_moe_up_gate :: (
+    item:int, n_used:int, n_embd:int, max_ff_exp:int,
+    gate_qtype:int, gate_row_bytes:int, up_qtype:int, up_row_bytes:int,
+    gate_rows:[]u16, up_rows:[]u16, grids:[]u32,
+    exp_offsets:[]s32, exp_widths:[]s32, exp_ids:[]s32,
+    x:[]f32, hidden_out:[]f32
+) #export_c #effects(all) {
+    if item < 0 || item >= 16777216 || n_used <= 0 || n_used > 32 || n_embd <= 0 || n_embd > 8192 || max_ff_exp <= 0 || max_ff_exp > 16384 {
+        return;
+    }
+    rtiles := (max_ff_exp + 15) / 16;
+    r_tile := item % rtiles;
+    ts := item / rtiles;
+    exp_id := cast(int)exp_ids[ts];
+    w_e := cast(int)exp_widths[exp_id];
+    row0 := r_tile * 16;
+    if row0 >= w_e { return; }
+
+    part_g:[512]f32 = ---;
+    part_u:[512]f32 = ---;
+    off_e := cast(int)exp_offsets[exp_id] & 67108863;
+    tok := (ts / n_used) & 65535;
+    emb_b := n_embd & 16383;
+    nc8 := emb_b >> 3;
+    xb_tok := tok * emb_b;
+
+    r_lim := ifx w_e > 0 then 4 else 0;
+    p_lim := ifx w_e > 0 then 2 else 0;
+
+    for thread:0..<Q4_T128 {
+        lane := thread & 31;
+        simd := thread >> 5;
+        base_r := row0 + simd * 4;
+        g0:f32=0.0f32; g1:f32=0.0f32; g2:f32=0.0f32; g3:f32=0.0f32;
+        u0:f32=0.0f32; u1:f32=0.0f32; u2:f32=0.0f32; u3:f32=0.0f32;
+        vals:[8]f32;
+        for step:0..<(nc8 + 31) / 32 {
+            c8 := step * 32 + lane;
+            if c8 < nc8 {
+                xb := (xb_tok + c8 * 8) & 536870911;
+                x0 := x[xb+0]; x1 := x[xb+1]; x2 := x[xb+2]; x3 := x[xb+3];
+                x4 := x[xb+4]; x5 := x[xb+5]; x6 := x[xb+6]; x7 := x[xb+7];
+                for r:0..<r_lim {
+                    rr := base_r + r;
+                    if rr < w_e {
+                        g_row := (off_e + rr) & 67108863;
+                        for pass:0..<p_lim {
+                            qt := ifx pass == 0 then gate_qtype else up_qtype;
+                            rb := ifx pass == 0 then gate_row_bytes else up_row_bytes;
+                            w_sel := ifx pass == 0 then gate_rows else up_rows;
+                            q4_dequant_chunk8(qt, w_sel, g_row * rb, c8, grids, vals[..]);
+                            s := vals[0]*x0 + vals[1]*x1 + vals[2]*x2 + vals[3]*x3 + vals[4]*x4 + vals[5]*x5 + vals[6]*x6 + vals[7]*x7;
+                            if pass == 0 {
+                                if r == 0 { g0 += s; } else if r == 1 { g1 += s; } else if r == 2 { g2 += s; } else { g3 += s; }
+                            } else {
+                                if r == 0 { u0 += s; } else if r == 1 { u1 += s; } else if r == 2 { u2 += s; } else { u3 += s; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        part_g[thread * 4 + 0] = g0; part_g[thread * 4 + 1] = g1; part_g[thread * 4 + 2] = g2; part_g[thread * 4 + 3] = g3;
+        part_u[thread * 4 + 0] = u0; part_u[thread * 4 + 1] = u1; part_u[thread * 4 + 2] = u2; part_u[thread * 4 + 3] = u3;
+    }
+    for thread:0..<Q4_T128 {
+        if thread < 16 {
+            rr := row0 + thread;
+            if rr < w_e {
+                simd := thread >> 2;
+                rl := thread & 3;
+                sg:f32 = 0.0f32;
+                su:f32 = 0.0f32;
+                for l:0..<32 {
+                    idx := (simd * 32 + l) * 4 + rl;
+                    sg += part_g[idx];
+                    su += part_u[idx];
+                }
+                hidden_out[ts * max_ff_exp + rr] = q4_silu(sg) * su;
+            }
+        }
+    }
+}
+
+// Single-dispatch 32-worker parallel channel-major `down_t` `[total_padded_slots, n_embd]` accumulation + shared expert combine.
+// Launch groups = n_tokens * ((n_embd + 63) / 64), threads = 256 (32 (slot, ch) workers x 64 output cols/CTA, 8 KiB smem, 0 spills).
+q4_q4c1_moe_down_accum :: (
+    item:int, n_used:int, n_embd:int, max_ff_exp:int,
+    down_qtype:int, down_row_bytes:int, has_shexp:int,
+    down_t_rows:[]u16, grids:[]u32,
+    exp_offsets:[]s32, exp_widths:[]s32,
+    exp_ids:[]s32, exp_wts:[]f32,
+    hidden_in:[]f32, shexp_out:[]f32, shexp_gate:[]f32,
+    moe_out:[]f32
+) #export_c #effects(all) {
+    if item < 0 || item >= 16777216 || n_used <= 0 || n_used > 32 || n_embd <= 0 || n_embd > 8192 || max_ff_exp <= 0 || max_ff_exp > 16384 {
+        return;
+    }
+    part:[2048]f32 = ---;
+    emb_b := n_embd & 16383;
+    nu_b := n_used & 63;
+    mff_b := max_ff_exp & 32767;
+    dtiles := (emb_b + 63) >> 6;
+    tok := (item / dtiles) & 65535;
+    d_blk := (item % dtiles) & 255;
+    nc8 := emb_b >> 3;
+
+    for thread:0..<Q4_T256 {
+        col_sub := thread & 7;
+        kw := thread >> 3;
+        slot_mod := kw >> 2;
+        ch_mod := kw & 3;
+        c8 := d_blk * 8 + col_sub;
+        a0:f32=0.0f32; a1:f32=0.0f32; a2:f32=0.0f32; a3:f32=0.0f32;
+        a4:f32=0.0f32; a5:f32=0.0f32; a6:f32=0.0f32; a7:f32=0.0f32;
+        if c8 < nc8 {
+            vals:[8]f32;
+            slot_steps := (nu_b + 7) >> 3;
+            for ss:0..<slot_steps {
+                slot := ss * 8 + slot_mod;
+                if slot < nu_b {
+                    ts := (tok * nu_b + slot) & 1048575;
+                    wt := exp_wts[ts];
+                    exp_id := cast(int)exp_ids[ts] & 511;
+                    w_e := cast(int)exp_widths[exp_id] & 32767;
+                    if w_e > 0 && wt != 0.0f32 {
+                        off_e := cast(int)exp_offsets[exp_id] & 67108863;
+                        hb_base := (ts * mff_b) & 536870911;
+                        ch_steps := (w_e + 3) >> 2;
+                        for cs:0..<ch_steps {
+                            ch := cs * 4 + ch_mod;
+                            if ch < w_e {
+                                hv := wt * hidden_in[hb_base + ch];
+                                q4_dequant_chunk8(down_qtype, down_t_rows, (off_e + ch) * down_row_bytes, c8, grids, vals[..]);
+                                a0 += hv * vals[0]; a1 += hv * vals[1]; a2 += hv * vals[2]; a3 += hv * vals[3];
+                                a4 += hv * vals[4]; a5 += hv * vals[5]; a6 += hv * vals[6]; a7 += hv * vals[7];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        part[thread * 8 + 0] = a0; part[thread * 8 + 1] = a1; part[thread * 8 + 2] = a2; part[thread * 8 + 3] = a3;
+        part[thread * 8 + 4] = a4; part[thread * 8 + 5] = a5; part[thread * 8 + 6] = a6; part[thread * 8 + 7] = a7;
+    }
+    for thread:0..<Q4_T256 {
+        if thread < 64 {
+            col := d_blk * 64 + thread;
+            if col < emb_b {
+                acc:f32 = 0.0f32;
+                for kw:0..<32 {
+                    acc += part[kw * 64 + thread];
+                }
+                oi := (tok * emb_b + col) & 536870911;
+                if has_shexp != 0 {
+                    acc += shexp_out[oi] * q4_sigmoid(shexp_gate[tok]);
+                }
+                moe_out[oi] = acc;
+            }
+        }
+    }
+}
+
+#test "CUDA Q4C1 single-dispatch ragged MoE kernels match dense q4_moe_router + up_gate + down_accum" {
+    // 4 experts: e0 dead (w=0), e1 w=5 (padded 16), e2 w=16, e3 w=18 (padded 32); n_embd=8, max_ff_exp=32
+    offs := [4]s32.[0, 0, 16, 32];
+    wids := [4]s32.[0, 5, 16, 18];
+    // 2 tokens, top-3 routing
+    logits := [8]f32.[4.0f32, 3.0f32, 2.0f32, -5.0f32, -2.0f32, 3.5f32, 2.5f32, 1.5f32];
+    ids_rag:[6]s32; wts_rag:[6]f32; drop_rag:[2]f32;
+    for t:0..<2 {
+        q4_q4c1_moe_router(t, 4, 3, 1.0f32, logits[..], wids[..], ids_rag[..], wts_rag[..], drop_rag[..]);
+    }
+    // Token 0 selects e0 (dead!), e1, e2 -> dropped_route_mass > 0; Token 1 selects e1, e2, e3 (all live!) -> dropped_route_mass == 0
+    #assert ids_rag[0] == 0 && wts_rag[0] == 0.0f32 && drop_rag[0] > 0.5f32;
+    #assert drop_rag[1] == 0.0f32;
+
+    // Pack F32 (qtype=0, row_bytes=32) ragged weights [64, 8] -> 64*8*2 = 1024 u16s and dense masked weights [4*32, 8] / [4*8, 32]
+    r_gate_u16:[1024]u16; r_up_u16:[1024]u16; r_dnt_u16:[1024]u16;
+    d_gate_u16:[2048]u16; d_up_u16:[2048]u16; d_dn_u16:[2048]u16;
+    for i:0..<1024 { r_gate_u16[i] = 0x7f7f; r_up_u16[i] = 0x7f7f; r_dnt_u16[i] = 0x7f7f; }
+    for i:0..<2048 { d_gate_u16[i] = 0; d_up_u16[i] = 0; d_dn_u16[i] = 0; }
+    for e:1..<4 {
+        we := cast(int)wids[e];
+        oe := cast(int)offs[e];
+        for c:0..<we {
+            for d:0..<8 {
+                gv := f32(((e * 17 + c * 5 + d) % 11) - 5) * 0.125f32;
+                uv := f32(((e * 13 + c * 7 + d) % 9) - 4) * 0.125f32;
+                dv := f32(((e * 19 + c * 3 + d) % 7) - 3) * 0.125f32;
+                gb := f32_bits(gv); ub := f32_bits(uv); db := f32_bits(dv);
+                ri := ((oe + c) * 8 + d) * 2;
+                r_gate_u16[ri] = cast,trunc(u16)(gb & 0xffff); r_gate_u16[ri+1] = cast,trunc(u16)(gb >> 16);
+                r_up_u16[ri]   = cast,trunc(u16)(ub & 0xffff); r_up_u16[ri+1]   = cast,trunc(u16)(ub >> 16);
+                r_dnt_u16[ri]  = cast,trunc(u16)(db & 0xffff); r_dnt_u16[ri+1]  = cast,trunc(u16)(db >> 16);
+
+                dgi := ((e * 32 + c) * 8 + d) * 2;
+                d_gate_u16[dgi] = r_gate_u16[ri]; d_gate_u16[dgi+1] = r_gate_u16[ri+1];
+                d_up_u16[dgi]   = r_up_u16[ri];   d_up_u16[dgi+1]   = r_up_u16[ri+1];
+                ddi := ((e * 8 + d) * 32 + c) * 2;
+                d_dn_u16[ddi]   = r_dnt_u16[ri];  d_dn_u16[ddi+1]   = r_dnt_u16[ri+1];
+            }
+        }
+    }
+    grids:[1]u32;
+    x_in:[16]f32; sh_out:[16]f32; sh_gate:[2]f32 = [2]f32.[0.5f32, -0.25f32];
+    for i:0..<16 {
+        x_in[i] = f32((i * 3 + 1) % 7 - 3) * 0.25f32;
+        sh_out[i] = f32((i * 5 + 2) % 9 - 4) * 0.125f32;
+    }
+    hid_rag:[192]f32; hid_den:[192]f32;
+    for i:0..<192 { hid_rag[i] = -99.0f32; hid_den[i] = 0.0f32; }
+    for idx:0..<12 {
+        q4_q4c1_moe_up_gate(idx, 3, 8, 32, 0, 32, 0, 32, r_gate_u16[..], r_up_u16[..], grids[..], offs[..], wids[..], ids_rag[..], x_in[..], hid_rag[..]);
+        q4_moe_up_gate(idx, 3, 8, 32, 0, 0, 32, 0, 32, d_gate_u16[..], d_up_u16[..], grids[..], ids_rag[..], x_in[..], hid_den[..]);
+    }
+    out_rag:[16]f32; out_den:[16]f32;
+    for idx:0..<2 {
+        q4_q4c1_moe_down_accum(idx, 3, 8, 32, 0, 32, 1, r_dnt_u16[..], grids[..], offs[..], wids[..], ids_rag[..], wts_rag[..], hid_rag[..], sh_out[..], sh_gate[..], out_rag[..]);
+        q4_moe_down_accum(idx, 3, 8, 32, 0, 128, 1, d_dn_u16[..], grids[..], ids_rag[..], wts_rag[..], hid_den[..], sh_out[..], sh_gate[..], out_den[..]);
+    }
+    for i:0..<16 {
+        #assert abs(out_rag[i] - out_den[i]) < 1e-5f32;
+    }
+}

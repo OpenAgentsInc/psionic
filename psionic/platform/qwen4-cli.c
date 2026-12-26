@@ -1134,6 +1134,8 @@ int main(int argc, char **argv) {
     const char *lora_path = NULL;
     const char *lora_ref_path = NULL;
     float lora_scale = 1.0f;
+    const char *cartridge_path = NULL;
+    int cartridge_only = 0;
     const char *image_path = NULL;
     const char *prompt = "Hello! Reply in one short sentence.";
     const char *dump_logits_path = NULL;
@@ -1180,6 +1182,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
         else if (strcmp(a, "--lora-ref") == 0 && i + 1 < argc) lora_ref_path = argv[++i];
         else if (strcmp(a, "--lora-scale") == 0 && i + 1 < argc) lora_scale = (float)atof(argv[++i]);
+        else if (strcmp(a, "--cartridge") == 0 && i + 1 < argc) cartridge_path = argv[++i];
+        else if (strcmp(a, "--cartridge-only") == 0) cartridge_only = 1;
         else if (strcmp(a, "--image") == 0 && i + 1 < argc) image_path = argv[++i];
         else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(a, "--ctx-size") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
@@ -1279,6 +1283,8 @@ int main(int argc, char **argv) {
     opts.max_ctx = max_ctx;
     opts.draft_k = draft_k;
     opts.disable_qsa = disable_qsa;
+    opts.cartridge_path = cartridge_path;
+    opts.cartridge_only = cartridge_only;
 
     char err[512] = {0};
     double t_open0 = now_ms();
@@ -1418,6 +1424,7 @@ int main(int argc, char **argv) {
     /* Multimodal --image or standard text prefill */
     double t_pre0 = now_ms();
     int n_prompt_toks = 0;
+    qwen4_session_reset_dropped_route_telemetry(s);
     if (image_path) {
         const Qwen4VisionEncoder *venc = qwen4_session_vision(s);
         if (!venc) {
@@ -1489,6 +1496,7 @@ int main(int argc, char **argv) {
         free(p_ids);
     }
     double t_pre1 = now_ms();
+    qwen4_session_begin_dropped_route_phase(s, 1);
 
     if (dump_logits_path) {
         FILE *lf = fopen(dump_logits_path, "wb");
@@ -1498,7 +1506,15 @@ int main(int argc, char **argv) {
         }
     }
     if (do_logit_probe) {
-        printf("prompt_tokens=%d prefill_ms=%.1f\n", n_prompt_toks, t_pre1 - t_pre0);
+        Qwen4DroppedRouteTelemetry dt;
+        qwen4_session_get_dropped_route_telemetry(s, &dt);
+        printf("prompt_tokens=%d prefill_ms=%.1f", n_prompt_toks, t_pre1 - t_pre0);
+        if (dt.active) {
+            printf(" cartridge=%s dropped_route_mass_mean=%.6f p95=%.6f max_layer=%.6f",
+                   qwen4_session_active_cartridge_id(s) ? qwen4_session_active_cartridge_id(s) : "active",
+                   (double)dt.prefill_mean, (double)dt.prefill_p95, (double)dt.max_layer);
+        }
+        printf("\n");
         print_top10_logits(tok, qwen4_logits(s), qwen4_session_vocab_size(s));
     }
 
@@ -1520,6 +1536,7 @@ int main(int argc, char **argv) {
 
     double t_dec0 = now_ms();
     while (emitted < n_predict) {
+        if (cur_tok < 0 || cur_tok >= qwen4_session_vocab_size(s)) break;
         if (!raw_mode && qwen4_tokenizer_is_stop(tok, cur_tok)) break;
         char piece[256];
         size_t plen = 0;

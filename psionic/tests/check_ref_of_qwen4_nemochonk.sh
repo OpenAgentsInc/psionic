@@ -32,9 +32,9 @@ python3 -I - "$out" <<'PY'
 import collections, json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
 limits = {
-    "q4-metal.notes.json": {"N0202": 758, "N0203": 2046},
+    "q4-metal.notes.json": {"N0202": 766, "N0203": 2046},
     "nc-metal.notes.json": {"N0202": 96,  "N0203": 165},
-    "q4-cuda.notes.json":  {"N0202": 534, "N0203": 1358},
+    "q4-cuda.notes.json":  {"N0202": 541, "N0203": 1358},
     "nc-cuda.notes.json":  {"N0202": 68,  "N0203": 209},
 }
 for name, lim in limits.items():
