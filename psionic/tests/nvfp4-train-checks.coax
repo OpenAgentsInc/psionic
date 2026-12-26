@@ -223,3 +223,58 @@ nvtc_abs_f64 :: (x: f64) -> f64 {
     #assert nvtc_abs_f64(dx00_mean - f64(deq_w00)) < 0.05;
     #assert nvtc_abs_f64(dx00_mean - f64(w[0])) > 0.40;
 }
+
+#test "Gate 2 regression 3D: non-finite Inf/NaN never trap VM and extreme 6e25 / Inf scale products never poison orthogonal 0.0 rows with NaN" #steps 100000000 {
+    inf  := 1.0f32 / 0.0f32;
+    ninf := -1.0f32 / 0.0f32;
+    nan  := 0.0f32 / 0.0f32;
+
+    // 3D-1: ±Inf and NaN through nvt_abs_f32, nvt_quant_tile16_46, nvt_k_token_outer_scale, nvt_k_amax_chunks, nvt_k_mxfp8_sr_rows/transpose
+    #assert nvt_abs_f32(inf) == inf && nvt_abs_f32(ninf) == inf && nvt_abs_f32(nan) != nvt_abs_f32(nan);
+    nf_vec: [32]f32;
+    for i: 0..<32 { nf_vec[i] = 0.0f32; }
+    nf_vec[0] = inf; nf_vec[1] = ninf; nf_vec[2] = nan;
+    pk_nf: [8]u8; sc_nf: [1]u8; os_nf: [1]f32; ch_nf: [1]f32;
+    nvt_k_token_outer_scale(0, 1, 32, nf_vec[..], os_nf[..]);
+    #assert os_nf[0] == 1.0f32;
+    nvt_quant_tile16_46(nf_vec[..], 0, os_nf[0], pk_nf[..], 0, sc_nf[..], 0);
+    #assert sc_nf[0] == 0x7e && pk_nf[0] == 0xf7;
+    nvt_k_amax_chunks(0, 32, 32, nf_vec[..], ch_nf[..]);
+    #assert ch_nf[0] == inf;
+
+    // 3D-2a: Finite 6.0e25f32 X[0,0] and W[0,0] with orthogonal zero row/col 1 -> out[0,1], out[1,0], out[1,1] MUST be exact 0.0f32 (never NaN!)
+    x_big: [32]f32; w_big: [32]f32;
+    for i: 0..<32 { x_big[i] = 0.0f32; w_big[i] = 0.0f32; }
+    x_big[0] = 6.0e25f32;
+    w_big[0] = 6.0e25f32;
+    xo_b: [2]f32; xp_b: [16]u8; xs_b: [2]u8;
+    wc_b: [1]f32; wo_b: [1]f32; wp_b: [16]u8; ws_b: [2]u8;
+    for r: 0..<2 { nvt_k_token_outer_scale(r, 2, 16, x_big[..], xo_b[..]); }
+    for t: 0..<2 { nvt_k_act_tiles_46(t, 2, 16, x_big[..], xo_b[..], xp_b[..], xs_b[..]); }
+    nvt_k_amax_chunks(0, 32, 32, w_big[..], wc_b[..]);
+    nvt_k_weight_outer_finalize(0, 1, 0, wc_b[..], wc_b[..], wo_b[..]);
+    for t: 0..<2 { nvt_k_weight_tiles_s6(t, 2, 0, w_big[..], wo_b[..], wp_b[..], ws_b[..]); }
+    y_big: [4]f32;
+    nvt_k_nvfp4_gemm_mma(0, 2, 2, 16, xp_b[..], xs_b[..], xo_b[..], wp_b[..], ws_b[..], wo_b[..], y_big[..]);
+    #assert y_big[0] == inf && y_big[1] == 0.0f32 && y_big[2] == 0.0f32 && y_big[3] == 0.0f32;
+
+    // 3D-2b: Finite 3.0e20f32 and +Inf through MXFP8 SR + nvt_k_mxfp8_gemm_mma -> orthogonal zero rows/cols MUST be exact 0.0f32 (never NaN!)
+    a_mx_in: [64]f32; b_mx_in: [64]f32;
+    for i: 0..<64 { a_mx_in[i] = 0.0f32; b_mx_in[i] = 0.0f32; }
+    a_mx_in[0] = 3.0e20f32; b_mx_in[0] = 3.0e20f32;
+    ae: [64]u8; as_u: [2]u8; be: [64]u8; bs_u: [2]u8; y_mx: [4]f32;
+    for r: 0..<2 {
+        nvt_k_mxfp8_sr_rows(r, 2, 32, 32, 0x77, 1, 0, NVT_OP_DY, a_mx_in[..], ae[..], as_u[..]);
+        nvt_k_mxfp8_sr_rows(r, 2, 32, 32, 0x77, 1, 0, NVT_OP_DGRAD_W, b_mx_in[..], be[..], bs_u[..]);
+    }
+    nvt_k_mxfp8_gemm_mma(0, 2, 2, 32, ae[..], as_u[..], be[..], bs_u[..], y_mx[..]);
+    #assert y_mx[0] == inf && y_mx[1] == 0.0f32 && y_mx[2] == 0.0f32 && y_mx[3] == 0.0f32;
+
+    a_mx_in[0] = inf; b_mx_in[0] = inf;
+    for r: 0..<2 {
+        nvt_k_mxfp8_sr_rows(r, 2, 32, 32, 0x77, 2, 0, NVT_OP_DY, a_mx_in[..], ae[..], as_u[..]);
+        nvt_k_mxfp8_sr_transpose(r, 32, 2, 32, 0x77, 2, 0, NVT_OP_WGRAD_DY, b_mx_in[..], be[..], bs_u[..]);
+    }
+    nvt_k_mxfp8_gemm_mma(0, 2, 2, 32, ae[..], as_u[..], be[..], bs_u[..], y_mx[..]);
+    #assert y_mx[0] == inf && y_mx[1] == 0.0f32 && y_mx[2] == 0.0f32 && y_mx[3] == 0.0f32;
+}

@@ -35,6 +35,9 @@ NVT_OP_WGRAD_X  :: cast(u32)4;
 // ---- Exact IEEE-754 scalar bit helpers & narrow-float codecs (zero rcp.approx).
 
 nvt_abs_f32 :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    if !nvt_finite_f32(x) {
+        return ifx (f32_bits(x) >> 31) != 0 then -x else x;
+    }
     return f32_from_bits(f32_bits(x) & 0x7fffffff);
 }
 
@@ -735,7 +738,7 @@ nvt_k_nvfp4_gemm_mma :: (
                         row := r0 + g + 8 * (j / 2);
                         col := c0 + tile * 8 + 2 * t + (j % 2);
                         if row < m_rows && col < n_rows {
-                            out[row * n_rows + col] = acc[lane * 16 + tile * 4 + j] * (x_outer[row] * wo);
+                            out[row * n_rows + col] = (acc[lane * 16 + tile * 4 + j] * x_outer[row]) * wo;
                         }
                     }
                 }
@@ -807,7 +810,7 @@ nvt_k_mxfp8_gemm_mma :: (
                                     if col < b_rows {
                                         sb := nvt_ue8m0_to_f32(cast(u32)b_ue8m0[col * nb32 + b]);
                                         j := 2 * h + c_off;
-                                        acc[lane * 16 + tile * 4 + j] += fc[lane * 4 + j] * (sa * sb);
+                                        acc[lane * 16 + tile * 4 + j] += (fc[lane * 4 + j] * sa) * sb;
                                     }
                                 }
                             }
@@ -964,6 +967,7 @@ nvt_k_bf16_gemm_mma :: (
     nan  := 0.0f32 / 0.0f32;
     nnan := -nan;
     #assert f32_bits(nvt_abs_f32(-0.0f32)) == 0 && nvt_abs_f32(-3.5f32) == 3.5f32 && nvt_abs_f32(2.25f32) == 2.25f32;
+    #assert nvt_abs_f32(inf) == inf && nvt_abs_f32(ninf) == inf && nvt_abs_f32(nan) != nvt_abs_f32(nan) && nvt_abs_f32(nnan) != nvt_abs_f32(nnan);
     #assert nvt_finite_f32(0.0f32) && nvt_finite_f32(f32_from_bits(0x7f7fffff)) && nvt_finite_f32(f32_from_bits(0xff7fffff));
     #assert !nvt_finite_f32(inf) && !nvt_finite_f32(ninf) && !nvt_finite_f32(nan);
 
@@ -1674,4 +1678,22 @@ nvt_k_bf16_gemm_mma :: (
     out_65[64] = 0.0f32;
     for wp: 0..<3 { nvt_k_bf16_gemm_mma(wp, 1, 65, 16, x_bf16[..], w65_bf[..], out_65[..]); }
     #assert out_65[64] != 0.0f32;
+
+    // Gate 2 regression 3D: extreme 6e25 / UE8M0=246 scale products never overflow into 0.0 * Inf = NaN
+    inf_g := 1.0f32 / 0.0f32;
+    xp_hi: [16]u8; xs_hi: [2]u8; wp_hi: [16]u8; ws_hi: [2]u8;
+    for i: 0..<16 { xp_hi[i] = 0; wp_hi[i] = 0; }
+    xp_hi[0] = 0x07; wp_hi[0] = 0x07;
+    xs_hi[0] = 0x7e; xs_hi[1] = 0x00; ws_hi[0] = 0x7e; ws_hi[1] = 0x00;
+    xo_hi := [2]f32.[nvt_act_outer_scale(6.0e25f32), 1.0f32];
+    wo_hi := [1]f32.[nvt_weight_outer_scale(6.0e25f32)];
+    y_hi: [4]f32;
+    nvt_k_nvfp4_gemm_mma(0, 2, 2, 16, xp_hi[..], xs_hi[..], xo_hi[..], wp_hi[..], ws_hi[..], wo_hi[..], y_hi[..]);
+    #assert y_hi[0] == inf_g && y_hi[1] == 0.0f32 && y_hi[2] == 0.0f32 && y_hi[3] == 0.0f32;
+
+    ae_hi: [64]u8; as_hi := [2]u8.[246, 0]; be_hi: [64]u8; bs_hi := [2]u8.[246, 0]; y_mx_hi: [4]f32;
+    for i: 0..<64 { ae_hi[i] = 0; be_hi[i] = 0; }
+    ae_hi[0] = 0x7e; be_hi[0] = 0x7e;
+    nvt_k_mxfp8_gemm_mma(0, 2, 2, 32, ae_hi[..], as_hi[..], be_hi[..], bs_hi[..], y_mx_hi[..]);
+    #assert y_mx_hi[0] == inf_g && y_mx_hi[1] == 0.0f32 && y_mx_hi[2] == 0.0f32 && y_mx_hi[3] == 0.0f32;
 }

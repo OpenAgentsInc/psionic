@@ -1,0 +1,37 @@
+{
+  "schema": "psionic.quant.receipt.v1",
+  "milestone": "ZP-08",
+  "issue": "OpenAgentsInc/psionic#1305",
+  "source_commit": "bf00556b7a849cc591752e66fffc4255e3f3d90a",
+  "host": "psionic-rtx6000-pylon",
+  "device_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "sm_arch": "sm_120a",
+  "backend": "coax-cuda-pure",
+  "handwritten_cu_files": 0,
+  "ptx_rcp_approx_count": 0,
+  "register_spill_bytes": 0,
+  "roofline": {
+    "copy_bw_gbps": 1450.94,
+    "peak_4k_fp16_tc_tflops": 108.02,
+    "sustained_8k_fp16_tc_tflops": 33.29,
+    "coax_cuda_bf16_mma_tflops": 53.18,
+    "coax_cuda_nvfp4_mma_tflops": 11.96,
+    "coax_cuda_mxfp8_mma_tflops": 14.64
+  },
+  "copy_bw_gbps": 1450.94,
+  "peak_4k_fp16_tc_tflops": 108.02,
+  "sustained_8k_fp16_tc_tflops": 33.29,
+  "coax_cuda_bf16_mma_tflops": 53.18,
+  "coax_cuda_nvfp4_mma_tflops": 11.96,
+  "coax_cuda_mxfp8_mma_tflops": 14.64,
+  "zealot_probe_15m_240step_wsd": {
+    "params": 15309312,
+    "steps": 240,
+    "bf16_bpb": 3.547572,
+    "nvfp4_46_mxfp8_sr_bpb": 3.543746,
+    "delta_vs_bf16_bpb": -0.003826,
+    "max_allowed_delta_bpb": 0.002,
+    "diloco_replay_bit_diffs": 0,
+    "passed": true
+  }
+}

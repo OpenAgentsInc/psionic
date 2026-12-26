@@ -1355,4 +1355,20 @@ ztg_balanced :: (text: string) -> bool #effects(all) {
     #assert ztg_contains(cast(string) full_eng_eval[0..<re_k2.written], "%xr_6") && ztg_contains(cast(string) full_eng_eval[0..<re_k2.written], "dense<20.0> : tensor<f32>");
     #assert tpu_zealot_emit_eval_tier_module(full_eng_eval[..], cfg_zp07, 320, 1).status == ZealotEmitStatus.shape;
     #assert tpu_zealot_emit_eval_tier_module(full_eng_eval[..], cfg_zp07, 1280, 3).status == ZealotEmitStatus.shape;
+
+    // Gate 2 regression: `enable_engram_layer2 && max_loops == 2 && loop_start_layer <= 2` fails closed (`ZealotEmitStatus.shape`, `written == 0`)
+    for bad_ls: 0..<3 {
+        cfg_bad_eng_lp := TpuZealotTrainCfg.{n_layers = 8, enable_engram_layer2 = true, enable_matformer = true, loop_start_layer = bad_ls, loop_end_layer = 5, max_loops = 2};
+        rb_step := tpu_zealot_emit_pretrain_step_module(buf_zp07[..], cfg_bad_eng_lp);
+        rb_eval := tpu_zealot_emit_eval_module(full_eng_eval[..], cfg_bad_eng_lp);
+        rb_tier := tpu_zealot_emit_eval_tier_module(full_eng_eval[..], cfg_bad_eng_lp, 1280, 2);
+        #assert rb_step.status == ZealotEmitStatus.shape && rb_step.written == 0;
+        #assert rb_eval.status == ZealotEmitStatus.shape && rb_eval.written == 0;
+        #assert rb_tier.status == ZealotEmitStatus.shape && rb_tier.written == 0;
+    }
+    cfg_ok_eng_l3 := TpuZealotTrainCfg.{n_layers = 8, enable_engram_layer2 = true, enable_matformer = true, loop_start_layer = 3, loop_end_layer = 5, max_loops = 2};
+    rok_l3 := tpu_zealot_emit_pretrain_step_module(buf_zp07[..], cfg_ok_eng_l3);
+    rok_l3_ev := tpu_zealot_emit_eval_tier_module(full_eng_eval[..], cfg_ok_eng_l3, 1280, 2);
+    #assert rok_l3.status == ZealotEmitStatus.ok && ztg_balanced(cast(string) buf_zp07[0..<rok_l3.written]);
+    #assert rok_l3_ev.status == ZealotEmitStatus.ok && ztg_balanced(cast(string) full_eng_eval[0..<rok_l3_ev.written]);
 }

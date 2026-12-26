@@ -326,10 +326,11 @@ zps_w_special :: (
     w[0].pos = p + 1;
 }
 
-// Canonicalize `\r\n -> \n`, verify `0` secret hits, and encode untrusted text strictly with
-// `allow_special = false` (`zbpe_verify_no_special_leak`, `specialTokenLeaks == 0`).
+// Canonicalize `\r\n -> \n`, verify `0` secret hits and `0` unescaped ExposureLedger hits,
+// and encode untrusted text strictly with `allow_special = false` (`zbpe_verify_no_special_leak`, `specialTokenLeaks == 0`).
 zps_w_field :: (
     w: [] ZpsWriter,
+    led: CtZealotLedger,
     rules: [] const ZbpeRule,
     tok_lens: [] const u8,
     lead_special: int,
@@ -368,6 +369,11 @@ zps_w_field :: (
         w[0].status = ZpsPackStatus.secret_quarantined;
         return;
     }
+    no_anc: [1] string;
+    if ct_zealot_check_candidate(led, "", "", no_anc[0..<0], cast(string) lf_scratch[0..<lf_n]).verdict != CtZealotVerdict.Clean {
+        w[0].status = ZpsPackStatus.exposure_quarantined;
+        return;
+    }
     enc := zbpe_encode(rules, cast(string) lf_scratch[0..<lf_n], false, ids_scratch);
     if enc.status != ZbpeStatus.ok {
         w[0].status = ZpsPackStatus.capacity;
@@ -391,12 +397,72 @@ zps_w_field :: (
     w[0].pos = p + enc.written;
 }
 
-zps_jv_field_str :: (d: Jv, obj: int, key: string, scratch: [] u8) -> string #effects(all) {
+ZpsFieldStr :: struct {
+    text:   string;
+    status: ZpsPackStatus;
+}
+
+zps_jv_field :: (d: Jv, obj: int, key: string, scratch: [] u8) -> ZpsFieldStr #effects(all) {
     nd := jv_get(d, obj, key);
-    if jv_kind(d, nd) != JV_STRING { return ""; }
+    if nd == -1 {
+        return ZpsFieldStr.{ text = "", status = ZpsPackStatus.ok };
+    }
+    if jv_kind(d, nd) != JV_STRING {
+        return ZpsFieldStr.{ text = "", status = ZpsPackStatus.invalid_json };
+    }
     n := jv_str(d, nd, scratch);
-    if n <= 0 { return ""; } // mutant: equivalent (jv_str returns -1 on error, 0 on empty string; scratch[0..<0] is also "")
-    return cast(string) scratch[0..<n];
+    if n == -1 {
+        return ZpsFieldStr.{ text = "", status = ZpsPackStatus.capacity };
+    }
+    return ZpsFieldStr.{ text = cast(string) scratch[0..<n], status = ZpsPackStatus.ok };
+}
+
+zps_jv_req_nonempty :: (d: Jv, obj: int, key: string, scratch: [] u8) -> ZpsFieldStr #effects(all) {
+    f := zps_jv_field(d, obj, key, scratch);
+    if f.status != ZpsPackStatus.ok { return f; }
+    if f.text.count == 0 {
+        return ZpsFieldStr.{ text = "", status = ZpsPackStatus.invalid_json };
+    }
+    return f;
+}
+
+zps_w_json_field :: (
+    w: [] ZpsWriter,
+    led: CtZealotLedger,
+    d: Jv,
+    obj: int,
+    key: string,
+    rules: [] const ZbpeRule,
+    tok_lens: [] const u8,
+    lead_special: int,
+    span_tag: u16,
+    str_scratch: [] u8,
+    lf_scratch: [] u8,
+    ids_scratch: [] s32,
+    out_toks: [] u16,
+    out_tags: [] u16,
+    out_ulens: [] u8
+) #effects(all) {
+    if w[0].status != ZpsPackStatus.ok { return; }
+    f := zps_jv_field(d, obj, key, str_scratch);
+    if f.status != ZpsPackStatus.ok {
+        w[0].status = f.status;
+        return;
+    }
+    zps_w_field(w, led, rules, tok_lens, lead_special, f.text, span_tag, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+}
+
+zps_finish_ingest :: (w: ZpsWriter, stats_io: [] ZpsSourceStats) -> ZpsIngestResult #effects(all) {
+    if w.status != ZpsPackStatus.ok {
+        if w.status == ZpsPackStatus.secret_quarantined {
+            stats_io[0].quarantined_secret_docs += 1;
+        } else if w.status == ZpsPackStatus.exposure_quarantined {
+            stats_io[0].quarantined_exposure_docs += 1;
+        }
+        return ZpsIngestResult.{ status = w.status, stats = stats_io[0] };
+    }
+    stats_io[0].documents_accepted += 1;
+    return ZpsIngestResult.{ status = ZpsPackStatus.ok, tokens_written = w.pos, stats = stats_io[0] };
 }
 
 zps_preflight_json_doc :: (
@@ -425,10 +491,12 @@ zps_preflight_json_doc :: (
     }
     repo_buf: [128] u8;
     com_buf:  [64] u8;
-    repo_s := zps_jv_field_str(jv_out[0], 0, "repo", repo_buf[..]);
-    com_s  := zps_jv_field_str(jv_out[0], 0, "commit", com_buf[..]);
+    repo_f := zps_jv_field(jv_out[0], 0, "repo", repo_buf[..]);
+    if repo_f.status != ZpsPackStatus.ok { return repo_f.status; }
+    com_f  := zps_jv_field(jv_out[0], 0, "commit", com_buf[..]);
+    if com_f.status != ZpsPackStatus.ok { return com_f.status; }
     no_anc: [1] string;
-    aud := ct_zealot_check_candidate(led, repo_s, com_s, no_anc[0..<0], raw_json);
+    aud := ct_zealot_check_candidate(led, repo_f.text, com_f.text, no_anc[0..<0], raw_json);
     if aud.verdict != CtZealotVerdict.Clean {
         stats_io[0].quarantined_exposure_docs += 1;
         return ZpsPackStatus.exposure_quarantined;
@@ -461,7 +529,11 @@ zps_ingest_atif_json :: (
     if pf != ZpsPackStatus.ok {
         return ZpsIngestResult.{ status = pf, stats = st[0] };
     }
-    if zps_jv_field_str(d[0], 0, "schema_version", str_scratch) != "ATIF-v2.0" {
+    sv_f := zps_jv_field(d[0], 0, "schema_version", str_scratch);
+    if sv_f.status != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = sv_f.status, stats = st[0] };
+    }
+    if sv_f.text != "ATIF-v2.0" {
         return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
     }
     turns_nd := jv_get(d[0], 0, "turns");
@@ -469,43 +541,42 @@ zps_ingest_atif_json :: (
     if jv_kind(d[0], turns_nd) != JV_ARRAY || n_turns < 1 {
         return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
     }
-    goal_s := zps_jv_field_str(d[0], 0, "goal", str_scratch);
-    if goal_s.count == 0 {
-        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    goal_f := zps_jv_req_nonempty(d[0], 0, "goal", str_scratch);
+    if goal_f.status != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = goal_f.status, stats = st[0] };
     }
 
     w := [1] ZpsWriter.[ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok }];
     zps_w_special(w[..], ZBPE_ID_CLS, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_GOAL, goal_s, 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_CWD, zps_jv_field_str(d[0], 0, "cwd", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], led, rules, tok_lens, ZBPE_ID_GOAL, goal_f.text, 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "cwd", rules, tok_lens, ZBPE_ID_CWD, 0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
 
     for ti: 0..<n_turns {
+        if w[0].status != ZpsPackStatus.ok {
+            return zps_finish_ingest(w[0], st[..]);
+        }
         t_obj := jv_at(d[0], turns_nd, ti);
         if jv_kind(d[0], t_obj) != JV_OBJECT {
             return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
         }
-        ec_check := zps_jv_field_str(d[0], t_obj, "exit_code", str_scratch);
-        if ec_check.count == 0 {
-            return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+        ec_f := zps_jv_req_nonempty(d[0], t_obj, "exit_code", str_scratch);
+        if ec_f.status != ZpsPackStatus.ok {
+            return ZpsIngestResult.{ status = ec_f.status, stats = st[0] };
         }
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TURN,      zps_jv_field_str(d[0], t_obj, "turn", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_BUDGET,    zps_jv_field_str(d[0], t_obj, "budget", str_scratch),    0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_USER,      zps_jv_field_str(d[0], t_obj, "user", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_FILE,      zps_jv_field_str(d[0], t_obj, "file", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "turn",      rules, tok_lens, ZBPE_ID_TURN,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "budget",    rules, tok_lens, ZBPE_ID_BUDGET,    0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "user",      rules, tok_lens, ZBPE_ID_USER,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "file",      rules, tok_lens, ZBPE_ID_FILE,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
         zps_w_special(w[..], ZBPE_ID_MODEL, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TOOL_CALL, zps_jv_field_str(d[0], t_obj, "tool_call", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], t_obj, "diff", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TOOL_OUT,  zps_jv_field_str(d[0], t_obj, "tool_out", str_scratch),  0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_EXIT_CODE, zps_jv_field_str(d[0], t_obj, "exit_code", str_scratch), 1, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], t_obj, "diag", str_scratch),      2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "tool_call", rules, tok_lens, ZBPE_ID_TOOL_CALL, 0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "diff",      rules, tok_lens, ZBPE_ID_DIFF,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "tool_out",  rules, tok_lens, ZBPE_ID_TOOL_OUT,  0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "exit_code", rules, tok_lens, ZBPE_ID_EXIT_CODE, 1, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_json_field(w[..], led, d[0], t_obj, "diag",      rules, tok_lens, ZBPE_ID_DIAG,      2, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
     }
 
     zps_w_special(w[..], ZBPE_ID_SEP, out_toks, out_tags, out_ulens);
-    if w[0].status != ZpsPackStatus.ok {
-        return ZpsIngestResult.{ status = w[0].status, stats = st[0] };
-    }
-    st[0].documents_accepted += 1;
-    return ZpsIngestResult.{ status = ZpsPackStatus.ok, tokens_written = w[0].pos, stats = st[0] };
+    return zps_finish_ingest(w[0], st[..]);
 }
 
 // Ingest one `coax mutate` counterfactual mutant-diff + diagnostic repair triple (or verifier hard-negative diff).
@@ -533,32 +604,32 @@ zps_ingest_mutate_json :: (
     if pf != ZpsPackStatus.ok {
         return ZpsIngestResult.{ status = pf, stats = st[0] };
     }
-    sch := zps_jv_field_str(d[0], 0, "schema", str_scratch);
-    if sch != "psionic.coax-mutate-triple.v1" && sch != "psionic.verifier-hardneg-diff.v1" {
+    sch_f := zps_jv_field(d[0], 0, "schema", str_scratch);
+    if sch_f.status != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = sch_f.status, stats = st[0] };
+    }
+    if sch_f.text != "psionic.coax-mutate-triple.v1" && sch_f.text != "psionic.verifier-hardneg-diff.v1" {
         return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
     }
-    if zps_jv_field_str(d[0], 0, "file", str_scratch).count == 0 ||
-       zps_jv_field_str(d[0], 0, "mutant_diff", str_scratch).count == 0 ||
-       zps_jv_field_str(d[0], 0, "exit_code", str_scratch).count == 0 ||
-       zps_jv_field_str(d[0], 0, "diagnostic", str_scratch).count == 0 {
-        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    req_keys := [4] string.["file", "mutant_diff", "exit_code", "diagnostic"];
+    for ki: 0..<4 {
+        rf := zps_jv_req_nonempty(d[0], 0, req_keys[ki], str_scratch);
+        if rf.status != ZpsPackStatus.ok {
+            return ZpsIngestResult.{ status = rf.status, stats = st[0] };
+        }
     }
 
     w := [1] ZpsWriter.[ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok }];
     zps_w_special(w[..], ZBPE_ID_CLS, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_FILE,      zps_jv_field_str(d[0], 0, "file", str_scratch),        0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], 0, "mutant_diff", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_EXIT_CODE, zps_jv_field_str(d[0], 0, "exit_code", str_scratch),   1, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], 0, "diagnostic", str_scratch),  2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "file",        rules, tok_lens, ZBPE_ID_FILE,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "mutant_diff", rules, tok_lens, ZBPE_ID_DIFF,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "exit_code",   rules, tok_lens, ZBPE_ID_EXIT_CODE, 1, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "diagnostic",  rules, tok_lens, ZBPE_ID_DIAG,      2, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
     zps_w_special(w[..], ZBPE_ID_MODEL, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], 0, "repair_diff", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
-    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], 0, "verify_diag", str_scratch), 2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "repair_diff", rules, tok_lens, ZBPE_ID_DIFF,      0, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_json_field(w[..], led, d[0], 0, "verify_diag", rules, tok_lens, ZBPE_ID_DIAG,      2, str_scratch, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
     zps_w_special(w[..], ZBPE_ID_SEP, out_toks, out_tags, out_ulens);
-    if w[0].status != ZpsPackStatus.ok {
-        return ZpsIngestResult.{ status = w[0].status, stats = st[0] };
-    }
-    st[0].documents_accepted += 1;
-    return ZpsIngestResult.{ status = ZpsPackStatus.ok, tokens_written = w[0].pos, stats = st[0] };
+    return zps_finish_ingest(w[0], st[..]);
 }
 
 zps_put_u16_le :: (out: [] u8, at: int, v: u16) #effects(all) {
@@ -1104,7 +1175,7 @@ zps_scan_str :: (s: string) -> ZpsSecretSummary #effects(all) {
     #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "specialTokenLeaks"), -1) == 0;
     #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "secretScrubHits"), -1) == 0;
     #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "crlfRemaining"), -1) == 0;
-    #assert zps_jv_field_str(rj_doc[0], 0, "zlr1ReceiptSha256", sbuf[..]) == cast(string) zlr1_hex[0..<64];
+    #assert zps_jv_field(rj_doc[0], 0, "zlr1ReceiptSha256", sbuf[..]).text == cast(string) zlr1_hex[0..<64];
 
     // 6. Boundary & refusal checks across all helpers for 0 surviving mutants!
     eq_st := ZpsSourceStats.{ documents_scanned = 1, documents_accepted = 1 };
@@ -1130,7 +1201,7 @@ zps_scan_str :: (s: string) -> ZpsSecretSummary #effects(all) {
     #assert w_tmp[0].status == ZpsPackStatus.bad_args;
     // Sticky error: subsequent `zps_w_special` / `zps_w_field` is a no-op!
     zps_w_special(w_tmp[..], ZBPE_ID_CLS, toks[..], tags[..], ulens[..]);
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.bad_args && w_tmp[0].pos == 2;
 
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
@@ -1144,40 +1215,40 @@ zps_scan_str :: (s: string) -> ZpsSecretSummary #effects(all) {
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
 
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[0..<32735], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[0..<32735], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.bad_args;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[0..<10], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[0..<10], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.bad_args;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[0..<10]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[0..<10]);
     #assert w_tmp[0].status == ZpsPackStatus.bad_args;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<4], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<4], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 3;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<3], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<3], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "\r\n", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "\r\n", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 1 && toks[0] == 10;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "AKIA0123456789ABCDEF", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "AKIA0123456789ABCDEF", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.secret_quarantined;
     w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcdef", 0, lfbuf[..], ibuf[0..<2], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "abcdef", 0, lfbuf[..], ibuf[0..<2], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
     w_tmp[0] = ZpsWriter.{ pos = -1, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "c", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "c", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
     w_tmp[0] = ZpsWriter.{ pos = 510, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 512;
     w_tmp[0] = ZpsWriter.{ pos = 511, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
     w_tmp[0] = ZpsWriter.{ pos = 512, status = ZpsPackStatus.ok };
-    zps_w_field(w_tmp[..], rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], led, rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
     #assert w_tmp[0].status == ZpsPackStatus.capacity;
 
     // Exact argument & capacity boundaries on `zps_ingest_atif_json` and `zps_ingest_mutate_json`:
@@ -1246,4 +1317,73 @@ zps_scan_str :: (s: string) -> ZpsSecretSummary #effects(all) {
     #assert zps_emit_source_receipt_json("s", rm_exp.stats, 0, 64, zlr1_hex[..], rec_json[..]) == -1;
     #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 63, zlr1_hex[..], rec_json[..]) == -1;
     #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 64, zlr1_hex[0..<63], rec_json[..]) == -1;
+}
+
+#test "Gate 2 regressions 3A/3B/3C: escaped multi-line vault quarantine, fail-closed JSON field types & overflows, and escaped-secret stats" #steps 80000000 {
+    shas: [4] CtSha256Entry; mhs: [4] CtMinHashEntry; repos: [4] CtZealotRepoEntry;
+    commits: [4] CtZealotCommitEntry; sitems: [4] CtShingleItemEntry; shashes: [64] u64; cscr: [128] u64;
+    led := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], sitems[..], shashes[..], cscr[..]);
+    led = ct_zealot_register_repo(led, CtZealotSuite.TerminalBench4_1_Confirm, "harbor-framework/terminal-bench").ledger;
+    led = ct_zealot_register_commit(led, CtZealotSuite.TerminalBench4_1_Confirm, "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440").ledger;
+    vault_txt := "heldout_vault_t01\nheldout_vault_t02\nheldout_vault_t03\nheldout_vault_t04\nheldout_vault_t05\nheldout_vault_t06\nheldout_vault_t07\nheldout_vault_t08\nheldout_vault_t09\nheldout_vault_t10\nheldout_vault_t11\nheldout_vault_t12\nheldout_vault_t13\nheldout_vault_t14\nheldout_vault_t15\nheldout_vault_t16";
+    led = ct_zealot_register_document(led, CtZealotSuite.TerminalBench4_1_Vault, vault_txt).ledger;
+
+    rules := [1] ZbpeRule.[ZbpeRule.{ left = 97, right = 98 }];
+    tok_lens: [32736] u8;
+    for i: 0..<256 { tok_lens[i] = 1; }
+    tok_lens[256] = 2;
+    nodes: [256] JvNode; sbuf: [512] u8; lfbuf: [1024] u8; ibuf: [512] s32;
+    toks: [512] u16; tags: [512] u16; ulens: [512] u8;
+    st0 := ZpsSourceStats.{};
+
+    // 3A: JSON-escaped `\n` and `\u000a` multi-line held-out vault text quarantined in both ATIF and mutate ingestion!
+    atif_3a_nl := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"org/clean\",\"commit\":\"111111111111\",\"goal\":\"g\",\"turns\":[{\"turn\":\"1\",\"tool_out\":\"heldout_vault_t01\\nheldout_vault_t02\\nheldout_vault_t03\\nheldout_vault_t04\\nheldout_vault_t05\\nheldout_vault_t06\\nheldout_vault_t07\\nheldout_vault_t08\\nheldout_vault_t09\\nheldout_vault_t10\\nheldout_vault_t11\\nheldout_vault_t12\\nheldout_vault_t13\\nheldout_vault_t14\\nheldout_vault_t15\\nheldout_vault_t16\",\"exit_code\":\"0\"},1]}";
+    r3a_1 := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_3a_nl, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r3a_1.status == ZpsPackStatus.exposure_quarantined && r3a_1.stats.quarantined_exposure_docs == 1 && r3a_1.stats.documents_accepted == 0;
+
+    atif_3a_u := "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"turn\":\"1\",\"tool_out\":\"heldout_vault_t01\\u000aheldout_vault_t02\\u000aheldout_vault_t03\\u000aheldout_vault_t04\\u000aheldout_vault_t05\\u000aheldout_vault_t06\\u000aheldout_vault_t07\\u000aheldout_vault_t08\\u000aheldout_vault_t09\\u000aheldout_vault_t10\\u000aheldout_vault_t11\\u000aheldout_vault_t12\\u000aheldout_vault_t13\\u000aheldout_vault_t14\\u000aheldout_vault_t15\\u000aheldout_vault_t16\",\"exit_code\":\"0\"}]}";
+    r3a_2 := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_3a_u, r3a_1.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r3a_2.status == ZpsPackStatus.exposure_quarantined && r3a_2.stats.quarantined_exposure_docs == 2 && r3a_2.stats.documents_accepted == 0;
+
+    mut_3a := "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\",\"repair_diff\":\"heldout_vault_t01\\nheldout_vault_t02\\nheldout_vault_t03\\nheldout_vault_t04\\nheldout_vault_t05\\nheldout_vault_t06\\nheldout_vault_t07\\nheldout_vault_t08\\nheldout_vault_t09\\nheldout_vault_t10\\nheldout_vault_t11\\nheldout_vault_t12\\nheldout_vault_t13\\nheldout_vault_t14\\nheldout_vault_t15\\nheldout_vault_t16\"}";
+    r3a_3 := zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_3a, r3a_2.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r3a_3.status == ZpsPackStatus.exposure_quarantined && r3a_3.stats.quarantined_exposure_docs == 3 && r3a_3.stats.documents_accepted == 0;
+
+    // 3C: JSON-escaped secrets (`sk\u002d...`) increment `quarantined_secret_docs` in both ATIF and mutate ingestion!
+    atif_3c := "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"turn\":\"1\",\"tool_out\":\"leak sk\\u002d01234567890123456789012\",\"exit_code\":\"0\"}]}";
+    r3c_1 := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_3c, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r3c_1.status == ZpsPackStatus.secret_quarantined && r3c_1.stats.documents_scanned == 1 && r3c_1.stats.quarantined_secret_docs == 1 && r3c_1.stats.documents_accepted == 0;
+
+    mut_3c := "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\",\"repair_diff\":\"sk\\u002d01234567890123456789012\"}";
+    r3c_2 := zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_3c, r3c_1.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r3c_2.status == ZpsPackStatus.secret_quarantined && r3c_2.stats.documents_scanned == 2 && r3c_2.stats.quarantined_secret_docs == 2 && r3c_2.stats.documents_accepted == 0;
+
+    // 3B: Non-string JSON types -> `invalid_json`; oversized `repo` (>128B), `commit` (>64B), or `str_scratch` fields -> `capacity` (never fail-open `""`!)
+    // Exact 128B clean repo & 64B clean commit succeed; 129B / 147B padded repo & 65B padded commit fail closed with `capacity`!
+    repo_128 := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"                                                                                                                  org/clean-repo\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}";
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], repo_128, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.ok;
+    repo_147_bench := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"                                                                                               https://github.com/harbor-framework/terminal-bench.git\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}";
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], repo_147_bench, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    com_64 := "{\"schema_version\":\"ATIF-v2.0\",\"commit\":\"                        abcdef0123456789abcdef0123456789abcdef01\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}";
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], com_64, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.ok;
+    com_65_bench := "{\"schema_version\":\"ATIF-v2.0\",\"commit\":\"                         4070d6cef56a7d20cb5dc98d5e10ada88a6b9440\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}";
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], com_65_bench, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"repo\":[\"harbor-framework/terminal-bench\"],\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"commit\":123,\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":2,\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":true,\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"cwd\":[],\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"exit_code\":0}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\",\"tool_out\":null}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"01234567890123456789012345678901234567890123456789012345678901234\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"01234567890123456789012345678901234567890123456789012345678901234\",\"turns\":[{\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"01234567890123456789012345678901234567890123456789012345678901234\"}]}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"exit_code\":\"0\",\"tool_out\":\"01234567890123456789012345678901234567890123456789012345678901234\"}]}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":1}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"01234567890123456789012345678901234567890123456789012345678901234\"}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":1,\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\",\"verify_diag\":true}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\",\"verify_diag\":\"01234567890123456789012345678901234567890123456789012345678901234\"}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
 }

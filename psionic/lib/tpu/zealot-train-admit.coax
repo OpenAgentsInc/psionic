@@ -161,6 +161,7 @@ tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
     if c.max_loops < 1 || c.max_loops > 2 { return false; }
     if c.loop_start_layer < 0 || c.loop_end_layer <= c.loop_start_layer || c.loop_end_layer > 64 { return false; }
     if c.max_loops > 1 && c.loop_end_layer > c.n_layers { return false; }
+    if c.enable_engram_layer2 && c.max_loops > 1 && c.loop_start_layer < 3 { return false; }
     return true;
 }
 
@@ -1198,4 +1199,14 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     c_bad_lp = TpuZealotTrainCfg.{n_layers = 8, loop_start_layer = 6, loop_end_layer = 10, max_loops = 2}; #assert !tpu_zealot_cfg_valid(c_bad_lp);
     #assert tpu_zealot_effective_layers(c_mf, 0) == 0 && tpu_zealot_effective_layers(c_mf, 3) == 0;
     #assert tpu_zealot_effective_layers(cfg_dense, 2) == 0;
+
+    // Gate 2 regression (ZP-06 + ZP-07): Layer-2 Engram strictly precedes recurrent loop (`loop_start_layer >= 3` when `enable_engram_layer2 && max_loops > 1`)
+    c_eng_l3 := TpuZealotTrainCfg.{n_layers = 8, enable_engram_layer2 = true, loop_start_layer = 3, loop_end_layer = 5, max_loops = 2};
+    #assert tpu_zealot_cfg_valid(c_eng_l3) && tpu_zealot_effective_layers(c_eng_l3, 2) == 10;
+    c_eng_k1_l2 := TpuZealotTrainCfg.{n_layers = 8, enable_engram_layer2 = true, loop_start_layer = 2, loop_end_layer = 5, max_loops = 1};
+    #assert tpu_zealot_cfg_valid(c_eng_k1_l2) && tpu_zealot_effective_layers(c_eng_k1_l2, 1) == 8;
+    for bad_ls: 0..<3 {
+        c_eng_bad_ls := TpuZealotTrainCfg.{n_layers = 8, enable_engram_layer2 = true, loop_start_layer = bad_ls, loop_end_layer = 5, max_loops = 2};
+        #assert !tpu_zealot_cfg_valid(c_eng_bad_ls) && tpu_zealot_effective_layers(c_eng_bad_ls, 2) == 0;
+    }
 }
