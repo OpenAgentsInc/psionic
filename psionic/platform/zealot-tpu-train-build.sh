@@ -23,9 +23,20 @@ if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_D
     > "$OUT_DIR/zealot-train-coax.c"
 fi
 
+if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_DIR/engram-cartridge-coax.c" ] || [ ! -s "$OUT_DIR/engram-cartridge-coax.notes.jsonl" ]; then
+  echo "[build] Emitting C + header from engram-cartridge.coax..."
+  psionic_coax_emit "$OUT_DIR/engram-cartridge-coax.notes.jsonl" "$COAX_BIN" c "$REPO_ROOT/psionic/lib/engram-cartridge.coax" \
+    --pkg "coax=$COAX_LIB" \
+    --run-steps 250000000 \
+    --release --library \
+    --header "$OUT_DIR/engram-cartridge-coax.h" \
+    > "$OUT_DIR/engram-cartridge-coax.c"
+fi
+
 if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_BIN.trust.json" ]; then
   psionic_coax_trust "$OUT_BIN.trust.json" "$COAX_BIN" --pkg "coax=$COAX_LIB" --library -- \
     "$REPO_ROOT/psionic/lib/fast-encoder.coax" \
+    "$REPO_ROOT/psionic/lib/engram-cartridge.coax" \
     "$REPO_ROOT/psionic/lib/zealot-bpe.coax" \
     "$REPO_ROOT/psionic/lib/post-train/contaminate.coax" \
     "$REPO_ROOT/psionic/lib/post-train/pack-doc.coax" \
@@ -34,7 +45,8 @@ if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_B
     "$REPO_ROOT/psionic/lib/tpu/zealot-train-graph.coax" \
     "$REPO_ROOT/psionic/lib/tpu/zealot-distill-graph.coax" \
     "$REPO_ROOT/psionic/lib/tpu/zealot-cartridge-admit.coax" \
-    "$REPO_ROOT/psionic/lib/tpu/zealot-cartridge-graph.coax"
+    "$REPO_ROOT/psionic/lib/tpu/zealot-cartridge-graph.coax" \
+    "$REPO_ROOT/psionic/tools/zealot-pack-sources.coax"
 fi
 
 if [ "${EMIT_ONLY:-0}" = "1" ]; then
@@ -59,6 +71,7 @@ fi
 
 echo "[build] Compiling Coax #authority bundle + C11 PJRT host..."
 "$CC" -O3 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$OUT_DIR/zealot-train-coax.c" -o "$OUT_DIR/zealot-train-coax.o"
+"$CC" -O3 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$OUT_DIR/engram-cartridge-coax.c" -o "$OUT_DIR/engram-cartridge-coax.o"
 "$CC" -O2 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/tpu-host.c" -o "$OUT_DIR/tpu-host.o"
 "$CC" -O2 -std=c11 -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/tpu-gcs-peer.c" -o "$OUT_DIR/tpu-gcs-peer.o"
 
@@ -67,6 +80,7 @@ echo "[build] Linking $OUT_BIN..."
   -I"$OUT_DIR" -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/zealot-tpu-train.cc" \
   "$OUT_DIR/zealot-train-coax.o" \
+  "$OUT_DIR/engram-cartridge-coax.o" \
   "$OUT_DIR/tpu-host.o" \
   "$OUT_DIR/tpu-gcs-peer.o" \
   "${COMPAT_OBJS[@]}" \

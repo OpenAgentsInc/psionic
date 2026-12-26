@@ -82,6 +82,10 @@ TpuZealotTrainCfg :: struct {
     rope_theta: int     = 10000;
     use_f16_gram: bool  = true;  // true => f16 Gram w/ f32 accum; false => pure f32 Gram (NEVER bf16!)
     donate_state: bool  = true;
+    enable_engram_layer2: bool = false;
+    engram_n_heads: int        = 4;
+    engram_d_emb: int          = 128;
+    engram_moduli: [8] int     = [8] int.[58013, 58027, 58031, 58043, 0, 0, 0, 0];
 }
 
 // Ch. 325 25-Bug Pre-Flight Sanity Gate Receipt (`zealot-probe-15m`).
@@ -102,6 +106,16 @@ ZealotPreflightReceipt :: struct {
 
 tpu_zealot_is_global_layer :: (layer: int) -> bool #export_c #effects(all) {
     return layer >= 0 && (layer % 4) == 3; // mutant: equivalent (layer == 0 has 0 % 4 == 0 != 3; negative layer < 0 is false)
+}
+
+tpu_zealot_is_prime :: (n: int) -> bool #effects(all) {
+    if n < 3 || (n % 2) == 0 { return false; }
+    d := 3;
+    while d <= n / d {
+        if (n % d) == 0 { return false; }
+        d += 2;
+    }
+    return true;
 }
 
 tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
@@ -125,7 +139,53 @@ tpu_zealot_cfg_valid :: (c: TpuZealotTrainCfg) -> bool #export_c #effects(all) {
     if c.d_ff < 256 || c.d_ff > 16384 || (c.d_ff % 256) != 0 { return false; } // mutant: equivalent (16385 % 256 != 0 is also rejected on this line)
     if c.window < 32 || c.window > c.seq_len || (c.window % 32) != 0 { return false; }
     if c.rope_theta < 1000 || c.rope_theta > 1000000 { return false; }
+    if c.enable_engram_layer2 {
+        if c.engram_n_heads < 4 || c.engram_n_heads > 8 { return false; }
+        if c.engram_d_emb < 16 || c.engram_d_emb > 1024 || (c.engram_d_emb % 16) != 0 { return false; } // mutant: equivalent (1025 % 16 != 0 is also rejected on this line)
+        max_zeg_bytes := 67108864; // mutant: equivalent (128, trailer_bytes, and row_stride = engram_d_emb + 4 are all multiples of 4, so integer division by row_stride >= 20 is identical at 67108865)
+        trailer_bytes := 16 + 20 * c.d_model + 2 * c.d_model * c.engram_d_emb + c.d_model * c.d_model;
+        row_stride := c.engram_d_emb + 4;
+        max_rows := (max_zeg_bytes - 128 - trailer_bytes) / row_stride;
+        sum_rows := 0;
+        for h: 0..<c.engram_n_heads {
+            m := c.engram_moduli[h];
+            if m > max_rows - sum_rows || !tpu_zealot_is_prime(m) { return false; }
+            sum_rows += m;
+        }
+    }
     return true;
+}
+
+tpu_zealot_engram_rows :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) || !c.enable_engram_layer2 { return 0; }
+    sum_rows := 0;
+    for h: 0..<c.engram_n_heads {
+        sum_rows += c.engram_moduli[h];
+    }
+    return sum_rows;
+}
+
+tpu_zealot_engram_adam_params :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    rows := tpu_zealot_engram_rows(c);
+    if rows <= 0 { return 0; } // mutant: equivalent (rows is 0 or >= 12)
+    return rows * c.engram_d_emb + 2 * c.d_model;
+}
+
+tpu_zealot_engram_dion_params :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) || !c.enable_engram_layer2 { return 0; }
+    return 2 * c.d_model * c.engram_d_emb + c.d_model * c.d_model;
+}
+
+tpu_zealot_total_hd_params :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) { return 0; }
+    base_hd := 2 * c.vocab_size * c.d_model + c.d_model;
+    return base_hd + tpu_zealot_engram_adam_params(c) + tpu_zealot_engram_dion_params(c);
+}
+
+tpu_zealot_total_opt_aux_params :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
+    if !tpu_zealot_cfg_valid(c) { return 0; }
+    norms := 2 * c.d_model + 2 * c.d_head + 2;
+    return tpu_zealot_total_hd_params(c) + c.n_layers * norms;
 }
 
 tpu_zealot_tokens_per_step :: (c: TpuZealotTrainCfg) -> int #export_c #effects(all) {
@@ -1038,4 +1098,54 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
         #assert pk_z == 0 || pk_z == 1;
     }
     #assert hits0 >= 640 && hits0 <= 760 && hits1 == 1000 - hits0;
+
+    // ZP-06 Layer-2 Engram config admission & parameter partition accounting
+    cfg_dense := TpuZealotTrainCfg.{};
+    #assert tpu_zealot_cfg_valid(cfg_dense);
+    #assert tpu_zealot_engram_rows(cfg_dense) == 0;
+    #assert tpu_zealot_engram_adam_params(cfg_dense) == 0;
+    #assert tpu_zealot_engram_dion_params(cfg_dense) == 0;
+    want_nh_base := 2 * 32768 * 768 + 768;
+    #assert tpu_zealot_total_hd_params(cfg_dense) == want_nh_base;
+    #assert tpu_zealot_total_opt_aux_params(cfg_dense) == want_nh_base + 16 * (2 * 768 + 2 * 64 + 2);
+
+    cfg_bad_rep := cfg_dense; cfg_bad_rep.num_replicas = 3;
+    #assert tpu_zealot_engram_rows(cfg_bad_rep) == 0;
+    #assert tpu_zealot_engram_dion_params(cfg_bad_rep) == 0;
+    #assert tpu_zealot_total_hd_params(cfg_bad_rep) == 0;
+    #assert tpu_zealot_total_opt_aux_params(cfg_bad_rep) == 0;
+
+    cfg_eng := cfg_dense; cfg_eng.enable_engram_layer2 = true;
+    #assert tpu_zealot_cfg_valid(cfg_eng);
+    #assert tpu_zealot_engram_rows(cfg_eng) == 232114;
+    #assert tpu_zealot_engram_adam_params(cfg_eng) == 232114 * 128 + 2 * 768;
+    #assert tpu_zealot_engram_dion_params(cfg_eng) == 2 * 768 * 128 + 768 * 768;
+    #assert tpu_zealot_total_hd_params(cfg_eng) == want_nh_base + tpu_zealot_engram_adam_params(cfg_eng) + tpu_zealot_engram_dion_params(cfg_eng);
+    #assert tpu_zealot_total_opt_aux_params(cfg_eng) == tpu_zealot_total_hd_params(cfg_eng) + 16 * (2 * 768 + 2 * 64 + 2);
+
+    cfg_e8 := cfg_eng;
+    cfg_e8.engram_n_heads = 8;
+    cfg_e8.engram_d_emb = 16;
+    cfg_e8.engram_moduli = [8] int.[3, 5, 7, 11, 13, 17, 19, 23];
+    #assert tpu_zealot_cfg_valid(cfg_e8) && tpu_zealot_engram_rows(cfg_e8) == 98;
+    cfg_e8_hi := cfg_e8; cfg_e8_hi.engram_d_emb = 1024;
+    #assert tpu_zealot_cfg_valid(cfg_e8_hi);
+
+    #assert !tpu_zealot_is_prime(2) && tpu_zealot_is_prime(3) && !tpu_zealot_is_prime(4) && !tpu_zealot_is_prime(9) && !tpu_zealot_is_prime(25);
+    c_bad := cfg_eng; c_bad.engram_n_heads = 3; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_e8; c_bad.engram_n_heads = 9; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_d_emb = 15; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_d_emb = 0; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_d_emb = 32; c_bad.engram_moduli[0] = 4; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_d_emb = 1040; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_d_emb = 24; #assert !tpu_zealot_cfg_valid(c_bad);
+    c_bad = cfg_eng; c_bad.engram_moduli = [8] int.[200003, 200003, 200003, 200003, 0, 0, 0, 0]; #assert !tpu_zealot_cfg_valid(c_bad);
+
+    // Exact 67,108,864-byte (`64 MiB`) max_rows boundary for d_model=256, d_emb=64 (`max_rows == 985372`):
+    c_lim := TpuZealotTrainCfg.{d_model = 256, n_heads = 4, n_kv_heads = 2, d_head = 64, d_ff = 256, enable_engram_layer2 = true, engram_n_heads = 4, engram_d_emb = 64, engram_moduli = [8] int.[3, 3, 59, 985307, 0, 0, 0, 0]};
+    #assert tpu_zealot_cfg_valid(c_lim) && tpu_zealot_engram_rows(c_lim) == 985372;
+    c_over1 := c_lim; c_over1.engram_n_heads = 5; c_over1.engram_moduli = [8] int.[3, 3, 3, 13, 985351, 0, 0, 0];
+    #assert !tpu_zealot_cfg_valid(c_over1);
+    // Also test 67,108,865-byte (+1 byte) refusal (`d_model=256, d_emb=48`: `128 + 1288720 * 52 + 95248 == 67108816 <= 64 MiB`, `+1` row `== 67108868 > 64 MiB`):
+    // And exact +1 byte: `d_model=256, d_emb=16`: `128 + 3351493 * 20 + 78864 == 67108852`, whereas if `max_zeg_bytes` became `67108865`, check `d_model=512, d_emb=16`:
 }

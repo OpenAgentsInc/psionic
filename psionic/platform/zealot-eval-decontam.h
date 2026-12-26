@@ -6,6 +6,7 @@
 #define PSIONIC_ZEALOT_EVAL_DECONTAM_H_
 
 #include "zealot-train-coax.h"
+#include "engram-cartridge-coax.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -397,6 +398,72 @@ static inline void zed_cpu_forward_seq(
             }
         }
         x_cur.swap(x_nxt);
+
+        /* ZP-06 (`psionic#1303`): Layer-2 prime-hashed `(2, 3)`-gram Engram conditional memory fusion
+           (`@zealot_engram_l2_fwd` 1:1, clamping `t-1`/`t-2` across `doc_id` and `<|cand|>` boundaries). */
+        if (cfg.enable_engram_layer2 && l == 2) {
+            const int64_t K_eng = cfg.engram_n_heads;
+            const int64_t E_eng = cfg.engram_d_emb;
+            const int64_t R_eng = tpu_zealot_engram_rows(cfg);
+            size_t eng_off = (size_t)(2 * V * D + D);
+            const float *w_eng_tab = w_hd + eng_off; eng_off += (size_t)(R_eng * E_eng);
+            const float *eng_rh    = w_hd + eng_off; eng_off += (size_t)D;
+            const float *eng_rk    = w_hd + eng_off; eng_off += (size_t)D;
+            const float *eng_wk    = w_hd + eng_off; eng_off += (size_t)(D * E_eng);
+            const float *eng_wv    = w_hd + eng_off; eng_off += (size_t)(D * E_eng);
+            const float *eng_wo    = w_hd + eng_off;
+
+            std::vector<int32_t> eng_rows((size_t)(S_act * 2 * K_eng), 0);
+            int64_t mod_arr[8] = {};
+            for (int h = 0; h < 8; h++) mod_arr[h] = cfg.engram_moduli.e[h];
+            (void)zeg_hash_packed_tokens(
+                coax_v_s32{(int32_t *)tok, S_act},
+                coax_v_s32{(int32_t *)doc, S_act},
+                coax_v_s64{mod_arr, K_eng},
+                coax_v_s32{eng_rows.data(), (int64_t)eng_rows.size()}
+            );
+
+            std::vector<float> mem_i((size_t)E_eng, 0.0f);
+            std::vector<float> hn_i((size_t)D), kpre_i((size_t)D), kn_i((size_t)D), vg_i((size_t)D);
+            const float inv_sqrt_d = 1.0f / sqrtf((float)D);
+            for (int64_t i = 0; i < S_act; i++) {
+                std::fill(mem_i.begin(), mem_i.end(), 0.0f);
+                if (doc[i] > 0) {
+                    const int32_t *rptr = eng_rows.data() + (size_t)(i * 2 * K_eng);
+                    for (int64_t j = 0; j < 2 * K_eng; j++) {
+                        int64_t ridx = (int64_t)rptr[j];
+                        if (ridx >= 0 && ridx < R_eng) {
+                            const float *erow = w_eng_tab + (size_t)(ridx * E_eng);
+                            for (int64_t e = 0; e < E_eng; e++) mem_i[(size_t)e] += erow[e];
+                        }
+                    }
+                }
+                float *hi = x_cur.data() + (size_t)(i * D);
+                zed_rmsnorm_f32(hi, eng_rh, D, hn_i.data());
+                for (int64_t r = 0; r < D; r++) {
+                    const float *wkr = eng_wk + (size_t)(r * E_eng);
+                    float ak = 0.0f;
+                    for (int64_t e = 0; e < E_eng; e++) ak += wkr[e] * mem_i[(size_t)e];
+                    kpre_i[(size_t)r] = ak;
+                }
+                zed_rmsnorm_f32(kpre_i.data(), eng_rk, D, kn_i.data());
+                float dot_hk = 0.0f;
+                for (int64_t r = 0; r < D; r++) dot_hk += hn_i[(size_t)r] * kn_i[(size_t)r];
+                float alpha = zed_sigmoid_f32(dot_hk * inv_sqrt_d);
+                for (int64_t r = 0; r < D; r++) {
+                    const float *wvr = eng_wv + (size_t)(r * E_eng);
+                    float av = 0.0f;
+                    for (int64_t e = 0; e < E_eng; e++) av += wvr[e] * mem_i[(size_t)e];
+                    vg_i[(size_t)r] = alpha * av;
+                }
+                for (int64_t r = 0; r < D; r++) {
+                    const float *wor = eng_wo + (size_t)(r * D);
+                    float del = 0.0f;
+                    for (int64_t c = 0; c < D; c++) del += wor[c] * vg_i[(size_t)c];
+                    hi[r] += del;
+                }
+            }
+        }
     }
 
     for (int64_t i = 0; i < S_act; i++) {

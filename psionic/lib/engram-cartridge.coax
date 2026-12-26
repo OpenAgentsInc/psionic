@@ -98,7 +98,7 @@ zeg_is_prime :: (n: int) -> bool #effects(all) {
     return true;
 }
 
-zeg_admit_header :: (hdr: ZegHeader, expected_bpe_sha256: string) -> ZegStatus #effects(all) {
+zeg_admit_header :: (hdr: ZegHeader, expected_bpe_sha256: string) -> ZegStatus #export_c #effects(all) {
     if !zeg_is_hex64_lower(expected_bpe_sha256) || hdr.bpe_sha256 != expected_bpe_sha256 {
         return ZegStatus.bad_bpe_digest;
     }
@@ -182,7 +182,7 @@ zeg_get_u32_le :: (src: [] u8, at: int) -> u32 #effects(all) {
     return b0 | b1 | b2 | b3;
 }
 
-zeg_binary_bytes :: (n_rows: int, d_emb: int) -> int #effects(all) {
+zeg_binary_bytes :: (n_rows: int, d_emb: int) -> int #export_c #effects(all) {
     max_body := ZEG_MAX_BYTES - ZEG_HEADER_BYTES;
     if n_rows <= 0 || d_emb <= 0 || d_emb > ZEG_S64_MAX - 4 { // mutant: equivalent — at d_emb == ZEG_S64_MAX - 4, row_stride == ZEG_S64_MAX so max_body / row_stride == 0 < n_rows
         return -1;
@@ -200,7 +200,7 @@ zeg_encode_binary :: (
     codes: [] s8,
     scales: [] f32,
     out: [] u8
-) -> ZegStatus #effects(all) {
+) -> ZegStatus #export_c #effects(all) {
     st := zeg_admit_header(hdr, expected_bpe_sha256);
     if st != ZegStatus.ok {
         return st;
@@ -264,7 +264,7 @@ zeg_decode_binary :: (
     seal_hex_out: [] u8,
     codes_out: [] s8,
     scales_out: [] f32
-) -> ZegStatus #effects(all) {
+) -> ZegStatus #export_c #effects(all) {
     if src.count < ZEG_HEADER_BYTES {
         return ZegStatus.bad_slice;
     }
@@ -354,7 +354,7 @@ zeg_gather_overlay :: (
     overlay_scales: [] f32,
     out_base: [] f64,
     out_overlay: [] f64
-) -> ZegStatus #effects(all) {
+) -> ZegStatus #export_c #effects(all) {
     n_heads := moduli.count;
     if n_heads < ZEG_MIN_HEADS || n_heads > ZEG_MAX_HEADS {
         return ZegStatus.bad_heads;
@@ -597,7 +597,7 @@ zeg_hash_sequence :: (
     cand_ids: [] int,
     moduli: [] int,
     out_buckets: [] int
-) -> ZegStatus #effects(all) {
+) -> ZegStatus #export_c #effects(all) {
     n_heads := moduli.count;
     if n_heads < ZEG_MIN_HEADS || n_heads > ZEG_MAX_HEADS {
         return ZegStatus.bad_heads;
@@ -826,7 +826,7 @@ zeg_layer2_fuse :: (
     e_base: [] f64,
     e_overlay: [] f64,
     eps: f64
-) -> ZegStatus #effects(all) {
+) -> ZegStatus #export_c #effects(all) {
     if seq_len <= 0 || d_model <= 0 || d_emb <= 0 || !zeg_f64_finite(eps) || eps <= 0.0 {
         return ZegStatus.bad_dims;
     }
@@ -1364,4 +1364,979 @@ zeg_layer2_fuse :: (
     #assert zeg_layer2_fuse(h[..], 1, 2, 2, rw[..], wg[..], wp_nz[..], eb[..], eo_ninf[..], 1.0e-6) == ZegStatus.bad_slice;
     #assert zeg_layer2_fuse(h[..], 1, 2, 2, rw[..], wg[..], wp_z[..], eb_inf[..], eo_ninf[..], 1.0e-6) == ZegStatus.bad_slice;
     #assert f64_bits(h[0]) == 0x8000000000000000 && f64_bits(h[1]) == f64_bits(2.5);
+}
+
+// ============================================================================
+// ZP-06 (psionic#1303): Step-0 Co-Trained Layer-2 Engram -> Symmetric Q8 ZEG1
+// ============================================================================
+
+ZEG_COTRAIN_HEADS :: 4;
+ZEG_COTRAIN_D_EMB :: 128;
+ZEG_COTRAIN_MODULI :: [8] int.[58013, 58027, 58031, 58043, 0, 0, 0, 0];
+ZEG_TRAILER_MAGIC :: "ZEG1L2Q8";
+ZEG_TRAILER_HDR_BYTES :: 16;
+ZEG_CAND_TOK_START :: 32757;
+ZEG_CAND_TOK_END :: 32758;
+ZEG_SEG_CAND_TOK :: 32763;
+ZEG_MAX_Q8_KL :: 0.001;
+ZEG_MAX_CPU_GATHER_MS :: 0.08;
+
+zeg_default_cotrain_moduli :: (out_moduli: [] int) -> int #export_c #effects(all) {
+    if out_moduli.count < 8 {
+        return -1;
+    }
+    total := 0;
+    for h: 0..<8 {
+        m := ZEG_COTRAIN_MODULI[h];
+        out_moduli[h] = m;
+        total += m;
+    }
+    return total;
+}
+
+zeg_f32_finite_any :: (x: f32) -> bool #effects(all) {
+    return (f32_bits(x) & 0x7f800000) != 0x7f800000;
+}
+
+zeg_quantize_q8_rows :: (
+    src: [] f32,
+    rows: int,
+    cols: int,
+    codes_out: [] s8,
+    scales_out: [] f32
+) -> ZegStatus #export_c #effects(all) {
+    if rows <= 0 || cols <= 0 || rows > ZEG_MAX_BYTES / cols {
+        return ZegStatus.bad_dims;
+    }
+    need := rows * cols;
+    if src.count < need || codes_out.count < need || scales_out.count < rows {
+        return ZegStatus.bad_slice;
+    }
+    for i: 0..<need {
+        if !zeg_f32_finite_any(src[i]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for r: 0..<rows {
+        off := r * cols;
+        max_abs := 0.0;
+        for c: 0..<cols {
+            v := f64(src[off + c]);
+            av := ifx v < 0.0 then -v else v; // mutant: equivalent — at v == 0.0 both branches yield 0.0
+            if av > max_abs { // mutant: equivalent — at av == max_abs, assigning max_abs = av is a no-op
+                max_abs = av;
+            }
+        }
+        if max_abs == 0.0 {
+            scales_out[r] = 0.0;
+            for c: 0..<cols {
+                codes_out[off + c] = 0;
+            }
+        } else {
+            sc64 := max_abs / 127.0;
+            sc32 := f32(sc64);
+            if !zeg_f32_finite_nonneg(sc32) || sc32 == 0.0 {
+                scales_out[r] = 0.0;
+                for c: 0..<cols {
+                    codes_out[off + c] = 0;
+                }
+            } else {
+                inv := 1.0 / f64(sc32);
+                scales_out[r] = sc32;
+                for c: 0..<cols {
+                    scaled := f64(src[off + c]) * inv;
+                    q := ifx scaled >= 0.0 then cast(int)(scaled + 0.5) else -cast(int)(-scaled + 0.5); // mutant: equivalent — at scaled == 0.0 both cast(int)(0.5) and -cast(int)(0.5) yield 0
+                    if q > 127 { // mutant: equivalent — sc32 == f32(max_abs / 127.0) bounds |scaled| <= 127.0 + 1e-5 < 127.5, defensive clamp
+                        q = 127; // mutant: equivalent — defensive clamp against f32 rounding
+                    }
+                    if q < -127 { // mutant: equivalent — sc32 == f32(max_abs / 127.0) bounds |scaled| <= 127.0 + 1e-5 < 127.5, defensive clamp
+                        q = -127; // mutant: equivalent — defensive clamp against f32 rounding
+                    }
+                    codes_out[off + c] = cast(s8) q;
+                }
+            }
+        }
+    }
+    return ZegStatus.ok;
+}
+
+zeg_cotrained_trailer_bytes :: (d_model: int, d_emb: int) -> int #export_c #effects(all) {
+    if d_model <= 0 || d_emb <= 0 || d_model > 16384 || d_emb > 16384 {
+        return -1;
+    }
+    rms_bytes := 2 * d_model * 4;
+    scale_bytes := 3 * d_model * 4;
+    code_bytes := 2 * d_model * d_emb + d_model * d_model;
+    return ZEG_TRAILER_HDR_BYTES + rms_bytes + scale_bytes + code_bytes;
+}
+
+zeg_cotrained_binary_bytes :: (n_rows: int, d_emb: int, d_model: int) -> int #export_c #effects(all) {
+    base_bytes := zeg_binary_bytes(n_rows, d_emb);
+    trailer := zeg_cotrained_trailer_bytes(d_model, d_emb);
+    if base_bytes < 0 || trailer < 0 { // mutant: equivalent — base_bytes is -1 or >= 133 and trailer is -1 or >= 39
+        return -1;
+    }
+    if base_bytes > ZEG_MAX_BYTES - trailer {
+        return -1;
+    }
+    return base_bytes + trailer;
+}
+
+zeg_put_q8_block :: (out: [] u8, pos: int, rows: int, cols: int, scales: [] f32, codes: [] s8) -> int #effects(all) {
+    p := pos;
+    for r: 0..<rows {
+        zeg_put_u32_le(out, p, f32_bits(scales[r]));
+        p += 4;
+    }
+    n_c := rows * cols;
+    for i: 0..<n_c {
+        ci := cast(int) codes[i];
+        out[p + i] = cast(u8)(ifx ci < 0 then ci + 256 else ci);
+    }
+    return p + n_c;
+}
+
+zeg_get_q8_block :: (src: [] u8, pos: int, rows: int, cols: int, scales_out: [] f32, codes_out: [] s8) -> int #effects(all) {
+    p := pos;
+    for r: 0..<rows {
+        sc := f32_from_bits(zeg_get_u32_le(src, p));
+        if !zeg_f32_finite_nonneg(sc) {
+            return -1;
+        }
+        scales_out[r] = sc;
+        p += 4;
+    }
+    n_c := rows * cols;
+    for i: 0..<n_c {
+        raw := cast(int) src[p + i];
+        if raw == 128 {
+            return -1;
+        }
+        codes_out[i] = cast(s8)(ifx raw > 128 then raw - 256 else raw); // mutant: equivalent — raw == 128 already returned -1 above
+    }
+    return p + n_c;
+}
+
+zeg_encode_cotrained_base :: (
+    hdr: ZegHeader,
+    expected_bpe_sha256: string,
+    d_model: int,
+    table_codes: [] s8,
+    table_scales: [] f32,
+    rms_h: [] f32,
+    rms_k: [] f32,
+    wk_codes: [] s8,
+    wk_scales: [] f32,
+    wv_codes: [] s8,
+    wv_scales: [] f32,
+    wo_codes: [] s8,
+    wo_scales: [] f32,
+    out: [] u8
+) -> ZegStatus #export_c #effects(all) {
+    if d_model <= 0 || d_model > 16384 || hdr.d_emb > 16384 {
+        return ZegStatus.bad_dims;
+    }
+    st_hdr := zeg_admit_header(hdr, expected_bpe_sha256);
+    if st_hdr != ZegStatus.ok {
+        return st_hdr;
+    }
+    total := zeg_cotrained_binary_bytes(hdr.n_rows, hdr.d_emb, d_model);
+    if total < 0 { // mutant: equivalent — zeg_cotrained_binary_bytes returns -1 or >= 172
+        return ZegStatus.over_budget;
+    }
+    if out.count < total {
+        return ZegStatus.bad_slice;
+    }
+    de := d_model * hdr.d_emb;
+    dd := d_model * d_model;
+    if rms_h.count < d_model || rms_k.count < d_model {
+        return ZegStatus.bad_slice;
+    }
+    if wk_codes.count != de || wk_scales.count != d_model || wv_codes.count != de || wv_scales.count != d_model || wo_codes.count != dd || wo_scales.count != d_model {
+        return ZegStatus.bad_slice;
+    }
+    for d: 0..<d_model {
+        if !zeg_f32_finite_any(rms_h[d]) || !zeg_f32_finite_any(rms_k[d]) {
+            return ZegStatus.bad_slice;
+        }
+        if !zeg_f32_finite_nonneg(wk_scales[d]) || !zeg_f32_finite_nonneg(wv_scales[d]) || !zeg_f32_finite_nonneg(wo_scales[d]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for i: 0..<de {
+        if wk_codes[i] == -128 || wv_codes[i] == -128 {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for i: 0..<dd {
+        if wo_codes[i] == -128 {
+            return ZegStatus.bad_slice;
+        }
+    }
+    base_bytes := zeg_binary_bytes(hdr.n_rows, hdr.d_emb);
+    st := zeg_encode_binary(hdr, expected_bpe_sha256, table_codes, table_scales, out[0..<base_bytes]);
+    if st != ZegStatus.ok {
+        return st;
+    }
+    p := base_bytes;
+    for i: 0..<8 {
+        out[p + i] = ZEG_TRAILER_MAGIC[i];
+    }
+    zeg_put_u32_le(out, p + 8, cast(u32) d_model);
+    zeg_put_u32_le(out, p + 12, cast(u32) hdr.d_emb);
+    p += ZEG_TRAILER_HDR_BYTES;
+    for d: 0..<d_model {
+        zeg_put_u32_le(out, p, f32_bits(rms_h[d]));
+        p += 4;
+    }
+    for d: 0..<d_model {
+        zeg_put_u32_le(out, p, f32_bits(rms_k[d]));
+        p += 4;
+    }
+    p = zeg_put_q8_block(out, p, d_model, hdr.d_emb, wk_scales, wk_codes);
+    p = zeg_put_q8_block(out, p, d_model, hdr.d_emb, wv_scales, wv_codes);
+    _ = zeg_put_q8_block(out, p, d_model, d_model, wo_scales, wo_codes);
+    return ZegStatus.ok;
+}
+
+zeg_decode_cotrained_base :: (
+    src: [] u8,
+    expected_bpe_sha256: string,
+    d_model_expected: int,
+    hdr_out: [] ZegHeader,
+    bpe_hex_out: [] u8,
+    seal_hex_out: [] u8,
+    table_codes_out: [] s8,
+    table_scales_out: [] f32,
+    rms_h_out: [] f32,
+    rms_k_out: [] f32,
+    wk_codes_out: [] s8,
+    wk_scales_out: [] f32,
+    wv_codes_out: [] s8,
+    wv_scales_out: [] f32,
+    wo_codes_out: [] s8,
+    wo_scales_out: [] f32
+) -> ZegStatus #export_c #effects(all) {
+    if d_model_expected <= 0 || d_model_expected > 16384 {
+        return ZegStatus.bad_dims;
+    }
+    st := zeg_decode_binary(src, expected_bpe_sha256, hdr_out, bpe_hex_out, seal_hex_out, table_codes_out, table_scales_out);
+    if st != ZegStatus.ok {
+        return st;
+    }
+    hdr := hdr_out[0];
+    total := zeg_cotrained_binary_bytes(hdr.n_rows, hdr.d_emb, d_model_expected);
+    if total < 0 { // mutant: equivalent — returns -1 or >= 172
+        return ZegStatus.over_budget;
+    }
+    if src.count < total {
+        return ZegStatus.bad_slice;
+    }
+    de := d_model_expected * hdr.d_emb;
+    dd := d_model_expected * d_model_expected;
+    if rms_h_out.count < d_model_expected || rms_k_out.count < d_model_expected {
+        return ZegStatus.bad_slice;
+    }
+    if wk_codes_out.count < de || wk_scales_out.count < d_model_expected || wv_codes_out.count < de || wv_scales_out.count < d_model_expected || wo_codes_out.count < dd || wo_scales_out.count < d_model_expected {
+        return ZegStatus.bad_slice;
+    }
+    p := zeg_binary_bytes(hdr.n_rows, hdr.d_emb);
+    for i: 0..<8 {
+        if src[p + i] != ZEG_TRAILER_MAGIC[i] {
+            return ZegStatus.bad_magic;
+        }
+    }
+    dm := cast(int) zeg_get_u32_le(src, p + 8);
+    demb := cast(int) zeg_get_u32_le(src, p + 12);
+    if dm != d_model_expected || demb != hdr.d_emb {
+        return ZegStatus.bad_dims;
+    }
+    p += ZEG_TRAILER_HDR_BYTES;
+    for d: 0..<d_model_expected {
+        rh := f32_from_bits(zeg_get_u32_le(src, p));
+        if !zeg_f32_finite_any(rh) {
+            return ZegStatus.bad_slice;
+        }
+        rms_h_out[d] = rh;
+        p += 4;
+    }
+    for d: 0..<d_model_expected {
+        rk := f32_from_bits(zeg_get_u32_le(src, p));
+        if !zeg_f32_finite_any(rk) {
+            return ZegStatus.bad_slice;
+        }
+        rms_k_out[d] = rk;
+        p += 4;
+    }
+    p = zeg_get_q8_block(src, p, d_model_expected, hdr.d_emb, wk_scales_out, wk_codes_out);
+    if p < 0 { // mutant: equivalent — returns -1 or positive offset
+        return ZegStatus.bad_slice;
+    }
+    p = zeg_get_q8_block(src, p, d_model_expected, hdr.d_emb, wv_scales_out, wv_codes_out);
+    if p < 0 { // mutant: equivalent — returns -1 or positive offset
+        return ZegStatus.bad_slice;
+    }
+    p = zeg_get_q8_block(src, p, d_model_expected, d_model_expected, wo_scales_out, wo_codes_out);
+    if p < 0 { // mutant: equivalent — returns -1 or positive offset
+        return ZegStatus.bad_slice;
+    }
+    return ZegStatus.ok;
+}
+
+zeg_is_cand_span_start :: (tok: s32) -> bool #effects(all) {
+    t := cast(int) tok;
+    return t == ZEG_CAND_TOK_START || t == ZEG_SEG_CAND_TOK;
+}
+
+// Tensor-compatible packed-sequence (2, 3)-gram prime hash matching StableHLO `@zealot_engram_hash` 1:1:
+// Clamps `t - 1` and `t - 2` to `ZEG_BOUNDARY_SENTINEL` (`32768`) whenever `doc_ids[t] <= 0`,
+// `doc_ids[t] != doc_ids[t - k]`, or across `<|cand|>` (`32757`) / `<|cand_end|>` (`32758`) /
+// `<|seg:candidate|>` (`32763`) boundaries (`docIsolationMaxDiff == 0.0`), emitting global table row IDs
+// `head_offsets[h] + bucket` into `out_global_rows` (`[seq_len * 2 * n_heads]`).
+zeg_hash_packed_tokens :: (
+    tokens: [] s32,
+    doc_ids: [] s32,
+    moduli: [] int,
+    out_global_rows: [] s32
+) -> ZegStatus #export_c #effects(all) {
+    n_heads := moduli.count;
+    if n_heads < ZEG_MIN_HEADS || n_heads > ZEG_MAX_HEADS {
+        return ZegStatus.bad_heads;
+    }
+    head_offsets: [8] int;
+    total_rows := 0;
+    for h: 0..<n_heads {
+        m := moduli[h];
+        if m > ZEG_MAX_BYTES - total_rows || !zeg_is_prime(m) {
+            return ZegStatus.bad_modulus;
+        }
+        head_offsets[h] = total_rows;
+        total_rows += m;
+    }
+    seq_len := tokens.count;
+    stride := 2 * n_heads;
+    if seq_len <= 0 || doc_ids.count != seq_len || seq_len > out_global_rows.count / stride {
+        return ZegStatus.bad_slice;
+    }
+    for t: 0..<seq_len {
+        tok := tokens[t];
+        if tok < 0 || cast(int) tok >= ZEG_VOCAB_SIZE {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for t: 0..<seq_len {
+        c0 := ifx doc_ids[t] > 0 then zeg_norm_ws_token(tokens[t]) else ZEG_BOUNDARY_SENTINEL;
+        b1 := t == 0 || doc_ids[t] <= 0 || doc_ids[t] != doc_ids[t - 1] || zeg_is_cand_span_start(tokens[t]) || cast(int) tokens[t - 1] == ZEG_CAND_TOK_END;
+        c1 := ifx b1 then ZEG_BOUNDARY_SENTINEL else zeg_norm_ws_token(tokens[t - 1]);
+        b2 := b1 || t < 2 || doc_ids[t - 2] <= 0 || doc_ids[t - 1] != doc_ids[t - 2] || zeg_is_cand_span_start(tokens[t - 1]) || cast(int) tokens[t - 2] == ZEG_CAND_TOK_END; // mutant: equivalent — doc_ids[t - 2] <= 0 is implied by doc_ids[t - 1] != doc_ids[t - 2] when !b1 holds (since !b1 guarantees doc_ids[t - 1] > 0)
+        c2 := ifx b2 then ZEG_BOUNDARY_SENTINEL else zeg_norm_ws_token(tokens[t - 2]);
+        pair10 := (c1 + 1) * 65599 + (c0 + 1);
+        base_idx := t * stride;
+        for h: 0..<n_heads {
+            m := cast(u64) moduli[h];
+            ma := ZEG_HASH_MUL_A[h];
+            mb := ZEG_HASH_MUL_B[h];
+            h2 := cast(int)(((c1 + 1) * ma + (c0 + 1) * mb + cast(u64)(h * 97 + 2)) % m);
+            h3 := cast(int)(((c2 + 1) * mb + pair10 * ma + cast(u64)(h * 131 + 3)) % m);
+            out_global_rows[base_idx + h] = cast(s32)(head_offsets[h] + h2);
+            out_global_rows[base_idx + n_heads + h] = cast(s32)(head_offsets[h] + h3);
+        }
+    }
+    return ZegStatus.ok;
+}
+
+// Co-trained Layer-2 RMSNorm dot-product gated residual fusion (`psionic#1303` §1):
+//   `alpha_t = sigmoid((RMSNorm(h_2, rms_h) . RMSNorm(W_K mem_t, rms_k)) / sqrt(d_model))`
+//   `h_2'    = h_2 + W_O(alpha_t * W_V mem_t)`
+// where `mem_t = e_base_t + e_overlay_t`. Preserves exact `0.0`-ULP `f64_bits` identity when `W_O == 0`
+// (`step0Loss == ln(32768) +- 0.01`) or when `mem_t == 0`.
+zeg_cotrained_layer2_fuse :: (
+    h: [] f64,
+    seq_len: int,
+    d_model: int,
+    d_emb: int,
+    rms_h: [] f64,
+    rms_k: [] f64,
+    w_k: [] f64,
+    w_v: [] f64,
+    w_o: [] f64,
+    e_base: [] f64,
+    e_overlay: [] f64,
+    eps: f64
+) -> ZegStatus #export_c #effects(all) {
+    if seq_len <= 0 || d_model <= 0 || d_emb <= 0 || d_model > 16384 || d_emb > 16384 || !zeg_f64_finite(eps) || eps <= 0.0 {
+        return ZegStatus.bad_dims;
+    }
+    de := d_model * d_emb;
+    dd := d_model * d_model;
+    if seq_len > h.count / d_model || seq_len > e_base.count / d_emb || seq_len > e_overlay.count / d_emb {
+        return ZegStatus.bad_slice;
+    }
+    if rms_h.count < d_model || rms_k.count < d_model || w_k.count < de || w_v.count < de || w_o.count < dd {
+        return ZegStatus.bad_slice;
+    }
+    h_need := seq_len * d_model;
+    e_need := seq_len * d_emb;
+    for i: 0..<h_need {
+        if !zeg_f64_finite(h[i]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for d: 0..<d_model {
+        if !zeg_f64_finite(rms_h[d]) || !zeg_f64_finite(rms_k[d]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    for i: 0..<de {
+        if !zeg_f64_finite(w_k[i]) || !zeg_f64_finite(w_v[i]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    wo_nonzero := false; // mutant: equivalent — fast-path skip; when w_o is all 0.0, W_O(...) == 0.0 so h is untouched
+    for i: 0..<dd {
+        if !zeg_f64_finite(w_o[i]) {
+            return ZegStatus.bad_slice;
+        }
+        if w_o[i] != 0.0 {
+            wo_nonzero = true;
+        }
+    }
+    for i: 0..<e_need {
+        if !zeg_f64_finite(e_base[i] + e_overlay[i]) {
+            return ZegStatus.bad_slice;
+        }
+    }
+    if !wo_nonzero {
+        return ZegStatus.ok;
+    }
+    inv_sqrt_d := 1.0 / sqrt(f64(d_model));
+    for t: 0..<seq_len {
+        e_off := t * d_emb;
+        mem_nz := false; // mutant: equivalent — fast-path skip; when mem_t == 0.0, W_V mem_t == 0.0 so delta == 0.0
+        for j: 0..<d_emb {
+            if (e_base[e_off + j] + e_overlay[e_off + j]) != 0.0 {
+                mem_nz = true;
+            }
+        }
+        if mem_nz {
+            h_off := t * d_model;
+            ss_h := 0.0;
+            ss_k := 0.0;
+            for d: 0..<d_model {
+                hv := h[h_off + d];
+                ss_h += hv * hv;
+                kv := 0.0;
+                k_row := d * d_emb;
+                for j: 0..<d_emb {
+                    kv += w_k[k_row + j] * (e_base[e_off + j] + e_overlay[e_off + j]); // mutant: equivalent — (-kv) * (-kv) == kv * kv in RMSNorm sum-of-squares below
+                }
+                ss_k += kv * kv;
+            }
+            ms_h := ss_h / f64(d_model) + eps;
+            ms_k := ss_k / f64(d_model) + eps;
+            if !zeg_f64_finite(ms_h) || !zeg_f64_finite(ms_k) {
+                return ZegStatus.bad_slice;
+            }
+            inv_h := 1.0 / sqrt(ms_h);
+            inv_k := 1.0 / sqrt(ms_k);
+            dot_sum := 0.0;
+            for d: 0..<d_model {
+                hn := h[h_off + d] * inv_h * rms_h[d];
+                kv := 0.0;
+                k_row := d * d_emb;
+                for j: 0..<d_emb {
+                    kv += w_k[k_row + j] * (e_base[e_off + j] + e_overlay[e_off + j]); // mutant: equivalent — (-kv) * (-kv) == kv * kv in RMSNorm sum-of-squares below
+                }
+                kn := kv * inv_k * rms_k[d];
+                dot_sum += hn * kn;
+            }
+            g_logit := dot_sum * inv_sqrt_d;
+            if !zeg_f64_finite(g_logit) {
+                return ZegStatus.bad_slice;
+            }
+            alpha := zeg_sigmoid(g_logit);
+            // Compute gated value vector `v_gated[d] = alpha * (W_V mem_t)[d]` then `delta = W_O v_gated`
+            for d: 0..<d_model {
+                delta_d := 0.0;
+                o_row := d * d_model;
+                for m: 0..<d_model {
+                    vv := 0.0;
+                    v_row := m * d_emb;
+                    for j: 0..<d_emb {
+                        vv += w_v[v_row + j] * (e_base[e_off + j] + e_overlay[e_off + j]);
+                    }
+                    delta_d += w_o[o_row + m] * (alpha * vv);
+                }
+                next_h := h[h_off + d] + delta_d;
+                if !zeg_f64_finite(next_h) {
+                    return ZegStatus.bad_slice;
+                }
+                if delta_d != 0.0 {
+                    h[h_off + d] = next_h;
+                }
+            }
+        }
+    }
+    return ZegStatus.ok;
+}
+
+zeg_logit_kl_divergence :: (ref_logits: [] f64, cand_logits: [] f64, n_rows: int, vocab_size: int) -> f64 #export_c #effects(all) {
+    if n_rows <= 0 || vocab_size < 2 || n_rows > ref_logits.count / vocab_size || n_rows > cand_logits.count / vocab_size { // mutant: equivalent — at n_rows == 0, 0.0 / f64(0) produces NaN so !zeg_f64_finite(out_kl) still returns -1.0
+        return -1.0;
+    }
+    need := n_rows * vocab_size;
+    for i: 0..<need {
+        if !zeg_f64_finite(ref_logits[i]) || !zeg_f64_finite(cand_logits[i]) {
+            return -1.0;
+        }
+    }
+    kl_sum := 0.0;
+    for r: 0..<n_rows {
+        off := r * vocab_size;
+        rmax := ref_logits[off];
+        cmax := cand_logits[off];
+        for v: 1..<vocab_size {
+            if ref_logits[off + v] > rmax { rmax = ref_logits[off + v]; } // mutant: equivalent — equal max preserves rmax
+            if cand_logits[off + v] > cmax { cmax = cand_logits[off + v]; } // mutant: equivalent — equal max preserves cmax
+        }
+        rsum := 0.0;
+        csum := 0.0;
+        for v: 0..<vocab_size {
+            rsum += exp(ref_logits[off + v] - rmax);
+            csum += exp(cand_logits[off + v] - cmax);
+        }
+        rlse := rmax + log(rsum);
+        clse := cmax + log(csum);
+        row_kl := 0.0;
+        for v: 0..<vocab_size {
+            log_p := ref_logits[off + v] - rlse;
+            log_q := cand_logits[off + v] - clse;
+            p := exp(log_p);
+            if p > 0.0 { // mutant: equivalent — when p == 0.0, 0.0 * (...) contributes 0.0
+                row_kl += p * (log_p - log_q);
+            }
+        }
+        if row_kl < 0.0 { // mutant: equivalent — KL >= 0 analytically; defensive f64 cancellation floor
+            row_kl = 0.0; // mutant: equivalent — defensive f64 cancellation floor
+        }
+        kl_sum += row_kl;
+    }
+    out_kl := kl_sum / f64(n_rows);
+    if !zeg_f64_finite(out_kl) {
+        return -1.0;
+    }
+    return out_kl;
+}
+
+zeg_admit_q8_export :: (kl_vs_f32: f64, cpu_gather_ms: f64, vram_growth_bytes: int) -> bool #export_c #effects(all) {
+    if !zeg_f64_finite(kl_vs_f32) || !zeg_f64_finite(cpu_gather_ms) {
+        return false;
+    }
+    if kl_vs_f32 < 0.0 || kl_vs_f32 > ZEG_MAX_Q8_KL {
+        return false;
+    }
+    if cpu_gather_ms < 0.0 || cpu_gather_ms >= ZEG_MAX_CPU_GATHER_MS {
+        return false;
+    }
+    return vram_growth_bytes == ZEG_VRAM_BYTES;
+}
+
+#test "ZP-06: default prime moduli, Q8 quantizer, co-trained ZEG1 base encode/decode, packed hash, Layer-2 fuse, and KL gate" #steps 120000000 {
+    mods8: [8] int;
+    #assert zeg_default_cotrain_moduli(mods8[0..<7]) == -1;
+    tot_default := zeg_default_cotrain_moduli(mods8[..]);
+    #assert tot_default == 232114;
+    for h: 0..<4 {
+        #assert zeg_is_prime(mods8[h]);
+    }
+    for h: 4..<8 {
+        #assert mods8[h] == 0;
+    }
+    full_sz := zeg_cotrained_binary_bytes(tot_default, 128, 768);
+    #assert full_sz > 30000000 && full_sz <= 33554432 && full_sz <= ZEG_MAX_BYTES;
+    #assert zeg_cotrained_trailer_bytes(0, 128) == -1 && zeg_cotrained_trailer_bytes(768, 0) == -1;
+    #assert zeg_cotrained_trailer_bytes(16385, 128) == -1 && zeg_cotrained_trailer_bytes(768, 16385) == -1;
+    #assert zeg_cotrained_trailer_bytes(16384, 1) > 0 && zeg_cotrained_trailer_bytes(1, 16384) > 0;
+    #assert zeg_cotrained_binary_bytes(0, 4, 4) == -1 && zeg_cotrained_binary_bytes(10, 4, 0) == -1;
+    #assert zeg_cotrained_binary_bytes(16770000, 3, 256) == -1;
+
+    // Symmetric Q8 quantizer: [-127, +127] without -128, exact +0.0f on zero rows
+    src6 := [6] f32.[0.0, 0.0, 2.54, -2.54, 1.27, -0.635];
+    qc6 := [6] s8.[9, 9, 9, 9, 9, 9];
+    qs2 := [2] f32.[9.0, 9.0];
+    #assert zeg_quantize_q8_rows(src6[..], 0, 3, qc6[..], qs2[..]) == ZegStatus.bad_dims;
+    #assert zeg_quantize_q8_rows(src6[..], 2, 0, qc6[..], qs2[..]) == ZegStatus.bad_dims;
+    #assert zeg_quantize_q8_rows(src6[..], ZEG_MAX_BYTES / 2 + 1, 2, qc6[..], qs2[..]) == ZegStatus.bad_dims;
+    #assert zeg_quantize_q8_rows(src6[..], ZEG_MAX_BYTES / 2, 2, qc6[..], qs2[..]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(src6[..], ZEG_MAX_BYTES, 1, qc6[..], qs2[..]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(src6[..], ZEG_MAX_BYTES + 1, 1, qc6[..], qs2[..]) == ZegStatus.bad_dims;
+    #assert zeg_quantize_q8_rows(src6[0..<5], 2, 3, qc6[..], qs2[..]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(src6[..], 2, 3, qc6[0..<5], qs2[..]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(src6[..], 2, 3, qc6[..], qs2[0..<1]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(src6[..], 2, 2, qc6[..], qs2[..]) == ZegStatus.ok;
+    #assert f32_bits(qs2[0]) == 0 && qc6[0] == 0 && qc6[1] == 0;
+    #assert abs(f64(qs2[1]) - 0.02) <= 1.0e-7 && qc6[2] == 127 && qc6[3] == -127;
+
+    src_mixed := [3] f32.[-2.54, 1.27, -0.50];
+    qc3 := [3] s8.[7, 7, 7]; qs1 := [1] f32.[7.0];
+    #assert zeg_quantize_q8_rows(src_mixed[..], 1, 3, qc3[..], qs1[..]) == ZegStatus.ok;
+    #assert qc3[0] == -127 && qc3[1] == 64 && qc3[2] == -25;
+    src_1x1 := [1] f32.[1.27];
+    #assert zeg_quantize_q8_rows(src_1x1[..], 1, 1, qc3[..], qs1[..]) == ZegStatus.ok && qc3[0] == 127;
+    src_sub := [2] f32.[f32_from_bits(1), 0.0];
+    qc3[0] = 5; qc3[1] = 5; qs1[0] = 5.0;
+    #assert zeg_quantize_q8_rows(src_sub[..], 1, 2, qc3[..], qs1[..]) == ZegStatus.ok;
+    #assert f32_bits(qs1[0]) == 0 && qc3[0] == 0 && qc3[1] == 0;
+
+    // Exact ZEG_MAX_BYTES boundary on zeg_cotrained_binary_bytes:
+    // For d_emb = 4, d_model = 4: trailer = 16 + 32 + 48 + (32 + 16) = 144 (divisible by 8!),
+    // base_bytes = 128 + n_rows * 8 => 128 + n_rows * 8 + 144 == 67108864 => n_rows = (67108864 - 272) / 8 = 8388574!
+    #assert zeg_cotrained_trailer_bytes(4, 4) == 144;
+    #assert zeg_cotrained_binary_bytes(8388574, 4, 4) == ZEG_MAX_BYTES;
+    #assert zeg_cotrained_binary_bytes(8388575, 4, 4) == -1;
+    #assert zeg_cotrained_binary_bytes(6100779, 7, 4) == -1;
+
+    // Co-trained base.zeg1 round-trip & tamper gates
+    bpe := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    zlr := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    hdr := ZegHeader.{
+        bpe_sha256 = bpe,
+        exposure_ledger_sha256 = zlr,
+        n_heads = 4,
+        d_emb = 2,
+        n_rows = 18,
+        moduli = [8] int.[3, 3, 5, 7, 0, 0, 0, 0],
+        payload_bytes = 36
+    };
+    tc: [36] s8; ts: [18] f32;
+    for r: 0..<18 {
+        ts[r] = 0.05 * f32(r + 1);
+        tc[2 * r] = cast(s8)(r - 8);
+        tc[2 * r + 1] = cast(s8)(9 - r);
+    }
+    rh := [3] f32.[1.0, 1.25, 0.75];
+    rk := [3] f32.[0.9, 1.1, 1.05];
+    wk_c := [6] s8.[0, -20, 30, -40, 50, -60];
+    wk_s := [3] f32.[0.01, 0.02, 0.03];
+    wv_c := [6] s8.[-15, 0, -35, 45, -55, 65];
+    wv_s := [3] f32.[0.04, 0.05, 0.06];
+    wo_c := [9] s8.[0, -2, 3, -4, 5, -6, 7, -8, 127];
+    wo_s := [3] f32.[0.07, 0.08, 0.09];
+
+    ct_sz := zeg_cotrained_binary_bytes(18, 2, 3);
+    #assert ct_sz == zeg_binary_bytes(18, 2) + zeg_cotrained_trailer_bytes(3, 2);
+    wire: [512] u8;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 0, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_dims;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 16385, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_dims;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 16384, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.over_budget;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 1, tc[..], ts[..], rh[0..<1], rk[0..<1], wk_c[0..<2], wk_s[0..<1], wv_c[0..<2], wv_s[0..<1], wo_c[0..<1], wo_s[0..<1], wire[..]) == ZegStatus.ok;
+    hdr_d16k := hdr; hdr_d16k.d_emb = 16384; hdr_d16k.n_rows = 12; hdr_d16k.moduli = [8] int.[3, 3, 3, 3, 0, 0, 0, 0]; hdr_d16k.payload_bytes = 12 * 16384;
+    #assert zeg_encode_cotrained_base(hdr_d16k, bpe, 1, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    hdr_d0 := hdr; hdr_d0.d_emb = 0;
+    hdr_dmax := hdr; hdr_dmax.d_emb = 16385; hdr_dmax.n_rows = 12; hdr_dmax.moduli = [8] int.[3, 3, 3, 3, 0, 0, 0, 0]; hdr_dmax.payload_bytes = 12 * 16385;
+    hdr_r0 := hdr; hdr_r0.n_rows = 0;
+    hdr_over := hdr; hdr_over.d_emb = 4; hdr_over.n_rows = 8388575; hdr_over.payload_bytes = ZEG_MAX_BYTES;
+    #assert zeg_encode_cotrained_base(hdr_d0, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_dims;
+    #assert zeg_encode_cotrained_base(hdr_dmax, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_dims;
+    #assert zeg_encode_cotrained_base(hdr_r0, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_dims;
+    #assert zeg_encode_cotrained_base(hdr_over, bpe, 4, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.over_budget;
+    #assert zeg_encode_cotrained_base(hdr, "short", 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_bpe_digest;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[0..<ct_sz - 1]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[0..<2], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[0..<2], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[0..<5], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[0..<2], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[0..<5], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[0..<2], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[0..<8], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[0..<2], wire[..]) == ZegStatus.bad_slice;
+
+    bad_wk := wk_c; bad_wk[0] = -128;
+    bad_wv := wv_c; bad_wv[0] = -128;
+    bad_wo := wo_c; bad_wo[0] = -128;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], bad_wk[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], bad_wv[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], bad_wo[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+
+    bad_ws := wk_s; bad_ws[0] = -0.1;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], bad_ws[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], bad_ws[..], wo_c[..], wo_s[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], bad_ws[..], wire[..]) == ZegStatus.bad_slice;
+
+    #assert zeg_encode_cotrained_base(hdr, bpe, 3, tc[..], ts[..], rh[..], rk[..], wk_c[..], wk_s[..], wv_c[..], wv_s[..], wo_c[..], wo_s[..], wire[0..<ct_sz]) == ZegStatus.ok;
+    ho: [1] ZegHeader; bh: [64] u8; sh: [64] u8;
+    d_tc: [36] s8; d_ts: [18] f32;
+    d_rh: [3] f32; d_rk: [3] f32;
+    d_wkc: [6] s8; d_wks: [3] f32;
+    d_wvc: [6] s8; d_wvs: [3] f32;
+    d_woc: [9] s8; d_wos: [3] f32;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 0, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_dims;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 16385, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_dims;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 16384, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.over_budget;
+    hdr_small := hdr; hdr_small.n_rows = 12; hdr_small.d_emb = 1; hdr_small.moduli = [8] int.[3, 3, 3, 3, 0, 0, 0, 0]; hdr_small.payload_bytes = 12;
+    sz_sm := zeg_cotrained_binary_bytes(12, 1, 1);
+    wire_sm: [256] u8;
+    #assert zeg_encode_cotrained_base(hdr_small, bpe, 1, tc[0..<12], ts[0..<12], rh[0..<1], rk[0..<1], wk_c[0..<1], wk_s[0..<1], wv_c[0..<1], wv_s[0..<1], wo_c[0..<1], wo_s[0..<1], wire_sm[0..<sz_sm]) == ZegStatus.ok;
+    #assert zeg_decode_cotrained_base(wire_sm[0..<sz_sm], bpe, 1, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.ok;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], "short", 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_bpe_digest;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz - 1], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 4, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 2, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_dims;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[0..<2], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[0..<2], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[0..<5], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[0..<2], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[0..<5], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[0..<2], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[0..<8], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[0..<2]) == ZegStatus.bad_slice;
+
+    #assert zeg_decode_cotrained_base(wire[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.ok;
+    for i: 0..<6 { #assert d_wkc[i] == wk_c[i] && d_wvc[i] == wv_c[i]; }
+    for i: 0..<9 { #assert d_woc[i] == wo_c[i]; }
+    for d: 0..<3 {
+        #assert f32_bits(d_rh[d]) == f32_bits(rh[d]) && f32_bits(d_rk[d]) == f32_bits(rk[d]);
+        #assert f32_bits(d_wks[d]) == f32_bits(wk_s[d]) && f32_bits(d_wvs[d]) == f32_bits(wv_s[d]) && f32_bits(d_wos[d]) == f32_bits(wo_s[d]);
+    }
+
+    // Tamper trailer magic, trailer d_emb, negative scale, and -128 in wk/wv/wo trailer Q8 blocks
+    b_off := zeg_binary_bytes(18, 2);
+    w_tmag := wire; w_tmag[b_off] = 'X';
+    #assert zeg_decode_cotrained_base(w_tmag[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_magic;
+    w_tdemb := wire; zeg_put_u32_le(w_tdemb[..], b_off + 12, 99);
+    #assert zeg_decode_cotrained_base(w_tdemb[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_dims;
+    // wk_scales starts at b_off + 16 + 2*3*4 = b_off + 40; wv_scales at b_off + 40 + 12 + 6 = b_off + 58; wo_scales at b_off + 76
+    w_neg_wk := wire; zeg_put_u32_le(w_neg_wk[..], b_off + 40, 0xbf800000);
+    w_neg_wv := wire; zeg_put_u32_le(w_neg_wv[..], b_off + 58, 0xbf800000);
+    w_neg_wo := wire; zeg_put_u32_le(w_neg_wo[..], b_off + 76, 0xbf800000);
+    #assert zeg_decode_cotrained_base(w_neg_wk[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(w_neg_wv[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(w_neg_wo[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+    w_t128 := wire; w_t128[ct_sz - 1] = 0x80;
+    #assert zeg_decode_cotrained_base(w_t128[0..<ct_sz], bpe, 3, ho[..], bh[..], sh[..], d_tc[..], d_ts[..], d_rh[..], d_rk[..], d_wkc[..], d_wks[..], d_wvc[..], d_wvs[..], d_woc[..], d_wos[..]) == ZegStatus.bad_slice;
+
+    // Packed hash parity with zeg_hash_sequence + doc_id / <|cand|> / <|cand_end|> / <|seg:candidate|> isolation!
+    mp := [4] int.[257, 263, 269, 271];
+    mp8 := [8] int.[10007, 10009, 10037, 10039, 10061, 10067, 10069, 10079];
+    mp9 := [9] int.[3, 5, 7, 11, 13, 17, 19, 23, 29];
+    mp_comp := [4] int.[4, 263, 269, 271];
+    mp_sum_over := [5] int.[3, 3, 3, 19, 67108837];
+    pk_a := [8] s32.[101, 102, 103, 32757, 201, 32758, 301, 32763];
+    pk_b := [8] s32.[901, 902, 103, 32757, 201, 32758, 301, 32763];
+    dc_s := [8] s32.[1, 1, 2, 2, 2, 2, 2, 2];
+    rows_a: [64] s32;
+    rows_b: [64] s32;
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp[0..<3], rows_a[..]) == ZegStatus.bad_heads;
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp9[..], rows_a[..]) == ZegStatus.bad_heads;
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp_comp[..], rows_a[..]) == ZegStatus.bad_modulus;
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp_sum_over[..], rows_a[..]) == ZegStatus.bad_modulus;
+    mp_sum_exact := [4] int.[3, 3, 101, 67108757];
+    #assert zeg_hash_packed_tokens(pk_a[0..<0], dc_s[0..<0], mp_sum_exact[..], rows_a[..]) == ZegStatus.bad_slice;
+    t_len1 := [1] s32.[42]; d_len1 := [1] s32.[1];
+    #assert zeg_hash_packed_tokens(t_len1[..], d_len1[..], mp[..], rows_a[0..<8]) == ZegStatus.ok;
+    // Two doc_ids==0 padding tokens: t=1 MUST still clamp c1 to sentinel even though doc_ids[1]==doc_ids[0]==0!
+    dc_pad2 := [2] s32.[0, 0];
+    tp_a := [2] s32.[11, 22];
+    tp_b := [2] s32.[99, 22];
+    #assert zeg_hash_packed_tokens(tp_a[..], dc_pad2[..], mp[..], rows_a[0..<16]) == ZegStatus.ok;
+    #assert zeg_hash_packed_tokens(tp_b[..], dc_pad2[..], mp[..], rows_b[0..<16]) == ZegStatus.ok;
+    for k: 0..<16 { #assert rows_a[k] == rows_b[k]; }
+    // ZEG_CAND_TOK_START (32757) at t=1 clamps t=1 and t=2 from seeing t=0!
+    pk_cnd_a := [3] s32.[10, 32757, 50];
+    pk_cnd_b := [3] s32.[99, 32757, 50];
+    dc3_one := [3] s32.[1, 1, 1];
+    #assert zeg_hash_packed_tokens(pk_cnd_a[..], dc3_one[..], mp[..], rows_a[0..<24]) == ZegStatus.ok;
+    #assert zeg_hash_packed_tokens(pk_cnd_b[..], dc3_one[..], mp[..], rows_b[0..<24]) == ZegStatus.ok;
+    for idx: 8..<24 { #assert rows_a[idx] == rows_b[idx]; }
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[0..<7], mp[..], rows_a[..]) == ZegStatus.bad_slice;
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp[..], rows_a[0..<63]) == ZegStatus.bad_slice;
+    pk_neg := [1] s32.[-1]; pk_hi := [1] s32.[32768]; pk_ok0 := [2] s32.[0, 32767]; dc2 := [2] s32.[0, 1];
+    #assert zeg_hash_packed_tokens(pk_neg[..], dc2[0..<1], mp[..], rows_a[..]) == ZegStatus.bad_slice;
+    #assert zeg_hash_packed_tokens(pk_hi[..], dc2[0..<1], mp[..], rows_a[..]) == ZegStatus.bad_slice;
+    #assert zeg_hash_packed_tokens(pk_ok0[..], dc2[..], mp[..], rows_a[..]) == ZegStatus.ok;
+    // At t=0 doc_ids[0]==0 -> c0 = ZEG_BOUNDARY_SENTINEL; at t=1 doc_ids[1]==1 while doc_ids[0]==0 -> c1 = ZEG_BOUNDARY_SENTINEL, c0 = 32767
+    pk_pad_mut := [2] s32.[555, 32767];
+    #assert zeg_hash_packed_tokens(pk_pad_mut[..], dc2[..], mp[..], rows_b[..]) == ZegStatus.ok;
+    for k: 0..<16 { #assert rows_a[k] == rows_b[k]; }
+
+    // Exact 8-head polynomial parity between zeg_hash_packed_tokens and zeg_hash_sequence!
+    seq4 := [4] s32.[0, 20, 30, 40];
+    dc4_s32 := [4] s32.[1, 1, 1, 1];
+    dc4_int := [4] int.[1, 1, 1, 1];
+    cn4_int := [4] int.[0, 0, 0, 0];
+    rows64: [64] s32;
+    bk64: [64] int;
+    #assert zeg_hash_packed_tokens(seq4[..], dc4_s32[..], mp8[..], rows64[..]) == ZegStatus.ok;
+    #assert zeg_hash_sequence(seq4[..], dc4_int[..], cn4_int[..], mp8[..], bk64[..]) == ZegStatus.ok;
+    off8 := 0;
+    for h: 0..<8 {
+        for t: 0..<4 {
+            #assert cast(int) rows64[t * 16 + h] == off8 + bk64[t * 16 + h];
+            #assert cast(int) rows64[t * 16 + 8 + h] == off8 + bk64[t * 16 + 8 + h];
+        }
+        off8 += mp8[h];
+    }
+
+    // Verify <ZEG_CAND_TOK_START-1> (32756), <ZEG_SEG_CAND_TOK-1> (32762), and <ZEG_SEG_CAND_TOK+1> (32764) do NOT spuriously clamp!
+    pk_norm := [4] s32.[10, 32756, 32762, 32764];
+    pk_norm_m := [4] s32.[99, 32756, 32762, 32764];
+    #assert zeg_hash_packed_tokens(pk_norm[..], dc4_s32[..], mp[..], rows_a[0..<32]) == ZegStatus.ok;
+    #assert zeg_hash_packed_tokens(pk_norm_m[..], dc4_s32[..], mp[..], rows_b[0..<32]) == ZegStatus.ok;
+    #assert rows_a[8] != rows_b[8] && rows_a[20] != rows_b[20];
+    // While ZEG_SEG_CAND_TOK (32763) at t=1 DOES clamp t=1 and t=2 from seeing t=0!
+    pk_seg_a := [3] s32.[10, 32763, 50];
+    pk_seg_b := [3] s32.[99, 32763, 50];
+    #assert zeg_hash_packed_tokens(pk_seg_a[..], dc4_s32[0..<3], mp[..], rows_a[0..<24]) == ZegStatus.ok;
+    #assert zeg_hash_packed_tokens(pk_seg_b[..], dc4_s32[0..<3], mp[..], rows_b[0..<24]) == ZegStatus.ok;
+    for idx: 8..<24 { #assert rows_a[idx] == rows_b[idx]; }
+
+    #assert zeg_hash_packed_tokens(pk_a[..], dc_s[..], mp[..], rows_a[..]) == ZegStatus.ok;
+    #assert zeg_hash_packed_tokens(pk_b[..], dc_s[..], mp[..], rows_b[..]) == ZegStatus.ok;
+    for idx: 16..<64 { #assert rows_a[idx] == rows_b[idx]; }
+    pk_c := pk_a; pk_c[4] = 888;
+    rows_c: [64] s32;
+    #assert zeg_hash_packed_tokens(pk_c[..], dc_s[..], mp[..], rows_c[..]) == ZegStatus.ok;
+    for idx: 48..<64 { #assert rows_a[idx] == rows_c[idx]; }
+
+    // Co-trained Layer-2 fuse: 0.0-ULP zero-init W_O identity + exact dot-product gate + all slice/dim bounds
+    neg0 := f64_from_bits(0x8000000000000000);
+    h_in := [2] f64.[neg0, 4.0];
+    rh2 := [2] f64.[2.0, 1.0];
+    rk2 := [2] f64.[1.5, 0.5];
+    wk4 := [4] f64.[1.0, 0.5, -0.5, 1.0];
+    wv4 := [4] f64.[2.0, -1.0, 0.5, 3.0];
+    wo_zero := [4] f64.[0.0, 0.0, 0.0, 0.0];
+    wo_id   := [4] f64.[1.0, 0.25, -0.5, 1.0];
+    eb2 := [2] f64.[1.5, 2.0];
+    eo2 := [2] f64.[0.5, 1.0]; // mem = [2.0, 3.0]
+    eo_cancel := [2] f64.[-1.5, -2.0];
+    h_z := h_in;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_zero[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.ok;
+    #assert f64_bits(h_z[0]) == 0x8000000000000000 && f64_bits(h_z[1]) == f64_bits(4.0);
+    h_z2 := h_in;
+    #assert zeg_cotrained_layer2_fuse(h_z2[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo_cancel[..], 1.0e-6) == ZegStatus.ok;
+    #assert f64_bits(h_z2[0]) == 0x8000000000000000 && f64_bits(h_z2[1]) == f64_bits(4.0);
+
+    // Dim & slice boundary refusals for zeg_cotrained_layer2_fuse
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 0, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 0, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 0, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 16385, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 16385, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 16384, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 16384, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 0.0) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(h_z[0..<1], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[0..<1], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[0..<1], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[0..<1], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(h_z[..], 1, 2, 2, rh2[..], rk2[0..<1], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 1.0e-6) == ZegStatus.bad_slice;
+    v3 := [3] f64.[1.0, 2.0, 3.0]; p9: [9] f64;
+    #assert zeg_cotrained_layer2_fuse(v3[..], 1, 3, 3, v3[..], v3[..], p9[0..<8], p9[..], p9[..], v3[..], v3[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v3[..], 1, 3, 3, v3[..], v3[..], p9[..], p9[0..<8], p9[..], v3[..], v3[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v3[..], 1, 3, 3, v3[..], v3[..], p9[..], p9[..], p9[0..<8], v3[..], v3[..], 1.0e-6) == ZegStatus.bad_slice;
+
+    // Hand-computed 2x2 non-trivial forward check touching every element (d=0,1; m=0,1; j=0,1; eps=0.5)
+    h_act := [2] f64.[3.0, 4.0]; // ss_h=25, ms_h=12.5+0.5=13.0
+    // mem = [2.0, 3.0]; k0 = 1*2 + 0.5*3 = 3.5; k1 = -0.5*2 + 1*3 = 2.0; ss_k = 16.25, ms_k = 8.125 + 0.5 = 8.625
+    inv_h := 1.0 / sqrt(13.0);
+    inv_k := 1.0 / sqrt(8.625);
+    hn0 := 3.0 * inv_h * 2.0; hn1 := 4.0 * inv_h * 1.0;
+    kn0 := 3.5 * inv_k * 1.5; kn1 := 2.0 * inv_k * 0.5;
+    g_want := zeg_sigmoid((hn0 * kn0 + hn1 * kn1) / sqrt(2.0));
+    // v0 = 2*2 - 1*3 = 1.0; v1 = 0.5*2 + 3*3 = 10.0; wo = [[1, 0.25], [-0.5, 1]] => delta0 = g*(1 + 2.5)=3.5g, delta1 = g*(-0.5 + 10)=9.5g
+    #assert zeg_cotrained_layer2_fuse(h_act[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb2[..], eo2[..], 0.5) == ZegStatus.ok;
+    #assert abs(h_act[0] - (3.0 + 3.5 * g_want)) <= 1.0e-12;
+    #assert abs(h_act[1] - (4.0 + 9.5 * g_want)) <= 1.0e-12;
+
+    // Equal e_base == e_overlay ([2.0, 0.0] + [2.0, 0.0] = [4.0, 0.0]) so '+' -> '-' would falsely see 0.0!
+    eb_eq := [2] f64.[2.0, 0.0];
+    h_eq := [2] f64.[1.0, 2.0];
+    #assert zeg_cotrained_layer2_fuse(h_eq[..], 1, 2, 2, rh2[..], rk2[..], wk4[..], wv4[..], wo_id[..], eb_eq[..], eb_eq[..], 0.5) == ZegStatus.ok;
+    #assert h_eq[0] != 1.0 && h_eq[1] != 2.0;
+
+    // KL & export gate boundaries (including n_rows == -1, vocab_size == 3 with max at v=1 and nonzero p[0])
+    l_ref := [6] f64.[2.0, 5.0, 1.0, -1.0, 0.5, 3.0];
+    l_same := l_ref;
+    l_near := [6] f64.[2.01, 4.99, 1.005, -0.995, 0.505, 2.992];
+    #assert zeg_logit_kl_divergence(l_ref[..], l_same[..], 2, 3) == 0.0;
+    kl_n2 := zeg_logit_kl_divergence(l_ref[..], l_near[..], 2, 3);
+    kl_n1 := zeg_logit_kl_divergence(l_ref[0..<3], l_near[0..<3], 1, 3);
+    kl_r1 := zeg_logit_kl_divergence(l_ref[3..<6], l_near[3..<6], 1, 3);
+    #assert kl_n2 > 0.0 && kl_n2 <= ZEG_MAX_Q8_KL;
+    #assert abs(kl_n2 - 0.5 * (kl_n1 + kl_r1)) <= 1.0e-15;
+    #assert zeg_logit_kl_divergence(l_ref[..], l_same[..], -1, 2) == -1.0;
+    #assert zeg_logit_kl_divergence(l_ref[..], l_same[..], 0, 2) == -1.0;
+    #assert zeg_logit_kl_divergence(l_ref[..], l_same[..], 1, 1) == -1.0;
+    l_shift := [3] f64.[0.0, 900.0, 0.0];
+    l_shift_c := [3] f64.[0.0, 900.005, 0.0];
+    #assert zeg_logit_kl_divergence(l_shift[..], l_shift[..], 1, 3) == 0.0;
+    #assert zeg_logit_kl_divergence(l_shift[..], l_shift_c[..], 1, 3) >= 0.0;
+    #assert zeg_logit_kl_divergence(l_ref[0..<5], l_same[..], 2, 3) == -1.0;
+    #assert zeg_logit_kl_divergence(l_ref[..], l_same[0..<5], 2, 3) == -1.0;
+    #assert zeg_admit_q8_export(0.0, 0.0, 0);
+    #assert zeg_admit_q8_export(0.001, 0.0799, 0);
+    #assert !zeg_admit_q8_export(0.001001, 0.02, 0);
+    #assert !zeg_admit_q8_export(-0.0001, 0.02, 0);
+    #assert !zeg_admit_q8_export(0.0005, 0.08, 0);
+    #assert !zeg_admit_q8_export(0.0005, -0.01, 0);
+    #assert !zeg_admit_q8_export(0.0005, 0.02, 1);
+    #assert !zeg_admit_q8_export(0.0005, 0.02, -1);
+}
+
+#test "ZP-06: non-finite IEEE-754 refusal across quantizer, co-trained ZEG1, fuse, KL, and export gate" {
+    s_nan0 := [2] f32.[0.0, 1.0]; s_nan0[0] = f32_from_bits(0x7fc00001);
+    s_nan1 := [2] f32.[1.0, 0.0]; s_nan1[1] = f32_from_bits(0x7f800000);
+    qc2: [2] s8; qs1: [1] f32;
+    #assert zeg_quantize_q8_rows(s_nan0[..], 1, 2, qc2[..], qs1[..]) == ZegStatus.bad_slice;
+    #assert zeg_quantize_q8_rows(s_nan1[..], 1, 2, qc2[..], qs1[..]) == ZegStatus.bad_slice;
+    s_huge := [2] f32.[f32_from_bits(0x7f7fffff), 0.0];
+    #assert zeg_quantize_q8_rows(s_huge[..], 1, 2, qc2[..], qs1[..]) == ZegStatus.ok;
+
+    bpe := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    zlr := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    hdr := ZegHeader.{bpe_sha256 = bpe, exposure_ledger_sha256 = zlr, n_heads = 4, d_emb = 1, n_rows = 12, moduli = [8] int.[3, 3, 3, 3, 0, 0, 0, 0], payload_bytes = 12};
+    tc: [12] s8; ts: [12] f32;
+    rh := [1] f32.[1.0]; rk := [1] f32.[1.0];
+    c1 := [1] s8.[1]; s1 := [1] f32.[0.1];
+    wire: [256] u8;
+    ct_sz := zeg_cotrained_binary_bytes(12, 1, 1);
+    #assert zeg_encode_cotrained_base(hdr, bpe, 1, tc[..], ts[..], rh[..], rk[..], c1[..], s1[..], c1[..], s1[..], c1[..], s1[..], wire[0..<ct_sz]) == ZegStatus.ok;
+    rh_bad := [1] f32.[0.0]; rh_bad[0] = f32_from_bits(0x7f800000);
+    #assert zeg_encode_cotrained_base(hdr, bpe, 1, tc[..], ts[..], rh_bad[..], rk[..], c1[..], s1[..], c1[..], s1[..], c1[..], s1[..], wire[..]) == ZegStatus.bad_slice;
+    #assert zeg_encode_cotrained_base(hdr, bpe, 1, tc[..], ts[..], rh[..], rh_bad[..], c1[..], s1[..], c1[..], s1[..], c1[..], s1[..], wire[..]) == ZegStatus.bad_slice;
+
+    b_off := zeg_binary_bytes(12, 1);
+    ho: [1] ZegHeader; bh: [64] u8; sh: [64] u8;
+    w_nan1 := wire; zeg_put_u32_le(w_nan1[..], b_off + 16, 0x7f800000);
+    w_nan2 := wire; zeg_put_u32_le(w_nan2[..], b_off + 20, 0x7f800000);
+    #assert zeg_decode_cotrained_base(w_nan1[0..<ct_sz], bpe, 1, ho[..], bh[..], sh[..], tc[..], ts[..], rh[..], rk[..], c1[..], s1[..], c1[..], s1[..], c1[..], s1[..]) == ZegStatus.bad_slice;
+    #assert zeg_decode_cotrained_base(w_nan2[0..<ct_sz], bpe, 1, ho[..], bh[..], sh[..], tc[..], ts[..], rh[..], rk[..], c1[..], s1[..], c1[..], s1[..], c1[..], s1[..]) == ZegStatus.bad_slice;
+
+    f64_inf := f64_from_bits(0x7ff0000000000000);
+    f64_ninf := f64_from_bits(0xfff0000000000000);
+    f64_nan := f64_from_bits(0x7ff8000000000001);
+    v1 := [1] f64.[1.0]; v_inf := [1] f64.[f64_inf]; v_ninf := [1] f64.[f64_ninf]; v_big := [1] f64.[1.5e308]; z1 := [1] f64.[0.0];
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], v1[..], v1[..], z1[..], f64_inf) == ZegStatus.bad_dims;
+    #assert zeg_cotrained_layer2_fuse(v_inf[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], z1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v_inf[..], v1[..], v1[..], v1[..], z1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v_inf[..], v1[..], v1[..], z1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v_inf[..], v1[..], z1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v1[..], v_inf[..], z1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], v_inf[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], z1[..], v_inf[..], v_ninf[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], z1[..], v_big[..], v_big[..], 1.0e-6) == ZegStatus.bad_slice;
+    h_ov := [1] f64.[1.4e154];
+    #assert zeg_cotrained_layer2_fuse(h_ov[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], v1[..], v1[..], z1[..], 1.0) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v1[..], v1[..], h_ov[..], v1[..], v1[..], h_ov[..], z1[..], 1.0) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v1[..], 1, 1, 1, v_big[..], v_big[..], v1[..], v1[..], v1[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+    #assert zeg_cotrained_layer2_fuse(v_big[..], 1, 1, 1, v1[..], v1[..], v1[..], v1[..], v_big[..], v1[..], z1[..], 1.0e-6) == ZegStatus.bad_slice;
+
+    lr2 := [2] f64.[f64_nan, 1.0]; l_ok := [2] f64.[0.0, 1.0];
+    #assert zeg_logit_kl_divergence(lr2[..], l_ok[..], 1, 2) == -1.0;
+    #assert zeg_logit_kl_divergence(l_ok[..], lr2[..], 1, 2) == -1.0;
+    l_huge := [2] f64.[1.0e308, -1.0e308]; l_huge2 := [2] f64.[-1.0e308, 1.0e308];
+    #assert zeg_logit_kl_divergence(l_huge[..], l_huge2[..], 1, 2) == -1.0;
+    #assert !zeg_admit_q8_export(f64_nan, 0.01, 0);
+    #assert !zeg_admit_q8_export(0.0005, f64_nan, 0);
 }

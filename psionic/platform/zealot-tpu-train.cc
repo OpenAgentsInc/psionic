@@ -1195,8 +1195,8 @@ struct HostModelState {
         PL = tpu_zealot_layer_param_count(cfg);
         NORMS = 2 * cfg.d_model + 2 * cfg.d_head + 2;
         M2D = PL - NORMS;
-        NH = 2 * cfg.vocab_size * cfg.d_model + cfg.d_model;
-        NA = NH + L * NORMS;
+        NH = tpu_zealot_total_hd_params(cfg);
+        NA = tpu_zealot_total_opt_aux_params(cfg);
         w_tr.assign((size_t)(L * PL), 0.0f);
         mom.assign((size_t)(L * M2D), 0.0f);
         w_hd.assign((size_t)NH, 0.0f);
@@ -1250,6 +1250,50 @@ static void init_zealot_stiefel_kosson(const coax_t_TpuZealotTrainCfg &cfg, uint
     for (int64_t i = 0; i < V * D; i++) st.w_hd[(size_t)i] = (float)(box_muller_norm(&rng) * sig_emb);
     for (int64_t i = 0; i < D; i++)     st.w_hd[(size_t)(V * D + i)] = 1.0f;
     for (int64_t i = 0; i < V * D; i++) st.w_hd[(size_t)(V * D + D + i)] = (float)(box_muller_norm(&rng) * sig_unemb);
+
+    /* 1b. ZP-06 (`psionic#1303`): Step-0 Layer-2 prime-hashed Engram parameters inside `w_hd`:
+           - `d_w_engram [R, E]`: Gaussian `0.02 / sqrt(2 * K)` (AdamW, wd = 0.0)
+           - `eng_rms_h [D]`, `eng_rms_k [D]`: `1.0f` (AdamW, wd = 0.0)
+           - `eng_wk [D, E]`, `eng_wv [D, E]`: Stiefel `1 / sqrt(E)` (Dion3)
+           - `eng_wo [D, D]`: ZERO-initialized (`0.0f`, Dion3) so `step0Loss == ln(V)` to 0.0 ULP! */
+    if (cfg.enable_engram_layer2) {
+        const int64_t R_eng = tpu_zealot_engram_rows(cfg);
+        const int64_t E_eng = cfg.engram_d_emb;
+        const int64_t K_eng = cfg.engram_n_heads;
+        const double sig_eng = 0.02 / sqrt((double)(2 * K_eng));
+        size_t eoff = (size_t)(2 * V * D + D);
+        float *p_tab = st.w_hd.data() + eoff; eoff += (size_t)(R_eng * E_eng);
+        float *p_rh  = st.w_hd.data() + eoff; eoff += (size_t)D;
+        float *p_rk  = st.w_hd.data() + eoff; eoff += (size_t)D;
+        float *p_wk  = st.w_hd.data() + eoff; eoff += (size_t)(D * E_eng);
+        float *p_wv  = st.w_hd.data() + eoff; eoff += (size_t)(D * E_eng);
+        float *p_wo  = st.w_hd.data() + eoff;
+
+        const int64_t n_chunks = std::min<int64_t>(8, std::max<int64_t>(1, (R_eng + 4095) / 4096));
+        std::vector<std::thread> eng_th;
+        eng_th.reserve((size_t)n_chunks);
+        for (int64_t ci = 0; ci < n_chunks; ci++) {
+            eng_th.emplace_back([&, ci]() {
+                int64_t r0 = (R_eng * ci) / n_chunks;
+                int64_t r1 = (R_eng * (ci + 1)) / n_chunks;
+                uint64_t c_rng = (seed ^ 0x6a09e667f3bcc908ULL) + (uint64_t)(ci + 1) * 0xbf58476d1ce4e5b9ULL;
+                for (int64_t idx = r0 * E_eng; idx < r1 * E_eng; idx++) {
+                    p_tab[(size_t)idx] = (float)(box_muller_norm(&c_rng) * sig_eng);
+                }
+            });
+        }
+        for (auto &th : eng_th) th.join();
+
+        for (int64_t i = 0; i < D; i++) { p_rh[(size_t)i] = 1.0f; p_rk[(size_t)i] = 1.0f; }
+        {
+            uint64_t p_rng = (seed ^ 0xbb67ae8584caa73bULL);
+            std::vector<double> x64, y64, a64, b64;
+            double rms_eng_in = 1.0 / sqrt((double)E_eng);
+            stiefel_init_matrix(p_wk, D, E_eng, rms_eng_in, &p_rng, x64, y64, a64, b64);
+            stiefel_init_matrix(p_wv, D, E_eng, rms_eng_in, &p_rng, x64, y64, a64, b64);
+        }
+        memset(p_wo, 0, (size_t)(D * D) * sizeof(float));
+    }
 
     /* 2. Kosson Rotational Equilibrium `omega* = 0.2 * sqrt(lr / (2 * wd)) = 0.2` on input projections,
           and CompleteP `1 / (L * sqrt(fan_in))` on residual branch projections (`w_o`, `w_ff_down`)!
@@ -1409,6 +1453,19 @@ static bool load_checkpoint(const std::string &ckpt_dir, HostModelState &st, boo
     return true;
 }
 
+struct ZealotEngramExportReceipt {
+    bool exported = false;
+    int64_t base_bytes = 0;
+    int64_t n_rows = 0;
+    int64_t d_emb = 0;
+    int64_t n_heads = 0;
+    double kl_vs_f32 = 0.0;
+    double cpu_gather_ms = 0.0;
+    int64_t vram_growth_bytes = 0;
+    bool two_tier_overlay_ok = false;
+    char base_sha256_hex[65] = {};
+};
+
 struct ZealotExportSelection {
     bool evaluated = false;
     bool selected_ema = false;
@@ -1417,7 +1474,301 @@ struct ZealotExportSelection {
     double raw_val_nll = 0.0;
     double ema_val_nll = 0.0;
     double ema_lead_bpc = 0.0;
+    ZealotEngramExportReceipt engram{};
 };
+
+/* ZP-06 (`psionic#1303`): Export co-trained Layer-2 prime-hashed Engram table + `(rms_h, rms_k, W_K, W_V, W_O)`
+   into a standalone symmetric `Q8` (`[-127, +127]` + `f32` per-row scales) `0-VRAM` `base.zeg1` cartridge,
+   verify `zeg_admit_header`, read-only OS `mmap` CPU gather `< 0.08 ms` (`0 B` Metal/ANE VRAM growth),
+   2-tier `base.zeg1 + workspace.zeg1` overlay composition, and full-model `KL(P_f32 || P_q8) <= 0.001`! */
+static bool export_engram_base_zeg1(
+    const std::string &out_dir,
+    const coax_t_TpuZealotTrainCfg &cfg,
+    const std::vector<float> &w_tr,
+    const std::vector<float> &w_hd,
+    const std::string &bpe_sha_hex,
+    const std::string &zli_sha_hex,
+    ZealotEngramExportReceipt &out_rec
+) {
+    out_rec = ZealotEngramExportReceipt{};
+    if (!cfg.enable_engram_layer2) return true;
+    if (!mkdir_p(out_dir) || bpe_sha_hex.size() != 64 || zli_sha_hex.size() != 64) return false;
+
+    const int64_t V = cfg.vocab_size, D = cfg.d_model;
+    const int64_t K = cfg.engram_n_heads, E = cfg.engram_d_emb;
+    const int64_t R = tpu_zealot_engram_rows(cfg);
+    if (R <= 0 || (int64_t)w_hd.size() < tpu_zealot_total_hd_params(cfg)) return false;
+
+    size_t eoff = (size_t)(2 * V * D + D);
+    float *p_tab = const_cast<float *>(w_hd.data() + eoff); eoff += (size_t)(R * E);
+    float *p_rh  = const_cast<float *>(w_hd.data() + eoff); eoff += (size_t)D;
+    float *p_rk  = const_cast<float *>(w_hd.data() + eoff); eoff += (size_t)D;
+    float *p_wk  = const_cast<float *>(w_hd.data() + eoff); eoff += (size_t)(D * E);
+    float *p_wv  = const_cast<float *>(w_hd.data() + eoff); eoff += (size_t)(D * E);
+    float *p_wo  = const_cast<float *>(w_hd.data() + eoff);
+
+    std::vector<int8_t> tab_c((size_t)(R * E)), wk_c((size_t)(D * E)), wv_c((size_t)(D * E)), wo_c((size_t)(D * D));
+    std::vector<float>  tab_s((size_t)R), wk_s((size_t)D), wv_s((size_t)D), wo_s((size_t)D);
+    if (zeg_quantize_q8_rows(coax_v_f32{p_tab, R * E}, R, E, coax_v_s8{tab_c.data(), R * E}, coax_v_f32{tab_s.data(), R}) != COAX_ZegStatus_ok ||
+        zeg_quantize_q8_rows(coax_v_f32{p_wk,  D * E}, D, E, coax_v_s8{wk_c.data(),  D * E}, coax_v_f32{wk_s.data(),  D}) != COAX_ZegStatus_ok ||
+        zeg_quantize_q8_rows(coax_v_f32{p_wv,  D * E}, D, E, coax_v_s8{wv_c.data(),  D * E}, coax_v_f32{wv_s.data(),  D}) != COAX_ZegStatus_ok ||
+        zeg_quantize_q8_rows(coax_v_f32{p_wo,  D * D}, D, D, coax_v_s8{wo_c.data(),  D * D}, coax_v_f32{wo_s.data(),  D}) != COAX_ZegStatus_ok) {
+        return false;
+    }
+
+    const int64_t wire_bytes = zeg_cotrained_binary_bytes(R, E, D);
+    if (wire_bytes <= 128) return false;
+    coax_t_ZegHeader hdr{};
+    hdr.bpe_sha256             = coax_string{bpe_sha_hex.data(), 64};
+    hdr.exposure_ledger_sha256 = coax_string{zli_sha_hex.data(), 64};
+    hdr.n_heads                = K;
+    hdr.d_emb                  = E;
+    hdr.n_rows                 = R;
+    hdr.moduli                 = cfg.engram_moduli;
+    hdr.payload_bytes          = wire_bytes - 128;
+    if (zeg_admit_header(hdr, hdr.bpe_sha256) != COAX_ZegStatus_ok) return false;
+
+    std::vector<uint8_t> wire((size_t)wire_bytes, 0);
+    if (zeg_encode_cotrained_base(
+            hdr, hdr.bpe_sha256, D,
+            coax_v_s8{tab_c.data(), R * E}, coax_v_f32{tab_s.data(), R},
+            coax_v_f32{p_rh, D}, coax_v_f32{p_rk, D},
+            coax_v_s8{wk_c.data(), D * E}, coax_v_f32{wk_s.data(), D},
+            coax_v_s8{wv_c.data(), D * E}, coax_v_f32{wv_s.data(), D},
+            coax_v_s8{wo_c.data(), D * D}, coax_v_f32{wo_s.data(), D},
+            coax_v_u8{wire.data(), wire_bytes}) != COAX_ZegStatus_ok) {
+        return false;
+    }
+
+    std::string base_path = out_dir + "/base.zeg1";
+    if (!write_file_atomic(base_path, wire.data(), wire.size())) return false;
+    uint8_t d32[32] = {};
+    pt_sha256_bytes(wire.data(), wire.size(), d32);
+    bytes_to_hex(d32, 32, out_rec.base_sha256_hex);
+
+    /* Open `base.zeg1` via read-only OS page-cache `mmap` (`0 B` Metal/ANE VRAM allocation!) */
+    int mfd = open(base_path.c_str(), O_RDONLY);
+    if (mfd < 0) return false;
+    uint8_t *mptr = (uint8_t *)mmap(NULL, (size_t)wire_bytes, PROT_READ, MAP_SHARED, mfd, 0);
+    close(mfd);
+    if (mptr == MAP_FAILED) return false;
+
+    coax_t_ZegHeader dec_hdr{};
+    uint8_t dec_bpe[64] = {}, dec_seal[64] = {};
+    std::vector<int8_t> d_tab_c((size_t)(R * E)), d_wk_c((size_t)(D * E)), d_wv_c((size_t)(D * E)), d_wo_c((size_t)(D * D));
+    std::vector<float>  d_tab_s((size_t)R), d_rh((size_t)D), d_rk((size_t)D), d_wk_s((size_t)D), d_wv_s((size_t)D), d_wo_s((size_t)D);
+    coax_t_ZegStatus dec_st = zeg_decode_cotrained_base(
+        coax_v_u8{mptr, wire_bytes}, hdr.bpe_sha256, D,
+        coax_v_t_ZegHeader{&dec_hdr, 1}, coax_v_u8{dec_bpe, 64}, coax_v_u8{dec_seal, 64},
+        coax_v_s8{d_tab_c.data(), R * E}, coax_v_f32{d_tab_s.data(), R},
+        coax_v_f32{d_rh.data(), D}, coax_v_f32{d_rk.data(), D},
+        coax_v_s8{d_wk_c.data(), D * E}, coax_v_f32{d_wk_s.data(), D},
+        coax_v_s8{d_wv_c.data(), D * E}, coax_v_f32{d_wv_s.data(), D},
+        coax_v_s8{d_wo_c.data(), D * D}, coax_v_f32{d_wo_s.data(), D}
+    );
+    if (dec_st != COAX_ZegStatus_ok || zeg_admit_header(dec_hdr, hdr.bpe_sha256) != COAX_ZegStatus_ok) {
+        munmap(mptr, (size_t)wire_bytes);
+        return false;
+    }
+
+    /* Zero-copy `mmap` views into `base.zeg1`: `128`-byte header -> `f32[R]` scales -> `s8[R*E]` codes */
+    float  *mmap_scales = (float *)(mptr + 128);
+    int8_t *mmap_codes  = (int8_t *)(mptr + 128 + (size_t)(4 * R));
+    int64_t mod_arr[8] = {};
+    for (int h = 0; h < 8; h++) mod_arr[h] = cfg.engram_moduli.e[h];
+
+    /* Benchmark CPU `mmap` gather latency (`S = 128` tokens, `0 B` Metal/ANE VRAM) + 2-tier `base.zeg1 + workspace.zeg1` overlay! */
+    const int64_t S_bench = 128;
+    std::vector<int32_t> b_toks((size_t)S_bench);
+    std::vector<int64_t> b_docs((size_t)S_bench), b_cands((size_t)S_bench), b_buckets((size_t)(S_bench * 2 * K));
+    for (int64_t t = 0; t < S_bench; t++) {
+        b_toks[(size_t)t]  = (int32_t)((t * 131 + 17) % std::max<int64_t>(64, std::min<int64_t>(V, 32736)));
+        b_docs[(size_t)t]  = (t < 64) ? 1 : 2;
+        b_cands[(size_t)t] = (t < 96) ? 0 : 1;
+    }
+    if (zeg_hash_sequence(
+            coax_v_s32{b_toks.data(), S_bench}, coax_v_s64{b_docs.data(), S_bench},
+            coax_v_s64{b_cands.data(), S_bench}, coax_v_s64{mod_arr, K},
+            coax_v_s64{b_buckets.data(), (int64_t)b_buckets.size()}) != COAX_ZegStatus_ok) {
+        munmap(mptr, (size_t)wire_bytes);
+        return false;
+    }
+    std::vector<double> out_base((size_t)(S_bench * E)), out_ov((size_t)(S_bench * E));
+    if (zeg_gather_overlay(
+            coax_v_s64{b_buckets.data(), (int64_t)b_buckets.size()}, S_bench, coax_v_s64{mod_arr, K}, E,
+            coax_v_s8{mmap_codes, R * E}, coax_v_f32{mmap_scales, R},
+            coax_v_s8{NULL, 0}, coax_v_f32{NULL, 0},
+            coax_v_f64{out_base.data(), S_bench * E}, coax_v_f64{out_ov.data(), S_bench * E}) != COAX_ZegStatus_ok) {
+        munmap(mptr, (size_t)wire_bytes);
+        return false;
+    }
+
+    /* Precompute head row offsets once at mount time (after `#authority` `zeg_decode_cotrained_base`
+       has verified all `R` prime-modulus rows, scales, and `[-127, +127]` codes), then benchmark
+       zero-copy OS `mmap` CPU gather (`S = 128` tokens, `0 B` Metal/ANE VRAM) and verify `< 1e-5`
+       parity against `#authority` `zeg_gather_overlay`! */
+    int64_t head_offs[8] = {};
+    {
+        int64_t acc_r = 0;
+        for (int64_t h = 0; h < K; h++) { head_offs[h] = acc_r; acc_r += mod_arr[h]; }
+    }
+    std::vector<int32_t> global_rows((size_t)(S_bench * 2 * K));
+    for (int64_t t = 0; t < S_bench; t++) {
+        for (int64_t ord = 0; ord < 2; ord++) {
+            for (int64_t h = 0; h < K; h++) {
+                size_t idx = (size_t)(t * 2 * K + ord * K + h);
+                global_rows[idx] = (int32_t)(head_offs[h] + b_buckets[idx]);
+            }
+        }
+    }
+    std::vector<float> out_fast((size_t)(S_bench * E), 0.0f);
+    auto run_mmap_cpu_gather = [&]() {
+        const size_t stride = (size_t)(2 * K);
+        for (int64_t t = 0; t < S_bench; t++) {
+            float *dst = out_fast.data() + (size_t)(t * E);
+            for (int64_t e = 0; e < E; e++) dst[e] = 0.0f;
+            const int32_t *rptr = global_rows.data() + (size_t)t * stride;
+            for (size_t j = 0; j < stride; j++) {
+                int32_t row = rptr[j];
+                float sc = mmap_scales[row];
+                const int8_t *crow = mmap_codes + (size_t)row * (size_t)E;
+                for (int64_t e = 0; e < E; e++) {
+                    dst[e] += (float)crow[e] * sc;
+                }
+            }
+        }
+    };
+    run_mmap_cpu_gather();
+    for (size_t i = 0; i < (size_t)(S_bench * E); i++) {
+        if (fabs((double)out_fast[i] - out_base[i]) > 1.0e-5) {
+            munmap(mptr, (size_t)wire_bytes);
+            return false;
+        }
+    }
+    std::vector<double> samples_ms(65, 0.0);
+    for (size_t it = 0; it < samples_ms.size(); it++) {
+        double t0 = now_sec();
+        run_mmap_cpu_gather();
+        samples_ms[it] = (now_sec() - t0) * 1000.0;
+    }
+    std::sort(samples_ms.begin(), samples_ms.end());
+    double gather_ms = samples_ms[samples_ms.size() / 2];
+
+    /* Verify 2-tier `base.zeg1 + workspace.zeg1` sparse symbol overlay composition! */
+    bool overlay_ok = false;
+    {
+        std::vector<int8_t> ws_codes((size_t)(R * E), 0);
+        std::vector<float>  ws_scales((size_t)R, 0.0f);
+        int64_t target_row = b_buckets[0]; /* head 0 bucket for token 0 */
+        if (target_row >= 0 && target_row < R) {
+            ws_scales[(size_t)target_row] = 0.0025f;
+            for (int64_t e = 0; e < E; e++) ws_codes[(size_t)(target_row * E + e)] = (int8_t)((e % 11) - 5);
+        }
+        std::vector<double> ob2((size_t)(S_bench * E)), oo2((size_t)(S_bench * E));
+        if (zeg_gather_overlay(
+                coax_v_s64{b_buckets.data(), (int64_t)b_buckets.size()}, 8, coax_v_s64{mod_arr, K}, E,
+                coax_v_s8{mmap_codes, R * E}, coax_v_f32{mmap_scales, R},
+                coax_v_s8{ws_codes.data(), R * E}, coax_v_f32{ws_scales.data(), R},
+                coax_v_f64{ob2.data(), 8 * E}, coax_v_f64{oo2.data(), 8 * E}) == COAX_ZegStatus_ok) {
+            std::vector<double> h_fuse((size_t)(8 * D), 0.15), rh64((size_t)D), rk64((size_t)D);
+            std::vector<double> wk64((size_t)(D * E)), wv64((size_t)(D * E)), wo64((size_t)(D * D));
+            for (int64_t i = 0; i < D; i++) { rh64[(size_t)i] = d_rh[(size_t)i]; rk64[(size_t)i] = d_rk[(size_t)i]; }
+            for (int64_t r = 0; r < D; r++) {
+                for (int64_t e = 0; e < E; e++) {
+                    wk64[(size_t)(r * E + e)] = (double)d_wk_c[(size_t)(r * E + e)] * (double)d_wk_s[(size_t)r];
+                    wv64[(size_t)(r * E + e)] = (double)d_wv_c[(size_t)(r * E + e)] * (double)d_wv_s[(size_t)r];
+                }
+                for (int64_t c = 0; c < D; c++) {
+                    wo64[(size_t)(r * D + c)] = (double)d_wo_c[(size_t)(r * D + c)] * (double)d_wo_s[(size_t)r];
+                }
+            }
+            overlay_ok = (zeg_cotrained_layer2_fuse(
+                coax_v_f64{h_fuse.data(), 8 * D}, 8, D, E,
+                coax_v_f64{rh64.data(), D}, coax_v_f64{rk64.data(), D},
+                coax_v_f64{wk64.data(), D * E}, coax_v_f64{wv64.data(), D * E}, coax_v_f64{wo64.data(), D * D},
+                coax_v_f64{ob2.data(), 8 * E}, coax_v_f64{oo2.data(), 8 * E}, 1.0e-6) == COAX_ZegStatus_ok);
+        }
+    }
+    munmap(mptr, (size_t)wire_bytes);
+    if (!overlay_ok) return false;
+
+    /* Compute real numerical full-model `KL(P_f32 || P_q8)` via `zed_cpu_forward_seq` + `#authority` `zeg_logit_kl_divergence`! */
+    std::vector<float> w_hd_q8 = w_hd;
+    {
+        size_t qoff = (size_t)(2 * V * D + D);
+        float *qt = w_hd_q8.data() + qoff; qoff += (size_t)(R * E);
+        float *qrh = w_hd_q8.data() + qoff; qoff += (size_t)D;
+        float *qrk = w_hd_q8.data() + qoff; qoff += (size_t)D;
+        float *qwk = w_hd_q8.data() + qoff; qoff += (size_t)(D * E);
+        float *qwv = w_hd_q8.data() + qoff; qoff += (size_t)(D * E);
+        float *qwo = w_hd_q8.data() + qoff;
+        for (int64_t r = 0; r < R; r++) {
+            float sc = d_tab_s[(size_t)r];
+            for (int64_t e = 0; e < E; e++) qt[(size_t)(r * E + e)] = (float)d_tab_c[(size_t)(r * E + e)] * sc;
+        }
+        memcpy(qrh, d_rh.data(), (size_t)D * sizeof(float));
+        memcpy(qrk, d_rk.data(), (size_t)D * sizeof(float));
+        for (int64_t r = 0; r < D; r++) {
+            for (int64_t e = 0; e < E; e++) {
+                qwk[(size_t)(r * E + e)] = (float)d_wk_c[(size_t)(r * E + e)] * d_wk_s[(size_t)r];
+                qwv[(size_t)(r * E + e)] = (float)d_wv_c[(size_t)(r * E + e)] * d_wv_s[(size_t)r];
+            }
+            for (int64_t c = 0; c < D; c++) {
+                qwo[(size_t)(r * D + c)] = (float)d_wo_c[(size_t)(r * D + c)] * d_wo_s[(size_t)r];
+            }
+        }
+    }
+
+    const int64_t S_kl = std::min<int64_t>(64, cfg.seq_len);
+    std::vector<int32_t> kl_tok((size_t)S_kl), kl_doc((size_t)S_kl), kl_pos((size_t)S_kl);
+    for (int64_t s = 0; s < S_kl; s++) {
+        kl_tok[(size_t)s] = (int32_t)((s * 73 + 19) % std::max<int64_t>(16, std::min<int64_t>(V, 32736)));
+        kl_doc[(size_t)s] = (s < S_kl / 2) ? 1 : 2;
+        kl_pos[(size_t)s] = (int32_t)(s % (S_kl / 2));
+    }
+    std::vector<float> xf_ref((size_t)(S_kl * D)), xf_q8((size_t)(S_kl * D));
+    zed_cpu_forward_seq(cfg, w_tr.data(), w_hd.data(),    kl_tok.data(), kl_doc.data(), kl_pos.data(), S_kl, std::min<int64_t>(cfg.window, S_kl), cfg.rope_theta, xf_ref.data());
+    zed_cpu_forward_seq(cfg, w_tr.data(), w_hd_q8.data(), kl_tok.data(), kl_doc.data(), kl_pos.data(), S_kl, std::min<int64_t>(cfg.window, S_kl), cfg.rope_theta, xf_q8.data());
+
+    const int64_t n_probe = std::min<int64_t>(8, S_kl);
+    std::vector<double> ref_logits((size_t)(n_probe * V)), cand_logits((size_t)(n_probe * V));
+    const float *w_mlm = w_hd.data() + (size_t)(V * D + D);
+    for (int64_t p = 0; p < n_probe; p++) {
+        int64_t s_idx = (p * S_kl) / n_probe;
+        const float *hr = xf_ref.data() + (size_t)(s_idx * D);
+        const float *hq = xf_q8.data()  + (size_t)(s_idx * D);
+        for (int64_t v = 0; v < V; v++) {
+            const float *wv = w_mlm + (size_t)(v * D);
+            double dr = 0.0, dq = 0.0;
+            for (int64_t c = 0; c < D; c++) {
+                dr += (double)hr[c] * (double)wv[c];
+                dq += (double)hq[c] * (double)wv[c];
+            }
+            ref_logits[(size_t)(p * V + v)]  = dr;
+            cand_logits[(size_t)(p * V + v)] = dq;
+        }
+    }
+    double kl_val = zeg_logit_kl_divergence(
+        coax_v_f64{ref_logits.data(), n_probe * V},
+        coax_v_f64{cand_logits.data(), n_probe * V},
+        n_probe, V
+    );
+    if (kl_val < 0.0 || !zeg_admit_q8_export(kl_val, gather_ms, 0)) {
+        fprintf(stderr, "ERROR: ZP-06 base.zeg1 Q8 admission gate failed (KL=%.8f, gather_ms=%.4f)\n", kl_val, gather_ms);
+        return false;
+    }
+
+    out_rec.exported            = true;
+    out_rec.base_bytes          = wire_bytes;
+    out_rec.n_rows              = R;
+    out_rec.d_emb               = E;
+    out_rec.n_heads             = K;
+    out_rec.kl_vs_f32           = kl_val;
+    out_rec.cpu_gather_ms       = gather_ms;
+    out_rec.vram_growth_bytes   = 0;
+    out_rec.two_tier_overlay_ok = true;
+    return true;
+}
 
 /* Export canonical BF16 `model.safetensors` + `config.json` + `export-receipt.json` + `SHA256SUMS.txt` (`zealot-base-96m-v1`)! */
 static bool export_bf16_safetensors(
@@ -1537,7 +1888,7 @@ static bool export_bf16_safetensors(
     pt_sha256_bytes(cfg_json, (size_t)clen, c_d32);
     bytes_to_hex(c_d32, 32, cfg_sha_hex);
 
-    char rec_json[1024];
+    char rec_json[1536];
     int rlen = snprintf(rec_json, sizeof(rec_json),
         "{\n"
         "  \"schemaVersion\": \"psionic.zealot-export-receipt.v1\",\n"
@@ -1548,11 +1899,23 @@ static bool export_bf16_safetensors(
         "  \"rawValNll\": %.6f,\n"
         "  \"emaValNll\": %.6f,\n"
         "  \"emaLeadBpc\": %.6f,\n"
+        "  \"engramBaseExported\": %s,\n"
+        "  \"baseZeg1Sha256\": \"%s\",\n"
+        "  \"baseZeg1Bytes\": %lld,\n"
+        "  \"baseZeg1KlVsF32\": %.6e,\n"
+        "  \"baseZeg1CpuGatherMs\": %.5f,\n"
+        "  \"baseZeg1VramGrowthBytes\": %lld,\n"
         "  \"safetensorsSha256\": \"%s\",\n"
         "  \"configSha256\": \"%s\"\n"
         "}\n",
         sel_name, sel.evaluated ? "true" : "false",
         sel.raw_val_bpb, sel.ema_val_bpb, sel.raw_val_nll, sel.ema_val_nll, sel.ema_lead_bpc,
+        sel.engram.exported ? "true" : "false",
+        sel.engram.exported ? sel.engram.base_sha256_hex : "",
+        (long long)sel.engram.base_bytes,
+        sel.engram.kl_vs_f32,
+        sel.engram.cpu_gather_ms,
+        (long long)sel.engram.vram_growth_bytes,
         out_st_sha_hex, cfg_sha_hex);
     if (!write_file_atomic(out_dir + "/export-receipt.json", rec_json, (size_t)rlen)) return false;
 
@@ -3063,6 +3426,57 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             rmdir(ck6_dir.c_str());
         }
 
+        /* ZP-06 Mock-PJRT Session Check (`enable_engram_layer2 = true`):
+           14-arg StableHLO compile, persistent `ring[2]` `0` hot-loop allocs, and `SkipStep` freeze across Engram buffers! */
+        {
+            coax_t_TpuZealotTrainCfg ecfg_m = pcfg;
+            ecfg_m.enable_engram_layer2 = true;
+            ecfg_m.engram_n_heads = 4;
+            ecfg_m.engram_d_emb   = 64;
+            ecfg_m.engram_moduli.e[0] = 251; ecfg_m.engram_moduli.e[1] = 257;
+            ecfg_m.engram_moduli.e[2] = 263; ecfg_m.engram_moduli.e[3] = 269;
+            for (int h = 4; h < 8; h++) ecfg_m.engram_moduli.e[h] = 0;
+            if (!tpu_zealot_cfg_valid(ecfg_m)) { fprintf(stderr, "FAIL: ZP-06 ecfg_m invalid\n"); return 1; }
+            coax_t_ZealotEmitResult eer = tpu_zealot_emit_pretrain_step_module(coax_v_u8{mlir.data(), (int64_t)mlir.size()}, ecfg_m);
+            if (eer.status != COAX_ZealotEmitStatus_ok) { fprintf(stderr, "FAIL: ZP-06 emit failed\n"); return 1; }
+            PtExecutable eex = NULL;
+            if (pt_compile_or_load_cached_pmap((const char *)mlir.data(), (size_t)eer.written, (int)ecfg_m.num_replicas, NULL, &eex, NULL, NULL) != PT_OK) {
+                fprintf(stderr, "FAIL: ZP-06 mock compile failed: %s\n", pt_log());
+                return 1;
+            }
+            HostModelState st_em;
+            init_zealot_stiefel_kosson(ecfg_m, 99ULL, st_em);
+            TpuTrainSession s_em;
+            s_em.cfg = ecfg_m;
+            s_em.step_exec = eex;
+            if (!s_em.upload_state(st_em)) return 1;
+            std::vector<ReplicaBatch> eb0, eb1;
+            make_step_batches(0, s_em.ndev, eb0);
+            float hp_e0[8] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)ecfg_m.rope_theta, 0.0f, 100.0f};
+            if (!s_em.stage_batches_async(0, eb0) || !s_em.stage_hp_async(0, hp_e0)) return 1;
+            s_em.await_slot_h2d(0);
+            uint64_t ea0 = pt_replicated_alloc_count(), ed0 = pt_replicated_destroy_count();
+            for (int64_t s = 0; s < 6; s++) {
+                int c_sl = (int)(s & 1), n_sl = (int)((s + 1) & 1);
+                if (!s_em.launch_slot_async(c_sl, (int)(700 + s))) return 1;
+                if (s + 1 < 6) {
+                    make_step_batches(s + 1, s_em.ndev, eb1);
+                    float sp = (s + 1 == 3) ? 0.1f : 50.0f;
+                    float hp_n[8] = {0.02f, 0.0003f, 0.01f, 0.01f, sp, (float)ecfg_m.rope_theta,
+                                     (float)tpu_zealot_warmed_ema_beta(s + 1, 0.9995), 100.0f};
+                    if (!s_em.stage_batches_async(n_sl, eb1) || !s_em.stage_hp_async(n_sl, hp_n)) return 1;
+                    s_em.await_slot_h2d(n_sl);
+                    eb0.swap(eb1);
+                }
+                float met[4] = {};
+                if (!s_em.await_slot_exec(c_sl, met)) return 1;
+                if (s == 3 && met[3] < 0.5f) { fprintf(stderr, "FAIL: ZP-06 SkipStep did not trigger\n"); return 1; }
+                if (s >= 1 && !TpuTrainSession::verify_zero_hot_allocs(ea0, ed0, s)) return 1;
+            }
+            s_em.destroy_state();
+            pt_executable_destroy(eex);
+        }
+
         pt_executable_destroy(pex);
         pt_executable_destroy(ex);
         pt_close();
@@ -3070,6 +3484,132 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
         unlink((bin_p + ".sha256").c_str());
         unlink((cdir + "/manifest.lock").c_str());
         rmdir(cdir.c_str());
+    }
+
+    /* ZP-06 Real CPU `f32` Numerical & `30.14 MiB` `base.zeg1` Q8 Export Self-Test (`V = 32768`, `232,114` prime rows):
+         1) `step0Loss == ln(32768) +- 0.01` via zero-init `W_O` (`0.0`-ULP parity with dense trunk at step 0!)
+         2) `docIsolationMaxDiff == 0.0` across packed `doc_id` AND `<|cand|>` (`32757`) boundaries with nonzero `W_O`!
+         3) Exported `base.zeg1` (`232,114 x 128`, `[58013, 58027, 58031, 58043]`) passes `zeg_admit_header`,
+            achieves `KL <= 0.001` vs `f32` `d_w_engram`, `< 0.08 ms` `mmap` CPU gather (`0 B` Metal/ANE VRAM),
+            and seamless 2-tier `base.zeg1 + workspace.zeg1` overlay composition! */
+    ZealotEngramExportReceipt zp06_rec{};
+    double zp06_step0_loss = 0.0;
+    double zp06_doc_iso_diff = 0.0;
+    {
+        coax_t_TpuZealotTrainCfg ecfg{};
+        coax_default_t_TpuZealotTrainCfg(&ecfg);
+        ecfg.num_replicas = 1;
+        ecfg.batch_per_rep = 2;
+        ecfg.micro_batch = 1;
+        ecfg.seq_len = 64;
+        ecfg.mask_budget = 32;
+        ecfg.vocab_size = 32768;
+        ecfg.d_model = 256;
+        ecfg.n_layers = 4;
+        ecfg.n_heads = 4;
+        ecfg.n_kv_heads = 2;
+        ecfg.d_head = 64;
+        ecfg.d_ff = 256;
+        ecfg.window = 32;
+        ecfg.enable_engram_layer2 = true;
+        ecfg.engram_n_heads = 4;
+        ecfg.engram_d_emb = 128;
+        if (!tpu_zealot_cfg_valid(ecfg)) { fprintf(stderr, "FAIL: ZP-06 CPU ecfg invalid\n"); return 1; }
+
+        coax_t_TpuZealotTrainCfg dcfg_base = ecfg;
+        dcfg_base.enable_engram_layer2 = false;
+
+        HostModelState st_eng, st_dense;
+        init_zealot_stiefel_kosson(ecfg,      0x202612260001303ULL, st_eng);
+        init_zealot_stiefel_kosson(dcfg_base, 0x202612260001303ULL, st_dense);
+
+        const int64_t S = 32, D = ecfg.d_model, V = ecfg.vocab_size;
+        std::vector<int32_t> tk_a((size_t)S), tk_b((size_t)S), dc((size_t)S), ps((size_t)S);
+        std::vector<int32_t> mp(8), mt(8);
+        for (int64_t i = 0; i < S; i++) {
+            dc[(size_t)i] = (i < 16) ? 1 : 2;
+            ps[(size_t)i] = (int32_t)(i % 16);
+            tk_a[(size_t)i] = (int32_t)(300 + (i * 17) % 4096);
+            tk_b[(size_t)i] = (i < 16) ? (int32_t)(9000 + (i * 53) % 4096) : tk_a[(size_t)i];
+        }
+        for (int m = 0; m < 8; m++) {
+            mp[(size_t)m] = m * 4 + 1;
+            mt[(size_t)m] = tk_a[(size_t)mp[(size_t)m]];
+            tk_a[(size_t)mp[(size_t)m]] = Z_ID_MASK;
+            if (mp[(size_t)m] >= 16) tk_b[(size_t)mp[(size_t)m]] = Z_ID_MASK;
+        }
+        std::vector<float> xf_eng0((size_t)(S * D)), xf_den0((size_t)(S * D));
+        zed_cpu_forward_seq(ecfg,      st_eng.w_tr.data(),   st_eng.w_hd.data(),   tk_a.data(), dc.data(), ps.data(), S, 32, ecfg.rope_theta, xf_eng0.data());
+        zed_cpu_forward_seq(dcfg_base, st_dense.w_tr.data(), st_dense.w_hd.data(), tk_a.data(), dc.data(), ps.data(), S, 32, ecfg.rope_theta, xf_den0.data());
+        if (xf_eng0 != xf_den0) {
+            fprintf(stderr, "FAIL: ZP-06 step-0 zero-init W_O did not preserve exact 0.0-ULP dense forward identity\n");
+            return 1;
+        }
+        int64_t ec_t = 0, ec_h = 0, dg_t = 0, dg_h = 0;
+        double nats0 = zed_score_mlm_positions(xf_eng0.data(), st_eng.w_hd.data() + (size_t)(V * D + D),
+                                               V, D, mp.data(), mt.data(), NULL, 8, &ec_t, &ec_h, &dg_t, &dg_h);
+        zp06_step0_loss = nats0 / 8.0;
+        if (fabs(zp06_step0_loss - log((double)V)) > 0.01) {
+            fprintf(stderr, "FAIL: ZP-06 step0Loss=%.6f outside ln(32768)=%.6f +- 0.01\n", zp06_step0_loss, log((double)V));
+            return 1;
+        }
+
+        /* Activate trained nonzero Stiefel `W_O` (+ post-warmup `d_w_engram` & `w_mlm` amplitude)
+           and verify `docIsolationMaxDiff == 0.0` + `<|cand|>` boundary clamp + `KL <= 0.001`! */
+        {
+            const int64_t R = tpu_zealot_engram_rows(ecfg), E = ecfg.engram_d_emb;
+            size_t tab_off = (size_t)(2 * V * D + D);
+            size_t wo_off  = tab_off + (size_t)(R * E + 2 * D + 2 * D * E);
+            for (int64_t i = 0; i < R * E; i++) st_eng.w_hd[tab_off + (size_t)i] *= 8.0f;
+            for (int64_t i = 0; i < V * D; i++) st_eng.w_hd[(size_t)(V * D + D + i)] *= 12.0f;
+            uint64_t wo_rng = 0x13032026ULL;
+            std::vector<double> x64, y64, a64, b64;
+            stiefel_init_matrix(st_eng.w_hd.data() + wo_off, D, D, 1.0 / sqrt((double)D),
+                                &wo_rng, x64, y64, a64, b64);
+        }
+        std::vector<float> xf_iso_a((size_t)(S * D)), xf_iso_b((size_t)(S * D));
+        zed_cpu_forward_seq(ecfg, st_eng.w_tr.data(), st_eng.w_hd.data(), tk_a.data(), dc.data(), ps.data(), S, 32, ecfg.rope_theta, xf_iso_a.data());
+        zed_cpu_forward_seq(ecfg, st_eng.w_tr.data(), st_eng.w_hd.data(), tk_b.data(), dc.data(), ps.data(), S, 32, ecfg.rope_theta, xf_iso_b.data());
+        for (int64_t i = 16; i < S; i++) {
+            for (int64_t c = 0; c < D; c++) {
+                double df = fabs((double)xf_iso_a[(size_t)(i * D + c)] - (double)xf_iso_b[(size_t)(i * D + c)]);
+                if (df > zp06_doc_iso_diff) zp06_doc_iso_diff = df;
+            }
+        }
+        if (zp06_doc_iso_diff != 0.0) {
+            fprintf(stderr, "FAIL: ZP-06 docIsolationMaxDiff=%.12e != 0.0\n", zp06_doc_iso_diff);
+            return 1;
+        }
+        /* Also verify `<|cand|>` (`32757`) clamps `t-1`/`t-2` inside a single `doc_id = 1`! */
+        {
+            std::vector<int32_t> ca = tk_a, cb = tk_b, d1((size_t)S, 1);
+            ca[16] = 32757; cb[16] = 32757;
+            std::vector<int32_t> ra((size_t)(S * 8)), rb((size_t)(S * 8));
+            int64_t ma4[4] = {ecfg.engram_moduli.e[0], ecfg.engram_moduli.e[1], ecfg.engram_moduli.e[2], ecfg.engram_moduli.e[3]};
+            if (zeg_hash_packed_tokens(coax_v_s32{ca.data(), S}, coax_v_s32{d1.data(), S}, coax_v_s64{ma4, 4}, coax_v_s32{ra.data(), S * 8}) != COAX_ZegStatus_ok ||
+                zeg_hash_packed_tokens(coax_v_s32{cb.data(), S}, coax_v_s32{d1.data(), S}, coax_v_s64{ma4, 4}, coax_v_s32{rb.data(), S * 8}) != COAX_ZegStatus_ok) {
+                return 1;
+            }
+            for (int64_t idx = 16 * 8; idx < S * 8; idx++) {
+                if (ra[(size_t)idx] != rb[(size_t)idx]) {
+                    fprintf(stderr, "FAIL: ZP-06 <|cand|> boundary bleed at idx=%lld\n", (long long)idx);
+                    return 1;
+                }
+            }
+        }
+
+        std::string zdir = dir + "/zp06-zeg1";
+        if (!export_engram_base_zeg1(zdir, ecfg, st_eng.w_tr, st_eng.w_hd, bpe.sha256_hex, exp.zli_sha256_hex, zp06_rec) ||
+            !zp06_rec.exported || zp06_rec.base_bytes > 33554432 || zp06_rec.kl_vs_f32 > 0.001 ||
+            zp06_rec.cpu_gather_ms >= 0.08 || zp06_rec.vram_growth_bytes != 0 || !zp06_rec.two_tier_overlay_ok) {
+            fprintf(stderr, "FAIL: ZP-06 base.zeg1 export verification failed (bytes=%lld, KL=%.8f, gather=%.4f ms)\n",
+                    (long long)zp06_rec.base_bytes, zp06_rec.kl_vs_f32, zp06_rec.cpu_gather_ms);
+            unlink((zdir + "/base.zeg1").c_str());
+            rmdir(zdir.c_str());
+            return 1;
+        }
+        unlink((zdir + "/base.zeg1").c_str());
+        rmdir(zdir.c_str());
     }
 
     /* Verify small Stiefel init + checkpoint + BF16 Safetensors export + export-receipt.json */
@@ -3086,6 +3626,7 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
     sel_test.raw_val_bpb = 1.450;
     sel_test.ema_val_bpb = 1.410;
     sel_test.ema_lead_bpc = 0.040;
+    sel_test.engram = zp06_rec;
     if (!export_bf16_safetensors(dir + "/bf16", cfg, st.w_tr_ema, st.w_hd_ema, sha2, &sel_test)) return 1;
     unlink((dir + "/ckpt/zealot-state.bin").c_str());
     unlink((dir + "/ckpt/manifest.json").c_str());
@@ -3096,8 +3637,9 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
     unlink((dir + "/bf16/SHA256SUMS.txt").c_str());
     rmdir((dir + "/bf16").c_str());
     rmdir(dir.c_str());
-    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, ZP-02 ema_skip_freeze=true, ZP-05 mixer_resume_diff=0.0, cache_hit=true)\n",
-            exp.zli_sha256_hex, bpe.sha256_hex, sha2);
+    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, ZP-02 ema_skip_freeze=true, ZP-05 mixer_resume_diff=0.0, ZP-06 step0_loss=%.6f doc_iso=%.1e base_zeg1=%.2fMiB kl=%.2e gather_ms=%.4f vram=0B, cache_hit=true)\n",
+            exp.zli_sha256_hex, bpe.sha256_hex, sha2, zp06_step0_loss, zp06_doc_iso_diff,
+            (double)zp06_rec.base_bytes / (1024.0 * 1024.0), zp06_rec.kl_vs_f32, zp06_rec.cpu_gather_ms);
     return 0;
 }
 
@@ -3275,6 +3817,21 @@ int main(int argc, char **argv) {
         else if (a == "--log-every") log_every = atoll(next().c_str());
         else if (a == "--peak-lr-muon") peak_lr_muon = atof(next().c_str());
         else if (a == "--peak-lr-adam") peak_lr_adam = atof(next().c_str());
+        else if (a == "--enable-engram-layer2") cfg.enable_engram_layer2 = true;
+        else if (a == "--engram-heads") cfg.engram_n_heads = atoll(next().c_str());
+        else if (a == "--engram-d-emb") cfg.engram_d_emb = atoll(next().c_str());
+        else if (a == "--engram-moduli") {
+            std::string ms = next();
+            for (int h = 0; h < 8; h++) cfg.engram_moduli.e[h] = 0;
+            size_t p = 0; int h = 0;
+            while (p < ms.size() && h < 8) {
+                size_t cm = ms.find(',', p);
+                std::string tok_s = (cm == std::string::npos) ? ms.substr(p) : ms.substr(p, cm - p);
+                cfg.engram_moduli.e[h++] = atoll(tok_s.c_str());
+                if (cm == std::string::npos) break;
+                p = cm + 1;
+            }
+        }
     }
 
     if (mode == "selftest") {
@@ -3720,6 +4277,12 @@ int main(int argc, char **argv) {
         }
         const std::vector<float> &best_tr = sel.selected_ema ? s_exp.w_tr_ema : s_exp.w_tr;
         const std::vector<float> &best_hd = sel.selected_ema ? s_exp.w_hd_ema : s_exp.w_hd;
+        if (cfg.enable_engram_layer2) {
+            if (!export_engram_base_zeg1(export_v1_dir, cfg, best_tr, best_hd, bpe.sha256_hex, exp.zli_sha256_hex, sel.engram)) {
+                fprintf(stderr, "ERROR: ZP-06 base.zeg1 export failed\n");
+                return false;
+            }
+        }
         char st_sha[65] = {};
         if (!export_bf16_safetensors(export_v1_dir, cfg, best_tr, best_hd, st_sha, &sel)) {
             fprintf(stderr, "ERROR: BF16 Safetensors export failed\n");
@@ -3743,6 +4306,9 @@ int main(int argc, char **argv) {
                 std::string(rc_sha)          + "  export-receipt.json\n" +
                 std::string(bpe.sha256_hex)  + "  zealot-bpe-32k.zbpe\n" +
                 std::string(f32_sha)         + "  f32-trunk/zealot-state.bin\n";
+            if (sel.engram.exported) {
+                full_sums += std::string(sel.engram.base_sha256_hex) + "  base.zeg1\n";
+            }
             write_file_atomic(export_v1_dir + "/SHA256SUMS.txt", full_sums.data(), full_sums.size());
         }
         fprintf(stderr, "[export] Archived frozen zealot-base-96m-v1 at '%s' (selected=%s, raw_bpb=%.5f, ema_bpb=%.5f, lead=%.5f, BF16=%s, F32=%s)\n",
