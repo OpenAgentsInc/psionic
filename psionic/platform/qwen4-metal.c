@@ -1262,6 +1262,8 @@ struct Qwen4Session {
     int               q4c1_drop_in_decode;
     int               q4c1_drop_prefill_cols;
     int               q4c1_drop_decode_cols;
+    Qwen4MoeHarvestFn moe_harvest_cb;
+    void             *moe_harvest_ctx;
     int               next_save_is_fork;
     int               next_save_is_endpoint;
     int               l3_pipelined_in_apply;
@@ -7799,7 +7801,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     const int can_icb = (!async_ple && !s->load_fence_armed && n_tok == 1 && !has_ov && logits_mode == 1 && !save_verify_ring &&
                          s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
                          !s->is_slot_clone && s->gdn_pend_fold_a == 0 && s->qsa_repool_nb == 0 &&
-                         !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 && !s->cartridge_active &&
+                         !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 && !s->cartridge_active && !s->moe_harvest_cb &&
                          s->verify_pen_cnt == 0 && (use_icb_env && atoi(use_icb_env) != 0) &&
                          (!no_icb_env || atoi(no_icb_env) == 0) && !getenv("PM_PASS_PROF"));
     if (can_icb) {
@@ -7988,7 +7990,7 @@ static int run_trunk_chunk(Qwen4Session *s,
     int m5_output_hc_done = 0;
     const int can_m5_fast_1 = (s->m5_mode && s->m5_chain_ready && !async_ple && !s->load_fence_armed && n_tok == 1 && !save_verify_ring &&
                                start_il == 0 && s->layer_start == 0 && s->layer_end == (int)hp->n_layer &&
-                               !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0);
+                               !s->trunk_has_tree && !s->qsa_has_tree_mask && s->n_lora_binds == 0 && !s->moe_harvest_cb);
     if (st == PM_OK && can_m5_fast_1) {
         const int n_layer = (int)hp->n_layer;
         const int df_dst_eff = (s->dflash_ready && df_keep > 0) ? df_dst_row : -1;
@@ -8073,6 +8075,23 @@ static int run_trunk_chunk(Qwen4Session *s,
                            &L->hc_ffn_norm, &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
                            1, 1, 0, s->cur_x_buf, 0);
         if (st != PM_OK) break;
+
+        if (s->moe_harvest_cb && n_tok > 0) {
+            double gs_hv = 0.0;
+            st = pm_wait(b, &gs_hv);
+            if (st != PM_OK) break;
+            b = NULL;
+            const float *hx = (const float *)pm_contents(s->cur_x_buf);
+            const float *hi = s->hc_inj_buf ? (const float *)pm_contents(s->hc_inj_buf) : NULL;
+            s->moe_harvest_cb(s->moe_harvest_ctx, il, n_tok, hx, hi);
+            s->cur_x_q8_ntok = 0;
+            s->gdn_q8_ntok = 0;
+            s->attn_q8_ntok = 0;
+            s->shexp_q8_ntok = 0;
+            s->hc_u_q8_ntok = 0;
+            st = pm_begin_concurrent_slot(&b, s->m4_slot++ & 1);
+            if (st != PM_OK) break;
+        }
 
         const Q4F32Vec *next_norm = NULL;
         int norm_last = 0;
@@ -13441,6 +13460,23 @@ static int run_trunk_stage_chunk(Qwen4Session *s,
                            1, 1, 0, s->cur_x_buf, 0);
         if (st != PM_OK) break;
 
+        if (s->moe_harvest_cb && n_tok > 0) {
+            double gs_hv = 0.0;
+            st = pm_wait(b, &gs_hv);
+            if (st != PM_OK) break;
+            b = NULL;
+            const float *hx = (const float *)pm_contents(s->cur_x_buf);
+            const float *hi = s->hc_inj_buf ? (const float *)pm_contents(s->hc_inj_buf) : NULL;
+            s->moe_harvest_cb(s->moe_harvest_ctx, il, n_tok, hx, hi);
+            s->cur_x_q8_ntok = 0;
+            s->gdn_q8_ntok = 0;
+            s->attn_q8_ntok = 0;
+            s->shexp_q8_ntok = 0;
+            s->hc_u_q8_ntok = 0;
+            st = pm_begin_concurrent_slot(&b, s->m4_slot++ & 1);
+            if (st != PM_OK) break;
+        }
+
         const Q4F32Vec *next_norm = NULL;
         int norm_last = 0;
         if (fold_ok) {
@@ -17319,6 +17355,12 @@ int qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4CartridgeInfo *out)
     if (!s || !s->cartridge_active) return 0;
     *out = s->cartridge_info;
     return 1;
+}
+
+void qwen4_set_moe_harvest_cb(Qwen4Session *s, Qwen4MoeHarvestFn fn, void *ctx) {
+    if (!s) return;
+    s->moe_harvest_cb  = fn;
+    s->moe_harvest_ctx = fn ? ctx : NULL;
 }
 
 void qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s) {

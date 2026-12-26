@@ -302,7 +302,12 @@ const char *qwen4_session_active_lora_id(const Qwen4Session *s);
 const char *qwen4_session_active_lora_path(const Qwen4Session *s);
 float       qwen4_session_active_lora_scale(const Qwen4Session *s);
 
-/* Q4C1 (`psionic#1310`): Ragged-width 16-channel-tiled sparse MoE cartridge hot-swap & zero-FLOP dropped_route_mass telemetry. */
+/* Q4C1 (`psionic#1310` / `#1311`): Ragged-width 16-channel-tiled sparse MoE cartridge hot-swap,
+   zero-FLOP dropped_route_mass telemetry, and zero-SGD activation harvest callback. */
+typedef void (*Qwen4MoeHarvestFn)(void *ctx, int il, int n_tokens,
+                                  const float *x_ffn_norm, const float *inj_ffn);
+void qwen4_set_moe_harvest_cb(Qwen4Session *s, Qwen4MoeHarvestFn fn, void *ctx);
+
 typedef struct {
     float prefill_mean;
     float prefill_p95;

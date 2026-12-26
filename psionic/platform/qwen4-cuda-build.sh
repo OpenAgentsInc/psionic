@@ -12628,6 +12628,7 @@ else
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
 #load "$repo/psionic/lib/qwen4/moe.coax";
+#load "$repo/psionic/lib/qwen4/carve-algebra.coax";
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
 #load "$repo/psionic/lib/roofline-ceiling.coax";
@@ -12658,6 +12659,7 @@ EOF
     "$repo/psionic/lib/batch-coax.coax"
   psionic_copy_trust_receipt "$out/psionic-qwen4-serve$q4_exe.trust.json" \
     "$out/psionic-qwen4-cli$q4_exe.trust.json" \
+    "$out/psionic-qwen4-carve$q4_exe.trust.json" \
     "$out/psionic-dflash2-bench$q4_exe.trust.json"
   if [[ "${EMIT_ONLY:-0}" == "1" ]]; then
     echo "emitted $out/qwen4-kernels-cuda.cu and $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}"
@@ -12729,7 +12731,14 @@ if [[ "$target" != "windows" && "$(uname -s)" == "Linux" ]]; then
   core_objs+=("$out/obj/linux-glibc-compat.o")
 fi
 for unit in cuda-host cuda-cc-worker cuda-breakable-graph batch-scheduler psionic-prefix-pool psionic-sgmv-lora psionic-http-serve parent-watch qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
-  "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
+  unit_extra=()
+  if [ "$unit" = "qwen4-gguf" ]; then
+    unit_extra=(-O3)
+    if [ "$target" != windows ] && [ "$(uname -m)" = "x86_64" ]; then
+      unit_extra+=(-mavx2 -mfma)
+    fi
+  fi
+  "$cc" "${cflags[@]}" ${unit_extra[@]+"${unit_extra[@]}"} -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 if [[ -f "$here/qwen4-dflash.c" ]]; then
   "$cc" "${cflags[@]}" -c "$here/qwen4-dflash.c" -o "$out/obj/qwen4-dflash.o"
@@ -12756,6 +12765,16 @@ if [[ -f "$here/qwen4-cli.c" ]]; then
   "$cc" "${cflags[@]}" -c "$here/qwen4-cli.c" -o "$out/obj/qwen4-cli.o"
   "$cc" "${core_objs[@]}" "$out/obj/qwen4-cli.o" ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-qwen4-cli$exe"
   built_bins+=("$out/psionic-qwen4-cli$exe")
+fi
+
+if [[ -f "$here/qwen4-carve.c" ]]; then
+  carve_extra=(-O3 -ffp-contract=fast)
+  if [ "$target" != windows ] && [ "$(uname -m)" = "x86_64" ]; then
+    carve_extra+=(-mavx2 -mfma)
+  fi
+  "$cc" "${cflags[@]}" "${carve_extra[@]}" -c "$here/qwen4-carve.c" -o "$out/obj/qwen4-carve.o"
+  "$cc" "${core_objs[@]}" "$out/obj/qwen4-carve.o" ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-qwen4-carve$exe"
+  built_bins+=("$out/psionic-qwen4-carve$exe")
 fi
 
 if [[ -f "$here/dflash2-bench.c" && -f "$here/psionic-dflash2.c" ]]; then

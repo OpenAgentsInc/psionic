@@ -1,6 +1,15 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (94 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (95 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## Zero-SGD Coupled MoE OBS + Programmable Neuron Algebra & Recovery-DAgger carver (`carve-algebra.coax` + `psionic-qwen4-carve`) enforces Ch. 247 blindness, prompt+response 6-gram disjointness, and domain-matched `G_pull` (`psionic#1311`)
+
+`psionic/lib/qwen4/carve-algebra.coax` (`#authority`, `#export_c`, 0 surviving mutants) and `psionic/platform/qwen4-carve.c` (`psionic-qwen4-carve`) carve `~2.37 GB` `Q4C1` (`12.5%` `6B`) coding specialists and `<= 6s` `0.5%` `Micro-Jev` feasibility probes directly from promoted `PQ4A` GGUF weights without SGD:
+1. **Fail-closed anti-LARP & structural admission (`q4_carve_admit_spec`):** Unconditionally rejects `density_gu != 1.0`, `density_dn != 1.0`, `ple_enabled == false`, `dn_out_compressed == true`, `blind_svd_used == true`, `gpull_is_philosophy == true`, `scale_comp == true` on `<= 1%` cuts, any Ch. 247 holdout/confirm/vault identifier (`tb2_vault10_holdout`, `tb41_confirm`, `tb41_vault`), or any 6-word content n-gram overlap across **both** donor prompts and teacher response bodies against held-out eval suites.
+2. **Reusable `32,768`-token INT8-g64 vault + Coupled OBS + Additive Recovery-DAgger (`H_vault + 0.5 H_rec`):** `--build-vault` caches `1-Chol-Rev` upper-Cholesky $U_x$ (`damp_x = 0.05`) in `Q4VH`; `--mode carve` computes 1-pass 4-law (`loudness`, `l2`, domain-matched 4-stream HC `pullback`, depth-ramped `decision`) per-layer L1-normalized Neuron Algebra (`base + lang_A + lang_B - slop`), solves closed-form Coupled OBS + Recovery-DAgger `W_down` ridge refit ($\alpha = 5.0$ base / $10.0$ donor), and emits `SHA256SUMS`-verified `Q4C1` shards with zero stray files.
+3. **`<= 6s` `probe_0p5` separability gate & balanced-donor bias calibration:** `--mode probe_0p5` runs stratified 2-fold out-of-fold `0.5%` `adaptive_pow` (`floor=0`, `scale_comp=false`) probing and `q4_carve_calibrate_binary_probe` (`donor_bias = mean(logits)`) to screen System-1 tasks before TPU training.
+
+Check: `./coax/bin/coax test psionic/lib/qwen4/carve-algebra.coax --pkg coax=coax/lib`, `./coax/bin/coax mutate psionic/lib/qwen4/carve-algebra.coax --changed origin/main --pkg coax=coax/lib` (0 surviving mutants), `./psionic/platform/qwen4-build.sh`, and `psionic-qwen4-carve --self-test`.
 
 ## `Q4C1` ragged-width sparse MoE cartridge ABI (`safetensors-bridge.coax` + `moe.coax`) enforces 16-channel tiling, non-destructive `shared_down_delta` hot-swap, and zero-sync `dropped_route_mass` telemetry (`psionic#1310`)
 

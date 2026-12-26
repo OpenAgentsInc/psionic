@@ -1639,6 +1639,9 @@ Q4_WEAK_HOOK int qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4Cartri
     if (out) memset(out, 0, sizeof(*out));
     return 0;
 }
+Q4_WEAK_HOOK void qwen4_set_moe_harvest_cb(Qwen4Session *s, Qwen4MoeHarvestFn fn, void *ctx) {
+    (void)s; (void)fn; (void)ctx;
+}
 Q4_WEAK_HOOK void qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s) { (void)s; }
 Q4_WEAK_HOOK void qwen4_session_begin_dropped_route_phase(Qwen4Session *s, int is_decode_phase) {
     (void)s; (void)is_decode_phase;

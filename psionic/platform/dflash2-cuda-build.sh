@@ -60,6 +60,7 @@ if [[ "$coax" != "skip" ]]; then
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
 #load "$repo/psionic/lib/qwen4/moe.coax";
+#load "$repo/psionic/lib/qwen4/carve-algebra.coax";
 #load "$repo/psionic/lib/qwen4/gdn-wy-cuda.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
 EOF

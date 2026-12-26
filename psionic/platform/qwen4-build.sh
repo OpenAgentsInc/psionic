@@ -94,6 +94,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 #load "$repo/psionic/lib/qwen4/safetensors-bridge.coax";
 #load "$repo/psionic/lib/qwen4/moe.coax";
+#load "$repo/psionic/lib/qwen4/carve-algebra.coax";
 #load "$repo/psionic/lib/responses/store-policy.coax";
 #load "$repo/psionic/lib/roofline-ceiling.coax";
 #load "$repo/psionic/lib/qwen4/dvocab-policy.coax";
@@ -152,12 +153,15 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/parent-watch.c" -o "$out/obj/parent-watch.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-exec-call.c" -o "$out/obj/psionic-exec-call.o" & pids+=($!)
-/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -O3 -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
 /usr/bin/clang -x objective-c -fobjc-arc "${cflags[@]}" -Wno-deprecated-declarations -c "$here/qwen4-metal.c" -o "$out/obj/qwen4-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -I"$out" -DPSIONIC_SANDBOX_HEADER=\"psionic-qwen4-serve.seccomp.h\" -DPSIONIC_HAS_SERVE_BOUNDARY_COAX=1 -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-cli.c" -o "$out/obj/qwen4-cli.o" & pids+=($!)
+if [[ -f "$here/qwen4-carve.c" ]]; then
+  /usr/bin/clang -std=c11 "${cflags[@]}" -O3 -ffp-contract=fast -c "$here/qwen4-carve.c" -o "$out/obj/qwen4-carve.o" & pids+=($!)
+fi
 if [[ -f "$here/qwen4-vision.c" ]]; then
   /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-vision.c" -o "$out/obj/qwen4-vision.o" & pids+=($!)
   extra_objs+=("$out/obj/qwen4-vision.o")
@@ -190,6 +194,12 @@ pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "${common_objs[@]}" "$out/obj/qwen4-cli.o" \
   -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-cli" & pids+=($!)
+if [[ -f "$here/qwen4-carve.c" ]]; then
+  psionic_copy_trust_receipt "$out/psionic-qwen4-serve.trust.json" "$out/psionic-qwen4-carve.trust.json" 2>/dev/null || true
+  /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
+    "${common_objs[@]}" "$out/obj/qwen4-carve.o" \
+    -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-carve" & pids+=($!)
+fi
 for p in "${pids[@]}"; do wait "$p"; done
 
-echo "built $out/psionic-qwen4-serve, $out/psionic-qwen4-cli, and $out/qwen4-kernels.metal"
+echo "built $out/psionic-qwen4-serve, $out/psionic-qwen4-cli, $out/psionic-qwen4-carve, and $out/qwen4-kernels.metal"

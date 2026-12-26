@@ -1359,6 +1359,8 @@ struct Qwen4Session {
     int                    q4c1_drop_prefill_cols;
     int                    q4c1_drop_decode_cols;
     int                    q4c1_drop_dirty;
+    Qwen4MoeHarvestFn      moe_harvest_cb;
+    void                  *moe_harvest_ctx;
 
     /* Phase 9A: Native 5-Layer DFlash2 Block-Diffusion Drafter (`B = 8`) */
     int                    dflash_ready;
@@ -11490,8 +11492,29 @@ static int q4_launch_moe_finalize_warp_per_token(Qwen4Session *s, int n_tokens, 
     return q4_call(s, Q4K_MOE_FINALIZE_WARP_PER_TOKEN, items, 17, afin);
 }
 
+static void q4_invoke_moe_harvest_cb(Qwen4Session *s, int il, int n_tokens,
+                                     PcBuffer d_cur_in, PcBuffer d_inj_ffn) {
+    if (!s || !s->moe_harvest_cb || n_tokens <= 0) return;
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    if (il < 0 || il >= (int)hp->n_layer) return;
+    size_t nx = (size_t)n_tokens * (size_t)hp->n_embd;
+    size_t ni = (d_inj_ffn && hp->hc_count > 0) ? ((size_t)n_tokens * (size_t)hp->hc_count) : 0u;
+    float *hx = (float *)malloc((nx > 0 ? nx : 1u) * sizeof(float));
+    float *hi = ni > 0 ? (float *)malloc(ni * sizeof(float)) : NULL;
+    if (hx && q4_d2h_sync(s, hx, d_cur_in, nx * sizeof(float)) == 0) {
+        if (hi && q4_d2h_sync(s, hi, d_inj_ffn, ni * sizeof(float)) != 0) {
+            free(hi);
+            hi = NULL;
+        }
+        s->moe_harvest_cb(s->moe_harvest_ctx, il, n_tokens, hx, hi);
+    }
+    free(hx);
+    free(hi);
+}
+
 static int q4_run_moe_layer(Qwen4Session *s, const Q4CudaLayer *L, int il, int n_tokens,
                             PcBuffer d_cur_in, PcBuffer d_out) {
+    q4_invoke_moe_harvest_cb(s, il, n_tokens, d_cur_in, 0);
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     int64_t n_embd = hp->n_embd;
 
@@ -11914,6 +11937,7 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                                PcBuffer d_cur_in, PcBuffer d_inj_ffn,
                                PcBuffer *io_res_cur, PcBuffer *io_res_alt) {
     (void)L_unused;
+    q4_invoke_moe_harvest_cb(s, il, n_tokens, d_cur_in, d_inj_ffn);
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     int64_t n_embd  = hp->n_embd;
     int64_t hc      = hp->hc_count;
@@ -15287,7 +15311,7 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
     int can_pf_bg = (!can_graph && s->use_cuda_graph && s->prefill_breakable_graph != NULL &&
                      !(s->prefill_profile == 1 && n_tokens >= 512) &&
                      !(no_pf_graph && no_pf_graph[0] && strcmp(no_pf_graph, "0") != 0) &&
-                     !pc_prof_active() && !s->has_legacy_lora_binds && !s->cartridge_active && s->offloaded_moe_layers == 0 &&
+                     !pc_prof_active() && !s->has_legacy_lora_binds && !s->cartridge_active && !s->moe_harvest_cb && s->offloaded_moe_layers == 0 &&
                      !s->trunk_has_tree && !save_ring && n_tokens >= 16 &&
                      (logits_mode == 0 || logits_mode == 1 || logits_mode == 3 || n_tokens <= lg_cap_pf) &&
                      hp->n_layer > 0 &&
@@ -24098,6 +24122,12 @@ int qwen4_session_cartridge_info(const Qwen4Session *s, Qwen4CartridgeInfo *out)
     if (!s || !s->cartridge_active) return 0;
     *out = s->cartridge_info;
     return 1;
+}
+
+void qwen4_set_moe_harvest_cb(Qwen4Session *s, Qwen4MoeHarvestFn fn, void *ctx) {
+    if (!s) return;
+    s->moe_harvest_cb  = fn;
+    s->moe_harvest_ctx = fn ? ctx : NULL;
 }
 
 void qwen4_session_reset_dropped_route_telemetry(Qwen4Session *s) {
