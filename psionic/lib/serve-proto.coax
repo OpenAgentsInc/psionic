@@ -364,51 +364,90 @@ sp_probabilities :: (j:[]Json,a:[]SpArena,choice:So_ChoiceAnswer,score:So_ScoreA
     r.ok=true;return r;
 }
 SpPair :: struct {ok:bool;choice:So_ChoiceAnswer;score:So_ScoreAnswer;}
+sp_skip_value :: (j:[]Json)->bool {
+    t:=json_next(j);if t==JSON_ERROR || t==JSON_END || t==JSON_OBJECT_END || t==JSON_ARRAY_END {return false;}
+    if t!=JSON_OBJECT && t!=JSON_ARRAY {return true;}
+    depth:=1;
+    while depth>0 {
+        t=json_next(j);if t==JSON_ERROR || t==JSON_END {return false;}
+        if t==JSON_OBJECT || t==JSON_ARRAY {depth+=1;}
+        else if t==JSON_OBJECT_END || t==JSON_ARRAY_END {depth-=1;}
+    }
+    return true;
+}
+sp_peek_answer_kind :: (j:[]Json)->string {
+    s:=[1]Json.[j[0]];kind:="";seen:=false;
+    while true {
+        t:=json_next(s[..]);if t==JSON_OBJECT_END {break;}
+        if t!=JSON_STRING {return "";}
+        key:=json_text(s[..]);
+        if json_is(key,"type") {
+            if seen || json_next(s[..])!=JSON_STRING {return "";}
+            kind=json_text(s[..]);seen=true;
+        } else {
+            if !sp_skip_value(s[..]) {return "";}
+        }
+    }
+    return kind;
+}
 // One answer object from the body (its opening token just read) as an Answer.
 sp_one_answer :: (j:[]Json,a:[]SpArena)->So_Answer {
-    bad:=So_Answer.{error=1};kind:="";noul:So__pb_F64;selected:="";has_selected:=false;
-    choice:=So_ChoiceAnswer_new();score:=So_ScoreAnswer_new();
+    bad:=So_Answer.{error=1};kind:=sp_peek_answer_kind(j);if kind=="" {return bad;}
+    noul:So__pb_F64;conf:So__pb_F64;score_v:So__pb_F64;
+    choice_txt:="";has_choice:=false;selected:="";has_selected:=false;
+    prob_j:[1]Json;has_prob:=false;leg_j:[1]Json;has_leg:=false;
     while true {
         t:=json_next(j);if t==JSON_OBJECT_END {break;}
         key:=json_text(j);
         if json_is(key,"probabilities") {
-            r:=sp_probabilities(j,a,choice,score,kind=="choice");if !r.ok {return bad;}choice=r.choice;score=r.score;
+            if kind!="choice" && kind!="score" {return bad;}
+            prob_j[0]=j[0];has_prob=true;if !sp_skip_value(j) {return bad;}
             continue;
         }
         if json_is(key,"legend") {
-            if json_next(j)!=JSON_OBJECT {return bad;}
-            ping:=sp_take(a,65536);pong:=sp_take(a,65536);flip:=false;
-            while true {
-                t=json_next(j);if t==JSON_OBJECT_END {break;}
-                raw:=json_text(j);name:=sp_take(a,raw.count);kn:=json_unescape(raw,name);
-                t=json_next(j);value:=sp_json_entry(j,a,0);if kn<0 || value.error!=0 {return bad;}
-                f:=So_EntryField_set_key(So_EntryField_new(),cast(string)name[0..<kn],sp_take(a,kn+16));
-                f=So_EntryField_set_value(f,value,sp_take(a,f.wire.count+value.wire.count+16));
-                buffer:=ping;if flip {buffer=pong;}flip=!flip;
-                score=So_ScoreAnswer_append_legend(score,f,buffer);if score.error!=0 {return bad;}
-            }
+            if kind!="score" {return bad;}
+            leg_j[0]=j[0];has_leg=true;if !sp_skip_value(j) {return bad;}
             continue;
         }
         t=json_next(j);text:=json_text(j);
         if json_is(key,"type") {kind=text;}
         else if json_is(key,"noul") {noul=sp_decimal(text);if !noul.present {return bad;}}
-        else if json_is(key,"choice") {choice=So_ChoiceAnswer_set_choice(choice,text,sp_take(a,choice.wire.count+text.count+16));}
+        else if json_is(key,"choice") {choice_txt=text;has_choice=true;}
         else if json_is(key,"selected") {selected=text;has_selected=true;}
-        else if json_is(key,"confidence") || json_is(key,"score") {
-            v:=sp_decimal(text);if !v.present {return bad;}
-            if json_is(key,"score") {score=So_ScoreAnswer_set_score(score,v.value,sp_take(a,score.wire.count+16));}
-            else if kind=="choice" {choice=So_ChoiceAnswer_set_confidence(choice,v.value,sp_take(a,choice.wire.count+16));}
-            else {score=So_ScoreAnswer_set_confidence(score,v.value,sp_take(a,score.wire.count+16));}
-        }
+        else if json_is(key,"confidence") {conf=sp_decimal(text);if !conf.present {return bad;}}
+        else if json_is(key,"score") {score_v=sp_decimal(text);if !score_v.present {return bad;}}
         else {return bad;}
     }
     answer:=So_Answer_new();
     if kind=="noul" {
         n:=So_NoulAnswer_set_noul(So_NoulAnswer_new(),noul.value,sp_take(a,16));
         answer=So_Answer_set_noul(answer,n,sp_take(a,n.wire.count+16));
-    } else if kind=="choice" {answer=So_Answer_set_choice(answer,choice,sp_take(a,choice.wire.count+16));}
-    else if kind=="score" {answer=So_Answer_set_score(answer,score,sp_take(a,score.wire.count+16));}
-    else {return bad;}
+    } else if kind=="choice" {
+        choice:=So_ChoiceAnswer_new();score:=So_ScoreAnswer_new();
+        if has_choice {choice=So_ChoiceAnswer_set_choice(choice,choice_txt,sp_take(a,choice.wire.count+choice_txt.count+16));}
+        if conf.present {choice=So_ChoiceAnswer_set_confidence(choice,conf.value,sp_take(a,choice.wire.count+16));}
+        if has_prob {r:=sp_probabilities(prob_j[..],a,choice,score,true);if !r.ok {return bad;}choice=r.choice;}
+        answer=So_Answer_set_choice(answer,choice,sp_take(a,choice.wire.count+16));
+    } else if kind=="score" {
+        choice:=So_ChoiceAnswer_new();score:=So_ScoreAnswer_new();
+        if score_v.present {score=So_ScoreAnswer_set_score(score,score_v.value,sp_take(a,score.wire.count+16));}
+        if conf.present {score=So_ScoreAnswer_set_confidence(score,conf.value,sp_take(a,score.wire.count+16));}
+        if has_leg {
+            if json_next(leg_j[..])!=JSON_OBJECT {return bad;}
+            ping:=sp_take(a,65536);pong:=sp_take(a,65536);flip:=false;
+            while true {
+                t:=json_next(leg_j[..]);if t==JSON_OBJECT_END {break;}
+                raw:=json_text(leg_j[..]);name:=sp_take(a,raw.count);kn:=json_unescape(raw,name);
+                t=json_next(leg_j[..]);value:=sp_json_entry(leg_j[..],a,0);if kn<0 || value.error!=0 {return bad;}
+                f:=So_EntryField_set_key(So_EntryField_new(),cast(string)name[0..<kn],sp_take(a,kn+16));
+                f=So_EntryField_set_value(f,value,sp_take(a,f.wire.count+value.wire.count+16));
+                buffer:=ping;if flip {buffer=pong;}flip=!flip;
+                score=So_ScoreAnswer_append_legend(score,f,buffer);if score.error!=0 {return bad;}
+            }
+        }
+        if has_prob {r:=sp_probabilities(prob_j[..],a,choice,score,false);if !r.ok {return bad;}score=r.score;}
+        answer=So_Answer_set_score(answer,score,sp_take(a,score.wire.count+16));
+    } else {return bad;}
     if has_selected {answer=So_Answer_set_selected(answer,selected,sp_take(a,answer.wire.count+selected.count+16));}
     return answer;
 }
@@ -503,15 +542,15 @@ sp_v1beta1_base64 :: (src:[]u8,out:[]u8,at:int)->int {
 
 sp_v1beta1_write_temp :: (out:[]u8,at:int,temp:f64)->SpOut {
     if at<0 {return SpOut.{code=SvCode.limit_exceeded};}
-    if !(temp>0.0) || !(temp<=1000.0) {return SpOut.{code=SvCode.unsupported_input};}
+    if !(temp>=0.0000005) || !(temp<=1000.0) {return SpOut.{code=SvCode.unsupported_input};}
     scaled:=cast(int)floor(temp*1000000.0+0.5);
     whole:=scaled/1000000;frac:=scaled%1000000;
     n:=json_write_int(out,at,whole);n=json_raw(out,n,".");
-    if n<0 || n+6>out.count {return SpOut.{code=SvCode.limit_exceeded};}
-    if frac==0 {n=json_raw(out,n,"0");if n<0 {return SpOut.{code=SvCode.limit_exceeded};}return SpOut.{at=n};}
+    if n==-1 || n+6>out.count {return SpOut.{code=SvCode.limit_exceeded};}
+    if frac==0 {out[n]='0';return SpOut.{at=n+1};}
     digits:[6]u8;v:=frac;
     for k:0..<6 {digits[5-k]=cast(u8)('0'+(v%10));v/=10;}
-    nd:=6;while nd>1 && digits[nd-1]=='0' {nd-=1;}
+    nd:=6;while digits[nd-1]=='0' {nd-=1;}
     for k:0..<nd {out[n+k]=digits[k];}
     return SpOut.{at=n+nd};
 }
@@ -695,36 +734,54 @@ sp_v1beta1_probabilities :: (j:[]Json,a:[]SpArena,choice:Sol_ChoiceAnswerV1Beta1
     r.ok=true;return r;
 }
 
+sp_span_buf_cap :: (rem:int)->int {
+    if rem>=2097152 {return 524288;}
+    if rem>=524288 {return 163840;}
+    return 65536;
+}
+
+sp_v1beta1_buf_cap :: (arena_len:int)->int {
+    if arena_len>=4194304 {return 1048576;}
+    return SV_BODY_MAX;
+}
+
 sp_v1beta1_spans :: (j:[]Json,a:[]SpArena)->Sol_LocateAnswer {
     bad:=Sol_LocateAnswer.{error=1};
     if json_next(j)!=JSON_ARRAY {return bad;}
-    ping:=sp_take(a,65536);pong:=sp_take(a,65536);flip:=false;
+    span_cap:=sp_span_buf_cap(a[0].bytes.count-a[0].used);
+    ping:=sp_take(a,span_cap);pong:=sp_take(a,span_cap);flip:=false;
+    if ping.count==0 || pong.count==0 {return bad;}
     loc:=Sol_LocateAnswer_new();
     while true {
         t:=json_next(j);if t==JSON_ARRAY_END {break;}
         if t!=JSON_OBJECT {return bad;}
         sp:=Sol_LocateSpan_new();
         has_start:=false;has_end:=false;has_text:=false;has_score:=false;
+        st_v:=cast(u32)0;en_v:=cast(u32)0;txt_s:="";sc_v:=0.0;
         while true {
             t=json_next(j);if t==JSON_OBJECT_END {break;}
             k:=json_text(j);t=json_next(j);
             if json_is(k,"start") {
                 iv:=json_int(json_text(j));if t!=JSON_NUMBER || !iv.ok || iv.value<0 || iv.value>4294967295 {return bad;}
-                sp=Sol_LocateSpan_set_start(sp,cast(u32)iv.value,sp_take(a,sp.wire.count+16));has_start=true;
+                st_v=cast(u32)iv.value;has_start=true;
             } else if json_is(k,"end") {
                 iv:=json_int(json_text(j));if t!=JSON_NUMBER || !iv.ok || iv.value<0 || iv.value>4294967295 {return bad;}
-                sp=Sol_LocateSpan_set_end(sp,cast(u32)iv.value,sp_take(a,sp.wire.count+16));has_end=true;
+                en_v=cast(u32)iv.value;has_end=true;
             } else if json_is(k,"text") {
                 if t!=JSON_STRING {return bad;}
                 raw:=json_text(j);txt:=sp_take(a,raw.count);tn:=json_unescape(raw,txt);if tn<0 {return bad;}
-                sp=Sol_LocateSpan_set_text(sp,cast(string)txt[0..<tn],sp_take(a,sp.wire.count+tn+16));has_text=true;
+                txt_s=cast(string)txt[0..<tn];has_text=true;
             } else if json_is(k,"score") {
                 dv:=sp_decimal(json_text(j));if t!=JSON_NUMBER || !dv.present {return bad;}
-                sp=Sol_LocateSpan_set_score(sp,dv.value,sp_take(a,sp.wire.count+16));has_score=true;
+                sc_v=dv.value;has_score=true;
             } else {return bad;}
-            if sp.error!=0 {return bad;}
         }
         if !has_start || !has_end || !has_text || !has_score {return bad;}
+        sp=Sol_LocateSpan_set_start(sp,st_v,sp_take(a,16));
+        sp=Sol_LocateSpan_set_end(sp,en_v,sp_take(a,sp.wire.count+16));
+        sp=Sol_LocateSpan_set_text(sp,txt_s,sp_take(a,sp.wire.count+txt_s.count+16));
+        sp=Sol_LocateSpan_set_score(sp,sc_v,sp_take(a,sp.wire.count+16));
+        if sp.error!=0 {return bad;}
         buffer:=ping;if flip {buffer=pong;}flip=!flip;
         loc=Sol_LocateAnswer_append_spans(loc,sp,buffer);
         if loc.error!=0 {return bad;}
@@ -733,49 +790,32 @@ sp_v1beta1_spans :: (j:[]Json,a:[]SpArena)->Sol_LocateAnswer {
 }
 
 sp_v1beta1_one_answer :: (j:[]Json,a:[]SpArena)->Sol_AnswerV1Beta1 {
-    bad:=Sol_AnswerV1Beta1.{error=1};kind:="";noul_val:So__pb_F64;selected:="";has_selected:=false;
-    noul_msg:=Sol_NoulAnswerV1Beta1_new();
-    choice:=Sol_ChoiceAnswerV1Beta1_new();
-    score:=Sol_ScoreAnswer255_new();
+    bad:=Sol_AnswerV1Beta1.{error=1};kind:=sp_peek_answer_kind(j);if kind=="" {return bad;}
+    noul_val:So__pb_F64;conf_v:So__pb_F64;score_v:So__pb_F64;
+    choice_txt:="";has_choice:=false;selected:="";has_selected:=false;
+    prob_j:[1]Json;has_prob:=false;leg_j:[1]Json;has_leg:=false;log_j:[1]Json;has_log:=false;
     locate:=Sol_LocateAnswer_new();
     while true {
         t:=json_next(j);if t==JSON_OBJECT_END {break;}
         key:=json_text(j);
         if json_is(key,"probabilities") {
-            r:=sp_v1beta1_probabilities(j,a,choice,score,kind=="choice");if !r.ok {return bad;}choice=r.choice;score=r.score;
+            if kind!="choice" && kind!="score" {return bad;}
+            prob_j[0]=j[0];has_prob=true;if !sp_skip_value(j) {return bad;}
             continue;
         }
         if json_is(key,"legend") {
-            if json_next(j)!=JSON_OBJECT {return bad;}
-            ping:=sp_take(a,65536);pong:=sp_take(a,65536);flip:=false;
-            while true {
-                t=json_next(j);if t==JSON_OBJECT_END {break;}
-                raw:=json_text(j);name:=sp_take(a,raw.count);kn:=json_unescape(raw,name);
-                t=json_next(j);value:=sp_v1beta1_json_entry(j,a,0);if kn<0 || value.error!=0 {return bad;}
-                f:=Sol_EntryField_set_key(Sol_EntryField_new(),cast(string)name[0..<kn],sp_take(a,kn+16));
-                f=Sol_EntryField_set_value(f,value,sp_take(a,f.wire.count+value.wire.count+16));
-                buffer:=ping;if flip {buffer=pong;}flip=!flip;
-                score=Sol_ScoreAnswer255_append_legend(score,f,buffer);if score.error!=0 {return bad;}
-            }
+            if kind!="score" {return bad;}
+            leg_j[0]=j[0];has_leg=true;if !sp_skip_value(j) {return bad;}
             continue;
         }
         if json_is(key,"spans") {
+            if kind!="locate" {return bad;}
             locate=sp_v1beta1_spans(j,a);if locate.error!=0 {return bad;}
             continue;
         }
         if json_is(key,"logits") || json_is(key,"raw_logits") {
-            if json_next(j)!=JSON_ARRAY {return bad;}
-            ping:=sp_take(a,16384);pong:=sp_take(a,16384);flip:=false;
-            while true {
-                t=json_next(j);if t==JSON_ARRAY_END {break;}
-                dv:=sp_decimal(json_text(j));if t!=JSON_NUMBER || !dv.present {return bad;}
-                buffer:=ping;if flip {buffer=pong;}flip=!flip;
-                fv:=f32(dv.value);
-                if kind=="noul" {noul_msg=Sol_NoulAnswerV1Beta1_append_raw_logits(noul_msg,fv,buffer);if noul_msg.error!=0 {return bad;}}
-                else if kind=="choice" {choice=Sol_ChoiceAnswerV1Beta1_append_raw_logits(choice,fv,buffer);if choice.error!=0 {return bad;}}
-                else if kind=="score" {score=Sol_ScoreAnswer255_append_raw_logits(score,fv,buffer);if score.error!=0 {return bad;}}
-                else {return bad;}
-            }
+            if kind!="noul" && kind!="choice" && kind!="score" {return bad;}
+            log_j[0]=j[0];has_log=true;if !sp_skip_value(j) {return bad;}
             continue;
         }
         t=json_next(j);text:=json_text(j);
@@ -784,34 +824,68 @@ sp_v1beta1_one_answer :: (j:[]Json,a:[]SpArena)->Sol_AnswerV1Beta1 {
         else if json_is(key,"choice") {
             if t!=JSON_STRING {return bad;}
             ub:=sp_take(a,text.count);un:=json_unescape(text,ub);if un<0 {return bad;}
-            choice=Sol_ChoiceAnswerV1Beta1_set_choice(choice,cast(string)ub[0..<un],sp_take(a,choice.wire.count+un+16));
+            choice_txt=cast(string)ub[0..<un];has_choice=true;
         }
         else if json_is(key,"selected") {
             if t!=JSON_STRING {return bad;}
             ub:=sp_take(a,text.count);un:=json_unescape(text,ub);if un<0 {return bad;}
             selected=cast(string)ub[0..<un];has_selected=true;
         }
-        else if json_is(key,"confidence") || json_is(key,"score") {
-            v:=sp_decimal(text);if !v.present {return bad;}
-            if json_is(key,"score") {score=Sol_ScoreAnswer255_set_score(score,v.value,sp_take(a,score.wire.count+16));}
-            else if kind=="choice" {choice=Sol_ChoiceAnswerV1Beta1_set_confidence(choice,v.value,sp_take(a,choice.wire.count+16));}
-            else {score=Sol_ScoreAnswer255_set_confidence(score,v.value,sp_take(a,score.wire.count+16));}
+        else if json_is(key,"confidence") {
+            if kind!="choice" && kind!="score" {return bad;}
+            conf_v=sp_decimal(text);if !conf_v.present {return bad;}
+        }
+        else if json_is(key,"score") {
+            if kind!="score" {return bad;}
+            score_v=sp_decimal(text);if !score_v.present {return bad;}
         }
         else {return bad;}
     }
-    answer:=Sol_AnswerV1Beta1_new();
+    noul_msg:=Sol_NoulAnswerV1Beta1_new();choice:=Sol_ChoiceAnswerV1Beta1_new();score:=Sol_ScoreAnswer255_new();
     if kind=="noul" {
         if !noul_val.present {return bad;}
         noul_msg=Sol_NoulAnswerV1Beta1_set_noul(noul_msg,noul_val.value,sp_take(a,noul_msg.wire.count+16));
-        answer=Sol_AnswerV1Beta1_set_noul(answer,noul_msg,sp_take(a,noul_msg.wire.count+16));
     } else if kind=="choice" {
-        answer=Sol_AnswerV1Beta1_set_choice(answer,choice,sp_take(a,choice.wire.count+16));
+        if has_choice {choice=Sol_ChoiceAnswerV1Beta1_set_choice(choice,choice_txt,sp_take(a,choice.wire.count+choice_txt.count+16));}
+        if conf_v.present {choice=Sol_ChoiceAnswerV1Beta1_set_confidence(choice,conf_v.value,sp_take(a,choice.wire.count+16));}
+        if has_prob {r:=sp_v1beta1_probabilities(prob_j[..],a,choice,score,true);if !r.ok {return bad;}choice=r.choice;}
     } else if kind=="score" {
-        answer=Sol_AnswerV1Beta1_set_score(answer,score,sp_take(a,score.wire.count+16));
-    } else if kind=="locate" {
-        answer=Sol_AnswerV1Beta1_set_locate(answer,locate,sp_take(a,locate.wire.count+16));
-    } else {return bad;}
+        if score_v.present {score=Sol_ScoreAnswer255_set_score(score,score_v.value,sp_take(a,score.wire.count+16));}
+        if conf_v.present {score=Sol_ScoreAnswer255_set_confidence(score,conf_v.value,sp_take(a,score.wire.count+16));}
+        if has_leg {
+            if json_next(leg_j[..])!=JSON_OBJECT {return bad;}
+            ping:=sp_take(a,65536);pong:=sp_take(a,65536);flip:=false;
+            while true {
+                t:=json_next(leg_j[..]);if t==JSON_OBJECT_END {break;}
+                raw:=json_text(leg_j[..]);name:=sp_take(a,raw.count);kn:=json_unescape(raw,name);
+                t=json_next(leg_j[..]);value:=sp_v1beta1_json_entry(leg_j[..],a,0);if kn<0 || value.error!=0 {return bad;}
+                f:=Sol_EntryField_set_key(Sol_EntryField_new(),cast(string)name[0..<kn],sp_take(a,kn+16));
+                f=Sol_EntryField_set_value(f,value,sp_take(a,f.wire.count+value.wire.count+16));
+                buffer:=ping;if flip {buffer=pong;}flip=!flip;
+                score=Sol_ScoreAnswer255_append_legend(score,f,buffer);if score.error!=0 {return bad;}
+            }
+        }
+        if has_prob {r:=sp_v1beta1_probabilities(prob_j[..],a,choice,score,false);if !r.ok {return bad;}score=r.score;}
+    } else if kind!="locate" {return bad;}
+    if has_log {
+        if json_next(log_j[..])!=JSON_ARRAY {return bad;}
+        ping:=sp_take(a,16384);pong:=sp_take(a,16384);flip:=false;
+        while true {
+            t:=json_next(log_j[..]);if t==JSON_ARRAY_END {break;}
+            dv:=sp_decimal(json_text(log_j[..]));if t!=JSON_NUMBER || !dv.present {return bad;}
+            buffer:=ping;if flip {buffer=pong;}flip=!flip;
+            fv:=f32(dv.value);
+            if kind=="noul" {noul_msg=Sol_NoulAnswerV1Beta1_append_raw_logits(noul_msg,fv,buffer);if noul_msg.error!=0 {return bad;}}
+            else if kind=="choice" {choice=Sol_ChoiceAnswerV1Beta1_append_raw_logits(choice,fv,buffer);if choice.error!=0 {return bad;}}
+            else {score=Sol_ScoreAnswer255_append_raw_logits(score,fv,buffer);if score.error!=0 {return bad;}}
+        }
+    }
+    answer:=Sol_AnswerV1Beta1_new();
+    if kind=="noul" {answer=Sol_AnswerV1Beta1_set_noul(answer,noul_msg,sp_take(a,noul_msg.wire.count+16));}
+    else if kind=="choice" {answer=Sol_AnswerV1Beta1_set_choice(answer,choice,sp_take(a,choice.wire.count+16));}
+    else if kind=="score" {answer=Sol_AnswerV1Beta1_set_score(answer,score,sp_take(a,score.wire.count+16));}
     if has_selected {answer=Sol_AnswerV1Beta1_set_selected(answer,selected,sp_take(a,answer.wire.count+selected.count+16));}
+    if kind=="locate" {answer=Sol_AnswerV1Beta1_set_locate(answer,locate,sp_take(a,answer.wire.count+locate.wire.count+16));}
     return answer;
 }
 
@@ -819,8 +893,7 @@ sp_v1beta1_answer :: (body:string,out:[]u8,arena:[]u8)->SpBody #export_c #effect
     bad:=SpBody.{code=SvCode.internal};a:=[1]SpArena.[SpArena.{bytes=arena}];
     j:[1]Json;json_start_bounded(j[..],body,body.count,body.count);
     if json_next(j[..])!=JSON_OBJECT {return bad;}
-    buf_cap:=SV_BODY_MAX;
-    if arena.count>=4*1048576 {buf_cap=1048576;}
+    buf_cap:=sp_v1beta1_buf_cap(arena.count);
     r:=Sol_SystemOneLocateResponse_new();pair:=[2][]u8.[sp_take(a[..],buf_cap),sp_take(a[..],buf_cap)];held:=1;
     if pair[0].count==0 || pair[1].count==0 {return bad;}
     while true {
@@ -851,17 +924,21 @@ sp_v1beta1_answer :: (body:string,out:[]u8,arena:[]u8)->SpBody #export_c #effect
                 r=Sol_SystemOneLocateResponse_set_usage_null(r,Sol_Null_new(),buffer);
             } else if t==JSON_OBJECT {
                 u:=Sol_UsageV1Beta1_new();
+                has_in:=false;has_out:=false;has_seq:=false;
+                in_v:=cast(u64)0;out_v:=cast(u64)0;seq_v:=cast(u64)0;
                 while true {
                     t=json_next(j[..]);if t==JSON_OBJECT_END {break;}
                     uk:=json_text(j[..]);t=json_next(j[..]);uv:=json_int(json_text(j[..]));
                     if t!=JSON_NUMBER || !uv.ok || uv.value<0 {return bad;}
-                    uw:=sp_take(a[..],u.wire.count+16);
-                    if json_is(uk,"input_tokens") {u=Sol_UsageV1Beta1_set_input_tokens(u,cast(u64)uv.value,uw);}
-                    else if json_is(uk,"output_tokens") {u=Sol_UsageV1Beta1_set_output_tokens(u,cast(u64)uv.value,uw);}
-                    else if json_is(uk,"sequences") {u=Sol_UsageV1Beta1_set_sequences(u,cast(u64)uv.value,uw);}
+                    if json_is(uk,"input_tokens") {in_v=cast(u64)uv.value;has_in=true;}
+                    else if json_is(uk,"output_tokens") {out_v=cast(u64)uv.value;has_out=true;}
+                    else if json_is(uk,"sequences") {seq_v=cast(u64)uv.value;has_seq=true;}
                     else {return bad;}
-                    if u.error!=0 {return bad;}
                 }
+                if has_in {u=Sol_UsageV1Beta1_set_input_tokens(u,in_v,sp_take(a[..],u.wire.count+16));}
+                if has_out {u=Sol_UsageV1Beta1_set_output_tokens(u,out_v,sp_take(a[..],u.wire.count+16));}
+                if has_seq {u=Sol_UsageV1Beta1_set_sequences(u,seq_v,sp_take(a[..],u.wire.count+16));}
+                if u.error!=0 {return bad;}
                 r=Sol_SystemOneLocateResponse_set_usage(r,u,buffer);
             } else {return bad;}
         }
@@ -890,4 +967,77 @@ sp_v1beta1_answer :: (body:string,out:[]u8,arena:[]u8)->SpBody #export_c #effect
     n=json_raw(out,n,"\r\nContent-Length: ");n=json_write_int(out,n,encoded.wire.count);n=json_raw(out,n,"\r\nConnection: close\r\n\r\n");
     n=json_raw(out,n,cast(string)encoded.wire);if n<0 {return bad;}
     return SpBody.{from=0,to=n};
+}
+
+#test "regression 4A & 4B: arena span sizing, RFC 8259 key-order pre-scan, and temperature floor" {
+    #assert sp_span_buf_cap(0)==65536 && sp_span_buf_cap(524287)==65536;
+    #assert sp_span_buf_cap(524288)==163840 && sp_span_buf_cap(2097151)==163840;
+    #assert sp_span_buf_cap(2097152)==524288 && sp_span_buf_cap(8388608)==524288;
+    #assert sp_v1beta1_buf_cap(0)==SV_BODY_MAX && sp_v1beta1_buf_cap(4194303)==SV_BODY_MAX;
+    #assert sp_v1beta1_buf_cap(4194304)==1048576 && sp_v1beta1_buf_cap(8388608)==1048576;
+
+    j:[1]Json;
+    s1:="{\"probabilities\":{\"yes\":0.875,\"no\":0.125},\"logits\":[1.5,-0.5],\"confidence\":0.875,\"choice\":\"yes\",\"type\":\"choice\"}";
+    json_start_bounded(j[..],s1,s1.count,s1.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="choice";
+    // Pre-scan leaves j untouched at the opening '{' so the first key is still "probabilities".
+    #assert json_next(j[..])==JSON_STRING && json_text(j[..])=="probabilities";
+
+    s2:="{\"legend\":{\"low\":[\"L\",{\"k\":true}]},\"raw_logits\":[-1.0,2.0],\"score\":2.5,\"type\":\"score\",\"selected\":\"high\"}";
+    json_start_bounded(j[..],s2,s2.count,s2.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="score";
+
+    s3:="{\"spans\":[{\"start\":0,\"end\":4,\"text\":\"abcd\",\"score\":0.9}],\"type\":\"locate\"}";
+    json_start_bounded(j[..],s3,s3.count,s3.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="locate";
+
+    // Duplicate type, missing type, non-string type, and malformed nested JSON return "".
+    dup:="{\"type\":\"choice\",\"choice\":\"a\",\"type\":\"choice\"}";
+    json_start_bounded(j[..],dup,dup.count,dup.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    miss:="{\"choice\":\"a\",\"confidence\":0.9}";
+    json_start_bounded(j[..],miss,miss.count,miss.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    nonstr:="{\"type\":123}";
+    json_start_bounded(j[..],nonstr,nonstr.count,nonstr.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    trunc:="{\"a\":[1,2";
+    json_start_bounded(j[..],trunc,trunc.count,trunc.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    badkey:="{123";
+    json_start_bounded(j[..],badkey,badkey.count,badkey.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    truncobj:="{\"a\":{\"x\":1";
+    json_start_bounded(j[..],truncobj,truncobj.count,truncobj.count);
+    #assert json_next(j[..])==JSON_OBJECT && sp_peek_answer_kind(j[..])=="";
+    json_start_bounded(j[..],"[1,2",4,4);
+    #assert !sp_skip_value(j[..]);
+    json_start_bounded(j[..],"{\"x\":",5,5);
+    #assert !sp_skip_value(j[..]);
+    json_start_bounded(j[..],"}",1,1);
+    #assert !sp_skip_value(j[..]);
+    json_start_bounded(j[..],"]",1,1);
+    #assert !sp_skip_value(j[..]);
+    json_start_bounded(j[..],"",0,0);
+    #assert !sp_skip_value(j[..]);
+    json_start_bounded(j[..],"\"unterminated",13,13);
+    #assert !sp_skip_value(j[..]);
+
+    // Tiny positive temperature rounding to 0.0 is refused at the protobuf gate.
+    tb:[64]u8;
+    #assert sp_v1beta1_write_temp(tb[..],0,0.0).code==SvCode.unsupported_input;
+    #assert sp_v1beta1_write_temp(tb[..],0,1000.001).code==SvCode.unsupported_input;
+    tr0:=sp_v1beta1_write_temp(tb[..],0,1000.0);
+    #assert tr0.code==SvCode.none && tr0.at==6 && cast(string)tb[0..<6]=="1000.0";
+    #assert sp_v1beta1_write_temp(tb[..],0,0.000000499999).code==SvCode.unsupported_input;
+    tr1:=sp_v1beta1_write_temp(tb[..],0,0.0000005);
+    #assert tr1.code==SvCode.none && tr1.at==8 && cast(string)tb[0..<8]=="0.000001";
+    tr2:=sp_v1beta1_write_temp(tb[..],0,1.25);
+    #assert tr2.code==SvCode.none && tr2.at==4 && cast(string)tb[0..<4]=="1.25";
+    tr3:=sp_v1beta1_write_temp(tb[..],0,1.5);
+    #assert tr3.code==SvCode.none && tr3.at==3 && cast(string)tb[0..<3]=="1.5";
+    #assert sp_v1beta1_write_temp(tb[..],-1,1.0).code==SvCode.limit_exceeded;
+    #assert sp_v1beta1_write_temp(tb[0..<6],5,1.0).code==SvCode.limit_exceeded;
+    #assert sp_v1beta1_write_temp(tb[0..<7],0,1.25).code==SvCode.limit_exceeded;
+    #assert sp_v1beta1_write_temp(tb[0..<8],0,1.25).code==SvCode.none;
 }

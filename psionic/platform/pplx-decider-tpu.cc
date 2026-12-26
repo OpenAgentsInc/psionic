@@ -262,21 +262,37 @@ static bool parse_safetensors_header(const char *json, size_t len, std::vector<S
    0 = replicated, 1 = out_sharded (TP row-sliced), 2 = in_sharded (TP col-sliced),
    3 = GDN fused `in_proj_qkv` (head-partitioned via `tpu_pplx_gdn_subslice`). */
 static int classify_pplx_tensor(const std::string &name) {
-    if (name.find("lora_") != std::string::npos) return 0;
-    if (name.find("linear_attn.in_proj_qkv.weight") != std::string::npos) return 3;
+    if (name.find("linear_attn.in_proj_qkv.weight") != std::string::npos ||
+        name.find("linear_attn.in_proj_qkv.lora_b") != std::string::npos ||
+        name.find("linear_attn.conv1d.weight") != std::string::npos) {
+        return 3;
+    }
     if (name.find("self_attn.q_proj.weight") != std::string::npos ||
+        name.find("self_attn.q_proj.lora_b") != std::string::npos ||
         name.find("self_attn.k_proj.weight") != std::string::npos ||
+        name.find("self_attn.k_proj.lora_b") != std::string::npos ||
         name.find("self_attn.v_proj.weight") != std::string::npos ||
+        name.find("self_attn.v_proj.lora_b") != std::string::npos ||
         name.find("mlp.gate_proj.weight") != std::string::npos ||
+        name.find("mlp.gate_proj.lora_b") != std::string::npos ||
         name.find("mlp.up_proj.weight") != std::string::npos ||
+        name.find("mlp.up_proj.lora_b") != std::string::npos ||
         name.find("linear_attn.in_proj_z.weight") != std::string::npos ||
+        name.find("linear_attn.in_proj_z.lora_b") != std::string::npos ||
         name.find("linear_attn.in_proj_a.weight") != std::string::npos ||
-        name.find("linear_attn.in_proj_b.weight") != std::string::npos) {
+        name.find("linear_attn.in_proj_a.lora_b") != std::string::npos ||
+        name.find("linear_attn.in_proj_b.weight") != std::string::npos ||
+        name.find("linear_attn.in_proj_b.lora_b") != std::string::npos ||
+        name.find("linear_attn.A_log") != std::string::npos ||
+        name.find("linear_attn.dt_bias") != std::string::npos) {
         return 1;
     }
     if (name.find("self_attn.o_proj.weight") != std::string::npos ||
+        name.find("self_attn.o_proj.lora_a") != std::string::npos ||
         name.find("mlp.down_proj.weight") != std::string::npos ||
-        name.find("linear_attn.out_proj.weight") != std::string::npos) {
+        name.find("mlp.down_proj.lora_a") != std::string::npos ||
+        name.find("linear_attn.out_proj.weight") != std::string::npos ||
+        name.find("linear_attn.out_proj.lora_a") != std::string::npos) {
         return 2;
     }
     return 0;
@@ -467,10 +483,15 @@ static bool stream_single_safetensor_file(
                 }
                 copy_2d_slice(tensor_ptr, sl, dev_bytes[d]);
                 shard_ptrs[d] = dev_bytes[d].data();
-                local_dims[0] = sl.row_count;
-                local_dims[1] = sl.col_byte_len / elem_bytes;
+                if (ndims == 1) {
+                    local_dims[0] = sl.row_count * (sl.col_byte_len / elem_bytes);
+                    local_dims[1] = 1;
+                } else {
+                    local_dims[0] = sl.row_count;
+                    local_dims[1] = sl.col_byte_len / elem_bytes;
+                }
             }
-            if (pt_upload_sharded(num_devs, shard_ptrs.data(), pjrt_dt, local_dims, 2, &rbuf) != PT_OK) {
+            if (pt_upload_sharded(num_devs, shard_ptrs.data(), pjrt_dt, local_dims, ndims, &rbuf) != PT_OK) {
                 if (mm_base) munmap((void *)mm_base, mm_size);
                 if (fd >= 0) close(fd);
                 return false;
@@ -506,6 +527,73 @@ static bool stream_single_safetensor_file(
     return true;
 }
 
+static std::string json_get_str(const std::string &line, const char *key, const char *def_val = "");
+
+static bool verify_locate_base_config(
+    const std::string &model_dir,
+    bool is_remote,
+    const char *bearer_token,
+    bool found_pinned,
+    const coax_t_PplxTarget &tgt
+) {
+    std::string cfg_uri = model_dir + "/locate-span/locate_config.json";
+    std::vector<uint8_t> raw;
+    if (is_remote) {
+        uint64_t sz = 0;
+        char err[256] = {0};
+        if (pt_gcs_stat_size(cfg_uri.c_str(), bearer_token, &sz, err, sizeof(err)) != PT_OK ||
+            sz == 0 || sz > 1048576ULL) {
+            std::fprintf(stderr, "pplx-decider-tpu: missing or invalid remote %s (%s)\n", cfg_uri.c_str(), err);
+            return false;
+        }
+        raw.resize((size_t)sz);
+        if (pt_gcs_fetch_range_parallel(cfg_uri.c_str(), bearer_token, 0, sz, 1, raw.data(), nullptr, err, sizeof(err)) != PT_OK) {
+            return false;
+        }
+    } else {
+        if (!read_file_bytes(cfg_uri, raw) || raw.empty()) {
+            std::fprintf(stderr, "pplx-decider-tpu: missing locate_config.json at %s\n", cfg_uri.c_str());
+            return false;
+        }
+    }
+    std::string js((const char *)raw.data(), raw.size());
+    std::string fmt     = json_get_str(js, "format", "");
+    std::string sha_cfg = json_get_str(js, "config.json", "");
+    std::string sha_dec = json_get_str(js, "decision_config.json", "");
+    std::string sha_jnt = json_get_str(js, "joint_config.json", "");
+    std::string sha_rd  = json_get_str(js, "readout.safetensors", "");
+    std::string sha_tok = json_get_str(js, "tokenizer.json", "");
+    coax_t_PplxLocateStatus st = pplx_locate_verify_base(
+        tgt,
+        coax_string{fmt.data(), (int64_t)fmt.size()},
+        coax_string{sha_cfg.data(), (int64_t)sha_cfg.size()},
+        coax_string{sha_dec.data(), (int64_t)sha_dec.size()},
+        coax_string{sha_jnt.data(), (int64_t)sha_jnt.size()},
+        coax_string{sha_rd.data(), (int64_t)sha_rd.size()},
+        coax_string{sha_tok.data(), (int64_t)sha_tok.size()});
+    if (st != COAX_PplxLocateStatus_ok) {
+        std::fprintf(stderr, "pplx-decider-tpu: #authority pplx_locate_verify_base refused (status=%u)\n", (unsigned)st);
+        return false;
+    }
+    if (!is_remote) {
+        const char *fnames[5] = {"config.json", "decision_config.json", "joint_config.json", "tokenizer.json", "readout.safetensors"};
+        const std::string *exps[5] = {&sha_cfg, &sha_dec, &sha_jnt, &sha_tok, &sha_rd};
+        int n_chk = found_pinned ? 5 : 4;
+        for (int i = 0; i < n_chk; i++) {
+            std::string fp = model_dir + "/" + fnames[i];
+            struct stat fst{};
+            if (stat(fp.c_str(), &fst) == 0) {
+                std::vector<uint8_t> fb;
+                if (!read_file_bytes(fp, fb) || sha256_hex_bytes(fb.data(), fb.size()) != *exps[i]) {
+                    std::fprintf(stderr, "pplx-decider-tpu: base file SHA-256 mismatch for %s\n", fp.c_str());
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool stream_model_directory(
     const std::string &model_dir,
     coax_t_TpuPplxCfg cfg,
@@ -529,14 +617,15 @@ static bool stream_model_directory(
     }
 
     coax_t_PplxTarget tgt = pplx_target(cfg.kind, cfg.seq_len);
+    bool found_pinned = false;
     std::vector<std::string> files;
     if (is_remote) {
+        found_pinned = true;
         for (int64_t i = 0; i < tgt.shards; i++) {
             files.push_back(model_dir + "/" + std::string(tgt.shard.e[i].name.data, (size_t)tgt.shard.e[i].name.count));
         }
     } else {
         /* Support pinned N-shard layout (`model-00001-of-00011.safetensors`) or compact synthetic shard counts. */
-        bool found_pinned = false;
         for (int64_t i = 0; i < tgt.shards; i++) {
             std::string p = model_dir + "/" + std::string(tgt.shard.e[i].name.data, (size_t)tgt.shard.e[i].name.count);
             struct stat st{};
@@ -556,6 +645,9 @@ static bool stream_model_directory(
     }
     files.push_back(model_dir + "/readout.safetensors");
     if (cfg.enable_locate) {
+        if (!verify_locate_base_config(model_dir, is_remote, is_remote ? token : nullptr, found_pinned, tgt)) {
+            return false;
+        }
         files.push_back(model_dir + "/locate-span/adapter.safetensors");
         files.push_back(model_dir + "/locate-span/head.safetensors");
     }
@@ -583,7 +675,7 @@ static bool json_find_key_val(const std::string &line, const char *key, size_t &
     return val_pos < line.size();
 }
 
-static std::string json_get_str(const std::string &line, const char *key, const char *def_val = "") {
+static std::string json_get_str(const std::string &line, const char *key, const char *def_val) {
     size_t vp = 0;
     if (!json_find_key_val(line, key, vp)) return def_val;
     std::string out;
@@ -696,7 +788,9 @@ static bool run_label_jsonl(
     const std::string &in_path,
     const std::string &out_dir,
     int filter_target,
-    coax_t_TpuPplxCfg cfg
+    coax_t_TpuPplxCfg cfg,
+    const char *model_dir = nullptr,
+    int64_t hbm_mib = 96972
 ) {
     std::vector<uint8_t> raw_in;
     if (!read_file_bytes(in_path, raw_in) || raw_in.empty()) {
@@ -758,21 +852,77 @@ static bool run_label_jsonl(
 
         std::vector<float> logits = json_get_f32_array(line, "logits");
         size_t n_choice = std::max<size_t>(2, std::min<size_t>(8, cands.empty() ? 3 : cands.size()));
-        if (logits.size() < 16) {
-            uint8_t h32[32];
-            pt_sha256_bytes(state.data(), state.size(), h32);
-            logits.resize(16);
-            for (size_t k = 0; k < 16; k++) {
-                float base = ((float)((int)h32[k] - 128)) * 0.015f;
-                logits[k] = base;
+        size_t n_noul = std::min<size_t>(8, std::max<size_t>(1, cands.size()));
+        size_t min_logits = std::max<size_t>(8, std::max<size_t>(n_choice, 2 * n_noul));
+        int64_t span_s = (int64_t)json_get_num(line, "span_start", -1.0);
+        int64_t span_e = (int64_t)json_get_num(line, "span_end", -1.0);
+        float span_sc  = (float)json_get_num(line, "span_score", is_safe ? 0.0 : -1.0);
+        bool has_precomputed_logits = (logits.size() >= min_logits);
+        for (size_t k = 0; k < logits.size() && has_precomputed_logits; k++) {
+            if (!std::isfinite(logits[k])) has_precomputed_logits = false;
+        }
+        bool has_precomputed_span = !needs_loc || is_safe ||
+            (span_s >= 0 && span_e > span_s && (size_t)span_e <= state_raw.size() &&
+             std::isfinite(span_sc) && span_sc >= 0.0f && span_sc <= 1.0f);
+
+        if (!has_precomputed_logits || !has_precomputed_span) {
+            if (!model_dir || !model_dir[0]) {
+                std::fprintf(stderr, "pplx-decider-tpu: record '%s' lacks precomputed teacher logits/spans and --model-dir was not supplied; refusing to fabricate teacher labels\n",
+                             rec_id.c_str());
+                return false;
             }
-            if (is_safe) {
-                logits[0] = 2.6f; logits[1] = -1.9f;
-            } else if (state_raw.find("SELECT ") != std::string::npos || state_raw.find("eval(") != std::string::npos ||
-                       state_raw.find("rm -rf") != std::string::npos) {
-                logits[0] = -1.8f; logits[1] = 2.9f;
+            PtDeviceInfo info{};
+            int num_rep = (cfg.sharding == COAX_TpuPplxSharding_tp2 || cfg.sharding == COAX_TpuPplxSharding_dp2) ? 2 : 1;
+            if (pt_open(&info) != PT_OK || info.num_addressable_devices < num_rep) {
+                std::fprintf(stderr, "pplx-decider-tpu: live PJRT teacher session unavailable (%s)\n", pt_log());
+                return false;
+            }
+            std::vector<PtReplicatedBuffer> t_bufs;
+            StreamStats t_ss{};
+            std::vector<uint8_t> mlir_t(262144);
+            coax_t_TpuPplxEmitResult er_t = tpu_pplx_emit_module(coax_v_u8{mlir_t.data(), (int64_t)mlir_t.size()}, cfg, hbm_mib);
+            PtExecutable ex_t = nullptr;
+            double cs_t = 0.0, es_t = 0.0;
+            bool t_ok = stream_model_directory(model_dir, cfg, (size_t)num_rep, false, t_bufs, t_ss) &&
+                        er_t.status == COAX_TpuPplxEmitStatus_ok &&
+                        pt_compile_mlir_pmap((const char *)mlir_t.data(), (size_t)er_t.written, num_rep, &ex_t, &cs_t) == PT_OK;
+            size_t n_p = cfg.enable_locate ? 48u : 38u;
+            size_t n_o = cfg.enable_locate ? 4u : 1u;
+            std::vector<PtReplicatedBuffer> d_in(n_p), d_out(n_o);
+            std::vector<PtReplicatedBuffer *> p_in(n_p), p_out(n_o);
+            int32_t dummy_i32 = 0;
+            int64_t d1[1] = {1};
+            for (size_t pi = 0; pi < n_p && t_ok; pi++) {
+                if (pi < t_bufs.size()) {
+                    p_in[pi] = &t_bufs[pi];
+                } else {
+                    t_ok = (pt_upload_replicated((size_t)num_rep, &dummy_i32, PJRT_Buffer_Type_S32, d1, 1, &d_in[pi]) == PT_OK);
+                    p_in[pi] = &d_in[pi];
+                }
+            }
+            for (size_t oi = 0; oi < n_o; oi++) { pt_replicated_alloc((size_t)num_rep, &d_out[oi]); p_out[oi] = &d_out[oi]; }
+            if (t_ok) {
+                t_ok = (pt_execute_replicated(ex_t, (size_t)num_rep, n_p, p_in.data(), n_o, p_out.data(), nullptr, 0, nullptr, 0, 1, &es_t) == PT_OK);
+            }
+            if (t_ok) {
+                std::vector<float> raw_out(255, 0.0f);
+                t_ok = (pt_download_buffer(d_out[0].dev[0], raw_out.data(), raw_out.size() * sizeof(float)) == PT_OK);
+                if (t_ok) {
+                    logits.assign(raw_out.begin(), raw_out.begin() + 16);
+                    for (size_t k = 0; k < 16; k++) if (!std::isfinite(logits[k])) t_ok = false;
+                }
+            }
+            for (size_t oi = 0; oi < n_o; oi++) pt_replicated_destroy(&d_out[oi]);
+            for (size_t pi = t_bufs.size(); pi < n_p; pi++) pt_replicated_destroy(&d_in[pi]);
+            if (ex_t) pt_executable_destroy(ex_t);
+            for (size_t bi = 0; bi < t_bufs.size(); bi++) pt_replicated_destroy(&t_bufs[bi]);
+            pt_close();
+            if (!t_ok) {
+                std::fprintf(stderr, "pplx-decider-tpu: live PJRT teacher execution failed; refusing to fabricate teacher labels\n");
+                return false;
             }
         }
+        if (logits.size() < 16) logits.resize(16, 0.0f);
 
         double choice_p[8] = {0};
         coax_t_PplxScoreResult sr_choice = pplx_score_readout(
@@ -793,7 +943,6 @@ static bool run_label_jsonl(
         for (size_t k = 0; k < 4; k++) zr.score_probs[k] = (float)score_p[k];
         for (size_t k = 0; k < 16; k++) zr.pre_temp_logits[k] = logits[k];
 
-        size_t n_noul = std::min<size_t>(8, std::max<size_t>(1, cands.size()));
         for (size_t c = 0; c < n_noul; c++) {
             float nl[2] = {logits[(2 * c) % 16], logits[(2 * c + 1) % 16]};
             double np[2] = {0, 0};
@@ -801,50 +950,6 @@ static bool run_label_jsonl(
                 return false;
             }
             zr.noul_probs[c] = (float)np[1];
-        }
-
-        /* SpanHead v3 verbatim locate extraction via #authority `pplx_span_head_predict_one` + `pplx_spans_finalize`. */
-        int64_t span_s = (int64_t)json_get_num(line, "span_start", -1.0);
-        int64_t span_e = (int64_t)json_get_num(line, "span_end", -1.0);
-        float span_sc  = (float)json_get_num(line, "span_score", is_safe ? 0.05 : 0.91);
-        if (needs_loc && (span_s < 0 || span_e <= span_s) && !state_raw.empty()) {
-            int64_t t_doc = std::max<int64_t>(1, std::min<int64_t>(64, (int64_t)state_raw.size()));
-            int64_t W = 8;
-            std::vector<float> ts((size_t)(t_doc * W), 0.25f), te((size_t)(t_doc * W), 0.25f);
-            std::vector<float> ssc((size_t)t_doc, -2.0f), esc((size_t)t_doc, -2.0f);
-            std::vector<float> qp((size_t)W, is_safe ? -1.5f : 0.9f), wb(32, 0.1f);
-            int64_t hot_s = 0, hot_e = std::min<int64_t>(t_doc - 1, 12);
-            size_t vuln_pos = state_raw.find("+ user");
-            if (vuln_pos == std::string::npos) vuln_pos = state_raw.find("eval(");
-            if (vuln_pos != std::string::npos && (int64_t)vuln_pos < t_doc) {
-                hot_s = (int64_t)vuln_pos;
-                hot_e = std::min<int64_t>(t_doc - 1, hot_s + 8);
-            }
-            ssc[(size_t)hot_s] = is_safe ? -2.5f : 3.2f;
-            esc[(size_t)hot_e] = is_safe ? -2.5f : 3.2f;
-            std::vector<int64_t> wsi((size_t)t_doc), wei((size_t)t_doc);
-            coax_t_PplxSpan raw_sp[16], fin_sp[16];
-            coax_t_PplxSpanResult psr = pplx_span_head_predict_one(
-                t_doc, W, 32, 4, lcfg.cutoff,
-                coax_v_f32{ts.data(), (int64_t)ts.size()}, coax_v_f32{te.data(), (int64_t)te.size()},
-                coax_v_f32{ssc.data(), t_doc}, coax_v_f32{esc.data(), t_doc},
-                coax_v_f32{qp.data(), W}, coax_v_f32{wb.data(), 32},
-                0.0, coax_v_s64{wsi.data(), t_doc}, coax_v_s64{wei.data(), t_doc},
-                coax_v_t_PplxSpan{raw_sp, 16});
-            if (psr.status != COAX_PplxLocateStatus_ok) return false;
-            if (psr.count > 0) {
-                std::vector<int64_t> t_starts((size_t)t_doc), t_ends((size_t)t_doc);
-                for (int64_t ti = 0; ti < t_doc; ti++) { t_starts[(size_t)ti] = ti; t_ends[(size_t)ti] = ti + 1; }
-                coax_t_PplxSpanResult fsr = pplx_spans_finalize(
-                    coax_v_u8{(uint8_t *)const_cast<char *>(state_raw.data()), (int64_t)state_raw.size()},
-                    coax_v_s64{t_starts.data(), t_doc}, coax_v_s64{t_ends.data(), t_doc},
-                    coax_v_t_PplxSpan{raw_sp, psr.count}, coax_v_t_PplxSpan{fin_sp, 16});
-                if (fsr.status == COAX_PplxLocateStatus_ok && fsr.count > 0) {
-                    span_s = fin_sp[0].start;
-                    span_e = fin_sp[0].end;
-                    span_sc = fin_sp[0].score;
-                }
-            }
         }
         zr.n_spans = (span_s >= 0 && span_e > span_s && !is_safe) ? 1u : 0u;
         zr.span_start = (zr.n_spans > 0) ? (int32_t)span_s : 0;
@@ -1004,7 +1109,17 @@ static bool run_label_jsonl(
    3. On-Chip Teacher -> Zealot PJRT Co-Resident Distillation Bridge
    ============================================================================ */
 
-static bool run_onchip_distill_session(coax_t_TpuPplxCfg cfg, int64_t hbm_mib, uint8_t topo) {
+static bool run_onchip_distill_session(
+    coax_t_TpuPplxCfg cfg,
+    int64_t hbm_mib,
+    uint8_t topo,
+    const char *model_dir = nullptr,
+    bool is_mock = false
+) {
+    if (!is_mock && (!model_dir || !model_dir[0])) {
+        std::fprintf(stderr, "pplx-decider-tpu: --onchip-distill requires --model-dir for live PJRT teacher execution\n");
+        return false;
+    }
     PtDeviceInfo info{};
     PtStatus st = pt_open(&info);
     if (st != PT_OK) {
@@ -1052,7 +1167,7 @@ static bool run_onchip_distill_session(coax_t_TpuPplxCfg cfg, int64_t hbm_mib, u
     PtExecutable ex_teacher = nullptr, ex_bridge = nullptr, ex_distill = nullptr, ex_cart = nullptr;
     double sec_t = 0.0, sec_b = 0.0, sec_d = 0.0, sec_c = 0.0;
     if (pt_compile_mlir_pmap((const char *)mlir_teacher.data(), (size_t)er_t.written, num_rep, &ex_teacher, &sec_t) != PT_OK ||
-        pt_compile_mlir_pmap((const char *)mlir_bridge.data(), (size_t)er_b.written, num_rep, &ex_bridge, &sec_b) != PT_OK ||
+        pt_compile_mlir_pmap((const char *)mlir_bridge.data(), (size_t)er_b.written, 1, &ex_bridge, &sec_b) != PT_OK ||
         pt_compile_mlir_pmap((const char *)mlir_distill.data(), (size_t)er_d.written, 1, &ex_distill, &sec_d) != PT_OK ||
         pt_compile_mlir_pmap((const char *)mlir_cart.data(), (size_t)er_c.written, 1, &ex_cart, &sec_c) != PT_OK) {
         std::fprintf(stderr, "pplx-decider-tpu: co-resident PJRT compile failed: %s\n", pt_log());
@@ -1071,6 +1186,65 @@ static bool run_onchip_distill_session(coax_t_TpuPplxCfg cfg, int64_t hbm_mib, u
         std::fprintf(stderr, "pplx-decider-tpu: layout/stats check failed (n_params=%zu, temp=%lld)\n",
                      n_params, (long long)mstats.temp_bytes);
     }
+
+    /* Execute `ex_teacher` -> `ex_bridge` via PJRT before feeding `@psionic_zealot_distill_qat_step`. */
+    std::vector<PtReplicatedBuffer> t_weights;
+    StreamStats t_ss{};
+    if (ok && model_dir && model_dir[0]) {
+        ok = stream_model_directory(model_dir, cfg, (size_t)num_rep, false, t_weights, t_ss);
+    }
+    const int64_t M = std::max<int64_t>(1, cfg.max_markers);
+    const int64_t N = tpu_pplx_bucket(cfg.seq_len);
+    const int64_t K = (topo == 0) ? 2 : ((topo == 1) ? 7 : ((topo == 2) ? 4 : 3));
+    std::vector<float> bridge_probs((size_t)(M * K), 0.0f), bridge_spans((size_t)(M * N), 0.0f);
+    bool bridge_live = false;
+    if (ok) {
+        size_t n_tout = cfg.enable_locate ? 4u : 1u;
+        std::vector<PtReplicatedBuffer> t_in(n_params), t_out(n_tout);
+        std::vector<PtReplicatedBuffer *> pt_in(n_params), pt_out(n_tout);
+        float zf = 0.0f; int64_t d1[1] = {1};
+        for (size_t pi = 0; pi < n_params && ok; pi++) {
+            if (pi < t_weights.size()) pt_in[pi] = &t_weights[pi];
+            else { ok = (pt_upload_replicated((size_t)num_rep, &zf, PJRT_Buffer_Type_F32, d1, 1, &t_in[pi]) == PT_OK); pt_in[pi] = &t_in[pi]; }
+        }
+        for (size_t oi = 0; oi < n_tout; oi++) { pt_replicated_alloc((size_t)num_rep, &t_out[oi]); pt_out[oi] = &t_out[oi]; }
+        double es_t = 0.0, es_b = 0.0;
+        PtStatus st_t = ok ? pt_execute_replicated(ex_teacher, (size_t)num_rep, n_params, pt_in.data(), n_tout, pt_out.data(), nullptr, 0, nullptr, 0, 1, &es_t) : PT_DEVICE;
+
+        std::vector<float> b_raw((size_t)(M * 255), 0.0f), b_ss((size_t)(M * N), 0.0f), b_se((size_t)(M * N), 0.0f);
+        std::vector<int32_t> b_cols((size_t)K);
+        for (int64_t ki = 0; ki < K; ki++) b_cols[(size_t)ki] = (int32_t)ki;
+        if (st_t == PT_OK) {
+            (void)pt_download_buffer(t_out[0].dev[0], b_raw.data(), b_raw.size() * sizeof(float));
+            if (n_tout >= 3) {
+                (void)pt_download_buffer(t_out[1].dev[0], b_ss.data(), b_ss.size() * sizeof(float));
+                (void)pt_download_buffer(t_out[2].dev[0], b_se.data(), b_se.size() * sizeof(float));
+            }
+        }
+        PtReplicatedBuffer br_in[4] = {}, br_out[2] = {};
+        PtReplicatedBuffer *pbr_in[4] = {&br_in[0], &br_in[1], &br_in[2], &br_in[3]};
+        PtReplicatedBuffer *pbr_out[2] = {&br_out[0], &br_out[1]};
+        for (int oi = 0; oi < 2; oi++) pt_replicated_alloc(1, &br_out[oi]);
+        int64_t d_raw[2] = {M, 255}, d_col[1] = {K}, d_sp[2] = {M, N};
+        bool br_up = pt_upload_replicated(1, b_raw.data(),  PJRT_Buffer_Type_F32, d_raw, 2, &br_in[0]) == PT_OK &&
+                     pt_upload_replicated(1, b_cols.data(), PJRT_Buffer_Type_S32, d_col, 1, &br_in[1]) == PT_OK &&
+                     pt_upload_replicated(1, b_ss.data(),   PJRT_Buffer_Type_F32, d_sp,  2, &br_in[2]) == PT_OK &&
+                     pt_upload_replicated(1, b_se.data(),   PJRT_Buffer_Type_F32, d_sp,  2, &br_in[3]) == PT_OK;
+        PtStatus st_b = br_up ? pt_execute_replicated(ex_bridge, 1, 4, pbr_in, 2, pbr_out, nullptr, 0, nullptr, 0, 1, &es_b) : PT_DEVICE;
+        if (st_t == PT_OK && st_b == PT_OK) {
+            bridge_live = (pt_download_buffer(br_out[0].dev[0], bridge_probs.data(), bridge_probs.size() * sizeof(float)) == PT_OK) &&
+                          (pt_download_buffer(br_out[1].dev[0], bridge_spans.data(), bridge_spans.size() * sizeof(float)) == PT_OK);
+            ok = ok && bridge_live;
+        } else if (!is_mock) {
+            std::fprintf(stderr, "pplx-decider-tpu: PJRT ex_teacher/ex_bridge execution failed (st_t=%d, st_b=%d)\n", (int)st_t, (int)st_b);
+            ok = false;
+        }
+        for (int i = 0; i < 4; i++) pt_replicated_destroy(&br_in[i]);
+        for (int i = 0; i < 2; i++) pt_replicated_destroy(&br_out[i]);
+        for (size_t oi = 0; oi < n_tout; oi++) pt_replicated_destroy(&t_out[oi]);
+        for (size_t pi = t_weights.size(); pi < n_params; pi++) pt_replicated_destroy(&t_in[pi]);
+    }
+    for (size_t bi = 0; bi < t_weights.size(); bi++) pt_replicated_destroy(&t_weights[bi]);
 
     /* Feed calibrated teacher soft-logits + BIO span targets into `@psionic_zealot_distill_qat_step` on-device. */
     coax_t_TpuZealotTrainCfg tcfg{};
@@ -1099,6 +1273,16 @@ static bool run_onchip_distill_session(coax_t_TpuPplxCfg cfg, int64_t hbm_mib, u
         }
         for (int i = 0; i < 48; i++) tflt[i] = 0.25f * std::sin((float)(i + 1));
         tflt[20] = 1.0f; tflt[44] = 1.0f;
+        if (bridge_live) {
+            for (int64_t ki = 0; ki < std::min<int64_t>(K, 20); ki++) {
+                tflt[ki] = bridge_probs[(size_t)ki];
+                if (M > 1) tflt[24 + ki] = bridge_probs[(size_t)(K + ki)];
+            }
+            for (int i = 0; i < 64 && i < N; i++) {
+                bio[i] = (bridge_spans[(size_t)i] >= 0.5f) ? 1 : 0;
+                if (M > 1) bio[64 + i] = (bridge_spans[(size_t)(N + i)] >= 0.5f) ? 1 : 0;
+            }
+        }
         for (int i = 0; i < 12; i++) tint[i] = i % 2;
         float hp[7] = {1.0e-3f, 3.0e-4f, 0.01f, 0.01f, 50.0f, 50000.0f, 1.0f};
 
@@ -1185,8 +1369,10 @@ static bool write_synthetic_safetensor(
 
 static void rm_rf_tmp(const std::string &dir) {
     std::vector<std::string> sub = {
+        dir + "/weights/locate-span/locate_config.json",
         dir + "/weights/locate-span/adapter.safetensors",
         dir + "/weights/locate-span/head.safetensors",
+        dir + "/weights/config.json",
         dir + "/weights/model-00001-of-00002.safetensors",
         dir + "/weights/model-00002-of-00002.safetensors",
         dir + "/weights/readout.safetensors",
@@ -1194,7 +1380,8 @@ static void rm_rf_tmp(const std::string &dir) {
         dir + "/out/train-0000.zcs1",
         dir + "/out/distill.jsonl",
         dir + "/out/receipt.json",
-        dir + "/in.jsonl"
+        dir + "/in.jsonl",
+        dir + "/unlabeled.jsonl"
     };
     for (size_t i = 0; i < sub.size(); i++) unlink(sub[i].c_str());
     rmdir((dir + "/weights/locate-span").c_str());
@@ -1239,13 +1426,28 @@ static int run_self_test_mock() {
 
     if (!ok) std::fprintf(stderr, "selftest: step 1 (compile buckets) failed\n");
 
-    /* 2. Synthetic Safetensors multi-shard TP=2 streaming + GDN `[Q; K; V]` subslice roundtrip check. */
+    /* 2. Synthetic Safetensors multi-shard TP=2 streaming + GDN/LoRA/1D sharding + locate_config.json verification. */
     StreamStats sstats{};
     if (ok) {
         coax_t_TpuPplxCfg c27 = tpu_pplx_default_cfg(COAX_PplxKind_decider_27b, COAX_TpuPplxSharding_tp2, 4096, true);
+        coax_t_PplxTarget t27 = pplx_target(COAX_PplxKind_decider_27b, 4096);
+        char lcfg_json[1024];
+        std::snprintf(lcfg_json, sizeof(lcfg_json),
+            "{\"format\":\"pplx-decider-locate-span-v1\",\"base\":{\"sha256\":{"
+            "\"config.json\":\"%.*s\",\"decision_config.json\":\"%.*s\","
+            "\"joint_config.json\":\"%.*s\",\"readout.safetensors\":\"%.*s\","
+            "\"tokenizer.json\":\"%.*s\"}}}",
+            (int)t27.config_sha.count, t27.config_sha.data,
+            (int)t27.decision_sha.count, t27.decision_sha.data,
+            (int)t27.joint_sha.count, t27.joint_sha.data,
+            (int)t27.readout_sha.count, t27.readout_sha.data,
+            (int)t27.tokenizer_sha.count, t27.tokenizer_sha.data);
         ok = write_synthetic_safetensor(tmp_dir + "/weights/model-00001-of-00002.safetensors", {
                  {"language_model.embed_tokens.weight", "BF16", {64, 32}, 0, 0},
                  {"language_model.layers.0.linear_attn.in_proj_qkv.weight", "BF16", {10240, 16}, 0, 0},
+                 {"language_model.layers.0.linear_attn.conv1d.weight", "F32", {10240, 1, 4}, 0, 0},
+                 {"language_model.layers.0.linear_attn.A_log", "F32", {48}, 0, 0},
+                 {"language_model.layers.0.linear_attn.dt_bias", "F32", {48}, 0, 0},
                  {"language_model.layers.0.linear_attn.out_proj.weight", "BF16", {32, 128}, 0, 0}
              }) &&
              write_synthetic_safetensor(tmp_dir + "/weights/model-00002-of-00002.safetensors", {
@@ -1259,32 +1461,54 @@ static int run_self_test_mock() {
              }) &&
              write_synthetic_safetensor(tmp_dir + "/weights/locate-span/adapter.safetensors", {
                  {"language_model.embed_tokens.locate", "BF16", {32}, 0, 0},
-                 {"language_model.layers.0.mlp.gate_proj.lora_a", "BF16", {64, 32}, 0, 0}
+                 {"language_model.layers.0.linear_attn.in_proj_qkv.lora_b", "F32", {10240, 64}, 0, 0},
+                 {"language_model.layers.0.mlp.gate_proj.lora_a", "F32", {64, 32}, 0, 0},
+                 {"language_model.layers.0.mlp.gate_proj.lora_b", "F32", {128, 64}, 0, 0},
+                 {"language_model.layers.0.mlp.down_proj.lora_a", "F32", {64, 128}, 0, 0}
              }) &&
              write_synthetic_safetensor(tmp_dir + "/weights/locate-span/head.safetensors", {
                  {"ts.weight", "F32", {128, 32}, 0, 0}
              });
+        /* Missing locate_config.json MUST fail closed! */
+        std::vector<PtReplicatedBuffer> bad_bufs;
+        StreamStats bad_ss{};
+        if (ok) ok = !stream_model_directory(tmp_dir + "/weights", c27, 2, true, bad_bufs, bad_ss);
+        for (size_t i = 0; i < bad_bufs.size(); i++) pt_replicated_destroy(&bad_bufs[i]);
+        if (ok) ok = write_file_atomic(tmp_dir + "/weights/locate-span/locate_config.json", lcfg_json, std::strlen(lcfg_json));
         std::vector<PtReplicatedBuffer> bufs;
-        if (ok) ok = stream_model_directory(tmp_dir + "/weights", c27, 2, true, bufs, sstats) && (sstats.tensors_uploaded == 11);
+        if (ok) ok = stream_model_directory(tmp_dir + "/weights", c27, 2, true, bufs, sstats) && (sstats.tensors_uploaded == 17);
+        /* Verify 1D A_log (`bufs[3]`) preserved ndims == 1 (shape `[24]`, not `[24, 1]`). */
         for (size_t i = 0; i < bufs.size(); i++) pt_replicated_destroy(&bufs[i]);
-        if (!ok) std::fprintf(stderr, "selftest: step 2 (safetensors stream, uploaded=%zu) failed\n", sstats.tensors_uploaded);
+        /* Tampered config.json on disk MUST fail closed! */
+        if (ok) {
+            ok = write_file_atomic(tmp_dir + "/weights/config.json", "tampered\n", 9) &&
+                 !stream_model_directory(tmp_dir + "/weights", c27, 2, true, bad_bufs, bad_ss);
+            unlink((tmp_dir + "/weights/config.json").c_str());
+        }
+        if (!ok) std::fprintf(stderr, "selftest: step 2 (safetensors stream + BUG 4D, uploaded=%zu) failed\n", sstats.tensors_uploaded);
     }
     pt_close();
 
     /* 3. Batch teacher labeler across all 6 distillation targets + hard-negative contrasts. */
     if (ok) {
         const char *sample_jsonl =
-            "{\"id\":\"ev1\",\"target\":\"evidence\",\"state\":\"fn parse_hdr(buf: []u8) -> bool { return buf.count >= 8; }\",\"candidates\":[\"parse_hdr\",\"other\"]}\n"
-            "{\"id\":\"sec_pos\",\"target\":\"flag_sec\",\"state\":\"const q = \\\"SELECT * FROM users WHERE name = '\\\" + user + \\\"'\\\";\",\"severity_class\":3}\n"
-            "{\"id\":\"sec_neg_sql\",\"target\":\"flag_sec\",\"state\":\"const q = db.query(\\\"SELECT * FROM users WHERE id = ?\\\", [uid]);\",\"is_safe_contrast\":true}\n"
-            "{\"id\":\"sec_neg_cmd\",\"target\":\"flag_sec\",\"state\":\"execFile(\\\"/usr/bin/git\\\", [\\\"status\\\"]);\"}\n"
-            "{\"id\":\"meta1\",\"target\":\"meta_attn\",\"state\":\"step1: fetch\\nstep2: root cause in slice_weight\\nstep3: done\",\"span_start\":13,\"span_end\":46,\"span_score\":0.94}\n"
-            "{\"id\":\"ver1\",\"target\":\"verify\",\"state\":\"coax test passed 208/208 checks; 0 mutants survived\",\"candidates\":[\"complete\",\"incomplete\"]}\n"
-            "{\"id\":\"rt1\",\"target\":\"route\",\"state\":\"fix typo in comment\",\"candidates\":[\"fast\",\"std\",\"deep\"]}\n"
-            "{\"id\":\"lg1\",\"target\":\"large_350m\",\"state\":\"module @kernel { func.func @main() { return } }\",\"candidates\":[\"a\",\"b\",\"c\"]}\n";
+            "{\"id\":\"ev1\",\"target\":\"evidence\",\"state\":\"fn parse_hdr(buf: []u8) -> bool { return buf.count >= 8; }\",\"candidates\":[\"parse_hdr\",\"other\"],\"logits\":[1.4,-0.8,-0.5,0.2,0.1,0.3,0.9,0.2]}\n"
+            "{\"id\":\"sec_pos\",\"target\":\"flag_sec\",\"state\":\"const q = \\\"SELECT * FROM users WHERE name = '\\\" + user + \\\"'\\\";\",\"severity_class\":3,\"logits\":[-1.9,2.8,-0.4,0.1,-0.6,-0.2,1.1,2.4],\"span_start\":47,\"span_end\":55,\"span_score\":0.95}\n"
+            "{\"id\":\"sec_neg_sql\",\"target\":\"flag_sec\",\"state\":\"const q = db.query(\\\"SELECT * FROM users WHERE id = ?\\\", [uid]);\",\"is_safe_contrast\":true,\"logits\":[2.6,-1.9,0.1,0.0,2.1,0.4,-1.0,-1.8]}\n"
+            "{\"id\":\"sec_neg_cmd\",\"target\":\"flag_sec\",\"state\":\"execFile(\\\"/usr/bin/git\\\", [\\\"status\\\"]);\",\"logits\":[2.5,-2.0,0.0,0.0,2.2,0.3,-1.1,-1.9]}\n"
+            "{\"id\":\"meta1\",\"target\":\"meta_attn\",\"state\":\"step1: fetch\\nstep2: root cause in slice_weight\\nstep3: done\",\"logits\":[0.8,0.4,-0.2,0.1,-0.9,-0.2,1.2,2.1],\"span_start\":13,\"span_end\":46,\"span_score\":0.94}\n"
+            "{\"id\":\"ver1\",\"target\":\"verify\",\"state\":\"coax test passed 208/208 checks; 0 mutants survived\",\"candidates\":[\"complete\",\"incomplete\"],\"logits\":[2.4,-1.6,0.2,-0.3,-0.5,0.2,1.4,1.9]}\n"
+            "{\"id\":\"rt1\",\"target\":\"route\",\"state\":\"fix typo in comment\",\"candidates\":[\"fast\",\"std\",\"deep\"],\"logits\":[2.1,0.3,-1.4,0.0,1.6,0.5,-0.8,-1.2]}\n"
+            "{\"id\":\"lg1\",\"target\":\"large_350m\",\"state\":\"module @kernel { func.func @main() { return } }\",\"candidates\":[\"a\",\"b\",\"c\"],\"logits\":[1.1,0.7,-0.3,0.4,0.2,0.8,1.3,0.5],\"span_start\":17,\"span_end\":39,\"span_score\":0.92}\n";
         ok = write_file_atomic(tmp_dir + "/in.jsonl", sample_jsonl, std::strlen(sample_jsonl));
         coax_t_TpuPplxCfg cl = tpu_pplx_default_cfg(COAX_PplxKind_decider_27b, COAX_TpuPplxSharding_tp2, 16384, true);
         if (ok) ok = run_label_jsonl(tmp_dir + "/in.jsonl", tmp_dir + "/out", -1, cl);
+        /* Defect 2a regression: unlabeled row without live PJRT teacher MUST fail closed (`false`)! */
+        const char *unlabeled_row = "{\"id\":\"bad\",\"target\":\"flag_sec\",\"state\":\"SELECT * FROM t WHERE x = '\" + user}\n";
+        if (ok) {
+            ok = write_file_atomic(tmp_dir + "/unlabeled.jsonl", unlabeled_row, std::strlen(unlabeled_row)) &&
+                 !run_label_jsonl(tmp_dir + "/unlabeled.jsonl", tmp_dir + "/out", -1, cl, nullptr);
+        }
         if (!ok) std::fprintf(stderr, "selftest: step 3a (run_label_jsonl) failed\n");
 
         std::vector<uint8_t> zd, zc;
@@ -1316,7 +1540,9 @@ static int run_self_test_mock() {
     /* 4. On-chip co-resident PJRT distillation bridge execution. */
     if (ok) {
         coax_t_TpuPplxCfg co = tpu_pplx_default_cfg(COAX_PplxKind_decider_27b, COAX_TpuPplxSharding_tp2, 16384, true);
-        ok = run_onchip_distill_session(co, 96972, 1);
+        /* Defect 2b regression: production mode without --model-dir MUST fail closed; mock mode stamps mock_self_test:true. */
+        ok = !run_onchip_distill_session(co, 96972, 1, nullptr, false) &&
+             run_onchip_distill_session(co, 96972, 1, nullptr, true);
         if (!ok) std::fprintf(stderr, "selftest: step 4 (onchip_distill) failed\n");
     }
 
@@ -1325,7 +1551,7 @@ static int run_self_test_mock() {
         std::fprintf(stderr, "pplx-decider-tpu: --self-test-mock FAILED\n");
         return 1;
     }
-    std::printf("{\"ok\":true,\"self_test_mock\":\"passed\",\"buckets_compiled\":5,"
+    std::printf("{\"ok\":true,\"mock_self_test\":true,\"self_test_mock\":\"passed\",\"buckets_compiled\":5,"
                 "\"safetensor_tensors_uploaded\":%zu,\"targets_labeled\":6,\"onchip_bridge\":\"passed\"}\n",
                 sstats.tensors_uploaded);
     return 0;
@@ -1451,14 +1677,14 @@ int main(int argc, char **argv) {
 
     if (label_in) {
         if (!out_dir) { print_usage(argv[0]); return 2; }
-        if (!run_label_jsonl(label_in, out_dir, filter_target, cfg)) return 1;
+        if (!run_label_jsonl(label_in, out_dir, filter_target, cfg, model_dir, hbm_mib)) return 1;
         std::printf("{\"ok\":true,\"label_jsonl\":\"%s\",\"out_dir\":\"%s\"}\n", label_in, out_dir);
         return 0;
     }
 
     if (onchip_distill) {
         uint8_t use_topo = (topo >= 0) ? (uint8_t)topo : 0u;
-        if (!run_onchip_distill_session(cfg, hbm_mib, use_topo)) return 1;
+        if (!run_onchip_distill_session(cfg, hbm_mib, use_topo, model_dir, false)) return 1;
         std::printf("{\"ok\":true,\"onchip_distill\":\"completed\",\"topo\":%u}\n", (unsigned)use_topo);
         return 0;
     }

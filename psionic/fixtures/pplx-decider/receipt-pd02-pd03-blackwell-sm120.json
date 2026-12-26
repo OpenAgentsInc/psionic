@@ -1,0 +1,97 @@
+{
+  "schema": "psionic.pplx_decider.verification_receipt.v1",
+  "issues": [1307, 1308],
+  "milestones": ["PD-02", "PD-03"],
+  "commits": [
+    "3815603e1d57d71a8ed9c19af3f259617243263f",
+    "3f812c1aa3b29c2a35c00c1e431a657ed5700a95"
+  ],
+  "cuda_blackwell_sm120": {
+    "host": "psionic-rtx6000-pylon",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "arch": "sm_120",
+    "self_test_parity": {
+      "spills": 0,
+      "prune_last_max_diff": 0.0,
+      "separate_vision_max_diff": 0.00003535,
+      "isolated_max_diff": 0.00003478,
+      "isolated_shuffle_diff": 0.0,
+      "lora_off_bit_diff": 0.0,
+      "locate_span_match": true,
+      "locate_span_max_diff": 0.00001854,
+      "tokens_32k_rc": 0,
+      "tokens_32k_nan_inf": 0,
+      "tokens_32k_ms": 574.8
+    },
+    "flash_4b_e2e": {
+      "model": "perplexity-ai/pplx-decider-flash-v1.3",
+      "paid_noul": 0.99927192,
+      "paid_logits": [7.896755, 17.507317],
+      "max_logit_diff_vs_cpu_amx": 0.000042,
+      "vendor_choice": "acme",
+      "vendor_confidence": 0.9996429,
+      "vendor_logits": [18.582521, 8.023767],
+      "score_12lvl_selected": "11",
+      "locate_spans": [
+        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.984394},
+        {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.98808}
+      ],
+      "proto_spans": 2,
+      "mix_latency_ms": 403,
+      "vision_has_img_noul": 0.99605936,
+      "vision_latency_ms": 3944
+    },
+    "decider_27b_e2e": {
+      "model": "perplexity-ai/pplx-decider-v1.3",
+      "layers": 64,
+      "width": 5120,
+      "hidden": 17408,
+      "max_length": 32768,
+      "resident_gib": 15.12,
+      "streamed_gib": 32.62,
+      "streamed_matrices": 208,
+      "workspace_gib": 10.16,
+      "sha256_refusal_rc": 1,
+      "lora_off_bit_identical_across_lazy_load": true,
+      "paid_noul": 0.99917631,
+      "paid_logits": [7.86442, 16.572866],
+      "vendor_choice": "acme",
+      "vendor_confidence": 0.99955392,
+      "vendor_logits": [16.931288, 7.470223],
+      "score_12lvl_selected": "11",
+      "locate_spans": [
+        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.942632}
+      ],
+      "mixed_cold_adapter_ms": 1923,
+      "mixed_warm_v1beta1_proto_ms": 1740,
+      "vision_has_img_noul": 0.9967977,
+      "vision_latency_ms": 6145
+    }
+  },
+  "metal4_m5_max": {
+    "gpu": "Apple M5 Max",
+    "family": 10,
+    "m4": 1,
+    "regs_max": 97,
+    "spills": 0,
+    "prune_last_max_diff": 0.0,
+    "separate_vision_max_diff": 0.00000399,
+    "isolated_max_diff": 0.00000381,
+    "isolated_shuffle_diff": 0.0,
+    "lora_off_bit_diff": 0.0,
+    "locate_span_match": true,
+    "locate_span_max_diff": 0.00000352,
+    "tokens_32k_rc": 0,
+    "tokens_32k_nan_inf": 0,
+    "tokens_32k_ms": 578.95
+  },
+  "cpu_amx_flash_4b_golden": {
+    "paid_noul": 0.99927195,
+    "paid_logits": [7.896743, 17.507359],
+    "locate_spans": [
+      {"start": 9, "end": 17, "text": "INV-9042", "score": 0.984394},
+      {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.988079}
+    ],
+    "vision_has_img_noul": 0.99605933
+  }
+}

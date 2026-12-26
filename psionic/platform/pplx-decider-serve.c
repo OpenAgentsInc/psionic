@@ -559,10 +559,21 @@ static int bpe_load(BpeTokenizer *t, const char *path) {
 /* Neutralize all tokenizer special tokens (plus <|locate|>) inside user text
  * using #authority pplx_neutralize_brackets (replacing `<`/`>` with full-width
  * `＜`/`＞`, preserving Unicode character length). */
-static int bpe_escape_user_text(const BpeTokenizer *t, const char *src, size_t n, StrBuf *out) {
+static int bpe_escape_user_text_mapped(
+    const BpeTokenizer *t, const char *src, size_t n, StrBuf *out,
+    int **out_s_map, int **out_e_map
+) {
     out->len = 0;
     if (out->data) out->data[0] = '\0';
-    size_t i = 0;
+    int *sm = NULL, *em = NULL;
+    if (out_s_map && out_e_map) {
+        size_t cap = n * 3 + 2;
+        sm = (int *)malloc(cap * sizeof(int));
+        em = (int *)malloc(cap * sizeof(int));
+        if (!sm || !em) { free(sm); free(em); return -1; }
+        em[0] = 0;
+    }
+    size_t i = 0, w = 0;
     while (i < n) {
         size_t matched = 0;
         if (src[i] == '<') {
@@ -580,19 +591,46 @@ static int bpe_escape_user_text(const BpeTokenizer *t, const char *src, size_t n
         }
         if (matched > 0) {
             uint8_t tmp[512];
-            if (matched * 3 > sizeof(tmp)) return -1;
+            if (matched * 3 > sizeof(tmp)) { free(sm); free(em); return -1; }
             coax_v_u8 sv = { (uint8_t *)(src + i), (int64_t)matched };
             coax_v_u8 ov = { tmp, (int64_t)sizeof(tmp) };
             int64_t wn = pplx_neutralize_brackets(sv, ov);
-            if (wn < 0) return -1;
-            if (sb_append_n(out, (const char *)tmp, (size_t)wn) != 0) return -1;
+            if (wn < 0 || sb_append_n(out, (const char *)tmp, (size_t)wn) != 0) { free(sm); free(em); return -1; }
+            if (sm && em) {
+                for (size_t k = 0; k < matched; k++) {
+                    unsigned char b = (unsigned char)src[i + k];
+                    if (b == 0x3C || b == 0x3E) {
+                        sm[w] = (int)(i + k); sm[w + 1] = (int)(i + k); sm[w + 2] = (int)(i + k);
+                        em[w + 1] = (int)(i + k + 1); em[w + 2] = (int)(i + k + 1); em[w + 3] = (int)(i + k + 1);
+                        w += 3;
+                    } else {
+                        sm[w] = (int)(i + k);
+                        em[w + 1] = (int)(i + k + 1);
+                        w += 1;
+                    }
+                }
+            }
             i += matched;
         } else {
-            if (sb_append_n(out, src + i, 1) != 0) return -1;
+            if (sb_append_n(out, src + i, 1) != 0) { free(sm); free(em); return -1; }
+            if (sm && em) {
+                sm[w] = (int)i;
+                em[w + 1] = (int)(i + 1);
+                w += 1;
+            }
             i++;
         }
     }
+    if (sm && em) {
+        sm[w] = (int)n;
+        *out_s_map = sm;
+        *out_e_map = em;
+    }
     return 0;
+}
+
+static int bpe_escape_user_text(const BpeTokenizer *t, const char *src, size_t n, StrBuf *out) {
+    return bpe_escape_user_text_mapped(t, src, n, out, NULL, NULL);
 }
 
 static int is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
@@ -3332,10 +3370,21 @@ static int build_context_multimodal(
     if (bpe_encode(&e->tok, st_hdr, strlen(st_hdr), 0, after, NULL, NULL, cap - 2, &na) != 0) goto fail_tok;
     int st_begin_in_after = na;
     StrBuf esc = {0};
-    if (bpe_escape_user_text(&e->tok, req->state, req->state_len, &esc) != 0) { sb_free(&esc); goto fail_tok; }
-    if (bpe_encode(&e->tok, esc.data, esc.len, 0, after, tmp_s, tmp_e, cap - 1, &na) != 0) { sb_free(&esc); goto fail_tok; }
-    sb_free(&esc);
+    int *esc_sm = NULL, *esc_em = NULL;
+    if (bpe_escape_user_text_mapped(&e->tok, req->state, req->state_len, &esc, &esc_sm, &esc_em) != 0) {
+        sb_free(&esc); goto fail_tok;
+    }
+    if (bpe_encode(&e->tok, esc.data, esc.len, 0, after, tmp_s, tmp_e, cap - 1, &na) != 0) {
+        free(esc_sm); free(esc_em); sb_free(&esc); goto fail_tok;
+    }
     int st_end_in_after = na;
+    for (int i = st_begin_in_after; i < st_end_in_after; i++) {
+        int s0 = tmp_s[i], e0 = tmp_e[i];
+        if (s0 >= 0 && (size_t)s0 <= esc.len) tmp_s[i] = esc_sm[s0];
+        if (e0 >= 0 && (size_t)e0 <= esc.len) tmp_e[i] = esc_em[e0];
+    }
+    free(esc_sm); free(esc_em);
+    sb_free(&esc);
     after[na++] = PD_ID_FIM_MIDDLE;
 
     if (req->n_imgs == 0) {
@@ -3629,6 +3678,70 @@ fail:
     return -1;
 }
 
+static int cmp_span_score_desc(const void *pa, const void *pb) {
+    const coax_t_PplxSpan *a = (const coax_t_PplxSpan *)pa, *b = (const coax_t_PplxSpan *)pb;
+    if (a->score > b->score) return -1;
+    if (a->score < b->score) return 1;
+    if (a->start != b->start) return a->start < b->start ? -1 : 1;
+    return a->end < b->end ? -1 : (a->end > b->end ? 1 : 0);
+}
+
+static int cmp_span_pos_asc(const void *pa, const void *pb) {
+    const coax_t_PplxSpan *a = (const coax_t_PplxSpan *)pa, *b = (const coax_t_PplxSpan *)pb;
+    if (a->start != b->start) return a->start < b->start ? -1 : 1;
+    return a->end < b->end ? -1 : (a->end > b->end ? 1 : 0);
+}
+
+static int emit_finalized_locate_spans(
+    const ParsedReq *req, int n_state_toks, int64_t *ts_i64, int64_t *te_i64,
+    coax_t_PplxSpan *raw_spans, int raw_cnt, coax_t_PplxSpan *fin_spans, size_t raw_cap,
+    StrBuf *ab
+) {
+    for (int i = 0; i < raw_cnt; i++) {
+        if (!isfinite(raw_spans[i].score)) return -1;
+    }
+    int cnt = 0;
+    if (raw_cnt > 0) {
+        coax_v_u8 v_txt = { (uint8_t *)req->state, (int64_t)req->state_len };
+        coax_v_s64 v_ts = { ts_i64, n_state_toks };
+        coax_v_s64 v_te = { te_i64, n_state_toks };
+        coax_v_t_PplxSpan v_in = { raw_spans, raw_cnt };
+        coax_v_t_PplxSpan v_out = { fin_spans, (int64_t)raw_cap };
+        coax_t_PplxSpanResult fr = pplx_spans_finalize(v_txt, v_ts, v_te, v_in, v_out);
+        if (fr.status != COAX_PplxLocateStatus_ok) return -1;
+        for (int s = 0; s < (int)fr.count; s++) {
+            int a = (int)fin_spans[s].start, b = (int)fin_spans[s].end;
+            while (a > 0 && (((unsigned char)req->state[a]) & 0xC0) == 0x80) a--;
+            while (b < (int)req->state_len && (((unsigned char)req->state[b]) & 0xC0) == 0x80) b++;
+            if (a < 0 || b > (int)req->state_len || a >= b) continue;
+            int dup = -1;
+            for (int j = 0; j < cnt; j++) {
+                if (fin_spans[j].start == a && fin_spans[j].end == b) { dup = j; break; }
+            }
+            if (dup >= 0) {
+                if (fin_spans[s].score > fin_spans[dup].score) fin_spans[dup].score = fin_spans[s].score;
+            } else {
+                fin_spans[cnt++] = (coax_t_PplxSpan){ a, b, fin_spans[s].score };
+            }
+        }
+        if (cnt > PD_MAX_LOCATE_SPANS) {
+            qsort(fin_spans, (size_t)cnt, sizeof(coax_t_PplxSpan), cmp_span_score_desc);
+            cnt = PD_MAX_LOCATE_SPANS;
+            qsort(fin_spans, (size_t)cnt, sizeof(coax_t_PplxSpan), cmp_span_pos_asc);
+        }
+    }
+    sb_append(ab, "{\"type\":\"locate\",\"spans\":[");
+    for (int s = 0; s < cnt; s++) {
+        if (s) sb_append_n(ab, ",", 1);
+        int a = (int)fin_spans[s].start, b = (int)fin_spans[s].end;
+        sb_printf(ab, "{\"start\":%d,\"end\":%d,\"text\":", a, b);
+        sb_append_json_str(ab, req->state + a, (size_t)(b - a));
+        sb_printf(ab, ",\"score\":%.6f}", (double)fin_spans[s].score);
+    }
+    sb_append(ab, "]}");
+    return 0;
+}
+
 static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_out) {
     double t0 = now_ms();
     int max_len = e->max_length;
@@ -3880,9 +3993,17 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
         const float *wb_ptr = (const float *)e->locate.width_bias->ptr;
         int64_t *ts_i64 = (int64_t *)malloc((size_t)(n_state_toks + 1) * sizeof(int64_t));
         int64_t *te_i64 = (int64_t *)malloc((size_t)(n_state_toks + 1) * sizeof(int64_t));
-        for (int i = 0; i < n_state_toks; i++) { ts_i64[i] = state_starts[i]; te_i64[i] = state_ends[i]; }
+        size_t raw_cap = (size_t)e->locate.proposals * (size_t)e->locate.proposals;
+        if (raw_cap < PD_MAX_LOCATE_SPANS) raw_cap = PD_MAX_LOCATE_SPANS;
+        coax_t_PplxSpan *raw_spans = (coax_t_PplxSpan *)malloc(raw_cap * sizeof(coax_t_PplxSpan));
+        coax_t_PplxSpan *fin_spans = (coax_t_PplxSpan *)malloc(raw_cap * sizeof(coax_t_PplxSpan));
+        int loc_err = (!seq_ids || !segs || !pos_ids || !rope_cs || !ts_i64 || !te_i64 || !raw_spans || !fin_spans ||
+                       !isfinite(sb_val) || !isfinite(eb_val)) ? -1 : 0;
+        if (loc_err == 0) {
+            for (int i = 0; i < n_state_toks; i++) { ts_i64[i] = state_starts[i]; te_i64[i] = state_ends[i]; }
+        }
 
-        for (int g = 0; g < (int)plan.groups; g++) {
+        for (int g = 0; loc_err == 0 && g < (int)plan.groups; g++) {
             int g_start = (int)groups[g].start;
             int g_cnt = (int)groups[g].count;
             int T = 0;
@@ -3905,18 +4026,22 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
             }
             build_seq_rope_cs(T, ctx_len, max_len, ctx_pos3d, pos_ids, rope_cs);
 
-            coax_t_PplxSpan raw_spans[PD_MAX_LOCATE_SPANS];
-            coax_t_PplxSpan fin_spans[PD_MAX_LOCATE_SPANS];
-
             if (e->backend != PD_BACKEND_CPU) {
                 int k_prop = e->locate.proposals < n_state_toks ? e->locate.proposals : n_state_toks;
-                float *ss_all = (float *)malloc((size_t)g_cnt * n_state_toks * sizeof(float));
-                float *es_all = (float *)malloc((size_t)g_cnt * n_state_toks * sizeof(float));
-                int64_t *si_all = (int64_t *)malloc((size_t)g_cnt * k_prop * sizeof(int64_t));
-                int64_t *ei_all = (int64_t *)malloc((size_t)g_cnt * k_prop * sizeof(int64_t));
-                float *pprobs = (float *)malloc((size_t)g_cnt * k_prop * k_prop * sizeof(float));
-                int gpu_rc = -1;
-                if (e->backend == PD_BACKEND_CUDA) {
+                size_t n_sc = (size_t)g_cnt * (n_state_toks > 0 ? (size_t)n_state_toks : 1);
+                size_t n_pr = (size_t)g_cnt * (k_prop > 0 ? (size_t)k_prop : 1);
+                size_t n_pp = (size_t)g_cnt * (k_prop > 0 ? (size_t)k_prop * (size_t)k_prop : 1);
+                float *ss_all = (float *)malloc(n_sc * sizeof(float));
+                float *es_all = (float *)malloc(n_sc * sizeof(float));
+                int64_t *si_all = (int64_t *)malloc(n_pr * sizeof(int64_t));
+                int64_t *ei_all = (int64_t *)malloc(n_pr * sizeof(int64_t));
+                float *pprobs = (float *)malloc(n_pp * sizeof(float));
+                if (!ss_all || !es_all || !si_all || !ei_all || !pprobs) {
+                    free(pprobs); free(ei_all); free(si_all); free(es_all); free(ss_all);
+                    loc_err = -1; break;
+                }
+                int gpu_rc = (k_prop == 0) ? 0 : -1;
+                if (k_prop > 0 && e->backend == PD_BACKEND_CUDA) {
                     if (pd_cuda_forward(&e->cuda_eng, seq_ids, T, 1, segs, rope_cs, NULL, NULL, 0, 1, NULL, 0, NULL, NULL) == 0 &&
                         pd_cuda_span_head(&e->cuda_eng, n_state_toks, state_pos, g_cnt, markers, NULL, NULL, ss_all, es_all, NULL, NULL) == 0) {
                         for (int qi = 0; qi < g_cnt; qi++) {
@@ -3927,7 +4052,7 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
                     }
                 }
 #if defined(__APPLE__)
-                else if (e->backend == PD_BACKEND_METAL) {
+                else if (k_prop > 0 && e->backend == PD_BACKEND_METAL) {
                     if (pd_metal_forward(&e->metal_eng, seq_ids, T, 1, segs, rope_cs, NULL, NULL, 0, 1, NULL, 0, NULL, NULL) == 0 &&
                         pd_metal_span_head(&e->metal_eng, n_state_toks, state_pos, g_cnt, markers, NULL, NULL, ss_all, es_all, NULL, NULL) == 0) {
                         for (int qi = 0; qi < g_cnt; qi++) {
@@ -3938,66 +4063,60 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
                     }
                 }
 #endif
+                if (gpu_rc != 0) {
+                    free(pprobs); free(ei_all); free(si_all); free(es_all); free(ss_all);
+                    loc_err = -1; break;
+                }
                 for (int qi = 0; qi < g_cnt; qi++) {
                     int raw_cnt = 0;
-                    if (gpu_rc == 0) {
-                        const int64_t *si_q = si_all + (size_t)qi * k_prop;
-                        const int64_t *ei_q = ei_all + (size_t)qi * k_prop;
-                        const float *pp_q = pprobs + (size_t)qi * k_prop * k_prop;
-                        for (int r = 0; r < k_prop; r++) {
-                            for (int c = 0; c < k_prop; c++) {
-                                int64_t s_idx = si_q[r], e_idx = ei_q[c];
-                                int64_t sw = e_idx - s_idx + 1;
-                                float pr_v = pp_q[r * k_prop + c];
-                                if (sw >= 1 && sw <= e->locate.max_span && (double)pr_v >= e->locate.cutoff && raw_cnt < PD_MAX_LOCATE_SPANS) {
-                                    raw_spans[raw_cnt++] = (coax_t_PplxSpan){ s_idx, e_idx, pr_v };
-                                }
+                    const int64_t *si_q = si_all + (size_t)qi * k_prop;
+                    const int64_t *ei_q = ei_all + (size_t)qi * k_prop;
+                    const float *pp_q = pprobs + (size_t)qi * k_prop * k_prop;
+                    for (int r = 0; r < k_prop && loc_err == 0; r++) {
+                        for (int c = 0; c < k_prop; c++) {
+                            int64_t s_idx = si_q[r], e_idx = ei_q[c];
+                            int64_t sw = e_idx - s_idx + 1;
+                            float pr_v = pp_q[r * k_prop + c];
+                            if (!isfinite(pr_v)) { loc_err = -1; break; }
+                            if (sw >= 1 && sw <= e->locate.max_span && (double)pr_v >= e->locate.cutoff && (size_t)raw_cnt < raw_cap) {
+                                raw_spans[raw_cnt++] = (coax_t_PplxSpan){ s_idx, e_idx, pr_v };
                             }
                         }
                     }
-                    int orig_i = loc_idx[g_start + qi];
-                    StrBuf *ab = &ans_json[orig_i];
-                    sb_append(ab, "{\"type\":\"locate\",\"spans\":[");
-                    if (gpu_rc == 0 && raw_cnt > 0) {
-                        coax_v_u8 v_txt = { (uint8_t *)req->state, (int64_t)req->state_len };
-                        coax_v_s64 v_ts_off = { ts_i64, n_state_toks };
-                        coax_v_s64 v_te_off = { te_i64, n_state_toks };
-                        coax_v_t_PplxSpan v_in = { raw_spans, raw_cnt };
-                        coax_v_t_PplxSpan v_out = { fin_spans, PD_MAX_LOCATE_SPANS };
-                        coax_t_PplxSpanResult fr = pplx_spans_finalize(v_txt, v_ts_off, v_te_off, v_in, v_out);
-                        if (fr.status == COAX_PplxLocateStatus_ok) {
-                            for (int s = 0; s < (int)fr.count; s++) {
-                                if (s) sb_append_n(ab, ",", 1);
-                                int a = (int)fin_spans[s].start, b = (int)fin_spans[s].end;
-                                sb_printf(ab, "{\"start\":%d,\"end\":%d,\"text\":", a, b);
-                                sb_append_json_str(ab, req->state + a, (size_t)(b - a));
-                                sb_printf(ab, ",\"score\":%.6f}", (double)fin_spans[s].score);
-                            }
-                        }
+                    if (loc_err != 0 || emit_finalized_locate_spans(req, n_state_toks, ts_i64, te_i64,
+                            raw_spans, raw_cnt, fin_spans, raw_cap, &ans_json[loc_idx[g_start + qi]]) != 0) {
+                        loc_err = -1; break;
                     }
-                    sb_append(ab, "]}");
                 }
                 free(pprobs); free(ei_all); free(si_all); free(es_all); free(ss_all);
                 continue;
             }
 
             float *h_all = engine_forward_cpu(e, seq_ids, T, 1 /* isolated */, ctx_len, segs, rope_cs, NULL, NULL, 0, 1 /* lora ON */, NULL, 0);
+            size_t st_sz = n_state_toks > 0 ? (size_t)n_state_toks : 1;
+            float *doc_h = (float *)malloc(st_sz * (size_t)D * sizeof(float));
+            float *fld_h = (float *)malloc((size_t)g_cnt * (size_t)D * sizeof(float));
+            float *ts = (float *)malloc(st_sz * (size_t)HW * sizeof(float));
+            float *te = (float *)malloc(st_sz * (size_t)HW * sizeof(float));
+            float *qs = (float *)malloc((size_t)g_cnt * (size_t)HW * sizeof(float));
+            float *qe = (float *)malloc((size_t)g_cnt * (size_t)HW * sizeof(float));
+            float *qp = (float *)malloc((size_t)g_cnt * (size_t)HW * sizeof(float));
+            float *th = (float *)malloc((size_t)g_cnt * 3 * sizeof(float));
+            float *start_sc = (float *)malloc(st_sz * sizeof(float));
+            float *end_sc = (float *)malloc(st_sz * sizeof(float));
+            int64_t *w_si = (int64_t *)malloc((size_t)e->locate.proposals * sizeof(int64_t));
+            int64_t *w_ei = (int64_t *)malloc((size_t)e->locate.proposals * sizeof(int64_t));
+            if (!h_all || !doc_h || !fld_h || !ts || !te || !qs || !qe || !qp || !th || !start_sc || !end_sc || !w_si || !w_ei) {
+                free(w_ei); free(w_si); free(end_sc); free(start_sc);
+                free(th); free(qp); free(qe); free(qs); free(te); free(ts);
+                free(fld_h); free(doc_h); free(h_all);
+                loc_err = -1; break;
+            }
 
-            /* Gather document hidden states & marker hidden states */
-            float *doc_h = (float *)malloc((size_t)n_state_toks * D * sizeof(float));
             for (int i = 0; i < n_state_toks; i++)
                 memcpy(doc_h + (size_t)i * D, h_all + (size_t)state_pos[i] * D, (size_t)D * sizeof(float));
-            float *fld_h = (float *)malloc((size_t)g_cnt * D * sizeof(float));
             for (int qi = 0; qi < g_cnt; qi++)
                 memcpy(fld_h + (size_t)qi * D, h_all + (size_t)markers[qi] * D, (size_t)D * sizeof(float));
-
-            /* SpanHead v3 linear projections + biases */
-            float *ts = (float *)malloc((size_t)n_state_toks * HW * sizeof(float));
-            float *te = (float *)malloc((size_t)n_state_toks * HW * sizeof(float));
-            float *qs = (float *)malloc((size_t)g_cnt * HW * sizeof(float));
-            float *qe = (float *)malloc((size_t)g_cnt * HW * sizeof(float));
-            float *qp = (float *)malloc((size_t)g_cnt * HW * sizeof(float));
-            float *th = (float *)malloc((size_t)g_cnt * 3 * sizeof(float));
 
             linear_fwd(&e->gs, doc_h, n_state_toks, D, e->locate.ts_w, HW, ts, NULL, 0, 0.0f);
             linear_fwd(&e->gs, doc_h, n_state_toks, D, e->locate.te_w, HW, te, NULL, 0, 0.0f);
@@ -4020,11 +4139,6 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
             }
 
             float scale_h = 1.0f / sqrtf((float)HW);
-            float *start_sc = (float *)malloc((size_t)n_state_toks * sizeof(float));
-            float *end_sc = (float *)malloc((size_t)n_state_toks * sizeof(float));
-            int64_t *w_si = (int64_t *)malloc((size_t)e->locate.proposals * sizeof(int64_t));
-            int64_t *w_ei = (int64_t *)malloc((size_t)e->locate.proposals * sizeof(int64_t));
-
             for (int qi = 0; qi < g_cnt; qi++) {
                 const float *qsi = qs + (size_t)qi * HW;
                 const float *qei = qe + (size_t)qi * HW;
@@ -4035,7 +4149,9 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
                     for (int d = 0; d < HW; d++) { ds += qsi[d] * tst[d]; de += qei[d] * tet[d]; }
                     start_sc[t] = ds * scale_h + sb_val;
                     end_sc[t] = de * scale_h + eb_val;
+                    if (!isfinite(start_sc[t]) || !isfinite(end_sc[t])) { loc_err = -1; break; }
                 }
+                if (loc_err != 0 || !isfinite(th[qi * 3 + 2])) { loc_err = -1; break; }
                 coax_v_f32 v_ts = { ts, (int64_t)n_state_toks * HW };
                 coax_v_f32 v_te = { te, (int64_t)n_state_toks * HW };
                 coax_v_f32 v_ss = { start_sc, n_state_toks };
@@ -4044,43 +4160,33 @@ static int run_request_json(PplxEngine *e, const ParsedReq *req, StrBuf *resp_ou
                 coax_v_f32 v_wb = { (float *)wb_ptr, 32 };
                 coax_v_s64 v_wsi = { w_si, e->locate.proposals };
                 coax_v_s64 v_wei = { w_ei, e->locate.proposals };
-                coax_v_t_PplxSpan v_raw = { raw_spans, PD_MAX_LOCATE_SPANS };
+                coax_v_t_PplxSpan v_raw = { raw_spans, (int64_t)raw_cap };
 
                 coax_t_PplxSpanResult pr = pplx_span_head_predict_one(
                     n_state_toks, HW, e->locate.max_span, e->locate.proposals, e->locate.cutoff,
                     v_ts, v_te, v_ss, v_es, v_qp, v_wb, (double)th[qi * 3 + 2],
                     v_wsi, v_wei, v_raw
                 );
-                int orig_i = loc_idx[g_start + qi];
-                StrBuf *ab = &ans_json[orig_i];
-                sb_append(ab, "{\"type\":\"locate\",\"spans\":[");
-                if (pr.status == COAX_PplxLocateStatus_ok && pr.count > 0) {
-                    coax_v_u8 v_txt = { (uint8_t *)req->state, (int64_t)req->state_len };
-                    coax_v_s64 v_ts_off = { ts_i64, n_state_toks };
-                    coax_v_s64 v_te_off = { te_i64, n_state_toks };
-                    coax_v_t_PplxSpan v_in = { raw_spans, pr.count };
-                    coax_v_t_PplxSpan v_out = { fin_spans, PD_MAX_LOCATE_SPANS };
-                    coax_t_PplxSpanResult fr = pplx_spans_finalize(v_txt, v_ts_off, v_te_off, v_in, v_out);
-                    if (fr.status == COAX_PplxLocateStatus_ok) {
-                        for (int s = 0; s < (int)fr.count; s++) {
-                            if (s) sb_append_n(ab, ",", 1);
-                            int a = (int)fin_spans[s].start;
-                            int b = (int)fin_spans[s].end;
-                            sb_printf(ab, "{\"start\":%d,\"end\":%d,\"text\":", a, b);
-                            sb_append_json_str(ab, req->state + a, (size_t)(b - a));
-                            sb_printf(ab, ",\"score\":%.6f}", (double)fin_spans[s].score);
-                        }
-                    }
+                if (pr.status != COAX_PplxLocateStatus_ok ||
+                    emit_finalized_locate_spans(req, n_state_toks, ts_i64, te_i64,
+                        raw_spans, (int)pr.count, fin_spans, raw_cap, &ans_json[loc_idx[g_start + qi]]) != 0) {
+                    loc_err = -1; break;
                 }
-                sb_append(ab, "]}");
             }
 
             free(w_ei); free(w_si); free(end_sc); free(start_sc);
             free(th); free(qp); free(qe); free(qs); free(te); free(ts);
             free(fld_h); free(doc_h); free(h_all);
         }
+        free(fin_spans); free(raw_spans);
         free(rope_cs); free(te_i64); free(ts_i64); free(pos_ids); free(segs); free(seq_ids);
         for (int i = 0; i < n_loc; i++) free(q_toks[i]);
+        if (loc_err != 0) {
+            for (int i = 0; i < req->n_qs; i++) sb_free(&ans_json[i]);
+            free(ctx_ids); free(ctx_pos3d); free(state_pos); free(state_starts); free(state_ends);
+            free(vis_pos); free(vis_emb);
+            return -1;
+        }
     }
 
     /* Assemble final response in original question order */
@@ -4170,14 +4276,18 @@ static void *client_thread(void *arg) {
     int is_post_s1 = (strncmp(buf, "POST /v1/systemone", 18) == 0 || strncmp(buf, "POST /v1/decisions", 18) == 0);
 
     if (is_get_health) {
+        pthread_mutex_lock(&ctx->infer_mu);
+        int loc_loaded = ctx->eng->locate.loaded;
+        int vis_loaded = ctx->eng->vision.loaded;
+        pthread_mutex_unlock(&ctx->infer_mu);
         const char *bname = ctx->eng->backend == PD_BACKEND_CUDA ? "cuda" : (ctx->eng->backend == PD_BACKEND_METAL ? "metal4" : "cpu");
         StrBuf hb = {0};
         sb_printf(&hb, "{\"ok\":true,\"model\":\"%.*s\",\"backend\":\"%s\",\"layers\":%lld,\"width\":%lld,\"temperature\":%.6f,\"locate_loaded\":%s,\"vision_loaded\":%s}",
                   (int)ctx->eng->target.origin.count, ctx->eng->target.origin.data, bname,
                   (long long)ctx->eng->target.shape.layers, (long long)ctx->eng->target.shape.width,
                   ctx->eng->temperature,
-                  ctx->eng->locate.loaded ? "true" : "false",
-                  ctx->eng->vision.loaded ? "true" : "false");
+                  loc_loaded ? "true" : "false",
+                  vis_loaded ? "true" : "false");
         send_http(fd, 200, "OK", hb.data, hb.len);
         sb_free(&hb);
         free(buf); close(fd); atomic_fetch_sub(&ctx->active_conns, 1); return NULL;
@@ -4249,14 +4359,17 @@ static void *client_thread(void *arg) {
 
     if (rc == 0) {
         if (spf.proto_out) {
-            size_t out_cap = 4 * 1048576, arena_cap = 8 * 1048576;
+            size_t out_cap = 8 * 1048576, arena_cap = 16 * 1048576;
             uint8_t *pb_out = (uint8_t *)malloc(out_cap);
             uint8_t *pb_arena = (uint8_t *)malloc(arena_cap);
-            coax_t_SpBody pb = sp_v1beta1_answer(
-                (coax_string){ out.data, (int64_t)out.len },
-                (coax_v_u8){ pb_out, (int64_t)out_cap },
-                (coax_v_u8){ pb_arena, (int64_t)arena_cap }
-            );
+            coax_t_SpBody pb = { .code = COAX_SvCode_internal, .from = 0, .to = 0 };
+            if (pb_out && pb_arena) {
+                pb = sp_v1beta1_answer(
+                    (coax_string){ out.data, (int64_t)out.len },
+                    (coax_v_u8){ pb_out, (int64_t)out_cap },
+                    (coax_v_u8){ pb_arena, (int64_t)arena_cap }
+                );
+            }
             if (pb.code == COAX_SvCode_none && pb.to > pb.from) {
                 send_raw_bytes(fd, pb_out + pb.from, (size_t)(pb.to - pb.from));
             } else {
