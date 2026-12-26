@@ -27,6 +27,14 @@ ZEALOT_STAGE1_STABLE      :: 38000;
 ZEALOT_STAGE1_DECAY       :: 7684;
 ZEALOT_STAGE1_TOTAL_STEPS :: 47684;
 
+ZEALOT_EMA_BETA_MAX_DEFAULT    :: 0.9995;
+ZEALOT_EMA_POWER_GAMMA_DEFAULT :: 6.94;
+
+ZealotEmaScheduleKind :: enum u8 {
+    warmed;
+    power;
+}
+
 ZEALOT_DION3_STEPS :: 3;
 ZEALOT_DION3_COEFFS :: [9] f64.[
     3.75,  -5.25, 2.5,
@@ -71,9 +79,10 @@ ZealotPreflightReceipt :: struct {
     doc_isolation_max_diff: f64;
     grad_norm_dp_rel_err:   f64;
     resume_step10_max_diff: f64;
-    wd_ndim1_max:           f64;
-    ema_step0_beta:         f64;
-    dp_ranks_distinct_data: bool;
+    wd_ndim1_max:             f64;
+    ema_step0_beta:           f64;
+    ema_skip_freeze_max_diff: f64;
+    dp_ranks_distinct_data:   bool;
     rope_pos_8192_distinct: bool;
     unmasked_pad_targets:   int;
     crlf_remaining:         int;
@@ -279,11 +288,69 @@ tpu_zealot_feistel_permute :: (idx: u64, n: u64, epoch_seed: u64) -> u64 #export
     return x;
 }
 
-// Ch. 325 Bug #17: Warmed EMA shadow weight decay `min(beta_max, (1 + step) / (10 + step))`.
+// Ch. 325 Bug #17 & #18 (`ZP-02`, `psionic#1300`): Bias-free step-0 (`beta_0 == 0.0`) warmed EMA
+// `min(beta_max, (1 + step) / (10 + step))` (default `beta_max = 0.9995`) so step-0 init noise is never retained.
 tpu_zealot_warmed_ema_beta :: (step: int, beta_max: f64) -> f64 #export_c #effects(all) {
-    if step < 0 || !(beta_max > 0.0 && beta_max < 1.0) { return 0.0; } // mutant: equivalent (beta_max == 0.0 yields min(warm, 0.0) == 0.0)
+    if step <= 0 || !(beta_max < 1.0) { return 0.0; }
+    if !(beta_max > 0.0) { return 0.0; } // mutant: equivalent (beta_max == 0.0 yields min(warm, 0.0) == 0.0)
     warm := f64(1 + step) / f64(10 + step);
     return ifx warm < beta_max then warm else beta_max; // mutant: equivalent (equal at warm == beta_max)
+}
+
+// Karras power-EMA `(1 - 1 / (step + 1))^gamma` capped at `beta_max` with exact `step == 0 => 0.0`.
+tpu_zealot_power_ema_beta :: (step: int, gamma: f64, beta_max: f64) -> f64 #export_c #effects(all) {
+    if !(gamma > 0.0 && gamma <= 64.0) || !(beta_max < 1.0) { return 0.0; }
+    if step <= 0 || !(beta_max > 0.0) { return 0.0; } // mutant: equivalent (step == 0 gives (1 - 1/1)^gamma == 0.0; beta_max == 0.0 gives min(p, 0.0) == 0.0)
+    p := pow(1.0 - 1.0 / f64(step + 1), gamma);
+    return ifx p < beta_max then p else beta_max; // mutant: equivalent (equal at p == beta_max)
+}
+
+tpu_zealot_ema_beta :: (
+    kind: ZealotEmaScheduleKind,
+    step: int,
+    gamma: f64,
+    beta_max: f64
+) -> f64 #export_c #effects(all) {
+    if kind == ZealotEmaScheduleKind.warmed {
+        return tpu_zealot_warmed_ema_beta(step, beta_max);
+    }
+    if kind == ZealotEmaScheduleKind.power {
+        return tpu_zealot_power_ema_beta(step, gamma, beta_max);
+    }
+    return 0.0;
+}
+
+// Reference `f32` stepwise EMA update with `SkipStep` freeze invariance (`0.0` corrupted state bleed).
+tpu_zealot_ema_step_f32 :: (
+    w_ema: [] f32,
+    w_new: [] const f32,
+    beta_t: f32,
+    skip_step: bool
+) -> bool #export_c #effects(all) {
+    if w_ema.count < 1 || w_ema.count != w_new.count || !(beta_t >= 0.0 && beta_t < 1.0) {
+        return false;
+    }
+    if skip_step {
+        return true;
+    }
+    for i: 0..<w_ema.count {
+        v := f64(w_new[i]);
+        if !(v >= -1000000.0 && v <= 1000000.0) {
+            return false;
+        }
+    }
+    one_minus_b: f32 = cast(f32) 1.0 - beta_t;
+    for i: 0..<w_ema.count {
+        w_ema[i] = beta_t * w_ema[i] + one_minus_b * w_new[i];
+    }
+    return true;
+}
+
+// Optimal trunk export selector (`ZP-02`): chooses `"ema"` (`true`) iff `ema_val_bpb` is valid and strictly beats `raw_val_bpb` (or `raw_val_bpb` is non-positive/NaN).
+tpu_zealot_select_ema_for_export :: (raw_val_bpb: f64, ema_val_bpb: f64) -> bool #export_c #effects(all) {
+    if !(ema_val_bpb > 0.0 && ema_val_bpb <= 1000.0) { return false; }
+    if !(raw_val_bpb > 0.0) { return true; }
+    return ema_val_bpb < raw_val_bpb;
 }
 
 // Ch. 325 Bug #19: Canonicalize `\r\n` -> `\n` (`-1` on insufficient output capacity).
@@ -309,7 +376,8 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     if !(r.grad_norm_dp_rel_err >= 0.0 && r.grad_norm_dp_rel_err < 0.0001) { return false; }
     if !(r.resume_step10_max_diff == 0.0) { return false; }
     if !(r.wd_ndim1_max == 0.0) { return false; }
-    if !(r.ema_step0_beta > 0.0 && r.ema_step0_beta <= 0.10) { return false; }
+    if !(r.ema_step0_beta == 0.0) { return false; }
+    if !(r.ema_skip_freeze_max_diff == 0.0) { return false; }
     if !r.dp_ranks_distinct_data || !r.rope_pos_8192_distinct { return false; }
     if r.unmasked_pad_targets != 0 || r.crlf_remaining != 0 { return false; }
     return true;
@@ -607,12 +675,70 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     }
     #assert tpu_zealot_feistel_permute(14, 16, s4) == ((hi16 << 2) | lo16);
 
-    #assert abs(tpu_zealot_warmed_ema_beta(0, 0.9999) - 0.1) < 1e-12;
+    // Bias-free step-0 warmed EMA (`beta_0 == 0.0`) + Karras power-EMA + dispatcher + SkipStep EMA-freeze + export selector!
+    #assert tpu_zealot_warmed_ema_beta(0, ZEALOT_EMA_BETA_MAX_DEFAULT) == 0.0;
+    #assert tpu_zealot_warmed_ema_beta(-1, ZEALOT_EMA_BETA_MAX_DEFAULT) == 0.0;
+    #assert abs(tpu_zealot_warmed_ema_beta(1, ZEALOT_EMA_BETA_MAX_DEFAULT) - (2.0 / 11.0)) < 1e-12;
     #assert abs(tpu_zealot_warmed_ema_beta(90, 0.9999) - 0.91) < 1e-12;
-    #assert abs(tpu_zealot_warmed_ema_beta(1000000, 0.999) - 0.999) < 1e-12;
-    #assert tpu_zealot_warmed_ema_beta(-1, 0.9999) == 0.0;
-    #assert tpu_zealot_warmed_ema_beta(0, 0.0) == 0.0;
-    #assert tpu_zealot_warmed_ema_beta(0, 1.0) == 0.0;
+    #assert abs(tpu_zealot_warmed_ema_beta(1000000, ZEALOT_EMA_BETA_MAX_DEFAULT) - ZEALOT_EMA_BETA_MAX_DEFAULT) < 1e-12;
+    #assert tpu_zealot_warmed_ema_beta(1, 0.0) == 0.0;
+    #assert tpu_zealot_warmed_ema_beta(1, 1.0) == 0.0;
+    #assert tpu_zealot_warmed_ema_beta(1, -0.1) == 0.0;
+
+    #assert tpu_zealot_power_ema_beta(0, ZEALOT_EMA_POWER_GAMMA_DEFAULT, ZEALOT_EMA_BETA_MAX_DEFAULT) == 0.0;
+    #assert tpu_zealot_power_ema_beta(-1, 2.0, 0.9995) == 0.0;
+    #assert abs(tpu_zealot_power_ema_beta(1, 2.0, 0.9995) - 0.25) < 1e-12;
+    #assert abs(tpu_zealot_power_ema_beta(3, 2.0, 0.9995) - 0.5625) < 1e-12;
+    #assert abs(tpu_zealot_power_ema_beta(3, 64.0, 0.9995) - pow(0.75, 64.0)) < 1e-12;
+    #assert abs(tpu_zealot_power_ema_beta(1000000, 1.0, 0.9995) - 0.9995) < 1e-12;
+    #assert tpu_zealot_power_ema_beta(3, 0.0, 0.9995) == 0.0;
+    #assert tpu_zealot_power_ema_beta(3, -1.0, 0.9995) == 0.0;
+    #assert tpu_zealot_power_ema_beta(3, 64.01, 0.9995) == 0.0;
+    #assert tpu_zealot_power_ema_beta(3, 2.0, 0.0) == 0.0;
+    #assert tpu_zealot_power_ema_beta(3, 2.0, 1.0) == 0.0;
+
+    #assert tpu_zealot_ema_beta(ZealotEmaScheduleKind.warmed, 0, 2.0, 0.9995) == 0.0;
+    #assert abs(tpu_zealot_ema_beta(ZealotEmaScheduleKind.warmed, 90, 2.0, 0.9995) - 0.91) < 1e-12;
+    #assert tpu_zealot_ema_beta(ZealotEmaScheduleKind.power, 0, 2.0, 0.9995) == 0.0;
+    #assert abs(tpu_zealot_ema_beta(ZealotEmaScheduleKind.power, 3, 2.0, 0.9995) - 0.5625) < 1e-12;
+
+    ema_buf := [3] f32.[10.0, -20.0, 30.0];
+    w_step1 := [3] f32.[2.0, 4.0, -6.0];
+    // Step 0 (`beta_t == 0.0`): copies `w_step1` cleanly with 0% step-0 init noise!
+    #assert tpu_zealot_ema_step_f32(ema_buf[..], w_step1[..], 0.0, false);
+    #assert ema_buf[0] == 2.0 && ema_buf[1] == 4.0 && ema_buf[2] == -6.0;
+    // SkipStep (`skip_step == true`): freezes `ema_buf` bit-identically even when `w_new` is a spike!
+    w_corrupt := [3] f32.[1000001.0, 0.0, 0.0];
+    #assert tpu_zealot_ema_step_f32(ema_buf[..], w_corrupt[..], 0.5, true);
+    #assert ema_buf[0] == 2.0 && ema_buf[1] == 4.0 && ema_buf[2] == -6.0;
+    // Without `skip_step`, out-of-range (`> 1000000.0` or `< -1000000.0` or NaN/Inf at C runtime) `w_new` is rejected fail-closed!
+    #assert !tpu_zealot_ema_step_f32(ema_buf[..], w_corrupt[..], 0.5, false);
+    #assert ema_buf[0] == 2.0 && ema_buf[1] == 4.0 && ema_buf[2] == -6.0;
+    w_huge_ok := [2] f32.[1000000.0, -1000000.0];
+    ema_2 := [2] f32.[0.0, 0.0];
+    #assert tpu_zealot_ema_step_f32(ema_2[0..<1], w_huge_ok[0..<1], 0.0, false) && ema_2[0] == 1000000.0;
+    #assert tpu_zealot_ema_step_f32(ema_2[..], w_huge_ok[..], 0.0, false) && ema_2[0] == 1000000.0 && ema_2[1] == -1000000.0;
+    w_huge_neg_bad := [2] f32.[0.0, -1000001.0];
+    #assert !tpu_zealot_ema_step_f32(ema_2[..], w_huge_neg_bad[..], 0.5, false) && ema_2[0] == 1000000.0 && ema_2[1] == -1000000.0;
+    // Normal step (`beta_t == 0.75`): exact `f32` convex combination!
+    w_step2 := [3] f32.[6.0, 0.0, 2.0];
+    #assert tpu_zealot_ema_step_f32(ema_buf[..], w_step2[..], 0.75, false);
+    #assert abs(f64(ema_buf[0]) - 3.0) < 1e-6 && abs(f64(ema_buf[1]) - 3.0) < 1e-6 && abs(f64(ema_buf[2]) - (-4.0)) < 1e-6;
+    #assert !tpu_zealot_ema_step_f32(ema_buf[0..<0], w_step2[0..<0], 0.5, false);
+    #assert !tpu_zealot_ema_step_f32(ema_buf[..], w_step2[0..<2], 0.5, false);
+    #assert !tpu_zealot_ema_step_f32(ema_buf[..], w_step2[..], -0.01, false);
+    #assert !tpu_zealot_ema_step_f32(ema_buf[..], w_step2[..], 1.0, false);
+
+    // Optimal trunk export selector boundaries
+    #assert tpu_zealot_select_ema_for_export(1.420, 1.395);
+    #assert !tpu_zealot_select_ema_for_export(1.395, 1.420);
+    #assert !tpu_zealot_select_ema_for_export(1.400, 1.400);
+    #assert !tpu_zealot_select_ema_for_export(1.420, 0.0);
+    #assert !tpu_zealot_select_ema_for_export(1.420, -0.5);
+    #assert tpu_zealot_select_ema_for_export(1000.5, 1000.0);
+    #assert !tpu_zealot_select_ema_for_export(1001.0, 1000.5);
+    #assert tpu_zealot_select_ema_for_export(0.0, 1.395);
+    #assert tpu_zealot_select_ema_for_export(-1.0, 1.395);
 
     raw := [10] u8.[cast(u8) 'a', 13, 10, 13, cast(u8) 'c', 10, 10, 13, 13, 10];
     lf: [10] u8;
@@ -630,7 +756,8 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
         grad_norm_dp_rel_err = 0.0,
         resume_step10_max_diff = 0.0,
         wd_ndim1_max = 0.0,
-        ema_step0_beta = 0.10,
+        ema_step0_beta = 0.0,
+        ema_skip_freeze_max_diff = 0.0,
         dp_ranks_distinct_data = true,
         rope_pos_8192_distinct = true,
         unmasked_pad_targets = 0,
@@ -649,8 +776,9 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     b = good; b.grad_norm_dp_rel_err = 0.0001; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.resume_step10_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.wd_ndim1_max = 1e-9; #assert !tpu_zealot_verify_preflight(b);
-    b = good; b.ema_step0_beta = 0.0; #assert !tpu_zealot_verify_preflight(b);
-    b = good; b.ema_step0_beta = 0.101; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.ema_step0_beta = 0.0001; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.ema_step0_beta = -0.0001; #assert !tpu_zealot_verify_preflight(b);
+    b = good; b.ema_skip_freeze_max_diff = 1e-9; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.dp_ranks_distinct_data = false; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.rope_pos_8192_distinct = false; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.unmasked_pad_targets = 1; #assert !tpu_zealot_verify_preflight(b);

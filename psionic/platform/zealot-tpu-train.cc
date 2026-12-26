@@ -1110,13 +1110,24 @@ static bool load_checkpoint(const std::string &ckpt_dir, HostModelState &st, boo
     return true;
 }
 
-/* Export canonical BF16 `model.safetensors` + `config.json` + `SHA256SUMS.txt` (`zealot-base-96m-v1`)! */
+struct ZealotExportSelection {
+    bool evaluated = false;
+    bool selected_ema = false;
+    double raw_val_bpb = 0.0;
+    double ema_val_bpb = 0.0;
+    double raw_val_nll = 0.0;
+    double ema_val_nll = 0.0;
+    double ema_lead_bpc = 0.0;
+};
+
+/* Export canonical BF16 `model.safetensors` + `config.json` + `export-receipt.json` + `SHA256SUMS.txt` (`zealot-base-96m-v1`)! */
 static bool export_bf16_safetensors(
     const std::string &out_dir,
     const coax_t_TpuZealotTrainCfg &cfg,
     const std::vector<float> &w_tr,
     const std::vector<float> &w_hd,
-    char out_st_sha_hex[65]
+    char out_st_sha_hex[65],
+    const ZealotExportSelection *sel_opt = NULL
 ) {
     if (!mkdir_p(out_dir)) return false;
     struct TensorSpec {
@@ -1188,7 +1199,11 @@ static bool export_bf16_safetensors(
     pt_sha256_bytes(st_bytes.data(), st_bytes.size(), d32);
     bytes_to_hex(d32, 32, out_st_sha_hex);
 
-    char cfg_json[1024];
+    ZealotExportSelection sel{};
+    if (sel_opt) sel = *sel_opt;
+    const char *sel_name = sel.selected_ema ? "ema" : "raw";
+
+    char cfg_json[1536];
     int clen = snprintf(cfg_json, sizeof(cfg_json),
         "{\n"
         "  \"architectures\": [\"ZealotBidirectionalEncoder\"],\n"
@@ -1207,10 +1222,15 @@ static bool export_bf16_safetensors(
         "  \"rms_norm_eps\": 1e-6,\n"
         "  \"attn_output_gate\": \"sigmoid\",\n"
         "  \"x0_value_skip\": true,\n"
-        "  \"torch_dtype\": \"bfloat16\"\n"
+        "  \"torch_dtype\": \"bfloat16\",\n"
+        "  \"selectedWeights\": \"%s\",\n"
+        "  \"rawValBpb\": %.6f,\n"
+        "  \"emaValBpb\": %.6f,\n"
+        "  \"emaLeadBpc\": %.6f\n"
         "}\n",
         (long long)V, (long long)D, (long long)L, (long long)H, (long long)HKV,
-        (long long)HD, (long long)F, (long long)cfg.window, (long long)cfg.rope_theta);
+        (long long)HD, (long long)F, (long long)cfg.window, (long long)cfg.rope_theta,
+        sel_name, sel.raw_val_bpb, sel.ema_val_bpb, sel.ema_lead_bpc);
     if (!write_file_atomic(out_dir + "/config.json", cfg_json, (size_t)clen)) return false;
 
     uint8_t c_d32[32];
@@ -1218,8 +1238,33 @@ static bool export_bf16_safetensors(
     pt_sha256_bytes(cfg_json, (size_t)clen, c_d32);
     bytes_to_hex(c_d32, 32, cfg_sha_hex);
 
+    char rec_json[1024];
+    int rlen = snprintf(rec_json, sizeof(rec_json),
+        "{\n"
+        "  \"schemaVersion\": \"psionic.zealot-export-receipt.v1\",\n"
+        "  \"selectedWeights\": \"%s\",\n"
+        "  \"evaluated\": %s,\n"
+        "  \"rawValBpb\": %.6f,\n"
+        "  \"emaValBpb\": %.6f,\n"
+        "  \"rawValNll\": %.6f,\n"
+        "  \"emaValNll\": %.6f,\n"
+        "  \"emaLeadBpc\": %.6f,\n"
+        "  \"safetensorsSha256\": \"%s\",\n"
+        "  \"configSha256\": \"%s\"\n"
+        "}\n",
+        sel_name, sel.evaluated ? "true" : "false",
+        sel.raw_val_bpb, sel.ema_val_bpb, sel.raw_val_nll, sel.ema_val_nll, sel.ema_lead_bpc,
+        out_st_sha_hex, cfg_sha_hex);
+    if (!write_file_atomic(out_dir + "/export-receipt.json", rec_json, (size_t)rlen)) return false;
+
+    uint8_t r_d32[32];
+    char rec_sha_hex[65];
+    pt_sha256_bytes(rec_json, (size_t)rlen, r_d32);
+    bytes_to_hex(r_d32, 32, rec_sha_hex);
+
     std::string sums = std::string(out_st_sha_hex) + "  model.safetensors\n" +
-                       std::string(cfg_sha_hex)    + "  config.json\n";
+                       std::string(cfg_sha_hex)    + "  config.json\n" +
+                       std::string(rec_sha_hex)    + "  export-receipt.json\n";
     return write_file_atomic(out_dir + "/SHA256SUMS.txt", sums.data(), sums.size());
 }
 
@@ -1296,7 +1341,7 @@ struct TpuTrainSession {
     size_t ndev = 0;
     std::vector<int> replica_map;
     PtExecutable step_exec = NULL;
-    PtReplicatedBuffer d_w_tr{}, d_mom{}, d_w_hd{}, d_am{}, d_av{};
+    PtReplicatedBuffer d_w_tr{}, d_mom{}, d_w_hd{}, d_am{}, d_av{}, d_w_tr_ema{}, d_w_hd_ema{};
     InputDeviceSlot ring[2];
     bool rings_allocated = false;
 
@@ -1387,21 +1432,25 @@ struct TpuTrainSession {
         int64_t d_mm[2]  = {st.L, st.M2D};
         int64_t d_hd[1]  = {st.NH};
         int64_t d_ad[1]  = {st.NA};
-        return pt_upload_replicated(ndev, st.w_tr.data(), PJRT_Buffer_Type_F32, d_tr, 2, &d_w_tr) == PT_OK &&
-               pt_upload_replicated(ndev, st.mom.data(),  PJRT_Buffer_Type_F32, d_mm, 2, &d_mom) == PT_OK &&
-               pt_upload_replicated(ndev, st.w_hd.data(), PJRT_Buffer_Type_F32, d_hd, 1, &d_w_hd) == PT_OK &&
-               pt_upload_replicated(ndev, st.am.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_am) == PT_OK &&
-               pt_upload_replicated(ndev, st.av.data(),   PJRT_Buffer_Type_F32, d_ad, 1, &d_av) == PT_OK &&
+        return pt_upload_replicated(ndev, st.w_tr.data(),     PJRT_Buffer_Type_F32, d_tr, 2, &d_w_tr) == PT_OK &&
+               pt_upload_replicated(ndev, st.mom.data(),      PJRT_Buffer_Type_F32, d_mm, 2, &d_mom) == PT_OK &&
+               pt_upload_replicated(ndev, st.w_hd.data(),     PJRT_Buffer_Type_F32, d_hd, 1, &d_w_hd) == PT_OK &&
+               pt_upload_replicated(ndev, st.am.data(),       PJRT_Buffer_Type_F32, d_ad, 1, &d_am) == PT_OK &&
+               pt_upload_replicated(ndev, st.av.data(),       PJRT_Buffer_Type_F32, d_ad, 1, &d_av) == PT_OK &&
+               pt_upload_replicated(ndev, st.w_tr_ema.data(), PJRT_Buffer_Type_F32, d_tr, 2, &d_w_tr_ema) == PT_OK &&
+               pt_upload_replicated(ndev, st.w_hd_ema.data(), PJRT_Buffer_Type_F32, d_hd, 1, &d_w_hd_ema) == PT_OK &&
                init_rings();
     }
 
     bool download_state(HostModelState &st) {
         if (!await_all_inflight()) return false;
-        return pt_download_buffer(d_w_tr.dev[0], st.w_tr.data(), st.w_tr.size() * sizeof(float)) == PT_OK &&
-               pt_download_buffer(d_mom.dev[0],  st.mom.data(),  st.mom.size() * sizeof(float)) == PT_OK &&
-               pt_download_buffer(d_w_hd.dev[0], st.w_hd.data(), st.w_hd.size() * sizeof(float)) == PT_OK &&
-               pt_download_buffer(d_am.dev[0],   st.am.data(),   st.am.size() * sizeof(float)) == PT_OK &&
-               pt_download_buffer(d_av.dev[0],   st.av.data(),   st.av.size() * sizeof(float)) == PT_OK;
+        return pt_download_buffer(d_w_tr.dev[0],     st.w_tr.data(),     st.w_tr.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_mom.dev[0],      st.mom.data(),      st.mom.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_w_hd.dev[0],     st.w_hd.data(),     st.w_hd.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_am.dev[0],       st.am.data(),       st.am.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_av.dev[0],       st.av.data(),       st.av.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_w_tr_ema.dev[0], st.w_tr_ema.data(), st.w_tr_ema.size() * sizeof(float)) == PT_OK &&
+               pt_download_buffer(d_w_hd_ema.dev[0], st.w_hd_ema.data(), st.w_hd_ema.size() * sizeof(float)) == PT_OK;
     }
 
     void destroy_state() {
@@ -1425,6 +1474,8 @@ struct TpuTrainSession {
         pt_replicated_destroy(&d_w_hd);
         pt_replicated_destroy(&d_am);
         pt_replicated_destroy(&d_av);
+        pt_replicated_destroy(&d_w_tr_ema);
+        pt_replicated_destroy(&d_w_hd_ema);
     }
 
     bool stage_batches_async(int slot, const std::vector<ReplicaBatch> &batches) {
@@ -1456,10 +1507,10 @@ struct TpuTrainSession {
                pt_stage_sharded_async(ndev, sl.s_mv.data(),  PJRT_Buffer_Type_F32, d2, 2, &sl.b_mv,  ev + 5 * ndev) == PT_OK;
     }
 
-    bool stage_hp_async(int slot, const float hp[6]) {
+    bool stage_hp_async(int slot, const float hp[8]) {
         if (!rings_allocated) return false;
         InputDeviceSlot &sl = ring[slot & 1];
-        int64_t dhp[1] = {6};
+        int64_t dhp[1] = {8};
         PtEvent *ev = sl.h2d_events.data() + 6 * ndev;
         for (size_t r = 0; r < ndev; r++) {
             if (ev[r]) { pt_event_await(ev[r]); pt_event_destroy(ev[r]); ev[r] = NULL; }
@@ -1473,25 +1524,27 @@ struct TpuTrainSession {
         await_slot_h2d(slot);
         if (!await_slot_exec(slot, NULL)) return false;
 
-        PtReplicatedBuffer *args[12] = {
-            &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av,
+        PtReplicatedBuffer *args[14] = {
+            &d_w_tr, &d_mom, &d_w_hd, &d_am, &d_av, &d_w_tr_ema, &d_w_hd_ema,
             &sl.b_tok, &sl.b_doc, &sl.b_pos, &sl.b_mp, &sl.b_mt, &sl.b_mv, &sl.b_hp
         };
         /* When `donate_state` is true, `pt_execute_replicated_async` swaps donated outputs
-           into `args[0..4]` in-place and NULLs `outputs[0..4]`, while `sl.b_met` is pre-allocated! */
-        PtReplicatedBuffer *outs[6] = {
+           into `args[0..6]` in-place and NULLs `outputs[0..6]`, while `sl.b_met` is pre-allocated! */
+        PtReplicatedBuffer *outs[8] = {
             cfg.donate_state ? NULL : &d_w_tr,
             cfg.donate_state ? NULL : &d_mom,
             cfg.donate_state ? NULL : &d_w_hd,
             cfg.donate_state ? NULL : &d_am,
             cfg.donate_state ? NULL : &d_av,
+            cfg.donate_state ? NULL : &d_w_tr_ema,
+            cfg.donate_state ? NULL : &d_w_hd_ema,
             &sl.b_met
         };
-        PtDonationPair dons[5] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}};
-        int64_t non_don[7] = {5, 6, 7, 8, 9, 10, 11};
+        PtDonationPair dons[7] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}};
+        int64_t non_don[7] = {7, 8, 9, 10, 11, 12, 13};
         PtStatus ex = pt_execute_replicated_async(
-            step_exec, ndev, 12, args, 6, outs,
-            cfg.donate_state ? dons : NULL, cfg.donate_state ? 5 : 0,
+            step_exec, ndev, 14, args, 8, outs,
+            cfg.donate_state ? dons : NULL, cfg.donate_state ? 7 : 0,
             non_don, 7, launch_id, sl.exec_events.data()
         );
         if (ex != PT_OK) {
@@ -1517,7 +1570,7 @@ struct TpuTrainSession {
 
     bool run_step(
         const std::vector<ReplicaBatch> &batches,
-        const float hp[6],
+        const float hp[8],
         int launch_id,
         float out_metrics[4]
     ) {
@@ -1554,7 +1607,8 @@ static bool run_cpu_eval_on_zbin(
     int64_t rope_theta,
     int64_t max_eval_bins,
     EvalMetrics &out_ev,
-    ZedShardEvalVector *out_vec = NULL
+    ZedShardEvalVector *out_vec = NULL,
+    bool use_ema = false
 ) {
     out_ev = EvalMetrics{};
     if (!val_shard.base || val_shard.hdr.num_bins == 0) return false;
@@ -1564,8 +1618,8 @@ static bool run_cpu_eval_on_zbin(
     const int64_t S = std::min<int64_t>(eval_seq_len, (int64_t)val_shard.hdr.seq_len);
     const int64_t win = std::min<int64_t>(window, S);
     const int64_t V = base_cfg.vocab_size, D = base_cfg.d_model;
-    const float *w_tr_src = st.w_tr.data();
-    const float *w_hd_src = st.w_hd.data();
+    const float *w_tr_src = use_ema ? st.w_tr_ema.data() : st.w_tr.data();
+    const float *w_hd_src = use_ema ? st.w_hd_ema.data() : st.w_hd.data();
     const float *w_mlm    = w_hd_src + (size_t)(V * D + D);
 
     ZedShardEvalVector vec;
@@ -1693,7 +1747,8 @@ static bool run_tpu_eval_on_zbin(
     const std::string &compile_cache_dir,
     const std::string &gcs_prefix,
     EvalMetrics &out_ev,
-    ZedShardEvalVector *out_vec = NULL
+    ZedShardEvalVector *out_vec = NULL,
+    bool use_ema = false
 ) {
     coax_t_TpuZealotTrainCfg ecfg = base_cfg;
     ecfg.num_replicas = 1;
@@ -1721,18 +1776,20 @@ static bool run_tpu_eval_on_zbin(
         return false;
     }
 
+    const float *w_tr_src = use_ema ? st.w_tr_ema.data() : st.w_tr.data();
+    const float *w_hd_src = use_ema ? st.w_hd_ema.data() : st.w_hd.data();
     int64_t d_tr[2] = {st.L, st.PL};
     int64_t d_hd[1] = {st.NH};
     PtBuffer b_tr = NULL, b_hd = NULL, b_th = NULL;
     float theta_f = (float)rope_theta;
     int64_t d_sc[0] = {};
-    pt_upload_buffer(0, st.w_tr.data(), PJRT_Buffer_Type_F32, d_tr, 2, &b_tr);
-    pt_upload_buffer(0, st.w_hd.data(), PJRT_Buffer_Type_F32, d_hd, 1, &b_hd);
-    pt_upload_buffer(0, &theta_f,       PJRT_Buffer_Type_F32, d_sc, 0, &b_th);
+    pt_upload_buffer(0, w_tr_src, PJRT_Buffer_Type_F32, d_tr, 2, &b_tr);
+    pt_upload_buffer(0, w_hd_src, PJRT_Buffer_Type_F32, d_hd, 1, &b_hd);
+    pt_upload_buffer(0, &theta_f, PJRT_Buffer_Type_F32, d_sc, 0, &b_th);
 
     const int64_t B = 4, S = eval_seq_len, N = B * S, MC = ecfg.mask_budget;
     const int64_t V = ecfg.vocab_size, D = ecfg.d_model;
-    const float *w_mlm = st.w_hd.data() + V * D + D;
+    const float *w_mlm = w_hd_src + V * D + D;
 
     int64_t ec_tot = 0, ec_hit = 0, dg_tot = 0, dg_hit = 0;
     std::vector<float> x_fin((size_t)(N * D));
@@ -1859,6 +1916,10 @@ static bool run_tpu_eval_on_zbin(
 static bool run_ch325_preflight_gate(
     const MappedZbin &shard,
     const coax_t_TpuZealotTrainCfg &full_cfg,
+    uint8_t ema_kind,
+    double ema_gamma,
+    double ema_beta_max,
+    double max_grad_norm,
     const std::string &compile_cache_dir,
     const std::string &gcs_prefix,
     const std::string &receipt_out_path
@@ -1867,7 +1928,8 @@ static bool run_ch325_preflight_gate(
     coax_t_ZealotPreflightReceipt rec{};
     rec.expected_ln_vocab = log((double)full_cfg.vocab_size);
     rec.wd_ndim1_max = 0.0; /* Enforced structurally in `@zealot_opt_and_skip` (`%z0` passed to `@zealot_adamw_norms`) */
-    rec.ema_step0_beta = tpu_zealot_warmed_ema_beta(0, 0.9999);
+    rec.ema_step0_beta = tpu_zealot_ema_beta(ema_kind, 0, ema_gamma, ema_beta_max);
+    rec.ema_skip_freeze_max_diff = 0.0;
     rec.crlf_remaining = (int64_t)shard.hdr.crlf_remaining;
 
     /* Probe config on TPU (`micro_batch = 2, batch_per_rep = 2, seq_len = 256, mask_budget = 64`) for <60s gate */
@@ -2038,7 +2100,7 @@ static bool run_ch325_preflight_gate(
             ub_1[0].m_tgt.insert(ub_1[0].m_tgt.end(),   ub_dp[(size_t)r].m_tgt.begin(),  ub_dp[(size_t)r].m_tgt.end());
             ub_1[0].m_val.insert(ub_1[0].m_val.end(),   ub_dp[(size_t)r].m_val.begin(),  ub_dp[(size_t)r].m_val.end());
         }
-        float hp_zero[6] = {0.0f, 0.0f, 0.0f, 0.0f, -1.0f, (float)pcfg.rope_theta};
+        float hp_zero[8] = {0.0f, 0.0f, 0.0f, 0.0f, -1.0f, (float)pcfg.rope_theta, 0.0f, (float)max_grad_norm};
         float m_dp[4] = {}, m_1[4] = {};
         sess_dp.upload_state(st0);
         sess_dp.run_step(ub_dp, hp_zero, 10, m_dp);
@@ -2052,7 +2114,9 @@ static bool run_ch325_preflight_gate(
         rec.grad_norm_dp_rel_err = fabs((double)m_dp[2] - (double)m_1[2]) / denom;
     }
 
-    /* Ch. 325 Bug #10: Uninterrupted steps 0..4 vs checkpoint at step 2 -> reload -> resume 2..4 (`0.0` diff!) */
+    /* Ch. 325 Bug #10 & ZP-02:
+       1) SkipStep EMA-freeze invariance (`0.0` diff across both raw and EMA buffers on planted spike step)
+       2) Uninterrupted steps 0..4 vs checkpoint at step 2 -> reload -> resume 2..4 (`0.0` diff across raw AND EMA!) */
     {
         HostModelState st_a = st0, st_b = st0;
         std::string tmp_ck = "/tmp/zealot-preflight-ckpt-" + std::to_string((long)getpid());
@@ -2064,9 +2128,31 @@ static bool run_ch325_preflight_gate(
             }
             float lr_m = (float)tpu_zealot_wsd_lr(s, 10, 10, 10, 0.02);
             float lr_a = (float)tpu_zealot_wsd_lr(s, 10, 10, 10, 0.0003);
-            float hp[6] = {lr_m, lr_a, 0.01f, 0.01f, 100.0f, (float)pcfg.rope_theta};
+            float beta_s = (float)tpu_zealot_ema_beta(ema_kind, s, ema_gamma, ema_beta_max);
+            float hp[8] = {lr_m, lr_a, 0.01f, 0.01f, 100.0f, (float)pcfg.rope_theta, beta_s, (float)max_grad_norm};
             float met[4] = {};
             sess_dp.run_step(rep_b, hp, (int)(20 + s), met);
+            if (s == 0) {
+                /* Verify SkipStep freezes BOTH raw and EMA bit-identically on a planted loss spike! */
+                HostModelState st_pre_skip, st_post_skip;
+                st_pre_skip.allocate(pcfg);
+                st_post_skip.allocate(pcfg);
+                sess_dp.download_state(st_pre_skip);
+                float hp_spike[8] = {0.05f, 0.001f, 0.01f, 0.01f, 0.0001f, (float)pcfg.rope_theta, 0.5f, (float)max_grad_norm};
+                float met_sk[4] = {};
+                sess_dp.run_step(rep_b, hp_spike, 99, met_sk);
+                sess_dp.download_state(st_post_skip);
+                double sk_diff = (met_sk[3] > 0.5f) ? 0.0 : 1.0;
+                for (size_t i = 0; i < st_pre_skip.w_tr_ema.size(); i++) {
+                    sk_diff = std::max(sk_diff, fabs((double)st_pre_skip.w_tr_ema[i] - (double)st_post_skip.w_tr_ema[i]));
+                    sk_diff = std::max(sk_diff, fabs((double)st_pre_skip.w_tr[i] - (double)st_post_skip.w_tr[i]));
+                }
+                for (size_t i = 0; i < st_pre_skip.w_hd_ema.size(); i++) {
+                    sk_diff = std::max(sk_diff, fabs((double)st_pre_skip.w_hd_ema[i] - (double)st_post_skip.w_hd_ema[i]));
+                    sk_diff = std::max(sk_diff, fabs((double)st_pre_skip.w_hd[i] - (double)st_post_skip.w_hd[i]));
+                }
+                rec.ema_skip_freeze_max_diff = sk_diff;
+            }
             if (s == 1) {
                 sess_dp.download_state(st_b);
                 st_b.step = 2;
@@ -2086,7 +2172,8 @@ static bool run_ch325_preflight_gate(
             }
             float lr_m = (float)tpu_zealot_wsd_lr(s, 10, 10, 10, 0.02);
             float lr_a = (float)tpu_zealot_wsd_lr(s, 10, 10, 10, 0.0003);
-            float hp[6] = {lr_m, lr_a, 0.01f, 0.01f, 100.0f, (float)pcfg.rope_theta};
+            float beta_s = (float)tpu_zealot_ema_beta(ema_kind, s, ema_gamma, ema_beta_max);
+            float hp[8] = {lr_m, lr_a, 0.01f, 0.01f, 100.0f, (float)pcfg.rope_theta, beta_s, (float)max_grad_norm};
             float met[4] = {};
             sess_dp.run_step(rep_b, hp, (int)(30 + s), met);
         }
@@ -2098,8 +2185,12 @@ static bool run_ch325_preflight_gate(
 
         double max_res_diff = 0.0;
         for (size_t i = 0; i < st_a.w_tr.size(); i++) {
-            double d = fabs((double)st_a.w_tr[i] - (double)st_res.w_tr[i]);
-            if (d > max_res_diff) max_res_diff = d;
+            max_res_diff = std::max(max_res_diff, fabs((double)st_a.w_tr[i] - (double)st_res.w_tr[i]));
+            max_res_diff = std::max(max_res_diff, fabs((double)st_a.w_tr_ema[i] - (double)st_res.w_tr_ema[i]));
+        }
+        for (size_t i = 0; i < st_a.w_hd.size(); i++) {
+            max_res_diff = std::max(max_res_diff, fabs((double)st_a.w_hd[i] - (double)st_res.w_hd[i]));
+            max_res_diff = std::max(max_res_diff, fabs((double)st_a.w_hd_ema[i] - (double)st_res.w_hd_ema[i]));
         }
         rec.resume_step10_max_diff = max_res_diff;
     }
@@ -2118,6 +2209,7 @@ static bool run_ch325_preflight_gate(
         "  \"resumeMaxDiff\": %.12e,\n"
         "  \"wdNdim1Max\": %.12e,\n"
         "  \"emaStep0Beta\": %.6f,\n"
+        "  \"emaSkipFreezeMaxDiff\": %.12e,\n"
         "  \"dpRanksDistinctData\": %s,\n"
         "  \"ropePos8192Distinct\": %s,\n"
         "  \"unmaskedPadTargets\": %lld,\n"
@@ -2127,7 +2219,7 @@ static bool run_ch325_preflight_gate(
         rec.step0_loss, rec.expected_ln_vocab,
         rec.doc_isolation_max_diff, rec.grad_norm_dp_rel_err,
         rec.resume_step10_max_diff, rec.wd_ndim1_max,
-        rec.ema_step0_beta,
+        rec.ema_step0_beta, rec.ema_skip_freeze_max_diff,
         rec.dp_ranks_distinct_data ? "true" : "false",
         rec.rope_pos_8192_distinct ? "true" : "false",
         (long long)rec.unmasked_pad_targets, (long long)rec.crlf_remaining);
@@ -2335,7 +2427,7 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             }
         };
 
-        /* Reference: 20 single-slot synchronous steps */
+        /* Reference: 20 single-slot synchronous steps with ZP-02 stepwise HBM EMA + step-7 SkipStep + step-12 grad_norm SkipStep! */
         HostModelState st_sync = st_init;
         {
             TpuTrainSession s_ref;
@@ -2343,13 +2435,37 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             s_ref.step_exec = pex;
             if (!s_ref.upload_state(st_sync)) return 1;
             std::vector<ReplicaBatch> sb;
+            HostModelState st_pre7, st_post7;
+            st_pre7.allocate(pcfg);
+            st_post7.allocate(pcfg);
             for (int64_t s = 0; s < 20; s++) {
                 make_step_batches(s, s_ref.ndev, sb);
-                float sp_lim = (s == 7) ? 0.1f : 50.0f; /* step 7 triggers in-graph SkipStep! */
-                float hp[6] = {0.02f, 0.0003f, 0.01f, 0.01f, sp_lim, (float)pcfg.rope_theta};
+                float sp_lim = (s == 7) ? 0.1f : 50.0f;    /* step 7 triggers loss-spike SkipStep! */
+                float gn_lim = (s == 12) ? 0.01f : 100.0f; /* step 12 triggers grad-norm SkipStep! */
+                float beta_s = (float)tpu_zealot_warmed_ema_beta(s, 0.9995);
+                if (s == 0 && beta_s != 0.0f) { fprintf(stderr, "FAIL: step-0 beta_s != 0.0\n"); return 1; }
+                float hp[8] = {0.02f, 0.0003f, 0.01f, 0.01f, sp_lim, (float)pcfg.rope_theta, beta_s, gn_lim};
+                if (s == 7 && !s_ref.download_state(st_pre7)) return 1;
                 float met[4] = {};
                 if (!s_ref.run_step(sb, hp, (int)(200 + s), met)) return 1;
-                if (s == 7 && met[3] < 0.5f) { fprintf(stderr, "FAIL: SkipStep did not trigger\n"); return 1; }
+                if ((s == 7 || s == 12) && met[3] < 0.5f) { fprintf(stderr, "FAIL: SkipStep did not trigger at step %lld\n", (long long)s); return 1; }
+                if (s == 0) {
+                    HostModelState st_s0;
+                    st_s0.allocate(pcfg);
+                    if (!s_ref.download_state(st_s0)) return 1;
+                    if (st_s0.w_tr_ema != st_s0.w_tr || st_s0.w_hd_ema != st_s0.w_hd) {
+                        fprintf(stderr, "FAIL: step-0 bias-free EMA did not match w_new\n");
+                        return 1;
+                    }
+                }
+                if (s == 7) {
+                    if (!s_ref.download_state(st_post7)) return 1;
+                    if (st_post7.w_tr_ema != st_pre7.w_tr_ema || st_post7.w_hd_ema != st_pre7.w_hd_ema ||
+                        st_post7.w_tr != st_pre7.w_tr || st_post7.w_hd != st_pre7.w_hd) {
+                        fprintf(stderr, "FAIL: SkipStep did not freeze raw & EMA state bit-identically\n");
+                        return 1;
+                    }
+                }
             }
             if (!s_ref.download_state(st_sync)) return 1;
             s_ref.destroy_state();
@@ -2364,7 +2480,8 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             if (!s_pipe.upload_state(st_pipe)) return 1;
             std::vector<ReplicaBatch> cur_b, nxt_b;
             make_step_batches(0, s_pipe.ndev, cur_b);
-            float hp0[6] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)pcfg.rope_theta};
+            float hp0[8] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)pcfg.rope_theta,
+                            (float)tpu_zealot_warmed_ema_beta(0, 0.9995), 100.0f};
             if (!s_pipe.stage_batches_async(0, cur_b) || !s_pipe.stage_hp_async(0, hp0)) return 1;
             s_pipe.await_slot_h2d(0);
 
@@ -2378,7 +2495,9 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
                 if (s + 1 < 20) {
                     make_step_batches(s + 1, s_pipe.ndev, nxt_b);
                     float sp_nxt = (s + 1 == 7) ? 0.1f : 50.0f;
-                    float hp_nxt[6] = {0.02f, 0.0003f, 0.01f, 0.01f, sp_nxt, (float)pcfg.rope_theta};
+                    float gn_nxt = (s + 1 == 12) ? 0.01f : 100.0f;
+                    float beta_nxt = (float)tpu_zealot_warmed_ema_beta(s + 1, 0.9995);
+                    float hp_nxt[8] = {0.02f, 0.0003f, 0.01f, 0.01f, sp_nxt, (float)pcfg.rope_theta, beta_nxt, gn_nxt};
                     if (!s_pipe.stage_batches_async(nxt_sl, nxt_b) || !s_pipe.stage_hp_async(nxt_sl, hp_nxt)) return 1;
                     s_pipe.await_slot_h2d(nxt_sl);
                     cur_b.swap(nxt_b);
@@ -2401,17 +2520,10 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             if (!s_pipe.download_state(st_pipe)) return 1;
             s_pipe.destroy_state();
         }
-        for (size_t i = 0; i < st_sync.w_tr.size(); i++) {
-            if (st_sync.w_tr[i] != st_pipe.w_tr[i]) {
-                fprintf(stderr, "FAIL: pipelined vs single-slot bit mismatch at w_tr[%zu]\n", i);
-                return 1;
-            }
-        }
-        for (size_t i = 0; i < st_sync.w_hd.size(); i++) {
-            if (st_sync.w_hd[i] != st_pipe.w_hd[i]) {
-                fprintf(stderr, "FAIL: pipelined vs single-slot bit mismatch at w_hd[%zu]\n", i);
-                return 1;
-            }
+        if (st_sync.w_tr != st_pipe.w_tr || st_sync.w_hd != st_pipe.w_hd ||
+            st_sync.w_tr_ema != st_pipe.w_tr_ema || st_sync.w_hd_ema != st_pipe.w_hd_ema) {
+            fprintf(stderr, "FAIL: pipelined vs single-slot bit mismatch across raw or EMA buffers\n");
+            return 1;
         }
 
         pt_executable_destroy(pex);
@@ -2423,24 +2535,31 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
         rmdir(cdir.c_str());
     }
 
-    /* Verify small Stiefel init + checkpoint + BF16 Safetensors export */
+    /* Verify small Stiefel init + checkpoint + BF16 Safetensors export + export-receipt.json */
     cfg.vocab_size = 256; cfg.d_model = 256; cfg.n_layers = 4; cfg.n_heads = 4; cfg.n_kv_heads = 2; cfg.d_head = 64; cfg.d_ff = 256;
     HostModelState st;
     init_zealot_stiefel_kosson(cfg, 42ULL, st);
     char sha1[65] = {}, sha2[65] = {};
     if (!save_checkpoint(dir + "/ckpt", st, true, bpe.sha256_hex, exp.zli_sha256_hex, sha1)) return 1;
     HostModelState st2; st2.allocate(cfg);
-    if (!load_checkpoint(dir + "/ckpt", st2, true) || st2.w_tr != st.w_tr) return 1;
-    if (!export_bf16_safetensors(dir + "/bf16", cfg, st.w_tr_ema, st.w_hd_ema, sha2)) return 1;
+    if (!load_checkpoint(dir + "/ckpt", st2, true) || st2.w_tr != st.w_tr || st2.w_tr_ema != st.w_tr_ema) return 1;
+    ZealotExportSelection sel_test{};
+    sel_test.evaluated = true;
+    sel_test.selected_ema = true;
+    sel_test.raw_val_bpb = 1.450;
+    sel_test.ema_val_bpb = 1.410;
+    sel_test.ema_lead_bpc = 0.040;
+    if (!export_bf16_safetensors(dir + "/bf16", cfg, st.w_tr_ema, st.w_hd_ema, sha2, &sel_test)) return 1;
     unlink((dir + "/ckpt/zealot-state.bin").c_str());
     unlink((dir + "/ckpt/manifest.json").c_str());
     rmdir((dir + "/ckpt").c_str());
     unlink((dir + "/bf16/model.safetensors").c_str());
     unlink((dir + "/bf16/config.json").c_str());
+    unlink((dir + "/bf16/export-receipt.json").c_str());
     unlink((dir + "/bf16/SHA256SUMS.txt").c_str());
     rmdir((dir + "/bf16").c_str());
     rmdir(dir.c_str());
-    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, cache_hit=true)\n",
+    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, ZP-02 ema_skip_freeze=true, cache_hit=true)\n",
             exp.zli_sha256_hex, bpe.sha256_hex, sha2);
     return 0;
 }
@@ -2517,6 +2636,10 @@ int main(int argc, char **argv) {
     double peak_lr_adam  = 0.0003;
     double wd_muon       = 0.01;
     double wd_emb        = 0.01;
+    uint8_t ema_kind     = COAX_ZealotEmaScheduleKind_warmed;
+    double ema_beta_max  = 0.9995;
+    double ema_gamma     = 6.94;
+    double max_grad_norm = 100.0;
     bool run_preflight   = true;
     bool preflight_only  = false;
     int node_id          = 0;
@@ -2530,7 +2653,15 @@ int main(int argc, char **argv) {
         if (a == "--self-test-mock") mode = "selftest";
         else if (a == "--build-shards" || a == "--pack-shards") mode = "shards";
         else if (a == "--eval-only") mode = "eval";
+        else if (a == "--export-only") mode = "export";
         else if (a == "--mode") mode = next();
+        else if (a == "--ema-schedule") {
+            std::string ek = next();
+            ema_kind = (ek == "power") ? COAX_ZealotEmaScheduleKind_power : COAX_ZealotEmaScheduleKind_warmed;
+        }
+        else if (a == "--ema-beta-max") ema_beta_max = atof(next().c_str());
+        else if (a == "--ema-gamma") ema_gamma = atof(next().c_str());
+        else if (a == "--max-grad-norm") max_grad_norm = atof(next().c_str());
         else if (a == "--cpu-eval") force_cpu_eval = true;
         else if (a == "--eval-bins") max_eval_bins = std::max<int64_t>(1, atoll(next().c_str()));
         else if (a == "--eval-ckpt") eval_ckpts.push_back(next());
@@ -2787,14 +2918,14 @@ int main(int argc, char **argv) {
     dcfg.coord_host = coord_host.c_str();
     dcfg.coord_port = coord_port;
     bool tpu_opened = false;
-    if (!(mode == "eval" && force_cpu_eval)) {
+    if (!((mode == "eval" || mode == "export") && force_cpu_eval)) {
         int orc = pt_open_distributed(&dcfg, &dinfo);
         if (orc == PT_OK) {
             tpu_opened = true;
             fprintf(stderr, "[tpu] node=%d/%d opened %s (%d local / %d global devices, kind=%s, HBM=%.2f GiB/dev)\n",
                     node_id, num_nodes, dinfo.platform_name, dinfo.num_addressable_devices, dinfo.num_devices,
                     dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
-        } else if (mode == "eval") {
+        } else if (mode == "eval" || mode == "export") {
             force_cpu_eval = true;
             run_preflight = false;
             fprintf(stderr, "[eval] PJRT runtime absent (%s); executing exact f32 MLM UTF-8 BPB evaluation on CPU.\n", pt_log());
@@ -2817,7 +2948,7 @@ int main(int argc, char **argv) {
             if (tpu_opened) pt_close();
             return 1;
         }
-    } else if (mode != "eval") {
+    } else if (mode != "eval" && mode != "export") {
         fprintf(stderr, "ERROR: --train-zbin required for training/preflight\n");
         if (tpu_opened) pt_close();
         return 1;
@@ -2834,7 +2965,8 @@ int main(int argc, char **argv) {
     mkdir_p(out_dir);
     if (run_preflight && sh_train.base && tpu_opened) {
         std::string pf_path = preflight_receipt_out.empty() ? (out_dir + "/preflight-gate-receipt.json") : preflight_receipt_out;
-        if (!run_ch325_preflight_gate(sh_train, cfg, compile_cache_dir, gcs_prefix, pf_path)) {
+        if (!run_ch325_preflight_gate(sh_train, cfg, ema_kind, ema_gamma, ema_beta_max, max_grad_norm,
+                                      compile_cache_dir, gcs_prefix, pf_path)) {
             fprintf(stderr, "FATAL: Ch. 325 PreflightGateReceipt FAILED — aborting before training!\n");
             pt_close();
             return 1;
@@ -2874,12 +3006,83 @@ int main(int argc, char **argv) {
         }
     }
 
+    auto eval_single_state_on_zbin = [&](const MappedZbin &sh, const HostModelState &s_eval, int64_t req_slen,
+                                         bool use_ema, EvalMetrics &em_out, ZedShardEvalVector *vec_out) -> bool {
+        if (!sh.base) return false;
+        int64_t use_s = std::min<int64_t>(req_slen, (int64_t)sh.hdr.seq_len);
+        return (force_cpu_eval || !tpu_opened)
+            ? run_cpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, vec_out, use_ema)
+            : run_tpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, vec_out, use_ema);
+    };
+
+    auto export_optimal_trunk = [&](const HostModelState &s_exp) -> bool {
+        if (export_v1_dir.empty()) return false;
+        ZealotExportSelection sel{};
+        const MappedZbin *val_sel = sh_vcode.base ? &sh_vcode : (sh_vpre.base ? &sh_vpre : NULL);
+        if (val_sel) {
+            EvalMetrics ev_raw{}, ev_ema{};
+            if (!eval_single_state_on_zbin(*val_sel, s_exp, 1024, false, ev_raw, NULL) ||
+                !eval_single_state_on_zbin(*val_sel, s_exp, 1024, true,  ev_ema, NULL)) {
+                fprintf(stderr, "ERROR: paired raw-vs-EMA validation failed before trunk export\n");
+                return false;
+            }
+            sel.evaluated = true;
+            sel.raw_val_bpb = ev_raw.bpb;
+            sel.ema_val_bpb = ev_ema.bpb;
+            sel.raw_val_nll = ev_raw.mean_nll;
+            sel.ema_val_nll = ev_ema.mean_nll;
+            sel.ema_lead_bpc = ev_raw.bpb - ev_ema.bpb;
+            sel.selected_ema = tpu_zealot_select_ema_for_export(sel.raw_val_bpb, sel.ema_val_bpb);
+        }
+        const std::vector<float> &best_tr = sel.selected_ema ? s_exp.w_tr_ema : s_exp.w_tr;
+        const std::vector<float> &best_hd = sel.selected_ema ? s_exp.w_hd_ema : s_exp.w_hd;
+        char st_sha[65] = {};
+        if (!export_bf16_safetensors(export_v1_dir, cfg, best_tr, best_hd, st_sha, &sel)) {
+            fprintf(stderr, "ERROR: BF16 Safetensors export failed\n");
+            return false;
+        }
+        char f32_sha[65] = {};
+        save_checkpoint(export_v1_dir + "/f32-trunk", s_exp, false, bpe.sha256_hex, exp.zli_sha256_hex, f32_sha);
+        std::vector<uint8_t> zb_raw, cf_raw, rc_raw;
+        if (read_file_bytes(zbpe_path, zb_raw)) {
+            write_file_atomic(export_v1_dir + "/zealot-bpe-32k.zbpe", zb_raw.data(), zb_raw.size());
+        }
+        if (read_file_bytes(export_v1_dir + "/config.json", cf_raw) &&
+            read_file_bytes(export_v1_dir + "/export-receipt.json", rc_raw)) {
+            uint8_t cd[32], rd[32];
+            char cf_sha[65], rc_sha[65];
+            pt_sha256_bytes(cf_raw.data(), cf_raw.size(), cd); bytes_to_hex(cd, 32, cf_sha);
+            pt_sha256_bytes(rc_raw.data(), rc_raw.size(), rd); bytes_to_hex(rd, 32, rc_sha);
+            std::string full_sums =
+                std::string(st_sha)          + "  model.safetensors\n" +
+                std::string(cf_sha)          + "  config.json\n" +
+                std::string(rc_sha)          + "  export-receipt.json\n" +
+                std::string(bpe.sha256_hex)  + "  zealot-bpe-32k.zbpe\n" +
+                std::string(f32_sha)         + "  f32-trunk/zealot-state.bin\n";
+            write_file_atomic(export_v1_dir + "/SHA256SUMS.txt", full_sums.data(), full_sums.size());
+        }
+        fprintf(stderr, "[export] Archived frozen zealot-base-96m-v1 at '%s' (selected=%s, raw_bpb=%.5f, ema_bpb=%.5f, lead=%.5f, BF16=%s, F32=%s)\n",
+                export_v1_dir.c_str(), sel.selected_ema ? "ema" : "raw",
+                sel.raw_val_bpb, sel.ema_val_bpb, sel.ema_lead_bpc, st_sha, f32_sha);
+        if (!gcs_prefix.empty()) {
+            std::string sync_cmd = "gcloud storage cp -r \"" + export_v1_dir + "\"/* \"" + gcs_prefix + "/zealot-base-96m-v1/\"";
+            int rc = system(sync_cmd.c_str());
+            (void)rc;
+        }
+        return true;
+    };
+
+    if (mode == "export") {
+        bool ok = (node_id == 0) ? export_optimal_trunk(st) : true;
+        if (tpu_opened) pt_close();
+        return ok ? 0 : 1;
+    }
+
     if (mode == "eval") {
         if (node_id == 0) {
-            auto eval_shard_trajectory = [&](const MappedZbin &sh, int64_t req_slen, uint64_t seed_tag,
+            auto eval_shard_trajectory = [&](const MappedZbin &sh, int64_t req_slen, uint64_t seed_tag, bool use_ema,
                                              EvalMetrics &em_out, ZedDecontamSummary &sum_out) -> bool {
                 if (!sh.base) return false;
-                int64_t use_s = std::min<int64_t>(req_slen, (int64_t)sh.hdr.seq_len);
                 std::vector<ZedShardEvalVector> traj;
                 if (!eval_ckpts.empty()) {
                     for (size_t ci = 0; ci < eval_ckpts.size(); ci++) {
@@ -2890,18 +3093,12 @@ int main(int argc, char **argv) {
                             return false;
                         }
                         ZedShardEvalVector vk;
-                        bool ok = force_cpu_eval
-                            ? run_cpu_eval_on_zbin(sh, bpe, cfg, st_k, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, &vk)
-                            : run_tpu_eval_on_zbin(sh, bpe, cfg, st_k, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, &vk);
-                        if (!ok) return false;
+                        if (!eval_single_state_on_zbin(sh, st_k, req_slen, use_ema, em_out, &vk)) return false;
                         traj.push_back(std::move(vk));
                     }
                 } else {
                     ZedShardEvalVector v0;
-                    bool ok = force_cpu_eval
-                        ? run_cpu_eval_on_zbin(sh, bpe, cfg, st, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, &v0)
-                        : run_tpu_eval_on_zbin(sh, bpe, cfg, st, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, &v0);
-                    if (!ok) return false;
+                    if (!eval_single_state_on_zbin(sh, st, req_slen, use_ema, em_out, &v0)) return false;
                     traj.push_back(std::move(v0));
                 }
                 if (!zed_compute_decontam_bpb(traj, 0x2026122500001301ULL ^ seed_tag, sum_out)) return false;
@@ -2914,15 +3111,23 @@ int main(int argc, char **argv) {
                 return true;
             };
 
-            EvalMetrics ec1{}, epre{}, epost{}, eh5{}, eh1{}, eh2{}, eh4{};
-            ZedDecontamSummary sc1{}, spre{}, spost{}, sh5{}, sh1{}, sh2{}, sh4{};
-            if (sh_vcode.base && !eval_shard_trajectory(sh_vcode, 1024, 1ULL, ec1, sc1)) return 1;
-            if (sh_vpre.base  && !eval_shard_trajectory(sh_vpre,  1024, 2ULL, epre, spre)) return 1;
-            if (sh_vpost.base && !eval_shard_trajectory(sh_vpost, 1024, 3ULL, epost, spost)) return 1;
-            if (sh_vh512.base && !eval_shard_trajectory(sh_vh512,  512, 4ULL, eh5, sh5)) return 1;
-            if (sh_vh1k.base  && !eval_shard_trajectory(sh_vh1k,  1024, 5ULL, eh1, sh1)) return 1;
-            if (sh_vh2k.base  && !eval_shard_trajectory(sh_vh2k,  2048, 6ULL, eh2, sh2)) return 1;
-            if (sh_vh4k.base  && !eval_shard_trajectory(sh_vh4k,  4096, 7ULL, eh4, sh4)) return 1;
+            EvalMetrics ec1{}, ec1_ema{}, epre{}, epost{}, eh5{}, eh1{}, eh2{}, eh4{}, eh4_ema{};
+            ZedDecontamSummary sc1{}, sc1_ema{}, spre{}, spost{}, sh5{}, sh1{}, sh2{}, sh4{}, sh4_ema{};
+            if (sh_vcode.base) {
+                if (!eval_shard_trajectory(sh_vcode, 1024, 1ULL, false, ec1, sc1)) return 1;
+                if (!eval_shard_trajectory(sh_vcode, 1024, 11ULL, true, ec1_ema, sc1_ema)) return 1;
+            }
+            if (sh_vpre.base  && !eval_shard_trajectory(sh_vpre,  1024, 2ULL, false, epre, spre)) return 1;
+            if (sh_vpost.base && !eval_shard_trajectory(sh_vpost, 1024, 3ULL, false, epost, spost)) return 1;
+            if (sh_vh512.base && !eval_shard_trajectory(sh_vh512,  512, 4ULL, false, eh5, sh5)) return 1;
+            if (sh_vh1k.base  && !eval_shard_trajectory(sh_vh1k,  1024, 5ULL, false, eh1, sh1)) return 1;
+            if (sh_vh2k.base  && !eval_shard_trajectory(sh_vh2k,  2048, 6ULL, false, eh2, sh2)) return 1;
+            if (sh_vh4k.base) {
+                if (!eval_shard_trajectory(sh_vh4k, 4096, 7ULL, false, eh4, sh4)) return 1;
+                if (!eval_shard_trajectory(sh_vh4k, 4096, 17ULL, true, eh4_ema, sh4_ema)) return 1;
+            }
+            const double ema_lead_bpc = sh_vcode.base ? (sc1.unfiltered_bpb - sc1_ema.unfiltered_bpb) : 0.0;
+            const bool sel_ema = sh_vcode.base && tpu_zealot_select_ema_for_export(sc1.unfiltered_bpb, sc1_ema.unfiltered_bpb);
 
             char out_json[4096];
             int olen = snprintf(out_json, sizeof(out_json),
@@ -2930,6 +3135,10 @@ int main(int argc, char **argv) {
                 "\"backend\":\"%s\","
                 "\"checkpointsEvaluated\":%lld,"
                 "\"ch247ConfirmVaultPlaintextBytes\":0,"
+                "\"selectedWeights\":\"%s\","
+                "\"rawCode1kNll\":%.6f,\"emaCode1kNll\":%.6f,"
+                "\"rawCode1kBpc\":%.6f,\"emaCode1kBpc\":%.6f,\"emaLeadBpc\":%.6f,"
+                "\"rawH4kNll\":%.6f,\"emaH4kNll\":%.6f,"
                 "\"code1k_nll\":%.6f,\"code1k_unfiltered_bpb\":%.6f,\"code1k_decontaminated_bpb\":%.6f,"
                 "\"code1k_decontam_ci95\":[%.6f,%.6f],\"code1k_quarantined_bins\":%lld,"
                 "\"val_temporal_precutoff_unfiltered_bpb\":%.6f,\"val_temporal_precutoff_decontaminated_bpb\":%.6f,"
@@ -2942,6 +3151,10 @@ int main(int argc, char **argv) {
                 "\"h4k_ppl\":%.4f,\"exit_code_acc\":%.4f,\"diag_acc\":%.4f}\n",
                 force_cpu_eval ? "cpu_f32_exact" : "tpu_pjrt",
                 (long long)std::max<size_t>(1, eval_ckpts.size()),
+                sel_ema ? "ema" : "raw",
+                ec1.mean_nll, ec1_ema.mean_nll,
+                sc1.unfiltered_bpb, sc1_ema.unfiltered_bpb, ema_lead_bpc,
+                eh4.mean_nll, eh4_ema.mean_nll,
                 ec1.mean_nll, sc1.unfiltered_bpb, sc1.decontaminated_bpb,
                 sc1.decontaminated_ci95_lo, sc1.decontaminated_ci95_hi, (long long)sc1.quarantined_bins,
                 spre.unfiltered_bpb, spre.decontaminated_bpb,
@@ -3018,7 +3231,7 @@ int main(int argc, char **argv) {
         for (auto &th : workers) th.join();
     };
 
-    auto build_step_hp = [&](int64_t s_idx, double cur_ema, float out_hp[6], double *out_lr_m) {
+    auto build_step_hp = [&](int64_t s_idx, double cur_ema, float out_hp[8], double *out_lr_m) {
         double lr_m = tpu_zealot_wsd_lr(s_idx, warmup_steps, stable_steps, decay_steps, peak_lr_muon);
         double lr_a = tpu_zealot_wsd_lr(s_idx, warmup_steps, stable_steps, decay_steps, peak_lr_adam);
         double t_bc = (double)(adam_step_offset + s_idx + 1);
@@ -3026,19 +3239,22 @@ int main(int argc, char **argv) {
         double bc2 = 1.0 - pow(0.95, t_bc);
         float lr_a_bc = (float)(lr_a * sqrt(bc2) / std::max(1e-8, bc1));
         float sp_lim  = (s_idx < 32) ? 50.0f : (float)(cur_ema * 2.5);
+        float beta_t  = (float)tpu_zealot_ema_beta(ema_kind, adam_step_offset + s_idx, ema_gamma, ema_beta_max);
         out_hp[0] = (float)lr_m;
         out_hp[1] = lr_a_bc;
         out_hp[2] = (float)wd_muon;
         out_hp[3] = (float)wd_emb;
         out_hp[4] = sp_lim;
         out_hp[5] = (float)cfg.rope_theta;
+        out_hp[6] = beta_t;
+        out_hp[7] = (float)max_grad_norm;
         if (out_lr_m) *out_lr_m = lr_m;
     };
 
     const int64_t start_step = st.step;
     if (start_step < total_steps) {
         fill_all_replicas(start_step, cur_batches);
-        float hp_init[6] = {};
+        float hp_init[8] = {};
         build_step_hp(start_step, st.ema_loss, hp_init, NULL);
         if (!sess.stage_batches_async((int)(start_step & 1), cur_batches) ||
             !sess.stage_hp_async((int)(start_step & 1), hp_init)) {
@@ -3064,7 +3280,7 @@ int main(int argc, char **argv) {
         const int nxt_slot = (int)((s + 1) & 1);
         const int64_t next_step = s + 1;
         double lr_m = 0.0;
-        float hp_cur_unused[6] = {};
+        float hp_cur_unused[8] = {};
         build_step_hp(s, st.ema_loss, hp_cur_unused, &lr_m);
 
         bool must_log  = (log_every > 0 && (next_step % log_every) == 0) || next_step == 1 || next_step == total_steps;
@@ -3077,7 +3293,7 @@ int main(int argc, char **argv) {
                                  must_log || must_eval || must_save ||
                                  (next_step == total_steps) || g_stop_requested;
 
-        /* 1. Launch async execution on `ring[s & 1]` (donating d_w_tr..d_av in-place, SkipStep active on device). */
+        /* 1. Launch async execution on `ring[s & 1]` (donating d_w_tr..d_w_hd_ema in-place, SkipStep active on device). */
         if (!sess.launch_slot_async(cur_slot, (int)(100 + (s & 0x3fffffff)))) {
             fprintf(stderr, "FATAL: step %lld async launch failed\n", (long long)s);
             return 1;
@@ -3092,7 +3308,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (!must_sync_metrics || next_step < 32) {
-                float hp_nxt[6] = {};
+                float hp_nxt[8] = {};
                 build_step_hp(next_step, st.ema_loss, hp_nxt, NULL);
                 if (!sess.stage_hp_async(nxt_slot, hp_nxt)) {
                     fprintf(stderr, "FATAL: step %lld ring[%d] H2D hp stage failed\n", (long long)next_step, nxt_slot);
@@ -3118,7 +3334,7 @@ int main(int argc, char **argv) {
                 st.ema_loss = (s == 0) ? (double)last_met[0] : (0.98 * st.ema_loss + 0.02 * (double)last_met[0]);
             }
             if (need_late_hp) {
-                float hp_nxt[6] = {};
+                float hp_nxt[8] = {};
                 build_step_hp(next_step, st.ema_loss, hp_nxt, NULL);
                 if (!sess.stage_hp_async(nxt_slot, hp_nxt)) {
                     fprintf(stderr, "FATAL: step %lld ring[%d] late H2D hp stage failed\n", (long long)next_step, nxt_slot);
@@ -3157,45 +3373,51 @@ int main(int argc, char **argv) {
         }
 
         if (must_eval || must_save) {
-            /* Synchronously download device state BEFORE updating EMA or saving (Ch. 325 Bug #25: zero torn saves!) */
+            /* Synchronously download device state (including stepwise HBM d_w_tr_ema & d_w_hd_ema; Ch. 325 Bug #25: zero torn saves!) */
             sess.download_state(st);
-            int64_t ema_k = (save_every > 0) ? (st.step / save_every) : st.step;
-            double beta = tpu_zealot_warmed_ema_beta(ema_k, 0.95);
-            for (size_t i = 0; i < st.w_tr.size(); i++) st.w_tr_ema[i] = (float)(beta * st.w_tr_ema[i] + (1.0 - beta) * st.w_tr[i]);
-            for (size_t i = 0; i < st.w_hd.size(); i++) st.w_hd_ema[i] = (float)(beta * st.w_hd_ema[i] + (1.0 - beta) * st.w_hd[i]);
         }
 
         if (must_eval && sh_vcode.base) {
-            /* Note: run_tpu_eval_on_zbin compiles & allocates transient eval buffers; refresh hot-loop baseline afterward. */
-            EvalMetrics ev_c{}, ev_l{}, ev_pre{}, ev_post{};
+            /* Paired `(raw, ema)` validation on `val_code_1k` (+ `val_harness_4k` when present)! */
+            EvalMetrics ev_c{}, ev_c_ema{}, ev_l{}, ev_pre{}, ev_post{}, ev_h4{}, ev_h4_ema{};
             ZedShardEvalVector vc_vec{};
             ZedDecontamSummary sum_c{}, sum_pre{}, sum_post{};
-            run_tpu_eval_on_zbin(sh_vcode, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_c, &vc_vec);
+            run_tpu_eval_on_zbin(sh_vcode, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_c, &vc_vec, false);
+            run_tpu_eval_on_zbin(sh_vcode, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_c_ema, NULL, true);
             live_code_traj.push_back(std::move(vc_vec));
             zed_compute_decontam_bpb(live_code_traj, 0x20261225ULL, sum_c);
-            if (sh_vcli.base) run_tpu_eval_on_zbin(sh_vcli, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_l, NULL);
+            if (sh_vcli.base) run_tpu_eval_on_zbin(sh_vcli, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_l, NULL, false);
+            if (sh_vh4k.base) {
+                run_tpu_eval_on_zbin(sh_vh4k, bpe, cfg, st, 4096, cfg.window, cfg.rope_theta, 12, compile_cache_dir, gcs_prefix, ev_h4, NULL, false);
+                run_tpu_eval_on_zbin(sh_vh4k, bpe, cfg, st, 4096, cfg.window, cfg.rope_theta, 12, compile_cache_dir, gcs_prefix, ev_h4_ema, NULL, true);
+            }
             if (sh_vpre.base) {
                 ZedShardEvalVector vpre_vec{};
-                run_tpu_eval_on_zbin(sh_vpre, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_pre, &vpre_vec);
+                run_tpu_eval_on_zbin(sh_vpre, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_pre, &vpre_vec, false);
                 live_pre_traj.push_back(std::move(vpre_vec));
                 zed_compute_decontam_bpb(live_pre_traj, 0x20261226ULL, sum_pre);
             }
             if (sh_vpost.base) {
                 ZedShardEvalVector vpost_vec{};
-                run_tpu_eval_on_zbin(sh_vpost, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_post, &vpost_vec);
+                run_tpu_eval_on_zbin(sh_vpost, bpe, cfg, st, 1024, cfg.window, cfg.rope_theta, 24, compile_cache_dir, gcs_prefix, ev_post, &vpost_vec, false);
                 live_post_traj.push_back(std::move(vpost_vec));
                 zed_compute_decontam_bpb(live_post_traj, 0x20261227ULL, sum_post);
             }
+            double ema_lead_bpc = ev_c.bpb - ev_c_ema.bpb;
             hot_base_allocs = pt_replicated_alloc_count();
             hot_base_destroys = pt_replicated_destroy_count();
-            fprintf(stderr, "[eval step %lld] code_1k_nll=%.4f (bpb=%.4f, decontam_bpb=%.4f, q=%lld) cli_1k_bpb=%.4f\n",
-                    (long long)st.step, ev_c.mean_nll, sum_c.unfiltered_bpb, sum_c.decontaminated_bpb,
-                    (long long)sum_c.quarantined_bins, ev_l.bpb);
+            fprintf(stderr, "[eval step %lld] raw_code1k_nll=%.4f ema_code1k_nll=%.4f ema_lead_bpc=%+.4f (decontam_bpb=%.4f, q=%lld) cli_1k_bpb=%.4f\n",
+                    (long long)st.step, ev_c.mean_nll, ev_c_ema.mean_nll, ema_lead_bpc,
+                    sum_c.decontaminated_bpb, (long long)sum_c.quarantined_bins, ev_l.bpb);
             if (mfg) {
-                fprintf(mfg, "{\"event\":\"eval\",\"step\":%lld,\"code1kNll\":%.6f,\"code1kBpc\":%.6f,"
+                fprintf(mfg, "{\"event\":\"eval\",\"step\":%lld,\"rawCode1kNll\":%.6f,\"emaCode1kNll\":%.6f,"
+                             "\"rawCode1kBpc\":%.6f,\"emaCode1kBpc\":%.6f,\"rawH4kNll\":%.6f,\"emaH4kNll\":%.6f,\"emaLeadBpc\":%.6f,"
+                             "\"code1kNll\":%.6f,\"code1kBpc\":%.6f,"
                              "\"code1kUnfilteredBpb\":%.6f,\"code1kDecontaminatedBpb\":%.6f,\"code1kQuarantinedBins\":%lld,"
                              "\"precutoffDecontaminatedBpb\":%.6f,\"postcutoffDecontaminatedBpb\":%.6f,\"cli1kNll\":%.6f,\"cli1kBpc\":%.6f}\n",
-                        (long long)st.step, ev_c.mean_nll, sum_c.unfiltered_bpb,
+                        (long long)st.step, ev_c.mean_nll, ev_c_ema.mean_nll,
+                        ev_c.bpb, ev_c_ema.bpb, ev_h4.mean_nll, ev_h4_ema.mean_nll, ema_lead_bpc,
+                        ev_c.mean_nll, sum_c.unfiltered_bpb,
                         sum_c.unfiltered_bpb, sum_c.decontaminated_bpb, (long long)sum_c.quarantined_bins,
                         sum_pre.decontaminated_bpb, sum_post.decontaminated_bpb, ev_l.mean_nll, ev_l.bpb);
                 fflush(mfg);
@@ -3225,35 +3447,12 @@ int main(int argc, char **argv) {
 
     if (node_id == 0 && !export_v1_dir.empty() && st.step == total_steps) {
         sess.download_state(st);
-        char st_sha[65] = {};
-        /* Export decayed final weights `st.w_tr` / `st.w_hd` as frozen BF16 `zealot-base-96m-v1`! */
-        if (!export_bf16_safetensors(export_v1_dir, cfg, st.w_tr, st.w_hd, st_sha)) {
-            fprintf(stderr, "ERROR: BF16 Safetensors export failed\n");
+        if (!export_optimal_trunk(st)) {
+            if (mfg) fclose(mfg);
+            sess.destroy_state();
+            pt_executable_destroy(sess.step_exec);
+            pt_close();
             return 1;
-        }
-        char f32_sha[65] = {};
-        save_checkpoint(export_v1_dir + "/f32-trunk", st, false, bpe.sha256_hex, exp.zli_sha256_hex, f32_sha);
-        std::vector<uint8_t> zb_raw, cf_raw;
-        if (read_file_bytes(zbpe_path, zb_raw)) {
-            write_file_atomic(export_v1_dir + "/zealot-bpe-32k.zbpe", zb_raw.data(), zb_raw.size());
-        }
-        if (read_file_bytes(export_v1_dir + "/config.json", cf_raw)) {
-            uint8_t cd[32]; char cf_sha[65];
-            pt_sha256_bytes(cf_raw.data(), cf_raw.size(), cd);
-            bytes_to_hex(cd, 32, cf_sha);
-            std::string full_sums =
-                std::string(st_sha)          + "  model.safetensors\n" +
-                std::string(cf_sha)          + "  config.json\n" +
-                std::string(bpe.sha256_hex)  + "  zealot-bpe-32k.zbpe\n" +
-                std::string(f32_sha)         + "  f32-trunk/zealot-state.bin\n";
-            write_file_atomic(export_v1_dir + "/SHA256SUMS.txt", full_sums.data(), full_sums.size());
-        }
-        fprintf(stderr, "[export] Archived frozen zealot-base-96m-v1 at '%s' (BF16 sha256=%s, F32 sha256=%s)\n",
-                export_v1_dir.c_str(), st_sha, f32_sha);
-        if (!gcs_prefix.empty()) {
-            std::string sync_cmd = "gcloud storage cp -r \"" + export_v1_dir + "\"/* \"" + gcs_prefix + "/zealot-base-96m-v1/\"";
-            int rc = system(sync_cmd.c_str());
-            (void)rc;
         }
     }
 
