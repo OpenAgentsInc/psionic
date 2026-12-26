@@ -191,6 +191,375 @@ dl_attend :: (item:int,tokens:int,heads:int,kv_heads:int,probs:[]f64,v:[]f32,qpr
     out[item]=f32(acc*dl_sigmoid(f64(qproj[th*512+256+i])));
 }
 
+// ---- Perplexity Decider v1.3 (`PD-02` & `PD-03`) GPU Kernels ----
+// Non-causal & isolated-question hybrid GDN + full attention, prune_last
+// row gather, multimodal row splice, toggleable rank-64 Locate LoRA, 255-row
+// BF16 readout, and SpanHead v3 unary + gated bilinear pair scoring.
+
+// Item t*width+i: BF16 embedding row tokens[t] (two little-endian BF16 halves
+// per u32 in emb), overridden by locate_emb[i] when lora_on != 0 and
+// tokens[t] == marker_id (<|locate|> = 248077).
+dl_embed_pplx :: (item:int,width:int,lora_on:int,marker_id:int,tokens:[]int,emb:[]u32,locate_emb:[]f32,out:[]f32) #export_c #effects(all) {
+    t:=item/width;i:=item%width;id:=tokens[t];
+    if lora_on!=0 && id==marker_id {
+        out[item]=locate_emb[i];
+        return;
+    }
+    idx:=id*width+i;word:=emb[idx/2];
+    half:=(word>>cast(u32)(16*(idx%2)))&0xffff;
+    out[item]=f32_from_bits(half<<16);
+}
+
+// Item k*width+i: out[k*width+i] = src[indices[k]*width+i].
+dl_gather_rows :: (item:int,width:int,indices:[]int,src:[]f32,out:[]f32) #export_c #effects(all) {
+    k:=item/width;i:=item%width;
+    out[item]=src[indices[k]*width+i];
+}
+
+// Item k*width+i: out[positions[k]*width+i] = vision[k*width+i].
+dl_splice_rows :: (item:int,width:int,positions:[]int,vision:[]f32,out:[]f32) #export_c #effects(all) {
+    k:=item/width;i:=item%width;
+    out[positions[k]*width+i]=vision[item];
+}
+
+// Group item = t*rows+r (32 threads): coalesced F32 linear projection with
+// optional bias (bias.count == 0 skips bias, used for LoRA down-projection).
+dl_f32_proj :: (item:int,rows:int,cols:int,x:[]f32,w:[]f32,bias:[]f32,out:[]f32) #export_c #effects(all) {
+    a:[32]f64;b:[32]f64;
+    t:=item/rows;r:=item%rows;xb:=t*cols;wb:=r*cols;
+    steps:=(cols+31)/32; // mutant: equivalent // when cols%32==0 an extra step has c>=cols and adds 0
+    for thread:0..<32 {
+        sum:f64=0;
+        for s:0..<steps {
+            c:=s*32+thread;
+            if c<cols {sum+=f64(x[xb+c])*f64(w[wb+c]);}
+        }
+        a[thread]=sum;
+    }
+    for step:0..<5 {
+        mask:=1<<(4-step);
+        if step%2==0 {
+            for thread:0..<32 {b[thread]=a[thread]+a[thread^mask];}
+        } else {
+            for thread:0..<32 {a[thread]=b[thread]+b[thread^mask];}
+        }
+    }
+    for thread:0..<32 {
+        acc:=b[thread];
+        if bias.count>0 {acc+=f64(bias[r]);}
+        if thread==0 {out[item]=f32(acc);} // mutant: equivalent // butterfly leaves identical sum in all 32 lanes
+    }
+}
+
+// Item t*rows+n: out[item] += scale * sum_{r=0..<rank} mid[t*rank+r] * b[n*rank+r].
+dl_lora_up_add :: (item:int,rows:int,rank:int,scale:f32,mid:[]f32,b:[]f32,out:[]f32) #export_c #effects(all) {
+    t:=item/rows;n:=item%rows;mb:=t*rank;bb:=n*rank;
+    sum:f64=0;
+    for r:0..<rank {sum+=f64(mid[mb+r])*f64(b[bb+r]);}
+    out[item]=f32(f64(out[item])+f64(scale)*sum);
+}
+
+// Group item = t*rows+r (32 threads): coalesced BF16 linear projection for
+// arbitrary row counts such as the 255-row Perplexity Decider readout head.
+dl_bf16_rows :: (item:int,rows:int,cols:int,w:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {
+    a:[32]f64;b:[32]f64;
+    t:=item/rows;r:=item%rows;half:=cols/2;xb:=t*cols;wb:=r*half;
+    steps:=(half+31)/32; // mutant: equivalent // when half%32==0 an extra step has p>=half and adds 0
+    for thread:0..<32 {
+        sum:f64=0;
+        for s:0..<steps {
+            p:=s*32+thread;
+            if p<half {
+                word:=w[wb+p];
+                w0:=f32_from_bits((word&0xffff)<<16);
+                w1:=f32_from_bits((word>>16)<<16);
+                sum+=f64(w0)*f64(x[xb+2*p])+f64(w1)*f64(x[xb+2*p+1]);
+            }
+        }
+        a[thread]=sum;
+    }
+    for step:0..<5 {
+        mask:=1<<(4-step);
+        if step%2==0 {
+            for thread:0..<32 {b[thread]=a[thread]+a[thread^mask];}
+        } else {
+            for thread:0..<32 {a[thread]=b[thread]+b[thread^mask];}
+        }
+    }
+    for thread:0..<32 {
+        acc:=b[thread];
+        if thread==0 {out[item]=f32(acc);} // mutant: equivalent // butterfly leaves identical sum in all 32 lanes
+    }
+}
+
+// Channel `item` of causal depthwise conv1d (k=4) + SiLU with isolated-question
+// context-boundary snapshot and restart when mode == 1.
+dl_conv_isolated :: (item:int,channels:int,tokens:int,mode:int,segs:[]int,input:[]f32,weight:[]f32,out:[]f32) #export_c #effects(all) {
+    w:=weight[4*item..<4*item+4];
+    a:f32=0;b:f32=0;c:f32=0;
+    ca:f32=0;cb:f32=0;cc:f32=0;
+    for t:0..<tokens {
+        seg:=segs[t];
+        if mode==1 && seg>=0 && t>0 && seg!=segs[t-1] {
+            if segs[t-1]==-1 {ca=a;cb=b;cc=c;}
+            else {a=ca;b=cb;c=cc;}
+        }
+        d:=input[t*channels+item];
+        acc:=f64(a)*f64(w[0])+f64(b)*f64(w[1])+f64(c)*f64(w[2])+f64(d)*f64(w[3]);
+        out[t*channels+item]=f32(acc*dl_sigmoid(acc));
+        a=b;b=c;c=d;
+    }
+}
+
+// Group item = h*128+c (32 threads): value head h, column c of the gated delta
+// rule with isolated-question context-boundary snapshot in ctx_state when mode == 1.
+// Each lane owns 4 rows of the 128-row state column in registers (0-byte stack frame).
+dl_scan_isolated :: (item:int,tokens:int,heads:int,key_heads:int,channels:int,mode:int,segs:[]int,conv:[]f32,q:[]f32,k:[]f32,beta:[]f32,decay:[]f32,ctx_state:[]f32,out:[]f32) #export_c #effects(all) {
+    state:[128]f32;a:[32]f64;b:[32]f64;
+    h:=item/128;c:=item%128;kh:=h/(heads/key_heads);vbase:=key_heads*256+h*128+c;
+    for t:0..<tokens {
+        seg:=segs[t];
+        if mode==1 && seg>=0 && t>0 && seg!=segs[t-1] {
+            if segs[t-1]==-1 {
+                for thread:0..<32 {
+                    for i:0..<4 {ctx_state[item*128+thread*4+i]=state[thread*4+i];}
+                }
+            } else {
+                for thread:0..<32 {
+                    for i:0..<4 {state[thread*4+i]=ctx_state[item*128+thread*4+i];}
+                }
+            }
+        }
+        kb:=(t*key_heads+kh)*128;g:=decay[t*heads+h];
+        for thread:0..<32 {
+            pm:f64=0;
+            for i:0..<4 {
+                sv:=state[thread*4+i]*g;
+                state[thread*4+i]=sv;
+                pm+=f64(sv)*f64(k[kb+thread*4+i]);
+            }
+            a[thread]=pm;
+        }
+        for step:0..<5 {
+            mask:=1<<(4-step);
+            if step%2==0 {
+                for thread:0..<32 {b[thread]=a[thread]+a[thread^mask];}
+            } else {
+                for thread:0..<32 {a[thread]=b[thread]+b[thread^mask];}
+            }
+        }
+        for thread:0..<32 {
+            memory:=f32(b[thread]);
+            delta:=(conv[t*channels+vbase]-memory)*beta[t*heads+h];
+            pr:f64=0;
+            for i:0..<4 {
+                sv:=state[thread*4+i]+k[kb+thread*4+i]*delta;
+                state[thread*4+i]=sv;
+                pr+=f64(q[kb+thread*4+i])*f64(sv);
+            }
+            a[thread]=pr;
+        }
+        for step:0..<5 {
+            mask:=1<<(4-step);
+            if step%2==0 {
+                for thread:0..<32 {b[thread]=a[thread]+a[thread^mask];}
+            } else {
+                for thread:0..<32 {a[thread]=b[thread]+b[thread^mask];}
+            }
+        }
+        for thread:0..<32 {
+            res:=f32(b[thread]);
+            if thread==0 {out[(t*heads+h)*128+c]=res;} // mutant: equivalent // butterfly leaves identical sum in all 32 lanes
+        }
+    }
+}
+
+// Query head preparation for Perplexity Decider (supports prune_last via sel_idx).
+dl_prepare_q_pplx :: (item:int,heads:int,head_dim:int,rotary_dim:int,sel_idx:[]int,qproj:[]f32,qscale:[]f32,rope:[]f32,q:[]f32,epsilon:f32) #export_c #effects(all) {
+    tq:=item/heads;h:=item%heads;orig:=tq;
+    if sel_idx.count>0 {orig=sel_idx[tq];}
+    at:=(tq*heads+h)*2*head_dim;to:=(tq*heads+h)*head_dim;half:=rotary_dim/2;
+    src:=qproj[at..<at+head_dim];dst:=q[to..<to+head_dim];
+    squares:f64=0;for i:0..<head_dim {x:=f64(src[i]);squares+=x*x;}
+    div:=sqrt(squares/f64(head_dim)+f64(epsilon));
+    cs:=rope[orig*rotary_dim..<orig*rotary_dim+rotary_dim];
+    for i:0..<half {
+        x:=f64(f32(f64(src[i])/div*(1+f64(qscale[i]))));
+        y:=f64(f32(f64(src[half+i])/div*(1+f64(qscale[half+i]))));
+        co:=f64(cs[2*i]);si:=f64(cs[2*i+1]);
+        dst[i]=f32(x*co-y*si);dst[half+i]=f32(y*co+x*si);
+    }
+    for i:rotary_dim..<head_dim {dst[i]=f32(f64(src[i])/div*(1+f64(qscale[i])));}
+}
+
+// Key head preparation for Perplexity Decider.
+dl_prepare_k_pplx :: (item:int,kv_heads:int,head_dim:int,rotary_dim:int,kproj:[]f32,kscale:[]f32,rope:[]f32,k:[]f32,epsilon:f32) #export_c #effects(all) {
+    tk:=item/kv_heads;at:=item*head_dim;half:=rotary_dim/2;
+    src:=kproj[at..<at+head_dim];dst:=k[at..<at+head_dim];
+    squares:f64=0;for i:0..<head_dim {x:=f64(src[i]);squares+=x*x;}
+    div:=sqrt(squares/f64(head_dim)+f64(epsilon));
+    cs:=rope[tk*rotary_dim..<tk*rotary_dim+rotary_dim];
+    for i:0..<half {
+        x:=f64(f32(f64(src[i])/div*(1+f64(kscale[i]))));
+        y:=f64(f32(f64(src[half+i])/div*(1+f64(kscale[half+i]))));
+        co:=f64(cs[2*i]);si:=f64(cs[2*i+1]);
+        dst[i]=f32(x*co-y*si);dst[half+i]=f32(y*co+x*si);
+    }
+    for i:rotary_dim..<head_dim {dst[i]=f32(f64(src[i])/div*(1+f64(kscale[i])));}
+}
+
+// Non-causal / isolated-question visibility predicate matching pplx_full_attends.
+dl_pplx_attends :: (mode:int,q_seg:int,k_seg:int)->bool #effects(all) {
+    if mode<0 || mode>1 {return false;}
+    if k_seg<-1 {return false;}
+    if q_seg==-3 {return true;}
+    if q_seg<-1 {return false;}
+    if mode==0 {return true;}
+    return k_seg==-1 || q_seg==k_seg || q_seg==-1;
+}
+
+DL_MASKED_SCORE :: -1000000000000000000000000000000.0;
+
+// Item (tq*heads+h)*tokens+tk: non-causal scaled attention score (every token
+// attends every token across the full sequence).
+dl_scores_noncausal :: (item:int,tokens:int,heads:int,kv_heads:int,q:[]f32,k:[]f32,scores:[]f32) #export_c #effects(all) {
+    tk:=item%tokens;th:=item/tokens;h:=th%heads;tq:=th/heads;kv:=h/(heads/kv_heads);
+    qb:=(tq*heads+h)*256;kb:=(tk*kv_heads+kv)*256;qr:=q[qb..<qb+256];kr:=k[kb..<kb+256];
+    sum:f64=0;for i:0..<256 {sum+=f64(qr[i])*f64(kr[i]);}
+    scores[item]=f32(sum/16);
+}
+
+// Item (tq*heads+h)*tokens+tk: segment-masked scaled attention score for
+// separate (mode 0) or isolated-question (mode 1) layouts.
+dl_scores_isolated :: (item:int,tokens:int,heads:int,kv_heads:int,mode:int,q_segs:[]int,k_segs:[]int,q:[]f32,k:[]f32,scores:[]f32) #export_c #effects(all) {
+    tk:=item%tokens;th:=item/tokens;h:=th%heads;tq:=th/heads;kv:=h/(heads/kv_heads);
+    if !dl_pplx_attends(mode,q_segs[tq],k_segs[tk]) {scores[item]=DL_MASKED_SCORE;return;}
+    qb:=(tq*heads+h)*256;kb:=(tk*kv_heads+kv)*256;qr:=q[qb..<qb+256];kr:=k[kb..<kb+256];
+    sum:f64=0;for i:0..<256 {sum+=f64(qr[i])*f64(kr[i]);}
+    scores[item]=f32(sum/16);
+}
+
+// Group item = tq*heads+h (32 threads): O(1)-workspace online-softmax non-causal
+// (mode 0) and isolated-question (mode 1) attention with sigmoid output gate for
+// head width 256 up to 32,768 tokens. Each lane owns 8 dimensions in registers.
+dl_flash_pplx :: (item:int,tokens:int,heads:int,kv_heads:int,mode:int,sel_idx:[]int,segs:[]int,q:[]f32,k:[]f32,v:[]f32,qproj:[]f32,out:[]f32) #export_c #effects(all) {
+    qr:[256]f32;acc:[256]f32;dots:[256]f32;wt:[32]f32;mx:[32]f32;den:[32]f32;hm:[32]bool;
+    tq:=item/heads;h:=item%heads;kvh:=h/(heads/kv_heads);
+    orig_q:=tq;if sel_idx.count>0 {orig_q=sel_idx[tq];}
+    q_seg:=segs[orig_q];
+    for thread:0..<32 {
+        for i:0..<8 {qr[thread*8+i]=q[item*256+thread*8+i];}
+    }
+    tiles:=(tokens+7)/8; // mutant: equivalent // when tokens%8==0 an extra tile has tk>=tokens and adds 0
+    for tile:0..<tiles {
+        t0:=tile*8;
+        any_vis:=false; // mutant: equivalent // inner loops also guard visibility so entering an all-masked tile is a no-op
+        for j:0..<8 { // mutant: equivalent // any_vis is a skip hint; inner loops re-check dl_pplx_attends for every j
+            if t0+j<tokens && dl_pplx_attends(mode,q_seg,segs[t0+j]) {any_vis=true;} // mutant: equivalent // skip hint only
+        }
+        if any_vis { // mutant: equivalent // skip hint only
+            for thread:0..<32 {
+                for j:0..<8 {
+                    p:f32=0;tk:=t0+j;
+                    if tk<tokens && dl_pplx_attends(mode,q_seg,segs[tk]) {
+                        kb:=(tk*kv_heads+kvh)*256+thread*8;
+                        for i:0..<8 {p+=qr[thread*8+i]*k[kb+i];}
+                    }
+                    dots[thread*8+j]=p;
+                }
+            }
+            for thread:0..<32 {
+                s:f32=1024.0;
+                if thread<8 {
+                    tk:=t0+thread;
+                    if tk<tokens && dl_pplx_attends(mode,q_seg,segs[tk]) {
+                        sum:f64=0;
+                        for u:0..<32 {sum+=f64(dots[u*8+thread]);}
+                        s=f32(sum*0.0625);
+                    }
+                }
+                wt[thread]=s;
+            }
+            for thread:0..<32 {
+                has_m:=hm[thread];
+                old_m:=mx[thread];new_m:=old_m;
+                for j:0..<8 {
+                    tk:=t0+j;
+                    if tk<tokens && dl_pplx_attends(mode,q_seg,segs[tk]) {
+                        sv:=wt[j];
+                        if !has_m || sv>new_m {new_m=sv;has_m=true;} // mutant: equivalent // equal score keeps new_m unchanged
+                    }
+                }
+                resc:f32=0;
+                if hm[thread] {resc=exp(old_m-new_m);}
+                for i:0..<8 {acc[thread*8+i]=acc[thread*8+i]*resc;}
+                tsum:f32=0;
+                for j:0..<8 {
+                    tk:=t0+j;
+                    if tk<tokens && dl_pplx_attends(mode,q_seg,segs[tk]) {
+                        p:=exp(wt[j]-new_m);
+                        tsum+=p;
+                        vb:=(tk*kv_heads+kvh)*256+thread*8;
+                        for i:0..<8 {acc[thread*8+i]+=p*v[vb+i];}
+                    }
+                }
+                mx[thread]=new_m;den[thread]=den[thread]*resc+tsum;hm[thread]=true;
+            }
+        }
+    }
+    for thread:0..<32 {
+        d:=f64(den[thread]);inv:f64=0;
+        if d>0 {inv=1.0/d;}
+        gb:=item*512+256+thread*8;ob:=item*256+thread*8;
+        for i:0..<8 {
+            gv:=f64(qproj[gb+i]);
+            out[ob+i]=f32(f64(acc[thread*8+i])*inv*dl_sigmoid(gv));
+        }
+    }
+}
+
+dl_tanh :: (x:f64)->f64 #effects(all) {
+    if x>20.0 {return 1.0;} // mutant: equivalent // tanh(20.0) rounds to 1.0 in IEEE-754 f64
+    if x<-20.0 {return -1.0;} // mutant: equivalent // tanh(-20.0) rounds to -1.0 in IEEE-754 f64
+    e2:=exp(2.0*x);return (e2-1.0)/(e2+1.0);
+}
+
+dl_span_bucket :: (width:int)->int #effects(all) {
+    if width<=1 {return 0;} // mutant: equivalent // loop breaks immediately at v==1 and returns 0
+    b:=0;v:=width;
+    for step:0..<31 {
+        if v<2 {break;}
+        v=v/2;b+=1;
+    }
+    return b;
+}
+
+// Item q*t_doc+t: SpanHead v3 unary start and end logits for question q at document token t.
+dl_span_unary :: (item:int,t_doc:int,head_width:int,start_bias:f32,end_bias:f32,ts:[]f32,te:[]f32,qs:[]f32,qe:[]f32,start_sc:[]f32,end_sc:[]f32) #export_c #effects(all) {
+    q:=item/t_doc;t:=item%t_doc;qb:=q*head_width;tb:=t*head_width;
+    ds:f64=0;de:f64=0;
+    for d:0..<head_width {
+        ds+=f64(qs[qb+d])*f64(ts[tb+d]);
+        de+=f64(qe[qb+d])*f64(te[tb+d]);
+    }
+    inv:=1.0/sqrt(f64(head_width));
+    start_sc[item]=f32(ds*inv+f64(start_bias));
+    end_sc[item]=f32(de*inv+f64(end_bias));
+}
+
+// Item (q*k+r)*k+c: SpanHead v3 gated bilinear span probability for proposal pair (si[q*k+r], ei[q*k+c]).
+dl_span_pairs :: (item:int,t_doc:int,head_width:int,max_span:int,k:int,ts:[]f32,te:[]f32,start_sc:[]f32,end_sc:[]f32,qp:[]f32,width_bias:[]f32,thresh:[]f32,si:[]int,ei:[]int,probs:[]f32) #export_c #effects(all) {
+    kk:=k*k;q:=item/kk;rem:=item%kk;r:=rem/k;c:=rem%k;
+    s_idx:=si[q*k+r];e_idx:=ei[q*k+c];span_w:=e_idx-s_idx+1;
+    if span_w<=0 || span_w>max_span {probs[item]=0;return;}
+    sb:=s_idx*head_width;eb:=e_idx*head_width;qb:=q*head_width;
+    dot:f64=0;
+    for d:0..<head_width {dot+=(f64(ts[sb+d])*dl_tanh(f64(qp[qb+d])))*f64(te[eb+d]);}
+    bucket:=dl_span_bucket(span_w);
+    logit:=dot/sqrt(f64(head_width))+f64(start_sc[q*t_doc+s_idx])+f64(end_sc[q*t_doc+e_idx])+f64(width_bias[bucket]);
+    probs[item]=f32(dl_sigmoid(logit-f64(thresh[q*3+2])));
+}
+
 #test "gates use the stable sigmoid and softplus" {
     #assert dl_sigmoid(0)==0.5 && dl_softplus(0)==log(2.0);
     #assert abs(dl_sigmoid(2)-1/(1+exp(-2.0)))<1e-15 && abs(dl_sigmoid(-3)-1/(1+exp(3.0)))<1e-15;
@@ -398,4 +767,306 @@ dl_attend :: (item:int,tokens:int,heads:int,kv_heads:int,probs:[]f64,v:[]f32,qpr
     for item:items {dl_scan_state(item,2,4,2,channels,conv[0..<2048],q[0..<512],k[0..<512],beta[0..<8],decay[0..<8],out[0..<1024],kept[..],3);}
     for item:items {dl_scan_state(item,3,4,2,channels,conv[2048..<5120],q[512..<1280],k[512..<1280],beta[8..<20],decay[8..<20],out[1024..<2560],kept[..],3);}
     for t:0..<5 {for item:items {at:=(t*4+item/128)*128+item%128;#assert out[at]==whole[at];}}
+}
+
+#test "pplx embedding override, row gather/splice, F32/LoRA projections, and 255-like BF16 readout" {
+    // 3 tokens of width 4; token 1 is <|locate|> (248077).
+    toks:=[3]int.[2,248077,0];
+    // 4 vocab rows * 4 cols = 16 BF16 values = 8 u32 words ( skipped middle IDs not needed if marker_id=3 ).
+    toks2:=[3]int.[2,3,0];
+    emb:=[8]u32.[
+        0x40003f80,0xc0404040, // row 0: [1, 2, 3, -3]
+        0x00000000,0x00000000, // row 1: [0, 0, 0, 0]
+        0x3f00bf80,0x4080c000, // row 2: [-1, 0.5, -2, 4]
+        0x40a040c0,0x40e04100  // row 3: [6, 5, 8, 7]
+    ];
+    loc:=[4]f32.[10.5,-11.25,12.0,-13.5];
+    out_off:[12]f32;out_on:[12]f32;
+    for i:0..<12 {
+        dl_embed_pplx(i,4,0,3,toks2[..],emb[..],loc[..],out_off[..]);
+        dl_embed_pplx(i,4,1,3,toks2[..],emb[..],loc[..],out_on[..]);
+    }
+    #assert out_off[0]==-1 && out_off[1]==0.5 && out_off[2]==-2 && out_off[3]==4;
+    #assert out_off[4]==6 && out_off[5]==5 && out_off[6]==8 && out_off[7]==7;
+    #assert out_off[8]==1 && out_off[9]==2 && out_off[10]==3 && out_off[11]==-3;
+    for d:0..<4 {#assert out_on[d]==out_off[d] && out_on[4+d]==loc[d] && out_on[8+d]==out_off[8+d];}
+    _ = toks;
+
+    // Gather rows [2, 0] and splice vision rows into [2, 0].
+    idx:=[2]int.[2,0];gath:[8]f32;
+    for i:0..<8 {dl_gather_rows(i,4,idx[..],out_on[..],gath[..]);}
+    for d:0..<4 {#assert gath[d]==out_on[8+d] && gath[4+d]==out_on[d];}
+    vis:=[8]f32.[100,101,102,103,200,201,202,203];
+    for i:0..<8 {dl_splice_rows(i,4,idx[..],vis[..],out_on[..]);}
+    for d:0..<4 {#assert out_on[8+d]==vis[d] && out_on[d]==vis[4+d] && out_on[4+d]==loc[d];}
+
+    // F32 projection (cols = 66, plus rows = 1 single-bias check) + LoRA up-add.
+    x:[132]f32;w:[198]f32;bias:=[3]f32.[0.5,-1.5,2.25];p_nb:[6]f32;p_wb:[6]f32;
+    for i:0..<132 {x[i]=f32((i%7)-3)*0.25+0.125*f32(i%32+1);}
+    for i:0..<198 {w[i]=f32((i%5)-2)*0.5+0.0625*f32(i%32+1);}
+    for item:0..<6 {
+        dl_f32_proj(item,3,66,x[..],w[..],bias[0..<0],p_nb[..]);
+        dl_f32_proj(item,3,66,x[..],w[..],bias[..],p_wb[..]);
+    }
+    for t:0..<2 {for r:0..<3 {
+        ref:f64=0;for c:0..<66 {ref+=f64(x[t*66+c])*f64(w[r*66+c]);}
+        #assert p_nb[t*3+r]==f32(ref) && p_wb[t*3+r]==f32(ref+f64(bias[r]));
+    }}
+    p_1b:[1]f32;dl_f32_proj(0,1,66,x[0..<66],w[0..<66],bias[0..<1],p_1b[..]);
+    #assert p_1b[0]==p_wb[0];
+    lora_b:[12]f32;for i:0..<12 {lora_b[i]=f32(i+1)*0.125;}
+    y_base:[8]f32;for i:0..<8 {y_base[i]=f32(i)-2.0;}
+    y_out:[8]f32;for i:0..<8 {y_out[i]=y_base[i];}
+    for item:0..<8 {dl_lora_up_add(item,4,3,0.5,p_nb[..],lora_b[..],y_out[..]);}
+    for t:0..<2 {for n:0..<4 {
+        s:f64=0;for r:0..<3 {s+=f64(p_nb[t*3+r])*f64(lora_b[n*3+r]);}
+        #assert y_out[t*4+n]==f32(f64(y_base[t*4+n])+0.5*s);
+    }}
+
+    // Odd-row (3 rows) BF16 readout over cols = 68 (half = 34 > 32), with odd BF16 low bits.
+    xb:[136]f32;wb:[102]u32;ro:[6]f32;
+    for i:0..<136 {xb[i]=f32((i%9)-4)*0.5+0.125*f32(i%32+1);}
+    for r:0..<3 {for p:0..<34 {
+        a:=f32_from_bits((0x3f81+u32((r+p)%7))<<16);
+        b:=f32_from_bits((0xbf83+u32((2*r+3*p)%5))<<16);
+        wb[r*34+p]=(f32_bits(a)>>16)|((f32_bits(b)>>16)<<16);
+    }}
+    for item:0..<6 {dl_bf16_rows(item,3,68,wb[..],xb[..],ro[..]);}
+    for t:0..<2 {for r:0..<3 {
+        ref:f64=0;
+        for p:0..<34 {
+            word:=wb[r*34+p];
+            w0:=f32_from_bits((word&0xffff)<<16);w1:=f32_from_bits((word>>16)<<16);
+            ref+=f64(w0)*f64(xb[t*68+2*p])+f64(w1)*f64(xb[t*68+2*p+1]);
+        }
+        #assert ro[t*3+r]==f32(ref);
+    }}
+}
+
+#test "isolated GDN conv1d and delta scan snapshot state at context end and restart per question" {
+    // 2 channels, 7 tokens: segs = [-1, -1, -1, 0, 0, 1, 1], where question 0 and
+    // question 1 have identical token inputs -> isolated outputs must match!
+    segs:=[7]int.[-1,-1,-1,0,0,1,1];
+    inp:[14]f32;
+    for t:0..<3 {inp[2*t]=f32(t+1);inp[2*t+1]=f32(-t-2);}
+    // Question 0 (t=3,4) and question 1 (t=5,6) carry identical inputs.
+    inp[6]=2.5;inp[7]=-1.5;inp[8]=-0.5;inp[9]=3.0;
+    inp[10]=2.5;inp[11]=-1.5;inp[12]=-0.5;inp[13]=3.0;
+    cw:=[8]f32.[0.5,-1.0,1.5,2.0, -0.5,0.25,1.0,-1.5];
+    c_sep:[14]f32;c_iso:[14]f32;c_ref:[14]f32;
+    for ch:0..<2 {
+        dl_conv(ch,2,7,inp[..],cw[..],c_ref[..]);
+        dl_conv_isolated(ch,2,7,0,segs[..],inp[..],cw[..],c_sep[..]);
+        dl_conv_isolated(ch,2,7,1,segs[..],inp[..],cw[..],c_iso[..]);
+    }
+    for i:0..<14 {#assert c_sep[i]==c_ref[i];}
+    for i:0..<10 {#assert c_iso[i]==c_ref[i];}
+    // Question 1 in isolated mode matches question 0 bit-for-bit, and differs from separate mode.
+    for i:0..<4 {#assert c_iso[10+i]==c_iso[6+i] && c_iso[10+i]!=c_sep[10+i];}
+
+    // Padding segment (-3) after state does not trigger question restart; also test
+    // 1-token context (segs = [-1, 0, 1]) and 0-context (segs = [0, 0]) boundaries.
+    segs_pad:=[5]int.[-1,-1,-3,0,0];
+    c_pad:[10]f32;
+    for ch:0..<2 {dl_conv_isolated(ch,2,5,1,segs_pad[..],inp[0..<10],cw[..],c_pad[..]);}
+    #assert c_pad[4]==c_ref[4];
+    segs_1ctx:=[3]int.[-1,0,1];
+    inp_1ctx:=[6]f32.[3.0,-2.0, 1.5,0.5, 1.5,0.5];
+    c_1ctx:[6]f32;
+    for ch:0..<2 {dl_conv_isolated(ch,2,3,1,segs_1ctx[..],inp_1ctx[..],cw[..],c_1ctx[..]);}
+    #assert c_1ctx[4]==c_1ctx[2] && c_1ctx[5]==c_1ctx[3];
+    segs_0ctx:=[2]int.[0,0];c_0ctx:[4]f32;
+    for ch:0..<2 {dl_conv_isolated(ch,2,2,1,segs_0ctx[..],inp[0..<4],cw[..],c_0ctx[..]);}
+    #assert c_0ctx[0]==c_ref[0] && c_0ctx[2]==c_ref[2];
+
+    // Isolated GDN scan: 4 value heads over 2 key heads (channels = 1024), 7 tokens.
+    ch:=1024;conv:[7168]f32;q:[1792]f32;k:[1792]f32;beta:[28]f32;decay:[28]f32;
+    for t:0..<5 {
+        for c:0..<ch {conv[t*ch+c]=f32(((t+1)*(c+3))%11-5)*0.25;}
+        for d:0..<256 {q[t*256+d]=f32(((t+2)*(d+1))%7-3)*0.125;k[t*256+d]=f32(((t+3)*(d+5))%9-4)*0.0625;}
+        for h:0..<4 {beta[t*4+h]=0.4+0.1*f32(h);decay[t*4+h]=0.65+0.05*f32(h);}
+    }
+    // Copy question 0 (t=3,4) into question 1 (t=5,6).
+    for step:0..<2 {
+        for c:0..<ch {conv[(5+step)*ch+c]=conv[(3+step)*ch+c];}
+        for d:0..<256 {q[(5+step)*256+d]=q[(3+step)*256+d];k[(5+step)*256+d]=k[(3+step)*256+d];}
+        for h:0..<4 {beta[(5+step)*4+h]=beta[(3+step)*4+h];decay[(5+step)*4+h]=decay[(3+step)*4+h];}
+    }
+    s_ref:[3584]f32;s_sep:[3584]f32;s_iso:[3584]f32;ctx:[65536]f32;
+    cols:=[6]int.[0,1,127,128,256,511];
+    for item:cols {
+        dl_scan(item,7,4,2,ch,conv[..],q[..],k[..],beta[..],decay[..],s_ref[..]);
+        dl_scan_isolated(item,7,4,2,ch,0,segs[..],conv[..],q[..],k[..],beta[..],decay[..],ctx[..],s_sep[..]);
+        dl_scan_isolated(item,7,4,2,ch,1,segs[..],conv[..],q[..],k[..],beta[..],decay[..],ctx[..],s_iso[..]);
+    }
+    for t:0..<7 {for item:cols {
+        at:=(t*4+item/128)*128+item%128;
+        #assert abs(f64(s_sep[at])-f64(s_ref[at]))<1e-5;
+        if t<5 {#assert s_iso[at]==s_sep[at];}
+    }}
+    for step:0..<2 {for item:cols {
+        a0:=((3+step)*4+item/128)*128+item%128;
+        a1:=((5+step)*4+item/128)*128+item%128;
+        #assert s_iso[a1]==s_iso[a0] && s_iso[a1]!=s_sep[a1];
+    }}
+    // 1-token context and 0-context boundary checks for dl_scan_isolated.
+    s_1ctx:[1536]f32;
+    for d:0..<256 {q[2*256+d]=q[256+d];k[2*256+d]=k[256+d];}
+    for c:0..<ch {conv[2*ch+c]=conv[ch+c];}
+    for h:0..<4 {beta[2*4+h]=beta[4+h];decay[2*4+h]=decay[4+h];}
+    dl_scan_isolated(0,3,4,2,ch,1,segs_1ctx[..],conv[0..<3*ch],q[0..<768],k[0..<768],beta[0..<12],decay[0..<12],ctx[..],s_1ctx[..]);
+    #assert s_1ctx[2*512]==s_1ctx[512];
+    s_0ctx:[1024]f32;
+    dl_scan_isolated(0,2,4,2,ch,1,segs_0ctx[..],conv[0..<2*ch],q[0..<512],k[0..<512],beta[0..<8],decay[0..<8],ctx[..],s_0ctx[..]);
+    #assert abs(f64(s_0ctx[0])-f64(s_ref[0]))<1e-6;
+}
+
+#forall "dl_pplx_attends covers separate, isolated, state, and padding segments" mode:-1..<3, qs:-4..<3, ks:-4..<3 {
+    want:=false;
+    if (mode==0 || mode==1) && ks>=-1 {
+        if qs==-3 {want=true;}
+        else if qs>=-1 {want=(mode==0 || ks==-1 || qs==ks || qs==-1);}
+    }
+    #assert dl_pplx_attends(mode,qs,ks)==want;
+}
+
+#test "non-causal/isolated prepare, scores, and O(1) flash attention match f64 reference" {
+    // 1. Prepare Q (with and without sel_idx) & Prepare K against dl_prepare (256 dims, rotary 64, 4 heads, 2 kv_heads).
+    qproj:[4096]f32;kproj:[1024]f32;qs:[256]f32;ks:[256]f32;rope:[128]f32;
+    q_ref:[2048]f32;k_ref:[1024]f32;q_got:[2048]f32;k_got:[1024]f32;sel1:=[1]int.[1];empty_sel:=sel1[0..<0];
+    for i:0..<4096 {qproj[i]=f32((i%13)-6)*0.25;}
+    for i:0..<1024 {kproj[i]=f32((i%11)-5)*0.25;}
+    for i:0..<256 {qs[i]=f32(i%5)*0.125;ks[i]=f32(i%3)*0.25;}
+    for t:0..<2 {for i:0..<32 {
+        ang:=f64(t+1)*0.03125*f64(i+1);
+        rope[t*64+2*i]=f32(cos(ang));rope[t*64+2*i+1]=f32(sin(ang));
+    }}
+    for item:0..<12 {dl_prepare(item,4,2,qproj[..],kproj[..],qs[..],ks[..],rope[..],q_ref[..],k_ref[..],0.000001);}
+    for item:0..<8 {dl_prepare_q_pplx(item,4,256,64,empty_sel,qproj[..],qs[..],rope[..],q_got[..],0.000001);}
+    for item:0..<4 {dl_prepare_k_pplx(item,2,256,64,kproj[..],ks[..],rope[..],k_got[..],0.000001);}
+    for i:0..<2048 {#assert q_got[i]==q_ref[i];}
+    for i:0..<1024 {#assert k_got[i]==k_ref[i];}
+    // Prune-last sel_idx = [1]: single selected query row uses token 1's rotary angles!
+    q_sel:[1024]f32;
+    for item:0..<4 {dl_prepare_q_pplx(item,4,256,64,sel1[..],qproj[2048..<4096],qs[..],rope[..],q_sel[..],0.000001);}
+    for i:0..<1024 {#assert q_sel[i]==q_ref[1024+i];}
+
+    // 2. 19 tokens (3 tiles: 8, 8, 3), 4 query heads over 2 KV heads.
+    // Token 0 has large key (+10.0 + d*0.02) so skipping j==0 in tile max overflows f32 exp!
+    // Head 3 has all-negative scores (< 0), tile 2 (t=16) moves max up, and token 18 is visible in q1!
+    T:=19;segs:=[19]int.[-1,-1,-1, 0,0,0,0,0,0,0,0, 0,0, 1,1,1,1,1, 1];
+    q19:[19456]f32;k19:[9728]f32;v19:[9728]f32;qp19:[38912]f32;
+    for t:0..<T {
+        for h:0..<4 {
+            for d:0..<256 {
+                qv:=f32(((t+1)*(h+2)+(d%7))%11-5)*0.125+0.005*f32(d);
+                if h==3 {qv=1.0+0.002*f32(d);}
+                if h==0 {qv=4.0+0.005*f32(d);}
+                q19[(t*4+h)*256+d]=qv;
+                qp19[(t*4+h)*512+256+d]=f32((t+h+d)%9-4)*0.25;
+            }
+        }
+        for kv:0..<2 {
+            for d:0..<256 {
+                kv_val:f32=0;
+                if kv==0 {
+                    kv_val=-0.25*f32(t%8)+0.01*f32((t%5+1)*(d%17));
+                    if t==0 {kv_val=20.0+0.02*f32(d%13);}
+                    if t==16 {kv_val=21.0+0.03*f32((d+3)%19);}
+                } else {
+                    kv_val=-0.25-0.05*f32(t%7)-0.01*f32((t%3+1)*(d%11));
+                }
+                k19[(t*2+kv)*256+d]=kv_val;
+                v19[(t*2+kv)*256+d]=f32(((2*t+1)*(kv+2)+(d%13))%15-7)*0.25;
+            }
+        }
+    }
+    sc_nc:[1444]f32;sc_sep:[1444]f32;sc_iso:[1444]f32;
+    for item:0..<1444 {
+        dl_scores_noncausal(item,T,4,2,q19[..],k19[..],sc_nc[..]);
+        dl_scores_isolated(item,T,4,2,0,segs[..],segs[..],q19[..],k19[..],sc_sep[..]);
+        dl_scores_isolated(item,T,4,2,1,segs[..],segs[..],q19[..],k19[..],sc_iso[..]);
+    }
+    for idx:0..<1444 {#assert sc_sep[idx]==sc_nc[idx];}
+    // Check non-causal vs padding (-3) and isolated cross-question masking across all 4 heads!
+    segs_with_pad:=segs;segs_with_pad[18]=-3;sc_pad:[1444]f32;
+    for item:0..<1444 {dl_scores_isolated(item,T,4,2,0,segs_with_pad[..],segs_with_pad[..],q19[..],k19[..],sc_pad[..]);}
+    #assert sc_nc[18]!=DL_MASKED_SCORE && sc_pad[18]==DL_MASKED_SCORE;
+    for h:0..<4 {
+        #assert sc_iso[(14*4+h)*T+5]==DL_MASKED_SCORE && sc_iso[(14*4+h)*T+1]==sc_nc[(14*4+h)*T+1];
+        #assert sc_iso[(14*4+h)*T+18]==sc_nc[(14*4+h)*T+18];
+    }
+
+    // Verify dl_flash_pplx in both separate (mode 0) and isolated (mode 1) against f64 softmax + dl_attend!
+    for m:0..<2 {
+        out_f:[19456]f32;
+        for item:0..<(T*4) {dl_flash_pplx(item,T,4,2,m,empty_sel,segs[..],q19[..],k19[..],v19[..],qp19[..],out_f[..]);}
+        sc_src:=ifx m==0 then sc_sep[..] else sc_iso[..];
+        for tq:0..<T {for h:0..<4 {
+            th:=tq*4+h;kv:=h/2;top:f64=-1e300;
+            for tk:0..<T {if dl_pplx_attends(m,segs[tq],segs[tk]) && f64(sc_src[th*T+tk])>top {top=f64(sc_src[th*T+tk]);}}
+            den:f64=0;probs:[19]f64;
+            for tk:0..<T {
+                if dl_pplx_attends(m,segs[tq],segs[tk]) {probs[tk]=exp(f64(sc_src[th*T+tk])-top);den+=probs[tk];}
+            }
+            for d:0..<256 {
+                acc:f64=0;for tk:0..<T {acc+=(probs[tk]/den)*f64(v19[(tk*2+kv)*256+d]);}
+                want:=f32(acc*dl_sigmoid(f64(qp19[th*512+256+d])));
+                #assert abs(f64(out_f[th*256+d])-f64(want))<0.000005;
+            }
+        }}
+    }
+    // Prune-last with 1 selected index (sel_17 = [17]) kills sel_idx.count > 0 -> > 1!
+    full_iso:[19456]f32;
+    for item:0..<(T*4) {dl_flash_pplx(item,T,4,2,1,empty_sel,segs[..],q19[..],k19[..],v19[..],qp19[..],full_iso[..]);}
+    sel_17:=[1]int.[17];q_sub:[1024]f32;qp_sub:[2048]f32;out_sub:[1024]f32;
+    for i:0..<1024 {q_sub[i]=q19[17*1024+i];}
+    for i:0..<2048 {qp_sub[i]=qp19[17*2048+i];}
+    for item:0..<4 {dl_flash_pplx(item,T,4,2,1,sel_17[..],segs[..],q_sub[..],k19[..],v19[..],qp_sub[..],out_sub[..]);}
+    for i:0..<1024 {#assert out_sub[i]==full_iso[17*1024+i];}
+
+    // All-hidden query row (q_seg = -2) produces clean zeros with zero NaNs.
+    bad_segs:=[2]int.[-2,-4];out_z:[512]f32;for i:0..<512 {out_z[i]=99;}
+    for item:0..<2 {dl_flash_pplx(item,2,1,1,1,empty_sel,bad_segs[..],q19[0..<512],k19[0..<512],v19[0..<512],qp19[0..<1024],out_z[..]);}
+    for i:0..<512 {#assert out_z[i]==0;}
+}
+
+#test "SpanHead v3 unary and gated bilinear pair kernels match exact reference" {
+    #assert dl_tanh(0.0)==0.0 && dl_tanh(25.0)==1.0 && dl_tanh(-25.0)==-1.0;
+    #assert abs(dl_tanh(1.25)-(exp(2.5)-1.0)/(exp(2.5)+1.0))<1e-15;
+    #assert dl_span_bucket(0)==0 && dl_span_bucket(1)==0 && dl_span_bucket(2)==1 && dl_span_bucket(3)==1;
+    #assert dl_span_bucket(4)==2 && dl_span_bucket(7)==2 && dl_span_bucket(8)==3 && dl_span_bucket(128)==7;
+    #assert dl_span_bucket(1<<30)==30 && dl_span_bucket(1<<32)==31;
+
+    // 2 questions, 5 document tokens, head_width = 4, max_span = 3, k = 3.
+    ts:=[20]f32.[1,0,0.5,-0.5, 0.5,1,-0.5,0, -1,0.5,1,0.5, 0.25,-0.5,0.5,1, 1,1,0,-1];
+    te:=[20]f32.[0.5,-0.5,1,0, 1,0.5,0,-0.5, 0.5,1,0.5,-1, -0.5,1,1,0.5, 0,0.5,-1,1];
+    qs:=[8]f32.[1,0.5,-0.5,0.25, -0.5,1,0.5,-1];
+    qe:=[8]f32.[0.5,-1,1,0.5, 1,0.25,-0.5,0.5];
+    qp:=[8]f32.[0.5,-0.75,1.25,-0.25, -1.0,0.5,-0.5,0.75];
+    wb:[32]f32;for i:0..<32 {wb[i]=f32(i)*0.125-0.25;}
+    th:=[6]f32.[0,0,0.35, 0,0,-0.25];
+    ss:[10]f32;es:[10]f32;
+    for item:0..<10 {dl_span_unary(item,5,4,0.25,-0.125,ts[..],te[..],qs[..],qe[..],ss[..],es[..]);}
+    for q:0..<2 {for t:0..<5 {
+        ds:f64=0;de:f64=0;
+        for d:0..<4 {ds+=f64(qs[q*4+d])*f64(ts[t*4+d]);de+=f64(qe[q*4+d])*f64(te[t*4+d]);}
+        #assert ss[q*5+t]==f32(ds*0.5+0.25) && es[q*5+t]==f32(de*0.5-0.125);
+    }}
+    // Proposals covering span_w == 0 (invalid: s=2,e=1), span_w == 1 (s=1,e=1),
+    // span_w == 3 (exact max_span: s=1,e=3), and span_w == 4 (exceeds max_span: s=0,e=3).
+    si:=[6]int.[0,1,2, 1,2,4];
+    ei:=[6]int.[1,3,4, 0,3,4];
+    probs:[18]f32;for i:0..<18 {probs[i]=-99;}
+    for item:0..<18 {dl_span_pairs(item,5,4,3,3,ts[..],te[..],ss[..],es[..],qp[..],wb[..],th[..],si[..],ei[..],probs[..]);}
+    for q:0..<2 {for r:0..<3 {for c:0..<3 {
+        idx:=(q*3+r)*3+c;s_i:=si[q*3+r];e_i:=ei[q*3+c];sw:=e_i-s_i+1;
+        if sw<=0 || sw>3 {
+            #assert probs[idx]==0;
+        } else {
+            dot:f64=0;for d:0..<4 {dot+=(f64(ts[s_i*4+d])*dl_tanh(f64(qp[q*4+d])))*f64(te[e_i*4+d]);}
+            logit:=dot*0.5+f64(ss[q*5+s_i])+f64(es[q*5+e_i])+f64(wb[dl_span_bucket(sw)]);
+            #assert probs[idx]==f32(dl_sigmoid(logit-f64(th[q*3+2])));
+        }
+    }}}
 }

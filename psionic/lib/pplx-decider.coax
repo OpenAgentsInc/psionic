@@ -148,8 +148,8 @@ PPLX_FLASH_4B_SHAPE :: PplxShape.{
     vocab = 248320,
     readout_rows = 255,
     max_length = 32768,
-    vision_depth = 27,
-    vision_width = 1152,
+    vision_depth = 24,
+    vision_width = 1024,
 };
 
 // Exact 255 single-token option code IDs from decision_config.json (A..JT).
@@ -564,6 +564,8 @@ pplx_score_readout :: (
     #assert t4.total_shard_bytes == 9078616096;
     #assert abs(t4.default_temperature - PPLX_TEMP_FLASH) < 1e-12;
     #assert pplx_shape_valid(t4.shape) && t4.shape.width == 2560 && t4.shape.layers == 32 && t4.shape.max_length == 16384;
+    #assert t4.shape.vision_depth == 24 && t4.shape.vision_width == 1024;
+    #assert t27.shape.vision_depth == 27 && t27.shape.vision_width == 1152;
 
     #assert pplx_target(2, 1024).status == PplxStatus.kind;
     #assert pplx_target(0, 0).status == PplxStatus.capacity;

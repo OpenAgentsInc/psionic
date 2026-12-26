@@ -701,3 +701,147 @@ sv_mrope_axis :: (sections:[3]int,j:int)->int #effects(all) {
     #assert h==11 && w==10 && sv_mrope_axis(sections,32)==0 && sv_mrope_axis(sections,33)==0 && sv_mrope_axis(sections,34)==0;
     #assert sv_mrope_axis([3]int.[11,10,10],31)==0 && sv_mrope_axis([3]int.[11,11,11],32)==2;
 }
+
+// ---- Perplexity Decider v1.3 (`PD-02`) qwen3_5_vision Configs, C Exports & 4-Row mRoPE ----
+
+// kind 0: perplexity-ai/pplx-decider-v1.3 (27B: depth=27, width=1152, inner=4304, out=5120, 333 tensors)
+// kind 1: perplexity-ai/pplx-decider-flash-v1.3 (4B: depth=24, width=1024, inner=4096, out=2560, 297 tensors)
+sv_decider :: (kind:int)->SvConfig #export_c #effects(all) {
+    if kind==0 {return sv_mammoth();}
+    if kind==1 {
+        return SvConfig.{patch=16,temporal=2,merge=2,width=1024,heads=16,inner=4096,depth=24,positions=2304,out=2560,least=65536,epsilon=0.000001,theta=10000.0};
+    }
+    return SvConfig.{};
+}
+
+// Perplexity Decider checkpoints store vision weights under "visual.*" (without "model.").
+sv_decider_need :: (c:SvConfig,i:int,name:[]u8)->SvNeed #export_c #effects(all) {
+    if sv_config_status(c)!=SvStatus.ok || i<0 || i>=sv_tensors(c) {return SvNeed.{count=-1};}
+    tmp:[128]u8;
+    need:=sv_need(c,i,tmp[..]);
+    len_out:=need.count-6;
+    if name.count<len_out {return SvNeed.{count=-1};}
+    for k:0..<len_out {name[k]=tmp[6+k];}
+    return SvNeed.{count=len_out,shape=need.shape};
+}
+
+sv_admit_c :: (c:SvConfig,image:PxImage)->SvGrid #export_c #effects(all) {return sv_admit(c,image);}
+sv_pixels_c :: (c:SvConfig,image:PxImage,bytes:[]u8,work:[]f32,out:[]f32,overlap:bool)->SvResult #export_c #effects(all) {
+    return sv_pixels(c,image,bytes,work,out,overlap);
+}
+sv_embed_c :: (c:SvConfig,image:PxImage,patches:[]f32,w:[]f32,bias:[]f32,table:[]f32,out:[]f32,work:[]f32,overlap:bool)->SvResult #export_c #effects(all) {
+    return sv_embed(c,image,patches,w,bias,table,out,work,overlap);
+}
+sv_block_c :: (c:SvConfig,image:PxImage,x:[]f32,w:SvBlock,out:[]f32,work:[]f32,overlap:bool)->SvResult #export_c #effects(all) {
+    return sv_block(c,image,x,w,out,work,overlap);
+}
+sv_merge_c :: (c:SvConfig,image:PxImage,x:[]f32,m:SvMerger,out:[]f32,work:[]f32,overlap:bool)->SvResult #export_c #effects(all) {
+    return sv_merge(c,image,x,m,out,work,overlap);
+}
+px_resize_rgb_c :: (image:PxImage,bytes:[]u8,out_h:int,out_w:int,work:[]f32,out_chw:[]f32)->PxResult #export_c #effects(all) {
+    prof:=PxProfile.{scale=1.0,mean=[3]f64.[0.0,0.0,0.0],std=[3]f64.[1.0,1.0,1.0],height=out_h,width=out_w,filter=PxFilter.bilinear};
+    return px_preprocess(image,bytes,prof,work,out_chw,false);
+}
+
+// Build 4-row mRoPE layout ([text, time, height, width]) and mm_token_type_ids
+// (1 on SV_IMAGE tokens, 0 elsewhere) for an image spliced between `before` and `after`.
+sv_layout_mrope4 :: (c:SvConfig,image:PxImage,before:[]int,after:[]int,ids:[]int,mm_types:[]int,pos4:[]int)->SvResult #export_c #effects(all) {
+    g:=sv_admit(c,image);if g.status!=SvStatus.ok {return SvResult.{status=g.status};}
+    total:=sv_layout_length(g,before.count,after.count);
+    if mm_types.count<total || pos4.count<4*total {return SvResult.{status=SvStatus.capacity};}
+    r:=sv_layout(c,image,before,after,ids,pos4[total..<4*total]);
+    if r.status!=SvStatus.ok {return r;}
+    for t:0..<total {
+        pos4[t]=t;
+        mm_types[t]=ifx ids[t]==SV_IMAGE then 1 else 0;
+    }
+    return r;
+}
+
+// Compute [total, 64] interleaved [11, 11, 10] (cos, sin) pairs from 4-row mRoPE
+// positions (row 0 = text, row 1 = time, row 2 = height, row 3 = width).
+sv_mrope_rope :: (total:int,theta:f64,pos4:[]int,rope:[]f32)->SvStatus #export_c #effects(all) {
+    if total<1 || !(theta>1.0) {return SvStatus.config;}
+    if pos4.count<4*total || rope.count<64*total {return SvStatus.capacity;}
+    ltheta:=log(theta);
+    for t:0..<total {
+        for j:0..<32 {
+            axis:=j%3;
+            p:=pos4[(1+axis)*total+t];
+            if p<0 {return SvStatus.layout;}
+            ang:=f64(p)*exp(-ltheta*f64(2*j)/64.0);
+            rope[t*64+2*j]=sv_f32(cos(ang));
+            rope[t*64+2*j+1]=sv_f32(sin(ang));
+        }
+    }
+    return SvStatus.ok;
+}
+
+#test "Perplexity Decider 27B/4B vision configs, visual.* inventory, C wrappers, and 4-row mRoPE" {
+    d27:=sv_decider(0);d4:=sv_decider(1);
+    #assert sv_config_status(d27)==SvStatus.ok && d27.depth==27 && d27.width==1152 && d27.out==5120 && sv_tensors(d27)==333;
+    #assert sv_config_status(d4)==SvStatus.ok && d4.depth==24 && d4.width==1024 && d4.inner==4096 && d4.out==2560 && sv_tensors(d4)==297;
+    #assert d4.patch==16 && d4.temporal==2 && d4.merge==2 && d4.heads==16 && d4.positions==2304 && d4.least==65536;
+    #assert abs(d4.epsilon-0.000001)<1e-15 && d4.theta==10000.0;
+    #assert sv_config_status(sv_decider(-1))==SvStatus.config && sv_config_status(sv_decider(2))==SvStatus.config;
+
+    nm:[128]u8;
+    n0:=sv_decider_need(d4,0,nm[..]);
+    #assert cast(string)nm[0..<n0.count]=="visual.patch_embed.proj.weight" && n0.shape.dims[0]==1024;
+    n7:=sv_decider_need(d4,7,nm[..]);
+    #assert cast(string)nm[0..<n7.count]=="visual.merger.linear_fc2.weight" && pa_shape_equal(n7.shape,sv_s2(2560,4096));
+    nlast:=sv_decider_need(d4,296,nm[..]);
+    #assert cast(string)nm[0..<nlast.count]=="visual.blocks.23.mlp.linear_fc2.bias" && pa_shape_equal(nlast.shape,sv_s1(1024));
+    #assert sv_decider_need(sv_decider(2),0,nm[..]).count==-1;
+    #assert sv_decider_need(d4,-1,nm[..]).count==-1 && sv_decider_need(d4,297,nm[..]).count==-1;
+    #assert sv_decider_need(d4,0,nm[0..<29]).count==-1 && sv_decider_need(d4,0,nm[0..<30]).count==30;
+
+    // Exercise C-exported wrappers against tiny oracle fixtures.
+    t:=sv_tiny();img:=PxImage.{width=8,height=4};
+    #assert sv_admit_c(t,img).tokens==2;
+    bytes:[96]u8;sv_bytes(bytes[..]);work:[1600]f32;patches:[192]f32;
+    #assert sv_pixels_c(t,img,bytes[..],work[0..<192],patches[..],false).written==192;
+    w:=sv_tiny_weights();emb:[64]f32;blk:[64]f32;mrg:[10]f32;
+    #assert sv_embed_c(t,img,patches[..],w.patch_w[..],w.patch_b[..],w.table[..],emb[..],work[..],false).written==64;
+    #assert sv_block_c(t,img,emb[..],sv_tiny_block(w.block[..]),blk[..],work[..],false).written==64;
+    #assert sv_merge_c(t,img,blk[..],sv_tiny_merger(w.merger[..]),mrg[..],work[..],false).written==10;
+    chw:[48]f32;pt:=px_tiny();
+    #assert px_resize_rgb_c(PxImage.{width=2,height=2},pt[..],4,4,work[..],chw[..]).written==48;
+    #assert chw[0]==0.0 && chw[15]==0.0 && chw[16]==51.0 && chw[47]==255.0;
+
+    // 4-row mRoPE layout + [total, 64] interleaved [11, 11, 10] rotary table.
+    before:=[2]int.[10,11];after:=[2]int.[20,21];
+    // 320x256 -> 8x10 merged tokens = 80 image tokens; total = 2 + 2 + 80 + 2 = 86.
+    ids:[86]int;mm:[86]int;pos4:[344]int;rope:[5504]f32;
+    mm[0]=-7;pos4[0]=-7;
+    lr:=sv_layout_mrope4(d4,PxImage.{width=320,height=256},before[..],after[..],ids[..],mm[..],pos4[..]);
+    #assert lr.status==SvStatus.ok && lr.written==86;
+    #assert mm[0]==0 && mm[2]==0 && mm[3]==1 && mm[82]==1 && mm[83]==0 && mm[85]==0;
+    // Row 0 is linear text position; rows 1..3 are (time, height, width).
+    #assert pos4[0]==0 && pos4[85]==85;
+    #assert pos4[86+3]==3 && pos4[2*86+3+13]==4 && pos4[3*86+3+13]==6 && pos4[86+83]==13;
+    #assert sv_layout_mrope4(d4,PxImage.{width=250,height=256},before[..],after[..],ids[..],mm[..],pos4[..]).status==SvStatus.multiple;
+    #assert sv_layout_mrope4(d4,PxImage.{width=320,height=256},before[..],after[..],ids[..],mm[0..<85],pos4[..]).status==SvStatus.capacity;
+    #assert sv_layout_mrope4(d4,PxImage.{width=320,height=256},before[..],after[..],ids[..],mm[..],pos4[0..<343]).status==SvStatus.capacity;
+    bad_b:=[2]int.[10,SV_IMAGE];
+    #assert sv_layout_mrope4(d4,PxImage.{width=320,height=256},bad_b[..],after[..],ids[..],mm[..],pos4[..]).status==SvStatus.layout;
+
+    #assert sv_mrope_rope(86,10000000.0,pos4[..],rope[..])==SvStatus.ok;
+    #assert rope[0]==1.0 && rope[1]==0.0;
+    // Exact total == 1 boundary with distinct (time=2, height=5, width=7).
+    p1:=[4]int.[0,2,5,7];r1:[64]f32;r1[0]=-9;
+    #assert sv_mrope_rope(1,10000000.0,p1[..],r1[..])==SvStatus.ok;
+    #assert r1[0]==sv_f32(cos(2.0)) && r1[2]==sv_f32(cos(5.0*exp(-log(10000000.0)*2.0/64.0)));
+    #assert r1[4]==sv_f32(cos(7.0*exp(-log(10000000.0)*4.0/64.0)));
+    // Token 16 (= 3 + 13): time=3 (j=0), height=4 (j=1), width=6 (j=2).
+    f0:=1.0;f1:=exp(-log(10000000.0)*2.0/64.0);f2:=exp(-log(10000000.0)*4.0/64.0);
+    #assert rope[16*64+0]==sv_f32(cos(3.0*f0)) && rope[16*64+1]==sv_f32(sin(3.0*f0));
+    #assert rope[16*64+2]==sv_f32(cos(4.0*f1)) && rope[16*64+3]==sv_f32(sin(4.0*f1));
+    #assert rope[16*64+4]==sv_f32(cos(6.0*f2)) && rope[16*64+5]==sv_f32(sin(6.0*f2));
+    #assert sv_mrope_rope(0,10000000.0,pos4[..],rope[..])==SvStatus.config;
+    #assert sv_mrope_rope(86,1.0,pos4[..],rope[..])==SvStatus.config;
+    #assert sv_mrope_rope(86,10000000.0,pos4[0..<343],rope[..])==SvStatus.capacity;
+    #assert sv_mrope_rope(86,10000000.0,pos4[..],rope[0..<5503])==SvStatus.capacity;
+    pos4[86+5]=-1;
+    #assert sv_mrope_rope(86,10000000.0,pos4[..],rope[..])==SvStatus.layout;
+}

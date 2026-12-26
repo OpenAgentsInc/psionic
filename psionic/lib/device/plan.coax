@@ -763,6 +763,87 @@ dp_embed :: (tokens:[]int,width:int,embedding:[]u8,out:[]f32)->bool #export_c #e
 }
 // book:end embed
 
+// ---- Perplexity Decider v1.3 (`PD-02` & `PD-03`) Device Profiles & O(T) Layout ----
+DP_PPLX_MAX_TOKENS :: 32768;
+DP_PPLX_MAX_MARKERS :: 256;
+DP_PPLX_MMA_CHUNK :: 1056;
+DP_PPLX_KERNELS :: 15;
+
+dp_pplx_kernel_name :: (id:int)->string #export_c #effects(all) {
+    names:=[15] string.[
+        "dl_embed_pplx","dl_gather_rows","dl_splice_rows","dl_f32_proj","dl_lora_up_add",
+        "dl_bf16_rows","dl_conv_isolated","dl_scan_isolated","dl_prepare_q_pplx","dl_prepare_k_pplx",
+        "dl_scores_noncausal","dl_scores_isolated","dl_flash_pplx","dl_span_unary","dl_span_pairs"
+    ];
+    if id<0 || id>=DP_PPLX_KERNELS {return "";}
+    return names[id];
+}
+
+// kind 0: perplexity-ai/pplx-decider-v1.3 (27B: 64L, d=5120, ff=17408, 255-row readout)
+// kind 1: perplexity-ai/pplx-decider-flash-v1.3 (4B: 32L, d=2560, ff=9216, 255-row readout)
+dp_pplx_model :: (kind:int)->DpModel #export_c #effects(all) {
+    if kind==0 {return DpModel.{kind=2,layers=64,width=5120,hidden=17408,vocab=255,key_heads=16,value_heads=48,heads=24,kv_heads=4,chunks=1};}
+    if kind==1 {return DpModel.{kind=3,layers=32,width=2560,hidden=9216,vocab=255,key_heads=16,value_heads=32,heads=16,kv_heads=4,chunks=1};}
+    return DpModel.{kind=-1};
+}
+
+DpPplxLayout :: struct {
+    ok:bool;
+    x0:int;x1:int;norm:int;residual:int;out:int;
+    stage_a:int;stage_b:int;stage_c:int;gates_ab:int;
+    ctx_state:int;squares:int;rope:int;
+    ids:int;segs:int;sel_idx:int;lora_mid:int;logits:int;
+    mma_hi:int;mma_lo:int;mma_partial:int;mma_chunk:int;
+    total:int;
+}
+
+dp_pplx_layout :: (kind:int,tokens:int,max_markers:int)->DpPplxLayout #export_c #effects(all) {
+    if kind<0 || kind>1 || tokens<1 || tokens>DP_PPLX_MAX_TOKENS || max_markers<1 || max_markers>DP_PPLX_MAX_MARKERS {
+        return DpPplxLayout.{};
+    }
+    m:=dp_pplx_model(kind);
+    p:DpPplxLayout;p.ok=true;
+    at:=256;t:=tokens;d:=m.width;f:=m.hidden;v:=dp_values(m);h:=m.value_heads;
+    rows_c:=dp_wider(2*v+256*m.key_heads,f);
+    p.x0=at;at+=dp_align(4*t*d);
+    p.x1=at;at+=dp_align(4*t*d);
+    p.norm=at;at+=dp_align(4*t*d);
+    p.residual=at;at+=dp_align(4*t*d);
+    p.out=at;at+=dp_align(4*t*d);
+    p.stage_a=at;at+=dp_align(4*t*f);
+    p.stage_b=at;at+=dp_align(4*t*f);
+    p.stage_c=at;at+=dp_align(4*t*rows_c);
+    p.gates_ab=at;at+=dp_align(4*4*t*h);
+    p.ctx_state=at;at+=dp_align(4*h*128*128);
+    p.squares=at;at+=dp_align(8*t*16);
+    p.rope=at;at+=dp_align(4*t*64);
+    p.ids=at;at+=dp_align(8*t);
+    p.segs=at;at+=dp_align(8*t);
+    p.sel_idx=at;at+=dp_align(8*max_markers);
+    p.lora_mid=at;at+=dp_align(4*t*64);
+    p.logits=at;at+=dp_align(4*max_markers*m.vocab);
+    pad:=dp_padded(t);
+    if pad>DP_PPLX_MMA_CHUNK {pad=DP_PPLX_MMA_CHUNK;} // mutant: equivalent // equal bound assigns 1056
+    p.mma_chunk=pad;
+    p.mma_hi=at;at+=dp_align(4*pad*f/2);
+    p.mma_lo=at;at+=dp_align(4*pad*f/2);
+    p.mma_partial=at;at+=dp_align(4*8*f*pad);
+    p.total=at;
+    return p;
+}
+
+dp_pplx_workspace_bytes :: (kind:int,tokens:int,max_markers:int)->int #export_c #effects(all) {
+    p:=dp_pplx_layout(kind,tokens,max_markers);
+    if !p.ok {return -1;}
+    return p.total;
+}
+
+dp_pplx_residency :: (kind:int,budget:int,tokens:int,max_markers:int,stream:[]bool)->DpPlan #export_c #effects(all) {
+    p:=dp_pplx_layout(kind,tokens,max_markers);
+    if !p.ok {return DpPlan.{status=DpStatus.shape};}
+    return dp_residency_of(dp_pplx_model(kind),budget,p.total,stream);
+}
+
 #test "kernel names follow the host's lookup order" {
     #assert dp_kernel_name(0)=="dv_project" && dp_kernel_name(1)=="dv_matvec" && dp_kernel_name(2)=="dv_reduce";
     #assert dp_kernel_name(3)=="dl_squares" && dp_kernel_name(5)=="dl_scale" && dp_kernel_name(11)=="dl_scan" && dp_kernel_name(16)=="dl_attend";
@@ -1514,4 +1595,62 @@ dp_state_digest :: (ops:[]DpOp,n:int,questions:int,which:int)->u64 #effects(all)
     }
     copies:=0;for i:0..<batch.ops {if ops[i].kind==DpOpKind.copy {copies+=1;}}
     #assert copies==102;
+}
+
+#test "Perplexity Decider 27B and 4B Flash profiles, 32768-token O(T) workspace, and streaming residency" {
+    #assert dp_pplx_kernel_name(0)=="dl_embed_pplx" && dp_pplx_kernel_name(6)=="dl_conv_isolated";
+    #assert dp_pplx_kernel_name(10)=="dl_scores_noncausal" && dp_pplx_kernel_name(11)=="dl_scores_isolated";
+    #assert dp_pplx_kernel_name(12)=="dl_flash_pplx" && dp_pplx_kernel_name(14)=="dl_span_pairs";
+    #assert dp_pplx_kernel_name(-1)=="" && dp_pplx_kernel_name(15)=="" && DP_PPLX_KERNELS==15;
+
+    m27:=dp_pplx_model(0);
+    #assert m27.kind==2 && m27.layers==64 && m27.width==5120 && m27.hidden==17408 && m27.vocab==255;
+    #assert m27.key_heads==16 && m27.value_heads==48 && m27.heads==24 && m27.kv_heads==4 && m27.chunks==1;
+    #assert dp_weights(m27)==1026 && dp_streamable(m27)==513 && dp_elements(m27,dp_head(m27))==255*5120;
+
+    m4:=dp_pplx_model(1);
+    #assert m4.kind==3 && m4.layers==32 && m4.width==2560 && m4.hidden==9216 && m4.vocab==255;
+    #assert m4.key_heads==16 && m4.value_heads==32 && m4.heads==16 && m4.kv_heads==4 && m4.chunks==1;
+    #assert dp_weights(m4)==514 && dp_streamable(m4)==257 && dp_elements(m4,dp_head(m4))==255*2560;
+    #assert dp_pplx_model(-1).kind==-1 && dp_pplx_model(2).kind==-1;
+
+    // Shape bounds on dp_pplx_layout & dp_pplx_workspace_bytes.
+    #assert !dp_pplx_layout(-1,16,1).ok && !dp_pplx_layout(2,16,1).ok;
+    #assert !dp_pplx_layout(0,0,1).ok && !dp_pplx_layout(0,32769,1).ok;
+    #assert !dp_pplx_layout(0,16,0).ok && !dp_pplx_layout(0,16,257).ok;
+    #assert dp_pplx_workspace_bytes(2,16,1)==-1 && dp_pplx_workspace_bytes(0,0,1)==-1;
+
+    // 1-token lower bound, 2048-token mid bound, and full 32768-token upper bound!
+    l1:=dp_pplx_layout(1,1,1);
+    #assert l1.ok && l1.x0==256 && l1.mma_chunk==88 && l1.total%256==0 && dp_pplx_workspace_bytes(1,1,1)==l1.total;
+    l32k_4b:=dp_pplx_layout(1,32768,256);
+    l32k_27b:=dp_pplx_layout(0,32768,256);
+    #assert l32k_4b.ok && l32k_4b.mma_chunk==1056 && l32k_4b.total%256==0;
+    #assert l32k_27b.ok && l32k_27b.mma_chunk==1056 && l32k_27b.total%256==0;
+    // O(1) flash attention keeps 32768-token workspace under 6 GiB on 4B and under 11 GiB on 27B!
+    #assert l32k_4b.total < 6 * 1073741824 && l32k_27b.total < 11 * 1073741824;
+    // Verify exact byte spans across every region on 4B (32768 tokens, 256 markers) and odd t=65, m=65.
+    td4:=4*32768*2560;tf4:=4*32768*9216;tc4:=4*32768*12288;
+    #assert l32k_4b.x0==256 && l32k_4b.x1-l32k_4b.x0==td4 && l32k_4b.norm-l32k_4b.x1==td4;
+    #assert l32k_4b.residual-l32k_4b.norm==td4 && l32k_4b.out-l32k_4b.residual==td4 && l32k_4b.stage_a-l32k_4b.out==td4;
+    #assert l32k_4b.stage_b-l32k_4b.stage_a==tf4 && l32k_4b.stage_c-l32k_4b.stage_b==tf4 && l32k_4b.gates_ab-l32k_4b.stage_c==tc4;
+    #assert l32k_4b.ctx_state-l32k_4b.gates_ab==4*4*32768*32 && l32k_4b.squares-l32k_4b.ctx_state==4*32*128*128;
+    #assert l32k_4b.rope-l32k_4b.squares==8*32768*16 && l32k_4b.ids-l32k_4b.rope==4*32768*64;
+    #assert l32k_4b.segs-l32k_4b.ids==8*32768 && l32k_4b.sel_idx-l32k_4b.segs==8*32768;
+    #assert l32k_4b.lora_mid-l32k_4b.sel_idx==8*256 && l32k_4b.logits-l32k_4b.lora_mid==4*32768*64;
+    #assert l32k_4b.mma_hi-l32k_4b.logits==dp_align(4*256*255) && l32k_4b.mma_lo-l32k_4b.mma_hi==4*1056*4608;
+    #assert l32k_4b.mma_partial-l32k_4b.mma_lo==4*1056*4608 && l32k_4b.total-l32k_4b.mma_partial==4*8*9216*1056;
+    // Odd t=63, m=63 (8*63=504 <= 512, 9*63=567 > 512; 4*63*64=16128, 4*63*65=16380 > 16128) pins alignment boundaries!
+    l63:=dp_pplx_layout(1,63,63);
+    #assert l63.segs-l63.ids==512 && l63.lora_mid-l63.sel_idx==512 && l63.ids-l63.rope==16128 && l63.logits-l63.lora_mid==16128;
+    #assert l63.mma_hi-l63.logits==dp_align(4*63*255) && l63.rope-l63.squares==dp_align(8*63*16);
+
+    // Residency: 4B fits 100% resident in 16 GiB; 27B streams cleanly in 24 GiB (e.g. RTX 4090 / shared RTX PRO 6000)!
+    s4:[257]bool;s27:[513]bool;
+    #assert dp_pplx_residency(2,1073741824,16,1,s4[..]).status==DpStatus.shape;
+    #assert dp_pplx_residency(1,1073741824,16,1,s27[..]).status==DpStatus.capacity;
+    fit4:=dp_pplx_residency(1,16*1073741824,4096,64,s4[..]);
+    #assert fit4.status==DpStatus.ok && fit4.streamed_tensors==0 && fit4.kind==3;
+    str27:=dp_pplx_residency(0,24*1073741824,4096,64,s27[..]);
+    #assert str27.status==DpStatus.ok && str27.streamed_tensors>0 && str27.slot==dp_align(2*5120*17408) && str27.kind==2;
 }
