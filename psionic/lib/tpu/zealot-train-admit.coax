@@ -29,10 +29,22 @@ ZEALOT_STAGE1_TOTAL_STEPS :: 47684;
 
 ZEALOT_EMA_BETA_MAX_DEFAULT    :: 0.9995;
 ZEALOT_EMA_POWER_GAMMA_DEFAULT :: 6.94;
+ZEALOT_MAX_MIXTURE_SOURCES     :: 32;
+ZEALOT_WSD_CANONICAL_SOURCES   :: 7;
 
 ZealotEmaScheduleKind :: enum u8 {
     warmed;
     power;
+}
+
+ZealotSourceDomain :: enum u8 {
+    repo_code;
+    git_transitions;
+    cli_ansi_rpc;
+    tech_markdown;
+    atif_trajectories;
+    coax_mutate_repairs;
+    verifier_hard_neg_diffs;
 }
 
 ZEALOT_DION3_STEPS :: 3;
@@ -351,6 +363,125 @@ tpu_zealot_select_ema_for_export :: (raw_val_bpb: f64, ema_val_bpb: f64) -> bool
     if !(ema_val_bpb > 0.0 && ema_val_bpb <= 1000.0) { return false; }
     if !(raw_val_bpb > 0.0) { return true; }
     return ema_val_bpb < raw_val_bpb;
+}
+
+// `ZP-05` (`psionic#1302`): Deterministic 64-bit SplitMix64 mixer & per-source Feistel epoch seed.
+tpu_zealot_splitmix64 :: (x: u64) -> u64 #export_c #effects(all) {
+    z := add_wrap(x, cast(u64) 0x9e3779b97f4a7c15);
+    z = mul_wrap(z ^ (z >> 30), cast(u64) 0xbf58476d1ce4e5b9);
+    z = mul_wrap(z ^ (z >> 27), cast(u64) 0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+tpu_zealot_source_feistel_seed :: (run_seed: u64, source_id: u64, epoch: u64) -> u64 #export_c #effects(all) {
+    return run_seed ^ mul_wrap(source_id, cast(u64) 0xbf58476d1ce4e5b9) ^ mul_wrap(epoch, cast(u64) 0x9e3779b97f4a7c15);
+}
+
+tpu_zealot_mixture_valid :: (weights: [] const f64) -> bool #export_c #effects(all) {
+    if weights.count < 1 || weights.count > ZEALOT_MAX_MIXTURE_SOURCES {
+        return false;
+    }
+    sum_w := 0.0;
+    for i: 0..<weights.count {
+        w := weights[i];
+        if !(w >= 0.0 && w <= 1.0) {
+            return false;
+        }
+        sum_w += w;
+    }
+    return abs(sum_w - 1.0) <= 0.000001; // mutant: equivalent (continuous f64 sum-to-1 tolerance boundary at 1e-6)
+}
+
+tpu_zealot_wsd_cooldown_start :: (total_steps: int) -> int #export_c #effects(all) {
+    if total_steps < 5 { return -1; }
+    return (total_steps * 4) / 5;
+}
+
+// Canonical `80/20` WSD live domain mixture schedule (`ZP-05` §2):
+//   Plateau (`0 <= step < cooldown_start_step`): `[0.50, 0.20, 0.15, 0.15, 0.00, 0.00, 0.00]`
+//   Cooldown (`cooldown_start_step <= step < total_steps`): `[0.35, 0.00, 0.00, 0.00, 0.35, 0.15, 0.15]`
+tpu_zealot_wsd_canonical_weights :: (
+    step: int,
+    total_steps: int,
+    cooldown_start_step: int,
+    out_weights: [] f64
+) -> bool #export_c #effects(all) {
+    if total_steps < 2 || cooldown_start_step < 1 || cooldown_start_step >= total_steps {
+        return false;
+    }
+    if step < 0 || step >= total_steps || out_weights.count != ZEALOT_WSD_CANONICAL_SOURCES {
+        return false;
+    }
+    if step < cooldown_start_step {
+        out_weights[0] = 0.50;
+        out_weights[1] = 0.20;
+        out_weights[2] = 0.15;
+        out_weights[3] = 0.15;
+        out_weights[4] = 0.0;
+        out_weights[5] = 0.0;
+        out_weights[6] = 0.0;
+    } else {
+        out_weights[0] = 0.35;
+        out_weights[1] = 0.0;
+        out_weights[2] = 0.0;
+        out_weights[3] = 0.0;
+        out_weights[4] = 0.35;
+        out_weights[5] = 0.15;
+        out_weights[6] = 0.15;
+    }
+    return true;
+}
+
+tpu_zealot_piecewise_mixture_weights :: (
+    step: int,
+    total_steps: int,
+    transition_step: int,
+    plateau_w: [] const f64,
+    cooldown_w: [] const f64,
+    out_w: [] f64
+) -> bool #export_c #effects(all) {
+    if total_steps < 1 || step < 0 || step >= total_steps {
+        return false;
+    }
+    if transition_step < 0 || transition_step > total_steps {
+        return false;
+    }
+    if plateau_w.count != cooldown_w.count || out_w.count != plateau_w.count {
+        return false;
+    }
+    if !tpu_zealot_mixture_valid(plateau_w) || !tpu_zealot_mixture_valid(cooldown_w) {
+        return false;
+    }
+    use_plat := step < transition_step;
+    for k: 0..<out_w.count {
+        out_w[k] = ifx use_plat then plateau_w[k] else cooldown_w[k];
+    }
+    return true;
+}
+
+tpu_zealot_pick_mixture_source_u01 :: (weights: [] const f64, u01: f64) -> int #export_c #effects(all) {
+    if !tpu_zealot_mixture_valid(weights) || !(u01 >= 0.0 && u01 < 1.0) {
+        return -1;
+    }
+    cum := 0.0;
+    last_pos := 0; // mutant: equivalent (tpu_zealot_mixture_valid guarantees at least one w > 0.0, which overwrites last_pos)
+    for k: 0..<weights.count {
+        w := weights[k];
+        if w > 0.0 { // mutant: equivalent (for w == 0.0, cum += 0.0 leaves cum unchanged; if u01 < cum was already false, it stays false!)
+            last_pos = k;
+            cum += w;
+            if u01 < cum {
+                return k;
+            }
+        }
+    }
+    return last_pos;
+}
+
+tpu_zealot_pick_mixture_source :: (weights: [] const f64, draw_key: u64) -> int #export_c #effects(all) {
+    u_raw := tpu_zealot_splitmix64(draw_key);
+    u01 := f64(u_raw >> 11) * (1.0 / 9007199254740992.0);
+    return tpu_zealot_pick_mixture_source_u01(weights, u01);
 }
 
 // Ch. 325 Bug #19: Canonicalize `\r\n` -> `\n` (`-1` on insufficient output capacity).
@@ -783,4 +914,128 @@ tpu_zealot_verify_preflight :: (r: ZealotPreflightReceipt) -> bool #export_c #ef
     b = good; b.rope_pos_8192_distinct = false; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.unmasked_pad_targets = 1; #assert !tpu_zealot_verify_preflight(b);
     b = good; b.crlf_remaining = 1; #assert !tpu_zealot_verify_preflight(b);
+}
+
+#test "ZP-05 mixture schedule validation, canonical 80/20 WSD shift, piecewise shift, SplitMix64, and per-source Feistel bijection" {
+    // SplitMix64 exact reference check on 0 and 1
+    z0 := add_wrap(cast(u64) 0, cast(u64) 0x9e3779b97f4a7c15);
+    z0 = mul_wrap(z0 ^ (z0 >> 30), cast(u64) 0xbf58476d1ce4e5b9);
+    z0 = mul_wrap(z0 ^ (z0 >> 27), cast(u64) 0x94d049bb133111eb);
+    z0 = z0 ^ (z0 >> 31);
+    #assert tpu_zealot_splitmix64(0) == z0;
+    #assert tpu_zealot_splitmix64(1) != z0;
+
+    // Per-source Feistel seed domain separation (`source_id=0, epoch=0` == `run_seed`, `(1,1) != (0,0)`)
+    rseed: u64 = cast(u64) 0x202612210001293;
+    #assert tpu_zealot_source_feistel_seed(rseed, 0, 0) == rseed;
+    s_10 := tpu_zealot_source_feistel_seed(rseed, 1, 0);
+    s_01 := tpu_zealot_source_feistel_seed(rseed, 0, 1);
+    s_11 := tpu_zealot_source_feistel_seed(rseed, 1, 1);
+    #assert s_10 != rseed && s_01 != rseed && s_11 != rseed && s_10 != s_01 && s_11 != s_10 && s_11 != s_01;
+    #assert s_11 == (rseed ^ mul_wrap(cast(u64) 1, cast(u64) 0xbf58476d1ce4e5b9) ^ mul_wrap(cast(u64) 1, cast(u64) 0x9e3779b97f4a7c15));
+
+    // Per-source Feistel bijection across multiple (source_id, epoch) pairs on prime pool size 53
+    for src_id: 0..<3 {
+        for ep: 0..<2 {
+            fseed := tpu_zealot_source_feistel_seed(rseed, cast(u64) src_id, cast(u64) ep);
+            seen53: [53] bool;
+            for idx: 0..<53 {
+                p := tpu_zealot_feistel_permute(cast(u64) idx, 53, fseed);
+                #assert p < 53 && !seen53[cast(int) p];
+                seen53[cast(int) p] = true;
+            }
+        }
+    }
+
+    // Mixture validation boundaries (`K = 1..32`, `0 <= w_k <= 1`, `sum == 1.0`)
+    w1_ok := [1] f64.[1.0];
+    #assert tpu_zealot_mixture_valid(w1_ok[..]);
+    #assert !tpu_zealot_mixture_valid(w1_ok[0..<0]);
+    w32_ok: [32] f64;
+    for i: 0..<32 { w32_ok[i] = 1.0 / 32.0; }
+    #assert tpu_zealot_mixture_valid(w32_ok[..]);
+    w33_bad: [33] f64;
+    for i: 0..<33 { w33_bad[i] = 1.0 / 33.0; }
+    #assert !tpu_zealot_mixture_valid(w33_bad[..]);
+    w_neg := [2] f64.[-0.1, 1.1];
+    #assert !tpu_zealot_mixture_valid(w_neg[..]);
+    w_gt1 := [2] f64.[1.1, -0.1];
+    #assert !tpu_zealot_mixture_valid(w_gt1[..]);
+    w_sum_lo := [2] f64.[0.5, 0.49999];
+    #assert !tpu_zealot_mixture_valid(w_sum_lo[..]);
+    w_sum_hi := [2] f64.[0.5, 0.50001];
+    #assert !tpu_zealot_mixture_valid(w_sum_hi[..]);
+    w_zero_mid := [3] f64.[0.0, 1.0, 0.0];
+    #assert tpu_zealot_mixture_valid(w_zero_mid[..]);
+
+    // Cooldown start (`80%` of total steps)
+    #assert tpu_zealot_wsd_cooldown_start(4) == -1;
+    #assert tpu_zealot_wsd_cooldown_start(5) == 4;
+    #assert tpu_zealot_wsd_cooldown_start(2000) == 1600;
+    #assert tpu_zealot_wsd_cooldown_start(10) == 8;
+
+    // Canonical 7-domain `80/20` WSD schedule (pre-fill `cw` with `-1.0` so every zero assignment is verified!)
+    cw := [7] f64.[-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0];
+    #assert tpu_zealot_wsd_canonical_weights(0, 2000, 1600, cw[..]) && tpu_zealot_mixture_valid(cw[..]);
+    #assert cw[0] == 0.50 && cw[1] == 0.20 && cw[2] == 0.15 && cw[3] == 0.15 && cw[4] == 0.0 && cw[5] == 0.0 && cw[6] == 0.0;
+    #assert tpu_zealot_wsd_canonical_weights(1600, 2000, 1600, cw[..]) && tpu_zealot_mixture_valid(cw[..]);
+    #assert cw[0] == 0.35 && cw[1] == 0.0 && cw[2] == 0.0 && cw[3] == 0.0 && cw[4] == 0.35 && cw[5] == 0.15 && cw[6] == 0.15;
+    #assert tpu_zealot_wsd_canonical_weights(1599, 2000, 1600, cw[..]);
+    #assert cw[0] == 0.50 && cw[1] == 0.20 && cw[2] == 0.15 && cw[3] == 0.15 && cw[4] == 0.0 && cw[5] == 0.0 && cw[6] == 0.0;
+    #assert tpu_zealot_wsd_canonical_weights(1999, 2000, 1600, cw[..]) && cw[4] == 0.35;
+    #assert tpu_zealot_wsd_canonical_weights(0, 2, 1, cw[..]) && cw[0] == 0.50;
+    #assert tpu_zealot_wsd_canonical_weights(1, 2, 1, cw[..]) && cw[0] == 0.35;
+    #assert !tpu_zealot_wsd_canonical_weights(0, 1, 1, cw[..]);
+    #assert !tpu_zealot_wsd_canonical_weights(0, 10, 0, cw[..]);
+    #assert !tpu_zealot_wsd_canonical_weights(0, 10, 10, cw[..]);
+    #assert !tpu_zealot_wsd_canonical_weights(-1, 10, 8, cw[..]);
+    #assert !tpu_zealot_wsd_canonical_weights(10, 10, 8, cw[..]);
+    cw6: [6] f64;
+    #assert !tpu_zealot_wsd_canonical_weights(0, 10, 8, cw6[..]);
+
+    // Piecewise 2-stage mixture shift (`[0.7, 0.3] -> [0.3, 0.7]` at step 5 over 10 steps)
+    p_w := [2] f64.[0.7, 0.3];
+    c_w := [2] f64.[0.3, 0.7];
+    o_w: [2] f64;
+    #assert tpu_zealot_piecewise_mixture_weights(0, 10, 5, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.7 && o_w[1] == 0.3;
+    #assert tpu_zealot_piecewise_mixture_weights(4, 10, 5, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.7 && o_w[1] == 0.3;
+    #assert tpu_zealot_piecewise_mixture_weights(5, 10, 5, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.3 && o_w[1] == 0.7;
+    #assert tpu_zealot_piecewise_mixture_weights(9, 10, 5, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.3 && o_w[1] == 0.7;
+    #assert tpu_zealot_piecewise_mixture_weights(0, 1, 0, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.3;
+    #assert tpu_zealot_piecewise_mixture_weights(0, 1, 1, p_w[..], c_w[..], o_w[..]) && o_w[0] == 0.7;
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 0, 0, p_w[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(-1, 10, 5, p_w[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(10, 10, 5, p_w[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, -1, p_w[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, 11, p_w[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, 5, p_w[..], c_w[0..<1], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, 5, p_w[..], c_w[..], o_w[0..<1]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, 5, w_sum_lo[..], c_w[..], o_w[..]);
+    #assert !tpu_zealot_piecewise_mixture_weights(0, 10, 5, p_w[..], w_sum_hi[..], o_w[..]);
+
+    // Source picker exact u01 boundary, rounding-tail fallback, empirical convergence, and zero-weight exclusion!
+    #assert tpu_zealot_pick_mixture_source(w_sum_lo[..], 0) == -1;
+    #assert tpu_zealot_pick_mixture_source_u01(p_w[..], -0.001) == -1;
+    #assert tpu_zealot_pick_mixture_source_u01(p_w[..], 1.0) == -1;
+    #assert tpu_zealot_pick_mixture_source_u01(p_w[..], 0.0) == 0;
+    #assert tpu_zealot_pick_mixture_source_u01(p_w[..], 0.7) == 1;
+    w_tail_0 := [2] f64.[0.9999995, 0.0];
+    w_tail_1 := [3] f64.[0.0, 0.9999995, 0.0];
+    #assert tpu_zealot_pick_mixture_source_u01(w_tail_0[..], 0.9999998) == 0;
+    #assert tpu_zealot_pick_mixture_source_u01(w_tail_1[..], 0.9999998) == 1;
+    for d: 0..<64 {
+        #assert tpu_zealot_pick_mixture_source(w_zero_mid[..], cast(u64) d) == 1;
+    }
+    w_end_zero := [3] f64.[0.4999996, 0.4999996, 0.0];
+    #assert tpu_zealot_mixture_valid(w_end_zero[..]);
+    hits0 := 0;
+    hits1 := 0;
+    for d: 0..<1000 {
+        pk := tpu_zealot_pick_mixture_source(p_w[..], cast(u64) (d + 100));
+        #assert pk == 0 || pk == 1;
+        if pk == 0 { hits0 += 1; } else { hits1 += 1; }
+        pk_z := tpu_zealot_pick_mixture_source(w_end_zero[..], cast(u64) d);
+        #assert pk_z == 0 || pk_z == 1;
+    }
+    #assert hits0 >= 640 && hits0 <= 760 && hits1 == 1000 - hits0;
 }

@@ -1,0 +1,1249 @@
+// `#authority` Cooldown Source Packer for `ZP-05` (`OpenAgentsInc/psionic#1302`):
+//   1. Embeds the 11-kind `secret-scrub.coax` credential & private-key tripwire (`0` secret leaks).
+//   2. Screens every `ATIF-v2.0` trajectory and `coax mutate` counterfactual mutant-diff repair
+//      triple through `CtZealotLedger` (`0` exact SHA-256, MinHash, 8-shingle containment, repo,
+//      or commit benchmark leaks).
+//   3. Encodes all untrusted payloads strictly with `allow_special = false` (`zbpe_encode(..., false)`
+//      + `zbpe_verify_no_special_leak`, `specialTokenLeaks == 0`) while framing structural tokens
+//      (`[CLS]`, `[GOAL]`, `[TURN]`, `[TOOL_CALL]`, `[TOOL_OUT]`, `[EXIT_CODE]` `stag=1`, `[DIFF]`,
+//      `[DIAG]` `stag=2`, `[SEP]`) exclusively from trusted constants.
+//   4. Emits `ZBIN0001` shards (with 32-byte `ZbinBinMeta` UTF-8 trailers) + verified `ZLR1` `0`-leak
+//      receipts (`leakedDocuments == 0`, `specialTokenLeaks == 0`, `secretScrubHits == 0`).
+#load "@coax/json/json.coax";
+#load "../lib/post-train/contaminate.coax";
+#load "../lib/zealot-bpe.coax";
+#authority;
+
+ZPS_SECRET_NONE            :: 0;
+ZPS_SECRET_PEM_PRIVATE_KEY :: 1;
+ZPS_SECRET_OPENAGENTS      :: 2;
+ZPS_SECRET_PROVIDER_SK     :: 3;
+ZPS_SECRET_GITHUB          :: 4;
+ZPS_SECRET_AWS             :: 5;
+ZPS_SECRET_GOOGLE          :: 6;
+ZPS_SECRET_SLACK           :: 7;
+ZPS_SECRET_BEARER          :: 8;
+ZPS_SECRET_GITLAB          :: 9;
+ZPS_SECRET_CRYPTO_KEY      :: 10;
+ZPS_SECRET_JWT             :: 11;
+
+ZpsTokMode :: enum u8 {
+    alnum;
+    word;
+    slug;
+    oa;
+    lower_num;
+    slack;
+    bearer;
+}
+
+ZpsSecretHit :: struct {
+    kind:   int;
+    length: int;
+}
+
+ZpsSecretSummary :: struct {
+    match_count:  int;
+    first_kind:   int;
+    first_offset: int = -1;
+    first_length: int;
+}
+
+ZpsPackStatus :: enum u8 {
+    ok;
+    invalid_json;
+    secret_quarantined;
+    exposure_quarantined;
+    special_leak;
+    capacity;
+    bad_args;
+}
+
+ZpsSourceStats :: struct {
+    documents_scanned:        int;
+    documents_accepted:       int;
+    quarantined_secret_docs:  int;
+    quarantined_exposure_docs: int;
+    leaked_documents:         int;
+    special_token_leaks:      int;
+    secret_scrub_hits:        int;
+    crlf_remaining:           int;
+}
+
+ZpsIngestResult :: struct {
+    status:         ZpsPackStatus;
+    tokens_written: int;
+    stats:          ZpsSourceStats;
+}
+
+zps_is_lower_num :: (c: u8) -> bool #effects() {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+zps_is_upper_alnum :: (c: u8) -> bool #effects() {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+zps_is_alnum :: (c: u8) -> bool #effects() {
+    return zps_is_lower_num(c) || (c >= 'A' && c <= 'Z');
+}
+
+zps_is_word :: (c: u8) -> bool #effects() {
+    return zps_is_alnum(c) || c == '_';
+}
+
+zps_is_slug :: (c: u8) -> bool #effects() {
+    return zps_is_word(c) || c == '-';
+}
+
+zps_is_oa_tok :: (c: u8) -> bool #effects() {
+    return zps_is_slug(c) || c == '.';
+}
+
+zps_is_bearer_tok :: (c: u8) -> bool #effects() {
+    return zps_is_oa_tok(c) || c == '~' || c == '+' || c == '/';
+}
+
+zps_mode_accepts :: (c: u8, mode: ZpsTokMode) -> bool #effects() {
+    if mode == ZpsTokMode.alnum { return zps_is_alnum(c); }
+    if mode == ZpsTokMode.word { return zps_is_word(c); }
+    if mode == ZpsTokMode.slug { return zps_is_slug(c); }
+    if mode == ZpsTokMode.oa { return zps_is_oa_tok(c); }
+    if mode == ZpsTokMode.lower_num { return zps_is_lower_num(c); }
+    if mode == ZpsTokMode.slack { return zps_is_alnum(c) || c == '-'; }
+    return zps_is_bearer_tok(c);
+}
+
+zps_scan_run :: (s: [] const u8, start: int, mode: ZpsTokMode) -> int #effects(reads, traps) {
+    j := start;
+    while j < s.count && zps_mode_accepts(s[j], mode) {
+        j += 1;
+    }
+    return j;
+}
+
+zps_starts_with :: (s: [] const u8, pat: string) -> bool #effects(reads, traps) {
+    if s.count < pat.count { return false; }
+    for i: 0..<pat.count {
+        if s[i] != pat[i] { return false; }
+    }
+    return true;
+}
+
+zps_match_tail :: (s: [] const u8, prev_word: bool, prev_slug: bool) -> ZpsSecretHit #effects(reads, traps) {
+    if zps_starts_with(s, "-----BEGIN ") {
+        j := 11;
+        while j < s.count && (zps_is_upper_alnum(s[j]) || s[j] == ' ') {
+            j += 1;
+        }
+        if j >= 22 && zps_starts_with(s[j - 11..<s.count], "PRIVATE KEY-----") {
+            return ZpsSecretHit.{ kind = ZPS_SECRET_PEM_PRIVATE_KEY, length = j + 5 };
+        }
+        return ZpsSecretHit.{};
+    }
+
+    if !prev_slug {
+        if zps_starts_with(s, "oa_") {
+            n := zps_scan_run(s, 3, ZpsTokMode.oa);
+            if n >= 16 { return ZpsSecretHit.{ kind = ZPS_SECRET_OPENAGENTS, length = n }; }
+            return ZpsSecretHit.{};
+        }
+        if zps_starts_with(s, "oak_") {
+            n := zps_scan_run(s, 4, ZpsTokMode.oa);
+            if n >= 14 { return ZpsSecretHit.{ kind = ZPS_SECRET_OPENAGENTS, length = n }; }
+            return ZpsSecretHit.{};
+        }
+        if zps_starts_with(s, "smct_") {
+            n := zps_scan_run(s, 5, ZpsTokMode.slug);
+            if n >= 17 { return ZpsSecretHit.{ kind = ZPS_SECRET_OPENAGENTS, length = n }; }
+            return ZpsSecretHit.{};
+        }
+        if zps_starts_with(s, "sk-") {
+            n := zps_scan_run(s, 3, ZpsTokMode.slug);
+            if n >= 23 { return ZpsSecretHit.{ kind = ZPS_SECRET_PROVIDER_SK, length = n }; }
+            return ZpsSecretHit.{};
+        }
+        if zps_starts_with(s, "eyJ") {
+            p1 := zps_scan_run(s, 3, ZpsTokMode.slug);
+            if p1 >= 13 && zps_starts_with(s[p1..<s.count], ".eyJ") {
+                p2 := zps_scan_run(s, p1 + 4, ZpsTokMode.slug);
+                if p2 - p1 >= 14 && p2 < s.count && s[p2] == '.' {
+                    p3 := zps_scan_run(s, p2 + 1, ZpsTokMode.slug);
+                    if p3 - p2 >= 11 {
+                        return ZpsSecretHit.{ kind = ZPS_SECRET_JWT, length = p3 };
+                    }
+                }
+            }
+            return ZpsSecretHit.{};
+        }
+    }
+
+    if prev_word {
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "AKIA") || zps_starts_with(s, "ASIA") {
+        if s.count >= 20 {
+            ok := true;
+            for k: 4..<20 {
+                if !zps_is_upper_alnum(s[k]) { ok = false; break; }
+            }
+            if ok && (s.count == 20 || !zps_is_word(s[20])) {
+                return ZpsSecretHit.{ kind = ZPS_SECRET_AWS, length = 20 };
+            }
+        }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "AIza") {
+        n := zps_scan_run(s, 4, ZpsTokMode.slug);
+        if n >= 34 { return ZpsSecretHit.{ kind = ZPS_SECRET_GOOGLE, length = n }; }
+        return ZpsSecretHit.{};
+    }
+
+    if s.count >= 24 && zps_starts_with(s, "gh") && s[3] == '_' {
+        m := s[2];
+        if m == 'p' || m == 'o' || m == 'u' || m == 's' || m == 'r' {
+            n := zps_scan_run(s, 4, ZpsTokMode.alnum);
+            if n >= 24 { return ZpsSecretHit.{ kind = ZPS_SECRET_GITHUB, length = n }; }
+        }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "github_pat_") {
+        n := zps_scan_run(s, 11, ZpsTokMode.word);
+        if n >= 31 { return ZpsSecretHit.{ kind = ZPS_SECRET_GITHUB, length = n }; }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "glpat-") {
+        n := zps_scan_run(s, 6, ZpsTokMode.slug);
+        if n >= 22 { return ZpsSecretHit.{ kind = ZPS_SECRET_GITLAB, length = n }; }
+        return ZpsSecretHit.{};
+    }
+
+    if s.count >= 15 && zps_starts_with(s, "xox") && s[4] == '-' {
+        t := s[3];
+        if t == 'a' || t == 'b' || t == 'p' || t == 'r' || t == 's' {
+            n := zps_scan_run(s, 5, ZpsTokMode.slack);
+            if n >= 15 { return ZpsSecretHit.{ kind = ZPS_SECRET_SLACK, length = n }; }
+        }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "xprv") {
+        n := zps_scan_run(s, 4, ZpsTokMode.alnum);
+        if n >= 64 { return ZpsSecretHit.{ kind = ZPS_SECRET_CRYPTO_KEY, length = n }; }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "nsec1") {
+        n := zps_scan_run(s, 5, ZpsTokMode.lower_num);
+        if n >= 55 { return ZpsSecretHit.{ kind = ZPS_SECRET_CRYPTO_KEY, length = n }; }
+        return ZpsSecretHit.{};
+    }
+
+    if zps_starts_with(s, "Bearer") || zps_starts_with(s, "bearer") {
+        ws := 6;
+        while ws < s.count && (s[ws] == ' ' || s[ws] == '\t') {
+            ws += 1;
+        }
+        if ws > 6 && !zps_starts_with(s[ws..<s.count], "[REDACTED") {
+            j := zps_scan_run(s, ws, ZpsTokMode.bearer);
+            if j - ws >= 20 {
+                while j < s.count && s[j] == '=' {
+                    j += 1;
+                }
+                return ZpsSecretHit.{ kind = ZPS_SECRET_BEARER, length = j };
+            }
+        }
+    }
+
+    return ZpsSecretHit.{};
+}
+
+zps_secret_scrub_scan :: (buf: [] const u8) -> ZpsSecretSummary #export_c #effects(reads, traps) {
+    out := ZpsSecretSummary.{};
+    i := 0;
+    while i < buf.count {
+        _ = buf[i];
+        prev_word := i > 0 && zps_is_word(buf[i - 1]);
+        prev_slug := i > 0 && zps_is_slug(buf[i - 1]);
+        hit := zps_match_tail(buf[i..<buf.count], prev_word, prev_slug);
+        if hit.kind != ZPS_SECRET_NONE {
+            if out.match_count == 0 {
+                out.first_kind = hit.kind;
+                out.first_offset = i;
+                out.first_length = hit.length;
+            }
+            out.match_count += 1;
+            i += hit.length;
+        } else {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+zps_verify_zero_leak_receipt :: (s: ZpsSourceStats) -> bool #export_c #effects(all) {
+    if s.documents_scanned < 1 || s.documents_accepted < 1 || s.documents_accepted > s.documents_scanned {
+        return false;
+    }
+    if s.quarantined_secret_docs < 0 || s.quarantined_exposure_docs < 0 {
+        return false;
+    }
+    if s.leaked_documents != 0 || s.special_token_leaks != 0 || s.secret_scrub_hits != 0 || s.crlf_remaining != 0 {
+        return false;
+    }
+    return true;
+}
+
+ZpsWriter :: struct {
+    pos:    int;
+    status: ZpsPackStatus;
+}
+
+zps_w_special :: (
+    w: [] ZpsWriter,
+    sid: int,
+    out_toks: [] u16,
+    out_tags: [] u16,
+    out_ulens: [] u8
+) #effects(all) {
+    if w[0].status != ZpsPackStatus.ok { return; }
+    if sid < ZBPE_SPECIAL_BASE || sid >= ZBPE_VOCAB_SIZE {
+        w[0].status = ZpsPackStatus.bad_args;
+        return;
+    }
+    p := w[0].pos;
+    if p < 0 || p >= out_toks.count {
+        w[0].status = ZpsPackStatus.capacity;
+        return;
+    }
+    out_toks[p]  = cast(u16) sid;
+    out_tags[p]  = 0;
+    out_ulens[p] = 0;
+    w[0].pos = p + 1;
+}
+
+// Canonicalize `\r\n -> \n`, verify `0` secret hits, and encode untrusted text strictly with
+// `allow_special = false` (`zbpe_verify_no_special_leak`, `specialTokenLeaks == 0`).
+zps_w_field :: (
+    w: [] ZpsWriter,
+    rules: [] const ZbpeRule,
+    tok_lens: [] const u8,
+    lead_special: int,
+    txt: string,
+    span_tag: u16,
+    lf_scratch: [] u8,
+    ids_scratch: [] s32,
+    out_toks: [] u16,
+    out_tags: [] u16,
+    out_ulens: [] u8
+) #effects(all) {
+    if w[0].status != ZpsPackStatus.ok { return; }
+    if tok_lens.count < ZBPE_SPECIAL_BASE || out_tags.count != out_toks.count || out_ulens.count != out_toks.count {
+        w[0].status = ZpsPackStatus.bad_args;
+        return;
+    }
+    if lead_special != 0 {
+        zps_w_special(w, lead_special, out_toks, out_tags, out_ulens);
+        if w[0].status != ZpsPackStatus.ok { return; }
+    }
+    if txt.count == 0 { return; }
+    if txt.count > lf_scratch.count {
+        w[0].status = ZpsPackStatus.capacity;
+        return;
+    }
+    lf_n := 0;
+    for i: 0..<txt.count {
+        b := txt[i];
+        if b == 13 && i + 1 < txt.count && txt[i + 1] == 10 {
+            continue;
+        }
+        lf_scratch[lf_n] = b;
+        lf_n += 1;
+    }
+    if zps_secret_scrub_scan(lf_scratch[0..<lf_n]).match_count > 0 {
+        w[0].status = ZpsPackStatus.secret_quarantined;
+        return;
+    }
+    enc := zbpe_encode(rules, cast(string) lf_scratch[0..<lf_n], false, ids_scratch);
+    if enc.status != ZbpeStatus.ok {
+        w[0].status = ZpsPackStatus.capacity;
+        return;
+    }
+    if zbpe_verify_no_special_leak(ids_scratch[0..<enc.written]) != ZbpeStatus.ok { // mutant: equivalent (zbpe_encode with allow_special=false guarantees all IDs < 32736)
+        w[0].status = ZpsPackStatus.special_leak; // mutant: equivalent (unreachable defense-in-depth after allow_special=false)
+        return; // mutant: equivalent (unreachable defense-in-depth after allow_special=false)
+    }
+    p := w[0].pos;
+    if p < 0 || p + enc.written > out_toks.count {
+        w[0].status = ZpsPackStatus.capacity;
+        return;
+    }
+    for k: 0..<enc.written {
+        tid := ids_scratch[k];
+        out_toks[p + k]  = cast(u16) tid;
+        out_tags[p + k]  = span_tag;
+        out_ulens[p + k] = tok_lens[tid];
+    }
+    w[0].pos = p + enc.written;
+}
+
+zps_jv_field_str :: (d: Jv, obj: int, key: string, scratch: [] u8) -> string #effects(all) {
+    nd := jv_get(d, obj, key);
+    if jv_kind(d, nd) != JV_STRING { return ""; }
+    n := jv_str(d, nd, scratch);
+    if n <= 0 { return ""; } // mutant: equivalent (jv_str returns -1 on error, 0 on empty string; scratch[0..<0] is also "")
+    return cast(string) scratch[0..<n];
+}
+
+zps_preflight_json_doc :: (
+    led: CtZealotLedger,
+    raw_json: string,
+    stats_io: [] ZpsSourceStats,
+    jv_out: [] Jv,
+    jv_nodes: [] JvNode,
+    lf_scratch: [] u8
+) -> ZpsPackStatus #effects(all) {
+    if raw_json.count < 2 {
+        return ZpsPackStatus.bad_args;
+    }
+    stats_io[0].documents_scanned += 1;
+    if raw_json.count > lf_scratch.count {
+        return ZpsPackStatus.capacity;
+    }
+    for i: 0..<raw_json.count { lf_scratch[i] = raw_json[i]; }
+    if zps_secret_scrub_scan(lf_scratch[0..<raw_json.count]).match_count > 0 {
+        stats_io[0].quarantined_secret_docs += 1;
+        return ZpsPackStatus.secret_quarantined;
+    }
+    _ = jv_parse(jv_out, raw_json, jv_nodes);
+    if jv_kind(jv_out[0], 0) != JV_OBJECT {
+        return ZpsPackStatus.invalid_json;
+    }
+    repo_buf: [128] u8;
+    com_buf:  [64] u8;
+    repo_s := zps_jv_field_str(jv_out[0], 0, "repo", repo_buf[..]);
+    com_s  := zps_jv_field_str(jv_out[0], 0, "commit", com_buf[..]);
+    no_anc: [1] string;
+    aud := ct_zealot_check_candidate(led, repo_s, com_s, no_anc[0..<0], raw_json);
+    if aud.verdict != CtZealotVerdict.Clean {
+        stats_io[0].quarantined_exposure_docs += 1;
+        return ZpsPackStatus.exposure_quarantined;
+    }
+    return ZpsPackStatus.ok;
+}
+
+// Ingest one `ATIF-v2.0` multi-turn coding trajectory JSON bundle into framed tokens (`allow_special = false`).
+zps_ingest_atif_json :: (
+    led: CtZealotLedger,
+    rules: [] const ZbpeRule,
+    tok_lens: [] const u8,
+    raw_json: string,
+    stats_in: ZpsSourceStats,
+    jv_nodes: [] JvNode,
+    str_scratch: [] u8,
+    lf_scratch: [] u8,
+    ids_scratch: [] s32,
+    out_toks: [] u16,
+    out_tags: [] u16,
+    out_ulens: [] u8
+) -> ZpsIngestResult #export_c #effects(all) {
+    st := [1] ZpsSourceStats.[stats_in];
+    if tok_lens.count < ZBPE_SPECIAL_BASE || str_scratch.count < 64 || out_toks.count < 16 ||
+       out_tags.count != out_toks.count || out_ulens.count != out_toks.count {
+        return ZpsIngestResult.{ status = ZpsPackStatus.bad_args, stats = st[0] };
+    }
+    d: [1] Jv;
+    pf := zps_preflight_json_doc(led, raw_json, st[..], d[..], jv_nodes, lf_scratch);
+    if pf != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = pf, stats = st[0] };
+    }
+    if zps_jv_field_str(d[0], 0, "schema_version", str_scratch) != "ATIF-v2.0" {
+        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    }
+    turns_nd := jv_get(d[0], 0, "turns");
+    n_turns := jv_len(d[0], turns_nd);
+    if jv_kind(d[0], turns_nd) != JV_ARRAY || n_turns < 1 {
+        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    }
+    goal_s := zps_jv_field_str(d[0], 0, "goal", str_scratch);
+    if goal_s.count == 0 {
+        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    }
+
+    w := [1] ZpsWriter.[ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok }];
+    zps_w_special(w[..], ZBPE_ID_CLS, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_GOAL, goal_s, 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_CWD, zps_jv_field_str(d[0], 0, "cwd", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+
+    for ti: 0..<n_turns {
+        t_obj := jv_at(d[0], turns_nd, ti);
+        if jv_kind(d[0], t_obj) != JV_OBJECT {
+            return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+        }
+        ec_check := zps_jv_field_str(d[0], t_obj, "exit_code", str_scratch);
+        if ec_check.count == 0 {
+            return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+        }
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TURN,      zps_jv_field_str(d[0], t_obj, "turn", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_BUDGET,    zps_jv_field_str(d[0], t_obj, "budget", str_scratch),    0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_USER,      zps_jv_field_str(d[0], t_obj, "user", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_FILE,      zps_jv_field_str(d[0], t_obj, "file", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_special(w[..], ZBPE_ID_MODEL, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TOOL_CALL, zps_jv_field_str(d[0], t_obj, "tool_call", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], t_obj, "diff", str_scratch),      0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_TOOL_OUT,  zps_jv_field_str(d[0], t_obj, "tool_out", str_scratch),  0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_EXIT_CODE, zps_jv_field_str(d[0], t_obj, "exit_code", str_scratch), 1, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+        zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], t_obj, "diag", str_scratch),      2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    }
+
+    zps_w_special(w[..], ZBPE_ID_SEP, out_toks, out_tags, out_ulens);
+    if w[0].status != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = w[0].status, stats = st[0] };
+    }
+    st[0].documents_accepted += 1;
+    return ZpsIngestResult.{ status = ZpsPackStatus.ok, tokens_written = w[0].pos, stats = st[0] };
+}
+
+// Ingest one `coax mutate` counterfactual mutant-diff + diagnostic repair triple (or verifier hard-negative diff).
+zps_ingest_mutate_json :: (
+    led: CtZealotLedger,
+    rules: [] const ZbpeRule,
+    tok_lens: [] const u8,
+    raw_json: string,
+    stats_in: ZpsSourceStats,
+    jv_nodes: [] JvNode,
+    str_scratch: [] u8,
+    lf_scratch: [] u8,
+    ids_scratch: [] s32,
+    out_toks: [] u16,
+    out_tags: [] u16,
+    out_ulens: [] u8
+) -> ZpsIngestResult #export_c #effects(all) {
+    st := [1] ZpsSourceStats.[stats_in];
+    if tok_lens.count < ZBPE_SPECIAL_BASE || str_scratch.count < 64 || out_toks.count < 16 ||
+       out_tags.count != out_toks.count || out_ulens.count != out_toks.count {
+        return ZpsIngestResult.{ status = ZpsPackStatus.bad_args, stats = st[0] };
+    }
+    d: [1] Jv;
+    pf := zps_preflight_json_doc(led, raw_json, st[..], d[..], jv_nodes, lf_scratch);
+    if pf != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = pf, stats = st[0] };
+    }
+    sch := zps_jv_field_str(d[0], 0, "schema", str_scratch);
+    if sch != "psionic.coax-mutate-triple.v1" && sch != "psionic.verifier-hardneg-diff.v1" {
+        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    }
+    if zps_jv_field_str(d[0], 0, "file", str_scratch).count == 0 ||
+       zps_jv_field_str(d[0], 0, "mutant_diff", str_scratch).count == 0 ||
+       zps_jv_field_str(d[0], 0, "exit_code", str_scratch).count == 0 ||
+       zps_jv_field_str(d[0], 0, "diagnostic", str_scratch).count == 0 {
+        return ZpsIngestResult.{ status = ZpsPackStatus.invalid_json, stats = st[0] };
+    }
+
+    w := [1] ZpsWriter.[ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok }];
+    zps_w_special(w[..], ZBPE_ID_CLS, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_FILE,      zps_jv_field_str(d[0], 0, "file", str_scratch),        0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], 0, "mutant_diff", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_EXIT_CODE, zps_jv_field_str(d[0], 0, "exit_code", str_scratch),   1, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], 0, "diagnostic", str_scratch),  2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_special(w[..], ZBPE_ID_MODEL, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIFF,      zps_jv_field_str(d[0], 0, "repair_diff", str_scratch), 0, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_field(w[..], rules, tok_lens, ZBPE_ID_DIAG,      zps_jv_field_str(d[0], 0, "verify_diag", str_scratch), 2, lf_scratch, ids_scratch, out_toks, out_tags, out_ulens);
+    zps_w_special(w[..], ZBPE_ID_SEP, out_toks, out_tags, out_ulens);
+    if w[0].status != ZpsPackStatus.ok {
+        return ZpsIngestResult.{ status = w[0].status, stats = st[0] };
+    }
+    st[0].documents_accepted += 1;
+    return ZpsIngestResult.{ status = ZpsPackStatus.ok, tokens_written = w[0].pos, stats = st[0] };
+}
+
+zps_put_u16_le :: (out: [] u8, at: int, v: u16) #effects(all) {
+    out[at]     = cast(u8) (v & 255);
+    out[at + 1] = cast(u8) (v >> 8);
+}
+
+zps_put_u32_le :: (out: [] u8, at: int, v: int) #effects(all) {
+    u := cast(u32) v;
+    out[at]     = cast(u8) (u & 255);
+    out[at + 1] = cast(u8) ((u >> 8) & 255);
+    out[at + 2] = cast(u8) ((u >> 16) & 255);
+    out[at + 3] = cast(u8) (u >> 24);
+}
+
+zps_put_u64_le :: (out: [] u8, at: int, v: u64) #effects(all) {
+    zps_put_u32_le(out, at, cast(int) (v & 0xffffffff));
+    zps_put_u32_le(out, at + 4, cast(int) (v >> 32));
+}
+
+// Pack verified `(toks, docs, rpos, tags, ulens)` stream into `ZBIN0001` + 32-byte `ZbinBinMeta`
+// ONLY when `zps_verify_zero_leak_receipt(stats)` AND `ct_zealot_sign_receipt` BOTH succeed!
+zps_pack_zbin_with_zlr1 :: (
+    led: CtZealotLedger,
+    stats: ZpsSourceStats,
+    seq_len: int,
+    stage: int,
+    category_id: int,
+    toks: [] const u16,
+    docs: [] const u16,
+    rpos: [] const u16,
+    tags: [] const u16,
+    ulens: [] const u8,
+    out_zbin: [] u8,
+    out_zlr1_hex: [] u8
+) -> int #export_c #effects(all) {
+    if !zps_verify_zero_leak_receipt(stats) { return -1; }
+    if seq_len < 64 || (seq_len % 64) != 0 || stage < 1 || stage > 2 || category_id < 0 { return -1; } // mutant: equivalent (65 % 64 != 0 is also rejected)
+    n := toks.count;
+    if n < 8 || docs.count != n || rpos.count != n || tags.count != n || ulens.count != n || out_zlr1_hex.count < 64 {
+        return -1;
+    }
+    rejected_tot := stats.quarantined_secret_docs + stats.quarantined_exposure_docs;
+    if !ct_zealot_sign_receipt(led, stats.documents_scanned, rejected_tot, stats.leaked_documents, out_zlr1_hex[0..<64]) {
+        return -1;
+    }
+
+    num_bins := (n + seq_len - 1) / seq_len;
+    total_bytes := 112 + num_bins * seq_len * 8 + num_bins * 32;
+    if total_bytes > out_zbin.count { return -1; }
+
+    magic := "ZBIN0001";
+    for i: 0..<8 { out_zbin[i] = magic[i]; }
+    zps_put_u32_le(out_zbin, 8, seq_len);
+    zps_put_u32_le(out_zbin, 12, num_bins);
+    zps_put_u64_le(out_zbin, 16, cast(u64) n);
+    zps_put_u64_le(out_zbin, 24, cast(u64) stats.documents_scanned);
+    zps_put_u64_le(out_zbin, 32, cast(u64) rejected_tot);
+    zps_put_u32_le(out_zbin, 40, stage);
+    zps_put_u32_le(out_zbin, 44, stats.crlf_remaining);
+    for i: 0..<64 { out_zbin[48 + i] = out_zlr1_hex[i]; }
+
+    meta_base := 112 + num_bins * seq_len * 8;
+    for b: 0..<num_bins {
+        row_off := 112 + b * seq_len * 8;
+        u_bytes := 0;
+        c_toks  := 0;
+        for s: 0..<seq_len {
+            idx := b * seq_len + s;
+            tk: u16 = cast(u16) ZBPE_ID_PAD;
+            dc: u16 = 0;
+            rp: u16 = 0;
+            tg: u16 = 0;
+            if idx < n {
+                tk = toks[idx];
+                dc = docs[idx];
+                rp = rpos[idx];
+                tg = tags[idx];
+                if cast(int) tk < ZBPE_SPECIAL_BASE {
+                    u_bytes += cast(int) ulens[idx];
+                    c_toks  += 1;
+                }
+            }
+            zps_put_u16_le(out_zbin, row_off + s * 2, tk);
+            zps_put_u16_le(out_zbin, row_off + (seq_len + s) * 2, dc);
+            zps_put_u16_le(out_zbin, row_off + (2 * seq_len + s) * 2, rp);
+            zps_put_u16_le(out_zbin, row_off + (3 * seq_len + s) * 2, tg);
+        }
+        if u_bytes < 1 { u_bytes = 1; } // mutant: equivalent (when u_bytes == 1, assigning 1 is a no-op)
+        m_off := meta_base + b * 32;
+        zps_put_u32_le(out_zbin, m_off,      u_bytes);
+        zps_put_u32_le(out_zbin, m_off + 4,  b % 4);
+        zps_put_u32_le(out_zbin, m_off + 8,  category_id);
+        zps_put_u32_le(out_zbin, m_off + 12, c_toks);
+        zps_put_u64_le(out_zbin, m_off + 16, 1);
+        zps_put_u64_le(out_zbin, m_off + 24, 1);
+    }
+    return total_bytes;
+}
+
+zps_emit_source_receipt_json :: (
+    source_name: string,
+    stats: ZpsSourceStats,
+    num_bins: int,
+    seq_len: int,
+    zlr1_hex: [] const u8,
+    out_json: [] u8
+) -> int #export_c #effects(all) {
+    if source_name.count < 1 || num_bins < 1 || seq_len < 64 || zlr1_hex.count < 64 || !zps_verify_zero_leak_receipt(stats) {
+        return -1;
+    }
+    j: [1] Jo;
+    jo_start(j[..], out_json);
+    jo_obj(j[..]);
+    jo_key(j[..], "schemaVersion"); jo_str(j[..], "psionic.zealot-source-zlr1-receipt.v1");
+    jo_key(j[..], "sourceName"); jo_str(j[..], source_name);
+    jo_key(j[..], "seqLen"); jo_int(j[..], seq_len);
+    jo_key(j[..], "numBins"); jo_int(j[..], num_bins);
+    jo_key(j[..], "documentsScanned"); jo_int(j[..], stats.documents_scanned);
+    jo_key(j[..], "documentsAccepted"); jo_int(j[..], stats.documents_accepted);
+    jo_key(j[..], "quarantinedSecretDocs"); jo_int(j[..], stats.quarantined_secret_docs);
+    jo_key(j[..], "quarantinedExposureDocs"); jo_int(j[..], stats.quarantined_exposure_docs);
+    jo_key(j[..], "leakedDocuments"); jo_int(j[..], stats.leaked_documents);
+    jo_key(j[..], "specialTokenLeaks"); jo_int(j[..], stats.special_token_leaks);
+    jo_key(j[..], "secretScrubHits"); jo_int(j[..], stats.secret_scrub_hits);
+    jo_key(j[..], "crlfRemaining"); jo_int(j[..], stats.crlf_remaining);
+    jo_key(j[..], "zlr1ReceiptSha256"); jo_str(j[..], cast(string) zlr1_hex[0..<64]);
+    jo_end(j[..]);
+    if j[0].bad { return -1; }
+    return j[0].n;
+}
+
+zps_scan_str :: (s: string) -> ZpsSecretSummary #effects(all) {
+    b: [256] u8;
+    for i: 0..<s.count { b[i] = s[i]; }
+    return zps_secret_scrub_scan(b[0..<s.count]);
+}
+
+#forall "secret-scrub character classifiers and mode dispatch match exact ASCII byte sets across 0..255" code: 0..<256 {
+    c := cast(u8) code;
+    low := code >= 97 && code <= 122;
+    up := code >= 65 && code <= 90;
+    dig := code >= 48 && code <= 57;
+    alnum := low || up || dig;
+    word := alnum || code == 95;
+    slug := word || code == 45;
+    oa := slug || code == 46;
+    bearer := oa || code == 126 || code == 43 || code == 47;
+
+    #assert zps_is_lower_num(c) == (low || dig);
+    #assert zps_is_upper_alnum(c) == (up || dig);
+    #assert zps_is_alnum(c) == alnum;
+    #assert zps_is_word(c) == word;
+    #assert zps_is_slug(c) == slug;
+    #assert zps_is_oa_tok(c) == oa;
+    #assert zps_is_bearer_tok(c) == bearer;
+
+    #assert zps_mode_accepts(c, ZpsTokMode.alnum) == alnum;
+    #assert zps_mode_accepts(c, ZpsTokMode.word) == word;
+    #assert zps_mode_accepts(c, ZpsTokMode.slug) == slug;
+    #assert zps_mode_accepts(c, ZpsTokMode.oa) == oa;
+    #assert zps_mode_accepts(c, ZpsTokMode.lower_num) == (low || dig);
+    #assert zps_mode_accepts(c, ZpsTokMode.slack) == (alnum || code == 45);
+    #assert zps_mode_accepts(c, ZpsTokMode.bearer) == bearer;
+}
+
+#test "secret-scrub 11-kind thresholds, PEM, OpenAgents, sk-, AWS, GitHub, Google, Slack, Bearer, GitLab, Crypto, and JWT" {
+    s := "abc!def";
+    b: [7] u8;
+    for i: 0..<7 { b[i] = s[i]; }
+    #assert zps_starts_with(b[0..<3], "abc");
+    #assert !zps_starts_with(b[0..<2], "abc");
+    #assert !zps_starts_with(b[..], "xbc");
+    #assert !zps_starts_with(b[..], "abx");
+    #assert zps_scan_run(b[..], 3, ZpsTokMode.alnum) == 3;
+    #assert zps_scan_run(b[..], 4, ZpsTokMode.alnum) == 7;
+
+    r_min := zps_scan_str("-----BEGIN PRIVATE KEY-----");
+    #assert r_min.match_count == 1 && r_min.first_kind == ZPS_SECRET_PEM_PRIVATE_KEY && r_min.first_offset == 0 && r_min.first_length == 27;
+    r_rsa := zps_scan_str("x -----BEGIN RSA2048 PRIVATE KEY----- y");
+    #assert r_rsa.match_count == 1 && r_rsa.first_kind == ZPS_SECRET_PEM_PRIVATE_KEY && r_rsa.first_offset == 2 && r_rsa.first_length == 35;
+    #assert zps_scan_str("-----BEGIN !PRIVATE KEY-----").match_count == 0;
+    #assert zps_scan_str("-----BEGIN PUBLIC KEY-----").match_count == 0;
+    #assert zps_scan_str("-----BEGIN PRIVATE KEY----").match_count == 0;
+    #assert zps_scan_str("-----BEGIN rsa PRIVATE KEY-----").match_count == 0;
+    #assert zps_scan_str("-----BEGIN KEY-----").match_count == 0;
+    #assert zps_scan_str("-----BEGIN PRIVATE KEY").match_count == 0;
+
+    clean := "Check task-1, disk-space, ask-user, mask-id, my-sk-01234567890123456789, x_oa_pat_12345678901234, Bearer [REDACTED_BEARER], Bearer short_tok";
+    r_clean := zps_scan_str(clean);
+    #assert r_clean.match_count == 0 && r_clean.first_kind == ZPS_SECRET_NONE && r_clean.first_offset == -1 && r_clean.first_length == 0;
+
+    #assert zps_scan_str("oa_pat_12345678").match_count == 0;
+    #assert zps_scan_str("oa_!1234567890123456").match_count == 0;
+    r_oa := zps_scan_str("oa_at_1234.56789~");
+    #assert r_oa.first_kind == ZPS_SECRET_OPENAGENTS && r_oa.first_length == 16;
+    #assert zps_scan_str("-oa_pat_123456789").match_count == 0;
+    #assert zps_scan_str("oak_k1.123456").match_count == 0;
+    #assert zps_scan_str("oak_!1234567890123").match_count == 0;
+    r_oak := zps_scan_str("oak_k1.1234567~");
+    #assert r_oak.first_kind == ZPS_SECRET_OPENAGENTS && r_oak.first_length == 14;
+    #assert zps_scan_str("smct_12345678901").match_count == 0;
+    #assert zps_scan_str("smct_12345.6789012").match_count == 0;
+    #assert zps_scan_str("smct_!1234567890123").match_count == 0;
+    #assert zps_scan_str("smct_1234-5678901").first_kind == ZPS_SECRET_OPENAGENTS;
+
+    #assert zps_scan_str("sk-0123456789012345678").match_count == 0;
+    #assert zps_scan_str("sk-0123456789.123456789").match_count == 0;
+    #assert zps_scan_str("sk-!01234567890123456789").match_count == 0;
+    r_sk := zps_scan_str("k:sk-01234-67890123456789!");
+    #assert r_sk.match_count == 1 && r_sk.first_kind == ZPS_SECRET_PROVIDER_SK && r_sk.first_offset == 2 && r_sk.first_length == 23;
+    #assert zps_scan_str("-sk-01234567890123456789").match_count == 0;
+
+    #assert zps_scan_str("AKIA123456789012345").match_count == 0;
+    #assert zps_scan_str("AKIA12345678901234567").match_count == 0;
+    #assert zps_scan_str("AKIAa234567890123456").match_count == 0;
+    #assert zps_scan_str("AKIA123456789012345a").match_count == 0;
+    #assert zps_scan_str("xAKIA1234567890123456").match_count == 0;
+    #assert zps_scan_str("-AKIA1234567890123456").first_kind == ZPS_SECRET_AWS;
+    r_asia := zps_scan_str("id=ASIA0123456789ABCDEF,ok");
+    #assert r_asia.match_count == 1 && r_asia.first_kind == ZPS_SECRET_AWS && r_asia.first_offset == 3 && r_asia.first_length == 20;
+
+    #assert zps_scan_str("xxp_12345678901234567890").match_count == 0;
+    #assert zps_scan_str("ghp-12345678901234567890").match_count == 0;
+    #assert zps_scan_str("ghp_!12345678901234567890").match_count == 0;
+    #assert zps_scan_str("ghp_1234567890_1234567890").match_count == 0;
+    #assert zps_scan_str("ghp_1234567890123456789").match_count == 0;
+    #assert zps_scan_str("ghp_12345678901234567890_end").first_length == 24;
+    #assert zps_scan_str("gho_12345678901234567890").first_kind == ZPS_SECRET_GITHUB;
+    #assert zps_scan_str("ghu_12345678901234567890").first_kind == ZPS_SECRET_GITHUB;
+    #assert zps_scan_str("ghs_12345678901234567890").first_kind == ZPS_SECRET_GITHUB;
+    #assert zps_scan_str("ghr_12345678901234567890").first_kind == ZPS_SECRET_GITHUB;
+    #assert zps_scan_str("ghz_12345678901234567890").match_count == 0;
+    #assert zps_scan_str("xghp_12345678901234567890").match_count == 0;
+    #assert zps_scan_str("github_pat_!12345678901234567890").match_count == 0;
+    #assert zps_scan_str("github_pat_1234567890-1234567890").match_count == 0;
+    #assert zps_scan_str("github_pat_1234567890123456789").match_count == 0;
+    #assert zps_scan_str("github_pat_1234567890123456789_").first_kind == ZPS_SECRET_GITHUB;
+
+    #assert zps_scan_str("AIza!123456789012345678901234567890").match_count == 0;
+    #assert zps_scan_str("AIza1234567890.12345678901234567890").match_count == 0;
+    #assert zps_scan_str("AIza12345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("AIza1234567890-2345678901234567890").first_kind == ZPS_SECRET_GOOGLE;
+    #assert zps_scan_str("xAIza123456789012345678901234567890").match_count == 0;
+
+    #assert zps_scan_str("xxxb-1234567890").match_count == 0;
+    #assert zps_scan_str("xoxb!1234567890").match_count == 0;
+    #assert zps_scan_str("xoxb-!1234567890").match_count == 0;
+    #assert zps_scan_str("xoxb-1234_67890").match_count == 0;
+    #assert zps_scan_str("xoxb-1234.67890").match_count == 0;
+    #assert zps_scan_str("xoxb-123456789").match_count == 0;
+    #assert zps_scan_str("xoxb-1234-67890").first_kind == ZPS_SECRET_SLACK;
+    #assert zps_scan_str("xoxp-1234567890").first_kind == ZPS_SECRET_SLACK;
+    #assert zps_scan_str("xoxa-1234567890").first_kind == ZPS_SECRET_SLACK;
+    #assert zps_scan_str("xoxr-1234567890").first_kind == ZPS_SECRET_SLACK;
+    #assert zps_scan_str("xoxs-1234567890").first_kind == ZPS_SECRET_SLACK;
+    #assert zps_scan_str("xoxz-1234567890").match_count == 0;
+    #assert zps_scan_str("axoxb-1234567890").match_count == 0;
+
+    #assert zps_scan_str("Bearer").match_count == 0;
+    #assert zps_scan_str("Bearer ").match_count == 0;
+    #assert zps_scan_str("Bearer 1234567890123456789").match_count == 0;
+    #assert zps_scan_str("Bearer12345678901234567890").match_count == 0;
+    #assert zps_scan_str("xBearer 12345678901234567890").match_count == 0;
+    r_br1 := zps_scan_str("Bearer 1234567890~+/4567890=");
+    #assert r_br1.match_count == 1 && r_br1.first_kind == ZPS_SECRET_BEARER && r_br1.first_length == 28;
+    r_br2 := zps_scan_str("bearer\t12345678901234567890==");
+    #assert r_br2.match_count == 1 && r_br2.first_kind == ZPS_SECRET_BEARER && r_br2.first_length == 29;
+
+    #assert zps_scan_str("glpat-!1234567890123456").match_count == 0;
+    #assert zps_scan_str("glpat-12345678.90123456").match_count == 0;
+    #assert zps_scan_str("glpat-123456789012345").match_count == 0;
+    #assert zps_scan_str("glpat-12345678-0123456").first_kind == ZPS_SECRET_GITLAB;
+    #assert zps_scan_str("xglpat-1234567890123456").match_count == 0;
+
+    #assert zps_scan_str("nsec1!01234567890123456789012345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("nsec10123456789A123456789012345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("nsec10123456789-123456789012345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("nsec10123456789012345678901234567890123456789012345678").match_count == 0;
+    #assert zps_scan_str("nsec101234567890123456789012345678901234567890123456789").first_kind == ZPS_SECRET_CRYPTO_KEY;
+    #assert zps_scan_str("xnsec101234567890123456789012345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("xprv!123456789012345678901234567890123456789012345678901234567890").match_count == 0;
+    #assert zps_scan_str("xprv1234567890_12345678901234567890123456789012345678901234567890").match_count == 0;
+    #assert zps_scan_str("xprv12345678901234567890123456789012345678901234567890123456789").match_count == 0;
+    #assert zps_scan_str("xprv123456789012345678901234567890123456789012345678901234567890").first_kind == ZPS_SECRET_CRYPTO_KEY;
+
+    #assert zps_scan_str("eyJ!1234567890.eyJ1234567890.1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ!1234567890.1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ1234567890.!1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ123456789.eyJ1234567890.1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ123456789.1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ1234567890.123456789").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.abc1234567890.1234567890").match_count == 0;
+    #assert zps_scan_str("eyJ1234567890.eyJ1234567890_1234567890").match_count == 0;
+    #assert zps_scan_str("-eyJ1234567890.eyJ1234567890.1234567890").match_count == 0;
+    r_jwt := zps_scan_str("eyJ12345678-0.eyJ12345678_0.12345678-0.tail");
+    #assert r_jwt.match_count == 1 && r_jwt.first_kind == ZPS_SECRET_JWT && r_jwt.first_length == 38;
+
+    multi := "k1=AKIA1234567890123456 k2=ghp_12345678901234567890 k3=xoxb-1234567890";
+    #assert zps_scan_str(multi).match_count == 3;
+}
+
+#test "ATIF-v2.0 and coax mutate ingestion enforce secret-scrub, ExposureLedger, allow_special=false, ZBIN0001, and ZLR1 0-leak receipt" #steps 80000000 {
+    // 0. Exact little-endian byte writer assertions across all 2/4/8 byte positions:
+    ebuf: [16] u8;
+    zps_put_u16_le(ebuf[..], 2, 0xFEDC);
+    #assert ebuf[2] == 0xDC && ebuf[3] == 0xFE;
+    zps_put_u32_le(ebuf[..], 4, 0x76543210);
+    #assert ebuf[4] == 0x10 && ebuf[5] == 0x32 && ebuf[6] == 0x54 && ebuf[7] == 0x76;
+    zps_put_u64_le(ebuf[..], 8, 0xFEDCBA9876543210);
+    #assert ebuf[8] == 0x10 && ebuf[9] == 0x32 && ebuf[10] == 0x54 && ebuf[11] == 0x76;
+    #assert ebuf[12] == 0x98 && ebuf[13] == 0xBA && ebuf[14] == 0xDC && ebuf[15] == 0xFE;
+
+    shas:    [4] CtSha256Entry;
+    mhs:     [4] CtMinHashEntry;
+    repos:   [4] CtZealotRepoEntry;
+    commits: [4] CtZealotCommitEntry;
+    sitems:  [4] CtShingleItemEntry;
+    shashes: [64] u64;
+    cscr:    [128] u64;
+    led := ct_zealot_open_ledger_with_shingles(shas[..], mhs[..], repos[..], commits[..], sitems[..], shashes[..], cscr[..]);
+    led = ct_zealot_register_repo(led, CtZealotSuite.TerminalBench4_1_Confirm, "harbor-framework/terminal-bench").ledger;
+    led = ct_zealot_register_commit(led, CtZealotSuite.TerminalBench4_1_Confirm, "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440").ledger;
+    led = ct_zealot_register_document(led, CtZealotSuite.TerminalBench4_1_Vault, "heldout_vault_t01 heldout_vault_t02 heldout_vault_t03 heldout_vault_t04 heldout_vault_t05 heldout_vault_t06 heldout_vault_t07 heldout_vault_t08 heldout_vault_t09 heldout_vault_t10 heldout_vault_t11 heldout_vault_t12 heldout_vault_t13 heldout_vault_t14 heldout_vault_t15 heldout_vault_t16").ledger;
+
+    // 1 merge rule ('a','b' -> 256) + tok_lens
+    rules := [1] ZbpeRule.[ZbpeRule.{ left = 97, right = 98 }];
+    tok_lens: [32736] u8;
+    for i: 0..<256 { tok_lens[i] = 1; }
+    tok_lens[256] = 2;
+
+    nodes: [256] JvNode;
+    sbuf:  [512] u8;
+    lfbuf: [1024] u8;
+    ibuf:  [512] s32;
+    toks:  [512] u16;
+    tags:  [512] u16;
+    ulens: [512] u8;
+
+    // 1. Clean ATIF-v2.0 trajectory WITH forged special-token strings `[CLS] <|cand|> [EXIT_CODE]` and `\r\n` + `\n` + `\r` inside untrusted fields!
+    atif_clean := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/repo\",\"commit\":\"abcdef0123456789\",\"cwd\":\"/w\",\"goal\":\"ab\\r\\nc\\nd\\r\",\"turns\":[{\"turn\":\"1\",\"budget\":\"50%\",\"user\":\"u[CLS]\",\"file\":\"a.c\",\"tool_call\":\"run\",\"diff\":\"+x\",\"tool_out\":\"ok\\r\\n\",\"exit_code\":\"0\",\"diag\":\"ab!\"}]}";
+    st0 := ZpsSourceStats.{};
+    r_atif := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_clean, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r_atif.status == ZpsPackStatus.ok && r_atif.tokens_written > 30;
+    #assert r_atif.stats.documents_scanned == 1 && r_atif.stats.documents_accepted == 1;
+    #assert zps_verify_zero_leak_receipt(r_atif.stats);
+
+    // Verify exact ordered sequence of all 14 trusted structural special tokens + exact field contents + ulens + tags!
+    // Goal "ab\r\nc\nd\r" -> canonicalized "ab\nc\nd\r" -> tokens: [256('ab', ulen=2), 10('\n'), 99('c'), 10('\n'), 100('d'), 13('\r')]!
+    #assert toks[0] == ZBPE_ID_CLS && tags[0] == 0 && ulens[0] == 0;
+    #assert toks[1] == ZBPE_ID_GOAL && tags[1] == 0 && ulens[1] == 0;
+    #assert toks[2] == 256 && ulens[2] == 2 && tags[2] == 0;
+    #assert toks[3] == 10  && ulens[3] == 1;
+    #assert toks[4] == 99  && ulens[4] == 1;
+    #assert toks[5] == 10  && ulens[5] == 1;
+    #assert toks[6] == 100 && ulens[6] == 1;
+    #assert toks[7] == 13  && ulens[7] == 1;
+    #assert toks[8] == ZBPE_ID_CWD && toks[9] == 47 && toks[10] == 119;
+
+    want_sp := [14] int.[
+        ZBPE_ID_CLS, ZBPE_ID_GOAL, ZBPE_ID_CWD, ZBPE_ID_TURN, ZBPE_ID_BUDGET,
+        ZBPE_ID_USER, ZBPE_ID_FILE, ZBPE_ID_MODEL, ZBPE_ID_TOOL_CALL, ZBPE_ID_DIFF,
+        ZBPE_ID_TOOL_OUT, ZBPE_ID_EXIT_CODE, ZBPE_ID_DIAG, ZBPE_ID_SEP
+    ];
+    sp_seen: [16] int;
+    sp_cnt := 0;
+    cur_sec := 0;
+    ec_tag_cnt := 0;
+    dg_tag_cnt := 0;
+    for k: 0..<r_atif.tokens_written {
+        tk_i := cast(int) toks[k];
+        if tk_i >= ZBPE_SPECIAL_BASE {
+            sp_seen[sp_cnt] = tk_i;
+            sp_cnt += 1;
+            cur_sec = tk_i;
+            #assert tags[k] == 0 && ulens[k] == 0;
+        } else {
+            #assert ulens[k] == tok_lens[tk_i];
+            if cur_sec == ZBPE_ID_EXIT_CODE {
+                #assert tags[k] == 1;
+                ec_tag_cnt += 1;
+            } else if cur_sec == ZBPE_ID_DIAG {
+                #assert tags[k] == 2;
+                dg_tag_cnt += 1;
+            } else {
+                #assert tags[k] == 0;
+            }
+        }
+    }
+    #assert sp_cnt == 14 && ec_tag_cnt == 1 && dg_tag_cnt == 2;
+    for si: 0..<14 { #assert sp_seen[si] == want_sp[si]; }
+
+    // 2. Secret-bearing ATIF trajectory (`sk-...` leaked key) -> quarantined fail-closed!
+    atif_sec := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/repo\",\"goal\":\"fix\",\"turns\":[{\"turn\":\"1\",\"tool_out\":\"key=sk-01234567890123456789012\",\"exit_code\":\"0\"}]}";
+    r_sec := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_sec, r_atif.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r_sec.status == ZpsPackStatus.secret_quarantined && r_sec.stats.quarantined_secret_docs == 1 && r_sec.stats.documents_scanned == 2 && r_sec.stats.documents_accepted == 1;
+
+    // 3. ExposureLedger-contaminated ATIF trajectory (`harbor-framework/terminal-bench`) -> quarantined fail-closed!
+    atif_exp := "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"harbor-framework/terminal-bench\",\"goal\":\"fix\",\"turns\":[{\"turn\":\"1\",\"exit_code\":\"0\"}]}";
+    r_exp := zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_exp, r_sec.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert r_exp.status == ZpsPackStatus.exposure_quarantined && r_exp.stats.quarantined_exposure_docs == 1 && r_exp.stats.documents_scanned == 3 && r_exp.stats.documents_accepted == 1;
+
+    // 4. Clean `coax mutate` counterfactual repair triple + verifier hard-negative diff!
+    mut_clean := "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"repo\":\"permissive/coax\",\"file\":\"ab.c\",\"mutant_diff\":\"-x\",\"exit_code\":\"1\",\"diagnostic\":\"err\",\"repair_diff\":\"+y\",\"verify_diag\":\"ok\"}";
+    toks2: [512] u16; tags2: [512] u16; ulens2: [512] u8;
+    r_mut := zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_clean, r_exp.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks2[..], tags2[..], ulens2[..]);
+    #assert r_mut.status == ZpsPackStatus.ok && r_mut.tokens_written == 22 && r_mut.stats.documents_accepted == 2 && r_mut.stats.documents_scanned == 4;
+
+    want_msp := [9] int.[
+        ZBPE_ID_CLS, ZBPE_ID_FILE, ZBPE_ID_DIFF, ZBPE_ID_EXIT_CODE, ZBPE_ID_DIAG,
+        ZBPE_ID_MODEL, ZBPE_ID_DIFF, ZBPE_ID_DIAG, ZBPE_ID_SEP
+    ];
+    msp_seen: [12] int;
+    msp_cnt := 0;
+    m_sec := 0;
+    for k: 0..<r_mut.tokens_written {
+        tk_i := cast(int) toks2[k];
+        if tk_i >= ZBPE_SPECIAL_BASE {
+            msp_seen[msp_cnt] = tk_i;
+            msp_cnt += 1;
+            m_sec = tk_i;
+            #assert tags2[k] == 0 && ulens2[k] == 0;
+        } else {
+            #assert ulens2[k] == tok_lens[tk_i];
+            if m_sec == ZBPE_ID_EXIT_CODE { #assert tags2[k] == 1; }
+            else if m_sec == ZBPE_ID_DIAG { #assert tags2[k] == 2; }
+            else { #assert tags2[k] == 0; }
+        }
+    }
+    #assert msp_cnt == 9;
+    for mi: 0..<9 { #assert msp_seen[mi] == want_msp[mi]; }
+    // Verify distinct field payloads in `mut_clean`: file="ab.c" (`toks2[2]==256`), mutant_diff="-x" (`'-'=45`), repair_diff="+y" (`'+'=43`)!
+    #assert toks2[2] == 256 && toks2[6] == 45 && toks2[16] == 43;
+
+    hneg_clean := "{\"schema\":\"psionic.verifier-hardneg-diff.v1\",\"repo\":\"permissive/coax\",\"file\":\"g.c\",\"mutant_diff\":\"-f\",\"exit_code\":\"1\",\"diagnostic\":\"hn\",\"repair_diff\":\"\",\"verify_diag\":\"\"}";
+    r_hn := zps_ingest_mutate_json(led, rules[..], tok_lens[..], hneg_clean, r_mut.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks2[..], tags2[..], ulens2[..]);
+    #assert r_hn.status == ZpsPackStatus.ok && r_hn.stats.documents_accepted == 3 && r_hn.stats.documents_scanned == 5;
+
+    // Secret & Exposure rejections on `zps_ingest_mutate_json` (verifying stat increments too)!
+    mut_sec := "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"a.coax\",\"mutant_diff\":\"AKIA0123456789ABCDEF\",\"exit_code\":\"1\",\"diagnostic\":\"d\"}";
+    rm_sec := zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_sec, r_hn.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks2[..], tags2[..], ulens2[..]);
+    #assert rm_sec.status == ZpsPackStatus.secret_quarantined && rm_sec.stats.quarantined_secret_docs == 2 && rm_sec.stats.documents_scanned == 6;
+    mut_exp := "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"commit\":\"4070d6cef56a7d20cb5dc98d5e10ada88a6b9440\",\"file\":\"a.coax\",\"mutant_diff\":\"x\",\"exit_code\":\"1\",\"diagnostic\":\"d\"}";
+    rm_exp := zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_exp, rm_sec.stats, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks2[..], tags2[..], ulens2[..]);
+    #assert rm_exp.status == ZpsPackStatus.exposure_quarantined && rm_exp.stats.quarantined_exposure_docs == 2 && rm_exp.stats.documents_scanned == 7;
+
+    // 5. Pack `ZBIN0001` across 5 bins (`n_stream = 260`, `seq_len = 64` -> `num_bins = 5` so `b % 4` wraps at `b = 4`!)
+    //    including an all-special bin (`b = 2` -> `u_bytes` clamped from `0` to `1`) AND a 1-byte bin (`b = 3` -> `u_bytes == 1`)!
+    n_stream := 260;
+    p_toks: [260] u16; p_docs: [260] u16; p_rpos: [260] u16; p_tags: [260] u16; p_ulens: [260] u8;
+    for i: 0..<n_stream {
+        if i >= 128 && i < 192 {
+            p_toks[i]  = cast(u16) ZBPE_ID_CLS;
+            p_ulens[i] = 0;
+        } else if i >= 192 && i < 256 {
+            if i == 192 {
+                p_toks[i]  = 97;
+                p_ulens[i] = 1;
+            } else {
+                p_toks[i]  = cast(u16) ZBPE_ID_CLS;
+                p_ulens[i] = 0;
+            }
+        } else {
+            p_toks[i]  = cast(u16) (100 + (i % 150));
+            p_ulens[i] = cast(u8) (1 + (i % 3));
+        }
+        p_docs[i] = cast(u16) (1 + (i / 32));
+        p_rpos[i] = cast(u16) (i % 32);
+        p_tags[i] = cast(u16) (i % 3);
+    }
+    zbin_out: [4096] u8;
+    for z: 0..<4096 { zbin_out[z] = 0xAA; }
+    zlr1_hex: [64] u8;
+    zb_bytes := zps_pack_zbin_with_zlr1(
+        led, rm_exp.stats, 64, 2, 5,
+        p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..],
+        zbin_out[..], zlr1_hex[..]
+    );
+    want_bins := 5;
+    #assert zb_bytes == 112 + want_bins * 64 * 8 + want_bins * 32;
+    #assert cast(string) zbin_out[0..<8] == "ZBIN0001";
+    // Header fields: seq_len=64, num_bins=5, total_doc_tokens=260 (0x0104), scanned=7, rejected=4 (2+2), stage=2, crlf=0, zlr1_hex
+    #assert zbin_out[8] == 64 && zbin_out[9] == 0 && zbin_out[12] == 5 && zbin_out[13] == 0;
+    #assert zbin_out[16] == 4 && zbin_out[17] == 1 && zbin_out[24] == 7 && zbin_out[32] == 4;
+    #assert zbin_out[40] == 2 && zbin_out[41] == 0 && zbin_out[42] == 0 && zbin_out[43] == 0;
+    #assert zbin_out[44] == 0 && zbin_out[45] == 0 && zbin_out[46] == 0 && zbin_out[47] == 0;
+    for hi: 0..<64 { #assert zbin_out[48 + hi] == zlr1_hex[hi]; }
+
+    // Verify bin rows & 32-byte `ZbinBinMeta` across all 5 bins!
+    meta_base := 112 + want_bins * 64 * 8;
+    for b: 0..<want_bins {
+        row_off := 112 + b * 64 * 8;
+        exp_u := 0;
+        exp_c := 0;
+        for s: 0..<64 {
+            idx := b * 64 + s;
+            wtk: int = ZBPE_ID_PAD;
+            wdc: int = 0;
+            wrp: int = 0;
+            wtg: int = 0;
+            if idx < n_stream {
+                wtk = cast(int) p_toks[idx];
+                wdc = cast(int) p_docs[idx];
+                wrp = cast(int) p_rpos[idx];
+                wtg = cast(int) p_tags[idx];
+                if wtk < ZBPE_SPECIAL_BASE {
+                    exp_u += cast(int) p_ulens[idx];
+                    exp_c += 1;
+                }
+            }
+            rtk := cast(int) zbin_out[row_off + s * 2] + 256 * cast(int) zbin_out[row_off + s * 2 + 1];
+            rdc := cast(int) zbin_out[row_off + (64 + s) * 2] + 256 * cast(int) zbin_out[row_off + (64 + s) * 2 + 1];
+            rrp := cast(int) zbin_out[row_off + (128 + s) * 2] + 256 * cast(int) zbin_out[row_off + (128 + s) * 2 + 1];
+            rtg := cast(int) zbin_out[row_off + (192 + s) * 2] + 256 * cast(int) zbin_out[row_off + (192 + s) * 2 + 1];
+            #assert rtk == wtk && rdc == wdc && rrp == wrp && rtg == wtg;
+        }
+        if exp_u < 1 { exp_u = 1; }
+        mo := meta_base + b * 32;
+        mu_got := cast(int) zbin_out[mo] + 256 * cast(int) zbin_out[mo + 1];
+        mr_got := cast(int) zbin_out[mo + 4];
+        mc_got := cast(int) zbin_out[mo + 8];
+        mt_got := cast(int) zbin_out[mo + 12];
+        #assert mu_got == exp_u && mr_got == (b % 4) && mc_got == 5 && mt_got == exp_c;
+        #assert zbin_out[mo + 16] == 1 && zbin_out[mo + 17] == 0 && zbin_out[mo + 24] == 1 && zbin_out[mo + 25] == 0;
+    }
+
+    rec_json: [1024] u8;
+    rj_len := zps_emit_source_receipt_json("s", rm_exp.stats, 1, 64, zlr1_hex[..], rec_json[..]);
+    #assert rj_len > 150;
+    // Exact fit boundary on `out_json` (`rj_len` succeeds, `rj_len - 1` fails via `j[0].bad`)!
+    #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 64, zlr1_hex[..], rec_json[0..<rj_len]) == rj_len;
+    #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 64, zlr1_hex[..], rec_json[0..<rj_len - 1]) == -1;
+    rj_doc: [1] Jv;
+    #assert jv_parse(rj_doc[..], cast(string) rec_json[0..<rj_len], nodes[..]);
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "seqLen"), -1) == 64;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "numBins"), -1) == 1;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "documentsScanned"), -1) == 7;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "documentsAccepted"), -1) == 3;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "quarantinedSecretDocs"), -1) == 2;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "quarantinedExposureDocs"), -1) == 2;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "leakedDocuments"), -1) == 0;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "specialTokenLeaks"), -1) == 0;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "secretScrubHits"), -1) == 0;
+    #assert jv_int(rj_doc[0], jv_get(rj_doc[0], 0, "crlfRemaining"), -1) == 0;
+    #assert zps_jv_field_str(rj_doc[0], 0, "zlr1ReceiptSha256", sbuf[..]) == cast(string) zlr1_hex[0..<64];
+
+    // 6. Boundary & refusal checks across all helpers for 0 surviving mutants!
+    eq_st := ZpsSourceStats.{ documents_scanned = 1, documents_accepted = 1 };
+    #assert zps_verify_zero_leak_receipt(eq_st);
+    bad_st := rm_exp.stats; bad_st.documents_scanned = 0; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.documents_accepted = 0; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.documents_accepted = bad_st.documents_scanned + 1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.quarantined_secret_docs = -1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.quarantined_exposure_docs = -1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.leaked_documents = 1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.special_token_leaks = 1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.secret_scrub_hits = 1; #assert !zps_verify_zero_leak_receipt(bad_st);
+    bad_st = rm_exp.stats; bad_st.crlf_remaining = 1; #assert !zps_verify_zero_leak_receipt(bad_st);
+
+    w_tmp := [1] ZpsWriter.[ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok }];
+    tags[0] = 9; ulens[0] = 9;
+    tags[1] = 9; ulens[1] = 9;
+    zps_w_special(w_tmp[..], ZBPE_SPECIAL_BASE, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 1 && tags[0] == 0 && ulens[0] == 0;
+    zps_w_special(w_tmp[..], ZBPE_VOCAB_SIZE - 1, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 2 && tags[1] == 0 && ulens[1] == 0;
+    zps_w_special(w_tmp[..], ZBPE_SPECIAL_BASE - 1, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args;
+    // Sticky error: subsequent `zps_w_special` / `zps_w_field` is a no-op!
+    zps_w_special(w_tmp[..], ZBPE_ID_CLS, toks[..], tags[..], ulens[..]);
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args && w_tmp[0].pos == 2;
+
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_special(w_tmp[..], ZBPE_VOCAB_SIZE, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args;
+    w_tmp[0] = ZpsWriter.{ pos = -1, status = ZpsPackStatus.ok };
+    zps_w_special(w_tmp[..], ZBPE_ID_CLS, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+    w_tmp[0] = ZpsWriter.{ pos = 512, status = ZpsPackStatus.ok };
+    zps_w_special(w_tmp[..], ZBPE_ID_CLS, toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[0..<32735], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[0..<10], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[0..<10]);
+    #assert w_tmp[0].status == ZpsPackStatus.bad_args;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<4], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 3;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcd", 0, lfbuf[0..<3], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "\r\n", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 1 && toks[0] == 10;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "AKIA0123456789ABCDEF", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.secret_quarantined;
+    w_tmp[0] = ZpsWriter.{ pos = 0, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "abcdef", 0, lfbuf[..], ibuf[0..<2], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+    w_tmp[0] = ZpsWriter.{ pos = -1, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "c", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+    w_tmp[0] = ZpsWriter.{ pos = 510, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.ok && w_tmp[0].pos == 512;
+    w_tmp[0] = ZpsWriter.{ pos = 511, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], 0, "cd", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+    w_tmp[0] = ZpsWriter.{ pos = 512, status = ZpsPackStatus.ok };
+    zps_w_field(w_tmp[..], rules[..], tok_lens[..], ZBPE_ID_GOAL, "a", 0, lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]);
+    #assert w_tmp[0].status == ZpsPackStatus.capacity;
+
+    // Exact argument & capacity boundaries on `zps_ingest_atif_json` and `zps_ingest_mutate_json`:
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[0..<32735], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[0..<63], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<15], tags[0..<15], ulens[0..<15]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<16], tags[0..<16], ulens[0..<16]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[0..<16], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[0..<16]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "x", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[0..<1], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[0..<2], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "AKIA0123456789ABCDEF", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.secret_quarantined;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{bad", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "[]", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v1.0\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":{\"k\":{\"exit_code\":\"0\"}}}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"turns\":[]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"turns\":[1],\"goal\":\"g\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"turns\":[{\"turn\":\"1\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"turn\":\"1\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], "{\"schema_version\":\"ATIF-v2.0\",\"goal\":\"g\",\"turns\":[{\"turn\":\"1\",\"exit_code\":\"0\"}]}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.ok;
+    #assert zps_ingest_atif_json(led, rules[..], tok_lens[..], atif_clean, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<16], tags[0..<16], ulens[0..<16]).status == ZpsPackStatus.capacity;
+
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[0..<32735], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[0..<63], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[0..<64], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<15], tags[0..<15], ulens[0..<15]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<16], tags[0..<16], ulens[0..<16]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[0..<16], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[0..<16]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "x", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.bad_args;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{}", st0, nodes[..], sbuf[..], lfbuf[0..<1], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.capacity;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "[]", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"bad\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"\",\"exit_code\":\"1\",\"diagnostic\":\"e\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"\",\"diagnostic\":\"e\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.invalid_json;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"file\":\"f\",\"mutant_diff\":\"d\",\"exit_code\":\"1\",\"diagnostic\":\"e\"}", st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[..], tags[..], ulens[..]).status == ZpsPackStatus.ok;
+    #assert zps_ingest_mutate_json(led, rules[..], tok_lens[..], mut_clean, st0, nodes[..], sbuf[..], lfbuf[..], ibuf[..], toks[0..<16], tags[0..<16], ulens[0..<16]).status == ZpsPackStatus.capacity;
+
+    // Exact boundaries on `zps_pack_zbin_with_zlr1` (including n == 64 -> 1 bin and n == 65 -> 2 bins):
+    empty_led := CtZealotLedger.{ sha256_count = -1 };
+    #assert zps_pack_zbin_with_zlr1(empty_led, rm_exp.stats, 64, 1, 0, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<8], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 1, 0, p_toks[0..<64], p_docs[0..<64], p_rpos[0..<64], p_tags[0..<64], p_ulens[0..<64], zbin_out[..], zlr1_hex[..]) == 656;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 1, 0, p_toks[0..<65], p_docs[0..<65], p_rpos[0..<65], p_tags[0..<65], p_ulens[0..<65], zbin_out[..], zlr1_hex[..]) == 1200;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 1, 0, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<8], zbin_out[0..<656], zlr1_hex[0..<64]) == 656;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 1, 0, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<8], zbin_out[0..<655], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, bad_st, 64, 2, 4, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 32, 2, 4, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 100, 2, 4, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 0, 4, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 3, 4, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, -1, p_toks[..], p_docs[..], p_rpos[..], p_tags[..], p_ulens[..], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<7], p_docs[0..<7], p_rpos[0..<7], p_tags[0..<7], p_ulens[0..<7], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<8], p_docs[0..<7], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<8], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<7], p_tags[0..<8], p_ulens[0..<8], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<7], p_ulens[0..<8], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<7], zbin_out[..], zlr1_hex[..]) == -1;
+    #assert zps_pack_zbin_with_zlr1(led, rm_exp.stats, 64, 2, 4, p_toks[0..<8], p_docs[0..<8], p_rpos[0..<8], p_tags[0..<8], p_ulens[0..<8], zbin_out[..], zlr1_hex[0..<63]) == -1;
+
+    #assert zps_emit_source_receipt_json("", rm_exp.stats, 1, 64, zlr1_hex[..], rec_json[..]) == -1;
+    #assert zps_emit_source_receipt_json("s", bad_st, 1, 64, zlr1_hex[..], rec_json[..]) == -1;
+    #assert zps_emit_source_receipt_json("s", rm_exp.stats, 0, 64, zlr1_hex[..], rec_json[..]) == -1;
+    #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 63, zlr1_hex[..], rec_json[..]) == -1;
+    #assert zps_emit_source_receipt_json("s", rm_exp.stats, 1, 64, zlr1_hex[0..<63], rec_json[..]) == -1;
+}

@@ -6,6 +6,7 @@
 // so C exports never collide when bundled into `zealot-train-coax.coax`.
 #load "admit.coax";
 #load "zealot-train-admit.coax";
+#load "../../tools/zealot-pack-sources.coax";
 
 ZealotMlirWriter :: struct {
     pos: int;

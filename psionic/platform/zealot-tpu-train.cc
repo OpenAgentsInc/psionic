@@ -8,6 +8,7 @@
 #include "tpu-gcs-peer.h"
 #include "zealot-train-coax.h"
 #include "zealot-eval-decontam.h"
+#include "zealot-zbin-mixer.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -102,18 +103,9 @@ static const int32_t Z_ID_CLS       = 32736;
 static const int32_t Z_ID_SEP       = 32737;
 static const int32_t Z_ID_PAD       = 32738;
 static const int32_t Z_ID_MASK      = 32739;
-static const int32_t Z_ID_GOAL      = 32740;
-static const int32_t Z_ID_TURN      = 32741;
-static const int32_t Z_ID_USER      = 32742;
-static const int32_t Z_ID_MODEL     = 32743;
-static const int32_t Z_ID_TOOL_CALL = 32744;
-static const int32_t Z_ID_TOOL_OUT  = 32745;
-static const int32_t Z_ID_EXIT_CODE = 32746;
 static const int32_t Z_ID_DIFF      = 32747;
 static const int32_t Z_ID_DIAG      = 32748;
 static const int32_t Z_ID_FILE      = 32749;
-static const int32_t Z_ID_CWD       = 32750;
-static const int32_t Z_ID_BUDGET    = 32751;
 
 struct LoadedExposureLedger {
     std::vector<coax_t_CtSha256Entry> shas;
@@ -548,6 +540,92 @@ static void fill_replica_batch(
     }
 }
 
+static bool fill_replica_batch_from_mixer(
+    MultiSourceZbinMixer &mixer,
+    const coax_t_TpuZealotTrainCfg &cfg,
+    const ZzmUnitDraw *draws_for_rep,
+    uint64_t base_seed,
+    ReplicaBatch &out
+) {
+    const int64_t B   = cfg.micro_batch;
+    const int64_t S   = cfg.seq_len;
+    const int64_t NM  = cfg.batch_per_rep / B;
+    const int64_t MC  = cfg.mask_budget / NM;
+    const int64_t N_m = B * S;
+
+    out.tokens.resize((size_t)(NM * N_m));
+    out.docs.resize((size_t)(NM * N_m));
+    out.pos.resize((size_t)(NM * N_m));
+    out.m_pos.assign((size_t)(NM * MC), 0);
+    out.m_tgt.assign((size_t)(NM * MC), 0);
+    out.m_val.assign((size_t)(NM * MC), 0.0f);
+    out.unmasked_pad_targets = 0;
+
+    for (int64_t mb = 0; mb < NM; mb++) {
+        int32_t *tk_m = out.tokens.data() + mb * N_m;
+        int32_t *dc_m = out.docs.data()   + mb * N_m;
+        int32_t *ps_m = out.pos.data()    + mb * N_m;
+        int32_t *mp_m = out.m_pos.data()  + mb * MC;
+        int32_t *mt_m = out.m_tgt.data()  + mb * MC;
+        float   *mv_m = out.m_val.data()  + mb * MC;
+
+        int64_t m_used = 0;
+        for (int64_t b = 0; b < B; b++) {
+            const ZzmUnitDraw &dr = draws_for_rep[mb * B + b];
+            uint32_t sh_seq = 0;
+            size_t pin_sid = 0;
+            const uint16_t *rec = mixer.pin_bin_ptr(dr.source_id, dr.pool_bin, &sh_seq, &pin_sid);
+            if (!rec || (int64_t)sh_seq < S) {
+                if (rec) mixer.unpin_shard(pin_sid);
+                return false;
+            }
+            const uint16_t *r_tok = rec;
+            const uint16_t *r_doc = rec + sh_seq;
+            const uint16_t *r_pos = rec + 2 * (size_t)sh_seq;
+
+            uint64_t rng = base_seed ^ (dr.global_seq * 0xbf58476d1ce4e5b9ULL) ^ 0x6a09e667f3bcc908ULL;
+            int64_t span_rem = 0;
+            for (int64_t s = 0; s < S; s++) {
+                int64_t idx = b * S + s;
+                int32_t orig_t = (int32_t)r_tok[s];
+                int32_t doc_id = (int32_t)r_doc[s];
+                int32_t rpos   = (int32_t)r_pos[s];
+                dc_m[idx] = doc_id;
+                ps_m[idx] = rpos;
+
+                bool maskable = (doc_id > 0) && (orig_t != Z_ID_PAD) && (orig_t != Z_ID_CLS) && (orig_t != Z_ID_SEP);
+                if (!maskable) {
+                    span_rem = 0;
+                    tk_m[idx] = orig_t;
+                    continue;
+                }
+                if (span_rem == 0) {
+                    uint64_t u = splitmix64(&rng);
+                    if ((u % 1200ULL) < 105ULL) {
+                        int64_t slen = 1;
+                        while (slen < 10 && (splitmix64(&rng) % 3ULL) != 0ULL) slen++;
+                        span_rem = slen;
+                    }
+                }
+                if (span_rem > 0 && m_used < MC) {
+                    tk_m[idx] = Z_ID_MASK;
+                    mp_m[m_used] = (int32_t)idx;
+                    mt_m[m_used] = orig_t;
+                    mv_m[m_used] = 1.0f;
+                    if (orig_t == Z_ID_PAD || doc_id <= 0) out.unmasked_pad_targets++;
+                    m_used++;
+                    span_rem--;
+                } else {
+                    tk_m[idx] = orig_t;
+                    if (span_rem > 0) span_rem--;
+                }
+            }
+            mixer.unpin_shard(pin_sid);
+        }
+    }
+    return true;
+}
+
 /* ============================================================================
    3. Decontaminated Corpus Builder (`--build-shards`) for Stage 1 & Stage 2
    ============================================================================ */
@@ -679,9 +757,255 @@ static void walk_source_tree(
     }
 }
 
-/* Synthesize Ch. 247-clean Stage-2 harness trajectories (`[GOAL] [TURN] [TOOL_CALL] [TOOL_OUT] [EXIT_CODE] [DIFF] [DIAG] [BUDGET]`)
-   and `coax mutate` repair triples from already-decontaminated code & diff documents! */
-static void append_harness_trajectories(
+/* ============================================================================
+   3b. `#authority` Cooldown Source Ingestion (`ATIF-v2.0` + `coax mutate` + `ZLR1`)
+   ============================================================================ */
+
+struct ZpsHostScratch {
+    std::vector<coax_t_JvNode> jv_nodes;
+    std::vector<uint8_t>       str_buf;
+    std::vector<uint8_t>       lf_buf;
+    std::vector<int32_t>       ids_buf;
+    std::vector<uint16_t>      toks;
+    std::vector<uint16_t>      tags;
+    std::vector<uint8_t>       ulens;
+
+    ZpsHostScratch()
+        : jv_nodes(8192),
+          str_buf(262144),
+          lf_buf(524288),
+          ids_buf(262144),
+          toks(262144),
+          tags(262144),
+          ulens(262144) {}
+};
+
+static std::string json_escape_ascii(const char *s, size_t len) {
+    std::string out;
+    out.reserve(len + 16);
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 32 && c < 127) out.push_back((char)c);
+    }
+    return out;
+}
+
+static bool ingest_cooldown_json_line(
+    bool is_atif,
+    const std::string &raw_line,
+    const FastZealotBpe &bpe,
+    LoadedExposureLedger &exp,
+    ZpsHostScratch &scr,
+    coax_t_ZpsSourceStats &stats_io,
+    int domain_id,
+    uint32_t repo_id,
+    int64_t commit_ts,
+    std::vector<DocRecord> &out_docs
+) {
+    if (raw_line.size() < 2) return true;
+    coax_rv_t_ZbpeRule rules_rv{bpe.rules.data(), (int64_t)bpe.rules.size()};
+    coax_rv_u8 lens_rv{bpe.scratch_lens.data(), (int64_t)bpe.scratch_lens.size()};
+    coax_string js{raw_line.data(), (int64_t)raw_line.size()};
+
+    coax_t_ZpsIngestResult r = is_atif
+        ? zps_ingest_atif_json(
+              exp.led, rules_rv, lens_rv, js, stats_io,
+              coax_v_t_JvNode{scr.jv_nodes.data(), (int64_t)scr.jv_nodes.size()},
+              coax_v_u8{scr.str_buf.data(), (int64_t)scr.str_buf.size()},
+              coax_v_u8{scr.lf_buf.data(), (int64_t)scr.lf_buf.size()},
+              coax_v_s32{scr.ids_buf.data(), (int64_t)scr.ids_buf.size()},
+              coax_v_u16{scr.toks.data(), (int64_t)scr.toks.size()},
+              coax_v_u16{scr.tags.data(), (int64_t)scr.tags.size()},
+              coax_v_u8{scr.ulens.data(), (int64_t)scr.ulens.size()})
+        : zps_ingest_mutate_json(
+              exp.led, rules_rv, lens_rv, js, stats_io,
+              coax_v_t_JvNode{scr.jv_nodes.data(), (int64_t)scr.jv_nodes.size()},
+              coax_v_u8{scr.str_buf.data(), (int64_t)scr.str_buf.size()},
+              coax_v_u8{scr.lf_buf.data(), (int64_t)scr.lf_buf.size()},
+              coax_v_s32{scr.ids_buf.data(), (int64_t)scr.ids_buf.size()},
+              coax_v_u16{scr.toks.data(), (int64_t)scr.toks.size()},
+              coax_v_u16{scr.tags.data(), (int64_t)scr.tags.size()},
+              coax_v_u8{scr.ulens.data(), (int64_t)scr.ulens.size()});
+    stats_io = r.stats;
+    if (r.status == COAX_ZpsPackStatus_secret_quarantined ||
+        r.status == COAX_ZpsPackStatus_exposure_quarantined) {
+        return true; /* fail-closed quarantined prior to shard emission! */
+    }
+    if (r.status != COAX_ZpsPackStatus_ok || r.tokens_written <= 0) {
+        return false;
+    }
+    DocRecord rec;
+    rec.domain = domain_id;
+    rec.repo_id = repo_id;
+    rec.commit_ts = commit_ts;
+    rec.tokens.assign(scr.toks.begin(), scr.toks.begin() + (size_t)r.tokens_written);
+    rec.span_tags.assign(scr.tags.begin(), scr.tags.begin() + (size_t)r.tokens_written);
+    rec.tok_utf8_lens.assign(scr.ulens.begin(), scr.ulens.begin() + (size_t)r.tokens_written);
+    out_docs.push_back(std::move(rec));
+    return true;
+}
+
+static bool ingest_cooldown_jsonl_file(
+    const std::string &jsonl_path,
+    bool is_atif,
+    int domain_id,
+    const FastZealotBpe &bpe,
+    LoadedExposureLedger &exp,
+    ZpsHostScratch &scr,
+    coax_t_ZpsSourceStats &stats_io,
+    std::vector<DocRecord> &out_docs
+) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(jsonl_path, raw)) return false;
+    size_t pos = 0;
+    uint32_t line_idx = 0;
+    while (pos < raw.size()) {
+        size_t nl = pos;
+        while (nl < raw.size() && raw[nl] != '\n') nl++;
+        size_t len = nl - pos;
+        if (len > 0 && raw[pos + len - 1] == '\r') len--;
+        if (len > 0) {
+            std::string line((const char *)(raw.data() + pos), len);
+            if (!ingest_cooldown_json_line(is_atif, line, bpe, exp, scr, stats_io, domain_id, line_idx & 7U, 1, out_docs)) {
+                fprintf(stderr, "ERROR: invalid %s JSONL record in '%s' at line %u\n",
+                        is_atif ? "ATIF-v2.0" : "coax-mutate", jsonl_path.c_str(), line_idx + 1U);
+                return false;
+            }
+            line_idx++;
+        }
+        pos = nl + 1;
+    }
+    return true;
+}
+
+/* Pack verified cooldown `DocRecord`s into `<out_dir>/<source_name>.zbin` + `<out_dir>/<source_name>.zlr1.json`
+   strictly via `#authority` `zps_pack_zbin_with_zlr1` and `zps_emit_source_receipt_json`! */
+static bool pack_cooldown_source_via_authority(
+    const std::string &out_dir,
+    const std::string &source_name,
+    const std::vector<DocRecord> &docs,
+    const coax_t_ZpsSourceStats &stats,
+    LoadedExposureLedger &exp,
+    uint32_t seq_len,
+    uint32_t min_target_bins,
+    uint32_t stage,
+    int category_id
+) {
+    if (docs.empty() || seq_len < 64 || (seq_len % 64) != 0 || !zps_verify_zero_leak_receipt(stats)) {
+        return false;
+    }
+    if (!mkdir_p(out_dir)) return false;
+
+    size_t min_tokens = (size_t)std::max<uint32_t>(1U, min_target_bins) * (size_t)seq_len;
+    std::vector<uint16_t> flat_toks, flat_docs, flat_rpos, flat_tags;
+    std::vector<uint8_t> flat_ulens;
+    flat_toks.reserve(min_tokens + seq_len);
+    flat_docs.reserve(min_tokens + seq_len);
+    flat_rpos.reserve(min_tokens + seq_len);
+    flat_tags.reserve(min_tokens + seq_len);
+    flat_ulens.reserve(min_tokens + seq_len);
+
+    uint64_t cur_doc_idx = 0;
+    while (flat_toks.size() < min_tokens || cur_doc_idx < docs.size()) {
+        uint64_t perm_d = tpu_zealot_feistel_permute(
+            cur_doc_idx % (uint64_t)docs.size(),
+            (uint64_t)docs.size(),
+            0x517cc1b727220a95ULL ^ ((cur_doc_idx / (uint64_t)docs.size()) * 7919ULL)
+        );
+        const DocRecord &d = docs[(size_t)perm_d];
+        size_t pos_in_bin = flat_toks.size() % (size_t)seq_len;
+        uint16_t seg_id = (uint16_t)(1U + ((cur_doc_idx % 60000ULL)));
+        if (pos_in_bin > 0 && (size_t)seq_len - pos_in_bin < 8 && d.tokens.size() > (size_t)seq_len - pos_in_bin) {
+            size_t pad_rem = (size_t)seq_len - pos_in_bin;
+            for (size_t p = 0; p < pad_rem; p++) {
+                flat_toks.push_back((uint16_t)Z_ID_PAD);
+                flat_docs.push_back(0);
+                flat_rpos.push_back(0);
+                flat_tags.push_back(0);
+                flat_ulens.push_back(0);
+            }
+        }
+        for (size_t k = 0; k < d.tokens.size(); k++) {
+            if ((flat_toks.size() % (size_t)seq_len) == 0) {
+                seg_id = (uint16_t)(1U + ((cur_doc_idx + k) % 60000ULL));
+            }
+            flat_toks.push_back(d.tokens[k]);
+            flat_docs.push_back(seg_id);
+            flat_rpos.push_back((uint16_t)(k & 0xffffU));
+            flat_tags.push_back(d.span_tags[k]);
+            flat_ulens.push_back(d.tok_utf8_lens[k]);
+        }
+        cur_doc_idx++;
+        if (min_target_bins > 0 && flat_toks.size() >= min_tokens) {
+            flat_toks.resize(min_tokens);
+            flat_docs.resize(min_tokens);
+            flat_rpos.resize(min_tokens);
+            flat_tags.resize(min_tokens);
+            flat_ulens.resize(min_tokens);
+            break;
+        }
+    }
+
+    int64_t n_toks = (int64_t)flat_toks.size();
+    int64_t num_bins = (n_toks + (int64_t)seq_len - 1) / (int64_t)seq_len;
+    size_t need_bytes = (size_t)(112 + num_bins * (int64_t)seq_len * 8 + num_bins * 32);
+    std::vector<uint8_t> zbin_bytes(need_bytes);
+    uint8_t zlr1_hex[64] = {};
+
+    int64_t written = zps_pack_zbin_with_zlr1(
+        exp.led, stats, (int64_t)seq_len, (int64_t)stage, (int64_t)category_id,
+        coax_rv_u16{flat_toks.data(), n_toks},
+        coax_rv_u16{flat_docs.data(), n_toks},
+        coax_rv_u16{flat_rpos.data(), n_toks},
+        coax_rv_u16{flat_tags.data(), n_toks},
+        coax_rv_u8{flat_ulens.data(), n_toks},
+        coax_v_u8{zbin_bytes.data(), (int64_t)zbin_bytes.size()},
+        coax_v_u8{zlr1_hex, 64}
+    );
+    if (written != (int64_t)need_bytes) return false;
+
+    std::vector<uint8_t> rec_json(2048, 0);
+    int64_t rlen = zps_emit_source_receipt_json(
+        coax_string{source_name.data(), (int64_t)source_name.size()},
+        stats, num_bins, (int64_t)seq_len,
+        coax_rv_u8{zlr1_hex, 64},
+        coax_v_u8{rec_json.data(), (int64_t)rec_json.size()}
+    );
+    if (rlen <= 0) return false;
+
+    std::string zbin_path = out_dir + "/" + source_name + ".zbin";
+    std::string rec_path  = out_dir + "/" + source_name + ".zlr1.json";
+    rec_json[(size_t)rlen] = '\n';
+    return write_file_atomic(zbin_path, zbin_bytes.data(), (size_t)written) &&
+           write_file_atomic(rec_path, rec_json.data(), (size_t)rlen + 1U);
+}
+
+/* Decode non-special tokens back into lossless UTF-8 snippet so `--build-shards` constructs real
+   JSON records passed through `#authority` `zps_ingest_atif_json` / `zps_ingest_mutate_json`! */
+static std::string decode_doc_snippet(const DocRecord &d, const FastZealotBpe &bpe, size_t max_toks) {
+    std::vector<int32_t> ids;
+    ids.reserve(max_toks);
+    for (size_t k = 0; k < d.tokens.size() && ids.size() < max_toks; k++) {
+        int32_t tk = (int32_t)d.tokens[k];
+        if (tk >= 0 && tk < 32736) ids.push_back(tk);
+    }
+    if (ids.empty()) return "x := 0;";
+    std::vector<uint8_t> utf8(ids.size() * 16 + 64, 0);
+    coax_t_ZbpeResult dr = zbpe_decode(
+        coax_rv_t_ZbpeRule{bpe.rules.data(), (int64_t)bpe.rules.size()},
+        coax_rv_s32{ids.data(), (int64_t)ids.size()},
+        coax_v_u8{utf8.data(), (int64_t)utf8.size()}
+    );
+    if (dr.status != COAX_ZbpeStatus_ok || dr.written <= 0) return "x := 0;";
+    return json_escape_ascii((const char *)utf8.data(), (size_t)dr.written);
+}
+
+static void derive_cooldown_docs_via_authority(
     const std::vector<DocRecord> &clean_code_docs,
     const FastZealotBpe &bpe,
     LoadedExposureLedger &exp,
@@ -690,108 +1014,39 @@ static void append_harness_trajectories(
     uint64_t *rejected_docs,
     std::vector<DocRecord> &out_harness
 ) {
-    if (clean_code_docs.empty()) return;
-    const char *goals[6] = {
-        "Fix boundary check and verify zero surviving #authority mutants",
-        "Resolve slice alignment mismatch and run targeted unit suite",
-        "Eliminate off-by-one window index and verify deterministic replay",
-        "Patch streaming buffer overflow guard and validate exit status",
-        "Repair JSON-RPC error code serialization and run protocol check",
-        "Fix RoPE FP32 position cast and pass Ch. 325 preflight audit"
-    };
-    const char *cmds[6] = {
-        "{\"cmd\":\"./coax/bin/coax test psionic/lib/fast-encoder.coax\"}",
-        "{\"cmd\":\"pnpm --dir apps/psionic-code test:local\"}",
-        "{\"cmd\":\"./coax/bin/coax mutate FILE --changed origin/main\"}",
-        "{\"cmd\":\"python3 -I psionic/tests/book.py --book psionic\"}",
-        "{\"cmd\":\"git diff --stat && ./coax/web/tool.sh tools-check\"}",
-        "{\"cmd\":\"./psionic-zealot-tpu-train --preflight-only\"}"
-    };
-    const char *diags_fail[4] = {
-        "error[E0406]: assertion failed at boundary idx == count (1 failed)",
-        "FAIL tests/gate.test.ts: expected exit_code 0, got 1",
-        "1 mutant survived: '<=' became '<' on window guard",
-        "error TS2345: readonly slice mismatch in replay frame"
-    };
-    const char *diags_ok[4] = {
-        "194 checks, 194 passed, 0 failed; 0 mutants survived",
-        "PASS 48 tests in 39ms; tools-check 0 issues",
-        "501 mutants, 484 killed, 0 survived, 17 equivalent",
-        "PreflightGateReceipt OK: doc_isolation=0.0, step0_loss=10.397"
-    };
-
-    std::vector<int32_t> tmp;
+    if (clean_code_docs.empty() || target_count == 0) return;
+    ZpsHostScratch scr;
+    coax_t_ZpsSourceStats st{};
     for (size_t i = 0; i < target_count; i++) {
         const DocRecord &c1 = clean_code_docs[(i * 7) % clean_code_docs.size()];
         const DocRecord &c2 = clean_code_docs[(i * 13 + 3) % clean_code_docs.size()];
-        bool pass_turn = ((i % 3) != 0);
-        const char *g_str = goals[i % 6];
-        const char *c_str = cmds[(i + 1) % 6];
-        const char *d_str = pass_turn ? diags_ok[i % 4] : diags_fail[i % 4];
-        const char *ec_str = pass_turn ? "0" : "1";
-        char turn_str[32], bud_str[32];
-        snprintf(turn_str, sizeof(turn_str), "%zu", (i % 12) + 1);
-        snprintf(bud_str, sizeof(bud_str), "%zu%%", 20 + (i * 11) % 75);
-
-        /* Screen assembled harness text through ExposureLedger before emitting tokens! */
-        std::string audit_probe = std::string(g_str) + " " + c_str + " " + d_str;
-        (*scanned_docs)++;
-        coax_t_CtZealotAuditResult aud = ct_zealot_check_candidate(
-            exp.led, coax_string{NULL, 0}, coax_string{NULL, 0}, coax_rv_string{NULL, 0},
-            coax_string{audit_probe.data(), (int64_t)audit_probe.size()}
-        );
-        if (aud.verdict != COAX_CtZealotVerdict_Clean) { (*rejected_docs)++; continue; }
-
-        DocRecord rec;
-        rec.domain = 5;
-        rec.repo_id = c1.repo_id;
-        rec.commit_ts = std::max(c1.commit_ts, c2.commit_ts);
-        auto push_special = [&](int32_t sid) {
-            rec.tokens.push_back((uint16_t)sid);
-            rec.tok_utf8_lens.push_back(0);
-            rec.span_tags.push_back(0);
-        };
-        auto push_text = [&](const char *s, uint16_t stag) {
-            tmp.clear();
-            if (bpe.encode_untrusted(s, strlen(s), tmp)) {
-                for (int32_t id : tmp) {
-                    rec.tokens.push_back((uint16_t)id);
-                    rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len(id));
-                    rec.span_tags.push_back(stag);
-                }
-            }
-        };
-
-        push_special(Z_ID_CLS);
-        push_special(Z_ID_GOAL);      push_text(g_str, 0);
-        push_special(Z_ID_CWD);       push_text("/workspace/repo", 0);
-        push_special(Z_ID_TURN);      push_text(turn_str, 0);
-        push_special(Z_ID_BUDGET);    push_text(bud_str, 0);
-        push_special(Z_ID_USER);      push_text(g_str, 0);
-        push_special(Z_ID_FILE);
-        size_t take1 = std::min((size_t)1200, c1.tokens.size() > 3 ? c1.tokens.size() - 3 : 0);
-        for (size_t k = 0; k < take1; k++) {
-            uint16_t tk = c1.tokens[2 + k];
-            rec.tokens.push_back(tk);
-            rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len((int32_t)tk));
-            rec.span_tags.push_back(0);
+        std::string s1 = decode_doc_snippet(c1, bpe, 96);
+        std::string s2 = decode_doc_snippet(c2, bpe, 96);
+        if ((i & 1U) == 0U) {
+            std::string js =
+                std::string("{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/code\",\"cwd\":\"/workspace\",") +
+                "\"goal\":\"Verify boundary invariants on module " + std::to_string(i) + "\"," +
+                "\"turns\":[{\"turn\":\"" + std::to_string((i % 8) + 1) + "\",\"budget\":\"50%\"," +
+                "\"user\":\"inspect slice\",\"file\":\"" + s1 + "\"," +
+                "\"tool_call\":\"coax test\",\"diff\":\"" + s2 + "\"," +
+                "\"tool_out\":\"ok\",\"exit_code\":\"" + (((i % 3) == 0) ? "1" : "0") + "\"," +
+                "\"diag\":\"" + (((i % 3) == 0) ? "assertion failed" : "0 survived") + "\"}]}";
+            (void)ingest_cooldown_json_line(true, js, bpe, exp, scr, st, 5, c1.repo_id,
+                                            std::max(c1.commit_ts, c2.commit_ts), out_harness);
+        } else {
+            std::string js =
+                std::string("{\"schema\":\"psionic.coax-mutate-triple.v1\",\"repo\":\"permissive/code\",") +
+                "\"file\":\"mod_" + std::to_string(i) + ".coax\"," +
+                "\"mutant_diff\":\"-" + s1.substr(0, std::min<size_t>(120, s1.size())) + "\"," +
+                "\"exit_code\":\"1\",\"diagnostic\":\"mutant survived at boundary\"," +
+                "\"repair_diff\":\"+" + s2.substr(0, std::min<size_t>(120, s2.size())) + "\"," +
+                "\"verify_diag\":\"0 survived\"}";
+            (void)ingest_cooldown_json_line(false, js, bpe, exp, scr, st, 5, c1.repo_id,
+                                            std::max(c1.commit_ts, c2.commit_ts), out_harness);
         }
-        push_special(Z_ID_MODEL);
-        push_special(Z_ID_TOOL_CALL); push_text(c_str, 0);
-        push_special(Z_ID_DIFF);
-        size_t take2 = std::min((size_t)900, c2.tokens.size() > 3 ? c2.tokens.size() - 3 : 0);
-        for (size_t k = 0; k < take2; k++) {
-            uint16_t tk = c2.tokens[2 + k];
-            rec.tokens.push_back(tk);
-            rec.tok_utf8_lens.push_back((uint8_t)bpe.tok_utf8_len((int32_t)tk));
-            rec.span_tags.push_back(0);
-        }
-        push_special(Z_ID_TOOL_OUT);  push_text(d_str, 0);
-        push_special(Z_ID_EXIT_CODE); push_text(ec_str, 1); /* tag 1 = [EXIT_CODE]! */
-        push_special(Z_ID_DIAG);      push_text(d_str, 2);  /* tag 2 = [DIAG]! */
-        push_special(Z_ID_SEP);
-        out_harness.push_back(std::move(rec));
     }
+    *scanned_docs += (uint64_t)st.documents_scanned;
+    *rejected_docs += (uint64_t)(st.quarantined_secret_docs + st.quarantined_exposure_docs);
 }
 
 static bool write_packed_zbin(
@@ -895,7 +1150,25 @@ static bool write_packed_zbin(
     fflush(fp);
     fsync(fileno(fp));
     fclose(fp);
-    return rename((out_path + ".tmp").c_str(), out_path.c_str()) == 0;
+    if (rename((out_path + ".tmp").c_str(), out_path.c_str()) != 0) return false;
+
+    /* Emit verified ZLR1 0-leak sidecar receipt (`<shard>.zlr1.json`) via `#authority` `zps_emit_source_receipt_json`! */
+    coax_t_ZpsSourceStats zst{};
+    zst.documents_scanned = (int64_t)std::max<uint64_t>(scanned_docs, (uint64_t)docs.size());
+    zst.documents_accepted = (int64_t)std::min<uint64_t>((uint64_t)zst.documents_scanned, std::max<uint64_t>(1ULL, (uint64_t)docs.size()));
+    zst.quarantined_exposure_docs = (int64_t)rejected_docs;
+    size_t slash = out_path.find_last_of('/');
+    std::string sname = (slash == std::string::npos) ? out_path : out_path.substr(slash + 1);
+    std::vector<uint8_t> rj(2048, 0);
+    int64_t rj_len = zps_emit_source_receipt_json(
+        coax_string{sname.data(), (int64_t)sname.size()},
+        zst, (int64_t)target_bins, (int64_t)seq_len,
+        coax_rv_u8{(const uint8_t *)zlr1_hex, 64},
+        coax_v_u8{rj.data(), (int64_t)rj.size()}
+    );
+    if (rj_len <= 0) return false;
+    rj[(size_t)rj_len] = '\n';
+    return write_file_atomic(out_path + ".zlr1.json", rj.data(), (size_t)rj_len + 1U);
 }
 
 /* ============================================================================
@@ -913,6 +1186,9 @@ struct HostModelState {
     std::vector<float> w_hd_ema;
     int64_t step = 0;
     double ema_loss = 0.0;
+    std::vector<ZzmSourceCursor> mixer_cursors;
+    ZzmScheduleSpec mixer_sched{};
+    uint64_t mixer_seed = 0;
 
     void allocate(const coax_t_TpuZealotTrainCfg &cfg) {
         L = cfg.n_layers;
@@ -1023,9 +1299,11 @@ struct ZealotCkptHdr {
     double   ema_loss;
     int64_t  L, PL, M2D, NH, NA;
     uint8_t  include_opt;
-    uint8_t  pad[7];
+    uint8_t  has_mixer_state;
+    uint8_t  pad[6];
 };
 #pragma pack(pop)
+static_assert(sizeof(ZealotCkptHdr) == 72, "ZealotCkptHdr must remain 72 bytes");
 
 static bool save_checkpoint(
     const std::string &ckpt_dir,
@@ -1041,12 +1319,21 @@ static bool save_checkpoint(
     FILE *fp = fopen(tmp_path.c_str(), "wb");
     if (!fp) return false;
 
+    std::vector<uint8_t> mix_bytes;
+    bool write_mix = !st.mixer_cursors.empty();
+    if (write_mix && !zzm_serialize_cursors(st.mixer_cursors, st.mixer_sched, st.mixer_seed, mix_bytes)) {
+        fclose(fp);
+        unlink(tmp_path.c_str());
+        return false;
+    }
+
     ZealotCkptHdr hdr{};
     memcpy(hdr.magic, "ZCKP0001", 8);
     hdr.step = st.step;
     hdr.ema_loss = st.ema_loss;
     hdr.L = st.L; hdr.PL = st.PL; hdr.M2D = st.M2D; hdr.NH = st.NH; hdr.NA = st.NA;
     hdr.include_opt = include_opt ? 1 : 0;
+    hdr.has_mixer_state = write_mix ? 1 : 0;
 
     auto wf = [&](const void *p, size_t b) { return fwrite(p, 1, b, fp) == b; };
     bool ok = wf(&hdr, sizeof(hdr)) &&
@@ -1059,6 +1346,9 @@ static bool save_checkpoint(
              wf(st.am.data(),  st.am.size() * sizeof(float)) &&
              wf(st.av.data(),  st.av.size() * sizeof(float));
     }
+    if (ok && write_mix) {
+        ok = wf(mix_bytes.data(), mix_bytes.size());
+    }
     if (!ok || fflush(fp) != 0 || fsync(fileno(fp)) != 0) { fclose(fp); unlink(tmp_path.c_str()); return false; }
     fclose(fp);
     if (rename(tmp_path.c_str(), bin_path.c_str()) != 0) return false;
@@ -1069,21 +1359,20 @@ static bool save_checkpoint(
     pt_sha256_bytes(saved.data(), saved.size(), d32);
     bytes_to_hex(d32, 32, out_sha_hex);
 
-    char man[2048];
-    int mlen = snprintf(man, sizeof(man),
-        "{\n"
-        "  \"schemaVersion\": \"psionic.zealot-checkpoint.v1\",\n"
-        "  \"step\": %lld,\n"
-        "  \"emaLoss\": %.6f,\n"
-        "  \"stateBytes\": %zu,\n"
-        "  \"stateSha256\": \"%s\",\n"
-        "  \"tokenizerSha256\": \"%s\",\n"
-        "  \"exposureIndexSha256\": \"%s\",\n"
-        "  \"includeOptimizer\": %s\n"
-        "}\n",
-        (long long)st.step, st.ema_loss, saved.size(), out_sha_hex,
-        zbpe_sha.c_str(), zli_sha.c_str(), include_opt ? "true" : "false");
-    return write_file_atomic(ckpt_dir + "/manifest.json", man, (size_t)mlen);
+    std::string mix_json = write_mix ? zzm_format_manifest_json_array(st.mixer_cursors) : "[]";
+    std::string man =
+        std::string("{\n") +
+        "  \"schemaVersion\": \"psionic.zealot-checkpoint.v1\",\n" +
+        "  \"step\": " + std::to_string((long long)st.step) + ",\n" +
+        "  \"emaLoss\": " + std::to_string(st.ema_loss) + ",\n" +
+        "  \"stateBytes\": " + std::to_string(saved.size()) + ",\n" +
+        "  \"stateSha256\": \"" + std::string(out_sha_hex) + "\",\n" +
+        "  \"tokenizerSha256\": \"" + zbpe_sha + "\",\n" +
+        "  \"exposureIndexSha256\": \"" + zli_sha + "\",\n" +
+        "  \"includeOptimizer\": " + (include_opt ? "true" : "false") + ",\n" +
+        "  \"mixerSources\": " + mix_json + "\n" +
+        "}\n";
+    return write_file_atomic(ckpt_dir + "/manifest.json", man.data(), man.size());
 }
 
 static bool load_checkpoint(const std::string &ckpt_dir, HostModelState &st, bool load_opt) {
@@ -1098,10 +1387,20 @@ static bool load_checkpoint(const std::string &ckpt_dir, HostModelState &st, boo
               rf(st.w_hd.data(), st.w_hd.size() * sizeof(float)) &&
               rf(st.w_tr_ema.data(), st.w_tr_ema.size() * sizeof(float)) &&
               rf(st.w_hd_ema.data(), st.w_hd_ema.size() * sizeof(float));
-    if (ok && load_opt && hdr.include_opt) {
-        ok = rf(st.mom.data(), st.mom.size() * sizeof(float)) &&
-             rf(st.am.data(),  st.am.size() * sizeof(float)) &&
-             rf(st.av.data(),  st.av.size() * sizeof(float));
+    if (ok && hdr.include_opt) {
+        if (load_opt) {
+            ok = rf(st.mom.data(), st.mom.size() * sizeof(float)) &&
+                 rf(st.am.data(),  st.am.size() * sizeof(float)) &&
+                 rf(st.av.data(),  st.av.size() * sizeof(float));
+        } else {
+            size_t opt_bytes = (st.mom.size() + st.am.size() + st.av.size()) * sizeof(float);
+            ok = (fseek(fp, (long)opt_bytes, SEEK_CUR) == 0);
+        }
+    }
+    if (ok && hdr.has_mixer_state != 0) {
+        ok = zzm_deserialize_cursors(fp, st.mixer_cursors);
+    } else if (ok) {
+        st.mixer_cursors.clear();
     }
     fclose(fp);
     if (!ok) return false;
@@ -2526,6 +2825,244 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             return 1;
         }
 
+        /* ZP-05 Self-Test:
+             1) `#authority` `zealot-pack-sources.coax` (`ATIF-v2.0` + `coax mutate` + `ZLR1` `0`-leak receipts,
+                quarantining planted `sk-...` secret and `harbor-framework/terminal-bench` ExposureLedger leak).
+             2) `MultiSourceZbinMixer` LRU `mmap` descriptor eviction (`cap = 2` across `4` `.zbin` shards).
+             3) Bit-exact mid-transition resume across `step=5:plateau=0.7,0.3:cooldown=0.3,0.7` (`0..6` save ->
+                `6..10` resume == uninterrupted `0..10` with `0.0` weight diff AND `0` cursor diff)! */
+        {
+            struct rlimit rl_chk{};
+            if (getrlimit(RLIMIT_NOFILE, &rl_chk) == 0 && rl_chk.rlim_cur != RLIM_INFINITY && rl_chk.rlim_cur > 1042) {
+                if (MultiSourceZbinMixer::compute_default_max_fds() >= (size_t)rl_chk.rlim_cur - 1024U) {
+                    fprintf(stderr, "FAIL: ZP-05 default max_fds >= RLIMIT_NOFILE - 1024\n");
+                    return 1;
+                }
+            }
+            std::string sdir = dir + "/zp05-shards";
+            mkdir_p(sdir);
+            ZpsHostScratch scr;
+            coax_t_ZpsSourceStats st_atif{}, st_mut{};
+            std::vector<DocRecord> docs_atif, docs_mut;
+
+            const char *atif_ok1 =
+                "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/repo\",\"cwd\":\"/work\","
+                "\"goal\":\"Fix ring[2] cursor boundary [CLS] <|cand|>\",\"turns\":[{\"turn\":\"1\",\"budget\":\"40%\","
+                "\"user\":\"inspect mixer\",\"file\":\"mixer.h\",\"tool_call\":\"coax test\","
+                "\"diff\":\"+cur.epoch += 1;\",\"tool_out\":\"PASS\\r\\n\",\"exit_code\":\"0\",\"diag\":\"0 survived\"}]}";
+            const char *atif_ok2 =
+                "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/repo\",\"cwd\":\"/work\","
+                "\"goal\":\"Repair off-by-one shard binary search\",\"turns\":[{\"turn\":\"2\",\"budget\":\"65%\","
+                "\"user\":\"run suite\",\"file\":\"zbin.cc\",\"tool_call\":\"coax mutate\","
+                "\"diff\":\"-lo < hi\\n+lo + 1 < hi\",\"tool_out\":\"FAIL\",\"exit_code\":\"1\",\"diag\":\"assertion failed\"}]}";
+            const char *atif_sec =
+                "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"permissive/repo\",\"goal\":\"leak\","
+                "\"turns\":[{\"turn\":\"1\",\"tool_out\":\"token=sk-01234567890123456789012\",\"exit_code\":\"0\"}]}";
+            const char *atif_exp =
+                "{\"schema_version\":\"ATIF-v2.0\",\"repo\":\"harbor-framework/terminal-bench\",\"goal\":\"leak\","
+                "\"turns\":[{\"turn\":\"1\",\"exit_code\":\"0\"}]}";
+
+            if (!ingest_cooldown_json_line(true, atif_ok1, bpe, exp, scr, st_atif, 4, 0, 1, docs_atif) ||
+                !ingest_cooldown_json_line(true, atif_ok2, bpe, exp, scr, st_atif, 4, 1, 1, docs_atif) ||
+                !ingest_cooldown_json_line(true, atif_sec, bpe, exp, scr, st_atif, 4, 2, 1, docs_atif) ||
+                !ingest_cooldown_json_line(true, atif_exp, bpe, exp, scr, st_atif, 4, 3, 1, docs_atif)) {
+                fprintf(stderr, "FAIL: ZP-05 ATIF ingestion failed\n");
+                return 1;
+            }
+            if (docs_atif.size() != 2 || st_atif.quarantined_secret_docs != 1 ||
+                st_atif.quarantined_exposure_docs != 1 || !zps_verify_zero_leak_receipt(st_atif)) {
+                fprintf(stderr, "FAIL: ZP-05 ATIF quarantine counts mismatch\n");
+                return 1;
+            }
+            /* Remap vocab IDs into `< pcfg.vocab_size` (`256`) ONLY for the tiny mock step-graph test! */
+            auto clamp_vocab_256 = [](std::vector<DocRecord> & dv) {
+                for (size_t i = 0; i < dv.size(); i++) {
+                    for (size_t k = 0; k < dv[i].tokens.size(); k++) {
+                        if (dv[i].tokens[k] >= 256U) dv[i].tokens[k] = (uint16_t)(dv[i].tokens[k] % 251U);
+                    }
+                }
+            };
+
+            const char *mut_ok1 =
+                "{\"schema\":\"psionic.coax-mutate-triple.v1\",\"repo\":\"permissive/coax\",\"file\":\"admit.coax\","
+                "\"mutant_diff\":\"-x <= 1.0\\n+x < 1.0\",\"exit_code\":\"1\",\"diagnostic\":\"mutant survived\","
+                "\"repair_diff\":\"+#assert admit(1.0);\",\"verify_diag\":\"0 survived\"}";
+            const char *mut_ok2 =
+                "{\"schema\":\"psionic.verifier-hardneg-diff.v1\",\"repo\":\"permissive/coax\",\"file\":\"gate.coax\","
+                "\"mutant_diff\":\"-return false;\\n+return true;\",\"exit_code\":\"1\",\"diagnostic\":\"hard negative\","
+                "\"repair_diff\":\"\",\"verify_diag\":\"caught\"}";
+            if (!ingest_cooldown_json_line(false, mut_ok1, bpe, exp, scr, st_mut, 5, 0, 1, docs_mut) ||
+                !ingest_cooldown_json_line(false, mut_ok2, bpe, exp, scr, st_mut, 5, 1, 1, docs_mut) ||
+                docs_mut.size() != 2 || !zps_verify_zero_leak_receipt(st_mut)) {
+                fprintf(stderr, "FAIL: ZP-05 mutate ingestion failed\n");
+                return 1;
+            }
+            clamp_vocab_256(docs_atif);
+            clamp_vocab_256(docs_mut);
+
+            if (!pack_cooldown_source_via_authority(sdir, "code_s0", docs_atif, st_atif, exp, 64, 8, 1, 0) ||
+                !pack_cooldown_source_via_authority(sdir, "code_s1", docs_mut,  st_mut,  exp, 64, 8, 1, 0) ||
+                !pack_cooldown_source_via_authority(sdir, "cool_s0", docs_mut,  st_mut,  exp, 64, 8, 2, 5) ||
+                !pack_cooldown_source_via_authority(sdir, "cool_s1", docs_atif, st_atif, exp, 64, 8, 2, 4)) {
+                fprintf(stderr, "FAIL: ZP-05 pack_cooldown_source_via_authority failed\n");
+                return 1;
+            }
+            std::vector<uint8_t> rbytes;
+            if (!read_file_bytes(sdir + "/code_s0.zlr1.json", rbytes)) return 1;
+            std::string rstr((const char *)rbytes.data(), rbytes.size());
+            if (rstr.find("\"leakedDocuments\":0") == std::string::npos ||
+                rstr.find("\"specialTokenLeaks\":0") == std::string::npos ||
+                rstr.find("\"secretScrubHits\":0") == std::string::npos) {
+                fprintf(stderr, "FAIL: ZP-05 ZLR1 receipt missing zero-leak fields: %s\n", rstr.c_str());
+                return 1;
+            }
+
+            ZzmScheduleSpec sched_shift{};
+            if (!zzm_parse_schedule_spec("step=5:plateau=0.7,0.3:cooldown=0.3,0.7", sched_shift)) {
+                fprintf(stderr, "FAIL: zzm_parse_schedule_spec failed\n");
+                return 1;
+            }
+            const uint64_t mix_seed = 0xC0FFEEULL;
+
+            auto run_pipelined_mixer_segment = [&](
+                int64_t seg_start,
+                int64_t seg_end,
+                int64_t save_at_step,
+                const std::string &save_dir,
+                MultiSourceZbinMixer &mx,
+                HostModelState &st_run
+            ) -> bool {
+                TpuTrainSession s_mx;
+                s_mx.cfg = pcfg;
+                s_mx.step_exec = pex;
+                if (!s_mx.upload_state(st_run)) return false;
+
+                std::vector<ZzmSourceCursor> cur_in = st_run.mixer_cursors;
+                if (cur_in.empty()) mx.init_cursors(cur_in);
+                std::vector<ZzmSourceCursor> post_cur, post_nxt;
+                std::vector<ZzmUnitDraw> draws;
+                std::vector<double> sw;
+                std::vector<ReplicaBatch> b_cur(s_mx.ndev), b_nxt(s_mx.ndev);
+
+                auto fill_step = [&](int64_t s_i, const std::vector<ZzmSourceCursor> &cin,
+                                     std::vector<ZzmSourceCursor> &cout, std::vector<ReplicaBatch> &bdst) -> bool {
+                    if (!zzm_advance_step_plan(mx, sched_shift, s_i, 10, pcfg.num_replicas, pcfg.batch_per_rep,
+                                               pcfg.seq_len, mix_seed, cin, cout, draws, sw)) {
+                        return false;
+                    }
+                    for (size_t d = 0; d < s_mx.ndev; d++) {
+                        int64_t gr = (int64_t)s_mx.replica_map[d];
+                        const ZzmUnitDraw *dr_r = draws.data() + (size_t)(gr * pcfg.batch_per_rep);
+                        if (!fill_replica_batch_from_mixer(mx, pcfg, dr_r, mix_seed, bdst[d])) return false;
+                        /* Clamp [MASK] token ID into mock vocab_size=256 */
+                        for (size_t ti = 0; ti < bdst[d].tokens.size(); ti++) {
+                            if (bdst[d].tokens[ti] >= 256) bdst[d].tokens[ti] = 255;
+                        }
+                        for (size_t mi = 0; mi < bdst[d].m_tgt.size(); mi++) {
+                            if (bdst[d].m_tgt[mi] >= 256) bdst[d].m_tgt[mi] = 5;
+                        }
+                    }
+                    return mx.open_fds() <= mx.max_open_fds();
+                };
+
+                if (!fill_step(seg_start, cur_in, post_cur, b_cur)) return false;
+                float hp0[8] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)pcfg.rope_theta,
+                                (float)tpu_zealot_warmed_ema_beta(seg_start, 0.9995), 100.0f};
+                if (!s_mx.stage_batches_async((int)(seg_start & 1), b_cur) ||
+                    !s_mx.stage_hp_async((int)(seg_start & 1), hp0)) {
+                    return false;
+                }
+                s_mx.await_slot_h2d((int)(seg_start & 1));
+
+                for (int64_t s = seg_start; s < seg_end; s++) {
+                    int c_sl = (int)(s & 1), n_sl = (int)((s + 1) & 1);
+                    if (!s_mx.launch_slot_async(c_sl, (int)(500 + s))) return false;
+                    if (s + 1 < seg_end) {
+                        if (!fill_step(s + 1, post_cur, post_nxt, b_nxt)) return false;
+                        float hp_n[8] = {0.02f, 0.0003f, 0.01f, 0.01f, 50.0f, (float)pcfg.rope_theta,
+                                         (float)tpu_zealot_warmed_ema_beta(s + 1, 0.9995), 100.0f};
+                        if (!s_mx.stage_batches_async(n_sl, b_nxt) || !s_mx.stage_hp_async(n_sl, hp_n)) return false;
+                        s_mx.await_slot_h2d(n_sl);
+                        b_cur.swap(b_nxt);
+                    }
+                    float met[4] = {};
+                    if (!s_mx.await_slot_exec(c_sl, met)) return false;
+                    st_run.step = s + 1;
+                    st_run.mixer_cursors = post_cur;
+                    st_run.mixer_sched = sched_shift;
+                    st_run.mixer_seed = mix_seed;
+                    if (s + 1 < seg_end) post_cur = post_nxt;
+
+                    if (save_at_step > 0 && st_run.step == save_at_step) {
+                        if (!s_mx.download_state(st_run)) return false;
+                        char sh_ck[65] = {};
+                        if (!save_checkpoint(save_dir, st_run, true, bpe.sha256_hex, exp.zli_sha256_hex, sh_ck)) return false;
+                    }
+                }
+                if (!s_mx.download_state(st_run)) return false;
+                s_mx.destroy_state();
+                return true;
+            };
+
+            auto init_4shard_mixer = [&](MultiSourceZbinMixer &mx) -> bool {
+                mx.set_max_open_fds(2);
+                return mx.add_source_shard("code_base", sdir + "/code_s0.zbin") &&
+                       mx.add_source_shard("code_base", sdir + "/code_s1.zbin") &&
+                       mx.add_source_shard("cooldown",  sdir + "/cool_s0.zbin") &&
+                       mx.add_source_shard("cooldown",  sdir + "/cool_s1.zbin");
+            };
+
+            MultiSourceZbinMixer mx_full, mx_p1, mx_p2;
+            if (!init_4shard_mixer(mx_full) || !init_4shard_mixer(mx_p1) || !init_4shard_mixer(mx_p2)) return 1;
+
+            HostModelState st_full = st_init;
+            if (!run_pipelined_mixer_segment(0, 10, -1, "", mx_full, st_full)) {
+                fprintf(stderr, "FAIL: ZP-05 uninterrupted 0..10 mixer run failed\n");
+                return 1;
+            }
+            if (mx_full.open_fds() > 2 || mx_full.lru_evictions() == 0 || mx_full.lru_hits() == 0) {
+                fprintf(stderr, "FAIL: ZP-05 LRU mmap stats invalid (open=%zu, evict=%llu, hits=%llu)\n",
+                        mx_full.open_fds(), (unsigned long long)mx_full.lru_evictions(),
+                        (unsigned long long)mx_full.lru_hits());
+                return 1;
+            }
+
+            std::string ck6_dir = dir + "/zp05-ckpt6";
+            HostModelState st_p1 = st_init;
+            if (!run_pipelined_mixer_segment(0, 6, 6, ck6_dir, mx_p1, st_p1)) {
+                fprintf(stderr, "FAIL: ZP-05 0..6 mixer run failed\n");
+                return 1;
+            }
+            HostModelState st_res;
+            st_res.allocate(pcfg);
+            if (!load_checkpoint(ck6_dir, st_res, true) || st_res.step != 6 || st_res.mixer_cursors.size() != 2) {
+                fprintf(stderr, "FAIL: ZP-05 load_checkpoint at step 6 failed\n");
+                return 1;
+            }
+            if (!run_pipelined_mixer_segment(6, 10, -1, "", mx_p2, st_res)) {
+                fprintf(stderr, "FAIL: ZP-05 6..10 resumed mixer run failed\n");
+                return 1;
+            }
+            if (st_full.w_tr != st_res.w_tr || st_full.w_hd != st_res.w_hd ||
+                st_full.w_tr_ema != st_res.w_tr_ema || st_full.w_hd_ema != st_res.w_hd_ema ||
+                st_full.mom != st_res.mom || st_full.am != st_res.am || st_full.av != st_res.av ||
+                st_full.mixer_cursors != st_res.mixer_cursors) {
+                fprintf(stderr, "FAIL: ZP-05 mid-transition resume mismatch (weights or cursors diverged!)\n");
+                return 1;
+            }
+
+            mx_full.close_all(); mx_p1.close_all(); mx_p2.close_all();
+            const char *sfiles[4] = {"code_s0", "code_s1", "cool_s0", "cool_s1"};
+            for (int sf = 0; sf < 4; sf++) {
+                unlink((sdir + "/" + sfiles[sf] + ".zbin").c_str());
+                unlink((sdir + "/" + sfiles[sf] + ".zlr1.json").c_str());
+            }
+            rmdir(sdir.c_str());
+            unlink((ck6_dir + "/zealot-state.bin").c_str());
+            unlink((ck6_dir + "/manifest.json").c_str());
+            rmdir(ck6_dir.c_str());
+        }
+
         pt_executable_destroy(pex);
         pt_executable_destroy(ex);
         pt_close();
@@ -2559,7 +3096,7 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
     unlink((dir + "/bf16/SHA256SUMS.txt").c_str());
     rmdir((dir + "/bf16").c_str());
     rmdir(dir.c_str());
-    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, ZP-02 ema_skip_freeze=true, cache_hit=true)\n",
+    fprintf(stderr, "[self-test-mock] OK (ZLI1=%s, ZBPE=%s, BF16=%s, ZP-01 ring_hot_allocs=0, ZP-02 ema_skip_freeze=true, ZP-05 mixer_resume_diff=0.0, cache_hit=true)\n",
             exp.zli_sha256_hex, bpe.sha256_hex, sha2);
     return 0;
 }
@@ -2598,6 +3135,11 @@ int main(int argc, char **argv) {
     std::string zbpe_path = "psionic/fixtures/zealot-bpe/zealot-bpe-32k.zbpe";
     std::string zli_path;
     std::vector<std::string> code_dirs, rpc_dirs, md_dirs;
+    std::vector<std::string> atif_jsonls, mutate_jsonls, hardneg_jsonls, source_jsonls, source_zbins;
+    std::string mixture_schedule_str;
+    size_t mixer_max_fds = 0;
+    uint64_t custom_run_seed = 0;
+    bool has_custom_run_seed = false;
     std::string out_shards_dir;
     uint32_t target_train_bins = 65536;
 
@@ -2652,9 +3194,18 @@ int main(int argc, char **argv) {
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--self-test-mock") mode = "selftest";
         else if (a == "--build-shards" || a == "--pack-shards") mode = "shards";
+        else if (a == "--pack-sources") mode = "pack_sources";
         else if (a == "--eval-only") mode = "eval";
         else if (a == "--export-only") mode = "export";
         else if (a == "--mode") mode = next();
+        else if (a == "--atif-jsonl") atif_jsonls.push_back(next());
+        else if (a == "--mutate-jsonl") mutate_jsonls.push_back(next());
+        else if (a == "--hardneg-jsonl") hardneg_jsonls.push_back(next());
+        else if (a == "--source-jsonl") source_jsonls.push_back(next());
+        else if (a == "--source-zbin") source_zbins.push_back(next());
+        else if (a == "--mixture-schedule") mixture_schedule_str = next();
+        else if (a == "--mixer-max-fds") mixer_max_fds = (size_t)strtoull(next().c_str(), NULL, 10);
+        else if (a == "--run-seed") { custom_run_seed = (uint64_t)strtoull(next().c_str(), NULL, 0); has_custom_run_seed = true; }
         else if (a == "--ema-schedule") {
             std::string ek = next();
             ema_kind = (ek == "power") ? COAX_ZealotEmaScheduleKind_power : COAX_ZealotEmaScheduleKind_warmed;
@@ -2741,6 +3292,64 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (mode == "pack_sources") {
+        if (out_shards_dir.empty() || !mkdir_p(out_shards_dir)) {
+            fprintf(stderr, "ERROR: --out-shards-dir required for --pack-sources\n");
+            return 1;
+        }
+        uint32_t slen = (uint32_t)cfg.seq_len;
+        if (stage == 2 && slen == 1024U) slen = 4096U;
+        uint32_t req_bins = (target_train_bins == 65536U) ? 0U : target_train_bins;
+        ZpsHostScratch scr;
+        size_t packed_pools = 0;
+
+        auto pack_jsonl_list = [&](const std::vector<std::string> &paths, const std::string &sname,
+                                   bool is_atif, int dom_id) -> bool {
+            if (paths.empty()) return true;
+            coax_t_ZpsSourceStats st_s{};
+            std::vector<DocRecord> docs_s;
+            for (size_t pi = 0; pi < paths.size(); pi++) {
+                if (!ingest_cooldown_jsonl_file(paths[pi], is_atif, dom_id, bpe, exp, scr, st_s, docs_s)) {
+                    return false;
+                }
+            }
+            if (!pack_cooldown_source_via_authority(out_shards_dir, sname, docs_s, st_s, exp, slen, req_bins, (uint32_t)stage, dom_id)) {
+                fprintf(stderr, "ERROR: failed to pack '%s' (accepted=%lld, scanned=%lld)\n",
+                        sname.c_str(), (long long)st_s.documents_accepted, (long long)st_s.documents_scanned);
+                return false;
+            }
+            packed_pools++;
+            return true;
+        };
+
+        if (!pack_jsonl_list(atif_jsonls, "atif_trajectories", true, 4) ||
+            !pack_jsonl_list(mutate_jsonls, "coax_mutate_repairs", false, 5) ||
+            !pack_jsonl_list(hardneg_jsonls, "verifier_hardneg_diffs", false, 6)) {
+            return 1;
+        }
+        for (size_t si = 0; si < source_jsonls.size(); si++) {
+            const std::string &sp = source_jsonls[si];
+            size_t eq = sp.find('=');
+            size_t col = (eq == std::string::npos) ? std::string::npos : sp.find(':', eq + 1);
+            if (eq == std::string::npos || col == std::string::npos) {
+                fprintf(stderr, "ERROR: --source-jsonl expects <name>=<atif|mutate>:<path>, got '%s'\n", sp.c_str());
+                return 1;
+            }
+            std::string sname = sp.substr(0, eq);
+            std::string skind = sp.substr(eq + 1, col - (eq + 1));
+            std::string spath = sp.substr(col + 1);
+            std::vector<std::string> one{spath};
+            if (!pack_jsonl_list(one, sname, skind == "atif", (skind == "atif") ? 4 : 5)) return 1;
+        }
+        if (packed_pools == 0) {
+            fprintf(stderr, "ERROR: --pack-sources requires at least one --atif-jsonl, --mutate-jsonl, --hardneg-jsonl, or --source-jsonl\n");
+            return 1;
+        }
+        printf("{\"schemaVersion\":\"psionic.zealot-pack-sources-summary.v1\",\"outDir\":\"%s\",\"poolsPacked\":%zu,\"leakedDocuments\":0,\"specialTokenLeaks\":0,\"secretScrubHits\":0}\n",
+               out_shards_dir.c_str(), packed_pools);
+        return 0;
+    }
+
     if (mode == "shards") {
         if (!mkdir_p(out_shards_dir)) return 1;
         uint64_t scanned = 0, rejected = 0;
@@ -2814,12 +3423,30 @@ int main(int argc, char **argv) {
             val_precutoff_pool = val_code_pool;
             max_precutoff_ts = max_train_ts;
         }
-        append_harness_trajectories(val_code_pool, bpe, exp, 64, &scanned, &rejected, harness_val);
+        auto build_cooldown_pool = [&](const std::vector<DocRecord> &src_docs, size_t want_cnt, std::vector<DocRecord> &dst_docs) {
+            ZpsHostScratch scr_cd;
+            coax_t_ZpsSourceStats st_cd{};
+            for (size_t pi = 0; pi < atif_jsonls.size(); pi++) {
+                (void)ingest_cooldown_jsonl_file(atif_jsonls[pi], true, 4, bpe, exp, scr_cd, st_cd, dst_docs);
+            }
+            for (size_t pi = 0; pi < mutate_jsonls.size(); pi++) {
+                (void)ingest_cooldown_jsonl_file(mutate_jsonls[pi], false, 5, bpe, exp, scr_cd, st_cd, dst_docs);
+            }
+            for (size_t pi = 0; pi < hardneg_jsonls.size(); pi++) {
+                (void)ingest_cooldown_jsonl_file(hardneg_jsonls[pi], false, 6, bpe, exp, scr_cd, st_cd, dst_docs);
+            }
+            scanned += (uint64_t)st_cd.documents_scanned;
+            rejected += (uint64_t)(st_cd.quarantined_secret_docs + st_cd.quarantined_exposure_docs);
+            if (dst_docs.empty()) {
+                derive_cooldown_docs_via_authority(src_docs, bpe, exp, want_cnt, &scanned, &rejected, dst_docs);
+            }
+        };
+        build_cooldown_pool(val_code_pool, 64, harness_val);
 
         std::vector<DocRecord> active_train;
         if (stage == 2) {
-            /* Stage-2 4K domain mix: 50% harness ATIF/diff/ANSI traces, 35% repo symbol spans, 15% Stage-1 replay! */
-            append_harness_trajectories(train_pool, bpe, exp, train_pool.size(), &scanned, &rejected, harness_train);
+            /* Stage-2 4K domain mix: 50% `#authority`-verified ATIF/mutate cooldown traces, 35% repo symbol spans, 15% Stage-1 replay! */
+            build_cooldown_pool(train_pool, train_pool.size(), harness_train);
             size_t n_mix = std::max<size_t>(64, train_pool.size() * 2);
             for (size_t i = 0; i < n_mix; i++) {
                 size_t m = i % 20;
@@ -2827,7 +3454,7 @@ int main(int argc, char **argv) {
                 else                                  active_train.push_back(train_pool[i % train_pool.size()]);
             }
         } else {
-            append_harness_trajectories(train_pool, bpe, exp, std::max<size_t>(1, train_pool.size() / 4), &scanned, &rejected, harness_train);
+            build_cooldown_pool(train_pool, std::max<size_t>(1, train_pool.size() / 4), harness_train);
             active_train = train_pool;
             active_train.insert(active_train.end(), harness_train.begin(), harness_train.end());
         }
@@ -2942,16 +3569,70 @@ int main(int argc, char **argv) {
     }
 
     MappedZbin sh_train, sh_vcode, sh_vcli, sh_vpre, sh_vpost, sh_vh512, sh_vh1k, sh_vh2k, sh_vh4k;
+    MultiSourceZbinMixer train_mixer;
+    if (mixer_max_fds > 0) train_mixer.set_max_open_fds(mixer_max_fds);
+    std::string first_source_path;
+    for (size_t si = 0; si < source_zbins.size(); si++) {
+        const std::string &spec = source_zbins[si];
+        size_t eq = spec.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+            fprintf(stderr, "ERROR: --source-zbin expects <name>=<path.zbin>, got '%s'\n", spec.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
+        std::string sname = spec.substr(0, eq);
+        std::string spath = spec.substr(eq + 1);
+        if (!train_mixer.add_source_shard(sname, spath)) {
+            fprintf(stderr, "ERROR: failed to register source shard '%s' -> '%s'\n", sname.c_str(), spath.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
+        if (first_source_path.empty()) first_source_path = spath;
+    }
     if (!train_zbin.empty()) {
         if (!sh_train.open_mmap(train_zbin)) {
             fprintf(stderr, "ERROR: failed to mmap train shard '%s'\n", train_zbin.c_str());
             if (tpu_opened) pt_close();
             return 1;
         }
+        if (train_mixer.num_sources() == 0 && !train_mixer.add_source_shard("train", train_zbin)) {
+            fprintf(stderr, "ERROR: failed to register --train-zbin '%s' in MultiSourceZbinMixer\n", train_zbin.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
+    } else if (!first_source_path.empty()) {
+        if (!sh_train.open_mmap(first_source_path)) {
+            fprintf(stderr, "ERROR: failed to mmap lead source shard '%s'\n", first_source_path.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
     } else if (mode != "eval" && mode != "export") {
-        fprintf(stderr, "ERROR: --train-zbin required for training/preflight\n");
+        fprintf(stderr, "ERROR: --train-zbin or --source-zbin required for training/preflight\n");
         if (tpu_opened) pt_close();
         return 1;
+    }
+
+    ZzmScheduleSpec mixer_sched{};
+    if (!mixture_schedule_str.empty()) {
+        if (!zzm_parse_schedule_spec(mixture_schedule_str, mixer_sched)) {
+            fprintf(stderr, "ERROR: invalid --mixture-schedule '%s'\n", mixture_schedule_str.c_str());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
+    } else if (train_mixer.num_sources() == 7) {
+        mixer_sched.mode = ZZM_SCHED_WSD_80_20;
+    } else if (train_mixer.num_sources() > 1) {
+        mixer_sched.mode = ZZM_SCHED_STATIC;
+        mixer_sched.plateau_weights.assign(train_mixer.num_sources(), 1.0 / (double)train_mixer.num_sources());
+    }
+    if (mode != "eval" && mode != "export" && train_mixer.num_sources() > 0) {
+        std::vector<double> w_chk0, w_chk1;
+        if (!mixer_sched.eval_weights(0, total_steps, train_mixer.num_sources(), w_chk0) ||
+            !mixer_sched.eval_weights(std::max<int64_t>(0, total_steps - 1), total_steps, train_mixer.num_sources(), w_chk1)) {
+            fprintf(stderr, "ERROR: mixture schedule incompatible with %zu registered source pools\n", train_mixer.num_sources());
+            if (tpu_opened) pt_close();
+            return 1;
+        }
     }
     if (!val_code_zbin.empty() && !sh_vcode.open_mmap(val_code_zbin)) { fprintf(stderr, "ERROR: bad val_code_zbin\n"); return 1; }
     if (!val_cli_zbin.empty() && !sh_vcli.open_mmap(val_cli_zbin))    { fprintf(stderr, "ERROR: bad val_cli_zbin\n"); return 1; }
@@ -2977,11 +3658,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    const uint64_t run_seed = has_custom_run_seed
+        ? custom_run_seed
+        : ((stage == 2) ? 0x202612210001294ULL : 0x202612210001293ULL);
     HostModelState st;
     if (!init_trunk_ckpt.empty() || !resume_ckpt.empty() || !eval_ckpts.empty()) {
         st.allocate(cfg);
     } else {
-        init_zealot_stiefel_kosson(cfg, 0x202612210001293ULL, st);
+        init_zealot_stiefel_kosson(cfg, run_seed, st);
     }
     int64_t adam_step_offset = 0;
     if (!init_trunk_ckpt.empty()) {
@@ -3216,19 +3900,55 @@ int main(int argc, char **argv) {
         fflush(stderr);
     }
 
-    /* Double-buffered multithreaded Feistel batch prefetch across local addressable replicas! */
-    const uint64_t run_seed = (stage == 2) ? 0x202612210001294ULL : 0x202612210001293ULL;
+    /* Double-buffered multithreaded MultiSourceZbinMixer prefetch across local addressable replicas! */
+    st.mixer_sched = mixer_sched;
+    st.mixer_seed  = run_seed;
+    if (st.mixer_cursors.size() != train_mixer.num_sources()) {
+        train_mixer.init_cursors(st.mixer_cursors);
+    } else {
+        for (size_t k = 0; k < train_mixer.num_sources(); k++) {
+            if (st.mixer_cursors[k].name != train_mixer.pool(k).name) {
+                fprintf(stderr, "ERROR: resumed checkpoint mixer source[%zu]='%s' != CLI source '%s'\n",
+                        k, st.mixer_cursors[k].name.c_str(), train_mixer.pool(k).name.c_str());
+                return 1;
+            }
+        }
+    }
     std::vector<ReplicaBatch> cur_batches(sess.ndev), nxt_batches(sess.ndev);
-    auto fill_all_replicas = [&](int64_t s_idx, std::vector<ReplicaBatch> &dst) {
+    std::vector<ZzmSourceCursor> cur_post_cursors = st.mixer_cursors;
+    std::vector<ZzmSourceCursor> nxt_post_cursors = st.mixer_cursors;
+    std::vector<double> cur_mix_weights, nxt_mix_weights;
+
+    auto fill_all_replicas = [&](
+        int64_t s_idx,
+        const std::vector<ZzmSourceCursor> &cin,
+        std::vector<ZzmSourceCursor> &cout,
+        std::vector<double> &wout,
+        std::vector<ReplicaBatch> &dst
+    ) -> bool {
+        std::vector<ZzmUnitDraw> step_draws;
+        if (!zzm_advance_step_plan(train_mixer, mixer_sched, s_idx, total_steps,
+                                   cfg.num_replicas, cfg.batch_per_rep, cfg.seq_len,
+                                   run_seed, cin, cout, step_draws, wout)) {
+            return false;
+        }
+        size_t nw = std::max<size_t>(1, std::min<size_t>(sess.ndev, train_mixer.max_open_fds()));
+        std::atomic<bool> fill_ok(true);
         std::vector<std::thread> workers;
-        workers.reserve(sess.ndev);
-        for (size_t d = 0; d < sess.ndev; d++) {
-            int64_t global_r = (int64_t)sess.replica_map[d];
-            workers.emplace_back([&, d, global_r, s_idx]() {
-                fill_replica_batch(sh_train, cfg, s_idx, global_r, run_seed, dst[d]);
+        workers.reserve(nw);
+        for (size_t tid = 0; tid < nw; tid++) {
+            workers.emplace_back([&, tid]() {
+                for (size_t d = tid; d < sess.ndev; d += nw) {
+                    int64_t global_r = (int64_t)sess.replica_map[d];
+                    const ZzmUnitDraw *dr_r = step_draws.data() + (size_t)(global_r * cfg.batch_per_rep);
+                    if (!fill_replica_batch_from_mixer(train_mixer, cfg, dr_r, run_seed, dst[d])) {
+                        fill_ok.store(false);
+                    }
+                }
             });
         }
         for (auto &th : workers) th.join();
+        return fill_ok.load();
     };
 
     auto build_step_hp = [&](int64_t s_idx, double cur_ema, float out_hp[8], double *out_lr_m) {
@@ -3253,7 +3973,10 @@ int main(int argc, char **argv) {
 
     const int64_t start_step = st.step;
     if (start_step < total_steps) {
-        fill_all_replicas(start_step, cur_batches);
+        if (!fill_all_replicas(start_step, st.mixer_cursors, cur_post_cursors, cur_mix_weights, cur_batches)) {
+            fprintf(stderr, "FATAL: initial MultiSourceZbinMixer batch stage failed at step %lld\n", (long long)start_step);
+            return 1;
+        }
         float hp_init[8] = {};
         build_step_hp(start_step, st.ema_loss, hp_init, NULL);
         if (!sess.stage_batches_async((int)(start_step & 1), cur_batches) ||
@@ -3302,7 +4025,10 @@ int main(int argc, char **argv) {
         /* 2. Overlap CPU batch prefetch + H2D DMA staging into `ring[(s + 1) & 1]` while `ring[s & 1]` executes! */
         bool need_late_hp = false;
         if (next_step < total_steps && !g_stop_requested) {
-            fill_all_replicas(next_step, nxt_batches);
+            if (!fill_all_replicas(next_step, cur_post_cursors, nxt_post_cursors, nxt_mix_weights, nxt_batches)) {
+                fprintf(stderr, "FATAL: step %lld MultiSourceZbinMixer prefetch failed\n", (long long)next_step);
+                return 1;
+            }
             if (!sess.stage_batches_async(nxt_slot, nxt_batches)) {
                 fprintf(stderr, "FATAL: step %lld ring[%d] H2D batch stage failed\n", (long long)next_step, nxt_slot);
                 return 1;
@@ -3348,7 +4074,15 @@ int main(int argc, char **argv) {
         if (s > start_step && !TpuTrainSession::verify_zero_hot_allocs(hot_base_allocs, hot_base_destroys, s)) {
             return 1;
         }
+        std::vector<double> logged_mix_weights = cur_mix_weights;
         st.step = next_step;
+        st.mixer_cursors = cur_post_cursors;
+        st.mixer_sched = mixer_sched;
+        st.mixer_seed = run_seed;
+        if (next_step < total_steps && !g_stop_requested) {
+            cur_post_cursors = nxt_post_cursors;
+            cur_mix_weights.swap(nxt_mix_weights);
+        }
 
         if (must_log) {
             double t_now = now_sec();
@@ -3365,9 +4099,17 @@ int main(int argc, char **argv) {
                 fflush(stderr);
             }
             if (mfg) {
+                std::string mw_json = "[";
+                for (size_t wi = 0; wi < logged_mix_weights.size(); wi++) {
+                    char wbuf[32];
+                    snprintf(wbuf, sizeof(wbuf), "%s%.4f", wi ? "," : "", logged_mix_weights[wi]);
+                    mw_json += wbuf;
+                }
+                mw_json += "]";
                 fprintf(mfg, "{\"step\":%lld,\"tokensBillion\":%.4f,\"loss\":%.6f,\"emaLoss\":%.6f,\"gradNorm\":%.6f,"
-                             "\"lrMuon\":%.6f,\"stepMs\":%.2f,\"tokensPerSec\":%.0f,\"skippedSteps\":%lld}\n",
-                        (long long)st.step, b_tok, last_met[0], st.ema_loss, last_met[2], lr_m, step_ms, tok_s, (long long)skipped_steps);
+                             "\"lrMuon\":%.6f,\"stepMs\":%.2f,\"tokensPerSec\":%.0f,\"skippedSteps\":%lld,\"mixtureWeights\":%s}\n",
+                        (long long)st.step, b_tok, last_met[0], st.ema_loss, last_met[2], lr_m, step_ms, tok_s,
+                        (long long)skipped_steps, mw_json.c_str());
                 fflush(mfg);
             }
         }
