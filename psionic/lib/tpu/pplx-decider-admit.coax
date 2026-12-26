@@ -8,15 +8,26 @@
 //   2. `line_4class` (`oa.zealot.meta-attn.v1`) -> locate spans + ordinal scores
 //   3. `cls_3class`  (`oa.zealot.verify.v1` / `route.v1`) -> decision soft logits
 #load "../pplx-locate.coax";
+#load "shard-plan.coax";
 #authority;
 
 TPU_IRONWOOD_CORE_HBM_MIB :: 96972; // 94.7 GiB usable HBM3E per Ironwood PJRT core
 TPU_ZEALOT_96M_TRAIN_MIB  :: 4096;  // frozen 96M trunk + ZCT1 LoRA + FP32 AdamW
 TPU_ZEALOT_350M_TRAIN_MIB :: 14336; // Zealot-Large-350M student + FP32 optimizer
+TPU_PPLX_DISTILL_TARGETS  :: 6;
 
 TpuPplxSharding :: enum u8 { dp2; tp2; }
 TpuPplxZealotTopo :: enum u8 { cand_binary; line_7class; line_4class; cls_3class; }
 TpuPplxAdmitStatus :: enum u8 { ok; bucket; oom; }
+TpuPplxTensorRole :: enum u8 { replicated; out_sharded; in_sharded; }
+TpuPplxDistillTarget :: enum u8 {
+    zealot_evidence;
+    zealot_flag_sec;
+    zealot_meta_attn;
+    zealot_verify;
+    zealot_route;
+    zealot_large_350m;
+}
 
 TpuPplxCfg :: struct {
     kind: PplxKind;
@@ -130,6 +141,139 @@ tpu_pplx_admit :: (c: TpuPplxCfg, hbm_per_core_mib: int) -> TpuPplxPlan #export_
     };
 }
 
+// Plan Ironwood DP=2 / TP=2 safetensors shard ownership across hosts via `shard-plan.coax`.
+tpu_pplx_plan_shards :: (
+    c: TpuPplxCfg,
+    n_hosts: int,
+    local_devs_per_host: int,
+    out_owner_host: [] int,
+    out_host_bytes: [] int
+) -> SpPlanStatus #export_c #effects(all) {
+    kind_u8 := ifx c.kind == PplxKind.flash_4b then cast(u8)1 else cast(u8)0;
+    t := pplx_target(kind_u8, c.seq_len);
+    if t.status != PplxStatus.ok { return SpPlanStatus.bounds; }
+    tp := ifx c.sharding == TpuPplxSharding.tp2 then 2 else 1;
+    total_devs := n_hosts * local_devs_per_host;
+    s_bytes: [PPLX_MAX_SHARDS] int;
+    s_roles: [PPLX_MAX_SHARDS] u8;
+    seed_zero: [SP_MAX_HOSTS] int;
+    for s: 0..<t.shards {
+        s_bytes[s] = t.shard[s].bytes;
+        s_roles[s] = cast(u8)SpShardRole.backbone;
+    }
+    return sp_plan_shards(
+        n_hosts,
+        local_devs_per_host,
+        tp,
+        total_devs,
+        s_bytes[0..<t.shards],
+        s_roles[0..<t.shards],
+        seed_zero[..],
+        out_owner_host,
+        out_host_bytes
+    );
+}
+
+// Compute exact per-replica weight slice (`replicated`, `out_sharded` -> `tp_row`,
+// `in_sharded` -> `tp_col`) via `shard-plan.coax`.
+tpu_pplx_slice_weight :: (
+    c: TpuPplxCfg,
+    replica_id: int,
+    total_devs: int,
+    role: u8,
+    dim0: int,
+    dim1: int,
+    elem_bytes: int
+) -> SpTensorSlice #export_c #effects(all) {
+    if role > 2 { return SpTensorSlice.{ status = SpPlanStatus.role }; }
+    tp := ifx c.sharding == TpuPplxSharding.tp2 then 2 else 1;
+    sk := ifx role == 0 then cast(u8)SpSliceKind.replicated else (
+          ifx role == 1 then cast(u8)SpSliceKind.tp_row else cast(u8)SpSliceKind.tp_col);
+    return sp_tensor_slice(replica_id, tp, total_devs, sk, dim0, dim1, elem_bytes, 0, 0); // mutant: equivalent (num_experts and expert_id are unused by sp_tensor_slice when slice_kind != ep_expert)
+}
+
+// Slice concatenated GDN `[Q (K_dim); K (K_dim); V (V_dim)]` tensors (`in_proj_qkv`, `conv1d`, `lora_b`)
+// for `part` in `{0=Q, 1=K, 2=V}` so each TP rank receives its exact contiguous head partition.
+tpu_pplx_gdn_subslice :: (
+    c: TpuPplxCfg,
+    replica_id: int,
+    total_devs: int,
+    part: u8,
+    cols: int,
+    elem_bytes: int
+) -> SpTensorSlice #export_c #effects(all) {
+    if part > 2 { return SpTensorSlice.{ status = SpPlanStatus.role }; }
+    sh := ifx c.kind == PplxKind.decider_27b then PPLX_27B_SHAPE else PPLX_FLASH_4B_SHAPE;
+    k_rows := sh.linear_k_heads * sh.linear_k_dim;
+    v_rows := sh.linear_v_heads * sh.linear_v_dim;
+    base_row := ifx part == 0 then 0 else (ifx part == 1 then k_rows else 2 * k_rows);
+    sub_rows := ifx part == 2 then v_rows else k_rows;
+    sl := tpu_pplx_slice_weight(c, replica_id, total_devs, 1, sub_rows, cols, elem_bytes);
+    if sl.status == SpPlanStatus.ok {
+        sl.row_off = sl.row_off + base_row;
+    }
+    return sl;
+}
+
+// Map all 6 Zealot distillation targets onto `ZcCartridgeHeadTopo` (`0..3`, or `-1` on invalid target).
+tpu_pplx_target_head_topo :: (target: u8) -> int #export_c #effects(all) {
+    if target >= TPU_PPLX_DISTILL_TARGETS { return -1; }
+    if target == 0 { return 0; }
+    if target == 1 { return 1; }
+    if target == 2 { return 2; }
+    return 3;
+}
+
+tpu_pplx_target_needs_locate :: (target: u8) -> bool #export_c #effects(all) {
+    return target == 1 || target == 2 || target == 5;
+}
+
+// Map per-`[LINE]` byte interval `[line_start, line_end)` + Locate verbatim span `[span_start, span_end)`
+// (`span_end` exclusive) + teacher 7-way severity (`0..6`) onto `line_7class` (`Zealot-Flag-Sec`),
+// enforcing hard-negative benign label `0` on parameterized-SQL / safe-cmd contrasts.
+tpu_pplx_flag_sec_line_class :: (
+    line_start: int,
+    line_end: int,
+    span_start: int,
+    span_end: int,
+    span_score: f32,
+    cutoff: f64,
+    sev_class: int,
+    is_safe_contrast: bool
+) -> int #export_c #effects(all) {
+    if line_start < 0 || line_end <= line_start || sev_class < 0 || sev_class > 6 { return -1; }
+    if !psionic_tensor_finite_bits(f32_bits(span_score)) || !psionic_tensor_finite_bits(f32_bits(f32(cutoff))) {
+        return -1;
+    }
+    if is_safe_contrast || sev_class == 0 { return 0; }
+    if span_end <= span_start || f64(span_score) < cutoff { return 0; }
+    if span_start < line_end && span_end > line_start {
+        return sev_class;
+    }
+    return 0;
+}
+
+// Map per-`[LINE]` byte interval + Locate verbatim error/traceback span + teacher 4-way ordinal (`0..3`)
+// onto `line_4class` (`Zealot-MetaAttn`).
+tpu_pplx_meta_attn_line_class :: (
+    line_start: int,
+    line_end: int,
+    span_start: int,
+    span_end: int,
+    span_score: f32,
+    cutoff: f64,
+    ordinal_score: int
+) -> int #export_c #effects(all) {
+    if line_start < 0 || line_end <= line_start || ordinal_score < 0 || ordinal_score > 3 { return -1; }
+    if !psionic_tensor_finite_bits(f32_bits(span_score)) || !psionic_tensor_finite_bits(f32_bits(f32(cutoff))) {
+        return -1;
+    }
+    if span_end > span_start && f64(span_score) >= cutoff && span_start < line_end && span_end > line_start {
+        return ifx ordinal_score < 2 then 2 else ordinal_score; // mutant: equivalent (at ordinal_score == 2 both branches return 2)
+    }
+    return ordinal_score;
+}
+
 // ============================================================================
 // Verification Suite (0 surviving mutants)
 // ============================================================================
@@ -197,4 +341,96 @@ tpu_pplx_admit :: (c: TpuPplxCfg, hbm_per_core_mib: int) -> TpuPplxPlan #export_
     b = c_tp; b.max_markers = 1; #assert tpu_pplx_admit(b, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxAdmitStatus.ok;
     #assert tpu_pplx_admit(c_tp, 1023).status == TpuPplxAdmitStatus.oom;
     #assert tpu_pplx_admit(c_4, 1024).status == TpuPplxAdmitStatus.oom;
+}
+
+#test "Ironwood shard-plan.coax DP=2 / TP=2 slicing, GDN QKV sub-blocks, and Zealot 6-target contrast mapping" {
+    c27_tp := tpu_pplx_default_cfg(0, 1, 16384, true);
+    c27_dp := tpu_pplx_default_cfg(0, 0, 8192, false);
+    c4_tp  := tpu_pplx_default_cfg(1, 1, 4096, false);
+
+    owners: [16] int;
+    host_b: [4] int;
+    #assert tpu_pplx_plan_shards(c27_tp, 1, 2, owners[..], host_b[..]) == SpPlanStatus.ok;
+    #assert owners[0] == 0 && owners[10] == 0 && host_b[0] == 52170802736;
+    #assert tpu_pplx_plan_shards(c27_dp, 2, 1, owners[..], host_b[..]) == SpPlanStatus.ok;
+    #assert host_b[0] + host_b[1] == 52170802736 && host_b[0] > 0 && host_b[1] > 0;
+    #assert tpu_pplx_plan_shards(c4_tp, 1, 2, owners[..], host_b[..]) == SpPlanStatus.ok;
+    #assert owners[0] == 0 && owners[1] == 0 && host_b[0] > 7000000000 && host_b[0] < 10000000000;
+    #assert tpu_pplx_plan_shards(c27_dp, 3, 1, owners[..], host_b[..]) == SpPlanStatus.ok;
+    #assert tpu_pplx_plan_shards(c27_tp, 3, 1, owners[..], host_b[..]) == SpPlanStatus.topology;
+    c_bad_seq := c27_tp; c_bad_seq.seq_len = 0;
+    #assert tpu_pplx_plan_shards(c_bad_seq, 1, 2, owners[..], host_b[..]) == SpPlanStatus.bounds;
+    #assert tpu_pplx_plan_shards(c27_tp, 0, 2, owners[..], host_b[..]) == SpPlanStatus.topology;
+
+    // Replicated, output-sharded (tp_row), and input-sharded (tp_col) slices on TP=2 vs DP=2
+    sr := tpu_pplx_slice_weight(c27_tp, 1, 2, 0, 255, 5120, 2);
+    #assert sr.status == SpPlanStatus.ok && sr.row_off == 0 && sr.row_count == 255 && sr.col_byte_off == 0 && sr.slice_bytes == 255 * 5120 * 2;
+    so0 := tpu_pplx_slice_weight(c27_tp, 0, 2, 1, 17408, 5120, 2);
+    so1 := tpu_pplx_slice_weight(c27_tp, 1, 2, 1, 17408, 5120, 2);
+    #assert so0.status == SpPlanStatus.ok && so0.row_off == 0 && so0.row_count == 8704 && so0.slice_bytes == 8704 * 5120 * 2;
+    #assert so1.status == SpPlanStatus.ok && so1.row_off == 8704 && so1.row_count == 8704;
+    si1 := tpu_pplx_slice_weight(c27_tp, 1, 2, 2, 5120, 17408, 2);
+    #assert si1.status == SpPlanStatus.ok && si1.row_off == 0 && si1.row_count == 5120 && si1.col_byte_off == 8704 * 2 && si1.col_byte_len == 8704 * 2;
+    sdp := tpu_pplx_slice_weight(c27_dp, 1, 2, 1, 17408, 5120, 2);
+    #assert sdp.status == SpPlanStatus.ok && sdp.row_off == 0 && sdp.row_count == 17408;
+    #assert tpu_pplx_slice_weight(c27_tp, 0, 2, 3, 5120, 5120, 2).status == SpPlanStatus.role;
+
+    // GDN [Q(2048); K(2048); V(6144 on 27B / 4096 on 4B)] sub-slices across TP=2
+    gq0 := tpu_pplx_gdn_subslice(c27_tp, 0, 2, 0, 5120, 2);
+    gq1 := tpu_pplx_gdn_subslice(c27_tp, 1, 2, 0, 5120, 2);
+    gk1 := tpu_pplx_gdn_subslice(c27_tp, 1, 2, 1, 5120, 2);
+    gv0 := tpu_pplx_gdn_subslice(c27_tp, 0, 2, 2, 5120, 2);
+    gv1 := tpu_pplx_gdn_subslice(c27_tp, 1, 2, 2, 5120, 2);
+    gv4 := tpu_pplx_gdn_subslice(c4_tp,  1, 2, 2, 2560, 2);
+    #assert gq0.row_off == 0 && gq0.row_count == 1024 && gq1.row_off == 1024 && gq1.row_count == 1024;
+    #assert gk1.row_off == 2048 + 1024 && gk1.row_count == 1024;
+    #assert gv0.row_off == 4096 && gv0.row_count == 3072 && gv1.row_off == 4096 + 3072 && gv1.row_count == 3072;
+    #assert gv4.row_off == 4096 + 2048 && gv4.row_count == 2048;
+    #assert tpu_pplx_gdn_subslice(c27_tp, 0, 2, 3, 5120, 2).status == SpPlanStatus.role;
+    #assert tpu_pplx_gdn_subslice(c27_tp, 5, 2, 2, 5120, 2).status == SpPlanStatus.bounds;
+
+    // Zealot 6-target topology & Locate requirements
+    #assert tpu_pplx_target_head_topo(0) == 0 && tpu_pplx_target_head_topo(1) == 1;
+    #assert tpu_pplx_target_head_topo(2) == 2 && tpu_pplx_target_head_topo(3) == 3;
+    #assert tpu_pplx_target_head_topo(4) == 3 && tpu_pplx_target_head_topo(5) == 3;
+    #assert tpu_pplx_target_head_topo(6) == -1;
+    #assert !tpu_pplx_target_needs_locate(0) && tpu_pplx_target_needs_locate(1) && tpu_pplx_target_needs_locate(2);
+    #assert !tpu_pplx_target_needs_locate(3) && !tpu_pplx_target_needs_locate(4) && tpu_pplx_target_needs_locate(5);
+
+    // Flag-Sec 7-class line mapping + parameterized-SQL / safe-cmd hard-negative contrast gate
+    inf := 1.0f32 / 0.0f32;
+    #assert tpu_pplx_flag_sec_line_class( 0, 40, 15, 30, 0.75f32, 0.5, 1, false) == 1; // line_start == 0 valid
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 15, 30, 0.75f32, 0.5, 1, false) == 1; // SQLi overlap
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 15, 30, 0.50f32, 0.5, 6, false) == 6; // exact cutoff == 0.5
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 15, 30, 0.49f32, 0.5, 2, false) == 0; // below cutoff
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 15, 30, 0.99f32, 0.5, 1, true)  == 0; // parameterized-SQL safe contrast -> benign 0!
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 15, 30, 0.90f32, 0.5, 0, false) == 0; // sev_class 0 -> 0
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 40, 50, 0.90f32, 0.5, 3, false) == 0; // touching right edge (span_start == line_end) -> no overlap
+    #assert tpu_pplx_flag_sec_line_class(10, 40,  0, 10, 0.90f32, 0.5, 3, false) == 0; // touching left edge (span_end == line_start) -> no overlap
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 39, 40, 0.90f32, 0.5, 4, false) == 4; // 1-byte overlap at right
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 10, 11, 0.90f32, 0.5, 5, false) == 5; // 1-byte overlap at left
+    #assert tpu_pplx_flag_sec_line_class(10, 40, 20, 20, 0.90f32, 0.5, 2, false) == 0; // empty span
+    #assert tpu_pplx_flag_sec_line_class(-1, 10,  0,  5, 0.90f32, 0.5, 1, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class( 0,  0,  0,  5, 0.90f32, 0.5, 1, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class(10, 10,  0,  5, 0.90f32, 0.5, 1, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class(10, 20, 12, 15, 0.90f32, 0.5, -1, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class(10, 20, 12, 15, 0.90f32, 0.5, 7, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class(10, 20, 12, 15, inf,     0.5, 1, false) == -1;
+    #assert tpu_pplx_flag_sec_line_class(10, 20, 12, 15, 0.90f32, f64(inf), 1, false) == -1;
+
+    // MetaAttn 4-class line mapping
+    #assert tpu_pplx_meta_attn_line_class( 0, 40, 15, 25, 0.50f32, 0.5, 0) == 2; // line_start == 0 valid
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 15, 25, 0.50f32, 0.5, 0) == 2; // overlap boosts 0 -> 2
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 15, 25, 0.80f32, 0.5, 1) == 2; // overlap boosts 1 -> 2
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 15, 25, 0.80f32, 0.5, 3) == 3; // preserves 3
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 15, 25, 0.49f32, 0.5, 1) == 1; // below cutoff -> keeps 1
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 40, 50, 0.80f32, 0.5, 1) == 1; // disjoint right
+    #assert tpu_pplx_meta_attn_line_class(10, 40,  0, 10, 0.80f32, 0.5, 1) == 1; // disjoint left
+    #assert tpu_pplx_meta_attn_line_class(10, 40, 20, 20, 0.80f32, 0.5, 1) == 1; // empty span
+    #assert tpu_pplx_meta_attn_line_class(-1, 10,  0,  5, 0.80f32, 0.5, 1) == -1;
+    #assert tpu_pplx_meta_attn_line_class(10, 10,  0,  5, 0.80f32, 0.5, 1) == -1;
+    #assert tpu_pplx_meta_attn_line_class(10, 20, 12, 15, 0.80f32, 0.5, -1) == -1;
+    #assert tpu_pplx_meta_attn_line_class(10, 20, 12, 15, 0.80f32, 0.5, 4) == -1;
+    #assert tpu_pplx_meta_attn_line_class(10, 20, 12, 15, inf,     0.5, 1) == -1;
+    #assert tpu_pplx_meta_attn_line_class(10, 20, 12, 15, 0.80f32, f64(inf), 1) == -1;
 }

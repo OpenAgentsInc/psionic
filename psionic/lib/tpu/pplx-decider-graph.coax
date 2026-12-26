@@ -1,18 +1,10 @@
 // Deterministic textual StableHLO MLIR emitter for zero-Python Cloud TPU v7
-// Ironwood execution of `perplexity-ai/pplx-decider-v1.3` (27B, 64L) and
-// `perplexity-ai/pplx-decider-flash-v1.3` (4B, 32L):
-//   - Qwen3.5 centered RMSNorm `(1 + weight)` in FP32
-//   - Gated DeltaNet linear-attention layers (`in_proj_{qkv,z,a,b}`, depthwise
-//     causal conv1d k=4 + SiLU, L2 Q/K norm, gated delta recurrence, gated
-//     RMSNorm, `out_proj`) + SwiGLU MLP
-//   - Non-causal / block-isolated full-attention layers (`q_proj` [Q, gate],
-//     centered QK RMSNorm, partial split-half RoPE rotary_dim=64, boolean
-//     full/isolated mask `stablehlo.select`, sigmoid output gate, `o_proj`)
-//   - `[255, D]` `readout.safetensors` marker gather & pre-temperature logits
-//   - Optional toggleable rank-64 Locate LoRA + `SpanHead` v3 StableHLO subgraph
-//   - DP=2 (`tp_ways=1`, zero collectives) and TP=2 (`tp_ways=2`, cross-replica
-//     `stablehlo.all_reduce` sum over `replica_groups = dense<[[0, 1]]>`)
+// Ironwood execution of `perplexity-ai/pplx-decider-v1.3` (27B, 64L = 48 WY-GDN
+// + 16 non-causal/isolated full-attention) and `pplx-decider-flash-v1.3` (4B, 32L),
+// plus the on-chip soft-logit & verbatim-span teacher->student bridge into
+// `zealot-distill-graph.coax` and `zealot-cartridge-graph.coax` (`psionic#1309`).
 #load "pplx-decider-admit.coax";
+#load "zealot-cartridge-graph.coax";
 
 TpuPplxEmitStatus :: enum u8 { ok; invalid_cfg; capacity; }
 
@@ -50,19 +42,36 @@ pdw_int :: (out: [] u8, w: [] PdMlirWriter, v: int) #effects(all) {
     w[0].pos = w[0].pos + k;
 }
 
+pdw_t1 :: (out: [] u8, w: [] PdMlirWriter, a: int, ty: string) #effects(all) {
+    pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
+}
+
 pdw_t2 :: (out: [] u8, w: [] PdMlirWriter, a: int, b: int, ty: string) #effects(all) {
     pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x");
     pdw_int(out, w, b); pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
 }
 
-pdw_t1 :: (out: [] u8, w: [] PdMlirWriter, a: int, ty: string) #effects(all) {
-    pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
+pdw_t3 :: (out: [] u8, w: [] PdMlirWriter, a: int, b: int, c: int, ty: string) #effects(all) {
+    pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x"); pdw_int(out, w, b);
+    pdw_str(out, w, "x"); pdw_int(out, w, c); pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
+}
+
+pdw_t4 :: (out: [] u8, w: [] PdMlirWriter, a: int, b: int, c: int, d: int, ty: string) #effects(all) {
+    pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x"); pdw_int(out, w, b);
+    pdw_str(out, w, "x"); pdw_int(out, w, c); pdw_str(out, w, "x"); pdw_int(out, w, d);
+    pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
+}
+
+pdw_t5 :: (out: [] u8, w: [] PdMlirWriter, a: int, b: int, c: int, d: int, e: int, ty: string) #effects(all) {
+    pdw_str(out, w, "tensor<"); pdw_int(out, w, a); pdw_str(out, w, "x"); pdw_int(out, w, b);
+    pdw_str(out, w, "x"); pdw_int(out, w, c); pdw_str(out, w, "x"); pdw_int(out, w, d);
+    pdw_str(out, w, "x"); pdw_int(out, w, e); pdw_str(out, w, "x"); pdw_str(out, w, ty); pdw_str(out, w, ">");
 }
 
 pdw_all_reduce_2d :: (out: [] u8, w: [] PdMlirWriter, dst: string, src: string, r: int, c: int, ty: string, tp: int) #effects(all) {
     if tp <= 1 {
         pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, " = stablehlo.add ");
-        pdw_str(out, w, src); pdw_str(out, w, ", %z_ar : "); pdw_t2(out, w, r, c, ty); pdw_str(out, w, "\n");
+        pdw_str(out, w, src); pdw_str(out, w, ", "); pdw_str(out, w, src); pdw_str(out, w, " : "); pdw_t2(out, w, r, c, ty); pdw_str(out, w, "\n");
         return;
     }
     pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, " = \"stablehlo.all_reduce\"("); pdw_str(out, w, src);
@@ -74,90 +83,969 @@ pdw_all_reduce_2d :: (out: [] u8, w: [] PdMlirWriter, dst: string, src: string, 
 }
 
 // Qwen3.5 centered RMSNorm: y = (x / sqrt(mean(x^2) + 1e-6)) * (1 + w)
-pdg_emit_rmsnorm :: (out: [] u8, w: [] PdMlirWriter, N: int, D: int) #effects(all) {
-    pdw_str(out, w, "  func.func private @pd_rmsnorm_qwen35(%x: "); pdw_t2(out, w, N, D, "f32");
-    pdw_str(out, w, ", %w: "); pdw_t1(out, w, D, "f32");
-    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
-    pdw_str(out, w, "    %sq = stablehlo.multiply %x, %x : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+pdg_emit_rmsnorm_fn :: (out: [] u8, w: [] PdMlirWriter, fn_name: string, Rows: int, Cols: int) #effects(all) {
+    pdw_str(out, w, "  func.func private @"); pdw_str(out, w, fn_name);
+    pdw_str(out, w, "(%x: "); pdw_t2(out, w, Rows, Cols, "f32");
+    pdw_str(out, w, ", %w: "); pdw_t1(out, w, Cols, "f32");
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %sq = stablehlo.multiply %x, %x : "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n");
     pdw_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
     pdw_str(out, w, "    %ss = stablehlo.reduce(%sq init: %z0) applies stablehlo.add across dimensions = [1] : (");
-    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %dc = stablehlo.constant dense<"); pdw_int(out, w, D); pdw_str(out, w, ".0> : tensor<f32>\n");
-    pdw_str(out, w, "    %db = stablehlo.broadcast_in_dim %dc, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %ms = stablehlo.divide %ss, %db : "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
+    pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %dc = stablehlo.constant dense<"); pdw_int(out, w, Cols); pdw_str(out, w, ".0> : tensor<f32>\n");
+    pdw_str(out, w, "    %db = stablehlo.broadcast_in_dim %dc, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ms = stablehlo.divide %ss, %db : "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
     pdw_str(out, w, "    %ep = stablehlo.constant dense<1.0e-06> : tensor<f32>\n");
-    pdw_str(out, w, "    %epb = stablehlo.broadcast_in_dim %ep, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %va = stablehlo.add %ms, %epb : "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %inv = stablehlo.rsqrt %va : "); pdw_t1(out, w, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %inv2 = stablehlo.broadcast_in_dim %inv, dims = [0] : ("); pdw_t1(out, w, N, "f32");
-    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %epb = stablehlo.broadcast_in_dim %ep, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %va = stablehlo.add %ms, %epb : "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %inv = stablehlo.rsqrt %va : "); pdw_t1(out, w, Rows, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %inv2 = stablehlo.broadcast_in_dim %inv, dims = [0] : ("); pdw_t1(out, w, Rows, "f32");
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n");
     pdw_str(out, w, "    %one = stablehlo.constant dense<1.0> : tensor<f32>\n");
-    pdw_str(out, w, "    %one1 = stablehlo.broadcast_in_dim %one, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %wp1 = stablehlo.add %one1, %w : "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %wb = stablehlo.broadcast_in_dim %wp1, dims = [1] : ("); pdw_t1(out, w, D, "f32");
-    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %xn = stablehlo.multiply %x, %inv2 : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %y = stablehlo.multiply %xn, %wb : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    return %y : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+    pdw_str(out, w, "    %one1 = stablehlo.broadcast_in_dim %one, dims = [] : (tensor<f32>) -> "); pdw_t1(out, w, Cols, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %wp1 = stablehlo.add %one1, %w : "); pdw_t1(out, w, Cols, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %wb = stablehlo.broadcast_in_dim %wp1, dims = [1] : ("); pdw_t1(out, w, Cols, "f32");
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %xn = stablehlo.multiply %x, %inv2 : "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %y = stablehlo.multiply %xn, %wb : "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %y : "); pdw_t2(out, w, Rows, Cols, "f32"); pdw_str(out, w, "\n  }\n\n");
 }
 
-// SwiGLU MLP block (supports TP=2 column-sharded gate/up + row-sharded down + all_reduce)
-pdg_emit_mlp :: (out: [] u8, w: [] PdMlirWriter, N: int, D: int, FF_local: int, tp: int) #effects(all) {
-    pdw_str(out, w, "  func.func private @pd_swiglu_mlp(%x: "); pdw_t2(out, w, N, D, "f32");
+// Inline toggleable rank-64 Locate LoRA addition via `stablehlo.if(%en_lora)`.
+pdg_emit_inline_lora :: (
+    out: [] u8, w: [] PdMlirWriter,
+    dst_ssa: string, base_ssa: string, x_f32_ssa: string, la_ssa: string, lb_ssa: string,
+    Rows: int, InD: int, OutD: int, R: int
+) #effects(all) {
+    pdw_str(out, w, "    "); pdw_str(out, w, dst_ssa); pdw_str(out, w, " = \"stablehlo.if\"(%en_lora) ({\n");
+    pdw_str(out, w, "      %lmid = stablehlo.dot_general "); pdw_str(out, w, x_f32_ssa); pdw_str(out, w, ", "); pdw_str(out, w, la_ssa);
+    pdw_str(out, w, ", contracting_dims = [1] x [1] : ("); pdw_t2(out, w, Rows, InD, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, R, InD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, R, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %lscb = stablehlo.broadcast_in_dim %lsc, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, Rows, R, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %lmsc = stablehlo.multiply %lmid, %lscb : "); pdw_t2(out, w, Rows, R, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %ldlt = stablehlo.dot_general %lmsc, "); pdw_str(out, w, lb_ssa);
+    pdw_str(out, w, ", contracting_dims = [1] x [1] : ("); pdw_t2(out, w, Rows, R, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, OutD, R, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, OutD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %lsum = stablehlo.add "); pdw_str(out, w, base_ssa); pdw_str(out, w, ", %ldlt : "); pdw_t2(out, w, Rows, OutD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      stablehlo.return %lsum : "); pdw_t2(out, w, Rows, OutD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    }, {\n");
+    pdw_str(out, w, "      stablehlo.return "); pdw_str(out, w, base_ssa); pdw_str(out, w, " : "); pdw_t2(out, w, Rows, OutD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    }) : (tensor<i1>) -> "); pdw_t2(out, w, Rows, OutD, "f32"); pdw_str(out, w, "\n");
+}
+
+// SwiGLU MLP block (`@pd_swiglu_mlp` on `[N, D]` and `@pd_swiglu_mlp_markers` on `[M, D]` for `prune_last`)
+pdg_emit_mlp_fn :: (
+    out: [] u8, w: [] PdMlirWriter, fn_name: string,
+    Rows: int, D: int, FF_local: int, tp: int, has_lora: bool, R: int
+) #effects(all) {
+    pdw_str(out, w, "  func.func private @"); pdw_str(out, w, fn_name);
+    pdw_str(out, w, "(%x: "); pdw_t2(out, w, Rows, D, "f32");
     pdw_str(out, w, ", %wg: "); pdw_t2(out, w, FF_local, D, "bf16");
     pdw_str(out, w, ", %wu: "); pdw_t2(out, w, FF_local, D, "bf16");
     pdw_str(out, w, ", %wd: "); pdw_t2(out, w, D, FF_local, "bf16");
-    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
-    pdw_str(out, w, "    %xb = stablehlo.convert %x : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %g = stablehlo.dot_general %xb, %wg, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %u = stablehlo.dot_general %xb, %wu, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %sig = stablehlo.logistic %g : "); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %silu = stablehlo.multiply %g, %sig : "); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %act = stablehlo.multiply %silu, %u : "); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %actb = stablehlo.convert %act : ("); pdw_t2(out, w, N, FF_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, FF_local, "bf16"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %loc = stablehlo.dot_general %actb, %wd, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, FF_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>");
+        pdw_str(out, w, ", %lag: "); pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", %lbg: "); pdw_t2(out, w, FF_local, R, "f32");
+        pdw_str(out, w, ", %lau: "); pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", %lbu: "); pdw_t2(out, w, FF_local, R, "f32");
+        pdw_str(out, w, ", %lad: "); pdw_t2(out, w, R, FF_local, "f32"); pdw_str(out, w, ", %lbd: "); pdw_t2(out, w, D, R, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, D, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %xb = stablehlo.convert %x : ("); pdw_t2(out, w, Rows, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, D, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %g0 = stablehlo.dot_general %xb, %wg, contracting_dims = [1] x [1] : (");
+    pdw_t2(out, w, Rows, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %u0 = stablehlo.dot_general %xb, %wu, contracting_dims = [1] x [1] : (");
+    pdw_t2(out, w, Rows, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, "\n");
+    g_use := "%g0"; u_use := "%u0";
+    if has_lora {
+        pdg_emit_inline_lora(out, w, "%g1", "%g0", "%x", "%lag", "%lbg", Rows, D, FF_local, R);
+        pdg_emit_inline_lora(out, w, "%u1", "%u0", "%x", "%lau", "%lbu", Rows, D, FF_local, R);
+        g_use = "%g1"; u_use = "%u1";
+    }
+    pdw_str(out, w, "    %sig = stablehlo.logistic "); pdw_str(out, w, g_use); pdw_str(out, w, " : "); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %silu = stablehlo.multiply "); pdw_str(out, w, g_use); pdw_str(out, w, ", %sig : "); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %act = stablehlo.multiply %silu, "); pdw_str(out, w, u_use); pdw_str(out, w, " : "); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %actb = stablehlo.convert %act : ("); pdw_t2(out, w, Rows, FF_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, FF_local, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %d0 = stablehlo.dot_general %actb, %wd, contracting_dims = [1] x [1] : (");
+    pdw_t2(out, w, Rows, FF_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rows, D, "f32"); pdw_str(out, w, "\n");
+    d_use := "%d0";
+    if has_lora {
+        pdg_emit_inline_lora(out, w, "%d1", "%d0", "%act", "%lad", "%lbd", Rows, FF_local, D, R);
+        d_use = "%d1";
+    }
     if tp <= 1 {
-        pdw_str(out, w, "    return %loc : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+        pdw_str(out, w, "    return "); pdw_str(out, w, d_use); pdw_str(out, w, " : "); pdw_t2(out, w, Rows, D, "f32"); pdw_str(out, w, "\n  }\n\n");
     } else {
-        pdw_all_reduce_2d(out, w, "%out", "%loc", N, D, "f32", tp);
-        pdw_str(out, w, "    return %out : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+        pdw_all_reduce_2d(out, w, "%out", d_use, Rows, D, "f32", tp);
+        pdw_str(out, w, "    return %out : "); pdw_t2(out, w, Rows, D, "f32"); pdw_str(out, w, "\n  }\n\n");
     }
 }
 
-// Non-causal / block-isolated full-attention layer kernel signature (mask: [N, N] i1)
-pdg_emit_full_attn :: (out: [] u8, w: [] PdMlirWriter, N: int, D: int, Q_local: int, KV_local: int, tp: int) #effects(all) {
+// Depthwise causal / block-isolated conv1d (k = 4) + SiLU for Qwen3.8 GDN.
+pdg_emit_gdn_conv_silu :: (out: [] u8, w: [] PdMlirWriter, N: int, CL: int) #effects(all) {
+    pdw_str(out, w, "  func.func private @pd_gdn_conv_silu(%qkv: "); pdw_t2(out, w, N, CL, "f32");
+    pdw_str(out, w, ", %w_conv: "); pdw_t2(out, w, CL, 4, "f32");
+    pdw_str(out, w, ", %prev_idx: "); pdw_t2(out, w, N, 3, "i32");
+    pdw_str(out, w, ", %prev_vld: "); pdw_t2(out, w, N, 3, "i1");
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %z2 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %wt = stablehlo.transpose %w_conv, dims = [1, 0] : ("); pdw_t2(out, w, CL, 4, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, 4, CL, "f32"); pdw_str(out, w, "\n");
+    for tap: 0..<3 {
+        pdw_str(out, w, "    %pi"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.slice %prev_idx [0:"); pdw_int(out, w, N);
+        pdw_str(out, w, ", "); pdw_int(out, w, tap); pdw_str(out, w, ":"); pdw_int(out, w, tap + 1);
+        pdw_str(out, w, "] : ("); pdw_t2(out, w, N, 3, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, 1, "i32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %pv"); pdw_int(out, w, tap); pdw_str(out, w, "_2 = stablehlo.slice %prev_vld [0:"); pdw_int(out, w, N);
+        pdw_str(out, w, ", "); pdw_int(out, w, tap); pdw_str(out, w, ":"); pdw_int(out, w, tap + 1);
+        pdw_str(out, w, "] : ("); pdw_t2(out, w, N, 3, "i1"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, 1, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %pv"); pdw_int(out, w, tap); pdw_str(out, w, "_1 = stablehlo.reshape %pv"); pdw_int(out, w, tap);
+        pdw_str(out, w, "_2 : ("); pdw_t2(out, w, N, 1, "i1"); pdw_str(out, w, ") -> "); pdw_t1(out, w, N, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %pv"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.broadcast_in_dim %pv"); pdw_int(out, w, tap);
+        pdw_str(out, w, "_1, dims = [0] : ("); pdw_t1(out, w, N, "i1"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %gt"); pdw_int(out, w, tap); pdw_str(out, w, " = \"stablehlo.gather\"(%qkv, %pi"); pdw_int(out, w, tap);
+        pdw_str(out, w, ") {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, ");
+        pdw_int(out, w, CL); pdw_str(out, w, ">, indices_are_sorted = false} : (");
+        pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 1, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %xt"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.select %pv"); pdw_int(out, w, tap);
+        pdw_str(out, w, ", %gt"); pdw_int(out, w, tap); pdw_str(out, w, ", %z2 : "); pdw_t2(out, w, N, CL, "i1"); pdw_str(out, w, ", "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    }
+    for tap: 0..<4 {
+        pdw_str(out, w, "    %ws"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.slice %wt ["); pdw_int(out, w, tap);
+        pdw_str(out, w, ":"); pdw_int(out, w, tap + 1); pdw_str(out, w, ", 0:"); pdw_int(out, w, CL);
+        pdw_str(out, w, "] : ("); pdw_t2(out, w, 4, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, 1, CL, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %w1_"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.reshape %ws"); pdw_int(out, w, tap);
+        pdw_str(out, w, " : ("); pdw_t2(out, w, 1, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, CL, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %wb"); pdw_int(out, w, tap); pdw_str(out, w, " = stablehlo.broadcast_in_dim %w1_"); pdw_int(out, w, tap);
+        pdw_str(out, w, ", dims = [1] : ("); pdw_t1(out, w, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    }
+    pdw_str(out, w, "    %p0 = stablehlo.multiply %xt0, %wb0 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %p1 = stablehlo.multiply %xt1, %wb1 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %p2 = stablehlo.multiply %xt2, %wb2 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %p3 = stablehlo.multiply %qkv, %wb3 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %s01 = stablehlo.add %p0, %p1 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %s23 = stablehlo.add %p2, %p3 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %acc = stablehlo.add %s01, %s23 : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sig = stablehlo.logistic %acc : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %out = stablehlo.multiply %acc, %sig : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %out : "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Intra-chunk `BC = 64` UT-transform WY factorizer (`@pd_wy_gdn_intra`):
+// Hillis-Steele 6-level prefix sum + 6-level block-doubling `(I + A)^{-1}` on MXU.
+pdg_emit_wy_gdn_intra :: (out: [] u8, w: [] PdMlirWriter, NC: int, HV: int, GD: int) #effects(all) {
+    BC := 64;
+    NH := NC * HV;
+    pdw_str(out, w, "  func.func private @pd_wy_gdn_intra(%qc: "); pdw_t3(out, w, NH, BC, GD, "f32");
+    pdw_str(out, w, ", %kc: "); pdw_t3(out, w, NH, BC, GD, "f32");
+    pdw_str(out, w, ", %vc: "); pdw_t3(out, w, NH, BC, GD, "f32");
+    pdw_str(out, w, ", %gac: "); pdw_t2(out, w, NH, BC, "f32");
+    pdw_str(out, w, ", %btc: "); pdw_t2(out, w, NH, BC, "f32");
+    pdw_str(out, w, ") -> (");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, BC, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NC, HV, "f32"); pdw_str(out, w, ") {\n");
+
+    pdw_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %c1 = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %z_nb = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gs0 = stablehlo.add %gac, %z_nb : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    for stp: 0..<6 {
+        sh := 1 << stp;
+        keep := BC - sh;
+        pdw_str(out, w, "    %zp"); pdw_int(out, w, stp); pdw_str(out, w, " = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, NH, sh, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %sl"); pdw_int(out, w, stp); pdw_str(out, w, " = stablehlo.slice %gs"); pdw_int(out, w, stp);
+        pdw_str(out, w, " [0:"); pdw_int(out, w, NH); pdw_str(out, w, ", 0:"); pdw_int(out, w, keep);
+        pdw_str(out, w, "] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, keep, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %sf"); pdw_int(out, w, stp); pdw_str(out, w, " = stablehlo.concatenate %zp"); pdw_int(out, w, stp);
+        pdw_str(out, w, ", %sl"); pdw_int(out, w, stp); pdw_str(out, w, ", dim = 1 : (");
+        pdw_t2(out, w, NH, sh, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NH, keep, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %gs"); pdw_int(out, w, stp + 1); pdw_str(out, w, " = stablehlo.add %gs"); pdw_int(out, w, stp);
+        pdw_str(out, w, ", %sf"); pdw_int(out, w, stp); pdw_str(out, w, " : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    }
+
+    pdw_str(out, w, "    %rio = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %cio = \"stablehlo.iota\"() {iota_dimension = 2 : i64} : () -> "); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %tge = stablehlo.compare GE, %rio, %cio : ("); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %tgt = stablehlo.compare GT, %rio, %cio : ("); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, BC, "i32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gi3 = stablehlo.broadcast_in_dim %gs6, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gj3 = stablehlo.broadcast_in_dim %gs6, dims = [0, 2] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gdf = stablehlo.subtract %gi3, %gj3 : "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %zbb = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gds = stablehlo.select %tge, %gdf, %zbb : "); pdw_t3(out, w, NH, BC, BC, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %egd = stablehlo.exponential %gds : "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gam_ge = stablehlo.select %tge, %egd, %zbb : "); pdw_t3(out, w, NH, BC, BC, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gam_gt = stablehlo.select %tgt, %egd, %zbb : "); pdw_t3(out, w, NH, BC, BC, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %kkt = stablehlo.dot_general %kc, %kc, batching_dims = [0] x [0], contracting_dims = [2] x [2] : (");
+    pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qkt = stablehlo.dot_general %qc, %kc, batching_dims = [0] x [0], contracting_dims = [2] x [2] : (");
+    pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %m_nh = stablehlo.multiply %gam_ge, %qkt : "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ak0 = stablehlo.multiply %gam_gt, %kkt : "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bt3 = stablehlo.broadcast_in_dim %btc, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %amat = stablehlo.multiply %bt3, %ak0 : "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %di0 = stablehlo.broadcast_in_dim %c1, dims = [] : (tensor<f32>) -> "); pdw_t4(out, w, NH, BC, 1, 1, "f32"); pdw_str(out, w, "\n");
+    for lvl: 0..<6 {
+        BS := 1 << lvl;
+        B2 := 2 * BS;
+        NBL := BC / B2;
+        NCUR := 2 * NBL;
+        pdw_str(out, w, "    %d5_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reshape %di"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " : ("); pdw_t4(out, w, NH, NCUR, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t5(out, w, NH, NBL, 2, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %l00s_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.slice %d5_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " [0:"); pdw_int(out, w, NH); pdw_str(out, w, ", 0:"); pdw_int(out, w, NBL); pdw_str(out, w, ", 0:1, 0:"); pdw_int(out, w, BS); pdw_str(out, w, ", 0:"); pdw_int(out, w, BS);
+        pdw_str(out, w, "] : ("); pdw_t5(out, w, NH, NBL, 2, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t5(out, w, NH, NBL, 1, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %l00_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reshape %l00s_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " : ("); pdw_t5(out, w, NH, NBL, 1, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %l11s_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.slice %d5_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " [0:"); pdw_int(out, w, NH); pdw_str(out, w, ", 0:"); pdw_int(out, w, NBL); pdw_str(out, w, ", 1:2, 0:"); pdw_int(out, w, BS); pdw_str(out, w, ", 0:"); pdw_int(out, w, BS);
+        pdw_str(out, w, "] : ("); pdw_t5(out, w, NH, NBL, 2, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t5(out, w, NH, NBL, 1, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %l11_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reshape %l11s_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " : ("); pdw_t5(out, w, NH, NBL, 1, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        if NBL == 1 {
+            pdw_str(out, w, "    %adg_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reshape %amat : (");
+            pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, 1, B2, B2, "f32"); pdw_str(out, w, "\n");
+        } else {
+            pdw_str(out, w, "    %a5_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reshape %amat : ("); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "f32"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %bi0_"); pdw_int(out, w, lvl); pdw_str(out, w, " = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i32"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %bi1_"); pdw_int(out, w, lvl); pdw_str(out, w, " = \"stablehlo.iota\"() {iota_dimension = 3 : i64} : () -> "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i32"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %beq_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.compare EQ, %bi0_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %bi1_"); pdw_int(out, w, lvl);
+            pdw_str(out, w, " : ("); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i32"); pdw_str(out, w, ", "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i32"); pdw_str(out, w, ") -> "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i1"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %z5_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "f32"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %am5_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.select %beq_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %a5_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %z5_"); pdw_int(out, w, lvl);
+            pdw_str(out, w, " : "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "i1"); pdw_str(out, w, ", "); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "f32"); pdw_str(out, w, "\n");
+            pdw_str(out, w, "    %adg_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.reduce(%am5_"); pdw_int(out, w, lvl);
+            pdw_str(out, w, " init: %z0) applies stablehlo.add across dimensions = [3] : ("); pdw_t5(out, w, NH, NBL, B2, NBL, B2, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t4(out, w, NH, NBL, B2, B2, "f32"); pdw_str(out, w, "\n");
+        }
+        pdw_str(out, w, "    %a10_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.slice %adg_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, " [0:"); pdw_int(out, w, NH); pdw_str(out, w, ", 0:"); pdw_int(out, w, NBL); pdw_str(out, w, ", "); pdw_int(out, w, BS); pdw_str(out, w, ":"); pdw_int(out, w, B2); pdw_str(out, w, ", 0:"); pdw_int(out, w, BS);
+        pdw_str(out, w, "] : ("); pdw_t4(out, w, NH, NBL, B2, B2, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %m1_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.dot_general %l11_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %a10_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, ", batching_dims = [0, 1] x [0, 1], contracting_dims = [3] x [2] : (");
+        pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %m2_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.dot_general %m1_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %l00_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, ", batching_dims = [0, 1] x [0, 1], contracting_dims = [3] x [2] : (");
+        pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %l10_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.negate %m2_"); pdw_int(out, w, lvl); pdw_str(out, w, " : "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %zbs_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %rtp_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.concatenate %l00_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %zbs_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, ", dim = 3 : ("); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, B2, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %rbt_"); pdw_int(out, w, lvl); pdw_str(out, w, " = stablehlo.concatenate %l10_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %l11_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, ", dim = 3 : ("); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NH, NBL, BS, BS, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, BS, B2, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %di"); pdw_int(out, w, lvl + 1); pdw_str(out, w, " = stablehlo.concatenate %rtp_"); pdw_int(out, w, lvl); pdw_str(out, w, ", %rbt_"); pdw_int(out, w, lvl);
+        pdw_str(out, w, ", dim = 2 : ("); pdw_t4(out, w, NH, NBL, BS, B2, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NH, NBL, BS, B2, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NH, NBL, B2, B2, "f32"); pdw_str(out, w, "\n");
+    }
+
+    pdw_str(out, w, "    %linv = stablehlo.reshape %di6 : ("); pdw_t4(out, w, NH, 1, BC, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %btd = stablehlo.broadcast_in_dim %btc, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bv = stablehlo.multiply %btd, %vc : "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %eg = stablehlo.exponential %gs6 : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %beg = stablehlo.multiply %btc, %eg : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %begd = stablehlo.broadcast_in_dim %beg, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %begk = stablehlo.multiply %begd, %kc : "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %unh = stablehlo.dot_general %linv, %bv, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (");
+    pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %wnh = stablehlo.dot_general %linv, %begk, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (");
+    pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %egd3 = stablehlo.broadcast_in_dim %eg, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qdnh = stablehlo.multiply %egd3, %qc : "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %glst = stablehlo.slice %gs6 [0:"); pdw_int(out, w, NH); pdw_str(out, w, ", 63:64] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, 1, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gtnh = stablehlo.exponential %glst : "); pdw_t2(out, w, NH, 1, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gl1 = stablehlo.reshape %glst : ("); pdw_t2(out, w, NH, 1, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, NH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %glb = stablehlo.broadcast_in_dim %gl1, dims = [0] : ("); pdw_t1(out, w, NH, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %grem = stablehlo.subtract %glb, %gs6 : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %egrm = stablehlo.exponential %grem : "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %egrd = stablehlo.broadcast_in_dim %egrm, dims = [0, 1] : ("); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kdnh = stablehlo.multiply %egrd, %kc : "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %u4 = stablehlo.reshape %unh : ("); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %w4 = stablehlo.reshape %wnh : ("); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %m4 = stablehlo.reshape %m_nh : ("); pdw_t3(out, w, NH, BC, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qd4 = stablehlo.reshape %qdnh : ("); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kd4 = stablehlo.reshape %kdnh : ("); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gt2 = stablehlo.reshape %gtnh : ("); pdw_t2(out, w, NH, 1, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NC, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %u4, %w4, %m4, %qd4, %kd4, %gt2 : ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, BC, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NC, HV, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Inter-chunk WY-GDN scan + L2 Q/K norm + isolated state snapshot/reset + gated RMSNorm (`@pd_wy_gdn_scan`).
+pdg_emit_wy_gdn_scan :: (out: [] u8, w: [] PdMlirWriter, N: int, KH: int, HV: int, GD: int) #effects(all) {
+    BC := 64;
+    NC := N / BC;
+    NH := NC * HV;
+    REP := HV / KH;
+    KL := KH * GD;
+    VL := HV * GD;
+    CL := 2 * KL + VL;
+
+    pdw_str(out, w, "  func.func private @pd_wy_gdn_scan(%conv: "); pdw_t2(out, w, N, CL, "f32");
+    pdw_str(out, w, ", %z: "); pdw_t2(out, w, N, VL, "f32");
+    pdw_str(out, w, ", %a: "); pdw_t2(out, w, N, HV, "f32");
+    pdw_str(out, w, ", %b: "); pdw_t2(out, w, N, HV, "f32");
+    pdw_str(out, w, ", %alog: "); pdw_t1(out, w, HV, "f32");
+    pdw_str(out, w, ", %dtbias: "); pdw_t1(out, w, HV, "f32");
+    pdw_str(out, w, ", %gnorm: "); pdw_t1(out, w, GD, "f32");
+    pdw_str(out, w, ", %valid_len: tensor<i32>");
+    pdw_str(out, w, ", %save_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %reset_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, " {\n");
+
+    pdw_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %z0i = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdw_str(out, w, "    %ep = stablehlo.constant dense<1.0e-06> : tensor<f32>\n");
+    pdw_str(out, w, "    %qsc = stablehlo.constant dense<0.08838834764831845> : tensor<f32>\n");
+    pdw_str(out, w, "    %cgd = stablehlo.constant dense<"); pdw_int(out, w, GD); pdw_str(out, w, ".0> : tensor<f32>\n");
+
+    pdw_str(out, w, "    %qraw2 = stablehlo.slice %conv [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, KL); pdw_str(out, w, "] : ("); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, KL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kraw2 = stablehlo.slice %conv [0:"); pdw_int(out, w, N); pdw_str(out, w, ", "); pdw_int(out, w, KL); pdw_str(out, w, ":"); pdw_int(out, w, 2 * KL); pdw_str(out, w, "] : ("); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, KL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vraw2 = stablehlo.slice %conv [0:"); pdw_int(out, w, N); pdw_str(out, w, ", "); pdw_int(out, w, 2 * KL); pdw_str(out, w, ":"); pdw_int(out, w, CL); pdw_str(out, w, "] : ("); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qr3 = stablehlo.reshape %qraw2 : ("); pdw_t2(out, w, N, KL, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kr3 = stablehlo.reshape %kraw2 : ("); pdw_t2(out, w, N, KL, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %v3 = stablehlo.reshape %vraw2 : ("); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %epk = stablehlo.broadcast_in_dim %ep, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qsq = stablehlo.multiply %qr3, %qr3 : "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qss = stablehlo.reduce(%qsq init: %z0) applies stablehlo.add across dimensions = [2] : ("); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qva = stablehlo.add %qss, %epk : "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qin = stablehlo.rsqrt %qva : "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qin3 = stablehlo.broadcast_in_dim %qin, dims = [0, 1] : ("); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qn0 = stablehlo.multiply %qr3, %qin3 : "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %ksq = stablehlo.multiply %kr3, %kr3 : "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kss = stablehlo.reduce(%ksq init: %z0) applies stablehlo.add across dimensions = [2] : ("); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kva = stablehlo.add %kss, %epk : "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kin = stablehlo.rsqrt %kva : "); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kin3 = stablehlo.broadcast_in_dim %kin, dims = [0, 1] : ("); pdw_t2(out, w, N, KH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kn0 = stablehlo.multiply %kr3, %kin3 : "); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qb4 = stablehlo.broadcast_in_dim %qn0, dims = [0, 1, 3] : ("); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, KH, REP, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kb4 = stablehlo.broadcast_in_dim %kn0, dims = [0, 1, 3] : ("); pdw_t3(out, w, N, KH, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, KH, REP, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qex = stablehlo.reshape %qb4 : ("); pdw_t4(out, w, N, KH, REP, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kex = stablehlo.reshape %kb4 : ("); pdw_t4(out, w, N, KH, REP, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+
+    // gate_a = -exp(alog) * log1p(exp(a + dtbias)); beta = sigmoid(b); masked past %valid_len
+    pdw_str(out, w, "    %dtb2 = stablehlo.broadcast_in_dim %dtbias, dims = [1] : ("); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %adt = stablehlo.add %a, %dtb2 : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %c20 = stablehlo.constant dense<20.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %c20b = stablehlo.broadcast_in_dim %c20, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ahi = stablehlo.compare GT, %adt, %c20b : ("); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %acl = stablehlo.minimum %adt, %c20b : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %exa = stablehlo.exponential %acl : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %spl0 = stablehlo.log_plus_one %exa : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %spl = stablehlo.select %ahi, %adt, %spl0 : "); pdw_t2(out, w, N, HV, "i1"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ea1 = stablehlo.exponential %alog : "); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %nea1 = stablehlo.negate %ea1 : "); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %nea2 = stablehlo.broadcast_in_dim %nea1, dims = [1] : ("); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ga0 = stablehlo.multiply %nea2, %spl : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bt0 = stablehlo.logistic %b : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %tio = \"stablehlo.iota\"() {iota_dimension = 0 : i64} : () -> "); pdw_t2(out, w, N, HV, "i32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vlb = stablehlo.broadcast_in_dim %valid_len, dims = [] : (tensor<i32>) -> "); pdw_t2(out, w, N, HV, "i32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vld = stablehlo.compare LT, %tio, %vlb : ("); pdw_t2(out, w, N, HV, "i32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %zhv = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gam = stablehlo.select %vld, %ga0, %zhv : "); pdw_t2(out, w, N, HV, "i1"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %btm = stablehlo.select %vld, %bt0, %zhv : "); pdw_t2(out, w, N, HV, "i1"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qr4 = stablehlo.reshape %qex : ("); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qt4 = stablehlo.transpose %qr4, dims = [0, 2, 1, 3] : ("); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qc = stablehlo.reshape %qt4 : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kr4 = stablehlo.reshape %kex : ("); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kt4 = stablehlo.transpose %kr4, dims = [0, 2, 1, 3] : ("); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kc = stablehlo.reshape %kt4 : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vr4 = stablehlo.reshape %v3 : ("); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vt4 = stablehlo.transpose %vr4, dims = [0, 2, 1, 3] : ("); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vc = stablehlo.reshape %vt4 : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gar3 = stablehlo.reshape %gam : ("); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NC, BC, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gat3 = stablehlo.transpose %gar3, dims = [0, 2, 1] : ("); pdw_t3(out, w, NC, BC, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NC, HV, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gac = stablehlo.reshape %gat3 : ("); pdw_t3(out, w, NC, HV, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %btr3 = stablehlo.reshape %btm : ("); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NC, BC, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %btt3 = stablehlo.transpose %btr3, dims = [0, 2, 1] : ("); pdw_t3(out, w, NC, BC, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NC, HV, BC, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %btc = stablehlo.reshape %btt3 : ("); pdw_t3(out, w, NC, HV, BC, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %wy:6 = call @pd_wy_gdn_intra(%qc, %kc, %vc, %gac, %btc) : (");
+    pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NH, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NH, BC, "f32"); pdw_str(out, w, ") -> (");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, BC, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NC, HV, "f32"); pdw_str(out, w, ")\n");
+
+    pdw_str(out, w, "    %s0 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sh0 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ut0 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %scn:5 = \"stablehlo.while\"(%z0i, %s0, %s0, %sh0, %ut0) ({\n");
+    pdw_str(out, w, "    ^bb0(%ci: tensor<i32>, %cs: "); pdw_t3(out, w, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %cctx: "); pdw_t3(out, w, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %csh: "); pdw_t4(out, w, NC, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %cut: "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "):\n");
+    pdw_str(out, w, "      %clim = stablehlo.constant dense<"); pdw_int(out, w, NC); pdw_str(out, w, "> : tensor<i32>\n");
+    pdw_str(out, w, "      %cok = stablehlo.compare LT, %ci, %clim : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    pdw_str(out, w, "      stablehlo.return %cok : tensor<i1>\n    }, {\n");
+    pdw_str(out, w, "    ^bb0(%ck: tensor<i32>, %st0: "); pdw_t3(out, w, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %sctx: "); pdw_t3(out, w, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %sha: "); pdw_t4(out, w, NC, HV, GD, GD, "f32");
+    pdw_str(out, w, ", %uta: "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "):\n");
+    pdw_str(out, w, "      %zw = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdw_str(out, w, "      %rs1 = \"stablehlo.dynamic_slice\"(%reset_ctx, %ck) {slice_sizes = array<i64: 1>} : ("); pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", tensor<i32>) -> tensor<1xi1>\n");
+    pdw_str(out, w, "      %rs0 = stablehlo.reshape %rs1 : (tensor<1xi1>) -> tensor<i1>\n");
+    pdw_str(out, w, "      %rs3 = stablehlo.broadcast_in_dim %rs0, dims = [] : (tensor<i1>) -> "); pdw_t3(out, w, HV, GD, GD, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %st = stablehlo.select %rs3, %sctx, %st0 : "); pdw_t3(out, w, HV, GD, GD, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %st4 = stablehlo.reshape %st : ("); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, 1, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %shnx = \"stablehlo.dynamic_update_slice\"(%sha, %st4, %ck, %zw, %zw, %zw) : ("); pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, 1, HV, GD, GD, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %uc4 = \"stablehlo.dynamic_slice\"(%wy#0, %ck, %zw, %zw, %zw) {slice_sizes = array<i64: 1, "); pdw_int(out, w, HV); pdw_str(out, w, ", 64, "); pdw_int(out, w, GD); pdw_str(out, w, ">} : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %uc = stablehlo.reshape %uc4 : ("); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %wc4 = \"stablehlo.dynamic_slice\"(%wy#1, %ck, %zw, %zw, %zw) {slice_sizes = array<i64: 1, "); pdw_int(out, w, HV); pdw_str(out, w, ", 64, "); pdw_int(out, w, GD); pdw_str(out, w, ">} : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %wc = stablehlo.reshape %wc4 : ("); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %kc4 = \"stablehlo.dynamic_slice\"(%wy#4, %ck, %zw, %zw, %zw) {slice_sizes = array<i64: 1, "); pdw_int(out, w, HV); pdw_str(out, w, ", 64, "); pdw_int(out, w, GD); pdw_str(out, w, ">} : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %kdc = stablehlo.reshape %kc4 : ("); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %gt2 = \"stablehlo.dynamic_slice\"(%wy#5, %ck, %zw) {slice_sizes = array<i64: 1, "); pdw_int(out, w, HV); pdw_str(out, w, ">} : ("); pdw_t2(out, w, NC, HV, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>) -> "); pdw_t2(out, w, 1, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %gt1 = stablehlo.reshape %gt2 : ("); pdw_t2(out, w, 1, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %ws = stablehlo.dot_general %wc, %st, batching_dims = [0] x [0], contracting_dims = [2] x [2] : ("); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %ut = stablehlo.subtract %uc, %ws : "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %ut4 = stablehlo.reshape %ut : ("); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %utnx = \"stablehlo.dynamic_update_slice\"(%uta, %ut4, %ck, %zw, %zw, %zw) : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, 1, HV, BC, GD, "f32"); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %gt3 = stablehlo.broadcast_in_dim %gt1, dims = [0] : ("); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %sdec = stablehlo.multiply %st, %gt3 : "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %supd = stablehlo.dot_general %ut, %kdc, batching_dims = [0] x [0], contracting_dims = [1] x [1] : ("); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %snx = stablehlo.add %sdec, %supd : "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %sv1 = \"stablehlo.dynamic_slice\"(%save_ctx, %ck) {slice_sizes = array<i64: 1>} : ("); pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", tensor<i32>) -> tensor<1xi1>\n");
+    pdw_str(out, w, "      %sv0 = stablehlo.reshape %sv1 : (tensor<1xi1>) -> tensor<i1>\n");
+    pdw_str(out, w, "      %sv3 = stablehlo.broadcast_in_dim %sv0, dims = [] : (tensor<i1>) -> "); pdw_t3(out, w, HV, GD, GD, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %ctxnx = stablehlo.select %sv3, %snx, %sctx : "); pdw_t3(out, w, HV, GD, GD, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %c1i = stablehlo.constant dense<1> : tensor<i32>\n");
+    pdw_str(out, w, "      %nk = stablehlo.add %ck, %c1i : tensor<i32>\n");
+    pdw_str(out, w, "      stablehlo.return %nk, %snx, %ctxnx, %shnx, %utnx : tensor<i32>, ");
+    pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    }) : (tensor<i32>, "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32");
+    pdw_str(out, w, ") -> (tensor<i32>, "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, HV, GD, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ")\n");
+
+    pdw_str(out, w, "    %yint = stablehlo.dot_general %wy#3, %scn#3, batching_dims = [0, 1] x [0, 1], contracting_dims = [3] x [3] : (");
+    pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, GD, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yloc = stablehlo.dot_general %wy#2, %scn#4, batching_dims = [0, 1] x [0, 1], contracting_dims = [3] x [2] : (");
+    pdw_t4(out, w, NC, HV, BC, BC, "f32"); pdw_str(out, w, ", "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ysum = stablehlo.add %yint, %yloc : "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qsc4 = stablehlo.broadcast_in_dim %qsc, dims = [] : (tensor<f32>) -> "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yc4 = stablehlo.multiply %ysum, %qsc4 : "); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yt4 = stablehlo.transpose %yc4, dims = [0, 2, 1, 3] : ("); pdw_t4(out, w, NC, HV, BC, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yr3 = stablehlo.reshape %yt4 : ("); pdw_t4(out, w, NC, BC, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+
+    // Standard per-head RMSNorm (gnorm, NOT 1+gnorm) * silu(z)
+    pdw_str(out, w, "    %ysq = stablehlo.multiply %yr3, %yr3 : "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yss = stablehlo.reduce(%ysq init: %z0) applies stablehlo.add across dimensions = [2] : ("); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gdb = stablehlo.broadcast_in_dim %cgd, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yms = stablehlo.divide %yss, %gdb : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %epv = stablehlo.broadcast_in_dim %ep, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yva = stablehlo.add %yms, %epv : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yin = stablehlo.rsqrt %yva : "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yin3 = stablehlo.broadcast_in_dim %yin, dims = [0, 1] : ("); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gnb3 = stablehlo.broadcast_in_dim %gnorm, dims = [2] : ("); pdw_t1(out, w, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yn0 = stablehlo.multiply %yr3, %yin3 : "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yn1 = stablehlo.multiply %yn0, %gnb3 : "); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yn2 = stablehlo.reshape %yn1 : ("); pdw_t3(out, w, N, HV, GD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %zsig = stablehlo.logistic %z : "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %zsil = stablehlo.multiply %z, %zsig : "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %yout = stablehlo.multiply %yn2, %zsil : "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %yout : "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+tpu_pplx_gdn_lora_len :: (c: TpuPplxCfg) -> int #export_c #effects(all) {
+    sh := ifx c.kind == PplxKind.decider_27b then PPLX_27B_SHAPE else PPLX_FLASH_4B_SHAPE;
+    tp := ifx c.sharding == TpuPplxSharding.tp2 then 2 else 1;
+    D := sh.width;
+    FF := sh.hidden / tp;
+    KH := sh.linear_k_heads / tp;
+    HV := sh.linear_v_heads / tp;
+    KL := KH * sh.linear_k_dim;
+    VL := HV * sh.linear_v_dim;
+    CL := 2 * KL + VL;
+    return PPLX_LOCATE_DEFAULT_RANK * (8 * D + CL + 2 * VL + 2 * HV + 3 * FF);
+}
+
+tpu_pplx_fa_lora_len :: (c: TpuPplxCfg) -> int #export_c #effects(all) {
+    sh := ifx c.kind == PplxKind.decider_27b then PPLX_27B_SHAPE else PPLX_FLASH_4B_SHAPE;
+    tp := ifx c.sharding == TpuPplxSharding.tp2 then 2 else 1;
+    D := sh.width;
+    FF := sh.hidden / tp;
+    QL := (sh.heads * sh.head_dim) / tp;
+    QGL := 2 * QL;
+    KVL := (sh.kv_heads * sh.head_dim) / tp;
+    return PPLX_LOCATE_DEFAULT_RANK * (7 * D + QGL + 2 * KVL + QL + 3 * FF);
+}
+
+pdg_slice_lora_pair :: (
+    out: [] u8, w: [] PdMlirWriter, src_vec: string, vec_len: int,
+    off: int, R: int, InD: int, OutD: int, out_a: string, out_b: string
+) -> int #effects(all) {
+    na := R * InD;
+    nb := OutD * R;
+    pdw_str(out, w, "    "); pdw_str(out, w, out_a); pdw_str(out, w, "_1 = stablehlo.slice "); pdw_str(out, w, src_vec);
+    pdw_str(out, w, " ["); pdw_int(out, w, off); pdw_str(out, w, ":"); pdw_int(out, w, off + na);
+    pdw_str(out, w, "] : ("); pdw_t1(out, w, vec_len, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, na, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    "); pdw_str(out, w, out_a); pdw_str(out, w, " = stablehlo.reshape "); pdw_str(out, w, out_a);
+    pdw_str(out, w, "_1 : ("); pdw_t1(out, w, na, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, R, InD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    "); pdw_str(out, w, out_b); pdw_str(out, w, "_1 = stablehlo.slice "); pdw_str(out, w, src_vec);
+    pdw_str(out, w, " ["); pdw_int(out, w, off + na); pdw_str(out, w, ":"); pdw_int(out, w, off + na + nb);
+    pdw_str(out, w, "] : ("); pdw_t1(out, w, vec_len, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, nb, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    "); pdw_str(out, w, out_b); pdw_str(out, w, " = stablehlo.reshape "); pdw_str(out, w, out_b);
+    pdw_str(out, w, "_1 : ("); pdw_t1(out, w, nb, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, OutD, R, "f32"); pdw_str(out, w, "\n");
+    return off + na + nb;
+}
+
+// Complete Qwen3.8 GDN hybrid layer (`@pd_wy_gdn_layer`):
+// input_layernorm -> in_proj_{qkv,z,a,b} (+ LoRA) -> conv1d+SiLU -> WY-GDN scan -> out_proj (+ LoRA + all_reduce) -> SwiGLU MLP.
+pdg_emit_wy_gdn_layer :: (
+    out: [] u8, w: [] PdMlirWriter,
+    N: int, D: int, FF_local: int, KH: int, HV: int, GD: int, tp: int, has_lora: bool, R: int, gdn_lora_len: int
+) #effects(all) {
+    NC := N / 64;
+    KL := KH * GD;
+    VL := HV * GD;
+    CL := 2 * KL + VL;
+
+    pdw_str(out, w, "  func.func private @pd_wy_gdn_layer(%x_in: "); pdw_t2(out, w, N, D, "f32");
+    pdw_str(out, w, ", %in_nrm: "); pdw_t1(out, w, D, "f32");
+    pdw_str(out, w, ", %pst_nrm: "); pdw_t1(out, w, D, "f32");
+    pdw_str(out, w, ", %wqkv: "); pdw_t2(out, w, CL, D, "bf16");
+    pdw_str(out, w, ", %wz: "); pdw_t2(out, w, VL, D, "bf16");
+    pdw_str(out, w, ", %wa: "); pdw_t2(out, w, HV, D, "bf16");
+    pdw_str(out, w, ", %wb: "); pdw_t2(out, w, HV, D, "bf16");
+    pdw_str(out, w, ", %wconv: "); pdw_t2(out, w, CL, 4, "f32");
+    pdw_str(out, w, ", %alog: "); pdw_t1(out, w, HV, "f32");
+    pdw_str(out, w, ", %dtbias: "); pdw_t1(out, w, HV, "f32");
+    pdw_str(out, w, ", %gnorm: "); pdw_t1(out, w, GD, "f32");
+    pdw_str(out, w, ", %wout: "); pdw_t2(out, w, D, VL, "bf16");
+    pdw_str(out, w, ", %wg: "); pdw_t2(out, w, FF_local, D, "bf16");
+    pdw_str(out, w, ", %wu: "); pdw_t2(out, w, FF_local, D, "bf16");
+    pdw_str(out, w, ", %wd: "); pdw_t2(out, w, D, FF_local, "bf16");
+    pdw_str(out, w, ", %prev_idx: "); pdw_t2(out, w, N, 3, "i32");
+    pdw_str(out, w, ", %prev_vld: "); pdw_t2(out, w, N, 3, "i1");
+    pdw_str(out, w, ", %valid_len: tensor<i32>");
+    pdw_str(out, w, ", %save_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %reset_ctx: "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %lvec: "); pdw_t1(out, w, gdn_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+
+    pdw_str(out, w, "    %xn = call @pd_rmsnorm_qwen35(%x_in, %in_nrm) : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %xnb = stablehlo.convert %xn : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qkv0 = stablehlo.dot_general %xnb, %wqkv, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, CL, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %z0p = stablehlo.dot_general %xnb, %wz, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, VL, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %a0p = stablehlo.dot_general %xnb, %wa, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, HV, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %b0p = stablehlo.dot_general %xnb, %wb, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, HV, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, "\n");
+
+    qkv_u := "%qkv0"; z_u := "%z0p"; a_u := "%a0p"; b_u := "%b0p";
+    loff := 0;
+    if has_lora {
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, CL, "%la_qkv", "%lb_qkv");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, VL, "%la_z",   "%lb_z");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, HV, "%la_a",   "%lb_a");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, HV, "%la_b",   "%lb_b");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, VL, D, "%la_o",   "%lb_o");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, FF_local, "%la_g", "%lb_g");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, D, FF_local, "%la_u", "%lb_u");
+        _ = pdg_slice_lora_pair(out, w, "%lvec", gdn_lora_len, loff, R, FF_local, D, "%la_d", "%lb_d");
+        pdg_emit_inline_lora(out, w, "%qkv1", "%qkv0", "%xn", "%la_qkv", "%lb_qkv", N, D, CL, R);
+        pdg_emit_inline_lora(out, w, "%z1p",  "%z0p",  "%xn", "%la_z",   "%lb_z",   N, D, VL, R);
+        pdg_emit_inline_lora(out, w, "%a1p",  "%a0p",  "%xn", "%la_a",   "%lb_a",   N, D, HV, R);
+        pdg_emit_inline_lora(out, w, "%b1p",  "%b0p",  "%xn", "%la_b",   "%lb_b",   N, D, HV, R);
+        qkv_u = "%qkv1"; z_u = "%z1p"; a_u = "%a1p"; b_u = "%b1p";
+    }
+
+    pdw_str(out, w, "    %cnv = call @pd_gdn_conv_silu("); pdw_str(out, w, qkv_u);
+    pdw_str(out, w, ", %wconv, %prev_idx, %prev_vld) : (");
+    pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, CL, 4, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, 3, "i32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 3, "i1"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %gdn = call @pd_wy_gdn_scan(%cnv, "); pdw_str(out, w, z_u); pdw_str(out, w, ", ");
+    pdw_str(out, w, a_u); pdw_str(out, w, ", "); pdw_str(out, w, b_u);
+    pdw_str(out, w, ", %alog, %dtbias, %gnorm, %valid_len, %save_ctx, %reset_ctx) : (");
+    pdw_t2(out, w, N, CL, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HV, "f32"); pdw_str(out, w, ", ");
+    pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ", ");
+    pdw_t1(out, w, GD, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", "); pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %gdnb = stablehlo.convert %gdn : ("); pdw_t2(out, w, N, VL, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, VL, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %o0 = stablehlo.dot_general %gdnb, %wout, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, VL, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, VL, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    o_loc := "%o0";
+    if has_lora {
+        pdg_emit_inline_lora(out, w, "%o1", "%o0", "%gdn", "%la_o", "%lb_o", N, VL, D, R);
+        o_loc = "%o1";
+    }
+    o_red := o_loc;
+    if tp > 1 {
+        pdw_all_reduce_2d(out, w, "%oar", o_loc, N, D, "f32", tp);
+        o_red = "%oar";
+    }
+    pdw_str(out, w, "    %x_mid = stablehlo.add %x_in, "); pdw_str(out, w, o_red); pdw_str(out, w, " : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %xn2 = call @pd_rmsnorm_qwen35(%x_mid, %pst_nrm) : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %mlp = call @pd_swiglu_mlp(%xn2, %wg, %wu, %wd");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora, %lsc, %la_g, %lb_g, %la_u, %lb_u, %la_d, %lb_d");
+    }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16");
+    pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, FF_local, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, D, R, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %x_out = stablehlo.add %x_mid, %mlp : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %x_out : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Partial split-half RoPE (`rotary_dim = 64` out of `head_dim = 256`, `theta = 1e7`):
+// rotates `[0..32)` and `[32..64)` while passing `[64..256)` unchanged.
+pdg_emit_rope_fn :: (out: [] u8, w: [] PdMlirWriter, fn_name: string, N: int, H: int, HD: int, RD: int) #effects(all) {
+    RH := RD / 2;
+    pdw_str(out, w, "  func.func private @"); pdw_str(out, w, fn_name);
+    pdw_str(out, w, "(%v: "); pdw_t3(out, w, N, H, HD, "f32");
+    pdw_str(out, w, ", %cos: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %sin: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %x0 = stablehlo.slice %v [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, H);
+    pdw_str(out, w, ", 0:"); pdw_int(out, w, RH); pdw_str(out, w, "] : ("); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %x1 = stablehlo.slice %v [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, H);
+    pdw_str(out, w, ", "); pdw_int(out, w, RH); pdw_str(out, w, ":"); pdw_int(out, w, RD); pdw_str(out, w, "] : ("); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %xp = stablehlo.slice %v [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, H);
+    pdw_str(out, w, ", "); pdw_int(out, w, RD); pdw_str(out, w, ":"); pdw_int(out, w, HD); pdw_str(out, w, "] : ("); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, HD - RD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %cb = stablehlo.broadcast_in_dim %cos, dims = [0, 2] : ("); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sb = stablehlo.broadcast_in_dim %sin, dims = [0, 2] : ("); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %a0 = stablehlo.multiply %x0, %cb : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %a1 = stablehlo.multiply %x1, %sb : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %r0 = stablehlo.subtract %a0, %a1 : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %b0 = stablehlo.multiply %x1, %cb : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %b1 = stablehlo.multiply %x0, %sb : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %r1 = stablehlo.add %b0, %b1 : "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %r01 = stablehlo.concatenate %r0, %r1, dim = 2 : ("); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, N, H, RH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, RD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %out = stablehlo.concatenate %r01, %xp, dim = 2 : ("); pdw_t3(out, w, N, H, RD, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, N, H, HD - RD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %out : "); pdw_t3(out, w, N, H, HD, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Non-causal / block-isolated full-attention sublayer (`@pd_noncausal_full_attn`):
+// interleaved per-head `[Q, gate]`, centered `q_norm`/`k_norm`, partial split-half RoPE,
+// `[N, N] i1` mask `stablehlo.select`, FP32 softmax, `sigmoid(gate)`, `o_proj` (+ LoRA + all_reduce).
+pdg_emit_full_attn :: (
+    out: [] u8, w: [] PdMlirWriter,
+    N: int, D: int, NH_local: int, KVH_local: int, HD: int, RD: int, tp: int, has_lora: bool, R: int
+) #effects(all) {
+    Q_local := NH_local * HD;
+    QG_local := 2 * Q_local;
+    KV_local := KVH_local * HD;
+    GQA := NH_local / KVH_local;
+    RH := RD / 2;
+
     pdw_str(out, w, "  func.func private @pd_noncausal_full_attn(%x: "); pdw_t2(out, w, N, D, "f32");
-    pdw_str(out, w, ", %wq: "); pdw_t2(out, w, 2 * Q_local, D, "bf16");
+    pdw_str(out, w, ", %wq: "); pdw_t2(out, w, QG_local, D, "bf16");
     pdw_str(out, w, ", %wk: "); pdw_t2(out, w, KV_local, D, "bf16");
     pdw_str(out, w, ", %wv: "); pdw_t2(out, w, KV_local, D, "bf16");
     pdw_str(out, w, ", %wo: "); pdw_t2(out, w, D, Q_local, "bf16");
+    pdw_str(out, w, ", %qnorm: "); pdw_t1(out, w, HD, "f32");
+    pdw_str(out, w, ", %knorm: "); pdw_t1(out, w, HD, "f32");
+    pdw_str(out, w, ", %cos: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %sin: "); pdw_t2(out, w, N, RH, "f32");
     pdw_str(out, w, ", %mask: "); pdw_t2(out, w, N, N, "i1");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>");
+        pdw_str(out, w, ", %laq: "); pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", %lbq: "); pdw_t2(out, w, QG_local, R, "f32");
+        pdw_str(out, w, ", %lak: "); pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", %lbk: "); pdw_t2(out, w, KV_local, R, "f32");
+        pdw_str(out, w, ", %lav: "); pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", %lbv: "); pdw_t2(out, w, KV_local, R, "f32");
+        pdw_str(out, w, ", %lao: "); pdw_t2(out, w, R, Q_local, "f32"); pdw_str(out, w, ", %lbo: "); pdw_t2(out, w, D, R, "f32");
+    }
     pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+
     pdw_str(out, w, "    %xb = stablehlo.convert %x : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %qg = stablehlo.dot_general %xb, %wq, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, 2 * Q_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, 2 * Q_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %q = stablehlo.slice %qg [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, Q_local);
-    pdw_str(out, w, "] : ("); pdw_t2(out, w, N, 2 * Q_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %gate = stablehlo.slice %qg [0:"); pdw_int(out, w, N); pdw_str(out, w, ", "); pdw_int(out, w, Q_local);
-    pdw_str(out, w, ":"); pdw_int(out, w, 2 * Q_local); pdw_str(out, w, "] : ("); pdw_t2(out, w, N, 2 * Q_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %gsig = stablehlo.logistic %gate : "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %gated = stablehlo.multiply %q, %gsig : "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %gb = stablehlo.convert %gated : ("); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "bf16"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %loc = stablehlo.dot_general %gb, %wo, contracting_dims = [1] x [1] : (");
+    pdw_str(out, w, "    %qg0 = stablehlo.dot_general %xb, %wq, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, QG_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, QG_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %k0 = stablehlo.dot_general %xb, %wk, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, KV_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, KV_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %v0 = stablehlo.dot_general %xb, %wv, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, KV_local, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, KV_local, "f32"); pdw_str(out, w, "\n");
+    qg_u := "%qg0"; k_u := "%k0"; v_u := "%v0";
+    if has_lora {
+        pdg_emit_inline_lora(out, w, "%qg1", "%qg0", "%x", "%laq", "%lbq", N, D, QG_local, R);
+        pdg_emit_inline_lora(out, w, "%k1",  "%k0",  "%x", "%lak", "%lbk", N, D, KV_local, R);
+        pdg_emit_inline_lora(out, w, "%v1",  "%v0",  "%x", "%lav", "%lbv", N, D, KV_local, R);
+        qg_u = "%qg1"; k_u = "%k1"; v_u = "%v1";
+    }
+
+    // Interleaved per-head `[Q, gate]` split: `[N, NH_local, 2, HD]`
+    pdw_str(out, w, "    %qg4 = stablehlo.reshape "); pdw_str(out, w, qg_u); pdw_str(out, w, " : ("); pdw_t2(out, w, N, QG_local, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, NH_local, 2, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qs4 = stablehlo.slice %qg4 [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, NH_local); pdw_str(out, w, ", 0:1, 0:"); pdw_int(out, w, HD); pdw_str(out, w, "] : ("); pdw_t4(out, w, N, NH_local, 2, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, NH_local, 1, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gs4 = stablehlo.slice %qg4 [0:"); pdw_int(out, w, N); pdw_str(out, w, ", 0:"); pdw_int(out, w, NH_local); pdw_str(out, w, ", 1:2, 0:"); pdw_int(out, w, HD); pdw_str(out, w, "] : ("); pdw_t4(out, w, N, NH_local, 2, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, NH_local, 1, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %q2d = stablehlo.reshape %qs4 : ("); pdw_t4(out, w, N, NH_local, 1, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N * NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gate2 = stablehlo.reshape %gs4 : ("); pdw_t4(out, w, N, NH_local, 1, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %k2d = stablehlo.reshape "); pdw_str(out, w, k_u); pdw_str(out, w, " : ("); pdw_t2(out, w, N, KV_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N * KVH_local, HD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qnm2 = call @pd_rmsnorm_qhead(%q2d, %qnorm) : ("); pdw_t2(out, w, N * NH_local, HD, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N * NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %knm2 = call @pd_rmsnorm_khead(%k2d, %knorm) : ("); pdw_t2(out, w, N * KVH_local, HD, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N * KVH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %q3u = stablehlo.reshape %qnm2 : ("); pdw_t2(out, w, N * NH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %k3u = stablehlo.reshape %knm2 : ("); pdw_t2(out, w, N * KVH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %v3u = stablehlo.reshape "); pdw_str(out, w, v_u); pdw_str(out, w, " : ("); pdw_t2(out, w, N, KV_local, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %q3r = call @pd_rope_partial_half_q(%q3u, %cos, %sin) : ("); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %k3r = call @pd_rope_partial_half_k(%k3u, %cos, %sin) : ("); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %kb4 = stablehlo.broadcast_in_dim %k3r, dims = [0, 1, 3] : ("); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, KVH_local, GQA, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vb4 = stablehlo.broadcast_in_dim %v3u, dims = [0, 1, 3] : ("); pdw_t3(out, w, N, KVH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t4(out, w, N, KVH_local, GQA, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %kex = stablehlo.reshape %kb4 : ("); pdw_t4(out, w, N, KVH_local, GQA, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vex = stablehlo.reshape %vb4 : ("); pdw_t4(out, w, N, KVH_local, GQA, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qtr = stablehlo.transpose %q3r, dims = [1, 0, 2] : ("); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ktr = stablehlo.transpose %kex, dims = [1, 0, 2] : ("); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vtr = stablehlo.transpose %vex, dims = [1, 0, 2] : ("); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %qtb = stablehlo.convert %qtr : ("); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ktb = stablehlo.convert %ktr : ("); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sc0 = stablehlo.dot_general %qtb, %ktb, batching_dims = [0] x [0], contracting_dims = [2] x [2] : (");
+    pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %asc = stablehlo.constant dense<0.0625> : tensor<f32>\n"); // 1 / sqrt(256)
+    pdw_str(out, w, "    %as3 = stablehlo.broadcast_in_dim %asc, dims = [] : (tensor<f32>) -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sc1 = stablehlo.multiply %sc0, %as3 : "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ninf = stablehlo.constant dense<-1.0e+30> : tensor<f32>\n");
+    pdw_str(out, w, "    %ni3 = stablehlo.broadcast_in_dim %ninf, dims = [] : (tensor<f32>) -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %mb3 = stablehlo.broadcast_in_dim %mask, dims = [1, 2] : ("); pdw_t2(out, w, N, N, "i1"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, N, "i1"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %scm = stablehlo.select %mb3, %sc1, %ni3 : "); pdw_t3(out, w, NH_local, N, N, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %rmx = stablehlo.reduce(%scm init: %ninf) applies stablehlo.maximum across dimensions = [2] : ("); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %rm3 = stablehlo.broadcast_in_dim %rmx, dims = [0, 1] : ("); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %shf = stablehlo.subtract %scm, %rm3 : "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ex0 = stablehlo.exponential %shf : "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    pdw_str(out, w, "    %z3 = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %exm = stablehlo.select %mb3, %ex0, %z3 : "); pdw_t3(out, w, NH_local, N, N, "i1"); pdw_str(out, w, ", "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %rsm = stablehlo.reduce(%exm init: %z0) applies stablehlo.add across dimensions = [2] : ("); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, ", tensor<f32>) -> "); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ep = stablehlo.constant dense<1.0e-12> : tensor<f32>\n");
+    pdw_str(out, w, "    %ep2 = stablehlo.broadcast_in_dim %ep, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %den = stablehlo.maximum %rsm, %ep2 : "); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %dn3 = stablehlo.broadcast_in_dim %den, dims = [0, 1] : ("); pdw_t2(out, w, NH_local, N, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %prb = stablehlo.divide %exm, %dn3 : "); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %prbb = stablehlo.convert %prb : ("); pdw_t3(out, w, NH_local, N, N, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, N, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %vtb = stablehlo.convert %vtr : ("); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ctx3 = stablehlo.dot_general %prbb, %vtb, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (");
+    pdw_t3(out, w, NH_local, N, N, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NH_local, N, HD, "bf16"); pdw_str(out, w, ") -> "); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ctxt = stablehlo.transpose %ctx3, dims = [1, 0, 2] : ("); pdw_t3(out, w, NH_local, N, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ctx2 = stablehlo.reshape %ctxt : ("); pdw_t3(out, w, N, NH_local, HD, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gsig = stablehlo.logistic %gate2 : "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gtd = stablehlo.multiply %ctx2, %gsig : "); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %gtdb = stablehlo.convert %gtd : ("); pdw_t2(out, w, N, Q_local, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, Q_local, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %loc0 = stablehlo.dot_general %gtdb, %wo, contracting_dims = [1] x [1] : (");
     pdw_t2(out, w, N, Q_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, Q_local, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    loc_u := "%loc0";
+    if has_lora {
+        pdg_emit_inline_lora(out, w, "%loc1", "%loc0", "%gtd", "%lao", "%lbo", N, Q_local, D, R);
+        loc_u = "%loc1";
+    }
     if tp <= 1 {
-        pdw_str(out, w, "    return %loc : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+        pdw_str(out, w, "    return "); pdw_str(out, w, loc_u); pdw_str(out, w, " : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
     } else {
-        pdw_all_reduce_2d(out, w, "%out", "%loc", N, D, "f32", tp);
+        pdw_all_reduce_2d(out, w, "%out", loc_u, N, D, "f32", tp);
         pdw_str(out, w, "    return %out : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
     }
 }
 
-// Readout head: [M, D] markers @ readout.safetensors [255, D]^T -> [M, 255] raw f32 logits
-pdg_emit_readout :: (out: [] u8, w: [] PdMlirWriter, M: int, D: int) #effects(all) {
+// Helper emitting dynamic-slice of layer `idx_ssa` from a 2D `[NL, C]` or 3D `[NL, R, C]` stacked tensor.
+pdg_dyn_slice_2d :: (out: [] u8, w: [] PdMlirWriter, dst: string, src: string, idx: string, NL: int, C: int, ty: string) #effects(all) {
+    pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, "_2 = \"stablehlo.dynamic_slice\"(");
+    pdw_str(out, w, src); pdw_str(out, w, ", "); pdw_str(out, w, idx); pdw_str(out, w, ", %zi0) {slice_sizes = array<i64: 1, ");
+    pdw_int(out, w, C); pdw_str(out, w, ">} : ("); pdw_t2(out, w, NL, C, ty); pdw_str(out, w, ", tensor<i32>, tensor<i32>) -> "); pdw_t2(out, w, 1, C, ty); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, " = stablehlo.reshape "); pdw_str(out, w, dst);
+    pdw_str(out, w, "_2 : ("); pdw_t2(out, w, 1, C, ty); pdw_str(out, w, ") -> "); pdw_t1(out, w, C, ty); pdw_str(out, w, "\n");
+}
+
+pdg_dyn_slice_3d :: (out: [] u8, w: [] PdMlirWriter, dst: string, src: string, idx: string, NL: int, Rw: int, Cl: int, ty: string) #effects(all) {
+    pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, "_3 = \"stablehlo.dynamic_slice\"(");
+    pdw_str(out, w, src); pdw_str(out, w, ", "); pdw_str(out, w, idx); pdw_str(out, w, ", %zi0, %zi0) {slice_sizes = array<i64: 1, ");
+    pdw_int(out, w, Rw); pdw_str(out, w, ", "); pdw_int(out, w, Cl); pdw_str(out, w, ">} : (");
+    pdw_t3(out, w, NL, Rw, Cl, ty); pdw_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); pdw_t3(out, w, 1, Rw, Cl, ty); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, " = stablehlo.reshape "); pdw_str(out, w, dst);
+    pdw_str(out, w, "_3 : ("); pdw_t3(out, w, 1, Rw, Cl, ty); pdw_str(out, w, ") -> "); pdw_t2(out, w, Rw, Cl, ty); pdw_str(out, w, "\n");
+}
+// Indexed GDN layer wrapper (`@pd_gdn_indexed`): slices layer `%gi` from `[NL_GDN, ...]` and calls `@pd_wy_gdn_layer`.
+pdg_emit_gdn_indexed :: (
+    out: [] u8, w: [] PdMlirWriter,
+    NL_GDN: int, N: int, D: int, FF_local: int, KH: int, HV: int, GD: int, has_lora: bool, gdn_lora_len: int
+) #effects(all) {
+    NC := N / 64;
+    KL := KH * GD;
+    VL := HV * GD;
+    CL := 2 * KL + VL;
+
+    pdw_str(out, w, "  func.func private @pd_gdn_indexed(%x_in: "); pdw_t2(out, w, N, D, "f32");
+    pdw_str(out, w, ", %gi: tensor<i32>");
+    pdw_str(out, w, ", %s_in: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %s_pn: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %s_qkv: "); pdw_t3(out, w, NL_GDN, CL, D, "bf16");
+    pdw_str(out, w, ", %s_z: "); pdw_t3(out, w, NL_GDN, VL, D, "bf16");
+    pdw_str(out, w, ", %s_a: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %s_b: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %s_cnv: "); pdw_t3(out, w, NL_GDN, CL, 4, "f32");
+    pdw_str(out, w, ", %s_al: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %s_dt: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %s_gn: "); pdw_t2(out, w, NL_GDN, GD, "f32");
+    pdw_str(out, w, ", %s_out: "); pdw_t3(out, w, NL_GDN, D, VL, "bf16");
+    pdw_str(out, w, ", %s_wg: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %s_wu: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %s_wd: "); pdw_t3(out, w, NL_GDN, D, FF_local, "bf16");
+    pdw_str(out, w, ", %prev_idx: "); pdw_t2(out, w, N, 3, "i32");
+    pdw_str(out, w, ", %prev_vld: "); pdw_t2(out, w, N, 3, "i1");
+    pdw_str(out, w, ", %valid_len: tensor<i32>");
+    pdw_str(out, w, ", %save_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %reset_ctx: "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %s_lvec: "); pdw_t2(out, w, NL_GDN, gdn_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %zi0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdg_dyn_slice_2d(out, w, "%in_n", "%s_in", "%gi", NL_GDN, D, "f32");
+    pdg_dyn_slice_2d(out, w, "%pn_n", "%s_pn", "%gi", NL_GDN, D, "f32");
+    pdg_dyn_slice_3d(out, w, "%wqkv", "%s_qkv", "%gi", NL_GDN, CL, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wz",   "%s_z",   "%gi", NL_GDN, VL, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wa",   "%s_a",   "%gi", NL_GDN, HV, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wb",   "%s_b",   "%gi", NL_GDN, HV, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wcnv", "%s_cnv", "%gi", NL_GDN, CL, 4, "f32");
+    pdg_dyn_slice_2d(out, w, "%alog", "%s_al",  "%gi", NL_GDN, HV, "f32");
+    pdg_dyn_slice_2d(out, w, "%dtb",  "%s_dt",  "%gi", NL_GDN, HV, "f32");
+    pdg_dyn_slice_2d(out, w, "%gnm",  "%s_gn",  "%gi", NL_GDN, GD, "f32");
+    pdg_dyn_slice_3d(out, w, "%wout", "%s_out", "%gi", NL_GDN, D, VL, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wg",   "%s_wg",  "%gi", NL_GDN, FF_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wu",   "%s_wu",  "%gi", NL_GDN, FF_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wd",   "%s_wd",  "%gi", NL_GDN, D, FF_local, "bf16");
+    if has_lora {
+        pdg_dyn_slice_2d(out, w, "%lvec", "%s_lvec", "%gi", NL_GDN, gdn_lora_len, "f32");
+    }
+    pdw_str(out, w, "    %y = call @pd_wy_gdn_layer(%x_in, %in_n, %pn_n, %wqkv, %wz, %wa, %wb, %wcnv, %alog, %dtb, %gnm, %wout, %wg, %wu, %wd, %prev_idx, %prev_vld, %valid_len, %save_ctx, %reset_ctx");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %lvec"); }
+    pdw_str(out, w, ") : (");
+    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, CL, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, VL, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, HV, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, HV, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, CL, 4, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ", ");
+    pdw_t1(out, w, HV, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, D, VL, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, 3, "i32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 3, "i1"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t1(out, w, gdn_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n    return %y : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Indexed Full-Attention residual sub-step (`@pd_full_attn_sub`) + full-layer step (`@pd_full_layer_indexed`).
+// Separating `@pd_full_attn_sub` allows the final layer `L - 1` to slice `[M, D]` markers BEFORE its MLP (`prune_last`)!
+pdg_emit_full_indexed :: (
+    out: [] u8, w: [] PdMlirWriter,
+    NL_FULL: int, N: int, D: int, FF_local: int, NH_local: int, KVH_local: int, HD: int, RD: int, has_lora: bool, R: int, fa_lora_len: int
+) #effects(all) {
+    Q_local := NH_local * HD;
+    QG_local := 2 * Q_local;
+    KV_local := KVH_local * HD;
+    RH := RD / 2;
+
+    pdw_str(out, w, "  func.func private @pd_full_attn_sub(%x_in: "); pdw_t2(out, w, N, D, "f32");
+    pdw_str(out, w, ", %fi: tensor<i32>");
+    pdw_str(out, w, ", %f_in: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_wq: "); pdw_t3(out, w, NL_FULL, QG_local, D, "bf16");
+    pdw_str(out, w, ", %f_wk: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wv: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wo: "); pdw_t3(out, w, NL_FULL, D, Q_local, "bf16");
+    pdw_str(out, w, ", %f_qn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %f_kn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %cos: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %sin: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %mask: "); pdw_t2(out, w, N, N, "i1");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %f_lvec: "); pdw_t2(out, w, NL_FULL, fa_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %zi0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdg_dyn_slice_2d(out, w, "%in_n", "%f_in", "%fi", NL_FULL, D, "f32");
+    pdg_dyn_slice_3d(out, w, "%wq",   "%f_wq", "%fi", NL_FULL, QG_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wk",   "%f_wk", "%fi", NL_FULL, KV_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wv",   "%f_wv", "%fi", NL_FULL, KV_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wo",   "%f_wo", "%fi", NL_FULL, D, Q_local, "bf16");
+    pdg_dyn_slice_2d(out, w, "%qn",   "%f_qn", "%fi", NL_FULL, HD, "f32");
+    pdg_dyn_slice_2d(out, w, "%kn",   "%f_kn", "%fi", NL_FULL, HD, "f32");
+    if has_lora {
+        pdg_dyn_slice_2d(out, w, "%lvec", "%f_lvec", "%fi", NL_FULL, fa_lora_len, "f32");
+        loff := 0;
+        loff = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, loff, R, D, QG_local, "%laq", "%lbq");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, loff, R, D, KV_local, "%lak", "%lbk");
+        loff = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, loff, R, D, KV_local, "%lav", "%lbv");
+        _ = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, loff, R, Q_local, D, "%lao", "%lbo");
+    }
+    pdw_str(out, w, "    %xn = call @pd_rmsnorm_qwen35(%x_in, %in_n) : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %atn = call @pd_noncausal_full_attn(%xn, %wq, %wk, %wv, %wo, %qn, %kn, %cos, %sin, %mask");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %laq, %lbq, %lak, %lbk, %lav, %lbv, %lao, %lbo"); }
+    pdw_str(out, w, ") : (");
+    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, QG_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, KV_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, KV_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, D, Q_local, "bf16"); pdw_str(out, w, ", "); pdw_t1(out, w, HD, "f32"); pdw_str(out, w, ", ");
+    pdw_t1(out, w, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, N, "i1");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, QG_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, KV_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, KV_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, Q_local, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, D, R, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %x_mid = stablehlo.add %x_in, %atn : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %x_mid : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+
+    // Full unpruned MLP continuation (`@pd_full_mlp_sub`) for interior full-attention layers (and Locate final layer)
+    mlp_lora_base := R * (4 * D + QG_local + 2 * KV_local + Q_local);
+    pdw_str(out, w, "  func.func private @pd_full_mlp_sub(%x_mid: "); pdw_t2(out, w, N, D, "f32");
+    pdw_str(out, w, ", %fi: tensor<i32>");
+    pdw_str(out, w, ", %f_pn: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_wg: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wu: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wd: "); pdw_t3(out, w, NL_FULL, D, FF_local, "bf16");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %f_lvec: "); pdw_t2(out, w, NL_FULL, fa_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %zi0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdg_dyn_slice_2d(out, w, "%pn", "%f_pn", "%fi", NL_FULL, D, "f32");
+    pdg_dyn_slice_3d(out, w, "%wg", "%f_wg", "%fi", NL_FULL, FF_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wu", "%f_wu", "%fi", NL_FULL, FF_local, D, "bf16");
+    pdg_dyn_slice_3d(out, w, "%wd", "%f_wd", "%fi", NL_FULL, D, FF_local, "bf16");
+    if has_lora {
+        pdg_dyn_slice_2d(out, w, "%lvec", "%f_lvec", "%fi", NL_FULL, fa_lora_len, "f32");
+        moff := mlp_lora_base;
+        moff = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, moff, R, D, FF_local, "%lag", "%lbg");
+        moff = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, moff, R, D, FF_local, "%lau", "%lbu");
+        _ = pdg_slice_lora_pair(out, w, "%lvec", fa_lora_len, moff, R, FF_local, D, "%lad", "%lbd");
+    }
+    pdw_str(out, w, "    %xn2 = call @pd_rmsnorm_qwen35(%x_mid, %pn) : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %mlp = call @pd_swiglu_mlp(%xn2, %wg, %wu, %wd");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %lag, %lbg, %lau, %lbu, %lad, %lbd"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16");
+    pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, R, "f32"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, R, FF_local, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, D, R, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %x_out = stablehlo.add %x_mid, %mlp : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %x_out : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Readout `[255, D]` + SpanHead v3 Locate projection (`@pd_readout_255`, `@pd_locate_span_head`).
+pdg_emit_readout_and_locate :: (out: [] u8, w: [] PdMlirWriter, N: int, M: int, D: int, HW: int, has_locate: bool) #effects(all) {
     pdw_str(out, w, "  func.func private @pd_readout_255(%h_mark: "); pdw_t2(out, w, M, D, "f32");
     pdw_str(out, w, ", %w_ro: "); pdw_t2(out, w, PPLX_MAX_OPTIONS, D, "bf16");
     pdw_str(out, w, ") -> "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, " {\n");
@@ -166,35 +1054,389 @@ pdg_emit_readout :: (out: [] u8, w: [] PdMlirWriter, M: int, D: int) #effects(al
     pdw_t2(out, w, M, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, PPLX_MAX_OPTIONS, D, "bf16"); pdw_str(out, w, ") -> ");
     pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n");
     pdw_str(out, w, "    return %logits : "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n  }\n\n");
-}
 
-// SpanHead v3 Locate projection subgraph: computes start/end [M, N] logits + thresholds [M, 3]
-pdg_emit_locate_head :: (out: [] u8, w: [] PdMlirWriter, N: int, M: int, D: int, HW: int) #effects(all) {
+    if !has_locate { return; }
+
     pdw_str(out, w, "  func.func private @pd_locate_span_head(%doc: "); pdw_t2(out, w, N, D, "f32");
     pdw_str(out, w, ", %fld: "); pdw_t2(out, w, M, D, "f32");
-    pdw_str(out, w, ", %w_ts: "); pdw_t2(out, w, HW, D, "f32");
-    pdw_str(out, w, ", %w_te: "); pdw_t2(out, w, HW, D, "f32");
-    pdw_str(out, w, ", %w_qs: "); pdw_t2(out, w, HW, D, "f32");
-    pdw_str(out, w, ", %w_qe: "); pdw_t2(out, w, HW, D, "f32");
+    pdw_str(out, w, ", %sh_w: "); pdw_t3(out, w, 5, HW, D, "f32");
+    pdw_str(out, w, ", %sh_b: "); pdw_t2(out, w, 5, HW, "f32");
     pdw_str(out, w, ", %w_th: "); pdw_t2(out, w, 3, D, "f32");
+    pdw_str(out, w, ", %b_th: "); pdw_t1(out, w, 3, "f32");
+    pdw_str(out, w, ", %se_b: "); pdw_t1(out, w, 2, "f32");
     pdw_str(out, w, ") -> ("); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32");
-    pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, ") {\n");
-    pdw_str(out, w, "    %ts = stablehlo.dot_general %doc, %w_ts, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %te = stablehlo.dot_general %doc, %w_te, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %qs = stablehlo.dot_general %fld, %w_qs, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %qe = stablehlo.dot_general %fld, %w_qe, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %start = stablehlo.dot_general %qs, %ts, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %end = stablehlo.dot_general %qe, %te, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    %th = stablehlo.dot_general %fld, %w_th, contracting_dims = [1] x [1] : (");
-    pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, 3, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n");
-    pdw_str(out, w, "    return %start, %end, %th : "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32");
-    pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n  }\n\n");
+    pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32");
+    pdw_str(out, w, ", "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, ") {\n");
+    for k: 0..<5 {
+        pdw_str(out, w, "    %w3_"); pdw_int(out, w, k); pdw_str(out, w, " = stablehlo.slice %sh_w ["); pdw_int(out, w, k); pdw_str(out, w, ":"); pdw_int(out, w, k + 1);
+        pdw_str(out, w, ", 0:"); pdw_int(out, w, HW); pdw_str(out, w, ", 0:"); pdw_int(out, w, D); pdw_str(out, w, "] : ("); pdw_t3(out, w, 5, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t3(out, w, 1, HW, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %w2_"); pdw_int(out, w, k); pdw_str(out, w, " = stablehlo.reshape %w3_"); pdw_int(out, w, k); pdw_str(out, w, " : ("); pdw_t3(out, w, 1, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %b2_"); pdw_int(out, w, k); pdw_str(out, w, " = stablehlo.slice %sh_b ["); pdw_int(out, w, k); pdw_str(out, w, ":"); pdw_int(out, w, k + 1);
+        pdw_str(out, w, ", 0:"); pdw_int(out, w, HW); pdw_str(out, w, "] : ("); pdw_t2(out, w, 5, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, 1, HW, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %b1_"); pdw_int(out, w, k); pdw_str(out, w, " = stablehlo.reshape %b2_"); pdw_int(out, w, k); pdw_str(out, w, " : ("); pdw_t2(out, w, 1, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, "\n");
+    }
+    pdw_str(out, w, "    %ts0 = stablehlo.dot_general %doc, %w2_0, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %te0 = stablehlo.dot_general %doc, %w2_1, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qs0 = stablehlo.dot_general %fld, %w2_2, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qe0 = stablehlo.dot_general %fld, %w2_3, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qp0 = stablehlo.dot_general %fld, %w2_4, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, HW, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bts = stablehlo.broadcast_in_dim %b1_0, dims = [1] : ("); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bte = stablehlo.broadcast_in_dim %b1_1, dims = [1] : ("); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bqs = stablehlo.broadcast_in_dim %b1_2, dims = [1] : ("); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bqe = stablehlo.broadcast_in_dim %b1_3, dims = [1] : ("); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bqp = stablehlo.broadcast_in_dim %b1_4, dims = [1] : ("); pdw_t1(out, w, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ts = stablehlo.add %ts0, %bts : "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %te = stablehlo.add %te0, %bte : "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qs = stablehlo.add %qs0, %bqs : "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qe = stablehlo.add %qe0, %bqe : "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %qp = stablehlo.add %qp0, %bqp : "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %invh = stablehlo.constant dense<0.08838834764831845> : tensor<f32>\n"); // 1 / sqrt(128)
+    pdw_str(out, w, "    %ihb = stablehlo.broadcast_in_dim %invh, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %st0 = stablehlo.dot_general %qs, %ts, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %en0 = stablehlo.dot_general %qe, %te, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %st1 = stablehlo.multiply %st0, %ihb : "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %en1 = stablehlo.multiply %en0, %ihb : "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %sb1 = stablehlo.slice %se_b [0:1] : (tensor<2xf32>) -> tensor<1xf32>\n");
+    pdw_str(out, w, "    %eb1 = stablehlo.slice %se_b [1:2] : (tensor<2xf32>) -> tensor<1xf32>\n");
+    pdw_str(out, w, "    %sb0 = stablehlo.reshape %sb1 : (tensor<1xf32>) -> tensor<f32>\n");
+    pdw_str(out, w, "    %eb0 = stablehlo.reshape %eb1 : (tensor<1xf32>) -> tensor<f32>\n");
+    pdw_str(out, w, "    %sbb = stablehlo.broadcast_in_dim %sb0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %ebb = stablehlo.broadcast_in_dim %eb0, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %start = stablehlo.add %st1, %sbb : "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %end = stablehlo.add %en1, %ebb : "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %th0 = stablehlo.dot_general %fld, %w_th, contracting_dims = [1] x [1] : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, 3, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %bth2 = stablehlo.broadcast_in_dim %b_th, dims = [1] : (tensor<3xf32>) -> "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %th = stablehlo.add %th0, %bth2 : "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    return %start, %end, %ts, %te, %qp, %th : ");
+    pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Helper emitting a call to `@pd_gdn_indexed` inside `@pd_macro_block` or `@main`.
+pdg_call_gdn_indexed :: (
+    out: [] u8, w: [] PdMlirWriter, dst: string, x_ssa: string, gi_ssa: string,
+    NL_GDN: int, N: int, D: int, FF_local: int, KH: int, HV: int, GD: int, has_lora: bool, gdn_lora_len: int
+) #effects(all) {
+    NC := N / 64;
+    KL := KH * GD;
+    VL := HV * GD;
+    CL := 2 * KL + VL;
+    pdw_str(out, w, "    "); pdw_str(out, w, dst); pdw_str(out, w, " = call @pd_gdn_indexed(");
+    pdw_str(out, w, x_ssa); pdw_str(out, w, ", "); pdw_str(out, w, gi_ssa);
+    pdw_str(out, w, ", %g_in, %g_pn, %g_qkv, %g_z, %g_a, %g_b, %g_cnv, %g_al, %g_dt, %g_gn, %g_out, %g_wg, %g_wu, %g_wd, %prev_idx, %prev_vld, %valid_len, %save_ctx, %reset_ctx");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %g_lvec"); }
+    pdw_str(out, w, ") : (");
+    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_GDN, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, D, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, CL, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, VL, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, HV, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, HV, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, CL, 4, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, HV, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_GDN, HV, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, D, VL, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, D, FF_local, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, 3, "i32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 3, "i1"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_GDN, gdn_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+}
+
+// 4-layer hybrid macro-block (`@pd_macro_block`): 3 WY-GDN layers + 1 Non-Causal Full-Attention + MLP layer.
+pdg_emit_macro_block :: (
+    out: [] u8, w: [] PdMlirWriter,
+    NL_GDN: int, NL_FULL: int, N: int, D: int, FF_local: int,
+    KH: int, HV: int, GD: int, NH_local: int, KVH_local: int, HD: int, RD: int,
+    has_lora: bool, gdn_lora_len: int, fa_lora_len: int
+) #effects(all) {
+    NC := N / 64;
+    KL := KH * GD; VL := HV * GD; CL := 2 * KL + VL;
+    Q_local := NH_local * HD; QG_local := 2 * Q_local; KV_local := KVH_local * HD; RH := RD / 2;
+
+    pdw_str(out, w, "  func.func private @pd_macro_block(%x0: "); pdw_t2(out, w, N, D, "f32");
+    pdw_str(out, w, ", %mb: tensor<i32>");
+    pdw_str(out, w, ", %g_in: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %g_pn: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %g_qkv: "); pdw_t3(out, w, NL_GDN, CL, D, "bf16");
+    pdw_str(out, w, ", %g_z: "); pdw_t3(out, w, NL_GDN, VL, D, "bf16");
+    pdw_str(out, w, ", %g_a: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %g_b: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %g_cnv: "); pdw_t3(out, w, NL_GDN, CL, 4, "f32");
+    pdw_str(out, w, ", %g_al: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %g_dt: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %g_gn: "); pdw_t2(out, w, NL_GDN, GD, "f32");
+    pdw_str(out, w, ", %g_out: "); pdw_t3(out, w, NL_GDN, D, VL, "bf16");
+    pdw_str(out, w, ", %g_wg: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %g_wu: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %g_wd: "); pdw_t3(out, w, NL_GDN, D, FF_local, "bf16");
+    pdw_str(out, w, ", %f_in: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_pn: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_wq: "); pdw_t3(out, w, NL_FULL, QG_local, D, "bf16");
+    pdw_str(out, w, ", %f_wk: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wv: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wo: "); pdw_t3(out, w, NL_FULL, D, Q_local, "bf16");
+    pdw_str(out, w, ", %f_qn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %f_kn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %f_wg: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wu: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wd: "); pdw_t3(out, w, NL_FULL, D, FF_local, "bf16");
+    pdw_str(out, w, ", %cos: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %sin: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %mask: "); pdw_t2(out, w, N, N, "i1");
+    pdw_str(out, w, ", %prev_idx: "); pdw_t2(out, w, N, 3, "i32");
+    pdw_str(out, w, ", %prev_vld: "); pdw_t2(out, w, N, 3, "i1");
+    pdw_str(out, w, ", %valid_len: tensor<i32>");
+    pdw_str(out, w, ", %save_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %reset_ctx: "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %g_lvec: "); pdw_t2(out, w, NL_GDN, gdn_lora_len, "f32");
+        pdw_str(out, w, ", %f_lvec: "); pdw_t2(out, w, NL_FULL, fa_lora_len, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, " {\n");
+    pdw_str(out, w, "    %c3 = stablehlo.constant dense<3> : tensor<i32>\n");
+    pdw_str(out, w, "    %c1 = stablehlo.constant dense<1> : tensor<i32>\n");
+    pdw_str(out, w, "    %c2 = stablehlo.constant dense<2> : tensor<i32>\n");
+    pdw_str(out, w, "    %g0 = stablehlo.multiply %mb, %c3 : tensor<i32>\n");
+    pdw_str(out, w, "    %g1 = stablehlo.add %g0, %c1 : tensor<i32>\n");
+    pdw_str(out, w, "    %g2 = stablehlo.add %g0, %c2 : tensor<i32>\n");
+    pdg_call_gdn_indexed(out, w, "%x1", "%x0", "%g0", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_lora_len);
+    pdg_call_gdn_indexed(out, w, "%x2", "%x1", "%g1", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_lora_len);
+    pdg_call_gdn_indexed(out, w, "%x3", "%x2", "%g2", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_lora_len);
+
+    pdw_str(out, w, "    %xm = call @pd_full_attn_sub(%x3, %mb, %f_in, %f_wq, %f_wk, %f_wv, %f_wo, %f_qn, %f_kn, %cos, %sin, %mask");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %f_lvec"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, QG_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, D, Q_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, N, "i1");
+    if has_lora { pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_FULL, fa_lora_len, "f32"); }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %x4 = call @pd_full_mlp_sub(%xm, %mb, %f_pn, %f_wg, %f_wu, %f_wd");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %f_lvec"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, D, FF_local, "bf16");
+    if has_lora { pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_FULL, fa_lora_len, "f32"); }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n    return %x4 : "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n  }\n\n");
+}
+
+// Emit `@main` wiring token embedding (+ Locate `<|locate|>` override), `NB - 1` macro-blocks via
+// `stablehlo.while`, final macro-block `NB - 1` (`prune_last` marker-only MLP vs full `[N, D]` MLP),
+// `[255, D]` `readout.safetensors`, and optional `@pd_locate_span_head`.
+pdg_emit_main_sig :: (out: [] u8, w: [] PdMlirWriter, c: TpuPplxCfg, sh: PplxShape, tp: int, N: int) #effects(all) {
+    M := c.max_markers;
+    D := sh.width; V := sh.vocab;
+    NL_GDN := sh.linear_layers; NL_FULL := sh.full_layers;
+    FF_local := sh.hidden / tp;
+    KH := sh.linear_k_heads / tp; HV := sh.linear_v_heads / tp; GD := sh.linear_k_dim;
+    KL := KH * GD; VL := HV * GD; CL := 2 * KL + VL;
+    NH_local := sh.heads / tp; KVH_local := sh.kv_heads / tp;
+    HD := sh.head_dim; RH := sh.rotary_dim / 2;
+    Q_local := NH_local * HD; QG_local := 2 * Q_local; KV_local := KVH_local * HD;
+    NC := N / 64; HW := PPLX_LOCATE_DEFAULT_HEAD_WIDTH;
+    gdn_ll := tpu_pplx_gdn_lora_len(c); fa_ll := tpu_pplx_fa_lora_len(c);
+
+    pdw_str(out, w, "  func.func @main(%input_ids: "); pdw_t1(out, w, N, "i32");
+    pdw_str(out, w, ", %cos: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %sin: "); pdw_t2(out, w, N, RH, "f32");
+    pdw_str(out, w, ", %mask: "); pdw_t2(out, w, N, N, "i1");
+    pdw_str(out, w, ", %prev_idx: "); pdw_t2(out, w, N, 3, "i32");
+    pdw_str(out, w, ", %prev_vld: "); pdw_t2(out, w, N, 3, "i1");
+    pdw_str(out, w, ", %valid_len: tensor<i32>");
+    pdw_str(out, w, ", %save_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %reset_ctx: "); pdw_t1(out, w, NC, "i1");
+    pdw_str(out, w, ", %marker_idx: "); pdw_t1(out, w, M, "i32");
+    pdw_str(out, w, ", %w_emb: "); pdw_t2(out, w, V, D, "bf16");
+    pdw_str(out, w, ", %w_fn: "); pdw_t1(out, w, D, "f32");
+    pdw_str(out, w, ", %w_ro: "); pdw_t2(out, w, PPLX_MAX_OPTIONS, D, "bf16");
+    pdw_str(out, w, ", %g_in: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %g_pn: "); pdw_t2(out, w, NL_GDN, D, "f32");
+    pdw_str(out, w, ", %g_qkv: "); pdw_t3(out, w, NL_GDN, CL, D, "bf16");
+    pdw_str(out, w, ", %g_z: "); pdw_t3(out, w, NL_GDN, VL, D, "bf16");
+    pdw_str(out, w, ", %g_a: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %g_b: "); pdw_t3(out, w, NL_GDN, HV, D, "bf16");
+    pdw_str(out, w, ", %g_cnv: "); pdw_t3(out, w, NL_GDN, CL, 4, "f32");
+    pdw_str(out, w, ", %g_al: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %g_dt: "); pdw_t2(out, w, NL_GDN, HV, "f32");
+    pdw_str(out, w, ", %g_gn: "); pdw_t2(out, w, NL_GDN, GD, "f32");
+    pdw_str(out, w, ", %g_out: "); pdw_t3(out, w, NL_GDN, D, VL, "bf16");
+    pdw_str(out, w, ", %g_wg: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %g_wu: "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16");
+    pdw_str(out, w, ", %g_wd: "); pdw_t3(out, w, NL_GDN, D, FF_local, "bf16");
+    pdw_str(out, w, ", %f_in: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_pn: "); pdw_t2(out, w, NL_FULL, D, "f32");
+    pdw_str(out, w, ", %f_wq: "); pdw_t3(out, w, NL_FULL, QG_local, D, "bf16");
+    pdw_str(out, w, ", %f_wk: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wv: "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16");
+    pdw_str(out, w, ", %f_wo: "); pdw_t3(out, w, NL_FULL, D, Q_local, "bf16");
+    pdw_str(out, w, ", %f_qn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %f_kn: "); pdw_t2(out, w, NL_FULL, HD, "f32");
+    pdw_str(out, w, ", %f_wg: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wu: "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16");
+    pdw_str(out, w, ", %f_wd: "); pdw_t3(out, w, NL_FULL, D, FF_local, "bf16");
+    if c.enable_locate {
+        pdw_str(out, w, ", %en_lora: tensor<i1>, %lsc: tensor<f32>, %emb_loc: "); pdw_t1(out, w, D, "f32");
+        pdw_str(out, w, ", %g_lvec: "); pdw_t2(out, w, NL_GDN, gdn_ll, "f32");
+        pdw_str(out, w, ", %f_lvec: "); pdw_t2(out, w, NL_FULL, fa_ll, "f32");
+        pdw_str(out, w, ", %sh_w: "); pdw_t3(out, w, 5, HW, D, "f32");
+        pdw_str(out, w, ", %sh_b: "); pdw_t2(out, w, 5, HW, "f32");
+        pdw_str(out, w, ", %w_th: "); pdw_t2(out, w, 3, D, "f32");
+        pdw_str(out, w, ", %b_th: "); pdw_t1(out, w, 3, "f32");
+        pdw_str(out, w, ", %se_b: "); pdw_t1(out, w, 2, "f32");
+        pdw_str(out, w, ") -> ("); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32");
+        pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32");
+        pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32");
+        pdw_str(out, w, ", "); pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, ") {\n");
+    } else {
+        pdw_str(out, w, ") -> "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, " {\n");
+    }
+}
+
+pdg_emit_main :: (out: [] u8, w: [] PdMlirWriter, c: TpuPplxCfg, sh: PplxShape, tp: int, N: int) #effects(all) {
+    M := c.max_markers;
+    D := sh.width; V := sh.vocab; NB := sh.full_layers;
+    NL_GDN := sh.linear_layers; NL_FULL := sh.full_layers;
+    FF_local := sh.hidden / tp;
+    KH := sh.linear_k_heads / tp; HV := sh.linear_v_heads / tp; GD := sh.linear_k_dim;
+    KL := KH * GD; VL := HV * GD; CL := 2 * KL + VL;
+    NH_local := sh.heads / tp; KVH_local := sh.kv_heads / tp;
+    HD := sh.head_dim; RH := sh.rotary_dim / 2;
+    Q_local := NH_local * HD; QG_local := 2 * Q_local; KV_local := KVH_local * HD;
+    NC := N / 64; HW := PPLX_LOCATE_DEFAULT_HEAD_WIDTH;
+    has_lora := c.enable_locate;
+    prune_final := c.prune_last && !has_lora;
+    gdn_ll := tpu_pplx_gdn_lora_len(c); fa_ll := tpu_pplx_fa_lora_len(c);
+
+    pdg_emit_main_sig(out, w, c, sh, tp, N);
+    pdw_str(out, w, "    %zi0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    pdw_str(out, w, "    %id2 = stablehlo.reshape %input_ids : ("); pdw_t1(out, w, N, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, 1, "i32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %eb0 = \"stablehlo.gather\"(%w_emb, %id2) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, ");
+    pdw_int(out, w, D); pdw_str(out, w, ">, indices_are_sorted = false} : (");
+    pdw_t2(out, w, V, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 1, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %h00 = stablehlo.convert %eb0 : ("); pdw_t2(out, w, N, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    h_init := "%h00";
+    if has_lora {
+        pdw_str(out, w, "    %lid = stablehlo.constant dense<248077> : tensor<i32>\n");
+        pdw_str(out, w, "    %lid1 = stablehlo.broadcast_in_dim %lid, dims = [] : (tensor<i32>) -> "); pdw_t1(out, w, N, "i32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %isl1 = stablehlo.compare EQ, %input_ids, %lid1 : ("); pdw_t1(out, w, N, "i32"); pdw_str(out, w, ", "); pdw_t1(out, w, N, "i32"); pdw_str(out, w, ") -> "); pdw_t1(out, w, N, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %en1 = stablehlo.broadcast_in_dim %en_lora, dims = [] : (tensor<i1>) -> "); pdw_t1(out, w, N, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %use1 = stablehlo.and %isl1, %en1 : "); pdw_t1(out, w, N, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %use2 = stablehlo.broadcast_in_dim %use1, dims = [0] : ("); pdw_t1(out, w, N, "i1"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "i1"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %elb2 = stablehlo.broadcast_in_dim %emb_loc, dims = [1] : ("); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %h0l = stablehlo.select %use2, %elb2, %h00 : "); pdw_t2(out, w, N, D, "i1"); pdw_str(out, w, ", "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+        h_init = "%h0l";
+    }
+
+    // Loop over macro-blocks `0 ..< NB - 1` (`15` macro-blocks = `60` layers on 27B; `7` = `28` layers on 4B)
+    pdw_str(out, w, "    %lp:2 = \"stablehlo.while\"(%zi0, "); pdw_str(out, w, h_init); pdw_str(out, w, ") ({\n");
+    pdw_str(out, w, "    ^bb0(%mi: tensor<i32>, %hi: "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "):\n");
+    pdw_str(out, w, "      %mlim = stablehlo.constant dense<"); pdw_int(out, w, NB - 1); pdw_str(out, w, "> : tensor<i32>\n");
+    pdw_str(out, w, "      %mok = stablehlo.compare LT, %mi, %mlim : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    pdw_str(out, w, "      stablehlo.return %mok : tensor<i1>\n    }, {\n");
+    pdw_str(out, w, "    ^bb0(%mk: tensor<i32>, %hk: "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "):\n");
+    pdw_str(out, w, "      %hnx = call @pd_macro_block(%hk, %mk, %g_in, %g_pn, %g_qkv, %g_z, %g_a, %g_b, %g_cnv, %g_al, %g_dt, %g_gn, %g_out, %g_wg, %g_wu, %g_wd, %f_in, %f_pn, %f_wq, %f_wk, %f_wv, %f_wo, %f_qn, %f_kn, %f_wg, %f_wu, %f_wd, %cos, %sin, %mask, %prev_idx, %prev_vld, %valid_len, %save_ctx, %reset_ctx");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %g_lvec, %f_lvec"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_GDN, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, D, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, CL, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, VL, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, HV, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, HV, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, CL, 4, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, HV, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_GDN, HV, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_GDN, GD, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, D, VL, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_GDN, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_GDN, D, FF_local, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, QG_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, D, Q_local, "bf16"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, D, FF_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, N, "i1"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, 3, "i32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, 3, "i1"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t1(out, w, NC, "i1"); pdw_str(out, w, ", "); pdw_t1(out, w, NC, "i1");
+    if has_lora {
+        pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_GDN, gdn_ll, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_FULL, fa_ll, "f32");
+    }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "      %mc1 = stablehlo.constant dense<1> : tensor<i32>\n");
+    pdw_str(out, w, "      %mnx = stablehlo.add %mk, %mc1 : tensor<i32>\n");
+    pdw_str(out, w, "      stablehlo.return %mnx, %hnx : tensor<i32>, "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    }) : (tensor<i32>, "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ") -> (tensor<i32>, "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ")\n");
+
+    // Final macro-block `NB - 1`: 3 GDN layers + final full-attention sub-step + (`prune_last` marker-only MLP vs full `[N, D]` MLP)
+    pdw_str(out, w, "    %gl0 = stablehlo.constant dense<"); pdw_int(out, w, NL_GDN - 3); pdw_str(out, w, "> : tensor<i32>\n");
+    pdw_str(out, w, "    %gl1 = stablehlo.constant dense<"); pdw_int(out, w, NL_GDN - 2); pdw_str(out, w, "> : tensor<i32>\n");
+    pdw_str(out, w, "    %gl2 = stablehlo.constant dense<"); pdw_int(out, w, NL_GDN - 1); pdw_str(out, w, "> : tensor<i32>\n");
+    pdw_str(out, w, "    %fls = stablehlo.constant dense<"); pdw_int(out, w, NL_FULL - 1); pdw_str(out, w, "> : tensor<i32>\n");
+    pdg_call_gdn_indexed(out, w, "%hf1", "%lp#1", "%gl0", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_ll);
+    pdg_call_gdn_indexed(out, w, "%hf2", "%hf1",  "%gl1", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_ll);
+    pdg_call_gdn_indexed(out, w, "%hf3", "%hf2",  "%gl2", NL_GDN, N, D, FF_local, KH, HV, GD, has_lora, gdn_ll);
+
+    pdw_str(out, w, "    %hfm = call @pd_full_attn_sub(%hf3, %fls, %f_in, %f_wq, %f_wk, %f_wv, %f_wo, %f_qn, %f_kn, %cos, %sin, %mask");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %f_lvec"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, QG_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, KV_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, D, Q_local, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, NL_FULL, HD, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, RH, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, N, "i1");
+    if has_lora { pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_FULL, fa_ll, "f32"); }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %mk2 = stablehlo.reshape %marker_idx : ("); pdw_t1(out, w, M, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, 1, "i32"); pdw_str(out, w, "\n");
+
+    if prune_final {
+        pdw_str(out, w, "    %hm0 = \"stablehlo.gather\"(%hfm, %mk2) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, ");
+        pdw_int(out, w, D); pdw_str(out, w, ">, indices_are_sorted = false} : (");
+        pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 1, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+        pdg_dyn_slice_2d(out, w, "%fpn", "%f_pn", "%fls", NL_FULL, D, "f32");
+        pdg_dyn_slice_3d(out, w, "%fwg", "%f_wg", "%fls", NL_FULL, FF_local, D, "bf16");
+        pdg_dyn_slice_3d(out, w, "%fwu", "%f_wu", "%fls", NL_FULL, FF_local, D, "bf16");
+        pdg_dyn_slice_3d(out, w, "%fwd", "%f_wd", "%fls", NL_FULL, D, FF_local, "bf16");
+        pdw_str(out, w, "    %hmn = call @pd_rmsnorm_markers(%hm0, %fpn) : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %hmp = call @pd_swiglu_mlp_markers(%hmn, %fwg, %fwu, %fwd) : (");
+        pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+        pdw_t2(out, w, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t2(out, w, D, FF_local, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %hm1 = stablehlo.add %hm0, %hmp : "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %hmf = call @pd_rmsnorm_markers(%hm1, %w_fn) : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    %logits = call @pd_readout_255(%hmf, %w_ro) : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, PPLX_MAX_OPTIONS, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n");
+        pdw_str(out, w, "    return %logits : "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n  }\n}\n");
+        return;
+    }
+
+    pdw_str(out, w, "    %hf4 = call @pd_full_mlp_sub(%hfm, %fls, %f_pn, %f_wg, %f_wu, %f_wd");
+    if has_lora { pdw_str(out, w, ", %en_lora, %lsc, %f_lvec"); }
+    pdw_str(out, w, ") : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", tensor<i32>, ");
+    pdw_t2(out, w, NL_FULL, D, "f32"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, NL_FULL, FF_local, D, "bf16"); pdw_str(out, w, ", "); pdw_t3(out, w, NL_FULL, D, FF_local, "bf16");
+    if has_lora { pdw_str(out, w, ", tensor<i1>, tensor<f32>, "); pdw_t2(out, w, NL_FULL, fa_ll, "f32"); }
+    pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+
+    pdw_str(out, w, "    %doc = call @pd_rmsnorm_qwen35(%hf4, %w_fn) : ("); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, D, "f32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %hm = \"stablehlo.gather\"(%doc, %mk2) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, ");
+    pdw_int(out, w, D); pdw_str(out, w, ">, indices_are_sorted = false} : (");
+    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 1, "i32"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, "\n");
+    pdw_str(out, w, "    %logits = call @pd_readout_255(%hm, %w_ro) : ("); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, PPLX_MAX_OPTIONS, D, "bf16"); pdw_str(out, w, ") -> "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n");
+
+    if !has_lora {
+        pdw_str(out, w, "    return %logits : "); pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, "\n  }\n}\n");
+        return;
+    }
+    pdw_str(out, w, "    %sp:6 = call @pd_locate_span_head(%doc, %hm, %sh_w, %sh_b, %w_th, %b_th, %se_b) : (");
+    pdw_t2(out, w, N, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, D, "f32"); pdw_str(out, w, ", ");
+    pdw_t3(out, w, 5, HW, D, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, 5, HW, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, 3, D, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, 3, "f32"); pdw_str(out, w, ", "); pdw_t1(out, w, 2, "f32");
+    pdw_str(out, w, ") -> ("); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, ")\n");
+    pdw_str(out, w, "    return %logits, %sp#0, %sp#1, %sp#2, %sp#3, %sp#4, %sp#5 : ");
+    pdw_t2(out, w, M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, N, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, N, HW, "f32"); pdw_str(out, w, ", ");
+    pdw_t2(out, w, M, HW, "f32"); pdw_str(out, w, ", "); pdw_t2(out, w, M, 3, "f32"); pdw_str(out, w, "\n  }\n}\n");
 }
 
 tpu_pplx_emit_module :: (out: [] u8, c: TpuPplxCfg, hbm_per_core_mib: int) -> TpuPplxEmitResult #export_c #effects(all) {
@@ -208,8 +1450,19 @@ tpu_pplx_emit_module :: (out: [] u8, c: TpuPplxCfg, hbm_per_core_mib: int) -> Tp
     M := c.max_markers;
     D := sh.width;
     FF_local := sh.hidden / tp;
-    Q_local := (sh.heads * sh.head_dim) / tp;
-    KV_local := (sh.kv_heads * sh.head_dim) / tp;
+    KH := sh.linear_k_heads / tp;
+    HV := sh.linear_v_heads / tp;
+    GD := sh.linear_k_dim;
+    CL := 2 * KH * GD + HV * GD;
+    NH_local := sh.heads / tp;
+    KVH_local := sh.kv_heads / tp;
+    HD := sh.head_dim;
+    RD := sh.rotary_dim;
+    R := PPLX_LOCATE_DEFAULT_RANK;
+    has_lora := c.enable_locate;
+    prune_final := c.prune_last && !has_lora;
+    gdn_ll := tpu_pplx_gdn_lora_len(c);
+    fa_ll := tpu_pplx_fa_lora_len(c);
 
     w := [1] PdMlirWriter.[PdMlirWriter.{ pos = 0, overflow = false }];
     pdw_str(out, w[..], "module @pplx_decider_");
@@ -220,32 +1473,86 @@ tpu_pplx_emit_module :: (out: [] u8, c: TpuPplxCfg, hbm_per_core_mib: int) -> Tp
     pdw_str(out, w[..], " : i64, mhlo.num_partitions = 1 : i64, psionic.layers = "); pdw_int(out, w[..], sh.layers);
     pdw_str(out, w[..], " : i64, psionic.linear_layers = "); pdw_int(out, w[..], sh.linear_layers);
     pdw_str(out, w[..], " : i64, psionic.full_layers = "); pdw_int(out, w[..], sh.full_layers);
-    pdw_str(out, w[..], " : i64, psionic.noncausal_full_attention = true, psionic.locate = ");
-    pdw_str(out, w[..], ifx c.enable_locate then "true" else "false");
+    pdw_str(out, w[..], " : i64, psionic.noncausal_full_attention = true, psionic.prune_last = ");
+    pdw_str(out, w[..], ifx prune_final then "true" else "false");
+    pdw_str(out, w[..], ", psionic.locate = ");
+    pdw_str(out, w[..], ifx has_lora then "true" else "false");
     pdw_str(out, w[..], "} {\n\n");
 
-    pdg_emit_rmsnorm(out, w[..], N, D);
-    pdg_emit_mlp(out, w[..], N, D, FF_local, tp);
-    pdg_emit_full_attn(out, w[..], N, D, Q_local, KV_local, tp);
-    pdg_emit_readout(out, w[..], M, D);
-    if c.enable_locate {
-        pdg_emit_locate_head(out, w[..], N, M, D, PPLX_LOCATE_DEFAULT_HEAD_WIDTH);
+    pdg_emit_rmsnorm_fn(out, w[..], "pd_rmsnorm_qwen35", N, D);
+    pdg_emit_rmsnorm_fn(out, w[..], "pd_rmsnorm_qhead", N * NH_local, HD);
+    pdg_emit_rmsnorm_fn(out, w[..], "pd_rmsnorm_khead", N * KVH_local, HD);
+    if prune_final {
+        pdg_emit_rmsnorm_fn(out, w[..], "pd_rmsnorm_markers", M, D);
     }
+    pdg_emit_mlp_fn(out, w[..], "pd_swiglu_mlp", N, D, FF_local, tp, has_lora, R);
+    if prune_final {
+        pdg_emit_mlp_fn(out, w[..], "pd_swiglu_mlp_markers", M, D, FF_local, tp, false, R);
+    }
+    pdg_emit_gdn_conv_silu(out, w[..], N, CL);
+    pdg_emit_wy_gdn_intra(out, w[..], N / 64, HV, GD);
+    pdg_emit_wy_gdn_scan(out, w[..], N, KH, HV, GD);
+    pdg_emit_wy_gdn_layer(out, w[..], N, D, FF_local, KH, HV, GD, tp, has_lora, R, gdn_ll);
+    pdg_emit_rope_fn(out, w[..], "pd_rope_partial_half_q", N, NH_local, HD, RD);
+    pdg_emit_rope_fn(out, w[..], "pd_rope_partial_half_k", N, KVH_local, HD, RD);
+    pdg_emit_full_attn(out, w[..], N, D, NH_local, KVH_local, HD, RD, tp, has_lora, R);
+    pdg_emit_gdn_indexed(out, w[..], sh.linear_layers, N, D, FF_local, KH, HV, GD, has_lora, gdn_ll);
+    pdg_emit_full_indexed(out, w[..], sh.full_layers, N, D, FF_local, NH_local, KVH_local, HD, RD, has_lora, R, fa_ll);
+    pdg_emit_macro_block(out, w[..], sh.linear_layers, sh.full_layers, N, D, FF_local, KH, HV, GD, NH_local, KVH_local, HD, RD, has_lora, gdn_ll, fa_ll);
+    pdg_emit_readout_and_locate(out, w[..], N, M, D, PPLX_LOCATE_DEFAULT_HEAD_WIDTH, has_lora);
+    pdg_emit_main(out, w[..], c, sh, tp, N);
 
-    // @main entry point wiring final RMSNorm + 255-row readout (+ optional Locate head)
-    pdw_str(out, w[..], "  func.func @main(%h_in: "); pdw_t2(out, w[..], N, D, "f32");
-    pdw_str(out, w[..], ", %w_fn: "); pdw_t1(out, w[..], D, "f32");
-    pdw_str(out, w[..], ", %w_ro: "); pdw_t2(out, w[..], PPLX_MAX_OPTIONS, D, "bf16");
-    pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w[..], " {\n");
-    pdw_str(out, w[..], "    %hn = call @pd_rmsnorm_qwen35(%h_in, %w_fn) : (");
-    pdw_t2(out, w[..], N, D, "f32"); pdw_str(out, w[..], ", "); pdw_t1(out, w[..], D, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], N, D, "f32"); pdw_str(out, w[..], "\n");
-    pdw_str(out, w[..], "    %hm = stablehlo.slice %hn ["); pdw_int(out, w[..], N - M); pdw_str(out, w[..], ":"); pdw_int(out, w[..], N);
-    pdw_str(out, w[..], ", 0:"); pdw_int(out, w[..], D); pdw_str(out, w[..], "] : (");
-    pdw_t2(out, w[..], N, D, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], M, D, "f32"); pdw_str(out, w[..], "\n");
-    pdw_str(out, w[..], "    %logits = call @pd_readout_255(%hm, %w_ro) : (");
-    pdw_t2(out, w[..], M, D, "f32"); pdw_str(out, w[..], ", "); pdw_t2(out, w[..], PPLX_MAX_OPTIONS, D, "bf16"); pdw_str(out, w[..], ") -> ");
-    pdw_t2(out, w[..], M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w[..], "\n");
-    pdw_str(out, w[..], "    return %logits : "); pdw_t2(out, w[..], M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w[..], "\n  }\n}\n");
+    if w[0].overflow {
+        return TpuPplxEmitResult.{ status = TpuPplxEmitStatus.capacity };
+    }
+    return TpuPplxEmitResult.{ status = TpuPplxEmitStatus.ok, written = w[0].pos };
+}
+
+// Emit on-chip teacher->student StableHLO bridge (`@pplx_to_zealot_onchip_bridge`) converting
+// live teacher `[M, 255]` pre-temperature logits (+ `[M, N]` span logits) at `T = 1.2263882168038833`
+// (27B) / `1.3302962111834522` (4B) directly into student targets in the same PJRT session.
+tpu_pplx_emit_onchip_bridge_module :: (out: [] u8, c: TpuPplxCfg, topo: u8) -> TpuPplxEmitResult #export_c #effects(all) {
+    bkt := tpu_pplx_bucket(c.seq_len);
+    if bkt == -1 || c.max_markers < 1 || c.max_markers > PPLX_LOCATE_MAX_QUESTIONS || topo > 3 {
+        return TpuPplxEmitResult.{ status = TpuPplxEmitStatus.invalid_cfg };
+    }
+    M := c.max_markers;
+    N := bkt;
+    K := ifx topo == 0 then 2 else (ifx topo == 1 then 7 else (ifx topo == 2 then 4 else 3));
+    inv_t := ifx c.kind == PplxKind.decider_27b then "0.8154024851186778" else "0.7517122818874986";
+
+    w := [1] PdMlirWriter.[PdMlirWriter.{ pos = 0, overflow = false }];
+    pdw_str(out, w[..], "module @pplx_to_zealot_onchip_bridge attributes {mhlo.num_replicas = 1 : i64, mhlo.num_partitions = 1 : i64, psionic.zealot_topo = ");
+    pdw_int(out, w[..], cast(int)topo); pdw_str(out, w[..], " : i64} {\n");
+    pdw_str(out, w[..], "  func.func @main(%raw_logits: "); pdw_t2(out, w[..], M, PPLX_MAX_OPTIONS, "f32");
+    pdw_str(out, w[..], ", %opt_cols: "); pdw_t1(out, w[..], K, "i32");
+    pdw_str(out, w[..], ", %span_start: "); pdw_t2(out, w[..], M, N, "f32");
+    pdw_str(out, w[..], ", %span_end: "); pdw_t2(out, w[..], M, N, "f32");
+    pdw_str(out, w[..], ") -> ("); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], ", "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], ") {\n");
+    pdw_str(out, w[..], "    %lt = stablehlo.transpose %raw_logits, dims = [1, 0] : ("); pdw_t2(out, w[..], M, PPLX_MAX_OPTIONS, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], PPLX_MAX_OPTIONS, M, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %oc2 = stablehlo.reshape %opt_cols : ("); pdw_t1(out, w[..], K, "i32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], K, 1, "i32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %gt = \"stablehlo.gather\"(%lt, %oc2) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, ");
+    pdw_int(out, w[..], M); pdw_str(out, w[..], ">, indices_are_sorted = false} : (");
+    pdw_t2(out, w[..], PPLX_MAX_OPTIONS, M, "f32"); pdw_str(out, w[..], ", "); pdw_t2(out, w[..], K, 1, "i32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], K, M, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %sel = stablehlo.transpose %gt, dims = [1, 0] : ("); pdw_t2(out, w[..], K, M, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %it = stablehlo.constant dense<"); pdw_str(out, w[..], inv_t); pdw_str(out, w[..], "> : tensor<f32>\n");
+    pdw_str(out, w[..], "    %it2 = stablehlo.broadcast_in_dim %it, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %cal = stablehlo.multiply %sel, %it2 : "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %ninf = stablehlo.constant dense<-1.0e+30> : tensor<f32>\n");
+    pdw_str(out, w[..], "    %mx = stablehlo.reduce(%cal init: %ninf) applies stablehlo.maximum across dimensions = [1] : ("); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], ", tensor<f32>) -> "); pdw_t1(out, w[..], M, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %mx2 = stablehlo.broadcast_in_dim %mx, dims = [0] : ("); pdw_t1(out, w[..], M, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %shf = stablehlo.subtract %cal, %mx2 : "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %ex = stablehlo.exponential %shf : "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %z0 = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    pdw_str(out, w[..], "    %sm = stablehlo.reduce(%ex init: %z0) applies stablehlo.add across dimensions = [1] : ("); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], ", tensor<f32>) -> "); pdw_t1(out, w[..], M, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %sm2 = stablehlo.broadcast_in_dim %sm, dims = [0] : ("); pdw_t1(out, w[..], M, "f32"); pdw_str(out, w[..], ") -> "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %prb = stablehlo.divide %ex, %sm2 : "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %sp_m = stablehlo.add %span_start, %span_end : "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %half = stablehlo.constant dense<0.5> : tensor<f32>\n");
+    pdw_str(out, w[..], "    %hb = stablehlo.broadcast_in_dim %half, dims = [] : (tensor<f32>) -> "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %sp_a = stablehlo.multiply %sp_m, %hb : "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    %sp_p = stablehlo.logistic %sp_a : "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], "\n");
+    pdw_str(out, w[..], "    return %prb, %sp_p : "); pdw_t2(out, w[..], M, K, "f32"); pdw_str(out, w[..], ", "); pdw_t2(out, w[..], M, N, "f32"); pdw_str(out, w[..], "\n  }\n}\n");
 
     if w[0].overflow {
         return TpuPplxEmitResult.{ status = TpuPplxEmitStatus.capacity };
@@ -267,36 +1574,74 @@ pdg_contains :: (hay: string, needle: string) -> bool #effects(all) {
     return false;
 }
 
-#test "StableHLO emitter emits valid TP=2 27B (with Locate + all_reduce) and DP=2 4B (no collectives) modules" {
-    buf: [16384] u8;
+#test "Full 64-layer 27B (TP=2 + Locate & DP=2 + prune_last) and 32-layer 4B emit across all buckets 2048..32768" #steps 200000000 {
+    buf: [262144] u8;
+    buckets := [5] int.[2048, 4096, 8192, 16384, 32768];
 
-    // 27B TP=2 with Locate @ 16K on Ironwood
-    c27 := tpu_pplx_default_cfg(0, 1, 16384, true);
-    r27 := tpu_pplx_emit_module(buf[..], c27, TPU_IRONWOOD_CORE_HBM_MIB);
-    #assert r27.status == TpuPplxEmitStatus.ok && r27.written > 1500;
-    s27 := cast(string)buf[0..<r27.written];
-    #assert pdg_contains(s27, "module @pplx_decider_27b_tp2_s16384");
-    #assert pdg_contains(s27, "mhlo.num_replicas = 2 : i64");
-    #assert pdg_contains(s27, "psionic.noncausal_full_attention = true");
-    #assert pdg_contains(s27, "stablehlo.all_reduce");
-    #assert pdg_contains(s27, "@pd_rmsnorm_qwen35");
-    #assert pdg_contains(s27, "@pd_noncausal_full_attn");
-    #assert pdg_contains(s27, "@pd_readout_255");
-    #assert pdg_contains(s27, "tensor<255x5120xbf16>");
-    #assert pdg_contains(s27, "@pd_locate_span_head");
+    // 1. Verify all 5 static buckets on 27B TP=2 with toggleable rank-64 Locate LoRA + SpanHead v3
+    for b: 0..<5 {
+        c27 := tpu_pplx_default_cfg(0, 1, buckets[b], true);
+        r27 := tpu_pplx_emit_module(buf[..], c27, TPU_IRONWOOD_CORE_HBM_MIB);
+        #assert r27.status == TpuPplxEmitStatus.ok && r27.written > 20000;
+        s27 := cast(string)buf[0..<r27.written];
+        #assert pdg_contains(s27, "mhlo.num_replicas = 2 : i64");
+        #assert pdg_contains(s27, "psionic.layers = 64 : i64, psionic.linear_layers = 48 : i64, psionic.full_layers = 16 : i64");
+        #assert pdg_contains(s27, "psionic.noncausal_full_attention = true, psionic.prune_last = false, psionic.locate = true");
+        #assert pdg_contains(s27, "stablehlo.all_reduce");
+        #assert pdg_contains(s27, "\"stablehlo.if\"(%en_lora)");
+        #assert pdg_contains(s27, "@pd_gdn_conv_silu");
+        #assert pdg_contains(s27, "@pd_wy_gdn_intra");
+        #assert pdg_contains(s27, "@pd_wy_gdn_scan");
+        #assert pdg_contains(s27, "@pd_wy_gdn_layer");
+        #assert pdg_contains(s27, "@pd_rope_partial_half_q");
+        #assert pdg_contains(s27, "@pd_noncausal_full_attn");
+        #assert pdg_contains(s27, "@pd_macro_block");
+        #assert pdg_contains(s27, "@pd_readout_255");
+        #assert pdg_contains(s27, "tensor<255x5120xbf16>");
+        #assert pdg_contains(s27, "@pd_locate_span_head");
+    }
 
-    // 4B Flash DP=2 without Locate @ 4K: zero all_reduce, no locate head
-    c4 := tpu_pplx_default_cfg(1, 0, 4096, false);
-    r4 := tpu_pplx_emit_module(buf[..], c4, TPU_IRONWOOD_CORE_HBM_MIB);
-    #assert r4.status == TpuPplxEmitStatus.ok && r4.written > 1000;
-    s4 := cast(string)buf[0..<r4.written];
-    #assert pdg_contains(s4, "module @pplx_decider_4b_dp2_s4096");
-    #assert pdg_contains(s4, "mhlo.num_replicas = 1 : i64");
-    #assert !pdg_contains(s4, "stablehlo.all_reduce");
-    #assert !pdg_contains(s4, "@pd_locate_span_head");
-    #assert pdg_contains(s4, "tensor<255x2560xbf16>");
+    // 2. 27B DP=2 @ 8K without Locate: prune_last marker-only final MLP + zero all_reduce collectives
+    c27_dp := tpu_pplx_default_cfg(0, 0, 8192, false);
+    r27_dp := tpu_pplx_emit_module(buf[..], c27_dp, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert r27_dp.status == TpuPplxEmitStatus.ok && r27_dp.written > 15000;
+    s27_dp := cast(string)buf[0..<r27_dp.written];
+    #assert pdg_contains(s27_dp, "module @pplx_decider_27b_dp2_s8192");
+    #assert pdg_contains(s27_dp, "mhlo.num_replicas = 1 : i64");
+    #assert pdg_contains(s27_dp, "psionic.prune_last = true, psionic.locate = false");
+    #assert !pdg_contains(s27_dp, "stablehlo.all_reduce");
+    #assert !pdg_contains(s27_dp, "@pd_locate_span_head");
+    #assert pdg_contains(s27_dp, "@pd_swiglu_mlp_markers");
+    #assert pdg_contains(s27_dp, "@pd_rmsnorm_markers");
 
-    // Refusals: OOM and buffer capacity
-    #assert tpu_pplx_emit_module(buf[..], c27, 1024).status == TpuPplxEmitStatus.invalid_cfg;
-    #assert tpu_pplx_emit_module(buf[0..<128], c27, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxEmitStatus.capacity;
+    // 3. 4B Flash DP=2 @ 4K & TP=2 @ 32K
+    c4_dp := tpu_pplx_default_cfg(1, 0, 4096, false);
+    r4_dp := tpu_pplx_emit_module(buf[..], c4_dp, TPU_IRONWOOD_CORE_HBM_MIB);
+    #assert r4_dp.status == TpuPplxEmitStatus.ok;
+    s4_dp := cast(string)buf[0..<r4_dp.written];
+    #assert pdg_contains(s4_dp, "module @pplx_decider_4b_dp2_s4096");
+    #assert pdg_contains(s4_dp, "psionic.layers = 32 : i64, psionic.linear_layers = 24 : i64, psionic.full_layers = 8 : i64");
+    #assert pdg_contains(s4_dp, "tensor<255x2560xbf16>");
+
+    // 4. On-chip teacher->student bridge across all 4 Zealot head topologies + co-emission with Zealot student graphs
+    for topo: 0..<4 {
+        rb := tpu_pplx_emit_onchip_bridge_module(buf[..], c27_dp, cast(u8)topo);
+        #assert rb.status == TpuPplxEmitStatus.ok && rb.written > 1000;
+        sb := cast(string)buf[0..<rb.written];
+        #assert pdg_contains(sb, "module @pplx_to_zealot_onchip_bridge");
+        #assert pdg_contains(sb, "0.8154024851186778");
+    }
+    dcfg := TpuZealotDistillCfg.{ num_replicas = 1 };
+    rd := tpu_zealot_emit_distill_qat_step_module(buf[..], dcfg);
+    #assert rd.status == ZealotEmitStatus.ok && rd.written > 25000;
+    ccfg := TpuZealotCartridgeCfg.{ num_replicas = 2, head_topo = ZcCartridgeHeadTopo.line_7class, max_slots = 64 };
+    rc := tpu_zealot_emit_cartridge_step_module(buf[..], ccfg);
+    #assert rc.status == ZealotEmitStatus.ok && rc.written > 25000;
+
+    // 5. Refusals: OOM, invalid topo, and buffer capacity
+    c_bad := tpu_pplx_default_cfg(0, 1, 16384, true);
+    #assert tpu_pplx_emit_module(buf[..], c_bad, 1024).status == TpuPplxEmitStatus.invalid_cfg;
+    #assert tpu_pplx_emit_module(buf[0..<512], c_bad, TPU_IRONWOOD_CORE_HBM_MIB).status == TpuPplxEmitStatus.capacity;
+    #assert tpu_pplx_emit_onchip_bridge_module(buf[..], c_bad, 4).status == TpuPplxEmitStatus.invalid_cfg;
+    #assert tpu_pplx_emit_onchip_bridge_module(buf[0..<128], c_bad, 0).status == TpuPplxEmitStatus.capacity;
 }
