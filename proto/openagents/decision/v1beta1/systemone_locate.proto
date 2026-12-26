@@ -36,3 +36,88 @@ message ScoreAnswer255 {
   repeated openagents.decision.v1alpha1.Probability probabilities = 4 [(openagents.options.v1alpha1.max_count) = 255];
   repeated float raw_logits = 5 [(openagents.options.v1alpha1.max_count) = 255];
 }
+
+enum QuestionTypeV1Beta1 {
+  QUESTION_TYPE_V1BETA1_UNSPECIFIED = 0;
+  QUESTION_TYPE_V1BETA1_NOUL = 1;
+  QUESTION_TYPE_V1BETA1_CHOICE = 2;
+  QUESTION_TYPE_V1BETA1_SCORE = 3;
+  QUESTION_TYPE_V1BETA1_LOCATE = 4;
+}
+
+message ImageInput {
+  optional string mime_type = 1 [(openagents.options.v1alpha1.max_bytes) = 64];
+  optional bytes data = 2 [(openagents.options.v1alpha1.max_bytes) = 8388608];
+}
+
+message QuestionV1Beta1 {
+  QuestionTypeV1Beta1 type = 1;
+  openagents.decision.v1alpha1.EntryType instructions = 2;
+  openagents.decision.v1alpha1.EntryType criteria = 3;
+  LocateQuestion locate = 4;
+}
+
+message NamedQuestionV1Beta1 {
+  optional string id = 1 [(openagents.options.v1alpha1.max_bytes) = 128];
+  QuestionV1Beta1 question = 2;
+}
+
+message SystemOneLocateRequest {
+  option (openagents.options.v1alpha1.contract) = "openagents.systemone.locate.v1beta1";
+  option (openagents.options.v1alpha1.max_message_bytes) = 8388608;
+  optional string request = 1 [(openagents.options.v1alpha1.max_bytes) = 128];
+  optional uint32 attempt = 2;
+  optional string model = 3 [(openagents.options.v1alpha1.max_bytes) = 128];
+  openagents.decision.v1alpha1.EntryType state = 4;
+  repeated NamedQuestionV1Beta1 questions = 5 [(openagents.options.v1alpha1.max_count) = 256];
+  optional int64 deadline = 6;
+  ExecutionMode mode = 7;
+  optional double temperature = 8;
+  optional bool include_logits = 9;
+  repeated ImageInput images = 10 [(openagents.options.v1alpha1.max_count) = 16];
+}
+
+message NoulAnswerV1Beta1 {
+  optional double noul = 1;
+  repeated float raw_logits = 2 [(openagents.options.v1alpha1.max_count) = 2];
+}
+
+message ChoiceAnswerV1Beta1 {
+  optional string choice = 1 [(openagents.options.v1alpha1.max_bytes) = 128];
+  optional double confidence = 2;
+  repeated openagents.decision.v1alpha1.Probability probabilities = 3 [(openagents.options.v1alpha1.max_count) = 255];
+  repeated float raw_logits = 4 [(openagents.options.v1alpha1.max_count) = 255];
+}
+
+message AnswerV1Beta1 {
+  oneof answer {
+    NoulAnswerV1Beta1 noul = 1;
+    ChoiceAnswerV1Beta1 choice = 2;
+    ScoreAnswer255 score = 3;
+    LocateAnswer locate = 5;
+  }
+  optional string selected = 4 [(openagents.options.v1alpha1.max_bytes) = 128];
+}
+
+message NamedAnswerV1Beta1 {
+  optional string id = 1 [(openagents.options.v1alpha1.max_bytes) = 128];
+  AnswerV1Beta1 answer = 2;
+}
+
+message UsageV1Beta1 {
+  optional uint64 input_tokens = 1;
+  optional uint64 output_tokens = 2;
+  optional uint64 sequences = 3;
+}
+
+message SystemOneLocateResponse {
+  option (openagents.options.v1alpha1.max_message_bytes) = 8388608;
+  optional string model = 1 [(openagents.options.v1alpha1.max_bytes) = 128];
+  repeated NamedAnswerV1Beta1 answers = 2 [(openagents.options.v1alpha1.max_count) = 256];
+  oneof usage_value {
+    openagents.decision.v1alpha1.Null usage_null = 3;
+    UsageV1Beta1 usage = 6;
+  }
+  openagents.decision.v1alpha1.ServiceIdentity service = 4;
+  optional uint64 latency_ms = 5;
+}
