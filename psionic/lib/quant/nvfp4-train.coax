@@ -1,0 +1,1677 @@
+// #authority Dual-Scale ("4/6") NVFP4 Forward + Forward-Consistent Philox-4x32-10
+// Stochastic-Rounded MXFP8 Backward in Pure Coax GPU (sm_100a / sm_120a, ZP-08 / #1305).
+//
+// Invariants:
+//   1. Zero hand-written `.cu` files; 100% pure Coax lowered via `coax cuda` with exact
+//      IEEE-754 binary32 arithmetic (`--fmad=false --prec-div=true --prec-sqrt=true --ftz=false`,
+//      zero `rcp.approx`).
+//   2. Forward activations (`1x16` `E2M1` + `FP8 E4M3FN` micro-scales + per-token `FP32`
+//      outer scale): evaluate exact reconstruction MSE under `s_6 = amax / 6.0` and
+//      `s_4 = amax / 4.0` (quantized to `E4M3FN`) and select `argmin_{s in {s_6, s_4}} MSE`,
+//      guaranteeing `mse_46 <= mse_6` for every finite 16-vector.
+//   3. Forward weights (`1x16` `E2M1` + `FP8 E4M3FN` micro-scales + per-tensor / per-expert /
+//      fused `[gate; up]` shared `FP32` outer scale): quantize using `amax / 6.0`, with
+//      pre-GEMM FSDP/DiLoCo shard quantization 100% bit-identical to in-GEMM quantization.
+//   4. Backward `dgrad` and `wgrad`: `MXFP8` (`E4M3FN` + `UE8M0` 32-element block scales)
+//      computed over dequantized `NVFP4` forward operands (`dequant(X_q)`, `dequant(W_q)`)
+//      with stateless counter-based Philox-4x32-10 stochastic rounding seeded deterministically
+//      by `(run_seed, step_idx, layer_id, op_tag)` (`E[SR(x)] == x`; `0` bit-diff replay).
+#load "@coax/compute/mma.coax";
+#authority;
+
+NVT_BLOCK16       :: 16;
+NVT_BLOCK32       :: 32;
+NVT_THREADS       :: 128;
+NVT_E4M3_MAX      :: 448.0f32;
+NVT_ACT_OUTER_DIV :: 1792.0f32;  // 4.0 * 448.0 so both s_6 = amax/6 and s_4 = amax/4 fit E4M3FN
+NVT_WGT_OUTER_DIV :: 2688.0f32;  // 6.0 * 448.0 for standard amax/6 weight outer scale
+NVT_MIN_NORMAL_BITS :: cast(u32)0x00800000;
+
+NVT_OP_DY       :: cast(u32)1;
+NVT_OP_DGRAD_W  :: cast(u32)2;
+NVT_OP_WGRAD_DY :: cast(u32)3;
+NVT_OP_WGRAD_X  :: cast(u32)4;
+
+// ---- Exact IEEE-754 scalar bit helpers & narrow-float codecs (zero rcp.approx).
+
+nvt_abs_f32 :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(f32_bits(x) & 0x7fffffff);
+}
+
+nvt_finite_f32 :: (x: f32) -> bool #effects(reads, writes, traps) {
+    return (f32_bits(x) & 0x7fffffff) < 0x7f800000;
+}
+
+nvt_e2m1_bf16_u16 :: (nib: u32) -> u32 #effects(reads, writes, traps) {
+    c := nib & 7;
+    sign := (nib & 8) << 12;
+    if c == 0 { return sign; }
+    if c == 1 { return sign | 0x3f00; }
+    return sign | (0x3f00 + (c << 6));
+}
+
+nvt_e2m1_to_f32 :: (nib: u32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(nvt_e2m1_bf16_u16(nib) << 16);
+}
+
+nvt_f32_to_e2m1_rne :: (x: f32) -> u32 #effects(reads, writes, traps) {
+    if x != x { return 0; }
+    bits := f32_bits(x);
+    abs_bits := bits & 0x7fffffff;
+    sign := (bits >> 28) & 8;
+    if abs_bits <= 0x3e800000 { return sign; }     // <= 0.25f32
+    if abs_bits <  0x3f400000 { return sign | 1; } // <  0.75f32
+    if abs_bits <= 0x3fa00000 { return sign | 2; } // <= 1.25f32
+    if abs_bits <  0x3fe00000 { return sign | 3; } // <  1.75f32
+    if abs_bits <= 0x40200000 { return sign | 4; } // <= 2.50f32
+    if abs_bits <  0x40600000 { return sign | 5; } // <  3.50f32
+    if abs_bits <= 0x40a00000 { return sign | 6; } // <= 5.00f32
+    return sign | 7;
+}
+
+nvt_e2m1_pair_bf16 :: (byte: u8) -> u32 #effects(reads, writes, traps) {
+    b := cast(u32)byte;
+    return nvt_e2m1_bf16_u16(b & 15) | (nvt_e2m1_bf16_u16(b >> 4) << 16);
+}
+
+nvt_ue4m3_to_f32 :: (code: u32) -> f32 #effects(reads, writes, traps) {
+    c := code & 0x7f;
+    if c == 0 || c == 0x7f { return 0.0f32; } // mutant: equivalent (c == 0 gives c < 8 -> 0.0f32)
+    if c < 8 { // mutant: equivalent (c == 8 gives 8 * 2^-9 = 2^-6 = 0.015625f32 in both paths)
+        return f32(c) * 0.001953125f32;
+    }
+    return f32_from_bits((0x3c00 + (c << 4)) << 16);
+}
+
+nvt_e4m3_bf16_u16 :: (code: u32) -> u32 #effects(reads, writes, traps) {
+    b := code & 0xff;
+    c := b & 0x7f;
+    if c == 0x7f { return 0; }
+    sign := (b & 0x80) << 8;
+    if c == 0 { return sign; }
+    if c < 8 { // mutant: equivalent (c == 8 gives 0x3c80 in both subnormal and normal paths)
+        return sign | (f32_bits(f32(c) * 0.001953125f32) >> 16);
+    }
+    return sign | (0x3c00 + (c << 4));
+}
+
+nvt_e4m3_to_f32 :: (code: u32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(nvt_e4m3_bf16_u16(code) << 16);
+}
+
+nvt_e4m3_pair_bf16 :: (b0: u8, b1: u8) -> u32 #effects(reads, writes, traps) {
+    return nvt_e4m3_bf16_u16(cast(u32)b0) | (nvt_e4m3_bf16_u16(cast(u32)b1) << 16);
+}
+
+nvt_f32_to_ue4m3_rne :: (x: f32) -> u32 #effects(reads, writes, traps) {
+    if x != x || x <= 0.0f32 { return 0; } // mutant: equivalent (x == 0.0f32 gives bits == 0 <= 0x3a800000 -> 0)
+    bits := f32_bits(x);
+    if bits >= 0x43e00000 { return 0x7e; } // mutant: equivalent (bits == 0x43e00000 is 448.0f32 -> 0x7e in normal path too)
+    if bits <= 0x3a800000 { return 0; }    // mutant: equivalent (bits == 0x3a800000 is 2^-10 -> ties-to-even 0 in subnormal path too)
+    if bits < 0x3c800000 {                 // mutant: equivalent (bits == 0x3c800000 is 2^-6 -> q=8 -> 0x08 in both paths)
+        scaled := x * 512.0f32;
+        q := cast(u32)scaled;
+        rem := scaled - f32(q);
+        if rem > 0.5f32 || (rem == 0.5f32 && (q & 1) != 0) { q += 1; }
+        return q;
+    }
+    e32 := (bits >> 23) & 255;
+    m23 := bits & 0x7fffff;
+    exp4 := e32 - 120;
+    m3 := m23 >> 20;
+    rem20 := m23 & 0xfffff;
+    code := (exp4 << 3) | m3;
+    if rem20 > 0x80000 || (rem20 == 0x80000 && (m3 & 1) != 0) {
+        code += 1;
+    }
+    return code;
+}
+
+nvt_ue8m0_to_f32 :: (ue: u32) -> f32 #effects(reads, writes, traps) {
+    u := ue & 0xff;
+    if u == 0xff { return 0.0f32; }
+    if u == 0 { return f32_from_bits(0x00400000); }
+    return f32_from_bits(u << 23);
+}
+
+nvt_amax_to_ue8m0 :: (amax: f32) -> u32 #effects(reads, writes, traps) {
+    if amax != amax || amax <= 0.0f32 { return 0; } // mutant: equivalent (amax == 0.0f32 gives e32 == 0 -> 0)
+    if !nvt_finite_f32(amax) { return 246; }
+    ratio := amax / NVT_E4M3_MAX;
+    rbits := f32_bits(ratio);
+    e32 := (rbits >> 23) & 255;
+    m23 := rbits & 0x7fffff;
+    if e32 == 0 { return 0; }
+    eu := ifx m23 != 0 then e32 + 1 else e32;
+    if eu > 246 { return 246; } // mutant: equivalent (eu == 246 returns 246 either way)
+    return eu;
+}
+
+nvt_bf16_rne :: (x: f32) -> u32 #effects(reads, writes, traps) {
+    bits := f32_bits(x);
+    if x != x {
+        return (bits >> 16) | 0x0040;
+    }
+    lsb := (bits >> 16) & 1;
+    rounded := add_wrap(bits, add_wrap(0x7fff, lsb));
+    return rounded >> 16;
+}
+
+// ---- Outer scales & "4/6" Dual-Scale NVFP4 Forward Quantization.
+
+nvt_clamp_min_normal :: (s: f32) -> f32 #effects(reads, writes, traps) {
+    min_n := f32_from_bits(NVT_MIN_NORMAL_BITS);
+    if s < min_n { return min_n; } // mutant: equivalent (s == min_n returns min_n either way)
+    return s;
+}
+
+nvt_act_outer_scale :: (token_amax: f32) -> f32 #effects(reads, writes, traps) {
+    bits := f32_bits(token_amax);
+    if bits == 0 || bits >= 0x7f800000 { return 1.0f32; }
+    return nvt_clamp_min_normal(token_amax / NVT_ACT_OUTER_DIV);
+}
+
+nvt_weight_outer_scale :: (weight_amax: f32) -> f32 #effects(reads, writes, traps) {
+    bits := f32_bits(weight_amax);
+    if bits == 0 || bits >= 0x7f800000 { return 1.0f32; }
+    return nvt_clamp_min_normal(weight_amax / NVT_WGT_OUTER_DIV);
+}
+
+nvt_fused_gate_up_outer_scale :: (gate_amax: f32, up_amax: f32) -> f32 #effects(reads, writes, traps) {
+    if !nvt_finite_f32(gate_amax) || !nvt_finite_f32(up_amax) { return 1.0f32; }
+    g := ifx gate_amax > 0.0f32 then gate_amax else 0.0f32; // mutant: equivalent (gate_amax == 0.0f32 gives 0.0f32)
+    u := ifx up_amax > 0.0f32 then up_amax else 0.0f32;     // mutant: equivalent (up_amax == 0.0f32 gives 0.0f32)
+    shared := ifx g >= u then g else u;                     // mutant: equivalent (g == u gives identical shared max)
+    return nvt_weight_outer_scale(shared);
+}
+
+nvt_tile16_amax :: (x: []f32, base: int) -> f32 #effects(reads, writes, traps) {
+    bmax := 0.0f32;
+    for j: 0..<NVT_BLOCK16 {
+        av := nvt_abs_f32(x[base + j]);
+        if av > bmax { bmax = av; } // mutant: equivalent (av == bmax leaves bmax unchanged)
+    }
+    return bmax;
+}
+
+nvt_tile16_err_scale :: (bmax: f32) -> f32 #effects(reads, writes, traps) {
+    if bmax >= 1.0e18f32 { return f32_from_bits(0x17800000); } // mutant: equivalent (exact 2^-80 power-of-two rescaling preserves mantissas)
+    if bmax < 1.0e-18f32 { return f32_from_bits(0x67800000); } // mutant: equivalent (exact 2^+80 power-of-two rescaling preserves mantissas)
+    return 1.0f32;
+}
+
+nvt_tile16_mse_f32 :: (
+    x: []f32,
+    base: int,
+    sb: u32,
+    outer_scale: f32,
+    err_scale: f32
+) -> f32 #effects(reads, writes, traps) {
+    eff_sc := nvt_ue4m3_to_f32(sb) * outer_scale;
+    sse := 0.0f32;
+    if eff_sc == 0.0f32 {
+        for j: 0..<NVT_BLOCK16 {
+            xj := x[base + j] * err_scale;
+            sse += xj * xj;
+        }
+        return sse * 0.0625f32;
+    }
+    for j: 0..<NVT_BLOCK16 {
+        xj := x[base + j];
+        nib := nvt_f32_to_e2m1_rne(xj / eff_sc);
+        dq := nvt_e2m1_to_f32(nib) * eff_sc;
+        d := dq * err_scale - xj * err_scale;
+        sse += d * d;
+    }
+    return sse * 0.0625f32;
+}
+
+nvt_pack_tile16_with_sb :: (
+    x: []f32,
+    base: int,
+    sb: u32,
+    outer_scale: f32,
+    out_packed: []u8,
+    pbase: int
+) #effects(reads, writes, traps) {
+    eff_sc := nvt_ue4m3_to_f32(sb) * outer_scale;
+    if eff_sc == 0.0f32 {
+        for p: 0..<8 {
+            n0 := (f32_bits(x[base + 2 * p]) >> 31) << 3;
+            n1 := (f32_bits(x[base + 2 * p + 1]) >> 31) << 3;
+            out_packed[pbase + p] = cast(u8)(n0 | (n1 << 4));
+        }
+        return;
+    }
+    for p: 0..<8 {
+        n0 := nvt_f32_to_e2m1_rne(x[base + 2 * p] / eff_sc);
+        n1 := nvt_f32_to_e2m1_rne(x[base + 2 * p + 1] / eff_sc);
+        out_packed[pbase + p] = cast(u8)(n0 | (n1 << 4));
+    }
+}
+
+nvt_quant_tile16_s6 :: (
+    x: []f32,
+    base: int,
+    outer_scale: f32,
+    out_packed: []u8,
+    pbase: int,
+    out_scales: []u8,
+    sidx: int
+) #effects(reads, writes, traps) {
+    if !(outer_scale > 0.0f32) || !nvt_finite_f32(outer_scale) { // mutant: equivalent (outer_scale == 0.0f32 fails >= 0 check too)
+        out_scales[sidx] = 0;
+        nvt_pack_tile16_with_sb(x, base, 0, 1.0f32, out_packed, pbase);
+        return;
+    }
+    bmax := nvt_tile16_amax(x, base);
+    sb := nvt_f32_to_ue4m3_rne(bmax / (6.0f32 * outer_scale));
+    out_scales[sidx] = cast(u8)sb;
+    nvt_pack_tile16_with_sb(x, base, sb, outer_scale, out_packed, pbase);
+}
+
+nvt_quant_tile16_46 :: (
+    x: []f32,
+    base: int,
+    outer_scale: f32,
+    out_packed: []u8,
+    pbase: int,
+    out_scales: []u8,
+    sidx: int
+) #effects(reads, writes, traps) {
+    if !(outer_scale > 0.0f32) || !nvt_finite_f32(outer_scale) { // mutant: equivalent (outer_scale == 0.0f32 fails >= 0 check too)
+        out_scales[sidx] = 0;
+        nvt_pack_tile16_with_sb(x, base, 0, 1.0f32, out_packed, pbase);
+        return;
+    }
+    bmax := nvt_tile16_amax(x, base);
+    sb6 := nvt_f32_to_ue4m3_rne(bmax / (6.0f32 * outer_scale));
+    sb4 := nvt_f32_to_ue4m3_rne(bmax / (4.0f32 * outer_scale));
+    best_sb := sb6;
+    if sb4 != sb6 { // mutant: equivalent (sb4 == sb6 gives mse4 == mse6 so mse4 < mse6 is false)
+        esc := nvt_tile16_err_scale(bmax);
+        mse6 := nvt_tile16_mse_f32(x, base, sb6, outer_scale, esc);
+        mse4 := nvt_tile16_mse_f32(x, base, sb4, outer_scale, esc);
+        if mse4 < mse6 { // mutant: equivalent (exact tie mse4 == mse6 yields identical tile MSE under either scale)
+            best_sb = sb4;
+        }
+    }
+    out_scales[sidx] = cast(u8)best_sb;
+    nvt_pack_tile16_with_sb(x, base, best_sb, outer_scale, out_packed, pbase);
+}
+
+nvt_dequant_nvfp4_elem :: (
+    packed: []u8,
+    scales: []u8,
+    outer_scale: f32,
+    elem_idx: int
+) -> f32 #effects(reads, writes, traps) {
+    byte := cast(u32)packed[elem_idx >> 1];
+    nib := ifx (elem_idx & 1) == 0 then (byte & 15) else (byte >> 4);
+    sb := cast(u32)scales[elem_idx >> 4];
+    return nvt_e2m1_to_f32(nib) * (nvt_ue4m3_to_f32(sb) * outer_scale);
+}
+
+// ---- Stateless Counter-Based Philox-4x32-10 PRNG & Unbiased E4M3 Stochastic Rounding.
+
+nvt_philox4x32_10 :: (
+    run_seed: u64,
+    step_idx: u64,
+    layer_id: u32,
+    op_tag: u32,
+    elem_idx: u64
+) -> u32 #effects(reads, writes, traps) {
+    ctr4 := elem_idx >> 2;
+    lane4 := cast(u32)(elem_idx & 3);
+    c0 := cast,trunc(u32)ctr4;
+    c1 := add_wrap(cast,trunc(u32)(ctr4 >> 32), op_tag);
+    c2 := cast,trunc(u32)step_idx;
+    c3 := add_wrap(layer_id, mul_wrap(cast,trunc(u32)(step_idx >> 32), 0x85ebca6b));
+    k0 := add_wrap(cast,trunc(u32)run_seed, mul_wrap(cast,trunc(u32)(step_idx >> 32), 0x9e3779b9));
+    k1 := add_wrap(cast,trunc(u32)(run_seed >> 32), mul_wrap(op_tag, 0xbb67ae85));
+    for r: 0..<10 {
+        p0 := cast(u64)c0 * cast(u64)0xd2511f53;
+        p1 := cast(u64)c2 * cast(u64)0xcd9e8d57;
+        lo0 := cast,trunc(u32)p0;
+        hi0 := cast,trunc(u32)(p0 >> 32);
+        lo1 := cast,trunc(u32)p1;
+        hi1 := cast,trunc(u32)(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 = add_wrap(k0, 0x9e3779b9);
+        k1 = add_wrap(k1, 0xbb67ae85);
+    }
+    if lane4 == 0 { return c0; }
+    if lane4 == 1 { return c1; }
+    if lane4 == 2 { return c2; }
+    return c3;
+}
+
+nvt_f32_to_e4m3_sr :: (x: f32, rand_u32: u32) -> u32 #effects(reads, writes, traps) {
+    if x != x { return 0; }
+    bits := f32_bits(x);
+    abs_bits := bits & 0x7fffffff;
+    sign := (bits >> 24) & 0x80;
+    if abs_bits >= 0x43e00000 { return sign | 0x7e; } // mutant: equivalent (abs_bits == 0x43e00000 is 448.0f32 -> sign | 0x7e)
+    if abs_bits < 0x3c800000 {                        // mutant: equivalent (abs_bits == 0x3c800000 is 2^-6 -> sign | 0x08 in both paths)
+        mag := f32_from_bits(abs_bits);
+        scaled := mag * 512.0f32;
+        q := cast(u32)scaled;
+        frac := scaled - f32(q);
+        u24 := f32(rand_u32 >> 8) * f32_from_bits(0x33800000);
+        if u24 < frac { q += 1; }
+        return sign | q;
+    }
+    e32 := (abs_bits >> 23) & 255;
+    m23 := abs_bits & 0x7fffff;
+    exp4 := e32 - 120;
+    m3 := m23 >> 20;
+    rem20 := m23 & 0xfffff;
+    r20 := rand_u32 >> 12;
+    code := (exp4 << 3) | m3;
+    if r20 < rem20 { code += 1; }
+    return sign | code;
+}
+
+// ---- Coax GPU CUDA Kernels (sm_100a / sm_120a, zero hand-written .cu).
+
+// Group kernel (128 threads): per-token FP32 outer scale for "4/6" NVFP4 activations.
+nvt_k_token_outer_scale :: (
+    item: int,
+    tokens: int,
+    cols: int,
+    x: []f32,
+    out_outer: []f32
+) #export_c #effects(all) {
+    part: [128]f32;
+    if item >= 0 && item < tokens {
+        row_base := item * cols;
+        steps := (cols + NVT_THREADS - 1) / NVT_THREADS; // mutant: equivalent (larger step count only adds c >= cols no-op iterations)
+        for thread: 0..<NVT_THREADS {
+            mx := 0.0f32;
+            for s: 0..<steps {
+                c := s * NVT_THREADS + thread;
+                if c < cols {
+                    av := nvt_abs_f32(x[row_base + c]);
+                    if av > mx { mx = av; } // mutant: equivalent (av == mx leaves mx unchanged)
+                }
+            }
+            part[thread] = mx;
+        }
+        for thread: 0..<NVT_THREADS { // mutant: equivalent (threads >= 1 fail thread == 0)
+            if thread == 0 { // mutant: equivalent (barrier-synced part[..] is identical across all threads; lane 0 vs 1 writes identical scalar)
+                row_max := 0.0f32;
+                for j: 0..<NVT_THREADS {
+                    if part[j] > row_max { row_max = part[j]; } // mutant: equivalent (part[j] == row_max leaves row_max unchanged)
+                }
+                out_outer[item] = nvt_act_outer_scale(row_max);
+            }
+        }
+    }
+}
+
+// Item kernel: 1 item per 1x16 activation tile across [tokens, cols / 16].
+nvt_k_act_tiles_46 :: (
+    item: int,
+    tokens: int,
+    cols: int,
+    x: []f32,
+    outer: []f32,
+    out_packed: []u8,
+    out_scales: []u8
+) #export_c #effects(all) {
+    tiles_per_row := cols / NVT_BLOCK16;
+    total_tiles := tokens * tiles_per_row;
+    if item >= 0 && item < total_tiles {
+        tok := item / tiles_per_row;
+        nvt_quant_tile16_46(x, item * NVT_BLOCK16, outer[tok], out_packed, item * 8, out_scales, item);
+    }
+}
+
+// Group kernel (128 threads): chunked amax reduction for weights / shards.
+nvt_k_amax_chunks :: (
+    item: int,
+    total_elems: int,
+    chunk_elems: int,
+    src: []f32,
+    out_chunk_max: []f32
+) #export_c #effects(all) {
+    part: [128]f32;
+    lo := item * chunk_elems;
+    if item >= 0 && lo < total_elems {
+        hi := lo + chunk_elems;
+        if hi > total_elems { hi = total_elems; } // mutant: equivalent (hi == total_elems leaves hi unchanged)
+        span := hi - lo; // mutant: equivalent (hi + lo >= hi - lo only adds idx >= hi no-op iterations)
+        steps := (span + NVT_THREADS - 1) / NVT_THREADS; // mutant: equivalent (larger step count only adds idx >= hi no-op iterations)
+        for thread: 0..<NVT_THREADS {
+            mx := 0.0f32;
+            for s: 0..<steps {
+                idx := lo + s * NVT_THREADS + thread;
+                if idx < hi {
+                    av := nvt_abs_f32(src[idx]);
+                    if av > mx { mx = av; } // mutant: equivalent (av == mx leaves mx unchanged)
+                }
+            }
+            part[thread] = mx;
+        }
+        for thread: 0..<NVT_THREADS { // mutant: equivalent (threads >= 1 fail thread == 0)
+            if thread == 0 { // mutant: equivalent (barrier-synced part[..] is identical across all threads; lane 0 vs 1 writes identical scalar)
+                cmx := 0.0f32;
+                for j: 0..<NVT_THREADS {
+                    if part[j] > cmx { cmx = part[j]; } // mutant: equivalent (part[j] == cmx leaves cmx unchanged)
+                }
+                out_chunk_max[item] = cmx;
+            }
+        }
+    }
+}
+
+// Single-item finalize kernel: derives weight outer scale (single tensor or fused [gate; up]).
+nvt_k_weight_outer_finalize :: (
+    item: int,
+    n_chunks_a: int,
+    n_chunks_b: int,
+    chunks_a: []f32,
+    chunks_b: []f32,
+    out_outer: []f32
+) #export_c #effects(all) {
+    if item == 0 {
+        amax_a := 0.0f32;
+        for i: 0..<n_chunks_a {
+            v := chunks_a[i];
+            if !nvt_finite_f32(v) { out_outer[0] = 1.0f32; return; }
+            if v > amax_a { amax_a = v; } // mutant: equivalent (v == amax_a leaves amax_a unchanged)
+        }
+        amax_b := 0.0f32;
+        for j: 0..<n_chunks_b {
+            vb := chunks_b[j];
+            if !nvt_finite_f32(vb) { out_outer[0] = 1.0f32; return; }
+            if vb > amax_b { amax_b = vb; } // mutant: equivalent (vb == amax_b leaves amax_b unchanged)
+        }
+        out_outer[0] = nvt_fused_gate_up_outer_scale(amax_a, amax_b);
+    }
+}
+
+// Item kernel: 1 item per 1x16 weight tile in a tensor or FSDP/DiLoCo shard.
+// Pre-GEMM shard quantization at `dst_base_tile` with shared `outer[0]` is 100% bit-identical
+// to in-GEMM full-tensor quantization (`dst_base_tile = 0`).
+nvt_k_weight_tiles_s6 :: (
+    item: int,
+    shard_tiles: int,
+    dst_base_tile: int,
+    w_shard: []f32,
+    outer: []f32,
+    out_packed: []u8,
+    out_scales: []u8
+) #export_c #effects(all) {
+    if item >= 0 && item < shard_tiles {
+        dst_tile := dst_base_tile + item;
+        nvt_quant_tile16_s6(w_shard, item * NVT_BLOCK16, outer[0], out_packed, dst_tile * 8, out_scales, dst_tile);
+    }
+}
+
+// Item kernel: row-major f32 [rows, cols] -> padded [rows, padded_cols32] MXFP8 with Philox SR.
+nvt_k_mxfp8_sr_rows :: (
+    item: int,
+    rows: int,
+    cols: int,
+    padded_cols32: int,
+    run_seed: u64,
+    step_idx: u64,
+    layer_id: u32,
+    op_tag: u32,
+    src: []f32,
+    out_e4m3: []u8,
+    out_ue8m0: []u8
+) #export_c #effects(all) {
+    b_per_row := padded_cols32 / NVT_BLOCK32;
+    total_blocks := rows * b_per_row;
+    if item >= 0 && item < total_blocks {
+        r := item / b_per_row;
+        b := item % b_per_row;
+        c0 := b * NVT_BLOCK32;
+        amax := 0.0f32;
+        for j: 0..<NVT_BLOCK32 {
+            c := c0 + j;
+            if c < cols {
+                av := nvt_abs_f32(src[r * cols + c]);
+                if av > amax { amax = av; } // mutant: equivalent (av == amax leaves amax unchanged)
+            }
+        }
+        ue := nvt_amax_to_ue8m0(amax);
+        out_ue8m0[item] = cast(u8)ue;
+        sc := nvt_ue8m0_to_f32(ue);
+        dst_base := r * padded_cols32 + c0;
+        for j: 0..<NVT_BLOCK32 {
+            c := c0 + j;
+            code: u32 = 0;
+            if c < cols {
+                eidx := cast(u64)(dst_base + j);
+                rnd := nvt_philox4x32_10(run_seed, step_idx, layer_id, op_tag, eidx);
+                code = nvt_f32_to_e4m3_sr(src[r * cols + c] / sc, rnd);
+            }
+            out_e4m3[dst_base + j] = cast(u8)code;
+        }
+    }
+}
+
+// Item kernel: transpose f32 [src_rows, src_cols] -> [src_cols, padded_rows32] MXFP8 with Philox SR.
+nvt_k_mxfp8_sr_transpose :: (
+    item: int,
+    src_rows: int,
+    src_cols: int,
+    padded_rows32: int,
+    run_seed: u64,
+    step_idx: u64,
+    layer_id: u32,
+    op_tag: u32,
+    src: []f32,
+    out_e4m3: []u8,
+    out_ue8m0: []u8
+) #export_c #effects(all) {
+    b_per_col := padded_rows32 / NVT_BLOCK32;
+    total_blocks := src_cols * b_per_col;
+    if item >= 0 && item < total_blocks {
+        col := item / b_per_col;
+        b := item % b_per_col;
+        r0 := b * NVT_BLOCK32;
+        amax := 0.0f32;
+        for j: 0..<NVT_BLOCK32 {
+            r := r0 + j;
+            if r < src_rows {
+                av := nvt_abs_f32(src[r * src_cols + col]);
+                if av > amax { amax = av; } // mutant: equivalent (av == amax leaves amax unchanged)
+            }
+        }
+        ue := nvt_amax_to_ue8m0(amax);
+        out_ue8m0[item] = cast(u8)ue;
+        sc := nvt_ue8m0_to_f32(ue);
+        dst_base := col * padded_rows32 + r0;
+        for j: 0..<NVT_BLOCK32 {
+            r := r0 + j;
+            code: u32 = 0;
+            if r < src_rows {
+                eidx := cast(u64)(dst_base + j);
+                rnd := nvt_philox4x32_10(run_seed, step_idx, layer_id, op_tag, eidx);
+                code = nvt_f32_to_e4m3_sr(src[r * src_cols + col] / sc, rnd);
+            }
+            out_e4m3[dst_base + j] = cast(u8)code;
+        }
+    }
+}
+
+// Fused Forward-Consistent Dequant + Transpose + Philox-SR MXFP8 Quantizer:
+// Reads forward-quantized NVFP4 [src_rows, src_cols] (`dequant(X_q)` when `per_row_outer != 0`,
+// `dequant(W_q)` when `per_row_outer == 0`), transposes to [src_cols, padded_rows32], and
+// quantizes 32-element reduction blocks to MXFP8 using Philox-4x32-10 stochastic rounding.
+nvt_k_nvfp4_dequant_t_mxfp8_sr :: (
+    item: int,
+    src_rows: int,
+    src_cols: int,
+    padded_rows32: int,
+    per_row_outer: int,
+    run_seed: u64,
+    step_idx: u64,
+    layer_id: u32,
+    op_tag: u32,
+    nv_packed: []u8,
+    nv_scales: []u8,
+    nv_outer: []f32,
+    out_e4m3: []u8,
+    out_ue8m0: []u8
+) #export_c #effects(all) {
+    b_per_col := padded_rows32 / NVT_BLOCK32;
+    total_blocks := src_cols * b_per_col;
+    if item >= 0 && item < total_blocks {
+        col := item / b_per_col;
+        b := item % b_per_col;
+        r0 := b * NVT_BLOCK32;
+        vals: [32]f32;
+        amax := 0.0f32;
+        for j: 0..<NVT_BLOCK32 {
+            r := r0 + j;
+            v := 0.0f32;
+            if r < src_rows {
+                os := ifx per_row_outer != 0 then nv_outer[r] else nv_outer[0];
+                v = nvt_dequant_nvfp4_elem(nv_packed, nv_scales, os, r * src_cols + col);
+                av := nvt_abs_f32(v);
+                if av > amax { amax = av; } // mutant: equivalent (av == amax leaves amax unchanged)
+            }
+            vals[j] = v;
+        }
+        ue := nvt_amax_to_ue8m0(amax);
+        out_ue8m0[item] = cast(u8)ue;
+        sc := nvt_ue8m0_to_f32(ue);
+        dst_base := col * padded_rows32 + r0;
+        for j: 0..<NVT_BLOCK32 {
+            eidx := cast(u64)(dst_base + j);
+            rnd := nvt_philox4x32_10(run_seed, step_idx, layer_id, op_tag, eidx);
+            code := nvt_f32_to_e4m3_sr(vals[j] / sc, rnd);
+            out_e4m3[dst_base + j] = cast(u8)code;
+        }
+    }
+}
+
+// Warp Tensor Core GEMM (16x32 output tile per warp via 4x cu_mma_bf16_16x8x16):
+// Forward NVFP4 GEMM: out[m, n] = sum_k dequant(X_q)[m, k] * dequant(W_q)[n, k].
+nvt_k_nvfp4_gemm_mma :: (
+    item: int,
+    m_rows: int,
+    n_rows: int,
+    k_cols: int,
+    x_packed: []u8,
+    x_scales: []u8,
+    x_outer: []f32,
+    w_packed: []u8,
+    w_scales: []u8,
+    w_outer: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    if item >= 0 && n_rows > 0 {
+        n_tiles32 := (n_rows + 31) / 32;
+        r0 := (item / n_tiles32) * 16;
+        c0 := (item % n_tiles32) * 32;
+        if r0 < m_rows { // mutant: equivalent (when r0 == m_rows, every r = r0 + g + 8*h >= m_rows so zero loads and zero stores occur)
+            nb16 := k_cols / NVT_BLOCK16;
+            pstride := k_cols / 2;
+            fa: [128]u32;
+            fc: [128]f32;
+            acc: [512]f32;
+            for b: 0..<nb16 {
+                pcol := b * 8;
+                for lane: 0..<32 {
+                    g := lane / 4;
+                    t := lane % 4;
+                    for h: 0..<2 {
+                        r := r0 + g + 8 * h;
+                        if r < m_rows {
+                            fa[lane * 4 + h]     = nvt_e2m1_pair_bf16(x_packed[r * pstride + pcol + t]);
+                            fa[lane * 4 + 2 + h] = nvt_e2m1_pair_bf16(x_packed[r * pstride + pcol + t + 4]);
+                        }
+                    }
+                }
+                for tile: 0..<4 {
+                    tcol0 := c0 + tile * 8;
+                    fb: [64]u32;
+                    for lane: 0..<32 {
+                        g := lane / 4;
+                        t := lane % 4;
+                        col := tcol0 + g;
+                        if col < n_rows {
+                            fb[lane * 2]     = nvt_e2m1_pair_bf16(w_packed[col * pstride + pcol + t]);
+                            fb[lane * 2 + 1] = nvt_e2m1_pair_bf16(w_packed[col * pstride + pcol + t + 4]);
+                        }
+                        for j: 0..<4 { fc[lane * 4 + j] = 0.0f32; }
+                    }
+                    cu_mma_bf16_16x8x16(fa[..], fb[..], fc[..]);
+                    for lane: 0..<32 {
+                        g := lane / 4;
+                        t := lane % 4;
+                        for h: 0..<2 {
+                            r := r0 + g + 8 * h;
+                            if r < m_rows {
+                                sx := nvt_ue4m3_to_f32(cast(u32)x_scales[r * nb16 + b]);
+                                for c_off: 0..<2 {
+                                    col := tcol0 + 2 * t + c_off;
+                                    if col < n_rows {
+                                        sw := nvt_ue4m3_to_f32(cast(u32)w_scales[col * nb16 + b]);
+                                        j := 2 * h + c_off;
+                                        acc[lane * 16 + tile * 4 + j] += fc[lane * 4 + j] * (sx * sw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            wo := w_outer[0];
+            for lane: 0..<32 {
+                g := lane / 4;
+                t := lane % 4;
+                for tile: 0..<4 {
+                    for j: 0..<4 {
+                        row := r0 + g + 8 * (j / 2);
+                        col := c0 + tile * 8 + 2 * t + (j % 2);
+                        if row < m_rows && col < n_rows {
+                            out[row * n_rows + col] = acc[lane * 16 + tile * 4 + j] * (x_outer[row] * wo);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Warp Tensor Core GEMM (16x32 output tile per warp via cu_mma_bf16_16x8x16):
+// Backward MXFP8 GEMM for both `dgrad` (dY * dequant(W_q)) and `wgrad` (dY^T * dequant(X_q)).
+nvt_k_mxfp8_gemm_mma :: (
+    item: int,
+    a_rows: int,
+    b_rows: int,
+    k_cols32: int,
+    a_e4m3: []u8,
+    a_ue8m0: []u8,
+    b_e4m3: []u8,
+    b_ue8m0: []u8,
+    out: []f32
+) #export_c #effects(all) {
+    if item >= 0 && b_rows > 0 {
+        n_tiles32 := (b_rows + 31) / 32;
+        r0 := (item / n_tiles32) * 16;
+        c0 := (item % n_tiles32) * 32;
+        if r0 < a_rows { // mutant: equivalent (when r0 == a_rows, every r = r0 + g + 8*h >= a_rows so zero loads and zero stores occur)
+            nb32 := k_cols32 / NVT_BLOCK32;
+            fa: [128]u32;
+            fc: [128]f32;
+            acc: [512]f32;
+            for b: 0..<nb32 {
+                for tile: 0..<4 {
+                    tcol0 := c0 + tile * 8;
+                    for lane: 0..<32 {
+                        for j: 0..<4 { fc[lane * 4 + j] = 0.0f32; }
+                    }
+                    for sub16: 0..<2 {
+                        k16 := b * NVT_BLOCK32 + sub16 * 16;
+                        fb: [64]u32;
+                        for lane: 0..<32 {
+                            g := lane / 4;
+                            t := lane % 4;
+                            o0 := k16 + 2 * t;
+                            o1 := o0 + 8;
+                            for h: 0..<2 {
+                                r := r0 + g + 8 * h;
+                                if r < a_rows {
+                                    fa[lane * 4 + h]     = nvt_e4m3_pair_bf16(a_e4m3[r * k_cols32 + o0], a_e4m3[r * k_cols32 + o0 + 1]);
+                                    fa[lane * 4 + 2 + h] = nvt_e4m3_pair_bf16(a_e4m3[r * k_cols32 + o1], a_e4m3[r * k_cols32 + o1 + 1]);
+                                }
+                            }
+                            col := tcol0 + g;
+                            if col < b_rows {
+                                fb[lane * 2]     = nvt_e4m3_pair_bf16(b_e4m3[col * k_cols32 + o0], b_e4m3[col * k_cols32 + o0 + 1]);
+                                fb[lane * 2 + 1] = nvt_e4m3_pair_bf16(b_e4m3[col * k_cols32 + o1], b_e4m3[col * k_cols32 + o1 + 1]);
+                            }
+                        }
+                        cu_mma_bf16_16x8x16(fa[..], fb[..], fc[..]);
+                    }
+                    for lane: 0..<32 {
+                        g := lane / 4;
+                        t := lane % 4;
+                        for h: 0..<2 {
+                            r := r0 + g + 8 * h;
+                            if r < a_rows {
+                                sa := nvt_ue8m0_to_f32(cast(u32)a_ue8m0[r * nb32 + b]);
+                                for c_off: 0..<2 {
+                                    col := tcol0 + 2 * t + c_off;
+                                    if col < b_rows {
+                                        sb := nvt_ue8m0_to_f32(cast(u32)b_ue8m0[col * nb32 + b]);
+                                        j := 2 * h + c_off;
+                                        acc[lane * 16 + tile * 4 + j] += fc[lane * 4 + j] * (sa * sb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for lane: 0..<32 {
+                g := lane / 4;
+                t := lane % 4;
+                for tile: 0..<4 {
+                    for j: 0..<4 {
+                        row := r0 + g + 8 * (j / 2);
+                        col := c0 + tile * 8 + 2 * t + (j % 2);
+                        if row < a_rows && col < b_rows {
+                            out[row * b_rows + col] = acc[lane * 16 + tile * 4 + j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Matched BF16 Tensor Core baseline kernels (pack row, pack transpose, and 16x32 warp MMA).
+nvt_k_bf16_pack_rows :: (
+    item: int,
+    rows: int,
+    cols: int,
+    padded_cols16: int,
+    src: []f32,
+    out_bf16_pairs: []u32
+) #export_c #effects(all) {
+    pairs_per_row := padded_cols16 / 2;
+    total_pairs := rows * pairs_per_row;
+    if item >= 0 && item < total_pairs {
+        r := item / pairs_per_row;
+        p := item % pairs_per_row;
+        c0 := 2 * p;
+        v0 := ifx c0 < cols then src[r * cols + c0] else 0.0f32;
+        v1 := ifx c0 + 1 < cols then src[r * cols + c0 + 1] else 0.0f32;
+        out_bf16_pairs[item] = nvt_bf16_rne(v0) | (nvt_bf16_rne(v1) << 16);
+    }
+}
+
+nvt_k_bf16_pack_transpose :: (
+    item: int,
+    src_rows: int,
+    src_cols: int,
+    padded_rows16: int,
+    src: []f32,
+    out_bf16_pairs: []u32
+) #export_c #effects(all) {
+    pairs_per_col := padded_rows16 / 2;
+    total_pairs := src_cols * pairs_per_col;
+    if item >= 0 && item < total_pairs {
+        col := item / pairs_per_col;
+        p := item % pairs_per_col;
+        r0 := 2 * p;
+        v0 := ifx r0 < src_rows then src[r0 * src_cols + col] else 0.0f32;
+        v1 := ifx r0 + 1 < src_rows then src[(r0 + 1) * src_cols + col] else 0.0f32;
+        out_bf16_pairs[item] = nvt_bf16_rne(v0) | (nvt_bf16_rne(v1) << 16);
+    }
+}
+
+nvt_k_bf16_gemm_mma :: (
+    item: int,
+    a_rows: int,
+    b_rows: int,
+    k_cols16: int,
+    a_bf16: []u32,
+    b_bf16: []u32,
+    out: []f32
+) #export_c #effects(all) {
+    if item >= 0 && b_rows > 0 {
+        n_tiles32 := (b_rows + 31) / 32;
+        r0 := (item / n_tiles32) * 16;
+        c0 := (item % n_tiles32) * 32;
+        if r0 < a_rows { // mutant: equivalent (when r0 == a_rows, every r = r0 + g + 8*h >= a_rows so zero loads and zero stores occur)
+            nb16 := k_cols16 / NVT_BLOCK16;
+            half_k := k_cols16 / 2;
+            fa: [128]u32;
+            fc: [128]f32;
+            acc: [512]f32;
+            for b: 0..<nb16 {
+                pbase := b * 8;
+                for lane: 0..<32 {
+                    g := lane / 4;
+                    t := lane % 4;
+                    for h: 0..<2 {
+                        r := r0 + g + 8 * h;
+                        if r < a_rows {
+                            fa[lane * 4 + h]     = a_bf16[r * half_k + pbase + t];
+                            fa[lane * 4 + 2 + h] = a_bf16[r * half_k + pbase + t + 4];
+                        }
+                    }
+                }
+                for tile: 0..<4 {
+                    tcol0 := c0 + tile * 8;
+                    fb: [64]u32;
+                    for lane: 0..<32 {
+                        g := lane / 4;
+                        t := lane % 4;
+                        col := tcol0 + g;
+                        if col < b_rows {
+                            fb[lane * 2]     = b_bf16[col * half_k + pbase + t];
+                            fb[lane * 2 + 1] = b_bf16[col * half_k + pbase + t + 4];
+                        }
+                        for j: 0..<4 { fc[lane * 4 + j] = acc[lane * 16 + tile * 4 + j]; }
+                    }
+                    cu_mma_bf16_16x8x16(fa[..], fb[..], fc[..]);
+                    for lane: 0..<32 {
+                        for j: 0..<4 { acc[lane * 16 + tile * 4 + j] = fc[lane * 4 + j]; }
+                    }
+                }
+            }
+            for lane: 0..<32 {
+                g := lane / 4;
+                t := lane % 4;
+                for tile: 0..<4 {
+                    for j: 0..<4 {
+                        row := r0 + g + 8 * (j / 2);
+                        col := c0 + tile * 8 + 2 * t + (j % 2);
+                        if row < a_rows && col < b_rows {
+                            out[row * b_rows + col] = acc[lane * 16 + tile * 4 + j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- #authority Unit & #forall Property Verification Suite (ZP-08 / #1305).
+
+#test "NVFP4 E2M1, FP8 E4M3FN, UE8M0, and BF16 codecs are bit-exact across midpoints, subnormals, and NaN/Inf" {
+    // 1. Exhaustive E2M1 decode & RNE round-trip (including masked upper bits & -0.0)
+    gold_e2m1 := [8]f32.[0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32];
+    for c: 0..<8 {
+        uc := cast(u32)c;
+        #assert nvt_e2m1_to_f32(uc) == gold_e2m1[c];
+        #assert nvt_e2m1_to_f32(uc | 16) == gold_e2m1[c];
+        neg := nvt_e2m1_to_f32(uc | 8);
+        if c == 0 {
+            #assert f32_bits(neg) == 0x80000000;
+        } else {
+            #assert neg == -gold_e2m1[c];
+            #assert nvt_f32_to_e2m1_rne(gold_e2m1[c]) == uc;
+            #assert nvt_f32_to_e2m1_rne(-gold_e2m1[c]) == (uc | 8);
+        }
+    }
+    inf  := 1.0f32 / 0.0f32;
+    ninf := -1.0f32 / 0.0f32;
+    nan  := 0.0f32 / 0.0f32;
+    nnan := -nan;
+    #assert f32_bits(nvt_abs_f32(-0.0f32)) == 0 && nvt_abs_f32(-3.5f32) == 3.5f32 && nvt_abs_f32(2.25f32) == 2.25f32;
+    #assert nvt_finite_f32(0.0f32) && nvt_finite_f32(f32_from_bits(0x7f7fffff)) && nvt_finite_f32(f32_from_bits(0xff7fffff));
+    #assert !nvt_finite_f32(inf) && !nvt_finite_f32(ninf) && !nvt_finite_f32(nan);
+
+    // Exact 1-ULP E2M1 ties-to-even midpoints & special values
+    #assert nvt_f32_to_e2m1_rne(0.0f32) == 0 && nvt_f32_to_e2m1_rne(f32_from_bits(0x80000000)) == 8;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x3e800000)) == 0 && nvt_f32_to_e2m1_rne(f32_from_bits(0x3e800001)) == 1;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x3f3fffff)) == 1 && nvt_f32_to_e2m1_rne(f32_from_bits(0x3f400000)) == 2;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x3fa00000)) == 2 && nvt_f32_to_e2m1_rne(f32_from_bits(0x3fa00001)) == 3;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x3fdfffff)) == 3 && nvt_f32_to_e2m1_rne(f32_from_bits(0x3fe00000)) == 4;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x40200000)) == 4 && nvt_f32_to_e2m1_rne(f32_from_bits(0x40200001)) == 5;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x405fffff)) == 5 && nvt_f32_to_e2m1_rne(f32_from_bits(0x40600000)) == 6;
+    #assert nvt_f32_to_e2m1_rne(f32_from_bits(0x40a00000)) == 6 && nvt_f32_to_e2m1_rne(f32_from_bits(0x40a00001)) == 7;
+    #assert nvt_f32_to_e2m1_rne(-0.25f32) == 8 && nvt_f32_to_e2m1_rne(f32_from_bits(0xbe800001)) == 9;
+    #assert nvt_f32_to_e2m1_rne(-5.0f32) == 14 && nvt_f32_to_e2m1_rne(f32_from_bits(0xc0a00001)) == 15;
+    #assert nvt_f32_to_e2m1_rne(inf) == 7 && nvt_f32_to_e2m1_rne(ninf) == 15;
+    #assert nvt_f32_to_e2m1_rne(nan) == 0 && nvt_f32_to_e2m1_rne(nnan) == 0;
+
+    pair_e2 := nvt_e2m1_pair_bf16(0xa3);
+    #assert cu_bf16(pair_e2, false) == 1.5f32 && cu_bf16(pair_e2, true) == -1.0f32;
+
+    // 2. Exhaustive UE4M3 / E4M3FN round-trip & midpoints
+    #assert nvt_ue4m3_to_f32(0x00) == 0.0f32 && nvt_ue4m3_to_f32(0x7f) == 0.0f32 && nvt_ue4m3_to_f32(0xff) == 0.0f32;
+    #assert nvt_ue4m3_to_f32(0x01) == 0.001953125f32 && nvt_ue4m3_to_f32(0x07) == 0.013671875f32;
+    #assert nvt_ue4m3_to_f32(0x08) == 0.015625f32 && nvt_ue4m3_to_f32(0x38) == 1.0f32 && nvt_ue4m3_to_f32(0x7e) == 448.0f32;
+    #assert f32_bits(nvt_e4m3_to_f32(0x80)) == 0x80000000 && f32_bits(nvt_e4m3_to_f32(0x7f)) == 0 && f32_bits(nvt_e4m3_to_f32(0xff)) == 0;
+    for b: 1..<127 {
+        ub := cast(u32)b;
+        vp := nvt_ue4m3_to_f32(ub);
+        #assert vp > 0.0f32 && nvt_f32_to_ue4m3_rne(vp) == ub;
+        #assert nvt_e4m3_to_f32(ub) == vp && nvt_e4m3_to_f32(ub | 0x80) == -vp;
+        #assert nvt_e4m3_to_f32(ub | 0x100) == vp;
+    }
+    pair_e4 := nvt_e4m3_pair_bf16(0x3c, 0xc0);
+    #assert cu_bf16(pair_e4, false) == 1.5f32 && cu_bf16(pair_e4, true) == -2.0f32;
+
+    #assert nvt_f32_to_ue4m3_rne(0.0f32) == 0 && nvt_f32_to_ue4m3_rne(-0.0f32) == 0 && nvt_f32_to_ue4m3_rne(-1.0f32) == 0;
+    #assert nvt_f32_to_ue4m3_rne(nan) == 0 && nvt_f32_to_ue4m3_rne(inf) == 0x7e;
+    #assert nvt_f32_to_ue4m3_rne(0.0009765625f32) == 0 && nvt_f32_to_ue4m3_rne(0.0009765626f32) == 1;
+    #assert nvt_f32_to_ue4m3_rne(0.0029296875f32) == 2 && nvt_f32_to_ue4m3_rne(0.0048828125f32) == 2;
+    #assert nvt_f32_to_ue4m3_rne(0.00537109375f32) == 3 && nvt_f32_to_ue4m3_rne(0.01513671875f32) == 8;
+    #assert nvt_f32_to_ue4m3_rne(0.015625f32) == 8;
+    #assert nvt_f32_to_ue4m3_rne(1.0625f32) == 0x38 && nvt_f32_to_ue4m3_rne(f32_from_bits(0x3f880001)) == 0x39;
+    #assert nvt_f32_to_ue4m3_rne(1.1875f32) == 0x3a && nvt_f32_to_ue4m3_rne(1.9375f32) == 0x40;
+    #assert nvt_f32_to_ue4m3_rne(448.0f32) == 0x7e && nvt_f32_to_ue4m3_rne(1000.0f32) == 0x7e;
+
+    // 3. UE8M0 block-32 scale & BF16 RNE
+    #assert nvt_ue8m0_to_f32(0) == f32_from_bits(0x00400000) && nvt_ue8m0_to_f32(1) == f32_from_bits(0x00800000);
+    #assert nvt_ue8m0_to_f32(126) == 0.5f32 && nvt_ue8m0_to_f32(127) == 1.0f32 && nvt_ue8m0_to_f32(128) == 2.0f32;
+    #assert nvt_ue8m0_to_f32(255) == 0.0f32 && nvt_ue8m0_to_f32(0x17f) == 1.0f32;
+    #assert nvt_amax_to_ue8m0(0.0f32) == 0 && nvt_amax_to_ue8m0(-0.0f32) == 0 && nvt_amax_to_ue8m0(-4.0f32) == 0;
+    #assert nvt_amax_to_ue8m0(nan) == 0 && nvt_amax_to_ue8m0(inf) == 246;
+    #assert nvt_amax_to_ue8m0(f32_from_bits(0x00000001)) == 0;
+    #assert nvt_amax_to_ue8m0(448.0f32 * f32_from_bits(0x00800000)) == 1;
+    #assert nvt_amax_to_ue8m0(224.0f32) == 126 && nvt_amax_to_ue8m0(448.0f32) == 127 && nvt_amax_to_ue8m0(448.5f32) == 128;
+    #assert nvt_amax_to_ue8m0(f32_from_bits(0x7f7fffff)) == 246;
+
+    #assert nvt_bf16_rne(1.0f32) == 0x3f80 && nvt_bf16_rne(-2.0f32) == 0xc000;
+    #assert nvt_bf16_rne(f32_from_bits(0x3f808000)) == 0x3f80; // even tie -> 0x3f80
+    #assert nvt_bf16_rne(f32_from_bits(0x3f818000)) == 0x3f82; // odd tie -> 0x3f82
+    #assert nvt_bf16_rne(f32_from_bits(0x3f808001)) == 0x3f81; // above tie -> 0x3f81
+    #assert nvt_bf16_rne(inf) == 0x7f80;                        // +Inf preserved
+    #assert nvt_bf16_rne(nan) == ((f32_bits(nan) >> 16) | 0x0040); // NaN quieted cleanly
+}
+
+#test "outer scales, '4/6' top-bin cliff win, FSDP shard bit-identity, and extreme magnitudes" #steps 100000000 {
+    min_n := f32_from_bits(NVT_MIN_NORMAL_BITS);
+    inf := 1.0f32 / 0.0f32;
+    nan := 0.0f32 / 0.0f32;
+    #assert nvt_clamp_min_normal(0.0f32) == min_n && nvt_clamp_min_normal(1.0f32) == 1.0f32;
+    #assert nvt_act_outer_scale(1792.0f32) == 1.0f32 && nvt_act_outer_scale(0.0f32) == 1.0f32;
+    #assert nvt_act_outer_scale(-0.0f32) == 1.0f32 && nvt_act_outer_scale(-5.0f32) == 1.0f32;
+    #assert nvt_act_outer_scale(inf) == 1.0f32 && nvt_act_outer_scale(nan) == 1.0f32;
+    #assert nvt_act_outer_scale(min_n) == min_n;
+
+    #assert nvt_weight_outer_scale(2688.0f32) == 1.0f32 && nvt_weight_outer_scale(0.0f32) == 1.0f32;
+    #assert nvt_weight_outer_scale(-0.0f32) == 1.0f32 && nvt_weight_outer_scale(-3.0f32) == 1.0f32;
+    #assert nvt_weight_outer_scale(inf) == 1.0f32 && nvt_weight_outer_scale(nan) == 1.0f32;
+    #assert nvt_weight_outer_scale(min_n) == min_n;
+
+    #assert nvt_fused_gate_up_outer_scale(1344.0f32, 2688.0f32) == 1.0f32;
+    #assert nvt_fused_gate_up_outer_scale(5376.0f32, 1344.0f32) == 2.0f32;
+    #assert nvt_fused_gate_up_outer_scale(-4.0f32, 0.0f32) == 1.0f32;
+    #assert nvt_fused_gate_up_outer_scale(nan, 5376.0f32) == 1.0f32 && nvt_fused_gate_up_outer_scale(5376.0f32, inf) == 1.0f32;
+
+    // Classic E2M1 [4.0, 6.0] cliff: [6.0, 4.6, 4.6, ..., 4.6] -> s_4 (1.5) slashes MSE by 36x over s_6 (1.0)!
+    cliff: [16]f32;
+    cliff[0] = 6.0f32;
+    for j: 1..<16 { cliff[j] = 4.6f32; }
+    pk46: [8]u8; sc46: [1]u8;
+    pk6:  [8]u8; sc6:  [1]u8;
+    os_cliff := nvt_act_outer_scale(6.0f32);
+    nvt_quant_tile16_46(cliff[..], 0, os_cliff, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(cliff[..], 0, os_cliff, pk6[..],  0, sc6[..],  0);
+    mse46 := 0.0;
+    mse6  := 0.0;
+    for j: 0..<16 {
+        d46 := f64(nvt_dequant_nvfp4_elem(pk46[..], sc46[..], os_cliff, j)) - f64(cliff[j]);
+        d6  := f64(nvt_dequant_nvfp4_elem(pk6[..],  sc6[..],  os_cliff, j)) - f64(cliff[j]);
+        mse46 += d46 * d46 / 16.0;
+        mse6  += d6 * d6 / 16.0;
+    }
+    #assert sc46[0] == 0x7e && sc6[0] == 0x79 && mse46 < 0.02 && mse6 > 0.30 && mse46 * 20.0 < mse6;
+
+    // Invalid outer scale (0, negative, Inf, NaN) fails closed cleanly and preserves sign nibbles on zero scale
+    neg_tile: [16]f32;
+    for j: 0..<16 { neg_tile[j] = 0.0f32; }
+    neg_tile[0] = -0.0f32; // p=0 even -> low nibble 0x08 (while index 2 is +0.0!)
+    neg_tile[3] = -2.5f32; // p=1 odd  -> high nibble 0x80
+    neg_tile[4] = -1.5f32; // p=2 even -> low nibble 0x08
+    nvt_quant_tile16_46(neg_tile[..], 0, 0.0f32, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(neg_tile[..], 0, -1.0f32, pk6[..], 0, sc6[..], 0);
+    #assert sc46[0] == 0 && sc6[0] == 0 && pk46[0] == 0x08 && pk46[1] == 0x80 && pk46[2] == 0x08;
+    #assert pk6[0] == 0x08 && pk6[1] == 0x80 && pk6[2] == 0x08;
+    pk46[0] = 0; pk6[0] = 0; sc46[0] = 9; sc6[0] = 9;
+    nvt_quant_tile16_46(neg_tile[..], 0, inf, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(neg_tile[..], 0, inf, pk6[..],  0, sc6[..],  0);
+    #assert sc46[0] == 0 && sc6[0] == 0 && pk46[0] == 0x08 && pk6[0] == 0x08;
+    pk46[0] = 0; pk6[0] = 0; sc46[0] = 9; sc6[0] = 9;
+    nvt_quant_tile16_46(neg_tile[..], 0, nan, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(neg_tile[..], 0, nan, pk6[..],  0, sc6[..],  0);
+    #assert sc46[0] == 0 && sc6[0] == 0 && pk46[0] == 0x08 && pk6[0] == 0x08;
+    nvt_quant_tile16_s6(neg_tile[..], 0, 0.0f32, pk6[..], 0, sc6[..], 0);
+    nvt_quant_tile16_46(neg_tile[..], 0, -1.0f32, pk46[..], 0, sc46[..], 0);
+    #assert sc46[0] == 0 && sc6[0] == 0;
+
+    // Extreme magnitudes (1e25 and 1e-25) exercise nvt_tile16_err_scale without overflow/underflow
+    huge: [16]f32;
+    tiny: [16]f32;
+    threes: [16]f32;
+    huge[0] = 6.0e25f32; tiny[0] = 6.0e-25f32; threes[0] = 3.0f32;
+    for j: 1..<16 { huge[j] = 4.5e25f32; tiny[j] = 4.5e-25f32; threes[j] = 3.0f32; }
+    #assert nvt_tile16_err_scale(6.0e25f32) == f32_from_bits(0x17800000);
+    #assert nvt_tile16_err_scale(6.0e-25f32) == f32_from_bits(0x67800000);
+    #assert nvt_tile16_err_scale(1.0f32) == 1.0f32;
+    #assert nvt_tile16_mse_f32(threes[..], 0, 0, 1.0f32, 1.0f32) == 9.0f32;
+    #assert nvt_tile16_mse_f32(threes[..], 0, 0x38, 0.5f32, 1.0f32) == 0.0f32;
+    os_h := nvt_act_outer_scale(6.0e25f32);
+    os_t := nvt_act_outer_scale(6.0e-25f32);
+    nvt_quant_tile16_46(huge[..], 0, os_h, pk46[..], 0, sc46[..], 0);
+    #assert sc46[0] == 0x7e;
+    nvt_quant_tile16_46(tiny[..], 0, os_t, pk46[..], 0, sc46[..], 0);
+    #assert sc46[0] == 0x7e;
+
+    // Multi-step (>128 cols) and exact-128 token outer scale + 4/6 activation tiles
+    x288: [288]f32; // 2 tokens x 144 cols (steps = 2 > 1!)
+    for i: 0..<288 { x288[i] = f32(((i * 11 + 5) % 29) - 14) * 0.25f32; }
+    x288[0] = 6.0f32;
+    for j: 1..<16 { x288[j] = 4.6f32; }
+    x288[144 + 143] = -18.0f32; // peak at last col of row 1 (s = 1, thread = 15, c = 143)
+    x288[144] = 999.0f32;       // row 1 col 0 must NOT leak into row 0!
+    x288[144] = -5.0f32;
+    x288[144 + 128] = 12.0f32;  // s = 1, thread = 0
+    act_outer: [3]f32;
+    act_outer[2] = -99.0f32;
+    nvt_k_token_outer_scale(-1, 2, 144, x288[..], act_outer[..]);
+    nvt_k_token_outer_scale(2,  2, 144, x288[..], act_outer[..]);
+    for tok: 0..<2 { nvt_k_token_outer_scale(tok, 2, 144, x288[..], act_outer[..]); }
+    #assert act_outer[0] == nvt_act_outer_scale(6.0f32);
+    #assert act_outer[1] == nvt_act_outer_scale(18.0f32);
+    #assert act_outer[2] == -99.0f32;
+
+    // Exact 128, 129, and 257 boundary checks for (N + 127) / 128 step arithmetic
+    x128: [256]f32;
+    for i: 0..<256 { x128[i] = 1.0f32; }
+    x128[127] = -9.0f32;
+    x128[128] = 77.0f32;
+    out128: [2]f32;
+    nvt_k_token_outer_scale(0, 2, 128, x128[..], out128[..]);
+    #assert out128[0] == nvt_act_outer_scale(9.0f32);
+    nvt_k_token_outer_scale(0, 1, 129, x128[..], out128[..]);
+    #assert out128[0] == nvt_act_outer_scale(77.0f32);
+    x257: [258]f32;
+    for i: 0..<258 { x257[i] = 1.0f32; }
+    x257[256] = -64.0f32;
+    x257[257] = 999.0f32;
+    nvt_k_token_outer_scale(0, 1, 257, x257[..], out128[..]);
+    #assert out128[0] == nvt_act_outer_scale(64.0f32);
+
+    act_pk: [145]u8; act_sc: [19]u8;
+    act_pk[144] = 0x5a; act_sc[18] = 0xa5;
+    nvt_k_act_tiles_46(-1, 2, 144, x288[..], act_outer[..], act_pk[..], act_sc[..]);
+    nvt_k_act_tiles_46(18, 2, 144, x288[..], act_outer[..], act_pk[..], act_sc[..]);
+    for t: 0..<18 { nvt_k_act_tiles_46(t, 2, 144, x288[..], act_outer[..], act_pk[..], act_sc[..]); }
+    #assert act_sc[0] == 0x7e && act_pk[144] == 0x5a && act_sc[18] == 0xa5;
+
+    // Multi-step (>128chunk, 129, and 257) amax_chunks boundary check
+    src300: [300]f32;
+    for i: 0..<300 { src300[i] = 0.5f32; }
+    src300[135] = -11.0f32;
+    src300[140] = 55.0f32;
+    src300[271] = -77.0f32;
+    src300[280] = 99.0f32;
+    src300[299] = -123.0f32;
+    ch300: [4]f32;
+    ch300[3] = -4.0f32;
+    nvt_k_amax_chunks(-1, 300, 140, src300[..], ch300[..]);
+    nvt_k_amax_chunks(3,  300, 140, src300[..], ch300[..]);
+    for c: 0..<3 { nvt_k_amax_chunks(c, 300, 140, src300[..], ch300[..]); }
+    #assert ch300[0] == 11.0f32 && ch300[1] == 77.0f32 && ch300[2] == 123.0f32 && ch300[3] == -4.0f32;
+    ch128: [2]f32;
+    nvt_k_amax_chunks(0, 256, 128, x128[..], ch128[..]);
+    #assert ch128[0] == 9.0f32;
+    nvt_k_amax_chunks(0, 256, 129, x128[..], ch128[..]);
+    #assert ch128[0] == 77.0f32;
+    nvt_k_amax_chunks(0, 258, 257, x257[..], ch128[..]);
+    #assert ch128[0] == 64.0f32;
+
+    // Fused [gate; up] weight outer scale + 4-rank FSDP shard quantization == monolithic in-GEMM quantization
+    w_gate: [64]f32;
+    w_up:   [64]f32;
+    w_full: [128]f32;
+    for i: 0..<64 {
+        w_gate[i] = f32(((i * 5 + 1) % 19) - 9) * 0.25f32;
+        w_up[i]   = f32(((i * 9 + 4) % 31) - 15) * 0.50f32;
+        w_full[i]      = w_gate[i];
+        w_full[64 + i] = w_up[i];
+    }
+    ch_g: [2]f32; ch_u: [2]f32; w_out_gu: [1]f32; w_out_single: [1]f32;
+    nvt_k_amax_chunks(-1, 64, 40, w_gate[..], ch_g[..]);
+    nvt_k_amax_chunks(2,  64, 40, w_gate[..], ch_g[..]);
+    for c: 0..<2 {
+        nvt_k_amax_chunks(c, 64, 40, w_gate[..], ch_g[..]);
+        nvt_k_amax_chunks(c, 64, 40, w_up[..],   ch_u[..]);
+    }
+    w_out_gu[0] = -7.0f32;
+    nvt_k_weight_outer_finalize(1, 2, 2, ch_g[..], ch_u[..], w_out_gu[..]);
+    #assert w_out_gu[0] == -7.0f32;
+    nvt_k_weight_outer_finalize(0, 2, 2, ch_g[..], ch_u[..], w_out_gu[..]);
+    ch_full: [4]f32;
+    for c: 0..<4 { nvt_k_amax_chunks(c, 128, 32, w_full[..], ch_full[..]); }
+    nvt_k_weight_outer_finalize(0, 4, 0, ch_full[..], ch_u[..], w_out_single[..]);
+    #assert f32_bits(w_out_gu[0]) == f32_bits(w_out_single[0]);
+
+    // Exact lo == total_elems out-of-bounds canary check + non-finite finalize checks
+    ch_exact: [3]f32;
+    ch_exact[2] = -9.0f32;
+    nvt_k_amax_chunks(2, 64, 32, w_gate[..], ch_exact[..]);
+    #assert ch_exact[2] == -9.0f32;
+
+    bad_ch := [2]f32.[5376.0f32, nan];
+    ok_a   := [2]f32.[5376.0f32, 1.0f32]; // peak at index 0 -> 2.0f32
+    ok_b   := [2]f32.[8064.0f32, 1.0f32]; // peak at index 0 -> 3.0f32
+    tmp_o: [1]f32;
+    tmp_o[0] = -5.0f32;
+    nvt_k_weight_outer_finalize(0, 2, 0, ok_a[..], ok_b[..], tmp_o[..]);
+    #assert tmp_o[0] == 2.0f32;
+    nvt_k_weight_outer_finalize(0, 2, 1, ok_a[..], ok_b[..], tmp_o[..]);
+    #assert tmp_o[0] == 3.0f32;
+    tmp_o[0] = -5.0f32;
+    nvt_k_weight_outer_finalize(0, 2, 0, bad_ch[..], ok_b[..], tmp_o[..]);
+    #assert tmp_o[0] == 1.0f32;
+    tmp_o[0] = -5.0f32;
+    nvt_k_weight_outer_finalize(0, 2, 2, ok_a[..], bad_ch[..], tmp_o[..]);
+    #assert tmp_o[0] == 1.0f32;
+
+    pk_mono: [64]u8; sc_mono: [8]u8;
+    pk_fsdp: [64]u8; sc_fsdp: [8]u8;
+    nvt_k_weight_tiles_s6(-1, 8, 0, w_full[..], w_out_gu[..], pk_mono[..], sc_mono[..]);
+    nvt_k_weight_tiles_s6(8,  8, 0, w_full[..], w_out_gu[..], pk_mono[..], sc_mono[..]);
+    for t: 0..<8 { nvt_k_weight_tiles_s6(t, 8, 0, w_full[..], w_out_gu[..], pk_mono[..], sc_mono[..]); }
+    for rank: 0..<4 {
+        ro := rank * 32;
+        for lt: 0..<2 {
+            nvt_k_weight_tiles_s6(lt, 2, rank * 2, w_full[ro..<ro + 32], w_out_gu[..], pk_fsdp[..], sc_fsdp[..]);
+        }
+    }
+    for i: 0..<64 { #assert pk_fsdp[i] == pk_mono[i]; }
+    for i: 0..<8  { #assert sc_fsdp[i] == sc_mono[i]; }
+}
+
+#forall "'4/6' dual-scale NVFP4 selector never exceeds standard amax/6 MSE across finite 16-vectors" seed: 0..<16, regime: 0..<4 {
+    tile: [16]f32;
+    st := seed * 7919 + regime * 104729 + 17;
+    amax := 0.0f32;
+    for j: 0..<16 {
+        st = (st * 1103515245 + 12345) % 2147483648;
+        raw := f32((st % 4001) - 2000) / 400.0f32;
+        v := raw;
+        if regime == 1 {
+            // Single tail outlier at j == (seed & 15) + cluster in [4.5, 5.5] * s_6
+            s6 := 0.25f32 + f32(seed % 7) * 0.5f32;
+            mag := (4.5f32 + f32(st % 100) * 0.01f32) * s6;
+            if j == (seed & 15) { mag = 6.0f32 * s6; }
+            v = ifx ((st >> 4) & 1) != 0 then -mag else mag;
+        } else if regime == 2 {
+            // Sub-unit / tiny magnitudes
+            v = raw * 0.0001220703125f32;
+        } else if regime == 3 {
+            // Wide dynamic range across token vs tile
+            v = raw * 64.0f32;
+        }
+        tile[j] = v;
+        av := nvt_abs_f32(v);
+        if av > amax { amax = av; }
+    }
+    tok_amax := ifx regime == 3 then amax * 3.5f32 + 1.0f32 else amax;
+    os := nvt_act_outer_scale(tok_amax);
+    pk46: [8]u8; sc46: [1]u8;
+    pk6:  [8]u8; sc6:  [1]u8;
+    nvt_quant_tile16_46(tile[..], 0, os, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(tile[..], 0, os, pk6[..],  0, sc6[..],  0);
+    #assert sc46[0] < 0x7f && sc6[0] < 0x7f;
+
+    mse46_f32 := 0.0f32;
+    mse6_f32  := 0.0f32;
+    mse46_f64 := 0.0;
+    mse6_f64  := 0.0;
+    for j: 0..<16 {
+        q46 := nvt_dequant_nvfp4_elem(pk46[..], sc46[..], os, j);
+        q6  := nvt_dequant_nvfp4_elem(pk6[..],  sc6[..],  os, j);
+        e46 := q46 - tile[j];
+        e6  := q6  - tile[j];
+        mse46_f32 += e46 * e46;
+        mse6_f32  += e6 * e6;
+        d46 := f64(q46) - f64(tile[j]);
+        d6  := f64(q6)  - f64(tile[j]);
+        mse46_f64 += d46 * d46;
+        mse6_f64  += d6 * d6;
+    }
+    #assert mse46_f32 <= mse6_f32;
+    #assert mse46_f64 <= mse6_f64 * (1.0 + 1.0e-6) + 1.0e-18;
+}
+
+#test "Philox-4x32-10 bit-sensitivity, E4M3 SR boundaries, and 0-bit-diff MXFP8 replay" {
+    // 1. Exact golden Philox-4x32-10 4-lane verification + sensitivity to every seed/step/layer/op/index bit-half
+    seed_p: u64 = 0x0123456789abcdef;
+    step_p: u64 = 0x0000000500000007;
+    lay_p:  u32 = 3;
+    op_p:   u32 = NVT_OP_DY;
+    base_e: u64 = 0x0000000800000010;
+    r0 := nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e);
+    r1 := nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e + 1);
+    r2 := nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e + 2);
+    r3 := nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e + 3);
+    // Independent 10-round Philox-4x32 reference check
+    rc0 := cast,trunc(u32)(base_e >> 2);
+    rc1 := add_wrap(cast,trunc(u32)((base_e >> 2) >> 32), op_p);
+    rc2 := cast,trunc(u32)step_p;
+    rc3 := add_wrap(lay_p, mul_wrap(cast,trunc(u32)(step_p >> 32), 0x85ebca6b));
+    rk0 := add_wrap(cast,trunc(u32)seed_p, mul_wrap(cast,trunc(u32)(step_p >> 32), 0x9e3779b9));
+    rk1 := add_wrap(cast,trunc(u32)(seed_p >> 32), mul_wrap(op_p, 0xbb67ae85));
+    for rnd_i: 0..<10 {
+        rp0 := cast(u64)rc0 * 0xd2511f53;
+        rp1 := cast(u64)rc2 * 0xcd9e8d57;
+        nc0 := cast,trunc(u32)(rp1 >> 32) ^ rc1 ^ rk0;
+        nc1 := cast,trunc(u32)rp1;
+        nc2 := cast,trunc(u32)(rp0 >> 32) ^ rc3 ^ rk1;
+        nc3 := cast,trunc(u32)rp0;
+        rc0 = nc0; rc1 = nc1; rc2 = nc2; rc3 = nc3;
+        rk0 = add_wrap(rk0, 0x9e3779b9);
+        rk1 = add_wrap(rk1, 0xbb67ae85);
+    }
+    #assert r0 == rc0 && r1 == rc1 && r2 == rc2 && r3 == rc3;
+    #assert r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3;
+    #assert nvt_philox4x32_10(seed_p ^ 1, step_p, lay_p, op_p, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p ^ 0x100000000, step_p, lay_p, op_p, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p ^ 1, lay_p, op_p, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p ^ 0x100000000, lay_p, op_p, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p, lay_p + 1, op_p, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p, lay_p, NVT_OP_DGRAD_W, base_e) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e + 4) != r0;
+    #assert nvt_philox4x32_10(seed_p, step_p, lay_p, op_p, base_e + 0x400000000) != r0;
+
+    // 2. Boundary behavior of nvt_f32_to_e4m3_sr
+    inf  := 1.0f32 / 0.0f32;
+    ninf := -1.0f32 / 0.0f32;
+    nan  := 0.0f32 / 0.0f32;
+    #assert nvt_f32_to_e4m3_sr(nan, 0xffffffff) == 0;
+    #assert nvt_f32_to_e4m3_sr(inf, 0xffffffff) == 0x7e;
+    #assert nvt_f32_to_e4m3_sr(ninf, 0xffffffff) == 0xfe;
+    #assert nvt_f32_to_e4m3_sr(0.0f32, 0xffffffff) == 0x00 && nvt_f32_to_e4m3_sr(-0.0f32, 0xffffffff) == 0x80;
+    #assert nvt_f32_to_e4m3_sr(1.0f32, 0xffffffff) == 0x38 && nvt_f32_to_e4m3_sr(1.0f32, 0) == 0x38;
+    #assert nvt_f32_to_e4m3_sr(1.0625f32, 0x7ffff000) == 0x39;
+    #assert nvt_f32_to_e4m3_sr(1.0625f32, 0x80000000) == 0x38;
+    #assert nvt_f32_to_e4m3_sr(1.9375f32, 0x7ffff000) == 0x40;
+    #assert nvt_f32_to_e4m3_sr(1.9375f32, 0x80000000) == 0x3f;
+    #assert nvt_f32_to_e4m3_sr(0.0029296875f32, 0x7fffff00) == 0x02;
+    #assert nvt_f32_to_e4m3_sr(0.0029296875f32, 0x80000000) == 0x01;
+
+    // 3. Two MXFP8 SR kernel runs with identical (run_seed, step) produce 0 bit-diff; different step differs
+    dy: [70]f32;
+    for i: 0..<70 { dy[i] = f32(((i * 13 + 7) % 37) - 18) * 0.137f32; }
+    e_a: [128]u8; s_a: [4]u8;
+    e_b: [128]u8; s_b: [4]u8;
+    e_c: [128]u8; s_c: [4]u8;
+    nvt_k_mxfp8_sr_rows(-1, 2, 35, 64, 0xdeadbeef, 42, 1, NVT_OP_DY, dy[..], e_a[..], s_a[..]);
+    nvt_k_mxfp8_sr_rows(4,  2, 35, 64, 0xdeadbeef, 42, 1, NVT_OP_DY, dy[..], e_a[..], s_a[..]);
+    for itm: 0..<4 {
+        nvt_k_mxfp8_sr_rows(itm, 2, 35, 64, 0xdeadbeef, 42, 1, NVT_OP_DY, dy[..], e_a[..], s_a[..]);
+        nvt_k_mxfp8_sr_rows(itm, 2, 35, 64, 0xdeadbeef, 42, 1, NVT_OP_DY, dy[..], e_b[..], s_b[..]);
+        nvt_k_mxfp8_sr_rows(itm, 2, 35, 64, 0xdeadbeef, 43, 1, NVT_OP_DY, dy[..], e_c[..], s_c[..]);
+    }
+    diff_same := 0;
+    diff_step := 0;
+    for i: 0..<128 {
+        if e_a[i] != e_b[i] { diff_same += 1; }
+        if e_a[i] != e_c[i] { diff_step += 1; }
+    }
+    for i: 0..<4 {
+        if s_a[i] != s_b[i] { diff_same += 1; }
+    }
+    #assert diff_same == 0 && diff_step > 0;
+    for r: 0..<2 {
+        for c: 35..<64 { #assert e_a[r * 64 + c] == 0; }
+    }
+    // Block-32 isolation checks for sr_rows (c=32 must not leak into block 0) and sr_transpose (r=0, r=32, and r*src_cols+col)
+    sp_row: [64]f32;
+    for i: 0..<64 { sp_row[i] = 0.5f32; }
+    sp_row[0]  = -200.0f32;
+    sp_row[32] = 400.0f32;
+    sp_re: [64]u8; sp_rs: [2]u8;
+    for b: 0..<2 { nvt_k_mxfp8_sr_rows(b, 1, 64, 64, 0x99, 1, 0, NVT_OP_DY, sp_row[..], sp_re[..], sp_rs[..]); }
+    #assert sp_rs[0] == 126 && sp_rs[1] == 127;
+
+    sp_mat: [132]f32; // 33 rows x 4 cols
+    for i: 0..<132 { sp_mat[i] = 0.25f32; }
+    sp_mat[0 * 4 + 1]  = -200.0f32; // r=0 peak of col 1 -> ue8m0 = 126
+    sp_mat[32 * 4 + 1] = 400.0f32;  // r=32 in block 1 -> ue8m0 = 127 (must not leak into block 0!)
+    sp_mat[2 * 4 + 3]  = -180.0f32; // r=2, col=3 (r*4+col = 11 != r+4+col = 9) -> ue8m0 = 126
+    sp_te: [256]u8; sp_ts: [8]u8;
+    for b: 0..<8 { nvt_k_mxfp8_sr_transpose(b, 33, 4, 64, 0x99, 1, 0, NVT_OP_WGRAD_DY, sp_mat[..], sp_te[..], sp_ts[..]); }
+    #assert sp_ts[2] == 126 && sp_ts[3] == 127 && sp_ts[6] == 126;
+}
+
+#test "Philox-4x32-10 stochastic rounding mean over 4,096 draws matches exact f64 input within 3 sigma" #steps 100000000 {
+    x := -3.41f32;
+    exact := f64(x);
+    p := (3.41 - 3.25) / 0.25;
+    var_mean := p * (1.0 - p) * 0.25 * 0.25 / 4096.0;
+    sum := 0.0;
+    for d: 0..<4096 {
+        rnd := nvt_philox4x32_10(0xc0ffee20261225, 101, 2, NVT_OP_DY, cast(u64)d);
+        code := nvt_f32_to_e4m3_sr(x, rnd);
+        sum += f64(nvt_e4m3_to_f32(code));
+    }
+    err := (sum / 4096.0) - exact;
+    #assert err * err <= 9.0 * var_mean;
+}
+
+#test "NVFP4 forward GEMM, forward-consistent MXFP8 dgrad/wgrad GEMMs, and BF16 baseline MMA match reference on ragged shapes" #steps 300000000 {
+    // Multi-warp ragged linear layer: M = 19 (2 row tiles: 0..15 & 16..18), N = 35 (2 col tiles: 0..31 & 32..34), K = 48 (3 NVFP4 tiles)
+    m := 19;
+    n := 35;
+    k := 48;
+    x:  [912]f32;  // 19 * 48
+    w:  [1680]f32; // 35 * 48
+    dy: [665]f32;  // 19 * 35
+    for i: 0..<912  { x[i]  = f32(((i * 7 + 3) % 23) - 11) * 0.25f32 + 0.125f32; }
+    for i: 0..<1680 { w[i]  = f32(((i * 11 + 5) % 19) - 9) * 0.125f32 - 0.0625f32; }
+    for i: 0..<665  { dy[i] = f32(((i * 13 + 1) % 17) - 8) * 0.1875f32 + 0.09375f32; }
+
+    x_outer: [19]f32;
+    x_pk:    [456]u8; // 19 * 24
+    x_sc:    [57]u8;  // 19 * 3
+    for r: 0..<m { nvt_k_token_outer_scale(r, m, k, x[..], x_outer[..]); }
+    for t: 0..<(m * 3) { nvt_k_act_tiles_46(t, m, k, x[..], x_outer[..], x_pk[..], x_sc[..]); }
+
+    w_ch:    [4]f32;
+    w_outer: [1]f32;
+    w_pk:    [840]u8; // 35 * 24
+    w_sc:    [105]u8; // 35 * 3
+    for c: 0..<4 { nvt_k_amax_chunks(c, n * k, 500, w[..], w_ch[..]); }
+    nvt_k_weight_outer_finalize(0, 4, 0, w_ch[..], w_ch[..], w_outer[..]);
+    for t: 0..<(n * 3) { nvt_k_weight_tiles_s6(t, n * 3, 0, w[..], w_outer[..], w_pk[..], w_sc[..]); }
+
+    y_pad: [667]f32;
+    y_pad[0] = -777.0f32; y_pad[666] = -888.0f32;
+    nvt_k_nvfp4_gemm_mma(-1, m, n, k, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], y_pad[1..<666]);
+    nvt_k_nvfp4_gemm_mma(0,  m, 0, k, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], y_pad[1..<666]);
+    nvt_k_nvfp4_gemm_mma(4,  m, n, k, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], y_pad[1..<666]);
+    for wp_rev: 0..<4 {
+        wp := 3 - wp_rev;
+        nvt_k_nvfp4_gemm_mma(wp, m, n, k, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], y_pad[1..<666]);
+    }
+    #assert y_pad[0] == -777.0f32 && y_pad[666] == -888.0f32;
+
+    sse_fwd := 0.0;
+    nrm_fwd := 0.0;
+    for r: 0..<m {
+        for c: 0..<n {
+            ref_q := 0.0;
+            ref_f := 0.0;
+            for j: 0..<k {
+                xv := nvt_dequant_nvfp4_elem(x_pk[..], x_sc[..], x_outer[r], r * k + j);
+                wv := nvt_dequant_nvfp4_elem(w_pk[..], w_sc[..], w_outer[0], c * k + j);
+                ref_q += f64(xv) * f64(wv);
+                ref_f += f64(x[r * k + j]) * f64(w[c * k + j]);
+            }
+            got := f64(y_pad[1 + r * n + c]);
+            err := ifx got >= ref_q then (got - ref_q) else (ref_q - got);
+            #assert err <= 1.0e-5 * (1.0 + (ifx ref_q < 0.0 then -ref_q else ref_q));
+            df := got - ref_f;
+            sse_fwd += df * df;
+            nrm_fwd += ref_f * ref_f;
+        }
+    }
+    #assert sse_fwd < 0.08 * nrm_fwd;
+
+    // Forward-consistent MXFP8 dgrad (pad_n32 = 64: 2 blocks!) & wgrad (pad_m32 = 32: 1 block, also test pad_m32 = 64!)
+    dy_mx:  [1216]u8; dy_sc:  [38]u8; // 19 * 64, 19 * 2
+    wt_mx:  [3072]u8; wt_sc:  [96]u8; // 48 * 64, 48 * 2
+    dyt_mx: [2240]u8; dyt_sc: [70]u8; // 35 * 64 (pad_m32 = 64 -> 2 blocks per col!), 35 * 2
+    xt_mx:  [3072]u8; xt_sc:  [96]u8; // 48 * 64, 48 * 2
+
+    nvt_k_mxfp8_sr_transpose(-1, m, n, 64, 0x1234, 7, 2, NVT_OP_WGRAD_DY, dy[..], dyt_mx[..], dyt_sc[..]);
+    nvt_k_mxfp8_sr_transpose(70, m, n, 64, 0x1234, 7, 2, NVT_OP_WGRAD_DY, dy[..], dyt_mx[..], dyt_sc[..]);
+    nvt_k_nvfp4_dequant_t_mxfp8_sr(-1, n, k, 64, 0, 0x1234, 7, 2, NVT_OP_DGRAD_W, w_pk[..], w_sc[..], w_outer[..], wt_mx[..], wt_sc[..]);
+    nvt_k_nvfp4_dequant_t_mxfp8_sr(96, n, k, 64, 0, 0x1234, 7, 2, NVT_OP_DGRAD_W, w_pk[..], w_sc[..], w_outer[..], wt_mx[..], wt_sc[..]);
+
+    for b: 0..<38 { nvt_k_mxfp8_sr_rows(b, m, n, 64, 0x1234, 7, 2, NVT_OP_DY, dy[..], dy_mx[..], dy_sc[..]); }
+    for b: 0..<96 { nvt_k_nvfp4_dequant_t_mxfp8_sr(b, n, k, 64, 0, 0x1234, 7, 2, NVT_OP_DGRAD_W, w_pk[..], w_sc[..], w_outer[..], wt_mx[..], wt_sc[..]); }
+    for b: 0..<70 { nvt_k_mxfp8_sr_transpose(b, m, n, 64, 0x1234, 7, 2, NVT_OP_WGRAD_DY, dy[..], dyt_mx[..], dyt_sc[..]); }
+    for b: 0..<96 { nvt_k_nvfp4_dequant_t_mxfp8_sr(b, m, k, 64, 1, 0x1234, 7, 2, NVT_OP_WGRAD_X, x_pk[..], x_sc[..], x_outer[..], xt_mx[..], xt_sc[..]); }
+
+    // Verify exact element-by-element quantization & zero-padding of all 4 MXFP8 kernels!
+    for r: 0..<m {
+        for c: 0..<64 {
+            sc := nvt_ue8m0_to_f32(cast(u32)dy_sc[r * 2 + c / 32]);
+            got_v := nvt_e4m3_to_f32(cast(u32)dy_mx[r * 64 + c]) * sc;
+            if c < n {
+                exp_v := dy[r * n + c];
+                #assert nvt_abs_f32(got_v - exp_v) <= 0.2f32 * nvt_abs_f32(exp_v) + 0.05f32;
+            } else {
+                #assert dy_mx[r * 64 + c] == 0;
+            }
+        }
+    }
+    for col: 0..<n {
+        for r: 0..<64 {
+            sc := nvt_ue8m0_to_f32(cast(u32)dyt_sc[col * 2 + r / 32]);
+            got_v := nvt_e4m3_to_f32(cast(u32)dyt_mx[col * 64 + r]) * sc;
+            if r < m {
+                exp_v := dy[r * n + col];
+                #assert nvt_abs_f32(got_v - exp_v) <= 0.2f32 * nvt_abs_f32(exp_v) + 0.05f32;
+            } else {
+                #assert dyt_mx[col * 64 + r] == 0;
+            }
+        }
+    }
+    for col: 0..<k {
+        for r: 0..<64 {
+            sc_w := nvt_ue8m0_to_f32(cast(u32)wt_sc[col * 2 + r / 32]);
+            got_w := nvt_e4m3_to_f32(cast(u32)wt_mx[col * 64 + r]) * sc_w;
+            if r < n {
+                exp_w := nvt_dequant_nvfp4_elem(w_pk[..], w_sc[..], w_outer[0], r * k + col);
+                #assert nvt_abs_f32(got_w - exp_w) <= 0.2f32 * nvt_abs_f32(exp_w) + 0.05f32;
+            } else {
+                #assert wt_mx[col * 64 + r] == 0;
+            }
+            sc_x := nvt_ue8m0_to_f32(cast(u32)xt_sc[col * 2 + r / 32]);
+            got_x := nvt_e4m3_to_f32(cast(u32)xt_mx[col * 64 + r]) * sc_x;
+            if r < m {
+                exp_x := nvt_dequant_nvfp4_elem(x_pk[..], x_sc[..], x_outer[r], r * k + col);
+                #assert nvt_abs_f32(got_x - exp_x) <= 0.2f32 * nvt_abs_f32(exp_x) + 0.05f32;
+            } else {
+                #assert xt_mx[col * 64 + r] == 0;
+            }
+        }
+    }
+
+    dx_pad: [914]f32;  dx_pad[0] = -111.0f32; dx_pad[913]  = -222.0f32;
+    dw_pad: [1682]f32; dw_pad[0] = -333.0f32; dw_pad[1681] = -444.0f32;
+    nvt_k_mxfp8_gemm_mma(-1, m, k, 64, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], dx_pad[1..<913]);
+    nvt_k_mxfp8_gemm_mma(0,  m, 0, 64, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], dx_pad[1..<913]);
+    nvt_k_mxfp8_gemm_mma(4,  m, k, 64, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], dx_pad[1..<913]);
+    for wp_rev: 0..<4 {
+        wp := 3 - wp_rev;
+        nvt_k_mxfp8_gemm_mma(wp, m, k, 64, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], dx_pad[1..<913]);
+    }
+    for wp_rev: 0..<6 {
+        wp := 5 - wp_rev;
+        nvt_k_mxfp8_gemm_mma(wp, n, k, 64, dyt_mx[..], dyt_sc[..], xt_mx[..], xt_sc[..], dw_pad[1..<1681]);
+    }
+    #assert dx_pad[0] == -111.0f32 && dx_pad[913] == -222.0f32;
+    #assert dw_pad[0] == -333.0f32 && dw_pad[1681] == -444.0f32;
+
+    for r: 0..<m {
+        for c: 0..<k {
+            ref := 0.0;
+            for b: 0..<2 {
+                sa := f64(nvt_ue8m0_to_f32(cast(u32)dy_sc[r * 2 + b]));
+                sb := f64(nvt_ue8m0_to_f32(cast(u32)wt_sc[c * 2 + b]));
+                for j: 0..<32 {
+                    qa := f64(nvt_e4m3_to_f32(cast(u32)dy_mx[r * 64 + b * 32 + j]));
+                    qb := f64(nvt_e4m3_to_f32(cast(u32)wt_mx[c * 64 + b * 32 + j]));
+                    ref += (qa * sa) * (qb * sb);
+                }
+            }
+            got := f64(dx_pad[1 + r * k + c]);
+            err := ifx got >= ref then (got - ref) else (ref - got);
+            #assert err <= 1.0e-5 * (1.0 + (ifx ref < 0.0 then -ref else ref));
+        }
+    }
+
+    for r: 0..<n {
+        for c: 0..<k {
+            ref := 0.0;
+            for b: 0..<2 {
+                sa := f64(nvt_ue8m0_to_f32(cast(u32)dyt_sc[r * 2 + b]));
+                sb := f64(nvt_ue8m0_to_f32(cast(u32)xt_sc[c * 2 + b]));
+                for j: 0..<32 {
+                    qa := f64(nvt_e4m3_to_f32(cast(u32)dyt_mx[r * 64 + b * 32 + j]));
+                    qb := f64(nvt_e4m3_to_f32(cast(u32)xt_mx[c * 64 + b * 32 + j]));
+                    ref += (qa * sa) * (qb * sb);
+                }
+            }
+            got := f64(dw_pad[1 + r * k + c]);
+            err := ifx got >= ref then (got - ref) else (ref - got);
+            #assert err <= 1.0e-5 * (1.0 + (ifx ref < 0.0 then -ref else ref));
+        }
+    }
+
+    // BF16 baseline pack_rows, pack_transpose, and multi-warp gemm_mma on ragged [19, 35, 48] + [19, 18, 48]
+    dy_bf16:  [456]u32;  // 19 * (48 / 2)
+    dyt_bf16: [560]u32;  // 35 * (32 / 2)
+    x_bf16:   [456]u32;  // 19 * 24
+    w_bf16:   [840]u32;  // 35 * 24
+    nvt_k_bf16_pack_rows(-1, m, n, 48, dy[..], dy_bf16[..]);
+    nvt_k_bf16_pack_rows(456, m, n, 48, dy[..], dy_bf16[..]);
+    for i: 0..<456 { nvt_k_bf16_pack_rows(i, m, n, 48, dy[..], dy_bf16[..]); }
+    nvt_k_bf16_pack_transpose(-1, m, n, 32, dy[..], dyt_bf16[..]);
+    nvt_k_bf16_pack_transpose(560, m, n, 32, dy[..], dyt_bf16[..]);
+    for i: 0..<560 { nvt_k_bf16_pack_transpose(i, m, n, 32, dy[..], dyt_bf16[..]); }
+    for i: 0..<456 { nvt_k_bf16_pack_rows(i, m, k, 48, x[..], x_bf16[..]); }
+    for i: 0..<840 { nvt_k_bf16_pack_rows(i, n, k, 48, w[..], w_bf16[..]); }
+
+    for r: 0..<m {
+        for p: 0..<24 {
+            exp0 := ifx 2 * p < n then f32_from_bits(nvt_bf16_rne(dy[r * n + 2 * p]) << 16) else 0.0f32;
+            exp1 := ifx 2 * p + 1 < n then f32_from_bits(nvt_bf16_rne(dy[r * n + 2 * p + 1]) << 16) else 0.0f32;
+            #assert cu_bf16(dy_bf16[r * 24 + p], false) == exp0;
+            #assert cu_bf16(dy_bf16[r * 24 + p], true)  == exp1;
+        }
+    }
+    for col: 0..<n {
+        for p: 0..<16 {
+            exp0 := ifx 2 * p < m then f32_from_bits(nvt_bf16_rne(dy[(2 * p) * n + col]) << 16) else 0.0f32;
+            exp1 := ifx 2 * p + 1 < m then f32_from_bits(nvt_bf16_rne(dy[(2 * p + 1) * n + col]) << 16) else 0.0f32;
+            #assert cu_bf16(dyt_bf16[col * 16 + p], false) == exp0;
+            #assert cu_bf16(dyt_bf16[col * 16 + p], true)  == exp1;
+        }
+    }
+
+    y_bf16_pad: [667]f32; y_bf16_pad[0] = -555.0f32; y_bf16_pad[666] = -666.0f32;
+    nvt_k_bf16_gemm_mma(-1, m, n, k, x_bf16[..], w_bf16[..], y_bf16_pad[1..<666]);
+    nvt_k_bf16_gemm_mma(0,  m, 0, k, x_bf16[..], w_bf16[..], y_bf16_pad[1..<666]);
+    nvt_k_bf16_gemm_mma(4,  m, n, k, x_bf16[..], w_bf16[..], y_bf16_pad[1..<666]);
+    for wp_rev: 0..<4 {
+        wp := 3 - wp_rev;
+        nvt_k_bf16_gemm_mma(wp, m, n, k, x_bf16[..], w_bf16[..], y_bf16_pad[1..<666]);
+    }
+    #assert y_bf16_pad[0] == -555.0f32 && y_bf16_pad[666] == -666.0f32;
+    for r: 0..<m {
+        for c: 0..<n {
+            ref := 0.0;
+            for p: 0..<(k / 2) {
+                aw := x_bf16[r * 24 + p];
+                bw := w_bf16[c * 24 + p];
+                ref += f64(cu_bf16(aw, false)) * f64(cu_bf16(bw, false));
+                ref += f64(cu_bf16(aw, true))  * f64(cu_bf16(bw, true));
+            }
+            got := f64(y_bf16_pad[1 + r * n + c]);
+            err := ifx got >= ref then (got - ref) else (ref - got);
+            #assert err <= 1.0e-5 * (1.0 + (ifx ref < 0.0 then -ref else ref));
+        }
+    }
+
+    // Exact n_tiles32 boundary checks (b_rows = 32 -> 1 tile, b_rows = 65 -> 3 tiles) & even row/col BF16 pack
+    dy_even_r: [408]u32; // 17 * 24 (cols = 34 even -> hits c0 == cols on v0!)
+    dy_even_t: [544]u32; // 34 * 16 (src_rows = 18 even -> hits r0 == src_rows on v0!)
+    for i: 0..<408 { nvt_k_bf16_pack_rows(i, 17, 34, 48, dy[..], dy_even_r[..]); }
+    for i: 0..<544 { nvt_k_bf16_pack_transpose(i, 18, 34, 32, dy[..], dy_even_t[..]); }
+    #assert dy_even_r[17] == 0 && dy_even_t[9] == 0;
+    #assert cu_bf16(dy_even_r[16], true) != 0.0f32 && cu_bf16(dy_even_t[8], true) != 0.0f32;
+
+    // Single-column (n_rows == 1 / b_rows == 1) boundary check
+    out_1: [1]f32;
+    nvt_k_nvfp4_gemm_mma(0, 1, 1, 16, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], out_1[..]);
+    #assert out_1[0] != 0.0f32;
+    out_1[0] = 0.0f32;
+    nvt_k_mxfp8_gemm_mma(0, 1, 1, 32, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], out_1[..]);
+    #assert out_1[0] != 0.0f32;
+    out_1[0] = 0.0f32;
+    nvt_k_bf16_gemm_mma(0, 1, 1, 16, x_bf16[..], w_bf16[..], out_1[..]);
+    #assert out_1[0] != 0.0f32;
+
+    // 32-column exact tile (kills (b_rows + 31) -> (b_rows + 32)) and 65-column 3-tile (kills / 32 -> / 33)
+    out_32: [544]f32; // 17 * 32
+    for wp: 0..<2 { nvt_k_nvfp4_gemm_mma(wp, 17, 32, 16, x_pk[..], x_sc[..], x_outer[..], w_pk[..], w_sc[..], w_outer[..], out_32[..]); }
+    #assert out_32[16 * 32 + 31] != 0.0f32;
+    for wp: 0..<2 { out_32[16 * 32 + 31] = 0.0f32; }
+    for wp: 0..<2 { nvt_k_mxfp8_gemm_mma(wp, 17, 32, 32, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], out_32[..]); }
+    #assert out_32[16 * 32 + 31] != 0.0f32;
+    out_32[16 * 32 + 31] = 0.0f32;
+    for wp: 0..<2 { nvt_k_bf16_gemm_mma(wp, 17, 32, 16, x_bf16[..], w_bf16[..], out_32[..]); }
+    #assert out_32[16 * 32 + 31] != 0.0f32;
+
+    w65_pk: [520]u8; w65_sc: [65]u8; w65_mx: [2080]u8; w65_bf: [520]u32;
+    for i: 0..<520  { w65_pk[i] = 0x22; w65_bf[i] = 0x3f803f80; }
+    for i: 0..<65   { w65_sc[i] = 0x38; }
+    for i: 0..<2080 { w65_mx[i] = 0x38; }
+    out_65: [65]f32;
+    for wp: 0..<3 { nvt_k_nvfp4_gemm_mma(wp, 1, 65, 16, x_pk[..], x_sc[..], x_outer[..], w65_pk[..], w65_sc[..], w_outer[..], out_65[..]); }
+    #assert out_65[64] != 0.0f32;
+    out_65[64] = 0.0f32;
+    for wp: 0..<3 { nvt_k_mxfp8_gemm_mma(wp, 1, 65, 32, dy_mx[..], dy_sc[..], w65_mx[..], w65_sc[..], out_65[..]); }
+    #assert out_65[64] != 0.0f32;
+    out_65[64] = 0.0f32;
+    for wp: 0..<3 { nvt_k_bf16_gemm_mma(wp, 1, 65, 16, x_bf16[..], w65_bf[..], out_65[..]); }
+    #assert out_65[64] != 0.0f32;
+}

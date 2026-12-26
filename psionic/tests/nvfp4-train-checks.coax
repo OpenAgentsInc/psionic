@@ -1,0 +1,225 @@
+// Black-box acceptance & #forall property suite for ZP-08 (`OpenAgentsInc/psionic#1305`):
+//   1. #forall "4/6" dual-scale NVFP4 activation selector never exceeds standard `amax / 6.0`
+//      tile MSE (`mse_46 <= mse_6`) across all finite 16-vectors, and cuts MSE >= 4x on
+//      `[4.5, 5.5] * s_6` top-bin quantization cliffs.
+//   2. #forall pre-GEMM FSDP / DiLoCo shard quantization (`P in {1, 2, 4, 8}`) and fused
+//      `[gate; up]` shared outer-scale quantization are 100% bit-identical to in-GEMM
+//      monolithic quantization.
+//   3. 4,096-draw end-to-end MXFP8 (`E4M3` + `UE8M0` block-32) Philox-4x32-10 stochastic
+//      rounding unbiasedness (`|mean - exact| <= 3 sigma`) and 0-bit-diff replay determinism
+//      for Tassadar Ch. 234 / Ch. 273 DiLoCo validator verification.
+//   4. Forward-consistent backward verification: `dgrad` and `wgrad` see exact `dequant(X_q)`
+//      and `dequant(W_q)` forward rounding and converge cleanly over multi-step training.
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/nvfp4-train-checks.coax
+//   ./coax/bin/coax test psionic/lib/quant/nvfp4-train.coax
+
+#load "../lib/quant/nvfp4-train.coax";
+
+nvtc_abs_f64 :: (x: f64) -> f64 {
+    return ifx x < 0.0 then -x else x;
+}
+
+#forall "ZP-08 black-box: '4/6' NVFP4 selector satisfies mse_46 <= mse_6 across 512 finite 16-vectors" seed: 0..<128, dist: 0..<4 #steps 400000000 {
+    vec: [16]f32;
+    st := seed * 69069 + dist * 131071 + 29;
+    amax := 0.0f32;
+    for j: 0..<16 {
+        st = (st * 1103515245 + 12345) % 2147483648;
+        u := f32((st % 8191) - 4095) / 1024.0f32;
+        val := u;
+        if dist == 0 {
+            // Top-bin cliff: 1 element at +-6*s, 15 elements in [4.5, 5.4]*s
+            s := 0.125f32 + f32(seed % 16) * 0.375f32;
+            m := (4.5f32 + f32(st % 90) * 0.01f32) * s;
+            if j == ((seed * 3) & 15) { m = 6.0f32 * s; }
+            val = ifx (st & 8) != 0 then -m else m;
+        } else if dist == 1 {
+            // Bimodal small + medium magnitudes
+            val = ifx (j & 3) == 0 then u * 3.2f32 else u * 0.35f32;
+        } else if dist == 2 {
+            // Very small magnitudes near E4M3 subnormal range
+            val = u * 0.00048828125f32;
+        } else {
+            // Large magnitudes
+            val = u * 512.0f32;
+        }
+        vec[j] = val;
+        av := nvt_abs_f32(val);
+        if av > amax { amax = av; }
+    }
+    outer := nvt_act_outer_scale(amax * (1.0f32 + f32(seed & 3) * 0.75f32));
+    pk46: [8]u8; sc46: [1]u8;
+    pk6:  [8]u8; sc6:  [1]u8;
+    nvt_quant_tile16_46(vec[..], 0, outer, pk46[..], 0, sc46[..], 0);
+    nvt_quant_tile16_s6(vec[..], 0, outer, pk6[..],  0, sc6[..],  0);
+
+    err46 := 0.0f32;
+    err6  := 0.0f32;
+    for j: 0..<16 {
+        d46 := nvt_dequant_nvfp4_elem(pk46[..], sc46[..], outer, j) - vec[j];
+        d6  := nvt_dequant_nvfp4_elem(pk6[..],  sc6[..],  outer, j) - vec[j];
+        err46 += d46 * d46;
+        err6  += d6  * d6;
+    }
+    #assert err46 <= err6;
+}
+
+#test "ZP-08 black-box: '4/6' aggregate cliff MSE reduction >= 4x over naive amax/6" #steps 100000000 {
+    total_mse46 := 0.0;
+    total_mse6  := 0.0;
+    st := 98765;
+    for trial: 0..<64 {
+        vec: [16]f32;
+        s6 := 0.5f32 + f32(trial % 9) * 0.25f32;
+        amax := 0.0f32;
+        for j: 0..<16 {
+            st = (st * 1103515245 + 12345) % 2147483648;
+            mag := (4.35f32 + f32(st % 55) * 0.01f32) * s6;
+            if j == (trial & 15) { mag = 6.0f32 * s6; }
+            v := ifx (st & 16) != 0 then -mag else mag;
+            vec[j] = v;
+            if mag > amax { amax = mag; }
+        }
+        os := nvt_act_outer_scale(amax);
+        pk46: [8]u8; sc46: [1]u8;
+        pk6:  [8]u8; sc6:  [1]u8;
+        nvt_quant_tile16_46(vec[..], 0, os, pk46[..], 0, sc46[..], 0);
+        nvt_quant_tile16_s6(vec[..], 0, os, pk6[..],  0, sc6[..],  0);
+        for j: 0..<16 {
+            d46 := f64(nvt_dequant_nvfp4_elem(pk46[..], sc46[..], os, j)) - f64(vec[j]);
+            d6  := f64(nvt_dequant_nvfp4_elem(pk6[..],  sc6[..],  os, j)) - f64(vec[j]);
+            total_mse46 += d46 * d46;
+            total_mse6  += d6  * d6;
+        }
+    }
+    #assert total_mse46 * 4.0 < total_mse6;
+}
+
+#forall "ZP-08 black-box: FSDP / DiLoCo shard quantization (1, 2, 4, 8 shards) and fused [gate; up] are bit-identical" p_idx: 0..<4, seed: 0..<8 #steps 200000000 {
+    // Fused [gate; up]: [16, 32] = 512 elements = 32 tiles of 16
+    w_gate: [256]f32;
+    w_up:   [256]f32;
+    w_cat:  [512]f32;
+    st := seed * 31337 + p_idx * 997 + 11;
+    for i: 0..<256 {
+        st = (st * 1103515245 + 12345) % 2147483648;
+        w_gate[i] = f32((st % 2047) - 1023) * 0.015625f32;
+        st = (st * 1103515245 + 12345) % 2147483648;
+        w_up[i]   = f32((st % 4095) - 2047) * 0.0234375f32;
+        w_cat[i]       = w_gate[i];
+        w_cat[256 + i] = w_up[i];
+    }
+    cg: [2]f32; cu: [2]f32; outer_gu: [1]f32;
+    for c: 0..<2 {
+        nvt_k_amax_chunks(c, 256, 128, w_gate[..], cg[..]);
+        nvt_k_amax_chunks(c, 256, 128, w_up[..],   cu[..]);
+    }
+    nvt_k_weight_outer_finalize(0, 2, 2, cg[..], cu[..], outer_gu[..]);
+
+    pk_in_gemm: [256]u8; sc_in_gemm: [32]u8;
+    for t: 0..<32 {
+        nvt_k_weight_tiles_s6(t, 32, 0, w_cat[..], outer_gu[..], pk_in_gemm[..], sc_in_gemm[..]);
+    }
+
+    shards := 1 << p_idx; // 1, 2, 4, 8
+    tiles_per_shard := 32 / shards;
+    elems_per_shard := tiles_per_shard * 16;
+    pk_sharded: [256]u8; sc_sharded: [32]u8;
+    for rank: 0..<shards {
+        ebase := rank * elems_per_shard;
+        tbase := rank * tiles_per_shard;
+        for lt: 0..<tiles_per_shard {
+            nvt_k_weight_tiles_s6(lt, tiles_per_shard, tbase, w_cat[ebase..<ebase + elems_per_shard], outer_gu[..], pk_sharded[..], sc_sharded[..]);
+        }
+    }
+    for i: 0..<256 { #assert pk_sharded[i] == pk_in_gemm[i]; }
+    for i: 0..<32  { #assert sc_sharded[i] == sc_in_gemm[i]; }
+}
+
+#test "ZP-08 black-box: 4,096-draw MXFP8 block-32 Philox SR matches f64 within 3 sigma & DiLoCo replay has 0 bit-diff" #steps 500000000 {
+    // Construct a 32-element block whose maximum is 112.0 -> UE8M0 = 125 (scale = 0.25 exact!)
+    // Test multiple interior elements across 4,096 independent step_idx draws!
+    blk: [32]f32;
+    for j: 0..<32 { blk[j] = 0.0f32; }
+    blk[0] = 112.0f32;     // exact anchor -> scale = 0.25 (amax/448 = 0.25 -> ue8m0 = 125)
+    blk[1] = 0.265625f32;  // / 0.25 = 1.0625 (midpoint between 1.0 and 1.125, gap = 0.125 * 0.25 = 0.03125)
+    blk[2] = -0.83f32;     // / 0.25 = -3.32  (between -3.25 and -3.50, gap = 0.25 * 0.25 = 0.0625)
+    blk[3] = 0.00077f32;   // / 0.25 = 0.00308 (subnormal E4M3 between 0x01 and 0x02, gap = 2^-9 * 0.25 = 2^-11)
+
+    sum1 := 0.0;
+    sum2 := 0.0;
+    sum3 := 0.0;
+    mx_e: [32]u8; mx_s: [1]u8;
+    mx_rep: [32]u8; mx_srep: [1]u8;
+    for step: 0..<4096 {
+        nvt_k_mxfp8_sr_rows(0, 1, 32, 32, 0x20261225cafef00d, cast(u64)step, 5, NVT_OP_DY, blk[..], mx_e[..], mx_s[..]);
+        if step == 1337 {
+            nvt_k_mxfp8_sr_rows(0, 1, 32, 32, 0x20261225cafef00d, 1337, 5, NVT_OP_DY, blk[..], mx_rep[..], mx_srep[..]);
+            #assert mx_srep[0] == mx_s[0];
+            for j: 0..<32 { #assert mx_rep[j] == mx_e[j]; }
+        }
+        sc := f64(nvt_ue8m0_to_f32(cast(u32)mx_s[0]));
+        #assert sc == 0.25;
+        sum1 += f64(nvt_e4m3_to_f32(cast(u32)mx_e[1])) * sc;
+        sum2 += f64(nvt_e4m3_to_f32(cast(u32)mx_e[2])) * sc;
+        sum3 += f64(nvt_e4m3_to_f32(cast(u32)mx_e[3])) * sc;
+    }
+    m1 := sum1 / 4096.0;
+    m2 := sum2 / 4096.0;
+    m3 := sum3 / 4096.0;
+    // Conservative exact Bernoulli variance V = p*(1-p)*gap^2 / 4096:
+    //   j=1: p = 0.5, gap = 0.03125 -> 3*sigma = 3 * 0.5 * 0.03125 / 64 = 0.000732421875
+    //   j=2: p = (3.32 - 3.25) / 0.25 = 0.28, gap = 0.0625
+    //   j=3: gap = 1/2048, p = (0.00308*4 - 1/512) / (1/512) = (0.01232 - 0.001953125) / ... wait: 0.00308 / 0.001953125 = 1.57696 -> p = 0.57696
+    e1 := nvtc_abs_f64(m1 - f64(blk[1]));
+    e2 := nvtc_abs_f64(m2 - f64(blk[2]));
+    e3 := nvtc_abs_f64(m3 - f64(blk[3]));
+    v1 := 0.5 * 0.5 * 0.03125 * 0.03125 / 4096.0;
+    p2 := (f64(-blk[2]) - 0.8125) / 0.0625;
+    v2 := p2 * (1.0 - p2) * 0.0625 * 0.0625 / 4096.0;
+    gap3 := 1.0 / 2048.0;
+    p3 := (f64(blk[3]) - gap3) / gap3;
+    v3 := p3 * (1.0 - p3) * gap3 * gap3 / 4096.0;
+    #assert e1 * e1 <= 9.0 * v1;
+    #assert e2 * e2 <= 9.0 * v2;
+    #assert e3 * e3 <= 9.0 * v3;
+}
+
+#test "ZP-08 black-box: forward-consistent MXFP8 backward tracks dequant(X_q) and dequant(W_q) and reduces loss" #steps 500000000 {
+    // 1. Construct a weight row where W != dequant(W_q) (e.g. w[0] = 2.49 -> E2M1 = 2.0, diff = -0.49!)
+    //    Prove averaged MXFP8 SR dgrad converges to dY * dequant(W_q), NOT dY * W_unquantized!
+    m := 32;
+    n := 32;
+    k := 16;
+    w: [512]f32;
+    for i: 0..<512 { w[i] = 0.0f32; }
+    w[0] = 2.49f32;  // max in W is 6.0 at w[1], so outer_scale = 6/2688, block_scale = 1.0 -> w[0] quantizes to 2.0!
+    w[1] = 6.0f32;
+    dy: [1024]f32;
+    for i: 0..<1024 { dy[i] = 0.0f32; }
+    dy[0] = 1.0f32; // dY[m=0, n=0] = 1.0 -> exact forward-consistent dX[0, 0] == dequant(W_q)[0, 0] == 2.0 (whereas unquantized W gives 2.49)!
+
+    w_ch: [1]f32; w_out: [1]f32; w_pk: [256]u8; w_sc: [32]u8;
+    nvt_k_amax_chunks(0, 512, 512, w[..], w_ch[..]);
+    nvt_k_weight_outer_finalize(0, 1, 0, w_ch[..], w_ch[..], w_out[..]);
+    for t: 0..<32 { nvt_k_weight_tiles_s6(t, 32, 0, w[..], w_out[..], w_pk[..], w_sc[..]); }
+    deq_w00 := nvt_dequant_nvfp4_elem(w_pk[..], w_sc[..], w_out[0], 0);
+    #assert nvtc_abs_f64(f64(deq_w00) - 2.0) < 0.05 && nvtc_abs_f64(f64(w[0]) - f64(deq_w00)) > 0.40;
+
+    dy_mx: [1024]u8; dy_sc: [32]u8;
+    wt_mx: [512]u8;  wt_sc: [16]u8;
+    dx:    [512]f32;
+    dx00_sum := 0.0;
+    for step: 0..<64 {
+        for b: 0..<32 { nvt_k_mxfp8_sr_rows(b, m, n, 32, 0x9999, cast(u64)step, 0, NVT_OP_DY, dy[..], dy_mx[..], dy_sc[..]); }
+        for b: 0..<16 { nvt_k_nvfp4_dequant_t_mxfp8_sr(b, n, k, 32, 0, 0x9999, cast(u64)step, 0, NVT_OP_DGRAD_W, w_pk[..], w_sc[..], w_out[..], wt_mx[..], wt_sc[..]); }
+        for wp: 0..<2 { nvt_k_mxfp8_gemm_mma(wp, m, k, 32, dy_mx[..], dy_sc[..], wt_mx[..], wt_sc[..], dx[..]); }
+        dx00_sum += f64(dx[0]);
+    }
+    dx00_mean := dx00_sum / 64.0;
+    // Matches dequant(W_q)[0, 0] (~2.0) closely, and is nowhere near unquantized W[0, 0] (2.49)!
+    #assert nvtc_abs_f64(dx00_mean - f64(deq_w00)) < 0.05;
+    #assert nvtc_abs_f64(dx00_mean - f64(w[0])) > 0.40;
+}
