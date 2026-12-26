@@ -1,6 +1,15 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (92 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (93 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## Dragoon-300M (`dragoon-dq8.coax` + `psionic-dragoon-serve`) enforces fail-closed `DQ8V0001` admission, MatFormer `{1408, 2816}` half-FFN slicing, and anti-hallucination verbatim error grounding
+
+`psionic/lib/dragoon-dq8.coax` (`#authority`, `#export_c`, 0 surviving non-equivalent mutants) coupled with `psionic/platform/dragoon-{coax.coax,model.h,prompt.h,serve.c,build.sh}` implements the zero-Python CPU-only (`AVX-VNNI`/`AVX2` + OpenMP on Linux x86_64, `NEON +dotprod` + GCD on Apple Silicon) Micro-Dragoon server on loopback port `:8095`:
+1. **Fail-closed `DQ8V0001` admission & SHA-256 verification:** `dq8_validate_header` and `dq8_validate_tensor_span` reject malformed headers, out-of-range `rms_eps`, non-zero reserved bytes, misaligned `f32`/`scales_off` offsets, and out-of-bounds tensor spans before `mmap` dereference; `dq8_sha256_bytes` verifies the full `.dq8` digest against its companion `.manifest.json`.
+2. **MatFormer `{1408, 2816}` zero-copy elasticity & `< 350 MB` active RSS:** `dq8_admit_ffn_width` accepts only `{1408, 2816}` (with fallback on `0`), and transposed `.dq8t` caches split `w_d` into contiguous `[1024, 1408]` lo/hi halves so `ffnWidth=1408` achieves `~1.4–1.5×` decode speedup (`>= 150 tok/s` CPU AVX-VNNI) while evicting inactive model pages via `madvise(MADV_DONTNEED)` to keep active RSS `< 350 MB` and `0` VRAM contention with `:8093`.
+3. **Anti-hallucination verbatim error grounding:** `/v1/dragoon/compact` strips any neural-generated line inside `VERBATIM_ERRORS:`/`VERIFIED:` that is not grounded verbatim in raw `toolOutput` (`hallucinatedDropped`) and deterministically preserves every critical tail error line.
+
+Check: `./coax/bin/coax test psionic/lib/dragoon-dq8.coax --library`, `./coax/bin/coax test psionic/platform/dragoon-coax.coax --pkg coax=coax/lib --library`, `./coax/bin/coax mutate psionic/lib/dragoon-dq8.coax --library --jobs 4` (0 surviving mutants), `./psionic/platform/dragoon-build.sh`, and `psionic-dragoon-serve --self-test`.
 
 ## NVIDIA Nemotron 3.5 Decision 8B (`nemotron-decision.coax` + `psionic-decision-serve`) enforces pinned checkpoints, exact packed bidirectional isolation, and Metal/CPU parity
 

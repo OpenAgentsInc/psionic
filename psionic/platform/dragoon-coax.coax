@@ -1,0 +1,33 @@
+// Zero-Python C-ABI bundle for `psionic-dragoon-serve` (`DQ8V0001` causal Micro-Dragoon runtime):
+//   - `dragoon-dq8.coax`      : `#authority` `DQ8V0001` header, MatFormer `{1408, 2816}` width, and tensor span admission
+//   - `zealot-bpe.coax`       : `#authority` `zealot-bpe-32k` (`32,768` lossless byte BPE + special harness tokens)
+//   - `@coax/crypto/sha256`   : `#authority` SHA-256 digest verification
+#load "../lib/dragoon-dq8.coax";
+#load "../lib/zealot-bpe.coax";
+#load "@coax/crypto/sha256.coax";
+
+dq8_sha256_bytes :: (data: [] const u8, out32: [] u8) -> bool #export_c #effects(all) {
+    if out32.count < 32 { return false; }
+    d := S_hash(cast(string) data);
+    for i: 0..<8 {
+        w := d.words[i];
+        out32[4 * i]     = cast(u8)((w >> 24) & cast(u32) 255);
+        out32[4 * i + 1] = cast(u8)((w >> 16) & cast(u32) 255);
+        out32[4 * i + 2] = cast(u8)((w >> 8) & cast(u32) 255);
+        out32[4 * i + 3] = cast(u8)(w & cast(u32) 255);
+    }
+    return true;
+}
+
+#test "dragoon-coax bundles DQ8V0001 admission, zealot-bpe-32k special tokens, and SHA-256 cleanly" {
+    hdr: [64] u8;
+    dq8_make_canonical_header(hdr[..]);
+    #assert dq8_validate_header(hdr[..]) == Dq8Status.ok;
+    #assert dq8_admit_ffn_width(0, 1408) == 1408 && dq8_admit_ffn_width(2816, 1408) == 2816;
+    #assert ZBPE_VOCAB_SIZE == 32768 && ZBPE_ID_GOAL == 32740 && ZBPE_ID_TOOL_OUT == 32745;
+    #assert ZBPE_ID_FILE == 32749 && ZBPE_ID_DIFF == 32747 && ZBPE_ID_SEP == 32737;
+    msg := [3] u8.['a', 'b', 'c'];
+    sha: [32] u8;
+    #assert !dq8_sha256_bytes(msg[..], sha[0..<31]) && dq8_sha256_bytes(msg[..], sha[..]);
+    #assert sha[0] == 0xba && sha[1] == 0x78 && sha[2] == 0x16 && sha[3] == 0xbf;
+}
