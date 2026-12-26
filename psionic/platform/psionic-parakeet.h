@@ -58,5 +58,25 @@ int psionic_parakeet_raw_text(psionic_parakeet *s,char *out,size_t cap);
  * evaluations, and 0 or why the recognized text was kept (1 work, 2 device
  * binding, 3 rescoring refused). 1 on success. */
 int psionic_parakeet_vocabulary_info(psionic_parakeet *s,int64_t info[6]);
+/* Block-32 symmetric INT8 [-127..+127] + FP16 scale (.pq8 / PQ8V0001) mobile
+ * runtime (110m-q8, 0.6b-v3-q8, micro-q8). Maps PQ8_PATH PROT_READ|MAP_PRIVATE
+ * (0 dirty VM bytes) and wraps 16KB-aligned sections directly on Apple Metal.
+ * preferred_backend: 0 = CPU / ARM64 +dotprod NEON, 1 = GPU required, 2 = auto. */
+psionic_parakeet *psionic_parakeet_open_pq8(const char *pq8_path,int preferred_backend,char *err,size_t errcap);
+/* Workspace identifier vocabulary loader: strips '\r', drops digit/unspellable
+ * symbols into *dropped_out (if non-NULL), keeps top 64 valid terms. */
+int psionic_parakeet_vocabulary_workspace(psionic_parakeet *s,const char *tsv,size_t n,int *dropped_out,char *err,size_t errcap);
+/* Lifecycle background Metal drain (<=150 ms default when max_wait_ms<=0):
+ * closes the Metal submission gate, waits for any in-flight command buffer,
+ * releases transient GPU scratch, switches in-flight/background decodes to
+ * ARM64 +dotprod NEON, and increments bg_drain_count. */
+int psionic_parakeet_notify_background_drain(psionic_parakeet *s,double max_wait_ms);
+int psionic_parakeet_notify_foreground_resume(psionic_parakeet *s);
+int64_t psionic_parakeet_bg_drain_count(psionic_parakeet *s);
+int64_t psionic_parakeet_clean_mmap_bytes(psionic_parakeet *s);
+int64_t psionic_parakeet_dirty_arena_bytes(psionic_parakeet *s);
+/* Decode recorded [frames,mels] Slaney log-mel f32 features through the .pq8
+ * FastConformer encoder, TDT decoder, and optional vocabulary rescorer. */
+int psionic_parakeet_text_features(psionic_parakeet *s,const float *features,int64_t feat_frames,char *out,size_t cap,char *err,size_t errcap);
 void psionic_parakeet_close(psionic_parakeet *s);
 #endif

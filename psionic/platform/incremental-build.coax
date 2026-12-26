@@ -1,5 +1,6 @@
 // Build the Coax streaming engine and file-backed Metaverse Engine consumer. Each
-// subprocess is bounded; no CUDA toolkit or Python is a runtime dependency.
+// subprocess is bounded; macOS builds Apple Metal + ARM64 +dotprod NEON, and
+// Linux builds NVIDIA CUDA + CPU/NEON.
 #import "Basic";
 #load "@coax/sys/tool.coax";
 #load "@coax/sys/args.coax";
@@ -14,27 +15,53 @@ iab_run :: (args:[]string,out:[]u8,deadline:int)->int {
 }
 tool_main :: ()->int #export_c #effects(all) {
  args:[1]Args;if !args_load(args[..]) || args_count(args[..])>2 {return 2;}
- if tool_os()!=TOOL_LINUX {tool_errln("incremental ASR is qualified for Linux CUDA only");return 2;}
+ mac:=tool_os()==TOOL_MAC;
+ if !mac && tool_os()!=TOOL_LINUX {tool_errln("incremental ASR is qualified for macOS Metal/NEON and Linux CUDA");return 2;}
  dir:=ifx args_count(args[..])>0 then args_at(args[..],0) else "psionic/build/incremental";
  sanitize:=args_count(args[..])==2 && args_at(args[..],1)=="--sanitize";if dir.count<1 || dir.count>512 {return 2;}
  p:[1]IabPaths;env:[4096]u8;coax:=proc_getenv("COAX",env[..]);if coax=="" {coax="coax/bin/coax";}
  out:[16777216]u8;deadline:=proc_now_ms()+840000;mk:=[3]string.["mkdir","-p",dir];if iab_run(mk[..],out[..],deadline)<0 {return 1;}
- runtime:=iab_path(p[..],dir,"incremental-runtime.c");header:=iab_path(p[..],dir,"incremental-runtime.h");cli:=iab_path(p[..],dir,"incremental-cli.c");clih:=iab_path(p[..],dir,"incremental-cli.h");cu:=iab_path(p[..],dir,"incremental.cu");cuh:=iab_path(p[..],dir,"incremental-cuda-source.h");
- a:=[7]string.[coax,"c","psionic/lib/incremental/runtime.coax",ifx sanitize then "--library" else "--release","--library","--header",header];n:=iab_run(a[..],out[..],deadline);if n<0 || !fs_write(runtime,cast(string)out[0..<n]) {return 1;}
- b:=[7]string.[coax,"c","psionic/examples/transcribe-incremental.coax",ifx sanitize then "--library" else "--release","--library","--header",clih];n=iab_run(b[..],out[..],deadline);if n<0 || !fs_write(cli,cast(string)out[0..<n]) {return 1;}
- c:=[4]string.[coax,"cuda","psionic/lib/incremental/kernels.coax","--release"];n=iab_run(c[..],out[..],deadline);if n<0 || !fs_write(cu,cast(string)out[0..<n]) {return 1;}
- xxd:=[5]string.["xxd","-i","-n","incremental_cuda_source",cu];n=iab_run(xxd[..],out[..],deadline);if n<0 || !fs_write(cuh,cast(string)out[0..<n]) {return 1;}
- objects:[3]string;units:=[3]string.[runtime,"psionic/platform/incremental-native.c","psionic/platform/cuda-host.c"];
- for i:0..<3 {
-  names:=[3]string.["incremental-runtime.o","incremental-native.o","cuda-host.o"];objects[i]=iab_path(p[..],dir,names[i]);
-  f:=[20]string.["cc","-std=c11","-O2","-g","-ffp-contract=off","-fno-fast-math","-fPIC","-I",dir,"-Ipsionic/platform","-c",units[i],"-o",objects[i],"-Wno-unused-function","-Wno-unused-variable", "-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer","-O1"];
-  if iab_run(f[0..<ifx sanitize then 20 else 16],out[..],deadline)<0 {return 1;}
- }
+ runtime:=iab_path(p[..],dir,"incremental-runtime.c");header:=iab_path(p[..],dir,"incremental-runtime.h");cli:=iab_path(p[..],dir,"incremental-cli.c");clih:=iab_path(p[..],dir,"incremental-cli.h");
+ a:=[9]string.[coax,"c","psionic/lib/incremental/runtime.coax","--pkg","coax=coax/lib",ifx sanitize then "--library" else "--release","--library","--header",header];n:=iab_run(a[..],out[..],deadline);if n<0 || !fs_write(runtime,cast(string)out[0..<n]) {return 1;}
+ b:=[9]string.[coax,"c","psionic/examples/transcribe-incremental.coax","--pkg","coax=coax/lib",ifx sanitize then "--library" else "--release","--library","--header",clih];n=iab_run(b[..],out[..],deadline);if n<0 || !fs_write(cli,cast(string)out[0..<n]) {return 1;}
+ objects:[3]string;
+ objects[0]=iab_path(p[..],dir,"incremental-runtime.o");
+ objects[1]=iab_path(p[..],dir,"incremental-native.o");
  archive:=iab_path(p[..],dir,"libpsionic-incremental.a");if fs_exists(archive) {removed:=fs_remove(archive);}
- ar:=[6]string.["ar","rcs",archive,objects[0],objects[1],objects[2]];if iab_run(ar[..],out[..],deadline)<0 {return 1;}
- so:=iab_path(p[..],dir,"libpsionic-incremental.so");link:=[11]string.["cc","-shared",objects[0],objects[1],objects[2],"-ldl","-lpthread","-lm","-o",so,"-fsanitize=address,undefined"];
- if iab_run(link[0..<ifx sanitize then 11 else 10],out[..],deadline)<0 {return 1;}
- bin:=iab_path(p[..],dir,"psionic-incremental");command:=[17]string.["cc","-std=c11","-O2","-I",dir,"-Ipsionic/platform",cli,"psionic/platform/incremental-cli.c",archive,"-ldl","-lpthread","-lm","-o",bin,"-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer"];
- if iab_run(command[0..<ifx sanitize then 17 else 14],out[..],deadline)<0 {return 1;}
+ bin:=iab_path(p[..],dir,"psionic-incremental");
+ if mac {
+  msl:=iab_path(p[..],dir,"incremental.metal");mslh:=iab_path(p[..],dir,"incremental-metal-source.h");
+  c:=[6]string.[coax,"metal-compute","psionic/lib/incremental/kernels.coax","--pkg","coax=coax/lib","--release"];n=iab_run(c[..],out[..],deadline);if n<0 || !fs_write(msl,cast(string)out[0..<n]) {return 1;}
+  xxd:=[5]string.["xxd","-i","-n","incremental_metal_source",msl];n=iab_run(xxd[..],out[..],deadline);if n<0 || !fs_write(mslh,cast(string)out[0..<n]) {return 1;}
+  objects[2]=iab_path(p[..],dir,"metal-host.o");
+  units:=[2]string.[runtime,"psionic/platform/incremental-native.c"];
+  for i:0..<2 {
+   f:=[22]string.["cc","-std=c11","-O2","-g","-ffp-contract=off","-fno-fast-math","-fPIC","-DPSIONIC_INCREMENTAL_METAL","-I",dir,"-Ipsionic/platform","-c",units[i],"-o",objects[i],"-Wno-unused-function","-Wno-unused-variable","-Wno-unknown-pragmas","-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer","-O1"];
+   if iab_run(f[0..<ifx sanitize then 22 else 18],out[..],deadline)<0 {return 1;}
+  }
+  hm:=[13]string.["cc","-fobjc-arc","-mmacosx-version-min=15.0","-O2","-g","-fPIC","-c","psionic/platform/metal-host.m","-o",objects[2],"-Wno-unused-function","-fsanitize=address,undefined","-O1"];
+  if iab_run(hm[0..<ifx sanitize then 13 else 11],out[..],deadline)<0 {return 1;}
+  ar:=[6]string.["ar","rcs",archive,objects[0],objects[1],objects[2]];if iab_run(ar[..],out[..],deadline)<0 {return 1;}
+  dylib:=iab_path(p[..],dir,"libpsionic-incremental.dylib");
+  link:=[14]string.["cc","-dynamiclib",objects[0],objects[1],objects[2],"-framework","Metal","-framework","Foundation","-lpthread","-lm","-o",dylib,"-fsanitize=address,undefined"];
+  if iab_run(link[0..<ifx sanitize then 14 else 13],out[..],deadline)<0 {return 1;}
+  command:=[21]string.["cc","-std=c11","-O2","-I",dir,"-Ipsionic/platform","-Wno-unknown-pragmas",cli,"psionic/platform/incremental-cli.c",archive,"-framework","Metal","-framework","Foundation","-lpthread","-lm","-o",bin,"-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer"];
+  if iab_run(command[0..<ifx sanitize then 21 else 18],out[..],deadline)<0 {return 1;}
+ }else {
+  cu:=iab_path(p[..],dir,"incremental.cu");cuh:=iab_path(p[..],dir,"incremental-cuda-source.h");
+  c:=[6]string.[coax,"cuda","psionic/lib/incremental/kernels.coax","--pkg","coax=coax/lib","--release"];n=iab_run(c[..],out[..],deadline);if n<0 || !fs_write(cu,cast(string)out[0..<n]) {return 1;}
+  xxd:=[5]string.["xxd","-i","-n","incremental_cuda_source",cu];n=iab_run(xxd[..],out[..],deadline);if n<0 || !fs_write(cuh,cast(string)out[0..<n]) {return 1;}
+  objects[2]=iab_path(p[..],dir,"cuda-host.o");
+  units:=[3]string.[runtime,"psionic/platform/incremental-native.c","psionic/platform/cuda-host.c"];
+  for i:0..<3 {
+   f:=[22]string.["cc","-std=c11","-O2","-g","-ffp-contract=off","-fno-fast-math","-fPIC","-DPSIONIC_INCREMENTAL_CUDA","-I",dir,"-Ipsionic/platform","-c",units[i],"-o",objects[i],"-Wno-unused-function","-Wno-unused-variable","-Wno-unknown-pragmas","-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer","-O1"];
+   if iab_run(f[0..<ifx sanitize then 22 else 18],out[..],deadline)<0 {return 1;}
+  }
+  ar:=[6]string.["ar","rcs",archive,objects[0],objects[1],objects[2]];if iab_run(ar[..],out[..],deadline)<0 {return 1;}
+  so:=iab_path(p[..],dir,"libpsionic-incremental.so");link:=[11]string.["cc","-shared",objects[0],objects[1],objects[2],"-ldl","-lpthread","-lm","-o",so,"-fsanitize=address,undefined"];
+  if iab_run(link[0..<ifx sanitize then 11 else 10],out[..],deadline)<0 {return 1;}
+  command:=[18]string.["cc","-std=c11","-O2","-I",dir,"-Ipsionic/platform","-Wno-unknown-pragmas",cli,"psionic/platform/incremental-cli.c",archive,"-ldl","-lpthread","-lm","-o",bin,"-fsanitize=address,undefined","-fno-sanitize-recover=all","-fno-omit-frame-pointer"];
+  if iab_run(command[0..<ifx sanitize then 18 else 15],out[..],deadline)<0 {return 1;}
+ }
  print("%\n",bin);return 0;
 }

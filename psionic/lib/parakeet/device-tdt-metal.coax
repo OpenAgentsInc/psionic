@@ -1,0 +1,607 @@
+// Parakeet .pq8 FastConformer + GPU TDT decoder kernels for Apple Metal
+// (`coax metal-compute`), with #ref_of scalar twins and C/VM test semantics.
+// Loads device.coax so one compiled Metal library serves both F32 and .pq8
+// FastConformer encoders plus the GPU TDT prediction/joint/pick decoder.
+#load "device.coax";
+
+PKM_ROWS_PER :: 4;
+PKM_THREADS :: 128;
+PKM_PICK_THREADS :: 256;
+
+pkm_linear_items :: (rows: int, n_out: int) -> int {
+    return ((rows + 63) / 64) * ((n_out + 31) / 32);
+}
+
+pkm_rows_items :: (rows: int) -> int {
+    return (rows + PKM_ROWS_PER - 1) / PKM_ROWS_PER;
+}
+
+pkm_silu :: (v: f32) -> f32 {
+    return v / (1.0f32 + wd_expf(-v));
+}
+
+pkm_sigmoid :: (x: f32) -> f32 {
+    if x >= 20.0f32 { return 1.0f32; }
+    if x <= -20.0f32 { return 0.0f32; }
+    return 1.0f32 / (1.0f32 + wd_expf(-x));
+}
+
+pkm_tanh :: (x: f32) -> f32 {
+    if x >= 10.0f32 { return 1.0f32; }
+    if x <= -10.0f32 { return -1.0f32; }
+    ax := ifx x < 0.0f32 then -x else x;
+    e := wd_expf(-2.0f32 * ax);
+    t := (1.0f32 - e) / (1.0f32 + e);
+    return ifx x < 0.0f32 then -t else t;
+}
+
+pkm_finite :: (v: f32) -> bool {
+    return v >= -3.4e38f32 && v <= 3.4e38f32;
+}
+
+pkm_linear_q8_ref :: (
+    item: int, rows: int, n_in: int, n_out: int, act: int, bias: int,
+    x: [] f32, w_codes: [] u32, w_scales: [] u16, b: [] f32, y: [] f32
+) #effects(reads, writes, traps) {
+    tiles := (n_out + 31) / 32;
+    r0 := (item / tiles) * 64;
+    o0 := (item % tiles) * 32;
+    row_blk := n_in / 32;
+    for dr: 0..<64 {
+        r := r0 + dr;
+        if r < rows {
+            for dc: 0..<32 {
+                c := o0 + dc;
+                if c < n_out {
+                    sum: f64 = ifx bias == 1 then f64(b[c]) else 0.0;
+                    for sb: 0..<row_blk {
+                        blk := c * row_blk + sb;
+                        sc := f64(am_f16(cast(u32)w_scales[blk]));
+                        for g: 0..<8 {
+                            pk := w_codes[blk * 8 + g];
+                            k := sb * 32 + g * 4;
+                            sum += f64(x[r * n_in + k])     * (f64(cast,trunc(s8)pk) * sc);
+                            sum += f64(x[r * n_in + k + 1]) * (f64(cast,trunc(s8)(pk >> 8)) * sc);
+                            sum += f64(x[r * n_in + k + 2]) * (f64(cast,trunc(s8)(pk >> 16)) * sc);
+                            sum += f64(x[r * n_in + k + 3]) * (f64(cast,trunc(s8)(pk >> 24)) * sc);
+                        }
+                    }
+                    v := f32(sum);
+                    if act == 1 { v = pkm_silu(v); }
+                    if act == 2 { y[r * n_out + c] += v; } else { y[r * n_out + c] = v; }
+                }
+            }
+        }
+    }
+}
+
+// 64x32x32 Apple simdgroup MMA over block-32 symmetric INT8 + FP16 scale (.pq8).
+// n_in is a multiple of 32; w_codes holds 8 packed u32s per 32-weight block and
+// w_scales holds 1 IEEE-754 binary16 scale per 32-weight block.
+// act: 0 = none, 1 = SiLU, 2 = residual add into y.
+pkm_linear_q8 :: (
+    item: int, rows: int, n_in: int, n_out: int, act: int, bias: int,
+    x: [] f32, w_codes: [] u32, w_scales: [] u16, b: [] f32, y: [] f32
+) #export_c #effects(all) #ref_of(pkm_linear_q8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
+    tiles := (n_out + 31) / 32;
+    r0 := (item / tiles) * 64;
+    o0 := (item % tiles) * 32;
+    row_blk := n_in / 32;
+    a: [2048] f32 = ---;
+    bt: [1024] f32 = ---;
+    acc: [2048] f32;
+    for s: 0..<row_blk {
+        k0 := s * 32;
+        for thread: 0..<WD_THREADS {
+            for i: 0..<16 {
+                e := thread + WD_THREADS * i;
+                r := e / 32;
+                q := e % 32;
+                v: f32 = 0.0f32;
+                if r0 + r < rows && k0 + q < n_in {
+                    xr := x[(r0 + r) * n_in ..< (r0 + r) * n_in + n_in];
+                    v = xr[k0 + q];
+                }
+                a[thread + WD_THREADS * i] = v;
+            }
+            for i: 0..<8 {
+                e := thread + WD_THREADS * i;
+                c := e / 32;
+                q := e % 32;
+                v: f32 = 0.0f32;
+                if o0 + c < n_out {
+                    blk := (o0 + c) * row_blk + s;
+                    pk := w_codes[blk * 8 + (q / 4)];
+                    sh := cast(u32)((q % 4) * 8);
+                    v = f32(cast,trunc(s8)(pk >> sh)) * am_f16(cast(u32)w_scales[blk]);
+                }
+                bt[thread + WD_THREADS * i] = v;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+    am_sg_spill_64x32(acc[..], a[..]);
+    for thread: 0..<WD_THREADS {
+        for i: 0..<16 {
+            e := thread + WD_THREADS * i;
+            r := e / 32;
+            c := e % 32;
+            if r0 + r < rows && o0 + c < n_out {
+                v := a[e];
+                if bias == 1 { v += b[o0 + c]; }
+                if act == 1 { v = pkm_silu(v); }
+                if act == 2 {
+                    y[(r0 + r) * n_out + o0 + c] += v;
+                } else {
+                    y[(r0 + r) * n_out + o0 + c] = v;
+                }
+            }
+        }
+    }
+}
+
+// 128-thread group online relative-position attention for FastConformer (.pq8):
+// replaces 1-thread-per-(head,query) pkd_attend with 128-way parallel key scoring
+// and 128-way coalesced value accumulation across arbitrary sequence length n.
+pkm_attend_g :: (
+    item: int, n: int, d: int, heads: int, u: int, vbias: int,
+    q: [] f32, k: [] f32, v: [] f32, p: [] f32, w: [] f32, out: [] f32
+) #export_c #effects(all) #ref_of(pkd_attend_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
+    hd := d / heads;
+    h := item / n;
+    i := item % n;
+    at := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    qu: [128] f32 = ---;
+    qv: [128] f32 = ---;
+    s: [128] f32 = ---;
+    out_acc: [128] f32;
+    qi := q[i * d + at ..< i * d + at + hd];
+    wu := w[u + at ..< u + at + hd];
+    wv := w[vbias + at ..< vbias + at + hd];
+    oi := out[i * d + at ..< i * d + at + hd];
+    for thread: 0..<128 {
+        if thread < hd {
+            qc := qi[thread];
+            qu[thread] = (qc + wu[thread]) * scale;
+            qv[thread] = (qc + wv[thread]) * scale;
+        }
+    }
+    best: f32 = -3.0e38f32;
+    sum: f32 = 0.0f32;
+    for ch: 0..<(n + 127) / 128 {
+        j0 := ch * 128;
+        for thread: 0..<128 {
+            sc: f32 = -3.0e38f32;
+            j := j0 + thread;
+            if j < n {
+                rel := n - 1 - i + j;
+                kj := k[j * d + at ..< j * d + at + hd];
+                pr := p[rel * d + at ..< rel * d + at + hd];
+                sc = 0.0f32;
+                for m: 0..<hd { sc += qu[m] * kj[m] + qv[m] * pr[m]; }
+            }
+            s[thread] = sc;
+        }
+        c_best := best;
+        for jj: 0..<128 { if j0 + jj < n && s[jj] > c_best { c_best = s[jj]; } }
+        factor := ifx best > -2.0e38f32 then wd_expf(best - c_best) else 0.0f32;
+        best = c_best;
+        for thread: 0..<128 {
+            prb: f32 = 0.0f32;
+            if j0 + thread < n { prb = wd_expf(s[thread] - best); }
+            s[thread] = prb;
+        }
+        c_sum: f32 = 0.0f32;
+        for jj: 0..<128 { if j0 + jj < n { c_sum += s[jj]; } }
+        sum = sum * factor + c_sum;
+        for thread: 0..<128 {
+            if thread < hd {
+                a := out_acc[thread] * factor;
+                for jj: 0..<128 {
+                    if j0 + jj < n { a += s[jj] * v[(j0 + jj) * d + at + thread]; }
+                }
+                out_acc[thread] = a;
+            }
+        }
+    }
+    inv := 1.0f32 / sum;
+    for thread: 0..<128 {
+        if thread < hd { oi[thread] = out_acc[thread] * inv; }
+    }
+}
+
+pkm_rows_ref :: (
+    item: int, rows: int, cols: int, second: int,
+    w: [] f32, b: [] f32, x: [] f32, h: [] f32, y: [] f32
+) #effects(reads, writes, traps) {
+    for dr: 0..<PKM_ROWS_PER {
+        r := item * PKM_ROWS_PER + dr;
+        if r < rows {
+            acc: f64 = f64(b[r]);
+            if second == 1 { acc += f64(b[rows + r]); }
+            for k: 0..<cols { acc += f64(w[r * cols + k]) * f64(x[k]); }
+            if second == 1 {
+                for k: 0..<cols { acc += f64(w[(rows + r) * cols + k]) * f64(h[k]); }
+            }
+            y[r] = f32(acc);
+        }
+    }
+}
+
+pkm_rows :: (
+    item: int, rows: int, cols: int, second: int,
+    w: [] f32, b: [] f32, x: [] f32, h: [] f32, y: [] f32
+) #export_c #effects(all) #ref_of(pkm_rows_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
+    part: [128] f32;
+    for thread: 0..<PKM_THREADS {
+        r := item * PKM_ROWS_PER + thread / 32;
+        lane := thread % 32;
+        v: f32 = 0.0f32;
+        if r < rows {
+            for k0: 0..<(cols + 31) / 32 {
+                k := lane + 32 * k0;
+                if k < cols { v += w[r * cols + k] * x[k]; }
+            }
+            if second == 1 {
+                for k0: 0..<(cols + 31) / 32 {
+                    k := lane + 32 * k0;
+                    if k < cols { v += w[(rows + r) * cols + k] * h[k]; }
+                }
+            }
+        }
+        part[thread] = v;
+    }
+    for thread: 0..<PKM_THREADS {
+        r := item * PKM_ROWS_PER + thread / 32;
+        if thread % 32 == 0 && r < rows {
+            v := b[r];
+            if second == 1 { v += b[rows + r]; }
+            for j: 0..<32 { v += part[thread + j]; }
+            y[r] = v;
+        }
+    }
+}
+
+pkm_rows_q8_ref :: (
+    item: int, rows: int, cols: int, second: int,
+    w_codes: [] u32, w_scales: [] u16, b: [] f32, x: [] f32, h: [] f32, y: [] f32
+) #effects(reads, writes, traps) {
+    cols_blk := cols / 32;
+    for dr: 0..<PKM_ROWS_PER {
+        r := item * PKM_ROWS_PER + dr;
+        if r < rows {
+            acc: f64 = f64(b[r]);
+            if second == 1 { acc += f64(b[rows + r]); }
+            for sb: 0..<cols_blk {
+                blk := r * cols_blk + sb;
+                sc := f64(am_f16(cast(u32)w_scales[blk]));
+                for g: 0..<8 {
+                    pk := w_codes[blk * 8 + g];
+                    k := sb * 32 + g * 4;
+                    acc += f64(x[k])     * (f64(cast,trunc(s8)pk) * sc);
+                    acc += f64(x[k + 1]) * (f64(cast,trunc(s8)(pk >> 8)) * sc);
+                    acc += f64(x[k + 2]) * (f64(cast,trunc(s8)(pk >> 16)) * sc);
+                    acc += f64(x[k + 3]) * (f64(cast,trunc(s8)(pk >> 24)) * sc);
+                }
+            }
+            if second == 1 {
+                for sb: 0..<cols_blk {
+                    blk2 := (rows + r) * cols_blk + sb;
+                    sc2 := f64(am_f16(cast(u32)w_scales[blk2]));
+                    for g: 0..<8 {
+                        pk2 := w_codes[blk2 * 8 + g];
+                        k := sb * 32 + g * 4;
+                        acc += f64(h[k])     * (f64(cast,trunc(s8)pk2) * sc2);
+                        acc += f64(h[k + 1]) * (f64(cast,trunc(s8)(pk2 >> 8)) * sc2);
+                        acc += f64(h[k + 2]) * (f64(cast,trunc(s8)(pk2 >> 16)) * sc2);
+                        acc += f64(h[k + 3]) * (f64(cast,trunc(s8)(pk2 >> 24)) * sc2);
+                    }
+                }
+            }
+            y[r] = f32(acc);
+        }
+    }
+}
+
+pkm_rows_q8 :: (
+    item: int, rows: int, cols: int, second: int,
+    w_codes: [] u32, w_scales: [] u16, b: [] f32, x: [] f32, h: [] f32, y: [] f32
+) #export_c #effects(all) #ref_of(pkm_rows_q8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
+    part: [128] f32;
+    cols_blk := cols / 32;
+    cols_u32 := cols / 4;
+    for thread: 0..<PKM_THREADS {
+        r := item * PKM_ROWS_PER + thread / 32;
+        lane := thread % 32;
+        v: f32 = 0.0f32;
+        if r < rows {
+            for u: 0..<(cols_u32 + 31) / 32 {
+                wu := lane + 32 * u;
+                if wu < cols_u32 {
+                    k := wu * 4;
+                    blk := r * cols_blk + (wu / 8);
+                    sc := am_f16(cast(u32)w_scales[blk]);
+                    pk := w_codes[r * cols_u32 + wu];
+                    d4 := f32(cast,trunc(s8)pk) * x[k]
+                        + f32(cast,trunc(s8)(pk >> 8)) * x[k + 1]
+                        + f32(cast,trunc(s8)(pk >> 16)) * x[k + 2]
+                        + f32(cast,trunc(s8)(pk >> 24)) * x[k + 3];
+                    v += d4 * sc;
+                    if second == 1 {
+                        blk2 := (rows + r) * cols_blk + (wu / 8);
+                        sc2 := am_f16(cast(u32)w_scales[blk2]);
+                        pk2 := w_codes[(rows + r) * cols_u32 + wu];
+                        d4h := f32(cast,trunc(s8)pk2) * h[k]
+                            + f32(cast,trunc(s8)(pk2 >> 8)) * h[k + 1]
+                            + f32(cast,trunc(s8)(pk2 >> 16)) * h[k + 2]
+                            + f32(cast,trunc(s8)(pk2 >> 24)) * h[k + 3];
+                        v += d4h * sc2;
+                    }
+                }
+            }
+        }
+        part[thread] = v;
+    }
+    for thread: 0..<PKM_THREADS {
+        r := item * PKM_ROWS_PER + thread / 32;
+        if thread % 32 == 0 && r < rows {
+            v := b[r];
+            if second == 1 { v += b[rows + r]; }
+            for j: 0..<32 { v += part[thread + j]; }
+            y[r] = v;
+        }
+    }
+}
+
+pkm_embed_q8_ref :: (
+    item: int, token: int, vocab: int, pred_dim: int,
+    w_codes: [] u32, w_scales: [] u16, x: [] f32
+) #effects(reads, writes, traps) {
+    if token == vocab {
+        x[item] = 0.0f32;
+    } else {
+        row_blk := pred_dim / 32;
+        blk := token * row_blk + (item / 32);
+        pk := w_codes[blk * 8 + ((item % 32) / 4)];
+        sh := cast(u32)((item % 4) * 8);
+        x[item] = f32(cast,trunc(s8)(pk >> sh)) * am_f16(cast(u32)w_scales[blk]);
+    }
+}
+
+pkm_embed_q8 :: (
+    item: int, token: int, vocab: int, pred_dim: int,
+    w_codes: [] u32, w_scales: [] u16, x: [] f32
+) #export_c #effects(all) #ref_of(pkm_embed_q8_ref, ulp = 0) {
+    if token == vocab {
+        x[item] = 0.0f32;
+    } else {
+        row_blk := pred_dim / 32;
+        blk := token * row_blk + (item / 32);
+        pk := w_codes[blk * 8 + ((item % 32) / 4)];
+        sh := cast(u32)((item % 4) * 8);
+        x[item] = f32(cast,trunc(s8)(pk >> sh)) * am_f16(cast(u32)w_scales[blk]);
+    }
+}
+
+pkm_joint_input_ref :: (item: int, e: [] f32, d: [] f32, z: [] f32) #effects(reads, writes, traps) {
+    v := e[item] + d[item];
+    z[item] = ifx v > 0.0f32 then v else 0.0f32;
+}
+
+pkm_joint_input :: (item: int, e: [] f32, d: [] f32, z: [] f32) #export_c #effects(all) #ref_of(pkm_joint_input_ref, ulp = 1, abs_tol = 1e-6, rel_tol = 1e-6) {
+    v := e[item] + d[item];
+    z[item] = ifx v > 0.0f32 then v else 0.0f32;
+}
+
+pkm_cell_ref :: (item: int, n: int, gates: [] f32, c: [] f32, h: [] f32, x: [] f32) #effects(reads, writes, traps) {
+    j := item;
+    ig := 1.0 / (1.0 + exp(-f64(gates[j])));
+    fg := 1.0 / (1.0 + exp(-f64(gates[n + j])));
+    gg_x := f64(gates[2 * n + j]);
+    gg := ifx gg_x > 20.0 then 1.0 else (ifx gg_x < -20.0 then -1.0 else ((exp(2.0 * gg_x) - 1.0) / (exp(2.0 * gg_x) + 1.0)));
+    og := 1.0 / (1.0 + exp(-f64(gates[3 * n + j])));
+    cn := f32(fg * f64(c[j]) + ig * gg);
+    c[j] = cn;
+    cn_d := f64(cn);
+    tc := ifx cn_d > 20.0 then 1.0 else (ifx cn_d < -20.0 then -1.0 else ((exp(2.0 * cn_d) - 1.0) / (exp(2.0 * cn_d) + 1.0)));
+    hn := f32(og * tc);
+    h[j] = hn;
+    x[j] = hn;
+}
+
+pkm_cell :: (item: int, n: int, gates: [] f32, c: [] f32, h: [] f32, x: [] f32) #export_c #effects(all) #ref_of(pkm_cell_ref, ulp = 16, abs_tol = 1e-5, rel_tol = 1e-5) {
+    j := item;
+    ig := pkm_sigmoid(gates[j]);
+    fg := pkm_sigmoid(gates[n + j]);
+    gg := pkm_tanh(gates[2 * n + j]);
+    og := pkm_sigmoid(gates[3 * n + j]);
+    cn := fg * c[j] + ig * gg;
+    c[j] = cn;
+    hn := og * pkm_tanh(cn);
+    h[j] = hn;
+    x[j] = hn;
+}
+
+pkm_zero_ref :: (item: int, x: [] f32) #effects(reads, writes, traps) { x[item] = 0.0f32; }
+pkm_zero :: (item: int, x: [] f32) #export_c #effects(all) #ref_of(pkm_zero_ref, ulp = 0) { x[item] = 0.0f32; }
+
+pkm_pick_ref :: (item: int, vocab: int, outputs: int, logits: [] f32, pick: [] f32) #effects(reads, writes, traps) {
+    _ = item;
+    wrong: s32 = 0;
+    best: f32 = 0.0f32;
+    at: s32 = -1;
+    for k: 0..<outputs {
+        v := logits[k];
+        if !pkm_finite(v) { wrong = 1; }
+        else if k <= vocab && (at < 0 || v > best) { best = v; at = cast(s32)k; }
+    }
+    d := vocab + 1;
+    for k: vocab + 2..<outputs {
+        if logits[k] > logits[d] { d = k; }
+    }
+    pick[0] = f32(at);
+    pick[1] = f32(d - vocab - 1);
+    pick[2] = f32(wrong);
+}
+
+pkm_pick :: (item: int, vocab: int, outputs: int, logits: [] f32, pick: [] f32) #export_c #effects(all) #ref_of(pkm_pick_ref, ulp = 0) {
+    bv: [256] f32;
+    bi: [256] s32;
+    bad: [256] s32;
+    for thread: 0..<PKM_PICK_THREADS {
+        best: f32 = 0.0f32;
+        at: s32 = -1;
+        wrong: s32 = 0;
+        for k0: 0..<(outputs + PKM_PICK_THREADS - 1) / PKM_PICK_THREADS {
+            k := thread + PKM_PICK_THREADS * k0;
+            if k < outputs {
+                v := logits[k];
+                if !pkm_finite(v) { wrong = 1; }
+                else if k <= vocab && (at < 0 || v > best) { best = v; at = cast(s32)k; }
+            }
+        }
+        bv[thread] = best;
+        bi[thread] = at;
+        bad[thread] = wrong;
+    }
+    for thread: 0..<PKM_PICK_THREADS {
+        if thread == 0 {
+            best: f32 = 0.0f32;
+            at: s32 = -1;
+            wrong: s32 = 0;
+            for i: 0..<PKM_PICK_THREADS {
+                if bad[i] != 0 { wrong = 1; }
+                if bi[i] >= 0 && (at < 0 || bv[i] > best || (bv[i] == best && bi[i] < at)) {
+                    best = bv[i];
+                    at = bi[i];
+                }
+            }
+            d := vocab + 1;
+            for k: vocab + 2..<outputs {
+                if logits[k] > logits[d] { d = k; }
+            }
+            pick[0] = f32(at);
+            pick[1] = f32(d - vocab - 1);
+            pick[2] = f32(wrong);
+        }
+    }
+}
+
+#test "Metal .pq8 MMA linear, dense rows, embedding, LSTM cell, and TDT pick match #ref_of twins and preserve canaries" #steps 300000000 {
+    // 1. pkm_linear_q8 across ragged rows (5, 65) x 64 inputs (2 blocks) x 37 outputs (2 tiles).
+    ni := 64;
+    no := 37;
+    w_u32: [37 * 2 * 8] u32;
+    w_f16: [37 * 2] u16;
+    b: [37] f32;
+    for c: 0..<no {
+        b[c] = f32((c % 7) - 3) * 0.125f32;
+        w_f16[c * 2] = 0x3800;     // 0.5
+        w_f16[c * 2 + 1] = 0x3400; // 0.25
+        for g: 0..<16 {
+            c0 := cast(u32)cast,trunc(u8)cast,trunc(s8)(((c * 13 + g * 4 + 0) % 25) - 12);
+            c1 := cast(u32)cast,trunc(u8)cast,trunc(s8)(((c * 13 + g * 4 + 1) % 25) - 12);
+            c2 := cast(u32)cast,trunc(u8)cast,trunc(s8)(((c * 13 + g * 4 + 2) % 25) - 12);
+            c3 := cast(u32)cast,trunc(u8)cast,trunc(s8)(((c * 13 + g * 4 + 3) % 25) - 12);
+            w_u32[c * 16 + g] = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        }
+    }
+    x: [65 * 64] f32;
+    for i: 0..<65 * 64 { x[i] = rt_adv_f32(501, i) * 0.25f32; }
+    for rows: [2] int.[5, 65] {
+        pad: [65 * 37 + 16] f32;
+        rt_canary_fill_f32(pad[..]);
+        for itm: 0..<pkm_linear_items(rows, no) {
+            pkm_linear_q8(itm, rows, ni, no, 0, 1, x[0..<rows * ni], w_u32[..], w_f16[..], b[..], pad[8..<8 + rows * no]);
+        }
+        #assert rt_canary_check_f32(pad[..], 8, rows * no) == -1;
+    }
+
+    // 2. pkm_rows_q8 (single and fused LSTM second==1) + pkm_rows (F32).
+    r_rows := 7;
+    w2_u32: [14 * 2 * 8] u32;
+    w2_f16: [14 * 2] u16;
+    w2_f32: [14 * 64] f32;
+    b2: [14] f32;
+    h: [64] f32;
+    for i: 0..<64 { h[i] = rt_adv_f32(503, i) * 0.25f32; }
+    for r: 0..<14 {
+        b2[r] = f32((r % 5) - 2) * 0.25f32;
+        w2_f16[r * 2] = 0x3800;
+        w2_f16[r * 2 + 1] = 0x3800;
+        for g: 0..<16 {
+            w2_u32[r * 16 + g] = w_u32[r * 16 + g];
+            for l: 0..<4 {
+                sh := cast(u32)(8 * l);
+                w2_f32[r * 64 + g * 4 + l] = f32(cast,trunc(s8)(w2_u32[r * 16 + g] >> sh)) * 0.5f32;
+            }
+        }
+    }
+    ypad_q8: [23] f32;
+    ypad_f32: [23] f32;
+    rt_canary_fill_f32(ypad_q8[..]);
+    rt_canary_fill_f32(ypad_f32[..]);
+    for itm: 0..<pkm_rows_items(r_rows) {
+        pkm_rows_q8(itm, r_rows, ni, 1, w2_u32[..], w2_f16[..], b2[..], x[0..<ni], h[..], ypad_q8[8..<15]);
+        pkm_rows(itm, r_rows, ni, 1, w2_f32[..], b2[..], x[0..<ni], h[..], ypad_f32[8..<15]);
+    }
+    #assert rt_canary_check_f32(ypad_q8[..], 8, r_rows) == -1;
+    #assert rt_canary_check_f32(ypad_f32[..], 8, r_rows) == -1;
+    for r: 0..<r_rows {
+        #assert abs(f64(ypad_q8[8 + r]) - f64(ypad_f32[8 + r])) < 1e-4;
+    }
+
+    // 3. pkm_embed_q8: non-blank token vs blank token (zeroed).
+    emb_out: [64] f32;
+    for i: 0..<64 { pkm_embed_q8(i, 2, 10, 64, w2_u32[..], w2_f16[..], emb_out[..]); }
+    for i: 0..<64 { #assert emb_out[i] == w2_f32[2 * 64 + i]; }
+    for i: 0..<64 { pkm_embed_q8(i, 10, 10, 64, w2_u32[..], w2_f16[..], emb_out[..]); }
+    for i: 0..<64 { #assert emb_out[i] == 0.0f32; }
+
+    // 4. pkm_joint_input, pkm_cell, pkm_zero, pkm_pick.
+    je := [4] f32.[-1.0f32, 0.5f32, -0.25f32, 1.5f32];
+    jd := [4] f32.[0.5f32, 0.75f32, 0.25f32, -2.0f32];
+    jz: [4] f32;
+    for i: 0..<4 { pkm_joint_input(i, je[..], jd[..], jz[..]); }
+    #assert jz[0] == 0.0f32 && jz[1] == 1.25f32 && jz[2] == 0.0f32 && jz[3] == 0.0f32;
+
+    gates := [12] f32.[0.5f32, -1.0f32, 2.0f32, 0.25f32, 3.0f32, -0.5f32, 1.5f32, -2.0f32, 0.75f32, 1.0f32, -1.25f32, 0.1f32];
+    cs := [3] f32.[0.3f32, -0.2f32, 0.9f32];
+    hs: [3] f32;
+    xs: [3] f32;
+    for j: 0..<3 { pkm_cell(j, 3, gates[..], cs[..], hs[..], xs[..]); }
+    for j: 0..<3 { #assert hs[j] == xs[j]; }
+    for j: 0..<3 { pkm_zero(j, xs[..]); }
+    for j: 0..<3 { #assert xs[j] == 0.0f32; }
+
+    logits: [300] f32;
+    for i: 0..<300 { logits[i] = f32((i * 19) % 41) * 0.05f32 - 1.0f32; }
+    logits[17] = 9.0f32; logits[270] = 9.0f32; logits[297] = 4.0f32;
+    pick: [3] f32;
+    pkm_pick(0, 294, 300, logits[..], pick[..]);
+    #assert pick[0] == 17.0f32 && pick[1] == 2.0f32 && pick[2] == 0.0f32;
+    zz := logits[0] - logits[0];
+    logits[260] = zz / zz;
+    pkm_pick(0, 294, 300, logits[..], pick[..]);
+    #assert pick[2] == 1.0f32;
+
+    // 5. pkm_attend_g across single-chunk (n=7) and multi-chunk (n=135 > 128) lengths.
+    for an: [2] int.[7, 135] {
+        ad := 8; aheads := 2;
+        aq: [135 * 8] f32; ak: [135 * 8] f32; av: [135 * 8] f32; ap: [269 * 8] f32; aw: [16] f32;
+        for i: 0..<an * ad {
+            aq[i] = rt_adv_f32(701, i) * 0.5f32;
+            ak[i] = rt_adv_f32(703, i) * 0.5f32;
+            av[i] = rt_adv_f32(707, i) * 0.5f32;
+        }
+        for i: 0..<(2 * an - 1) * ad { ap[i] = rt_adv_f32(709, i) * 0.25f32; }
+        for i: 0..<2 * ad { aw[i] = rt_adv_f32(713, i) * 0.25f32; }
+        aout: [135 * 8 + 16] f32;
+        rt_canary_fill_f32(aout[..]);
+        for itm: 0..<an * aheads {
+            pkm_attend_g(itm, an, ad, aheads, 0, ad, aq[0..<an * ad], ak[0..<an * ad], av[0..<an * ad], ap[0..<(2 * an - 1) * ad], aw[..], aout[8..<8 + an * ad]);
+        }
+        #assert rt_canary_check_f32(aout[..], 8, an * ad) == -1;
+    }
+}

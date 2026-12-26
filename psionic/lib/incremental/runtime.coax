@@ -2,6 +2,7 @@
 #load "policy.coax";
 #load "front.coax";
 #load "schedule.coax";
+#load "pq8.coax";
 IasStream :: struct {gate:IasGate;front:[1]IasFront;features:[2048]f32;filled:int;chunks:int;tokens:[4096]int;positions:[4096]int;count:int;text:[8000]u8;text_n:int;}
 
 ias_text :: (pieces:[]string,tokens:[]int,out:[]u8)->int {
@@ -80,4 +81,149 @@ ias_stream_text :: (s:[]IasStream,epoch:u64,out:[]u8)->int #export_c #effects(al
 ias_feature_snapshot :: (s:[]IasStream,work:[]f32,out:[]f32)->int #export_c #effects(all) {
  if s.count!=1 || s[0].chunks<1 {return 0;}n:=ifx s[0].chunks==1 then 9 else 16;
  if work.count<IAS_FEATURES+n*128 || out.count<n*128 {return -1;}for i:0..<n*128 {out[i]=work[IAS_FEATURES+i];}return n;
+}
+
+// ---- causal 160 ms .pq8 schedule & stream runtime (psionic-nemotron-streaming-en-q8) ----
+ias_launch_q8 :: (rows:int,ni:int,no:int,bias:int,x:[]f32,blk_base:int,wf:[]f32,bt:int,y:[]f32)->bool #foreign #effects(all) #stack_bound(16384);
+ias_embed_q8 :: (token:int,pred_dim:int,blk_base:int,x:[]f32)->bool #foreign #effects(all) #stack_bound(16384);
+
+ias_pq8_ff :: (wf:[]f32,ng:int,nb:int,w1_blk:int,w2_blk:int,work:[]f32)->bool {
+ h:=work[IAS_H..<IAS_H+2048];n:=work[IAS_N..<IAS_N+2048];wide:=work[IAS_WIDE..<IAS_WIDE+8192];tmp:=work[IAS_TMP..<IAS_TMP+2048];
+ return ias_norm(2,1024,h,wf,ng,nb,n)
+  && ias_launch_q8(2,1024,4096,0,n,w1_blk,wf,0,wide)
+  && ias_silu(wide)
+  && ias_launch_q8(2,4096,1024,0,wide,w2_blk,wf,0,tmp)
+  && ias_add(tmp,h,0.5);
+}
+
+ias_pq8_device_prepare :: (wf:[]f32,work:[]f32,state:[]f32)->bool #export_c #effects(all) {
+ a3:=pq8_arch_of(PQ8_ARCH_NEMOTRON_STREAM_06B);c3:=pq8_counts(a3);
+ if wf.count!=c3.f32_count || work.count<IAS_WORK || state.count<IAS_STATE {return false;}
+ for r:0..<143 {for j:0..<512 {
+  frequency:=f32(1/pow(10000.0,f64(2*j)/1024));angle:=f32(71-r)*frequency;
+  work[IAS_POS+r*1024+2*j]=f32(sin(f64(angle)));work[IAS_POS+r*1024+2*j+1]=f32(cos(f64(angle)));
+ }}
+ if !ias_upload(work[IAS_POS..<IAS_POS+146432]) || !ias_zero(state) {return false;}
+ for layer:0..<24 {
+  base:=IAS_CACHE_BASE+layer*IAS_LAYER_STATE+151552;la:=ias_pq8_layer_at(layer);
+  if !ias_launch_q8(143,1024,1024,0,work[IAS_POS..<IAS_POS+146432],la.att_pos_blk,wf,0,state[base..<base+146432]) {return false;}
+ }
+ return true;
+}
+
+ias_pq8_encode :: (wf:[]f32,work:[]f32,state:[]f32,chunk:int)->bool #export_c #effects(all) {
+ first:=ifx chunk==0 then 1 else 0;frames:=ifx first==1 then 9 else 16;
+ h1:=(frames+first)/2;h2:=(h1+first)/2;h3:=(h2+first)/2;
+ a:=work[IAS_A..<IAS_A+200000];b:=work[IAS_B..<IAS_B+200000];x:=work[IAS_FEATURES..<IAS_FEATURES+frames*128];
+ sub:=ias_pq8_sub_at();
+ if !ias_upload(x) {return false;}
+ if !ias_launch(2,256*h1*65,frames,128,1,256,1,first,0,x,state[0..<128],wf[sub.conv0_w..<sub.conv0_w+2304],wf[sub.conv0_b..<sub.conv0_b+256],a,a) || !ias_launch(3,128,frames,128,0,0,0,0,0,x,state[0..<128],a,a,a,a) || !ias_relu(a[0..<256*h1*65]) {return false;}
+ if !ias_launch(2,256*h2*33,h1,65,256,256,256,first,0,a,state[128..<16768],wf[sub.dw1_w..<sub.dw1_w+2304],wf[sub.dw1_b..<sub.dw1_b+256],b,b) || !ias_launch(3,16640,h1,65,0,0,0,0,0,a,state[128..<16768],a,a,a,a) {return false;}
+ if !ias_launch(4,256*h2*33,h2,33,256,256,0,0,0,b,wf[sub.pw1_w..<sub.pw1_w+65536],wf[sub.pw1_b..<sub.pw1_b+256],a,a,a) || !ias_relu(a[0..<256*h2*33]) {return false;}
+ if !ias_launch(2,256*h3*17,h2,33,256,256,256,first,0,a,state[16768..<25216],wf[sub.dw2_w..<sub.dw2_w+2304],wf[sub.dw2_b..<sub.dw2_b+256],b,b) || !ias_launch(3,8448,h2,33,0,0,0,0,0,a,state[16768..<25216],a,a,a,a) {return false;}
+ if !ias_launch(4,256*h3*17,h3,17,256,256,0,0,0,b,wf[sub.pw2_w..<sub.pw2_w+65536],wf[sub.pw2_b..<sub.pw2_b+256],a,a,a) || !ias_relu(a[0..<256*h3*17]) {return false;}
+ gather:=work[IAS_GATHER..<IAS_GATHER+8704];h:=work[IAS_H..<IAS_H+2048];n:=work[IAS_N..<IAS_N+2048];tmp:=work[IAS_TMP..<IAS_TMP+2048];
+ if !ias_launch(5,8704,2,17,256,0,0,0,0,a,gather,gather,gather,gather,gather) || !ias_launch_q8(2,4352,1024,1,gather,sub.out_q8_blk,wf,sub.out_b,h) {return false;}
+ cached:=ifx chunk<35 then chunk*2 else 70;keys:=(cached+2)*1024;keep:=ifx cached<70 then cached+2 else 70;
+ for layer:0..<24 {
+  la:=ias_pq8_layer_at(layer);base:=IAS_CACHE_BASE+layer*IAS_LAYER_STATE;q:=work[IAS_Q..<IAS_Q+2048];k:=work[IAS_K..<IAS_K+keys];v:=work[IAS_V..<IAS_V+keys];
+  if !ias_pq8_ff(wf,la.ff1_norm_g,la.ff1_norm_b,la.ff1_w1_blk,la.ff1_w2_blk,work) || !ias_norm(2,1024,h,wf,la.att_norm_g,la.att_norm_b,n) {return false;}
+  if cached>0 {if !ias_copy(state[base..<base+cached*1024],k[0..<cached*1024]) || !ias_copy(state[base+71680..<base+71680+cached*1024],v[0..<cached*1024]) {return false;}}
+  if !ias_launch_q8(2,1024,1024,0,n,la.att_q_blk,wf,0,q) || !ias_launch_q8(2,1024,1024,0,n,la.att_k_blk,wf,0,k[cached*1024..<keys]) || !ias_launch_q8(2,1024,1024,0,n,la.att_v_blk,wf,0,v[cached*1024..<keys]) {return false;}
+  if !ias_launch(13,16,cached,1024,8,0,0,0,0,q,k,v,state[base+151552..<base+297984],wf[la.pos_bias_uv..<la.pos_bias_uv+2048],tmp) || !ias_launch_q8(2,1024,1024,0,tmp,la.att_o_blk,wf,0,n) || !ias_add(n,h,1) {return false;}
+  two:=work[IAS_TWO..<IAS_TWO+4096];glu:=work[IAS_GLU..<IAS_GLU+2048];history:=work[IAS_HISTORY..<IAS_HISTORY+10240];dw:=work[IAS_DW..<IAS_DW+2048];
+  if !ias_norm(2,1024,h,wf,la.conv_norm_g,la.conv_norm_b,n) || !ias_launch_q8(2,1024,2048,0,n,la.conv_pw1_blk,wf,0,two) || !ias_launch(6,2048,1024,0,0,0,0,0,0,two,glu,glu,glu,glu,glu) {return false;}
+  if !ias_copy(state[base+143360..<base+151552],history[0..<8192]) || !ias_copy(glu,history[8192..<10240]) || !ias_launch(7,2048,1024,0,0,0,0,0,0,history,wf[la.dw_w..<la.dw_w+9216],dw,dw,dw,dw) {return false;}
+  if !ias_norm(2,1024,dw,wf,la.conv_bn_g,la.conv_bn_b,n) || !ias_silu(n) || !ias_launch_q8(2,1024,1024,0,n,la.conv_pw2_blk,wf,0,tmp) || !ias_add(tmp,h,1) {return false;}
+  if !ias_pq8_ff(wf,la.ff2_norm_g,la.ff2_norm_b,la.ff2_w1_blk,la.ff2_w2_blk,work) || !ias_norm(2,1024,h,wf,la.out_norm_g,la.out_norm_b,n) || !ias_copy(n,h) {return false;}
+  start:=(cached+2-keep)*1024;
+  if !ias_copy(k[start..<keys],state[base..<base+keep*1024]) || !ias_copy(v[start..<keys],state[base+71680..<base+71680+keep*1024]) || !ias_copy(history[2048..<10240],state[base+143360..<base+151552]) {return false;}
+ }
+ dec:=ias_pq8_dec_at();
+ return ias_launch_q8(2,1024,640,1,h,dec.enc_w_blk,wf,dec.enc_b,work[IAS_PROJ..<IAS_PROJ+1280]);
+}
+
+ias_pq8_predict :: (wf:[]f32,work:[]f32,state:[]f32,token:int)->bool {
+ dec:=ias_pq8_dec_at();x:=work[IAS_DX..<IAS_DX+640];g1:=work[IAS_G1..<IAS_G1+2560];g2:=work[IAS_G2..<IAS_G2+2560];
+ if !ias_embed_q8(token,640,dec.embed_blk,x) {return false;}
+ h0:=state[IAS_DEC_STATE..<IAS_DEC_STATE+640];c0:=state[IAS_DEC_STATE+640..<IAS_DEC_STATE+1280];
+ if !ias_launch_q8(1,640,2560,1,x,dec.lstm0_w_ih_blk,wf,dec.lstm0_b_ih,g1) || !ias_launch_q8(1,640,2560,1,h0,dec.lstm0_w_hh_blk,wf,dec.lstm0_b_hh,g2) || !ias_add(g2,g1,1) || !ias_launch(14,640,640,0,0,0,0,0,0,g1,c0,h0,h0,h0,h0) || !ias_copy(h0,x) {return false;}
+ h1:=state[IAS_DEC_STATE+1280..<IAS_DEC_STATE+1920];c1:=state[IAS_DEC_STATE+1920..<IAS_DEC_STATE+2560];
+ if !ias_launch_q8(1,640,2560,1,x,dec.lstm1_w_ih_blk,wf,dec.lstm1_b_ih,g1) || !ias_launch_q8(1,640,2560,1,h1,dec.lstm1_w_hh_blk,wf,dec.lstm1_b_hh,g2) || !ias_add(g2,g1,1) || !ias_launch(14,640,640,0,0,0,0,0,0,g1,c1,h1,h1,h1,h1) || !ias_copy(h1,x) {return false;}
+ return ias_launch_q8(1,640,640,1,x,dec.pred_w_blk,wf,dec.pred_b,state[IAS_DEC_STATE+2560..<IAS_DEC_STATE+3200]);
+}
+
+ias_pq8_decode_chunk :: (wf:[]f32,work:[]f32,state:[]f32,chunk:int,tokens:[]int,positions:[]int)->int #export_c #effects(all) {
+ dec:=ias_pq8_dec_at();
+ if chunk==0 {if !ias_pq8_predict(wf,work,state,1024) {return -1;}}
+ count:=0;logits:[1025]f32;
+ for t:0..<2 {for step:0..<10 {
+  joint:=work[IAS_JOINT..<IAS_JOINT+640];pred:=state[IAS_DEC_STATE+2560..<IAS_DEC_STATE+3200];output:=work[IAS_LOGITS..<IAS_LOGITS+1025];
+  if !ias_copy(work[IAS_PROJ+t*640..<IAS_PROJ+(t+1)*640],joint) || !ias_add(pred,joint,1) || !ias_relu(joint) || !ias_launch_q8(1,640,1025,1,joint,dec.head_w_blk,wf,dec.head_b,output) || !ias_read(output,logits[..]) {return -1;}
+  pick:=0;for i:0..<1025 {if (f32_bits(logits[i])&0x7f800000)==0x7f800000 {return -1;}if logits[i]>logits[pick] {pick=i;}}
+  if pick==1024 {break;}if count>=tokens.count || count>=positions.count {return -1;}
+  tokens[count]=pick;positions[count]=chunk*2+t;count+=1;
+  if !ias_pq8_predict(wf,work,state,pick) {return -1;}
+ }}
+ return count;
+}
+
+ias_pq8_stream_chunk :: (s:[]IasStream,wf:[]f32,work:[]f32,state:[]f32)->bool {
+ need:=ifx s[0].chunks==0 then 9 else 16;
+ for i:0..<need*128 {work[IAS_FEATURES+i]=s[0].features[i];}
+ if !ias_pq8_encode(wf,work,state,s[0].chunks) {return false;}
+ n:=ias_pq8_decode_chunk(wf,work,state,s[0].chunks,s[0].tokens[s[0].count..<4096],s[0].positions[s[0].count..<4096]);
+ if n<0 {return false;}s[0].count+=n;s[0].filled=0;s[0].chunks+=1;return true;
+}
+
+ias_pq8_stream_frames :: (s:[]IasStream,final:bool,wf:[]f32,work:[]f32,state:[]f32,bank:[]f64,window:[]f64)->bool {
+ while ias_front_ready(s[0].front[..],final) {
+  at:=s[0].filled*128;ias_front_frame(s[0].front[..],bank,window,s[0].features[at..<at+128]);s[0].filled+=1;
+  if s[0].filled==(ifx s[0].chunks==0 then 9 else 16) {if !ias_pq8_stream_chunk(s,wf,work,state) {return false;}}
+ }
+ return true;
+}
+
+ias_pq8_stream_push :: (s:[]IasStream,epoch:u64,sequence:u64,source:[]f32,final:bool,wf:[]f32,work:[]f32,state:[]f32,bank:[]f64,window:[]f64,pieces:[]string)->int #export_c #effects(all) {
+ if s.count!=1 || !ias_admit(s[0].gate,epoch,sequence,source.count,final) {return 1;}
+ for value:source {if !(value>= -1 && value<=1) {return 2;}}
+ ok:=true;
+ for value:source {ias_front_sample(s[0].front[..],value);if !ias_pq8_stream_frames(s,false,wf,work,state,bank,window) {ok=false;break;}}
+ if ok && final {
+  ok=ias_pq8_stream_frames(s,true,wf,work,state,bank,window);
+  if ok && s[0].filled>0 {need:=ifx s[0].chunks==0 then 9 else 16;for i:s[0].filled*128..<need*128 {s[0].features[i]=0;}ok=ias_pq8_stream_chunk(s,wf,work,state);}
+ }
+ if ok {n:=ias_text(pieces,s[0].tokens[0..<s[0].count],s[0].text[..]);if n<0 {ok=false;}else {s[0].text_n=n;}}
+ if !ok {ias_stream_backend_failure(s);return 3;}
+ s[0].gate=ias_commit(s[0].gate,source.count,final);return 0;
+}
+
+ias_pq8_stream_push_features :: (s:[]IasStream,epoch:u64,sequence:u64,feat:[]f32,feat_frames:int,final:bool,wf:[]f32,work:[]f32,state:[]f32,pieces:[]string)->int #export_c #effects(all) {
+ if s.count!=1 || feat_frames<0 || feat_frames>102 || feat.count!=feat_frames*128 || !ias_admit(s[0].gate,epoch,sequence,feat_frames*160,final) {return 1;}
+ for v:feat {if (f32_bits(v)&0x7f800000)==0x7f800000 {return 2;}}
+ ok:=true;
+ for f:0..<feat_frames {
+  at:=s[0].filled*128;
+  for j:0..<128 {s[0].features[at+j]=feat[f*128+j];}
+  s[0].filled+=1;
+  if s[0].filled==(ifx s[0].chunks==0 then 9 else 16) {if !ias_pq8_stream_chunk(s,wf,work,state) {ok=false;break;}}
+ }
+ if ok && final && s[0].filled>0 {
+  need:=ifx s[0].chunks==0 then 9 else 16;
+  for i:s[0].filled*128..<need*128 {s[0].features[i]=0;}
+  ok=ias_pq8_stream_chunk(s,wf,work,state);
+ }
+ if ok {n:=ias_text(pieces,s[0].tokens[0..<s[0].count],s[0].text[..]);if n<0 {ok=false;}else {s[0].text_n=n;}}
+ if !ok {ias_stream_backend_failure(s);return 3;}
+ s[0].gate=ias_commit(s[0].gate,feat_frames*160,final);return 0;
+}
+
+#test "incremental .pq8 stream push refuses stale epoch and nonfinite samples before device calls" {
+ s:[1]IasStream;s[0].gate=IasGate.{epoch=2,phase=1,sequence=0};
+ wf:[16]f32;work:[16]f32;state:[16]f32;bank:[16]f64;win:[16]f64;pieces:[1024]string;
+ pcm:=[2]f32.[0.1,-0.1];
+ #assert ias_pq8_stream_push(s[..],1,0,pcm[..],false,wf[..],work[..],state[..],bank[..],win[..],pieces[..])==1;
+ bad:=[1]f32.[1.5];
+ #assert ias_pq8_stream_push(s[..],2,0,bad[..],false,wf[..],work[..],state[..],bank[..],win[..],pieces[..])==2;
+ #assert !ias_pq8_device_prepare(wf[..],work[..],state[..]);
 }

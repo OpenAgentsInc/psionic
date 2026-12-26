@@ -1,0 +1,87 @@
+// Coax library for the .pq8 (PQ8V0001) quantizer and chunked SHA-256 manifest
+// CLI: parses .safetensors headers and SentencePiece tokenizer.json via Coax
+// JSON, exposes #authority pq8.coax / incremental/pq8.coax planners, and hashes
+// files/chunks with @coax/crypto/sha256-kernel.coax.
+#load "../lib/incremental/pq8.coax";
+#load "../lib/incremental/model.coax";
+#load "../lib/parakeet/model-policy.coax";
+
+pq8_sha256_hex :: (data: [] const u8, out_hex: [] u8) -> bool #export_c #effects(all) {
+    if out_hex.count < 64 { return false; }
+    return S_hex(S_hash(cast(string)data), out_hex[0..<64]);
+}
+
+pq8_safetensors_header_end :: (file: [] const u8) -> int #export_c #effects(all) {
+    if file.count < 10 { return -1; }
+    n: u64 = 0;
+    for i: 0..<8 { n |= cast(u64)file[i] << (8 * i); }
+    if n < 2 || n > 1048576 || n > cast(u64)(file.count - 8) { return -1; }
+    return 8 + cast(int)n;
+}
+
+pq8_safetensors_parse :: (hdr_json: [] const u8, doc: [] Jv, nodes: [] JvNode) -> bool #export_c #effects(all) {
+    if doc.count < 1 { return false; }
+    return jv_parse(doc, cast(string)hdr_json, nodes) && jv_kind(doc[0], 0) == JV_OBJECT;
+}
+
+pq8_safetensor_byte_offset :: (
+    doc: [] Jv,
+    payload_bytes: int,
+    name: [] const u8,
+    expect_f32_count: int
+) -> int #export_c #effects(all) {
+    if doc.count < 1 || expect_f32_count < 1 { return -1; }
+    d := doc[0];
+    at := jv_get(d, 0, cast(string)name);
+    if at < 0 || jv_kind(d, at) != JV_OBJECT { return -1; }
+    dtype := jv_get(d, at, "dtype");
+    shape := jv_get(d, at, "shape");
+    offsets := jv_get(d, at, "data_offsets");
+    if jv_kind(d, dtype) != JV_STRING || !jv_raw_eq(jv_raw(d, dtype), "F32") { return -1; }
+    if jv_kind(d, shape) != JV_ARRAY || jv_len(d, shape) < 1 || jv_kind(d, offsets) != JV_ARRAY || jv_len(d, offsets) != 2 {
+        return -1;
+    }
+    prod := 1;
+    for i: 0..<jv_len(d, shape) {
+        dim := pkmp_int(d, jv_at(d, shape, i));
+        if !dim.ok || dim.value < 1 { return -1; }
+        prod *= dim.value;
+    }
+    if prod != expect_f32_count { return -1; }
+    a := pkmp_int(d, jv_at(d, offsets, 0));
+    b := pkmp_int(d, jv_at(d, offsets, 1));
+    if !a.ok || !b.ok || !pkrt_span(a.value, b.value, expect_f32_count * 4, payload_bytes) {
+        return -1;
+    }
+    return a.value;
+}
+
+pq8_vocab_from_json :: (
+    json: [] const u8,
+    vocab_size: int,
+    nodes: [] JvNode,
+    str_buf: [] u8,
+    pieces: [] string
+) -> int #export_c #effects(all) {
+    r := pk_vocab(cast(string)json, vocab_size, nodes, str_buf, pieces);
+    if r.status != PkStatus.ok { return -1; }
+    return r.bytes;
+}
+
+#test "pq8 safetensor header lookup validates F32 dtype, element product, and exact byte span" {
+    hdr := "{\"a.weight\":{\"dtype\":\"F32\",\"shape\":[2,4],\"data_offsets\":[0,32]},\"b\":{\"dtype\":\"F16\",\"shape\":[8],\"data_offsets\":[32,48]}}";
+    hb: [256] u8;
+    for i: 0..<hdr.count { hb[i] = hdr[i]; }
+    doc: [1] Jv;
+    nodes: [64] JvNode;
+    #assert pq8_safetensors_parse(hb[0..<hdr.count], doc[..], nodes[..]);
+    na := [8] u8.['a', '.', 'w', 'e', 'i', 'g', 'h', 't'];
+    nb := [1] u8.['b'];
+    #assert pq8_safetensor_byte_offset(doc[..], 48, na[..], 8) == 0;
+    #assert pq8_safetensor_byte_offset(doc[..], 48, na[..], 4) == -1;
+    #assert pq8_safetensor_byte_offset(doc[..], 16, na[..], 8) == -1;
+    #assert pq8_safetensor_byte_offset(doc[..], 48, nb[..], 8) == -1;
+    hex: [64] u8;
+    abc := [3] u8.['a', 'b', 'c'];
+    #assert pq8_sha256_hex(abc[..], hex[..]) && cast(string)hex[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+}

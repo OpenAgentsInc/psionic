@@ -1,0 +1,1143 @@
+// Block-32 symmetric INT8 [-127..+127] + IEEE-754 FP16 scale (.pq8 / PQ8V0001)
+// container admission, quantizer, zero-copy vocabulary table, chunked SHA-256
+// verification, and ARM64 +dotprod / Metal #ref_of dot-product primitives.
+// Code -128 is strictly refused everywhere so symmetric negation and W8A8
+// vdotq_s32 lanes never overflow or bias zero.
+#authority;
+#load "@coax/compute/ref_twin.coax";
+#load "@coax/crypto/sha256-kernel.coax";
+
+PQ8_MAGIC :: "PQ8V0001";
+PQ8_VERSION :: 1;
+PQ8_BLOCK :: 32;
+PQ8_PAGE :: 16384;
+PQ8_HEADER_BYTES :: 128;
+PQ8_CHUNK_BYTES :: 67108864;
+PQ8_VOCAB_BYTES_MAX :: 65536;
+PQ8_WEIGHT_ABS_MAX :: 1000.0;
+PQ8_ACT_ABS_MAX :: 100000.0;
+
+PQ8_ARCH_PARAKEET_110M :: 1;
+PQ8_ARCH_PARAKEET_06B_V3 :: 2;
+PQ8_ARCH_NEMOTRON_STREAM_06B :: 3;
+PQ8_ARCH_PARAKEET_MICRO :: 4;
+
+Pq8Status :: enum u8 {
+    ok;
+    magic;
+    version;
+    arch;
+    align;
+    span;
+    size;
+    scale;
+    int8;
+    number;
+    capacity;
+}
+
+Pq8Arch :: struct {
+    arch_id: int;
+    mels: int;
+    channels: int;
+    enc_dim: int;
+    heads: int;
+    ff_hidden: int;
+    conv_kernel: int;
+    enc_layers: int;
+    xscale: int;
+    vocab_size: int;
+    pred_dim: int;
+    pred_layers: int;
+    joint_dim: int;
+    durations: int;
+    use_bias: int;
+}
+
+Pq8Counts :: struct {
+    ok: bool;
+    f32_count: int;
+    enc_q8_blocks: int;
+    dec_q8_blocks: int;
+    q8_blocks: int;
+}
+
+Pq8Header :: struct {
+    arch: Pq8Arch;
+    vocab_off: int;
+    vocab_bytes: int;
+    f32_off: int;
+    f32_count: int;
+    q8_off: int;
+    q8_blocks: int;
+    scale_off: int;
+    total_bytes: int;
+}
+
+Pq8SubAt :: struct {
+    conv0_w: int; conv0_b: int;
+    dw1_w: int; dw1_b: int;
+    pw1_w: int; pw1_b: int;
+    dw2_w: int; dw2_b: int;
+    pw2_w: int; pw2_b: int;
+    out_b: int; f32_end: int;
+    out_q8_blk: int; q8_end_blk: int;
+}
+
+Pq8LayerAt :: struct {
+    ff1_norm: int; ff1_b1: int; ff1_b2: int;
+    att_norm: int; att_bq: int; att_bk: int; att_bv: int; att_bo: int; att_u: int; att_v: int;
+    conv_norm: int; conv_bpw1: int; conv_dw_w: int; conv_dw_b: int; conv_bn: int; conv_bpw2: int;
+    ff2_norm: int; ff2_b1: int; ff2_b2: int;
+    out_norm: int; f32_end: int;
+    ff1_w1_blk: int; ff1_w2_blk: int;
+    att_q_blk: int; att_k_blk: int; att_v_blk: int; att_o_blk: int; att_pos_blk: int;
+    conv_pw1_blk: int; conv_pw2_blk: int;
+    ff2_w1_blk: int; ff2_w2_blk: int; q8_end_blk: int;
+}
+
+Pq8DecAt :: struct {
+    lstm_b_base: int;
+    pred_b: int;
+    enc_b: int;
+    head_b: int;
+    f32_end: int;
+    embed_blk: int;
+    lstm_w_base_blk: int;
+    lstm_gate_blocks: int;
+    pred_w_blk: int;
+    enc_w_blk: int;
+    head_w_blk: int;
+    q8_end_blk: int;
+    outputs: int;
+}
+
+pq8_align_page :: (n: int) -> int #export_c #effects(all) {
+    if n < 0 || n > 9223372036854759424 { return -1; }
+    rem := n % PQ8_PAGE;
+    if rem == 0 { return n; }
+    return n + (PQ8_PAGE - rem);
+}
+
+pq8_arch_of :: (arch_id: int) -> Pq8Arch #export_c #effects(all) {
+    if arch_id == PQ8_ARCH_PARAKEET_110M {
+        return Pq8Arch.{
+            arch_id = PQ8_ARCH_PARAKEET_110M,
+            mels = 80, channels = 256, enc_dim = 512, heads = 8,
+            ff_hidden = 2048, conv_kernel = 9, enc_layers = 17, xscale = 0,
+            vocab_size = 1024, pred_dim = 640, pred_layers = 1,
+            joint_dim = 640, durations = 5, use_bias = 1
+        };
+    }
+    if arch_id == PQ8_ARCH_PARAKEET_06B_V3 {
+        return Pq8Arch.{
+            arch_id = PQ8_ARCH_PARAKEET_06B_V3,
+            mels = 128, channels = 256, enc_dim = 1024, heads = 8,
+            ff_hidden = 4096, conv_kernel = 9, enc_layers = 24, xscale = 0,
+            vocab_size = 8192, pred_dim = 640, pred_layers = 2,
+            joint_dim = 640, durations = 5, use_bias = 0
+        };
+    }
+    if arch_id == PQ8_ARCH_NEMOTRON_STREAM_06B {
+        return Pq8Arch.{
+            arch_id = PQ8_ARCH_NEMOTRON_STREAM_06B,
+            mels = 128, channels = 256, enc_dim = 1024, heads = 8,
+            ff_hidden = 4096, conv_kernel = 9, enc_layers = 24, xscale = 0,
+            vocab_size = 1024, pred_dim = 640, pred_layers = 2,
+            joint_dim = 640, durations = 0, use_bias = 0
+        };
+    }
+    if arch_id == PQ8_ARCH_PARAKEET_MICRO {
+        return Pq8Arch.{
+            arch_id = PQ8_ARCH_PARAKEET_MICRO,
+            mels = 16, channels = 16, enc_dim = 32, heads = 2,
+            ff_hidden = 64, conv_kernel = 3, enc_layers = 1, xscale = 0,
+            vocab_size = 8, pred_dim = 32, pred_layers = 1,
+            joint_dim = 32, durations = 3, use_bias = 1
+        };
+    }
+    return Pq8Arch.{};
+}
+
+pq8_arch_matches :: (a: Pq8Arch) -> bool #export_c #effects(all) {
+    ref := pq8_arch_of(a.arch_id);
+    if ref.arch_id == 0 { return false; }
+    return a.mels == ref.mels
+        && a.channels == ref.channels
+        && a.enc_dim == ref.enc_dim
+        && a.heads == ref.heads
+        && a.ff_hidden == ref.ff_hidden
+        && a.conv_kernel == ref.conv_kernel
+        && a.enc_layers == ref.enc_layers
+        && a.xscale == ref.xscale
+        && a.vocab_size == ref.vocab_size
+        && a.pred_dim == ref.pred_dim
+        && a.pred_layers == ref.pred_layers
+        && a.joint_dim == ref.joint_dim
+        && a.durations == ref.durations
+        && a.use_bias == ref.use_bias;
+}
+
+pq8_counts :: (a: Pq8Arch) -> Pq8Counts #export_c #effects(all) {
+    if !pq8_arch_matches(a) { return Pq8Counts.{}; }
+    if a.arch_id == PQ8_ARCH_NEMOTRON_STREAM_06B {
+        sub_f32 := 32 * a.channels + 2 * a.channels * a.channels + a.enc_dim;
+        layer_f32 := a.enc_dim * a.conv_kernel + 14 * a.enc_dim;
+        outputs := a.vocab_size + 1;
+        dec_f32 := a.pred_layers * (8 * a.pred_dim) + 2 * a.joint_dim + outputs;
+        sub_q8 := a.enc_dim * (a.channels * 17);
+        layer_q8 := 4 * a.enc_dim * a.ff_hidden + 8 * a.enc_dim * a.enc_dim;
+        enc_b := (sub_q8 + a.enc_layers * layer_q8) / PQ8_BLOCK;
+        dec_q8 := (a.vocab_size + 1) * a.pred_dim
+            + a.pred_layers * (8 * a.pred_dim * a.pred_dim)
+            + a.joint_dim * a.pred_dim
+            + a.joint_dim * a.enc_dim
+            + outputs * a.joint_dim;
+        dec_b := dec_q8 / PQ8_BLOCK;
+        return Pq8Counts.{
+            ok = true,
+            f32_count = sub_f32 + a.enc_layers * layer_f32 + dec_f32,
+            enc_q8_blocks = enc_b,
+            dec_q8_blocks = dec_b,
+            q8_blocks = enc_b + dec_b
+        };
+    }
+    f3 := (a.mels + 7) / 8;
+    sub_f32 := 32 * a.channels + 2 * a.channels * a.channels + a.enc_dim;
+    layer_f32 := 26 * a.enc_dim + 2 * a.ff_hidden + a.enc_dim * a.conv_kernel;
+    outputs := a.vocab_size + 1 + a.durations;
+    dec_f32 := a.pred_layers * (8 * a.pred_dim) + 2 * a.joint_dim + outputs;
+    sub_q8 := a.enc_dim * (a.channels * f3);
+    layer_q8 := 4 * a.enc_dim * a.ff_hidden + 8 * a.enc_dim * a.enc_dim;
+    enc_b := (sub_q8 + a.enc_layers * layer_q8) / PQ8_BLOCK;
+    dec_q8 := (a.vocab_size + 1) * a.pred_dim
+        + a.pred_layers * (8 * a.pred_dim * a.pred_dim)
+        + a.joint_dim * a.pred_dim
+        + a.joint_dim * a.enc_dim
+        + outputs * a.joint_dim;
+    dec_b := dec_q8 / PQ8_BLOCK;
+    return Pq8Counts.{
+        ok = true,
+        f32_count = sub_f32 + a.enc_layers * layer_f32 + dec_f32,
+        enc_q8_blocks = enc_b,
+        dec_q8_blocks = dec_b,
+        q8_blocks = enc_b + dec_b
+    };
+}
+
+pq8_parakeet_sub_at :: (a: Pq8Arch) -> Pq8SubAt #export_c #effects(all) {
+    if !pq8_arch_matches(a) || a.arch_id == PQ8_ARCH_NEMOTRON_STREAM_06B { return Pq8SubAt.{}; }
+    c := a.channels;
+    cc := c * c;
+    f3 := (a.mels + 7) / 8;
+    sb := (a.enc_dim * c * f3) / PQ8_BLOCK;
+    return Pq8SubAt.{
+        conv0_w = 0, conv0_b = 9 * c,
+        dw1_w = 10 * c, dw1_b = 19 * c,
+        pw1_w = 20 * c, pw1_b = 20 * c + cc,
+        dw2_w = 21 * c + cc, dw2_b = 30 * c + cc,
+        pw2_w = 31 * c + cc, pw2_b = 31 * c + 2 * cc,
+        out_b = 32 * c + 2 * cc, f32_end = 32 * c + 2 * cc + a.enc_dim,
+        out_q8_blk = 0, q8_end_blk = sb
+    };
+}
+
+pq8_parakeet_layer_at :: (a: Pq8Arch, layer: int) -> Pq8LayerAt #export_c #effects(all) {
+    sub := pq8_parakeet_sub_at(a);
+    if sub.f32_end == 0 || layer < 0 || layer >= a.enc_layers { return Pq8LayerAt.{}; }
+    d := a.enc_dim;
+    h := a.ff_hidden;
+    dk := d * a.conv_kernel;
+    lf := 26 * d + 2 * h + dk;
+    fb := sub.f32_end + layer * lf;
+    dh := (d * h) / PQ8_BLOCK;
+    dd := (d * d) / PQ8_BLOCK;
+    lb := 4 * dh + 8 * dd;
+    qb := sub.q8_end_blk + layer * lb;
+    return Pq8LayerAt.{
+        ff1_norm = fb, ff1_b1 = fb + 2 * d, ff1_b2 = fb + 2 * d + h,
+        att_norm = fb + 3 * d + h,
+        att_bq = fb + 5 * d + h, att_bk = fb + 6 * d + h,
+        att_bv = fb + 7 * d + h, att_bo = fb + 8 * d + h,
+        att_u = fb + 9 * d + h, att_v = fb + 10 * d + h,
+        conv_norm = fb + 11 * d + h, conv_bpw1 = fb + 13 * d + h,
+        conv_dw_w = fb + 15 * d + h, conv_dw_b = fb + 15 * d + h + dk,
+        conv_bn = fb + 16 * d + h + dk, conv_bpw2 = fb + 20 * d + h + dk,
+        ff2_norm = fb + 21 * d + h + dk, ff2_b1 = fb + 23 * d + h + dk,
+        ff2_b2 = fb + 23 * d + 2 * h + dk,
+        out_norm = fb + 24 * d + 2 * h + dk, f32_end = fb + lf,
+        ff1_w1_blk = qb, ff1_w2_blk = qb + dh,
+        att_q_blk = qb + 2 * dh, att_k_blk = qb + 2 * dh + dd,
+        att_v_blk = qb + 2 * dh + 2 * dd, att_o_blk = qb + 2 * dh + 3 * dd,
+        att_pos_blk = qb + 2 * dh + 4 * dd,
+        conv_pw1_blk = qb + 2 * dh + 5 * dd, conv_pw2_blk = qb + 2 * dh + 7 * dd,
+        ff2_w1_blk = qb + 2 * dh + 8 * dd, ff2_w2_blk = qb + 3 * dh + 8 * dd,
+        q8_end_blk = qb + lb
+    };
+}
+
+pq8_parakeet_dec_at :: (a: Pq8Arch) -> Pq8DecAt #export_c #effects(all) {
+    last := pq8_parakeet_layer_at(a, a.enc_layers - 1);
+    if last.f32_end == 0 { return Pq8DecAt.{}; }
+    fb := last.f32_end;
+    qb := last.q8_end_blk;
+    p := a.pred_dim;
+    j := a.joint_dim;
+    outputs := a.vocab_size + 1 + a.durations;
+    eb := ((a.vocab_size + 1) * p) / PQ8_BLOCK;
+    gb := (4 * p * p) / PQ8_BLOCK;
+    jpb := (j * p) / PQ8_BLOCK;
+    jeb := (j * a.enc_dim) / PQ8_BLOCK;
+    hb := (outputs * j) / PQ8_BLOCK;
+    lb_f32 := a.pred_layers * (8 * p);
+    lb_blk := a.pred_layers * (2 * gb);
+    return Pq8DecAt.{
+        lstm_b_base = fb,
+        pred_b = fb + lb_f32,
+        enc_b = fb + lb_f32 + j,
+        head_b = fb + lb_f32 + 2 * j,
+        f32_end = fb + lb_f32 + 2 * j + outputs,
+        embed_blk = qb,
+        lstm_w_base_blk = qb + eb,
+        lstm_gate_blocks = gb,
+        pred_w_blk = qb + eb + lb_blk,
+        enc_w_blk = qb + eb + lb_blk + jpb,
+        head_w_blk = qb + eb + lb_blk + jpb + jeb,
+        q8_end_blk = qb + eb + lb_blk + jpb + jeb + hb,
+        outputs = outputs
+    };
+}
+
+pq8_plan_file :: (arch_id: int, vocab_bytes: int) -> Pq8Header #export_c #effects(all) {
+    a := pq8_arch_of(arch_id);
+    c := pq8_counts(a);
+    if !c.ok || vocab_bytes < 2 * a.vocab_size || vocab_bytes > PQ8_VOCAB_BYTES_MAX {
+        return Pq8Header.{};
+    }
+    v_off := PQ8_PAGE;
+    f_off := pq8_align_page(v_off + vocab_bytes);
+    q_off := pq8_align_page(f_off + 4 * c.f32_count);
+    s_off := pq8_align_page(q_off + PQ8_BLOCK * c.q8_blocks);
+    tot := pq8_align_page(s_off + 2 * c.q8_blocks);
+    return Pq8Header.{
+        arch = a,
+        vocab_off = v_off,
+        vocab_bytes = vocab_bytes,
+        f32_off = f_off,
+        f32_count = c.f32_count,
+        q8_off = q_off,
+        q8_blocks = c.q8_blocks,
+        scale_off = s_off,
+        total_bytes = tot
+    };
+}
+
+pq8_get_u32 :: (b: [] const u8, at: int) -> int #effects(reads, traps) {
+    return cast(int)b[at]
+        | (cast(int)b[at + 1] << 8)
+        | (cast(int)b[at + 2] << 16)
+        | (cast(int)b[at + 3] << 24);
+}
+
+pq8_put_u32 :: (b: [] u8, at: int, v: int) #effects(writes, traps) {
+    u := cast,trunc(u32)v;
+    b[at]     = cast,trunc(u8)u;
+    b[at + 1] = cast,trunc(u8)(u >> 8);
+    b[at + 2] = cast,trunc(u8)(u >> 16);
+    b[at + 3] = cast,trunc(u8)(u >> 24);
+}
+
+pq8_get_u64 :: (b: [] const u8, at: int) -> int #effects(reads, traps) {
+    u: u64 = 0;
+    for i: 0..<8 {
+        u |= cast(u64)b[at + i] << (8 * i);
+    }
+    if u > 9223372036854775807 { return -1; }
+    return cast(int)u;
+}
+
+pq8_put_u64 :: (b: [] u8, at: int, v: int) #effects(writes, traps) {
+    u := cast(u64)v;
+    for i: 0..<8 {
+        b[at + i] = cast,trunc(u8)(u >> (8 * i));
+    }
+}
+
+pq8_write_header :: (h: Pq8Header, out: [] u8) -> Pq8Status #export_c #effects(all) {
+    if out.count < PQ8_HEADER_BYTES { return Pq8Status.capacity; }
+    want := pq8_plan_file(h.arch.arch_id, h.vocab_bytes);
+    if want.arch.arch_id == 0 || !pq8_arch_matches(h.arch) { return Pq8Status.arch; }
+    if h.vocab_off != want.vocab_off || h.f32_off != want.f32_off || h.f32_count != want.f32_count
+        || h.q8_off != want.q8_off || h.q8_blocks != want.q8_blocks || h.scale_off != want.scale_off
+        || h.total_bytes != want.total_bytes {
+        return Pq8Status.span;
+    }
+    for i: 0..<8 { out[i] = PQ8_MAGIC[i]; }
+    pq8_put_u32(out, 8, PQ8_VERSION);
+    pq8_put_u32(out, 12, h.arch.arch_id);
+    pq8_put_u32(out, 16, h.arch.mels);
+    pq8_put_u32(out, 20, h.arch.channels);
+    pq8_put_u32(out, 24, h.arch.enc_dim);
+    pq8_put_u32(out, 28, h.arch.heads);
+    pq8_put_u32(out, 32, h.arch.ff_hidden);
+    pq8_put_u32(out, 36, h.arch.conv_kernel);
+    pq8_put_u32(out, 40, h.arch.enc_layers);
+    pq8_put_u32(out, 44, h.arch.xscale);
+    pq8_put_u32(out, 48, h.arch.vocab_size);
+    pq8_put_u32(out, 52, h.arch.pred_dim);
+    pq8_put_u32(out, 56, h.arch.pred_layers);
+    pq8_put_u32(out, 60, h.arch.joint_dim);
+    pq8_put_u32(out, 64, h.arch.durations);
+    pq8_put_u32(out, 68, h.arch.use_bias);
+    pq8_put_u64(out, 72, h.vocab_off);
+    pq8_put_u64(out, 80, h.vocab_bytes);
+    pq8_put_u64(out, 88, h.f32_off);
+    pq8_put_u64(out, 96, h.f32_count);
+    pq8_put_u64(out, 104, h.q8_off);
+    pq8_put_u64(out, 112, h.q8_blocks);
+    pq8_put_u64(out, 120, h.scale_off);
+    return Pq8Status.ok;
+}
+
+pq8_admit_header :: (hdr_bytes: [] const u8, file_bytes: int, out: [] Pq8Header) -> Pq8Status #export_c #effects(all) {
+    if out.count < 1 { return Pq8Status.capacity; }
+    if hdr_bytes.count < PQ8_HEADER_BYTES || file_bytes < PQ8_PAGE { return Pq8Status.size; }
+    if (file_bytes % PQ8_PAGE) != 0 { return Pq8Status.align; }
+    for i: 0..<8 {
+        if hdr_bytes[i] != PQ8_MAGIC[i] { return Pq8Status.magic; }
+    }
+    if pq8_get_u32(hdr_bytes, 8) != PQ8_VERSION { return Pq8Status.version; }
+    a := Pq8Arch.{
+        arch_id     = pq8_get_u32(hdr_bytes, 12),
+        mels        = pq8_get_u32(hdr_bytes, 16),
+        channels    = pq8_get_u32(hdr_bytes, 20),
+        enc_dim     = pq8_get_u32(hdr_bytes, 24),
+        heads       = pq8_get_u32(hdr_bytes, 28),
+        ff_hidden   = pq8_get_u32(hdr_bytes, 32),
+        conv_kernel = pq8_get_u32(hdr_bytes, 36),
+        enc_layers  = pq8_get_u32(hdr_bytes, 40),
+        xscale      = pq8_get_u32(hdr_bytes, 44),
+        vocab_size  = pq8_get_u32(hdr_bytes, 48),
+        pred_dim    = pq8_get_u32(hdr_bytes, 52),
+        pred_layers = pq8_get_u32(hdr_bytes, 56),
+        joint_dim   = pq8_get_u32(hdr_bytes, 60),
+        durations   = pq8_get_u32(hdr_bytes, 64),
+        use_bias    = pq8_get_u32(hdr_bytes, 68)
+    };
+    if !pq8_arch_matches(a) { return Pq8Status.arch; }
+    v_off   := pq8_get_u64(hdr_bytes, 72);
+    v_bytes := pq8_get_u64(hdr_bytes, 80);
+    f_off   := pq8_get_u64(hdr_bytes, 88);
+    f_cnt   := pq8_get_u64(hdr_bytes, 96);
+    q_off   := pq8_get_u64(hdr_bytes, 104);
+    q_blk   := pq8_get_u64(hdr_bytes, 112);
+    s_off   := pq8_get_u64(hdr_bytes, 120);
+    want := pq8_plan_file(a.arch_id, v_bytes);
+    if want.arch.arch_id == 0 { return Pq8Status.span; }
+    if v_off != want.vocab_off || f_off != want.f32_off || f_cnt != want.f32_count
+        || q_off != want.q8_off || q_blk != want.q8_blocks || s_off != want.scale_off {
+        return Pq8Status.span;
+    }
+    if file_bytes != want.total_bytes { return Pq8Status.size; }
+    out[0] = want;
+    return Pq8Status.ok;
+}
+
+pq8_admit_vocab_table :: (buf: [] const u8, vocab_size: int, out_pieces: [] string) -> Pq8Status #export_c #effects(all) {
+    if vocab_size < 1 || vocab_size > 16384 { return Pq8Status.arch; }
+    if out_pieces.count < vocab_size { return Pq8Status.capacity; }
+    hdr := 2 * vocab_size;
+    if buf.count < hdr || buf.count > PQ8_VOCAB_BYTES_MAX { return Pq8Status.size; }
+    cursor := hdr;
+    for i: 0..<vocab_size {
+        plen := cast(int)buf[2 * i] | (cast(int)buf[2 * i + 1] << 8);
+        if plen > 256 { return Pq8Status.span; }
+        cursor += plen;
+    }
+    if cursor != buf.count { return Pq8Status.span; }
+    at := hdr;
+    for i: 0..<vocab_size {
+        plen := cast(int)buf[2 * i] | (cast(int)buf[2 * i + 1] << 8);
+        out_pieces[i] = cast(string)buf[at..<at + plen];
+        at += plen;
+    }
+    return Pq8Status.ok;
+}
+
+// Non-negative finite IEEE-754 binary16 only (+0.0, subnormals, normals <= 65504.0).
+// Rejects sign bit 1 (-0.0 and negative scales) and exponent 31 (Inf / NaN).
+pq8_f16_valid :: (h: u16) -> bool #export_c #effects(all) {
+    return (h & 0x8000) == 0 && ((h >> 10) & 31) < 31;
+}
+
+pq8_f16_to_f32 :: (h: u16) -> f32 #export_c #effects(all) {
+    if !pq8_f16_valid(h) { return 0.0f32; }
+    w := cast(u32)h;
+    ex := (w >> 10) & 31;
+    mant := w & 1023;
+    if ex == 0 {
+        return cast(f32)mant * f32_from_bits(0x33800000);
+    }
+    return f32_from_bits(((ex + 112) << 23) | (mant << 13));
+}
+
+pq8_f32_to_f16 :: (v: f32) -> u16 #export_c #effects(all) {
+    bits := f32_bits(v);
+    f_exp := cast(int)((bits >> 23) & 255);
+    if (bits & 0x80000000) != 0 || f_exp == 255 { return 0; }
+    if f_exp > 142 { return 0x7bff; }
+    f_mant := bits & 0x7fffff;
+    if f_exp < 102 { return 0; }
+    if f_exp < 113 { // mutant: equivalent (at f_exp == 113 shift is 0 so (0x800000 | f_mant) >> 13 equals (1 << 10) | (f_mant >> 13))
+        shift := cast(u32)(113 - f_exp);
+        full := 0x800000 | f_mant;
+        half_bit := cast(u32)1 << (shift + 12);
+        rem_mask := (cast(u32)1 << (shift + 13)) - 1;
+        sub := full >> (shift + 13);
+        rem := full & rem_mask;
+        if rem > half_bit || (rem == half_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return cast,trunc(u16)sub;
+    }
+    h_exp := cast(u32)(f_exp - 112) << 10;
+    h_mant := f_mant >> 13;
+    rem := f_mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        h_mant += 1;
+        if h_mant == 1024 {
+            h_mant = 0;
+            h_exp += 1024;
+            if h_exp == 0x7c00 { return 0x7bff; }
+        }
+    }
+    return cast,trunc(u16)(h_exp | h_mant);
+}
+
+pq8_validate_blocks :: (codes: [] const s8, scales: [] const u16) -> Pq8Status #export_c #effects(all) {
+    if codes.count < PQ8_BLOCK || (codes.count % PQ8_BLOCK) != 0 { return Pq8Status.size; }
+    if scales.count != codes.count / PQ8_BLOCK { return Pq8Status.size; }
+    for c: codes {
+        if c == -128 { return Pq8Status.int8; }
+    }
+    for s: scales {
+        if !pq8_f16_valid(s) { return Pq8Status.scale; }
+    }
+    return Pq8Status.ok;
+}
+
+pq8_round_sym127 :: (scaled: f64) -> s8 #effects(all) {
+    clamped := ifx scaled > 127.0 then 127.0 else (ifx scaled < -127.0 then -127.0 else scaled); // mutant: equivalent (boundary equals +-127.0)
+    if clamped >= 0.0 { // mutant: equivalent (at 0.0 both branches yield 0)
+        return cast,trunc(s8)cast(int)(clamped + 0.5);
+    }
+    return cast,trunc(s8)(-cast(int)(-clamped + 0.5));
+}
+
+pq8_quantize_blocks :: (src: [] const f32, out_codes: [] s8, out_scales: [] u16) -> Pq8Status #export_c #effects(all) {
+    n := src.count;
+    if n < PQ8_BLOCK || (n % PQ8_BLOCK) != 0 { return Pq8Status.size; }
+    n_blk := n / PQ8_BLOCK;
+    if out_codes.count < n || out_scales.count < n_blk { return Pq8Status.capacity; }
+    for v: src {
+        if !(f64(v) >= -PQ8_WEIGHT_ABS_MAX && f64(v) <= PQ8_WEIGHT_ABS_MAX) { return Pq8Status.number; }
+    }
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        amax := 0.0f32;
+        for i: 0..<PQ8_BLOCK {
+            av := abs(src[base + i]);
+            if av > amax { amax = av; } // mutant: equivalent (av == amax assigns identical amax)
+        }
+        sh := pq8_f32_to_f16(amax / 127.0f32);
+        sc := pq8_f16_to_f32(sh);
+        if sc == 0.0f32 {
+            out_scales[b] = 0;
+            for i: 0..<PQ8_BLOCK { out_codes[base + i] = 0; }
+        } else {
+            out_scales[b] = sh;
+            inv := 1.0 / f64(sc);
+            for i: 0..<PQ8_BLOCK {
+                out_codes[base + i] = pq8_round_sym127(f64(src[base + i]) * inv);
+            }
+        }
+    }
+    return Pq8Status.ok;
+}
+
+pq8_quantize_act_blocks :: (src: [] const f32, out_codes: [] s8, out_scales: [] f32) -> Pq8Status #export_c #effects(all) {
+    n := src.count;
+    if n < PQ8_BLOCK || (n % PQ8_BLOCK) != 0 { return Pq8Status.size; }
+    n_blk := n / PQ8_BLOCK;
+    if out_codes.count < n || out_scales.count < n_blk { return Pq8Status.capacity; }
+    for v: src {
+        if !(f64(v) >= -PQ8_ACT_ABS_MAX && f64(v) <= PQ8_ACT_ABS_MAX) { return Pq8Status.number; }
+    }
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        amax := 0.0f32;
+        for i: 0..<PQ8_BLOCK {
+            av := abs(src[base + i]);
+            if av > amax { amax = av; } // mutant: equivalent (av == amax assigns identical amax)
+        }
+        sc := amax / 127.0f32;
+        if sc == 0.0f32 {
+            out_scales[b] = 0.0f32;
+            for i: 0..<PQ8_BLOCK { out_codes[base + i] = 0; }
+        } else {
+            out_scales[b] = sc;
+            inv := 1.0 / f64(sc);
+            for i: 0..<PQ8_BLOCK {
+                out_codes[base + i] = pq8_round_sym127(f64(src[base + i]) * inv);
+            }
+        }
+    }
+    return Pq8Status.ok;
+}
+
+pq8_pack4_s8 :: (codes: [] const s8, at: int) -> u32 #effects(reads, traps) {
+    b0 := cast(u32)cast,trunc(u8)codes[at];
+    b1 := cast(u32)cast,trunc(u8)codes[at + 1];
+    b2 := cast(u32)cast,trunc(u8)codes[at + 2];
+    b3 := cast(u32)cast,trunc(u8)codes[at + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// 4-lane symmetric int8 dot-product accumulate (ARM64 vdotq_s32 lane semantics) + #ref_of scalar twin.
+pq8_sdot4_ref :: (w4: u32, x4: u32, acc: s32) -> s32 #effects(reads, writes, traps) {
+    p0 := s32(cast,trunc(s8)w4) * s32(cast,trunc(s8)x4);
+    p1 := s32(cast,trunc(s8)(w4 >> 8)) * s32(cast,trunc(s8)(x4 >> 8));
+    p2 := s32(cast,trunc(s8)(w4 >> 16)) * s32(cast,trunc(s8)(x4 >> 16));
+    p3 := s32(cast,trunc(s8)(w4 >> 24)) * s32(cast,trunc(s8)(x4 >> 24));
+    return acc + p0 + p1 + p2 + p3;
+}
+
+pq8_sdot4 :: (w4: u32, x4: u32, acc: s32) -> s32 #export_c #effects(all) #ref_of(pq8_sdot4_ref) {
+    sum := acc;
+    for k: 0..<4 {
+        sh := cast(u32)(8 * k);
+        sum += s32(cast,trunc(s8)(w4 >> sh)) * s32(cast,trunc(s8)(x4 >> sh));
+    }
+    return sum;
+}
+
+pq8_dot_row_w8a8_ref :: (
+    w_codes: [] const s8,
+    w_scales: [] const u16,
+    x_codes: [] const s8,
+    x_scales: [] const f32,
+    bias: f32
+) -> f32 #effects(reads, writes, traps) {
+    n_blk := w_scales.count;
+    total: f64 = f64(bias);
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        isum: int = 0;
+        for i: 0..<PQ8_BLOCK {
+            isum += cast(int)w_codes[base + i] * cast(int)x_codes[base + i];
+        }
+        total += f64(isum) * f64(pq8_f16_to_f32(w_scales[b])) * f64(x_scales[b]);
+    }
+    return f32(total);
+}
+
+pq8_dot_row_w8a8 :: (
+    w_codes: [] const s8,
+    w_scales: [] const u16,
+    x_codes: [] const s8,
+    x_scales: [] const f32,
+    bias: f32
+) -> f32 #export_c #effects(all) #ref_of(pq8_dot_row_w8a8_ref, ulp = 8, abs_tol = 1e-4, rel_tol = 1e-4) {
+    n_blk := w_scales.count;
+    total := bias;
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        acc: s32 = 0;
+        for g: 0..<8 {
+            at := base + 4 * g;
+            acc = pq8_sdot4(pq8_pack4_s8(w_codes, at), pq8_pack4_s8(x_codes, at), acc);
+        }
+        total += f32(acc) * (pq8_f16_to_f32(w_scales[b]) * x_scales[b]);
+    }
+    return total;
+}
+
+pq8_dot_row_w8a32_ref :: (
+    w_codes: [] const s8,
+    w_scales: [] const u16,
+    x: [] const f32,
+    bias: f32
+) -> f32 #effects(reads, writes, traps) {
+    n_blk := w_scales.count;
+    total: f64 = f64(bias);
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        ws := f64(pq8_f16_to_f32(w_scales[b]));
+        for i: 0..<PQ8_BLOCK {
+            total += f64(w_codes[base + i]) * ws * f64(x[base + i]);
+        }
+    }
+    return f32(total);
+}
+
+pq8_dot_row_w8a32 :: (
+    w_codes: [] const s8,
+    w_scales: [] const u16,
+    x: [] const f32,
+    bias: f32
+) -> f32 #export_c #effects(all) #ref_of(pq8_dot_row_w8a32_ref, ulp = 16, abs_tol = 1e-4, rel_tol = 1e-4) {
+    n_blk := w_scales.count;
+    total := bias;
+    for b: 0..<n_blk {
+        base := b * PQ8_BLOCK;
+        ws := pq8_f16_to_f32(w_scales[b]);
+        bsum := 0.0f32;
+        for i: 0..<PQ8_BLOCK {
+            bsum += f32(w_codes[base + i]) * x[base + i];
+        }
+        total += bsum * ws;
+    }
+    return total;
+}
+
+pq8_chunk_count :: (bytes: int, chunk_size: int) -> int #export_c #effects(all) {
+    if bytes < 1 || chunk_size < 1 { return 0; }
+    return (bytes - 1) / chunk_size + 1;
+}
+
+pq8_chunk_end :: (i: int, bytes: int, chunk_size: int) -> int #export_c #effects(all) {
+    n := pq8_chunk_count(bytes, chunk_size);
+    if i < 0 || i >= n { return -1; }
+    if i == n - 1 { return bytes; }
+    return (i + 1) * chunk_size;
+}
+
+pq8_chunk_match :: (file: [] const u8, i: int, chunk_size: int, expected_hex: string) -> bool #export_c #effects(all) {
+    end := pq8_chunk_end(i, file.count, chunk_size);
+    if end < 0 { return false; } // mutant: equivalent (pq8_chunk_end returns -1 on refusal or >= 1 on success, never 0)
+    hex: [64] u8;
+    return S_hex(S_hash(cast(string)file[i * chunk_size..<end]), hex[..])
+        && cast(string)hex[..] == expected_hex;
+}
+
+#test "pq8 page alignment, little-endian codecs, and chunk ranges handle exact edges" {
+    #assert pq8_align_page(-1) == -1;
+    #assert pq8_align_page(0) == 0;
+    #assert pq8_align_page(1) == 16384;
+    #assert pq8_align_page(16384) == 16384;
+    #assert pq8_align_page(16385) == 32768;
+    #assert pq8_align_page(9223372036854759424) == 9223372036854759424;
+    #assert pq8_align_page(9223372036854759425) == -1;
+
+    // Exact byte-level verification of pq8_put_u32 / pq8_get_u32 and pq8_put_u64 / pq8_get_u64 across all bytes.
+    le: [16] u8;
+    pq8_put_u32(le[..], 2, 0x78563412);
+    #assert le[2] == 0x12 && le[3] == 0x34 && le[4] == 0x56 && le[5] == 0x78;
+    #assert pq8_get_u32(le[..], 2) == 0x78563412;
+    pq8_put_u64(le[..], 6, 0x7f6e5d4c3b2a1908);
+    #assert le[6] == 0x08 && le[7] == 0x19 && le[8] == 0x2a && le[9] == 0x3b;
+    #assert le[10] == 0x4c && le[11] == 0x5d && le[12] == 0x6e && le[13] == 0x7f;
+    #assert pq8_get_u64(le[..], 6) == 0x7f6e5d4c3b2a1908;
+    pq8_put_u64(le[..], 6, 9223372036854775807);
+    #assert pq8_get_u64(le[..], 6) == 9223372036854775807;
+    le[6] = 0x00; le[13] = 0x80;
+    for k: 7..<13 { le[k] = 0; }
+    #assert pq8_get_u64(le[..], 6) == -1;
+
+    #assert pq8_chunk_count(0, 4) == 0 && pq8_chunk_count(4, 0) == 0 && pq8_chunk_count(-1, 4) == 0 && pq8_chunk_count(4, -1) == 0;
+    #assert pq8_chunk_count(3, 1) == 3 && pq8_chunk_count(1, 4) == 1 && pq8_chunk_count(4, 4) == 1 && pq8_chunk_count(5, 4) == 2;
+    #assert pq8_chunk_end(-1, 6, 2) == -1 && pq8_chunk_end(3, 6, 2) == -1 && pq8_chunk_end(0, 0, 2) == -1;
+    #assert pq8_chunk_end(0, 5, 2) == 2 && pq8_chunk_end(1, 5, 2) == 4 && pq8_chunk_end(2, 5, 2) == 5;
+
+    sample := [6] u8.['a', 'b', 'c', 'd', 'e', 'f'];
+    #assert pq8_chunk_match(sample[..], 0, 2, "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+    #assert pq8_chunk_match(sample[..], 1, 2, "21e721c35a5823fdb452fa2f9f0a612c74fb952e06927489c6b27a43b817bed4");
+    #assert pq8_chunk_match(sample[..], 2, 2, "4ca669ac3713d1f4aea07dae8dcc0d1c9867d27ea82a3ba4e6158a42206f959b");
+    #assert !pq8_chunk_match(sample[..], 2, 2, "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+    #assert !pq8_chunk_match(sample[..], -1, 2, "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+    #assert !pq8_chunk_match(sample[..], 3, 2, "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603");
+}
+
+#test "pq8 architecture constants, exact tensor counts, and layout planners match pinned models" {
+    #assert pq8_arch_of(0).arch_id == 0 && pq8_arch_of(-1).arch_id == 0 && pq8_arch_of(5).arch_id == 0;
+    #assert !pq8_arch_matches(Pq8Arch.{});
+
+    a1 := pq8_arch_of(PQ8_ARCH_PARAKEET_110M);
+    #assert a1.arch_id == 1 && a1.mels == 80 && a1.channels == 256 && a1.enc_dim == 512 && a1.heads == 8;
+    #assert a1.ff_hidden == 2048 && a1.conv_kernel == 9 && a1.enc_layers == 17 && a1.xscale == 0;
+    #assert a1.vocab_size == 1024 && a1.pred_dim == 640 && a1.pred_layers == 1 && a1.joint_dim == 640 && a1.durations == 5 && a1.use_bias == 1;
+    c1 := pq8_counts(a1);
+    // 110m: sub_f32=139776, layer_f32=22016*17=374272, dec_f32=5120+1280+1030=7430 -> 521478
+    // sub_q8=512*2560=1310720 (40960 blk), layer_q8=6291456 (196608 blk)*17=3342336 -> enc=3383296
+    // dec_q8=656000+3276800+409600+327680+659200=5329280 -> dec=166540 -> total=3549836
+    #assert c1.ok && c1.f32_count == 521478 && c1.enc_q8_blocks == 3383296 && c1.dec_q8_blocks == 166540 && c1.q8_blocks == 3549836;
+
+    a2 := pq8_arch_of(PQ8_ARCH_PARAKEET_06B_V3);
+    #assert a2.arch_id == 2 && a2.mels == 128 && a2.channels == 256 && a2.enc_dim == 1024 && a2.heads == 8;
+    #assert a2.ff_hidden == 4096 && a2.conv_kernel == 9 && a2.enc_layers == 24 && a2.xscale == 0;
+    #assert a2.vocab_size == 8192 && a2.pred_dim == 640 && a2.pred_layers == 2 && a2.joint_dim == 640 && a2.durations == 5 && a2.use_bias == 0;
+    c2 := pq8_counts(a2);
+    // 0.6b-v3: sub_f32=140288, layer_f32=44032*24=1056768, dec_f32=10240+1280+8198=19718 -> 1216774
+    // sub_q8=1024*4096=4194304 (131072 blk), layer_q8=25165824 (786432 blk)*24=18874368 -> enc=19005440
+    // dec_q8=5243520+6553600+409600+655360+5246720=18108800 -> dec=565900 -> total=19571340
+    #assert c2.ok && c2.f32_count == 1216774 && c2.enc_q8_blocks == 19005440 && c2.dec_q8_blocks == 565900 && c2.q8_blocks == 19571340;
+
+    a3 := pq8_arch_of(PQ8_ARCH_NEMOTRON_STREAM_06B);
+    #assert a3.arch_id == 3 && a3.mels == 128 && a3.channels == 256 && a3.enc_dim == 1024 && a3.heads == 8;
+    #assert a3.ff_hidden == 4096 && a3.conv_kernel == 9 && a3.enc_layers == 24 && a3.xscale == 0;
+    #assert a3.vocab_size == 1024 && a3.pred_dim == 640 && a3.pred_layers == 2 && a3.joint_dim == 640 && a3.durations == 0 && a3.use_bias == 0;
+    c3 := pq8_counts(a3);
+    // nemotron: sub_f32=140288, layer_f32=23552*24=565248, dec_f32=10240+1280+1025=12545 -> 718081
+    // sub_q8=1024*4352=4456448 (139264 blk), layer_q8=786432*24=18874368 -> enc=19013632
+    // dec_q8=656000+6553600+409600+655360+656000=8930560 -> dec=279080 -> total=19292712
+    #assert c3.ok && c3.f32_count == 718081 && c3.enc_q8_blocks == 19013632 && c3.dec_q8_blocks == 279080 && c3.q8_blocks == 19292712;
+
+    a4 := pq8_arch_of(PQ8_ARCH_PARAKEET_MICRO);
+    #assert a4.arch_id == 4 && a4.mels == 16 && a4.channels == 16 && a4.enc_dim == 32 && a4.heads == 2;
+    #assert a4.ff_hidden == 64 && a4.conv_kernel == 3 && a4.enc_layers == 1 && a4.xscale == 0;
+    #assert a4.vocab_size == 8 && a4.pred_dim == 32 && a4.pred_layers == 1 && a4.joint_dim == 32 && a4.durations == 3 && a4.use_bias == 1;
+    c4 := pq8_counts(a4);
+    // micro: sub_f32=512+512+32=1056, layer_f32=832+128+96=1056, dec_f32=256+64+12=332 -> 2444
+    // sub_q8=32*32=1024 (32 blk), layer_q8=8192+8192=16384 (512 blk) -> enc=544
+    // dec_q8=288+8192+1024+1024+384=10912 (341 blk) -> total=885
+    #assert c4.ok && c4.f32_count == 2444 && c4.enc_q8_blocks == 544 && c4.dec_q8_blocks == 341 && c4.q8_blocks == 885;
+
+    // Verify Parakeet layout planners match counts and reject invalid layers/archs.
+    #assert pq8_parakeet_sub_at(Pq8Arch.{}).f32_end == 0 && pq8_parakeet_sub_at(a3).f32_end == 0;
+    #assert pq8_parakeet_layer_at(a4, -1).f32_end == 0 && pq8_parakeet_layer_at(a4, 1).f32_end == 0;
+    #assert pq8_parakeet_dec_at(a3).f32_end == 0;
+
+    sub4 := pq8_parakeet_sub_at(a4);
+    #assert sub4.conv0_w == 0 && sub4.conv0_b == 144 && sub4.dw1_w == 160 && sub4.dw1_b == 304;
+    #assert sub4.pw1_w == 320 && sub4.pw1_b == 576 && sub4.dw2_w == 592 && sub4.dw2_b == 736;
+    #assert sub4.pw2_w == 752 && sub4.pw2_b == 1008 && sub4.out_b == 1024 && sub4.f32_end == 1056;
+    #assert sub4.out_q8_blk == 0 && sub4.q8_end_blk == 32;
+
+    l4 := pq8_parakeet_layer_at(a4, 0);
+    #assert l4.ff1_norm == 1056 && l4.ff1_b1 == 1120 && l4.ff1_b2 == 1184;
+    #assert l4.att_norm == 1216 && l4.att_bq == 1280 && l4.att_bk == 1312 && l4.att_bv == 1344 && l4.att_bo == 1376 && l4.att_u == 1408 && l4.att_v == 1440;
+    #assert l4.conv_norm == 1472 && l4.conv_bpw1 == 1536 && l4.conv_dw_w == 1600 && l4.conv_dw_b == 1696 && l4.conv_bn == 1728 && l4.conv_bpw2 == 1856;
+    #assert l4.ff2_norm == 1888 && l4.ff2_b1 == 1952 && l4.ff2_b2 == 2016 && l4.out_norm == 2048 && l4.f32_end == 2112;
+    #assert l4.ff1_w1_blk == 32 && l4.ff1_w2_blk == 96 && l4.att_q_blk == 160 && l4.att_k_blk == 192 && l4.att_v_blk == 224 && l4.att_o_blk == 256 && l4.att_pos_blk == 288;
+    #assert l4.conv_pw1_blk == 320 && l4.conv_pw2_blk == 384 && l4.ff2_w1_blk == 416 && l4.ff2_w2_blk == 480 && l4.q8_end_blk == 544;
+
+    d4 := pq8_parakeet_dec_at(a4);
+    #assert d4.lstm_b_base == 2112 && d4.pred_b == 2368 && d4.enc_b == 2400 && d4.head_b == 2432 && d4.f32_end == c4.f32_count;
+    #assert d4.embed_blk == 544 && d4.lstm_w_base_blk == 553 && d4.lstm_gate_blocks == 128;
+    #assert d4.pred_w_blk == 809 && d4.enc_w_blk == 841 && d4.head_w_blk == 873 && d4.q8_end_blk == c4.q8_blocks && d4.outputs == 12;
+
+    d1 := pq8_parakeet_dec_at(a1);
+    d2 := pq8_parakeet_dec_at(a2);
+    #assert d1.f32_end == c1.f32_count && d1.q8_end_blk == c1.q8_blocks;
+    #assert d2.f32_end == c2.f32_count && d2.q8_end_blk == c2.q8_blocks;
+    l2_1 := pq8_parakeet_layer_at(a2, 1);
+    #assert l2_1.ff1_norm == pq8_parakeet_layer_at(a2, 0).f32_end && l2_1.ff1_w1_blk == pq8_parakeet_layer_at(a2, 0).q8_end_blk;
+}
+
+#test "pq8 16KB-aligned headers roundtrip and fail closed on every corrupted field" {
+    for id: 1..<5 {
+        a := pq8_arch_of(id);
+        c := pq8_counts(a);
+        for field: 0..<14 {
+            bad := a;
+            if field == 0 { bad.mels += 1; }
+            if field == 1 { bad.channels += 1; }
+            if field == 2 { bad.enc_dim += 1; }
+            if field == 3 { bad.heads += 1; }
+            if field == 4 { bad.ff_hidden += 1; }
+            if field == 5 { bad.conv_kernel += 1; }
+            if field == 6 { bad.enc_layers += 1; }
+            if field == 7 { bad.xscale += 1; }
+            if field == 8 { bad.vocab_size += 1; }
+            if field == 9 { bad.pred_dim += 1; }
+            if field == 10 { bad.pred_layers += 1; }
+            if field == 11 { bad.joint_dim += 1; }
+            if field == 12 { bad.durations += 1; }
+            if field == 13 { bad.use_bias += 1; }
+            #assert !pq8_arch_matches(bad) && !pq8_counts(bad).ok;
+        }
+
+        min_vb := 2 * a.vocab_size;
+        #assert pq8_plan_file(id, min_vb - 1).arch.arch_id == 0;
+        #assert pq8_plan_file(id, PQ8_VOCAB_BYTES_MAX + 1).arch.arch_id == 0;
+        h_min := pq8_plan_file(id, min_vb);
+        h_max := pq8_plan_file(id, PQ8_VOCAB_BYTES_MAX);
+        #assert h_min.arch.arch_id == id && h_max.arch.arch_id == id;
+        #assert h_min.vocab_off == PQ8_PAGE;
+        #assert h_min.f32_off == pq8_align_page(PQ8_PAGE + min_vb);
+        #assert h_min.q8_off == pq8_align_page(h_min.f32_off + 4 * c.f32_count);
+        #assert h_min.scale_off == pq8_align_page(h_min.q8_off + 32 * c.q8_blocks);
+        #assert h_min.total_bytes == pq8_align_page(h_min.scale_off + 2 * c.q8_blocks);
+
+        raw: [128] u8;
+        for z: 0..<128 { raw[z] = 0xff; }
+        #assert pq8_write_header(h_min, raw[0..<127]) == Pq8Status.capacity;
+        #assert pq8_write_header(h_min, raw[..]) == Pq8Status.ok;
+
+        parsed: [1] Pq8Header;
+        #assert pq8_admit_header(raw[..], h_min.total_bytes, parsed[0..<0]) == Pq8Status.capacity;
+        #assert pq8_admit_header(raw[0..<127], h_min.total_bytes, parsed[..]) == Pq8Status.size;
+        #assert pq8_admit_header(raw[..], PQ8_PAGE - 1, parsed[..]) == Pq8Status.size;
+        #assert pq8_admit_header(raw[..], 0, parsed[..]) == Pq8Status.size;
+        #assert pq8_admit_header(raw[..], h_min.total_bytes + 1, parsed[..]) == Pq8Status.align;
+        #assert pq8_admit_header(raw[..], h_min.total_bytes + PQ8_PAGE, parsed[..]) == Pq8Status.size;
+        #assert pq8_admit_header(raw[..], h_min.total_bytes, parsed[..]) == Pq8Status.ok;
+        #assert parsed[0].total_bytes == h_min.total_bytes && parsed[0].q8_blocks == h_min.q8_blocks;
+
+        // Corrupt magic, version, every u32 arch field, and every 64-bit span field.
+        for b_idx: 0..<8 {
+            mut_raw := raw;
+            mut_raw[b_idx] ^= 1;
+            #assert pq8_admit_header(mut_raw[..], h_min.total_bytes, parsed[..]) == Pq8Status.magic;
+        }
+        mut_ver := raw; pq8_put_u32(mut_ver[..], 8, 2);
+        #assert pq8_admit_header(mut_ver[..], h_min.total_bytes, parsed[..]) == Pq8Status.version;
+        #assert pq8_admit_header(mut_ver[..], PQ8_PAGE, parsed[..]) == Pq8Status.version;
+        #assert pq8_admit_header(mut_ver[..], PQ8_PAGE - 1, parsed[..]) == Pq8Status.size;
+        for af: 0..<15 {
+            mut_arch := raw;
+            off := 12 + 4 * af;
+            pq8_put_u32(mut_arch[..], off, pq8_get_u32(mut_arch[..], off) + 99);
+            #assert pq8_admit_header(mut_arch[..], h_min.total_bytes, parsed[..]) == Pq8Status.arch;
+        }
+
+        for s_idx: 0..<7 {
+            mut_span := raw;
+            off := 72 + 8 * s_idx;
+            old_v := pq8_get_u64(mut_span[..], off);
+            pq8_put_u64(mut_span[..], off, ifx s_idx == 1 then (min_vb - 1) else (old_v + PQ8_PAGE));
+            #assert pq8_admit_header(mut_span[..], h_min.total_bytes, parsed[..]) == Pq8Status.span;
+        }
+        // Valid-looking vocab_bytes + 1 shifts only total/f32_off when near page edge or vocab_bytes mismatch:
+        mut_vb := raw;
+        pq8_put_u64(mut_vb[..], 80, PQ8_PAGE + 1);
+        #assert pq8_admit_header(mut_vb[..], h_min.total_bytes, parsed[..]) == Pq8Status.span;
+        mut_hi := raw;
+        mut_hi[79] = 0x80;
+        #assert pq8_admit_header(mut_hi[..], h_min.total_bytes, parsed[..]) == Pq8Status.span;
+
+        bad_h := h_min; bad_h.arch.arch_id = 0;
+        #assert pq8_write_header(bad_h, raw[..]) == Pq8Status.arch;
+        bad_h = h_min; bad_h.arch.heads = 3;
+        #assert pq8_write_header(bad_h, raw[..]) == Pq8Status.arch;
+        for w_idx: 0..<7 {
+            bh := h_min;
+            if w_idx == 0 { bh.vocab_off += PQ8_PAGE; }
+            if w_idx == 1 { bh.f32_off += PQ8_PAGE; }
+            if w_idx == 2 { bh.f32_count += 1; }
+            if w_idx == 3 { bh.q8_off += PQ8_PAGE; }
+            if w_idx == 4 { bh.q8_blocks += 1; }
+            if w_idx == 5 { bh.scale_off += PQ8_PAGE; }
+            if w_idx == 6 { bh.total_bytes += PQ8_PAGE; }
+            #assert pq8_write_header(bh, raw[..]) == Pq8Status.span;
+        }
+    }
+    #assert pq8_plan_file(0, 2048).arch.arch_id == 0;
+}
+
+#test "pq8 vocab table reader validates exact extents and zero-copy UTF-8 slices" {
+    vbuf := [13] u8.[5, 0, 0, 0, 2, 0, '<', 'u', 'n', 'k', '>', 'a', 'b'];
+    pieces: [3] string;
+    #assert pq8_admit_vocab_table(vbuf[..], 0, pieces[..]) == Pq8Status.arch;
+    #assert pq8_admit_vocab_table(vbuf[..], 16385, pieces[..]) == Pq8Status.arch;
+    #assert pq8_admit_vocab_table(vbuf[..], 3, pieces[0..<2]) == Pq8Status.capacity;
+    #assert pq8_admit_vocab_table(vbuf[0..<5], 3, pieces[..]) == Pq8Status.size;
+    #assert pq8_admit_vocab_table(vbuf[..], 3, pieces[..]) == Pq8Status.ok;
+    #assert pieces[0] == "<unk>" && pieces[1] == "" && pieces[2] == "ab";
+
+    extra: [14] u8;
+    for i: 0..<13 { extra[i] = vbuf[i]; }
+    #assert pq8_admit_vocab_table(extra[..], 3, pieces[..]) == Pq8Status.span;
+    #assert pq8_admit_vocab_table(vbuf[0..<12], 3, pieces[..]) == Pq8Status.span;
+
+    long_v: [259] u8;
+    long_v[0] = 1; long_v[1] = 1; // 257 with exact buf.count = 2 + 257 = 259
+    pieces1: [1] string;
+    #assert pq8_admit_vocab_table(long_v[..], 1, pieces1[..]) == Pq8Status.span;
+    ok256: [258] u8;
+    ok256[0] = 0; ok256[1] = 1; // 256
+    #assert pq8_admit_vocab_table(ok256[..], 1, pieces1[..]) == Pq8Status.ok && pieces1[0].count == 256;
+    empty1: [2] u8;
+    #assert pq8_admit_vocab_table(empty1[..], 1, pieces1[..]) == Pq8Status.ok && pieces1[0].count == 0;
+    max_pieces: [16384] string;
+    huge_vbuf: [65537] u8;
+    #assert pq8_admit_vocab_table(huge_vbuf[0..<32768], 16384, max_pieces[..]) == Pq8Status.ok;
+    #assert pq8_admit_vocab_table(huge_vbuf[0..<65536], 1, pieces1[..]) == Pq8Status.span;
+    #assert pq8_admit_vocab_table(huge_vbuf[..], 1, pieces1[..]) == Pq8Status.size;
+}
+
+#test "pq8 FP16 scale codec, -128 refusal, quantizer, and #ref_of W8A8/W8A32 twins" {
+    z := 0.0f32;
+    pos_inf := 1.0f32 / z;
+    neg_inf := -1.0f32 / z;
+    nan_val := z / z;
+
+    // FP16 edge cases: +0.0, subnormals, normals, max normal 65504.0, -0.0, negative, Inf, NaN.
+    #assert pq8_f16_valid(0x0000) && pq8_f16_to_f32(0x0000) == 0.0f32;
+    #assert pq8_f16_valid(0x0001) && pq8_f16_to_f32(0x0001) == 0.000000059604644775390625f32;
+    #assert pq8_f16_valid(0x03ff) && pq8_f16_to_f32(0x03ff) == 0.00006097555160522461f32;
+    #assert pq8_f16_valid(0x0400) && pq8_f16_to_f32(0x0400) == 0.00006103515625f32;
+    #assert pq8_f16_valid(0x3c00) && pq8_f16_to_f32(0x3c00) == 1.0f32;
+    #assert pq8_f16_valid(0x3e00) && pq8_f16_to_f32(0x3e00) == 1.5f32;
+    #assert pq8_f16_valid(0x7bff) && pq8_f16_to_f32(0x7bff) == 65504.0f32;
+    #assert !pq8_f16_valid(0x8000) && pq8_f16_to_f32(0x8000) == 0.0f32;
+    #assert !pq8_f16_valid(0xbc00) && !pq8_f16_valid(0x7c00) && !pq8_f16_valid(0x7e00);
+    #assert pq8_f16_to_f32(0x7c00) == 0.0f32 && pq8_f16_to_f32(0x7e00) == 0.0f32;
+
+    #assert pq8_f32_to_f16(0.0f32) == 0x0000;
+    #assert pq8_f32_to_f16(-0.0f32) == 0x0000;
+    #assert pq8_f32_to_f16(-1.0f32) == 0x0000;
+    #assert pq8_f32_to_f16(pos_inf) == 0x0000 && pq8_f32_to_f16(neg_inf) == 0x0000 && pq8_f32_to_f16(nan_val) == 0x0000;
+    #assert pq8_f32_to_f16(1.0f32) == 0x3c00 && pq8_f32_to_f16(1.5f32) == 0x3e00;
+    #assert pq8_f32_to_f16(65504.0f32) == 0x7bff && pq8_f32_to_f16(70000.0f32) == 0x7bff;
+
+    // Exact subnormal & tie-to-even boundaries in pq8_f32_to_f16:
+    p_m24 := 0.000000059604644775390625f32; // 2^-24 (f_exp = 103)
+    p_m25 := 0.5f32 * p_m24;                // 2^-25 (f_exp = 102, exact halfway to 0 -> ties to even 0!)
+    p_m26 := 0.5f32 * p_m25;                // 2^-26 (f_exp = 101 -> underflow 0)
+    p_m48 := p_m24 * p_m24;                 // 2^-48 (1 ULP of f32 at 2^-25!)
+    #assert pq8_f32_to_f16(p_m26) == 0x0000;
+    #assert pq8_f32_to_f16(p_m25) == 0x0000;
+    #assert pq8_f32_to_f16(p_m25 + p_m48) == 0x0001; // 1 f32 ULP above 2^-25 (tests bit 0 of rem_mask!)
+    #assert pq8_f32_to_f16(p_m24) == 0x0001;
+    #assert pq8_f32_to_f16(p_m24 + p_m25) == 0x0002;
+    #assert pq8_f32_to_f16(2.0f32 * p_m24 + p_m25) == 0x0002;
+    p_m14 := 0.00006103515625f32; // 2^-14 (f_exp = 113 -> 0x0400)
+    #assert pq8_f32_to_f16(p_m14) == 0x0400;
+    #assert pq8_f32_to_f16(p_m14 - p_m24) == 0x03ff;
+    #assert pq8_f32_to_f16(p_m14 - p_m25) == 0x0400;
+    // Normal tie-to-even + 1 f32 ULP above tie (tests rem > 0x1000 vs 0x1001):
+    half_ulp1 := 0.00048828125f32;
+    ulp_f32_1 := 0.00000011920928955078125f32; // 2^-23
+    #assert pq8_f32_to_f16(1.0f32 + half_ulp1) == 0x3c00;
+    #assert pq8_f32_to_f16(1.0f32 + half_ulp1 + ulp_f32_1) == 0x3c01;
+    #assert pq8_f32_to_f16(1.0f32 + 3.0f32 * half_ulp1) == 0x3c02;
+    #assert pq8_f32_to_f16(2.0f32 - half_ulp1) == 0x4000;
+    #assert pq8_f32_to_f16(65504.0f32 - 32.0f32) == 0x7bfe;
+    #assert pq8_f32_to_f16(65519.0f32) == 0x7bff;
+    #assert pq8_f32_to_f16(65520.0f32) == 0x7bff; // f_exp=142 carry -> h_exp=0x7c00 clamp
+    #assert pq8_f32_to_f16(65536.0f32) == 0x7bff; // f_exp=143 > 142 clamp
+
+    // Block validation: strictly refuses -128 and invalid scales.
+    codes: [64] s8;
+    scales := [2] u16.[0x3c00, 0x0000];
+    #assert pq8_validate_blocks(codes[0..<0], scales[0..<0]) == Pq8Status.size;
+    #assert pq8_validate_blocks(codes[0..<31], scales[0..<1]) == Pq8Status.size;
+    #assert pq8_validate_blocks(codes[0..<33], scales[0..<1]) == Pq8Status.size;
+    #assert pq8_validate_blocks(codes[..], scales[0..<1]) == Pq8Status.size;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.ok;
+    codes[37] = -127;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.ok;
+    codes[37] = -128;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.int8;
+    codes[37] = 127;
+    scales[1] = 0x8000;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.scale;
+    scales[1] = 0x7c00;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.scale;
+
+    // Quantizer: unique max at i=0, non-unit scale 0.5 (amax = 63.5), dirty zero-block prefill.
+    src: [64] f32;
+    for i: 0..<32 { src[i] = f32(i - 16) * 0.5f32; }
+    src[0] = -63.5f32; // unique extremum at index 0 -> scale = 0.5 = 0x3800, inv = 2.0 != 0.5
+    src[31] = 31.75f32; // -> +64
+    for i: 0..<64 { codes[i] = 9; }
+    scales[0] = 0x1234; scales[1] = 0x1234;
+    #assert pq8_quantize_blocks(src[0..<0], codes[..], scales[..]) == Pq8Status.size;
+    #assert pq8_quantize_blocks(src[0..<31], codes[..], scales[..]) == Pq8Status.size;
+    #assert pq8_quantize_blocks(src[0..<33], codes[..], scales[..]) == Pq8Status.size;
+    #assert pq8_quantize_blocks(src[..], codes[0..<63], scales[..]) == Pq8Status.capacity;
+    #assert pq8_quantize_blocks(src[..], codes[..], scales[0..<1]) == Pq8Status.capacity;
+    #assert pq8_quantize_blocks(src[..], codes[..], scales[..]) == Pq8Status.ok;
+    #assert pq8_validate_blocks(codes[..], scales[..]) == Pq8Status.ok;
+    #assert codes[0] == -127 && codes[31] == 64 && codes[16] == 0 && codes[17] == 1 && codes[15] == -1;
+    #assert scales[0] == 0x3800 && scales[1] == 0;
+    for i: 32..<64 { #assert codes[i] == 0; }
+
+    edge_src := src; edge_src[5] = 1000.0f32; edge_src[6] = -1000.0f32;
+    #assert pq8_quantize_blocks(edge_src[..], codes[..], scales[..]) == Pq8Status.ok;
+    bad_src := src; bad_src[5] = 1000.5f32;
+    #assert pq8_quantize_blocks(bad_src[..], codes[..], scales[..]) == Pq8Status.number;
+    bad_src[5] = -1000.5f32;
+    #assert pq8_quantize_blocks(bad_src[..], codes[..], scales[..]) == Pq8Status.number;
+    bad_src[5] = nan_val;
+    #assert pq8_quantize_blocks(bad_src[..], codes[..], scales[..]) == Pq8Status.number;
+
+    // Activation quantizer: unique extremum at index 0, non-unit scale 0.25 (amax = 31.75, inv = 4.0).
+    act: [64] f32;
+    act_i8: [64] s8;
+    act_sc: [2] f32;
+    for i: 0..<64 {
+        src[i] = f32((i * 11) % 29 - 14) * 0.125f32;
+        act[i] = f32((i % 16) - 8) * 0.25f32;
+        act_i8[i] = 11;
+    }
+    act[0] = -31.75f32; // unique extremum in block 0 at i=0 -> sc = 0.25, inv = 4.0
+    act[32] = 63.5f32;  // unique extremum in block 1 at i=0 -> sc = 0.5, inv = 2.0
+    act_sc[0] = 99.0f32; act_sc[1] = 99.0f32;
+    #assert pq8_quantize_blocks(src[..], codes[..], scales[..]) == Pq8Status.ok;
+    #assert pq8_quantize_act_blocks(act[0..<0], act_i8[..], act_sc[..]) == Pq8Status.size;
+    #assert pq8_quantize_act_blocks(act[0..<31], act_i8[..], act_sc[..]) == Pq8Status.size;
+    #assert pq8_quantize_act_blocks(act[0..<33], act_i8[..], act_sc[..]) == Pq8Status.size;
+    #assert pq8_quantize_act_blocks(act[..], act_i8[0..<63], act_sc[..]) == Pq8Status.capacity;
+    #assert pq8_quantize_act_blocks(act[..], act_i8[..], act_sc[0..<1]) == Pq8Status.capacity;
+    #assert pq8_quantize_act_blocks(act[..], act_i8[..], act_sc[..]) == Pq8Status.ok;
+    #assert act_sc[0] == 0.25f32 && act_sc[1] == 0.5f32;
+    #assert act_i8[0] == -127 && act_i8[9] == 1 && act_i8[7] == -1 && act_i8[32] == 127;
+    for c: act_i8 { #assert c >= -127 && c <= 127; }
+
+    zero_act: [32] f32;
+    zero_i8: [32] s8;
+    zero_sc := [1] f32.[9.0f32];
+    for i: 0..<32 { zero_i8[i] = 7; }
+    #assert pq8_quantize_act_blocks(zero_act[..], zero_i8[..], zero_sc[..]) == Pq8Status.ok;
+    #assert zero_sc[0] == 0.0f32 && zero_i8[0] == 0 && zero_i8[31] == 0;
+    edge_act := zero_act; edge_act[0] = 100000.0f32; edge_act[1] = -100000.0f32;
+    #assert pq8_quantize_act_blocks(edge_act[..], zero_i8[..], zero_sc[..]) == Pq8Status.ok;
+    bad_act := zero_act; bad_act[0] = 100001.0f32;
+    #assert pq8_quantize_act_blocks(bad_act[..], zero_i8[..], zero_sc[..]) == Pq8Status.number;
+    bad_act[0] = neg_inf;
+    #assert pq8_quantize_act_blocks(bad_act[..], zero_i8[..], zero_sc[..]) == Pq8Status.number;
+    bad_act[0] = nan_val;
+    #assert pq8_quantize_act_blocks(bad_act[..], zero_i8[..], zero_sc[..]) == Pq8Status.number;
+
+    // Exact integer dot checks so every lane/index/scale in both #ref_of and implementation is pinned to 0 ULP.
+    ex_w: [64] s8;
+    ex_x: [64] s8;
+    ex_xf: [64] f32;
+    for i: 0..<64 {
+        ex_w[i] = cast,trunc(s8)(i - 30);
+        ex_x[i] = cast,trunc(s8)(17 - (i % 35));
+        ex_xf[i] = f32(ex_x[i]) * 0.5f32;
+    }
+    ex_ws := [2] u16.[0x3c00, 0x4000]; // 1.0, 2.0
+    ex_xs := [2] f32.[0.5f32, 0.25f32];
+    b0_sum := 0;
+    b1_sum := 0;
+    for i: 0..<32 {
+        b0_sum += cast(int)ex_w[i] * cast(int)ex_x[i];
+        b1_sum += cast(int)ex_w[32 + i] * cast(int)ex_x[32 + i];
+    }
+    want_w8a8 := 1.25f32 + f32(b0_sum) * 0.5f32 + f32(b1_sum) * 0.5f32;
+    want_w8a32 := 1.25f32 + f32(b0_sum) * 0.5f32 + f32(b1_sum) * 1.0f32;
+    #assert pq8_dot_row_w8a8_ref(ex_w[..], ex_ws[..], ex_x[..], ex_xs[..], 1.25f32) == want_w8a8;
+    #assert pq8_dot_row_w8a8(ex_w[..], ex_ws[..], ex_x[..], ex_xs[..], 1.25f32) == want_w8a8;
+    #assert pq8_dot_row_w8a32_ref(ex_w[..], ex_ws[..], ex_xf[..], 1.25f32) == want_w8a32;
+    #assert pq8_dot_row_w8a32(ex_w[..], ex_ws[..], ex_xf[..], 1.25f32) == want_w8a32;
+
+    #assert pq8_sdot4_ref(0x817f02ff, 0x01020304, 10) == 10 + (-4) + 6 + 254 + (-127);
+    #assert pq8_sdot4(0x817f02ff, 0x01020304, 10) == 10 + (-4) + 6 + 254 + (-127);
+}
+
+#forall "pq8 quantizer never emits -128 across arbitrary signs and magnitudes" seed: 0..<32 {
+    row: [32] f32;
+    codes: [32] s8;
+    sc: [1] u16;
+    mag := f32(seed) * 0.03125f32;
+    for i: 0..<32 {
+        s := ifx ((i + seed) % 2) == 0 then -1.0f32 else 1.0f32;
+        row[i] = s * mag * f32((i * 5 + seed) % 17);
+    }
+    #assert pq8_quantize_blocks(row[..], codes[..], sc[..]) == Pq8Status.ok;
+    #assert pq8_validate_blocks(codes[..], sc[..]) == Pq8Status.ok;
+}

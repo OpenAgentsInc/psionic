@@ -1,0 +1,62 @@
+// Build the .pq8 (PQ8V0001) mobile voice quantizer & chunked SHA-256 manifest CLI.
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+
+Pq8ToolPaths :: struct { data: [16384] u8; n: int; }
+
+pqt_path :: (p: [] Pq8ToolPaths, a: string, b: string) -> string {
+    at := p[0].n;
+    for c: a { p[0].data[p[0].n] = c; p[0].n += 1; }
+    p[0].data[p[0].n] = '/'; p[0].n += 1;
+    for c: b { p[0].data[p[0].n] = c; p[0].n += 1; }
+    return cast(string)p[0].data[at..<p[0].n];
+}
+
+pqt_run :: (argv: [] string, out: [] u8, deadline: int) -> int {
+    left := deadline - proc_now_ms();
+    if left <= 0 { tool_errln("parakeet-pq8 build timed out"); return -1; }
+    err: [65536] u8;
+    r := proc_run(argv, ifx left < 180000 then left else 180000, out, err[..]);
+    if r.started != 0 || r.status != 0 || r.timed_out || r.cut {
+        tool_errln(cast(string)err[0..<r.err_n]);
+        return -1;
+    }
+    return r.out_n;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    if !args_load(args[..]) || args_count(args[..]) > 1 {
+        tool_errln("usage: parakeet-pq8 [OUTPUT_DIR]");
+        return 2;
+    }
+    dir := ifx args_count(args[..]) == 1 then args_at(args[..], 0) else "psionic/build/parakeet-pq8";
+    if dir.count < 1 || dir.count > 512 { return 2; }
+    p: [1] Pq8ToolPaths;
+    env: [4096] u8;
+    coax := proc_getenv("COAX", env[..]);
+    if coax == "" { coax = "coax/bin/coax"; }
+    out: [16777216] u8;
+    deadline := proc_now_ms() + 600000;
+
+    mk := [3] string.["mkdir", "-p", dir];
+    if pqt_run(mk[..], out[..], deadline) < 0 { return 1; }
+
+    lib_c := pqt_path(p[..], dir, "parakeet-pq8-lib.c");
+    lib_h := pqt_path(p[..], dir, "parakeet-pq8-lib.h");
+    bin   := pqt_path(p[..], dir, "psionic-parakeet-pq8");
+
+    gen := [9] string.[coax, "c", "psionic/tools/parakeet-pq8-lib.coax", "--pkg", "coax=coax/lib", "--release", "--library", "--header", lib_h];
+    n := pqt_run(gen[..], out[..], deadline);
+    if n < 0 || !fs_write(lib_c, cast(string)out[0..<n]) { return 1; }
+
+    cc_cmd := [14] string.["cc", "-std=c11", "-O2", "-ffp-contract=off", "-fno-fast-math", "-Wno-unused-function", "-Wno-unknown-pragmas", "-I", dir, lib_c, "psionic/tools/parakeet-pq8-quantize.c", "-lpthread", "-lm", "-o"];
+    full := [15] string.[cc_cmd[0], cc_cmd[1], cc_cmd[2], cc_cmd[3], cc_cmd[4], cc_cmd[5], cc_cmd[6], cc_cmd[7], cc_cmd[8], cc_cmd[9], cc_cmd[10], cc_cmd[11], cc_cmd[12], cc_cmd[13], bin];
+    if pqt_run(full[..], out[..], deadline) < 0 { return 1; }
+
+    print("%\n", bin);
+    return 0;
+}

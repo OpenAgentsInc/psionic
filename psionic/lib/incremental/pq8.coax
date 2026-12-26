@@ -1,0 +1,180 @@
+// Authority admission and exact PQ8V0001 layout planners for causal 160 ms
+// psionic-nemotron-streaming-en-q8 (24-layer causal FastConformer, 70-row KV
+// ring, 8-row causal depthwise conv state, 2-layer RNNT).
+#authority;
+#load "../parakeet/pq8.coax";
+
+IAS_PQ8_WORK_FLOATS :: 800000;
+IAS_PQ8_STATE_FLOATS :: 7181616;
+IAS_PQ8_DIRTY_BYTES :: 31926464;
+IAS_PQ8_HEADROOM_MIN :: 134217728;
+
+IasPq8SubAt :: struct {
+    conv0_w: int; conv0_b: int;
+    dw1_w: int; dw1_b: int;
+    pw1_w: int; pw1_b: int;
+    dw2_w: int; dw2_b: int;
+    pw2_w: int; pw2_b: int;
+    out_b: int; f32_end: int;
+    out_q8_blk: int; q8_end_blk: int;
+}
+
+IasPq8LayerAt :: struct {
+    dw_w: int;
+    conv_bn_b: int; conv_bn_g: int;
+    conv_norm_b: int; conv_norm_g: int;
+    ff1_norm_b: int; ff1_norm_g: int;
+    ff2_norm_b: int; ff2_norm_g: int;
+    out_norm_b: int; out_norm_g: int;
+    att_norm_b: int; att_norm_g: int;
+    pos_bias_uv: int;
+    f32_end: int;
+    conv_pw1_blk: int; conv_pw2_blk: int;
+    ff1_w1_blk: int; ff1_w2_blk: int;
+    ff2_w1_blk: int; ff2_w2_blk: int;
+    att_k_blk: int; att_o_blk: int; att_q_blk: int; att_pos_blk: int; att_v_blk: int;
+    q8_end_blk: int;
+}
+
+IasPq8DecAt :: struct {
+    enc_b: int;
+    lstm0_b_ih: int; lstm0_b_hh: int;
+    lstm1_b_ih: int; lstm1_b_hh: int;
+    pred_b: int;
+    head_b: int;
+    f32_end: int;
+    enc_w_blk: int;
+    embed_blk: int;
+    lstm0_w_ih_blk: int; lstm0_w_hh_blk: int;
+    lstm1_w_ih_blk: int; lstm1_w_hh_blk: int;
+    pred_w_blk: int;
+    head_w_blk: int;
+    q8_end_blk: int;
+}
+
+ias_pq8_admit :: (hdr_bytes: [] const u8, file_bytes: int, out: [] Pq8Header) -> Pq8Status #export_c #effects(all) {
+    st := pq8_admit_header(hdr_bytes, file_bytes, out);
+    if st != Pq8Status.ok { return st; }
+    if out[0].arch.arch_id != PQ8_ARCH_NEMOTRON_STREAM_06B {
+        out[0] = Pq8Header.{};
+        return Pq8Status.arch;
+    }
+    return Pq8Status.ok;
+}
+
+ias_pq8_headroom_ok :: (headroom_bytes: int) -> bool #export_c #effects(all) {
+    return headroom_bytes >= IAS_PQ8_HEADROOM_MIN;
+}
+
+ias_pq8_sub_at :: () -> IasPq8SubAt #export_c #effects(all) {
+    return IasPq8SubAt.{
+        conv0_w = 0, conv0_b = 2304,
+        dw1_w = 2560, dw1_b = 4864,
+        pw1_w = 5120, pw1_b = 70656,
+        dw2_w = 70912, dw2_b = 73216,
+        pw2_w = 73472, pw2_b = 139008,
+        out_b = 139264, f32_end = 140288,
+        out_q8_blk = 0, q8_end_blk = 139264
+    };
+}
+
+ias_pq8_layer_at :: (layer: int) -> IasPq8LayerAt #export_c #effects(all) {
+    if layer < 0 || layer >= 24 { return IasPq8LayerAt.{}; }
+    fb := 140288 + layer * 23552;
+    qb := 139264 + layer * 786432;
+    return IasPq8LayerAt.{
+        dw_w = fb,
+        conv_bn_b = fb + 9216, conv_bn_g = fb + 10240,
+        conv_norm_b = fb + 11264, conv_norm_g = fb + 12288,
+        ff1_norm_b = fb + 13312, ff1_norm_g = fb + 14336,
+        ff2_norm_b = fb + 15360, ff2_norm_g = fb + 16384,
+        out_norm_b = fb + 17408, out_norm_g = fb + 18432,
+        att_norm_b = fb + 19456, att_norm_g = fb + 20480,
+        pos_bias_uv = fb + 21504,
+        f32_end = fb + 23552,
+        conv_pw1_blk = qb, conv_pw2_blk = qb + 65536,
+        ff1_w1_blk = qb + 98304, ff1_w2_blk = qb + 229376,
+        ff2_w1_blk = qb + 360448, ff2_w2_blk = qb + 491520,
+        att_k_blk = qb + 622592, att_o_blk = qb + 655360,
+        att_q_blk = qb + 688128, att_pos_blk = qb + 720896, att_v_blk = qb + 753664,
+        q8_end_blk = qb + 786432
+    };
+}
+
+ias_pq8_dec_at :: () -> IasPq8DecAt #export_c #effects(all) {
+    fb := 705536;
+    qb := 19013632;
+    return IasPq8DecAt.{
+        enc_b = fb,
+        lstm0_b_ih = fb + 640, lstm0_b_hh = fb + 3200,
+        lstm1_b_ih = fb + 5760, lstm1_b_hh = fb + 8320,
+        pred_b = fb + 10880,
+        head_b = fb + 11520,
+        f32_end = fb + 12545,
+        enc_w_blk = qb,
+        embed_blk = qb + 20480,
+        lstm0_w_ih_blk = qb + 40980, lstm0_w_hh_blk = qb + 92180,
+        lstm1_w_ih_blk = qb + 143380, lstm1_w_hh_blk = qb + 194580,
+        pred_w_blk = qb + 245780,
+        head_w_blk = qb + 258580,
+        q8_end_blk = qb + 279080
+    };
+}
+
+#test "ias pq8 admission, Jetsam headroom floor, and 24-layer causal layout match PQ8_ARCH_NEMOTRON_STREAM_06B" {
+    #assert IAS_PQ8_DIRTY_BYTES == (IAS_PQ8_WORK_FLOATS + IAS_PQ8_STATE_FLOATS) * 4;
+    #assert !ias_pq8_headroom_ok(IAS_PQ8_HEADROOM_MIN - 1) && ias_pq8_headroom_ok(IAS_PQ8_HEADROOM_MIN);
+
+    a3 := pq8_arch_of(PQ8_ARCH_NEMOTRON_STREAM_06B);
+    c3 := pq8_counts(a3);
+    sub := ias_pq8_sub_at();
+    #assert sub.conv0_w == 0 && sub.conv0_b == 2304 && sub.dw1_w == 2560 && sub.dw1_b == 4864;
+    #assert sub.pw1_w == 5120 && sub.pw1_b == 70656 && sub.dw2_w == 70912 && sub.dw2_b == 73216;
+    #assert sub.pw2_w == 73472 && sub.pw2_b == 139008 && sub.out_b == 139264 && sub.f32_end == 140288;
+    #assert sub.out_q8_blk == 0 && sub.q8_end_blk == 139264;
+
+    #assert ias_pq8_layer_at(-1).f32_end == 0 && ias_pq8_layer_at(24).f32_end == 0;
+    l0 := ias_pq8_layer_at(0);
+    #assert l0.dw_w == 140288 && l0.conv_bn_b == 149504 && l0.conv_bn_g == 150528;
+    #assert l0.conv_norm_b == 151552 && l0.conv_norm_g == 152576;
+    #assert l0.ff1_norm_b == 153600 && l0.ff1_norm_g == 154624;
+    #assert l0.ff2_norm_b == 155648 && l0.ff2_norm_g == 156672;
+    #assert l0.out_norm_b == 157696 && l0.out_norm_g == 158720;
+    #assert l0.att_norm_b == 159744 && l0.att_norm_g == 160768;
+    #assert l0.pos_bias_uv == 161792 && l0.f32_end == 163840;
+    #assert l0.conv_pw1_blk == 139264 && l0.conv_pw2_blk == 204800;
+    #assert l0.ff1_w1_blk == 237568 && l0.ff1_w2_blk == 368640;
+    #assert l0.ff2_w1_blk == 499712 && l0.ff2_w2_blk == 630784;
+    #assert l0.att_k_blk == 761856 && l0.att_o_blk == 794624 && l0.att_q_blk == 827392;
+    #assert l0.att_pos_blk == 860160 && l0.att_v_blk == 892928 && l0.q8_end_blk == 925696;
+
+    for l: 1..<24 {
+        prev := ias_pq8_layer_at(l - 1);
+        cur := ias_pq8_layer_at(l);
+        #assert cur.dw_w == prev.f32_end && cur.conv_pw1_blk == prev.q8_end_blk;
+    }
+    l23 := ias_pq8_layer_at(23);
+    dec := ias_pq8_dec_at();
+    #assert dec.enc_b == l23.f32_end && dec.enc_w_blk == l23.q8_end_blk;
+    #assert dec.lstm0_b_ih == 706176 && dec.lstm0_b_hh == 708736;
+    #assert dec.lstm1_b_ih == 711296 && dec.lstm1_b_hh == 713856;
+    #assert dec.pred_b == 716416 && dec.head_b == 717056 && dec.f32_end == c3.f32_count;
+    #assert dec.embed_blk == 19034112 && dec.lstm0_w_ih_blk == 19054612 && dec.lstm0_w_hh_blk == 19105812;
+    #assert dec.lstm1_w_ih_blk == 19157012 && dec.lstm1_w_hh_blk == 19208212;
+    #assert dec.pred_w_blk == 19259412 && dec.head_w_blk == 19272212 && dec.q8_end_blk == c3.q8_blocks;
+
+    // Admission accepts Nemotron .pq8 and rejects Parakeet .pq8 or malformed headers.
+    hn := pq8_plan_file(PQ8_ARCH_NEMOTRON_STREAM_06B, 8192);
+    raw_n: [128] u8;
+    #assert pq8_write_header(hn, raw_n[..]) == Pq8Status.ok;
+    out: [1] Pq8Header;
+    #assert ias_pq8_admit(raw_n[0..<64], hn.total_bytes, out[..]) == Pq8Status.size;
+    #assert ias_pq8_admit(raw_n[..], hn.total_bytes, out[..]) == Pq8Status.ok;
+    #assert out[0].arch.arch_id == PQ8_ARCH_NEMOTRON_STREAM_06B;
+
+    hp := pq8_plan_file(PQ8_ARCH_PARAKEET_110M, 8192);
+    raw_p: [128] u8;
+    #assert pq8_write_header(hp, raw_p[..]) == Pq8Status.ok;
+    #assert ias_pq8_admit(raw_p[..], hp.total_bytes, out[..]) == Pq8Status.arch;
+    #assert out[0].arch.arch_id == 0;
+}

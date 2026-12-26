@@ -22,7 +22,7 @@ tool_main :: ()->int #export_c #effects(all) {
  deadline:=proc_now_ms()+840000;args:[1]Args;if !args_load(args[..]) || args_count(args[..])>2 {tool_errln("usage: parakeet-build [OUTPUT_DIRECTORY [SOURCE_ROOT]]");return 2;}
  cwd:[4096]u8;root:=ifx args_count(args[..])==2 then args_at(args[..],1) else fs_cwd(cwd[..]);raw_dir:=ifx args_count(args[..])>=1 then args_at(args[..],0) else "psionic/build/parakeet";
  if root.count<1 || root.count>512 || raw_dir.count<1 || raw_dir.count>512 {tool_errln("invalid source/output directory extent");return 2;}p:[1]PkbPaths;dir:=ifx raw_dir[0]=='/' then raw_dir else pkb_path(p[..],root,raw_dir);env:[4096]u8;ccenv:[4096]u8;coax:=proc_getenv("COAX",env[..]);if coax.count==0 {coax=pkb_path(p[..],root,"coax/bin/coax");}cc:=proc_getenv("COAX_CC",ccenv[..]);if cc.count==0 {cc="cc";}
- runtime_src:=pkb_path(p[..],root,"psionic/lib/parakeet/runtime.coax");fast_src:=pkb_path(p[..],root,"psionic/lib/parakeet/fast.coax");device_src:=pkb_path(p[..],root,"psionic/lib/parakeet/device.coax");metal_src:=pkb_path(p[..],root,"psionic/platform/parakeet-metal.c");host_src:=pkb_path(p[..],root,"psionic/platform/metal-host.m");face_src:=pkb_path(p[..],root,"psionic/platform/parakeet-face.c");platform_inc:=pkb_path(p[..],root,"psionic/platform");runtime_c:=pkb_path(p[..],dir,"parakeet-runtime.c");runtime_h:=pkb_path(p[..],dir,"parakeet-runtime.h");runtime_o:=pkb_path(p[..],dir,"parakeet-runtime.o");face_o:=pkb_path(p[..],dir,"parakeet-face.o");lib_o:=pkb_path(p[..],dir,"psionic-parakeet.o");binary:=pkb_path(p[..],dir,"psionic-parakeet");archive:=pkb_path(p[..],dir,"libpsionic-parakeet.a");
+ runtime_src:=pkb_path(p[..],root,"psionic/lib/parakeet/runtime.coax");fast_src:=pkb_path(p[..],root,"psionic/lib/parakeet/fast.coax");device_src:=pkb_path(p[..],root,"psionic/lib/parakeet/device-tdt-metal.coax");metal_src:=pkb_path(p[..],root,"psionic/platform/parakeet-metal.c");pq8_src:=pkb_path(p[..],root,"psionic/platform/parakeet-pq8.c");pq8_metal_src:=pkb_path(p[..],root,"psionic/platform/parakeet-pq8-metal.c");host_src:=pkb_path(p[..],root,"psionic/platform/metal-host.m");face_src:=pkb_path(p[..],root,"psionic/platform/parakeet-face.c");platform_inc:=pkb_path(p[..],root,"psionic/platform");runtime_c:=pkb_path(p[..],dir,"parakeet-runtime.c");runtime_h:=pkb_path(p[..],dir,"parakeet-runtime.h");runtime_o:=pkb_path(p[..],dir,"parakeet-runtime.o");face_o:=pkb_path(p[..],dir,"parakeet-face.o");lib_o:=pkb_path(p[..],dir,"psionic-parakeet.o");pq8_o:=pkb_path(p[..],dir,"parakeet-pq8.o");pq8_metal_o:=pkb_path(p[..],dir,"parakeet-pq8-metal.o");binary:=pkb_path(p[..],dir,"psionic-parakeet");archive:=pkb_path(p[..],dir,"libpsionic-parakeet.a");
  cuda_src:=pkb_path(p[..],root,"psionic/lib/parakeet/cuda.coax");tdt_src:=pkb_path(p[..],root,"psionic/lib/parakeet/device-tdt.coax");tdt_h:=pkb_path(p[..],dir,"parakeet-device-tdt.h");cuda_native:=pkb_path(p[..],root,"psionic/platform/parakeet-cuda.c");cuda_host:=pkb_path(p[..],root,"psionic/platform/cuda-host.c");cu:=pkb_path(p[..],dir,"parakeet.cu");cu_h:=pkb_path(p[..],dir,"parakeet-cuda-source.h");cuda_o:=pkb_path(p[..],dir,"parakeet-cuda.o");cuda_host_o:=pkb_path(p[..],dir,"cuda-host.o");
  fast_c:=pkb_path(p[..],dir,"parakeet-fast.c");fast_h:=pkb_path(p[..],dir,"parakeet-fast.h");fast_o:=pkb_path(p[..],dir,"parakeet-fast.o");metal_o:=pkb_path(p[..],dir,"parakeet-metal.o");host_o:=pkb_path(p[..],dir,"metal-host.o");msl:=pkb_path(p[..],dir,"parakeet.metal");source_h:=pkb_path(p[..],dir,"parakeet-metal-source.h");
  parallel_src:=pkb_path(p[..],root,"psionic/lib/parakeet/parallel.coax");parallel_h:=pkb_path(p[..],dir,"parakeet-parallel.h");threads_src:=pkb_path(p[..],root,"psionic/platform/parakeet-threads.c");threads_o:=pkb_path(p[..],dir,"parakeet-threads.o");
@@ -40,6 +40,7 @@ tool_main :: ()->int #export_c #effects(all) {
   // An explicit identifier avoids xxd deriving it from a caller's path.
   xargs:=[5]string.["xxd","-i","-n","parakeet_metal_source",msl];n=pkb_run(xargs[..],out[..],deadline);if n<0 || !fs_write(source_h,cast(string)out[0..<n]) {return 1;}
   f:=[13]string.[cc,"-std=c11","-O2","-c",metal_src,"-o",metal_o,"-I",dir,"-I",platform_inc,"-Wno-unused-function","-Wno-unused-parameter"];if pkb_run(f[..],out[..],deadline)<0 {return 1;}
+  fm:=[14]string.[cc,"-std=c11","-O2","-DPSIONIC_PARAKEET_METAL","-c",pq8_metal_src,"-o",pq8_metal_o,"-I",dir,"-I",platform_inc,"-Wno-unused-function","-Wno-unused-parameter"];if pkb_run(fm[..],out[..],deadline)<0 {return 1;}
   h:=[9]string.[cc,"-fobjc-arc","-mmacosx-version-min=15.0","-O2","-c",host_src,"-o",host_o,"-Wno-unused-function"];if pkb_run(h[..],out[..],deadline)<0 {return 1;}
  }else {
   m:=[6]string.[coax,"cuda",cuda_src,"--pkg",coax_pkg,"--release"];n=pkb_run(m[..],out[..],deadline);if n<0 || !fs_write(cu,cast(string)out[0..<n]) {return 1;}
@@ -49,14 +50,15 @@ tool_main :: ()->int #export_c #effects(all) {
   sources:=[2]string.[cuda_native,cuda_host];objects:=[2]string.[cuda_o,cuda_host_o];
   for i:0..<2 {f:=[13]string.[cc,"-std=c11","-O2","-c",sources[i],"-o",objects[i],"-I",dir,"-I",platform_inc,"-Wno-unused-function","-Wno-unused-parameter"];if pkb_run(f[..],out[..],deadline)<0 {return 1;}}
  }
- units:=[6]string.[runtime_c,threads_src,face_src,face_src,file_c,file_native];objects:=[6]string.[runtime_o,threads_o,face_o,lib_o,file_o,file_native_o];
- for i:0..<6 {
+ units:=[7]string.[runtime_c,threads_src,face_src,face_src,file_c,file_native,pq8_src];objects:=[7]string.[runtime_o,threads_o,face_o,lib_o,file_o,file_native_o,pq8_o];
+ for i:0..<7 {
   flags:=[18]string.[cc,"-std=c11","-O2","-ffp-contract=off","-fno-fast-math","-Wno-unused-function","-Wno-unused-parameter","-Wno-unknown-pragmas","-I",dir,"-I",platform_inc,"-c",units[i],"-o",objects[i],ifx mac then "-DPSIONIC_PARAKEET_METAL" else "-DPSIONIC_PARAKEET_CUDA","-DPSIONIC_PARAKEET_LIBRARY"];
   if pkb_run(flags[0..<17+ifx i==3 then 1 else 0],out[..],deadline)<0 {return 1;}
  }
  if fs_exists(archive) {if !fs_remove(archive) {tool_errln("cannot replace previous Parakeet archive");return 1;}}
- if mac {link:=[16]string.[cc,face_o,runtime_o,threads_o,file_o,file_native_o,metal_o,host_o,"-framework","Metal","-framework","Foundation","-lm","-lpthread","-o",binary];if pkb_run(link[..],out[..],deadline)<0 {return 1;}
-  ar:=[8]string.["ar","rcs",archive,lib_o,runtime_o,threads_o,metal_o,host_o];if pkb_run(ar[..],out[..],deadline)<0 {return 1;}
- }else {link:=[13]string.[cc,face_o,runtime_o,threads_o,file_o,file_native_o,cuda_o,cuda_host_o,"-ldl","-lm","-lpthread","-o",binary];if pkb_run(link[..],out[..],deadline)<0 {return 1;}ar:=[8]string.["ar","rcs",archive,lib_o,runtime_o,threads_o,cuda_o,cuda_host_o];if pkb_run(ar[..],out[..],deadline)<0 {return 1;}}
+ if mac {link:=[18]string.[cc,face_o,runtime_o,threads_o,file_o,file_native_o,pq8_o,pq8_metal_o,metal_o,host_o,"-framework","Metal","-framework","Foundation","-lm","-lpthread","-o",binary];if pkb_run(link[..],out[..],deadline)<0 {return 1;}
+  ar:=[10]string.["ar","rcs",archive,lib_o,runtime_o,threads_o,pq8_o,pq8_metal_o,metal_o,host_o];
+  if pkb_run(ar[..],out[..],deadline)<0 {return 1;}
+ }else {link:=[14]string.[cc,face_o,runtime_o,threads_o,file_o,file_native_o,pq8_o,cuda_o,cuda_host_o,"-ldl","-lm","-lpthread","-o",binary];if pkb_run(link[..],out[..],deadline)<0 {return 1;}ar:=[9]string.["ar","rcs",archive,lib_o,runtime_o,threads_o,pq8_o,cuda_o,cuda_host_o];if pkb_run(ar[..],out[..],deadline)<0 {return 1;}}
  print("%\n",binary);return 0;
 }

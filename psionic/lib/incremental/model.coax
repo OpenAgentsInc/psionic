@@ -54,3 +54,6 @@ ias_model_identity :: (file:[]u8,json:[]u8)->bool #export_c #effects(all) {
  return ias_identity(true,true,ias_sha(cast(string)file,IAS_MODEL_SHA),ias_sha(cast(string)json,IAS_TOKEN_SHA));
 }
 ias_model_tokens :: (json:[]u8,nodes:[]JvNode,bytes:[]u8,pieces:[]string)->bool #export_c #effects(all) {return pk_vocab(cast(string)json,1024,nodes,bytes,pieces).status==PkStatus.ok;}
+ias_sub_offset :: (i:int)->int #export_c #effects(all) {if i<0 || i>=12 {return -1;}return IAS_SUB[i];}
+ias_layer_offset :: (layer:int,k:int)->int #export_c #effects(all) {if layer<0 || layer>=24 || k<0 || k>=26 {return -1;}return IAS_LAYERS[layer][k];}
+ias_dec_offset :: (i:int)->int #export_c #effects(all) {if i<0 || i>=15 {return -1;}return IAS_DEC[i];}

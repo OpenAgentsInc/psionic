@@ -1,6 +1,7 @@
 // Original-weight cache-aware FastConformer primitives. Coax is the CPU
 // meaning and the source of CUDA kernels; the native host only binds views.
 #load "../whisper/device-common.coax";
+#load "@coax/compute/ref_twin.coax";
 
 #test "incremental dense rows cover ragged outputs and optional bias" {
  x:=[6]f32.[1,2,3,4,5,6];w:[15]f32;b:=[5]f32.[1,2,3,4,5];out:[11]f32;
@@ -48,6 +49,47 @@
  for i:0..<2 {ias_k_silu(i,out[..]);}#assert out[0]>1 && out[1]<0;
  for i:0..<2 {ias_k_relu(i,out[..]);}#assert out[1]==0;
  for i:0..<2 {ias_k_zero(i,out[..]);}#assert out[0]==0 && out[1]==0;
+}
+#test "incremental .pq8 block-32 INT8 + FP16 dense, embedding, and group attention kernels match #ref_of twins and preserve canaries" {
+ ni:=64;
+ for no:[2]int.[7,11] {
+  w_u32:[11*2*8]u32;w_f16:[11*2]u16;b:=[11]f32.[0.5,-0.25,1.0,0.0,-0.5,0.75,-1.0,0.25,-0.75,0.125,-0.125];
+  for o:0..<no {
+   w_f16[o*2]=0x3800;w_f16[o*2+1]=0x3400;
+   for g:0..<16 {
+    c0:=cast(u32)cast,trunc(u8)cast,trunc(s8)(((o*11+g*4+0)%23)-11);
+    c1:=cast(u32)cast,trunc(u8)cast,trunc(s8)(((o*11+g*4+1)%23)-11);
+    c2:=cast(u32)cast,trunc(u8)cast,trunc(s8)(((o*11+g*4+2)%23)-11);
+    c3:=cast(u32)cast,trunc(u8)cast,trunc(s8)(((o*11+g*4+3)%23)-11);
+    w_u32[o*16+g]=c0|(c1<<8)|(c2<<16)|(c3<<24);
+   }
+  }
+  x:[3*64]f32;for i:0..<3*64 {x[i]=rt_adv_f32(601,i)*0.25f32;}
+  for rows:[3]int.[1,2,3] {
+   for bias:0..<2 {
+    pad:[3*11+16]f32;rt_canary_fill_f32(pad[..]);
+    items:=((rows+1)/2)*((no+7)/8);
+    for itm:0..<items {ias_k_dense_q8(itm,rows,ni,no,bias,x[0..<rows*ni],w_u32[0..<no*16],w_f16[0..<no*2],b[0..<no],pad[8..<8+rows*no]);}
+    #assert rt_canary_check_f32(pad[..],8,rows*no)== -1;
+   }
+  }
+ }
+ emb_u32:[7*2*8]u32;emb_f16:[7*2]u16;
+ for o:0..<7 {
+  emb_f16[o*2]=0x3800;emb_f16[o*2+1]=0x3400;
+  for g:0..<16 {emb_u32[o*16+g]=cast(u32)(o*17+g);}
+ }
+ emb:[80]f32;rt_canary_fill_f32(emb[..]);
+ for i:0..<64 {ias_k_embed_q8(i,3,64,emb_u32[..],emb_f16[..],emb[8..<72]);}
+ #assert rt_canary_check_f32(emb[..],8,64)== -1;
+
+ q:[2*8]f32;k:[6*8]f32;v:[6*8]f32;pos:[143*8]f32;abias:[16]f32;
+ for i:0..<16 {q[i]=rt_adv_f32(611,i)*0.5f32;abias[i]=rt_adv_f32(613,i)*0.25f32;}
+ for i:0..<48 {k[i]=rt_adv_f32(617,i)*0.5f32;v[i]=rt_adv_f32(619,i)*0.5f32;}
+ for i:0..<143*8 {pos[i]=rt_adv_f32(623,i)*0.25f32;}
+ apad:[32]f32;rt_canary_fill_f32(apad[..]);
+ for itm:0..<4 {ias_k_attend_g(itm,4,8,2,q[..],k[..],v[..],pos[..],abias[..],apad[8..<24]);}
+ #assert rt_canary_check_f32(apad[..],8,16)== -1;
 }
 
 // Four output rows per 128-thread group, one warp per output; columns in
@@ -106,4 +148,171 @@ ias_sigmoid :: (v:f32)->f32 {return ifx v>=0 then 1/(1+wd_expf(-v)) else wd_expf
 ias_tanh :: (v:f32)->f32 {a:=wd_expf(-2*abs(v));r:=(1-a)/(1+a);return ifx v>=0 then r else -r;}
 ias_k_cell :: (item:int,d:int,g:[]f32,c:[]f32,h:[]f32) #export_c #effects(all) {
  j:=item;v:=ias_sigmoid(g[d+j])*c[j]+ias_sigmoid(g[j])*ias_tanh(g[2*d+j]);c[j]=v;h[j]=ias_sigmoid(g[3*d+j])*ias_tanh(v);
+}
+
+ias_f16 :: (h:u16)->f32 {
+ w:=cast(u32)h;
+ ex:=(w>>10)&31;
+ mant:=w&1023;
+ if (w&0x8000)!=0 || ex==31 {return 0.0f32;}
+ if ex==0 {return f32(mant)*0.000000059604644775390625f32;}
+ return f32_from_bits(((ex+112)<<23)|(mant<<13));
+}
+
+ias_k_dense_q8_ref :: (item:int,rows:int,ni:int,no:int,bias:int,x:[]f32,w_codes:[]u32,w_scales:[]u16,b:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ groups:=(no+7)/8;r0:=(item/groups)*2;o0:=(item%groups)*8;ni_blk:=ni/32;
+ for dr:0..<2 {
+  r:=r0+dr;
+  if r<rows {
+   for dc:0..<8 {
+    o:=o0+dc;
+    if o<no {
+     sum:f64=ifx bias==1 then f64(b[o]) else 0.0;
+     for sb:0..<ni_blk {
+      blk:=o*ni_blk+sb;
+      sc:=f64(ias_f16(w_scales[blk]));
+      for g:0..<8 {
+       pk:=w_codes[blk*8+g];k:=sb*32+g*4;
+       sum+=f64(x[r*ni+k])*(f64(cast,trunc(s8)pk)*sc);
+       sum+=f64(x[r*ni+k+1])*(f64(cast,trunc(s8)(pk>>8))*sc);
+       sum+=f64(x[r*ni+k+2])*(f64(cast,trunc(s8)(pk>>16))*sc);
+       sum+=f64(x[r*ni+k+3])*(f64(cast,trunc(s8)(pk>>24))*sc);
+      }
+     }
+     y[r*no+o]=f32(sum);
+    }
+   }
+  }
+ }
+}
+
+// Two time rows and eight output columns (two outputs per 32-lane warp) per
+// 128-thread group over block-32 symmetric INT8 + FP16 scale (.pq8): streaming
+// chunks (rows == 2) read x once for all 8 output columns and both causal frames.
+ias_k_dense_q8 :: (item:int,rows:int,ni:int,no:int,bias:int,x:[]f32,w_codes:[]u32,w_scales:[]u16,b:[]f32,y:[]f32) #export_c #effects(all) #ref_of(ias_k_dense_q8_ref, ulp = 32, abs_tol = 1e-3, rel_tol = 1e-3) {
+ groups:=(no+7)/8;r0:=(item/groups)*2;o0:=(item%groups)*8;
+ ni_blk:=ni/32;ni_u32:=ni/4;
+ has_r0:=r0<rows;has_r1:=r0+1<rows;
+ x0:=ifx has_r0 then x[r0*ni..<r0*ni+ni] else x[0..<0];
+ x1:=ifx has_r1 then x[(r0+1)*ni..<(r0+1)*ni+ni] else x[0..<0];
+ part:[512]f32 = ---;
+ for thread:0..<128 {
+  warp:=thread/32;lane:=thread%32;
+  oa:=o0+warp;ob:=o0+4+warp;
+  oka:=oa<no;okb:=ob<no;
+  wca:=ifx oka then w_codes[oa*ni_u32..<oa*ni_u32+ni_u32] else w_codes[0..<0];
+  wsa:=ifx oka then w_scales[oa*ni_blk..<oa*ni_blk+ni_blk] else w_scales[0..<0];
+  wcb:=ifx okb then w_codes[ob*ni_u32..<ob*ni_u32+ni_u32] else w_codes[0..<0];
+  wsb:=ifx okb then w_scales[ob*ni_blk..<ob*ni_blk+ni_blk] else w_scales[0..<0];
+  va0:f32=0.0f32;va1:f32=0.0f32;vb0:f32=0.0f32;vb1:f32=0.0f32;
+  if oka {
+   for u:0..<(ni_u32+31)/32 {
+    wu:=lane+32*u;
+    if wu<ni_u32 {
+     k:=wu*4;sb:=wu/8;
+     xv00:f32=0.0f32;xv01:f32=0.0f32;xv02:f32=0.0f32;xv03:f32=0.0f32;
+     if has_r0 {xv00=x0[k];xv01=x0[k+1];xv02=x0[k+2];xv03=x0[k+3];}
+     xv10:f32=0.0f32;xv11:f32=0.0f32;xv12:f32=0.0f32;xv13:f32=0.0f32;
+     if has_r1 {xv10=x1[k];xv11=x1[k+1];xv12=x1[k+2];xv13=x1[k+3];}
+     sca:=ias_f16(wsa[sb]);pka:=wca[wu];
+     ca0:=f32(cast,trunc(s8)pka);ca1:=f32(cast,trunc(s8)(pka>>8));ca2:=f32(cast,trunc(s8)(pka>>16));ca3:=f32(cast,trunc(s8)(pka>>24));
+     if has_r0 {va0+=sca*(ca0*xv00+ca1*xv01+ca2*xv02+ca3*xv03);}
+     if has_r1 {va1+=sca*(ca0*xv10+ca1*xv11+ca2*xv12+ca3*xv13);}
+     if okb {
+      scb:=ias_f16(wsb[sb]);pkb:=wcb[wu];
+      cb0:=f32(cast,trunc(s8)pkb);cb1:=f32(cast,trunc(s8)(pkb>>8));cb2:=f32(cast,trunc(s8)(pkb>>16));cb3:=f32(cast,trunc(s8)(pkb>>24));
+      if has_r0 {vb0+=scb*(cb0*xv00+cb1*xv01+cb2*xv02+cb3*xv03);}
+      if has_r1 {vb1+=scb*(cb0*xv10+cb1*xv11+cb2*xv12+cb3*xv13);}
+     }
+    }
+   }
+  }
+  for e:0..<4 {
+   part[thread+128*e]=ifx e==0 then va0 else ifx e==1 then va1 else ifx e==2 then vb0 else vb1;
+  }
+ }
+ for thread:0..<128 {
+  warp:=thread/32;lane:=thread%32;base:=warp*32;
+  oa:=o0+warp;ob:=o0+4+warp;
+  if lane==0 && oa<no && has_r0 {s:=ifx bias==1 then b[oa] else 0.0f32;for j:0..<32 {s+=part[base+j];}y[r0*no+oa]=s;}
+  if lane==1 && oa<no && has_r1 {s:=ifx bias==1 then b[oa] else 0.0f32;for j:0..<32 {s+=part[128+base+j];}y[(r0+1)*no+oa]=s;}
+  if lane==2 && ob<no && has_r0 {s:=ifx bias==1 then b[ob] else 0.0f32;for j:0..<32 {s+=part[256+base+j];}y[r0*no+ob]=s;}
+  if lane==3 && ob<no && has_r1 {s:=ifx bias==1 then b[ob] else 0.0f32;for j:0..<32 {s+=part[384+base+j];}y[(r0+1)*no+ob]=s;}
+ }
+}
+
+ias_k_attend_ref :: (item:int,cached:int,d:int,heads:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,bias:[]f32,y:[]f32) #effects(reads, writes, traps) {
+ hd:=d/heads;head:=item/2;t:=item%2;n:=cached+2;at:=head*hd;acc:[128]f64;best:f64= -3.0e38;total:f64=0.0;scale:=1.0/sqrt(f64(hd));
+ for j:0..<n {
+  score:f64=0.0;rel:=71-cached-t+j;
+  for c:0..<hd {a:=at+c;score+=f64(q[t*d+a]+bias[a])*f64(k[j*d+a])+f64(q[t*d+a]+bias[d+a])*f64(p[rel*d+a]);}
+  score*=scale;
+  if score>best {factor:=exp(best-score);total*=factor;for c:0..<hd {acc[c]*=factor;}best=score;}
+  prob:=exp(score-best);total+=prob;for c:0..<hd {acc[c]+=prob*f64(v[j*d+at+c]);}
+ }
+ for c:0..<hd {y[t*d+at+c]=f32(acc[c]/total);}
+}
+
+// 128-thread group causal relative-position attention for .pq8 streaming:
+// n = cached + 2 <= 72 <= 128 and hd = d / heads <= 128, so all n keys are
+// scored in parallel and all hd channels accumulate in parallel with zero stack spill.
+ias_k_attend_g :: (item:int,cached:int,d:int,heads:int,q:[]f32,k:[]f32,v:[]f32,p:[]f32,bias:[]f32,y:[]f32) #export_c #effects(all) #ref_of(ias_k_attend_ref, ulp = 32, abs_tol = 1e-4, rel_tol = 1e-4) {
+ hd:=d/heads;head:=item/2;t:=item%2;n:=cached+2;at:=head*hd;
+ scale:=1.0f32/sqrt(f32(hd));
+ qu:[128]f32 = ---;qv:[128]f32 = ---;s:[128]f32 = ---;
+ qt:=q[t*d+at..<t*d+at+hd];
+ bu:=bias[at..<at+hd];
+ bv:=bias[d+at..<d+at+hd];
+ yt:=y[t*d+at..<t*d+at+hd];
+ for thread:0..<128 {
+  if thread<hd {
+   qc:=qt[thread];
+   qu[thread]=(qc+bu[thread])*scale;
+   qv[thread]=(qc+bv[thread])*scale;
+  }
+ }
+ for thread:0..<128 {
+  sc:f32= -3.0e38f32;
+  if thread<n {
+   rel:=71-cached-t+thread;
+   kj:=k[thread*d+at..<thread*d+at+hd];
+   pr:=p[rel*d+at..<rel*d+at+hd];
+   sc=0.0f32;
+   for c:0..<hd {sc+=qu[c]*kj[c]+qv[c]*pr[c];}
+  }
+  s[thread]=sc;
+ }
+ best:f32= -3.0e38f32;
+ for j:0..<n {if s[j]>best {best=s[j];}}
+ for thread:0..<128 {
+  prb:f32=0.0f32;
+  if thread<n {prb=wd_expf(s[thread]-best);}
+  s[thread]=prb;
+ }
+ total:f32=0.0f32;
+ for j:0..<n {total+=s[j];}
+ inv:=1.0f32/total;
+ for thread:0..<128 {
+  if thread<hd {
+   acc:f32=0.0f32;
+   for j:0..<n {acc+=s[j]*v[j*d+at+thread];}
+   yt[thread]=acc*inv;
+  }
+ }
+}
+
+ias_k_embed_q8_ref :: (item:int,token:int,pred_dim:int,w_codes:[]u32,w_scales:[]u16,x:[]f32) #effects(reads, writes, traps) {
+ row_blk:=pred_dim/32;
+ blk:=token*row_blk+(item/32);
+ pk:=w_codes[blk*8+((item%32)/4)];
+ sh:=cast(u32)((item%4)*8);
+ x[item]=f32(cast,trunc(s8)(pk>>sh))*ias_f16(w_scales[blk]);
+}
+
+ias_k_embed_q8 :: (item:int,token:int,pred_dim:int,w_codes:[]u32,w_scales:[]u16,x:[]f32) #export_c #effects(all) #ref_of(ias_k_embed_q8_ref, ulp = 0) {
+ row_blk:=pred_dim/32;
+ blk:=token*row_blk+(item/32);
+ pk:=w_codes[blk*8+((item%32)/4)];
+ sh:=cast(u32)((item%4)*8);
+ x[item]=f32(cast,trunc(s8)(pk>>sh))*ias_f16(w_scales[blk]);
 }

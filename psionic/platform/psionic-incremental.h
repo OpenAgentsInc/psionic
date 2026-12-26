@@ -31,6 +31,16 @@ int psionic_incremental_cache(psionic_incremental *,int layer,float *keys,float 
 int psionic_incremental_features(psionic_incremental *,float *features);
 /* Allocated GPU bytes: resident weights, transfer buffers, work, state. */
 int psionic_incremental_memory(psionic_incremental *,int64_t out[4]);
+/* Block-32 symmetric INT8 [-127..+127] + FP16 scale (.pq8 / PQ8V0001) causal
+ * 160 ms streaming engine (psionic-nemotron-streaming-en-q8, Apple Metal +
+ * ARM64 +dotprod NEON + Linux CUDA).
+ * preferred_backend: 0 = CPU/NEON, 1 = GPU required, 2 = auto (GPU else NEON). */
+psionic_incremental *psionic_incremental_open_pq8(const char *pq8_path,int preferred_backend,char *error,int64_t capacity);
+int psionic_incremental_notify_background_drain(psionic_incremental *,double max_wait_ms);
+int psionic_incremental_notify_foreground_resume(psionic_incremental *);
+int psionic_incremental_push_features(psionic_incremental *,uint64_t epoch,uint64_t sequence,const float *features,int64_t feat_frames,int final);
+int64_t psionic_incremental_bg_drain_count(psionic_incremental *);
+int64_t psionic_incremental_clean_mmap_bytes(psionic_incremental *);
 #ifdef __cplusplus
 }
 #endif

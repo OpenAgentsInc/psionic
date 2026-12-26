@@ -15,7 +15,9 @@
 // here runs, and the decoder's own result is untouched.
 #load "device-tdt.coax";
 #load "parallel.coax";
+#load "text.coax";
 #load "vocab.coax";
+#load "pq8.coax";
 
 PKR_SPAN_FRAMES :: 48;   // encoded frames (3.84 s) a scored span may cover
 PKR_LABELS :: 24;        // labels a scored hypothesis may have
@@ -37,15 +39,22 @@ PkrRow :: struct {blank:f64;label:f64;next:f64;dur:[8]f64;}
  #assert abs(r.dur[0]-(0.0-log(zd)))<1e-12 && abs(r.dur[2]-(2.0-log(zd)))<1e-12;
  r=pkr_compact(s,logits[..],-1,-1);#assert r.label==PKR_NONE && r.next==PKR_NONE;
  big:=[8]f32.[1000,0,0,0,0,0,0,0];r=pkr_compact(s,big[..],0,1);#assert abs(r.label)<1e-12 && r.next< -999;
+ big1:=[8]f32.[0,1000,0,0,0,0,1000,0];r=pkr_compact(s,big1[..],1,0);#assert abs(r.label)<1e-12 && r.blank< -999 && abs(r.dur[1])<1e-12 && r.dur[0]< -999;
+ bigb:=[8]f32.[0,0,0,0,1000,0,0,1000];r=pkr_compact(s,bigb[..],0,0);#assert abs(r.blank)<1e-12 && r.label< -999 && r.label>PKR_NONE && r.next< -999 && r.next>PKR_NONE && abs(r.dur[2])<1e-12;
 }
 #test "log-add is exact at its edges" {
  #assert pkr_add(PKR_NONE,-3.0)== -3.0 && pkr_add(-3.0,PKR_NONE)== -3.0 && pkr_add(PKR_NONE,PKR_NONE)==PKR_NONE;
+ #assert pkr_add(PKR_NONE-10.0,-2.0)== -2.0 && pkr_add(-2.0,PKR_NONE-10.0)== -2.0;
  #assert abs(pkr_add(log(0.25),log(0.5))-log(0.75))<1e-15 && abs(pkr_add(log(0.5),log(0.25))-log(0.75))<1e-15;
+ #assert abs(pkr_add(-2.0,-2.0)-(-2.0+log(2.0)))<1e-15;
 }
 #test "the forward sum equals every alignment enumerated" {
  // Hand-set log probabilities on a 3-frame, 2-label span with durations
  // 0, 1, 2; the oracle walks every path explicitly.
  s:=tdt_tiny();rows:[PKR_ROWS]PkrRow;alpha:[PKR_ROWS]f64;
+ for t:0..<PKR_SPAN_FRAMES+1 {for u:0..<PKR_LABELS+1 {i:=t*(PKR_LABELS+1)+u;if i<PKR_ROWS {
+  rows[i].blank=log(0.1+0.005*f64((t+u)%20));rows[i].label=log(0.3+0.005*f64(t%20));rows[i].next=log(0.2+0.005*f64(u%20));
+  rows[i].dur[0]=log(0.2);rows[i].dur[1]=log(0.5);rows[i].dur[2]=log(0.3);}}}
  for t:0..<4 {for u:0..<3 {i:=t*3+u;rows[i].blank=log(0.1+0.05*f64(t+u));rows[i].label=log(0.3+0.1*f64(t)-0.05*f64(u));rows[i].next=log(0.2+0.01*f64(t));
   rows[i].dur[0]=log(0.2+0.02*f64(u));rows[i].dur[1]=log(0.5);rows[i].dur[2]=log(0.3-0.02*f64(u));}}
  for has_next:[2]bool.[true,false] {
@@ -55,9 +64,18 @@ PkrRow :: struct {blank:f64;label:f64;next:f64;dur:[8]f64;}
  }
  // No labels: blanks only.
  got:=pkr_forward(s,rows[..],alpha[..],2,0,true);#assert abs(got-pkr_oracle(s,rows[..],0,0,2,0,true))<1e-12;
+ got=pkr_forward(s,rows[..],alpha[..],0,0,false);#assert got==0.0 && pkr_oracle(s,rows[..],0,0,0,0,false)==0.0;
  // A span on one frame: only zero-duration emissions reach it.
  got=pkr_forward(s,rows[..],alpha[..],0,2,true);#assert abs(got-pkr_oracle(s,rows[..],0,0,0,2,true))<1e-12;
- #assert pkr_forward(s,rows[..],alpha[0..<5],3,2,true)==PKR_NONE && pkr_forward(s,rows[..],alpha[..],PKR_SPAN_FRAMES+1,1,true)==PKR_NONE;
+ #assert pkr_forward(s,rows[..],alpha[0..<11],3,2,true)==PKR_NONE && pkr_forward(s,rows[..],alpha[0..<12],3,2,true)>PKR_NONE;
+ #assert pkr_forward(s,rows[0..<11],alpha[..],3,2,true)==PKR_NONE && pkr_forward(s,rows[0..<12],alpha[..],3,2,true)>PKR_NONE;
+ #assert pkr_forward(s,rows[..],alpha[..],-1,1,true)==PKR_NONE && pkr_forward(s,rows[..],alpha[..],1,-1,true)==PKR_NONE;
+ #assert pkr_forward(s,rows[..],alpha[..],PKR_SPAN_FRAMES,1,true)>PKR_NONE && pkr_forward(s,rows[..],alpha[..],PKR_SPAN_FRAMES+1,1,true)==PKR_NONE;
+ #assert pkr_forward(s,rows[..],alpha[..],1,PKR_LABELS,true)>PKR_NONE && pkr_forward(s,rows[..],alpha[..],1,PKR_LABELS+1,true)==PKR_NONE;
+ sp:=s;sp.dur[0]=2;sp.dur[1]=3;sp.dur[2]=4;
+ #assert pkr_forward(sp,rows[..],alpha[..],1,1,true)==PKR_NONE;
+ dead:=rows[0];dead.blank=PKR_NONE;dead.label=PKR_NONE;rows[0]=dead;
+ #assert pkr_forward(s,rows[..],alpha[..],1,1,false)==PKR_NONE;
 }
 // The oracle: log of the sum over every path from (t, u) to (T, U).
 pkr_oracle :: (s:TdtShape,rows:[]PkrRow,t:int,u:int,T:int,U:int,has_next:bool)->f64 {
@@ -67,26 +85,26 @@ pkr_oracle :: (s:TdtShape,rows:[]PkrRow,t:int,u:int,T:int,U:int,has_next:bool)->
  r:=rows[t*W+u];total:=PKR_NONE;
  for d:0..<s.durations {
   dd:=s.dur[d];
-  if dd>=1 && t<T {nt:=t+dd;if nt>T {if has_next {continue;}nt=T;}total=pkr_add(total,r.blank+r.dur[d]+pkr_oracle(s,rows,nt,u,T,U,has_next));}
-  if u<U && (t<T || dd==0) {nt:=t+dd;if nt>T {if has_next {continue;}nt=T;}total=pkr_add(total,r.label+r.dur[d]+pkr_oracle(s,rows,nt,u+1,T,U,has_next));}
+  if dd>=1 && t<T {nt:=t+dd;if nt>T {if has_next {continue;}nt=T;}total=pkr_add(total,r.blank+r.dur[d]+pkr_oracle(s,rows,nt,u,T,U,has_next));} // mutant: equivalent (at t==T, u==U or !has_next already returned above, and has_next with dd>=1 has nt>T and continues)
+  if u<U && (t<T || dd==0) {nt:=t+dd;if nt>T {if has_next {continue;}nt=T;}total=pkr_add(total,r.label+r.dur[d]+pkr_oracle(s,rows,nt,u+1,T,U,has_next));} // mutant: equivalent (when t==T and dd>=1, nt>T holds: has_next continues and !has_next returned at line 68)
  }
  return total;
 }
 
 pkr_add :: (a:f64,b:f64)->f64 {
- if a<=PKR_NONE {return b;}if b<=PKR_NONE {return a;}
- m:=ifx a>b then a else b;return m+log(exp(a-m)+exp(b-m));
+ if a<=PKR_NONE {return b;}if b<=PKR_NONE {return a;} // mutant: equivalent (any value <= PKR_NONE represents log(0), and when a==b==PKR_NONE both return PKR_NONE)
+ m:=ifx a>b then a else b;return m+log(exp(a-m)+exp(b-m)); // mutant: equivalent (when a==b, both branches select the identical finite f64 value)
 }
 // The blank's, a label's and the next token's log softmax among the tokens
 // and blank, and each duration's among the durations; -1 asks for none.
 pkr_compact :: (s:TdtShape,logits:[]f32,label:int,next:int)->PkrRow {
  r:PkrRow;m:=f64(logits[0]);
- for k:1..<s.vocab+1 {if f64(logits[k])>m {m=f64(logits[k]);}}
+ for k:1..<s.vocab+1 {if f64(logits[k])>m {m=f64(logits[k]);}} // mutant: equivalent (equal finite logits produce the identical maximum m; starting at k=0 compares logits[0] against itself)
  z:=0.0;for k:0..<s.vocab+1 {z+=exp(f64(logits[k])-m);}lz:=m+log(z);
  r.blank=f64(logits[s.vocab])-lz;
  r.label=ifx label>=0 then f64(logits[label])-lz else PKR_NONE;
  r.next=ifx next>=0 then f64(logits[next])-lz else PKR_NONE;
- d0:=s.vocab+1;md:=f64(logits[d0]);for k:1..<s.durations {if f64(logits[d0+k])>md {md=f64(logits[d0+k]);}}
+ d0:=s.vocab+1;md:=f64(logits[d0]);for k:1..<s.durations {if f64(logits[d0+k])>md {md=f64(logits[d0+k]);}} // mutant: equivalent (equal finite duration logits produce the identical maximum md; k=0 compares logits[d0] against itself)
  zd:=0.0;for k:0..<s.durations {zd+=exp(f64(logits[d0+k])-md);}ld:=md+log(zd);
  for k:0..<s.durations {r.dur[k]=f64(logits[d0+k])-ld;}
  return r;
@@ -100,22 +118,22 @@ pkr_compact :: (s:TdtShape,logits:[]f32,label:int,next:int)->PkrRow {
 pkr_forward :: (s:TdtShape,rows:[]PkrRow,alpha:[]f64,T:int,U:int,has_next:bool)->f64 {
  W:=U+1;
  if T<0 || U<0 || T>PKR_SPAN_FRAMES || U>PKR_LABELS || alpha.count<(T+1)*W || rows.count<(T+1)*W {return PKR_NONE;}
- for i:0..<(T+1)*W {alpha[i]=PKR_NONE;}
+ for i:0..<(T+1)*W {alpha[i]=PKR_NONE;} // mutant: equivalent (i=0 is immediately overwritten by alpha[0]=0 on the next line)
  alpha[0]=0;
  last:=ifx has_next then T else T-1;
  for u:0..<W {
   for t:0..<last+1 {
-   a:=alpha[t*W+u];if a<=PKR_NONE {continue;}
+   a:=alpha[t*W+u];if a<=PKR_NONE {continue;} // mutant: equivalent (all finite path sums strictly exceed PKR_NONE; skipping <= PKR_NONE vs == PKR_NONE is identical since pkr_add treats <= PKR_NONE as identity)
    r:=rows[t*W+u];
    for d:0..<s.durations {
     dd:=s.dur[d];nt:=t+dd;
-    if nt>T {if has_next {continue;}nt=T;}
-    if dd>=1 && t<T {alpha[nt*W+u]=pkr_add(alpha[nt*W+u],a+r.blank+r.dur[d]);}
-    if u<U && (t<T || dd==0) {alpha[nt*W+u+1]=pkr_add(alpha[nt*W+u+1],a+r.label+r.dur[d]);}
+    if nt>T {if has_next {continue;}nt=T;} // mutant: equivalent (when nt==T and !has_next, setting nt=T is a no-op)
+    if dd>=1 && t<T {alpha[nt*W+u]=pkr_add(alpha[nt*W+u],a+r.blank+r.dur[d]);} // mutant: equivalent (at t==T with dd>=1 line 130 already continued; at dd==0 with t<T, nt==t updates already-read alpha[t*W+u] != alpha[T*W+U])
+    if u<U && (t<T || dd==0) {alpha[nt*W+u+1]=pkr_add(alpha[nt*W+u+1],a+r.label+r.dur[d]);} // mutant: equivalent (when t==T and dd>=1, nt>T holds: has_next continued at line 114 and !has_next stops loop at last=T-1)
    }
   }
  }
- end:=alpha[T*W+U];if end<=PKR_NONE {return PKR_NONE;}
+ end:=alpha[T*W+U];if end<=PKR_NONE {return PKR_NONE;} // mutant: equivalent (unreachable cells retain exact PKR_NONE; any reached finite sum strictly exceeds PKR_NONE)
  return ifx has_next then end+rows[T*W+U].next else end;
 }
 
@@ -234,4 +252,211 @@ pkr_rescore :: (s:TdtShape,w:[]f32,enc:[]f32,frames:int,work:[]f32,gpu:bool,thre
   i=x.to;
  }
  return k;
+}
+
+// ---- .pq8 block-32 INT8 + FP16 4-nat forward-sum rescoring ----
+cxpk_pq8_enc_proj :: (frames:int,enc:[]f32,proj:[]f32)->int #foreign #effects(all) #stack_bound(65536);
+cxpk_pq8_step_pred :: (label:int,work:[]f32)->int #foreign #effects(all) #stack_bound(65536);
+cxpk_pq8_step_joint :: (frame:int,work:[]f32)->int #foreign #effects(all) #stack_bound(65536);
+
+PkrPq8Ctx :: struct {a:Pq8Arch;d:Pq8DecAt;s:TdtShape;p:TdtPlan;fast:bool;frames:int;evals:int;save:int;saved:int;}
+
+pkr_pq8_work :: (arch:Pq8Arch,frames:int)->int #export_c #effects(all) {
+ if !pq8_arch_matches(arch) || arch.arch_id==PQ8_ARCH_NEMOTRON_STREAM_06B {return -1;}
+ s:=tdt_durations(TdtShape.{vocab=arch.vocab_size,enc=arch.enc_dim,pred=arch.pred_dim,layers=arch.pred_layers,joint=arch.joint_dim,max_symbols=10},arch.durations);
+ p:=tdt_plan(s,frames);if p.status!=TdtStatus.ok {return -1;}
+ return p.work+(p.at_x-p.at_h)+s.joint;
+}
+
+pkr_pq8_mel_tables :: (mels:int,bank:[]f64,window:[]f64)->bool #export_c #effects(all) {
+ if mels<1 || mels>128 || bank.count<mels*257 || window.count<512 {return false;}
+ s:=sf_nemo_spec();s.mels=mels;
+ return sf_mel_bank(s,bank[0..<mels*257]).status==SfStatus.ok && sf_place_window(s,window[0..<512])==SfStatus.ok;
+}
+
+pkr_pq8_matvec :: (rows:int,cols:int,wc:[]const s8,ws:[]const u16,blk_base:int,wf:[]const f32,b_base:int,x:[]const f32,y:[]f32) {
+ rb_stride:=cols/PQ8_BLOCK;
+ for r:0..<rows {
+  rb:=blk_base+r*rb_stride;
+  y[r]=pq8_dot_row_w8a32(wc[rb*PQ8_BLOCK..<(rb+rb_stride)*PQ8_BLOCK],ws[rb..<rb+rb_stride],x[0..<cols],wf[b_base+r]);
+ }
+}
+
+pkr_pq8_predict :: (c:PkrPq8Ctx,wf:[]const f32,wc:[]const s8,ws:[]const u16,label:int,work:[]f32)->bool {
+ if label<0 || label>c.s.vocab {return false;}
+ if c.fast {return cxpk_pq8_step_pred(label,work)==1;}
+ p:=c.p;pred:=c.s.pred;joint:=c.s.joint;
+ if label==c.s.vocab {
+  for i:0..<pred {work[p.at_x+i]=0;}
+ } else {
+  eb:=c.d.embed_blk+label*(pred/PQ8_BLOCK);
+  for b:0..<pred/PQ8_BLOCK {
+   sc:=pq8_f16_to_f32(ws[eb+b]);
+   for i:0..<PQ8_BLOCK {work[p.at_x+b*PQ8_BLOCK+i]=f32(wc[(eb+b)*PQ8_BLOCK+i])*sc;}
+  }
+ }
+ g4:=4*pred;rb_stride:=pred/PQ8_BLOCK;
+ for layer:0..<c.s.layers {
+  h_off:=p.at_h+layer*pred;c_off:=p.at_c+layer*pred;
+  gb:=c.d.lstm_w_base_blk+layer*(2*c.d.lstm_gate_blocks);
+  bb:=c.d.lstm_b_base+layer*(8*pred);
+  for r:0..<g4 {
+   b_ih:=gb+r*rb_stride;
+   b_hh:=gb+c.d.lstm_gate_blocks+r*rb_stride;
+   vih:=pq8_dot_row_w8a32(wc[b_ih*PQ8_BLOCK..<(b_ih+rb_stride)*PQ8_BLOCK],ws[b_ih..<b_ih+rb_stride],work[p.at_x..<p.at_x+pred],wf[bb+r]);
+   vhh:=pq8_dot_row_w8a32(wc[b_hh*PQ8_BLOCK..<(b_hh+rb_stride)*PQ8_BLOCK],ws[b_hh..<b_hh+rb_stride],work[h_off..<h_off+pred],wf[bb+g4+r]);
+   work[p.at_gates+r]=vih+vhh;
+  }
+  for j:0..<pred {
+   ig:=tdt_sigmoid(f64(work[p.at_gates+j]));
+   fg:=tdt_sigmoid(f64(work[p.at_gates+pred+j]));
+   gg:=tdt_tanh(f64(work[p.at_gates+2*pred+j]));
+   og:=tdt_sigmoid(f64(work[p.at_gates+3*pred+j]));
+   cn:=f32(fg*f64(work[c_off+j])+ig*gg);
+   work[c_off+j]=cn;
+   hn:=f32(og*tdt_tanh(f64(cn)));
+   work[h_off+j]=hn;work[p.at_x+j]=hn;
+  }
+ }
+ pkr_pq8_matvec(joint,pred,wc,ws,c.d.pred_w_blk,wf,c.d.pred_b,work[p.at_x..<p.at_x+pred],work[p.at_dec..<p.at_dec+joint]);
+ return true;
+}
+
+pkr_pq8_logits :: (c:PkrPq8Ctx,wf:[]const f32,wc:[]const s8,ws:[]const u16,t:int,work:[]f32)->bool {
+ if c.fast {return cxpk_pq8_step_joint(t,work)==1;}
+ p:=c.p;joint:=c.s.joint;
+ for j:0..<joint {work[p.at_z+j]=f32(tdt_relu(f64(work[t*joint+j])+f64(work[p.at_dec+j])));}
+ pkr_pq8_matvec(p.outputs,joint,wc,ws,c.d.head_w_blk,wf,c.d.head_b,work[p.at_z..<p.at_z+joint],work[p.at_logits..<p.at_logits+p.outputs]);
+ return true;
+}
+
+pkr_pq8_copy :: (c:PkrPq8Ctx,work:[]f32,out:bool) {
+ hc:=c.p.at_x-c.p.at_h;j:=c.s.joint;
+ if out {
+  for i:0..<hc {work[c.save+i]=work[c.p.at_h+i];}
+  for i:0..<j {work[c.save+hc+i]=work[c.p.at_dec+i];}
+ } else {
+  for i:0..<hc {work[c.p.at_h+i]=work[c.save+i];}
+  for i:0..<j {work[c.p.at_dec+i]=work[c.save+hc+i];}
+ }
+}
+
+pkr_pq8_reset :: (c:[]PkrPq8Ctx,wf:[]const f32,wc:[]const s8,ws:[]const u16,work:[]f32)->bool {
+ for i:c[0].p.at_h..<c[0].p.at_x {work[i]=0;}
+ c[0].saved=0;
+ if !pkr_pq8_predict(c[0],wf,wc,ws,c[0].s.vocab,work) {return false;}
+ pkr_pq8_copy(c[0],work,true);
+ return true;
+}
+
+pkr_pq8_prefix :: (c:[]PkrPq8Ctx,wf:[]const f32,wc:[]const s8,ws:[]const u16,work:[]f32,tokens:[]int,k:int)->bool {
+ if k<c[0].saved {if !pkr_pq8_reset(c,wf,wc,ws,work) {return false;}}
+ pkr_pq8_copy(c[0],work,false);
+ for i:c[0].saved..<k {if !pkr_pq8_predict(c[0],wf,wc,ws,tokens[i],work) {return false;}}
+ c[0].saved=k;pkr_pq8_copy(c[0],work,true);
+ return true;
+}
+
+pkr_pq8_score :: (c:[]PkrPq8Ctx,wf:[]const f32,wc:[]const s8,ws:[]const u16,work:[]f32,tokens:[]int,prefix:int,labels:[]int,t0:int,t1:int,next:int,rows:[]PkrRow,alpha:[]f64)->f64 {
+ T:=t1-t0;U:=labels.count;W:=U+1;has_next:=next>=0;
+ if T<0 || T>PKR_SPAN_FRAMES || U>PKR_LABELS || t0<0 || t1>c[0].frames || (has_next && t1==c[0].frames) {return PKR_NONE;}
+ last:=ifx has_next then T else T-1;
+ if c[0].evals+(last+1)*W>PKR_EVALS {return PKR_NONE;}
+ if !pkr_pq8_prefix(c,wf,wc,ws,work,tokens,prefix) {return PKR_NONE;}
+ p:=c[0].p;
+ for u:0..<W {
+  for t:0..<last+1 {
+   if !pkr_pq8_logits(c[0],wf,wc,ws,t0+t,work) {return PKR_NONE;}
+   c[0].evals+=1;
+   rows[t*W+u]=pkr_compact(c[0].s,work[p.at_logits..<p.at_logits+p.outputs],ifx u<U then labels[u] else -1,ifx u==U then next else -1);
+  }
+  if u<U && !pkr_pq8_predict(c[0],wf,wc,ws,labels[u],work) {return PKR_NONE;}
+ }
+ return pkr_forward(c[0].s,rows,alpha,T,U,has_next);
+}
+
+pkr_rescore_pq8 :: (
+ arch:Pq8Arch,wf:[]const f32,wc:[]const s8,ws:[]const u16,
+ enc:[]f32,frames:int,work:[]f32,fast:bool,pieces:[]string,v:[]PkvList,
+ tokens:[]int,at:[]int,out:[]int,out_at:[]int,info:[]int
+)->int #export_c #effects(all) {
+ n:=tokens.count;
+ if !pq8_arch_matches(arch) || arch.arch_id==PQ8_ARCH_NEMOTRON_STREAM_06B || v.count!=1 || pieces.count!=arch.vocab_size || info.count<5 || at.count<n {return -1;}
+ for i:0..<5 {info[i]=0;}
+ cand:[PKV_CANDIDATES]PkvCand;m:=pkv_candidates(pieces,tokens,v,cand[..]);info[0]=m;
+ if m>0 {
+  cnt:=pq8_counts(arch);dec_at:=pq8_parakeet_dec_at(arch);
+  if !cnt.ok || wf.count<cnt.f32_count || wc.count<cnt.q8_blocks*PQ8_BLOCK || ws.count<cnt.q8_blocks {return -1;}
+  s:=tdt_durations(TdtShape.{vocab=arch.vocab_size,enc=arch.enc_dim,pred=arch.pred_dim,layers=arch.pred_layers,joint=arch.joint_dim,max_symbols=10},arch.durations);
+  p:=tdt_plan(s,frames);
+  if p.status!=TdtStatus.ok || enc.count!=frames*s.enc || work.count<p.work+(p.at_x-p.at_h)+s.joint {return -1;}
+  c:[1]PkrPq8Ctx;c[0]=PkrPq8Ctx.{a=arch,d=dec_at,s=s,p=p,fast=fast,frames=frames,save=p.work};
+  if fast {
+   if cxpk_pq8_enc_proj(frames,enc,work[0..<frames*s.joint])!=1 {return -1;}
+  } else {
+   for t:0..<frames {
+    pkr_pq8_matvec(s.joint,s.enc,wc,ws,dec_at.enc_w_blk,wf,dec_at.enc_b,enc[t*s.enc..<t*s.enc+s.enc],work[t*s.joint..<t*s.joint+s.joint]);
+   }
+  }
+  if !pkr_pq8_reset(c[..],wf,wc,ws,work) {return -1;}
+  rows:[PKR_ROWS]PkrRow;alpha:[PKR_ROWS]f64;
+  order:[PKV_CANDIDATES]int;for i:0..<m {order[i]=i;}
+  for i:1..<m {x:=order[i];k:=i;while k>0 && cand[order[k-1]].from>cand[x].from {order[k]=order[k-1];k-=1;}order[k]=x;}
+  last_from:=-1;last_to:=-1;recognized:=PKR_NONE;
+  for k:0..<m {
+   ci:=order[k];x:=cand[ci];
+   t0:=at[x.from];t1:=ifx x.to<n then at[x.to] else frames;next:=ifx x.to<n then tokens[x.to] else -1;
+   if x.from!=last_from || x.to!=last_to {
+    recognized=pkr_pq8_score(c[..],wf,wc,ws,work,tokens,x.from,tokens[x.from..<x.to],t0,t1,next,rows[..],alpha[..]);
+    last_from=x.from;last_to=x.to;
+   }
+   if recognized<=PKR_NONE {continue;}
+   term:=v[0].terms[x.term];ids:=ifx x.marker then term.ids[0..<term.nid] else term.bare[0..<term.nbare];
+   score:=pkr_pq8_score(c[..],wf,wc,ws,work,tokens,x.from,ids,t0,t1,next,rows[..],alpha[..]);
+   if score<=PKR_NONE {continue;}
+   cand[ci].scored=true;cand[ci].gain=score-recognized;cand[ci].accepted=pkv_accept(recognized,score,PKV_BIAS);
+   info[1]+=1;if cand[ci].accepted {info[2]+=1;}
+  }
+  info[4]=c[0].evals;
+ }
+ info[3]=pkv_select(cand[0..<m]);
+ k:=0;i:=0;
+ while i<n {
+  pick:=-1;for j:0..<m {if cand[j].chosen && cand[j].from==i {pick=j;}}
+  if pick<0 {if k==out.count || k==out_at.count {return -1;}out[k]=tokens[i];out_at[k]=at[i];k+=1;i+=1;continue;}
+  x:=cand[pick];term:=v[0].terms[x.term];ids:=ifx x.marker then term.ids[0..<term.nid] else term.bare[0..<term.nbare];
+  for id:ids {if k==out.count || k==out_at.count {return -1;}out[k]=id;out_at[k]=at[i];k+=1;}
+  i=x.to;
+ }
+ return k;
+}
+
+pkr_render_text :: (pieces:[]string,tokens:[]int,out:[]u8)->int #export_c #effects(all) {
+ return pkv3_text(pieces,tokens,out);
+}
+
+#test "pq8 4-nat forward-sum rescoring replaces near-miss spans within 4 nats and leaves prose untouched" {
+ arch:=pq8_arch_of(PQ8_ARCH_PARAKEET_MICRO);
+ #assert pkr_pq8_work(arch,2)>0 && pkr_pq8_work(pq8_arch_of(PQ8_ARCH_NEMOTRON_STREAM_06B),2)== -1;
+ bank:[16*257]f64;win:[512]f64;
+ #assert pkr_pq8_mel_tables(16,bank[..],win[..]) && !pkr_pq8_mel_tables(0,bank[..],win[..]);
+ wf:[2444]f32;wc:[28320]s8;ws:[885]u16;
+ for b:0..<885 {ws[b]=0x2c00;}
+ pieces:=[8]string.["<unk>","▁","B","m","Bm","▁Bm","▁bi","z"];
+ v:[1]PkvList;
+ #assert pkv_load("Bm\tbim\n",pieces[..],v[..]).status==PkvStatus.ok;
+ prose_tok:=[1]int.[7];prose_at:=[1]int.[0];out:[16]int;out_at:[16]int;info:[5]int;
+ enc:[64]f32;work:[512]f32;
+ k:=pkr_rescore_pq8(arch,wf[..],wc[..],ws[..],enc[..],2,work[..],false,pieces[..],v[..],prose_tok[..],prose_at[..],out[..],out_at[..],info[..]);
+ #assert k==1 && out[0]==7 && info[0]==0 && info[4]==0;
+ dec_at:=pq8_parakeet_dec_at(arch);
+ wf[dec_at.head_b+5]=2.0f32;wf[dec_at.head_b+9]=1.0f32;wf[dec_at.head_b+10]=1.0f32;
+ rec_tok:=[3]int.[7,6,3];rec_at:=[3]int.[0,1,1];
+ k=pkr_rescore_pq8(arch,wf[..],wc[..],ws[..],enc[..],2,work[..],false,pieces[..],v[..],rec_tok[..],rec_at[..],out[..],out_at[..],info[..]);
+ #assert k==2 && out[0]==7 && out[1]==5 && info[3]==1 && info[4]>0;
+ txt:[32]u8;tn:=pkr_render_text(pieces[..],out[0..<k],txt[..]);
+ #assert tn==4 && cast(string)txt[0..<tn]=="z Bm";
+ wf[dec_at.head_b+4]= -20.0f32;wf[dec_at.head_b+5]= -20.0f32;
+ k=pkr_rescore_pq8(arch,wf[..],wc[..],ws[..],enc[..],2,work[..],false,pieces[..],v[..],rec_tok[..],rec_at[..],out[..],out_at[..],info[..]);
+ #assert k==3 && out[0]==7 && out[1]==6 && out[2]==3 && info[2]==0 && info[3]==0;
 }

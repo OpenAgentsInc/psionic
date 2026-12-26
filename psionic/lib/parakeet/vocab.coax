@@ -79,6 +79,37 @@ PkvSpan :: struct {a:int;b:int;}
  #assert pkv_load(cast(string)big[..],p[..],v[..]).status==PkvStatus.size;
  #assert pkv_load(cast(string)big[0..<65536],p[..],v[..]).status==PkvStatus.ok && v[0].count==PKV_TERMS && v[0].dropped==13108-PKV_TERMS;
  #assert pkv_load("Coax\n",p[..],v[..]).status==PkvStatus.ok && v[0].dropped==0 && v[0].count==1;
+ // Exported C loaders accept arbitrary tokenizer sizes (1, 1024, 8192, 16384) and workspace filtering drops digit/unspellable lines.
+ res:[3]int;
+ tbuf:[128]u8;
+ s_ok:="Coax\tcokes\nPsionic\n";for i:0..<s_ok.count {tbuf[i]=s_ok[i];}
+ #assert pkv_load_c(tbuf[0..<s_ok.count],p[..],v[0..<0],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_c(tbuf[0..<s_ok.count],p[..],v[..],res[0..<2])==cast(int)PkvStatus.size;
+ #assert pkv_load_c(tbuf[0..<s_ok.count],p[0..<0],v[..],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_c(tbuf[0..<0],p[0..<1],v[..],res[..])==cast(int)PkvStatus.ok && res[1]==0;
+ big_p:[16385]string;
+ #assert pkv_load_c(tbuf[0..<s_ok.count],big_p[..],v[..],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_c(tbuf[0..<s_ok.count],big_p[0..<16384],v[..],res[..])==cast(int)PkvStatus.token;
+ #assert pkv_load_c(big[0..<65536],p[..],v[..],res[..])==cast(int)PkvStatus.ok && res[1]==PKV_TERMS && res[2]==13108-PKV_TERMS;
+ #assert pkv_load_c(tbuf[0..<s_ok.count],p[..],v[..],res[..])==cast(int)PkvStatus.ok;
+ #assert res[0]==0 && res[1]==2 && res[2]==0;
+ s_bad:="Coax\nRTX 4080\n";for i:0..<s_bad.count {tbuf[i]=s_bad[i];}
+ #assert pkv_load_c(tbuf[0..<s_bad.count],p[..],v[..],res[..])==cast(int)PkvStatus.term;
+ #assert res[0]==2 && res[1]==0 && v[0].count==0;
+
+ #assert pkv_load_workspace(tbuf[0..<5],p[..],v[0..<0],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_workspace(tbuf[0..<5],p[..],v[..],res[0..<2])==cast(int)PkvStatus.size;
+ #assert pkv_load_workspace(tbuf[0..<5],p[0..<0],v[..],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_workspace(tbuf[0..<0],p[0..<1],v[..],res[..])==cast(int)PkvStatus.ok && res[1]==0 && res[2]==0;
+ #assert pkv_load_workspace(tbuf[0..<5],big_p[..],v[..],res[..])==cast(int)PkvStatus.size;
+ #assert pkv_load_workspace(tbuf[0..<5],big_p[0..<16384],v[..],res[..])==cast(int)PkvStatus.ok && res[1]==0 && res[2]==1;
+ res[0]=9;res[1]=9;res[2]=9;
+ #assert pkv_load_workspace(big[..],p[..],v[..],res[..])==cast(int)PkvStatus.size && res[0]==0 && res[1]==0 && res[2]==0;
+ #assert pkv_load_workspace(big[0..<65536],p[..],v[..],res[..])==cast(int)PkvStatus.ok && res[1]==PKV_TERMS && res[2]==13108-PKV_TERMS;
+ ws:="\nx\nCoax\tcokes\r\n# ignore\r\n\r\npq8_sdot4\r\nQq\nPsionic\tsionic\r\n";
+ for i:0..<ws.count {tbuf[i]=ws[i];}
+ #assert pkv_load_workspace(tbuf[0..<ws.count],p[..],v[..],res[..])==cast(int)PkvStatus.ok;
+ #assert res[0]==0 && res[1]==3 && res[2]==2 && pkv_surface(v[..],0)=="x" && pkv_surface(v[..],1)=="Coax" && pkv_surface(v[..],2)=="Psionic";
 }
 #test "terms and spellings have a fixed shape" {
  for ok:[9]string.["a","ab","Co-ax","Co.ax","Co_ax","Co'ax","Zeron State","AZaz","x y z"] {#assert pkv_term_ok(ok);}
@@ -261,6 +292,30 @@ pkv_load :: (tsv:string,pieces:[]string,v:[]PkvList)->PkvLoad #effects(all) {
   if st!=PkvStatus.ok {v[0].count=0;return PkvLoad.{status=st,line=line};}
  }
  return PkvLoad.{status=PkvStatus.ok};
+}
+pkv_load_c :: (tsv:[]const u8,pieces:[]string,v:[]PkvList,result:[]int)->int #export_c #effects(all) {
+ if v.count!=1 || result.count<3 || pieces.count<1 || pieces.count>16384 {return cast(int)PkvStatus.size;}
+ r:=pkv_load(cast(string)tsv,pieces,v);
+ result[0]=r.line;result[1]=v[0].count;result[2]=v[0].dropped;
+ return cast(int)r.status;
+}
+// Workspace symbol loader: strips optional CRLF '\r', skips digit-bearing or
+// unspellable symbols (counting them in dropped), and keeps the top PKV_TERMS.
+pkv_load_workspace :: (tsv:[]const u8,pieces:[]string,v:[]PkvList,result:[]int)->int #export_c #effects(all) {
+ if v.count!=1 || result.count<3 || pieces.count<1 || pieces.count>16384 {return cast(int)PkvStatus.size;}
+ v[0].count=0;v[0].dropped=0;result[0]=0;result[1]=0;result[2]=0;
+ if tsv.count>PKV_INPUT {return cast(int)PkvStatus.size;}
+ s:=cast(string)tsv;start:=0;
+ for i:0..<s.count+1 {
+  if i<s.count && s[i]!='\n' {continue;}
+  l:=s[start..<i];start=i+1;
+  if l.count>0 && l[l.count-1]=='\r' {l=l[0..<l.count-1];}
+  if l.count==0 || l[0]=='#' {continue;}
+  if v[0].count==PKV_TERMS {v[0].dropped+=1;continue;}
+  if pkv_line(l,pieces,v)!=PkvStatus.ok {v[0].dropped+=1;}
+ }
+ result[1]=v[0].count;result[2]=v[0].dropped;
+ return cast(int)PkvStatus.ok;
 }
 // One term line into the next slot.
 pkv_line :: (l:string,pieces:[]string,v:[]PkvList)->PkvStatus #effects(all) {
