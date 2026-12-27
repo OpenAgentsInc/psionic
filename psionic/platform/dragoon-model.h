@@ -641,6 +641,11 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
         fprintf(stderr, "[dragoon] failed to build/mmap .dq8t cache for %s\n", dq8_path);
         return -1;
     }
+    /* Evict raw .dq8 matrix pages now that transposed .dq8t cache serves all matmuls,
+       keeping single-model w=1408 RSS strictly <= 260 MB instead of double-counting both mmaps. */
+    if (m->dq8_base && m->dq8_bytes > 0) {
+        madvise((void *)m->dq8_base, m->dq8_bytes, MADV_DONTNEED);
+    }
     m->loaded = 1;
     return 0;
 }

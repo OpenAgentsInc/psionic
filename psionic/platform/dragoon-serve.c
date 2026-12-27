@@ -601,7 +601,8 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
         dg_send_http(fd, 503, "Service Unavailable", err, strlen(err));
         return;
     }
-    size_t goal_len = 0, surf_len = 0, utt_len = 0, scene_len = 0;
+    size_t raw_len = 0, goal_len = 0, surf_len = 0, utt_len = 0, scene_len = 0;
+    char *raw_prompt = dg_json_get_string(body, blen, "rawPrompt", &raw_len);
     char *goal_txt = dg_json_get_string(body, blen, "goal", &goal_len);
     char *surface = dg_json_get_string(body, blen, "surface", &surf_len);
     char *utterance = dg_json_get_string(body, blen, "utterance", &utt_len);
@@ -609,8 +610,8 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
     char *scene_txt = dg_json_get_string(body, blen, "sceneText", &scene_len);
     if (!scene_txt) scene_txt = dg_json_get_string(body, blen, "before", &scene_len);
 
-    if ((!goal_txt || goal_len == 0) && (!utterance || utt_len == 0)) {
-        free(goal_txt); free(surface); free(utterance); free(scene_txt);
+    if ((!raw_prompt || raw_len == 0) && (!goal_txt || goal_len == 0) && (!utterance || utt_len == 0)) {
+        free(raw_prompt); free(goal_txt); free(surface); free(utterance); free(scene_txt);
         const char *err = "{\"error\":\"missing_utterance_or_goal\"}";
         dg_send_http(fd, 400, "Bad Request", err, strlen(err));
         return;
@@ -620,7 +621,7 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
     if (req_w == 0) req_w = dg_json_get_int(body, blen, "width", 0);
     int64_t ffn_w = dq8_admit_ffn_width(req_w, srv->default_ffn_width);
     if (ffn_w < 0) {
-        free(goal_txt); free(surface); free(utterance); free(scene_txt);
+        free(raw_prompt); free(goal_txt); free(surface); free(utterance); free(scene_txt);
         const char *err = "{\"error\":\"invalid_ffnWidth\"}";
         dg_send_http(fd, 400, "Bad Request", err, strlen(err));
         return;
@@ -628,26 +629,35 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
     int max_tokens = dg_json_get_int(body, blen, "maxTokens", 200);
     if (max_tokens < 16) max_tokens = 16;
     if (max_tokens > 384) max_tokens = 384;
+    int max_ctx = dg_json_get_int(body, blen, "maxCtx", (raw_prompt && raw_len > 0) ? 512 : 1024);
+    if (max_ctx < 256) max_ctx = 256;
+    if (max_ctx > 1024) max_ctx = 1024;
 
     double t_start = dg_now_ms();
-    char goal_buf[360];
-    if (goal_txt && goal_len > 0) {
-        size_t gl = goal_len > 320 ? 320 : goal_len;
-        memcpy(goal_buf, goal_txt, gl);
-        goal_buf[gl] = '\0';
-    } else {
-        const char *sf = (surface && surf_len > 0) ? surface : "desktop_3d";
-        snprintf(goal_buf, sizeof(goal_buf), "UI_CMD | %.32s | %.280s", sf, utterance ? utterance : "");
-    }
-    size_t sl = (scene_txt && scene_len > 0) ? (scene_len > 1800 ? 1800 : scene_len) : 0;
-    size_t pcap = strlen(goal_buf) + sl + 64;
-    char *prompt = (char *)malloc(pcap);
-    int plen = snprintf(prompt, pcap, "UI_JARVIS\nGOAL: %s\nSCENE:\n%.*s\nPLAN:\n",
-                        goal_buf, (int)sl, scene_txt ? scene_txt : "");
-
     int32_t prompt_ids[804];
-    int n_in = dg_bpe_encode(&srv->bpe, prompt, (size_t)(plen > 0 ? plen : 0), prompt_ids, 804);
-    free(prompt);
+    int n_in = 0;
+    if (raw_prompt && raw_len > 0) {
+        int cap_in = max_ctx - 32;
+        if (cap_in > 804) cap_in = 804;
+        n_in = dg_bpe_encode(&srv->bpe, raw_prompt, raw_len, prompt_ids, cap_in);
+    } else {
+        char goal_buf[360];
+        if (goal_txt && goal_len > 0) {
+            size_t gl = goal_len > 320 ? 320 : goal_len;
+            memcpy(goal_buf, goal_txt, gl);
+            goal_buf[gl] = '\0';
+        } else {
+            const char *sf = (surface && surf_len > 0) ? surface : "desktop_3d";
+            snprintf(goal_buf, sizeof(goal_buf), "UI_CMD | %.32s | %.280s", sf, utterance ? utterance : "");
+        }
+        size_t sl = (scene_txt && scene_len > 0) ? (scene_len > 1800 ? 1800 : scene_len) : 0;
+        size_t pcap = strlen(goal_buf) + sl + 64;
+        char *prompt = (char *)malloc(pcap);
+        int plen = snprintf(prompt, pcap, "UI_JARVIS\nGOAL: %s\nSCENE:\n%.*s\nPLAN:\n",
+                            goal_buf, (int)sl, scene_txt ? scene_txt : "");
+        n_in = dg_bpe_encode(&srv->bpe, prompt, (size_t)(plen > 0 ? plen : 0), prompt_ids, 804);
+        free(prompt);
+    }
 
     int32_t out_toks[384];
     DgGenStats st;
@@ -656,7 +666,7 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
     pthread_mutex_lock(&srv->mu);
     dg_evict_others_locked(srv, 4);
     int n_out = dg_generate(
-        &srv->engine, &srv->ui_cmd, prompt_ids, n_in, max_tokens, 1024, (int)ffn_w, out_toks, &st);
+        &srv->engine, &srv->ui_cmd, prompt_ids, n_in, max_tokens, max_ctx, (int)ffn_w, out_toks, &st);
     pthread_mutex_unlock(&srv->mu);
 
     size_t dcap = (size_t)n_out * 64 + 128;
@@ -677,7 +687,7 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
         (int)ffn_w, (int)ffn_w, n_in, n_out, st.prefill_ms, st.decode_ms, total_ms, tps, dg_rss_mb());
 
     dg_send_http(fd, 200, "OK", out.data, out.len);
-    free(out.data); free(dec); free(goal_txt); free(surface); free(utterance); free(scene_txt);
+    free(out.data); free(dec); free(raw_prompt); free(goal_txt); free(surface); free(utterance); free(scene_txt);
 }
 
 static void dg_handle_conn(DgServer *srv, int cfd) {
