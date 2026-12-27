@@ -510,6 +510,8 @@ static int zg_forward_cartridges_xn(
     }
 #endif
 
+    if (!use_base && (!m || m->is_large)) return -1;
+
     const Zq8Hdr *hdr          = use_base ? &bank->base_trunk.hdr : &m->hdr;
     const int8_t *emb_codes    = use_base ? bank->base_trunk.emb_codes : m->emb_codes;
     const float  *emb_scales   = use_base ? bank->base_trunk.emb_scales : m->emb_scales;

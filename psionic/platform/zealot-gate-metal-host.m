@@ -282,6 +282,17 @@ void zg_metal_close(ZgMetalEngine *eng) {
         eng->p_l_embed_norm_i8 = nil; eng->p_l_res_norm_i8 = nil; eng->p_l_qkv_rope = nil;
         eng->p_l_attn_m4 = nil; eng->p_l_attn_m3 = nil; eng->p_l_quant_h1024 = nil;
         eng->p_l_swiglu_i8 = nil; eng->p_l_final_norm_heads26 = nil;
+        for (int l = 0; l < 16; l++) {
+            eng->base_layers[l].rms_a = nil; eng->base_layers[l].rms_f = nil;
+            eng->base_layers[l].rms_q = nil; eng->base_layers[l].rms_k = nil;
+            eng->base_layers[l].wqkv_sc = nil; eng->base_layers[l].wo_sc = nil;
+            eng->base_layers[l].wgate_sc = nil; eng->base_layers[l].wffgu_sc = nil; eng->base_layers[l].wfd_sc = nil;
+            eng->base_layers[l].wqkv_i8 = nil; eng->base_layers[l].wo_i8 = nil;
+            eng->base_layers[l].wgate_i8 = nil; eng->base_layers[l].wffgu_i8 = nil; eng->base_layers[l].wfd_i8 = nil; eng->base_layers[l].wfd640_i8 = nil;
+        }
+        eng->base_emb_c = nil; eng->base_emb_s = nil; eng->base_inv_freq = nil; eng->base_fnorm = nil;
+        eng->b_lora_arena = nil; eng->b_lora_delta = nil;
+        eng->p_lora_delta = nil; eng->p_qkv_rope_lora = nil; eng->p_add_f32 = nil;
         eng->lib = nil; eng->queue = nil; eng->device = nil;
         free(eng);
     }
@@ -528,7 +539,7 @@ int zg_metal_forward_loop_ex(
     char *err,
     size_t errcap
 ) {
-    if (!eng || n_tokens < 1 || n_tokens > 4096) {
+    if (!eng || eng->is_large || n_tokens < 1 || n_tokens > 4096) {
         zg_set_err(err, errcap, "invalid token count for single-chunk Metal forward");
         return -1;
     }
@@ -909,6 +920,11 @@ int zg_metal_forward_cartridge_xn(
         return -1;
     }
     int use_b = (use_base_trunk && eng->has_base_trunk);
+    if (!use_b && eng->is_large) {
+        fprintf(stderr, "[metal] cartridge Metal forward requires bound 96M base trunk when ZQ8L0001 large trunk is active\n");
+        zg_set_err(err, errcap, "cartridge Metal forward requires 96M base trunk when ZQ8L0001 large trunk is active");
+        return -1;
+    }
     id<MTLBuffer> b_emb_c    = use_b ? eng->base_emb_c    : eng->b_emb_c;
     id<MTLBuffer> b_emb_s    = use_b ? eng->base_emb_s    : eng->b_emb_s;
     id<MTLBuffer> b_inv_freq = use_b ? eng->base_inv_freq : eng->b_inv_freq;
@@ -929,6 +945,11 @@ int zg_metal_forward_cartridge_xn(
             if (total_bytes < 64) total_bytes = 64;
             if (total_bytes > eng->cached_lora_cap || !eng->b_lora_arena) {
                 eng->b_lora_arena = zg_buf_shared_alloc(eng->device, total_bytes);
+                if (!eng->b_lora_arena) {
+                    eng->cached_lora_cap = 0;
+                    zg_set_err(err, errcap, "failed to allocate Metal LoRA weight arena");
+                    return -1;
+                }
                 eng->cached_lora_cap = total_bytes;
             }
             uint8_t *dst = (uint8_t *)[eng->b_lora_arena contents];
@@ -958,6 +979,24 @@ int zg_metal_forward_cartridge_xn(
             T_pad = (T >= 128u && eng->p_gemm_m3_64x64) ? ((T + 63u) & ~63u) : ((T + 31u) & ~31u);
         }
         zg_ensure_scratch(eng, (int)T_pad);
+        size_t need_f32 = (size_t)eng->cap_tpad * 768ULL * sizeof(float);
+        size_t need_kv  = (size_t)eng->cap_tpad * 128ULL * sizeof(uint16_t);
+        if (!eng->b_x0_f32 || [eng->b_x0_f32 length] < need_f32) {
+            eng->b_x0_f32 = zg_buf_priv_alloc(eng->device, need_f32);
+        }
+        if (!eng->b_x0kv || [eng->b_x0kv length] < need_kv) {
+            eng->b_x0kv = zg_buf_priv_alloc(eng->device, need_kv);
+        }
+        if (!eng->b_norm_f32 || [eng->b_norm_f32 length] < need_f32) {
+            eng->b_norm_f32 = zg_buf_shared_alloc(eng->device, need_f32);
+        }
+        if (!eng->b_lora_delta || [eng->b_lora_delta length] < need_f32) {
+            eng->b_lora_delta = zg_buf_priv_alloc(eng->device, need_f32);
+        }
+        if (!eng->b_x0_f32 || !eng->b_x0kv || !eng->b_norm_f32 || !eng->b_lora_delta) {
+            zg_set_err(err, errcap, "failed to allocate cartridge Metal scratch buffers");
+            return -1;
+        }
 
         int32_t *p_tok = (int32_t *)[eng->b_tok contents];
         int32_t *p_doc = (int32_t *)[eng->b_doc contents];
