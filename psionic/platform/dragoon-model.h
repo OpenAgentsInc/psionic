@@ -249,6 +249,7 @@ typedef struct {
     int            cache_fd;
     const uint8_t *cache_base;
     size_t         cache_bytes;
+    uint8_t       *small_arena; /* 34.8 MB heap copy of emb + norms + row scales so raw .dq8 can be munmap'd */
 
     const float   *emb_scales; /* [32768] */
     const int8_t  *emb_codes;  /* [32768, 1024] (already [V, D] contiguous!) */
@@ -641,16 +642,42 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
         fprintf(stderr, "[dragoon] failed to build/mmap .dq8t cache for %s\n", dq8_path);
         return -1;
     }
-    /* Evict raw .dq8 matrix pages now that transposed .dq8t cache serves all matmuls,
-       keeping single-model w=1408 RSS strictly <= 260 MB instead of double-counting both mmaps. */
-    if (m->dq8_base && m->dq8_bytes > 0) {
-        madvise((void *)m->dq8_base, m->dq8_bytes, MADV_DONTNEED);
+    /* Copy emb + norms + scales (~34.8 MB) into small_arena and munmap the 305 MB raw .dq8
+       so macOS never double-counts raw .dq8 + transposed .dq8t pages in RSS! */
+    {
+        size_t emb_c_b  = (size_t)DG_VOCAB * (size_t)DG_D_MODEL;
+        size_t emb_s_b  = (size_t)DG_VOCAB * sizeof(float);
+        size_t fn_b     = (size_t)DG_D_MODEL * sizeof(float);
+        size_t per_l_f  = (1024 + 1024 + 64 + 64 + 1024 + 1024 + 1024 + 1024 + 1024 + 1024 + 2816);
+        size_t total_b  = emb_c_b + emb_s_b + fn_b + (size_t)DG_N_LAYERS * per_l_f * sizeof(float) + 256;
+        uint8_t *arena  = (uint8_t *)malloc(total_b);
+        if (arena) {
+            size_t off = 0;
+            memcpy(arena + off, m->emb_codes, emb_c_b); m->emb_codes = (const int8_t *)(arena + off); off += emb_c_b;
+            off = (off + 63ULL) & ~63ULL;
+            memcpy(arena + off, m->emb_scales, emb_s_b); m->emb_scales = (const float *)(arena + off); off += emb_s_b;
+            memcpy(arena + off, m->final_norm, fn_b); m->final_norm = (const float *)(arena + off); off += fn_b;
+            for (int l = 0; l < DG_N_LAYERS; l++) {
+                DgLayer *ly = &m->layers[l];
+                #define DG_CP_F(fld, cnt) do { size_t _nb = (size_t)(cnt) * sizeof(float); memcpy(arena + off, ly->fld, _nb); ly->fld = (const float *)(arena + off); off += _nb; } while (0)
+                DG_CP_F(rms_a, 1024); DG_CP_F(rms_f, 1024); DG_CP_F(rms_q, 64); DG_CP_F(rms_k, 64);
+                DG_CP_F(sc_q, 1024); DG_CP_F(sc_k, 1024); DG_CP_F(sc_v, 1024); DG_CP_F(sc_o, 1024);
+                DG_CP_F(sc_g, 1024); DG_CP_F(sc_u, 1024); DG_CP_F(sc_d, 2816);
+                #undef DG_CP_F
+                ly->raw_q = ly->raw_k = ly->raw_v = ly->raw_o = ly->raw_g = ly->raw_u = ly->raw_d = NULL;
+            }
+            m->small_arena = arena;
+            munmap((void *)m->dq8_base, m->dq8_bytes);
+            close(m->dq8_fd);
+            m->dq8_base = NULL; m->dq8_bytes = 0; m->dq8_fd = -1;
+        }
     }
     m->loaded = 1;
     return 0;
 }
 
 static void dg_model_free(DgModel *m) {
+    if (m->small_arena) free(m->small_arena);
     if (m->cache_base) munmap((void *)m->cache_base, m->cache_bytes);
     if (m->cache_fd >= 0) close(m->cache_fd);
     if (m->dq8_base) munmap((void *)m->dq8_base, m->dq8_bytes);
