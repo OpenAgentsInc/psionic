@@ -1,9 +1,9 @@
 // Zero-Python C-ABI bundle for `psionic-zealot-gate-serve` (`psionic#1295` / `ZL-04` & `openagents#15000` / `ZL-05`):
-//   - `fast-encoder.coax`      : `FeZealotSpec`, `fe_zealot_*`, symmetric `FeZealotQ8`
+//   - `zealot-encoder.coax`    : `FeZealotSpec`, `fe_zealot_*`, symmetric `FeZealotQ8`
 //   - `zealot-bpe.coax`        : `zealot-bpe-32k` (`32,768` lossless byte BPE + `allow_special = false`)
 //   - `zealot-cartridge.coax`  : `ZCT1` `#authority` admission (`zc_admit_cartridge`, `ZealotCartridgeV1`, `ZcStatus`)
 //   - `zealot-distill.coax`    : `zd_gate_decide` (Layer-1 dominance + split-conformal abstention), `zd_softmax_temp`, `zd_sigmoid`
-#load "../lib/fast-encoder.coax";
+#load "../lib/zealot-encoder.coax";
 #load "../lib/zealot-bpe.coax";
 #load "../lib/zealot-cartridge.coax";
 #load "../lib/post-train/zealot-distill.coax";

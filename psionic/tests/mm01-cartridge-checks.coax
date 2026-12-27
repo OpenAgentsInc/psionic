@@ -21,6 +21,7 @@
 //   ./coax/bin/coax test psionic/tests/mm01-cartridge-checks.coax
 //   ./coax/bin/coax test psionic/tests/mm01-cartridge-checks.coax --release
 
+#load "../lib/fast-encoder.coax";
 #load "../lib/zealot-cartridge.coax";
 #load "../lib/post-train/cartridge-nullspace-bridge.coax";
 

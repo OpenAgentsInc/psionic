@@ -1,7 +1,7 @@
 // MM-01 (`OpenAgentsInc/psionic#1296`): Frozen `mmap` `ZTR1` Trunk + Hot-Swappable `ZCT1`
 // Cartridges, Single-Pass Multi-Cartridge Forward, `MatFormer` Slices & `Select`/`Span` Cartridges.
 // Rank-2 `core_lib` `#authority` module: `#load`s ONLY rank `<= 2` dependencies.
-#load "fast-encoder.coax";
+#load "zealot-encoder.coax";
 #load "@coax/crypto/sha256.coax";
 #authority;
 
@@ -1483,7 +1483,7 @@ zc_q8_dot_bytes :: (
     for i: 0..<n {
         sv := x_row[i] * inv_x;
         cl := ifx sv > 127.0 then 127.0 else (ifx sv < -127.0 then -127.0 else sv); // mutant: equivalent (exact +-127.0 boundary)
-        xq := int8_nearest(cl);
+        xq := fe_zealot_nearest(cl);
         acc_i += cast(int) zc_u8_to_s8(buf[code_byte_off + i]) * xq;
     }
     return f64(acc_i) * sc * x_sc;
@@ -2246,7 +2246,7 @@ zc_eval_select_cartridge :: (
         for k: 0..<d_mat {
             sv := out.dense_f64[k] * inv4;
             cl := ifx sv > 7.0 then 7.0 else (ifx sv < -7.0 then -7.0 else sv); // mutant: equivalent (exact +-7.0 boundary)
-            out.int4_codes[k] = cast(s8) int8_nearest(cl);
+            out.int4_codes[k] = cast(s8) fe_zealot_nearest(cl);
         }
     }
 
@@ -2283,7 +2283,7 @@ zc_eval_select_cartridge :: (
                     best_v = v;
                 }
             }
-            q_u8 := int8_nearest((best_val / s_max) * 255.0);
+            q_u8 := fe_zealot_nearest((best_val / s_max) * 255.0);
             if q_u8 > 0 {
                 out.splade_token_ids[cnt]  = best_v;
                 out.splade_weights_u8[cnt] = cast(u8) q_u8;
@@ -2670,9 +2670,10 @@ zc_softmax_slice :: (logits: [] const f64, probs: [] f64) #effects(all) {
     #assert max_abs_diff == 0.0;
     for c: 0..<8 { #assert f64_bits(x0_ref[c]) == cast(u64) 0; }
 
-    // 2. `zealot-q8-simd-v1` quality card vs `fe-f64-reference-v1`: `FE_CARD_KL <= 0.001` (`promoted == true`)!
+    // 2. `zealot-q8-simd-v1` quality card vs `fe-f64-reference-v1`: `FE_ZEALOT_CARD_KL <= 0.001` (`promoted == true`)!
     empty_f64: [1] f64;
-    p_ref_all: [70] f64; p_q8_all: [70] f64; items: [12] PqItem;
+    p_ref_all: [70] f64; p_q8_all: [70] f64;
+    it_starts: [12] int; it_counts: [12] int;
     for req: 0..<2 {
         rt := [4] int.[(req * 3 + 1) % 16, (req * 5 + 2) % 16, (req * 7 + 3) % 16, (req * 11 + 4) % 16];
         lr_i: [35] f64; lq_i: [35] f64; hq_i: [32] f64; xq_i: [32] f64;
@@ -2682,21 +2683,36 @@ zc_softmax_slice :: (logits: [] const f64, probs: [] f64) #effects(all) {
         base_p := req * 35;
         zc_softmax_slice(lr_i[0..<3], p_ref_all[base_p..<base_p + 3]);
         zc_softmax_slice(lq_i[0..<3], p_q8_all[base_p..<base_p + 3]);
-        items[req * 6] = PqItem.{kind = QrKind.choice, count = 3, start = base_p, gold = fe_argmax(lr_i[..], 0, 3), abstain = -1};
+        it_starts[req * 6] = base_p; it_counts[req * 6] = 3;
 
         zc_softmax_slice(lr_i[3..<7], p_ref_all[base_p + 3..<base_p + 7]);
         zc_softmax_slice(lq_i[3..<7], p_q8_all[base_p + 3..<base_p + 7]);
-        items[req * 6 + 1] = PqItem.{kind = QrKind.choice, count = 4, start = base_p + 3, gold = fe_argmax(lr_i[..], 3, 4) - 3, abstain = -1};
+        it_starts[req * 6 + 1] = base_p + 3; it_counts[req * 6 + 1] = 4;
 
         for tk: 0..<4 {
             bo := 7 + tk * 7;
             zc_softmax_slice(lr_i[bo..<bo + 7], p_ref_all[base_p + bo..<base_p + bo + 7]);
             zc_softmax_slice(lq_i[bo..<bo + 7], p_q8_all[base_p + bo..<base_p + bo + 7]);
-            items[req * 6 + 2 + tk] = PqItem.{kind = QrKind.choice, count = 7, start = base_p + bo, gold = fe_argmax(lr_i[..], bo, 7) - bo, abstain = -1};
+            it_starts[req * 6 + 2 + tk] = base_p + bo; it_counts[req * 6 + 2 + tk] = 7;
         }
     }
-    card := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items[..], p_ref_all[..], p_q8_all[..], mlay.total_bytes);
-    #assert card.status == QzStatus.ok && card.kl <= FE_CARD_KL && card.promoted;
+    kl_s := 0.0; kl2_s := 0.0; agr_s := 0.0;
+    for ii: 0..<12 {
+        s0 := it_starts[ii]; cnt := it_counts[ii];
+        one := 0.0;
+        for c: 0..<cnt {
+            pv := p_ref_all[s0 + c]; qv := p_q8_all[s0 + c];
+            if pv > 0.0 { #assert qv > 0.0; one += pv * log(pv / qv); }
+        }
+        kl_s += one; kl2_s += one * one;
+        if fe_zealot_argmax(p_ref_all[..], s0, cnt) == fe_zealot_argmax(p_q8_all[..], s0, cnt) { agr_s += 1.0; }
+    }
+    kl_mean := kl_s / 12.0;
+    kl_var  := kl2_s - 12.0 * kl_mean * kl_mean;
+    kl_high := kl_mean + 2.0 * sqrt((ifx kl_var > 0.0 then kl_var else 0.0) / 11.0 / 12.0);
+    agr_m   := agr_s / 12.0;
+    agr_low := agr_m - 2.0 * sqrt(agr_m * (1.0 - agr_m) / 12.0);
+    #assert kl_mean <= FE_ZEALOT_CARD_KL && kl_high <= FE_ZEALOT_CARD_KL && agr_low >= FE_ZEALOT_CARD_AGREEMENT;
 
     // 3. Exact `<|cand|>` span permutation invariance (`replay_determinism == 1.0`) + MatFormer `m_g = 8`!
     tids_perm  := [4] int.[0, 5, 14, 11];
@@ -2979,8 +2995,8 @@ zc_benchmark_lora_vs_head_vs_full :: (steps: int, lr: f64) -> ZcAdaptationBenchR
             ws := w_spn[mode * 12..<(mode + 1) * 12];
             h_tok: [36] f64; ax_tok: [24] f64; pool: [12] f64; cl_log: [4] f64; sp_log: [3] f64;
             zc_adapt_forward_mode(mode, x_tok[..], w_base[..], w_full[..], lora_a[..], lora_b[..], wc, ws, h_tok[..], ax_tok[..], pool[..], cl_log[..], sp_log[..]);
-            if fe_argmax(cl_log[..], 0, 4) == y_cls[0] { ok_cls[mode] += 1; }
-            if fe_argmax(sp_log[..], 0, 3) == y_ln[0]  { ok_spn[mode] += 1; }
+            if fe_zealot_argmax(cl_log[..], 0, 4) == y_cls[0] { ok_cls[mode] += 1; }
+            if fe_zealot_argmax(sp_log[..], 0, 3) == y_ln[0]  { ok_spn[mode] += 1; }
         }
     }
 
@@ -4043,21 +4059,35 @@ zc_split_monolithic_q8 :: (
         tids[..], docs[..], cnds[..], rpos[..], carts_out[..], pk_out[0..<o3], offs3[..],
         hf[..], x0[..], lg_split_q8[..]
     ) == ZcStatus.ok;
-    p_ref: [43] f64; p_q8: [43] f64; items: [5] PqItem;
+    p_ref: [43] f64; p_q8: [43] f64;
+    it_s5 := [5] int.[0, 18, 22, 29, 36];
+    it_c5 := [5] int.[18, 4, 7, 7, 7];
     zc_softmax_slice(lg_split_f64[0..<18], p_ref[0..<18]);
     zc_softmax_slice(lg_split_q8[0..<18],  p_q8[0..<18]);
-    items[0] = PqItem.{kind = QrKind.choice, count = 18, start = 0, gold = fe_argmax(lg_split_f64[..], 0, 18), abstain = -1};
     zc_softmax_slice(lg_split_f64[18..<22], p_ref[18..<22]);
     zc_softmax_slice(lg_split_q8[18..<22],  p_q8[18..<22]);
-    items[1] = PqItem.{kind = QrKind.choice, count = 4, start = 18, gold = fe_argmax(lg_split_f64[..], 18, 4) - 18, abstain = -1};
     for tk: 0..<3 {
         bo := 22 + tk * 7;
         zc_softmax_slice(lg_split_f64[bo..<bo + 7], p_ref[bo..<bo + 7]);
         zc_softmax_slice(lg_split_q8[bo..<bo + 7],  p_q8[bo..<bo + 7]);
-        items[2 + tk] = PqItem.{kind = QrKind.choice, count = 7, start = bo, gold = fe_argmax(lg_split_f64[..], bo, 7) - bo, abstain = -1};
     }
-    card := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items[..], p_ref[..], p_q8[..], lay.total_bytes);
-    #assert card.status == QzStatus.ok && card.kl <= FE_CARD_KL && card.promoted;
+    kl_s5 := 0.0; kl2_s5 := 0.0; agr_s5 := 0.0;
+    for ii: 0..<5 {
+        s0 := it_s5[ii]; cnt := it_c5[ii];
+        one := 0.0;
+        for c: 0..<cnt {
+            pv := p_ref[s0 + c]; qv := p_q8[s0 + c];
+            if pv > 0.0 { #assert qv > 0.0; one += pv * log(pv / qv); }
+        }
+        kl_s5 += one; kl2_s5 += one * one;
+        if fe_zealot_argmax(p_ref[..], s0, cnt) == fe_zealot_argmax(p_q8[..], s0, cnt) { agr_s5 += 1.0; }
+    }
+    kl_m5 := kl_s5 / 5.0;
+    kl_v5 := kl2_s5 - 5.0 * kl_m5 * kl_m5;
+    kl_h5 := kl_m5 + 2.0 * sqrt((ifx kl_v5 > 0.0 then kl_v5 else 0.0) / 4.0 / 5.0);
+    agr_m5 := agr_s5 / 5.0;
+    agr_l5 := agr_m5 - 2.0 * sqrt(agr_m5 * (1.0 - agr_m5) / 5.0);
+    #assert kl_m5 <= FE_ZEALOT_CARD_KL && kl_h5 <= FE_ZEALOT_CARD_KL && agr_l5 >= FE_ZEALOT_CARD_AGREEMENT;
 
     // Also verify +0.0f calibration temperatures default cleanly to 1.0:
     zq8_t0 := zq8;
@@ -4215,22 +4245,36 @@ zc_split_monolithic_q8 :: (
     for idx: 0..<32 { #assert abs(h_out[idx] - h_u[idx]) == 0.0; }
 
     fw_t := [4] int.[8, 16, 16, 8]; kl_t := [4] int.[1, 1, 2, 2];
-    p_ref_all4: [12] f64; p_q8_all4: [12] f64; items4: [4] PqItem;
+    p_ref_all4: [12] f64; p_q8_all4: [12] f64;
     for ti: 0..<4 {
         s0 := 3 * ti; s1 := s0 + 3;
         #assert fe_zealot_multi_cartridge_forward_looped(FeZealotEngine.reference_f64, tr_v[0], tr_bytes[0..<llay.total_bytes], z7_f64[0..<z7_nf64], fw_t[ti], kl_t[ti], z7_tids[..], z7_docs[..], cands[..], z7_rpos[..], c_gate[..], c_buf[0..<z7_gb], z7_o0[..], h_out[..], x0_out[..], lg_ref[s0..<s1]) == ZcStatus.ok;
         #assert fe_zealot_multi_cartridge_forward_looped(FeZealotEngine.q8_simd, tr_v[0], tr_bytes[0..<llay.total_bytes], z7_ef[0..<0], fw_t[ti], kl_t[ti], z7_tids[..], z7_docs[..], cands[..], z7_rpos[..], c_gate[..], c_buf[0..<z7_gb], z7_o0[..], h_out[..], x0_out[..], lg_q8[s0..<s1]) == ZcStatus.ok;
         zc_softmax_slice(lg_ref[s0..<s1], p_ref_all4[s0..<s1]);
         zc_softmax_slice(lg_q8[s0..<s1],  p_q8_all4[s0..<s1]);
-        items4[ti] = PqItem.{kind = QrKind.choice, count = 3, start = s0, gold = fe_argmax(lg_ref[s0..<s1], 0, 3), abstain = -1};
     }
     lg_ref_q8b: [3] f64; h_q8b: [32] f64;
     #assert fe_zealot_multi_cartridge_forward_looped(FeZealotEngine.reference_f64, tr_v[0], tr_bytes[0..<llay.total_bytes], z7_ef[0..<0], 16, 2, z7_tids[..], z7_docs[..], cands[..], z7_rpos[..], c_gate[..], c_buf[0..<z7_gb], z7_o0[..], h_q8b[..], x0_out[..], lg_ref_q8b[..]) == ZcStatus.ok;
     for idx: 0..<32 { #assert abs(h_q8b[idx] - h_u[idx]) < 0.05; }
     for i: 0..<12 { #assert abs(lg_q8[i] - lg_ref[i]) < 0.05; }
     for i: 0..<3  { #assert abs(lg_ref_q8b[i] - lg_ref[6 + i]) < 0.05; }
-    card_k2 := qz_card(QzBound.{kl = FE_CARD_KL, agreement = FE_CARD_AGREEMENT}, items4[..], p_ref_all4[..], p_q8_all4[..], llay.total_bytes);
-    #assert card_k2.status == QzStatus.ok && card_k2.kl <= FE_CARD_KL && card_k2.promoted;
+    kl_s4 := 0.0; kl2_s4 := 0.0; agr_s4 := 0.0;
+    for ti: 0..<4 {
+        s0 := 3 * ti;
+        one := 0.0;
+        for c: 0..<3 {
+            pv := p_ref_all4[s0 + c]; qv := p_q8_all4[s0 + c];
+            if pv > 0.0 { #assert qv > 0.0; one += pv * log(pv / qv); }
+        }
+        kl_s4 += one; kl2_s4 += one * one;
+        if fe_zealot_argmax(p_ref_all4[..], s0, 3) == fe_zealot_argmax(p_q8_all4[..], s0, 3) { agr_s4 += 1.0; }
+    }
+    kl_m4 := kl_s4 / 4.0;
+    kl_v4 := kl2_s4 - 4.0 * kl_m4 * kl_m4;
+    kl_h4 := kl_m4 + 2.0 * sqrt((ifx kl_v4 > 0.0 then kl_v4 else 0.0) / 3.0 / 4.0);
+    agr_m4 := agr_s4 / 4.0;
+    agr_l4 := agr_m4 - 2.0 * sqrt(agr_m4 * (1.0 - agr_m4) / 4.0);
+    #assert kl_m4 <= FE_ZEALOT_CARD_KL && kl_h4 <= FE_ZEALOT_CARD_KL && agr_l4 >= FE_ZEALOT_CARD_AGREEMENT;
 }
 
 
