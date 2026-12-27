@@ -87,6 +87,8 @@ enum ZzmScheduleMode : uint32_t {
 struct ZzmScheduleSpec {
     ZzmScheduleMode mode = ZZM_SCHED_STATIC;
     int64_t transition_step = 0; /* 0 => auto 80% for WSD_80_20 */
+    int64_t ramp_steps = 0;      /* 0 => instant step jump; >0 => smooth interpolation over ramp_steps */
+    int32_t ramp_kind = 0;       /* 0=step, 1=linear, 2=cosine */
     std::vector<double> plateau_weights;
     std::vector<double> cooldown_weights;
 
@@ -114,8 +116,8 @@ struct ZzmScheduleSpec {
                 );
             }
             if (plateau_weights.size() == num_sources && cooldown_weights.size() == num_sources) {
-                return tpu_zealot_piecewise_mixture_weights(
-                    clamp_step, total_steps, cd_step,
+                return tpu_zealot_ramped_mixture_weights(
+                    clamp_step, total_steps, cd_step, ramp_steps, ramp_kind,
                     coax_rv_f64{plateau_weights.data(), (int64_t)plateau_weights.size()},
                     coax_rv_f64{cooldown_weights.data(), (int64_t)cooldown_weights.size()},
                     coax_v_f64{out_w.data(), (int64_t)out_w.size()}
@@ -125,8 +127,8 @@ struct ZzmScheduleSpec {
         }
         if (mode == ZZM_SCHED_PIECEWISE) {
             if (plateau_weights.size() != num_sources || cooldown_weights.size() != num_sources) return false;
-            return tpu_zealot_piecewise_mixture_weights(
-                clamp_step, total_steps, transition_step,
+            return tpu_zealot_ramped_mixture_weights(
+                clamp_step, total_steps, transition_step, ramp_steps, ramp_kind,
                 coax_rv_f64{plateau_weights.data(), (int64_t)plateau_weights.size()},
                 coax_rv_f64{cooldown_weights.data(), (int64_t)cooldown_weights.size()},
                 coax_v_f64{out_w.data(), (int64_t)out_w.size()}
@@ -153,10 +155,21 @@ static inline bool zzm_parse_csv_doubles(const std::string &csv, std::vector<dou
     return !out.empty();
 }
 
+static inline bool zzm_parse_i64_strict(const std::string &s, int64_t &out_v) {
+    if (s.empty()) return false;
+    char *endp = NULL;
+    errno = 0;
+    long long v = strtoll(s.c_str(), &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0') return false;
+    out_v = (int64_t)v;
+    return true;
+}
+
 /* Parse `--mixture-schedule` CLI strings:
      - `wsd80_20` (or `wsd80_20:1600`)
      - `static:0.5,0.5`
-     - `step=5:plateau=0.7,0.3:cooldown=0.3,0.7` */
+     - `step=5:plateau=0.7,0.3:cooldown=0.3,0.7`
+     - `step=1400:ramp=400:kind=cosine:plateau=0.9,0.1:cooldown=0.6,0.4` */
 static inline bool zzm_parse_schedule_spec(const std::string &spec, ZzmScheduleSpec &out) {
     out = ZzmScheduleSpec{};
     if (spec == "wsd80_20") {
@@ -166,7 +179,7 @@ static inline bool zzm_parse_schedule_spec(const std::string &spec, ZzmScheduleS
     }
     if (spec.compare(0, 9, "wsd80_20:") == 0) {
         out.mode = ZZM_SCHED_WSD_80_20;
-        out.transition_step = atoll(spec.c_str() + 9);
+        if (!zzm_parse_i64_strict(spec.substr(9), out.transition_step)) return false;
         return out.transition_step > 0;
     }
     if (spec.compare(0, 7, "static:") == 0) {
@@ -179,10 +192,36 @@ static inline bool zzm_parse_schedule_spec(const std::string &spec, ZzmScheduleS
         size_t p_cool = spec.find(":cooldown=");
         if (p_plat == std::string::npos || p_cool == std::string::npos || p_cool <= p_plat) return false;
         out.mode = ZZM_SCHED_PIECEWISE;
-        out.transition_step = atoll(spec.substr(5, p_plat - 5).c_str());
+        /* Parse header tokens before `:plateau=`: `step=<N>` plus optional `:ramp=<R>` and `:kind=<step|linear|cosine>` */
+        std::string hdr = spec.substr(0, p_plat);
+        bool have_step = false;
+        bool have_kind = false;
+        size_t pos = 0;
+        while (pos <= hdr.size()) {
+            size_t col = hdr.find(':', pos);
+            std::string tok = (col == std::string::npos) ? hdr.substr(pos) : hdr.substr(pos, col - pos);
+            if (tok.compare(0, 5, "step=") == 0) {
+                if (!zzm_parse_i64_strict(tok.substr(5), out.transition_step) || out.transition_step < 0) return false;
+                have_step = true;
+            } else if (tok.compare(0, 5, "ramp=") == 0) {
+                if (!zzm_parse_i64_strict(tok.substr(5), out.ramp_steps) || out.ramp_steps < 0) return false;
+                if (!have_kind && out.ramp_steps > 0) out.ramp_kind = 2; /* default cosine ramp */
+            } else if (tok.compare(0, 5, "kind=") == 0) {
+                std::string k = tok.substr(5);
+                if (k == "step") out.ramp_kind = 0;
+                else if (k == "linear") out.ramp_kind = 1;
+                else if (k == "cosine") out.ramp_kind = 2;
+                else return false;
+                have_kind = true;
+            } else {
+                return false;
+            }
+            if (col == std::string::npos) break;
+            pos = col + 1;
+        }
+        if (!have_step) return false;
         std::string s_plat = spec.substr(p_plat + 9, p_cool - (p_plat + 9));
         std::string s_cool = spec.substr(p_cool + 10);
-        if (out.transition_step < 0) return false;
         if (!zzm_parse_csv_doubles(s_plat, out.plateau_weights) ||
             !zzm_parse_csv_doubles(s_cool, out.cooldown_weights) ||
             out.plateau_weights.size() != out.cooldown_weights.size()) {

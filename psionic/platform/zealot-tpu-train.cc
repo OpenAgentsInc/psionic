@@ -3357,9 +3357,24 @@ static int run_self_test_mock(const std::string &zbpe_path, const std::string &z
             }
 
             ZzmScheduleSpec sched_shift{};
-            if (!zzm_parse_schedule_spec("step=5:plateau=0.7,0.3:cooldown=0.3,0.7", sched_shift)) {
-                fprintf(stderr, "FAIL: zzm_parse_schedule_spec failed\n");
+            if (!zzm_parse_schedule_spec("step=4:ramp=4:kind=cosine:plateau=0.7,0.3:cooldown=0.3,0.7", sched_shift)) {
+                fprintf(stderr, "FAIL: zzm_parse_schedule_spec cosine ramp failed\n");
                 return 1;
+            }
+            {
+                std::vector<double> w3, w4, w5, w7;
+                if (!sched_shift.eval_weights(3, 10, 2, w3) || !sched_shift.eval_weights(4, 10, 2, w4) ||
+                    !sched_shift.eval_weights(5, 10, 2, w5) || !sched_shift.eval_weights(7, 10, 2, w7) ||
+                    !(w3[0] > w4[0] && w4[0] > w5[0] && w5[0] > w7[0]) || fabs(w7[0] - 0.3) > 1e-9) {
+                    fprintf(stderr, "FAIL: ZP-05 cosine ramp monotonicity/endpoint check failed\n");
+                    return 1;
+                }
+                ZzmScheduleSpec bad_sched{};
+                if (zzm_parse_schedule_spec("step=4:ramp=-1:kind=cosine:plateau=0.7,0.3:cooldown=0.3,0.7", bad_sched) ||
+                    zzm_parse_schedule_spec("step=4:ramp=4:kind=bogus:plateau=0.7,0.3:cooldown=0.3,0.7", bad_sched)) {
+                    fprintf(stderr, "FAIL: zzm_parse_schedule_spec accepted invalid ramp spec\n");
+                    return 1;
+                }
             }
             const uint64_t mix_seed = 0xC0FFEEULL;
 
