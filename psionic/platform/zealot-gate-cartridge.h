@@ -21,6 +21,9 @@ static const char *ZG_META_ATTN_LABELS[4] = {
 static const char *ZG_FLAG_SEC_LABELS[7] = {
     "CLEAN", "SQLI", "CMDI", "PATH_TRAV", "SECRET", "SSRF", "AUTH_BYPASS"
 };
+static const char *ZG_UI_NAV_LABELS[4] = {
+    "UI_COMMAND", "CONFIG_QUERY", "DESTRUCTIVE_UI_CONFIRM", "PASSTHROUGH_CODING"
+};
 
 /* Default canonical SHA-256 of frozen OpenAgents/zealot-base-96m-v1 EMA trunk weights */
 static const char *ZG_DEFAULT_BASE_TRUNK_SHA256_HEX =
@@ -359,6 +362,7 @@ static const ZgCartridge *zg_cartridge_find(const ZgCartridgeBank *bank, const c
 }
 
 static const char *const *zg_cartridge_labels(const ZgCartridge *c, int *out_n) {
+    if (strstr(c->id, "ui-nav"))   { *out_n = 4; return ZG_UI_NAV_LABELS; }
     if (strstr(c->id, "route"))    { *out_n = 3; return ZG_ROUTE_LABELS; }
     if (strstr(c->id, "verify"))   { *out_n = 3; return ZG_VERIFY_LABELS; }
     if (strstr(c->id, "meta-attn")){ *out_n = 4; return ZG_META_ATTN_LABELS; }
@@ -437,6 +441,52 @@ static int zg_forward_cartridges_xn(
 ) {
     const int D = 768, KV = 128, F = 1280;
     const int use_base = (bank && bank->base_trunk.loaded);
+
+#if defined(PSIONIC_ZEALOT_METAL)
+    if (m && m->metal) {
+        if (use_base && !zg_metal_has_base_trunk(m->metal)) {
+            ZgMetalLayerView ml[16];
+            for (int l = 0; l < 16; l++) {
+                ml[l].norms    = bank->base_trunk.layers[l].norms;
+                ml[l].scales   = bank->base_trunk.layers[l].scales;
+                ml[l].wqkv_i8  = bank->base_trunk.layers[l].wqkv_i8;
+                ml[l].wo_i8    = bank->base_trunk.layers[l].wo_i8;
+                ml[l].wgate_i8 = bank->base_trunk.layers[l].wgate_i8;
+                ml[l].wffgu_i8 = bank->base_trunk.layers[l].wffgu_i8;
+                ml[l].wfd_i8   = bank->base_trunk.layers[l].wfd_i8;
+            }
+            char berr[256] = {0};
+            if (zg_metal_bind_base_trunk(
+                    m->metal, bank->base_trunk.hdr.window, bank->base_trunk.hdr.rope_theta,
+                    bank->base_trunk.hdr.eps, bank->base_trunk.emb_codes, bank->base_trunk.emb_scales,
+                    ml, bank->base_trunk.final_norm, berr, sizeof(berr)) == 0) {
+                fprintf(stderr, "[zealot-cartridge] Bound base trunk to Metal 4 GPU engine\n");
+            }
+        }
+        ZgMetalLoraSlice slices[256];
+        int ns = 0;
+        for (int ci = 0; ci < n_active; ci++) {
+            for (int l = 0; l < 16; l++) {
+                const ZgCartLoraLayer *ll = &active_carts[ci]->lora[l];
+                if (ll->has_q && ll->aq && ll->bq && ns < 256) {
+                    slices[ns++] = (ZgMetalLoraSlice){l, 0, ll->rank_q, ll->aq, ll->bq};
+                }
+                if (ll->has_o && ll->ao && ll->bo && ns < 256) {
+                    slices[ns++] = (ZgMetalLoraSlice){l, 1, ll->rank_o, ll->ao, ll->bo};
+                }
+            }
+        }
+        char merr[256] = {0};
+        if (zg_metal_forward_cartridge_xn(
+                m->metal, use_base, slices, ns,
+                toks, docs, cnds, pos, T, state_len,
+                m->default_ffn_dim == 640 ? 640 : 1280,
+                out_xn, NULL, merr, sizeof(merr)) == 0) {
+            return 0;
+        }
+    }
+#endif
+
     const Zq8Hdr *hdr          = use_base ? &bank->base_trunk.hdr : &m->hdr;
     const int8_t *emb_codes    = use_base ? bank->base_trunk.emb_codes : m->emb_codes;
     const float  *emb_scales   = use_base ? bank->base_trunk.emb_scales : m->emb_scales;
@@ -851,6 +901,40 @@ static void zg_handle_cartridge_http(const ZgModel *m, const ZgCartridgeBank *ba
             }
             toks[T] = 32758; docs[T] = 1; cnds[T] = ci + 1; pos[T] = p_local++; T++; /* <|cand_end|> */
         }
+    } else if (strstr(cart->id, "ui-nav") != NULL && strcmp(cart->head_topo, "line_4class") == 0) {
+        /* Exact #15092 zcs1-route framing:
+           [CLS (32736), <|line|> (32764, slot 0), <|q:route|> (32752), BPE(text, <=280), [SEP] (32737),
+            optional <|cand|>..BPE(<=12)..<|cand_end|> spans] */
+        const char *av = j_find_key(body, bend, "candidates");
+        if (av && *av == '[') {
+            n_arr = zg_parse_json_str_array(av, bend, arr_strs, arr_lens, 16);
+        }
+        toks[T] = 32736; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* [CLS] */
+        slot_pos[n_slots++] = T;
+        toks[T] = 32764; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* <|line|> */
+        toks[T] = 32752; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* <|q:route|> */
+        if (text_len > 0) {
+            int n = zg_bpe_encode_spans(m, text_buf, text_len, toks + T, NULL, NULL, 280);
+            for (int i = 0; i < n; i++) { docs[T + i] = 1; cnds[T + i] = 0; pos[T + i] = T + i; }
+            if (n > 0) T += n;
+        }
+        toks[T] = 32737; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* [SEP] */
+        state_len = T;
+        for (int ci = 0; ci < n_arr && T + 4 < 512; ci++) {
+            toks[T] = 32757; docs[T] = 1; cnds[T] = ci + 1; pos[T] = T; T++; /* <|cand|> */
+            if (arr_lens[ci] > 0) {
+                int avail = 512 - T - 2;
+                if (avail > 12) avail = 12;
+                if (avail > 0) {
+                    int n = zg_bpe_encode_spans(m, arr_strs[ci], arr_lens[ci], toks + T, NULL, NULL, avail);
+                    for (int i = 0; i < n; i++) { docs[T + i] = 1; cnds[T + i] = ci + 1; pos[T + i] = T + i; }
+                    if (n > 0) T += n;
+                }
+            }
+            if (T < 512) {
+                toks[T] = 32758; docs[T] = 1; cnds[T] = ci + 1; pos[T] = T; T++; /* <|cand_end|> */
+            }
+        }
     } else if (strcmp(cart->head_topo, "line_7class") == 0 || strcmp(cart->head_topo, "line_4class") == 0) {
         const char *av = j_find_key(body, bend, "lines");
         if (av && *av == '[') {
@@ -991,6 +1075,14 @@ static void zg_handle_cartridge_http(const ZgModel *m, const ZgCartridgeBank *ba
     } else {
         /* line_7class / line_4class */
         int flagged = 0;
+        double top_lg[8] = {0}, top_pr[8] = {0};
+        int top_best = 0;
+        if (n_slots == 1) {
+            zg_eval_cartridge_head_at(cart, xn + (size_t)slot_pos[0] * 768, top_lg, top_pr, &top_best);
+            const char *top_lab = (top_best >= 0 && top_best < nl) ? labs[top_best] : "UNKNOWN";
+            sb_addf(resp, ",\"label\":\"%s\",\"class_index\":%d,\"confidence\":%.6f",
+                    top_lab, top_best, top_pr[top_best]);
+        }
         sb_append(resp, ",\"lines\":[", 10);
         for (int s = 0; s < n_slots; s++) {
             double lg[8] = {0}, pr[8] = {0};

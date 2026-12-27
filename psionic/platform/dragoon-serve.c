@@ -35,9 +35,10 @@ typedef struct {
     DgModel  compact;
     DgModel  apply;
     DgModel  tassadar;
+    DgModel  ui_cmd;
     DgEngine engine;
     int      default_ffn_width;
-    int      last_model_kind; /* 0=none, 1=compact, 2=apply, 3=tassadar */
+    int      last_model_kind; /* 0=none, 1=compact, 2=apply, 3=tassadar, 4=ui_cmd */
     int      evict_inactive;
     pthread_mutex_t mu;
 } DgServer;
@@ -55,6 +56,9 @@ static void dg_evict_others_locked(DgServer *srv, int active_kind) {
     }
     if (srv->last_model_kind == 3 && active_kind != 3 && srv->tassadar.loaded) {
         dg_model_evict_pages(&srv->tassadar);
+    }
+    if (srv->last_model_kind == 4 && active_kind != 4 && srv->ui_cmd.loaded) {
+        dg_model_evict_pages(&srv->ui_cmd);
     }
     srv->last_model_kind = active_kind;
 }
@@ -298,12 +302,14 @@ static void dg_handle_health(DgServer *srv, int fd) {
         "\"tassadar\":%s,"
         "\"models\":{\"compact\":{\"loaded\":%s,\"sha256\":\"%s\"},"
         "\"apply\":{\"loaded\":%s,\"sha256\":\"%s\"},"
-        "\"tassadar\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
+        "\"tassadar\":{\"loaded\":%s,\"sha256\":\"%s\"},"
+        "\"uiCmd\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
         dg_backend_name(), srv->default_ffn_width, dg_rss_mb(), srv->bpe.sha256_hex,
         srv->tassadar.loaded ? "true" : "false",
         srv->compact.loaded ? "true" : "false", srv->compact.sha256_hex,
         srv->apply.loaded ? "true" : "false", srv->apply.sha256_hex,
-        srv->tassadar.loaded ? "true" : "false", srv->tassadar.sha256_hex);
+        srv->tassadar.loaded ? "true" : "false", srv->tassadar.sha256_hex,
+        srv->ui_cmd.loaded ? "true" : "false", srv->ui_cmd.sha256_hex);
     dg_send_http(fd, 200, "OK", b.data, b.len);
     free(b.data);
 }
@@ -589,6 +595,91 @@ static void dg_handle_tassadar(DgServer *srv, int fd, const char *body, size_t b
     free(out.data); free(dec); free(prompt_txt); free(domain); free(bind_summary);
 }
 
+static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t blen) {
+    if (!srv->ui_cmd.loaded) {
+        const char *err = "{\"error\":\"ui_cmd_model_not_loaded\"}";
+        dg_send_http(fd, 503, "Service Unavailable", err, strlen(err));
+        return;
+    }
+    size_t goal_len = 0, surf_len = 0, utt_len = 0, scene_len = 0;
+    char *goal_txt = dg_json_get_string(body, blen, "goal", &goal_len);
+    char *surface = dg_json_get_string(body, blen, "surface", &surf_len);
+    char *utterance = dg_json_get_string(body, blen, "utterance", &utt_len);
+    if (!utterance) utterance = dg_json_get_string(body, blen, "normalizedUtterance", &utt_len);
+    char *scene_txt = dg_json_get_string(body, blen, "sceneText", &scene_len);
+    if (!scene_txt) scene_txt = dg_json_get_string(body, blen, "before", &scene_len);
+
+    if ((!goal_txt || goal_len == 0) && (!utterance || utt_len == 0)) {
+        free(goal_txt); free(surface); free(utterance); free(scene_txt);
+        const char *err = "{\"error\":\"missing_utterance_or_goal\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+
+    int req_w = dg_json_get_int(body, blen, "ffnWidth", 0);
+    if (req_w == 0) req_w = dg_json_get_int(body, blen, "width", 0);
+    int64_t ffn_w = dq8_admit_ffn_width(req_w, srv->default_ffn_width);
+    if (ffn_w < 0) {
+        free(goal_txt); free(surface); free(utterance); free(scene_txt);
+        const char *err = "{\"error\":\"invalid_ffnWidth\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+    int max_tokens = dg_json_get_int(body, blen, "maxTokens", 200);
+    if (max_tokens < 16) max_tokens = 16;
+    if (max_tokens > 384) max_tokens = 384;
+
+    double t_start = dg_now_ms();
+    char goal_buf[360];
+    if (goal_txt && goal_len > 0) {
+        size_t gl = goal_len > 320 ? 320 : goal_len;
+        memcpy(goal_buf, goal_txt, gl);
+        goal_buf[gl] = '\0';
+    } else {
+        const char *sf = (surface && surf_len > 0) ? surface : "desktop_3d";
+        snprintf(goal_buf, sizeof(goal_buf), "UI_CMD | %.32s | %.280s", sf, utterance ? utterance : "");
+    }
+    size_t sl = (scene_txt && scene_len > 0) ? (scene_len > 1800 ? 1800 : scene_len) : 0;
+    size_t pcap = strlen(goal_buf) + sl + 64;
+    char *prompt = (char *)malloc(pcap);
+    int plen = snprintf(prompt, pcap, "UI_JARVIS\nGOAL: %s\nSCENE:\n%.*s\nPLAN:\n",
+                        goal_buf, (int)sl, scene_txt ? scene_txt : "");
+
+    int32_t prompt_ids[804];
+    int n_in = dg_bpe_encode(&srv->bpe, prompt, (size_t)(plen > 0 ? plen : 0), prompt_ids, 804);
+    free(prompt);
+
+    int32_t out_toks[384];
+    DgGenStats st;
+    memset(&st, 0, sizeof(st));
+
+    pthread_mutex_lock(&srv->mu);
+    dg_evict_others_locked(srv, 4);
+    int n_out = dg_generate(
+        &srv->engine, &srv->ui_cmd, prompt_ids, n_in, max_tokens, 1024, (int)ffn_w, out_toks, &st);
+    pthread_mutex_unlock(&srv->mu);
+
+    size_t dcap = (size_t)n_out * 64 + 128;
+    char *dec = (char *)malloc(dcap);
+    size_t dlen = dec ? dg_bpe_decode(&srv->bpe, out_toks, n_out, dec, dcap) : 0;
+    if (dec) dec[dlen] = '\0';
+
+    double total_ms = dg_now_ms() - t_start;
+    double tps = (st.decode_ms > 0.01 && n_out > 1) ? ((double)(n_out - 1) * 1000.0 / st.decode_ms) : 0.0;
+
+    DgBuf out;
+    dg_buf_init(&out, dlen * 2 + 384);
+    dg_buf_append(&out, "{\"ok\":true,\"output\":", 20);
+    dg_buf_json_str(&out, dec ? dec : "", dlen);
+    dg_buf_printf(&out,
+        ",\"width\":%d,\"ffnWidth\":%d,\"inputTokens\":%d,\"outputTokens\":%d,"
+        "\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"latencyMs\":%.2f,\"tokPerSec\":%.1f,\"rssMb\":%.1f}",
+        (int)ffn_w, (int)ffn_w, n_in, n_out, st.prefill_ms, st.decode_ms, total_ms, tps, dg_rss_mb());
+
+    dg_send_http(fd, 200, "OK", out.data, out.len);
+    free(out.data); free(dec); free(goal_txt); free(surface); free(utterance); free(scene_txt);
+}
+
 static void dg_handle_conn(DgServer *srv, int cfd) {
     struct timeval tv = {30, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -648,6 +739,8 @@ static void dg_handle_conn(DgServer *srv, int cfd) {
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/tassadar") == 0 || strcmp(path, "/v1/dragoon/tassadar") == 0)) {
         dg_handle_tassadar(srv, cfd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/dragoon/ui-cmd") == 0) {
+        dg_handle_ui_cmd(srv, cfd, body, blen);
     } else {
         const char *err = "{\"error\":\"not_found\"}";
         dg_send_http(cfd, 404, "Not Found", err, strlen(err));
@@ -779,6 +872,7 @@ int main(int argc, char **argv) {
     const char *compact_path  = NULL;
     const char *apply_path    = NULL;
     const char *tassadar_path = NULL;
+    const char *ui_cmd_path   = NULL;
     const char *zbpe_path     = NULL;
     const char *host          = "127.0.0.1";
     int port                  = 8095;
@@ -791,6 +885,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--compact-model") == 0 && i + 1 < argc) compact_path = argv[++i];
         else if (strcmp(argv[i], "--apply-model") == 0 && i + 1 < argc) apply_path = argv[++i];
         else if (strcmp(argv[i], "--tassadar-model") == 0 && i + 1 < argc) tassadar_path = argv[++i];
+        else if (strcmp(argv[i], "--ui-cmd-model") == 0 && i + 1 < argc) ui_cmd_path = argv[++i];
         else if (strcmp(argv[i], "--zbpe") == 0 && i + 1 < argc) zbpe_path = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
@@ -855,9 +950,14 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->tassadar, tassadar_path) != 0) return 1;
         fprintf(stderr, "[dragoon] loaded tassadar sha=%.16s (%s)\n", srv->tassadar.sha256_hex, tassadar_path);
     }
+    if (ui_cmd_path && ui_cmd_path[0]) {
+        if (dg_model_load(&srv->ui_cmd, ui_cmd_path) != 0) return 1;
+        fprintf(stderr, "[dragoon] loaded ui_cmd   sha=%.16s (%s)\n", srv->ui_cmd.sha256_hex, ui_cmd_path);
+    }
     if (srv->evict_inactive) {
         if (srv->apply.loaded) dg_model_evict_pages(&srv->apply);
         if (srv->tassadar.loaded) dg_model_evict_pages(&srv->tassadar);
+        if (srv->ui_cmd.loaded) dg_model_evict_pages(&srv->ui_cmd);
     }
 
     if (self_test) {
@@ -865,6 +965,7 @@ int main(int argc, char **argv) {
         dg_model_free(&srv->compact);
         dg_model_free(&srv->apply);
         dg_model_free(&srv->tassadar);
+        dg_model_free(&srv->ui_cmd);
         dg_engine_free(&srv->engine);
         dg_bpe_free(&srv->bpe);
         free(srv);

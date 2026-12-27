@@ -57,6 +57,47 @@ int zg_metal_forward_loop_ex(
 
 void zg_metal_set_loop_alpha(ZgMetalEngine *eng, float alpha_loop);
 
+/* Optional secondary frozen base trunk (`zealot-base-96m-q8-v1`) + ZCT1 LoRA cartridge forward
+   returning final RMSNorm'd hidden states `out_xn[n_tokens, 768]` in a single Metal 4 command buffer. */
+typedef struct {
+    int          layer;  /* 0..15 */
+    int          is_o;   /* 0=Q LoRA, 1=O LoRA */
+    int          rank;   /* <= 32 */
+    const float *a_mat;  /* [rank, 768] */
+    const float *b_mat;  /* [768, rank] */
+} ZgMetalLoraSlice;
+
+int zg_metal_has_base_trunk(const ZgMetalEngine *eng);
+int zg_metal_bind_base_trunk(
+    ZgMetalEngine *eng,
+    uint32_t window,
+    float rope_theta,
+    float eps,
+    const int8_t *emb_codes,
+    const float  *emb_scales,
+    const ZgMetalLayerView *layers,
+    const float  *final_norm,
+    char *err,
+    size_t errcap
+);
+int zg_metal_forward_cartridge_xn(
+    ZgMetalEngine *eng,
+    int use_base_trunk,
+    const ZgMetalLoraSlice *slices,
+    int n_slices,
+    const int32_t *token_ids,
+    const int32_t *doc_ids,
+    const int32_t *cand_ids,
+    const int32_t *rope_pos,
+    int n_tokens,
+    int state_len,
+    int ffn_dim,
+    float *out_xn,
+    double *out_gpu_ms,
+    char *err,
+    size_t errcap
+);
+
 /* Single-command-buffer 16-layer W8A8 FeZealotQ8 forward pass -> out_logits [n_tokens, 26].
    `ffn_dim` may be 1280 (full) or 640 (MatFormer half-FFN slice, 0 extra disk/VRAM bytes). */
 int zg_metal_forward_ex(

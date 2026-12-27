@@ -1770,3 +1770,159 @@ kernel void zg_final_norm_heads26(
         if (lid == 0u) out_logits[(ulong)tg_id * 26u + r] = sum + b_heads[r];
     }
 }
+
+// 9A. Surgical Rank-R ZCT1 Cartridge LoRA Delta: out_delta[t, d] (+)= ((dequant(x_i8[t]) @ A^T) @ B^T)[d]
+// 192 threads/TG (6 warps, 1 TG per token) => 0 DRAM round-trips for intermediate u[R].
+struct ZgLoraParams {
+    uint T;
+    uint rank;
+    uint accumulate;
+    uint _pad;
+};
+
+kernel void zg_lora_delta_i8_f32(
+    device const int8_t *x_i8      [[buffer(0)]],
+    device const float  *x_sc      [[buffer(1)]],
+    device const float  *a_mat     [[buffer(2)]], // [R, 768]
+    device const float  *b_mat     [[buffer(3)]], // [768, R]
+    device float        *out_delta [[buffer(4)]], // [T, 768]
+    constant ZgLoraParams &p       [[buffer(5)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]]
+) {
+    if (tg_id >= p.T) return;
+    threadgroup float4 s_x[192];
+    threadgroup float  s_u[32];
+    ulong base = (ulong)tg_id * 768u;
+    float sc = x_sc[tg_id];
+    s_x[tid] = float4(((device const char4 *)(x_i8 + base))[tid]) * sc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint wid = tid >> 5, lid = tid & 31u;
+    for (uint r = wid; r < p.rank; r += 6u) {
+        device const float4 *a4 = (device const float4 *)(a_mat + (ulong)r * 768u);
+        float acc = 0.0f;
+        for (uint i = lid; i < 192u; i += 32u) acc += dot(s_x[i], a4[i]);
+        float sum = simd_sum(acc);
+        if (lid == 0u) s_u[r] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint d0 = tid * 4u;
+    float4 o = float4(0.0f);
+    for (uint r = 0u; r < p.rank; r++) {
+        float ur = s_u[r];
+        o.x += ur * b_mat[(ulong)(d0 + 0u) * p.rank + r];
+        o.y += ur * b_mat[(ulong)(d0 + 1u) * p.rank + r];
+        o.z += ur * b_mat[(ulong)(d0 + 2u) * p.rank + r];
+        o.w += ur * b_mat[(ulong)(d0 + 3u) * p.rank + r];
+    }
+    device float4 *dst = (device float4 *)(out_delta + base);
+    if (p.accumulate != 0u) dst[tid] += o;
+    else dst[tid] = o;
+}
+
+// 9B. QKV RMSNorm + 1D RoPE + x0 V-skip + Sigmoid gate12 with additive Q-LoRA delta [T, 768].
+kernel void zg_qkv_rmsnorm_rope_lora(
+    device const int32_t *QKVG_i32 [[buffer(0)]],
+    device const float   *X_sc     [[buffer(1)]],
+    device const float   *W_sc     [[buffer(2)]],
+    device const float   *rms_q    [[buffer(3)]],
+    device const float   *rms_k    [[buffer(4)]],
+    device const half    *x0_kv_h  [[buffer(5)]],
+    device const int32_t *pos_ids  [[buffer(6)]],
+    device const float   *inv_freq [[buffer(7)]],
+    device half          *Q_out    [[buffer(8)]],
+    device half          *K_out    [[buffer(9)]],
+    device half          *V_out    [[buffer(10)]],
+    device half          *gate_sig [[buffer(11)]],
+    constant ZgQkvRopeParams &p    [[buffer(12)]],
+    device const float   *q_lora   [[buffer(13)]], // [T, 768]
+    uint2 gid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]
+) {
+    uint wid  = tid >> 5;
+    uint lane = tid & 31u;
+    uint hh   = gid.x * 8u + wid;
+    uint t    = gid.y;
+    if (hh >= 16u || t >= p.T_pad) return;
+    uint c0 = lane * 2u;
+    uint c1 = c0 + 1u;
+
+    if (t >= p.T) {
+        if (hh < 12u) {
+            ulong o = ((ulong)hh * p.T_pad + t) * 64u + c0;
+            Q_out[o] = half(0.0h); Q_out[o + 1u] = half(0.0h);
+            if (lane == 0u) gate_sig[(ulong)t * 12u + hh] = half(0.0h);
+        } else if (hh < 14u) {
+            ulong o = ((ulong)(hh - 12u) * p.T_pad + t) * 64u + c0;
+            K_out[o] = half(0.0h); K_out[o + 1u] = half(0.0h);
+        } else {
+            ulong o = ((ulong)(hh - 14u) * p.T_pad + t) * 64u + c0;
+            V_out[o] = half(0.0h); V_out[o + 1u] = half(0.0h);
+        }
+        return;
+    }
+
+    ulong row_in = (ulong)t * 1088u;
+    float xs = X_sc[t];
+    if (hh < 12u && lane == 0u) {
+        float g = clamp(float(QKVG_i32[row_in + 1024u + hh]) * (xs * W_sc[1024u + hh]), -80.0f, 80.0f);
+        gate_sig[(ulong)t * 12u + hh] = half(1.0f / (1.0f + exp(-g)));
+    }
+    uint col = hh * 64u + c0;
+    float v0 = float(QKVG_i32[row_in + col])      * (xs * W_sc[col]);
+    float v1 = float(QKVG_i32[row_in + col + 1u]) * (xs * W_sc[col + 1u]);
+    if (hh < 12u) {
+        ulong ql = (ulong)t * 768u + col;
+        v0 += q_lora[ql];
+        v1 += q_lora[ql + 1u];
+    }
+
+    if (hh >= 14u) {
+        uint vh = hh - 14u;
+        ulong x0_idx = (ulong)t * 128u + vh * 64u + c0;
+        v0 += p.x0_alpha * float(x0_kv_h[x0_idx]);
+        v1 += p.x0_alpha * float(x0_kv_h[x0_idx + 1u]);
+        ulong o = ((ulong)vh * p.T_pad + t) * 64u + c0;
+        V_out[o]      = half(clamp(v0, -65500.0f, 65500.0f));
+        V_out[o + 1u] = half(clamp(v1, -65500.0f, 65500.0f));
+        return;
+    }
+
+    float sq = simd_sum(v0 * v0 + v1 * v1);
+    float inv = fast::rsqrt(sq * (1.0f / 64.0f) + p.eps);
+    device const float *gn = (hh < 12u) ? rms_q : rms_k;
+    v0 *= inv * gn[c0];
+    v1 *= inv * gn[c1];
+
+    float ang = float(pos_ids[t]) * inv_freq[lane];
+    float cs;
+    float sn = fast::sincos(ang, cs);
+    float r0 = v0 * cs - v1 * sn;
+    float r1 = v0 * sn + v1 * cs;
+
+    if (hh < 12u) {
+        ulong o = ((ulong)hh * p.T_pad + t) * 64u + c0;
+        Q_out[o]      = half(r0 * p.q_attn_scale);
+        Q_out[o + 1u] = half(r1 * p.q_attn_scale);
+    } else {
+        uint kh = hh - 12u;
+        ulong o = ((ulong)kh * p.T_pad + t) * 64u + c0;
+        K_out[o]      = half(r0);
+        K_out[o + 1u] = half(r1);
+    }
+}
+
+// 9C. In-place float4 residual add: x_f32[t, d] += delta_f32[t, d] (for O-LoRA).
+kernel void zg_add_f32(
+    device float       *x_f32     [[buffer(0)]],
+    device const float *delta_f32 [[buffer(1)]],
+    constant uint      &T         [[buffer(2)]],
+    uint tg_id                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]
+) {
+    if (tg_id >= T) return;
+    ulong base = (ulong)tg_id * 768u;
+    ((device float4 *)(x_f32 + base))[tid] += ((device const float4 *)(delta_f32 + base))[tid];
+}
