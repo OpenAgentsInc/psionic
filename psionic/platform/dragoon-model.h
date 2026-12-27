@@ -932,6 +932,108 @@ static inline void dg_dot_row_4toks_q8_avx(
 }
 #endif
 
+#if defined(__ARM_FEATURE_DOTPROD)
+/* 4-row simultaneous ARM64 NEON dotprod for single-token decode (4x fewer activation loads!) */
+static inline void dg_dot_4rows_q8_neon(
+    const DgQuantVec *q,
+    const int8_t *w0_row,
+    const int8_t *w1_row,
+    const int8_t *w2_row,
+    const int8_t *w3_row,
+    int K,
+    float out4[4]
+) {
+    int nb = K / DG_BLK;
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        int bo = b * DG_BLK;
+        int8x16_t x0 = vld1q_s8(q->i8 + bo);
+        int8x16_t x1 = vld1q_s8(q->i8 + bo + 16);
+        int8x16_t x2 = vld1q_s8(q->i8 + bo + 32);
+        int8x16_t x3 = vld1q_s8(q->i8 + bo + 48);
+        float sx = q->sx[b];
+
+        int32x4_t a0 = vdupq_n_s32(0);
+        a0 = vdotq_s32(a0, x0, vld1q_s8(w0_row + bo));
+        a0 = vdotq_s32(a0, x1, vld1q_s8(w0_row + bo + 16));
+        a0 = vdotq_s32(a0, x2, vld1q_s8(w0_row + bo + 32));
+        a0 = vdotq_s32(a0, x3, vld1q_s8(w0_row + bo + 48));
+
+        int32x4_t a1 = vdupq_n_s32(0);
+        a1 = vdotq_s32(a1, x0, vld1q_s8(w1_row + bo));
+        a1 = vdotq_s32(a1, x1, vld1q_s8(w1_row + bo + 16));
+        a1 = vdotq_s32(a1, x2, vld1q_s8(w1_row + bo + 32));
+        a1 = vdotq_s32(a1, x3, vld1q_s8(w1_row + bo + 48));
+
+        int32x4_t a2 = vdupq_n_s32(0);
+        a2 = vdotq_s32(a2, x0, vld1q_s8(w2_row + bo));
+        a2 = vdotq_s32(a2, x1, vld1q_s8(w2_row + bo + 16));
+        a2 = vdotq_s32(a2, x2, vld1q_s8(w2_row + bo + 32));
+        a2 = vdotq_s32(a2, x3, vld1q_s8(w2_row + bo + 48));
+
+        int32x4_t a3 = vdupq_n_s32(0);
+        a3 = vdotq_s32(a3, x0, vld1q_s8(w3_row + bo));
+        a3 = vdotq_s32(a3, x1, vld1q_s8(w3_row + bo + 16));
+        a3 = vdotq_s32(a3, x2, vld1q_s8(w3_row + bo + 32));
+        a3 = vdotq_s32(a3, x3, vld1q_s8(w3_row + bo + 48));
+
+        t0 += sx * (float)vaddvq_s32(a0);
+        t1 += sx * (float)vaddvq_s32(a1);
+        t2 += sx * (float)vaddvq_s32(a2);
+        t3 += sx * (float)vaddvq_s32(a3);
+    }
+    out4[0] = t0; out4[1] = t1; out4[2] = t2; out4[3] = t3;
+}
+
+/* 4-token simultaneous ARM64 NEON dotprod against 1 weight row (4x fewer weight loads during prefill!) */
+static inline void dg_dot_row_4toks_q8_neon(
+    const DgQuantVec *qs,
+    const int8_t *w_row,
+    int K,
+    float out4[4]
+) {
+    int nb = K / DG_BLK;
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        int bo = b * DG_BLK;
+        int8x16_t w0 = vld1q_s8(w_row + bo);
+        int8x16_t w1 = vld1q_s8(w_row + bo + 16);
+        int8x16_t w2 = vld1q_s8(w_row + bo + 32);
+        int8x16_t w3 = vld1q_s8(w_row + bo + 48);
+
+        int32x4_t a0 = vdupq_n_s32(0);
+        a0 = vdotq_s32(a0, vld1q_s8(qs[0].i8 + bo),      w0);
+        a0 = vdotq_s32(a0, vld1q_s8(qs[0].i8 + bo + 16), w1);
+        a0 = vdotq_s32(a0, vld1q_s8(qs[0].i8 + bo + 32), w2);
+        a0 = vdotq_s32(a0, vld1q_s8(qs[0].i8 + bo + 48), w3);
+
+        int32x4_t a1 = vdupq_n_s32(0);
+        a1 = vdotq_s32(a1, vld1q_s8(qs[1].i8 + bo),      w0);
+        a1 = vdotq_s32(a1, vld1q_s8(qs[1].i8 + bo + 16), w1);
+        a1 = vdotq_s32(a1, vld1q_s8(qs[1].i8 + bo + 32), w2);
+        a1 = vdotq_s32(a1, vld1q_s8(qs[1].i8 + bo + 48), w3);
+
+        int32x4_t a2 = vdupq_n_s32(0);
+        a2 = vdotq_s32(a2, vld1q_s8(qs[2].i8 + bo),      w0);
+        a2 = vdotq_s32(a2, vld1q_s8(qs[2].i8 + bo + 16), w1);
+        a2 = vdotq_s32(a2, vld1q_s8(qs[2].i8 + bo + 32), w2);
+        a2 = vdotq_s32(a2, vld1q_s8(qs[2].i8 + bo + 48), w3);
+
+        int32x4_t a3 = vdupq_n_s32(0);
+        a3 = vdotq_s32(a3, vld1q_s8(qs[3].i8 + bo),      w0);
+        a3 = vdotq_s32(a3, vld1q_s8(qs[3].i8 + bo + 16), w1);
+        a3 = vdotq_s32(a3, vld1q_s8(qs[3].i8 + bo + 32), w2);
+        a3 = vdotq_s32(a3, vld1q_s8(qs[3].i8 + bo + 48), w3);
+
+        t0 += qs[0].sx[b] * (float)vaddvq_s32(a0);
+        t1 += qs[1].sx[b] * (float)vaddvq_s32(a1);
+        t2 += qs[2].sx[b] * (float)vaddvq_s32(a2);
+        t3 += qs[3].sx[b] * (float)vaddvq_s32(a3);
+    }
+    out4[0] = t0; out4[1] = t1; out4[2] = t2; out4[3] = t3;
+}
+#endif
+
 /* Compute Y[t, n] = dot(Q[t], W_T[n]) for t=0..T-1, n=0..N-1.
    Uses 4-row unroll on T==1 decode and 4-token unroll on T>=4 prefill! */
 static void dg_matmul_q8(
@@ -947,14 +1049,69 @@ static void dg_matmul_q8(
 ) {
     int nb = K / DG_BLK;
 #if defined(__APPLE__)
-    dispatch_apply((size_t)N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n_idx) {
-        int n = (int)n_idx;
-        const int8_t  *wr = wt + (size_t)n * (size_t)K;
-        const int16_t *br = bsum + (size_t)n * (size_t)nb;
-        for (int t = 0; t < T; t++) {
-            float v = dg_dot_row_q8(&qs[t], wr, br, K);
-            if (accum) out[(size_t)t * (size_t)out_stride + (size_t)n] += v;
-            else       out[(size_t)t * (size_t)out_stride + (size_t)n]  = v;
+    int chunks = (N >= 256) ? 16 : ((N >= 64) ? 8 : 1);
+    if (T == 1 && (N & 3) == 0) {
+        int n_groups = N / 4;
+        if (chunks > n_groups) chunks = n_groups;
+        dispatch_apply((size_t)chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c_idx) {
+            int g0 = (int)(((size_t)n_groups * c_idx) / (size_t)chunks);
+            int g1 = (int)(((size_t)n_groups * (c_idx + 1)) / (size_t)chunks);
+            for (int g = g0; g < g1; g++) {
+                int n4 = g * 4;
+#if defined(__ARM_FEATURE_DOTPROD)
+                float v4[4];
+                dg_dot_4rows_q8_neon(&qs[0],
+                    wt + (size_t)(n4 + 0) * (size_t)K,
+                    wt + (size_t)(n4 + 1) * (size_t)K,
+                    wt + (size_t)(n4 + 2) * (size_t)K,
+                    wt + (size_t)(n4 + 3) * (size_t)K,
+                    K, v4);
+                if (accum) {
+                    out[n4 + 0] += v4[0]; out[n4 + 1] += v4[1]; out[n4 + 2] += v4[2]; out[n4 + 3] += v4[3];
+                } else {
+                    out[n4 + 0]  = v4[0]; out[n4 + 1]  = v4[1]; out[n4 + 2]  = v4[2]; out[n4 + 3]  = v4[3];
+                }
+#else
+                for (int r = 0; r < 4; r++) {
+                    int n = n4 + r;
+                    float v = dg_dot_row_q8(&qs[0], wt + (size_t)n * (size_t)K, bsum + (size_t)n * (size_t)nb, K);
+                    if (accum) out[n] += v; else out[n] = v;
+                }
+#endif
+            }
+        });
+        return;
+    }
+    if (chunks > N) chunks = N;
+    dispatch_apply((size_t)chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c_idx) {
+        int n0 = (int)(((size_t)N * c_idx) / (size_t)chunks);
+        int n1 = (int)(((size_t)N * (c_idx + 1)) / (size_t)chunks);
+        for (int n = n0; n < n1; n++) {
+            const int8_t  *wr = wt + (size_t)n * (size_t)K;
+            const int16_t *br = bsum + (size_t)n * (size_t)nb;
+            int t = 0;
+#if defined(__ARM_FEATURE_DOTPROD)
+            for (; t + 4 <= T; t += 4) {
+                float v4[4];
+                dg_dot_row_4toks_q8_neon(&qs[t], wr, K, v4);
+                if (accum) {
+                    out[(size_t)(t + 0) * (size_t)out_stride + (size_t)n] += v4[0];
+                    out[(size_t)(t + 1) * (size_t)out_stride + (size_t)n] += v4[1];
+                    out[(size_t)(t + 2) * (size_t)out_stride + (size_t)n] += v4[2];
+                    out[(size_t)(t + 3) * (size_t)out_stride + (size_t)n] += v4[3];
+                } else {
+                    out[(size_t)(t + 0) * (size_t)out_stride + (size_t)n]  = v4[0];
+                    out[(size_t)(t + 1) * (size_t)out_stride + (size_t)n]  = v4[1];
+                    out[(size_t)(t + 2) * (size_t)out_stride + (size_t)n]  = v4[2];
+                    out[(size_t)(t + 3) * (size_t)out_stride + (size_t)n]  = v4[3];
+                }
+            }
+#endif
+            for (; t < T; t++) {
+                float v = dg_dot_row_q8(&qs[t], wr, br, K);
+                if (accum) out[(size_t)t * (size_t)out_stride + (size_t)n] += v;
+                else       out[(size_t)t * (size_t)out_stride + (size_t)n]  = v;
+            }
         }
     });
 #elif defined(__AVX2__)
