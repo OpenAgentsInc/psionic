@@ -130,4 +130,50 @@ int zg_metal_forward(
     size_t errcap
 );
 
+typedef struct {
+    const float  *rms_a;     /* [1024] */
+    const float  *rms_f;     /* [1024] */
+    const float  *rms_q;     /* [64] */
+    const float  *rms_k;     /* [64] */
+    const float  *wqkvg_sc;  /* [1552]: q[1024], k[256], v[256], gate[16] */
+    const int8_t *wqkvg_i8;  /* [1600, 1024] (padded to multiple of 64) */
+    const float  *wo_sc;     /* [1024] */
+    const int8_t *wo_i8;     /* [1024, 1024] */
+    const float  *wffgu_sc;  /* [5632]: MatFormer prefix-first [g_lo, u_lo, g_hi, u_hi] */
+    const int8_t *wffgu_i8;  /* [5632, 1024] */
+    const float  *wfd_sc;    /* [1024] */
+    const int8_t *wfd_i8;    /* [1024, 2816] */
+    const int8_t *wfd1408_i8;/* [1024, 1408] */
+} ZgMetalLargeLayerView;
+
+int zg_metal_bind_zq8l(
+    ZgMetalEngine *eng,
+    uint32_t window,
+    float rope_theta,
+    float eps,
+    const int8_t *emb_codes,             /* [32768, 1024] */
+    const float  *emb_scales,            /* [32768] */
+    const ZgMetalLargeLayerView *layers, /* [24] */
+    const float  *final_norm,            /* [1024] */
+    const float  *w_heads,               /* [26, 1024] */
+    const float  *b_heads,               /* [26] */
+    char *err,
+    size_t errcap
+);
+
+int zg_metal_forward_large_ex(
+    ZgMetalEngine *eng,
+    const int32_t *token_ids,
+    const int32_t *doc_ids,
+    const int32_t *cand_ids,
+    const int32_t *rope_pos,
+    int n_tokens,
+    int state_len,
+    int ffn_dim,
+    float *out_logits,
+    double *out_gpu_ms,
+    char *err,
+    size_t errcap
+);
+
 #endif

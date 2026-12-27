@@ -350,7 +350,13 @@ static const ZgCartridge *zg_cartridge_find(const ZgCartridgeBank *bank, const c
     for (int i = 0; i < bank->count; i++) {
         if (strcmp(bank->items[i].id, name) == 0) return &bank->items[i];
     }
-    /* Match canonical short aliases ("route", "verify", "evidence", "flag-sec", "meta-attn") */
+    /* Match exact segment `.name.` first so "route" never collides with "exec-route" */
+    char seg[136];
+    snprintf(seg, sizeof(seg), ".%s.", name);
+    for (int i = 0; i < bank->count; i++) {
+        if (strstr(bank->items[i].id, seg) != NULL) return &bank->items[i];
+    }
+    /* Fallback: match canonical short aliases ("route", "verify", "evidence", "flag-sec", "meta-attn") */
     for (int i = 0; i < bank->count; i++) {
         if (strstr(bank->items[i].id, name) != NULL) return &bank->items[i];
     }

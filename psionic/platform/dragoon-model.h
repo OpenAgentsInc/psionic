@@ -41,7 +41,7 @@
 #define DG_KV_DIM     256
 #define DG_D_FF_FULL  2816
 #define DG_D_FF_HALF  1408
-#define DG_MAX_SEQ    1536
+#define DG_MAX_SEQ    2048
 #define DG_ROPE_THETA 50000.0f
 #define DG_BLK        64
 
@@ -530,11 +530,76 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
     dq8_sha256_bytes((coax_rv_u8){m->dq8_base, (int64_t)fbytes}, (coax_v_u8){m->sha256, 32});
     dg_hex32(m->sha256, m->sha256_hex);
 
-    /* Load companion .manifest.json */
+    /* Load companion .manifest.json (or bind deterministic DQ8V0001 layout when absent) */
     char mpath[600];
     snprintf(mpath, sizeof(mpath), "%s.manifest.json", dq8_path);
     FILE *mf = fopen(mpath, "rb");
-    if (!mf) { fprintf(stderr, "[dragoon] missing manifest: %s\n", mpath); return -1; }
+    int bound_count = 0;
+    if (!mf) {
+        static const int lex_layers[DG_N_LAYERS] = {
+            0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            2, 20, 21, 22, 23, 3, 4, 5, 6, 7, 8, 9
+        };
+        int64_t off = 64;
+        for (int li = 0; li < DG_N_LAYERS; li++) {
+            DgLayer *ly = &m->layers[lex_layers[li]];
+            if (dq8_validate_tensor_span((int64_t)fbytes, 0, 1024, 1, off, 0) != COAX_Dq8Status_ok) return -1;
+            ly->rms_a = (const float *)(m->dq8_base + off); off += 1024LL * 4; bound_count++;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 0, 1024, 1, off, 0) != COAX_Dq8Status_ok) return -1;
+            ly->rms_f = (const float *)(m->dq8_base + off); off += 1024LL * 4; bound_count++;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 0, 64, 1, off, 0) != COAX_Dq8Status_ok) return -1;
+            ly->rms_k = (const float *)(m->dq8_base + off); off += 64LL * 4; bound_count++;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 0, 64, 1, off, 0) != COAX_Dq8Status_ok) return -1;
+            ly->rms_q = (const float *)(m->dq8_base + off); off += 64LL * 4; bound_count++;
+
+            int64_t sc_off, cd_off;
+            sc_off = off; cd_off = off + 2816LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 2816, 1024, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_d = (const float *)(m->dq8_base + sc_off); ly->raw_d = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 2816LL * 1024; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 2816, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_g = (const float *)(m->dq8_base + sc_off); ly->raw_g = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 2816; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 256, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_k = (const float *)(m->dq8_base + sc_off); ly->raw_k = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 256; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 1024, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_o = (const float *)(m->dq8_base + sc_off); ly->raw_o = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 1024; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 1024, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_q = (const float *)(m->dq8_base + sc_off); ly->raw_q = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 1024; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 2816, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_u = (const float *)(m->dq8_base + sc_off); ly->raw_u = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 2816; bound_count++;
+
+            sc_off = off; cd_off = off + 1024LL * 4;
+            if (dq8_validate_tensor_span((int64_t)fbytes, 1, 1024, 256, sc_off, cd_off) != COAX_Dq8Status_ok) return -1;
+            ly->sc_v = (const float *)(m->dq8_base + sc_off); ly->raw_v = (const int8_t *)(m->dq8_base + cd_off);
+            off = cd_off + 1024LL * 256; bound_count++;
+        }
+        int64_t emb_sc = off, emb_cd = off + (int64_t)DG_VOCAB * 4;
+        if (dq8_validate_tensor_span((int64_t)fbytes, 1, DG_VOCAB, DG_D_MODEL, emb_sc, emb_cd) != COAX_Dq8Status_ok) return -1;
+        m->emb_scales = (const float *)(m->dq8_base + emb_sc);
+        m->emb_codes  = (const int8_t *)(m->dq8_base + emb_cd);
+        off = emb_cd + (int64_t)DG_VOCAB * DG_D_MODEL;
+        bound_count++;
+
+        int64_t norm_off = (int64_t)fbytes - (int64_t)DG_D_MODEL * 4;
+        if (norm_off < off || dq8_validate_tensor_span((int64_t)fbytes, 0, DG_D_MODEL, 1, norm_off, 0) != COAX_Dq8Status_ok) return -1;
+        m->final_norm = (const float *)(m->dq8_base + norm_off);
+        bound_count++;
+    } else {
     fseek(mf, 0, SEEK_END);
     long msz = ftell(mf);
     fseek(mf, 0, SEEK_SET);
@@ -561,7 +626,6 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
     const char *tp = dg_find_key(mbuf, mend, "tensors");
     if (!tp || *tp != '[') { free(mbuf); return -1; }
 
-    int bound_count = 0;
     const char *cur = tp + 1;
     while (cur < mend) {
         const char *ob = strchr(cur, '{');
@@ -631,6 +695,7 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
         }
     }
     free(mbuf);
+    }
 
     /* Expect 266 model tensors: 24 * 11 + emb + norm */
     if (bound_count != 266 || !m->emb_codes || !m->final_norm) {
