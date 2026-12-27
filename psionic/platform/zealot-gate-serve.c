@@ -203,7 +203,23 @@ static int zg_bpe_encode_spans(
     return written;
 }
 
-static void zg_repack_in_out_to_out_in(
+static int zg_scales_valid(const float *sc, size_t n) {
+    if (!sc) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(sc[i]) || sc[i] < 0.0f) return 0;
+    }
+    return 1;
+}
+
+static int zg_floats_finite(const float *v, size_t n) {
+    if (!v) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
+}
+
+static int zg_repack_in_out_to_out_in(
     const float *src_sc,
     const int8_t *src_cd,
     int in_dim,
@@ -211,48 +227,57 @@ static void zg_repack_in_out_to_out_in(
     float *dst_sc,
     int8_t *dst_cd
 ) {
+    if (!src_sc || !src_cd || !dst_sc || !dst_cd || in_dim <= 0 || out_dim <= 0) return -1;
+    if (!zg_scales_valid(src_sc, (size_t)in_dim)) return -1;
     float *col_buf = (float *)malloc((size_t)in_dim * sizeof(float));
-    if (!col_buf) return;
+    if (!col_buf) return -1;
     for (int o = 0; o < out_dim; o++) {
         float amax = 0.0f;
         for (int i = 0; i < in_dim; i++) {
             float v = (float)src_cd[(size_t)i * (size_t)out_dim + (size_t)o] * src_sc[i];
+            if (!isfinite(v)) { free(col_buf); return -1; }
             col_buf[i] = v;
             float av = fabsf(v);
             if (av > amax) amax = av;
         }
         float sc = amax * (1.0f / 127.0f);
+        if (!isfinite(sc) || sc < 0.0f) { free(col_buf); return -1; }
         dst_sc[o] = sc;
         float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
         int8_t *row = dst_cd + (size_t)o * (size_t)in_dim;
         for (int i = 0; i < in_dim; i++) {
             float q = rintf(col_buf[i] * inv);
+            if (!isfinite(q)) { free(col_buf); return -1; }
             if (q > 127.0f) q = 127.0f;
             if (q < -127.0f) q = -127.0f;
             row[i] = (int8_t)(int)q;
         }
     }
     free(col_buf);
+    return 0;
 }
 
 static void zg_free_large_weights(ZgModel *m) {
     if (!m->is_large) return;
     for (int l = 0; l < 24; l++) {
-        free(m->large_layers[l].wqkvg_sc);
-        free(m->large_layers[l].wqkvg_i8);
-        free(m->large_layers[l].wo_sc);
-        free(m->large_layers[l].wo_i8);
-        free(m->large_layers[l].wffgu_sc);
-        free(m->large_layers[l].wffgu_i8);
-        free(m->large_layers[l].wfd_sc);
-        free(m->large_layers[l].wfd_i8);
-        free(m->large_layers[l].wfd1408_i8);
+        free(m->large_layers[l].wqkvg_sc);   m->large_layers[l].wqkvg_sc   = NULL;
+        free(m->large_layers[l].wqkvg_i8);   m->large_layers[l].wqkvg_i8   = NULL;
+        free(m->large_layers[l].wo_sc);      m->large_layers[l].wo_sc      = NULL;
+        free(m->large_layers[l].wo_i8);      m->large_layers[l].wo_i8      = NULL;
+        free(m->large_layers[l].wffgu_sc);   m->large_layers[l].wffgu_sc   = NULL;
+        free(m->large_layers[l].wffgu_i8);   m->large_layers[l].wffgu_i8   = NULL;
+        free(m->large_layers[l].wfd_sc);     m->large_layers[l].wfd_sc     = NULL;
+        free(m->large_layers[l].wfd_i8);     m->large_layers[l].wfd_i8     = NULL;
+        free(m->large_layers[l].wfd1408_i8); m->large_layers[l].wfd1408_i8 = NULL;
     }
     free(m->large_w_heads);
     m->large_w_heads = NULL;
 }
 
+#define ZG_ZQ8L_EXPECTED_BYTES 305810604ULL
+
 static int zg_load_zq8l_tensors(ZgModel *m) {
+    if (!m || !m->mmap_base || m->mmap_bytes != ZG_ZQ8L_EXPECTED_BYTES) return -1;
     typedef struct {
         const float *sc_d, *sc_g, *sc_gate, *sc_k, *sc_o, *sc_q, *sc_u, *sc_v;
         const int8_t *cd_d, *cd_g, *cd_gate, *cd_k, *cd_o, *cd_q, *cd_u, *cd_v;
@@ -290,6 +315,15 @@ static int zg_load_zq8l_tensors(ZgModel *m) {
         rl->cd_u    = (const int8_t *)(m->mmap_base + cur); cur += 1024ULL * 2816ULL;
         rl->sc_v    = (const float  *)(m->mmap_base + cur); cur += 1024ULL * 4;
         rl->cd_v    = (const int8_t *)(m->mmap_base + cur); cur += 1024ULL * 256ULL;
+
+        if (!zg_floats_finite(ly->rms_a, 1024) || !zg_floats_finite(ly->rms_f, 1024) ||
+            !zg_floats_finite(ly->rms_k, 64)   || !zg_floats_finite(ly->rms_q, 64)   ||
+            !zg_scales_valid(rl->sc_d, 2816)   || !zg_scales_valid(rl->sc_g, 1024)   ||
+            !zg_scales_valid(rl->sc_gate, 1024)|| !zg_scales_valid(rl->sc_k, 1024)   ||
+            !zg_scales_valid(rl->sc_o, 1024)   || !zg_scales_valid(rl->sc_q, 1024)   ||
+            !zg_scales_valid(rl->sc_u, 1024)   || !zg_scales_valid(rl->sc_v, 1024)) {
+            return -1;
+        }
     }
 
     m->emb_scales = (const float  *)(m->mmap_base + cur); cur += 32768ULL * 4;
@@ -298,6 +332,10 @@ static int zg_load_zq8l_tensors(ZgModel *m) {
     const int8_t *hw_cd = (const int8_t *)(m->mmap_base + cur); cur += 27ULL * 1024ULL;
     m->final_norm = (const float  *)(m->mmap_base + cur); cur += 1024ULL * 4;
     if (cur != m->mmap_bytes) return -1;
+    if (!zg_scales_valid(m->emb_scales, 32768) || !zg_scales_valid(hw_sc, 27) ||
+        !zg_floats_finite(m->final_norm, 1024)) {
+        return -1;
+    }
 
     /* Permute ZQ8L0001 head_w[27, 1024] into canonical zealot-gate-serve 26-row layout */
     static const int src_row[26] = {
@@ -324,6 +362,9 @@ static int zg_load_zq8l_tensors(ZgModel *m) {
     /* Repack all 24 layers from [in, out] -> [out, in] row-Q8 in parallel */
     const RawLargeLayer *raw_ptr = raw;
     ZgLargeLayer *layers_ptr = m->large_layers;
+    int layer_rc[24];
+    memset(layer_rc, 0, sizeof(layer_rc));
+    int *layer_rc_ptr = layer_rc;
 #if defined(PSIONIC_ZEALOT_METAL)
     dispatch_apply(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t l) {
 #else
@@ -341,38 +382,54 @@ static int zg_load_zq8l_tensors(ZgModel *m) {
         ly->wfd_i8     = (int8_t *)malloc(1024ULL * 2816ULL);
         ly->wfd1408_i8 = (int8_t *)malloc(1024ULL * 1408ULL);
 
-        zg_repack_in_out_to_out_in(rl->sc_q,    rl->cd_q,    1024, 1024, ly->wqkvg_sc + 0,    ly->wqkvg_i8 + 0ULL * 1024ULL);
-        zg_repack_in_out_to_out_in(rl->sc_k,    rl->cd_k,    1024,  256, ly->wqkvg_sc + 1024, ly->wqkvg_i8 + 1024ULL * 1024ULL);
-        zg_repack_in_out_to_out_in(rl->sc_v,    rl->cd_v,    1024,  256, ly->wqkvg_sc + 1280, ly->wqkvg_i8 + 1280ULL * 1024ULL);
-        zg_repack_in_out_to_out_in(rl->sc_gate, rl->cd_gate, 1024,   16, ly->wqkvg_sc + 1536, ly->wqkvg_i8 + 1536ULL * 1024ULL);
-        zg_repack_in_out_to_out_in(rl->sc_o,    rl->cd_o,    1024, 1024, ly->wo_sc,           ly->wo_i8);
-
-        /* MatFormer prefix-first packing: [g_lo(1408), u_lo(1408), g_hi(1408), u_hi(1408)] */
         float  *tmp_g_sc = (float  *)malloc(2816 * sizeof(float));
         int8_t *tmp_g_cd = (int8_t *)malloc(2816ULL * 1024ULL);
         float  *tmp_u_sc = (float  *)malloc(2816 * sizeof(float));
         int8_t *tmp_u_cd = (int8_t *)malloc(2816ULL * 1024ULL);
-        zg_repack_in_out_to_out_in(rl->sc_g, rl->cd_g, 1024, 2816, tmp_g_sc, tmp_g_cd);
-        zg_repack_in_out_to_out_in(rl->sc_u, rl->cd_u, 1024, 2816, tmp_u_sc, tmp_u_cd);
-        memcpy(ly->wffgu_sc + 0,    tmp_g_sc + 0,    1408 * sizeof(float));
-        memcpy(ly->wffgu_sc + 1408, tmp_u_sc + 0,    1408 * sizeof(float));
-        memcpy(ly->wffgu_sc + 2816, tmp_g_sc + 1408, 1408 * sizeof(float));
-        memcpy(ly->wffgu_sc + 4224, tmp_u_sc + 1408, 1408 * sizeof(float));
-        memcpy(ly->wffgu_i8 + 0ULL    * 1024ULL, tmp_g_cd + 0ULL    * 1024ULL, 1408ULL * 1024ULL);
-        memcpy(ly->wffgu_i8 + 1408ULL * 1024ULL, tmp_u_cd + 0ULL    * 1024ULL, 1408ULL * 1024ULL);
-        memcpy(ly->wffgu_i8 + 2816ULL * 1024ULL, tmp_g_cd + 1408ULL * 1024ULL, 1408ULL * 1024ULL);
-        memcpy(ly->wffgu_i8 + 4224ULL * 1024ULL, tmp_u_cd + 1408ULL * 1024ULL, 1408ULL * 1024ULL);
-        free(tmp_g_sc); free(tmp_g_cd); free(tmp_u_sc); free(tmp_u_cd);
 
-        zg_repack_in_out_to_out_in(rl->sc_d, rl->cd_d, 2816, 1024, ly->wfd_sc, ly->wfd_i8);
-        for (size_t r = 0; r < 1024ULL; r++) {
-            memcpy(ly->wfd1408_i8 + r * 1408ULL, ly->wfd_i8 + r * 2816ULL, 1408ULL);
+        if (!ly->wqkvg_sc || !ly->wqkvg_i8 || !ly->wo_sc || !ly->wo_i8 ||
+            !ly->wffgu_sc || !ly->wffgu_i8 || !ly->wfd_sc || !ly->wfd_i8 || !ly->wfd1408_i8 ||
+            !tmp_g_sc || !tmp_g_cd || !tmp_u_sc || !tmp_u_cd) {
+            free(tmp_g_sc); free(tmp_g_cd); free(tmp_u_sc); free(tmp_u_cd);
+            layer_rc_ptr[l] = -1;
+        } else {
+            int rc = 0;
+            rc |= zg_repack_in_out_to_out_in(rl->sc_q,    rl->cd_q,    1024, 1024, ly->wqkvg_sc + 0,    ly->wqkvg_i8 + 0ULL * 1024ULL);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_k,    rl->cd_k,    1024,  256, ly->wqkvg_sc + 1024, ly->wqkvg_i8 + 1024ULL * 1024ULL);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_v,    rl->cd_v,    1024,  256, ly->wqkvg_sc + 1280, ly->wqkvg_i8 + 1280ULL * 1024ULL);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_gate, rl->cd_gate, 1024,   16, ly->wqkvg_sc + 1536, ly->wqkvg_i8 + 1536ULL * 1024ULL);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_o,    rl->cd_o,    1024, 1024, ly->wo_sc,           ly->wo_i8);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_g,    rl->cd_g,    1024, 2816, tmp_g_sc,            tmp_g_cd);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_u,    rl->cd_u,    1024, 2816, tmp_u_sc,            tmp_u_cd);
+            rc |= zg_repack_in_out_to_out_in(rl->sc_d,    rl->cd_d,    2816, 1024, ly->wfd_sc,          ly->wfd_i8);
+            if (rc == 0) {
+                /* MatFormer prefix-first packing: [g_lo(1408), u_lo(1408), g_hi(1408), u_hi(1408)] */
+                memcpy(ly->wffgu_sc + 0,    tmp_g_sc + 0,    1408 * sizeof(float));
+                memcpy(ly->wffgu_sc + 1408, tmp_u_sc + 0,    1408 * sizeof(float));
+                memcpy(ly->wffgu_sc + 2816, tmp_g_sc + 1408, 1408 * sizeof(float));
+                memcpy(ly->wffgu_sc + 4224, tmp_u_sc + 1408, 1408 * sizeof(float));
+                memcpy(ly->wffgu_i8 + 0ULL    * 1024ULL, tmp_g_cd + 0ULL    * 1024ULL, 1408ULL * 1024ULL);
+                memcpy(ly->wffgu_i8 + 1408ULL * 1024ULL, tmp_u_cd + 0ULL    * 1024ULL, 1408ULL * 1024ULL);
+                memcpy(ly->wffgu_i8 + 2816ULL * 1024ULL, tmp_g_cd + 1408ULL * 1024ULL, 1408ULL * 1024ULL);
+                memcpy(ly->wffgu_i8 + 4224ULL * 1024ULL, tmp_u_cd + 1408ULL * 1024ULL, 1408ULL * 1024ULL);
+                for (size_t r = 0; r < 1024ULL; r++) {
+                    memcpy(ly->wfd1408_i8 + r * 1408ULL, ly->wfd_i8 + r * 2816ULL, 1408ULL);
+                }
+            }
+            free(tmp_g_sc); free(tmp_g_cd); free(tmp_u_sc); free(tmp_u_cd);
+            layer_rc_ptr[l] = rc;
         }
 #if defined(PSIONIC_ZEALOT_METAL)
     });
 #else
     }
 #endif
+    for (int l = 0; l < 24; l++) {
+        if (layer_rc[l] != 0) {
+            zg_free_large_weights(m);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -406,9 +463,20 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
     if (memcmp(m->mmap_base, "ZQ8L0001", 8) == 0) {
         uint32_t u32[8];
         memcpy(u32, m->mmap_base + 8, sizeof(u32));
-        float eps_val = 1e-6f;
+        float eps_val = 0.0f;
         memcpy(&eps_val, m->mmap_base + 36, sizeof(float));
-        if (u32[1] != 32768 || u32[2] != 1024 || u32[3] != 24 || u32[4] != 16 || u32[5] != 4 || u32[6] != 2816) {
+        int hdr_ok = (u32[0] >= 1 && u32[0] <= 5) &&
+                     u32[1] == 32768 && u32[2] == 1024 && u32[3] == 24 &&
+                     u32[4] == 16 && u32[5] == 4 && u32[6] == 2816 &&
+                     isfinite(eps_val) && eps_val > 0.0f && eps_val <= 0.01f &&
+                     m->mmap_bytes == ZG_ZQ8L_EXPECTED_BYTES;
+        for (int b = 40; hdr_ok && b < 64; b++) {
+            if (m->mmap_base[b] != 0) hdr_ok = 0;
+        }
+        if (!hdr_ok) {
+            munmap((void *)m->mmap_base, m->mmap_bytes);
+            close(m->mmap_fd);
+            m->mmap_base = NULL; m->mmap_bytes = 0; m->mmap_fd = -1;
             return -1;
         }
         m->is_large = 1;
@@ -424,11 +492,17 @@ static int zg_load_model(ZgModel *m, const char *model_dir_or_zq8, const char *z
         m->hdr.head_rows  = 27;
         m->hdr.window     = 2048;
         m->hdr.rope_theta = 50000.0f;
-        m->hdr.eps        = (eps_val > 1e-9f && eps_val < 1e-2f) ? eps_val : 1e-6f;
+        m->hdr.eps        = eps_val;
         m->t_cal_complete = m->t_cal_destructive = m->t_cal_thrash = m->t_cal_cand = m->t_cal_gate = 1.0f;
         m->q_allow = 0.05f;
         m->q_block = 0.05f;
-        if (zg_load_zq8l_tensors(m) != 0) return -1;
+        if (zg_load_zq8l_tensors(m) != 0) {
+            munmap((void *)m->mmap_base, m->mmap_bytes);
+            close(m->mmap_fd);
+            m->mmap_base = NULL; m->mmap_bytes = 0; m->mmap_fd = -1;
+            m->is_large = 0;
+            return -1;
+        }
     } else {
         coax_t_FeZealotSpec sp;
         coax_default_t_FeZealotSpec(&sp);
@@ -1138,6 +1212,9 @@ static int zg_cpu_forward_large_ex(
     const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
     int T, int state_len, int ffn_dim, float *out_logits
 ) {
+    if (!m || !toks || !docs || !cnds || !pos || !out_logits || T < 1 || T > ZG_MAX_SEQ) {
+        return -1;
+    }
     const int D = 1024, F = (ffn_dim == 1408) ? 1408 : 2816;
     float  *x      = (float  *)malloc((size_t)T * D * sizeof(float));
     float  *qkvg   = (float  *)malloc((size_t)T * 1552 * sizeof(float));
@@ -1277,6 +1354,9 @@ static int zg_forward_chunk_loop_ex(
     const int32_t *toks, const int32_t *docs, const int32_t *cnds, const int32_t *pos,
     int T, int state_len, float *out_logits, double *out_gpu_ms
 ) {
+    if (!m || !toks || !docs || !cnds || !pos || !out_logits || T < 1 || T > ZG_MAX_SEQ) {
+        return -1;
+    }
     if (m->is_large) {
         int fd = (ffn_dim == 1408) ? 1408 : ((ffn_dim == 2816) ? 2816 : (m->default_ffn_dim == 1408 ? 1408 : 2816));
 #if defined(PSIONIC_ZEALOT_METAL)

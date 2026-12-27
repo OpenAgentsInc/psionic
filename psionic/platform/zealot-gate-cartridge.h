@@ -347,20 +347,37 @@ static int zg_cartridge_mount_dir(ZgCartridgeBank *bank, const char *dir_path) {
 
 static const ZgCartridge *zg_cartridge_find(const ZgCartridgeBank *bank, const char *name) {
     if (!bank || !name || !name[0]) return NULL;
+    size_t nlen = strlen(name);
+    /* 1. Exact full-ID match */
     for (int i = 0; i < bank->count; i++) {
         if (strcmp(bank->items[i].id, name) == 0) return &bank->items[i];
     }
-    /* Match exact segment `.name.` first so "route" never collides with "exec-route" */
-    char seg[136];
-    snprintf(seg, sizeof(seg), ".%s.", name);
+    /* 2. Canonical `oa.zealot.<short>[.v...]` alias match ONLY (no raw substring fallback):
+          matches exact `<short>` (e.g. "route"), exact `<short>.<ver>` ("route.v3.4c"),
+          or dot-bounded prefix `<short>.<major>` ("route.v3"). Rejects namespace/version
+          tokens ("oa", "zealot", "v3") and partial stems ("flag", "out", "e"). */
+    const char *prefix = "oa.zealot.";
+    const size_t plen = 10;
     for (int i = 0; i < bank->count; i++) {
-        if (strstr(bank->items[i].id, seg) != NULL) return &bank->items[i];
+        const char *id = bank->items[i].id;
+        if (strncmp(id, prefix, plen) != 0) continue;
+        const char *rest = id + plen;
+        const char *dot = strchr(rest, '.');
+        size_t short_len = dot ? (size_t)(dot - rest) : strlen(rest);
+        if (nlen == short_len && memcmp(rest, name, short_len) == 0) {
+            return &bank->items[i];
+        }
+        if (strcmp(rest, name) == 0) {
+            return &bank->items[i];
+        }
+        if (nlen > short_len && strncmp(rest, name, nlen) == 0 && rest[nlen] == '.') {
+            return &bank->items[i];
+        }
     }
-    /* Fallback: match canonical short aliases ("route", "verify", "evidence", "flag-sec", "meta-attn") */
-    for (int i = 0; i < bank->count; i++) {
-        if (strstr(bank->items[i].id, name) != NULL) return &bank->items[i];
-    }
+    /* 3. Explicit underscore/legacy alias table */
     if (strcmp(name, "flag_sec") == 0) return zg_cartridge_find(bank, "flag-sec");
+    if (strcmp(name, "flag_bug") == 0) return zg_cartridge_find(bank, "flag-bug");
+    if (strcmp(name, "exec_route") == 0) return zg_cartridge_find(bank, "exec-route");
     if (strcmp(name, "meta_attn") == 0) return zg_cartridge_find(bank, "meta-attn");
     if (strcmp(name, "turn_route") == 0) return zg_cartridge_find(bank, "route");
     if (strcmp(name, "verification") == 0) return zg_cartridge_find(bank, "verify");

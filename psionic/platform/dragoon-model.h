@@ -1336,6 +1336,9 @@ static int32_t dg_forward_tile(
     int ffn_width,
     int want_next_tok
 ) {
+    if (!e || !m || !toks || T <= 0 || T > DG_PREFILL_TILE || pos0 < 0 || pos0 + T > DG_MAX_SEQ) {
+        return -1;
+    }
     /* 1. Embedding lookup */
     for (int t = 0; t < T; t++) {
         int32_t id = toks[t];
@@ -1563,8 +1566,8 @@ static int dg_generate(
     DgGenStats *stats
 ) {
     double t0 = dg_now_ms();
-    if (prompt_len <= 0 || prompt_len >= max_seq_cap) return 0;
     if (max_seq_cap > DG_MAX_SEQ) max_seq_cap = DG_MAX_SEQ;
+    if (prompt_len <= 0 || max_seq_cap <= 0 || prompt_len >= max_seq_cap) return 0;
 
     int32_t next_tok = DG_TOK_SEP;
     int pos = 0;
@@ -1573,13 +1576,14 @@ static int dg_generate(
         if (chunk > DG_PREFILL_TILE) chunk = DG_PREFILL_TILE;
         int is_last = (pos + chunk == prompt_len);
         next_tok = dg_forward_tile(e, m, prompt + pos, chunk, pos, ffn_width, is_last);
+        if (is_last && next_tok < 0) return 0;
         pos += chunk;
     }
     double t1 = dg_now_ms();
 
     int n_out = 0;
     while (n_out < max_new_tokens && pos < max_seq_cap) {
-        if (next_tok == DG_TOK_SEP || next_tok == DG_TOK_PAD) break;
+        if (next_tok < 0 || next_tok == DG_TOK_SEP || next_tok == DG_TOK_PAD) break;
         out_toks[n_out++] = next_tok;
         if (n_out >= max_new_tokens || pos + 1 >= max_seq_cap) break;
         next_tok = dg_forward_tile(e, m, &next_tok, 1, pos, ffn_width, 1);
