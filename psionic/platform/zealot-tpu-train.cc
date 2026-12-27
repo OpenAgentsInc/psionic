@@ -2279,6 +2279,46 @@ struct EvalMetrics {
     int64_t utf8_bytes = 0;
 };
 
+static bool parse_strict_cli_i64(const std::string &s, int64_t *out) {
+    if (s.empty() || s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r') return false;
+    errno = 0;
+    char *endp = NULL;
+    long long v = strtoll(s.c_str(), &endp, 10);
+    if (errno == ERANGE || !endp || endp == s.c_str() || *endp != '\0') return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool validate_eval_tier_args(
+    const coax_t_TpuZealotTrainCfg &cfg,
+    int64_t eval_ff_width,
+    int64_t eval_k_loop,
+    bool explicit_ff_width
+) {
+    if (explicit_ff_width && eval_ff_width <= 0) {
+        fprintf(stderr, "ERROR: --eval-ff-width must be > 0 when specified (got %lld)\n", (long long)eval_ff_width);
+        return false;
+    }
+    bool ff_ok = (!explicit_ff_width && eval_ff_width == 0) ||
+                 (cfg.d_ff > 0 &&
+                  (eval_ff_width == cfg.d_ff ||
+                   ((cfg.d_ff % 2) == 0 && eval_ff_width == cfg.d_ff / 2)));
+    if (!ff_ok) {
+        fprintf(stderr,
+                "ERROR: invalid --eval-ff-width %lld for d_ff=%lld (allowed: %lld or %lld)\n",
+                (long long)eval_ff_width, (long long)cfg.d_ff,
+                (long long)cfg.d_ff, (long long)(cfg.d_ff / 2));
+        return false;
+    }
+    if (cfg.max_loops < 1 || eval_k_loop < 1 || eval_k_loop > cfg.max_loops) {
+        fprintf(stderr,
+                "ERROR: invalid --eval-k-loop %lld for max_loops=%lld (allowed: 1..%lld)\n",
+                (long long)eval_k_loop, (long long)cfg.max_loops, (long long)cfg.max_loops);
+        return false;
+    }
+    return true;
+}
+
 static bool run_cpu_eval_on_zbin(
     const MappedZbin &val_shard,
     const FastZealotBpe &bpe,
@@ -2290,9 +2330,12 @@ static bool run_cpu_eval_on_zbin(
     int64_t max_eval_bins,
     EvalMetrics &out_ev,
     ZedShardEvalVector *out_vec = NULL,
-    bool use_ema = false
+    bool use_ema = false,
+    int64_t eval_ff_width = 0,
+    int64_t eval_k_loop = 1
 ) {
     out_ev = EvalMetrics{};
+    if (!validate_eval_tier_args(base_cfg, eval_ff_width, eval_k_loop, false)) return false;
     if (!val_shard.base || val_shard.hdr.num_bins == 0) return false;
     const uint64_t n_bins = (max_eval_bins > 0)
         ? std::min<uint64_t>((uint64_t)val_shard.hdr.num_bins, (uint64_t)max_eval_bins)
@@ -2357,8 +2400,8 @@ static bool run_cpu_eval_on_zbin(
                         }
                     }
                     if (mu == 0) continue;
-                    zed_cpu_forward_seq(base_cfg, w_tr_src, w_hd_src, tk.data(), dc.data(), ps.data(),
-                                        S, win, rope_theta, x_fin.data());
+                    zed_cpu_forward_seq_tier(base_cfg, w_tr_src, w_hd_src, tk.data(), dc.data(), ps.data(),
+                                             S, win, rope_theta, eval_ff_width, eval_k_loop, x_fin.data());
                     b_nats += zed_score_mlm_positions(
                         x_fin.data(), w_mlm, V, D, mp.data(), mt.data(), mtag.data(), mu,
                         &w_ec_tot[tid], &w_ec_hit[tid], &w_dg_tot[tid], &w_dg_hit[tid]
@@ -2430,8 +2473,11 @@ static bool run_tpu_eval_on_zbin(
     const std::string &gcs_prefix,
     EvalMetrics &out_ev,
     ZedShardEvalVector *out_vec = NULL,
-    bool use_ema = false
+    bool use_ema = false,
+    int64_t eval_ff_width = 0,
+    int64_t eval_k_loop = 1
 ) {
+    if (!validate_eval_tier_args(base_cfg, eval_ff_width, eval_k_loop, false)) return false;
     coax_t_TpuZealotTrainCfg ecfg = base_cfg;
     ecfg.num_replicas = 1;
     ecfg.batch_per_rep = 4;
@@ -2444,8 +2490,8 @@ static bool run_tpu_eval_on_zbin(
     ecfg.donate_state = false;
 
     std::vector<uint8_t> mlir(2097152);
-    coax_t_ZealotEmitResult er = tpu_zealot_emit_eval_module(
-        coax_v_u8{mlir.data(), (int64_t)mlir.size()}, ecfg
+    coax_t_ZealotEmitResult er = tpu_zealot_emit_eval_tier_module(
+        coax_v_u8{mlir.data(), (int64_t)mlir.size()}, ecfg, eval_ff_width, eval_k_loop
     );
     if (er.status != COAX_ZealotEmitStatus_ok) return false;
 
@@ -2549,13 +2595,23 @@ static bool run_tpu_eval_on_zbin(
         double esec = 0.0;
         if (pt_execute(eval_exec, 1, 9, arg_lists, 3, out_lists, non_don, 9, (int)(1000 + it), &esec) == PT_OK) {
             pt_download_buffer(o0[2], x_fin.data(), x_fin.size() * sizeof(float));
-            /* Exact per-bin pure NLL nats + `[EXIT_CODE]`/`[DIAG]` accuracy on downloaded `x_fin`! */
+            /* Exact per-bin pure NLL nats + `[EXIT_CODE]`/`[DIAG]` accuracy on downloaded `x_fin` (OpenMP-parallelized on host CPU)! */
+            std::vector<double> m_nlls((size_t)mu, 0.0);
+            int64_t l_ec_tot = 0, l_ec_hit = 0, l_dg_tot = 0, l_dg_hit = 0;
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(static) reduction(+:l_ec_tot,l_ec_hit,l_dg_tot,l_dg_hit)
+            #endif
             for (int64_t m = 0; m < mu; m++) {
-                double nll_m = zed_score_mlm_positions(
+                int64_t te = 0, he = 0, td = 0, hd = 0;
+                m_nlls[(size_t)m] = zed_score_mlm_positions(
                     x_fin.data(), w_mlm, V, D, &mp[(size_t)m], &mt[(size_t)m], &mtag[(size_t)m], 1,
-                    &ec_tot, &ec_hit, &dg_tot, &dg_hit
+                    &te, &he, &td, &hd
                 );
-                vec.bin_nats[(size_t)mb_slot[(size_t)m]] += nll_m;
+                l_ec_tot += te; l_ec_hit += he; l_dg_tot += td; l_dg_hit += hd;
+            }
+            ec_tot += l_ec_tot; ec_hit += l_ec_hit; dg_tot += l_dg_tot; dg_hit += l_dg_hit;
+            for (int64_t m = 0; m < mu; m++) {
+                vec.bin_nats[(size_t)mb_slot[(size_t)m]] += m_nlls[(size_t)m];
             }
             for (int k = 0; k < 3; k++) pt_buffer_destroy(o0[k]);
         }
@@ -3777,6 +3833,9 @@ int main(int argc, char **argv) {
     int64_t t_cutoff_epoch = 0;
     uint32_t target_val_bins = 64;
     int64_t max_eval_bins = 32;
+    int64_t eval_ff_width = 0;
+    bool has_eval_ff_width = false;
+    int64_t eval_k_loop = 1;
     bool force_cpu_eval = false;
     std::string out_dir = "/tmp/zealot-run";
     std::string gcs_prefix;
@@ -3840,6 +3899,25 @@ int main(int argc, char **argv) {
         else if (a == "--max-grad-norm") max_grad_norm = atof(next().c_str());
         else if (a == "--cpu-eval") force_cpu_eval = true;
         else if (a == "--eval-bins") max_eval_bins = std::max<int64_t>(1, atoll(next().c_str()));
+        else if (a == "--eval-ff-width") {
+            std::string raw_v = next();
+            int64_t parsed_v = 0;
+            if (!parse_strict_cli_i64(raw_v, &parsed_v) || parsed_v <= 0) {
+                fprintf(stderr, "ERROR: --eval-ff-width requires a positive integer (got '%s')\n", raw_v.c_str());
+                return 1;
+            }
+            eval_ff_width = parsed_v;
+            has_eval_ff_width = true;
+        }
+        else if (a == "--eval-k-loop") {
+            std::string raw_v = next();
+            int64_t parsed_v = 0;
+            if (!parse_strict_cli_i64(raw_v, &parsed_v) || parsed_v < 1) {
+                fprintf(stderr, "ERROR: --eval-k-loop requires an integer >= 1 (got '%s')\n", raw_v.c_str());
+                return 1;
+            }
+            eval_k_loop = parsed_v;
+        }
         else if (a == "--eval-ckpt") eval_ckpts.push_back(next());
         else if (a == "--write-init-ckpt") { mode = "write_init_ckpt"; write_init_ckpt = next(); }
         else if (a == "--eval-receipt") eval_receipt_out = next();
@@ -3919,6 +3997,10 @@ int main(int argc, char **argv) {
                 p = cm + 1;
             }
         }
+    }
+
+    if (!validate_eval_tier_args(cfg, eval_ff_width, eval_k_loop, has_eval_ff_width)) {
+        return 1;
     }
 
     if (mode == "selftest") {
@@ -4339,8 +4421,8 @@ int main(int argc, char **argv) {
         if (!sh.base) return false;
         int64_t use_s = std::min<int64_t>(req_slen, (int64_t)sh.hdr.seq_len);
         return (force_cpu_eval || !tpu_opened)
-            ? run_cpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, vec_out, use_ema)
-            : run_tpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, vec_out, use_ema);
+            ? run_cpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, em_out, vec_out, use_ema, eval_ff_width, eval_k_loop)
+            : run_tpu_eval_on_zbin(sh, bpe, cfg, s_eval, use_s, cfg.window, cfg.rope_theta, max_eval_bins, compile_cache_dir, gcs_prefix, em_out, vec_out, use_ema, eval_ff_width, eval_k_loop);
     };
 
     auto export_optimal_trunk = [&](const HostModelState &s_exp) -> bool {
