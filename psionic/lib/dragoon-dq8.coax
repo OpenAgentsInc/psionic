@@ -24,6 +24,7 @@ DQ8_N_KV_HEADS     :: 4;
 DQ8_HEAD_DIM       :: 64;
 DQ8_D_FF_FULL      :: 2816;
 DQ8_D_FF_HALF      :: 1408;
+DQ8_N_TENSORS_COMPACT :: 267;
 
 DQ8_QUANT_F32      :: 0;
 DQ8_QUANT_I8_ROW   :: 1;
@@ -61,21 +62,36 @@ dq8_validate_header :: (hdr: [] const u8) -> Dq8Status #export_c #effects(all) {
        hdr[4] != '0' || hdr[5] != '0' || hdr[6] != '0' || hdr[7] != '1' {
         return Dq8Status.magic;
     }
-    if dq8_get_u32(hdr, 8) != cast(u32) DQ8_VERSION { return Dq8Status.version; }
-    if dq8_get_u32(hdr, 12) != cast(u32) DQ8_VOCAB_SIZE ||
-       dq8_get_u32(hdr, 16) != cast(u32) DQ8_D_MODEL ||
-       dq8_get_u32(hdr, 20) != cast(u32) DQ8_N_LAYERS ||
-       dq8_get_u32(hdr, 24) != cast(u32) DQ8_N_HEADS ||
-       dq8_get_u32(hdr, 28) != cast(u32) DQ8_N_KV_HEADS ||
-       dq8_get_u32(hdr, 32) != cast(u32) DQ8_D_FF_FULL {
-        return Dq8Status.shape;
+    w8 := dq8_get_u32(hdr, 8);
+    if w8 == cast(u32) DQ8_VERSION {
+        if dq8_get_u32(hdr, 12) != cast(u32) DQ8_VOCAB_SIZE ||
+           dq8_get_u32(hdr, 16) != cast(u32) DQ8_D_MODEL ||
+           dq8_get_u32(hdr, 20) != cast(u32) DQ8_N_LAYERS ||
+           dq8_get_u32(hdr, 24) != cast(u32) DQ8_N_HEADS ||
+           dq8_get_u32(hdr, 28) != cast(u32) DQ8_N_KV_HEADS ||
+           dq8_get_u32(hdr, 32) != cast(u32) DQ8_D_FF_FULL {
+            return Dq8Status.shape;
+        }
+        eps := f32_from_bits(dq8_get_u32(hdr, 36));
+        if !(eps > 0.0 && eps <= 0.01) { return Dq8Status.eps; }
+        for i: 40..<DQ8_HEADER_BYTES {
+            if hdr[i] != 0 { return Dq8Status.reserved; }
+        }
+        return Dq8Status.ok;
     }
-    eps := f32_from_bits(dq8_get_u32(hdr, 36));
-    if !(eps > 0.0 && eps <= 0.01) { return Dq8Status.eps; }
-    for i: 40..<DQ8_HEADER_BYTES {
-        if hdr[i] != 0 { return Dq8Status.reserved; }
+    if w8 == cast(u32) DQ8_N_LAYERS {
+        if dq8_get_u32(hdr, 12) != cast(u32) DQ8_D_MODEL ||
+           dq8_get_u32(hdr, 16) != cast(u32) DQ8_D_FF_FULL ||
+           dq8_get_u32(hdr, 20) != cast(u32) DQ8_D_FF_HALF ||
+           dq8_get_u32(hdr, 24) != cast(u32) DQ8_N_TENSORS_COMPACT {
+            return Dq8Status.shape;
+        }
+        for i: 28..<DQ8_HEADER_BYTES {
+            if hdr[i] != 0 { return Dq8Status.reserved; }
+        }
+        return Dq8Status.ok;
     }
-    return Dq8Status.ok;
+    return Dq8Status.version;
 }
 
 dq8_admit_ffn_width :: (requested: int, fallback_width: int) -> int #export_c #effects(all) {
@@ -186,6 +202,38 @@ dq8_make_canonical_header :: (out_hdr: [] u8) #effects(all) {
         bad_r := h;
         bad_r[r] = 1;
         #assert dq8_validate_header(bad_r[..]) == Dq8Status.reserved;
+    }
+
+    // Ironwood MatFormer compact DQ8V0001 header (`n_layers=24, d_model=1024, d_ff=2816, d_ff_half=1408, n_tensors=267`)
+    ch: [64] u8;
+    for i: 0..<64 { ch[i] = 0; }
+    ch[0] = 'D'; ch[1] = 'Q'; ch[2] = '8'; ch[3] = 'V';
+    ch[4] = '0'; ch[5] = '0'; ch[6] = '0'; ch[7] = '1';
+    dq8_put_u32(ch[..], 8, cast(u32) DQ8_N_LAYERS);
+    dq8_put_u32(ch[..], 12, cast(u32) DQ8_D_MODEL);
+    dq8_put_u32(ch[..], 16, cast(u32) DQ8_D_FF_FULL);
+    dq8_put_u32(ch[..], 20, cast(u32) DQ8_D_FF_HALF);
+    dq8_put_u32(ch[..], 24, cast(u32) DQ8_N_TENSORS_COMPACT);
+    #assert dq8_validate_header(ch[..]) == Dq8Status.ok;
+
+    // Compact header rejects any bit flip in w8 (version/n_layers), geometry (12..24), or reserved (28..63)
+    for shift: 0..<4 {
+        bad_cw := ch;
+        bad_cw[8 + shift] = bad_cw[8 + shift] ^ 1;
+        #assert dq8_validate_header(bad_cw[..]) == Dq8Status.version;
+    }
+    coffs := [4] int.[12, 16, 20, 24];
+    for ci: 0..<4 {
+        for b: 0..<4 {
+            bad_cs := ch;
+            bad_cs[coffs[ci] + b] = bad_cs[coffs[ci] + b] ^ 1;
+            #assert dq8_validate_header(bad_cs[..]) == Dq8Status.shape;
+        }
+    }
+    for cr: 28..<64 {
+        bad_cr := ch;
+        bad_cr[cr] = 1;
+        #assert dq8_validate_header(bad_cr[..]) == Dq8Status.reserved;
     }
 }
 

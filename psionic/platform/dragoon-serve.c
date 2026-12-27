@@ -34,12 +34,30 @@ typedef struct {
     DgBpe    bpe;
     DgModel  compact;
     DgModel  apply;
+    DgModel  tassadar;
     DgEngine engine;
     int      default_ffn_width;
-    int      last_model_kind; /* 0=none, 1=compact, 2=apply */
+    int      last_model_kind; /* 0=none, 1=compact, 2=apply, 3=tassadar */
     int      evict_inactive;
     pthread_mutex_t mu;
 } DgServer;
+
+static void dg_evict_others_locked(DgServer *srv, int active_kind) {
+    if (!srv->evict_inactive) {
+        srv->last_model_kind = active_kind;
+        return;
+    }
+    if (srv->last_model_kind == 1 && active_kind != 1 && srv->compact.loaded) {
+        dg_model_evict_pages(&srv->compact);
+    }
+    if (srv->last_model_kind == 2 && active_kind != 2 && srv->apply.loaded) {
+        dg_model_evict_pages(&srv->apply);
+    }
+    if (srv->last_model_kind == 3 && active_kind != 3 && srv->tassadar.loaded) {
+        dg_model_evict_pages(&srv->tassadar);
+    }
+    srv->last_model_kind = active_kind;
+}
 
 /* ============================================================================
    1. Minimal Strict JSON String/Int Extractor & Escaper
@@ -273,15 +291,19 @@ static void dg_send_http(int fd, int status, const char *status_text, const char
 
 static void dg_handle_health(DgServer *srv, int fd) {
     DgBuf b;
-    dg_buf_init(&b, 1024);
+    dg_buf_init(&b, 1280);
     dg_buf_printf(&b,
         "{\"ok\":true,\"status\":\"ok\",\"service\":\"psionic-dragoon-serve\","
         "\"backend\":\"%s\",\"ffnWidth\":%d,\"rssMb\":%.1f,\"zbpeSha256\":\"%s\","
+        "\"tassadar\":%s,"
         "\"models\":{\"compact\":{\"loaded\":%s,\"sha256\":\"%s\"},"
-        "\"apply\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
+        "\"apply\":{\"loaded\":%s,\"sha256\":\"%s\"},"
+        "\"tassadar\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
         dg_backend_name(), srv->default_ffn_width, dg_rss_mb(), srv->bpe.sha256_hex,
+        srv->tassadar.loaded ? "true" : "false",
         srv->compact.loaded ? "true" : "false", srv->compact.sha256_hex,
-        srv->apply.loaded ? "true" : "false", srv->apply.sha256_hex);
+        srv->apply.loaded ? "true" : "false", srv->apply.sha256_hex,
+        srv->tassadar.loaded ? "true" : "false", srv->tassadar.sha256_hex);
     dg_send_http(fd, 200, "OK", b.data, b.len);
     free(b.data);
 }
@@ -335,8 +357,7 @@ static void dg_handle_compact(DgServer *srv, int fd, const char *body, size_t bl
     memset(&st, 0, sizeof(st));
 
     pthread_mutex_lock(&srv->mu);
-    if (srv->evict_inactive && srv->last_model_kind == 2) dg_model_evict_pages(&srv->apply);
-    srv->last_model_kind = 1;
+    dg_evict_others_locked(srv, 1);
     int n_out = dg_generate(&srv->engine, &srv->compact, prompt, n, max_tokens, 640, (int)ffn_w, out_toks, &st);
     pthread_mutex_unlock(&srv->mu);
 
@@ -401,8 +422,7 @@ static void dg_handle_apply(DgServer *srv, int fd, const char *body, size_t blen
     memset(&st, 0, sizeof(st));
 
     pthread_mutex_lock(&srv->mu);
-    if (srv->evict_inactive && srv->last_model_kind == 1) dg_model_evict_pages(&srv->compact);
-    srv->last_model_kind = 2;
+    dg_evict_others_locked(srv, 2);
     int rc = dg_apply_edit(&srv->engine, &srv->apply, &srv->bpe,
                            lang, goal, orig, orig_len, sk, sk_len,
                            max_tokens, (int)ffn_w, &merged, &mlen, &windowed, &hunks, &st);
@@ -433,6 +453,140 @@ static void dg_handle_apply(DgServer *srv, int fd, const char *body, size_t blen
         free(out.data);
     }
     free(merged); free(orig); free(sk); free(lang); free(goal);
+}
+
+static size_t dg_extract_tassadar_asm_span(const char *raw, size_t rlen, const char **out_start) {
+    const char *open_tag = strstr(raw, "<exec_call>");
+    if (open_tag) {
+        const char *s = open_tag + strlen("<exec_call>");
+        const char *close_tag = strstr(s, "</exec_call>");
+        const char *e = close_tag ? close_tag : (raw + rlen);
+        while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+        *out_start = s;
+        return (size_t)(e - s);
+    }
+    const char *s = raw;
+    const char *e = raw + rlen;
+    while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    *out_start = s;
+    return (size_t)(e - s);
+}
+
+static int dg_encode_tassadar_prompt(
+    const DgBpe *bpe,
+    const char *domain,
+    const char *task_prompt,
+    size_t task_len,
+    const char *bind_summary,
+    size_t bind_len,
+    int32_t *out_ids,
+    int max_ids
+) {
+    const char *dom = (domain && domain[0]) ? domain : "w4_general_vm";
+    int n = 0;
+    /* Canonical Dragoon-Tassadar v4 BPE framing:
+       <GOAL> COMPACT | TASSADAR_ASM_V4 | <domain>\n <TOOL_OUT> <prompt> <SEP> */
+    if (n < max_ids) out_ids[n++] = DG_TOK_GOAL;
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr), "COMPACT | TASSADAR_ASM_V4 | %.180s\n", dom);
+    n += dg_bpe_encode(bpe, hdr, (size_t)hl, out_ids + n, (max_ids - n > 64) ? 64 : (max_ids - n));
+    if (n < max_ids) out_ids[n++] = DG_TOK_TOOL_OUT;
+    if (bind_summary && bind_len > 0 && n < max_ids - 8) {
+        n += dg_bpe_encode(bpe, bind_summary, bind_len, out_ids + n, (max_ids - n) / 3);
+        const char *nl = "\n";
+        n += dg_bpe_encode(bpe, nl, 1, out_ids + n, max_ids - n - 2);
+    }
+    if (n < max_ids - 2) {
+        n += dg_bpe_encode(bpe, task_prompt, task_len, out_ids + n, max_ids - n - 2);
+    }
+    if (n < max_ids) out_ids[n++] = DG_TOK_SEP;
+    return n;
+}
+
+static void dg_handle_tassadar(DgServer *srv, int fd, const char *body, size_t blen) {
+    if (!srv->tassadar.loaded) {
+        const char *err = "{\"error\":\"tassadar_model_not_loaded\"}";
+        dg_send_http(fd, 503, "Service Unavailable", err, strlen(err));
+        return;
+    }
+    size_t prompt_len = 0, domain_len = 0, bind_len = 0;
+    char *prompt_txt = dg_json_get_string(body, blen, "prompt", &prompt_len);
+    if (!prompt_txt) prompt_txt = dg_json_get_string(body, blen, "task", &prompt_len);
+    if (!prompt_txt) prompt_txt = dg_json_get_string(body, blen, "raw", &prompt_len);
+    if (!prompt_txt || prompt_len == 0) {
+        free(prompt_txt);
+        const char *err = "{\"error\":\"missing_prompt\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+    char *domain = dg_json_get_string(body, blen, "domain", &domain_len);
+    char *bind_summary = dg_json_get_string(body, blen, "bindSummary", &bind_len);
+
+    int req_w = dg_json_get_int(body, blen, "ffnWidth", 0);
+    if (req_w == 0) req_w = dg_json_get_int(body, blen, "width", 0);
+    int64_t ffn_w = dq8_admit_ffn_width(req_w, srv->default_ffn_width);
+    if (ffn_w < 0) {
+        free(prompt_txt); free(domain); free(bind_summary);
+        const char *err = "{\"error\":\"invalid_ffnWidth\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+    int max_tokens = dg_json_get_int(body, blen, "maxTokens", 768);
+    if (max_tokens < 16) max_tokens = 16;
+    if (max_tokens > 1024) max_tokens = 1024;
+
+    double t_start = dg_now_ms();
+    int32_t prompt_ids[768];
+    int n_in = dg_encode_tassadar_prompt(
+        &srv->bpe, domain, prompt_txt, prompt_len, bind_summary, bind_len, prompt_ids, 768);
+
+    int32_t out_toks[1024];
+    DgGenStats st;
+    memset(&st, 0, sizeof(st));
+
+    pthread_mutex_lock(&srv->mu);
+    dg_evict_others_locked(srv, 3);
+    int n_out = dg_generate(
+        &srv->engine, &srv->tassadar, prompt_ids, n_in, max_tokens, 1280, (int)ffn_w, out_toks, &st);
+    pthread_mutex_unlock(&srv->mu);
+
+    size_t dcap = (size_t)n_out * 64 + 128;
+    char *dec = (char *)malloc(dcap);
+    size_t dlen = dec ? dg_bpe_decode(&srv->bpe, out_toks, n_out, dec, dcap) : 0;
+    if (dec) dec[dlen] = '\0';
+
+    const char *asm_ptr = dec ? dec : "";
+    size_t asm_len = dec ? dg_extract_tassadar_asm_span(dec, dlen, &asm_ptr) : 0;
+    double total_ms = dg_now_ms() - t_start;
+    double tps = (st.decode_ms > 0.01 && n_out > 1) ? ((double)(n_out - 1) * 1000.0 / st.decode_ms) : 0.0;
+
+    DgBuf out;
+    dg_buf_init(&out, dlen * 2 + asm_len * 2 + 512);
+    dg_buf_append(&out, "{\"ok\":true,\"asm\":", 17);
+    dg_buf_json_str(&out, asm_ptr, asm_len);
+    dg_buf_append(&out, ",\"program\":", 11);
+    dg_buf_json_str(&out, asm_ptr, asm_len);
+    dg_buf_append(&out, ",\"execCallXml\":\"<exec_call>", 27);
+    for (size_t i = 0; i < asm_len; i++) {
+        unsigned char c = (unsigned char)asm_ptr[i];
+        if (c == '"') dg_buf_append(&out, "\\\"", 2);
+        else if (c == '\\') dg_buf_append(&out, "\\\\", 2);
+        else if (c == '\n') dg_buf_append(&out, "\\n", 2);
+        else if (c == '\r') dg_buf_append(&out, "\\r", 2);
+        else if (c == '\t') dg_buf_append(&out, "\\t", 2);
+        else { char ch = (char)c; dg_buf_append(&out, &ch, 1); }
+    }
+    dg_buf_append(&out, "</exec_call>\",\"raw\":", 20);
+    dg_buf_json_str(&out, dec ? dec : "", dlen);
+    dg_buf_printf(&out,
+        ",\"width\":%d,\"ffnWidth\":%d,\"inputTokens\":%d,\"outputTokens\":%d,"
+        "\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"latencyMs\":%.2f,\"tokPerSec\":%.1f}",
+        (int)ffn_w, (int)ffn_w, n_in, n_out, st.prefill_ms, st.decode_ms, total_ms, tps);
+
+    dg_send_http(fd, 200, "OK", out.data, out.len);
+    free(out.data); free(dec); free(prompt_txt); free(domain); free(bind_summary);
 }
 
 static void dg_handle_conn(DgServer *srv, int cfd) {
@@ -491,6 +645,9 @@ static void dg_handle_conn(DgServer *srv, int cfd) {
         dg_handle_compact(srv, cfd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/dragoon/apply") == 0) {
         dg_handle_apply(srv, cfd, body, blen);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/tassadar") == 0 || strcmp(path, "/v1/dragoon/tassadar") == 0)) {
+        dg_handle_tassadar(srv, cfd, body, blen);
     } else {
         const char *err = "{\"error\":\"not_found\"}";
         dg_send_http(cfd, 404, "Not Found", err, strlen(err));
@@ -595,24 +752,45 @@ static int dg_run_self_test(DgServer *srv) {
             }
         }
     }
+    if (srv->tassadar.loaded) {
+        if (srv->compact.loaded) dg_model_evict_pages(&srv->compact);
+        if (srv->apply.loaded) dg_model_evict_pages(&srv->apply);
+        const char *tprompt = "Compute exact 3D integer dot product [7,10,21] . [13,6,17] in exec-vm-v1";
+        int32_t tp[768], to[512];
+        int tpn = dg_encode_tassadar_prompt(&srv->bpe, "w4_general_vm", tprompt, strlen(tprompt), NULL, 0, tp, 768);
+        DgGenStats st = {0};
+        int tno = dg_generate(&srv->engine, &srv->tassadar, tp, tpn, 256, 1280, DG_D_FF_HALF, to, &st);
+        char tout[4096];
+        size_t tlen = dg_bpe_decode(&srv->bpe, to, tno, tout, sizeof(tout));
+        tout[tlen] = '\0';
+        double tps = (st.decode_ms > 0.01 && tno > 1) ? ((double)(tno - 1) * 1000.0 / st.decode_ms) : 0.0;
+        fprintf(stderr, "[self-test] tassadar width=%d in=%d out=%d prefill=%.1fms decode=%.1fms (%.1f tok/s) rss=%.1fMB\n  -> %s\n",
+                DG_D_FF_HALF, tpn, tno, st.prefill_ms, st.decode_ms, tps, dg_rss_mb(), tout);
+        if (strstr(tout, "mul") == NULL || strstr(tout, "out") == NULL) {
+            fprintf(stderr, "[self-test] FAIL: tassadar output missing expected exec-vm-v1 ops\n");
+            return 1;
+        }
+    }
     fprintf(stderr, "[self-test] ALL CHECKS PASSED (backend=%s)\n", dg_backend_name());
     return 0;
 }
 
 int main(int argc, char **argv) {
-    const char *compact_path = NULL;
-    const char *apply_path   = NULL;
-    const char *zbpe_path    = NULL;
-    const char *host         = "127.0.0.1";
-    int port                 = 8095;
-    int ffn_width            = DG_D_FF_HALF;
-    int threads              = 0;
-    int self_test            = 0;
-    int evict_inactive       = 1;
+    const char *compact_path  = NULL;
+    const char *apply_path    = NULL;
+    const char *tassadar_path = NULL;
+    const char *zbpe_path     = NULL;
+    const char *host          = "127.0.0.1";
+    int port                  = 8095;
+    int ffn_width             = DG_D_FF_HALF;
+    int threads               = 0;
+    int self_test             = 0;
+    int evict_inactive        = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--compact-model") == 0 && i + 1 < argc) compact_path = argv[++i];
         else if (strcmp(argv[i], "--apply-model") == 0 && i + 1 < argc) apply_path = argv[++i];
+        else if (strcmp(argv[i], "--tassadar-model") == 0 && i + 1 < argc) tassadar_path = argv[++i];
         else if (strcmp(argv[i], "--zbpe") == 0 && i + 1 < argc) zbpe_path = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
@@ -634,16 +812,21 @@ int main(int argc, char **argv) {
 #endif
 
     const char *home = getenv("HOME");
-    char def_zbpe[512], def_compact[512], def_apply[512];
+    char def_zbpe[512], def_compact[512], def_apply[512], def_tassadar[512];
     if (!zbpe_path && home) {
         snprintf(def_zbpe, sizeof(def_zbpe), "%s/.openagents/models/zealot-gate-96m-q8-v1/zealot-bpe-32k.zbpe", home);
         zbpe_path = def_zbpe;
     }
-    if (!compact_path && !apply_path && home) {
-        snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-compact-300m-q8-v3/oa.dragoon.compact-300m.v3.q8.dq8", home);
+    if (!compact_path && !apply_path && !tassadar_path && home) {
+        snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-300m/oa.dragoon.compact-300m.v4.q8.dq8", home);
+        if (access(def_compact, R_OK) != 0) {
+            snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-compact-300m-q8-v4/oa.dragoon.compact-300m.v4.q8.dq8", home);
+        }
         snprintf(def_apply, sizeof(def_apply), "%s/.openagents/models/dragoon-apply-300m-q8-v2/oa.dragoon.apply-300m.v2.q8.dq8", home);
+        snprintf(def_tassadar, sizeof(def_tassadar), "%s/.openagents/models/dragoon-300m/oa.dragoon.tassadar-300m.v4.q8.dq8", home);
         if (access(def_compact, R_OK) == 0) compact_path = def_compact;
         if (access(def_apply, R_OK) == 0) apply_path = def_apply;
+        if (access(def_tassadar, R_OK) == 0) tassadar_path = def_tassadar;
     }
 
     DgServer *srv = (DgServer *)calloc(1, sizeof(DgServer));
@@ -668,14 +851,20 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->apply, apply_path) != 0) return 1;
         fprintf(stderr, "[dragoon] loaded apply   sha=%.16s (%s)\n", srv->apply.sha256_hex, apply_path);
     }
+    if (tassadar_path && tassadar_path[0]) {
+        if (dg_model_load(&srv->tassadar, tassadar_path) != 0) return 1;
+        fprintf(stderr, "[dragoon] loaded tassadar sha=%.16s (%s)\n", srv->tassadar.sha256_hex, tassadar_path);
+    }
     if (srv->evict_inactive) {
         if (srv->apply.loaded) dg_model_evict_pages(&srv->apply);
+        if (srv->tassadar.loaded) dg_model_evict_pages(&srv->tassadar);
     }
 
     if (self_test) {
         int rc = dg_run_self_test(srv);
         dg_model_free(&srv->compact);
         dg_model_free(&srv->apply);
+        dg_model_free(&srv->tassadar);
         dg_engine_free(&srv->engine);
         dg_bpe_free(&srv->bpe);
         free(srv);
@@ -720,6 +909,7 @@ int main(int argc, char **argv) {
     close(lfd);
     dg_model_free(&srv->compact);
     dg_model_free(&srv->apply);
+    dg_model_free(&srv->tassadar);
     dg_engine_free(&srv->engine);
     dg_bpe_free(&srv->bpe);
     free(srv);

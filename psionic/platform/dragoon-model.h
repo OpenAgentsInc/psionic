@@ -41,7 +41,7 @@
 #define DG_KV_DIM     256
 #define DG_D_FF_FULL  2816
 #define DG_D_FF_HALF  1408
-#define DG_MAX_SEQ    1024
+#define DG_MAX_SEQ    1536
 #define DG_ROPE_THETA 50000.0f
 #define DG_BLK        64
 
@@ -517,7 +517,13 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
         fprintf(stderr, "[dragoon] DQ8 header rejected (status=%llu): %s\n", (unsigned long long)hs, dq8_path);
         return -1;
     }
-    memcpy(&m->rms_eps, m->dq8_base + 36, sizeof(float));
+    uint32_t hdr_w8 = 0;
+    memcpy(&hdr_w8, m->dq8_base + 8, sizeof(uint32_t));
+    if (hdr_w8 == 1U) {
+        memcpy(&m->rms_eps, m->dq8_base + 36, sizeof(float));
+    } else {
+        m->rms_eps = 1e-6f;
+    }
 
     /* Compute & verify SHA-256 via #authority dq8_sha256_bytes */
     dq8_sha256_bytes((coax_rv_u8){m->dq8_base, (int64_t)fbytes}, (coax_v_u8){m->sha256, 32});
