@@ -3023,7 +3023,7 @@ int main(int argc, char **argv) {
     const char *base_trunk_path     = NULL;
     const char *base_trunk_sha_hex  = NULL;
     const char *cartridges_dir      = NULL;
-    const char *cartridge_files[8]  = {0};
+    const char *cartridge_files[ZG_MAX_CARTRIDGES] = {0};
     int         n_cartridge_files   = 0;
     int         no_cartridges       = 0;
     const char *host                = "127.0.0.1";
@@ -3043,7 +3043,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--base-trunk") == 0 && i + 1 < argc) base_trunk_path = argv[++i];
         else if (strcmp(argv[i], "--base-trunk-sha256") == 0 && i + 1 < argc) base_trunk_sha_hex = argv[++i];
         else if (strcmp(argv[i], "--cartridges-dir") == 0 && i + 1 < argc) cartridges_dir = argv[++i];
-        else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc && n_cartridge_files < 8) cartridge_files[n_cartridge_files++] = argv[++i];
+        else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc && n_cartridge_files < ZG_MAX_CARTRIDGES) cartridge_files[n_cartridge_files++] = argv[++i];
         else if (strcmp(argv[i], "--no-cartridges") == 0) no_cartridges = 1;
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);

@@ -6,11 +6,14 @@
 
 #include <dirent.h>
 
-#define ZG_MAX_CARTRIDGES 8
+#define ZG_MAX_CARTRIDGES 16
 #define ZG_MAX_SLOTS      128
 
 static const char *ZG_ROUTE_LABELS[3] = {
     "FAST_LOCAL", "MEDIUM_EDIT", "DEEP_FRONTIER"
+};
+static const char *ZG_ROUTE_AGY_LABELS[4] = {
+    "S1_LOCAL_FAST", "S1_SURVEY_THEN_S2_NEON", "S2_CARBON_DEEP", "S2_MULTI_WORKTREE_EPIC"
 };
 static const char *ZG_VERIFY_LABELS[3] = {
     "VERIFIED", "UNVERIFIED", "FAILED"
@@ -226,6 +229,40 @@ static int zg_cartridge_mount_file(ZgCartridgeBank *bank, const char *zct1_path)
         exp_bpe,
         (coax_v_t_ZealotCartridgeV1){&vc, 1}
     );
+    /* Legacy exporter compat: some early zero-prefix ZCT1 exports (e.g. oa.zealot.route-agy.v2)
+       wrote non-zero k_prefix in header offset 204 while packing an exact k_prefix=0 payload.
+       Re-validate a temporary header-normalized copy through the exact same #authority
+       zc_admit_cartridge gate while preserving the unmodified file bytes for SHA-256 pinning. */
+    if (st == COAX_ZcStatus_storage && sz >= 256 && memcmp(blob, "ZCT1\0\0\0\0", 8) == 0) {
+        uint32_t hdr_kp = (uint32_t)blob[204]
+                        | ((uint32_t)blob[205] << 8)
+                        | ((uint32_t)blob[206] << 16)
+                        | ((uint32_t)blob[207] << 24);
+        uint64_t hdr_tot = (uint64_t)blob[248]
+                         | ((uint64_t)blob[249] << 8)
+                         | ((uint64_t)blob[250] << 16)
+                         | ((uint64_t)blob[251] << 24)
+                         | ((uint64_t)blob[252] << 32)
+                         | ((uint64_t)blob[253] << 40)
+                         | ((uint64_t)blob[254] << 48)
+                         | ((uint64_t)blob[255] << 56);
+        if (hdr_kp > 0 && hdr_tot == (uint64_t)sz) {
+            uint8_t *norm = (uint8_t *)malloc((size_t)sz);
+            if (norm) {
+                memcpy(norm, blob, (size_t)sz);
+                norm[204] = 0; norm[205] = 0; norm[206] = 0; norm[207] = 0;
+                memset(&vc, 0, sizeof(vc));
+                st = zc_admit_cartridge(
+                    (coax_rv_u8){norm, (int64_t)sz},
+                    sp,
+                    exp_trunk,
+                    exp_bpe,
+                    (coax_v_t_ZealotCartridgeV1){&vc, 1}
+                );
+                free(norm);
+            }
+        }
+    }
     if (st != COAX_ZcStatus_ok) {
         coax_string sn = zc_status_name(st);
         fprintf(stderr, "[zealot-cartridge] REFUSED '%s': %.*s\n", zct1_path, (int)sn.count, sn.data);
@@ -260,6 +297,7 @@ static int zg_cartridge_mount_file(ZgCartridgeBank *bank, const char *zct1_path)
 
     if (dst->head_rows == 1) snprintf(dst->head_topo, sizeof(dst->head_topo), "cand_binary");
     else if (dst->head_rows == 7) snprintf(dst->head_topo, sizeof(dst->head_topo), "line_7class");
+    else if (dst->head_rows == 4 && strstr(dst->id, "route-agy") != NULL) snprintf(dst->head_topo, sizeof(dst->head_topo), "cls_4class");
     else if (dst->head_rows == 4) snprintf(dst->head_topo, sizeof(dst->head_topo), "line_4class");
     else snprintf(dst->head_topo, sizeof(dst->head_topo), "cls_3class");
 
@@ -385,11 +423,12 @@ static const ZgCartridge *zg_cartridge_find(const ZgCartridgeBank *bank, const c
 }
 
 static const char *const *zg_cartridge_labels(const ZgCartridge *c, int *out_n) {
-    if (strstr(c->id, "ui-nav"))   { *out_n = 4; return ZG_UI_NAV_LABELS; }
-    if (strstr(c->id, "route"))    { *out_n = 3; return ZG_ROUTE_LABELS; }
-    if (strstr(c->id, "verify"))   { *out_n = 3; return ZG_VERIFY_LABELS; }
-    if (strstr(c->id, "meta-attn")){ *out_n = 4; return ZG_META_ATTN_LABELS; }
-    if (strstr(c->id, "flag-sec")) { *out_n = 7; return ZG_FLAG_SEC_LABELS; }
+    if (strstr(c->id, "ui-nav"))    { *out_n = 4; return ZG_UI_NAV_LABELS; }
+    if (strstr(c->id, "route-agy")) { *out_n = 4; return ZG_ROUTE_AGY_LABELS; }
+    if (strstr(c->id, "route"))     { *out_n = 3; return ZG_ROUTE_LABELS; }
+    if (strstr(c->id, "verify"))    { *out_n = 3; return ZG_VERIFY_LABELS; }
+    if (strstr(c->id, "meta-attn")) { *out_n = 4; return ZG_META_ATTN_LABELS; }
+    if (strstr(c->id, "flag-sec"))  { *out_n = 7; return ZG_FLAG_SEC_LABELS; }
     *out_n = 0;
     return NULL;
 }
@@ -486,15 +525,15 @@ static int zg_forward_cartridges_xn(
                 fprintf(stderr, "[zealot-cartridge] Bound base trunk to Metal 4 GPU engine\n");
             }
         }
-        ZgMetalLoraSlice slices[256];
+        ZgMetalLoraSlice slices[512];
         int ns = 0;
         for (int ci = 0; ci < n_active; ci++) {
             for (int l = 0; l < 16; l++) {
                 const ZgCartLoraLayer *ll = &active_carts[ci]->lora[l];
-                if (ll->has_q && ll->aq && ll->bq && ns < 256) {
+                if (ll->has_q && ll->aq && ll->bq && ns < 512) {
                     slices[ns++] = (ZgMetalLoraSlice){l, 0, ll->rank_q, ll->aq, ll->bq};
                 }
-                if (ll->has_o && ll->ao && ll->bo && ns < 256) {
+                if (ll->has_o && ll->ao && ll->bo && ns < 512) {
                     slices[ns++] = (ZgMetalLoraSlice){l, 1, ll->rank_o, ll->ao, ll->bo};
                 }
             }
@@ -1030,9 +1069,10 @@ static void zg_handle_cartridge_http(const ZgModel *m, const ZgCartridgeBank *ba
     /* Select active LoRAs: solo by default, or superposed bundle if requested */
     const ZgCartridge *active[ZG_MAX_CARTRIDGES];
     int n_active = 0;
-    if (superpose && strcmp(cart->head_topo, "cand_binary") != 0) {
+    if (superpose && strcmp(cart->head_topo, "cand_binary") != 0 && strcmp(cart->head_topo, "cls_4class") != 0) {
         for (int i = 0; i < bank->count; i++) {
-            if (strcmp(bank->items[i].head_topo, "cand_binary") != 0) {
+            if (strcmp(bank->items[i].head_topo, "cand_binary") != 0 &&
+                strcmp(bank->items[i].head_topo, "cls_4class") != 0) {
                 active[n_active++] = &bank->items[i];
             }
         }
@@ -1053,7 +1093,7 @@ static void zg_handle_cartridge_http(const ZgModel *m, const ZgCartridgeBank *ba
             cart->id, cart->head_topo, bank->base_trunk.loaded ? "zealot-base-96m-q8-v1" : "zealot-gate-96m-q8-v1",
             n_active, T, elapsed_ms);
 
-    if (strcmp(cart->head_topo, "cls_3class") == 0) {
+    if (strcmp(cart->head_topo, "cls_3class") == 0 || strcmp(cart->head_topo, "cls_4class") == 0) {
         double logits[8] = {0}, probs[8] = {0};
         int best = 0;
         float h_pool[768];

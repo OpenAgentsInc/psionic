@@ -90,11 +90,11 @@ struct ZgMetalEngine {
     int cached_lora_nslices;
     size_t cached_lora_cap;
     id<MTLBuffer> b_lora_arena;
-    size_t cached_a_off[256];
-    size_t cached_b_off[256];
-    int cached_layer[256];
-    int cached_is_o[256];
-    int cached_rank[256];
+    size_t cached_a_off[512];
+    size_t cached_b_off[512];
+    int cached_layer[512];
+    int cached_is_o[512];
+    int cached_rank[512];
 
     int cap_tpad;
     id<MTLBuffer> b_tok, b_doc, b_cnd, b_pos;
@@ -915,7 +915,7 @@ int zg_metal_forward_cartridge_xn(
     char *err,
     size_t errcap
 ) {
-    if (!eng || !eng->p_lora_delta || !eng->p_qkv_rope_lora || !eng->p_add_f32 || n_tokens < 1 || n_tokens > 4096 || n_slices > 256) {
+    if (!eng || !eng->p_lora_delta || !eng->p_qkv_rope_lora || !eng->p_add_f32 || n_tokens < 1 || n_tokens > 4096 || n_slices > 512) {
         zg_set_err(err, errcap, "cartridge Metal forward unavailable");
         return -1;
     }
