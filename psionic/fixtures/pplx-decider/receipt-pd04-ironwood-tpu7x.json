@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "psionic.pplx-decider-tpu-receipt.v1",
+  "issue": "OpenAgentsInc/psionic#1309",
+  "timestampUtc": "2026-12-28T09:58:00Z",
+  "host": "oa-rsi-tpu7x-1t-s-168h-my0wv0ak",
+  "zone": "us-central1-c",
+  "accelerator": "TPU7x (tpu7x-standard-1t, 2 addressable cores, 94.74 GiB HBM3E/core)",
+  "libtpu": "libtpu_lts_20261215_a_RC01 (cl/1045660263, TFRT TPU7x)",
+  "model": {
+    "repo": "perplexity-ai/pplx-decider-flash-v1.3",
+    "locateRevision": "ae5d96aa6de2d36f6e4a1c886fe8347445c4be8b",
+    "shardsLoaded": 5,
+    "tensorsUploaded": 1236,
+    "fullBytes": 9605872276,
+    "tokenizerSha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+    "readoutSha256": "46358a2e2639f1956561687ba261dd9b37506f878e90eb5eabc15f114532bec3"
+  },
+  "graphFixes": [
+    "Query-tiled non-causal attention (BQ=2048 stablehlo.while when N > 4096): eliminated 27B TP=2 @ 32768 CompileTimeHbmOom (101.99 GiB -> 57.09 GiB peak HBM, -44.0%) and cut 4B DP=2 @ 32768 peak HBM from 85.91 GiB -> 23.86 GiB (-72.2%).",
+    "Explicit precision = [HIGHEST, HIGHEST] on FP32 WY-GDN state recurrence, Locate Rank-64 LoRA, and SpanHead v3 dot_general ops to prevent Ironwood MXU BF16 truncation of FP32 tensors."
+  ],
+  "compileAndBenchDp2_4bLocate": [
+    { "seq": 2048,  "compileSec": 14.56, "execMsDp2": 112.22,  "reqPerSec": 17.82, "tokPerSec": 36500, "peakHbmMib": 16065.7, "hbmUtilPct": 16.56, "nonFinite": 0 },
+    { "seq": 4096,  "compileSec": 16.38, "execMsDp2": 500.52,  "reqPerSec":  4.00, "tokPerSec": 16367, "peakHbmMib": 20016.3, "hbmUtilPct": 20.63, "nonFinite": 0 },
+    { "seq": 8192,  "compileSec": 12.63, "execMsDp2": 450.56,  "reqPerSec":  4.44, "tokPerSec": 36363, "peakHbmMib": 18235.4, "hbmUtilPct": 18.80, "nonFinite": 0 },
+    { "seq": 16384, "compileSec": 11.87, "execMsDp2": 978.94,  "reqPerSec":  2.04, "tokPerSec": 33473, "peakHbmMib": 19353.6, "hbmUtilPct": 19.95, "nonFinite": 0 },
+    { "seq": 32768, "compileSec": 12.94, "execMsDp2": 2379.57, "reqPerSec":  0.84, "tokPerSec": 27541, "peakHbmMib": 23858.0, "hbmUtilPct": 24.59, "nonFinite": 0 }
+  ],
+  "compileTp2_27bLocate": [
+    { "seq": 2048,  "compileSec": 12.69, "argMib": 26874.06, "tempMib": 24028.36, "peakHbmMib": 50624.29, "hbmUtilPct": 52.18, "ok": true },
+    { "seq": 16384, "compileSec": 12.29, "argMib": 27129.89, "tempMib": 27934.25, "peakHbmMib": 53356.96, "hbmUtilPct": 55.00, "ok": true },
+    { "seq": 32768, "compileSec": 13.23, "argMib": 27902.27, "tempMib": 32535.64, "peakHbmMib": 57092.36, "hbmUtilPct": 58.85, "ok": true }
+  ],
+  "numericalParityVsFp32Ref": {
+    "decisionMaxAbsDeltaProbAB": 0.000675,
+    "decisionMaxAbsDeltaProb255": 0.000724,
+    "locateJointSpanMaxAbsDeltaProb": 0.000591,
+    "locateStartMaxAbsDeltaProb": 0.000785,
+    "locateThresholdMaxAbsDeltaProb": 0.000766,
+    "locateEndMeanAbsDeltaProb": 0.001045,
+    "nonFiniteCount": 0,
+    "gatePassed": true
+  },
+  "wave1CleanRoomLabelingReceipt": {
+    "targets": ["evidence", "flag_sec"],
+    "records": 4,
+    "artifacts": {
+      "distill.jsonl": { "bytes": 1132, "sha256": "49dd130e60a2a4e5f71f7f56c392805d2503e56bc2d88d070c2de4be6a6e5683" },
+      "distill.zdist": { "bytes": 960,  "sha256": "286ada38483e567d64e3a7464006c1d4a033aaeedef371121cbe23cc06d1680d" },
+      "train-0000.zcs1": { "bytes": 8640, "sha256": "4845dc0e72b4de6b5b4d7cb8c455fb3ce770b6015d3e7c6adff15b6ba6011224" },
+      "receipt.json": { "bytes": 654, "sha256": "216a2be9fcd2f65409b132fb608a51f03a930d906049231c0082111ee1273bb0" }
+    }
+  }
+}
