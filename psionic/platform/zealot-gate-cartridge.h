@@ -433,6 +433,13 @@ static const char *const *zg_cartridge_labels(const ZgCartridge *c, int *out_n) 
     return NULL;
 }
 
+/* Canonical cls_3class / cls_4class position-1 query token IDs (zealot-bpe.coax):
+   - route / exec-route / route-agy -> <|q:route|> (32752)
+   - verify (v2..v3.5) and other non-route cls_3class -> <|q:watchdog|> (32754) */
+static int32_t zg_cls_query_token(const char *cart_id) {
+    return (cart_id && strstr(cart_id, "route") != NULL) ? 32752 : 32754;
+}
+
 /* Apply surgical rank-R LoRA delta: out[t, 0..767] += (in[t] @ A^T) @ B^T
    (B already contains lora_scale from ZCT1 export). */
 static void zg_apply_lora_delta_f32(
@@ -1045,10 +1052,11 @@ static void zg_handle_cartridge_http(const ZgModel *m, const ZgCartridgeBank *ba
         toks[T] = 32737; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* [SEP] */
         state_len = T;
     } else {
-        /* cls_3class (`route`, `verify`): [CLS] (pos 0) + <|q:route|> (32752) / <|q:rsi|> (32756) (pos 1) */
+        /* cls_3class / cls_4class (`route`, `route-agy`, `exec-route`, `verify`):
+           [CLS] (pos 0) + <|q:route|> (32752) / <|q:watchdog|> (32754) (pos 1) */
         toks[T] = 32736; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* [CLS] */
-        int32_t q_tok = strstr(cart->id, "route") ? 32752 : 32754;
-        toks[T] = q_tok; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* <|q:route|> / <|q:rsi|> */
+        int32_t q_tok = zg_cls_query_token(cart->id);
+        toks[T] = q_tok; docs[T] = 1; cnds[T] = 0; pos[T] = T; T++; /* <|q:route|> / <|q:watchdog|> */
         slot_pos[n_slots++] = 0;
         if (query_len > 0) {
             int n = zg_bpe_encode_spans(m, query_buf, query_len, toks + T, NULL, NULL, 512);

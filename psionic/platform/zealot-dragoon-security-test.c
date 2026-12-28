@@ -32,12 +32,12 @@ static void test_dragoon_bounds(void) {
     assert(dg_generate(&eng, &m, prompt, 10, 16, 0, 1408, out, NULL) == 0);
 
     /* 1b. dg_forward_tile must reject invalid T / pos0 / pos0+T > DG_MAX_SEQ */
-    assert(dg_forward_tile(&eng, &m, prompt, 0, 0, 1408, 1) == -1);
-    assert(dg_forward_tile(&eng, &m, prompt, -1, 0, 1408, 1) == -1);
-    assert(dg_forward_tile(&eng, &m, prompt, DG_PREFILL_TILE + 1, 0, 1408, 1) == -1);
-    assert(dg_forward_tile(&eng, &m, prompt, 1, -1, 1408, 1) == -1);
-    assert(dg_forward_tile(&eng, &m, prompt, 1, DG_MAX_SEQ, 1408, 1) == -1);
-    assert(dg_forward_tile(&eng, &m, prompt, 8, DG_MAX_SEQ - 4, 1408, 1) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, 0, 0, 1408, 1, 0) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, -1, 0, 1408, 1, 0) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, DG_PREFILL_TILE + 1, 0, 1408, 1, 0) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, 1, -1, 1408, 1, 0) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, 1, DG_MAX_SEQ, 1408, 1, 0) == -1);
+    assert(dg_forward_tile(&eng, &m, prompt, 8, DG_MAX_SEQ - 4, 1408, 1, 0) == -1);
     printf("[pass] dragoon dg_generate & dg_forward_tile bounds\n");
 }
 
@@ -180,12 +180,27 @@ static void test_cartridge_find_strict(void) {
     printf("[pass] zg_cartridge_find strict alias resolution\n");
 }
 
+static void test_cls_query_token_contract(void) {
+    /* route / exec-route / route-agy -> <|q:route|> (32752) */
+    assert(zg_cls_query_token("oa.zealot.route.v3.4c") == 32752);
+    assert(zg_cls_query_token("oa.zealot.route-agy.v2") == 32752);
+    assert(zg_cls_query_token("oa.zealot.exec-route.v3") == 32752);
+    /* verify (v2..v3.5) and non-route cls_3class -> <|q:watchdog|> (32754), NOT <|q:rsi|> (32756) */
+    assert(zg_cls_query_token("oa.zealot.verify.v2") == 32754);
+    assert(zg_cls_query_token("oa.zealot.verify.v3.2") == 32754);
+    assert(zg_cls_query_token("oa.zealot.verify.v3.4") == 32754);
+    assert(zg_cls_query_token("oa.zealot.verify.v3.5") == 32754);
+    assert(zg_cls_query_token(NULL) == 32754);
+    printf("[pass] zg_cls_query_token cls_3class/cls_4class contract\n");
+}
+
 int main(void) {
     test_dragoon_bounds();
     test_zq8l_repack_scales();
     test_zq8l_forward_bounds();
     test_zq8l_header_validation();
     test_cartridge_find_strict();
-    printf("[ALL 5 SECURITY & BOUNDS TESTS PASSED]\n");
+    test_cls_query_token_contract();
+    printf("[ALL 6 SECURITY & BOUNDS TESTS PASSED]\n");
     return 0;
 }
