@@ -10,6 +10,13 @@
     "host": "psionic-rtx6000-pylon",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
     "arch": "sm_120",
+    "check_serve_proto_asan_ubsan": {
+      "checks": 388,
+      "passed": 388,
+      "failed": 0,
+      "v1alpha1_oracle_answers": 2,
+      "v1beta1_oracle_answers": 2
+    },
     "self_test_parity": {
       "spills": 0,
       "prune_last_max_diff": 0.0,
@@ -21,23 +28,31 @@
       "locate_span_max_diff": 0.00001854,
       "tokens_32k_rc": 0,
       "tokens_32k_nan_inf": 0,
-      "tokens_32k_ms": 574.8
+      "tokens_32k_ms": 556.67
     },
     "flash_4b_e2e": {
       "model": "perplexity-ai/pplx-decider-flash-v1.3",
-      "paid_noul": 0.99927192,
-      "paid_logits": [7.896755, 17.507317],
-      "max_logit_diff_vs_cpu_amx": 0.000042,
+      "resident_gib": 7.84,
+      "workspace_gib": 1.0,
+      "boot_ms": 815.73,
+      "decision_separate_ms": 343.97,
+      "decision_isolated_ms": 168.65,
+      "decision_v1alpha1_proto_ms": 216.34,
+      "paid_noul": 0.9994678,
+      "paid_logits": [7.472685, 17.500408],
+      "max_logit_diff_vs_cpu_amx": 0.000025,
+      "max_logit_diff_vs_metal4": 0.000021,
       "vendor_choice": "acme",
-      "vendor_confidence": 0.9996429,
-      "vendor_logits": [18.582521, 8.023767],
-      "score_12lvl_selected": "11",
+      "vendor_logits": [18.095629, 8.355931],
+      "urgency_selected": "3",
       "locate_spans": [
-        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.984394},
-        {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.98808}
+        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.89266},
+        {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.999986},
+        {"start": 83, "end": 103, "text": "AKIAIOSFODNN7EXAMPLE", "score": 0.980747}
       ],
-      "proto_spans": 2,
-      "mix_latency_ms": 403,
+      "mixed_cold_json_ms": 381.47,
+      "mixed_warm_v1beta1_proto_ms": 330.65,
+      "post_locate_lora_off_max_logit_diff": 0.0,
       "vision_has_img_noul": 0.99605936,
       "vision_latency_ms": 3944
     },
@@ -46,24 +61,30 @@
       "layers": 64,
       "width": 5120,
       "hidden": 17408,
-      "max_length": 32768,
-      "resident_gib": 15.12,
-      "streamed_gib": 32.62,
-      "streamed_matrices": 208,
-      "workspace_gib": 10.16,
+      "max_length": 4096,
+      "resident_gib": 23.33,
+      "streamed_gib": 24.4,
+      "streamed_matrices": 147,
+      "workspace_gib": 1.81,
       "sha256_refusal_rc": 1,
       "lora_off_bit_identical_across_lazy_load": true,
-      "paid_noul": 0.99917631,
-      "paid_logits": [7.86442, 16.572866],
+      "boot_ms": 7485.76,
+      "decision_separate_ms": 1772.69,
+      "decision_isolated_ms": 887.28,
+      "decision_v1alpha1_proto_ms": 1141.92,
+      "paid_noul": 0.99861386,
+      "paid_logits": [8.295977, 16.365417],
       "vendor_choice": "acme",
-      "vendor_confidence": 0.99955392,
-      "vendor_logits": [16.931288, 7.470223],
-      "score_12lvl_selected": "11",
+      "vendor_logits": [16.342361, 7.121131],
+      "urgency_selected": "10",
       "locate_spans": [
-        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.942632}
+        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.999966},
+        {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.999899},
+        {"start": 83, "end": 103, "text": "AKIAIOSFODNN7EXAMPLE", "score": 0.999555}
       ],
-      "mixed_cold_adapter_ms": 1923,
-      "mixed_warm_v1beta1_proto_ms": 1740,
+      "mixed_cold_adapter_ms": 1692.22,
+      "mixed_warm_v1beta1_proto_ms": 1517.56,
+      "post_locate_lora_off_max_logit_diff": 0.0,
       "vision_has_img_noul": 0.9967977,
       "vision_latency_ms": 6145
     }
@@ -83,15 +104,41 @@
     "locate_span_max_diff": 0.00000352,
     "tokens_32k_rc": 0,
     "tokens_32k_nan_inf": 0,
-    "tokens_32k_ms": 578.95
+    "tokens_32k_ms": 578.95,
+    "flash_4b_e2e_stream_layers": {
+      "model": "perplexity-ai/pplx-decider-flash-v1.3",
+      "psionic_metal_lock_dir": "<unset>",
+      "metal_stream_layers": true,
+      "max_tokens_512_total_metal_bytes_pre_locate": 1613037568,
+      "max_tokens_512_total_metal_bytes_post_locate": 1636859904,
+      "default_2048_total_metal_bytes_pre_locate": 1882226688,
+      "default_2048_total_metal_bytes_post_locate": 1906114560,
+      "mg_heavy_lock_bytes_ceiling": 4294967296,
+      "boot_ms": 349.09,
+      "decision_separate_ms": 848.61,
+      "decision_isolated_ms": 384.99,
+      "decision_v1alpha1_proto_ms": 526.58,
+      "paid_noul": 0.99946781,
+      "paid_logits": [7.472682, 17.500429],
+      "max_logit_diff_vs_cpu_golden": 0.000005,
+      "vendor_choice": "acme",
+      "vendor_logits": [18.095631, 8.355941],
+      "urgency_selected": "3",
+      "locate_spans": [
+        {"start": 9, "end": 17, "text": "INV-9042", "score": 0.892648},
+        {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.999986},
+        {"start": 83, "end": 103, "text": "AKIAIOSFODNN7EXAMPLE", "score": 0.980746}
+      ],
+      "mixed_cold_json_ms": 718.4,
+      "mixed_warm_v1beta1_proto_ms": 693.53,
+      "post_locate_lora_off_max_logit_diff": 0.0
+    }
   },
-  "cpu_amx_flash_4b_golden": {
-    "paid_noul": 0.99927195,
-    "paid_logits": [7.896743, 17.507359],
-    "locate_spans": [
-      {"start": 9, "end": 17, "text": "INV-9042", "score": 0.984394},
-      {"start": 45, "end": 55, "text": "$14,500.00", "score": 0.988079}
-    ],
-    "vision_has_img_noul": 0.99605933
+  "cpu_golden_flash_4b": {
+    "paid_noul": 0.99946781,
+    "paid_logits": [7.472686, 17.500433],
+    "vendor_choice": "acme",
+    "vendor_logits": [18.095627, 8.355936],
+    "urgency_selected": "3"
   }
 }

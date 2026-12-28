@@ -1,5 +1,8 @@
 /* Firm reason: 5 (zero-Python C11 + Metal 4 / Coax CUDA / Accelerate / OpenMP runtime and POST /v1/systemone JSON + Protobuf HTTP server for perplexity-ai/pplx-decider-v1.3 and pplx-decider-flash-v1.3, linking #authority pplx-decider.coax + pplx-locate.coax + see.coax + device/{layer,plan}.coax + serve-proto.coax). */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "pplx-bundle.h"
 #include "serve-proto.h"
@@ -1061,8 +1064,12 @@ typedef struct {
 #if defined(__APPLE__)
 typedef struct {
     PmBuffer buf;
+    int64_t buf_off;
     int rows, cols;
     PmBuffer lora_a, lora_b;
+    int64_t la_off, lb_off;
+    const uint16_t *host_w;
+    const float *host_la, *host_lb;
 } PdMetalMat;
 
 typedef struct {
@@ -1111,6 +1118,9 @@ typedef struct {
     PmBuffer sh_start_sc, sh_end_sc, sh_si, sh_ei, sh_pair_probs;
     int sh_doc_cap, sh_q_cap;
 
+    int stream_layers;
+    PmBuffer layer_stage, lora_stage;
+    size_t layer_stage_bytes, lora_stage_bytes;
     double compile_sec;
     size_t total_bytes;
 } PdMetalEngine;
@@ -1128,6 +1138,20 @@ static inline PmArg marg_f32(float v) { PmArg a; memset(&a, 0, sizeof(a)); a.kin
 static inline PmArg marg_view(PmBuffer b, int64_t off, int64_t cnt) {
     PmArg a; memset(&a, 0, sizeof(a)); a.kind = PM_ARG_VIEW; a.buffer = b; a.offset = off; a.count = cnt; return a;
 }
+static inline size_t pd_mt_align256(size_t n) { return (n + 255u) & ~(size_t)255u; }
+
+static int pd_mt_heavy_lock_busy(void) {
+    const char *dir = getenv("PSIONIC_METAL_LOCK_DIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    char path[448];
+    snprintf(path, sizeof(path), "%s/psionic-metal-heavy.lock", dir);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd < 0) return 0;
+    int busy = (flock(fd, LOCK_EX | LOCK_NB) != 0);
+    if (!busy) (void)flock(fd, LOCK_UN);
+    close(fd);
+    return busy;
+}
 
 static int pd_mt_alloc_copy(PmBuffer *dst, const void *src, size_t bytes, size_t *acc) {
     if (bytes == 0) { *dst = NULL; return 0; }
@@ -1137,11 +1161,19 @@ static int pd_mt_alloc_copy(PmBuffer *dst, const void *src, size_t bytes, size_t
     return 0;
 }
 
-static int pd_mt_setup_mat(PdMetalMat *m, const uint16_t *src, int rows, int cols, size_t *acc) {
+static int pd_mt_setup_mat(PdMetalMat *m, const uint16_t *src, int rows, int cols,
+                           int stream_it, PmBuffer stage, size_t *stage_off, size_t *acc) {
     memset(m, 0, sizeof(*m));
     if (!src || rows <= 0 || cols <= 0) return 0;
-    m->rows = rows; m->cols = cols;
-    return pd_mt_alloc_copy(&m->buf, src, (size_t)rows * cols * 2, acc);
+    m->rows = rows; m->cols = cols; m->host_w = src;
+    size_t bytes = (size_t)rows * (size_t)cols * 2u;
+    if (stream_it) {
+        m->buf = stage;
+        m->buf_off = (int64_t)(*stage_off);
+        *stage_off += pd_mt_align256(bytes);
+        return 0;
+    }
+    return pd_mt_alloc_copy(&m->buf, src, bytes, acc);
 }
 
 static int pd_metal_open(
@@ -1150,7 +1182,10 @@ static int pd_metal_open(
     const uint16_t *embed_bf16,
     const float *final_norm_f32,
     const uint16_t *readout_bf16,
-    const PdGpuLayerHost *host_layers
+    const PdGpuLayerHost *host_layers,
+    int force_stream,
+    size_t budget_bytes,
+    int max_tokens_explicit
 ) {
     memset(m, 0, sizeof(*m));
     m->sh = *sh;
@@ -1195,6 +1230,20 @@ static int pd_metal_open(
     int NH = sh->heads, KVH = sh->kv_heads, HD = sh->head_dim;
     int Q_out = NH * 2 * HD, KV_out = KVH * HD, Att_out = NH * HD;
 
+    size_t full_lw = pd_mt_align256((size_t)Q_out * D * 2) + 2 * pd_mt_align256((size_t)KV_out * D * 2)
+                   + pd_mt_align256((size_t)D * Att_out * 2) + 3 * pd_mt_align256((size_t)FF * D * 2);
+    size_t lin_lw  = pd_mt_align256((size_t)C * D * 2) + pd_mt_align256((size_t)V_dim * D * 2)
+                   + 2 * pd_mt_align256((size_t)VH * D * 2) + pd_mt_align256((size_t)D * V_dim * 2)
+                   + 3 * pd_mt_align256((size_t)FF * D * 2);
+    size_t max_lw = full_lw > lin_lw ? full_lw : lin_lw;
+    size_t est_resident = (size_t)sh->vocab * D * 2 + (size_t)sh->layers * max_lw;
+    int do_stream = force_stream ? 1 : 0;
+    if (!do_stream && budget_bytes > 0 && est_resident > budget_bytes) do_stream = 1;
+    if (!do_stream && est_resident >= 4294967296ULL && pd_mt_heavy_lock_busy()) do_stream = 1;
+    m->stream_layers = do_stream;
+    if (do_stream && !max_tokens_explicit && T > 2048) T = 2048;
+    m->sh.max_tokens = T;
+
     int rows_a = C > Q_out ? C : Q_out; if (FF > rows_a) rows_a = FF;
     int rows_b = C > (Att_out + KV_out) ? C : (Att_out + KV_out); if (FF > rows_b) rows_b = FF;
     int rows_c = 2 * V_dim + 2 * KH * KD;
@@ -1223,47 +1272,64 @@ static int pd_metal_open(
     PD_MT_TRY(pd_mt_alloc_copy(&m->final_norm, final_norm_f32, (size_t)D * 4, &m->total_bytes));
     PD_MT_TRY(pd_mt_alloc_copy(&m->readout_w, readout_bf16, (size_t)sh->readout_rows * D * 2, &m->total_bytes));
 
+    if (do_stream && max_lw > 0) {
+        PD_MT_TRY(pm_alloc_unset(max_lw, &m->layer_stage));
+        m->layer_stage_bytes = max_lw;
+        m->total_bytes += max_lw;
+    }
+
     for (int l = 0; l < sh->layers; l++) {
         const PdGpuLayerHost *hl = &host_layers[l];
         PdMetalLayer *ml = &m->layers[l];
+        size_t st_off = 0;
         ml->is_full = hl->is_full;
         PD_MT_TRY(pd_mt_alloc_copy(&ml->input_norm, hl->input_norm, (size_t)D * 4, &m->total_bytes));
         PD_MT_TRY(pd_mt_alloc_copy(&ml->post_norm, hl->post_norm, (size_t)D * 4, &m->total_bytes));
         if (hl->is_full) {
             PD_MT_TRY(pd_mt_alloc_copy(&ml->q_norm, hl->q_norm, (size_t)HD * 4, &m->total_bytes));
             PD_MT_TRY(pd_mt_alloc_copy(&ml->k_norm, hl->k_norm, (size_t)HD * 4, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[0], hl->q_proj, Q_out, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[1], hl->k_proj, KV_out, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[2], hl->v_proj, KV_out, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[3], hl->o_proj, D, Att_out, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[0], hl->q_proj, Q_out, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[1], hl->k_proj, KV_out, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[2], hl->v_proj, KV_out, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[3], hl->o_proj, D, Att_out, do_stream, m->layer_stage, &st_off, &m->total_bytes));
         } else {
             PD_MT_TRY(pd_mt_alloc_copy(&ml->conv1d, hl->conv1d, (size_t)C * 4 * 4, &m->total_bytes));
             PD_MT_TRY(pd_mt_alloc_copy(&ml->a_log, hl->a_log, (size_t)VH * 4, &m->total_bytes));
             PD_MT_TRY(pd_mt_alloc_copy(&ml->dt_bias, hl->dt_bias, (size_t)VH * 4, &m->total_bytes));
             PD_MT_TRY(pd_mt_alloc_copy(&ml->gdn_norm, hl->gdn_norm, (size_t)VD * 4, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[0], hl->in_proj_qkv, C, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[1], hl->in_proj_z, V_dim, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[2], hl->in_proj_a, VH, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[3], hl->in_proj_b, VH, D, &m->total_bytes));
-            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[4], hl->out_proj, D, V_dim, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[0], hl->in_proj_qkv, C, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[1], hl->in_proj_z, V_dim, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[2], hl->in_proj_a, VH, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[3], hl->in_proj_b, VH, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_setup_mat(&ml->mat[4], hl->out_proj, D, V_dim, do_stream, m->layer_stage, &st_off, &m->total_bytes));
         }
-        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[5], hl->gate_proj, FF, D, &m->total_bytes));
-        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[6], hl->up_proj, FF, D, &m->total_bytes));
-        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[7], hl->down_proj, D, FF, &m->total_bytes));
+        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[5], hl->gate_proj, FF, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[6], hl->up_proj, FF, D, do_stream, m->layer_stage, &st_off, &m->total_bytes));
+        PD_MT_TRY(pd_mt_setup_mat(&ml->mat[7], hl->down_proj, D, FF, do_stream, m->layer_stage, &st_off, &m->total_bytes));
     }
 
     pm_commit_residency();
     m->ready = 1;
-    fprintf(stderr, "pplx-decider-metal: ready on %s (family=%d, m4=%d, compile=%.2fs, regs<=%d, spills=0, total=%.2f GiB)\n",
+    fprintf(stderr, "pplx-decider-metal: ready on %s (family=%d, m4=%d, compile=%.2fs, regs<=%d, spills=0, stream_layers=%d, max_tokens=%d, total_metal_bytes=%zu, total=%.2f GiB)\n",
             m->dev.name, m->dev.apple_family, pm_is_m4(), m->compile_sec, m->spills.max_regs,
+            m->stream_layers, m->sh.max_tokens, m->total_bytes,
             (double)m->total_bytes / (1024.0 * 1024.0 * 1024.0));
     return 0;
 }
 
-static int pd_mt_lora_pair(PdMetalMat *m, const PdGpuLoraHost *lh, int rank, size_t *acc) {
+static int pd_mt_lora_pair(PdMetalMat *m, const PdGpuLoraHost *lh, int rank,
+                           int stream_it, PmBuffer stage, size_t *stage_off, size_t *acc) {
     if (!lh || !lh->a || !lh->b || m->rows <= 0 || m->cols <= 0) return 0;
-    PD_MT_TRY(pd_mt_alloc_copy(&m->lora_a, lh->a, (size_t)rank * m->cols * 4, acc));
-    PD_MT_TRY(pd_mt_alloc_copy(&m->lora_b, lh->b, (size_t)m->rows * rank * 4, acc));
+    size_t ba = (size_t)rank * (size_t)m->cols * 4u;
+    size_t bb = (size_t)m->rows * (size_t)rank * 4u;
+    m->host_la = lh->a; m->host_lb = lh->b;
+    if (stream_it) {
+        m->lora_a = stage; m->la_off = (int64_t)(*stage_off); *stage_off += pd_mt_align256(ba);
+        m->lora_b = stage; m->lb_off = (int64_t)(*stage_off); *stage_off += pd_mt_align256(bb);
+        return 0;
+    }
+    PD_MT_TRY(pd_mt_alloc_copy(&m->lora_a, lh->a, ba, acc));
+    PD_MT_TRY(pd_mt_alloc_copy(&m->lora_b, lh->b, bb, acc));
     return 0;
 }
 
@@ -1295,27 +1361,50 @@ static int pd_metal_load_locate(
     PD_MT_TRY(pd_mt_alloc_copy(&m->sh_th_b, loc->thresh_b, (size_t)3 * 4, &m->total_bytes));
     PD_MT_TRY(pd_mt_alloc_copy(&m->sh_width_bias, loc->width_bias, (size_t)32 * 4, &m->total_bytes));
 
+    if (m->stream_layers) {
+        size_t max_ll = 0;
+        for (int l = 0; l < m->sh.layers; l++) {
+            size_t cur = 0;
+            for (int j = 0; j < PD_MAT_SLOTS_PER_LAYER; j++) {
+                const PdMetalMat *mm = &m->layers[l].mat[j];
+                if (mm->rows > 0 && mm->cols > 0) {
+                    cur += pd_mt_align256((size_t)rank * (size_t)mm->cols * 4u)
+                         + pd_mt_align256((size_t)mm->rows * (size_t)rank * 4u);
+                }
+            }
+            if (cur > max_ll) max_ll = cur;
+        }
+        if (max_ll > 0) {
+            PD_MT_TRY(pm_alloc_unset(max_ll, &m->lora_stage));
+            m->lora_stage_bytes = max_ll;
+            m->total_bytes += max_ll;
+        }
+    }
+
     for (int l = 0; l < m->sh.layers; l++) {
         const PdGpuLayerHost *hl = &host_layers[l];
         PdMetalLayer *ml = &m->layers[l];
+        size_t ls_off = 0;
         if (hl->is_full) {
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[0], &hl->l_q, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[1], &hl->l_k, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[2], &hl->l_v, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[3], &hl->l_o, rank, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[0], &hl->l_q, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[1], &hl->l_k, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[2], &hl->l_v, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[3], &hl->l_o, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
         } else {
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[0], &hl->l_in_qkv, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[1], &hl->l_in_z, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[2], &hl->l_in_a, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[3], &hl->l_in_b, rank, &m->total_bytes));
-            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[4], &hl->l_out_proj, rank, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[0], &hl->l_in_qkv, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[1], &hl->l_in_z, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[2], &hl->l_in_a, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[3], &hl->l_in_b, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+            PD_MT_TRY(pd_mt_lora_pair(&ml->mat[4], &hl->l_out_proj, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
         }
-        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[5], &hl->l_gate, rank, &m->total_bytes));
-        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[6], &hl->l_up, rank, &m->total_bytes));
-        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[7], &hl->l_down, rank, &m->total_bytes));
+        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[5], &hl->l_gate, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[6], &hl->l_up, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
+        PD_MT_TRY(pd_mt_lora_pair(&ml->mat[7], &hl->l_down, rank, m->stream_layers, m->lora_stage, &ls_off, &m->total_bytes));
     }
     pm_commit_residency();
     m->locate_loaded = 1;
+    fprintf(stderr, "pplx-decider-metal: locate adapter loaded (rank=%d, stream_layers=%d, total_metal_bytes=%zu, total=%.2f GiB)\n",
+            rank, m->stream_layers, m->total_bytes, (double)m->total_bytes / (1024.0 * 1024.0 * 1024.0));
     return 0;
 }
 
@@ -1329,13 +1418,13 @@ static int pd_mt_rmsnorm(PdMetalEngine *m, PmBatch b, PmBuffer x, int64_t x_off,
     return 0;
 }
 
-static int pd_mt_bf16_gemm(PdMetalEngine *m, PmBatch b, PmBuffer w, int rows, int cols, int T, PmBuffer x, int64_t x_off, PmBuffer out, int64_t out_off) {
+static int pd_mt_bf16_gemm_off(PdMetalEngine *m, PmBatch b, PmBuffer w, int64_t w_off, int rows, int cols, int T, PmBuffer x, int64_t x_off, PmBuffer out, int64_t out_off) {
     int tn = rows <= 32 ? 32 : 64;
     PmKernel k = rows <= 32 ? m->k_tile_32 : m->k_tile_64;
     int64_t items = (int64_t)((T + 15) / 16) * ((rows + tn - 1) / tn);
     PmArg a[6] = {
         marg_int(rows), marg_int(cols), marg_int(T),
-        marg_view(w, 0, (int64_t)rows * (cols / 2)),
+        marg_view(w, w_off, (int64_t)rows * (cols / 2)),
         marg_view(x, x_off, (int64_t)T * cols),
         marg_view(out, out_off, (int64_t)T * rows)
     };
@@ -1343,14 +1432,35 @@ static int pd_mt_bf16_gemm(PdMetalEngine *m, PmBatch b, PmBuffer w, int rows, in
     return 0;
 }
 
+static int pd_mt_bf16_gemm(PdMetalEngine *m, PmBatch b, PmBuffer w, int rows, int cols, int T, PmBuffer x, int64_t x_off, PmBuffer out, int64_t out_off) {
+    return pd_mt_bf16_gemm_off(m, b, w, 0, rows, cols, T, x, x_off, out, out_off);
+}
+
+static void pd_mt_stage_layer(PdMetalEngine *m, int l, int lora_on) {
+    const PdMetalLayer *ml = &m->layers[l];
+    uint8_t *w_base = (uint8_t *)pm_contents(m->layer_stage);
+    uint8_t *l_base = (lora_on && m->locate_loaded && m->lora_stage) ? (uint8_t *)pm_contents(m->lora_stage) : NULL;
+    int R = m->lora_rank;
+    for (int j = 0; j < PD_MAT_SLOTS_PER_LAYER; j++) {
+        const PdMetalMat *mm = &ml->mat[j];
+        if (mm->host_w && mm->rows > 0 && mm->cols > 0) {
+            memcpy(w_base + mm->buf_off, mm->host_w, (size_t)mm->rows * (size_t)mm->cols * 2u);
+        }
+        if (l_base && mm->host_la && mm->host_lb && mm->rows > 0 && mm->cols > 0) {
+            memcpy(l_base + mm->la_off, mm->host_la, (size_t)R * (size_t)mm->cols * 4u);
+            memcpy(l_base + mm->lb_off, mm->host_lb, (size_t)mm->rows * (size_t)R * 4u);
+        }
+    }
+}
+
 static int pd_mt_proj_mat(PdMetalEngine *m, PmBatch b, const PdMetalMat *mat, int T, PmBuffer x, int64_t x_off, PmBuffer out, int64_t out_off, int lora_on) {
-    PD_MT_TRY(pd_mt_bf16_gemm(m, b, mat->buf, mat->rows, mat->cols, T, x, x_off, out, out_off));
+    PD_MT_TRY(pd_mt_bf16_gemm_off(m, b, mat->buf, mat->buf_off, mat->rows, mat->cols, T, x, x_off, out, out_off));
     if (lora_on && m->locate_loaded && mat->lora_a && mat->lora_b) {
         int R = m->lora_rank;
         PmArg ad[6] = {
             marg_int(R), marg_int(mat->cols),
             marg_view(x, x_off, (int64_t)T * mat->cols),
-            marg_view(mat->lora_a, 0, (int64_t)R * mat->cols),
+            marg_view(mat->lora_a, mat->la_off, (int64_t)R * mat->cols),
             marg_view(m->ws_x0, 0, 0),
             marg_view(m->ws_lora_mid, 0, (int64_t)T * R)
         };
@@ -1359,7 +1469,7 @@ static int pd_mt_proj_mat(PdMetalEngine *m, PmBatch b, const PdMetalMat *mat, in
         PmArg au[6] = {
             marg_int(mat->rows), marg_int(R), marg_f32(m->lora_scale),
             marg_view(m->ws_lora_mid, 0, (int64_t)T * R),
-            marg_view(mat->lora_b, 0, (int64_t)mat->rows * R),
+            marg_view(mat->lora_b, mat->lb_off, (int64_t)mat->rows * R),
             marg_view(out, out_off, (int64_t)T * mat->rows)
         };
         PD_MT_TRY(pm_launch(b, m->k_lora_up_add, (int64_t)T * mat->rows, 1, 128, au, 6));
@@ -1429,8 +1539,15 @@ static int pd_metal_forward(
     int prune_last = (sel_idx != NULL && n_sel > 0 && m->layers[L - 1].is_full);
     int main_layers = prune_last ? (L - 1) : L;
     PmBuffer cur_x = m->ws_x0, nxt_x = m->ws_x1;
+    if (m->stream_layers && main_layers > 0) pd_mt_stage_layer(m, 0, lora_on);
 
     for (int l = 0; l < main_layers; l++) {
+        if (m->stream_layers && l > 0) {
+            double gsec = 0;
+            PD_MT_TRY(pm_wait(batch, &gsec));
+            pd_mt_stage_layer(m, l, lora_on);
+            PD_MT_TRY(pm_begin_concurrent(&batch));
+        }
         const PdMetalLayer *ml = &m->layers[l];
         PD_MT_TRY(pd_mt_rmsnorm(m, batch, cur_x, 0, ml->input_norm, m->ws_norm, 0, T, D));
         if (ml->is_full) {
@@ -1505,7 +1622,7 @@ static int pd_metal_forward(
         pm_barrier(batch);
         PmBuffer tmp = cur_x; cur_x = nxt_x; nxt_x = tmp;
 
-        if (((l + 1) % 4) == 0 && (l + 1) < main_layers) {
+        if (!m->stream_layers && ((l + 1) % 4) == 0 && (l + 1) < main_layers) {
             double gsec = 0;
             PD_MT_TRY(pm_wait(batch, &gsec));
             PD_MT_TRY(pm_begin_concurrent(&batch));
@@ -1514,6 +1631,12 @@ static int pd_metal_forward(
 
     int out_rows = T;
     if (prune_last) {
+        if (m->stream_layers) {
+            double gsec = 0;
+            PD_MT_TRY(pm_wait(batch, &gsec));
+            pd_mt_stage_layer(m, L - 1, lora_on);
+            PD_MT_TRY(pm_begin_concurrent(&batch));
+        }
         const PdMetalLayer *ml = &m->layers[L - 1];
         int Tq = n_sel;
         out_rows = Tq;
@@ -1702,12 +1825,16 @@ static void pd_metal_close(PdMetalEngine *m) {
         if (ml->gdn_norm) pm_free(ml->gdn_norm);
         if (ml->q_norm) pm_free(ml->q_norm);
         if (ml->k_norm) pm_free(ml->k_norm);
-        for (int j = 0; j < PD_MAT_SLOTS_PER_LAYER; j++) {
-            if (ml->mat[j].buf) pm_free(ml->mat[j].buf);
-            if (ml->mat[j].lora_a) pm_free(ml->mat[j].lora_a);
-            if (ml->mat[j].lora_b) pm_free(ml->mat[j].lora_b);
+        if (!m->stream_layers) {
+            for (int j = 0; j < PD_MAT_SLOTS_PER_LAYER; j++) {
+                if (ml->mat[j].buf) pm_free(ml->mat[j].buf);
+                if (ml->mat[j].lora_a) pm_free(ml->mat[j].lora_a);
+                if (ml->mat[j].lora_b) pm_free(ml->mat[j].lora_b);
+            }
         }
     }
+    if (m->layer_stage) pm_free(m->layer_stage);
+    if (m->lora_stage) pm_free(m->lora_stage);
     if (m->embed_dev) pm_free(m->embed_dev);
     if (m->final_norm) pm_free(m->final_norm);
     if (m->readout_w) pm_free(m->readout_w);
@@ -2613,7 +2740,7 @@ fail:
     return -1;
 }
 
-static int engine_open(PplxEngine *e, const char *dir, int max_len, int backend, size_t vram_budget_override) {
+static int engine_open(PplxEngine *e, const char *dir, int max_len, int backend, size_t vram_budget_override, int metal_stream_layers, int max_tokens_explicit) {
     memset(e, 0, sizeof(*e));
     snprintf(e->model_dir, sizeof(e->model_dir), "%s", dir);
     if (max_len <= 0 || max_len > 32768) max_len = 32768;
@@ -2792,7 +2919,9 @@ static int engine_open(PplxEngine *e, const char *dir, int max_len, int backend,
         else if (backend == PD_BACKEND_METAL) {
             if (pd_metal_open(&e->metal_eng, &e->gpu_sh, (const uint16_t *)e->embed_tokens->ptr,
                               e->gpu_final_norm_f32, (const uint16_t *)e->readout_w->ptr,
-                              e->gpu_host_layers) != 0) return -1;
+                              e->gpu_host_layers, metal_stream_layers, vram_budget_override,
+                              max_tokens_explicit) != 0) return -1;
+            e->max_length = e->metal_eng.sh.max_tokens;
         }
 #endif
         else {
@@ -4279,15 +4408,27 @@ static void *client_thread(void *arg) {
         pthread_mutex_lock(&ctx->infer_mu);
         int loc_loaded = ctx->eng->locate.loaded;
         int vis_loaded = ctx->eng->vision.loaded;
+        size_t mt_bytes = 0;
+        int mt_stream = 0;
+#if defined(__APPLE__)
+        if (ctx->eng->backend == PD_BACKEND_METAL) {
+            PmDeviceInfo minfo; memset(&minfo, 0, sizeof(minfo));
+            mt_bytes = ctx->eng->metal_eng.total_bytes;
+            if (pm_memory(&minfo) == PM_OK && minfo.allocated_bytes > mt_bytes) mt_bytes = minfo.allocated_bytes;
+            mt_stream = ctx->eng->metal_eng.stream_layers;
+        }
+#endif
         pthread_mutex_unlock(&ctx->infer_mu);
         const char *bname = ctx->eng->backend == PD_BACKEND_CUDA ? "cuda" : (ctx->eng->backend == PD_BACKEND_METAL ? "metal4" : "cpu");
         StrBuf hb = {0};
-        sb_printf(&hb, "{\"ok\":true,\"model\":\"%.*s\",\"backend\":\"%s\",\"layers\":%lld,\"width\":%lld,\"temperature\":%.6f,\"locate_loaded\":%s,\"vision_loaded\":%s}",
+        sb_printf(&hb, "{\"ok\":true,\"model\":\"%.*s\",\"backend\":\"%s\",\"layers\":%lld,\"width\":%lld,\"temperature\":%.6f,\"locate_loaded\":%s,\"vision_loaded\":%s,\"total_metal_bytes\":%zu,\"metal_stream_layers\":%s}",
                   (int)ctx->eng->target.origin.count, ctx->eng->target.origin.data, bname,
                   (long long)ctx->eng->target.shape.layers, (long long)ctx->eng->target.shape.width,
                   ctx->eng->temperature,
                   loc_loaded ? "true" : "false",
-                  vis_loaded ? "true" : "false");
+                  vis_loaded ? "true" : "false",
+                  mt_bytes,
+                  mt_stream ? "true" : "false");
         send_http(fd, 200, "OK", hb.data, hb.len);
         sb_free(&hb);
         free(buf); close(fd); atomic_fetch_sub(&ctx->active_conns, 1); return NULL;
@@ -4547,7 +4688,7 @@ static int run_self_test_parity(int backend) {
     }
 #if defined(__APPLE__)
     else if (backend == PD_BACKEND_METAL) {
-        if (pd_metal_open(&mtg, &gsh, emb_bf, fn_f, ro_bf, gh) != 0) return 1;
+        if (pd_metal_open(&mtg, &gsh, emb_bf, fn_f, ro_bf, gh, 0, 0, 1) != 0) return 1;
     }
 #endif
 
@@ -4773,8 +4914,11 @@ int main(int argc, char **argv) {
     const char *batch_out = NULL;
     const char *preset_sub = NULL;
     int backend = PD_BACKEND_CPU;
+    int backend_explicit = 0;
     int include_logits = 0;
     int self_test_parity = 0;
+    int metal_stream_layers = 0;
+    int max_tokens_explicit = 0;
     size_t vram_budget_override = 0;
     int port = 0;
     int max_len = 32768;
@@ -4782,24 +4926,27 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--max-length") == 0 && i + 1 < argc) max_len = atoi(argv[++i]);
+        else if ((strcmp(argv[i], "--max-length") == 0 || strcmp(argv[i], "--max-tokens") == 0) && i + 1 < argc) { max_len = atoi(argv[++i]); max_tokens_explicit = 1; }
         else if (strcmp(argv[i], "--request") == 0 && i + 1 < argc) req_json_path = argv[++i];
         else if (strcmp(argv[i], "--batch-jsonl") == 0 && i + 2 < argc) { batch_in = argv[++i]; batch_out = argv[++i]; }
         else if (strcmp(argv[i], "--include-logits") == 0) include_logits = 1;
         else if (strcmp(argv[i], "--self-test-parity") == 0) self_test_parity = 1;
+        else if (strcmp(argv[i], "--metal-stream-layers") == 0) { metal_stream_layers = 1; if (!backend_explicit) backend = PD_BACKEND_METAL; }
+        else if (strcmp(argv[i], "--max-metal-gib") == 0 && i + 1 < argc) vram_budget_override = (size_t)(strtod(argv[++i], NULL) * 1073741824.0);
         else if (strcmp(argv[i], "--vram-budget-mb") == 0 && i + 1 < argc) vram_budget_override = (size_t)strtoull(argv[++i], NULL, 10) * 1048576ULL;
         else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
             const char *b = argv[++i];
+            backend_explicit = 1;
             if (strcmp(b, "cuda") == 0 || strcmp(b, "gpu") == 0) backend = PD_BACKEND_CUDA;
             else if (strcmp(b, "metal") == 0 || strcmp(b, "metal4") == 0) backend = PD_BACKEND_METAL;
             else backend = PD_BACKEND_CPU;
         }
-        else if (strcmp(argv[i], "--pplx-decider") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_CPU; }
-        else if (strcmp(argv[i], "--pplx-decider-gpu") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_CUDA; }
-        else if (strcmp(argv[i], "--pplx-decider-metal") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_METAL; }
-        else if (strcmp(argv[i], "--pplx-decider-flash") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_CPU; }
-        else if (strcmp(argv[i], "--pplx-decider-flash-gpu") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_CUDA; }
-        else if (strcmp(argv[i], "--pplx-decider-flash-metal") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_METAL; }
+        else if (strcmp(argv[i], "--pplx-decider") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_CPU; backend_explicit = 1; }
+        else if (strcmp(argv[i], "--pplx-decider-gpu") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_CUDA; backend_explicit = 1; }
+        else if (strcmp(argv[i], "--pplx-decider-metal") == 0) { preset_sub = "pplx-decider-v1.3"; backend = PD_BACKEND_METAL; backend_explicit = 1; }
+        else if (strcmp(argv[i], "--pplx-decider-flash") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_CPU; backend_explicit = 1; }
+        else if (strcmp(argv[i], "--pplx-decider-flash-gpu") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_CUDA; backend_explicit = 1; }
+        else if (strcmp(argv[i], "--pplx-decider-flash-metal") == 0) { preset_sub = "pplx-decider-flash-v1.3"; backend = PD_BACKEND_METAL; backend_explicit = 1; }
     }
 
     if (self_test_parity) return run_self_test_parity(backend);
@@ -4812,13 +4959,13 @@ int main(int argc, char **argv) {
     }
     if (!model_dir) {
         fprintf(stderr, "Usage: %s [--model DIR | --pplx-decider[-gpu|-metal] | --pplx-decider-flash[-gpu|-metal]] "
-                        "[--backend cpu|metal|cuda] [--include-logits] [--port PORT | --request REQ.json | "
-                        "--batch-jsonl IN.jsonl OUT.jsonl | --self-test-parity] [--max-length N]\n", argv[0]);
+                        "[--backend cpu|metal|cuda] [--metal-stream-layers] [--max-metal-gib F] [--include-logits] [--port PORT | --request REQ.json | "
+                        "--batch-jsonl IN.jsonl OUT.jsonl | --self-test-parity] [--max-length N | --max-tokens N]\n", argv[0]);
         return 2;
     }
 
     PplxEngine eng;
-    if (engine_open(&eng, model_dir, max_len, backend, vram_budget_override) != 0) return 1;
+    if (engine_open(&eng, model_dir, max_len, backend, vram_budget_override, metal_stream_layers, max_tokens_explicit) != 0) return 1;
     eng.default_include_logits = include_logits;
 
     if (req_json_path) {
