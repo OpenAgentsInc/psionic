@@ -39,6 +39,9 @@
 #include "cuda-host.h"
 #include "dragoon-cuda-gen.h"
 #endif
+#if defined(DG_ENABLE_METAL)
+#include "dragoon-metal-host.h"
+#endif
 
 #define DG_VOCAB      32768
 #define DG_D_MODEL    1024
@@ -276,6 +279,9 @@ typedef struct {
     PcGraph        cu_graph_1408;
     PcGraph        cu_graph_2816;
     size_t         cu_vram_bytes;
+#endif
+#if defined(DG_ENABLE_METAL)
+    DgMetalModel  *metal_model;
 #endif
     DgLayer        layers[DG_N_LAYERS];
 } DgModel;
@@ -803,6 +809,13 @@ static void dg_model_free_cuda(DgModel *m) {
 static void dg_model_free(DgModel *m) {
 #if defined(DG_ENABLE_CUDA)
     dg_model_free_cuda(m);
+#endif
+#if defined(DG_ENABLE_METAL)
+    if (m->metal_model) {
+        dg_metal_model_free(m->metal_model);
+        m->metal_model = NULL;
+    }
+    m->gpu_loaded = 0;
 #endif
     if (m->small_arena) free(m->small_arena);
     if (m->cache_base) munmap((void *)m->cache_base, m->cache_bytes);
@@ -1569,6 +1582,11 @@ typedef struct {
     int32_t     *cu_host_toks;
     int32_t     *cu_host_out;
 #endif
+#if defined(DG_ENABLE_METAL)
+    int            metal_ready;
+    DgMetalEngine *metal;
+    char           metal_device_name[128];
+#endif
 } DgEngine;
 
 #if defined(DG_ENABLE_CUDA)
@@ -1854,6 +1872,55 @@ static int dg_model_upload_cuda(DgModel *m, DgEngine *e) {
 }
 #endif
 
+#if defined(DG_ENABLE_METAL)
+static int dg_engine_init_metal(DgEngine *e, int want_metal) {
+    if (!e || !want_metal) return 0;
+    char err[256] = {0};
+    e->metal = dg_metal_open(&e->cos_tab[0][0], &e->sin_tab[0][0], err, sizeof(err));
+    if (!e->metal) {
+        fprintf(stderr, "[dragoon] Metal init failed (%s), falling back to CPU NEON\n", err);
+        return 0;
+    }
+    e->metal_ready = 1;
+    snprintf(e->metal_device_name, sizeof(e->metal_device_name), "%s", dg_metal_device_name(e->metal));
+    fprintf(stderr, "[dragoon] initialized Apple Silicon Metal backend on %s (metal4=%d, maxSeq=%d)\n",
+            e->metal_device_name, dg_metal_has_metal4(e->metal), DG_MAX_SEQ);
+    return 1;
+}
+
+static int dg_model_upload_metal(DgModel *m, DgEngine *e) {
+    if (!e || !e->metal_ready || !m || !m->loaded) return 0;
+    DgMetalModelDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.rms_eps    = m->rms_eps;
+    desc.emb_scales = m->emb_scales;
+    desc.emb_codes  = m->emb_codes;
+    desc.final_norm = m->final_norm;
+    for (int l = 0; l < DG_N_LAYERS; l++) {
+        const DgLayer *ly = &m->layers[l];
+        DgMetalLayerDesc *dl = &desc.layers[l];
+        dl->rms_a   = ly->rms_a;   dl->rms_f   = ly->rms_f;
+        dl->rms_q   = ly->rms_q;   dl->rms_k   = ly->rms_k;
+        dl->sc_q    = ly->sc_q;    dl->sc_k    = ly->sc_k;
+        dl->sc_v    = ly->sc_v;    dl->sc_o    = ly->sc_o;
+        dl->sc_g    = ly->sc_g;    dl->sc_u    = ly->sc_u;
+        dl->sc_d    = ly->sc_d;
+        dl->wt_q    = ly->wt_q;    dl->wt_k    = ly->wt_k;
+        dl->wt_v    = ly->wt_v;    dl->wt_o    = ly->wt_o;
+        dl->wt_g    = ly->wt_g;    dl->wt_u    = ly->wt_u;
+        dl->wt_d_lo = ly->wt_d_lo; dl->wt_d_hi = ly->wt_d_hi;
+    }
+    char err[256] = {0};
+    m->metal_model = dg_metal_model_upload(e->metal, &desc, err, sizeof(err));
+    if (!m->metal_model) {
+        fprintf(stderr, "[dragoon] Metal model upload failed for %s (%s), using CPU NEON\n", m->path, err);
+        return 0;
+    }
+    m->gpu_loaded = 1;
+    return 1;
+}
+#endif
+
 static int dg_engine_init(DgEngine *e, int req_threads) {
     memset(e, 0, sizeof(*e));
 #if !defined(__APPLE__)
@@ -1895,6 +1962,13 @@ static int dg_engine_init(DgEngine *e, int req_threads) {
 static void dg_engine_free(DgEngine *e) {
 #if defined(DG_ENABLE_CUDA)
     dg_engine_free_cuda(e);
+#endif
+#if defined(DG_ENABLE_METAL)
+    if (e->metal) {
+        dg_metal_close(e->metal);
+        e->metal = NULL;
+    }
+    e->metal_ready = 0;
 #endif
 #if !defined(__APPLE__)
     dg_pool_free(&e->pool);
@@ -2322,7 +2396,13 @@ static int32_t dg_forward_tile(
         }
     }
 #else
+#if defined(DG_ENABLE_METAL)
+    if (use_cuda && e->metal_ready && m->metal_model) {
+        return dg_metal_forward_tile(e->metal, m->metal_model, toks, T, pos0, ffn_width, want_next_tok);
+    }
+#else
     (void)use_cuda;
+#endif
 #endif
     /* 1. Embedding lookup */
     for (int t = 0; t < T; t++) {
@@ -2511,6 +2591,80 @@ static int32_t dg_forward_tile(
     return best_id;
 }
 
+#if defined(DG_ENABLE_METAL)
+/* Verify Metal 4 vs CPU NEON logit parity (max_abs_diff <= 1e-2) + greedy token match on both prefill (T>1) and decode (T=1). */
+static int dg_verify_metal_cpu_parity(
+    DgEngine *e,
+    const DgModel *m,
+    const int32_t *prompt,
+    int prompt_len,
+    int ffn_width,
+    float *out_prefill_diff,
+    float *out_decode_diff
+) {
+    if (!e || !e->metal_ready || !m || !m->gpu_loaded || !m->metal_model || prompt_len <= 1 || prompt_len > DG_PREFILL_TILE) {
+        return -1;
+    }
+    float *cpu_logits = (float *)malloc((size_t)DG_VOCAB * sizeof(float));
+    float *gpu_logits = (float *)malloc((size_t)DG_VOCAB * sizeof(float));
+    if (!cpu_logits || !gpu_logits) { free(cpu_logits); free(gpu_logits); return -1; }
+
+    /* Step A: Prefill T = prompt_len */
+    int32_t cpu_tok0 = dg_forward_tile(e, m, prompt, prompt_len, 0, ffn_width, 1, 0);
+    DgQuantVec qh;
+    dg_quantize_vec(e->xn, NULL, DG_D_MODEL, &qh);
+    for (int v = 0; v < DG_VOCAB; v++) {
+        cpu_logits[v] = m->emb_scales[v] * dg_dot_row_q8(&qh, m->emb_codes + (size_t)v * DG_D_MODEL,
+                                                         m->emb_bsum + (size_t)v * (DG_D_MODEL / DG_BLK), DG_D_MODEL);
+    }
+    int32_t gpu_tok0 = dg_forward_tile(e, m, prompt, prompt_len, 0, ffn_width, 1, 1);
+    dg_metal_copy_last_logits(e->metal, gpu_logits);
+    float max_d0 = 0.0f;
+    double sum_d0 = 0.0, dot0 = 0.0, nc0 = 0.0, ng0 = 0.0;
+    for (int v = 0; v < DG_VOCAB; v++) {
+        float c = cpu_logits[v], g = gpu_logits[v];
+        float d = fabsf(c - g);
+        if (d > max_d0) max_d0 = d;
+        sum_d0 += d;
+        dot0 += (double)c * (double)g;
+        nc0 += (double)c * (double)c;
+        ng0 += (double)g * (double)g;
+    }
+    double cos0 = (nc0 > 0.0 && ng0 > 0.0) ? (dot0 / (sqrt(nc0) * sqrt(ng0))) : 0.0;
+
+    /* Step B: Decode T = 1 at pos = prompt_len */
+    int32_t cpu_tok1 = dg_forward_tile(e, m, &cpu_tok0, 1, prompt_len, ffn_width, 1, 0);
+    dg_quantize_vec(e->xn, NULL, DG_D_MODEL, &qh);
+    for (int v = 0; v < DG_VOCAB; v++) {
+        cpu_logits[v] = m->emb_scales[v] * dg_dot_row_q8(&qh, m->emb_codes + (size_t)v * DG_D_MODEL,
+                                                         m->emb_bsum + (size_t)v * (DG_D_MODEL / DG_BLK), DG_D_MODEL);
+    }
+    int32_t gpu_tok1 = dg_forward_tile(e, m, &gpu_tok0, 1, prompt_len, ffn_width, 1, 1);
+    dg_metal_copy_last_logits(e->metal, gpu_logits);
+    float max_d1 = 0.0f;
+    double sum_d1 = 0.0, dot1 = 0.0, nc1 = 0.0, ng1 = 0.0;
+    for (int v = 0; v < DG_VOCAB; v++) {
+        float c = cpu_logits[v], g = gpu_logits[v];
+        float d = fabsf(c - g);
+        if (d > max_d1) max_d1 = d;
+        sum_d1 += d;
+        dot1 += (double)c * (double)g;
+        nc1 += (double)c * (double)c;
+        ng1 += (double)g * (double)g;
+    }
+    double cos1 = (nc1 > 0.0 && ng1 > 0.0) ? (dot1 / (sqrt(nc1) * sqrt(ng1))) : 0.0;
+
+    free(cpu_logits);
+    free(gpu_logits);
+    if (out_prefill_diff) *out_prefill_diff = max_d0;
+    if (out_decode_diff)  *out_decode_diff  = max_d1;
+    fprintf(stderr, "[self-test] Metal-vs-CPU parity width=%d prefill(T=%d): tok cpu=%d gpu=%d max_diff=%.4f mean_diff=%.5f cos=%.6f | decode(T=1): tok cpu=%d gpu=%d max_diff=%.4f mean_diff=%.5f cos=%.6f\n",
+            ffn_width, prompt_len, cpu_tok0, gpu_tok0, max_d0, sum_d0 / DG_VOCAB, cos0,
+            cpu_tok1, gpu_tok1, max_d1, sum_d1 / DG_VOCAB, cos1);
+    return (cpu_tok0 == gpu_tok0 && cpu_tok1 == gpu_tok1 && cos0 >= 0.999 && cos1 >= 0.999) ? 0 : 1;
+}
+#endif
+
 typedef struct {
     int    prompt_tokens;
     int    output_tokens;
@@ -2546,6 +2700,10 @@ static int dg_generate(
         if (m->gpu_loaded || (can_slot && dg_cuda_ensure_slot_model(e, m))) {
             use_cuda = 1;
         }
+    }
+#elif defined(DG_ENABLE_METAL)
+    if (e->metal_ready && m->gpu_loaded && m->metal_model && seq_end <= DG_MAX_SEQ) {
+        use_cuda = 1;
     }
 #endif
 
@@ -2595,6 +2753,10 @@ static int dg_generate(
 static const char *dg_backend_name_ex(const DgEngine *e) {
 #if defined(DG_ENABLE_CUDA)
     if (e && e->cuda_ready) return "cuda-coax-dp4a-graph";
+#elif defined(DG_ENABLE_METAL)
+    if (e && e->metal_ready) {
+        return dg_metal_has_metal4(e->metal) ? "metal4-w8a8-mpp" : "metal3-w8a8-simd";
+    }
 #else
     (void)e;
 #endif

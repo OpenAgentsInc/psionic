@@ -892,6 +892,17 @@ static int dg_run_self_test(DgServer *srv) {
         p[pn++] = DG_TOK_SEP;
         int widths[2] = {DG_D_FF_HALF, DG_D_FF_FULL};
         for (int wi = 0; wi < 2; wi++) {
+#if defined(DG_ENABLE_METAL)
+            if (srv->engine.metal_ready && srv->compact.gpu_loaded) {
+                int plen_p = pn < DG_PREFILL_TILE ? pn : DG_PREFILL_TILE;
+                float d0 = 0.0f, d1 = 0.0f;
+                if (dg_verify_metal_cpu_parity(&srv->engine, &srv->compact, p, plen_p, widths[wi], &d0, &d1) != 0) {
+                    fprintf(stderr, "[self-test] FAIL: Metal-vs-CPU parity failed at width=%d (d0=%.6f, d1=%.6f)\n",
+                            widths[wi], d0, d1);
+                    return 1;
+                }
+            }
+#endif
             DgGenStats st = {0};
             int no = dg_generate(&srv->engine, &srv->compact, p, pn, 96, 640, widths[wi], o, &st);
             char out[2048];
@@ -1040,7 +1051,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ffn-width") == 0 && i + 1 < argc) ffn_width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend_pref = argv[++i];
-        else if (strcmp(argv[i], "--no-cuda") == 0) backend_pref = "cpu";
+        else if (strcmp(argv[i], "--no-cuda") == 0 || strcmp(argv[i], "--no-metal") == 0) backend_pref = "cpu";
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
         else if (strcmp(argv[i], "--keep-both-resident") == 0) evict_inactive = 0;
         else if (strcmp(argv[i], "--evict-inactive") == 0) evict_inactive = 1;
@@ -1109,6 +1120,14 @@ int main(int argc, char **argv) {
         }
         dg_engine_init_cuda(&srv->engine, want_cuda);
     }
+#elif defined(DG_ENABLE_METAL)
+    {
+        int want_metal = 1;
+        if (backend_pref && (strcmp(backend_pref, "cpu") == 0 || strcmp(backend_pref, "0") == 0)) {
+            want_metal = 0;
+        }
+        dg_engine_init_metal(&srv->engine, want_metal);
+    }
 #else
     (void)backend_pref;
 #endif
@@ -1116,6 +1135,8 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->compact, compact_path) != 0) return 1;
 #if defined(DG_ENABLE_CUDA)
         dg_model_upload_cuda(&srv->compact, &srv->engine);
+#elif defined(DG_ENABLE_METAL)
+        dg_model_upload_metal(&srv->compact, &srv->engine);
 #endif
         fprintf(stderr, "[dragoon] loaded compact sha=%.16s gpu=%d (%s)\n",
                 srv->compact.sha256_hex, srv->compact.gpu_loaded, compact_path);
@@ -1124,6 +1145,8 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->apply, apply_path) != 0) return 1;
 #if defined(DG_ENABLE_CUDA)
         dg_model_upload_cuda(&srv->apply, &srv->engine);
+#elif defined(DG_ENABLE_METAL)
+        dg_model_upload_metal(&srv->apply, &srv->engine);
 #endif
         fprintf(stderr, "[dragoon] loaded apply   sha=%.16s gpu=%d (%s)\n",
                 srv->apply.sha256_hex, srv->apply.gpu_loaded, apply_path);
@@ -1132,6 +1155,8 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->tassadar, tassadar_path) != 0) return 1;
 #if defined(DG_ENABLE_CUDA)
         dg_model_upload_cuda(&srv->tassadar, &srv->engine);
+#elif defined(DG_ENABLE_METAL)
+        dg_model_upload_metal(&srv->tassadar, &srv->engine);
 #endif
         fprintf(stderr, "[dragoon] loaded tassadar sha=%.16s gpu=%d (%s)\n",
                 srv->tassadar.sha256_hex, srv->tassadar.gpu_loaded, tassadar_path);
@@ -1140,6 +1165,8 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->ui_cmd, ui_cmd_path) != 0) return 1;
 #if defined(DG_ENABLE_CUDA)
         dg_model_upload_cuda(&srv->ui_cmd, &srv->engine);
+#elif defined(DG_ENABLE_METAL)
+        dg_model_upload_metal(&srv->ui_cmd, &srv->engine);
 #endif
         fprintf(stderr, "[dragoon] loaded ui_cmd   sha=%.16s gpu=%d (%s)\n",
                 srv->ui_cmd.sha256_hex, srv->ui_cmd.gpu_loaded, ui_cmd_path);
@@ -1148,6 +1175,8 @@ int main(int argc, char **argv) {
         if (dg_model_load(&srv->eval, eval_path) != 0) return 1;
 #if defined(DG_ENABLE_CUDA)
         dg_model_upload_cuda(&srv->eval, &srv->engine);
+#elif defined(DG_ENABLE_METAL)
+        dg_model_upload_metal(&srv->eval, &srv->engine);
 #endif
         fprintf(stderr, "[dragoon] loaded eval     sha=%.16s gpu=%d (%s)\n",
                 srv->eval.sha256_hex, srv->eval.gpu_loaded, eval_path);
@@ -1159,18 +1188,26 @@ int main(int argc, char **argv) {
         if (srv->eval.loaded && !srv->eval.gpu_loaded) dg_model_evict_pages(&srv->eval);
     }
 
+#if defined(DG_ENABLE_CUDA) || defined(DG_ENABLE_METAL)
+    {
+        int gpu_on = 0;
 #if defined(DG_ENABLE_CUDA)
-    if (srv->engine.cuda_ready) {
-        DgModel *warm_models[5] = { &srv->compact, &srv->apply, &srv->tassadar, &srv->ui_cmd, &srv->eval };
-        int32_t w_in[2] = { 100, 101 };
-        int32_t w_out[4];
-        int warm_widths[2] = { 1408, 2816 };
-        for (int wi = 0; wi < 5; wi++) {
-            if (warm_models[wi]->loaded && warm_models[wi]->gpu_loaded) {
-                for (int wj = 0; wj < 2; wj++) {
-                    DgGenStats wst;
-                    memset(&wst, 0, sizeof(wst));
-                    dg_generate(&srv->engine, warm_models[wi], w_in, 2, 2, 64, warm_widths[wj], w_out, &wst);
+        gpu_on = srv->engine.cuda_ready;
+#elif defined(DG_ENABLE_METAL)
+        gpu_on = srv->engine.metal_ready;
+#endif
+        if (gpu_on) {
+            DgModel *warm_models[5] = { &srv->compact, &srv->apply, &srv->tassadar, &srv->ui_cmd, &srv->eval };
+            int32_t w_in[16] = { 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115 };
+            int32_t w_out[4];
+            int warm_widths[2] = { 1408, 2816 };
+            for (int wi = 0; wi < 5; wi++) {
+                if (warm_models[wi]->loaded && warm_models[wi]->gpu_loaded) {
+                    for (int wj = 0; wj < 2; wj++) {
+                        DgGenStats wst;
+                        memset(&wst, 0, sizeof(wst));
+                        dg_generate(&srv->engine, warm_models[wi], w_in, 16, 2, 64, warm_widths[wj], w_out, &wst);
+                    }
                 }
             }
         }

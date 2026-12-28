@@ -31,7 +31,17 @@ if [ "${COAX_SKIP:-0}" != "1" ]; then
       > "$OUT_DIR/dragoon-coax.c"
   fi
 
-  if [ "$(uname -s)" != "Darwin" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    echo "[1b/3] Syntax-checking dragoon-metal.metal (Metal 3.1 + Metal 4.0) & generating header..."
+    xcrun metal -fsyntax-only "$SCRIPT_DIR/dragoon-metal.metal"
+    xcrun metal -std=metal4.0 -fsyntax-only "$SCRIPT_DIR/dragoon-metal.metal" 2>/dev/null || true
+    {
+      printf 'static const unsigned char DG_METAL_KERNEL_SRC[] = {\n'
+      od -An -tx1 -v "$SCRIPT_DIR/dragoon-metal.metal" | awk '{for(i=1;i<=NF;i++) printf "0x%s,", $i; if(NF>0) printf "\n"}'
+      printf '0x00\n};\n'
+      printf 'static const size_t DG_METAL_KERNEL_SRC_LEN = sizeof(DG_METAL_KERNEL_SRC) - 1U;\n'
+    } > "$OUT_DIR/dragoon-metal-gen.h"
+  else
     if [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -s "$OUT_DIR/dragoon-cuda-gen.h" ] || [ ! -s "$OUT_DIR/dragoon-cuda.notes.jsonl" ]; then
       echo "[1b/3] Emitting pure-Coax CUDA kernels from dragoon-coax.coax..."
       awk 'BEGIN{p=0; print "#load \"@coax/compute/mma.coax\";"} /^\/\/ @DRAGOON_CUDA_BEGIN/{p=1; next} /^\/\/ @DRAGOON_CUDA_END/{p=0; next} p{print}' \
@@ -60,13 +70,16 @@ CC="${CC:-cc}"
   -c "$OUT_DIR/dragoon-coax.c" -o "$OUT_DIR/dragoon-coax.o"
 
 if [ "$(uname -s)" = "Darwin" ]; then
-  echo "[2/3] Compiling Apple Silicon ARM64 NEON + GCD DQ8V0001 runtime..."
-  "$CC" -std=c11 -O3 -mcpu=native -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
+  echo "[2/3] Compiling Apple Silicon Metal 4/3.1 W8A8 + ARM64 NEON DQ8V0001 runtime..."
+  "$CC" -fobjc-arc -mmacosx-version-min=15.0 -O3 -mcpu=native -Wall -Wextra -Werror \
+    -Wno-unused-function -Wno-unused-parameter \
+    -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/dragoon-metal-host.m" -o "$OUT_DIR/dragoon-metal-host.o"
+  "$CC" -std=c11 -O3 -mcpu=native -D_DARWIN_C_SOURCE -DDG_ENABLE_METAL=1 -Wall -Wextra -Werror \
     -Wno-unused-function -Wno-unused-parameter \
     -I"$OUT_DIR" -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/dragoon-serve.c" -o "$OUT_DIR/dragoon-serve.o"
   echo "[3/3] Linking $OUT_BIN..."
-  "$CC" -O3 "$OUT_DIR/dragoon-serve.o" "$OUT_DIR/dragoon-coax.o" \
-    -lm -lpthread -o "$OUT_BIN"
+  "$CC" -O3 "$OUT_DIR/dragoon-serve.o" "$OUT_DIR/dragoon-metal-host.o" "$OUT_DIR/dragoon-coax.o" \
+    -framework Metal -framework Foundation -lm -lpthread -o "$OUT_BIN"
   codesign --force --sign - "$OUT_BIN" 2>/dev/null || true
 else
   echo "[2/3] Compiling Linux x86_64 CUDA + AVX-VNNI/AVX2 + OpenMP DQ8V0001 runtime..."
